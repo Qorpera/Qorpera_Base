@@ -1,9 +1,4 @@
 #!/bin/bash
-# C4c end-to-end proof on a test VM, as root through run-on-node --sudo (with its npm install: the proof is bundled with
-# esbuild). C2's prove.sh --prepare installs the box's parts root-owned under /opt/qorpera-c2-proof and makes the nested
-# home; this bundles prove-worker.ts twice (the platform, run as root from the repository; the run's process, as nobody
-# from the root-owned parts folder) and runs the platform, which runs each worker's run in a unit hardened like the
-# company host. cleanup.sh and the lines at the end remove what it made, by exact names.
 # Usage: prove-worker.sh [--keep]
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -15,18 +10,22 @@ say() { echo "$(date -u +%H:%M:%S) $*"; }
 cd "$REPO"
 
 say "prepare: C2's parts and the nested home"
-bash "$HERE/prove.sh" shell c4c-prep --prepare 2>&1 | tail -4
+bash "$HERE/prove.sh" shell c4c-prep --prepare 2>&1 | tail -4 || exit 1
 
 install -d -m 0755 $P
-BANNER="--banner:js=import { createRequire as __c4c_require } from \"node:module\"; const require = __c4c_require(import.meta.url);"
-npx esbuild "$HERE/prove-worker.ts" --bundle --platform=node --format=esm --target=node22 --log-level=warning \
-	--alias:@qorpera/contracts=./packages/contracts/src/index.ts --external:esbuild "$BANNER" \
-	--outfile=$P/worker.bundle.mjs || { echo "BUNDLE FAILED"; exit 1; }
-chmod 0444 $P/worker.bundle.mjs
-# The platform's copy lives in the repository (the hosted database's helpers find the repository from it).
-npx esbuild "$HERE/prove-worker.ts" --bundle --platform=node --format=esm --target=node22 --log-level=warning \
-	--alias:@qorpera/contracts=./packages/contracts/src/index.ts --external:esbuild "$BANNER" \
-	--outfile=scripts/.prove-worker.platform.mjs || { echo "BUNDLE FAILED"; exit 1; }
+node --input-type=module - "$P" <<'JS' || { echo "BUNDLE FAILED"; exit 1; }
+import { bundleNodeEntries, ESM_REQUIRE_BANNER } from "./scripts/package-service.mjs";
+
+await bundleNodeEntries({
+	entries: [["deploy/claude-box/test/prove-worker.ts", "worker.bundle.mjs"]],
+	outputRoot: process.argv[2],
+	banner: ESM_REQUIRE_BANNER,
+	external: ["esbuild"],
+	extraOptions: { alias: { "@qorpera/contracts": "./packages/contracts/src/index.ts" } },
+});
+JS
+chmod 0444 $P/worker.bundle.mjs || exit 1
+install -m 0444 $P/worker.bundle.mjs scripts/.prove-worker.platform.mjs || exit 1
 
 rm -rf $B; install -d -o 65534 -g 65534 -m 0700 $B
 S=/var/lib/qorpera-shared-execution

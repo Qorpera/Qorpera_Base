@@ -706,3 +706,17 @@ Our own note: trips first.
 	expect(properties.colour).toEqual({ type: ["string", "null"], enum: [...AGENT_COLOURS, null] });
 	expect((properties.action as { enum: string[] }).enum).toContain("colour_group");
 });
+
+it("skips app manifest and retired reads on group metadata operations", async () => {
+	const f = await fixture();
+	const readText = vi.spyOn(f.folder, "readText");
+	await expect(f.call({ action: "rename_group", group: "trips", name: "Expeditions" })).resolves.toMatchObject({
+		changed: true,
+	});
+	await expect(f.call({ action: "colour_group", group: "trips", colour: "teal" })).resolves.toMatchObject({
+		changed: true,
+	});
+	await expect(f.call({ action: "ungroup", group: "trips" })).resolves.toMatchObject({ changed: true });
+	const paths = readText.mock.calls.map(([path]) => path);
+	expect(paths.every((path) => path === PATH)).toBe(true);
+});

@@ -8,14 +8,6 @@ import {
 	type RoutineTrigger,
 } from "./company-state-files.ts";
 
-/*
- * A routine's file and the routine as members' clients see it (folder core C4, P34r;
- * deploy/first-node/RUNTIME-COMPANY-FOLDER-C4-MEMBERS.md §6). `cloudRoutineTriggerOfFile` is the twin of the index's
- * `qorpera_company_state_routine_trigger`: what a file's trigger reads as in the routine list. `routineFileTrigger` is
- * its inverse for what a member's editor makes, and `routineFileSettings` the settings an edit changes, so a save
- * rewrites only those keys (`setCompanyStateSettings`) and every other byte of the file stays.
- */
-
 const FILE_DAYS: Readonly<Record<CloudRoutineWeekday, RoutineDay>> = {
 	sunday: "sun",
 	monday: "mon",
@@ -35,14 +27,10 @@ const CLOUD_DAYS: Readonly<Record<RoutineDay, CloudRoutineWeekday>> = {
 	sat: "saturday",
 };
 
-/** An instant as the index keeps a schedule's start: to the millisecond, in UTC. */
 function indexInstant(text: string): string {
 	return new Date(text).toISOString();
 }
 
-/** What a routine file's trigger reads as in the routine list, as the index makes it: its id is always `file`, a start
- * is kept to the millisecond, and the reply is the file's. An event routine is W2's listener on its hook (E2). Null
- * for `file-change`, which this does not map. */
 export function cloudRoutineTriggerOfFile(file: RoutineFile): CloudRoutineTrigger | null {
 	const trigger = file.trigger;
 	const base = { id: "file", replyPolicy: file.reply as CloudRoutineReplyPolicy };
@@ -131,9 +119,6 @@ export function cloudRoutineTriggerOfFile(file: RoutineFile): CloudRoutineTrigge
 	}
 }
 
-/** The file's trigger and time zone for a trigger a member's editor makes: every N minutes, or days at a time with
- * the member's zone. Null for anything else (a window, a file change, an event, a dynamic routine's next run), which a
- * member's editor does not make. */
 export function routineFileTrigger(
 	trigger: CloudRoutineTrigger,
 ): { readonly trigger: RoutineTrigger; readonly timezone: string | null } | null {
@@ -188,7 +173,7 @@ function flat(trigger: RoutineTrigger): FlatTrigger {
 				from: trigger.from,
 				to: trigger.to,
 				days: trigger.days,
-				months: trigger.months === null ? null : trigger.months.map(String),
+				months: trigger.months,
 			};
 		case "once":
 			return { when: "once", at: trigger.at, after: trigger.after ?? null };
@@ -213,11 +198,6 @@ function flat(trigger: RoutineTrigger): FlatTrigger {
 const same = (a: CompanyStateSetting | undefined, b: CompanyStateSetting | undefined) =>
 	JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
 
-/** The settings an edit changes in a routine file: the title, the trigger's keys (those of the trigger it had and the
- * new one does not are removed), the time zone when the new trigger names one (it is never removed: quiet hours without
- * their own zone take it), and the reply. Quiet hours stay as read: when the zone changes and they had none of their
- * own, `quiet_timezone` keeps the one they went by. Empty when the edit changes none of them. The instructions are the
- * body, which `setCompanyStateSettings` leaves as it is. */
 export function routineFileSettings(
 	file: RoutineFile,
 	edit: {
@@ -237,7 +217,6 @@ export function routineFileSettings(
 	}
 	if (edit.timezone !== null && edit.timezone !== file.timezone) {
 		changes.timezone = edit.timezone;
-		// The parse gives quiet hours without `quiet_timezone` the file's zone.
 		if (file.quiet && file.quiet.timezone === file.timezone) changes.quiet_timezone = file.quiet.timezone;
 	}
 	if (edit.reply !== file.reply) changes.reply = edit.reply;

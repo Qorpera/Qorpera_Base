@@ -6,6 +6,7 @@ import { build } from "esbuild";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 export const OBJECT_THREE_VERSION = "0.186.1";
+export const OBJECT_THREE_TARBALL_SHA256 = "8cd068708ea44f2c73c944b1cead2ba2f0d5c15c8fc194e5700f4e4f4a033fe7";
 export const OBJECT_THREE_SOURCE = "packages/runtime/kits/object/vendor/three.js";
 export const OBJECT_THREE_LICENSE_SOURCE = "packages/runtime/kits/object/vendor/three.LICENSE.txt";
 

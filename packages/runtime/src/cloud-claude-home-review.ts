@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { posix } from "node:path";
 import type { JsonValue } from "@qorpera/contracts";
 import { withAbortScopes } from "./abort-scope.ts";
+import { cloudClaudeGitReading } from "./cloud-claude-home-command.ts";
 import {
 	bounded,
 	type CloudCodexHomeAction,
@@ -17,6 +18,9 @@ import {
 export const CLAUDE_REVIEW_HOOK_PATH = "/opt/qorpera/review-hook";
 export const CLAUDE_REVIEW_HOOK_TOOLS = Object.freeze(["Write", "Edit", "NotebookEdit"] as const);
 export type ClaudeReviewedFileTool = (typeof CLAUDE_REVIEW_HOOK_TOOLS)[number];
+export const CLAUDE_SUBAGENT_GUARD_HOOK_SECONDS = 15;
+export const CLAUDE_SUBAGENT_TERMINAL_TOOL_BLOCKED =
+	"SUBAGENT_TERMINAL_TOOL_BLOCKED: Only the parent session may call coding_finish or coding_ask. Return your findings to the parent session instead.";
 
 export const CLAUDE_REPEAT_COMMAND =
 	"When you are woken because it was approved, run that exact command again with your Bash tool, unchanged and in the same folder. Made unchanged, it runs without another review.";
@@ -31,7 +35,7 @@ export const CLAUDE_FILE_UNACCOUNTED =
 export const CLAUDE_REVIEW_FAILED =
 	"REVIEW_UNAVAILABLE: The safety review of this action could not run, so it did not happen. You may try the identical action once more; if it fails again, say so in your report.";
 
-const SNAPSHOT = /^source \/slot\/config\/shell-snapshots\/snapshot-[a-z]{1,16}-\d{1,20}-[a-z0-9]{1,32}\.sh /;
+const SNAPSHOT = /^source \/slot\/config\/shell-snapshots\/snapshot-bash-[a-z0-9]{1,64}\.sh /;
 const CWD_FILE = / < \/dev\/null && pwd -P >\| \/tmp\/claude-[0-9a-f]{1,16}-cwd$/;
 const BARE = /^[A-Za-z0-9_/.,:@%+=-]$/;
 const RIPGREP_ARGUMENT = /^'((?:[^']|'\\'')*)'(?: |$)/;
@@ -108,7 +112,7 @@ export function cloudClaudeShellAction(
 	request: { readonly cmd: string; readonly cwd: string },
 	callId: string,
 ): CloudCodexHomeAction | undefined {
-	if (cloudClaudeSearchArguments(request.cmd)) return undefined;
+	if (cloudClaudeSearchArguments(request.cmd) || cloudClaudeGitReading(request.cmd)) return undefined;
 	const { command, shape } = cloudClaudeInvocationCommand(request.cmd);
 	const action = finishAction({
 		tool: "home_command",
@@ -131,6 +135,32 @@ export interface ClaudeFileCall {
 	readonly tool: ClaudeReviewedFileTool;
 	readonly path: string;
 	readonly input: Readonly<Record<string, unknown>>;
+}
+
+export interface ClaudeSubagentToolGuardResult {
+	readonly matched: boolean;
+	readonly refusal?: string;
+}
+
+export function cloudClaudeSubagentTerminalToolGuard(
+	hookText: string,
+	blockedTools: ReadonlySet<string>,
+): ClaudeSubagentToolGuardResult {
+	if (blockedTools.size === 0) return { matched: false };
+	let value: unknown;
+	try {
+		value = JSON.parse(hookText);
+	} catch {
+		return { matched: false };
+	}
+	if (!value || typeof value !== "object" || Array.isArray(value)) return { matched: false };
+	const hook = value as Record<string, unknown>;
+	const tool = hook.tool_name;
+	if (typeof tool !== "string" || !blockedTools.has(tool)) return { matched: false };
+	const fromSubagent = [hook.agent_id, hook.agent_type, hook.parent_tool_use_id].some(
+		(value) => value != null && (typeof value !== "string" || value.trim().length > 0),
+	);
+	return fromSubagent ? { matched: true, refusal: CLAUDE_SUBAGENT_TERMINAL_TOOL_BLOCKED } : { matched: true };
 }
 
 export function cloudClaudeFileCall(hookText: string, realPath?: string): ClaudeFileCall | undefined {

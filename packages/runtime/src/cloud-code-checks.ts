@@ -6,10 +6,7 @@ import {
 	type CodeCheck,
 	type CodeCheckArtifactFormat,
 	type CodeChecksProblem,
-	type CodePreviewRecipe,
-	type CodeSiteKind,
 	type CodeSiteRecipe,
-	type CodeSurfaceGate,
 	expandCodeCheckNeeds,
 	type FailedTestCase,
 	type JsonValue,
@@ -37,10 +34,7 @@ import { fitsOneResult } from "./cloud-worker-tools.ts";
 export { CODE_CHECK_NAME_PATTERN, MAX_CODE_CHECKS_FILE_BYTES, parseCodeChecksText };
 export type { CodeChecksProblem, FailedTestCase, ParsedCodeChecks };
 export type CodePreflightCheck = CodeCheck;
-export type CodePreflightSiteKind = CodeSiteKind;
 export type CodePreflightSite = CodeSiteRecipe;
-export type CodePreflightPreview = CodePreviewRecipe;
-export type CodePreflightSurfaceGate = CodeSurfaceGate;
 
 export const MAX_PARALLEL_PREFLIGHT_CHECKS = MAX_PARALLEL_CHECKS;
 
@@ -56,6 +50,8 @@ const DEFAULT_POLL_MS = 250;
 const MAX_POLL_MS = 1000;
 const DEFAULT_TIMEOUT_GRACE_MS = 5000;
 const CANCEL_ON_ABORT_MS = 5000;
+const CLEANUP_ON_ABORT_MS = 15_000;
+const AUTHORITY_COALESCE_TTL_MS = 3_000;
 const TAIL_READ_BYTES = 8192;
 
 const SITE_EXTENSIONS_JSON = JSON.stringify([
@@ -70,6 +66,10 @@ const SITE_EXTENSIONS_JSON = JSON.stringify([
 	"txt",
 	"csv",
 	"xml",
+	"vtt",
+	"md",
+	"rss",
+	"atom",
 	"svg",
 	"png",
 	"jpg",
@@ -89,27 +89,13 @@ const SITE_EXTENSIONS_JSON = JSON.stringify([
 	"ogg",
 	"wav",
 	"pdf",
+	"wasm",
+	"glb",
+	"gltf",
 ]);
 
 const READ_CHECKS_COMMAND =
 	"if [ ! -e .qorpera/checks.json ] && [ ! -L .qorpera/checks.json ]; then exit 44; fi; if [ -L .qorpera ] || [ -L .qorpera/checks.json ] || [ ! -f .qorpera/checks.json ]; then exit 45; fi; if [ \"$(wc -c < .qorpera/checks.json)\" -gt 16384 ]; then exit 46; fi; if command -v iconv >/dev/null 2>&1; then iconv -f UTF-8 -t UTF-8 -- .qorpera/checks.json >/dev/null 2>&1 || exit 47; elif command -v node >/dev/null 2>&1; then node -e \"new TextDecoder('utf-8',{fatal:true}).decode(require('node:fs').readFileSync('.qorpera/checks.json'))\" >/dev/null 2>&1 || exit 47; fi; cat -- .qorpera/checks.json";
-
-const CHANGE_INDEX_LINE = /^- (\d+) · (\d{4}-\d{2}-\d{2}) · ([^·]+?)(?: · (.*))?$/;
-const CHANGE_INDEX_NOTICE =
-	/^(?:Put back to an earlier copy|Brought in on|Live:|Ready in What's new:|Preparing for What's new:|Site taken down)/;
-
-export interface CodeChangeSummary {
-	readonly change: number;
-	readonly date: string;
-	readonly state: string;
-	readonly summary: string;
-}
-
-export interface ParsedCodeChangesIndex {
-	readonly notices: readonly string[];
-	readonly totalListed: number;
-	readonly changes: readonly CodeChangeSummary[];
-}
 
 export interface CodingPreflightCheckRequest {
 	readonly operationKey: string;
@@ -155,31 +141,6 @@ function isUnseenPoint(point: number): boolean {
 		(point >= 0x2066 && point <= 0x2069) ||
 		point === 0xfeff
 	);
-}
-
-export function parseCodeChangesIndex(text: string, maxChanges = 15): ParsedCodeChangesIndex {
-	const notices: string[] = [];
-	const changes: CodeChangeSummary[] = [];
-	let totalListed = 0;
-	for (const raw of text.split(/\r?\n/)) {
-		const line = raw.trim();
-		if (!line || line.startsWith("#")) continue;
-		const match = CHANGE_INDEX_LINE.exec(line);
-		if (match) {
-			totalListed++;
-			if (changes.length < maxChanges) {
-				changes.push({
-					change: Number(match[1]),
-					date: match[2]!,
-					state: match[3]!.trim(),
-					summary: (match[4] ?? "").trim(),
-				});
-			}
-			continue;
-		}
-		if (CHANGE_INDEX_NOTICE.test(line) && notices.length < 6) notices.push(line);
-	}
-	return { notices, totalListed, changes };
 }
 
 function endOfLine(text: string, maxBytes: number): string {
@@ -292,16 +253,16 @@ function buildSiteValidateCommand(folder: string, workDir?: string): string {
 		"\t\tm=EXT_RE.search(fn)",
 		"\t\tif not m or m.group(1).lower() not in EXT:continue",
 		'\t\trel=os.path.relpath(fp,cur).replace(os.sep,"/")',
-		"\t\tif len(rel.encode('utf-8'))>512 or not PATH_RE.fullmatch(rel):fail('SITE_FILE_NAME',rel)",
+		"\t\tif len(rel.encode('utf-8'))>512 or not PATH_RE.fullmatch(rel) or rel.split('/',1)[0].lower()=='__qorpera':fail('SITE_FILE_NAME',rel)",
 		"\t\tsz=os.lstat(fp).st_size",
-		"\t\tif sz>10*1024*1024:fail('SITE_FILE_TOO_LARGE',rel)",
+		"\t\tif sz>100*1024*1024:fail('SITE_FILE_TOO_LARGE',rel)",
 		"\t\tfiles+=1",
-		"\t\tif files>500:fail('SITE_TOO_MANY_FILES')",
+		"\t\tif files>10000:fail('SITE_TOO_MANY_FILES')",
 		"\t\ttotal+=sz",
-		"\t\tif total>25*1024*1024:fail('SITE_TOO_LARGE')",
+		"\t\tif total>512*1024*1024:fail('SITE_TOO_LARGE')",
 		'\t\tparts=rel.split("/")',
 		"\t\tfor i in range(1,len(parts)):folders.add('/'.join(parts[:i]))",
-		"\t\tif len(folders)>100:fail('SITE_TOO_MANY_FOLDERS')",
+		"\t\tif len(folders)>10000:fail('SITE_TOO_MANY_FOLDERS')",
 		"\t\tif rel=='index.html':has_index=True",
 		"if not has_index:fail('SITE_NO_INDEX')",
 		"print(f'QORPERA_SITE_OK {files} {total}')",
@@ -591,6 +552,7 @@ export async function runCodingPreflightChecks(options: {
 		suffix: string,
 		command: string,
 		timeoutMs: number,
+		signal: AbortSignal = context.signal,
 	): Promise<CloudCodingCommandReceipt> => {
 		const subKey = preflightSubOperationKey(request.operationKey, suffix);
 		const subArgs = { operationKey: subKey, command, timeoutMs };
@@ -607,7 +569,7 @@ export async function runCodingPreflightChecks(options: {
 					target,
 					requiresCompanyRevision: false,
 				},
-				authorize: (_operation, admitted, signal) => gateway.authorize(scope, admitted, signal),
+				authorize: (_operation, admitted, authSignal) => gateway.authorize(scope, admitted, authSignal),
 				perform: async (_operation, receipt) => {
 					const started = checkedReceipt(
 						await gateway.start(
@@ -621,15 +583,38 @@ export async function runCodingPreflightChecks(options: {
 					if (started.state === "running") startedRunningId = started.commandId;
 					return { content: { kind: "text", value: cloudToolJsonText(started) } };
 				},
-				signal: context.signal,
+				signal,
 				...(childObservation ? { observation: childObservation } : {}),
 			});
 		} catch (error) {
-			if (context.signal.aborted && startedRunningId !== null) await cancelOnAbort(suffix, startedRunningId);
+			if (signal.aborted && startedRunningId !== null) await cancelOnAbort(suffix, startedRunningId);
 			throw error;
 		}
 		if (content.kind !== "text") throw new Error("Coding command result differs");
 		return parseCloudCodingCommandReceipt(JSON.parse(content.value));
+	};
+
+	const authorityTtlMs = Math.min(AUTHORITY_COALESCE_TTL_MS, Math.max(basePollMs * 3, 250));
+	let lastAuthorityCheckedAt = 0;
+	let authorityInFlight: Promise<void> | undefined;
+	const checkAuthorityCoalesced = async (force = false): Promise<void> => {
+		if (!force && lastAuthorityCheckedAt > 0 && Date.now() - lastAuthorityCheckedAt < authorityTtlMs) return;
+		if (authorityInFlight) return authorityInFlight;
+		const pendingCheck = checkAuthority(context).then(
+			() => {
+				lastAuthorityCheckedAt = Date.now();
+			},
+			(error) => {
+				lastAuthorityCheckedAt = 0;
+				throw error;
+			},
+		);
+		authorityInFlight = pendingCheck;
+		try {
+			await pendingCheck;
+		} finally {
+			if (authorityInFlight === pendingCheck) authorityInFlight = undefined;
+		}
 	};
 
 	const readReceipt = async (
@@ -679,14 +664,16 @@ export async function runCodingPreflightChecks(options: {
 		initial: CloudCodingCommandReceipt,
 		timeoutMs: number,
 		stopSignal: AbortSignal,
+		execSignal: AbortSignal = context.signal,
+		skipAuthority = false,
 	): Promise<{ receipt: CloudCodingCommandReceipt; timedOut: boolean; cancelledByWave: boolean }> => {
 		let current = initial;
 		const deadline = Date.now() + timeoutMs + timeoutGraceMs;
 		let delay = basePollMs;
 		while (current.state === "running") {
-			if (context.signal.aborted) {
+			if (execSignal.aborted) {
 				await cancelOnAbort(suffix, current.commandId);
-				context.signal.throwIfAborted();
+				execSignal.throwIfAborted();
 			}
 			if (stopSignal.aborted) {
 				const cancelled = await cancelBestEffort(suffix, current.commandId);
@@ -708,7 +695,7 @@ export async function runCodingPreflightChecks(options: {
 			try {
 				await cloudControlPause(Math.min(delay, remaining), stopSignal);
 			} catch (error) {
-				if (context.signal.aborted) {
+				if (execSignal.aborted) {
 					await cancelOnAbort(suffix, current.commandId);
 					throw error;
 				}
@@ -721,14 +708,10 @@ export async function runCodingPreflightChecks(options: {
 			}
 			delay = Math.min(maxPollMs, Math.max(basePollMs, Math.round(delay * 1.5)));
 			try {
-				await checkAuthority(context);
-				current = await readReceipt(
-					current.commandId,
-					{ offset: current.log.totalBytes, limit: 4 },
-					context.signal,
-				);
+				if (!skipAuthority) await checkAuthorityCoalesced();
+				current = await readReceipt(current.commandId, { offset: current.log.totalBytes, limit: 4 }, execSignal);
 			} catch (error) {
-				if (context.signal.aborted) await cancelOnAbort(suffix, current.commandId);
+				if (execSignal.aborted) await cancelOnAbort(suffix, current.commandId);
 				throw error;
 			}
 		}
@@ -736,32 +719,53 @@ export async function runCodingPreflightChecks(options: {
 	};
 
 	const finish = async (text: string): Promise<CloudToolContent> => {
-		await checkAuthority(context);
+		await checkAuthorityCoalesced(true);
 		return { kind: "text", value: text };
 	};
 
 	const cleanHash = request.cleanCopy
 		? createHash("sha256").update(request.operationKey, "utf8").digest("hex").slice(0, 16)
 		: undefined;
+	let cleanSetupStarted = false;
 	let cleanWorkDir: string | undefined;
 	let cleanCopyMeta: { readonly commit: string; readonly uncommittedChangesIgnored: boolean } | undefined;
 
 	const cleanupCleanCopy = async (): Promise<void> => {
-		if (!cleanHash || cleanWorkDir === undefined || context.signal.aborted) return;
+		if (!cleanHash || (!cleanSetupStarted && cleanWorkDir === undefined)) return;
+		const cleanupController = new AbortController();
+		const timer = setTimeout(
+			() => cleanupController.abort(new DOMException("Clean copy cleanup timed out", "TimeoutError")),
+			CLEANUP_ON_ABORT_MS,
+		);
+		timer.unref?.();
+		const signal = context.signal.aborted
+			? cleanupController.signal
+			: AbortSignal.any([context.signal, cleanupController.signal]);
 		try {
 			const dropped = await startSubCommand(
 				"clean-drop",
 				buildCleanCopyDropCommand(cleanHash),
-				READ_CHECKS_TIMEOUT_MS,
+				Math.min(READ_CHECKS_TIMEOUT_MS, CLEANUP_ON_ABORT_MS),
+				signal,
 			);
-			await waitUntilDone("clean-drop", dropped, READ_CHECKS_TIMEOUT_MS, context.signal);
+			await waitUntilDone(
+				"clean-drop",
+				dropped,
+				Math.min(READ_CHECKS_TIMEOUT_MS, CLEANUP_ON_ABORT_MS),
+				signal,
+				signal,
+				context.signal.aborted,
+			);
 		} catch {
 			return;
+		} finally {
+			clearTimeout(timer);
 		}
 	};
 
 	try {
 		if (cleanHash) {
+			cleanSetupStarted = true;
 			const setupStarted = await startSubCommand(
 				"clean-setup",
 				buildCleanCopySetupCommand(cleanHash),
@@ -1108,22 +1112,30 @@ export async function runCodingPreflightChecks(options: {
 						}
 					}
 					if (!activeExclusive) {
-						for (const name of [...pending]) {
-							if (stoppedByFailure || waveAbort.signal.aborted) break;
+						let readyExclusive: CodePreflightCheck | undefined;
+						const readyBatch: CodePreflightCheck[] = [];
+						for (const name of pending) {
 							const deps = depsByName.get(name) ?? [];
 							if (!deps.every((dep) => outcomes.get(dep)?.status === "passed")) continue;
 							const check = checkByName.get(name)!;
 							if (check.exclusive === true) {
-								if (running.size === 0) {
-									pending.delete(name);
-									await startCheck(check);
-									break;
-								}
-								continue;
+								readyExclusive ??= check;
+							} else if (!readyExclusive && running.size + readyBatch.length < maxConcurrent) {
+								readyBatch.push(check);
 							}
-							if (running.size >= maxConcurrent) break;
-							pending.delete(name);
-							await startCheck(check);
+						}
+						if (readyExclusive) {
+							if (running.size === 0) {
+								pending.delete(readyExclusive.name);
+								await startCheck(readyExclusive);
+							}
+						} else if (readyBatch.length > 0) {
+							for (const check of readyBatch) pending.delete(check.name);
+							const started = await Promise.allSettled(readyBatch.map((check) => startCheck(check)));
+							const failedStart = started.find(
+								(entry): entry is PromiseRejectedResult => entry.status === "rejected",
+							);
+							if (failedStart) throw failedStart.reason;
 						}
 					}
 				}

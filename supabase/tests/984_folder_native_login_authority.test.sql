@@ -373,8 +373,8 @@ do $$
 declare v_session uuid := current_setting('qorpera_test.nl_session')::uuid; v_version bigint; v_result jsonb;
 begin
 	v_version := (public.qorpera_get_session_model(v_session) ->> 'version')::bigint;
-	v_result := public.qorpera_set_session_model(v_session, 'gpt-6-astra', v_version);
-	if v_result ->> 'model_id' <> 'gpt-6-astra' then raise exception 'a contributor could not choose the model: %', v_result; end if;
+	v_result := public.qorpera_set_session_model(v_session, 'gpt-6.3-astra', v_version);
+	if v_result ->> 'model_id' <> 'gpt-6.3-astra' then raise exception 'a contributor could not choose the model: %', v_result; end if;
 	v_result := public.qorpera_set_session_service_tier(v_session, 'standard', v_version + 1);
 	if (v_result ->> 'version')::bigint <> v_version + 2 then
 		raise exception 'a contributor could not choose the speed: %', v_result; end if;
@@ -382,13 +382,13 @@ begin
 end $$;
 reset role;
 select set_config('qorpera_test.nl_choice', pg_temp.nl_choice(), true) \g /dev/null
-select pg_temp.base_assert(current_setting('qorpera_test.nl_choice') = format('gpt-6-astra/standard/%s/%s',
+select pg_temp.base_assert(current_setting('qorpera_test.nl_choice') = format('gpt-6.3-astra/standard/%s/%s',
 	current_setting('qorpera_test.nl_version'), '92400000-0000-4000-8000-000000000002'),
 	'the contributor''s choice is stored: ' || current_setting('qorpera_test.nl_choice'));
 select pg_temp.base_claims('authenticated', '92400000-0000-4000-8000-000000000003');
 set local role authenticated;
 select pg_temp.base_assert(public.qorpera_get_session_model(current_setting('qorpera_test.nl_session')::uuid) ->> 'model_id'
-	= 'gpt-6-astra', 'a viewer reads the conversation''s model');
+	= 'gpt-6.3-astra', 'a viewer reads the conversation''s model');
 select pg_temp.base_error(format('select public.qorpera_set_session_model(%L, %L, %s)', current_setting('qorpera_test.nl_session'),
 	'gpt-6-sol', current_setting('qorpera_test.nl_version')), '42501', 'Conversation model unavailable');
 select pg_temp.base_error(format('select public.qorpera_set_session_service_tier(%L, %L, %s)', current_setting('qorpera_test.nl_session'),

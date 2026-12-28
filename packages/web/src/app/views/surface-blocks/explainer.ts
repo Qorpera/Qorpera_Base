@@ -4,6 +4,7 @@ import { h } from "../../../ui/dom.ts";
 import { framePage } from "../../../ui/page-frame.ts";
 import { t } from "../../../ui/preferences.ts";
 import { loadStudioExplainerEngine } from "../studio-explainer-engine.ts";
+import { bytesToBlobPart } from "../surface-studio-shared.ts";
 import type { StudioBinaryReader } from "../surface-studio-stage.ts";
 import {
 	folderRelative,
@@ -15,12 +16,14 @@ import {
 	sectionHead,
 	surfaceGlobFinds,
 } from "./context.ts";
+import { expandButton, type StudioFullscreen } from "./fullscreen.ts";
 
 const SCENES_FILE_RE = /\.js$/i;
 const CAPTION_HASH_RE = /^[0-9a-f]{8}$/;
 const CLIP_AUDIO_EXTS = new Set(["wav", "mp4", "m4a", "mp3", "webm"]);
 const CLIP_MAX_SECONDS = 60;
 const MAX_CLIPS = 400;
+const CLIP_LOAD_CONCURRENCY = 4;
 
 interface ExplainerClipMeta {
 	readonly caption: string;
@@ -46,6 +49,7 @@ interface MountedExplainer {
 	readonly meta: HTMLElement;
 	readonly items: readonly ExplainerItem[];
 	readonly signature: string;
+	readonly heading: string;
 }
 
 function explainerSignature(item: ExplainerItem): string {
@@ -136,16 +140,17 @@ function parseClipsJson(text: string | undefined): ExplainerClipMeta[] {
 }
 
 function parseExplainerTitle(metaText: string | undefined, dir: string, folderRoot: string): string {
-	if (metaText) {
-		try {
-			const parsed: unknown = JSON.parse(metaText);
-			if (isPlainRecord(parsed) && typeof parsed.title === "string" && parsed.title.trim()) {
-				return parsed.title.trim().slice(0, 120);
-			}
-		} catch {}
+	const fallback = dir && dir !== folderRoot ? readableName(dir) : t("Breakdowns");
+	if (!metaText) return fallback;
+	try {
+		const parsed: unknown = JSON.parse(metaText);
+		if (isPlainRecord(parsed) && typeof parsed.title === "string" && parsed.title.trim()) {
+			return parsed.title.trim().slice(0, 120);
+		}
+	} catch {
+		return fallback;
 	}
-	if (dir && dir !== folderRoot) return readableName(dir);
-	return t("Breakdowns");
+	return fallback;
 }
 
 function matchingScenePaths(block: SurfaceExplainerBlock, ctx: SurfaceBlockContext): string[] {
@@ -160,6 +165,13 @@ function matchingScenePaths(block: SurfaceExplainerBlock, ctx: SurfaceBlockConte
 	});
 	paths.sort((a, b) => a.localeCompare(b));
 	return paths;
+}
+
+export function explainerHasItems(block: SurfaceExplainerBlock, ctx: SurfaceBlockContext): boolean {
+	for (const path of matchingScenePaths(block, ctx)) {
+		if ((ctx.text(path).value ?? "").trim().length > 0) return true;
+	}
+	return false;
 }
 
 export function explainerClaimedPaths(block: SurfaceExplainerBlock, ctx: SurfaceBlockContext): string[] {
@@ -246,20 +258,23 @@ function buildExplainerDocument(
 export class SurfaceExplainers {
 	readonly #read: StudioBinaryReader;
 	readonly #signal: AbortSignal;
+	readonly #fullscreen: StudioFullscreen;
 	readonly #selected = new Map<string, string>();
 	readonly #mounted = new Map<string, MountedExplainer>();
 
-	constructor(read: StudioBinaryReader, signal: AbortSignal) {
+	constructor(read: StudioBinaryReader, signal: AbortSignal, fullscreen: StudioFullscreen) {
 		this.#read = read;
 		this.#signal = signal;
+		this.#fullscreen = fullscreen;
 		signal.addEventListener("abort", () => this.dispose(), { once: true });
 	}
 
-	prepare(key: string, block: SurfaceExplainerBlock, ctx: SurfaceBlockContext): SurfaceBlockPrepared {
+	prepare(key: string, block: SurfaceExplainerBlock, ctx: SurfaceBlockContext, alone = true): SurfaceBlockPrepared {
 		const items = collectItems(block, ctx);
 		const heading = block.heading ? ctx.words(block.heading) : "";
 		if (items.length === 0) {
 			this.#unmount(key);
+			if (!alone) return { filled: false, pieces: [] };
 			return {
 				filled: false,
 				pieces: [
@@ -316,8 +331,8 @@ export class SurfaceExplainers {
 							}
 							if (heading) prev.section.insertBefore(sectionHead(heading, false), prev.meta);
 							if (switcher) prev.section.insertBefore(switcher, prev.meta);
-							this.#renderMeta(prev.meta, active);
-							this.#mounted.set(key, { ...prev, items });
+							this.#renderMeta(prev.meta, active, prev.frame, prev.stage, heading);
+							this.#mounted.set(key, { ...prev, items, heading });
 							return prev.section;
 						}
 						const meta = h("div", { class: "studio-explainer-head" });
@@ -334,7 +349,7 @@ export class SurfaceExplainers {
 							meta,
 							stage,
 						);
-						this.#mount(key, items, active, signature, section, meta, stage);
+						this.#mount(key, items, active, signature, section, meta, stage, heading);
 						return section;
 					},
 				},
@@ -357,7 +372,16 @@ export class SurfaceExplainers {
 		}
 		mounted.section.classList.toggle("is-changed", next.changed);
 		mounted.section.dataset.file = next.path;
-		this.#mount(key, mounted.items, next, explainerSignature(next), mounted.section, mounted.meta, mounted.stage);
+		this.#mount(
+			key,
+			mounted.items,
+			next,
+			explainerSignature(next),
+			mounted.section,
+			mounted.meta,
+			mounted.stage,
+			mounted.heading,
+		);
 		return true;
 	}
 
@@ -369,6 +393,7 @@ export class SurfaceExplainers {
 
 	deactivate(): void {
 		for (const mounted of this.#mounted.values()) {
+			this.#fullscreen.closeIfHosting(mounted.frame.frame);
 			mounted.loadAbort.abort();
 			mounted.frame.dispose();
 		}
@@ -383,19 +408,25 @@ export class SurfaceExplainers {
 	#unmount(key: string): void {
 		const mounted = this.#mounted.get(key);
 		if (!mounted) return;
+		this.#fullscreen.closeIfHosting(mounted.frame.frame);
 		mounted.loadAbort.abort();
 		mounted.frame.dispose();
 		this.#mounted.delete(key);
 	}
 
-	#renderMeta(meta: HTMLElement, item: ExplainerItem): void {
+	#renderMeta(meta: HTMLElement, item: ExplainerItem, frame: AppFrame, stage: HTMLElement, heading: string): void {
+		const duplicateTitle =
+			heading.trim().length > 0 && heading.trim().toLowerCase() === item.title.trim().toLowerCase();
+		const expand = expandButton(item.title, () =>
+			this.#fullscreen.openHosted(item.title, frame.frame, stage, "frame"),
+		);
 		meta.replaceChildren(
 			h(
 				"div",
-				{ class: "studio-section-head" },
-				h("h3", null, item.title),
-				h("code", { class: "studio-file-tag" }, item.path),
+				{ class: `studio-section-head${duplicateTitle && !item.changed ? " is-actions-only" : ""}` },
+				duplicateTitle ? null : h("h3", null, item.title),
 				item.changed ? h("span", { class: "studio-changed-pill" }, t("Updated")) : null,
+				expand,
 			),
 		);
 	}
@@ -408,9 +439,9 @@ export class SurfaceExplainers {
 		section: HTMLElement,
 		meta: HTMLElement,
 		stage: HTMLElement,
+		heading: string,
 	): void {
 		this.#unmount(key);
-		this.#renderMeta(meta, item);
 		const loadAbort = new AbortController();
 		const onGlobalAbort = () => loadAbort.abort();
 		if (this.#signal.aborted) {
@@ -423,6 +454,7 @@ export class SurfaceExplainers {
 		}
 		const showError = () => {
 			if (loadAbort.signal.aborted) return;
+			this.#fullscreen.closeIfHosting(frame.frame);
 			stage.replaceChildren(h("p", { class: "studio-html-fallback" }, t("Breakdown could not load.")));
 		};
 		const pagePromise = this.#buildPage(item, loadAbort.signal);
@@ -434,8 +466,9 @@ export class SurfaceExplainers {
 			showError,
 			{ again: true },
 		);
+		this.#renderMeta(meta, item, frame, stage, heading);
 		stage.replaceChildren(frame.frame);
-		this.#mounted.set(key, { frame, loadAbort, section, stage, meta, items, signature });
+		this.#mounted.set(key, { frame, loadAbort, section, stage, meta, items, signature, heading });
 	}
 
 	async #buildPage(item: ExplainerItem, signal: AbortSignal): Promise<FramedPage> {
@@ -444,18 +477,28 @@ export class SurfaceExplainers {
 		if (!engineJs) throw new Error("Explainer engine unavailable");
 		const files: [string, Blob][] = [];
 		const audioTags: string[] = [];
-		const loaded = await Promise.all(
-			item.clips.map(async (clip) => {
-				const ref = item.voiceBinaries[clip.file];
-				if (!ref) return null;
-				try {
-					const bytes = await this.#read(ref, signal);
-					if (signal.aborted) return null;
-					const token = `qorpera-file-${ref.fileSha256.slice(0, 32)}-${fileExtToken(clip.file)}`;
-					const blob = new Blob([bytes.slice()], { type: audioMimeFor(clip.file, ref.mediaType) });
-					return { clip, token, blob };
-				} catch {
-					return null;
+		type LoadedClip = { readonly clip: ExplainerClipMeta; readonly token: string; readonly blob: Blob };
+		const loaded = new Array<LoadedClip | null>(item.clips.length).fill(null);
+		let cursor = 0;
+		const workerCount = Math.min(CLIP_LOAD_CONCURRENCY, item.clips.length);
+		await Promise.all(
+			Array.from({ length: workerCount }, async () => {
+				while (!signal.aborted) {
+					const idx = cursor;
+					cursor += 1;
+					if (idx >= item.clips.length) return;
+					const clip = item.clips[idx]!;
+					const ref = item.voiceBinaries[clip.file];
+					if (!ref) continue;
+					try {
+						const bytes = await this.#read(ref, signal);
+						if (signal.aborted) return;
+						const token = `qorpera-file-${ref.fileSha256.slice(0, 32)}-${fileExtToken(clip.file)}`;
+						const blob = new Blob([bytesToBlobPart(bytes)], { type: audioMimeFor(clip.file, ref.mediaType) });
+						loaded[idx] = { clip, token, blob };
+					} catch {
+						loaded[idx] = null;
+					}
 				}
 			}),
 		);

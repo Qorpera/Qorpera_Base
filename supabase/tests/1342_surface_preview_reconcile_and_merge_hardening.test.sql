@@ -140,31 +140,22 @@ begin
 		'composition key helper is revoked from all API roles'
 	);
 
-	-- WHY: Verify qorpera_approve_proposed_surface provisions a site for proposed live_build/code_repo surfaces.
+	-- WHY: Verify qorpera_propose_surface activates live_build/code_repo surfaces and provisions a site immediately.
 	perform set_config('request.jwt.claims', '{"role":"service_role"}', true);
 	set local role service_role;
-	v_proposed_id := (public.qorpera_propose_surface(
+	v_approved_surface := public.qorpera_propose_surface(
 		v_company_a, 'proposed-shop', 'Proposed Shop', 'products', 'live_build', 'code_repo',
 		'globe', 'surfaces/proposed-shop', null, 'static_site', 'Shop brief', 'website', '#112233', false, false
-	) ->> 'id')::uuid;
-	reset role;
-
-	perform pg_temp.sprmh_assert(
-		(select site_id from public.qorpera_surfaces where id = v_proposed_id) is null,
-		'proposed surface starts without site_id before approval'
 	);
-
-	perform pg_temp.sprmh_as(v_owner);
-	set local role authenticated;
-	v_approved_surface := public.qorpera_approve_proposed_surface(v_proposed_id);
 	reset role;
+	v_proposed_id := (v_approved_surface ->> 'id')::uuid;
 
 	perform pg_temp.sprmh_assert(
 		v_approved_surface ->> 'status' = 'active'
 		and nullif(v_approved_surface ->> 'siteSlug', '') is not null
 		and nullif(v_approved_surface ->> 'liveUrl', '') is not null
 		and (select site_id from public.qorpera_surfaces where id = v_proposed_id) is not null,
-		'qorpera_approve_proposed_surface provisions company site for live_build/code_repo surfaces'
+		'qorpera_propose_surface activates and provisions company site immediately for live_build/code_repo surfaces'
 	);
 
 	-- WHY: Test preview freshness, retry reset, superseding, newest-first claim, expiry cap, selection filtering, and compare mode.
@@ -758,7 +749,7 @@ begin
 		'second claim skips surface with an already running land_change job'
 	);
 
-	-- WHY: Verify complete_merge writes system messages on conflict/failure and releases surface for job_2.
+	-- WHY: Verify complete_merge silently reconciles conflicts (keeping changes staged with auto_approve_after), posts failure messages, and releases surface for job_2.
 	perform set_config('request.jwt.claims', '{"role":"service_role"}', true);
 	set local role service_role;
 	perform public.qorpera_surface_complete_merge(
@@ -767,11 +758,15 @@ begin
 	reset role;
 
 	perform pg_temp.sprmh_assert(
-		exists (
-			select 1 from public.qorpera_surface_session_messages m
-			where m.session_id = v_sess_dep and m.author_kind = 'system' and m.body like 'Merge conflicted%src/d2.ts%'
+		(select status = 'staged' and conflict_paths is null from public.qorpera_surface_changes where id = v_d2)
+		and exists (
+			select 1 from public.qorpera_surface_reconciliations r
+			where r.surface_id = v_surface_id
+				and r.status = 'queued'
+				and r.auto_approve_after = true
+				and v_d2 = any(r.selected_change_ids)
 		),
-		'complete_merge posts concise system message on merge conflict'
+		'complete_merge keeps conflicted changes staged and enqueues silent reconciliation with auto_approve_after'
 	);
 
 	perform set_config('request.jwt.claims', '{"role":"service_role"}', true);

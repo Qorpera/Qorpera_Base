@@ -3,7 +3,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const DEFAULT_MAX_LOG_DEPLOYMENTS: usize = 256;
+pub const DEFAULT_MAX_LOG_DEPLOYMENTS: usize = 2048;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LogEntry {

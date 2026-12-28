@@ -17,7 +17,7 @@ import {
 	parseCompanyPresenceRoutes,
 } from "@qorpera/cloud-client/company-path-presence";
 import { PresenceSignatures } from "@qorpera/cloud-client/presence-signatures";
-import type { RealtimeChannel, SupabaseClient } from "@supabase/supabase-js";
+import type { RealtimeChannel, RealtimeClient } from "@supabase/realtime-js";
 import { withAbortScopes } from "./abort-scope.ts";
 import type { CloudCompanyPathControl, CloudCompanyPathRpc } from "./cloud-company-path-gateway.ts";
 import {
@@ -27,9 +27,8 @@ import {
 	parseCloudNativeToolBinding,
 } from "./cloud-native-tool-authority.ts";
 
-type PresenceClient = Pick<SupabaseClient, "channel" | "removeChannel">;
+type PresenceClient = Pick<RealtimeClient, "channel" | "removeChannel">;
 export interface CloudCompanyPathPresence {
-	/** Publishes this claim and waits for a fresh observation of `path`. */
 	observe(
 		path: string,
 		extent: CompanyPathExtent,
@@ -44,9 +43,7 @@ export type CloudCompanyPathPresenceFactory = (
 	signal: AbortSignal,
 ) => CloudCompanyPathPresence | undefined;
 
-/** One observation's deadline: past it, presence is reported unavailable. */
 const OBSERVATION_DEADLINE_MS = 2000;
-/** Every publisher renews its signed statement this often; a statement lives COMPANY_PATH_PRESENCE_TTL_MS. */
 const RENEWAL_MS = 10_000;
 
 function unavailableView(path: string): CompanyPathPresenceView {
@@ -58,7 +55,6 @@ function unavailableView(path: string): CompanyPathPresenceView {
 	};
 }
 
-/** Presence cannot hold up canonical work or turn startup. */
 export async function observeCloudCompanyPathPresence(
 	presence: CloudCompanyPathPresence | undefined,
 	path: string,
@@ -89,22 +85,23 @@ interface Claim {
 	activity: CompanyPathActivity;
 }
 
-/** Host-owned, lossy observation. No RPC result or presence signature is an
- * effect grant; canonical reads/writes still use the Company File gateway.
- * The channel contains opaque path tokens and no filenames or native binding.
- */
 export class CloudNativeCompanyPresence implements CloudCompanyPathPresence {
 	readonly #binding: CloudNativeToolBinding;
 	readonly #identity: CloudNativeToolIdentity;
 	readonly #control: CloudCompanyPathControl;
-	readonly #client: PresenceClient;
+	readonly #clientFactory: () => PresenceClient;
+	readonly #lazy: boolean;
+	#client: PresenceClient | undefined;
 	readonly #stop = new AbortController();
 	readonly #parentSignal: AbortSignal;
 	readonly #signal: AbortSignal;
 	readonly #signatures = new PresenceSignatures();
 	readonly #clientId = crypto.randomUUID();
-	readonly #timer: ReturnType<typeof setInterval>;
+	#timer: ReturnType<typeof setInterval> | undefined;
+	#idleTimer: ReturnType<typeof setTimeout> | undefined;
 	readonly #onParentAbort: () => void;
+	#activated = false;
+	#registered = false;
 	#channel: RealtimeChannel | undefined;
 	#connected = false;
 	#closed = false;
@@ -112,6 +109,7 @@ export class CloudNativeCompanyPresence implements CloudCompanyPathPresence {
 	#pending: Promise<void> | undefined;
 	#claims: Claim[] = [];
 	#revision = 0;
+	#publishedRevision = 0;
 	#sequence = 0;
 	#registration: CompanyPresenceIdentity | undefined;
 	#statements: CompanyPathPresenceWire[] = [];
@@ -122,15 +120,23 @@ export class CloudNativeCompanyPresence implements CloudCompanyPathPresence {
 		binding: CloudNativeToolBinding;
 		identity: CloudNativeToolIdentity;
 		control: CloudCompanyPathControl;
-		client: PresenceClient;
+		client: PresenceClient | (() => PresenceClient);
 		signal: AbortSignal;
+		lazy?: boolean;
 	}) {
 		if (options.identity.audienceKind !== "company" || options.identity.runId !== options.binding.runId)
 			throw new Error("INVALID_NATIVE_PRESENCE_AUDIENCE");
 		this.#binding = parseCloudNativeToolBinding(options.binding);
 		this.#identity = Object.freeze({ ...options.identity });
 		this.#control = options.control;
-		this.#client = options.client;
+		this.#lazy = options.lazy === true;
+		if (typeof options.client === "function") {
+			this.#clientFactory = options.client;
+		} else {
+			const fixed = options.client;
+			this.#client = fixed;
+			this.#clientFactory = () => fixed;
+		}
 		this.#parentSignal = options.signal;
 		this.#signal = this.#stop.signal;
 		this.#onParentAbort = () => {
@@ -142,12 +148,55 @@ export class CloudNativeCompanyPresence implements CloudCompanyPathPresence {
 		} else {
 			this.#parentSignal.addEventListener("abort", this.#onParentAbort, { once: true });
 		}
+		if (!this.#lazy) {
+			this.#activate();
+			if (this.#signal.aborted) void this.close();
+			else void this.#refresh();
+		} else if (this.#signal.aborted) {
+			void this.close();
+		}
+	}
+
+	#activate(): void {
+		if (this.#activated || this.#closed) return;
+		this.#activated = true;
+		if (this.#lazy) return;
 		this.#timer = setInterval(() => {
 			void this.#refresh();
 		}, RENEWAL_MS);
 		this.#timer.unref?.();
-		if (this.#signal.aborted) void this.close();
-		else void this.#refresh();
+	}
+
+	#clearIdleTimer(): void {
+		if (!this.#idleTimer) return;
+		clearTimeout(this.#idleTimer);
+		this.#idleTimer = undefined;
+	}
+
+	#scheduleIdleDisconnect(): void {
+		if (!this.#lazy || this.#closed) return;
+		this.#clearIdleTimer();
+		this.#idleTimer = setTimeout(() => {
+			this.#idleTimer = undefined;
+			if (this.#closed || this.#pending) return;
+			this.#registration = undefined;
+			this.#claims = [];
+			if (this.#channel) this.#disconnect(this.#channel);
+			if (this.#registered) {
+				this.#registered = false;
+				void this.#call(
+					"qorpera_native_presence_forget",
+					{ p_binding: this.#binding, p_client_id: this.#clientId },
+					new AbortController().signal,
+				).catch(() => undefined);
+			}
+		}, COMPANY_PATH_PRESENCE_TTL_MS);
+		this.#idleTimer.unref?.();
+	}
+
+	#presenceClient(): PresenceClient {
+		if (!this.#client) this.#client = this.#clientFactory();
+		return this.#client;
 	}
 
 	#call(method: CloudCompanyPathRpc, args: Record<string, unknown>, signal = this.#signal): Promise<unknown> {
@@ -196,13 +245,12 @@ export class CloudNativeCompanyPresence implements CloudCompanyPathPresence {
 			if (metas.length > 4) this.#truncated = true;
 			for (const meta of metas.slice(0, 4)) {
 				try {
-					// Supabase adds presence_ref; it is transport metadata, not signed data.
 					const { presence_ref: _ref, ...payload } = meta;
 					const value = parseCompanyPathPresence(payload);
 					if (value.clientId === clientId && clientId !== this.#clientId && this.#current(value))
 						this.#statements.push(value);
 				} catch {
-					/* Other member signals share this channel. */
+					void 0;
 				}
 			}
 		}
@@ -212,31 +260,111 @@ export class CloudNativeCompanyPresence implements CloudCompanyPathPresence {
 		this.#channel = undefined;
 		this.#connected = false;
 		this.#statements = [];
-		void this.#client.removeChannel(channel).catch(() => undefined);
+		if (this.#client) void this.#client.removeChannel(channel).catch(() => undefined);
 	}
-	#refresh(): Promise<void> {
-		if (this.#pending) return this.#pending;
+	#awaitPending(pending: Promise<void>, signal: AbortSignal): Promise<void> {
+		if (signal === this.#signal) return pending;
+		if (signal.aborted) return Promise.reject(signal.reason ?? new Error("NATIVE_PRESENCE_ABORTED"));
+		return new Promise<void>((resolve, reject) => {
+			const onAbort = (): void => reject(signal.reason ?? new Error("NATIVE_PRESENCE_ABORTED"));
+			signal.addEventListener("abort", onAbort, { once: true });
+			pending.then(
+				() => {
+					signal.removeEventListener("abort", onAbort);
+					resolve();
+				},
+				(error) => {
+					signal.removeEventListener("abort", onAbort);
+					reject(error);
+				},
+			);
+		});
+	}
+	#refresh(signal = this.#signal): Promise<void> {
+		if (this.#pending) return this.#awaitPending(this.#pending, signal);
 		if (this.#closed) return Promise.resolve();
-		this.#pending = this.#tick()
+		const pending = this.#tick(signal)
 			.catch(() => {
 				this.#registration = undefined;
 				if (this.#channel) this.#disconnect(this.#channel);
+				if (this.#lazy && !this.#closed) {
+					this.#clearIdleTimer();
+					if (this.#registered) {
+						this.#registered = false;
+						void this.#call(
+							"qorpera_native_presence_forget",
+							{ p_binding: this.#binding, p_client_id: this.#clientId },
+							new AbortController().signal,
+						).catch(() => undefined);
+					}
+				}
 			})
 			.finally(() => {
-				this.#pending = undefined;
+				if (this.#pending === pending) this.#pending = undefined;
 			});
-		return this.#pending;
+		this.#pending = pending;
+		return pending;
 	}
-	async #tick(): Promise<void> {
+	#subscribe(next: RealtimeChannel, signal: AbortSignal): Promise<void> {
+		return new Promise<void>((resolve, reject) => {
+			let settled = false;
+			const finish = (error?: Error): void => {
+				if (settled) return;
+				settled = true;
+				clearTimeout(deadline);
+				signal.removeEventListener("abort", onAbort);
+				if (error) reject(error);
+				else resolve();
+			};
+			const onAbort = (): void => {
+				this.#disconnect(next);
+				finish(new Error("NATIVE_PRESENCE_SUBSCRIBE_ABORTED"));
+			};
+			const deadline = setTimeout(() => {
+				this.#disconnect(next);
+				finish(new Error("NATIVE_PRESENCE_SUBSCRIBE_TIMEOUT"));
+			}, OBSERVATION_DEADLINE_MS);
+			deadline.unref?.();
+			if (signal.aborted) {
+				onAbort();
+				return;
+			}
+			signal.addEventListener("abort", onAbort, { once: true });
+			next.subscribe((status) => {
+				if (this.#closed || next !== this.#channel) {
+					finish(new Error("NATIVE_PRESENCE_CHANNEL_CLOSED"));
+					return;
+				}
+				if (status === "SUBSCRIBED") {
+					this.#connected = true;
+					this.#readState(next);
+					if (!settled) {
+						finish();
+					} else {
+						void this.#publish(this.#signal).catch(() => this.#disconnect(next));
+					}
+				} else if (status === "CLOSED" || status === "CHANNEL_ERROR" || status === "TIMED_OUT") {
+					this.#disconnect(next);
+					finish(new Error(`NATIVE_PRESENCE_${status}`));
+				}
+			});
+		});
+	}
+	async #tick(signal: AbortSignal): Promise<void> {
 		const publicKey = await this.#signatures.publicKey();
-		this.#signal.throwIfAborted();
+		signal.throwIfAborted();
 		const identity = parseCompanyPresenceIdentity(
-			await this.#call("qorpera_native_presence_register", {
-				p_binding: this.#binding,
-				p_client_id: this.#clientId,
-				p_public_key: publicKey,
-			}),
+			await this.#call(
+				"qorpera_native_presence_register",
+				{
+					p_binding: this.#binding,
+					p_client_id: this.#clientId,
+					p_public_key: publicKey,
+				},
+				signal,
+			),
 		);
+		this.#registered = true;
 		if (
 			identity.companyId !== this.#identity.companyId ||
 			identity.environmentId !== this.#identity.environmentId ||
@@ -249,26 +377,23 @@ export class CloudNativeCompanyPresence implements CloudCompanyPathPresence {
 		)
 			throw new Error("NATIVE_PRESENCE_IDENTITY_CHANGED");
 		this.#registration = identity;
-		this.#signal.throwIfAborted();
+		signal.throwIfAborted();
 		if (!this.#channel) {
-			const next = this.#client.channel(`qorpera-presence-${identity.companyId}`, {
+			const next = this.#presenceClient().channel(`qorpera-presence-${identity.companyId}`, {
 				config: { private: true, presence: { key: this.#clientId }, broadcast: { self: false } },
 			});
 			this.#channel = next;
 			next.on("presence", { event: "sync" }, () => this.#readState(next));
-			next.subscribe((status) => {
-				if (this.#closed || next !== this.#channel) return;
-				if (status === "SUBSCRIBED") {
-					this.#connected = true;
-					this.#readState(next);
-					// Initial subscription can finish after this tick. Publish the latest claim.
-					void this.#publish().catch(() => this.#disconnect(next));
-				} else if (status === "CLOSED" || status === "CHANNEL_ERROR" || status === "TIMED_OUT")
-					this.#disconnect(next);
-			});
-		} else await this.#publish();
+			await this.#subscribe(next, signal);
+			signal.throwIfAborted();
+			await this.#publish(signal);
+			this.#readState(next);
+		} else {
+			await this.#publish(signal);
+			if (this.#channel) this.#readState(this.#channel);
+		}
 	}
-	async #publish(): Promise<void> {
+	async #publish(signal = this.#signal): Promise<void> {
 		const channel = this.#channel,
 			identity = this.#registration,
 			revision = this.#revision;
@@ -277,7 +402,7 @@ export class CloudNativeCompanyPresence implements CloudCompanyPathPresence {
 		const scope = claims.length
 			? await this.#scope(
 					claims.map((claim) => claim.path),
-					this.#signal,
+					signal,
 				)
 			: [];
 		const routes = new Map<string, CompanyPresenceRoute>();
@@ -306,8 +431,9 @@ export class CloudNativeCompanyPresence implements CloudCompanyPathPresence {
 		};
 		const signature = await this.#signatures.sign(companyPresenceBytes(statement));
 		if (revision !== this.#revision || this.#closed || channel !== this.#channel) return;
-		const tracked = await cloudToolRequest(() => channel.track({ ...statement, signature }), this.#signal, 3000);
+		const tracked = await cloudToolRequest(() => channel.track({ ...statement, signature }), signal, 3000);
 		if (tracked !== "ok") throw new Error("NATIVE_PRESENCE_PUBLISH_UNAVAILABLE");
+		this.#publishedRevision = revision;
 	}
 
 	async observe(
@@ -324,17 +450,21 @@ export class CloudNativeCompanyPresence implements CloudCompanyPathPresence {
 		};
 		try {
 			const paths = companyPresencePaths([path]);
+			this.#activate();
 			this.#claims = [{ path, extent, activity }];
-			this.#revision++;
-			await this.#refresh();
+			const targetRevision = ++this.#revision;
 			return await withAbortScopes([signal, this.#signal], async (combined) => {
-				// Own scope is a separate transaction from every publisher lookup.
+				const hadPending = this.#pending !== undefined;
+				await this.#refresh(combined);
+				if (hadPending && !this.#closed && this.#publishedRevision < targetRevision) {
+					await this.#refresh(combined);
+				}
 				const scoped = await this.#scope(paths, combined);
 				const channel = this.#channel;
 				if (!channel || !this.#connected || this.#closed) return result;
+				this.#readState(channel);
+				this.#scheduleIdleDisconnect();
 				const routes = scoped[0].routes;
-				// Verify the newest statement even when it no longer overlaps this path.
-				// Filtering first could revive an older signed claim after the agent moved.
 				const candidates = this.#statements.filter((value) => this.#current(value));
 				let partial = this.#truncated || candidates.length > 32;
 				const newest = new Map<
@@ -345,8 +475,6 @@ export class CloudNativeCompanyPresence implements CloudCompanyPathPresence {
 						allowed: CompanyPresencePathRoutes[];
 					}
 				>();
-				// Bound parallel lookups. Each authenticates one publisher and releases its
-				// SQL locks before another RPC; no transaction locks a pair of native runs.
 				for (let index = 0; index < Math.min(32, candidates.length); index += 4) {
 					await Promise.all(
 						candidates.slice(index, index + 4).map(async (statement) => {
@@ -425,7 +553,6 @@ export class CloudNativeCompanyPresence implements CloudCompanyPathPresence {
 							});
 					}
 				}
-				// Refresh receiver authorization after all asynchronous subject lookups.
 				const current = await this.#scope(paths, combined);
 				if (JSON.stringify(current) !== JSON.stringify(scoped) || this.#closed || channel !== this.#channel)
 					return { ...result, paths: [{ path, participants: [] }] };
@@ -446,16 +573,25 @@ export class CloudNativeCompanyPresence implements CloudCompanyPathPresence {
 		this.#parentSignal.removeEventListener("abort", this.#onParentAbort);
 		this.#stop.abort();
 		clearInterval(this.#timer);
+		this.#timer = undefined;
+		this.#clearIdleTimer();
 		const channel = this.#channel;
+		const client = this.#client;
+		const shouldCleanup = this.#registered || channel !== undefined || this.#pending !== undefined;
 		this.#channel = undefined;
 		this.#connected = false;
+		this.#registered = false;
 		this.#statements = [];
 		this.#claims = [];
+		// WHY: lazy instances that never observed skip registration, WS, and forget RPCs on ~99% of turns.
+		if (!shouldCleanup) {
+			this.#closing = Promise.resolve();
+			return this.#closing;
+		}
 		this.#closing = (async () => {
-			// It settles promptly once stopped: its requests share the aborted signal.
 			await this.#pending;
 			await Promise.allSettled([
-				...(channel ? [this.#client.removeChannel(channel)] : []),
+				...(channel && client ? [client.removeChannel(channel)] : []),
 				this.#call(
 					"qorpera_native_presence_forget",
 					{ p_binding: this.#binding, p_client_id: this.#clientId },

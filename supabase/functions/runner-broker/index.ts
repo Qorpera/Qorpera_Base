@@ -1,5 +1,5 @@
-import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2.112.3";
-import { createTimedFetch, DEFAULT_RPC_TIMEOUT_MS, preferredServiceKey, withAbortSignal } from "../_shared/http-guards.ts";
+import { DEFAULT_RPC_TIMEOUT_MS, jsonResponse, preferredServiceKey, sha256HexSync, withAbortSignal } from "../_shared/http-guards.ts";
+import { getCachedPostgrestClient } from "../_shared/postgrest-rpc.ts";
 import {
 	acquireNativeAuthorityWithRollback,
 	parseRunnerBrokerAuthorization,
@@ -8,36 +8,12 @@ import {
 	type RunnerBrokerRequest,
 } from "./runner-broker.ts";
 
-const UTF8_ENCODER = new TextEncoder();
-const timedFetch = createTimedFetch({ timeoutMs: DEFAULT_RPC_TIMEOUT_MS });
-let cachedClient: { readonly key: string; readonly client: SupabaseClient } | undefined;
-
-function getClient(supabaseUrl: string, serviceKey: string): SupabaseClient {
-	const key = `${supabaseUrl}\0${serviceKey}`;
-	if (cachedClient?.key === key) return cachedClient.client;
-	const client = createClient(supabaseUrl, serviceKey, {
-		auth: { autoRefreshToken: false, persistSession: false },
-		global: { fetch: timedFetch },
-	});
-	cachedClient = { key, client };
-	return client;
-}
-
-function jsonResponse(value: unknown, status = 200): Response {
-	return Response.json(value, { status, headers: { "cache-control": "no-store" } });
-}
-
-async function sha256(value: string): Promise<string> {
-	const digest = await crypto.subtle.digest("SHA-256", UTF8_ENCODER.encode(value));
-	return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
-}
-
 Deno.serve(async (request) => {
 	if (request.method !== "POST") return jsonResponse({ error: "Method not allowed" }, 405);
 	const supabaseUrl = Deno.env.get("SUPABASE_URL");
 	const serviceKey = preferredServiceKey((name) => Deno.env.get(name));
 	if (!supabaseUrl || !serviceKey) return jsonResponse({ error: "Runner broker is not configured" }, 503);
-	const client = getClient(supabaseUrl, serviceKey);
+	const client = getCachedPostgrestClient(supabaseUrl, serviceKey, { timeoutMs: DEFAULT_RPC_TIMEOUT_MS });
 
 	let action: RunnerBrokerRequest;
 	let sessionToken: string;
@@ -49,8 +25,8 @@ Deno.serve(async (request) => {
 	} catch {
 		return jsonResponse({ error: "Invalid runner broker request" }, 400);
 	}
-	const sessionTokenSha256 = await sha256(sessionToken);
-	const leaseTokenSha256 = await sha256(leaseToken);
+	const sessionTokenSha256 = sha256HexSync(sessionToken);
+	const leaseTokenSha256 = sha256HexSync(leaseToken);
 	const args: Record<string, unknown> = {
 		p_runner_id: action.runnerId,
 		p_session_token_sha256: sessionTokenSha256,

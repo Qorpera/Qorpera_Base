@@ -34,16 +34,6 @@ function ruleInput(label: string, value = ""): HTMLInputElement {
 	return input;
 }
 
-/**
- * Settings → Company → Agent rules (auto-review, kernel bundle v130), laid out as
- * Grok Bot's Auto-review rules: the form, then one table of every rule. Before
- * an agent acts outside the company (sends, buys, deletes, hires, sets up
- * routines), it checks these rules. A rule is one sentence, "When an agent
- * wants to …, it should: Ask first | Allow automatically". Every member writes
- * their own; owners and admins also write the company's, which everyone else
- * sees locked. A rule's sentence and outcome can be edited, not whom it applies
- * to (the kernel keeps a rule's scope).
- */
 export class RulesView {
 	readonly el = h("section", { class: "settings-group settings-rules", "aria-label": t("Agent rules") });
 	readonly #client: WebReviewRules;
@@ -54,7 +44,6 @@ export class RulesView {
 	#missing = false;
 	#error: string | undefined;
 	#working = false;
-	/** The rule being edited in its row: its draft (kept across redraws) and the text and outcome it started from. */
 	#editing:
 		| {
 				id: string;
@@ -72,23 +61,41 @@ export class RulesView {
 		h("option", { value: "company" }, t("Everyone in the company")),
 	) as HTMLSelectElement;
 	readonly #addButton = button(t("Add rule"), () => void this.#add(), { primary: true });
+	readonly #heading = h("h2", null, t("Agent rules"));
+	readonly #scopeField: HTMLElement;
+	readonly #choices: HTMLElement;
+	readonly #form: HTMLElement;
+	readonly #errorSlot = h("div", { class: "settings-rule-error", hidden: true });
+	readonly #tableSlot = h("div", { class: "settings-rule-table-slot", hidden: true });
+	readonly #note = h("p", { class: "settings-rule-note" }, t("Built-in safety checks always apply."));
+	#drawnError: string | undefined;
+	#drawnTableKey: string | undefined;
+	#mountedForm = false;
 
 	readonly #role: () => string | undefined;
 	#listedRole: string | undefined;
-	/** Counts loads and changes: a load that a newer load or a change overtook is dropped. */
 	#generation = 0;
 	#refreshing = false;
-	/** A change dropped a load on its way: load again once the change is done. */
 	#stale = false;
-	/** The latest load succeeded (a change's error or success says nothing about the list). */
 	#listed = false;
 
-	/** `role` is the member's current role in the company: a change reloads the rules (who may edit changes). */
 	constructor(client: WebReviewRules, signal: AbortSignal, role: () => string | undefined = () => undefined) {
 		this.#client = client;
 		this.#role = role;
-		// Until the list says, the role decides whether "Applies to:" shows, so the form does not jump.
 		this.#canManage = ["owner", "admin"].includes(role() ?? "");
+		this.#scopeField = h("label", { class: "settings-rule-field" }, h("span", null, t("Applies to:")), this.#scope);
+		this.#choices = h(
+			"div",
+			{ class: "settings-rule-choices" },
+			h("label", { class: "settings-rule-field" }, h("span", null, t("It should:")), this.#outcome),
+			this.#addButton,
+		);
+		this.#form = h(
+			"div",
+			{ class: "settings-rule-form" },
+			h("label", { class: "settings-rule-field" }, h("span", null, t("When an agent wants to:")), this.#when),
+			this.#choices,
+		);
 		if (signal.aborted) this.#lifetime.abort();
 		else signal.addEventListener("abort", () => this.dispose(), { once: true, signal: this.#lifetime.signal });
 		this.#when.onkeydown = (event: KeyboardEvent) => {
@@ -106,12 +113,9 @@ export class RulesView {
 		this.#lifetime.abort();
 	}
 
-	/** The company changed: reload when the member's role did (after any change on its way). */
 	update(): void {
 		if (this.#loading || this.#working) return;
 		const role = this.#role();
-		// The role arriving after a list that loaded without it changes nothing: that list already
-		// carries the cloud's answer on who may edit. A failed load is still retried when it arrives.
 		if (!this.#stale && this.#listedRole === undefined && role !== undefined && this.#listed) {
 			this.#listedRole = role;
 			return;
@@ -121,7 +125,6 @@ export class RulesView {
 
 	async #refresh(): Promise<void> {
 		const generation = ++this.#generation;
-		// The role is noted as the load starts: a failed load is not retried until the role moves.
 		this.#listedRole = this.#role();
 		this.#stale = false;
 		this.#refreshing = true;
@@ -194,7 +197,6 @@ export class RulesView {
 
 	async #saveEdit(id: string): Promise<void> {
 		const editing = this.#editing;
-		// The rule as listed now: a load while editing may have brought a newer one.
 		const rule = this.#rules.find((item) => item.id === id);
 		if (!editing || editing.id !== id || !rule || this.#working) return;
 		const when = editing.when.value.trim();
@@ -203,7 +205,6 @@ export class RulesView {
 			return;
 		}
 		const outcome = editing.outcome.value as ReviewRuleOutcome;
-		// Nothing edited: never write the version the edit started from over a newer one.
 		if (when === editing.from.when && outcome === editing.from.outcome) {
 			this.#stopEditing(id);
 			return;
@@ -226,12 +227,10 @@ export class RulesView {
 			this.#rules = this.#rules.filter((item) => item.id !== rule.id);
 			if (this.#editing?.id === rule.id) this.#editing = undefined;
 		});
-		// The row and its button are gone: keep the keyboard in the form.
 		if (!this.el.contains(document.activeElement)) this.#when.focus();
 	}
 
 	async #change(work: () => Promise<void>): Promise<void> {
-		// A load already on its way may not have this change: drop it, and load again once the change is done.
 		if (this.#refreshing) this.#stale = true;
 		this.#refreshing = false;
 		this.#generation++;
@@ -251,9 +250,11 @@ export class RulesView {
 		}
 	}
 
-	/** Back to a row's Edit button (or the form when the row cannot be edited). */
 	#focusRow(id: string): void {
-		const edit = this.el.querySelector<HTMLButtonElement>(`tr[data-rule-id="${id}"] .settings-rule-edit`);
+		const row = [...this.el.querySelectorAll<HTMLTableRowElement>("tr[data-rule-id]")].find(
+			(item) => item.dataset.ruleId === id,
+		);
+		const edit = row?.querySelector<HTMLButtonElement>(".settings-rule-edit");
 		(edit ?? this.#when).focus({ preventScroll: true });
 	}
 
@@ -287,7 +288,6 @@ export class RulesView {
 				class: editing ? "settings-rule is-editing" : "settings-rule",
 				role: "row",
 				"data-rule-id": rule.id,
-				// Escape anywhere in the row being edited leaves the edit, not Settings.
 				onkeydown: editing
 					? (event: KeyboardEvent) => {
 							if (event.key !== "Escape") return;
@@ -338,7 +338,6 @@ export class RulesView {
 
 	#table(): HTMLElement | null {
 		if (!this.#rules.length) return null;
-		// The company's rules first, then the member's own, each in the order written.
 		const rules = [
 			...this.#rules.filter((rule) => rule.scope === "company"),
 			...this.#rules.filter((rule) => rule.scope === "member"),
@@ -346,7 +345,6 @@ export class RulesView {
 		return h(
 			"div",
 			{ class: "settings-rule-table" },
-			// Explicit roles: on a phone the rows are laid out as grids, which drops a table's own roles.
 			h(
 				"table",
 				{ role: "table" },
@@ -374,7 +372,12 @@ export class RulesView {
 	#draw(): void {
 		if (this.#lifetime.signal.aborted) return;
 		const focused = this.el.contains(document.activeElement) ? document.activeElement : null;
+		const focusedRuleId =
+			focused instanceof Element
+				? focused.closest<HTMLTableRowElement>("tr[data-rule-id]")?.dataset.ruleId
+				: undefined;
 		if (this.#missing) {
+			this.#mountedForm = false;
 			replace(
 				this.el,
 				h("h2", null, t("Agent rules")),
@@ -382,36 +385,38 @@ export class RulesView {
 			);
 			return;
 		}
-		// A load can take away the rule being edited, or the right to edit it: the edit ends,
-		// and a keyboard in it moves to the form (the row has no pencil any more, if any row).
 		const edited = this.#editing && this.#rules.find((rule) => rule.id === this.#editing?.id);
 		const dropped = this.#editing && (!edited || !this.#editable(edited)) ? this.#editing.id : undefined;
 		if (dropped) this.#editing = undefined;
 		this.#scope.hidden = !this.#canManage;
+		if (this.#canManage) {
+			if (this.#scopeField.parentNode !== this.#choices)
+				this.#choices.insertBefore(this.#scopeField, this.#addButton);
+		} else {
+			this.#scopeField.remove();
+		}
 		this.#when.disabled = this.#working;
 		this.#syncAdd();
-		replace(
-			this.el,
-			h("h2", null, t("Agent rules")),
-			h(
-				"div",
-				{ class: "settings-rule-form" },
-				h("label", { class: "settings-rule-field" }, h("span", null, t("When an agent wants to:")), this.#when),
-				h(
-					"div",
-					{ class: "settings-rule-choices" },
-					h("label", { class: "settings-rule-field" }, h("span", null, t("It should:")), this.#outcome),
-					this.#canManage
-						? h("label", { class: "settings-rule-field" }, h("span", null, t("Applies to:")), this.#scope)
-						: null,
-					this.#addButton,
-				),
-			),
-			this.#error ? notice("danger", this.#error) : null,
-			this.#table(),
-			h("p", { class: "settings-rule-note" }, t("Built-in safety checks always apply.")),
-		);
-		if (focused instanceof HTMLElement && this.el.contains(focused)) focused.focus({ preventScroll: true });
-		else if (dropped && focused?.closest(`tr[data-rule-id="${dropped}"]`)) this.#when.focus({ preventScroll: true });
+		if (!this.#mountedForm) {
+			replace(this.el, this.#heading, this.#form, this.#errorSlot, this.#tableSlot, this.#note);
+			this.#mountedForm = true;
+		}
+		if (this.#error !== this.#drawnError) {
+			this.#drawnError = this.#error;
+			this.#errorSlot.hidden = !this.#error;
+			replace(this.#errorSlot, this.#error ? notice("danger", this.#error) : null);
+		}
+		const tableKey = `${this.#canManage ? 1 : 0}\0${this.#working ? 1 : 0}\0${this.#editing?.id ?? ""}\0${this.#rules.map((rule) => `${rule.id}\x01${rule.scope}\x01${rule.when}\x01${rule.outcome}`).join("\x02")}`;
+		if (tableKey !== this.#drawnTableKey) {
+			this.#drawnTableKey = tableKey;
+			const table = this.#table();
+			this.#tableSlot.hidden = !table;
+			replace(this.#tableSlot, table);
+		}
+		if (focused instanceof HTMLElement && this.el.contains(focused)) {
+			if (document.activeElement !== focused) focused.focus({ preventScroll: true });
+		} else if (dropped && focusedRuleId === dropped) {
+			this.#when.focus({ preventScroll: true });
+		}
 	}
 }

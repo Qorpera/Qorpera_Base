@@ -369,8 +369,8 @@ never see the vault's members' sign-ins, nor it theirs. Every new company shares
 takes `signInLimit` (default 6) and `signInCompanyLimit` (default 2, at most the total), each 1–64. Raise
 them only with the helper unit's memory, task and CPU limits, once a real sign-in is measured.
 
-Prerequisites on each host: the broker build and the CA file
-(`/etc/qorpera-secret-broker/supabase-prod-ca-2021.crt`); the `qorpera-shared-vault` user and group
+Prerequisites on each host: the broker build and the pinned database CA files
+(`/etc/qorpera-secret-broker/database-own-ca.crt` and `/etc/qorpera-secret-broker/database-own-ca.sha256`); the `qorpera-shared-vault` user and group
 (`useradd --system --no-create-home --shell /usr/sbin/nologin qorpera-shared-vault`); the login helper
 reinstalled from this build **first** (an older helper refuses a config with the new limit keys and a
 vault token, and stops for every broker on the host); a host without a helper installs it as in
@@ -409,7 +409,7 @@ Node 1:
    order.
    - `?company=` maps (`$qorpera_capture_broker` for captures, connector sign-in start and confirm, and
      member Gemini API key saves at `/v1/gemini-keys/<ticketId>` and key checks at
-     `/v1/gemini-keys/<ticketId>/check`;
+     `/v1/gemini-keys/<ticketId>/check`, and member Anthropic API key saves at `/v1/claude-keys/<ticketId>`;
      `$qorpera_email_draft_broker` for email drafts (node 1 routes them with a map of their own);
      `$qorpera_operations_broker` for `/v1/operations`, `/v1/repository-credentials`,
      `/v1/coding-environment`, `/v1/coding-mcp`, `/v1/coding-repository-fetch/{refs,upload-pack}` and
@@ -469,8 +469,8 @@ command runs as a plain argv (no shell needed):
 8. The broker package from the release: `install -d -o root -g root -m 0755 /opt/qorpera-secret-broker`
    and `install -d -o root -g root -m 0755 /etc/qorpera-secret-broker`, then
    `qorpera-cloud-secret-broker-service.mjs` to `/opt/qorpera-secret-broker/` (root, 0444),
-   `shared-vault-secrets.py` beside it (root, 0500), and the CA to
-   `/etc/qorpera-secret-broker/supabase-prod-ca-2021.crt` (root, 0444).
+   `shared-vault-secrets.py` beside it (root, 0500), and the pinned database CA files to
+   `/etc/qorpera-secret-broker/database-own-ca.crt` and `/etc/qorpera-secret-broker/database-own-ca.sha256` (root, 0444).
 
 Node 2 (warm standby), between node 1's steps 6 and 8:
 
@@ -596,7 +596,7 @@ https://claude.ai/artifact/UWehPVysVzAmWcwvkuU6on.
 - **Configuration (after approval only).** Qorpera's client registration is the private credential
   `qorpera-cloud-secret-chatgpt-plan`:
   `{"schema":"qorpera.chatgpt-plan-client/v1","clientId":"oaiapp_…","clientSecret":"…" or null,
-  "redirectUri":"https://<project>.supabase.co/functions/v1/chatgpt-plan-callback"}`. The secret is
+  "redirectUri":"https://api.qorpera.com/functions/v1/chatgpt-plan-callback"}`. The secret is
   sent only in the token request's Basic header (client id and secret form-encoded, RFC 6749 2.3.1).
   - Who installs it: the founder, who holds OpenAI's partner console, writes the file on each vault
     host directly (node 1 and node 2: node 2's copy renews too), for example by pasting it over SSH into
@@ -625,7 +625,7 @@ https://claude.ai/artifact/UWehPVysVzAmWcwvkuU6on.
   document: without it, plan sign-ins and renewals stop (retried as `transient`), not only revocation.
 - **Callback Edge Function (slice 3).** `supabase functions deploy chatgpt-plan-callback`
   (`verify_jwt = false`: OpenAI sends the browser without a JWT). The address OpenAI registers is
-  `https://<project>.supabase.co/functions/v1/chatgpt-plan-callback`, the same as the credential's
+  `https://api.qorpera.com/functions/v1/chatgpt-plan-callback`, the same as the credential's
   `redirectUri`. It asks `qorpera_chatgpt_plan_callback_target(state)` with the service role, forwards
   `{state, code, error, clientId}` to the company's vault, and returns the browser with
   `#?chatgpt_plan=confirm&confirmation=…` or `#?chatgpt_plan=failed&reason=…` after the return page.
@@ -637,7 +637,7 @@ https://claude.ai/artifact/UWehPVysVzAmWcwvkuU6on.
   `native-provider-login` at `…/chatgpt-plan-confirm`, which the login chooser routes to the same vault
   and which waits 40 s for it (see the confirmation time budget above; redeploy that function too).
   Smoke check after deploy, which must show a 303 back to the return page with `reason=state_unknown`:
-  `curl -s -o /dev/null -D - 'https://<project>.supabase.co/functions/v1/chatgpt-plan-callback?state=x' | grep -i '^location'`
+  `curl -s -o /dev/null -D - 'https://api.qorpera.com/functions/v1/chatgpt-plan-callback?state=x' | grep -i '^location'`
   (a GET: the function answers anything else with 405).
 - **Switches.** `update public.qorpera_chatgpt_plan_settings set enabled = true;` (platform) and
   `select public.qorpera_set_chatgpt_plan_company('<company>', true);` (service role; only for a company
@@ -852,14 +852,14 @@ identity is live, `COMPUTE_IDENTITY_OCCUPIED`).
   1. Apply migration `20260930564000` (with the release). Until step 7 nobody can begin a Claude sign-in: the
      allow-list is empty and the web offers no Claude button.
   2. On both vault hosts, the pinned Claude Code binary, the same build the Claude Code box runs
-     (`deploy/first-node/native-claude/linux-x64-artifact.json`): `@anthropic-ai/claude-code-linux-x64@2.1.325` (npm
-     integrity `sha512-BqZzMvP/zgLLL34S+7OzbG+cyoFp7gwWHU5koVwsyMlTAz+0zZAmbY+UkzvtN2RXxp6AcMenbYIjQJxoXfUY3w==`),
-     its `package/claude` (365,842,960 bytes, sha256
-     `0dc4f4a9a165fc60746d7ae8489712e5fc352f1e7ad4eb22e7141bd0812eb0cf`) installed root-owned 0555 as
+     (`deploy/first-node/native-claude/linux-x64-artifact.json`): `@anthropic-ai/claude-code-linux-x64@2.1.358` (npm
+     integrity `sha512-hJzq7K+oWwLZAe6VlpCAvk2WE3ZQKybzSveBE3a+9VD5ICQHkoc+J5wu1aiabJuTafMImHES9i9CQYI6LfF1KA==`),
+     its `package/claude` (326,460,080 bytes, sha256
+     `b4867406bbf4053e627d466a46dde08b509962e4f0cd240deefc08ed440617d5`) installed root-owned 0555 as
      `/opt/qorpera-model-login-helper/claude`.
   3. On both vault hosts, the release's vault and helper build (`npm run pack:model-login-helper`, and the shared
      vault's broker build); the helper's `config.json` gains `"claudePath": "/opt/qorpera-model-login-helper/claude"`
-     and `"claudeSha256": "0dc4f4a9a165fc60746d7ae8489712e5fc352f1e7ad4eb22e7141bd0812eb0cf"` (both or neither). Restart the helper, then the broker, and look for
+     and `"claudeSha256": "b4867406bbf4053e627d466a46dde08b509962e4f0cd240deefc08ed440617d5"` (both or neither). Restart the helper, then the broker, and look for
      `Model login helper: Claude sign-ins on (pinned Claude Code).` A helper restart ends every sign-in in flight,
      Codex ones too: do it when no member is signing in, or tell them to sign in again.
   4. Node 1's mux (and node 2's standby copy): the path map `$qorpera_model_login_broker` keeps every route it has
@@ -881,16 +881,17 @@ identity is live, `COMPUTE_IDENTITY_OCCUPIED`).
   3. Stop the helper. Install the new binary root-owned 0555 as `claude.new` and `mv` it over `claude`; set
      `claudeSha256` to the artifact's sha256; start the helper (it refuses a binary whose sha256 is not its config's)
      and look for the line of step 3. Codex renewals on that host wait while it is stopped.
-  4. On the FIRST host moved, one real Claude sign-in by the founder before the second host is moved: the 2.1.325
+  4. On the FIRST host moved, one real Claude sign-in by the founder before the second host is moved: the 2.1.358
      probe ran without a network, so the code exchange through the sign-in's egress list is proven only by that.
   5. Way back on a host: stop the helper, `mv` `claude.2.1.231` back over `claude`, set `claudeSha256` back to the
      value written down in 2, start the helper.
 
   Kept Claude logins are files Claude Code reads, so they stay. What the sign-in reads from Claude Code is the same on
-  2.1.325: `claude auth login --claudeai` prints Anthropic's link on claude.com (the code redirect on
-  platform.claude.com) and asks for the code on its input, and `claude auth status` answers JSON with `email`. Its JSON
-  now holds more keys, among them `configDirectory` and `loginExpiresAt`, so the login's `provider_account_reference`
-  (the sha256 of that output) differs between two sign-ins of one account; nothing reads it for a Claude login.
+  2.1.358: `claude auth login --claudeai` prints Anthropic's link, now a short one on claude.ai, and asks for the code
+  on its input, and `claude auth status` answers JSON with `email`. After a code without its second half (`#…`)
+  Claude Code only asks again, so the vault refuses such a code itself. The status JSON now holds more keys, among
+  them `configDirectory` and `loginExpiresAt`, so the login's `provider_account_reference` (the sha256 of that output)
+  differs between two sign-ins of one account; nothing reads it for a Claude login.
 - **Rollback:** delete the member's row from `qorpera_claude_sign_in_members`. That stops new Claude sign-ins and
   those in flight: the vault's read refuses them, so their code is never taken and nothing is saved. Kept Claude
   logins stay until their member signs out (or delete their rows). Removing `claudePath`/`claudeSha256` from the
@@ -1030,3 +1031,59 @@ owns the key (`owner_user_id = coalesce(requested_by_user_id, created_by_user_id
      returns 404 and leaves pending check tickets until the vault build and nginx route are live.
 - **Rollback:** reverse the active bundle to 270; `qorpera_active_bundle_gemini_choice()` returns `false` and the
   migration, vault handlers, and nginx locations stay harmlessly in place.
+
+## Member Anthropic API keys in the vault (20260930996000, 20260930997000, built switched off)
+
+A member may keep their own Anthropic API key beside their Claude plan logins. It is a second kind of row in
+`qorpera_claude_logins` (`kind = 'api_key'`), sealed under the member's vault key as version 1 with the single field
+`anthropic_api_key`. The database holds the envelope and a hint (`…abcd`), never the key.
+
+- **Saving.** The web client takes a ticket (`qorpera_begin_claude_key_save`) and posts the key once to
+  `POST /v1/claude-keys/<ticketId>?company=<profileId>` on the vault, so the key never passes through Supabase or an
+  edge function. The vault checks the shape first (only `sk-ant-api03-`), then the ticket, then makes one free
+  `count_tokens` call to `api.anthropic.com` (Opus 5.6, 8 s at most), then seals and saves. A refusal answers 422 with a
+  fixed reason: `not_a_key`, `wrong_kind` (an admin key or a login token), `not_accepted` (401), `needs_workspace`,
+  `model_not_allowed` (a 400 that asks for data retention, or a 403 `permission_error` or 404 `not_found_error` that
+  speaks of the model) or `no_model` (any other 403 or 404). Any other answer, or none, saves the key with
+  `checked: false`. If the database's answer is lost, the vault repeats the save with the same envelope, three attempts in all.
+  Anthropic's own words are never logged or passed on.
+- **Opening.** A run opens a key through `/v1/claude-logins/open`, as it opens a plan login, and gets an answer of its
+  own (`qorpera.claude-key-for-run/v1`). A key is never renewed or sealed back. A poll answers `current`, or
+  `SIGNED_OUT` once the key is removed. A vault or run host from before this release refuses a key.
+- **A refused key.** After a run's 401 the vault checks the key itself, in a pass of its own every minute
+  (`qorpera_take_claude_key_check`, `qorpera_finish_claude_key_check`). That pass shares nothing with the login
+  renewals, so a slow Anthropic does not hold them. Only a 401 in Anthropic's own error form counts as `refused`, which
+  erases the envelope. A fault, a limit or any other answer is `unknown`.
+- **nginx (`:10000` server block, on every front that has the Gemini locations).** The existing
+  `$qorpera_capture_broker` map picks the vault from `?company=`. Opening uses the location of
+  `/v1/claude-logins/open`, which is already there. Add one location beside the Gemini ones:
+  ```nginx
+  location ~ "^/v1/claude-keys/[0-9a-fA-F-]{36}$" {
+      limit_except POST OPTIONS { deny all; }
+      if ($qorpera_capture_broker = "") { return 404; }
+      proxy_buffering off;
+      proxy_pass http://$qorpera_capture_broker;
+  }
+  ```
+  Keep request bodies out of every log on this route.
+- **Rollout (in this order):**
+  1. Apply migrations `20260930996000_claude_own_key` and `20260930997000_claude_key_money`. The switch
+     (`qorpera_active_bundle_claude_keys()`) stays `false`. The vault comes after them: its pass calls their functions
+     every minute, and without them logs a failed background pass each time.
+  2. Deploy the release's `qorpera-shared-vault` build on both vault hosts, one at a time. Add the nginx location, run
+     `nginx -t`, and reload.
+  3. Smoke-test the route on each host with a malformed key. It needs no ticket and never reaches the database's
+     tickets or Anthropic. Expect 422 with `"reason":"not_a_key"`; a 404 means the nginx location, the build or the
+     company's map line is missing:
+     ```sh
+     curl -sS -w '\n%{http_code}\n' -X POST -H 'content-type: application/json' \
+       --data '{"schema":"qorpera.claude-key-save-request/v1","capability":"smoke-test-smoke-test-smoke-test-00","apiKey":"not-a-key"}' \
+       'https://<the vault origin>/v1/claude-keys/00000000-0000-4000-8000-000000000000?company=<a served company id>'
+     ```
+  4. Roll the runtime release that can work on a key.
+  5. Deploy the web release.
+  6. Last, activate a release that declares `modelPolicy.claudeKeys = "member"` beside `claudeEngine`.
+  Never do step 6 before steps 2 to 4: the ticket would work and the key's post would then fail, or a run would refuse
+  the key it was given.
+- **Rollback:** activate a release without `claudeKeys`. No key is then saved, chosen or opened. The migrations, the route and the vault's pass can stay. Do not take the vault or the runtime
+  back to an older build while the switch is on.

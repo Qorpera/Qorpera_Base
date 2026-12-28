@@ -1,9 +1,9 @@
-import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, open, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import type { CloudCodingRepository } from "@qorpera/contracts";
+import { dirname, join, resolve } from "node:path";
+import { PassThrough } from "node:stream";
+import { type CloudCodingRepository, isRecord, isSurfaceRepositorySubpath } from "@qorpera/contracts";
 import {
 	CODE_AREA_IN_QORPERA_REF,
 	type CodeHostJob,
@@ -17,24 +17,21 @@ import {
 	withJob,
 } from "./code-host-jobs.ts";
 import {
-	CODE_SITE_EXTENSIONS,
 	CODE_SITE_MAX_FOLDERS,
-	CODE_SITE_PATH,
 	type CodeSiteProblem,
 	codeSiteFolderValid,
 	codeSiteManifest,
 	codeSiteTreeProblem,
 } from "./code-site.ts";
 import { parseCodingJson } from "./coding-setup.ts";
-import { readSurfacePreviewRecipe, type SurfacePreviewPlan } from "./surface-preview-runner.ts";
+import { isNativeServableSitePath, NATIVE_SITE_MAX_FILES, nativeSiteTreeProblem } from "./site-blob-upload.ts";
+import {
+	readSurfaceAppSpec,
+	readSurfacePreviewRecipe,
+	type SurfaceAppSpec,
+	type SurfacePreviewPlan,
+} from "./surface-preview-runner.ts";
 
-/** A repository's website as the code host reads it (own code storage, step 4, part B; STEP4-RELEASES-PLAN.md 8.2).
- * Once a change's checks passed, the executor's collect writes the web files of the folder the checks file names into
- * the repository's storage as git objects, one tree of them that no ref names, and the change's row keeps the tree's
- * id. The upload pass reads that tree here, by git and never from a worktree, to put it into the site tables as a
- * version. */
-
-/** One file of a site tree: its path in the site, its size, the SHA-256 of its bytes, and the bytes. */
 export interface CodeSiteTreeFile {
 	readonly path: string;
 	readonly bytes: number;
@@ -42,7 +39,6 @@ export interface CodeSiteTreeFile {
 	readonly content: Uint8Array;
 }
 
-/** A site tree that breaks the site's rules (`codeSiteTreeProblem`), naming the problem and its path. */
 export class CodeSiteTreeInvalid extends CodeHostRefusal {
 	readonly problem: CodeSiteProblem;
 	constructor(problem: CodeSiteProblem) {
@@ -55,12 +51,7 @@ export class CodeSiteTreeInvalid extends CodeHostRefusal {
 
 const READ_FAILED = "CODE_HOST_SITE_READ_FAILED";
 
-/** Objects of one kind, each read whole once by one `cat-file --batch` (`<id> <kind> <size>\n<bytes>\n` each), and each
- * proven to be its id's: git's id is the SHA-1 of `<kind> <size>\0<bytes>`, which cat-file never checks and ls-tree
- * checks only for the tree it is named (not the folders below it), while a session may write a loose object under any
- * name (care's repack then carries it into a pack as it is) and the collect skips an object the repository already has
- * by its name. The hash is taken here, over the bytes this read answered, so no object of the repository's can vouch
- * for itself. `named` gives an id's path for the words. */
+// WHY: git cat-file never re-hashes returned objects, so verify each SHA-1 against its header+bytes to defeat planted loose/packed objects.
 async function readObjects(
 	run: Run,
 	kind: "tree" | "blob",
@@ -100,39 +91,39 @@ async function readObjects(
 	return read;
 }
 
-/** One site tree of a repository kept in Qorpera, read by git and never from a worktree, whether or not a ref reaches
- * it: the tree's type (`cat-file --batch-check`); then its folders a level at a time, each level's trees read and proven
- * by `readObjects` and their entries taken from exactly those bytes (never `ls-tree`, which reads the folders below the
- * top without checking them); the files' sizes (`cat-file --batch-check`); then one `cat-file --batch` over its file
- * versions (each once, however many paths share it), each proven the same way. So every byte answered is the tree's,
- * as its id fixes it. The files come in C order with each one's SHA-256, and the manifest over them. Refused:
- * `CODE_HOST_SITE_TREE_UNKNOWN` when the repository has no tree of that id (nothing of that id, or an object of another
- * kind), `CODE_HOST_SITE_TREE_INVALID` (`CodeSiteTreeInvalid`) when the tree breaks the site's rules, found on its
- * entries before any file is read (more folders than a site may have, found while they are walked: at most 100 trees
- * are read below the top); and as every step 2b job, a place a restore works on, one not seeded, and a GitHub copy. A
- * command that failed, a file version or folder the tree names that is not there, and an object whose bytes are not its
- * id's: `CodeHostJobFailure` `CODE_HOST_SITE_READ_FAILED`. */
 export async function readCodeSiteTree(
 	job: CodeHostJob,
-	value: { repository: CloudCodingRepository; tree: string },
+	value: { repository: CloudCodingRepository; tree: string; native?: boolean },
 ): Promise<{ files: CodeSiteTreeFile[]; manifestSha256: string }> {
-	const input = closed(value, ["repository", "tree"]);
-	const repository = keptRepositoryOf(input.repository),
+	const hasNative = typeof value === "object" && value !== null && "native" in value;
+	let repository: ReturnType<typeof keptRepositoryOf>;
+	let tree: unknown;
+	let native = false;
+	if (hasNative) {
+		const input = closed(value, ["repository", "tree", "native"]);
+		repository = keptRepositoryOf(input.repository);
 		tree = input.tree;
+		if (typeof input.native !== "boolean") throw new Error("INVALID_CODE_HOST_JOB");
+		native = input.native;
+	} else {
+		const input = closed(value, ["repository", "tree"]);
+		repository = keptRepositoryOf(input.repository);
+		tree = input.tree;
+	}
 	if (typeof tree !== "string" || !SHA.test(tree)) throw new Error("INVALID_CODE_HOST_JOB");
 	return withJob(job, repository, async (run) => {
-		// The place as the step 2b jobs take it, without the default branch: the tree is read by its id alone.
-		if (!(await run.prepare()).seeded) throw new CodeHostRefusal("CODE_HOST_NOT_SEEDED", [run.area]);
-		if ((await run.ref(CODE_AREA_IN_QORPERA_REF)) === null)
-			throw new CodeHostRefusal("CODE_HOST_AREA_FROM_GITHUB", [run.area]);
-		// git answers `missing` for an object it does not have and fails only when it cannot look.
+		if (job.preparedKeptArea !== run.area) {
+			if (!(await run.prepare(undefined, { readOnly: true })).seeded)
+				throw new CodeHostRefusal("CODE_HOST_NOT_SEEDED", [run.area]);
+			if ((await run.ref(CODE_AREA_IN_QORPERA_REF)) === null)
+				throw new CodeHostRefusal("CODE_HOST_AREA_FROM_GITHUB", [run.area]);
+		}
 		const kind = (
 			await run.gitOk(run.repo, ["cat-file", "--batch-check"], READ_FAILED, { stdin: Buffer.from(`${tree}\n`) })
 		).toString("latin1");
 		if (kind !== `${tree} missing\n` && !/^[0-9a-f]{40} [a-z]+ \d+\n$/.test(kind))
 			throw new CodeHostJobFailure(READ_FAILED, "cat-file's line is not git's");
 		if (!kind.startsWith(`${tree} tree `)) throw new CodeHostRefusal("CODE_HOST_SITE_TREE_UNKNOWN", [tree]);
-		// The folders, a level at a time. A tree's entries are `<mode> <name>\0<20-byte id>`; a folder's mode is 40000.
 		const entries: { mode: string; type: string; name: string; path: string; bytes: number }[] = [];
 		let level = [{ id: tree, path: "" }],
 			folders = 0;
@@ -152,7 +143,6 @@ export async function readCodeSiteTree(
 						id = bytes.toString("hex", end + 1, end + 21),
 						path = folder.path ? `${folder.path}/${name}` : name;
 					at = end + 21;
-					// A regular file is a blob of its mode; anything else (a link, a submodule) the rules refuse by its mode.
 					if (mode === "40000") next.push({ id, path });
 					else
 						entries.push({
@@ -164,66 +154,15 @@ export async function readCodeSiteTree(
 						});
 				}
 			}
-			// A site has at most 100 folders below its top: no more trees are read than that.
 			folders += next.length;
-			if (folders > CODE_SITE_MAX_FOLDERS)
+			if (folders > (native ? MAX_SURFACE_WALK_FOLDERS : CODE_SITE_MAX_FOLDERS))
 				throw new CodeSiteTreeInvalid({ code: "SITE_TOO_MANY_FOLDERS", path: null, variable: null });
 			level = next;
 		}
-		// C order, as the manifest and the site's rules take them (a refused path may be any bytes).
-		entries.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
-		// The files' sizes, for the rules, before any is read: git answers `missing` for a file version it does not have.
-		const blobs = entries.filter((entry) => entry.type === "blob");
-		if (blobs.length) {
-			const sized = (
-				await run.gitOk(run.repo, ["cat-file", "--batch-check"], READ_FAILED, {
-					stdin: Buffer.from(blobs.map((entry) => `${entry.name}\n`).join("")),
-					maximumOutputBytes: MAX_LISTING,
-				})
-			)
-				.toString("latin1")
-				.split("\n");
-			if (sized.pop() !== "" || sized.length !== blobs.length)
-				throw new CodeHostJobFailure(READ_FAILED, "cat-file's lines are not git's");
-			blobs.forEach((entry, index) => {
-				const size = (sized[index] as string).startsWith(`${entry.name} blob `)
-					? (sized[index] as string).slice(entry.name.length + 6)
-					: "";
-				if (!/^\d{1,10}$/.test(size))
-					throw new CodeHostJobFailure(READ_FAILED, `${entry.path}: its file version is not here`);
-				entry.bytes = Number(size);
-			});
-		}
-		const problem = codeSiteTreeProblem(entries);
-		if (problem) throw new CodeSiteTreeInvalid(problem);
-		// Each file version once; its size is proven with its bytes, since the id covers both.
-		const versions = [...new Map(entries.map((entry) => [entry.name, entry.bytes])).entries()],
-			length = versions.reduce((sum, [name, bytes]) => sum + `${name} blob ${bytes}\n`.length + bytes + 1, 0);
-		const read = await readObjects(
-			run,
-			"blob",
-			versions.map(([name]) => name),
-			length,
-			(id) => id,
-		);
-		const digests = new Map(
-			[...read].map(([name, bytes]) => [name, createHash("sha256").update(bytes).digest("hex")]),
-		);
-		const files = entries.map(({ name, path, bytes }): CodeSiteTreeFile => {
-			const content = read.get(name) as Buffer;
-			return {
-				path,
-				bytes,
-				sha256: digests.get(name) as string,
-				content: new Uint8Array(content.buffer, content.byteOffset, content.length),
-			};
-		});
-		return { files, manifestSha256: codeSiteManifest(files) };
+		return readSiteFiles(run, entries, native);
 	});
 }
 
-const SURFACE_SITE_EXTENSIONS = new Set(CODE_SITE_EXTENSIONS);
-const SURFACE_EXTENSION = /\.([A-Za-z0-9]{1,12})$/;
 const SURFACE_SITE_FALLBACK_FOLDERS = ["dist", "build", "out", "public"] as const;
 const SURFACE_SKIP_DIRS = new Set(["node_modules", "vendor", "target", "coverage", "__pycache__"]);
 const SURFACE_ROOT_CONFIG_FILES = new Set([
@@ -258,8 +197,9 @@ const SURFACE_ROOT_CONFIG_FILES = new Set([
 	"next.config.cjs",
 ]);
 const SURFACE_TSCONFIG_FILE = /^tsconfig\.[^/]+\.json$/i;
-const MAX_SURFACE_CHECKS_BYTES = 64 * 1024;
-const MAX_SURFACE_WALK_FOLDERS = 500;
+const MAX_SURFACE_CONFIG_BYTES = 64 * 1024;
+const MAX_VITE_LOCKFILE_BYTES = 1024 * 1024;
+const MAX_SURFACE_WALK_FOLDERS = NATIVE_SITE_MAX_FILES;
 
 interface ParsedGitTreeEntry {
 	readonly mode: string;
@@ -311,32 +251,47 @@ async function readSurfaceChecksText(run: Run, rootEntries: readonly ParsedGitTr
 	if (!qorperaDir) return null;
 	const dirTrees = await readObjects(run, "tree", [qorperaDir.id], MAX_LISTING, () => ".qorpera");
 	const dirEntries = parseGitTreeEntries(dirTrees.get(qorperaDir.id) as Buffer, ".qorpera");
-	const checksEntry = dirEntries.find((entry) => entry.name === "checks.json" && isRegularBlobMode(entry.mode));
-	if (!checksEntry) return null;
-	const meta = (
-		await run.gitOk(run.repo, ["cat-file", "--batch-check"], READ_FAILED, {
-			stdin: Buffer.from(`${checksEntry.id}\n`),
-		})
-	).toString("latin1");
-	const sizeText = meta.startsWith(`${checksEntry.id} blob `) ? meta.slice(checksEntry.id.length + 6).trim() : "";
-	if (!/^\d{1,10}$/.test(sizeText)) return null;
-	const size = Number(sizeText);
-	if (size <= 0 || size > MAX_SURFACE_CHECKS_BYTES) return null;
-	const blobs = await readObjects(
-		run,
-		"blob",
-		[checksEntry.id],
-		`${checksEntry.id} blob ${size}\n`.length + size + 1,
-		() => ".qorpera/checks.json",
-	);
-	return (blobs.get(checksEntry.id) as Buffer).toString("utf8");
+	return readSurfaceConfigText(run, dirEntries, "checks.json");
 }
 
-async function readSurfaceChecksSiteFolder(
+async function readSurfaceConfigText(
 	run: Run,
-	rootEntries: readonly ParsedGitTreeEntry[],
+	entries: readonly ParsedGitTreeEntry[],
+	name: string,
+	maxBytes = MAX_SURFACE_CONFIG_BYTES,
 ): Promise<string | null> {
-	const text = await readSurfaceChecksText(run, rootEntries);
+	const entry = entries.find((item) => item.name === name && isRegularBlobMode(item.mode));
+	if (!entry) return null;
+	const meta = (
+		await run.gitOk(run.repo, ["cat-file", "--batch-check"], READ_FAILED, {
+			stdin: Buffer.from(`${entry.id}\n`),
+		})
+	).toString("latin1");
+	const sizeText = meta.startsWith(`${entry.id} blob `) ? meta.slice(entry.id.length + 6).trim() : "";
+	if (!/^\d{1,10}$/.test(sizeText)) return null;
+	const size = Number(sizeText);
+	if (size <= 0 || size > maxBytes) return null;
+	const blobs = await readObjects(run, "blob", [entry.id], `${entry.id} blob ${size}\n`.length + size + 1, () => name);
+	return (blobs.get(entry.id) as Buffer).toString("utf8");
+}
+
+async function readSurfaceConfigObject(
+	run: Run,
+	entries: readonly ParsedGitTreeEntry[],
+	name: string,
+	maxBytes?: number,
+): Promise<Record<string, unknown> | null> {
+	const text = await readSurfaceConfigText(run, entries, name, maxBytes);
+	if (!text) return null;
+	try {
+		const parsed = parseCodingJson(text, false);
+		return isRecord(parsed) ? parsed : null;
+	} catch {
+		return null;
+	}
+}
+
+function parseChecksSiteFolder(text: string | null): string | null {
 	if (text === null) return null;
 	let parsed: unknown;
 	try {
@@ -409,19 +364,280 @@ async function resolveMonorepoAppSiteTree(
 	return matches.length === 1 ? (matches[0] as string) : null;
 }
 
+async function readSurfaceSiteTreeInRun(
+	run: Run,
+	repository: CloudCodingRepository,
+	tree: string,
+	rootEntries: readonly ParsedGitTreeEntry[],
+	configuredFolder: string | null,
+): Promise<{ files: CodeSiteTreeFile[]; manifestSha256: string }> {
+	let siteTreeId = tree;
+	if (configuredFolder && configuredFolder !== ".") {
+		const resolved = await resolveTreeFolder(run, tree, configuredFolder);
+		if (!resolved) {
+			throw new CodeSiteTreeInvalid({ code: "SITE_FOLDER_MISSING", path: configuredFolder, variable: null });
+		}
+		siteTreeId = resolved;
+	} else if (!configuredFolder && !hasIndexHtml(rootEntries)) {
+		const fallbackTree =
+			(await resolveFallbackWebTree(run, rootEntries, "")) ??
+			(await resolveMonorepoAppSiteTree(run, rootEntries, repository.name));
+		if (fallbackTree) siteTreeId = fallbackTree;
+	}
+
+	const servingRepoRoot = siteTreeId === tree;
+	const entries: { mode: string; type: string; name: string; path: string; bytes: number }[] = [];
+	let level = [{ id: siteTreeId, path: "" }],
+		walkedFolders = 0;
+	while (level.length) {
+		const paths = new Map(level.map((folder) => [folder.id, folder.path || siteTreeId]));
+		const trees = await readObjects(run, "tree", [...paths.keys()], MAX_LISTING, (id) => paths.get(id) ?? id);
+		const next: typeof level = [];
+		for (const folder of level) {
+			for (const item of parseGitTreeEntries(trees.get(folder.id) as Buffer, folder.path || siteTreeId)) {
+				if (item.name.startsWith(".")) continue;
+				if (item.mode === "40000") {
+					if (SURFACE_SKIP_DIRS.has(item.name)) continue;
+					next.push({ id: item.id, path: folder.path ? `${folder.path}/${item.name}` : item.name });
+					continue;
+				}
+				if (!isRegularBlobMode(item.mode)) continue;
+				if (
+					servingRepoRoot &&
+					folder.path === "" &&
+					(SURFACE_ROOT_CONFIG_FILES.has(item.name.toLowerCase()) || SURFACE_TSCONFIG_FILE.test(item.name))
+				)
+					continue;
+				const path = folder.path ? `${folder.path}/${item.name}` : item.name;
+				const isRootControlFile = folder.path === "" && (item.name === "_redirects" || item.name === "_headers");
+				if (!isRootControlFile && !isNativeServableSitePath(path)) continue;
+				entries.push({ mode: item.mode, type: "blob", name: item.id, path, bytes: 0 });
+			}
+		}
+		walkedFolders += next.length;
+		if (walkedFolders > MAX_SURFACE_WALK_FOLDERS)
+			throw new CodeSiteTreeInvalid({ code: "SITE_TOO_MANY_FOLDERS", path: null, variable: null });
+		level = next;
+	}
+
+	return readSiteFiles(run, entries, true);
+}
+
+async function readSiteFiles(
+	run: Run,
+	entries: { mode: string; type: string; name: string; path: string; bytes: number }[],
+	native: boolean,
+): Promise<{ files: CodeSiteTreeFile[]; manifestSha256: string }> {
+	const other = entries.find((entry) => entry.type !== "blob");
+	if (other) throw new CodeSiteTreeInvalid({ code: "SITE_FILE_NAME", path: other.path, variable: null });
+	if (native && entries.length > NATIVE_SITE_MAX_FILES + 2)
+		throw new CodeSiteTreeInvalid({ code: "SITE_TOO_MANY_FILES", path: null, variable: null });
+	entries.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+	if (entries.length) {
+		const sized = (
+			await run.gitOk(run.repo, ["cat-file", "--batch-check"], READ_FAILED, {
+				stdin: Buffer.from(entries.map((entry) => `${entry.name}\n`).join("")),
+				maximumOutputBytes: entries.length * 80,
+			})
+		)
+			.toString("latin1")
+			.split("\n");
+		if (sized.pop() !== "" || sized.length !== entries.length)
+			throw new CodeHostJobFailure(READ_FAILED, "cat-file's lines are not git's");
+		entries.forEach((entry, index) => {
+			const size = (sized[index] as string).startsWith(`${entry.name} blob `)
+				? (sized[index] as string).slice(entry.name.length + 6)
+				: "";
+			if (!/^\d{1,10}$/.test(size))
+				throw new CodeHostJobFailure(READ_FAILED, `${entry.path}: its file version is not here`);
+			entry.bytes = Number(size);
+		});
+	}
+	const problem = native ? nativeSiteTreeProblem(entries) : codeSiteTreeProblem(entries);
+	if (problem) throw new CodeSiteTreeInvalid(problem);
+	const versions = [...new Map(entries.map((entry) => [entry.name, entry.bytes]))];
+	const read = new Map<string, Buffer>();
+	const digests = new Map<string, string>();
+	let batch: string[] = [];
+	let length = 0;
+	for (const [name, bytes] of versions) {
+		batch.push(name);
+		length += `${name} blob ${bytes}\n`.length + bytes + 1;
+		if (length < 32 * 1024 * 1024 && name !== versions.at(-1)?.[0]) continue;
+		const objects = await readObjects(run, "blob", batch, length, (id) => id);
+		for (const [id, content] of objects) {
+			read.set(id, content);
+			digests.set(id, createHash("sha256").update(content).digest("hex"));
+		}
+		batch = [];
+		length = 0;
+	}
+	const files = entries.map(({ name, path, bytes }): CodeSiteTreeFile => {
+		const content = read.get(name) as Buffer;
+		return {
+			path,
+			bytes,
+			sha256: digests.get(name) as string,
+			content: new Uint8Array(content.buffer, content.byteOffset, content.length),
+		};
+	});
+	return { files, manifestSha256: codeSiteManifest(files) };
+}
+
+function parseOptionalSurfaceSubpath(value: unknown): string | null {
+	if (value === undefined || value === null) return null;
+	if (typeof value !== "string" || !isSurfaceRepositorySubpath(value)) throw new Error("INVALID_CODE_HOST_JOB");
+	return value;
+}
+
+function joinSubpath(subpath: string, relative: string): string {
+	return relative === "." ? subpath : `${subpath}/${relative}`;
+}
+
+function pathWithinSubpath(path: string, subpath: string): boolean {
+	return path === subpath || path.startsWith(`${subpath}/`);
+}
+
+async function resolveScopedChecksAndTree(
+	run: Run,
+	tree: string,
+	rootEntries: readonly ParsedGitTreeEntry[],
+	subpath: string | null,
+): Promise<{
+	readonly scopedTreeId: string;
+	readonly scopedEntries: readonly ParsedGitTreeEntry[];
+	readonly checksText: string | null;
+	readonly checksFromSubpath: boolean;
+}> {
+	if (!subpath) {
+		return {
+			scopedTreeId: tree,
+			scopedEntries: rootEntries,
+			checksText: await readSurfaceChecksText(run, rootEntries),
+			checksFromSubpath: false,
+		};
+	}
+	const scopedTreeId = await resolveTreeFolder(run, tree, subpath);
+	if (!scopedTreeId) {
+		throw new CodeSiteTreeInvalid({ code: "SITE_FOLDER_MISSING", path: subpath, variable: null });
+	}
+	const scopedTrees = await readObjects(run, "tree", [scopedTreeId], MAX_LISTING, () => subpath);
+	const scopedEntries = parseGitTreeEntries(scopedTrees.get(scopedTreeId) as Buffer, subpath);
+	const subpathChecks = await readSurfaceChecksText(run, scopedEntries);
+	if (subpathChecks !== null) {
+		return {
+			scopedTreeId,
+			scopedEntries,
+			checksText: subpathChecks,
+			checksFromSubpath: true,
+		};
+	}
+	return {
+		scopedTreeId,
+		scopedEntries,
+		checksText: await readSurfaceChecksText(run, rootEntries),
+		checksFromSubpath: false,
+	};
+}
+
+function resolveConfiguredSiteFolderForScope(
+	checksText: string | null,
+	subpath: string | null,
+	checksFromSubpath: boolean,
+): { readonly baseTreeMode: "root" | "scoped"; readonly folder: string | null } {
+	const configured = parseChecksSiteFolder(checksText);
+	if (!subpath) return { baseTreeMode: "root", folder: configured };
+	if (checksFromSubpath) return { baseTreeMode: "scoped", folder: configured };
+	if (configured && pathWithinSubpath(configured, subpath)) {
+		return { baseTreeMode: "root", folder: configured };
+	}
+	return { baseTreeMode: "scoped", folder: null };
+}
+
+function resolveAppSpecForScope(
+	checksText: string | null,
+	subpath: string | null,
+	checksFromSubpath: boolean,
+): ReturnType<typeof readSurfaceAppSpec> {
+	const read = readSurfaceAppSpec(checksText);
+	if (read.kind !== "app" || !subpath) return read;
+	if (checksFromSubpath) {
+		return {
+			kind: "app",
+			app: {
+				...read.app,
+				buildContext: subpath,
+				folder: joinSubpath(subpath, read.app.folder),
+				recipe: read.app.recipe
+					? {
+							...read.app.recipe,
+							cwd: joinSubpath(subpath, read.app.recipe.cwd),
+							folder: joinSubpath(subpath, read.app.recipe.folder),
+						}
+					: null,
+			},
+		};
+	}
+	const matchesSubpath =
+		pathWithinSubpath(read.app.folder, subpath) ||
+		(read.app.dockerfile !== null && pathWithinSubpath(read.app.dockerfile, subpath)) ||
+		(read.app.recipe !== null &&
+			(pathWithinSubpath(read.app.recipe.cwd, subpath) || pathWithinSubpath(read.app.recipe.folder, subpath)));
+	return matchesSubpath ? read : { kind: "none" };
+}
+
+function resolvePreviewRecipeForScope(
+	checksText: string | null,
+	subpath: string | null,
+	checksFromSubpath: boolean,
+): ReturnType<typeof readSurfacePreviewRecipe> {
+	const read = readSurfacePreviewRecipe(checksText);
+	if (read.kind !== "recipe" || !subpath) return read;
+	if (checksFromSubpath) {
+		return {
+			kind: "recipe",
+			recipe: {
+				...read.recipe,
+				cwd: joinSubpath(subpath, read.recipe.cwd),
+				folder: joinSubpath(subpath, read.recipe.folder),
+			},
+		};
+	}
+	if (pathWithinSubpath(read.recipe.cwd, subpath) || pathWithinSubpath(read.recipe.folder, subpath)) {
+		return read;
+	}
+	return { kind: "none" };
+}
+
 // WHY: Surface previews and publishes compose a full repository tree (including .qorpera/checks.json and non-web source files); filter to servable web assets under the resolved site folder while keeping cryptographic git object verification.
 export async function readSurfaceSiteTree(
 	job: CodeHostJob,
-	value: { repository: CloudCodingRepository; tree: string },
+	value: { repository: CloudCodingRepository; tree: string; subpath?: string | null },
 ): Promise<{ files: CodeSiteTreeFile[]; manifestSha256: string }> {
-	const input = closed(value, ["repository", "tree"]);
-	const repository = keptRepositoryOf(input.repository),
+	const hasSubpath = typeof value === "object" && value !== null && "subpath" in value && value.subpath !== undefined;
+	let rawRepo: unknown;
+	let tree: unknown;
+	let rawSubpath: unknown;
+	if (hasSubpath) {
+		const input = closed(value, ["repository", "tree", "subpath"]);
+		rawRepo = input.repository;
 		tree = input.tree;
+		rawSubpath = input.subpath;
+	} else {
+		const input = closed(value, ["repository", "tree"]);
+		rawRepo = input.repository;
+		tree = input.tree;
+	}
+	const repository = keptRepositoryOf(rawRepo);
+	const subpath = hasSubpath ? parseOptionalSurfaceSubpath(rawSubpath) : null;
 	if (typeof tree !== "string" || !SHA.test(tree)) throw new Error("INVALID_CODE_HOST_JOB");
 	return withJob(job, repository, async (run) => {
-		if (!(await run.prepare()).seeded) throw new CodeHostRefusal("CODE_HOST_NOT_SEEDED", [run.area]);
-		if ((await run.ref(CODE_AREA_IN_QORPERA_REF)) === null)
-			throw new CodeHostRefusal("CODE_HOST_AREA_FROM_GITHUB", [run.area]);
+		if (job.preparedKeptArea !== run.area) {
+			if (!(await run.prepare(undefined, { readOnly: true })).seeded)
+				throw new CodeHostRefusal("CODE_HOST_NOT_SEEDED", [run.area]);
+			if ((await run.ref(CODE_AREA_IN_QORPERA_REF)) === null)
+				throw new CodeHostRefusal("CODE_HOST_AREA_FROM_GITHUB", [run.area]);
+		}
 		const kind = (
 			await run.gitOk(run.repo, ["cat-file", "--batch-check"], READ_FAILED, { stdin: Buffer.from(`${tree}\n`) })
 		).toString("latin1");
@@ -431,137 +647,233 @@ export async function readSurfaceSiteTree(
 
 		const rootTrees = await readObjects(run, "tree", [tree], MAX_LISTING, () => tree);
 		const rootEntries = parseGitTreeEntries(rootTrees.get(tree) as Buffer, tree);
-		const configuredFolder = await readSurfaceChecksSiteFolder(run, rootEntries);
-		let siteTreeId = tree;
-		if (configuredFolder && configuredFolder !== ".") {
-			const resolved = await resolveTreeFolder(run, tree, configuredFolder);
-			if (!resolved) {
-				throw new CodeSiteTreeInvalid({ code: "SITE_FOLDER_MISSING", path: configuredFolder, variable: null });
-			}
-			siteTreeId = resolved;
-		} else if (!configuredFolder && !hasIndexHtml(rootEntries)) {
-			const fallbackTree =
-				(await resolveFallbackWebTree(run, rootEntries, "")) ??
-				(await resolveMonorepoAppSiteTree(run, rootEntries, repository.name));
-			if (fallbackTree) siteTreeId = fallbackTree;
-		}
-
-		const servingRepoRoot = siteTreeId === tree;
-		const entries: { mode: string; type: string; name: string; path: string; bytes: number }[] = [];
-		let level = [{ id: siteTreeId, path: "" }],
-			walkedFolders = 0;
-		while (level.length) {
-			const paths = new Map(level.map((folder) => [folder.id, folder.path || siteTreeId]));
-			const trees = await readObjects(run, "tree", [...paths.keys()], MAX_LISTING, (id) => paths.get(id) ?? id);
-			const next: typeof level = [];
-			for (const folder of level) {
-				for (const item of parseGitTreeEntries(trees.get(folder.id) as Buffer, folder.path || siteTreeId)) {
-					if (item.name.startsWith(".")) continue;
-					if (item.mode === "40000") {
-						if (SURFACE_SKIP_DIRS.has(item.name)) continue;
-						next.push({ id: item.id, path: folder.path ? `${folder.path}/${item.name}` : item.name });
-						continue;
-					}
-					if (!isRegularBlobMode(item.mode)) continue;
-					if (
-						servingRepoRoot &&
-						folder.path === "" &&
-						(SURFACE_ROOT_CONFIG_FILES.has(item.name.toLowerCase()) || SURFACE_TSCONFIG_FILE.test(item.name))
-					)
-						continue;
-					const path = folder.path ? `${folder.path}/${item.name}` : item.name;
-					const extension = SURFACE_EXTENSION.exec(item.name)?.[1]?.toLowerCase();
-					if (
-						!extension ||
-						!SURFACE_SITE_EXTENSIONS.has(extension) ||
-						path.length > 512 ||
-						!CODE_SITE_PATH.test(path)
-					)
-						continue;
-					entries.push({ mode: item.mode, type: "blob", name: item.id, path, bytes: 0 });
-				}
-			}
-			walkedFolders += next.length;
-			if (walkedFolders > MAX_SURFACE_WALK_FOLDERS)
-				throw new CodeSiteTreeInvalid({ code: "SITE_TOO_MANY_FOLDERS", path: null, variable: null });
-			level = next;
-		}
-
-		entries.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
-		if (entries.length) {
-			const sized = (
-				await run.gitOk(run.repo, ["cat-file", "--batch-check"], READ_FAILED, {
-					stdin: Buffer.from(entries.map((entry) => `${entry.name}\n`).join("")),
-					maximumOutputBytes: MAX_LISTING,
-				})
-			)
-				.toString("latin1")
-				.split("\n");
-			if (sized.pop() !== "" || sized.length !== entries.length)
-				throw new CodeHostJobFailure(READ_FAILED, "cat-file's lines are not git's");
-			entries.forEach((entry, index) => {
-				const size = (sized[index] as string).startsWith(`${entry.name} blob `)
-					? (sized[index] as string).slice(entry.name.length + 6)
-					: "";
-				if (!/^\d{1,10}$/.test(size))
-					throw new CodeHostJobFailure(READ_FAILED, `${entry.path}: its file version is not here`);
-				entry.bytes = Number(size);
-			});
-		}
-		const problem = codeSiteTreeProblem(entries);
-		if (problem) throw new CodeSiteTreeInvalid(problem);
-		const versions = [...new Map(entries.map((entry) => [entry.name, entry.bytes])).entries()],
-			length = versions.reduce((sum, [name, bytes]) => sum + `${name} blob ${bytes}\n`.length + bytes + 1, 0);
-		const read = await readObjects(
+		const scoped = await resolveScopedChecksAndTree(run, tree, rootEntries, subpath);
+		const resolvedFolder = resolveConfiguredSiteFolderForScope(scoped.checksText, subpath, scoped.checksFromSubpath);
+		return readSurfaceSiteTreeInRun(
 			run,
-			"blob",
-			versions.map(([name]) => name),
-			length,
-			(id) => id,
+			repository,
+			resolvedFolder.baseTreeMode === "scoped" ? scoped.scopedTreeId : tree,
+			resolvedFolder.baseTreeMode === "scoped" ? scoped.scopedEntries : rootEntries,
+			resolvedFolder.folder,
 		);
-		const digests = new Map(
-			[...read].map(([name, bytes]) => [name, createHash("sha256").update(bytes).digest("hex")]),
-		);
-		const files = entries.map(({ name, path, bytes }): CodeSiteTreeFile => {
-			const content = read.get(name) as Buffer;
-			return {
-				path,
-				bytes,
-				sha256: digests.get(name) as string,
-				content: new Uint8Array(content.buffer, content.byteOffset, content.length),
-			};
-		});
-		return { files, manifestSha256: codeSiteManifest(files) };
 	});
+}
+
+async function readProjectEntries(
+	run: Run,
+	tree: string,
+	rootEntries: readonly ParsedGitTreeEntry[],
+	cwd: string,
+): Promise<readonly ParsedGitTreeEntry[]> {
+	if (cwd === ".") return rootEntries;
+	const cwdTree = await resolveTreeFolder(run, tree, cwd);
+	if (!cwdTree) return [];
+	const cwdTrees = await readObjects(run, "tree", [cwdTree], MAX_LISTING, () => cwd);
+	return parseGitTreeEntries(cwdTrees.get(cwdTree) as Buffer, cwd);
+}
+
+async function hasPackageJsonInCwd(
+	run: Run,
+	tree: string,
+	rootEntries: readonly ParsedGitTreeEntry[],
+	cwd: string,
+): Promise<boolean> {
+	const cwdEntries = await readProjectEntries(run, tree, rootEntries, cwd);
+	return cwdEntries.some((entry) => entry.name === "package.json" && isRegularBlobMode(entry.mode));
+}
+
+async function readSurfaceBuildPlan(
+	run: Run,
+	tree: string,
+	rootEntries: readonly ParsedGitTreeEntry[],
+	subpath: string | null,
+	scoped: Awaited<ReturnType<typeof resolveScopedChecksAndTree>>,
+): Promise<Extract<SurfacePreviewPlan, { kind: "build" | "invalid" }> | null> {
+	if (scoped.checksText !== null) {
+		const read = resolvePreviewRecipeForScope(scoped.checksText, subpath, scoped.checksFromSubpath);
+		if (read.kind === "invalid") return read;
+		return read.kind === "recipe" && (await hasPackageJsonInCwd(run, tree, rootEntries, read.recipe.cwd))
+			? { kind: "build", recipe: read.recipe }
+			: null;
+	}
+	if (rootEntries.some((entry) => entry.name === ".qorpera")) return null;
+	const config = await readSurfaceConfigObject(run, rootEntries, "vercel.json");
+	if (
+		!config ||
+		(config.framework != null && config.framework !== "vite") ||
+		typeof config.buildCommand !== "string"
+	) {
+		return null;
+	}
+	const build = /^(?:cd ([A-Za-z0-9_./-]+) && )?(?:npx )?vite build$/.exec(config.buildCommand);
+	if (!build || (build[1] !== undefined && !isSurfaceRepositorySubpath(build[1]))) return null;
+	const cwd = build[1] ?? ".";
+	if (subpath && subpath !== cwd) return null;
+	const prefix = cwd === "." ? "" : `cd ${cwd} && `;
+	if (config.installCommand !== `${prefix}npm install` && config.installCommand !== `${prefix}npm ci`) return null;
+	const dist = cwd === "." ? "dist" : `${cwd}/dist`;
+	const folder = config.outputDirectory;
+	if (folder !== dist && folder !== `${dist}/client`) return null;
+
+	const entries = subpath ? scoped.scopedEntries : await readProjectEntries(run, tree, rootEntries, cwd);
+	if (entries.some((entry) => entry.name === ".qorpera" || entry.name === "npm-shrinkwrap.json")) return null;
+	const pkg = await readSurfaceConfigObject(run, entries, "package.json");
+	if (
+		![pkg?.dependencies, pkg?.devDependencies].some(
+			(deps) => isRecord(deps) && typeof deps.vite === "string" && /^[~^]?\d+\.\d+\.\d+$/.test(deps.vite),
+		)
+	)
+		return null;
+	const lock = await readSurfaceConfigObject(run, entries, "package-lock.json", MAX_VITE_LOCKFILE_BYTES);
+	if (!lock || (lock.lockfileVersion !== 2 && lock.lockfileVersion !== 3) || !isRecord(lock.packages)) return null;
+	const vite = lock.packages["node_modules/vite"];
+	if (!isRecord(vite) || typeof vite.version !== "string" || !/^\d+\.\d+\.\d+$/.test(vite.version)) return null;
+	return {
+		kind: "build",
+		recipe: {
+			run: "npm ci --ignore-scripts --no-audit --no-fund && node node_modules/vite/bin/vite.js build",
+			cwd,
+			folder,
+			timeoutSeconds: 300,
+		},
+	};
 }
 
 export async function readSurfacePreviewPlan(
 	job: CodeHostJob,
-	value: { repository: CloudCodingRepository; tree: string },
+	value: { repository: CloudCodingRepository; tree: string; subpath?: string | null },
 ): Promise<SurfacePreviewPlan> {
-	const input = closed(value, ["repository", "tree"]);
-	const repository = keptRepositoryOf(input.repository),
+	const hasSubpath = typeof value === "object" && value !== null && "subpath" in value && value.subpath !== undefined;
+	let rawRepo: unknown;
+	let tree: unknown;
+	let rawSubpath: unknown;
+	if (hasSubpath) {
+		const input = closed(value, ["repository", "tree", "subpath"]);
+		rawRepo = input.repository;
 		tree = input.tree;
+		rawSubpath = input.subpath;
+	} else {
+		const input = closed(value, ["repository", "tree"]);
+		rawRepo = input.repository;
+		tree = input.tree;
+	}
+	const repository = keptRepositoryOf(rawRepo);
+	const subpath = hasSubpath ? parseOptionalSurfaceSubpath(rawSubpath) : null;
 	if (typeof tree !== "string" || !SHA.test(tree)) throw new Error("INVALID_CODE_HOST_JOB");
 	return withJob(job, repository, async (run) => {
-		if (!(await run.prepare()).seeded) throw new CodeHostRefusal("CODE_HOST_NOT_SEEDED", [run.area]);
-		if ((await run.ref(CODE_AREA_IN_QORPERA_REF)) === null)
-			throw new CodeHostRefusal("CODE_HOST_AREA_FROM_GITHUB", [run.area]);
+		if (job.preparedKeptArea !== run.area) {
+			if (!(await run.prepare(undefined, { readOnly: true })).seeded)
+				throw new CodeHostRefusal("CODE_HOST_NOT_SEEDED", [run.area]);
+			if ((await run.ref(CODE_AREA_IN_QORPERA_REF)) === null)
+				throw new CodeHostRefusal("CODE_HOST_AREA_FROM_GITHUB", [run.area]);
+		}
 		const rootTrees = await readObjects(run, "tree", [tree], MAX_LISTING, () => tree);
 		const rootEntries = parseGitTreeEntries(rootTrees.get(tree) as Buffer, tree);
-		const read = readSurfacePreviewRecipe(await readSurfaceChecksText(run, rootEntries));
-		if (read.kind === "none") return { kind: "static" };
-		if (read.kind === "invalid") return read;
-		let cwdEntries = rootEntries;
-		if (read.recipe.cwd !== ".") {
-			const cwdTree = await resolveTreeFolder(run, tree, read.recipe.cwd);
-			if (!cwdTree) return { kind: "static" };
-			const cwdTrees = await readObjects(run, "tree", [cwdTree], MAX_LISTING, () => read.recipe.cwd);
-			cwdEntries = parseGitTreeEntries(cwdTrees.get(cwdTree) as Buffer, read.recipe.cwd);
+		const scoped = await resolveScopedChecksAndTree(run, tree, rootEntries, subpath);
+		const appRead = resolveAppSpecForScope(scoped.checksText, subpath, scoped.checksFromSubpath);
+		if (appRead.kind === "invalid") return appRead;
+		if (appRead.kind === "app") {
+			const recipe =
+				appRead.app.recipe && (await hasPackageJsonInCwd(run, tree, rootEntries, appRead.app.recipe.cwd))
+					? appRead.app.recipe
+					: null;
+			return { kind: "app", app: { ...appRead.app, recipe } };
 		}
-		return cwdEntries.some((entry) => entry.name === "package.json" && isRegularBlobMode(entry.mode))
-			? { kind: "build", recipe: read.recipe }
-			: { kind: "static" };
+		return (await readSurfaceBuildPlan(run, tree, rootEntries, subpath, scoped)) ?? { kind: "static" };
+	});
+}
+
+export type SurfacePreviewPlanAndTree =
+	| { readonly kind: "invalid"; readonly detail: string }
+	| { readonly kind: "build"; readonly recipe: Extract<SurfacePreviewPlan, { readonly kind: "build" }>["recipe"] }
+	| {
+			readonly kind: "app";
+			readonly app: SurfaceAppSpec;
+			readonly files?: CodeSiteTreeFile[];
+			readonly manifestSha256?: string;
+	  }
+	| { readonly kind: "static"; readonly files: CodeSiteTreeFile[]; readonly manifestSha256: string };
+
+// WHY: Reads the preview plan and static site tree in one withJob pass so .qorpera/checks.json and the root git tree are never fetched twice.
+export async function readSurfacePreviewPlanAndTree(
+	job: CodeHostJob,
+	value: { repository: CloudCodingRepository; tree: string; subpath?: string | null },
+): Promise<SurfacePreviewPlanAndTree> {
+	const hasSubpath = typeof value === "object" && value !== null && "subpath" in value && value.subpath !== undefined;
+	let rawRepo: unknown;
+	let tree: unknown;
+	let rawSubpath: unknown;
+	if (hasSubpath) {
+		const input = closed(value, ["repository", "tree", "subpath"]);
+		rawRepo = input.repository;
+		tree = input.tree;
+		rawSubpath = input.subpath;
+	} else {
+		const input = closed(value, ["repository", "tree"]);
+		rawRepo = input.repository;
+		tree = input.tree;
+	}
+	const repository = keptRepositoryOf(rawRepo);
+	const subpath = hasSubpath ? parseOptionalSurfaceSubpath(rawSubpath) : null;
+	if (typeof tree !== "string" || !SHA.test(tree)) throw new Error("INVALID_CODE_HOST_JOB");
+	return withJob(job, repository, async (run) => {
+		if (job.preparedKeptArea !== run.area) {
+			if (!(await run.prepare(undefined, { readOnly: true })).seeded)
+				throw new CodeHostRefusal("CODE_HOST_NOT_SEEDED", [run.area]);
+			if ((await run.ref(CODE_AREA_IN_QORPERA_REF)) === null)
+				throw new CodeHostRefusal("CODE_HOST_AREA_FROM_GITHUB", [run.area]);
+		}
+		const rootTrees = await readObjects(run, "tree", [tree], MAX_LISTING, () => tree);
+		const rootEntries = parseGitTreeEntries(rootTrees.get(tree) as Buffer, tree);
+		const scoped = await resolveScopedChecksAndTree(run, tree, rootEntries, subpath);
+		const appRead = resolveAppSpecForScope(scoped.checksText, subpath, scoped.checksFromSubpath);
+		if (appRead.kind === "invalid") return appRead;
+		if (appRead.kind === "app") {
+			const recipe =
+				appRead.app.recipe && (await hasPackageJsonInCwd(run, tree, rootEntries, appRead.app.recipe.cwd))
+					? appRead.app.recipe
+					: null;
+			const app = { ...appRead.app, recipe };
+			if (app.kind === "hybrid" && recipe === null) {
+				const resolvedFolder = resolveConfiguredSiteFolderForScope(
+					scoped.checksText,
+					subpath,
+					scoped.checksFromSubpath,
+				);
+				try {
+					const siteTree = await readSurfaceSiteTreeInRun(
+						run,
+						repository,
+						resolvedFolder.baseTreeMode === "scoped" ? scoped.scopedTreeId : tree,
+						resolvedFolder.baseTreeMode === "scoped" ? scoped.scopedEntries : rootEntries,
+						resolvedFolder.baseTreeMode === "scoped"
+							? (resolvedFolder.folder ?? ".")
+							: (resolvedFolder.folder ?? app.folder),
+					);
+					return { kind: "app", app, ...siteTree };
+				} catch (error) {
+					if (
+						error instanceof CodeSiteTreeInvalid &&
+						(error.problem.code === "SITE_FOLDER_MISSING" || error.problem.code === "SITE_NO_INDEX")
+					) {
+						return { kind: "app", app, files: [] };
+					}
+					throw error;
+				}
+			}
+			return { kind: "app", app };
+		}
+		const buildPlan = await readSurfaceBuildPlan(run, tree, rootEntries, subpath, scoped);
+		if (buildPlan) return buildPlan;
+		const resolvedFolder = resolveConfiguredSiteFolderForScope(scoped.checksText, subpath, scoped.checksFromSubpath);
+		const siteTree = await readSurfaceSiteTreeInRun(
+			run,
+			repository,
+			resolvedFolder.baseTreeMode === "scoped" ? scoped.scopedTreeId : tree,
+			resolvedFolder.baseTreeMode === "scoped" ? scoped.scopedEntries : rootEntries,
+			resolvedFolder.folder,
+		);
+		return { kind: "static", ...siteTree };
 	});
 }
 
@@ -596,66 +908,458 @@ export async function pinCodeSiteTree(
 }
 
 const MAX_APP_SOURCE_TAR_BYTES = 128 * 1024 * 1024;
+const MAX_TAR_PAX_BYTES = 64 * 1024;
+const TAR_BLOCK_BYTES = 512;
 const EXPORT_FAILED = "CODE_HOST_SITE_EXPORT_FAILED";
 
-async function extractTarBuffer(tarBytes: Buffer, targetDir: string): Promise<void> {
-	await new Promise<void>((resolve, reject) => {
-		const child = spawn("tar", ["-xf", "-", "-C", targetDir], { stdio: ["pipe", "ignore", "pipe"] });
-		let errText = "";
-		child.stderr?.on("data", (chunk: Buffer) => {
-			if (errText.length < 1024) errText += chunk.toString("utf8");
-		});
-		child.on("error", (err) => reject(new CodeHostJobFailure(EXPORT_FAILED, err.message)));
-		child.on("close", (code) => {
-			if (code === 0) resolve();
-			else reject(new CodeHostJobFailure(EXPORT_FAILED, errText.trim() || `tar exited ${String(code)}`));
-		});
-		child.stdin?.on("error", () => undefined);
-		child.stdin?.end(tarBytes);
+function normalizeSafeExportRelativePath(rawPath: string, allowRoot: boolean): string | null {
+	if (rawPath.includes("\0")) return null;
+	let trimmed = rawPath;
+	while (trimmed.startsWith("./")) trimmed = trimmed.slice(2);
+	while (trimmed.endsWith("/")) trimmed = trimmed.slice(0, -1);
+	if (trimmed === "" || trimmed === ".") return allowRoot ? "" : null;
+	if (trimmed.startsWith("/")) return null;
+	const parts = trimmed.split("/");
+	for (const part of parts) {
+		if (!part || part === "." || part === "..") return null;
+	}
+	return parts.join("/");
+}
+
+function parseTarOctal(block: Buffer, start: number, length: number): number {
+	const raw = block
+		.subarray(start, start + length)
+		.toString("latin1")
+		.replace(/\0.*$/, "")
+		.trim();
+	if (!raw) return 0;
+	if (!/^[0-7]+$/.test(raw)) throw new CodeHostJobFailure(EXPORT_FAILED, "invalid tar header numeric field");
+	return Number.parseInt(raw, 8);
+}
+
+function parseTarSize(block: Buffer, start: number, length: number): number {
+	const first = block[start] ?? 0;
+	if ((first & 0x80) !== 0) {
+		let value = 0;
+		for (let i = 1; i < length; i++) {
+			value = value * 256 + (block[start + i] ?? 0);
+			if (!Number.isSafeInteger(value)) throw new CodeHostJobFailure(EXPORT_FAILED, "tar size overflow");
+		}
+		return value;
+	}
+	return parseTarOctal(block, start, length);
+}
+
+function parseTarString(block: Buffer, start: number, length: number): string {
+	const slice = block.subarray(start, start + length);
+	const nul = slice.indexOf(0);
+	return (nul >= 0 ? slice.subarray(0, nul) : slice).toString("utf8");
+}
+
+function isZeroTarBlock(block: Buffer): boolean {
+	for (let i = 0; i < TAR_BLOCK_BYTES; i++) {
+		if (block[i] !== 0) return false;
+	}
+	return true;
+}
+
+function verifyTarChecksum(block: Buffer): void {
+	const expected = parseTarOctal(block, 148, 8);
+	let unsignedSum = 0;
+	for (let i = 0; i < TAR_BLOCK_BYTES; i++) {
+		unsignedSum += i >= 148 && i < 156 ? 0x20 : (block[i] ?? 0);
+	}
+	if (unsignedSum !== expected) throw new CodeHostJobFailure(EXPORT_FAILED, "tar header checksum mismatch");
+}
+
+function parsePaxRecords(payload: Buffer): { path?: string; size?: number } {
+	const out: { path?: string; size?: number } = {};
+	let offset = 0;
+	while (offset < payload.length) {
+		const space = payload.indexOf(0x20, offset);
+		if (space <= offset) throw new CodeHostJobFailure(EXPORT_FAILED, "malformed pax header");
+		const lenText = payload.subarray(offset, space).toString("latin1");
+		const recordLen = Number(lenText);
+		if (!Number.isSafeInteger(recordLen) || recordLen <= space - offset + 1 || offset + recordLen > payload.length) {
+			throw new CodeHostJobFailure(EXPORT_FAILED, "invalid pax record length");
+		}
+		const record = payload.subarray(space + 1, offset + recordLen);
+		if (record[record.length - 1] !== 0x0a) throw new CodeHostJobFailure(EXPORT_FAILED, "unterminated pax record");
+		const body = record.subarray(0, record.length - 1).toString("utf8");
+		const eq = body.indexOf("=");
+		if (eq > 0) {
+			const key = body.slice(0, eq);
+			const value = body.slice(eq + 1);
+			if (key === "path") out.path = value;
+			else if (key === "size") {
+				const parsed = Number(value);
+				if (!Number.isSafeInteger(parsed) || parsed < 0) {
+					throw new CodeHostJobFailure(EXPORT_FAILED, "invalid pax size");
+				}
+				out.size = parsed;
+			}
+		}
+		offset += recordLen;
+	}
+	return out;
+}
+
+class TarChunkReader {
+	readonly #iterator: AsyncIterator<Buffer>;
+	readonly #signal: AbortSignal;
+	readonly #queue: Buffer[] = [];
+	#offset = 0;
+	#buffered = 0;
+	#eof = false;
+
+	constructor(stream: AsyncIterable<Buffer>, signal: AbortSignal) {
+		this.#iterator = stream[Symbol.asyncIterator]();
+		this.#signal = signal;
+	}
+
+	async #fill(minBytes: number): Promise<boolean> {
+		while (this.#buffered < minBytes && !this.#eof) {
+			this.#signal.throwIfAborted();
+			const next = await this.#iterator.next();
+			this.#signal.throwIfAborted();
+			if (next.done) {
+				this.#eof = true;
+				break;
+			}
+			if (next.value.length > 0) {
+				this.#queue.push(next.value);
+				this.#buffered += next.value.length;
+			}
+		}
+		return this.#buffered >= minBytes;
+	}
+
+	async readExact(bytes: number): Promise<Buffer | null> {
+		if (bytes === 0) return Buffer.alloc(0);
+		if (!(await this.#fill(bytes))) {
+			if (this.#buffered === 0) return null;
+			throw new CodeHostJobFailure(EXPORT_FAILED, "unexpected end of tar stream");
+		}
+		const first = this.#queue[0]!;
+		if (first.length - this.#offset >= bytes) {
+			const slice = first.subarray(this.#offset, this.#offset + bytes);
+			this.#offset += bytes;
+			this.#buffered -= bytes;
+			if (this.#offset === first.length) {
+				this.#queue.shift();
+				this.#offset = 0;
+			}
+			return slice;
+		}
+		const out = Buffer.allocUnsafe(bytes);
+		let copied = 0;
+		while (copied < bytes) {
+			const head = this.#queue[0]!;
+			const avail = head.length - this.#offset;
+			const take = Math.min(avail, bytes - copied);
+			head.copy(out, copied, this.#offset, this.#offset + take);
+			copied += take;
+			this.#offset += take;
+			this.#buffered -= take;
+			if (this.#offset === head.length) {
+				this.#queue.shift();
+				this.#offset = 0;
+			}
+		}
+		return out;
+	}
+
+	async pipeExact(bytes: number, write: (chunk: Buffer) => Promise<void>): Promise<void> {
+		let remaining = bytes;
+		while (remaining > 0) {
+			if (!(await this.#fill(1))) throw new CodeHostJobFailure(EXPORT_FAILED, "truncated tar file entry");
+			const head = this.#queue[0]!;
+			const avail = head.length - this.#offset;
+			const take = Math.min(avail, remaining);
+			const slice = head.subarray(this.#offset, this.#offset + take);
+			this.#offset += take;
+			this.#buffered -= take;
+			if (this.#offset === head.length) {
+				this.#queue.shift();
+				this.#offset = 0;
+			}
+			remaining -= take;
+			await write(slice);
+		}
+	}
+
+	async discardExact(bytes: number): Promise<void> {
+		if (bytes === 0) return;
+		await this.pipeExact(bytes, async () => undefined);
+	}
+}
+
+async function ensureSubdirectories(targetDir: string, relativeDir: string, createdDirs: Set<string>): Promise<void> {
+	if (!relativeDir || relativeDir === ".") return;
+	const segments = relativeDir.split("/");
+	let currentRel = "";
+	for (const segment of segments) {
+		currentRel = currentRel ? `${currentRel}/${segment}` : segment;
+		if (createdDirs.has(currentRel)) continue;
+		const full = join(targetDir, currentRel);
+		await mkdir(full, { recursive: true });
+		await chmod(full, 0o755);
+		createdDirs.add(currentRel);
+	}
+}
+
+async function extractSafeTarStream(
+	stream: AsyncIterable<Buffer>,
+	targetDir: string,
+	signal: AbortSignal,
+): Promise<void> {
+	const resolvedRoot = resolve(targetDir);
+	const reader = new TarChunkReader(stream, signal);
+	const createdDirs = new Set<string>();
+	let pendingPax: { path?: string; size?: number } | null = null;
+	let zeroBlocks = 0;
+	for (;;) {
+		signal.throwIfAborted();
+		const header = await reader.readExact(TAR_BLOCK_BYTES);
+		if (header === null) break;
+		if (isZeroTarBlock(header)) {
+			zeroBlocks += 1;
+			if (zeroBlocks >= 2) break;
+			continue;
+		}
+		zeroBlocks = 0;
+		verifyTarChecksum(header);
+		const name = parseTarString(header, 0, 100);
+		const prefix = parseTarString(header, 345, 155);
+		const rawPath = prefix ? `${prefix}/${name}` : name;
+		const mode = parseTarOctal(header, 100, 8);
+		const headerSize = parseTarSize(header, 124, 12);
+		const typeFlag = String.fromCharCode(header[156] ?? 0);
+		const padding = (size: number) => (TAR_BLOCK_BYTES - (size % TAR_BLOCK_BYTES)) % TAR_BLOCK_BYTES;
+
+		if (typeFlag === "g" || typeFlag === "x") {
+			if (headerSize > MAX_TAR_PAX_BYTES) {
+				throw new CodeHostJobFailure(EXPORT_FAILED, "tar pax header exceeds limit");
+			}
+			const payload = await reader.readExact(headerSize);
+			if (payload === null) throw new CodeHostJobFailure(EXPORT_FAILED, "truncated tar pax header");
+			await reader.discardExact(padding(headerSize));
+			if (typeFlag === "x") {
+				const parsed = parsePaxRecords(payload);
+				pendingPax = { ...(pendingPax ?? {}), ...parsed };
+			}
+			continue;
+		}
+		if (typeFlag === "L") {
+			if (headerSize > 4096) throw new CodeHostJobFailure(EXPORT_FAILED, "tar longname exceeds limit");
+			const payload = await reader.readExact(headerSize);
+			if (payload === null) throw new CodeHostJobFailure(EXPORT_FAILED, "truncated tar longname");
+			await reader.discardExact(padding(headerSize));
+			const nul = payload.indexOf(0);
+			const longPath = (nul >= 0 ? payload.subarray(0, nul) : payload).toString("utf8");
+			pendingPax = { ...(pendingPax ?? {}), path: longPath };
+			continue;
+		}
+
+		const effectivePath = pendingPax?.path ?? rawPath;
+		const effectiveSize = pendingPax?.size ?? headerSize;
+		pendingPax = null;
+
+		if (typeFlag === "1" || typeFlag === "2") {
+			throw new CodeHostRefusal("CODE_HOST_SITE_SYMLINK_REFUSED", [effectivePath]);
+		}
+		if (typeFlag === "5") {
+			if (effectiveSize !== 0) throw new CodeHostJobFailure(EXPORT_FAILED, "tar directory has non-zero size");
+			const safeDir = normalizeSafeExportRelativePath(effectivePath, true);
+			if (safeDir === null) throw new CodeHostRefusal("CODE_HOST_SITE_UNSUPPORTED_ENTRY", [effectivePath]);
+			if (safeDir !== "") {
+				const destDir = resolve(resolvedRoot, safeDir);
+				if (!destDir.startsWith(`${resolvedRoot}/`)) {
+					throw new CodeHostRefusal("CODE_HOST_SITE_UNSUPPORTED_ENTRY", [effectivePath]);
+				}
+				await ensureSubdirectories(resolvedRoot, safeDir, createdDirs);
+			}
+			continue;
+		}
+		if (typeFlag !== "0" && typeFlag !== "\0") {
+			throw new CodeHostRefusal("CODE_HOST_SITE_UNSUPPORTED_ENTRY", [effectivePath]);
+		}
+		if (!Number.isSafeInteger(effectiveSize) || effectiveSize < 0 || effectiveSize > MAX_APP_SOURCE_TAR_BYTES) {
+			throw new CodeHostJobFailure(EXPORT_FAILED, "tar file size out of range");
+		}
+		const safePath = normalizeSafeExportRelativePath(effectivePath, false);
+		if (safePath === null) throw new CodeHostRefusal("CODE_HOST_SITE_UNSUPPORTED_ENTRY", [effectivePath]);
+		const destFile = resolve(resolvedRoot, safePath);
+		if (!destFile.startsWith(`${resolvedRoot}/`)) {
+			throw new CodeHostRefusal("CODE_HOST_SITE_UNSUPPORTED_ENTRY", [effectivePath]);
+		}
+		const parentRel = dirname(safePath);
+		if (parentRel !== ".") await ensureSubdirectories(resolvedRoot, parentRel, createdDirs);
+		const fileMode = (mode & 0o100) !== 0 ? 0o755 : 0o644;
+		const handle = await open(destFile, "wx", 0o600);
+		try {
+			await reader.pipeExact(effectiveSize, async (piece) => {
+				let offset = 0;
+				while (offset < piece.length) {
+					const written = await handle.write(piece, offset, piece.length - offset);
+					if (written.bytesWritten <= 0) throw new CodeHostJobFailure(EXPORT_FAILED, "short write");
+					offset += written.bytesWritten;
+				}
+			});
+			await handle.chmod(fileMode);
+		} finally {
+			await handle.close();
+		}
+		await reader.discardExact(padding(effectiveSize));
+	}
+}
+
+async function assertSafeExportTreeEntries(run: Run, archiveSpec: string): Promise<void> {
+	const listing = await run.gitOk(run.repo, ["ls-tree", "-r", "-z", "--", archiveSpec], EXPORT_FAILED, {
+		maximumOutputBytes: MAX_LISTING,
 	});
+	for (let at = 0; at < listing.length; ) {
+		const end = listing.indexOf(0, at);
+		if (end < 0) throw new CodeHostJobFailure(EXPORT_FAILED, "truncated ls-tree entry");
+		const entry = listing.subarray(at, end);
+		at = end + 1;
+		const tab = entry.indexOf(0x09);
+		if (tab < 0) throw new CodeHostJobFailure(EXPORT_FAILED, "malformed ls-tree entry");
+		const meta = entry.subarray(0, tab).toString("latin1");
+		const path = entry.subarray(tab + 1).toString("utf8");
+		const mode = meta.slice(0, meta.indexOf(" "));
+		if (mode === "120000") {
+			throw new CodeHostRefusal("CODE_HOST_SITE_SYMLINK_REFUSED", [path]);
+		}
+		if (mode !== "100644" && mode !== "100755") {
+			throw new CodeHostRefusal("CODE_HOST_SITE_UNSUPPORTED_ENTRY", [path]);
+		}
+		if (normalizeSafeExportRelativePath(path, false) === null) {
+			throw new CodeHostRefusal("CODE_HOST_SITE_UNSUPPORTED_ENTRY", [path]);
+		}
+	}
 }
 
 export async function exportCodeSiteSource(
 	job: CodeHostJob,
-	value: { repository: CloudCodingRepository; tree: string; kind?: "static" | "server" | "hybrid" },
+	value: {
+		repository: CloudCodingRepository;
+		tree: string;
+		kind?: "static" | "server" | "hybrid";
+		useTreeDirectly?: boolean;
+		subpath?: string | null;
+	},
 ): Promise<{ sourceDir: string; cleanup: () => Promise<void> }> {
-	const hasKind = typeof value === "object" && value !== null && "kind" in value && value.kind !== undefined;
-	let rawRepo: unknown;
-	let tree: unknown;
-	let kind: unknown;
-	if (hasKind) {
-		const input = closed(value, ["repository", "tree", "kind"]);
-		rawRepo = input.repository;
-		tree = input.tree;
-		kind = input.kind;
-	} else {
-		const input = closed(value, ["repository", "tree"]);
-		rawRepo = input.repository;
-		tree = input.tree;
+	const allowedKeys: string[] = ["repository", "tree"];
+	if (typeof value === "object" && value !== null && "kind" in value && value.kind !== undefined) {
+		allowedKeys.push("kind");
 	}
+	if (
+		typeof value === "object" &&
+		value !== null &&
+		"useTreeDirectly" in value &&
+		value.useTreeDirectly !== undefined
+	) {
+		allowedKeys.push("useTreeDirectly");
+	}
+	const hasSubpath = typeof value === "object" && value !== null && "subpath" in value && value.subpath !== undefined;
+	if (hasSubpath) {
+		allowedKeys.push("subpath");
+	}
+	const input = closed(value, allowedKeys);
+	const rawRepo = input.repository;
+	const tree = input.tree;
+	const kind = input.kind;
+	const useTreeDirectly = input.useTreeDirectly;
+	const subpath = hasSubpath ? parseOptionalSurfaceSubpath(input.subpath) : null;
 	const repository = keptRepositoryOf(rawRepo);
 	if (typeof tree !== "string" || !SHA.test(tree)) throw new Error("INVALID_CODE_HOST_JOB");
 	if (kind !== undefined && kind !== "static" && kind !== "server" && kind !== "hybrid") {
 		throw new Error("INVALID_CODE_HOST_JOB");
 	}
-	const tarBytes = await withJob(job, repository, async (run) => {
-		if (!(await run.prepare()).seeded) throw new CodeHostRefusal("CODE_HOST_NOT_SEEDED", [run.area]);
-		if ((await run.ref(CODE_AREA_IN_QORPERA_REF)) === null) {
-			throw new CodeHostRefusal("CODE_HOST_AREA_FROM_GITHUB", [run.area]);
-		}
-		let target = tree;
-		if (kind === "hybrid") {
-			const mainRef = await run.ref(`refs/heads/${repository.baseBranch}`);
-			if (mainRef === null) throw new CodeHostRefusal("CODE_HOST_SITE_TREE_UNKNOWN", [tree]);
-			target = mainRef;
-		}
-		return await run.gitOk(run.repo, ["archive", "--format=tar", target], EXPORT_FAILED, {
-			maximumOutputBytes: MAX_APP_SOURCE_TAR_BYTES,
-		});
-	});
+	if (useTreeDirectly !== undefined && typeof useTreeDirectly !== "boolean") {
+		throw new Error("INVALID_CODE_HOST_JOB");
+	}
 	const sourceDir = await mkdtemp(join(tmpdir(), "qorpera-app-src-"));
 	try {
-		await extractTarBuffer(tarBytes, sourceDir);
+		await withJob(job, repository, async (run) => {
+			if (job.preparedKeptArea !== run.area) {
+				if (!(await run.prepare(undefined, { readOnly: true })).seeded)
+					throw new CodeHostRefusal("CODE_HOST_NOT_SEEDED", [run.area]);
+				if ((await run.ref(CODE_AREA_IN_QORPERA_REF)) === null) {
+					throw new CodeHostRefusal("CODE_HOST_AREA_FROM_GITHUB", [run.area]);
+				}
+			}
+			const target = tree;
+			const probeInput = subpath !== null ? `${target}\n${target}:${subpath}\n` : `${target}\n`;
+			const probe = (
+				await run.gitOk(run.repo, ["cat-file", "--batch-check"], EXPORT_FAILED, {
+					stdin: Buffer.from(probeInput),
+				})
+			)
+				.toString("latin1")
+				.split("\n");
+			if (!/^[0-9a-f]{40} (commit|tree) \d+$/.test(probe[0] ?? "")) {
+				throw new CodeHostRefusal("CODE_HOST_SITE_TREE_UNKNOWN", [target]);
+			}
+			let archiveSpec = target;
+			if (subpath !== null) {
+				const subLine = probe[1] ?? "";
+				if (!/^[0-9a-f]{40} tree \d+$/.test(subLine)) {
+					throw new CodeSiteTreeInvalid({ code: "SITE_FOLDER_MISSING", path: subpath, variable: null });
+				}
+				archiveSpec = subLine.slice(0, 40);
+			}
+			await assertSafeExportTreeEntries(run, archiveSpec);
+
+			const extractAbort = new AbortController();
+			const onJobAbort = () => extractAbort.abort(job.signal.reason);
+			if (job.signal.aborted) extractAbort.abort(job.signal.reason);
+			else job.signal.addEventListener("abort", onJobAbort, { once: true });
+
+			const stream = new PassThrough();
+			let totalArchiveBytes = 0;
+			let streamFailure: unknown;
+			const extractPromise = extractSafeTarStream(stream, sourceDir, extractAbort.signal).catch((error) => {
+				if (streamFailure === undefined) streamFailure = error;
+				extractAbort.abort(error);
+				throw error;
+			});
+
+			let archiveResult: Awaited<ReturnType<Run["git"]>> | undefined;
+			let archiveError: unknown;
+			try {
+				archiveResult = await run.git(run.repo, ["archive", "--format=tar", archiveSpec], {
+					maximumOutputBytes: MAX_APP_SOURCE_TAR_BYTES,
+					signal: extractAbort.signal,
+					onStdout(chunk) {
+						totalArchiveBytes += chunk.length;
+						if (totalArchiveBytes > MAX_APP_SOURCE_TAR_BYTES) {
+							const overflow = new CodeHostJobFailure(EXPORT_FAILED, "app source archive exceeds 128 MB limit");
+							if (streamFailure === undefined) streamFailure = overflow;
+							stream.destroy(overflow);
+							extractAbort.abort(overflow);
+							return;
+						}
+						stream.write(Buffer.from(chunk));
+					},
+				});
+			} catch (error) {
+				archiveError = error;
+				stream.destroy(error instanceof Error ? error : new Error(String(error)));
+			} finally {
+				job.signal.removeEventListener("abort", onJobAbort);
+				if (!stream.destroyed) stream.end();
+			}
+
+			const [extractOutcome] = await Promise.allSettled([extractPromise]);
+			if (streamFailure !== undefined) throw streamFailure;
+			if (extractOutcome.status === "rejected") throw extractOutcome.reason;
+			if (archiveError !== undefined) throw archiveError;
+			if (!archiveResult || archiveResult.status !== 0) {
+				throw new CodeHostJobFailure(EXPORT_FAILED, archiveResult?.stderr.trim() || "git archive failed");
+			}
+		});
 	} catch (error) {
 		await rm(sourceDir, { recursive: true, force: true }).catch(() => undefined);
 		throw error;
@@ -699,15 +1403,23 @@ export async function readRepoDeployConfig(
 		const diffOut = (
 			await run.gitOk(
 				run.repo,
-				["diff-tree", "--no-commit-id", "--name-only", "-r", "-m", "--first-parent", commitSha],
+				[
+					"-c",
+					"core.quotePath=false",
+					"diff-tree",
+					"--no-commit-id",
+					"--name-only",
+					"-r",
+					"-m",
+					"--first-parent",
+					"-z",
+					commitSha,
+				],
 				READ_FAILED,
 				{ maximumOutputBytes: 256 * 1024 },
 			)
 		).toString("utf8");
-		const paths = diffOut
-			.split(/\r?\n/)
-			.map((line) => line.trim())
-			.filter((line) => line.length > 0);
+		const paths = diffOut.split("\0").filter((entry) => entry.length > 0);
 		return { rawConfig, paths };
 	});
 }

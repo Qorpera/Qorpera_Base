@@ -7,7 +7,6 @@ import type {
 	CloudMemberFolderListPage,
 } from "@qorpera/cloud-client/cloud-member-folder";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { WebFileDownloads } from "../../member-web/src/files.ts";
 import { CompanyFolderBrowser, type CompanyFolderSource } from "../src/app/views/company-folder.ts";
 import { type Cloud, CloudRpcError } from "../src/cloud/client.ts";
 import {
@@ -22,6 +21,7 @@ import {
 import { WebCompanyFiles } from "../src/cloud/company-files.ts";
 import { CloudShapeError } from "../src/cloud/parse.ts";
 import { openMenu } from "../src/ui/context-menu.ts";
+import { WebFileDownloads } from "../src/ui/file-downloads.ts";
 import { setLanguagePreference } from "../src/ui/preferences.ts";
 import { deferred, id, profileA, settle, visibleText } from "./fixtures.ts";
 
@@ -206,12 +206,17 @@ describe("the member's code calls (cloud/code-downloads.ts)", () => {
 		expect(await calls.request("qorpera", "shop", "history", signal)).toEqual(queued);
 		expect(await calls.read(request, signal)).toEqual(queued);
 		expect(rpc.mock.calls).toEqual([
-			["qorpera_list_code_repositories", { p_profile_id: profileA.profileId }],
+			["qorpera_list_code_repositories", { p_profile_id: profileA.profileId }, expect.any(AbortSignal)],
 			[
 				"qorpera_request_code_download",
 				{ p_profile_id: profileA.profileId, p_owner: "qorpera", p_name: "shop", p_file: "history" },
+				expect.any(AbortSignal),
 			],
-			["qorpera_code_download", { p_profile_id: profileA.profileId, p_request_id: request }],
+			[
+				"qorpera_code_download",
+				{ p_profile_id: profileA.profileId, p_request_id: request },
+				expect.any(AbortSignal),
+			],
 		]);
 		// A cloud from before the migration says the function is missing, and the caller can tell.
 		rpc.mockRejectedValueOnce(missing("qorpera_list_code_repositories"));
@@ -226,7 +231,11 @@ describe("the member's code calls (cloud/code-downloads.ts)", () => {
 		const files = new WebCompanyFiles(cloud, profileA, id(1), "owner", signal, () => {});
 		rpc.mockClear();
 		await files.codeDownloads().list(signal);
-		expect(rpc).toHaveBeenCalledWith("qorpera_list_code_repositories", { p_profile_id: profileA.profileId });
+		expect(rpc).toHaveBeenCalledWith(
+			"qorpera_list_code_repositories",
+			{ p_profile_id: profileA.profileId },
+			expect.any(AbortSignal),
+		);
 	});
 });
 

@@ -121,6 +121,11 @@ declare
 	v_site_slug text;
 begin
 	update public.qorpera_surface_settings set enabled = true, updated_at = clock_timestamp() where singleton = true;
+	-- WHY: Exercise the pre-v284 wake-based surface session path tested by this suite.
+	update public.qorpera_active_runtime_bundle a
+	set runtime_bundle_id = b.id, runtime_bundle_sha256 = b.sha256
+	from public.qorpera_runtime_bundles b
+	where a.singleton and b.bundle_key = 'qorpera.cloud-runtime' and b.version = 283;
 	insert into auth.users(id, email) values
 		(v_vic, 'vic-sdel@example.test'), (v_out, 'out-sdel@example.test'), (v_other_owner, 'owner-sdel-b@example.test');
 	insert into public.qorpera_profile_members(profile_id, user_id, email, display_name, role)
@@ -338,8 +343,6 @@ begin
 
 	update public.qorpera_surfaces set unpublished_change_count = 1 where id in (v_site, v_note);
 	perform pg_temp.sdel_refused(v_anna,
-		format('select public.qorpera_approve_proposed_surface(%L)', v_site), '55000', 'This interface was deleted');
-	perform pg_temp.sdel_refused(v_anna,
 		format('select public.qorpera_ask_surface_publish(%L, %L)', v_site, v_bo), '55000', 'This interface was deleted');
 	perform pg_temp.sdel_refused(v_anna,
 		format('select public.qorpera_publish_surface(%L)', v_note), '55000', 'This interface was deleted');
@@ -347,7 +350,7 @@ begin
 		(select count(*) from public.qorpera_surfaces
 			where id in (v_site, v_note) and status = 'archived' and unpublished_change_count = 1) = 2
 			and not exists (select 1 from public.qorpera_surface_publish_asks where surface_id in (v_site, v_note)),
-		'a deleted interface cannot be approved back, published or asked about'
+		'a deleted interface cannot be published or asked about'
 	);
 
 	select surface.site_id, site.slug into v_site_row, v_site_slug
@@ -377,11 +380,11 @@ begin
 	perform pg_temp.sdel_refused(null,
 		format('select public.qorpera_native_surface_propose(%L, %L, %L, %L, %L, %L, p_activate_immediately => true)',
 			v_company, 'website', 'Website again', 'products', 'live_build', 'code_repo'),
-		'55000', 'An interface with this slug was deleted; propose it under another slug');
+		'55000', 'An interface with this slug was deleted; create it under another slug');
 	perform pg_temp.sdel_refused(null,
 		format('select public.qorpera_native_surface_propose(%L, %L, %L, %L, %L, %L)',
 			v_company, 'launch-note', 'Launch Note', 'products', 'studio', 'folder'),
-		'55000', 'An interface with this slug was deleted; propose it under another slug');
+		'55000', 'An interface with this slug was deleted; create it under another slug');
 	perform set_config('request.jwt.claims', '{"role":"service_role"}', true);
 	set local role service_role;
 	v_result := public.qorpera_native_surface_propose(
@@ -414,12 +417,14 @@ begin
 		'a scheduled agent whose interface is deleted does not run on another one: ' || v_result::text
 	);
 	v_result := pg_temp.sdel_trigger(v_auto_free);
+	select * into strict v_wake from public.qorpera_wake_occurrences where id = (v_result ->> 'wakeId')::uuid;
 	perform pg_temp.sdel_assert(
 		v_result ->> 'status' = 'started'
-			and (select surface.status from public.qorpera_surface_sessions session
-				join public.qorpera_surfaces surface on surface.id = session.surface_id
-				where session.id = (v_result -> 'session' ->> 'sessionId')::uuid) = 'active',
-		'a scheduled agent with no interface of its own still runs on a live one: ' || v_result::text
+			and v_result -> 'session' = 'null'::jsonb
+			and v_wake.wake_kind = 'routine'
+			and public.qorpera_folder_wake_authorized(v_wake)
+			and (select count(*) from public.qorpera_surface_sessions where profile_id = v_company) = v_count,
+		'a scheduled agent with no interface of its own wakes the Co-Founder directly: ' || v_result::text
 	);
 
 	perform pg_temp.sdel_refused(v_vic, format('select public.qorpera_archive_surface(%L)', v_keep), '42501');
@@ -433,12 +438,6 @@ begin
 	values (v_company, 'money', 'Money', 'operations', 'ops', 'money', 'active', 'coin', 'native_ops', 'none', 110)
 	on conflict (profile_id, slug) do update set status = 'active'
 	returning id into v_money;
-	insert into public.qorpera_surfaces(
-		profile_id, slug, title, surface_group, archetype, surface_kind, status, icon, source_kind, preview_mode, sort_order
-	)
-	values (v_company, 'files', 'Files', 'operations', 'ops', 'files', 'proposed', 'drawers', 'native_ops', 'none', 140)
-	on conflict (profile_id, slug) do update set status = 'proposed'
-	returning id into v_proposed;
 	perform pg_temp.sdel_as(v_anna);
 	set local role authenticated;
 	v_auto_money := (public.qorpera_create_surface_automation(
@@ -450,10 +449,6 @@ begin
 			and exists (select 1 from public.qorpera_surface_automations where id = v_auto_money)
 			and (select status from public.qorpera_surfaces where id = v_keep) = 'active',
 		'a built-in interface is not deleted and keeps its scheduled agent; refused calls change nothing'
-	);
-	perform pg_temp.sdel_assert(
-		pg_temp.sdel_delete(v_anna, v_proposed) ->> 'status' = 'archived',
-		'a proposed interface is still dismissed, built-in or not'
 	);
 
 	update public.qorpera_surfaces set status = 'archived' where id = v_keep;

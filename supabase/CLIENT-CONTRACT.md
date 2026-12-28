@@ -356,6 +356,18 @@ The raw object reads and uploads by hash and the read lease went with legacy swe
   icons (`apps/<name>/icons/<id>.svg`, `@qorpera/cloud-client/app-icons`), at most 300.
   Any member. Reset takes it away and Undo puts it back; `own.apps` counts it,
   each colour and each icon as one.
+- Each member's own order and sections of the rail's interfaces (`20260930892000`):
+  the company seeds no sections. `qorpera_member_surface_rail(p_profile_id)` →
+  `qorpera.member-surface-rail-read/v1` `{layout, updatedAt}` and
+  `qorpera_set_member_surface_rail(p_profile_id, p_layout, p_expected)` (whole
+  document, QSR01 when `p_expected` is not the last `updatedAt`, 22023 for a shape
+  the web never writes; an empty layout leaves no row). The layout is
+  `qorpera.member-surface-rail/v1` `{order, sections}`: `order` the surface ids in no
+  section, top to bottom; `sections` `[{id, name, surfaces}]`, top to bottom (an id
+  1-40 of `a-z0-9-`, a name 1-40 characters on one line); each surface id at most once,
+  at most 500 ids and 50 sections (packages/web/src/cloud/surface-rail-layout.ts). Any
+  member. Reset takes it away and Undo puts it back; `own.surfaces` counts the
+  order as one and each section as one.
 - Light asks (`20260930761000`, deploy/first-node/RUNTIME-LIGHT-ASK.md): one small
   question a member's own action raises, answered by one call to the small model
   with no tools, with nothing shown in a conversation.
@@ -956,18 +968,21 @@ Contract: the 2026-10-02 amendment "quoted outside content in a member's message
   the platform (23505 when taken). The domain is one platform setting: a mailbox keeps only its local part, so
   `email` always shows the current domain. Owners and admins only (42501); 54000 past 20 mailboxes or 50 hooks;
   0A000 before the mail domain is set.
-- Company mail handles (20260930796000): a new mailbox's local part is `<box>.<handle>` (one dot), where the box
-  is 1–39 lowercase letters, digits, hyphens and underscores (letter or digit at both ends) and the handle is the
-  company's part of the address, 2–24 lowercase letters, digits and inner hyphens. Anything else is refused (22023
-  "A new address is a name, a dot and the company's handle, like hello.acme"); the reserved names and names that read
-  as Qorpera are refused for the box and the handle each (22023, the messages above). A handle belongs to one company
-  across the platform and stays its own while the company exists, also when its mailboxes are removed. An owner's or
-  admin's `qorpera_create_company_mailbox` with a free handle claims it for the company, up to 3 handles a company
-  (54000 "A company has at most 3 email handles"; removing mailboxes frees none); a handle another company
-  owns, or that another company's live mailbox ends in or equals, is 23505 "This address is taken". An agent's
-  `manage_hook` mailbox uses only a handle the company already owns (42501 "Only a member can choose the company's
-  email handle"). Mailboxes made before this (no dot, such as `brooks`) keep working; each such address that is a
-  valid handle became its company's handle.
+- Company mail handles (20260930796000, bare handles 20260930926000): a member's new mailbox local part is either
+  the bare company handle `<handle>` (2–24 lowercase letters, digits and inner hyphens, e.g. `acme`) or `<box>.<handle>`
+  (one dot), where the box is 1–39 lowercase letters, digits, hyphens and underscores (letter or digit at both ends);
+  anything else is refused (22023 "A new address is the company's handle or a name, a dot and the handle, like acme or
+  sales.acme"). An agent's `manage_hook` mailbox requires `<box>.<handle>` (22023 "A new address is a name, a dot and
+  the company's handle, like hello.acme") under a handle the company already owns (42501 "Only a member can choose the
+  company's email handle"). The reserved RFC 2142 operations names and names that read as Qorpera are refused for both
+  the box and the handle, and generic platform/business names (`support`, `help`, `billing`, `info`, `team`, `contact`,
+  `hello`, `sales`, etc.) are reserved for handles so no company can claim them as bare addresses on the shared domain
+  while still allowing them as `<box>.<handle>` prefixes (22023, the messages above). A handle belongs to one company across the platform and stays its own while the
+  company exists, also when its mailboxes are removed. An owner's or admin's `qorpera_create_company_mailbox` with a
+  free handle claims it for the company, up to 3 handles a company (54000 "A company has at most 3 email handles";
+  removing mailboxes frees none); a handle another company owns, or that another company's live mailbox ends in or
+  equals, is 23505 "This address is taken". Mailboxes made before handles (no dot, such as `brooks`) keep working; each
+  such address that is a valid handle became its company's handle.
 - `qorpera_company_mail_handle_status(p_profile_id, p_handle)` → `ours` (the company owns it), `free`, `taken` or
   `invalid` (not a handle, reserved, or reads as Qorpera); read-only, for a live check while a member types.
   `qorpera_company_mail_handles(p_profile_id)` → `{domain, handles}`: the mail domain (null before it is set) and the
@@ -1017,7 +1032,10 @@ Contract: the 2026-10-02 amendment "quoted outside content in a member's message
   message's text on one line (at most 200 characters; never for account mail; absent once the text is no longer kept),
   and each send of `qorpera_member_mail_waiting` may carry `snippet`, the start of the text the agent wants to send,
   and `cc`, its cc recipients as the agent gave them.
-  Both are outside words to show as text only; a client must also work without them.
+  Since 20260930930000 a received message of `qorpera_member_mail_thread` may also carry `html` (at most 262,144
+  characters while its stored message is kept; never for account mail) and `htmlTruncated`, and
+  `qorpera_mail_thread_snippet` falls back to stripped text from `html` when `text` is absent or blank.
+  Both are outside words to show safely; a client must also work without them.
 - Members send mail (20260930716000_member_mail_send, step M2e; founder decision, 10 November 2026): a member who
   may write in the company (owner, admin or contributor) calls
   `qorpera_send_member_mail(p_environment_id, p_request)` with `{sendId, from, to, cc?, subject, text}` →
@@ -1045,6 +1063,49 @@ Contract: the 2026-10-02 amendment "quoted outside content in a member's message
   message a member sent themself carries `member` (`{userId, name?}`; the name is theirs in the company now, absent
   once they have left) and no `staffAgent`; in `qorpera_member_mail_threads` a thread whose newest message is such
   an email carries `sentBy`, the same shape.
+- Google mail in the Mailbox (20260930927000_google_mailboxes): an owner or admin calls
+  `qorpera_begin_google_mailbox(p_environment_id, p_mailbox_id?)`, which answers the same ticket as
+  `qorpera_begin_cloud_secret_capture` for connector `gmail`, marked for the Mailbox; the web starts and confirms it on
+  the broker as any connector sign-in. Owners and admins can also call
+  `qorpera_connect_existing_google_mailbox(p_environment_id, p_secret_id)` to link an already-active company Gmail
+  connection from Settings → Company connections directly without a second Google OAuth redirect, returning either
+  `qorpera.google-mailbox-connected/v1` (`outcome: "linked" | "relinked"`, `mailboxId`, `hookId`, `address`, `secretId`)
+  or `qorpera.google-mailbox-refused/v1` (`reason: "address_taken"`). On OAuth confirm the broker reads the Google
+  account's address and creates the Google mailbox, or re-links the one with that address (sign in again;
+  `p_mailbox_id`, the mailbox's `hookId`, names it). A refused confirm answers 403
+  `qorpera.cloud-connector-oauth-failed/v1` with `reason` `address_taken` (another company brings the address in) or
+  `wrong_account` (with `address`, the one to sign in with, and `message`), and the usual `declined`, `expired`,
+  `browser_mismatch`, `state_unknown`. A confirmed one answers `mailbox: {mailboxId, address, outcome}` beside
+  `accountLabel`. In `qorpera_member_mail_addresses` every entry carries `kind` (`qorpera` or `google`); a Google entry
+  also carries `google: {state, broughtIn, total, capped, lastWeek}`, `state` one of `bringing_in`, `live`,
+  `sign_in_again`, `paused`; `total` is the number of messages Gmail holds for the account (sent mail and drafts
+  included, never below `broughtIn`). `capped` is true when the first import stopped at its 50,000 limit with more mail
+  at Google; a reconnect's import of the mail from while the address was removed keeps it, since the older mail is still
+  missing. Show "The newest 50,000 messages are here." when `state` is `live` and `capped`.
+  `qorpera_pause_google_mailbox(p_mailbox_id, p_paused)` takes the entry's `hookId` and stops or restarts bringing mail
+  in. Remove is `qorpera_set_event_hook_status(hookId, 'removed')`: a mailbox-owned Google sign-in ends while a linked
+  Settings company Gmail connection stays active, and the mail brought in stays;
+  when the same company connects the same address again, the same mailbox comes back (confirm `outcome: "relinked"`,
+  same `hookId`) and brings in the mail of the time it was removed, then finishes any import Remove interrupted (`state`
+  stays `bringing_in` until both are done). Sending from a Google address leaves through Gmail; while the state is
+  `sign_in_again` a send answers 0A000 "Google asked you to sign in again."; a Google address carries no attachments.
+  All three member RPCs answer 42501 to a member who is not an owner or admin (`not_allowed`).
+- Mailbox email actions (20260930931000_mailbox_email_actions): `qorpera_member_mail_threads(p_environment_id, p_request)`
+  adds `view` (`inbox` default when `direction` is omitted, `starred`, `archived`, `sent`, `trash`, `all`) and returns
+  `starred`, `trashedAt`, `archivedAt`, `canUnsubscribe` on each thread; `all` excludes trashed threads (whereas agent
+  `find_mail`'s `all` includes them). `qorpera_member_mail_thread` returns `starred`, `trashedAt`, `archivedAt`,
+  `senderBlocked`, `unsubscribe` on the thread and `unsubscribe` on each received message (absent for account mail).
+  Members who can write (owners, admins, contributors; viewers get 42501) call:
+  - `qorpera_member_mail_update_threads(p_environment_id, p_threads, p_action)` (`trash`, `restore`, `archive`,
+    `unarchive`, `star`, `unstar`, 1..50 thread ids; syncs to linked Gmail mailboxes via `qorpera_google_mail_actions`).
+  - `qorpera_member_mail_unsubscribe(p_environment_id, p_thread, p_delivery_id?)` → `{unsubscribeId, thread, method,
+    status, ...}` (`one_click` queued for `mail-outbox` HTTPS POST, same-domain `mailto` queued in outbox with fixed
+    unsubscribe body and sanitized subject, or `browser_required` with `urls[]`).
+  - `qorpera_member_mail_block_sender(p_environment_id, p_sender, p_trash_existing?)` → `{id, sender, matchKind,
+    blocked, trashedCount, trashedThreads, trashedArchivedThreads, createdAt}` and
+    `qorpera_member_mail_unblock_sender(p_environment_id, p_sender)` (exact email or `@domain`; auto-trashes future
+    mail, suppresses routine wakes, and syncs reversible Gmail `TRASH` filter).
+  Any member (including viewers) may read blocked senders via `qorpera_member_mail_blocked_senders(p_environment_id)`.
 
 
 ### Digital Post (20260930529000_digital_post_sync)
@@ -1102,7 +1163,8 @@ Built switched off with plan logins. Show none of it while plan logins are switc
   (`{connection_id, shown_at}`), and "Not now" never brings the card back. 42501 for a connection that is not the
   caller's own active one in that company, 22023 "Not a ChatGPT plan login" for any other login.
 - `qorpera_list_cloud_routines`: each routine also has `pause_reason` (for example `needs_model_account`, a
-  routine that waits for a payer) and `runs_for_user_id` (the member its current version runs for: that
+  routine that waits for a payer, or `provider_refused`, one whose last runs the model provider refused: the member who pays also gets a
+  `routine_needs_model_account` notice with `refused: true` in its subject) and `runs_for_user_id` (the member its current version runs for: that
   version's creator). When its current version is a resume (20260928369985), `resume_reason` is
   `plan_turned_on`, `resumed_by_user_id` the member who turned on work while away and `resumed_at` when; all
   three are null for any other version, so a later save clears them. No new version is a resume since the legacy
@@ -1120,12 +1182,13 @@ Built switched off with plan logins. Show none of it while plan logins are switc
   `since` is then when the routine was made. `canPay` is whether the login can pay now; `waitsFor` says why not:
   `login` (the routine waits as `needs_model_account` until someone picks one), `usage_limit` (the routine keeps the
   login, and its runs stop until the limit resets) or `sign_in` (its member must sign in to it again in Settings);
-  null when `canPay`. Show "Paid by <member or the company> since <since>", with that reason, and when `canPay`
-  is false a "Choose a login" control: set picks one of the caller's own
-  logins (the caller becomes the routine's saver; any member who may write the routine's file) or, for an owner or
+  null when `canPay`. Show "Paid by <member or the company> since <since>", with that reason, and a "Choose a login"
+  control when `canPay` is false, or when the routine paused as `provider_refused`, whose login may still read as able
+  to pay: there a resume first offers the caller's other logins that can pay, the refused one last. Set picks one of
+  the caller's own logins (the caller becomes the routine's saver; any member who may write the routine's file) or, for an owner or
   admin, a company account (the saver stays), and answers the same shape. Set never consents a login: bind it for
   work while away first (the editor's consent-and-bind step), else it answers 22023.
-  A routine that waited runs again. Refusals: 42501 "Routine is unavailable" (not a member who may write the
+  A routine that waited, or that paused because its runs were refused (`provider_refused`), runs again. Refusals: 42501 "Routine is unavailable" (not a member who may write the
   routine's file, or a retired routine), 42501 "This login cannot pay for this routine" (another member's login, or
   a company account picked by a contributor), 22023 "This login cannot pay for this routine" (a login that cannot
   pay for work while its member is away now), 22023 "This login has reached its usage limit", 22023 "This login needs
@@ -1136,6 +1199,86 @@ Built switched off with plan logins. Show none of it while plan logins are switc
   `routineId, routineVersion, staffAgentId, payer ('member'|'company'), payerUserId, changedByUserId (null when no
   member made the change), reason ('save'|'pick'), at`): the member whose login paid for a routine before someone else's save or pick moved
   it. Show "<agent>'s routine no longer runs on your login" with who moved it.
+- A routine on a Claude login (20260930993000; off until a release declares `claudeEngine`).
+  - `qorpera_get_routine_payer`, `qorpera_set_routine_login` and each routine of `qorpera_list_cloud_routines` then
+    carry `claude: {own, state, resetsAt, ownerName}`, with `email` only when `own`. `state` is `ok`, `used_up`,
+    `sign_in`, `ended` or `off` (accept `slots` too). The key is left out for a routine on any other login. `waitsFor`
+    follows it: `used_up` gives `usage_limit`, `sign_in` gives `sign_in`, `ended` and `off` give `login`.
+  - `qorpera_member_routine_payer(p_profile_id)` answers `{schema: 'qorpera.member-routine-payer/v1', claude: null |
+    {available, first, state, email, resetsAt}}` about the caller's own login in use. `claude` is null while the switch
+    is off or there is no such login. `available`: it can pay now. `first`: a new routine on a clock goes to it unless
+    the member chooses otherwise. It readies the login for the company, so call it before showing the choice and
+    before a resume.
+  - `qorpera_choose_routine_payer(p_profile_id, p_routine_id, p_claude)` records the caller's choice for a new routine
+    before its first save; `p_routine_id` is the id written in the routine's file. It answers as the call above. The
+    choice is used once and forgotten after a day. Refusals: `QRC04` (the caller has no Claude login in use that is
+    signed in and usable here), 22023 (the routine exists), 42501 (not an editor). At a usage limit the choice is
+    taken and the first run waits for the reset.
+  - `qorpera_set_routine_login(p_routine_id, p_claude => true)` moves a routine to the caller's Claude login in use;
+    leave `p_connection_id` out. Refusals beside those above: `QRC04`, 42501 "A Claude login cannot pay for a listener".
+    A Claude login is never named by its connection (22023).
+  - A save by anyone but the login's owner may only pause, end or remove the routine; the refusal says so.
+
+### A member's own Anthropic API key (20260930996000)
+
+Off until a release declares `claudeKeys` beside `claudeEngine`. A key is a Claude login of `kind: 'api_key'`.
+
+- `qorpera_list_claude_logins(p_profile_id)` adds `keyOpen` (the caller can save a key here) and, on each login, `kind`
+  (`plan` | `api_key`). A key also has `keyHint` (`…abcd`), `monthlyCapCents` (null: no limit), `monthSpendMicrousd`,
+  `hold: {reason: 'cap' | 'credit' | 'own_limit' | 'anthropic_cap' | 'busy', until} | null` and `trouble: 'credit' |
+  'own_limit' | null`. It has no email, usage or resets. Treat an unknown `kind` or reason as neutral.
+- `qorpera_begin_claude_key_save(p_profile_id, p_monthly_cap_cents, p_no_limit, p_use, p_replace default false)` answers
+  `{schema: 'qorpera.claude-key-ticket/v1', ticketId, capability, serviceOrigin, profileId, expiresAt}`, good for ten
+  minutes. Say a limit (100 to 10000000 cents) or `p_no_limit`, never both or neither (22023). `p_use`: new Claude work
+  uses the key from now on; false saves it without that. When a key is replaced, neither counts: the new one takes the
+  limit and In use of the old one as they are when the save completes.
+  Refusals: 23505 (the caller has a key here, also one that no longer works: ask, then send `p_replace`), 55000 (not open
+  here, or `p_replace` with no key to replace: start over as a new key), 42501 (not an editor). The key itself goes from the browser to `serviceOrigin` only, never to an RPC. After any
+  failed save read the list again before saying anything: the save may have gone through. A refused key answers 422
+  `{schema: 'qorpera.claude-key-refused/v1', reason}`: `not_a_key`, `wrong_kind`, `not_accepted`, `needs_workspace`,
+  `no_model` (a 403 or 404 that does not speak of the model) or `model_not_allowed` (the key's organisation does not
+  allow Opus 5.6). Treat an unknown reason as `not_accepted`.
+- A run that ends with `[code=CLAUDE_MODEL_NOT_ALLOWED]`, or a coding session with `CODING_CLAUDE_MODEL_NOT_ALLOWED`:
+  the payer's Claude organisation does not allow the model. Say to ask its admin; the login or key itself is fine.
+- A coding or Interface session with `CODING_CLAUDE_DECLINED`: Claude's safety rules stopped the request and the turn
+  ended. The files are kept. Say to word the task differently or choose another model; trying the same again does not help.
+- `qorpera_use_claude_login(p_login_id, p_costs_money default false)` and `qorpera_sign_out_claude_login(p_login_id,
+  p_next_login_id default null, p_costs_money default false, p_none default false)`. Moving new Claude work to a key from a
+  plan or from none needs `p_costs_money`, else `QRC05` (409): say that Anthropic bills for it, then ask again. `p_none`
+  signs out the login In use and leaves none In use; it counts only for a member who has or had a key. Without keys the next
+  login is chosen as before (55000).
+- A payer on the caller's own key adds `kind: 'api_key'`, `keyHint` and `holdReason` (a hold's reason or null) where it is
+  described: `claude` of the session model, Interface sessions, automations and routines, `qorpera_member_routine_payer`,
+  run recovery and a paused run. A coding session a key works for adds them at its top level, with `holdUntil`. They are
+  left out for a plan and for anyone but the owner. No new states: a held key is `used_up`, a dead one `sign_in`.
+- `qorpera_get_member_default_models`: without a stored coding model a member with a key In use has `codingModel`
+  `gpt-6.3-astra`, which is what coding runs on; Claude stays in `codingModels`.
+- An automation aimed at an Interface that a member accepts, or takes when nobody owns it, while a key would do its
+  coding arrives with `enabled: false` and `status: 'paused'`. So does each one an agent makes in a conversation on a key.
+  Say why, and let the owner switch it on: `qorpera_toggle_automation` by the owner then puts one aimed at an Interface on
+  the key, so show the cost first. One for the whole company that an agent made on a key arrives with its `claude` part
+  (`kind: 'api_key'`) and off: the owner's switch starts it there, so show the cost then too, and a colleague's is refused.
+  Any other one for the whole company goes to the key with `qorpera_set_automation_login`. Anybody else's switch, and aiming one at an Interface later, leaves it off the key.
+- Overlapping changes made on a key are not combined by themselves. The repair answers `failed` with `errorDetail` "These
+  changes were made on a member's own Claude account. Combine them yourself to go on.", and their sessions get the line
+  "These changes overlap and were made on a member's own Claude account, so nothing combines them by itself. Combine them
+  yourself to go on." A press (`p_retry`) by an editor combines them on the presser's own login.
+- A key works in a conversation another login pays for only when the member chose a Claude model for coding. Say so where
+  that model is chosen.
+- `qorpera_set_claude_key_cap(p_login_id, p_monthly_cap_cents, p_no_limit)` (20260930997000) sets the owner's monthly
+  limit: 100 to 10000000 cents or `p_no_limit`, never both or neither (22023). Raising it lets waiting work go on at once.
+  `qorpera_retry_claude_key(p_login_id)` ends a hold that Anthropic's answer caused; it never passes the member's own
+  limit. Both answer the login as the list does. Anyone but the owner, or a plan: 42501.
+- `monthSpendMicrousd` is Qorpera's estimate from published prices, for the month in UTC. It only rises, and it goes along
+  when the key is replaced or added again. Work stops at its first report past the limit, so it can pass it a little.
+- Notice `claude_key_held`: subject `{loginId, keyHint, reason, until}`, for the key's owner in each company that uses it.
+  `reason` is a hold's reason or `refused` (the key no longer works); `until` is a time or null. `credit` and `own_limit`
+  stay until Claude answers again, the owner tries again or the key is replaced, also while work tries in between. One the
+  owner put away does not come back for the same trouble. `refused` is left out while a routine or an automation says it.
+  A `routine_needs_model_account` notice about work on a key carries `kind: 'api_key'`.
+- A run that ended so that its work could wait for the key has no failure of its own: the worker or coding session stays
+  active and starts again when the key can work (coding shows the step "Waiting for the Claude API key"). An Interface
+  session waits the same way and does not time out meanwhile.
 
 ### The company folder for members (20260928469250_folder_core_member_reads)
 
@@ -1407,6 +1550,34 @@ that names them is void.
   (`yes`, they own it) or no (`no`); its owner or the member who offered may take it back (`yes` false, `withdrawn`).
   A yes after its owner changed, or to a member who is now a viewer, is `void`. An offer already answered answers its
   status. Anyone else is 42501.
+- `qorpera_set_automation_login(p_automation_id, p_claude)` (20260930995000; off until a release declares
+  `claudeEngine`): the owner of an automation without an Interface puts it on their Claude login in use (true) or back
+  on their ChatGPT login (false). It answers the automation itself, as the summaries above, with `claude: {own, state,
+  resetsAt, ownerName}` while it is on a Claude login; `state` is `ok`, `used_up`, `sign_in`, `slots`, `ended` or `off`.
+  A run that waits on the login it leaves, also midway, gives way to the next one; a run at work goes on, and gives way
+  too when it then stops at that login's limit. One that
+  ends midway has `[code=ROUTINE_LOGIN_CHANGED]` in its `last_error`. The same holds when a routine's login is picked. Refusals: 42501 (not its owner), `QRC04`
+  (Claude cannot pay), 22023 (it has an Interface, or no ChatGPT login of theirs can pay).
+- A new automation without an Interface goes to its maker's Claude login by the rule for a new routine. Taking its
+  Interface away keeps it on Claude. A yes to an offer moves one on Claude without an Interface to the new owner's
+  Claude login when it can pay; otherwise it leaves Claude and runs on the login that pays for their other work, or needs
+  attention when they have none. Taking one that nobody owns is the new owner's own first act: it runs on the login that
+  pays for their other work, whatever paid before, and `qorpera_set_automation_login` then puts it on their Claude login.
+- Notice `routine_needs_model_account` tells the owner of a routine or an automation on a Claude login why it does not
+  run: subject `{routineId?, automationId?, staffAgentId?, title, claude: "sign_in" | "ended" | "off", over?: true}`.
+  With `sign_in` its run waits for a new sign-in; with `ended` or `off` it stopped. `over: true` means the routine had
+  already ended and its last run did not finish, so there is nothing to turn on again. One notice is open for each; it
+  changes when `claude` or `over` does. With `sign_in` it stays as long as the login that pays still needs that sign-in,
+  whatever is saved, paused or switched on meanwhile, and closes once it does not. When that login ended, the next look
+  at an active routine changes the notice to `ended`; an active automation keeps it until its owner has a Claude login in
+  use that can pay, or until its next due time. The others close when the routine or
+  automation runs, is switched on, changed or moved, and, with `off`, for an automation once Claude works again. Each
+  closes when the routine or automation is deleted, concluded or ends.
+  Without `claude` the notice is as before.
+- With `refused: true` the subject may name `refusal`, why the account that pays refused the routine's runs: `chatgpt`,
+  `model_not_allowed`, `key_no_access` or `organisation_settings`. `qorpera_list_cloud_routines` and
+  `qorpera_get_routine_payer` give the same `refusal` beside a pause reason of `provider_refused`. Missing or null:
+  ChatGPT. Say a neutral text for a value you do not know.
 
 ### Member chats (20260930715000_member_messages)
 
@@ -1426,21 +1597,33 @@ while it is being deleted), and for a `user` who is not another member of it.
 - `qorpera_read_member_chat(profile, user, before_seq default null, limit default 50)`: `{schema:
   "qorpera.member-chat/v1", userId, messages, hasMore, readSeq, theirReadSeq}`: the newest `limit` messages (1 to
   200), or those before `before_seq`, oldest first; `hasMore` says older ones exist. A message is `{id, seq,
-  authorUserId, createdAt, text}`, or `{..., deleted: true}` without `text` once its author took it back. A message
+  authorUserId, createdAt, text?, images?}`, or `{..., deleted: true}` without `text` or `images` once its author
+  took it back. `images` (20260930943000) holds up to 5 `{objectName, sha256, bytes, mediaType}` entries (PNG, JPEG,
+  GIF, WebP, at most 8 MiB total) stored in the private `qorpera-member-chat-images` bucket under
+  `<profile>/<author>/<client_message_id>/<sha256>.<ext>` with per-pair RLS policies. A message
   the caller wrote also carries `clientMessageId`, the id they sent it with (the list's `last` does not): a client
   knows its own message by it when a read brings it before the send is answered, or after an answer was lost. `seq`
   orders the messages of a chat; it is not dense. A chat's sends go one at a time, so its messages are committed in `seq`
   order: none appears later in front of one already read. A message taken back keeps its `seq`, so a client shows the
   change only by reading that message again: the web reads every message it shows again on each hint and poll.
-- `qorpera_send_member_message(profile, user, client_message_id, text)`: `{schema: "qorpera.member-message/v1",
-  userId, message}`. `text` is not blank and at most 16 KiB (else 22023). `client_message_id` is the client's own
-  uuid for the message: the same call again answers the same message and writes nothing; the id with other words or
-  for another member is refused (23505). No read mark moves: a member's own messages are never unread to them.
+- `qorpera_send_member_message(profile, user, client_message_id, text, images default '[]')`: `{schema:
+  "qorpera.member-message/v1", userId, message}`. `text` may be blank when `images` is non-empty, otherwise non-blank,
+  and at most 16 KiB (else 22023). `images` (optional, up to 5 `{sha256, bytes, mediaType}` entries totaling at most 8
+  MiB) must already be uploaded by the caller to `qorpera-member-chat-images` (else P0002), where each member may keep
+  at most 20 unattached staged images per company and each `client_message_id` holds at most 5. `P0002` also arrives
+  when an image was claimed by `artifact-gc-worker` before sending; clear uploaded state and re-upload on retry
+  (uploads for a claimed name are refused until its 5-minute claim finishes or expires). `client_message_id` is
+  the client's own uuid for the message: the same call again answers the same message and writes nothing; the id with
+  other words or images or for another member is refused (23505). No read mark moves: a member's own messages are never
+  unread to them.
 - `qorpera_mark_member_chat_read(profile, user, seq)`: `{schema: "qorpera.member-chat-read/v1", userId, readSeq}`.
   The caller has seen the chat up to `seq`: the mark moves to the chat's newest message at or before `seq`, never
   back; `readSeq` is the mark as it stands. Call it when new messages of the open chat are in front of the member.
 - `qorpera_delete_member_message(profile, message)`: `{schema: "qorpera.member-message/v1", userId, message}`, the
-  message now `deleted`. Only its author, while a member; twice answers the same.
+  message now `deleted` with `body` and `images` cleared (and its objects recorded in
+  `qorpera_member_chat_image_deletions` for immediate GC removal as well as removable by its author; abandoned uploads
+  over 1 hour old and purged companies' objects are swept by `artifact-gc-worker`). Only its author, while a member;
+  twice answers the same.
 
 ### An agent's computer, watched (20260930712000_machine_member_screens)
 
@@ -1863,7 +2046,8 @@ starter; null for an agent-started session nobody replied to). Its messages may 
 A session's JSON carries `waitingOnUsage` while its turn waits for a full login to reset: `{userId, until,
 continueWith}` (else null). `userId` is the member whose login is full, `until` the reset (null when unknown).
 `continueWith` is `{account}` (the email, or null) only for that member while the turn waits in the queue and the login
-the payer rules would now pick for it (in a coding-backed session, its coding login) has room, else null.
+the payer rules would now pick for it (in a coding-backed session, its coding login) has room, else null. A turn on a
+Claude login never carries it (20260930992000).
 
 - `qorpera_surface_session_continue(p_session_id)` (the waiting member, not a viewer) lets the waiting turn try again
   at once on the login `continueWith` names, and answers the session. Refuses another member (42501), a turn that
@@ -1888,14 +2072,52 @@ Yes is the asked member's own `qorpera_publish_surface`, with their own authorit
 starts (a job's publish when it starts), when nothing is left to publish, and when the asked member leaves the
 company or becomes a viewer (the asker leaving closes it too). Each change sends the `surfaces` hint.
 
-### A website interface's address and preview hosts (20260930878000_surface_site_address_and_preview_hosts)
+### A website interface's address and preview hosts (20260930878000_surface_site_address_and_preview_hosts; updated by 20260930916000)
 
 A surface's summary `liveUrl` is its site's link as the site list gives it (`qorpera_site_url`): while hosts are on
 `https://<slug>.<hosts_domain>/`, while they are off `https://sites.qorpera.com/<slug>/`; null for a surface with no
-site. Preview frames (`doorActionUrl` of `qorpera_get_surface_workspace`, `qorpera_set_preview_selection` and
-`qorpera_mint_surface_preview_pass`) stay on `https://<slug>--p<8chars>.qorpera.com/__qorpera/member` whatever
-`hosts_domain` is, and site-serve redeems and serves them there; who gets a pass, its 60 seconds, one use and the
-12-hour preview session are unchanged.
+site. Before `20260930916000`, preview frames stayed on `https://<slug>--p<8chars>.qorpera.com/__qorpera/member` served
+by `site-serve` with 60-second passes; see `20260930916000_surface_native_edge_previews` below for the current preview
+host and pass contract.
+
+### A failed build goes back to its session (20260930889000_surface_preview_build_failure_to_session)
+
+The main preview frame (`previewState.primary` of `qorpera_get_surface_workspace` and `qorpera_set_preview_selection`;
+not compare frames) carries two more fields:
+
+- `kept`: null, or `{previewId, doorActionUrl, memberPass}`, the caller's newest unexpired `ready` preview of the same
+  surface, given only while the frame's `status` is `failed`. It is null when the caller has no earlier ready preview
+  or the surface has no site. `memberPass` is always null: the client mints one for `kept.previewId` with
+  `qorpera_mint_surface_preview_pass`, as for a ready frame without a pass.
+- `fixing`: true while the frame is `failed` and a session whose change is in this composition has a fix turn waiting
+  or running for a failed build; false otherwise.
+
+A surface's summary carries `publishBeingFixed`: true while `publishStatus` is `failed` and the session whose change
+landed last has a fix turn waiting or running for the failed publish build; false otherwise. A server without this
+migration sends none of the three fields; a client treats a missing field as null or false. The rows behind
+them change with the `surfaces` hint.
+
+### Native edge surface previews and slot hosts (20260930916000_surface_native_edge_previews)
+
+Surface previews are served directly by `qorpera-web-router` from content-addressed blobs on bounded reusable slot hosts
+instead of per-preview `--p<8chars>` hosts on `site-serve`:
+
+- `qorpera_site_preview_domain()` follows `qorpera_site_settings.hosts_domain` (default `qorpera.site`).
+- `doorActionUrl` in `qorpera_get_surface_workspace`, `qorpera_set_preview_selection`, and
+  `qorpera_mint_surface_preview_pass` targets `https://<slug>--p<slot>.<hosts_domain>/__qorpera/member` with `<slot>`
+  in `0..7`. Primary frames use slot `0` (`--p0`); compare frames use slots `1..3` (`--p1..--p3`) derived from the
+  session's 1-based position in `qorpera_member_surface_state.compare_session_ids`.
+- Preview member passes live for 120 seconds (single-use) and bind `(site_id, host, version_id)`. Redeeming a preview
+  pass at `POST /__qorpera/member` sets an HttpOnly, Secure, SameSite=None, Partitioned `__Host-qorpera_site` cookie
+  signed with `preview:<slot>` scope and pinned to that exact `version_id` for 12 hours; preview hosts never fall back
+  to the live deployment.
+- Version isolation is enforced per slot per browser (`--p0` vs `--p1..--p3` in Compare mode). Because `--p0` is reused
+  across primary previews of a site, opening two separate browser tabs on different primary previews of the same surface
+  shares `--p0`'s partitioned cookie by design in exchange for bounded reusable TLS slots and instant preview switching.
+- `qorpera-web-router` injects and serves `/__qorpera/inspector.js` on preview slot hosts after authorization, enforces
+  `Content-Security-Policy: frame-ancestors 'self' <web_origins>`, blocks service-worker script registration with 404,
+  and sends `private, max-age=31536000, immutable` only on non-HTML assets whose basename carries a mixed alphanumeric
+  content hash (unhashed assets such as `assets/hero.png` receive `private, no-cache, no-transform` with `ETag`).
 
 ### Coding environment secrets (20260928549440_coding_environment_secrets)
 
@@ -2117,6 +2339,17 @@ The web shows a files site in a frame on its own host (company views step 4, V1)
     frame may navigate to a site's host; only the door frames one. Not taken: adding `frame-src https://*.qorpera.com`
     to the app's own CSP, or moving the whole app to `strict-origin-when-cross-origin` with `https://*.qorpera.com` in
     its `form-action`.
+  - `/pdf-preview/` (`packages/web/public/pdf-preview/`) follows the same door pattern for inline PDF previews in
+    Studio `artifacts` blocks and Report view (`packages/web/src/app/views/surface-blocks/pdf.ts`), so the app's own `/*` CSP
+    stays free of `frame-src` and `blob:` framing. Its `_headers` entry removes the inherited `Content-Security-Policy`,
+    `X-Frame-Options` and `Permissions-Policy`, then sets `Permissions-Policy: camera=(), microphone=(), geolocation=(),
+    payment=(), usb=()`, `X-Frame-Options: SAMEORIGIN`, and `Content-Security-Policy: default-src 'none'; script-src
+    'self'; frame-src blob:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'`. The
+    parent viewer and `preview.js` check `event.source` and `event.origin === location.origin` both ways; `preview.js`
+    accepts one `Uint8Array`/`ArrayBuffer` payload, pins the Blob MIME type to `application/pdf`, frames the resulting
+    `blob:` URL, and revokes it on `pagehide`. `scripts/test-web-pdf-preview-browser.mjs` proves in Chromium under
+    `public/_headers` that valid PDFs render in Chromium's PDF viewer with `object-src 'none'`, `Open PDF` opens in a
+    new tab, and HTML bytes disguised as a PDF never execute script.
 - The frame: own-host answers may be framed by the web's origins (`frame-ancestors 'self' <origins>`, no
   `X-Frame-Options`); a next host's may not. Views of a member's session are not counted (`site-*` questions).
 
@@ -2162,6 +2395,13 @@ makes the interface's website not public in the same transaction, when the websi
   site, its versions, files, domains and name stay; `qorpera_set_company_site_public` is unchanged.
 - An app link (kind `app`) is left as it is: its auth mode decides who reaches it.
 - The migration settled once every public website whose interfaces are all deleted, the same way.
+
+#### Changing a website's own subdomain (20260930914000_company_site_slug_edit)
+
+Owners and admins of a website (kind `files`) may check and change its `.qorpera.site` / `.qorpera.com` subdomain (slug) while keeping the base domain locked:
+
+- `qorpera_check_company_site_slug(p_site_id uuid, p_slug text)`: authenticated owners and admins only (42501 otherwise or on `SITE_TAKEN_DOWN`; 22023 `SITE_KIND_UNSUPPORTED` for app links). Trims and lower-cases `p_slug`, returning `{schema: "qorpera.company-site-slug-check/v1", siteId, slug, available, reason}` where `reason` is `"current"`, `"available"`, `"taken"`, `"reserved"`, or `"invalid"`. Abandoned sites (`qorpera_site_abandoned`) do not block availability; no holder identity is ever returned.
+- `qorpera_set_company_site_slug(p_site_id uuid, p_slug text)`: authenticated owners and admins only (42501 otherwise or on `SITE_TAKEN_DOWN`; 22023 on `SITE_SLUG_INVALID` or `SITE_KIND_UNSUPPORTED`; 23505 on `SITE_SLUG_TAKEN`). Locks linked `qorpera_code_repositories` before `qorpera_company_sites`, reclaims an abandoned holder if needed, updates `slug` and `updated_at`, clears stale `qorpera_company_site_member_passes`, `qorpera_company_site_tickets` and `qorpera_company_site_sessions`, bumps `index_version` on linked code repositories, and returns `{schema: "qorpera.company-site-slug/v1", siteId, slug, url}`. Existing `qorpera_web_notify_sites` immediately notifies `qorpera-web-router`, and the deferred constraint trigger `qorpera_live_hint_site_slug` broadcasts a `surfaces` live hint whenever `slug` changes.
 
 ### What's new: a repository's site, put live by a member (20260930729000_code_releases)
 
@@ -2275,6 +2515,15 @@ with the member folder client. Storage → the repository's folder → "Download
   `sessions_open` (agents still work on it on GitHub), `no_executor`, `file_missing`, `deleting`. Asked again for the
   same place and project it answers `queued` with the request that has it (the open one, or the one that brought it
   in). The list says how it goes (`bringing`, `lastImport`, `importedFrom`).
+- `qorpera_github_autosync_status(profile)`, `qorpera_github_autosync_turn_on(profile, github?)`,
+  `qorpera_github_autosync_turn_off(profile, github?)` (`20260930956000_github_autosync`): any member reads, owners and
+  admins turn on or off (42501 otherwise) GitHub auto-sync of the company's repositories brought in from GitHub, all of
+  them or the one named `Owner/Name`. Each answers `{schema: "qorpera.github-autosync/v1", canManage, connected,
+  repos: [{github, owner, name, branch, state, refusal, answeredAt, lastPushAt, lastPull: {state, commits, at} | null,
+  pullWaiting, pieces: [{id, title, icon}]}]}`; `state` is `none`, `installing`, `on` (GitHub's signed ping came),
+  `refused` (`refusal` `not_repo_admin`, `org_restricted`, `needs_github` or `github_unreachable`), `removing` or `off`.
+  Turn on without the company's GitHub connection changes nothing and answers `connected: false`; pressed again either
+  changes nothing. No secret and no hook address are ever in the answer.
 - The tables are closed to every API role; the executor's, the agent's and the operator's calls are not a member's.
 
 ### The company's numbers: door `money` (20260930767000_company_numbers_money)
@@ -2302,8 +2551,7 @@ text, an account number, a single payment or the summary's items. Design: the co
   company's today or tomorrow (a month that leads, in a zone behind UTC; either month may be named as `month`, and the
   company's own then has no rows). A summary of an earlier month is never this month's: the company's month has no
   rows until the vault fetches again.
-  - `money-now`: one row always: `state` (`none` no bank or disconnected, `waiting` no summary yet, `current`,
-    `paused` the bank stopped sharing), `bank`, `balance`, `available`, `reserved`, `as_of` (the summary's time),
+  - `money-now`: one row: `state` (`waiting` no summary yet, `current`, `paused` the bank stopped sharing), `bank`, `balance`, `available`, `reserved`, `as_of` (the summary's time),
     `paused_since`; the numbers are null without a summary.
   - `money-balance` (`from`, `to`; default the 90 days to today, at most 366 days): `day`, `balance` (end of day).
   - `money-expected`: `day`, `balance`, the summary's forecast (an estimate).
@@ -2337,6 +2585,18 @@ text, an account number, a single payment or the summary's items. Design: the co
   - `site-pages` (`site`, `from`, `to` as `site-days`, `limit` 1 to 50, default 10): `site`, `path` (the file's path in
     the site, `index.html`, `about/index.html`), `views`, `visits` (the visits that began there); the most viewed paths
     a site.
+- The `app-*` questions (20260930940000_git_http_remote_and_ops_telemetry, door `site`) report live hourly HTTP
+  telemetry flushed by `qorpera-web-router` (`qorpera_app_telemetry_hourly`) for the company's deployed `server` and
+  `hybrid` apps (`site` slug optional; every deployed server/hybrid app when omitted).
+  - `app-health` (`site`): `site`, `deployment_kind`, `deployment_state`, `requests_24h`, `error_rate_24h_pct`,
+    `latency_avg_24h_ms`, `latency_p95_24h_ms`, `status_5xx_24h`, `status_4xx_24h`, `last_request_at` (ISO, UTC, or
+    null); one row per deployed server or hybrid app.
+  - `app-latency` (`site`, `from`, `to`; default the 48 hours to this one, at most 7 days): `site`, `hour` (ISO, UTC),
+    `hour_local` (`YYYY-MM-DDTHH:MI`, the company's), `requests`, `avg_ms`, `p50_ms`, `p95_ms`, `max_ms`; every hour,
+    zeros included.
+  - `app-errors` (`site`, `from`, `to` as `app-latency`; default the 48 hours to this one, at most 7 days): `site`,
+    `hour` (ISO, UTC), `hour_local`, `requests`, `status_2xx`, `status_4xx`, `status_5xx`, `error_rate_pct`; every
+    hour, zeros included.
 - The `orders-*` questions (20260930776000_company_numbers_orders, door `orders`) answer any member of the company
   (viewers too) and any run of it (the founder, 15 Nov 2026: everyone in the company, as site visits; the rule lives in
   one SQL function, `qorpera_company_numbers_orders_readable`). They count the company's orders from its Stripe hooks:
@@ -2353,8 +2613,8 @@ text, an account number, a single payment or the summary's items. Design: the co
     currencies (JPY, KRW, ...) whole, its three-decimal ones (KWD, BHD, ...) three. An order is a paid one: a session
     still unpaid or whose payment failed is not counted (except in `orders-states`' `failed`). Only counts and sums,
     never one order. Days and months are the company's, by the zone rule above; refunds count on the order's day.
-  - `orders-now` (`currency`, `test`): one row always: `stripe` (`none` no Stripe hook, `waiting` none has verified a
-    delivery yet, `live`), `orders_today`, `sales_today`, `to_pack` (paid, not refunded in full, a free one too, no state of the
+  - `orders-now` (`currency`, `test`): one row: `stripe` (`none` no Stripe hook (its orders stay: a removed hook's, or
+    those added by hand), `waiting` none has verified a delivery yet, `live`), `orders_today`, `sales_today`, `to_pack` (paid, not refunded in full, a free one too, no state of the
     company's yet, and, for Stripe's orders, made no earlier than the first Stripe order of the same mode, live or test,
     that the company ever gave a state of its own, so a shop that starts marking on day 40 sees only orders from then
     on; an added order never moves that start and, paid with no state of the company's, is to pack whenever it was
@@ -2382,6 +2642,19 @@ text, an account number, a single payment or the summary's items. Design: the co
     the zone the company had then.
 - A name of another shape, a parameter the question does not take or a value out of its bounds: 22023 in plain words
   (`The question takes no :x`, `:from is a day as YYYY-MM-DD`, `From :from to :to is at most 366 days`, ...).
+- Not connected (20260930929000_company_numbers_not_connected): a question whose source the company has not connected
+  answers 55000 with words that start `Not connected:` and say what would connect it, never zero-filled rows. The
+  `orders-*` questions while the company environment has no Stripe hook (one not removed) and no order of any kind
+  (Stripe's or added by hand, live or test): `Not connected: orders count once card payments are connected or an order
+  is added by hand`. `site-now`, `site-hours`, `site-days` and `site-pages` while the company has no files site with a
+  live version or a live deployment (one taken down later still counts): `Not connected: visits count once the company
+  publishes a website`; `sites` lists the company's sites either way. `app-health`, `app-latency` and `app-errors`
+  while the company has no deployed `server` or `hybrid` app (`live_deployment_id is not null`): `Not connected: app
+  server metrics appear once the company deploys a server or hybrid app`. The `money-*` questions with no bank or a
+  disconnected one: `Not connected: the bank's numbers come once the company connects its bank` (a bank waiting for
+  its first summary, or paused, answers). A connected source with no activity answers its zeros. Every other refusal
+  comes first: 22023 (a name of another shape, then the question's parameters), P0002 (no such question, or one the
+  caller may not read) and the doors' 42501.
 - A run asks the same with `qorpera_run_company_numbers(environment, actor, question, params)` through the native
   host's call (scope folder), with its own path authority.
 
@@ -3210,3 +3483,8 @@ above.
   (owner or admin) does nothing while the founding table is open, and after Start invites each as a viewer through
   `qorpera_invite_profile_member`, an email the company already has or has invited counting as done, and takes each
   off the list. It answers the emails it invited. Any other refusal rolls the whole call back and keeps the list.
+
+#### The code site refusal and the Go live test site (20260930891000_site_texts_and_go_live_test_cleanup)
+
+- `qorpera_site_unpublish` refuses a site made from code with `SITE_FROM_CODE: this site is made from code kept in Qorpera; unpublish_site cannot take it offline` (it named the deleted Sites page).
+- The migration removes one throwaway site, `thetaband-go-live-test` (the 24 Nov 2026 Go live test, its interface already deleted), and only while it is not public, not taken down, has no custom domain and no interface that is not deleted points at it.

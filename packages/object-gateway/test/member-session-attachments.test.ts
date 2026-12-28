@@ -287,13 +287,18 @@ describe("a member's chat images on folder-v2", () => {
 		// Saved but not posted: nobody reads it yet.
 		expect((await service.request("input", null)).status).toBe(403);
 		service.state.posted = true;
+		vi.mocked(service.publisher).mockClear();
 		const download = await service.request("input", null);
 		expect(download.status).toBe(200);
 		expect(download.headers.get("content-type")).toBe("application/octet-stream");
 		expect(download.headers.get("cache-control")).toBe("private, no-store");
 		expect(download.headers.get("x-content-type-options")).toBe("nosniff");
 		expect(Buffer.from(await download.arrayBuffer())).toEqual(bytes);
-		// The image and its manifest wait for their replica.
+		const downloadAuthorizations = vi
+			.mocked(service.publisher)
+			.mock.calls.filter(([method]) => method === "qorpera_folder_authorize_object_download");
+		expect(downloadAuthorizations).toHaveLength(1);
+		expect(downloadAuthorizations[0]?.[1]).toMatchObject({ p_sha256: sha256 });
 		expect(await service.replication.status()).toMatchObject({ pending: 2, blocked: 0 });
 	});
 	it("saves an interface session image under its surface and serves it by its session's message", async () => {

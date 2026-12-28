@@ -18,13 +18,38 @@ const profileId = "9ec79fc8-a1a7-4eb6-a764-4bc704d4103f";
 const bytes = Buffer.from("synthetic immutable data");
 const hash = createHash("sha256").update(bytes).digest("hex");
 
+function readHandle(content: Buffer, options: { readonly trailingByte?: boolean } = {}) {
+	let deliveredTrailing = false;
+	return {
+		stat: async () => ({ isFile: () => true, size: content.byteLength }),
+		read: async (target: Buffer, offset: number, length: number, position: number) => {
+			if (position >= content.byteLength) {
+				if (options.trailingByte && !deliveredTrailing) {
+					deliveredTrailing = true;
+					target[offset] = 0x21;
+					return { bytesRead: 1, buffer: target };
+				}
+				return { bytesRead: 0, buffer: target };
+			}
+			const slice = content.subarray(position, position + length);
+			slice.copy(target, offset);
+			return { bytesRead: slice.byteLength, buffer: target };
+		},
+		close: async () => {},
+	};
+}
+
+function isReadOpen(flags: unknown): boolean {
+	return typeof flags === "number";
+}
+
 beforeEach(() => {
 	vi.resetAllMocks();
 });
 
 describe("bounded NAS filesystem operations", () => {
 	it("retains at most the configured blocked syscall slots and refuses at once while all are blocked", async () => {
-		filesystem.stat.mockImplementation(() => new Promise(() => {}));
+		filesystem.open.mockImplementation(() => new Promise(() => {}));
 		const store = new FileSystemObjectStore("/synthetic-objects", 15, 10_000, 2);
 		await expect(store.get(profileId, hash, bytes.length)).rejects.toMatchObject({ status: 503 });
 		await expect(store.get(profileId, "a".repeat(64), bytes.length)).rejects.toMatchObject({ status: 503 });
@@ -32,13 +57,12 @@ describe("bounded NAS filesystem operations", () => {
 		await expect(store.remove(profileId, hash)).rejects.toMatchObject({ status: 503 });
 		await store.probe();
 		expect(store.dependencyHealth().status).toBe("unavailable");
-		expect(filesystem.stat).toHaveBeenCalledTimes(2);
-		expect(filesystem.open).not.toHaveBeenCalled();
+		expect(filesystem.open).toHaveBeenCalledTimes(2);
 		expect(filesystem.rm).not.toHaveBeenCalled();
 	});
 
 	it("defaults to eight NAS lanes and isolates stuck-NAS outages at eight blocked syscalls", async () => {
-		filesystem.stat.mockImplementation(() => new Promise(() => {}));
+		filesystem.open.mockImplementation(() => new Promise(() => {}));
 		const store = new FileSystemObjectStore("/synthetic-objects", 15);
 		const results = await Promise.all(
 			Array.from({ length: 10 }, (_, i) =>
@@ -49,7 +73,7 @@ describe("bounded NAS filesystem operations", () => {
 			),
 		);
 		expect(results).toEqual(Array(10).fill(503));
-		expect(filesystem.stat).toHaveBeenCalledTimes(8);
+		expect(filesystem.open).toHaveBeenCalledTimes(8);
 	});
 
 	it("does not let deletion overtake an immutable write that completes after its caller timed out", async () => {
@@ -57,8 +81,10 @@ describe("bounded NAS filesystem operations", () => {
 		const writing = new Promise<void>((resolve) => {
 			finish = resolve;
 		});
-		filesystem.stat.mockRejectedValue(Object.assign(new Error("missing"), { code: "ENOENT" }));
-		filesystem.open.mockResolvedValue({ writeFile: () => writing, sync: async () => {}, close: async () => {} });
+		filesystem.open.mockImplementation(async (_path: string, flags: unknown) => {
+			if (isReadOpen(flags)) throw Object.assign(new Error("missing"), { code: "ENOENT" });
+			return { writeFile: () => writing, sync: async () => {}, close: async () => {} };
+		});
 		const store = new FileSystemObjectStore("/synthetic-objects", 15);
 		await expect(store.put(profileId, hash, bytes)).rejects.toMatchObject({ status: 503 });
 		await expect(store.remove(profileId, hash)).rejects.toMatchObject({ status: 503 });
@@ -72,24 +98,35 @@ describe("bounded NAS filesystem operations", () => {
 	});
 
 	it("reads one object once for every reader who asks while the read is under way", async () => {
-		let arrive: (info: unknown) => void = () => {};
-		filesystem.stat.mockImplementation(
+		let arrive: (handle: unknown) => void = () => {};
+		filesystem.open.mockImplementationOnce(
 			() =>
 				new Promise((resolve) => {
 					arrive = resolve;
 				}),
 		);
-		filesystem.readFile.mockResolvedValue(bytes);
 		const store = new FileSystemObjectStore("/synthetic-objects", 1000, 10_000, 2);
 		const readers = [1, 2, 3, 4].map(() => store.get(profileId, hash, bytes.length));
 		await new Promise<void>((resolve) => setImmediate(resolve));
-		expect(filesystem.stat).toHaveBeenCalledOnce();
-		arrive({ isFile: () => true, size: bytes.length });
+		expect(filesystem.open).toHaveBeenCalledOnce();
+		arrive(readHandle(bytes));
 		for (const read of await Promise.all(readers)) expect(Buffer.from(read)).toEqual(bytes);
-		expect(filesystem.readFile).toHaveBeenCalledOnce();
-		filesystem.stat.mockResolvedValue({ isFile: () => true, size: bytes.length });
+		expect(filesystem.open).toHaveBeenCalledOnce();
+		filesystem.open.mockResolvedValueOnce(readHandle(bytes));
 		expect(Buffer.from(await store.get(profileId, hash, bytes.length))).toEqual(bytes);
-		expect(filesystem.readFile).toHaveBeenCalledTimes(2);
+		expect(filesystem.open).toHaveBeenCalledTimes(2);
+	});
+
+	it("rejects symlinks and growing files during single-open get()", async () => {
+		const store = new FileSystemObjectStore("/synthetic-objects", 1000, 10_000, 2);
+		filesystem.open.mockRejectedValueOnce(Object.assign(new Error("symlink"), { code: "ELOOP" }));
+		await expect(store.get(profileId, hash, bytes.length)).rejects.toThrow(
+			"Stored object failed integrity verification",
+		);
+		filesystem.open.mockResolvedValueOnce(readHandle(bytes, { trailingByte: true }));
+		await expect(store.get(profileId, hash, bytes.length)).rejects.toThrow(
+			"Stored object failed integrity verification",
+		);
 	});
 
 	it("lets a third object wait for a lane instead of refusing it, in the order asked", async () => {
@@ -100,16 +137,15 @@ describe("bounded NAS filesystem operations", () => {
 		const named = (path: string) => objects.find((object) => path.endsWith(object.sha256));
 		const begun: string[] = [];
 		const arrivals = new Map<string, () => void>();
-		filesystem.stat.mockImplementation(
+		filesystem.open.mockImplementation(
 			(path: string) =>
 				new Promise((resolve) => {
 					const object = named(path);
 					if (!object) return;
 					begun.push(object.sha256);
-					arrivals.set(object.sha256, () => resolve({ isFile: () => true, size: object.content.length }));
+					arrivals.set(object.sha256, () => resolve(readHandle(object.content)));
 				}),
 		);
-		filesystem.readFile.mockImplementation(async (path: string) => named(path)?.content);
 		const store = new FileSystemObjectStore("/synthetic-objects", 1000, 10_000, 2);
 		const [one, two, three, four] = objects.map((object) => object.sha256) as [string, string, string, string];
 		const reads = objects.map((object) => store.get(profileId, object.sha256, object.content.length));
@@ -132,18 +168,18 @@ describe("bounded NAS filesystem operations", () => {
 	});
 
 	it("refuses a waiting operation when its patience runs out, without starting it", async () => {
-		filesystem.stat.mockImplementation(() => new Promise(() => {}));
+		filesystem.open.mockImplementation(() => new Promise(() => {}));
 		const store = new FileSystemObjectStore("/synthetic-objects", 1000, 15, 2);
 		void store.get(profileId, hash, bytes.length).catch(() => {});
 		void store.get(profileId, "a".repeat(64), bytes.length).catch(() => {});
 		await expect(store.get(profileId, "b".repeat(64), bytes.length)).rejects.toMatchObject({ status: 503 });
 		await expect(store.remove(profileId, "c".repeat(64))).rejects.toMatchObject({ status: 503 });
-		expect(filesystem.stat).toHaveBeenCalledTimes(2);
+		expect(filesystem.open).toHaveBeenCalledTimes(2);
 		expect(filesystem.rm).not.toHaveBeenCalled();
 	});
 
 	it("refuses every waiting operation as soon as both lanes are blocked past their deadline", async () => {
-		filesystem.stat.mockImplementation(() => new Promise(() => {}));
+		filesystem.open.mockImplementation(() => new Promise(() => {}));
 		const store = new FileSystemObjectStore("/synthetic-objects", 15, 10_000, 2);
 		const refusal = (read: Promise<Uint8Array>) =>
 			read.then(
@@ -155,7 +191,7 @@ describe("bounded NAS filesystem operations", () => {
 		expect(await refusal(store.get(profileId, "b".repeat(64), bytes.length))).toBe(503);
 		expect(Date.now() - began).toBeLessThan(1000);
 		expect(await Promise.all(blocked)).toEqual([503, 503]);
-		expect(filesystem.stat).toHaveBeenCalledTimes(2);
+		expect(filesystem.open).toHaveBeenCalledTimes(2);
 	});
 
 	it("runs a deletion asked for during a write of the same object after that write, never before", async () => {
@@ -164,8 +200,10 @@ describe("bounded NAS filesystem operations", () => {
 			finish = resolve;
 		});
 		const order: string[] = [];
-		filesystem.stat.mockRejectedValue(Object.assign(new Error("missing"), { code: "ENOENT" }));
-		filesystem.open.mockResolvedValue({ writeFile: () => writing, sync: async () => {}, close: async () => {} });
+		filesystem.open.mockImplementation(async (_path: string, flags: unknown) => {
+			if (isReadOpen(flags)) throw Object.assign(new Error("missing"), { code: "ENOENT" });
+			return { writeFile: () => writing, sync: async () => {}, close: async () => {} };
+		});
 		filesystem.rename.mockImplementation(async () => {
 			order.push("rename");
 		});
@@ -185,9 +223,11 @@ describe("bounded NAS filesystem operations", () => {
 
 	it("fsyncs new directory entries and immutable deletion before acknowledging", async () => {
 		const sync = vi.fn(async () => {});
-		filesystem.stat.mockRejectedValue(Object.assign(new Error("missing"), { code: "ENOENT" }));
 		filesystem.mkdir.mockResolvedValue(`/synthetic-objects/${profileId}`);
-		filesystem.open.mockResolvedValue({ writeFile: async () => {}, sync, close: async () => {} });
+		filesystem.open.mockImplementation(async (_path: string, flags: unknown) => {
+			if (isReadOpen(flags)) throw Object.assign(new Error("missing"), { code: "ENOENT" });
+			return { writeFile: async () => {}, sync, close: async () => {} };
+		});
 		const store = new FileSystemObjectStore("/synthetic-objects", 1000, 10_000, 2);
 		expect(await store.put(profileId, hash, bytes)).toBe("stored");
 		expect(filesystem.open).toHaveBeenCalledWith("/synthetic-objects", "r");
@@ -229,7 +269,7 @@ describe("bounded NAS filesystem operations", () => {
 			);
 		}
 
-		filesystem.stat.mockImplementation(() => new Promise(() => {}));
+		filesystem.open.mockImplementation(() => new Promise(() => {}));
 		const store = new FileSystemObjectStore("/synthetic-objects", 15, 10_000, 4);
 		const results = await Promise.all(
 			["1", "2", "3", "4", "5", "6"].map((digit) =>
@@ -240,7 +280,7 @@ describe("bounded NAS filesystem operations", () => {
 			),
 		);
 		expect(results).toEqual([503, 503, 503, 503, 503, 503]);
-		expect(filesystem.stat).toHaveBeenCalledTimes(4);
+		expect(filesystem.open).toHaveBeenCalledTimes(4);
 	});
 
 	it("caches known directories, recreates on ENOENT, skips temp unlink after rename, and cleans up on failure", async () => {
@@ -250,9 +290,27 @@ describe("bounded NAS filesystem operations", () => {
 		const thirdHash = createHash("sha256").update(thirdBytes).digest("hex");
 		const sync = vi.fn(async () => {});
 		const okHandle = { writeFile: async () => {}, sync, close: async () => {} };
-		filesystem.stat.mockRejectedValue(Object.assign(new Error("missing"), { code: "ENOENT" }));
+		let failNextTempOpen = false;
+		let failNextWriteFile = false;
 		filesystem.mkdir.mockResolvedValue(`/synthetic-objects/${profileId}`);
-		filesystem.open.mockResolvedValue(okHandle);
+		filesystem.open.mockImplementation(async (path: string, flags: unknown) => {
+			if (isReadOpen(flags)) throw Object.assign(new Error("missing"), { code: "ENOENT" });
+			if (path.endsWith(".tmp") && failNextTempOpen) {
+				failNextTempOpen = false;
+				throw Object.assign(new Error("gone"), { code: "ENOENT" });
+			}
+			if (path.endsWith(".tmp") && failNextWriteFile) {
+				failNextWriteFile = false;
+				return {
+					writeFile: async () => {
+						throw new Error("ENOSPC");
+					},
+					sync,
+					close: async () => {},
+				};
+			}
+			return okHandle;
+		});
 		const store = new FileSystemObjectStore("/synthetic-objects", 1000, 10_000, 2);
 
 		expect(await store.put(profileId, hash, bytes)).toBe("stored");
@@ -263,30 +321,36 @@ describe("bounded NAS filesystem operations", () => {
 		expect(filesystem.mkdir).toHaveBeenCalledTimes(1);
 		expect(filesystem.rm).not.toHaveBeenCalled();
 
-		filesystem.open
-			.mockRejectedValueOnce(Object.assign(new Error("gone"), { code: "ENOENT" }))
-			.mockResolvedValue(okHandle);
+		failNextTempOpen = true;
 		expect(await store.put(profileId, thirdHash, thirdBytes)).toBe("stored");
 		expect(filesystem.mkdir).toHaveBeenCalledTimes(2);
 		expect(filesystem.rm).not.toHaveBeenCalled();
 
 		const fourthBytes = Buffer.from("fourth failing payload");
 		const fourthHash = createHash("sha256").update(fourthBytes).digest("hex");
-		filesystem.open.mockResolvedValueOnce({
-			writeFile: async () => {
-				throw new Error("ENOSPC");
-			},
-			sync,
-			close: async () => {},
-		});
+		failNextWriteFile = true;
 		await expect(store.put(profileId, fourthHash, fourthBytes)).rejects.toThrow("ENOSPC");
 		expect(filesystem.rm).toHaveBeenCalledTimes(1);
 	});
 
-	it("aborts overdue listQuarantine scans between entries and frees the NAS lane immediately", async () => {
+	it("runs listQuarantine stats with bounded concurrency 8, aborts overdue scans between batches, and frees the NAS lane", async () => {
 		const leaseId = "7ec79fc8-a1a7-4eb6-a764-4bc704d4103f";
 		const files = Array.from({ length: 50 }, (_, i) => `${i.toString(16).padStart(64, "0")}.${leaseId}`);
 		filesystem.readdir.mockImplementation(async (dir: string) => (dir.endsWith(profileId) ? files : [profileId]));
+		let activeStats = 0;
+		let peakStats = 0;
+		filesystem.stat.mockImplementation(async () => {
+			activeStats++;
+			peakStats = Math.max(peakStats, activeStats);
+			await new Promise((resolve) => setTimeout(resolve, 5));
+			activeStats--;
+			return { isFile: () => true, size: bytes.length };
+		});
+		const fastStore = new FileSystemObjectStore("/synthetic-objects", 2_000, 0, 1);
+		const entries = await fastStore.listQuarantine(20);
+		expect(entries).toHaveLength(20);
+		expect(peakStats).toBe(8);
+
 		let releaseFirstStat!: () => void;
 		const firstStatGate = new Promise<void>((resolve) => {
 			releaseFirstStat = resolve;
@@ -297,13 +361,13 @@ describe("bounded NAS filesystem operations", () => {
 			if (statCalls === 1) await firstStatGate;
 			return { isFile: () => true, size: bytes.length };
 		});
-		filesystem.readFile.mockResolvedValue(bytes);
+		filesystem.open.mockResolvedValue(readHandle(bytes));
 
 		const store = new FileSystemObjectStore("/synthetic-objects", 15, 0, 1);
 		await expect(store.listQuarantine(50)).rejects.toMatchObject({ status: 503 });
 		releaseFirstStat();
 		await new Promise<void>((resolve) => setImmediate(resolve));
-		expect(statCalls).toBe(1);
+		expect(statCalls).toBeLessThanOrEqual(8);
 
 		const read = await store.get(profileId, hash, bytes.length);
 		expect(Buffer.from(read)).toEqual(bytes);

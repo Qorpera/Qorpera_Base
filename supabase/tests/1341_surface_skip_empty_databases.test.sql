@@ -182,7 +182,7 @@ begin
 	v_list := public.qorpera_bootstrap_company_surfaces(v_base_profile);
 	reset role;
 	perform pg_temp.ssed_assert(
-		jsonb_array_length(v_list) = 4
+		jsonb_array_length(v_list) = 5
 		and not exists (select 1 from public.qorpera_surfaces where profile_id = v_base_profile and slug = 'data'),
 		'bootstrap skips Databases surface when company has no database'
 	);
@@ -191,7 +191,7 @@ begin
 	perform pg_temp.base_claims('service_role');
 	perform public.qorpera_service_bootstrap_company_surfaces(v_co_cofounder, null);
 	perform pg_temp.ssed_assert(
-		(select count(*) from public.qorpera_surfaces where profile_id = v_co_cofounder) = 4
+		(select count(*) from public.qorpera_surfaces where profile_id = v_co_cofounder) = 5
 		and not exists (select 1 from public.qorpera_surfaces where profile_id = v_co_cofounder and slug = 'data'),
 		'service bootstrap skips Databases surface for new company without a database'
 	);
@@ -288,28 +288,9 @@ begin
 	v_list := public.qorpera_bootstrap_company_surfaces(v_co_preseeded);
 	reset role;
 	perform pg_temp.ssed_assert(
-		jsonb_array_length(v_list) = 5
+		jsonb_array_length(v_list) = 6
 		and exists (select 1 from public.qorpera_surfaces where profile_id = v_co_preseeded and slug = 'data' and status = 'active'),
 		'bootstrap includes Databases surface when company already has a database'
-	);
-
-	perform pg_temp.ssed_make_company(v_co_proposed, v_env_proposed, v_owner, 'Proposed Data Co');
-	perform pg_temp.ssed_as(v_owner);
-	set local role authenticated;
-	perform public.qorpera_bootstrap_company_surfaces(v_co_proposed);
-	reset role;
-	perform public.qorpera_propose_surface(
-		v_co_proposed, 'data', 'Databases', 'operations', 'ops', 'native_ops', 'database',
-		null, null, 'none', null, 'data', null, false, false
-	);
-	perform pg_temp.ssed_assert(
-		(select status from public.qorpera_surfaces where profile_id = v_co_proposed and slug = 'data') = 'proposed',
-		'proposed data surface starts proposed'
-	);
-	perform pg_temp.ssed_write_file(v_env_proposed, 'data/shop/database.toml', 'format = "qorpera.database/v1"', 'ssed-activate-prop');
-	perform pg_temp.ssed_assert(
-		(select status from public.qorpera_surfaces where profile_id = v_co_proposed and slug = 'data') = 'active',
-		'creating database activates proposed ops data surface'
 	);
 
 	perform pg_temp.ssed_make_company(v_co_archived, v_env_archived, v_owner, 'Archived Data Co');
@@ -377,13 +358,6 @@ begin
 	)
 	values (v_co_prune_auto, 'db-check', 'DB Check', 'Check tables', 'Every day · 09:00', 'data', 'surface_session', true, 'idle');
 
-	perform pg_temp.ssed_make_company(v_co_prune_prop, v_env_prune_prop, v_owner, 'Prune Proposed Co');
-	insert into public.qorpera_surfaces(
-		profile_id, slug, title, surface_group, archetype, surface_kind,
-		status, icon, source_kind, preview_mode, sort_order
-	)
-	values (v_co_prune_prop, 'data', 'Databases', 'operations', 'ops', 'data', 'proposed', 'database', 'native_ops', 'none', 130);
-
 	v_deleted := public.qorpera_prune_empty_data_surfaces();
 	perform pg_temp.ssed_assert(v_deleted = 1, 'prune deletes exactly the 1 unused seeded data surface, got ' || v_deleted);
 	perform pg_temp.ssed_assert(
@@ -395,9 +369,8 @@ begin
 		exists (select 1 from public.qorpera_surfaces where profile_id = v_base_profile and slug = 'data')
 		and exists (select 1 from public.qorpera_surfaces where profile_id = v_co_preseeded and slug = 'data')
 		and exists (select 1 from public.qorpera_surfaces where profile_id = v_co_prune_session and slug = 'data')
-		and exists (select 1 from public.qorpera_surfaces where profile_id = v_co_prune_auto and slug = 'data')
-		and exists (select 1 from public.qorpera_surfaces where profile_id = v_co_prune_prop and slug = 'data'),
-		'prune preserves data surfaces for companies with databases, sessions, automations, or proposed status'
+		and exists (select 1 from public.qorpera_surfaces where profile_id = v_co_prune_auto and slug = 'data'),
+		'prune preserves data surfaces for companies with databases, sessions, or automations'
 	);
 end $$;
 

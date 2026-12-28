@@ -33,9 +33,18 @@ CODING=("$@")
 exec 3>&1 1>&2
 HERE=$(cd "$(dirname "$0")" && pwd)
 PINS=$HERE/coding-image.json
+CODEX_PIN=$HERE/../first-node/native-codex/linux-x64-artifact.json
 pin() { jq -er "$1" "$PINS"; }
 [[ $(pin .schema) == qorpera.coding-image-pins/v1 && $(pin .base) == ubuntu:26.04 ]] || { echo "unexpected $PINS" >&2; exit 1; }
-for tool in node git chromium uv mise; do
+EXPECTED_CODEX_SHA256=$(jq -er .artifact.sha256 "$CODEX_PIN")
+EXPECTED_CODEX_BYTES=$(jq -er .artifact.bytes "$CODEX_PIN")
+[[ $EXPECTED_CODEX_SHA256 =~ ^[0-9a-f]{64}$ && $EXPECTED_CODEX_BYTES =~ ^[1-9][0-9]*$ ]] ||
+	{ echo "no pinned Codex in $CODEX_PIN" >&2; exit 1; }
+CODEX=${QORPERA_CODING_CODEX:?set QORPERA_CODING_CODEX to the pinned Codex (deploy/first-node/native-codex/linux-x64-artifact.json)}
+[[ -f $CODEX ]] || { echo "QORPERA_CODING_CODEX is not a file: $CODEX" >&2; exit 1; }
+[[ $(stat -Lc %s "$CODEX") == "$EXPECTED_CODEX_BYTES" && $(sha256sum <"$CODEX" | cut -d' ' -f1) == "$EXPECTED_CODEX_SHA256" ]] ||
+	{ echo "QORPERA_CODING_CODEX is not the pinned build ($EXPECTED_CODEX_SHA256, $EXPECTED_CODEX_BYTES bytes)" >&2; exit 1; }
+for tool in node git chromium uv mise blender; do
 	[[ $(pin ".$tool.version") =~ ^[0-9]+(\.[0-9]+)+$ ]] || { echo "invalid $tool version" >&2; exit 1; }
 	[[ $(pin ".$tool.url") =~ ^https://[A-Za-z0-9./_~%+-]+$ ]] || { echo "invalid $tool url" >&2; exit 1; }
 	[[ $(pin ".$tool.sha256") =~ ^[0-9a-f]{64}$ ]] || { echo "invalid $tool sha-256" >&2; exit 1; }
@@ -48,6 +57,7 @@ GIT_VERSION=$(pin .git.version)
 CHROMIUM_VERSION=$(pin .chromium.version)
 UV_VERSION=$(pin .uv.version)
 MISE_VERSION=$(pin .mise.version)
+BLENDER_VERSION=$(pin .blender.version)
 TYPESCRIPT_VERSION=$(pin .npm.typescript)
 TSX_VERSION=$(pin .npm.tsx)
 case ${QORPERA_BUILDER_NIC:-filtered} in
@@ -73,12 +83,16 @@ FILES=(
 	"qorpera-coding.tmpfiles /etc/tmpfiles.d/qorpera-coding.conf 0644"
 	"qorpera-grow-root.service /etc/systemd/system/qorpera-grow-root.service 0644"
 	"qorpera-grow-root /usr/local/libexec/qorpera-coding/qorpera-grow-root 0755"
+	"coding-memory /opt/qorpera-coding/coding-memory 0555"
+	"qorpera-coding-memory.service /etc/systemd/system/qorpera-coding-memory.service 0644"
+	"qorpera-coding-memory-guard.service /etc/systemd/system/qorpera-coding-memory-guard.service 0644"
 	"../coding-worker/qorpera-coding.slice /etc/systemd/system/qorpera-coding.slice 0644"
 )
 for entry in "${FILES[@]}"; do
 	read -r source _ _ <<<"$entry"
 	[[ -f $HERE/$source ]] || { echo "missing $source" >&2; exit 1; }
 done
+[[ -f $HERE/qorpera-coding-relay.c ]] || { echo "missing qorpera-coding-relay.c" >&2; exit 1; }
 
 STAMP=$(date -u +%Y%m%d%H%M%S)
 BUILDER="qorpera-coding-build-$STAMP-$$"
@@ -113,6 +127,7 @@ lx exec "$BUILDER" -- env \
 	GIT_VERSION="$GIT_VERSION" GIT_URL="$(pin .git.url)" GIT_SHA256="$(pin .git.sha256)" \
 	CHROMIUM_URL="$(pin .chromium.url)" CHROMIUM_SHA256="$(pin .chromium.sha256)" \
 	UV_URL="$(pin .uv.url)" UV_SHA256="$(pin .uv.sha256)" MISE_URL="$(pin .mise.url)" MISE_SHA256="$(pin .mise.sha256)" \
+	BLENDER_VERSION="$BLENDER_VERSION" BLENDER_URL="$(pin .blender.url)" BLENDER_SHA256="$(pin .blender.sha256)" \
 	TYPESCRIPT_VERSION="$TYPESCRIPT_VERSION" TSX_VERSION="$TSX_VERSION" PROXY="$PROXY" bash -euo pipefail -c '
 	export DEBIAN_FRONTEND=noninteractive
 	# A test machine'"'"'s proxy, given only in apt'"'"'s options and this environment, so the image keeps neither. It takes one
@@ -126,16 +141,17 @@ lx exec "$BUILDER" -- env \
 	# git is not among them: the pinned git, built below, is the only one. Its build libraries stay for agents.
 	apt-get "${APT[@]}" install -y --no-install-recommends \
 		ca-certificates curl gnupg jq unzip zip xz-utils zstd rsync less file patch procps psmisc lsof strace \
-		iproute2 nftables iputils-ping bind9-dnsutils netcat-openbsd openssh-client tmux ripgrep fd-find tree sqlite3 \
+		iproute2 nftables iputils-ping bind9-dnsutils netcat-openbsd openssh-client openssh-sftp-server tmux ripgrep fd-find tree sqlite3 \
 		make cmake pkg-config build-essential clang autoconf automake libtool \
 		python3 python3-venv python3-pip python3-dev python-is-python3 pipx golang-go rustc cargo default-jdk-headless \
 		ruby ruby-dev ruby-bundler libreoffice-nogui \
 		docker.io docker-compose-v2 docker-buildx rootlesskit slirp4netns passt uidmap dbus-user-session socat \
-		fuse3 cloud-guest-utils \
+		fuse3 cloud-guest-utils earlyoom \
 		libcurl4-openssl-dev libexpat1-dev libpcre2-dev zlib1g-dev libssl-dev gettext \
 		libnss3 libnspr4 libasound2t64 libgbm1 libcups2t64 libatk1.0-0t64 libatk-bridge2.0-0t64 libatspi2.0-0t64 \
 		libxkbcommon0 libxcomposite1 libxdamage1 libxrandr2 libxfixes3 libxext6 libx11-6 libxcb1 libpango-1.0-0 \
-		libcairo2 libdbus-1-3 libexpat1 libglib2.0-0t64 libdrm2 libudev1 fonts-liberation fonts-noto-color-emoji
+		libcairo2 libdbus-1-3 libexpat1 libglib2.0-0t64 libdrm2 libudev1 fonts-liberation fonts-noto-color-emoji \
+		webp python3-pil python3-numpy libxrender1 libxxf86vm1 libxi6 libsm6 libice6 libgl1
 	curl -fsSLo /tmp/node.tar.xz "$NODE_URL"
 	echo "$NODE_SHA256  /tmp/node.tar.xz" | sha256sum -c -
 	tar -xJf /tmp/node.tar.xz -C /opt
@@ -170,20 +186,78 @@ lx exec "$BUILDER" -- env \
 	mv /tmp/chromium/chrome-linux64 /usr/lib/qorpera-chromium
 	ln -sf /usr/lib/qorpera-chromium/chrome /usr/local/bin/chromium
 	ln -sf /usr/bin/fdfind /usr/local/bin/fd
+	curl -fsSLo /tmp/blender.tar.xz "$BLENDER_URL"
+	echo "$BLENDER_SHA256  /tmp/blender.tar.xz" | sha256sum -c -
+	tar -xJf /tmp/blender.tar.xz -C /opt --no-same-owner
+	# WHY: no machine has a graphics card, and these load only for one (the blender program links to none of them).
+	removed=0
+	for part in \
+		4.3/scripts/addons_core/cycles/lib/kernel_compute_75.ptx.zst \
+		4.3/scripts/addons_core/cycles/lib/kernel_gfx1010.fatbin.zst \
+		4.3/scripts/addons_core/cycles/lib/kernel_gfx1011.fatbin.zst \
+		4.3/scripts/addons_core/cycles/lib/kernel_gfx1012.fatbin.zst \
+		4.3/scripts/addons_core/cycles/lib/kernel_gfx1030.fatbin.zst \
+		4.3/scripts/addons_core/cycles/lib/kernel_gfx1031.fatbin.zst \
+		4.3/scripts/addons_core/cycles/lib/kernel_gfx1032.fatbin.zst \
+		4.3/scripts/addons_core/cycles/lib/kernel_gfx1034.fatbin.zst \
+		4.3/scripts/addons_core/cycles/lib/kernel_gfx1035.fatbin.zst \
+		4.3/scripts/addons_core/cycles/lib/kernel_gfx1036.fatbin.zst \
+		4.3/scripts/addons_core/cycles/lib/kernel_gfx1100.fatbin.zst \
+		4.3/scripts/addons_core/cycles/lib/kernel_gfx1101.fatbin.zst \
+		4.3/scripts/addons_core/cycles/lib/kernel_gfx1102.fatbin.zst \
+		4.3/scripts/addons_core/cycles/lib/kernel_gfx1103.fatbin.zst \
+		4.3/scripts/addons_core/cycles/lib/kernel_gfx1150.fatbin.zst \
+		4.3/scripts/addons_core/cycles/lib/kernel_gfx1151.fatbin.zst \
+		4.3/scripts/addons_core/cycles/lib/kernel_optix.ptx.zst \
+		4.3/scripts/addons_core/cycles/lib/kernel_optix_osl.ptx.zst \
+		4.3/scripts/addons_core/cycles/lib/kernel_optix_osl_services.ptx.zst \
+		4.3/scripts/addons_core/cycles/lib/kernel_optix_shader_raytrace.ptx.zst \
+		4.3/scripts/addons_core/cycles/lib/kernel_rt_gfx.hipfb.zst \
+		4.3/scripts/addons_core/cycles/lib/kernel_sm_30.cubin.zst \
+		4.3/scripts/addons_core/cycles/lib/kernel_sm_35.cubin.zst \
+		4.3/scripts/addons_core/cycles/lib/kernel_sm_37.cubin.zst \
+		4.3/scripts/addons_core/cycles/lib/kernel_sm_50.cubin.zst \
+		4.3/scripts/addons_core/cycles/lib/kernel_sm_52.cubin.zst \
+		4.3/scripts/addons_core/cycles/lib/kernel_sm_60.cubin.zst \
+		4.3/scripts/addons_core/cycles/lib/kernel_sm_61.cubin.zst \
+		4.3/scripts/addons_core/cycles/lib/kernel_sm_70.cubin.zst \
+		4.3/scripts/addons_core/cycles/lib/kernel_sm_75.cubin.zst \
+		4.3/scripts/addons_core/cycles/lib/kernel_sm_86.cubin.zst \
+		4.3/scripts/addons_core/cycles/lib/kernel_sm_89.cubin.zst \
+		lib/hiprt02003_6.1_amd.hipfb \
+		lib/oro_compiled_kernels.hipfb \
+		lib/libhiprt64.so \
+		lib/libpi_level_zero.so \
+		lib/libOpenImageDenoise_device_cuda.so.2.3.0 \
+		lib/libOpenImageDenoise_device_hip.so.2.3.0 \
+		lib/libOpenImageDenoise_device_sycl.so.2.3.0; do
+		path="/opt/blender-${BLENDER_VERSION}-linux-x64/$part"
+		[[ -f $path && ! -L $path ]] || { echo "Blender ${BLENDER_VERSION} has no $part: the graphics card parts to remove are listed for another version" >&2; exit 1; }
+		removed=$((removed + $(stat -c %s "$path")))
+		rm -f -- "$path"
+	done
+	echo "removed $((removed / 1048576)) MiB of graphics card parts from Blender" >&2
+	chmod -R u=rwX,go=rX "/opt/blender-${BLENDER_VERSION}-linux-x64"
+	ln -sfn "/opt/blender-${BLENDER_VERSION}-linux-x64" /opt/blender
+	ln -sf /opt/blender/blender /usr/local/bin/blender
 	rm -rf /tmp/node.tar.xz /tmp/uv.tar.gz /tmp/uv-x86_64-unknown-linux-gnu /tmp/mise /tmp/git.tar.xz "/tmp/git-$GIT_VERSION" \
-		/tmp/git-build.log /tmp/chromium.zip /tmp/chromium
-	install -d -o root -g root -m 0755 /company /opt/qorpera-guest /usr/local/libexec/qorpera-coding \
+		/tmp/git-build.log /tmp/chromium.zip /tmp/chromium /tmp/blender.tar.xz
+	install -d -o root -g root -m 0755 /company /opt/qorpera-coding /opt/qorpera-guest /usr/local/libexec/qorpera-coding \
 		/etc/systemd/system/user@.service.d /etc/systemd/system/user-.slice.d /etc/systemd/system/lxd-agent.service.d /etc/docker
 	printf "%s\n" "#!/bin/sh" "[ \"\$(id -u)\" = 0 ] || exec sudo -n /opt/qorpera-folder/qorpera-folder data \"\$@\"" \
 		"exec /opt/qorpera-folder/qorpera-folder data \"\$@\"" >/usr/local/bin/data
 	chmod 0555 /usr/local/bin/data
 '
+lx file push "$CODEX" "$BUILDER/opt/qorpera-coding/codex" --uid 0 --gid 0 --mode 0555
+lx file push "$HERE/qorpera-coding-relay.c" "$BUILDER/tmp/qorpera-coding-relay.c" --uid 0 --gid 0 --mode 0444
 for entry in "${FILES[@]}"; do
 	read -r source destination mode <<<"$entry"
 	lx file push "$HERE/$source" "$BUILDER$destination" --uid 0 --gid 0 --mode "$mode"
 done
 lx exec "$BUILDER" -- env NODE_VERSION="$NODE_VERSION" GIT_VERSION="$GIT_VERSION" CHROMIUM_VERSION="$CHROMIUM_VERSION" \
-	UV_VERSION="$UV_VERSION" MISE_VERSION="$MISE_VERSION" TYPESCRIPT_VERSION="$TYPESCRIPT_VERSION" TSX_VERSION="$TSX_VERSION" \
+	UV_VERSION="$UV_VERSION" MISE_VERSION="$MISE_VERSION" BLENDER_VERSION="$BLENDER_VERSION" \
+	TYPESCRIPT_VERSION="$TYPESCRIPT_VERSION" TSX_VERSION="$TSX_VERSION" \
+	EXPECTED_CODEX_SHA256="$EXPECTED_CODEX_SHA256" \
 	bash -euo pipefail -c '
 	export DEBIAN_FRONTEND=noninteractive
 	refuse() { echo "check failed: $*" >&2; exit 1; }
@@ -193,8 +267,33 @@ lx exec "$BUILDER" -- env NODE_VERSION="$NODE_VERSION" GIT_VERSION="$GIT_VERSION
 	systemctl daemon-reload
 	groupadd --system qorpera-coding
 	systemctl disable docker.service containerd.service
-	systemctl enable docker.socket qorpera-grow-root.service
+	systemctl disable --now earlyoom.service >/dev/null 2>&1 || true
+	systemctl mask earlyoom.service
+	systemctl enable docker.socket qorpera-grow-root.service qorpera-coding-memory.service qorpera-coding-memory-guard.service
 	systemctl --global enable qorpera-docker.socket
+	gcc -O2 -Wall -Wextra -Werror -o /opt/qorpera-guest/qorpera-coding-relay /tmp/qorpera-coding-relay.c
+	chown root:root /opt/qorpera-guest/qorpera-coding-relay
+	chmod 0555 /opt/qorpera-guest/qorpera-coding-relay
+	rm -f /tmp/qorpera-coding-relay.c
+	rc=0
+	/opt/qorpera-guest/qorpera-coding-relay bad-arg 2>/dev/null || rc=$?
+	[[ $rc -eq 125 ]] || refuse "qorpera-coding-relay accepted invalid arguments ($rc)"
+	relay_w="11111111-1111-4111-8111-111111111111"
+	relay_c="22222222-2222-4222-8222-222222222222"
+	relay_w32="${relay_w//-/}"
+	relay_c32="${relay_c//-/}"
+	relay_out="/var/lib/qorpera-guest/sessions/$relay_w32/commands/$relay_c32/output"
+	install -d -o root -g root -m 0755 "/var/lib/qorpera-guest/sessions/$relay_w32/commands/$relay_c32"
+	install -d -o 200001 -g 200001 -m 0700 "$relay_out"
+	printf '\''{"schema":"qorpera.coding-guest-run/v1","workerId":"%s","commandId":"%s","uid":200001,"gid":200001,"command":"echo relay-ok","cwd":"/tmp","environment":{"PATH":"/usr/bin:/bin"},"timeoutMs":10000}'\'' "$relay_w" "$relay_c" |
+		setpriv --reuid=200001 --regid=200001 --clear-groups /opt/qorpera-guest/qorpera-coding-relay "$relay_w32" "$relay_c32" ||
+		refuse "qorpera-coding-relay self-test failed"
+	[[ $(cat "$relay_out/0000000000000000.out") == "relay-ok" && $(cat "$relay_out/exit.json") == '\''{"code":0,"signal":null}'\'' ]] ||
+		refuse "qorpera-coding-relay wrote unexpected output or exit"
+	rm -rf /var/lib/qorpera-guest
+	install -d -o root -g root -m 0755 /etc/modules-load.d
+	printf "%s\n" "zram" >/etc/modules-load.d/qorpera-zram.conf
+	chmod 0644 /etc/modules-load.d/qorpera-zram.conf
 	# No self-update: the image stays what was reviewed; agents update what they need inside their own machine.
 	systemctl mask apt-daily.timer apt-daily-upgrade.timer apt-daily.service apt-daily-upgrade.service unattended-upgrades.service systemd-networkd-wait-online.service
 	if [[ -f /etc/default/grub ]] && command -v update-grub >/dev/null; then
@@ -234,6 +333,20 @@ lx exec "$BUILDER" -- env NODE_VERSION="$NODE_VERSION" GIT_VERSION="$GIT_VERSION
 	DOM=$(timeout 60 chromium --headless --no-sandbox --disable-gpu --dump-dom "data:text/html,<p>qorpera-coding-image</p>" 2>/dev/null) ||
 		refuse "chromium does not start"
 	[[ $DOM == *qorpera-coding-image* ]] || refuse "chromium does not render"
+	BLENDER_LIBRARIES=$(ldd /opt/blender/blender)
+	[[ $BLENDER_LIBRARIES != *"not found"* ]] || refuse "blender misses libraries: $BLENDER_LIBRARIES"
+	[[ -z $(find /opt/blender/ ! -user root -o ! -group root -o ! -type l -perm /022) ]] ||
+		refuse "someone but root could change Blender"
+	mkdir -p /tmp/blender-home
+	[[ $(HOME=/tmp/blender-home blender --version | head -1) == "Blender $BLENDER_VERSION" ]] ||
+		refuse "blender is not $BLENDER_VERSION"
+	HOME=/tmp/blender-home timeout 120 blender -b --factory-startup --python-exit-code 1 \
+		--python-expr '\''import bpy; bpy.ops.export_scene.gltf(filepath="/tmp/blender-check.glb", export_format="GLB")'\'' >/dev/null ||
+		refuse "blender did not export a GLB"
+	[[ $(head -c 4 /tmp/blender-check.glb) == glTF ]] || refuse "blender wrote invalid GLB"
+	rm -rf /tmp/blender-home /tmp/blender-check.glb
+	cwebp -version >/dev/null
+	python3 -c '\''import PIL, numpy'\''
 	python3 --version && go version && rustc --version && cargo --version && first java -version
 	first gcc --version && first cmake --version && tmux -V && first rg --version && fd --version && jq --version
 	# The toolbox every machine has, and a coding machine'"'"'s languages (the contract'"'"'s 2026-10-14 amendment, items 7
@@ -269,10 +382,37 @@ lx exec "$BUILDER" -- env NODE_VERSION="$NODE_VERSION" GIT_VERSION="$GIT_VERSION
 	getent group qorpera-coding >/dev/null || refuse "no group qorpera-coding"
 	# Sessions'"'"' users are plain /etc/passwd users (5g), with sub-ids only where 5g gives them.
 	[[ ! -s /etc/subuid && ! -s /etc/subgid ]] || refuse "the image has sub-ids: $(cat /etc/subuid /etc/subgid)"
-	systemd-analyze verify /etc/systemd/system/qorpera-grow-root.service /etc/systemd/system/qorpera-coding.slice
-	for unit in docker.socket qorpera-grow-root.service; do
+	systemd-analyze verify /etc/systemd/system/qorpera-grow-root.service /etc/systemd/system/qorpera-coding.slice \
+		/etc/systemd/system/qorpera-coding-memory.service /etc/systemd/system/qorpera-coding-memory-guard.service
+	for unit in docker.socket qorpera-grow-root.service qorpera-coding-memory.service qorpera-coding-memory-guard.service; do
 		[[ $(systemctl is-enabled "$unit") == enabled ]] || refuse "$unit is not enabled"
 	done
+	[[ $(readlink /etc/systemd/system/earlyoom.service) == /dev/null ]] || refuse "earlyoom.service is not masked"
+	[[ $(stat -c "%U:%G %a" /opt/qorpera-guest/qorpera-coding-relay) == "root:root 555" ]] || refuse "qorpera-coding-relay has wrong mode"
+	[[ $(stat -c "%U:%G %a" /opt/qorpera-coding/coding-memory) == "root:root 555" ]] || refuse "coding-memory has wrong mode"
+	[[ -n $(ls /lib/modules) ]] || refuse "no kernel modules"
+	for kernel in /lib/modules/*; do
+		modinfo -k "$(basename "$kernel")" zram >/dev/null || refuse "kernel $(basename "$kernel") has no zram module"
+	done
+	memory_swap() { awk "\$1 == \"/dev/zram0\" {print \$3, \$5}" /proc/swaps; }
+	systemctl start qorpera-coding-memory.service
+	read -r swap_kb swap_priority <<<"$(memory_swap)"
+	memory_kb=$(awk "/^MemTotal:/ {print \$2}" /proc/meminfo)
+	[[ -n ${swap_kb:-} ]] && (( memory_kb - swap_kb >= 0 && memory_kb - swap_kb <= 64 )) && [[ $swap_priority == 100 ]] ||
+		refuse "compressed memory is not the size of the memory at priority 100"
+	grep -q "\[zstd\]" /sys/block/zram0/comp_algorithm || refuse "compressed memory does not use zstd"
+	[[ $(cat /proc/sys/vm/swappiness) == 150 && $(cat /proc/sys/vm/page-cluster) == 0 ]] ||
+		refuse "vm.swappiness and vm.page-cluster are not 150 and 0"
+	systemctl start qorpera-coding-memory-guard.service
+	for _ in $(seq 1 50); do
+		guard=$(systemctl show qorpera-coding-memory-guard.service -p MainPID --value)
+		[[ $(cat "/proc/$guard/comm" 2>/dev/null) == earlyoom ]] && break
+		sleep 0.1
+	done
+	[[ $(cat "/proc/$guard/comm") == earlyoom && $(cat "/proc/$guard/oom_score_adj") == -1000 ]] ||
+		refuse "coding memory guard does not run earlyoom protected"
+	grep -q "/qorpera-control.slice/" "/proc/$guard/cgroup" || refuse "coding memory guard is not in qorpera-control.slice"
+	if systemctl is-active --quiet earlyoom.service systemd-oomd.service; then refuse "another memory guard runs"; fi
 	for unit in docker.service containerd.service; do
 		[[ $(systemctl is-enabled "$unit" 2>/dev/null || true) != enabled ]] || refuse "$unit is enabled at boot"
 	done
@@ -283,11 +423,31 @@ lx exec "$BUILDER" -- env NODE_VERSION="$NODE_VERSION" GIT_VERSION="$GIT_VERSION
 	echo "lxd-agent.service: $(systemctl is-enabled lxd-agent.service 2>&1 || true)"
 	if installed openssh-server || installed snapd; then refuse "openssh-server or snapd is installed"; fi
 	if getent passwd ubuntu >/dev/null; then refuse "the ubuntu account is there"; fi
+	[[ $(stat -c "%U:%G %a" /opt/qorpera-coding/codex) == "root:root 555" &&
+		$(sha256sum </opt/qorpera-coding/codex | cut -d" " -f1) == "$EXPECTED_CODEX_SHA256" ]] ||
+		refuse "/opt/qorpera-coding/codex is not the pinned Codex ($EXPECTED_CODEX_SHA256)"
+	[[ -x /usr/lib/openssh/sftp-server ]] || refuse "openssh-sftp-server is missing"
+	{ printf "\000\000\000\005\001\000\000\000\003"; sleep 1; } |
+		setpriv --reuid=65534 --regid=65534 --clear-groups /usr/lib/openssh/sftp-server >/tmp/sftp-check.out
+	[[ $(head -c 9 /tmp/sftp-check.out | od -An -tx1 | tr -d " \n") == ????????0200000003 ]] ||
+		refuse "sftp-server failed SFTP v3 handshake"
+	rm -f /tmp/sftp-check.out
 	# Nothing of this build stays: logs, keys, caches (LibreOffice'"'"'s and mise'"'"'s too), the machine id.
 	apt-get clean
 	rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/* /root/.cache /root/.npm /root/.cargo /root/.config/libreoffice \
 		/root/.config/mise /root/.local/share/mise /root/.local/state/mise
+	if [[ -d /etc/initramfs-tools/conf.d ]] && command -v update-initramfs >/dev/null; then
+		printf "%s\n" "MODULES=dep" "COMPRESS=zstd" "COMPRESSLEVEL=1" >/etc/initramfs-tools/conf.d/99-qorpera-fastboot.conf
+		chmod 0644 /etc/initramfs-tools/conf.d/99-qorpera-fastboot.conf
+		for mod in virtio_pci virtio_blk virtio_scsi virtio_net virtio_balloon virtio_vsock vmw_vsock_virtio_transport ext4 zram; do
+			grep -qxF "$mod" /etc/initramfs-tools/modules 2>/dev/null || echo "$mod" >>/etc/initramfs-tools/modules
+		done
+		update-initramfs -u -k all
+	fi
 	cloud-init clean --logs --machine-id
+	for ci_unit in cloud-init-local.service cloud-init-main.service cloud-init-network.service cloud-config.service cloud-final.service; do
+		ln -snf /dev/null "/etc/systemd/system/$ci_unit"
+	done
 	rm -f /etc/ssh/ssh_host_*
 	journalctl --rotate --vacuum-time=1s >/dev/null 2>&1 || true
 	fstrim -v / || true
@@ -305,7 +465,7 @@ TEMPLATES=$(lx config metadata show "$BUILDER" | awk '/^templates:/ {print; skip
 [[ $TEMPLATES == "templates: {}" && -z $(lx config template list "$BUILDER" --format csv) ]] ||
 	{ echo "the builder keeps metadata templates: $TEMPLATES" >&2; exit 1; }
 lx publish "$BUILDER" --alias "$ALIAS" --compression zstd \
-	description="Qorpera coding machine $STAMP (Ubuntu 26.04, git $GIT_VERSION, Node $NODE_VERSION, Chromium $CHROMIUM_VERSION)"
+	description="Qorpera coding machine $STAMP (Ubuntu 26.04, git $GIT_VERSION, Node $NODE_VERSION, Chromium $CHROMIUM_VERSION, Blender $BLENDER_VERSION)"
 FINGERPRINT=$(lx image info "$ALIAS" | awk '/^Fingerprint:/ {print $2}')
 [[ $FINGERPRINT =~ ^[0-9a-f]{64}$ ]] || { echo "no image fingerprint" >&2; exit 1; }
 echo "published $FINGERPRINT (delete it by hand if this build fails from here)" >&2
@@ -342,12 +502,13 @@ for project in "${CODING[@]}"; do
 		{ echo "the image is not in the store of project $project" >&2; exit 1; }
 done
 # The bootstrap digest pins exactly what was installed: this script, the pins and every file pushed.
-SOURCES=()
+SOURCES=("$HERE/qorpera-coding-relay.c")
 for entry in "${FILES[@]}"; do read -r source _ _ <<<"$entry"; SOURCES+=("$HERE/$source"); done
-BOOTSTRAP=$(cat "$0" "$PINS" "${SOURCES[@]}" | sha256sum | cut -d' ' -f1)
+BOOTSTRAP=$(cat "$0" "$PINS" "$CODEX_PIN" "${SOURCES[@]}" | sha256sum | cut -d' ' -f1)
 jq -n --arg imageFingerprint "$FINGERPRINT" --arg bootstrapSha256 "$BOOTSTRAP" --arg alias "$ALIAS" \
 	--arg git "$GIT_VERSION" --arg node "$NODE_VERSION" --arg chromium "$CHROMIUM_VERSION" --arg uv "$UV_VERSION" \
-	--arg mise "$MISE_VERSION" --arg typescript "$TYPESCRIPT_VERSION" --arg tsx "$TSX_VERSION" \
+	--arg mise "$MISE_VERSION" --arg blender "$BLENDER_VERSION" --arg typescript "$TYPESCRIPT_VERSION" --arg tsx "$TSX_VERSION" \
+	--arg codexSha256 "$EXPECTED_CODEX_SHA256" \
 	--args '{schema: "qorpera.coding-image-build/v1", alias: $alias, imageFingerprint: $imageFingerprint,
-	  bootstrapSha256: $bootstrapSha256, projects: $ARGS.positional, git: $git, node: $node, chromium: $chromium,
-	  uv: $uv, mise: $mise, typescript: $typescript, tsx: $tsx, rootDiskBytes: 17179869184}' "${CODING[@]}" >&3
+	  bootstrapSha256: $bootstrapSha256, codexSha256: $codexSha256, projects: $ARGS.positional, git: $git, node: $node,
+	  chromium: $chromium, uv: $uv, mise: $mise, blender: $blender, typescript: $typescript, tsx: $tsx, rootDiskBytes: 17179869184}' "${CODING[@]}" >&3

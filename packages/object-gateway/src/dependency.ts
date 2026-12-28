@@ -4,9 +4,6 @@ import { withAbortScopes } from "./abort-scope.ts";
 export class ObjectDependencyError extends Error {
 	readonly status: number;
 	readonly unavailable: boolean;
-	/** The database call that answered rolled back on a serialization failure, deadlock or lock timeout on one
-	 * company's rows (40001, 40P01, 55P03), and committed nothing. The platform folder workers report it as
-	 * `lock_conflict`; an error body never says so. */
 	readonly lockConflict: boolean;
 
 	constructor(status: number, lockConflict = false) {
@@ -18,8 +15,6 @@ export class ObjectDependencyError extends Error {
 	}
 }
 
-/** The database ran one statement past its timeout (57014). Its caller gets 503, as for any unavailable
- * dependency. The circuit opens for it only when no other call succeeded while it ran (`ObjectDependency.run`). */
 export class ObjectStatementTimeout extends ObjectDependencyError {
 	constructor() {
 		super(503);
@@ -27,9 +22,6 @@ export class ObjectStatementTimeout extends ObjectDependencyError {
 	}
 }
 
-/** A serialization failure, deadlock or lock timeout (40001, 40P01, 55P03) on an RPC whose callers must keep
- * seeing an unavailable dependency (503): the replication reconciler blocks an object on any other refusal. The
- * database answered about one company's rows, so the circuit stays as it is (`ObjectDependency.run`). */
 export class ObjectLockConflict extends ObjectDependencyError {
 	constructor() {
 		super(503, true);
@@ -37,15 +29,7 @@ export class ObjectLockConflict extends ObjectDependencyError {
 	}
 }
 
-/** PostgREST answers SQLSTATE classes 40 and 55, and 57014, with HTTP 500. From an RPC that acts for one company,
- * those describe that company's state, not the database's health, so they must not open the dependency circuit
- * for every company:
- * - 55000, the company's stop or another state that refuses the call now: 423.
- * - 40001, 40P01 and 55P03, a serialization failure, deadlock or lock timeout: 409. The transaction rolled back,
- *   so nothing was committed and the caller may retry.
- * - 57014, a statement timeout: `ObjectStatementTimeout`.
- * Any other 500, including one without a readable code, stays a dependency failure. The folder core's byte RPCs
- * (#560) are read the same way. */
+// WHY: PostgREST returns SQLSTATE classes 40/55 and 57014 as HTTP 500; these describe one company's state and must not open the shared circuit.
 export function companyStateFailure(code: unknown): ObjectDependencyError {
 	if (code === "55000") return new ObjectDependencyError(423);
 	if (code === "40001" || code === "40P01" || code === "55P03") return new ObjectDependencyError(409, true);
@@ -53,21 +37,23 @@ export function companyStateFailure(code: unknown): ObjectDependencyError {
 	return new ObjectDependencyError(500);
 }
 
-/** The same codes for an RPC whose callers treat anything but "unavailable" as final (see `ObjectLockConflict`):
- * a lock conflict is `ObjectLockConflict` and a statement timeout `ObjectStatementTimeout`, both 503 to the caller.
- * Any other 500 stays a dependency failure, 55000 included. */
+// WHY: PostgREST returns SQLSTATE 23514 (storage quota) as HTTP 400; map it to 413 without opening the circuit.
+export function folderStateFailure(code: unknown, status: number): ObjectDependencyError {
+	if (code === "23514") return new ObjectDependencyError(413);
+	const failure = companyStateFailure(code);
+	return failure.status === 500 ? new ObjectDependencyError(status) : failure;
+}
+
 export function unavailableStateFailure(code: unknown): ObjectDependencyError {
 	if (code === "40001" || code === "40P01" || code === "55P03") return new ObjectLockConflict();
 	if (code === "57014") return new ObjectStatementTimeout();
 	return new ObjectDependencyError(500);
 }
 
-/** PostgREST's error `code`, read from at most 16 KiB of body within 250 ms; undefined when it has none. */
 export async function postgrestErrorCode(response: Response, signal: AbortSignal): Promise<unknown> {
 	return (await postgrestError(response, signal)).code;
 }
 
-/** PostgREST's error `code` and `message`, read as `postgrestErrorCode` reads the code; each undefined when absent. */
 export async function postgrestError(
 	response: Response,
 	signal: AbortSignal,
@@ -103,8 +89,6 @@ export interface ObjectDependencyHealth {
 	checkedAt?: string;
 }
 
-/** Finite cloud responses are byte-bounded before buffering. The enclosing
- * dependency deadline also bounds transports and stream cleanup that stall. */
 export async function readBoundedObjectResponse(
 	response: Response,
 	maximumBytes: number,
@@ -237,7 +221,6 @@ export async function drainBoundedIncomingBody(
 	await consumeBoundedIncomingBody(request, expectedBytes, timeoutMs, options, false);
 }
 
-/** A bounded circuit, not an authorization cache. */
 export class ObjectDependency {
 	readonly #timeoutMs: number;
 	readonly #cooldownMs: number;
@@ -267,9 +250,6 @@ export class ObjectDependency {
 		return { ...this.#health };
 	}
 
-	/** `caller` is the caller's own signal. A call that fails after the caller gave up (its own deadline, or its
-	 * client disconnecting) before this dependency's deadline says nothing about the dependency: the circuit and
-	 * health stay as they are. Only this deadline and the dependency's own failures count. */
 	async run<T>(operation: (signal: AbortSignal) => Promise<T>, caller?: AbortSignal): Promise<T> {
 		if (this.#retryAt > this.#now() || (this.#retryAt > 0 && this.#probing)) {
 			throw new ObjectDependencyError(503);
@@ -298,10 +278,8 @@ export class ObjectDependency {
 			const failure = error instanceof ObjectDependencyError ? error : new ObjectDependencyError(503);
 			controller.abort(failure);
 			if (caller?.aborted && !expired) throw failure;
-			// A lock conflict is about one company's rows, and the database answered it.
 			if (failure instanceof ObjectLockConflict) throw failure;
-			// Another call succeeded while this statement ran: the database is serving, and one company's slow
-			// statement leaves the circuit as it is. With no success meanwhile, it counts like any 5xx.
+			// WHY: Another call succeeded while this statement ran, so one slow statement leaves the circuit closed.
 			if (failure instanceof ObjectStatementTimeout && this.#successes !== successes) throw failure;
 			this.#health = {
 				status: failure.unavailable ? "unavailable" : "healthy",

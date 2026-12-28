@@ -1,6 +1,3 @@
-/** The shortest value the mask takes. The broker is to refuse a shorter
- * environment secret when it is captured (F3 5j-3), so every value a coding
- * machine is given can be masked. */
 export const CODING_SECRET_MASK_MINIMUM_BYTES = 8;
 
 const MASK = new TextEncoder().encode("***");
@@ -10,12 +7,12 @@ const SPACE = 0x20;
 const CR = 0x0d;
 const LF = 0x0a;
 
-/** Between a form's bytes; after `%`; after `%` and one hex digit; after a
- * CR where the form has an LF (a terminal writes `\n` as `\r\n`). */
 const NEXT = 0;
 const AFTER_PERCENT = 1;
 const AFTER_DIGIT = 2;
 const AFTER_CR = 3;
+
+const MASK_COMPLETE = Symbol("maskComplete");
 
 const EMPTY_I32 = new Int32Array(0);
 const EMPTY_U32 = new Uint32Array(0);
@@ -26,9 +23,6 @@ for (let b = 0x30; b <= 0x39; b++) HEX[b] = b - 0x30;
 for (let b = 0x41; b <= 0x46; b++) HEX[b] = b - 0x37;
 for (let b = 0x61; b <= 0x66; b++) HEX[b] = b - 0x57;
 
-/** The base64 characters that only the value decides, at each of the three
- * offsets it can have inside a longer base64 run, in both alphabets. Padding
- * and the characters it shares with its neighbours stay outside the form. */
 function base64Forms(value: Uint8Array): string[] {
 	const forms: string[] = [];
 	for (let offset = 0; offset < 3; offset++) {
@@ -41,12 +35,6 @@ function base64Forms(value: Uint8Array): string[] {
 	return forms;
 }
 
-/** A coding machine's secret values, masked as `***` wherever they appear in
- * output: the exact bytes, base64 in both alphabets with or without padding,
- * and URL encoding (each byte also as `%XX` in either case, a space also as
- * `+`). The set only grows; a stream masks each value added before the bytes
- * that carry it arrive. Best effort: a value split by other bytes, or encoded
- * any other way, passes. */
 export class CodingSecretMask {
 	readonly #forms: Uint8Array[] = [];
 	readonly #known = new Set<string>();
@@ -54,6 +42,7 @@ export class CodingSecretMask {
 	readonly #byFirst: (number[] | undefined)[] = new Array(256);
 	readonly #byFirstExact: (number[] | undefined)[] = new Array(256);
 	readonly #pairBits = new Uint8Array(8192);
+	#scratch?: CodingSecretMaskStream;
 
 	constructor(values: Iterable<string | Uint8Array> = []) {
 		for (const value of values) this.add(value);
@@ -91,7 +80,21 @@ export class CodingSecretMask {
 	}
 
 	stream(): CodingSecretMaskStream {
-		return new CodingSecretMaskStream(this.#forms, this.#byFirst, this.#byFirstExact, this.#pairBits);
+		return new CodingSecretMaskStream(this.#forms, this.#byFirst, this.#byFirstExact, this.#pairBits, this);
+	}
+
+	maskBytes(bytes: Uint8Array): Uint8Array {
+		if (bytes.length === 0 || this.#forms.length === 0) return Uint8Array.from(bytes);
+		this.#scratch ??= this.stream();
+		return this.#scratch[MASK_COMPLETE](bytes) ?? Uint8Array.from(bytes);
+	}
+
+	maskText(text: string): string {
+		if (text.length === 0 || this.#forms.length === 0) return text;
+		const bytes = Buffer.from(text, "utf8");
+		this.#scratch ??= this.stream();
+		const masked = this.#scratch[MASK_COMPLETE](bytes);
+		return masked === null ? text : Buffer.from(masked.buffer, masked.byteOffset, masked.byteLength).toString("utf8");
 	}
 
 	#setPair(first: number, second: number): void {
@@ -128,17 +131,12 @@ export class CodingSecretMask {
 	}
 }
 
-/** One byte stream's masking: stdout and stderr each take one, and so does a
- * terminal. `push` holds back the tail that could still start a value
- * (`pending` raw bytes, less than three times the longest form), and `end`
- * lets it through. Overlapping or touching matches become one `***`, wherever
- * the chunk boundaries fall. A new stream can take over at that tail
- * (`masked`, then `resume`), so the bytes can be pushed again later. */
 export class CodingSecretMaskStream {
 	readonly #forms: readonly Uint8Array[];
 	readonly #byFirst: readonly (readonly number[] | undefined)[];
 	readonly #byFirstExact: readonly (readonly number[] | undefined)[];
 	readonly #pairBits: Uint8Array;
+	readonly #parent?: CodingSecretMask;
 	#held = new Uint8Array(0);
 	#emitted = 0;
 	#scanned = 0;
@@ -164,7 +162,6 @@ export class CodingSecretMaskStream {
 	#wildStart = 0;
 	#wildLimit = 0;
 	#masked: [number, number][] = [];
-	/** Whether the bytes returned so far end inside a masked range. */
 	#joined = false;
 	#ended = false;
 	#matched = false;
@@ -176,34 +173,29 @@ export class CodingSecretMaskStream {
 		byFirst: readonly (readonly number[] | undefined)[],
 		byFirstExact: readonly (readonly number[] | undefined)[],
 		pairBits: Uint8Array,
+		parent?: CodingSecretMask,
 	) {
 		this.#forms = forms;
 		this.#byFirst = byFirst;
 		this.#byFirstExact = byFirstExact;
 		this.#pairBits = pairBits;
+		this.#parent = parent;
 	}
 
-	/** Whether a value matched in the bytes pushed so far (the push check, 5j-5 b), returned yet or not. */
 	get matched(): boolean {
 		return this.#matched;
 	}
 
-	/** Raw bytes pushed and not yet returned. */
 	pending(): number {
 		return this.#held.length;
 	}
 
-	/** Where the bytes held back (`pending`) start, for a stream that takes over there: `null` when what was returned
-	 * so far doesn't end in a `***`; else how many of those bytes are already behind that `***` (0 for none yet, when
-	 * a match that starts there still continues it). */
 	masked(): number | null {
 		if (!this.#joined) return null;
 		const first = this.#masked[0];
 		return first !== undefined && first[0] === this.#emitted ? first[1] - this.#emitted : 0;
 	}
 
-	/** Before the first push: takes over from a stream whose `masked()` this was, at the start of the bytes it held
-	 * back, which are pushed again. From there it returns what that stream would have. */
 	resume(masked: number | null): void {
 		if (this.#ended || this.#scanOnly || this.#emitted > 0 || this.#held.length > 0) {
 			throw new Error("a coding secret mask stream resumes only before its first push");
@@ -212,6 +204,67 @@ export class CodingSecretMaskStream {
 		if (!Number.isSafeInteger(masked) || masked < 0) throw new RangeError("a masked byte count is a whole number");
 		this.#joined = true;
 		this.#masked = masked > 0 ? [[0, masked]] : [];
+	}
+
+	maskBytes(bytes: Uint8Array): Uint8Array {
+		if (this.#parent) return this.#parent.maskBytes(bytes);
+		const stream = new CodingSecretMaskStream(this.#forms, this.#byFirst, this.#byFirstExact, this.#pairBits);
+		return stream[MASK_COMPLETE](bytes) ?? Uint8Array.from(bytes);
+	}
+
+	maskText(text: string): string {
+		if (this.#parent) return this.#parent.maskText(text);
+		if (text.length === 0 || this.#forms.length === 0) return text;
+		const bytes = Buffer.from(text, "utf8");
+		const stream = new CodingSecretMaskStream(this.#forms, this.#byFirst, this.#byFirstExact, this.#pairBits);
+		const masked = stream[MASK_COMPLETE](bytes);
+		return masked === null ? text : Buffer.from(masked.buffer, masked.byteOffset, masked.byteLength).toString("utf8");
+	}
+
+	[MASK_COMPLETE](bytes: Uint8Array): Uint8Array | null {
+		this.#curLen = 0;
+		this.#nxtLen = 0;
+		this.#wildPhase = 0;
+		this.#wildDigit = 0;
+		this.#wildStart = 0;
+		this.#wildLimit = 0;
+		this.#masked.length = 0;
+		this.#matched = false;
+		this.#runChunk(bytes, 0, false);
+		const masked = this.#masked;
+		if (masked.length === 0) {
+			this.#curLen = 0;
+			this.#wildPhase = 0;
+			return null;
+		}
+		let total = 0;
+		let at = 0;
+		for (let i = 0; i < masked.length; i++) {
+			const [start, end] = masked[i]!;
+			total += start - at + MASK.length;
+			at = end;
+		}
+		total += bytes.length - at;
+		const out = new Uint8Array(total);
+		let pos = 0;
+		at = 0;
+		for (let i = 0; i < masked.length; i++) {
+			const [start, end] = masked[i]!;
+			if (start > at) {
+				out.set(bytes.subarray(at, start), pos);
+				pos += start - at;
+			}
+			out.set(MASK, pos);
+			pos += MASK.length;
+			at = end;
+		}
+		if (bytes.length > at) {
+			out.set(bytes.subarray(at), pos);
+		}
+		masked.length = 0;
+		this.#curLen = 0;
+		this.#wildPhase = 0;
+		return out;
 	}
 
 	scan(chunk: Uint8Array): boolean {
@@ -600,9 +653,6 @@ export class CodingSecretMaskStream {
 		return false;
 	}
 
-	/** The ranges stay sorted and apart. A match ends at the byte just read, so
-	 * it ends at or after every range so far and can only reach back into the
-	 * last ones: those that end at or after its start merge into it. */
 	#mask(start: number, end: number): void {
 		this.#matched = true;
 		let from = start;
@@ -617,10 +667,6 @@ export class CodingSecretMaskStream {
 		this.#masked.push([from, to]);
 	}
 
-	/** Returns the raw bytes before `boundary` with each masked range as `***`.
-	 * A range the boundary falls inside is split there, so a run of overlapping
-	 * matches is never held back whole, and a range that starts where the last
-	 * one returned ended continues that `***` rather than writing another. */
 	#emit(boundary: number): Uint8Array {
 		const count = boundary - this.#emitted;
 		if (count <= 0) return new Uint8Array(0);

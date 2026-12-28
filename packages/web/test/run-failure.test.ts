@@ -1,5 +1,6 @@
+import type { ClaudeKeyPayer } from "@qorpera/cloud-client/surfaces";
 import { describe, expect, it } from "vitest";
-import { fmtTime } from "../src/ui/dom.ts";
+import { fmtDate, fmtTime } from "../src/ui/dom.ts";
 import {
 	classifyRunFailure,
 	codingFailureReason,
@@ -15,9 +16,9 @@ const COMPLETION_REFUSED =
 const BRIDGE = (code: string) => `Native provider bridge request failed (422) [code=${code}]`;
 // To the member whose own login paid for the run, and to anyone else (or when the web cannot tell whose it is).
 const PROVIDER_REFUSED =
-	/^ChatGPT refused or could not answer this run's request\. Check the login that pays for it in Settings → AI subscriptions, or choose another login for this conversation\.$/;
+	/^ChatGPT refused or could not answer this run's request\. The ChatGPT subscription behind it may have ended\. Check the login that pays for it in Settings → AI subscriptions, or choose another login for this conversation\.$/;
 const PROVIDER_REFUSED_FOR_OTHERS =
-	/^ChatGPT refused or could not answer this run's request\. The member whose login pays for it can check that login in Settings → AI subscriptions\.$/;
+	/^ChatGPT refused or could not answer this run's request\. The ChatGPT subscription behind it may have ended\. The member whose login pays for it can check that login in Settings → AI subscriptions\.$/;
 const CONNECTION_LOST = /^The run lost its connection while it was working\. This is usually brief\.$/;
 const LOGIN_UNAVAILABLE =
 	/^The run could not load the login that pays for it\. Check that login in Settings → AI subscriptions, or choose another login for this conversation\.$/;
@@ -173,7 +174,17 @@ describe("why a run stopped, in the member's words", () => {
 			"failed",
 			/out of computer hours/,
 		],
+		[
+			"Coding session ended before calling coding_finish. [code=CODING_TURN_ENDED_WITHOUT_SUBMISSION]",
+			"failed",
+			/coding session ended without finishing its work/i,
+		],
 		[undefined, "cancelled", /stopped before it finished/],
+		[
+			"Coding session ended before calling coding_finish. [code=CODING_TURN_ENDED_WITHOUT_SUBMISSION]",
+			"cancelled",
+			/stopped before it finished/,
+		],
 		["something nobody has seen before", "failed", /internal error/],
 	] as const)("%s", (error, status, expected) => {
 		const reason = runFailureReason(error, status);
@@ -182,6 +193,21 @@ describe("why a run stopped, in the member's words", () => {
 		expect(reason).not.toMatch(/\d{3}|runner|provider|bridge|lease|dispatch/i);
 		// Try again appears only when the cloud allows it, so the words never ask for it.
 		expect(reason).not.toMatch(/try again/i);
+	});
+
+	it("marks coding no_submission runs as interrupted so retry remains available", () => {
+		expect(
+			runFailureInterrupted(
+				"Coding session ended before calling coding_finish. [code=CODING_TURN_ENDED_WITHOUT_SUBMISSION]",
+				"failed",
+			),
+		).toBe(true);
+		expect(
+			runFailureInterrupted(
+				"Coding session ended before calling coding_finish. [code=CODING_TURN_ENDED_WITHOUT_SUBMISSION]",
+				"cancelled",
+			),
+		).toBe(true);
 	});
 
 	it("takes the cloud's word on a usage limit, and never reads a rate limit as one", () => {
@@ -487,7 +513,7 @@ describe("why a coding session's turn failed, in the member's words", () => {
 		// As production stored it (3 November 2026): the session's login was refused by ChatGPT.
 		[
 			`${DID_NOT_FINISH}${BRIDGE("NATIVE_CODEX_TURN_COMPLETION:PROVIDER_FAILED")}`,
-			/^ChatGPT refused or could not answer the session's request\. The member whose login pays for it can check that login in Settings → AI subscriptions\./,
+			/^ChatGPT refused or could not answer the session's request\. The ChatGPT subscription behind it may have ended\. The member whose login pays for it can check that login in Settings → AI subscriptions\./,
 		],
 		[
 			`${DID_NOT_FINISH}${BRIDGE("NATIVE_CODEX_TURN_START:PROVIDER_FAILED")}`,
@@ -531,7 +557,7 @@ describe("a coding session's failed turn, to the member who owns it", () => {
 				mine: true,
 			}),
 		).toBe(
-			"ChatGPT refused or could not answer the session's request. Check the login that pays for it in Settings → AI subscriptions. The workspace is kept; a follow-up continues it.",
+			"ChatGPT refused or could not answer the session's request. The ChatGPT subscription behind it may have ended. Check the login that pays for it in Settings → AI subscriptions. The workspace is kept; a follow-up continues it.",
 		);
 		expect(codingFailureReason(`${DID_NOT_FINISH}${BRIDGE("NATIVE_CREDENTIAL_DOWNLOAD")}`, { mine: true })).toBe(
 			"The session could not load the login that pays for it. Check that login in Settings → AI subscriptions. The workspace is kept; a follow-up continues it.",
@@ -541,7 +567,9 @@ describe("a coding session's failed turn, to the member who owns it", () => {
 			codingFailureReason(`${DID_NOT_FINISH}${BRIDGE("NATIVE_CODEX_TURN_COMPLETION:PROVIDER_FAILED")}`, {
 				mine: false,
 			}),
-		).toMatch(/^ChatGPT refused or could not answer the session's request\. The member whose login pays for it /);
+		).toMatch(
+			/^ChatGPT refused or could not answer the session's request\. The ChatGPT subscription behind it may have ended\. The member whose login pays for it /,
+		);
 	});
 });
 
@@ -555,7 +583,7 @@ describe("a coding session's failed turn, by its code (20260930560000)", () => {
 		],
 		[
 			"NATIVE_CODEX_TURN_COMPLETION:PROVIDER_FAILED",
-			/^ChatGPT refused or could not answer the session's request\. The member whose login pays for it /,
+			/^ChatGPT refused or could not answer the session's request\. The ChatGPT subscription behind it may have ended\. The member whose login pays for it /,
 		],
 		["NATIVE_CODEX_TURN_START:PROVIDER_FAILED", /^Something on Qorpera's side refused one of the session's steps\./],
 		["NATIVE_CODING_SESSION:UNKNOWN", /^Something on Qorpera's side refused one of the session's steps\./],
@@ -850,5 +878,188 @@ describe("Gemini API run failures", () => {
 		expect(own).not.toMatch(/\d{3}|runner|provider|bridge|lease|dispatch|try again/i);
 		const other = runFailureReason(error, "failed", false, { own: false });
 		expect(other).not.toMatch(/\d{3}|runner|provider|bridge|lease|dispatch|try again/i);
+	});
+});
+
+describe("a Claude run an organisation's settings or a key's reach stopped", () => {
+	const own = { own: true, provider: "anthropic" } as const;
+	const others = { own: false, provider: "anthropic" } as const;
+	it.each([
+		[
+			"CLAUDE_ORGANISATION_SETTINGS",
+			"Your Anthropic organisation's settings do not allow Claude to work here. Ask its administrator, or use another key.",
+			"The Anthropic organisation behind the account that pays does not allow Claude to work here. The member whose account it is can ask its administrator, or use another key.",
+		],
+		[
+			"CLAUDE_KEY_NO_ACCESS",
+			"This key can't use this model. Choose another model, or a key that can.",
+			"The key that pays can't use this model. The member whose key it is can choose another model, or a key that can.",
+		],
+		[
+			"CLAUDE_MODEL_NOT_ALLOWED",
+			"Your Claude organisation does not allow this model. Opus 5.6 and Fable 5.2 normally need 30-day data retention, and on an Enterprise plan an admin must turn on Opus 5.6. Ask the organisation's admin.",
+			"The Claude organisation behind the account that pays does not allow this model. The member whose account it is can ask the organisation's admin to allow it.",
+		],
+	])("says %s in a conversation and in a coding session", (code, mine, theirs) => {
+		const error = BRIDGE(code);
+		expect(runFailureReason(error, "failed", false, own)).toBe(mine);
+		expect(runFailureReason(error, "failed", false, { ...own, claudeKey: { holdReason: null } as never })).toBe(mine);
+		expect(runFailureReason(error, "failed", false, others)).toBe(theirs);
+		expect(runFailureInterrupted(error, "failed")).toBe(false);
+		for (const [words, given] of [
+			["Stopped.", `CODING_${code}`],
+			[`Stopped. [code=CODING_${code}]`, undefined],
+		] as const) {
+			expect(codingFailureReason(words, { mine: true }, given)).toBe(mine);
+			expect(codingFailureReason(words, { mine: false }, given)).toBe(theirs);
+		}
+	});
+});
+
+describe("Claude Code coding session failures", () => {
+	const WORDS = "The coding turn stopped. The files the turn wrote stay in the session's workspace as it left them.";
+
+	it("translates runtime-emitted Claude Code failure codes without naming ChatGPT or leaking codes", () => {
+		const signedOutMine = codingFailureReason(WORDS, { mine: true }, "CODING_CLAUDE_SIGNED_OUT");
+		expect(signedOutMine).toBe(
+			"Claude no longer accepts the sign-in of the login that pays for this session. Sign in again in Settings → AI subscriptions. The workspace is kept; a follow-up continues it.",
+		);
+		const signedOutOther = codingFailureReason(WORDS, { mine: false }, "CODING_CLAUDE_SIGNED_OUT");
+		expect(signedOutOther).toBe(
+			"Claude no longer accepts the account that pays for this session. The member whose account it is can look at it in Settings → AI subscriptions. The workspace is kept; a follow-up continues it.",
+		);
+		expect(codingFailureReason(`${WORDS} [code=CODING_CLAUDE_SIGNED_OUT]`, { mine: true })).toBe(signedOutMine);
+
+		const rateLimited = codingFailureReason(WORDS, { mine: true }, "CODING_CLAUDE_RATE_LIMITED");
+		expect(rateLimited).toBe(
+			"The Claude account paying for this session reached its usage limit. The workspace is kept; try a follow-up once the limit resets.",
+		);
+		expect(codingFailureReason(`${WORDS} [code=CODING_CLAUDE_RATE_LIMITED]`, { mine: true })).toBe(rateLimited);
+		expect(codingFailureReason(WORDS, { mine: true }, "CODING_CLAUDE_BUSY")).toContain("The login is fine.");
+		expect(codingFailureReason(WORDS, { mine: true }, "CODING_CLAUDE_UNAVAILABLE")).toContain(
+			"This is usually brief",
+		);
+
+		const loginUnavailableMine = codingFailureReason(WORDS, { mine: true }, "CODING_CLAUDE_LOGIN_UNAVAILABLE");
+		expect(loginUnavailableMine).toBe(
+			"The session could not load the login that pays for it. Check that login in Settings → AI subscriptions. The workspace is kept; a follow-up continues it.",
+		);
+		const loginUnavailableOther = codingFailureReason(WORDS, { mine: false }, "CODING_CLAUDE_LOGIN_UNAVAILABLE");
+		expect(loginUnavailableOther).toBe(
+			"The session could not load the login that pays for it. The member whose login it is can check it in Settings → AI subscriptions. The workspace is kept; a follow-up continues it.",
+		);
+
+		const notOpenMine = codingFailureReason(WORDS, { mine: true }, "CODING_CLAUDE_NOT_OPEN");
+		expect(notOpenMine).toBe(
+			"Claude is not enabled for your account in this company. Ask an owner or admin to enable it, or choose another default model in Settings → AI subscriptions. The workspace is kept; a follow-up continues it.",
+		);
+		const notOpenOther = codingFailureReason(WORDS, { mine: false }, "CODING_CLAUDE_NOT_OPEN");
+		expect(notOpenOther).toBe(
+			"Claude is not enabled for the session owner in this company. An owner or admin can enable it, or they can choose another default model in Settings → AI subscriptions. The workspace is kept; a follow-up continues it.",
+		);
+
+		const outputLimit = codingFailureReason(WORDS, { mine: true }, "CODING_CLAUDE_OUTPUT_LIMIT");
+		expect(outputLimit).toBe(
+			"The session's output grew too large for one turn. The workspace is kept; a follow-up continues it.",
+		);
+		expect(codingFailureReason(`${WORDS} [code=CODING_CLAUDE_OUTPUT_LIMIT]`, { mine: true })).toBe(outputLimit);
+
+		for (const mine of [true, false])
+			for (const [words, code] of [
+				[WORDS, "CODING_CLAUDE_DECLINED"],
+				[`${WORDS} [code=CODING_CLAUDE_DECLINED]`, undefined],
+			] as const)
+				expect(codingFailureReason(words, { mine, claude: true }, code)).toBe(
+					"Claude's safety rules stopped this request. The files are kept. Word the task differently, or choose another model.",
+				);
+
+		const internalCodes = [
+			"CODING_CLAUDE_TOOLS_WRONG",
+			"CODING_CLAUDE_DRIVER_UNAVAILABLE",
+			"CODING_CLAUDE_BOX_FAILED:EXIT_1",
+		];
+		const internalReasons = internalCodes.map((code) => codingFailureReason(WORDS, { mine: true }, code));
+		for (const reason of internalReasons) {
+			expect(reason).toBe(
+				"Something on Qorpera's side refused one of the session's steps. The workspace is kept; a follow-up continues it.",
+			);
+		}
+
+		for (const reason of [
+			signedOutMine,
+			signedOutOther,
+			rateLimited,
+			loginUnavailableMine,
+			loginUnavailableOther,
+			notOpenMine,
+			notOpenOther,
+			outputLimit,
+			...internalReasons,
+		]) {
+			expect(reason).not.toMatch(/ChatGPT|code=|CODING_CLAUDE|goes on by itself/i);
+		}
+	});
+});
+
+describe("a run the member's own API key paid for", () => {
+	const until = "2099-01-01T12:00:00.000Z";
+	const mine = (claudeKey: ClaudeKeyPayer = { kind: "api_key" }) =>
+		({ own: true, provider: "anthropic", claudeKey }) as const;
+	const others = { own: false, provider: "anthropic" } as const;
+
+	it("waits in words that fit a key", () => {
+		expect(runWaitingReason(until, mine({ kind: "api_key", holdReason: "cap" }))).toBe(
+			`You reached your monthly limit for Claude. Work goes on ${fmtDate(until)}, or when you raise the limit.`,
+		);
+		expect(runWaitingReason(until, mine(), undefined, undefined, true)).toBe(
+			`Your Claude API key no longer works. The work waits until ${fmtTime(until)}. Add a new key in Settings → AI subscriptions, and it goes on.`,
+		);
+		expect(runWaitingReason(until, mine(), undefined, true)).toBe(
+			"Claude did not accept your API key. The work waits a few minutes and then tries again by itself.",
+		);
+	});
+
+	it("stops in words that fit a key, and never asks for a sign-in", () => {
+		const reasons = [
+			runFailureReason("x", "failed", true, mine({ kind: "api_key", holdReason: "credit" })),
+			runFailureReason("x", "failed", false, mine(), false, false, true),
+			runFailureReason("x", "failed", false, mine(), false, false, false, { loginEnded: true }),
+			runFailureReason("[code=CLAUDE_SIGN_IN_PASSED_BY]", "failed", false, mine()),
+			codingFailureReason(
+				"x",
+				{ mine: true, claude: true, claudeKey: { kind: "api_key" } },
+				"CODING_CLAUDE_SIGNED_OUT",
+			),
+			codingFailureReason("x", {
+				mine: true,
+				claude: true,
+				usageLimit: true,
+				claudeKey: { kind: "api_key", holdReason: "own_limit" },
+			}),
+		];
+		expect(reasons[0]).toBe(
+			"Your Anthropic account is out of credit. The work stopped. Look at your key in Settings → AI subscriptions, then start it again.",
+		);
+		expect(reasons[1]).toBe(
+			"Claude no longer accepts your API key, so the work stopped. Add a new one in Settings → AI subscriptions.",
+		);
+		for (const reason of reasons) expect(reason).not.toMatch(/sign in|sign-in|login|plan|resets/i);
+	});
+
+	it("tells anyone else about an account, never about a key", () => {
+		for (const reason of [
+			runWaitingReason(until, others, undefined, undefined, true),
+			runWaitingReason(until, others, undefined, true),
+			runFailureReason("x", "failed", false, others, false, false, true),
+			runFailureReason("x", "failed", false, others, false, false, false, { loginEnded: true }),
+			codingFailureReason(
+				"x",
+				{ mine: false, claude: true, claudeKey: { kind: "api_key" } },
+				"CODING_CLAUDE_SIGNED_OUT",
+			),
+		]) {
+			expect(reason).toContain("account");
+			expect(reason).not.toMatch(/key|sign in|signs in/i);
+		}
 	});
 });

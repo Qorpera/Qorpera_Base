@@ -13,6 +13,7 @@ import {
 	type CodingFolderReads,
 	codingFolderBoundaryChecking,
 	codingFolderBoundaryHeld,
+	codingFolderBoundarySaving,
 	codingFolderSaveRefused,
 	codingFolderViewSaved,
 } from "../src/coding-folder-control.ts";
@@ -359,6 +360,44 @@ describe("the folder service's control socket", () => {
 		] as const)
 			expect(held(reads)).toMatch(/^[A-Z][A-Z0-9_]{0,63}$/);
 		expect(held("released", { viewId: FINAL, error: `V${"_".repeat(63)}` })).toMatch(/^[A-Z][A-Z0-9_]{0,63}$/);
+	});
+
+	it("judges only the views named: another view's unsaved paths, refusals or save still running hold nothing of theirs", () => {
+		const mine = { viewId: VIEW, unsaved: 0 };
+		const stuck = { viewId: OTHER, unsaved: 769, unsavedOutcome: "not_applied" };
+		const refused = { viewId: FINAL, unsaved: 1, unsavedOutcome: "refused", secretRefused: 1 };
+		const saving = { viewId: OTHER, error: "SAVING" };
+		const answer = (...views: CodingFolderBoundaryView[]) => ({
+			machine: MACHINE,
+			reads: "released" as const,
+			views,
+		});
+		expect(codingFolderBoundaryHeld(answer(mine, stuck))).toBe("UNSAVED_NOT_APPLIED");
+		expect(codingFolderBoundaryHeld(answer(mine, stuck), [VIEW])).toBeUndefined();
+		expect(codingFolderBoundaryHeld(answer(mine, stuck), [OTHER])).toBe("UNSAVED_NOT_APPLIED");
+		expect(codingFolderBoundaryHeld(answer(mine, saving), [VIEW])).toBeUndefined();
+		expect(codingFolderBoundaryHeld(answer(mine, saving), [OTHER])).toBe("SAVING");
+		expect(codingFolderSaveRefused(answer(mine, refused))).toBe("carries");
+		expect(codingFolderSaveRefused(answer(mine, refused), [VIEW])).toBeUndefined();
+		expect(codingFolderSaveRefused(answer(mine, refused), [FINAL])).toBe("carries");
+		expect(codingFolderBoundaryHeld({ machine: MACHINE, reads: "unproven", views: [mine, stuck] }, [VIEW])).toBe(
+			"READS_UNPROVEN",
+		);
+	});
+
+	it("tells a boundary answered while a view's save still ran, in any view or those named", () => {
+		const mine = { viewId: VIEW, unsaved: 0 };
+		const saving = { viewId: OTHER, error: "SAVING" };
+		const closed = { viewId: FINAL, error: "VIEW_CLOSED" };
+		const asked = (reads: CodingFolderReads, viewIds?: readonly string[]) =>
+			codingFolderBoundarySaving({ machine: MACHINE, reads, views: [mine, saving, closed] }, viewIds);
+		expect(asked("released")).toBe(true);
+		expect(asked("released", [OTHER])).toBe(true);
+		expect(asked("released", [VIEW, FINAL])).toBe(false);
+		expect(asked("unanswered", [OTHER])).toBe(false);
+		const fed = { machine: MACHINE, reads: "released" as const, views: [{ viewId: VIEW, error: "BUSY" }] };
+		expect(codingFolderBoundarySaving(fed)).toBe(false);
+		expect(codingFolderBoundaryHeld(fed, [VIEW])).toBe("BUSY");
 	});
 
 	it.each(["unanswered", "denied", "unreadable", "run_ended", "stopped", "invalid", "unproven"])(

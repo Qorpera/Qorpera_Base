@@ -32,6 +32,7 @@ export const MAX_CODING_INSPECT_IMAGE_BYTES = 8 * 1024 * 1024;
 export const MAX_CODING_INSPECT_PATH_BYTES = 512;
 
 const MAX_CODING_INSPECT_BASE64_BYTES = Math.ceil(MAX_CODING_INSPECT_IMAGE_BYTES / 3) * 4 + 128;
+const IMAGE_READ_CONCURRENCY = 8;
 const INSPECT_IMAGE_TIMEOUT_MS = 30_000;
 const DEFAULT_POLL_MS = 250;
 const MAX_POLL_MS = 1000;
@@ -363,22 +364,30 @@ export async function inspectCodingWorkspaceImage(options: {
 	const total = current.log.totalBytes;
 	while (cursor < total) {
 		context.signal.throwIfAborted();
-		const page = await readReceipt(
-			current.commandId,
-			cursor,
-			Math.max(4, Math.min(CLOUD_CODING_COMMAND_PAGE_BYTES, total - cursor)),
-		);
-		if (page.log.limitReached || page.log.gapBytes !== undefined || page.log.totalBytes !== total)
-			return refuse("CODING_IMAGE_UNAVAILABLE: the image output changed while reading.");
-		if (page.log.offset !== cursor || page.log.nextOffset <= cursor)
-			return refuse("CODING_IMAGE_UNAVAILABLE: the image output could not be read completely.");
-		collectedBytes += Buffer.byteLength(page.output, "utf8");
-		if (collectedBytes > MAX_CODING_INSPECT_BASE64_BYTES)
-			return refuse(
-				`CODING_IMAGE_TOO_LARGE: the image output exceeded the ${MAX_CODING_INSPECT_IMAGE_BYTES / 1024 / 1024} MiB inspection bound.`,
-			);
-		chunks.push(page.output);
-		cursor = page.log.nextOffset;
+		const requests: Array<{ readonly offset: number; readonly limit: number }> = [];
+		let planCursor = cursor;
+		while (planCursor < total && requests.length < IMAGE_READ_CONCURRENCY) {
+			const limit = Math.max(4, Math.min(CLOUD_CODING_COMMAND_PAGE_BYTES, total - planCursor));
+			requests.push({ offset: planCursor, limit });
+			planCursor += limit;
+		}
+		const pages = await Promise.all(requests.map((item) => readReceipt(current.commandId, item.offset, item.limit)));
+		for (let index = 0; index < pages.length; index++) {
+			const expected = requests[index]!;
+			const page = pages[index]!;
+			if (page.log.limitReached || page.log.gapBytes !== undefined || page.log.totalBytes !== total)
+				return refuse("CODING_IMAGE_UNAVAILABLE: the image output changed while reading.");
+			if (page.log.offset !== expected.offset || page.log.nextOffset <= expected.offset)
+				return refuse("CODING_IMAGE_UNAVAILABLE: the image output could not be read completely.");
+			collectedBytes += Buffer.byteLength(page.output, "utf8");
+			if (collectedBytes > MAX_CODING_INSPECT_BASE64_BYTES)
+				return refuse(
+					`CODING_IMAGE_TOO_LARGE: the image output exceeded the ${MAX_CODING_INSPECT_IMAGE_BYTES / 1024 / 1024} MiB inspection bound.`,
+				);
+			chunks.push(page.output);
+			cursor = page.log.nextOffset;
+			if (page.log.nextOffset < expected.offset + expected.limit) break;
+		}
 	}
 
 	const rawBytes = decodeInspectImageOutput(chunks.join(""));

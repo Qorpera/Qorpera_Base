@@ -1,11 +1,11 @@
 {
   "schema": "qorpera.native-codex-source/v1",
   "repository": "https://github.com/openai/codex.git",
-  "tag": "rust-v0.170.0",
-  "tagObject": "72f97c309fb0f78b6f35cce455adf416e6a51571",
-  "commit": "29eb79e9866b3262a777fdf8195c1b9e63684c91",
-  "version": "0.170.0",
-  "rustToolchain": "1.95.0",
+  "tag": "rust-v0.177.3",
+  "tagObject": "2fa942ab837a7506bdaba759072956717f496a9d",
+  "commit": "58a34cdec07973026e933ce8ee6d436df11d22b9",
+  "version": "0.177.3",
+  "rustToolchain": "1.99.1",
   "protocol": "qorpera.native-result-fence/v1",
   "capabilities": [
     "qorpera.native-result-fence/v1",
@@ -15,10 +15,10 @@
     "qorpera.native-context-composition/v1",
     "qorpera.native-prompt-cache-key/v1"
   ],
-  "patchSha256": "7218a9e25e4857ead3c40ff4e1d780e0f4b232a48373ba6c998d569e3fad8221",
+  "patchSha256": "be380a47cb6f7c0396cf8dbe531f36bb169ae0e03ac18aff0089a98d05dcaaa9",
   "cargoLock": {
-    "upstreamSha256": "e913b4fe3ff12121362c1f85ef360b32cba72305149c0cbe55e0a416337c1415",
-    "normalizedSha256": "11ed3c419dcb08d7d3921f20eb4980c7a0620234c1f7ed79a2d3ca3b98f39a3e",
-    "pathPackages": 174
+    "upstreamSha256": "0cc3dc3dd8dd7a0941d6b8412ce6f915186345ee171011d92cc0a035a43ae6ab",
+    "normalizedSha256": "65c0f74aa70fa209494a5e36fe77c858ed334d95af9ef06d6eec93e7aeb39733",
+    "pathPackages": 180
   }
 }

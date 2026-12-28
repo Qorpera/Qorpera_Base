@@ -6,7 +6,9 @@ import { ExecutionNotices } from "../src/app/views/execution-notices.ts";
 import type { MemberNotification, WebMemberNotifications } from "../src/cloud/member-notifications.ts";
 import { PlanSwitchBusyError, type WebMemberConnection } from "../src/cloud/native-subscription.ts";
 import type { WebRoutine } from "../src/cloud/routines.ts";
+import { setLanguagePreference, untranslated } from "../src/ui/preferences.ts";
 import { deferred, fixture, id, profileA, profileB, settle, timestamp, userB } from "./fixtures.ts";
+import "./register-lazy.ts";
 
 const cleanup: (() => void)[] = [];
 beforeEach(() => {
@@ -21,19 +23,21 @@ afterEach(() => {
 	vi.unstubAllGlobals();
 	vi.useRealTimers();
 });
-const FULL = "All 2 company computers are in use. Close one to open another.";
+const FULL =
+	"Your monthly Gemini API spend cap of $25 was reached ($25.50 used in November 2026). Raise the cap in Settings or switch models to continue.";
 const item = (n = 70, at = timestamp): MemberNotification => ({
 	notificationId: id(n),
 	profileId: profileA.profileId,
-	kind: "company_ceiling_tripped",
+	kind: "gemini_cap_reached",
 	createdAt: at,
 	acknowledgedAt: null,
 	subject: {
-		schema: "qorpera.member-notification.machine-capacity/v1",
-		dimension: "machines",
-		ceiling: 2,
-		used: 2,
-		allocationId: id(90),
+		schema: "qorpera.member-notification.gemini-cap-reached/v1",
+		month: "2026-11",
+		monthlyCapCents: 2500,
+		spendMicrodollars: 25_500_000,
+		runId: id(90),
+		sessionId: null,
 	},
 });
 function setup(items: readonly MemberNotification[] = [item()]) {
@@ -252,7 +256,7 @@ describe("company notices", () => {
 		expect(mixed.view.el.querySelector("p")?.textContent).toBe(FULL);
 	});
 
-	it("tells the member whose own login reached its usage limit that work goes on by itself, naming no other login", async () => {
+	it("silences auto-resuming usage limits and shows only stopped login limits", async () => {
 		const usage = (accountEmail: string | null, resetsAt: string | null) => ({
 			...item(77),
 			kind: "provider_usage_limit" as const,
@@ -266,17 +270,10 @@ describe("company notices", () => {
 			},
 		});
 		const soon = new Date(Date.now() + 4 * 3_600_000 - 60_000).toISOString();
-		const named = setup([usage("a@example.com", soon)]);
+		const autoResuming = setup([usage("a@example.com", soon), usage(null, null)]);
 		await settle();
-		expect(named.view.el.querySelector("p")?.textContent).toBe(
-			"Your login a@example.com reached its usage limit. Work will go on by itself when it resets (about 4 h).",
-		);
-		const unknown = setup([usage(null, null)]);
-		await settle();
-		expect(unknown.view.el.querySelector("p")?.textContent).toBe(
-			"Your login reached its usage limit. Work will go on by itself once it has room again; it is checked at least once a day.",
-		);
-		// Its run could not wait (or was stopped): that work does not go on by itself (20260930703000).
+		expect(autoResuming.view.el.hidden).toBe(true);
+		expect(autoResuming.view.count).toBe(0);
 		const stopped = (accountEmail: string | null) => {
 			const notice = usage(accountEmail, soon);
 			return { ...notice, subject: { ...notice.subject, runStopped: true as const } };
@@ -293,7 +290,74 @@ describe("company notices", () => {
 		);
 	});
 
-	it("names the agent whose run made no progress for 15 minutes, and dismisses it like any line", async () => {
+	it("tells a member that ChatGPT refused a routine's runs, and stays quiet for one that only waits for a login", async () => {
+		const routine = (refused: boolean, n: number): MemberNotification => ({
+			...item(n),
+			kind: "routine_needs_model_account",
+			subject: {
+				schema: "routine-needs-model-account",
+				staffAgentId: id(60),
+				routineId: id(61),
+				title: "Morning brief",
+				...(refused ? { refused: true as const } : {}),
+			},
+		});
+		const waits = setup([routine(false, 77)]);
+		await settle();
+		expect(waits.view.el.hidden).toBe(true);
+		const refused = setup([routine(true, 78)]);
+		await settle();
+		expect(refused.view.el.textContent).toContain("Morning brief is paused because ChatGPT refused its last runs.");
+		expect(refused.view.el.textContent).toContain(
+			"If you have another login, you can choose it in the agent's Routines instead.",
+		);
+	});
+
+	it("says why the account that pays refused a routine's runs, by the cause the cloud names", async () => {
+		const notice = (refusal?: string): MemberNotification => ({
+			...item(79),
+			kind: "routine_needs_model_account",
+			subject: {
+				schema: "routine-needs-model-account",
+				staffAgentId: id(60),
+				routineId: id(61),
+				title: "Morning brief",
+				refused: true,
+				...(refusal ? { refusal } : {}),
+			},
+		});
+		const said = async (refusal?: string) => {
+			const f = setup([notice(refusal)]);
+			await settle();
+			const text = f.view.el.querySelector("p")?.textContent ?? "";
+			f.view.dispose();
+			return text;
+		};
+		expect(await said("chatgpt")).toBe(await said());
+		const causes = {
+			model_not_allowed:
+				"Morning brief is paused because your Claude organisation does not allow its model. Ask the organisation's admin to allow it, then turn the routine on again.",
+			key_no_access:
+				"Morning brief is paused because your Claude API key can't use its model. Check at Anthropic what the key may use, then turn the routine on again.",
+			organisation_settings:
+				"Morning brief is paused because your Claude organisation's settings do not allow Claude to work here. Ask the organisation's admin, then turn the routine on again.",
+			something_new:
+				"Morning brief is paused because the account that pays refused its last runs. Check it in Settings → AI subscriptions, then turn the routine on again.",
+		};
+		for (const [refusal, words] of Object.entries(causes))
+			expect(await said(refusal)).toBe(
+				`${words} If you have another login, you can choose it in the agent's Routines instead.`,
+			);
+		setLanguagePreference("da");
+		expect(await said("model_not_allowed")).toBe(
+			"Morning brief er sat på pause, fordi din Claude-organisation ikke tillader modellen. Bed organisationens administrator om at tillade den, og slå så rutinen til igen. Har du et andet login, kan du i stedet vælge det under agentens rutiner.",
+		);
+		for (const refusal of Object.keys(causes)) expect(await said(refusal)).not.toContain("ChatGPT");
+		expect(untranslated()).toEqual([]);
+		setLanguagePreference("en");
+	});
+
+	it("silences operational run_no_progress and machine-capacity notices", async () => {
 		const stalled: MemberNotification = {
 			...item(78),
 			kind: "run_no_progress",
@@ -304,29 +368,42 @@ describe("company notices", () => {
 				sessionId: null,
 				since: timestamp,
 				minutes: 15,
-				worker: false,
+				worker: true,
 			},
 		};
+		const capacity: MemberNotification = {
+			...item(79),
+			kind: "company_ceiling_tripped",
+			subject: {
+				schema: "qorpera.member-notification.machine-capacity/v1",
+				dimension: "machines",
+				ceiling: 2,
+				used: 2,
+				allocationId: id(90),
+			},
+		};
+		const onCountChange = vi.fn();
 		const client = {
-			listNotifications: vi.fn(async () => [stalled]),
+			listNotifications: vi.fn(async () => [stalled, capacity]),
 			acknowledgeNotification: vi.fn(async () => ({ ...stalled, acknowledgedAt: timestamp })),
 		};
 		const lifetime = new AbortController();
-		const named = new ExecutionNotices(client, lifetime.signal, undefined, undefined, (staffAgentId) =>
-			staffAgentId === id(83) ? "Nova" : undefined,
+		const view = new ExecutionNotices(
+			client,
+			lifetime.signal,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			onCountChange,
 		);
-		document.body.append(named.el);
-		cleanup.push(() => named.dispose());
+		document.body.append(view.el);
+		cleanup.push(() => view.dispose());
 		await settle();
-		expect(named.el.querySelector("p")?.textContent).toBe("Nova has made no progress for 15 minutes.");
-		action("dismiss-notification").click();
-		await settle();
-		expect(client.acknowledgeNotification).toHaveBeenCalledWith(id(78), expect.any(AbortSignal));
-		expect(named.el.hidden).toBe(true);
-		// Without the agent's name (another window's staff list), the line still says what happened.
-		const unnamed = setup([stalled]);
-		await settle();
-		expect(unnamed.view.el.querySelector("p")?.textContent).toBe("An agent has made no progress for 15 minutes.");
+		expect(view.el.hidden).toBe(true);
+		expect(view.count).toBe(0);
+		expect(onCountChange).not.toHaveBeenCalled();
+		expect(client.acknowledgeNotification).not.toHaveBeenCalled();
 	});
 
 	it("says who moved a routine off the member's login, and dismisses it like any line (20260930095000)", async () => {
@@ -362,7 +439,6 @@ describe("company notices", () => {
 				undefined,
 				undefined,
 				named ? (staffAgentId) => names[staffAgentId] : undefined,
-				undefined,
 				named ? (userId) => names[userId] : undefined,
 			);
 			document.body.append(view.el);
@@ -461,7 +537,6 @@ describe("company notices", () => {
 				undefined,
 				undefined,
 				undefined,
-				undefined,
 				named ? (userId) => names[userId] : undefined,
 			);
 			document.body.append(view.el);
@@ -491,137 +566,51 @@ describe("company notices", () => {
 		expect(shown.view.el.hidden).toBe(true);
 	});
 
-	it("offers Stop for a worker's run to a member who may stop it, and the stopped run's notice is done (gap 4b)", async () => {
-		const stalled = (n: number, worker: boolean): MemberNotification => ({
-			...item(70 + n),
-			kind: "run_no_progress",
-			subject: {
-				schema: "qorpera.member-notification.run-no-progress/v1",
-				runId: id(80 + n),
-				staffAgentId: id(83),
-				sessionId: worker ? null : id(84),
-				since: timestamp,
-				minutes: 15,
-				worker,
-			},
-		});
-		const mount = (items: MemberNotification[], canCancel: boolean) => {
-			const client = {
-				listNotifications: vi.fn(async () => items),
-				acknowledgeNotification: vi.fn(async (notificationId: string) => ({
-					...items.find((entry) => entry.notificationId === notificationId)!,
-					acknowledgedAt: timestamp,
-				})),
-			};
-			const workerRuns = {
-				workerRunControl: vi.fn(async (runId: string) => ({ runId, status: "leased" as const, canCancel })),
-				stopWorkerRun: vi.fn(async (runId: string) => ({ runId, status: "cancelled" as const, canCancel: false })),
-			};
-			const lifetime = new AbortController();
-			const view = new ExecutionNotices(client, lifetime.signal, undefined, undefined, undefined, workerRuns);
-			document.body.append(view.el);
-			cleanup.push(() => view.dispose());
-			return { client, workerRuns, view };
-		};
-		// A member who may stop it: Stop beside Dismiss; pressed, the run stops and the notice is done.
-		const f = mount([stalled(1, true)], true);
-		await settle();
-		expect(f.workerRuns.workerRunControl).toHaveBeenCalledWith(id(81));
-		expect(action("stop-worker-run").textContent).toBe("Stop");
-		action("stop-worker-run").click();
-		await settle();
-		expect(f.workerRuns.stopWorkerRun).toHaveBeenCalledWith(id(81));
-		expect(f.client.acknowledgeNotification).toHaveBeenCalledWith(id(71), expect.any(AbortSignal));
-		expect(f.view.el.hidden).toBe(true);
-		f.view.dispose();
-		document.body.replaceChildren();
-		// A failed Stop says so and keeps the button; nothing is acknowledged.
-		const failing = mount([stalled(2, true)], true);
-		failing.workerRuns.stopWorkerRun.mockRejectedValueOnce(new Error("offline"));
-		await settle();
-		action("stop-worker-run").click();
-		await settle();
-		expect(failing.view.el.textContent).toContain("The work could not be stopped. Try again.");
-		expect(action("stop-worker-run")).not.toBeNull();
-		expect(failing.client.acknowledgeNotification).not.toHaveBeenCalled();
-		failing.view.dispose();
-		document.body.replaceChildren();
-		// A member who may not stop it, and a run in a conversation (Stop is in its thread), get no Stop here.
-		const viewer = mount([stalled(3, true)], false);
-		await settle();
-		expect(viewer.view.el.querySelector('[data-action="stop-worker-run"]')).toBeNull();
-		viewer.view.dispose();
-		document.body.replaceChildren();
-		const thread = mount([stalled(4, false)], true);
-		await settle();
-		expect(thread.workerRuns.workerRunControl).not.toHaveBeenCalled();
-		expect(thread.view.el.querySelector('[data-action="stop-worker-run"]')).toBeNull();
-	});
-
-	it("while a Stop runs, Dismiss waits, and the finished Stop dismisses the notice it stopped (gap 4b)", async () => {
-		const stalled: MemberNotification = {
-			...item(76),
-			kind: "run_no_progress",
-			subject: {
-				schema: "qorpera.member-notification.run-no-progress/v1",
-				runId: id(86),
-				staffAgentId: id(83),
-				sessionId: null,
-				since: timestamp,
-				minutes: 15,
-				worker: true,
-			},
-		};
+	it("reports account health count changes as notices arrive and are dismissed", async () => {
+		const counts: number[] = [];
 		const client = {
-			listNotifications: vi.fn(async () => [stalled, item(70)]),
+			listNotifications: vi.fn(async () => [item(70), item(71)]),
 			acknowledgeNotification: vi.fn(async (notificationId: string) => ({
-				...(notificationId === stalled.notificationId ? stalled : item(70)),
+				...item(notificationId === id(70) ? 70 : 71),
 				acknowledgedAt: timestamp,
 			})),
 		};
-		const pending = deferred<{ runId: string; status: "cancelled"; canCancel: boolean }>();
-		const workerRuns = {
-			workerRunControl: vi.fn(async (runId: string) => ({ runId, status: "leased" as const, canCancel: true })),
-			stopWorkerRun: vi.fn(() => pending.promise),
-		};
 		const lifetime = new AbortController();
-		const view = new ExecutionNotices(client, lifetime.signal, undefined, undefined, undefined, workerRuns);
+		const view = new ExecutionNotices(client, lifetime.signal, undefined, undefined, undefined, undefined, (count) =>
+			counts.push(count),
+		);
 		document.body.append(view.el);
 		cleanup.push(() => view.dispose());
 		await settle();
-		action("stop-worker-run").click();
-		await settle();
-		// Dismiss and Escape wait while the Stop runs.
-		expect(action("dismiss-notification").getAttribute("aria-disabled")).toBe("true");
+		expect(view.count).toBe(2);
+		expect(counts).toEqual([2]);
 		action("dismiss-notification").click();
-		const escapeKey = new KeyboardEvent("keydown", { key: "Escape", bubbles: true });
-		view.el.querySelector(".company-notice")!.dispatchEvent(escapeKey);
 		await settle();
-		expect(client.acknowledgeNotification).not.toHaveBeenCalled();
-		pending.resolve({ runId: id(86), status: "cancelled", canCancel: false });
+		expect(view.count).toBe(1);
+		expect(counts).toEqual([2, 1]);
+		action("dismiss-notification").click();
 		await settle();
-		// Only the stopped notice is dismissed; the next one shows.
-		expect(client.acknowledgeNotification).toHaveBeenCalledTimes(1);
-		expect(client.acknowledgeNotification).toHaveBeenCalledWith(id(76), expect.any(AbortSignal));
-		expect(view.el.querySelector("p")?.textContent).toBe(FULL);
+		expect(view.count).toBe(0);
+		expect(counts).toEqual([2, 1, 0]);
 	});
 });
 
-it("reads notices for the company workspace and shows none outside a conversation, also across an account change", async () => {
+it("keeps billing notices out of chat, badges the Account menu, and shows them inside Settings", async () => {
 	const f = fixture();
 	const wire = {
 		schema: "qorpera.member-notification/v1",
 		notification_id: id(70),
 		profile_id: profileA.profileId,
-		kind: "company_ceiling_tripped",
+		kind: "gemini_cap_reached",
 		created_at: timestamp,
 		acknowledged_at: null,
 		subject: {
-			schema: "qorpera.member-notification.machine-capacity/v1",
-			dimension: "machines",
-			ceiling: 2,
-			used: 2,
-			allocationId: id(90),
+			schema: "qorpera.member-notification.gemini-cap-reached/v1",
+			month: "2026-11",
+			monthlyCapCents: 2500,
+			spendMicrodollars: 25_500_000,
+			runId: id(90),
+			sessionId: null,
 		},
 	};
 	const reads = () =>
@@ -637,12 +626,185 @@ it("reads notices for the company workspace and shows none outside a conversatio
 	cleanup.push(mountApplication(root, f.cloud, f.api));
 	await vi.advanceTimersByTimeAsync(100);
 	expect(reads()).toBe(1);
-	// The line belongs to an open conversation (above its composer); nothing floats over the app.
-	expect(root.textContent).not.toContain("company computers are in use");
+	expect(root.textContent).not.toContain("monthly Gemini API spend cap");
+	expect(root.querySelector(".account-health-dot")).not.toBeNull();
+	root.querySelector<HTMLButtonElement>(".account-trigger")!.click();
+	expect(root.querySelector('[data-account-action="settings"] .account-count')?.textContent).toBe("1");
+	root.querySelector<HTMLButtonElement>('[data-account-action="settings"]')!.click();
+	expect(root.querySelector(".settings-content .company-notice p")?.textContent).toBe(FULL);
 	transport.mockImplementation(async () => Response.json([]));
 	f.auth(userB);
 	await vi.advanceTimersByTimeAsync(100);
-	expect(root.textContent).not.toContain("company computers are in use");
+	expect(root.querySelector(".account-health-dot")).toBeNull();
+});
+
+describe("work that waits for the member's Claude login", () => {
+	const claudeNotice = (claude: "sign_in" | "ended" | "off", automation = false): MemberNotification => ({
+		...item(),
+		kind: "routine_needs_model_account",
+		subject: { schema: "claude-routine-waits", claude, title: "Morning brief", automation },
+	});
+	afterEach(() => setLanguagePreference("system"));
+	function show(notice: MemberNotification, canWrite = true) {
+		const client = {
+			listNotifications: vi.fn(async () => [notice]),
+			acknowledgeNotification: vi.fn(async () => ({ ...notice, acknowledgedAt: timestamp })),
+		};
+		const open = vi.fn();
+		const none = undefined;
+		const signal = new AbortController().signal;
+		const view = new ExecutionNotices(client, signal, none, none, none, none, none, open, () => canWrite);
+		document.body.append(view.el);
+		cleanup.push(() => view.dispose());
+		return { client, open, view };
+	}
+	it("says in one sentence what waits and what to do, with a way to Settings", async () => {
+		for (const [notice, said] of [
+			[claudeNotice("sign_in"), "Morning brief waits for you to sign in to Claude again."],
+			[
+				claudeNotice("ended"),
+				"Morning brief is paused because your Claude login no longer pays for it here. Once you are signed in to Claude in Settings, turn it on again.",
+			],
+			[
+				claudeNotice("ended", true),
+				"Morning brief is paused because your Claude login no longer pays for it here. It goes on by itself once you are signed in to Claude in Settings.",
+			],
+		] as const) {
+			const f = show(notice);
+			await settle();
+			expect(f.view.el.querySelector("p")?.textContent).toBe(said);
+			expect(f.view.count).toBe(1);
+			action("open-subscriptions").click();
+			expect(f.open).toHaveBeenCalledTimes(1);
+			expect(f.client.acknowledgeNotification).not.toHaveBeenCalled();
+			f.view.dispose();
+		}
+	});
+	it("says that an automation goes on by itself once Claude is switched on again", async () => {
+		const f = show(claudeNotice("off", true));
+		await settle();
+		expect(f.view.el.querySelector("p")?.textContent).toBe(
+			"Morning brief is paused because Claude can't run work here right now. It goes on by itself when Claude works here again.",
+		);
+	});
+	it("speaks of the API key where a key paid, in English and Danish", async () => {
+		const held = (reason: "cap" | "credit" | "refused"): MemberNotification => ({
+			...item(),
+			kind: "claude_key_held",
+			subject: { schema: "claude-key-held", reason, keyHint: "…cdef", until: null },
+		});
+		const routine = (
+			claude: "sign_in" | "ended",
+			more: { over?: true } = {},
+			automation = false,
+		): MemberNotification => ({
+			...claudeNotice(claude),
+			subject: { schema: "claude-routine-waits", claude, title: "Morning brief", automation, key: true, ...more },
+		});
+		const notices: readonly (readonly [MemberNotification, string, boolean])[] = [
+			[held("cap"), "You reached your monthly limit for Claude. Work goes on when you raise the limit.", true],
+			[
+				held("credit"),
+				"Your Anthropic account is out of credit. Add credit there, then press Try again in Settings → AI subscriptions.",
+				true,
+			],
+			[held("refused"), "Your Claude API key no longer works. Add a new one in Settings → AI subscriptions.", true],
+			[
+				routine("sign_in"),
+				"Morning brief waits because your Claude API key no longer works. Add a new one in Settings.",
+				true,
+			],
+			[
+				routine("ended"),
+				"Morning brief is paused because your Claude API key no longer pays for it here. Add a key in Settings and press Use this, then turn it on again.",
+				true,
+			],
+			[
+				routine("ended", {}, true),
+				"Morning brief is paused because your Claude API key no longer pays for it here. It goes on by itself once a key is in use in Settings.",
+				true,
+			],
+			[
+				routine("ended", { over: true }),
+				"The last run of Morning brief did not finish, because your Claude API key no longer pays for it here.",
+				false,
+			],
+		];
+		for (const [notice, said, settings] of notices) {
+			const f = show(notice);
+			await settle();
+			expect(f.view.el.querySelector("p")?.textContent).toBe(said);
+			expect(action("open-subscriptions") !== null).toBe(settings);
+			f.view.dispose();
+		}
+		setLanguagePreference("da");
+		for (const [notice] of notices) {
+			const f = show(notice);
+			await settle();
+			expect(f.view.el.querySelector("p")?.textContent).not.toMatch(/sign|login/i);
+			f.view.dispose();
+		}
+		expect(untranslated()).toEqual([]);
+	});
+	it("asks nothing of a member who may only view the company", async () => {
+		for (const [state, said] of [
+			["ended", "Morning brief is paused because your Claude login no longer pays for it here."],
+			["off", "Morning brief was paused because Claude could not run work here."],
+		] as const) {
+			const f = show(claudeNotice(state), false);
+			await settle();
+			expect(f.view.el.querySelector("p")?.textContent).toBe(said);
+			expect(action("open-subscriptions")).toBeNull();
+			f.view.dispose();
+		}
+	});
+	it("says that the last run of a routine that is over did not finish, and asks for nothing", async () => {
+		const over = (claude: "ended" | "off"): MemberNotification => ({
+			...claudeNotice(claude),
+			subject: { schema: "claude-routine-waits", claude, title: "Morning brief", automation: false, over: true },
+		});
+		for (const [language, state, said] of [
+			[
+				"en",
+				"ended",
+				"The last run of Morning brief did not finish, because your Claude login no longer pays for it here.",
+			],
+			["en", "off", "The last run of Morning brief did not finish, because Claude could not run work here."],
+			[
+				"da",
+				"ended",
+				"Den sidste kørsel af Morning brief blev ikke færdig, fordi dit Claude-login ikke længere kan betale for den.",
+			],
+			["da", "off", "Den sidste kørsel af Morning brief blev ikke færdig, fordi Claude ikke kunne arbejde her."],
+		] as const) {
+			setLanguagePreference(language);
+			const f = show(over(state));
+			await settle();
+			expect(f.view.el.querySelector("p")?.textContent).toBe(said);
+			expect(action("open-subscriptions")).toBeNull();
+			f.view.dispose();
+		}
+	});
+	it("offers no sign-in while Claude is switched off, and has Danish for each sentence", async () => {
+		const off = show(claudeNotice("off"));
+		await settle();
+		expect(off.view.el.querySelector("p")?.textContent).toBe(
+			"Morning brief was paused because Claude could not run work here. Turn it on again once Claude works here.",
+		);
+		expect(action("open-subscriptions")).toBeNull();
+		off.view.dispose();
+		setLanguagePreference("da");
+		for (const state of ["sign_in", "ended", "off"] as const)
+			for (const automation of [false, true]) {
+				const f = show(claudeNotice(state, automation));
+				await settle();
+				expect(f.view.el.querySelector("p")?.textContent).toMatch(
+					/^Morning brief (venter på|er sat på pause|blev sat på pause)/,
+				);
+				f.view.dispose();
+			}
+		expect(untranslated()).toEqual([]);
+	});
 });
 
 describe("a ChatGPT plan's first-routine card (shown only to a member with a plan login, while plans are on)", () => {
@@ -758,6 +920,13 @@ describe("a ChatGPT plan's first-routine card (shown only to a member with a pla
 		const f = setup([waitingNotice()]);
 		await settle();
 		expect(f.view.el.hidden).toBe(true);
+	});
+	it("never comes for a routine on a Claude login", async () => {
+		const claude = { own: true, state: "ended", resetsAt: null, ownerName: "Me", email: null };
+		const f = planSetup({ routines: [routine({ claude })] });
+		await settle();
+		expect(f.view.el.hidden).toBe(true);
+		expect(f.offer.native.recordRoutineOffer).not.toHaveBeenCalled();
 	});
 	it("does not come back once shown, once the plan is on, or for a routine it cannot start", async () => {
 		for (const options of [

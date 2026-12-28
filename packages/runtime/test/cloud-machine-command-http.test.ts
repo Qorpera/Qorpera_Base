@@ -2665,6 +2665,128 @@ describe("a member's action on a desktop they hold (20260930713000)", () => {
 		await expect(plain.memberAct(f.act, f.signal)).rejects.toThrow("MACHINE_COMMAND_ROUTE_UNAVAILABLE");
 	});
 
+	it("supports combined withStreamTicket on memberPointer and always authorizes memberAct through SQL while revoking cached pointer passes on non-transient refusals", async () => {
+		const f = fixture();
+		const passId = randomUUID();
+		let pointerAnswer: Record<string, unknown> = {
+			schema: "qorpera.member-machine-desktop-pointer-authority/v1",
+			state: "authorized",
+			passId,
+			machineId: f.machineId,
+			placementId: f.placementId,
+			bootId: f.bootId,
+			executorOwner: "mx-a",
+			providerId: "machine-node",
+			userId: f.userId,
+			generation: 4,
+			private: false,
+			milliseconds: 10_000,
+			served: true,
+		};
+		const memberPointerBegin = vi.fn(async () => passId);
+		const memberStreamLocal = vi.fn(async () => "closed");
+		let sqlActAnswer: () => Record<string, unknown> = () => ({
+			...f.answer("mx-a", { type: "click", x: 10, y: 20 }),
+			seat: 4,
+			shared: true,
+		});
+		const controlCall = vi.fn(async (method: string, args: Record<string, unknown>) => {
+			if (method === "qorpera_member_machine_desktop_pointer_authority") return pointerAnswer;
+			if (method === "qorpera_member_machine_desktop_act_authority") return sqlActAnswer();
+			return f.call(method, args);
+		});
+		const router = new MachineCommandRouter({
+			owner: "mx-a",
+			providerId: "machine-node",
+			peers: [],
+			control: closed({ call: controlCall }),
+			credential: async () => "",
+			memberActBegin: f.memberActBegin,
+			memberShareBegin: f.memberShareBegin,
+			memberPointerBegin,
+			memberActLocal: localMemberMachineAct(f.host),
+			memberStreamLocal,
+		});
+		const origin = "https://app.qorpera.com";
+		const begun = await router.memberPointer(
+			{
+				companyId: f.companyId,
+				machineId: f.machineId,
+				token: "eyJh.eyJz.c2ln",
+				begin: { generation: 4 },
+				withStreamTicket: true,
+				origin,
+			},
+			f.signal,
+		);
+		expect(begun).toMatchObject({ pass: passId, ticket: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/), seconds: 30 });
+		const admitted = router.admitMemberStream((begun as { ticket: string }).ticket, origin);
+		expect(admitted).not.toBeNull();
+		expect(await admitted!({ send: async () => {} }, f.signal)).toBe("closed");
+
+		controlCall.mockClear();
+		f.memberShareBegin.mockClear();
+		f.host.memberAct.mockClear();
+		const sharedAct = {
+			companyId: f.companyId,
+			machineId: f.machineId,
+			token: "eyJh.eyJz.c2ln",
+			action: { type: "click" as const, x: 10, y: 20 },
+			shared: true as const,
+			generation: 4,
+		};
+		// WHY: memberAct must always authorize through SQL even when a live pointer pass exists so folder taint, lease expiry, audit rows, and revocations cannot be bypassed.
+		expect(await router.memberAct(sharedAct, f.signal)).toEqual({ exitCode: 0 });
+		expect(f.memberShareBegin).toHaveBeenCalledTimes(1);
+		expect(controlCall).toHaveBeenCalledWith(
+			"qorpera_member_machine_desktop_act_authority",
+			expect.anything(),
+			expect.anything(),
+		);
+		expect(f.host.memberAct).toHaveBeenCalledWith(
+			expect.objectContaining({
+				placementId: f.placementId,
+				bootId: f.bootId,
+				seat: 4,
+				userId: f.userId,
+				shared: true,
+			}),
+			f.signal,
+		);
+		expect(f.host.memberAct).toHaveBeenCalledWith(
+			expect.not.objectContaining({ passVerified: expect.anything() }),
+			f.signal,
+		);
+
+		f.host.memberAct.mockResolvedValueOnce({ refused: "DESKTOP_MEMBER_IN_CONTROL" });
+		await expect(router.memberAct(sharedAct, f.signal)).rejects.toMatchObject({ code: "DESKTOP_MEMBER_IN_CONTROL" });
+		expect(f.memberShareBegin).toHaveBeenCalledTimes(2);
+		await expect(
+			router.memberPointer(
+				{ companyId: f.companyId, machineId: f.machineId, token: "eyJh.eyJz.c2ln", pass: passId, x: 1, y: 2 },
+				f.signal,
+			),
+		).rejects.toMatchObject({ code: "POINTER_PASS_ENDED" });
+
+		sqlActAnswer = () => f.answer("mx-a");
+		const privPass = randomUUID();
+		memberPointerBegin.mockResolvedValueOnce(privPass);
+		pointerAnswer = { ...pointerAnswer, passId: privPass, private: true, generation: 9 };
+		await router.memberPointer(
+			{ companyId: f.companyId, machineId: f.machineId, token: "eyJh.eyJz.c2ln", begin: { epoch: 4, seat: 9 } },
+			f.signal,
+		);
+		f.memberActBegin.mockClear();
+		controlCall.mockClear();
+		expect(await router.memberAct(f.act, f.signal)).toEqual({ exitCode: 0 });
+		expect(f.memberActBegin).toHaveBeenCalledTimes(1);
+		expect(controlCall).toHaveBeenCalledWith(
+			"qorpera_member_machine_desktop_act_authority",
+			expect.anything(),
+			expect.anything(),
+		);
+	});
+
 	it("runs only the action SQL let in: its record must be this one's, a text by its length", async () => {
 		const f = fixture();
 		const request = { actionId: f.actionId, action: typed, owner: "mx-a", providerId: "machine-node" };

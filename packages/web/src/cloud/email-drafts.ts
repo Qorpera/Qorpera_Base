@@ -1,6 +1,9 @@
+import { isRecord } from "@qorpera/contracts";
 import { withAbortScopes } from "./abort-scope.ts";
-import { type Cloud, CloudRpcError } from "./client.ts";
+import { holdsClaudeKey } from "./claude-key-text.ts";
+import { ClaudeKeyInTextError, type Cloud, CloudRpcError } from "./client.ts";
 import { UUID_PATTERN } from "./parse.ts";
+import { CLAUDE_PAYER, type PayerChoice, payerArgs } from "./payer.ts";
 
 export type EmailDraftAction = "save" | "send" | "discard";
 export interface EmailDraftContent {
@@ -19,9 +22,7 @@ export interface EmailDraftState {
 	notificationPending?: boolean;
 	actionId?: string;
 }
-/** Local editor state survives thread polling and navigation, including incomplete addresses. */
 export interface EmailDraftEditor {
-	/** Keep the member's receipt expanded through conversation refreshes. */
 	receiptExpanded?: boolean;
 	fields?: { to: string; cc: string; subject: string; body: string };
 	state?: EmailDraftState;
@@ -30,9 +31,7 @@ export interface EmailDraftEditor {
 	busy?: "load" | EmailDraftAction;
 	error?: string;
 	loaded?: boolean;
-	/** A lost response must be recovered before another action or edit is offered. */
 	unconfirmedAction?: EmailDraftAction;
-	/** The last acknowledged receipt, used to recognize a click that was never admitted. */
 	recoveryBase?: { actionId?: string; content: EmailDraftContent };
 }
 
@@ -47,15 +46,15 @@ interface PendingAction {
 	capability: string;
 	action: EmailDraftAction;
 	content: EmailDraftContent;
-	sponsor?: { sponsorBindingId: string; sponsorVersion: number };
+	sponsor?: PayerChoice;
 }
 
-function record(value: unknown): Record<string, unknown> {
-	return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
+function draftRecord(value: unknown): Record<string, unknown> {
+	return isRecord(value) ? value : {};
 }
 
 function content(value: unknown): EmailDraftContent {
-	const input = record(value);
+	const input = draftRecord(value);
 	const addresses = (value: unknown): value is string[] =>
 		Array.isArray(value) &&
 		value.length <= 20 &&
@@ -71,7 +70,7 @@ function content(value: unknown): EmailDraftContent {
 }
 
 export function parseEmailDraftState(value: unknown): DraftReceipt {
-	const input = record(value);
+	const input = draftRecord(value);
 	if (
 		input.schema !== "qorpera.email-draft-state/v1" ||
 		typeof input.from !== "string" ||
@@ -111,9 +110,6 @@ export function parseEmailDraftState(value: unknown): DraftReceipt {
 	return result;
 }
 
-/** A member click, bound to one durable operation. A reload reuses its capability and
- * request id; an ambiguous delivery never becomes a fresh send. No provider token
- * reaches the browser. The short-lived capability is scoped to this one action. */
 export class EmailDraftClient {
 	readonly #cloud: Cloud;
 	readonly #scope: string;
@@ -135,15 +131,13 @@ export class EmailDraftClient {
 		try {
 			if (pending) sessionStorage.setItem(key, JSON.stringify(pending));
 			else sessionStorage.removeItem(key);
-		} catch {
-			/* In private storage modes, the current tab still retains the exact request. */
-		}
+		} catch {}
 	}
 	#restore(key: string): PendingAction | undefined {
 		const memory = this.#pending.get(key);
 		if (memory) return memory;
 		try {
-			const input = record(JSON.parse(sessionStorage.getItem(key) ?? "null"));
+			const input = draftRecord(JSON.parse(sessionStorage.getItem(key) ?? "null"));
 			if (
 				typeof input.clientActionId !== "string" ||
 				!UUID_PATTERN.test(input.clientActionId) ||
@@ -152,12 +146,13 @@ export class EmailDraftClient {
 				!["save", "send", "discard"].includes(String(input.action))
 			)
 				return undefined;
-			const sponsor = record(input.sponsor);
+			const sponsor = input.sponsor === CLAUDE_PAYER ? {} : draftRecord(input.sponsor);
 			return {
 				clientActionId: input.clientActionId,
 				capability: input.capability,
 				action: input.action as EmailDraftAction,
 				content: content(input.content),
+				...(input.sponsor === CLAUDE_PAYER ? { sponsor: CLAUDE_PAYER } : {}),
 				...(typeof sponsor.sponsorBindingId === "string" &&
 				UUID_PATTERN.test(sponsor.sponsorBindingId) &&
 				Number.isSafeInteger(sponsor.sponsorVersion)
@@ -177,13 +172,21 @@ export class EmailDraftClient {
 		this.#signal.throwIfAborted();
 		const key = this.#key(sessionId, interactionId);
 		const state = parseEmailDraftState(
-			await this.#cloud.rpc("qorpera_get_email_draft", { p_session_id: sessionId, p_interaction_id: interactionId }),
+			await this.#cloud.rpc(
+				"qorpera_get_email_draft",
+				{ p_session_id: sessionId, p_interaction_id: interactionId },
+				this.#signal,
+			),
 		);
 		if (["sent", "discarded"].includes(state.status)) {
 			this.#remember(key);
 			return state;
 		}
 		const pending = this.#restore(key);
+		if (pending && holdsClaudeKey(pending.content)) {
+			this.#remember(key);
+			return state;
+		}
 		if (pending && state.actionId && state.actionId !== pending.clientActionId) {
 			this.#remember(key);
 			return state;
@@ -198,6 +201,10 @@ export class EmailDraftClient {
 		sponsor?: PendingAction["sponsor"],
 	): Promise<EmailDraftState> {
 		this.#signal.throwIfAborted();
+		if (holdsClaudeKey(edited)) {
+			if (action !== "discard") throw new ClaudeKeyInTextError();
+			edited = { to: [], cc: [], subject: "", body: "" };
+		}
 		const key = this.#key(sessionId, interactionId);
 		const existing = this.#restore(key);
 		if (
@@ -236,25 +243,22 @@ export class EmailDraftClient {
 		let ticket: DraftReceipt;
 		try {
 			ticket = parseEmailDraftState(
-				await this.#cloud.rpc("qorpera_prepare_email_draft_action", {
-					p_session_id: sessionId,
-					p_interaction_id: interactionId,
-					p_client_action_id: pending.clientActionId,
-					p_action: pending.action,
-					p_content: pending.content,
-					p_capability_sha256: hash,
-					...(pending.sponsor
-						? {
-								p_sponsor_binding_id: pending.sponsor.sponsorBindingId,
-								p_sponsor_version: pending.sponsor.sponsorVersion,
-							}
-						: {}),
-				}),
+				await this.#cloud.rpc(
+					"qorpera_prepare_email_draft_action",
+					{
+						p_session_id: sessionId,
+						p_interaction_id: interactionId,
+						p_client_action_id: pending.clientActionId,
+						p_action: pending.action,
+						p_content: pending.content,
+						p_capability_sha256: hash,
+						...payerArgs(pending.sponsor),
+					},
+					this.#signal,
+				),
 			);
 		} catch (error) {
-			// A definite validation/authority refusal did not admit this click. Network
-			// and malformed responses retain the request because admission is unknown.
-			if (error instanceof CloudRpcError && (error.denied || ["22023", "P0002"].includes(error.code ?? "")))
+			if (error instanceof CloudRpcError && (error.denied || ["22023", "P0002", "QRC04"].includes(error.code ?? "")))
 				this.#remember(key);
 			throw error;
 		}

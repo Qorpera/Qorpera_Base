@@ -1,16 +1,12 @@
-//! The execution host's relay to its node's folder service (F3 `company_search`). A run's native host is a Node
-//! program, which cannot open vsock, so a socket per slot carries its connection to the node's bridge, byte for
-//! byte. The relay reads nothing it carries: the node's bridge names the calling machine (this host, by the CID the
-//! kernel reports), and the folder service checks the run's view and its pass, as for any machine.
-
+use crate::mux::{Mux, WorkerPool};
 use crate::transport::{self, Stream};
-use std::io::{self, Read, Write};
+use std::io;
 use std::os::unix::net::UnixListener;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-const COPY_BUF_BYTES: usize = 128 * 1024;
 const MAX_RELAY_CONNECTIONS: usize = 512;
+const HANDSHAKE_WORKERS: usize = 4;
 
 struct ActiveGuard(Arc<AtomicUsize>);
 
@@ -33,17 +29,19 @@ fn try_acquire(active: &Arc<AtomicUsize>, limit: usize) -> Option<ActiveGuard> {
 	}
 }
 
-/// Serves every connection to `listener`, each over its own connection to `upstream`. An accept that fails for the
-/// moment (no descriptors left, a caller gone before it was taken) is logged and the relay goes on, so the slot's other
-/// connections stay up. A listening socket that can never accept again ends the relay with the error, and systemd
-/// starts it again (`Restart=on-failure`).
 pub fn run(listener: UnixListener, upstream: &str) -> io::Result<()> {
 	run_with_limit(listener, upstream, MAX_RELAY_CONNECTIONS)
 }
 
 fn run_with_limit(listener: UnixListener, upstream: &str, max_connections: usize) -> io::Result<()> {
+	// WHY: Multiplex active relay connections on one epoll loop + 4 connect workers instead of 2 OS threads and 256 KiB per connection.
 	let active = Arc::new(AtomicUsize::new(0));
+	let mux = Arc::new(Mux::spawn("relay-mux")?);
+	let pool = WorkerPool::new("relay-conn", HANDSHAKE_WORKERS)?;
 	for local in listener.incoming() {
+		if mux.is_stopped() {
+			return Err(io::Error::new(io::ErrorKind::BrokenPipe, "relay mux stopped"));
+		}
 		let local = match local {
 			Ok(s) => s,
 			Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -60,80 +58,26 @@ fn run_with_limit(listener: UnixListener, upstream: &str, max_connections: usize
 			continue;
 		};
 		let upstream = upstream.to_string();
-		let spawned = std::thread::Builder::new().name("relay".into()).spawn(move || {
-			let _guard = guard;
-			match transport::connect(&upstream) {
-				Ok(remote) => pipe(Stream::Unix(local), remote),
-				// The caller sees its connection end and asks again.
-				Err(e) => eprintln!("qorpera-folder relay: {upstream}: {e}"),
+		let mux = Arc::clone(&mux);
+		pool.submit(move || match transport::connect(&upstream) {
+			Ok(remote) => {
+				if let Err(e) = mux.add(Stream::Unix(local), remote, guard) {
+					eprintln!("qorpera-folder relay: {upstream}: {e}");
+				}
+			}
+			Err(e) => {
+				let _ = local.shutdown(std::net::Shutdown::Both);
+				eprintln!("qorpera-folder relay: {upstream}: {e}");
 			}
 		});
-		if let Err(e) = spawned {
-			eprintln!("qorpera-folder relay: no thread for a connection: {e}");
-		}
 	}
 	Ok(())
 }
 
-/// The listening socket itself is unusable: asking again only fails again.
 fn listener_broken(e: &io::Error) -> bool {
 	matches!(e.raw_os_error(), Some(libc::EBADF | libc::EINVAL | libc::ENOTSOCK | libc::EOPNOTSUPP | libc::EFAULT))
 }
 
-/// Copies both ways until either side ends, then ends both.
-fn copy_buffered<R: Read, W: Write>(reader: &mut R, writer: &mut W) -> io::Result<u64> {
-	let mut buf = vec![0u8; COPY_BUF_BYTES];
-	let mut total = 0u64;
-	loop {
-		let n = match reader.read(&mut buf) {
-			Ok(0) => return Ok(total),
-			Ok(n) => n,
-			Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-			Err(e) => return Err(e),
-		};
-		writer.write_all(&buf[..n])?;
-		total += n as u64;
-	}
-}
-
-fn pipe(local: Stream, remote: Stream) {
-	let (mut from_local, mut into_remote) = match (local.try_clone(), remote.try_clone()) {
-		(Ok(a), Ok(b)) => (a, b),
-		_ => {
-			local.shutdown();
-			remote.shutdown();
-			return;
-		}
-	};
-	let (up_tx, up_rx) = std::sync::mpsc::channel::<()>();
-	let up = std::thread::Builder::new().name("relay-up".into()).spawn(move || {
-		// WHY: Propagate clean EOF with SHUT_WR so half-closed requests keep receiving their in-flight response.
-		if copy_buffered(&mut from_local, &mut into_remote).is_ok() {
-			into_remote.shutdown_write();
-		} else {
-			from_local.shutdown();
-			into_remote.shutdown();
-		}
-		let _ = up_tx.send(());
-	});
-	let (mut from_remote, mut into_local) = (remote, local);
-	if copy_buffered(&mut from_remote, &mut into_local).is_ok() {
-		into_local.shutdown_write();
-		// WHY: Bound teardown when the server closes an idle pooled socket so the up thread does not pin an ActiveGuard slot.
-		if up_rx.recv_timeout(std::time::Duration::from_millis(200)).is_err() {
-			from_remote.shutdown();
-			into_local.shutdown();
-		}
-	} else {
-		from_remote.shutdown();
-		into_local.shutdown();
-	}
-	if let Ok(up) = up {
-		let _ = up.join();
-	}
-}
-
-/// The socket systemd passed (`LISTEN_FDS`, descriptor 3), when it is meant for this process.
 pub fn systemd_listener() -> Result<UnixListener, String> {
 	use std::os::fd::FromRawFd;
 	let pid = std::env::var("LISTEN_PID").ok();
@@ -141,7 +85,6 @@ pub fn systemd_listener() -> Result<UnixListener, String> {
 	if pid.as_deref() != Some(&std::process::id().to_string()) || fds.as_deref() != Some("1") {
 		return Err("--listen systemd needs the one socket of the relay's socket unit".into());
 	}
-	// Taken: nothing this program starts would see them as its own.
 	for name in ["LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES"] {
 		std::env::remove_var(name);
 	}
@@ -174,8 +117,8 @@ mod tests {
 	#[test]
 	fn ends_when_its_listening_socket_can_never_accept_and_goes_on_past_a_passing_failure() {
 		use std::os::fd::{FromRawFd, IntoRawFd};
-		// A descriptor that is no socket: every accept fails the same way, so the relay ends (systemd starts it again).
 		let file = std::fs::File::open("/dev/null").unwrap();
+		// SAFETY: file descriptor ownership transfers from `file` into `listener`.
 		let listener = unsafe { UnixListener::from_raw_fd(file.into_raw_fd()) };
 		let ended = run(listener, "unix:/nonexistent").unwrap_err();
 		assert_eq!(ended.raw_os_error(), Some(libc::ENOTSOCK));
@@ -196,7 +139,6 @@ mod tests {
 		let relay = UnixListener::bind(dir.join("relay.sock")).unwrap();
 		let upstream = format!("unix:{}", dir.join("service.sock").display());
 		std::thread::spawn(move || run(relay, &upstream));
-		// The service echoes what it is sent, upper-cased, until the caller ends.
 		std::thread::spawn(move || {
 			for conn in service.incoming() {
 				let mut conn = conn.unwrap();
@@ -223,7 +165,6 @@ mod tests {
 			caller.read_to_end(&mut rest).unwrap();
 			assert!(rest.is_empty(), "the relay ends the caller's side once the service ends");
 		}
-		// No service: the caller's connection ends.
 		std::fs::remove_file(dir.join("service.sock")).unwrap();
 		let mut caller = UnixStream::connect(dir.join("relay.sock")).unwrap();
 		let mut rest = Vec::new();

@@ -113,6 +113,23 @@ begin
 end
 $$;
 
+-- WHY: the agent's and members' calls read the day themselves, so on the real clock this test passed only from
+-- 1 November to 1 December 2026. From here good will's day is the one the test sets.
+create or replace function public.qorpera_good_will_today() returns date language sql stable security definer
+set search_path = '' as $$
+	select current_setting('qorpera_test.good_will_day')::date
+$$;
+create function pg_temp.gw_day(p_day date) returns void language sql as $$
+	select set_config('qorpera_test.good_will_day', p_day::text, true)
+$$;
+create function pg_temp.gw_tick(p_day date) returns jsonb language plpgsql as $$
+begin
+	perform pg_temp.gw_day(p_day);
+	return public.qorpera_good_will_tick();
+end
+$$;
+select pg_temp.gw_day('2026-11-28');
+
 -- 3. November's payments in, gathered on the 28th: October's is before good will began; a move from the company's other
 --    account the same day is its own money, by rule; the rest wait to be sorted. Outgoing money is never a payment in.
 select pg_temp.gw_bank('a', '2026-10-30', 5000.00, 'Before');
@@ -225,11 +242,11 @@ $$;
 do $$
 declare v_month public.qorpera_good_will_months; v_tick jsonb;
 begin
-	v_tick := public.qorpera_good_will_tick('2026-12-01');
+	v_tick := pg_temp.gw_tick('2026-12-01');
 	perform pg_temp.base_assert((v_tick ->> 'failed')::integer = 0, 'the tick: ' || v_tick::text);
 	perform pg_temp.base_assert((pg_temp.gw_month('2026-11-01')).status = 'sorting', 'November is sorting');
 	perform pg_temp.base_assert((pg_temp.gw_month('2026-12-01')).status = 'open', 'December runs');
-	v_tick := public.qorpera_good_will_tick('2026-12-05');
+	v_tick := pg_temp.gw_tick('2026-12-05');
 	v_month := pg_temp.gw_month('2026-11-01');
 	perform pg_temp.base_assert(v_month.status = 'closed' and v_month.sales_ore = 5125000 and v_month.moms_ore = 25000
 		and v_month.net_ore = 5100000 and v_month.fee_ore = 510000 and v_month.due_ore = 510000 and v_month.unsorted = 0
@@ -241,7 +258,7 @@ begin
 	perform pg_temp.base_error(format('select pg_temp.gw_mark(%L)', jsonb_build_array(jsonb_build_object('itemId',
 		pg_temp.gw_item('Owner loan'), 'reason', 'sale'))), '55000', 'Good will: 2026-11 is final; its payments can no longer change');
 	-- Ticking again changes nothing final.
-	perform public.qorpera_good_will_tick('2026-12-06');
+	perform pg_temp.gw_tick('2026-12-06');
 	perform pg_temp.base_assert((pg_temp.gw_month('2026-11-01')).due_ore = 510000, 'final stays final');
 end
 $$;
@@ -258,29 +275,30 @@ select pg_temp.gw_bank('a', '2026-11-29', 500.00, 'Late customer');
 do $$
 declare v_month public.qorpera_good_will_months;
 begin
+	perform pg_temp.gw_day('2026-12-10');
 	perform public.qorpera_good_will_gather('56600000-0000-4000-8000-000000000010', '2026-12-10');
 	perform public.qorpera_good_will_gather('56600000-0000-4000-8000-000000000020', '2026-12-10');
-	perform public.qorpera_good_will_tick('2026-12-10');
+	perform pg_temp.gw_tick('2026-12-10');
 	perform pg_temp.base_assert((pg_temp.gw_month('2026-11-01', '56600000-0000-4000-8000-000000000020')).status = 'sorting',
 		'the late bank''s November sorts');
-	perform public.qorpera_good_will_tick('2026-12-13');
+	perform pg_temp.gw_tick('2026-12-13');
 	perform pg_temp.base_assert((pg_temp.gw_month('2026-11-01', '56600000-0000-4000-8000-000000000020')).status = 'sorting',
 		'still three days in');
-	perform public.qorpera_good_will_tick('2026-12-14');
+	perform pg_temp.gw_tick('2026-12-14');
 	v_month := pg_temp.gw_month('2026-11-01', '56600000-0000-4000-8000-000000000020');
 	perform pg_temp.base_assert(v_month.status = 'closed' and v_month.net_ore = 800000 and v_month.fee_ore = 80000,
 		'four days later it is final: ' || row_to_json(v_month)::text);
 	perform pg_temp.base_assert((select month = '2026-12-01' from public.qorpera_good_will_items where id = pg_temp.gw_item('Late customer')),
 		'the late payment counts in December');
-	perform public.qorpera_good_will_tick('2027-01-01');
-	perform public.qorpera_good_will_tick('2027-01-05');
+	perform pg_temp.gw_tick('2027-01-01');
+	perform pg_temp.gw_tick('2027-01-05');
 	v_month := pg_temp.gw_month('2026-12-01');
 	perform pg_temp.base_assert(v_month.status = 'carried' and v_month.fee_ore = 4000 and v_month.carried_out_ore = 4000,
 		'December rolls over 40 kr: ' || row_to_json(v_month)::text);
 	perform pg_temp.base_assert((pg_temp.gw_month('2026-12-01', '56600000-0000-4000-8000-000000000010')).status = 'zero',
 		'nothing sold, nothing to pay');
-	perform public.qorpera_good_will_tick('2027-02-01');
-	perform public.qorpera_good_will_tick('2027-02-05');
+	perform pg_temp.gw_tick('2027-02-01');
+	perform pg_temp.gw_tick('2027-02-05');
 	v_month := pg_temp.gw_month('2027-01-01');
 	perform pg_temp.base_assert(v_month.status = 'carried' and v_month.fee_ore = 0 and v_month.carried_in_ore = 4000
 		and v_month.due_ore = 4000 and v_month.carried_out_ore = 4000, 'January rolls it on: ' || row_to_json(v_month)::text);
@@ -360,15 +378,16 @@ $$;
 -- 9. Members read the Company tab's good will: the card (the founder's own), who may add one, the months of the last year
 --    and the steps. Each member reads their companies' good will this year. Outsiders and calls with no user read nothing.
 do $$
-declare v jsonb; v_recent boolean := current_date < '2027-11-01';
+declare v jsonb;
 begin
+	perform pg_temp.gw_day('2026-12-31');
 	v := pg_temp.gw_call('92400000-0000-4000-8000-000000000001',
 		'select public.qorpera_company_good_will(''92400000-0000-4000-8000-000000000010'')');
 	perform pg_temp.base_assert(v ->> 'schema' = 'qorpera.company-good-will/v1' and v ->> 'companyName' = 'Folder runtime base'
 		and (v ->> 'canAddCard')::boolean and (v -> 'card' ->> 'mine')::boolean and v -> 'card' ->> 'last4' = '4242'
 		and jsonb_typeof(v -> 'card' -> 'payerName') = 'string' and jsonb_array_length(v -> 'steps') = 5 and v ->> 'minChargeOre' = '10000',
 		'the owner reads: ' || v::text);
-	perform pg_temp.base_assert(not v_recent or exists (select 1 from jsonb_array_elements(v -> 'months') as m(value)
+	perform pg_temp.base_assert(exists (select 1 from jsonb_array_elements(v -> 'months') as m(value)
 		where m.value ->> 'month' = '2026-11' and m.value ->> 'status' = 'charged' and m.value ->> 'dueOre' = '510000'
 		and m.value ->> 'invoiceUrl' = 'https://invoice.stripe.com/i/gw1'), 'November is charged: ' || (v -> 'months')::text);
 	v := pg_temp.gw_call('92400000-0000-4000-8000-000000000003',
@@ -381,12 +400,22 @@ begin
 	perform pg_temp.base_assert(v ->> 'schema' = 'qorpera.my-good-will/v1' and exists (select 1
 		from jsonb_array_elements(v -> 'companies') as c(value) where c.value ->> 'profileId' = '92400000-0000-4000-8000-000000000010'
 			and c.value ->> 'payer' = 'me' and c.value ->> 'last4' = '4242' and c.value ->> 'rateBp' = '1000'), 'the owner''s companies: ' || v::text);
-	perform pg_temp.base_assert((v ->> 'paidByMeOre')::bigint = case when extract(year from current_date) = 2026 then 510000 else 0 end,
+	perform pg_temp.base_assert((v ->> 'paidByMeOre')::bigint = 510000 and v ->> 'year' = '2026',
 		'paid on the owner''s card this year: ' || v::text);
 	v := pg_temp.gw_call('92400000-0000-4000-8000-000000000002', 'select public.qorpera_my_good_will()');
 	perform pg_temp.base_assert(exists (select 1 from jsonb_array_elements(v -> 'companies') as c(value)
 		where c.value ->> 'payer' = 'other' and c.value ->> 'last4' is null) and (v ->> 'paidByMeOre')::bigint = 0,
 		'a contributor never pays: ' || v::text);
+	perform pg_temp.gw_day('2027-01-01');
+	v := pg_temp.gw_call('92400000-0000-4000-8000-000000000001', 'select public.qorpera_my_good_will()');
+	perform pg_temp.base_assert((v ->> 'paidByMeOre')::bigint = 0 and v ->> 'year' = '2027',
+		'the next year starts with nothing paid: ' || v::text);
+	perform pg_temp.gw_day('2027-12-01');
+	v := pg_temp.gw_call('92400000-0000-4000-8000-000000000001',
+		'select public.qorpera_company_good_will(''92400000-0000-4000-8000-000000000010'')');
+	perform pg_temp.base_assert((select array_agg(m.value ->> 'month' order by m.value ->> 'month')
+		from jsonb_array_elements(v -> 'months') as m(value)) = array['2026-12', '2027-01', '2027-02'],
+		'thirteen months on, November 2026 is no longer listed: ' || (v -> 'months')::text);
 end
 $$;
 
@@ -397,7 +426,7 @@ begin
 	perform pg_temp.base_assert((pg_temp.gw_month('2026-11-01', '56600000-0000-4000-8000-000000000020')).status = 'closed',
 		'the late bank''s November waits for a card');
 	update public.qorpera_computer_hour_billing set live_since = clock_timestamp();
-	perform public.qorpera_good_will_tick('2026-12-20');
+	perform pg_temp.gw_tick('2026-12-20');
 	perform pg_temp.base_assert((pg_temp.gw_month('2026-11-01', '56600000-0000-4000-8000-000000000020')).status = 'waived',
 		'a dry-run month is waived once live');
 	update public.qorpera_computer_hour_billing set live_since = null;

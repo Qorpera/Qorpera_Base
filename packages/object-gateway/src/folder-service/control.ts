@@ -1,4 +1,5 @@
-import { lstatSync } from "node:fs";
+import { lstatSync, type Stats } from "node:fs";
+import { lstat } from "node:fs/promises";
 import { createServer, type Server, type Socket } from "node:net";
 import { dirname } from "node:path";
 import { isUuid } from "@qorpera/contracts";
@@ -14,40 +15,13 @@ import {
 import type { MachineBoundary, MachineReadsRelease } from "./service.ts";
 import type { CommandWindow } from "./windows.ts";
 
-/** The folder service's control socket (F3 5c and 6b, the plans' "Boundaries"): host-local, for the executor of the
- * coding and test machines alone, which asks it for their boundaries, says when it restarted one, opens and closes a
- * test machine's command windows, and sends a coding machine's secret values (5j-5). A machine is named by its id: a
- * coding machine's, or a test machine's placement's. One JSON object a line each way, one request at a time, each
- * answered in order:
- *
- *   {"op":"boundary","machine":"<machine id>","final":["<view id>", …]}
- *   → {"boundary":{"machine":…,"reads":…,"views":[…]}} (`MachineBoundary`), or {"error":{"code":…,"message":…}}
- *   {"op":"restarted","machine":"<machine id>"}
- *   → {"restarted":{"machine":…,"dropped":…}}: sent once the machine is stopped and before it starts again (the plan's
- *     rule 4), so a read it lost no longer makes its views unproven (`FolderService.restarted`). `dropped`: a read it was
- *     served may have gone unreleased, so what it kept from before (a command's output on its disk) cannot be kept
- *   {"op":"open","machine":"<placement id>","commandId":…,"runId":…,"staffAgentId":…,"requestedByUserId":…}
- *   → {"opened":{"machine":…,"commandId":…}}: sent when the command starts; what the machine changes from then until
- *     the window closes is credited to the command (`FolderService.openWindow`). Sent again, it changes nothing.
- *   {"op":"close","machine":"<placement id>","commandId":…}
- *   → {"boundary":…}: sent when the command ended; answered once what the machine changed until then was published or
- *     refused (`FolderService.closeWindow`)
- *   {"op":"secrets","machine":"<machine id>","key":"<32 bytes, base64url>","values":[{"length":…,"start":…,"whole":…}, …]}
- *   → {"secrets":{"machine":…,"values":…}}: a coding machine's secret values as keyed hashes (secret-scan.ts), never
- *     the values. They replace what it sent before; what its views save is checked against them, and none of its views
- *     saves before the first (`FolderService.secrets`). `values`: how many the service holds, each once.
- *
- * Node cannot read a connection's peer credentials (SO_PEERCRED), so the kernel checks the peer's uid: connecting to
- * a Unix socket needs write permission on its file. The socket unit (qorpera-folder-control.socket) makes the file the
- * executor's, mode 0600, in a folder only root may change, and a connection is served only while the file still says
- * so (`socketRefusal`); otherwise it is refused at once. Root may connect, as it may do anything on the host. */
 export const CONTROL_SOCKET = "/run/qorpera-folder-control/control.sock";
 
-/** A request longer than this ends the connection: a secrets request of the most values, each written compactly (66
- * bytes at most), fits. */
 const MAX_LINE = 320 * 1024;
-/** Views named final in one boundary: every session of one machine, with room. */
+const MAX_BUFFER_BYTES = MAX_LINE + 64 * 1024;
 const MAX_FINAL = 256;
+const DEFAULT_DRAIN_MS = 30_000;
+const DEFAULT_CLOSE_GRACE_MS = 2_000;
 const REFUSED = "This socket admits only the executor of the coding and test machines";
 
 export interface ControlTarget {
@@ -91,7 +65,6 @@ const IDS: Record<string, string> = {
 	staffAgentId: "staffAgentId is an agent's id",
 	requestedByUserId: "requestedByUserId is a user's id",
 };
-/** What the executor hears when its request failed for a reason of the service's. */
 const FAILED: Record<Request["op"], string> = {
 	boundary: "The boundary could not be made now",
 	"release-reads": "The reads could not be released now",
@@ -103,33 +76,39 @@ const FAILED: Record<Request["op"], string> = {
 
 export interface ControlOptions {
 	readonly target: ControlTarget;
-	/** The socket's file: whose it is, and who may write it, decides who may connect. */
 	readonly path: string;
-	/** The coding executor's uid (configuration `codingExecutorUid`); without it every connection is refused. */
 	readonly executorUid: number | undefined;
 	readonly log: (line: string) => void;
+	readonly drainMs?: number;
+	readonly closeGraceMs?: number;
 }
 
-/** Why a uid other than the executor's (or root's) might connect to the socket at `path`, or nothing: it must be a
- * socket of the executor's that no one else may write (no group or other bits; an ACL's mask shows as the group
- * bits), in folders that only root or the executor may change (a sticky one's entries only their owners may). */
+function checkSocketEntry(path: string, socket: Stats, executorUid: number): string | undefined {
+	if (!socket.isSocket()) return `${path} is not a socket`;
+	if (socket.uid !== executorUid) return `${path} belongs to uid ${socket.uid}, not the executor's (${executorUid})`;
+	if ((socket.mode & 0o077) !== 0) return `${path} lets other users connect`;
+	return undefined;
+}
+
+function checkFolderEntry(folder: string, stats: Stats, executorUid: number): string | undefined {
+	const sticky = (stats.mode & 0o1000) !== 0;
+	if (
+		!stats.isDirectory() ||
+		(stats.uid !== 0 && stats.uid !== executorUid) ||
+		((stats.mode & 0o022) !== 0 && !sticky)
+	)
+		return `${folder} may be changed by another user`;
+	return undefined;
+}
+
 export function socketRefusal(path: string, executorUid: number | undefined): string | undefined {
 	if (executorUid === undefined) return "no executor uid is configured (codingExecutorUid)";
 	try {
-		const socket = lstatSync(path);
-		if (!socket.isSocket()) return `${path} is not a socket`;
-		if (socket.uid !== executorUid)
-			return `${path} belongs to uid ${socket.uid}, not the executor's (${executorUid})`;
-		if ((socket.mode & 0o077) !== 0) return `${path} lets other users connect`;
+		const refusedSocket = checkSocketEntry(path, lstatSync(path), executorUid);
+		if (refusedSocket !== undefined) return refusedSocket;
 		for (let folder = dirname(path); ; folder = dirname(folder)) {
-			const stats = lstatSync(folder);
-			const sticky = (stats.mode & 0o1000) !== 0;
-			if (
-				!stats.isDirectory() ||
-				(stats.uid !== 0 && stats.uid !== executorUid) ||
-				((stats.mode & 0o022) !== 0 && !sticky)
-			)
-				return `${folder} may be changed by another user`;
+			const refusedFolder = checkFolderEntry(folder, lstatSync(folder), executorUid);
+			if (refusedFolder !== undefined) return refusedFolder;
 			if (dirname(folder) === folder) return undefined;
 		}
 	} catch (error) {
@@ -137,9 +116,23 @@ export function socketRefusal(path: string, executorUid: number | undefined): st
 	}
 }
 
-/** The control server: listen on the socket systemd passes (cli.ts), or on a path (tests). */
+async function socketRefusalAsync(path: string, executorUid: number | undefined): Promise<string | undefined> {
+	if (executorUid === undefined) return "no executor uid is configured (codingExecutorUid)";
+	try {
+		const refusedSocket = checkSocketEntry(path, await lstat(path), executorUid);
+		if (refusedSocket !== undefined) return refusedSocket;
+		for (let folder = dirname(path); ; folder = dirname(folder)) {
+			const refusedFolder = checkFolderEntry(folder, await lstat(folder), executorUid);
+			if (refusedFolder !== undefined) return refusedFolder;
+			if (dirname(folder) === folder) return undefined;
+		}
+	} catch (error) {
+		return `${path} cannot be checked: ${(error as Error).message}`;
+	}
+}
+
 export function createControlServer(options: ControlOptions): Server {
-	// Half open: an executor that ends its side after its last request still gets the answer.
+	// WHY: Half-open lets an executor close its write half after its final request and still read the reply.
 	return createServer({ allowHalfOpen: true }, (socket) => serve(socket, options));
 }
 
@@ -148,53 +141,175 @@ function line(value: unknown): string {
 }
 
 function serve(socket: Socket, options: ControlOptions): void {
-	socket.on("error", () => undefined);
-	const refused = socketRefusal(options.path, options.executorUid);
-	if (refused) {
-		options.log(`folder-service: control connection refused: ${refused}`);
-		// Closed once the answer is out: nothing it sends is read, so a peer that never ends its side holds nothing here.
-		socket.end(line({ error: { code: ErrorCode.viewRefused, message: REFUSED } }));
-		socket.destroySoon();
-		return;
-	}
-	socket.setEncoding("utf8");
-	let buffered = "";
+	const drainMs = Math.max(1, options.drainMs ?? DEFAULT_DRAIN_MS);
+	const closeGraceMs = Math.max(1, options.closeGraceMs ?? DEFAULT_CLOSE_GRACE_MS);
+	let chunks: Buffer[] = [];
+	let bufferedBytes = 0;
+	let hasNewline = false;
+	let ready = false;
 	let busy = false;
 	let ended = false;
 	let closing = false;
-	// One request at a time: the socket is paused while it is answered, and until the answer is written.
+	let closeTimer: ReturnType<typeof setTimeout> | undefined;
+	let drainTimer: ReturnType<typeof setTimeout> | undefined;
+
+	const clearTimers = (): void => {
+		if (closeTimer) {
+			clearTimeout(closeTimer);
+			closeTimer = undefined;
+		}
+		if (drainTimer) {
+			clearTimeout(drainTimer);
+			drainTimer = undefined;
+		}
+	};
+
+	const closeWithGrace = (finalData?: string, immediate = false): void => {
+		if (closing) {
+			if (immediate) {
+				clearTimers();
+				socket.destroy();
+			}
+			return;
+		}
+		closing = true;
+		socket.pause();
+		chunks = [];
+		bufferedBytes = 0;
+		hasNewline = false;
+		clearTimers();
+		// WHY: Force-destroy stalled sockets after closeGraceMs instead of destroySoon(), which hangs if the peer stops reading.
+		if (immediate) {
+			socket.destroy();
+			return;
+		}
+		if (finalData !== undefined) socket.end(finalData);
+		else socket.end();
+		closeTimer = setTimeout(() => {
+			closeTimer = undefined;
+			socket.destroy();
+		}, closeGraceMs);
+		closeTimer.unref();
+	};
+
+	const rejectTooLong = (): void => {
+		closeWithGrace(line({ error: { code: ErrorCode.badRequest, message: "The request is too long" } }));
+	};
+
+	const writeReply = (reply: unknown): void => {
+		if (closing || socket.destroyed) return;
+		let settled = false;
+		const cleanup = (): void => {
+			if (drainTimer) {
+				clearTimeout(drainTimer);
+				drainTimer = undefined;
+			}
+			socket.off("drain", onDrained);
+			socket.off("close", onClosed);
+		};
+		const onDrained = (): void => {
+			if (settled) return;
+			settled = true;
+			cleanup();
+			next();
+		};
+		const onClosed = (): void => {
+			if (settled) return;
+			settled = true;
+			cleanup();
+		};
+		drainTimer = setTimeout(() => {
+			if (settled) return;
+			settled = true;
+			cleanup();
+			closeWithGrace(undefined, true);
+		}, drainMs);
+		drainTimer.unref();
+		socket.once("close", onClosed);
+		const flushed = socket.write(line(reply), () => {
+			if (!socket.writableNeedDrain) onDrained();
+		});
+		if (!flushed) socket.once("drain", onDrained);
+	};
+
 	const next = (): void => {
-		if (busy || closing || socket.destroyed) return;
-		const newline = buffered.indexOf("\n");
-		if ((newline === -1 ? buffered.length : newline) > MAX_LINE) {
-			closing = true;
-			socket.pause();
-			socket.end(line({ error: { code: ErrorCode.badRequest, message: "The request is too long" } }));
-			socket.destroySoon();
+		if (!ready || busy || closing || socket.destroyed) return;
+		const buf =
+			chunks.length === 0
+				? Buffer.alloc(0)
+				: chunks.length === 1
+					? chunks[0]!
+					: Buffer.concat(chunks, bufferedBytes);
+		const newline = buf.indexOf(0x0a);
+		if ((newline === -1 ? buf.byteLength : newline) > MAX_LINE) {
+			rejectTooLong();
 			return;
 		}
 		if (newline === -1) {
-			if (ended) socket.end();
+			chunks = buf.byteLength > 0 ? [buf] : [];
+			bufferedBytes = buf.byteLength;
+			hasNewline = false;
+			if (ended) closeWithGrace();
 			else socket.resume();
 			return;
 		}
-		const request = buffered.slice(0, newline);
-		buffered = buffered.slice(newline + 1);
+		const request = buf.subarray(0, newline).toString("utf8");
+		const remainder = buf.subarray(newline + 1);
+		if (remainder.byteLength > 0) {
+			const kept = remainder.byteLength * 2 < buf.byteLength ? Buffer.from(remainder) : remainder;
+			chunks = [kept];
+			bufferedBytes = kept.byteLength;
+			hasNewline = kept.includes(0x0a);
+		} else {
+			chunks = [];
+			bufferedBytes = 0;
+			hasNewline = false;
+		}
 		busy = true;
 		socket.pause();
 		void answer(request, options).then((reply) => {
 			busy = false;
-			if (socket.destroyed) return;
-			socket.write(line(reply), () => next());
+			writeReply(reply);
 		});
 	};
-	socket.on("data", (text: string) => {
-		if (closing) return;
-		buffered += text;
+
+	socket.on("error", () => closeWithGrace(undefined, true));
+	socket.once("close", () => {
+		closing = true;
+		clearTimers();
+	});
+	socket.on("data", (chunk: Buffer) => {
+		if (closing || socket.destroyed) return;
+		if (!hasNewline) {
+			const nl = chunk.indexOf(0x0a);
+			if (bufferedBytes + (nl === -1 ? chunk.byteLength : nl) > MAX_LINE) {
+				rejectTooLong();
+				return;
+			}
+			if (nl !== -1) hasNewline = true;
+		}
+		if (bufferedBytes + chunk.byteLength > MAX_BUFFER_BYTES) {
+			rejectTooLong();
+			return;
+		}
+		chunks.push(chunk);
+		bufferedBytes += chunk.byteLength;
 		next();
 	});
 	socket.on("end", () => {
 		ended = true;
+		next();
+	});
+	socket.pause();
+
+	void socketRefusalAsync(options.path, options.executorUid).then((refused) => {
+		if (closing || socket.destroyed) return;
+		if (refused) {
+			options.log(`folder-service: control connection refused: ${refused}`);
+			closeWithGrace(line({ error: { code: ErrorCode.viewRefused, message: REFUSED } }));
+			return;
+		}
+		ready = true;
 		next();
 	});
 }
@@ -226,7 +341,6 @@ async function answer(text: string, options: ControlOptions): Promise<unknown> {
 	}
 }
 
-/** A request, or what is wrong with it. */
 function parseRequest(text: string): Request | string {
 	let value: unknown;
 	try {
@@ -276,14 +390,12 @@ function parseRequest(text: string): Request | string {
 	return { op, machine, window };
 }
 
-/** The bytes `value` writes as unpadded base64url of `chars` characters, if that is the one way to write them. */
 function canonical(value: unknown, chars: number): Buffer | undefined {
 	if (typeof value !== "string" || value.length !== chars || !/^[A-Za-z0-9_-]+$/.test(value)) return undefined;
 	const bytes = Buffer.from(value, "base64url");
 	return bytes.toString("base64url") === value ? bytes : undefined;
 }
 
-/** A secrets request's values, if each is a value's hashes as `SecretValue` says. */
 function valuesOf(value: unknown): SecretValue[] | undefined {
 	if (!Array.isArray(value) || value.length > SECRET_VALUES_MAX) return undefined;
 	const values: SecretValue[] = [];

@@ -272,6 +272,41 @@ describe("profile invitation email delivery", () => {
 			deferred: 1,
 		});
 	});
+
+	it("paces invitation sends start-to-start so slow sends do not oversleep", async () => {
+		const secondId = "b8450f9d-c912-43ea-81f6-62c7247d752b";
+		const thirdId = "c8450f9d-c912-43ea-81f6-62c7247d752c";
+		const sleeps: number[] = [];
+		let clock = 1_000;
+		await deliverProfileInvitationBatch(
+			{
+				jobs: [job(), job({ invitationId: secondId }), job({ invitationId: thirdId })],
+				unusable: [],
+				unreadable: 0,
+			},
+			"https://qorpera.com/invitation",
+			{
+				send: async (item) => {
+					clock += item.invitationId === invitationId ? 400 : 750;
+					return { messageId: `msg-${item.invitationId}` };
+				},
+			},
+			{
+				complete: async () => undefined,
+				fail: async () => undefined,
+			},
+			{
+				paceMs: 600,
+				budgetMs: 20_000,
+				now: () => clock,
+				sleep: async (ms) => {
+					sleeps.push(ms);
+					clock += ms;
+				},
+			},
+		);
+		assert.deepEqual(sleeps, [200]);
+	});
 });
 
 describe("withTimeoutScope", () => {

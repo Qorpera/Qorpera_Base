@@ -20,6 +20,7 @@ import {
 	type SiteViewHost,
 	shownAddress,
 } from "../src/app/views/site-view.ts";
+import { publicSiteMount } from "../src/app/views/surface-public-site.ts";
 import { type Cloud, CloudRpcError } from "../src/cloud/client.ts";
 import { type CompanySite, createWebSites, parseSiteMemberPass, type SiteMemberPass } from "../src/cloud/sites.ts";
 import { setLanguagePreference } from "../src/ui/preferences.ts";
@@ -201,7 +202,7 @@ describe("a member's pass into a website", () => {
 		const rpc = vi.fn(async () => raw());
 		const sites = createWebSites({ rpc } as unknown as Cloud, { profileId: id(3) });
 		expect(await sites.memberPass(shop)).toEqual(pass());
-		expect(rpc).toHaveBeenCalledWith("qorpera_site_member_pass", { p_site: shop.id });
+		expect(rpc).toHaveBeenCalledWith("qorpera_site_member_pass", { p_site: shop.id }, expect.any(AbortSignal));
 		await expect(sites.memberPass({ id: "x", slug: shop.slug })).rejects.toThrow("Invalid site.");
 	});
 });
@@ -655,6 +656,65 @@ describe("the site door", () => {
 			.map((line) => line.trim());
 	};
 
+	it("keeps the public viewer script-free and separate from the member pass door", () => {
+		const viewer = rule("/site-live/*");
+		expect(viewer).toContain("X-Frame-Options: SAMEORIGIN");
+		expect(viewer).toContain(
+			"Content-Security-Policy: default-src 'none'; frame-src https:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'",
+		);
+		expect(viewer).not.toContain("! Referrer-Policy");
+		const page = readFileSync(resolve(root, "public/site-live/index.html"), "utf8");
+		expect(page).not.toMatch(/<(script|form|iframe)\b/i);
+		const mount = publicSiteMount("https://qorpera.com/SummerSale");
+		document.body.append(mount.el);
+		const frame = mount.el.querySelector("iframe")!;
+		expect(frame.getAttribute("src")).toBe("./site-live/");
+		expect(frame.getAttribute("referrerpolicy")).toBe("no-referrer");
+		const doc = new DOMParser().parseFromString(page, "text/html");
+		vi.spyOn(frame, "contentDocument", "get").mockReturnValue(doc);
+		frame.dispatchEvent(new Event("load"));
+		const site = doc.querySelector("iframe")!;
+		expect(site.getAttribute("src")).toBe("https://qorpera.com/SummerSale");
+		expect(site.getAttribute("sandbox")).toBe("allow-scripts");
+		expect(site.hasAttribute("credentialless")).toBe(true);
+		expect(site.referrerPolicy).toBe("no-referrer");
+		expect(doc.querySelector("form, input, script")).toBeNull();
+		mount.park?.();
+		expect(mount.el.querySelector("iframe")).toBeNull();
+		mount.activate?.();
+		expect(mount.el.querySelector("iframe")?.getAttribute("src")).toBe("./site-live/");
+		mount.dispose();
+		expect(mount.el.querySelector("iframe")).toBeNull();
+	});
+
+	it("can retry a missing public viewer without navigating the app", () => {
+		const mount = publicSiteMount("https://shop.example.com");
+		document.body.append(mount.el);
+		const first = mount.el.querySelector("iframe")!;
+		first.dispatchEvent(new Event("load"));
+		expect(first.isConnected).toBe(false);
+		mount.el.querySelector("button")!.click();
+		const replacement = mount.el.querySelector("iframe")!;
+		expect(replacement.getAttribute("src")).toBe("./site-live/");
+		first.dispatchEvent(new Event("load"));
+		expect(replacement.isConnected).toBe(true);
+		mount.dispose();
+	});
+
+	it.each([
+		"http://shop.example.com",
+		"https://username:secret@shop.example.com",
+		"https://shop.example.com/?session=private",
+		"https://app.qorpera.com",
+		"https://api.qorpera.com",
+		"https://127.0.0.1",
+		"https://shop.localhost",
+	])("does not frame %s as a public website", (url) => {
+		const mount = publicSiteMount(url);
+		expect(mount.el.querySelector("iframe")).toBeNull();
+		mount.dispose();
+	});
+
 	it("alone sends this site's origin, posts only to a site's pass path, runs only its own script and is framed only here", () => {
 		const door = rule("/site-door/*");
 		// Pages applies /* first: what it inherits goes before its own.
@@ -761,6 +821,21 @@ describe("the site door", () => {
 		expect(submitted).toEqual([{ action: pass().action, target: "qorpera-site", fields: { pass: pass().pass } }]);
 	});
 
+	it("accepts reusable preview slot hosts (--p0..--p7) on qorpera.site and qorpera.com", () => {
+		for (const [slot, domain] of [
+			[0, "qorpera.site"],
+			[3, "qorpera.site"],
+			[7, "qorpera.com"],
+		] as const) {
+			const slotDoor = runDoor();
+			const slotAction = `https://wristband-shop--p${slot}.${domain}/__qorpera/member`;
+			slotDoor.say({ type: SITE_DOOR_PASS, action: slotAction, pass: pass().pass, path: "/" });
+			expect(slotDoor.submitted).toEqual([
+				{ action: slotAction, target: "qorpera-site", fields: { pass: pass().pass, path: "/" } },
+			]);
+		}
+	});
+
 	it("accepts isolated preview hosts (--p<8>) and relays Point-to-Change messages only after a pass", () => {
 		const { parent, say, submitted, site } = runDoor();
 		const previewOrigin = "https://wristband-shop--p12ab34cd.qorpera.com";
@@ -770,6 +845,9 @@ describe("the site door", () => {
 
 		for (const badAction of [
 			"https://wristband-shop--next.qorpera.com/__qorpera/member",
+			"https://wristband-shop--p8.qorpera.site/__qorpera/member",
+			"https://wristband-shop--p9.qorpera.com/__qorpera/member",
+			"https://wristband-shop--p00.qorpera.site/__qorpera/member",
 			"https://wristband-shop--p1234567.qorpera.com/__qorpera/member",
 			"https://wristband-shop--p123456789.qorpera.com/__qorpera/member",
 			"https://wristband-shop--P12ab34cd.qorpera.com/__qorpera/member",
@@ -855,5 +933,190 @@ describe("the site door", () => {
 		const action = "https://nordic-shop.qorpera.site/__qorpera/member";
 		say({ type: SITE_DOOR_PASS, action, pass: pass().pass, path: "/" });
 		expect(submitted).toEqual([{ action, target: "qorpera-site", fields: { pass: pass().pass, path: "/" } }]);
+	});
+
+	it("forwards only fixed-size favicon pixels from the current preview window and origin", () => {
+		const { parent, say, site } = runDoor();
+		const here = "https://nordic-shop--p6.qorpera.site";
+		const child = site.contentWindow;
+		const icon = { type: "qorpera-preview-favicon", pixels: new Uint8ClampedArray(6400) };
+		say(icon, child, here);
+		say({ type: SITE_DOOR_PASS, action: `${here}/__qorpera/member`, pass: pass().pass, path: "/" });
+		say(icon, {}, here);
+		say(icon, child, "https://other--p6.qorpera.site");
+		for (const pixels of [
+			"https://example.test/track",
+			new Uint8Array(6400),
+			new Uint8ClampedArray(6399),
+			new Uint8ClampedArray(7000).subarray(0, 6400),
+		]) {
+			say({ ...icon, pixels }, child, here);
+		}
+		expect(parent.postMessage).toHaveBeenCalledTimes(1);
+		say({ ...icon, extra: "untrusted" }, child, here);
+		expect(parent.postMessage).toHaveBeenCalledTimes(2);
+		expect(parent.postMessage).toHaveBeenLastCalledWith(icon, "https://app.qorpera.com");
+	});
+
+	it("forwards trusted qorpera-preview-ready and load in either order across navigations", () => {
+		const { parent, say, site } = runDoor();
+		const previewOrigin = "https://nordic-shop--p0.qorpera.site";
+		const action = `${previewOrigin}/__qorpera/member`;
+		const siteWindow = { postMessage: vi.fn() };
+		Object.defineProperty(site, "contentWindow", { configurable: true, get: () => siteWindow });
+		Object.defineProperty(site, "contentDocument", { configurable: true, get: () => null });
+
+		say({ type: "qorpera-preview-ready" }, siteWindow, previewOrigin);
+		expect(parent.postMessage).toHaveBeenCalledTimes(1);
+
+		say({ type: SITE_DOOR_PASS, action, pass: pass().pass, path: "/" });
+		say({ type: "qorpera-preview-ready" }, {}, previewOrigin);
+		say({ type: "qorpera-preview-ready" }, siteWindow, "https://other--p0.qorpera.site");
+		expect(parent.postMessage).toHaveBeenCalledTimes(1);
+
+		say({ type: "qorpera-preview-ready" }, siteWindow, previewOrigin);
+		expect(parent.postMessage).toHaveBeenCalledTimes(2);
+		expect(parent.postMessage).toHaveBeenLastCalledWith({ type: SITE_DOOR_SHOWN }, "https://app.qorpera.com");
+
+		site.dispatchEvent(new Event("load"));
+		expect(parent.postMessage).toHaveBeenCalledTimes(3);
+
+		site.dispatchEvent(new Event("load"));
+		expect(parent.postMessage).toHaveBeenCalledTimes(4);
+
+		say({ type: "qorpera-preview-ready" }, siteWindow, previewOrigin);
+		expect(parent.postMessage).toHaveBeenCalledTimes(5);
+
+		site.dispatchEvent(new Event("load"));
+		expect(parent.postMessage).toHaveBeenCalledTimes(6);
+	});
+
+	it("forwards layered preview readiness and relays validated preview switch messages", () => {
+		const { parent, say, site } = runDoor();
+		const previewOrigin = "https://nordic-shop--p0.qorpera.site";
+		const action = `${previewOrigin}/__qorpera/member`;
+		const siteWindow = { postMessage: vi.fn() };
+		Object.defineProperty(site, "contentWindow", { configurable: true, get: () => siteWindow });
+
+		say({ type: "qorpera-preview-switch", id: 1, pass: pass(1).pass, path: "/" });
+		expect(siteWindow.postMessage).not.toHaveBeenCalled();
+
+		say({ type: SITE_DOOR_PASS, action, pass: pass(0).pass, path: "/" });
+		say({ type: "qorpera-preview-ready", layered: true }, siteWindow, previewOrigin);
+		expect(parent.postMessage).toHaveBeenLastCalledWith(
+			{ type: SITE_DOOR_SHOWN, layered: true },
+			"https://app.qorpera.com",
+		);
+
+		say({ type: "qorpera-preview-switch", id: 0, pass: pass(1).pass, path: "/" });
+		say({ type: "qorpera-preview-switch", id: 1, pass: "short", path: "/" });
+		say({ type: "qorpera-preview-switch", id: 1, pass: pass(1).pass, path: "no-leading-slash" });
+		say({ type: "qorpera-preview-switch", id: 1, pass: pass(1).pass, path: "/" }, {}, "https://app.qorpera.com");
+		say({ type: "qorpera-preview-switch", id: 1, pass: pass(1).pass, path: "/" }, parent, previewOrigin);
+		expect(siteWindow.postMessage).not.toHaveBeenCalled();
+
+		say({ type: "qorpera-preview-switch", id: 7, pass: pass(1).pass, path: "/pricing", extra: "dropped" });
+		expect(siteWindow.postMessage).toHaveBeenCalledExactlyOnceWith(
+			{ type: "qorpera-preview-switch", id: 7, pass: pass(1).pass, path: "/pricing" },
+			previewOrigin,
+		);
+
+		say({ type: "qorpera-preview-switched", id: 7, ok: true, mode: "css" }, {}, previewOrigin);
+		say(
+			{ type: "qorpera-preview-switched", id: 7, ok: true, mode: "css" },
+			siteWindow,
+			"https://other--p0.qorpera.site",
+		);
+		expect(parent.postMessage).toHaveBeenCalledTimes(2);
+
+		say(
+			{
+				type: "qorpera-preview-switched",
+				id: 7,
+				ok: true,
+				mode: "css",
+				elapsedMs: 12,
+				serverMs: 4,
+				transferBytes: 420,
+				changedFiles: 1,
+				totalFiles: 18,
+				preservedState: true,
+				injectedField: "ignored",
+			},
+			siteWindow,
+			previewOrigin,
+		);
+		expect(parent.postMessage).toHaveBeenLastCalledWith(
+			{
+				type: "qorpera-preview-switched",
+				id: 7,
+				ok: true,
+				mode: "css",
+				elapsedMs: 12,
+				serverMs: 4,
+				transferBytes: 420,
+				changedFiles: 1,
+				totalFiles: 18,
+				preservedState: true,
+			},
+			"https://app.qorpera.com",
+		);
+	});
+});
+
+describe("site view parking and reload recovery", () => {
+	it("aborts in-flight open on park, reloads with a fresh pass on activate, and recovers from a reloaded door frame", async () => {
+		const { view, host } = open();
+		await settle();
+		door();
+		shown();
+		const glass = document.querySelector(".site-glass")!;
+		expect(glass.classList.contains("is-shown")).toBe(true);
+
+		view.park();
+		expect(glass.classList.contains("is-shown")).toBe(false);
+		expect(glass.classList.contains("is-opening")).toBe(false);
+		expect(frame().getAttribute("src")).toBeNull();
+
+		view.activate();
+		expect(glass.classList.contains("is-opening")).toBe(true);
+		await settle();
+		expect(host.pass).toHaveBeenCalledTimes(2);
+		expect(frame().getAttribute("src")).toBe(SITE_DOOR_URL);
+		door();
+		shown();
+		expect(glass.classList.contains("is-shown")).toBe(true);
+
+		const reloadedWindow = { postMessage: vi.fn() } as unknown as Window;
+		Object.defineProperty(frame(), "contentWindow", { configurable: true, get: () => reloadedWindow });
+		const readyEvent = new MessageEvent("message", { data: { type: SITE_DOOR_READY }, origin: location.origin });
+		Object.defineProperty(readyEvent, "source", { value: reloadedWindow });
+		window.dispatchEvent(readyEvent);
+		expect(glass.classList.contains("is-shown")).toBe(false);
+		expect(glass.classList.contains("is-opening")).toBe(true);
+		await settle();
+		expect(host.pass).toHaveBeenCalledTimes(3);
+	});
+
+	it("aborts an in-flight pass request when parked before pass resolution", async () => {
+		const pending = deferred<SiteMemberPass>();
+		let aborted = false;
+		const { view } = open(
+			{},
+			{
+				pass: vi.fn((_site, signal) => {
+					signal.addEventListener("abort", () => {
+						aborted = true;
+					});
+					return pending.promise;
+				}),
+			},
+		);
+		view.park();
+		expect(aborted).toBe(true);
+		pending.resolve(pass(0));
+		await settle();
+		expect(frame().getAttribute("src")).toBeNull();
+		expect(posted).toEqual([]);
 	});
 });

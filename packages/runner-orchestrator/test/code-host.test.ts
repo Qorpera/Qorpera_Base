@@ -871,6 +871,22 @@ describe("LxdCodeHosts", () => {
 			"INVALID_CODE_HOST_POLICY",
 		);
 	});
+	it("exposes isRunning and invokes onBeforeStop listeners on LRU eviction and close", async () => {
+		const { codeHosts } = hosts({ running: 1 });
+		const stopped: string[] = [];
+		const unsubscribe = codeHosts.onBeforeStop((id) => stopped.push(id));
+		expect(codeHosts.isRunning(company(1))).toBe(false);
+		await codeHosts.use(company(1), signal(), async () => undefined);
+		expect(codeHosts.isRunning(company(1))).toBe(true);
+		await codeHosts.use(company(2), signal(), async () => undefined);
+		expect(codeHosts.isRunning(company(1))).toBe(false);
+		expect(codeHosts.isRunning(company(2))).toBe(true);
+		expect(stopped).toEqual([company(1)]);
+		unsubscribe();
+		await codeHosts.close();
+		expect(codeHosts.isRunning(company(2))).toBe(false);
+		expect(stopped).toEqual([company(1)]);
+	});
 });
 
 describe("code host deletions from the control plane", () => {

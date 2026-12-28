@@ -136,9 +136,9 @@ begin
 			pg_temp.imp_where())),
 		('6: a lease that ran out', format($q$update public.qorpera_code_requests set lease_until = clock_timestamp()
 			- interval '1 second' where %s$q$, pg_temp.imp_where())),
-		-- 7. The one enabled executor of the company.
-		('7: two executors', $q$insert into public.qorpera_coding_executors(environment_id, owner, enabled, harnesses)
-			values ('92400000-0000-4000-8000-000000000020', 'exec-other', true, array['codex'])$q$),
+		('7: another executor holds the company', $q$insert into public.qorpera_coding_executors(environment_id, owner,
+			enabled, harnesses, nas_machine_id_sha256, enrolled_at)
+			values ('92400000-0000-4000-8000-000000000020', 'exec-other', true, array['codex'], repeat('6', 64), '2000-01-01')$q$),
 		('7: the executor switched off', $q$update public.qorpera_coding_executors set enabled = false
 			where owner = 'exec-530'$q$),
 		('7: another one enabled', $q$update public.qorpera_coding_executors set enabled = false where owner = 'exec-530';
@@ -218,6 +218,9 @@ begin
 	perform pg_temp.base_assert(pg_temp.mcp_used('repository_import_fetch_used') = v_used, 'a refusal writes no audit row');
 	-- And the answer is still there when nothing failed.
 	perform pg_temp.base_assert(pg_temp.imp_fetch() like 'ok:%', 'still answered');
+	v_result := pg_temp.imp_after($q$insert into public.qorpera_coding_executors(environment_id, owner, enabled, harnesses,
+		nas_machine_id_sha256) values ('92400000-0000-4000-8000-000000000020', 'exec-other', true, array['codex'], repeat('6', 64))$q$);
+	perform pg_temp.base_assert(v_result like 'ok:%', 'a second executor enrolled later leaves the fetch to the holder: ' || v_result);
 end $$;
 
 -- 4. A member's import, and an agent's that names no member -------------------------------------------------------------

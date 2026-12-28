@@ -1,5 +1,5 @@
 import { readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { DANISH, DANISH_PARTS } from "../src/ui/danish/index.ts";
@@ -26,7 +26,7 @@ const SHARED = ["../../cloud-client/src/cloud-routines.ts"].map((path) =>
 	fileURLToPath(new URL(path, import.meta.url)),
 );
 const sources = [...sourceFiles(SRC), ...SHARED].map((path) => ({
-	path: path.startsWith(SRC) ? path.slice(SRC.length) : path.slice(path.indexOf("/packages/") + 10),
+	path: relative(path.startsWith(SRC) ? SRC : join(SRC, "../.."), path).replaceAll("\\", "/"),
 	text: readFileSync(path, "utf8"),
 }));
 const LITERAL = String.raw`"((?:[^"\\\n]|\\.)*)"`;

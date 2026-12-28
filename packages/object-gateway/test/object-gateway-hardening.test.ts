@@ -327,6 +327,45 @@ process.stdin.on("data", (chunk) => {
 		expect(recovered.revision).toBe(contended.revision);
 		worker.releaseSnapshot(recovered);
 	});
+
+	it("raises zero unhandledRejection when worker dies mid-sync with multiple pipelined chunks in flight", async () => {
+		const stateDir = await tempDir("qorpera-crash-pipeline-state-");
+		const fakeBin = await writeFakeWorker(`
+let buf = Buffer.alloc(0);
+let seen = 0;
+process.stdin.on("data", (chunk) => {
+	buf = Buffer.concat([buf, chunk]);
+	while (buf.length >= 4) {
+		const len = buf.readUInt32BE(0);
+		if (buf.length < 4 + len) return;
+		const frame = JSON.parse(buf.subarray(4, 4 + len).toString("utf8"));
+		buf = buf.subarray(4 + len);
+		if (frame.op === "dropTree") continue;
+		seen += 1;
+		if (seen >= 2) process.exit(1);
+	}
+});
+`);
+		const worker = new NativeSearchWorker({
+			folderProgram: fakeBin,
+			storageRoot: stateDir,
+			indexMiB: 8,
+			frameTimeoutMs: 2_000,
+		});
+		cleanup.push(() => worker.close());
+
+		const unhandled: unknown[] = [];
+		const onUnhandled = (reason: unknown) => unhandled.push(reason);
+		process.on("unhandledRejection", onUnhandled);
+		try {
+			const bigTree = sampleTree(8_500);
+			await expect(worker.acquireSnapshot(bigTree)).rejects.toThrow(ObjectUnavailableError);
+			await new Promise((resolve) => setTimeout(resolve, 25));
+			expect(unhandled).toEqual([]);
+		} finally {
+			process.off("unhandledRejection", onUnhandled);
+		}
+	});
 });
 
 describe("mapBounded stepSignal propagation on sibling staging failure", () => {

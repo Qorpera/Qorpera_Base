@@ -1,5 +1,6 @@
-import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2.112.3";
-import { createTimedFetch, DEFAULT_RPC_TIMEOUT_MS, preferredServiceKey, withAbortSignal } from "../_shared/http-guards.ts";
+import { DEFAULT_RPC_TIMEOUT_MS, jsonResponse, preferredServiceKey, sha256HexSync, withAbortSignal } from "../_shared/http-guards.ts";
+import { getCachedPostgrestClient } from "../_shared/postgrest-rpc.ts";
+import { formatTraceparent, tracedEdgeHandler, withTraceparent } from "../_shared/trace.ts";
 import {
 	parseRunnerBearer,
 	readRunnerControlRequest,
@@ -10,31 +11,8 @@ import {
 	type RunnerControlRequest,
 } from "./runner-control.ts";
 
-const UTF8_ENCODER = new TextEncoder();
-const timedFetch = createTimedFetch({ timeoutMs: DEFAULT_RPC_TIMEOUT_MS });
-let cachedClient: { readonly key: string; readonly client: SupabaseClient } | undefined;
-
-function getClient(supabaseUrl: string, serviceKey: string): SupabaseClient {
-	const key = `${supabaseUrl}\0${serviceKey}`;
-	if (cachedClient?.key === key) return cachedClient.client;
-	const client = createClient(supabaseUrl, serviceKey, {
-		auth: { autoRefreshToken: false, persistSession: false },
-		global: { fetch: timedFetch },
-	});
-	cachedClient = { key, client };
-	return client;
-}
-
-function jsonResponse(value: unknown, status = 200): Response {
-	return Response.json(value, { status, headers: { "cache-control": "no-store" } });
-}
-
-async function sha256(value: string): Promise<string> {
-	const digest = await crypto.subtle.digest("SHA-256", UTF8_ENCODER.encode(value));
-	return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
-}
-
-Deno.serve(async (request) => {
+Deno.serve(tracedEdgeHandler("runner_control", async (request, trace) => {
+	const traceparent = formatTraceparent(trace);
 	if (request.method !== "POST") return jsonResponse({ error: "Method not allowed" }, 405);
 	const supabaseUrl = Deno.env.get("SUPABASE_URL");
 	const serviceKey = preferredServiceKey((name) => Deno.env.get(name));
@@ -47,15 +25,15 @@ Deno.serve(async (request) => {
 	} catch {
 		return jsonResponse({ error: "Invalid runner request" }, 400);
 	}
-	const currentTokenSha256 = await sha256(currentToken);
-	const client = getClient(supabaseUrl, serviceKey);
+	const currentTokenSha256 = sha256HexSync(currentToken);
+	const client = getCachedPostgrestClient(supabaseUrl, serviceKey, { timeoutMs: DEFAULT_RPC_TIMEOUT_MS });
 	let args: Record<string, unknown>;
 	switch (action.action) {
 		case "activate":
 			args = {
 				p_runner_id: action.runnerId,
 				p_activation_token_sha256: currentTokenSha256,
-				p_session_token_sha256: await sha256(action.nextSessionToken),
+				p_session_token_sha256: sha256HexSync(action.nextSessionToken),
 				p_platform: action.platform,
 				p_runner_version: action.runnerVersion,
 			};
@@ -64,7 +42,7 @@ Deno.serve(async (request) => {
 			args = {
 				p_runner_id: action.runnerId,
 				p_current_token_sha256: currentTokenSha256,
-				p_next_token_sha256: await sha256(action.nextSessionToken),
+				p_next_token_sha256: sha256HexSync(action.nextSessionToken),
 				p_renewal_id: action.renewalId,
 			};
 			break;
@@ -74,7 +52,7 @@ Deno.serve(async (request) => {
 				p_session_token_sha256: currentTokenSha256,
 				p_assignment_id: action.assignmentId,
 				p_job_id: action.jobId,
-				p_assignment_capability_sha256: await sha256(action.assignmentCapability),
+				p_assignment_capability_sha256: sha256HexSync(action.assignmentCapability),
 			};
 			break;
 		case "start":
@@ -83,7 +61,7 @@ Deno.serve(async (request) => {
 				p_session_token_sha256: currentTokenSha256,
 				p_assignment_id: action.assignmentId,
 				p_job_id: action.jobId,
-				p_assignment_capability_sha256: await sha256(action.assignmentCapability),
+				p_assignment_capability_sha256: sha256HexSync(action.assignmentCapability),
 				p_native_lease_seconds: action.nativeLeaseSeconds ?? null,
 			};
 			break;
@@ -92,7 +70,7 @@ Deno.serve(async (request) => {
 				p_runner_id: action.runnerId,
 				p_session_token_sha256: currentTokenSha256,
 				p_job_id: action.jobId,
-				p_lease_token_sha256: await sha256(action.leaseToken),
+				p_lease_token_sha256: sha256HexSync(action.leaseToken),
 			};
 			break;
 		case "complete":
@@ -100,7 +78,7 @@ Deno.serve(async (request) => {
 				p_runner_id: action.runnerId,
 				p_session_token_sha256: currentTokenSha256,
 				p_job_id: action.jobId,
-				p_lease_token_sha256: await sha256(action.leaseToken),
+				p_lease_token_sha256: sha256HexSync(action.leaseToken),
 				p_client_artifact_index_id: action.clientArtifactIndexId,
 				p_client_substrate_version_id: action.clientSubstrateVersionId,
 				p_output_snapshot_id: action.outputSnapshotId ?? null,
@@ -112,7 +90,7 @@ Deno.serve(async (request) => {
 				p_runner_id: action.runnerId,
 				p_session_token_sha256: currentTokenSha256,
 				p_job_id: action.jobId,
-				p_lease_token_sha256: await sha256(action.leaseToken),
+				p_lease_token_sha256: sha256HexSync(action.leaseToken),
 				p_error: action.error,
 				p_retryable: action.retryable,
 			};
@@ -120,7 +98,7 @@ Deno.serve(async (request) => {
 	}
 	try {
 		const { data, error } = await withAbortSignal(
-			client.rpc(runnerControlRpcName(action.action), args),
+			withTraceparent(client.rpc(runnerControlRpcName(action.action), args), traceparent),
 			request.signal,
 		);
 		if (error) {
@@ -132,4 +110,4 @@ Deno.serve(async (request) => {
 	} catch {
 		return jsonResponse({ error: "Runner control is unavailable" }, 503);
 	}
-});
+}));

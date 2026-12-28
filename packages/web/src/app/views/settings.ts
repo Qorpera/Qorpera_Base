@@ -1,5 +1,8 @@
+import { TraceRecorder } from "@qorpera/contracts";
 import type { CloudApi } from "../../cloud/api.ts";
+import { createWebClaudeKey } from "../../cloud/claude-key.ts";
 import { WebCompanyFiles } from "../../cloud/company-files.ts";
+import { createWebConnectors } from "../../cloud/connectors.ts";
 import { createWebDefaultModels } from "../../cloud/default-models.ts";
 import { createWebGeminiKey } from "../../cloud/gemini-key.ts";
 import { createWebNativeSubscription } from "../../cloud/native-subscription.ts";
@@ -9,175 +12,38 @@ import { agentFigure } from "../../ui/avatar.ts";
 import { companyLogos } from "../../ui/company-logos.ts";
 import { h, icon, notice, replace } from "../../ui/dom.ts";
 import { friendsCount } from "../../ui/friends-count.ts";
-import { leave, reducedMotion } from "../../ui/motion.ts";
+import { leave } from "../../ui/motion.ts";
 import { phrase, t, uiText } from "../../ui/preferences.ts";
 import type { AuthController } from "../auth.ts";
 import { CompanyController } from "../company.ts";
 import { currentRoute } from "../router.ts";
+import { surfacesOf } from "../surfaces-store.ts";
 import { type AccountViewState, renderAccount } from "./account.ts";
 import { renderAppearance } from "./appearance.ts";
 import { FriendsController } from "./friends.ts";
 import type { HubController } from "./hub.ts";
-import { LeaderboardView } from "./leaderboard.ts";
 import { AccountSubscriptionsView } from "./settings-ai-subscriptions.ts";
 import { CompanyBrandView } from "./settings-brand.ts";
 import { ConnectionsView, memberPlanSignIn, memberProviderSignIns } from "./settings-connections.ts";
 import { DefaultModelsView } from "./settings-default-models.ts";
+import { DiagnosticsView } from "./settings-diagnostics.ts";
 import { GeminiKeyView } from "./settings-gemini-key.ts";
-import { GoodWillView, goodWillName, MyGoodWillView } from "./settings-good-will.ts";
+import { GoodWillView, MyGoodWillView } from "./settings-good-will.ts";
+import {
+	markSettingsPlace,
+	type SettingsCategory,
+	type SettingsPlace,
+	type SettingsTab,
+	settingsPlaces,
+	SETTINGS_TABS as TABS,
+} from "./settings-places.ts";
 import { RulesView } from "./settings-rules.ts";
+import { ServicesView } from "./settings-services.ts";
 import { renderTeam, type TeamFeedback } from "./team.ts";
 
-const TABS = [
-	{
-		id: "general",
-		label: phrase("General"),
-		icon: "settings",
-		keywords:
-			"account language region time zone timezone good will goodwill appearance theme light dark composer color colour blue green grey gray interface size big small generelt konto sprog dansk engelsk område tidszone udseende tema lys mørk skrivefelt farve blå grøn grå grænseflade størrelse stor lille",
-	},
-	{
-		id: "company",
-		label: phrase("Company"),
-		icon: "company",
-		keywords:
-			"people team members invitations staff delete leave good will goodwill tax invoices card payment sales rules agent rules auto-review review approval approve ask first allow automatically safety agents actions permissions virksomhed personer medlemmer invitationer agenter roller slet forlad skat fakturaer kort betaling salg regler agentregler godkendelse godkend spørg først tillad automatisk sikkerhed handlinger tilladelser",
-	},
-	{
-		id: "leaderboard",
-		label: phrase("Leaderboard"),
-		icon: "trophy",
-		keywords:
-			"friends compare ranking awards streak tasks agents companies sales leaderboard venner sammenlign rangliste priser stime opgaver agenter virksomheder salg",
-	},
-	{
-		id: "ai-subscriptions",
-		label: phrase("AI subscriptions"),
-		icon: "key",
-		keywords:
-			"ai subscriptions default models conversational coding voice tts effort credits my connections model accounts providers sign in openai chatgpt codex anthropic claude google gemini neon api key usage ai-abonnementer standardmodeller stemme lyd mine forbindelser modelkonti udbydere abonnementer log ind forbrug kredit",
-	},
-] as const;
-type SettingsCategory = (typeof TABS)[number]["id"];
-/** "my-connections" is AI subscriptions' old name: Settings opened on it show AI subscriptions. "appearance" was a
- * tab of its own: it is part of General now. Sites, webhooks, mailboxes and Digital Post left Settings (Jonas, 9 Nov
- * 2026): Sites is a page of the apps drawer, webhooks are under an agent's routines, and the Mailbox makes its own
- * addresses and connects Digital Post. Company connections (Gmail, Google Drive, GitHub) left too (Jonas, 10 Nov 2026:
- * companies are fully Qorpera-hosted; back only if it is needed). */
-export type SettingsTab = SettingsCategory | "my-connections" | "appearance";
-const COMPANY_TABS: ReadonlySet<SettingsCategory> = new Set(["company"]);
+export { markSettingsPlace, type SettingsPlace, type SettingsTab, settingsPlaces };
 
-export interface SettingsPlace {
-	readonly tab: SettingsTab;
-	readonly label: string;
-	readonly area: string;
-	readonly icon: string;
-	readonly words: string;
-	readonly mark?: string;
-}
-
-export function settingsPlaces(deletes: boolean): SettingsPlace[] {
-	const general = phrase("General");
-	const company = phrase("Company");
-	const subscriptions = phrase("AI subscriptions");
-	const place = (tab: SettingsCategory, label: string, area: string, words: string, mark?: string): SettingsPlace => ({
-		tab,
-		label,
-		area,
-		icon: TABS.find((one) => one.id === tab)!.icon,
-		words,
-		...(mark ? { mark } : {}),
-	});
-	const exit = deletes ? t("Delete company") : t("Leave company");
-	return [
-		place(
-			"general",
-			t("Account"),
-			general,
-			"name email password picture konto navn adgangskode billede",
-			t("Account"),
-		),
-		place(
-			"general",
-			t("Language & region"),
-			general,
-			"language region time zone timezone sprog dansk english tidszone område",
-			t("Language & region"),
-		),
-		place(
-			"general",
-			t("Appearance"),
-			general,
-			"theme dark light mode colour color composer interface size tema mørk lys farve størrelse",
-			t("Appearance"),
-		),
-		place("general", goodWillName(), general, "goodwill good will tax skat", goodWillName()),
-		place(
-			"company",
-			t("Staff at work"),
-			company,
-			"members people team invitations invite staff medlemmer personer invitationer inviter",
-			t("Staff at work"),
-		),
-		place(
-			"company",
-			t("Agent rules"),
-			company,
-			"rules approve approval ask first allow permissions safety regler godkend tilladelser",
-			t("Agent rules"),
-		),
-		place("company", exit, company, "delete leave remove slet forlad", exit),
-		place(
-			"company",
-			t("Invoices and card"),
-			company,
-			"invoices card payment billing good will tax fakturaer kort betaling skat",
-			goodWillName(),
-		),
-		place(
-			"leaderboard",
-			phrase("Leaderboard"),
-			t("Settings"),
-			"friends compare ranking awards streak venner rangliste",
-		),
-		place(
-			"ai-subscriptions",
-			t("Model accounts"),
-			subscriptions,
-			"chatgpt openai codex claude anthropic gemini google sign in login log ind",
-			t("Model accounts"),
-		),
-		place(
-			"ai-subscriptions",
-			t("Default models"),
-			subscriptions,
-			"model effort coding conversational voice tts standardmodeller stemme",
-			t("Default models"),
-		),
-		place("ai-subscriptions", t("Gemini API key"), subscriptions, "google gemini api key nøgle", t("Gemini API key")),
-	];
-}
-
-export function markSettingsPlace(text: string): void {
-	const until = performance.now() + 2500;
-	const look = () => {
-		const content = document.querySelector<HTMLElement>(".settings-content:not([hidden])");
-		const found = [...(content?.querySelectorAll<HTMLElement>("h2, button, summary") ?? [])].find(
-			(element) => element.textContent?.trim() === text && !element.closest("[hidden]"),
-		);
-		if (!found) {
-			if (performance.now() < until) requestAnimationFrame(look);
-			return;
-		}
-		const target = found.closest<HTMLElement>(".settings-group") ?? found;
-		target.scrollIntoView({ block: "center", behavior: reducedMotion() ? "auto" : "smooth" });
-		target.classList.remove("is-found");
-		void target.offsetWidth;
-		target.classList.add("is-found");
-		target.addEventListener("animationend", () => target.classList.remove("is-found"), { once: true });
-	};
-	requestAnimationFrame(look);
-}
+const COMPANY_TABS: ReadonlySet<SettingsCategory> = new Set(["company", "company-connections"]);
 
 /** AI subscriptions' lead, with or without a company open. */
 const subscriptionsLead = () =>
@@ -199,8 +65,7 @@ export class SettingsView {
 	readonly #close: () => void;
 	/** Opens the Friends window over Settings. */
 	readonly #openFriends: () => void;
-	/** Leaderboard, read once its tab shows. */
-	#leaderboard: LeaderboardView | undefined;
+	#diagnostics: DiagnosticsView | undefined;
 	readonly #companyRemoved: (profileId: string) => void;
 	readonly #lifetime = new AbortController();
 	readonly #content = h("div", { class: "settings-content", id: "settings-content", role: "tabpanel", tabindex: "0" });
@@ -245,6 +110,7 @@ export class SettingsView {
 	#geminiKey: GeminiKeyView | undefined;
 	/** AI subscriptions with no company open: the member's account logins. */
 	#accountSubscriptions: AccountSubscriptionsView | undefined;
+	#services: ServicesView | undefined;
 	#rules: RulesView | undefined;
 	#brand: CompanyBrandView | undefined;
 	/** The company's good will, on the Company tab. */
@@ -254,6 +120,7 @@ export class SettingsView {
 	/** General: the account's settings, then how the app looks. */
 	readonly #accountPanel = h("div");
 	readonly #myGoodWillSlot = h("div");
+	readonly #accountHealthHost: HTMLElement | undefined;
 	#feedback: TeamFeedback = {};
 
 	constructor(
@@ -266,6 +133,7 @@ export class SettingsView {
 		companyRemoved: (profileId: string) => void,
 		tab: SettingsTab = "general",
 		openFriends: () => void = () => {},
+		accountHealthHost?: HTMLElement,
 	) {
 		this.#api = api;
 		this.#hub = hub;
@@ -274,6 +142,7 @@ export class SettingsView {
 		this.#close = close;
 		this.#companyRemoved = companyRemoved;
 		this.#openFriends = openFriends;
+		this.#accountHealthHost = accountHealthHost;
 		this.#borrowedCompany = company;
 		const route = currentRoute();
 		this.#overCompany = Boolean(company) || route.name === "company";
@@ -459,9 +328,11 @@ export class SettingsView {
 		this.#connections?.dispose();
 		this.#geminiKey?.dispose();
 		this.#accountSubscriptions?.dispose();
+		this.#services?.dispose();
 		this.#rules?.dispose();
 		this.#goodWill?.dispose();
 		this.#myGoodWill?.dispose();
+		this.#diagnostics?.dispose();
 		this.#friends.dispose();
 		if (this.#ownsCompany) this.#company?.stop();
 		leave(this.el, "is-leaving", () => this.el.remove());
@@ -532,7 +403,7 @@ export class SettingsView {
 			button.tabIndex = tab === id ? 0 : -1;
 		}
 		if (tab === "general") this.#general();
-		else if (tab === "leaderboard") this.#drawLeaderboard();
+		else if (tab === "diagnostics") this.#drawDiagnostics();
 		else if (tab === "company") this.#drawCompany();
 		else if (tab === "ai-subscriptions" && !this.#company) this.#drawAccountSubscriptions();
 		else if (this.#company) {
@@ -558,10 +429,14 @@ export class SettingsView {
 					if (this.#auth.userId !== memberId || this.#company !== company || company.store.get().accessLost)
 						throw new Error("The account or company changed.");
 				};
-				this.#defaultModels = new DefaultModelsView(
-					createWebDefaultModels(this.#api.cloud, company.profile.profileId, memberId, lifetime, checkCurrent),
+				const defaults = createWebDefaultModels(
+					this.#api.cloud,
+					company.profile.profileId,
+					memberId,
 					lifetime,
+					checkCurrent,
 				);
+				this.#defaultModels = new DefaultModelsView(defaults, lifetime);
 				const refreshDefaults = () => void this.#defaultModels?.refresh();
 				this.#connections = new ConnectionsView(
 					createWebNativeSubscription(
@@ -579,6 +454,16 @@ export class SettingsView {
 					memberPlanSignIn(memberId, company.profile.profileId),
 					undefined,
 					refreshDefaults,
+					{
+						client: createWebClaudeKey(
+							this.#api.cloud,
+							company.profile.profileId,
+							memberId,
+							lifetime,
+							checkCurrent,
+						),
+						defaults,
+					},
 				);
 				this.#geminiKey = new GeminiKeyView(
 					createWebGeminiKey(this.#api.cloud, company.profile.profileId, memberId, lifetime, checkCurrent),
@@ -593,6 +478,35 @@ export class SettingsView {
 						this.#defaultModels.el,
 						this.#connections.el,
 						this.#geminiKey.el,
+					),
+				);
+			} else if (tab === "company-connections" && !this.#services) {
+				const canManage = () => {
+					const role = company.store.get().team?.role;
+					return role === "owner" || role === "admin";
+				};
+				this.#services = new ServicesView(
+					createWebConnectors(this.#api.cloud, {
+						profileId: company.profile.profileId,
+						environmentId: company.profile.environmentId,
+					}),
+					this.#companyLifetime.signal,
+					{
+						profileId: company.profile.profileId,
+						access: {
+							canManage,
+							memberName: (userId) =>
+								company.store.get().team?.members.find((member) => member.userId === userId)?.displayName ||
+								undefined,
+						},
+					},
+				);
+				this.#panels.set(
+					tab,
+					connectionsPage(
+						t("Company connections"),
+						t("The company's own accounts. Every agent can use them, and they stay when someone leaves."),
+						this.#services.el,
 					),
 				);
 			}
@@ -654,7 +568,17 @@ export class SettingsView {
 	#general(): void {
 		if (this.#lifetime.signal.aborted) return;
 		if (!this.#panels.has("general"))
-			this.#panels.set("general", h("div", null, this.#accountPanel, renderAppearance(), this.#myGoodWillSlot));
+			this.#panels.set(
+				"general",
+				h(
+					"div",
+					null,
+					...(this.#accountHealthHost ? [this.#accountHealthHost] : []),
+					this.#accountPanel,
+					renderAppearance(),
+					this.#myGoodWillSlot,
+				),
+			);
 		renderAccount(this.#auth, this.#accountPanel, this.#account, (next) => {
 			if (this.#lifetime.signal.aborted) return;
 			this.#account = { ...this.#account, ...next };
@@ -668,12 +592,17 @@ export class SettingsView {
 		if (this.#myGoodWillSlot.firstChild !== (mine ?? null)) replace(this.#myGoodWillSlot, mine);
 	}
 
-	#drawLeaderboard(): void {
+	#drawDiagnostics(): void {
 		if (this.#lifetime.signal.aborted) return;
-		if (!this.#leaderboard) {
-			this.#leaderboard = new LeaderboardView(this.#api, this.#lifetime.signal, () => this.#openFriends());
-			this.#panels.set("leaderboard", this.#leaderboard.el);
-		} else if (!this.#leaderboard.el.isConnected) void this.#leaderboard.load();
+		if (!this.#diagnostics) {
+			this.#diagnostics = new DiagnosticsView(
+				this.#api.cloud.traces ?? new TraceRecorder(200),
+				this.#lifetime.signal,
+			);
+			this.#panels.set("diagnostics", this.#diagnostics.el);
+		} else {
+			this.#diagnostics.render();
+		}
 	}
 
 	#setCompany(company: CompanyController | undefined, owned: boolean): void {
@@ -702,6 +631,8 @@ export class SettingsView {
 		this.#geminiKey = undefined;
 		this.#accountSubscriptions?.dispose();
 		this.#accountSubscriptions = undefined;
+		this.#services?.dispose();
+		this.#services = undefined;
 		this.#rules?.dispose();
 		this.#rules = undefined;
 		this.#brand = undefined;
@@ -716,13 +647,14 @@ export class SettingsView {
 		this.#staffRef = undefined;
 		this.#staffSnap = undefined;
 		this.#teamSnap = undefined;
-		for (const tab of ["company", "ai-subscriptions"] as const) this.#panels.delete(tab);
+		for (const tab of ["company", "ai-subscriptions", "company-connections"] as const) this.#panels.delete(tab);
 		if (company) {
 			this.#unsubscribe = company.store.subscribe(() => {
 				if (company.store.get().accessLost) {
 					this.#close();
 					return;
 				}
+				this.#services?.update();
 				this.#rules?.update();
 				if (this.#tab === "company") this.#drawCompany();
 			});
@@ -783,7 +715,15 @@ export class SettingsView {
 					company.store.set(({ profile }) => ({ profile: { ...profile, profileName: name } }));
 					this.#hub.renamed(company.profile.profileId, name);
 				},
+				logoChanged: () => {
+					surfacesOf(company)?.refreshIdentityFiles();
+				},
 			});
+			if (!surfacesOf(company) || !companyLogos()?.hasLogo?.(company.profile.profileId))
+				void companyLogos()
+					?.prefetchIdentity?.(company.profile.profileId, () => folder(), lifetime)
+					.then(() => this.#brand?.update())
+					.catch(() => undefined);
 			if (company.store.get().team?.capabilities.write)
 				void companyLogos()
 					?.sync(company.profile.profileId, folder, lifetime)

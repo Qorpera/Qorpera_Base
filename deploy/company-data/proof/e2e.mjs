@@ -1,10 +1,3 @@
-// The first live path, end to end, on a test machine (deploy/first-node/RUNTIME-COMPANY-DATABASES.md §12):
-//   - the platform's database as the migrations build it, with a test company's folder (the SQL tests' own fixture),
-//     and a real PostgREST in front of it, so a member's token is checked and their folder read runs as `authenticated`;
-//   - the company data store (a throwaway PostgreSQL) with the template and the gateway's logins;
-//   - the gateway, answering members over HTTP.
-// Database folders are written into the company folder through the folder's own commit. Their steps are applied, a
-// member asks named questions with their own rights, and a held watch call answers when a row changes.
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, createHmac, randomBytes } from "node:crypto";
 import { chmodSync, mkdtempSync, readFileSync } from "node:fs";
@@ -22,7 +15,6 @@ const member = (n) => `63000000-0000-4000-8000-00000000000${n}`;
 const sha256 = (text) => createHash("sha256").update(text).digest("hex");
 const here = new URL(".", import.meta.url).pathname;
 
-// ---- the files of the test company's databases, as they are written into its folder
 const FILES = {
 	"data/shop/database.toml": 'format = "qorpera.database/v1"\nname = "Shop"\nabout = "Orders of the web shop"\n',
 	"data/shop/tables/001-orders.sql": `create table orders (
@@ -52,13 +44,10 @@ where placed_at >= :since::timestamptz;
 	"data/shop/queries/writes.sql": "insert into orders (customer, amount) values ('x', 1) returning id;\n",
 	"data/shop/queries/two.sql": "select 1 as one; select 2 as two;\n",
 	"data/shop/queries/escape.sql": "select set_config('role', 'none', true) as role, (select count(*) from qorpera_data.steps) as steps;\n",
-	// A question of the shop that tries to become the private folder's read role, then reads it through a function.
 	"data/shop/queries/other-folder.sql": "select set_config('role', (select rolname from pg_roles where rolname like 'c\\_%\\_r2'), true) as role, query_to_xml('select * from hr.salaries', false, false, '') as rows;\n",
-	// A database only member 2 may read: its folder is private to them.
 	"data/hr/database.toml": 'format = "qorpera.database/v1"\nname = "People"\nabout = "Salaries"\n',
 	"data/hr/tables/001-salaries.sql": "create table salaries (name text primary key, monthly numeric(12,2) not null);\ninsert into salaries values ('Ada', 52000), ('Bo', 47000);\n",
 	"data/hr/queries/total.sql": "select sum(monthly) as monthly from salaries;\n",
-	// Steps that must not land.
 	"data/risky/database.toml": 'format = "qorpera.database/v1"\nname = "Risky"\nabout = "A step that destroys"\n',
 	"data/risky/tables/001-things.sql": "create table things (id int primary key, name text, weight int);\ninsert into things select n, 'thing ' || n, n from generate_series(1, 50) n;\n",
 	"data/risky/tables/002-drop-weight.sql": "alter table things drop column weight;\ndelete from things where id <= 10;\n",
@@ -71,7 +60,6 @@ where placed_at >= :since::timestamptz;
 };
 const TEXT_BY_HASH = new Map(Object.values(FILES).map((text) => [sha256(text), text]));
 
-// ---- the platform's database, with the folder fixture, and one psql session kept open for later folder commits
 const platform = await hostedDatabase("company_data_e2e");
 let rest = null;
 let gateway = null;
@@ -137,7 +125,6 @@ end $f$;
 insert into public.qorpera_company_path_resources(environment_id,path,path_match,scope,owner_user_id,policy,created_by_user_id)
 values ('${ENV}','data/hr','subtree','member_private','${member(2)}','normal','${member(1)}');`);
 	const group = (prefix) => Object.fromEntries(Object.entries(FILES).filter(([path]) => path.startsWith(prefix)));
-	// The shop's files are written by a member (member 2, a contributor); the others by the platform, as the fixture does.
 	await put("pg_temp.member(2)", "e2e-shop", group("data/shop/"));
 	await put("pg_temp.member(2)", "e2e-hr", group("data/hr/"));
 	await put("pg_temp.platform()", "e2e-risky", group("data/risky/"));
@@ -152,7 +139,6 @@ grant anon, authenticated, service_role to authenticator;`);
 	const seq = await sql(`select last_seq from public.qorpera_folder_clocks where environment_id = '${ENV}';`);
 	note(`the test company's folder holds ${Object.keys(FILES).length} files of 5 database folders (folder seq ${seq})`);
 
-	// ---- a real PostgREST in front of the platform's database, reached over a socket
 	const socketDirectory = mkdtempSync(join(tmpdir(), "cdrest-"));
 	chmodSync(socketDirectory, 0o777);
 	const image = spawnSync("docker", ["images", "--format", "{{.Repository}}:{{.Tag}}"], { encoding: "utf8" }).stdout
@@ -208,8 +194,6 @@ grant anon, authenticated, service_role to authenticator;`);
 	check("PostgREST answers a member's folder read with the member's own token", ready, image);
 	if (!ready) throw new Error("No PostgREST");
 
-	// ---- the store: the gateway's logins and the template, then the gateway
-	// The gateway's own three logins, and the key it derives each database folder's login passwords from.
 	const passwords = Object.fromEntries(["admin", "keeper", "watch"].map((login) => [login, randomBytes(16).toString("hex")]));
 	const logins = { ...passwords, folderKey: randomBytes(32).toString("hex") };
 	const psql = (database, file, variables = {}) => {
@@ -247,7 +231,6 @@ grant anon, authenticated, service_role to authenticator;`);
 			request.on("error", reject);
 			request.end(text);
 		});
-	/** A call as the web makes it: when the gateway asks for a file's text, the caller reads the file and sends it. */
 	const ask = async (bearer, verb, body) => {
 		let answer = await call(bearer, verb, body);
 		let rounds = 0;
@@ -263,14 +246,12 @@ grant anon, authenticated, service_role to authenticator;`);
 	const stranger = token("63000000-0000-4000-8000-0000000000ff");
 	const forged = token(member(1), "another-secret-another-secret-another-secret");
 
-	// ---- the reader of SQL files
 	const read1 = readStatement(FILES["data/shop/queries/sales-since.sql"]);
 	check("a question's words and parameters are read from its file", read1.ok && read1.parameters.join() === "since" && read1.words[0] === "What the shop sold since a day." && read1.sql.includes("$1::timestamptz"));
 	const tricky = readStatement("select ':no' as a, \":no\" as b, $q$ :no $q$ as c, x::int /* :no */ from t where y = :yes -- :no\n and z = :yes;");
 	check("parameters inside strings, names, dollar quotes and comments are left alone", tricky.ok && tricky.parameters.join() === "yes", JSON.stringify(tricky.parameters ?? tricky.problem));
 	check("two statements in a file are refused by the reader", readStatement("select 1; select 2").ok === false);
 
-	// ---- steps
 	const first = await call(contributor, "apply", { database: "shop" });
 	check("the gateway asks the caller for the step texts it does not hold, by hash", first.status === 200 && first.value.need?.length === 2, JSON.stringify(first.value).slice(0, 160));
 	const wrong = await call(contributor, "apply", { database: "shop", texts: Object.fromEntries(first.value.need.map((wanted) => [wanted.sha256, "drop table everything;"])) });
@@ -290,7 +271,6 @@ grant anon, authenticated, service_role to authenticator;`);
 	const triggers = await withAdmin(store, (db) => db.query("select count(*)::int as n from pg_trigger where tgrelid = 'shop.orders'::regclass and tgname like 'qorpera_%' and not tgisinternal"));
 	check("the new table carries Qorpera's six triggers", triggers.rows[0].n === 6, `${triggers.rows[0].n}`);
 
-	// ---- questions, with the viewer's own rights
 	const since = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
 	const needText = await call(viewer, "query", { database: "shop", question: "sales-since", params: { since } });
 	check("a question the gateway has not seen is asked for by its hash", needText.value.need?.[0]?.path === "data/shop/queries/sales-since.sql");
@@ -329,7 +309,6 @@ grant anon, authenticated, service_role to authenticator;`);
 	const pretend = await ask(owner, "query", { database: "shop", question: "mine", params: { viewer: member(3) } });
 	check("a page cannot say who is looking", pretend.status === 400, pretend.value.error);
 
-	// ---- what a question may not do
 	const began = now();
 	const slow = await ask(viewer, "query", { database: "shop", question: "slow" });
 	check("a slow question is stopped at 2 s", slow.status === 408 && now() - began < 3500, `${slow.status} after ${Math.round(now() - began)} ms`);
@@ -342,7 +321,6 @@ grant anon, authenticated, service_role to authenticator;`);
 	const orders = await withAdmin(store, (db) => db.query("select count(*)::int as n from shop.orders"));
 	check("nothing was written by the refused questions", orders.rows[0].n === 240);
 
-	// ---- steps that must not land
 	const risky = await ask(contributor, "apply", { database: "risky" });
 	const held = risky.value.results?.find((result) => result.name === "002-drop-weight");
 	check("a step that drops a column and deletes rows is held, with what it would destroy", held?.state === "held" && held.destroys?.some((effect) => effect.what === "dropped table column") && held.destroys?.some((effect) => effect.what === "deleted rows" && effect.rows === 10), JSON.stringify(held));
@@ -357,12 +335,10 @@ grant anon, authenticated, service_role to authenticator;`);
 	const ledger = await withAdmin(store, (db) => db.query("select count(*)::int as n from sneaky.ledger"));
 	check("a step that tries to end the transaction fails, and what follows it does not run", commits?.state === "failed" && ledger.rows[0].n === 20, JSON.stringify(commits));
 
-	// ---- the folder stays the truth: a changed file is used at the next call, a changed applied step stops applying
 	const newQuestion = "-- Orders and money by status, with each order's average.\nselect status, orders, total, round(total / orders, 2) as average from order_totals order by status;\n";
 	TEXT_BY_HASH.set(sha256(newQuestion), newQuestion);
 	await put("pg_temp.member(2)", "e2e-question-2", { "data/shop/queries/by-status.sql": newQuestion });
 	await sleep(50);
-	// The gateway keeps a member's folder read for 10 s: another member's first read sees the new file at once.
 	const changedQuestion = await ask(owner, "query", { database: "shop", question: "by-status" });
 	check("a question changed in the folder is the one asked at the next read", changedQuestion.value.columns?.join() === "status,orders,total,average", JSON.stringify(changedQuestion.value.columns));
 	const tampered = FILES["data/shop/tables/001-orders.sql"].replace("amount >= 0", "amount >= -1");
@@ -377,7 +353,6 @@ grant anon, authenticated, service_role to authenticator;`);
 	const afterBack = await ask(token(member(4)), "apply", { database: "shop" });
 	check("with the applied step put back, a new step is applied", afterBack.value.applied === true && afterBack.value.results?.at(-1)?.name === "003-customers" && afterBack.value.results.at(-1).state === "applied", JSON.stringify(afterBack.value).slice(0, 300));
 
-	// ---- live: a held watch call answers when a row changes
 	const watched = { database: "shop", question: "sales-since", params: { since } };
 	const current = (await ask(viewer, "query", watched)).value;
 	const quiet = now();
@@ -419,7 +394,6 @@ grant anon, authenticated, service_role to authenticator;`);
 	note(`the gateway holds ${connections.rows[0].n} connections to the store now`);
 	await live.end();
 
-	// ---- kept running for a page to look at
 	const demo = Number(process.env.CDPROOF_DEMO_SECONDS ?? 0);
 	if (demo > 0) {
 		const feeder = await insert();

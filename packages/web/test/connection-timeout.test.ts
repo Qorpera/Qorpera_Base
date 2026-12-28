@@ -36,6 +36,22 @@ function silentCloud(): { cloud: Cloud; asked: string[] } {
 	return { cloud, asked };
 }
 
+describe("a call with an Anthropic API key in it", () => {
+	it("never leaves the browser, whatever it is for, and says why", async () => {
+		const { cloud, asked } = silentCloud();
+		const key = "sk-ant-api03-FixtureKeyNotReal0123456789";
+		for (const args of [{ p_body: `Use ${key}` }, { p_answer: { values: [key] } }, { p_items: [{ text: key }] }]) {
+			await expect(cloud.rpc("qorpera_send_member_mail", args)).rejects.toThrow(
+				"This has an Anthropic API key in it, so it was not sent. Take the key out. A key belongs only in Settings → AI subscriptions.",
+			);
+			expect(() => cloud.supabase.rpc("qorpera_update_surface_automation", args)).toThrow("so it was not sent");
+		}
+		expect(asked).toEqual([]);
+		void cloud.rpc("qorpera_send_member_mail", { p_body: "A key starts with sk-ant-" }).catch(() => undefined);
+		await vi.waitFor(() => expect(asked).toHaveLength(1));
+	});
+});
+
 describe("a cloud that never answers", () => {
 	it("gives up on a database call after twenty seconds, as a lost connection", async () => {
 		vi.useFakeTimers();
@@ -116,8 +132,16 @@ describe("a cloud that never answers", () => {
 
 	it("aborts a database response streaming mid-body when the caller signal aborts", async () => {
 		let canceled = false;
+		let streamingStarted!: () => void;
+		const streaming = new Promise<void>((resolve) => {
+			streamingStarted = resolve;
+		});
 		vi.stubGlobal("fetch", () => {
 			const body = new ReadableStream<Uint8Array>({
+				pull() {
+					streamingStarted();
+					return new Promise(() => {});
+				},
 				cancel() {
 					canceled = true;
 				},
@@ -132,8 +156,7 @@ describe("a cloud that never answers", () => {
 		clouds.push(cloud);
 		const stop = new AbortController();
 		const pending = cloud.rpc("qorpera_list_hosted_profiles", {}, stop.signal);
-		await Promise.resolve();
-		await Promise.resolve();
+		await streaming;
 		stop.abort(new DOMException("Cancelled", "AbortError"));
 		await expect(pending).rejects.toBeInstanceOf(CloudRpcError);
 		expect(canceled).toBe(true);
@@ -212,5 +235,23 @@ describe("a cloud that never answers", () => {
 		expect(settled).toBe(false);
 		await vi.advanceTimersByTimeAsync(1);
 		expect(settled).toBe(true);
+	});
+
+	it("rejects cloud.rpc promptly when caller signal aborts while auth getSession is stalled", async () => {
+		const { cloud, asked } = silentCloud();
+		vi.spyOn(cloud.supabase.auth, "getSession").mockImplementation(() => new Promise(() => {}));
+		const stop = new AbortController();
+		const pending = cloud.rpc("qorpera_list_hosted_profiles", {}, stop.signal);
+		await Promise.resolve();
+		stop.abort(new DOMException("Company parked", "AbortError"));
+		const error = await pending.catch((err: unknown) => err);
+		expect(error).toBeInstanceOf(CloudRpcError);
+		expect(connectionLost(error)).toBe(false);
+		expect(asked).toEqual([]);
+	});
+
+	it("keeps lockAcquireTimeout disabled so navigatorLock never steals an in-flight auth lock across tabs", () => {
+		const { cloud } = silentCloud();
+		expect((cloud.supabase.auth as unknown as { lockAcquireTimeout?: number }).lockAcquireTimeout).toBe(-1);
 	});
 });

@@ -26,7 +26,7 @@ export type MenuEntry =
 			disabled?: boolean;
 			select: () => void;
 	  }
-	| { kind: "submenu"; label: string; icon?: string; items: MenuEntry[] }
+	| { kind: "submenu"; label: string; icon?: string; items: MenuEntry[]; ariaLabel?: string }
 	/** A row that opens a panel of its own beside it, as a submenu opens (the apps drawer's Icon and colour): `panel`
 	 * builds it, with `close` to close the whole menu, and `dispose` runs when it closes. */
 	| {
@@ -44,6 +44,7 @@ export interface ContextMenuOptions {
 	/** Where the pointer was, in viewport pixels. The menu opens down and to the right of it. */
 	x: number;
 	y: number;
+	up?: boolean;
 	items: MenuEntry[];
 	/** Gets focus back when the menu closes, and a class while it is open. */
 	opener?: HTMLElement;
@@ -148,6 +149,7 @@ export function openContextMenu(options: ContextMenuOptions): ContextMenu {
 						role: "menuitem",
 						"aria-haspopup": entry.kind === "panel" ? "dialog" : "menu",
 						"aria-expanded": "false",
+						...(entry.kind === "submenu" && entry.ariaLabel ? { "aria-label": entry.ariaLabel } : {}),
 					},
 					glyph,
 					h("span", { class: "context-menu-label" }, entry.label),
@@ -275,8 +277,9 @@ export function openContextMenu(options: ContextMenuOptions): ContextMenu {
 			options.onClose?.(closedBy);
 		},
 	};
+	if (options.up) root.classList.add("is-up");
 	(options.container ?? document.body).append(root);
-	place(root, options.x, options.y);
+	place(root, options.x, options.up ? Math.max(MARGIN * uiScale(), options.y - root.offsetHeight) : options.y);
 	opener?.classList.add("menu-open");
 	active = handle;
 	menuItems(root)[0]?.focus({ preventScroll: true });

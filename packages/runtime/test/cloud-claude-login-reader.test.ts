@@ -28,7 +28,7 @@ if (args[0] === "-p") {
 	if (process.stdin.isTTY) process.stdin.setRawMode(true);
 	const prompt = args[0];
 	const kind = prompt.split(" ")[1] || "";
-	const draw = (lines) => (lines.some((line) => line.includes("Enter to confirm")) && log("DRAWN confirm " + Date.now()), process.stdout.write("\\x1b[2J\\x1b[H" + ["\\u276f " + prompt, "\\u2500\\u2500\\u2500\\u2500"].concat(lines).join("\\r\\n")));
+	const draw = (lines) => (lines.some((line) => line.includes("enter to confirm")) && log("DRAWN confirm " + Date.now()), process.stdout.write("\\x1b[2J\\x1b[H" + ["\\u276f " + prompt, "\\u2500\\u2500\\u2500\\u2500"].concat(lines).join("\\r\\n")));
 	const launches = Number(fs.existsSync(path + ".launches") ? fs.readFileSync(path + ".launches", "utf8") : "0") + 1;
 	fs.writeFileSync(path + ".launches", String(launches));
 	if (launches <= (scenario.uncheckedLaunches || 0)) draw(["  \\u23bf  Couldn't check for a reset right now · try again in a moment"]);
@@ -54,7 +54,7 @@ const confirm = (words: string, count: string, focusYes = true) => [
 	`  ${focusYes ? "❯ " : "  "}Yes, use my ${words}`,
 	`  ${focusYes ? "  " : "❯ "}No, keep it`,
 	"",
-	"  Enter to confirm · Esc to cancel",
+	"  enter to confirm · esc to cancel",
 ];
 
 const roots: string[] = [];
@@ -105,6 +105,12 @@ describe.skipIf(process.platform !== "linux")("Claude Code's screens, read and p
 		const lines = await log();
 		expect(lines).toContain('CREDENTIALS {"claudeAiOauth":{"accessToken":"CANARY-READER"}}');
 		expect(lines).toContain('SETTINGS {"hasCompletedOnboarding":true}');
+		const asked = JSON.parse((lines.find((line) => line.startsWith('ARGS ["-p"')) as string).slice(5)) as string[];
+		expect(JSON.parse(asked[asked.indexOf("--settings") + 1] as string)).toEqual({
+			syncClaudeAiSkills: false,
+			syncClaudeAiPlugins: false,
+			disableAllHooks: true,
+		});
 		expect(lines.filter((line) => line.startsWith("KEY ") && line.includes("\\r"))).toEqual([]);
 		expect((await readdir(root)).filter((name) => name.startsWith("qorpera-claude-read-"))).toEqual([]);
 	});
@@ -160,7 +166,7 @@ describe.skipIf(process.platform !== "linux")("Claude Code's screens, read and p
 		expect(result.resets?.entries).toEqual([expect.objectContaining({ kind: "full", left: 3, usable: "now" })]);
 		const lines = await read.log();
 		expect(lines.filter((line) => line === 'ARGS ["/limit-reset"]')).toHaveLength(3);
-		expect(lines.filter((line) => line.startsWith("KEY ") && line !== 'KEY "\\u0003"')).toEqual([]);
+		expect(lines.filter((line) => line.startsWith("KEY ") && !/^KEY "(?:\\u0003)+"$/.test(line))).toEqual([]);
 		const reset = await reader({ screens: FULL, answer: "Limits reset · 2 full resets left", uncheckedLaunches: 1 });
 		expect(await reset.read.useClaudeReset({ credentials, kind: "full" }, AbortSignal.timeout(30_000))).toEqual({
 			outcome: "reset",

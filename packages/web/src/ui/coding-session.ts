@@ -13,7 +13,8 @@
  * works, a slower one while it waits or after it finished (a follow-up starts it
  * again). */
 
-import { describeError } from "../cloud/client.ts";
+import { holdsClaudeKey } from "../cloud/claude-key-text.ts";
+import { claudeKeyInText, describeError } from "../cloud/client.ts";
 import {
 	type CodingHarness,
 	type CodingSession,
@@ -25,8 +26,10 @@ import {
 	codingSessionTakesInput,
 	compareCodingSessions,
 } from "../cloud/coding-session.ts";
+import { modelName } from "../cloud/session-model.ts";
 import type { HostedStaffAgent, JsonValue } from "../cloud/types.ts";
 import { agentFigure } from "./avatar.ts";
+import { claudeHoldText } from "./claude-words.ts";
 import {
 	conversationTimestampLabel,
 	conversationTimestampTitle,
@@ -42,7 +45,11 @@ import { quietScroll } from "./quiet-scroll.ts";
 import { codingFailureReason, manageUsageLink } from "./run-failure.ts";
 import { uiScale } from "./scale.ts";
 
-export const HARNESS_NAMES: Record<CodingHarness, string> = { codex: "Codex", "claude-code": "Claude Code" };
+export const HARNESS_NAMES: Record<CodingHarness, string> = {
+	codex: "Codex",
+	"claude-code": "Claude Code",
+	gemini: "Gemini",
+};
 
 /** The names the captions are written with. `owner` is "you" for the owner's own view. */
 export interface CodingSessionNames {
@@ -188,7 +195,7 @@ export function codingSessionStatus(
 				text: [
 					session.lastStep === NO_CHANGE_STEP
 						? t("Finishing")
-						: session.repository.host !== "qorpera"
+						: session.repository && session.repository.host !== "qorpera"
 							? t("Opening the pull request")
 							: session.lastStep === CHECKS_STEP
 								? t("Checking the change before saving it")
@@ -234,7 +241,12 @@ export interface CodingSessionApi {
 export function codingLoginReason(
 	code: string | undefined,
 	names: Pick<CodingSessionNames, "owner" | "ownerIsViewer">,
+	key = false,
 ): string | undefined {
+	if (key && names.ownerIsViewer && (code === "login_removed" || code === "login_needs_sign_in"))
+		return t(
+			"Your Claude API key could not pay for this session, so its turn could not run. Add a new one in Settings, AI subscriptions, then send a message to continue.",
+		);
 	const reason =
 		code === "login_removed"
 			? t("This session's login was removed, so its turn could not run.")
@@ -303,6 +315,11 @@ const HARNESS_MARKS: Record<CodingHarness, { viewBox: string; markup: string }> 
 		viewBox: "3 3 18 18",
 		markup:
 			'<path d="M5.5 7.5 10 12l-4.5 4.5M12.5 17h6" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>',
+	},
+	gemini: {
+		viewBox: "0 0 24 24",
+		markup:
+			'<path fill="currentColor" d="M12 1C13.4 8.2 15.8 10.6 23 12 15.8 13.4 13.4 15.8 12 23 10.6 15.8 8.2 13.4 1 12 8.2 10.6 10.6 8.2 12 1Z"/>',
 	},
 	"claude-code": {
 		viewBox: "0 0 24 24",
@@ -644,6 +661,11 @@ export class CodingSessionElement {
 	async #send(text: string, typed = false): Promise<void> {
 		const value = text.trim();
 		if (!value || this.#busy || this.disposed || !codingSessionTakesInput(this.#session)) return;
+		if (holdsClaudeKey(value)) {
+			this.#error = claudeKeyInText();
+			this.#render();
+			return;
+		}
 		await this.#act(
 			"answer",
 			(requestId) => this.#options.api.answer(this.#session.workerId, value, requestId),
@@ -694,6 +716,12 @@ export class CodingSessionElement {
 		const forLogin = session.reason === "usage_limit" || session.reason?.startsWith("login_") === true;
 		if (!cannotPay && !(forLogin && !moved)) return undefined;
 		return JSON.stringify([session.workerId, session.sequence, session.loginState, session.reason, moved]);
+	}
+
+	#renderKeyHold(owns: boolean): HTMLElement | null {
+		const key = owns && codingSessionGoing(this.#session) ? this.#session.claudeKey : undefined;
+		if (!key?.holdReason) return null;
+		return h("p", { class: "muted coding-key-hold", role: "status" }, claudeHoldText(key.holdReason, key.until));
 	}
 
 	/** The owner's other logins under the composer, each a button that moves the session to it. */
@@ -854,8 +882,8 @@ export class CodingSessionElement {
 		const introKey = JSON.stringify([
 			session.title,
 			session.harness,
-			session.repository.host,
-			session.repository.name,
+			session.repository?.host,
+			session.repository?.name,
 			session.branch,
 			session.model,
 		]);
@@ -1116,7 +1144,7 @@ export class CodingSessionElement {
 				}
 				case "failed": {
 					// A turn whose login could not pay (20260930551000): why, and who can choose another login.
-					const login = codingLoginReason(text(event.body, "code"), names);
+					const login = codingLoginReason(text(event.body, "code"), names, this.#session.claudeKey !== undefined);
 					if (login) {
 						note(h("div", { class: "conversation-note coding-note coding-row-error", role: "note" }, login));
 						break;
@@ -1127,6 +1155,8 @@ export class CodingSessionElement {
 						usageLimit: flag(event.body, "usageLimit"),
 						paidByChatgptPlan: flag(event.body, "paidByChatgptPlan"),
 						mine: this.#options.viewerOwns(this.#session),
+						claude: session.harness === "claude-code",
+						...(session.claudeKey ? { claudeKey: session.claudeKey } : {}),
 					};
 					note(
 						h(
@@ -1271,9 +1301,11 @@ export class CodingSessionElement {
 	/** The top of the transcript: the harness, the task and where it works. */
 	#renderIntro(): HTMLElement {
 		const session = this.#session;
-		// The branch is a GitHub pull request's; for code kept in Qorpera it is the session's own, and says nothing here.
-		const branch = session.repository.host === "qorpera" ? undefined : shortBranch(session.branch);
-		const meta = [session.repository.name, branch, session.model].filter(Boolean) as string[];
+		const branch =
+			session.repository && session.repository.host !== "qorpera" ? shortBranch(session.branch) : undefined;
+		const meta = [session.repository?.name, branch, session.model ? modelName(session.model) : undefined].filter(
+			Boolean,
+		) as string[];
 		const mark = harnessBadge(session.harness);
 		mark.removeAttribute("title");
 		return h(
@@ -1286,7 +1318,7 @@ export class CodingSessionElement {
 				{ class: "coding-meta" },
 				...meta.flatMap((part, index) => [
 					index ? h("span", { "aria-hidden": "true" }, "·") : null,
-					h("span", { class: branch !== undefined && index === 1 ? "coding-mono" : undefined }, part),
+					h("span", { class: branch !== undefined && part === branch ? "coding-mono" : undefined }, part),
 				]),
 			),
 		);
@@ -1307,8 +1339,8 @@ export class CodingSessionElement {
 				: t("{count} artifacts", { count: session.artifacts.length })
 			: undefined;
 		const meta = [
-			`${session.repository.owner}/${session.repository.name}`,
-			`${shortBranch(session.branch)} → ${session.repository.baseBranch}`,
+			session.repository ? `${session.repository.owner}/${session.repository.name}` : undefined,
+			session.repository ? `${shortBranch(session.branch)} → ${session.repository.baseBranch}` : undefined,
 			files,
 			artifacts,
 		].filter(Boolean) as string[];
@@ -1399,6 +1431,7 @@ export class CodingSessionElement {
 		const choices = question ? options(question.body) : [];
 		// The status text carries whether the session stands by, runs something or sleeps, where it is shown.
 		const loginOffer = this.#renderLoginOffer(owns);
+		const keyHold = this.#renderKeyHold(owns);
 		const key = JSON.stringify([
 			status,
 			owns,
@@ -1410,6 +1443,7 @@ export class CodingSessionElement {
 			this.#error,
 			names,
 			loginOffer?.textContent ?? null,
+			keyHold?.textContent ?? null,
 		]);
 		if (key === this.#footerKey) return;
 		this.#footerKey = key;
@@ -1456,6 +1490,7 @@ export class CodingSessionElement {
 						}),
 					)
 				: null,
+			keyHold,
 			loginOffer,
 			owns && this.#error ? h("div", { class: "coding-row-error", role: "alert" }, this.#error) : null,
 		);

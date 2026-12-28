@@ -1,76 +1,60 @@
-//! Git's ignore rules, for the machine caches (deploy/first-node/RUNTIME-FOLDER-MACHINE-CACHES.md, rule 4): a new file
-//! or folder in a git worktree is a machine cache when git ignores it. This parses a `.gitignore` or `info/exclude`
-//! and decides a path as git 2.56 does: `Documentation/gitignore.adoc`, and where git's code says more, `dir.c`
-//! (`add_patterns_from_buffer`, `trim_trailing_spaces`, `parse_path_pattern`, `match_basename`, `match_pathname`,
-//! `prep_exclude`, `last_matching_pattern`) and `wildmatch.c`, ported as they are.
-//!
-//! The caller reads the files. Git opens a `.gitignore` without following a symlink, so a symlinked one counts as
-//! none; `core.excludesFile` does not count here, and matching is case-sensitive (`core.ignoreCase` false).
-
-/// Git leaves out an ignore file this large or larger (`PATTERN_MAX_FILE_SIZE`, with the newline git adds).
 pub const MAX_FILE: usize = 100 * 1024 * 1024;
 
-/// One ignore file's patterns (a `.gitignore`, or `info/exclude`), in its order.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Patterns {
 	patterns: Vec<Pattern>,
 }
 
-/// One pattern line, as git's `parse_path_pattern` leaves it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Pattern {
-	/// The pattern without its `!` and its trailing `/`.
 	text: Vec<u8>,
-	/// How many bytes at its start hold no wildcard (`nowildcardlen`).
 	literal: usize,
-	/// A `!` pattern, which takes a path back.
 	negative: bool,
-	/// A trailing `/`: it matches folders only.
 	folder_only: bool,
-	/// No other `/`: it matches the path's last name, at any depth.
 	name_only: bool,
-	/// A `*` and then no wildcard: the last name only has to end with the rest.
 	ends_with: bool,
 }
 
 impl Patterns {
-	/// Parses the file's bytes (not UTF-8 checked: patterns and paths are bytes).
 	pub fn parse(text: &[u8]) -> Patterns {
 		if text.len() >= MAX_FILE {
 			return Patterns::default();
 		}
 		let text = text.strip_prefix(b"\xef\xbb\xbf").unwrap_or(text);
-		let patterns = text
-			.split(|&byte| byte == b'\n')
-			.filter(|line| !matches!(line.first(), None | Some(b'#')))
-			.map(|line| {
+		let mut patterns = Vec::new();
+		let mut start = 0;
+		loop {
+			let end = memchr::memchr(b'\n', &text[start..]).map_or(text.len(), |i| start + i);
+			let line = &text[start..end];
+			if !matches!(line.first(), None | Some(b'#')) {
 				let line = line.strip_suffix(b"\r").unwrap_or(line);
-				let line = line.split(|&byte| byte == 0).next().unwrap_or(line);
-				Pattern::new(trim_trailing_spaces(line))
-			})
-			.collect();
+				let line = match memchr::memchr(0, line) {
+					Some(nul) => &line[..nul],
+					None => line,
+				};
+				patterns.push(Pattern::new(trim_trailing_spaces(line)));
+			}
+			if end == text.len() {
+				break;
+			}
+			start = end + 1;
+		}
 		Patterns { patterns }
 	}
 
-	/// The last pattern in the file that matches `path`, a path relative to the file's folder (`/`-separated, no
-	/// leading or trailing `/`), which is a folder when `folder`: Some(true) when it ignores it, Some(false) when it is
-	/// a negated one (`!`) that takes it back, None when none matches.
 	pub fn decide(&self, path: &str, folder: bool) -> Option<bool> {
 		let path = path.as_bytes();
 		if path.is_empty() {
 			return None;
 		}
-		let name = path.rsplit(|&byte| byte == b'/').next().unwrap_or(path);
+		let name = match memchr::memrchr(b'/', path) {
+			Some(pos) => &path[pos + 1..],
+			None => path,
+		};
 		self.patterns.iter().rev().find(|pattern| pattern.matches(path, name, folder)).map(|pattern| !pattern.negative)
 	}
 }
 
-/// Whether git ignores `path` in a worktree (relative to its top, `/`-separated, no leading or trailing `/`), a
-/// folder when `folder`. `gitignore(dir)` gives the `.gitignore` in the worktree's folder `dir` ("" for the top),
-/// None when there is none (a reference to it, or a shared one); `exclude` is the repository's `info/exclude`.
-///
-/// Each folder on the way down is decided first, with the files above it: once one is ignored, so is everything
-/// under it, and the `.gitignore` files inside it are not asked for (git's `prep_exclude`).
 pub fn ignored<P: std::ops::Deref<Target = Patterns>>(
 	path: &str,
 	folder: bool,
@@ -96,8 +80,6 @@ pub fn ignored<P: std::ops::Deref<Target = Patterns>>(
 	decided(path, folder, &files, exclude) == Some(true)
 }
 
-/// The first answer from the `.gitignore` files, deepest first (each with where its folder's part of `path` starts),
-/// then from `info/exclude` (git's `last_matching_pattern_from_lists`).
 fn decided<P: std::ops::Deref<Target = Patterns>>(
 	path: &str,
 	folder: bool,
@@ -112,7 +94,6 @@ fn decided<P: std::ops::Deref<Target = Patterns>>(
 }
 
 impl Pattern {
-	/// Git's `parse_path_pattern` of one line, its comment and trailing spaces already gone.
 	fn new(line: &[u8]) -> Pattern {
 		let (negative, line) = match line.strip_prefix(b"!") {
 			Some(rest) => (true, rest),
@@ -128,7 +109,7 @@ impl Pattern {
 		};
 		Pattern {
 			literal: simple_length(text),
-			name_only: !text.contains(&b'/'),
+			name_only: memchr::memchr(b'/', text).is_none(),
 			ends_with,
 			text: text.to_vec(),
 			negative,
@@ -136,8 +117,6 @@ impl Pattern {
 		}
 	}
 
-	/// Whether it matches `path`, whose last name is `name` (git's `last_matching_pattern_from_list`, one pattern). A
-	/// match `wildmatch` gives up on counts as the one that leaves less out: a negated pattern matches, another does not.
 	fn matches(&self, path: &[u8], name: &[u8], folder: bool) -> bool {
 		if self.folder_only && !folder {
 			return false;
@@ -146,7 +125,6 @@ impl Pattern {
 		matched.unwrap_or(self.negative)
 	}
 
-	/// Git's `match_basename`.
 	fn matches_name(&self, name: &[u8]) -> Option<bool> {
 		if self.literal == self.text.len() {
 			Some(name == self.text.as_slice())
@@ -157,7 +135,6 @@ impl Pattern {
 		}
 	}
 
-	/// Git's `match_pathname`, for a path relative to the pattern's folder.
 	fn matches_path(&self, path: &[u8]) -> Option<bool> {
 		let (mut pattern, literal) = match self.text.strip_prefix(b"/") {
 			Some(rest) => (rest, self.literal.saturating_sub(1)),
@@ -174,7 +151,7 @@ impl Pattern {
 			if pattern.len() == literal && path.len() == literal {
 				return Some(true);
 			}
-			// Git keeps the literal start's last byte, so that wildmatch sees where a name starts.
+			// WHY: Keep the last byte of the literal prefix so wildmatch sees leading `/` boundaries as git does.
 			pattern = rest(pattern, literal - 1);
 			path = rest(path, literal - 1);
 		}
@@ -182,7 +159,6 @@ impl Pattern {
 	}
 }
 
-/// Git's `trim_trailing_spaces`: drops the trailing spaces (not tabs) that no backslash quotes.
 fn trim_trailing_spaces(line: &[u8]) -> &[u8] {
 	let mut last_space = None;
 	let mut at = 0;
@@ -208,27 +184,22 @@ fn trim_trailing_spaces(line: &[u8]) -> &[u8] {
 	}
 }
 
-/// Git's `simple_length`: how many bytes come before the first wildcard.
 fn simple_length(text: &[u8]) -> usize {
 	text.iter().position(|&byte| is_glob_special(byte)).unwrap_or(text.len())
 }
 
-/// Git's `is_glob_special`.
 fn is_glob_special(byte: u8) -> bool {
 	matches!(byte, b'*' | b'?' | b'[' | b'\\')
 }
 
-/// The byte at `at`, or 0 past the end (where a C string ends).
 fn byte(text: &[u8], at: usize) -> u8 {
 	text.get(at).copied().unwrap_or(0)
 }
 
-/// The bytes from `at` on (none past the end).
 fn rest(text: &[u8], at: usize) -> &[u8] {
 	text.get(at..).unwrap_or_default()
 }
 
-/// How git's `dowild` ends: the two aborts end the `*` loops above it early. `GivenUp` (not git's) ends them all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Wild {
 	Match,
@@ -238,15 +209,10 @@ enum Wild {
 	GivenUp,
 }
 
-/// How deep `dowild` calls itself, and how often in one match, before it gives up. Git has no limit: its matcher calls
-/// itself once for each `*` it is in, and a pattern of many `**/` takes time binomial in them on a path with slashes it
-/// does not match. No pattern a person writes comes near either; the mount's stack and its time are kept from one
-/// that does.
+// WHY: Cap recursion depth and call count so pathological `**/` patterns cannot blow the mount stack or stall FUSE.
 const MAX_DEPTH: usize = 256;
 const MAX_CALLS: usize = 1 << 16;
 
-/// Git's `wildmatch` without case folding; `pathname` is `WM_PATHNAME`. None when it gives up (`MAX_DEPTH`,
-/// `MAX_CALLS`).
 fn wildmatch(pattern: &[u8], text: &[u8], pathname: bool) -> Option<bool> {
 	match dowild(pattern, text, pathname, 0, &mut 0) {
 		Wild::GivenUp => None,
@@ -254,8 +220,6 @@ fn wildmatch(pattern: &[u8], text: &[u8], pathname: bool) -> Option<bool> {
 	}
 }
 
-/// Git's `dowild`, called `depth` deep, counting the `calls` of its match. A call inside it starts its pattern where
-/// the C code passes `p`, as git's `**` check reads back from there.
 fn dowild(pattern: &[u8], text: &[u8], pathname: bool, depth: usize, calls: &mut usize) -> Wild {
 	*calls += 1;
 	if depth >= MAX_DEPTH || *calls > MAX_CALLS {
@@ -308,13 +272,13 @@ fn dowild(pattern: &[u8], text: &[u8], pathname: bool, depth: usize, calls: &mut
 					!pathname
 				};
 				if byte(pattern, p) == 0 {
-					if !match_slash && rest(text, t).contains(&b'/') {
+					if !match_slash && memchr::memchr(b'/', rest(text, t)).is_some() {
 						return Wild::AbortToStarStar;
 					}
 					return Wild::Match;
 				}
 				if !match_slash && byte(pattern, p) == b'/' {
-					match rest(text, t).iter().position(|&c| c == b'/') {
+					match memchr::memchr(b'/', rest(text, t)) {
 						Some(slash) => t += slash,
 						None => return Wild::AbortAll,
 					}
@@ -393,7 +357,6 @@ fn dowild(pattern: &[u8], text: &[u8], pathname: bool, depth: usize, calls: &mut
 							return Wild::AbortAll;
 						}
 						if p == start || byte(pattern, p - 1) != b':' {
-							// No `:]`: the `[` is a member like any other.
 							p = start - 2;
 							p_ch = b'[';
 							matched |= t_ch == p_ch;
@@ -434,8 +397,6 @@ fn dowild(pattern: &[u8], text: &[u8], pathname: bool, depth: usize, calls: &mut
 	}
 }
 
-/// Whether `byte` is in the POSIX class `name` as git's ASCII-only ctype has it (`sane-ctype.h`: `space` is space,
-/// tab, newline and carriage return only), None for a name git does not know.
 fn class(name: &[u8], byte: u8) -> Option<bool> {
 	Some(match name {
 		b"alnum" => byte.is_ascii_alphanumeric(),
@@ -459,12 +420,10 @@ mod tests {
 	use super::*;
 	use std::collections::HashMap;
 
-	/// A case's ignore file in the repository's `info/exclude`, not in a worktree folder.
 	const EXCLUDE: &str = "info/exclude";
 	const FILE: bool = false;
 	const DIR: bool = true;
 
-	/// Ignore files (worktree folder or EXCLUDE, text), the path, whether it is a folder, whether git ignores it.
 	type Case = (&'static [(&'static str, &'static str)], &'static str, bool, bool);
 
 	const CASES: &[Case] = &[
@@ -486,18 +445,15 @@ mod tests {
 		(&[("", "foo\t")], "foo\t", FILE, true),
 		(&[("", "foo \t")], "foo \t", FILE, true),
 		(&[("", "   ")], "   ", FILE, false),
-		// dir.c drops a `\r` before each newline, on Linux too.
 		(&[("", "foo\r\nbar\r\n")], "foo", FILE, true),
 		(&[("", "foo\r\nbar\r\n")], "bar", FILE, true),
 		(&[("", "foo\r\nbar\r\n")], "foo\r", FILE, false),
 		(&[("", "foo\r")], "foo", FILE, true),
 		(&[("", "a\nfoo")], "foo", FILE, true),
-		// dir.c skips a UTF-8 byte order mark at the file's start only.
 		(&[("", "\u{feff}foo\n")], "foo", FILE, true),
 		(&[("", "\u{feff}#x\n")], "\u{feff}#x", FILE, false),
 		(&[("", "a\n\u{feff}foo\n")], "\u{feff}foo", FILE, true),
 		(&[("", "a\n\u{feff}foo\n")], "foo", FILE, false),
-		// A NUL byte ends the pattern (dir.c works on C strings).
 		(&[("", "foo\0bar")], "foo", FILE, true),
 		(&[("", "foo\0bar")], "foobar", FILE, false),
 		(&[("", "\\!important!.txt")], "!important!.txt", FILE, true),
@@ -601,13 +557,11 @@ mod tests {
 		(&[("", "a/**/")], "a/b", DIR, true),
 		(&[("", "a/**/")], "a/b", FILE, false),
 		(&[("", "a/**/")], "a/b/c", FILE, true),
-		// wildmatch.c: `**\/` is a `**` between slashes, but only `**/` may match no folder at all.
 		(&[("", "a/**\\/b")], "a/x/b", FILE, true),
 		(&[("", "a/**\\/b")], "a/x/y/b", FILE, true),
 		(&[("", "a/**\\/b")], "a/b", FILE, false),
 		(&[("", "a/***/b")], "a/b", FILE, true),
 		(&[("", "a/***/b")], "a/x/y/b", FILE, true),
-		// A `**` not between slashes is a `*`.
 		(&[("", "foo**/bar")], "foox/bar", FILE, true),
 		(&[("", "foo**/bar")], "foo/bar", FILE, true),
 		(&[("", "foo**/bar")], "foox/y/bar", FILE, false),
@@ -661,7 +615,6 @@ mod tests {
 		(&[("", "x[[:space:]]y")], "x y", FILE, true),
 		(&[("", "x[[:space:]]y")], "x\ty", FILE, true),
 		(&[("", "x[[:space:]]y")], "x\ry", FILE, true),
-		// Git's own ctype: vertical tab and form feed are not `[:space:]`.
 		(&[("", "x[[:space:]]y")], "x\u{b}y", FILE, false),
 		(&[("", "x[[:space:]]y")], "x\u{c}y", FILE, false),
 		(&[("", "x[[:upper:]]y")], "xAy", FILE, true),
@@ -674,7 +627,6 @@ mod tests {
 		(&[("", "caf??")], "caf\u{e9}", FILE, true),
 		(&[("", "caf?")], "caf\u{e9}", FILE, false),
 		(&[("", "caf[[:alpha:]]*")], "caf\u{e9}", FILE, false),
-		// wildmatch.c: an unknown class or a set with no `]` matches nothing; `[:` with no `:]` is a plain member.
 		(&[("", "[[:foo:]]x")], "fx", FILE, false),
 		(&[("", "[[:alpha]x")], ":x", FILE, true),
 		(&[("", "[[:alpha]x")], "[x", FILE, true),
@@ -702,7 +654,6 @@ mod tests {
 		(&[("", "./foo")], "foo", FILE, false),
 	];
 
-	/// What `ignored` answers for a case's files and path.
 	fn run(files: &[(&str, &str)], path: &str, folder: bool) -> bool {
 		let mut gitignores = HashMap::new();
 		let mut exclude = None;
@@ -774,7 +725,6 @@ mod tests {
 	#[test]
 	fn a_pattern_too_deep_or_too_long_to_match_leaves_nothing_out() {
 		let deep = |n: usize, last: &str| Patterns::parse(format!("{}{last}\n", "**/".repeat(n)).as_bytes());
-		// Git matches these; one deeper than the mount's stack takes would end the program.
 		let fine = deep(100, "x");
 		assert_eq!(fine.decide("x", false), Some(true));
 		assert_eq!(fine.decide("a/b/x", false), Some(true));
@@ -784,7 +734,6 @@ mod tests {
 		let too_deep = deep(1_000_000, "x");
 		assert_eq!(too_deep.decide("x", false), None);
 		assert_eq!(too_deep.decide("a/b/x", false), None);
-		// A negated one given up on takes the path back: here every path.
 		let back = Patterns::parse(format!("*\n!{}x\n", "**/".repeat(1_000)).as_bytes());
 		assert_eq!(back.decide("x", false), Some(false));
 		assert_eq!(back.decide("y", false), Some(false));

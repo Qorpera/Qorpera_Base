@@ -1,5 +1,8 @@
 // @vitest-environment jsdom
 
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BANK_SUMMARY_PATH } from "../src/app/bank-page.ts";
 import { BANK_SETUP_PATH, BANK_SETUP_SCHEMA, parseBankSetup } from "../src/app/bank-setup.ts";
@@ -7,12 +10,27 @@ import { BANK_SUMMARY_SCHEMA, parseBankSummary } from "../src/app/bank-summary.t
 import { CompanyController } from "../src/app/company.ts";
 import type { InterfacePagesState } from "../src/app/interface-pages.ts";
 import { companyInterfaces, folderSources } from "../src/app/interfaces.ts";
-import { type BankConnectionClient, noteBankReturn, parseKroner, renderBank } from "../src/app/views/bank.ts";
-import { renderInterface } from "../src/app/views/interface.ts";
-import { fixture, id, profileA, session, settle, staff, stubFigureMotion, team, timestamp, userA } from "./fixtures.ts";
-
-/* The Bank page (app/bank-page.ts, app/bank-summary.ts, app/views/bank.ts): a third page a company may switch on,
- * drawn from the bank summary in its folder. */
+import {
+	type BankConnectionClient,
+	disposeBank,
+	noteBankReturn,
+	parseKroner,
+	renderBank,
+} from "../src/app/views/bank.ts";
+import { disposeInterface, renderInterface, show } from "../src/app/views/interface.ts";
+import {
+	fixture,
+	id,
+	profileA,
+	profileB,
+	session,
+	settle,
+	staff,
+	stubFigureMotion,
+	team,
+	timestamp,
+	userA,
+} from "./fixtures.ts";
 
 const cofounder = { ...staff, id: id(40), displayName: "Kaya", templateId: "co-founder" };
 
@@ -180,7 +198,6 @@ describe("the bank summary (app/bank-summary.ts)", () => {
 			}),
 		];
 		for (const text of bad) expect(parseBankSummary(text)).toBeNull();
-		// A leap day is a day.
 		expect(parseBankSummary(JSON.stringify({ ...summary(), pausedSince: "2028-02-29" }))?.pausedSince).toBe(
 			"2028-02-29",
 		);
@@ -261,7 +278,6 @@ describe("the Bank page (app/views/bank.ts)", () => {
 			input.value = value;
 			input.dispatchEvent(new Event("input"));
 		};
-		// An amount it can't read is said, never changed into another.
 		write("100.50");
 		click(dialog as HTMLElement, "Continue");
 		expect(dialog?.querySelector("[role=alert]")?.textContent).toBe("Write an amount like 50.000 or 1.250,50.");
@@ -284,7 +300,7 @@ describe("the Bank page (app/views/bank.ts)", () => {
 		const page = draw(JSON.stringify(summary()));
 		click(page, "Put in money");
 		expect(document.querySelector(".bank-put-dialog")).not.toBeNull();
-		page.replaceChildren();
+		disposeInterface(page);
 		await settle();
 		expect(document.querySelector(".bank-put-dialog")).toBeNull();
 	});
@@ -371,7 +387,6 @@ describe("connecting the company's bank (app/views/bank.ts)", () => {
 			finishSignIn: vi.fn(async () => "••6243"),
 		} as unknown as BankConnectionClient & Record<"list" | "beginSignIn" | "finishSignIn", ReturnType<typeof vi.fn>>;
 	}
-	/** The Bank page with Connect the bank, for a member of `role`. */
 	async function connectable(bank: ReturnType<typeof client>, file?: string, role = "owner") {
 		const controller = company(true, file);
 		const state = controller.store.get();
@@ -380,7 +395,6 @@ describe("connecting the company's bank (app/views/bank.ts)", () => {
 		const container = document.createElement("main");
 		document.body.append(container);
 		renderBank(container, controller, { connection: () => bank, navigate });
-		// The connection is read (and a returning sign-in finished) before the page is looked at.
 		await settle();
 		return { container, navigate, controller };
 	}
@@ -419,13 +433,32 @@ describe("connecting the company's bank (app/views/bank.ts)", () => {
 	it("says the sign-in could not be started and stays in the dialog", async () => {
 		const bank = client();
 		bank.beginSignIn.mockRejectedValueOnce(new Error("broker"));
+		bank.beginSignIn.mockRejectedValueOnce(Object.assign(new Error("inactive"), { reason: "bank_service_inactive" }));
+		bank.beginSignIn.mockRejectedValueOnce(Object.assign(new Error("unavailable"), { reason: "bank_unavailable" }));
+		bank.beginSignIn.mockRejectedValueOnce(Object.assign(new Error("busy"), { reason: "rate_limited" }));
 		const { container, navigate } = await connectable(bank);
 		click(container, "Already have a bank account?");
 		click(dialog() as HTMLElement, "Continue");
 		click(dialog() as HTMLElement, "Go to Danske Bank");
 		await settle();
 		expect(dialog()?.textContent).toContain("The sign-in could not be started. Try again.");
+		click(dialog() as HTMLElement, "Go to Danske Bank");
+		await settle();
+		expect(dialog()?.textContent).toContain("Not available yet: Qorpera's bank connection is not active yet.");
+		click(dialog() as HTMLElement, "Go to Danske Bank");
+		await settle();
+		expect(dialog()?.textContent).toContain("This bank is not available for that account type right now.");
+		click(dialog() as HTMLElement, "Go to Danske Bank");
+		await settle();
+		expect(dialog()?.textContent).toContain("The bank is busy right now. Wait a moment and try again.");
 		expect(navigate).not.toHaveBeenCalled();
+	});
+
+	it("centers and sizes both bank modal dialogs in bank.css", () => {
+		const css = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../src/styles/bank.css"), "utf8");
+		expect(css).toContain(
+			".bank-put-dialog, .bank-connect-dialog { inset: 0; margin: auto; width: min(480px, calc(100vw - 32px)); }",
+		);
 	});
 
 	it("leaves connecting to owners and admins", async () => {
@@ -465,7 +498,6 @@ describe("connecting the company's bank (app/views/bank.ts)", () => {
 		expect(declined.container.textContent).toContain(
 			"The bank was not connected. No account was shared with Qorpera.",
 		);
-		// Another connector's return is never the Bank page's.
 		noteBankReturn({ connector: "gmail", connection: "failed", signIn: { ...signIn, connectorId: "gmail" } });
 		const none = client();
 		await connectable(none);
@@ -627,7 +659,6 @@ describe("getting the company a bank from inside Qorpera (app/views/bank.ts)", (
 			finishSignIn: vi.fn(async () => "••6243"),
 		} as unknown as BankConnectionClient;
 	}
-	/** The Bank page with no bank yet, a finance agent or not, and how far the setup is. */
 	async function setupPage(
 		options: { finance?: boolean; staff?: (typeof staff)[]; setup?: Record<string, unknown>; role?: string } = {},
 	) {
@@ -795,7 +826,6 @@ describe("getting the company a bank from inside Qorpera (app/views/bank.ts)", (
 		expect(step(container)?.textContent).toContain("Bo is on it");
 		expect(container.querySelector(".bank-setup-figure")).not.toBeNull();
 		expect(container.querySelector(".bank-setup-figure.is-waiting")).toBeNull();
-		// No agent by that name to write to, so no thread to open.
 		expect(buttons(container)).toEqual(["Already have a bank account?"]);
 	});
 
@@ -827,5 +857,248 @@ describe("getting the company a bank from inside Qorpera (app/views/bank.ts)", (
 			wrap.dispatchEvent(new PointerEvent("pointermove", { clientX }));
 		}
 		expect(dateFormatSpy).not.toHaveBeenCalled();
+	});
+
+	it("isolates BankView across warm company switches and recovers after non-warm teardown", async () => {
+		const fA = fixture();
+		const controllerA = new CompanyController(fA.api, profileA, userA.id);
+		const fB = fixture();
+		const controllerB = new CompanyController(fB.api, profileB, userA.id);
+		cleanup.push(
+			() => controllerA.stop(),
+			() => controllerB.stop(),
+		);
+		for (const ctrl of [controllerA, controllerB]) {
+			ctrl.store.set({
+				loading: false,
+				staff: [cofounder],
+				sessions: [session],
+				team: {
+					...team,
+					members: [
+						{
+							userId: userA.id,
+							email: "ann@example.invalid",
+							displayName: "Ann",
+							role: "owner",
+							joinedAt: timestamp,
+						},
+					],
+				},
+				interfacePages: pages(true),
+				interfaceFolder: { tables: new Map(), files: new Map() },
+			});
+		}
+		const bankA = {
+			list: vi.fn(async () => [
+				{
+					secretId: id(70),
+					version: 1,
+					connectorId: "bank",
+					secretName: "primary",
+					purpose: "Company bank",
+					ownerKind: "company" as const,
+					ownerUserId: null,
+					status: "active" as const,
+					accountLabel: "••6243",
+					connectedByUserId: userA.id,
+					availableToAllAgents: false,
+					activeGrantCount: 0,
+					createdAt: timestamp,
+					updatedAt: timestamp,
+				},
+			]),
+			beginSignIn: vi.fn(async () => "https://example.invalid/a"),
+			finishSignIn: vi.fn(async () => "••6243"),
+		} as unknown as BankConnectionClient & Record<"list" | "beginSignIn" | "finishSignIn", ReturnType<typeof vi.fn>>;
+		const bankB = {
+			list: vi.fn(async () => []),
+			beginSignIn: vi.fn(async () => "https://example.invalid/b"),
+			finishSignIn: vi.fn(async () => "••9999"),
+		} as unknown as BankConnectionClient & Record<"list" | "beginSignIn" | "finishSignIn", ReturnType<typeof vi.fn>>;
+
+		const container = document.createElement("main");
+		document.body.append(container);
+		renderBank(container, controllerA, { connection: () => bankA, navigate: vi.fn() });
+		await settle();
+		expect(container.textContent).toContain("The bank is connected");
+
+		disposeInterface(container);
+		renderBank(container, controllerB, { connection: () => bankB, navigate: vi.fn() });
+		await settle();
+		expect(bankB.list).toHaveBeenCalledTimes(1);
+		expect(container.textContent).toContain("Let's get the company a bank account");
+		expect(container.textContent).not.toContain("The bank is connected");
+
+		controllerB.stop();
+		const controllerB2 = new CompanyController(fixture().api, profileB, userA.id);
+		cleanup.push(() => controllerB2.stop());
+		controllerB2.store.set({
+			loading: false,
+			staff: [cofounder],
+			sessions: [session],
+			team: {
+				...team,
+				members: [
+					{
+						userId: userA.id,
+						email: "ann@example.invalid",
+						displayName: "Ann",
+						role: "owner",
+						joinedAt: timestamp,
+					},
+				],
+			},
+			interfacePages: pages(true),
+			interfaceFolder: { tables: new Map(), files: new Map([[BANK_SUMMARY_PATH, JSON.stringify(summary())]]) },
+		});
+		renderBank(container, controllerB2, { connection: () => bankB, navigate: vi.fn() });
+		await settle();
+		expect(container.textContent).toContain("282.730 kr");
+		click(container, "Money out");
+		expect(container.textContent).toContain("Repeats every month");
+		disposeBank(container);
+	});
+
+	it("routes bank OAuth returns only to the matching company and finishes returns on already-mounted views", async () => {
+		const fA = fixture();
+		const controllerA = new CompanyController(fA.api, profileA, userA.id);
+		const fB = fixture();
+		const controllerB = new CompanyController(fB.api, profileB, userA.id);
+		cleanup.push(
+			() => controllerA.stop(),
+			() => controllerB.stop(),
+		);
+		for (const ctrl of [controllerA, controllerB]) {
+			ctrl.store.set({
+				loading: false,
+				staff: [cofounder],
+				sessions: [session],
+				team: { ...team, role: "owner" },
+				interfacePages: pages(true),
+				interfaceFolder: { tables: new Map(), files: new Map() },
+			});
+		}
+		const bankA = {
+			list: vi.fn(async () => []),
+			beginSignIn: vi.fn(async () => "https://example.invalid/a"),
+			finishSignIn: vi.fn(async () => "••1111"),
+		} as unknown as BankConnectionClient & Record<"list" | "beginSignIn" | "finishSignIn", ReturnType<typeof vi.fn>>;
+		const bankB = {
+			list: vi.fn(async () => []),
+			beginSignIn: vi.fn(async () => "https://example.invalid/b"),
+			finishSignIn: vi.fn(async () => "••2222"),
+		} as unknown as BankConnectionClient & Record<"list" | "beginSignIn" | "finishSignIn", ReturnType<typeof vi.fn>>;
+
+		noteBankReturn({
+			connector: "bank",
+			connection: "confirm",
+			confirmation: "c".repeat(43),
+			signIn: {
+				ticketId: id(20),
+				connectorId: "bank",
+				companyId: profileB.profileId,
+				serviceOrigin: "https://company41-node-01.tailbb15c7.ts.net:10000",
+				browserProof: "p".repeat(43),
+				startedAt: Date.now(),
+			},
+		});
+
+		const container = document.createElement("main");
+		document.body.append(container);
+		renderBank(container, controllerA, { connection: () => bankA, navigate: vi.fn() });
+		await settle();
+		expect(bankA.finishSignIn).not.toHaveBeenCalled();
+
+		renderBank(container, controllerB, { connection: () => bankB, navigate: vi.fn() });
+		await settle();
+		expect(bankB.finishSignIn).toHaveBeenCalledTimes(1);
+
+		noteBankReturn({
+			connector: "bank",
+			connection: "confirm",
+			confirmation: "d".repeat(43),
+			signIn: {
+				ticketId: id(21),
+				connectorId: "bank",
+				companyId: profileB.profileId.toUpperCase(),
+				serviceOrigin: "https://company41-node-01.tailbb15c7.ts.net:10000",
+				browserProof: "q".repeat(43),
+				startedAt: Date.now(),
+			},
+		});
+		renderBank(container, controllerB, { connection: () => bankB, navigate: vi.fn() });
+		await settle();
+		expect(bankB.finishSignIn).toHaveBeenCalledTimes(2);
+		disposeBank(container);
+	});
+
+	it("coalesces chart pointermove via rAF and handles clipboard rejection without unhandled errors", async () => {
+		const frames: FrameRequestCallback[] = [];
+		vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+			frames.push(cb);
+			return frames.length;
+		});
+		vi.stubGlobal("cancelAnimationFrame", vi.fn());
+		const container = draw(JSON.stringify(summary()));
+		const wrap = container.querySelector<HTMLElement>(".bank-chart")!;
+		const chart = wrap.querySelector("svg")!;
+		const rectSpy = vi.spyOn(chart, "getBoundingClientRect").mockReturnValue({
+			left: 0,
+			top: 0,
+			right: 300,
+			bottom: 100,
+			width: 300,
+			height: 100,
+			x: 0,
+			y: 0,
+			toJSON: () => ({}),
+		});
+		for (const clientX of [20, 80, 140, 200, 260]) {
+			wrap.dispatchEvent(new PointerEvent("pointermove", { clientX }));
+		}
+		expect(frames).toHaveLength(1);
+		frames[0]?.(16);
+		expect(rectSpy).toHaveBeenCalledTimes(1);
+
+		vi.stubGlobal("navigator", {
+			clipboard: { writeText: vi.fn(async () => Promise.reject(new Error("denied"))) },
+		});
+		click(container, "Put in money");
+		const dialog = document.querySelector<HTMLElement>(".bank-put-dialog")!;
+		const input = dialog.querySelector<HTMLInputElement>("input")!;
+		input.value = "1.000";
+		input.dispatchEvent(new Event("input"));
+		click(dialog, "Continue");
+		const copyButtons = [...dialog.querySelectorAll("button")].filter((btn) => btn.textContent?.trim() === "Copy");
+		copyButtons[0]?.click();
+		await settle();
+		expect(copyButtons[0]?.textContent?.trim()).toBe("Copy");
+		disposeBank(container);
+	});
+
+	it("tolerates malformed data-focus-then JSON in interface show()", () => {
+		const container = document.createElement("main");
+		document.body.append(container);
+		show(container, "k1", () => {
+			const btn = document.createElement("button");
+			btn.dataset.focusKey = "old";
+			btn.dataset.focusThen = "{not-json";
+			const page = document.createElement("section");
+			page.dataset.scrollKey = "v1";
+			page.append(btn);
+			return page;
+		});
+		container.querySelector<HTMLButtonElement>("button")?.focus();
+		expect(() =>
+			show(container, "k2", () => {
+				const btn = document.createElement("button");
+				btn.dataset.focusKey = "next";
+				const page = document.createElement("section");
+				page.dataset.scrollKey = "v1";
+				page.append(btn);
+				return page;
+			}),
+		).not.toThrow();
 	});
 });

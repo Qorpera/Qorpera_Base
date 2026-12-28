@@ -1,6 +1,7 @@
 import type {
 	SurfaceAutomationOutputMode,
 	SurfaceChangeStatus,
+	SurfacePublishTarget,
 	SurfaceSessionState,
 	SurfaceSourceKind,
 } from "@qorpera/contracts";
@@ -28,6 +29,8 @@ export interface ClaimedSurfaceSessionJob {
 	readonly originKind: string;
 	readonly originRef: unknown;
 	readonly repositoryKey: string | null;
+	readonly repositorySubpath?: string | null;
+	readonly defaultBranch?: string | null;
 	readonly folderRoot?: string | null;
 	readonly surfaceSlug?: string;
 	readonly surfaceTitle?: string;
@@ -57,6 +60,7 @@ export interface ClaimedSurfaceChangeRange {
 	readonly parentSha: string;
 	readonly headSha: string;
 	readonly title: string;
+	readonly optionGroupKey?: string | null;
 }
 
 export interface ClaimedSurfacePreviewJob {
@@ -68,7 +72,10 @@ export interface ClaimedSurfacePreviewJob {
 	readonly baseSha: string;
 	readonly selectedChangeIds: readonly string[];
 	readonly repositoryKey: string | null;
+	readonly repositorySubpath?: string | null;
+	readonly defaultBranch?: string | null;
 	readonly leaseToken?: string | null;
+	readonly reconciledCommitSha?: string | null;
 	readonly exploration?: ClaimedSurfacePreviewExploration | null;
 	readonly changes?: readonly ClaimedSurfaceChangeRange[];
 }
@@ -81,18 +88,20 @@ export interface ClaimedSurfaceApprovedChange {
 	readonly title: string;
 	readonly summary: string;
 	readonly patchManifest: unknown;
+	readonly baseFiles?: Readonly<Record<string, string | null>> | null;
 	readonly affectedPaths: readonly string[];
 }
 
 export interface ClaimedSurfacePeerSession {
 	readonly sessionId: string;
 	readonly workerId: string;
+	readonly recordedChangeHeadShas?: readonly string[];
 	readonly remainingChanges: readonly ClaimedSurfaceChangeRange[];
 }
 
 export interface ClaimedSurfaceMergeJob {
 	readonly jobId: string;
-	readonly kind: "land_change" | "undo_change";
+	readonly kind: "land_change" | "undo_change" | "restore_history";
 	readonly surfaceId: string;
 	readonly sessionId: string | null;
 	readonly profileId: string;
@@ -100,14 +109,21 @@ export interface ClaimedSurfaceMergeJob {
 	readonly leaseToken?: string | null;
 	readonly sourceKind?: SurfaceSourceKind;
 	readonly repositoryKey: string | null;
+	readonly repositorySubpath?: string | null;
+	readonly defaultBranch?: string | null;
 	readonly folderRoot: string | null;
 	readonly autoPublish?: boolean;
 	readonly expectMainSha?: string | null;
 	readonly sessionWorkerId?: string | null;
+	readonly sessionBranchHeadSha?: string | null;
+	readonly sessionRecordedChangeHeadShas?: readonly string[];
 	readonly sessionState?: SurfaceSessionState | null;
 	readonly sessionHasActiveChat?: boolean;
 	readonly payload: Readonly<Record<string, unknown>>;
 	readonly preMergeSnapshot?: Readonly<Record<string, unknown>> | null;
+	readonly reconciledPatchManifest?: unknown;
+	readonly reconciledConflictPaths?: readonly string[] | null;
+	readonly reconciledCommitSha?: string | null;
 	readonly allSessionChangeStatuses?: readonly {
 		readonly changeId: string;
 		readonly status: SurfaceChangeStatus;
@@ -126,8 +142,27 @@ export interface ClaimedSurfacePublishJob {
 	readonly liveHeadSha?: string | null;
 	readonly leaseToken?: string | null;
 	readonly repositoryKey: string | null;
+	readonly repositorySubpath?: string | null;
+	readonly defaultBranch?: string | null;
+	readonly surfaceSlug?: string | null;
+	readonly surfaceTitle?: string | null;
+	readonly publishTarget?: SurfacePublishTarget;
+	readonly externalHostUrl?: string | null;
+	readonly githubRepository?: string | null;
 	readonly siteId: string | null;
 	readonly payload: Readonly<Record<string, unknown>>;
+}
+
+export interface ClaimedSurfaceCleanupJob {
+	readonly jobId: string;
+	readonly surfaceId: string;
+	readonly sessionId: string | null;
+	readonly profileId: string;
+	readonly environmentId?: string | null;
+	readonly sourceKind?: SurfaceSourceKind;
+	readonly leaseToken?: string | null;
+	readonly repositoryKey: string | null;
+	readonly workerId: string;
 }
 
 export interface ClaimedSurfaceAutomationJob {
@@ -147,6 +182,7 @@ export interface ClaimedSurfaceJobs {
 	readonly previews: readonly ClaimedSurfacePreviewJob[];
 	readonly merges?: readonly ClaimedSurfaceMergeJob[];
 	readonly publishes?: readonly ClaimedSurfacePublishJob[];
+	readonly cleanups?: readonly ClaimedSurfaceCleanupJob[];
 	readonly automations?: readonly ClaimedSurfaceAutomationJob[];
 }
 
@@ -193,16 +229,20 @@ export interface SurfaceWorkerLoopPorts {
 
 export interface SurfaceWorkerLoopOptions {
 	readonly pollIntervalMs?: number;
+	readonly backstopPollIntervalMs?: number;
 	readonly batchLimit?: number;
 	readonly leaseRenewIntervalMs?: number;
 	readonly leaseExtendSeconds?: number;
 	readonly maxInFlight?: number;
 }
 
+const MAX_CONSECUTIVE_LEASE_RENEWAL_FAILURES = 3;
+
 // WHY: Drains pending Surface sessions, previews, merges, publishes, and due automations without blocking claim ticks on long-running work.
 export class SurfaceWorkerLoop {
 	readonly #ports: SurfaceWorkerLoopPorts;
 	readonly #pollIntervalMs: number;
+	readonly #backstopPollIntervalMs: number;
 	readonly #batchLimit: number;
 	readonly #leaseRenewIntervalMs: number;
 	readonly #leaseExtendSeconds: number;
@@ -214,10 +254,16 @@ export class SurfaceWorkerLoop {
 	readonly #inFlightAutomations = new Set<string>();
 	readonly #activeTasks = new Set<Promise<void>>();
 	#capacityBackoffUntil = 0;
+	#saturated = false;
+	#wakeLoop?: () => void;
 
 	constructor(ports: SurfaceWorkerLoopPorts, options: SurfaceWorkerLoopOptions = {}) {
 		this.#ports = ports;
 		this.#pollIntervalMs = Math.max(50, options.pollIntervalMs ?? 1500);
+		this.#backstopPollIntervalMs = Math.max(
+			this.#pollIntervalMs,
+			options.backstopPollIntervalMs ?? this.#pollIntervalMs,
+		);
 		this.#batchLimit = Math.min(Math.max(1, options.batchLimit ?? 16), 64);
 		this.#leaseRenewIntervalMs = Math.max(20, options.leaseRenewIntervalMs ?? 60_000);
 		this.#leaseExtendSeconds = Math.min(Math.max(30, options.leaseExtendSeconds ?? 300), 900);
@@ -256,9 +302,17 @@ export class SurfaceWorkerLoop {
 
 	#launch(task: Promise<void>): void {
 		const tracked = task.finally(() => {
+			const wasSaturated = this.#saturated || this.#activeTasks.size >= this.#maxInFlight;
 			this.#activeTasks.delete(tracked);
+			if (wasSaturated && this.#activeTasks.size < this.#maxInFlight) {
+				this.#saturated = false;
+				this.#wakeLoop?.();
+			}
 		});
 		this.#activeTasks.add(tracked);
+		if (this.#activeTasks.size >= this.#maxInFlight) {
+			this.#saturated = true;
+		}
 	}
 
 	async #withLeaseRenewal<T>(
@@ -266,34 +320,59 @@ export class SurfaceWorkerLoop {
 		id: string,
 		leaseToken: string | null | undefined,
 		signal: AbortSignal,
-		work: () => Promise<T>,
+		work: (taskSignal: AbortSignal) => Promise<T>,
 	): Promise<T> {
 		const renew = this.#ports.renewLease;
 		if (!renew || !leaseToken) {
-			return await work();
+			return await work(signal);
+		}
+		const taskController = new AbortController();
+		const onParentAbort = () => taskController.abort(signal.reason);
+		if (signal.aborted) {
+			taskController.abort(signal.reason);
+		} else {
+			signal.addEventListener("abort", onParentAbort, { once: true });
 		}
 		let renewing = false;
+		let consecutiveFailures = 0;
 		const timer = setInterval(() => {
-			if (signal.aborted || renewing) return;
+			if (taskController.signal.aborted || renewing) return;
 			renewing = true;
-			void renew({ kind, id, leaseToken, extendSeconds: this.#leaseExtendSeconds }, signal)
+			void renew({ kind, id, leaseToken, extendSeconds: this.#leaseExtendSeconds }, taskController.signal)
+				.then((result) => {
+					if (taskController.signal.aborted) return;
+					if (result && result.renewed === false) {
+						clearInterval(timer);
+						this.#emit({ kind: "lease_lost", leaseKind: kind, id });
+						taskController.abort(new Error(`Surface ${kind} lease lost for ${id}`));
+						return;
+					}
+					consecutiveFailures = 0;
+				})
 				.catch((error) => {
-					if (signal.aborted) return;
+					if (taskController.signal.aborted) return;
+					consecutiveFailures += 1;
 					this.#emit({
 						kind: "lease_renewal_failed",
 						leaseKind: kind,
 						id,
 						error: error instanceof Error ? error.message : String(error),
 					});
+					if (consecutiveFailures >= MAX_CONSECUTIVE_LEASE_RENEWAL_FAILURES) {
+						clearInterval(timer);
+						this.#emit({ kind: "lease_lost", leaseKind: kind, id, reason: "renewal_failures" });
+						taskController.abort(new Error(`Surface ${kind} lease renewal failed for ${id}`));
+					}
 				})
 				.finally(() => {
 					renewing = false;
 				});
 		}, this.#leaseRenewIntervalMs);
 		try {
-			return await work();
+			return await work(taskController.signal);
 		} finally {
 			clearInterval(timer);
+			signal.removeEventListener("abort", onParentAbort);
 		}
 	}
 
@@ -309,6 +388,7 @@ export class SurfaceWorkerLoop {
 		signal.throwIfAborted();
 		const available = Math.max(0, this.#maxInFlight - this.#activeTasks.size);
 		if (available === 0) {
+			this.#saturated = true;
 			return {
 				startedSessions: 0,
 				startedPreviews: 0,
@@ -328,12 +408,16 @@ export class SurfaceWorkerLoop {
 		let startedAutomations = 0;
 
 		for (const merge of merges) {
+			if (this.#activeTasks.size >= this.#maxInFlight) {
+				this.#saturated = true;
+				break;
+			}
 			if (!this.#ports.runMergeJob || this.#inFlightMerges.has(merge.jobId)) continue;
 			this.#inFlightMerges.add(merge.jobId);
 			startedMerges += 1;
 			this.#launch(
-				this.#withLeaseRenewal("job", merge.jobId, merge.leaseToken, signal, () =>
-					this.#ports.runMergeJob!(merge, signal),
+				this.#withLeaseRenewal("job", merge.jobId, merge.leaseToken, signal, (taskSignal) =>
+					this.#ports.runMergeJob!(merge, taskSignal),
 				)
 					.then(() => {
 						this.#emit({
@@ -359,12 +443,16 @@ export class SurfaceWorkerLoop {
 		}
 
 		for (const publish of publishes) {
+			if (this.#activeTasks.size >= this.#maxInFlight) {
+				this.#saturated = true;
+				break;
+			}
 			if (!this.#ports.runPublishJob || this.#inFlightPublishes.has(publish.jobId)) continue;
 			this.#inFlightPublishes.add(publish.jobId);
 			startedPublishes += 1;
 			this.#launch(
-				this.#withLeaseRenewal("job", publish.jobId, publish.leaseToken, signal, () =>
-					this.#ports.runPublishJob!(publish, signal),
+				this.#withLeaseRenewal("job", publish.jobId, publish.leaseToken, signal, (taskSignal) =>
+					this.#ports.runPublishJob!(publish, taskSignal),
 				)
 					.then(() => {
 						this.#emit({
@@ -388,12 +476,16 @@ export class SurfaceWorkerLoop {
 		}
 
 		for (const preview of claimed.previews) {
+			if (this.#activeTasks.size >= this.#maxInFlight) {
+				this.#saturated = true;
+				break;
+			}
 			if (this.#inFlightPreviews.has(preview.previewId)) continue;
 			this.#inFlightPreviews.add(preview.previewId);
 			startedPreviews += 1;
 			this.#launch(
-				this.#withLeaseRenewal("preview", preview.previewId, preview.leaseToken, signal, () =>
-					this.#ports.runPreviewJob(preview, signal),
+				this.#withLeaseRenewal("preview", preview.previewId, preview.leaseToken, signal, (taskSignal) =>
+					this.#ports.runPreviewJob(preview, taskSignal),
 				)
 					.then(() => {
 						this.#emit({ kind: "preview_completed", previewId: preview.previewId, surfaceId: preview.surfaceId });
@@ -412,12 +504,16 @@ export class SurfaceWorkerLoop {
 		}
 
 		for (const session of claimed.sessions) {
+			if (this.#activeTasks.size >= this.#maxInFlight) {
+				this.#saturated = true;
+				break;
+			}
 			if (this.#inFlightSessions.has(session.sessionId)) continue;
 			this.#inFlightSessions.add(session.sessionId);
 			startedSessions += 1;
 			this.#launch(
-				this.#withLeaseRenewal("session", session.sessionId, session.leaseToken, signal, () =>
-					this.#runSession(session, signal),
+				this.#withLeaseRenewal("session", session.sessionId, session.leaseToken, signal, (taskSignal) =>
+					this.#runSession(session, taskSignal),
 				)
 					.catch((error) => {
 						this.#emit({
@@ -433,6 +529,10 @@ export class SurfaceWorkerLoop {
 		}
 
 		for (const automation of automations) {
+			if (this.#activeTasks.size >= this.#maxInFlight) {
+				this.#saturated = true;
+				break;
+			}
 			if (automation.sessionId !== null) continue;
 			if (!this.#ports.runAutomationJob || this.#inFlightAutomations.has(automation.automationId)) continue;
 			this.#inFlightAutomations.add(automation.automationId);
@@ -545,14 +645,16 @@ export class SurfaceWorkerLoop {
 	async run(signal: AbortSignal, wake?: SurfaceWorkerWakeSource): Promise<void> {
 		let woken = false;
 		let releaseWait: (() => void) | undefined;
-		const unsubscribe = wake?.subscribe(() => {
+		const triggerWake = () => {
 			if (Date.now() < this.#capacityBackoffUntil) return;
 			if (releaseWait) {
 				releaseWait();
 			} else {
 				woken = true;
 			}
-		});
+		};
+		this.#wakeLoop = triggerWake;
+		const unsubscribe = wake?.subscribe(triggerWake);
 		try {
 			while (!signal.aborted) {
 				woken = false;
@@ -568,7 +670,9 @@ export class SurfaceWorkerLoop {
 				const backoffRemaining = this.#capacityBackoffUntil - Date.now();
 				const inBackoff = backoffRemaining > 0;
 				if (!tickFailed && !inBackoff && woken) continue;
-				const waitMs = inBackoff ? Math.max(backoffRemaining, this.#pollIntervalMs) : this.#pollIntervalMs;
+				// WHY: Only lengthen idle polling to the backstop interval while Realtime wakes are actively listening.
+				const idlePollMs = wake?.listening ? this.#backstopPollIntervalMs : this.#pollIntervalMs;
+				const waitMs = inBackoff ? Math.max(backoffRemaining, this.#pollIntervalMs) : idlePollMs;
 				await new Promise<void>((resolve) => {
 					if (signal.aborted || (!tickFailed && !inBackoff && woken)) {
 						resolve();
@@ -586,6 +690,7 @@ export class SurfaceWorkerLoop {
 				});
 			}
 		} finally {
+			this.#wakeLoop = undefined;
 			unsubscribe?.();
 			await this.drain();
 		}

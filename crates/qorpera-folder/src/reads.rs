@@ -1,18 +1,15 @@
-//! A mount's read journal, kept under /run across program/service restarts. A successful FUSE open (or readlink, or
-//! a hard link's read of its source) is logged before its reply. Nothing is forgotten until the service says the core
-//! released it. The mount and a separate publisher share a fixed lock-file inode; replacing a compacted journal never
-//! replaces that lock. A damaged journal leaves a permanent lost marker: a later retry must not turn missing proof
-//! into an empty successful boundary.
-
 use crate::frame::MAX_PAYLOAD;
 use crate::proto::{valid_path, Authority, LoggedRead, ReadsAnswer, ReadsRequest};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
+use std::ffi::CString;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 const JOURNAL: &str = "reads.jsonl";
@@ -20,11 +17,19 @@ const LOCK: &str = "reads.lock";
 const LOST: &str = "reads.lost";
 const MAX_SEQUENCE: u64 = 9_007_199_254_740_991;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(tag = "t", rename_all = "lowercase", deny_unknown_fields)]
 enum Line {
 	Start { log: String, released: u64 },
 	Read { read: LoggedRead },
+	Released { seq: u64 },
+}
+
+#[derive(Serialize)]
+#[serde(tag = "t", rename_all = "lowercase")]
+enum LineRef<'a> {
+	Start { log: &'a str, released: u64 },
+	Read { read: &'a LoggedRead },
 	Released { seq: u64 },
 }
 
@@ -43,12 +48,19 @@ struct Local {
 	dirty: bool,
 	state: Option<State>,
 	stamp: Option<(u64, u64, u64)>,
+	append_buf: Vec<u8>,
 }
 
 pub struct ReadLog {
 	dir: PathBuf,
+	journal_path: PathBuf,
+	lost_path: PathBuf,
+	lost_cstr: Option<CString>,
 	local: Mutex<Local>,
 	created: bool,
+	last_seq: AtomicU64,
+	needs_sync: AtomicBool,
+	lost_flag: AtomicBool,
 }
 
 impl Drop for ReadLog {
@@ -65,7 +77,7 @@ impl Drop for ReadLog {
 }
 
 pub struct Locked<'a> {
-	dir: &'a Path,
+	log: &'a ReadLog,
 	local: MutexGuard<'a, Local>,
 }
 
@@ -86,15 +98,31 @@ impl ReadLog {
 			Ok::<_, io::Error>(unused && entry?.file_name() == "daemon.lock")
 		})?;
 		let lock = private_file(&dir.join(LOCK), true)?;
+		let journal_path = dir.join(JOURNAL);
+		let lost_path = dir.join(LOST);
+		let lost_cstr = CString::new(lost_path.as_os_str().as_bytes()).ok();
 		let mut out = ReadLog {
 			dir: dir.to_path_buf(),
-			local: Mutex::new(Local { lock, journal: None, dirty: false, state: None, stamp: None }),
+			journal_path,
+			lost_path,
+			lost_cstr,
+			local: Mutex::new(Local {
+				lock,
+				journal: None,
+				dirty: false,
+				state: None,
+				stamp: None,
+				append_buf: Vec::new(),
+			}),
 			created: false,
+			last_seq: AtomicU64::new(0),
+			needs_sync: AtomicBool::new(false),
+			lost_flag: AtomicBool::new(false),
 		};
 		let created;
 		{
 			let mut held = out.acquire()?;
-			created = !dir.join(JOURNAL).exists() && fresh && unused;
+			created = !out.journal_path.exists() && fresh && unused;
 			if created {
 				let state = State {
 					log: uuid()?,
@@ -115,12 +143,37 @@ impl ReadLog {
 
 	pub fn created(&self) -> bool { self.created }
 
+	pub fn is_lost(&self) -> bool {
+		self.lost_flag.load(Ordering::Acquire)
+	}
+
+	pub fn needs_handover(&self, taken: u64) -> bool {
+		if self.lost_flag.load(Ordering::Acquire)
+			|| self.needs_sync.load(Ordering::Acquire)
+			|| self.last_seq.load(Ordering::Acquire) > taken
+		{
+			return true;
+		}
+		self.lost_marker_exists()
+	}
+
+	fn lost_marker_exists(&self) -> bool {
+		if let Some(cstr) = &self.lost_cstr {
+			// SAFETY: cstr is a valid NUL-terminated path owned by self.
+			if unsafe { libc::access(cstr.as_ptr(), libc::F_OK) } == 0 {
+				return true;
+			}
+			return io::Error::last_os_error().kind() != io::ErrorKind::NotFound;
+		}
+		self.lost_path.try_exists().unwrap_or(true)
+	}
+
 	fn acquire(&self) -> io::Result<Locked<'_>> {
 		let local = self.local.lock().unwrap();
 		loop {
 			// SAFETY: flock uses the live file descriptor owned by this guard.
 			if unsafe { libc::flock(local.lock.as_raw_fd(), libc::LOCK_EX) } == 0 {
-				return Ok(Locked { dir: &self.dir, local });
+				return Ok(Locked { log: self, local });
 			}
 			let e = io::Error::last_os_error();
 			if e.kind() != io::ErrorKind::Interrupted {
@@ -153,13 +206,15 @@ impl ReadLog {
 			version: version.map(str::to_string),
 			authority: authority.cloned(),
 		};
-		if let Err(e) = held.append(&Line::Read { read: read.clone() }, false) {
+		if let Err(e) = held.append(&LineRef::Read { read: &read }, false) {
 			held.mark_lost();
 			return Err(e);
 		}
 		let state = held.local.state.as_mut().unwrap();
 		state.last = seq;
 		state.reads.push_back(read);
+		self.last_seq.store(seq, Ordering::Release);
+		self.needs_sync.store(true, Ordering::Release);
 		Ok(())
 	}
 }
@@ -184,6 +239,7 @@ impl Locked<'_> {
 				file.sync_data()?;
 			}
 			self.local.dirty = false;
+			self.log.needs_sync.store(false, Ordering::Release);
 		}
 		Ok(())
 	}
@@ -193,9 +249,12 @@ impl Locked<'_> {
 		let mut reads = Vec::new();
 		let mut bytes = 256;
 		if !state.lost {
+			let mut scratch = Vec::new();
 			let start = after.saturating_sub(state.released).min(state.reads.len() as u64) as usize;
 			for read in state.reads.range(start..) {
-				let size = serde_json::to_vec(read).expect("a read serializes").len() + 1;
+				scratch.clear();
+				serde_json::to_writer(&mut scratch, read).expect("a read serializes");
+				let size = scratch.len() + 1;
 				if bytes + size > MAX_PAYLOAD || reads.len() == 10_000 {
 					break;
 				}
@@ -204,6 +263,43 @@ impl Locked<'_> {
 			}
 		}
 		ReadsRequest { log: state.log.clone(), reads, lost: state.lost }
+	}
+
+	pub fn request_payload(&self, after: u64) -> (Vec<u8>, Option<u64>, bool) {
+		let state = self.state();
+		let suffix: &[u8] = if state.lost { b"],\"lost\":true}" } else { b"]}" };
+		let start = if state.lost {
+			state.reads.len()
+		} else {
+			after.saturating_sub(state.released).min(state.reads.len() as u64) as usize
+		};
+		let remaining = state.reads.len().saturating_sub(start).min(10_000);
+		let mut out = Vec::with_capacity((remaining.saturating_mul(96) + 128).min(MAX_PAYLOAD));
+		out.extend_from_slice(b"{\"log\":");
+		serde_json::to_writer(&mut out, &state.log).expect("log id serializes");
+		out.extend_from_slice(b",\"reads\":[");
+		let mut count = 0usize;
+		let mut last_seq = None;
+		if !state.lost {
+			for read in state.reads.range(start..) {
+				if count == 10_000 {
+					break;
+				}
+				let mark = out.len();
+				if count > 0 {
+					out.push(b',');
+				}
+				serde_json::to_writer(&mut out, read).expect("a read serializes");
+				if out.len() + suffix.len() > MAX_PAYLOAD {
+					out.truncate(mark);
+					break;
+				}
+				count += 1;
+				last_seq = Some(read.seq);
+			}
+		}
+		out.extend_from_slice(suffix);
+		(out, last_seq, state.lost)
 	}
 
 	pub fn acknowledge(&mut self, answer: &ReadsAnswer) -> io::Result<()> {
@@ -215,7 +311,7 @@ impl Locked<'_> {
 		if answer.released <= state.released {
 			return Ok(());
 		}
-		self.append(&Line::Released { seq: answer.released }, true).inspect_err(|_| self.mark_lost())?;
+		self.append(&LineRef::Released { seq: answer.released }, true).inspect_err(|_| self.mark_lost())?;
 		let state = self.local.state.as_mut().unwrap();
 		state.released = answer.released;
 		while state.reads.front().is_some_and(|r| r.seq <= state.released) {
@@ -233,14 +329,13 @@ impl Locked<'_> {
 		if self.local.state.as_ref().is_some_and(|s| s.lost) {
 			return;
 		}
-		if self.dir.join(LOST).try_exists().unwrap_or(true) || self.load().is_err() {
+		if self.log.lost_marker_exists() || self.load().is_err() {
 			self.mark_lost();
 		}
 	}
 
 	fn load(&mut self) -> io::Result<()> {
-		let path = self.dir.join(JOURNAL);
-		let meta = std::fs::symlink_metadata(&path)?;
+		let meta = std::fs::symlink_metadata(&self.log.journal_path)?;
 		// SAFETY: geteuid has no preconditions.
 		if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
 			self.local.journal = None;
@@ -250,7 +345,7 @@ impl Locked<'_> {
 		if self.local.stamp == Some(stamp) && self.local.journal.is_some() {
 			return Ok(());
 		}
-		let mut file = private_append_file(&path, false)?;
+		let mut file = private_append_file(&self.log.journal_path, false)?;
 		let fmeta = file.metadata()?;
 		let stamp = (fmeta.dev(), fmeta.ino(), fmeta.len());
 		if self.local.stamp == Some(stamp) {
@@ -264,7 +359,7 @@ impl Locked<'_> {
 		file.seek(SeekFrom::Start(offset))?;
 		let mut bytes = Vec::new();
 		file.read_to_end(&mut bytes)?;
-		let complete = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |n| n + 1);
+		let complete = memchr::memrchr(b'\n', &bytes).map_or(0, |n| n + 1);
 		if complete < bytes.len() {
 			file.set_len(offset + complete as u64)?;
 			file.sync_data()?;
@@ -320,22 +415,26 @@ impl Locked<'_> {
 		if state.last < old_last || state.released < old_released || old_log.is_some_and(|id| id != state.log) {
 			return Err(unproven());
 		}
+		self.log.last_seq.store(state.last, Ordering::Release);
 		self.local.stamp = Some((stamp.0, stamp.1, offset + complete as u64));
 		self.local.journal = Some(file);
 		Ok(())
 	}
 
-	fn append(&mut self, line: &Line, sync: bool) -> io::Result<()> {
+	fn append(&mut self, line: &LineRef<'_>, sync: bool) -> io::Result<()> {
 		if self.local.journal.is_none() {
-			let file = private_append_file(&self.dir.join(JOURNAL), false)?;
+			let file = private_append_file(&self.log.journal_path, false)?;
 			self.local.journal = Some(file);
 		}
-		let mut bytes = serde_json::to_vec(line)?;
-		bytes.push(b'\n');
-		let need_stamp = self.local.stamp.is_none();
+		let local = &mut *self.local;
+		local.append_buf.clear();
+		serde_json::to_writer(&mut local.append_buf, line)?;
+		local.append_buf.push(b'\n');
+		let written = local.append_buf.len() as u64;
+		let need_stamp = local.stamp.is_none();
 		let new_stamp = {
-			let file = self.local.journal.as_mut().unwrap();
-			file.write_all(&bytes)?;
+			let file = local.journal.as_mut().unwrap();
+			file.write_all(&local.append_buf)?;
 			if sync {
 				file.sync_data()?;
 			}
@@ -346,38 +445,42 @@ impl Locked<'_> {
 				None
 			}
 		};
-		self.local.dirty = !sync;
-		if let Some(stamp) = new_stamp {
-			self.local.stamp = Some(stamp);
-		} else if let Some((dev, ino, len)) = self.local.stamp {
-			self.local.stamp = Some((dev, ino, len + bytes.len() as u64));
+		local.dirty = !sync;
+		if sync {
+			self.log.needs_sync.store(false, Ordering::Release);
 		}
-		self.local.state.as_mut().unwrap().lines += 1;
+		if let Some(stamp) = new_stamp {
+			local.stamp = Some(stamp);
+		} else if let Some((dev, ino, len)) = local.stamp {
+			local.stamp = Some((dev, ino, len + written));
+		}
+		local.state.as_mut().unwrap().lines += 1;
 		Ok(())
 	}
 
 	fn rewrite(&mut self) -> io::Result<()> {
-		let path = self.dir.join("reads.jsonl.new");
+		let path = self.log.dir.join("reads.jsonl.new");
 		let file = private_file(&path, true)?;
 		file.set_len(0)?;
 		let state = self.state();
 		{
 			let mut writer = std::io::BufWriter::new(&file);
-			serde_json::to_writer(&mut writer, &Line::Start { log: state.log.clone(), released: state.released })?;
+			serde_json::to_writer(&mut writer, &LineRef::Start { log: &state.log, released: state.released })?;
 			writer.write_all(b"\n")?;
 			for read in &state.reads {
-				serde_json::to_writer(&mut writer, &Line::Read { read: read.clone() })?;
+				serde_json::to_writer(&mut writer, &LineRef::Read { read })?;
 				writer.write_all(b"\n")?;
 			}
 			writer.flush()?;
 		}
 		file.sync_all()?;
-		std::fs::rename(&path, self.dir.join(JOURNAL))?;
-		File::open(self.dir)?.sync_all()?;
+		std::fs::rename(&path, &self.log.journal_path)?;
+		File::open(&self.log.dir)?.sync_all()?;
 		let meta = file.metadata()?;
 		self.local.stamp = Some((meta.dev(), meta.ino(), meta.len()));
-		self.local.journal = Some(private_append_file(&self.dir.join(JOURNAL), false)?);
+		self.local.journal = Some(private_append_file(&self.log.journal_path, false)?);
 		self.local.dirty = false;
+		self.log.needs_sync.store(false, Ordering::Release);
 		let state = self.local.state.as_mut().unwrap();
 		state.lines = state.reads.len() + 1;
 		Ok(())
@@ -386,6 +489,8 @@ impl Locked<'_> {
 	fn mark_lost(&mut self) {
 		self.local.journal = None;
 		self.local.dirty = false;
+		self.log.needs_sync.store(false, Ordering::Release);
+		self.log.lost_flag.store(true, Ordering::Release);
 		if self.local.state.is_none() {
 			let log = uuid().unwrap_or_else(|_| "00000000-0000-4000-8000-000000000000".into());
 			self.local.state = Some(State {
@@ -399,8 +504,8 @@ impl Locked<'_> {
 		}
 		self.local.state.as_mut().unwrap().lost = true;
 		let persist = || -> io::Result<()> {
-			private_file(&self.dir.join(LOST), true)?.sync_all()?;
-			File::open(self.dir)?.sync_all()
+			private_file(&self.log.lost_path, true)?.sync_all()?;
+			File::open(&self.log.dir)?.sync_all()
 		};
 		if let Err(e) = persist() {
 			eprintln!("qorpera-folder: read proof is lost; could not persist its marker: {e}");
@@ -532,7 +637,6 @@ mod tests {
 		let mut held = log.locked().unwrap();
 		assert_eq!(held.request(0).log, id);
 		assert_eq!(held.request(0).reads.iter().map(|r| r.seq).collect::<Vec<_>>(), [2]);
-		// A new service's empty log cannot undo what the core already acknowledged.
 		held.acknowledge(&ReadsAnswer { log: id, taken: 0, released: 0 }).unwrap();
 		assert_eq!(held.released(), 1);
 	}
@@ -584,7 +688,6 @@ mod tests {
 		OpenOptions::new().append(true).open(&path).unwrap().write_all(b"not-json\n").unwrap();
 		assert!(log.locked().unwrap().lost());
 		assert!(log.note("refused", None, None).is_err());
-		// Replacing even the whole journal with apparently valid bytes cannot undo its durable lost marker.
 		std::fs::remove_file(&path).unwrap();
 		drop(log);
 		assert!(ReadLog::open(&dir.0, true).unwrap().locked().unwrap().lost());
@@ -626,7 +729,6 @@ mod tests {
 		let log = ReadLog::open(&dir.0, true).unwrap();
 		log.note("a", Some("a"), None).unwrap();
 		let id = log.locked().unwrap().request(0).log;
-		// Replacing the journal with a directory cannot silently serve another open.
 		std::fs::remove_file(dir.0.join(JOURNAL)).unwrap();
 		std::fs::create_dir(dir.0.join(JOURNAL)).unwrap();
 		assert!(log.note("b", Some("b"), None).is_err());
@@ -694,5 +796,43 @@ mod tests {
 		let held = reopened.locked().unwrap();
 		assert_eq!(held.last(), 51);
 		assert_eq!(held.request(0).reads.len(), 51);
+	}
+
+	#[test]
+	fn request_payload_serializes_exact_wire_json_and_tracks_handover_dirty_state() {
+		let dir = Temp::new();
+		let log = ReadLog::open(&dir.0, true).unwrap();
+		assert!(!log.needs_handover(0));
+		let (empty_bytes, empty_last, empty_lost) = log.locked().unwrap().request_payload(0);
+		assert_eq!(empty_last, None);
+		assert!(!empty_lost);
+		assert_eq!(serde_json::from_slice::<ReadsRequest>(&empty_bytes).unwrap(), log.locked().unwrap().request(0));
+
+		let auth =
+			Authority { resource_id: uuid().unwrap(), resource_revision: 3, grant_id: None, grant_revision: None };
+		log.note("docs/a.md", Some("v1"), Some(&auth)).unwrap();
+		log.note("docs/b.md", None, None).unwrap();
+		assert!(log.needs_handover(0));
+		assert!(log.needs_handover(2));
+
+		{
+			let mut held = log.locked().unwrap();
+			held.sync().unwrap();
+			let (payload, last_seq, lost) = held.request_payload(0);
+			assert_eq!(last_seq, Some(2));
+			assert!(!lost);
+			let decoded: ReadsRequest = serde_json::from_slice(&payload).unwrap();
+			assert_eq!(decoded, held.request(0));
+		}
+		assert!(!log.needs_handover(2));
+		assert!(log.needs_handover(1));
+
+		std::fs::write(dir.0.join(LOST), b"").unwrap();
+		assert!(log.needs_handover(2));
+		let (lost_bytes, lost_last, lost_flag) = log.locked().unwrap().request_payload(0);
+		assert_eq!(lost_last, None);
+		assert!(lost_flag);
+		let decoded: ReadsRequest = serde_json::from_slice(&lost_bytes).unwrap();
+		assert!(decoded.lost && decoded.reads.is_empty());
 	}
 }

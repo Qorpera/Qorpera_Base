@@ -34,6 +34,7 @@ async function setUp(
 	shown: SurfaceSummary,
 	client: Partial<SurfacesClient> = {},
 	team = [JONAS, SOFIE],
+	here: string[] = [],
 ) {
 	let current = shown;
 	const answer = (next: Partial<SurfaceSummary>) => {
@@ -61,6 +62,7 @@ async function setUp(
 			userId: viewer,
 			memberName: (userId) => NAMES[userId],
 			publishers: () => team.map((userId) => ({ userId, name: NAMES[userId]! })),
+			peopleAtSurface: () => here.map((userId) => ({ userId, name: NAMES[userId]! })),
 		},
 	);
 	await store.load();
@@ -149,6 +151,42 @@ describe("asking a teammate to publish", () => {
 		store.dispose();
 	});
 
+	it("gives a narrow bar short forms of Publishing and of the faces here", async () => {
+		const { store } = await setUp(
+			JONAS,
+			site({ publishStatus: "publishing" }),
+			{},
+			[JONAS, SOFIE],
+			[SOFIE, MADS, JONAS],
+		);
+		const view = new SurfaceView({ store, mount: () => undefined, openMigration: () => undefined }, "website");
+		document.body.append(view.el);
+		await flush();
+		view.update();
+		expect(view.el.querySelector(".surface-publish-main .surface-publish-word")?.textContent).toBe("Publishing…");
+		expect(view.el.querySelector(".surface-publish-main .surface-publish-short")?.textContent).toBe("Publish");
+		const faces = view.el.querySelector(".surface-pill-presence")!;
+		expect(faces.querySelectorAll(".person-avatar")).toHaveLength(3);
+		expect(faces.querySelector(".surface-pill-presence-more")).toBeNull();
+		expect(faces.querySelector(".surface-pill-presence-fold")?.textContent).toBe("+2");
+		view.dispose();
+		store.dispose();
+
+		const one = await setUp(JONAS, site(), {}, [JONAS, SOFIE], [SOFIE]);
+		const alone = new SurfaceView(
+			{ store: one.store, mount: () => undefined, openMigration: () => undefined },
+			"website",
+		);
+		document.body.append(alone.el);
+		await flush();
+		alone.update();
+		expect(alone.el.querySelector(".surface-pill-presence .person-avatar")).not.toBeNull();
+		expect(alone.el.querySelector(".surface-pill-presence-fold")).toBeNull();
+		expect(alone.el.querySelector(".surface-publish-short")).toBeNull();
+		alone.dispose();
+		one.store.dispose();
+	});
+
 	it("tells the asker in plain words that she said no, and clears it", async () => {
 		const shown = site({ publishAsk: ask("declined") });
 		const { store, calls } = await setUp(JONAS, shown);
@@ -156,7 +194,9 @@ describe("asking a teammate to publish", () => {
 		document.body.append(view.el);
 		await flush();
 		view.update();
-		expect(view.el.querySelector(".surface-publish-main")?.textContent).toBe("SLSofie said no");
+		expect(view.el.querySelector(".surface-publish-main .surface-publish-word")?.textContent).toBe("Sofie said no");
+		expect(view.el.querySelector(".surface-publish-main .surface-publish-short")?.textContent).toBe("No");
+		expect(view.el.querySelector(".surface-publish-main .person-avatar")?.textContent).toBe("SL");
 
 		openPublishSheet(store, shown);
 		expect(sheetText()).toContain("Sofie said no.");
@@ -190,6 +230,49 @@ describe("asking a teammate to publish", () => {
 		expect(calls.declineSurfacePublishAsk).toHaveBeenCalledWith(SURFACE);
 		view.update();
 		expect(view.el.querySelector(".surface-publish.is-asked")).toBeNull();
+		view.dispose();
+		store.dispose();
+	});
+
+	it("opens the notch on an ask that came while the panels were hidden, once they are shown", async () => {
+		const { store } = await setUp(SOFIE, site());
+		const view = new SurfaceView({ store, mount: () => undefined, openMigration: () => undefined }, "website");
+		document.body.append(view.el);
+		await flush();
+		view.update();
+		view.el.querySelector<HTMLButtonElement>('[data-act="hide-panels"]')!.click();
+		await store.askToPublish(SURFACE, SOFIE);
+		view.update();
+		await flush();
+		const notch = view.el.querySelector<HTMLElement>(".surface-notch")!;
+		expect(store.state.surfaces[0]?.publishAsk?.askedUserId).toBe(SOFIE);
+		expect(view.el.querySelector(".surface-publish.is-asked")).not.toBeNull();
+		expect(notch.classList.contains("is-open")).toBe(false);
+		view.el.querySelector<HTMLButtonElement>('[data-act="show-panels"]')!.click();
+		expect(notch.classList.contains("is-open")).toBe(true);
+		expect(view.el.querySelector(".surface-publish.is-asked")).not.toBeNull();
+		view.dispose();
+		store.dispose();
+	});
+
+	it("does not reopen the notch on show for an ask the member already saw", async () => {
+		const { store } = await setUp(SOFIE, site({ publishAsk: ask() }));
+		const view = new SurfaceView({ store, mount: () => undefined, openMigration: () => undefined }, "website");
+		document.body.append(view.el);
+		await flush();
+		view.update();
+		await flush();
+		const notch = view.el.querySelector<HTMLElement>(".surface-notch")!;
+		expect(notch.classList.contains("is-open")).toBe(true);
+		document.body.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+		expect(notch.classList.contains("is-open")).toBe(false);
+		store.setMode("live");
+		view.update();
+		view.el.querySelector<HTMLButtonElement>('[data-act="hide-panels"]')!.click();
+		view.el.querySelector<HTMLButtonElement>('[data-act="show-panels"]')!.click();
+		await flush();
+		expect(notch.classList.contains("is-open")).toBe(false);
+		expect(store.state.mode).toBe("live");
 		view.dispose();
 		store.dispose();
 	});

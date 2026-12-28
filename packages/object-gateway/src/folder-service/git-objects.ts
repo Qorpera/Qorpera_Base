@@ -8,14 +8,11 @@ import { finished } from "node:stream/promises";
 import { createInflate } from "node:zlib";
 import { CARRIES, SecretRefusal, type SecretScan, type SecretSet, UNCHECKED } from "./secret-scan.ts";
 
-/** How a saved file's bytes are read for the check. */
 export type StoredForm = "plain" | "loose" | "pack" | "sha256-pack";
 
 const LOOSE_NAME = /(?:^|\/)objects\/[0-9a-f]{2}\/(?:[0-9a-f]{38}|[0-9a-f]{62})$/;
 const PACK_NAME = /(?:^|\/)objects\/pack\/pack-([0-9a-f]{40}|[0-9a-f]{64})\.pack$/;
 
-/** A path's form, by its name alone: an object's temporary name (`tmp_obj_*`, `tmp_pack_*`) is plain, and is read again
- * once git moves or links it to its own (`formChanged`), even once the temporary name was saved. */
 export function storedForm(path: string): StoredForm {
 	if (LOOSE_NAME.test(path)) return "loose";
 	const pack = PACK_NAME.exec(path);
@@ -23,56 +20,35 @@ export function storedForm(path: string): StoredForm {
 	return "plain";
 }
 
-/** Whether bytes saved at `from` are read again when a move, rename or hard link gives them the name `to`: `to` stores
- * them in a git form `from` did not (a temporary name's object, at its own). */
 export function formChanged(from: string, to: string): boolean {
 	const form = storedForm(to);
 	return form !== "plain" && form !== storedForm(from);
 }
 
-/** One file's check: its stored bytes pushed in order, then `end`. Either rejects with `SecretRefusal` once the file
- * carries a value or cannot be checked; any other error means the check could not run now (the file waits). `abort`
- * stops a check that will not end, and what it started goes with it. */
 export interface ContentCheck {
 	push(chunk: Buffer): Promise<void>;
 	end(): Promise<void>;
 	abort(): Promise<void>;
 }
 
-/** A loose object's content git writes at most: a larger header is refused as not checked. */
 const LOOSE_MAX = 1024 ** 3;
-/** The longest a loose object's header ("commit 1073741824", say) can be. */
 const HEADER_MAX = 32;
 const LOOSE_HEADER = /^(?:blob|tree|commit|tag) (0|[1-9][0-9]{0,9})$/;
 const BATCH_HEADER = /^([0-9a-f]{40}|[0-9a-f]{64}) (?:blob|tree|commit|tag) (0|[1-9][0-9]{0,12})$/;
 const BATCH_LINE_MAX = 256;
 
-/** How packs are read. The defaults are the node's, from what packs of code rebuild to and how fast the service scans
- * (RUNTIME-FOLDER-CODING-MACHINES.md, "Masking"). */
 export interface PackReading {
 	readonly git?: string;
-	/** util-linux's prlimit, which runs git under the memory limit. */
 	readonly prlimit?: string;
 	readonly folderProgram?: string | undefined;
-	/** Where each check's scratch repository is made: the unit's own /tmp, a tmpfs counted in its memory. */
 	readonly scratch?: string;
-	/** One check's whole time, git's and the scan's, from when it holds its turn. */
 	readonly timeoutMs?: number;
-	/** The address space git may take. */
 	readonly memoryBytes?: number;
-	/** Checks of packs at once on the node; the others wait their turn. */
 	readonly atOnce?: number;
 	readonly runningBytes?: number;
-	/** Checks of packs that may wait for a turn at once, and the bytes of their packs together. A check past either is
-	 * refused as not checked now (`SecretRefusal.again`), and its file is checked again at the next boundary. */
 	readonly waitingMax?: number;
 	readonly waitingBytes?: number;
-	/** The largest pack read: its copy in the scratch repository is in memory. */
 	readonly packMax?: number;
-	/** What one pack's objects may come to rebuilt: this many times the pack's size, or `rebuiltFloor`, whichever is
-	 * more, and never more than `rebuiltMax`. The factor bounds a pack whose deltas rebuild far more than packs of code
-	 * do; the most, how long the scan of a large one takes, so whether a pack is read whole never depends on the node's
-	 * load (the time bound is only for git that hangs). */
 	readonly rebuiltFactor?: number;
 	readonly rebuiltFloor?: number;
 	readonly rebuiltMax?: number;
@@ -118,12 +94,34 @@ const READING: ResolvedPackReading = {
 	streamAtOnce: NATIVE_STREAM_AT_ONCE,
 };
 
-/** The save check for each form: one per node, so its pack checks take turns. */
+class ExecutableCache {
+	readonly #verified = new Set<string>();
+
+	async verify(path: string, errorMessage: string, requireFile = true): Promise<void> {
+		const key = `${requireFile ? "f" : "x"}\0${path}`;
+		if (this.#verified.has(key)) return;
+		await access(path, constants.X_OK);
+		if (requireFile && !(await stat(path)).isFile()) throw new Error(errorMessage);
+		this.#verified.add(key);
+	}
+
+	invalidate(path: string): void {
+		this.#verified.delete(`f\0${path}`);
+		this.#verified.delete(`x\0${path}`);
+	}
+}
+
+function writeSecretSpec(stream: Writable, secrets: SecretSet, rebuiltMax: number): void {
+	stream.write(secrets.specPrefixBuffer());
+	stream.end(`${JSON.stringify(rebuiltMax)}}`);
+}
+
 export class SaveChecks {
 	readonly #reading: ResolvedPackReading;
 	readonly #turns: Turns;
 	readonly #streamTurns: StreamTurns;
 	readonly #cleanOids: CleanOidCache;
+	readonly #executables = new ExecutableCache();
 
 	constructor(reading: PackReading = {}) {
 		const folderProgram = reading.folderProgram;
@@ -143,14 +141,13 @@ export class SaveChecks {
 		this.#cleanOids = new CleanOidCache(this.#reading.cleanOidCacheMax);
 	}
 
-	/** The check of a file of `size` bytes stored in `form`, for `secrets`. With no values there is nothing to look for,
-	 * and nothing is read. */
 	start(secrets: SecretSet, size: number, form: StoredForm): ContentCheck {
 		if (secrets.size === 0) return new PlainCheck(secrets.scan(size));
 		if (form === "plain") {
 			if (this.#reading.folderProgram && Number.isSafeInteger(size) && size >= this.#reading.nativeStreamMinBytes) {
 				return new NativeStreamScan(
 					this.#reading,
+					this.#executables,
 					this.#reading.folderProgram,
 					secrets,
 					size,
@@ -162,13 +159,22 @@ export class SaveChecks {
 			}
 			return new PlainCheck(secrets.scan(size));
 		}
-		if (form === "loose") return new LooseCheck(this.#reading, this.#streamTurns, secrets, size);
-		return new PackCheck(this.#reading, this.#turns, this.#cleanOids, secrets, size, form === "sha256-pack");
+		if (form === "loose") return new LooseCheck(this.#reading, this.#executables, this.#streamTurns, secrets, size);
+		return new PackCheck(
+			this.#reading,
+			this.#executables,
+			this.#turns,
+			this.#cleanOids,
+			secrets,
+			size,
+			form === "sha256-pack",
+		);
 	}
 }
 
 class NativeStreamScan implements ContentCheck {
 	readonly #reading: ResolvedPackReading;
+	readonly #executables: ExecutableCache;
 	readonly #folderProgram: string;
 	readonly #secrets: SecretSet;
 	readonly #rebuiltMax: number;
@@ -192,6 +198,7 @@ class NativeStreamScan implements ContentCheck {
 
 	constructor(
 		reading: ResolvedPackReading,
+		executables: ExecutableCache,
 		folderProgram: string,
 		secrets: SecretSet,
 		rebuiltMax: number,
@@ -201,6 +208,7 @@ class NativeStreamScan implements ContentCheck {
 		streamTurns?: StreamTurns,
 	) {
 		this.#reading = reading;
+		this.#executables = executables;
 		this.#folderProgram = folderProgram;
 		this.#secrets = secrets;
 		this.#rebuiltMax = Math.max(0, Math.floor(rebuiltMax));
@@ -295,12 +303,11 @@ class NativeStreamScan implements ContentCheck {
 		}
 		try {
 			if (!this.#skipAccessCheck) {
-				await access(this.#reading.prlimit, constants.X_OK);
-				if (!(await stat(this.#reading.prlimit)).isFile())
-					throw new Error("prlimit could not be started for the save check");
-				await access(this.#folderProgram, constants.X_OK);
-				if (!(await stat(this.#folderProgram)).isFile())
-					throw new Error("folder program could not be started for the save check");
+				await this.#executables.verify(this.#reading.prlimit, "prlimit could not be started for the save check");
+				await this.#executables.verify(
+					this.#folderProgram,
+					"folder program could not be started for the save check",
+				);
 			}
 			if (this.#aborted || this.#failure) {
 				this.#releaseTurn();
@@ -339,6 +346,8 @@ class NativeStreamScan implements ContentCheck {
 					resolve(code);
 				};
 				child.once("error", () => {
+					this.#executables.invalidate(this.#reading.prlimit);
+					this.#executables.invalidate(this.#folderProgram);
 					this.#fail(new Error("folder program could not be started for the save check"));
 					finish(null);
 				});
@@ -357,7 +366,7 @@ class NativeStreamScan implements ContentCheck {
 				this.#fail(new Error("folder program spec pipe was unavailable for the save check"));
 			} else {
 				specStream.on("error", () => undefined);
-				specStream.end(JSON.stringify({ ...this.#secrets.toSpec(), rebuiltMax: this.#rebuiltMax }));
+				writeSecretSpec(specStream, this.#secrets, this.#rebuiltMax);
 			}
 			void closed.then((code) => {
 				if (this.#aborted || this.#ending || this.#failure) return;
@@ -379,6 +388,7 @@ class NativeStreamScan implements ContentCheck {
 
 	#exitError(code: number | null, allowClean: boolean): Error | undefined {
 		if (code === 1 || code === 2 || code === 126 || code === 127) {
+			if (code === 126 || code === 127) this.#executables.invalidate(this.#folderProgram);
 			return new Error("folder program could not run scan-stream for the save check");
 		}
 		if (code !== 0 || this.#stdoutOverflow) return new SecretRefusal(UNCHECKED);
@@ -406,7 +416,6 @@ class NativeStreamScan implements ContentCheck {
 	}
 }
 
-/** The stored bytes alone, as every file not named as git's is checked. */
 class PlainCheck implements ContentCheck {
 	readonly #scan: SecretScan;
 
@@ -428,11 +437,9 @@ class PlainCheck implements ContentCheck {
 	}
 }
 
-/** A loose object: one zlib stream of "<type> <size>\0" and the content. Its stored bytes are scanned, and the content
- * they inflate to as well. Anything but one whole stream (bad zlib, bytes after its end, a cut-off end) holding one
- * header and exactly the content its size gives is refused as not checked. */
 class LooseCheck implements ContentCheck {
 	readonly #reading: ResolvedPackReading;
+	readonly #executables: ExecutableCache;
 	readonly #streamTurns: StreamTurns;
 	readonly #secrets: SecretSet;
 	readonly #storedJs: SecretScan | undefined;
@@ -449,19 +456,26 @@ class LooseCheck implements ContentCheck {
 	#releaseTurn: (() => void) | undefined;
 	#aborting: Promise<void> | undefined;
 	#header = Buffer.alloc(0);
-	/** Content bytes still due. */
 	#due = 0;
 	#fed = 0;
 	#failure: Error | undefined;
 	#aborted = false;
 
-	constructor(reading: ResolvedPackReading, streamTurns: StreamTurns, secrets: SecretSet, size: number) {
+	constructor(
+		reading: ResolvedPackReading,
+		executables: ExecutableCache,
+		streamTurns: StreamTurns,
+		secrets: SecretSet,
+		size: number,
+	) {
 		this.#reading = reading;
+		this.#executables = executables;
 		this.#streamTurns = streamTurns;
 		this.#secrets = secrets;
 		if (reading.folderProgram && Number.isSafeInteger(size) && size >= reading.nativeStreamMinBytes) {
 			this.#storedNative = new NativeStreamScan(
 				reading,
+				executables,
 				reading.folderProgram,
 				secrets,
 				size,
@@ -503,7 +517,6 @@ class LooseCheck implements ContentCheck {
 		await this.#write(chunk);
 		await this.#contentWork;
 		this.#throwIfFailed();
-		// What zlib did not take is past the stream's end.
 		if (this.#inflate.bytesWritten !== this.#fed) throw new SecretRefusal(UNCHECKED);
 	}
 
@@ -566,7 +579,6 @@ class LooseCheck implements ContentCheck {
 		await this.#turnAcquire;
 	}
 
-	/** Resolves once zlib took the chunk, or the stream ended. */
 	#write(chunk: Buffer): Promise<void> {
 		const inflate = this.#inflate;
 		if (inflate.destroyed) return Promise.resolve();
@@ -596,6 +608,7 @@ class LooseCheck implements ContentCheck {
 			if (this.#reading.folderProgram && size >= this.#reading.nativeStreamMinBytes) {
 				this.#contentNative = new NativeStreamScan(
 					this.#reading,
+					this.#executables,
 					this.#reading.folderProgram,
 					this.#secrets,
 					size,
@@ -645,14 +658,16 @@ class LooseCheck implements ContentCheck {
 	}
 }
 
-/** Turns for the node's pack checks: at most `atOnce` at a time, the rest in order, at most `waitingMax` of them with
- * at most `waitingBytes` of packs together; one past either is refused as not checked now. */
 class Turns {
 	readonly #atOnce: number;
 	readonly #runningBytes: number;
 	readonly #waitingMax: number;
 	readonly #waitingBytes: number;
-	readonly #waiting: { readonly bytes: number; readonly go: () => void }[] = [];
+	readonly #waiting: {
+		readonly bytes: number;
+		readonly go: () => void;
+		readonly cancel: (error: Error) => void;
+	}[] = [];
 	#running = 0;
 	#runningFor = 0;
 	#waitingFor = 0;
@@ -668,30 +683,67 @@ class Turns {
 		return this.#running < this.#atOnce && (this.#running === 0 || this.#runningFor + bytes <= this.#runningBytes);
 	}
 
-	/** A turn for the check of a pack of `bytes`. */
-	async take(bytes: number): Promise<() => void> {
+	take(bytes: number): { readonly promise: Promise<() => void>; readonly cancel: () => void } {
 		if (this.#waiting.length === 0 && this.#canRun(bytes)) {
 			this.#running++;
 			this.#runningFor += bytes;
-		} else if (this.#waiting.length >= this.#waitingMax || this.#waitingFor + bytes > this.#waitingBytes)
-			throw new SecretRefusal(UNCHECKED, true);
-		else {
-			this.#waitingFor += bytes;
-			await new Promise<void>((go) => this.#waiting.push({ bytes, go }));
+			return { promise: Promise.resolve(this.#releaser(bytes)), cancel: () => undefined };
 		}
+		if (this.#waiting.length >= this.#waitingMax || this.#waitingFor + bytes > this.#waitingBytes) {
+			return { promise: Promise.reject(new SecretRefusal(UNCHECKED, true)), cancel: () => undefined };
+		}
+		this.#waitingFor += bytes;
+		let entry:
+			| { readonly bytes: number; readonly go: () => void; readonly cancel: (error: Error) => void }
+			| undefined;
+		let settled = false;
+		const promise = new Promise<() => void>((resolve, reject) => {
+			entry = {
+				bytes,
+				go: () => {
+					settled = true;
+					resolve(this.#releaser(bytes));
+				},
+				cancel: (error: Error) => {
+					settled = true;
+					reject(error);
+				},
+			};
+			this.#waiting.push(entry);
+		});
+		return {
+			promise,
+			cancel: () => {
+				if (settled || !entry) return;
+				const index = this.#waiting.indexOf(entry);
+				if (index >= 0) {
+					this.#waiting.splice(index, 1);
+					this.#waitingFor -= entry.bytes;
+					this.#drain();
+				}
+				entry.cancel(new SecretRefusal(UNCHECKED));
+			},
+		};
+	}
+
+	#drain(): void {
+		while (this.#waiting.length > 0 && this.#canRun(this.#waiting[0]!.bytes)) {
+			const next = this.#waiting.shift()!;
+			this.#waitingFor -= next.bytes;
+			this.#running++;
+			this.#runningFor += next.bytes;
+			next.go();
+		}
+	}
+
+	#releaser(bytes: number): () => void {
 		let given = false;
 		return () => {
 			if (given) return;
 			given = true;
 			this.#running--;
 			this.#runningFor -= bytes;
-			while (this.#waiting.length > 0 && this.#canRun((this.#waiting[0] as { readonly bytes: number }).bytes)) {
-				const next = this.#waiting.shift() as { readonly bytes: number; readonly go: () => void };
-				this.#waitingFor -= next.bytes;
-				this.#running++;
-				this.#runningFor += next.bytes;
-				next.go();
-			}
+			this.#drain();
 		};
 	}
 }
@@ -754,11 +806,9 @@ class StreamTurns {
 	}
 }
 
-/** A pack: git reads it, and each object it holds is scanned whole, deltas resolved; its stored bytes are scanned too.
- * A pack git cannot read whole, a thin one included, one larger than the bound, or one whose objects rebuild to more
- * than the bound, is refused as not checked. */
 class PackCheck implements ContentCheck {
 	readonly #reading: ResolvedPackReading;
+	readonly #executables: ExecutableCache;
 	readonly #turns: Turns;
 	readonly #cleanOids: CleanOidCache;
 	readonly #secrets: SecretSet;
@@ -766,10 +816,13 @@ class PackCheck implements ContentCheck {
 	readonly #size: number;
 	readonly #sha256: boolean;
 	#run: Promise<PackRun> | undefined;
+	#cancelTurn: (() => void) | undefined;
+	#aborted = false;
 	#fed = 0;
 
 	constructor(
 		reading: ResolvedPackReading,
+		executables: ExecutableCache,
 		turns: Turns,
 		cleanOids: CleanOidCache,
 		secrets: SecretSet,
@@ -777,6 +830,7 @@ class PackCheck implements ContentCheck {
 		sha256: boolean,
 	) {
 		this.#reading = reading;
+		this.#executables = executables;
 		this.#turns = turns;
 		this.#cleanOids = cleanOids;
 		this.#secrets = secrets;
@@ -786,12 +840,14 @@ class PackCheck implements ContentCheck {
 	}
 
 	async push(chunk: Buffer): Promise<void> {
+		if (this.#aborted) throw new SecretRefusal(UNCHECKED);
 		if (this.#stored) await this.#stored.pushAsync(chunk);
 		this.#fed += chunk.length;
 		await (await this.#started()).feed(chunk);
 	}
 
 	async end(): Promise<void> {
+		if (this.#aborted) throw new SecretRefusal(UNCHECKED);
 		this.#stored?.end();
 		const run = await this.#started();
 		try {
@@ -802,28 +858,40 @@ class PackCheck implements ContentCheck {
 	}
 
 	async abort(): Promise<void> {
+		this.#aborted = true;
+		this.#cancelTurn?.();
+		this.#cancelTurn = undefined;
 		const run = await this.#run?.catch(() => undefined);
 		await run?.close();
 	}
 
 	#started(): Promise<PackRun> {
+		if (this.#aborted) return Promise.reject(new SecretRefusal(UNCHECKED));
 		if (this.#size > this.#reading.packMax) return Promise.reject(new SecretRefusal(UNCHECKED));
-		const { rebuiltFactor, rebuiltFloor, rebuiltMax } = this.#reading;
-		const rebuilt = Math.min(rebuiltMax, Math.max(rebuiltFloor, rebuiltFactor * this.#size));
-		this.#run ??= PackRun.start(
-			this.#reading,
-			this.#turns.take(this.#size),
-			this.#cleanOids,
-			this.#sha256,
-			this.#secrets,
-			this.#size,
-			rebuilt,
-		);
+		if (!this.#run) {
+			const { rebuiltFactor, rebuiltFloor, rebuiltMax } = this.#reading;
+			const rebuilt = Math.min(rebuiltMax, Math.max(rebuiltFloor, rebuiltFactor * this.#size));
+			const pendingTurn = this.#turns.take(this.#size);
+			this.#cancelTurn = pendingTurn.cancel;
+			const turn = pendingTurn.promise.finally(() => {
+				if (this.#cancelTurn === pendingTurn.cancel) this.#cancelTurn = undefined;
+			});
+			this.#run = PackRun.start(
+				this.#reading,
+				this.#executables,
+				turn,
+				this.#cleanOids,
+				this.#sha256,
+				this.#secrets,
+				this.#size,
+				rebuilt,
+				() => this.#aborted,
+			);
+		}
 		return this.#run;
 	}
 }
 
-/** git as one check runs it: with no configuration but the scratch repository's, which has no hooks and no remotes. */
 function gitEnv(dir: string): NodeJS.ProcessEnv {
 	return {
 		PATH: "/usr/local/bin:/usr/bin:/bin",
@@ -838,16 +906,14 @@ function gitEnv(dir: string): NodeJS.ProcessEnv {
 	};
 }
 
-/** A git process of one check's, and its end: its exit code, or null once killed or never started. */
 interface Git {
 	readonly child: ChildProcess;
 	readonly closed: Promise<number | null>;
 }
 
-/** One pack's check in its turn: a scratch repository the pack is indexed into and read back from, object by object,
- * removed however the check ends. Past the time bound the run ends itself, so a check left waiting gives its turn back. */
 class PackRun {
 	readonly #reading: ResolvedPackReading;
+	readonly #executables: ExecutableCache;
 	readonly #dir: string;
 	readonly #release: () => void;
 	readonly #cleanOids: CleanOidCache;
@@ -858,13 +924,13 @@ class PackRun {
 	readonly #timer: NodeJS.Timeout;
 	readonly #running = new Set<Git>();
 	#index: Git | undefined;
-	/** Why the run stopped: a `SecretRefusal` if the pack could not be checked, any other error if git could not run. */
 	#failure: Error | undefined;
 	#closing = false;
 	#closed: Promise<void> | undefined;
 
 	private constructor(
 		reading: ResolvedPackReading,
+		executables: ExecutableCache,
 		dir: string,
 		release: () => void,
 		cleanOids: CleanOidCache,
@@ -874,6 +940,7 @@ class PackRun {
 		rebuilt: number,
 	) {
 		this.#reading = reading;
+		this.#executables = executables;
 		this.#dir = dir;
 		this.#release = release;
 		this.#cleanOids = cleanOids;
@@ -881,7 +948,7 @@ class PackRun {
 		this.#secrets = secrets;
 		this.#rebuilt = rebuilt;
 		this.#rawScan = reading.folderProgram
-			? new NativeStreamScan(reading, reading.folderProgram, secrets, size, dir, undefined, true)
+			? new NativeStreamScan(reading, executables, reading.folderProgram, secrets, size, dir, undefined, true)
 			: undefined;
 		this.#timer = setTimeout(() => {
 			this.#fail(new SecretRefusal(UNCHECKED));
@@ -889,27 +956,31 @@ class PackRun {
 		}, reading.timeoutMs);
 	}
 
-	/** Waits for its turn and makes the scratch repository. A failure to make it is not the pack's: it rejects with a
-	 * plain error, and the file waits. No turn while too many wait rejects as not checked now. */
 	static async start(
 		reading: ResolvedPackReading,
+		executables: ExecutableCache,
 		turn: Promise<() => void>,
 		cleanOids: CleanOidCache,
 		sha256: boolean,
 		secrets: SecretSet,
 		size: number,
 		rebuilt: number,
+		isAborted: () => boolean,
 	): Promise<PackRun> {
 		const release = await turn;
 		let dir: string | undefined;
 		try {
-			await access(reading.git, constants.X_OK);
-			await access(reading.prlimit, constants.X_OK);
+			if (isAborted()) throw new SecretRefusal(UNCHECKED);
+			await executables.verify(reading.git, "git could not be started for the save check", false);
+			await executables.verify(reading.prlimit, "prlimit could not be started for the save check", false);
 			if (reading.folderProgram) {
-				await access(reading.folderProgram, constants.X_OK);
-				if (!(await stat(reading.folderProgram)).isFile())
-					throw new Error("folder program could not be started for the save check");
+				await executables.verify(
+					reading.folderProgram,
+					"folder program could not be started for the save check",
+					true,
+				);
 			}
+			if (isAborted()) throw new SecretRefusal(UNCHECKED);
 			dir = await mkdtemp(join(reading.scratch, "qorpera-save-check-"));
 			for (const sub of ["objects/pack", "objects/info", "refs"]) await mkdir(join(dir, sub), { recursive: true });
 			await writeFile(join(dir, "HEAD"), "ref: refs/heads/main\n");
@@ -931,7 +1002,8 @@ class PackRun {
 					"",
 				].join("\n"),
 			);
-			return new PackRun(reading, dir, release, cleanOids, sha256, secrets, size, rebuilt);
+			if (isAborted()) throw new SecretRefusal(UNCHECKED);
+			return new PackRun(reading, executables, dir, release, cleanOids, sha256, secrets, size, rebuilt);
 		} catch (error) {
 			if (dir) await rm(dir, { recursive: true, force: true });
 			release();
@@ -939,7 +1011,6 @@ class PackRun {
 		}
 	}
 
-	/** Gives index-pack the pack's next bytes. */
 	async feed(chunk: Buffer): Promise<void> {
 		this.#throwIfFailed();
 		if (this.#rawScan) {
@@ -956,14 +1027,11 @@ class PackRun {
 		this.#throwIfFailed();
 	}
 
-	/** The run's index-pack, started at the pack's first bytes (or at its end, for a pack of none). */
 	#indexPack(): Git {
 		this.#index ??= this.#spawnGit(["index-pack", "--stdin", "--threads=2"], ["pipe", "pipe", "pipe"], true, true);
 		return this.#index;
 	}
 
-	/** Ends the pack and reads every object of it back. `fed`: the pack's whole size. Once the run stopped, whatever
-	 * fails after is why it stopped. */
 	async finish(fed: number): Promise<void> {
 		try {
 			await this.#finish(fed);
@@ -979,7 +1047,6 @@ class PackRun {
 		const [indexed] = await Promise.all([index.closed, this.#rawScan ? this.#rawScan.end() : Promise.resolve()]);
 		this.#throwIfFailed();
 		if (indexed !== 0) throw new SecretRefusal(UNCHECKED);
-		// On a pipe index-pack stops at the pack's own end, and never reads what follows: its copy must be every byte.
 		const packs = (await readdir(join(this.#dir, "objects/pack"))).filter((name) => name.endsWith(".pack"));
 		const packName = packs.length === 1 ? (packs[0] as string) : undefined;
 		const copy = packName ? await stat(join(this.#dir, "objects/pack", packName)) : undefined;
@@ -1163,7 +1230,7 @@ class PackRun {
 			this.#fail(new Error("folder program spec pipe was unavailable for the save check"));
 		} else {
 			specStream.on("error", () => undefined);
-			specStream.end(JSON.stringify({ ...this.#secrets.toSpec(), rebuiltMax: this.#rebuilt }));
+			writeSecretSpec(specStream, this.#secrets, this.#rebuilt);
 		}
 		const excludeStream = hasExcludes ? (scanner.child.stdio[4] as Writable | null) : null;
 		if (hasExcludes && !excludeStream) {
@@ -1192,6 +1259,7 @@ class PackRun {
 			throw this.#failure;
 		}
 		if (scanned === 1 || scanned === 2 || scanned === 126 || scanned === 127) {
+			if (scanned === 126 || scanned === 127) this.#executables.invalidate(folderProgram);
 			await cleanup();
 			throw new Error("folder program could not run scan-pack for the save check");
 		}
@@ -1213,7 +1281,6 @@ class PackRun {
 		if (read !== 0 || !fedDelta || !fedExclude) throw new SecretRefusal(UNCHECKED);
 	}
 
-	/** Stops what still runs, removes the scratch repository and gives the turn back; once, whatever came before. */
 	close(): Promise<void> {
 		this.#closed ??= (async () => {
 			this.#closing = true;
@@ -1252,18 +1319,16 @@ class PackRun {
 		resumeStdout: boolean,
 		failOnStdinError: boolean,
 	): Git {
-		// Its own process group, so a kill takes all of it.
 		const child = spawn(this.#reading.prlimit, [`--as=${this.#reading.memoryBytes}`, "--", program, ...args], {
 			cwd: this.#dir,
 			env,
 			stdio,
 			detached: true,
 		});
-		// What git says is never logged: it may name what the pack holds.
+		// WHY: Never log git stderr because pack error output can include secret content from the pack.
 		child.stderr?.resume();
 		if (resumeStdout) child.stdout?.resume();
 		if (failOnStdinError) {
-			// A pipe that breaks under a running git is the pack's (git stopped reading it); one that never ran is not.
 			child.stdin?.on("error", () => {
 				if (child.pid !== undefined) this.#fail(new SecretRefusal(UNCHECKED));
 			});
@@ -1276,6 +1341,8 @@ class PackRun {
 				resolve(code);
 			};
 			child.once("error", () => {
+				this.#executables.invalidate(this.#reading.prlimit);
+				this.#executables.invalidate(program);
 				this.#fail(new Error(startError));
 				finish(null);
 			});
@@ -1579,18 +1646,14 @@ function parseScanResult(text: string): "clean" | "secret" | "unchecked" {
 	return "unchecked";
 }
 
-/** Kills a git process's group while git itself has not exited (its group id is free for reuse after). */
 function kill(git: Git): void {
 	const pid = git.child.pid;
 	if (pid === undefined || git.child.exitCode !== null || git.child.signalCode !== null) return;
 	try {
 		process.kill(-pid, "SIGKILL");
-	} catch {
-		// Gone already.
-	}
+	} catch {}
 }
 
-/** Resolves once the chunk is in git's pipe, or git's input closed. */
 function written(git: Git, chunk: Buffer): Promise<void> {
 	return writeWritable(git.child.stdin, chunk);
 }
@@ -1629,14 +1692,11 @@ function endWritable(stream: Writable | null): Promise<void> {
 	});
 }
 
-/** `cat-file --batch`'s output, read as it comes: per object "<oid> <type> <size>\n", the content and "\n". Each
- * object's content is scanned whole and by itself; the sizes count against what the pack may rebuild to. */
 class Batch {
 	readonly #scan: SecretScan;
 	readonly #rebuiltMax: number;
 	readonly #excludedHex: ReadonlySet<string> | undefined;
 	#line = Buffer.alloc(0);
-	/** The content bytes still due, then the newline after them; -1 between objects. */
 	#due = -1;
 	#skip = false;
 	#rebuilt = 0;
@@ -1648,7 +1708,6 @@ class Batch {
 		this.#excludedHex = excludedHex;
 	}
 
-	/** Every object read to its end. */
 	get whole(): boolean {
 		return this.#due === -1 && this.#line.length === 0;
 	}

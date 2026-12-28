@@ -4,21 +4,18 @@ import { isAbsolute, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { readBoundedCloudResponse, withCloudDeadline } from "@qorpera/cloud-client/cloud-request";
-import { createClient } from "@supabase/supabase-js";
+import { RealtimeClient } from "@supabase/realtime-js";
+import { claudeBoxProblemHere } from "./cloud-claude-box.ts";
+import { claudeKeyWorkWaits } from "./cloud-claude-key-use.ts";
 import type { CloudChatGptPlanAuth } from "./cloud-codex-tool-session.ts";
 import { createHttpCloudCodingCommandGateway, parseCloudCodingCommandUrl } from "./cloud-coding-command-http.ts";
 import { HttpCloudCodingControl } from "./cloud-coding-control.ts";
 import { CloudCommandPages } from "./cloud-command-pages.ts";
-import {
-	createHttpCompanyComputerSessionFactory,
-	parseCompanyComputerNativeRoute,
-} from "./cloud-company-computer-native-client.ts";
-import { HttpCloudCompanyComputerRegistry } from "./cloud-company-computer-registry-http.ts";
 import { HttpCloudCompanyFolderBytes } from "./cloud-company-folder-bytes.ts";
 import { HttpCloudCompanyPathControl } from "./cloud-company-path-control.ts";
 import { CloudNativeCompanyPresence } from "./cloud-company-path-presence.ts";
 import { httpsCompanyDataDoor } from "./cloud-data-tools.ts";
-import { createCloudHomeChannel } from "./cloud-home-channel-client.ts";
+import { createCloudCodingChannel, createCloudHomeChannel } from "./cloud-home-channel-client.ts";
 import { recoveryBase64, recoveryDigest, recoveryRecord } from "./cloud-identity-recovery-crypto.ts";
 import {
 	backupNativeIdentityKey,
@@ -108,10 +105,8 @@ async function systemdCredential(environment: NodeJS.ProcessEnv, name: string): 
 	}
 }
 
-/** The service key's credential name, which no native host may be given (G2-5). */
 const SERVICE_KEY_CREDENTIAL = "qorpera-supabase-service-key";
 
-/** Whether systemd gave this process a credential of that name. */
 async function credentialPresent(environment: NodeJS.ProcessEnv, name: string): Promise<boolean> {
 	const directory = environment.CREDENTIALS_DIRECTORY;
 	if (!directory) return false;
@@ -133,12 +128,8 @@ async function credentialOrEnvironment(
 	return (await systemdCredential(environment, credentialName)) ?? required(environment, environmentName);
 }
 
-/** How a ChatGPT plan run gets its token unless a host says otherwise (see nativeCompanyRuntimeConfiguration):
- * switching to the fallback is this one line and a runtime release. */
 export const CHATGPT_PLAN_AUTH_DEFAULT: CloudChatGptPlanAuth = "command";
 
-/** Explicit deployment selection. Unknown or partially configured modes fail
- * closed; they cannot silently fall back to the legacy native tool surface. */
 export function nativeCompanyRuntimeConfiguration(environment: NodeJS.ProcessEnv):
 	| {
 			command: readonly [string];
@@ -165,10 +156,6 @@ export function nativeCompanyRuntimeConfiguration(environment: NodeJS.ProcessEnv
 		url.pathname !== "/"
 	)
 		throw new Error("Invalid native cloud runtime configuration");
-	// How a run on a member's ChatGPT plan gets the plan's token: Codex's token command by default, or the
-	// token in the process environment (OpenAI's documented path) as the fallback. The orchestrators do not
-	// pass this setting to the hosts they start, so the supported switch is CHATGPT_PLAN_AUTH_DEFAULT in a
-	// runtime release; the setting serves a host started by hand.
 	const chatGptPlanAuth = environment.QORPERA_CHATGPT_PLAN_AUTH ?? CHATGPT_PLAN_AUTH_DEFAULT;
 	if (chatGptPlanAuth !== "command" && chatGptPlanAuth !== "environment")
 		throw new Error("QORPERA_CHATGPT_PLAN_AUTH is invalid");
@@ -181,7 +168,6 @@ export function nativeCompanyRuntimeConfiguration(environment: NodeJS.ProcessEnv
 	};
 }
 
-/** Warm conversations (2026-09-27): how long a successful run's opened capsule stays, at most 5 minutes. */
 export function nativeWarmIdleMs(value: string | undefined): number | undefined {
 	if (value === undefined || value === "") return undefined;
 	const idleMs = Number(value);
@@ -190,7 +176,6 @@ export function nativeWarmIdleMs(value: string | undefined): number | undefined 
 	return idleMs;
 }
 
-/** Per-connection concurrency policy consented at native login (contract section 17); the cloud caps it by the global provider policy. */
 function optionalConcurrency(value: string | undefined): number | undefined {
 	if (value === undefined || value === "") return undefined;
 	if (!/^[1-9][0-9]?$/.test(value) || Number(value) > 64)
@@ -198,20 +183,6 @@ function optionalConcurrency(value: string | undefined): number | undefined {
 	return Number(value);
 }
 
-/** The office endpoint is deployment configuration, never a model or desktop
- * input. A partial selection must not disappear into legacy/local execution. */
-export function nativeCompanyComputerConfiguration(environment: NodeJS.ProcessEnv): { url: string } | undefined {
-	if (environment.QORPERA_COMPANY_COMPUTER_TOKEN !== undefined)
-		throw new Error("Company Computer transport requires a systemd credential");
-	if (environment.QORPERA_COMPANY_COMPUTER_URL === undefined) return undefined;
-	if (environment.QORPERA_NATIVE_RUNTIME !== "company-path-v1")
-		throw new Error("Company Computer requires the cloud-native Company File runtime");
-	return { url: parseCompanyComputerNativeRoute(required(environment, "QORPERA_COMPANY_COMPUTER_URL")).url };
-}
-
-/** The coding command gateway (the executor's HTTPS origin) is deployment
- * configuration. Without it this node carries no coding composition and a
- * coding wake fails visibly; ordinary company jobs never select it. */
 export function nativeCodingConfiguration(environment: NodeJS.ProcessEnv): { url: string } | undefined {
 	if (environment.QORPERA_CODING_COMMAND_TOKEN !== undefined)
 		throw new Error("Coding command transport requires a systemd credential");
@@ -221,10 +192,6 @@ export function nativeCodingConfiguration(environment: NodeJS.ProcessEnv): { url
 	return { url: parseCloudCodingCommandUrl(required(environment, "QORPERA_CODING_COMMAND_URL")) };
 }
 
-/** The data gateway's run door (company databases, slice 5): its HTTPS origin and the CA file its certificate is pinned
- * to. Without the URL this host offers no data tool; a URL without its CA, or one that is not a plain HTTPS origin,
- * stops the host. The door takes a credential of its own (the systemd credential `qorpera-company-data`), as every
- * other service this host calls does: the store's machine then holds nothing that opens another service. */
 export function nativeCompanyDataConfiguration(
 	environment: NodeJS.ProcessEnv,
 ): { url: string; caFile: string } | undefined {
@@ -246,8 +213,6 @@ export function nativeCompanyDataConfiguration(
 	return { url: url.origin, caFile };
 }
 
-/** The slot's relay to the node's folder search (F3, "Light threads"), which the shared execution service names while
- * the search is on. */
 export function nativeFolderSearchConfiguration(environment: NodeJS.ProcessEnv): { socketPath: string } | undefined {
 	const socketPath = environment.QORPERA_FOLDER_SEARCH_SOCKET;
 	if (socketPath === undefined) return undefined;
@@ -258,8 +223,6 @@ export function nativeFolderSearchConfiguration(environment: NodeJS.ProcessEnv):
 	return { socketPath };
 }
 
-/** Whether this identity's login is kept by the vault (Stateless Compute step 1), asked through the host's identity
- * credential (`fetcher` is its dispatch). */
 async function fetchIdentityLoginInVault(
 	baseUrl: string,
 	computeIdentityId: string,
@@ -285,7 +248,6 @@ async function fetchIdentityLoginInVault(
 	}, 10_000);
 }
 
-/** A login guest's purpose (G2-3): the login gateway names it; a host without it serves runs. */
 export function nativeLoginGuestPurpose(environment: NodeJS.ProcessEnv): "sign_in" | "account_refresh" | undefined {
 	const purpose = environment.QORPERA_NATIVE_LOGIN_GUEST;
 	if (purpose === undefined) return undefined;
@@ -296,19 +258,15 @@ export function nativeLoginGuestPurpose(environment: NodeJS.ProcessEnv): "sign_i
 
 export async function runNativeProviderHostServiceMain(environment: NodeJS.ProcessEnv = process.env): Promise<void> {
 	const runtimeConfiguration = nativeCompanyRuntimeConfiguration(environment);
-	const computerConfiguration = nativeCompanyComputerConfiguration(environment);
 	const codingConfiguration = nativeCodingConfiguration(environment);
 	const folderSearch = nativeFolderSearchConfiguration(environment);
 	const dataConfiguration = nativeCompanyDataConfiguration(environment);
 	const baseUrl = required(environment, "QORPERA_SUPABASE_URL");
-	// G2-5: a native host holds no service key. One delivered anyway (a credential or the environment) stops it.
 	if (
 		environment.QORPERA_SUPABASE_SERVICE_KEY !== undefined ||
 		(await credentialPresent(environment, SERVICE_KEY_CREDENTIAL))
 	)
 		throw new Error("A native host must hold no service key");
-	// Stateless Compute step 1: an identity whose login is kept by the vault has no key, volume or
-	// epoch file on this machine. Its host receives empty credential files and asks the vault.
 	const loginCustody = environment.QORPERA_NATIVE_LOGIN_CUSTODY ?? "node";
 	if (loginCustody !== "node" && loginCustody !== "vault")
 		throw new Error("QORPERA_NATIVE_LOGIN_CUSTODY must be node or vault");
@@ -335,10 +293,6 @@ export async function runNativeProviderHostServiceMain(environment: NodeJS.Proce
 	if ((masterKey !== undefined && !TOKEN_PATTERN.test(masterKey)) || !TOKEN_PATTERN.test(bridgeToken)) {
 		throw new Error("Native provider credentials must contain 32 base64url bytes");
 	}
-	// G2-3 to G2-5: the host's database, Storage and Realtime calls go through its credentials, and it holds no service key:
-	// a call inside a job through qorpera_native_host_call with that job's lease token, a call between jobs through
-	// qorpera_native_identity_call with this machine's identity credential, and a capsule request or the presence
-	// socket with the publishable key and the same credential in the x-qorpera-identity header (dispatch.holderHeader).
 	const identity = parseNativeIdentityCredential(
 		await systemdCredential(environment, "qorpera-native-identity"),
 		computeIdentityId,
@@ -346,13 +300,8 @@ export async function runNativeProviderHostServiceMain(environment: NodeJS.Proce
 	if ([bridgeToken, masterKey].includes(identity.credential))
 		throw new Error("The native identity credential must be independent");
 	const dispatch = new NativeHostDispatch({ supabaseUrl: baseUrl, identity });
-	// The clients below send the publishable key; the dispatch signs each of their requests with it anyway.
 	const publishableKey = identity.publishableKey;
-	// G2-6: the object gateway's, the secret broker's, the coding executor's and the Company Computer's clients prove their
-	// run's lease with each request, read from the dispatch when the request is made, so a warm host never sends a
-	// released job's token.
 	const holder = (): string => dispatch.holderHeader();
-	// A login guest may not read its identity's recovery state: its gateway read it and delivered it.
 	const loginGuest = nativeLoginGuestPurpose(environment);
 	const state = loginGuest
 		? parseNativeIdentityState(
@@ -399,6 +348,7 @@ export async function runNativeProviderHostServiceMain(environment: NodeJS.Proce
 	);
 	let cloudRuntime: CloudNativeCompanyRuntime | undefined;
 	let modelLogins: NativeModelLoginClient | undefined;
+	let closeCompanyData: (() => void) | undefined;
 	if (runtimeConfiguration) {
 		const objectToken = await credentialOrEnvironment(
 			environment,
@@ -424,16 +374,6 @@ export async function runNativeProviderHostServiceMain(environment: NodeJS.Proce
 				[masterKey, bridgeToken, identity.credential, objectToken].includes(secretBrokerToken))
 		)
 			throw new Error("Cloud secret broker requires a distinct private systemd credential");
-		const computerToken = computerConfiguration
-			? await systemdCredential(environment, "qorpera-office-native")
-			: undefined;
-		if (
-			computerConfiguration &&
-			(!computerToken ||
-				!TOKEN_PATTERN.test(computerToken) ||
-				[masterKey, bridgeToken, identity.credential, objectToken, secretBrokerToken].includes(computerToken))
-		)
-			throw new Error("Company Computer requires a distinct private systemd credential");
 		const codingToken = codingConfiguration
 			? await systemdCredential(environment, "qorpera-coding-command")
 			: undefined;
@@ -441,9 +381,7 @@ export async function runNativeProviderHostServiceMain(environment: NodeJS.Proce
 			codingConfiguration &&
 			(!codingToken ||
 				!TOKEN_PATTERN.test(codingToken) ||
-				[masterKey, bridgeToken, identity.credential, objectToken, secretBrokerToken, computerToken].includes(
-					codingToken,
-				))
+				[masterKey, bridgeToken, identity.credential, objectToken, secretBrokerToken].includes(codingToken))
 		)
 			throw new Error("Coding command transport requires a distinct private systemd credential");
 		const pathControl = new HttpCloudCompanyPathControl({
@@ -451,21 +389,14 @@ export async function runNativeProviderHostServiceMain(environment: NodeJS.Proce
 			serviceRoleKey: publishableKey,
 			fetch: dispatch.fetch,
 		});
-		// The data gateway's run door, its CA pinned, on a credential of its own ("a host of ours").
 		const dataToken = dataConfiguration ? await systemdCredential(environment, "qorpera-company-data") : undefined;
 		if (
 			dataConfiguration &&
 			(!dataToken ||
 				!TOKEN_PATTERN.test(dataToken) ||
-				[
-					masterKey,
-					bridgeToken,
-					identity.credential,
-					objectToken,
-					secretBrokerToken,
-					computerToken,
-					codingToken,
-				].includes(dataToken))
+				[masterKey, bridgeToken, identity.credential, objectToken, secretBrokerToken, codingToken].includes(
+					dataToken,
+				))
 		)
 			throw new Error("Company databases require a distinct private systemd credential");
 		const companyData =
@@ -476,12 +407,14 @@ export async function runNativeProviderHostServiceMain(environment: NodeJS.Proce
 						token: dataToken,
 					})
 				: undefined;
+		closeCompanyData = companyData?.close;
 		const codingControl = codingConfiguration
 			? new HttpCloudCodingControl({ supabaseUrl: baseUrl, serviceRoleKey: publishableKey, fetch: dispatch.fetch })
 			: undefined;
-		// What the executor said it takes for a page of a command's log (keyholes S1), learned from each of its answers
-		// to this host's coding and machine commands alike.
 		const commandPages = new CloudCommandPages();
+		const claudeProblem = secretBrokerOrigin ? await claudeBoxProblemHere() : null;
+		if (claudeProblem) console.error(`This host offers no Claude runs: ${claudeProblem}`);
+		const claudeRuns = claudeProblem === null;
 		const coding =
 			codingConfiguration && codingToken && codingControl
 				? new CloudNativeCodingRuntime({
@@ -492,6 +425,8 @@ export async function runNativeProviderHostServiceMain(environment: NodeJS.Proce
 								controlPlane.beginToolOperation(value, input, checked),
 							completeToolOperation: (value, input, checked) =>
 								controlPlane.completeToolOperation(value, input, checked),
+							completeFolderToolOperation: (value, input, checked) =>
+								controlPlane.completeFolderToolOperation(value, input, checked),
 						},
 						gateway: (binding) =>
 							createHttpCloudCodingCommandGateway({
@@ -499,8 +434,6 @@ export async function runNativeProviderHostServiceMain(environment: NodeJS.Proce
 								token: codingToken,
 								binding,
 								holder,
-								// The executor re-authorizes every command against the turn in SQL; the
-								// runner's own check is the continuous turn authority.
 								authorize: async () => {},
 								pages: commandPages,
 							}),
@@ -508,6 +441,46 @@ export async function runNativeProviderHostServiceMain(environment: NodeJS.Proce
 						binarySha256: runtimeConfiguration.binarySha256,
 						isolation: runtimeConfiguration.isolation,
 						chatGptPlanAuth: runtimeConfiguration.chatGptPlanAuth,
+						...(claudeRuns && secretBrokerOrigin && secretBrokerToken
+							? {
+									claude: {
+										channel: (binding: CloudNativeToolBinding) =>
+											createCloudCodingChannel({
+												url: codingConfiguration.url,
+												token: codingToken,
+												binding,
+												holder,
+											}),
+										logins: {
+											origin: secretBrokerOrigin,
+											runtimeToken: secretBrokerToken,
+											companyId: state.companyId,
+											holder,
+										},
+										recordUsage: async (binding, usage, checked) => {
+											await pathControl.call(
+												"qorpera_record_claude_run_usage",
+												{ p_binding: binding, p_usage: usage },
+												checked,
+											);
+										},
+										reportKeyUse: (binding, report, checked) =>
+											pathControl.call(
+												"qorpera_report_claude_key_use",
+												{ p_binding: binding, p_report: report },
+												checked,
+											),
+										requeueKeyWork: async (binding, checked) =>
+											claudeKeyWorkWaits(
+												await pathControl.call(
+													"qorpera_requeue_claude_key_work",
+													{ p_binding: binding },
+													checked,
+												),
+											),
+									},
+								}
+							: {}),
 					})
 				: undefined;
 		cloudRuntime = new CloudNativeCompanyRuntime({
@@ -520,11 +493,16 @@ export async function runNativeProviderHostServiceMain(environment: NodeJS.Proce
 							identity,
 							signal,
 							control: pathControl,
-							// G2-4: the publishable key, and the job's lease token on the WebSocket's upgrade.
-							client: createClient(baseUrl, publishableKey, {
-								auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
-								realtime: { transport: nativeHostRealtimeTransport(dispatch) },
-							}),
+							lazy: true,
+							// WHY: direct RealtimeClient drops 604 KiB of unused Supabase auth/postgrest/storage SDK and opens only on observe().
+							client: () => {
+								const realtimeUrl = new URL("realtime/v1", baseUrl);
+								realtimeUrl.protocol = realtimeUrl.protocol.replace("http", "ws");
+								return new RealtimeClient(realtimeUrl.href, {
+									params: { apikey: publishableKey },
+									transport: nativeHostRealtimeTransport(dispatch),
+								});
+							},
 						})
 					: undefined,
 			command: runtimeConfiguration.command,
@@ -533,7 +511,6 @@ export async function runNativeProviderHostServiceMain(environment: NodeJS.Proce
 			chatGptPlanAuth: runtimeConfiguration.chatGptPlanAuth,
 			surfaceFirst: process.env.QORPERA_SURFACE_FIRST === "1",
 			...(coding ? { coding } : {}),
-			// Company machines ride the same executor ingress and transport credential.
 			...(codingConfiguration && codingToken
 				? {
 						machines: (binding: CloudNativeToolBinding) =>
@@ -546,8 +523,6 @@ export async function runNativeProviderHostServiceMain(environment: NodeJS.Proce
 							}),
 					}
 				: {}),
-			// The agent's home (lanes/agent-box-20261113, slice 1) rides the same ingress and the same credential as a
-			// machine command, on its own route. A run gets one only where its company's switch is on.
 			...(codingConfiguration && codingToken
 				? {
 						homeChannel: (binding: CloudNativeToolBinding) =>
@@ -559,9 +534,7 @@ export async function runNativeProviderHostServiceMain(environment: NodeJS.Proce
 							}),
 					}
 				: {}),
-			// A Claude Code worker (slice C4c): the agent's home, and its member's Claude sign-in from this company's vault,
-			// under the same runtime token as a model login. Without either such a worker's run is refused.
-			...(codingConfiguration && codingToken && secretBrokerOrigin && secretBrokerToken
+			...(claudeRuns && codingConfiguration && codingToken && secretBrokerOrigin && secretBrokerToken
 				? {
 						claudeWorker: {
 							logins: {
@@ -573,36 +546,8 @@ export async function runNativeProviderHostServiceMain(environment: NodeJS.Proce
 						},
 					}
 				: {}),
-			...(computerConfiguration && computerToken
-				? {
-						computerSession: createHttpCompanyComputerSessionFactory({
-							url: computerConfiguration.url,
-							token: computerToken,
-							holder,
-							registry: new HttpCloudCompanyComputerRegistry({
-								supabaseUrl: baseUrl,
-								serviceRoleKey: publishableKey,
-								fetch: dispatch.fetch,
-							}),
-							// A vault_fill asks this company's vault, which seals the value to the computer (A1-3), as it
-							// does a signed hook's secret (E3b-3); a vault_capture of a coding value goes there too.
-							...(secretBrokerOrigin && secretBrokerToken
-								? (() => {
-										const fills = new HttpCloudSecretBrokerClient({
-											origin: secretBrokerOrigin,
-											runtimeToken: secretBrokerToken,
-											companyId: state.companyId,
-											holder,
-										});
-										return { accountFills: fills, hookFills: fills, codingValues: fills };
-									})()
-								: {}),
-						}),
-					}
-				: {}),
 			...(folderSearch ? { folderSearch } : {}),
 			...(companyData ? { companyData } : {}),
-			// A folder-v2 run's file bytes: the object gateway's folder route, on the same native credential.
 			folderBytes: (binding, identity) =>
 				new HttpCloudCompanyFolderBytes({
 					baseUrl: runtimeConfiguration.objectGatewayUrl,
@@ -614,18 +559,12 @@ export async function runNativeProviderHostServiceMain(environment: NodeJS.Proce
 				}),
 			...(secretBrokerOrigin && secretBrokerToken
 				? (() => {
-						// The company routes the request to this company's broker behind the
-						// shared origin. It is this host's compute identity's company, read from
-						// the recovery authority and matched against the identity volume above;
-						// the SQL placement only runs a company's work on its own identities.
 						const broker = new HttpCloudSecretBrokerClient({
 							origin: secretBrokerOrigin,
 							runtimeToken: secretBrokerToken,
 							companyId: state.companyId,
 							holder,
 						});
-						// The same broker serves the company's website accounts (A1-4), opens its signed hooks (E3b-2) and
-						// takes coding values off its machines (save_coding_value, 20260930705000).
 						return { secretBroker: broker, companyAccounts: broker, eventHooks: broker, codingValues: broker };
 					})()
 				: {}),
@@ -640,8 +579,6 @@ export async function runNativeProviderHostServiceMain(environment: NodeJS.Proce
 					}
 				: {}),
 		});
-		// A vault login comes from this company's broker, under the same runtime token. A host that
-		// still holds a key serves a run whose login has just moved to the vault the same way.
 		if (secretBrokerOrigin && secretBrokerToken) {
 			const client = {
 				origin: secretBrokerOrigin,
@@ -673,9 +610,6 @@ export async function runNativeProviderHostServiceMain(environment: NodeJS.Proce
 			? {}
 			: {
 					masterKey,
-					// The recovery state this host started with (a login guest's from its gateway). A recovery started
-					// since puts the identity in recovery, which refuses its identity calls, and a finished one moves its
-					// epoch, at which the sign-in's completion is refused (the login sessions' epoch trigger).
 					backupIdentityKey: async (request: NativeProviderLoginRequest) => {
 						if (!state.recoveryConfiguration)
 							throw new Error("Native login requires the current cloud recovery authority");
@@ -716,11 +650,12 @@ export async function runNativeProviderHostServiceMain(environment: NodeJS.Proce
 		}
 	} finally {
 		shutdown.abort();
-		await host.stopAccountMetadataRefresh();
-		await host.releaseWarm();
 		process.removeListener("SIGINT", stop);
 		process.removeListener("SIGTERM", stop);
+		await host.stopAccountMetadataRefresh();
 		await service.close();
+		await host.releaseWarm();
+		closeCompanyData?.();
 	}
 }
 

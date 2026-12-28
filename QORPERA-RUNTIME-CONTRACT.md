@@ -2399,7 +2399,9 @@ member who may run Claude Code, pins the pick on its run (`claude_model`,
 (`claude: {model, effort}`); the GPT front of that turn runs on its default
 path (the agent's model mapping, else the provider default) at the bundle's
 default effort, at the conversation's speed: the picked model and effort never
-reach Codex. The agent hands real work to a Claude Code worker; the pick counts
+reach Codex (while a release declares `claudeEngine`, Claude runs the turn
+instead: section 17, 2026-12-26 amendment). The agent hands real work to a
+Claude Code worker; the pick counts
 as the member asking for Claude Code. Work that carries on a chain whose first
 run was pinned (a worker's report, a machine event or check-in: a wake with an
 origin run, never a worker's own run) keeps that pick while its member may
@@ -2413,6 +2415,38 @@ the recorded pick otherwise. A worker with no pick runs on Claude Code's own
 default. Migration 20260930784000. Built, not live: Claude goes live with the
 release cut whose bundle declares `claudeChoice`; GPT-6.1 Sol with the
 migration.
+
+2026-12-27 amendment: Opus 5.6 replaces Opus 5.5 (founder: "we need to update
+qorperas claude models with opus 5.6 instead of 5.5"). Migration
+`20260930998000`. Wherever Claude is offered, picked or used by default, the
+models are `claude-opus-5-6` and `claude-fable-5-2`; stored choices of
+`claude-opus-5-5` move to 5.6 and 5.5 is not offered beside it. Waiting work and
+a coding session or worker that is followed up take 5.6 at their next start; a
+run always gets the name its own bundle knows, also after a rollback.
+The bundle's model policy declares it, `claudeOpus: "claude-opus-5-6"`; a bundle
+without it, v310 and fixes cut from it included, is given `claude-opus-5-5`, and
+any other value is refused. A
+finished run, its cost and its usage record keep the model that ran, and the app
+still names it "Opus 5.5". Opus 5.6 normally needs 30-day data retention, as Fable 5.2 does,
+and is off on an Enterprise plan until an admin turns it on. A refusal for either
+reason is neither a refused sign-in nor a refused key: it holds no login, moves
+no work to another model, and ends the run with `CLAUDE_MODEL_NOT_ALLOWED`
+(coding: `CODING_CLAUDE_MODEL_NOT_ALLOWED`), which tells the member to ask their
+Claude organisation's admin. A new key refused for it is not saved
+(`model_not_allowed`). On a login and on a key alike these answers of Anthropic
+count as such a refusal: a 400 that asks for data retention, a 403
+`permission_error` and a 404 `not_found_error` that speak of the model, and
+Claude Code starting on or going over to another model than the one chosen. On
+a login any other 403 is a refused sign-in and any other 404 an ordinary
+failure; on a key both are `CLAUDE_KEY_NO_ACCESS` (saving: `no_model`). A Claude
+worker stopped this way saves its blocked report, with what it changed, before
+its run ends.
+A routine whose runs keep being refused for it
+pauses as one ChatGPT refuses does (`provider_refused`), and its `refusal` says
+why.
+A coding turn that Claude's safety rules stop ends with `CODING_CLAUDE_DECLINED`:
+its files are kept, and the member is told to word the task differently or choose
+another model.
 
 2026-11-16 amendment: Extra high on GPT (founder, 16 November, asked "Extra
 high only for GPT, or Extra high and Max?": "Extra high only"). A conversation
@@ -2464,6 +2498,14 @@ since the provider refuses a model whose minimal Codex version is newer than
 the binary (as GPT-6 Astra was refused for 0.147.0 on 20 September), and the
 pinned 0.155.1 is not offered it.
 
+2026-12-12 amendment. GPT-6.3 Astra (`gpt-6.3-astra`) replaces GPT-6 Astra
+and becomes the GPT default for agents, conversations, coding sessions and
+ChatGPT plan image requests. GPT-6.2 Sol (`gpt-6.2-sol`) stays available.
+Migration 20260930970000 moves saved Astra selections and agents whose files
+omit a model. Explicit Sol choices, effort, speed and other providers keep
+their existing behavior. Deploy the Astra-capable native runner before the
+migration. Existing agent files naming `gpt-6-astra` resolve to GPT-6.3 Astra.
+
 2026-09-22 amendment: no turn caps. A turn is not capped by a number of tool
 calls, effectful operations, transcript events or wall-clock time. The agent
 works until the task is done or genuinely blocked. The remaining bounds are
@@ -2511,7 +2553,8 @@ carries that member as the run's requester; the payer for follow-up work is
 the requester's own login with room left (the parent run's first), else a
 company account whose kind can run, else the requester's own used-up login
 (whose run then stops at the limit, 2026-10-01 amendment), else nothing, and the work
-does not start. Claude logins never pay for agent work. An agent's standing
+does not start. A Claude login pays only as the 2026-12-26 amendment below
+says. An agent's standing
 execution authority names a company account only; it never pays with a
 member's login. A coding session runs for the member who asked, on their
 account; the model cannot name another member. A member cannot ask another
@@ -2527,7 +2570,304 @@ plane may move the bindings that pay with their old login to their new one,
 as a new version of each binding with the same owner and kind; routine wakes
 and coding turns then take the binding's newest same-owner version that can
 pay, so a routine or coding session keeps working after the member's old
-ChatGPT login is switched off. Claude logins are never moved.
+ChatGPT login is switched off. Claude logins are never moved, except to a new
+sign-in of the same account (26 December, what follows, item 8).
+
+2026-12-26 amendment: a Claude login pays for its owner's conversations
+(founder, 26 December: "Let a Claude login pay for agent work"). This replaces
+"Claude logins never pay for agent work". Migration `20260930988000`.
+
+1. **The conversation's model decides who pays.** In a conversation on a Claude
+   model, the Claude login its poster has In use pays, and Claude runs the
+   turn. The database chooses it; a payer the client names is ignored there. In
+   any other conversation a Claude login is refused.
+2. **It never falls back.** Without a Claude login that can pay, the message is
+   refused (`QRC04`) and nothing is queued. It never moves to a ChatGPT login
+   or a company account. A member posting in a conversation on Claude needs a
+   Claude login of their own.
+3. **What follows stays on it.** Coworker messages, workers and their reports,
+   machine events and check-ins stay on the login their parent run used, and on
+   its model. Work and waiting work never move on or off a Claude login. A
+   hand-off to an agent that works for another member stays the starter's.
+4. **What it does not pay for yet.** Light asks, proposal reviews, and work an
+   event, a file change, a code change, a data change or an unhealthy app starts.
+   Routines and company-wide automations follow the amendment on them below. A
+   human task such a run made stays unpaid until a member chooses to pay for it.
+5. **Whose it is.** Only the login's owner, in a company where they are an
+   owner, admin or contributor, on the Claude sign-in list, served by the vault
+   that keeps the login. This holds at the run's start and at every tool call.
+   Another member cannot retry a run it paid for.
+   Signing out ends the runs it pays for. Leaving the company does too.
+6. **Slots.** A run holds one of its owner's Claude slots from when it is made
+   until it ends, beside their workers and coding sessions. A quarter of the
+   slots, at most four, are kept for conversations. Work that waits for a new
+   sign-in holds none, and may go past the cap for a while when it comes back.
+7. **Off by default.** It is open only while the active release's model policy
+   declares `claudeEngine: "conversation"`. No release does. The engine is the
+   next amendment's. A conversation that ran on Claude stays refused
+   when a later release takes the declaration away, until its member picks
+   another model. Runs already at work finish.
+
+2026-12-26 amendment: Claude Code runs the turns a Claude login pays for.
+Migration `20260930989000`. Off until a release declares `claudeEngine`.
+
+1. **One closed box.** The turn runs on the pinned Claude Code on the native
+   host, in a sandbox with no agent machine, no shell, no file tool and no web
+   tool. It reaches Anthropic's API and the run's own tool socket, nothing
+   else. It holds a copy of the member's login without the account's email and
+   name. The copy and the box's folder go when the turn ends.
+2. **Only Qorpera's tools.** Claude Code must report exactly the run's tools,
+   the picked model, the one tool server and a plan sign-in. Anything else ends
+   the run before a tool runs, and so does another model later in the turn. It
+   may not read a file for a message, and a message is never run as one of its
+   commands. Instructions an organisation keeps for its Claude accounts do not
+   reach the agent.
+3. **The same boundary.** Every call goes through the run's tool boundary: its
+   arguments, authority, safety review, approval cards, receipts and work log.
+   No call runs before the model's whole message is in, so a message that was
+   cut off, or that the model refused partway, does nothing. Claude is told so.
+4. **A record per result.** Each tool result is fenced and its context view is
+   recorded before Claude Code gets it; without the record it never gets it.
+   Each message Qorpera sends is recorded so too. This stands in for the record
+   per model request, which Claude Code does not let the host hold (founder
+   decision, 26 December).
+5. **Qorpera owns the history.** Each turn is composed from Qorpera's records.
+   Nothing of Claude Code's own session is kept or resumed. Within one long turn
+   Claude Code may shorten its own earlier messages.
+6. **The end.** A turn ends as any other does. One that owes a final send,
+   report or routine decision gets one correction.
+7. **The safety review is Claude's too.** The same login pays for it. A busy
+   provider makes the review wait and ask again; it is not a refusal.
+8. **Limits.** A used-up plan is the login's usage limit, with the reset Claude
+   names, and the run pauses until then. A full plan that the account's
+   extra usage still answers for is not a limit. A refused sign-in, a rate limit and an
+   outage are recorded as on any login. The plan's meter follows the run.
+9. **What it does not run.** Light asks, an Interface turn outside the coding
+   path, and coding with a harness other than `claude-code` are refused
+   (`NATIVE_CLAUDE_ENGINE`). A
+   Claude turn has no pictures, voice, narration, web search or helper agents
+   yet.
+
+2026-12-26 amendment: what follows from a conversation on Claude. Migrations
+`20260930990000` and `20260930991000`. Off until a release declares
+`claudeEngine`.
+
+1. **Which conversations.** A conversation is on Claude for a member when its
+   model is a Claude model, or when it has no model and that member's default
+   for conversations is one. A card that a run on the member's own Claude login
+   raised is answered on Claude in any thread. A stored Claude default counts
+   while the switch is off too: the message is refused (`QRC04`).
+2. **Who may pick it.** A member whose Claude login In use can pay in this
+   company. No agent machine is needed. The In use login is the member's choice
+   for all their new Claude work, in every company.
+3. **Helpers run in the closed box.** A worker without a harness runs as the
+   conversation does, on the same login and model, and wakes no machine. A brief
+   that names `claude-code` still runs on the agent's machine.
+4. **An agent hired from a conversation on Claude** starts on that login and
+   model. So does one hired by a routine's run that the login pays for. A stored
+   Claude default starts one only when the member hired it in person. A hire by
+   any other run stays off Claude.
+5. **Coding.** A coding session asked for from a conversation on Claude runs on
+   Claude Code and is paid by the login that pays for the conversation, on the
+   member's coding default when that is a Claude model. Codex and Gemini are
+   refused there. A follow-up between a conversation on Claude and a session
+   ChatGPT pays for is refused both ways. Between two Claude logins of one
+   member the session goes on with the conversation's. The record per result of
+   the amendment before this one covers conversation turns, not coding turns. In
+   a coding turn an organisation's own Claude instructions still load, because
+   the repository's do so the same way.
+6. **Limits.** Work on a Claude login waits at a rate limit or a refused sign-in,
+   follow-up work included, before it has had any effect (an exception to the
+   2026-11-17 amendment). A newer usage reading with room ends a limit early. A
+   reading never makes one.
+7. **Trying again.** A failed run goes on with its own Claude login while that
+   can pay, otherwise with the one the member has In use, and is refused
+   (`QRC04`) without one.
+8. **Signing in again.** A login Claude refuses twice needs a new sign-in. It
+   keeps no secret, pays for nothing and passes no tool call. Its waiting work
+   stays for 7 days and then ends with that reason. A sign-in by the same member
+   to the same account (same email and vault) takes over its connections, its
+   waiting work and its limits. A run at work never gets the new sign-in's
+   files. A sign-in to another account becomes the one In use and moves no work.
+   Waiting work holds its conversation as a paused run does. It gives way only to
+   what a member does there in person on another login: then it ends, saying that
+   a newer message went on without it.
+   While no release declares the switch, the member's other login takes over In
+   use at once, as before.
+   The member's own sign-out ends the work at once.
+
+2026-12-26 amendment: Interface sessions on a Claude login (founder, 26
+December: "Let Claude pay for Interface sessions and the automatic work around
+them"). Migration `20260930992000`. Off until a release declares `claudeEngine`.
+
+1. **One stored payer.** A session that starts on Claude stores the binding of
+   the Claude login that pays. That login pays for every turn, check, fix,
+   review, report and repair the session causes, and its owner is their
+   requester. The payer never goes from ChatGPT to Claude or back. It changes
+   only to another Claude login of the same owner.
+2. **Which sessions.** One asked for by a run on the member's Claude login, by a
+   mission or an automation started that way, or one a member starts in person
+   while Claude Code is what does their coding. Every other session keeps the
+   rules above.
+3. **Only its owner goes on with it.** A reply, retry or steer by anyone else is
+   refused, a run that ChatGPT pays for included. This is an exception to the
+   2026-11-23 amendment. A teammate starts their own session. A note that starts
+   no turn stays open to everyone.
+4. **Repairs.** Changes that all come from one owner's Claude sessions are
+   repaired on that login, also when a teammate's preview sets it off. Only a
+   press counts as in person: a member who combines, approves or retries pays by
+   their own rule. An automatic repair never mixes payers: it does not start,
+   and the session says so. One that replaces another keeps its payer. A repair
+   that waits for a login that cannot pay gives way to the press of another
+   member who can pay.
+5. **Automations aimed at an Interface** store the payer too. Only the owner
+   changes them or switches them on. Anyone may pause them. A new owner's own
+   rule decides anew, and one without an owner does not run. One that is still
+   working or waiting starts no second run. When its login has ended it takes the
+   login its owner has In use.
+6. **When it cannot pay.** At a limit, without a free slot or without a sign-in
+   the work waits, also a turn that was already running, and spends no retry.
+   When Claude refuses a sign-in in the middle of a turn, the turn is tried again
+   five times within half an hour before that counts as a failure.
+   When the login has ended the work stops and says so, and the owner's reply
+   goes on with the login they have In use, or is refused (`QRC04`).
+
+2026-12-26 amendment: routines and company-wide automations on a Claude login
+(founder, 26 December: "Open routines and company-wide automations to Claude").
+Migrations `20260930993000` and `20260930995000`. Off until a release declares
+`claudeEngine`.
+
+1. **Who puts it there.** A Claude login pays for a routine only when its owner
+   saved it in person, or an agent saved it in a run that login paid for. A new
+   routine a member saves on a clock goes to their Claude login when they chose
+   that for it, when Claude is their model for conversations, or when no other
+   login of theirs can pay. Otherwise the rules above choose, and never Claude.
+   When Claude is meant but the member has no Claude login that is signed in and
+   usable here, the save is refused. At a usage limit it is accepted, and the
+   first run waits for the reset.
+2. **It never moves by itself.** An edit, a hand-over to another agent, a resume
+   or a teammate's act never moves it to ChatGPT or a company account. Only a
+   person's own pick of a login does. That pick is recorded, and the member who
+   paid before is told. When its login has ended, its owner's own resume or
+   change takes the Claude login they have In use.
+3. **Who changes it.** Its owner, in person or in a conversation on their Claude
+   login. Anyone else may pause, end or remove it, or pick their own login for
+   it. A routine someone else brings back stays paused. A run on Claude may only
+   pause, end or remove a routine that another login pays for. When a login is
+   picked while the routine's own run works, that run may still set the next time.
+   A file written on a machine where another member's agent has worked, or while
+   another run's work was going on, never makes or changes a routine on a Claude
+   login; it may still pause or end one.
+4. **What starts it.** The clock, or a time the agent chose, also with "after" a
+   todo or human task. Never a file, an event, code, an app or data. Only work
+   its owner or their agents did on a todo brings a chosen time forward.
+5. **Its runs** are the owner's. They use the owner's Claude model for
+   conversations, else Opus 5.6, at the routine's effort. An automation keeps the
+   model and effort of the run that made it. What the run starts follows the
+   rules for a conversation on Claude: helpers, coworkers, coding, Interface
+   sessions, hires and Claude Code workers.
+6. **When it cannot pay.** At a limit, without a free slot or without a sign-in
+   its run waits, and at most one new run is queued. A run that paused midway may
+   have that one behind it. When a check before the run changes, the run queued on
+   the old check gives way to one with the news and does not count as one of the
+   routine's runs. When another login is chosen to pay, or an automation is handed
+   over, a run that waits midway on the login it leaves ends and says so, and does
+   not count as one of the routine's runs. A run at work goes on, and ends the
+   same way if it then has to wait on that login; only the last run of a routine
+   that has ended waits it out. This holds when either login is a Claude login.
+   When the login has ended, or the switch goes off, the routine pauses and its
+   owner is told. Nobody else's login takes over.
+7. **Company-wide automations** store the payer as an automation aimed at an
+   Interface does, and its rules hold. Clearing or changing the target keeps it.
+   The Co-Founder Pulse stays where it is until its owner puts it on Claude. The
+   owner may move an automation without an Interface to their Claude login and
+   back to their ChatGPT login. Handed over, one on Claude without an Interface
+   goes to the new owner's Claude login when it can pay, else to the login that
+   pays for their other work. Taking over one that nobody owns is the new owner's
+   own first act: the login that pays for their other work pays, and they may then
+   put it on their Claude login. When its login has ended it goes on with the
+   Claude login its owner has In use; without one it stops and its owner is told.
+   No routine file may carry an automation's id.
+8. **What others see.** Whose Claude login pays and whether it can pay now, never
+   its email address.
+
+2026-12-26 amendment: a member's own Anthropic API key (founder, 26 December:
+"Let a member use their own Anthropic API key"). Migrations `20260930996000` and
+`20260930997000`. Off until a release declares `modelPolicy.claudeKeys` as
+`member` beside `claudeEngine`; without it no key is saved, chosen or opened, and
+work on a key stops as it does when Claude is switched off.
+
+1. **What it is.** A second kind of Claude login (`kind` is `plan` or
+   `api_key`). It pays only for its owner's own work, by the rules for their
+   Claude login above. A member has one key per vault. The plan sign-in list does
+   not apply to keys: owners, admins and contributors may use one, also when
+   another login pays for the run it helps. Who becomes a viewer or leaves can no
+   longer have it opened there, and a key ends with its owner's last company.
+2. **The key itself** goes once from the browser to the vault, which seals it.
+   It is never shown, logged or returned, and never passes the database in the
+   clear, an edge function, a chat, an agent or a company machine. The database
+   keeps the sealed key and its last four characters. Keys and Anthropic tokens
+   are cut out of what agents read.
+3. **No silent spending.** Only its owner's own act, with the cost said, puts work
+   on a key: saving it for use, "Use this", or signing out of a plan to it. A plan
+   that ends, a refusal or a sign-out never does; a member may have no login In
+   use. What exists keeps its own kind of login, whoever touches it: a change an
+   agent makes from the other kind is saved without moving an automation or
+   routine, and is refused for a mission, an Interface session, a coding session or
+   a helper. Trying a failed answer again stays on its kind too.
+   Work whose login has ended goes on only with a login of the same kind.
+   Otherwise it stops and its owner is told and chooses. An automation is on a key
+   only when its owner put it there: they made it themselves, switched it on, or
+   chose the login. Whatever else an automation or a routine starts on another
+   login never uses a key. One aimed at an Interface that a member accepts or
+   takes over, and any one an agent makes in a conversation on a key, arrives
+   switched off when a key would do its work. One for the whole company that an
+   agent makes there is on the key already and waits for its owner's switch. A colleague's switch or change puts
+   nothing on the owner's key.
+4. **What may pick a key.** A conversation on Claude. A new routine or automation
+   when Claude is the owner's model for conversations, never because nothing else
+   can pay. Helpers, coding and Interface work in a conversation another login
+   pays for only when the owner chose a Claude model for coding; an agent's own
+   wish for Claude Code is refused in words that name the setting. Interface work
+   uses a key only for a turn its owner asked for, in person, through their
+   automation on that key or in a conversation of theirs. It never uses the key of the member a
+   session or run merely falls to, nor does what that run starts. Overlapping
+   changes made on a key are combined only when someone presses; a look at them,
+   by anyone, starts nothing. Nothing that follows a file, an event, a human task,
+   code, an app or data uses a key, however many steps later.
+5. **It stays on Claude.** A helper on a key that has started never falls back to
+   ChatGPT; it waits.
+6. **Replacing** makes a new row. Work, In use, the monthly limit and the month's
+   spend move to it as they stand at that moment, whatever the page that asked
+   still shows; holds do not, and work that waited is released. A running box
+   keeps the old key: what it still spends counts on the new one, and a limit,
+   missing credit or refusal it meets never touches the new one. Work it did
+   inside another login's run then goes back to its queue and starts on the new
+   key. A key added after another was removed goes on with that one's month. A
+   removed key stops its boxes, and work that waited for it waits no longer: it
+   ends and says that the key is signed out.
+7. **Monthly limit.** The owner says an amount or "no limit" when saving and may
+   change it at any time. It is Qorpera's estimate and a soft stop; the firm limit
+   is the one they set at Anthropic. Every lane reports what each Claude Code
+   process has used so far. The database prices it, an unknown model at the
+   highest known price, and books the increase on the login the run opened, in
+   the month in UTC. Numbers never go down. At the limit the next report tells
+   every box to stop, until the 1st or until the owner raises the limit.
+8. **Three different stops.** A limit reached, missing credit and a dead key
+   are told apart. Anthropic's own limits, missing credit and a lasting refusal
+   for too many requests hold the key for a time. Work it pays for then waits
+   as for a used-up plan; work it does inside another login's run goes back to
+   its queue and never holds that login. A held key takes none of the member's
+   places for work at once. A run the key pays for waits as long as the key is
+   held when the run stops, never longer: a limit raised or a key replaced
+   while it still worked lets it go on after a minute. A stop nobody recorded
+   comes back at growing intervals. Its owner is told until Claude answers
+   again. A first refusal of the key makes new work wait for the vault's own
+   check. Only when the vault confirms it is the key erased, and after 7 days
+   the work waiting for it ends.
+9. **What others see.** Kind, last four characters and the reason for a hold go
+   to the owner only. Colleagues see what they see for a plan. Every answer about
+   a plan to the vault and to a run stays as it was.
 
 2026-10-01 amendment: a usage limit stops the run (founder decision, Sign in
 with ChatGPT choice 3). When the login paying for a run reaches its usage
@@ -2709,8 +3049,11 @@ failed. Now:
   `continueWith` names the login of theirs the payer rules would now pick for
   the turn (in a coding-backed session: the coding login for the session's
   harness, or the first harness with a login), when that login has room;
-  `qorpera_surface_session_continue` then lets the turn try again at once on it. It refuses anyone else (42501) and a member with
-  no login with room (55000). Nothing moves to another member's login.
+  `qorpera_surface_session_continue` then lets the turn try again at once on it.
+  It refuses anyone else (42501) and a member with no login with room (55000).
+  Nothing moves to another member's login.
+- A turn on a Claude login does not wait this way: since 20260930992000 it waits
+  as a coding turn, by the rules for Claude logins.
 
 2026-11-23 amendment: notes between members in a surface session (founder, 23
 November 2026: "yes to all five, build it"; migration 20260930866000). Members
@@ -2865,7 +3208,9 @@ Routines follow the same rule (migration 20260930095000):
   account), also when that payer cannot pay right now. One it may no longer use
   (revoked, or without consent) leaves the routine paused (needs a model
   account); one at its usage limit, or needing a new sign-in, stops its runs
-  until it can pay again. Either way the routine says why. It never moves to the
+  until it can pay again; one whose runs the model provider refuses three times in
+  a row over at least a day pauses too (`provider_refused`, 2026-12-26). Either way
+  the routine says why. It never moves to the
   member's other login or to a company account on its own.
 - The pick is explicit and outside the routine's file: a member picks one of
   their own logins for it (and becomes its saver), an owner or admin picks a
@@ -4343,8 +4688,9 @@ which makes nodes symmetric for every member. Design:
    "who pays" work has landed (follow-up work paid by the member who started
    it, a company API account for work no member started). Until then a vault
    login serves exactly the runs its node login served.
-7. **Claude logins stay out.** Anthropic subscription logins are not kept in
-   the vault until Anthropic confirms it in writing.
+7. **Claude logins.** The vault keeps them (2026-11-04, migration
+   `20260930564000`), and opens one for a Claude Code worker's run or for a run
+   that login pays for (2026-12-26 amendment, section 17), never for another.
 8. **Superseded, per login.** For a login kept in the vault: the 2026-09-16
    rule "Runs follow the member's identity home", the 2026-09-17 identity
    recovery inside a member login, the login custody paragraph of the
@@ -4983,7 +5329,13 @@ complete section 16.3's listener triggers and section 11.5's broker. Design:
    platform creates `hooks/` with the first saved event, as it creates `code/`
    when coding starts (5.6), and only the platform adds or changes files
    under it; agents and members read them, and owners and admins may delete
-   them. Otherwise they stay until the company is deleted.
+   them. Otherwise they stay until the company is deleted. Amended 17
+   November 2026 (founder: "we need to build support for users to bring in
+   their emails", "Yes, build it"; item 9's Google mailboxes): the deliveries
+   of a company's Google mailbox, with their body and headers, and its
+   threads are kept as long as the company keeps that mailbox's record, also
+   after Remove, until the company is deleted; they are the mail the member
+   brought in, which Gmail itself keeps.
 7. **Today's routines take the trigger too.** Event wakes are added to the
    routine rows of `snapshot-v1` companies before the clean reset, and hooks
    exist for those companies (item 2), although new company state otherwise
@@ -5046,6 +5398,43 @@ complete section 16.3's listener triggers and section 11.5's broker. Design:
    answers an email that was sent automatically, since a person replying
    starts no mail loop, and it never says it is an automatic response.
    Mail for one of the company's accounts on a site is not answered.
+
+   A member's Google mail is a company mailbox too (founder, 17 November
+   2026: "we need to build support for users to bring in their emails", and
+   to the drawn design, "Yes, build it"; migration `20260930927000`). It
+   amends this item where it says a mailbox is an address on the platform's
+   mail domain, that only the platform's mail door fills it, and that only
+   the platform's sender sends. An owner or admin connects the Google
+   account once (or links a company Gmail connection already stored in
+   Settings → Company connections); the mailbox's address is the one Google
+   names, one live Google mailbox per address across the platform. Who fills
+   it: the company's own vault (the secret broker), which alone holds the
+   Google sign-in, reads Gmail with it and hands each message to the same
+   mail door, keyed by the Gmail message so it is stored once; no one else
+   reaches that mailbox through the door, and outside mail to its inner
+   name on the platform's domain is unknown. Mail from before the
+   connection (the first import, at most 50,000 messages) is stored but
+   wakes no routine and is not counted against the company's hourly intake;
+   mail that arrives after it is a received email like any other, with two
+   quiet exceptions that are stored the same way as the first import and
+   wake nothing: mail recovered when Gmail no longer keeps the change list
+   since the vault's last mark (the newest messages, read again from the
+   top), and mail that arrived while the address was removed, brought in
+   when the same company connects it again (newest first, until mail that is
+   already here; an import that Remove interrupted then goes on where it
+   stopped, quietly too, under its own 50,000). After such a reconnect only
+   mail newer than the moment its gap walk began arrives as new mail. Who
+   sends: email from a Google address, an agent's or a member's, leaves
+   through Gmail from the vault, from that address, in the thread it
+   answers; nothing else sends it. Everything else of this item holds for a
+   Google address: the sending switch (switched off, nothing leaves through
+   Gmail either), never to the company's own mailboxes (its Google
+   addresses included), never as if from Qorpera, the AI line and the
+   automatic review for an agent's email, and the company's limits counted
+   together with all its other email. It carries no attached files. Remove
+   ends a mailbox-owned Google sign-in while leaving a linked Settings
+   company Gmail connection active; the mail brought in stays with the
+   company.
 
 Section 21, item 33, is the event-wake acceptance item.
 
@@ -5301,7 +5690,8 @@ Formats, limits and the build order: `deploy/first-node/RUNTIME-INTERFACES.md`.
       - a ChatGPT plan pays only for work its own member starts, and no other member's activity triggers calls on it
         (2026-10-01 amendment), so it never pays for work alone. On a plan login, supervision brings the cards and
         the personal rules; the payment follows today's rule;
-      - a Claude login never pays for agent work;
+      - a Claude login pays for work alone only for routines and automations its owner put on it, or an agent did in a
+        run that login paid for (2026-12-26 amendment on routines);
       - work stops at a usage limit.
 
       Where the supervisor's login may not pay, today's rule applies. A member's own messages still run on that
@@ -6363,7 +6753,9 @@ the proofs and the list of documents, is
      they may already read. The first scope is exactly two pages:
      - **Mailbox:** the company's chosen mail source, its threads and messages, and the mail actions and protections
        that already exist. In this rebuild the source is the company's own mail addresses; a connected outside
-       mailbox as a source is deferred;
+       mailbox as a source is deferred. Amended 17 November 2026 (founder: "we need to build support for users to
+       bring in their emails", "Yes, build it"): a member's Google mail is such a source, as a company mailbox the
+       vault fills and sends from (section 17, item 9);
      - **Member-to-agent ownership:** who owns or supervises which agent, with the consent, transfer and departure
        handling that keep it right.
    - The member sets only the page's allowed activation and source fields. It is not a general data binding editor.

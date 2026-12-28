@@ -3,6 +3,7 @@ import type { SurfaceSession } from "@qorpera/contracts";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { clearLocalSandboxCache } from "../src/app/surfaces-store.ts";
 import { SurfaceRail } from "../src/app/views/surface-rail.ts";
+import { sessionMark } from "../src/app/views/surface-session-drawer.ts";
 import { SurfaceView } from "../src/app/views/surface-view.ts";
 import {
 	COMPANY,
@@ -52,16 +53,17 @@ async function opened(
 }
 
 describe("two people in one interface session", () => {
-	it("puts the face of the member whose turn runs on the session's figure, only while it works or asks", async () => {
+	it("puts the face of the member whose turn runs on the session's small figure in the rail, only while it works or asks, and never in the panel", async () => {
 		const running = session([], { state: "running", createdByUserId: JONAS, turnRequestedByUserId: SOFIE });
 		const { store, view, drawer } = await opened(running);
-		const face = drawer.querySelector<HTMLElement>(".surface-drawer-head .surface-crew > .surface-crew-turn")!;
-		expect(face.textContent).toBe("SL");
-		expect(face.title).toBe("Sofie's turn");
+		expect(drawer.querySelector(".surface-drawer-head .surface-crew")).toBeNull();
+		expect(drawer.querySelector(".surface-crew-turn")).toBeNull();
 		expect(view.el.querySelector(".surface-bar .surface-crew")).toBeNull();
 		const rail = new SurfaceRail(store, COMPANY, new AbortController().signal);
 		rail.update("website");
-		expect(rail.el.querySelector(".rail-surface-crew .surface-crew-turn")?.textContent).toBe("SL");
+		const face = rail.el.querySelector<HTMLElement>(".rail-surface-crew .surface-crew > .surface-crew-turn")!;
+		expect(face.textContent).toBe("SL");
+		expect(face.title).toBe("Sofie's turn");
 
 		expect(store.turnHolder({ ...running, state: "needs_input" })?.userId).toBe(SOFIE);
 		expect(store.turnHolder({ ...running, state: "ready" })).toBeUndefined();
@@ -70,7 +72,10 @@ describe("two people in one interface session", () => {
 		store.dispose();
 
 		const alone = await opened(running, {}, true);
-		expect(alone.drawer.querySelector(".surface-crew-turn")).toBeNull();
+		const aloneRail = new SurfaceRail(alone.store, COMPANY, new AbortController().signal);
+		aloneRail.update("website");
+		expect(aloneRail.el.querySelector(".rail-surface-crew .surface-crew")).not.toBeNull();
+		expect(aloneRail.el.querySelector(".surface-crew-turn")).toBeNull();
 		alone.view.dispose();
 		alone.store.dispose();
 	});
@@ -205,28 +210,30 @@ describe("two people in one interface session", () => {
 			],
 			waitingOnUsage: { userId: SOFIE, until, continueWith: null },
 		});
-		const jonas = await opened(waiting, {}, false, { selfUserId: JONAS });
-		const face = jonas.drawer.querySelector<HTMLElement>(".surface-drawer-head .surface-crew > .surface-crew-turn")!;
+		const jonas = await opened(waiting, {}, false, { userId: JONAS });
+		const rail = new SurfaceRail(jonas.store, COMPANY, new AbortController().signal);
+		rail.update("website");
+		const face = rail.el.querySelector<HTMLElement>(".rail-surface-crew .surface-crew > .surface-crew-turn")!;
 		expect(face.textContent).toBe("SL");
 		expect(face.classList.contains("is-waiting")).toBe(true);
 		expect(face.title).toBe("Waiting for Sofie's usage to reset");
-		const rail = new SurfaceRail(jonas.store, COMPANY, new AbortController().signal);
-		rail.update("website");
-		expect(rail.el.querySelector(".rail-surface-crew .surface-crew-turn.is-waiting")?.textContent).toBe("SL");
 		expect(jonas.drawer.querySelector(".surface-message-group.is-waiting .surface-message-face")?.textContent).toBe(
 			"SL",
 		);
 		expect(jonas.drawer.querySelector<HTMLElement>(".surface-drawer-usage")!.hidden).toBe(true);
 		expect(jonas.drawer.querySelector(".usage-wall")).toBeNull();
-		expect(jonas.drawer.querySelector(".surface-drawer-working")).toBeNull();
+		expect(jonas.drawer.querySelector(".surface-drawer-working")?.textContent).toBe("Waiting for usage to reset");
+		expect(sessionMark(waiting)).toEqual({ mark: "", label: "Waiting" });
+		expect(sessionMark({ ...waiting, waitingOnUsage: null })).toEqual({ mark: "is-running", label: "" });
 		jonas.view.dispose();
 		jonas.store.dispose();
 
-		const sofie = await opened(waiting, {}, false, { selfUserId: SOFIE });
+		const sofie = await opened(waiting, {}, false, { userId: SOFIE });
 		const card = sofie.drawer.querySelector<HTMLElement>(".surface-drawer-usage .usage-wall")!;
 		expect(card.querySelector(".usage-wall-title")?.textContent).toMatch(/^Out of usage until /);
 		expect(card.querySelector(".usage-wall-sub")?.textContent).toBe("Your turn goes on by itself when it resets.");
 		expect(card.querySelector("button")).toBeNull();
+		expect(sofie.drawer.querySelector(".surface-drawer-working")).toBeNull();
 		sofie.view.dispose();
 		sofie.store.dispose();
 
@@ -236,17 +243,23 @@ describe("two people in one interface session", () => {
 			{ ...waiting, waitingOnUsage: { userId: SOFIE, until: null, continueWith: { account: "sofie@lund.dk" } } },
 			{ continueSurfaceSession },
 			false,
-			{ selfUserId: SOFIE },
+			{ userId: SOFIE },
 		);
 		const wall = other.drawer.querySelector<HTMLElement>(".surface-drawer-usage .usage-wall")!;
 		expect(wall.querySelector(".usage-wall-title")?.textContent).toBe("Out of usage");
 		expect(wall.querySelector(".usage-wall-sub")?.textContent).toBe("Keep going with sofie@lund.dk");
+		const otherRail = new SurfaceRail(other.store, COMPANY, new AbortController().signal);
+		otherRail.update("website");
+		expect(otherRail.el.querySelector(".surface-crew-turn.is-waiting")).not.toBeNull();
 		wall.querySelector<HTMLButtonElement>("button")!.click();
 		await flush();
 		other.view.update();
 		expect(continueSurfaceSession).toHaveBeenCalledWith(SESSION);
 		expect(other.drawer.querySelector<HTMLElement>(".surface-drawer-usage")!.hidden).toBe(true);
-		expect(other.drawer.querySelector(".surface-crew-turn.is-waiting")).toBeNull();
+		expect(other.drawer.querySelector(".surface-message-group.is-waiting")).toBeNull();
+		otherRail.update("website");
+		expect(otherRail.el.querySelector(".surface-crew-turn")).not.toBeNull();
+		expect(otherRail.el.querySelector(".surface-crew-turn.is-waiting")).toBeNull();
 		other.view.dispose();
 		other.store.dispose();
 	});

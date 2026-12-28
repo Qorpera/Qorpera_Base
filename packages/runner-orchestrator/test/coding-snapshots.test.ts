@@ -930,4 +930,361 @@ describe("coding snapshot records and builder (5h)", () => {
 		expect(prunedCallback).toEqual([[SNAP_FP, SNAP_FP_2]]);
 		await builder.close();
 	});
+
+	it("reports BUILD_TIMEOUT and calls fail RPC when buildTimeoutMs fires during an in-flight renewal", async () => {
+		vi.useFakeTimers();
+		try {
+			const failCalls: Record<string, unknown>[] = [];
+			let renewStarted = false;
+			const fakeLxd = makeFakeLxd({
+				execHandler: async (_p, _n, command, _env, _cwd, _stdin, signal) => {
+					if (command.includes("npm ci")) {
+						await new Promise<void>((_resolve, reject) => {
+							signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+						});
+					}
+					return { exitCode: 0, stdout: Buffer.alloc(0), stderrTail: Buffer.alloc(0) };
+				},
+			});
+			const parsed = await sampleSetup();
+			const control: CodingSnapshotRpcControl = {
+				async rpc(method, args, signal) {
+					if (method === "qorpera_claim_coding_snapshot_build") {
+						return {
+							schema: "qorpera.coding-snapshot-claim/v1",
+							state: "claimed",
+							baseImageFingerprint: BASE_FP,
+							snapshot: null,
+							build: {
+								buildId: BUILD_ID,
+								leaseToken: BUILD_LEASE,
+								leaseUntil: new Date(Date.now() + 60_000).toISOString(),
+								profileId: PROFILE_ID,
+								memberUserId: MEMBER_ID,
+								baseImageFingerprint: BASE_FP,
+								repository: "acme/app",
+								setupDigest: parsed.setupDigest,
+								commitSha: COMMIT_SHA,
+								ttlSeconds: 3600,
+							},
+						};
+					}
+					if (method === "qorpera_renew_coding_snapshot_build") {
+						renewStarted = true;
+						await new Promise<void>((_resolve, reject) => {
+							signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+						});
+					}
+					if (method === "qorpera_fail_coding_snapshot_build") {
+						failCalls.push(args);
+						return { schema: "qorpera.coding-snapshot-build/v1", buildId: BUILD_ID, state: "failed" };
+					}
+					return {};
+				},
+			};
+			const builder = new CodingSnapshotBuilder({
+				control,
+				lxd: fakeLxd.client,
+				owner: "node-1",
+				machineIdSha256: MACHINE_SHA,
+				vmPolicy: baseVmPolicy(),
+				agentPlug: async () => PLUG_MAC,
+				leaseSeconds: 10,
+				buildTimeoutMs: 7_000,
+				readyPollMs: 5,
+			});
+
+			const promise = builder.buildNow({
+				workerId: WORKER_ID,
+				leaseToken: LEASE_TOKEN,
+				profileId: PROFILE_ID,
+				environmentId: ENV_ID,
+				memberUserId: MEMBER_ID,
+				repository: "acme/app",
+				setupDigest: parsed.setupDigest,
+				commitSha: COMMIT_SHA,
+				setupSpec: parsed.setupSpec,
+			});
+
+			await vi.advanceTimersByTimeAsync(5_500);
+			expect(renewStarted).toBe(true);
+			await vi.advanceTimersByTimeAsync(2_000);
+			const outcome = await promise;
+			expect(outcome).toMatchObject({ state: "failed", code: "BUILD_TIMEOUT", buildId: BUILD_ID });
+			expect(failCalls).toHaveLength(1);
+			expect(failCalls[0]).toMatchObject({ p_failure: "BUILD_TIMEOUT", p_abandoned: false });
+			await builder.close();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("retries transient renewal 5xx errors with backoff without aborting the build, and aborts on explicit lease loss", async () => {
+		vi.useFakeTimers();
+		try {
+			let renewAttempts = 0;
+			let finishStep!: () => void;
+			const stepGate = new Promise<void>((resolve) => {
+				finishStep = resolve;
+			});
+			const fakeLxd = makeFakeLxd({
+				execHandler: async (_p, _n, command) => {
+					if (command.includes("npm ci")) {
+						await stepGate;
+					}
+					return { exitCode: 0, stdout: Buffer.alloc(0), stderrTail: Buffer.alloc(0) };
+				},
+			});
+			const parsed = await sampleSetup();
+			const control: CodingSnapshotRpcControl = {
+				async rpc(method, args) {
+					if (method === "qorpera_claim_coding_snapshot_build") {
+						return {
+							schema: "qorpera.coding-snapshot-claim/v1",
+							state: "claimed",
+							baseImageFingerprint: BASE_FP,
+							snapshot: null,
+							build: {
+								buildId: BUILD_ID,
+								leaseToken: BUILD_LEASE,
+								leaseUntil: new Date(Date.now() + 60_000).toISOString(),
+								profileId: PROFILE_ID,
+								memberUserId: MEMBER_ID,
+								baseImageFingerprint: BASE_FP,
+								repository: "acme/app",
+								setupDigest: parsed.setupDigest,
+								commitSha: COMMIT_SHA,
+								ttlSeconds: 3600,
+							},
+						};
+					}
+					if (method === "qorpera_renew_coding_snapshot_build") {
+						renewAttempts += 1;
+						if (renewAttempts <= 2) {
+							throw new Error("HTTP 503 Service Unavailable");
+						}
+						return new Date(Date.now() + 60_000).toISOString();
+					}
+					if (method === "qorpera_complete_coding_snapshot_build") {
+						return {
+							schema: "qorpera.coding-snapshot-build/v1",
+							buildId: BUILD_ID,
+							state: "ready",
+							imageFingerprint: args.p_image_fingerprint,
+							imageBytes: args.p_image_bytes,
+							expiresAt: null,
+						};
+					}
+					return {};
+				},
+			};
+			const builder = new CodingSnapshotBuilder({
+				control,
+				lxd: fakeLxd.client,
+				owner: "node-1",
+				machineIdSha256: MACHINE_SHA,
+				vmPolicy: baseVmPolicy(),
+				agentPlug: async () => PLUG_MAC,
+				leaseSeconds: 10,
+				readyPollMs: 5,
+			});
+
+			const promise = builder.buildNow({
+				workerId: WORKER_ID,
+				leaseToken: LEASE_TOKEN,
+				profileId: PROFILE_ID,
+				environmentId: ENV_ID,
+				memberUserId: MEMBER_ID,
+				repository: "acme/app",
+				setupDigest: parsed.setupDigest,
+				commitSha: COMMIT_SHA,
+				setupSpec: parsed.setupSpec,
+			});
+
+			await vi.advanceTimersByTimeAsync(5_000);
+			expect(renewAttempts).toBe(1);
+			await vi.advanceTimersByTimeAsync(1_000);
+			expect(renewAttempts).toBe(2);
+			await vi.advanceTimersByTimeAsync(2_000);
+			expect(renewAttempts).toBe(3);
+
+			finishStep();
+			const outcome = await promise;
+			expect(outcome.state).toBe("ready");
+			await builder.close();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("aborts immediately as LEASE_EXPIRED without fail RPC on explicit kernel lease-lost refusal", async () => {
+		vi.useFakeTimers();
+		try {
+			const failCalls: Record<string, unknown>[] = [];
+			const fakeLxd = makeFakeLxd({
+				execHandler: async (_p, _n, command, _env, _cwd, _stdin, signal) => {
+					if (command.includes("npm ci")) {
+						await new Promise<void>((_resolve, reject) => {
+							signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+						});
+					}
+					return { exitCode: 0, stdout: Buffer.alloc(0), stderrTail: Buffer.alloc(0) };
+				},
+			});
+			const parsed = await sampleSetup();
+			const control: CodingSnapshotRpcControl = {
+				async rpc(method, args) {
+					if (method === "qorpera_claim_coding_snapshot_build") {
+						return {
+							schema: "qorpera.coding-snapshot-claim/v1",
+							state: "claimed",
+							baseImageFingerprint: BASE_FP,
+							snapshot: null,
+							build: {
+								buildId: BUILD_ID,
+								leaseToken: BUILD_LEASE,
+								leaseUntil: new Date(Date.now() + 60_000).toISOString(),
+								profileId: PROFILE_ID,
+								memberUserId: MEMBER_ID,
+								baseImageFingerprint: BASE_FP,
+								repository: "acme/app",
+								setupDigest: parsed.setupDigest,
+								commitSha: COMMIT_SHA,
+								ttlSeconds: 3600,
+							},
+						};
+					}
+					if (method === "qorpera_renew_coding_snapshot_build") {
+						throw new CodingControlRefused("42501", "Coding snapshot build lease unavailable");
+					}
+					if (method === "qorpera_fail_coding_snapshot_build") {
+						failCalls.push(args);
+					}
+					return {};
+				},
+			};
+			const builder = new CodingSnapshotBuilder({
+				control,
+				lxd: fakeLxd.client,
+				owner: "node-1",
+				machineIdSha256: MACHINE_SHA,
+				vmPolicy: baseVmPolicy(),
+				agentPlug: async () => PLUG_MAC,
+				leaseSeconds: 10,
+				readyPollMs: 5,
+			});
+			const promise = builder.buildNow({
+				workerId: WORKER_ID,
+				leaseToken: LEASE_TOKEN,
+				profileId: PROFILE_ID,
+				environmentId: ENV_ID,
+				memberUserId: MEMBER_ID,
+				repository: "acme/app",
+				setupDigest: parsed.setupDigest,
+				commitSha: COMMIT_SHA,
+				setupSpec: parsed.setupSpec,
+			});
+			await vi.advanceTimersByTimeAsync(5_500);
+			const outcome = await promise;
+			expect(outcome).toEqual({ state: "abandoned", code: "LEASE_EXPIRED", buildId: BUILD_ID });
+			expect(failCalls).toHaveLength(0);
+			await builder.close();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("rejects buildNow immediately when caller signal aborts while queued behind an active build", async () => {
+		let releaseFirst!: () => void;
+		const firstGate = new Promise<void>((resolve) => {
+			releaseFirst = resolve;
+		});
+		let firstEntered!: () => void;
+		const firstEnteredPromise = new Promise<void>((resolve) => {
+			firstEntered = resolve;
+		});
+		const fakeLxd = makeFakeLxd({
+			execHandler: async (_p, _n, command) => {
+				if (command.includes("echo slow")) {
+					firstEntered();
+					await firstGate;
+				}
+				return { exitCode: 0, stdout: Buffer.alloc(0), stderrTail: Buffer.alloc(0) };
+			},
+		});
+		const control: CodingSnapshotRpcControl = {
+			async rpc(method, args) {
+				if (method === "qorpera_claim_coding_snapshot_build") {
+					return {
+						schema: "qorpera.coding-snapshot-claim/v1",
+						state: "claimed",
+						baseImageFingerprint: BASE_FP,
+						snapshot: null,
+						build: {
+							buildId: BUILD_ID,
+							leaseToken: BUILD_LEASE,
+							leaseUntil: new Date(Date.now() + 120_000).toISOString(),
+							profileId: PROFILE_ID,
+							memberUserId: MEMBER_ID,
+							baseImageFingerprint: BASE_FP,
+							repository: "acme/app",
+							setupDigest: "1".repeat(64),
+							commitSha: COMMIT_SHA,
+							ttlSeconds: 3600,
+						},
+					};
+				}
+				if (method === "qorpera_complete_coding_snapshot_build") {
+					return {
+						schema: "qorpera.coding-snapshot-build/v1",
+						buildId: BUILD_ID,
+						state: "ready",
+						imageFingerprint: args.p_image_fingerprint,
+						imageBytes: args.p_image_bytes,
+						expiresAt: null,
+					};
+				}
+				return {};
+			},
+		};
+		const builder = new CodingSnapshotBuilder({
+			control,
+			lxd: fakeLxd.client,
+			owner: "node-1",
+			machineIdSha256: MACHINE_SHA,
+			vmPolicy: baseVmPolicy(),
+			agentPlug: async () => PLUG_MAC,
+			readyPollMs: 5,
+		});
+		const req: CodingSnapshotBuildRequest = {
+			workerId: WORKER_ID,
+			leaseToken: LEASE_TOKEN,
+			profileId: PROFILE_ID,
+			environmentId: ENV_ID,
+			memberUserId: MEMBER_ID,
+			repository: "acme/app",
+			setupDigest: "1".repeat(64),
+			commitSha: COMMIT_SHA,
+			setupSpec: {
+				...EMPTY_CODING_SETUP,
+				install: [{ from: "install", commands: [{ name: null, run: { shell: "echo slow" } }] }],
+			},
+		};
+
+		const firstPromise = builder.buildNow(req);
+		await firstEnteredPromise;
+
+		const queuedAbort = new AbortController();
+		const queuedPromise = builder.buildNow(req, queuedAbort.signal);
+		expect(builder.queueLength).toBe(1);
+
+		queuedAbort.abort(new Error("CALLER_CANCELLED_IN_QUEUE"));
+		await expect(queuedPromise).rejects.toThrow("CALLER_CANCELLED_IN_QUEUE");
+		expect(builder.queueLength).toBe(0);
+
+		releaseFirst();
+		const firstOutcome = await firstPromise;
+		expect(firstOutcome.state).toBe("ready");
+		await builder.close();
+	});
 });

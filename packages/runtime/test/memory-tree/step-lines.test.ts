@@ -599,11 +599,11 @@ it("keeps a fake instruction a tool result carried into the run's lines as data 
 		turnId: "turn_1",
 		purpose: "turn",
 		model: "gpt-6",
-		// A raw tail of 41,000 bytes: the fold ends at step 2's call, the first cut that leaves less than RUN_VIEW / 4.
+		// WHY: A raw tail over RUN_VIEW / 2 (96 KB) folds steps 0 and 1, leaving step 2 raw under RUN_VIEW / 4.
 		items: [
 			{ kind: "message", role: "user", callId: null, id: null, bytes: 2_000, media: 0 },
-			...call(0, 10_000),
-			...call(1, 10_000),
+			...call(0, 25_000),
+			...call(1, 25_000),
 			...call(2, 500),
 		],
 	};
@@ -712,4 +712,27 @@ it("keeps unstored lines and never overwrites with version null or latches stale
 
 	await staleLines.finish(open());
 	expect(staleLog.lines().map((line) => `${line.l}.${line.k}`)).toEqual(["0.0", "0.1", "1.0"]);
+});
+
+it("propagates failed leaves upward so blocked ancestors do not trigger empty compaction passes", async () => {
+	const log = new FakeLog();
+	let calls = 0;
+	const compactor = fake((prompt) => {
+		calls += 1;
+		if (prompt.includes("fail-leaf-0")) throw new Error("compactor failed");
+		return named(prompt);
+	});
+	const lines = writer(log, compactor.call);
+	log.commit(step(0, long("fail-leaf-0")), step(1, "short 1"));
+	await lines.lines(2, BUDGET, open());
+	const afterFirstPass = calls;
+	expect(afterFirstPass).toBe(1);
+	await lines.lines(2, BUDGET, open());
+	expect(calls).toBe(afterFirstPass);
+	log.commit(step(2, "short 2"), step(3, "short 3"));
+	await lines.lines(4, BUDGET, open());
+	expect(lines.built(1, 1)).toBeDefined();
+	expect(lines.built(1, 0)).toBeUndefined();
+	expect(lines.built(2, 0)).toBeUndefined();
+	expect(calls).toBe(afterFirstPass);
 });

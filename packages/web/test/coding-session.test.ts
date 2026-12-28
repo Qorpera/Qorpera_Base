@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 
+import { UUID_PATTERN } from "@qorpera/contracts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
 	type CodingSession,
@@ -123,6 +124,8 @@ describe("the captions the kernel state produces", () => {
 		expect(claude.getAttribute("viewBox")).toBe("0 0 24 24");
 		expect(claude.querySelector("path")?.getAttribute("d")).toMatch(/^m4\.7144 15\.9555/);
 		expect(claude.classList.contains("coding-mark-claude-code")).toBe(true);
+		expect(harnessBadge("gemini").title).toBe("Gemini");
+		expect(harnessMark("gemini", 14).querySelector("path")).toBeTruthy();
 		const badge = harnessBadge("claude-code");
 		expect(badge.className).toBe("coding-badge coding-badge-claude-code");
 		expect(badge.querySelector(".coding-mark-claude-code")).not.toBeNull();
@@ -380,7 +383,20 @@ describe("the kernel's shapes", () => {
 		expect(read.isOwner).toBe(false);
 		expect(read.events[0]).toMatchObject({ id: 3, kind: "needs_input", body: { needs: "Keep?" } });
 		expect(() => parseCodingSession({ ...wire, phase: "sleeping" })).toThrow();
+		expect(parseCodingSession({ ...wire, harness: "gemini", model: "gemini-4-neon" })).toMatchObject({
+			harness: "gemini",
+			model: "gemini-4-neon",
+		});
 		expect(() => parseCodingSession({ ...wire, harness: "cursor" })).toThrow();
+		const withoutRepo = parseCodingSession({
+			...wire,
+			harness: "claude-code",
+			model: "claude-opus-5-6",
+			repository: null,
+		});
+		expect(withoutRepo.harness).toBe("claude-code");
+		expect(withoutRepo.model).toBe("claude-opus-5-6");
+		expect(withoutRepo.repository).toBeUndefined();
 	});
 
 	it("reads whether the session's login can pay, the last turn's reason and the owner's logins", () => {
@@ -526,6 +542,28 @@ describe("the element in the thread", () => {
 		return found;
 	};
 
+	it("tells the owner why a session on their API key waits, tells no one else, and takes no key as a message", async () => {
+		const claudeKey = { kind: "api_key", holdReason: "own_limit" } as const;
+		const queued = codingSession({ phase: "queued", harness: "claude-code", claudeKey });
+		const mine = mount(queued);
+		await settle();
+		expect(mine.element.el.querySelector(".coding-key-hold")?.textContent).toBe(
+			"You reached the limit you set at Anthropic. Work tries again by itself.",
+		);
+		const theirs = mount(queued, { viewer: "other" });
+		await settle();
+		expect(theirs.element.el.querySelector(".coding-key-hold")).toBeNull();
+		const asking = mount(codingSession({ phase: "awaiting_input" }));
+		await settle();
+		const input = asking.element.el.querySelector("textarea")!;
+		input.value = "sk-ant-api03-FixtureKeyNotReal0123456789";
+		input.dispatchEvent(new Event("input"));
+		input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+		await settle();
+		expect(asking.answer).not.toHaveBeenCalled();
+		expect(asking.element.el.textContent).toContain("so it was not sent");
+	});
+
 	it("shows the session's own steps and voice, the input and the status", async () => {
 		const events = [
 			event(1, "phase", { phase: "queued" }, "kernel"),
@@ -549,6 +587,34 @@ describe("the element in the thread", () => {
 		await settle();
 		expect(kept.element.el.querySelector(".coding-meta")?.textContent).toBe("shop·claude-sonnet-5");
 		expect(kept.element.el.querySelector(".coding-meta .coding-mono")).toBeNull();
+		const opus = mount(
+			codingSession({
+				harness: "claude-code",
+				model: "claude-opus-5-6",
+				repository: undefined,
+			}),
+			{ events },
+		);
+		await settle();
+		expect(opus.element.el.querySelector(".coding-meta")?.textContent).toBe("Opus 5.6");
+		expect(opus.element.el.querySelector(".coding-meta .coding-mono")).toBeNull();
+		const earlier = mount(
+			codingSession({ harness: "claude-code", model: "claude-opus-5-5", repository: undefined }),
+			{ events },
+		);
+		await settle();
+		expect(earlier.element.el.querySelector(".coding-meta")?.textContent).toBe("Opus 5.5");
+		const fable = mount(
+			codingSession({
+				harness: "claude-code",
+				model: "claude-fable-5-2",
+				repository: undefined,
+			}),
+			{ events },
+		);
+		await settle();
+		expect(fable.element.el.querySelector(".coding-meta")?.textContent).toBe("Fable 5.2");
+		expect(fable.element.el.querySelector(".coding-meta .coding-mono")).toBeNull();
 		// One turn for the harness, behind its mark: its steps, then what it said, a bubble a paragraph, then a step.
 		const turns = [...element.el.querySelectorAll<HTMLElement>(".coding-body .coding-turn")];
 		expect(turns.map((turn) => turn.className)).toEqual(["coding-turn coding-turn-harness"]);
@@ -611,7 +677,6 @@ describe("the element in the thread", () => {
 		expect(
 			[...element.el.querySelectorAll(".coding-footer .coding-options button")].map((item) => item.textContent),
 		).toEqual(["Keep 250 ms", "Raise to 500 ms", "Let Mark decide"]);
-		const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 		// A used choice goes with the redraw; the focus stays in the session's log, not on the page's body.
 		const keep = button(element.el, "Keep 250 ms");
 		keep.focus();
@@ -621,12 +686,14 @@ describe("the element in the thread", () => {
 		expect(answer).toHaveBeenCalledTimes(1);
 		expect(answer.mock.calls[0]?.[0]).toBe(WORKER);
 		expect(answer.mock.calls[0]?.[1]).toBe("Keep 250 ms");
-		expect(answer.mock.calls[0]?.[2]).toMatch(uuid);
+		expect(answer.mock.calls[0]?.[2]).toMatch(UUID_PATTERN);
+		expect(answer.mock.calls[0]?.[2]?.[14]).toBe("4");
 		// Answering re-reads the session at once.
 		expect(read.mock.calls.length).toBeGreaterThanOrEqual(2);
 		button(element.el, "Let Mark decide").click();
 		await settle();
-		expect(delegate).toHaveBeenCalledWith(WORKER, expect.stringMatching(uuid));
+		expect(delegate).toHaveBeenCalledWith(WORKER, expect.stringMatching(UUID_PATTERN));
+		expect(delegate.mock.calls[0]?.[1]?.[14]).toBe("4");
 		const field = element.el.querySelector<HTMLTextAreaElement>(".coding-field-input")!;
 		expect(field.getAttribute("aria-disabled")).toBe("false");
 		expect(field.readOnly).toBe(false);
@@ -635,7 +702,12 @@ describe("the element in the thread", () => {
 		field.dispatchEvent(new Event("input", { bubbles: true }));
 		field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
 		await settle();
-		expect(answer).toHaveBeenLastCalledWith(WORKER, "Keep it, and add a comment why.", expect.stringMatching(uuid));
+		expect(answer).toHaveBeenLastCalledWith(
+			WORKER,
+			"Keep it, and add a comment why.",
+			expect.stringMatching(UUID_PATTERN),
+		);
+		expect(answer.mock.calls.at(-1)?.[2]?.[14]).toBe("4");
 		// A typed answer empties the composer; the same field stays in place for the next.
 		expect(field.value).toBe("");
 		expect(element.el.querySelector(".coding-field-input")).toBe(field);
@@ -1359,6 +1431,24 @@ describe("the element in the thread", () => {
 			"The session's last turn ended without saving its work or asking a question. The workspace is kept; a follow-up continues it.",
 			"The session stopped because of an internal error. The workspace is kept; a follow-up continues it.",
 			"Qorpera lost contact with this session. The workspace is kept; a follow-up starts it again.",
+		]);
+
+		const claudeFailed = mount(
+			codingSession({ harness: "claude-code", model: "claude-opus-5-6", phase: "failed", workerState: "failed" }),
+			{
+				events: [
+					event(1, "failed", { code: "CODING_CLAUDE_SIGNED_OUT", summary: "Signed out" }, "executor"),
+					event(2, "failed", { code: "CODING_CLAUDE_RATE_LIMITED", summary: "Rate limited" }, "executor"),
+					event(3, "failed", { code: "CODING_CLAUDE_OUTPUT_LIMIT", summary: "Output limit" }, "executor"),
+				],
+			},
+		);
+		await settle();
+		const claudeNotes = [...claudeFailed.element.el.querySelectorAll(".coding-note")].map((note) => note.textContent);
+		expect(claudeNotes).toEqual([
+			"Claude no longer accepts the sign-in of the login that pays for this session. Sign in again in Settings → AI subscriptions. The workspace is kept; a follow-up continues it.",
+			"The Claude account paying for this session reached its usage limit. The workspace is kept; try a follow-up once the limit resets.",
+			"The session's output grew too large for one turn. The workspace is kept; a follow-up continues it.",
 		]);
 	});
 

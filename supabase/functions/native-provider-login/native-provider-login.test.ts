@@ -115,7 +115,7 @@ describe("native login bounded streaming", () => {
 					},
 				},
 			);
-			assert.equal(response.status, side === "request" ? 400 : 503);
+			assert.equal(response.status, side === "request" ? 408 : 503);
 			assert.equal(cancelled, true);
 			assert.equal(calls, side === "request" ? 0 : 1);
 			assert.doesNotMatch(await response.text(), /private diagnostic/);
@@ -166,7 +166,7 @@ describe("native login bounded streaming", () => {
 				return Response.json({ ok: true });
 			},
 		});
-		assert.equal(response.status, 400);
+		assert.equal(response.status, 408);
 		assert.equal(cancelled, true);
 		assert.equal(upstreamCalled, false);
 

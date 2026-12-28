@@ -139,24 +139,16 @@ class ReceiveQueue {
 }
 
 export interface NodeWebSocketHandlers {
-	/** One complete text message. */
 	message(text: string): void;
-	/** One complete binary message. Without this handler, binary messages are dropped. */
 	binary?(payload: Buffer): void;
-	/** Called once, when the connection ends for any reason. */
 	close(reason: string): void;
 }
 
 export interface NodeWebSocketOptions {
-	/** Connect over this Unix socket (a `ws:` URL; its host is then only the Host header). */
 	readonly socketPath?: string;
-	/** Stops a handshake still pending: its request is destroyed and the connect rejects at once. */
 	readonly signal?: AbortSignal;
 }
 
-/** A WebSocket client (RFC 6455) on node:http and node:https. It needs no WebAssembly, so it runs under
- * `--jitless`, where Node's own WebSocket (Undici) does not. It answers pings, reassembles fragments and refuses
- * masked, reserved-bit or oversized frames from the server by closing. */
 export class NodeWebSocket {
 	readonly #socket: Socket;
 	readonly #handlers: NodeWebSocketHandlers;
@@ -182,10 +174,10 @@ export class NodeWebSocket {
 			}
 			this.#end("WebSocket connection closed");
 		});
+		// WHY: Pause after attaching data listeners so resolve(connection) settles before piggybacked or early frames invoke caller handlers.
+		socket.pause();
 	}
 
-	/** Opens `ws:` or `wss:` `url`. Rejects when the handshake is refused, fails, takes longer than `timeoutMs` or is
-	 * stopped by `options.signal`. */
 	static connect(
 		url: URL,
 		handlers: NodeWebSocketHandlers,
@@ -217,7 +209,6 @@ export class NodeWebSocket {
 				},
 				timeout: timeoutMs,
 			});
-			// Destroying the request closes its connection; its error event then rejects.
 			const stopped = (): void => {
 				request.destroy(new Error("WebSocket handshake was stopped"));
 			};
@@ -236,8 +227,11 @@ export class NodeWebSocket {
 					return;
 				}
 				const connection = new NodeWebSocket(socket, handlers);
-				if (head.byteLength > 0) connection.#receive(head);
 				resolve(connection);
+				queueMicrotask(() => {
+					if (head.byteLength > 0 && !connection.#closed) connection.#receive(head);
+					if (!connection.#closed && !socket.destroyed) socket.resume();
+				});
 			});
 			request.once("response", (response) => {
 				settled();
@@ -267,8 +261,6 @@ export class NodeWebSocket {
 		this.#write(0x2, payload);
 	}
 
-	/** Sends one binary message and resolves once the socket has taken it (its write buffer drained), so a long input
-	 * goes no faster than the server reads it. Rejects when the connection ends first. */
 	async sendBinaryDrained(payload: Buffer): Promise<void> {
 		if (this.#closing || this.#closed || this.#socket.destroyed) throw new Error("WebSocket is closed");
 		if (this.#write(0x2, payload)) return;
@@ -286,14 +278,13 @@ export class NodeWebSocket {
 		});
 	}
 
-	/** Sends a normal close and lets the connection end; the close handler runs once it has. */
 	close(): void {
 		if (this.#closing || this.#closed) return;
 		this.#closing = true;
 		try {
 			this.#write(0x8, Buffer.from([0x03, 0xe8]));
 		} catch {
-			// The socket is already gone; ending it below is enough.
+			// WHY: Ignore close-frame write errors when the underlying socket has already failed; ending below finishes teardown.
 		}
 		this.#socket.end();
 		if (!this.#socket.destroyed && this.#closeTimer === undefined) {
@@ -305,7 +296,6 @@ export class NodeWebSocket {
 		}
 	}
 
-	/** Writes one masked frame; false when the socket's write buffer is past its high-water mark. */
 	#write(opcode: number, payload: Buffer): boolean {
 		const length = payload.byteLength;
 		randomFillSync(MASK_SCRATCH);
@@ -362,7 +352,6 @@ export class NodeWebSocket {
 			const second = this.#queue.peekByte(1);
 			const final = (first & 0x80) !== 0;
 			const opcode = first & 0x0f;
-			// Reserved bits (no extension is negotiated) and masked server frames are protocol errors.
 			if ((first & 0x70) !== 0 || (second & 0x80) !== 0) {
 				this.#fail("WebSocket frame is invalid");
 				return;
@@ -398,8 +387,16 @@ export class NodeWebSocket {
 					this.#end("WebSocket closed by the server");
 					return;
 				}
-				if (opcode === 0x9) this.#write(0xa, payload);
-				else if (opcode !== 0xa) {
+				if (opcode === 0x9) {
+					if (!this.#closing && !this.#closed) {
+						try {
+							this.#write(0xa, payload);
+						} catch (error) {
+							this.#fail(`WebSocket pong failed: ${error instanceof Error ? error.message : String(error)}`);
+							return;
+						}
+					}
+				} else if (opcode !== 0xa) {
 					this.#fail("WebSocket opcode is unknown");
 					return;
 				}

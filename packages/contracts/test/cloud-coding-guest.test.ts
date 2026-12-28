@@ -310,6 +310,7 @@ describe("coding guest answers", () => {
 			"bun",
 			"turbo",
 			"sccache",
+			"node-compile-cache",
 		]);
 		expect(CODING_PACKAGE_CACHE_ENVIRONMENT).toMatchObject({
 			CARGO_HOME: "/var/cache/qorpera-packages/cargo",
@@ -318,7 +319,9 @@ describe("coding guest answers", () => {
 			BUN_INSTALL_CACHE_DIR: "/var/cache/qorpera-packages/bun",
 			TURBO_CACHE_DIR: "/var/cache/qorpera-packages/turbo",
 			SCCACHE_DIR: "/var/cache/qorpera-packages/sccache",
+			NODE_COMPILE_CACHE: "/var/cache/qorpera-packages/node-compile-cache",
 		});
+		expect(CODING_GUEST.relayBinary).toBe("/opt/qorpera-guest/qorpera-coding-relay");
 		expect(CODING_CHECK_CACHES).toEqual({
 			root: "/var/cache/qorpera-check-caches",
 			owner: "root",
@@ -327,5 +330,21 @@ describe("coding guest answers", () => {
 			limitBytes: 8_589_934_592,
 			ageDays: 30,
 		});
+	});
+
+	it("rejects unknown verbs in parseCodingGuestAnswer instead of falling through to status", () => {
+		const call = parseCodingGuestAnswer as (verb: string, request: unknown, answer: unknown) => unknown;
+		expect(() =>
+			call(
+				"bogus",
+				{ schema: "qorpera.coding-guest-status/v1", workerId },
+				{
+					schema: "qorpera.coding-guest-status/v1",
+					workerId,
+					mount: "none",
+					command: null,
+				},
+			),
+		).toThrow("Invalid coding guest answer");
 	});
 });

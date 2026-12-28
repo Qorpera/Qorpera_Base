@@ -340,4 +340,25 @@ describe("a member's program file going up", () => {
 		expect(Date.now() - startedAt).toBeLessThan(1_000);
 		expect(g.put()).toHaveLength(1);
 	});
+
+	it("reuses the single Web Crypto digest without running CloudSha256 for uploads up to 4 MiB", async () => {
+		const { bytes, blob } = fileOf(2 * MiB);
+		const updateSpy = CloudSha256.prototype.update;
+		let jsHashCalls = 0;
+		CloudSha256.prototype.update = function (chunk: Uint8Array) {
+			jsHashCalls += 1;
+			return updateSpy.call(this, chunk);
+		};
+		try {
+			const prepared = await prepareCloudMemberFolderUpload(blob, new AbortController().signal);
+			expect(jsHashCalls).toBe(0);
+			expect(prepared).toEqual({
+				bytes: bytes.length,
+				fileSha256: sha(bytes),
+				pieces: [sha(bytes)],
+			});
+		} finally {
+			CloudSha256.prototype.update = updateSpy;
+		}
+	});
 });

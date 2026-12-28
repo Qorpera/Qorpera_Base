@@ -91,6 +91,35 @@ describe("the list of platform updates", () => {
 			).toBe(true);
 	});
 
+	it("tells the Co-Founder who answers a conversation on Claude", () => {
+		const said = (id: string) => PLATFORM_UPDATES.find((entry) => entry.id === id)?.text ?? "";
+		expect(said("claude-answers-conversations")).toContain("is answered by Claude");
+		expect(said("claude-answers-conversations")).toContain("Nothing moves to another login by itself");
+		expect(said("claude-answers-conversations")).toContain("Scheduled Agents and the routines you save there");
+		expect(said("claude-in-conversations")).toContain(
+			"Where their Claude login pays for conversations, Claude answers there itself",
+		);
+	});
+
+	it("tells the Co-Founder that a session is reviewed and approved as a whole", () => {
+		const update = PLATFORM_UPDATES.find((entry) => entry.id === "sessions-approved-whole");
+		expect(update?.kind).toBe("behaviour");
+		expect(update?.text).toContain("approve or discard the whole session with one button");
+		expect(update?.text).toContain(
+			"Another session's unapproved work is not on the page meanwhile, unless a member combines app tracks",
+		);
+		expect(update?.text).toContain("ask each session for one coherent piece");
+	});
+
+	it("tells the Co-Founder that a session's answers are button length", () => {
+		const update = PLATFORM_UPDATES.find((entry) => entry.id === "session-questions-button-answers");
+		expect(update?.kind).toBe("behaviour");
+		expect(update?.date).toBe("2026-12-02");
+		expect(update?.text).toContain("the question, with its answers under it as a few buttons side by side");
+		expect(update?.text).toContain("four words at most, at most four answers, the one it would pick first");
+		expect(update?.text).toContain("An answer over 40 characters is refused");
+	});
+
 	it("takes the decisions that fit each kind", () => {
 		expect(decisionsFor("capability")).toEqual(["use", "later", "not"]);
 		expect(decisionsFor("model")).toEqual(["reviewed"]);
@@ -172,6 +201,19 @@ Our own note: Strategy reads this on Mondays.
 describe("pending updates", () => {
 	const recorded = (lines: string[]) => newestReflections(parseReflections(lines.join("\n")));
 	const ids = (updates: readonly PlatformUpdate[]) => updates.map((update) => update.id);
+
+	it("keeps background coordination guidance pending after the original capability was recorded", () => {
+		const capability = "missions-dag-and-cross-surface-swarms";
+		const guidance = PLATFORM_UPDATES.find((entry) => entry.id === "background-agent-coordination")!;
+		const history = recorded([`- ${capability} | 2026-12-12 | use | Coordinate work across surfaces.`]);
+		const pending = pendingPlatformUpdates(PLATFORM_UPDATES, history, "2026-12-12", guidance.date);
+		expect(ids(pending)).toContain(guidance.id);
+		expect(ids(pending)).not.toContain(capability);
+		expect(guidance.kind).toBe("behaviour");
+		expect(guidance.text).toContain("Co-Founder chat asks for one approval");
+		expect(guidance.text).toContain("Never ask a member to supervise agents");
+		expect(PLATFORM_UPDATES.map((entry) => entry.text).join("\n")).not.toMatch(/Mission Control|\[mission:/i);
+	});
 
 	it("are every update since the company was made when nothing is recorded, oldest first", () => {
 		expect(ids(pendingPlatformUpdates(FIXTURE_UPDATES, new Map(), "2026-11-01", "2026-11-20"))).toEqual([

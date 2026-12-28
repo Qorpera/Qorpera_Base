@@ -1,4 +1,5 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { createGmailConnectorAdapters } from "@qorpera/runtime/cloud-connector-google";
 import {
 	CloudSecretBroker,
 	type CloudSecretBrokerAuthority,
@@ -7,6 +8,12 @@ import {
 	PostgresCloudSecretBrokerAuthority,
 } from "@qorpera/runtime/cloud-secret-broker";
 import { CloudSecretKeyring, sealCloudSecretFields, withCloudSecretFields } from "@qorpera/runtime/cloud-secret-crypto";
+import {
+	cloudVaultDatabaseBusy,
+	cloudVaultFailureClass,
+	markCloudVaultDatabaseFailure,
+} from "@qorpera/runtime/cloud-vault-database-failure";
+import { DatabaseError } from "pg";
 import { afterEach, expect, it, vi } from "vitest";
 import { nativeToolAuthorityFixture } from "./fixtures/native-tool-authority-fixture.ts";
 
@@ -493,5 +500,163 @@ it("reopens persisted ciphertext after a broker restart without a plaintext fall
 	const result = await recovered.execute(fixture.request, new AbortController().signal);
 	expect(result).toMatchObject({ kind: "json", value: { created: true } });
 	expect(createHash("sha256").update(fixture.envelope()).digest("hex")).toBe(fixture.envelopeSha256());
+	fixture.wrappingKey.fill(0);
+});
+
+it("allows Gmail search_messages and list_messages next_page_token through the broker while still withholding leaked credentials", async () => {
+	const fixture = nativeToolAuthorityFixture();
+	const wrappingKey = randomBytes(32);
+	const keyring = new CloudSecretKeyring({ "company-kek-1": wrappingKey });
+	keyrings.push(keyring);
+	const refreshToken = "1//0refresh-token-gmail-canary-987654321";
+	const secretId = randomUUID();
+	const grantId = randomUUID();
+	const envelope = sealCloudSecretFields({ refresh_token: refreshToken, region: "eu" }, wrappingKey, {
+		companyId: fixture.authority.identity.companyId,
+		environmentId: fixture.authority.identity.environmentId,
+		secretId,
+		version: 1,
+		keyId: "company-kek-1",
+	});
+	const envelopeBase64 = Buffer.from(envelope).toString("base64");
+	const envelopeSha256 = createHash("sha256").update(envelope).digest("hex");
+	let nextPageToken: string | null = "tok_page_2";
+	const fetchImpl = vi.fn<typeof fetch>(async (target) => {
+		const url = new URL(String(target));
+		if (url.origin === "https://oauth2.googleapis.com") {
+			return Response.json({ access_token: "ya29.ephemeral-access-token" });
+		}
+		if (url.pathname === "/gmail/v1/users/me/messages") {
+			return Response.json({
+				messages: [{ id: "m1" }],
+				...(nextPageToken ? { nextPageToken } : {}),
+				resultSizeEstimate: 1,
+			});
+		}
+		return Response.json({
+			id: "m1",
+			threadId: "t1",
+			snippet: "hello from eu",
+			payload: {
+				headers: [
+					{ name: "From", value: "alice@example.com" },
+					{ name: "To", value: "team@example.com" },
+					{ name: "Subject", value: "Quarterly update" },
+					{ name: "Date", value: "Mon, 1 Jan 2026 00:00:00 +0000" },
+				],
+			},
+		});
+	});
+	const adapters = createGmailConnectorAdapters({
+		fetch: fetchImpl,
+		client: { clientId: "google-client-id", clientSecret: "google-client-secret" },
+	});
+	const broker = new CloudSecretBroker({
+		authority: {
+			describeCapture: vi.fn(async () => ({})),
+			completeCapture: vi.fn(async () => ({})),
+			authorizeRepositoryCredential: vi.fn(async () => ({})),
+			authorizeOperation: vi.fn(async (request) => ({
+				schema: "qorpera.cloud-secret-operation-authorization/v1",
+				companyId: fixture.authority.identity.companyId,
+				environmentId: fixture.authority.identity.environmentId,
+				secretId,
+				secretVersion: 1,
+				keyId: "company-kek-1",
+				grantId,
+				connectorId: request.connectorId,
+				operationId: request.operationId,
+				operationVersion: request.operationVersion,
+				adapterSha256: request.adapterSha256,
+				destinationOrigin: request.destinationOrigin,
+				credentialName: "refresh_token",
+				encryptedEnvelopeBase64: envelopeBase64,
+				envelopeSha256,
+				receiptId: request.receiptId,
+				inputSha256: request.inputSha256,
+			})),
+		},
+		keyring,
+		adapters,
+	});
+	const runOp = (operationId: "search_messages" | "list_messages", args: Record<string, string>) => {
+		const adapter = adapters.find((entry) => entry.operationId === operationId)!;
+		return broker.execute(
+			{
+				binding: fixture.binding,
+				receiptId: randomUUID(),
+				inputSha256: "b".repeat(64),
+				grantId,
+				connectorId: "gmail",
+				operationId,
+				operationVersion: adapter.operationVersion,
+				adapterSha256: adapter.adapterSha256,
+				destinationOrigin: adapter.destinationOrigin,
+				idempotencyKey: `op-${operationId}-${randomUUID().slice(0, 8)}`,
+				arguments: args,
+			},
+			new AbortController().signal,
+		);
+	};
+	const searchWithToken = await runOp("search_messages", { query: "update" });
+	expect(searchWithToken).toMatchObject({
+		kind: "json",
+		value: {
+			status: "completed",
+			result: { next_page_token: "tok_page_2", more: true, messages: [{ message_id: "m1" }] },
+		},
+	});
+	nextPageToken = null;
+	const listWithoutToken = await runOp("list_messages", {});
+	expect(listWithoutToken).toMatchObject({
+		kind: "json",
+		value: {
+			status: "completed",
+			result: { next_page_token: null, more: false, messages: [{ message_id: "m1" }] },
+		},
+	});
+	nextPageToken = refreshToken;
+	const leaked = await runOp("list_messages", {});
+	expect(leaked).toMatchObject({
+		kind: "json",
+		value: { status: "completed", result: "withheld_sensitive_response" },
+	});
+	envelope.fill(0);
+	wrappingKey.fill(0);
+});
+
+it("preserves database outage causes through opaque broker wrappers and propagates callback errors from withCloudSecretFields", async () => {
+	const fixture = await brokerFixture();
+	await fixture.capture();
+	const lost = markCloudVaultDatabaseFailure(
+		Object.assign(new DatabaseError("terminating connection", 0, "error"), { code: "57P01", severity: "FATAL" }),
+	);
+	fixture.authorizeOperation.mockRejectedValueOnce(lost);
+	const caught = await fixture.broker.execute(fixture.request, new AbortController().signal).catch((error) => error);
+	expect(caught).toBeInstanceOf(Error);
+	expect(caught.message).toBe("Cloud secret operation outcome unconfirmed");
+	expect(cloudVaultDatabaseBusy(caught)).toBe(true);
+	expect(cloudVaultFailureClass(caught)).toBe("57P01");
+
+	const callbackError = new Error("downstream provider failed");
+	let capturedFields: Record<string, string> | undefined;
+	await expect(
+		withCloudSecretFields(
+			fixture.envelope(),
+			fixture.wrappingKey,
+			{
+				companyId: fixture.authority.identity.companyId,
+				environmentId: fixture.authority.identity.environmentId,
+				secretId: fixture.secretId,
+				version: 1,
+				keyId: "company-kek-1",
+			},
+			async (fields) => {
+				capturedFields = fields as Record<string, string>;
+				throw callbackError;
+			},
+		),
+	).rejects.toBe(callbackError);
+	expect(capturedFields?.token).toBe("");
 	fixture.wrappingKey.fill(0);
 });

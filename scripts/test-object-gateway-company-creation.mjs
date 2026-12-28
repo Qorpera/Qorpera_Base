@@ -29,15 +29,23 @@ async function main() {
 	let scratch;
 	try {
 		scratch = await mkdtemp(join(tmpdir(), "qorpera-company-creation-"));
-		const query = (sql) => database.cluster.psql(databaseName, sql, ["-qAt"]).trim();
-		const rpc = (method, args) => {
+		const storeWrites = { underWay: 0, heldUp: 0 };
+		const query = (sql) => {
+			if (storeWrites.underWay > 0) storeWrites.heldUp++;
+			return database.cluster.psql(databaseName, sql, ["-qAt"]).trim();
+		};
+		const rpc = async (method, args) => {
 			const parameters = Object.entries(args).map(([name, value]) => {
 				assert(/^p_[a-z][a-z0-9_]*$/.test(name));
 				return `${name}=>${literal(value)}`;
 			});
-			const out = query(`set request.jwt.claims = '{"role":"service_role"}';
-				select to_jsonb(public.${method}(${parameters.join(",")}));`);
-			return out ? JSON.parse(out) : null;
+			const out = await database.cluster.psqlInBackground(
+				databaseName,
+				`set request.jwt.claims = '{"role":"service_role"}';
+				select to_jsonb(public.${method}(${parameters.join(",")}));\n`,
+				["-qAt"],
+			);
+			return out.trim() ? JSON.parse(out) : null;
 		};
 
 		// The company, opened and started as the operator's path does (no login: the kickoff stays pending).
@@ -80,7 +88,13 @@ async function main() {
 		const replication = {
 			async uploadWithAuthority(profile, hash, bytes, callbacks) {
 				await callbacks.authorize();
-				const result = await store.put(profile, hash, bytes);
+				storeWrites.underWay++;
+				let result;
+				try {
+					result = await store.put(profile, hash, bytes);
+				} finally {
+					storeWrites.underWay--;
+				}
 				await callbacks.confirm();
 				return result;
 			},
@@ -127,6 +141,12 @@ async function main() {
 			replication,
 		});
 		assert.equal(await crashing.createDue(5), 1);
+		assert.equal(
+			storeWrites.heldUp,
+			0,
+			`${storeWrites.heldUp} database call(s) blocked this process while the object store was writing: the store ` +
+				"gives a write 5 s on this process's clock, so the worker's calls must not block it",
+		);
 		assert(crashed);
 		assert.equal(creation().state, "queued");
 		assert.equal(creation().last_problem, "writer_failed");

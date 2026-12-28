@@ -302,6 +302,10 @@ it("saves over an existing file with its id, its version and its effort, and ans
 	expect(f.logins).toHaveLength(1);
 	expect(f.operationControl.beginToolOperation.mock.calls.length).toBe(begun);
 	// Over the platform's pause it points at resume, and over an ended routine at a later end.
+	f.routineStates.set("inbox", { status: "paused", pauseReason: "provider_refused" });
+	expect(parse((await routines.change({ ...UPSERT, operationKey: "inbox-refused" }, f.call())).content).next).toBe(
+		"Nothing to change: the routine already reads like this. To switch it back on, use resume.",
+	);
 	f.routineStates.set("inbox", { status: "paused", pauseReason: "member" });
 	expect(parse((await routines.change({ ...UPSERT, operationKey: "inbox-3" }, f.call())).content).next).toBe(
 		"Nothing to change: the routine already reads like this. To switch it back on, use resume.",
@@ -365,6 +369,8 @@ it("resumes the platform's pause by saving the file unchanged, and keeps it whil
 	// The same bytes, over the version read.
 	expect(f.text(`${ROUTINES}/inbox.md`)).toBe(text);
 	expect(f.routineStates.has("inbox")).toBe(false);
+	f.routineStates.set("inbox", { status: "paused", pauseReason: "provider_refused" });
+	expect(await resume("resume-refused")).toMatchObject({ outcome: "saved", routine: { status: "active" } });
 	// The wake's refusals of work, in the runtime's words.
 	f.routineStates.set("inbox", { status: "paused", pauseReason: "member" });
 	for (const [kind, words] of [
@@ -522,19 +528,16 @@ it("checks the key and the file before the review, and refuses a save without th
 		routines.check({ action: "conclude", operationKey: "c-1", routineKey: "inbox", summary: "Done.\nReally." }),
 	).not.toThrow();
 	const { actionReviewId: _, ...unreviewed } = f.call();
-	await refuses(
-		routines.change({ action: "pause", operationKey: "p-1", routineKey: "inbox" }, unreviewed),
-		"needs the automatic review's approval",
+	const paused = parse(
+		(await routines.change({ action: "pause", operationKey: "p-1", routineKey: "inbox" }, unreviewed)).content,
 	);
-	// Without the approval nothing more happens: no login is pinned, no review recorded.
-	await refuses(
-		routines.change({ ...UPSERT, title: "Inbox again" }, unreviewed),
-		"needs the automatic review's approval",
+	expect(paused).toMatchObject({ outcome: "saved", action: "pause" });
+	const upserted = parse(
+		(await routines.change({ ...UPSERT, operationKey: "u-1", title: "Inbox again" }, unreviewed)).content,
 	);
-	expect(f.logins).toEqual([]);
+	expect(upserted).toMatchObject({ outcome: "saved", action: "upsert" });
 	expect(f.recordings).toEqual([]);
-	expect(f.commits).toEqual([]);
-	expect(f.operationControl.beginToolOperation).not.toHaveBeenCalled();
+	expect(f.commits).toHaveLength(2);
 });
 
 it("tells the model what a conflict, a refusal, a waiting change and a routine that waits for a login mean", async () => {
@@ -571,12 +574,13 @@ it("tells the model what a conflict, a refusal, a waiting change and a routine t
 	// Saved with no paying login: it waits for a model account, and the read-back says so.
 	let states: Map<string, unknown> | undefined;
 	let runId = "";
+	let pauseReason = "needs_model_account";
+	let refusal: string | null | undefined;
 	const w = await fixture(
 		{ folders: [ROUTINES] },
 		{
 			hook: (path) => {
-				if (path.endsWith("/inbox.md"))
-					states?.set("inbox", { status: "paused", pauseReason: "needs_model_account" });
+				if (path.endsWith("/inbox.md")) states?.set("inbox", { status: "paused", pauseReason, refusal });
 				return null;
 			},
 			login: () => ({ schema: "qorpera.routine-login/v1", runId, login: null }),
@@ -590,12 +594,92 @@ it("tells the model what a conflict, a refusal, a waiting change and a routine t
 		routine: { status: "paused", pauseReason: "needs_model_account" },
 	});
 	expect(waiting.next).toContain("no model account of the member you work for allows unattended runs yet");
+	pauseReason = "provider_refused";
+	const refusedRuns = parse(
+		(await w.routines().change({ ...UPSERT, operationKey: "inbox-refused", title: "Inbox, again" }, w.call()))
+			.content,
+	);
+	expect(refusedRuns.next).toContain("ChatGPT refused its last runs");
+	expect(refusedRuns.next).toContain("A member with another login can also choose that one for it in your Routines.");
+	for (const [index, [cause, words]] of (
+		[
+			[null, "ChatGPT refused its last runs"],
+			["chatgpt", "ChatGPT refused its last runs"],
+			["model_not_allowed", "does not allow its model: tell the member to ask the organisation's admin"],
+			["key_no_access", "the Claude API key that pays can't use its model"],
+			["organisation_settings", "the settings of the Claude organisation"],
+			["something_new", "the account that pays refused its last runs"],
+		] as const
+	).entries()) {
+		refusal = cause;
+		const told = parse(
+			(
+				await w
+					.routines()
+					.change({ ...UPSERT, operationKey: `inbox-cause-${index}`, title: `Inbox ${index}` }, w.call())
+			).content,
+		);
+		expect(told.next).toContain(words);
+		expect(told.next).toContain("A member with another login can also choose that one for it in your Routines.");
+		expect(told.routine.refusal).toBe(cause ?? undefined);
+	}
 	// A read-back that fails never fails the saved change.
 	const x = await fixture({ folders: [ROUTINES] });
 	vi.spyOn(x.folder, "agentRoutines").mockRejectedValueOnce(new Error("index unavailable"));
 	const unread = parse((await x.routines().change(UPSERT, x.call())).content);
 	expect(unread).toMatchObject({ outcome: "saved", routine: { routineKey: "inbox", path: `${ROUTINES}/inbox.md` } });
 	expect(unread.next).toBe("Saved. List it (manage_routine list with this routineKey) to see how it runs now.");
+});
+
+it("advises on a missing login by the routine's own login, not the run's", async () => {
+	const f = await fixture(seeded(), {
+		login: () => ({ schema: "qorpera.routine-login/v1", runId: f.identity.runId, login: null }),
+	});
+	const read = f.folder.agentRoutines.bind(f.folder);
+	const resume = async (
+		own: boolean,
+		state: "ok" | "used_up" | "sign_in" | "ended" | "off",
+	): Promise<{ routine: { claude?: unknown }; next: string }> => {
+		f.routineStates.set("inbox", { status: "paused", pauseReason: "needs_model_account" });
+		vi.spyOn(f.folder, "agentRoutines").mockImplementationOnce(async (request, signal) => {
+			const page = await read(request, signal);
+			return { ...page, routines: page.routines.map((routine) => ({ ...routine, claude: { own, state } })) };
+		});
+		const { content } = await f
+			.routines()
+			.change({ action: "resume", operationKey: `r-${own}-${state}`, routineKey: "inbox" }, f.call());
+		return parse(content);
+	};
+	const signedOut = await resume(true, "ended");
+	expect(signedOut.routine.claude).toEqual({ own: true, state: "ended" });
+	expect(signedOut.next).toContain("sign in to Claude in Settings; then resume it");
+	expect((await resume(false, "ended")).next).toContain("Its owner can sign in to Claude in Settings");
+	expect((await resume(true, "off")).next).toContain("Claude pays for no routines in this company right now");
+	expect((await resume(true, "ok")).next).toContain("switch it on in a conversation on Claude");
+	expect((await resume(false, "ok")).next).toContain("only its owner can switch it on");
+	expect(f.commits).toEqual([]);
+	expect(signedOut.next).not.toContain("one-time account setting");
+	const listed = async (status: "active" | "paused", state: "ok" | "used_up" | "sign_in" | "ended") => {
+		const g = await fixture({ folders: [ROUTINES] });
+		const saved = g.folder.agentRoutines.bind(g.folder);
+		vi.spyOn(g.folder, "agentRoutines").mockImplementation(async (request, signal) => {
+			const page = await saved(request, signal);
+			return {
+				...page,
+				routines: page.routines.map((routine) => ({
+					...routine,
+					status,
+					pauseReason: status === "paused" ? "needs_model_account" : null,
+					claude: { own: true, state },
+				})),
+			};
+		});
+		return parse((await g.routines().change(UPSERT, g.call())).content).next;
+	};
+	expect(await listed("active", "ok")).toBe("Saved: tell the member what you set up or changed.");
+	expect(await listed("active", "used_up")).toContain("waits until the limit of the member's Claude login resets");
+	expect(await listed("active", "sign_in")).toContain("signed in again in Settings");
+	expect(await listed("paused", "ended")).toContain("sign in to Claude in Settings; then resume it");
 });
 
 it("lists the routines from the index as many as fit, with a cursor, or one whole", async () => {

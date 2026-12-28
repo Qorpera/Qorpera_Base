@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
+import { createHash } from "node:crypto";
 import type { CloudMemberDataAnswer } from "@qorpera/cloud-client/cloud-member-data";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { type CompanyApp, CompanyData, CompanyNumbers, readApps } from "../src/app/interface-apps.ts";
 import { AppPanel, type AppPanelHost, type AppPanelTarget } from "../src/app/views/app-panel.ts";
-import { PAGE_CONTENT, PAGE_READY } from "../src/ui/page-frame.ts";
+import { PAGE_CONTENT, PAGE_PATCH, PAGE_PATCH_READY, PAGE_PATCHED, PAGE_READY } from "../src/ui/page-frame.ts";
 import { folderFake } from "./folder-fake.ts";
 
 /* An app's page (views/app-panel.ts) with the frame's side played by hand: the panel puts the page together and makes
@@ -365,3 +366,163 @@ describe("an app's live values when its manifest changes", () => {
 		lifetime.abort();
 	});
 });
+
+describe("persistent canvas patching", () => {
+	it("patches CSS, HTML, and delta blobs in place without remounting the iframe when scripts and manifest are unchanged", async () => {
+		const { fake, host } = company({
+			"apps/sales/style.css": "body { color: #111; background: url('logo.svg'); }",
+			"apps/sales/logo.svg": "<svg xmlns='http://www.w3.org/2000/svg'></svg>",
+			"apps/sales/banner.svg": "<svg xmlns='http://www.w3.org/2000/svg'><rect/></svg>",
+			"apps/sales/index.html":
+				'<!doctype html><link rel="stylesheet" href="style.css"><img src="logo.svg"><p>Version 1</p><script>window.v = 1;</script>',
+		});
+		const origRead = fake.folder.read.getMockImplementation()!;
+		const origReadFile = fake.folder.readFile.getMockImplementation()!;
+		const hashedFiles = new Map<string, Parameters<typeof origReadFile>[0]>();
+		fake.folder.read.mockImplementation(async (path, signal) => {
+			const res = await origRead(path, signal);
+			if (res.entry?.kind === "file" && res.entry.file) {
+				const rawBytes = await origReadFile(res.entry.file, signal);
+				const sha = createHash("sha256").update(rawBytes).digest("hex");
+				hashedFiles.set(sha, res.entry.file);
+				return {
+					...res,
+					entry: {
+						...res.entry,
+						file: { ...res.entry.file, fileSha256: sha, manifestSha256: sha },
+					},
+				};
+			}
+			return res;
+		});
+		fake.folder.readMany.mockImplementation(async (paths, signal) =>
+			Promise.all(paths.map((path) => fake.folder.read(path, signal))),
+		);
+		fake.folder.readFile.mockImplementation(async (file, signal, maxBytes) => {
+			const mapped = hashedFiles.get(file.fileSha256) ?? file;
+			return origReadFile(mapped, signal, maxBytes);
+		});
+
+		const firstFrame = await openedWithPatchSupport(host, fake);
+		expect(firstFrame.panel.el.dataset.projectionMode).toBe("mount");
+		expect(firstFrame.initialFiles).toHaveLength(1);
+		const logoToken = firstFrame.initialFiles[0]![0];
+
+		fake.put("apps/sales/style.css", "body { color: #0055ff; background: url('logo.svg'); }");
+		fake.put(
+			"apps/sales/index.html",
+			'<!doctype html><link rel="stylesheet" href="style.css"><img src="logo.svg"><img src="banner.svg"><p>Version 2</p><script>window.v = 1;</script>',
+		);
+		await firstFrame.panel.reload(false);
+
+		expect(firstFrame.panel.el.querySelector("iframe.side-panel-frame")).toBe(firstFrame.iframe);
+		expect(firstFrame.panel.el.dataset.projectionMode).toBe("patch");
+		expect(firstFrame.patches).toHaveLength(1);
+		const patch = firstFrame.patches[0]!;
+		expect(patch.html).toContain("Version 2");
+		expect(patch.html).toContain("#0055ff");
+		expect(patch.files.map(([token]) => token)).not.toContain(logoToken);
+		expect(patch.files).toHaveLength(1);
+		expect(patch.keepTokens).toContain(logoToken);
+		expect(patch.keepTokens).toHaveLength(2);
+		await vi.waitFor(() => expect(firstFrame.changes).toBe(1));
+
+		fake.put(
+			"apps/sales/index.html",
+			'<!doctype html><link rel="stylesheet" href="style.css"><img src="logo.svg"><img src="banner.svg"><p>Version 3</p><script>window.v = 2;</script>',
+		);
+		await firstFrame.panel.reload(false);
+		const afterScriptChange = firstFrame.panel.el.querySelector<HTMLIFrameElement>("iframe.side-panel-frame")!;
+		expect(afterScriptChange).not.toBe(firstFrame.iframe);
+		expect(firstFrame.panel.el.dataset.projectionMode).toBe("mount");
+	});
+
+	it("falls back to a fresh mount when app.toml manifest changes, fresh reload is requested, or the patch fails", async () => {
+		const { fake, host } = company({
+			"apps/sales/index.html": "<!doctype html><p>V1</p><script>window.n = 1;</script>",
+		});
+		const live = await openedWithPatchSupport(host, fake);
+
+		fake.put("apps/sales/app.toml", 'name = "Sales"\nposted = true\nreads = ["data"]\n');
+		fake.put("apps/sales/index.html", "<!doctype html><p>V2</p><script>window.n = 1;</script>");
+		await host.readApps(new AbortController().signal);
+		await live.panel.reload(false);
+		const afterManifest = live.panel.el.querySelector<HTMLIFrameElement>("iframe.side-panel-frame")!;
+		expect(afterManifest).not.toBe(live.iframe);
+		expect(live.panel.el.dataset.projectionMode).toBe("mount");
+
+		const second = await openedWithPatchSupport(host, fake, { rejectPatch: true });
+		fake.put("apps/sales/index.html", "<!doctype html><p>V3</p><script>window.n = 1;</script>");
+		await second.panel.reload(false);
+		const afterFailedPatch = second.panel.el.querySelector<HTMLIFrameElement>("iframe.side-panel-frame")!;
+		expect(afterFailedPatch).not.toBe(second.iframe);
+		expect(second.panel.el.dataset.projectionMode).toBe("mount");
+
+		const third = await openedWithPatchSupport(host, fake);
+		fake.put("apps/sales/index.html", "<!doctype html><p>V4</p><script>window.n = 1;</script>");
+		await third.panel.reload(true);
+		const afterFresh = third.panel.el.querySelector<HTMLIFrameElement>("iframe.side-panel-frame")!;
+		expect(afterFresh).not.toBe(third.iframe);
+		expect(third.panel.el.dataset.projectionMode).toBe("mount");
+	});
+});
+
+async function openedWithPatchSupport(
+	host: AppPanelHost,
+	_fake: ReturnType<typeof folderFake>,
+	options: { readonly rejectPatch?: boolean } = {},
+) {
+	const panel = new AppPanel(
+		host,
+		{ kind: "app", name: "sales" },
+		{ kind: "page", back: { href: "#/c/x", label: "Back" } },
+	);
+	panels.push(panel);
+	document.body.append(panel.el);
+	const iframe = await vi.waitFor(() => {
+		const found = panel.el.querySelector<HTMLIFrameElement>("iframe.side-panel-frame");
+		if (!found?.contentWindow) throw new Error("no frame yet");
+		return found;
+	});
+	const post = vi.spyOn(iframe.contentWindow as Window, "postMessage").mockImplementation(() => {});
+	iframe.dispatchEvent(new Event("load"));
+	const ready = new MessageEvent("message", { data: { type: PAGE_READY } });
+	Object.defineProperty(ready, "source", { value: iframe.contentWindow });
+	window.dispatchEvent(ready);
+	const [message, , transfer] = post.mock.calls[0] as unknown as [
+		{ type: string; html: string; files: [string, Blob][] },
+		string,
+		MessagePort[],
+	];
+	const port = transfer[0] as MessagePort;
+	const patches: { id: number; html: string; files: [string, Blob][]; keepTokens?: string[] }[] = [];
+	const state = { changes: 0 };
+	port.addEventListener("message", (event: MessageEvent) => {
+		const data = event.data as Record<string, unknown> | null;
+		if (!data) return;
+		if (data.type === PAGE_PATCH && typeof data.id === "number") {
+			patches.push({
+				id: data.id,
+				html: String(data.html ?? ""),
+				files: (data.files as [string, Blob][]) ?? [],
+				...(Array.isArray(data.keepTokens) ? { keepTokens: data.keepTokens as string[] } : {}),
+			});
+			port.postMessage({ type: PAGE_PATCHED, id: data.id, ok: options.rejectPatch !== true });
+		} else if (data.type === "qorpera-app-change") {
+			state.changes += 1;
+		}
+	});
+	port.start();
+	port.postMessage({ type: PAGE_PATCH_READY });
+	await new Promise((resolve) => setTimeout(resolve, 10));
+	return {
+		panel,
+		iframe,
+		port,
+		initialFiles: message.files,
+		patches,
+		get changes() {
+			return state.changes;
+		},
+	};
+}

@@ -4,6 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
 import { build } from "esbuild";
 import { DEFAULT_CLOUD_CONFIG, parseCloudConfig } from "../src/cloud/deployment-config.ts";
@@ -129,7 +130,7 @@ test("compiled builds use their own endpoints and never read browser storage", a
 		[prepareDeployment({ headersTemplate }), DEFAULT_CLOUD_CONFIG],
 	]) {
 		const result = await build({
-			entryPoints: [new URL("../src/cloud/config.ts", import.meta.url).pathname],
+			entryPoints: [fileURLToPath(new URL("../src/cloud/config.ts", import.meta.url))],
 			bundle: true, platform: "browser", format: "iife", globalName: "clientConfig", write: false,
 			define: deployment.define,
 		});
@@ -158,8 +159,8 @@ test("Pages environment configuration binds release CSP without writing source f
 });
 
 test("every long-cached directory gets a 404 page, so a missing file there is never kept as the app page", t => {
-	assert.deepEqual(prepareDeployment(fixture(t)).notFoundPages, ["assets/404.html", "build/404.html"]);
-	assert.deepEqual(prepareDeployment({ headersTemplate }).notFoundPages, ["assets/404.html", "build/404.html"]);
+	assert.deepEqual(prepareDeployment(fixture(t)).notFoundPages, ["site-door/404.html", "assets/404.html", "build/404.html"]);
+	assert.deepEqual(prepareDeployment({ headersTemplate }).notFoundPages, ["site-door/404.html", "assets/404.html", "build/404.html"]);
 	const rules = (path, value, name = "Cache-Control") => `/*\n  ${name}: public, max-age=0, must-revalidate\n${path}\n  ! ${name}\n  ${name}: ${value}\n`;
 	assert.deepEqual(longCachedDirectories(rules("/build/*", "public, max-age=31536000, immutable")), ["build"]);
 	assert.deepEqual(longCachedDirectories(rules("/assets/avatars/*", "s-maxage=60")), ["assets/avatars"]);

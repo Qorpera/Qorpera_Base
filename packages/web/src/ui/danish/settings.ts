@@ -192,8 +192,11 @@ export const SETTINGS: Record<string, string> = {
 
 	// AI subscriptions (app/views/settings.ts)
 	"AI subscriptions": "AI-abonnementer",
+	"Company connections": "Virksomhedens forbindelser",
 	"Your own AI subscriptions. They pay for the work you start, including your routines, and they leave with you.":
 		"Dine egne AI-abonnementer. De betaler for det arbejde, du starter, også for dine rutiner, og de følger med dig, når du går.",
+	"The company's own accounts. Every agent can use them, and they stay when someone leaves.":
+		"Virksomhedens egne konti. Alle agenter kan bruge dem, og de bliver, når nogen går.",
 
 	// AI subscriptions: model accounts (app/views/settings-connections.ts)
 	"Continue with ChatGPT": "Fortsæt med ChatGPT",
@@ -282,9 +285,10 @@ export const SETTINGS: Record<string, string> = {
 	"Paste the code from Claude": "Sæt koden fra Claude ind",
 	"Paste the code from Claude first.": "Sæt koden fra Claude ind først.",
 	"Connecting Claude…": "Forbinder Claude…",
-	"Claude chats and Claude Code work. Never routines.": "Claude-chats og Claude Code-arbejde. Aldrig rutiner.",
-	"Claude chats and Claude Code work, in all your companies. Never routines.":
-		"Claude-chats og Claude Code-arbejde i alle dine virksomheder. Aldrig rutiner.",
+	"Claude chats, Claude Code work and the routines you put on it.":
+		"Claude-chats, Claude Code-arbejde og de rutiner, du lægger på det.",
+	"Claude chats, Claude Code work and the routines you put on it, in all your companies.":
+		"Claude-chats, Claude Code-arbejde og de rutiner, du lægger på det, i alle dine virksomheder.",
 	"Claude is connected. New Claude work in all your companies uses it.":
 		"Claude er forbundet. Nyt Claude-arbejde i alle dine virksomheder bruger det.",
 	"Claude login added. {email} stays in use until you pick another.":
@@ -304,10 +308,13 @@ export const SETTINGS: Record<string, string> = {
 	"Not in use. New Claude work goes to the login marked In use.":
 		"Ikke i brug. Nyt Claude-arbejde går til det login, der er markeret I brug.",
 	"Sign out of this Claude login?": "Log ud af dette Claude-login?",
-	"New Claude work moves to {email}. Work already running keeps this login until it ends.":
-		"Nyt Claude-arbejde flytter til {email}. Arbejde, der allerede kører, beholder dette login, til det er færdigt.",
-	"Pick the login new Claude work uses. Work already running keeps this one until it ends.":
-		"Vælg det login, nyt Claude-arbejde skal bruge. Arbejde, der allerede kører, beholder dette, til det er færdigt.",
+	"Chats, routines and waiting work on this login stop. Routines stay paused until you turn them on again. Claude Code work already running may finish first.":
+		"Samtaler, rutiner og ventende arbejde på dette login stopper. Rutinerne er på pause, til du slår dem til igen. Claude Code-arbejde, der allerede kører, kan nå at blive færdigt.",
+	"New Claude work moves to {email}. Chats, routines and waiting work on this login stop. Routines stay paused until you turn them on again. Claude Code work already running may finish first.":
+		"Nyt Claude-arbejde flytter til {email}. Samtaler, rutiner og ventende arbejde på dette login stopper. Rutinerne er på pause, til du slår dem til igen. Claude Code-arbejde, der allerede kører, kan nå at blive færdigt.",
+	"Pick the login new Claude work uses. Chats, routines and waiting work on this login stop. Routines stay paused until you turn them on again. Claude Code work already running may finish first.":
+		"Vælg det login, nyt Claude-arbejde skal bruge. Samtaler, rutiner og ventende arbejde på dette login stopper. Rutinerne er på pause, til du slår dem til igen. Claude Code-arbejde, der allerede kører, kan nå at blive færdigt.",
+	"Claude no longer accepts this sign-in.": "Claude godtager ikke længere dette login.",
 	"Use {email}": "Brug {email}",
 	"The Claude login could not be switched. Try again.": "Claude-login kunne ikke skiftes. Prøv igen.",
 	"1 reset": "1 nulstilling",
@@ -351,12 +358,22 @@ export const SETTINGS: Record<string, string> = {
 	"Coding & working": "Kodning og arbejde",
 	"Coding and working model": "Model til kodning og arbejde",
 	"Coding and working effort": "Indsats til kodning og arbejde",
-	"Default for background workers and coding sessions. Routines keep using your ChatGPT login.":
-		"Standard til baggrundsmedarbejdere og kodesessioner. Rutiner bruger fortsat dit ChatGPT-login.",
+	"Default for background workers, coding sessions, Studio, and Ops. With a Claude model, the Interface sessions you start run on your Claude login. Each routine shows the login it runs on.":
+		"Standard for baggrundsarbejdere, kodningssessioner, Studio og Ops. Med en Claude-model kører de Interface-sessioner, du starter, på dit Claude-login. Hver rutine viser, hvilket login den kører på.",
+	"Default for background workers, coding sessions, Studio, and Ops. Routines keep using your ChatGPT login.":
+		"Standard til baggrundsmedarbejdere, kodesessioner, Studio og Ops. Rutiner bruger fortsat dit ChatGPT-login.",
 	"Voice model": "Stemmemodel",
 	"Voice profile": "Stemmeprofil",
 	"Default model and voice profile for narrated Studio breakdowns.":
 		"Standardmodel og stemmeprofil til indtalte Studio-gennemgange.",
+	"Image generation": "Billedgenerering",
+	"Image generation model": "Model til billedgenerering",
+	"Default model for generated images across chats, coding, workers, and Studio.":
+		"Standardmodel til genererede billeder i chats, kodning, baggrundsarbejde og Studio.",
+	Test: "Test",
+	"Test {voice} voice": "Test stemmen {voice}",
+	"Stop voice sample": "Stop stemmeprøve",
+	"Voice sample could not be played. Try again.": "Stemmeprøven kunne ikke afspilles. Prøv igen.",
 	Informative: "Informativ",
 	Firm: "Bestemt",
 	Upbeat: "Opløftende",
@@ -382,6 +399,7 @@ export const SETTINGS: Record<string, string> = {
 	"Connect Claude or add a Gemini API key below to choose their models here.":
 		"Forbind Claude eller tilføj en Gemini-API-nøgle nedenfor for at vælge deres modeller her.",
 	"{model} (unavailable here)": "{model} (ikke tilgængelig her)",
+	"{model} (no preview)": "{model} (ingen forhåndsvisning)",
 	"API credits": "API-kredit",
 	Unlimited: "Ubegrænset",
 	"{balance} left of {limit}": "{balance} tilbage af {limit}",
@@ -481,10 +499,29 @@ export const SETTINGS: Record<string, string> = {
 	"Remove key": "Fjern nøgle",
 
 	// Connect, Disconnect, Working… and Connected (several pages)
+	Services: "Tjenester",
+	"Only founders and admins can connect or disconnect them.":
+		"Kun stiftere og administratorer kan forbinde eller afbryde dem.",
+	"Read and search the mailbox, send email.": "Læs og søg i postkassen, send e-mail.",
+	"Find, read, create and update documents.": "Find, læs, opret og opdater dokumenter.",
+	"Repositories, issues, pull requests and files.": "Repositories, issues, pull requests og filer.",
+	"Use a personal access token instead": "Brug et personligt adgangstoken i stedet",
+	"A fine-grained token with the repositories the agents may use.":
+		"Et fine-grained token med de repositories, agenterne må bruge.",
 	Connect: "Forbind",
+	"Opening sign-in…": "Åbner login…",
 	Disconnect: "Afbryd",
 	"Working…": "Arbejder…",
 	Connected: "Forbundet",
+	"Connected as {account}": "Forbundet som {account}",
+	"Connected by {member}": "Forbundet af {member}",
+	"Connected as {account} by {member}": "Forbundet som {account} af {member}",
+	"Available to every agent in the company, including new hires.":
+		"Tilgængelig for alle virksomhedens agenter, også nyansatte.",
+	"Paste the token": "Indsæt tokenet",
+	"{service} token": "Token til {service}",
+	"Save token": "Gem token",
+	"That does not look like a token.": "Det ligner ikke et token.",
 	// Digital Post (app/views/settings-digital-post.ts)
 	"Digital Post could not be read.": "Digital Post kunne ikke læses.",
 	"This is not a Digital Post API key. Copy the key from the receipt Administrativ Adgang shows.":
@@ -535,11 +572,24 @@ export const SETTINGS: Record<string, string> = {
 	"Every agent in the company can read the letters.": "Alle agenter i virksomheden kan læse brevene.",
 	"Only founders and admins can connect or disconnect it.":
 		"Kun stiftere og administratorer kan forbinde eller afbryde den.",
+	"Finishing the {service} connection…": "Afslutter forbindelsen til {service}…",
+	"{service} is connected. The company's agents can use it from their next run.":
+		"{service} er forbundet. Virksomhedens agenter kan bruge den fra deres næste kørsel.",
+	"{service} was not connected.": "{service} blev ikke forbundet.",
+	"The sign-in was cancelled before access was granted.": "Login blev annulleret, før der blev givet adgang.",
 	"The sign-in took too long. Try again.": "Login tog for lang tid. Prøv igen.",
+	"Google did not grant lasting access. Try again and allow all requested access.":
+		"Google gav ikke varig adgang. Prøv igen, og tillad al den adgang, der bliver bedt om.",
+	"The service did not complete the sign-in. Try again.": "Tjenesten gennemførte ikke login. Prøv igen.",
 	"This sign-in link is no longer valid. Try again.": "Dette loginlink er ikke længere gyldigt. Prøv igen.",
 	"The sign-in was finished in another browser. Start it again here.":
 		"Login blev afsluttet i en anden browser. Start det igen her.",
+	"The account is connected, but the company's agents could not get it yet. Disconnect it and connect it again.":
+		"Kontoen er forbundet, men virksomhedens agenter kunne ikke få adgang til den endnu. Afbryd den, og forbind den igen.",
+	"The company's services could not be read.": "Virksomhedens tjenester kunne ikke hentes.",
 	"The sign-in could not be started. Try again.": "Login kunne ikke startes. Prøv igen.",
+	"The token could not be saved. Try again.": "Tokenet kunne ikke gemmes. Prøv igen.",
+	"The service could not be disconnected. Try again.": "Tjenesten kunne ikke afbrydes. Prøv igen.",
 
 	// Company connections: webhooks and mailboxes (app/views/settings-hooks.ts)
 	Webhooks: "Webhooks",
@@ -597,8 +647,8 @@ export const SETTINGS: Record<string, string> = {
 	"Names beginning with mail- belong to mailboxes.": "Navne, der begynder med mail-, hører til postkasser.",
 	"A mailbox name is lowercase letters, digits, hyphens and underscores, and starts and ends with a letter or digit.":
 		"Et postkassenavn består af små bogstaver, tal, bindestreger og understregninger og starter og slutter med et bogstav eller et tal.",
-	"A new address is a name, a dot and the company's handle, like hello.acme.":
-		"En ny adresse er et navn, et punktum og virksomhedens del, som hello.acme.",
+	"A new address is the company's handle or a name, a dot and the handle, like acme or sales.acme.":
+		"En ny adresse er virksomhedens del eller et navn, et punktum og virksomhedens del, som acme eller sales.acme.",
 	"Say what it is for, in one line.": "Skriv på én linje, hvad den er til.",
 	"A webhook with this name already exists.": "Der findes allerede en webhook med dette navn.",
 	"This address is taken.": "Denne adresse er taget.",
@@ -733,55 +783,12 @@ export const SETTINGS: Record<string, string> = {
 	Mailbox: "Postkasse",
 	Bank: "Bank",
 	"{page} could not be changed. Try again.": "{page} kunne ikke ændres. Prøv igen.",
-	// The Friends window and Settings → Leaderboard (views/friends-window.ts, views/leaderboard.ts)
 	"Online now": "Online nu",
 	"Last online {when}": "Sidst online {when}",
 	"Last online 2+ weeks ago": "Sidst online for over 2 uger siden",
 	"Friends {since}": "Venner {since}",
 	"Close friends": "Luk venner",
 	"Friends: {count} company invitations waiting": "Venner: {count} virksomhedsinvitationer venter",
-	Leaderboard: "Rangliste",
-	"Show me on my friends' leaderboards": "Vis mig på mine venners ranglister",
-	"The leaderboard isn't available yet.": "Ranglisten er ikke tilgængelig endnu.",
-	"Loading leaderboard": "Indlæser rangliste",
-	"Place {place}": "Plads {place}",
-	"Better with friends": "Sjovere med venner",
-	"Add friends": "Tilføj venner",
-	"All sales so far, without VAT.": "Alt salg indtil nu, uden moms.",
-	"Your friends see you and your companies.": "Dine venner ser dig og dine virksomheder.",
-	"No companies yet.": "Ingen virksomheder endnu.",
-	"Your friends don't see you now. You still see yourself here.":
-		"Dine venner kan ikke se dig nu. Du ser stadig dig selv her.",
-	"Add friends to see how you and your companies compare.":
-		"Tilføj venner for at se, hvordan du og dine virksomheder klarer jer.",
-	"Busiest friends": "Travleste venner",
-	"This week": "Denne uge",
-	"Busiest companies": "Travleste virksomheder",
-	"Top-earning friends": "Venner med mest omsætning",
-	"All time": "Altid",
-	"Top-earning companies": "Virksomheder med mest omsætning",
-	"1 task": "1 opgave",
-	"{count} tasks": "{count} opgaver",
-	Leaderboards: "Ranglister",
-	"{amount} behind {name}": "{amount} efter {name}",
-	"{count} to pass {name}": "{count} for at overhale {name}",
-	"Up {count} since last week": "{count} op siden sidste uge",
-	"Down {count} since last week": "{count} ned siden sidste uge",
-	"Same place as last week": "Samme plads som sidste uge",
-	"Week {week} ends tonight at midnight. Last chance to catch up.":
-		"Uge {week} slutter i nat ved midnat. Sidste chance for at indhente.",
-	"Week {week} ends Sunday at midnight. {days} days left to catch up.":
-		"Uge {week} slutter søndag ved midnat. {days} dage tilbage til at indhente.",
-	"Most revenue": "Mest omsætning",
-	"Busiest this week": "Travlest denne uge",
-	"Nobody is ahead yet": "Ingen fører endnu",
-	"The first sale takes the lead.": "Det første salg tager føringen.",
-	"The first task this week takes the lead.": "Ugens første opgave tager føringen.",
-	"{amount} ahead of {name}": "{amount} foran {name}",
-	"Most revenue so far": "Mest omsætning indtil nu",
-	"Busiest this week, so far": "Travlest denne uge indtil nu",
-	"{amount} each": "{amount} hver",
-	"Sharing the lead": "Deler føringen",
 	// Settings → Company → Brand (views/settings-brand.ts) and company logos (app/company-logos.ts)
 	"The logo could not be removed. Try again.": "Logoet kunne ikke fjernes. Prøv igen.",
 	"The logo could not be saved. Try again.": "Logoet kunne ikke gemmes. Prøv igen.",
@@ -820,4 +827,104 @@ export const SETTINGS: Record<string, string> = {
 	"This website isn't live yet.": "Hjemmesiden er ikke live endnu.",
 	"Try again in a moment.": "Prøv igen om et øjeblik.",
 	"The domain could not be added. Try again.": "Domænet kunne ikke tilføjes. Prøv igen.",
+	Diagnostics: "Diagnostik",
+	"Live browser request timings, slow operations, and request IDs for this session.":
+		"Live svartider, langsomme operationer og forespørgsels-id'er i browseren for denne session.",
+	Requests: "Forespørgsler",
+	Errors: "Fejl",
+	Slow: "Langsomme",
+	"P50 latency": "P50-svartid",
+	"P95 latency": "P95-svartid",
+	"Clear traces": "Ryd spor",
+	"Copy JSON": "Kopiér JSON",
+	"Slowest operations": "Langsomste operationer",
+	"Live request timeline": "Live tidslinje",
+	Operation: "Operation",
+	Calls: "Kald",
+	"No matching requests recorded yet.": "Ingen matchende forespørgsler registreret endnu.",
+	"In progress": "I gang",
+	"{ms} ms": "{ms} ms",
+	"Retries: {count}": "Genforsøg: {count}",
+	"Filter requests": "Filtrér forespørgsler",
+	"Copy server trace ID {id}": "Kopiér serversporings-id {id}",
+	"Copy request ID {id}": "Kopiér forespørgsels-id {id}",
+	"Sign in to update your phone number.": "Log ind for at opdatere dit telefonnummer.",
+	"Emergency phone numbers are not allowed.": "Nødnumre er ikke tilladt.",
+	"Enter a valid phone number with country code, such as +1 415 555 0199 or +45 12 34 56 78.":
+		"Indtast et gyldigt telefonnummer med landekode, f.eks. +1 415 555 0199 eller +45 12 34 56 78.",
+	"+1 415 555 0199": "+45 12 34 56 78",
+	"Phone number": "Telefonnummer",
+	"Used when you take over a live phone call from an agent.":
+		"Bruges når du overtager et live telefonopkald fra en agent.",
+	"Phone number saved for call transfers.": "Telefonnummer gemt til omstilling af opkald.",
+	"Phone number removed.": "Telefonnummer fjernet.",
+	"Parallel Claude sessions": "Parallelle Claude-sessioner",
+	"{count} (default)": "{count} (standard)",
+	"Parallel Claude session limit could not be saved. Try again.":
+		"Grænsen for parallelle Claude-sessioner kunne ikke gemmes. Prøv igen.",
+	"DNS records, cache purges and edge analytics for your domains.":
+		"DNS-poster, cache-rydning og edge-analyse for dine domæner.",
+	"Connect with API token": "Forbind med API-token",
+	"A scoped Cloudflare API token with Zone Read, DNS Edit and Cache Purge.":
+		"Et afgrænset Cloudflare API-token med Zone Read, DNS Edit og Cache Purge.",
+	"Monthly limit (USD)": "Månedlig grænse (USD)",
+	"Set a monthly limit from $1 to $100,000, or choose No limit.":
+		"Sæt en månedlig grænse fra 1 til 100.000 dollars, eller vælg Ingen grænse.",
+	"New Claude work then uses the key instead of {account}.":
+		"Så bruger nyt Claude-arbejde nøglen i stedet for {account}.",
+	"New Claude API key": "Ny Claude API-nøgle",
+	"Paste your key, sk-ant-api03-…": "Sæt din nøgle ind, sk-ant-api03-…",
+	"Use Claude for new chats and coding": "Brug Claude til nye chats og kodning",
+	"The key is not shown again.": "Nøglen bliver ikke vist igen.",
+	"Make a key at Anthropic": "Lav en nøgle hos Anthropic",
+	"The key then pays for {chats} in new chats and {coding} for coding, which you already chose.":
+		"Så betaler nøglen for {chats} i nye chats og {coding} til kodning, som du allerede har valgt.",
+	"The key then pays for {model} in new chats, which you already chose.":
+		"Så betaler nøglen for {model} i nye chats, som du allerede har valgt.",
+	"The key then pays for {model} for coding, which you already chose.":
+		"Så betaler nøglen for {model} til kodning, som du allerede har valgt.",
+	"Paste your key first.": "Sæt din nøgle ind først.",
+	"That is not an Anthropic API key. A key starts with sk-ant-api03-.":
+		"Det er ikke en Anthropic API-nøgle. En nøgle begynder med sk-ant-api03-.",
+	"That is another kind of Anthropic key. Make an ordinary API key and paste it here.":
+		"Det er en anden slags Anthropic-nøgle. Lav en almindelig API-nøgle, og sæt den ind her.",
+	"This key works in several workspaces. Make a key for one workspace and paste it here.":
+		"Nøglen gælder for flere workspaces. Lav en nøgle til ét workspace, og sæt den ind her.",
+	"This key can't use Claude Opus. Check at Anthropic what the key may use.":
+		"Nøglen kan ikke bruge Claude Opus. Tjek hos Anthropic, hvad nøglen må bruge.",
+	"Your Claude organisation does not allow Opus 5.6, so the key was not saved. The model normally needs 30-day data retention. Ask the organisation's admin to allow it, then paste the key again.":
+		"Din Claude-organisation tillader ikke Opus 5.6, så nøglen blev ikke gemt. Modellen kræver normalt, at data gemmes i 30 dage. Bed organisationens administrator om at tillade den, og sæt så nøglen ind igen.",
+	"Anthropic did not accept this key. Check it and paste it again.":
+		"Anthropic godtog ikke nøglen. Tjek den, og sæt den ind igen.",
+	"That is an API key, not the code from Claude. Add it with Add account, Claude API key.":
+		"Det er en API-nøgle, ikke koden fra Claude. Tilføj den med Tilføj konto, Claude API-nøgle.",
+	"That is an API key, not the code from Claude.": "Det er en API-nøgle, ikke koden fra Claude.",
+	"Qorpera could not see whether the key was saved. Press Refresh before you try again.":
+		"Qorpera kunne ikke se, om nøglen blev gemt. Tryk på Opdater, før du prøver igen.",
+	"The key could not be saved. Paste it and try again.": "Nøglen kunne ikke gemmes. Sæt den ind, og prøv igen.",
+	"The key is saved and in use. Choose Claude under Default models to use it for new chats and coding.":
+		"Nøglen er gemt og i brug. Vælg Claude under Standardmodeller for at bruge den til nye chats og kodning.",
+	"The key is saved.": "Nøglen er gemt.",
+	"The key is saved. Anthropic could not check it yet.": "Nøglen er gemt. Anthropic kunne ikke tjekke den endnu.",
+	"The monthly limit could not be saved. Try again.": "Den månedlige grænse kunne ikke gemmes. Prøv igen.",
+	"Change limit": "Skift grænse",
+	"{used} of {limit} this month (Qorpera's estimate)": "{used} af {limit} denne måned (Qorperas skøn)",
+	"{used} this month (Qorpera's estimate)": "{used} denne måned (Qorperas skøn)",
+	"This key no longer works. Replace it with a new one.": "Nøglen virker ikke længere. Udskift den med en ny.",
+	"Not in use.": "Ikke i brug.",
+	"Remove this key?": "Vil du fjerne nøglen?",
+	"New Claude work moves to {email}.": "Nyt Claude-arbejde flytter til {email}.",
+	"Pick the login new Claude work uses.": "Vælg det login, nyt Claude-arbejde skal bruge.",
+	"Chats, routines and waiting work on this key stop. Routines stay paused until you turn them on again.":
+		"Samtaler, rutiner og ventende arbejde på nøglen stopper. Rutinerne er på pause, til du slår dem til igen.",
+	"The key still exists at Anthropic. Delete it there too.": "Nøglen findes stadig hos Anthropic. Slet den også dér.",
+	"You can use your API key for new Claude work instead.":
+		"Du kan bruge din API-nøgle til nyt Claude-arbejde i stedet.",
+	"Sign out and use the key": "Log ud, og brug nøglen",
+	"Default for background workers, coding sessions, Studio, and Ops. A Claude model runs on your Claude API key.":
+		"Standard til baggrundsmedarbejdere, kodesessioner, Studio og Ops. En Claude-model kører på din Claude API-nøgle.",
+	"You already have a Claude API key, so this one was not saved. Use Replace key on it instead.":
+		"Du har allerede en Claude API-nøgle, så denne blev ikke gemt. Brug Udskift nøgle på den i stedet.",
+	"The key you were replacing is gone. Add the new one with Add account.":
+		"Den nøgle, du var ved at udskifte, er væk. Tilføj den nye med Tilføj konto.",
 };

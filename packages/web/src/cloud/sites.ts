@@ -3,35 +3,16 @@ import type { Cloud } from "./client.ts";
 import { UUID_PATTERN } from "./parse.ts";
 import { NATIVE_SITE_HOST } from "./site-hosting.ts";
 
-/**
- * Member surface for the company's websites: the password-protected sites the company's agents publish at
- * sites.qorpera.com/<slug>/ (from own code storage step 5.1, at an address of their own, https://<slug>.qorpera.com/),
- * and the private app links they share from an always-on machine (an app site, v195:
- * https://<slug>-preview.qorpera.com/, one port of the machine behind the same password). Every member lists them,
- * with their links. Only owners and admins read or change a
- * site's password and take a site offline; the kernel refuses anyone else (42501). From step 5.1 every member also reads
- * which sites Qorpera took down, and why (`qorpera_company_site_access`, migration 20260930756000). RPCs listed in
- * supabase/CLIENT-CONTRACT.md §2, "Company sites".
- */
-
-/** "publishing": a website's first upload has not finished; "off": an app link is not shared, or its machine is gone. */
 export type CompanySiteState = "live" | "publishing" | "off";
-/** "files": a website of static files (publish_site); "app": one port of a company machine (share_app). */
 export type CompanySiteKind = "files" | "app";
 
 export interface CompanySite {
 	id: string;
 	slug: string;
-	/** The title the agent gave the site, or null. */
 	title: string | null;
 	kind: CompanySiteKind;
-	/** The plain link a founder shares: https://sites.qorpera.com/<slug>/ or, once sites have addresses of their own
-	 * (step 5.1), https://<slug>.qorpera.com/; an app's own host. */
 	url: string;
-	/** "publishing": the first upload has not finished, so the link does not work yet; "off" (an app link): it is not
-	 * shared now, or its machine was deleted. */
 	state: CompanySiteState;
-	/** The Company File path the site was published from. */
 	source: string;
 	files: number;
 	bytes: number;
@@ -39,9 +20,7 @@ export interface CompanySite {
 	publishedBy: { agentId: string; name: string } | null;
 	createdAt: string;
 	passwordChangedAt: string;
-	/** An app link's machine by name; null for a website, or when the app's machine was deleted. */
 	machine: string | null;
-	/** The app's port on its machine; null for a website. */
 	port: number | null;
 }
 
@@ -51,7 +30,6 @@ export interface CompanySitePassword {
 	changedAt: string;
 }
 
-/** Qorpera took a site down (own code storage step 5.1): since when, and why, in the operator's one line. */
 export interface CompanySiteTakedown {
 	readonly at: string;
 	readonly reason: string;
@@ -59,45 +37,23 @@ export interface CompanySiteTakedown {
 
 export interface CompanySiteNamed {
 	readonly slug: string;
-	/** The site's title, or null. */
 	readonly title: string | null;
 	readonly kind: CompanySiteKind;
-	/** The Company File path the site is made from (`code/<owner>/<name>` for a project's site). */
 	readonly source: string;
 }
 
-/** What the company's sites may do beyond the list (`qorpera.company-site-access/v1`, step 5.1): which of them Qorpera
- * took down, by site id, and the name of each of those whose entry gives it whole. */
 export interface CompanySiteAccess {
 	readonly takenDown: ReadonlyMap<string, CompanySiteTakedown>;
 	readonly named: ReadonlyMap<string, CompanySiteNamed>;
 }
 
-/** The longest reason the kernel keeps (migration 20260930756000). */
 const REASON_MAX = 300;
-const ACCESS_MS = 10_000;
-
-/** A site's name in its link, as the kernel allows it. */
+const SITE_RPC_TIMEOUT_MS = 10_000;
 const SLUG = /^[a-z0-9](?:[a-z0-9-]{1,46}[a-z0-9])$/;
-/** A website's own host (own code storage step 5.1; Jonas, 13 Nov 2026: "Use qorpera.com"), by the one host rule SQL,
- * site-serve and the web share: the one label before qorpera.com is a name of letters and digits in runs joined by
- * single hyphens (group 1, which can never hold `--`), then `--next` for the look at a version before it goes live
- * (group 2), which is never a site's address in the list. So `shop--next` is always site shop's next host, never a name
- * of its own, and `shop-next` is a plain name. The name's length is its own rule (SLUG). The URL parser has lower-cased
- * the host already. The domain is pinned, not read from the answer: the row names none (a key more would break this
- * closed parse in every open tab), and a domain taken from the link itself would let any host through. Its text
- * `(--next)?\.qorpera\.com$` is also this change's marker: the operator turns own hosts on only once the live web bundle
- * holds it (step 5.1's gate). What's new reads Look first's next host by it too (cloud/releases.ts), so the bundle holds
- * the text once. */
+// WHY: Keep this exact regex text in the bundle as the release gate marker for own-host rollout.
 export const SITE_HOST = /^([a-z0-9]+(?:-[a-z0-9]+)*)(--next)?\.qorpera\.com$/;
-/** The host every website had before sites had addresses of their own (step 5.1): https://sites.qorpera.com/<slug>/.
- * Links written then stay in the threads. */
 export const OLD_SITES_HOST = "sites.qorpera.com";
 
-/** The company's site a link leads to, from the company's own list, or undefined: a website by its own host
- * (`https://<slug>.qorpera.com/…`, never its next host) or its old link (`https://sites.qorpera.com/<slug>/…`), or by
- * the host its listed link has; an app link by its own host. Nothing is guessed from the link's text: a host that names
- * no site of the list leads to none. */
 export function siteOfLink(sites: readonly CompanySite[], href: string): CompanySite | undefined {
 	let url: URL;
 	try {
@@ -106,7 +62,7 @@ export function siteOfLink(sites: readonly CompanySite[], href: string): Company
 		return undefined;
 	}
 	if (url.protocol !== "https:" || url.username || url.password || url.port) return undefined;
-	const own = SITE_HOST.exec(url.hostname) ?? NATIVE_SITE_HOST.exec(url.hostname);
+	const own = NATIVE_SITE_HOST.exec(url.hostname);
 	for (const site of sites) {
 		let listed: URL;
 		try {
@@ -127,7 +83,6 @@ export function siteOfLink(sites: readonly CompanySite[], href: string): Company
 	return undefined;
 }
 
-/** A machine's name, as an agent gives one. */
 const MACHINE = /^[a-z0-9][a-z0-9-]{0,39}$/;
 const SITE_KEYS = [
 	"schema",
@@ -157,9 +112,6 @@ function closedRecord(value: unknown, keys: readonly string[]): Record<string, u
 const count = (value: unknown): value is number =>
 	typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 
-/** The site's own link: https, no sign-in, query or fragment. A website's has the site's name as its whole path, or is
- * the site's own host with nothing after it; an app's, the site's name at the start of its own host, with nothing after
- * it. */
 function siteUrl(value: unknown, slug: string, kind: CompanySiteKind): string | undefined {
 	if (typeof value !== "string") return undefined;
 	let url: URL;
@@ -181,15 +133,11 @@ function siteUrl(value: unknown, slug: string, kind: CompanySiteKind): string | 
 		: undefined;
 }
 
-/** Whether a website's link is its own host, exactly `https://<slug>.qorpera.com/`: never another site's, never a next
- * host, with no port and not even an empty query or fragment. A name with `--` (which the kernel refuses from step 5.1)
- * never equals group 1, so it has no host here. */
 function ownHost(url: URL, value: string, slug: string): boolean {
-	const host = SITE_HOST.exec(url.hostname) ?? NATIVE_SITE_HOST.exec(url.hostname);
+	const host = NATIVE_SITE_HOST.exec(url.hostname);
 	return host?.[1] === slug && host[2] === undefined && value === `https://${url.hostname}/`;
 }
 
-/** One `qorpera.company-site/v1` row, exactly as the kernel lists it; anything else is refused. */
 export function parseCompanySite(value: unknown): CompanySite {
 	const input = closedRecord(value, SITE_KEYS);
 	const by = input?.publishedBy === null ? null : closedRecord(input?.publishedBy, ["agentId", "name"]);
@@ -214,7 +162,6 @@ export function parseCompanySite(value: unknown): CompanySite {
 			(typeof by.agentId !== "string" || !UUID_PATTERN.test(by.agentId) || typeof by.name !== "string")) ||
 		typeof input.createdAt !== "string" ||
 		typeof input.passwordChangedAt !== "string" ||
-		// A website names no machine or port; an app link names its port, and its machine unless it was deleted.
 		(kind === "files"
 			? input.machine !== null || input.port !== null
 			: (input.machine !== null && (typeof input.machine !== "string" || !MACHINE.test(input.machine))) ||
@@ -243,7 +190,6 @@ export function parseCompanySite(value: unknown): CompanySite {
 	};
 }
 
-/** A site's password as the kernel gives it to an owner or admin. */
 export function parseCompanySitePassword(value: unknown, siteId: string): CompanySitePassword {
 	const input = closedRecord(value, ["schema", "siteId", "password", "changedAt"]);
 	if (
@@ -258,31 +204,21 @@ export function parseCompanySitePassword(value: unknown, siteId: string): Compan
 	return { siteId, password: input.password as string, changedAt: input.changedAt as string };
 }
 
-/** A member's pass into a website (company views step 4, slice V1: `qorpera_site_member_pass`, migration
- * 20260930774000; supabase/CLIENT-CONTRACT.md "Seen inside Qorpera"): good once, for a minute, on the site's own host
- * only. The site's door page (public/site-door/) posts it to `action`, so it is never in an address and never in a log.
- * Or why there is none: hosts are off (`off`), the site was taken down (`gone`) or is not live (`none`), or the member
- * holds too many open passes (`limited`, for `retryAfter` seconds). */
 export type SiteMemberPass =
 	| {
 			state: "open";
-			/** The site's own host, `<slug>.qorpera.com`: never a next host, never another site's. */
 			host: string;
 			pass: string;
 			expiresAt: string;
-			/** `https://<host>/__qorpera/member`, where the pass is posted. */
 			action: string;
 	  }
 	| { state: "off" | "gone" | "none" }
 	| { state: "limited"; retryAfter: number };
 
-/** Where a pass is posted on the site's own host: a path no site can serve (SITE-HOSTS.md, beside the reserved names). */
 export const MEMBER_PASS_PATH = "/__qorpera/member";
-/** 32 random bytes as base64url. */
 const PASS = /^[A-Za-z0-9_-]{43}$/;
 const PASS_SCHEMA = "qorpera.site-member-pass/v1";
 
-/** A pass exactly as the kernel gives it, for the site `slug`; anything else is refused. */
 export function parseSiteMemberPass(value: unknown, slug: string): SiteMemberPass {
 	const state = (value as { state?: unknown } | null)?.state;
 	const keys =
@@ -296,10 +232,7 @@ export function parseSiteMemberPass(value: unknown, slug: string): SiteMemberPas
 		if (input.state === "off" || input.state === "gone" || input.state === "none") return { state: input.state };
 		if (input.state === "limited" && count(input.retryAfter) && input.retryAfter <= 86_400)
 			return { state: "limited", retryAfter: input.retryAfter };
-		const host =
-			input.state === "open" && typeof input.host === "string"
-				? (SITE_HOST.exec(input.host) ?? NATIVE_SITE_HOST.exec(input.host))
-				: null;
+		const host = input.state === "open" && typeof input.host === "string" ? NATIVE_SITE_HOST.exec(input.host) : null;
 		if (
 			host &&
 			host[1] === slug &&
@@ -324,8 +257,6 @@ export function parseSiteMemberPass(value: unknown, slug: string): SiteMemberPas
 const object = (value: unknown): Record<string, unknown> | undefined =>
 	value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
 
-/** The `qorpera.company-site-access/v1` read, leniently: later steps add keys, and an entry not as expected says
- * nothing of its site (it is not known to be taken down). Only an answer of another schema is refused. */
 export function parseCompanySiteAccess(value: unknown): CompanySiteAccess {
 	const input = object(value);
 	if (input?.schema !== "qorpera.company-site-access/v1" || !Array.isArray(input.sites))
@@ -339,7 +270,6 @@ export function parseCompanySiteAccess(value: unknown): CompanySiteAccess {
 		const reason = typeof down.reason === "string" ? down.reason.trim() : "";
 		if (typeof down.at !== "string" || !Number.isFinite(Date.parse(down.at)) || !reason) continue;
 		takenDown.set(site.siteId, { at: down.at, reason: reason.slice(0, REASON_MAX) });
-		// Its name, when the entry gives it whole (a kernel of step 5.1 does): what a row of its own needs.
 		const slug = typeof site.slug === "string" && SLUG.test(site.slug) ? site.slug : undefined;
 		const kind = site.kind === "files" || site.kind === "app" ? (site.kind as CompanySiteKind) : undefined;
 		const title =
@@ -351,14 +281,9 @@ export function parseCompanySiteAccess(value: unknown): CompanySiteAccess {
 }
 
 export interface WebSites {
-	/** The company's sites, newest published first. */
 	list(signal?: AbortSignal): Promise<CompanySite[]>;
-	/** A member's pass into the website `site` (V1), to open it in a frame without its password, or why there is none. */
 	memberPass(site: Pick<CompanySite, "id" | "slug">, signal?: AbortSignal): Promise<SiteMemberPass>;
-	/** An owner's or admin's read of a site's password. */
 	password(siteId: string, signal?: AbortSignal): Promise<CompanySitePassword>;
-	/** Which of the company's sites Qorpera took down, and why (step 5.1; any member). A kernel before step 5.1 has no
-	 * such read (PGRST202). */
 	access(signal?: AbortSignal): Promise<CompanySiteAccess>;
 }
 
@@ -371,31 +296,34 @@ export function createWebSites(cloud: Cloud, company: { profileId: string }): We
 	return {
 		async list(signal) {
 			signal?.throwIfAborted();
-			const args = { p_profile_id: company.profileId };
-			const value = await (signal
-				? cloud.rpc("qorpera_list_company_sites", args, signal)
-				: cloud.rpc("qorpera_list_company_sites", args));
+			const value = await withCloudDeadline(
+				(deadline) => cloud.rpc("qorpera_list_company_sites", { p_profile_id: company.profileId }, deadline),
+				SITE_RPC_TIMEOUT_MS,
+				signal,
+			);
 			if (!Array.isArray(value)) throw new Error("Invalid sites.");
 			return value.map(parseCompanySite);
 		},
 		async memberPass(target, signal) {
 			signal?.throwIfAborted();
 			const id = site(target.id);
-			const args = { p_site: id };
-			const value = await (signal
-				? cloud.rpc("qorpera_site_member_pass", args, signal)
-				: cloud.rpc("qorpera_site_member_pass", args));
+			const value = await withCloudDeadline(
+				(deadline) => cloud.rpc("qorpera_site_member_pass", { p_site: id }, deadline),
+				SITE_RPC_TIMEOUT_MS,
+				signal,
+			);
 			signal?.throwIfAborted();
 			return parseSiteMemberPass(value, target.slug);
 		},
 		async password(siteId, signal) {
 			signal?.throwIfAborted();
 			const id = site(siteId);
-			const args = { p_site_id: id };
 			return parseCompanySitePassword(
-				await (signal
-					? cloud.rpc("qorpera_company_site_password", args, signal)
-					: cloud.rpc("qorpera_company_site_password", args)),
+				await withCloudDeadline(
+					(deadline) => cloud.rpc("qorpera_company_site_password", { p_site_id: id }, deadline),
+					SITE_RPC_TIMEOUT_MS,
+					signal,
+				),
 				id,
 			);
 		},
@@ -404,7 +332,7 @@ export function createWebSites(cloud: Cloud, company: { profileId: string }): We
 			return parseCompanySiteAccess(
 				await withCloudDeadline(
 					(deadline) => cloud.rpc("qorpera_company_site_access", { p_profile_id: company.profileId }, deadline),
-					ACCESS_MS,
+					SITE_RPC_TIMEOUT_MS,
 					signal,
 				),
 			);

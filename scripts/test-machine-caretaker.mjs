@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, statSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
 	buildClearCaretakerCloseScript,
@@ -11,6 +11,8 @@ import {
 	buildWakeQueryScript,
 	CARETAKER_CLOSE_REASON,
 	CLOSED,
+	countArrivingScript,
+	countLiveQueueScript,
 	MACHINES,
 	parseWakeQueryOutput,
 	SLEEP_MARKER_DIR,
@@ -28,7 +30,13 @@ export const DEFAULT_LOW_TMP_GIB = 2.0;
 export const DEFAULT_CRITICAL_TMP_GIB = 1.5;
 export const DEFAULT_FALLBACK_SLEEP_MINUTES = 45;
 export const DEFAULT_MODEL = "haiku";
-const LOCK_DIR = "/tmp/qorpera-test-machine-caretaker.lock";
+const DEFAULT_LOCK_FILE = join(
+	process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"),
+	"qorpera",
+	"test-machine-caretaker.lock",
+);
+const LOCK_INIT_GRACE_MS = 5_000;
+const RECLAIM_STALE_MS = 30_000;
 
 export function isMachineBusy(machine) {
 	return (
@@ -196,9 +204,9 @@ export function telemetryScript({
 		`closed_file=${qClosed}`,
 		'busy=0; for n in 1 2 3 4 5 6 7; do f="${locks}/qorpera-test-machine-slot${n}.lock"; if [ -e "$f" ] && ! flock -n "$f" true 2>/dev/null; then busy=$((busy+1)); fi; done',
 		'qbusy=0; for n in 1 2; do f="${locks}/qorpera-test-machine-quick-slot${n}.lock"; if [ -e "$f" ] && ! flock -n "$f" true 2>/dev/null; then qbusy=$((qbusy+1)); fi; done',
-		'waiting=$(ls -1 "${locks}/qorpera-test-machine-queue" 2>/dev/null | wc -l | tr -d " ")',
-		'qwaiting=$(ls -1 "${locks}/qorpera-test-machine-quick-queue" 2>/dev/null | wc -l | tr -d " ")',
-		'arriving=$(ls -1 "${home}/arriving" 2>/dev/null | wc -l | tr -d " ")',
+		countLiveQueueScript(`${locksDir}/qorpera-test-machine-queue`, "waiting"),
+		countLiveQueueScript(`${locksDir}/qorpera-test-machine-quick-queue`, "qwaiting"),
+		countArrivingScript(`${homeDir}/arriving`, "arriving"),
 		`ci_procs=$(${psUserCmd} 2>/dev/null | awk '/^ci[0-9][0-9]$/ { n++ } END { print n + 0 }')`,
 		`ssh_sessions=$(${psArgsCmd} 2>/dev/null | awk '/^sshd(-session)?: tester@/ { n++ } END { print n + 0 }')`,
 		"disk_mib=$(df -Pm / 2>/dev/null | awk 'NR==2 {print $4}')",
@@ -470,52 +478,143 @@ function runRemoteTidy(machine, key) {
 	return { ok: res.status === 0, out: (res.stdout || res.stderr || "").trim().slice(0, 300) };
 }
 
-async function stopRemoteVm(machine, key) {
-	const closeRes = spawnSync("ssh", buildCloseForSleepSshArgs(machine, key), { encoding: "utf8", timeout: 12_000 });
+export async function stopRemoteVm(
+	machine,
+	key,
+	{
+		minIdleMinutes = DEFAULT_MIN_IDLE_MINUTES,
+		delayMs = 2_000,
+		closeForSleep = () =>
+			spawnSync("ssh", buildCloseForSleepSshArgs(machine, key), { encoding: "utf8", timeout: 12_000 }),
+		recheckTelemetry = () => probeTelemetry(machine, key, { reconcileRunningClose: false }),
+		clearCaretakerClose = () =>
+			spawnSync("ssh", buildClearCaretakerCloseSshArgs(machine, key), { encoding: "utf8", timeout: 12_000 }),
+		jumpStop = () => spawnSync("ssh", buildJumpStopSshArgs(machine), { encoding: "utf8", timeout: 75_000 }),
+	} = {},
+) {
+	const closeRes = closeForSleep();
 	if (closeRes.status !== 0) {
 		return { ok: false, skipped: "machine is already closed or unreachable before sleep" };
 	}
-	await new Promise((resolvePromise) => setTimeout(resolvePromise, 2_000));
-	const recheck = probeTelemetry(machine, key, { reconcileRunningClose: false });
-	if (recheck.status !== "RUNNING" || isMachineBusy(recheck)) {
-		spawnSync("ssh", buildClearCaretakerCloseSshArgs(machine, key), { encoding: "utf8", timeout: 12_000 });
+	if (delayMs > 0) await new Promise((resolvePromise) => setTimeout(resolvePromise, delayMs));
+	const recheck = recheckTelemetry();
+	if (
+		recheck.status !== "RUNNING" ||
+		isMachineBusy(recheck) ||
+		recheck.idleMinutes === null ||
+		recheck.idleMinutes < minIdleMinutes
+	) {
+		clearCaretakerClose();
 		return { ok: false, skipped: "activity appeared during final safety recheck" };
 	}
-	const res = spawnSync("ssh", buildJumpStopSshArgs(machine), { encoding: "utf8", timeout: 75_000 });
+	const res = jumpStop();
 	if (res.status !== 0) {
-		spawnSync("ssh", buildClearCaretakerCloseSshArgs(machine, key), { encoding: "utf8", timeout: 12_000 });
+		clearCaretakerClose();
 	}
 	return { ok: res.status === 0, out: (res.stdout || res.stderr || "").trim().slice(0, 200) };
 }
 
-function acquireLock() {
+function defaultIsPidAlive(pid) {
 	try {
-		mkdirSync(LOCK_DIR);
-		writeFileSync(join(LOCK_DIR, "pid"), String(process.pid));
+		process.kill(pid, 0);
 		return true;
-	} catch {
-		try {
-			const pid = Number(readFileSync(join(LOCK_DIR, "pid"), "utf8").trim());
-			if (Number.isInteger(pid) && pid > 0) {
-				try {
-					process.kill(pid, 0);
-					return false;
-				} catch {
-					/* WHY: Stale lock from an exited caretaker process is safe to reclaim. */
-				}
-			}
-			rmSync(LOCK_DIR, { recursive: true, force: true });
-			mkdirSync(LOCK_DIR);
-			writeFileSync(join(LOCK_DIR, "pid"), String(process.pid));
-			return true;
-		} catch {
-			return false;
-		}
+	} catch (err) {
+		if (err && err.code === "ESRCH") return false;
+		// WHY: EPERM proves the PID exists under another user; never treat it as dead.
+		return true;
 	}
 }
 
-function releaseLock() {
-	rmSync(LOCK_DIR, { recursive: true, force: true });
+function writeExclusiveLock(lockPath, pid) {
+	const fd = openSync(lockPath, "wx", 0o600);
+	try {
+		writeSync(fd, `${pid}\n`);
+	} finally {
+		closeSync(fd);
+	}
+}
+
+function isStaleLockFile(lockPath, isPidAlive, nowMs) {
+	let stat;
+	let raw;
+	try {
+		stat = statSync(lockPath);
+		raw = readFileSync(lockPath, "utf8").trim();
+	} catch (err) {
+		return { stale: err?.code === "ENOENT", stat: null };
+	}
+	if (!raw) {
+		return { stale: nowMs - stat.mtimeMs >= LOCK_INIT_GRACE_MS, stat };
+	}
+	const pid = Number(raw);
+	if (Number.isInteger(pid) && pid > 0) {
+		return { stale: !isPidAlive(pid), stat };
+	}
+	return { stale: nowMs - stat.mtimeMs >= LOCK_INIT_GRACE_MS, stat };
+}
+
+export function acquireLock(
+	lockPath = DEFAULT_LOCK_FILE,
+	{ pid = process.pid, isPidAlive = defaultIsPidAlive, nowMs = () => Date.now() } = {},
+) {
+	mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
+	try {
+		writeExclusiveLock(lockPath, pid);
+		return true;
+	} catch (err) {
+		if (err?.code !== "EEXIST") return false;
+	}
+
+	const firstCheck = isStaleLockFile(lockPath, isPidAlive, nowMs());
+	if (!firstCheck.stale) return false;
+
+	const reclaimPath = `${lockPath}.reclaim`;
+	let reclaimAcquired = false;
+	try {
+		writeExclusiveLock(reclaimPath, pid);
+		reclaimAcquired = true;
+	} catch (err) {
+		if (err?.code === "EEXIST") {
+			try {
+				const rstat = statSync(reclaimPath);
+				if (nowMs() - rstat.mtimeMs >= RECLAIM_STALE_MS) {
+					rmSync(reclaimPath, { force: true });
+					writeExclusiveLock(reclaimPath, pid);
+					reclaimAcquired = true;
+				}
+			} catch {
+				return false;
+			}
+		}
+	}
+	if (!reclaimAcquired) return false;
+
+	try {
+		const secondCheck = isStaleLockFile(lockPath, isPidAlive, nowMs());
+		if (!secondCheck.stale) return false;
+		if (
+			firstCheck.stat &&
+			secondCheck.stat &&
+			(firstCheck.stat.ino !== secondCheck.stat.ino || firstCheck.stat.dev !== secondCheck.stat.dev)
+		) {
+			return false;
+		}
+		rmSync(lockPath, { force: true });
+		writeExclusiveLock(lockPath, pid);
+		return true;
+	} catch {
+		return false;
+	} finally {
+		rmSync(reclaimPath, { force: true });
+	}
+}
+
+export function releaseLock(lockPath = DEFAULT_LOCK_FILE, { pid = process.pid } = {}) {
+	try {
+		const raw = readFileSync(lockPath, "utf8").trim();
+		if (raw !== String(pid)) return;
+		rmSync(lockPath, { force: true });
+	} catch {}
 }
 
 export function parseCliArgs(argv) {

@@ -26,7 +26,6 @@ import {
 	EXPLAINER_VOICE_PEER_CJS,
 	type ExplainerClip,
 	explainerPage,
-	explainerSpokenMatches,
 	parseExplainerClips,
 } from "./cloud-app-kit-explainer.ts";
 import {
@@ -56,6 +55,20 @@ import {
 } from "./cloud-machine-command-http.ts";
 import { CLOUD_MACHINE_READ_MS } from "./cloud-machine-tools.ts";
 import {
+	createNarrationCommandWatcher,
+	narrateSpokenLine,
+	narrationEndedReason,
+	narrationPause,
+	narrationPlain,
+	narrationScriptCommand,
+	runNarrationPeerSession,
+	VOICE_COMMAND_MAX_BYTES,
+	VOICE_ENCODE_MS,
+	VOICE_FINISHING_SECONDS,
+	VOICE_TRIES,
+	VOICE_USAGE_MS,
+} from "./cloud-narration-peer.ts";
+import {
 	type CloudNativeToolBinding,
 	type CloudNativeToolIdentity,
 	cloudToolRequest,
@@ -72,46 +85,32 @@ import type { CloudNativeToolOperations } from "./cloud-native-tool-operations.t
 import type { CloudRuntimeToolOperation } from "./cloud-runtime-observability.ts";
 import {
 	CLOUD_VOICE_NAMES,
-	type CloudVoiceCall,
 	type CloudVoiceChannel,
-	CloudVoiceLimitReached,
 	type CloudVoiceName,
-	CloudVoiceUnavailable,
 	type CloudVoiceUsage,
 	cloudVoiceUsageFull,
 	isCloudVoiceName,
-	MAX_CLOUD_VOICE_TEXT_BYTES,
 } from "./cloud-voice-channel.ts";
+
+export { narrateSpokenLine };
 
 const BUDGET_MS = 270_000;
 const RESERVE_MS = 60_000;
 const DEFAULT_VOICE: CloudVoiceName = "cove";
-const COMMAND_MAX_BYTES = 16384;
 const CAPTIONS_MS = 60_000;
-const USAGE_MS = 10_000;
-const OFFER_MS = 40_000;
-const CONNECTED_MS = 30_000;
-const SPEAK_MS = 45_000;
-const TURN_MS = 20_000;
 const ENDED_MS = 50_000;
-const ENCODE_MS = 90_000;
-const FINISHING_SECONDS = 20;
-const TRIES = 3;
-const SHOWN_CHARS = 200;
 const MAX_CAPTIONS = 400;
 const WORK_ROOT = "/root/.qorpera-narrate";
 const SCRIPT_END = "QORPERA_NARRATE_SCRIPT_END";
-const MARK = "QORPERA-VOICE ";
 const MACHINE = /^[a-z0-9][a-z0-9-]{0,39}$/;
 const LANGUAGE = /^[a-z]{2,3}$/;
-const LINE_MAX_BYTES = 256 * 1024;
 
 export const CLOUD_NARRATE_APP_DESCRIPTION = [
 	"Give your explainer app its voice: a voice reads each caption of the video aloud, and each reading becomes that caption's clip in the app's voice/ folder, which the video plays under the caption. The app must be your own explainer (save_app, manifest.kit explainer).",
 	"It needs a running company machine whose commands see the company folder at /company: name it as machine, or leave machine out and a running one is taken; with none running, start one with machine_start first.",
 	"The voice is made on the ChatGPT login this run works on and counts against that login's usage limit, so the call reads the limit first and records only captions that have no clip yet. A clip is named by its caption's text: after you change one part of a video only the captions you changed are recorded again, and the others keep their voice.",
 	"One call speaks one batch, as many captions as fit in about three minutes; its answer says how many captions are spoken and how many are left. State partly_spoken: call again with a new operationKey while left is more than 0. State limit_reached means the login is at its usage limit: what was recorded is saved, nothing more can be recorded until the limit resets (limit.resetAt when known), and the video plays its captions without sound where a clip is missing; tell the member, and call again after the reset. State unavailable: no call could be placed in this run, the video still plays with its captions; tell the member and try again in a later run.",
-	`A clip is kept only when the voice said its caption as written; a caption that did not come back as written in ${TRIES} tries is left silent and named in silent with what the voice said instead: write it more plainly with save_app and call again. Write captions for the ear: short plain sentences, numbers and amounts as they are said, no brackets and no symbols.`,
+	`A clip is kept only when the voice said its caption as written; a caption that did not come back as written in ${VOICE_TRIES} tries is left silent and named in silent with what the voice said instead: write it more plainly with save_app and call again. Write captions for the ear: short plain sentences, numbers and amounts as they are said, no brackets and no symbols.`,
 	'A video in two languages (captions written as { en: "…", da: "…" }) gets a clip for each caption in each language, the first language first, and languages in the answer counts each.',
 	`voice is one of ${CLOUD_VOICE_NAMES.join(", ")} (default ${DEFAULT_VOICE}). When every caption is spoken, link the app in your message as [Title](app:<name>).`,
 ].join("\n");
@@ -131,55 +130,7 @@ interface Caption {
 	readonly lang?: string;
 }
 
-type Line = Readonly<Record<string, unknown>>;
-
-class VoiceUnavailable extends Error {
-	readonly reason: string;
-	constructor(reason: string) {
-		super(reason);
-		this.reason = reason;
-	}
-}
-
-class VoiceLimit extends Error {
-	readonly limit = true;
-}
-
 class MachineGone extends Error {}
-
-function pause(ms: number, signal: AbortSignal): Promise<void> {
-	return new Promise((resolve, reject) => {
-		if (signal.aborted) return reject(signal.reason);
-		const stop = (): void => {
-			clearTimeout(timer);
-			reject(signal.reason);
-		};
-		const timer = setTimeout(() => {
-			signal.removeEventListener("abort", stop);
-			resolve();
-		}, ms);
-		signal.addEventListener("abort", stop, { once: true });
-	});
-}
-
-function plain(text: unknown, max = 300): string {
-	const flat = String(text)
-		.replace(/[\0-\x1f\x7f]+/g, " ")
-		.replace(/\s+/g, " ")
-		.trim();
-	const chars = [...flat];
-	return chars.length > max ? `${chars.slice(0, max - 1).join("")}…` : flat;
-}
-
-export function narrateSpokenLine(caption: string): string {
-	let open = true;
-	const quoted = caption.replace(/"/g, () => {
-		const mark = open ? "“" : "”";
-		open = !open;
-		return mark;
-	});
-	return `Speak exactly this line and nothing else: "${quoted}"`;
-}
 
 export function narrateLimitView(usage: CloudVoiceUsage | undefined): Record<string, JsonValue> | undefined {
 	const fullest = [...(usage?.windows ?? [])].sort((a, b) => b.usedPercent - a.usedPercent)[0];
@@ -194,10 +145,10 @@ export function narrateLimitView(usage: CloudVoiceUsage | undefined): Record<str
 }
 
 function withScript(work: string, file: string, script: string, then: string): string {
-	if (script.split("\n").includes(SCRIPT_END)) throw new Error("A kit script holds the script end");
-	const command = `mkdir -p ${work} && cat > ${work}/${file} <<'${SCRIPT_END}' && ${then}\n${script.endsWith("\n") ? script : `${script}\n`}${SCRIPT_END}\n`;
-	if (Buffer.byteLength(command) > COMMAND_MAX_BYTES) throw new Error("A narration command exceeds its bound");
-	return command;
+	return narrationScriptCommand(work, file, script, then, SCRIPT_END, {
+		delimiter: "A kit script holds the script end",
+		bound: "A narration command exceeds its bound",
+	});
 }
 
 export function cloudNarrateAppTool(options: {
@@ -437,90 +388,49 @@ export function cloudNarrateAppTool(options: {
 			worked = true;
 			return parseCloudMachineCommandReceipt(value).commandId;
 		};
-		const watch = (commandId: string) => {
-			const lines: Line[] = [];
-			const state = {
-				offset: 0,
-				partial: "",
-				done: false,
-				mounted: false,
-				why: undefined as string | undefined,
-				heldBack: undefined as string | undefined,
-				said: "",
-			};
-			const take = (line: string) => {
-				if (!line.startsWith(MARK)) {
-					if (line.trim()) state.said = plain(`${state.said} ${line}`.slice(-600));
-					return;
-				}
-				try {
-					const value = JSON.parse(line.slice(MARK.length)) as unknown;
-					if (value && typeof value === "object" && !Array.isArray(value)) lines.push(value as Line);
-				} catch {
-					return;
-				}
-			};
-			const poll = async (until: number): Promise<boolean> => {
-				let got: CloudMachineCommandReceipt;
-				try {
-					got = parseCloudMachineCommandReceipt(
-						await cloudToolRequest(
-							(requestSignal) =>
-								machines.gateway.read(
-									scope,
-									parseCloudCodingCommandRead({ commandId, offset: state.offset, limit: COMMAND_MAX_BYTES }),
-									requestSignal,
-								),
-							signal,
-							Math.max(1, Math.min(CLOUD_MACHINE_READ_MS, until - now())),
-						),
-					);
-				} catch (error) {
-					signal.throwIfAborted();
-					const refusal = cloudMachineCommandRefusal(error);
-					if (refusal === "MACHINE_NOT_RUNNING" || refusal === "MACHINE_COMMAND_ENDED") state.done = true;
-					return false;
-				}
-				const report = got.companyFolder;
-				if (report) {
-					if (report.company === "mounted") state.mounted = true;
-					state.why = report.why;
-					state.heldBack = report.heldBack;
-				}
-				state.partial += got.output;
-				state.offset = got.log.nextOffset;
-				for (;;) {
-					const at = state.partial.indexOf("\n");
-					if (at < 0) break;
-					take(state.partial.slice(0, at));
-					state.partial = state.partial.slice(at + 1);
-				}
-				if (Buffer.byteLength(state.partial) > LINE_MAX_BYTES) state.partial = "";
-				const ended = got.state !== "running" && got.state !== "unconfirmed";
-				if (ended && state.offset >= got.log.totalBytes && report?.heldBack === undefined) {
-					if (state.partial) take(state.partial);
-					state.partial = "";
-					state.done = true;
-				}
-				return got.output !== "";
-			};
-			const until = async (find: (line: Line) => boolean, end: number): Promise<Line | undefined> => {
-				for (;;) {
-					const found = lines.find(find);
-					if (found) return found;
-					if (state.done || now() >= end) return undefined;
-					if (!(await poll(end))) await pause(Math.max(1, Math.min(pollMs, end - now())), signal);
-				}
-			};
-			const look = async (): Promise<void> => {
-				const end = now() + CLOUD_MACHINE_READ_MS;
-				while (!state.done && now() < end && (await poll(end)));
-			};
-			return { lines, state, until, look };
-		};
-		const ended = (line: Line | undefined) => (line && "ended" in line ? plain(line.ended) : undefined);
+		const watch = (commandId: string) =>
+			createNarrationCommandWatcher({
+				readPage: async (offset, until) => {
+					let got: CloudMachineCommandReceipt;
+					try {
+						got = parseCloudMachineCommandReceipt(
+							await cloudToolRequest(
+								(requestSignal) =>
+									machines.gateway.read(
+										scope,
+										parseCloudCodingCommandRead({ commandId, offset, limit: VOICE_COMMAND_MAX_BYTES }),
+										requestSignal,
+									),
+								signal,
+								Math.max(1, Math.min(CLOUD_MACHINE_READ_MS, until - now())),
+							),
+						);
+					} catch (error) {
+						signal.throwIfAborted();
+						const refusal = cloudMachineCommandRefusal(error);
+						if (refusal === "MACHINE_NOT_RUNNING" || refusal === "MACHINE_COMMAND_ENDED") {
+							return { output: "", nextOffset: offset, totalBytes: offset, ended: true };
+						}
+						return undefined;
+					}
+					const report = got.companyFolder;
+					return {
+						output: got.output,
+						nextOffset: got.log.nextOffset,
+						totalBytes: got.log.totalBytes,
+						ended: got.state !== "running" && got.state !== "unconfirmed",
+						...(report?.company === "mounted" ? { mounted: true } : {}),
+						...(report?.why !== undefined ? { why: report.why } : {}),
+						...(report?.heldBack !== undefined ? { heldBack: report.heldBack } : {}),
+					};
+				},
+				now,
+				pollMs,
+				lookMs: CLOUD_MACHINE_READ_MS,
+				signal,
+			});
 		const usageNow = (): Promise<CloudVoiceUsage | undefined> =>
-			withAbortScopes([signal], (usageSignal) => voice.usage(usageSignal), USAGE_MS).catch(() => undefined);
+			withAbortScopes([signal], (usageSignal) => voice.usage(usageSignal), VOICE_USAGE_MS).catch(() => undefined);
 
 		try {
 			const reader = watch(
@@ -538,12 +448,12 @@ export function cloudNarrateAppTool(options: {
 			const told = await reader.until((line) => "captions" in line || "problem" in line, by(CAPTIONS_MS));
 			if (!reader.state.mounted)
 				throw new CloudToolRefusal(
-					`NARRATE_NO_COMPANY_FOLDER: ${machine.name} has no /company on this boot${reader.state.why ? ` (${plain(reader.state.why)})` : ""}, so it cannot open the app; start a machine of your own with machine_start, whose commands see the company folder, and call narrate_app with it as machine`,
+					`NARRATE_NO_COMPANY_FOLDER: ${machine.name} has no /company on this boot${reader.state.why ? ` (${narrationPlain(reader.state.why)})` : ""}, so it cannot open the app; start a machine of your own with machine_start, whose commands see the company folder, and call narrate_app with it as machine`,
 				);
 			if (!told) {
 				if (reader.state.heldBack)
 					throw new CloudToolRefusal(
-						`NARRATE_OUTPUT_HELD: the machine's answer is held back (${plain(reader.state.heldBack)}); call narrate_app again with a new operationKey`,
+						`NARRATE_OUTPUT_HELD: the machine's answer is held back (${narrationPlain(reader.state.heldBack)}); call narrate_app again with a new operationKey`,
 					);
 				throw new CloudToolRefusal(
 					`NARRATE_CAPTIONS_UNREAD: the machine did not read the video's captions${reader.state.said ? `: ${reader.state.said}` : ""}; call narrate_app again with a new operationKey`,
@@ -551,7 +461,7 @@ export function cloudNarrateAppTool(options: {
 			}
 			if ("problem" in told)
 				throw new CloudToolRefusal(
-					`APP_VIDEO_PROBLEM: the video's page says: ${plain(told.problem)}. Fix scenes.js with save_app, look at the page on a machine, then call narrate_app again`,
+					`APP_VIDEO_PROBLEM: the video's page says: ${narrationPlain(told.problem)}. Fix scenes.js with save_app, look at the page on a machine, then call narrate_app again`,
 				);
 			const captions: Caption[] = [];
 			const seen = new Set<string>();
@@ -633,16 +543,12 @@ export function cloudNarrateAppTool(options: {
 					work,
 					"voice-peer.cjs",
 					EXPLAINER_VOICE_PEER_CJS,
-					`exec node ${work}/voice-peer.cjs ${work} ${peerSeconds} ${FINISHING_SECONDS}`,
+					`exec node ${work}/voice-peer.cjs ${work} ${peerSeconds} ${VOICE_FINISHING_SECONDS}`,
 				),
 				(peerSeconds + 60) * 1000,
 			);
 			const peer = watch(peerId);
-			let call: CloudVoiceCall | undefined;
-			let peerEnded: string | undefined;
-			let peerStopped = false;
-			const stopPeer = async () => {
-				peerStopped = true;
+			const stopPeer = async (): Promise<string | undefined> => {
 				const stopped =
 					!signal.aborted &&
 					(await start("stop", `touch ${work}/stop`, 30_000).then(
@@ -652,132 +558,50 @@ export function cloudNarrateAppTool(options: {
 				const last = stopped
 					? await peer.until((line) => "ended" in line, by(ENDED_MS)).catch(() => undefined)
 					: undefined;
-				peerEnded = ended(last);
 				if (!last && !peer.state.done)
 					await withAbortScopes(
 						[],
 						(cancelSignal) => machines.gateway.cancel(scope, peerId, cancelSignal),
 						10_000,
 					).catch(() => undefined);
+				return narrationEndedReason(last);
 			};
-			const kept: { turn: number; caption: Caption }[] = [];
-			const silent: { caption: string; said: string }[] = [];
-			let callEnded: string | undefined;
-			let limitMet = false;
-			let heard = 0;
-			let unanswered = false;
-			const turnsPrinted = () =>
-				peer.lines.reduce((most, line) => (typeof line.turn === "number" ? Math.max(most, line.turn) : most), 0);
-			const unasked = (): void => {
-				if (kept.at(-1)?.turn === heard) kept.pop();
-				callEnded ??= "the recorder heard a turn that was not asked for";
-			};
-			try {
-				try {
-					const offer = await peer.until(
-						(line) => typeof line.offer === "string" || "ended" in line,
-						by(OFFER_MS),
-					);
-					if (typeof offer?.offer !== "string")
-						throw new VoiceUnavailable(
-							`the machine's voice recorder did not start${ended(offer) ? ` (${ended(offer)})` : ""}`,
-						);
-					try {
-						call = await voice.open({ offerSdp: offer.offer, voice: request.voice }, signal);
-					} catch (error) {
-						signal.throwIfAborted();
-						if (error instanceof CloudVoiceLimitReached) throw new VoiceLimit();
-						throw new VoiceUnavailable(
-							error instanceof CloudVoiceUnavailable
-								? "no voice call can be placed in this run"
-								: "the voice call could not be placed",
-						);
-					}
-					const answer = call.answerSdp.endsWith("\n") ? call.answerSdp : `${call.answerSdp}\n`;
-					const handover = `mkdir -p ${work} && printf '%s' '${Buffer.from(answer, "utf8").toString("base64")}' | base64 -d > ${work}/answer.sdp.part && mv -f ${work}/answer.sdp.part ${work}/answer.sdp`;
-					if (Buffer.byteLength(handover) > COMMAND_MAX_BYTES)
-						throw new VoiceUnavailable("the call's answer is too large to hand to the machine");
+			const batch = await runNarrationPeerSession({
+				peer,
+				voice,
+				voiceName: request.voice,
+				captions: todo,
+				work,
+				startAnswer: async (handover) => {
 					await start("answer", handover, 30_000);
-					const connected = await peer.until(
-						(line) => line.connected === true || "ended" in line,
-						by(CONNECTED_MS),
-					);
-					if (connected?.connected !== true)
-						throw new VoiceUnavailable(
-							`the call did not reach the machine's recorder${ended(connected) ? ` (${ended(connected)})` : ""}`,
-						);
-				} catch (error) {
-					if (!(error instanceof VoiceUnavailable) && !(error instanceof VoiceLimit)) throw error;
-					await call?.close();
-					call = undefined;
-					await stopPeer();
-					const after = await usageNow();
-					if (error instanceof VoiceLimit || cloudVoiceUsageFull(after)) return nothingRecorded(after);
-					return answered({
-						state: "unavailable",
-						voice: request.voice,
-						reason: `The voice could not be had in this call: ${error.reason}.`,
-						...tally((hash) => before.has(hash)),
-						spokenNow: 0,
-						spokenBefore,
-						next: "Nothing was saved, and the video plays with its captions and the clips it has. Tell the member its voice is not complete yet, and call narrate_app again in a later run with a new operationKey.",
-					});
-				}
-
-				batch: for (const caption of todo) {
-					if (left() < RESERVE_MS) break;
-					const line = narrateSpokenLine(caption.text);
-					if (Buffer.byteLength(line) > MAX_CLOUD_VOICE_TEXT_BYTES) {
-						silent.push({ caption: plain(caption.text, SHOWN_CHARS), said: "" });
-						continue;
-					}
-					let said = "";
-					for (let attempt = 1; attempt <= TRIES; attempt++) {
-						if (left() < RESERVE_MS) break batch;
-						await peer.look();
-						if (turnsPrinted() > heard) {
-							unasked();
-							break batch;
-						}
-						try {
-							const activeCall = call;
-							said = (
-								await withAbortScopes(
-									[signal],
-									(speakSignal) => activeCall.speak(line, speakSignal),
-									Math.max(1, Math.min(SPEAK_MS, left())),
-								)
-							).transcript;
-						} catch (error) {
-							signal.throwIfAborted();
-							limitMet = error instanceof CloudVoiceLimitReached;
-							callEnded = "the call ended";
-							unanswered = true;
-							break batch;
-						}
-						heard += 1;
-						const turn = heard;
-						const recorded = await peer.until((found) => found.turn === turn || "ended" in found, by(TURN_MS));
-						if (recorded?.turn !== turn) {
-							callEnded =
-								recorded && "ended" in recorded ? "the recorder ended" : "a recording did not arrive in time";
-							break batch;
-						}
-						if (explainerSpokenMatches(caption.text, said)) {
-							kept.push({ turn, caption });
-							break;
-						}
-						if (attempt === TRIES)
-							silent.push({ caption: plain(caption.text, SHOWN_CHARS), said: plain(said, SHOWN_CHARS) });
-					}
-				}
-			} finally {
-				await call?.close();
-				if (!peerStopped) await stopPeer();
+				},
+				stopPeer,
+				reserveMs: RESERVE_MS,
+				left,
+				by,
+				usageNow,
+				initialUsage: reading,
+				signal,
+				messages: {
+					noOfferPrefix: "the machine's voice recorder did not start",
+					answerTooLarge: "the call's answer is too large to hand to the machine",
+					notConnectedPrefix: "the call did not reach the machine's recorder",
+					callEnded: "the call ended",
+				},
+			});
+			if (batch.status === "open_failed") {
+				if (batch.limitReached) return nothingRecorded(batch.usage);
+				return answered({
+					state: "unavailable",
+					voice: request.voice,
+					reason: `The voice could not be had in this call: ${batch.reason}.`,
+					...tally((hash) => before.has(hash)),
+					spokenNow: 0,
+					spokenBefore,
+					next: "Nothing was saved, and the video plays with its captions and the clips it has. Tell the member its voice is not complete yet, and call narrate_app again in a later run with a new operationKey.",
+				});
 			}
-			if (turnsPrinted() > heard + (unanswered ? 1 : 0)) unasked();
-			const after = callEnded ? await usageNow() : reading;
-			if (callEnded && cloudVoiceUsageFull(after)) limitMet = true;
+			const { kept, silent, limitMet, callEnded, peerEnded, usage: after } = batch;
 
 			const written = new Map<string, ExplainerClip>();
 			const printed = new Set(peer.lines.filter((line) => typeof line.turn === "number").map((line) => line.turn));
@@ -792,11 +616,11 @@ export function cloudNarrateAppTool(options: {
 							EXPLAINER_VOICE_ENCODE_CJS,
 							`node ${work}/voice-encode.cjs ${work} /company/${root}/voice ${encodable.map((each) => `${each.turn}:${each.caption.hash}`).join(" ")}`,
 						),
-						ENCODE_MS + 30_000,
+						VOICE_ENCODE_MS + 30_000,
 					),
 				);
 				const wanted = new Set(encodable.map((each) => each.caption.hash));
-				await encoder.until(() => false, Math.max(by(ENCODE_MS), now() + 1));
+				await encoder.until(() => false, Math.max(by(VOICE_ENCODE_MS), now() + 1));
 				for (const line of encoder.lines) {
 					if (typeof line.clip !== "string" || !wanted.has(line.clip) || "problem" in line) continue;
 					const clip = parseExplainerClips(
@@ -808,7 +632,7 @@ export function cloudNarrateAppTool(options: {
 			let fresh = await listing();
 			const shows = (clip: ExplainerClip) => fresh.get(`voice/${clip.file}`)?.kind === "file";
 			for (let tries = 0; tries < 4 && [...written.values()].some((clip) => !shows(clip)); tries++) {
-				await pause(settleMs, signal);
+				await narrationPause(settleMs, signal);
 				fresh = await listing();
 			}
 			for (const [hash, clip] of written) if (!shows(clip)) written.delete(hash);
@@ -823,7 +647,7 @@ export function cloudNarrateAppTool(options: {
 				spokenNow: written.size,
 				spokenBefore,
 				...(limitMet ? { limit: { ...limit, reached: true } } : limit ? { limit } : {}),
-				...(silent.length > 0 ? { silent } : {}),
+				...(silent.length > 0 ? { silent: silent.map((item) => ({ ...item })) } : {}),
 				...(limitMet
 					? {}
 					: peerEnded !== undefined && peerEnded !== "stop" && peerEnded !== "time"

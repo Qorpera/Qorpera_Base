@@ -5,16 +5,18 @@ import { describe, expect, it, vi } from "vitest";
 import type { CloudNativeCodingDriver, CloudNativeCodingTurnContext } from "../src/cloud-native-coding-runtime.ts";
 import type { NativeCompanyExecutionRequest } from "../src/cloud-native-provider-host.ts";
 import { type CloudToolContext, CloudToolRefusal } from "../src/cloud-native-tool-boundary.ts";
+import { CloudPictureChannel } from "../src/cloud-picture-channel.ts";
 import {
 	createControlPlaneSessionCompletionPort,
 	createControlPlaneSessionLeaseRenewalPort,
-	createSurfaceSessionProviderHook,
 	loadSurfaceIdentityContext,
 	loadSurfaceSharedAssets,
 	runSurfaceSessionTurn,
 	type SurfaceFolderTextReader,
 } from "../src/cloud-surface-session-runner.ts";
+import { SURFACE_SESSION_CLOSING, SURFACE_SESSION_REVIEW } from "../src/cloud-surface-turn-context.ts";
 import { folderWriterFixture } from "./fixtures/folder-writer-fixture.ts";
+import { pngFile, pngHeader, pngRows } from "./fixtures/png-fixture.ts";
 
 function toolContext(companyId: string = randomUUID()): CloudToolContext {
 	return {
@@ -425,7 +427,7 @@ describe("cloud surface session runner", () => {
 					expect(req.turnBrief).toContain("## Conflict Reconciliation");
 					expect(req.instructions).toContain("coding_record_change");
 
-					await req.binding.recordChange(
+					await req.binding.recordChange!(
 						sessionId,
 						{
 							title: "Tighten hero CTA",
@@ -707,99 +709,6 @@ describe("cloud surface session runner", () => {
 		);
 	});
 
-	it("delivers incoming surface sessions through createSurfaceSessionProviderHook without unhandled rejections", async () => {
-		const sessionId = randomUUID();
-		const surfaceId = randomUUID();
-		const profileId = randomUUID();
-		const completeSessionTurn = vi.fn().mockResolvedValue(undefined);
-		const onResult = vi.fn();
-		const onError = vi.fn();
-
-		const hook = createSurfaceSessionProviderHook({
-			resolveRunnerPorts: async () => ({
-				folder: makeMemoryReader({
-					"identity/tokens.json": '{"accent":"#d76f45"}',
-					"product/specs.json": '{"version":2}',
-				}),
-				surfaceTools: { stageSurfacePatch: vi.fn() },
-				completeSessionTurn,
-				async executeTurn(req) {
-					expect(req.mode).toBe("folder");
-					expect(req.turnBrief).toContain('"version":2');
-					return { state: "ready", replyText: "Updated studio." };
-				},
-			}),
-			onResult,
-			onError,
-		});
-
-		await hook.deliverSurfaceSession(
-			{
-				sessionId,
-				surfaceId,
-				profileId,
-				surfaceSlug: "product",
-				surfaceTitle: "Product",
-				surfaceSourceKind: "folder",
-				folderRoot: "product",
-				prompt: "Refine specs.",
-			},
-			"machine-1",
-		);
-		expect(onResult).toHaveBeenCalledTimes(1);
-		expect(onError).not.toHaveBeenCalled();
-		expect(completeSessionTurn).toHaveBeenCalledWith(
-			expect.objectContaining({ sessionId, state: "ready", replyText: "Updated studio." }),
-			expect.any(AbortSignal),
-		);
-
-		const failingOnError = vi.fn();
-		const failingHook = createSurfaceSessionProviderHook({
-			resolveRunnerPorts: async () => {
-				throw new Error("Vault credential missing for machine");
-			},
-			onError: failingOnError,
-		});
-
-		await expect(
-			failingHook.deliverSurfaceSession(
-				{
-					sessionId,
-					surfaceId,
-					profileId,
-					surfaceSlug: "website",
-					surfaceTitle: "Website",
-					repositoryKey: "surfaces/website",
-					prompt: "Build hero.",
-				},
-				"machine-2",
-			),
-		).resolves.toBeUndefined();
-		expect(failingOnError).toHaveBeenCalledWith({
-			sessionId,
-			surfaceId,
-			companyId: profileId,
-			machineId: "machine-2",
-			error: "Vault credential missing for machine",
-		});
-
-		const failedResult = await failingHook.runDeliveredSession(
-			{
-				sessionId,
-				surfaceId,
-				profileId,
-				surfaceSlug: "website",
-				surfaceTitle: "Website",
-				repositoryKey: "surfaces/website",
-				prompt: "Build hero.",
-			},
-			"machine-2",
-		);
-		expect(failedResult.state).toBe("failed");
-		expect(failedResult.sourceKind).toBe("code_repo");
-		expect(failedResult.error).toContain("Vault credential missing");
-	});
-
 	it("renews the session lease throughout a turn that outlives the lease TTL and stops renewing on exit", async () => {
 		const sessionId = randomUUID();
 		const surfaceId = randomUUID();
@@ -961,30 +870,6 @@ describe("cloud surface session runner", () => {
 		expect(result.state).toBe("failed");
 		expect(result.error).toContain("lease lost");
 		expect(completeSessionTurn).not.toHaveBeenCalled();
-
-		const hook = createSurfaceSessionProviderHook({
-			resolveRunnerPorts: async () => ({
-				surfaceTools: { stageSurfacePatch: vi.fn() },
-				executeTurn: vi.fn(),
-				completeSessionTurn: vi.fn(),
-			}),
-		});
-		const unconfigured = await hook.runDeliveredSession(
-			{
-				sessionId,
-				surfaceId,
-				profileId: companyId,
-				surfaceSlug: "identity",
-				surfaceTitle: "Identity",
-				surfaceSourceKind: "folder",
-				folderRoot: "identity",
-				prompt: "Edit tokens",
-				leaseToken,
-			},
-			"machine-1",
-		);
-		expect(unconfigured.state).toBe("failed");
-		expect(unconfigured.error).toContain("renewSessionLease");
 	});
 
 	it("stops lease renewal before completion, retries completion without overwriting with failed, handles caller abort cleanly, and reads brief.md in parallel", async () => {
@@ -1168,28 +1053,16 @@ describe("cloud surface session runner", () => {
 			"surfaces/market-notes": { files: { "surfaces/market-notes/01.report.json": "{}" }, binaries: {} },
 			"surfaces/inventory": { files: {}, binaries: {} },
 		};
-		const hook = createSurfaceSessionProviderHook({
-			resolveRunnerPorts: (job) => ({
-				surfaceTools: { stageSurfacePatch: vi.fn() },
-				readStudioFiles: async (roots) => folders[roots[0] ?? ""] ?? { files: {}, binaries: {} },
-				completeSessionTurn: vi.fn().mockResolvedValue(undefined),
-				renewSessionLease: vi.fn().mockResolvedValue({ renewed: true }),
-				executeTurn: async (req) => {
-					seen[job.surfaceSlug ?? "unknown"] = req.instructions;
-					return { state: "ready", replyText: "Staged." };
-				},
-			}),
-		});
 		const deliver = (slug: string, title: string, kind: string, icon: string) =>
-			hook.runDeliveredSession(
+			runSurfaceSessionTurn(
 				{
 					sessionId: randomUUID(),
 					surfaceId: randomUUID(),
-					profileId: randomUUID(),
+					companyId: randomUUID(),
 					surfaceSlug: slug,
 					surfaceTitle: title,
 					surfaceArchetype: "studio",
-					surfaceSourceKind: "folder",
+					sourceKind: "folder",
 					surfaceKind: kind,
 					surfaceIcon: icon,
 					surfaceIsGlobal: false,
@@ -1197,13 +1070,28 @@ describe("cloud surface session runner", () => {
 					prompt: "Work on it.",
 					leaseToken: randomUUID(),
 				},
-				"machine-1",
+				{
+					surfaceTools: { stageSurfacePatch: vi.fn() },
+					readStudioFiles: async (roots) => folders[roots[0] ?? ""] ?? { files: {}, binaries: {} },
+					completeSessionTurn: vi.fn().mockResolvedValue(undefined),
+					renewSessionLease: vi.fn().mockResolvedValue({ renewed: true }),
+					executeTurn: async (req) => {
+						seen[slug] = req.instructions;
+						return { state: "ready", replyText: "Staged." };
+					},
+				},
 			);
 
 		await deliver("thetabands", "Thetabands", "product", "figure:headband");
 		await deliver("market-notes", "Market Notes", "report", "figure:book");
 		await deliver("inventory", "Inventory", "database", "figure:can");
 
+		for (const instructions of Object.values(seen)) {
+			expect(instructions).toContain(`${SURFACE_SESSION_REVIEW} ${SURFACE_SESSION_CLOSING} Change files in`);
+			expect(instructions).toContain("a single multiple-choice picker in the session");
+			expect(instructions).not.toContain("on or off together");
+		}
+		expect(seen.thetabands).toContain("it is approved with the session, like content");
 		expect(seen.thetabands).toContain(describeSurfaceBlocks());
 		expect(seen.thetabands).toContain(JSON.stringify(starterSurfaceLayout("product")));
 		expect(seen.thetabands).toContain("breakdowns/<slug>/scenes.js");
@@ -1233,6 +1121,211 @@ describe("cloud surface session runner", () => {
 		);
 		expect(isolatedLoaded?.productSpecsJson).toBe('{"weightGrams":44}');
 		expect(isolatedLoaded?.productCatalogJson).toBe('{"skus":["TB-1"]}');
+	});
+
+	it("captures exact pre-edit baseFiles on folder patch staging and emits non-interactive instructions for internal reconciliation", async () => {
+		const sessionId = randomUUID();
+		const surfaceId = randomUUID();
+		const companyId = randomUUID();
+		const stagedRequests: unknown[] = [];
+
+		await runSurfaceSessionTurn(
+			{
+				sessionId,
+				surfaceId,
+				companyId,
+				surfaceSlug: "identity",
+				surfaceTitle: "Identity",
+				sourceKind: "folder",
+				folderRoot: "identity",
+				prompt: "Update guide heading",
+			},
+			{
+				folder: {
+					async readText(path) {
+						if (path === "identity/guide.md") return { text: "# Brand\n\nOriginal copy\n" };
+						return null;
+					},
+				},
+				surfaceTools: {
+					stageSurfacePatch: async (_sid, req) => {
+						stagedRequests.push(req);
+						return { changeId: randomUUID(), seq: 1, openChangeCount: 1 };
+					},
+				},
+				executeTurn: async (req) => {
+					const patchTool = req.tools.find((t) => t.name === "stage_surface_patch")!;
+					const parsed = patchTool.parseArguments({
+						title: "Guide update",
+						summary: "Updates heading",
+						ops: [
+							{ op: "write_text", path: "guide.md", content: "# Brand v2\n\nOriginal copy\n" },
+							{ op: "write_text", path: "new.md", content: "Brand new\n" },
+						],
+					});
+					await patchTool.execute(parsed, {
+						companyId,
+						runId: randomUUID(),
+						signal: req.signal,
+					} as never);
+					return { state: "ready", replyText: "Staged" };
+				},
+				completeSessionTurn: vi.fn().mockResolvedValue(undefined),
+			},
+		);
+
+		expect(stagedRequests).toHaveLength(1);
+		expect(stagedRequests[0]).toMatchObject({
+			baseFiles: {
+				"guide.md": "# Brand\n\nOriginal copy\n",
+				"new.md": null,
+			},
+		});
+
+		let seenInstructions = "";
+		let seenWritableRoots: readonly string[] = ["unset"];
+		await runSurfaceSessionTurn(
+			{
+				sessionId: randomUUID(),
+				surfaceId,
+				companyId,
+				surfaceSlug: "identity",
+				surfaceTitle: "Identity",
+				sourceKind: "folder",
+				folderRoot: "identity",
+				state: "reconciling",
+				isInternal: true,
+				prompt: "Silently combine overlapping staged changes",
+				conflictPaths: ["identity/guide.md"],
+				conflictDetails: [
+					{
+						changeId: randomUUID(),
+						title: "Change 1",
+						kind: "folder_patch",
+						patchManifest: [{ op: "write_text", path: "identity/guide.md", content: "A" }],
+					},
+				],
+			},
+			{
+				surfaceTools: { stageSurfacePatch: vi.fn() },
+				executeTurn: async (req) => {
+					seenInstructions = req.instructions;
+					seenWritableRoots = req.writableRoots;
+					return { state: "ready", replyText: "Combined" };
+				},
+				completeSessionTurn: vi.fn().mockResolvedValue(undefined),
+			},
+		);
+
+		expect(seenInstructions).toContain("automatic silent reconciliation");
+		expect(seenInstructions).toContain("Never ask the founder questions.");
+		expect(seenWritableRoots).toEqual([]);
+	});
+
+	it("omits unreadable paths from baseFiles instead of storing null and renders full untruncated overlapping ops in folder reconciliation briefs", async () => {
+		const sessionId = randomUUID();
+		const surfaceId = randomUUID();
+		const companyId = randomUUID();
+		const stagedRequests: unknown[] = [];
+
+		await runSurfaceSessionTurn(
+			{
+				sessionId,
+				surfaceId,
+				companyId,
+				surfaceSlug: "identity",
+				surfaceTitle: "Identity",
+				sourceKind: "folder",
+				folderRoot: "identity",
+				prompt: "Rewrite large report and create note",
+			},
+			{
+				folder: {
+					async readText(path) {
+						if (path === "identity/huge.md") throw new Error("CloudCompanyPathNotText: exceeds 128 KB");
+						if (path === "identity/existing.md") return { text: "Existing\n" };
+						return null;
+					},
+				},
+				surfaceTools: {
+					stageSurfacePatch: async (_sid, req) => {
+						stagedRequests.push(req);
+						return { changeId: randomUUID(), seq: 1, openChangeCount: 1 };
+					},
+				},
+				executeTurn: async (req) => {
+					const patchTool = req.tools.find((t) => t.name === "stage_surface_patch")!;
+					const parsed = patchTool.parseArguments({
+						title: "Large update",
+						summary: "Updates huge and existing",
+						ops: [
+							{ op: "write_text", path: "huge.md", content: "Updated huge\n" },
+							{ op: "write_text", path: "existing.md", content: "Updated existing\n" },
+							{ op: "write_text", path: "missing.md", content: "Created\n" },
+						],
+					});
+					await patchTool.execute(parsed, {
+						companyId,
+						runId: randomUUID(),
+						signal: req.signal,
+					} as never);
+					return { state: "ready", replyText: "Staged" };
+				},
+				completeSessionTurn: vi.fn().mockResolvedValue(undefined),
+			},
+		);
+
+		expect(stagedRequests).toHaveLength(1);
+		const captured = (stagedRequests[0] as { baseFiles?: Record<string, string | null> }).baseFiles;
+		expect(captured).toEqual({
+			"existing.md": "Existing\n",
+			"missing.md": null,
+		});
+		expect(Object.hasOwn(captured ?? {}, "huge.md")).toBe(false);
+
+		const largeMarker = "TAIL_MARKER_24KB_END";
+		const largeReport = `${"x".repeat(22_000)}\n${largeMarker}`;
+		let seenBrief = "";
+		await runSurfaceSessionTurn(
+			{
+				sessionId: randomUUID(),
+				surfaceId,
+				companyId,
+				surfaceSlug: "identity",
+				surfaceTitle: "Identity",
+				sourceKind: "folder",
+				folderRoot: "identity",
+				state: "reconciling",
+				isInternal: true,
+				prompt: "Silently combine",
+				conflictPaths: ["identity/report.md"],
+				conflictDetails: [
+					{
+						changeId: randomUUID(),
+						title: "Change 1",
+						kind: "folder_patch",
+						affectedPaths: ["identity/report.md", "identity/journey.svg"],
+						patchManifest: [
+							{ op: "write_text", path: "identity/report.md", content: largeReport },
+							{ op: "write_text", path: "identity/journey.svg", content: "<svg>journey</svg>" },
+						],
+					},
+				],
+			},
+			{
+				surfaceTools: { stageSurfacePatch: vi.fn() },
+				executeTurn: async (req) => {
+					seenBrief = req.turnBrief;
+					return { state: "ready", replyText: "Combined" };
+				},
+				completeSessionTurn: vi.fn().mockResolvedValue(undefined),
+			},
+		);
+
+		expect(seenBrief).toContain(largeMarker);
+		expect(seenBrief).not.toContain("/* ...truncated... */");
+		expect(seenBrief).toContain("Non-conflicting paths (preserved automatically");
+		expect(seenBrief).toContain("identity/journey.svg");
 	});
 
 	it("wires narrate_explainer with openScenesOps and in-turn stage_surface_patch overlay", async () => {
@@ -1370,5 +1463,209 @@ describe("cloud surface session runner", () => {
 				content: expect.stringContaining('"seconds": 2.25'),
 			},
 		]);
+	});
+
+	it("allows multiple deliverables in one stage_surface_patch call only for internal reconciliation while still validating report JSON", async () => {
+		const surfaceId = randomUUID();
+		const companyId = randomUUID();
+		const q3Report = JSON.stringify({
+			headline: "Q3 Retention",
+			sections: [{ id: "summary", heading: "Summary", paragraphs: ["Retention rose to 91%."] }],
+		});
+		const q4Report = JSON.stringify({
+			headline: "Q4 Outlook",
+			sections: [{ id: "summary", heading: "Summary", paragraphs: ["Pipeline covers 2.4x target."] }],
+		});
+		const stagedRequests: unknown[] = [];
+
+		await runSurfaceSessionTurn(
+			{
+				sessionId: randomUUID(),
+				surfaceId,
+				companyId,
+				surfaceSlug: "reports",
+				surfaceTitle: "Reports",
+				sourceKind: "folder",
+				folderRoot: "surfaces/reports",
+				state: "reconciling",
+				isInternal: true,
+				prompt: "Silently combine overlapping staged reports",
+				conflictPaths: ["surfaces/reports/q3.report.json", "surfaces/reports/q4.report.json"],
+				conflictDetails: [
+					{
+						changeId: randomUUID(),
+						title: "Change 1",
+						kind: "folder_patch",
+						patchManifest: [
+							{ op: "write_text", path: "surfaces/reports/q3.report.json", content: q3Report },
+							{ op: "write_text", path: "surfaces/reports/q4.report.json", content: q4Report },
+						],
+					},
+				],
+			},
+			{
+				surfaceTools: {
+					stageSurfacePatch: async (_sid, req) => {
+						stagedRequests.push(req);
+						return { changeId: randomUUID(), seq: 1, openChangeCount: 1 };
+					},
+				},
+				executeTurn: async (req) => {
+					const patchTool = req.tools.find((t) => t.name === "stage_surface_patch")!;
+					const ctx = toolContext(companyId);
+					const badParsed = patchTool.parseArguments({
+						title: "Broken report",
+						summary: "Invalid JSON",
+						ops: [
+							{ op: "write_text", path: "q3.report.json", content: q3Report },
+							{ op: "write_text", path: "q4.report.json", content: "{ invalid json" },
+						],
+					});
+					await expect(patchTool.prepare!(badParsed, ctx)).rejects.toBeInstanceOf(CloudToolRefusal);
+
+					const parsed = patchTool.parseArguments({
+						title: "Reconciled reports",
+						summary: "Combines Q3 and Q4 report edits.",
+						ops: [
+							{ op: "write_text", path: "q3.report.json", content: q3Report },
+							{ op: "write_text", path: "q4.report.json", content: q4Report },
+						],
+					});
+					const prepared = await patchTool.prepare!(parsed, ctx);
+					await patchTool.execute(prepared, ctx);
+					return { state: "ready", replyText: "Reconciled" };
+				},
+				completeSessionTurn: vi.fn().mockResolvedValue(undefined),
+			},
+		);
+
+		expect(stagedRequests).toHaveLength(1);
+
+		const normalStage = vi.fn().mockResolvedValue({ changeId: randomUUID(), seq: 1, openChangeCount: 1 });
+		await runSurfaceSessionTurn(
+			{
+				sessionId: randomUUID(),
+				surfaceId,
+				companyId,
+				surfaceSlug: "reports",
+				surfaceTitle: "Reports",
+				sourceKind: "folder",
+				folderRoot: "surfaces/reports",
+				prompt: "Draft Q3 and Q4 reports",
+			},
+			{
+				surfaceTools: { stageSurfacePatch: normalStage },
+				executeTurn: async (req) => {
+					const patchTool = req.tools.find((t) => t.name === "stage_surface_patch")!;
+					const parsed = patchTool.parseArguments({
+						title: "Bundled reports",
+						summary: "Attempts to bundle two reports.",
+						ops: [
+							{ op: "write_text", path: "q3.report.json", content: q3Report },
+							{ op: "write_text", path: "q4.report.json", content: q4Report },
+						],
+					});
+					await expect(patchTool.prepare!(parsed, toolContext(companyId))).rejects.toBeInstanceOf(
+						CloudToolRefusal,
+					);
+					return { state: "ready", replyText: "Done" };
+				},
+				completeSessionTurn: vi.fn().mockResolvedValue(undefined),
+			},
+		);
+		expect(normalStage).not.toHaveBeenCalled();
+	});
+
+	it("wires make_picture into non-internal folder Studio turns and omits it during internal reconciliation", async () => {
+		const png = pngFile(pngHeader(1, 1, 8, 2), pngRows([[200, 100, 50]]));
+		const pictures = new CloudPictureChannel();
+		pictures.attach(async () => ({ png }));
+		const staged: unknown[] = [];
+		let capturedInstructions = "";
+		let sawMakePictureOnNormal = false;
+
+		await runSurfaceSessionTurn(
+			{
+				sessionId: randomUUID(),
+				surfaceId: randomUUID(),
+				companyId: randomUUID(),
+				surfaceSlug: "product-studio",
+				surfaceTitle: "Product Studio",
+				sourceKind: "folder",
+				folderRoot: "product",
+				prompt: "Create a hero render.",
+				imageModel: "gemini-3-pro-image",
+			},
+			{
+				surfaceTools: {
+					stageSurfacePatch: async (_sid, req) => {
+						staged.push(req);
+						return { changeId: randomUUID(), seq: 1, openChangeCount: 1 };
+					},
+				},
+				makePicture: {
+					pictures,
+					stageBytes: async (bytes, mediaType) => ({
+						manifestSha256: "a".repeat(64),
+						fileSha256: "b".repeat(64),
+						bytes: bytes.byteLength,
+						mediaType,
+					}),
+				},
+				executeTurn: async (req) => {
+					capturedInstructions = req.instructions;
+					const picTool = req.tools.find((tool) => tool.name === "make_picture");
+					sawMakePictureOnNormal = Boolean(picTool);
+					if (picTool) {
+						await picTool.execute(
+							picTool.parseArguments({ path: "pictures/hero.png", prompt: "Minimal ceramic speaker." }),
+							toolContext(),
+						);
+					}
+					return { state: "ready", replyText: "Generated hero render." };
+				},
+				completeSessionTurn: vi.fn().mockResolvedValue(undefined),
+			},
+		);
+
+		expect(sawMakePictureOnNormal).toBe(true);
+		expect(capturedInstructions).toContain("Use make_picture to generate bespoke PNG visuals");
+		expect(staged).toHaveLength(1);
+
+		let sawMakePictureOnInternal = true;
+		await runSurfaceSessionTurn(
+			{
+				sessionId: randomUUID(),
+				surfaceId: randomUUID(),
+				companyId: randomUUID(),
+				surfaceSlug: "product-studio",
+				surfaceTitle: "Product Studio",
+				sourceKind: "folder",
+				folderRoot: "product",
+				state: "reconciling",
+				isInternal: true,
+				prompt: "Reconcile patches",
+			},
+			{
+				surfaceTools: {
+					stageSurfacePatch: async () => ({ changeId: randomUUID(), seq: 1, openChangeCount: 1 }),
+				},
+				makePicture: {
+					pictures,
+					stageBytes: async (bytes, mediaType) => ({
+						manifestSha256: "a".repeat(64),
+						fileSha256: "b".repeat(64),
+						bytes: bytes.byteLength,
+						mediaType,
+					}),
+				},
+				executeTurn: async (req) => {
+					sawMakePictureOnInternal = req.tools.some((tool) => tool.name === "make_picture");
+					return { state: "ready", replyText: "Reconciled." };
+				},
+				completeSessionTurn: vi.fn().mockResolvedValue(undefined),
+			},
+		);
+		expect(sawMakePictureOnInternal).toBe(false);
 	});
 });

@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
+	APP_SECRETS_DIR_MODE,
 	APP_SECRETS_FILE_MODE,
 	appSecretEnvNameAllowed,
 	buildGuestDeliverAppSecretsPlan,
@@ -24,6 +25,26 @@ describe("company-machine-secrets", () => {
 		expect(appSecretEnvNameAllowed("GIT_DIR")).toBe(false);
 		expect(appSecretEnvNameAllowed("CLAUDE_TOKEN")).toBe(false);
 		expect(appSecretEnvNameAllowed("CODEX_HOME")).toBe(false);
+		for (const blocked of [
+			"NODE_OPTIONS",
+			"NODE_PATH",
+			"NODE_TLS_REJECT_UNAUTHORIZED",
+			"NODE_EXTRA_CA_CERTS",
+			"PYTHONSTARTUP",
+			"PYTHONPATH",
+			"PYTHONHOME",
+			"PERL5OPT",
+			"PERL5LIB",
+			"RUBYOPT",
+			"RUBYLIB",
+			"GCONV_PATH",
+			"HOSTALIASES",
+			"ZDOTDIR",
+			"BASH_ENV",
+			"ENV",
+		]) {
+			expect(appSecretEnvNameAllowed(blocked), blocked).toBe(false);
+		}
 	});
 
 	it("detects tmpfs and ramfs mount points accurately and rejects disk mounts", async () => {
@@ -165,6 +186,19 @@ describe("company-machine-secrets", () => {
 			});
 			await manager.restore("billing-app", snap);
 			expect(await readFile(initial.envPath, "utf8")).toContain("sk-proj-original-runtime-key");
+			expect(manager.maskLogText("billing-app", "leaked sk-proj-original-runtime-key here")).not.toContain(
+				"sk-proj-original-runtime-key",
+			);
+			expect(manager.maskLogText("billing-app", "leaked sk-proj-original-runtime-key here")).toContain("***");
+
+			const freshManager = new CompanyMachineSecretsManager({ rootDir: root, verifyTmpfs: async () => true });
+			await freshManager.restore("billing-app", snap);
+			expect(freshManager.maskLogText("billing-app", "restarted sk-proj-original-runtime-key")).not.toContain(
+				"sk-proj-original-runtime-key",
+			);
+
+			await manager.restore("billing-app", null);
+			expect(manager.maskFor("billing-app")).toBeNull();
 
 			const deploymentId = randomUUID();
 			const machineIdSha256 = "d".repeat(64);
@@ -245,6 +279,82 @@ describe("company-machine-secrets", () => {
 			).rejects.toThrow("APP_SECRETS_BROKER_FAILED_403");
 		} finally {
 			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("preserves prior secret redaction (including maskHistory) across rollback and resolves symlinks + enforces 0700 rootDir", async () => {
+		const outer = await mkdtemp(join(tmpdir(), "qorpera-app-secrets-f02-"));
+		const siteId = randomUUID();
+		try {
+			const looseDir = join(outer, "loose-root");
+			await mkdir(looseDir, { mode: 0o755 });
+			await chmod(looseDir, 0o755);
+			const manager = new CompanyMachineSecretsManager({ rootDir: looseDir, verifyTmpfs: async () => true });
+			const priorSecret = "sk-prior-runtime-secret-11223344";
+			const historicSecret = "sk-rotated-older-secret-55667788";
+			const nextSecret = "sk-failed-next-secret-9900aabb";
+
+			await manager.deliver({
+				siteId,
+				slug: "billing-app",
+				scope: "runtime",
+				targetEnv: "prod",
+				secrets: { OPENAI_API_KEY: priorSecret },
+				maskHistory: [historicSecret],
+			});
+			expect((await stat(looseDir)).mode & 0o777).toBe(APP_SECRETS_DIR_MODE);
+
+			const snap = await manager.snapshot("billing-app");
+			await manager.deliver({
+				siteId,
+				slug: "billing-app",
+				scope: "runtime",
+				targetEnv: "prod",
+				secrets: { OPENAI_API_KEY: nextSecret },
+			});
+			expect(manager.maskLogText("billing-app", `v1=${priorSecret}`)).toContain(priorSecret);
+
+			await manager.restore("billing-app", snap);
+			expect(manager.maskLogText("billing-app", `v1=${priorSecret} old=${historicSecret}`)).not.toContain(
+				priorSecret,
+			);
+			expect(manager.maskLogText("billing-app", `v1=${priorSecret} old=${historicSecret}`)).not.toContain(
+				historicSecret,
+			);
+
+			const stream = manager.createLogMaskStream("billing-app");
+			const chunks: Buffer[] = [];
+			stream.on("data", (chunk: Buffer) => chunks.push(chunk));
+			stream.end(Buffer.from(`stream ${priorSecret} ${historicSecret}`, "utf8"));
+			await new Promise<void>((resolve) => stream.on("end", () => resolve()));
+			const streamText = Buffer.concat(chunks).toString("utf8");
+			expect(streamText).not.toContain(priorSecret);
+			expect(streamText).not.toContain(historicSecret);
+
+			const diskTarget = join(outer, "disk-target");
+			await mkdir(diskTarget, { mode: 0o700 });
+			const fakeTmpfs = join(outer, "fake-tmpfs");
+			await symlink(diskTarget, fakeTmpfs);
+			const realDisk = await realpath(diskTarget);
+			const mounts = `/dev/sda1 / ext4 rw 0 0\ntmpfs ${fakeTmpfs} tmpfs rw 0 0\n`;
+			expect(await isTmpfsMountedPath(fakeTmpfs, async () => mounts)).toBe(false);
+			expect(await isTmpfsMountedPath(realDisk, async () => mounts)).toBe(false);
+
+			const symlinkManager = new CompanyMachineSecretsManager({
+				rootDir: fakeTmpfs,
+				verifyTmpfs: async () => true,
+			});
+			await expect(
+				symlinkManager.deliver({
+					siteId,
+					slug: "billing-app",
+					scope: "runtime",
+					targetEnv: "prod",
+					secrets: { OPENAI_API_KEY: priorSecret },
+				}),
+			).rejects.toThrow("APP_SECRETS_SYMLINK_REFUSED");
+		} finally {
+			await rm(outer, { recursive: true, force: true });
 		}
 	});
 });

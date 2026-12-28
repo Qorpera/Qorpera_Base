@@ -1000,14 +1000,21 @@ describe("the address card", () => {
 		},
 	};
 	const taken = new Set(["brooks"]);
+	const reserved = new Set(["support"]);
 	function calls(overrides: Partial<MailAddressCalls> = {}) {
 		return {
 			canChoose: true,
 			handles: vi.fn(async () => ({ domain: "inbox.qorpera.com", handles: ["mine"] })),
 			status: vi.fn(async (handle: string) =>
-				handle === "mine" ? ("ours" as const) : taken.has(handle) ? ("taken" as const) : ("free" as const),
+				handle === "mine"
+					? ("ours" as const)
+					: taken.has(handle)
+						? ("taken" as const)
+						: reserved.has(handle)
+							? ("invalid" as const)
+							: ("free" as const),
 			),
-			choose: vi.fn(async () => {}),
+			choose: vi.fn(async (handle: string) => `${handle}@inbox.qorpera.com`),
 			...overrides,
 		};
 	}
@@ -1029,10 +1036,10 @@ describe("the address card", () => {
 		expect(questionInput({ ...address, payload: { ...address.payload, input: { kind: "phone" } } })).toBeUndefined();
 	});
 
-	it("shows hello., the first suggestion and the domain in one field, and checks the company's part as it is typed", async () => {
+	it("shows the bare handle suggestion and the domain in one field, and checks the handle as it is typed", async () => {
 		const mail = calls();
 		const card = renderInteractionCard(item(address), context({ inThread: true, mailAddress: mail }));
-		expect(card.querySelector(".interaction-address-box")?.textContent).toBe("hello.");
+		expect(card.querySelector(".interaction-address-box")).toBeNull();
 		expect(field(card).value).toBe("lerhave-keramik");
 		await vi.waitFor(() =>
 			expect(card.querySelector(".interaction-address-domain")?.textContent).toBe("@inbox.qorpera.com"),
@@ -1054,6 +1061,10 @@ describe("the address card", () => {
 		expect(use(card)?.disabled).toBe(true);
 		type(card, "mine");
 		await vi.waitFor(() => expect(check(card)).toBe("Already yours"));
+		type(card, "support");
+		await vi.waitFor(() => expect(check(card)).toBe("This mailbox name is reserved. Choose another."));
+		expect(card.querySelector(".interaction-address-check")?.classList.contains("is-error")).toBe(true);
+		expect(use(card)?.disabled).toBe(true);
 		type(card, "a");
 		expect(check(card)).toBe("Use a–z, 0–9 and hyphens");
 		expect(use(card)?.disabled).toBe(true);
@@ -1064,9 +1075,9 @@ describe("the address card", () => {
 
 	it("makes the address with Use this address, and says why when it could not be made", async () => {
 		const choose = vi
-			.fn<(handle: string) => Promise<void>>()
+			.fn<(handle: string) => Promise<string>>()
 			.mockRejectedValueOnce(new Error("This address is taken."))
-			.mockResolvedValueOnce(undefined);
+			.mockResolvedValueOnce("lerhave-keramik@inbox.qorpera.com");
 		const ctx = context({ inThread: true, mailAddress: calls({ choose }) });
 		const card = renderInteractionCard(item(address), ctx);
 		document.body.append(card);
@@ -1107,7 +1118,7 @@ describe("the address card", () => {
 		const card = renderInteractionCard(
 			item(address, {
 				outcome: "answered",
-				answer: { values: ["hello.lerhave-keramik@inbox.qorpera.com"] },
+				answer: { values: ["lerhave-keramik@inbox.qorpera.com"] },
 				answeredBy: MEMBER,
 				answeredAt: "2026-09-22T20:05:00Z",
 			}),
@@ -1115,7 +1126,7 @@ describe("the address card", () => {
 		);
 		expect(card.querySelector(".interaction-address")).toBeNull();
 		expect(card.querySelector(".interaction-result.is-said.mine .bubble")?.textContent).toBe(
-			"hello.lerhave-keramik@inbox.qorpera.com",
+			"lerhave-keramik@inbox.qorpera.com",
 		);
 	});
 
@@ -1159,7 +1170,7 @@ describe("the address card", () => {
 			expect(skippedHandles).not.toHaveBeenCalled();
 
 			const rerenderSignals: AbortSignal[] = [];
-			const choose = vi.fn(async () => undefined);
+			const choose = vi.fn(async (handle: string) => `${handle}@inbox.qorpera.com`);
 			const card2 = renderInteractionCard(
 				item(address),
 				context({
@@ -1178,6 +1189,81 @@ describe("the address card", () => {
 			await vi.advanceTimersByTimeAsync(0);
 			expect(choose).toHaveBeenCalledTimes(1);
 			expect(rerenderSignals[0]?.aborted).toBe(true);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("ignores multi-select, visual-choice, and takeover clicks while submitting and skips orphaned rerenders when detached", async () => {
+		let resolveAnswer: (() => void) | undefined;
+		let rejectAnswer: ((error: Error) => void) | undefined;
+		const answer = vi.fn(
+			() =>
+				new Promise<void>((resolve, reject) => {
+					resolveAnswer = resolve;
+					rejectAnswer = reject;
+				}),
+		);
+		const multiCard = renderInteractionCard(
+			item({ ...question, payload: { ...question.payload, multiSelect: true } }),
+			context({ answer }),
+		);
+		const pills = [...multiCard.querySelectorAll<HTMLButtonElement>(".interaction-options .btn")];
+		const send = [...multiCard.querySelectorAll<HTMLButtonElement>(".interaction-actions .btn")].find(
+			(btn) => btn.textContent === "Send",
+		)!;
+		pills[0]!.click();
+		expect(pills[0]!.getAttribute("aria-pressed")).toBe("true");
+		send.click();
+		expect(answer).toHaveBeenCalledTimes(1);
+		expect(pills[0]!.disabled).toBe(true);
+		pills[0]!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+		pills[1]!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+		expect(pills[0]!.getAttribute("aria-pressed")).toBe("true");
+		expect(pills[1]!.getAttribute("aria-pressed")).toBe("false");
+		rejectAnswer?.(new Error("fail"));
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(pills[0]!.disabled).toBe(false);
+
+		const openComputer = vi.fn();
+		const takeover = renderInteractionCard(
+			item({
+				surface: "takeover",
+				title: "Computer",
+				payload: { instruction: "Finish sign-in.", reason: "sign_in" },
+			}),
+			context({ openComputer, answer }),
+		);
+		const takeoverButtons = [...takeover.querySelectorAll<HTMLButtonElement>(".interaction-actions .btn")];
+		takeoverButtons[1]!.click();
+		takeoverButtons[0]!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+		expect(openComputer).not.toHaveBeenCalled();
+		resolveAnswer?.();
+		await Promise.resolve();
+
+		vi.useFakeTimers();
+		try {
+			let resolveChoose: ((value: string) => void) | undefined;
+			const handles = vi.fn(async () => ({ domain: "inbox.qorpera.com", handles: [] }));
+			const choose = vi.fn(
+				() =>
+					new Promise<string>((resolve) => {
+						resolveChoose = resolve;
+					}),
+			);
+			const detachedCard = renderInteractionCard(
+				item(address),
+				context({ mailAddress: calls({ handles, choose }) }),
+			);
+			document.body.append(detachedCard);
+			await vi.advanceTimersByTimeAsync(500);
+			expect(handles).toHaveBeenCalledTimes(1);
+			use(detachedCard)!.click();
+			detachedCard.remove();
+			resolveChoose?.("lerhave-keramik@inbox.qorpera.com");
+			await vi.advanceTimersByTimeAsync(500);
+			expect(handles).toHaveBeenCalledTimes(1);
 		} finally {
 			vi.useRealTimers();
 		}

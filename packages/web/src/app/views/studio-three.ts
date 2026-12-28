@@ -94,7 +94,7 @@ export interface StudioThree {
 	readonly PMREMGenerator: new (
 		renderer: ThreeRenderer,
 	) => {
-		fromScene(scene: ThreeObject3D, sigma: number): { readonly texture: ThreeTexture };
+		fromScene(scene: ThreeObject3D, sigma: number): { readonly texture: ThreeTexture; dispose?(): void };
 		dispose(): void;
 	};
 	readonly RoomEnvironment: new () => ThreeObject3D & { dispose(): void };

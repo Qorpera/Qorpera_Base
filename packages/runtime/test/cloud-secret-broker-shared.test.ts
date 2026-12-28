@@ -463,10 +463,12 @@ it("runs every served company's connector token revocations in turn, on the comp
 	await waiting;
 	await companies.close();
 	await running;
-	const first = [...claims.values()].find((claim) => claim.mock.calls.length === 2)!;
-	expect((first.mock.calls[1]![1] as AbortSignal).aborted).toBe(true);
+	for (const claim of claims.values()) {
+		expect(claim).toHaveBeenCalledTimes(2);
+		expect((claim.mock.calls[1]![1] as AbortSignal).aborted).toBe(true);
+	}
 	await companies.revokeTokens();
-	expect([...claims.values()].reduce((total, claim) => total + claim.mock.calls.length, 0)).toBe(3);
+	expect([...claims.values()].reduce((total, claim) => total + claim.mock.calls.length, 0)).toBe(4);
 });
 
 it("checks the signed deliveries of each served company that has some due, on the company's own authority", async () => {
@@ -928,4 +930,70 @@ it("does not let a late-settling aborted refresh overwrite a newer refresh's ser
 	const stillServed = await companies.resolve(added, new AbortController().signal);
 	expect(stillServed).toBe(addedScope);
 	await companies.close();
+});
+
+it("wakes immediately to register a newly created company and coalesces concurrent wakes", async () => {
+	const existing = randomUUID();
+	const created = randomUUID();
+	const { principal } = principalFixture({ registered: [existing] });
+	let listeners: Array<() => void> = [];
+	const wake = {
+		subscribe(listener: () => void) {
+			listeners.push(listener);
+			return () => {
+				listeners = listeners.filter((entry) => entry !== listener);
+			};
+		},
+	};
+	const companies = new SharedCloudSecretBrokerCompanies({
+		principal,
+		keyring: new CloudSecretKeyring({}, { "vault-root-1": randomBytes(32) }),
+		adapters: [],
+		helper: helperFixture(),
+		refreshEveryMs: 60_000,
+		wake,
+	});
+	companies.start();
+	await vi.waitFor(() => {
+		expect(principal.companies).toHaveBeenCalledTimes(1);
+		expect(listeners).toHaveLength(1);
+	});
+
+	let releaseSecond!: () => void;
+	const secondEntered = new Promise<void>((resolve) => {
+		principal.companies.mockImplementationOnce(async () => {
+			resolve();
+			await new Promise<void>((done) => {
+				releaseSecond = done;
+			});
+			return {
+				schema: "qorpera.broker-principal-companies/v1",
+				keyId: "vault-root-1",
+				registered: [{ companyId: existing, authorityId: randomUUID(), keyId: "vault-root-1" }],
+				unregistered: [created],
+			};
+		});
+	});
+	principal.companies.mockResolvedValueOnce({
+		schema: "qorpera.broker-principal-companies/v1",
+		keyId: "vault-root-1",
+		registered: [
+			{ companyId: existing, authorityId: randomUUID(), keyId: "vault-root-1" },
+			{ companyId: created, authorityId: randomUUID(), keyId: "vault-root-1" },
+		],
+		unregistered: [],
+	});
+
+	for (const listener of listeners) listener();
+	await secondEntered;
+	companies.wake();
+	companies.wake();
+	releaseSecond();
+
+	await vi.waitFor(() => {
+		expect(principal.register).toHaveBeenCalledWith(created, expect.any(AbortSignal));
+		expect(principal.companies).toHaveBeenCalledTimes(3);
+	});
+	await companies.close();
+	expect(listeners).toHaveLength(0);
 });

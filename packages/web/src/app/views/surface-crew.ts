@@ -5,7 +5,9 @@ import { FIGURE_IDS, type FigureId, figureElement } from "../../ui/avatar.ts";
 import { h, icon, personAvatar } from "../../ui/dom.ts";
 import type { Activity, Ask } from "../../ui/figure-motion.ts";
 import { t } from "../../ui/preferences.ts";
-import { hasConflictedChange, isRunningSession, type SurfaceTurnHolder, sessionHeld } from "../surfaces-store.ts";
+import { waitsForClaude } from "../surface-claude.ts";
+import { waitsOnUsage, waitsToRun } from "../surface-usage.ts";
+import { isRunningSession, isVerifyingSession, type SurfaceTurnHolder, sessionHeld } from "../surfaces-store.ts";
 
 // WHY: The Crown is the Co-Founder's alone, so sessions draw only from the staff crew.
 const CREW: readonly FigureId[] = FIGURE_IDS.filter((figure) => figure !== "crown");
@@ -37,29 +39,36 @@ export function sessionCrew(sessionId: string): { readonly figure: FigureId; rea
 }
 
 export function crewLook(session: SurfaceSession): CrewLook {
-	if (session.state === "needs_input")
-		return { tone: "waiting", activity: "Waiting", ask: "question", alive: true, label: t("Needs you") };
-	if (isRunningSession(session) && session.waitingOnUsage)
-		return { tone: "working", activity: "Idle", alive: true, label: t("Waiting for usage to reset") };
-	if (isRunningSession(session)) return { tone: "working", activity: "Working", alive: true, label: t("Working") };
-	if (session.state === "failed")
-		return { tone: "attention", activity: "Idle", ask: "bang", alive: true, label: t("Failed") };
-	if (hasConflictedChange(session))
-		return { tone: "attention", activity: "Idle", ask: "bang", alive: true, label: t("Conflict") };
+	if (session.state === "needs_input" && !isVerifyingSession(session))
+		return { tone: "waiting", activity: "Idle", alive: true, label: t("Paused") };
+	if (waitsOnUsage(session))
+		return { tone: "waiting", activity: "Idle", alive: true, label: t("Waiting for usage to reset") };
+	if (isRunningSession(session))
+		return waitsForClaude(session)
+			? { tone: "waiting", activity: "Idle", alive: true, label: t("Waiting") }
+			: { tone: "working", activity: "Working", alive: true, label: t("Working") };
+	if (session.state === "failed") return { tone: "attention", activity: "Idle", alive: true, label: t("Failed") };
 	if (sessionHeld(session) || session.state === "completed")
 		return { tone: "merged", activity: "Idle", alive: false, label: t("Merged") };
 	return { tone: "ready", activity: "Idle", alive: true, label: t("Ready") };
 }
 
 export function explorationCrewLook(variants: readonly SurfaceSession[]): CrewLook {
-	if (variants.some((variant) => variant.state === "needs_input"))
-		return { tone: "waiting", activity: "Waiting", ask: "question", alive: true, label: t("Needs you") };
-	if (variants.some(isRunningSession))
+	if (
+		variants.some(
+			(variant) =>
+				isRunningSession(variant) &&
+				!waitsToRun(variant) &&
+				(variant.state !== "needs_input" || isVerifyingSession(variant)),
+		)
+	)
 		return { tone: "working", activity: "Working", alive: true, label: t("Working") };
+	if (variants.some((variant) => variant.state === "needs_input"))
+		return { tone: "waiting", activity: "Idle", alive: true, label: t("Paused") };
+	if (variants.some((variant) => isRunningSession(variant) && waitsToRun(variant)))
+		return { tone: "waiting", activity: "Idle", alive: true, label: t("Waiting") };
 	if (variants.some((variant) => variant.state === "failed"))
-		return { tone: "attention", activity: "Idle", ask: "bang", alive: true, label: t("Failed") };
-	if (variants.some(hasConflictedChange))
-		return { tone: "attention", activity: "Idle", ask: "bang", alive: true, label: t("Conflict") };
+		return { tone: "attention", activity: "Idle", alive: true, label: t("Failed") };
 	return { tone: "ready", activity: "Idle", alive: true, label: t("Ready") };
 }
 
@@ -101,6 +110,7 @@ export class CrewFigures {
 			turn?.waiting === true,
 		]);
 		let stand = this.#used.get(key) ?? this.#kept.get(key);
+		if (stand?.querySelector("[data-figure-disposed], [data-motion-unavailable]")) stand = undefined;
 		if (!stand) {
 			const figure = figureElement(crew.figure, crew.color, {
 				size,
@@ -149,6 +159,7 @@ export class CrewFigures {
 			className,
 		]);
 		let stand = this.#used.get(key) ?? this.#kept.get(key);
+		if (stand?.querySelector("[data-figure-disposed], [data-motion-unavailable]")) stand = undefined;
 		if (!stand) {
 			const figure = figureElement(crew.figure, crew.color, {
 				size,
@@ -178,6 +189,7 @@ export class CrewFigures {
 		const crew = sessionCrew(id);
 		const key = JSON.stringify(["scheduled", id, enabled, size]);
 		let stand = this.#used.get(key) ?? this.#kept.get(key);
+		if (stand?.querySelector("[data-figure-disposed], [data-motion-unavailable]")) stand = undefined;
 		if (!stand) {
 			const figure = figureElement(crew.figure, crew.color, {
 				size,

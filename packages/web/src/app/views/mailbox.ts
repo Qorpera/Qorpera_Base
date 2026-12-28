@@ -1,19 +1,24 @@
 import type { NativeExecutionConnections } from "@qorpera/cloud-client/cloud-native-subscription-control";
 import { cloudRoutineTriggerOfFile } from "@qorpera/cloud-client/cloud-routine-file";
-import { describeError } from "../../cloud/client.ts";
+import { CloudRpcError, describeError } from "../../cloud/client.ts";
 import { WebCompanyFolderRejectedError, withProblems } from "../../cloud/company-folder-writes.ts";
+import type { HostedConnectorReturn } from "../../cloud/connectors.ts";
 import type { DigitalPostLetter } from "../../cloud/digital-post.ts";
 import type { EventHook } from "../../cloud/event-hooks.ts";
-import type {
-	MailAccount,
-	MailAddress,
-	MailAgent,
-	MailMember,
-	MailMessage,
-	MailMessageRef,
-	MailThreadSummary,
-	MailWaitingItem,
-	MailWaitingSend,
+import {
+	type ExistingGoogleAccount,
+	GOOGLE_FIRST_IMPORT_LIMIT,
+	type GoogleMail,
+	type MailAccount,
+	type MailAddress,
+	type MailAgent,
+	type MailMember,
+	type MailMessage,
+	type MailMessageRef,
+	type MailThreadAction,
+	type MailThreadSummary,
+	type MailWaitingItem,
+	type MailWaitingSend,
 } from "../../cloud/mail.ts";
 import {
 	canPayForRoutine,
@@ -28,7 +33,18 @@ import type { HostedStaffAgent } from "../../cloud/types.ts";
 import { agentFigure } from "../../ui/avatar.ts";
 import { isUnnamed } from "../../ui/company-name.ts";
 import { type MenuEntry, openContextMenu } from "../../ui/context-menu.ts";
-import { fmtTime, formatPresentationDate, h, icon, notice, personAvatar, replace, spinner } from "../../ui/dom.ts";
+import {
+	confirmDialog,
+	fmtTime,
+	formatPresentationDate,
+	h,
+	icon,
+	notice,
+	personAvatar,
+	replace,
+	spinner,
+} from "../../ui/dom.ts";
+import { MailFrame, mailHtmlToText, type SanitizedMailHtml, sanitizeMailHtml } from "../../ui/mail-frame.ts";
 import { presentationDay, presentationLocale, presentationTimeZone, t, timeZoneOption } from "../../ui/preferences.ts";
 import { uiScale } from "../../ui/scale.ts";
 import type { CompanyController } from "../company.ts";
@@ -42,133 +58,97 @@ import {
 } from "../company-mail.ts";
 import { mailList, mailRow, mailSummary } from "../interface-mail.ts";
 import type { QuotedText } from "../quotes.ts";
-import { messageText, show, shownKey } from "./interface.ts";
+import { isShown, messageText, show, shownKey } from "./interface.ts";
 import { type DigitalPostClient, DigitalPostView } from "./settings-digital-post.ts";
-import { type HooksClient, HooksView } from "./settings-hooks.ts";
+import { type HookAction, type HooksClient, HooksView } from "./settings-hooks.ts";
 
-/* The Mailbox page, drawn as a mail app (Jonas, 10 Nov 2026: "more like just using Gmail inside of qorpera"): Write
- * and the folders Inbox, Sent and Addresses at the side, a search field across the top, and one dense line per thread.
- * The side is a drawer with words on a wide page, a rail of icons on a narrower one and a row under the search on a
- * phone; styles/mailbox.css picks by the Mailbox's own width, since the app's rail takes a share of the window. The
- * page's definition (the cloud client's library) still names it, gives it its rail row and badge and decides who sees
- * it; this view draws it from the company's mail as app/company-mail.ts reads it, not from the definition's blocks.
- *
- * - Inbox: the sends that wait for a person first ("Waiting for you", with Send and Don't send on the line), then every
- *   other thread, newest first. A line shows who wrote, the subject, the start of the newest message (`snippet`), the
- *   agent who handles it (grey while the thread is new) and when. Search narrows the lines read so far.
- * - A thread: its messages oldest first, each folded to one line but the newest, the sends waiting in it, and under
- *   them Reply, Reply all and Forward, as a mail app has them (Jonas, 12 Nov 2026: "similar answer/reply buttons as in
- *   the real gmail/outlook app, not the chatcomposer to tell other agents what to reply"). One of them opens the answer
- *   at the thread's foot: who it goes to as chips, its text and Send, which sends it as the member's own email in that
- *   thread (cloud/mail.ts `replyTo`). A forward is a new email, the message's text under the member's own words. The
- *   answer's Writer chip gives it to an agent instead, as the Write window's does: the member's words then go to that
- *   agent as their own message, with the email's subject and sender as quotes (contract, "quoted outside content in a
- *   member's message"), and the agent's review decides as for any send.
- * - Sent: the threads whose newest message the company sent. Addresses: each address on one line, with who answers it
- *   and how much came in the last 7 days. An owner or admin gives an address to an agent there, in one step (Jonas,
- *   12 Nov 2026: "don't like the UX of giving an agent an email - should be more intuitive"): the chip on the address's
- *   line opens the agents, those who answer it ticked, and a press gives the address to an agent or takes it from one.
- *   Behind it that is a routine of the agent's that starts on mail to the address, written as the member's own save,
- *   on their own model account that works while they are away. An address may have several agents, as the cloud lets
- *   several routines listen to a mailbox: one agent's answering is one thing, and nobody else's changes with it
- *   (`giveAddress`). The form that adds an address asks who answers it too.
- * - Write: the member writes an email. Nobody owns a new one: the Writer chip says "You" (Jonas, 10 Nov 2026: "It
- *   should have no agent owning it by default"), and Send sends it as the member's own email from one of the company's
- *   addresses (contract, M2e). Who it goes to are chips, as a mail app has them: an address typed becomes one at a
- *   space, a comma or Enter, and one that is no email address is marked and holds the send. With an agent picked from
- *   the Writer chip's menu, that agent writes and sends it instead, and its review decides as for any send. A member's
- *   own email shows in Sent and in its thread with the member's picture.
- *
- * - Making addresses (Jonas, 9 Nov 2026: they live here, not in Settings): under Addresses, and on the page with no
- *   address yet, an owner or admin adds, pauses or removes the company's mail addresses and connects Digital Post.
- *   The addresses are the company's mailboxes as Settings' card lists them (views/settings-hooks.ts), each line with
- *   this page's own part: who answers it. Every member sees them; only an owner or admin changes them.
- *
- * What came from outside the company (a sender, a subject, a snippet, a message's text) is only ever set as text, and
- * carries the title that says so. Account mail shows only that it is account mail, for which site, who used the
- * account and when. */
-
-type Tab = "inbox" | "sent" | "addresses";
+type Tab = "inbox" | "starred" | "archived" | "sent" | "trash" | "addresses";
 
 const INBOX: MailListRequest = {};
+const STARRED: MailListRequest = { view: "starred" };
+const ARCHIVED: MailListRequest = { view: "archived" };
 const SENT: MailListRequest = { direction: "sent" };
+const TRASH: MailListRequest = { view: "trash" };
 const TOAST_MS = 4000;
+
+function tabRequest(tab: Tab): MailListRequest {
+	if (tab === "sent") return SENT;
+	if (tab === "starred") return STARRED;
+	if (tab === "archived") return ARCHIVED;
+	if (tab === "trash") return TRASH;
+	return INBOX;
+}
+
+interface MailboxToast {
+	readonly text: string;
+	readonly agent: string | null;
+	readonly id: number;
+	readonly action?: { readonly label: string; readonly run: () => void };
+}
 
 interface MailboxUi {
 	readonly profileId: string;
 	tab: Tab;
 	open: string | null;
-	/** The open Digital Post letter, by its folder. */
 	letter: string | null;
-	/** Who a note about the open letter goes to; the Co-Founder until the member picks another. */
 	letterAgent: string | null;
 	search: string;
-	/** Messages opened or folded by the member, by `thread:kind:id`; the rest follow the default (the newest open). */
 	expanded: Record<string, boolean>;
+	blockedLink: { readonly message: string; readonly href: string } | null;
 	writing: boolean;
-	/** The Write window's new email. */
 	write: Draft;
-	/** The answers being written, by thread: one a thread, kept while the member reads elsewhere. */
 	replies: Record<string, Reply>;
-	/** What is typed in the line to an agent about a Digital Post letter. */
 	note: string;
-	/** `digital-post` while its row asks who reads it. */
 	changing: string | null;
-	/** The address being given to an agent (`on`) or taken from one, while that is on its way: its chip waits. */
 	answering: { readonly address: string; readonly agent: string; readonly on: boolean } | null;
-	/** Why an address could not be given to the agent picked, by address. */
 	answerErrors: Record<string, string>;
-	/** Who answers the address the Add form makes; nobody until the member picks. */
 	addAgent: string | null;
-	/** How that agent answers the new address: the member's own words, written into its routine. */
 	addHow: string;
-	/** Words on how an agent answers an address made with the Add form, by address, while giving it to the agent
-	 * could not be done: the next agent given the address answers with them. */
 	pendingHow: Record<string, string>;
-	/** Whether Digital Post's card is open under its pill. */
 	postOpen: boolean;
-	/** Words on how an agent answers that were typed and not yet saved or let go, by `hookId:agent` (`add` for the Add
-	 * form's): a menu that closes without Save keeps them, and the panel opens on them again. */
+	google: "closed" | "open" | "starting";
+	googleLinking: string | null;
+	googleError: string | null;
 	howDrafts: Record<string, HowDraft>;
+	unsubscribeLinks: Record<string, string>;
+	acting: string | null;
 	busy: boolean;
 	error: string | null;
-	toast: { readonly text: string; readonly agent: string | null; readonly id: number } | null;
+	toast: MailboxToast | null;
 	pendingFocus: { readonly target: string; readonly carried: Element | null } | null;
+	uiVersion: number;
 }
 
-/** Who an email being written goes to, on one of its lines. */
 interface Recipients {
-	/** One chip each, as it was read when it was typed. A chip is never read again: it stays what it is whoever writes
-	 * the email. With an agent as the writer it may be a name; in the member's own email one that is no address is
-	 * marked. */
 	chips: string[];
-	/** What is typed after them and is not yet a chip. */
 	typed: string;
 }
 
-/** An email being written: the Write window's new email, or an answer in a thread. */
 interface Draft {
-	/** The agent who writes it; nobody's while the member writes it themself. */
 	writer: string | null;
 	to: Recipients;
 	cc: Recipients;
 	subject: string;
 	text: string;
-	/** The company address the member's own email goes from; the first one in use until they pick another. */
 	from: string | null;
-	/** The member's send being tried, and the email it was: sent again as it stands it is one email (contract, M2e);
-	 * changed in any part, it is a new one. */
 	send: { readonly id: string; readonly email: string } | null;
-	/** Why the member's email did not go, said in the window it is written in. */
 	error: string | null;
 }
 
-/** An answer being written in a thread: to who sent the message, to everyone it went to as well, or the message sent
- * on to someone else. */
 interface Reply extends Draft {
 	readonly kind: "reply" | "all" | "forward";
-	/** The message it answers, as the thread names it. A forward answers none: it is a new email. */
 	readonly message: MailMessageRef;
+}
+
+export function isMailDraftEmpty(draft: Pick<Draft, "to" | "cc" | "subject" | "text">): boolean {
+	return (
+		!draft.to.typed.trim() &&
+		!draft.to.chips.length &&
+		!draft.cc.typed.trim() &&
+		!draft.cc.chips.length &&
+		!draft.subject.trim() &&
+		!draft.text.trim()
+	);
 }
 
 const newDraft = (): Draft => ({
@@ -182,55 +162,99 @@ const newDraft = (): Draft => ({
 	error: null,
 });
 
+interface MailFrameEntry {
+	readonly html: string;
+	readonly sanitized: SanitizedMailHtml;
+	readonly frame: MailFrame;
+	page: Page;
+}
+
 const uis = new WeakMap<HTMLElement, MailboxUi>();
-const jsonCache = new WeakMap<object, string>();
-const staffJsonCache = new WeakMap<readonly HostedStaffAgent[], string>();
-const routinesJsonCache = new WeakMap<readonly WebRoutine[], string>();
-const teamMembersJsonCache = new WeakMap<object, string>();
+const mailFrames = new WeakMap<MailboxUi, Map<string, MailFrameEntry>>();
+const htmlTextCache = new WeakMap<MailboxUi, Map<string, { readonly html: string; readonly text: string }>>();
+const frameSignals = new WeakMap<MailboxUi, AbortSignal>();
 
-function cachedJson(value: unknown): string {
-	if (!value || typeof value !== "object") return JSON.stringify(value);
-	let cached = jsonCache.get(value);
-	if (cached === undefined) {
-		cached = JSON.stringify(value);
-		jsonCache.set(value, cached);
+function disposeFrames(ui: MailboxUi): void {
+	const frames = mailFrames.get(ui);
+	if (frames) {
+		for (const entry of frames.values()) entry.frame.dispose();
+		frames.clear();
 	}
-	return cached;
+	htmlTextCache.get(ui)?.clear();
 }
 
-function cachedStaffJson(staff: readonly HostedStaffAgent[]): string {
-	let cached = staffJsonCache.get(staff);
-	if (cached === undefined) {
-		cached = JSON.stringify(
-			staff.map((agent) => [agent.id, agent.displayName, agent.employmentStatus, agent.appearance]),
-		);
-		staffJsonCache.set(staff, cached);
+function cachedHtmlText(ui: MailboxUi, key: string, html: string, usedTexts?: Set<string>): string {
+	let cache = htmlTextCache.get(ui);
+	if (!cache) {
+		cache = new Map();
+		htmlTextCache.set(ui, cache);
 	}
-	return cached;
+	const existing = cache.get(key);
+	if (existing && existing.html === html) {
+		usedTexts?.add(key);
+		return existing.text;
+	}
+	const text = mailHtmlToText(html);
+	cache.set(key, { html, text });
+	usedTexts?.add(key);
+	return text;
 }
 
-function cachedRoutinesJson(list: readonly WebRoutine[] | null | undefined): string {
-	if (!list) return "null";
-	let cached = routinesJsonCache.get(list);
-	if (cached === undefined) {
-		cached = JSON.stringify(list.map((routine) => [routine.routineId, routine.status, routine.prompt]));
-		routinesJsonCache.set(list, cached);
+function pruneMailCaches(ui: MailboxUi, usedFrames: Set<string>, usedTexts: Set<string>): void {
+	const frames = mailFrames.get(ui);
+	if (frames) {
+		for (const [frameKey, entry] of frames) {
+			if (usedFrames.has(frameKey)) continue;
+			entry.frame.dispose();
+			frames.delete(frameKey);
+		}
 	}
-	return cached;
+	const texts = htmlTextCache.get(ui);
+	if (texts) {
+		for (const textKey of texts.keys()) {
+			if (!usedTexts.has(textKey)) texts.delete(textKey);
+		}
+	}
 }
 
-function cachedTeamMembersJson(
-	members: readonly { readonly userId: string; readonly displayName: string | null }[] | undefined,
-): string {
-	if (!members) return "null";
-	let cached = teamMembersJsonCache.get(members);
-	if (cached === undefined) {
-		cached = JSON.stringify(members.map((member) => [member.userId, member.displayName]));
-		teamMembersJsonCache.set(members, cached);
+function disposeUi(ui: MailboxUi): void {
+	disposeFrames(ui);
+	const views = manageViews.get(ui);
+	if (views) {
+		views.hooks.dispose();
+		views.post?.dispose();
+		manageViews.delete(ui);
 	}
-	return cached;
 }
-/** A number for each company controller drawn: the company opened again draws afresh, so the cards it keeps are its. */
+
+export function disposeMailbox(container: HTMLElement): void {
+	const ui = uis.get(container);
+	if (ui) disposeUi(ui);
+}
+
+const objectIds = new WeakMap<object, number>();
+let nextObjectId = 0;
+
+function objectId(value: object | null | undefined): number {
+	if (!value) return 0;
+	let id = objectIds.get(value);
+	if (id === undefined) {
+		id = ++nextObjectId;
+		objectIds.set(value, id);
+	}
+	return id;
+}
+
+const countFormatters = new Map<string, Intl.NumberFormat>();
+function formatCount(value: number): string {
+	const locale = presentationLocale();
+	let fmt = countFormatters.get(locale);
+	if (!fmt) {
+		fmt = new Intl.NumberFormat(locale);
+		countFormatters.set(locale, fmt);
+	}
+	return fmt.format(value);
+}
 const controllers = new WeakMap<CompanyController, number>();
 let controllerCount = 0;
 function controllerKey(company: CompanyController): number {
@@ -241,9 +265,6 @@ function controllerKey(company: CompanyController): number {
 	}
 	return key;
 }
-/** The address and Digital Post cards of a page's state, kept so a form being filled survives a redraw: for the company
- * controller, the language and the time zone they were built for. The cards' own parts are drawn for the page as it
- * was last drawn (`page`). Digital Post's card is an owner's or admin's, made once the member is one. */
 interface ManageViews {
 	readonly company: CompanyController;
 	readonly locale: string;
@@ -252,27 +273,28 @@ interface ManageViews {
 	readonly hooks: HooksView;
 	post: DigitalPostView | undefined;
 	page: Page;
-	/** What the cards' own parts were last drawn from: they are drawn again only when it changed. */
 	shown: string;
-	/** The company's routines as the cards read them last, for how each agent answers an address: none before the first
-	 * read, and when it began (`at`). `reading` numbers the reads: one begun later wins over an older one. */
 	routines: { list: readonly WebRoutine[] | null; at: number; reading: number };
+	existingGoogle: { list: readonly ExistingGoogleAccount[] | null; at: number; reading: number };
 }
 const manageViews = new WeakMap<MailboxUi, ManageViews>();
-/** How long a read of the routines stands before the Addresses read them again, as they are drawn. */
+const refusedExistingGoogle = new WeakMap<CompanyController, Set<string>>();
+
+function refusedGoogleSet(company: CompanyController): Set<string> {
+	let refused = refusedExistingGoogle.get(company);
+	if (!refused) {
+		refused = new Set<string>();
+		refusedExistingGoogle.set(company, refused);
+	}
+	return refused;
+}
 const ROUTINES_FRESH_MS = 30_000;
-/** A page's addresses being given to agents, one after another: the last of them. */
 const answerings = new WeakMap<MailboxUi, Promise<void>>();
-/** Who answers an address as the routines said when it was last given or taken on a page, by address, where the
- * addresses could not be read after it: the agents, and the addresses as they were read last (`read`). The line goes
- * by the agents while the addresses are still those, and by the addresses' own word once they are read again. */
 const answeredBy = new WeakMap<
 	MailboxUi,
 	Map<string, { readonly agents: readonly string[]; readonly read: readonly MailAddress[] | undefined }>
 >();
 
-/** The agents who answer an address: as the mail's addresses say, or as the routines said when it was given or taken
- * here and the addresses could not be read since (`answeredBy`), so its line never goes back to what was. */
 function handlersOf(page: Page, address: string): readonly MailAgent[] {
 	const read = page.company.store.get().mail?.addresses;
 	const listed = read?.find((item) => item.address === address)?.handledBy ?? [];
@@ -282,41 +304,20 @@ function handlersOf(page: Page, address: string): readonly MailAgent[] {
 		(staffAgentId) => listed.find((each) => each.staffAgentId === staffAgentId) ?? { staffAgentId },
 	);
 }
-/** The chip of a page whose menu is open (the Write window's `writer` or `from`, an answer's `reply-writer`): a redraw
- * under the menu draws it open. */
 const chipMenus = new WeakMap<MailboxUi, string>();
-/** The press outside a chip's menu that shut it: on that chip, the click that press ends in opens nothing. */
 const chipPresses = new WeakMap<MailboxUi, { readonly chip: string; readonly press: Event }>();
 let toastIds = 0;
 
-/** An email address as the cloud takes one (`qorpera_send_member_mail`), in lower case. */
 const ADDRESS = /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}@([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
-/** How many addresses one email goes to, at most (the same call). */
 const MOST_RECIPIENTS = 10;
 const isAddress = (text: string) => text.length <= 254 && ADDRESS.test(text.toLowerCase());
-/** One entry of a list of who an email goes to, read by its marks. */
 interface Entry {
-	/** The address it points at ("Anna Holm <anna@acme.dk>"), or null when it points at nothing. It alone is the entry's
-	 * recipient, whatever stands beside it: the name may be an address of its own ("old@acme.dk <anna@acme.dk>"), and
-	 * nobody at it is written to. An entry that points at what is no address ("Carl <carl@gmaill>", "Anna <Acme>"), at
-	 * more than one address, or has one more standing after the one it points at, says no clear thing: it is kept here
-	 * whole, as it stands, which is no address, for the member to put right. Whole, so that two such entries are never
-	 * made one ("Anna <Acme>", "Bo <Acme>"). */
 	pointed: string | null;
-	/** The rest, in the order it stands: what is plain, and each aside whole. An aside is a quoted text or a remark in
-	 * round brackets: a name or a note, and never a recipient, whatever it holds and wherever it stands, alone in its
-	 * entry too ('"old@acme.dk"'). */
 	parts: { text: string; aside: boolean }[];
-	/** Where the list goes on after it. */
 	end: number;
 }
 const POINTED = /<([^<>,;\n]*)>/y;
 const PLAIN = /[^,;\n"(<]+/y;
-/** A list of who an email goes to, as its entries. A comma, a semicolon or a line end closes an entry, but not one that
- * stands in an aside: a quoted name keeps its own ('"Holm, Anna" <anna@acme.dk>'), and so does a remark ("(formerly,
- * old@acme.dk)"). Nor is anything in an aside pointed at ('"Former <old@acme.dk>" <anna@acme.dk>' points at anna alone).
- * An aside runs to the mark that closes it, a remark over the remarks it holds. Left open it runs to the end of its
- * line, so what follows an open quote is never read as an entry of its own. */
 function entriesOf(list: string): Entry[] {
 	const entries: Entry[] = [];
 	let pointed: string[] = [];
@@ -345,7 +346,6 @@ function entriesOf(list: string): Entry[] {
 			let open = 1;
 			while (open && stop < list.length && list[stop] !== "\n") {
 				const inside = list[stop];
-				// A backslash takes the mark after it as it stands.
 				stop += inside === "\\" && stop + 1 < list.length && list[stop + 1] !== "\n" ? 2 : 1;
 				if (inside === (mark === "(" ? ")" : '"')) open -= 1;
 				else if (inside === "(" && mark === "(") open += 1;
@@ -361,10 +361,8 @@ function entriesOf(list: string): Entry[] {
 			const plain = list.slice(at, stop);
 			const last = parts.at(-1);
 			if (address) pointed.push(address);
-			// What is plain stays one text, so a pointed bracket that closes nothing stays in its word ("<anna@acme.dk").
 			else if (last && !last.aside) last.text += plain;
 			else parts.push({ text: plain, aside: false });
-			// The name stands before its address. An address after it is nobody's name: one more recipient, or none.
 			if (!address && pointed.length && plain.includes("@")) unclear = true;
 		}
 		at = stop;
@@ -372,9 +370,6 @@ function entriesOf(list: string): Entry[] {
 	close(list.length, list.length);
 	return entries;
 }
-/** What is typed for who an email goes to, as its recipients. An entry that points at its address is that address
- * alone. In one that points at nothing each address is a recipient, and what stands between is kept as the name it was
- * typed as ("Nordlys Energi"), an aside whole: no address, so a chip that says so. */
 function asRecipients(text: string): string[] {
 	const found: string[] = [];
 	for (const entry of entriesOf(text)) {
@@ -382,7 +377,6 @@ function asRecipients(text: string): string[] {
 			found.push(entry.pointed);
 			continue;
 		}
-		// An aside is one word, and its first mark keeps it from being an address.
 		const words = entry.parts.flatMap((part) =>
 			part.aside ? [part.text.trim()] : part.text.split(/\s+/).filter(Boolean),
 		);
@@ -399,12 +393,6 @@ function asRecipients(text: string): string[] {
 	}
 	return found;
 }
-/** A list pasted into the member's own email, as its recipients. Only an address can be sent to there, so the name
- * beside one is left out. An entry that points at its address is that address alone. One that points at nothing and
- * has an address outside an aside is that address ("mailto:bo@acme.dk", "Bo Berg bo@acme.dk"): the name and the asides
- * beside it are left out, and whatever else has an `@` there is kept with it, right or wrong. An entry with no address
- * in it has nothing to stand for it: it is kept whole, as it stands, with what tells it from another ("Anna (Acme)",
- * "Anna (Beta)"). So no entry is dropped, and no two are made one: what is no address becomes a chip that says so. */
 function pastedRecipients(text: string): string[] {
 	const found: string[] = [];
 	for (const entry of entriesOf(text)) {
@@ -428,24 +416,29 @@ function pastedRecipients(text: string): string[] {
 	return found;
 }
 
-/** The calls behind the company's mail addresses and its Digital Post key. */
+export type { ExistingGoogleAccount };
+
+export interface GoogleMailboxCalls {
+	readonly begin: (signal: AbortSignal, mailboxId?: string) => Promise<string>;
+	readonly finish: (outcome: HostedConnectorReturn, signal: AbortSignal) => Promise<unknown>;
+	readonly pause: (mailboxId: string, paused: boolean, signal?: AbortSignal) => Promise<void>;
+	readonly existing?: (signal: AbortSignal) => Promise<readonly ExistingGoogleAccount[]>;
+	readonly connectExisting?: (secretId: string, signal: AbortSignal) => Promise<unknown>;
+	readonly go: (url: string) => void;
+}
+
 export interface MailboxManage {
 	readonly hooks: HooksClient;
 	readonly digitalPost: DigitalPostClient;
-	/** The routines behind "who answers an address": an agent answers one through a routine that starts on its mail.
-	 * Without them, and the member's accounts, who answers an address is only shown. */
+	readonly google?: GoogleMailboxCalls;
 	readonly routines?: Pick<WebRoutines, "list" | "open" | "payer" | "save" | "setEnabled">;
-	/** The signed-in member's own model accounts: such a routine runs on one of them. */
 	readonly accounts?: (signal: AbortSignal) => Promise<NativeExecutionConnections>;
 }
 
 export interface MailboxOptions {
-	/** Where the company's addresses are made and Digital Post is connected, by an owner or admin. */
 	readonly manage?: () => MailboxManage;
 }
 
-/** Draws the Mailbox page `name` into `container` (views/interface.ts routes it here); `moveFocus` names the control
- * that takes the focus once it is drawn (`show`). */
 export function renderMailbox(
 	container: HTMLElement,
 	company: CompanyController,
@@ -456,6 +449,7 @@ export function renderMailbox(
 	const profileId = company.profile.profileId;
 	let ui = uis.get(container);
 	if (!ui || ui.profileId !== profileId) {
+		if (ui) disposeUi(ui);
 		ui = {
 			profileId,
 			tab: "inbox",
@@ -464,6 +458,7 @@ export function renderMailbox(
 			letterAgent: null,
 			search: "",
 			expanded: {},
+			blockedLink: null,
 			writing: false,
 			write: newDraft(),
 			replies: {},
@@ -475,13 +470,25 @@ export function renderMailbox(
 			addHow: "",
 			pendingHow: {},
 			postOpen: false,
+			google: "closed",
+			googleLinking: null,
+			googleError: null,
 			howDrafts: {},
+			unsubscribeLinks: {},
+			acting: null,
 			busy: false,
 			error: null,
 			toast: null,
 			pendingFocus: null,
+			uiVersion: 0,
 		};
 		uis.set(container, ui);
+	}
+	if (frameSignals.get(ui) !== company.signal) {
+		if (frameSignals.has(ui)) disposeUi(ui);
+		frameSignals.set(ui, company.signal);
+		if (company.signal.aborted) disposeUi(ui);
+		else company.signal.addEventListener("abort", () => disposeUi(ui), { once: true });
 	}
 	const state = company.store.get();
 	const mail = state.mail;
@@ -490,9 +497,10 @@ export function renderMailbox(
 		return shown instanceof HTMLElement && shown.dataset.interface === name && shown.dataset.profile === profileId;
 	};
 	const redraw = (focus?: string) => {
+		ui.uiVersion += 1;
 		if (stillShown()) renderMailbox(container, company, name, options, focus);
 	};
-	const request = ui.tab === "sent" ? SENT : INBOX;
+	const request = tabRequest(ui.tab);
 	const lists = ui.tab === "addresses" ? [] : [request];
 	const threads = ui.open ? [ui.open] : [];
 	const letters = ui.letter ? [ui.letter] : [];
@@ -500,6 +508,8 @@ export function renderMailbox(
 		const latestState = company.store.get();
 		const latestMail = latestState.mail;
 		const latestDigitalPost = latestMail ? digitalPostOf(latestMail) : null;
+		const views = manageViews.get(ui);
+		const activeReply = ui.open ? ui.replies[ui.open] : undefined;
 		return JSON.stringify([
 			profileId,
 			controllerKey(company),
@@ -508,34 +518,67 @@ export function renderMailbox(
 			presentationTimeZone(),
 			new Date().toDateString(),
 			name,
-			{ ...ui, toast: ui.toast?.id ?? null },
-			// The addresses whose lines still go by what the routines said (`answeredBy`): a new read of the addresses
-			// draws them from it, also when it reads the same as the last one.
+			ui.uiVersion,
+			ui.tab,
+			ui.open,
+			ui.letter,
+			ui.letterAgent,
+			ui.search,
+			objectId(ui.expanded),
+			ui.blockedLink?.message ?? null,
+			ui.blockedLink?.href ?? null,
+			ui.writing,
+			objectId(ui.write),
+			ui.write.writer,
+			ui.write.from,
+			ui.write.error,
+			objectId(ui.replies),
+			activeReply
+				? [objectId(activeReply), activeReply.kind, activeReply.writer, activeReply.from, activeReply.error]
+				: null,
+			ui.changing,
+			ui.answering ? [ui.answering.address, ui.answering.agent, ui.answering.on] : null,
+			objectId(ui.answerErrors),
+			ui.addAgent,
+			ui.addHow !== "",
+			objectId(ui.pendingHow),
+			ui.postOpen,
+			ui.google,
+			ui.googleLinking,
+			ui.googleError,
+			objectId(ui.howDrafts),
+			objectId(ui.unsubscribeLinks),
+			ui.acting,
+			ui.busy,
+			ui.error,
+			ui.toast?.id ?? null,
 			[...(answeredBy.get(ui) ?? [])].map(([address, kept]) => [
 				address,
-				kept.agents,
+				kept.agents.join(","),
 				kept.read === latestMail?.addresses,
 			]),
-			// How each agent answers an address, as its routine says.
-			cachedRoutinesJson(manageViews.get(ui)?.routines.list),
+			objectId(views?.routines.list),
+			objectId(views?.existingGoogle.list),
 			latestState.team?.capabilities.write === true,
 			latestState.team?.capabilities.authorize === true,
-			cachedTeamMembersJson(latestState.team?.members),
+			objectId(latestState.team?.members),
 			company.cofounderId() ?? null,
-			cachedStaffJson(latestState.staff),
+			objectId(latestState.staff),
 			latestMail && latestDigitalPost
 				? [
-						cachedJson(latestMail.addresses),
-						cachedJson(latestMail.waiting),
-						cachedJson(latestMail.answers),
-						lists.map((each) => cachedJson(latestMail.lists[mailListKey(each)] ?? null)),
+						objectId(latestMail.addresses),
+						objectId(latestMail.waiting),
+						objectId(latestMail.answers),
+						objectId(latestMail.blockedSenders),
+						latestMail.blockedSendersFailed === true,
+						lists.map((each) => objectId(latestMail.lists[mailListKey(each)])),
 						threads.map((thread) => [
-							cachedJson(latestMail.threads[thread] ?? null),
-							cachedJson(mailSummary(company, thread) ?? null),
+							objectId(latestMail.threads[thread]),
+							objectId(mailSummary(company, thread)),
 						]),
-						cachedJson(latestDigitalPost.connection ?? null),
-						cachedJson(latestDigitalPost.letters),
-						letters.map((letter) => cachedJson(latestDigitalPost.open[letter] ?? null)),
+						objectId(latestDigitalPost.connection),
+						objectId(latestDigitalPost.letters),
+						letters.map((letter) => objectId(latestDigitalPost.open[letter])),
 					]
 				: null,
 		]);
@@ -567,7 +610,10 @@ export function renderMailbox(
 		ui.pendingFocus = null;
 	}
 	const targetFocus = moveFocus ?? ui.pendingFocus?.target;
-	show(container, key, () => settle(container.firstElementChild, drawPage(page)), targetFocus);
+	if (googleReturn?.signIn.companyId === profileId.toLowerCase()) void finishGoogle(page);
+	if (!isShown(container, key) && !patchOpenThread(container, page, key, targetFocus)) {
+		show(container, key, () => settle(container.firstElementChild, drawPage(page)), targetFocus);
+	}
 	if (targetFocus !== undefined) {
 		const waitingForThread = ui.open !== null && mail?.threads[ui.open] === undefined;
 		const drawn = [...container.querySelectorAll<HTMLElement>("[data-focus-key]")].some(
@@ -576,10 +622,11 @@ export function renderMailbox(
 		ui.pendingFocus = waitingForThread && !drawn ? { target: targetFocus, carried: document.activeElement } : null;
 	}
 	CompanyMail.of(company)?.watch(lists, threads, stillShown, letters);
+	if (ui.tab === "addresses" && mail && mail.blockedSenders === undefined && !mail.blockedSendersFailed) {
+		void CompanyMail.of(company)?.readBlockedSenders();
+	}
 }
 
-/** Marks what `drawn` shows that `before` showed too, so only what is new on screen moves in: a letter typed in the
- * search field, or an answer on its way, redraws the page without setting every line in motion again. */
 function settle(before: Element | null, drawn: HTMLElement): HTMLElement {
 	if (!before?.matches(".mailbox")) return drawn;
 	const body = (root: Element) => {
@@ -607,7 +654,6 @@ interface Page {
 
 const canWrite = (page: Page) => page.company.store.get().team?.capabilities.write === true;
 
-/** An agent's name as the company knows it now, else as the mail named it. */
 function agentName(page: Page, agentId: string | undefined, given?: string): string {
 	return page.company.staffById(agentId)?.displayName || given || t("An agent");
 }
@@ -617,7 +663,6 @@ function activeAgent(page: Page, agentId: string | undefined): HostedStaffAgent 
 	return agent?.employmentStatus === "active" ? agent : undefined;
 }
 
-/** The agents at work, the Co-Founder first and the rest by name. */
 function agentsAtWork(page: Page): HostedStaffAgent[] {
 	const cofounder = page.company.cofounderId();
 	return page.company.store
@@ -630,35 +675,52 @@ function figure(page: Page, agentId: string | undefined, given: string | undefin
 	return agentFigure(page.company.staffById(agentId), given ?? "", { size });
 }
 
-/** A member's name as the company knows it now, else as the mail named them. */
-function memberName(page: Page, member: MailMember): string {
-	const known = page.company.store.get().team?.members.find((each) => each.userId === member.userId)?.displayName;
+interface ListRenderContext {
+	readonly locale: ReturnType<typeof presentationLocale>;
+	readonly timeZone: string | undefined;
+	readonly today: string;
+	readonly asked: string;
+	readonly membersById: ReadonlyMap<string, string | null>;
+}
+
+function makeListContext(page: Page): ListRenderContext {
+	const locale = presentationLocale();
+	const timeZone = timeZoneOption().timeZone;
+	const today = presentationDay(new Date(), timeZone);
+	const asked = page.ui.search.trim().toLocaleLowerCase(locale);
+	const membersById = new Map<string, string | null>();
+	for (const member of page.company.store.get().team?.members ?? []) {
+		membersById.set(member.userId, member.displayName);
+	}
+	return { locale, timeZone, today, asked, membersById };
+}
+
+function memberName(page: Page, member: MailMember, membersById?: ReadonlyMap<string, string | null>): string {
+	const known = membersById
+		? membersById.get(member.userId)
+		: page.company.store.get().team?.members.find((each) => each.userId === member.userId)?.displayName;
 	return known || member.name || t("A member");
 }
 
-/** Who sent a member's own email, as a line says it: "You" to the one who did. */
-function memberLabel(page: Page, member: MailMember): string {
-	return member.userId === page.company.userId ? t("You") : memberName(page, member);
+function memberLabel(page: Page, member: MailMember, membersById?: ReadonlyMap<string, string | null>): string {
+	return member.userId === page.company.userId ? t("You") : memberName(page, member, membersById);
 }
 
-/** The picture of the member who sent an email themself, where an agent's figure stands for an agent's. */
-function memberFace(page: Page, member: MailMember): HTMLElement {
-	return personAvatar(memberName(page, member), member.userId);
+function memberFace(page: Page, member: MailMember, membersById?: ReadonlyMap<string, string | null>): HTMLElement {
+	return personAvatar(memberName(page, member, membersById), member.userId);
 }
 
-/** Words from outside the company: set as text, with the title that says where they came from. */
 function outside(text: string, tag: keyof HTMLElementTagNameMap = "span", className?: string): HTMLElement {
 	return h(tag, { ...(className ? { class: className } : {}), title: t("From outside the company") }, text);
 }
 
-/** When a line's mail came: the time today, else the day (with the year, from another year). */
-function when(at: string): string {
+function when(at: string, ctx?: Pick<ListRenderContext, "locale" | "timeZone" | "today">): string {
 	const date = new Date(at);
 	if (Number.isNaN(date.getTime())) return "";
-	const locale = presentationLocale();
-	const timeZone = timeZoneOption().timeZone;
+	const locale = ctx?.locale ?? presentationLocale();
+	const timeZone = ctx ? ctx.timeZone : timeZoneOption().timeZone;
 	const day = presentationDay(date, timeZone);
-	const today = presentationDay(new Date(), timeZone);
+	const today = ctx?.today ?? presentationDay(new Date(), timeZone);
 	if (day === today) return formatPresentationDate(date, "time", locale, timeZone);
 	return formatPresentationDate(
 		date,
@@ -668,10 +730,15 @@ function when(at: string): string {
 	);
 }
 
-/** Says what just happened at the foot of the page; `moveFocus` names the control that then has the focus. */
-function say(page: Page, text: string, agent: string | null, moveFocus?: string): void {
+function say(
+	page: Page,
+	text: string,
+	agent: string | null,
+	moveFocus?: string,
+	action?: { readonly label: string; readonly run: () => void },
+): void {
 	const id = ++toastIds;
-	page.ui.toast = { text, agent, id };
+	page.ui.toast = { text, agent, id, ...(action ? { action } : {}) };
 	page.redraw(moveFocus);
 	const { signal } = page.company;
 	if (signal.aborted) return;
@@ -685,12 +752,12 @@ function say(page: Page, text: string, agent: string | null, moveFocus?: string)
 	signal.addEventListener("abort", stop, { once: true });
 }
 
-// The page --------------------------------------------------------------------------------------------------------
-
 function drawPage(page: Page): HTMLElement {
 	const { ui, company } = page;
 	const mail = company.store.get().mail;
 	const off = mail !== undefined && !mailShown(mail);
+	const usedFrames = new Set<string>();
+	const usedTexts = new Set<string>();
 	const body = !mail
 		? spinner(t("Reading the mail"))
 		: off
@@ -698,13 +765,14 @@ function drawPage(page: Page): HTMLElement {
 			: ui.letter
 				? letterView(page, ui.letter)
 				: ui.open
-					? threadView(page, ui.open)
+					? threadView(page, ui.open, usedFrames, usedTexts)
 					: ui.tab === "addresses"
 						? addressesView(page)
 						: listView(page);
+	pruneMailCaches(ui, usedFrames, usedTexts);
 	const reading = mail !== undefined && !off && (ui.letter !== null || ui.open !== null);
 	const writing = ui.writing && canWrite(page) && mail !== undefined && !off;
-	return h(
+	const root = h(
 		"section",
 		{
 			class: `mailbox${reading ? " is-reading" : ""}${writing ? " is-writing" : ""}`,
@@ -732,18 +800,26 @@ function drawPage(page: Page): HTMLElement {
 			),
 		),
 		writing ? writePanel(page) : null,
-		ui.toast ? toast(page, ui.toast.text, ui.toast.agent) : null,
+		ui.toast ? toast(page, ui.toast) : null,
 	);
+	if (ui.open && ui.letter === null && mail && !off) {
+		const read = mail.threads[ui.open];
+		if (read?.status === "ready") {
+			threadPatchStates.set(root, computeThreadPatchState(page, ui.open, mailSummary(company, ui.open), read));
+		}
+	}
+	return root;
 }
 
-/** Write and the folders, at the side as a mail app has them. */
 function side(page: Page): HTMLElement {
 	const { ui } = page;
 	const waiting = waitingItems(page).length;
 	const tabs: readonly [Tab, string, string][] = [
 		["inbox", t("Inbox"), "inbox"],
-		// The paper plane is drawn once, under the name the approval settings gave it.
+		["starred", t("Starred"), "star"],
+		["archived", t("Archived"), "archive"],
 		["sent", t("Sent"), "external_communication"],
+		["trash", t("Trash"), "trash"],
 		["addresses", t("Addresses"), "at"],
 	];
 	return h(
@@ -758,7 +834,6 @@ function side(page: Page): HTMLElement {
 						title: t("Write"),
 						"data-focus-key": "write",
 						onclick: () => {
-							// A new email is nobody's; one being written keeps the writer it was given.
 							const { to, subject, text } = ui.write;
 							if (!to.typed && !to.chips.length && !subject && !text) ui.write.writer = null;
 							ui.writing = true;
@@ -786,6 +861,7 @@ function side(page: Page): HTMLElement {
 							ui.open = null;
 							ui.letter = null;
 							ui.changing = null;
+							ui.blockedLink = null;
 							page.redraw(`tab:${tab}`);
 						},
 					},
@@ -804,7 +880,6 @@ function side(page: Page): HTMLElement {
 	);
 }
 
-/** The search field across the top; Addresses, which has nothing to search, shows its name there. */
 function bar(page: Page): HTMLElement {
 	const { ui } = page;
 	return h(
@@ -828,8 +903,8 @@ function bar(page: Page): HTMLElement {
 							ui.search = field.value;
 							ui.open = null;
 							ui.letter = null;
+							ui.blockedLink = null;
 							if (!wasReading && page.updateSearch?.()) return;
-							// What the new words find is read from its top, not from where the old list was left.
 							const list = field.closest(".mailbox")?.querySelector(".mailbox-scroll");
 							if (list) list.scrollTop = 0;
 							page.redraw();
@@ -839,17 +914,32 @@ function bar(page: Page): HTMLElement {
 	);
 }
 
-function toast(page: Page, text: string, agent: string | null): HTMLElement {
+function toast(page: Page, item: MailboxToast): HTMLElement {
 	return h(
 		"div",
 		{ class: "mailbox-toast", role: "status" },
-		agent ? figure(page, agent, undefined, 28) : null,
-		h("span", null, text),
+		item.agent ? figure(page, item.agent, undefined, 28) : null,
+		h("span", null, item.text),
+		item.action
+			? h(
+					"button",
+					{
+						type: "button",
+						class: "mailbox-toast-action",
+						onclick: () => {
+							const run = item.action?.run;
+							page.ui.toast = null;
+							page.redraw();
+							run?.();
+						},
+					},
+					item.action.label,
+				)
+			: null,
 	);
 }
 
 function noAddress(page: Page): HTMLElement {
-	// The first address is an owner's or admin's to make.
 	const views = page.company.store.get().team?.capabilities.authorize === true ? manageOf(page) : null;
 	return h(
 		"div",
@@ -858,20 +948,15 @@ function noAddress(page: Page): HTMLElement {
 		h("p", null, t("Make one, and pick the agent who answers what comes in.")),
 		h("p", null, t("Letters from public authorities come here too, once Digital Post is connected.")),
 		views
-			? h("div", { class: "mailbox-manage" }, views.hooks.el)
+			? h("div", { class: "mailbox-manage" }, views.hooks.el, googleList(page))
 			: h("p", { class: "mailbox-muted" }, t("An owner or admin makes the company's addresses.")),
 	);
 }
 
-/** The company's mail addresses as lines, each with who answers it, which an owner or admin adds, pauses, removes and
- * gives to an agent, and Digital Post for them to connect. None where the page was given no calls for them. A change
- * reads the company's mail again, so a new address shows at once. */
 function manageOf(page: Page): ManageViews | null {
 	const { company, ui, options } = page;
 	if (!options.manage) return null;
 	let views = manageViews.get(ui);
-	// The company opened again (a new controller, the old one stopped), a new language or a new time zone: the cards
-	// are built again.
 	if (
 		views &&
 		(views.company !== company ||
@@ -888,7 +973,6 @@ function manageOf(page: Page): ManageViews | null {
 	const changed = () => void CompanyMail.of(company)?.reread();
 	if (!views) {
 		const calls = options.manage();
-		// The cards' own parts are drawn for the page as it stands when they are drawn.
 		const drawn = () => manageViews.get(ui)?.page ?? page;
 		views = {
 			company,
@@ -899,6 +983,7 @@ function manageOf(page: Page): ManageViews | null {
 			shown: "",
 			post: undefined,
 			routines: { list: null, at: 0, reading: 0 },
+			existingGoogle: { list: null, at: 0, reading: 0 },
 			hooks: new HooksView(calls.hooks, company.signal, {
 				access,
 				kinds: ["mailbox"],
@@ -906,11 +991,21 @@ function manageOf(page: Page): ManageViews | null {
 				changed,
 				card: (hook) => answerer(drawn(), calls, hook),
 				form: () => newAnswerer(drawn(), calls),
-				// An address's line says no more than who answers it: a paused one says so.
-				state: (hook) => (hook.status === "paused" ? t("Paused") : null),
-				// Adding an address comes first, with Digital Post beside it: its card opens under them.
+				state: (hook) => {
+					const google = googleOf(drawn(), hook);
+					return hook.status === "paused" ? t("Paused") : google ? googleState(google) : null;
+				},
+				mark: (hook) => (googleOf(drawn(), hook) ? googleMark() : null),
+				note: (hook) =>
+					googleOf(drawn(), hook)?.state === "sign_in_again" ? t("Google asked you to sign in again") : null,
+				action: (hook) => googleAction(drawn(), calls, hook),
+				removal: (hook) =>
+					googleOf(drawn(), hook)
+						? t("Remove {name}? Mail stops coming in from Google. The mail already brought in stays.", {
+								name: hook.email ?? hook.name,
+							})
+						: null,
 				top: { beside: () => postPill(drawn()), below: () => postCard(drawn()) },
-				// The new address goes to the agent its form named, with the words on how it answers.
 				added: (hook) => {
 					const now = drawn();
 					const agent = now.ui.addAgent;
@@ -928,25 +1023,25 @@ function manageOf(page: Page): ManageViews | null {
 	views.page = page;
 	if (access.canManage())
 		views.post ??= new DigitalPostView(views.calls.digitalPost, company.signal, { access, changed });
-	// How each agent answers is in its routine: read once the member may change it, and again when that read is old.
 	if (assigns(page, views.calls) && Date.now() - views.routines.at > ROUTINES_FRESH_MS) void readRoutines(page);
+	if (access.canManage() && views.calls.google?.existing && Date.now() - views.existingGoogle.at > ROUTINES_FRESH_MS)
+		void readExistingGoogle(page);
 	views.hooks.update();
-	// Who answers an address is the mail's to say: its lines are drawn again when that, or what the member is doing
-	// about it, changed. A form being filled is otherwise left alone.
 	const state = company.store.get();
 	const shown = JSON.stringify([
-		cachedJson(state.mail?.addresses ?? null),
-		(state.mail?.addresses ?? []).map((address) => handlersOf(page, address.address)),
-		ui.answering,
-		ui.answerErrors,
+		objectId(state.mail?.addresses),
+		(state.mail?.addresses ?? []).map((address) =>
+			handlersOf(page, address.address).map((each) => each.staffAgentId),
+		),
+		ui.answering ? [ui.answering.address, ui.answering.agent, ui.answering.on] : null,
+		objectId(ui.answerErrors),
 		ui.addAgent,
-		// Whether each agent has words on how it answers, which its menu says.
-		cachedRoutinesJson(views.routines.list),
+		objectId(views.routines.list),
 		ui.addHow !== "",
 		ui.postOpen,
 		views.post !== undefined,
 		assigns(page, views.calls),
-		cachedStaffJson(state.staff),
+		objectId(state.staff),
 	]);
 	if (views.shown !== shown) {
 		views.shown = shown;
@@ -956,67 +1051,77 @@ function manageOf(page: Page): ManageViews | null {
 	return views;
 }
 
-// The lists ---------------------------------------------------------------------------------------------------------
-
-/** The sends waiting for a person, without those this member has just answered. */
 function waitingItems(page: Page): readonly MailWaitingItem[] {
 	const mail = page.company.store.get().mail;
 	return (mail?.waiting ?? []).filter((item) => !mail?.answers[item.reviewId]?.answered);
 }
 
-function matches(search: string, ...words: (string | undefined)[]): boolean {
-	if (!search) return true;
-	const locale = presentationLocale();
-	const asked = search.trim().toLocaleLowerCase(locale);
-	if (!asked) return true;
-	return words.some((word) => word?.toLocaleLowerCase(locale).includes(asked));
+function matches(ctx: ListRenderContext, ...words: (string | undefined)[]): boolean {
+	if (!ctx.asked) return true;
+	return words.some((word) => word?.toLocaleLowerCase(ctx.locale).includes(ctx.asked));
 }
 
 function listView(page: Page): HTMLElement {
 	const { ui, company } = page;
 	const mail = company.store.get().mail;
-	const request = ui.tab === "sent" ? SENT : INBOX;
+	const request = tabRequest(ui.tab);
 	const list = mailList(company, request);
 	if (!list) return spinner(t("Reading the mail"));
-	// An answered send keeps its line until the waiting list is read again, while it slides away (`is-leaving`).
+	const ctx = makeListContext(page);
 	const waiting = ui.tab === "inbox" ? (mail?.waiting ?? []) : [];
 	const waitingThreads = new Set(waiting.flatMap((item) => (item.thread ? [item.thread] : [])));
 	const summaries = new Map(list.threads.map((item) => [item.thread, item]));
 	const waitingRows = waiting
 		.filter((item) => {
 			const summary = item.thread ? summaries.get(item.thread) : undefined;
-			return matches(ui.search, item.subject, item.snippet, ...item.to, summary?.fromName, summary?.fromAddress);
+			return matches(ctx, item.subject, item.snippet, ...item.to, summary?.fromName, summary?.fromAddress);
 		})
-		.map((item) => waitingLine(page, item, item.thread ? summaries.get(item.thread) : undefined));
+		.map((item) => waitingLine(page, item, item.thread ? summaries.get(item.thread) : undefined, ctx));
 	const rest = list.threads.filter(
 		(item) =>
 			!waitingThreads.has(item.thread) &&
-			matches(ui.search, item.fromName, item.fromAddress, item.subject, item.snippet, item.address),
+			matches(ctx, item.fromName, item.fromAddress, item.subject, item.snippet, item.address),
 	);
-	// Digital Post's letters join the Inbox by when they came, as far back as its threads are read.
 	const oldest = list.next ? list.threads.at(-1)?.lastAt : undefined;
+	const oldestMs = oldest === undefined ? undefined : Date.parse(oldest);
 	const letters =
 		ui.tab === "inbox"
 			? digitalPostOf(mail).letters.filter(
 					(letter) =>
-						(oldest === undefined || Date.parse(letter.received) >= Date.parse(oldest)) &&
-						matches(ui.search, letter.sender, letter.title, letter.snippet, letter.caseId),
+						(oldestMs === undefined || Date.parse(letter.received) >= oldestMs) &&
+						matches(ctx, letter.sender, letter.title, letter.snippet, letter.caseId),
 				)
 			: [];
 	const rows = [
-		...rest.map((item) => ({ at: Date.parse(item.lastAt), row: threadLine(page, item) })),
-		...letters.map((letter) => ({ at: Date.parse(letter.received), row: letterLine(page, letter) })),
+		...rest.map((item) => ({ at: Date.parse(item.lastAt), row: threadLine(page, item, ctx) })),
+		...letters.map((letter) => ({ at: Date.parse(letter.received), row: letterLine(page, letter, ctx) })),
 	]
 		.sort((a, b) => b.at - a.at)
 		.map((entry) => entry.row);
+	const google = ui.tab === "inbox" ? googleLine(page) : null;
 	if (list.status === "ready" && !rows.length && !waitingRows.length && !list.next) {
 		if (ui.search.trim()) return h("p", { class: "mailbox-none" }, t("No mail matches."));
 		if (ui.tab === "sent") return h("p", { class: "mailbox-none" }, t("Nothing has been sent yet."));
-		return fresh(page, mail?.addresses ?? []);
+		if (ui.tab === "starred") return h("p", { class: "mailbox-none" }, t("No starred emails."));
+		if (ui.tab === "archived") return h("p", { class: "mailbox-none" }, t("No archived emails."));
+		if (ui.tab === "trash") return h("p", { class: "mailbox-none" }, t("Trash is empty."));
+		const empty = fresh(page, mail?.addresses ?? []);
+		return google ? h("div", { class: "mailbox-list" }, google, empty) : empty;
 	}
+	const sectionLabel =
+		ui.tab === "sent"
+			? t("Sent")
+			: ui.tab === "starred"
+				? t("Starred")
+				: ui.tab === "archived"
+					? t("Archived")
+					: ui.tab === "trash"
+						? t("Trash")
+						: t("Everything else");
 	return h(
 		"div",
 		{ class: "mailbox-list" },
+		google,
 		waitingRows.length
 			? h(
 					"section",
@@ -1027,7 +1132,7 @@ function listView(page: Page): HTMLElement {
 			: null,
 		h(
 			"section",
-			{ "aria-label": ui.tab === "sent" ? t("Sent") : t("Everything else") },
+			{ "aria-label": sectionLabel },
 			waitingRows.length && rows.length ? h("h2", { class: "mailbox-section" }, t("Everything else")) : null,
 			list.status === "error" && !list.threads.length
 				? notice(
@@ -1099,7 +1204,6 @@ function olderButton(page: Page, list: MailList, request: MailListRequest): HTML
 	);
 }
 
-/** Who a thread is with: the outside party, and the agent too once the company has written in it. */
 function partyText(summary: MailThreadSummary): string {
 	return summary.fromName || summary.fromAddress || t("Unknown sender");
 }
@@ -1108,7 +1212,6 @@ function accountSite(account: MailAccount | undefined): string {
 	return account && !account.unknown && account.site ? account.site : t("unknown account");
 }
 
-/** Who last used an account, as its mail says; the handler of the mail may be another agent. */
 function accountUse(page: Page, account: MailAccount): string {
 	const used = account.unknown ? undefined : account.lastUsedBy;
 	return used ? t("{name} used the account", { name: agentName(page, used) }) : t("Not known who used the account");
@@ -1117,27 +1220,159 @@ function accountUse(page: Page, account: MailAccount): string {
 function openThread(page: Page, thread: string): void {
 	page.ui.open = thread;
 	page.ui.note = "";
+	page.ui.blockedLink = null;
 	page.redraw("back");
 }
 
-/** A click anywhere on a line opens it, as in a mail app; the button inside is what the keyboard reaches. */
 function wholeLine(open: () => void): (event: MouseEvent) => void {
 	return (event) => {
 		if (!(event.target as Element).closest("button, a")) open();
 	};
 }
 
-/** Between a subject and the start of the text. Its own element, so the phone layout can set the text on a line of
- * its own without it. */
 const dash = () => h("span", { class: "mailbox-dash" }, " — ");
 
-function threadLine(page: Page, summary: MailThreadSummary): HTMLElement {
+async function runThreadAction(
+	page: Page,
+	thread: string,
+	action: MailThreadAction,
+	options: { readonly closeAfter?: boolean } = {},
+): Promise<void> {
+	const reader = CompanyMail.of(page.company);
+	if (!reader || page.company.signal.aborted) return;
+	page.ui.error = null;
+	if (options.closeAfter && page.ui.open === thread) {
+		page.ui.open = null;
+		page.redraw();
+	}
+	try {
+		await reader.updateThreads([thread], action);
+		if (page.company.signal.aborted) return;
+		if (action === "trash") {
+			say(page, t("Moved to Trash"), null, undefined, {
+				label: t("Undo"),
+				run: () => void runThreadAction(page, thread, "restore"),
+			});
+		} else if (action === "restore" || action === "unarchive") {
+			say(page, t("Moved back to Inbox"), null);
+		} else if (action === "archive") {
+			say(page, t("Archived"), null, undefined, {
+				label: t("Undo"),
+				run: () => void runThreadAction(page, thread, "unarchive"),
+			});
+		}
+	} catch (error) {
+		if (page.company.signal.aborted) return;
+		page.ui.error = describeError(error);
+		page.redraw();
+	}
+}
+
+async function runUnsubscribe(page: Page, thread: string, deliveryId?: string): Promise<void> {
+	const reader = CompanyMail.of(page.company);
+	if (!reader || page.ui.acting || page.company.signal.aborted) return;
+	page.ui.acting = `unsub:${thread}`;
+	page.ui.error = null;
+	page.redraw();
+	try {
+		const outcome = await reader.unsubscribe(thread, deliveryId);
+		page.ui.acting = null;
+		if (page.company.signal.aborted) return;
+		if (outcome.status === "browser_required") {
+			const link = outcome.urls?.[0] ?? outcome.url;
+			if (link) page.ui.unsubscribeLinks = { ...page.ui.unsubscribeLinks, [thread]: link };
+			say(page, t("Open the sender's page to finish unsubscribing"), null);
+			return;
+		}
+		say(page, t("Unsubscribe requested"), null);
+	} catch (error) {
+		page.ui.acting = null;
+		if (page.company.signal.aborted) return;
+		page.ui.error = describeError(error);
+		page.redraw();
+	}
+}
+
+async function runBlockSender(page: Page, sender: string, block: boolean, closeThread?: string): Promise<void> {
+	const reader = CompanyMail.of(page.company);
+	if (!reader || page.ui.acting || page.company.signal.aborted) return;
+	if (block) {
+		const confirmed = await confirmDialog(
+			t("Block {sender}? Future emails from this sender go to Trash, and existing conversations move to Trash.", {
+				sender,
+			}),
+			t("Block sender"),
+			true,
+			undefined,
+			page.company.signal,
+		);
+		if (!confirmed || page.company.signal.aborted) return;
+	}
+	page.ui.acting = `block:${sender}`;
+	page.ui.error = null;
+	page.redraw();
+	try {
+		if (block) {
+			const outcome = await reader.blockSender(sender, true);
+			page.ui.acting = null;
+			if (page.company.signal.aborted) return;
+			if (closeThread && page.ui.open === closeThread) page.ui.open = null;
+			const exactUndo = outcome.trashedThreads.length === outcome.trashedCount;
+			say(page, t("Blocked {sender}", { sender }), null, undefined, {
+				label: exactUndo ? t("Undo") : t("Unblock"),
+				run: () => {
+					void (async () => {
+						if (page.company.signal.aborted) return;
+						try {
+							await reader.unblockSender(sender);
+							if (page.company.signal.aborted) return;
+							if (exactUndo) {
+								for (let offset = 0; offset < outcome.trashedThreads.length; offset += 50) {
+									if (page.company.signal.aborted) return;
+									await reader.updateThreads(outcome.trashedThreads.slice(offset, offset + 50), "restore");
+								}
+								for (let offset = 0; offset < outcome.trashedArchivedThreads.length; offset += 50) {
+									if (page.company.signal.aborted) return;
+									await reader.updateThreads(
+										outcome.trashedArchivedThreads.slice(offset, offset + 50),
+										"archive",
+									);
+								}
+							}
+							if (page.company.signal.aborted) return;
+							say(page, t("Unblocked {sender}", { sender }), null);
+						} catch (error) {
+							if (page.company.signal.aborted) return;
+							page.ui.error = describeError(error);
+							page.redraw();
+						}
+					})();
+				},
+			});
+		} else {
+			await reader.unblockSender(sender);
+			page.ui.acting = null;
+			if (page.company.signal.aborted) return;
+			say(page, t("Unblocked {sender}", { sender }), null);
+		}
+	} catch (error) {
+		page.ui.acting = null;
+		if (page.company.signal.aborted) return;
+		page.ui.error = describeError(error);
+		page.redraw();
+	}
+}
+
+function threadLine(page: Page, summary: MailThreadSummary, ctx: ListRenderContext): HTMLElement {
 	const sent = page.ui.tab === "sent";
+	const inTrash = page.ui.tab === "trash" || Boolean(summary.trashedAt);
+	const inArchived = !inTrash && (page.ui.tab === "archived" || Boolean(summary.archivedAt));
+	const writable = canWrite(page);
+	const starred = summary.starred === true;
 	const agentId = summary.handledBy?.staffAgentId;
 	const agent = agentName(page, agentId, summary.handledBy?.name);
-	// A newest message that a member sent themself is theirs: their name and their picture, not an agent's.
 	const member = summary.sentBy;
-	const sender = member ? memberLabel(page, member) : agent;
+	const sender = member ? memberLabel(page, member, ctx.membersById) : agent;
 	const isNew = summary.state === "new";
 	const unread = summary.unread && !sent;
 	const who = summary.account
@@ -1173,9 +1408,26 @@ function threadLine(page: Page, summary: MailThreadSummary): HTMLElement {
 	return h(
 		"li",
 		{
-			class: `mailbox-row${unread ? " is-unread" : ""}`,
+			class: `mailbox-row${unread ? " is-unread" : ""}${writable ? " has-tools" : ""}`,
 			onclick: wholeLine(() => openThread(page, summary.thread)),
 		},
+		writable
+			? h(
+					"button",
+					{
+						type: "button",
+						class: `mailbox-star${starred ? " is-starred" : ""}`,
+						"aria-label": starred ? t("Remove star") : t("Star"),
+						"aria-pressed": String(starred),
+						title: starred ? t("Remove star") : t("Star"),
+						onclick: (event: MouseEvent) => {
+							event.stopPropagation();
+							void runThreadAction(page, summary.thread, starred ? "unstar" : "star");
+						},
+					},
+					icon("star"),
+				)
+			: null,
 		h(
 			"button",
 			{
@@ -1189,6 +1441,42 @@ function threadLine(page: Page, summary: MailThreadSummary): HTMLElement {
 			who,
 			line,
 		),
+		writable
+			? h(
+					"span",
+					{ class: "mailbox-row-tools" },
+					inArchived
+						? h(
+								"button",
+								{
+									type: "button",
+									class: "mailbox-icon",
+									"aria-label": t("Move back to Inbox"),
+									title: t("Move back to Inbox"),
+									onclick: (event: MouseEvent) => {
+										event.stopPropagation();
+										void runThreadAction(page, summary.thread, "unarchive");
+									},
+								},
+								icon("restore"),
+							)
+						: null,
+					h(
+						"button",
+						{
+							type: "button",
+							class: "mailbox-icon",
+							"aria-label": inTrash ? t("Restore to Inbox") : t("Move to Trash"),
+							title: inTrash ? t("Restore to Inbox") : t("Move to Trash"),
+							onclick: (event: MouseEvent) => {
+								event.stopPropagation();
+								void runThreadAction(page, summary.thread, inTrash ? "restore" : "trash");
+							},
+						},
+						icon(inTrash ? "restore" : "trash"),
+					),
+				)
+			: null,
 		h("span", { class: "mailbox-actions" }),
 		member
 			? h(
@@ -1198,9 +1486,9 @@ function threadLine(page: Page, summary: MailThreadSummary): HTMLElement {
 						title:
 							member.userId === page.company.userId
 								? t("You sent it")
-								: t("{name} sent it", { name: memberName(page, member) }),
+								: t("{name} sent it", { name: memberName(page, member, ctx.membersById) }),
 					},
-					memberFace(page, member),
+					memberFace(page, member, ctx.membersById),
 				)
 			: agentId
 				? h(
@@ -1214,11 +1502,10 @@ function threadLine(page: Page, summary: MailThreadSummary): HTMLElement {
 						figure(page, agentId, summary.handledBy?.name, 26),
 					)
 				: h("span", { class: "mailbox-handler" }),
-		h("time", { class: "mailbox-time", datetime: summary.lastAt }, when(summary.lastAt)),
+		h("time", { class: "mailbox-time", datetime: summary.lastAt }, when(summary.lastAt, ctx)),
 	);
 }
 
-/** Send and Don't send for a waiting send, where this member may answer it; else why not. */
 function answerButtons(
 	page: Page,
 	thread: string | undefined,
@@ -1257,14 +1544,12 @@ function answerButtons(
 	];
 }
 
-/** An agent's thread, while the agent is at work. */
 function agentHref(page: Page, agentId: string | undefined): string | null {
 	const agent = activeAgent(page, agentId);
 	if (!agent) return null;
 	return agent.id === page.company.cofounderId() ? `#/c/${page.profileId}` : `#/c/${page.profileId}/staff/${agent.id}`;
 }
 
-/** What went wrong with an answer, and the agent's thread when the answer needs the member's model account there. */
 function answerError(page: Page, reviewId: string, agentId: string | undefined, given?: string): HTMLElement | null {
 	const answer = page.company.store.get().mail?.answers[reviewId];
 	if (!answer?.error) return null;
@@ -1280,7 +1565,12 @@ function answerError(page: Page, reviewId: string, agentId: string | undefined, 
 	);
 }
 
-function waitingLine(page: Page, item: MailWaitingItem, summary: MailThreadSummary | undefined): HTMLElement {
+function waitingLine(
+	page: Page,
+	item: MailWaitingItem,
+	summary: MailThreadSummary | undefined,
+	ctx: ListRenderContext,
+): HTMLElement {
 	const agentId = item.staffAgent?.staffAgentId;
 	const agent = agentName(page, agentId, item.staffAgent?.name);
 	const answered = page.company.store.get().mail?.answers[item.reviewId]?.answered !== undefined;
@@ -1304,8 +1594,6 @@ function waitingLine(page: Page, item: MailWaitingItem, summary: MailThreadSumma
 			"span",
 			{ class: "mailbox-line" },
 			h("span", { class: "mailbox-state is-waiting" }, t("Waiting for you")),
-			// Every recipient the send goes to shows on the line it is answered from: a reply may go to someone other
-			// than the thread's sender.
 			recipients ? h("span", { class: "mailbox-recipients", title: recipients }, recipients) : null,
 			h("span", { class: "mailbox-subject" }, item.subject || summary?.subject || t("(no subject)")),
 			item.snippet ? h("span", { class: "mailbox-snippet" }, dash(), `${agent}: ${item.snippet}`) : null,
@@ -1330,8 +1618,7 @@ function waitingLine(page: Page, item: MailWaitingItem, summary: MailThreadSumma
 					...content,
 				)
 			: href
-				? // A new email has no thread: its whole card waits in the agent's conversation.
-					h(
+				? h(
 						"a",
 						{
 							class: "mailbox-open",
@@ -1348,12 +1635,10 @@ function waitingLine(page: Page, item: MailWaitingItem, summary: MailThreadSumma
 			{ class: "mailbox-handler", title: t("{name} wants to send this", { name: agent }) },
 			figure(page, agentId, item.staffAgent?.name, 26),
 		),
-		h("time", { class: "mailbox-time", datetime: item.createdAt }, when(item.createdAt)),
+		h("time", { class: "mailbox-time", datetime: item.createdAt }, when(item.createdAt, ctx)),
 		answerError(page, item.reviewId, agentId, item.staffAgent?.name),
 	);
 }
-
-// A thread ----------------------------------------------------------------------------------------------------------
 
 const messageKey = (thread: string, message: MailMessage) => `${thread}:${message.kind}:${message.id}`;
 
@@ -1365,34 +1650,183 @@ function initials(name: string): string {
 		.toLocaleUpperCase(presentationLocale());
 }
 
-function threadView(page: Page, thread: string): HTMLElement {
-	const { company, ui } = page;
-	const read = company.store.get().mail?.threads[thread];
-	const summary = mailSummary(company, thread);
+function threadEnvKey(page: Page): string {
+	return JSON.stringify([
+		page.profileId,
+		controllerKey(page.company),
+		page.company.userId,
+		presentationLocale(),
+		presentationTimeZone(),
+		new Date().toDateString(),
+		page.ui.tab,
+		page.ui.open,
+		canWrite(page),
+	]);
+}
+
+function threadChrome(page: Page, thread: string, summary: MailThreadSummary | undefined): [HTMLElement, HTMLElement] {
+	const { ui } = page;
 	const handler = summary?.handledBy?.staffAgentId;
 	const account = summary?.account;
 	const title = account
 		? h("h1", null, `${t("Account mail")} · ${accountSite(account)}`)
 		: outside(summary?.subject || t("(no subject)"), "h1");
+	const backLabel =
+		ui.tab === "sent"
+			? t("Back to Sent")
+			: ui.tab === "starred"
+				? t("Back to Starred")
+				: ui.tab === "archived"
+					? t("Back to Archived")
+					: ui.tab === "trash"
+						? t("Back to Trash")
+						: t("Back to Inbox");
 	const back = h(
 		"button",
 		{
 			type: "button",
 			class: "mailbox-icon",
-			"aria-label": ui.tab === "sent" ? t("Back to Sent") : t("Back to Inbox"),
+			"aria-label": backLabel,
 			"data-focus-key": "back",
 			onclick: () => {
 				ui.open = null;
+				ui.blockedLink = null;
 				page.redraw(`row:${thread}`);
 			},
 		},
 		icon("back"),
 	);
-	const parts: (HTMLElement | null)[] = [
+	const read = page.company.store.get().mail?.threads[thread];
+	const readyThread = read?.status === "ready" ? read.thread : undefined;
+	const starred = readyThread?.starred ?? summary?.starred ?? false;
+	const trashed = Boolean(readyThread?.trashedAt ?? summary?.trashedAt);
+	const archived = Boolean(readyThread?.archivedAt ?? summary?.archivedAt);
+	const senderBlocked = readyThread?.senderBlocked === true;
+	const unsubscribe = !account ? readyThread?.unsubscribe : undefined;
+	const browserUnsubscribeUrl =
+		ui.unsubscribeLinks[thread] ?? (unsubscribe?.status === "browser_required" ? unsubscribe.webUrl : undefined);
+	const receivedFromAddress = [...(readyThread?.messages ?? [])]
+		.reverse()
+		.find((message) => message.kind === "received" && message.fromAddress)?.fromAddress;
+	const senderAddress = !account
+		? (receivedFromAddress ?? (summary?.direction === "received" ? summary.fromAddress : undefined))
+		: undefined;
+	const actingHere = ui.acting !== null;
+	const toolbarActions =
+		canWrite(page) && (readyThread || summary)
+			? h(
+					"div",
+					{ class: "mailbox-toolbar-actions" },
+					h(
+						"button",
+						{
+							type: "button",
+							class: `mailbox-icon mailbox-star${starred ? " is-starred" : ""}`,
+							"aria-label": starred ? t("Remove star") : t("Star"),
+							"aria-pressed": String(starred),
+							title: starred ? t("Remove star") : t("Star"),
+							onclick: () => void runThreadAction(page, thread, starred ? "unstar" : "star"),
+						},
+						icon("star"),
+					),
+					!trashed
+						? h(
+								"button",
+								{
+									type: "button",
+									class: "mailbox-icon",
+									"aria-label": archived ? t("Move back to Inbox") : t("Archive"),
+									title: archived ? t("Move back to Inbox") : t("Archive"),
+									onclick: () =>
+										void runThreadAction(page, thread, archived ? "unarchive" : "archive", {
+											closeAfter: !archived,
+										}),
+								},
+								icon(archived ? "restore" : "archive"),
+							)
+						: null,
+					h(
+						"button",
+						{
+							type: "button",
+							class: "mailbox-icon",
+							"aria-label": trashed ? t("Restore to Inbox") : t("Move to Trash"),
+							title: trashed ? t("Restore to Inbox") : t("Move to Trash"),
+							onclick: () =>
+								void runThreadAction(page, thread, trashed ? "restore" : "trash", { closeAfter: !trashed }),
+						},
+						icon(trashed ? "restore" : "trash"),
+					),
+					browserUnsubscribeUrl
+						? h(
+								"a",
+								{
+									href: browserUnsubscribeUrl,
+									target: "_blank",
+									rel: "noopener noreferrer",
+									class: "mailbox-text",
+									title: t("Opens the sender's unsubscribe page"),
+								},
+								icon("external"),
+								t("Open unsubscribe page"),
+							)
+						: unsubscribe
+							? unsubscribe.status === "queued" || unsubscribe.status === "succeeded"
+								? h("span", { class: "mailbox-unsubscribe-status" }, t("Unsubscribed"))
+								: unsubscribe.oneClick || unsubscribe.mailto
+									? h(
+											"button",
+											{
+												type: "button",
+												class: "mailbox-text",
+												disabled: actingHere,
+												onclick: () => void runUnsubscribe(page, thread, unsubscribe.deliveryId),
+											},
+											icon("unsubscribe"),
+											ui.acting === `unsub:${thread}` ? t("Unsubscribing…") : t("Unsubscribe"),
+										)
+									: unsubscribe.webUrl
+										? h(
+												"a",
+												{
+													href: unsubscribe.webUrl,
+													target: "_blank",
+													rel: "noopener noreferrer",
+													class: "mailbox-text",
+													title: t("Opens the sender's unsubscribe page"),
+												},
+												icon("unsubscribe"),
+												t("Unsubscribe"),
+											)
+										: null
+							: null,
+					senderAddress
+						? h(
+								"button",
+								{
+									type: "button",
+									class: "mailbox-text is-quiet",
+									disabled: actingHere,
+									title: senderBlocked ? t("Unblock sender") : t("Block {sender}", { sender: senderAddress }),
+									onclick: () =>
+										void runBlockSender(
+											page,
+											senderAddress,
+											!senderBlocked,
+											senderBlocked ? undefined : thread,
+										),
+								},
+								icon("ban"),
+								senderBlocked ? t("Unblock sender") : t("Block sender"),
+							)
+						: null,
+				)
+			: null;
+	return [
 		h(
 			"div",
 			{ class: "mailbox-toolbar" },
-			back,
+			h("div", { class: "mailbox-toolbar-group" }, back, toolbarActions),
 			handler
 				? h(
 						"span",
@@ -1409,6 +1843,34 @@ function threadView(page: Page, thread: string): HTMLElement {
 			summary ? h("span", { class: "mailbox-label" }, summary.address) : null,
 		),
 	];
+}
+
+function olderMessagesBar(page: Page, thread: string, older: "idle" | "loading" | "error"): HTMLElement {
+	const loading = older === "loading";
+	return h(
+		"div",
+		{ class: "mailbox-older" },
+		older === "error" ? h("p", { role: "alert" }, t("Older messages can't be read.")) : null,
+		h(
+			"button",
+			{
+				type: "button",
+				class: "mailbox-text",
+				disabled: loading,
+				"aria-busy": loading ? "true" : null,
+				"data-focus-key": "older-messages",
+				onclick: () => CompanyMail.of(page.company)?.olderMessages(thread),
+			},
+			loading ? t("Reading older messages") : t("Show older messages"),
+		),
+	);
+}
+
+function threadView(page: Page, thread: string, usedFrames: Set<string>, usedTexts: Set<string>): HTMLElement {
+	const { company } = page;
+	const read = company.store.get().mail?.threads[thread];
+	const summary = mailSummary(company, thread);
+	const parts: (HTMLElement | null)[] = [...threadChrome(page, thread, summary)];
 	if (read === undefined) parts.push(spinner(t("Reading the email")));
 	else if (read.status === "gone")
 		parts.push(h("p", { class: "mailbox-none" }, t("This email thread is no longer here.")));
@@ -1426,39 +1888,484 @@ function threadView(page: Page, thread: string): HTMLElement {
 		);
 	else {
 		const shown = read.thread;
-		const loading = read.older === "loading";
-		if (shown.more)
-			parts.push(
-				h(
-					"div",
-					{ class: "mailbox-older" },
-					read.older === "error" ? h("p", { role: "alert" }, t("Older messages can't be read.")) : null,
-					h(
-						"button",
-						{
-							type: "button",
-							class: "mailbox-text",
-							disabled: loading,
-							"aria-busy": loading ? "true" : null,
-							"data-focus-key": "older-messages",
-							onclick: () => CompanyMail.of(company)?.olderMessages(thread),
-						},
-						loading ? t("Reading older messages") : t("Show older messages"),
-					),
-				),
-			);
+		if (shown.more) parts.push(olderMessagesBar(page, thread, read.older));
 		const last = shown.messages.at(-1);
 		parts.push(
 			h(
 				"ol",
 				{ class: "mailbox-messages" },
-				...shown.messages.map((message) => messageItem(page, thread, message, message === last, summary)),
+				...shown.messages.map((message) =>
+					messageItem(page, thread, message, message === last, summary, usedFrames, usedTexts),
+				),
 			),
 			...shown.waiting.map((send) => draftItem(page, thread, send)),
 			replyArea(page, thread, summary, last),
 		);
 	}
-	return h("div", { class: "mailbox-thread" }, ...parts);
+	return h("div", { class: "mailbox-thread", "data-thread": thread, "data-patch-env": threadEnvKey(page) }, ...parts);
+}
+
+interface MessageRenderState {
+	readonly key: string;
+	readonly open: boolean;
+	readonly message: MailMessage;
+	readonly address: string | null;
+	readonly staff: readonly HostedStaffAgent[];
+	readonly members: readonly { readonly userId: string; readonly displayName: string | null }[] | undefined;
+	readonly blockedHref: string | null;
+	readonly hasHtmlFrame: boolean;
+}
+
+const messageStates = new WeakMap<HTMLLIElement, MessageRenderState>();
+
+interface ThreadPatchState {
+	sideKey: string;
+	chromeKey: string;
+	olderKey: string;
+	waitingKey: string;
+	replyKey: string;
+	writeKey: string;
+	toastKey: number | null;
+}
+
+const threadPatchStates = new WeakMap<HTMLElement, ThreadPatchState>();
+
+function computeThreadPatchState(
+	page: Page,
+	thread: string,
+	summary: MailThreadSummary | undefined,
+	read: {
+		readonly thread: {
+			readonly more: boolean;
+			readonly waiting: readonly MailWaitingSend[];
+			readonly messages: readonly MailMessage[];
+			readonly starred?: boolean;
+			readonly trashedAt?: string | null;
+			readonly archivedAt?: string | null;
+			readonly senderBlocked?: boolean;
+			readonly unsubscribe?: unknown;
+		};
+		readonly older: "idle" | "loading" | "error";
+	},
+): ThreadPatchState {
+	const { ui, company } = page;
+	const state = company.store.get();
+	const mail = state.mail;
+	const last = read.thread.messages.at(-1);
+	const reply = ui.replies[thread];
+	const writing = ui.writing && canWrite(page);
+	return {
+		sideKey: JSON.stringify([ui.tab, waitingItems(page).length, canWrite(page), (mail?.addresses.length ?? 0) > 0]),
+		chromeKey: JSON.stringify([
+			objectId(summary),
+			read.thread.starred ?? false,
+			read.thread.trashedAt ?? null,
+			read.thread.archivedAt ?? null,
+			read.thread.senderBlocked === true,
+			objectId(read.thread.unsubscribe as object | undefined),
+			ui.unsubscribeLinks[thread] ?? null,
+			ui.acting,
+			objectId(state.staff),
+		]),
+		olderKey: JSON.stringify([read.thread.more, read.older]),
+		waitingKey: JSON.stringify([
+			objectId(read.thread.waiting),
+			objectId(mail?.answers),
+			objectId(state.staff),
+			canWrite(page),
+		]),
+		replyKey: JSON.stringify([
+			canWrite(page),
+			objectId(summary),
+			objectId(last),
+			reply ? [objectId(reply), reply.kind, reply.writer, reply.from, reply.error] : null,
+			ui.busy,
+			objectId(state.staff),
+			objectId(state.team?.members),
+		]),
+		writeKey: JSON.stringify([
+			writing,
+			writing ? [objectId(ui.write), ui.write.writer, ui.write.from, ui.write.error] : null,
+			ui.busy,
+			objectId(mail?.addresses),
+			objectId(state.staff),
+			objectId(state.team?.members),
+		]),
+		toastKey: ui.toast?.id ?? null,
+	};
+}
+
+function messageStateOf(
+	page: Page,
+	thread: string,
+	message: MailMessage,
+	newest: boolean,
+	summary: MailThreadSummary | undefined,
+): MessageRenderState {
+	const { ui, company } = page;
+	const key = messageKey(thread, message);
+	const open = ui.expanded[key] ?? newest;
+	const blockedHref = ui.blockedLink?.message === key ? ui.blockedLink.href : null;
+	const state = company.store.get();
+	return {
+		key,
+		open,
+		message,
+		address: summary?.address ?? null,
+		staff: state.staff,
+		members: state.team?.members,
+		blockedHref,
+		hasHtmlFrame: open && message.kind === "received" && !message.account && Boolean(message.html),
+	};
+}
+
+function sameMessageBase(prev: MessageRenderState, next: MessageRenderState): boolean {
+	return (
+		prev.key === next.key &&
+		prev.open === next.open &&
+		prev.message === next.message &&
+		prev.address === next.address &&
+		prev.staff === next.staff &&
+		prev.members === next.members
+	);
+}
+
+function htmlBars(page: Page, key: string): HTMLElement[] {
+	const { ui } = page;
+	const blocked = ui.blockedLink?.message === key ? ui.blockedLink : null;
+	if (!blocked) return [];
+	return [
+		h(
+			"div",
+			{ class: "mailbox-html-bar" },
+			h(
+				"a",
+				{
+					class: "mailbox-text",
+					href: blocked.href,
+					target: "_blank",
+					rel: "noopener noreferrer",
+					onclick: () => {
+						ui.blockedLink = null;
+						page.redraw();
+					},
+				},
+				t("Open link"),
+			),
+			h("span", { class: "mailbox-muted mailbox-link-url" }, blocked.href),
+		),
+	];
+}
+
+function patchOpenThread(container: HTMLElement, page: Page, key: string, targetFocus: string | undefined): boolean {
+	const root = container.firstElementChild;
+	if (!(root instanceof HTMLElement) || !root.matches(".mailbox")) return false;
+	if (root.dataset.interface !== page.name || root.dataset.profile !== page.profileId) return false;
+	const { ui, company } = page;
+	if (ui.open === null || ui.letter !== null) return false;
+	const mail = company.store.get().mail;
+	if (!mail || !mailShown(mail)) return false;
+	const read = mail.threads[ui.open];
+	if (!read || read.status !== "ready") return false;
+	const threadEl = root.querySelector<HTMLElement>(".mailbox-thread");
+	if (!threadEl || threadEl.dataset.thread !== ui.open || threadEl.dataset.patchEnv !== threadEnvKey(page))
+		return false;
+	const listEl = threadEl.querySelector<HTMLOListElement>(".mailbox-messages");
+	if (!listEl) return false;
+
+	const summary = mailSummary(company, ui.open);
+	const prevState = threadPatchStates.get(root);
+	const nextState = computeThreadPatchState(page, ui.open, summary, read);
+
+	const active = document.activeElement;
+	const focused = active instanceof HTMLElement && container.contains(active) ? active : null;
+	const focusKey = focused?.dataset.focusKey;
+	const caret =
+		active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement
+			? ([active.selectionStart, active.selectionEnd] as const)
+			: undefined;
+	const savedScrolls = new Map(
+		[...root.querySelectorAll<HTMLElement>("[data-scroll-key]")].map((each) => [
+			each.dataset.scrollKey,
+			each.scrollTop,
+		]),
+	);
+
+	root.classList.add("is-settled");
+	const writing = ui.writing && canWrite(page);
+	root.classList.toggle("is-writing", writing);
+
+	if (!prevState || prevState.sideKey !== nextState.sideKey) {
+		const oldSide = root.querySelector(":scope > .mailbox-frame > .mailbox-side");
+		oldSide?.replaceWith(side(page));
+	}
+
+	const mainEl = root.querySelector<HTMLElement>(":scope > .mailbox-frame > .mailbox-main");
+	const scrollEl = mainEl?.querySelector<HTMLElement>(":scope > .mailbox-scroll");
+	if (mainEl && scrollEl) {
+		const oldNotice = mainEl.querySelector(":scope > .notice");
+		if (ui.error) {
+			if (oldNotice?.textContent !== ui.error) {
+				const nextNotice = notice("danger", ui.error);
+				if (oldNotice) oldNotice.replaceWith(nextNotice);
+				else scrollEl.before(nextNotice);
+			}
+		} else {
+			oldNotice?.remove();
+		}
+	}
+
+	if (!prevState || prevState.chromeKey !== nextState.chromeKey) {
+		const [nextToolbar, nextHead] = threadChrome(page, ui.open, summary);
+		threadEl.querySelector(":scope > .mailbox-toolbar")?.replaceWith(nextToolbar);
+		threadEl.querySelector(":scope > .mailbox-thread-head")?.replaceWith(nextHead);
+	}
+
+	if (!prevState || prevState.olderKey !== nextState.olderKey) {
+		const oldOlder = threadEl.querySelector(":scope > .mailbox-older");
+		if (read.thread.more) {
+			const nextOlder = olderMessagesBar(page, ui.open, read.older);
+			if (oldOlder) oldOlder.replaceWith(nextOlder);
+			else listEl.before(nextOlder);
+		} else {
+			oldOlder?.remove();
+		}
+	}
+
+	const existingFrames = mailFrames.get(ui);
+	const existingByKey = new Map<string, HTMLLIElement>();
+	for (const child of [...listEl.children]) {
+		if (child instanceof HTMLLIElement && child.dataset.messageKey) {
+			existingByKey.set(child.dataset.messageKey, child);
+		}
+	}
+	const usedFrames = new Set<string>();
+	const usedTexts = new Set<string>();
+	const last = read.thread.messages.at(-1);
+	const desired: HTMLLIElement[] = [];
+	for (const message of read.thread.messages) {
+		const newest = message === last;
+		const nextMsg = messageStateOf(page, ui.open, message, newest, summary);
+		const existing = existingByKey.get(nextMsg.key);
+		const prevMsg = existing ? messageStates.get(existing) : undefined;
+		if (existing && prevMsg && sameMessageBase(prevMsg, nextMsg) && prevMsg.blockedHref === nextMsg.blockedHref) {
+			if (nextMsg.open && message.kind === "received" && message.html) {
+				const frameEntry = existingFrames?.get(nextMsg.key);
+				if (frameEntry && frameEntry.html === message.html) {
+					frameEntry.page = page;
+					usedFrames.add(nextMsg.key);
+				}
+			}
+			if (!nextMsg.open && message.kind === "received" && message.html && !message.text?.trim()) {
+				usedTexts.add(nextMsg.key);
+			}
+			desired.push(existing);
+			continue;
+		}
+		if (
+			existing &&
+			prevMsg &&
+			sameMessageBase(prevMsg, nextMsg) &&
+			prevMsg.hasHtmlFrame &&
+			nextMsg.hasHtmlFrame &&
+			message.kind === "received" &&
+			message.html
+		) {
+			const frameEntry = mailFrameFor(page, nextMsg.key, message.html, usedFrames);
+			const barsHost = existing.querySelector<HTMLElement>(".mailbox-html-bars");
+			if (frameEntry && barsHost && existing.contains(frameEntry.frame.frame)) {
+				replace(barsHost, ...htmlBars(page, nextMsg.key));
+				messageStates.set(existing, nextMsg);
+				desired.push(existing);
+				continue;
+			}
+		}
+		desired.push(messageItem(page, ui.open, message, newest, summary, usedFrames, usedTexts) as HTMLLIElement);
+	}
+	const desiredSet = new Set<Element>(desired);
+	for (const child of [...listEl.children]) {
+		if (!desiredSet.has(child)) child.remove();
+	}
+	let nextSibling: HTMLLIElement | null = null;
+	for (let index = desired.length - 1; index >= 0; index -= 1) {
+		const node = desired[index]!;
+		if (node.parentElement !== listEl || node.nextElementSibling !== nextSibling) {
+			if (nextSibling) nextSibling.before(node);
+			else listEl.append(node);
+		}
+		nextSibling = node;
+	}
+
+	const waitingChanged = !prevState || prevState.waitingKey !== nextState.waitingKey;
+	const replyChanged = !prevState || prevState.replyKey !== nextState.replyKey;
+	if (waitingChanged) {
+		for (const draft of [...threadEl.querySelectorAll(":scope > .mailbox-draft")]) draft.remove();
+		const anchor = threadEl.querySelector(":scope > .mailbox-reply, :scope > .mailbox-answers");
+		for (const send of read.thread.waiting) {
+			const node = draftItem(page, ui.open, send);
+			if (anchor) anchor.before(node);
+			else threadEl.append(node);
+		}
+	}
+	if (replyChanged) {
+		const existingReply = threadEl.querySelector(":scope > .mailbox-reply, :scope > .mailbox-answers");
+		const hadReply = existingReply?.matches(".mailbox-reply") === true;
+		const nextReply = replyArea(page, ui.open, summary, last);
+		if (nextReply) {
+			if (hadReply && nextReply.matches(".mailbox-reply")) nextReply.classList.add("is-settled");
+			if (existingReply) existingReply.replaceWith(nextReply);
+			else threadEl.append(nextReply);
+		} else {
+			existingReply?.remove();
+		}
+	}
+
+	if (!prevState || prevState.writeKey !== nextState.writeKey) {
+		const oldWrite = root.querySelector(":scope > .mailbox-write-panel");
+		if (writing) {
+			const nextWrite = writePanel(page);
+			if (oldWrite) {
+				nextWrite.classList.add("is-settled");
+				oldWrite.replaceWith(nextWrite);
+			} else {
+				const oldToastNode = root.querySelector(":scope > .mailbox-toast");
+				if (oldToastNode) oldToastNode.before(nextWrite);
+				else root.append(nextWrite);
+			}
+		} else {
+			oldWrite?.remove();
+		}
+	}
+
+	if (!prevState || prevState.toastKey !== nextState.toastKey) {
+		const oldToast = root.querySelector(":scope > .mailbox-toast");
+		if (ui.toast) {
+			const nextToast = toast(page, ui.toast);
+			if (oldToast?.textContent === nextToast.textContent) nextToast.classList.add("is-settled");
+			if (oldToast) oldToast.replaceWith(nextToast);
+			else root.append(nextToast);
+		} else {
+			oldToast?.remove();
+		}
+	}
+
+	threadPatchStates.set(root, nextState);
+	pruneMailCaches(ui, usedFrames, usedTexts);
+	shownKey(container, key);
+
+	const findControl = (named: string | undefined) =>
+		named === undefined
+			? undefined
+			: [...container.querySelectorAll<HTMLElement>("[data-focus-key]")].find(
+					(each) => each.dataset.focusKey === named,
+				);
+	const again = findControl(targetFocus) ?? (focused && !focused.isConnected ? findControl(focusKey) : undefined);
+	if (again) {
+		again.focus({ preventScroll: true });
+		const field = again instanceof HTMLInputElement || again instanceof HTMLTextAreaElement ? again : undefined;
+		if (field && again.dataset.focusKey === focusKey && caret && field === document.activeElement) {
+			field.setSelectionRange(caret[0], caret[1]);
+		}
+	}
+	for (const each of root.querySelectorAll<HTMLElement>("[data-scroll-key]")) {
+		const top = savedScrolls.get(each.dataset.scrollKey);
+		if (top !== undefined) each.scrollTop = top;
+	}
+	return true;
+}
+
+function openMailLink(page: Page, key: string, href: string): void {
+	const { ui } = page;
+	let parsed: URL;
+	try {
+		parsed = new URL(href);
+	} catch {
+		return;
+	}
+	if (parsed.protocol === "mailto:") {
+		if (!canWrite(page) || (page.company.store.get().mail?.addresses.length ?? 0) === 0) return;
+		let decoded: string;
+		try {
+			decoded = decodeURIComponent(parsed.pathname);
+		} catch {
+			return;
+		}
+		const addresses = decoded
+			.split(",")
+			.map((part) => part.trim())
+			.filter(isAddress);
+		if (!addresses.length) return;
+		const subject =
+			parsed.searchParams
+				.get("subject")
+				?.replace(/[\p{Cc}\s]+/gu, " ")
+				.trim()
+				.slice(0, 200) ?? "";
+		const body = parsed.searchParams.get("body")?.slice(0, 20_000) ?? "";
+		const emptyDraft = !ui.busy && isMailDraftEmpty(ui.write);
+		if (emptyDraft) {
+			ui.write = {
+				...newDraft(),
+				to: { chips: [...new Set(addresses)].slice(0, MOST_RECIPIENTS), typed: "" },
+				subject,
+				text: body,
+			};
+			ui.writing = true;
+			ui.blockedLink = null;
+			page.redraw(subject ? "write-text" : "write-subject");
+			return;
+		}
+		ui.writing = true;
+		ui.blockedLink = { message: key, href: parsed.href };
+		page.redraw("write-to");
+		return;
+	}
+	if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return;
+	const tab = window.open(parsed.href, "_blank");
+	if (tab) {
+		tab.opener = null;
+		if (ui.blockedLink?.message === key) {
+			ui.blockedLink = null;
+			page.redraw();
+		}
+		return;
+	}
+	ui.blockedLink = { message: key, href: parsed.href };
+	page.redraw();
+}
+
+function mailFrameFor(page: Page, key: string, html: string, usedFrames: Set<string>): MailFrameEntry | null {
+	const { ui } = page;
+	let frames = mailFrames.get(ui);
+	if (!frames) {
+		frames = new Map();
+		mailFrames.set(ui, frames);
+	}
+	const existing = frames.get(key);
+	if (existing && existing.html === html) {
+		existing.page = page;
+		if (!existing.sanitized.hasContent) return null;
+		usedFrames.add(key);
+		return existing;
+	}
+	existing?.frame.dispose();
+	frames.delete(key);
+	const sanitized = sanitizeMailHtml(html, { allowRemoteImages: true });
+	if (!sanitized.hasContent) return null;
+	let entry: MailFrameEntry;
+	const frame = new MailFrame(sanitized, t("From outside the company"), {
+		onOpen: (href) => openMailLink(entry.page, key, href),
+		onEscape: () => {
+			if (entry.page.ui.writing) {
+				entry.page.ui.writing = false;
+				entry.page.redraw("write");
+			}
+		},
+	});
+	entry = { html, sanitized, frame, page };
+	frames.set(key, entry);
+	usedFrames.add(key);
+	return entry;
 }
 
 function senderOf(message: MailMessage): string {
@@ -1473,15 +2380,19 @@ function messageItem(
 	message: MailMessage,
 	newest: boolean,
 	summary: MailThreadSummary | undefined,
-): HTMLElement {
+	usedFrames: Set<string>,
+	usedTexts: Set<string>,
+): HTMLLIElement {
 	const { ui } = page;
+	const state = messageStateOf(page, thread, message, newest, summary);
+	const { key, open } = state;
 	const received = message.kind === "received";
 	if (received && message.account) {
 		const account = message.account;
 		const used = account.unknown ? undefined : account.lastUsedBy;
-		return h(
+		const item = h(
 			"li",
-			{ class: "mailbox-message is-account" },
+			{ class: "mailbox-message is-account", "data-message-key": key },
 			h("span", { class: "mailbox-lock", "aria-hidden": "true" }, icon("lock")),
 			h(
 				"span",
@@ -1494,14 +2405,13 @@ function messageItem(
 			),
 			h("time", { class: "mailbox-time", datetime: message.at }, when(message.at)),
 		);
+		messageStates.set(item, state);
+		return item;
 	}
-	const key = messageKey(thread, message);
-	const open = ui.expanded[key] ?? newest;
 	const toggle = () => {
 		ui.expanded = { ...ui.expanded, [key]: !open };
 		page.redraw(`message:${key}`);
 	};
-	// An email a member sent themself is theirs: no agent wrote it.
 	const member = received ? undefined : message.member;
 	const agentId = received ? undefined : message.staffAgent?.staffAgentId;
 	const agent = received ? "" : agentName(page, agentId, message.staffAgent?.name);
@@ -1517,11 +2427,13 @@ function messageItem(
 			? memberFace(page, member)
 			: figure(page, agentId, message.staffAgent?.name, 40);
 	const text = message.text ?? "";
-	const flat = text.replace(/\s+/g, " ").trim();
-	if (!open)
-		return h(
+	const html = received ? (message.html ?? "") : "";
+	if (!open) {
+		const flatSource = text.trim() ? text : html ? cachedHtmlText(ui, key, html, usedTexts) : "";
+		const flat = flatSource.replace(/\s+/g, " ").trim();
+		const item = h(
 			"li",
-			{ class: "mailbox-message is-folded" },
+			{ class: "mailbox-message is-folded", "data-message-key": key },
 			h(
 				"button",
 				{
@@ -1537,6 +2449,9 @@ function messageItem(
 				h("time", { class: "mailbox-time", datetime: message.at }, when(message.at)),
 			),
 		);
+		messageStates.set(item, state);
+		return item;
+	}
 	const status = received
 		? null
 		: message.status === "sent"
@@ -1546,16 +2461,22 @@ function messageItem(
 				: message.status === "cancelled"
 					? h("span", { class: "mailbox-status is-failed" }, t("Cancelled"))
 					: h("span", { class: "mailbox-status" }, t("Sending"));
+	const htmlEntry = received && html ? mailFrameFor(page, key, html, usedFrames) : null;
+	const showHtml = htmlEntry !== null;
+	const truncated = showHtml ? received && message.htmlTruncated : received && message.textTruncated;
 	const notes = [
 		received && message.automated ? t("Automated email") : null,
-		received && message.textTruncated ? t("This email is longer; only its start is shown.") : null,
+		truncated ? t("This email is longer; only its start is shown.") : null,
 		message.textCleared ? t("This email's text is no longer kept.") : null,
 	].filter((note): note is string => note !== null);
 	const files = message.attachments.map((attachment) => attachment.filename).join(", ");
 	const to = received ? summary?.address : message.to.join(", ");
-	return h(
+	const item = h(
 		"li",
-		{ class: "mailbox-message" },
+		{
+			class: "mailbox-message",
+			"data-message-key": key,
+		},
 		avatar,
 		h(
 			"div",
@@ -1584,16 +2505,21 @@ function messageItem(
 				h("span", { class: "mailbox-when" }, status, h("time", { datetime: message.at }, fmtTime(message.at))),
 			),
 			notes.length ? h("p", { class: "mailbox-note" }, notes.join(" ")) : null,
-			text
-				? received
-					? outside(text, "p", "mailbox-text-body")
-					: h("p", { class: "mailbox-text-body" }, text)
-				: null,
+			showHtml ? h("div", { class: "mailbox-html-bars" }, ...htmlBars(page, key)) : null,
+			showHtml
+				? h("div", { class: "mailbox-html-body", title: t("From outside the company") }, htmlEntry.frame.frame)
+				: text
+					? received
+						? outside(text, "p", "mailbox-text-body")
+						: h("p", { class: "mailbox-text-body" }, text)
+					: null,
 			files
 				? h("p", { class: "mailbox-files" }, icon("attach"), received ? outside(files) : h("span", null, files))
 				: null,
 		),
 	);
+	messageStates.set(item, { ...state, hasHtmlFrame: showHtml });
+	return item;
 }
 
 function draftItem(page: Page, thread: string, send: MailWaitingSend): HTMLElement {
@@ -1629,9 +2555,6 @@ function draftItem(page: Page, thread: string, send: MailWaitingSend): HTMLEleme
 	);
 }
 
-/** Sends a note through the company's mail reader; a note that can't go from here waits in the agent's thread.
- * `focus` names the control that takes the keyboard after it, when the note went and when it did not: what asked is
- * drawn disabled while the note is on its way, and gives the keyboard up. */
 async function tell(
 	page: Page,
 	agentId: string,
@@ -1642,31 +2565,35 @@ async function tell(
 ): Promise<void> {
 	const { ui } = page;
 	const reader = CompanyMail.of(page.company);
-	if (!reader) return;
+	if (!reader || page.company.signal.aborted) return;
 	ui.busy = true;
 	ui.error = null;
 	page.redraw();
 	let went = false;
 	try {
 		const result = await reader.tell(agentId, note);
+		ui.busy = false;
+		if (page.company.signal.aborted) return;
 		onSent();
 		went = true;
-		ui.busy = false;
-		if (result.sent) say(page, done, agentId, focus?.[0]);
-		else location.hash = result.href;
+		if (result.sent) {
+			say(page, done, agentId, focus?.[0]);
+			return;
+		}
+		location.hash = result.href;
 	} catch (error) {
 		ui.busy = false;
+		if (page.company.signal.aborted) return;
 		ui.error = error instanceof Error ? error.message : String(error);
 	}
 	page.redraw(focus?.[went ? 0 : 1]);
 }
 
-// Digital Post ------------------------------------------------------------------------------------------------------
-
 function openLetter(page: Page, folder: string): void {
 	page.ui.letter = folder;
 	page.ui.open = null;
 	page.ui.note = "";
+	page.ui.blockedLink = null;
 	page.redraw("back");
 }
 
@@ -1674,8 +2601,7 @@ function letterOf(page: Page, folder: string): DigitalPostLetter | undefined {
 	return digitalPostOf(page.company.store.get().mail).letters.find((letter) => letter.folder === folder);
 }
 
-/** A letter's line in the Inbox: the authority that sent it, its title, the start of its text, the Digital Post mark. */
-function letterLine(page: Page, letter: DigitalPostLetter): HTMLElement {
+function letterLine(page: Page, letter: DigitalPostLetter, ctx: ListRenderContext): HTMLElement {
 	return h(
 		"li",
 		{ class: "mailbox-row is-letter", onclick: wholeLine(() => openLetter(page, letter.folder)) },
@@ -1699,7 +2625,7 @@ function letterLine(page: Page, letter: DigitalPostLetter): HTMLElement {
 		),
 		h("span", { class: "mailbox-actions" }),
 		h("span", { class: "mailbox-handler mailbox-post", title: t("Digital Post") }, icon("company")),
-		h("time", { class: "mailbox-time", datetime: letter.received }, when(letter.received)),
+		h("time", { class: "mailbox-time", datetime: letter.received }, when(letter.received, ctx)),
 	);
 }
 
@@ -1805,7 +2731,6 @@ function letterView(page: Page, folder: string): HTMLElement {
 	return h("div", { class: "mailbox-thread is-letter" }, ...parts);
 }
 
-/** A note about the open letter to an agent the member picks (the Co-Founder at first), with the letter as quotes. */
 function letterComposer(page: Page, folder: string): HTMLElement | null {
 	const { company, ui } = page;
 	const letter = letterOf(page, folder);
@@ -1822,9 +2747,6 @@ function letterComposer(page: Page, folder: string): HTMLElement | null {
 	const send = async () => {
 		const words = ui.note.trim();
 		if (!words || ui.busy) return;
-		// The letter is named by its message id and its year's folder, never by its title or sender: those are an
-		// authority's words, and a member's message quotes outside words only from email (contract, "quoted outside
-		// content in a member's message").
 		const note: QuotedText = {
 			text: `${t("About the Digital Post letter {id} (its folder in {folder} ends with its id): ", {
 				id: letter.messageUuid,
@@ -1883,8 +2805,6 @@ function letterComposer(page: Page, folder: string): HTMLElement | null {
 	);
 }
 
-/** The Digital Post row of Addresses, while Digital Post is connected or holds letters: how it stands, and Choose,
- * which asks the Co-Founder to have an agent read the letters as they come. */
 function digitalPostAddress(page: Page, agents: readonly HostedStaffAgent[]): HTMLElement | null {
 	const { company, ui } = page;
 	const post = digitalPostOf(company.store.get().mail);
@@ -1981,16 +2901,468 @@ function digitalPostAddress(page: Page, agents: readonly HostedStaffAgent[]): HT
 	);
 }
 
-// Addresses ---------------------------------------------------------------------------------------------------------
+const googleMark = () =>
+	h("img", { class: "mailbox-google-mark", src: "./assets/provider-gmail.svg", alt: "", width: 16, height: 16 });
+
+const count = formatCount;
+
+let googleReturn: HostedConnectorReturn | undefined;
+export function noteGoogleMailReturn(outcome: HostedConnectorReturn | undefined): void {
+	googleReturn =
+		outcome?.connector === "gmail" && (outcome.signIn.target === undefined || outcome.signIn.target === "mailbox")
+			? outcome
+			: undefined;
+}
+
+const GOOGLE_REFUSALS = [
+	"address_taken",
+	"wrong_account",
+	"declined",
+	"expired",
+	"not_allowed",
+	"browser_mismatch",
+	"state_unknown",
+] as const;
+const OWNERS_ONLY = "Only founders and admins can add, pause or remove them.";
+
+function refusalOf(error: unknown): string | undefined {
+	const reason = (error as { reason?: unknown } | undefined)?.reason;
+	if (typeof reason === "string") return reason;
+	if (!(error instanceof CloudRpcError)) return undefined;
+	const said = [error.message, error.details, error.hint].join(" ");
+	const matched = GOOGLE_REFUSALS.find((code) => said.includes(code));
+	if (matched) return matched;
+	if (error.code === "42501") return "not_allowed";
+	if (error.code === "54000") return "limit_reached";
+	if (error.code === "0A000") return "mail_unavailable";
+	return undefined;
+}
+
+function refusedAddress(error: unknown): string | undefined {
+	const address = (error as { address?: unknown } | undefined)?.address;
+	return typeof address === "string" && address ? address : undefined;
+}
+
+function googleRefusal(reason: unknown, expected?: string): string {
+	switch (reason) {
+		case "wrong_account":
+			return expected
+				? t("Sign in with {address}.", { address: expected })
+				: t("Sign in with the Google account this address belongs to.");
+		case "not_allowed":
+			return t(OWNERS_ONLY);
+		case "declined":
+			return t("Google was not given access. Nothing was brought in.");
+		case "expired":
+			return t("The sign-in took too long. Try again.");
+		case "browser_mismatch":
+			return t("The sign-in was finished in another browser. Start it again here.");
+		case "state_unknown":
+			return t("This sign-in link is no longer valid. Try again.");
+		case "address_taken":
+			return t("This address is already brought in by another company.");
+		case "limit_reached":
+			return t("This company has reached its address limit. Remove an address first.");
+		case "connection_unavailable":
+			return t("This Google connection can no longer be used here. Sign in with Google instead.");
+		case "mail_unavailable":
+			return t("Company mail is not set up yet.");
+		default:
+			return t("Google mail could not be brought in. Try again.");
+	}
+}
+
+async function readExistingGoogle(page: Page): Promise<void> {
+	const views = manageViews.get(page.ui);
+	const existing = views?.calls.google?.existing;
+	if (!views || !existing) return;
+	const kept = views.existingGoogle;
+	const reading = ++kept.reading;
+	kept.at = Date.now();
+	try {
+		const list = await existing(page.company.signal);
+		if (kept.reading !== reading || page.company.signal.aborted) return;
+		const refused = refusedExistingGoogle.get(page.company);
+		kept.list = refused ? list.filter((account) => !refused.has(account.secretId)) : list;
+	} catch {
+		return;
+	}
+	page.redraw();
+}
+
+async function finishGoogle(page: Page): Promise<void> {
+	const outcome = googleReturn;
+	const views = page.options.manage ? manageOf(page) : null;
+	const google = views?.calls.google;
+	if (!outcome || !google) return;
+	googleReturn = undefined;
+	const { company, ui } = page;
+	ui.open = null;
+	ui.letter = null;
+	try {
+		if (outcome.connection === "failed") throw Object.assign(new Error("refused"), { reason: outcome.reason });
+		await google.finish(outcome, company.signal);
+		if (company.signal.aborted) return;
+		ui.tab = "inbox";
+		ui.google = "closed";
+		ui.googleError = null;
+	} catch (error) {
+		if (company.signal.aborted) return;
+		ui.tab = "addresses";
+		ui.google = "open";
+		ui.googleError = googleRefusal(refusalOf(error), refusedAddress(error));
+	}
+	page.redraw();
+	views.hooks.refresh();
+	void readExistingGoogle(page);
+	await CompanyMail.of(company)?.reread();
+}
+
+async function startGoogle(page: Page, google: GoogleMailboxCalls): Promise<void> {
+	const { company, ui } = page;
+	ui.google = "starting";
+	ui.googleError = null;
+	page.redraw("google-sign-in");
+	try {
+		const url = await google.begin(company.signal);
+		if (company.signal.aborted) return;
+		google.go(url);
+	} catch (error) {
+		if (company.signal.aborted) return;
+		ui.google = "open";
+		ui.googleError = startRefusal(error);
+		page.redraw("google-sign-in");
+	}
+}
+
+async function connectExistingGoogle(page: Page, google: GoogleMailboxCalls, secretId: string): Promise<void> {
+	if (!google.connectExisting) return;
+	const { company, ui } = page;
+	ui.googleLinking = secretId;
+	ui.googleError = null;
+	page.redraw(`google-existing:${secretId}`);
+	try {
+		await google.connectExisting(secretId, company.signal);
+		if (company.signal.aborted) return;
+		ui.googleLinking = null;
+		ui.google = "closed";
+		ui.googleError = null;
+		ui.tab = "inbox";
+		ui.open = null;
+		ui.letter = null;
+		page.redraw();
+		manageViews.get(ui)?.hooks.refresh();
+		void readExistingGoogle(page);
+		await CompanyMail.of(company)?.reread();
+	} catch (error) {
+		if (company.signal.aborted) return;
+		ui.googleLinking = null;
+		const reason =
+			refusalOf(error) ??
+			(error instanceof CloudRpcError && error.code === "22023" ? "connection_unavailable" : undefined);
+		ui.googleError = googleRefusal(reason, refusedAddress(error));
+		if (reason === "connection_unavailable") {
+			refusedGoogleSet(company).add(secretId);
+			const kept = manageViews.get(ui)?.existingGoogle;
+			if (kept?.list) kept.list = kept.list.filter((account) => account.secretId !== secretId);
+			ui.google = "open";
+			page.redraw("google-sign-in");
+			return;
+		}
+		page.redraw(`google-existing:${secretId}`);
+	}
+}
+
+function startRefusal(error: unknown): string {
+	const reason = refusalOf(error);
+	if (reason === "not_allowed" || reason === "limit_reached" || reason === "mail_unavailable") {
+		return googleRefusal(reason);
+	}
+	return t("The sign-in at Google could not be started. Try again.");
+}
+
+function addressOf(page: Page, hook: EventHook): MailAddress | undefined {
+	const email = hook.email?.toLowerCase();
+	if (!email) return undefined;
+	return page.company.store.get().mail?.addresses.find((address) => address.address.toLowerCase() === email);
+}
+
+function googleOf(page: Page, hook: EventHook): GoogleMail | undefined {
+	return addressOf(page, hook)?.google;
+}
+
+function googleState(google: GoogleMail): string | null {
+	if (google.state === "paused") return t("Paused");
+	if (google.state === "live" && google.capped)
+		return t("The newest {count} messages are here.", { count: count(GOOGLE_FIRST_IMPORT_LIMIT) });
+	return null;
+}
+
+function googleAction(page: Page, calls: MailboxManage, hook: EventHook): HookAction | null {
+	const google = googleOf(page, hook);
+	const client = calls.google;
+	if (!google || !client) return null;
+	if (google.state === "sign_in_again")
+		return {
+			label: t("Sign in"),
+			pill: true,
+			failed: startRefusal,
+			run: async (signal) => {
+				const url = await client.begin(signal, addressOf(page, hook)?.hookId ?? hook.id);
+				if (!signal.aborted) client.go(url);
+			},
+		};
+	if (hook.status === "paused") return null;
+	const paused = google.state === "paused";
+	return {
+		label: paused ? t("Resume") : t("Pause"),
+		failed: (error) =>
+			refusalOf(error) === "not_allowed" ? t(OWNERS_ONLY) : t("It could not be changed. Try again."),
+		run: (signal) => client.pause(addressOf(page, hook)?.hookId ?? hook.id, !paused, signal),
+	};
+}
+
+function googleRow(page: Page): HTMLElement | null {
+	const { company, ui } = page;
+	const state = company.store.get();
+	const views = manageViews.get(ui);
+	const google = views?.calls.google;
+	if (state.team?.capabilities.authorize !== true || !google) return null;
+	const open = ui.google !== "closed";
+	const busy = ui.google === "starting" || ui.googleLinking !== null;
+	const listed = new Set((state.mail?.addresses ?? []).map((address) => address.address.toLowerCase()));
+	const refused = refusedExistingGoogle.get(company);
+	const seen = new Set<string>();
+	const existing = google.connectExisting
+		? (views?.existingGoogle.list ?? []).filter((account) => {
+				if (refused?.has(account.secretId)) return false;
+				const lower = account.address.toLowerCase();
+				if (listed.has(lower) || seen.has(lower)) return false;
+				seen.add(lower);
+				return true;
+			})
+		: [];
+	return h(
+		"li",
+		{ class: "mailbox-address is-google" },
+		h(
+			"div",
+			{ class: "mailbox-address-row" },
+			h(
+				"span",
+				{ class: "mailbox-address-name" },
+				h("strong", null, googleMark(), t("Mail at Google")),
+				h("span", { class: "mailbox-muted" }, t("Bring your mail in. It stays at Google too.")),
+			),
+			open
+				? h(
+						"button",
+						{
+							type: "button",
+							class: "mailbox-text is-quiet",
+							"aria-expanded": "true",
+							"aria-controls": "mailbox-google-open",
+							disabled: busy,
+							"data-focus-key": "google",
+							onclick: () => {
+								ui.google = "closed";
+								ui.googleError = null;
+								page.redraw("google");
+							},
+						},
+						t("Cancel"),
+					)
+				: h(
+						"button",
+						{
+							type: "button",
+							class: "mailbox-answer",
+							"aria-expanded": "false",
+							disabled: busy,
+							"data-focus-key": "google",
+							onclick: () => {
+								ui.google = "open";
+								page.redraw("google-sign-in");
+							},
+						},
+						t("Connect Google"),
+					),
+		),
+		existing.length
+			? h(
+					"div",
+					{ class: "mailbox-google-existing" },
+					...existing.map((account) =>
+						h(
+							"div",
+							{ class: "mailbox-google-existing-item" },
+							h(
+								"p",
+								null,
+								t(
+									"{address} is connected in Company connections. Everyone in the company and your agents can read this mail.",
+									{ address: account.address },
+								),
+							),
+							h(
+								"button",
+								{
+									type: "button",
+									class: "mailbox-primary",
+									disabled: busy,
+									"data-focus-key": `google-existing:${account.secretId}`,
+									onclick: () => void connectExistingGoogle(page, google, account.secretId),
+								},
+								ui.googleLinking === account.secretId
+									? t("Bringing in…")
+									: t("Bring in {address}", { address: account.address }),
+							),
+						),
+					),
+					!open && ui.googleError ? h("p", { class: "mailbox-error", role: "alert" }, ui.googleError) : null,
+				)
+			: null,
+		open
+			? h(
+					"div",
+					{ class: "mailbox-google-open", id: "mailbox-google-open" },
+					h(
+						"p",
+						null,
+						t("You sign in at Google once. Everyone in the company and your agents can read this mail."),
+					),
+					h(
+						"button",
+						{
+							type: "button",
+							class: "mailbox-primary",
+							disabled: busy,
+							"data-focus-key": "google-sign-in",
+							onclick: () => void startGoogle(page, google),
+						},
+						t("Sign in at Google"),
+					),
+					ui.googleError ? h("p", { class: "mailbox-error", role: "alert" }, ui.googleError) : null,
+				)
+			: null,
+	);
+}
+
+function googleList(page: Page): HTMLElement | null {
+	const row = googleRow(page);
+	return row ? h("ul", { class: "mailbox-address-list" }, row) : null;
+}
+
+function googleLine(page: Page): HTMLElement | null {
+	const google = (page.company.store.get().mail?.addresses ?? []).flatMap((address) =>
+		address.google ? [address.google] : [],
+	);
+	if (google.some((each) => each.state === "sign_in_again"))
+		return h(
+			"p",
+			{ class: "mailbox-google-line is-waiting", role: "status" },
+			googleMark(),
+			h("span", null, t("Mail from Google is paused until you sign in again.")),
+		);
+	const coming = (page.company.store.get().mail?.addresses ?? []).flatMap((address) =>
+		address.google?.state === "bringing_in" && address.status !== "paused" ? [address.google] : [],
+	);
+	if (!coming.length) return null;
+	const broughtIn = coming.reduce((sum, each) => sum + each.broughtIn, 0);
+	const totals = coming.flatMap((each) => {
+		const capped = each.total === null ? null : Math.min(each.total, GOOGLE_FIRST_IMPORT_LIMIT);
+		return capped === null || capped < each.broughtIn ? [] : [capped];
+	});
+	const total = totals.length === coming.length ? totals.reduce((sum, each) => sum + each, 0) : null;
+	return h(
+		"p",
+		{ class: "mailbox-google-line", role: "status" },
+		googleMark(),
+		h(
+			"span",
+			null,
+			`${t("Bringing in your mail from Google")} · `,
+			h("strong", { class: "mailbox-google-count" }, count(broughtIn)),
+			total === null ? null : ` ${t("of {total}", { total: count(total) })}`,
+		),
+	);
+}
+
+function blockedSendersSection(page: Page): HTMLElement | null {
+	const mail = page.company.store.get().mail;
+	const failed = mail?.blockedSendersFailed === true;
+	const blocked = mail?.blockedSenders ?? [];
+	if (!failed && !blocked.length) return null;
+	const writable = canWrite(page);
+	return h(
+		"section",
+		{ class: "mailbox-blocked", "aria-labelledby": "mailbox-blocked-heading" },
+		h("h2", { id: "mailbox-blocked-heading", class: "mailbox-blocked-heading" }, t("Blocked senders")),
+		failed
+			? notice(
+					"danger",
+					h("p", null, t("Could not load blocked senders.")),
+					h(
+						"button",
+						{
+							type: "button",
+							class: "mailbox-text",
+							onclick: () => void CompanyMail.of(page.company)?.readBlockedSenders(true),
+						},
+						t("Try again"),
+					),
+				)
+			: null,
+		blocked.length
+			? h(
+					"p",
+					{ class: "mailbox-muted mailbox-blocked-note" },
+					t("Future emails from these senders go straight to Trash."),
+				)
+			: null,
+		blocked.length
+			? h(
+					"ul",
+					{ class: "mailbox-address-list" },
+					...blocked.map((entry) =>
+						h(
+							"li",
+							{ class: "mailbox-blocked-row" },
+							h("span", { class: "mailbox-blocked-sender" }, entry.sender),
+							writable
+								? h(
+										"button",
+										{
+											type: "button",
+											class: "mailbox-text is-quiet",
+											disabled: page.ui.acting === `block:${entry.sender}`,
+											onclick: () => void runBlockSender(page, entry.sender, false),
+										},
+										t("Unblock"),
+									)
+								: null,
+						),
+					),
+				)
+			: null,
+	);
+}
 
 function addressesView(page: Page): HTMLElement {
 	const { company } = page;
 	const views = manageOf(page);
 	const post = digitalPostAddress(page, agentsAtWork(page));
-	const postList = post ? h("ul", { class: "mailbox-address-list" }, post) : null;
+	const row = views ? googleRow(page) : null;
+	const postList = post || row ? h("ul", { class: "mailbox-address-list" }, row, post) : null;
+	const blocked = blockedSendersSection(page);
+	const refused = page.ui.googleError && !row ? notice("danger", h("p", null, page.ui.googleError)) : null;
 	if (views)
-		return h("div", { class: "mailbox-addresses" }, h("div", { class: "mailbox-manage" }, views.hooks.el, postList));
-	// A page without the calls behind the addresses reads them from the mail: each one and who answers it.
+		return h(
+			"div",
+			{ class: "mailbox-addresses" },
+			h("div", { class: "mailbox-manage" }, refused, views.hooks.el, postList),
+			blocked,
+		);
 	const rows = (company.store.get().mail?.addresses ?? []).map((address) => {
 		const [handler] = address.handledBy;
 		return h(
@@ -2011,10 +3383,15 @@ function addressesView(page: Page): HTMLElement {
 			),
 		);
 	});
-	return h("div", { class: "mailbox-addresses" }, h("ul", { class: "mailbox-address-list" }, ...rows), postList);
+	return h(
+		"div",
+		{ class: "mailbox-addresses" },
+		h("ul", { class: "mailbox-address-list" }, ...rows),
+		postList,
+		blocked,
+	);
 }
 
-/** Whether this member gives addresses to agents here: an owner or admin, on a page that has the calls for it. */
 function assigns(page: Page, calls: MailboxManage): boolean {
 	return (
 		page.company.store.get().team?.capabilities.authorize === true &&
@@ -2023,9 +3400,6 @@ function assigns(page: Page, calls: MailboxManage): boolean {
 	);
 }
 
-/** A chip that opens a menu of agents, as the Writer chip does: the figure of the agent it shows (a plus for none),
- * its words, and the menu `items` makes. `name` is its focus key, and names its menu. While an address is being given
- * or taken (`waits` for the one it is about) every such chip waits. */
 function agentChip(
 	page: Page,
 	name: string,
@@ -2051,11 +3425,6 @@ function agentChip(
 	return chip;
 }
 
-/** Who answers a mailbox, on its line of Addresses. An address may have more than one agent:
- * each agent with a routine that starts on its mail answers it, as the cloud lets several listen. An owner or admin
- * has a chip that opens the agents, those who answer it checked: a press gives the address to an agent, or takes it
- * from one (`answerWith`), and nobody else's answering changes. While that is on its way the chip shows the agents as
- * they will be, and waits. Anyone else reads who answers it. What could not be done is said under it. */
 function answerer(page: Page, calls: MailboxManage, hook: EventHook): HTMLElement | null {
 	const { ui } = page;
 	const email = hook.email;
@@ -2064,7 +3433,6 @@ function answerer(page: Page, calls: MailboxManage, hook: EventHook): HTMLElemen
 	const nameOf = (agentId: string) =>
 		agentName(page, agentId, handlers.find((each) => each.staffAgentId === agentId)?.name);
 	const setting = ui.answering?.address === email ? ui.answering : null;
-	// Those who answer it, as they will be once what is on its way is done.
 	const answering = handlers.map((each) => each.staffAgentId).filter((agentId) => agentId !== setting?.agent);
 	if (setting?.on) answering.push(setting.agent);
 	const [first, second, ...more] = answering;
@@ -2075,6 +3443,16 @@ function answerer(page: Page, calls: MailboxManage, hook: EventHook): HTMLElemen
 			: more.length
 				? t("{name} and {count} more", { name: nameOf(first), count: more.length + 1 })
 				: t("{first} and {second}", { first: nameOf(first), second: nameOf(second) });
+	const google = googleOf(page, hook);
+	const week =
+		google && google.state !== "sign_in_again"
+			? h(
+					"span",
+					{ class: "mailbox-muted mailbox-google-week" },
+					h("strong", { class: "mailbox-week" }, count(google.lastWeek)),
+					` ${t("in the last 7 days")}`,
+				)
+			: null;
 	if (!assigns(page, calls))
 		return h(
 			"div",
@@ -2085,6 +3463,7 @@ function answerer(page: Page, calls: MailboxManage, hook: EventHook): HTMLElemen
 				first ? figure(page, first, undefined, 24) : null,
 				names ? t("{name} answers it", { name: names }) : t("No agent answers it yet"),
 			),
+			week,
 		);
 	const said = ui.answerErrors[email];
 	const target = { address: email, hookId: hook.id };
@@ -2103,7 +3482,6 @@ function answerer(page: Page, calls: MailboxManage, hook: EventHook): HTMLElemen
 				first ?? null,
 				names ?? t("Choose who answers"),
 				() => {
-					// The agents at work, and after them whoever else answers it (an agent no longer at work can be taken off).
 					const listed = agentsAtWork(page).map((agent) => agent.id);
 					for (const each of handlers) if (!listed.includes(each.staffAgentId)) listed.push(each.staffAgentId);
 					const items = listed.map((agentId): MenuEntry => {
@@ -2116,7 +3494,6 @@ function answerer(page: Page, calls: MailboxManage, hook: EventHook): HTMLElemen
 							select: () => void answerWith(page, calls, target, agentId, !on),
 						};
 					});
-					// How each agent that answers it answers: the member's words, in a panel beside the menu.
 					if (handlers.length) items.push({ kind: "separator" });
 					for (const each of handlers) {
 						const name = nameOf(each.staffAgentId);
@@ -2136,12 +3513,11 @@ function answerer(page: Page, calls: MailboxManage, hook: EventHook): HTMLElemen
 				setting !== null,
 			),
 		),
+		week,
 		said ? h("p", { class: "mailbox-error", role: "alert" }, said) : null,
 	);
 }
 
-/** Who answers the address the Add form makes: the same chip, in the form, for one agent or nobody. Nobody until the
- * member picks; the new address goes to that agent once it is made. */
 function newAnswerer(page: Page, calls: MailboxManage): HTMLElement | null {
 	const { ui } = page;
 	if (!assigns(page, calls)) return null;
@@ -2175,7 +3551,6 @@ function newAnswerer(page: Page, calls: MailboxManage): HTMLElement | null {
 						checked: agent.id === chosen?.id,
 						select: pick(agent.id),
 					});
-				// How the agent picked answers the new address: words kept with the form until the address is made.
 				if (chosen) {
 					const name = chosen.displayName;
 					items.push(
@@ -2194,8 +3569,6 @@ function newAnswerer(page: Page, calls: MailboxManage): HTMLElement | null {
 	);
 }
 
-/** The member's own model account an agent's answering runs on: one that works while they are away, else the first
- * that can pay for work that starts on its own (never a Claude login or a ChatGPT plan), as a routine's editor picks. */
 function payingAccount(connections: NativeExecutionConnections) {
 	const able = latestVersions(
 		connections.connections.filter(
@@ -2205,9 +3578,6 @@ function payingAccount(connections: NativeExecutionConnections) {
 	return able.find((item) => item.allowAutonomous === true) ?? able[0];
 }
 
-/** Gives an address to an agent (`on`), or takes it from one. With none on its way it starts at once, so its chip
- * waits from the press on. With one on its way (a new address made meanwhile) it takes its turn after it, and is not
- * lost. */
 function answerWith(
 	page: Page,
 	calls: MailboxManage,
@@ -2216,54 +3586,30 @@ function answerWith(
 	on: boolean,
 	given?: string,
 ): Promise<void> {
-	// Words from the form that made the address, kept while it could not be given: the next agent given it has them.
 	const how = given ?? (on ? page.ui.pendingHow[target.address] : undefined);
 	const before = page.ui.answering ? answerings.get(page.ui) : undefined;
-	const turn = before
-		? before.then(() => giveAddress(page, calls, target, agentId, on, how))
-		: giveAddress(page, calls, target, agentId, on, how);
+	const next = () => giveAddress(page, calls, target, agentId, on, how);
+	const turn = before ? before.then(next, next) : next();
 	answerings.set(page.ui, turn);
 	return turn;
 }
 
-/** The routines that start on mail to a mailbox, as the routine list gives them now. */
-async function listeners(routines: NonNullable<MailboxManage["routines"]>, hookId: string): Promise<WebRoutine[]> {
-	return (await routines.list()).filter((routine) =>
+function filterListeners(all: readonly WebRoutine[], hookId: string): WebRoutine[] {
+	return all.filter((routine) =>
 		routine.triggers.some(
 			(trigger) => trigger.kind === "listener" && trigger.source === "event" && trigger.hookId === hookId,
 		),
 	);
 }
 
-/** The routine changed last comes first: the cloud's own times, and the ids where two are the same. */
+async function listeners(routines: NonNullable<MailboxManage["routines"]>, hookId: string): Promise<WebRoutine[]> {
+	return filterListeners(await routines.list(), hookId);
+}
+
 function newestFirst(a: WebRoutine, b: WebRoutine): number {
 	return Date.parse(b.updatedAt) - Date.parse(a.updatedAt) || (a.routineId < b.routineId ? -1 : 1);
 }
 
-/** Gives an address to an agent, or takes it from one. An agent answers an address through a routine of its own that
- * starts on mail to it, written here as the member's own save (cloud/routines.ts), on their own model account.
- *
- * One agent's answering is one thing, and nobody else's changes with it: an address may have several agents, as the
- * cloud lets several routines listen to a mailbox, and the line names them all. So nothing here is a handover in
- * steps that could stop half way and leave an address with nobody, or with an agent the member did not see.
- *
- * - Giving: an agent that answered the address before takes up the routine it had last. One that stays paused (it
- *   waits for a login only its own page moves: who pays for a routine is never switched here) is left, and the agent
- *   gets a new one. With no model account that can pay, nothing is written.
- * - Taking: each routine of the agent's that starts on the address's mail stops.
- * - What the cloud holds after decides what is said, whatever was heard back: a save or a stop whose answer was lost
- *   has still happened, and a routine that is not at work after its save answers nothing. The address is said to be
- *   the agent's only once a routine of the agent's is at work.
- * - Two members may give one address to the same agent at the same moment, and the agent would wake twice for each
- *   email. Of the routines this began and those begun meanwhile, the one the cloud saved last is kept, here and on
- *   the other member's page, and the others stop. A routine at work before is nobody's to stop here.
- *
- * `how` is the member's words on how the agent answers, from the form that made the address: a new routine is
- * written with them. Picked from the address's own menu (no `how`), the member is asked for them next, where the agent
- * has none yet.
- *
- * The company's mail is read again after, so the line says who answers it now. What could not be done is kept for the
- * address's line; nothing is thrown. */
 async function giveAddress(
 	page: Page,
 	calls: MailboxManage,
@@ -2275,8 +3621,7 @@ async function giveAddress(
 	const { company, ui } = page;
 	const { routines, accounts } = calls;
 	const agent = activeAgent(page, agentId);
-	// Only an agent at work is given an address; any agent that answers one can be taken off it.
-	if (!routines || !accounts || (on && !agent)) return;
+	if (!routines || !accounts || (on && !agent) || company.signal.aborted) return;
 	const name = agentName(page, agentId);
 	const focus = `answerer:${target.hookId}`;
 	ui.answering = { address: target.address, agent: agentId, on };
@@ -2284,109 +3629,124 @@ async function giveAddress(
 	ui.answerErrors = rest;
 	page.redraw();
 	const atWork = (routine: WebRoutine) => routine.status === "active";
-	const own = async () =>
-		(await listeners(routines, target.hookId)).filter((routine) => routine.staffAgentId === agentId);
+	let lastAllRoutines: readonly WebRoutine[] | null = null;
+	const own = async () => {
+		const all = await routines.list();
+		lastAllRoutines = all;
+		return filterListeners(all, target.hookId).filter((routine) => routine.staffAgentId === agentId);
+	};
 	const stop = (routine: WebRoutine) => routines.setEnabled(routine, undefined, false, crypto.randomUUID());
-	// The agent's routines at work before, and whether this began one: a routine taken up again, or a new one.
 	let wasAtWork = new Set<string>();
 	let began = false;
 	let failure: unknown;
-	try {
-		const before = await own();
-		wasAtWork = new Set(before.filter(atWork).map((routine) => routine.routineId));
-		if (!on) for (const routine of before) if (atWork(routine)) await stop(routine);
-		if (on && !wasAtWork.size) {
-			const account = payingAccount(await accounts(company.signal));
-			if (!account)
-				throw new Error(
-					t(
-						"An agent answers email by itself on one of your own model accounts, and none of yours can pay for that. Connect one in Settings → AI subscriptions.",
-					),
-				);
-			const [paused] = before.filter((routine) => routine.status === "paused").sort(newestFirst);
-			began = true;
-			if (paused) await routines.setEnabled(paused, account, true, crypto.randomUUID());
-			if (!paused || !(await own()).some((routine) => routine.routineId === paused.routineId && atWork(routine))) {
-				await routines.save(
-					{
-						clientRoutineId: crypto.randomUUID(),
-						staffAgentId: agentId,
-						title: t("Answer email to {address}", { address: target.address }),
-						prompt: withHow(
-							t(
-								"Read each email that arrives at {address} and handle it for the company. Answer the sender when the email needs an answer, as a reply to that email. Leave automatic email, and email that needs no answer, unanswered. When you can't settle something yourself, tell the member who should, and say what you need.",
-								{ address: target.address },
-							),
-							how ?? "",
-						),
-						trigger: {
-							id: "file",
-							kind: "listener",
-							source: "event",
-							hookId: target.hookId,
-							only: ["mail.received"],
-							timeZone: presentationTimeZone(),
-							// It answers the sender, not the member: it writes in its thread only when it has something to say.
-							replyPolicy: "optional",
-						},
-						effort: "low",
-					},
-					account,
-					crypto.randomUUID(),
-				);
-			}
-		}
-	} catch (error) {
-		failure = error;
-	}
-	// What the cloud holds now decides, whatever was heard back.
 	let held: { readonly answers: boolean; readonly twice: boolean } | null = null;
 	let unread: unknown;
 	try {
-		let now = (await own()).filter(atWork);
-		// The routines begun for this agent just now, here and by another member: the one saved last stays. A stop that
-		// fails is tried once more, and the routines are read again: what is still at work then is said, not passed over.
-		const older =
-			on && began
-				? now
-						.filter((routine) => !wasAtWork.has(routine.routineId))
-						.sort(newestFirst)
-						.slice(1)
-				: [];
-		if (older.length) {
-			for (const routine of older)
-				await stop(routine)
-					.catch(() => stop(routine))
-					.catch(() => {});
-			now = (await own()).filter(atWork);
+		try {
+			const before = await own();
+			wasAtWork = new Set(before.filter(atWork).map((routine) => routine.routineId));
+			if (!on) for (const routine of before) if (atWork(routine)) await stop(routine);
+			if (on && !wasAtWork.size) {
+				const account = payingAccount(await accounts(company.signal));
+				if (!account)
+					throw new Error(
+						t(
+							"An agent answers email by itself on one of your own model accounts, and none of yours can pay for that. Connect one in Settings → AI subscriptions.",
+						),
+					);
+				const [paused] = before.filter((routine) => routine.status === "paused").sort(newestFirst);
+				began = true;
+				if (paused) await routines.setEnabled(paused, account, true, crypto.randomUUID());
+				if (
+					!paused ||
+					!(await own()).some((routine) => routine.routineId === paused.routineId && atWork(routine))
+				) {
+					await routines.save(
+						{
+							clientRoutineId: crypto.randomUUID(),
+							staffAgentId: agentId,
+							title: t("Answer email to {address}", { address: target.address }),
+							prompt: withHow(
+								t(
+									"Read each email that arrives at {address} and handle it for the company. Answer the sender when the email needs an answer, as a reply to that email. Leave automatic email, and email that needs no answer, unanswered. When you can't settle something yourself, tell the member who should, and say what you need.",
+									{ address: target.address },
+								),
+								how ?? "",
+							),
+							trigger: {
+								id: "file",
+								kind: "listener",
+								source: "event",
+								hookId: target.hookId,
+								only: ["mail.received"],
+								timeZone: presentationTimeZone(),
+								replyPolicy: "optional",
+							},
+							effort: "low",
+						},
+						account,
+						crypto.randomUUID(),
+					);
+				}
+			}
+		} catch (error) {
+			failure = error;
 		}
-		held = {
-			answers: now.length > 0,
-			twice: older.some((routine) => now.some((each) => each.routineId === routine.routineId)),
-		};
-	} catch (error) {
-		unread = error;
+		if (company.signal.aborted) return;
+		try {
+			let now = (await own()).filter(atWork);
+			const older =
+				on && began
+					? now
+							.filter((routine) => !wasAtWork.has(routine.routineId))
+							.sort(newestFirst)
+							.slice(1)
+					: [];
+			if (older.length) {
+				for (const routine of older)
+					await stop(routine)
+						.catch(() => stop(routine))
+						.catch(() => {});
+				now = (await own()).filter(atWork);
+			}
+			held = {
+				answers: now.length > 0,
+				twice: older.some((routine) => now.some((each) => each.routineId === routine.routineId)),
+			};
+		} catch (error) {
+			unread = error;
+		}
+		if (company.signal.aborted) return;
+		const fresh =
+			(await (CompanyMail.of(company)
+				?.addressesAfresh()
+				.catch(() => false) ?? Promise.resolve(false))) === true;
+		if (company.signal.aborted) return;
+		const kept = answeredBy.get(ui) ?? new Map();
+		answeredBy.set(ui, kept);
+		if (fresh) kept.delete(target.address);
+		else if (held) {
+			const agents = handlersOf(page, target.address)
+				.map((each) => each.staffAgentId)
+				.filter((each) => each !== agentId);
+			if (held.answers) agents.push(agentId);
+			kept.set(target.address, { agents, read: company.store.get().mail?.addresses });
+		}
+		const views = manageViews.get(ui);
+		if (views && lastAllRoutines !== null) {
+			views.routines.reading += 1;
+			views.routines.list = lastAllRoutines;
+			views.routines.at = Date.now();
+		} else {
+			await readRoutines(page).catch(() => {});
+		}
+	} finally {
+		ui.answering = null;
 	}
-	// The addresses are read afresh, so the line says who answers it now. Where they can't be read, the line goes by
-	// what the routines just said until they can: it never goes back to what was before the change.
-	const fresh = (await CompanyMail.of(company)?.addressesAfresh()) === true;
-	const kept = answeredBy.get(ui) ?? new Map();
-	answeredBy.set(ui, kept);
-	if (fresh) kept.delete(target.address);
-	else if (held) {
-		const agents = handlersOf(page, target.address)
-			.map((each) => each.staffAgentId)
-			.filter((each) => each !== agentId);
-		if (held.answers) agents.push(agentId);
-		kept.set(target.address, { agents, read: company.store.get().mail?.addresses });
-	}
-	// How each agent answers is read again too: a routine taken up again keeps its words.
-	await readRoutines(page);
+	if (company.signal.aborted) return;
 	const listed = handlersOf(page, target.address);
-	ui.answering = null;
 	const reached = held !== null && held.answers === on;
 	if (held && reached && !held.twice) {
-		// The words from the form that made the address are in the agent's routine now.
 		if (on && how) {
 			const { [target.address]: _kept, ...others } = ui.pendingHow;
 			ui.pendingHow = others;
@@ -2403,9 +3763,7 @@ async function giveAddress(
 		);
 		return;
 	}
-	// Words from the form that made the address are kept for it: the next agent given it answers with them.
 	if (on && how) ui.pendingHow = { ...ui.pendingHow, [target.address]: how };
-	// A refusal saved nothing; the file's or the mailbox's problems say why, in English.
 	ui.answerErrors = {
 		...ui.answerErrors,
 		[target.address]: !held
@@ -2426,14 +3784,8 @@ async function giveAddress(
 	page.redraw(focus);
 }
 
-// How an agent answers an address ------------------------------------------------------------------------------------
-
-/** The heading the member's words on how an agent answers stand under, in its routine's instructions. It is written
- * and read the same in every language, so words written in one are found, changed and taken out in another. */
 const HOW_HEADING = "How to answer";
 
-/** A routine's instructions, split where the member's words on how its agent answers begin (`withHow` writes them
- * under a heading of their own): what the page wrote first (`base`), and those words (`how`, empty without). */
 function splitHow(prompt: string): { readonly base: string; readonly how: string } {
 	const lines = prompt.split("\n");
 	const at = lines.findIndex((line) => line.trim() === `## ${HOW_HEADING}`);
@@ -2447,15 +3799,12 @@ function splitHow(prompt: string): { readonly base: string; readonly how: string
 	};
 }
 
-/** A routine's instructions with the member's words on how its agent answers in place of any before; none without. */
 function withHow(prompt: string, how: string): string {
 	const { base } = splitHow(prompt);
 	const words = how.trim();
 	return words ? `${base}\n\n## ${HOW_HEADING}\n\n${words}` : base;
 }
 
-/** Reads the company's routines again for the Addresses' cards, for how each agent answers, and draws the page. A read
- * begun later wins; one that fails leaves the last read, and the next is begun once this one is old. */
 async function readRoutines(page: Page): Promise<void> {
 	const views = manageViews.get(page.ui);
 	const routines = views?.calls.routines;
@@ -2473,7 +3822,6 @@ async function readRoutines(page: Page): Promise<void> {
 	page.redraw();
 }
 
-/** The routine an agent answers an address with, as the cards read them last: the one at work saved last. */
 function answeringRoutine(page: Page, hookId: string, agentId: string): WebRoutine | undefined {
 	const list = manageViews.get(page.ui)?.routines.list ?? [];
 	return list
@@ -2488,23 +3836,16 @@ function answeringRoutine(page: Page, hookId: string, agentId: string): WebRouti
 		.sort(newestFirst)[0];
 }
 
-/** Words typed on how an agent answers and not yet saved, and the routine's words they were typed over (`base`; null
- * for the Add form's, which has no routine yet): when the routine's words are not those any more, someone changed them
- * meanwhile, and the panel says so before a Save puts these in their place. */
 interface HowDraft {
 	readonly words: string;
 	readonly base: string | null;
 }
 
-/** Lets go of the words typed on how an agent answers, `key` as `MailboxUi.howDrafts` names them. */
 function dropDraft(page: Page, key: string): void {
 	const { [key]: _draft, ...rest } = page.ui.howDrafts;
 	page.ui.howDrafts = rest;
 }
 
-/** The field the member writes how an agent answers in: it grows with the words, and takes the focus as the panel
- * opens. What is typed is kept as the draft `key` until it is saved or let go, with the routine's words it was typed
- * over (`base`, as the panel read them). ⌘/Ctrl-Enter is `submit`. */
 function howField(
 	page: Page,
 	key: string,
@@ -2536,11 +3877,6 @@ function howField(
 	return field;
 }
 
-/** How an agent answers an address, in a panel beside the chip's menu: the member's words in the agent's routine, which
- * they change and save there. The routine's file is read as the panel opens, and Save changes that file: a change made
- * to it meanwhile is found, not written over, and the member's words wait for a second Save. A save runs on the
- * member's own model account, as the routines' own editor's does; where another member's account pays for it now, the
- * panel says so before. What could not be done is said in the panel, or under the address once the panel has closed. */
 function howPanel(
 	page: Page,
 	calls: MailboxManage,
@@ -2554,13 +3890,10 @@ function howPanel(
 	let gone = false;
 	let opened: WebRoutineFile | null = null;
 	let saving = false;
-	// One save id while the file stays as it was opened: a request whose answer was lost is sent again as it was.
 	let saveId = crypto.randomUUID();
 	const save = () => void store();
-	// Words typed before and not saved, when a menu closed on them: the panel opens on them again.
 	const draftKey = `${target.hookId}:${agentId}`;
 	const draft = page.ui.howDrafts[draftKey];
-	// The routine's words as the panel read them last: what words typed now are typed over.
 	let fileHow: string | null = null;
 	const field = howField(page, draftKey, name, draft?.words ?? "", save, () => fileHow);
 	field.readOnly = true;
@@ -2579,23 +3912,22 @@ function howPanel(
 		field.readOnly = !on;
 		button.disabled = !on;
 	};
-	/** The agent's routine for the address and its file as they are now, and who pays for it. True when words typed
-	 * before were typed over the routine's words as they were, and someone changed them since. */
 	const load = async (keepWords: boolean): Promise<boolean> => {
 		if (!routines) throw new Error(t("This routine could not be opened."));
 		const [routine] = (await listeners(routines, target.hookId))
 			.filter((each) => each.staffAgentId === agentId && each.status === "active")
 			.sort(newestFirst);
 		if (!routine) throw new Error(t("{name} no longer answers {address}", { name, address: target.address }));
-		const file = await routines.open(routine);
-		const payer = await routines.payer(routine.routineId).catch(() => null);
-		if (gone) return false;
+		const [file, payer] = await Promise.all([
+			routines.open(routine),
+			routines.payer(routine.routineId).catch(() => null),
+		]);
+		if (gone || company.signal.aborted) return false;
 		opened = file;
 		const how = splitHow(file.file.instructions).how;
 		fileHow = how;
 		const kept = page.ui.howDrafts[draftKey];
 		if (!keepWords && !kept) field.value = how;
-		// The draft is typed over these words from now on: said once, a Save puts the member's words in their place.
 		const changed = kept !== undefined && kept.base !== null && kept.base !== how;
 		if (kept) page.ui.howDrafts = { ...page.ui.howDrafts, [draftKey]: { words: kept.words, base: how } };
 		const other =
@@ -2644,6 +3976,7 @@ function howPanel(
 			);
 		} catch (failure) {
 			saving = false;
+			if (company.signal.aborted) return;
 			button.textContent = t("Save");
 			const said =
 				failure instanceof WebRoutineChangedError
@@ -2651,25 +3984,26 @@ function howPanel(
 					: failure instanceof WebCompanyFolderRejectedError
 						? withProblems(t("How {name} answers could not be saved.", { name }), failure.problems)
 						: describeError(failure);
-			// The panel closed meanwhile: what happened is said under the address.
 			if (gone) {
 				page.ui.answerErrors = { ...page.ui.answerErrors, [target.address]: said };
 				page.redraw();
 				return;
 			}
 			if (failure instanceof WebRoutineChangedError) {
-				// Read as it is now, the member's words kept: a second Save puts them in its place.
+				opened = null;
 				saveId = crypto.randomUUID();
 				await load(true).catch(() => {});
 			}
+			if (company.signal.aborted) return;
 			ready(!gone && opened !== null);
 			tell(said);
 			return;
 		}
-		// Saved: the words are the routine's now (the field could not be changed while they went).
+		if (company.signal.aborted) return;
 		dropDraft(page, draftKey);
 		if (!gone) close();
 		await readRoutines(page);
+		if (company.signal.aborted) return;
 		say(
 			page,
 			words
@@ -2721,8 +4055,6 @@ function howPanel(
 	};
 }
 
-/** How the agent picked in the Add form answers the new address, in a panel beside its chip's menu: the words are kept
- * with the form, and go into the agent's routine as the address is made. */
 function newHowPanel(page: Page, name: string, close: () => void): { el: HTMLElement } {
 	const { ui } = page;
 	const done = () => {
@@ -2758,7 +4090,6 @@ function newHowPanel(page: Page, name: string, close: () => void): { el: HTMLEle
 	return { el };
 }
 
-/** Digital Post's pill beside Add mailbox, for an owner or admin: it opens the card that connects it, under them. */
 function postPill(page: Page): HTMLElement | null {
 	const { ui } = page;
 	if (!manageViews.get(ui)?.post) return null;
@@ -2779,15 +4110,11 @@ function postPill(page: Page): HTMLElement | null {
 	);
 }
 
-/** Digital Post's card, while its pill has it open. */
 function postCard(page: Page): HTMLElement | null {
 	const post = manageViews.get(page.ui)?.post;
 	return page.ui.postOpen && post ? post.el : null;
 }
 
-// Writing an email ------------------------------------------------------------------------------------------------
-
-/** Adds to who an email goes to on one of its lines, none of them twice, and returns the ones added. */
 function addRecipients(list: Recipients, texts: readonly string[]): string[] {
 	const added: string[] = [];
 	for (const text of texts) {
@@ -2799,21 +4126,12 @@ function addRecipients(list: Recipients, texts: readonly string[]): string[] {
 	return added;
 }
 
-/** The member changed their email: what was said about the last try goes. */
 function edited(draft: Draft, field: Element): void {
 	if (!draft.error) return;
 	draft.error = null;
 	field.closest("form")?.querySelector(".mailbox-write-error")?.remove();
 }
 
-/** Who the email goes to (`to`) or is copied to (`cc`): a chip for each one, and the field the next one is typed in,
- * which `key` names for the focus. An address becomes a chip at the space after it; anything typed does at a comma, a
- * semicolon, Enter or when the field is left. The member's own email goes to addresses, so there a chip that is no
- * email address is marked; an agent (`named`) reads a name too, and with one as the writer no chip is. The row is the
- * same for both, and a change of writer changes nothing in it: no chip is turned back into text and read again, so one
- * that is no address stays so. Chips come and go in place, so the field keeps the focus; a redraw draws them from the
- * same list. While the email, or the words to its agent, are on their way the field and each chip's button are
- * disabled. */
 function recipientsRow(page: Page, draft: Draft, line: "to" | "cc", named: boolean, key: string): HTMLElement {
 	const { ui } = page;
 	const list = draft[line];
@@ -2864,7 +4182,6 @@ function recipientsRow(page: Page, draft: Draft, line: "to" | "cc", named: boole
 		for (const recipient of addRecipients(list, texts)) input.before(chip(recipient));
 		hint();
 	};
-	/** What is typed becomes a chip. */
 	const take = () => {
 		if (!input.value.trim()) return;
 		add(asRecipients(input.value));
@@ -2874,12 +4191,7 @@ function recipientsRow(page: Page, draft: Draft, line: "to" | "cc", named: boole
 	};
 	input.addEventListener("input", (event) => {
 		edited(draft, input);
-		// A word being composed is still being typed.
 		if (!(event as InputEvent).isComposing) {
-			// A comma or a semicolon ends what stands before it, but not one inside a quoted name or a remark, closed or
-			// still open ('"Holm, Anna'). A space ends an address, and never a name, whose next word may follow ("Nordlys
-			// Energi"); what stands after is still being typed. Nor does it end an address that has a mark after it, when
-			// that much comes in at once (dropped in, say): there it may be the name ("old@acme.dk <anna@acme.dk>").
 			const cut = entriesOf(input.value).at(-2)?.end ?? 0;
 			const ended = asRecipients(input.value.slice(0, cut));
 			const rest = input.value.slice(cut);
@@ -2896,7 +4208,6 @@ function recipientsRow(page: Page, draft: Draft, line: "to" | "cc", named: boole
 	input.addEventListener("keydown", (event) => {
 		if (event.isComposing) return;
 		if (event.key === "Enter" && !event.metaKey && !event.ctrlKey) {
-			// Enter ends an address; it does not send the email from here.
 			event.preventDefault();
 			take();
 		} else if (event.key === "Backspace" && !input.value && list.chips.length) {
@@ -2906,17 +4217,11 @@ function recipientsRow(page: Page, draft: Draft, line: "to" | "cc", named: boole
 			hint();
 		}
 	});
-	// Leaving the field ends an address too. Not when a redraw takes the field away, or the window loses the focus:
-	// what is half typed then stays typed.
 	input.addEventListener("blur", () => {
 		queueMicrotask(() => {
 			if (input.isConnected && document.activeElement !== input) take();
 		});
 	});
-	// A pasted list ("Anna <anna@acme.dk>, bo@acme.dk") becomes a chip for each of its entries, read together with what
-	// is typed around it. An agent takes a name as well as an address, so for one the list is read as if it were typed,
-	// and no name in it is left out ("Nordlys Energi bo@acme.dk" is both). A piece of one address, or a name alone, is
-	// typed on as the field takes it.
 	input.addEventListener("paste", (event) => {
 		const start = input.selectionStart ?? input.value.length;
 		const end = input.selectionEnd ?? start;
@@ -2937,7 +4242,6 @@ function recipientsRow(page: Page, draft: Draft, line: "to" | "cc", named: boole
 		"div",
 		{
 			class: "mailbox-write-row mailbox-write-to",
-			// A press beside the chips writes the next address.
 			onclick: (event: MouseEvent) => {
 				if (!(event.target as Element).closest("button, input")) input.focus();
 			},
@@ -2948,21 +4252,18 @@ function recipientsRow(page: Page, draft: Draft, line: "to" | "cc", named: boole
 	);
 }
 
-/** The signed-in member's own picture: who writes an email until an agent has it. */
 function ownFace(page: Page): HTMLElement {
 	const { company } = page;
 	const me = company.store.get().team?.members.find((member) => member.userId === company.userId)?.displayName;
 	return personAvatar(me || t("You"), company.userId);
 }
 
-/** Gives a chip its menu, opened under it and named by the chip's focus key. */
 function menuOn(page: Page, chip: HTMLElement, name: string, label: string, items: () => MenuEntry[]): void {
 	const { ui } = page;
 	chip.setAttribute("aria-haspopup", "menu");
 	chip.setAttribute("aria-expanded", String(chipMenus.get(ui) === name));
 	const open = () => {
 		const container = chip.closest(".mailbox")?.parentElement;
-		// A redraw under the open menu draws the chip again.
 		const drawn = () =>
 			chip.isConnected ? chip : (container?.querySelector<HTMLElement>(`[data-focus-key="${name}"]`) ?? null);
 		const box = chip.getBoundingClientRect();
@@ -2980,7 +4281,6 @@ function menuOn(page: Page, chip: HTMLElement, name: string, label: string, item
 			},
 			items: items(),
 		});
-		// After it opened: opening shuts any menu open before it, and that menu's close would take this mark with it.
 		chipMenus.set(ui, name);
 		chip.setAttribute("aria-expanded", "true");
 	};
@@ -2998,10 +4298,6 @@ function menuOn(page: Page, chip: HTMLElement, name: string, label: string, item
 	});
 }
 
-/** The Writer chip of an email being written: the member's own picture until an agent has the email, and the menu
- * that gives it to one. `name` is the chip's focus key. While the email, or the words to its agent, are on their way,
- * nothing about it can be changed: it is what was sent that leaves its window when it has gone, and a change made
- * meanwhile would go with it unsent. */
 function writerChip(page: Page, draft: Draft, name: string): HTMLElement {
 	const { ui } = page;
 	const agents = agentsAtWork(page);
@@ -3019,15 +4315,12 @@ function writerChip(page: Page, draft: Draft, name: string): HTMLElement {
 		icon("chevron-down"),
 	);
 	const pick = (id: string | null) => {
-		// A menu left open over the window when the email went picks nothing.
 		if (ui.busy) return;
-		// Who it goes to stays as it stands: each chip what it was made as, and what is typed after them still typed.
 		draft.writer = id;
 		draft.error = null;
 		page.redraw(name);
 	};
 	menuOn(page, writer, name, t("Who writes it"), () => {
-		// Each row has its writer's picture, as the chip has; the one who has the email carries the check.
 		const items: MenuEntry[] = [{ label: t("You"), lead: ownFace(page), checked: !chosen, select: () => pick(null) }];
 		if (agents.length) items.push({ kind: "separator" });
 		for (const agent of agents)
@@ -3042,14 +4335,10 @@ function writerChip(page: Page, draft: Draft, name: string): HTMLElement {
 	return writer;
 }
 
-/** How an email being written goes as the member's own: what its window gives beside the draft. */
 interface OwnSend {
-	/** The company's address it goes from. */
 	readonly from: string | undefined;
 	readonly subject: string;
-	/** The message it answers, for an answer in a thread. */
 	readonly replyTo?: MailMessageRef;
-	/** The focus keys of its window's fields: what holds the email back gives the focus to the field it is about. */
 	readonly keys: {
 		readonly from: string;
 		readonly to: string;
@@ -3058,31 +4347,24 @@ interface OwnSend {
 		readonly text: string;
 		readonly send: string;
 	};
-	/** The email has gone: its draft is let go. */
 	readonly gone: () => void;
-	/** The email did not go: its window is on screen again, if the member left it meanwhile. */
 	readonly kept: () => void;
-	/** What is said when it has gone, and the control that then has the focus. */
 	readonly done: readonly [text: string, focus: string];
 }
 
-/** Sends an email being written as the member's own, from the company's address (contract, M2e). */
 async function sendOwn(page: Page, draft: Draft, how: OwnSend): Promise<void> {
 	const { company, ui } = page;
 	const reader = CompanyMail.of(company);
 	if (!reader) return;
-	// What is still typed after the chips goes with them.
 	for (const list of [draft.to, draft.cc]) {
 		addRecipients(list, asRecipients(list.typed));
 		list.typed = "";
 	}
 	const to = [...draft.to.chips];
-	// Whoever the email goes to is not sent a copy as well.
 	const cc = draft.cc.chips.filter((copy) => !to.some((each) => each.toLowerCase() === copy.toLowerCase()));
 	const wrong = [...to, ...cc].find((recipient) => !isAddress(recipient));
 	const subject = how.subject.replace(/\s+/g, " ").trim();
 	const { from, keys } = how;
-	// What holds the email back, said in the window, with the focus on the field it is about.
 	const held: readonly [why: string, field: string] | null = !from
 		? [t("The company has no email address yet"), keys.from]
 		: !to.length
@@ -3101,8 +4383,6 @@ async function sendOwn(page: Page, draft: Draft, how: OwnSend): Promise<void> {
 		page.redraw(held?.[1]);
 		return;
 	}
-	// The email as it leaves, in every part. Sent again as it stands after a try that failed, it is the same email
-	// and keeps its id, so the cloud sends it once; changed since in any part, by any way, it is a new one.
 	const email = {
 		from,
 		to,
@@ -3117,7 +4397,6 @@ async function sendOwn(page: Page, draft: Draft, how: OwnSend): Promise<void> {
 	ui.busy = true;
 	draft.error = null;
 	page.redraw();
-	/** The email did not go: its window says why and keeps it, on screen again if it was left meanwhile. */
 	const kept = (why: string) => {
 		ui.busy = false;
 		how.kept();
@@ -3126,8 +4405,10 @@ async function sendOwn(page: Page, draft: Draft, how: OwnSend): Promise<void> {
 	};
 	try {
 		const receipt = await reader.send({ sendId, ...email });
-		// Only an email queued by an earlier try answers with how it ended. One that did not go is not sent by asking
-		// for it again: the member is told, and their next Send is a new email.
+		if (company.signal.aborted) {
+			ui.busy = false;
+			return;
+		}
 		const ended =
 			receipt.status === "failed"
 				? t("This email could not be sent. Send it again to try once more.")
@@ -3143,24 +4424,21 @@ async function sendOwn(page: Page, draft: Draft, how: OwnSend): Promise<void> {
 		ui.busy = false;
 		say(page, how.done[0], null, how.done[1]);
 	} catch (error) {
+		if (company.signal.aborted) {
+			ui.busy = false;
+			return;
+		}
 		kept(describeError(error));
 	}
 }
 
-// Write -------------------------------------------------------------------------------------------------------------
-
 function writePanel(page: Page): HTMLElement {
 	const { company, ui } = page;
 	const draft = ui.write;
-	// A new email is nobody's: the member writes and sends it themself until they give it to an agent.
 	const chosen = agentsAtWork(page).find((agent) => agent.id === draft.writer);
 	const addresses = company.store.get().mail?.addresses ?? [];
-	// The member's own email goes from an address in use; a paused one stands in only when none is, and the cloud then
-	// says why the email cannot go.
 	const inUse = addresses.filter((address) => address.status === "active");
 	const own = inUse.length ? inUse : addresses;
-	// An agent's email goes from the address its writer answers, else from the company's first; the member's own from the
-	// one they picked, else from the first.
 	const from = (
 		chosen
 			? (addresses.find((address) => address.handledBy.some((each) => each.staffAgentId === chosen.id)) ??
@@ -3171,7 +4449,6 @@ function writePanel(page: Page): HTMLElement {
 		ui.writing = false;
 		page.redraw("write");
 	};
-	// The From chip: which of the company's addresses the member's own email goes from, when there is a choice.
 	const sender =
 		!chosen && from && own.length > 1
 			? h(
@@ -3213,7 +4490,6 @@ function writePanel(page: Page): HTMLElement {
 					send: "write-send",
 				},
 				gone: sent,
-				// Open again if it was shut meanwhile.
 				kept: () => {
 					ui.writing = true;
 				},
@@ -3221,10 +4497,18 @@ function writePanel(page: Page): HTMLElement {
 			});
 			return;
 		}
-		// An agent reads who it goes to as words: the chips, and what is typed after them.
 		const to = [...draft.to.chips, draft.to.typed.trim()].filter(Boolean).join(", ");
 		const words = draft.text.trim();
-		if (!to || !words) return;
+		if (!to) {
+			draft.error = t("Add who the email goes to");
+			page.redraw("write-to");
+			return;
+		}
+		if (!words) {
+			draft.error = t("The email needs its text");
+			page.redraw("write-text");
+			return;
+		}
 		await tell(
 			page,
 			chosen.id,
@@ -3245,7 +4529,6 @@ function writePanel(page: Page): HTMLElement {
 			class: "mailbox-write-panel",
 			role: "dialog",
 			"aria-labelledby": "mailbox-write-title",
-			// On a short page the window scrolls, and so does its text: a redraw leaves both where they were (show).
 			"data-scroll-key": "write",
 			onsubmit: (event: Event) => {
 				event.preventDefault();
@@ -3253,7 +4536,6 @@ function writePanel(page: Page): HTMLElement {
 			},
 			onkeydown: (event: KeyboardEvent) => {
 				if (event.key === "Escape") close();
-				// Cmd or Ctrl with Enter sends from any field, as in a mail app.
 				else if (event.key === "Enter" && (event.metaKey || event.ctrlKey) && !event.isComposing) {
 					event.preventDefault();
 					void submit();
@@ -3285,7 +4567,6 @@ function writePanel(page: Page): HTMLElement {
 				)
 			: null,
 		recipientsRow(page, draft, "to", Boolean(chosen), "write-to"),
-		// An agent writes the subject of its own email; the member writes theirs.
 		chosen
 			? null
 			: h(
@@ -3304,7 +4585,6 @@ function writePanel(page: Page): HTMLElement {
 							edited(draft, field);
 						},
 						onkeydown: (event: KeyboardEvent) => {
-							// Enter goes on to the text; it does not send an email half written.
 							if (event.key !== "Enter" || event.metaKey || event.ctrlKey || event.isComposing) return;
 							event.preventDefault();
 							(event.currentTarget as HTMLElement).closest("form")?.querySelector("textarea")?.focus();
@@ -3342,7 +4622,6 @@ function writePanel(page: Page): HTMLElement {
 				{ type: "submit", class: "mailbox-primary", disabled: ui.busy, "data-focus-key": "write-send" },
 				chosen ? t("Ask {name} to write it", { name: chosen.displayName }) : ui.busy ? t("Sending") : t("Send"),
 			),
-			// Beside it: who sends it, and from which of the company's addresses (the From chip says so when it shows).
 			chosen
 				? h(
 						"span",
@@ -3361,16 +4640,11 @@ function writePanel(page: Page): HTMLElement {
 	);
 }
 
-// An answer in a thread ---------------------------------------------------------------------------------------------
-
-/** One of the company's own addresses, tagged or not: a company never emails its own mailboxes. */
 function ownAddress(page: Page, address: string): boolean {
 	const plain = address.toLowerCase().replace(/\+[^@]*(?=@)/, "");
 	return (page.company.store.get().mail?.addresses ?? []).some((own) => own.address.toLowerCase() === plain);
 }
 
-/** The addresses among `listed` ("Anna Holm <anna@acme.dk>" is its address), each once, without the company's own and
- * without those in `known`. What is no address is left out: nobody typed it. */
 function outsiders(page: Page, listed: readonly string[], known: readonly string[] = []): string[] {
 	const found: string[] = [];
 	for (const address of listed.flatMap(pastedRecipients).filter(isAddress)) {
@@ -3380,15 +4654,11 @@ function outsiders(page: Page, listed: readonly string[], known: readonly string
 	return found;
 }
 
-/** Who an answer to `message` goes to. A reply to a received email goes to where the email asks its answers to go (its
- * Reply-To), else to who sent it; a reply to an email the company sent follows it up, to who that went to. To all,
- * everyone else the message went to has it too, as it had them: in To or as a copy. */
 function answerRecipients(page: Page, message: MailMessage, all: boolean): { to: string[]; cc: string[] } {
 	if (message.kind === "sent") {
 		const to = outsiders(page, message.to);
 		return { to, cc: all ? outsiders(page, message.cc, to) : [] };
 	}
-	// An email from an address nobody reads ("no-reply@") names where its answers go: they go there, not to its sender.
 	const asked = outsiders(page, message.replyTo);
 	const sender = asked.length ? asked : outsiders(page, message.fromAddress ? [message.fromAddress] : []);
 	if (!all) return { to: sender, cc: [] };
@@ -3396,16 +4666,12 @@ function answerRecipients(page: Page, message: MailMessage, all: boolean): { to:
 	return { to, cc: outsiders(page, message.cc, to) };
 }
 
-/** An answer's subject: the message's own behind "Re:" or "Fwd:", said once, on one line of at most 200 characters (as
- * the cloud takes a subject). */
 function answerSubject(subject: string | undefined, forward: boolean): string {
 	const plain = (subject ?? "").replace(/[\p{Cc}\s]+/gu, " ").trim() || t("(no subject)");
 	const marked = (forward ? /^fwd?:/i : /^re:/i).test(plain);
 	return [...(marked ? plain : `${forward ? "Fwd" : "Re"}: ${plain}`)].slice(0, 200).join("");
 }
 
-/** A message sent on to someone else: its sender, day and time, subject, recipients and text, as a mail app sets them
- * under the member's own words, cut to the length an email's text may have. */
 function forwarded(message: MailMessage, summary: MailThreadSummary): string {
 	const to = message.kind === "received" && !message.to.length ? [summary.address] : message.to;
 	const sent = new Date(message.at).toLocaleString(presentationLocale(), {
@@ -3413,6 +4679,11 @@ function forwarded(message: MailMessage, summary: MailThreadSummary): string {
 		timeStyle: "short",
 		timeZone: presentationTimeZone(),
 	});
+	const bodyText = message.text?.trim()
+		? message.text
+		: message.kind === "received" && message.html
+			? mailHtmlToText(message.html)
+			: "";
 	const lines = [
 		`---------- ${t("Forwarded message")} ----------`,
 		`${t("From")}: ${senderOf(message)}`,
@@ -3421,14 +4692,11 @@ function forwarded(message: MailMessage, summary: MailThreadSummary): string {
 		`${t("To")}: ${to.join(", ")}`,
 		...(message.cc.length ? [`${t("Cc")}: ${message.cc.join(", ")}`] : []),
 		"",
-		message.text ?? "",
+		bodyText,
 	];
 	return [...`\n\n${lines.join("\n")}`].slice(0, 20_000).join("");
 }
 
-/** Under a thread's messages: Reply, Reply all and Forward, as a mail app has them, or the answer one of them opened.
- * They answer the thread's newest message. Reply all shows when it goes to more than Reply does. Account mail shows
- * no text and is not answered, and a member who may not write in the company answers nothing. */
 function replyArea(
 	page: Page,
 	thread: string,
@@ -3459,7 +4727,6 @@ function replyArea(
 							...newDraft(),
 							kind,
 							message: { kind: newest.kind, id: newest.id },
-							// It goes from the thread's own address, kept with the answer (`replyBox`).
 							from: summary.address,
 							to: { chips: [...to], typed: "" },
 							cc: { chips: [...cc], typed: "" },
@@ -3467,9 +4734,7 @@ function replyArea(
 							text: forward ? forwarded(newest, summary) : "",
 						},
 					};
-					// The member writes on where something is missing: who a forward goes to, else the text.
 					page.redraw(to.length ? "reply-text" : "reply-to");
-					// The answer opens under the thread: all of it comes into view, as far as the page has room.
 					root?.querySelector(".mailbox-reply")?.scrollIntoView?.({ block: "nearest" });
 				},
 			},
@@ -3485,17 +4750,9 @@ function replyArea(
 	);
 }
 
-/** An answer being written at the foot of its thread, as a mail app's reply box: who it goes to as chips, its text,
- * Send and, at the foot's end, the bin that lets it go. Send sends it as the member's own email from the thread's
- * address, in the thread (a forward as a new email). That address is the answer's from the moment it is opened: no
- * other address stands in when it is paused or gone meanwhile (the cloud then says so), so the answer never leaves
- * from somewhere the member did not see, and sent again as it stands it is the same email. The Writer chip gives a
- * reply to an agent instead: the member's words go to that agent as their own message, with the email's subject and
- * sender as quotes, and the agent answers whoever it finds right. */
 function replyBox(page: Page, thread: string, summary: MailThreadSummary, reply: Reply): HTMLElement {
 	const { ui } = page;
 	const forward = reply.kind === "forward";
-	// A forward is the member's own email: an agent answers an email, and sends none on.
 	const chosen = forward ? undefined : agentsAtWork(page).find((agent) => agent.id === reply.writer);
 	const from = reply.from ?? summary.address;
 	const [label, glyph] =
@@ -3524,7 +4781,6 @@ function replyBox(page: Page, thread: string, summary: MailThreadSummary, reply:
 					send: "reply-send",
 				},
 				gone: drop,
-				// Back in its thread if the member left it meanwhile.
 				kept: () => {
 					ui.open = thread;
 					ui.letter = null;
@@ -3534,13 +4790,22 @@ function replyBox(page: Page, thread: string, summary: MailThreadSummary, reply:
 			return;
 		}
 		const words = reply.text.trim();
+		if (!words) {
+			reply.error = t("The email needs its text");
+			page.redraw("reply-text");
+			return;
+		}
 		const quoted = messageText(
 			t("Please answer the email {subject} from {from_name}: "),
 			mailRow(summary),
 			"mail",
 			(_column, value) => String(value ?? ""),
 		);
-		if (!words || !quoted) return;
+		if (!quoted) {
+			reply.error = t("That didn't work. Try again.");
+			page.redraw("reply-send");
+			return;
+		}
 		await tell(
 			page,
 			chosen.id,
@@ -3564,7 +4829,6 @@ function replyBox(page: Page, thread: string, summary: MailThreadSummary, reply:
 					void submit();
 				},
 				onkeydown: (event: KeyboardEvent) => {
-					// Cmd or Ctrl with Enter sends from any field, as in a mail app.
 					if (event.key !== "Enter" || !(event.metaKey || event.ctrlKey) || event.isComposing) return;
 					event.preventDefault();
 					void submit();
@@ -3576,7 +4840,6 @@ function replyBox(page: Page, thread: string, summary: MailThreadSummary, reply:
 				h("span", { class: "mailbox-reply-kind" }, icon(glyph), label),
 				forward ? null : writerChip(page, reply, "reply-writer"),
 			),
-			// An agent answers whoever it finds right; the member's own answer goes to who the chips say.
 			chosen ? null : recipientsRow(page, reply, "to", false, "reply-to"),
 			!chosen && (reply.cc.chips.length || reply.cc.typed)
 				? recipientsRow(page, reply, "cc", false, "reply-cc")
@@ -3620,7 +4883,6 @@ function replyBox(page: Page, thread: string, summary: MailThreadSummary, reply:
 					{ type: "submit", class: "mailbox-primary", disabled: ui.busy, "data-focus-key": "reply-send" },
 					chosen ? t("Ask {name} to write it", { name: chosen.displayName }) : ui.busy ? t("Sending") : t("Send"),
 				),
-				// Beside it: who sends it, and from which of the company's addresses.
 				chosen
 					? h("span", { class: "mailbox-muted" }, t("{name} writes and sends it", { name: chosen.displayName }))
 					: from

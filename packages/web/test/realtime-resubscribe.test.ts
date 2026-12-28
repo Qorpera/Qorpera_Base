@@ -523,22 +523,44 @@ describe("a company's hints by push", () => {
 			// A company's machines (20260930712000): to every member.
 			["broadcast", "machines"],
 			["broadcast", "surfaces"],
+			["broadcast", "activity"],
+			["broadcast", "phone-calls"],
 		]);
 		made[0]!.status!("SUBSCRIBED");
 		expect(health).toEqual(["connecting", "connected"]);
 		expect(subscription.live()).toBe(true);
 		const fire = (event: string) => made[0]!.bindings.find(([, filter]) => filter.event === event)![2]({ event });
-		for (const event of ["sessions", "staff", "access", "company-file", "member-chats", "machines", "surfaces"])
+		for (const event of [
+			"sessions",
+			"staff",
+			"access",
+			"company-file",
+			"member-chats",
+			"machines",
+			"surfaces",
+			"activity",
+			"phone-calls",
+		])
 			fire(event);
-		expect(changes).toEqual(["sessions", "staff", "access", "company-file", "member-chats", "machines", "surfaces"]);
+		expect(changes).toEqual([
+			"sessions",
+			"staff",
+			"access",
+			"company-file",
+			"member-chats",
+			"machines",
+			"surfaces",
+			"activity",
+			"phone-calls",
+		]);
 		// The sidebar's hints count from when the sidebar was read, as its own channel did.
 		fire("sidebar");
-		expect(changes).toHaveLength(7);
+		expect(changes).toHaveLength(9);
 		const sidebar = vi.fn();
 		const following = subscription.followSidebar(sidebar);
 		fire("sidebar");
 		expect(sidebar).toHaveBeenCalledTimes(1);
-		expect(changes).toHaveLength(7);
+		expect(changes).toHaveLength(9);
 		expect(following.live()).toBe(true);
 		// No channel of its own while the company's topic carries them.
 		expect(made).toHaveLength(1);
@@ -604,11 +626,11 @@ describe("a company's hints by push", () => {
 			() => {},
 		);
 		await vi.advanceTimersByTimeAsync(0);
-		// The first one's leave has not finished when the company opens again.
+		const baseRemove = removeChannel.getMockImplementation()!;
 		const leave = deferred<string>();
-		removeChannel.mockImplementationOnce(async () => {
-			order.push("remove 0");
-			return leave.promise;
+		removeChannel.mockImplementationOnce(async (channel: FakeChannel) => {
+			await leave.promise;
+			return baseRemove(channel);
 		});
 		first.stop();
 		const second = subscribeCompanyRealtime(
@@ -619,12 +641,14 @@ describe("a company's hints by push", () => {
 			() => {},
 		);
 		await vi.advanceTimersByTimeAsync(0);
-		// It removes the held channel again rather than take it back, then joins on a new one.
-		expect(order).toEqual(["setAuth", "subscribe 0", "remove 0", "remove 0", "setAuth", "subscribe 1"]);
+		expect(removeChannel).toHaveBeenCalledTimes(1);
+		expect(made).toHaveLength(1);
+		leave.resolve("ok");
+		await vi.advanceTimersByTimeAsync(0);
+		expect(order).toEqual(["setAuth", "subscribe 0", "remove 0", "setAuth", "subscribe 1"]);
 		expect(made).toHaveLength(2);
 		expect(made[1]!.topic).toBe(`realtime:${topic}`);
 		expect(made[1]!.subscribe).toHaveBeenCalledTimes(1);
-		leave.resolve("ok");
 		second.stop();
 	});
 

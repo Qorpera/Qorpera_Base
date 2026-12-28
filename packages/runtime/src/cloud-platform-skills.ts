@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
 import { parseCloudSkillFile } from "@qorpera/cloud-client/cloud-skill-file";
 import type { SurfaceStarterKind } from "@qorpera/contracts";
-import { PLATFORM_SKILL_FILES } from "./cloud-platform-skills.generated.ts";
+import { PLATFORM_SKILL_FILES } from "./cloud-embedded-assets.ts";
+
+export { PLATFORM_SKILL_FILES };
 
 export interface CloudPlatformSkill {
 	readonly name: string;
@@ -28,6 +30,8 @@ export const CLOUD_PLATFORM_SKILLS: ReadonlyMap<string, CloudPlatformSkill> = ne
 export const SURFACE_STARTER_SKILLS: Readonly<Record<SurfaceStarterKind, string>> = {
 	product: "product-studio",
 	identity: "identity-studio",
+	strategy: "strategy-studio",
+	analytics: "analytics-studio",
 	custom: "custom-surface",
 };
 

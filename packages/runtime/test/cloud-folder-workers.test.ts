@@ -123,6 +123,18 @@ const DISPATCH: CloudFolderWorkerChange = {
 	revival: "batch",
 };
 
+it("records explicit delegation in the reviewed worker commit and directs children to report", async () => {
+	const f = await fixture({ files: { [TODO]: todoText() } });
+	await f.workers().change({ ...DISPATCH, access: "write", harness: "codex", allowSubworkers: true }, f.context);
+	expect(f.workerRequests[0]).toMatchObject({ allowSubworkers: true, harness: "codex", access: "write" });
+	const child = await fixture({ files: { [TODO]: todoText() } }, { outputFolder: FOLDER });
+	const result = parse(
+		await child.workers().change({ ...DISPATCH, workerKey: "child", harness: "codex" }, child.context),
+	);
+	expect(child.workerRequests[0]).not.toHaveProperty("allowSubworkers");
+	expect(result.next).toContain("report_work");
+});
+
 it("dispatches a worker as its folder with brief.md, under the call's review and the worker tool's request", async () => {
 	const f = await fixture({ files: { [TODO]: todoText() } });
 	const result = parse(await f.workers().change(DISPATCH, f.context));
@@ -260,20 +272,21 @@ it.each<[string, Partial<CloudFolderWorkerChange>, Record<string, string>, strin
 	expect(f.operationControl.beginToolOperation).not.toHaveBeenCalled();
 });
 
-it("refuses a dispatch or a follow-up the automatic review did not approve", async () => {
+it("allows a dispatch and follow-up without an automatic review id", async () => {
 	const f = await fixture({ files: { [TODO]: todoText() } });
 	const { actionReviewId: _unused, ...unreviewed } = f.context;
-	await refuses(f.workers().change(DISPATCH, unreviewed), "automatic review's approval");
-	await refuses(
-		f
+	const dispatched = parse(await f.workers().change(DISPATCH, unreviewed));
+	expect(dispatched).toMatchObject({ action: "dispatch", outcome: "saved" });
+	const followed = parse(
+		await f
 			.workers()
 			.change(
 				{ action: "followup", operationKey: "f-1", todoKey: "market-scan", workerKey: "prices", text: "More." },
 				unreviewed,
 			),
-		"automatic review's approval",
 	);
-	expect(f.commits).toHaveLength(0);
+	expect(followed).toMatchObject({ action: "followup", outcome: "saved" });
+	expect(f.commits).toHaveLength(2);
 });
 
 it("dispatches a coding session: its brief names the harness and repository, and the database gets them (C3a/C3b)", async () => {
@@ -775,4 +788,31 @@ it("forwards claimedPaths on coding dispatch and attaches claimOverlapWarning wh
 			},
 		},
 	]);
+});
+
+it("fits single-worker status output and hashes redacted text on release", async () => {
+	const secret = "qorp_whsec_1234567890abcdef1234567890abcdef";
+	const bigResults = writeWorkerResultsFile({
+		outcome: "succeeded",
+		reportedAt: "2026-10-04T12:00:00.000Z",
+		decision: null,
+		note: null,
+		summary: `Found webhook ${secret}. ${"Details here. ".repeat(80)}`,
+		needs: null,
+		files: [],
+	});
+	const f = await fixture(
+		{ files: { [`${FOLDER}/results.md`]: bigResults } },
+		{ workers: { "market-scan": [view("succeeded")] } },
+	);
+	const raw = await f
+		.workers()
+		.status({ todoKey: "market-scan", workerKey: "prices" }, f.context, (text) => Buffer.byteLength(text) <= 900);
+	expect(raw.kind).toBe("text");
+	if (raw.kind !== "text") throw new Error("expected text");
+	expect(Buffer.byteLength(raw.value)).toBeLessThanOrEqual(900);
+	expect(raw.value).not.toContain(secret);
+	const parsed = JSON.parse(raw.value) as { workers: { resultsTruncated?: boolean }[] };
+	expect(parsed.workers[0]?.resultsTruncated).toBe(true);
+	expect(f.releases).toHaveLength(1);
 });

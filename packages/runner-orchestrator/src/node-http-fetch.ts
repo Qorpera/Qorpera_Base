@@ -76,71 +76,86 @@ async function executeRequest(
 			signal?.removeEventListener("abort", abort);
 			action();
 		};
+		const onRequestError = (error: Error): void => finish(() => reject(error));
+		const ignoreError = (): void => undefined;
 		const request = (url.protocol === "https:" ? httpsRequest : httpRequest)(
 			url,
 			{ method, headers: Object.fromEntries(headers.entries()) },
 			(response) => {
 				const status = response.statusCode ?? 0;
 				const location = response.headers.location;
-				if (status >= 300 && status < 400 && location) {
+				if (status >= 300 && status < 400 && location && (redirect === "error" || redirect === "follow")) {
+					request.off("error", onRequestError);
+					request.on("error", ignoreError);
+					response.on("error", ignoreError);
 					if (redirect === "error") {
 						response.destroy();
 						finish(() => reject(new TypeError("Node HTTP transport rejected a redirect")));
 						return;
 					}
-					if (redirect === "follow") {
-						response.destroy();
-						if (redirects >= MAX_REDIRECTS) {
-							finish(() => reject(new TypeError("Node HTTP transport exceeded its redirect limit")));
-							return;
-						}
-						let nextUrl: URL;
-						try {
-							nextUrl = new URL(location, url);
-						} catch (error) {
-							finish(() => reject(error));
-							return;
-						}
-						const nextHeaders = new NodeHttpHeaders(Array.from(headers.entries()));
-						if (nextUrl.origin !== url.origin) {
-							nextHeaders.delete("authorization");
-							nextHeaders.delete("cookie");
-							nextHeaders.delete("apikey");
-						}
-						const switchToGet = status === 303 || ((status === 301 || status === 302) && method === "POST");
-						if (switchToGet) {
-							nextHeaders.delete("content-length");
-							nextHeaders.delete("content-type");
-						}
-						signal?.removeEventListener("abort", abort);
-						void executeRequest(
-							nextUrl,
-							switchToGet ? "GET" : method,
-							nextHeaders,
-							switchToGet ? undefined : body,
-							redirect,
-							signal,
-							redirects + 1,
-						).then(
-							(value) => finish(() => resolve(value)),
-							(error: unknown) => finish(() => reject(error)),
-						);
+					response.destroy();
+					if (redirects >= MAX_REDIRECTS) {
+						finish(() => reject(new TypeError("Node HTTP transport exceeded its redirect limit")));
 						return;
 					}
+					let nextUrl: URL;
+					try {
+						nextUrl = new URL(location, url);
+					} catch (error) {
+						finish(() => reject(error));
+						return;
+					}
+					const nextHeaders = new NodeHttpHeaders(Array.from(headers.entries()));
+					if (nextUrl.origin !== url.origin) {
+						nextHeaders.delete("authorization");
+						nextHeaders.delete("cookie");
+						nextHeaders.delete("apikey");
+					}
+					const switchToGet = status === 303 || ((status === 301 || status === 302) && method === "POST");
+					if (switchToGet) {
+						nextHeaders.delete("content-length");
+						nextHeaders.delete("content-type");
+					}
+					signal?.removeEventListener("abort", abort);
+					void executeRequest(
+						nextUrl,
+						switchToGet ? "GET" : method,
+						nextHeaders,
+						switchToGet ? undefined : body,
+						redirect,
+						signal,
+						redirects + 1,
+					).then(
+						(value) => finish(() => resolve(value)),
+						(error: unknown) => finish(() => reject(error)),
+					);
+					return;
 				}
 				const chunks: Buffer[] = [];
 				let bytes = 0;
+				const onResponseError = (error: Error): void => finish(() => reject(error));
 				response.on("data", (chunk: Buffer | string) => {
 					const encoded = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
 					bytes += encoded.byteLength;
 					if (bytes > MAX_RESPONSE_BYTES) {
-						response.destroy(new Error("Node HTTP transport response exceeded its byte limit"));
+						const limitError = new Error("Node HTTP transport response exceeded its byte limit");
+						request.off("error", onRequestError);
+						request.on("error", ignoreError);
+						response.off("error", onResponseError);
+						response.on("error", ignoreError);
+						finish(() => reject(limitError));
+						response.destroy();
+						request.destroy();
 						return;
 					}
 					chunks.push(encoded);
 				});
-				response.once("error", (error) => finish(() => reject(error)));
-				response.once("end", () =>
+				response.once("error", onResponseError);
+				response.once("end", () => {
+					if (!response.complete) {
+						finish(() => reject(new Error("Node HTTP transport response terminated prematurely")));
+						return;
+					}
 					finish(() =>
 						resolve(
 							new NodeHttpResponse(Buffer.concat(chunks), {
@@ -149,28 +164,27 @@ async function executeRequest(
 								headers: responseHeaders(response.headers),
 							}),
 						),
-					),
-				);
+					);
+				});
+				response.once("close", () => {
+					if (!settled && !response.complete) {
+						finish(() => reject(new Error("Node HTTP transport response closed before completion")));
+					}
+				});
 			},
 		);
 		const abort = (): void => {
 			request.destroy(signal?.reason ?? new Error("Node HTTP transport aborted"));
 		};
 		signal?.addEventListener("abort", abort, { once: true });
-		request.once("error", (error) => finish(() => reject(error)));
+		request.once("error", onRequestError);
 		if (body) request.write(body);
 		request.end();
 	});
 }
 
-/**
- * Buffered Node HTTP transport for hardened `--jitless` services. Node 22's
- * built-in fetch lazily requires WebAssembly, which V8 deliberately hides in
- * jitless mode. This narrow transport preserves the no-JIT/MDWE boundary.
- */
+// WHY: Referencing global Request triggers Undici/WASM loading on Node 22 under --jitless; discriminate strings and URLs instead.
 function isRequest(input: string | URL | ServiceHttpRequest): input is ServiceHttpRequest {
-	// Referencing the global Request constructor itself loads Undici/WASM on
-	// Node 22. The typed transport accepts strings, URLs and Request objects.
 	return typeof input !== "string" && !(input instanceof URL);
 }
 

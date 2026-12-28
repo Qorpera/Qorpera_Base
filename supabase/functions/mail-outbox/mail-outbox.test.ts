@@ -6,6 +6,7 @@ import {
 	BATCH,
 	createMailObjectReader,
 	handleMailOutbox,
+	isPublicIpAddress,
 	type MailJob,
 	type MailOutboxStore,
 	MailSendError,
@@ -18,6 +19,7 @@ import {
 	parseMailClaim,
 	providerEmail,
 	ResendSender,
+	sendOneClickUnsubscribe,
 	StorageObjectReader,
 } from "./mail-outbox.ts";
 
@@ -54,6 +56,7 @@ function outbox(
 	};
 	const keys: string[] = [];
 	const sleeps: number[] = [];
+	let clock = 1_000;
 	const store: MailOutboxStore = {
 		async claim(limit, leaseId) {
 			calls.claim.push([limit, leaseId]);
@@ -90,8 +93,10 @@ function outbox(
 				...(objects ? { objects: () => objects } : {}),
 				sender,
 				leaseId: () => LEASE,
+				now: () => clock,
 				sleep: async (ms) => {
 					sleeps.push(ms);
+					clock += ms;
 				},
 			}),
 	};
@@ -608,15 +613,12 @@ describe("mail outbox attachments", () => {
 		);
 		assert.throws(() => new ObjectGatewayReader("https://user:pass@objects.internal.example", validToken), /clean https origin/);
 		assert.throws(() => new ObjectGatewayReader("https://objects.internal.example", "short-token"), /43-character/);
-		assert.throws(
-			() =>
-				createMailObjectReader({
-					objectGatewayUrl: "https://objects.internal.example",
-					supabaseUrl: "https://project.example.test",
-					secretKey: KEY,
-				}),
-			/must be set together/,
-		);
+		const sharedGatewayFallback = createMailObjectReader({
+			objectGatewayUrl: "https://objects.internal.example",
+			supabaseUrl: "https://project.example.test",
+			secretKey: KEY,
+		});
+		assert.ok(sharedGatewayFallback instanceof StorageObjectReader);
 		assert.throws(
 			() =>
 				createMailObjectReader({
@@ -624,7 +626,7 @@ describe("mail outbox attachments", () => {
 					supabaseUrl: "https://project.example.test",
 					secretKey: KEY,
 				}),
-			/must be set together/,
+			/QORPERA_OBJECT_GATEWAY_URL is required/,
 		);
 		const fallback = createMailObjectReader({
 			supabaseUrl: "https://project.example.test",
@@ -782,5 +784,339 @@ describe("mail outbox attachments", () => {
 			messageIds: 0,
 		});
 		assert.equal(sent.length, 0);
+	});
+
+	it("validates public IP addresses and blocks SSRF targets for one-click unsubscribe", async () => {
+		assert.equal(isPublicIpAddress("93.184.216.34"), true);
+		assert.equal(isPublicIpAddress("1.1.1.1"), true);
+		assert.equal(isPublicIpAddress("2606:2800:220:1:248:1893:25c8:1946"), true);
+		for (const bad of [
+			"127.0.0.1",
+			"10.0.0.1",
+			"172.16.0.1",
+			"192.168.1.1",
+			"169.254.169.254",
+			"100.64.0.1",
+			"0.0.0.0",
+			"224.0.0.1",
+			"::1",
+			"fe80::1",
+			"fc00::1",
+			"fd12:3456::1",
+			"2001:db8::1",
+			"2001:2::1",
+			"2001:10::1",
+			"2001:1f::1",
+			"2001:20::1",
+			"2001:2f::1",
+			"::ffff:127.0.0.1",
+			"not-an-ip",
+		]) {
+			assert.equal(isPublicIpAddress(bad), false, `expected ${bad} to be rejected`);
+		}
+
+		let fetched = 0;
+		const neverFetch = (async () => {
+			fetched += 1;
+			return new Response("ok");
+		}) as typeof fetch;
+		const publicResolve = async () => ["93.184.216.34"];
+
+		for (const badUrl of [
+			"http://news.example.org/unsub",
+			"https://user:pass@news.example.org/unsub",
+			"https://news.example.org:8443/unsub",
+			"https://localhost/unsub",
+			"https://service.local/unsub",
+			"https://db.internal/unsub",
+			"https://169.254.169.254/latest/meta-data",
+			"https://127.0.0.1/unsub",
+			"https://[::1]/unsub",
+			"not-a-url",
+		]) {
+			await assert.rejects(
+				() => sendOneClickUnsubscribe(badUrl, { fetchImpl: neverFetch, resolveHost: publicResolve }),
+				(err: unknown) => err instanceof MailSendError && !err.retryable,
+			);
+		}
+
+		await assert.rejects(
+			() =>
+				sendOneClickUnsubscribe("https://rebind.example.org/unsub", {
+					fetchImpl: neverFetch,
+					resolveHost: async () => ["93.184.216.34", "169.254.169.254"],
+				}),
+			(err: unknown) => err instanceof MailSendError && !err.retryable,
+		);
+		assert.equal(fetched, 0);
+
+		const requests: { url: string; method?: string; body?: unknown; redirect?: string; contentType?: string }[] = [];
+		await sendOneClickUnsubscribe("https://news.example.org/unsub?token=abc", {
+			resolveHost: publicResolve,
+			fetchImpl: (async (input, init) => {
+				const headers = new Headers(init?.headers);
+				requests.push({
+					url: String(input),
+					method: init?.method,
+					body: init?.body,
+					redirect: init?.redirect,
+					contentType: headers.get("content-type") ?? undefined,
+				});
+				return new Response("ok", { status: 200 });
+			}) as typeof fetch,
+		});
+		assert.deepEqual(requests, [
+			{
+				url: "https://news.example.org/unsub?token=abc",
+				method: "POST",
+				body: "List-Unsubscribe=One-Click",
+				redirect: "error",
+				contentType: "application/x-www-form-urlencoded",
+			},
+		]);
+	});
+
+	it("drains one-click unsubscribe jobs alongside outbox sends", async () => {
+		const completed: string[] = [];
+		const failed: { id: string; retryable: boolean; error: string }[] = [];
+		const unsubOk = "73300000-0000-4000-8000-0000000000a1";
+		const unsubFail = "73300000-0000-4000-8000-0000000000a2";
+		const store: MailOutboxStore = {
+			claim: async () => [],
+			complete: async () => undefined,
+			fail: async () => undefined,
+			messageIdsDue: async () => [],
+			recordMessageId: async () => undefined,
+			claimUnsubscribes: async (_limit, leaseId) => [
+				{
+					unsubscribeId: unsubOk,
+					leaseId,
+					url: "https://news.example.org/one-click/ok",
+					attemptCount: 1,
+				},
+				{
+					unsubscribeId: unsubFail,
+					leaseId,
+					url: "https://news.example.org/one-click/503",
+					attemptCount: 1,
+				},
+			],
+			completeUnsubscribe: async (id) => {
+				completed.push(id);
+			},
+			failUnsubscribe: async (id, _leaseId, error, retryable) => {
+				failed.push({ id, retryable, error });
+			},
+		};
+		const sender: MailSender = {
+			send: async () => "unused",
+			messageId: async () => null,
+		};
+		const response = await handleMailOutbox(post(), {
+			keys: [KEY],
+			store: () => store,
+			sender,
+			pace: 0,
+			resolveHost: async () => ["93.184.216.34"],
+			unsubscribeFetch: (async (target) =>
+				String(target).endsWith("/ok")
+					? new Response("done", { status: 200 })
+					: new Response("busy", { status: 503 })) as typeof fetch,
+		});
+		assert.deepEqual(await response.json(), {
+			claimed: 0,
+			sent: 0,
+			retrying: 0,
+			failed: 0,
+			rejected: 0,
+			deferred: 0,
+			messageIds: 0,
+			unsubscribed: 1,
+			unsubscribeFailed: 1,
+		});
+		assert.deepEqual(completed, [unsubOk]);
+		assert.equal(failed.length, 1);
+		assert.equal(failed[0]?.id, unsubFail);
+		assert.equal(failed[0]?.retryable, true);
+		assert.match(failed[0]?.error ?? "", /503/);
+	});
+
+	it("releases unprocessed unsubscribe claims when the outbox time budget runs out", async () => {
+		const completed: string[] = [];
+		const released: string[] = [];
+		const u1 = "73300000-0000-4000-8000-0000000000b1";
+		const u2 = "73300000-0000-4000-8000-0000000000b2";
+		const u3 = "73300000-0000-4000-8000-0000000000b3";
+		let clock = 1000;
+		const store: MailOutboxStore = {
+			claim: async () => [],
+			complete: async () => undefined,
+			fail: async () => undefined,
+			messageIdsDue: async () => [],
+			recordMessageId: async () => undefined,
+			claimUnsubscribes: async (_limit, leaseId) => [
+				{ unsubscribeId: u1, leaseId, url: "https://news.example.org/u1", attemptCount: 1 },
+				{ unsubscribeId: u2, leaseId, url: "https://news.example.org/u2", attemptCount: 1 },
+				{ unsubscribeId: u3, leaseId, url: "https://news.example.org/u3", attemptCount: 1 },
+			],
+			completeUnsubscribe: async (id) => {
+				completed.push(id);
+				clock += 1000;
+			},
+			failUnsubscribe: async () => undefined,
+			releaseUnsubscribe: async (id) => {
+				released.push(id);
+			},
+		};
+		const sender: MailSender = {
+			send: async () => "unused",
+			messageId: async () => null,
+		};
+		const response = await handleMailOutbox(post(), {
+			keys: [KEY],
+			store: () => store,
+			sender,
+			pace: 0,
+			budgetMs: 500,
+			unsubscribeConcurrency: 1,
+			now: () => clock,
+			resolveHost: async () => ["93.184.216.34"],
+			unsubscribeFetch: (async () => new Response("ok", { status: 200 })) as typeof fetch,
+		});
+		assert.deepEqual(await response.json(), {
+			claimed: 0,
+			sent: 0,
+			retrying: 0,
+			failed: 0,
+			rejected: 0,
+			deferred: 0,
+			messageIds: 0,
+			unsubscribed: 1,
+			unsubscribeFailed: 0,
+		});
+		assert.deepEqual(completed, [u1]);
+		assert.deepEqual(released, [u2, u3]);
+	});
+
+	it("bounds DNS timeout, runs unsubscribes concurrently (4), isolates completeUnsubscribe errors, and caps email chunk concurrency at 4", async () => {
+		await assert.rejects(
+			() =>
+				sendOneClickUnsubscribe("https://tarpit.example.org/unsub", {
+					dnsTimeoutMs: 25,
+					timeoutMs: 1_000,
+					resolveHost: () => new Promise<readonly string[]>(() => {}),
+					fetchImpl: async () => assert.fail("fetch must not run after DNS timeout"),
+				}),
+			(err: unknown) => err instanceof MailSendError && err.retryable,
+		);
+
+		let activeUnsub = 0;
+		let peakUnsub = 0;
+		const failedUnsub: string[] = [];
+		const unsubIds = Array.from({ length: 8 }, (_, idx) => `73300000-0000-4000-8000-000000000c0${idx}`);
+		const unsubStore: MailOutboxStore = {
+			claim: async () => [],
+			complete: async () => undefined,
+			fail: async () => undefined,
+			messageIdsDue: async () => [],
+			recordMessageId: async () => undefined,
+			claimUnsubscribes: async (_limit, leaseId) =>
+				unsubIds.map((id, idx) => ({
+					unsubscribeId: id,
+					leaseId,
+					url: `https://news.example.org/u/${idx}`,
+					attemptCount: 1,
+				})),
+			completeUnsubscribe: async (id) => {
+				if (id === unsubIds[0]) throw new Error("transient db completion error");
+			},
+			failUnsubscribe: async (id) => {
+				failedUnsub.push(id);
+			},
+		};
+		const unsubRes = await handleMailOutbox(post(), {
+			keys: [KEY],
+			store: () => unsubStore,
+			sender: { send: async () => "unused", messageId: async () => null },
+			pace: 0,
+			resolveHost: async () => ["93.184.216.34"],
+			unsubscribeFetch: async () => {
+				activeUnsub += 1;
+				peakUnsub = Math.max(peakUnsub, activeUnsub);
+				await new Promise((resolve) => setTimeout(resolve, 10));
+				activeUnsub -= 1;
+				return new Response("ok", { status: 200 });
+			},
+		});
+		assert.equal(peakUnsub, 4);
+		assert.deepEqual(failedUnsub, []);
+		assert.deepEqual(await unsubRes.json(), {
+			claimed: 0,
+			sent: 0,
+			retrying: 0,
+			failed: 0,
+			rejected: 0,
+			deferred: 0,
+			messageIds: 0,
+			unsubscribed: 7,
+			unsubscribeFailed: 0,
+		});
+
+		const chunkObjects = new Map<string, Uint8Array>();
+		const make5MiB = (seed: number) => new Uint8Array(5 * 1024 * 1024).map((_, i) => (i * 17 + seed) & 0xff);
+		const multiFiles = [
+			companyFile(chunkObjects, make5MiB(1), "a.bin"),
+			companyFile(chunkObjects, make5MiB(2), "b.bin"),
+			companyFile(chunkObjects, make5MiB(3), "c.bin"),
+			companyFile(chunkObjects, make5MiB(4), "d.bin"),
+		];
+		let activeChunks = 0;
+		let peakChunks = 0;
+		const cappedReader: ObjectReader = {
+			async get(_companyId, sha256) {
+				activeChunks += 1;
+				peakChunks = Math.max(peakChunks, activeChunks);
+				await new Promise((resolve) => setTimeout(resolve, 8));
+				activeChunks -= 1;
+				return chunkObjects.get(sha256) ?? null;
+			},
+		};
+		const { sender } = recording();
+		const harness = outbox([job(1, { companyId: COMPANY, attachments: multiFiles })], sender, cappedReader);
+		const res = await handleMailOutbox(post(), {
+			keys: [KEY],
+			store: () => harness.store,
+			objects: () => cappedReader,
+			sender,
+			pace: 0,
+		});
+		assert.equal((await res.json()).sent, 1);
+		assert.ok(peakChunks <= 4, `expected email-wide chunk concurrency <= 4, got ${peakChunks}`);
+
+		const siblingSignals: AbortSignal[] = [];
+		let firstFailed = false;
+		const abortingReader: ObjectReader = {
+			async get(_companyId, sha256, signal) {
+				if (signal) siblingSignals.push(signal);
+				if (!firstFailed && sha256 === multiFiles[0]!.manifestSha256) {
+					firstFailed = true;
+					await new Promise((resolve) => setTimeout(resolve, 5));
+					throw new MailSendError("first attachment failed", true);
+				}
+				await new Promise((resolve) => setTimeout(resolve, 40));
+				return chunkObjects.get(sha256) ?? null;
+			},
+		};
+		const abortHarness = outbox([job(1, { companyId: COMPANY, attachments: multiFiles })], sender, abortingReader);
+		const abortRes = await handleMailOutbox(post(), {
+			keys: [KEY],
+			store: () => abortHarness.store,
+			objects: () => abortingReader,
+			sender,
+			pace: 0,
+		});
+		assert.equal((await abortRes.json()).retrying, 1);
+		assert.ok(siblingSignals.length >= 2);
+		assert.ok(siblingSignals.every((sig) => sig.aborted));
 	});
 });

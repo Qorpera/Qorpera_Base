@@ -8,6 +8,7 @@ import {
 	type CloudCodingStorageBinding,
 	cloudCodingSessionLayout,
 	createCloudCodingStorageBinding,
+	UUID_PATTERN,
 } from "@qorpera/contracts";
 import { withTimeoutScope } from "./abort-scope.ts";
 import {
@@ -29,31 +30,16 @@ import {
 } from "./lxd-client.ts";
 import { checkDirectory, code, publish, readRecord, syncDirectory } from "./lxd-office-journal-files.ts";
 
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const SHA = /^[0-9a-f]{64}$/;
 const NAME = /^[a-z][a-z0-9-]{0,62}$/;
 const MAX_EVENTS = 384;
-// Old journals could fill all 384 slots with a start. Keep three emergency
-// slots for that exact stop; new starts reserve stop space and rotate first.
 const MAX_RETAINED_EVENTS = MAX_EVENTS + 3;
-// A stop or delete that failed is re-issued from the VM's own state, at most
-// this many failed attempts in a row; then an operator.
 const MAX_FAILED_ATTEMPTS = 3;
-// A disposable VM's effect that LXD never confirmed (a crash, a restart, a
-// refused submission) is settled from the VM itself once any operation it
-// could have started is long over.
 const DISPATCH_SETTLE_MS = 10 * 60_000;
-// A member's machine that stopped by itself more than this many times within
-// the window waits for an operator: a stop-start loop (a watchdog that keeps
-// stopping it, a guest that keeps powering off) is never run again by itself.
 const MAX_OUTSIDE_STOPS = 3;
 const OUTSIDE_STOP_WINDOW_MS = 60 * 60_000;
 const OUTSIDE_STOP = /^outside-stop-\d{6}-\d{6}\.json$/;
 
-/** One member's coding machine in one company environment: the machine SQL
- * planned (qorpera_plan_coding_machine) from the environment's VM policy. It
- * carries no session: sessions attach their NAS folders while their turn runs.
- * No model login, repository credential, identity volume or inherited profile. */
 export interface LxdCodingMachineBinding {
 	schema: "qorpera.lxd-coding-machine/v1";
 	machineId: string;
@@ -90,13 +76,10 @@ const MACHINE_KEYS = [
 ] as const;
 
 export function lxdCodingMachineName(machineId: string): string {
-	if (!UUID.test(machineId)) throw new Error("INVALID_CODING_MACHINE_BINDING");
+	if (!UUID_PATTERN.test(machineId)) throw new Error("INVALID_CODING_MACHINE_BINDING");
 	return `qorpera-coding-machine-${machineId.replaceAll("-", "")}`;
 }
 
-/** The binding in its one canonical key order: `text` is what SQL hashes into
- * the machine's instance digest on its first run authority, so it is the same
- * text every time. */
 export const CODING_MACHINE_BASE_CONFIG: Readonly<Record<string, string>> = Object.freeze({
 	"boot.mode": "uefi-secureboot",
 	"boot.autostart": "false",
@@ -116,7 +99,7 @@ export function lxdCodingMachinePlan(value: LxdCodingMachineBinding): {
 		Object.keys(value).sort().join() !== [...MACHINE_KEYS].sort().join() ||
 		value.schema !== "qorpera.lxd-coding-machine/v1" ||
 		![value.machineId, value.companyId, value.environmentId, value.memberUserId].every(
-			(id) => typeof id === "string" && UUID.test(id),
+			(id) => typeof id === "string" && UUID_PATTERN.test(id),
 		) ||
 		typeof value.providerId !== "string" ||
 		!/^[a-z][a-z0-9_-]{0,63}$/.test(value.providerId) ||
@@ -124,7 +107,6 @@ export function lxdCodingMachinePlan(value: LxdCodingMachineBinding): {
 			(sha) => typeof sha === "string" && SHA.test(sha),
 		) ||
 		![value.project, value.storagePool, value.network].every((name) => typeof name === "string" && NAME.test(name)) ||
-		// An agent road machine: its only card is on the agents' bridge (deploy/agent-exit).
 		value.network !== AGENT_BRIDGE ||
 		![value.cpus, value.memoryBytes, value.rootDiskBytes].every((n) => Number.isSafeInteger(n) && n > 0) ||
 		value.cpus > 64 ||
@@ -163,19 +145,16 @@ export function lxdCodingMachinePlan(value: LxdCodingMachineBinding): {
 			},
 			devices: {
 				root: { type: "disk", path: "/", pool: binding.storagePool, size: String(binding.rootDiskBytes) },
-				// Its MAC comes from the agent plug right before the create (withAgentPlug).
 				network: agentPlugCard("eth0"),
 			},
 		},
 	};
 }
 
-/** Where the executor's NAS placement puts every session's folders. */
 export interface CodingMachineStorage {
 	readonly policy: CloudCodingNasPolicy;
 	readonly machineIdSha256: string;
 }
-/** A session's pinned NAS volume, for this machine's company and environment. */
 export function lxdCodingSessionStorage(
 	machine: Readonly<LxdCodingMachineBinding>,
 	storage: CodingMachineStorage,
@@ -190,8 +169,6 @@ export function lxdCodingSessionStorage(
 	});
 }
 const SESSION_DEVICE = /^(data|custody)-([0-9a-f]{32})$/;
-/** The two directory disks that attach one session: its NAS data volume at
- * its data root and its NAS custody volume at its custody root. */
 export function lxdCodingSessionDevices(
 	storage: Readonly<CloudCodingStorageBinding>,
 ): Record<string, Readonly<Record<string, string>>> {
@@ -211,9 +188,6 @@ function workerOf(compact: string): string {
 	return `${compact.slice(0, 8)}-${compact.slice(8, 12)}-${compact.slice(12, 16)}-${compact.slice(16, 20)}-${compact.slice(20)}`;
 }
 
-/** The instance is this machine: its exact name, configuration and base
- * devices, and nothing attached but complete, well-formed session folders of
- * this company and environment. Returns the sessions attached. */
 export function assertLxdCodingMachineInstance(
 	machine: Readonly<LxdCodingMachineBinding>,
 	storage: CodingMachineStorage,
@@ -249,7 +223,7 @@ export function assertLxdCodingMachineInstance(
 		}
 		const match = SESSION_DEVICE.exec(name);
 		const workerId = match ? workerOf(match[2]) : "";
-		if (!UUID.test(workerId)) throw new Error("CODING_MACHINE_DRIFTED");
+		if (!UUID_PATTERN.test(workerId)) throw new Error("CODING_MACHINE_DRIFTED");
 		sessions.add(workerId);
 	}
 	for (const name of Object.keys(request.devices))
@@ -263,8 +237,6 @@ export function assertLxdCodingMachineInstance(
 }
 
 export type CodingMachineIntent = "run" | "stop" | "detach" | "delete" | "rebuild";
-/** A few seconds of SQL authority for one machine effect
- * (qorpera_authorize_coding_machine_run / _custody). */
 export interface CodingMachineAdmissionReceipt {
 	schema: "qorpera.coding-machine-admission/v1";
 	machineId: string;
@@ -276,8 +248,6 @@ export interface CodingMachineAdmissionReceipt {
 	nodeId: string;
 	nodeVersion: number;
 }
-/** Checks a receipt against the effect it must cover and the time spent
- * getting it; returns the milliseconds of authority left. */
 export function checkCodingMachineReceipt(
 	value: unknown,
 	expected: { machineId: string; instanceSha256: string; intent: CodingMachineIntent; workerId?: string | null },
@@ -295,7 +265,7 @@ export function checkCodingMachineReceipt(
 		receipt.instanceSha256 !== expected.instanceSha256 ||
 		receipt.intent !== expected.intent ||
 		(expected.workerId !== undefined && receipt.workerId !== expected.workerId) ||
-		(receipt.workerId !== null && (typeof receipt.workerId !== "string" || !UUID.test(receipt.workerId))) ||
+		(receipt.workerId !== null && (typeof receipt.workerId !== "string" || !UUID_PATTERN.test(receipt.workerId))) ||
 		(receipt.guestUid !== null &&
 			(!Number.isSafeInteger(receipt.guestUid) ||
 				Number(receipt.guestUid) < 1000 ||
@@ -304,7 +274,7 @@ export function checkCodingMachineReceipt(
 		Number(receipt.validForMs) < 1 ||
 		Number(receipt.validForMs) > 5000 ||
 		typeof receipt.nodeId !== "string" ||
-		!UUID.test(receipt.nodeId) ||
+		!UUID_PATTERN.test(receipt.nodeId) ||
 		!Number.isSafeInteger(receipt.nodeVersion) ||
 		Number(receipt.nodeVersion) < 1
 	)
@@ -314,38 +284,17 @@ export function checkCodingMachineReceipt(
 	return remaining;
 }
 
-/** What the journal needs of a machine: a member's machine, or a kept
- * per-session VM from before (coding-vm.ts) that is only ever retired. */
 export interface CodingMachineJournalPlan {
 	readonly machineId: string;
 	readonly instanceSha256: string;
 	readonly project: string;
 	readonly name: string;
-	/** The journal folder under the machines root. */
 	readonly journalName: string;
-	/** Pinned as binding.json: the journal's authority. */
 	readonly binding: Readonly<object>;
-	/** How to create it; none for a machine that is only retired. */
 	readonly request: LxdCreateInstanceRequest | null;
-	/** An agent road machine: its request's `device` is the agent card, whose MAC the plug gives right before each
-	 * create. */
 	readonly agentPlug?: { readonly claim: AgentPlugClaim; readonly device: string };
-	/** A VM that keeps nothing of its own (a company machine): where the
-	 * journal cannot tell, LXD's view settles it. A VM that stopped by itself
-	 * (a poweroff inside, a node reboot) is stopped; a failed create or start
-	 * is tried again a bounded number of times; a VM that is gone needs no
-	 * delete. Coding machines never set it. */
 	readonly disposable?: true;
-	/** A member's machine: a VM that LXD shows stopped after its settled start
-	 * (the host watchdog's forced stop, a poweroff inside, a node reboot) is
-	 * stopped, so a run starts it again and a delete deletes it. Each such stop
-	 * is written down next to the journal, and a machine that stops by itself
-	 * too often waits for an operator, as does everything else the journal
-	 * cannot tell. */
 	readonly selfStops?: true;
-	/** Throws unless the instance is this machine. `intent` is the reconcile's: a plan may hold a stop or a delete only
-	 * to the instance being its own (a company machine does: its instance may be months older than this code), never a
-	 * run. */
 	assertInstance(instance: LxdInstanceRecord, intent: CodingMachineIntent): void;
 }
 export function lxdCodingMachineJournalPlan(
@@ -388,84 +337,73 @@ interface Event {
 	operationId: string | null;
 	state: "succeeded" | "failed" | null;
 }
-/** A client that can't look up images never rebuilds a machine. */
 type Client = Pick<LxdTrackedClient, "getInstance" | "submitInstanceOperation" | "inspectInstanceOperation"> &
 	Partial<LxdImageClient>;
 export type CodingMachineDesiredState = "running" | "stopped" | "deleted";
 export interface CodingMachineStandbyClaim {
 	readonly operationId: string;
+	readonly started?: boolean;
+	readonly startOperationId?: string;
 }
 export interface CodingMachineReconcileOptions {
 	plan: CodingMachineJournalPlan;
-	/** Existing persistent service-owned physical 0700 root, outside the VM. */
 	journalRoot: string;
 	desiredState: CodingMachineDesiredState;
 	client: Client;
-	/** Fresh SQL authority for this effect's intent (run, stop or delete; rebuild for a run's rebuild). */
 	authorize(intent: CodingMachineIntent, signal: AbortSignal): Promise<unknown>;
 	signal: AbortSignal;
 	cancel?: AbortSignal;
-	/** The node's agent plug (default: its plug tool), for a plan with an agent card. */
 	plug?: AgentPlug;
 	claimStandby?: (
 		project: string,
 		request: LxdCreateInstanceRequest,
 		signal: AbortSignal,
 	) => Promise<CodingMachineStandbyClaim | null>;
-	/** A member's machine that LXD shows stopped after its settled start: called
-	 * once that stop is written down and before anything else is done to the
-	 * machine (a start, a delete, or waiting for an operator), each time it is
-	 * seen so. The executor ends the machine's attachments here. A failure
-	 * fails the reconcile. `startOperationId` names the stop: the LXD operation
-	 * of the start it ended, the same each time that stop is seen and no other
-	 * stop's, since the next start comes only after this call succeeds. */
 	stoppedFromOutside?: (startOperationId: string, signal: AbortSignal) => Promise<void>;
-	/** A machine LXD shows stopped, about to be started (the first start after its create too): called each time,
-	 * before the start's fresh authority, so its time costs none of it. The executor says here that the machine
-	 * restarted (the folder service's `restarted`) and records the restart. `afterOperationId` names the start: the
-	 * LXD operation of the settled effect it follows (the create, the stop, or the start the machine stopped after),
-	 * the same each time this start is about to go out and no other start's, since that effect stays the journal's
-	 * last until the start is dispatched. A failure fails the reconcile, and nothing is dispatched. `after` is that
-	 * effect's action. "rebuild": the machine must get a new disk first (F3 5g-5), so a rebuild from its image goes out
-	 * instead, and the start after it calls this again, named by the rebuild. A failed rebuild is only re-issued, a
-	 * bounded number of times, without this call: a machine never starts on a disk a rebuild left half written. */
 	starting?: (
 		afterOperationId: string,
 		signal: AbortSignal,
 		after: "create" | "start" | "stop" | "rebuild",
 	) => Promise<"rebuild" | undefined>;
-	/** Whether the machine's LXD project lets an instance have the agent card, read from LXD and never changed (the
-	 * client's allowsAgentCard). Given, a create with the agent card goes out only once it answered yes: LXD refuses the
-	 * card in a project that does not allow it (deploy/agent-exit/ROLLOUT.md step 0), but only at the create, after its
-	 * dispatch is written down, which leaves the machine to an operator. A no fails the reconcile with
-	 * CODING_MACHINE_PROJECT_REFUSES_AGENT_CARD before the plug, the create's authority and its dispatch, so nothing is
-	 * written down and the next create, once the project allows the card, goes out as the first. */
 	projectAllowsAgentCard?: (project: string, signal: AbortSignal) => Promise<boolean>;
 }
 export interface CodingMachineReconcileResult {
-	/** absent: never created; deleted: our journaled delete and no instance. */
 	state: "running" | "stopped" | "absent" | "deleted" | "pending" | "recovery-required";
 	machineId: string;
 	instanceName: string;
 	instanceSha256: string;
-	/** recovery-required after an effect LXD refused at its submission: LXD's HTTP status. LXD's whole answer is written
-	 * down next to the journal (recordDispatchError). */
+	pendingOperationId?: string;
 	lxdStatus?: number;
 }
 
-/** An error's fixed code (`CODE`, an abort by its name), else UNCLASSIFIED: never its free text. */
+export async function waitPendingLxdOperation(
+	client: Pick<LxdTrackedClient, "inspectInstanceOperation" | "waitForInstanceOperation">,
+	reference: { readonly project: string; readonly instanceName: string; readonly operationId?: string },
+	signal: AbortSignal,
+	waitSeconds = 15,
+): Promise<boolean> {
+	if (!reference.operationId || !client.waitForInstanceOperation) return false;
+	const started = performance.now();
+	try {
+		const state = await client.waitForInstanceOperation(
+			{ project: reference.project, instanceName: reference.instanceName, operationId: reference.operationId },
+			waitSeconds,
+			signal,
+		);
+		if (state !== "pending") return true;
+		return performance.now() - started >= 250;
+	} catch (error) {
+		if (signal.aborted) throw error;
+		return error instanceof Error && error.message === "LXD_OPERATION_UNKNOWN";
+	}
+}
+
 function fixedCode(error: unknown): string {
 	const message = error instanceof Error ? error.message : "";
 	if (/^[A-Z][A-Z0-9_]{2,80}$/.test(message)) return message;
 	const name = error instanceof Error ? error.name : "";
 	return name === "AbortError" || name === "TimeoutError" ? name : "UNCLASSIFIED";
 }
-/** Writes down next to the journal, once, what the submission of the dispatch at `segment` and `sequence` threw, while
- * that dispatch is the journal's tail and whether LXD took the effect stays unknown (an operator settles it, or a
- * disposable VM's own view once any operation is long over): the error's fixed code, and LXD's own answer when LXD gave
- * one, its HTTP status, LXD's error code and its message (500 characters at most, on one line). The requests a journal
- * makes carry no secret value (a machine's ids, digests, sizes, image, disk and card), so neither does LXD's message
- * about one. */
 async function recordDispatchError(
 	root: string,
 	segment: number,
@@ -490,16 +428,6 @@ async function recordDispatchError(
 	);
 }
 
-/** Which triplet may follow a settled one: create first; then start and stop
- * in turn (or start again, or delete, after the start of a VM that may stop by
- * itself); delete only from a stopped machine and never followed by anything.
- * A failed stop leaves the VM's state to physical observation (a re-issued
- * stop while it still runs, else start or delete); a failed delete may only
- * be re-issued. A failed create or start is followed by nothing: an operator
- * settles it. A rebuild (a new disk from the image, F3 5g-5) may come wherever
- * a start may, from a stopped VM; after it, a start, a delete, or another
- * rebuild. A failed rebuild is only re-issued, or the VM deleted: it never
- * starts on what that rebuild left. */
 function nextActions(
 	settled: Event | undefined,
 	segment: number,
@@ -509,14 +437,12 @@ function nextActions(
 	if (!settled) return segment === 0 ? ["create"] : [];
 	if (settled.state === "succeeded") {
 		if (settled.action === "start")
-			// A disposable VM, or a member's machine, may stop by itself after its start: it is started again or deleted.
 			return disposable || selfStops ? ["stop", "start", "delete", "rebuild"] : ["stop"];
 		return settled.action === "delete" ? [] : ["start", "delete", "rebuild"];
 	}
 	if (settled.action === "stop") return ["stop", "start", "delete", "rebuild"];
 	if (settled.action === "delete") return ["delete"];
 	if (settled.action === "rebuild") return ["rebuild", "delete"];
-	// A disposable VM's failed create or start is tried again (or the VM is given up).
 	if (!disposable) return [];
 	return settled.action === "create" ? ["create", "start", "stop", "delete"] : ["start", "stop", "delete"];
 }
@@ -529,11 +455,6 @@ function trailingFailed(events: readonly Event[], action: Action): number {
 	}
 	return count;
 }
-/** trailingFailed, carried across the checkpoint the segment opens with: a failed stop or rebuild, or a disposable VM's
- * failed start, may close a segment, and its failures in a row go on counting in the next, so no checkpoint gives an
- * effect its tries again. They are read back in the segment before, each record checked against the one after it, as
- * codingMachineLastStart reads it. A segment holds far more than MAX_FAILED_ATTEMPTS effects, so the one before is as
- * far back as it reads. Every bounded retry of a failed effect counts by it. */
 async function failedInARow(
 	base: string,
 	current: Awaited<ReturnType<typeof readEvents>>,
@@ -559,11 +480,6 @@ function physical(instance: LxdInstanceRecord): "running" | "stopped" | "other" 
 	if (instance.status === "Stopped" && instance.statusCode === 102) return "stopped";
 	return "other";
 }
-/** What the VM shows of an effect whose outcome LXD no longer knows: gone is a
- * delete done (and a create not done), stopped is a stop done (and a start not
- * done), running the opposite. A rebuild leaves no trace to tell: a stopped VM
- * counts it failed, which only another rebuild or a delete follows. null: the
- * VM cannot tell. */
 function effectFromView(
 	action: Action,
 	plan: CodingMachineJournalPlan,
@@ -585,11 +501,6 @@ function encode(value: unknown): Buffer {
 function sha(bytes: Buffer): string {
 	return createHash("sha256").update(bytes).digest("hex");
 }
-/** Writes down, once per start, that a member's machine stopped by itself
- * after that settled start (segment and sequence name it), numbered among all
- * its outside stops. True when it has now stopped by itself more than
- * MAX_OUTSIDE_STOPS times within OUTSIDE_STOP_WINDOW_MS: the stop that crosses
- * it stays the newest, so the machine keeps waiting for an operator. */
 async function recordOutsideStop(root: string, segment: number, start: Event): Promise<boolean> {
 	const recorded = async () => (await readdir(root)).filter((name) => OUTSIDE_STOP.test(name)).sort();
 	const name = `outside-stop-${String(segment).padStart(6, "0")}-${String(start.sequence).padStart(6, "0")}.json`;
@@ -628,16 +539,26 @@ async function recordOutsideStop(root: string, segment: number, start: Event): P
 	return last - first < OUTSIDE_STOP_WINDOW_MS;
 }
 
+interface EventLogState {
+	events: Event[];
+	previousSha256: string;
+	bindingSha256: string;
+	root: string;
+	segment: number;
+	prior?: Event;
+}
+
 async function readEvents(
 	root: string,
 	binding: Readonly<object>,
 	disposable = false,
 	selfStops = false,
-): Promise<{ events: Event[]; previousSha256: string; root: string; segment: number; prior?: Event }> {
+): Promise<EventLogState> {
 	await checkDirectory(root);
 	const authority = await readRecord(join(root, "binding.json"));
 	if (!isDeepStrictEqual(authority.value, binding)) throw new Error("CODING_MACHINE_BINDING_CONFLICT");
-	let previousSha256 = sha(authority.bytes);
+	const bindingSha256 = sha(authority.bytes);
+	let previousSha256 = bindingSha256;
 	const segments = (await readdir(root)).filter((name) => /^segment-\d{6}$/.test(name)).sort();
 	let activeRoot = root;
 	let prior: Event | undefined;
@@ -649,8 +570,6 @@ async function readEvents(
 		try {
 			checkpoint = await readRecord(join(nextRoot, "checkpoint.json"));
 		} catch (error) {
-			// mkdir may precede checkpoint publication. Nothing in an incomplete
-			// final segment is executable, and a later reconciler can finish it.
 			if (code(error, "ENOENT") && index === segments.length - 1 && !(await readdir(nextRoot)).length) break;
 			throw error;
 		}
@@ -662,7 +581,7 @@ async function readEvents(
 			value.schema !== "qorpera.coding-vm-checkpoint/v1" ||
 			value.segment !== index + 1 ||
 			value.previousSegment !== index ||
-			value.bindingSha256 !== sha(authority.bytes) ||
+			value.bindingSha256 !== bindingSha256 ||
 			!Number.isSafeInteger(value.previousEventCount) ||
 			Number(value.previousEventCount) < MAX_EVENTS - 3 ||
 			Number(value.previousEventCount) > MAX_RETAINED_EVENTS
@@ -681,7 +600,7 @@ async function readEvents(
 				!(selfStops && prior.action === "start" && prior.state === "succeeded")) ||
 			prior.kind !== "settled" ||
 			(prior.state !== "succeeded" && prior.state !== "failed") ||
-			!UUID.test(prior.operationId ?? "")
+			!UUID_PATTERN.test(prior.operationId ?? "")
 		)
 			throw new Error("CODING_MACHINE_CHECKPOINT_INVALID");
 		activeRoot = nextRoot;
@@ -714,7 +633,7 @@ async function readEvents(
 			event.kind !== ["dispatch", "accepted", "settled"][phase] ||
 			(phase === 0
 				? event.operationId !== null
-				: typeof event.operationId !== "string" || !UUID.test(event.operationId)) ||
+				: typeof event.operationId !== "string" || !UUID_PATTERN.test(event.operationId)) ||
 			(phase !== 2 ? event.state !== null : !["succeeded", "failed"].includes(event.state as string)) ||
 			(phase === 2 && event.operationId !== previous?.operationId)
 		)
@@ -722,14 +641,9 @@ async function readEvents(
 		events.push(event);
 		previousSha256 = sha(record.bytes);
 	}
-	return { events, previousSha256, root: activeRoot, segment, prior };
+	return { events, previousSha256, bindingSha256, root: activeRoot, segment, prior };
 }
 
-/** The LXD operation that started the machine as it runs now, from its journal under `journalRoot`: the last effect
- * that succeeded there, which must be a start (a stop that failed since leaves it running). The folder model's
- * commands are kept under it (coding-folder-command-transport.ts), so a command the guest lost is judged against the
- * start it ran under. CODING_MACHINE_START_UNCONFIRMED when the journal does not show one. A member's machine started
- * again after it stopped by itself has two starts in a row, read as its reconcile reads them. */
 export async function codingMachineStartOperation(
 	journalRoot: string,
 	plan: CodingMachineJournalPlan,
@@ -743,15 +657,10 @@ export async function codingMachineStartOperation(
 	const last = [...(current.prior ? [current.prior] : []), ...current.events]
 		.reverse()
 		.find((event) => event.kind === "settled" && event.state === "succeeded");
-	// readEvents checked each settled event's operation id.
 	if (last?.action !== "start" || last.operationId === null) throw new Error("CODING_MACHINE_START_UNCONFIRMED");
 	return last.operationId;
 }
 
-/** The start the machine last ran under, from its journal under `journalRoot`, read while it is stopped and before it
- * starts again: the last start that succeeded there, or null when it never started. A segment opens after the stop
- * that closed the one before it, so the start that stop ended may be the old segment's: it is read back there, each
- * record checked against the one after it. */
 export async function codingMachineLastStart(
 	journalRoot: string,
 	plan: CodingMachineJournalPlan,
@@ -760,7 +669,6 @@ export async function codingMachineLastStart(
 	const current = await readEvents(base, plan.binding, plan.disposable === true, plan.selfStops === true);
 	const started = (event: Event) =>
 		event.kind === "settled" && event.state === "succeeded" && event.action === "start";
-	// readEvents checked each settled event's operation id.
 	const found = [...(current.prior ? [current.prior] : []), ...current.events].reverse().find(started);
 	if (found) return found.operationId as string;
 	if (!current.prior) return null;
@@ -771,24 +679,20 @@ export async function codingMachineLastStart(
 		if (!event || sha(record.bytes) !== after.previousSha256 || event.sequence !== after.sequence - 1)
 			throw new Error("CODING_MACHINE_JOURNAL_INVALID");
 		if (started(event)) {
-			if (!UUID.test(event.operationId ?? "")) throw new Error("CODING_MACHINE_JOURNAL_INVALID");
+			if (!UUID_PATTERN.test(event.operationId ?? "")) throw new Error("CODING_MACHINE_JOURNAL_INVALID");
 			return event.operationId as string;
 		}
 		after = event;
 	}
-	// A full segment always holds a start that succeeded.
 	throw new Error("CODING_MACHINE_START_UNCONFIRMED");
 }
 
 const DROPPED_START_SCHEMA = "qorpera.coding-machine-dropped-start/v1";
 const droppedStart = (startOperationId: string) => {
-	if (!UUID.test(startOperationId)) throw new Error("CODING_MACHINE_JOURNAL_INVALID");
+	if (!UUID_PATTERN.test(startOperationId)) throw new Error("CODING_MACHINE_JOURNAL_INVALID");
 	return `dropped-start-${startOperationId}.json`;
 };
 
-/** Writes down next to the machine's journal that what the machine left on its disk on the boot `startOperationId`
- * started is not to be kept (F3 5g-5): the folder service could not say that every read the machine was served
- * before it restarted was released. True when this call wrote it, false when it was written already. */
 export async function dropCodingMachineStart(
 	journalRoot: string,
 	plan: CodingMachineJournalPlan,
@@ -801,7 +705,6 @@ export async function dropCodingMachineStart(
 	);
 }
 
-/** Takes back the mark dropCodingMachineStart wrote, once the folder service answered that nothing was dropped. */
 export async function undropCodingMachineStart(
 	journalRoot: string,
 	plan: CodingMachineJournalPlan,
@@ -815,7 +718,6 @@ export async function undropCodingMachineStart(
 	await syncDirectory(root);
 }
 
-/** Whether the boot `startOperationId` started is marked dropped (dropCodingMachineStart). */
 export async function codingMachineStartDropped(
 	journalRoot: string,
 	plan: CodingMachineJournalPlan,
@@ -837,16 +739,12 @@ export async function codingMachineStartDropped(
 
 const DISK_SCHEMA = "qorpera.coding-machine-disk/v1";
 
-/** Writes down next to the machine's journal that the rebuild `operationId` gave the machine a new disk (F3 5g-5), in
- * place of the record of the disk before. The folder model's commands are kept under the disk they started on, and
- * nothing a command printed on a disk the machine no longer has is shown (coding-folder-command-transport.ts). Written
- * before SQL clears the marks that withhold those commands until then, so no moment shows them. */
 export async function recordCodingMachineDisk(
 	journalRoot: string,
 	plan: CodingMachineJournalPlan,
 	operationId: string,
 ): Promise<void> {
-	if (!UUID.test(operationId)) throw new Error("CODING_MACHINE_JOURNAL_INVALID");
+	if (!UUID_PATTERN.test(operationId)) throw new Error("CODING_MACHINE_JOURNAL_INVALID");
 	const root = join(journalRoot, plan.journalName);
 	await checkDirectory(root);
 	const temporary = join(root, `.write-${randomUUID()}`);
@@ -871,8 +769,6 @@ export async function recordCodingMachineDisk(
 	}
 }
 
-/** The rebuild that gave the machine the disk it has now (recordCodingMachineDisk), or null for the disk it was made
- * with. */
 export async function codingMachineDisk(journalRoot: string, plan: CodingMachineJournalPlan): Promise<string | null> {
 	const root = join(journalRoot, plan.journalName);
 	await checkDirectory(root);
@@ -886,19 +782,13 @@ export async function codingMachineDisk(journalRoot: string, plan: CodingMachine
 	const operationId = (value as { operationId?: unknown } | null)?.operationId;
 	if (
 		typeof operationId !== "string" ||
-		!UUID.test(operationId) ||
+		!UUID_PATTERN.test(operationId) ||
 		!isDeepStrictEqual(value, { schema: DISK_SCHEMA, operationId })
 	)
 		throw new Error("CODING_MACHINE_JOURNAL_INVALID");
 	return operationId;
 }
 
-/** One bounded physical reconciliation of one machine against its journal on
- * the NAS control path. Never blindly retries an uncertain mutation: only a
- * forced stop or a delete is re-issued, and only from LXD's view of the VM
- * after a failed or forgotten one. Delete follows only a confirmed stop, and
- * "deleted" is the deletion proof: our own accepted delete in the journal and
- * no instance of that name. Running is physical state, not guest readiness. */
 export async function reconcileCodingMachine(
 	options: CodingMachineReconcileOptions,
 ): Promise<CodingMachineReconcileResult> {
@@ -941,19 +831,24 @@ export async function reconcileCodingMachine(
 	await checkDirectory(root);
 	await publish(root, "binding.json", encode(plan.binding));
 	let current = await readEvents(root, plan.binding, plan.disposable === true, plan.selfStops === true);
-	const append = (entry: Omit<Event, "sequence" | "previousSha256">): Promise<boolean> => {
-		if (current.events.length >= MAX_RETAINED_EVENTS) throw new Error("CODING_MACHINE_JOURNAL_FULL");
-		return publish(
-			current.root,
-			`${String(current.events.length).padStart(6, "0")}.json`,
-			encode({ sequence: current.events.length, previousSha256: current.previousSha256, ...entry }),
-		);
-	};
 	let tail = current.events.at(-1) ?? current.prior;
+	const append = async (entry: Omit<Event, "sequence" | "previousSha256">): Promise<Event | undefined> => {
+		if (current.events.length >= MAX_RETAINED_EVENTS) throw new Error("CODING_MACHINE_JOURNAL_FULL");
+		const event: Event = {
+			sequence: current.events.length,
+			previousSha256: current.previousSha256,
+			...entry,
+		} as Event;
+		const bytes = encode(event);
+		if (!(await publish(current.root, `${String(event.sequence).padStart(6, "0")}.json`, bytes))) return undefined;
+		current = {
+			...current,
+			events: [...current.events, event],
+			previousSha256: sha(bytes),
+		};
+		return event;
+	};
 	if (tail?.kind === "dispatch") {
-		// Whether LXD took this effect is unknown. A disposable VM settles it from the VM once any
-		// operation it could have started is long over; the accepted record then names an operation
-		// id no LXD issued (none was ever confirmed). Anything else waits for an operator.
 		if (!plan.disposable) return result("recovery-required");
 		const written = await stat(join(current.root, `${String(tail.sequence).padStart(6, "0")}.json`));
 		if (Date.now() - written.mtimeMs < DISPATCH_SETTLE_MS) return result("recovery-required");
@@ -961,15 +856,28 @@ export async function reconcileCodingMachine(
 		signal.throwIfAborted();
 		const state = effectFromView(tail.action, plan, observed, intent);
 		if (!state) return result("recovery-required");
-		if (!(await append({ action: tail.action, kind: "accepted", operationId: randomUUID(), state: null })))
-			return result("pending");
-		current = await readEvents(root, plan.binding, true);
-		tail = current.events.at(-1);
-		if (tail?.kind !== "accepted") return result("recovery-required");
-		await append({ action: tail.action, kind: "settled", operationId: tail.operationId, state });
-		current = await readEvents(root, plan.binding, true);
-		tail = current.events.at(-1);
-		if (tail?.kind !== "settled" || tail.state !== state) return result("recovery-required");
+		const recoveredAction = tail.action;
+		const recoveredOperationId = randomUUID();
+		const accepted = await append({
+			action: recoveredAction,
+			kind: "accepted",
+			operationId: recoveredOperationId,
+			state: null,
+		});
+		if (!accepted) return result("pending");
+		const settled = await append({
+			action: recoveredAction,
+			kind: "settled",
+			operationId: recoveredOperationId,
+			state,
+		});
+		if (settled) {
+			tail = settled;
+		} else {
+			current = await readEvents(root, plan.binding, true);
+			tail = current.events.at(-1);
+			if (tail?.kind !== "settled" || tail.state !== state) return result("recovery-required");
+		}
 	}
 	if (tail?.kind === "accepted") {
 		signal.throwIfAborted();
@@ -980,11 +888,6 @@ export async function reconcileCodingMachine(
 				signal,
 			);
 		} catch (error) {
-			// LXD keeps a finished operation only briefly. A stop or delete it no
-			// longer knows is settled from the VM itself: stopped (or gone) is the
-			// effect, still running (or still there) is its absence. A disposable
-			// VM's create or start is settled the same way, and a rebuild as failed
-			// on a stopped VM. Anything else stays unknown.
 			if (
 				(tail.action !== "stop" && tail.action !== "delete" && tail.action !== "rebuild" && !plan.disposable) ||
 				!(error instanceof Error) ||
@@ -998,12 +901,16 @@ export async function reconcileCodingMachine(
 			state = seen;
 		}
 		signal.throwIfAborted();
-		if (state === "pending") return result("pending");
+		if (state === "pending") return { ...result("pending"), pendingOperationId: tail.operationId as string };
 		if (state !== "succeeded" && state !== "failed") return result("recovery-required");
-		await append({ action: tail.action, kind: "settled", operationId: tail.operationId, state });
-		current = await readEvents(root, plan.binding, plan.disposable === true, plan.selfStops === true);
-		tail = current.events.at(-1);
-		if (tail?.kind !== "settled" || tail.state !== state) return result("recovery-required");
+		const settled = await append({ action: tail.action, kind: "settled", operationId: tail.operationId, state });
+		if (settled) {
+			tail = settled;
+		} else {
+			current = await readEvents(root, plan.binding, plan.disposable === true, plan.selfStops === true);
+			tail = current.events.at(-1);
+			if (tail?.kind !== "settled" || tail.state !== state) return result("recovery-required");
+		}
 	}
 	if (
 		tail?.state === "failed" &&
@@ -1018,13 +925,17 @@ export async function reconcileCodingMachine(
 	signal.throwIfAborted();
 	let action: Action;
 	if (!tail) {
-		// An existing name, even with identical labels, is not proof of our create.
-		if (instance) return result("recovery-required");
+		const isPreAdoptedStandby =
+			instance !== undefined &&
+			options.claimStandby !== undefined &&
+			plan.request != null &&
+			instance.config["user.qorpera.schema"] === "qorpera.machine-standby/v1" &&
+			instance.config["user.qorpera.standby_image"] === plan.request.source.fingerprint;
+		if (instance && !isPreAdoptedStandby) return result("recovery-required");
 		if (intent !== "run") return result("absent");
 		if (!plan.request) return result("recovery-required");
 		action = "create";
 	} else if (tail.action === "delete") {
-		// A deleted machine never returns; a failed delete is only re-issued.
 		if (!instance) return intent === "run" ? result("recovery-required") : result("deleted");
 		plan.assertInstance(instance, intent);
 		if (
@@ -1038,8 +949,6 @@ export async function reconcileCodingMachine(
 	} else {
 		if (!instance) {
 			if (!plan.disposable) return result("recovery-required");
-			// A disposable VM that is not there: nothing to stop or delete. Only a
-			// create that failed (and left nothing) is made again, a bounded number of times.
 			if (intent !== "run") return result("absent");
 			if (
 				tail.action !== "create" ||
@@ -1053,14 +962,6 @@ export async function reconcileCodingMachine(
 			plan.assertInstance(instance, intent);
 			const seen = physical(instance);
 			if (tail.state === "failed") {
-				// A failed stop: the VM is whatever LXD shows. Stopped is stopped (a
-				// run then starts it, a delete deletes it); still running gets a fresh
-				// forced stop, which is safe to repeat because the VM keeps no state of
-				// its own. A run never reuses a VM whose stop failed without stopping it
-				// first. A disposable VM's failed create or start is settled the same
-				// way, and a run tries the start again a bounded number of times. A
-				// failed rebuild is tried again so too, and never followed by a start.
-				// Each bound counts failures in a row across a checkpoint.
 				if (seen === "stopped") {
 					if (intent === "stop") return result("stopped");
 					if (intent === "delete") action = "delete";
@@ -1086,8 +987,6 @@ export async function reconcileCodingMachine(
 			} else {
 				let expected: "running" | "stopped" = tail.action === "start" ? "running" : "stopped";
 				if (expected === "running" && seen === "stopped") {
-					// A disposable VM that stopped by itself after its start is stopped. So is a member's machine,
-					// each time written down and its sessions told, until it stops by itself too often.
 					if (plan.selfStops) {
 						const tooOften = await recordOutsideStop(
 							root,
@@ -1102,7 +1001,6 @@ export async function reconcileCodingMachine(
 				}
 				if (seen !== expected) return result("recovery-required");
 				if (intent === "delete") {
-					// Only a confirmed stop comes before a delete.
 					if (expected !== "stopped") return result("recovery-required");
 					action = "delete";
 				} else if ((intent === "run") === (expected === "running")) return result(expected);
@@ -1114,14 +1012,6 @@ export async function reconcileCodingMachine(
 		((action === "start" || action === "rebuild") && current.events.length > MAX_EVENTS - 6) ||
 		(action === "delete" && current.events.length > MAX_RETAINED_EVENTS - 3)
 	) {
-		// Only a physically verified, settled stop can close a segment: a stop
-		// that succeeded, or a failed one whose VM was just seen stopped. No record
-		// is deleted or overwritten; the checkpoint commits its exact predecessor.
-		// Every contender derives the same next segment, whose first effect still
-		// competes through the ordinary immutable event CAS.
-		// A disposable VM, or a member's machine, that stopped by itself (its last record a start, LXD showing it
-		// stopped) closes one too, and so does a rebuild of a VM seen stopped. A start or a rebuild goes out only while
-		// two effects still fit: its own and the stop (or the start) after it.
 		const stopped = instance !== undefined && physical(instance) === "stopped";
 		const selfStopped =
 			((plan.disposable === true && (tail?.action === "start" || tail?.action === "create")) ||
@@ -1140,7 +1030,7 @@ export async function reconcileCodingMachine(
 			schema: "qorpera.coding-vm-checkpoint/v1",
 			segment: current.segment + 1,
 			previousSegment: current.segment,
-			bindingSha256: sha((await readRecord(join(root, "binding.json"))).bytes),
+			bindingSha256: current.bindingSha256,
 			previousEventCount: current.events.length,
 			previousTailSha256: current.previousSha256,
 		};
@@ -1151,9 +1041,6 @@ export async function reconcileCodingMachine(
 	}
 	if (current.events.length > MAX_RETAINED_EVENTS - 3) throw new Error("CODING_MACHINE_JOURNAL_FULL");
 	options.cancel?.throwIfAborted();
-	// An agent road machine is plugged in right before each create (the old instance, if any, is gone): the plug
-	// gives the MAC its card carries. Before the fresh authority, so the plug's time costs none of it. A plug that
-	// is never followed by a create (another process won the dispatch) is the same entry again for that winner.
 	let request = plan.request;
 	if (action === "create" && plan.agentPlug) {
 		if (!request) return result("recovery-required");
@@ -1163,7 +1050,6 @@ export async function reconcileCodingMachine(
 		const hwaddr = await (options.plug ?? runAgentPlug)(plan.agentPlug.claim, options.signal);
 		request = withAgentPlug(request, plan.agentPlug.device, hwaddr);
 	}
-	// No card on the agents' bridge goes out without a plug MAC: a plan that names no plug never makes one.
 	if (
 		action === "create" &&
 		Object.values(request?.devices ?? {}).some(
@@ -1171,16 +1057,12 @@ export async function reconcileCodingMachine(
 		)
 	)
 		throw new Error("AGENT_PLUG_MISSING");
-	// A start goes out only once the executor has said the machine restarted. Before the fresh authority too. The
-	// settled effect it follows names it. A machine that must get a new disk is rebuilt instead.
 	if (action === "start" && options.starting) {
 		if (tail?.kind !== "settled" || typeof tail.operationId !== "string" || tail.action === "delete")
 			throw new Error("CODING_MACHINE_JOURNAL_INVALID");
 		if ((await options.starting(tail.operationId, options.signal, tail.action)) === "rebuild") action = "rebuild";
 		options.signal.throwIfAborted();
 	}
-	// A rebuild takes the machine's image from the node's store, as its create did. Old images get cleaned up: one that
-	// is gone fails the rebuild here, before its authority and its dispatch, and the machine stays stopped.
 	if (action === "rebuild") {
 		const image = plan.request?.source.fingerprint;
 		if (!image || !options.client.hasImage) return result("recovery-required");
@@ -1189,34 +1071,82 @@ export async function reconcileCodingMachine(
 		options.signal.throwIfAborted();
 	}
 	options.cancel?.throwIfAborted();
-	// Fresh authority immediately before irreversible dispatch; journal CAS
-	// chooses one winner across processes. A crash after claiming is unknown.
 	signal = await authorize(action === "rebuild" ? "rebuild" : intent);
 	const dispatched = { segment: current.segment, sequence: current.events.length };
-	if (!(await append({ action, kind: "dispatch", operationId: null, state: null }))) return result("pending");
+	const dispatchedEvent = await append({ action, kind: "dispatch", operationId: null, state: null });
+	if (!dispatchedEvent) return result("pending");
+	tail = dispatchedEvent;
+	let claimedStandby: CodingMachineStandbyClaim | null = null;
+	if (action === "create" && options.claimStandby && request) {
+		try {
+			signal.throwIfAborted();
+			claimedStandby = await options.claimStandby(plan.project, request, signal);
+			if (claimedStandby) {
+				if (!UUID_PATTERN.test(claimedStandby.operationId)) throw new Error("CODING_MACHINE_OPERATION_UNBOUND");
+				if (tail?.kind !== "dispatch" || tail.action !== "create")
+					throw new Error("CODING_MACHINE_JOURNAL_CONFLICT");
+				const standbyAccepted = await append({
+					action: "create",
+					kind: "accepted",
+					operationId: claimedStandby.operationId,
+					state: null,
+				});
+				if (!standbyAccepted) throw new Error("CODING_MACHINE_JOURNAL_CONFLICT");
+				const standbySettled = await append({
+					action: "create",
+					kind: "settled",
+					operationId: claimedStandby.operationId,
+					state: "succeeded",
+				});
+				if (!standbySettled) throw new Error("CODING_MACHINE_JOURNAL_CONFLICT");
+				tail = standbySettled;
+			}
+		} catch (error) {
+			await recordDispatchError(root, dispatched.segment, dispatched.sequence, action, error).catch(() => undefined);
+			return error instanceof LxdSubmissionRefused
+				? { ...result("recovery-required"), lxdStatus: error.status }
+				: result("recovery-required");
+		}
+		if (claimedStandby) {
+			options.signal.throwIfAborted();
+			options.cancel?.throwIfAborted();
+			if (options.starting) {
+				const afterCreate = await options.starting(claimedStandby.operationId, options.signal, "create");
+				options.signal.throwIfAborted();
+				if (afterCreate === "rebuild") return result("pending");
+			}
+			options.cancel?.throwIfAborted();
+			action = "start";
+			signal = await authorize("run");
+			dispatched.segment = current.segment;
+			dispatched.sequence = current.events.length;
+			const startDispatched = await append({ action: "start", kind: "dispatch", operationId: null, state: null });
+			if (!startDispatched) return result("pending");
+			tail = startDispatched;
+			if (claimedStandby.started && claimedStandby.startOperationId) {
+				if (!UUID_PATTERN.test(claimedStandby.startOperationId))
+					throw new Error("CODING_MACHINE_OPERATION_UNBOUND");
+				const startAccepted = await append({
+					action: "start",
+					kind: "accepted",
+					operationId: claimedStandby.startOperationId,
+					state: null,
+				});
+				if (!startAccepted) throw new Error("CODING_MACHINE_JOURNAL_CONFLICT");
+				const startSettled = await append({
+					action: "start",
+					kind: "settled",
+					operationId: claimedStandby.startOperationId,
+					state: "succeeded",
+				});
+				if (!startSettled) throw new Error("CODING_MACHINE_JOURNAL_CONFLICT");
+				return result("running");
+			}
+		}
+	}
 	let operationId: string;
 	try {
 		signal.throwIfAborted();
-		if (action === "create" && options.claimStandby && request) {
-			const claimed = await options.claimStandby(plan.project, request, signal);
-			if (claimed) {
-				if (!UUID.test(claimed.operationId)) throw new Error("CODING_MACHINE_OPERATION_UNBOUND");
-				current = await readEvents(root, plan.binding, plan.disposable === true, plan.selfStops === true);
-				tail = current.events.at(-1);
-				if (tail?.kind !== "dispatch" || tail.action !== "create")
-					throw new Error("CODING_MACHINE_JOURNAL_CONFLICT");
-				await append({ action: "create", kind: "accepted", operationId: claimed.operationId, state: null });
-				current = await readEvents(root, plan.binding, plan.disposable === true, plan.selfStops === true);
-				await append({
-					action: "create",
-					kind: "settled",
-					operationId: claimed.operationId,
-					state: "succeeded",
-				});
-				options.signal.throwIfAborted();
-				return result("pending");
-			}
-		}
 		const reference = await options.client.submitInstanceOperation(
 			plan.project,
 			action === "create"
@@ -1231,26 +1161,22 @@ export async function reconcileCodingMachine(
 		if (
 			reference.project !== plan.project ||
 			reference.instanceName !== plan.name ||
-			!UUID.test(reference.operationId)
+			!UUID_PATTERN.test(reference.operationId)
 		)
 			throw new Error("CODING_MACHINE_OPERATION_UNBOUND");
 		operationId = reference.operationId;
 	} catch (error) {
-		// The dispatch stays the journal's tail, its outcome unknown. What the submission threw, and what LXD answered if
-		// it did, is written down next to the journal for whoever settles it; LXD's status also goes with the result. A
-		// record that could not be written changes nothing else.
 		await recordDispatchError(root, dispatched.segment, dispatched.sequence, action, error).catch(() => undefined);
 		return error instanceof LxdSubmissionRefused
 			? { ...result("recovery-required"), lxdStatus: error.status }
 			: result("recovery-required");
 	}
-	// Preserve operation custody even if authority loss follows LXD acceptance.
-	current = await readEvents(root, plan.binding, plan.disposable === true, plan.selfStops === true);
-	tail = current.events.at(-1);
+	// WHY: Record operation custody via atomic link CAS even if authority expires after LXD accepts.
 	if (tail?.kind !== "dispatch" || tail.action !== action) throw new Error("CODING_MACHINE_JOURNAL_CONFLICT");
-	await append({ action, kind: "accepted", operationId, state: null });
+	if (!(await append({ action, kind: "accepted", operationId, state: null })))
+		throw new Error("CODING_MACHINE_JOURNAL_CONFLICT");
 	options.signal.throwIfAborted();
-	return result("pending");
+	return { ...result("pending"), pendingOperationId: operationId };
 }
 
 export async function settleAcceptedCodingMachine(options: {

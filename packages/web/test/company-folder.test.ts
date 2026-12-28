@@ -14,6 +14,7 @@ import type {
 } from "@qorpera/cloud-client/cloud-member-folder";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+	type CachedFolderListing,
 	CompanyFolderBrowser,
 	type CompanyFolderBrowserOptions,
 	type CompanyFolderPick,
@@ -21,6 +22,7 @@ import {
 } from "../src/app/views/company-folder.ts";
 import { chooseInCompanyFolder } from "../src/app/views/company-folder-choose.ts";
 import { AppFrame } from "../src/ui/app-frame.ts";
+import { PAGE_PATCH, PAGE_PATCH_READY, PAGE_PATCHED } from "../src/ui/page-frame.ts";
 import { setLanguagePreference, setTimeZonePreference } from "../src/ui/preferences.ts";
 import { deferred, id, settle, visibleText } from "./fixtures.ts";
 
@@ -349,7 +351,7 @@ const viewerOpen = (host: HTMLElement) => host.querySelector<HTMLDialogElement>(
 describe("a folder-v2 company's Company File", () => {
 	it("lists the top folder, folders first, and enters a folder", async () => {
 		const { fake, host } = await opened();
-		expect(host.querySelector("h1")?.textContent).toBe("Company File");
+		expect(host.querySelector("h1")?.textContent).toBe("Company files");
 		expect(rows(host)).toEqual(["big", "notes", "logo.png", "readme.txt"]);
 		expect(fake.client.list).toHaveBeenCalledWith(null, null, 200, expect.any(AbortSignal));
 		expect(host.querySelector(".files-list")?.classList.contains("is-grid")).toBe(true);
@@ -2051,5 +2053,250 @@ describe("choose mode: Open's \"A file…\" on an agent's computer (202609307580
 		} finally {
 			Reflect.deleteProperty(document, "hidden");
 		}
+	});
+
+	it("paints cached folder listings immediately on reopen and navigation while revalidating in background", async () => {
+		const fake = folderFake();
+		const listingCache = new Map<string, CachedFolderListing>();
+		const firstHost = document.createElement("section");
+		document.body.append(firstHost);
+		const firstSrc = source(fake);
+		const first = new CompanyFolderBrowser(firstHost, firstSrc.value, people, { listingCache });
+		disposers.push(() => first.dispose());
+		await first.open();
+		await click(row(firstHost, "notes"));
+		expect(rows(firstHost)).toEqual(["log.txt", "plan.md"]);
+		expect(listingCache.has("")).toBe(true);
+		expect(listingCache.has("notes")).toBe(true);
+		first.dispose();
+
+		const pendingRoot = deferred<CloudMemberFolderListPage>();
+		const pendingNotes = deferred<CloudMemberFolderListPage>();
+		fake.client.list.mockReturnValueOnce(pendingRoot.promise).mockReturnValueOnce(pendingNotes.promise);
+
+		const secondHost = document.createElement("section");
+		document.body.append(secondHost);
+		const secondSrc = source(fake);
+		const second = new CompanyFolderBrowser(secondHost, secondSrc.value, people, { listingCache });
+		disposers.push(() => second.dispose());
+		await second.open();
+		expect(secondHost.querySelector(".skeleton-list")).toBeNull();
+		expect(rows(secondHost)).toEqual(["big", "notes", "logo.png", "readme.txt"]);
+
+		pendingRoot.resolve({
+			asOfSeq: 2,
+			entries: [
+				{
+					path: "notes",
+					kind: "folder",
+					version: id(201),
+					seq: 2,
+					updatedAt: at,
+					file: null,
+					target: null,
+				},
+			],
+			next: null,
+		});
+		await settle();
+		expect(rows(secondHost)).toEqual(["notes"]);
+
+		row(secondHost, "notes")!.click();
+		await Promise.resolve();
+		expect(rows(secondHost)).toEqual(["log.txt", "plan.md"]);
+		pendingNotes.resolve({
+			asOfSeq: 3,
+			entries: [
+				{
+					path: "notes/plan.md",
+					kind: "file",
+					version: id(202),
+					seq: 3,
+					updatedAt: at,
+					file: {
+						fileSha256: "b".repeat(64),
+						bytes: 12,
+						executable: false,
+						manifestSha256: "b".repeat(64),
+						mediaType: "text/markdown",
+					},
+					target: null,
+				},
+				{
+					path: "notes/extra.md",
+					kind: "file",
+					version: id(203),
+					seq: 3,
+					updatedAt: at,
+					file: {
+						fileSha256: "c".repeat(64),
+						bytes: 12,
+						executable: false,
+						manifestSha256: "c".repeat(64),
+						mediaType: "text/markdown",
+					},
+					target: null,
+				},
+			],
+			next: null,
+		});
+		await settle();
+		expect(rows(secondHost)).toEqual(["extra.md", "plan.md"]);
+
+		secondSrc.hint(4);
+		expect(listingCache.size).toBe(0);
+	});
+
+	it("refreshes the storage total on folder changes, restore, and explicit refresh without stale races", async () => {
+		const firstUsage = deferred<{ storageUsedBytes: number }>();
+		const secondUsage = deferred<{ storageUsedBytes: number }>();
+		let calls = 0;
+		const usage = vi.fn(() => {
+			calls += 1;
+			if (calls === 1) return firstUsage.promise;
+			if (calls === 2) return secondUsage.promise;
+			return Promise.resolve({ storageUsedBytes: calls * 1024 });
+		});
+		const fake = folderFake();
+		const src = source(fake);
+		const host = document.createElement("section");
+		document.body.append(host);
+		const browser = new CompanyFolderBrowser(host, src.value, people, { usage });
+		disposers.push(() => browser.dispose());
+		await browser.open();
+		expect(usage).toHaveBeenCalledTimes(1);
+
+		browser.refreshUsage();
+		expect(usage).toHaveBeenCalledTimes(2);
+		secondUsage.resolve({ storageUsedBytes: 2048 });
+		await settle();
+		expect(host.querySelector(".storage-foot")?.textContent).toContain("2.0 KiB in total");
+
+		firstUsage.resolve({ storageUsedBytes: 512 });
+		await settle();
+		expect(host.querySelector(".storage-foot")?.textContent).toContain("2.0 KiB in total");
+
+		vi.useFakeTimers();
+		try {
+			fake.changes.push({
+				asOfSeq: 5,
+				resync: false,
+				next: { afterSeq: 5, cursor: null },
+				more: false,
+				events: [
+					{
+						kind: "change_set",
+						seq: 5,
+						commitId: id(300),
+						at,
+						by: { kind: "agent", staffAgentId: agent },
+						changes: [
+							{
+								unitNo: 1,
+								op: "write",
+								kind: "file",
+								path: "notes/plan.md",
+								version: id(601),
+								priorVersion: id(101),
+								updatedAt: at,
+								file: file("updated"),
+								target: null,
+							},
+						],
+					},
+				],
+			});
+			src.hint(5);
+			await vi.advanceTimersByTimeAsync(1100);
+			await vi.runOnlyPendingTimersAsync();
+		} finally {
+			vi.useRealTimers();
+		}
+		await settle();
+		expect(usage).toHaveBeenCalledTimes(3);
+		expect(host.querySelector(".storage-foot")?.textContent).toContain("3.0 KiB in total");
+	});
+
+	it("patches an open HTML page preview in place on refresh when scripts stay unchanged and remounts when scripts change", async () => {
+		const { fake, src, host, browser } = await opened();
+		fake.folders.add("designs");
+		fake.contents.set("designs/live.html", "<h1>V1</h1><script>x=1</script>");
+		browser.showDocuments();
+		await settle();
+		await click(row(host, "designs"));
+		await click(row(host, "live.html"));
+
+		const iframe = host.querySelector<HTMLIFrameElement>(".files-preview iframe.files-page-frame")!;
+		const post = vi.spyOn(iframe.contentWindow!, "postMessage").mockImplementation(() => {});
+		ready(iframe);
+		iframe.dispatchEvent(new Event("load"));
+		await settle();
+		const [, , transfer] = post.mock.calls[0] as unknown as [unknown, string, MessagePort[]];
+		const port = transfer[0]!;
+		const patches: string[] = [];
+		port.addEventListener("message", (event: MessageEvent) => {
+			const data = event.data as Record<string, unknown> | null;
+			if (data?.type === PAGE_PATCH && typeof data.id === "number") {
+				patches.push(String(data.html ?? ""));
+				port.postMessage({ type: PAGE_PATCHED, id: data.id, ok: true });
+			}
+		});
+		port.start();
+		port.postMessage({ type: PAGE_PATCH_READY });
+		await new Promise((resolve) => setTimeout(resolve, 15));
+
+		const pushUpdate = async (seq: number, html: string) => {
+			fake.contents.set("designs/live.html", html);
+			fake.bump(seq);
+			vi.useFakeTimers();
+			try {
+				fake.changes.push({
+					asOfSeq: seq,
+					resync: false,
+					next: { afterSeq: seq, cursor: null },
+					more: false,
+					events: [
+						{
+							kind: "change_set",
+							seq,
+							commitId: id(300 + seq),
+							at,
+							by: { kind: "agent", staffAgentId: agent },
+							changes: [
+								{
+									unitNo: 1,
+									op: "write",
+									kind: "file",
+									path: "designs/live.html",
+									version: id(600 + seq),
+									priorVersion: id(599 + seq),
+									updatedAt: at,
+									file: file(html),
+									target: null,
+								},
+							],
+						},
+					],
+				});
+				src.hint(seq);
+				await vi.advanceTimersByTimeAsync(1000);
+			} finally {
+				vi.useRealTimers();
+			}
+			await settle();
+		};
+
+		await pushUpdate(5, "<h1>V2</h1><script>x=1</script>");
+		await vi.waitFor(() => expect(patches).toHaveLength(1));
+		expect(host.querySelector(".files-preview iframe.files-page-frame")).toBe(iframe);
+		expect(patches[0]).toContain("V2");
+		expect(host.querySelector(".files-page-source")?.textContent).toContain("V2");
+		await vi.waitFor(() =>
+			expect(host.querySelector<HTMLElement>(".files-preview")?.dataset.projectionMode).toBe("patch"),
+		);
+
+		await pushUpdate(6, "<h1>V3</h1><script>x=2</script>");
+		await vi.waitFor(() => expect(host.querySelector(".files-preview iframe.files-page-frame")).not.toBe(iframe));
+		expect(host.querySelector<HTMLElement>(".files-preview")?.dataset.projectionMode).toBe("mount");
 	});
 });

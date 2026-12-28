@@ -35,7 +35,7 @@ interface FakeCommandIo {
 	print(stream: "stdout" | "stderr", payload: Buffer): void;
 }
 /** An exit code; `hold` runs until LXD kills it; `drop` ends with its stdout websocket closed without its end message. */
-type FakeCommand = (io: FakeCommandIo) => Promise<number | "hold" | "drop">;
+type FakeCommand = (io: FakeCommandIo) => Promise<number | "hold" | "drop" | "leak-stdout">;
 
 /** LXD's non-interactive exec with `wait-for-websocket` on a Unix socket: it starts the command once fds 0, 1 and 2
  * are connected and runs it beside its stdin, which it reads as it comes (not at all while `holdInput` is set: a
@@ -247,6 +247,12 @@ class FakeExecPipe {
 		if (outcome === "hold" || this.#exitCode !== undefined) return;
 		if (outcome === "drop") {
 			stdout.destroy();
+			return;
+		}
+		if (outcome === "leak-stdout") {
+			stderr.write(serverFrame(0x1, Buffer.alloc(0)));
+			this.#exitCode = 0;
+			for (const waiter of this.#waiters.splice(0)) waiter(0);
 			return;
 		}
 		stdout.write(serverFrame(0x1, Buffer.alloc(0)));
@@ -885,6 +891,52 @@ describe("LXD exec pipe", () => {
 			}
 		} finally {
 			anySpy.mockRestore();
+		}
+	});
+
+	it("does not spuriously fail a fast zero-exit command with no stdin or finite async-iterable stdin whose EOF trails exit", async () => {
+		const noStdin = await fake(async (io) => {
+			io.print("stdout", Buffer.from("fast-no-stdin"));
+			return 0;
+		});
+		const fastResult = await run(noStdin);
+		expect(fastResult.exitCode).toBe(0);
+		expect(fastResult.stdout.toString("utf8")).toBe("fast-no-stdin");
+
+		let payloadReceived!: () => void;
+		const received = new Promise<void>((resolveReceived) => {
+			payloadReceived = resolveReceived;
+		});
+		const exec = await fake(async (io) => {
+			await received;
+			io.print("stdout", Buffer.from("fast-ok"));
+			return 0;
+		});
+		async function* finiteStdin(): AsyncGenerator<Uint8Array> {
+			yield Buffer.from("payload");
+			await vi.waitFor(() => expect(exec.inputBytes).toBe(7));
+			payloadReceived();
+			await delay(5);
+		}
+		const result = await run(exec, { stdin: finiteStdin() });
+		expect(result.exitCode).toBe(0);
+		expect(result.stdout.toString("utf8")).toBe("fast-ok");
+	});
+
+	it("bounds post-exit stdout/stderr drain when a guest child holds stdout open after the main process exits", async () => {
+		const exec = await fake(async (io) => {
+			io.print("stdout", Buffer.from("started-background-child"));
+			return "leak-stdout";
+		});
+		const client = new LxdUnixClient(exec.socket, 30, { execDrainTimeoutMs: 60 });
+		const startedAt = Date.now();
+		try {
+			await expect(
+				client.execInstancePipe(PROJECT, INSTANCE, request, new AbortController().signal),
+			).rejects.toThrow("LXD exec pipe output did not end");
+			expect(Date.now() - startedAt).toBeLessThan(1_000);
+		} finally {
+			client.close();
 		}
 	});
 });

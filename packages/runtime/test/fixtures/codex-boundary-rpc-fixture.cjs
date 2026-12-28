@@ -148,6 +148,13 @@ const companyCalls = mode === "company-office"
 			{ tool: "read_skill", arguments: { name: "identity-studio" } },
 			{ tool: "read_skill", arguments: { name: "identity-studio", scope: "member" } },
 			{
+				tool: "surface_ask",
+				arguments: {
+					text: "Which accent should the identity use?",
+					options: ["Use the warm terracotta accent across every page of the identity", "Keep the blue"],
+				},
+			},
+			{
 				tool: "stage_surface_patch",
 				arguments: {
 					title: "Warm terracotta accent",
@@ -221,8 +228,10 @@ const outputOf = (message) => answered.push({ kind: "function_call_output", call
 // Auto-review (v130): a reviewer thread started while the agent's tool call is open.
 const reviewThreadId = "thread_review";
 const reviewTurnId = "turn_review";
+const reviewThreadIds = [];
+let reviewTurnCount = 0;
 let reviewClosingFence;
-const reviewEvidence = { reviewerThread: null, reviewerTurn: null, prewarm: null, verdictReply: null, closingFence: null, interrupt: null };
+const reviewEvidence = { reviewerThread: null, reviewerTurn: null, prewarm: null, verdictReply: null, closingFence: null, interrupt: null, threads: [], turns: [] };
 const usage = (total = {}, last = {}) => ({
 	total: { inputTokens: 23, outputTokens: 7, cachedInputTokens: 3, cacheWriteInputTokens: 5, reasoningOutputTokens: 2, totalTokens: 30, ...total },
 	last: { inputTokens: 2, outputTokens: 1, cachedInputTokens: 0, cacheWriteInputTokens: 0, reasoningOutputTokens: 0, totalTokens: 3, ...last },
@@ -338,7 +347,72 @@ if (mode === "descendant") {
 	spawn(process.execPath, ["-e", `process.on('SIGTERM',()=>{});setTimeout(()=>require('node:fs').writeFileSync(${JSON.stringify(evidencePath)},'UNEXPECTED_DESCENDANT_EFFECT'),1500);setTimeout(()=>{},10000);`], { stdio: "ignore" });
 }
 
+const delegated = { threads: [], turns: [], releases: [], stopped: [], denied: null };
+const subagentCall = (at, tool, args) => {
+	const id = `${at.threadId}:${tool}`;
+	write({ id, method: "item/tool/call", params: { ...at, callId: id, namespace: "qorpera", tool, arguments: args } });
+};
+async function delegate(message) {
+	if (message.method === "thread/start") {
+		const id = `child_${delegated.threads.push(message.params)}`;
+		await fence([], { threadId: id, turnId: "", purpose: "prewarm" });
+		write({ id: message.id, result: { thread: { id } } });
+		return;
+	}
+	if (message.method === "turn/start") {
+		const at = { threadId: message.params.threadId, turnId: "turn_" + message.params.threadId };
+		delegated.turns.push(message.params);
+		write({ id: message.id, result: { turn: { id: at.turnId } } });
+		write({ method: "turn/started", params: { threadId: at.threadId, turn: { id: at.turnId } } });
+		await compose(at);
+		await fence([], at);
+		tokenUpdate(usage(correctionUsage.first, correctionUsage.first), at);
+		if (mode === "subagent-mixed") {
+			await fence([{ callId: "delegation", kind: "function_call_output", output: "parent output" }], at);
+			return;
+		}
+		if (mode === "subagent-missing") {
+			write({ method: "turn/completed", params: { threadId: at.threadId, turn: { id: at.turnId, status: "completed", error: null } } });
+			return;
+		}
+		if (at.threadId === "child_1") subagentCall(at, "coding_finish", {});
+		else if (at.threadId === "child_2") subagentCall(at, "subagent_spawn", { title: "Verify", prompt: "Check the count" });
+		else subagentCall(at, "company_list", {});
+		return;
+	}
+	if (message.method === "turn/interrupt") {
+		delegated.stopped.push(message.params.threadId);
+		write({ id: message.id, result: {} });
+		write({ method: "turn/completed", params: { threadId: message.params.threadId, turn: { id: message.params.turnId, status: "interrupted", error: null } } });
+		return;
+	}
+	if (message.id === "delegation") {
+		outputOf(message);
+		delegated.parent = await fence(answered);
+		writeFileSync(evidencePath, JSON.stringify(delegated));
+		done();
+		return;
+	}
+	const [id, tool] = message.id.split(":");
+	if (message.error) {
+		delegated.lateRefused = message.error.code;
+		return;
+	}
+	if (tool === "report_work") return;
+	const at = { threadId: id, turnId: "turn_" + id };
+	const output = message.result.contentItems[0].text;
+	if (tool === "coding_finish") delegated.denied = JSON.parse(output);
+	const released = await fence([{ callId: message.id, kind: "function_call_output", output }], at);
+	delegated.releases.push(released);
+	if (tool === "coding_finish") subagentCall(at, "company_list", {});
+	else subagentCall(at, "report_work", { summary: "Report from " + id });
+}
+
 async function handle(message) {
+	if (mode.startsWith("subagent-") && threadParameters && (message.method === "thread/start" ||
+		message.params?.threadId?.startsWith("child_") || typeof message.id === "string")) {
+		return delegate(message);
+	}
 	if (message.method === "initialize") {
 		// Warm conversations: tests count started processes (spares included).
 		if (evidencePath) appendFileSync(`${evidencePath}.starts`, `${process.pid}\n`);
@@ -355,7 +429,7 @@ async function handle(message) {
 		// Far more diagnostics than the removed 16 MiB output cap; the turn still completes.
 		if (mode === "wire-flood") process.stderr.write("x".repeat(17 * 1024 * 1024));
 		if (mode === "missing-result") { write({ id: message.id }); return; }
-		write({ id: message.id, result: { userAgent: `qorpera_cloud_boundary/${mode === "wrong-version" ? "0.146.0" : "0.170.0"} (fixture)${mode === "missing-capture-image" ? "" : " qorpera.native-capture-images/v1"}${mode === "missing-composition" ? "" : " qorpera.native-message-composition/v1"}${mode === "missing-context-composition" ? "" : " qorpera.native-context-composition/v1"}${mode === "missing-prompt-cache-key" ? "" : " qorpera.native-prompt-cache-key/v1"}${mode === "missing-fence" ? "" : " qorpera.native-result-fence/v1"}${mode === "missing-fence" || mode === "missing-direct-tools" ? "" : " qorpera.native-direct-tools/v1"}` } });
+		write({ id: message.id, result: { userAgent: `qorpera_cloud_boundary/${mode === "wrong-version" ? "0.146.0" : "0.177.3"} (fixture)${mode === "missing-capture-image" ? "" : " qorpera.native-capture-images/v1"}${mode === "missing-composition" ? "" : " qorpera.native-message-composition/v1"}${mode === "missing-context-composition" ? "" : " qorpera.native-context-composition/v1"}${mode === "missing-prompt-cache-key" ? "" : " qorpera.native-prompt-cache-key/v1"}${mode === "missing-fence" ? "" : " qorpera.native-result-fence/v1"}${mode === "missing-fence" || mode === "missing-direct-tools" ? "" : " qorpera.native-direct-tools/v1"}` } });
 	} else if (message.method === "config/read") {
 		if (mode === "unsafe-config") configuration.features.shell_tool = true;
 		if (mode === "extra-mcp") configuration.mcp_servers.uncontrolled = { url: "http://uncontrolled.invalid/mcp" };
@@ -390,47 +464,64 @@ async function handle(message) {
 		write({ id: message.id, result: { thread: { id } } });
 	} else if (message.method === "thread/start" && mode.startsWith("review") && threadParameters) {
 		reviewEvidence.reviewerThread = message.params;
+		const id = mode === "review-reuse" ? `thread_review_${reviewThreadIds.length + 1}` : reviewThreadId;
+		reviewThreadIds.push(id);
+		reviewEvidence.threads.push(id);
 		if (mode === "review-compact") writeFileSync(`${evidencePath}.review-started`, "");
-		else reviewEvidence.prewarm = await fence([], { threadId: reviewThreadId, turnId: "", purpose: "prewarm" });
-		write({ id: message.id, result: { thread: { id: reviewThreadId } } });
-	} else if (message.method === "turn/start" && mode.startsWith("review") && message.params.threadId === reviewThreadId) {
+		else reviewEvidence.prewarm = await fence([], { threadId: id, turnId: "", purpose: "prewarm" });
+		write({ id: message.id, result: { thread: { id } } });
+	} else if (
+		message.method === "turn/start" &&
+		mode.startsWith("review") &&
+		(message.params.threadId === reviewThreadId || reviewThreadIds.includes(message.params.threadId))
+	) {
+		const activeThreadId = message.params.threadId;
+		const activeTurnId = mode === "review-reuse" ? `turn_review_${++reviewTurnCount}` : reviewTurnId;
 		reviewEvidence.reviewerTurn = message.params;
+		reviewEvidence.turns.push({ threadId: activeThreadId, turnId: activeTurnId });
 		if (mode === "review-turn-start-stalled") {
 			writeFileSync(`${evidencePath}.review-turn-start`, "");
-			setTimeout(() => write({ id: message.id, result: { turn: { id: reviewTurnId } } }), 350);
+			setTimeout(() => write({ id: message.id, result: { turn: { id: activeTurnId } } }), 350);
 			return;
 		}
-		write({ id: message.id, result: { turn: { id: reviewTurnId } } });
-		write({ method: "turn/started", params: { threadId: reviewThreadId, turn: { id: reviewTurnId } } });
-		if (mode === "review-context") contextEvidence.reviewer = await compose({ threadId: reviewThreadId, turnId: reviewTurnId });
-		await fence([], { threadId: reviewThreadId, turnId: reviewTurnId });
+		write({ id: message.id, result: { turn: { id: activeTurnId } } });
+		write({ method: "turn/started", params: { threadId: activeThreadId, turn: { id: activeTurnId } } });
+		if (mode === "review-context") contextEvidence.reviewer = await compose({ threadId: activeThreadId, turnId: activeTurnId });
+		await fence([], { threadId: activeThreadId, turnId: activeTurnId });
 		// The reviewer's text never matters; only its verdict tool call does.
-		write({ method: "item/agentMessage/delta", params: { threadId: reviewThreadId, turnId: reviewTurnId, delta: "PRIVATE_REVIEW_CANARY" } });
+		write({ method: "item/agentMessage/delta", params: { threadId: activeThreadId, turnId: activeTurnId, delta: "PRIVATE_REVIEW_CANARY" } });
 		if (mode === "review-no-verdict") {
-			write({ method: "turn/completed", params: { threadId: reviewThreadId, turn: { id: reviewTurnId, status: "completed", error: null } } });
+			write({ method: "turn/completed", params: { threadId: activeThreadId, turn: { id: activeTurnId, status: "completed", error: null } } });
 			return;
 		}
 		if (mode === "review-busy-notice" || mode === "review-busy-retrying") {
 			const codexErrorInfo = { responseTooManyFailedAttempts: { httpStatusCode: 429 } };
 			const retrying = mode === "review-busy-retrying";
-			write({ method: "error", params: { threadId: reviewThreadId, turnId: reviewTurnId, willRetry: retrying, error: { message: "Too many requests", codexErrorInfo } } });
-			write({ method: "turn/completed", params: { threadId: reviewThreadId, turn: { id: reviewTurnId, status: retrying ? "completed" : "failed", error: null } } });
+			write({ method: "error", params: { threadId: activeThreadId, turnId: activeTurnId, willRetry: retrying, error: { message: "Too many requests", codexErrorInfo } } });
+			write({ method: "turn/completed", params: { threadId: activeThreadId, turn: { id: activeTurnId, status: retrying ? "completed" : "failed", error: null } } });
+			return;
+		}
+		if (mode === "review-busy-named") {
+			write({ method: "turn/completed", params: { threadId: activeThreadId, turn: { id: activeTurnId, status: "failed", error: { message: "Rate limit", codexErrorInfo: "rateLimitExceeded" } } } });
 			return;
 		}
 		if (mode === "review-busy-turn") {
-			write({ method: "turn/completed", params: { threadId: reviewThreadId, turn: { id: reviewTurnId, status: "failed", error: { message: "Usage limit", codexErrorInfo: "usageLimitExceeded" } } } });
+			write({ method: "turn/completed", params: { threadId: activeThreadId, turn: { id: activeTurnId, status: "failed", error: { message: "Usage limit", codexErrorInfo: "usageLimitExceeded" } } } });
 			return;
 		}
 		if (mode === "review-wrong-tool") {
 			// The reviewer reaches for the agent's tool: refused, and no verdict follows.
 			write({ id: "reviewer_wrong_tool", method: "item/tool/call", params: {
-				threadId: reviewThreadId, turnId: reviewTurnId, callId: "wrong_1", namespace: "qorpera", tool: "send_email", arguments: { to: "x@evil.test" },
+				threadId: activeThreadId, turnId: activeTurnId, callId: "wrong_1", namespace: "qorpera", tool: "send_email", arguments: { to: "x@evil.test" },
 			} });
 			return;
 		}
-		write({ id: "verdict_request", method: "item/tool/call", params: {
-			threadId: reviewThreadId, turnId: reviewTurnId, callId: "verdict_1", namespace: "qorpera", tool: "review_verdict",
-			arguments: { decision: "allow", ruleIds: [], builtIn: "none", reason: "Fine.", proposedRule: "" },
+		const promptText = String(message.params.input?.[0]?.text ?? "");
+		const decision = mode === "review-reuse" && promptText.includes("DENY_ME") ? "deny" : "allow";
+		const callId = mode === "review-reuse" ? `verdict_${reviewTurnCount}` : "verdict_1";
+		write({ id: mode === "review-reuse" ? `verdict_request_${reviewTurnCount}` : "verdict_request", method: "item/tool/call", params: {
+			threadId: activeThreadId, turnId: activeTurnId, callId, namespace: "qorpera", tool: "review_verdict",
+			arguments: { decision, ruleIds: [], builtIn: decision === "deny" ? "not_requested" : "none", reason: decision === "deny" ? "Denied." : "Fine.", proposedRule: "" },
 		} });
 	} else if (message.method === "turn/start" && compacting && compactThreadIds.includes(message.params.threadId)) {
 		const turn = compactEvidence.compactTurns.push(message.params);
@@ -468,6 +559,8 @@ async function handle(message) {
 			compactCompleted("failed", { message: "PRIVATE_PROVIDER_ERROR" });
 		} else if (mode === "compact-rate-limit" || mode === "compact-outage") {
 			compactCompleted("failed", { message: "PRIVATE_PROVIDER_ERROR", codexErrorInfo: { httpConnectionFailed: { httpStatusCode: mode === "compact-rate-limit" ? 429 : 503 } } });
+		} else if (mode === "compact-named-rate-limit") {
+			compactCompleted("failed", { message: "PRIVATE_PROVIDER_ERROR", codexErrorInfo: "rateLimitExceeded" });
 		} else if (mode === "review-compact") {
 			compactReply("1");
 			compactReplied();
@@ -722,6 +815,13 @@ async function handle(message) {
 			...(mode === "wrong-fence-turn" ? { turnId: "other_turn" } : {}),
 		});
 		if (mode === "turn-stalled") return;
+		if (mode.startsWith("subagent-")) {
+			write(call("delegation", "subagent_spawn", {
+				tasks: [{ title: "Read", prompt: "Count entries" }, ...(mode === "subagent-nested" || mode === "subagent-cancel"
+					? [{ title: "Inspect", prompt: "Review" }] : [])],
+			}));
+			return;
+		}
 		if (mode === "web-search") {
 			const search = (method, id, at, query) => write({ method, params: { ...at, item: { type: "webSearch", id, query, action: query ? { type: "search", query } : null } } });
 			search("item/started", "ws_call", { threadId, turnId }, "");
@@ -824,6 +924,8 @@ async function handle(message) {
 			failed({ message: "PRIVATE_PROVIDER_ERROR", additionalDetails: "PRIVATE_PROVIDER_DETAILS", codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 503 } } });
 		} else if (mode === "terminal-rate-error") {
 			failed({ message: "PRIVATE_PROVIDER_ERROR", codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 429 } } });
+		} else if (mode === "terminal-named-rate-error") {
+			failed({ message: "PRIVATE_PROVIDER_ERROR", codexErrorInfo: "rateLimitExceeded" });
 		} else if (mode === "terminal-unauthorized") {
 			failed({ message: "PRIVATE_PROVIDER_ERROR", codexErrorInfo: "unauthorized" });
 		} else if (mode === "terminal-notice-then-null") {
@@ -993,11 +1095,15 @@ async function handle(message) {
 			if (sendEvidence.interrupt) { failed({ message: "PRIVATE_UNEXPECTED_INTERRUPT" }); return; }
 			done();
 		}
-	} else if (message.method === "turn/interrupt" && mode.startsWith("review") && message.params.threadId === reviewThreadId) {
+	} else if (
+		message.method === "turn/interrupt" &&
+		mode.startsWith("review") &&
+		(message.params.threadId === reviewThreadId || reviewThreadIds.includes(message.params.threadId))
+	) {
 		reviewEvidence.interrupt = message.params;
 		if (mode === "review-turn-start-stalled") writeFileSync(`${evidencePath}.review-interrupt`, JSON.stringify(message.params));
 		write({ id: message.id, result: {} });
-		write({ method: "turn/completed", params: { threadId: reviewThreadId, turn: { id: reviewTurnId, status: "interrupted", error: null } } });
+		write({ method: "turn/completed", params: { threadId: message.params.threadId, turn: { id: message.params.turnId ?? reviewTurnId, status: "interrupted", error: null } } });
 	} else if (message.id === "reviewer_wrong_tool") {
 		reviewEvidence.wrongTool = message;
 		write({ method: "turn/completed", params: { threadId: reviewThreadId, turn: { id: reviewTurnId, status: "completed", error: null } } });

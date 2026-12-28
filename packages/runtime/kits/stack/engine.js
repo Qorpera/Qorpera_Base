@@ -1,15 +1,7 @@
-// The stack kit's engine: "What wants my yes?"
-// Things that want a member's yes, one big card at a time: a soft colour field or a picture, one big number, one line,
-// the asking agent's figure, and the answers as buttons under it. A card's buttons are the options of the agent's open
-// question that points at the app (qorpera.questions), and a press answers it (qorpera.answer): Qorpera shows the
-// member what will be sent, and it is sent on their yes. The card is stamped and the next comes forward; when none is
-// left, the page says so. A card whose question is not open shows no buttons.
-// The agent writes only stack.json (see KIT.md). Plain ES2020, one IIFE, no network, colours only from --q-* tokens.
 (() => {
 	"use strict";
 
 	const KIT = window.QORPERA_KIT || {};
-	// A concept's page is the thing itself: no title block (kitPage says so, never the data).
 	const BARE = KIT.concept === true;
 	const D = document;
 	const MAX = { title: 40, line: 60, card: 48, cardLine: 60, unit: 10, valueText: 18, by: 24, stamp: 16, word: 40, cards: 24, label: 24 };
@@ -23,7 +15,6 @@
 		unknown: "not known",
 		empty: "Nothing to show yet.",
 		source: "Source",
-		// a note to the app's owner: the button's label, naming the agent ("Ask Luna"), and what it says once sent
 		tell: "",
 		told: "",
 	};
@@ -32,7 +23,6 @@
 	const reduceMQ = window.matchMedia ? window.matchMedia("(prefers-reduced-motion: reduce)") : { matches: false };
 	const still = () => reduceMQ.matches;
 
-	// ---------------------------------------------------------------- style
 	const CSS = `
 body{margin:0}
 .st{position:relative;box-sizing:border-box;min-height:100vh;padding:clamp(16px,2.6vw,36px);background:var(--q-bg);color:var(--q-text);font-family:var(--q-font);display:flex;flex-direction:column;-webkit-tap-highlight-color:transparent;overflow-x:hidden;
@@ -89,7 +79,6 @@ span.st-dot{cursor:default}
 .st-side{flex:none;text-align:right}
 .st-side .st-num b{font-size:clamp(26px,2.6vw,34px);color:var(--q-text)}
 .st-side .st-num small{font-size:15px;color:var(--q-muted)}
-/* the paper of a bill */
 .st-card.paper{border-radius:12px;padding:34px 34px 26px;gap:14px;background:var(--q-bg)}
 .st-pile.paper .st-back{border-radius:12px}
 .st-pile.paper .st-back.b1{left:4px;right:4px;top:4px;bottom:-4px;transform:rotate(-3.5deg)}
@@ -147,7 +136,6 @@ span.st-dot{cursor:default}
 @media (prefers-reduced-motion:reduce){.st *,.st *::before,.st *::after{transition:none!important;animation:none!important}}
 `;
 
-	// ---------------------------------------------------------------- helpers
 	const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 	const list = (v) => (Array.isArray(v) ? v : []);
 	const text = (v) => (typeof v === "string" ? v : typeof v === "number" && Number.isFinite(v) ? String(v) : "");
@@ -155,7 +143,6 @@ span.st-dot{cursor:default}
 		const chars = Array.from(text(v).replace(/\s+/g, " ").trim());
 		return chars.length <= n ? chars.join("") : `${chars.slice(0, n - 1).join("").trimEnd()}…`;
 	}
-	// a number is a number: a text is shown as written (a live value arrives as a number)
 	const num = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
 	function h(tag, cls, attrs, ...kids) {
 		const el = D.createElement(tag);
@@ -179,7 +166,6 @@ span.st-dot{cursor:default}
 	const say = (tpl, map) => tpl.replace(/\{(\w+)\}/g, (_, k) => (k in map ? map[k] : ""));
 	const norm = (t) => text(t).toLowerCase().replace(/\s+/g, " ").trim();
 	const esc = (t) => (window.CSS && window.CSS.escape ? window.CSS.escape(t) : String(t).replace(/["\\]/g, "\\$&"));
-	// A picture the page names (kitPage): its own element, whose src the frame has set.
 	function media(path) {
 		if (!path) return null;
 		return D.querySelector(`#kit-media [data-kit-src="${esc(path)}"]`);
@@ -190,7 +176,6 @@ span.st-dot{cursor:default}
 		if (tone === "plain") return "var(--q-muted)";
 		return `var(--q-${tone})`;
 	}
-	// The agent's figure from the page (kitPage carries the ones the data names), or its initial in a soft circle.
 	function figureEl(id, name) {
 		const found = id ? media(`figure:${id}`) : null;
 		if (found && found.getAttribute("src")) {
@@ -201,14 +186,11 @@ span.st-dot{cursor:default}
 		return first ? h("span", "st-fig ini", { "aria-hidden": "true" }, first.toUpperCase()) : null;
 	}
 
-	// The page's own element: it takes the place of the one before and leaves the rest of the body (the pictures the
-	// page names in #kit-media) where it is.
 	function show(main) {
 		for (const old of D.querySelectorAll("body > main.st")) old.remove();
 		D.body.append(main);
 	}
 
-	// ---------------------------------------------------------------- data
 	function normalize(raw) {
 		if (!isObj(raw)) throw new Error("not an object");
 		const lang = typeof raw.lang === "string" && /^[a-z]{2,3}(?:-[A-Za-z]{2})?$/.test(raw.lang) ? raw.lang : "en";
@@ -228,7 +210,6 @@ span.st-dot{cursor:default}
 			cards.push({
 				id,
 				title,
-				// the whole title, normalised before the cut: a question's title is matched against it
 				match: norm(c.title),
 				value: state === "unknown" ? null : value,
 				state: value === null && c.value !== undefined && typeof c.value !== "string" ? "unknown" : state,
@@ -252,22 +233,20 @@ span.st-dot{cursor:default}
 			const state = STATES.includes(raw.total.state) ? raw.total.state : value === null ? "unknown" : "known";
 			total = { value: state === "unknown" ? null : value, state, unit: cut(raw.total.unit, MAX.unit), label: cut(raw.total.label, MAX.label) };
 		}
-		return { lang, words, title: cut(raw.title, MAX.title), line: cut(raw.line, MAX.line), cards, total };
+		return { lang, words, title: cut(raw.title, MAX.title), line: cut(raw.line, MAX.line), cards, total, fmt: null };
 	}
-	function formatter(lang) {
+	function formatter(m) {
+		if (m.fmt) return m.fmt;
 		let nf;
 		try {
-			nf = new Intl.NumberFormat(lang, { maximumFractionDigits: 2 });
+			nf = new Intl.NumberFormat(m.lang, { maximumFractionDigits: 2 });
 		} catch {
 			nf = new Intl.NumberFormat("en", { maximumFractionDigits: 2 });
 		}
-		return (v) => nf.format(v);
+		m.fmt = (v) => nf.format(v);
+		return m.fmt;
 	}
 
-	// ---------------------------------------------------------------- a note to the app's owner
-	// qorpera.tell (RUNTIME-INTERFACE-APPS.md §3b and §5): one quiet button under a card's answers, drawn only where the
-	// bridge has `tell` and the words name it. It asks from a press on it alone, once per press; the member writes the
-	// note on Qorpera's bar above the page.
 	const TELL_AT = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$/;
 	const TOLD = new Map();
 	const QUIET = new Map();
@@ -306,7 +285,6 @@ span.st-dot{cursor:default}
 			const settle = (next) => {
 				clearTimeout(QUIET.get(key));
 				TOLD.set(key, next);
-				// most often the reason is the member's own "not now" of a moment ago: it goes by itself
 				if (next.why) QUIET.set(key, setTimeout(() => TOLD.get(key) === next && settle({}), 6000));
 				for (const x of D.querySelectorAll(".st-tell-b")) if (x.__tell && x.__tell.key === key) x.__tell.paint();
 			};
@@ -322,31 +300,30 @@ span.st-dot{cursor:default}
 		return h("div", "st-tell", null, b, why);
 	}
 
-	// ---------------------------------------------------------------- state
 	const S = {
 		model: null,
 		text: null,
 		root: null,
-		// the open questions as last read, and whether a read has worked yet
 		qs: [],
 		read: false,
 		retry: 0,
-		// card id -> the question id it was seen with, so a question answered elsewhere marks its card done
 		seen: new Map(),
-		// card id -> { label, main }: answered on this page, or elsewhere while it was open
 		answered: new Map(),
-		// ids of the questions answered on this page: a read that began before the answer may still list them
 		gone: new Set(),
-		// the card in front, by id, and the one being answered or leaving
 		at: null,
 		busy: null,
 		leaving: null,
+		leaveTimers: [],
 		why: new Map(),
 		first: true,
 	};
 
-	// Each card with the open question that is its own: by the question's id, or by its whole title, which is the
-	// card's. A card already done takes none: the same ask again (each month's bill) is a new question, not the old card's.
+	function cancelLeave() {
+		for (const id of S.leaveTimers) clearTimeout(id);
+		S.leaveTimers = [];
+		S.leaving = null;
+	}
+
 	function deal() {
 		const m = S.model;
 		const used = new Set();
@@ -356,7 +333,6 @@ span.st-dot{cursor:default}
 			if (q) used.add(q.id);
 			return { ...c, q };
 		});
-		// open questions that point at the app and that no card names: drawn as plain cards, so nothing open is hidden
 		for (const q of S.qs) {
 			if (used.has(q.id)) continue;
 			cards.push({
@@ -390,7 +366,6 @@ span.st-dot{cursor:default}
 		return { done, pile: [...open, ...waiting] };
 	}
 
-	// ---------------------------------------------------------------- drawing
 	let style = null;
 	function ensureStyle() {
 		if (style) return;
@@ -398,6 +373,7 @@ span.st-dot{cursor:default}
 		D.head.append(style);
 	}
 	function quiet(line) {
+		cancelLeave();
 		ensureStyle();
 		show(h("main", `st${BARE ? " st--bare" : ""}`, null, h("p", "st-quiet", null, line)));
 		S.root = null;
@@ -412,7 +388,6 @@ span.st-dot{cursor:default}
 	}
 
 	function cardEl(c, fmt, enter) {
-		const words = S.model.words;
 		const card = h("article", `st-card${c.paper ? " paper" : ""}${enter && !still() ? " enter" : ""}`, { "aria-label": c.title, "data-id": c.id });
 		card.style.setProperty("--st-tone", toneVar(c.tone));
 		const fig = figureEl(c.figure, c.by);
@@ -452,7 +427,7 @@ span.st-dot{cursor:default}
 		const m = S.model;
 		if (!m) return;
 		ensureStyle();
-		const fmt = formatter(m.lang);
+		const fmt = formatter(m);
 		const words = m.words;
 		const focusKey = D.activeElement && D.activeElement.dataset ? D.activeElement.dataset.key : null;
 		const { done, pile } = deal();
@@ -473,13 +448,11 @@ span.st-dot{cursor:default}
 		root.append(stage);
 
 		if (!front) {
-			// all done: the asking agent's figure when there is one, else a tick, and how many were answered
 			const lastFig = [...done].reverse().find((c) => c.figure && media(`figure:${c.figure}`));
 			const mark = lastFig ? figureEl(lastFig.figure, lastFig.by) : h("span", "st-done-mark", null, svg('<path d="M10 25.5l9 9L38 15"/>', 48));
 			const count = done.length;
 			stage.append(h("div", "st-done", { role: "status" }, mark, h("h2", null, null, words.done), count ? h("p", null, null, say(words.answered, { n: String(count) })) : null));
 		} else {
-			// progress: one dot a card, the answered ones dark, the one in front long; the waiting ones open it
 			const total = done.length + pile.length;
 			const dots = h("div", "st-dots", { role: "group", "aria-label": say(words.card, { n: String(done.length + pile.indexOf(front) + 1), total: String(total) }) });
 			for (let k = 0; k < done.length; k++) dots.append(h("span", "st-dot done", { "aria-hidden": "true" }, h("i")));
@@ -488,6 +461,7 @@ span.st-dot{cursor:default}
 				const b = h("button", `st-dot${on ? " on" : ""}`, { type: "button", "aria-label": `${c.title} · ${say(words.card, { n: String(done.length + k + 1), total: String(total) })}`, "aria-current": on ? "true" : null, "data-key": `dot:${c.id}` }, h("i"));
 				b.addEventListener("click", () => {
 					if (S.busy) return;
+					cancelLeave();
 					S.at = c.id;
 					paint();
 				});
@@ -502,7 +476,6 @@ span.st-dot{cursor:default}
 			pileEl.append(cardEl(front, fmt, enter));
 			stage.append(pileEl);
 
-			// the answers: the open question's options, the last one the main one
 			const acts = h("div", "st-acts");
 			const q = front.q;
 			if (q && q.options.length) {
@@ -529,9 +502,8 @@ span.st-dot{cursor:default}
 		}
 	}
 
-	// ---------------------------------------------------------------- answering
 	async function answer(card, option, main) {
-		if (S.busy || !card.q || !window.qorpera || typeof window.qorpera.answer !== "function") return;
+		if (S.busy || S.leaving || !card.q || !window.qorpera || typeof window.qorpera.answer !== "function") return;
 		S.busy = `${card.id}\n${option.value}`;
 		S.why.delete(card.id);
 		paint();
@@ -543,7 +515,6 @@ span.st-dot{cursor:default}
 			paint();
 			return;
 		}
-		// answered: the card is stamped with the answer, then leaves, and the next comes forward
 		S.busy = null;
 		S.answered.set(card.id, { label: card.stamp || cut(option.label, MAX.stamp), main });
 		S.gone.add(card.q.id);
@@ -558,6 +529,7 @@ span.st-dot{cursor:default}
 			}
 		}
 		const next = () => {
+			cancelLeave();
 			const { pile } = deal();
 			const after = pile.find((c) => c.id !== card.id);
 			S.at = after ? after.id : null;
@@ -568,13 +540,21 @@ span.st-dot{cursor:default}
 		};
 		if (still() || !el) next();
 		else {
-			setTimeout(() => el.classList.add("leave"), 650);
-			setTimeout(next, 1150);
+			cancelLeave();
+			S.leaving = card.id;
+			S.leaveTimers = [
+				setTimeout(() => {
+					if (S.leaving === card.id) el.classList.add("leave");
+				}, 650),
+				setTimeout(next, 1150),
+			];
 		}
 	}
 
-	// ---------------------------------------------------------------- the open questions
+	let asks = 0;
+	let latestAsk = 0;
 	async function ask() {
+		const seq = ++asks;
 		clearTimeout(S.retry);
 		const bridge = window.qorpera;
 		if (!bridge || typeof bridge.questions !== "function") return;
@@ -582,10 +562,12 @@ span.st-dot{cursor:default}
 		try {
 			qs = list(await bridge.questions()).filter((q) => isObj(q) && q.id && Array.isArray(q.options) && !S.gone.has(String(q.id)));
 		} catch {
-			// keep the questions the page shows, and ask again ten seconds later, until a read works
+			if (seq < latestAsk) return;
 			S.retry = setTimeout(ask, 10000);
 			return;
 		}
+		if (seq < latestAsk) return;
+		latestAsk = seq;
 		S.qs = qs.map((q) => ({
 			id: String(q.id),
 			agent: text(q.agent),
@@ -595,47 +577,48 @@ span.st-dot{cursor:default}
 			options: q.options.filter(isObj).map((o) => ({ label: text(o.label), value: text(o.value), description: text(o.description) })),
 		}));
 		S.read = true;
-		// a card whose question was open and is no longer was answered elsewhere, in the chat: it is done
 		if (S.model) {
 			const { pile } = deal();
 			const open = new Map(pile.filter((c) => c.q).map((c) => [c.id, c.q.id]));
 			for (const [id, qid] of S.seen) if (!open.has(id) && !S.answered.has(id) && !S.qs.some((q) => q.id === qid)) S.answered.set(id, { label: "", main: true });
 			S.seen = new Map([...S.seen, ...open]);
 		}
-		if (!S.busy) paint();
+		if (!S.busy && !S.leaving) paint();
 	}
 
-	// ---------------------------------------------------------------- loading
 	let lastRead = 0;
 	let pending = 0;
+	let loads = 0;
+	let latest = 0;
 	async function load() {
+		const seq = ++loads;
 		lastRead = Date.now();
 		let txt;
 		let raw = null;
 		try {
 			const bridge = window.qorpera;
 			if (!bridge || typeof bridge.read !== "function") throw new Error("no bridge");
-			// the page puts the company's live values in place of the data's bindings
 			const res = await (typeof KIT.load === "function" ? KIT.load() : bridge.read(`apps/${KIT.app || ""}/${KIT.data || "stack.json"}`));
+			if (seq < latest) return;
 			txt = typeof res === "string" ? res : res && (res.text ?? (res.content && res.content.text) ?? res.content);
 			if (typeof txt !== "string") throw new Error("no text");
+			latest = seq;
 			if (txt !== S.text || !S.root) {
 				raw = JSON.parse(txt);
 				S.model = normalize(raw);
 				S.text = txt;
 				D.documentElement.lang = S.model.lang;
-				if (!S.busy) paint();
+				if (!S.busy && !S.leaving) paint();
 			}
 		} catch {
+			if (seq < latest) return;
 			if (!S.root) quiet((raw && isObj(raw.words) && cut(raw.words.empty, 60)) || WORDS.empty);
-			// a read that gave no text: keep what is shown, and read again ten seconds later, until a read works
 			if (typeof txt !== "string") {
 				clearTimeout(pending);
 				pending = setTimeout(load, 10000);
 			}
 			return;
 		}
-		// open questions come and go by themselves: read them again with every load
 		await ask();
 	}
 	function onChange() {
@@ -651,6 +634,7 @@ span.st-dot{cursor:default}
 		const k = pile.findIndex((c) => c.id === S.at);
 		const next = pile[k + (e.key === "ArrowRight" ? 1 : -1)];
 		if (!next) return;
+		cancelLeave();
 		S.at = next.id;
 		S.entering = next.id;
 		paint();
@@ -658,12 +642,11 @@ span.st-dot{cursor:default}
 	function start() {
 		ensureStyle();
 		load();
-		// a live value that moved: read again at once
 		if (typeof KIT.onLive === "function") KIT.onLive(load);
 		try {
 			if (window.qorpera && typeof window.qorpera.onChange === "function") window.qorpera.onChange(onChange);
-		} catch {
-			/* the frame may not offer it */
+		} catch (err) {
+			if (err) console.warn(err);
 		}
 	}
 	if (D.readyState === "loading") D.addEventListener("DOMContentLoaded", start, { once: true });

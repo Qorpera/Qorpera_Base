@@ -38,6 +38,10 @@ interface Tint {
 	soft: string;
 	ink: string;
 }
+interface CachedTint extends Tint {
+	readonly ramp: readonly string[];
+}
+type Rgb = readonly [number, number, number];
 export interface WorkFrame {
 	body: BodyPose;
 	eyes: [EyePose, EyePose];
@@ -80,28 +84,61 @@ export function hash(n: number): number {
 	return x - Math.floor(x);
 }
 
-const channels = (hex: string) =>
-	/^#[\da-f]{6}$/i.test(hex) ? [1, 3, 5].map((i) => Number.parseInt(hex.slice(i, i + 2), 16)) : [136, 136, 136];
-const toHex = (values: number[]) =>
-	`#${values
-		.map((v) =>
-			Math.round(clamp(v, 0, 255))
-				.toString(16)
-				.padStart(2, "0"),
-		)
-		.join("")}`;
-export function mix(a: string, b: string, f: number): string {
-	const from = channels(a),
-		to = channels(b);
-	return toHex(from.map((v, i) => lerp(v, to[i]!, f)));
+const PATH_STEPS = 72;
+const PATH_WIDTH_K = Float32Array.from({ length: PATH_STEPS + 1 }, (_, j) => 0.12 + 0.88 * (j / PATH_STEPS) ** 0.7);
+const PATH_ALPHA_K = Float32Array.from({ length: PATH_STEPS + 1 }, (_, j) => (j / PATH_STEPS) ** 0.6);
+
+function hexByte(hex: string, offset: number): number {
+	const hi = hex.charCodeAt(offset);
+	const lo = hex.charCodeAt(offset + 1);
+	const h = hi >= 48 && hi <= 57 ? hi - 48 : hi >= 65 && hi <= 70 ? hi - 55 : hi >= 97 && hi <= 102 ? hi - 87 : -1;
+	const l = lo >= 48 && lo <= 57 ? lo - 48 : lo >= 65 && lo <= 70 ? lo - 55 : lo >= 97 && lo <= 102 ? lo - 87 : -1;
+	return h < 0 || l < 0 ? -1 : (h << 4) | l;
 }
+
+function channels(hex: string): Rgb {
+	if (hex.length === 7 && hex.charCodeAt(0) === 35) {
+		const r = hexByte(hex, 1);
+		const g = hexByte(hex, 3);
+		const b = hexByte(hex, 5);
+		if (r >= 0 && g >= 0 && b >= 0) return [r, g, b];
+	}
+	return [136, 136, 136];
+}
+
+function rgbToHex(r: number, g: number, b: number): string {
+	const c = (v: number) =>
+		Math.round(clamp(v, 0, 255))
+			.toString(16)
+			.padStart(2, "0");
+	return `#${c(r)}${c(g)}${c(b)}`;
+}
+
+function buildRamp(from: Rgb, to: Rgb): readonly string[] {
+	const out = new Array<string>(PATH_STEPS + 1);
+	for (let j = 0; j <= PATH_STEPS; j++) {
+		const f = j / PATH_STEPS;
+		out[j] = rgbToHex(lerp(from[0], to[0], f), lerp(from[1], to[1], f), lerp(from[2], to[2], f));
+	}
+	return out;
+}
+
+export function mix(a: string, b: string, f: number): string {
+	const from = channels(a);
+	const to = channels(b);
+	return rgbToHex(lerp(from[0], to[0], f), lerp(from[1], to[1], f), lerp(from[2], to[2], f));
+}
+
 function saturate(hex: string, k = 1.6, dl = -0.06): string {
-	const [r, g, b] = channels(hex).map((v) => v / 255) as [number, number, number];
-	const mx = Math.max(r, g, b),
-		mn = Math.min(r, g, b);
-	let h = 0,
-		sat = 0,
-		l = (mx + mn) / 2;
+	const rgb = channels(hex);
+	const r = rgb[0] / 255;
+	const g = rgb[1] / 255;
+	const b = rgb[2] / 255;
+	const mx = Math.max(r, g, b);
+	const mn = Math.min(r, g, b);
+	let h = 0;
+	let sat = 0;
+	let l = (mx + mn) / 2;
 	if (mx !== mn) {
 		const d = mx - mn;
 		sat = l > 0.5 ? d / (2 - mx - mn) : d / (mx + mn);
@@ -110,21 +147,49 @@ function saturate(hex: string, k = 1.6, dl = -0.06): string {
 	}
 	sat = Math.min(1, sat * k);
 	l = clamp(l + dl, 0.2, 0.8);
-	const q = l < 0.5 ? l * (1 + sat) : l + sat - l * sat,
-		p = 2 * l - q;
+	const q = l < 0.5 ? l * (1 + sat) : l + sat - l * sat;
+	const p = 2 * l - q;
 	const f = (t: number) => {
 		const x = (t + 1) % 1;
 		return x < 1 / 6 ? p + (q - p) * 6 * x : x < 0.5 ? q : x < 2 / 3 ? p + (q - p) * (2 / 3 - x) * 6 : p;
 	};
-	return toHex([f(h + 1 / 3), f(h), f(h - 1 / 3)].map((v) => v * 255));
+	return rgbToHex(f(h + 1 / 3) * 255, f(h) * 255, f(h - 1 / 3) * 255);
 }
-export function tintOf(color: string): Tint {
+
+const MAX_TINT_CACHE = 64;
+const tintCache = new Map<string, CachedTint>();
+
+function cachedTintOf(color: string): CachedTint {
+	const hit = tintCache.get(color);
+	if (hit) return hit;
 	const ink = saturate(color);
-	return { ink, soft: mix(ink, "#ffffff", 0.45) };
+	const soft = mix(ink, "#ffffff", 0.45);
+	const entry: CachedTint = { ink, soft, ramp: buildRamp(channels(soft), channels(ink)) };
+	if (tintCache.size >= MAX_TINT_CACHE) {
+		const oldest = tintCache.keys().next().value;
+		if (oldest !== undefined) tintCache.delete(oldest);
+	}
+	tintCache.set(color, entry);
+	return entry;
+}
+
+export function tintOf(color: string): Tint {
+	const { ink, soft } = cachedTintOf(color);
+	return { ink, soft };
+}
+
+const ORBIT_RAMP = buildRamp(channels("#f2a91f"), channels("#fff0a8"));
+const FLARE_WARM_FROM = channels("#fff0a0");
+const FLARE_WARM_TO = channels("#ffb020");
+const FLARE_HOT_FROM = channels("#ff9a1a");
+const FLARE_HOT_TO = channels("#d43c12");
+
+function mixRgb(from: Rgb, to: Rgb, f: number): string {
+	return rgbToHex(lerp(from[0], to[0], f), lerp(from[1], to[1], f), lerp(from[2], to[2], f));
 }
 
 let unit = 1;
-let tint: Tint = tintOf("#888888");
+let tint: CachedTint = cachedTintOf("#888888");
 const minW = (w: number) => Math.max(w, 1.1 / unit);
 function glow(c: CanvasRenderingContext2D, color: string, px: number): void {
 	if (unit < 0.75) return;
@@ -189,7 +254,7 @@ const ring =
 interface Stroke {
 	width: number;
 	alpha: number;
-	color: (f: number) => string;
+	ramp: readonly string[];
 }
 function path(
 	c: CanvasRenderingContext2D,
@@ -200,17 +265,16 @@ function path(
 	front: boolean,
 	dir = 1,
 ): void {
-	const N = 72;
 	let prev: Placed | undefined;
 	c.save();
 	c.lineCap = "round";
-	for (let j = 0; j <= N; j++) {
-		const f = j / N,
-			p = at(head - dir * len * (1 - f));
+	for (let j = 0; j <= PATH_STEPS; j++) {
+		const f = j / PATH_STEPS;
+		const p = at(head - dir * len * (1 - f));
 		if (prev && p.front === front) {
-			c.lineWidth = minW(st.width * (0.12 + 0.88 * f ** 0.7));
-			c.globalAlpha = st.alpha * f ** 0.6;
-			c.strokeStyle = st.color(f);
+			c.lineWidth = minW(st.width * PATH_WIDTH_K[j]!);
+			c.globalAlpha = st.alpha * PATH_ALPHA_K[j]!;
+			c.strokeStyle = st.ramp[j]!;
 			c.beginPath();
 			c.moveTo(prev.x, prev.y);
 			c.lineTo(p.x, p.y);
@@ -307,11 +371,18 @@ function boltLine(
 	c.stroke();
 	c.restore();
 }
-function ecg(s: number): number {
+const ECG_PERIOD = 1.05;
+const ECG_LUT_SIZE = 512;
+const ECG_LUT = Float32Array.from({ length: ECG_LUT_SIZE }, (_, i) => {
+	const s = (i / ECG_LUT_SIZE) * ECG_PERIOD;
 	const gs = (m: number, w: number, h: number) => h * Math.exp(-((s - m) * (s - m)) / (2 * w * w));
 	return (
 		gs(0.12, 0.03, 1.4) + gs(0.28, 0.008, -1.4) + gs(0.31, 0.011, 9) + gs(0.345, 0.012, -2.8) + gs(0.56, 0.05, 2.4)
 	);
+});
+function ecg(s: number): number {
+	const idx = Math.floor((s / ECG_PERIOD) * ECG_LUT_SIZE) & (ECG_LUT_SIZE - 1);
+	return ECG_LUT[idx]!;
 }
 function dot(
 	c: CanvasRenderingContext2D,
@@ -351,6 +422,7 @@ export function shapeOf(source: CanvasImageSource, eyes: readonly EyeSpot[]): Sh
 	const ctx = canvas.getContext("2d", { willReadFrequently: true })!;
 	ctx.drawImage(source, 0, 0, 100, 100);
 	const data = ctx.getImageData(0, 0, 100, 100).data;
+	canvas.width = canvas.height = 0;
 	const solid = (x: number, y: number) => (data[(y * 100 + x) * 4 + 3] ?? 0) > 160;
 	let top = 100,
 		bot = 0,
@@ -395,7 +467,7 @@ export function shapeOf(source: CanvasImageSource, eyes: readonly EyeSpot[]): Sh
 	let low: [number, number] = [box.cx, bot];
 	for (const e of edge) if (e[1] > low[1] - 0.01 && (e[1] > low[1] || e[0] < low[0])) low = e;
 	const [left, right] = eyes;
-	return {
+	const shape: Shape = {
 		box,
 		prof,
 		lprof,
@@ -406,20 +478,51 @@ export function shapeOf(source: CanvasImageSource, eyes: readonly EyeSpot[]): Sh
 		top: { x: (peak.x + end) / 2, y: peak.y },
 		low: { x: low[0], y: low[1] },
 	};
+	edgeBucketsOf(shape);
+	return shape;
 }
-function edgeAt(shape: Shape, a: number): Point {
-	const { box } = shape;
-	let best = shape.edge[0]!,
-		bd = 9;
-	for (const e of shape.edge) {
-		const d = Math.abs(((Math.atan2(e[1] - box.cy, e[0] - box.cx) - a + 3 * Math.PI) % TAU) - Math.PI);
-		const farther = Math.hypot(e[0] - box.cx, e[1] - box.cy) > Math.hypot(best[0] - box.cx, best[1] - box.cy);
-		if (d < bd - 0.02 || (Math.abs(d - bd) <= 0.02 && farther)) {
-			bd = d;
-			best = e;
-		}
+
+const EDGE_BUCKETS = 360;
+const edgeBucketsCache = new WeakMap<Shape, readonly Point[]>();
+
+function edgeBucketsOf(shape: Shape): readonly Point[] {
+	const cached = edgeBucketsCache.get(shape);
+	if (cached) return cached;
+	const { box, edge } = shape;
+	const angles = new Float32Array(edge.length);
+	const radiiSq = new Float32Array(edge.length);
+	for (let i = 0; i < edge.length; i++) {
+		const dx = edge[i]![0] - box.cx;
+		const dy = edge[i]![1] - box.cy;
+		angles[i] = Math.atan2(dy, dx);
+		radiiSq[i] = dx * dx + dy * dy;
 	}
-	return { x: best[0], y: best[1] };
+	const buckets = new Array<Point>(EDGE_BUCKETS);
+	for (let b = 0; b < EDGE_BUCKETS; b++) {
+		const target = (b / EDGE_BUCKETS) * TAU;
+		let bestIdx = 0;
+		let bestDiff = 9;
+		let bestRadius = -1;
+		for (let i = 0; i < edge.length; i++) {
+			const diff = Math.abs(((angles[i]! - target + 3 * Math.PI) % TAU) - Math.PI);
+			const radius = radiiSq[i]!;
+			if (diff < bestDiff - 0.02 || (Math.abs(diff - bestDiff) <= 0.02 && radius > bestRadius)) {
+				bestDiff = diff;
+				bestIdx = i;
+				bestRadius = radius;
+			}
+		}
+		const picked = edge[bestIdx]!;
+		buckets[b] = { x: picked[0], y: picked[1] };
+	}
+	edgeBucketsCache.set(shape, buckets);
+	return buckets;
+}
+
+function edgeAt(shape: Shape, a: number): Point {
+	const buckets = edgeBucketsOf(shape);
+	const normalized = ((a % TAU) + TAU) % TAU;
+	return buckets[Math.round((normalized / TAU) * EDGE_BUCKETS) % EDGE_BUCKETS]!;
 }
 
 function slowBlink(u: number, t: number, close: number, hold: number, open: number): number {
@@ -459,14 +562,23 @@ export function threadPath(shape: Shape, k: number): ThreadPath {
 	const { box } = shape;
 	const dir = r(4) > 0.5 ? 1 : -1,
 		start = dir > 0 ? -1.4 : Math.PI + 1.4;
-	if (k % 3 === 2)
+	if (k % 3 === 2) {
+		const span = TAU * 1.15;
 		return {
 			dur: 2.6,
 			turns: 1.15,
 			dir,
 			start,
-			at: (a) => ring(box.cx, box.cy, 54, 13, lerp(-0.25, 1.35, ease(clamp((dir * (a - start)) / (TAU * 1.15)))))(a),
+			at: (a) => {
+				const tilt = lerp(-0.25, 1.35, ease(clamp((dir * (a - start)) / span)));
+				const ct = Math.cos(tilt);
+				const st = Math.sin(tilt);
+				const x0 = Math.cos(a) * 54;
+				const y0 = Math.sin(a) * 13;
+				return { x: box.cx + x0 * ct - y0 * st, y: box.cy + x0 * st + y0 * ct, front: Math.sin(a) > 0 };
+			},
 		};
+	}
 	return {
 		dur: lerp(2.0, 2.6, r(5)),
 		turns: lerp(1.0, 1.25, r(6)),
@@ -475,7 +587,7 @@ export function threadPath(shape: Shape, k: number): ThreadPath {
 		at: ring(box.cx, box.cy + lerp(-10, 6, r(2)), 55, lerp(10, 16, r(3)), lerp(-0.45, 0.4, r(1))),
 	};
 }
-function threadPass(s: number, shape: Shape, k: number): { look: Point; w: number; behind: Paint; front: Paint } {
+function threadPass(s: number, shape: Shape, k: number): { look: Point; w: number; behind?: Paint; front?: Paint } {
 	const o = threadPath(shape, k),
 		t0 = 0.2,
 		p = seg(s, t0, t0 + o.dur);
@@ -483,13 +595,14 @@ function threadPass(s: number, shape: Shape, k: number): { look: Point; w: numbe
 		len = 2.4 * Math.sin(Math.PI * p),
 		tip = o.at(head),
 		w = bump(s, t0 - 0.2, t0 + o.dur + 0.4);
-	const on = p > 0 && p < 1;
-	const { soft, ink } = tint;
-	const style: Stroke = { width: 2.2, alpha: 0.95, color: (f) => mix(soft, ink, f) };
-	const draw = (front: boolean) => (c: CanvasRenderingContext2D) => {
-		if (on) path(c, o.at, head, len, style, front, o.dir);
+	if (p <= 0 || p >= 1) return { look: lookToward(shape, tip, w), w };
+	const style: Stroke = { width: 2.2, alpha: 0.95, ramp: tint.ramp };
+	return {
+		look: lookToward(shape, tip, w),
+		w,
+		behind: (c) => path(c, o.at, head, len, style, false, o.dir),
+		front: (c) => path(c, o.at, head, len, style, true, o.dir),
 	};
-	return { look: lookToward(shape, tip, w), w, behind: draw(false), front: draw(true) };
 }
 
 const sprout: Fx = {
@@ -598,7 +711,10 @@ const flare: Fx = {
 							x = tip.x + side * (2 + 20 * hash(n * 9 + i) * easeOut(p)) + 4 * Math.sin(p * 5 + i * 1.7) * p,
 							y = tip.y + 2 - 23 * easeOut(p) * (0.7 + 0.4 * hash(i * 3 + n)),
 							r = (1.9 + 1.4 * hash(i + n * 5)) * (1 - 0.55 * p);
-						const col = p < 0.3 ? mix("#fff0a0", "#ffb020", p / 0.3) : mix("#ff9a1a", "#d43c12", (p - 0.3) / 0.7);
+						const col =
+							p < 0.3
+								? mixRgb(FLARE_WARM_FROM, FLARE_WARM_TO, p / 0.3)
+								: mixRgb(FLARE_HOT_FROM, FLARE_HOT_TO, (p - 0.3) / 0.7);
 						const flicker = 0.8 + 0.2 * Math.sin(t * 25 + i * 4);
 						c.save();
 						c.globalAlpha = Math.min(1, p * 8) * (1 - p) ** 0.8 * flicker;
@@ -802,22 +918,37 @@ const heartbeat: Fx = {
 					c.lineCap = "round";
 					c.lineJoin = "round";
 					c.strokeStyle = "#0f9f78";
-					let prev: Point | undefined;
-					for (let i = 0; i <= 140; i++) {
-						const x = x0 + (i / 140) * W,
-							behind = (head - x + W) % W,
-							y = y0 - ecg(phase(s - behind / v)) * 2.6,
-							shows = behind < drawn && behind > 0.5;
-						if (prev && shows) {
-							c.globalAlpha = (1 - behind / W) ** 1.4 * fade;
-							c.lineWidth = minW(1.9);
-							c.beginPath();
-							c.moveTo(prev.x, prev.y);
+					c.lineWidth = minW(1.9);
+					const BANDS = 20;
+					const STEP = 7;
+					let prevX = 0;
+					let prevY = 0;
+					let hasPrev = false;
+					let openBand = -1;
+					for (let i = 0; i <= BANDS * STEP; i++) {
+						const x = x0 + (i / (BANDS * STEP)) * W;
+						const behind = (head - x + W) % W;
+						const y = y0 - ecg(phase(s - behind / v)) * 2.6;
+						const shows = behind < drawn && behind > 0.5;
+						if (hasPrev && shows) {
+							const band = Math.min(BANDS - 1, Math.floor((behind / W) * BANDS));
+							if (band !== openBand) {
+								if (openBand !== -1) c.stroke();
+								openBand = band;
+								c.globalAlpha = (1 - (band + 0.5) / BANDS) ** 1.4 * fade;
+								c.beginPath();
+								c.moveTo(prevX, prevY);
+							}
 							c.lineTo(x, y);
+						} else if (openBand !== -1) {
 							c.stroke();
+							openBand = -1;
 						}
-						prev = shows ? { x, y } : undefined;
+						prevX = x;
+						prevY = y;
+						hasPrev = shows;
 					}
+					if (openBand !== -1) c.stroke();
 					c.restore();
 					dot(c, head, y0 - ecg(phase(s)) * 2.6, 1.6, "#c9ffe9", "#2ee6b0", fade);
 				},
@@ -855,7 +986,8 @@ const orbit: Fx = {
 				k,
 			});
 		}
-		const style: Stroke = { width: 2.8, alpha: 1, color: (f) => mix("#f2a91f", "#fff0a8", f) };
+		const style: Stroke = { width: 2.8, alpha: 1, ramp: ORBIT_RAMP };
+		if (!on && glitter.length === 0) return { look: tip, lw: bump(s, 0, 3.0) };
 		const draw = (front: boolean) => (c: CanvasRenderingContext2D) => {
 			for (const g of glitter) if (g.front === front) sparkle(c, g.x, g.y, g.r, g.k, "#f2b63a", g.a);
 			if (!on) return;
@@ -1072,20 +1204,34 @@ const THREAD_ONLY_GAP = 5.6;
 const TURN_GAP = 2;
 
 interface Slot {
-	length: number;
-	gap: number;
-	fx?: Fx;
+	readonly length: number;
+	readonly gap: number;
+	readonly fx?: Fx;
 }
-function slotsOf(figure: string): Slot[] {
-	const effects = FIGURE_EFFECTS[figure] ?? [];
-	if (!effects.length) return [{ length: THREAD_SLOT, gap: THREAD_ONLY_GAP }];
-	return effects.flatMap((fx) => [
-		{ length: THREAD_SLOT, gap: TURN_GAP },
-		{ length: fx.dur, gap: TURN_GAP, fx },
-	]);
+interface FigurePlan {
+	readonly slots: readonly Slot[];
+	readonly length: number;
+}
+const THREAD_ONLY_PLAN: FigurePlan = {
+	slots: [{ length: THREAD_SLOT, gap: THREAD_ONLY_GAP }],
+	length: THREAD_SLOT + THREAD_ONLY_GAP,
+};
+const figurePlans = new Map<string, FigurePlan>();
+for (const [figure, effects] of Object.entries(FIGURE_EFFECTS)) {
+	const slots: Slot[] = [];
+	let length = 0;
+	for (const fx of effects) {
+		slots.push({ length: THREAD_SLOT, gap: TURN_GAP });
+		slots.push({ length: fx.dur, gap: TURN_GAP, fx });
+		length += THREAD_SLOT + TURN_GAP + fx.dur + TURN_GAP;
+	}
+	figurePlans.set(figure, { slots, length });
+}
+function planOf(figure: string): FigurePlan {
+	return figurePlans.get(figure) ?? THREAD_ONLY_PLAN;
 }
 export function loopLength(figure: string): number {
-	return slotsOf(figure).reduce((sum, slot) => sum + slot.length + slot.gap, 0);
+	return planOf(figure).length;
 }
 export interface Beat {
 	kind: "thread" | "effect";
@@ -1093,18 +1239,20 @@ export interface Beat {
 	at: number;
 	round: number;
 }
-export function beatAt(figure: string, t: number): Beat {
-	const slots = slotsOf(figure),
-		L = loopLength(figure),
-		{ u, n } = cycle(t, L);
-	let start = 0,
-		i = 0;
+function beatForPlan(plan: FigurePlan, t: number): Beat {
+	const { slots, length } = plan;
+	const { u, n } = cycle(t, length);
+	let start = 0;
+	let i = 0;
 	for (; i < slots.length - 1; i++) {
 		const span = slots[i]!.length + slots[i]!.gap;
 		if (u < start + span) break;
 		start += span;
 	}
 	return { kind: slots[i]!.fx ? "effect" : "thread", index: i, at: u - start, round: n * slots.length + i };
+}
+export function beatAt(figure: string, t: number): Beat {
+	return beatForPlan(planOf(figure), t);
 }
 
 export function workFrame(
@@ -1115,40 +1263,43 @@ export function workFrame(
 	seed = 0,
 	aligned = false,
 ): WorkFrame {
-	tint = tintOf(color);
-	const slots = slotsOf(figure),
-		L = loopLength(figure),
-		shifted = aligned ? t : t + hash(seed % 9973) * L,
-		beat = beatAt(figure, shifted),
-		round = Math.floor(shifted / L) + (seed % 89);
+	tint = cachedTintOf(color);
+	const plan = planOf(figure);
+	const { slots, length: L } = plan;
+	const shifted = aligned ? t : t + hash(seed % 9973) * L;
+	const beat = beatForPlan(plan, shifted);
+	const round = Math.floor(shifted / L) + (seed % 89);
 	const glance = glances(shifted + (seed % 31));
-	let look: Point = { x: 0, y: 0 },
-		w = 0,
-		body: BodyPose = STILL;
-	const behind: Paint[] = [],
-		front: Paint[] = [],
-		over: Paint[] = [];
-	const fx = slots[beat.index]!.fx;
+	let look: Point = { x: 0, y: 0 };
+	let w = 0;
+	let body: BodyPose = STILL;
+	const behind: Paint[] = [];
+	const front: Paint[] = [];
+	const over: Paint[] = [];
+	const slot = slots[beat.index]!;
+	const fx = slot.fx;
 	if (!fx) {
-		const pass = threadPass(beat.at, shape, beat.round + (seed % 89) * slots.length);
-		behind.push(pass.behind);
-		front.push(pass.front);
-		look = pass.look;
-		w = pass.w;
-	} else {
+		if (beat.at < slot.length + 0.4) {
+			const pass = threadPass(beat.at, shape, beat.round + (seed % 89) * slots.length);
+			if (pass.behind) behind.push(pass.behind);
+			if (pass.front) front.push(pass.front);
+			look = pass.look;
+			w = pass.w;
+		}
+	} else if (beat.at < fx.dur) {
 		const r = fx.run(beat.at, shifted, shape, round);
-		behind.push(...(r.behind ?? []));
-		front.push(...(r.front ?? []));
-		over.push(...(r.over ?? []));
+		if (r.behind) behind.push(...r.behind);
+		if (r.front) front.push(...r.front);
+		if (r.over) over.push(...r.over);
 		if (r.body) body = r.body;
 		if (r.look) {
 			w = r.lw ?? 0;
 			look = lookToward(shape, r.look, w);
 		}
 	}
-	const x = glance.x * (1 - w) + look.x,
-		y = glance.y * (1 - w) + look.y,
-		height = lerp(glance.open, 1, clamp(w * 1.5));
+	const x = glance.x * (1 - w) + look.x;
+	const y = glance.y * (1 - w) + look.y;
+	const height = lerp(glance.open, 1, clamp(w * 1.5));
 	const eye: EyePose = {
 		x: x / shape.spacing,
 		y: y / shape.eyeHeight,

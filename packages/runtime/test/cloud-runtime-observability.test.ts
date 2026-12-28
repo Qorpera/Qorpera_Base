@@ -751,6 +751,7 @@ describe("tool operation names", () => {
 			expect(cloudRuntimeToolOperation(syntheticTool(name, "runtime"))).toBe(name);
 		expect(cloudRuntimeToolOperation(syntheticTool("gmail_send", "connector"))).toBe("connector");
 		expect(cloudRuntimeToolOperation(syntheticTool("manage_routine", "connector"))).toBe("connector");
+		expect(cloudRuntimeToolOperation(syntheticTool("more_tools", "runtime"))).toBe("more_tools");
 		expect(cloudRuntimeToolOperation(syntheticTool("company_context", "runtime"))).toBe("unknown_tool");
 		expect(cloudRuntimeToolOperation(syntheticTool("report_work", "worker"))).toBe("report_work");
 		expect(cloudRuntimeToolOperation(syntheticTool("worker_start", "worker"))).toBe("unknown_tool");

@@ -7,6 +7,14 @@ const MAX_RECORD_BYTES = 1024 * 1024;
 const MAX_RECORDS = 50_000;
 const MAX_TEMP_FILES = 256;
 const MAX_AUDIT_BYTES = 128 * 1024 * 1024;
+const MAX_AUDIT_ROTATIONS = 3;
+
+export type JournalMutationListener = (key: string, value: unknown) => void;
+
+export interface ObjectGatewayJournalOptions {
+	readonly maxAuditBytes?: number;
+	readonly auditRotatedSegments?: number;
+}
 
 interface DirectoryTracker {
 	known: Set<string>;
@@ -15,15 +23,17 @@ interface DirectoryTracker {
 	orphanedHidden: number;
 }
 
-/** Private, single-service-writer cloud state. Never put this on a worker disk or in Company File. */
 export class ObjectGatewayJournal {
 	readonly #root: string;
 	readonly #maxRecords: number;
+	readonly #maxAuditBytes: number;
+	readonly #auditRotatedSegments: number;
 	readonly #locks = new Map<string, Promise<unknown>>();
 	readonly #tracked = new Map<string, DirectoryTracker>();
 	readonly #creating = new Map<string, Promise<void>>();
+	readonly #listeners = new Set<JournalMutationListener>();
 
-	constructor(root: string, maxRecords = MAX_RECORDS) {
+	constructor(root: string, maxRecords = MAX_RECORDS, options?: ObjectGatewayJournalOptions) {
 		if (!isAbsolute(root) || /[\0\r\n]/.test(root) || resolve(root) === "/") {
 			throw new Error("Gateway journal root must be a private absolute directory");
 		}
@@ -31,10 +41,25 @@ export class ObjectGatewayJournal {
 		if (!Number.isSafeInteger(maxRecords) || maxRecords < 1 || maxRecords > MAX_RECORDS)
 			throw new Error("Gateway journal capacity is invalid");
 		this.#maxRecords = maxRecords;
+		const maxAuditBytes = options?.maxAuditBytes ?? MAX_AUDIT_BYTES;
+		const rotatedSegments = options?.auditRotatedSegments ?? MAX_AUDIT_ROTATIONS;
+		if (!Number.isSafeInteger(maxAuditBytes) || maxAuditBytes < 16 * 1024 || maxAuditBytes > MAX_AUDIT_BYTES)
+			throw new Error("Gateway audit capacity is invalid");
+		if (!Number.isSafeInteger(rotatedSegments) || rotatedSegments < 0 || rotatedSegments > 16)
+			throw new Error("Gateway audit segment count is invalid");
+		this.#maxAuditBytes = maxAuditBytes;
+		this.#auditRotatedSegments = rotatedSegments;
 	}
 
 	get maxRecords(): number {
 		return this.#maxRecords;
+	}
+
+	onMutation(listener: JournalMutationListener): () => void {
+		this.#listeners.add(listener);
+		return () => {
+			this.#listeners.delete(listener);
+		};
 	}
 
 	async exclusive<T>(key: string, operation: (contended: boolean) => Promise<T>): Promise<T> {
@@ -77,7 +102,6 @@ export class ObjectGatewayJournal {
 			throw new Error("Gateway journal record exceeds its limit");
 		const parent = dirname(path);
 		const name = basename(path);
-		// Updates remain possible at capacity so reconciliation can drain work.
 		// WHY: serialize capacity admission under capacity:<parent> while distinct keys fsync concurrently.
 		await this.exclusive(`file:${path}`, async () => {
 			await this.#directory(parent);
@@ -123,6 +147,7 @@ export class ObjectGatewayJournal {
 						if (state.renamed) tracker.known.add(name);
 					});
 				}
+				if (state.renamed) this.#notify(key, value);
 			}
 		});
 	}
@@ -172,6 +197,7 @@ export class ObjectGatewayJournal {
 					await this.exclusive(`capacity:${parent}`, async () => {
 						this.#tracked.get(parent)?.known.delete(name);
 					});
+					this.#notify(key, undefined);
 				}
 			}
 		});
@@ -193,31 +219,114 @@ export class ObjectGatewayJournal {
 			.sort();
 	}
 
-	/** Appends the events with one sync, however many. */
 	async audit(...events: Record<string, unknown>[]): Promise<void> {
+		if (events.length === 0) return;
 		await this.exclusive("audit", async () => {
 			await this.#directory(this.#root);
 			const lines = events.map((event) => `${JSON.stringify(event)}\n`);
-			if (lines.some((line) => Buffer.byteLength(line) > 16 * 1024))
-				throw new Error("Gateway audit event is too large");
-			const encoded = lines.join("");
-			const handle = await open(
-				join(this.#root, "audit.jsonl"),
-				constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW,
-				0o600,
-			);
-			try {
-				const metadata = await handle.stat();
-				this.#private(metadata.mode, metadata.uid);
-				if (!metadata.isFile() || metadata.size + Buffer.byteLength(encoded) > MAX_AUDIT_BYTES)
-					throw new Error("Gateway audit capacity requires operator attention");
-				await handle.writeFile(encoded);
-				await handle.sync();
-			} finally {
-				await handle.close();
+			const lineSizes = lines.map((line) => Buffer.byteLength(line));
+			if (lineSizes.some((size) => size > 16 * 1024)) throw new Error("Gateway audit event is too large");
+			let offset = 0;
+			while (offset < lines.length) {
+				let chunkBytes = 0;
+				let end = offset;
+				while (end < lines.length && (end === offset || chunkBytes + lineSizes[end]! <= this.#maxAuditBytes)) {
+					chunkBytes += lineSizes[end]!;
+					end++;
+				}
+				const encoded = lines.slice(offset, end).join("");
+				const outcome = await this.#writeAuditBytes(encoded, true);
+				if (outcome === "rotate") {
+					await this.#rotateAudit();
+					await this.#writeAuditBytes(encoded, false);
+					await this.#sync(this.#root);
+				} else if (outcome === "created") {
+					await this.#sync(this.#root);
+				}
+				offset = end;
 			}
-			await this.#sync(this.#root);
 		});
+	}
+
+	#notify(key: string, value: unknown): void {
+		for (const listener of this.#listeners) listener(key, value);
+	}
+
+	async #writeAuditBytes(encoded: string, allowRotate: boolean): Promise<"appended" | "created" | "rotate"> {
+		const handle = await open(
+			join(this.#root, "audit.jsonl"),
+			constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW,
+			0o600,
+		);
+		try {
+			const metadata = await handle.stat();
+			this.#private(metadata.mode, metadata.uid);
+			if (!metadata.isFile()) throw new Error("Gateway audit capacity requires operator attention");
+			const encodedBytes = Buffer.byteLength(encoded);
+			if (metadata.size > 0 && metadata.size + encodedBytes > this.#maxAuditBytes) {
+				if (allowRotate) return "rotate";
+				throw new Error("Gateway audit capacity requires operator attention");
+			}
+			if (encodedBytes > this.#maxAuditBytes) throw new Error("Gateway audit event batch is too large");
+			await handle.writeFile(encoded);
+			await handle.sync();
+			return metadata.size === 0 ? "created" : "appended";
+		} finally {
+			await handle.close();
+		}
+	}
+
+	async #rotateAudit(): Promise<void> {
+		const retainedRotations = this.#auditRotatedSegments;
+		if (retainedRotations === 0) {
+			let droppedOldest = false;
+			const activePath = join(this.#root, "audit.jsonl");
+			try {
+				await lstat(activePath);
+				droppedOldest = true;
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+			}
+			await rm(activePath, { force: true });
+			await this.#sync(this.#root);
+			console.warn(
+				JSON.stringify({
+					event: "object_gateway_audit_rotated",
+					retainedRotations,
+					droppedOldest,
+				}),
+			);
+			return;
+		}
+		const oldestPath = join(this.#root, `audit.${retainedRotations}.jsonl`);
+		let droppedOldest = false;
+		try {
+			await lstat(oldestPath);
+			droppedOldest = true;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+		}
+		await rm(oldestPath, { force: true });
+		for (let slot = retainedRotations - 1; slot >= 1; slot--) {
+			try {
+				await rename(join(this.#root, `audit.${slot}.jsonl`), join(this.#root, `audit.${slot + 1}.jsonl`));
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+			}
+		}
+		try {
+			await rename(join(this.#root, "audit.jsonl"), join(this.#root, "audit.1.jsonl"));
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+		}
+		await this.#sync(this.#root);
+		console.warn(
+			JSON.stringify({
+				event: "object_gateway_audit_rotated",
+				retainedRotations,
+				droppedOldest,
+			}),
+		);
 	}
 
 	#path(key: string): string {
@@ -280,8 +389,7 @@ export class ObjectGatewayJournal {
 	async #createDirectory(path: string): Promise<void> {
 		const created = await mkdir(path, { recursive: true, mode: 0o700 });
 		if (!created) return;
-		// Fsyncing a new record's directory alone does not persist that
-		// directory's name in its parent after a power loss.
+		// WHY: Fsyncing a new record's directory alone does not persist new parent directories across power loss.
 		for (let directory = path; ; directory = dirname(directory)) {
 			await this.#sync(directory);
 			if (directory === dirname(created)) break;

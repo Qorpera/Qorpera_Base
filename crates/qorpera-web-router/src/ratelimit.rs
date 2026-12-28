@@ -1,4 +1,6 @@
+use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, VecDeque};
+use std::hash::BuildHasher;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -39,44 +41,9 @@ pub struct RateLimiter {
     burst: f64,
     per_shard_cap: usize,
     stale_cutoff: Duration,
+    hasher_a: RandomState,
+    hasher_b: RandomState,
     shards: Vec<Mutex<Shard>>,
-}
-
-#[inline]
-fn hash_pair_128(a: &str, b: &str) -> Key128 {
-    let mut h1: u64 = 0xcbf29ce484222325;
-    let mut h2: u64 = 0x84222325cbf29ce4;
-    for byte in a.as_bytes() {
-        let v = *byte as u64;
-        h1 = (h1 ^ v).wrapping_mul(0x100000001b3);
-        h2 = h2.wrapping_mul(0x9e3779b97f4a7c15).wrapping_add(v ^ 0x55);
-    }
-    h1 = (h1 ^ (b'|' as u64)).wrapping_mul(0x100000001b3);
-    h2 = h2.wrapping_mul(0x9e3779b97f4a7c15).wrapping_add(0xff);
-    for byte in b.as_bytes() {
-        let v = *byte as u64;
-        h1 = (h1 ^ v).wrapping_mul(0x100000001b3);
-        h2 = h2.wrapping_mul(0x9e3779b97f4a7c15).wrapping_add(v ^ 0xaa);
-    }
-    h2 ^= h2 >> 33;
-    h2 = h2.wrapping_mul(0xff51afd7ed558ccd);
-    h2 ^= h2 >> 33;
-    Key128(h1, h2)
-}
-
-#[inline]
-fn hash_str_128(s: &str) -> Key128 {
-    let mut h1: u64 = 0xcbf29ce484222325;
-    let mut h2: u64 = 0x84222325cbf29ce4;
-    for byte in s.as_bytes() {
-        let v = *byte as u64;
-        h1 = (h1 ^ v).wrapping_mul(0x100000001b3);
-        h2 = h2.wrapping_mul(0x9e3779b97f4a7c15).wrapping_add(v ^ 0x55);
-    }
-    h2 ^= h2 >> 33;
-    h2 = h2.wrapping_mul(0xff51afd7ed558ccd);
-    h2 ^= h2 >> 33;
-    Key128(h1, h2)
 }
 
 impl RateLimiter {
@@ -95,24 +62,39 @@ impl RateLimiter {
             burst: b,
             per_shard_cap: per_shard_cap.max(1),
             stale_cutoff,
+            hasher_a: RandomState::new(),
+            hasher_b: RandomState::new(),
             shards,
         }
     }
 
+    #[inline]
+    fn hash_str_128(&self, s: &str) -> Key128 {
+        Key128(self.hasher_a.hash_one(s), self.hasher_b.hash_one(s))
+    }
+
+    #[inline]
+    fn hash_pair_128(&self, a: &str, b: &str) -> Key128 {
+        Key128(
+            self.hasher_a.hash_one((a, b)),
+            self.hasher_b.hash_one((a, b)),
+        )
+    }
+
     pub fn check(&self, key: &str) -> RateDecision {
-        let k = hash_str_128(key);
+        let k = self.hash_str_128(key);
         let shard_idx = (k.0 as usize) & (SHARD_COUNT - 1);
         self.check_in_shard(shard_idx, k, Instant::now())
     }
 
     pub fn check_pair(&self, host: &str, client_ip: &str) -> RateDecision {
-        let k = hash_pair_128(host, client_ip);
+        let k = self.hash_pair_128(host, client_ip);
         let shard_idx = (k.0 as usize) & (SHARD_COUNT - 1);
         self.check_in_shard(shard_idx, k, Instant::now())
     }
 
     pub fn check_at(&self, key: &str, now: Instant) -> RateDecision {
-        let k = hash_str_128(key);
+        let k = self.hash_str_128(key);
         let shard_idx = (k.0 as usize) & (SHARD_COUNT - 1);
         self.check_in_shard(shard_idx, k, now)
     }
@@ -215,5 +197,20 @@ mod tests {
             limiter.check_at(&format!("198.51.100.{i}"), t0);
         }
         assert!(limiter.total_entries() <= 128);
+    }
+
+    #[test]
+    fn randomizes_shard_keys_per_instance_and_separates_pairs() {
+        let a = RateLimiter::new(1.0, 1.0, 128);
+        let b = RateLimiter::new(1.0, 1.0, 128);
+        let keys_differ = (0..16).any(|i| {
+            let s = format!("198.51.100.{i}");
+            a.hash_str_128(&s) != b.hash_str_128(&s)
+        });
+        assert!(keys_differ);
+
+        assert!(a.check_pair("a", "bc").allowed);
+        assert!(a.check_pair("ab", "c").allowed);
+        assert!(!a.check_pair("a", "bc").allowed);
     }
 }

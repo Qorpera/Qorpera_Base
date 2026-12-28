@@ -4,6 +4,8 @@ import {
 	describeSurfaceBlocks,
 	type JsonValue,
 	type StudioPatchOp,
+	SURFACE_ASK_FORMAT,
+	SURFACE_COLORS_FORMAT,
 	SURFACE_REPORT_FORMAT,
 	starterSurfaceLayout,
 } from "@qorpera/contracts";
@@ -15,15 +17,18 @@ import {
 	cloudStudioFileReader,
 	openSurfaceLayoutOps,
 	runSurfaceSessionTurn,
+	STUDIO_NUMBERS_TAB_RULE,
 	type SurfaceSessionRunnerPorts,
 	type SurfaceSessionTurnInput,
 	surfaceStudioPageView,
 } from "../src/cloud-surface-session-runner.ts";
 import {
+	checkStagedSurfaceDeliverables,
 	checkStagedSurfaceLayout,
 	createStageSurfacePatchTool,
 	LAYOUT_UNCHECKED_NOTE,
 } from "../src/cloud-surface-tools.ts";
+import { buildSurfaceTurnBrief } from "../src/cloud-surface-turn-context.ts";
 
 function toolContext(): CloudToolContext {
 	return {
@@ -63,6 +68,24 @@ const IDENTITY: Interface = {
 	surfaceIsGlobal: true,
 	surfaceArchetype: "studio",
 	folderRoot: "identity",
+};
+const STRATEGY: Interface = {
+	surfaceSlug: "strategy",
+	surfaceTitle: "Strategy",
+	surfaceKind: "strategy",
+	surfaceIcon: "figure:lighthouse",
+	surfaceIsGlobal: false,
+	surfaceArchetype: "studio",
+	folderRoot: "surfaces/strategy",
+};
+const ANALYTICS: Interface = {
+	surfaceSlug: "numbers",
+	surfaceTitle: "Numbers",
+	surfaceKind: "dashboard",
+	surfaceIcon: "chart",
+	surfaceIsGlobal: false,
+	surfaceArchetype: "studio",
+	folderRoot: "surfaces/numbers",
 };
 const CUSTOM: Interface = {
 	surfaceSlug: "field-notes",
@@ -142,6 +165,7 @@ describe("the page contract a Studio session is told", () => {
 		const cases = [
 			[PRODUCT, "product"],
 			[IDENTITY, "identity"],
+			[ANALYTICS, "analytics"],
 			[CUSTOM, "custom"],
 		] as const;
 		for (const [surface, starter] of cases) {
@@ -154,11 +178,17 @@ describe("the page contract a Studio session is told", () => {
 			expect(text).toContain("Figures filled from an object show only values of at most 18 characters.");
 			expect(text).toContain("A company file is bound with a leading slash (/identity/tokens.json).");
 			expect(text).toContain(SURFACE_REPORT_FORMAT);
+			expect(text).toContain(SURFACE_ASK_FORMAT);
+			expect(text).toContain(SURFACE_COLORS_FORMAT);
+			expect(text).toContain(STUDIO_NUMBERS_TAB_RULE);
 			for (const word of OLD_SCHEMA_WORDS) expect(text).not.toContain(word);
 		}
 		expect(await instructionsFor(PRODUCT)).toContain('A stage_3d model file (default object.json) is {"model"');
 		expect(await instructionsFor(IDENTITY)).toContain("The company look is /identity/tokens.json");
 		expect(await instructionsFor(CUSTOM)).not.toContain("A stage_3d model file");
+		const analytics = await instructionsFor(ANALYTICS);
+		expect(analytics).toContain(SURFACE_ASK_FORMAT);
+		expect(analytics).toContain(SURFACE_COLORS_FORMAT);
 	});
 
 	it("shows an interface its own layout.json, and says when that file does not read", async () => {
@@ -239,6 +269,9 @@ describe("the skill a Studio session works by", () => {
 		const cases = [
 			[PRODUCT, "product-studio"],
 			[IDENTITY, "identity-studio"],
+			[STRATEGY, "strategy-studio"],
+			[ANALYTICS, "analytics-studio"],
+			[{ ...CUSTOM, surfaceSlug: "analytics" }, "analytics-studio"],
 			[CUSTOM, "custom-surface"],
 		] as const;
 		for (const [surface, name] of cases) {
@@ -261,7 +294,7 @@ describe("the skill a Studio session works by", () => {
 			surfaceKind: "product",
 		});
 		expect(unknown).toContain(
-			"## Skill\nWhich kind of page this is, is not known for this turn. Once you know, read its skill with read_skill before you shape or fill the page: product-studio for a product, identity-studio for the company's Identity, custom-surface for any other page.",
+			"## Skill\nWhich kind of page this is, is not known for this turn. Once you know, read its skill with read_skill before you shape or fill the page: product-studio for a product, identity-studio for the company's Identity, strategy-studio for Strategy, analytics-studio for Analytics, custom-surface for any other page.",
 		);
 		expect(unknown).not.toContain("## Skill: ");
 	});
@@ -603,5 +636,282 @@ describe("stage_surface_patch and the layout", () => {
 			expect(answer).toMatchObject({ staged: true, note: LAYOUT_UNCHECKED_NOTE });
 			expect(stageSurfacePatch).toHaveBeenCalledTimes(1);
 		}
+	});
+
+	it("validates staged *.report.json payloads and refuses bundling multiple reports or standalone HTML files", async () => {
+		const validReport = JSON.stringify({
+			category: "Analysis",
+			headline: "Q3 Retention Breakdown",
+			subtitle: "Cohort trends across Europe.",
+			sections: [
+				{
+					id: "cohorts",
+					heading: "Cohort retention",
+					paragraphs: ["Month-3 retention rose 6 points after onboarding changes."],
+					blocks: [
+						{
+							kind: "bar_chart",
+							heading: "Retention by cohort",
+							items: [
+								{ label: "Q2", value: 41 },
+								{ label: "Q3", value: 47 },
+							],
+						},
+					],
+				},
+			],
+		});
+		const validSecondReport = JSON.stringify({
+			headline: "Launch Post",
+			sections: [{ id: "intro", heading: "Why we built it", paragraphs: ["Built for quiet nights."] }],
+		});
+
+		expect(() =>
+			checkStagedSurfaceDeliverables([
+				{ op: "write_text", path: "reports/q3.report.json", content: validReport },
+				{ op: "write_text", path: "layout.json", content: valid },
+			]),
+		).not.toThrow();
+
+		expect(() =>
+			checkStagedSurfaceDeliverables([
+				{ op: "write_text", path: "reports/q3.report.json", content: validReport },
+				{ op: "write_text", path: "reports/launch.report.json", content: validSecondReport },
+			]),
+		).toThrow(
+			"Stage each report (*.report.json) or standalone HTML document in its own stage_surface_patch call so members can open each one on its own and a follow-up can revise it alone",
+		);
+
+		expect(() =>
+			checkStagedSurfaceDeliverables([
+				{ op: "write_text", path: "post-1.html", content: "<html><title>One</title></html>" },
+				{ op: "write_text", path: "post-2.html", content: "<html><title>Two</title></html>" },
+			]),
+		).toThrow(
+			"Stage each report (*.report.json) or standalone HTML document in its own stage_surface_patch call so members can open each one on its own and a follow-up can revise it alone",
+		);
+
+		expect(() =>
+			checkStagedSurfaceDeliverables([
+				{ op: "write_text", path: "modules/calc/index.html", content: "<html></html>" },
+				{ op: "write_text", path: "modules/calc/frame.html", content: "<html></html>" },
+			]),
+		).not.toThrow();
+
+		expect(() =>
+			checkStagedSurfaceDeliverables([
+				{ op: "delete", path: "reports/old-1.report.json" },
+				{ op: "delete", path: "reports/old-2.report.json" },
+			]),
+		).not.toThrow();
+
+		expect(() =>
+			checkStagedSurfaceDeliverables([{ op: "write_text", path: "bad.report.json", content: "{ not json" }]),
+		).toThrow("bad.report.json would not render as a report: content is not valid JSON.");
+
+		expect(() =>
+			checkStagedSurfaceDeliverables([
+				{ op: "write_text", path: "bad.report.json", content: JSON.stringify({ headline: "Empty", sections: [] }) },
+			]),
+		).toThrow("bad.report.json would not render as a report: sections must be a non-empty array.");
+
+		expect(() =>
+			checkStagedSurfaceDeliverables([
+				{
+					op: "write_text",
+					path: "bad.report.json",
+					content: JSON.stringify({
+						headline: "Bad block",
+						sections: [{ id: "s1", heading: "One", blocks: [{ kind: "unknown_chart" }] }],
+					}),
+				},
+			]),
+		).toThrow("sections[0].blocks[0].kind must be one of quote, bar_chart, line_chart, table, callout, figure");
+
+		expect(() =>
+			checkStagedSurfaceDeliverables([
+				{
+					op: "write_text",
+					path: "q3\u2013retention.report.json",
+					content: "{ not json",
+				},
+			]),
+		).toThrow("q3?retention.report.json would not render as a report: content is not valid JSON.");
+
+		const stageSurfacePatch = vi.fn().mockResolvedValue({ changeId: randomUUID(), seq: 1, openChangeCount: 1 });
+		const deferredTool = createStageSurfacePatchTool(randomUUID(), { stageSurfacePatch }, undefined, {
+			deferSessionCompletion: true,
+		});
+		const props = (deferredTool.inputSchema as { properties: Record<string, unknown> }).properties;
+		expect(props).not.toHaveProperty("finishSession");
+		const parsedBad = deferredTool.parseArguments({
+			title: "Three posts",
+			summary: "Bundled.",
+			ops: [
+				{ op: "write_text", path: "a.report.json", content: validReport },
+				{ op: "write_text", path: "b.report.json", content: validSecondReport },
+			],
+		});
+		await expect(deferredTool.prepare!(parsedBad, toolContext())).rejects.toBeInstanceOf(CloudToolRefusal);
+		expect(stageSurfacePatch).not.toHaveBeenCalled();
+
+		const parsedDeferred = deferredTool.parseArguments({
+			title: "Q3 retention",
+			summary: "Single report.",
+			ops: [{ op: "write_text", path: "q3.report.json", content: validReport }],
+			finishSession: true,
+		});
+		const preparedDeferred = await deferredTool.prepare!(parsedDeferred, toolContext());
+		const deferredResult = await deferredTool.execute(preparedDeferred, toolContext());
+		expect(stageSurfacePatch).toHaveBeenCalledWith(
+			expect.any(String),
+			expect.objectContaining({ finishSession: false }),
+			expect.anything(),
+		);
+		expect(JSON.parse(deferredResult.value as string)).not.toHaveProperty("finishSession");
+
+		const multiDeliverableOps = [
+			{ op: "write_text" as const, path: "reports/q3.report.json", content: validReport },
+			{ op: "write_text" as const, path: "reports/launch.report.json", content: validSecondReport },
+		];
+		expect(() =>
+			checkStagedSurfaceDeliverables(multiDeliverableOps, { allowMultipleDeliverables: true }),
+		).not.toThrow();
+		expect(() =>
+			checkStagedSurfaceDeliverables(
+				[
+					{ op: "write_text", path: "post-1.html", content: "<html><title>One</title></html>" },
+					{ op: "write_text", path: "post-2.html", content: "<html><title>Two</title></html>" },
+				],
+				{ allowMultipleDeliverables: true },
+			),
+		).not.toThrow();
+		expect(() =>
+			checkStagedSurfaceDeliverables(
+				[
+					{ op: "write_text", path: "reports/q3.report.json", content: validReport },
+					{ op: "write_text", path: "reports/bad.report.json", content: "{ not json" },
+				],
+				{ allowMultipleDeliverables: true },
+			),
+		).toThrow("reports/bad.report.json would not render as a report: content is not valid JSON.");
+
+		const folderBrief = buildSurfaceTurnBrief({
+			sessionId: randomUUID(),
+			surfaceSlug: "editorial",
+			surfaceTitle: "Editorial",
+			briefMarkdown: null,
+			folderRoot: "surfaces/editorial",
+			repositoryKey: null,
+		});
+		expect(folderBrief).toContain("stage one `stage_surface_patch` call per independent deliverable");
+		expect(folderBrief).not.toContain(".qorpera/checks.json");
+		expect(folderBrief).not.toContain("coding_finish");
+
+		const reconcileBrief = buildSurfaceTurnBrief({
+			sessionId: randomUUID(),
+			surfaceSlug: "editorial",
+			surfaceTitle: "Editorial",
+			briefMarkdown: null,
+			folderRoot: "surfaces/editorial",
+			repositoryKey: null,
+			isInternalReconciliation: true,
+		});
+		expect(reconcileBrief).not.toContain("stage one `stage_surface_patch` call per independent deliverable");
+		expect(reconcileBrief).toContain(
+			"submit one `stage_surface_patch` call covering every overlapping file listed below",
+		);
+	});
+
+	it("stages a research post only when a second reader has checked every source, and a post from before as it did", () => {
+		const day = new Date().toISOString().slice(0, 10);
+		const source = (n: number, checked: string | undefined) => ({
+			n,
+			title: "White label",
+			publisher: "Northband",
+			url: `https://northband.example/white-label/${n}`,
+			opened: day,
+			backs: "Built under another brand from 50 units. Price on request.",
+			kind: "Maker's own page",
+			...(checked ? { checked } : {}),
+		});
+		const research = (sources: readonly object[]) =>
+			JSON.stringify({
+				headline: "Nothing on sale does what our band must",
+				question: "Can we buy the electronics for the band today instead of building them?",
+				theme: "Hardware",
+				cover: { src: "research/covers/sensor-places.svg", alt: "A head from above with four sensor places" },
+				shortAnswer: ["One maker offers to build under our name, from 50 units. [1]"],
+				changes: [{ page: "Money", line: "Electronics for one band", now: "Not quoted yet. [2]" }],
+				sources,
+				method: ["One research run. Every price was read on the page named in the sources."],
+				notFound: [{ what: "What the maker charges for 50 units", note: "A written quote closes it." }],
+				related: ["research/our-name-makes-us-the-maker.report.json"],
+				sections: [
+					{ id: "close", heading: "One that comes close", paragraphs: ["Its offer starts at 50 units. [1]"] },
+				],
+			});
+		const stage = (content: string) => () =>
+			checkStagedSurfaceDeliverables([{ op: "write_text", path: "research/nothing-on-sale.report.json", content }]);
+		const before = JSON.stringify({
+			headline: "Where 299 kr goes",
+			keyMetrics: [{ label: "Left after costs", value: "74 kr" }],
+			sections: [{ id: "costs", heading: "What one candle costs", paragraphs: ["Wax and wick come to 41 kr [1]."] }],
+		});
+
+		expect(stage(research([source(1, day), source(2, day)]))).not.toThrow();
+		expect(stage(before)).not.toThrow();
+		expect(stage(research([source(1, day), source(2, undefined)]))).toThrow(
+			'research/nothing-on-sale.report.json would not render as a report: sources[1] has no "checked" day: a second reader opens every source again before a post is staged, and only their result sets it (read_skill research-check). Fix it',
+		);
+		expect(stage(research([source(1, day)]))).toThrow(
+			"changes[0].now marks source [2], which is not in sources. Fix it to match the *.report.json format and stage again; nothing was staged.",
+		);
+		expect(stage(JSON.stringify({ ...JSON.parse(before), question: "Where does 299 kr go?" }))).toThrow(
+			'theme is missing: a post that names its "question" is a research post and needs it',
+		);
+
+		const merge = (patch: Record<string, unknown>) => () =>
+			checkStagedSurfaceDeliverables([{ op: "merge_json", path: "research/nothing-on-sale.report.json", patch }]);
+		expect(merge({ sources: [source(1, day)], method: null })).toThrow(
+			"sources, method cannot be merged: a research post's question, short answer, sources, method and not-found list are written whole, with write_text",
+		);
+		expect(merge({ theme: "Money", cover: null, related: ["research/sleeve-prices.report.json"] })).not.toThrow();
+		expect(merge({ related: ["research/nothing-on-sale.report.json"] })).toThrow("related[0] is this post itself");
+		expect(merge({ headline: "A plainer headline" })).not.toThrow();
+		expect(merge({ theme: null })).toThrow(
+			"theme cannot be removed by a merge: a research post needs it; write the post whole, with write_text",
+		);
+		const marked = [{ id: "a", heading: "A", paragraphs: ["A unit costs 3,062 kr. [7]"] }];
+		expect(merge({ sections: marked })).toThrow(
+			"sections carries a source mark in a merge: a mark is read against the post's sources, so a post with marks is written whole, with write_text",
+		);
+		expect(merge({ changes: [{ page: "Money", line: "Electronics", now: "Quoted. [9]" }] })).toThrow(
+			"changes carries a source mark in a merge",
+		);
+		expect(merge({ keyMetrics: [{ label: "One unit", value: "3,062 kr [2]" }] })).toThrow(
+			"keyMetrics carries a source mark in a merge",
+		);
+		expect(merge({ sections: [{ id: "a", heading: "A", paragraphs: ["In [2024] it rose."] }] })).not.toThrow();
+		const path = "research/nothing-on-sale.report.json";
+		const followUp = (patch: Record<string, unknown>) => () =>
+			checkStagedSurfaceDeliverables([
+				{ op: "write_text", path, content: research([source(1, day), source(2, day)]) },
+				{ op: "merge_json", path, patch },
+			]);
+		expect(followUp({ subtitle: "Three come close." })).not.toThrow();
+		expect(followUp({ sections: marked })).toThrow("sections carries a source mark in a merge");
+		expect(followUp({ theme: null })).toThrow("theme cannot be removed by a merge");
+	});
+
+	it("tells every folder interface session where the vision is and that evidence means a research post", async () => {
+		for (const surface of [STRATEGY, PRODUCT, CUSTOM]) {
+			const text = await instructionsFor(surface);
+			expect(text).toContain(
+				"The company's vision, the text its founders approved, is QorperaOS/vision/vision.md: read it whole with company_read",
+			);
+			expect(text).toContain("read_skill research-posts (scope platform) before you research");
+		}
+		expect(await instructionsFor(STRATEGY)).toContain("## Start from the vision");
 	});
 });

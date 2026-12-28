@@ -4,7 +4,9 @@ import { createServer as createHttpsServer, type Server as HttpsServer } from "n
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { SupabaseMemberCompanyAuthority } from "../src/member-company-authority.ts";
 import { SupabaseObjectAuthority } from "../src/supabase-authority.ts";
+import { createHttpsCaFetch } from "../src/supabase-transport.ts";
 
 const profileId = "9ec79fc8-a1a7-4eb6-a764-4bc704d4103f";
 const environmentId = "5c1d0b8e-6d4f-4a43-9e8b-2f7a1c3d9e10";
@@ -185,12 +187,18 @@ describe("Supabase object authority", () => {
 			const cert = await readFile(join(directory, "primary.pem"), "utf8");
 			const key = await readFile(join(directory, "primary-key.pem"), "utf8");
 			const otherCa = await readFile(join(directory, "other.pem"), "utf8");
-			let mode: "ok" | "redirect" = "ok";
+			let mode: "ok" | "redirect" | "no-content" = "ok";
 			server = createHttpsServer({ cert, key }, (req, res) => {
 				req.resume();
 				if (mode === "redirect") {
 					res.writeHead(302, { location: "https://127.0.0.1/elsewhere" });
 					res.end();
+					return;
+				}
+				if (mode === "no-content") {
+					res.writeHead(204);
+					res.flushHeaders();
+					setTimeout(() => res.end(), 25);
 					return;
 				}
 				if (req.url?.includes("/storage/v1/object/")) {
@@ -206,7 +214,20 @@ describe("Supabase object authority", () => {
 			if (!address || typeof address === "string") throw new Error("No server address");
 			const projectUrl = `https://127.0.0.1:${address.port}`;
 
+			const sharedTransport = createHttpsCaFetch(cert);
 			const trusted = new SupabaseObjectAuthority({
+				projectUrl,
+				publishableKey: "sb_publishable_public",
+				secretKey: "sb_secret_private",
+				fetch: sharedTransport.fetch,
+			});
+			const trustedMember = new SupabaseMemberCompanyAuthority({
+				projectUrl,
+				publishableKey: "sb_publishable_public",
+				secretKey: "sb_secret_private",
+				fetch: sharedTransport.fetch,
+			});
+			const directCaMember = new SupabaseMemberCompanyAuthority({
 				projectUrl,
 				publishableKey: "sb_publishable_public",
 				secretKey: "sb_secret_private",
@@ -218,15 +239,46 @@ describe("Supabase object authority", () => {
 				secretKey: "sb_secret_private",
 				ca: otherCa,
 			});
+			const wrongMember = new SupabaseMemberCompanyAuthority({
+				projectUrl,
+				publishableKey: "sb_publishable_public",
+				secretKey: "sb_secret_private",
+				ca: otherCa,
+			});
 			try {
 				await expect(trusted.confirmUpload(profileId, sha256, 4)).resolves.toBeUndefined();
+				await expect(
+					trustedMember.publisher("qorpera_folder_commit", {}, new AbortController().signal),
+				).resolves.toBe(true);
+				await expect(
+					directCaMember.publisher("qorpera_folder_commit", {}, new AbortController().signal),
+				).resolves.toBe(true);
 				expect(await trusted.writeReplica(profileId, sha256, Buffer.from("data"))).toBe("created");
 				await expect(wrong.confirmUpload(profileId, sha256, 4)).rejects.toMatchObject({ status: 503 });
+				await expect(
+					wrongMember.publisher("qorpera_folder_commit", {}, new AbortController().signal),
+				).rejects.toMatchObject({ status: 503 });
+				mode = "no-content";
+				const abort204 = new AbortController();
+				const res204 = await sharedTransport.fetch(
+					`${projectUrl}/rest/v1/rpc/qorpera_confirm_profile_object_upload`,
+					{
+						method: "POST",
+						signal: abort204.signal,
+					},
+				);
+				expect(res204.status).toBe(204);
+				abort204.abort(new Error("abort after 204 headers"));
+				await new Promise((resolve) => setTimeout(resolve, 40));
 				mode = "redirect";
 				await expect(trusted.confirmUpload(profileId, sha256, 4)).rejects.toMatchObject({ status: 503 });
 			} finally {
 				trusted.close();
+				trustedMember.close();
+				directCaMember.close();
 				wrong.close();
+				wrongMember.close();
+				sharedTransport.close();
 			}
 		} finally {
 			if (server) {

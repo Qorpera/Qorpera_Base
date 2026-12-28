@@ -170,7 +170,12 @@ own repository's machine. Jonas's "one machine per member" (24 September 2026) s
 member who uses one coding agent on one repository has one machine. The machine's row keeps today's shape
 (`qorpera_coding_machines`, kind `member`); 5a adds `staff_agent_id`, `repository` (the code area's `<owner>/<name>`),
 `setup_digest` and `number` to it and widens the unique index `qorpera_coding_machines_current` from `(profile_id,
-environment_id, member_user_id)` to those seven columns (still where `kind = 'member' and removed_at is null`). `number`
+environment_id, member_user_id)` to those seven columns (still where `kind = 'member' and removed_at is null`).
+Non-git Studio (`surface_folder`) and Ops (`surface_ops`) surface coding sessions (migration `20260930910000`) store
+`repository = null` on `qorpera_coding_sessions` and map to the reserved machine repository key
+`qorpera/surface-workspace` (refused for real git repositories by `qorpera_coding_repository_valid`, so no git
+repository can share that machine), attaching at `/company` with direct `/company` commits and company-data passes
+refused so changes flow through surface staging. `number`
 is the machine's place when one is full (5k). The LXD name stays `qorpera-coding-machine-<machine_id hex>`
 (`lxdCodingMachineName`, `coding-machine.ts:78`).
 
@@ -355,8 +360,9 @@ The core enforces the rules (5b, §7 item 9 as amended here):
 - leases on the shared files in `repo.git` (`refs/`, `packed-refs`, `shallow`), with the version check at the rename
   as the correctness rule: `X` and its reflog `logs/X` land together or not at all. A lease lives as long as its view.
   Objects take no lease: a session writes them freely and never removes them;
-- the per-worker rule: only a worker's session and the platform write under `worktrees/<workerId>/` and
-  `repo.git/worktrees/<workerId>/`, and no session takes a lease on another worker's branch
+- the per-worker rule: only a worker's session view and the platform write under `repo.git/worktrees/<workerId>/`, and
+  only that worker's session view, its live coding turn run (for workspace assets such as `make_picture`), and the
+  platform write under `worktrees/<workerId>/`; no session takes a lease on another worker's branch
   `refs/heads/qorpera/coding/<other>`;
 - `refs/stash` refused (it is shared between all worktrees);
 - no session deletes a published path under `repo.git/objects` (EPERM), and `objects/pack/*.keep` is never published;
@@ -522,6 +528,19 @@ coding view on the turn's machine holds a path outside the every-agent part (`qo
 A boundary on a coding machine covers the whole machine: the service flushes the machine's folder programs, releases
 every recorded read of the machine, then publishes every view of the machine with pending changes. The executor asks
 for it over a host-local Unix control socket of the folder service (5c), not through the guest.
+
+The answer leaves within 15 s of the ask (2 December 2026), inside the 20 s the executor's control client waits. Each
+view of the machine publishes on its own: a view whose save is still running by then is named with the error `SAVING`
+("The view is still saving; ask again") in place of its report, the other views' reports are in the answer, and the
+machine's reads are released before it as always. The slow view's save goes on in the service; a boundary asked
+meanwhile with nothing new pending in that view joins it and does not start another (one asked after a new change, or
+after a cancelled change set was settled, takes its turn behind it). A view's `BUSY` keeps its meaning (a save the
+feed has not brought back yet) and is not waited on. A session's hand-in (`publish`) judges only its own view's save,
+asks again every second while that view is `SAVING` or has a check running, for 2 minutes at most
+(`CODING_FOLDER_SAVE_SLOW` after that), and still needs the whole machine's reads released. Another session's view on
+the same machine, unsaved, refused or still saving, no longer holds it: the export reads the folder, where another
+view's unsaved changes are not. Before this, one view's commit that never got through made every hand-in from the
+member's machine fail after 20 s (`CODING_FOLDER_CONTROL_TIMEOUT`). A test machine's boundary is as before.
 
 | When | What happens |
 | --- | --- |

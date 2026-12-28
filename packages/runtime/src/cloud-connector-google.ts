@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 import type { JsonValue } from "@qorpera/contracts";
 import { type ConnectorOperationContext, defineConnectorAdapters } from "./cloud-connector-adapter.ts";
 import { cloudConnector } from "./cloud-connector-catalog.ts";
@@ -21,12 +21,7 @@ import {
 	providerRefusal,
 } from "./cloud-connector-http.ts";
 import type { CloudSecretConnectorAdapter } from "./cloud-secret-broker.ts";
-
-/**
- * Compiled Google adapters for Gmail and Google Drive. The sealed credential is
- * an OAuth refresh token; every operation exchanges it for a short-lived access
- * token at Google's token endpoint and never keeps either beyond the call.
- */
+import { normalizeBlockedSender, parseListUnsubscribeHeaders } from "./mail-unsubscribe.ts";
 
 export const GOOGLE_TOKEN_ORIGIN = "https://oauth2.googleapis.com";
 export const GOOGLE_TOKEN_PATH = "/token";
@@ -39,9 +34,6 @@ export interface GoogleOAuthClient {
 const BODY_CHARS = 4000;
 const THREAD_MESSAGE_CHARS = 1200;
 const THREAD_BUDGET_CHARS = 5000;
-// Byte budgets keep every result under the broker's 32 KiB limit whatever the
-// text is made of (multi-byte characters, JSON escapes); see
-// CONNECTOR_RESULT_MAX_BYTES.
 const BODY_BYTES = 16 * 1024;
 const THREAD_MESSAGE_BYTES = 5 * 1024;
 const THREAD_BUDGET_BYTES = 18 * 1024;
@@ -52,40 +44,151 @@ const GMAIL_METADATA_CONCURRENCY = 5;
 const EMAIL = /^[^\s@<>"]+@[^\s@<>"]+\.[^\s@<>"]+$/;
 const GOOGLE_ID = /^[A-Za-z0-9_-]{1,128}$/;
 
-export function createGoogleAccessTokenExchange(client: GoogleOAuthClient) {
+export type GoogleAccessTokenExchange = ((
+	refreshToken: string,
+	fetchImplementation: typeof fetch,
+	signal: AbortSignal,
+) => Promise<string>) & {
+	evict: (refreshToken: string, fetchImplementation: typeof fetch) => void;
+};
+
+const MAX_GOOGLE_TOKEN_CACHE_ENTRIES = 1024;
+
+export function createGoogleAccessTokenExchange(client: GoogleOAuthClient): GoogleAccessTokenExchange {
 	if (!client.clientId || !client.clientSecret || /[\s\0]/.test(client.clientId + client.clientSecret))
 		throw new Error("Google OAuth client is invalid");
-	return async (refreshToken: string, fetchImplementation: typeof fetch, signal: AbortSignal): Promise<string> => {
+	const cacheSecret = randomBytes(32);
+	const cacheKeyFor = (refreshToken: string): string =>
+		createHmac("sha256", cacheSecret).update(refreshToken).digest("base64url");
+	const cachedByFetch = new WeakMap<
+		typeof fetch,
+		Map<string, { readonly token: string; readonly expiresAt: number }>
+	>();
+	interface InflightExchange {
+		readonly promise: Promise<string>;
+		readonly controller: AbortController;
+		waiters: number;
+	}
+	const inflightByFetch = new WeakMap<typeof fetch, Map<string, InflightExchange>>();
+	const exchange = async (
+		refreshToken: string,
+		fetchImplementation: typeof fetch,
+		signal: AbortSignal,
+	): Promise<string> => {
 		if (!/^[A-Za-z0-9_./-]{20,512}$/.test(refreshToken)) throw new Error("Google credential shape is invalid");
-		const body = new URLSearchParams({
-			client_id: client.clientId,
-			client_secret: client.clientSecret,
-			refresh_token: refreshToken,
-			grant_type: "refresh_token",
-		}).toString();
-		const response = await connectorRequest({
-			fetch: fetchImplementation,
-			origin: GOOGLE_TOKEN_ORIGIN,
-			path: GOOGLE_TOKEN_PATH,
-			method: "POST",
-			headers: { "content-type": "application/x-www-form-urlencoded" },
-			body,
-			signal,
-			maximumBytes: 64 * 1024,
-		});
-		if (response.status !== 200) {
-			const refusal = providerRefusal(response, "Google sign-in");
-			throw new ConnectorRequestError(
-				response.status === 400 || response.status === 401 ? "authorization_required" : refusal.reason,
-				response.status === 400 || response.status === 401
-					? "Google no longer accepts this connection. Ask the member to connect the account again."
-					: refusal.message,
-			);
+		if (signal.aborted) {
+			throw signal.reason instanceof Error ? signal.reason : new Error(String(signal.reason ?? "Aborted"));
 		}
-		const token = jsonString(jsonRecord(parseJsonResponse(response)).access_token, 4096);
-		if (!token || !/^[A-Za-z0-9_./-]{20,4096}$/.test(token)) throw new Error("Google access token is invalid");
-		return token;
+		const cacheKey = cacheKeyFor(refreshToken);
+		let cache = cachedByFetch.get(fetchImplementation);
+		if (!cache) {
+			cache = new Map();
+			cachedByFetch.set(fetchImplementation, cache);
+		}
+		const now = Date.now();
+		const cached = cache.get(cacheKey);
+		if (cached) {
+			if (cached.expiresAt > now) return cached.token;
+			cache.delete(cacheKey);
+		}
+		let inflight = inflightByFetch.get(fetchImplementation);
+		if (!inflight) {
+			inflight = new Map();
+			inflightByFetch.set(fetchImplementation, inflight);
+		}
+		let entry = inflight.get(cacheKey);
+		if (!entry) {
+			const controller = new AbortController();
+			const promise = (async (): Promise<string> => {
+				const body = new URLSearchParams({
+					client_id: client.clientId,
+					client_secret: client.clientSecret,
+					refresh_token: refreshToken,
+					grant_type: "refresh_token",
+				}).toString();
+				const response = await connectorRequest({
+					fetch: fetchImplementation,
+					origin: GOOGLE_TOKEN_ORIGIN,
+					path: GOOGLE_TOKEN_PATH,
+					method: "POST",
+					headers: { "content-type": "application/x-www-form-urlencoded" },
+					body,
+					signal: controller.signal,
+					maximumBytes: 64 * 1024,
+				});
+				if (response.status !== 200) {
+					const refusal = providerRefusal(response, "Google sign-in");
+					throw new ConnectorRequestError(
+						response.status === 400 || response.status === 401 ? "authorization_required" : refusal.reason,
+						response.status === 400 || response.status === 401
+							? "Google no longer accepts this connection. Ask the member to connect the account again."
+							: refusal.message,
+					);
+				}
+				const parsed = jsonRecord(parseJsonResponse(response));
+				const token = jsonString(parsed.access_token, 4096);
+				if (!token || !/^[A-Za-z0-9_./-]{20,4096}$/.test(token)) throw new Error("Google access token is invalid");
+				const expiresSec =
+					typeof parsed.expires_in === "number" && Number.isFinite(parsed.expires_in) ? parsed.expires_in : 300;
+				const ttlMs = Math.max(1_000, Math.min(3_000_000, (expiresSec - 60) * 1000));
+				const storeNow = Date.now();
+				if (cache.size >= MAX_GOOGLE_TOKEN_CACHE_ENTRIES && !cache.has(cacheKey)) {
+					for (const [k, v] of cache) {
+						if (v.expiresAt <= storeNow) cache.delete(k);
+					}
+					while (cache.size >= MAX_GOOGLE_TOKEN_CACHE_ENTRIES) {
+						const oldest = cache.keys().next().value;
+						if (oldest === undefined) break;
+						cache.delete(oldest);
+					}
+				}
+				cache.set(cacheKey, { token, expiresAt: storeNow + ttlMs });
+				return token;
+			})();
+			entry = { promise, controller, waiters: 0 };
+			inflight.set(cacheKey, entry);
+			promise
+				.finally(() => {
+					if (inflight?.get(cacheKey) === entry) inflight.delete(cacheKey);
+				})
+				.catch(() => {});
+		}
+		entry.waiters += 1;
+		let active = true;
+		return await new Promise<string>((resolve, reject) => {
+			const onAbort = () => {
+				if (!active) return;
+				active = false;
+				entry.waiters = Math.max(0, entry.waiters - 1);
+				if (entry.waiters === 0) {
+					if (inflight?.get(cacheKey) === entry) inflight.delete(cacheKey);
+					entry.controller.abort(signal.reason);
+				}
+				reject(signal.reason instanceof Error ? signal.reason : new Error(String(signal.reason ?? "Aborted")));
+			};
+			signal.addEventListener("abort", onAbort, { once: true });
+			entry.promise.then(
+				(token) => {
+					if (!active) return;
+					active = false;
+					entry.waiters = Math.max(0, entry.waiters - 1);
+					signal.removeEventListener("abort", onAbort);
+					resolve(token);
+				},
+				(err) => {
+					if (!active) return;
+					active = false;
+					entry.waiters = Math.max(0, entry.waiters - 1);
+					signal.removeEventListener("abort", onAbort);
+					reject(err);
+				},
+			);
+		});
 	};
+	exchange.evict = (refreshToken: string, fetchImplementation: typeof fetch): void => {
+		cachedByFetch.get(fetchImplementation)?.delete(cacheKeyFor(refreshToken));
+	};
+	return exchange;
 }
 
 async function google(
@@ -124,7 +227,7 @@ async function google(
 			if (missingScope)
 				throw new ConnectorRequestError(
 					"authorization_required",
-					"Reconnect this Google account to grant the permissions needed for this operation, including Gmail draft access.",
+					"Reconnect this Google account to grant the permissions needed for this operation, including Gmail manage, filter, and draft access.",
 				);
 		}
 		throw providerRefusal(response, "Google");
@@ -157,8 +260,6 @@ interface MailBody {
 	attachments: { filename: string | null; mime_type: string | null; size: number | null }[];
 }
 
-/** Walks a MIME tree preferring text/plain, reducing HTML when it is the only
- * text, and listing attachments without downloading them. */
 function mailBody(payload: Record<string, unknown>): MailBody {
 	const plain: string[] = [];
 	const html: string[] = [];
@@ -189,6 +290,14 @@ function mailBody(payload: Record<string, unknown>): MailBody {
 
 function messageSummary(message: Record<string, unknown>): Record<string, JsonValue> {
 	const payload = jsonRecord(message.payload);
+	const labels = jsonArray(message.labelIds)
+		.map((label) => jsonString(label, 64))
+		.filter((label): label is string => label !== null)
+		.slice(0, 20);
+	const unsubscribe = parseListUnsubscribeHeaders(
+		header(payload, "List-Unsubscribe"),
+		header(payload, "List-Unsubscribe-Post"),
+	);
 	return {
 		message_id: jsonString(message.id, 64),
 		thread_id: jsonString(message.threadId, 64),
@@ -197,12 +306,114 @@ function messageSummary(message: Record<string, unknown>): Record<string, JsonVa
 		cc: header(payload, "Cc"),
 		subject: header(payload, "Subject"),
 		date: header(payload, "Date"),
-		labels: jsonArray(message.labelIds)
-			.map((label) => jsonString(label, 64))
-			.filter((label): label is string => label !== null)
-			.slice(0, 20),
+		labels,
+		is_starred: labels.includes("STARRED"),
 		snippet: jsonString(message.snippet, 300),
+		...(unsubscribe
+			? {
+					unsubscribe: {
+						...(unsubscribe.oneClickUrl ? { one_click_url: unsubscribe.oneClickUrl } : {}),
+						...(unsubscribe.mailto
+							? {
+									mailto: {
+										to: unsubscribe.mailto.to,
+										...(unsubscribe.mailto.subject ? { subject: unsubscribe.mailto.subject } : {}),
+										...(unsubscribe.mailto.body ? { body: unsubscribe.mailto.body } : {}),
+									},
+								}
+							: {}),
+						...(unsubscribe.webUrls ? { web_urls: [...unsubscribe.webUrls] } : {}),
+					},
+				}
+			: {}),
 	};
+}
+
+const GMAIL_SUMMARY_HEADERS = [
+	"From",
+	"To",
+	"Cc",
+	"Subject",
+	"Date",
+	"List-Unsubscribe",
+	"List-Unsubscribe-Post",
+] as const;
+
+async function runBoundedGmailCalls<T>(
+	items: readonly string[],
+	context: ConnectorOperationContext,
+	work: (item: string, scopedContext: ConnectorOperationContext) => Promise<T>,
+): Promise<T[]> {
+	const results = new Array<T>(items.length);
+	if (items.length === 0) return results;
+	const itemScopes = new Map<number, AbortController>();
+	const onAbort = () => {
+		for (const itemScope of itemScopes.values()) itemScope.abort(context.signal.reason);
+	};
+	if (context.signal.aborted) context.signal.throwIfAborted();
+	context.signal.addEventListener("abort", onAbort, { once: true });
+	let nextIndex = 0;
+	let failedIndex = Number.POSITIVE_INFINITY;
+	let firstError: unknown;
+	try {
+		const workers = Math.min(GMAIL_METADATA_CONCURRENCY, items.length);
+		await Promise.all(
+			Array.from({ length: workers }, async () => {
+				while (!context.signal.aborted) {
+					const index = nextIndex;
+					nextIndex += 1;
+					if (index >= items.length || index >= failedIndex) return;
+					const itemScope = new AbortController();
+					itemScopes.set(index, itemScope);
+					const scopedContext: ConnectorOperationContext = { ...context, signal: itemScope.signal };
+					try {
+						results[index] = await work(items[index] as string, scopedContext);
+					} catch (error) {
+						if (index < failedIndex && !itemScope.signal.aborted) {
+							failedIndex = index;
+							firstError = error;
+							for (const [otherIndex, otherScope] of itemScopes) {
+								if (otherIndex > index) otherScope.abort();
+							}
+						}
+						return;
+					} finally {
+						itemScopes.delete(index);
+					}
+				}
+			}),
+		);
+	} finally {
+		context.signal.removeEventListener("abort", onAbort);
+	}
+	context.signal.throwIfAborted();
+	if (failedIndex < Number.POSITIVE_INFINITY) throw firstError;
+	return results;
+}
+
+const GMAIL_BATCH_MODIFY_ACTIONS: Readonly<
+	Record<string, { readonly addLabelIds?: readonly string[]; readonly removeLabelIds?: readonly string[] }>
+> = {
+	archive: { removeLabelIds: ["INBOX"] },
+	move_to_inbox: { addLabelIds: ["INBOX"], removeLabelIds: ["TRASH", "SPAM"] },
+	star: { addLabelIds: ["STARRED"] },
+	unstar: { removeLabelIds: ["STARRED"] },
+	mark_read: { removeLabelIds: ["UNREAD"] },
+	mark_unread: { addLabelIds: ["UNREAD"] },
+	spam: { addLabelIds: ["SPAM"], removeLabelIds: ["INBOX"] },
+};
+
+const GMAIL_LABEL_ID = /^[A-Za-z0-9_/-]{1,64}$/;
+
+function filterMatchesBlockedSender(
+	criteriaFrom: string | null,
+	normalized: { sender: string; matchKind: "address" | "domain" },
+): boolean {
+	if (!criteriaFrom) return false;
+	const value = criteriaFrom.trim().toLowerCase();
+	if (value === normalized.sender) return true;
+	if (normalized.matchKind === "domain" && value === normalized.sender.slice(1)) return true;
+	return false;
 }
 
 function addressList(value: JsonValue | undefined, label: string): string[] {
@@ -213,12 +424,10 @@ function addressList(value: JsonValue | undefined, label: string): string[] {
 	return list;
 }
 
-function headerValue(value: string): string {
+export function headerValue(value: string): string {
 	if (/[\x00-\x1f\x7f]/.test(value))
 		throw new ConnectorRequestError("invalid_request", "Header lines cannot contain control characters.");
 	if (/^[\x20-\x7e]*$/.test(value)) return value;
-	// RFC 2047 encoded words may contain at most 75 characters. Split at a
-	// Unicode code point boundary and fold with whitespace between words.
 	const words: string[] = [];
 	let chunk = "";
 	let chunkBytes = 0;
@@ -244,9 +453,15 @@ async function gmailProfile(context: ConnectorOperationContext): Promise<string>
 	return address;
 }
 
-/** Draft MIME always derives From from the authenticated mailbox. Never accept
- * model-authored From headers or raw MIME. Gmail send supports this exact same
- * replacement message in a single request, so edits cannot race a second call. */
+function foldBase64(text: string): string {
+	return (
+		Buffer.from(text, "utf8")
+			.toString("base64")
+			.match(/.{1,76}/g)
+			?.join("\r\n") ?? ""
+	);
+}
+
 async function gmailDraftMessage(
 	args: Record<string, JsonValue>,
 	context: ConnectorOperationContext,
@@ -254,7 +469,16 @@ async function gmailDraftMessage(
 	const to = addressList(args.to, "recipient");
 	const cc = args.cc === undefined ? [] : addressList(args.cc, "cc");
 	const subject = headerValue(String(args.subject));
-	const from = await gmailProfile(context);
+	const replyId =
+		typeof args.reply_to_message_id === "string" ? googleId(args.reply_to_message_id, "message id") : null;
+	const [from, originalRaw] = await Promise.all([
+		gmailProfile(context),
+		replyId
+			? google(context, `/gmail/v1/users/me/messages/${replyId}`, {
+					query: { format: "metadata", metadataHeaders: ["Message-ID", "References"] },
+				})
+			: Promise.resolve(null),
+	]);
 	const lines = [
 		`From: ${from}`,
 		`To: ${to.join(", ")}`,
@@ -265,15 +489,8 @@ async function gmailDraftMessage(
 		"Content-Transfer-Encoding: base64",
 	];
 	let threadId: string | undefined;
-	if (typeof args.reply_to_message_id === "string") {
-		const id = googleId(args.reply_to_message_id, "message id");
-		const original = jsonRecord(
-			(
-				await google(context, `/gmail/v1/users/me/messages/${id}`, {
-					query: { format: "metadata", metadataHeaders: ["Message-ID", "References"] },
-				})
-			).json,
-		);
+	if (originalRaw) {
+		const original = jsonRecord(originalRaw.json);
 		const payload = jsonRecord(original.payload);
 		const messageId = header(payload, "Message-ID");
 		threadId = jsonString(original.threadId, 64) ?? undefined;
@@ -283,11 +500,7 @@ async function gmailDraftMessage(
 			lines.push(`References: ${headerValue(references ? `${references} ${messageId}` : messageId)}`);
 		}
 	}
-	const encodedBody =
-		Buffer.from(String(args.body), "utf8")
-			.toString("base64")
-			.match(/.{1,76}/g)
-			?.join("\r\n") ?? "";
+	const encodedBody = foldBase64(String(args.body));
 	return { raw: encodeBase64Url(`${lines.join("\r\n")}\r\n\r\n${encodedBody}`), ...(threadId ? { threadId } : {}) };
 }
 
@@ -383,65 +596,24 @@ export function createGmailConnectorAdapters(options: {
 					const id = jsonString(jsonRecord(item).id, 64);
 					if (id && GOOGLE_ID.test(id)) ids.push(id);
 				}
-				const fetched = new Array<JsonValue>(ids.length);
-				if (ids.length > 0) {
-					const itemScopes = new Map<number, AbortController>();
-					const onAbort = () => {
-						for (const itemScope of itemScopes.values()) itemScope.abort(context.signal.reason);
-					};
-					if (context.signal.aborted) context.signal.throwIfAborted();
-					context.signal.addEventListener("abort", onAbort, { once: true });
-					let nextIndex = 0;
-					let failedIndex = Number.POSITIVE_INFINITY;
-					let firstError: unknown;
-					try {
-						const workers = Math.min(GMAIL_METADATA_CONCURRENCY, ids.length);
-						await Promise.all(
-							Array.from({ length: workers }, async () => {
-								while (!context.signal.aborted) {
-									const index = nextIndex;
-									nextIndex += 1;
-									if (index >= ids.length || index >= failedIndex) return;
-									const itemScope = new AbortController();
-									itemScopes.set(index, itemScope);
-									const scopedContext: ConnectorOperationContext = { ...context, signal: itemScope.signal };
-									try {
-										const message = jsonRecord(
-											(
-												await google(scopedContext, `${messages}/${ids[index]}`, {
-													query: {
-														format: "metadata",
-														metadataHeaders: ["From", "To", "Cc", "Subject", "Date"],
-													},
-												})
-											).json,
-										);
-										fetched[index] = messageSummary(message);
-									} catch (error) {
-										if (index < failedIndex && !itemScope.signal.aborted) {
-											failedIndex = index;
-											firstError = error;
-											for (const [otherIndex, otherScope] of itemScopes) {
-												if (otherIndex > index) otherScope.abort();
-											}
-										}
-										return;
-									} finally {
-										itemScopes.delete(index);
-									}
-								}
-							}),
-						);
-					} finally {
-						context.signal.removeEventListener("abort", onAbort);
-					}
-					context.signal.throwIfAborted();
-					if (failedIndex < Number.POSITIVE_INFINITY) throw firstError;
-				}
+				const fetched = await runBoundedGmailCalls(ids, context, async (id, scopedContext) => {
+					const message = jsonRecord(
+						(
+							await google(scopedContext, `${messages}/${id}`, {
+								query: {
+									format: "metadata",
+									metadataHeaders: GMAIL_SUMMARY_HEADERS,
+								},
+							})
+						).json,
+					);
+					return messageSummary(message);
+				});
 				const fitted = fitItems(fetched, LIST_BYTES);
 				const results = fitted.items;
 				return {
 					messages: results,
+					next_page_token: jsonString(listing.nextPageToken, 256),
 					estimated_total: jsonInteger(listing.resultSizeEstimate),
 					more: typeof listing.nextPageToken === "string" || fitted.omitted > 0,
 					...(fitted.omitted > 0 ? { messages_omitted: fitted.omitted } : {}),
@@ -468,8 +640,6 @@ export function createGmailConnectorAdapters(options: {
 					(await google(context, `/gmail/v1/users/me/threads/${id}`, { query: { format: "full" } })).json,
 				);
 				const all = jsonArray(thread.messages);
-				// Newest messages first within one shared text budget; older ones are
-				// counted but omitted so the result stays within the tool-result size.
 				let budget = THREAD_BUDGET_CHARS;
 				let byteBudget = THREAD_BUDGET_BYTES;
 				const included: JsonValue[] = [];
@@ -533,7 +703,7 @@ export function createGmailConnectorAdapters(options: {
 						lines.push(`References: ${headerValue(references ? `${references} ${messageId}` : messageId)}`);
 					}
 				}
-				const raw = `${lines.join("\r\n")}\r\n\r\n${Buffer.from(body, "utf8").toString("base64")}`;
+				const raw = `${lines.join("\r\n")}\r\n\r\n${foldBase64(body)}`;
 				const sent = jsonRecord(
 					(
 						await google(context, `${messages}/send`, {
@@ -548,6 +718,170 @@ export function createGmailConnectorAdapters(options: {
 					thread_id: jsonString(sent.threadId, 64),
 					recipients: to.length + cc.length,
 				};
+			},
+			async list_messages(args, context) {
+				const limit = jsonInteger(args.limit) ?? 25;
+				const labelIds = jsonArray(args.label_ids).map((item) => {
+					const value = typeof item === "string" ? item.trim() : "";
+					if (!GMAIL_LABEL_ID.test(value))
+						throw new ConnectorRequestError("invalid_request", "One of the Gmail label ids is not valid.");
+					return value;
+				});
+				const pageToken = jsonString(args.page_token, 256) ?? undefined;
+				const listing = jsonRecord(
+					(
+						await google(context, messages, {
+							query: {
+								q: jsonString(args.query, 512) ?? undefined,
+								...(labelIds.length > 0 ? { labelIds } : {}),
+								...(args.include_spam_trash === true ? { includeSpamTrash: "true" } : {}),
+								...(pageToken ? { pageToken } : {}),
+								maxResults: String(limit),
+							},
+						})
+					).json,
+				);
+				const ids: string[] = [];
+				for (const item of jsonArray(listing.messages).slice(0, limit)) {
+					const id = jsonString(jsonRecord(item).id, 64);
+					if (id && GOOGLE_ID.test(id)) ids.push(id);
+				}
+				const fetched = await runBoundedGmailCalls(ids, context, async (id, scopedContext) => {
+					const message = jsonRecord(
+						(
+							await google(scopedContext, `${messages}/${id}`, {
+								query: {
+									format: "metadata",
+									metadataHeaders: GMAIL_SUMMARY_HEADERS,
+								},
+							})
+						).json,
+					);
+					return messageSummary(message);
+				});
+				const fitted = fitItems(fetched, LIST_BYTES);
+				return {
+					messages: fitted.items,
+					next_page_token: jsonString(listing.nextPageToken, 256),
+					estimated_total: jsonInteger(listing.resultSizeEstimate),
+					more: typeof listing.nextPageToken === "string" || fitted.omitted > 0,
+					...(fitted.omitted > 0 ? { messages_omitted: fitted.omitted } : {}),
+				};
+			},
+			async update_messages(args, context) {
+				const rawIds = jsonArray(args.message_ids).map((item) => googleId(item as JsonValue, "message id"));
+				const ids = [...new Set(rawIds)];
+				if (ids.length === 0)
+					throw new ConnectorRequestError("invalid_request", "At least one Gmail message id is required.");
+				const action = String(args.action);
+				if (action === "trash" || action === "untrash") {
+					await runBoundedGmailCalls(ids, context, async (id, scopedContext) => {
+						await google(scopedContext, `${messages}/${id}/${action}`, { method: "POST" });
+					});
+				} else {
+					const labels = GMAIL_BATCH_MODIFY_ACTIONS[action];
+					if (!labels) throw new ConnectorRequestError("invalid_request", "Unsupported Gmail message action.");
+					await google(context, `${messages}/batchModify`, {
+						method: "POST",
+						contentType: "application/json",
+						body: JSON.stringify({
+							ids,
+							...(labels.addLabelIds ? { addLabelIds: labels.addLabelIds } : {}),
+							...(labels.removeLabelIds ? { removeLabelIds: labels.removeLabelIds } : {}),
+						}),
+					});
+				}
+				return {
+					action,
+					updated_count: ids.length,
+					message_ids: ids,
+				};
+			},
+			async block_sender(args, context) {
+				const normalized = normalizeBlockedSender(String(args.sender ?? ""));
+				if (!normalized) {
+					throw new ConnectorRequestError(
+						"invalid_request",
+						"The sender must be a valid email address or domain (such as news@example.com or @example.com).",
+					);
+				}
+				const filtersPath = "/gmail/v1/users/me/settings/filters";
+				const existingResponse = jsonRecord((await google(context, filtersPath)).json);
+				const existingFilters = jsonArray(existingResponse.filter).map((item) => jsonRecord(item));
+				const matchingFilters = existingFilters.filter((filter) => {
+					const criteria = jsonRecord(filter.criteria);
+					const action = jsonRecord(filter.action);
+					const addsTrash = jsonArray(action.addLabelIds).includes("TRASH");
+					return addsTrash && filterMatchesBlockedSender(jsonString(criteria.from, 320), normalized);
+				});
+				if (args.unblock === true) {
+					const removeIds = matchingFilters
+						.map((filter) => jsonString(filter.id, 128))
+						.filter((filterId): filterId is string => Boolean(filterId && GOOGLE_ID.test(filterId)));
+					await runBoundedGmailCalls(removeIds, context, async (filterId, scopedContext) => {
+						await google(scopedContext, `${filtersPath}/${filterId}`, { method: "DELETE" });
+					});
+					const removed = removeIds.length;
+					const result: Record<string, JsonValue> = {
+						sender: normalized.sender,
+						blocked: false,
+						filter_id: null,
+						filters_removed: removed,
+						trashed_count: 0,
+						more_existing: false,
+					};
+					return result;
+				}
+				let filterId: string | null = null;
+				let filterCreated = false;
+				if (matchingFilters.length > 0) {
+					filterId = jsonString(matchingFilters[0]?.id, 128);
+				} else {
+					const created = jsonRecord(
+						(
+							await google(context, filtersPath, {
+								method: "POST",
+								contentType: "application/json",
+								body: JSON.stringify({
+									criteria: { from: normalized.sender },
+									action: { addLabelIds: ["TRASH"], removeLabelIds: ["INBOX"] },
+								}),
+							})
+						).json,
+					);
+					filterId = jsonString(created.id, 128);
+					filterCreated = true;
+				}
+				let trashedCount = 0;
+				let moreExisting = false;
+				if (args.trash_existing !== false) {
+					const listing = jsonRecord(
+						(
+							await google(context, messages, {
+								query: { q: `from:${normalized.sender} -in:trash`, maxResults: "50" },
+							})
+						).json,
+					);
+					const existingIds: string[] = [];
+					for (const item of jsonArray(listing.messages).slice(0, 50)) {
+						const id = jsonString(jsonRecord(item).id, 64);
+						if (id && GOOGLE_ID.test(id)) existingIds.push(id);
+					}
+					await runBoundedGmailCalls(existingIds, context, async (id, scopedContext) => {
+						await google(scopedContext, `${messages}/${id}/trash`, { method: "POST" });
+					});
+					trashedCount = existingIds.length;
+					moreExisting = typeof listing.nextPageToken === "string";
+				}
+				const result: Record<string, JsonValue> = {
+					sender: normalized.sender,
+					blocked: true,
+					filter_id: filterId,
+					filter_created: filterCreated,
+					trashed_count: trashedCount,
+					more_existing: moreExisting,
+				};
+				return result;
 			},
 		},
 	});
@@ -567,10 +901,6 @@ const CREATE_MIME_TYPES = new Set([
 	"application/vnd.google-apps.document",
 ]);
 
-/** A multipart boundary of at most 70 characters (RFC 2046), derived from the
- * operation's idempotency key (up to 128 characters), so one operation always
- * builds the same request. If a part happens to contain it, the next derivation
- * is used; each occurrence costs a part 56 characters, so the loop ends. */
 function multipartBoundary(idempotencyKey: string, parts: readonly string[]): string {
 	for (let attempt = 0; ; attempt += 1) {
 		const digest = createHash("sha256").update(`${idempotencyKey}\n${attempt}`).digest("hex");

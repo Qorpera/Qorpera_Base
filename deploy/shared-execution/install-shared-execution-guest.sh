@@ -7,21 +7,21 @@
 # with its mount unit (F3). Nothing in the pinned image is replaced.
 set -euo pipefail
 
-EXPECTED_SERVICE_SHA256="6de30cf5bc5dfdc895acfbbb363fafc2f2dca1a25c340a68307801091acf646c"
-EXPECTED_SERVICE_UNIT_SHA256="915fef453788ce0c0c788b4139814b15ccfdb717f877e790da7b191ae99c3479"
-EXPECTED_HOST_UNIT_SHA256="41190ac8a6fe28d3525af2ef04279f4e365b2202e441b8fc7a7c820524b77183"
+EXPECTED_SERVICE_SHA256="710660411198fd5ffcc296ddfb637006bcbb73d2d25c1bd39e13d513f39da02f"
+EXPECTED_SERVICE_UNIT_SHA256="52d595b4e1c8ebe71b6ef81e6e1689532c9ac820fa3314268f221b25edf8bd8a"
+EXPECTED_HOST_UNIT_SHA256="c1f8b8e1a8ddf6a168618cf5db19e1aa33c484f135cc00ac0638ec16c5b5529c"
 EXPECTED_RUNNER_UNIT_SHA256="09070c9dd6d8f1a4c2dd5aab25f251e5e3da1735ce9dab50f6591d9b59becbfd"
-EXPECTED_ENV_EXAMPLE_SHA256="47abe9a094939f786b25cf51c24f6b857b63a1591beb85996877d99d6286b0dc"
-EXPECTED_ORCHESTRATOR_SHA256="0fae2671c5211350777d10ffee7b63032c4b6d4d0935fa738715e1b13fcd5e2f"
-EXPECTED_ORCHESTRATOR_UNIT_SHA256="12128aaf4be23d759e940407bf32c99b145aa8e927fe31f730a15ce7c447f4df"
+EXPECTED_ENV_EXAMPLE_SHA256="f6c12052b1837c9d69261f82af4b8302c0f0ef4d61972b5b386b8ae46b0e86f6"
+EXPECTED_ORCHESTRATOR_SHA256="c0f78508ed76395b0da7cf3585e399d4e8795f9ddd20157d2f207aba68e94b1d"
+EXPECTED_ORCHESTRATOR_UNIT_SHA256="b3631ba1ce3b5c480547915e74bf55b79e134c3bc714382586d3ac03e1a34de2"
 # The folder program's recorded build (deploy/folder-service/folder-program-linux-x64.json) and its mount unit.
-EXPECTED_FOLDER_PROGRAM_SHA256="4d07acb9e0a0e89ac25f13ae68c1afa0cb1dc36cd1901d93a913adda17e8db1c"
+EXPECTED_FOLDER_PROGRAM_SHA256="4da37660c3da2f3b7e6ee1c257ed01e284f673999cd0198d951d1a33f16130cf"
 EXPECTED_FOLDER_MOUNT_UNIT_SHA256="77b56d0e10600dc2e2b5a600a73261d904637128e83b9400d876a27feafec17c"
 # The folder search relay (F3): a socket per slot to the node's folder service, started by the service when it is on.
 EXPECTED_FOLDER_RELAY_SOCKET_SHA256="0ca111b290e8b6dd6783c45fe420d96bd2f84e92d1e1a5645fafd8366ace0738"
 EXPECTED_FOLDER_RELAY_UNIT_SHA256="ce97d2d0840bacc269e4c43abc63f921acadd86cb4bc049ff3b794fcbcd8c56b"
 STAGING_ROOT="/var/lib/qorpera-bootstrap/shared-execution"
-SLOT_COUNT="${QORPERA_SHARED_EXECUTION_SLOTS:-16}"
+SLOT_COUNT="${QORPERA_SHARED_EXECUTION_SLOTS:-32}"
 INSTALL_ROOT="/opt/qorpera/shared-execution"
 ORCHESTRATOR_ROOT="/opt/qorpera/runner-orchestrator"
 STATE_ROOT="/var/lib/qorpera-shared-execution"
@@ -32,8 +32,8 @@ if [[ ${EUID} -ne 0 ]]; then
 	echo "Run this script as root inside the execution host VM." >&2
 	exit 1
 fi
-if ! [[ ${SLOT_COUNT} =~ ^[1-9][0-9]?$ ]] || ((SLOT_COUNT > 64)); then
-	echo "QORPERA_SHARED_EXECUTION_SLOTS must be 1..64." >&2
+if ! [[ ${SLOT_COUNT} =~ ^[1-9][0-9]{0,2}$ ]] || ((SLOT_COUNT > 128)); then
+	echo "QORPERA_SHARED_EXECUTION_SLOTS must be 1..128." >&2
 	exit 1
 fi
 install -o root -g root -m 0644 /dev/null "${INSTALL_LOG}"
@@ -148,6 +148,9 @@ if ! getent group qorpera-claude-box >/dev/null ||
 	! grep -Fxq "qorpera-claude-box-ns (unconfined)" /sys/kernel/security/apparmor/profiles 2>/dev/null; then
 	# Runs do not need it yet (no Claude Code run is dispatched); a box will not start until the image has its parts.
 	echo "Warning: this image has no Claude Code box (its group or its namespace helper's AppArmor profile is missing)."
+fi
+if ! /usr/bin/setpriv --help | grep -q -- --seccomp-filter || ! /usr/bin/mount --help | grep -q -- --namespace; then
+	echo "Warning: this host will offer no Claude runs (setpriv lacks --seccomp-filter or mount lacks --namespace)."
 fi
 
 /usr/bin/node --check "${INSTALL_ROOT}/qorpera-shared-execution-service.mjs"

@@ -3,15 +3,13 @@ import { readdirSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { checkFiles, customSettings } from "./check-migration-custom-settings.mjs";
+import { checkFiles, customSettings, lexSql } from "./check-migration-custom-settings.mjs";
 
-/** In order of appearance would need source offsets; the check needs only the set. */
 const parameters = (sql) => customSettings(sql)
 	.map(({ statement, parameter }) => `${statement}: ${parameter}`)
 	.sort();
 
 test("finds a custom parameter stored with a function, role or database", () => {
-	// 20260928339380 as v158's production dry run refused it (42501).
 	assert.deepEqual(
 		parameters(`alter function public.qorpera_check_company_path_mutation(uuid,jsonb,jsonb)
 	set lock_timeout = '2s' set qorpera.company_fence_wait = '2s';`),
@@ -44,6 +42,13 @@ $$;
 select pg_temp.patch($old$ perform 1;$old$, E'alter function public.g()\\n set qorpera.e = 1');`),
 		["alter database: app.z", "alter function: qorpera.e", "alter function: qorpera.wait", "alter role: app.flag"],
 	);
+	assert.deepEqual(
+		parameters(String.raw`select E'cre\ate function public.h() returns void language sql set app.x = 1 as $$select 1$$';`),
+		["create function: app.x"],
+	);
+	const lexed = lexSql("select E'a''b\\nc', $tag$hello$tag$, \"col\"\"1\" -- tail\n/* nested /* c */ */;");
+	assert.deepEqual(lexed.literals, ["a'b\nc", "hello"]);
+	assert.match(lexed.code, /select E'', \$\$, "col""1" \n ;/);
 });
 
 test("leaves run-time settings, real parameters, comments and other SET clauses alone", () => {

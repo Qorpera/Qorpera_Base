@@ -34,6 +34,7 @@ export class HoverGlide {
 	#removing = 0;
 	#lit: HTMLElement | undefined;
 	#pointer: { x: number; y: number } | undefined;
+	#lastMiss: EventTarget | null = null;
 
 	constructor(list: HTMLElement, options: HoverGlideOptions) {
 		this.#list = list;
@@ -49,6 +50,7 @@ export class HoverGlide {
 				"pointerleave",
 				() => {
 					this.#pointer = undefined;
+					this.#lastMiss = null;
 					this.#hide();
 				},
 				{ signal },
@@ -62,6 +64,7 @@ export class HoverGlide {
 			this.#target = undefined;
 			this.#lit = undefined;
 			this.#to = undefined;
+			this.#lastMiss = null;
 		});
 	}
 
@@ -98,14 +101,29 @@ export class HoverGlide {
 		if (event.pointerType === "touch") return;
 		this.#pointer = { x: event.clientX, y: event.clientY };
 		if (this.#options.paused?.()) {
+			this.#lastMiss = null;
 			this.#hide(true);
 			return;
 		}
-		const item = this.#itemOf(event.target);
+		const target = event.target;
+		if (event.type === "pointermove") {
+			if (this.#target && this.attached && target instanceof Node && this.#target.contains(target)) {
+				if (this.#leaving) {
+					window.clearTimeout(this.#leaving);
+					this.#leaving = 0;
+				}
+				if (this.#target.classList.contains("active")) this.#target.classList.remove(LIT_CLASS);
+				return;
+			}
+			if (target === this.#lastMiss && !this.#target) return;
+		}
+		const item = this.#itemOf(target);
 		if (!item) {
+			this.#lastMiss = target;
 			if (this.#target && !this.#leaving) this.#leaving = window.setTimeout(() => this.#hide(), GAP_WAIT);
 			return;
 		}
+		this.#lastMiss = null;
 		window.clearTimeout(this.#leaving);
 		this.#leaving = 0;
 		if (item === this.#target && this.attached) {
@@ -116,7 +134,7 @@ export class HoverGlide {
 	}
 
 	#glideTo(item: HTMLElement): void {
-		const to = this.#boxOf(item);
+		const { box: to, tone } = this.#boxOf(item);
 		if (item === this.#target && this.attached && this.#to && sameBox(to, this.#to)) {
 			if (item.classList.contains("active")) item.classList.remove(LIT_CLASS);
 			return;
@@ -127,7 +145,6 @@ export class HoverGlide {
 		this.#to = to;
 		Object.assign(this.tint.style, { width: `${to.width}px`, height: `${to.height}px`, borderRadius: to.radius });
 		this.#show(from ?? to);
-		const tone = getComputedStyle(item).getPropertyValue("--glide-tint").trim();
 		if (tone) this.tint.style.setProperty("--glide-tint", tone);
 		else this.tint.style.removeProperty("--glide-tint");
 		if (this.tint.parentElement !== this.#list) {
@@ -207,8 +224,12 @@ export class HoverGlide {
 		else this.#lighting = window.setTimeout(() => item.classList.add(LIT_CLASS), delay);
 	}
 
-	#boxOf(item: HTMLElement): Box {
-		return boxWithin(this.#list, item.getBoundingClientRect(), getComputedStyle(item).borderRadius);
+	#boxOf(item: HTMLElement): { box: Box; tone: string } {
+		const style = getComputedStyle(item);
+		return {
+			box: boxWithin(this.#list, item.getBoundingClientRect(), style.borderRadius),
+			tone: style.getPropertyValue("--glide-tint").trim(),
+		};
 	}
 }
 
@@ -264,6 +285,7 @@ const GLIDE_ITEMS = [
 	".files-row",
 	".storage-recent-row",
 	"button.data-row",
+	".data-row.is-linked",
 	".data-database",
 	".routine-row",
 	".bank-category-row",

@@ -1,57 +1,27 @@
-// An interface app's links, run in real Chromium the way the web app runs an app: the app's own frame code
-// (packages/web/src/ui/app-frame.ts) in a page under the site's policy, the frame document
-// (packages/web/public/page-preview/index.html) under its rule from packages/web/public/_headers. Clicks are the
-// browser's own (trusted), which no unit test can make. Checks, for each kind of link a page can write: which clicks
-// reach the app as an `open` call on the port and with what address, that a click a script made reaches nothing, that
-// what is the page's own stays the page's (a jump inside the page, a click a handler of the page took, wherever and
-// whenever that handler was added), that a click a handler stops from travelling on is still heard, and sent only if
-// no handler that still runs takes it (and a passive one cannot), that clicks on anything but a link are as they
-// were, and that the frame never leaves the page it was handed, whatever was clicked
-// (deploy/first-node/RUNTIME-INTERFACE-APPS.md §4). Also that a note to the app's owner (`qorpera.tell`, §5) leaves the
-// frame as one call with its parts as plain values.
-// Usage: QORPERA_WEB_TEST_BROWSER=<Chromium> node scripts/test-web-app-frame-browser.mjs
-// APP_FRAME_DOCUMENT=<file> serves another frame document (to see a weaker one fail); ONLY=<name> runs one page.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join } from "node:path";
 import { build } from "esbuild";
 import { chromium } from "playwright-core";
-import { OBJECT_THREE_VERSION } from "./build-object-kit-three.mjs";
+import { OBJECT_THREE_TARBALL_SHA256, OBJECT_THREE_VERSION } from "./build-object-kit-three.mjs";
+import {
+	listenLoopback,
+	loadHeadersMatcher,
+	REPOSITORY_ROOT,
+	requireTestBrowser,
+	WEB_ROOT,
+} from "./lib/web-browser-harness.mjs";
 
-const executablePath = process.env.QORPERA_WEB_TEST_BROWSER;
-if (!executablePath) throw new Error("Set QORPERA_WEB_TEST_BROWSER to an existing Chromium executable");
-const repository = resolve(fileURLToPath(new URL("..", import.meta.url)));
-const web = join(repository, "packages/web");
+const executablePath = requireTestBrowser();
+const repository = REPOSITORY_ROOT;
+const web = WEB_ROOT;
 const frameDocument = await readFile(process.env.APP_FRAME_DOCUMENT ?? join(web, "public/page-preview/index.html"));
+const headersFor = await loadHeadersMatcher();
 
-/** The site's headers for a path, as Pages applies public/_headers (scripts/test-web-page-frame-browser.mjs). */
-const rules = [];
-for (const line of (await readFile(join(web, "public/_headers"), "utf8")).split("\n").map((text) => text.trim())) {
-	if (!line || line.startsWith("#")) continue;
-	if (line.startsWith("/")) rules.push({ pattern: line, unset: [], set: [] });
-	else if (line.startsWith("!")) rules.at(-1).unset.push(line.slice(1).trim().toLowerCase());
-	else rules.at(-1).set.push([line.slice(0, line.indexOf(":")).trim().toLowerCase(), line.slice(line.indexOf(":") + 1).trim()]);
-}
-function headersFor(path) {
-	const headers = new Map();
-	for (const rule of rules) {
-		if (!new RegExp(`^${rule.pattern.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*")}$`).test(path)) continue;
-		for (const name of rule.unset) headers.delete(name);
-		for (const [name, value] of rule.set) headers.set(name, headers.has(name) ? `${headers.get(name)}, ${value}` : value);
-	}
-	const policy = headers.get("content-security-policy");
-	if (policy)
-		headers.set("content-security-policy", policy.replace(" __QORPERA_WEB_CONNECT_SRC__", "").replace("; upgrade-insecure-requests", ""));
-	headers.delete("strict-transport-security");
-	return Object.fromEntries(headers);
-}
-
-// The app's side: the frame code as the web app ships it. Every call the page's frame sends is kept, and answered.
 const parent = await build({
 	stdin: {
 		contents: `import { AppFrame } from ${JSON.stringify(join(web, "src/ui/app-frame.ts"))};
@@ -100,8 +70,6 @@ document.body.append(frame.frame);`,
 	logLevel: "silent",
 });
 
-/** A page says something to the test through the one way a page has: a read, which the app keeps. In single quotes,
- * so it also fits in an attribute. */
 const say = (text) => `qorpera.read('${text}')`;
 const style = "<style>a, .box { display: block; height: 30px; } svg { display: block; }</style>";
 const WORKER_SOURCE = `const OUT = "OUTSIDE";
@@ -190,7 +158,6 @@ const variants = {
 			"open ",
 			"open mailto:a@example.com",
 			"open app:deep",
-			// Where the link leads once the page's handlers have had the click, as the browser would follow it.
 			"open app:after",
 		],
 	},
@@ -212,8 +179,6 @@ addEventListener("load", () => setTimeout(() => addEventListener("click", (event
 	if (event.target.id === "later") { event.preventDefault(); ${say("a later window handler took it")}; }
 }), 50));</script>`,
 		clicks: ["#jump", "#script", "#taken", "#answered", "#late", "#later", "#stopped", "#plain", "#text"],
-		// The javascript: address is left to the browser, as before, and Chromium runs none in this frame: nothing is
-		// sent for it, and nothing runs.
 		calls: [
 			"read page took it",
 			"read handler answered false",
@@ -320,8 +285,6 @@ on("seen", (event) => qorpera.read("the next handler sees taken: " + event.defau
 			"read still here",
 		],
 	},
-	// A note to the app's owner (§5 "tell"): the frame document sends what it is about, the thing and the draft as plain
-	// values, and nothing else the page puts on the object; the page cannot take the call away.
 	"a note to the app's owner": {
 		page: `<!doctype html><p>Orders</p><script>
 qorpera.tell({ about: "Lund, A", at: 1043, text: "Get a quote", to: "someone else" });
@@ -676,14 +639,38 @@ else {
 });
 
 let unpacked = null;
-let three = process.env.THREE_PACKAGE;
-if (!three) {
-	unpacked = await mkdtemp(join(tmpdir(), "three-"));
-	execFileSync("npm", ["pack", `three@${OBJECT_THREE_VERSION}`, "--pack-destination", unpacked, "--silent"]);
-	execFileSync("tar", ["xzf", join(unpacked, `three-${OBJECT_THREE_VERSION}.tgz`), "-C", unpacked]);
-	three = join(unpacked, "package");
+let three = null;
+async function ensureThreePackage() {
+	if (process.env.THREE_PACKAGE) {
+		three = process.env.THREE_PACKAGE;
+	} else {
+		const localThree = join(repository, "node_modules/three");
+		const localPkg = await readFile(join(localThree, "package.json"), "utf8").catch(() => null);
+		if (localPkg && JSON.parse(localPkg).version === OBJECT_THREE_VERSION) {
+			three = localThree;
+		} else {
+			unpacked = await mkdtemp(join(tmpdir(), "three-"));
+			execFileSync("npm", [
+				"pack",
+				`three@${OBJECT_THREE_VERSION}`,
+				"--ignore-scripts",
+				"--pack-destination",
+				unpacked,
+				"--silent",
+			]);
+			const tarball = join(unpacked, `three-${OBJECT_THREE_VERSION}.tgz`);
+			const actualSha256 = createHash("sha256").update(await readFile(tarball)).digest("hex");
+			assert.equal(
+				actualSha256,
+				OBJECT_THREE_TARBALL_SHA256,
+				`three@${OBJECT_THREE_VERSION} tarball SHA-256 mismatch: expected ${OBJECT_THREE_TARBALL_SHA256}, got ${actualSha256}`,
+			);
+			execFileSync("tar", ["xzf", tarball, "-C", unpacked]);
+			three = join(unpacked, "package");
+		}
+	}
+	assert.equal(JSON.parse(await readFile(join(three, "package.json"), "utf8")).version, OBJECT_THREE_VERSION);
 }
-assert.equal(JSON.parse(await readFile(join(three, "package.json"), "utf8")).version, OBJECT_THREE_VERSION);
 const stock = (path) => readFile(join(three, path));
 
 const redBox = (() => {
@@ -1006,69 +993,90 @@ function sameCalls(made, expected) {
 }
 
 const outsideHits = [];
-const outside = createServer((request, response) => {
-	outsideHits.push(request.url);
-	response.writeHead(200, { "content-type": "text/plain", "access-control-allow-origin": "*" });
-	response.end("reached");
-});
-outside.on("upgrade", (request, socket) => {
-	outsideHits.push(`upgrade ${request.url}`);
-	socket.destroy();
-});
-await new Promise((done) => outside.listen(0, "127.0.0.1", done));
-const OUTSIDE = `http://127.0.0.1:${outside.address().port}`;
-
-let origin;
-const server = createServer((request, response) => {
-	const path = new URL(request.url, "http://x").pathname;
-	const send = (type, body) => {
-		response.writeHead(200, { ...headersFor(path), "content-type": type, "cache-control": "no-store" });
-		response.end(body);
-	};
-	if (path === "/") {
-		const script = new URL(request.url, "http://x").searchParams.has("m") ? "/folder-parent.js" : "/parent.js";
-		send("text/html", `<!doctype html><meta charset="utf-8"><title>App</title><script type="module" src="${script}"></script>`);
-	} else if (path === "/parent.js") send("text/javascript", parent.outputFiles[0].contents);
-	else if (path === "/folder-parent.js") send("text/javascript", folderParent.outputFiles[0].contents);
-	else if (path.startsWith("/tree/"))
-		treeOf(decodeURIComponent(path.slice(6))).then((tree) => send("application/json", JSON.stringify(tree)));
-	else if (path.startsWith("/bytes/") && folderBytes.has(path.slice(7)))
-		send("application/octet-stream", folderBytes.get(path.slice(7)));
-	else if (path.startsWith("/variant/")) {
-		const variant = variants[decodeURIComponent(path.slice(9))];
-		send("application/json", JSON.stringify({ page: variant.page.replaceAll("OUTSIDE", OUTSIDE), handed: variant.handed }));
-	} else if (path.startsWith("/file/") && FILES[path.slice(6)]) send(...FILES[path.slice(6)]);
-	else if (path === "/page-preview/") send("text/html", frameDocument);
-	else {
-		response.writeHead(404);
-		response.end();
-	}
-});
-await new Promise((done) => server.listen(0, "127.0.0.1", done));
-origin = `http://127.0.0.1:${server.address().port}`;
+let OUTSIDE = "";
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
-
-const pages = [
-	...Object.entries(variants).map(([name, variant]) => [name, variant, `?v=${encodeURIComponent(name)}`]),
-	...Object.entries(folderVariants).map(([name, variant]) => [
-		name,
-		{
-			...variant,
-			wait: 1000,
-			console: (variant.console ?? []).map((line) => (typeof line === "string" ? line.replaceAll("OUTSIDE", OUTSIDE) : line)),
-		},
-		`?m=${encodeURIComponent(name)}`,
-	]),
-];
 const failures = [];
+let outsideHandle;
+let serverHandle;
 let browser;
+let pageCount = 0;
 try {
-	browser = await chromium.launch({ executablePath, args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist"] });
+	await ensureThreePackage();
+
+	const outside = createServer((request, response) => {
+		outsideHits.push(request.url);
+		response.writeHead(200, { "content-type": "text/plain", "access-control-allow-origin": "*" });
+		response.end("reached");
+	});
+	outside.on("upgrade", (request, socket) => {
+		outsideHits.push(`upgrade ${request.url}`);
+		socket.destroy();
+	});
+	outsideHandle = await listenLoopback(outside);
+	OUTSIDE = outsideHandle.origin;
+
+	const server = createServer((request, response) => {
+		const path = new URL(request.url, "http://x").pathname;
+		const send = (type, body) => {
+			response.writeHead(200, { ...headersFor(path), "content-type": type, "cache-control": "no-store" });
+			response.end(body);
+		};
+		if (path === "/") {
+			const script = new URL(request.url, "http://x").searchParams.has("m") ? "/folder-parent.js" : "/parent.js";
+			send("text/html", `<!doctype html><meta charset="utf-8"><title>App</title><script type="module" src="${script}"></script>`);
+		} else if (path === "/parent.js") send("text/javascript", parent.outputFiles[0].contents);
+		else if (path === "/folder-parent.js") send("text/javascript", folderParent.outputFiles[0].contents);
+		else if (path.startsWith("/tree/")) {
+			treeOf(decodeURIComponent(path.slice(6))).then(
+				(tree) => send("application/json", JSON.stringify(tree)),
+				(error) => {
+					const message = error instanceof Error ? error.message : String(error);
+					console.error(`Failed to build fixture tree for ${path}: ${message}`);
+					if (!response.headersSent) response.writeHead(500, { "content-type": "text/plain" });
+					response.end(message);
+				},
+			);
+		} else if (path.startsWith("/bytes/") && folderBytes.has(path.slice(7)))
+			send("application/octet-stream", folderBytes.get(path.slice(7)));
+		else if (path.startsWith("/variant/")) {
+			const variant = variants[decodeURIComponent(path.slice(9))];
+			send("application/json", JSON.stringify({ page: variant.page.replaceAll("OUTSIDE", OUTSIDE), handed: variant.handed }));
+		} else if (path.startsWith("/file/") && FILES[path.slice(6)]) send(...FILES[path.slice(6)]);
+		else if (path === "/page-preview/") send("text/html", frameDocument);
+		else {
+			response.writeHead(404);
+			response.end();
+		}
+	});
+	serverHandle = await listenLoopback(server);
+	const origin = serverHandle.origin;
+
+	const pages = [
+		...Object.entries(variants).map(([name, variant]) => [name, variant, `?v=${encodeURIComponent(name)}`]),
+		...Object.entries(folderVariants).map(([name, variant]) => [
+			name,
+			{
+				...variant,
+				wait: 1000,
+				console: (variant.console ?? []).map((line) => (typeof line === "string" ? line.replaceAll("OUTSIDE", OUTSIDE) : line)),
+			},
+			`?m=${encodeURIComponent(name)}`,
+		]),
+	];
+	pageCount = process.env.ONLY ? 1 : pages.length;
+
+	browser = await chromium.launch({
+		executablePath,
+		args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist"],
+	});
 	const context = await browser.newContext();
 	const page = await context.newPage();
-	// A tab the page opened, or a place the frame went, would show here.
 	let tabs = 0;
-	context.on("page", () => tabs++);
+	const popups = [];
+	context.on("page", (popup) => {
+		tabs++;
+		popups.push(popup);
+	});
 	const elsewhere = [];
 	context.on("requestfinished", (request) => {
 		if (!request.url().startsWith(`${origin}/`)) elsewhere.push(request.url());
@@ -1078,50 +1086,64 @@ try {
 	for (const [name, variant, query] of pages) {
 		if (process.env.ONLY && process.env.ONLY !== name) continue;
 		elsewhere.length = 0;
+		said.length = 0;
+		outsideHits.length = 0;
+		tabs = 0;
 		const loads = [];
 		const loaded = (frame) => {
 			if (frame !== page.mainFrame()) loads.push(frame.url());
 		};
 		page.on("framenavigated", loaded);
-		await page.goto(`${origin}/${query}`);
-		const frame = page.frameLocator("iframe");
-		let lost = null;
+		let seen;
 		try {
-			await frame.locator("body").waitFor({ timeout: 5000 });
-			await sleep(300);
-			for (const target of variant.clicks ?? []) {
-				// Where the element is, whatever is hit there: a link inside a closed shadow tree, an image map's area.
-				await frame.locator(target).click({ timeout: 5000, force: true });
-				await sleep(150);
+			await page.goto(`${origin}/${query}`);
+			const frame = page.frameLocator("iframe");
+			let lost = null;
+			try {
+				await frame.locator("body").waitFor({ timeout: 5000 });
+				await sleep(300);
+				for (const target of variant.clicks ?? []) {
+					await frame.locator(target).click({ timeout: 5000, force: true });
+					await sleep(150);
+				}
+				if (variant.keys) {
+					await frame.locator(variant.keys[0]).focus();
+					await page.keyboard.press(variant.keys[1]);
+				}
+			} catch (error) {
+				lost = error.message.split("\n")[0];
 			}
-			if (variant.keys) {
-				await frame.locator(variant.keys[0]).focus();
-				await page.keyboard.press(variant.keys[1]);
+			await sleep(variant.wait ?? 700);
+			if (variant.wait) {
+				await page
+					.waitForFunction((count) => window.calls.length >= count, variant.calls.length, { timeout: 60_000 })
+					.catch((error) => {
+						if (error?.name !== "TimeoutError") throw error;
+					});
 			}
-		} catch (error) {
-			// The page is gone from the frame: what was to be clicked is not there.
-			lost = error.message.split("\n")[0];
+			const made = await page.evaluate(() => window.calls);
+			const folder = query.startsWith("?m=");
+			if (folder) {
+				console.log(`${name}: timing ${JSON.stringify(await page.evaluate(() => ({ assembled: window.assembledAt, ...window.at })))}`);
+			}
+			seen = {
+				lost,
+				calls: folder && sameCalls(made, variant.calls) ? variant.calls : made,
+				left: await page.evaluate(() => window.left),
+				places: [...new Set(loads.map((url) => new URL(url).pathname))],
+				tabs,
+				outside: [...outsideHits],
+				elsewhere: elsewhere.filter((url) => !/^(?:blob|data):/.test(url)),
+				told: (variant.console ?? []).filter((line) => !said.some((one) => (line instanceof RegExp ? line.test(one) : one === line))),
+			};
+		} finally {
+			page.off("framenavigated", loaded);
+			for (const popup of popups.splice(0)) {
+				await popup.close().catch((error) => {
+					console.error(`Failed to close popup from variant "${name}": ${error instanceof Error ? error.message : String(error)}`);
+				});
+			}
 		}
-		await sleep(variant.wait ?? 700);
-		if (variant.wait)
-			await page
-				.waitForFunction((count) => window.calls.length >= count, variant.calls.length, { timeout: 60_000 })
-				.catch(() => {});
-		const made = await page.evaluate(() => window.calls);
-		const folder = query.startsWith("?m=");
-		if (folder) console.log(`${name}: timing ${JSON.stringify(await page.evaluate(() => ({ assembled: window.assembledAt, ...window.at })))}`);
-		const seen = {
-			lost,
-			calls: folder && sameCalls(made, variant.calls) ? variant.calls : made,
-			left: await page.evaluate(() => window.left),
-			// The frame document and nowhere else: the page is written into it, and a jump inside the page stays in it.
-			places: [...new Set(loads.map((url) => new URL(url).pathname))],
-			tabs,
-			outside: [...outsideHits],
-			elsewhere: elsewhere.filter((url) => !/^(?:blob|data):/.test(url)),
-			told: (variant.console ?? []).filter((line) => !said.some((one) => (line instanceof RegExp ? line.test(one) : one === line))),
-		};
-		page.off("framenavigated", loaded);
 		console.log(`${name}: ${JSON.stringify(seen)}`);
 		try {
 			assert.deepEqual(seen, {
@@ -1140,12 +1162,13 @@ try {
 	}
 } finally {
 	await browser?.close();
-	server.close();
-	outside.close();
+	await serverHandle?.close();
+	await outsideHandle?.close();
 	if (unpacked) await rm(unpacked, { recursive: true, force: true });
 }
 if (failures.length) {
 	console.log(`FAILED:\n${failures.join("\n")}`);
-	process.exit(1);
+	process.exitCode = 1;
+} else {
+	console.log(`app frame browser checks passed (${pageCount} pages)`);
 }
-console.log(`app frame browser checks passed (${process.env.ONLY ? 1 : pages.length} pages)`);

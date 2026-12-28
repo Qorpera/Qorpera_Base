@@ -4,7 +4,7 @@ import {
 	type CloudMemberDataChangeRequest,
 	CloudMemberDataError,
 } from "@qorpera/cloud-client/cloud-member-data";
-import { osPath } from "@qorpera/cloud-client/company-state-files";
+import { osPath } from "@qorpera/cloud-client/company-state-shared";
 import { APP_WRITE_KEPT_TABLES, type AppManifest } from "@qorpera/cloud-client/interface-apps";
 import {
 	csvField,
@@ -19,6 +19,7 @@ import {
 	tableNumberText,
 } from "@qorpera/cloud-client/interfaces";
 import { POSTGRES_UUID_PATTERN } from "@qorpera/contracts";
+import { ClaudeKeyInTextError } from "../cloud/client.ts";
 import {
 	readStateFile,
 	rewriteStateFile,
@@ -643,7 +644,8 @@ export async function prepareDataChange(
 	try {
 		preview = await source.previewChange(asked, signal);
 	} catch (error) {
-		if (error instanceof CloudMemberDataError) throw new AppActionRefused(error.message);
+		if (error instanceof CloudMemberDataError || error instanceof ClaudeKeyInTextError)
+			throw new AppActionRefused(error.message);
 		throw error;
 	}
 	return {
@@ -659,7 +661,8 @@ export async function prepareDataChange(
 			try {
 				return await source.change({ ...asked, sha256: preview.sha256 }, signal);
 			} catch (error) {
-				if (error instanceof CloudMemberDataError) throw new AppActionRefused(error.message);
+				if (error instanceof CloudMemberDataError || error instanceof ClaudeKeyInTextError)
+					throw new AppActionRefused(error.message);
 				throw new AppActionRefused(
 					t("The database connection was interrupted; the change may have completed. Check before trying again."),
 				);

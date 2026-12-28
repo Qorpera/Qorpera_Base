@@ -1,4 +1,12 @@
-import type { StudioBinaryRef, StudioPatchOp } from "@qorpera/contracts";
+import {
+	parseStudioTourDocument,
+	readSurfaceTalk,
+	type StudioBinaryRef,
+	type StudioPatchOp,
+	SURFACE_TALK_FILE,
+	studioTourCaptionTexts,
+	surfaceTalkSpokenLines,
+} from "@qorpera/contracts";
 import { captionHash, explainerSaid } from "./cloud-app-kit-explainer.ts";
 import { GeminiCapReachedError, GeminiKeyRevokedError } from "./cloud-gemini-tool-session.ts";
 import {
@@ -14,13 +22,17 @@ import {
 	CloudToolArgumentRefusal,
 	type CloudToolContext,
 	CloudToolRefusal,
+	relayControlRefusal,
 } from "./cloud-native-tool-boundary.ts";
+import type { StudioChatGptVoiceBatchResult } from "./cloud-studio-voice-recorder.ts";
+import { runBoundedConcurrency, sanitizeRefusalDetail } from "./cloud-surface-shared.ts";
 import type { SurfacePatchToolPort } from "./cloud-surface-tools.ts";
-import { CLOUD_VOICE_NAMES } from "./cloud-voice-channel.ts";
+import { CLOUD_VOICE_NAMES, type CloudVoiceName, isCloudVoiceName } from "./cloud-voice-channel.ts";
 
 const MAX_UNIQUE_CAPTIONS = 120;
 const MAX_CLIPS_PER_CALL = 48;
 const SYNTHESIS_CONCURRENCY = 3;
+const STAGE_CONCURRENCY = 5;
 const CAPTION_HASH_RE = /^[0-9a-f]{8}$/;
 const CLIP_AUDIO_EXTS = new Set(["wav", "mp4", "m4a", "mp3", "webm"]);
 const CLIP_MAX_SECONDS = 60;
@@ -45,6 +57,12 @@ export interface StudioNarrateToolOptions {
 		readonly text: string;
 		readonly signal: AbortSignal;
 	}) => Promise<GeminiTtsSpeechResult>;
+	readonly synthesizeChatGptVoice?: (input: {
+		readonly callId?: string;
+		readonly voiceName?: CloudVoiceName;
+		readonly captions: readonly { readonly hash: string; readonly text: string }[];
+		readonly signal: AbortSignal;
+	}) => Promise<StudioChatGptVoiceBatchResult>;
 	readonly onStagedOps?: (ops: readonly StudioPatchOp[]) => void;
 }
 
@@ -69,12 +87,50 @@ function normalizeRelativeScenesPath(raw: unknown, folderRoot: string): string {
 	if (parts.some((part) => !part || part === "." || part === "..")) {
 		throw new CloudToolArgumentRefusal("scenesPath must be a clean relative path inside the interface folder");
 	}
-	if (!trimmed.toLowerCase().endsWith(".js")) {
+	const kind = narratedKind(trimmed);
+	if (kind === undefined) {
 		throw new CloudToolArgumentRefusal(
-			"scenesPath must point to a .js scenes file (for example breakdowns/ux/scenes.js)",
+			`scenesPath must point to a .js scenes file, tour.json or a talk's ${SURFACE_TALK_FILE} (for example breakdowns/ux/scenes.js, tour.json or talks/what-we-found/${SURFACE_TALK_FILE})`,
 		);
 	}
 	return trimmed;
+}
+
+type NarratedKind = "scenes" | "tour" | "talk";
+
+function narratedKind(relativePath: string): NarratedKind | undefined {
+	const name = relativePath.toLowerCase().split("/").at(-1) ?? "";
+	if (name === "tour.json") return "tour";
+	if (name === SURFACE_TALK_FILE) return "talk";
+	return name.endsWith(".js") ? "scenes" : undefined;
+}
+
+function talkCaptionEntries(path: string, text: string): readonly { readonly hash: string; readonly text: string }[] {
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(text);
+	} catch {
+		throw new CloudToolRefusal(`INVALID_TALK: ${path} is not valid JSON`);
+	}
+	const read = readSurfaceTalk(parsed);
+	if (!read.talk) {
+		const problems = read.problems.join("; ").replace(/[^\u0020-\u007e]/g, "?");
+		throw new CloudToolRefusal(
+			`INVALID_TALK: ${path} does not pass the talk check, so it gets no voice: ${problems.length > 700 ? `${problems.slice(0, 697)}...` : problems}`,
+		);
+	}
+	if (read.talk.state !== "made") {
+		throw new CloudToolRefusal(
+			`TALK_NOT_MADE: ${path} has no pictures yet; a talk gets its voice after the founder has seen it with captions and asked for the voice`,
+		);
+	}
+	const seen = new Set<string>();
+	return surfaceTalkSpokenLines(read.talk).flatMap((line) => {
+		const hash = captionHash(line.trim());
+		if (seen.has(hash)) return [];
+		seen.add(hash);
+		return [{ hash, text: line.trim() }];
+	});
 }
 
 function dirOf(relativePath: string): string {
@@ -153,7 +209,28 @@ export function extractExplainerCaptionEntries(
 }
 
 export function createNarrateExplainerTool(options: StudioNarrateToolOptions): CloudNativeTool {
-	const parseArgs = (value: unknown): NarrateExplainerArgs => {
+	const parsedCalls = new WeakMap<object, NarrateExplainerArgs>();
+
+	const validateVoiceName = (voiceName: string | undefined, inExecute: boolean): void => {
+		if (!voiceName) return;
+		if (!isGeminiTtsModel(options.voiceModel)) {
+			if (!isCloudVoiceName(voiceName)) {
+				const msg = `voiceName must be one of ${CLOUD_VOICE_NAMES.join(", ")} for ${options.voiceModel}`;
+				throw inExecute
+					? new CloudToolRefusal(`INVALID_VOICE: ${sanitizeRefusalDetail(msg)}`)
+					: new CloudToolArgumentRefusal(msg);
+			}
+			return;
+		}
+		if (!isGeminiTtsVoice(voiceName)) {
+			const msg = `voiceName "${voiceName}" is not a valid voice profile for ${options.voiceModel}`;
+			throw inExecute
+				? new CloudToolRefusal(`INVALID_VOICE: ${sanitizeRefusalDetail(msg)}`)
+				: new CloudToolArgumentRefusal(msg);
+		}
+	};
+
+	const parseArgs = (value: unknown, inExecute = false): NarrateExplainerArgs => {
 		if (!value || typeof value !== "object" || Array.isArray(value)) {
 			throw new CloudToolArgumentRefusal("narrate_explainer arguments must be an object");
 		}
@@ -180,6 +257,7 @@ export function createNarrateExplainerTool(options: StudioNarrateToolOptions): C
 					? rec.voiceName.trim()
 					: null;
 		if (voiceName === null) throw new CloudToolArgumentRefusal("voiceName must be 1..64 characters");
+		validateVoiceName(voiceName, inExecute);
 		return {
 			scenesPath,
 			title,
@@ -187,11 +265,55 @@ export function createNarrateExplainerTool(options: StudioNarrateToolOptions): C
 			...(voiceName ? { voiceName } : {}),
 		};
 	};
+
+	const stageNarratedClips = async (input: {
+		readonly captions: readonly { readonly hash: string; readonly text: string }[];
+		readonly existing: ReadonlyMap<string, StudioExplainerClipRecord>;
+		readonly recorded: ReadonlyMap<string, { readonly clip: StudioExplainerClipRecord; readonly op: StudioPatchOp }>;
+		readonly clipsPath: string;
+		readonly args: NarrateExplainerArgs;
+		readonly context: CloudToolContext;
+	}): Promise<{ readonly changeId: string; readonly left: number }> => {
+		const finalClips: StudioExplainerClipRecord[] = [];
+		const ops: StudioPatchOp[] = [];
+		for (const caption of input.captions) {
+			const added = input.recorded.get(caption.hash);
+			if (added) {
+				finalClips.push(added.clip);
+				ops.push(added.op);
+				continue;
+			}
+			const kept = input.existing.get(caption.hash);
+			if (kept) finalClips.push(kept);
+		}
+		ops.push({
+			op: "write_text",
+			path: input.clipsPath,
+			content: `${JSON.stringify({ clips: finalClips }, null, 2)}\n`,
+		});
+		let staged: { readonly changeId: string };
+		try {
+			staged = await options.surfacePatch.stageSurfacePatch(
+				options.sessionId,
+				{
+					title: input.args.title,
+					summary: input.args.summary,
+					ops,
+					notePaths: [],
+					finishSession: false,
+				},
+				input.context,
+			);
+		} catch (error) {
+			relayControlRefusal(error);
+		}
+		options.onStagedOps?.(ops);
+		return { changeId: staged.changeId, left: input.captions.length - finalClips.length };
+	};
 	return {
 		name: "narrate_explainer",
 		source: "runtime",
-		description:
-			"Synthesize spoken narration clips for an animated breakdown's scenes.js using the member's configured Voice model and voice profile, and stage the audio clips plus voice/clips.json into the interface's Preview. Only captions missing clips are synthesized; existing clips are reused by caption hash.",
+		description: `Synthesize spoken narration clips for an animated breakdown (scenes.js), a guided Studio voice tour (tour.json) or a talk (talks/<name>/${SURFACE_TALK_FILE}) using the member's configured Voice model and voice profile, and stage the audio clips plus voice/clips.json into the interface's Preview. Only captions missing clips are synthesized; existing clips are reused by caption hash. A talk is recorded only after the founder has asked for its voice; its captions always stay on.`,
 		inputSchema: {
 			type: "object",
 			additionalProperties: false,
@@ -201,8 +323,7 @@ export function createNarrateExplainerTool(options: StudioNarrateToolOptions): C
 					type: "string",
 					minLength: 4,
 					maxLength: 256,
-					description:
-						"Relative path to scenes.js inside this interface folder (e.g. breakdowns/buyer-ux/scenes.js).",
+					description: `Relative path to scenes.js, tour.json or a talk's ${SURFACE_TALK_FILE} inside this interface folder (e.g. breakdowns/buyer-ux/scenes.js, tour.json or talks/what-we-found/${SURFACE_TALK_FILE}).`,
 				},
 				title: {
 					type: "string",
@@ -226,16 +347,19 @@ export function createNarrateExplainerTool(options: StudioNarrateToolOptions): C
 			},
 		},
 		parseArguments(value) {
-			const args = parseArgs(value);
-			return {
+			const args = parseArgs(value, false);
+			const out = {
 				scenesPath: args.scenesPath,
 				title: args.title,
 				summary: args.summary,
 				...(args.voiceName ? { voiceName: args.voiceName } : {}),
 			};
+			parsedCalls.set(out, args);
+			return out;
 		},
 		async execute(rawArgs, context: CloudToolContext) {
-			const args = parseArgs(rawArgs);
+			const args =
+				(rawArgs && typeof rawArgs === "object" ? parsedCalls.get(rawArgs) : undefined) ?? parseArgs(rawArgs, true);
 			const signal = context.signal;
 			const scenesJs = await options.readStudioText(args.scenesPath, signal);
 			if (!scenesJs || !scenesJs.trim()) {
@@ -243,15 +367,32 @@ export function createNarrateExplainerTool(options: StudioNarrateToolOptions): C
 					`SCENES_NOT_FOUND: ${args.scenesPath} was not found; stage it with stage_surface_patch before calling narrate_explainer`,
 				);
 			}
-			const captions = extractExplainerCaptionEntries(scenesJs);
+			const kind = narratedKind(args.scenesPath);
+			const isTour = kind === "tour";
+			const captions =
+				kind === "talk"
+					? talkCaptionEntries(args.scenesPath, scenesJs)
+					: isTour
+						? (() => {
+								const doc = parseStudioTourDocument(scenesJs);
+								if (!doc) {
+									throw new CloudToolRefusal(
+										`INVALID_TOUR: ${args.scenesPath} is not a valid tour.json document with spoken beats`,
+									);
+								}
+								return studioTourCaptionTexts(doc).map((text) => ({ hash: captionHash(text), text }));
+							})()
+						: extractExplainerCaptionEntries(scenesJs);
 			if (captions.length === 0) {
 				throw new CloudToolRefusal(
-					'NO_CAPTIONS: no s.say("...") captions were found in scenes.js; add spoken captions and stage scenes.js first',
+					isTour || kind === "talk"
+						? `NO_CAPTIONS: no spoken "say" lines were found in ${args.scenesPath}; add them and stage the file first`
+						: 'NO_CAPTIONS: no s.say("...") captions were found in scenes.js; add spoken captions and stage scenes.js first',
 				);
 			}
-			if (captions.length > MAX_UNIQUE_CAPTIONS) {
+			if (kind !== "talk" && captions.length > MAX_UNIQUE_CAPTIONS) {
 				throw new CloudToolRefusal(
-					`TOO_MANY_CAPTIONS: scenes.js has ${captions.length} unique captions (max ${MAX_UNIQUE_CAPTIONS}); trim the breakdown to one focused story`,
+					`TOO_MANY_CAPTIONS: ${args.scenesPath} has ${captions.length} unique captions (max ${MAX_UNIQUE_CAPTIONS}); trim it to one focused story`,
 				);
 			}
 
@@ -280,41 +421,115 @@ export function createNarrateExplainerTool(options: StudioNarrateToolOptions): C
 			}
 
 			if (!isGeminiTtsModel(options.voiceModel)) {
-				const validChatgpt = args.voiceName
-					? (CLOUD_VOICE_NAMES as readonly string[]).includes(args.voiceName)
-					: true;
-				if (!validChatgpt) {
-					throw new CloudToolArgumentRefusal(
-						`voiceName must be one of ${CLOUD_VOICE_NAMES.join(", ")} for ${options.voiceModel}`,
-					);
+				const requestedVoice = args.voiceName ?? options.voiceName;
+				validateVoiceName(args.voiceName, true);
+				const resolvedChatGptVoice: CloudVoiceName | undefined = isCloudVoiceName(requestedVoice)
+					? requestedVoice
+					: undefined;
+				if (!options.synthesizeChatGptVoice) {
+					return {
+						kind: "text",
+						value: JSON.stringify({
+							ok: false,
+							state: "unsupported_in_studio",
+							voiceModel: options.voiceModel,
+							voiceName: resolvedChatGptVoice ?? requestedVoice,
+							spokenNow: 0,
+							reused,
+							left: missing.length,
+							total: captions.length,
+							message:
+								"ChatGPT Voice is unavailable in this session because no connected Codex voice lane is active. The walkthrough plays with captions alone; connect a Codex/ChatGPT subscription voice or switch Settings → Default models → Voice to a Gemini TTS model.",
+						}),
+					};
 				}
+				const batch = missing.slice(0, MAX_CLIPS_PER_CALL);
+				const voiceResult = await options.synthesizeChatGptVoice({
+					callId: context.callId,
+					...(resolvedChatGptVoice ? { voiceName: resolvedChatGptVoice } : {}),
+					captions: batch,
+					signal,
+				});
+				if (signal.aborted) throw signal.reason;
+				const recorded = new Map<
+					string,
+					{ readonly clip: StudioExplainerClipRecord; readonly op: StudioPatchOp }
+				>();
+				await runBoundedConcurrency(voiceResult.clips, STAGE_CONCURRENCY, signal, async (item) => {
+					const ref = await options.stageBytes(item.audio, item.mediaType, signal);
+					const closedRef: StudioBinaryRef = {
+						manifestSha256: ref.manifestSha256,
+						fileSha256: ref.fileSha256,
+						bytes: ref.bytes,
+						mediaType: ref.mediaType,
+					};
+					const file = `${item.hash}.${item.fileExtension}`;
+					const clipPath = joinRel(dir, `voice/${file}`);
+					recorded.set(item.hash, {
+						clip: {
+							caption: item.hash,
+							file,
+							seconds: Math.min(CLIP_MAX_SECONDS, Math.max(0.01, Math.round(item.seconds * 100) / 100)),
+						},
+						op: { op: "write_file", path: clipPath, file: closedRef },
+					});
+				});
+				if (recorded.size === 0) {
+					return {
+						kind: "text",
+						value: JSON.stringify({
+							ok: false,
+							state: voiceResult.stopReason ?? "unavailable",
+							voiceModel: options.voiceModel,
+							voiceName: resolvedChatGptVoice ?? requestedVoice,
+							spokenNow: 0,
+							reused,
+							left: missing.length,
+							total: captions.length,
+							message:
+								voiceResult.stopReason === "limit_reached"
+									? "The connected ChatGPT voice usage limit was reached before recording new clips. Try again after the reset."
+									: `ChatGPT Voice could not record clips (${voiceResult.errorMessage ?? "voice unavailable"}). The walkthrough plays with captions alone.`,
+							...(voiceResult.silent?.length ? { silent: voiceResult.silent } : {}),
+						}),
+					};
+				}
+				const { changeId, left } = await stageNarratedClips({
+					captions,
+					existing,
+					recorded,
+					clipsPath,
+					args,
+					context,
+				});
+				const state =
+					voiceResult.stopReason === "limit_reached"
+						? "limit_reached"
+						: voiceResult.stopReason === "error" || left > 0
+							? "partly_spoken"
+							: "spoken";
 				return {
 					kind: "text",
 					value: JSON.stringify({
-						ok: false,
-						state: "unsupported_in_studio",
+						ok: true,
+						state,
 						voiceModel: options.voiceModel,
-						voiceName: args.voiceName ?? options.voiceName,
-						spokenNow: 0,
+						voiceName: resolvedChatGptVoice ?? requestedVoice,
+						spokenNow: recorded.size,
 						reused,
-						left: missing.length,
+						left,
 						total: captions.length,
-						message:
-							"ChatGPT Voice requires a running company machine and is not available in Studio sessions. The breakdown still plays cleanly with on-screen captions; switch Settings → Default models → Voice to a Gemini TTS model for instant Studio narration.",
+						scenesPath: args.scenesPath,
+						clipsPath,
+						changeId,
+						...(voiceResult.silent?.length ? { silent: voiceResult.silent } : {}),
 					}),
 				};
 			}
 
+			validateVoiceName(args.voiceName, true);
 			const chosenVoice = args.voiceName ?? options.voiceName;
-			const resolvedVoice: GeminiTtsVoice = isGeminiTtsVoice(chosenVoice)
-				? chosenVoice
-				: args.voiceName
-					? (() => {
-							throw new CloudToolArgumentRefusal(
-								`voiceName "${args.voiceName}" is not a valid voice profile for ${options.voiceModel}`,
-							);
-						})()
-					: DEFAULT_GEMINI_TTS_VOICE;
+			const resolvedVoice: GeminiTtsVoice = isGeminiTtsVoice(chosenVoice) ? chosenVoice : DEFAULT_GEMINI_TTS_VOICE;
 
 			if (!options.synthesizeGemini) {
 				return {
@@ -431,38 +646,15 @@ export function createNarrateExplainerTool(options: StudioNarrateToolOptions): C
 				};
 			}
 
-			const finalClips: StudioExplainerClipRecord[] = [];
-			const ops: StudioPatchOp[] = [];
-			for (const caption of captions) {
-				const added = recorded.get(caption.hash);
-				if (added) {
-					finalClips.push(added.clip);
-					ops.push(added.op);
-					continue;
-				}
-				const kept = existing.get(caption.hash);
-				if (kept) finalClips.push(kept);
-			}
-			ops.push({
-				op: "write_text",
-				path: clipsPath,
-				content: `${JSON.stringify({ clips: finalClips }, null, 2)}\n`,
+			const { changeId, left } = await stageNarratedClips({
+				captions,
+				existing,
+				recorded,
+				clipsPath,
+				args,
+				context,
 			});
 
-			const staged = await options.surfacePatch.stageSurfacePatch(
-				options.sessionId,
-				{
-					title: args.title,
-					summary: args.summary,
-					ops,
-					notePaths: [],
-					finishSession: false,
-				},
-				context,
-			);
-			options.onStagedOps?.(ops);
-
-			const left = captions.length - finalClips.length;
 			const state =
 				stopReason === "error" ? "partly_spoken" : (stopReason ?? (left === 0 ? "spoken" : "partly_spoken"));
 			return {
@@ -476,7 +668,7 @@ export function createNarrateExplainerTool(options: StudioNarrateToolOptions): C
 					reused,
 					left,
 					total: captions.length,
-					changeId: staged.changeId,
+					changeId,
 					scenesPath: args.scenesPath,
 					clipsPath,
 					...(stopReason === "error"

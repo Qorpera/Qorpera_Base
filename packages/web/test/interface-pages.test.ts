@@ -78,10 +78,11 @@ describe("the pages answer (cloud/interface-pages.ts)", () => {
 		await expect(calls.list()).resolves.toEqual(state(true, false));
 		await expect(calls.hide("members", true)).resolves.toEqual(state(true, false));
 		expect(rpc.mock.calls).toEqual([
-			["qorpera_member_interface_pages", { p_environment_id: "environment-1" }],
+			["qorpera_member_interface_pages", { p_environment_id: "environment-1" }, expect.any(AbortSignal)],
 			[
 				"qorpera_set_interface_page_hidden",
 				{ p_environment_id: "environment-1", p_page: "members", p_hidden: true },
+				expect.any(AbortSignal),
 			],
 		]);
 	});
@@ -215,7 +216,7 @@ describe("hiding and showing a page (app/interface-pages.ts hide)", () => {
 		const { pages, published } = follow({ list, hide: set });
 		const reading = pages.refresh();
 		await pages.hide("mailbox", false);
-		expect(set).toHaveBeenCalledExactlyOnceWith("mailbox", false);
+		expect(set).toHaveBeenCalledExactlyOnceWith("mailbox", false, expect.any(AbortSignal));
 		expect(published).toEqual([state(false, true)]);
 		before.resolve(state(true, true));
 		await reading;
@@ -231,10 +232,10 @@ describe("hiding and showing a page (app/interface-pages.ts hide)", () => {
 		const members = pages.hide("members", false);
 		await settle();
 		// The second waits for the first's answer.
-		expect(set).toHaveBeenCalledExactlyOnceWith("mailbox", false);
+		expect(set).toHaveBeenCalledExactlyOnceWith("mailbox", false, expect.any(AbortSignal));
 		first.resolve(state(false, true));
 		await Promise.all([mailbox, members]);
-		expect(set).toHaveBeenLastCalledWith("members", false);
+		expect(set).toHaveBeenLastCalledWith("members", false, expect.any(AbortSignal));
 		expect(published).toEqual([state(false, true), state(false, false)]);
 	});
 

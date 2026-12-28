@@ -80,7 +80,6 @@ async function tempdir(): Promise<string> {
 	return dir;
 }
 
-/** A machine's side of one connection, as the bridge would hand it to the service. */
 class Client {
 	readonly #socket: Socket;
 	readonly #reader = new FrameReader();
@@ -261,14 +260,10 @@ describe("folder protocol", () => {
 });
 
 describe("folder core answers", () => {
-	// The shapes as the live functions emit them (qorpera_folder_entry_json, 20260928120000:391-397; the feed,
-	// 20260928237000:83-155): versions and cursor versions are uuids, and a resync answer's next is null. The
-	// hosted-db script test-folder-service-core-shapes.mjs parses what the real functions return.
 	it("reads list and feed pages as the core emits them, and refuses other shapes", () => {
 		const entry = { path: "a", kind: "folder", version: v(1), seq: 3, authority: null };
 		const page = parseListPage({ schema: "qorpera.folder-list/v1", asOfSeq: 4, entries: [entry], next: null });
 		expect(page.entries[0]).toEqual({ path: "a", kind: "folder", version: v(1) });
-		// An agent's listing names each entry's receipt; a rules path has no grant.
 		const receipt = { resourceId: v(40), resourceRevision: 3, grantId: v(41), grantRevision: 2 };
 		const rules = { resourceId: v(42), resourceRevision: 1, grantId: null, grantRevision: null };
 		const withReceipts = parseListPage({
@@ -296,7 +291,6 @@ describe("folder core answers", () => {
 					next: null,
 				}),
 			).toThrow("receipt");
-		// Every entry is checked in full, not only the first.
 		const fileWithoutContent = { path: "b.md", kind: "file", version: v(2) };
 		expect(() =>
 			parseListPage({
@@ -337,7 +331,6 @@ describe("folder core answers", () => {
 		expect(feed.events[1]).toEqual({
 			seq: 9,
 			kind: "change_set",
-			// A move's arrival keeps the version the path had where it came from; anything else drops it.
 			changes: [
 				{ path: "a.md", kind: "file", version: v(3), op: "delete" },
 				{ path: "b", kind: "folder", version: v(5), op: "move_in", priorVersion: v(4) },
@@ -480,7 +473,6 @@ describe("view tree", () => {
 		const tree = new ViewTree();
 		tree.put({ ...folder("docs"), authority: docs });
 		tree.put({ ...file("docs/a.md"), authority: docs });
-		// The feed names no receipt: a new version keeps the path's, a new path takes its folder's.
 		tree.apply({ ...file("docs/a.md", 2), op: "write" });
 		tree.apply({ ...file("docs/b.md"), op: "write" });
 		const page = tree.children("docs", undefined, 10);
@@ -488,7 +480,6 @@ describe("view tree", () => {
 			docs,
 			docs,
 		]);
-		// A path under a folder the feed just made takes the nearest receipt above it; a new top-level path has none.
 		tree.apply({ ...file("docs/new/deep.md"), op: "write" });
 		tree.apply({ ...file("top.md"), op: "write" });
 		const deep = tree.children("docs/new", undefined, 10);
@@ -497,7 +488,6 @@ describe("view tree", () => {
 		expect(
 			top !== "not_found" && top !== "not_a_folder" && top.entries.find((e) => e.name === "top.md")?.authority,
 		).toBe(undefined);
-		// A listing after an access change brings a newer receipt: the path changed for the machines.
 		const relisted = new ViewTree();
 		relisted.put({ ...folder("docs"), authority: docs });
 		relisted.put({ ...file("docs/a.md", 2), authority: { ...docs, grantRevision: 2 } });
@@ -519,7 +509,6 @@ describe("objects on the storage server", () => {
 		expect((await objects.read(PROFILE, e, 0, 100)).toString()).toBe("hello, company folder");
 		expect((await objects.read(PROFILE, e, 3, 7)).toString()).toBe("lo, com");
 		expect((await objects.read(PROFILE, e, 21, 5)).byteLength).toBe(0);
-		// A tampered chunk is never served.
 		const fresh = await tempdir();
 		const other = await storeFile(fresh, "g.txt", "abcdefgh", 1);
 		const firstChunk = hashOf("abcd");
@@ -610,10 +599,8 @@ describe("folder service", () => {
 		expect((await rebuilt.hello("io", PASS, replaced)).body.code).toBe("VIEW_REFUSED");
 		const stale = await Client.open(path);
 		expect((await stale.hello("io", PASS, { cid: CID, lookup: "none" })).body.code).toBe("VIEW_REFUSED");
-		// LXD could not be asked: "try again", never a refusal the machine would take as its view's end.
 		const noLxd = await Client.open(path);
 		expect((await noLxd.hello("io", PASS, { cid: CID, lookup: "unavailable" })).body.code).toBe("UNAVAILABLE");
-		// Before the hello, a frame larger than a hello is refused, so no machine can make the service hold it.
 		const big = await Client.open(path);
 		const head = Buffer.alloc(5);
 		head.writeUInt32BE(1024 * 1024, 0);
@@ -624,7 +611,6 @@ describe("folder service", () => {
 		const noBridge = await Client.open(path);
 		noBridge.send(Kind.hello, { protocol: 1, environmentId: ENV, viewId: "proof", pass: PASS, role: "io" });
 		expect((await noBridge.json()).body.code).toBe("BAD_REQUEST");
-		// A machine cannot name a CID itself: a second bridge frame ends the connection.
 		const forged = await Client.open(path);
 		expect((await forged.hello("io")).kind).toBe(Kind.helloOk);
 		forged.send(Kind.bridge, { cid: 7, lookup: "none" });
@@ -644,7 +630,6 @@ describe("folder service", () => {
 		};
 		const { client, answer } = await notices();
 		expect(answer).toEqual({ kind: Kind.helloOk, body: { protocol: 4, viewId: "proof" } });
-		// No machine holds the view: none to give, and nothing listed for the asking.
 		client.send(Kind.notices, { after: 0, nonce: null });
 		expect(await client.json()).toEqual({
 			kind: Kind.noticed,
@@ -658,7 +643,6 @@ describe("folder service", () => {
 		expect(kind).toBe(Kind.noticed);
 		expect(body).toMatchObject({ notices: [], last: 0, more: false });
 		expect(body.nonce).toMatch(/^[0-9a-f-]{36}$/);
-		// It only asks for notices: anything else, or a bad ask, ends it.
 		client.send(Kind.list, { path: "" });
 		expect((await client.json()).body.code).toBe("BAD_REQUEST");
 		expect(await client.next()).toBeUndefined();
@@ -666,7 +650,6 @@ describe("folder service", () => {
 		badAsk.send(Kind.notices, { after: 0, nonce: "not-a-series" });
 		expect((await badAsk.json()).body.code).toBe("BAD_REQUEST");
 		expect(await badAsk.next()).toBeUndefined();
-		// Protocol 4 only, joining no mount; and a wrong pass is refused at the hello.
 		for (const hello of [{ protocol: 3 }, { previous: { viewId: "old", pass: PASS } }, { abandon: true }]) {
 			const bad = await notices(hello);
 			expect(bad.answer.body.code).toBe("BAD_REQUEST");
@@ -675,7 +658,6 @@ describe("folder service", () => {
 		const wrong = await notices({}, "not-the-pass");
 		expect(wrong.answer.body.code).toBe("VIEW_REFUSED");
 		expect(await wrong.client.next()).toBeUndefined();
-		// The machine that holds the view is served as before.
 		expect(await io.list("docs")).toEqual(["plan.md"]);
 	});
 
@@ -694,7 +676,6 @@ describe("folder service", () => {
 		expect(await io.read("docs", 1, 0, 4)).toBe("NOT_A_FILE");
 		io.send(Kind.list, { path: "readme.md" });
 		expect((await io.json()).body.code).toBe("NOT_A_FOLDER");
-		// The profile is learnt once.
 		await io.read("readme.md", 1, 0, 2);
 		expect(core.profileCalls).toBe(1);
 	});
@@ -789,13 +770,11 @@ describe("folder service", () => {
 		socket.write(
 			encodeJson(Kind.hello, { protocol: 1, environmentId: ENV, viewId: "proof", pass: PASS, role: "io" }),
 		);
-		// 32 reads of 256 KiB sent at once, and nothing read back.
 		socket.pause();
 		for (let i = 0; i < 32; i++)
 			socket.write(encodeJson(Kind.read, { path: "big.bin", version: v(2), offset: 0, length: 256 * 1024 }));
 		await new Promise((resolve) => setTimeout(resolve, 500));
 		expect(reads).toBeLessThan(16);
-		// Reading on gets every answer.
 		const reader = new FrameReader();
 		let answers = 0;
 		socket.on("data", (data: Buffer) => {
@@ -830,7 +809,6 @@ describe("folder service", () => {
 		await feed.hello("feed");
 		core.write(await storeFile(root, "docs/plan.md", "the plan, version two", 2));
 		core.write(await storeFile(root, "readme.md", "hi again", 2));
-		// The first page (docs/plan.md) applies, the second fails: what the tree took in is still told.
 		core.feedCalls = 0;
 		core.failFeedAt = 2;
 		await service.poll();
@@ -849,7 +827,6 @@ describe("folder service", () => {
 		const io = await Client.open(path);
 		await io.hello("io");
 		expect(await io.read("docs/plan.md", 1, 4, 4)).toEqual(Buffer.from("plan"));
-		// The feed orders a change set's changes by version: here the folder's own move comes before its file's.
 		const plan = core.entries.get("docs/plan.md")!;
 		core.commitChanges([
 			{ ...folder("docs"), op: "move_out" },
@@ -861,7 +838,6 @@ describe("folder service", () => {
 		await service.settled();
 		expect(await io.list("")).toEqual(["archive", "private", "readme.md", "tools"]);
 		expect(await io.read("docs/plan.md", 1, 4, 4)).toEqual(Buffer.from("plan"));
-		// A folder deleted before its files: the files opened before still read.
 		expect(await io.read("private/salary.md", 1, 0, 6)).toEqual(Buffer.from("secret"));
 		const salary = core.entries.get("private/salary.md")!;
 		core.commitChanges([
@@ -887,7 +863,6 @@ describe("folder service", () => {
 		}
 		expect(await io.read("readme.md", 18, 0, 5)).toEqual(Buffer.from("hi 18"));
 		expect(await io.read("readme.md", 2, 0, 4)).toEqual(Buffer.from("hi 2"));
-		// Sixteen replaced versions are kept per path; the oldest beyond them reads as stale.
 		expect(await io.read("readme.md", 1, 0, 2)).toBe("STALE");
 		core.authority(() => false);
 		await service.poll();
@@ -920,23 +895,19 @@ describe("run box views", () => {
 		expect((await io.hello("io", BOX_PASS, EXEC, VIEW)).kind).toBe(Kind.helloOk);
 		expect(await io.list("docs")).toEqual(["plan.md"]);
 		expect(await io.read("docs/plan.md", 1, 4, 4)).toEqual(Buffer.from("plan"));
-		// Another machine (here, the operator mount's) may not present a run box view.
 		const other = await Client.open(path);
 		expect((await other.hello("io", BOX_PASS, BRIDGE, VIEW)).body.code).toBe("VIEW_REFUSED");
 		const noLxd = await Client.open(path);
 		expect((await noLxd.hello("io", BOX_PASS, { cid: 77, lookup: "unavailable" }, VIEW)).body.code).toBe(
 			"UNAVAILABLE",
 		);
-		// Joining the open view takes its pass; a pass of the wrong shape never reaches the core.
 		const wrong = await Client.open(path);
 		expect((await wrong.hello("io", `${"z".repeat(42)}y`, EXEC, VIEW)).body.code).toBe("VIEW_REFUSED");
 		const malformed = await Client.open(path);
 		expect((await malformed.hello("io", "short", EXEC, VIEW)).body.code).toBe("VIEW_REFUSED");
-		// Renewed at once on the first listing, then on each round while a machine is connected.
 		expect(core.views.get(VIEW)!.renewals).toBe(1);
 		await service.renewLeases();
 		expect(core.views.get(VIEW)!.renewals).toBe(2);
-		// No machine connected: the lease is left to run out.
 		io.close();
 		await new Promise((resolve) => setTimeout(resolve, 50));
 		await service.renewLeases();
@@ -967,7 +938,6 @@ describe("run box views", () => {
 		expect((await wrong.hello("io", `${"q".repeat(42)}w`, EXEC, VIEW)).body.code).toBe("VIEW_CLOSED");
 		const right = await Client.open(path);
 		expect((await right.hello("io", BOX_PASS, EXEC, VIEW)).kind).toBe(Kind.helloOk);
-		// Another company folder never joins the view.
 		const elsewhere = await Client.open(path);
 		elsewhere.send(Kind.bridge, EXEC);
 		elsewhere.send(Kind.hello, {
@@ -996,7 +966,6 @@ describe("run box views", () => {
 			role: "io",
 		});
 		await new Promise((resolve) => setTimeout(resolve, 50));
-		// While the other company folder's hello is being checked, the right one is asked to try again.
 		const right = await Client.open(path);
 		expect((await right.hello("io", BOX_PASS, EXEC, VIEW)).body.code).toBe("UNAVAILABLE");
 		open();
@@ -1061,7 +1030,6 @@ describe("run box views", () => {
 			["new.md", receipt(1)],
 			["plan.md", receipt(1)],
 		]);
-		// An operator mount reads as a member: its listing has no receipts.
 		const operator = await Client.open(path);
 		expect((await operator.hello("io")).kind).toBe(Kind.helloOk);
 		expect((await operator.entries("docs")).every((e) => !("authority" in e))).toBe(true);
@@ -1088,7 +1056,6 @@ describe("run box views", () => {
 			],
 			next: null,
 		});
-		// A path not in the view, and a bad request, are answered and the connection goes on.
 		io.send(Kind.search, { ...search, path: "nowhere" });
 		expect((await io.json()).body.code).toBe("NOT_FOUND");
 		io.send(Kind.search, { ...search, query: "" });
@@ -1096,9 +1063,7 @@ describe("run box views", () => {
 		io.send(Kind.search, { ...search, namesOnly: true, query: "plan." });
 		const names = (await io.json()).body;
 		expect(names).toMatchObject({ hits: [{ path: "docs/plan.md", kind: "file", line: 0, text: "" }], next: null });
-		// The name shown is a read of its entry.
 		expect((names.reads as { path: string }[]).map((r) => r.path)).toEqual(["docs", "docs/plan.md"]);
-		// An operator mount's machine never searches through this service: search is for a run's own view.
 		const operator = await Client.open(path);
 		expect((await operator.hello("io")).kind).toBe(Kind.helloOk);
 		operator.send(Kind.search, search);
@@ -1154,7 +1119,6 @@ describe("run box views", () => {
 			hits: [],
 			files: [{ path: "docs/plan.md", version: v(1), count: 1 }],
 		});
-		// A pattern this search does not run is answered with why, and the connection goes on.
 		io.send(Kind.search, { ...ask, query: "(a)\\1" });
 		expect((await io.json()).body).toMatchObject({
 			code: "BAD_REQUEST",
@@ -1162,7 +1126,6 @@ describe("run box views", () => {
 		});
 		io.send(Kind.search, { ...ask, query: null, regex: false, context: 0, namesOnly: true, glob: "*.md" });
 		expect((await io.json()).body).toMatchObject({ hits: [{ path: "docs/plan.md", line: 0 }], next: null });
-		// A version 1 search is answered as before, without the new parts.
 		io.send(Kind.search, {
 			query: "plan",
 			path: "",
@@ -1179,7 +1142,6 @@ describe("run box views", () => {
 			"searched",
 			"unreadable",
 		]);
-		// An operator mount's hello says nothing of search.
 		const operator = await Client.open(path);
 		expect((await operator.hello("io")).body.search).toBeUndefined();
 	});
@@ -1213,13 +1175,11 @@ describe("run box views", () => {
 		expect(asked).toBeGreaterThan(0);
 		second.send(Kind.search, search);
 		await new Promise((resolve) => setTimeout(resolve, 50));
-		// The second page waits its turn: it has read nothing.
 		expect(reads).toBe(asked);
 		open();
 		expect((await first.json()).body).toMatchObject({ hits: [{ path: "docs/plan.md" }] });
 		expect((await second.json()).body).toMatchObject({ hits: [{ path: "docs/plan.md" }] });
 		expect(reads).toBeGreaterThan(asked);
-		// A run view whose tree would take the node's run views past their paths is refused, with why.
 		const small = await box(undefined, { searchPaths: 1 });
 		const refused = await Client.open(small.path);
 		expect((await refused.hello("io", BOX_PASS, EXEC, VIEW)).body).toMatchObject({
@@ -1235,7 +1195,6 @@ describe("run box views", () => {
 		const { core, service, path, root } = await box(undefined, { searchPaths: 3 });
 		const io = await Client.open(path);
 		expect((await io.hello("io", BOX_PASS, EXEC, VIEW)).kind).toBe(Kind.helloOk);
-		// Three change sets, a feed page each: the second takes the view to four paths, and no third page is asked.
 		core.feedPage = 1;
 		for (const [n, name] of ["a", "b", "c"].entries())
 			core.write(await storeFile(root, `docs/${name}.md`, name, n + 2));
@@ -1261,7 +1220,6 @@ describe("run box views", () => {
 		const { core, service, path, root } = await box(undefined, { searchPaths: 2 });
 		const io = await Client.open(path);
 		expect((await io.hello("io", BOX_PASS, EXEC, VIEW)).kind).toBe(Kind.helloOk);
-		// One page: a new path (three in all), then an access change; the listing again would fail at its first page.
 		core.write(await storeFile(root, "docs/more.md", "more", 2));
 		core.authority(() => false);
 		const failing = Promise.reject(new Error("The core did not answer"));
@@ -1286,7 +1244,6 @@ describe("run box views", () => {
 	it("counts a run view's trees while they are listed: distinct views at once, a listing again, and hellos that join", async () => {
 		const VIEW2 = "3a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4e";
 		const PASS2 = "boxpass_9876543210-abcdefghijklmnopqrstuvwx";
-		// Two views of four paths each (listed two a page), where the node's run views may hold six: one is served.
 		const root = await tempdir();
 		const core = new FakeCore();
 		core.seed([
@@ -1310,7 +1267,6 @@ describe("run box views", () => {
 		const bodies = (await answers).map((a) => (a.kind === Kind.helloOk ? "served" : (a.body.message as string)));
 		expect(bodies.filter((b) => b === "served")).toHaveLength(1);
 		expect(bodies.filter((b) => b.startsWith("SEARCH_FULL: "))).toHaveLength(1);
-		// A listing again holds the old tree and the new one at once: a view of two paths where three fit is closed by it.
 		const clock = { now: Date.now() };
 		const again = await box(clock, { searchPaths: 3, reloadMs: 1_000 });
 		const io = await Client.open(again.path);
@@ -1330,8 +1286,6 @@ describe("run box views", () => {
 			code: "VIEW_CLOSED",
 			message: expect.stringMatching(/^SEARCH_FULL: /),
 		});
-		// Two hellos at once on a view too large for the node: neither is served, the one that joined while it was
-		// listed included.
 		const small = await box(undefined, { searchPaths: 1 });
 		const a = await Client.open(small.path);
 		const b = await Client.open(small.path);
@@ -1364,11 +1318,9 @@ describe("run box views", () => {
 		const io = await Client.open(path);
 		expect((await io.hello("io", BOX_PASS, EXEC, VIEW)).kind).toBe(Kind.helloOk);
 		const search = { query: "plan", path: "", glob: null, namesOnly: false, caseSensitive: false, after: null };
-		// One chunk of docs/plan.md is missing: the file is passed over and counted, and the page goes on.
 		await rm(join(root, PROFILE, hashOf("plan")));
 		io.send(Kind.search, search);
 		expect((await io.json()).body).toMatchObject({ hits: [], searched: 0, unreadable: 1, next: null });
-		// No profile folder at all (a share that is not mounted shows an empty mountpoint): nothing can be read now.
 		await rm(join(root, PROFILE), { recursive: true });
 		io.send(Kind.search, search);
 		expect((await io.json()).body.code).toBe("UNAVAILABLE");
@@ -2237,5 +2189,164 @@ describe("SupabaseFolderCore paging and oversized fallback", () => {
 		core.write(await storeFile(root, "beta.txt", Buffer.from("b"), 2));
 		await adaptive.service.poll();
 		expect(adaptive.service.currentPollMs).toBe(20);
+	});
+
+	it("retries idempotent POST on reused-socket reset, fast-rejects oversized Content-Length, and rejects truncated closes", async () => {
+		let mode: "reset-reused" | "oversized" | "truncated" = "reset-reused";
+		let connections = 0;
+		const server = createHttpServer((req, res) => {
+			if (mode === "reset-reused") {
+				const sock = req.socket as Socket & { served?: number };
+				sock.served = (sock.served ?? 0) + 1;
+				if (sock.served > 1) {
+					req.socket.destroy();
+					return;
+				}
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end('{"ok":true}');
+				return;
+			}
+			if (mode === "oversized") {
+				res.writeHead(200, { "content-length": "4096" });
+				res.flushHeaders();
+				return;
+			}
+			res.writeHead(200, { "content-length": "100" });
+			res.write("partial");
+			res.flushHeaders();
+			setTimeout(() => req.socket.destroy(), 15);
+		});
+		server.on("connection", () => {
+			connections++;
+		});
+		await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+		cleanup.push(async () => {
+			server.closeAllConnections();
+			await new Promise<void>((resolve) => server.close(() => resolve()));
+		});
+		const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+		const transport = createNodeTransport();
+		cleanup.push(() => transport.close());
+
+		const warm = await transport.request(
+			new URL(`${origin}/rpc`),
+			{ method: "POST", idempotent: true, headers: {}, body: "{}" },
+			1024,
+			AbortSignal.timeout(5_000),
+		);
+		expect(warm.status).toBe(200);
+		const before = connections;
+		const retried = await transport.request(
+			new URL(`${origin}/rpc`),
+			{ method: "POST", idempotent: true, headers: {}, body: "{}" },
+			1024,
+			AbortSignal.timeout(5_000),
+		);
+		expect(retried.status).toBe(200);
+		expect(connections).toBe(before + 1);
+
+		mode = "oversized";
+		const oversizedTransport = createNodeTransport();
+		cleanup.push(() => oversizedTransport.close());
+		await expect(
+			oversizedTransport.request(
+				new URL(`${origin}/big`),
+				{ method: "GET", headers: {} },
+				1024,
+				AbortSignal.timeout(2_000),
+			),
+		).rejects.toBeInstanceOf(ResponseTooLargeError);
+
+		mode = "truncated";
+		const truncatedTransport = createNodeTransport();
+		cleanup.push(() => truncatedTransport.close());
+		await expect(
+			truncatedTransport.request(
+				new URL(`${origin}/trunc`),
+				{ method: "GET", headers: {} },
+				1024,
+				AbortSignal.timeout(2_000),
+			),
+		).rejects.toThrow();
+	});
+
+	it("validates 4-key receipts strictly, populates updatedAtMs, and closes DataDoor on FolderService.stop()", async () => {
+		const updatedAt = "2026-10-17T12:34:56.000Z";
+		const validReceipt = {
+			resourceId: "aaaaaaaa-0000-4000-8000-000000000001",
+			resourceRevision: 2,
+			grantId: null,
+			grantRevision: null,
+		};
+		const page = parseListPage({
+			schema: "qorpera.folder-list/v1",
+			asOfSeq: 1,
+			entries: [
+				{
+					path: "doc.txt",
+					kind: "file",
+					version: v(1),
+					bytes: 4,
+					manifestSha256: "a".repeat(64),
+					fileSha256: "b".repeat(64),
+					updatedAt,
+					authority: validReceipt,
+				},
+			],
+		});
+		expect(page.entries[0]?.updatedAtMs).toBe(Date.parse(updatedAt));
+		expect(page.entries[0]?.authority).toEqual(validReceipt);
+		expect(() =>
+			parseListPage({
+				schema: "qorpera.folder-list/v1",
+				asOfSeq: 1,
+				entries: [
+					{
+						path: "doc.txt",
+						kind: "file",
+						version: v(1),
+						bytes: 4,
+						manifestSha256: "a".repeat(64),
+						fileSha256: "b".repeat(64),
+						authority: { ...validReceipt, extra: 1 },
+					},
+				],
+			}),
+		).toThrow();
+		expect(() =>
+			parseListPage({
+				schema: "qorpera.folder-list/v1",
+				asOfSeq: 1,
+				entries: [
+					{
+						path: "doc.txt",
+						kind: "file",
+						version: v(1),
+						bytes: 4,
+						manifestSha256: "a".repeat(64),
+						fileSha256: "b".repeat(64),
+						authority: { resourceId: validReceipt.resourceId, resourceRevision: 2, grantId: null },
+					},
+				],
+			}),
+		).toThrow();
+
+		const root = await tempdir();
+		const core = new FakeCore();
+		let doorClosed = 0;
+		const service = new FolderService({
+			core,
+			objects: new NasObjects({ root, cacheBytes: 1024 * 1024 }),
+			grants: grants(),
+			dataDoor: {
+				call: async () => ({ ok: true, status: 200, body: Buffer.alloc(0) }),
+				close: () => {
+					doorClosed++;
+				},
+			},
+			log: () => undefined,
+		});
+		service.stop();
+		expect(doorClosed).toBe(1);
 	});
 });

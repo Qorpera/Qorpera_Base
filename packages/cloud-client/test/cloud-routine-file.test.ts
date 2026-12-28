@@ -308,9 +308,35 @@ describe("the settings an edit changes", () => {
 		const ownChanges = routineFileSettings(parse(ownSource), edit);
 		expect(ownChanges).not.toHaveProperty("quiet_timezone");
 		expect(parse(setCompanyStateSettings(ownSource, ownChanges)).quiet).toEqual(own);
-		// The zone as it was: nothing about quiet hours either.
 		expect(routineFileSettings(parse(source), { ...edit, timezone: "Europe/Copenhagen" })).not.toHaveProperty(
 			"quiet_timezone",
 		);
+	});
+
+	it("round-trips window routine months as unquoted numbers through setCompanyStateSettings", () => {
+		const before = file({
+			trigger: { when: "window", minutes: 60, from: "08:00", to: "17:00", days: ["mon"], months: [1, 2] },
+			timezone: "UTC",
+		});
+		const source = text(before);
+		const edit = {
+			title: before.title,
+			trigger: {
+				when: "window",
+				minutes: 60,
+				from: "08:00",
+				to: "17:00",
+				days: ["mon"],
+				months: [3, 6, 12],
+			} as const,
+			timezone: "UTC",
+			reply: before.reply,
+		};
+		const changes = routineFileSettings(parse(source), edit);
+		expect(changes).toEqual({ months: [3, 6, 12] });
+		const updated = setCompanyStateSettings(source, changes);
+		expect(updated).toContain("months: [3, 6, 12]");
+		expect(parse(updated).trigger).toEqual(edit.trigger);
+		expect(() => setCompanyStateSettings(source, { months: [1.5] })).toThrow("whole numbers");
 	});
 });

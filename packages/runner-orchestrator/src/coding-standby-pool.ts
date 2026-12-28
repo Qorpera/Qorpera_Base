@@ -5,7 +5,8 @@ import type { LxdClient, LxdCreateInstanceRequest, LxdImageClient, LxdStandbyCli
 export const CODING_STANDBY_SCHEMA = "qorpera.coding-standby/v1";
 export const CODING_STANDBY_VM_PREFIX = "qorpera-coding-standby-";
 export const CODING_STANDBY_VM_NAME = /^qorpera-coding-standby-[0-9a-f]{24}$/;
-export const CODING_STANDBY_MAX_POOL_SIZE = 8;
+export const CODING_STANDBY_MAX_POOL_SIZE = 32;
+export const CODING_STANDBY_CONCURRENCY = 2;
 export const CODING_STANDBY_DEFAULT_MAX_FINGERPRINTS = 4;
 
 const HEX_64 = /^[0-9a-f]{64}$/;
@@ -344,7 +345,8 @@ export class CodingStandbyPool {
 			.map(([fp]) => fp);
 		for (const fp of candidates) {
 			this.#ensureReplenished(fp);
-			if (this.#provisions.size >= 1 || this.#totalAllocated() >= this.#standbyPoolSize) break;
+			if (this.#provisions.size >= CODING_STANDBY_CONCURRENCY || this.#totalAllocated() >= this.#standbyPoolSize)
+				break;
 		}
 	}
 
@@ -353,7 +355,7 @@ export class CodingStandbyPool {
 		if (!this.#activeFingerprints.has(imageFingerprint)) return;
 		if (this.#retryTimers.has(imageFingerprint)) return;
 		if (this.#totalAllocated() >= this.#standbyPoolSize) return;
-		if (this.#provisions.size >= 1) return;
+		if (this.#provisions.size >= CODING_STANDBY_CONCURRENCY) return;
 		this.#launchProvision(imageFingerprint);
 	}
 

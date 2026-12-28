@@ -7,16 +7,19 @@ import {
 	parseCompanyObjectGcWorkerJob,
 	parseCompanyStorageDeletions,
 	parseFolderObjectGcClaim,
+	parseMemberChatImageGcClaim,
 	resolveArtifactGcWorkerAuthorization,
 	runCompanyObjectGcWorkerJob,
 	runCompanyStorageDeletions,
 	runFolderObjectGc,
+	runMemberChatImageGc,
 	reconcileAuthorizedArtifactGcWorkerObjects,
 	type CompanyObjectGcWorkerStore,
 	type CompanyStorageDeletion,
 	type CompanyStorageDeletionStore,
 	type FolderObjectGcClaim,
 	type FolderObjectGcStore,
+	type MemberChatImageGcStore,
 } from "./artifact-gc-worker.ts";
 
 const profileId = "9ec79fc8-a1a7-4eb6-a764-4bc704d4103f";
@@ -232,7 +235,7 @@ describe("artifact cleanup worker", () => {
 		);
 	});
 
-	it("reclaims an unreferenced company object only after renewing its profile lease", async () => {
+	it("reclaims an unreferenced company object without a redundant immediate lease renewal", async () => {
 		const parsed = parseCompanyObjectGcWorkerJob({
 			profile_id: profileId,
 			lease_id: leaseId,
@@ -270,7 +273,7 @@ describe("artifact cleanup worker", () => {
 			),
 			{ claimed: 1, completed: 1, failed: 0 },
 		);
-		assert.deepEqual(events, ["renew", `remove:${profileId}/${firstSha256}`, "complete"]);
+		assert.deepEqual(events, [`remove:${profileId}/${firstSha256}`, "complete"]);
 	});
 
 	it("releases a company object lease after storage failure", async () => {
@@ -580,5 +583,100 @@ describe("folder object cleanup (C1D §9.10)", () => {
 		const fake = fakeFolder({ objects: [claimed(firstSha256, { leaseId })] });
 		await assert.rejects(runFolderObjectGc(fake.store, folderLease), /lease/);
 		assert.equal(fake.calls.filter((call) => call.startsWith("collect")).length, 0);
+	});
+
+	it("collects folder objects with bounded concurrency and halts remaining work on busy", async () => {
+		const objects = Array.from({ length: 8 }, (_, idx) => claimed((idx + 1).toString(16).padStart(64, "0")));
+		let active = 0;
+		let peak = 0;
+		let started = 0;
+		const store: FolderObjectGcStore = {
+			enabled: async () => true,
+			sweep: async () => 0,
+			claim: async () => claim(...objects),
+			collect: async (object, signal) => {
+				started += 1;
+				active += 1;
+				peak = Math.max(peak, active);
+				await new Promise((resolve) => setTimeout(resolve, 10));
+				active -= 1;
+				if (signal?.aborted) return "busy";
+				if (object.sha256.endsWith("4")) return "busy";
+				return "removed";
+			},
+		};
+		const result = await runFolderObjectGc(store, folderLease, {
+			sweep: 25,
+			claim: 25,
+			budgetMs: 60_000,
+			concurrency: 3,
+		});
+		assert.equal(peak, 3);
+		assert.equal(result.stopped, true);
+		assert.ok(started < objects.length, `expected halt on busy, started ${started}`);
+	});
+});
+
+describe("member chat image cleanup", () => {
+	const pathA = `${profileId}/${profileId}/${leaseId}/${firstSha256}.png`;
+	const pathB = `${profileId}/${profileId}/${leaseId}/${secondSha256}.jpg`;
+	const pathC = `${profileId}/${profileId}/${leaseId}/${"c".repeat(64)}.webp`;
+
+	it("validates member chat image claims tightly", () => {
+		assert.deepEqual(parseMemberChatImageGcClaim([pathA, pathB]), [pathA, pathB]);
+		assert.deepEqual(parseMemberChatImageGcClaim([]), []);
+		for (const bad of [
+			null,
+			"not-an-array",
+			[""],
+			[`/${pathA}`],
+			[`${profileId}/../${firstSha256}.png`],
+			[`${pathA}\u0000`],
+			["x".repeat(257)],
+			[pathA, pathA],
+			Array.from({ length: 101 }, (_, idx) => `${profileId}/${idx}.png`),
+		]) {
+			assert.throws(() => parseMemberChatImageGcClaim(bad));
+		}
+	});
+
+	it("removes claimed images in batches and marks deletions complete, isolating chunk failures", async () => {
+		const removedBatches: string[][] = [];
+		const completedBatches: string[][] = [];
+		let batchIndex = 0;
+		const store: MemberChatImageGcStore = {
+			claim: async () => [pathA, pathB, pathC],
+			remove: async (paths) => {
+				batchIndex += 1;
+				if (batchIndex === 2) throw new Error("storage blip");
+				removedBatches.push(paths);
+			},
+			complete: async (paths) => {
+				completedBatches.push(paths);
+				return paths.length;
+			},
+		};
+		const result = await runMemberChatImageGc(store, { limit: 100, batchSize: 2, budgetMs: 10_000 });
+		assert.deepEqual(result, { claimed: 3, removed: 2, failed: 1 });
+		assert.deepEqual(removedBatches, [[pathA, pathB]]);
+		assert.deepEqual(completedBatches, [[pathA, pathB]]);
+	});
+
+	it("defers remaining batches once its time budget is spent", async () => {
+		let clock = 0;
+		const store: MemberChatImageGcStore = {
+			claim: async () => [pathA, pathB, pathC],
+			remove: async () => {
+				clock += 1_000;
+			},
+			complete: async (paths) => paths.length,
+		};
+		const result = await runMemberChatImageGc(store, {
+			limit: 100,
+			batchSize: 1,
+			budgetMs: 2_000,
+			now: () => clock,
+		});
+		assert.deepEqual(result, { claimed: 3, removed: 2, failed: 0, deferred: true });
 	});
 });

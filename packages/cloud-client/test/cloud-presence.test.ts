@@ -554,4 +554,152 @@ describe("shared browser presence", () => {
 		}
 		expect(f.unregister).toHaveBeenCalledTimes(1);
 	});
+
+	it("waits for an in-flight stop() channel removal before opening a replacement channel on the same profile", async () => {
+		const f = fixture();
+		const pendingRemoval = deferred<string>();
+		const order: string[] = [];
+		f.channel.mockImplementation(() => {
+			const value = new Channel();
+			f.channels.push(value);
+			order.push(`channel-${f.channels.length}`);
+			return value as unknown as RealtimeChannel;
+		});
+		f.remove.mockImplementationOnce(() => {
+			order.push("remove-start");
+			return pendingRemoval.promise.then((status) => {
+				order.push("remove-done");
+				return status;
+			});
+		});
+
+		const first = f.join();
+		await vi.waitFor(() => expect(f.channels).toHaveLength(1));
+		const stopping = first.stop();
+		await vi.waitFor(() => expect(order).toContain("remove-start"));
+
+		const second = f.join();
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		expect(f.channels).toHaveLength(1);
+
+		pendingRemoval.resolve("ok");
+		await stopping;
+		await vi.waitFor(() => expect(f.channels).toHaveLength(2));
+		expect(order.indexOf("remove-done")).toBeGreaterThan(-1);
+		expect(order.indexOf("channel-2")).toBeGreaterThan(order.indexOf("remove-done"));
+		await second.stop();
+	});
+
+	it("leaves another live handle's channel alone while retrying abandoned removals on join", async () => {
+		const f = fixture();
+		const first = f.join();
+		await vi.waitFor(() => expect(f.channels).toHaveLength(1));
+		const firstChannel = f.channels[0];
+
+		const concurrent = f.join();
+		await vi.waitFor(() => expect(f.channels).toHaveLength(2));
+		expect(f.remove).not.toHaveBeenCalled();
+
+		await concurrent.stop();
+		expect(f.remove).toHaveBeenCalledTimes(1);
+		expect(f.remove).toHaveBeenCalledWith(f.channels[1]);
+
+		f.remove.mockResolvedValueOnce("timed out");
+		await first.stop();
+		expect(f.remove).toHaveBeenCalledTimes(2);
+		expect(f.remove).toHaveBeenLastCalledWith(firstChannel);
+
+		const afterAbandoned = f.join();
+		await vi.waitFor(() => expect(f.channels).toHaveLength(3));
+		expect(f.remove).toHaveBeenCalledTimes(3);
+		expect(f.remove).toHaveBeenLastCalledWith(firstChannel);
+		await afterAbandoned.stop();
+	});
+
+	it("memoizes verified presence entries across unchanged syncs and rejects non-canonical base64 padding", async () => {
+		const fresh = generateKeyPairSync("ed25519");
+		const freshPublicKey = fresh.publicKey.export({ type: "spki", format: "der" }).toString("base64");
+		const payload = new TextEncoder().encode("padding check");
+		const validSig = sign(null, payload, fresh.privateKey).toString("base64");
+		const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+		const lastIdx = alphabet.indexOf(validSig[85]!);
+		const nonCanonicalSig = `${validSig.slice(0, 85)}${alphabet[lastIdx ^ 1]}==`;
+		expect(await PresenceSignatures.verify(freshPublicKey, payload, validSig)).toBe(true);
+		expect(await PresenceSignatures.verify(freshPublicKey, payload, nonCanonicalSig)).toBe(false);
+
+		const f = fixture();
+		const verifySpy = vi.spyOn(PresenceSignatures, "verify");
+		const handle = f.join();
+		try {
+			await vi.waitFor(() => expect(f.channels).toHaveLength(1));
+			const c = f.channels[0];
+			c.status("SUBSCRIBED");
+			c.state = { [remoteId]: [signed("open_thread", 1, "legal-agent")] };
+			c.sync();
+			await vi.waitFor(() => expect(f.members).toHaveBeenCalledOnce());
+			expect(verifySpy).toHaveBeenCalledTimes(1);
+
+			c.sync();
+			c.sync();
+			c.sync();
+			await new Promise((resolve) => setTimeout(resolve, 20));
+			expect(verifySpy).toHaveBeenCalledTimes(1);
+
+			c.state = { [remoteId]: [signed("open_thread", 2, "sales-agent")] };
+			c.sync();
+			await vi.waitFor(() => expect(f.members).toHaveBeenCalledTimes(2));
+			expect(verifySpy).toHaveBeenCalledTimes(2);
+
+			const later = Date.now() + 61_000;
+			vi.spyOn(Date, "now").mockReturnValue(later);
+			f.list.mockResolvedValueOnce([]);
+			c.sync();
+			await vi.waitFor(() => expect(f.members).toHaveBeenCalledTimes(3));
+			expect(f.members.mock.calls[2]?.[0]).toEqual([]);
+		} finally {
+			await handle.stop();
+		}
+	});
+
+	it("does not run heartbeat registrations during initial register failure backoff and backs off when channel cleanup keeps failing", async () => {
+		vi.useFakeTimers();
+		const f = fixture();
+		const secondRegister = deferred<HostedPresenceIdentity>();
+		f.register.mockRejectedValueOnce(new Error("offline")).mockReturnValueOnce(secondRegister.promise);
+		const handle = f.join();
+		try {
+			await vi.waitFor(() => expect(f.register).toHaveBeenCalledTimes(1));
+			await vi.advanceTimersByTimeAsync(1_100);
+			await vi.waitFor(() => expect(f.register).toHaveBeenCalledTimes(2));
+			await vi.advanceTimersByTimeAsync(180_000);
+			expect(f.register).toHaveBeenCalledTimes(2);
+			expect(f.channels).toHaveLength(0);
+			secondRegister.resolve(identity);
+			await vi.waitFor(() => expect(f.channels).toHaveLength(1));
+			f.channels[0]!.status("SUBSCRIBED");
+			await vi.advanceTimersByTimeAsync(60_000);
+			expect(f.register).toHaveBeenCalledTimes(3);
+		} finally {
+			secondRegister.resolve(identity);
+			await handle.stop();
+		}
+
+		const f2 = fixture();
+		const first = f2.join();
+		await vi.waitFor(() => expect(f2.channels).toHaveLength(1));
+		f2.remove.mockResolvedValueOnce("timed out").mockResolvedValueOnce("timed out").mockResolvedValue("ok");
+		await first.stop();
+		expect(f2.remove).toHaveBeenCalledTimes(1);
+
+		const second = f2.join();
+		try {
+			await vi.waitFor(() => expect(f2.remove).toHaveBeenCalledTimes(2));
+			expect(f2.channels).toHaveLength(1);
+			await vi.advanceTimersByTimeAsync(1_100);
+			await vi.waitFor(() => expect(f2.remove).toHaveBeenCalledTimes(3));
+			await vi.waitFor(() => expect(f2.channels).toHaveLength(2));
+		} finally {
+			await second.stop();
+		}
+	});
 });

@@ -20,10 +20,6 @@ verify_enabled = true
 [functions.profile-invitation-email]
 verify_jwt = false
 
-# Called by pg_cron with a Supabase secret key, which it checks itself (like the invitation worker).
-[functions.computer-hour-notices]
-verify_jwt = false
-
 # The cleanup worker accepts a modern non-JWT Supabase secret key through its
 # own exact-key boundary. The platform JWT gate cannot
 # parse sb_secret keys, so it is disabled here and the handler remains the
@@ -76,4 +72,10 @@ verify_jwt = false
 # Company sites: public, at https://sites.qorpera.com/<slug>/ through the sites host's front. Visitors carry no JWT:
 # a site's password page, then a session token in the path, which the database checks.
 [functions.site-serve]
+verify_jwt = false
+
+[functions.phone-call-dispatch]
+verify_jwt = false
+
+[functions.phone-call-webhook]
 verify_jwt = false

@@ -49,6 +49,7 @@ const isRoutine = (path: string) =>
 export interface FolderWriterRoutineState {
 	readonly status: "paused" | "expired";
 	readonly pauseReason: string | null;
+	readonly refusal?: string | null;
 }
 
 /** A save the fake hook decides other than "saved": a structured file's rule, as F2's hooks word it. */
@@ -133,9 +134,6 @@ export async function folderWriterFixture(
 		if (!parsed?.ok || parsed.file.kind !== "routine") throw new Error("Fixture routine does not parse");
 		return parsed.file;
 	};
-	// A routine change is delegation: saved only with the review recorded for exactly this change set.
-	const reviewed = (args: Record<string, unknown>, units: Record<string, unknown>[]) =>
-		typeof args.p_review_id === "string" && reviews.get(args.p_review_id) === JSON.stringify(units);
 	let seq = 1;
 	let tick = 0;
 	const now = () =>
@@ -363,7 +361,6 @@ export async function folderWriterFixture(
 						const into = to.split("/").slice(0, -1).join("/");
 						if (into !== "" && !folders.has(into))
 							return { ...moved, outcome: "refused", reason: "parent_missing" };
-						if (!reviewed(args, units)) return { ...moved, outcome: "denied", reason: "review_required" };
 						const renamed = (path: string) =>
 							path === from ? to : path.startsWith(`${from}/`) ? `${to}${path.slice(from.length)}` : null;
 						for (const map of [files, links] as Map<string, unknown>[])
@@ -440,7 +437,6 @@ export async function folderWriterFixture(
 						const inside = (candidate: string) => candidate.startsWith(`${path}/`);
 						if ([...files.keys(), ...folders].some(inside) && (unit.asOfSeq as number) < seq)
 							return { ...base, outcome: "conflict", reason: "unseen_change" };
-						if (!reviewed(args, units)) return { ...base, outcome: "denied", reason: "review_required" };
 						folders.delete(path);
 						folderVersions.delete(path);
 						return { ...base, outcome: "saved", version: randomUUID() };
@@ -449,8 +445,6 @@ export async function folderWriterFixture(
 						const current = files.get(path) ?? links.get(path);
 						if (current?.version !== unit.expectedVersion)
 							return { ...base, outcome: "conflict", reason: current ? "version_changed" : "missing" };
-						// A deletion is reviewed (C1B §6).
-						if (!reviewed(args, units)) return { ...base, outcome: "denied", reason: "review_required" };
 						files.delete(path);
 						links.delete(path);
 						routineStates.delete(path.slice(ROUTINES.length + 1, -3));
@@ -486,28 +480,6 @@ export async function folderWriterFixture(
 						const key = path.slice(ROUTINES.length + 1, -3);
 						const next = routineOf(path, bytesBySha.get((unit.file as CloudCompanyFolderFile).fileSha256));
 						const previous = current ? routineOf(path, bytesBySha.get(current.file.fileSha256)) : null;
-						// Delegation, except a dynamic routine's decision: a new at, effort or reply, or its conclusion.
-						const without = (routine: RoutineFile, keys: readonly string[]) =>
-							JSON.stringify(
-								Object.fromEntries(Object.entries(routine).filter(([name]) => !keys.includes(name))),
-							);
-						const decision =
-							options.decisionRoutineId !== undefined &&
-							previous?.id === options.decisionRoutineId &&
-							previous.trigger.when === "once" &&
-							((next.status === "active" &&
-								next.trigger.when === "once" &&
-								without(next, ["trigger", "effort", "reply"]) ===
-									without(previous, ["trigger", "effort", "reply"])) ||
-								(next.status === "concluded" &&
-									without(next, ["status", "conclusion"]) === without(previous, ["status", "conclusion"])));
-						if (!decision && !reviewed(args, units))
-							return { ...base, outcome: "denied", reason: "review_required" };
-						// SQL's resume rule: a paid save of the active file, unchanged, ends the platform's pause, and a paid edit
-						// that makes a new version (a new title, instructions, trigger with its time zone and reply, or effort)
-						// ends a wait for a login; any other edit keeps the pause. A change of the file's status overrides, and so
-						// does a changed routine over an ended one. An archive's pause ends once the agent is active again, which
-						// the fixture's agent always is.
 						const state = routineStates.get(key);
 						const same = JSON.stringify(next) === JSON.stringify(previous);
 						const version = (routine: RoutineFile | null) =>
@@ -522,9 +494,13 @@ export async function folderWriterFixture(
 							]);
 						const platform =
 							state?.status === "paused" &&
-							["member", "authorization_failed", "needs_model_account", "agent_archived"].includes(
-								state.pauseReason ?? "",
-							);
+							[
+								"member",
+								"authorization_failed",
+								"needs_model_account",
+								"agent_archived",
+								"provider_refused",
+							].includes(state.pauseReason ?? "");
 						if (previous && next.status !== previous.status) routineStates.delete(key);
 						else if (
 							platform &&
@@ -636,6 +612,7 @@ export async function folderWriterFixture(
 							version: 1,
 							status: state?.status ?? routine.status,
 							pauseReason: state ? state.pauseReason : routine.status === "paused" ? "agent" : null,
+							...(state?.refusal === undefined ? {} : { refusal: state.refusal }),
 							title: routine.title,
 							trigger: { id: "file", kind: "schedule" },
 							effort: routine.effort,

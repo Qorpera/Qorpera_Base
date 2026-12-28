@@ -3,6 +3,7 @@ use qorpera_web_router::dns_verify::{default_dns_servers, spawn_dns_verifier};
 use qorpera_web_router::postgres_sync::spawn_postgres_sync;
 use qorpera_web_router::routes::EdgeSnapshot;
 use qorpera_web_router::server::{BoundServers, RouterConfig, RouterState};
+use qorpera_web_router::telemetry::spawn_telemetry_flusher;
 use std::env;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -10,6 +11,10 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use tracing::info;
+
+const DEFAULT_WAKE_TIMEOUT_MS: u64 = 40_000;
+const MIN_WAKE_TIMEOUT_MS: u64 = 1_000;
+const MAX_WAKE_TIMEOUT_MS: u64 = 180_000;
 
 fn main() {
     let default_threads = std::thread::available_parallelism()
@@ -85,6 +90,12 @@ async fn async_main() {
     let app_host_url = env::var("QORPERA_WEB_APP_HOST_URL").ok().filter(|v| !v.trim().is_empty());
     let database_url = read_secret("QORPERA_WEB_ROUTER_DATABASE_URL", "QORPERA_WEB_ROUTER_DATABASE_URL_FILE").ok();
 
+    let wake_timeout_ms = env::var("QORPERA_WEB_WAKE_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(DEFAULT_WAKE_TIMEOUT_MS)
+        .clamp(MIN_WAKE_TIMEOUT_MS, MAX_WAKE_TIMEOUT_MS);
+
     let cfg = RouterConfig {
         public_bind,
         internal_bind,
@@ -102,14 +113,15 @@ async fn async_main() {
         unlock_limit_rps: 0.2,
         unlock_limit_burst: 5.0,
         app_host_url,
-        wake_timeout: Duration::from_secs(15),
+        wake_timeout: Duration::from_millis(wake_timeout_ms),
         dns_servers: dns_servers.clone(),
         database_url: database_url.clone(),
         auth_backend: None,
     };
 
     let blobs = Arc::new(BlobStore::new(blob_root, max_cache_bytes, max_blob_bytes));
-    let state = Arc::new(RouterState::new(blobs, EdgeSnapshot::default(), &cfg));
+    let web_origins = qorpera_web_router::server::parse_web_origins(env::var("QORPERA_WEB_ORIGINS").ok().as_deref());
+    let state = Arc::new(RouterState::new(blobs, EdgeSnapshot::default(), &cfg).with_web_origins(web_origins));
 
     let (dns_tx, dns_rx) = mpsc::channel::<()>(8);
     let dns_interval_sec: u64 = env::var("QORPERA_WEB_DNS_POLL_SEC")
@@ -124,15 +136,29 @@ async fn async_main() {
         dns_rx,
     );
 
-    if let Some(db_url) = database_url {
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let telemetry_handle = if let Some(ref db_url) = database_url {
         spawn_postgres_sync(
-            db_url,
+            db_url.clone(),
             Arc::clone(&state.routes),
             Arc::clone(&state.ready),
             Duration::from_secs(60),
             Some(dns_tx),
         );
-    }
+        let flush_sec: u64 = env::var("QORPERA_WEB_TELEMETRY_FLUSH_SEC")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(30);
+        Some(spawn_telemetry_flusher(
+            db_url.clone(),
+            Arc::clone(&state.telemetry),
+            Duration::from_secs(flush_sec.max(5)),
+            shutdown_rx.clone(),
+        ))
+    } else {
+        None
+    };
 
     let bound = BoundServers::bind(&cfg, Arc::clone(&state))
         .await
@@ -142,7 +168,6 @@ async fn async_main() {
         internal_addr = %bound.internal_addr,
         "qorpera-web-router listening"
     );
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (pub_handle, int_handle) = bound.spawn_with_shutdown(shutdown_rx.clone());
     #[cfg(unix)]
     let unix_handle = env::var("QORPERA_WEB_ROUTER_PUBLIC_UNIX")
@@ -168,6 +193,9 @@ async fn async_main() {
         let _ = int_handle.await;
     })
     .await;
+    if let Some(handle) = telemetry_handle {
+        let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
+    }
     #[cfg(unix)]
     if let Some((path, h)) = unix_handle {
         let _ = tokio::time::timeout(Duration::from_secs(2), h).await;

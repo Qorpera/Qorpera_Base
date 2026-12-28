@@ -235,4 +235,51 @@ describe("NodeWebSocket framing and close cleanup", () => {
 			if (probe) clearInterval(probe);
 		}
 	});
+
+	it("resolves connect before delivering frames piggybacked on the HTTP 101 response head", async () => {
+		const sockets = new Set<Socket>();
+		const server = createServer((_req, res) => {
+			res.writeHead(426).end();
+		});
+		server.on("upgrade", (req, socket: Socket) => {
+			sockets.add(socket);
+			socket.once("close", () => sockets.delete(socket));
+			const key = String(req.headers["sec-websocket-key"] ?? "");
+			const accept = createHash("sha1").update(`${key}${ACCEPT_GUID}`).digest("base64");
+			const headers = Buffer.from(
+				`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
+				"utf8",
+			);
+			const piggybackedText = encodeServerFrame(0x1, Buffer.from("hello-head", "utf8"));
+			const piggybackedClose = encodeServerFrame(0x8, Buffer.from([0x03, 0xe8]));
+			socket.write(Buffer.concat([headers, piggybackedText, piggybackedClose]));
+		});
+		await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+		servers.push(
+			() =>
+				new Promise<void>((resolve) => {
+					for (const socket of sockets) socket.destroy();
+					server.close(() => resolve());
+				}),
+		);
+		const address = server.address() as AddressInfo;
+		const url = new URL(`ws://127.0.0.1:${address.port}/ws`);
+
+		let assigned: NodeWebSocket | undefined;
+		const seenMessages: string[] = [];
+		let closedAfterAssign = false;
+		let ws: NodeWebSocket | undefined;
+		ws = await NodeWebSocket.connect(url, {
+			message: (text) => {
+				if (ws && ws === assigned) seenMessages.push(text);
+			},
+			close: () => {
+				if (ws && ws === assigned) closedAfterAssign = true;
+			},
+		});
+		assigned = ws;
+
+		await vi.waitFor(() => expect(seenMessages).toEqual(["hello-head"]), { timeout: 3000 });
+		await vi.waitFor(() => expect(closedAfterAssign).toBe(true), { timeout: 3000 });
+	});
 });

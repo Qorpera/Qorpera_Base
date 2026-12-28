@@ -175,6 +175,56 @@ prove)
 	rm -rf $G
 	say "IMAGE PROVE DONE $LABEL"
 	;;
+converse)
+	LABEL=${1:?converse LABEL [--wait-ms N] SCENARIO...}
+	shift
+	WAIT=()
+	[[ ${1:-} == --wait-ms ]] && { WAIT=("--setenv=LONG_WAIT_MS=$2"); shift 2; }
+	K=/opt/qorpera-conv-proof
+	bash "$HERE/home-up.sh" | tail -2 || exit 1
+	bash "$HERE/conversation-proof.sh" "$LABEL" --bundle-only || exit 1
+	install -d -m 0755 $K/image
+	for part in qorpera-native-isolation-child.mjs qorpera-claude-home-shell.mjs; do
+		lxc file pull $S/opt/qorpera-runner/$part $K/image/$part </dev/null
+	done
+	npx esbuild "$HERE/key-probe-head.ts" --format=esm --target=node22 --log-level=warning --outfile=$K/image/probe-head.mjs
+	python3 "$HERE/image-probes.py" $K/image $K/src $K/image/probe-head.mjs || exit 1
+	rm -rf $K/image
+	SX rm -rf $K
+	tar -C /opt -cf - qorpera-conv-proof | lxc exec $S -- tar -C /opt --no-same-owner -xf -
+	SX sh -c "chown -R root:root $K && chmod -R a+rX,go-w $K && rm -f $K/tls/ca.key $K/tls/server.csr && echo 'the kit on the image:' && ls $K $K/src $K/tls $K/runtime"
+	SX sh -c "id $SLOT >/dev/null 2>&1 || useradd --system --no-create-home --home-dir /var/lib/qorpera-shared-execution/slots/0 --shell /usr/sbin/nologin $SLOT; usermod -aG qorpera-claude-box $SLOT"
+	SX sh -c "install -d -o root -g root -m 0711 /var/lib/qorpera-shared-execution /var/lib/qorpera-shared-execution/slots /var/lib/qorpera-shared-execution/slots/0 && install -d -o $SLOT -g $SLOT -m 0700 /var/lib/qorpera-shared-execution/slots/0/host && install -d -o root -g root -m 0700 /var/lib/qorpera-shared-execution/journals /var/lib/qorpera/identities /run/qorpera-shared-execution /etc/qorpera-folder /srv/qorpera-folder"
+	props_of() { python3 "$HERE/unit-props.py" "$REPO/deploy/shared-execution/$1" 0 | sed 's/^/-p\n/'; }
+	mapfile -t unit < <(props_of qorpera-shared-run-host@.service)
+	mapfile -t service < <(props_of qorpera-shared-execution.service)
+	BR=$(lxc network get lxdbr0 ipv4.address </dev/null | cut -d/ -f1)
+	G=/var/lib/c2i-gw
+	rm -rf $G
+	install -d -m 0700 $G
+	python3 "$HERE/gateway.py" $C2_HOME "$BR:18556" $G >$G/gateway.out 2>&1 &
+	GW=$!
+	for _ in $(seq 1 100); do grep -q READY $G/gateway.out 2>/dev/null && break; sleep 0.1; done
+	SX dmesg --clear
+	say "as the shared execution service (root):"
+	SX systemd-run --quiet --pipe --wait --collect "${service[@]}" /usr/bin/node --jitless $K/runtime/src/conversation-proof.bundle.mjs "$LABEL" host 2>&1
+	say "as a slot's host unit:"
+	SX systemd-run --quiet --pipe --wait --collect --uid=$SLOT --gid=$SLOT "${unit[@]}" /usr/bin/node $K/runtime/src/conversation-proof.bundle.mjs "$LABEL" host 2>&1
+	for SCENARIO in "$@"; do
+		say "IMAGE $SCENARIO start"
+		SX systemd-run --quiet --pipe --wait --collect --uid=$SLOT --gid=$SLOT \
+			--working-directory=/var/lib/qorpera-shared-execution/slots/0/host "${unit[@]}" \
+			-p ReadWritePaths=/var/lib/qorpera-shared-execution/slots/0/host --setenv=PROOF_GATEWAY="$BR:18556" "${WAIT[@]}" \
+			/usr/bin/node $K/runtime/src/conversation-proof.bundle.mjs "$LABEL" "$SCENARIO" 2>&1
+		say "IMAGE $SCENARIO end rc=$?"
+		SX sh -c "pgrep -u $SLOT -a && echo 'LEFT RUNNING'; dmesg | grep 'apparmor=\"DENIED\"' | grep -v systemd-detect-virt | sort | uniq -c | tail -5 | cut -c1-300; dmesg --clear; true"
+	done
+	kill -TERM $GW
+	wait $GW
+	rm -rf $G $K
+	SX rm -rf $K
+	say "IMAGE CONVERSE DONE $LABEL"
+	;;
 signin)
 	# The image's own Claude Code and isolation child, as the vault helper would run them (its unit's hardening).
 	install -d -m 0755 /opt/qorpera-c2i-proof
@@ -203,8 +253,8 @@ cleanup)
 		lxc delete --force $H </dev/null 2>/dev/null && echo "deleted $H"
 		lxc list -f csv -c n </dev/null | grep -x $H || echo "$H gone"
 	done
-	rm -rf /opt/qorpera-c2-proof /var/lib/c2-proof /run/c2-gw /var/lib/c2i-gw /opt/qorpera-c2i-proof /var/lib/c2i-proof $L /home/tester/lanes/agent-box-C2
-	ls -d /opt/qorpera-c2-proof /var/lib/c2-proof /run/c2-gw /var/lib/c2i-gw /opt/qorpera-c2i-proof /var/lib/c2i-proof $L /home/tester/lanes/agent-box-C2 2>&1 | sed 's/^/left: /'
+	rm -rf /opt/qorpera-c2-proof /var/lib/c2-proof /run/c2-gw /var/lib/c2i-gw /opt/qorpera-c2i-proof /var/lib/c2i-proof /opt/qorpera-conv-proof /var/tmp/conv-proof-parts $L /home/tester/lanes/agent-box-C2
+	ls -d /opt/qorpera-c2-proof /var/lib/c2-proof /run/c2-gw /var/lib/c2i-gw /opt/qorpera-c2i-proof /var/lib/c2i-proof /opt/qorpera-conv-proof /var/tmp/conv-proof-parts $L /home/tester/lanes/agent-box-C2 2>&1 | sed 's/^/left: /'
 	;;
 *)
 	echo "unknown step $STEP"

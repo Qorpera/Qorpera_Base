@@ -3,6 +3,7 @@ import {
 	compileIdentityTokensCss,
 	isUuid,
 	SURFACE_IDENTITY_CSS_MOUNT_PATH,
+	surfaceChangePaths,
 } from "@qorpera/contracts";
 import { CODE_FOLDER_ANY_SESSION, codeFolderRefuses } from "./code-folder-names.ts";
 import {
@@ -33,6 +34,7 @@ export interface CodeHostChangeRange {
 	readonly headSha: string;
 	readonly title: string;
 	readonly summary?: string;
+	readonly optionGroupKey?: string | null;
 }
 
 export class CodeHostChangeConflict extends CodeHostRefusal {
@@ -48,6 +50,7 @@ export interface CherryPickChangeUnitsInput {
 	readonly repository: CloudCodingRepository;
 	readonly changes: readonly CodeHostChangeRange[];
 	readonly expectMainSha?: string;
+	readonly reconciledCommitSha?: string;
 }
 
 export interface CherryPickChangeUnitsResult {
@@ -105,6 +108,7 @@ export type RebaseSessionChangesResult =
 export interface ComposePreviewTreeInput {
 	readonly repository: CloudCodingRepository;
 	readonly baseSha?: string;
+	readonly reconciledCommitSha?: string;
 	readonly exploration?: {
 		readonly sessionId: string;
 		readonly baseSha: string;
@@ -165,16 +169,42 @@ function assertChangeRange(value: CodeHostChangeRange): void {
 	}
 }
 
-async function prepareKeptArea(run: Run) {
-	const area = await run.prepare();
+async function prepareKeptArea(run: Run, options: { readOnly?: boolean } = {}) {
+	const area = await run.prepare(undefined, { readOnly: options.readOnly === true });
 	if (!area.seeded) throw new CodeHostRefusal("CODE_HOST_NOT_SEEDED", [run.area]);
-	if ((await run.ref(CODE_AREA_IN_QORPERA_REF)) === null) {
+	const base = `refs/heads/${run.repository.baseBranch}`;
+	const refs = await run.refsNamed([CODE_AREA_IN_QORPERA_REF, base]);
+	if (refs(CODE_AREA_IN_QORPERA_REF) === null) {
 		throw new CodeHostRefusal("CODE_HOST_AREA_FROM_GITHUB", [run.area]);
 	}
-	const base = `refs/heads/${run.repository.baseBranch}`;
-	const mainSha = await run.ref(base);
+	const mainSha = refs(base);
 	if (!mainSha) throw new CodeHostRefusal("CODE_HOST_AREA_NO_BASE", [base]);
 	return { area, base, mainSha };
+}
+
+async function prepareKeptBaseSha(
+	run: Run,
+	options: { readOnly?: boolean; skipMainRef?: boolean } = {},
+): Promise<string> {
+	const base = `refs/heads/${run.repository.baseBranch}`;
+	if (run.job.preparedKeptArea === run.area) {
+		if (options.skipMainRef) return "";
+		const mainSha = await run.ref(base);
+		if (!mainSha) throw new CodeHostRefusal("CODE_HOST_AREA_NO_BASE", [base]);
+		return mainSha;
+	}
+	const area = await run.prepare(undefined, { readOnly: options.readOnly === true });
+	if (!area.seeded) throw new CodeHostRefusal("CODE_HOST_NOT_SEEDED", [run.area]);
+	const refs = await run.refsNamed(
+		options.skipMainRef ? [CODE_AREA_IN_QORPERA_REF] : [CODE_AREA_IN_QORPERA_REF, base],
+	);
+	if (refs(CODE_AREA_IN_QORPERA_REF) === null) {
+		throw new CodeHostRefusal("CODE_HOST_AREA_FROM_GITHUB", [run.area]);
+	}
+	if (options.skipMainRef) return "";
+	const mainSha = refs(base);
+	if (!mainSha) throw new CodeHostRefusal("CODE_HOST_AREA_NO_BASE", [base]);
+	return mainSha;
 }
 
 async function treeOfCommit(run: Run, commitSha: string, errorCode: string): Promise<string> {
@@ -241,6 +271,36 @@ async function assertOrderedRange(run: Run, parentSha: string, headSha: string, 
 	}
 }
 
+// WHY: Batch multiple merge-base ancestry checks into one code-host shell exec to avoid M serial LXD exec round trips.
+async function assertOrderedRanges(
+	run: Run,
+	changes: readonly Pick<CodeHostChangeRange, "parentSha" | "headSha">[],
+	errorCode: string,
+): Promise<void> {
+	const pairs = changes.filter((change) => change.parentSha !== change.headSha);
+	if (pairs.length === 0) return;
+	if (pairs.length === 1) {
+		await assertOrderedRange(run, pairs[0]!.parentSha, pairs[0]!.headSha, errorCode);
+		return;
+	}
+	for (let start = 0; start < pairs.length; start += 28) {
+		const chunk = pairs.slice(start, start + 28);
+		const args: string[] = [run.layout.git, run.repo];
+		for (const pair of chunk) args.push(pair.parentSha, pair.headSha);
+		const res = await run.sh(
+			'git=$1; repo=$2; shift 2; while [ "$#" -ge 2 ]; do p=$1; h=$2; shift 2; "$git" --no-replace-objects --git-dir="$repo" merge-base --is-ancestor "$p" "$h"; rc=$?; if [ "$rc" -eq 1 ]; then printf "%s %s\\n" "$p" "$h"; exit 1; fi; if [ "$rc" -ne 0 ]; then exit 2; fi; done',
+			args,
+		);
+		if (res.status === 1) {
+			const [badParent = "", badHead = ""] = res.stdout.toString("latin1").trim().split(" ");
+			throw new CodeHostRefusal("CODE_HOST_INVALID_CHANGE_RANGE", [badParent, badHead]);
+		}
+		if (res.status !== 0) {
+			throw new CodeHostJobFailure(errorCode, tail(res.stderr));
+		}
+	}
+}
+
 async function assertAllCommits(run: Run, shas: readonly string[]): Promise<void> {
 	const unique = [...new Set(shas)];
 	if (unique.length === 0) return;
@@ -273,6 +333,75 @@ async function diffPathsBetween(run: Run, fromSha: string, toSha: string, errorC
 	return out.toString("utf8").split("\0").filter(Boolean);
 }
 
+export interface RestoreSurfaceHistoryCommitInput {
+	readonly repository: CloudCodingRepository;
+	readonly fromSha?: string;
+	readonly targetSha: string;
+	readonly expectMainSha?: string;
+	readonly jobId?: string;
+	readonly title?: string;
+}
+
+export interface RestoreSurfaceHistoryCommitResult {
+	readonly mainBefore: string;
+	readonly mainAfter: string;
+	readonly changed: boolean;
+	readonly restored: readonly string[];
+}
+
+export async function restoreSurfaceHistoryCommit(
+	job: CodeHostJob,
+	input: RestoreSurfaceHistoryCommitInput,
+): Promise<RestoreSurfaceHistoryCommitResult> {
+	const repository = keptRepositoryOf(input.repository);
+	const targetSha = assertSha(input.targetSha);
+	const fromSha = input.fromSha !== undefined ? assertSha(input.fromSha) : undefined;
+	if (input.expectMainSha !== undefined) assertSha(input.expectMainSha);
+	if (input.jobId !== undefined && !isUuid(input.jobId)) throw new Error("INVALID_CODE_HOST_JOB");
+	const message = (input.title?.trim() || "Restore surface version").replace(/\0/g, "").slice(0, 180);
+
+	return withJob(job, repository, async (run) => {
+		const { area, base, mainSha } = await prepareKeptArea(run);
+		if (input.jobId) {
+			const headBody = (
+				await run.gitOk(run.repo, ["show", "-s", "--format=%B", mainSha], "CODE_HOST_RESTORE_FAILED")
+			).toString("utf8");
+			if (headBody.includes(`Qorpera-History-Job: ${input.jobId}`)) {
+				return { mainBefore: mainSha, mainAfter: mainSha, changed: false, restored: run.restored };
+			}
+		}
+		const mainTree = await treeOfCommit(run, mainSha, "CODE_HOST_RESTORE_FAILED");
+		let nextTree: string;
+		if (fromSha !== undefined) {
+			if (fromSha === targetSha) {
+				return { mainBefore: mainSha, mainAfter: mainSha, changed: false, restored: run.restored };
+			}
+			await assertAllCommits(run, [fromSha, targetSha]);
+			const applied = await applyRange(run, mainSha, fromSha, targetSha, "CODE_HOST_RESTORE_FAILED");
+			if (!applied.ok) {
+				throw new CodeHostChangeConflict("CODE_HOST_RESTORE_CONFLICT", input.jobId ?? ZERO, applied.paths);
+			}
+			nextTree = applied.treeSha;
+		} else {
+			if (input.expectMainSha && mainSha !== input.expectMainSha) {
+				throw new CodeHostJobFailure("CODE_HOST_LAND_STALE", "default branch moved before history restore");
+			}
+			await assertAllCommits(run, [targetSha]);
+			nextTree = await treeOfCommit(run, targetSha, "CODE_HOST_RESTORE_FAILED");
+		}
+		if (nextTree === mainTree) {
+			return { mainBefore: mainSha, mainAfter: mainSha, changed: false, restored: run.restored };
+		}
+		const trailers = input.jobId ? [`Qorpera-History-Job: ${input.jobId}`] : [];
+		const nextSha = await commitTree(run, nextTree, mainSha, message, trailers, "CODE_HOST_RESTORE_FAILED");
+		const { records } = await run.checkNamesIncremental(run.repo, mainSha, nextSha);
+		const refused = codeFolderRefuses(run.area, records, CODE_FOLDER_ANY_SESSION);
+		if (refused.length > 0) throw new CodeHostRefusal("CODE_HOST_NAMES_FOLDER_REFUSES", refused);
+		await moveBase(run, area.main, base, nextSha, mainSha);
+		return { mainBefore: mainSha, mainAfter: nextSha, changed: true, restored: run.restored };
+	});
+}
+
 export async function cherryPickChangeUnits(
 	job: CodeHostJob,
 	input: CherryPickChangeUnitsInput,
@@ -281,55 +410,95 @@ export async function cherryPickChangeUnits(
 	if (!Array.isArray(input.changes) || input.changes.length === 0) throw new Error("INVALID_CODE_HOST_JOB");
 	for (const change of input.changes) assertChangeRange(change);
 	if (input.expectMainSha !== undefined) assertSha(input.expectMainSha);
+	if (input.reconciledCommitSha !== undefined) assertSha(input.reconciledCommitSha);
 
 	return withJob(job, repository, async (run) => {
 		const { area, base, mainSha } = await prepareKeptArea(run);
 		if (input.expectMainSha && mainSha !== input.expectMainSha) {
 			throw new CodeHostJobFailure("CODE_HOST_LAND_STALE", "default branch moved before cherry-pick");
 		}
-		await assertAllCommits(
-			run,
-			input.changes.flatMap((change) => [change.parentSha, change.headSha]),
-		);
-		for (const change of input.changes) {
-			await assertOrderedRange(run, change.parentSha, change.headSha, "CODE_HOST_CHERRY_PICK_FAILED");
-		}
 
 		let cursor = mainSha;
 		let cursorTree = await treeOfCommit(run, cursor, "CODE_HOST_CHERRY_PICK_FAILED");
 		const landedCommits: { changeId: string; commitSha: string }[] = [];
-		for (const change of input.changes) {
-			if (change.parentSha === change.headSha) {
-				landedCommits.push({ changeId: change.changeId, commitSha: cursor });
-				continue;
+		let usedReconciled = false;
+		if (input.reconciledCommitSha) {
+			const [hasReconciled] = await run.areCommits(run.repo, [input.reconciledCommitSha]);
+			if (hasReconciled) {
+				const isDescendant =
+					input.reconciledCommitSha === mainSha ||
+					(await run.git(run.repo, ["merge-base", "--is-ancestor", mainSha, input.reconciledCommitSha])).status ===
+						0;
+				if (isDescendant) {
+					const reconciledTree = await treeOfCommit(
+						run,
+						input.reconciledCommitSha,
+						"CODE_HOST_CHERRY_PICK_FAILED",
+					);
+					if (reconciledTree !== cursorTree) {
+						const title = input.changes
+							.map((change) => change.title.trim())
+							.join("; ")
+							.slice(0, 160);
+						const trailers = input.changes.map((change) => `Qorpera-Change: ${change.changeId}`);
+						cursor = await commitTree(
+							run,
+							reconciledTree,
+							cursor,
+							title || "Reconciled surface changes",
+							trailers,
+							"CODE_HOST_CHERRY_PICK_FAILED",
+						);
+						cursorTree = reconciledTree;
+					}
+					for (const change of input.changes) {
+						landedCommits.push({ changeId: change.changeId, commitSha: cursor });
+					}
+					usedReconciled = true;
+				}
 			}
-			const applied = await applyRange(
+		}
+
+		if (!usedReconciled) {
+			await assertAllCommits(
 				run,
-				cursor,
-				change.parentSha,
-				change.headSha,
-				"CODE_HOST_CHERRY_PICK_FAILED",
+				input.changes.flatMap((change) => [change.parentSha, change.headSha]),
 			);
-			if (!applied.ok) {
-				throw new CodeHostChangeConflict("CODE_HOST_CHERRY_PICK_CONFLICT", change.changeId, applied.paths);
-			}
-			if (applied.treeSha === cursorTree) {
+			await assertOrderedRanges(run, input.changes, "CODE_HOST_CHERRY_PICK_FAILED");
+
+			for (const change of input.changes) {
+				if (change.parentSha === change.headSha) {
+					landedCommits.push({ changeId: change.changeId, commitSha: cursor });
+					continue;
+				}
+				const applied = await applyRange(
+					run,
+					cursor,
+					change.parentSha,
+					change.headSha,
+					"CODE_HOST_CHERRY_PICK_FAILED",
+				);
+				if (!applied.ok) {
+					throw new CodeHostChangeConflict("CODE_HOST_CHERRY_PICK_CONFLICT", change.changeId, applied.paths);
+				}
+				if (applied.treeSha === cursorTree) {
+					landedCommits.push({ changeId: change.changeId, commitSha: cursor });
+					continue;
+				}
+				const body = change.summary?.trim()
+					? `${change.title.trim()}\n\n${change.summary.trim()}`
+					: change.title.trim();
+				cursor = await commitTree(
+					run,
+					applied.treeSha,
+					cursor,
+					body,
+					[`Qorpera-Change: ${change.changeId}`],
+					"CODE_HOST_CHERRY_PICK_FAILED",
+				);
+				cursorTree = applied.treeSha;
 				landedCommits.push({ changeId: change.changeId, commitSha: cursor });
-				continue;
 			}
-			const body = change.summary?.trim()
-				? `${change.title.trim()}\n\n${change.summary.trim()}`
-				: change.title.trim();
-			cursor = await commitTree(
-				run,
-				applied.treeSha,
-				cursor,
-				body,
-				[`Qorpera-Change: ${change.changeId}`],
-				"CODE_HOST_CHERRY_PICK_FAILED",
-			);
-			cursorTree = applied.treeSha;
-			landedCommits.push({ changeId: change.changeId, commitSha: cursor });
 		}
 
 		if (cursor !== mainSha) {
@@ -358,6 +527,7 @@ async function inspectWorktreeForRebase(
 	workerId: string,
 	branchRef: string,
 	oldTip: string | null,
+	ontoSha: string,
 ): Promise<{ readonly exists: false } | { readonly exists: true; readonly defer: RebaseDeferReason | null }> {
 	const wtTree = `${run.code}/worktrees/${workerId}`;
 	const wtAdmin = `${run.repo}/worktrees/${workerId}`;
@@ -414,35 +584,27 @@ async function inspectWorktreeForRebase(
 		if (own.status !== 0) throw new CodeHostJobFailure("CODE_HOST_INSPECT_FAILED", tail(own.stderr));
 		if (own.stdout.length) return { exists: true, defer: "worktree_dirty" };
 	}
-	// WHY: A session controls its worktree; reject gitlinks and nested .git before any git status/reset touches disk so submodule configs cannot execute filter drivers on the code host.
-	const headRecords = await run.checkNames(run.repo, oldTip).catch((error: unknown) => {
-		if (error instanceof CodeHostRefusal) return null;
-		throw error;
-	});
-	if (
-		!headRecords ||
-		codeFolderRefuses(run.area, headRecords, `worktrees/${workerId}`).length > 0 ||
-		headRecords.some((record) => record.type === "commit")
-	) {
-		return { exists: true, defer: "worktree_unsafe" };
+	// WHY: Check only paths differing between ontoSha and oldTip via checkNamesIncremental instead of a full ls-tree -r -l scan, catching session-added gitlinks and invalid names before touching disk.
+	if (oldTip !== ontoSha) {
+		const headChecked = await run.checkNamesIncremental(run.repo, ontoSha, oldTip).catch((error: unknown) => {
+			if (error instanceof CodeHostRefusal) return null;
+			throw error;
+		});
+		if (
+			!headChecked ||
+			codeFolderRefuses(run.area, headChecked.records, `worktrees/${workerId}`).length > 0 ||
+			headChecked.records.some((record) => record.type === "commit")
+		) {
+			return { exists: true, defer: "worktree_unsafe" };
+		}
 	}
-	const nested = await run.command(["/usr/bin/find", wtTree, "-mindepth", "2", "-iname", ".git", "-print", "-quit"]);
-	if (nested.status !== 0) throw new CodeHostJobFailure("CODE_HOST_INSPECT_FAILED", tail(nested.stderr));
-	if (nested.stdout.length) return { exists: true, defer: "worktree_unsafe" };
-	// WHY: Edits flagged assume-unchanged or skip-worktree are hidden from porcelain status and would be overwritten by reset --hard.
-	const plain = await run.sh(
-		'out=$1; shift; "$@" >"$out" || exit 2; grep -q -v "^H " "$out"; case $? in 1) exit 0 ;; 0) exit 1 ;; *) exit 2 ;; esac',
-		[
-			`${run.directory}/rebase-index.out`,
-			run.layout.git,
-			"--no-replace-objects",
-			`--git-dir=${wtAdmin}`,
-			`--work-tree=${wtTree}`,
-			"ls-files",
-			"-v",
-		],
+	// WHY: Combine index gitlink check, assume-unchanged/skip-worktree check, and tracked-dir nested .git check in one shell exec to avoid walking node_modules or untracked FUSE trees with find.
+	const indexCheck = await run.sh(
+		'out=$1; git=$2; adm=$3; wt=$4; "$git" --no-replace-objects --git-dir="$adm" --work-tree="$wt" ls-files -s >"$out" || exit 2; grep -q "^160000 " "$out"; case $? in 0) exit 3 ;; 1) ;; *) exit 2 ;; esac; "$git" -c core.quotepath=false --no-replace-objects --git-dir="$adm" --work-tree="$wt" ls-files -v >"$out" || exit 2; grep -q -v "^H " "$out"; case $? in 0) exit 1 ;; 1) ;; *) exit 2 ;; esac; awk \'{p=substr($0,3); while (sub("[/][^/]*$", "", p)) if (!seen[p]++) print p}\' "$out" >"$out.dirs" || exit 2; while IFS= read -r d; do for g in "$wt/$d"/.[gG][iI][tT]; do if [ -e "$g" ] || [ -L "$g" ]; then exit 3; fi; done; done <"$out.dirs"',
+		[`${run.directory}/rebase-index.out`, run.layout.git, wtAdmin, wtTree],
 	);
-	if (plain.status !== 0) return { exists: true, defer: "worktree_dirty" };
+	if (indexCheck.status === 3) return { exists: true, defer: "worktree_unsafe" };
+	if (indexCheck.status !== 0) return { exists: true, defer: "worktree_dirty" };
 	const clean = await run.clean([
 		`--git-dir=${wtAdmin}`,
 		`--work-tree=${wtTree}`,
@@ -475,9 +637,7 @@ export async function rebaseSessionChanges(
 			ontoSha,
 			...input.remainingChanges.flatMap((change) => [change.parentSha, change.headSha]),
 		]);
-		for (const change of input.remainingChanges) {
-			await assertOrderedRange(run, change.parentSha, change.headSha, "CODE_HOST_REBASE_FAILED");
-		}
+		await assertOrderedRanges(run, input.remainingChanges, "CODE_HOST_REBASE_FAILED");
 
 		const branchRef = `refs/heads/qorpera/coding/${input.workerId}`;
 		const wtAdmin = `${run.repo}/worktrees/${input.workerId}`;
@@ -496,7 +656,7 @@ export async function rebaseSessionChanges(
 			if (oldTip !== null && expectedTips.size > 0 && !expectedTips.has(oldTip)) {
 				return { status: "deferred" as const, ontoSha, reason: "branch_advanced" as const, restored: run.restored };
 			}
-			const inspected = await inspectWorktreeForRebase(run, input.workerId, branchRef, oldTip);
+			const inspected = await inspectWorktreeForRebase(run, input.workerId, branchRef, oldTip, ontoSha);
 			if (inspected.exists) {
 				if (inspected.defer !== null) {
 					return { status: "deferred" as const, ontoSha, reason: inspected.defer, restored: run.restored };
@@ -507,13 +667,26 @@ export async function rebaseSessionChanges(
 
 		let cursor = ontoSha;
 		let cursorTree = await treeOfCommit(run, cursor, "CODE_HOST_REBASE_FAILED");
+		const groupBases = new Map<string, { readonly commitSha: string; readonly treeSha: string }>();
 		const rebased: { changeId: string; parentSha: string; headSha: string }[] = [];
 		for (const change of input.remainingChanges) {
+			const groupKey = change.optionGroupKey?.trim() || null;
+			let baseCommit = cursor;
+			let baseTree = cursorTree;
+			if (groupKey) {
+				const existingBase = groupBases.get(groupKey);
+				if (existingBase) {
+					baseCommit = existingBase.commitSha;
+					baseTree = existingBase.treeSha;
+				} else {
+					groupBases.set(groupKey, { commitSha: cursor, treeSha: cursorTree });
+				}
+			}
 			if (change.parentSha === change.headSha) {
-				rebased.push({ changeId: change.changeId, parentSha: cursor, headSha: cursor });
+				rebased.push({ changeId: change.changeId, parentSha: baseCommit, headSha: baseCommit });
 				continue;
 			}
-			const applied = await applyRange(run, cursor, change.parentSha, change.headSha, "CODE_HOST_REBASE_FAILED");
+			const applied = await applyRange(run, baseCommit, change.parentSha, change.headSha, "CODE_HOST_REBASE_FAILED");
 			if (!applied.ok) {
 				return {
 					status: "conflicted" as const,
@@ -524,8 +697,8 @@ export async function rebaseSessionChanges(
 					restored: run.restored,
 				};
 			}
-			if (applied.treeSha === cursorTree) {
-				rebased.push({ changeId: change.changeId, parentSha: cursor, headSha: cursor });
+			if (applied.treeSha === baseTree) {
+				rebased.push({ changeId: change.changeId, parentSha: baseCommit, headSha: baseCommit });
 				continue;
 			}
 			const body = change.summary?.trim()
@@ -539,7 +712,7 @@ export async function rebaseSessionChanges(
 				[`Qorpera-Change: ${change.changeId}`],
 				"CODE_HOST_REBASE_FAILED",
 			);
-			rebased.push({ changeId: change.changeId, parentSha: cursor, headSha: nextSha });
+			rebased.push({ changeId: change.changeId, parentSha: baseCommit, headSha: nextSha });
 			cursor = nextSha;
 			cursorTree = applied.treeSha;
 		}
@@ -547,17 +720,20 @@ export async function rebaseSessionChanges(
 		let worktreeSynced = true;
 		if (input.updateBranchRef) {
 			if (hasWorktree) {
-				const cursorRecords = await run.checkNames(run.repo, cursor);
-				if (cursorRecords.some((record) => record.type === "commit")) {
-					return {
-						status: "deferred" as const,
-						ontoSha,
-						reason: "worktree_unsafe" as const,
-						restored: run.restored,
-					};
+				// WHY: oldTip was already validated before rebasing; incrementally verify only paths changed between oldTip and cursor instead of a second full ls-tree -r scan.
+				if (oldTip && cursor !== oldTip) {
+					const { records: cursorRecords } = await run.checkNamesIncremental(run.repo, oldTip, cursor);
+					if (cursorRecords.some((record) => record.type === "commit")) {
+						return {
+							status: "deferred" as const,
+							ontoSha,
+							reason: "worktree_unsafe" as const,
+							restored: run.restored,
+						};
+					}
+					const refused = codeFolderRefuses(run.area, cursorRecords, `worktrees/${input.workerId}`);
+					if (refused.length > 0) throw new CodeHostRefusal("CODE_HOST_NAMES_FOLDER_REFUSES", refused);
 				}
-				const refused = codeFolderRefuses(run.area, cursorRecords, `worktrees/${input.workerId}`);
-				if (refused.length > 0) throw new CodeHostRefusal("CODE_HOST_NAMES_FOLDER_REFUSES", refused);
 			} else if (cursor !== ontoSha) {
 				const { records } = await run.checkNamesIncremental(run.repo, ontoSha, cursor);
 				const refused = codeFolderRefuses(run.area, records, `worktrees/${input.workerId}`);
@@ -620,6 +796,7 @@ export async function composePreviewTree(
 ): Promise<ComposePreviewTreeResult> {
 	const repository = keptRepositoryOf(input.repository);
 	if (input.baseSha !== undefined) assertSha(input.baseSha);
+	if (input.reconciledCommitSha !== undefined) assertSha(input.reconciledCommitSha);
 	if (input.exploration !== undefined) {
 		if (!isUuid(input.exploration.sessionId)) throw new Error("INVALID_CODE_HOST_JOB");
 		assertSha(input.exploration.baseSha);
@@ -635,9 +812,44 @@ export async function composePreviewTree(
 		throw new Error("INVALID_CODE_HOST_JOB");
 	}
 
+	const isReadOnlyCompose =
+		input.changes.length === 0 &&
+		(!input.exploration || input.exploration.baseSha === input.exploration.headSha) &&
+		input.previewRefId === undefined;
+
 	return withJob(job, repository, async (run) => {
-		const { mainSha } = await prepareKeptArea(run);
+		const mainSha = await prepareKeptBaseSha(run, {
+			readOnly: isReadOnlyCompose,
+			skipMainRef: input.baseSha !== undefined,
+		});
 		const baseSha = input.baseSha ?? mainSha;
+		if (input.reconciledCommitSha && !input.exploration) {
+			const [hasBase, hasReconciled] = await run.areCommits(run.repo, [baseSha, input.reconciledCommitSha]);
+			if (
+				hasBase &&
+				hasReconciled &&
+				(baseSha === input.reconciledCommitSha ||
+					(await run.git(run.repo, ["merge-base", "--is-ancestor", baseSha, input.reconciledCommitSha])).status ===
+						0)
+			) {
+				const cursorCommit = input.reconciledCommitSha;
+				const cursorTree = await treeOfCommit(run, cursorCommit, "CODE_HOST_PREVIEW_FAILED");
+				let previewRef: string | null = null;
+				if (input.previewRefId) {
+					previewRef = `refs/qorpera/previews/${input.previewRefId}`;
+					await run.gitOk(run.repo, ["update-ref", previewRef, cursorCommit], "CODE_HOST_PREVIEW_FAILED");
+				}
+				return {
+					status: "ready" as const,
+					baseSha,
+					compositeCommitSha: cursorCommit,
+					compositeTreeSha: cursorTree,
+					appliedChangeIds: input.changes.map((change) => change.changeId),
+					previewRef,
+					restored: run.restored,
+				};
+			}
+		}
 		await assertAllCommits(run, [
 			baseSha,
 			...(input.exploration ? [input.exploration.baseSha, input.exploration.headSha] : []),
@@ -737,6 +949,30 @@ export async function composePreviewTree(
 	});
 }
 
+function parseGitNumstatZ(numstat: string): {
+	readonly affectedPaths: string[];
+	readonly diffStats: { readonly filesChanged: number; readonly additions: number; readonly deletions: number };
+} {
+	const entries = numstat.split("\0").filter(Boolean);
+	const allPaths: string[] = [];
+	let additions = 0;
+	let deletions = 0;
+	for (const entry of entries) {
+		const parts = entry.split("\t");
+		if (parts.length < 3) continue;
+		const add = Number.parseInt(parts[0] ?? "0", 10);
+		const del = Number.parseInt(parts[1] ?? "0", 10);
+		if (Number.isFinite(add) && add > 0) additions += add;
+		if (Number.isFinite(del) && del > 0) deletions += del;
+		const filePath = parts.slice(2).join("\t");
+		if (filePath) allPaths.push(filePath);
+	}
+	return {
+		affectedPaths: surfaceChangePaths(allPaths),
+		diffStats: { filesChanged: allPaths.length, additions, deletions },
+	};
+}
+
 export async function inspectChangeRange(
 	job: CodeHostJob,
 	input: InspectChangeRangeInput,
@@ -765,26 +1001,13 @@ export async function inspectChangeRange(
 				{ maximumOutputBytes: MAX_READ },
 			)
 		).toString("utf8");
-		const entries = numstat.split("\0").filter(Boolean);
-		const paths: string[] = [];
-		let additions = 0;
-		let deletions = 0;
-		for (const entry of entries) {
-			const parts = entry.split("\t");
-			if (parts.length < 3) continue;
-			const add = Number.parseInt(parts[0] ?? "0", 10);
-			const del = Number.parseInt(parts[1] ?? "0", 10);
-			if (Number.isFinite(add)) additions += add;
-			if (Number.isFinite(del)) deletions += del;
-			const filePath = parts.slice(2).join("\t");
-			if (filePath) paths.push(filePath);
-		}
+		const parsed = parseGitNumstatZ(numstat);
 
 		return {
 			parentSha,
 			headSha,
-			affectedPaths: paths,
-			diffStats: { filesChanged: paths.length, additions, deletions },
+			affectedPaths: parsed.affectedPaths,
+			diffStats: parsed.diffStats,
 			restored: run.restored,
 		};
 	});
@@ -917,8 +1140,9 @@ export async function ensureSurfaceStarterRepository(
 			if (area.made) run.restored.push(run.relative(`${run.repo}/HEAD`));
 		}
 
-		let kept = await run.ref(CODE_AREA_IN_QORPERA_REF);
-		const head = await run.ref(base);
+		const refs = await run.refsNamed([CODE_AREA_IN_QORPERA_REF, base]);
+		let kept = refs(CODE_AREA_IN_QORPERA_REF);
+		const head = refs(base);
 		if (kept === null && head !== null) {
 			throw new CodeHostRefusal("CODE_HOST_AREA_FROM_GITHUB", [run.area]);
 		}
@@ -1006,6 +1230,8 @@ export interface VerifyStagedSurfaceBranchResult {
 	readonly headSha: string;
 	readonly changed: boolean;
 	readonly filesChanged: number;
+	readonly affectedPaths?: readonly string[];
+	readonly diffStats?: { readonly filesChanged: number; readonly additions: number; readonly deletions: number };
 	readonly baseChecksFile?: CodeCommitFile;
 	readonly checksFile?: CodeCommitFile;
 	readonly restored: readonly string[];
@@ -1039,25 +1265,109 @@ export async function verifyStagedSurfaceBranch(
 			"CODE_HOST_EXPORT_FAILED",
 		);
 		if (!beyond.length) {
-			return { branch, baseSha, headSha, changed: false, filesChanged: 0, restored: run.restored };
+			return {
+				branch,
+				baseSha,
+				headSha,
+				changed: false,
+				filesChanged: 0,
+				affectedPaths: [],
+				diffStats: { filesChanged: 0, additions: 0, deletions: 0 },
+				restored: run.restored,
+			};
 		}
 		const { records } = await run.checkNamesIncremental(run.repo, baseSha, headSha);
 		const refused = codeFolderRefuses(run.area, records, CODE_FOLDER_ANY_SESSION);
 		if (refused.length > 0) throw new CodeHostRefusal("CODE_HOST_NAMES_FOLDER_REFUSES", refused);
-		const [changedPaths, baseChecksFile, checksFile] = await Promise.all([
-			diffPathsBetween(run, baseSha, headSha, "CODE_HOST_EXPORT_FAILED"),
+		const [numstatRaw, baseChecksFile, checksFile] = await Promise.all([
+			run.gitOk(run.repo, ["diff", "--numstat", "--no-renames", "-z", baseSha, headSha], "CODE_HOST_EXPORT_FAILED", {
+				maximumOutputBytes: MAX_READ,
+			}),
 			readCommitChecksFile(run, baseSha),
 			readCommitChecksFile(run, headSha),
 		]);
+		const parsedDiff = parseGitNumstatZ(numstatRaw.toString("utf8"));
 		return {
 			branch,
 			baseSha,
 			headSha,
 			changed: true,
-			filesChanged: changedPaths.length,
+			filesChanged: parsedDiff.diffStats.filesChanged,
+			affectedPaths: parsedDiff.affectedPaths,
+			diffStats: parsedDiff.diffStats,
 			baseChecksFile,
 			checksFile,
 			restored: run.restored,
 		};
+	});
+}
+
+export interface DiscardSurfaceSessionWorktreeInput {
+	readonly repository: CloudCodingRepository;
+	readonly workerId: string;
+	readonly phase: "files" | "git-folder";
+}
+
+export type DiscardSurfaceSessionWorktreeResult =
+	| { readonly status: "unseeded" }
+	| { readonly status: "files_still_there" }
+	| {
+			readonly status: "cleaned";
+			readonly removedWorktree: boolean;
+			readonly removedAdmin: boolean;
+			readonly deletedBranch: boolean;
+	  };
+
+export async function discardSurfaceSessionWorktree(
+	job: CodeHostJob,
+	input: DiscardSurfaceSessionWorktreeInput,
+): Promise<DiscardSurfaceSessionWorktreeResult> {
+	const repository = keptRepositoryOf(input.repository);
+	if (!isUuid(input.workerId) || (input.phase !== "files" && input.phase !== "git-folder")) {
+		throw new Error("INVALID_CODE_HOST_JOB");
+	}
+	return await withJob(job, repository, async (run) => {
+		const area = await run.prepare(input.workerId);
+		if (!area.seeded) return { status: "unseeded" };
+		const tree = `${run.code}/worktrees/${input.workerId}`;
+		const admin = `${run.repo}/worktrees/${input.workerId}`;
+		const ref = `refs/heads/qorpera/coding/${input.workerId}`;
+
+		if (input.phase === "files") {
+			if ((await run.ref(CODE_AREA_IN_QORPERA_REF)) === null) {
+				throw new CodeHostRefusal("CODE_HOST_AREA_FROM_GITHUB", [run.area]);
+			}
+			if (area.worktree?.tree !== "directory") {
+				return { status: "cleaned", removedWorktree: false, removedAdmin: false, deletedBranch: false };
+			}
+			const removed = await run.command(["/usr/bin/rm", "-rf", "--", tree]);
+			if (removed.status !== 0) {
+				throw new CodeHostJobFailure("CODE_HOST_CLEANUP_FAILED", tail(removed.stderr));
+			}
+			return { status: "cleaned", removedWorktree: true, removedAdmin: false, deletedBranch: false };
+		}
+
+		const refs = await run.refsNamed([CODE_AREA_IN_QORPERA_REF, ref]);
+		if (refs(CODE_AREA_IN_QORPERA_REF) === null) {
+			throw new CodeHostRefusal("CODE_HOST_AREA_FROM_GITHUB", [run.area]);
+		}
+		if (area.worktree?.tree !== "none") {
+			return { status: "files_still_there" };
+		}
+		let removedAdmin = false;
+		if (area.worktree.admin === "directory") {
+			const removed = await run.command(["/usr/bin/rm", "-rf", "--", admin]);
+			if (removed.status !== 0) {
+				throw new CodeHostJobFailure("CODE_HOST_CLEANUP_FAILED", tail(removed.stderr));
+			}
+			removedAdmin = true;
+		}
+		let deletedBranch = false;
+		const branchSha = refs(ref);
+		if (branchSha !== null) {
+			await run.gitOk(run.repo, ["update-ref", "-d", ref, branchSha], "CODE_HOST_CLEANUP_FAILED");
+			deletedBranch = true;
+		}
+		return { status: "cleaned", removedWorktree: false, removedAdmin, deletedBranch };
 	});
 }

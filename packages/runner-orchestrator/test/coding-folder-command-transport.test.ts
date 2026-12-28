@@ -2038,4 +2038,34 @@ describe("LxdCodingFolderCommandTransport", { timeout: 30_000 }, () => {
 		expect(at.control.boundary).not.toHaveBeenCalled();
 		expect(seenVersions).toEqual([version, version]);
 	});
+
+	it("pages JSON-escaped C0 controls, multibyte UTF-8, and invalid UTF-8 accurately for head and tail reads", async () => {
+		const at = await fixture();
+		const cmd = at.input("mixed-output");
+		const controlPrefix = Buffer.from('\x00\x01\x07\b\t\n\f\r"\\\x1f'.repeat(200), "latin1");
+		const utf8Middle = Buffer.from("café 🚀 日本語 € ".repeat(100), "utf8");
+		const invalidTail = Buffer.from([0x61, 0xf0, 0x90, 0x80, 0xff, 0x62]);
+		const payload = Buffer.concat([controlPrefix, utf8Middle, invalidTail]);
+		at.guest.print(cmd.commandId, payload);
+		at.guest.end(cmd.commandId, "exited", { code: 0, signal: null });
+		await at.start(cmd);
+
+		const head = await at.transport.read(at.scope, { commandId: cmd.commandId, offset: 0, limit: 65536 }, signal);
+		expect(Buffer.byteLength(JSON.stringify(head.output), "utf8") - 2).toBeLessThanOrEqual(60_000);
+		expect(head.log.offset).toBe(0);
+		expect(head.log.nextOffset).toBeGreaterThan(0);
+
+		const tail = await at.transport.read(at.scope, { commandId: cmd.commandId, tail: true, limit: 32 }, signal);
+		expect(tail.log.nextOffset).toBe(payload.length);
+		expect(tail.output.endsWith("a\uFFFD\uFFFD\uFFFD\uFFFDb")).toBe(true);
+		expect(Buffer.byteLength(tail.output, "utf8")).toBeLessThanOrEqual(32);
+
+		const tailEscaped = await at.transport.read(
+			at.scope,
+			{ commandId: cmd.commandId, tail: true, limit: 65536 },
+			signal,
+		);
+		expect(Buffer.byteLength(JSON.stringify(tailEscaped.output), "utf8") - 2).toBeLessThanOrEqual(60_000);
+		expect(tailEscaped.log.nextOffset).toBe(payload.length);
+	});
 });

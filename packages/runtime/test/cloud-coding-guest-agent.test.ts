@@ -17,7 +17,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { Readable, Writable } from "node:stream";
+import { PassThrough, Readable, Writable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import {
 	CODING_CHECK_CACHES,
@@ -29,10 +29,13 @@ import {
 } from "@qorpera/contracts";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+	ageAndTrimCodingPackageCaches,
 	ageCodingPackageTrees,
+	CODING_GUEST_DAEMON_SCHEMA,
 	type CodingGuestAgentPorts,
 	codingPackageCachesTmpfiles,
 	runCodingGuestAgent,
+	runCodingGuestDaemon,
 	trimCodingCheckCaches,
 	trimCodingPackageCaches,
 } from "../src/cloud-coding-guest-agent.ts";
@@ -83,8 +86,10 @@ const LINES = Array.from({ length: 10 }, (_, i) => `line ${String(i + 1).padStar
 const EXIT_0 = JSON.stringify({ code: 0, signal: null });
 
 const roots: string[] = [];
+const activeSweeps: Promise<void>[] = [];
 afterEach(async () => {
 	vi.restoreAllMocks();
+	await Promise.allSettled(activeSweeps.splice(0));
 	await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
 });
 
@@ -133,6 +138,7 @@ async function machine() {
 	const passwd = new Map<number, string>();
 	const groups = new Map<number, string>();
 	const relays: (() => Promise<void>)[] = [];
+	const sweeps: Promise<void>[] = [];
 	const state: MachineState = {
 		boot: randomUUID(),
 		uptimeMs: 600000,
@@ -153,8 +159,13 @@ async function machine() {
 	function systemctl(args: readonly string[]): string {
 		const [action, ...names] = args;
 		if (action === "show") {
-			const unit = units.get(names[0]) ?? INACTIVE;
-			return `LoadState=loaded\nActiveState=${unit.ActiveState}\nResult=${unit.Result}\nExecMainCode=${unit.ExecMainCode}\nExecMainStatus=${unit.ExecMainStatus}`;
+			const unitNames = names.filter((name) => !name.startsWith("--"));
+			return unitNames
+				.map((unitName) => {
+					const unit = units.get(unitName) ?? INACTIVE;
+					return `LoadState=loaded\nActiveState=${unit.ActiveState}\nResult=${unit.Result}\nExecMainCode=${unit.ExecMainCode}\nExecMainStatus=${unit.ExecMainStatus}`;
+				})
+				.join("\n\n");
 		}
 		if (action === "stop") {
 			const slice = /^qorpera-coding-([0-9a-f]{32})\.slice$/.exec(names[0]);
@@ -295,6 +306,11 @@ async function machine() {
 		chown: async (path, uid, gid) => {
 			chowns.push([path, uid, gid]);
 		},
+		sweepCaches: (task) => {
+			const pending = task().catch(() => undefined);
+			sweeps.push(pending);
+			activeSweeps.push(pending);
+		},
 		lockWaitSeconds: 1,
 		ring: { segmentBytes: 16, segments: 3 },
 		requireRoot: false,
@@ -332,6 +348,9 @@ async function machine() {
 		/** Runs the relays the command units started, to their ends. */
 		settle: async () => {
 			while (relays.length > 0) await Promise.all(relays.splice(0).map((start) => start()));
+		},
+		flushSweeps: async () => {
+			while (sweeps.length > 0) await Promise.all(sweeps.splice(0));
 		},
 	};
 }
@@ -791,7 +810,7 @@ describe("mounting a session", () => {
 		silent.state.folder = "silent";
 		expect((await call(silent, "mount", mountRequest(randomUUID()))).line.mount).toBe("unanswered");
 		expect(silent.calls.filter((entry) => entry[1] === "show")).toHaveLength(102);
-		expect(silent.sleeps).toEqual(Array.from({ length: 99 }, () => 200));
+		expect(silent.sleeps).toEqual([10, 25, 50, 50, ...Array.from({ length: 95 }, () => 100)]);
 		expect(silent.calls.some(([tool]) => tool === "loginctl")).toBe(false);
 	});
 	it("takes the program's mount as either type it lists as, and only from its own source", async () => {
@@ -1159,6 +1178,7 @@ describe("the machine's package caches (own code storage, step 6)", () => {
 				{ folder: "bun", variables: ["BUN_INSTALL_CACHE_DIR"], settings: {}, trees: ["*"] },
 				{ folder: "turbo", variables: ["TURBO_CACHE_DIR"], settings: {}, trees: [] },
 				{ folder: "sccache", variables: ["SCCACHE_DIR"], settings: {}, trees: [] },
+				{ folder: "node-compile-cache", variables: ["NODE_COMPILE_CACHE"], settings: {}, trees: [] },
 			],
 		});
 		const acl = "group:qorpera-coding:rwx,default:group:qorpera-coding:rwx";
@@ -1179,6 +1199,7 @@ describe("the machine's package caches (own code storage, step 6)", () => {
 					"/bun",
 					"/turbo",
 					"/sccache",
+					"/node-compile-cache",
 				].flatMap((folder) => [
 					`d /var/cache/qorpera-packages${folder} 2775 root qorpera-coding 30d`,
 					`a /var/cache/qorpera-packages${folder} - - - - ${acl}`,
@@ -1261,26 +1282,58 @@ describe("the machine's package caches (own code storage, step 6)", () => {
 		expect((await lstat(join(m.runRoot, "packages.ready"))).isFile()).toBe(true);
 	});
 
-	it("say no when their file or their trim fails, keeping no record of the boot", async () => {
-		// The tmpfiles file's folder is a file.
+	it("say no when their file fails, and keep packages.swept absent when background sweep fails", async () => {
 		const m = await machine();
 		await writeFile(dirname(m.tmpfiles), "");
 		const request = { ...mountRequest(randomUUID()), schema: "qorpera.coding-guest-mount/v2" };
 		expect((await call(m, "mount", request)).line).toMatchObject({ mount: "mounted", packageCaches: false });
 		expect(m.calls.some(([tool]) => tool === "systemd-tmpfiles")).toBe(false);
 		await gone(join(m.runRoot, "packages.ready"));
-		// A folder in a tool folder that its walk cannot read (this test's user is not root).
 		const t = await machine();
 		const locked = join(t.packages, "npm", "locked");
 		await mkdir(locked, { recursive: true });
 		await chmod(locked, 0);
 		try {
 			const asked = { ...mountRequest(randomUUID()), schema: "qorpera.coding-guest-mount/v2" };
-			expect((await call(t, "mount", asked)).line).toMatchObject({ mount: "mounted", packageCaches: false });
-			await gone(join(t.runRoot, "packages.ready"));
+			expect((await call(t, "mount", asked)).line).toMatchObject({ mount: "mounted", packageCaches: true });
+			await t.flushSweeps();
+			expect((await lstat(join(t.runRoot, "packages.ready"))).isFile()).toBe(true);
+			await gone(join(t.runRoot, "packages.swept"));
 		} finally {
 			await chmod(locked, 0o700);
 		}
+	});
+
+	it("runs cache aging and trimming asynchronously outside machineLock so mounts never block on cache walks", async () => {
+		const m = await machine();
+		let releaseSweep!: () => void;
+		const gate = new Promise<void>((resolve) => {
+			releaseSweep = resolve;
+		});
+		let sweepStarted = 0;
+		const deferredSweeps: Promise<void>[] = [];
+		m.ports.sweepCaches = (task) => {
+			sweepStarted += 1;
+			const p = (async () => {
+				await gate;
+				await task();
+			})();
+			deferredSweeps.push(p);
+			activeSweeps.push(p);
+		};
+		const first = randomUUID();
+		const second = randomUUID();
+		expect(
+			(await call(m, "mount", { ...mountRequest(first), schema: "qorpera.coding-guest-mount/v2" })).line,
+		).toMatchObject({ mount: "mounted", packageCaches: true });
+		expect(sweepStarted).toBe(1);
+		expect(
+			(await call(m, "mount", { ...mountRequest(second, VIEW, 200002), schema: "qorpera.coding-guest-mount/v2" }))
+				.line,
+		).toMatchObject({ mount: "mounted", packageCaches: true });
+		releaseSweep();
+		await Promise.all(deferredSweeps);
+		expect((await lstat(join(m.runRoot, "packages.swept"))).isFile()).toBe(true);
 	});
 
 	it("have their trees not used for the age removed whole at the first mount of a boot, before the trim", async () => {
@@ -1291,6 +1344,7 @@ describe("the machine's package caches (own code storage, step 6)", () => {
 		m.state.skewMs = 31 * 86_400_000;
 		const request = { ...mountRequest(randomUUID()), schema: "qorpera.coding-guest-mount/v2" };
 		expect((await call(m, "mount", request)).line).toMatchObject({ mount: "mounted", packageCaches: true });
+		await m.flushSweeps();
 		await gone(dirname(browser));
 		expect(await readdir(join(m.packages, "npm", "_cacache", "index-v5"))).toEqual(["a"]);
 		// 29 days on, the age (30 days) has not passed.
@@ -1298,6 +1352,7 @@ describe("the machine's package caches (own code storage, step 6)", () => {
 		const kept = await planted(join(young.packages, "ms-playwright", "chromium_headless_shell-1243", "chrome"), 1024);
 		young.state.skewMs = 29 * 86_400_000;
 		expect((await call(young, "mount", request)).line).toMatchObject({ mount: "mounted", packageCaches: true });
+		await young.flushSweeps();
 		expect((await lstat(kept)).isFile()).toBe(true);
 	});
 
@@ -1308,11 +1363,13 @@ describe("the machine's package caches (own code storage, step 6)", () => {
 		await utimes(old, new Date("2020-01-01"), new Date("2020-01-01"));
 		await planted(join(m.packages, "pip", "http-v2", "b"));
 		expect((await call(m, "mount", mountRequest(randomUUID()))).line.mount).toBe("mounted");
+		await m.flushSweeps();
 		expect(await readdir(join(m.packages, "npm"))).toEqual([]);
 		expect(await readdir(join(m.packages, "pip"))).toEqual(["http-v2"]);
 		// Once a boot: over the limit again, the next mount leaves it.
 		await planted(join(m.packages, "npm", "_cacache", "content-v2", "c"));
 		expect((await call(m, "mount", mountRequest(randomUUID(), VIEW, 200002))).line.mount).toBe("mounted");
+		await m.flushSweeps();
 		expect(await readdir(join(m.packages, "npm"))).toEqual(["_cacache"]);
 	});
 });
@@ -1374,6 +1431,23 @@ describe("the package caches' trim", () => {
 		await utimes(newer, ahead(1), ahead(1));
 		expect(await trimCodingPackageCaches(root, 1.5 * MIB)).toEqual(["npm/_cacache/content-v2/old-entry"]);
 		expect(await readdir(join(root, "npm", "_cacache", "content-v2"))).toEqual(["new-entry"]);
+	});
+
+	it("ages expired subtrees and LRU-trims remaining caches in a single walk", async () => {
+		const root = await caches();
+		const day = 86_400_000;
+		const agedBrowser = await planted(join(root, "ms-playwright", "chromium-old", "chrome"));
+		const oldNpm = await planted(join(root, "npm", "_cacache", "content-v2", "old-blob"));
+		await utimes(oldNpm, past, past);
+		await delay(20);
+		const freshPip = await planted(join(root, "pip", "http-v2", "fresh-wheel"));
+		await utimes(freshPip, ahead(32), ahead(32));
+		const result = await ageAndTrimCodingPackageCaches(root, 1.5 * MIB, Date.now() + 31 * day, 30 * day);
+		expect(result.aged).toEqual(["ms-playwright/chromium-old"]);
+		expect(result.evicted).toEqual(["npm/_cacache/content-v2/old-blob"]);
+		await gone(dirname(agedBrowser));
+		expect(await readdir(join(root, "npm"))).toEqual([]);
+		expect(await readdir(join(root, "pip", "http-v2"))).toEqual(["fresh-wheel"]);
 	});
 
 	it("counts the blocks a folder holds: a file linked twice once, a sparse file as what it holds", async () => {
@@ -1718,6 +1792,21 @@ describe("running a command", () => {
 			gap: 17,
 		});
 	});
+	it("throttles pruneEnded scans within PRUNE_INTERVAL_MS and prunes once the interval elapses", async () => {
+		const m = await machine();
+		const workerId = await mounted(m);
+		const s = sessionAt(m, workerId);
+		await ran(m, workerId, "true");
+		const inputs = join(m.runRoot, "inputs");
+		const stale = join(inputs, `${s.w}-${"e".repeat(32)}.json`);
+		await writeFile(stale, "{}");
+		await utimes(stale, new Date("2020-01-01"), new Date("2020-01-01"));
+		await ran(m, workerId, "true");
+		expect((await lstat(stale)).isFile()).toBe(true);
+		m.state.skewMs = 61_000;
+		await ran(m, workerId, "true");
+		await gone(stale);
+	});
 });
 
 describe("the relay inside a command's unit", () => {
@@ -2012,7 +2101,7 @@ describe("reading a command's output", () => {
 		});
 		expect(m.sleeps).toEqual([]);
 		await call(m, "output", outputRequest(workerId, commandId, 0, 4096, 1000));
-		expect(m.sleeps).toEqual([200, 200, 200, 200]);
+		expect(m.sleeps).toEqual([15, 30, 60, 150, 150, 150, 150, 150, 145]);
 	});
 	it("answers as soon as new bytes come", async () => {
 		const m = await machine();
@@ -2036,6 +2125,88 @@ describe("reading a command's output", () => {
 			bytes: 7,
 		});
 		expect(rest.bytes.toString()).toBe("second\n");
+	});
+	it("wakes immediately via fs.watch when new ring bytes arrive without polling backoff lag", async () => {
+		const m = await machine();
+		const workerId = await mounted(m);
+		m.state.command = "hold";
+		const commandId = randomUUID();
+		await call(m, "run", runRequest(m, workerId, commandId, "true"));
+		const x = commandAt(m, workerId, commandId);
+		const portsWithoutCustomSleep: CodingGuestAgentPorts = { ...m.ports, sleep: undefined };
+		const startedAt = Date.now();
+		const writer = (async () => {
+			await delay(25);
+			await writeFile(join(x.output, `${"0".repeat(16)}.out`), "fast-wake\n");
+		})();
+		const sink = collector();
+		const [code] = await Promise.all([
+			runCodingGuestAgent(
+				["output"],
+				Readable.from([Buffer.from(JSON.stringify(outputRequest(workerId, commandId, 0, 4096, 2000)))]),
+				sink.stream,
+				portsWithoutCustomSleep,
+			),
+			writer,
+		]);
+		const elapsedMs = Date.now() - startedAt;
+		expect(code).toBe(0);
+		const raw = sink.bytes();
+		const nl = raw.indexOf("\n");
+		expect(JSON.parse(raw.subarray(0, nl).toString("utf8"))).toMatchObject({
+			state: "running",
+			end: 10,
+			bytes: 10,
+		});
+		expect(raw.subarray(nl + 1).toString("utf8")).toBe("fast-wake\n");
+		expect(elapsedMs).toBeLessThan(500);
+	});
+	it("enforces wall-clock waitMs deadline under continuous fs.watch noise without spamming systemctl show", async () => {
+		const m = await machine();
+		const workerId = randomUUID();
+		const x = await plant(m, workerId, { unit: ACTIVE });
+		const portsWithoutCustomSleep: CodingGuestAgentPorts = { ...m.ports, sleep: undefined };
+		let noisy = true;
+		const noiseLoop = (async () => {
+			for (let counter = 0; noisy && counter < 200; counter += 1) {
+				await writeFile(join(x.directory, ".noise"), String(counter)).catch(() => undefined);
+				await delay(2);
+			}
+		})();
+		const startedAt = Date.now();
+		const sink = collector();
+		const code = await runCodingGuestAgent(
+			["output"],
+			Readable.from([Buffer.from(JSON.stringify(outputRequest(workerId, x.commandId, 0, 4096, 180)))]),
+			sink.stream,
+			portsWithoutCustomSleep,
+		);
+		noisy = false;
+		await noiseLoop;
+		const elapsedMs = Date.now() - startedAt;
+		expect(code).toBe(0);
+		expect(elapsedMs).toBeLessThan(800);
+		const showCalls = m.calls.filter(([tool, action]) => tool === "systemctl" && action === "show");
+		expect(showCalls.length).toBeLessThanOrEqual(3);
+	});
+	it("batches systemctl show across sessions in status-all and reads /proc concurrently", async () => {
+		const m = await machine();
+		const first = randomUUID();
+		const second = randomUUID();
+		const c1 = await plant(m, first, { unit: ACTIVE });
+		const c2 = await plant(m, second, { unit: ACTIVE });
+		m.calls.length = 0;
+		const answer = await call(m, "status-all", {
+			schema: "qorpera.coding-guest-status-all/v1",
+			workerIds: [first, second],
+		});
+		expect(answer.code).toBe(0);
+		expect(answer.line.sessions[0].commands.map((c: { commandId: string }) => c.commandId)).toEqual([c1.commandId]);
+		expect(answer.line.sessions[1].commands.map((c: { commandId: string }) => c.commandId)).toEqual([c2.commandId]);
+		const showCalls = m.calls.filter(([tool, action]) => tool === "systemctl" && action === "show");
+		expect(showCalls).toHaveLength(1);
+		expect(showCalls[0]).toContain(c1.unit);
+		expect(showCalls[0]).toContain(c2.unit);
 	});
 });
 
@@ -2689,5 +2860,108 @@ describe("batched status-all, cgroup isolation, lock-free network reuse, and end
 		expect(status.line.sessions[0].commands.map((c: { commandId: string }) => c.commandId)).toEqual([liveId]);
 		await call(m, "cancel", { schema: "qorpera.coding-guest-cancel/v1", workerId, commandId: liveId });
 		await m.settle();
+	});
+
+	it("serves multiplexed status and ping frames in persistent daemon mode", async () => {
+		const m = await machine();
+		const workerId = randomUUID();
+		const stdin = new PassThrough();
+		const stdout = new PassThrough();
+		const frames: Record<string, unknown>[] = [];
+		let buf = "";
+		stdout.on("data", (chunk: Buffer) => {
+			buf += chunk.toString("utf8");
+			let nl = buf.indexOf("\n");
+			while (nl >= 0) {
+				const line = buf.slice(0, nl).trim();
+				buf = buf.slice(nl + 1);
+				if (line) frames.push(JSON.parse(line) as Record<string, unknown>);
+				nl = buf.indexOf("\n");
+			}
+		});
+		const run = runCodingGuestDaemon(stdin, stdout, m.ports);
+		await delay(10);
+		stdin.write(`${JSON.stringify({ id: "p1", verb: "ping", request: {} })}\n`);
+		stdin.write(
+			`${JSON.stringify({ id: "s1", verb: "status", request: { schema: "qorpera.coding-guest-session/v1", workerId } })}\n`,
+		);
+		stdin.end();
+		await expect(run).resolves.toBe(0);
+		expect(frames[0]).toMatchObject({ schema: CODING_GUEST_DAEMON_SCHEMA, type: "ready" });
+		expect(frames.find((f) => f.id === "p1")?.line).toEqual({ ok: true });
+		expect(frames.find((f) => f.id === "s1")?.line).toMatchObject({
+			schema: "qorpera.coding-guest-status/v2",
+			workerId,
+		});
+	});
+
+	it("dispatches the native C relay when executable, falls back when absent, and excludes native relay from /proc IO", async () => {
+		const m = await machine();
+		const workerId = await mounted(m);
+		const s = sessionAt(m, workerId);
+		const nativeRelay = join(m.root, "qorpera-coding-relay");
+		await writeFile(nativeRelay, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+		m.ports.relayBinary = nativeRelay;
+		m.state.command = "hold";
+
+		const cmdNative = randomUUID();
+		const xNative = commandAt(m, workerId, cmdNative);
+		expect((await call(m, "run", runRequest(m, workerId, cmdNative, "echo ok"))).line).toMatchObject({
+			commandId: cmdNative,
+			state: "running",
+		});
+		const runNativeArgs = m.calls.find(([tool]) => tool === "systemd-run") ?? [];
+		expect(runNativeArgs.slice(-3)).toEqual([nativeRelay, s.w, xNative.c]);
+		expect(runNativeArgs).not.toContain("/usr/bin/env");
+		expect(runNativeArgs).not.toContain(CODING_GUEST.node);
+
+		m.calls.length = 0;
+		await rm(nativeRelay);
+		const cmdFallback = randomUUID();
+		const xFallback = commandAt(m, workerId, cmdFallback);
+		expect((await call(m, "run", runRequest(m, workerId, cmdFallback, "echo ok"))).line).toMatchObject({
+			commandId: cmdFallback,
+			state: "running",
+		});
+		const runFallbackArgs = m.calls.find(([tool]) => tool === "systemd-run") ?? [];
+		expect(runFallbackArgs.slice(-5)).toEqual([CODING_GUEST.node, CODING_GUEST.agent, "relay", s.w, xFallback.c]);
+
+		const group = `qorpera.slice/qorpera-coding.slice/${s.slice}/${xNative.unit}`;
+		await mkdir(join(m.root, "proc", "701"), { recursive: true });
+		await writeFile(join(m.root, "proc", "701", "cgroup"), `0::/${group}\n`);
+		await writeFile(join(m.root, "proc", "701", "cmdline"), `${nativeRelay}\0${s.w}\0${xNative.c}\0`);
+		await writeFile(join(m.root, "proc", "701", "io"), "rchar: 500000\nwchar: 500000\n");
+		await mkdir(join(m.root, "proc", "702"), { recursive: true });
+		await writeFile(join(m.root, "proc", "702", "cgroup"), `0::/${group}\n`);
+		await writeFile(join(m.root, "proc", "702", "cmdline"), "/bin/bash\0-c\0echo ok\0");
+		await writeFile(join(m.root, "proc", "702", "io"), "rchar: 400\nwchar: 200\n");
+		expect((await call(m, "status", sessionRequest(workerId))).line.usage.ioBytes).toBe(600);
+	});
+
+	it("observes running commands directly from cgroup.procs without calling systemctl show until exited", async () => {
+		const m = await machine();
+		const workerId = await mounted(m);
+		const s = sessionAt(m, workerId);
+		m.state.command = "hold";
+		const commandId = randomUUID();
+		const x = commandAt(m, workerId, commandId);
+		await call(m, "run", runRequest(m, workerId, commandId, "sleep 30"));
+
+		const unitCgroup = join(m.root, "cgroup", "qorpera.slice", "qorpera-coding.slice", s.slice, x.unit);
+		await mkdir(unitCgroup, { recursive: true });
+		await writeFile(join(unitCgroup, "cgroup.procs"), "4242\n");
+		m.calls.length = 0;
+
+		const liveOutput = await call(m, "output", outputRequest(workerId, commandId, 0));
+		expect(liveOutput.line).toMatchObject({ state: "running", exit: null, end: 0 });
+		expect(m.calls).toEqual([]);
+
+		await writeFile(join(unitCgroup, "cgroup.procs"), "");
+		await writeFile(join(x.output, "exit.json"), EXIT_0);
+		m.units.set(x.unit, { ...INACTIVE });
+
+		const doneOutput = await call(m, "output", outputRequest(workerId, commandId, 0));
+		expect(doneOutput.line).toMatchObject({ state: "exited", exit: { code: 0, signal: null }, end: 0 });
+		expect(m.calls).toEqual([show(x.unit), ["systemctl", "reset-failed", x.unit]]);
 	});
 });

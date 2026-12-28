@@ -25,6 +25,7 @@ import {
 	MACHINE_APP_CRASH_STDERR_LINES,
 	MACHINE_APP_RESTART_POLICY,
 	MACHINE_FOLDER,
+	MACHINE_GUEST_DAEMON_SCHEMA,
 	MachineAppRingLogger,
 	type MachineGuestPorts,
 	mountMachineFolder,
@@ -38,6 +39,7 @@ import {
 	refreshMachineLease,
 	reloadMachineApp,
 	runMachineGuestCli,
+	runMachineGuestDaemon,
 	runMachineWatchdog,
 	startMachineApp,
 	startMachineCommand,
@@ -79,8 +81,16 @@ async function machine() {
 				unit,
 				"LoadState=loaded\nActiveState=active\nSubState=running\nResult=success\nExecMainCode=0\nExecMainStatus=0\n",
 			);
-		} else if (executable === "/usr/bin/systemctl" && args[0] === "show")
-			return units.get(args[1]) ?? "LoadState=not-found\nActiveState=inactive\nSubState=dead\nResult=success\n";
+		} else if (executable === "/usr/bin/systemctl" && args[0] === "show") {
+			const shownUnits = args.slice(1).filter((arg) => !arg.startsWith("--"));
+			return `${shownUnits
+				.map((unit) =>
+					(
+						units.get(unit) ?? "LoadState=not-found\nActiveState=inactive\nSubState=dead\nResult=success\n"
+					).trimEnd(),
+				)
+				.join("\n\n")}\n`;
+		}
 		// Stopping the commands' slice ends every command unit in it, and systemd forgets them.
 		else if (executable === "/usr/bin/systemctl" && args[0] === "stop" && args[1] === "qorpera-machine.slice") {
 			for (const unit of [...units.keys()]) if (unit.startsWith("qorpera-machine-command-")) units.delete(unit);
@@ -1524,5 +1534,181 @@ describe("managed app supervision, rolling NDJSON logs, and crash summaries", ()
 		expect(bigLogs.crashSummary).not.toBeNull();
 		expect(bigLogs.crashSummary?.exitCode).toBe(1);
 		expect(bigLogs.crashSummary?.stderrTail.length).toBeGreaterThan(0);
+	});
+
+	it("clears stale crash and state files on clean app restart, preserves UTF-8 boundaries, and batches high-volume ring logs", async () => {
+		const m = await machine();
+		await prepareMachineGuest(m.machineId, 900_000, m.ports);
+		await refreshMachineLease(900_000, m.ports);
+		await startMachineApp({ slug: "restart-clean", command: "echo fail >&2; exit 2", port: 4060 }, m.ports);
+		expect(await executeMachineApp("restart-clean", m.ports)).toBe(2);
+		expect((await probeMachineAppHealth("restart-clean", m.ports)).crashSummary).not.toBeNull();
+
+		await startMachineApp({ slug: "restart-clean", command: "echo ok", port: 4060 }, m.ports);
+		expect((await probeMachineAppHealth("restart-clean", m.ports)).crashSummary).toBeNull();
+
+		const burstPorts: MachineGuestPorts = { ...m.ports, appLogSegments: 4, appLogSegmentBytes: 4096 };
+		const ring = new MachineAppRingLogger("utf8-burst", burstPorts);
+		await ring.init();
+		const emojiPrefix = "😀".repeat(2050);
+		void ring.write("stdout", emojiPrefix);
+		for (let index = 2; index <= 500; index += 1) {
+			void ring.write(index % 4 === 0 ? "stderr" : "stdout", `burst-line-${index}`);
+		}
+		await ring.flush();
+		const tail = await queryMachineAppLogs("utf8-burst", { tail: 15 }, burstPorts);
+		expect(tail.lines).toHaveLength(15);
+		expect(tail.truncated).toBe(true);
+		expect(tail.lines.at(-1)?.line).toBe("burst-line-500");
+		expect(tail.lines.at(-1)?.seq).toBe(500);
+		expect(tail.totalMatched).toBeGreaterThan(15);
+
+		const emojiRing = new MachineAppRingLogger("utf8-boundary", m.ports);
+		await emojiRing.init();
+		await emojiRing.write("stdout", emojiPrefix);
+		await emojiRing.flush();
+		const emojiLogs = await queryMachineAppLogs("utf8-boundary", { tail: 5 }, m.ports);
+		expect(emojiLogs.lines[0]?.line.endsWith("...")).toBe(true);
+		expect(emojiLogs.lines[0]?.line.includes("\uFFFD")).toBe(false);
+	});
+
+	it("serves prepare, lease, and ping frames in persistent daemon mode", async () => {
+		const m = await machine();
+		const stdin = new PassThrough();
+		const stdout = new PassThrough();
+		const frames: Record<string, unknown>[] = [];
+		let buf = "";
+		stdout.on("data", (chunk: Buffer) => {
+			buf += chunk.toString("utf8");
+			let nl = buf.indexOf("\n");
+			while (nl >= 0) {
+				const line = buf.slice(0, nl).trim();
+				buf = buf.slice(nl + 1);
+				if (line) frames.push(JSON.parse(line) as Record<string, unknown>);
+				nl = buf.indexOf("\n");
+			}
+		});
+		const run = runMachineGuestDaemon(stdin, stdout, m.ports);
+		await new Promise((r) => setTimeout(r, 15));
+		stdin.write(`${JSON.stringify({ id: "1", op: "prepare", args: [m.machineId, "1"] })}\n`);
+		stdin.write(`${JSON.stringify({ id: "2", op: "refresh-lease", args: ["900000"] })}\n`);
+		stdin.write(`${JSON.stringify({ id: "3", op: "ping", args: [] })}\n`);
+		stdin.end();
+		await expect(run).resolves.toBe(0);
+		expect(frames[0]).toMatchObject({ schema: MACHINE_GUEST_DAEMON_SCHEMA, type: "ready" });
+		expect(frames.find((f) => f.id === "1")?.result).toMatchObject({ machineId: m.machineId });
+		expect(frames.find((f) => f.id === "2")?.result).toMatchObject({ validForMs: 900000 });
+		expect(frames.find((f) => f.id === "3")?.result).toEqual({ ok: true });
+	});
+
+	it("refuses start in daemon mode when expectedBootId mismatches guest boot_id without writing inbox", async () => {
+		const m = await machine();
+		const stdin = new PassThrough();
+		const stdout = new PassThrough();
+		const frames: Record<string, unknown>[] = [];
+		let buf = "";
+		stdout.on("data", (chunk: Buffer) => {
+			buf += chunk.toString("utf8");
+			let nl = buf.indexOf("\n");
+			while (nl >= 0) {
+				const line = buf.slice(0, nl).trim();
+				buf = buf.slice(nl + 1);
+				if (line) frames.push(JSON.parse(line) as Record<string, unknown>);
+				nl = buf.indexOf("\n");
+			}
+		});
+		const commandId = randomUUID();
+		const wrongBoot = "99999999-9999-4999-8999-999999999999";
+		const run = runMachineGuestDaemon(stdin, stdout, m.ports);
+		await new Promise((r) => setTimeout(r, 15));
+		stdin.write(
+			`${JSON.stringify({
+				id: "start-mismatch",
+				op: "start",
+				args: [commandId],
+				expectedBootId: wrongBoot,
+				stdin: JSON.stringify({
+					schema: "qorpera.machine-command-request/v1",
+					machineId: m.machineId,
+					commandId,
+					inputSha256: "a".repeat(64),
+					command: "echo hi",
+					timeoutMs: null,
+				}),
+			})}\n`,
+		);
+		stdin.end();
+		await expect(run).resolves.toBe(0);
+		expect(frames.find((f) => f.id === "start-mismatch")).toMatchObject({
+			type: "reply",
+			error: "MACHINE_GUEST_BOOT_CHANGED",
+		});
+		await expect(readFile(join(m.root, "state/inbox", `${commandId}.json`), "utf8")).rejects.toThrow();
+	});
+
+	it("does not head-of-line block ping behind start waitMs and emits command-ended from relays-ended.log", async () => {
+		const m = await machine();
+		await prepareMachineGuest(m.machineId, 1, m.ports);
+		await refreshMachineLease(900_000, m.ports);
+		const bootId = await m.ports.bootId!();
+		const commandId = randomUUID();
+		const stdin = new PassThrough();
+		const stdout = new PassThrough();
+		const frames: Array<Record<string, unknown> & { at: number }> = [];
+		let buf = "";
+		stdout.on("data", (chunk: Buffer) => {
+			buf += chunk.toString("utf8");
+			let nl = buf.indexOf("\n");
+			while (nl >= 0) {
+				const line = buf.slice(0, nl).trim();
+				buf = buf.slice(nl + 1);
+				if (line) frames.push({ ...(JSON.parse(line) as Record<string, unknown>), at: performance.now() });
+				nl = buf.indexOf("\n");
+			}
+		});
+		const run = runMachineGuestDaemon(stdin, stdout, m.ports);
+		await vi.waitFor(() => expect(frames.some((f) => f.type === "ready")).toBe(true));
+
+		stdin.write(
+			`${JSON.stringify({
+				id: "slow-start",
+				op: "start",
+				args: [commandId],
+				waitMs: 500,
+				stdin: JSON.stringify({
+					schema: "qorpera.machine-command-request/v1",
+					machineId: m.machineId,
+					commandId,
+					inputSha256: "a".repeat(64),
+					command: "sleep 10",
+					timeoutMs: null,
+				}),
+			})}\n`,
+		);
+		stdin.write(`${JSON.stringify({ id: "fast-ping", op: "ping", args: [] })}\n`);
+		await vi.waitFor(() => expect(frames.some((f) => f.id === "fast-ping")).toBe(true), { timeout: 250 });
+		expect(frames.some((f) => f.id === "slow-start")).toBe(false);
+
+		await vi.waitFor(() => expect(frames.some((f) => f.id === "slow-start")).toBe(true), { timeout: 1500 });
+		const startFrame = frames.find((f) => f.id === "slow-start");
+		expect(startFrame?.result).toMatchObject({ state: "running", commandId });
+
+		m.units.set(
+			`qorpera-machine-command-${commandId}.service`,
+			"LoadState=loaded\nActiveState=inactive\nSubState=dead\nResult=success\nExecMainCode=1\nExecMainStatus=0\n",
+		);
+		await appendFile(join(m.root, "run", "relays-ended.log"), `${bootId} ${commandId} 1234\n`);
+		await vi.waitFor(
+			() =>
+				expect(
+					frames.find((f) => f.type === "event" && f.event === "command-ended" && f.commandId === commandId),
+				).toMatchObject({
+					data: { state: "succeeded", exitCode: 0 },
+				}),
+			{ timeout: 1000 },
+		);
+
+		stdin.end();
+		await expect(run).resolves.toBe(0);
 	});
 });

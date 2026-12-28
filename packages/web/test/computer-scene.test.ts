@@ -302,4 +302,62 @@ describe("the scene in the window", () => {
 		scene.dispose();
 		expect(scene.el.hidden).toBe(true);
 	});
+
+	it("stops eye timers while hidden or detached and zeroes replaced canvases on rebuild", async () => {
+		const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
+		const scope = window as unknown as {
+			QORPERA_MOTION_MODEL?: unknown;
+			QORPERA_AVATAR_APPEARANCE?: unknown;
+		};
+		const prevModel = scope.QORPERA_MOTION_MODEL;
+		const prevAppearance = scope.QORPERA_AVATAR_APPEARANCE;
+		scope.QORPERA_MOTION_MODEL = {
+			avatars: [],
+			faces: {
+				crown: [
+					{ x: 40, y: 50, width: 10, height: 10, rotation: 0 },
+					{ x: 60, y: 50, width: 10, height: 10, rotation: 0 },
+				],
+			},
+			avatarColor: (_id: string, _surface: string, color?: string) => color ?? "#fcb51b",
+		};
+		scope.QORPERA_AVATAR_APPEARANCE = {
+			palette: [],
+			prepare: async () => {},
+			drawable: () => document.createElement("canvas"),
+		};
+		try {
+			vi.setSystemTime(new Date("2026-11-13T10:05:00Z"));
+			const scene = new ComputerScene({ figure: "crown", color: "#fcb51b", timeZone: "UTC" });
+			document.body.append(scene.el);
+			scene.set("waking");
+			scene.set("screen");
+			const firstCanvases = [...scene.el.querySelectorAll("canvas")];
+			expect(firstCanvases).toHaveLength(2);
+			for (const canvas of firstCanvases) canvas.width = canvas.height = 512;
+			scene.look({ figure: "crown", color: "#2047bd", timeZone: "UTC" });
+			scene.set("screen");
+			for (const canvas of firstCanvases) {
+				expect(canvas.width).toBe(0);
+				expect(canvas.height).toBe(0);
+			}
+			Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+			document.dispatchEvent(new Event("visibilitychange"));
+			const timersAfterHide = setTimeoutSpy.mock.calls.length;
+			await vi.advanceTimersByTimeAsync(60_000);
+			expect(setTimeoutSpy.mock.calls.length).toBe(timersAfterHide);
+			Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+			document.dispatchEvent(new Event("visibilitychange"));
+			expect(setTimeoutSpy.mock.calls.length).toBeGreaterThan(timersAfterHide);
+			scene.el.remove();
+			const timersAfterDetach = setTimeoutSpy.mock.calls.length;
+			await vi.advanceTimersByTimeAsync(60_000);
+			expect(setTimeoutSpy.mock.calls.length).toBe(timersAfterDetach);
+			scene.dispose();
+		} finally {
+			Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+			scope.QORPERA_MOTION_MODEL = prevModel;
+			scope.QORPERA_AVATAR_APPEARANCE = prevAppearance;
+		}
+	});
 });

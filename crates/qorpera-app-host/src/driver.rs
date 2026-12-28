@@ -1,4 +1,8 @@
 use crate::logs::LogRingBuffer;
+use crate::oci::{
+    ensure_oci_image_imported_with_client, trigger_background_oci_gc, OciImportConfig,
+    OciImportLocks,
+};
 use bytes::Bytes;
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full, Limited};
@@ -7,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::future::Future;
 use std::net::TcpListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -45,6 +49,26 @@ pub struct AppInstanceHandle {
     pub runtime_id: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObservedInstanceStatus {
+    Running,
+    Frozen,
+    Stopped,
+}
+
+#[derive(Debug, Clone)]
+pub struct ObservedManagedInstance {
+    pub runtime_id: String,
+    pub deployment_id_hint: String,
+    pub status: ObservedInstanceStatus,
+    pub upstream_addr: Option<String>,
+    pub bound_port: Option<u16>,
+    pub memory_mb: Option<u32>,
+    pub vcpu_limit: Option<f32>,
+    pub pids_limit: Option<u32>,
+    pub env: HashMap<String, String>,
+}
+
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 pub trait AppRuntimeDriver: Send + Sync {
@@ -57,6 +81,12 @@ pub trait AppRuntimeDriver: Send + Sync {
     fn stop(&self, deployment_id: &str) -> BoxFuture<'_, Result<(), String>>;
     fn delete(&self, deployment_id: &str) -> BoxFuture<'_, Result<(), String>> {
         self.stop(deployment_id)
+    }
+    fn delete_runtime_instance(&self, runtime_id: &str) -> BoxFuture<'_, Result<(), String>> {
+        self.delete(runtime_id)
+    }
+    fn list_managed_instances(&self) -> BoxFuture<'_, Result<Vec<ObservedManagedInstance>, String>> {
+        Box::pin(async { Ok(Vec::new()) })
     }
     fn is_running(&self, deployment_id: &str) -> BoxFuture<'_, bool>;
     fn freeze(&self, _deployment_id: &str) -> BoxFuture<'_, Result<(), String>> {
@@ -126,8 +156,13 @@ async fn drain_bounded_lines<R: AsyncRead + Unpin>(
         if n == 0 {
             break;
         }
-        for &byte in &chunk[..n] {
-            if byte == b'\n' {
+        let mut slice = &chunk[..n];
+        while !slice.is_empty() {
+            if let Some(nl) = slice.iter().position(|&b| b == b'\n') {
+                if !discarding {
+                    let take = nl.min(MAX_CAPTURED_LOG_LINE_BYTES.saturating_sub(line.len()));
+                    line.extend_from_slice(&slice[..take]);
+                }
                 if line.last() == Some(&b'\r') {
                     line.pop();
                 }
@@ -138,12 +173,18 @@ async fn drain_bounded_lines<R: AsyncRead + Unpin>(
                 );
                 line.clear();
                 discarding = false;
-            } else if !discarding {
-                if line.len() < MAX_CAPTURED_LOG_LINE_BYTES {
-                    line.push(byte);
-                } else {
-                    discarding = true;
+                slice = &slice[nl + 1..];
+            } else {
+                if !discarding {
+                    let rem = MAX_CAPTURED_LOG_LINE_BYTES.saturating_sub(line.len());
+                    if slice.len() <= rem {
+                        line.extend_from_slice(slice);
+                    } else {
+                        line.extend_from_slice(&slice[..rem]);
+                        discarding = true;
+                    }
                 }
+                break;
             }
         }
     }
@@ -354,27 +395,38 @@ impl AppRuntimeDriver for LocalProcessDriver {
 }
 
 #[derive(Debug, Deserialize)]
-struct LxdEnvelope {
+pub(crate) struct LxdEnvelope {
     #[serde(rename = "type", default)]
-    kind: String,
+    pub(crate) kind: String,
     #[serde(default)]
-    status_code: u16,
+    pub(crate) status_code: u16,
     #[serde(default)]
-    operation: String,
+    pub(crate) operation: String,
     #[serde(default)]
-    error: String,
+    pub(crate) error: String,
     #[serde(default)]
-    metadata: serde_json::Value,
+    pub(crate) metadata: serde_json::Value,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 struct LxdInstanceInfo {
     #[serde(default)]
+    name: String,
+    #[serde(default)]
     status: String,
     #[serde(default)]
     config: HashMap<String, String>,
     #[serde(default)]
+    expanded_config: HashMap<String, String>,
+    #[serde(default)]
     devices: HashMap<String, HashMap<String, String>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WebAppBudget {
+    pub max_containers: usize,
+    pub max_memory_bytes: u64,
+    pub max_running_cpu_millis: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -391,62 +443,130 @@ struct LxdOperationMetadata {
     err: String,
 }
 
+const MAX_IDLE_LXD_CONNS: usize = 32;
+
 #[derive(Clone)]
-struct LxdUnixClient {
+pub(crate) struct LxdUnixClient {
     socket_path: PathBuf,
+    #[cfg(unix)]
+    pool: Arc<Mutex<Vec<hyper::client::conn::http1::SendRequest<Full<Bytes>>>>>,
 }
 
 impl LxdUnixClient {
-    fn new(socket_path: PathBuf) -> Self {
-        Self { socket_path }
+    pub(crate) fn new(socket_path: PathBuf) -> Self {
+        Self {
+            socket_path,
+            #[cfg(unix)]
+            pool: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    pub(crate) fn socket_path(&self) -> &Path {
+        &self.socket_path
     }
 
     #[cfg(unix)]
-    async fn request_json(
+    async fn connect_sender(
         &self,
-        method: Method,
-        path_and_query: &str,
-        body: Option<serde_json::Value>,
         timeout: Duration,
-    ) -> Result<(StatusCode, LxdEnvelope), String> {
-        if !self.socket_path.exists() {
-            return Err(format!(
-                "lxd unix socket not found at {}",
-                self.socket_path.display()
-            ));
-        }
+    ) -> Result<hyper::client::conn::http1::SendRequest<Full<Bytes>>, String> {
         let stream = tokio::time::timeout(timeout, tokio::net::UnixStream::connect(&self.socket_path))
             .await
             .map_err(|_| "lxd_connect_timeout".to_string())?
-            .map_err(|e| format!("lxd_connect_failed: {e}"))?;
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    format!("lxd unix socket not found at {}", self.socket_path.display())
+                } else {
+                    format!("lxd_connect_failed: {e}")
+                }
+            })?;
         let io = TokioIo::new(stream);
-        let (mut sender, conn) = tokio::time::timeout(timeout, hyper::client::conn::http1::handshake(io))
+        let (sender, conn) = tokio::time::timeout(timeout, hyper::client::conn::http1::handshake(io))
             .await
             .map_err(|_| "lxd_handshake_timeout".to_string())?
             .map_err(|e| format!("lxd_handshake_failed: {e}"))?;
         tokio::spawn(async move {
             let _ = conn.await;
         });
+        Ok(sender)
+    }
 
+    #[cfg(unix)]
+    fn take_idle_sender(&self) -> Option<hyper::client::conn::http1::SendRequest<Full<Bytes>>> {
+        let mut guard = self.pool.lock().ok()?;
+        while let Some(sender) = guard.pop() {
+            if !sender.is_closed() {
+                return Some(sender);
+            }
+        }
+        None
+    }
+
+    #[cfg(unix)]
+    fn return_idle_sender(&self, sender: hyper::client::conn::http1::SendRequest<Full<Bytes>>) {
+        if sender.is_closed() {
+            return;
+        }
+        if let Ok(mut guard) = self.pool.lock() {
+            if guard.len() < MAX_IDLE_LXD_CONNS {
+                guard.push(sender);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn request_json(
+        &self,
+        method: Method,
+        path_and_query: &str,
+        body: Option<serde_json::Value>,
+        timeout: Duration,
+    ) -> Result<(StatusCode, LxdEnvelope), String> {
         let payload = match body {
             Some(v) => Bytes::from(serde_json::to_vec(&v).map_err(|e| e.to_string())?),
             None => Bytes::new(),
         };
-        let mut builder = Request::builder()
-            .method(method)
-            .uri(path_and_query)
-            .header("host", "lxd");
-        if !payload.is_empty() {
-            builder = builder.header("content-type", "application/json");
-        }
-        let req = builder
-            .body(Full::new(payload))
-            .map_err(|e| format!("lxd_request_build_failed: {e}"))?;
+        let build_req = || {
+            let mut builder = Request::builder()
+                .method(method.clone())
+                .uri(path_and_query)
+                .header("host", "lxd");
+            if !payload.is_empty() {
+                builder = builder.header("content-type", "application/json");
+            }
+            builder
+                .body(Full::new(payload.clone()))
+                .map_err(|e| format!("lxd_request_build_failed: {e}"))
+        };
 
-        let res = tokio::time::timeout(timeout, sender.send_request(req))
-            .await
-            .map_err(|_| "lxd_request_timeout".to_string())?
-            .map_err(|e| format!("lxd_request_failed: {e}"))?;
+        let mut sender = None;
+        let mut reused = false;
+        while let Some(mut candidate) = self.take_idle_sender() {
+            if matches!(tokio::time::timeout(timeout, candidate.ready()).await, Ok(Ok(()))) {
+                sender = Some(candidate);
+                reused = true;
+                break;
+            }
+        }
+        let mut sender = match sender {
+            Some(s) => s,
+            None => self.connect_sender(timeout).await?,
+        };
+
+        let req = build_req()?;
+        let res = match tokio::time::timeout(timeout, sender.send_request(req)).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) if reused => {
+                sender = self.connect_sender(timeout).await?;
+                let retry_req = build_req()?;
+                tokio::time::timeout(timeout, sender.send_request(retry_req))
+                    .await
+                    .map_err(|_| "lxd_request_timeout".to_string())?
+                    .map_err(|e| format!("lxd_request_failed: {e}"))?
+            }
+            Ok(Err(e)) => return Err(format!("lxd_request_failed: {e}")),
+            Err(_) => return Err("lxd_request_timeout".to_string()),
+        };
         let status = res.status();
         let bytes = tokio::time::timeout(
             timeout,
@@ -457,13 +577,15 @@ impl LxdUnixClient {
         .map_err(|e| format!("lxd_body_failed: {e}"))?
         .to_bytes();
 
+        self.return_idle_sender(sender);
+
         let envelope: LxdEnvelope = serde_json::from_slice(&bytes)
             .map_err(|e| format!("lxd_invalid_json (status {}): {e}", status.as_u16()))?;
         Ok((status, envelope))
     }
 
     #[cfg(not(unix))]
-    async fn request_json(
+    pub(crate) async fn request_json(
         &self,
         _method: Method,
         _path_and_query: &str,
@@ -517,6 +639,25 @@ impl LxdUnixClient {
         let info: LxdInstanceInfo = serde_json::from_value(env.metadata)
             .map_err(|e| format!("lxd_instance_metadata_invalid: {e}"))?;
         Ok(Some(info))
+    }
+
+    async fn list_instances(&self, project: &str) -> Result<Vec<LxdInstanceInfo>, String> {
+        let path = if project.is_empty() || project == "default" {
+            "/1.0/instances?recursion=1".to_string()
+        } else {
+            format!(
+                "/1.0/instances?project={}&recursion=1",
+                encode_uri_component(project)
+            )
+        };
+        let (status, env) = self
+            .request_json(Method::GET, &path, None, LXD_CONTROL_TIMEOUT)
+            .await?;
+        if status.as_u16() >= 400 || env.kind == "error" {
+            return Err(format!("lxd_list_instances_error: {}", env.error));
+        }
+        serde_json::from_value(env.metadata)
+            .map_err(|e| format!("lxd_list_instances_invalid: {e}"))
     }
 
     async fn get_instance_status(&self, project: &str, name: &str) -> Result<Option<String>, String> {
@@ -762,12 +903,73 @@ fn extract_bound_port(info: &LxdInstanceInfo, bind_ip: &str) -> Option<u16> {
     Some(port)
 }
 
+#[derive(Clone, Copy)]
+struct PendingBudgetReservation {
+    cpu_millis: u64,
+    memory_bytes: u64,
+}
+
+struct PendingBudgetGuard {
+    pending: Arc<Mutex<HashMap<String, PendingBudgetReservation>>>,
+    name: String,
+}
+
+impl Drop for PendingBudgetGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.pending.lock() {
+            guard.remove(&self.name);
+        }
+    }
+}
+
+async fn reserve_web_app_budget(
+    client: &LxdUnixClient,
+    project: &str,
+    budget: WebAppBudget,
+    budget_lock: &tokio::sync::Mutex<()>,
+    pending: &Arc<Mutex<HashMap<String, PendingBudgetReservation>>>,
+    target_name: &str,
+    target_cpu_millis: u64,
+    target_memory_bytes: u64,
+) -> Result<PendingBudgetGuard, String> {
+    let _lock = budget_lock.lock().await;
+    check_web_app_budget(
+        client,
+        project,
+        budget,
+        pending,
+        target_name,
+        target_cpu_millis,
+        target_memory_bytes,
+    )
+    .await?;
+    if let Ok(mut guard) = pending.lock() {
+        guard.insert(
+            target_name.to_string(),
+            PendingBudgetReservation {
+                cpu_millis: target_cpu_millis,
+                memory_bytes: target_memory_bytes,
+            },
+        );
+    }
+    Ok(PendingBudgetGuard {
+        pending: Arc::clone(pending),
+        name: target_name.to_string(),
+    })
+}
+
 pub struct LxdAppDriver {
     pub project: String,
     pub egress_profile: String,
     pub bind_ip: String,
     pub socket_path: PathBuf,
     pub oci_registry_scheme: Option<String>,
+    pub oci_import: Option<OciImportConfig>,
+    pub budget: Option<WebAppBudget>,
+    client: LxdUnixClient,
+    oci_locks: Arc<OciImportLocks>,
+    budget_lock: Arc<tokio::sync::Mutex<()>>,
+    pending_budget: Arc<Mutex<HashMap<String, PendingBudgetReservation>>>,
 }
 
 impl LxdAppDriver {
@@ -786,13 +988,42 @@ impl LxdAppDriver {
         bind_ip: String,
         socket_path: PathBuf,
     ) -> Self {
+        let client = LxdUnixClient::new(socket_path.clone());
         Self {
             project,
             egress_profile,
             bind_ip,
             socket_path,
             oci_registry_scheme: None,
+            oci_import: None,
+            budget: None,
+            client,
+            oci_locks: Arc::new(OciImportLocks::new()),
+            budget_lock: Arc::new(tokio::sync::Mutex::new(())),
+            pending_budget: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    fn lxd_client(&self) -> LxdUnixClient {
+        if self.client.socket_path() == self.socket_path.as_path() {
+            self.client.clone()
+        } else {
+            LxdUnixClient::new(self.socket_path.clone())
+        }
+    }
+
+    pub fn with_oci_import(mut self, config: OciImportConfig) -> Self {
+        self.oci_import = Some(config);
+        self
+    }
+
+    pub fn with_budget(mut self, budget: WebAppBudget) -> Self {
+        self.budget = Some(budget);
+        self
+    }
+
+    pub fn oci_locks(&self) -> &OciImportLocks {
+        &self.oci_locks
     }
 
     pub fn container_name(deployment_id: &str) -> String {
@@ -818,15 +1049,27 @@ impl AppRuntimeDriver for LxdAppDriver {
         let project = self.project.clone();
         let profile = self.egress_profile.clone();
         let bind_ip = self.bind_ip.clone();
-        let client = LxdUnixClient::new(self.socket_path.clone());
+        let client = self.lxd_client();
         let oci_scheme = self.oci_registry_scheme.clone();
+        let oci_import = self.oci_import.clone();
         Box::pin(async move {
             let image = spec
                 .oci_image_ref
                 .clone()
                 .ok_or_else(|| "lxd driver requires oci_image_ref".to_string())?;
+            if spec.memory_mb == 0 {
+                return Err("lxd driver requires memory_mb >= 1".to_string());
+            }
+            let oci_locks = Arc::clone(&self.oci_locks);
+            let budget_lock = Arc::clone(&self.budget_lock);
+            let pending_budget = Arc::clone(&self.pending_budget);
+            let budget = self.budget;
             let cname = Self::container_name(&spec.deployment_id);
             let cpu_cores = spec.vcpu_limit.ceil().max(1.0) as u32;
+            let target_cpu_millis = u64::from(cpu_cores).saturating_mul(1000);
+            let target_memory_bytes = u64::from(spec.memory_mb).saturating_mul(1024 * 1024);
+            let expected_memory = format!("{}MiB", spec.memory_mb);
+            let expected_cpu = cpu_cores.to_string();
 
             let existing = client.get_instance(&project, &cname).await?;
 
@@ -835,28 +1078,90 @@ impl AppRuntimeDriver for LxdAppDriver {
                     let mut config = serde_json::Map::new();
                     config.insert("security.nesting".to_string(), serde_json::json!("false"));
                     config.insert("security.privileged".to_string(), serde_json::json!("false"));
-                    config.insert(
-                        "limits.memory".to_string(),
-                        serde_json::json!(format!("{}MB", spec.memory_mb)),
-                    );
-                    config.insert(
-                        "limits.cpu".to_string(),
-                        serde_json::json!(cpu_cores.to_string()),
-                    );
+                    config.insert("limits.memory".to_string(), serde_json::json!(expected_memory));
+                    config.insert("limits.cpu".to_string(), serde_json::json!(expected_cpu));
                     config.insert(
                         "limits.processes".to_string(),
                         serde_json::json!(spec.pids_limit.to_string()),
                     );
                     config.insert("boot.autostart".to_string(), serde_json::json!("false"));
-                    config.insert(
-                        "environment.PORT".to_string(),
-                        serde_json::json!(spec.port.to_string()),
-                    );
                     for (k, v) in &spec.env {
                         if is_safe_env_key(k) {
                             config.insert(format!("environment.{k}"), serde_json::json!(v));
                         }
                     }
+                    config.insert(
+                        "environment.PORT".to_string(),
+                        serde_json::json!(spec.port.to_string()),
+                    );
+
+                    let raw_source = parse_lxd_image_source(&image, oci_scheme.as_deref());
+                    let is_oci_import = oci_import.is_some()
+                        && raw_source.get("protocol").and_then(|v| v.as_str()) == Some("oci");
+                    if is_oci_import {
+                        if let Some(b) = budget {
+                            let _precheck = reserve_web_app_budget(
+                                &client,
+                                &project,
+                                b,
+                                &budget_lock,
+                                &pending_budget,
+                                &cname,
+                                target_cpu_millis,
+                                target_memory_bytes,
+                            )
+                            .await?;
+                        }
+                    }
+                    let mut _fp_pin = None;
+                    let resolved_source = if let Some(ref import_cfg) = oci_import {
+                        if raw_source.get("protocol").and_then(|v| v.as_str()) == Some("oci") {
+                            let server = raw_source
+                                .get("server")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default();
+                            let alias = raw_source
+                                .get("alias")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default();
+                            let (fp, pin) = ensure_oci_image_imported_with_client(
+                                &client,
+                                &project,
+                                server,
+                                alias,
+                                import_cfg,
+                                &oci_locks,
+                            )
+                            .await?;
+                            _fp_pin = Some(pin);
+                            serde_json::json!({
+                                "type": "image",
+                                "fingerprint": fp,
+                            })
+                        } else {
+                            raw_source
+                        }
+                    } else {
+                        raw_source
+                    };
+
+                    let _budget_guard = if let Some(b) = budget {
+                        Some(
+                            reserve_web_app_budget(
+                                &client,
+                                &project,
+                                b,
+                                &budget_lock,
+                                &pending_budget,
+                                &cname,
+                                target_cpu_millis,
+                                target_memory_bytes,
+                            )
+                            .await?,
+                        )
+                    } else {
+                        None
+                    };
 
                     let create_payload = serde_json::json!({
                         "name": cname,
@@ -870,33 +1175,59 @@ impl AppRuntimeDriver for LxdAppDriver {
                                 "connect": format!("tcp:127.0.0.1:{}", spec.port),
                             }
                         },
-                        "source": parse_lxd_image_source(&image, oci_scheme.as_deref()),
+                        "source": resolved_source,
                     });
                     client
                         .create_instance(&project, create_payload, LXD_CREATE_WAIT_SECS)
                         .await?;
-                    client
+                    if let Err(err) = client
                         .set_instance_state(&project, &cname, "start", false, LXD_STATE_WAIT_SECS)
-                        .await?;
+                        .await
+                    {
+                        let _ = client
+                            .delete_instance(&project, &cname, LXD_STATE_WAIT_SECS)
+                            .await;
+                        return Err(err);
+                    }
                     spec.port
                 }
                 Some(info) if info.status.eq_ignore_ascii_case("running") => {
+                    let needs_limit_patch = container_limits_differ(&info, &expected_memory, &expected_cpu);
                     if let Some(existing_port) = extract_bound_port(&info, &bind_ip) {
-                        logs.push(
-                            &spec.deployment_id,
-                            "system",
-                            format!("reattached running lxd container {cname} on {bind_ip}:{existing_port}"),
-                        );
-                        return Ok(AppInstanceHandle {
-                            deployment_id: spec.deployment_id,
-                            upstream_addr: format!("{bind_ip}:{existing_port}"),
-                            runtime_id: cname,
-                        });
+                        if !needs_limit_patch {
+                            logs.push(
+                                &spec.deployment_id,
+                                "system",
+                                format!("reattached running lxd container {cname} on {bind_ip}:{existing_port}"),
+                            );
+                            return Ok(AppInstanceHandle {
+                                deployment_id: spec.deployment_id,
+                                upstream_addr: format!("{bind_ip}:{existing_port}"),
+                                runtime_id: cname,
+                            });
+                        }
                     }
+                    let _budget_guard = if let Some(b) = budget {
+                        Some(
+                            reserve_web_app_budget(
+                                &client,
+                                &project,
+                                b,
+                                &budget_lock,
+                                &pending_budget,
+                                &cname,
+                                target_cpu_millis,
+                                target_memory_bytes,
+                            )
+                            .await?,
+                        )
+                    } else {
+                        None
+                    };
                     client
                         .set_instance_state(&project, &cname, "stop", true, LXD_FREEZE_WAIT_SECS)
                         .await?;
-                    let patch_payload = build_port_patch(&bind_ip, spec.port);
+                    let patch_payload = build_instance_patch(&bind_ip, spec.port, &expected_memory, &expected_cpu);
                     client
                         .patch_instance(&project, &cname, patch_payload, LXD_STATE_WAIT_SECS)
                         .await?;
@@ -906,25 +1237,45 @@ impl AppRuntimeDriver for LxdAppDriver {
                     spec.port
                 }
                 Some(info) if info.status.eq_ignore_ascii_case("frozen") => {
-                    if let Some(existing_port) = extract_bound_port(&info, &bind_ip) {
-                        client
-                            .set_instance_state(&project, &cname, "unfreeze", false, LXD_FREEZE_WAIT_SECS)
-                            .await?;
-                        logs.push(
-                            &spec.deployment_id,
-                            "system",
-                            format!("unfroze lxd container {cname} on {bind_ip}:{existing_port}"),
-                        );
-                        return Ok(AppInstanceHandle {
-                            deployment_id: spec.deployment_id,
-                            upstream_addr: format!("{bind_ip}:{existing_port}"),
-                            runtime_id: cname,
-                        });
+                    let needs_limit_patch = container_limits_differ(&info, &expected_memory, &expected_cpu);
+                    let _budget_guard = if let Some(b) = budget {
+                        Some(
+                            reserve_web_app_budget(
+                                &client,
+                                &project,
+                                b,
+                                &budget_lock,
+                                &pending_budget,
+                                &cname,
+                                target_cpu_millis,
+                                target_memory_bytes,
+                            )
+                            .await?,
+                        )
+                    } else {
+                        None
+                    };
+                    if !needs_limit_patch {
+                        if let Some(existing_port) = extract_bound_port(&info, &bind_ip) {
+                            client
+                                .set_instance_state(&project, &cname, "unfreeze", false, LXD_FREEZE_WAIT_SECS)
+                                .await?;
+                            logs.push(
+                                &spec.deployment_id,
+                                "system",
+                                format!("unfroze lxd container {cname} on {bind_ip}:{existing_port}"),
+                            );
+                            return Ok(AppInstanceHandle {
+                                deployment_id: spec.deployment_id,
+                                upstream_addr: format!("{bind_ip}:{existing_port}"),
+                                runtime_id: cname,
+                            });
+                        }
                     }
                     client
                         .set_instance_state(&project, &cname, "stop", true, LXD_FREEZE_WAIT_SECS)
                         .await?;
-                    let patch_payload = build_port_patch(&bind_ip, spec.port);
+                    let patch_payload = build_instance_patch(&bind_ip, spec.port, &expected_memory, &expected_cpu);
                     client
                         .patch_instance(&project, &cname, patch_payload, LXD_STATE_WAIT_SECS)
                         .await?;
@@ -934,15 +1285,46 @@ impl AppRuntimeDriver for LxdAppDriver {
                     spec.port
                 }
                 Some(info) => {
+                    let needs_limit_patch = container_limits_differ(&info, &expected_memory, &expected_cpu);
+                    let _budget_guard = if let Some(b) = budget {
+                        Some(
+                            reserve_web_app_budget(
+                                &client,
+                                &project,
+                                b,
+                                &budget_lock,
+                                &pending_budget,
+                                &cname,
+                                target_cpu_millis,
+                                target_memory_bytes,
+                            )
+                            .await?,
+                        )
+                    } else {
+                        None
+                    };
                     let chosen_port = match extract_bound_port(&info, &bind_ip) {
+                        Some(existing_port)
+                            if !needs_limit_patch
+                                && (existing_port == spec.port
+                                    || is_loopback_port_available(&bind_ip, existing_port)) =>
+                        {
+                            existing_port
+                        }
                         Some(existing_port)
                             if existing_port == spec.port
                                 || is_loopback_port_available(&bind_ip, existing_port) =>
                         {
+                            let patch_payload =
+                                build_instance_patch(&bind_ip, existing_port, &expected_memory, &expected_cpu);
+                            client
+                                .patch_instance(&project, &cname, patch_payload, LXD_STATE_WAIT_SECS)
+                                .await?;
                             existing_port
                         }
                         _ => {
-                            let patch_payload = build_port_patch(&bind_ip, spec.port);
+                            let patch_payload =
+                                build_instance_patch(&bind_ip, spec.port, &expected_memory, &expected_cpu);
                             client
                                 .patch_instance(&project, &cname, patch_payload, LXD_STATE_WAIT_SECS)
                                 .await?;
@@ -972,7 +1354,7 @@ impl AppRuntimeDriver for LxdAppDriver {
 
     fn stop(&self, deployment_id: &str) -> BoxFuture<'_, Result<(), String>> {
         let project = self.project.clone();
-        let client = LxdUnixClient::new(self.socket_path.clone());
+        let client = self.lxd_client();
         let cname = Self::container_name(deployment_id);
         Box::pin(async move {
             client
@@ -982,22 +1364,93 @@ impl AppRuntimeDriver for LxdAppDriver {
     }
 
     fn delete(&self, deployment_id: &str) -> BoxFuture<'_, Result<(), String>> {
-        let project = self.project.clone();
-        let client = LxdUnixClient::new(self.socket_path.clone());
         let cname = Self::container_name(deployment_id);
+        self.delete_runtime_instance(&cname)
+    }
+
+    fn delete_runtime_instance(&self, runtime_id: &str) -> BoxFuture<'_, Result<(), String>> {
+        let project = self.project.clone();
+        let client = self.lxd_client();
+        let cname = runtime_id.to_string();
+        let run_oci_gc = self.oci_import.is_some();
+        let oci_locks = Arc::clone(&self.oci_locks);
         Box::pin(async move {
+            if !cname.starts_with("qapp-") {
+                return Err(format!("refusing_non_app_instance_delete: {cname}"));
+            }
             client
                 .set_instance_state(&project, &cname, "stop", true, LXD_FREEZE_WAIT_SECS)
                 .await?;
             client
                 .delete_instance(&project, &cname, LXD_STATE_WAIT_SECS)
-                .await
+                .await?;
+            if run_oci_gc {
+                trigger_background_oci_gc(client, project, oci_locks);
+            }
+            Ok(())
+        })
+    }
+
+    fn list_managed_instances(&self) -> BoxFuture<'_, Result<Vec<ObservedManagedInstance>, String>> {
+        let project = self.project.clone();
+        let bind_ip = self.bind_ip.clone();
+        let client = self.lxd_client();
+        Box::pin(async move {
+            let instances = client.list_instances(&project).await?;
+            let mut observed = Vec::new();
+            for inst in instances {
+                let Some(deployment_id_hint) = inst.name.strip_prefix("qapp-").map(str::to_string) else {
+                    continue;
+                };
+                if deployment_id_hint.is_empty() {
+                    continue;
+                }
+                let status = if inst.status.eq_ignore_ascii_case("running") {
+                    ObservedInstanceStatus::Running
+                } else if inst.status.eq_ignore_ascii_case("frozen") {
+                    ObservedInstanceStatus::Frozen
+                } else {
+                    ObservedInstanceStatus::Stopped
+                };
+                let bound_port = extract_bound_port(&inst, &bind_ip);
+                let upstream_addr = bound_port.map(|p| format!("{bind_ip}:{p}"));
+                let memory_mb = parse_instance_memory_bytes(&inst)
+                    .ok()
+                    .map(|b| (b / (1024 * 1024)).clamp(1, u32::MAX as u64) as u32);
+                let vcpu_limit = parse_instance_cpu_millis(&inst)
+                    .ok()
+                    .map(|m| (m as f32) / 1000.0);
+                let pids_limit = inst
+                    .config
+                    .get("limits.processes")
+                    .and_then(|v| v.parse::<u32>().ok());
+                let mut env = HashMap::new();
+                for (k, v) in &inst.config {
+                    if let Some(env_key) = k.strip_prefix("environment.") {
+                        if env_key != "PORT" && is_safe_env_key(env_key) {
+                            env.insert(env_key.to_string(), v.clone());
+                        }
+                    }
+                }
+                observed.push(ObservedManagedInstance {
+                    runtime_id: inst.name,
+                    deployment_id_hint,
+                    status,
+                    upstream_addr,
+                    bound_port,
+                    memory_mb,
+                    vcpu_limit,
+                    pids_limit,
+                    env,
+                });
+            }
+            Ok(observed)
         })
     }
 
     fn freeze(&self, deployment_id: &str) -> BoxFuture<'_, Result<(), String>> {
         let project = self.project.clone();
-        let client = LxdUnixClient::new(self.socket_path.clone());
+        let client = self.lxd_client();
         let cname = Self::container_name(deployment_id);
         Box::pin(async move {
             client
@@ -1008,9 +1461,42 @@ impl AppRuntimeDriver for LxdAppDriver {
 
     fn unfreeze(&self, deployment_id: &str) -> BoxFuture<'_, Result<(), String>> {
         let project = self.project.clone();
-        let client = LxdUnixClient::new(self.socket_path.clone());
+        let client = self.lxd_client();
         let cname = Self::container_name(deployment_id);
+        let budget = self.budget;
+        let budget_lock = Arc::clone(&self.budget_lock);
+        let pending_budget = Arc::clone(&self.pending_budget);
         Box::pin(async move {
+            let info = client
+                .get_instance(&project, &cname)
+                .await?
+                .ok_or_else(|| format!("lxd_instance_not_found: {cname}"))?;
+            let _budget_guard = if let Some(b) = budget {
+                let target_cpu_millis = parse_instance_cpu_millis(&info)?;
+                let target_memory_bytes = parse_instance_memory_bytes(&info)?;
+                Some(
+                    reserve_web_app_budget(
+                        &client,
+                        &project,
+                        b,
+                        &budget_lock,
+                        &pending_budget,
+                        &cname,
+                        target_cpu_millis,
+                        target_memory_bytes,
+                    )
+                    .await?,
+                )
+            } else {
+                None
+            };
+            if info
+                .config
+                .get("limits.memory")
+                .is_some_and(|v| v.ends_with("MB"))
+            {
+                return Err("lxd_legacy_memory_limit_requires_cold_start".to_string());
+            }
             client
                 .set_instance_state(&project, &cname, "unfreeze", false, LXD_FREEZE_WAIT_SECS)
                 .await
@@ -1019,7 +1505,7 @@ impl AppRuntimeDriver for LxdAppDriver {
 
     fn is_running(&self, deployment_id: &str) -> BoxFuture<'_, bool> {
         let project = self.project.clone();
-        let client = LxdUnixClient::new(self.socket_path.clone());
+        let client = self.lxd_client();
         let cname = Self::container_name(deployment_id);
         Box::pin(async move {
             match client.get_instance_status(&project, &cname).await {
@@ -1030,10 +1516,148 @@ impl AppRuntimeDriver for LxdAppDriver {
     }
 }
 
-fn build_port_patch(bind_ip: &str, port: u16) -> serde_json::Value {
+fn container_limits_differ(info: &LxdInstanceInfo, expected_memory: &str, expected_cpu: &str) -> bool {
+    info.config.get("limits.memory").map(|s| s.as_str()) != Some(expected_memory)
+        || info.config.get("limits.cpu").map(|s| s.as_str()) != Some(expected_cpu)
+}
+
+fn parse_instance_cpu_millis(info: &LxdInstanceInfo) -> Result<u64, String> {
+    let raw = info
+        .expanded_config
+        .get("limits.cpu")
+        .or_else(|| info.config.get("limits.cpu"))
+        .map(|s| s.as_str())
+        .ok_or_else(|| format!("web_app_budget_unreadable_instance: missing limits.cpu on {}", info.name))?;
+    let cores: u64 = raw
+        .parse()
+        .ok()
+        .filter(|&n| (1..=1024).contains(&n))
+        .ok_or_else(|| format!("web_app_budget_unreadable_instance: invalid limits.cpu {raw} on {}", info.name))?;
+    Ok(cores.saturating_mul(1000))
+}
+
+fn parse_lxd_memory_bytes_conservative(raw: &str) -> Option<u64> {
+    if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) {
+        return raw.parse::<u64>().ok().filter(|&n| n >= 1);
+    }
+    let (digits, mult): (&str, u64) = if let Some(d) = raw.strip_suffix("KiB").or_else(|| raw.strip_suffix("KB")) {
+        (d, 1024)
+    } else if let Some(d) = raw.strip_suffix("MiB").or_else(|| raw.strip_suffix("MB")) {
+        (d, 1024 * 1024)
+    } else if let Some(d) = raw.strip_suffix("GiB").or_else(|| raw.strip_suffix("GB")) {
+        (d, 1024 * 1024 * 1024)
+    } else if let Some(d) = raw.strip_suffix("TiB").or_else(|| raw.strip_suffix("TB")) {
+        (d, 1024_u64 * 1024 * 1024 * 1024)
+    } else {
+        return None;
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let count = digits.parse::<u64>().ok().filter(|&n| n >= 1)?;
+    count.checked_mul(mult)
+}
+
+fn parse_instance_memory_bytes(info: &LxdInstanceInfo) -> Result<u64, String> {
+    let raw = info
+        .expanded_config
+        .get("limits.memory")
+        .or_else(|| info.config.get("limits.memory"))
+        .map(|s| s.as_str())
+        .ok_or_else(|| format!("web_app_budget_unreadable_instance: missing limits.memory on {}", info.name))?;
+    parse_lxd_memory_bytes_conservative(raw)
+        .ok_or_else(|| format!("web_app_budget_unreadable_instance: invalid limits.memory {raw} on {}", info.name))
+}
+
+async fn check_web_app_budget(
+    client: &LxdUnixClient,
+    project: &str,
+    budget: WebAppBudget,
+    pending: &Arc<Mutex<HashMap<String, PendingBudgetReservation>>>,
+    target_name: &str,
+    target_cpu_millis: u64,
+    target_memory_bytes: u64,
+) -> Result<(), String> {
+    if target_cpu_millis > budget.max_running_cpu_millis {
+        return Err(format!(
+            "web_app_budget_exceeded: requested cpu {target_cpu_millis}m exceeds limit {}m",
+            budget.max_running_cpu_millis
+        ));
+    }
+    if target_memory_bytes > budget.max_memory_bytes {
+        return Err(format!(
+            "web_app_budget_exceeded: requested memory {target_memory_bytes} exceeds limit {}",
+            budget.max_memory_bytes
+        ));
+    }
+    let instances = client.list_instances(project).await?;
+    let pending_snapshot: HashMap<String, PendingBudgetReservation> = pending
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::with_capacity(instances.len());
+    let mut other_count: usize = 0;
+    let mut other_memory: u64 = 0;
+    let mut other_running_cpu: u64 = 0;
+    for inst in &instances {
+        seen_names.insert(inst.name.clone());
+        if inst.name == target_name {
+            continue;
+        }
+        other_count = other_count.saturating_add(1);
+        if let Some(resv) = pending_snapshot.get(&inst.name) {
+            other_memory = other_memory.saturating_add(resv.memory_bytes);
+            other_running_cpu = other_running_cpu.saturating_add(resv.cpu_millis);
+        } else {
+            let mem = parse_instance_memory_bytes(inst)?;
+            let stopped = inst.status.eq_ignore_ascii_case("stopped");
+            let suspended = stopped || inst.status.eq_ignore_ascii_case("frozen");
+            if !stopped {
+                other_memory = other_memory.saturating_add(mem);
+            }
+            if !suspended {
+                other_running_cpu = other_running_cpu.saturating_add(parse_instance_cpu_millis(inst)?);
+            }
+        }
+    }
+    for (name, resv) in &pending_snapshot {
+        if name == target_name || seen_names.contains(name) {
+            continue;
+        }
+        other_count = other_count.saturating_add(1);
+        other_memory = other_memory.saturating_add(resv.memory_bytes);
+        other_running_cpu = other_running_cpu.saturating_add(resv.cpu_millis);
+    }
+    if other_count.saturating_add(1) > budget.max_containers {
+        return Err(format!(
+            "web_app_budget_exceeded: container count {} exceeds limit {}",
+            other_count.saturating_add(1),
+            budget.max_containers
+        ));
+    }
+    if other_memory.saturating_add(target_memory_bytes) > budget.max_memory_bytes {
+        return Err(format!(
+            "web_app_budget_exceeded: total memory {} exceeds limit {}",
+            other_memory.saturating_add(target_memory_bytes),
+            budget.max_memory_bytes
+        ));
+    }
+    if other_running_cpu.saturating_add(target_cpu_millis) > budget.max_running_cpu_millis {
+        return Err(format!(
+            "web_app_budget_exceeded: running cpu {}m exceeds limit {}m",
+            other_running_cpu.saturating_add(target_cpu_millis),
+            budget.max_running_cpu_millis
+        ));
+    }
+    Ok(())
+}
+
+fn build_instance_patch(bind_ip: &str, port: u16, memory_limit: &str, cpu_limit: &str) -> serde_json::Value {
     serde_json::json!({
         "config": {
             "environment.PORT": port.to_string(),
+            "limits.memory": memory_limit,
+            "limits.cpu": cpu_limit,
         },
         "devices": {
             "http-ingress": {

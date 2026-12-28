@@ -52,6 +52,14 @@ begin
 	-- The deletion row gone (as in a test reset; a real deletion purges the company), they read again.
 	perform pg_temp.fx(format('delete from public.qorpera_company_deletions where profile_id in (%L, %L)', c_profile, c_other));
 	foreach a in array array['{"kind":"platform"}'::jsonb, pg_temp.member(2)] loop perform pg_temp.reads_ok(a); end loop;
+
+	if not exists (
+		select 1 from pg_proc
+		where oid = 'public.qorpera_folder_read_actor(uuid,jsonb)'::regprocedure
+			and position('20260930001000' in prosrc) > 0
+	) then
+		raise exception 'qorpera_folder_read_actor must keep the 20260930001000 marker checked by runtime activation guards';
+	end if;
 end $$;
 
 rollback;

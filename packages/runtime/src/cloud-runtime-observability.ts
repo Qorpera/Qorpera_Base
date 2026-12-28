@@ -1,5 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
+import { UUID_ANY_CASE_PATTERN as UUID } from "@qorpera/contracts";
+import { CloudRunTelemetry } from "./cloud-run-telemetry.ts";
 
 export const CLOUD_RUNTIME_OBSERVATION_SCHEMA = "qorpera.runtime-observation/v1";
 /** Runtime-owned tools observed under their own registered name. Connector tools
@@ -63,6 +65,7 @@ export const CLOUD_RUNTIME_TOOL_OPERATIONS = [
 	// Company mail (M2b): an email from a mailbox; finding received mail; saving a received attachment (M2c-1).
 	"send_mail",
 	"find_mail",
+	"manage_mail",
 	"save_attachment",
 	// The node's folder search (F3, "Light threads").
 	"company_search",
@@ -120,15 +123,43 @@ export const CLOUD_RUNTIME_TOOL_OPERATIONS = [
 	"hire_team",
 	"narrate_app",
 	"narrate_explainer",
+	"inspect_surface",
+	"stage_surface_artifact",
+	"compose_surface_layout",
 	"coding_record_change",
+	"coding_publish_artifact",
+	"coding_report_progress",
 	"coding_view_attachment",
 	"propose_surface",
+	"create_surface",
+	"archive_surface",
 	"start_surface_session",
+	"steer_surface_session",
+	"inspect_surface_session",
+	"verify_surface_session",
+	"cancel_surface_session_turn",
+	"configure_surface_runtime",
 	"stage_surface_patch",
 	"stage_surface_ops_action",
 	"manage_surface_automation",
 	"surface_reply",
 	"surface_ask",
+	"place_phone_call",
+	"read_phone_call",
+	"more_tools",
+	"subagent_spawn",
+	"subagent_wait",
+	"subagent_status",
+	"subagent_cancel",
+	"coding_workspace",
+	"coding_subworktree_create",
+	"coding_subworktree_diff",
+	"coding_subworktree_merge",
+	"coding_subworktree_cleanup",
+	"manage_mission",
+	"swarm_post_note",
+	"swarm_read_board",
+	"spawn_cross_surface_session",
 ] as const;
 /** Closed vocabulary; the SQL ingestion function checks the same list. */
 export const CLOUD_RUNTIME_OPERATIONS = [
@@ -145,6 +176,12 @@ export const CLOUD_RUNTIME_OPERATIONS = [
 	"diagnostic_export",
 	// Auto-review (v130): the reviewer's own model turn before an acting call.
 	"action_review",
+	"claude_code_tool",
+	"home_command",
+	"web_search",
+	"turn_correction",
+	"recovery_attempt",
+	"subagent_run",
 ] as const;
 export const CLOUD_RUNTIME_OUTCOMES = [
 	"succeeded",
@@ -199,7 +236,6 @@ export function cloudRuntimeErrorCategory(error: unknown, signal?: AbortSignal):
 		return signal.reason instanceof Error && signal.reason.name === "TimeoutError" ? "timeout" : "cancelled";
 	return error instanceof CloudRuntimeDiagnosticError ? error.category : "unknown";
 }
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const SHA = /^[0-9a-f]{64}$/;
 const COUNTERS = [
 	"inputBytes",
@@ -250,6 +286,7 @@ export interface CloudRuntimeObservation {
 export type CloudRuntimeObservationDetails = Partial<
 	Pick<
 		CloudRuntimeObservation,
+		| "durationMs"
 		| "errorCategory"
 		| "receiptId"
 		| "readId"
@@ -438,6 +475,7 @@ const LIVE_OPERATIONS: readonly CloudRuntimeOperation[] = ["message_composition"
  * accumulates promises, delays tool calls or changes a product result.
  */
 export class CloudRuntimeObservability {
+	readonly telemetry = new CloudRunTelemetry();
 	readonly #assignmentId: string | null;
 	readonly #publish: CloudRuntimeObservationPublisher;
 	readonly #clock: () => number;
@@ -548,7 +586,9 @@ export class CloudRuntimeObservability {
 				finished = true;
 				try {
 					if (
-						!Object.keys(next).every((key) => ["errorCategory", "receiptId", "readId", ...COUNTERS].includes(key))
+						!Object.keys(next).every((key) =>
+							["durationMs", "errorCategory", "receiptId", "readId", ...COUNTERS].includes(key),
+						)
 					) {
 						this.#dropped++;
 						return;
@@ -559,7 +599,11 @@ export class CloudRuntimeObservability {
 						return;
 					}
 					const end = this.#ticks();
-					const duration = begin !== null && end !== null ? Math.round(end - begin) : null;
+					const computed = begin !== null && end !== null ? Math.round(end - begin) : null;
+					const duration =
+						typeof next.durationMs === "number" && Number.isSafeInteger(next.durationMs) && next.durationMs >= 0
+							? next.durationMs
+							: computed;
 					result = parseCloudRuntimeObservation({
 						...row,
 						...details,
@@ -597,6 +641,7 @@ export class CloudRuntimeObservability {
 	}
 
 	#emit(row: CloudRuntimeObservation): void {
+		this.telemetry.observe(row, (CLOUD_RUNTIME_TOOL_OPERATIONS as readonly string[]).includes(row.operation));
 		if (this.#closed || this.#queue.length >= QUEUE_ROWS) {
 			this.#dropped++;
 			return;

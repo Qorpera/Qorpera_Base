@@ -1,8 +1,8 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createSocket } from "node:dgram";
-import { existsSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { existsSync, readFileSync } from "node:fs";
+import { chmod, mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -11,13 +11,21 @@ import { afterAll, describe, expect, it, vi } from "vitest";
 import { readCodeChecks } from "../src/code-checks.ts";
 import { codeSiteCollectAnswer, codeSiteReported } from "../src/code-site.ts";
 import { type CodeSiteUploadFile, CodeSiteUploads } from "../src/code-site-uploads.ts";
-import { CompanyMachineSecretsManager } from "../src/company-machine-secrets.ts";
+import { CompanyMachineSecretsManager, maskAppLogText } from "../src/company-machine-secrets.ts";
 import {
+	APP_HOST_CONTROL_TIMEOUT_MS,
+	APP_HOST_DEPLOY_TIMEOUT_MS,
 	buildNativeAppEnvSpec,
+	createRepoBuildSerializer,
 	deployCodeSiteToNativeEdge,
 	fetchAppLogs,
+	isDefiniteAppHostDeployRefusal,
 	NATIVE_WEB_HOSTING_RPCS,
 	parseNativeCodeSiteSpec,
+	provisionCompanyDataDirectLogin,
+	resolveAppRuntimeEnv,
+	revokeCompanyDataDirectLogin,
+	stopHostedAppDeployment,
 	triggerBlueGreenAppDeploy,
 } from "../src/native-webapp-deploy.ts";
 import { parseHeadersFile, parseRedirectsFile, uploadSiteBlobsToEdge } from "../src/site-blob-upload.ts";
@@ -241,7 +249,14 @@ describe("CodeSiteUploads with nativeEdge for static and full-stack webapps", ()
 		});
 
 		const storedBlobs = new Map<string, Uint8Array>();
-		const blobFetch = vi.fn(async (url: string, init: { method: "HEAD" | "PUT"; body?: Uint8Array }) => {
+		const blobFetch = vi.fn(async (url: string, init: { method: "HEAD" | "PUT" | "POST"; body?: Uint8Array }) => {
+			if (init.method === "POST" && url.endsWith("/_internal/blobs/exists")) {
+				const parsed = JSON.parse(new TextDecoder().decode(init.body)) as { hashes: string[] };
+				return {
+					status: 200,
+					json: async () => ({ existing: parsed.hashes.filter((h) => storedBlobs.has(h)) }),
+				};
+			}
 			const sha = url.split("/").at(-1) as string;
 			if (init.method === "HEAD") return { status: storedBlobs.has(sha) ? 200 : 404 };
 			if (init.body) storedBlobs.set(sha, init.body);
@@ -488,8 +503,141 @@ describe("CodeSiteUploads with nativeEdge for static and full-stack webapps", ()
 					},
 				},
 			});
+
+			for (const status of [400, 401, 403, 404, 409, 422]) {
+				expect(isDefiniteAppHostDeployRefusal(new Error(`APP_HOST_DEPLOY_FAILED_${status}`)), String(status)).toBe(
+					true,
+				);
+			}
+			for (const status of [408, 429, 500, 502, 503, 504]) {
+				expect(isDefiniteAppHostDeployRefusal(new Error(`APP_HOST_DEPLOY_FAILED_${status}`)), String(status)).toBe(
+					false,
+				);
+			}
+			expect(isDefiniteAppHostDeployRefusal(new Error("TimeoutError"))).toBe(false);
+
+			const abortedController = new AbortController();
+			abortedController.abort(new Error("caller-aborted"));
+			let unhealthySignalAborted: boolean | null = null;
+			let emittedUnhealthyError = "";
+			const secretToken = "sk-live-unhealthy-leak-test-987654";
+			await expect(
+				triggerBlueGreenAppDeploy({
+					appHostInternalUrl: "http://127.0.0.1:8096",
+					controlToken: "app-control-secret-token",
+					deploymentId: DEPLOYMENT_ID,
+					siteId: SITE_ID,
+					slug: "booking-app",
+					environmentId: ENVIRONMENT,
+					control: {
+						call: async (_method, args, sig) => {
+							unhealthySignalAborted = sig.aborted;
+							emittedUnhealthyError = String((args.p_event as { error?: string }).error ?? "");
+							return { ok: true };
+						},
+					},
+					ociImageRef: IMAGE_REF,
+					healthPath: "/health",
+					idleTimeoutSec: 600,
+					memoryMb: 512,
+					vcpuLimit: 1,
+					env: { PORT: "3000", STRIPE_KEY: secretToken },
+					signal: abortedController.signal,
+					fetchImpl: async () => {
+						throw new Error(`boom with ${secretToken} and app-control-secret-token`);
+					},
+				}),
+			).rejects.toThrow(/boom/);
+			expect(unhealthySignalAborted).toBe(false);
+			expect(emittedUnhealthyError).not.toContain(secretToken);
+			expect(emittedUnhealthyError).not.toContain("app-control-secret-token");
+			expect(emittedUnhealthyError).toContain("***");
 		} finally {
 			await rm(rootDir, { recursive: true, force: true });
+		}
+	});
+
+	it("allows blue-green app deploys longer than the 30s control timeout", async () => {
+		expect(APP_HOST_DEPLOY_TIMEOUT_MS).toBeGreaterThanOrEqual(180_000);
+		expect(APP_HOST_DEPLOY_TIMEOUT_MS).toBeGreaterThan(APP_HOST_CONTROL_TIMEOUT_MS);
+		vi.useFakeTimers();
+		const originalFetch = globalThis.fetch;
+		try {
+			globalThis.fetch = vi.fn((_input: string | URL | Request, init?: RequestInit) => {
+				const signal = init?.signal;
+				return new Promise<Response>((resolve, reject) => {
+					const timer = setTimeout(() => {
+						resolve(
+							new Response(JSON.stringify({ upstream_addr: "127.0.0.1:41234" }), {
+								status: 200,
+								headers: { "content-type": "application/json" },
+							}),
+						);
+					}, APP_HOST_CONTROL_TIMEOUT_MS + 15_000);
+					signal?.addEventListener(
+						"abort",
+						() => {
+							clearTimeout(timer);
+							reject(signal.reason);
+						},
+						{ once: true },
+					);
+				});
+			}) as typeof fetch;
+
+			const pending = triggerBlueGreenAppDeploy({
+				appHostInternalUrl: "http://127.0.0.1:8096",
+				controlToken: "app-token",
+				deploymentId: DEPLOYMENT_ID,
+				siteId: SITE_ID,
+				ociImageRef: IMAGE_REF,
+				healthPath: "/health",
+				idleTimeoutSec: 600,
+				memoryMb: 512,
+				vcpuLimit: 1,
+				env: { PORT: "3000" },
+			});
+
+			await vi.advanceTimersByTimeAsync(APP_HOST_CONTROL_TIMEOUT_MS + 15_000);
+			await expect(pending).resolves.toEqual({ upstreamAddr: "127.0.0.1:41234" });
+		} finally {
+			globalThis.fetch = originalFetch;
+			vi.useRealTimers();
+		}
+	});
+
+	it("serializes repo builds without unhandled rejections when a build fails", async () => {
+		const serialize = createRepoBuildSerializer();
+		const unhandled: unknown[] = [];
+		const onUnhandled = (reason: unknown) => {
+			unhandled.push(reason);
+		};
+		process.on("unhandledRejection", onUnhandled);
+		try {
+			const order: string[] = [];
+			let release!: () => void;
+			const gate = new Promise<void>((resolve) => {
+				release = resolve;
+			});
+			const first = serialize("env:owner/repo", async () => {
+				order.push("first-start");
+				await gate;
+				order.push("first-fail");
+				throw new Error("DEPLOY_TIMED_OUT");
+			});
+			const second = serialize("env:owner/repo", async () => {
+				order.push("second-run");
+				return "ok";
+			});
+			await vi.waitFor(() => expect(order).toEqual(["first-start"]));
+			release();
+			await expect(first).rejects.toThrow("DEPLOY_TIMED_OUT");
+			await expect(second).resolves.toBe("ok");
+			await new Promise((resolve) => setTimeout(resolve, 10));
+			expect(order).toEqual(["first-start", "first-fail", "second-run"]);
+			expect(unhandled).toEqual([]);
+		} finally {
+			process.off("unhandledRejection", onUnhandled);
 		}
 	});
 });
@@ -740,6 +888,543 @@ describe.skipIf(!hasRustBinaries)("cross-process E2E: live qorpera-web-router + 
 			});
 		} finally {
 			dnsSocket.close();
+		}
+	});
+
+	it("forwards is_preview on triggerBlueGreenAppDeploy and stops hosted deployments cleanly", async () => {
+		const calls: { url: string; method: string; body?: string }[] = [];
+		const deployed = await triggerBlueGreenAppDeploy({
+			appHostInternalUrl: "http://127.0.0.1:8096/",
+			controlToken: "app-token",
+			deploymentId: DEPLOYMENT_ID,
+			siteId: SITE_ID,
+			ociImageRef: IMAGE_REF,
+			healthPath: "/health",
+			idleTimeoutSec: 300,
+			memoryMb: 512,
+			vcpuLimit: 1,
+			env: { PORT: "3000" },
+			isPreview: true,
+			fetchImpl: async (url, init) => {
+				calls.push({ url, method: init.method, ...(init.body !== undefined ? { body: init.body } : {}) });
+				return { status: 200, body: JSON.stringify({ upstream_addr: "127.0.0.1:41901" }) };
+			},
+		});
+		expect(deployed).toEqual({ upstreamAddr: "127.0.0.1:41901" });
+		expect(JSON.parse(calls[0]!.body!)).toMatchObject({
+			deployment_id: DEPLOYMENT_ID,
+			site_id: SITE_ID,
+			is_preview: true,
+		});
+
+		await stopHostedAppDeployment({
+			appHostInternalUrl: "http://127.0.0.1:8096",
+			controlToken: "app-token",
+			deploymentId: DEPLOYMENT_ID,
+			fetchImpl: async (url, init) => {
+				calls.push({ url, method: init.method });
+				return { status: 404, body: '{"error":"not_found"}' };
+			},
+		});
+		expect(calls[1]).toEqual({
+			url: `http://127.0.0.1:8096/_internal/apps/${DEPLOYMENT_ID}/stop`,
+			method: "POST",
+		});
+
+		await expect(
+			stopHostedAppDeployment({
+				appHostInternalUrl: "http://127.0.0.1:8096",
+				controlToken: "app-token",
+				deploymentId: DEPLOYMENT_ID,
+				fetchImpl: async () => ({ status: 500, body: "boom" }),
+			}),
+		).rejects.toThrow("APP_HOST_STOP_FAILED_500");
+	});
+});
+
+describe("hosted app runtime env, broker secret resolution, direct-login DB provisioning, and edge nftables", () => {
+	it("merges non-secret runtimeEnvConfig and companyDataPublicUrl while rejecting platform/reserved overrides", () => {
+		expect(
+			buildNativeAppEnvSpec({
+				port: 4000,
+				repositoryOwner: "company",
+				repositoryName: "portal",
+				companyDataUrl: "http://127.0.0.1:8088",
+				companyDataPublicUrl: "https://data.qorpera.com",
+				runtimeEnvConfig: {
+					PUBLIC_APP_NAME: "Portal",
+					PORT: "9999",
+					NODE_ENV: "development",
+					DATABASE_URL: "postgres://spoofed",
+					QORPERA_COMPANY_DATA_URL: "http://evil",
+					BAD_CTRL: "line1\nline2",
+				},
+			}),
+		).toEqual({
+			PUBLIC_APP_NAME: "Portal",
+			PORT: "4000",
+			NODE_ENV: "production",
+			QORPERA_REPOSITORY: "company/portal",
+			QORPERA_COMPANY_DATA_URL: "http://127.0.0.1:8088",
+			QORPERA_COMPANY_DATA_PUBLIC_URL: "https://data.qorpera.com",
+		});
+	});
+
+	it("provisions and revokes scoped Postgres direct-login credentials per principal", async () => {
+		const calls: Array<{ url: string; method: string; body?: string; auth?: string }> = [];
+		const conn = "postgresql://qorpera_app_1:s3cr3tpass@10.99.0.10:5432/co_shop?sslmode=require";
+		const result = await provisionCompanyDataDirectLogin({
+			companyDataUrl: "http://127.0.0.1:8088/",
+			directLoginToken: "direct-admin-tok",
+			environmentId: ENVIRONMENT,
+			database: "shop",
+			principal: DEPLOYMENT_ID,
+			fetchImpl: async (url, init) => {
+				calls.push({
+					url,
+					method: init.method,
+					...(init.body !== undefined ? { body: init.body } : {}),
+					auth: init.headers.authorization,
+				});
+				return {
+					status: 200,
+					body: JSON.stringify({
+						connectionString: conn,
+						host: "10.99.0.10",
+						port: 5432,
+						database: "co_shop",
+						schema: "public",
+						user: "qorpera_app_1",
+					}),
+				};
+			},
+		});
+		expect(result.connectionString).toBe(conn);
+		expect(calls).toEqual([
+			{
+				url: `http://127.0.0.1:8088/v1/admin/company-data/${ENVIRONMENT}/direct-login`,
+				method: "POST",
+				auth: "Bearer direct-admin-tok",
+				body: JSON.stringify({
+					database: "shop",
+					access: "read-write",
+					connectionLimit: 4,
+					principal: DEPLOYMENT_ID,
+				}),
+			},
+		]);
+
+		const revoked = await revokeCompanyDataDirectLogin({
+			companyDataUrl: "http://127.0.0.1:8088/",
+			directLoginToken: "direct-admin-tok",
+			environmentId: ENVIRONMENT,
+			database: "shop",
+			principal: DEPLOYMENT_ID,
+			fetchImpl: async (url, init) => {
+				calls.push({ url, method: init.method, auth: init.headers.authorization });
+				return { status: 200, body: JSON.stringify({ revoked: true }) };
+			},
+		});
+		expect(revoked).toBe(true);
+		expect(calls[1]).toEqual({
+			url: `http://127.0.0.1:8088/v1/admin/company-data/${ENVIRONMENT}/direct-login/shop?principal=${DEPLOYMENT_ID}`,
+			method: "DELETE",
+			auth: "Bearer direct-admin-tok",
+		});
+
+		await expect(
+			provisionCompanyDataDirectLogin({
+				companyDataUrl: "http://127.0.0.1:8088",
+				directLoginToken: "tok",
+				environmentId: "not-a-uuid",
+				database: "shop",
+			}),
+		).rejects.toThrow("COMPANY_DATA_DIRECT_LOGIN_ENV_INVALID");
+
+		await expect(
+			provisionCompanyDataDirectLogin({
+				companyDataUrl: "http://127.0.0.1:8088",
+				directLoginToken: "tok",
+				environmentId: ENVIRONMENT,
+				database: "qorpera",
+			}),
+		).rejects.toThrow("COMPANY_DATA_DIRECT_LOGIN_DATABASE_INVALID");
+
+		await expect(
+			provisionCompanyDataDirectLogin({
+				companyDataUrl: "http://127.0.0.1:8088",
+				directLoginToken: "tok",
+				environmentId: ENVIRONMENT,
+				database: "shop",
+				fetchImpl: async () => ({ status: 503, body: "unavailable" }),
+			}),
+		).rejects.toThrow("COMPANY_DATA_DIRECT_LOGIN_FAILED_503");
+
+		await expect(
+			provisionCompanyDataDirectLogin({
+				companyDataUrl: "http://127.0.0.1:8088",
+				directLoginToken: "tok",
+				environmentId: ENVIRONMENT,
+				database: "shop",
+				fetchImpl: async () => ({ status: 200, body: JSON.stringify({ connectionString: "http://not-pg" }) }),
+			}),
+		).rejects.toThrow("COMPANY_DATA_DIRECT_LOGIN_INVALID_RESPONSE");
+	});
+
+	it("resolves broker secrets and per-deployment DATABASE_URL with read-only dev previews", async () => {
+		const baseEnvSpec = Object.freeze({
+			PORT: "3000",
+			NODE_ENV: "production",
+			QORPERA_REPOSITORY: "company/portal",
+			PUBLIC_ORIGIN: "https://portal.example.com",
+		});
+		const secretVal = "sk-live-secret-token-778899";
+		const dbUrlProd = "postgresql://app_prod:db-pass-998877@10.99.0.10:5432/co_shop?sslmode=require";
+		const dbUrlDev = "postgresql://app_dev:db-pass-112233@10.99.0.10:5432/co_shop?sslmode=require";
+		const directPayloads: Array<Record<string, unknown>> = [];
+
+		const brokerUrls: string[] = [];
+
+		const resolved = await resolveAppRuntimeEnv({
+			baseEnvSpec,
+			companyId: COMPANY,
+			siteId: SITE_ID,
+			environmentId: ENVIRONMENT,
+			deploymentId: DEPLOYMENT_ID,
+			targetEnv: "prod",
+			hasRuntimeSecrets: true,
+			linkedDatabaseName: "shop",
+			nativeEdge: {
+				routerInternalUrl: "http://127.0.0.1:8094",
+				controlToken: "edge-tok",
+				companyDataUrl: "http://127.0.0.1:8088",
+				companyDataDirectLoginToken: "direct-tok",
+				companyDataFetchImpl: async (_url, init) => {
+					directPayloads.push(JSON.parse(init.body ?? "{}") as Record<string, unknown>);
+					return {
+						status: 200,
+						body: JSON.stringify({
+							connectionString: dbUrlProd,
+							host: "10.99.0.10",
+							port: 5432,
+							database: "co_shop",
+							schema: "public",
+							user: "app_prod",
+						}),
+					};
+				},
+				broker: {
+					origin: "https://broker.internal",
+					executorToken: "exec-tok",
+					executorOwner: "node-1",
+					machineIdSha256: MACHINE_SHA,
+					fetchImpl: async (url) => {
+						brokerUrls.push(String(url));
+						return new Response(
+							JSON.stringify({
+								schema: "qorpera.app-secrets/v1",
+								siteId: SITE_ID,
+								slug: "portal",
+								scope: "runtime",
+								targetEnv: "prod",
+								secrets: {
+									STRIPE_API_KEY: secretVal,
+									PORT: "99999999",
+								},
+							}),
+							{ status: 200, headers: { "content-type": "application/json" } },
+						);
+					},
+				},
+			},
+		});
+
+		expect(brokerUrls).toEqual([`https://broker.internal/v1/app-secrets?company=${COMPANY}`]);
+		expect(baseEnvSpec).not.toHaveProperty("STRIPE_API_KEY");
+		expect(baseEnvSpec).not.toHaveProperty("DATABASE_URL");
+		expect(resolved.runtimeEnv).toEqual({
+			PORT: "3000",
+			NODE_ENV: "production",
+			QORPERA_REPOSITORY: "company/portal",
+			PUBLIC_ORIGIN: "https://portal.example.com",
+			STRIPE_API_KEY: secretVal,
+			DATABASE_URL: dbUrlProd,
+		});
+		expect(directPayloads[0]).toEqual({
+			database: "shop",
+			access: "read-write",
+			connectionLimit: 4,
+			principal: DEPLOYMENT_ID,
+		});
+		expect(resolved.secretNames).toEqual(["DATABASE_URL", "STRIPE_API_KEY"]);
+		const masked = maskAppLogText(resolved.mask, `failed connecting ${dbUrlProd} with ${secretVal}`);
+		expect(masked).not.toContain(secretVal);
+		expect(masked).not.toContain(dbUrlProd);
+
+		const previewDepId = "66666666-6666-4666-8666-666666666666";
+		const resolvedDev = await resolveAppRuntimeEnv({
+			baseEnvSpec,
+			companyId: COMPANY,
+			siteId: SITE_ID,
+			environmentId: ENVIRONMENT,
+			deploymentId: previewDepId,
+			targetEnv: "dev",
+			hasRuntimeSecrets: false,
+			linkedDatabaseName: "shop",
+			nativeEdge: {
+				routerInternalUrl: "http://127.0.0.1:8094",
+				controlToken: "edge-tok",
+				companyDataUrl: "http://127.0.0.1:8088",
+				companyDataDirectLoginToken: "direct-tok",
+				companyDataFetchImpl: async (_url, init) => {
+					directPayloads.push(JSON.parse(init.body ?? "{}") as Record<string, unknown>);
+					return {
+						status: 200,
+						body: JSON.stringify({
+							connectionString: dbUrlDev,
+							host: "10.99.0.10",
+							port: 5432,
+							database: "co_shop",
+							schema: "public",
+							user: "app_dev",
+						}),
+					};
+				},
+			},
+		});
+		expect(resolvedDev.runtimeEnv.DATABASE_URL).toBe(dbUrlDev);
+		expect(directPayloads[1]).toEqual({
+			database: "shop",
+			access: "read-only",
+			connectionLimit: 2,
+			principal: previewDepId,
+		});
+
+		const rollbackGenCalls: Array<{ method: string; url: string; body?: string }> = [];
+		const resolvedRollback = await resolveAppRuntimeEnv({
+			baseEnvSpec,
+			companyId: COMPANY,
+			siteId: SITE_ID,
+			environmentId: ENVIRONMENT,
+			deploymentId: DEPLOYMENT_ID,
+			directLoginGeneration: previewDepId,
+			targetEnv: "prod",
+			hasRuntimeSecrets: false,
+			linkedDatabaseName: "shop",
+			nativeEdge: {
+				routerInternalUrl: "http://127.0.0.1:8094",
+				controlToken: "edge-tok",
+				companyDataUrl: "http://127.0.0.1:8088",
+				companyDataDirectLoginToken: "direct-tok",
+				companyDataFetchImpl: async (url, init) => {
+					rollbackGenCalls.push({ method: init.method, url, ...(init.body ? { body: init.body } : {}) });
+					return {
+						status: 200,
+						body: JSON.stringify({
+							connectionString: dbUrlProd,
+							host: "10.99.0.10",
+							port: 5432,
+							database: "co_shop",
+							schema: "public",
+							user: "app_prod_rb",
+						}),
+					};
+				},
+			},
+		});
+		expect(resolvedRollback.runtimeEnv.DATABASE_URL).toBe(dbUrlProd);
+		expect(JSON.parse(rollbackGenCalls[0]!.body!)).toEqual({
+			database: "shop",
+			access: "read-write",
+			connectionLimit: 4,
+			principal: DEPLOYMENT_ID,
+			generation: previewDepId,
+		});
+
+		const revokeUrls: string[] = [];
+		const revokedNoDb = await revokeCompanyDataDirectLogin({
+			companyDataUrl: "http://127.0.0.1:8088",
+			directLoginToken: "direct-tok",
+			environmentId: ENVIRONMENT,
+			database: null,
+			principal: DEPLOYMENT_ID,
+			generation: previewDepId,
+			fetchImpl: async (url, init) => {
+				expect(init.method).toBe("DELETE");
+				revokeUrls.push(url);
+				return { status: 200, body: JSON.stringify({ revoked: true }) };
+			},
+		});
+		expect(revokedNoDb).toBe(true);
+		expect(revokeUrls[0]).toBe(
+			`http://127.0.0.1:8088/v1/admin/company-data/${ENVIRONMENT}/direct-login?principal=${DEPLOYMENT_ID}&generation=${previewDepId}`,
+		);
+		expect(
+			await revokeCompanyDataDirectLogin({
+				companyDataUrl: "http://127.0.0.1:8088",
+				directLoginToken: "direct-tok",
+				environmentId: ENVIRONMENT,
+				database: null,
+			}),
+		).toBe(false);
+
+		await expect(
+			resolveAppRuntimeEnv({
+				baseEnvSpec,
+				companyId: COMPANY,
+				siteId: SITE_ID,
+				environmentId: ENVIRONMENT,
+				deploymentId: DEPLOYMENT_ID,
+				targetEnv: "prod",
+				hasRuntimeSecrets: true,
+				linkedDatabaseName: null,
+				nativeEdge: { routerInternalUrl: "http://127.0.0.1:8094", controlToken: "edge-tok" },
+			}),
+		).rejects.toThrow("APP_SECRETS_BROKER_UNAVAILABLE");
+
+		await expect(
+			resolveAppRuntimeEnv({
+				baseEnvSpec,
+				companyId: COMPANY,
+				siteId: SITE_ID,
+				environmentId: ENVIRONMENT,
+				deploymentId: DEPLOYMENT_ID,
+				targetEnv: "prod",
+				hasRuntimeSecrets: false,
+				linkedDatabaseName: "shop",
+				nativeEdge: { routerInternalUrl: "http://127.0.0.1:8094", controlToken: "edge-tok" },
+			}),
+		).rejects.toThrow("COMPANY_DATA_DIRECT_LOGIN_UNAVAILABLE");
+	});
+
+	it("keeps company_data_endpoints allow rule before @blocked_v4 reject in nftables-edge.nft and validates install-web-hosting.sh syntax", () => {
+		const nft = readFileSync(join(REPO_ROOT, "deploy/web-hosting/nftables-edge.nft"), "utf8");
+		expect(nft).toContain("set company_data_endpoints {");
+		expect(nft).toContain("type ipv4_addr . inet_service");
+		const allowRule = 'iifname "qweb0" ip daddr . tcp dport @company_data_endpoints accept';
+		const blockRule = 'iifname "qweb0" ip daddr @blocked_v4 reject';
+		const allowIdx = nft.indexOf(allowRule);
+		const blockIdx = nft.indexOf(blockRule);
+		expect(allowIdx).toBeGreaterThan(-1);
+		expect(blockIdx).toBeGreaterThan(allowIdx);
+
+		execFileSync("bash", ["-n", join(REPO_ROOT, "deploy/web-hosting/install-web-hosting.sh")], { stdio: "pipe" });
+		execFileSync("bash", ["-n", join(REPO_ROOT, "deploy/web-hosting/builder-railpack.sh")], { stdio: "pipe" });
+	});
+
+	it("scopes Buildah layer cache per company and keeps build-cache tag while rejecting unsafe cache scopes", async () => {
+		const dir = await mkdtemp(join(tmpdir(), "qorpera-builder-cache-"));
+		try {
+			const srcDir = join(dir, "src");
+			const binDir = join(dir, "bin");
+			const homeDir = join(dir, "home");
+			const logFile = join(dir, "buildah.log");
+			await mkdir(srcDir, { recursive: true });
+			await mkdir(binDir, { recursive: true });
+			await mkdir(homeDir, { recursive: true });
+			await writeFile(join(srcDir, "Dockerfile"), "FROM scratch\n");
+			await writeFile(join(binDir, "pasta"), "#!/usr/bin/env bash\nexit 0\n");
+			await chmod(join(binDir, "pasta"), 0o755);
+			const fakeDigest = `sha256:${"e".repeat(64)}`;
+			await writeFile(
+				join(binDir, "buildah"),
+				[
+					"#!/usr/bin/env bash",
+					"set -euo pipefail",
+					`printf '%s\\n' "$*" >> "${logFile}"`,
+					`if [ "\${1:-}" = "unshare" ]; then`,
+					"  shift",
+					'  "$@"',
+					"  exit $?",
+					"fi",
+					"for ((i=1; i<=$#; i++)); do",
+					`  arg="\${!i}"`,
+					'  if [ "$arg" = "images" ]; then',
+					'    printf "2026-11-28 20:00:00 +0000 UTC\\t127.0.0.1:5000/qorpera-apps/newest:build-cache\\n"',
+					'    printf "2026-11-28 19:00:00 +0000 UTC\\t127.0.0.1:5000/qorpera-apps/middle:build-cache\\n"',
+					'    printf "2026-11-28 18:00:00 +0000 UTC\\t127.0.0.1:5000/qorpera-apps/oldest:build-cache\\n"',
+					"    exit 0",
+					"  fi",
+					'  if [ "$arg" = "--digestfile" ]; then',
+					"    next=$((i + 1))",
+					`    printf '%s\\n' "${fakeDigest}" > "\${!next}"`,
+					"  fi",
+					"done",
+					"exit 0",
+				].join("\n"),
+			);
+			await chmod(join(binDir, "buildah"), 0o755);
+
+			const scriptPath = join(REPO_ROOT, "deploy/web-hosting/builder-railpack.sh");
+			const baseEnv = {
+				PATH: `${binDir}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`,
+				HOME: homeDir,
+			};
+
+			execFileSync(scriptPath, [srcDir, "127.0.0.1:5000/qorpera-apps/unscoped:c0-abcdef123456"], {
+				env: baseEnv,
+				encoding: "utf8",
+			});
+			const unscopedBud = readFileSync(logFile, "utf8")
+				.trim()
+				.split("\n")
+				.find((line) => line.includes(" bud "));
+			expect(unscopedBud).toBeTruthy();
+			expect(unscopedBud).not.toContain("--layers");
+			await writeFile(logFile, "");
+
+			const staleScopeDir = join(homeDir, ".local/share/containers/storage-scopes/stale-company-old");
+			await mkdir(staleScopeDir, { recursive: true });
+			const staleMarker = join(staleScopeDir, ".last-used");
+			await writeFile(staleMarker, "");
+			const twoHoursAgo = new Date(Date.now() - 2 * 3600 * 1000);
+			await utimes(staleMarker, twoHoursAgo, twoHoursAgo);
+
+			const env = {
+				...baseEnv,
+				QORPERA_BUILDAH_CACHE_SCOPE: COMPANY,
+				QORPERA_BUILDAH_CACHE_MAX_REPOS: "2",
+				QORPERA_BUILDAH_MAX_SCOPES: "1",
+			};
+			const out = execFileSync(scriptPath, [srcDir, "127.0.0.1:5000/qorpera-apps/demo:c1-abcdef123456"], {
+				env,
+				encoding: "utf8",
+			}).trim();
+			expect(out).toBe(`127.0.0.1:5000/qorpera-apps/demo@${fakeDigest}`);
+
+			const invocations = readFileSync(logFile, "utf8").trim().split("\n");
+			const budLine = invocations.find((line) => line.includes(" bud "));
+			expect(budLine).toBeTruthy();
+			expect(budLine).toContain("--layers");
+			expect(budLine).toContain(`storage-scopes/${COMPANY}`);
+			expect(
+				invocations.some((line) =>
+					line.includes(
+						" tag 127.0.0.1:5000/qorpera-apps/demo:c1-abcdef123456 127.0.0.1:5000/qorpera-apps/demo:build-cache",
+					),
+				),
+			).toBe(true);
+			expect(
+				invocations.some((line) => line.includes(" rmi 127.0.0.1:5000/qorpera-apps/demo:c1-abcdef123456")),
+			).toBe(true);
+			expect(invocations.some((line) => line.includes(" rmi 127.0.0.1:5000/qorpera-apps/oldest:build-cache"))).toBe(
+				true,
+			);
+			expect(invocations.some((line) => line.includes(" rmi 127.0.0.1:5000/qorpera-apps/newest:build-cache"))).toBe(
+				false,
+			);
+			expect(invocations.some((line) => line.includes(" rmi --prune"))).toBe(true);
+			expect(invocations.some((line) => line.includes("rmi --all --force"))).toBe(true);
+			expect(existsSync(staleScopeDir)).toBe(false);
+
+			expect(() =>
+				execFileSync(scriptPath, [srcDir, "127.0.0.1:5000/qorpera-apps/demo:c2-abcdef123456"], {
+					env: { ...env, QORPERA_BUILDAH_CACHE_SCOPE: "../escape" },
+					stdio: "pipe",
+				}),
+			).toThrow();
+		} finally {
+			await rm(dir, { recursive: true, force: true });
 		}
 	});
 });

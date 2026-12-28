@@ -19,6 +19,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import {
+	CODING_CHECK_CACHES,
 	CODING_GUEST,
 	CODING_GUEST_HELPER_MAX_BYTES,
 	CODING_PACKAGE_CACHE_ENVIRONMENT,
@@ -59,6 +60,7 @@ import {
 	CODING_BOOT_READY_COMMAND,
 	CODING_FOLDER_GIT_ENVIRONMENT,
 	CODING_HOST_RPCS,
+	CODING_MACHINE_CHANNEL,
 	codingFolderGitEnvironment,
 	codingHostId,
 	LxdCodingExecutorHost,
@@ -95,8 +97,22 @@ import {
 	lxdCodingSessionStorage,
 } from "../src/coding-machine.ts";
 import type { CodingSecretMask } from "../src/coding-secret-mask.ts";
+import { type ParsedCodingSetup, parseCodingSetup } from "../src/coding-setup.ts";
+import { CodingSetupLifecycle } from "../src/coding-setup-lifecycle.ts";
 import { type LxdCodingVmBinding, lxdCodingVmPlan } from "../src/coding-vm.ts";
-import type { LxdInstanceExecStreamClient, LxdInstanceProgramClient, LxdInstanceRecord } from "../src/lxd-client.ts";
+import {
+	type LxdExecPipeRequest,
+	type LxdInstanceExecStreamClient,
+	type LxdInstanceProgramClient,
+	type LxdInstanceRecord,
+	validExecPipe,
+} from "../src/lxd-client.ts";
+import {
+	PREVIEW_WORKSPACE_CHECK,
+	PREVIEW_WORKSPACE_SYNC,
+	previewWorkspaceDir,
+	previewWorkspaceKey,
+} from "../src/surface-preview-workspace.ts";
 import { watchAbortSignalAny } from "./helpers/abort-any.ts";
 import { testAgentMac, testAgentPlug } from "./helpers/coding-machine.ts";
 
@@ -127,6 +143,7 @@ const mocked = vi.hoisted(() => ({
 	guestStatus: vi.fn(),
 	guestStatusAll: vi.fn(),
 	guestMount: vi.fn(),
+	guestClose: vi.fn(),
 	folderTransports: [] as Record<string, unknown>[],
 	/** The folder model's transports the host builds are the real ones, over the guest agent's client faked here. */
 	realTransports: false,
@@ -187,6 +204,7 @@ vi.mock("../src/coding-guest-client.ts", () => ({
 		status = mocked.guestStatus;
 		statusAll = mocked.guestStatusAll;
 		mount = mocked.guestMount;
+		close = mocked.guestClose;
 	},
 	CodingGuestRefused: class extends Error {
 		readonly code: string;
@@ -2665,7 +2683,7 @@ describe("housekeeping of a member's machines", () => {
 			environmentId: f.machine.environmentId,
 			providerId: "coding",
 			providerPolicySha256: "a".repeat(64),
-			repository: f.claim.repository,
+			repository: f.claim.repository!,
 			storage: lxdCodingSessionStorage(f.machine, f.placement, workerId),
 			project: "coding",
 			imageFingerprint: "b".repeat(64),
@@ -2966,6 +2984,7 @@ describe("a coding session on the folder model", () => {
 					machine: f.machine,
 					bootId: f.bootId,
 					uid: 200000,
+					guest: expect.objectContaining({ mount: expect.any(Function) }),
 				},
 				expect.any(Number),
 				f.signal,
@@ -4671,6 +4690,77 @@ describe("a coding session on the folder model", () => {
 		]);
 		expect(f.boundary.mock.invocationCallOrder[1]).toBeLessThan(f.repositories.export.mock.invocationCallOrder[0]!);
 	});
+	it("hands in on its own view's save: another session's view, unsaved or still saving, holds nothing of it", async () => {
+		const f = await folderFixture();
+		const viewOf = vi.fn<CodingFolderViews["viewOf"]>(async () => f.viewId);
+		Object.assign(f.views, { viewOf });
+		await f.host.prepareWorkspace(f.claim, f.turn(), f.signal);
+		f.boundary.mockResolvedValueOnce({
+			machine: f.machine.machineId,
+			reads: "released" as const,
+			views: [
+				{ viewId: f.viewId, unsaved: 0 },
+				{ viewId: randomUUID(), unsaved: 769, unsavedOutcome: "not_applied" },
+				{ viewId: randomUUID(), error: "SAVING" },
+			],
+		});
+		expect(await f.host.publish(f.claim, f.submission, f.signal)).toEqual({
+			pullRequest: f.pullRequest,
+			noChange: false,
+		});
+		expect(viewOf.mock.calls).toEqual([[f.claim.workerId, f.signal]]);
+		expect(f.boundary.mock.calls).toEqual([[f.machine.machineId, [], f.signal]]);
+	});
+	it("asks the boundary again while its own view is still saving, and hands in once it saved", async () => {
+		const f = await folderFixture();
+		Object.assign(f.views, { viewOf: vi.fn<CodingFolderViews["viewOf"]>(async () => f.viewId) });
+		await f.host.prepareWorkspace(f.claim, f.turn(), f.signal);
+		f.boundary.mockResolvedValueOnce({
+			machine: f.machine.machineId,
+			reads: "released" as const,
+			views: [{ viewId: f.viewId, error: "SAVING" }],
+		});
+		expect(await f.host.publish(f.claim, f.submission, f.signal)).toEqual({
+			pullRequest: f.pullRequest,
+			noChange: false,
+		});
+		expect(f.boundary.mock.calls).toEqual([
+			[f.machine.machineId, [], f.signal],
+			[f.machine.machineId, [], f.signal],
+		]);
+		expect(f.boundary.mock.invocationCallOrder[1]).toBeLessThan(f.repositories.export.mock.invocationCallOrder[0]!);
+	});
+	it("does not wait on its own view's BUSY, which is not a save still running: the hand-in is held at once", async () => {
+		const f = await folderFixture();
+		Object.assign(f.views, { viewOf: vi.fn<CodingFolderViews["viewOf"]>(async () => f.viewId) });
+		await f.host.prepareWorkspace(f.claim, f.turn(), f.signal);
+		f.boundary.mockResolvedValueOnce({
+			machine: f.machine.machineId,
+			reads: "released" as const,
+			views: [{ viewId: f.viewId, error: "BUSY" }],
+		});
+		await expect(f.host.publish(f.claim, f.submission, f.signal)).rejects.toThrow(
+			new Error("CODING_FOLDER_BOUNDARY_HELD:BUSY"),
+		);
+		expect(f.boundary.mock.calls).toEqual([[f.machine.machineId, [], f.signal]]);
+	});
+	it("publishes nothing when its own view's save did not get through, though every other view saved", async () => {
+		const f = await folderFixture();
+		Object.assign(f.views, { viewOf: vi.fn<CodingFolderViews["viewOf"]>(async () => f.viewId) });
+		await f.host.prepareWorkspace(f.claim, f.turn(), f.signal);
+		f.boundary.mockResolvedValueOnce({
+			machine: f.machine.machineId,
+			reads: "released" as const,
+			views: [
+				{ viewId: randomUUID(), unsaved: 0 },
+				{ viewId: f.viewId, unsaved: 30, unsavedOutcome: "not_applied" },
+			],
+		});
+		await expect(f.host.publish(f.claim, f.submission, f.signal)).rejects.toThrow(
+			new Error("CODING_FOLDER_BOUNDARY_HELD:UNSAVED_NOT_APPLIED"),
+		);
+		expect(f.repositories.export).not.toHaveBeenCalled();
+	});
 	it("checks a publication against the session's values and its environment asked again, the pull request first", async () => {
 		const f = await folderFixture();
 		// Made-up values.
@@ -5836,13 +5926,40 @@ describe("a run of a repository's checks in the session's machine (own code stor
 			pollMs?: number | null;
 			/** What the machine's agent says of its package caches at the mount (true: a new agent that made them). */
 			packageCaches?: boolean;
+			previewBuilder?: boolean;
+			withClaimBaseSha?: boolean;
+			setupResult?: ParsedCodingSetup;
+			setupLifecycle?: CodingSetupLifecycle;
+			nativeEdge?: {
+				readonly routerInternalUrl: string;
+				readonly controlToken: string;
+				readonly fetchImpl: (
+					url: string,
+					init?: RequestInit,
+				) => Promise<{ ok: boolean; status: number; json?: () => Promise<unknown>; text?: () => Promise<string> }>;
+			};
+			execInstancePipe?: LxdCodingExecutorHostOptions["client"]["execInstancePipe"];
 		} = {},
 	) {
 		const f = await folderFixture();
 		f.agent.packageCaches = options.packageCaches ?? true;
 		f.claim.repository = { host: "qorpera", owner: "acme", name: "shop", baseBranch: "main" };
+		if (options.previewBuilder) f.claim.previewBuilder = true;
+		if (options.withClaimBaseSha) f.claim.baseSha = f.baseSha;
+		const readSetup = vi.fn(
+			async () =>
+				options.setupResult ?? {
+					file: null,
+					setupDigest: "",
+					refused: false,
+					problems: [],
+					setupSpec: (await parseCodingSetup({ read: async () => ({ kind: "missing" }) })).setupSpec,
+					dockerfiles: [],
+				},
+		);
 		Object.assign(f.repositories, {
 			start: vi.fn<NonNullable<CodingFolderRepositories["start"]>>(async () => ({ baseSha: f.baseSha })),
+			readSetup,
 		});
 		// The vault: each answer it gives, counted.
 		const vault = vi.fn<CodingEnvironmentSource["environment"]>(async () => ({
@@ -5857,6 +5974,10 @@ describe("a run of a repository's checks in the session's machine (own code stor
 		});
 		const host = new LxdCodingExecutorHost({
 			...f.options,
+			client: {
+				...f.options.client,
+				...(options.execInstancePipe ? { execInstancePipe: options.execInstancePipe } : {}),
+			},
 			folder: {
 				...f.folder,
 				report,
@@ -5866,6 +5987,8 @@ describe("a run of a repository's checks in the session's machine (own code stor
 				...(options.boundaryMs === undefined ? {} : { checksBoundaryMs: options.boundaryMs }),
 			},
 			...(commandSecrets ? { commandSecrets } : {}),
+			...(options.nativeEdge ? { nativeEdge: options.nativeEdge } : {}),
+			...(options.setupLifecycle ? { setupLifecycle: options.setupLifecycle } : {}),
 		});
 		mocked.realTransports = true;
 		// The tail as the words' rule cuts it (part C1's own tests hold its bounds): here it says what it was handed.
@@ -5949,6 +6072,7 @@ describe("a run of a repository's checks in the session's machine (own code stor
 			...f,
 			host,
 			session,
+			readSetup,
 			vault,
 			logged,
 			/** When the log line of `step` for `commandId` was written, in the order of every mock's calls. */
@@ -6160,6 +6284,7 @@ describe("a run of a repository's checks in the session's machine (own code stor
 			BUN_INSTALL_CACHE_DIR: "/var/cache/qorpera-packages/bun",
 			TURBO_CACHE_DIR: "/var/cache/qorpera-packages/turbo",
 			SCCACHE_DIR: "/var/cache/qorpera-packages/sccache",
+			NODE_COMPILE_CACHE: "/var/cache/qorpera-packages/node-compile-cache",
 		});
 		const company = Object.fromEntries(
 			Object.keys(CODING_PACKAGE_CACHE_ENVIRONMENT).map((name) => [name, `/company/value/of/${name}`]),
@@ -6475,6 +6600,15 @@ describe("a run of a repository's checks in the session's machine (own code stor
 		expect(f.logged).toContainEqual(
 			expect.objectContaining({ event: "code-checks-error", step: "command", index: 0 }),
 		);
+	});
+
+	it("paces failed start retries when checksPollMs is unset", async () => {
+		const f = await checksFixture({ pollMs: null, budgetMs: 450 });
+		mocked.guestRun.mockRejectedValue(new Error("LXD operation failed"));
+		const run = await f.run(CHECKS.slice(0, 1));
+		expect(run).toEqual({ state: "not_run", why: "budget", code: "CODE_CHECKS_BUDGET" });
+		expect(mocked.guestRun.mock.calls.length).toBeGreaterThanOrEqual(1);
+		expect(mocked.guestRun.mock.calls.length).toBeLessThanOrEqual(5);
 	});
 
 	it("asks a call that failed once again at the next read, and goes on", async () => {
@@ -7183,6 +7317,29 @@ describe("a run of a repository's checks in the session's machine (own code stor
 			expect(f.logged.at(-1)).not.toHaveProperty("site");
 		});
 
+		it("uses native limits and v2 even for an implicit static recipe, and reports the matching refusal", async () => {
+			const nativeEdge = {
+				routerInternalUrl: "http://127.0.0.1:8088",
+				controlToken: "tok",
+				fetchImpl: vi.fn(async () => ({ ok: true, status: 200 })),
+			};
+			const f = await siteFixture({
+				nativeEdge,
+				collect: { printed: `tree ${TREE}\nfiles 10000\nbytes 536870912\n` },
+			});
+			expect(await f.site()).toMatchObject({
+				state: "passed",
+				site: { state: "made", kind: "static", files: 10000, bytes: 536870912 },
+			});
+			expect(f.command("collect").environment.QORPERA_SITE_NATIVE).toBe("1");
+			const failed = await siteFixture({
+				nativeEdge,
+				collect: { code: 3, printed: "SITE_FILE_TOO_LARGE movie.mp4\n" },
+			});
+			const run = await failed.site();
+			if (run.state !== "site_refused") throw new Error(run.state);
+			expect(codeSiteRefusedSummary(run.problem, RECIPE.folder)).toContain("100 MiB: movie.mp4");
+		});
 		it("collects the site after the last check passed, as one more command of the run, and makes it once the boundary saved it", async () => {
 			const f = await siteFixture();
 			expect(await f.site()).toEqual({
@@ -9475,6 +9632,257 @@ describe("a run of a repository's checks in the session's machine (own code stor
 			expect(builds[0]?.environment.QORPERA_CHECK_CWD).toBe("web");
 			expect(builds[0]?.environment.SHOP_KEY).toBeUndefined();
 			expect(Object.values(builds[0]?.environment ?? {})).not.toContain("secret-shop-333333");
+			const copyRun = f.ran().find((run) => run.environment.QORPERA_CHECKS_COMMIT === COMMIT);
+			expect(copyRun?.environment.QORPERA_CHECKS_BLESSED_CACHES_BRANCH).toBe(f.claim.repository!.baseBranch);
+			expect(copyRun?.environment.QORPERA_CHECKS_CACHE_ROOT).toContain(CODING_CHECK_CACHES.root);
+			expect(copyRun?.environment.QORPERA_CHECKS_CACHES).toBeUndefined();
+			expect(f.folderExecStream).not.toHaveBeenCalled();
+		});
+
+		it("never saves shared check caches even when buildPreview succeeds", async () => {
+			const f = await checksFixture();
+			const builtTree = "e".repeat(40);
+			f.ending((run) => {
+				if (run.environment.QORPERA_SITE_FOLDER) {
+					return { code: 0, printed: `tree ${builtTree}\nfiles 1\nbytes 12\n` };
+				}
+				return { code: 0 };
+			});
+			const result = await f.host.buildPreview(
+				f.claim,
+				{
+					buildId: randomUUID(),
+					commitSha: COMMIT,
+					treeSha: "d".repeat(40),
+					recipe: { run: "npm run build", cwd: ".", folder: "dist", timeoutSeconds: 120 },
+					attempt: 1,
+				},
+				f.signal,
+			);
+			expect(result).toEqual({ outcome: "built", builtTreeSha: builtTree });
+			const copyRun = f.ran().find((run) => run.environment.QORPERA_CHECKS_COMMIT === COMMIT);
+			expect(copyRun?.environment.QORPERA_CHECKS_BLESSED_CACHES_BRANCH).toBe(f.claim.repository!.baseBranch);
+			expect(copyRun?.environment.QORPERA_CHECKS_CACHE_ROOT).toContain(CODING_CHECK_CACHES.root);
+			expect(copyRun?.environment.QORPERA_CHECKS_CACHES).toBeUndefined();
+			expect(f.folderExecStream).not.toHaveBeenCalled();
+		});
+
+		it("skips worktree preparation and setup discovery for previewBuilder and uses warm incremental workspace on nativeEdge", async () => {
+			const html = Buffer.from("<!doctype html><h1>Warm</h1>");
+			const htmlHash = createHash("sha256").update(html).digest("hex");
+			const scannedDirs: string[] = [];
+			const uploadedBlobs: string[] = [];
+			const execInstancePipe = vi.fn<NonNullable<LxdCodingExecutorHostOptions["client"]["execInstancePipe"]>>(
+				async (_project, _instance, request) => {
+					const rawStdin =
+						request.stdin instanceof Uint8Array ? Buffer.from(request.stdin).toString("utf8") : "{}";
+					const cfg = JSON.parse(rawStdin) as { outputDir?: string; files?: readonly unknown[] };
+					if (cfg.outputDir && !cfg.files) {
+						scannedDirs.push(cfg.outputDir);
+						return {
+							exitCode: 0,
+							stdout: Buffer.from(
+								JSON.stringify({
+									files: [{ path: "index.html", bytes: html.byteLength, sha256: htmlHash }],
+									redirects: null,
+									headers: null,
+									hasCredentialInputs: false,
+									shared: {},
+								}),
+							),
+							stderrTail: Buffer.alloc(0),
+						};
+					}
+					return {
+						exitCode: 0,
+						stdout: Buffer.concat([Buffer.from(`${htmlHash} ${html.byteLength}\n`), html]),
+						stderrTail: Buffer.alloc(0),
+					};
+				},
+			);
+			const fetchImpl = vi.fn(async (url: string) => {
+				if (url.endsWith("/_internal/blobs/exists")) {
+					return {
+						ok: true,
+						status: 200,
+						json: async () => ({ existing: [] }),
+					};
+				}
+				uploadedBlobs.push(url);
+				return { ok: true, status: 201 };
+			});
+			const f = await checksFixture({
+				previewBuilder: true,
+				nativeEdge: {
+					routerInternalUrl: "http://127.0.0.1:8088",
+					controlToken: "tok",
+					fetchImpl,
+				},
+				execInstancePipe,
+			});
+			expect(f.repositories.prepare).not.toHaveBeenCalled();
+			expect(f.readSetup).toHaveBeenCalledTimes(1);
+			const result = await f.host.buildPreview(
+				f.claim,
+				{
+					buildId: randomUUID(),
+					commitSha: COMMIT,
+					treeSha: "d".repeat(40),
+					recipe: {
+						run: "npm ci --no-audit && npm run build",
+						cwd: "web",
+						folder: "web/dist",
+						timeoutSeconds: 120,
+					},
+					attempt: 1,
+				},
+				f.signal,
+			);
+			expect(result).toMatchObject({ outcome: "built" });
+			const expectedKey = previewWorkspaceKey("code/acme/shop", "web");
+			const expectedWsDir = previewWorkspaceDir(f.state.guestUid as number, expectedKey);
+			const syncRun = f.ran().find((run) => run.environment.QORPERA_CHECKS_COMMIT === COMMIT);
+			expect(syncRun?.command).toBe(PREVIEW_WORKSPACE_SYNC);
+			expect(syncRun?.environment.QORPERA_PREVIEW_WORKSPACE_KEY).toBe(expectedKey);
+			expect(syncRun?.environment.QORPERA_PREVIEW_OUTPUT_FOLDER).toBe("web/dist");
+			const buildRun = f
+				.ran()
+				.find((run) => run.environment.QORPERA_CHECK_RUN === "npm ci --no-audit && npm run build");
+			expect(buildRun?.command).toBe(PREVIEW_WORKSPACE_CHECK);
+			expect(buildRun?.cwd).toBe(`${expectedWsDir}/src`);
+			expect(buildRun?.environment.QORPERA_PREVIEW_WORKSPACE_DIR).toBe(expectedWsDir);
+			expect(buildRun?.environment.QORPERA_PREVIEW_INSTALL_MANAGER).toBe("npm");
+			expect(buildRun?.environment.QORPERA_PREVIEW_INSTALL_CMD).toBe("npm ci --no-audit");
+			expect(buildRun?.environment.QORPERA_PREVIEW_BUILD_CMD).toBe("npm run build");
+			expect(scannedDirs).toEqual([`${expectedWsDir}/src/web/dist`]);
+			expect(uploadedBlobs).toEqual([`http://127.0.0.1:8088/_internal/blobs/${htmlHash}`]);
+		});
+
+		it.each([
+			{ folder: ".", isolatedCheckout: false },
+			{ folder: "web/dist", isolatedCheckout: true },
+		])(
+			"uses a clean checkout for $folder (isolated=$isolatedCheckout) and uploads natively to edge",
+			async ({ folder, isolatedCheckout }) => {
+				const html = Buffer.from("<!doctype html><h1>Root</h1>");
+				const htmlHash = createHash("sha256").update(html).digest("hex");
+				const scannedDirs: string[] = [];
+				const execInstancePipe = vi.fn<NonNullable<LxdCodingExecutorHostOptions["client"]["execInstancePipe"]>>(
+					async (_project, _instance, request) => {
+						const rawStdin =
+							request.stdin instanceof Uint8Array ? Buffer.from(request.stdin).toString("utf8") : "{}";
+						const cfg = JSON.parse(rawStdin) as { outputDir?: string; files?: readonly unknown[] };
+						if (cfg.outputDir && !cfg.files) {
+							scannedDirs.push(cfg.outputDir);
+							return {
+								exitCode: 0,
+								stdout: Buffer.from(
+									JSON.stringify({
+										files: [{ path: "index.html", bytes: html.byteLength, sha256: htmlHash }],
+										redirects: null,
+										headers: null,
+										hasCredentialInputs: false,
+										shared: {},
+									}),
+								),
+								stderrTail: Buffer.alloc(0),
+							};
+						}
+						return {
+							exitCode: 0,
+							stdout: Buffer.concat([Buffer.from(`${htmlHash} ${html.byteLength}\n`), html]),
+							stderrTail: Buffer.alloc(0),
+						};
+					},
+				);
+				const fetchImpl = vi.fn(async (url: string) =>
+					url.endsWith("/_internal/blobs/exists")
+						? { ok: true, status: 200, json: async () => ({ existing: [htmlHash] }) }
+						: { ok: true, status: 201 },
+				);
+				const f = await checksFixture({
+					previewBuilder: true,
+					nativeEdge: { routerInternalUrl: "http://127.0.0.1:8088", controlToken: "tok", fetchImpl },
+					execInstancePipe,
+				});
+				const result = await f.host.buildPreview(
+					f.claim,
+					{
+						buildId: randomUUID(),
+						repositoryKey: "acme/shop",
+						isolatedCheckout,
+						commitSha: COMMIT,
+						treeSha: "d".repeat(40),
+						recipe: { run: "npm ci && npm run build", cwd: ".", folder, timeoutSeconds: 120 },
+						attempt: 1,
+					},
+					f.signal,
+				);
+				expect(result).toMatchObject({ outcome: "built" });
+				const syncRun = f.ran().find((run) => run.environment.QORPERA_CHECKS_COMMIT === COMMIT);
+				expect(syncRun?.command).not.toBe(PREVIEW_WORKSPACE_SYNC);
+				if (isolatedCheckout) expect(syncRun?.environment.QORPERA_CHECKS_BLESSED_CACHES_BRANCH).toBeUndefined();
+				const buildRun = f.ran().find((run) => run.environment.QORPERA_CHECK_RUN === "npm ci && npm run build");
+				expect(buildRun?.command).not.toBe(PREVIEW_WORKSPACE_CHECK);
+				expect(scannedDirs).toEqual([
+					`/home/qorpera-${f.state.guestUid as number}/.qorpera-checks/${runName(f.claim.sequence, 1)}/src${folder === "." ? "" : `/${folder}`}`,
+				]);
+			},
+		);
+
+		it("refuses a build from a stale repository before preparing any files", async () => {
+			const f = await checksFixture({ previewBuilder: true });
+			const result = await f.host.buildPreview(
+				f.claim,
+				{
+					buildId: randomUUID(),
+					repositoryKey: "acme/previous",
+					isolatedCheckout: true,
+					commitSha: COMMIT,
+					treeSha: "d".repeat(40),
+					recipe: { run: "npm ci && npm run build", cwd: ".", folder: "dist", timeoutSeconds: 120 },
+					attempt: 1,
+				},
+				f.signal,
+			);
+			expect(result).toMatchObject({
+				outcome: "failed",
+				errorDetail: expect.stringContaining("repository changed"),
+			});
+			expect(f.ran().some((run) => run.environment.QORPERA_CHECKS_COMMIT === COMMIT)).toBe(false);
+		});
+
+		it("preserves repository setup discovery, planning digest, worktree, and lifecycle for previewBuilder when environment.json defines install steps", async () => {
+			const setup = await parseCodingSetup({
+				read: async (path) =>
+					path === ".qorpera/environment.json"
+						? { kind: "file", bytes: Buffer.from(JSON.stringify({ install: "npm i -g pnpm" }), "utf8") }
+						: { kind: "missing" },
+			});
+			const setupLifecycle = new CodingSetupLifecycle();
+			const onAttachSpy = vi.spyOn(setupLifecycle, "onAttach").mockResolvedValue({
+				env: {},
+				skippedEnv: [],
+				ranInstall: true,
+				ranStart: false,
+				startedTerminals: [],
+				preparedDependencies: [],
+			});
+			const f = await checksFixture({
+				previewBuilder: true,
+				withClaimBaseSha: true,
+				setupResult: setup,
+				setupLifecycle,
+			});
+			expect(f.readSetup).toHaveBeenCalledTimes(1);
+			expect(f.repositories.prepare).toHaveBeenCalledTimes(1);
+			const planCall = f.calls("qorpera_plan_coding_machine").at(-1);
+			expect(planCall?.p_setup_digest).toBe(setup.setupDigest);
+			expect(onAttachSpy).toHaveBeenCalledTimes(1);
+			expect(onAttachSpy.mock.calls[0]?.[0]).toMatchObject({
+				setupDigest: setup.setupDigest,
+				cwd: expect.stringContaining("/company/"),
+			});
 		});
 
 		it("applies incremental path filters, runs downstream checks whose needs were skipped, and bypasses when checks file changed", async () => {
@@ -10993,5 +11401,273 @@ describe("coding machine load reporting and horizontal overflow (step 5k)", () =
 				"utf8",
 			);
 		});
+	});
+
+	it("opens pinned exec and sftp coding channels with vault secret masking, folder release gating, and endTurn cleanup", async () => {
+		const secretValue = "vault-secret-coding-channel-98765";
+		const f = await folderFixture();
+		const host = new LxdCodingExecutorHost({
+			...f.options,
+			folder: f.folder,
+			commandEnvironment: {
+				environment: vi.fn(async () => ({
+					environment: { APP_API_SECRET: secretValue },
+					mask: [],
+				})),
+			},
+		});
+		let codexHash = `${CODING_MACHINE_CHANNEL.codexSha256}  ${CODING_MACHINE_CHANNEL.codex}\n`;
+		let sftpExit = 0;
+		let codexChecks = 0;
+		let sftpChecks = 0;
+		let lastChannelRequest: LxdExecPipeRequest | undefined;
+		let lastChannelSignal: AbortSignal | undefined;
+		const stdinWritten: string[] = [];
+		const pipe = vi.fn(async (_project: string, _name: string, request: LxdExecPipeRequest, signal: AbortSignal) => {
+			if (!validExecPipe(request)) throw new Error("LXD instance command is invalid");
+			if (
+				request.command.includes(CODING_MACHINE_CHANNEL.sftpServer) &&
+				!request.command.includes("/usr/bin/systemd-run")
+			) {
+				sftpChecks += 1;
+				return { exitCode: sftpExit, stdout: Buffer.alloc(0), stderrTail: Buffer.alloc(0) };
+			}
+			if (request.command.includes(CODING_MACHINE_CHANNEL.codex) && !request.command.includes("exec-server")) {
+				codexChecks += 1;
+				return { exitCode: 0, stdout: Buffer.from(codexHash), stderrTail: Buffer.alloc(0) };
+			}
+			lastChannelRequest = request;
+			lastChannelSignal = signal;
+			const drain = (async () => {
+				if (!request.stdin) return;
+				if (request.stdin instanceof Uint8Array) {
+					stdinWritten.push(Buffer.from(request.stdin).toString("utf8"));
+					return;
+				}
+				for await (const chunk of request.stdin) stdinWritten.push(Buffer.from(chunk).toString("utf8"));
+			})();
+			return await new Promise<{ exitCode: number; stdout: Buffer; stderrTail: Buffer }>((resolve) => {
+				const finish = () => {
+					void drain.finally(() => resolve({ exitCode: 0, stdout: Buffer.alloc(0), stderrTail: Buffer.alloc(0) }));
+				};
+				if (signal.aborted) finish();
+				else signal.addEventListener("abort", finish, { once: true });
+			});
+		});
+		Object.assign(f.client, { execInstancePipe: pipe });
+
+		const prepared = await host.prepareWorkspace(f.claim, f.turn(), f.signal);
+		const scope = {
+			workerId: f.claim.workerId,
+			vmId: prepared.vmId,
+			requestId: codingHostId("turn", `${f.claim.workerId}:${f.claim.sequence}`),
+			turn: f.claim.sequence,
+		};
+
+		const execChannel = await host.openCodingChannel(scope, "exec", f.signal);
+		expect(codexChecks).toBe(1);
+		expect(lastChannelRequest?.command).toContain(CODING_MACHINE_CHANNEL.codex);
+		expect(lastChannelRequest?.command.join(" ")).not.toContain(secretValue);
+
+		execChannel.write(
+			JSON.stringify({
+				id: 1,
+				method: "process/start",
+				params: { processId: "p1", argv: ["/bin/bash", "-c", "echo hi"], env: { HOME: "/evil", CLAUDECODE: "1" } },
+			}),
+		);
+		await vi.waitFor(() => expect(stdinWritten.join("")).toContain('"process/start"'));
+		const forwarded = JSON.parse(stdinWritten.join("").trim()) as { params: { env: Record<string, string> } };
+		expect(forwarded.params.env.APP_API_SECRET).toBe(secretValue);
+		expect(forwarded.params.env.HOME).toMatch(/^\/home\/qorpera-2\d{5}$/);
+		expect(forwarded.params.env.CLAUDECODE).toBe("1");
+		expect(forwarded.params.env.GIT_CONFIG_COUNT).toBeDefined();
+		expect(forwarded.params.env.GIT_AUTHOR_EMAIL).toBe(`${f.claim.workerId}@coding.qorpera.com`);
+		expect(lastChannelRequest?.command.length).toBeLessThanOrEqual(64);
+
+		const received: string[] = [];
+		const reading = (async () => {
+			for await (const line of execChannel.lines) received.push(line);
+		})();
+		lastChannelRequest?.stdout?.(
+			Buffer.from(
+				`${JSON.stringify({
+					method: "process/output",
+					params: {
+						processId: "p1",
+						stream: "stdout",
+						chunk: Buffer.from(`val=${secretValue}`).toString("base64"),
+					},
+				})}\n${JSON.stringify({ method: "process/exited", params: { processId: "p1", exitCode: 0 } })}\n`,
+				"utf8",
+			),
+		);
+		await vi.waitFor(() => expect(received.length).toBeGreaterThanOrEqual(2));
+		const decoded = received
+			.map((l) => JSON.parse(l) as { method?: string; params?: { chunk?: string } })
+			.filter((m) => m.method === "process/output")
+			.map((m) => Buffer.from(m.params?.chunk ?? "", "base64").toString("utf8"))
+			.join("");
+		expect(decoded).toBe("val=***");
+
+		await execChannel.close();
+		await reading;
+		expect(f.boundary).toHaveBeenCalled();
+
+		const secondExec = await host.openCodingChannel(scope, "exec", f.signal);
+		expect(codexChecks).toBe(1);
+		const secondSignal = lastChannelSignal;
+		host.endTurn(f.claim);
+		expect(secondSignal?.aborted).toBe(true);
+		await secondExec.close();
+
+		const g = await folderFixture();
+		Object.assign(g.client, { execInstancePipe: pipe });
+		const gPrepared = await g.host.prepareWorkspace(g.claim, g.turn(), g.signal);
+		const gScope = {
+			workerId: g.claim.workerId,
+			vmId: gPrepared.vmId,
+			requestId: codingHostId("turn", `${g.claim.workerId}:${g.claim.sequence}`),
+			turn: g.claim.sequence,
+		};
+		codexHash = `${"0".repeat(64)}  ${CODING_MACHINE_CHANNEL.codex}\n`;
+		await expect(g.host.openCodingChannel(gScope, "exec", g.signal)).rejects.toThrow("CODING_CODEX_NOT_PINNED");
+
+		sftpExit = 98;
+		await expect(g.host.openCodingChannel(gScope, "sftp", g.signal)).rejects.toThrow("CODING_SFTP_MISSING");
+
+		sftpExit = 0;
+		const sftpChannel = await g.host.openCodingChannel(gScope, "sftp", g.signal);
+		expect(sftpChecks).toBe(2);
+		await sftpChannel.close();
+		const sftpAgain = await g.host.openCodingChannel(gScope, "sftp", g.signal);
+		expect(sftpChecks).toBe(2);
+		await sftpAgain.close();
+	});
+
+	it("prepares surface_folder and surface_ops workspaces on the folder model at /company without git setup, worktree, or snapshots, and refuses on the NAS model", async () => {
+		const f = await folderFixture();
+		const readSetup = vi.fn<NonNullable<CodingFolderRepositories["readSetup"]>>();
+		const snapshotEnqueue = vi.fn();
+		const host = new LxdCodingExecutorHost({
+			...f.options,
+			folder: {
+				...f.folder,
+				repositories: { ...f.repositories, readSetup },
+			},
+			snapshotBuilder: { enqueue: snapshotEnqueue } as unknown as NonNullable<
+				LxdCodingExecutorHostOptions["snapshotBuilder"]
+			>,
+		});
+
+		const surfaceFolderClaim: CodingSessionClaim = {
+			...f.claim,
+			harness: "claude-code",
+			model: "claude-opus-5-6",
+			workspaceKind: "surface_folder",
+			repository: null,
+			surfaceSession: {
+				sessionId: randomUUID(),
+				surfaceId: randomUUID(),
+				slug: "brand-studio",
+				title: "Brand Studio",
+			},
+		};
+		const preparedFolder = await host.prepareWorkspace(surfaceFolderClaim, f.turnOf(surfaceFolderClaim), f.signal);
+		expect(preparedFolder).toEqual({ vmId: f.machine.machineId, baseSha: null });
+		expect(readSetup).not.toHaveBeenCalled();
+		expect(f.repositories.prepare).not.toHaveBeenCalled();
+		expect(mocked.resolveBase).not.toHaveBeenCalled();
+		expect(f.calls("qorpera_record_coding_worktree_created")).toHaveLength(0);
+		expect(snapshotEnqueue).not.toHaveBeenCalled();
+		expect(f.views.attach).toHaveBeenCalledTimes(1);
+		await host.commandTransport(f.scope(surfaceFolderClaim), async () => undefined, f.signal);
+		expect((mocked.folderTransports.at(-1)?.session as { cwd?: string } | undefined)?.cwd).toBe("/company");
+		host.endTurn(surfaceFolderClaim);
+
+		const ops = await folderFixture();
+		const opsReadSetup = vi.fn<NonNullable<CodingFolderRepositories["readSetup"]>>();
+		const opsSnapshotEnqueue = vi.fn();
+		const opsHost = new LxdCodingExecutorHost({
+			...ops.options,
+			folder: {
+				...ops.folder,
+				repositories: { ...ops.repositories, readSetup: opsReadSetup },
+			},
+			snapshotBuilder: { enqueue: opsSnapshotEnqueue } as unknown as NonNullable<
+				LxdCodingExecutorHostOptions["snapshotBuilder"]
+			>,
+		});
+		const opsClaim: CodingSessionClaim = {
+			...ops.claim,
+			harness: "codex",
+			workspaceKind: "surface_ops",
+			repository: null,
+			surfaceSession: {
+				sessionId: randomUUID(),
+				surfaceId: randomUUID(),
+				slug: "ops-desk",
+				title: "Operations",
+			},
+		};
+		const preparedOps = await opsHost.prepareWorkspace(opsClaim, ops.turnOf(opsClaim), ops.signal);
+		expect(preparedOps).toEqual({ vmId: ops.machine.machineId, baseSha: null });
+		expect(opsReadSetup).not.toHaveBeenCalled();
+		expect(ops.repositories.prepare).not.toHaveBeenCalled();
+		expect(ops.calls("qorpera_record_coding_worktree_created")).toHaveLength(0);
+		expect(opsSnapshotEnqueue).not.toHaveBeenCalled();
+		await opsHost.commandTransport(ops.scope(opsClaim), async () => undefined, ops.signal);
+		expect((mocked.folderTransports.at(-1)?.session as { cwd?: string } | undefined)?.cwd).toBe("/company");
+		opsHost.endTurn(opsClaim);
+
+		const nas = await fixture();
+		const nasHost = new LxdCodingExecutorHost(nas.options);
+		const nasSurfaceClaim: CodingSessionClaim = {
+			...nas.claim,
+			workspaceKind: "surface_folder",
+			repository: null,
+		};
+		const nasError = await nasHost
+			.prepareWorkspace(nasSurfaceClaim, nas.turnOf(nasSurfaceClaim), nas.signal)
+			.catch((error: unknown) => error);
+		expect(nasError).toBeInstanceOf(CodingWorkspaceFailed);
+		expect((nasError as CodingWorkspaceFailed).message).toBe("CODING_SURFACE_FOLDER_MODEL_REQUIRED");
+	});
+
+	it("caches guest clients per machine boot and closes them on boot change, machine sleep, and host close", async () => {
+		const f = await folderFixture();
+		await f.host.prepareWorkspace(f.claim, f.turn(), f.signal);
+		f.host.endTurn(f.claim);
+		f.state.listed = [f.entry()];
+		await f.host.keep(f.signal);
+		expect(mocked.guestClose).not.toHaveBeenCalled();
+
+		const rebooted = randomUUID();
+		f.files.set("/proc/sys/kernel/random/boot_id", {
+			uid: 0,
+			gid: 0,
+			mode: 0o444,
+			content: Buffer.from(`${rebooted}\n`),
+		});
+		mocked.guestStatus.mockResolvedValue(f.status([], { bootId: rebooted }));
+		await f.host.keep(f.signal);
+		expect(mocked.guestClose).toHaveBeenCalledTimes(1);
+
+		f.state.listed = [f.entry({ sleepDue: true })];
+		expect(await f.host.housekeep(f.signal)).toEqual([
+			{ machineId: f.machine.machineId, step: "sleep", state: "done" },
+		]);
+		expect(mocked.guestClose).toHaveBeenCalledTimes(2);
+
+		const g = await folderFixture();
+		await g.host.prepareWorkspace(g.claim, g.turn(), g.signal);
+		g.host.endTurn(g.claim);
+		g.state.listed = [g.entry()];
+		await g.host.keep(g.signal);
+		expect(mocked.guestClose).toHaveBeenCalledTimes(2);
+		g.host.close();
+		expect(mocked.guestClose).toHaveBeenCalledTimes(3);
+		g.host.close();
+		expect(mocked.guestClose).toHaveBeenCalledTimes(3);
 	});
 });

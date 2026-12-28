@@ -150,10 +150,7 @@ export const CONVERSATION: Record<string, string> = {
 	"{name} is working": "{name} arbejder",
 	"{name} is writing": "{name} skriver",
 	"{name} is using its computer": "{name} bruger sin computer",
-	// A run with no progress for 15 minutes (conversation.ts, interfaces.ts, views/execution-notices.ts)
-	"{agent} has made no progress for {minutes} minutes.": "{agent} har ikke haft fremgang i {minutes} minutter.",
 	"An agent": "En agent",
-	"The work could not be stopped. Try again.": "Arbejdet kunne ikke stoppes. Prøv igen.",
 	// A routine moved off the member's login by someone else (views/execution-notices.ts)
 	"{agent}'s routine no longer runs on your login. {member} moved it to their login.":
 		"{agent}s rutine kører ikke længere på dit login. {member} flyttede den til sit eget login.",
@@ -210,8 +207,8 @@ export const CONVERSATION: Record<string, string> = {
 	"Send your message to continue with {account}.": "Send din besked for at fortsætte med {account}.",
 	"Your last run stopped because a login reached its usage limit. Please continue that work.":
 		"Din seneste kørsel stoppede, fordi et login nåede sin forbrugsgrænse. Fortsæt venligst det arbejde.",
-	"ChatGPT refused or could not answer this run's request. Check the login that pays for it in Settings → AI subscriptions, or choose another login for this conversation.":
-		"ChatGPT afviste eller kunne ikke besvare kørslens forespørgsel. Tjek det login, der betaler for den, under Indstillinger → AI-abonnementer, eller vælg et andet login til denne samtale.",
+	"ChatGPT refused or could not answer this run's request. The ChatGPT subscription behind it may have ended. Check the login that pays for it in Settings → AI subscriptions, or choose another login for this conversation.":
+		"ChatGPT afviste eller kunne ikke besvare kørslens forespørgsel. ChatGPT-abonnementet bag den kan være udløbet. Tjek det login, der betaler for den, under Indstillinger → AI-abonnementer, eller vælg et andet login til denne samtale.",
 	"Your monthly Gemini spend cap was reached, so the work stopped. Raise the cap in Settings → AI subscriptions or switch models to continue.":
 		"Din månedlige forbrugsgrænse for Gemini blev nået, så arbejdet stoppede. Hæv grænsen under Indstillinger → AI-abonnementer, eller skift model for at fortsætte.",
 	"Google reported that billing or AI Ultra credits are not active for your Gemini API key. Check your credits in Google AI Studio or switch models.":
@@ -246,12 +243,38 @@ export const CONVERSATION: Record<string, string> = {
 		"ChatGPT godtager ikke længere det login, der betaler for kørslen, så arbejdet stoppede. Det medlem, der ejer loginnet, kan logge ind igen under Indstillinger → AI-abonnementer.",
 	"ChatGPT did not accept this login's sign-in. Qorpera is renewing it, and the work tries again by itself in a few minutes.":
 		"ChatGPT godtog ikke loginnet. Qorpera fornyer det, og arbejdet prøver igen af sig selv om et par minutter.",
+	"Your message didn't go through: Claude got too many requests at once. The login is fine.":
+		"Din besked gik ikke igennem: Claude fik for mange forespørgsler på én gang. Loginnet er i orden.",
+	"Claude turned this run away because too many requests came at once. The login is fine.":
+		"Claude afviste kørslen, fordi der kom for mange forespørgsler på én gang. Loginnet er i orden.",
+	"Claude is busy with too many requests at once. This work waits a few minutes and then tries again by itself. The login is fine.":
+		"Claude har travlt med for mange forespørgsler på én gang. Arbejdet venter et par minutter og prøver så igen af sig selv. Loginnet er i orden.",
+	"Claude no longer accepts this login's sign-in, so the work stopped. Sign in again in Settings → AI subscriptions.":
+		"Claude godtager ikke længere loginnet, så arbejdet stoppede. Log ind igen under Indstillinger → AI-abonnementer.",
+	"Claude did not accept this login's sign-in. The work waits a few minutes and then tries again by itself.":
+		"Claude godtog ikke loginnet. Arbejdet venter et par minutter og prøver så igen af sig selv.",
+	"Claude no longer accepts the login that pays for this work. The work waits until {time}. Sign in again with the same account in Settings → AI subscriptions, and it goes on.":
+		"Claude godtager ikke længere det login, der betaler for arbejdet. Arbejdet venter indtil {time}. Log ind igen med den samme konto under Indstillinger → AI-abonnementer, så fortsætter det.",
+	"Claude refused or could not answer this run's request. Check the login that pays for it in Settings → AI subscriptions, or choose another model for this conversation.":
+		"Claude afviste eller kunne ikke besvare kørslens forespørgsel. Tjek det login, der betaler for den, under Indstillinger → AI-abonnementer, eller vælg en anden model til denne samtale.",
+	"Claude had too much to do or a server error while this run was working. This is usually brief, and the login is fine.":
+		"Claude havde for meget at lave eller en serverfejl, mens kørslen arbejdede. Det går som regel hurtigt over, og loginnet er i orden.",
+	"This waited for a new Claude sign-in. A newer message went on without it.":
+		"Den ventede på, at der blev logget ind på Claude igen. En nyere besked fortsatte uden den.",
+	"This waited for the login that paid for it. Another login pays for this work now, so this run ended and the next one starts on the new login.":
+		"Den ventede på det login, der betalte for den. Et andet login betaler nu for arbejdet, så denne kørsel sluttede, og den næste starter på det nye login.",
+	"The Claude login that paid for this work is no longer signed in, so the work stopped. Sign in to Claude in Settings → AI subscriptions, or choose another model for this conversation.":
+		"Det Claude-login, der betalte for arbejdet, er ikke længere logget ind, så arbejdet stoppede. Log ind på Claude under Indstillinger → AI-abonnementer, eller vælg en anden model til denne samtale.",
+	"The run could not load the Claude login that pays for it. Check that login in Settings → AI subscriptions, or choose another model for this conversation.":
+		"Kørslen kunne ikke hente det Claude-login, der betaler for den. Tjek loginnet under Indstillinger → AI-abonnementer, eller vælg en anden model til denne samtale.",
+	"Your Claude login needs to be connected again in Settings → AI subscriptions.":
+		"Dit Claude-login skal forbindes igen under Indstillinger → AI-abonnementer.",
 	"The run lost its connection while it was working. This is usually brief.":
 		"Kørslen mistede forbindelsen, mens den arbejdede. Det går som regel hurtigt over.",
 	"The run could not load the login that pays for it. Check that login in Settings → AI subscriptions, or choose another login for this conversation.":
 		"Kørslen kunne ikke hente det login, der betaler for den. Tjek loginnet under Indstillinger → AI-abonnementer, eller vælg et andet login til denne samtale.",
-	"ChatGPT refused or could not answer this run's request. The member whose login pays for it can check that login in Settings → AI subscriptions.":
-		"ChatGPT afviste eller kunne ikke besvare kørslens forespørgsel. Det medlem, hvis login betaler for den, kan tjekke loginnet under Indstillinger → AI-abonnementer.",
+	"ChatGPT refused or could not answer this run's request. The ChatGPT subscription behind it may have ended. The member whose login pays for it can check that login in Settings → AI subscriptions.":
+		"ChatGPT afviste eller kunne ikke besvare kørslens forespørgsel. ChatGPT-abonnementet bag den kan være udløbet. Det medlem, hvis login betaler for den, kan tjekke loginnet under Indstillinger → AI-abonnementer.",
 	"The run could not load the login that pays for it. The member whose login it is can check it in Settings → AI subscriptions.":
 		"Kørslen kunne ikke hente det login, der betaler for den. Det medlem, der ejer loginnet, kan tjekke det under Indstillinger → AI-abonnementer.",
 	"Your model account needs to be connected again.": "Din modelkonto skal forbindes igen.",
@@ -268,6 +291,8 @@ export const CONVERSATION: Record<string, string> = {
 		"Kørslen startede, men et af dens trin blev afvist. Fejlen ligger hos Qorpera.",
 	"The agent finished without sending its answer. The problem is on Qorpera's side.":
 		"Agenten blev færdig uden at sende sit svar. Fejlen ligger hos Qorpera.",
+	"The coding session ended without finishing its work. The problem is on Qorpera's side.":
+		"Kodningssessionen sluttede uden at gøre sit arbejde færdigt. Fejlen ligger hos Qorpera.",
 	"The run was stopped before it finished.": "Kørslen blev stoppet, før den var færdig.",
 	"The run stopped because of an internal error.": "Kørslen stoppede på grund af en intern fejl.",
 	"The company is out of computer hours. New work starts again once hours are added.":
@@ -292,6 +317,9 @@ export const CONVERSATION: Record<string, string> = {
 	"Switch to GPT": "Skift til GPT",
 	"GPT answers light messages. Claude Code does the work, on your Claude plan.":
 		"GPT svarer på lette beskeder. Claude Code gør arbejdet, på dit Claude-abonnement.",
+	"Claude answers here, on your Claude plan.": "Claude svarer her, på dit Claude-abonnement.",
+	"Claude is not available to you here. Sign in to Claude in Settings → AI subscriptions.":
+		"Du kan ikke bruge Claude her. Log ind på Claude under Indstillinger → AI-abonnementer.",
 	"Gemini 4 Neon answers this conversation using your Gemini API key.":
 		"Gemini 4 Neon svarer i denne samtale med din Gemini-API-nøgle.",
 	"Your monthly Gemini spend cap was reached. Raise it in Settings or switch models.":
@@ -502,21 +530,39 @@ export const CONVERSATION: Record<string, string> = {
 	"This conversation's model account can't be used right now. Check it in Settings → AI subscriptions.":
 		"Samtalens modelkonto kan ikke bruges lige nu. Se den under Indstillinger → AI-abonnementer.",
 	"Choose a login to continue.": "Vælg et login for at fortsætte.",
-	"Your login {account} reached its usage limit. Work will go on by itself when it resets (about {time}).":
-		"Dit login {account} har nået sin forbrugsgrænse. Arbejdet fortsætter af sig selv, når grænsen nulstilles (om cirka {time}).",
-	"Your login reached its usage limit. Work will go on by itself when it resets (about {time}).":
-		"Dit login har nået sin forbrugsgrænse. Arbejdet fortsætter af sig selv, når grænsen nulstilles (om cirka {time}).",
-	"Your login {account} reached its usage limit. Work will go on by itself once it has room again; it is checked at least once a day.":
-		"Dit login {account} har nået sin forbrugsgrænse. Arbejdet fortsætter af sig selv, når der er plads igen; det tjekkes mindst én gang om dagen.",
+	"The last run of {title} did not finish, because your Claude login no longer pays for it here.":
+		"Den sidste kørsel af {title} blev ikke færdig, fordi dit Claude-login ikke længere kan betale for den.",
+	"The last run of {title} did not finish, because Claude could not run work here.":
+		"Den sidste kørsel af {title} blev ikke færdig, fordi Claude ikke kunne arbejde her.",
+	"{title} waits for you to sign in to Claude again.": "{title} venter på, at du logger ind på Claude igen.",
+	"{title} is paused because Claude can't run work here right now.":
+		"{title} er sat på pause, fordi Claude ikke kan arbejde her lige nu.",
+	"It goes on by itself when Claude works here again.": "Den fortsætter selv, når Claude virker her igen.",
+	"{title} was paused because Claude could not run work here.":
+		"{title} blev sat på pause, fordi Claude ikke kunne arbejde her.",
+	"Turn it on again once Claude works here.": "Slå den til igen, når Claude virker her.",
+	"{title} is paused because your Claude login no longer pays for it here.":
+		"{title} er sat på pause, fordi dit Claude-login ikke længere kan betale for den.",
+	"It goes on by itself once you are signed in to Claude in Settings.":
+		"Den fortsætter selv, når du er logget ind på Claude under Indstillinger.",
+	"Once you are signed in to Claude in Settings, turn it on again.":
+		"Slå den til igen, når du er logget ind på Claude under Indstillinger.",
 	"Your login {account} reached its usage limit, and the work it paid for stopped. It does not go on by itself.":
 		"Dit login {account} har nået sin forbrugsgrænse, og det arbejde, det betalte for, er stoppet. Det fortsætter ikke af sig selv.",
 	"Your login reached its usage limit, and the work it paid for stopped. It does not go on by itself.":
 		"Dit login har nået sin forbrugsgrænse, og det arbejde, det betalte for, er stoppet. Det fortsætter ikke af sig selv.",
-	"Your login reached its usage limit. Work will go on by itself once it has room again; it is checked at least once a day.":
-		"Dit login har nået sin forbrugsgrænse. Arbejdet fortsætter af sig selv, når der er plads igen; det tjekkes mindst én gang om dagen.",
-	"{count} min": "{count} min.",
-	"{count} h": "{count} t.",
-	"{count} days": "{count} dage",
+	"If you have another login, you can choose it in the agent's Routines instead.":
+		"Har du et andet login, kan du i stedet vælge det under agentens rutiner.",
+	"{title} is paused because your Claude organisation does not allow its model. Ask the organisation's admin to allow it, then turn the routine on again.":
+		"{title} er sat på pause, fordi din Claude-organisation ikke tillader modellen. Bed organisationens administrator om at tillade den, og slå så rutinen til igen.",
+	"{title} is paused because your Claude API key can't use its model. Check at Anthropic what the key may use, then turn the routine on again.":
+		"{title} er sat på pause, fordi din Claude API-nøgle ikke kan bruge modellen. Tjek hos Anthropic, hvad nøglen må bruge, og slå så rutinen til igen.",
+	"{title} is paused because your Claude organisation's settings do not allow Claude to work here. Ask the organisation's admin, then turn the routine on again.":
+		"{title} er sat på pause, fordi indstillingerne i din Claude-organisation ikke tillader, at Claude arbejder her. Spørg organisationens administrator, og slå så rutinen til igen.",
+	"{title} is paused because the account that pays refused its last runs. Check it in Settings → AI subscriptions, then turn the routine on again.":
+		"{title} er sat på pause, fordi den konto, der betaler, afviste de seneste kørsler. Tjek den under Indstillinger → AI-abonnementer, og slå så rutinen til igen.",
+	"{title} is paused because ChatGPT refused its last runs. Your ChatGPT subscription may have ended. Check the login in Settings → AI subscriptions, then turn it on again.":
+		"{title} er sat på pause, fordi ChatGPT afviste de seneste kørsler. Dit ChatGPT-abonnement kan være udløbet. Tjek loginnet under Indstillinger → AI-abonnementer, og slå rutinen til igen.",
 	"Use {account}": "Brug {account}",
 	"Use {account} for all {count} chats waiting on this login":
 		"Brug {account} til alle {count} chats, der venter på dette login",
@@ -525,6 +571,21 @@ export const CONVERSATION: Record<string, string> = {
 	"Out of usage until {time}": "Forbruget er brugt op indtil {time}",
 	"Out of usage": "Forbruget er brugt op",
 	"Keep going with {account}": "Fortsæt med {account}",
+	"Claude can't answer you here right now. Sign in to Claude in Settings → AI subscriptions, or choose another model for this conversation.":
+		"Claude kan ikke svare dig her lige nu. Log ind på Claude under Indstillinger → AI-abonnementer, eller vælg en anden model til denne samtale.",
+	"Claude no longer accepts the sign-in for {email}. Sign in again in Settings → AI subscriptions, or choose another model for this conversation.":
+		"Claude godtager ikke længere loginnet for {email}. Log ind igen under Indstillinger → AI-abonnementer, eller vælg en anden model til denne samtale.",
+	"Claude no longer accepts your sign-in. Sign in again in Settings → AI subscriptions, or choose another model for this conversation.":
+		"Claude godtager ikke længere dit login. Log ind igen under Indstillinger → AI-abonnementer, eller vælg en anden model til denne samtale.",
+	"This needs a ChatGPT login, or Claude chosen for this conversation. Add a login in Settings → AI subscriptions, or choose Claude as the model.":
+		"Det kræver et ChatGPT-login, eller at Claude er valgt til samtalen. Tilføj et login under Indstillinger → AI-abonnementer, eller vælg Claude som model.",
+	"This came from work on Claude, so it needs a Claude sign-in. Sign in to Claude in Settings → AI subscriptions, or write a message in the conversation instead.":
+		"Det kommer fra arbejde på Claude, så det kræver et Claude-login. Log ind på Claude under Indstillinger → AI-abonnementer, eller skriv en besked i samtalen i stedet.",
+	"This conversation now runs on another model. Try again to go on with it.":
+		"Samtalen kører nu på en anden model. Prøv igen for at fortsætte med den.",
+	"This conversation now runs on another model. Press Send again.":
+		"Samtalen kører nu på en anden model. Tryk på Send igen.",
+	"Claude is out of usage": "Claude-forbruget er brugt op",
 	"Claude is out of usage until {time}": "Claude-forbruget er brugt op indtil {time}",
 	"{account} is used up. Keep going with {other}": "{account} er brugt op. Fortsæt med {other}",
 	"New Claude work now uses {account}": "Nyt Claude-arbejde bruger nu {account}",
@@ -545,6 +606,8 @@ export const CONVERSATION: Record<string, string> = {
 	"Login: {account}": "Login: {account}",
 	"Pays for your messages in this conversation. Applies from your next message.":
 		"Betaler for dine beskeder i denne samtale. Gælder fra din næste besked.",
+	"Pays for all your new Claude work, in every conversation and company.":
+		"Betaler for alt dit nye Claude-arbejde, i alle samtaler og virksomheder.",
 	"Pays for your messages in this group chat. Applies from your next message.":
 		"Betaler for dine beskeder i denne gruppechat. Gælder fra din næste besked.",
 
@@ -573,8 +636,6 @@ export const CONVERSATION: Record<string, string> = {
 	"Not now": "Ikke nu",
 	"“Work while you're away” could not be turned on. Try again.":
 		"“Arbejd, mens du er væk” kunne ikke slås til. Prøv igen.",
-	"All {count} company computers are in use. Close one to open another.":
-		"Alle {count} virksomhedscomputere er i brug. Luk én for at åbne en ny.",
 	"Your monthly Gemini API spend cap of {cap} was reached ({spent} used in {month}). Raise the cap in Settings or switch models to continue.":
 		"Din månedlige forbrugsgrænse for Gemini-API'et på {cap} er nået ({spent} brugt i {month}). Hæv grænsen i Indstillinger, eller skift model for at fortsætte.",
 
@@ -780,25 +841,13 @@ export const CONVERSATION: Record<string, string> = {
 	"1 other change": "1 anden ændring",
 	"{count} other changes": "{count} andre ændringer",
 	Undo: "Fortryd",
-	"Undoing…": "Fortryder…",
-	"Undo: {change}": "Fortryd: {change}",
-	"Undone.": "Fortrudt.",
-	"Not undone: it changed again since.": "Ikke fortrudt: det er ændret igen siden.",
-	"This change is too large to undo here. Ask the agent to change it back.":
-		"Ændringen er for stor til at fortryde her. Bed agenten om at ændre det tilbage.",
-	"This change can't be undone here. Ask the agent to change it back.":
-		"Ændringen kan ikke fortrydes her. Bed agenten om at ændre det tilbage.",
-	"You don't have access to change this.": "Du har ikke adgang til at ændre dette.",
-	"The Company File refused it.": "Virksomhedsfilen afviste det.",
-	"It changed again since.": "Det er ændret igen siden.",
-	"It wasn't saved.": "Det blev ikke gemt.",
-	"Undone in part. {reason}": "Delvist fortrudt. {reason}",
-	"Not undone. {reason}": "Ikke fortrudt. {reason}",
-	"Could not undo. Try again.": "Kunne ikke fortryde. Prøv igen.",
 	// A card's long body (ui/interaction-card.ts).
 	"Show more": "Vis mere",
 	"Show less": "Vis mindre",
 	// A member's chat with another member (app/views/member-chat.ts, app/member-chats.ts) and its row in the rail.
+	"Choose PNG, JPEG, GIF or WebP images.": "Vælg billeder i PNG, JPEG, GIF eller WebP.",
+	Photo: "Billede",
+	"{count} photos": "{count} billeder",
 	"Unread: {count}": "Ulæste: {count}",
 	"This member is no longer in the company.": "Dette medlem er ikke længere i virksomheden.",
 	"Write the first message to {name}.": "Skriv den første besked til {name}.",
@@ -821,4 +870,229 @@ export const CONVERSATION: Record<string, string> = {
 	"Already yours": "Allerede jeres",
 	"That one belongs to another company": "Den tilhører en anden virksomhed",
 	"Use a–z, 0–9 and hyphens": "Brug a–z, 0–9 og bindestreger",
+	"Phone call": "Telefonopkald",
+	"Your agent": "Din agent",
+	"this number": "dette nummer",
+	Allowed: "Tilladt",
+	"Approved call · {callee}": "Godkendt opkald · {callee}",
+	"Declined call · {callee}": "Afvist opkald · {callee}",
+	"{agent} wants to make phone calls for you": "{agent} vil foretage telefonopkald for dig",
+	"Use phone calls only to reach real businesses and consenting people on your behalf. Automated calls must not be used for spam, scams, harassment, impersonation, or emergency lines.":
+		"Brug kun telefonopkald til at kontakte rigtige virksomheder og personer, der har givet samtykke. Automatiserede opkald må ikke bruges til spam, svindel, chikane, udgivelse for at være en anden eller nødnumre.",
+	"Terms of Service": "Servicevilkår",
+	"Acceptable Use Policy": "Politik for acceptabel brug",
+	"Call {callee}?": "Ring til {callee}?",
+	"Call this number?": "Ring til dette nummer?",
+	Call: "Ring op",
+	"Type what {agent} should say": "Skriv hvad {agent} skal sige",
+	"{callee} is asking · Respond in {time}": "{callee} spørger · Svar inden {time}",
+	Submitted: "Sendt",
+	"No reply in time": "Intet svar i tide",
+	"Call ended": "Opkaldet sluttede",
+	"Could not send your reply. Try again.": "Dit svar kunne ikke sendes. Prøv igen.",
+	"Send this to your call?": "Send dette til dit opkald?",
+	"Approved to send": "Godkendt til afsendelse",
+	"Request expired": "Anmodningen udløb",
+	"Could not update context request. Try again.": "Kontekstanmodningen kunne ikke opdateres. Prøv igen.",
+	"Call actions": "Opkaldshandlinger",
+	"Hide transcript": "Skjul udskrift",
+	"Ending call…": "Afslutter opkald…",
+	"Connecting you…": "Forbinder dig…",
+	"Transferred to {name}": "Omstillet til {name}",
+	"Transferred to you": "Omstillet til dig",
+	"Calling…": "Ringer op…",
+	"No answer": "Intet svar",
+	"Didn't go through": "Gik ikke igennem",
+	"{duration} · Ended": "{duration} · Afsluttet",
+	"Recording and transcript no longer available.": "Optagelse og udskrift er ikke længere tilgængelige.",
+	"The call is still going. The full transcript will be here when it ends.":
+		"Opkaldet er stadig i gang. Den fulde udskrift vises her, når det slutter.",
+	"Waiting for them to pick up": "Venter på, at de tager telefonen",
+	"The live transcript will show here once the call connects.":
+		"Live-udskriften vises her, så snart opkaldet forbinder.",
+	"Listening…": "Lytter…",
+	"Couldn't reach {name}": "Kunne ikke få fat i {name}",
+	"Couldn't reach you": "Kunne ikke få fat i dig",
+	"{agent} pressed {keys}": "{agent} tastede {keys}",
+	"Shared context: {text}": "Delt kontekst: {text}",
+	"Shared context": "Delt kontekst",
+	"{agent} requested context": "{agent} bad om kontekst",
+	"{agent} received context": "{agent} modtog kontekst",
+	"Question skipped": "Spørgsmål sprunget over",
+	"Preparing recording…": "Forbereder optagelse…",
+	"Recording isn't available": "Optagelsen er ikke tilgængelig",
+	"Couldn't play the recording": "Optagelsen kunne ikke afspilles",
+	"Couldn't load recording": "Optagelsen kunne ikke indlæses",
+	"Pause recording": "Sæt optagelse på pause",
+	"Play recording": "Afspil optagelse",
+	"Playback speed": "Afspilningshastighed",
+	"Recording timeline": "Tidslinje for optagelse",
+	"Take over": "Overtag",
+	"End call": "Afslut opkald",
+	"Take over this call?": "Overtag dette opkald?",
+	"{agent} will transfer the call to {number} immediately.": "{agent} omstiller opkaldet til {number} med det samme.",
+	"Your phone number": "Dit telefonnummer",
+	"Enter your phone number to transfer this call to your phone.":
+		"Indtast dit telefonnummer for at omstille dette opkald til din telefon.",
+	"End this call?": "Afslut dette opkald?",
+	"{agent} will hang up on {callee} immediately.": "{agent} lægger på over for {callee} med det samme.",
+	"Download recording": "Hent optagelse",
+	"Export transcript (.txt)": "Eksporter udskrift (.txt)",
+	"Export transcript (.md)": "Eksporter udskrift (.md)",
+	"Copy transcript": "Kopiér udskrift",
+	"just now": "lige nu",
+	"{minutes} min ago": "for {minutes} min. siden",
+	"Waiting for the next push": "Venter på næste push",
+	"Last push {when}: pulling it into {piece}…": "Seneste push {when}: hentes ind i {piece}…",
+	"Last push {when}: 1 update to {piece} pulled in": "Seneste push {when}: 1 ændring til {piece} hentet ind",
+	"Last push {when}: {count} updates to {piece} pulled in":
+		"Seneste push {when}: {count} ændringer til {piece} hentet ind",
+	"Last push {when}: {piece} already had it": "Seneste push {when}: {piece} havde den allerede",
+	"Last push {when}: it could not be pulled into {piece}": "Seneste push {when}: den kunne ikke hentes ind i {piece}",
+	"Last push {when}": "Seneste push {when}",
+	"Sync from GitHub by itself": "Synkroniser fra GitHub af sig selv",
+	"Reading how it stands…": "Læser, hvordan det står…",
+	"An owner or admin of the company can do this.": "En ejer eller administrator af virksomheden kan gøre det.",
+	"No code piece is linked to GitHub yet.": "Ingen kodedel er koblet til GitHub endnu.",
+	"Every push lands here within a minute.": "Hvert push lander her inden for et minut.",
+	"Setting it up on GitHub": "Sætter det op på GitHub",
+	"Signing in to GitHub…": "Logger ind på GitHub…",
+	"Waiting for GitHub to say hello…": "Venter på, at GitHub siger hej…",
+	"This takes a moment.": "Det tager et øjeblik.",
+	"Syncs from GitHub": "Synkroniserer fra GitHub",
+	"On, GitHub answered at {time}": "Til, GitHub svarede kl. {time}",
+	On: "Til",
+	"Turn off": "Slå fra",
+	"First Qorpera needs to sign in to GitHub.": "Først skal Qorpera logge ind på GitHub.",
+	"Connect GitHub": "Forbind GitHub",
+	"The {org} organisation on GitHub only lets its owners allow Qorpera.":
+		"Organisationen {org} på GitHub lader kun sine ejere give Qorpera adgang.",
+	"GitHub did not answer for a long while.": "GitHub svarede ikke i lang tid.",
+	"GitHub only lets the people who run {name} add hooks to it.":
+		"GitHub lader kun dem, der styrer {name}, tilføje hooks til det.",
+	"Needs an owner of {org} on GitHub": "Kræver en ejer af {org} på GitHub",
+	"Try again in a while": "Prøv igen om lidt",
+	"Needs an admin of {name} on GitHub": "Kræver en administrator af {name} på GitHub",
+	"GitHub didn’t allow it": "GitHub tillod det ikke",
+	"Ask for access on GitHub": "Bed om adgang på GitHub",
+	"Sync from GitHub is off": "Synkronisering fra GitHub er slået fra",
+	"Pushes on GitHub no longer land here.": "Push på GitHub lander ikke længere her.",
+	"{name} offers GitHub auto-sync": "{name} tilbyder automatisk synkronisering fra GitHub",
+	"Open the company to turn it on.": "Åbn virksomheden for at slå det til.",
+	"GitHub is not connected": "GitHub er ikke forbundet",
+	"Setting up…": "Sætter op…",
+	"GitHub auto-sync could not be read. Try again.": "Synkroniseringen fra GitHub kunne ikke læses. Prøv igen.",
+	"It could not be turned on. Try again.": "Det kunne ikke slås til. Prøv igen.",
+	"It could not be turned off. Try again.": "Det kunne ikke slås fra. Prøv igen.",
+	"GitHub could not be opened. Try again.": "GitHub kunne ikke åbnes. Prøv igen.",
+	"GitHub did not finish the sign-in. Try again.": "GitHub gjorde ikke log-ind færdigt. Prøv igen.",
+	GitHub: "GitHub",
+	"GitHub is connected, but it does not reach these repositories. Connect it again.":
+		"GitHub er forbundet, men når ikke disse repositorier. Forbind det igen.",
+	"This came from work on Claude, and your Claude API key can't pay for it right now. Look at it in Settings → AI subscriptions, or write a message in the conversation instead.":
+		"Det her kom fra arbejde på Claude, og din Claude API-nøgle kan ikke betale lige nu. Se på den under Indstillinger → AI-abonnementer, eller skriv en besked i samtalen i stedet.",
+	"Claude can't answer you here right now. Look at your Claude API key in Settings → AI subscriptions, or choose another model for this conversation.":
+		"Claude kan ikke svare dig her lige nu. Se på din Claude API-nøgle under Indstillinger → AI-abonnementer, eller vælg en anden model til samtalen.",
+	"Claude is not available to you here. Look at your Claude API key in Settings → AI subscriptions.":
+		"Du kan ikke bruge Claude her. Se på din Claude API-nøgle under Indstillinger → AI-abonnementer.",
+	"Claude answers here, on your Claude API key.": "Claude svarer her på din Claude API-nøgle.",
+	"GPT answers light messages. Claude Code does the work, on your Claude API key.":
+		"GPT svarer på lette beskeder. Claude Code udfører arbejdet på din Claude API-nøgle.",
+	"With Claude picked, everyone who writes here needs their own Claude account.":
+		"Når Claude er valgt, skal alle, der skriver her, have deres egen Claude-konto.",
+	"{title} waits because your Claude API key no longer works. Add a new one in Settings.":
+		"{title} venter, fordi din Claude API-nøgle ikke virker længere. Tilføj en ny under Indstillinger.",
+	"The last run of {title} did not finish, because your Claude API key no longer pays for it here.":
+		"Den sidste kørsel af {title} blev ikke færdig, fordi din Claude API-nøgle ikke længere kan betale for den.",
+	"{title} is paused because your Claude API key no longer pays for it here.":
+		"{title} er sat på pause, fordi din Claude API-nøgle ikke længere kan betale for den.",
+	"It goes on by itself once a key is in use in Settings.":
+		"Den fortsætter selv, når en nøgle er i brug under Indstillinger.",
+	"Add a key in Settings and press Use this, then turn it on again.":
+		"Tilføj en nøgle under Indstillinger, tryk på Brug denne, og slå den så til igen.",
+	"Use your API key for new Claude work?": "Skal nyt Claude-arbejde bruge din API-nøgle?",
+	"Use the key": "Brug nøglen",
+	"Or keep going with {other}.": "Eller fortsæt med {other}.",
+	"Keep going with your API key?": "Vil du fortsætte med din API-nøgle?",
+	"Your Claude API key is not in use. Press Use this in Settings → AI subscriptions, or choose another model for this conversation.":
+		"Din Claude API-nøgle er ikke i brug. Tryk på Brug denne under Indstillinger → AI-abonnementer, eller vælg en anden model til samtalen.",
+	"Your Claude API key no longer works. Add a new one in Settings → AI subscriptions, or choose another model for this conversation.":
+		"Din Claude API-nøgle virker ikke længere. Tilføj en ny under Indstillinger → AI-abonnementer, eller vælg en anden model til samtalen.",
+	"This conversation runs on ChatGPT. Choose Claude as its model to use your API key, or connect ChatGPT in Settings → AI subscriptions.":
+		"Samtalen kører på ChatGPT. Vælg Claude som model for at bruge din API-nøgle, eller forbind ChatGPT under Indstillinger → AI-abonnementer.",
+	"Claude API key {hint}": "Claude API-nøgle {hint}",
+	"Claude API key": "Claude API-nøgle",
+	"Work goes on {time}.": "Arbejdet fortsætter {time}.",
+	"Work tries again by itself.": "Arbejdet prøver selv igen.",
+	"You reached your monthly limit for Claude.": "Du har nået din månedlige grænse for Claude.",
+	"Work goes on {date}, or when you raise the limit.": "Arbejdet fortsætter {date}, eller når du hæver grænsen.",
+	"Work goes on when you raise the limit.": "Arbejdet fortsætter, når du hæver grænsen.",
+	"Your Anthropic account is out of credit.": "Der er ikke flere penge på din Anthropic-konto.",
+	"Add credit there, then press Try again.": "Sæt penge ind hos Anthropic, og tryk så på Prøv igen.",
+	"Add credit there, then press Try again in Settings → AI subscriptions.":
+		"Sæt penge ind hos Anthropic, og tryk så på Prøv igen under Indstillinger → AI-abonnementer.",
+	"You reached the limit you set at Anthropic.": "Du har nået den grænse, du selv har sat hos Anthropic.",
+	"Your Anthropic account reached its spending limit.": "Din Anthropic-konto har nået sin forbrugsgrænse.",
+	"Anthropic gets too many requests on your API key right now.":
+		"Anthropic får for mange forespørgsler på din API-nøgle lige nu.",
+	"Your Claude API key can't pay right now.": "Din Claude API-nøgle kan ikke betale lige nu.",
+	"Your Claude API key no longer works. Add a new one in Settings → AI subscriptions.":
+		"Din Claude API-nøgle virker ikke længere. Tilføj en ny under Indstillinger → AI-abonnementer.",
+	"This has an Anthropic API key in it, so it was not sent. Take the key out. A key belongs only in Settings → AI subscriptions.":
+		"Der står en Anthropic API-nøgle i teksten, så den blev ikke sendt. Fjern nøglen. Den hører kun hjemme under Indstillinger → AI-abonnementer.",
+	"Anthropic bills you for what Claude uses.": "Anthropic sender dig regningen for det, Claude bruger.",
+	"Your Claude API key could not pay for this session, so its turn could not run. Add a new one in Settings, AI subscriptions, then send a message to continue.":
+		"Din Claude API-nøgle kunne ikke betale for sessionen, så den kunne ikke køre. Tilføj en ny under Indstillinger, AI-abonnementer, og send så en besked for at fortsætte.",
+	"This waited for a working Claude API key. A newer message went on without it.":
+		"Det her ventede på en Claude API-nøgle, der virker. En nyere besked gik videre uden det.",
+	"The Claude API key that paid for this work is gone, so the work stopped. Add a key in Settings → AI subscriptions and press Use this, or choose another model for this conversation.":
+		"Den Claude API-nøgle, der betalte for arbejdet, er væk, så arbejdet stoppede. Tilføj en nøgle under Indstillinger → AI-abonnementer, og tryk på Brug denne, eller vælg en anden model til samtalen.",
+	"Claude turned this run away because too many requests came at once. Your API key is fine.":
+		"Claude afviste kørslen, fordi der kom for mange forespørgsler på én gang. Din API-nøgle fejler ikke noget.",
+	"Claude no longer accepts your API key, so the work stopped. Add a new one in Settings → AI subscriptions.":
+		"Claude godtager ikke længere din API-nøgle, så arbejdet stoppede. Tilføj en ny under Indstillinger → AI-abonnementer.",
+	"Claude refused or could not answer this run's request. Check at Anthropic what your API key may use, or choose another model for this conversation.":
+		"Claude afviste eller kunne ikke svare på kørslens forespørgsel. Tjek hos Anthropic, hvad din API-nøgle må bruge, eller vælg en anden model til samtalen.",
+	"The run could not load your Claude API key. Check it in Settings → AI subscriptions, or choose another model for this conversation.":
+		"Kørslen kunne ikke hente din Claude API-nøgle. Tjek den under Indstillinger → AI-abonnementer, eller vælg en anden model til samtalen.",
+	"Claude did not accept your API key. The work waits a few minutes and then tries again by itself.":
+		"Claude godtog ikke din API-nøgle. Arbejdet venter et par minutter og prøver så selv igen.",
+	"Your Claude API key no longer works. The work waits until {time}. Add a new key in Settings → AI subscriptions, and it goes on.":
+		"Din Claude API-nøgle virker ikke længere. Arbejdet venter indtil {time}. Tilføj en ny nøgle under Indstillinger → AI-abonnementer, så fortsætter det.",
+	"Claude did not accept the account that pays for this work. The work waits a few minutes and then tries again by itself.":
+		"Claude godtog ikke den konto, der betaler for arbejdet. Arbejdet venter et par minutter og prøver så selv igen.",
+	"The Claude account that paid for this work no longer pays for it, so the work stopped. The member whose account it was can look at it in Settings → AI subscriptions.":
+		"Den Claude-konto, der betalte for arbejdet, betaler ikke længere, så arbejdet stoppede. Det medlem, der ejer kontoen, kan se på den under Indstillinger → AI-abonnementer.",
+	"Claude no longer accepts the account that pays for this run, so the work stopped. The member whose account it is can look at it in Settings → AI subscriptions.":
+		"Claude godtager ikke længere den konto, der betaler for kørslen, så arbejdet stoppede. Det medlem, der ejer kontoen, kan se på den under Indstillinger → AI-abonnementer.",
+	"Claude refused or could not answer this run's request. The member whose account pays for it can look at it in Settings → AI subscriptions.":
+		"Claude afviste eller kunne ikke svare på kørslens forespørgsel. Det medlem, hvis konto betaler, kan se på den under Indstillinger → AI-abonnementer.",
+	"The work stopped. Look at your key in Settings → AI subscriptions, then start it again.":
+		"Arbejdet stoppede. Se på din nøgle under Indstillinger → AI-abonnementer, og start det så igen.",
+	"Claude no longer accepts the account that pays for this work. The work waits until {time}. It goes on when the member whose account it is fixes it in Settings → AI subscriptions.":
+		"Claude godtager ikke længere den konto, der betaler for arbejdet. Arbejdet venter indtil {time}. Det fortsætter, når det medlem, der ejer kontoen, har ordnet det under Indstillinger → AI-abonnementer.",
+	"Claude no longer accepts the account that pays for this session. The member whose account it is can look at it in Settings → AI subscriptions. The workspace is kept; a follow-up continues it.":
+		"Claude godtager ikke længere den konto, der betaler for sessionen. Det medlem, der ejer kontoen, kan se på den under Indstillinger → AI-abonnementer. Arbejdsområdet er gemt; en opfølgning fortsætter det.",
+	"Claude no longer accepts your API key. Add a new one in Settings → AI subscriptions. The workspace is kept; a follow-up continues it.":
+		"Claude godtager ikke længere din API-nøgle. Tilføj en ny under Indstillinger → AI-abonnementer. Arbejdsområdet er gemt; en opfølgning fortsætter det.",
+	"Claude refused or could not answer the session's request. Check at Anthropic what your API key may use. The workspace is kept; a follow-up continues it.":
+		"Claude afviste eller kunne ikke svare på sessionens forespørgsel. Tjek hos Anthropic, hvad din API-nøgle må bruge. Arbejdsområdet er gemt; en opfølgning fortsætter det.",
+	"Claude refused or could not answer the session's request. The member whose account pays for it can look at it in Settings → AI subscriptions. The workspace is kept; a follow-up continues it.":
+		"Claude afviste eller kunne ikke svare på sessionens forespørgsel. Det medlem, hvis konto betaler, kan se på den under Indstillinger → AI-abonnementer. Arbejdsområdet er gemt; en opfølgning fortsætter det.",
+	"Your Claude API key is not in use. Press Use this in Settings → AI subscriptions, or connect ChatGPT there.":
+		"Din Claude API-nøgle er ikke i brug. Tryk på Brug denne under Indstillinger → AI-abonnementer, eller forbind ChatGPT samme sted.",
+	"Your Anthropic organisation's settings do not allow Claude to work here. Ask its administrator, or use another key.":
+		"Indstillingerne i din Anthropic-organisation tillader ikke, at Claude arbejder her. Spørg organisationens administrator, eller brug en anden nøgle.",
+	"The Anthropic organisation behind the account that pays does not allow Claude to work here. The member whose account it is can ask its administrator, or use another key.":
+		"Den Anthropic-organisation, der står bag den konto, der betaler, tillader ikke, at Claude arbejder her. Det medlem, der ejer kontoen, kan spørge organisationens administrator eller bruge en anden nøgle.",
+	"Your Claude organisation does not allow this model. Opus 5.6 and Fable 5.2 normally need 30-day data retention, and on an Enterprise plan an admin must turn on Opus 5.6. Ask the organisation's admin.":
+		"Din Claude-organisation tillader ikke denne model. Opus 5.6 og Fable 5.2 kræver normalt, at data gemmes i 30 dage, og på en Enterprise-plan skal en administrator slå Opus 5.6 til. Spørg organisationens administrator.",
+	"The Claude organisation behind the account that pays does not allow this model. The member whose account it is can ask the organisation's admin to allow it.":
+		"Den Claude-organisation, der står bag den konto, der betaler, tillader ikke denne model. Det medlem, der ejer kontoen, kan bede organisationens administrator om at tillade den.",
+	"Claude's safety rules stopped this request. The files are kept. Word the task differently, or choose another model.":
+		"Claudes sikkerhedsregler stoppede denne opgave. Filerne er gemt. Formulér opgaven anderledes, eller vælg en anden model.",
+	"This key can't use this model. Choose another model, or a key that can.":
+		"Nøglen kan ikke bruge denne model. Vælg en anden model eller en nøgle, der kan.",
+	"The key that pays can't use this model. The member whose key it is can choose another model, or a key that can.":
+		"Den nøgle, der betaler, kan ikke bruge denne model. Det medlem, der ejer nøglen, kan vælge en anden model eller en nøgle, der kan.",
 };

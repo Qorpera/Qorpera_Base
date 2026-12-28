@@ -623,6 +623,26 @@ describe("worker dispatch and completion envelopes", () => {
 		expect(parsed.policy.maxPublicSends).toBe(0);
 		expect(Object.isFrozen(parsed.payload.dispatch)).toBe(true);
 	});
+	it("checks an optional worker delegation grant against its depth, scope and assignment", () => {
+		const { identity, wake } = workerWakeFixture("worker-dispatch");
+		const delegation = { depth: 0, parentWorkerId: null, allowed: true };
+		const payload = { ...wake.payload, access: "write", delegation };
+		expect(parseCloudWakeEnvelope({ ...wake, payload }, identity).payload.delegation).toEqual(delegation);
+		const child = { ...delegation, depth: 1, parentWorkerId: randomUUID() };
+		expect(
+			parseCloudWakeEnvelope({ ...wake, payload: { ...payload, delegation: child } }, identity).payload.delegation,
+		).toEqual(child);
+		for (const invalid of [
+			{ access: "read" },
+			{ harness: "claude-code" },
+			{ delegation: { ...child, depth: 2 } },
+			{ delegation: { ...child, depth: -1 } },
+			{ delegation: { ...child, parentWorkerId: wake.source.id } },
+			{ delegation: { ...delegation, depth: 1 } },
+			{ delegation: { ...child, allowed: "true" } },
+		])
+			expect(() => parseCloudWakeEnvelope({ ...wake, payload: { ...payload, ...invalid } }, identity)).toThrow();
+	});
 	it("admits a coding session turn: species coding with the executor's scope, up to 64 turns, read access", () => {
 		const { identity, wake } = workerWakeFixture("worker-dispatch");
 		const workerId = wake.source.id;
@@ -637,6 +657,15 @@ describe("worker dispatch and completion envelopes", () => {
 		};
 		const turn = { ...wake, payload: { ...wake.payload, species: "coding", coding } };
 		expect(parseCloudWakeEnvelope(turn, identity).payload.species).toBe("coding");
+		expect(
+			parseCloudWakeEnvelope(
+				{
+					...turn,
+					payload: { ...turn.payload, coding: { ...coding, harness: "gemini" } },
+				},
+				identity,
+			).payload.coding,
+		).toMatchObject({ harness: "gemini", sequence: 1 });
 		expect(() =>
 			parseCloudWakeEnvelope(
 				{ ...turn, source: { ...turn.source, occurrenceKey: `${turn.source.occurrenceKey}:codex` } },
@@ -729,7 +758,7 @@ describe("worker dispatch and completion envelopes", () => {
 		const claude = { ...wake, payload: { ...wake.payload, harness: "claude-code" } };
 		expect(parseCloudWakeEnvelope(claude, identity).payload.harness).toBe("claude-code");
 		// Codex is never named, nothing else is a plain worker's harness, and a coding turn's harness is in its scope.
-		for (const harness of ["codex", "claude", null, ""])
+		for (const harness of ["codex", "claude", "gemini", null, ""])
 			expect(() => parseCloudWakeEnvelope({ ...wake, payload: { ...wake.payload, harness } }, identity)).toThrow(
 				"Invalid worker dispatch wake",
 			);
@@ -756,9 +785,30 @@ describe("worker dispatch and completion envelopes", () => {
 				"Invalid worker dispatch wake",
 			);
 	});
+	it("admits Claude work that waited for a held key under its counted key, and no other work", () => {
+		const { identity, wake } = workerWakeFixture("worker-dispatch");
+		const key = `worker-dispatch:${wake.source.id}:1`;
+		const at = (occurrenceKey: string, harness?: string) =>
+			parseCloudWakeEnvelope(
+				{
+					...wake,
+					source: { ...wake.source, occurrenceKey },
+					payload: { ...wake.payload, ...(harness ? { harness } : {}) },
+				},
+				identity,
+			);
+		for (const count of [1, 9, 120])
+			expect(at(`${key}:held:${count}`, "claude-code").source.occurrenceKey).toBe(`${key}:held:${count}`);
+		expect(() => at(`${key}:held:1`)).toThrow("Invalid worker dispatch wake");
+		for (const wrong of [":held:0", ":held:01", ":held:-1", ":held:", ":held:1:held:2", ":held:1:codex", ":held:x"])
+			expect(() => at(`${key}${wrong}`, "claude-code")).toThrow("Invalid worker dispatch wake");
+		expect(() => at(`worker-dispatch:${wake.source.id}:2:held:1`, "claude-code")).toThrow(
+			"Invalid worker dispatch wake",
+		);
+	});
 	it("admits the member's Claude pick on a Claude Code worker's wake alone (20260930784000)", () => {
 		const { identity, wake } = workerWakeFixture("worker-dispatch");
-		const pick = { model: "claude-opus-5-5", effort: "max" };
+		const pick = { model: "claude-opus-5-6", effort: "max" };
 		const claude = { ...wake, payload: { ...wake.payload, harness: "claude-code", claude: pick } };
 		expect(parseCloudWakeEnvelope(claude, identity).payload.claude).toEqual(pick);
 		expect(() => parseCloudWakeEnvelope({ ...wake, payload: { ...wake.payload, claude: pick } }, identity)).toThrow(
@@ -766,7 +816,7 @@ describe("worker dispatch and completion envelopes", () => {
 		);
 		for (const bad of [
 			null,
-			"claude-opus-5-5",
+			"claude-opus-5-6",
 			{ model: "claude-sonnet-5-5", effort: "high" },
 			{ model: "gpt-6.1-sol", effort: "high" },
 			{ model: "claude-fable-5-2", effort: "ultra" },
@@ -776,6 +826,49 @@ describe("worker dispatch and completion envelopes", () => {
 			expect(() =>
 				parseCloudWakeEnvelope({ ...claude, payload: { ...claude.payload, claude: bad } }, identity),
 			).toThrow("Invalid worker dispatch wake");
+	});
+	it("admits a Claude Code coding wake when top-level harness and coding scope agree, and rejects mismatches", () => {
+		const { identity, wake } = workerWakeFixture("worker-dispatch");
+		const workerId = wake.source.id;
+		const pick = { model: "claude-opus-5-6", effort: "high" };
+		const codingScope = {
+			harness: "claude-code",
+			repository: { host: "qorpera", owner: "company", name: "app", baseBranch: "main" },
+			branch: `qorpera/coding/${workerId}`,
+			sequence: 1,
+		};
+		const claudeCoding = {
+			...wake,
+			payload: {
+				...wake.payload,
+				species: "coding",
+				access: "read",
+				harness: "claude-code",
+				claude: pick,
+				coding: codingScope,
+			},
+		};
+		const parsed = parseCloudWakeEnvelope(claudeCoding, identity);
+		expect(parsed.payload.harness).toBe("claude-code");
+		expect(parsed.payload.claude).toEqual(pick);
+		expect(() =>
+			parseCloudWakeEnvelope(
+				{
+					...claudeCoding,
+					payload: { ...claudeCoding.payload, coding: { ...codingScope, harness: "codex" } },
+				},
+				identity,
+			),
+		).toThrow("Invalid worker dispatch wake");
+		expect(() =>
+			parseCloudWakeEnvelope(
+				{
+					...claudeCoding,
+					payload: { ...claudeCoding.payload, harness: "codex" },
+				},
+				identity,
+			),
+		).toThrow("Invalid worker dispatch wake");
 	});
 	it("admits a completion as an internal continuation that may speak in its parent's conversation", () => {
 		const { identity, wake } = workerWakeFixture("worker-completion");
@@ -2183,5 +2276,68 @@ describe("light ask wakes (deploy/first-node/RUNTIME-LIGHT-ASK.md)", () => {
 				{ ...authority.identity, runId: wake.runId, sessionId },
 			),
 		).toThrow();
+	});
+});
+
+describe("surface escalation envelopes", () => {
+	function escalationFixture() {
+		const { authority, envelope } = fixture();
+		const escalationId = randomUUID();
+		const surfaceSessionId = randomUUID();
+		const surfaceId = randomUUID();
+		const sessionId = authority.identity.sessionId;
+		const wake: CloudWakeEnvelope = {
+			...envelope,
+			kind: "agent",
+			actorStaffId: null,
+			actorUserId: null,
+			parentRunId: null,
+			audience: { kind: "company", userId: null, sessionId },
+			source: {
+				kind: "surface-escalation",
+				id: escalationId,
+				occurrenceKey: `surface-escalation:${escalationId}`,
+			},
+			policy: policies.find((item) => item.scenario === "agent-continuation")!.policy,
+			payload: {
+				schema: "qorpera.surface-escalation-wake/v1",
+				escalationId,
+				surfaceSessionId,
+				surfaceId,
+				surfaceSlug: "website",
+				surfaceTitle: "Website",
+				sessionTitle: "Refresh pricing",
+				reason: "needs_input",
+				summary: "Need choice between monthly and annual pricing.",
+				question: { text: "Should annual pricing be featured first?" },
+				memberInitiated: true,
+			},
+		};
+		return {
+			identity: { ...authority.identity, audienceKind: "company" as const, audienceUserId: null, sessionId },
+			wake,
+		};
+	}
+
+	it("admits a surface-escalation wake for the Co-Founder with continuation policy", () => {
+		const { identity, wake } = escalationFixture();
+		const parsed = parseCloudWakeEnvelope(wake, identity);
+		expect(parsed.source.kind).toBe("surface-escalation");
+		expect(parsed.payload).toEqual(wake.payload);
+	});
+
+	it.each<[string, (wake: CloudWakeEnvelope) => CloudWakeEnvelope]>([
+		[
+			"wrong schema",
+			(wake) => ({ ...wake, payload: { ...wake.payload, schema: "qorpera.surface-escalation-wake/v2" } }),
+		],
+		["invalid reason", (wake) => ({ ...wake, payload: { ...wake.payload, reason: "paused" } })],
+		["mismatched escalationId", (wake) => ({ ...wake, payload: { ...wake.payload, escalationId: randomUUID() } })],
+		["a parent run", (wake) => ({ ...wake, parentRunId: randomUUID() })],
+		["empty summary", (wake) => ({ ...wake, payload: { ...wake.payload, summary: "" } })],
+		["an actor user", (wake) => ({ ...wake, actorUserId: randomUUID() })],
+	])("rejects a surface-escalation wake with %s", (_label, mutate) => {
+		const { identity, wake } = escalationFixture();
+		expect(() => parseCloudWakeEnvelope(mutate(wake), identity)).toThrow();
 	});
 });

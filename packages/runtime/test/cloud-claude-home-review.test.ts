@@ -1,3 +1,6 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { CLAUDE_BOX_PATHS } from "@qorpera/runtime/cloud-claude-box";
 import {
 	CLAUDE_FILE_UNACCOUNTED,
 	CLAUDE_REPEAT_CHANGE,
@@ -16,6 +19,7 @@ import {
 } from "@qorpera/runtime/cloud-claude-home-review";
 import { parseCloudClaudeShellRequest } from "@qorpera/runtime/cloud-claude-home-shell";
 import {
+	CLAUDE_HOME_MCP_CLIENT,
 	CLAUDE_HOME_REVIEW_HOOK,
 	cloudClaudeHookRealPath,
 	cloudClaudeRipgrepCommand,
@@ -25,12 +29,13 @@ import type { CloudCodexHomeAction } from "@qorpera/runtime/cloud-codex-home";
 import { expect, it, vi } from "vitest";
 
 const MACHINE = { id: "00000000-0000-4000-8000-0000000000aa", name: "claude-review" };
-const PRELUDE =
-	"source /slot/config/shell-snapshots/snapshot-bash-1794665920894-ky564g.sh 2>/dev/null || true && { \\builtin shopt -u extglob || \\builtin setopt NO_EXTENDED_GLOB NO_BARE_GLOB_QUAL NO_BRACE_CCL NO_MAGIC_EQUAL_SUBST; } >/dev/null 2>&1 || true && { \\builtin unalias -- 'which'; \\builtin unset -f -- 'which'; } >/dev/null 2>&1 || true";
+const COMMAND_SCRIPT = readFileSync(join(import.meta.dirname, "fixtures/claude-code-2.1.358-command.sh.txt"), "utf8");
+const PRELUDE = COMMAND_SCRIPT.slice(0, COMMAND_SCRIPT.indexOf(" && eval "));
 const invocation = (word: string, cwdFile = "5543", prelude = PRELUDE) =>
 	`${prelude} && eval ${word} < /dev/null && pwd -P >| /tmp/claude-${cwdFile}-cwd`;
 
 it("reads the model's own command out of Claude Code's shell invocation", () => {
+	expect(cloudClaudeInvocationCommand(COMMAND_SCRIPT).command).toBe("echo hi; rg --version | head -1");
 	expect(cloudClaudeInvocationCommand(invocation("true")).command).toBe("true");
 	expect(cloudClaudeInvocationCommand(invocation("'ls -la /company'")).command).toBe("ls -la /company");
 	expect(
@@ -40,10 +45,10 @@ it("reads the model's own command out of Claude Code's shell invocation", () => 
 	expect(cloudClaudeInvocationCommand(invocation("'echo a && eval b'")).command).toBe("echo a && eval b");
 	const a = cloudClaudeInvocationCommand(invocation("'make test'", "5543"));
 	const b = cloudClaudeInvocationCommand(
-		invocation("'make test'", "0e40", PRELUDE.replace("1794665920894-ky564g", "1794666068846-orog2f")),
+		invocation("'make test'", "0e40", PRELUDE.replace("ricwhbbbvorq", "orog2fxwvlud")),
 	);
 	expect(a.shape).toBe(b.shape);
-	expect(a.shape).not.toContain("ky564g");
+	expect(a.shape).not.toContain("ricwhbbbvorq");
 	const unknown = "echo plain";
 	expect(cloudClaudeInvocationCommand(unknown)).toEqual({ command: unknown, shape: unknown });
 	const unquotable = invocation('"$(id)"');
@@ -72,7 +77,7 @@ it("makes a command one home_command action whose approval holds for the same co
 	const again = cloudClaudeShellAction(
 		MACHINE,
 		{
-			cmd: invocation("'npm test'", "bbbb", PRELUDE.replace("1794665920894-ky564g", "1794666068846-orog2f")),
+			cmd: invocation("'npm test'", "bbbb", PRELUDE.replace("ricwhbbbvorq", "orog2fxwvlud")),
 			cwd: "/company",
 		},
 		"c2",
@@ -101,6 +106,7 @@ it("makes a command one home_command action whose approval holds for the same co
 
 it("reads a file tool's call from its hook, and reviews the whole change it makes", () => {
 	expect(CLAUDE_HOME_REVIEW_HOOK).toBe(CLAUDE_REVIEW_HOOK_PATH);
+	expect(CLAUDE_HOME_MCP_CLIENT).toBe(CLAUDE_BOX_PATHS.mcpClient);
 	const call = cloudClaudeFileCall(
 		JSON.stringify({
 			tool_name: "Write",

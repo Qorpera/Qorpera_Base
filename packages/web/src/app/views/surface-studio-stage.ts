@@ -17,9 +17,11 @@ import {
 	easeOutCubic,
 	type StudioModelSource,
 	type StudioObjectPart,
+	type StudioStageBounds,
 	type StudioVec3,
 	sameStudioModel,
 	shortestTurn,
+	stageCameraDistance,
 	studioColorHex,
 	tintedMaterials,
 } from "./surface-studio-model.ts";
@@ -47,6 +49,7 @@ interface StageGl {
 	readonly camera: ThreeCamera;
 	readonly spin: ThreeObject3D;
 	readonly environment: ThreeTexture;
+	readonly environmentTarget: { readonly texture: ThreeTexture; dispose?(): void };
 	readonly listeners: AbortController;
 }
 
@@ -66,6 +69,8 @@ interface StageShown {
 	readonly root: ThreeObject3D;
 	readonly parts: readonly StagePart[];
 	readonly tints: readonly StageTint[];
+	readonly whole: StudioStageBounds;
+	readonly apart: StudioStageBounds;
 }
 
 interface StageMotion {
@@ -149,7 +154,10 @@ export class StudioModelStage {
 	#velocity = 0;
 	#apart = 0;
 	#apartTo = 0;
+	#appliedApart = Number.NaN;
 	#auto = true;
+	#paused = false;
+	#visible = true;
 	#touched = 0;
 	#motion: StageMotion | undefined;
 	#drag:
@@ -169,6 +177,7 @@ export class StudioModelStage {
 	#width = 0;
 	#height = 0;
 	#resize: ResizeObserver | undefined;
+	#intersection: IntersectionObserver | undefined;
 
 	constructor(read: StudioBinaryReader, signal: AbortSignal) {
 		this.#read = read;
@@ -214,6 +223,21 @@ export class StudioModelStage {
 		this.#motion = undefined;
 		this.#drawControls();
 		void this.#load(model);
+	}
+
+	pause(): void {
+		this.#paused = true;
+		if (this.#raf) {
+			cancelAnimationFrame(this.#raf);
+			this.#raf = 0;
+		}
+		this.#last = 0;
+	}
+
+	resume(): void {
+		if (!this.#paused) return;
+		this.#paused = false;
+		this.#kick();
 	}
 
 	setColorway(value: string | undefined): void {
@@ -296,7 +320,8 @@ export class StudioModelStage {
 		const scene = new three.Scene();
 		const pmrem = new three.PMREMGenerator(renderer);
 		const room = new three.RoomEnvironment();
-		const environment = pmrem.fromScene(room, 0.04).texture;
+		const environmentTarget = pmrem.fromScene(room, 0.04);
+		const environment = environmentTarget.texture;
 		room.dispose();
 		pmrem.dispose();
 		scene.environment = environment;
@@ -305,7 +330,7 @@ export class StudioModelStage {
 		scene.add(spin);
 		const listeners = new AbortController();
 		const signal = AbortSignal.any([this.#signal, listeners.signal]);
-		this.#gl = { three, renderer, scene, camera, spin, environment, listeners };
+		this.#gl = { three, renderer, scene, camera, spin, environment, environmentTarget, listeners };
 		const current = () => canvas === this.#gl?.renderer.domElement;
 		canvas.addEventListener(
 			"webglcontextlost",
@@ -331,6 +356,40 @@ export class StudioModelStage {
 			this.#resize = new ResizeObserver(() => this.#measure());
 			this.#resize.observe(this.#box);
 		}
+		if (typeof IntersectionObserver === "function") {
+			this.#intersection = new IntersectionObserver((entries) => {
+				const intersecting = entries.some((entry) => entry.isIntersecting);
+				if (intersecting === this.#visible) return;
+				this.#visible = intersecting;
+				if (!intersecting) {
+					if (this.#raf) {
+						cancelAnimationFrame(this.#raf);
+						this.#raf = 0;
+					}
+					this.#last = 0;
+				} else {
+					this.#kick();
+				}
+			});
+			this.#intersection.observe(this.el);
+		}
+		if (typeof document !== "undefined") {
+			document.addEventListener(
+				"visibilitychange",
+				() => {
+					if (document.visibilityState === "hidden") {
+						if (this.#raf) {
+							cancelAnimationFrame(this.#raf);
+							this.#raf = 0;
+						}
+						this.#last = 0;
+					} else {
+						this.#kick();
+					}
+				},
+				{ signal },
+			);
+		}
 		this.#measure();
 		return this.#gl;
 	}
@@ -347,12 +406,20 @@ export class StudioModelStage {
 		const extent = box.getSize(new three.Vector3());
 		const span = Math.max(extent.x, extent.y, extent.z, 1e-6);
 		const parts: StagePart[] = [];
+		const apartMin = { x: box.min.x, y: box.min.y, z: box.min.z };
+		const apartMax = { x: box.max.x, y: box.max.y, z: box.max.z };
 		for (const { object, pull } of movableParts(model, source.object?.parts ?? [])) {
 			const parent = object.parent;
 			if (!parent) continue;
 			const partBox = new three.Box3().setFromObject(object);
 			if (partBox.isEmpty()) continue;
 			const offset = apartOffset(partBox, centre, span, pull);
+			apartMin.x = Math.min(apartMin.x, partBox.min.x + offset.x);
+			apartMin.y = Math.min(apartMin.y, partBox.min.y + offset.y);
+			apartMin.z = Math.min(apartMin.z, partBox.min.z + offset.z);
+			apartMax.x = Math.max(apartMax.x, partBox.max.x + offset.x);
+			apartMax.y = Math.max(apartMax.y, partBox.max.y + offset.y);
+			apartMax.z = Math.max(apartMax.z, partBox.max.z + offset.z);
 			const origin = object.getWorldPosition(new three.Vector3());
 			const target = parent.worldToLocal(
 				new three.Vector3(origin.x + offset.x, origin.y + offset.y, origin.z + offset.z),
@@ -386,12 +453,27 @@ export class StudioModelStage {
 			}
 		}
 		const scale = MODEL_SPAN / span;
+		const whole: StudioStageBounds = {
+			half: { x: (extent.x * scale) / 2, y: (extent.y * scale) / 2, z: (extent.z * scale) / 2 },
+			centerY: 0,
+		};
+		const apartMinY = (apartMin.y - centre.y) * scale;
+		const apartMaxY = (apartMax.y - centre.y) * scale;
+		const apart: StudioStageBounds = {
+			half: {
+				x: Math.max(Math.abs(apartMin.x - centre.x), Math.abs(apartMax.x - centre.x)) * scale,
+				y: (apartMaxY - apartMinY) / 2,
+				z: Math.max(Math.abs(apartMin.z - centre.z), Math.abs(apartMax.z - centre.z)) * scale,
+			},
+			centerY: (apartMinY + apartMaxY) / 2,
+		};
 		const holder = new three.Group();
 		holder.add(model);
 		holder.scale.set(scale, scale, scale);
 		holder.position.set(-centre.x * scale, -centre.y * scale, -centre.z * scale);
 		gl.spin.add(holder);
-		this.#shown = { root: holder, parts, tints };
+		this.#shown = { root: holder, parts, tints, whole, apart };
+		this.#appliedApart = Number.NaN;
 		this.#drawControls();
 		this.el.classList.add("is-ready");
 		if (!this.#reducedMotion()) {
@@ -425,6 +507,8 @@ export class StudioModelStage {
 		this.#raf = 0;
 		this.#resize?.disconnect();
 		this.#resize = undefined;
+		this.#intersection?.disconnect();
+		this.#intersection = undefined;
 		this.#width = 0;
 		this.#height = 0;
 		this.#drag = undefined;
@@ -434,6 +518,7 @@ export class StudioModelStage {
 		if (!gl) return;
 		gl.listeners.abort();
 		gl.environment.dispose();
+		gl.environmentTarget.dispose?.();
 		gl.renderer.dispose();
 		gl.renderer.forceContextLoss();
 		gl.renderer.domElement.remove();
@@ -563,7 +648,17 @@ export class StudioModelStage {
 	}
 
 	#kick(): void {
-		if (this.#raf || this.#lost || !this.#gl || !this.#shown || this.#signal.aborted) return;
+		if (
+			this.#raf ||
+			this.#lost ||
+			this.#paused ||
+			!this.#visible ||
+			!this.#gl ||
+			!this.#shown ||
+			this.#signal.aborted
+		)
+			return;
+		if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
 		if (typeof requestAnimationFrame !== "function") return;
 		this.#raf = requestAnimationFrame((now) => this.#frame(now));
 	}
@@ -572,8 +667,8 @@ export class StudioModelStage {
 		this.#raf = 0;
 		const gl = this.#gl;
 		const shown = this.#shown;
-		if (!gl || !shown || this.#signal.aborted) return;
-		if (!this.el.isConnected) {
+		if (!gl || !shown || this.#paused || !this.#visible || this.#signal.aborted) return;
+		if (!this.el.isConnected || (typeof document !== "undefined" && document.visibilityState === "hidden")) {
 			this.#last = 0;
 			return;
 		}
@@ -612,14 +707,17 @@ export class StudioModelStage {
 			}
 			moving = true;
 		}
-		for (const part of shown.parts) {
-			part.object.position.set(
-				part.home.x + part.delta.x * this.#apart,
-				part.home.y + part.delta.y * this.#apart,
-				part.home.z + part.delta.z * this.#apart,
-			);
+		if (this.#apart !== this.#appliedApart) {
+			this.#appliedApart = this.#apart;
+			for (const part of shown.parts) {
+				part.object.position.set(
+					part.home.x + part.delta.x * this.#apart,
+					part.home.y + part.delta.y * this.#apart,
+					part.home.z + part.delta.z * this.#apart,
+				);
+			}
+			this.#floor.style.transform = `scale(${(1 + this.#apart * 0.5).toFixed(3)})`;
 		}
-		this.#floor.style.transform = `scale(${(1 + this.#apart * 0.5).toFixed(3)})`;
 		gl.spin.rotation.y = this.#yaw;
 		this.#place(gl.camera);
 		gl.renderer.render(gl.scene, gl.camera);
@@ -628,11 +726,14 @@ export class StudioModelStage {
 
 	#place(camera: ThreeCamera): void {
 		const aspect = this.#width / Math.max(1, this.#height);
-		const half = Math.tan((FOV * DEG) / 2);
-		const whole = Math.max(0.9, 1.72 / aspect);
-		const apart = Math.max(1.02, 2.5 / aspect);
-		const distance = lerp(whole, apart, this.#apart) / half;
-		camera.position.set(0, distance * Math.sin(this.#pitch), distance * Math.cos(this.#pitch));
-		camera.lookAt(0, 0, 0);
+		const shown = this.#shown;
+		const whole = shown?.whole ?? { half: { x: MODEL_SPAN / 2, y: MODEL_SPAN / 2, z: MODEL_SPAN / 2 }, centerY: 0 };
+		const apart = shown?.apart ?? whole;
+		const wholeDistance = stageCameraDistance(whole.half, aspect, this.#pitch, FOV);
+		const apartDistance = stageCameraDistance(apart.half, aspect, this.#pitch, FOV, 1.2);
+		const distance = lerp(wholeDistance, apartDistance, this.#apart);
+		const targetY = lerp(whole.centerY, apart.centerY, this.#apart);
+		camera.position.set(0, targetY + distance * Math.sin(this.#pitch), distance * Math.cos(this.#pitch));
+		camera.lookAt(0, targetY, 0);
 	}
 }

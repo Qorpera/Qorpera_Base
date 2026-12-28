@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { readBoundedCloudResponse } from "@qorpera/cloud-client/cloud-request";
 import type { JsonValue } from "@qorpera/contracts";
+import { withAbortScopes } from "./abort-scope.ts";
 import {
 	CLOUD_ACTION_REVIEW_SPECIFICATION,
 	CLOUD_ACTION_REVIEW_TOOL,
@@ -34,18 +35,255 @@ import {
 	type CloudNativeToolBoundary,
 	redactCloudWebhookSecrets,
 } from "./cloud-native-tool-boundary.ts";
-import type { CloudRuntimeObservability } from "./cloud-runtime-observability.ts";
-import type { CloudRuntimeGeminiEffort, CloudRuntimeGeminiModel } from "./cloud-runtime-policy.ts";
+import type {
+	CloudRuntimeObservability,
+	CloudRuntimeObservationSpan,
+	CloudRuntimeOutcome,
+} from "./cloud-runtime-observability.ts";
+import {
+	CLOUD_RUNTIME_GEMINI_EFFORTS,
+	type CloudRuntimeGeminiEffort,
+	type CloudRuntimeGeminiModel,
+} from "./cloud-runtime-policy.ts";
 
 export const GEMINI_DEFAULT_API_BASE = "https://generativelanguage.googleapis.com";
 export const GEMINI_ACTION_REVIEW_MODEL = "gemini-4-neon";
 
 const MAX_GEMINI_RESPONSE_BYTES = 16 * 1024 * 1024;
 const MAX_GEMINI_REQUEST_MS = 5 * 60_000;
-const RETRY_DELAYS_MS = [1_000, 3_000] as const;
+const GEMINI_COMPOSITION_RENEW_MS = 5_000;
+const RETRY_DELAYS_MS = [1_000, 3_000, 7_000] as const;
 const MAX_GEMINI_RETRY_WAIT_MS = 15_000;
 const CALL_ID = /^[A-Za-z0-9_:.-]{1,160}$/;
+const GEMINI_REVIEW_MODEL = /^gemini-[a-z0-9][a-z0-9.-]{0,63}$/;
 const PNG_DATA_URL_PREFIX = "data:image/png;base64,";
+const CLOUD_GEMINI_SEARCH_CITATION_INSTRUCTIONS =
+	"When using Google Search results in your reply, integrate facts naturally in plain prose and never include inline bracketed citation markers or numeric footnote tags such as [1.1.3] or [1.2, 1.4].";
+const CITATION_TEXT_TOOLS = new Set(["send_message", "ask_member"]);
+const CITATION_PUNCT_OR_LINE_END = /^[.,;:!?)}\]\r\n]$/;
+
+function buildCitationRegex(includeTwoPart: boolean): RegExp {
+	const itemPattern = includeTwoPart ? "\\d+(?:\\.\\d+)+" : "\\d+(?:\\.\\d+){2,}";
+	const group = `\\[(?:${itemPattern}(?:\\s*,\\s*${itemPattern})*)\\]`;
+	return new RegExp(`([ \\t]*)(${group}(?:[ \\t]*${group})*)([ \\t]*)`, "g");
+}
+
+const CITATION_TWO_PART_RE = buildCitationRegex(true);
+const CITATION_THREE_PART_RE = buildCitationRegex(false);
+
+interface LinePrefixMeta {
+	readonly firstNonSpace: number;
+	readonly kind: "none" | "heading" | "list";
+	readonly tokenEnd: number;
+	readonly spaceEnd: number;
+}
+
+function inspectLinePrefix(text: string, lineStart: number): LinePrefixMeta {
+	let p = lineStart;
+	while (p < text.length && (text[p] === " " || text[p] === "\t")) p += 1;
+	const firstNonSpace = p;
+	const ch = text[p];
+	let kind: "none" | "heading" | "list" = "none";
+	let tokenEnd = p;
+	if (ch === "#") {
+		while (tokenEnd < text.length && text[tokenEnd] === "#") tokenEnd += 1;
+		kind = "heading";
+	} else if (ch === "-" || ch === "*" || ch === "+") {
+		tokenEnd = p + 1;
+		kind = "list";
+	} else if (ch !== undefined && ch >= "0" && ch <= "9") {
+		let d = p;
+		while (d < text.length && text[d]! >= "0" && text[d]! <= "9") d += 1;
+		if (text[d] === ".") {
+			tokenEnd = d + 1;
+			kind = "list";
+		}
+	}
+	let spaceEnd = tokenEnd;
+	if (kind !== "none") {
+		while (spaceEnd < text.length && (text[spaceEnd] === " " || text[spaceEnd] === "\t")) spaceEnd += 1;
+	}
+	return { firstNonSpace, kind, tokenEnd, spaceEnd };
+}
+
+function stripCitationBracketsInProse(prose: string, includeTwoPart: boolean): string {
+	if (!prose.includes("[")) return prose;
+	const regex = includeTwoPart ? CITATION_TWO_PART_RE : CITATION_THREE_PART_RE;
+	regex.lastIndex = 0;
+	let currentLineStart = 0;
+	let newlineScanPos = 0;
+	let cachedLineStart = -1;
+	let cachedLineMeta: LinePrefixMeta = { firstNonSpace: 0, kind: "none", tokenEnd: 0, spaceEnd: 0 };
+
+	return prose.replace(
+		regex,
+		(full, beforeSpace: string, matchedGroup: string, afterSpace: string, offset: number) => {
+			const afterGroupIdx = offset + beforeSpace.length + matchedGroup.length;
+			const nextChar = prose[offset + full.length] ?? "";
+			if (nextChar === "(" || nextChar === "[") return full;
+
+			while (newlineScanPos < offset) {
+				const nl = prose.indexOf("\n", newlineScanPos);
+				if (nl === -1 || nl >= offset) {
+					newlineScanPos = offset;
+					break;
+				}
+				currentLineStart = nl + 1;
+				newlineScanPos = nl + 1;
+			}
+			if (cachedLineStart !== currentLineStart) {
+				cachedLineStart = currentLineStart;
+				cachedLineMeta = inspectLinePrefix(prose, currentLineStart);
+			}
+			const isWhitespaceOnlyPrefix = cachedLineMeta.firstNonSpace >= offset;
+			const isTokenPrefix =
+				!isWhitespaceOnlyPrefix &&
+				cachedLineMeta.kind !== "none" &&
+				offset >= cachedLineMeta.tokenEnd &&
+				offset <= cachedLineMeta.spaceEnd &&
+				offset - cachedLineMeta.tokenEnd + beforeSpace.length > 0;
+			if (isWhitespaceOnlyPrefix || isTokenPrefix) {
+				if (prose[afterGroupIdx] === ":" || (afterSpace.length > 0 && !CITATION_PUNCT_OR_LINE_END.test(nextChar))) {
+					return full;
+				}
+				if (isTokenPrefix && cachedLineMeta.kind === "heading") return full;
+			}
+			const prevChar = offset > 0 ? prose[offset - 1] : "";
+			if (beforeSpace.length > 0 && (nextChar === "" || CITATION_PUNCT_OR_LINE_END.test(nextChar))) {
+				return "";
+			}
+			if (prevChar === "" || prevChar === "\n" || prevChar === "(" || prevChar === "[") {
+				return "";
+			}
+			if (beforeSpace.length === 0 && (nextChar === "" || CITATION_PUNCT_OR_LINE_END.test(nextChar))) {
+				return "";
+			}
+			return " ";
+		},
+	);
+}
+
+function indexLastBacktickRuns(text: string): Map<number, number> {
+	const lastByLength = new Map<number, number>();
+	let pos = text.indexOf("`");
+	while (pos !== -1) {
+		let run = 1;
+		while (pos + run < text.length && text[pos + run] === "`") run += 1;
+		lastByLength.set(run, pos);
+		pos = text.indexOf("`", pos + run);
+	}
+	return lastByLength;
+}
+
+export function stripGeminiGroundingCitations(text: string, includeTwoPart = false): string {
+	if (!text.includes("[")) return text;
+	const lastBacktickByLength = text.includes("`") ? indexLastBacktickRuns(text) : undefined;
+	const output: string[] = [];
+	let proseStart = 0;
+	let index = 0;
+	let fenceChar = "";
+	let fenceLen = 0;
+	let inInlineTicks = 0;
+
+	const flushProse = (end: number): void => {
+		if (end > proseStart) {
+			output.push(stripCitationBracketsInProse(text.slice(proseStart, end), includeTwoPart));
+		}
+	};
+
+	while (index < text.length) {
+		if (inInlineTicks > 0) {
+			const nextTick = text.indexOf("`", index);
+			if (nextTick === -1) {
+				index = text.length;
+				break;
+			}
+			let run = 1;
+			while (nextTick + run < text.length && text[nextTick + run] === "`") run += 1;
+			if (run === inInlineTicks) {
+				output.push(text.slice(proseStart, nextTick + run));
+				index = nextTick + run;
+				proseStart = index;
+				inInlineTicks = 0;
+				continue;
+			}
+			index = nextTick + run;
+			continue;
+		}
+
+		const atLineStart = index === 0 || text[index - 1] === "\n";
+		if (atLineStart) {
+			let scan = index;
+			while (scan < text.length && (text[scan] === " " || text[scan] === "\t")) scan += 1;
+			const ch = text[scan];
+			if (ch === "`" || ch === "~") {
+				let run = 0;
+				while (scan + run < text.length && text[scan + run] === ch) run += 1;
+				const lineEnd = text.indexOf("\n", scan + run);
+				const lineStop = lineEnd === -1 ? text.length : lineEnd;
+				if (fenceLen === 0 && run >= 3 && (ch === "~" || !text.slice(scan + run, lineStop).includes("`"))) {
+					flushProse(index);
+					proseStart = index;
+					fenceChar = ch;
+					fenceLen = run;
+					index = lineEnd === -1 ? text.length : lineEnd + 1;
+					continue;
+				}
+				if (fenceLen > 0 && ch === fenceChar && run >= fenceLen) {
+					const restOfLine = text.slice(scan + run, lineStop);
+					if (/^[ \t]*\r?$/.test(restOfLine)) {
+						index = lineEnd === -1 ? text.length : lineEnd + 1;
+						output.push(text.slice(proseStart, index));
+						proseStart = index;
+						fenceChar = "";
+						fenceLen = 0;
+						continue;
+					}
+				}
+			}
+			if (fenceLen > 0) {
+				const lineEnd = text.indexOf("\n", index);
+				index = lineEnd === -1 ? text.length : lineEnd + 1;
+				continue;
+			}
+		}
+
+		if (fenceLen > 0) {
+			const lineEnd = text.indexOf("\n", index);
+			index = lineEnd === -1 ? text.length : lineEnd + 1;
+			continue;
+		}
+
+		if (text[index] === "`") {
+			let run = 0;
+			while (index + run < text.length && text[index + run] === "`") run += 1;
+			if ((lastBacktickByLength?.get(run) ?? -1) > index) {
+				flushProse(index);
+				proseStart = index;
+				inInlineTicks = run;
+			}
+			index += run;
+			continue;
+		}
+		index += 1;
+	}
+
+	if (fenceLen > 0 || inInlineTicks > 0) {
+		output.push(text.slice(proseStart));
+	} else {
+		flushProse(text.length);
+	}
+	return output.join("");
+}
+
+function sanitizeGeminiToolCallArgs(callName: string, args: JsonValue, sawGrounding: boolean): JsonValue {
+	if (!sawGrounding || !CITATION_TEXT_TOOLS.has(callName) || !isPlainObject(args) || typeof args.text !== "string") {
+		return args;
+	}
+	const cleaned = stripGeminiGroundingCitations(args.text, true);
+	if (!cleaned.trim() || cleaned === args.text) return args;
+	return { ...args, text: cleaned };
+}
 
 export {
 	GEMINI_PROVIDER_ERROR_CODES,
@@ -174,6 +412,52 @@ export interface GeminiUsageReceipt {
 	readonly capReached: boolean;
 }
 
+export class GeminiRunMeter {
+	readonly #usage = { inputTokens: 0, cachedTokens: 0, outputTokens: 0 };
+	#spendBeforeRun: number;
+	#capCents: number | null;
+	#reached = false;
+
+	constructor(spendBeforeRun: number, capCents: number | null) {
+		this.#spendBeforeRun = spendBeforeRun;
+		this.#capCents = capCents;
+	}
+
+	get monthlyCapCents(): number | null {
+		return this.#capCents;
+	}
+
+	get usage(): GeminiToolSessionUsage {
+		return { ...this.#usage };
+	}
+
+	add(delta: GeminiToolSessionUsage): void {
+		this.#usage.inputTokens += delta.inputTokens;
+		this.#usage.cachedTokens += delta.cachedTokens;
+		this.#usage.outputTokens += delta.outputTokens;
+	}
+
+	confirm(receipt: GeminiUsageReceipt, snapshot: GeminiToolSessionUsage): void {
+		this.#spendBeforeRun = Math.max(
+			this.#spendBeforeRun,
+			receipt.monthSpendMicrodollars - geminiNeonSpendMicrodollars(snapshot),
+		);
+		if (!this.#reached) this.#capCents = receipt.monthlyCapCents;
+		this.#reached ||= receipt.capReached;
+	}
+
+	assertWithinCap(): void {
+		const spend = this.#spendBeforeRun + geminiNeonSpendMicrodollars(this.#usage);
+		if (this.#reached || (this.#capCents !== null && spend >= this.#capCents * 10_000)) {
+			throw tagNativeRuntimeFailure(
+				new GeminiCapReachedError(this.#capCents ?? 0, spend),
+				"native-tools",
+				"budget_exhausted",
+			);
+		}
+	}
+}
+
 interface GeminiSchema {
 	type?: "OBJECT" | "STRING" | "INTEGER" | "NUMBER" | "BOOLEAN" | "ARRAY";
 	description?: string;
@@ -182,6 +466,7 @@ interface GeminiSchema {
 	properties?: Record<string, GeminiSchema>;
 	required?: string[];
 	items?: GeminiSchema;
+	anyOf?: GeminiSchema[];
 	minItems?: number;
 	maxItems?: number;
 	minimum?: number;
@@ -212,6 +497,253 @@ interface GeminiFunctionCall {
 interface GeminiApiResponse {
 	readonly parts: GeminiPart[];
 	readonly usage: GeminiToolSessionUsage;
+	readonly candidatesTokens: number;
+	readonly reasoningTokens: number;
+	readonly ttftMs?: number;
+	readonly finishReason?: string;
+	readonly groundingMetadata?: Record<string, unknown>;
+}
+
+class GeminiMalformedResponseError extends Error {
+	constructor(message: string, options?: ErrorOptions) {
+		super(message, options);
+		this.name = "GeminiMalformedResponseError";
+	}
+}
+
+class GeminiStreamError extends Error {
+	readonly status: number;
+	readonly bodyText: string;
+
+	constructor(status: number, bodyText: string) {
+		super(`Gemini stream returned error (${status})`);
+		this.name = "GeminiStreamError";
+		this.status = status;
+		this.bodyText = bodyText;
+	}
+}
+
+function isSseContentType(header: string | null): boolean {
+	return header !== null && header.split(";")[0]?.trim().toLowerCase() === "text/event-stream";
+}
+
+function isMergeableTextPart(part: GeminiPart): boolean {
+	if (typeof part.text !== "string") return false;
+	for (const key of Object.keys(part)) {
+		if (key !== "text" && key !== "thought" && key !== "thoughtSignature") return false;
+	}
+	return true;
+}
+
+function appendStreamPart(target: GeminiPart[], part: GeminiPart): void {
+	if (isMergeableTextPart(part)) {
+		const previous = target.at(-1);
+		if (
+			previous &&
+			isMergeableTextPart(previous) &&
+			(previous.thought === true) === (part.thought === true) &&
+			previous.thoughtSignature === undefined
+		) {
+			previous.text = `${previous.text as string}${part.text as string}`;
+			if (part.thoughtSignature !== undefined) previous.thoughtSignature = part.thoughtSignature;
+			return;
+		}
+	}
+	target.push({ ...part });
+}
+
+export function createGeminiCompositionTracker(
+	observability: CloudRuntimeObservability | undefined,
+	context: { readonly threadId: string; readonly turnId: string; readonly parentAttemptId?: string } | undefined,
+): { onVisibleText: () => void; finish: (outcome: CloudRuntimeOutcome) => void } {
+	let started = false;
+	let finished = false;
+	let span: CloudRuntimeObservationSpan | undefined;
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const logicalOperationSha256 =
+		observability && context
+			? createHash("sha256")
+					.update(JSON.stringify([context.threadId, context.turnId, "text"]))
+					.digest("hex")
+			: undefined;
+
+	const onVisibleText = (): void => {
+		if (started || finished || !observability || !context || !logicalOperationSha256) return;
+		started = true;
+		const renew = (): void => {
+			if (finished) return;
+			try {
+				const previous = span;
+				span = observability.start("message_composition", {
+					logicalOperationSha256,
+					...(context.parentAttemptId ? { parentAttemptId: context.parentAttemptId } : {}),
+				});
+				// WHY: Start the next expiring pulse before finishing the previous one so long replies have no writing gap.
+				previous?.finish("succeeded");
+			} catch {
+				// WHY: Optional presentation telemetry must never fail a Gemini turn.
+			}
+			timer = setTimeout(renew, GEMINI_COMPOSITION_RENEW_MS);
+			timer.unref?.();
+		};
+		renew();
+	};
+
+	const finish = (outcome: CloudRuntimeOutcome): void => {
+		if (finished) return;
+		finished = true;
+		if (timer) clearTimeout(timer);
+		timer = undefined;
+		try {
+			span?.finish(outcome);
+		} catch {
+			// WHY: Optional presentation telemetry must never fail a Gemini turn.
+		}
+	};
+
+	return { onVisibleText, finish };
+}
+
+async function readGeminiSseResponse(options: {
+	reply: Response;
+	maxBytes: number;
+	signal: AbortSignal;
+	startedAt?: number;
+	onVisibleText?: () => void;
+}): Promise<GeminiApiResponse> {
+	if (!options.reply.body) throw new GeminiMalformedResponseError("Gemini API returned an empty response");
+	const reader = options.reply.body.getReader();
+	const decoder = new TextDecoder("utf-8", { fatal: true });
+	let totalBytes = 0;
+	let pendingLine = "";
+	let eventDataLines: string[] = [];
+	const parts: GeminiPart[] = [];
+	let rawUsageMetadata: Record<string, unknown> = {};
+	let finishReason: string | undefined;
+	let groundingMetadata: Record<string, unknown> | undefined;
+	let sawFrame = false;
+	let ttftMs: number | undefined;
+
+	const processFrame = (payloadText: string): void => {
+		const trimmed = payloadText.trim();
+		if (!trimmed || trimmed === "[DONE]") return;
+		let frame: unknown;
+		try {
+			frame = JSON.parse(trimmed);
+		} catch (error) {
+			throw new GeminiMalformedResponseError("Gemini API returned malformed JSON", { cause: error });
+		}
+		if (!isPlainObject(frame)) throw new GeminiMalformedResponseError("Gemini API response is invalid");
+		if (isPlainObject(frame.error)) {
+			const code =
+				typeof frame.error.code === "number" && Number.isSafeInteger(frame.error.code) ? frame.error.code : 500;
+			throw new GeminiStreamError(code, trimmed);
+		}
+		sawFrame = true;
+		const candidates = Array.isArray(frame.candidates) ? frame.candidates : [];
+		const first = isPlainObject(candidates[0]) ? candidates[0] : undefined;
+		const content = first && isPlainObject(first.content) ? first.content : undefined;
+		const rawParts = content && Array.isArray(content.parts) ? content.parts : [];
+		for (const part of rawParts) {
+			if (!isPlainObject(part)) continue;
+			if (
+				ttftMs === undefined &&
+				options.startedAt !== undefined &&
+				((typeof part.text === "string" && part.text.length > 0) || isPlainObject(part.functionCall))
+			) {
+				ttftMs = Math.max(0, Math.round(performance.now() - options.startedAt));
+			}
+			appendStreamPart(parts, part);
+			if (part.thought !== true && typeof part.text === "string" && part.text.length > 0) {
+				options.onVisibleText?.();
+			}
+		}
+		if (first && typeof first.finishReason === "string") finishReason = first.finishReason;
+		if (first && isPlainObject(first.groundingMetadata)) groundingMetadata = first.groundingMetadata;
+		if (isPlainObject(frame.usageMetadata)) rawUsageMetadata = { ...rawUsageMetadata, ...frame.usageMetadata };
+	};
+
+	const flushEvent = (): void => {
+		if (eventDataLines.length === 0) return;
+		const payloadText = eventDataLines.join("\n");
+		eventDataLines = [];
+		processFrame(payloadText);
+	};
+
+	const consumeLine = (rawLine: string): void => {
+		const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+		if (line === "") {
+			flushEvent();
+			return;
+		}
+		if (line.startsWith(":")) return;
+		if (line.startsWith("data:")) {
+			const rest = line.slice(5);
+			eventDataLines.push(rest.startsWith(" ") ? rest.slice(1) : rest);
+		}
+	};
+
+	let onAbort: (() => void) | undefined;
+	const abortPromise = new Promise<never>((_resolve, reject) => {
+		if (options.signal.aborted) {
+			reject(options.signal.reason);
+			return;
+		}
+		onAbort = () => {
+			void reader.cancel(options.signal.reason).catch(() => undefined);
+			reject(options.signal.reason);
+		};
+		options.signal.addEventListener("abort", onAbort, { once: true });
+	});
+	// WHY: Suppress unhandled rejection if stream finishes cleanly before signal aborts.
+	abortPromise.catch(() => undefined);
+
+	try {
+		while (true) {
+			options.signal.throwIfAborted();
+			const { done, value } = await Promise.race([reader.read(), abortPromise]);
+			options.signal.throwIfAborted();
+			if (done) break;
+			if (!value || value.byteLength === 0) continue;
+			totalBytes += value.byteLength;
+			if (totalBytes > options.maxBytes) {
+				void reader.cancel().catch(() => undefined);
+				throw new Error("Cloud response exceeds its byte limit");
+			}
+			let decoded: string;
+			try {
+				decoded = decoder.decode(value, { stream: true });
+			} catch (error) {
+				throw new GeminiMalformedResponseError("Gemini API returned malformed JSON", { cause: error });
+			}
+			const combined = pendingLine + decoded;
+			const lines = combined.split("\n");
+			pendingLine = lines.pop() ?? "";
+			for (const line of lines) consumeLine(line);
+		}
+		let tail: string;
+		try {
+			tail = decoder.decode();
+		} catch (error) {
+			throw new GeminiMalformedResponseError("Gemini API returned malformed JSON", { cause: error });
+		}
+		if (pendingLine || tail) consumeLine(pendingLine + tail);
+		flushEvent();
+		if (!sawFrame) throw new GeminiMalformedResponseError("Gemini API returned an empty response");
+		const parsedUsage = parseUsageMetadataDetail(rawUsageMetadata);
+		return {
+			parts,
+			usage: parsedUsage.usage,
+			candidatesTokens: parsedUsage.candidatesTokens,
+			reasoningTokens: parsedUsage.reasoningTokens,
+			...(ttftMs !== undefined ? { ttftMs } : {}),
+			...(finishReason !== undefined ? { finishReason } : {}),
+			...(groundingMetadata !== undefined ? { groundingMetadata } : {}),
+		};
+	} finally {
+		if (onAbort) options.signal.removeEventListener("abort", onAbort);
+		reader.releaseLock();
+	}
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -237,10 +769,69 @@ function geminiTypeName(value: string): GeminiSchema["type"] | undefined {
 	}
 }
 
+function summarizeGeminiSchema(schema: GeminiSchema): string {
+	if (schema.anyOf && schema.anyOf.length > 0) {
+		const parts = schema.anyOf.map((branch) => summarizeGeminiSchema(branch));
+		if (schema.anyOf.some((branch) => branch.nullable === true) && !parts.includes("null")) parts.push("null");
+		return parts.join(" | ");
+	}
+	if (schema.type === "ARRAY") {
+		const itemSummary = schema.items ? summarizeGeminiSchema(schema.items) : "STRING";
+		const bounds: string[] = [];
+		if (schema.minItems !== undefined) bounds.push(`minItems: ${schema.minItems}`);
+		if (schema.maxItems !== undefined) bounds.push(`maxItems: ${schema.maxItems}`);
+		const suffix = bounds.length > 0 ? ` (${bounds.join(", ")})` : "";
+		return `ARRAY<${itemSummary}>${suffix}`;
+	}
+	if (schema.enum && schema.enum.length > 0) {
+		return schema.enum.map((item) => JSON.stringify(item)).join(" | ");
+	}
+	return schema.type ?? "STRING";
+}
+
+function flattenAnyOfBranches(
+	branches: readonly GeminiSchema[],
+	nullable: boolean,
+	parentDescription?: string,
+): GeminiSchema {
+	const flattened: GeminiSchema[] = [];
+	for (const branch of branches) {
+		if (branch.anyOf && branch.anyOf.length > 0) flattened.push(...branch.anyOf);
+		else flattened.push(branch);
+	}
+	if (flattened.length === 0) {
+		return {
+			type: "STRING",
+			...(parentDescription ? { description: parentDescription } : {}),
+			...(nullable ? { nullable: true } : {}),
+		};
+	}
+	if (flattened.length === 1) {
+		const only = { ...flattened[0]! };
+		if (nullable) only.nullable = true;
+		if (parentDescription) {
+			only.description = only.description ? `${parentDescription} ${only.description}` : parentDescription;
+		}
+		return only;
+	}
+	const adjusted = flattened.map((branch, index) => {
+		const next: GeminiSchema = { ...branch };
+		if (nullable) next.nullable = true;
+		if (index === 0 && parentDescription) {
+			next.description = next.description ? `${parentDescription} ${next.description}` : parentDescription;
+		}
+		return next;
+	});
+	// WHY: Gemini v1beta rejects any sibling fields alongside anyOf on the same Schema node.
+	return { anyOf: adjusted };
+}
+
 function toGeminiSchema(value: unknown): GeminiSchema {
 	if (!isPlainObject(value)) return { type: "STRING" };
 	let schema: Record<string, unknown> = value;
 	let nullable = value.nullable === true;
+	const parentDescription =
+		typeof value.description === "string" && value.description.trim() ? value.description.trim() : undefined;
 	const union = Array.isArray(value.anyOf) ? value.anyOf : Array.isArray(value.oneOf) ? value.oneOf : undefined;
 	if (union && union.length > 0) {
 		const nonNull = union.filter((item) => !(isPlainObject(item) && item.type === "null"));
@@ -251,16 +842,19 @@ function toGeminiSchema(value: unknown): GeminiSchema {
 				...nonNull[0],
 			};
 		} else {
-			const types = new Set(
-				nonNull.map((item) => (isPlainObject(item) && typeof item.type === "string" ? item.type : "")),
+			const branches = nonNull.map((item) => toGeminiSchema(item));
+			return flattenAnyOfBranches(branches, nullable, parentDescription);
+		}
+	}
+	if (Array.isArray(schema.type)) {
+		const types = schema.type.filter((item): item is string => typeof item === "string");
+		if (types.includes("null")) nullable = true;
+		const nonNullTypes = types.filter((item) => item !== "null");
+		if (nonNullTypes.length > 1) {
+			const branches = nonNullTypes.map((itemType) =>
+				toGeminiSchema({ ...schema, type: itemType, nullable: false }),
 			);
-			const chosenType =
-				types.size === 1 ? geminiTypeName([...types][0] ?? "") : types.has("object") ? "OBJECT" : "STRING";
-			return {
-				type: chosenType ?? "STRING",
-				...(typeof value.description === "string" && value.description ? { description: value.description } : {}),
-				...(nullable ? { nullable: true } : {}),
-			};
+			return flattenAnyOfBranches(branches, nullable);
 		}
 	}
 	const out: GeminiSchema = {};
@@ -293,8 +887,6 @@ function toGeminiSchema(value: unknown): GeminiSchema {
 	if (typeof schema.description === "string" && schema.description.trim())
 		descriptions.push(schema.description.trim());
 	if (typeof schema.pattern === "string" && schema.pattern) descriptions.push(`Pattern: ${schema.pattern}`);
-	if (descriptions.length > 0) out.description = descriptions.join(" ");
-	if (nullable) out.nullable = true;
 	if (out.type === "OBJECT") {
 		const rawProps = isPlainObject(schema.properties) ? schema.properties : {};
 		const properties: Record<string, GeminiSchema> = {};
@@ -307,6 +899,15 @@ function toGeminiSchema(value: unknown): GeminiSchema {
 				);
 				if (required.length > 0) out.required = required;
 			}
+		} else if (isPlainObject(schema.additionalProperties)) {
+			const valueSummary = summarizeGeminiSchema(toGeminiSchema(schema.additionalProperties));
+			const maxProps =
+				typeof schema.maxProperties === "number" &&
+				Number.isSafeInteger(schema.maxProperties) &&
+				schema.maxProperties > 0
+					? ` (max ${schema.maxProperties} keys)`
+					: "";
+			descriptions.push(`Map${maxProps} with values matching: ${valueSummary}`);
 		}
 	} else if (out.type === "ARRAY") {
 		out.items = schema.items !== undefined ? toGeminiSchema(schema.items) : { type: "STRING" };
@@ -323,6 +924,8 @@ function toGeminiSchema(value: unknown): GeminiSchema {
 		if (typeof schema.minimum === "number" && Number.isFinite(schema.minimum)) out.minimum = schema.minimum;
 		if (typeof schema.maximum === "number" && Number.isFinite(schema.maximum)) out.maximum = schema.maximum;
 	}
+	if (descriptions.length > 0) out.description = descriptions.join(" ");
+	if (nullable) out.nullable = true;
 	return out;
 }
 
@@ -359,15 +962,25 @@ function validateGeminiBaseUrl(value: string, allowLoopback: boolean): string {
 	return url.origin;
 }
 
-function parseUsageMetadata(value: unknown): GeminiToolSessionUsage {
-	if (!isPlainObject(value)) return { inputTokens: 0, cachedTokens: 0, outputTokens: 0 };
+function parseUsageMetadataDetail(value: unknown): {
+	readonly usage: GeminiToolSessionUsage;
+	readonly candidatesTokens: number;
+	readonly reasoningTokens: number;
+} {
+	if (!isPlainObject(value)) {
+		return { usage: { inputTokens: 0, cachedTokens: 0, outputTokens: 0 }, candidatesTokens: 0, reasoningTokens: 0 };
+	}
 	const nonNegative = (field: unknown): number =>
 		typeof field === "number" && Number.isSafeInteger(field) && field >= 0 ? field : 0;
 	const inputTokens = nonNegative(value.promptTokenCount);
 	const cachedTokens = Math.min(inputTokens, nonNegative(value.cachedContentTokenCount));
 	const candidatesTokens = nonNegative(value.candidatesTokenCount);
-	const thoughtsTokens = nonNegative(value.thoughtsTokenCount);
-	return { inputTokens, cachedTokens, outputTokens: candidatesTokens + thoughtsTokens };
+	const reasoningTokens = nonNegative(value.thoughtsTokenCount);
+	return {
+		usage: { inputTokens, cachedTokens, outputTokens: candidatesTokens + reasoningTokens },
+		candidatesTokens,
+		reasoningTokens,
+	};
 }
 
 function extractFunctionCalls(parts: readonly GeminiPart[]): GeminiFunctionCall[] {
@@ -405,36 +1018,6 @@ function pauseAbortable(ms: number, signal: AbortSignal): Promise<void> {
 	});
 }
 
-async function withScopedSignal<T>(
-	parents: readonly AbortSignal[],
-	timeoutMs: number | undefined,
-	use: (signal: AbortSignal) => Promise<T>,
-	timeoutMessage = "Operation timed out",
-): Promise<T> {
-	const controller = new AbortController();
-	const listeners: Array<readonly [AbortSignal, () => void]> = [];
-	let timer: ReturnType<typeof setTimeout> | undefined;
-	for (const parent of parents) {
-		if (parent.aborted) {
-			controller.abort(parent.reason);
-			break;
-		}
-		const onAbort = (): void => controller.abort(parent.reason);
-		parent.addEventListener("abort", onAbort, { once: true });
-		listeners.push([parent, onAbort]);
-	}
-	if (!controller.signal.aborted && timeoutMs !== undefined) {
-		timer = setTimeout(() => controller.abort(new DOMException(timeoutMessage, "TimeoutError")), timeoutMs);
-		timer.unref?.();
-	}
-	try {
-		return await use(controller.signal);
-	} finally {
-		if (timer !== undefined) clearTimeout(timer);
-		for (const [parent, onAbort] of listeners) parent.removeEventListener("abort", onAbort);
-	}
-}
-
 async function generateGeminiContent(options: {
 	baseUrl: string;
 	model: string;
@@ -444,10 +1027,15 @@ async function generateGeminiContent(options: {
 	signal: AbortSignal;
 	retryOnBusy: boolean;
 	observability?: CloudRuntimeObservability;
+	parentAttemptId?: string;
+	compositionContext?: { readonly threadId: string; readonly turnId: string };
 }): Promise<GeminiApiResponse> {
-	const url = `${options.baseUrl}/v1beta/models/${encodeURIComponent(options.model)}:generateContent`;
+	const url = `${options.baseUrl}/v1beta/models/${encodeURIComponent(options.model)}:streamGenerateContent?alt=sse`;
 	const payload = JSON.stringify(options.body);
-	const observation = options.observability?.start("model_request");
+	const requestStartedAt = performance.now();
+	const observation = options.observability?.start("model_request", {
+		...(options.parentAttemptId ? { parentAttemptId: options.parentAttemptId } : {}),
+	});
 	let recorded = false;
 	const failObservation = (
 		errorCategory:
@@ -462,6 +1050,82 @@ async function generateGeminiContent(options: {
 		recorded = true;
 		observation?.finish(errorCategory === "cancelled" ? "cancelled" : "failed", { errorCategory });
 	};
+	const throwClassifiedHttpError = (
+		status: number,
+		snippet: Uint8Array | undefined,
+		retryAfterHeader: string | null,
+		attempt: number,
+	): number => {
+		const classified = classifyGeminiHttpError(status, snippet, retryAfterHeader);
+		if (classified.code === "billing_required") {
+			failObservation("budget_exhausted");
+			throw tagNativeRuntimeFailure(
+				new GeminiProviderError(
+					"billing_required",
+					status,
+					classified.providerStatus,
+					`Gemini API billing or credits required (${status})`,
+					undefined,
+					classified.detailCode,
+				),
+				"native-tools",
+				"budget_exhausted",
+			);
+		}
+		if (classified.code === "key_rejected") {
+			failObservation("authority_unavailable");
+			throw tagNativeRuntimeFailure(
+				new GeminiKeyRevokedError(
+					"Google rejected your Gemini API key.",
+					status,
+					classified.providerStatus,
+					classified.detailCode,
+				),
+				"native-tools",
+				"authority_unavailable",
+			);
+		}
+		if (classified.code === "quota_exhausted" || classified.code === "provider_outage") {
+			const nonTransientQuota =
+				classified.code === "quota_exhausted" &&
+				(classified.detailCode === "daily_quota_exhausted" ||
+					classified.detailCode === "spend_limit_reached" ||
+					(classified.retryAfterMs !== null && classified.retryAfterMs > MAX_GEMINI_RETRY_WAIT_MS));
+			const baseWait = options.retryOnBusy && !nonTransientQuota ? RETRY_DELAYS_MS[attempt] : undefined;
+			if (baseWait !== undefined) {
+				return classified.retryAfterMs !== null
+					? Math.min(MAX_GEMINI_RETRY_WAIT_MS, Math.max(baseWait, classified.retryAfterMs))
+					: baseWait;
+			}
+			failObservation("provider_failed");
+			if (!options.retryOnBusy) throw new CloudActionReviewBusy();
+			throw tagNativeRuntimeFailure(
+				new GeminiProviderError(
+					classified.code,
+					status,
+					classified.providerStatus,
+					`Gemini API is temporarily busy (${status})`,
+					undefined,
+					classified.detailCode,
+				),
+				"native-tools",
+				"provider_failed",
+			);
+		}
+		failObservation("provider_failed");
+		throw tagNativeRuntimeFailure(
+			new GeminiProviderError(
+				classified.code,
+				status,
+				classified.providerStatus,
+				`Gemini API rejected the request (${status})`,
+				undefined,
+				classified.detailCode,
+			),
+			"native-tools",
+			"provider_failed",
+		);
+	};
 	try {
 		for (let attempt = 0; ; attempt++) {
 			options.signal.throwIfAborted();
@@ -474,7 +1138,15 @@ async function generateGeminiContent(options: {
 			);
 			requestTimer.unref?.();
 			const requestSignal = scoped.signal;
+			const composition = createGeminiCompositionTracker(
+				options.observability,
+				options.compositionContext
+					? { ...options.compositionContext, parentAttemptId: observation?.attemptId }
+					: undefined,
+			);
+			let compositionOutcome: CloudRuntimeOutcome = "failed";
 			let bytes: Uint8Array | undefined;
+			let streamed: GeminiApiResponse | undefined;
 			let retryWait: number | undefined;
 			try {
 				let reply: Response;
@@ -484,13 +1156,17 @@ async function generateGeminiContent(options: {
 						redirect: "error",
 						headers: {
 							"content-type": "application/json",
+							accept: "text/event-stream",
 							"x-goog-api-key": options.apiKey,
 						},
 						body: payload,
 						signal: requestSignal,
 					});
 				} catch (error) {
-					if (options.signal.aborted) throw error;
+					if (options.signal.aborted) {
+						compositionOutcome = "cancelled";
+						throw error;
+					}
 					const wait = options.retryOnBusy ? RETRY_DELAYS_MS[attempt] : undefined;
 					if (wait !== undefined) {
 						retryWait = wait;
@@ -509,83 +1185,71 @@ async function generateGeminiContent(options: {
 				if (retryWait === undefined) {
 					if (!reply.ok) {
 						const snippet = await readGeminiErrorSnippet(reply);
-						const classified = classifyGeminiHttpError(reply.status, snippet, reply.headers.get("retry-after"));
-						if (classified.code === "billing_required") {
-							failObservation("budget_exhausted");
-							throw tagNativeRuntimeFailure(
-								new GeminiProviderError(
-									"billing_required",
-									reply.status,
-									classified.providerStatus,
-									`Gemini API billing or credits required (${reply.status})`,
-									undefined,
-									classified.detailCode,
-								),
-								"native-tools",
-								"budget_exhausted",
-							);
-						}
-						if (classified.code === "key_rejected") {
-							failObservation("authority_unavailable");
-							throw tagNativeRuntimeFailure(
-								new GeminiKeyRevokedError(
-									"Google rejected your Gemini API key.",
-									reply.status,
-									classified.providerStatus,
-									classified.detailCode,
-								),
-								"native-tools",
-								"authority_unavailable",
-							);
-						}
-						if (classified.code === "quota_exhausted" || classified.code === "provider_outage") {
-							const nonTransientQuota =
-								classified.code === "quota_exhausted" &&
-								(classified.detailCode === "daily_quota_exhausted" ||
-									classified.detailCode === "spend_limit_reached" ||
-									(classified.retryAfterMs !== null && classified.retryAfterMs > MAX_GEMINI_RETRY_WAIT_MS));
-							const baseWait = options.retryOnBusy && !nonTransientQuota ? RETRY_DELAYS_MS[attempt] : undefined;
-							if (baseWait !== undefined) {
-								retryWait =
-									classified.retryAfterMs !== null
-										? Math.min(MAX_GEMINI_RETRY_WAIT_MS, Math.max(baseWait, classified.retryAfterMs))
-										: baseWait;
-							} else {
-								failObservation("provider_failed");
-								if (!options.retryOnBusy) throw new CloudActionReviewBusy();
-								throw tagNativeRuntimeFailure(
-									new GeminiProviderError(
-										classified.code,
-										reply.status,
-										classified.providerStatus,
-										`Gemini API is temporarily busy (${reply.status})`,
-										undefined,
-										classified.detailCode,
-									),
-									"native-tools",
-									"provider_failed",
-								);
+						retryWait = throwClassifiedHttpError(
+							reply.status,
+							snippet,
+							reply.headers.get("retry-after"),
+							attempt,
+						);
+					} else if (isSseContentType(reply.headers.get("content-type"))) {
+						try {
+							streamed = await readGeminiSseResponse({
+								reply,
+								maxBytes: MAX_GEMINI_RESPONSE_BYTES,
+								signal: requestSignal,
+								startedAt: requestStartedAt,
+								onVisibleText: composition.onVisibleText,
+							});
+							compositionOutcome = "succeeded";
+						} catch (error) {
+							if (options.signal.aborted) {
+								compositionOutcome = "cancelled";
+								throw error;
 							}
-						} else {
-							failObservation("provider_failed");
-							throw tagNativeRuntimeFailure(
-								new GeminiProviderError(
-									classified.code,
-									reply.status,
-									classified.providerStatus,
-									`Gemini API rejected the request (${reply.status})`,
-									undefined,
-									classified.detailCode,
-								),
-								"native-tools",
-								"provider_failed",
-							);
+							if (error instanceof GeminiStreamError) {
+								retryWait = throwClassifiedHttpError(
+									error.status,
+									new TextEncoder().encode(error.bodyText),
+									null,
+									attempt,
+								);
+							} else if (error instanceof GeminiMalformedResponseError) {
+								failObservation("provider_failed");
+								throw tagNativeRuntimeFailure(error, "native-tools", "provider_failed");
+							} else if (error instanceof Error && error.message === "Cloud response exceeds its byte limit") {
+								failObservation("provider_failed");
+								throw tagNativeRuntimeFailure(error, "native-tools", "provider_failed");
+							} else {
+								const wait = options.retryOnBusy ? RETRY_DELAYS_MS[attempt] : undefined;
+								if (wait !== undefined) {
+									retryWait = wait;
+								} else {
+									failObservation("transport_unavailable");
+									throw tagNativeRuntimeFailure(
+										new GeminiProviderError(
+											"transport_unavailable",
+											null,
+											null,
+											"Could not reach the Gemini API",
+											{
+												cause: error,
+											},
+										),
+										"native-tools",
+										"transport_unavailable",
+									);
+								}
+							}
 						}
 					} else {
 						try {
 							bytes = await readBoundedCloudResponse(reply, MAX_GEMINI_RESPONSE_BYTES, requestSignal);
+							compositionOutcome = "succeeded";
 						} catch (error) {
-							if (options.signal.aborted) throw error;
+							if (options.signal.aborted) {
+								compositionOutcome = "cancelled";
+								throw error;
+							}
 							if (error instanceof Error && error.message === "Cloud response exceeds its byte limit") {
 								failObservation("provider_failed");
 								throw tagNativeRuntimeFailure(error, "native-tools", "provider_failed");
@@ -613,12 +1277,24 @@ async function generateGeminiContent(options: {
 					}
 				}
 			} finally {
+				composition.finish(compositionOutcome);
 				clearTimeout(requestTimer);
 				options.signal.removeEventListener("abort", onCallerAbort);
 			}
 			if (retryWait !== undefined) {
 				await pauseAbortable(retryWait, options.signal);
 				continue;
+			}
+			if (streamed) {
+				recorded = true;
+				observation?.finish("succeeded", {
+					inputTokens: streamed.usage.inputTokens,
+					cachedInputTokens: streamed.usage.cachedTokens,
+					outputTokens: streamed.candidatesTokens,
+					reasoningOutputTokens: streamed.reasoningTokens,
+					totalTokens: streamed.usage.inputTokens + streamed.candidatesTokens + streamed.reasoningTokens,
+				});
+				return streamed;
 			}
 			if (!bytes) {
 				failObservation("provider_failed");
@@ -648,15 +1324,26 @@ async function generateGeminiContent(options: {
 			const content = first && isPlainObject(first.content) ? first.content : undefined;
 			const rawParts = content && Array.isArray(content.parts) ? content.parts : [];
 			const parts = rawParts.filter(isPlainObject);
-			const usage = parseUsageMetadata(parsed.usageMetadata);
+			const finishReason = first && typeof first.finishReason === "string" ? first.finishReason : undefined;
+			const groundingMetadata =
+				first && isPlainObject(first.groundingMetadata) ? first.groundingMetadata : undefined;
+			const parsedUsage = parseUsageMetadataDetail(parsed.usageMetadata);
 			recorded = true;
 			observation?.finish("succeeded", {
-				inputTokens: usage.inputTokens,
-				cachedInputTokens: usage.cachedTokens,
-				outputTokens: usage.outputTokens,
-				totalTokens: usage.inputTokens + usage.outputTokens,
+				inputTokens: parsedUsage.usage.inputTokens,
+				cachedInputTokens: parsedUsage.usage.cachedTokens,
+				outputTokens: parsedUsage.candidatesTokens,
+				reasoningOutputTokens: parsedUsage.reasoningTokens,
+				totalTokens: parsedUsage.usage.inputTokens + parsedUsage.candidatesTokens + parsedUsage.reasoningTokens,
 			});
-			return { parts, usage };
+			return {
+				parts,
+				usage: parsedUsage.usage,
+				candidatesTokens: parsedUsage.candidatesTokens,
+				reasoningTokens: parsedUsage.reasoningTokens,
+				...(finishReason !== undefined ? { finishReason } : {}),
+				...(groundingMetadata !== undefined ? { groundingMetadata } : {}),
+			};
 		}
 	} catch (error) {
 		if (!recorded) {
@@ -763,6 +1450,9 @@ export async function runCloudGeminiToolSession(options: {
 	fetch?: typeof fetch;
 	initialSpendMicrodollars: number;
 	monthlyCapCents: number | null;
+	meter?: GeminiRunMeter;
+	onSessionUsage?: (delta: GeminiToolSessionUsage) => void;
+	subagentId?: string;
 	onUsage?: (usage: GeminiToolSessionUsage, signal: AbortSignal) => Promise<GeminiUsageReceipt | undefined>;
 	beforeModelStart?: (signal: AbortSignal) => Promise<void>;
 	opening?: (signal: AbortSignal) => Promise<CloudCodexOpening>;
@@ -790,75 +1480,71 @@ export async function runCloudGeminiToolSession(options: {
 	const fetcher = options.fetch ?? fetch;
 	const runWithSession = async (sessionSignal: AbortSignal): Promise<CloudCodexToolSessionResult> => {
 		const threadId = `gemini-${randomUUID()}`;
-		let monthSpendMicrodollars = options.initialSpendMicrodollars;
-		let monthlyCapCents = options.monthlyCapCents;
-		let totalInputTokens = 0;
-		let totalCachedTokens = 0;
-		let totalOutputTokens = 0;
-		let localRunSpendMicrodollars = 0;
+		const meter = options.meter ?? new GeminiRunMeter(options.initialSpendMicrodollars, options.monthlyCapCents);
+		let usageVersion = 0;
 		let usageDirty = false;
+		let usageFlushQueue: Promise<boolean> = Promise.resolve(true);
+		const seenCallIds = new Set<string>();
 		let toolCalls = 0;
 		let fencedRequests = 0;
 
-		const assertWithinCap = (): void => {
-			if (monthlyCapCents !== null && monthSpendMicrodollars >= monthlyCapCents * 10_000) {
-				throw tagNativeRuntimeFailure(
-					new GeminiCapReachedError(monthlyCapCents, monthSpendMicrodollars),
-					"native-tools",
-					"budget_exhausted",
-				);
-			}
-		};
-
-		const flushUsage = async (flushSignal?: AbortSignal): Promise<boolean> => {
+		const flushUsageNow = async (flushSignal?: AbortSignal): Promise<boolean> => {
 			if (!options.onUsage || !usageDirty) return true;
 			const onUsage = options.onUsage;
-			const snapshot: GeminiToolSessionUsage = {
-				inputTokens: totalInputTokens,
-				cachedTokens: totalCachedTokens,
-				outputTokens: totalOutputTokens,
-			};
+			const version = usageVersion;
+			const snapshot = meter.usage;
 			try {
-				const receipt = await withScopedSignal(
+				const receipt = await withAbortScopes(
 					flushSignal ? [flushSignal] : [],
-					10_000,
 					(signal) => onUsage(snapshot, signal),
-					"Gemini usage flush timed out",
+					10_000,
 				);
 				if (!receipt) return false;
-				monthSpendMicrodollars = receipt.monthSpendMicrodollars;
-				monthlyCapCents = receipt.monthlyCapCents;
-				if (
-					totalInputTokens === snapshot.inputTokens &&
-					totalCachedTokens === snapshot.cachedTokens &&
-					totalOutputTokens === snapshot.outputTokens
-				) {
-					usageDirty = false;
-				}
+				meter.confirm(receipt, snapshot);
+				if (usageVersion === version) usageDirty = false;
 				return true;
 			} catch {
 				return false;
 			}
 		};
 
+		const flushUsage = (flushSignal?: AbortSignal): Promise<boolean> => {
+			const next = usageFlushQueue.then(
+				() => flushUsageNow(flushSignal),
+				() => flushUsageNow(flushSignal),
+			);
+			usageFlushQueue = next;
+			return next;
+		};
+
+		const allocateCallId = (rawId: string | undefined, index: number): string => {
+			if (options.subagentId) return `sub-${options.subagentId}-${fencedRequests}-${index + 1}`;
+			if (rawId !== undefined && CALL_ID.test(rawId) && !seenCallIds.has(rawId)) {
+				seenCallIds.add(rawId);
+				return rawId;
+			}
+			for (let suffix = 0; ; suffix += 1) {
+				const candidate =
+					suffix === 0
+						? `gemini-${fencedRequests}-${index + 1}`
+						: `gemini-${fencedRequests}-${index + 1}-${suffix}`;
+				if (!seenCallIds.has(candidate)) {
+					seenCallIds.add(candidate);
+					return candidate;
+				}
+			}
+		};
+
 		const recordUsage = async (usage: GeminiToolSessionUsage): Promise<void> => {
 			if (usage.inputTokens === 0 && usage.cachedTokens === 0 && usage.outputTokens === 0) return;
-			totalInputTokens += usage.inputTokens;
-			totalCachedTokens += usage.cachedTokens;
-			totalOutputTokens += usage.outputTokens;
-			const nextRunSpend = geminiNeonSpendMicrodollars({
-				inputTokens: totalInputTokens,
-				cachedTokens: totalCachedTokens,
-				outputTokens: totalOutputTokens,
-			});
-			const delta = Math.max(0, nextRunSpend - localRunSpendMicrodollars);
-			localRunSpendMicrodollars = Math.max(localRunSpendMicrodollars, nextRunSpend);
-			monthSpendMicrodollars += delta;
+			meter.add(usage);
+			options.onSessionUsage?.(usage);
+			usageVersion++;
 			usageDirty = true;
 			await flushUsage(sessionSignal);
 		};
 
-		assertWithinCap();
+		meter.assertWithinCap();
 		await options.beforeModelStart?.(sessionSignal);
 		const opened: CloudCodexOpening = options.opening
 			? await options.opening(sessionSignal)
@@ -868,27 +1554,34 @@ export async function runCloudGeminiToolSession(options: {
 				};
 		const composer = opened.composeContext ?? options.composeContext;
 		const rawInstructions = opened.runtimeInstructions ?? "";
+		const baseInstructions = opened.resultRulesInside
+			? rawInstructions
+			: [CLOUD_TOOL_RESULT_INSTRUCTIONS, rawInstructions].filter(Boolean).join("\n\n");
 		const systemText = redactCloudWebhookSecrets(
-			opened.resultRulesInside
-				? rawInstructions
-				: [CLOUD_TOOL_RESULT_INSTRUCTIONS, rawInstructions].filter(Boolean).join("\n\n"),
+			[baseInstructions, ...(options.subagentId ? [] : [CLOUD_GEMINI_SEARCH_CITATION_INSTRUCTIONS])]
+				.filter(Boolean)
+				.join("\n\n"),
 		);
 		const initialPrompt = redactCloudWebhookSecrets(opened.prompt);
 		const declarations = geminiFunctionDeclarations(options.boundary.specification);
 		const tools: Record<string, unknown>[] = [
 			...(declarations.length > 0 ? [{ functionDeclarations: declarations }] : []),
-			{ google_search: {} },
+			...(options.subagentId ? [] : [{ google_search: {} }]),
 		];
 		const reviewDeclarations = geminiFunctionDeclarations(CLOUD_ACTION_REVIEW_SPECIFICATION);
 
 		if (options.reviewer) {
 			options.reviewer.attach({
 				review: async (input, reviewSignal) => {
-					assertWithinCap();
-					const response = await withScopedSignal([sessionSignal, reviewSignal], undefined, (combinedSignal) =>
+					meter.assertWithinCap();
+					const reviewModel = GEMINI_REVIEW_MODEL.test(input.model) ? input.model : options.model;
+					const reviewEffort = (CLOUD_RUNTIME_GEMINI_EFFORTS as readonly string[]).includes(input.effort)
+						? input.effort
+						: "low";
+					const response = await withAbortScopes([sessionSignal, reviewSignal], (combinedSignal) =>
 						generateGeminiContent({
 							baseUrl,
-							model: options.model,
+							model: reviewModel,
 							apiKey: options.apiKey,
 							fetcher,
 							signal: combinedSignal,
@@ -905,7 +1598,7 @@ export async function runCloudGeminiToolSession(options: {
 									},
 								},
 								generationConfig: {
-									thinkingConfig: { thinkingLevel: "low" },
+									thinkingConfig: { thinkingLevel: reviewEffort },
 								},
 							},
 						}),
@@ -920,6 +1613,13 @@ export async function runCloudGeminiToolSession(options: {
 			});
 		}
 
+		const turnSpan = options.observability?.start("model_turn");
+		let turnSucceeded = false;
+		let turnInputTokens = 0;
+		let turnCachedTokens = 0;
+		let turnCandidatesTokens = 0;
+		let turnReasoningTokens = 0;
+		let firstTtftMs: number | undefined;
 		try {
 			const history: GeminiHistoryItem[] = [
 				{
@@ -937,17 +1637,18 @@ export async function runCloudGeminiToolSession(options: {
 			];
 			let pendingFenceInputs: CloudNativeResultInput[] = [];
 			let correctionSent = false;
+			let sawGrounding = false;
 			let turnIndex = 0;
 			let countedTurns = 0;
 			let isCorrectionTurn = false;
 
 			while (true) {
 				sessionSignal.throwIfAborted();
-				assertWithinCap();
+				meter.assertWithinCap();
 				const effectiveMaxTurns =
 					explicitMaxTurns !== undefined
 						? explicitMaxTurns
-						: options.timeoutMs === undefined && monthlyCapCents === null
+						: options.timeoutMs === undefined && meter.monthlyCapCents === null
 							? MAX_GEMINI_TURNS
 							: null;
 				if (effectiveMaxTurns !== null && !isCorrectionTurn && countedTurns >= effectiveMaxTurns)
@@ -981,6 +1682,7 @@ export async function runCloudGeminiToolSession(options: {
 					{ requestId: frame.requestId, threadId, turnId, model: options.model },
 					sessionSignal,
 				);
+				meter.assertWithinCap();
 				const response = await generateGeminiContent({
 					baseUrl,
 					model: options.model,
@@ -989,6 +1691,8 @@ export async function runCloudGeminiToolSession(options: {
 					signal: sessionSignal,
 					retryOnBusy: true,
 					observability: options.observability,
+					...(turnSpan ? { parentAttemptId: turnSpan.attemptId } : {}),
+					compositionContext: { threadId, turnId },
 					body: {
 						...(systemText ? { systemInstruction: { parts: [{ text: systemText }] } } : {}),
 						contents: requestContents,
@@ -999,15 +1703,27 @@ export async function runCloudGeminiToolSession(options: {
 						},
 					},
 				});
-				await recordUsage(response.usage);
-
+				turnInputTokens += response.usage.inputTokens;
+				turnCachedTokens += response.usage.cachedTokens;
+				turnCandidatesTokens += response.candidatesTokens;
+				turnReasoningTokens += response.reasoningTokens;
+				if (firstTtftMs === undefined && response.ttftMs !== undefined) firstTtftMs = response.ttftMs;
 				const visibleText = extractVisibleText(response.parts);
 				if (visibleText) options.boundary.runLog?.agentText(visibleText);
+				if (response.groundingMetadata !== undefined) {
+					sawGrounding = true;
+					options.observability
+						?.start("web_search", {
+							...(turnSpan?.attemptId ? { parentAttemptId: turnSpan.attemptId } : {}),
+						})
+						.finish("succeeded");
+				}
 
 				const functionCalls = extractFunctionCalls(response.parts);
-				const assignedCallIds = functionCalls.map((call, index) =>
-					call.id !== undefined && CALL_ID.test(call.id) ? call.id : `gemini-${fencedRequests}-${index + 1}`,
-				);
+				// WHY: overlap cumulative usage flush with tool batch execution; total spend updates synchronously first.
+				const usageFlush = functionCalls.length > 0 ? recordUsage(response.usage) : null;
+				if (!usageFlush) await recordUsage(response.usage);
+				const assignedCallIds = functionCalls.map((call, index) => allocateCallId(call.id, index));
 				let callCursor = 0;
 				for (const part of response.parts) {
 					if (isPlainObject(part.functionCall) && typeof part.functionCall.name === "string") {
@@ -1058,10 +1774,36 @@ export async function runCloudGeminiToolSession(options: {
 
 				if (functionCalls.length > 0) {
 					let stopAfterBatch = false;
-					for (const [index, call] of functionCalls.entries()) {
+					let batchResults: Awaited<ReturnType<typeof options.boundary.invoke>>[];
+					try {
 						sessionSignal.throwIfAborted();
+						batchResults =
+							functionCalls.length === 1
+								? [
+										await options.boundary.invoke(
+											assignedCallIds[0],
+											"qorpera",
+											functionCalls[0].name,
+											sanitizeGeminiToolCallArgs(functionCalls[0].name, functionCalls[0].args, sawGrounding),
+										),
+									]
+								: await Promise.all(
+										functionCalls.map((call, index) =>
+											options.boundary.invoke(
+												assignedCallIds[index],
+												"qorpera",
+												call.name,
+												sanitizeGeminiToolCallArgs(call.name, call.args, sawGrounding),
+											),
+										),
+									);
+					} finally {
+						await usageFlush;
+					}
+					sessionSignal.throwIfAborted();
+					for (const [index, call] of functionCalls.entries()) {
 						const callId = assignedCallIds[index];
-						const result = await options.boundary.invoke(callId, "qorpera", call.name, call.args);
+						const result = batchResults[index];
 						toolCalls += 1;
 						const envelopeText = result.contentItems[0].text;
 						const imageItem = result.contentItems.find(
@@ -1071,7 +1813,9 @@ export async function runCloudGeminiToolSession(options: {
 						const callParts: GeminiPart[] = [];
 						if (imageItem) {
 							const base64 = imageItem.imageUrl.slice(PNG_DATA_URL_PREFIX.length);
-							const imageSha256 = createHash("sha256").update(Buffer.from(base64, "base64")).digest("hex");
+							const imageSha256 =
+								options.boundary.shownImageSha256(result) ??
+								createHash("sha256").update(Buffer.from(base64, "base64")).digest("hex");
 							pendingFenceInputs.push({
 								kind: "function_call_output",
 								callId,
@@ -1127,6 +1871,11 @@ export async function runCloudGeminiToolSession(options: {
 					const correction = await options.turnCorrection(sessionSignal);
 					if (correction) {
 						correctionSent = true;
+						options.observability
+							?.start("turn_correction", {
+								...(turnSpan?.attemptId ? { parentAttemptId: turnSpan.attemptId } : {}),
+							})
+							.finish("succeeded");
 						if (response.parts.length === 0) {
 							history.push({
 								role: "model",
@@ -1155,13 +1904,22 @@ export async function runCloudGeminiToolSession(options: {
 			}
 
 			await options.closing?.(sessionSignal);
+			turnSucceeded = true;
 			return {
 				providerSessionId: `gemini:${options.model}:${threadId}`,
 				toolCalls,
 				codexVersion: options.model,
 				fencedRequests,
+				...(firstTtftMs !== undefined ? { ttftMs: firstTtftMs } : {}),
 			};
 		} finally {
+			turnSpan?.finish(sessionSignal.aborted ? "cancelled" : turnSucceeded ? "succeeded" : "failed", {
+				inputTokens: turnInputTokens,
+				cachedInputTokens: turnCachedTokens,
+				outputTokens: turnCandidatesTokens,
+				reasoningOutputTokens: turnReasoningTokens,
+				totalTokens: turnInputTokens + turnCandidatesTokens + turnReasoningTokens,
+			});
 			options.reviewer?.attach(undefined);
 			// WHY: qorpera_record_gemini_run_usage requires an active lease, so if this attempt was cut off and superseded
 			// before its final response flushed, this retry is refused and logged rather than blocking teardown.
@@ -1175,6 +1933,6 @@ export async function runCloudGeminiToolSession(options: {
 		}
 	};
 	return options.timeoutMs !== undefined
-		? withScopedSignal([options.signal], options.timeoutMs, runWithSession, "Gemini session timed out")
+		? withAbortScopes([options.signal], runWithSession, options.timeoutMs)
 		: runWithSession(options.signal);
 }

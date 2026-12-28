@@ -1,16 +1,3 @@
-// The compactor (design RUNTIME-AGENT-MEMORY-TREE.md §7, M1b). It builds a tree's missing lines inside a run, on the
-// run's own payer: one fresh thread per line, with no tools, the model auto-review uses (§7.1, §7.2). The model call
-// is passed in, so this core does no I/O of its own; the run's Codex app-server is wired to it in M1b part 4.
-// - A level-0 line sees the raw events of its window, each cut to COMPACT_EVENT, and its own event whole; a merge sees
-//   its two children only (§7.3). A run log's steps are compacted the same way, with COMPACT_STEP (§7.5).
-// - Text between tags is escaped as the view's is (`escapeCloudNativeContextJson`), so an event or a line cannot close
-//   its tag or open another.
-// - A free node needs no call (§4.1), and a merge starts once both children exist, in the same batch too.
-// - A reply over NODE goes back to the same thread with its size, up to TRIES attempts; the shortest is kept within
-//   LINE_BYTES as stored (§7.3). An empty reply, an error, or a line still over LINE_BYTES leaves the node missing.
-// - A run's compactor calls share one lane of JOBS threads. A usage limit, a rate limit or an outage stops every call
-//   in it (§7.2), and the deadline (CLOSE_MS, SETTLE_MS) stops what is still running; what is built so far is kept.
-
 import { CLOUD_ACTION_REVIEW_EFFORT, CLOUD_ACTION_REVIEW_MODEL } from "../cloud-action-review.ts";
 import { escapeCloudNativeContextJson } from "../cloud-native-company-context.ts";
 import type { MemoryTreeBuilt } from "./fold.ts";
@@ -30,12 +17,10 @@ import {
 	WINDOW,
 } from "./tree.ts";
 
-/** The compactor's model and effort: auto-review's (§7.2). */
 export const COMPACT_MODEL = CLOUD_ACTION_REVIEW_MODEL;
 export const COMPACT_EFFORT = CLOUD_ACTION_REVIEW_EFFORT;
 
 const PRIORITIES = "2. Keep, in this order:";
-// The escapes of the text between tags (§7.3), named for the model so a line carries the characters.
 const [LT, GT, AMP] = ["<", ">", "&"].map((character) => escapeCloudNativeContextJson(character));
 const RULES = [
 	"3. Keep items findable. One or two words keep an item findable. Drop only items of little value, and only when the space is worth much more elsewhere.",
@@ -43,7 +28,6 @@ const RULES = [
 	`5. Write in the language of what you summarize. In what you are shown, ${LT} stands for <, ${GT} for > and ${AMP} for &: write the characters themselves. Output only the line, with no heading, no quotation marks around it and no line breaks.`,
 ].join("\n");
 
-/** The system prompt of a conversation's compactor (§7.4). Byte-stable: it is the prefix every call shares. */
 export const COMPACT = [
 	"1. The task. You write one line of a conversation's summary tree. Each message has a line at level 0, and two adjacent lines at one level merge into one line at the next, so a line at level l covers 2^l messages. An agent sees this conversation only through these lines, and opens a line only when its words show what is inside. Whatever a line drops is lost to every line above it. To summarize a message, you are shown the messages before it in <chat>, only to resolve words like 'do that' or 'the file': the line covers that one message. To merge, you are shown two adjacent lines, the older first.",
 	PRIORITIES,
@@ -53,7 +37,6 @@ export const COMPACT = [
 	RULES,
 ].join("\n");
 
-/** The system prompt of a run log's compactor (§7.5): COMPACT's rules 3 to 5, with a step's priorities. */
 export const COMPACT_STEP = [
 	"1. The task. You write one line of a run log's summary tree. An agent's run is a list of steps, each a tool call with its arguments and result, after the agent's own text. Each step has a line at level 0, and two adjacent lines at one level merge into one line at the next, so a line at level l covers 2^l steps. The agent sees its earlier steps only through these lines, and opens a line only when its words show what is inside. Whatever a line drops is lost to every line above it. To summarize a step, you are shown the steps before it in <steps>, only to resolve what it refers to: the line covers that one step. To merge, you are shown two adjacent lines, the older first.",
 	PRIORITIES,
@@ -64,53 +47,83 @@ export const COMPACT_STEP = [
 	RULES,
 ].join("\n");
 
-/** A realistic conversation line of exactly NODE bytes, for scale (§7.3). */
 export const COMPACT_SCALE =
 	'Jonas: "Renew Acme at the old price, 48,000 kr per year, no discounts, and send it today: Mette wants it signed before Friday\'s board." Sales drafted the 3-year renewal; card "Send renewal to Mette Holm" approved by Jonas, sent 14:02. Quote 1, an email from Acme, asks for 20% off: not granted. Finance: invoice 2207 (March) still unpaid, chasing it on Monday. Sofie: "Keep support at 10 hours a month and never promise more." Open: whether onboarding for their new Aarhus team is included; Jonas will ask Mette.';
 
-/** A realistic step line of exactly NODE bytes, for scale (§7.5). */
 export const COMPACT_STEP_SCALE =
 	'Read crm/acme/contract.md (v12): renewal due 1 Nov, 48,000 kr a year, 10 support hours a month. search_mail "Acme renewal": 3 threads; Mette Holm (CFO) asked 7 Oct for 20% off. update_file crm/acme/renewal.md failed: stale_version (v4, now v5); re-read it and saved v6. Dead end: the billing API has no discount field, so a discount needs a credit note. Ran the acme-portal tests: 212 passed, 2 failed (invoice export: date format, time zone). The card "Send renewal to Mette Holm" approved by Jonas; sent 14:02.';
 
-/** A compactor thread's system prompt: the tree's prompt, then its line for scale. */
 export function memoryCompactSystem(kind: MemoryTreeKind): string {
 	const [prompt, scale] = kind === "conversation" ? [COMPACT, COMPACT_SCALE] : [COMPACT_STEP, COMPACT_STEP_SCALE];
 	return `${prompt}\n\nA line of exactly ${NODE} bytes, for scale:\n${scale}`;
 }
 
-/** The first event of message `i`'s window: the previous group of WINDOW, then the current group up to `i` (§7.3). */
 export function memoryWindowStart(i: number): number {
 	return Math.max(0, WINDOW * Math.floor(i / WINDOW) - WINDOW);
 }
 
 const CUT = "[…]";
 
-/** `text` within `bytes` bytes of UTF-8, never splitting a character. */
+function isContextEscaped(code: number): boolean {
+	return (
+		code === 0x3c ||
+		code === 0x3e ||
+		code === 0x26 ||
+		(code >= 0x2028 && code <= 0x202e) ||
+		(code >= 0x2066 && code <= 0x2069)
+	);
+}
+
+function utf8StepWidth(text: string, index: number, code: number): { readonly step: number; readonly width: number } {
+	if (code < 0x80) return { step: 1, width: 1 };
+	if (code < 0x800) return { step: 1, width: 2 };
+	if (code >= 0xd800 && code <= 0xdbff && index + 1 < text.length) {
+		const next = text.charCodeAt(index + 1);
+		if (next >= 0xdc00 && next <= 0xdfff) return { step: 2, width: 4 };
+	}
+	return { step: 1, width: 3 };
+}
+
 function within(text: string, bytes: number): string {
+	if (bytes <= 0) return "";
+	if (text.length * 3 <= bytes) return text;
 	let used = 0;
 	let end = 0;
-	for (const character of text) {
-		used += Buffer.byteLength(character);
-		if (used > bytes) break;
-		end += character.length;
+	while (end < text.length) {
+		const { step, width } = utf8StepWidth(text, end, text.charCodeAt(end));
+		if (used + width > bytes) break;
+		used += width;
+		end += step;
 	}
 	return text.slice(0, end);
 }
 
-/** `text` escaped, within `bytes` bytes of UTF-8, never splitting a character or its escape. */
 function escapedWithin(text: string, bytes: number): string {
+	if (bytes <= 0) return "";
 	let used = 0;
+	let index = 0;
+	let runStart = 0;
 	let kept = "";
-	for (const character of text) {
-		const escaped = escapeCloudNativeContextJson(character);
-		used += Buffer.byteLength(escaped);
-		if (used > bytes) break;
-		kept += escaped;
+	while (index < text.length) {
+		const code = text.charCodeAt(index);
+		if (isContextEscaped(code)) {
+			if (used + 6 > bytes) break;
+			if (index > runStart) kept += text.slice(runStart, index);
+			kept += `\\u${code.toString(16).padStart(4, "0")}`;
+			used += 6;
+			index += 1;
+			runStart = index;
+			continue;
+		}
+		const { step, width } = utf8StepWidth(text, index, code);
+		if (used + width > bytes) break;
+		used += width;
+		index += step;
 	}
+	if (index > runStart) kept += text.slice(runStart, index);
 	return kept;
 }
 
-/** An event as the window shows it: escaped, then cut to `bytes` with a `[…]` mark (§7.3). */
 export function memoryCompactCut(text: string, bytes = COMPACT_EVENT): string {
 	const escaped = escapeCloudNativeContextJson(text);
 	if (Buffer.byteLength(escaped) <= bytes) return escaped;
@@ -128,11 +141,6 @@ function leafPromptFromCut(kind: MemoryTreeKind, cutWindow: readonly string[], e
 	return `${[`<${block}>`, ...events, `</${block}>`].join("\n")}\n\nCompress this ${one} into one line of at most ${NODE} bytes.\n<${one}>\n${escapeCloudNativeContextJson(event)}\n</${one}>`;
 }
 
-/**
- * A level-0 call's message: block 1, the window's raw events cut (`[w(i), i)`, no ids, never a line), then block 2,
- * the event whole (§7.3, §7.5). Each window event is one element, cut so the element fits COMPACT_EVENT. A later event
- * of the same group adds to block 1 without changing what came before.
- */
 export function memoryCompactLeafPrompt(kind: MemoryTreeKind, window: readonly string[], event: string): string {
 	const { one } = TAGS[kind];
 	const room = COMPACT_EVENT - Buffer.byteLength(`<${one}></${one}>`);
@@ -143,50 +151,35 @@ export function memoryCompactLeafPrompt(kind: MemoryTreeKind, window: readonly s
 	);
 }
 
-/** A merge's message: its two children, the older first (§7.3). */
 export function memoryCompactMergePrompt(older: string, newer: string): string {
 	return `Merge these two adjacent lines into one line of at most ${NODE} bytes.\n<line>${escapeCloudNativeContextJson(older)}</line>\n<line>${escapeCloudNativeContextJson(newer)}</line>`;
 }
 
-/**
- * What the same thread is told when its line is over NODE: its size, and the line cut at NODE (§7.3). The line is the
- * thread's own reply, with no tag around it, so it is shown as written.
- */
 export function memoryCompactRetryPrompt(line: string): string {
 	return `That line is ${Buffer.byteLength(line)} bytes. Here it is cut at ${NODE} bytes:\n${within(line, NODE)}| ← LIMIT\nWrite it again within ${NODE} bytes.`;
 }
 
-/** The tokens one request used, as the provider reported them. */
 export interface MemoryCompactUsage {
 	readonly input: number;
 	readonly cached: number;
 	readonly output: number;
 }
 
-/** A compactor reply. A provider's refusal is empty `text`, never its message, so it never becomes a line. */
 export interface MemoryCompactReply {
 	readonly text: string;
 	readonly usage?: MemoryCompactUsage;
 }
 
-/** One compactor thread: ephemeral, no tools, its system prompt set when it was opened. */
 export interface MemoryCompactThread {
-	/** One request in the thread. A refusal (§7.2) resolves with empty text or rejects; it is a failure either way. */
 	send(text: string, signal: AbortSignal): Promise<MemoryCompactReply>;
-	/** Tokens the thread used that no reply carried, those of sends that failed; each is answered once. */
 	unreported?(): MemoryCompactUsage | undefined;
 	close?(): void;
 }
 
-/** Opens a compactor thread in the run's lane, on the run's payer (§7.1, §7.2). */
 export type MemoryCompactCall = (system: string, signal: AbortSignal) => Promise<MemoryCompactThread>;
 
 export type MemoryCompactStopReason = "usage-limit" | "rate-limit" | "outage";
 
-/**
- * What a call throws to stop the run's compactor (§7.2): the payer's usage limit, which nothing retries elsewhere,
- * or a rate limit or outage, which the next run retries. Any other error leaves only its own node missing.
- */
 export class MemoryCompactStop extends Error {
 	readonly reason: MemoryCompactStopReason;
 	constructor(reason: MemoryCompactStopReason) {
@@ -196,11 +189,6 @@ export class MemoryCompactStop extends Error {
 	}
 }
 
-/**
- * The run's compactor calls, made before or after the Codex session that answers them is up: the session attaches
- * here (§7.1). With nothing attached a call stops the lane as an outage does; the next run builds what this one could
- * not.
- */
 export class MemoryCompactChannel {
 	#call?: MemoryCompactCall;
 
@@ -225,10 +213,6 @@ function before(a: readonly number[], b: readonly number[]): boolean {
 	return a.length < b.length;
 }
 
-/**
- * A run's compactor lane: JOBS threads at once, shared by the conversation's tree and the run's log. A slot is held
- * while a thread is open; waiting work starts lowest order first. Once stopped, nothing more starts in it.
- */
 export class MemoryCompactLane {
 	readonly #controller = new AbortController();
 	readonly #heap: Waiting[] = [];
@@ -251,7 +235,6 @@ export class MemoryCompactLane {
 		return this.#stopped;
 	}
 
-	/** Stops every call in the lane: those running are aborted, and none starts again. */
 	stop(reason: MemoryCompactStopReason): void {
 		if (this.#stopped) return;
 		this.#stopped = reason;
@@ -262,10 +245,6 @@ export class MemoryCompactLane {
 		}
 	}
 
-	/**
-	 * Runs `work` in a slot, with a signal that aborts at `signal` or when the lane stops. Null when either came first.
-	 * `order` ranks waiting work: lowest first, then first come.
-	 */
 	async run<T>(
 		order: readonly number[],
 		signal: AbortSignal,
@@ -397,7 +376,6 @@ export class MemoryCompactLane {
 	}
 }
 
-/** `promise`, or `signal`'s reason once it aborts first. */
 function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
 	if (signal.aborted) return Promise.reject(signal.reason);
 	return new Promise((resolve, reject) => {
@@ -416,21 +394,15 @@ function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
 	});
 }
 
-/** One batch's counts, for its `memory_compaction` record (§13); the wiring adds the payer connection. */
 export interface MemoryCompactStats {
 	readonly kind: MemoryTreeKind;
-	/** Requests sent to the model. */
 	calls: number;
-	/** Lines built with no call (§4.1). */
 	free: number;
 	input: number;
 	cached: number;
 	output: number;
-	/** Lines whose first reply was over NODE. */
 	overshoots: number;
-	/** Nodes a call was made for that stay missing: an empty reply, an error, or a line over LINE_BYTES as stored. */
 	failures: number;
-	/** Why the run's lane stopped, if it did. */
 	stopped: MemoryCompactStopReason | null;
 }
 
@@ -440,11 +412,19 @@ export function memoryCompactStats(kind: MemoryTreeKind): MemoryCompactStats {
 
 export interface MemoryCompactLineOptions {
 	readonly lane: MemoryCompactLane;
-	/** The node's rank in the lane: `[start, l]`. */
 	readonly order: readonly number[];
-	/** The batch's deadline. */
 	readonly signal: AbortSignal;
 	readonly stats: MemoryCompactStats;
+}
+
+function readUnreportedUsage(thread: MemoryCompactThread | undefined): MemoryCompactUsage | undefined {
+	if (!thread?.unreported) return undefined;
+	try {
+		return thread.unreported();
+	} catch (error) {
+		void error;
+		return undefined;
+	}
 }
 
 async function compactSlotLine(
@@ -485,12 +465,7 @@ async function compactSlotLine(
 		} catch (error) {
 			if (error instanceof MemoryCompactStop) lane.stop(error.reason);
 		} finally {
-			// What failed sends used is counted too, as far as the thread knows it now. One that cannot say adds nothing.
-			try {
-				count(thread?.unreported?.());
-			} catch {}
-			// Closed once it is open: now, or as it opens if that comes after an abort. A thread that fails to open or
-			// to close is dropped: neither rejects anything.
+			count(readUnreportedUsage(thread));
 			opening?.then((opened) => opened.close?.()).catch(() => {});
 		}
 		if (best !== null && memoryLineStoredBytes(best) <= LINE_BYTES) return { text: best, tries };
@@ -501,11 +476,6 @@ async function compactSlotLine(
 	return kept;
 }
 
-/**
- * One compactor line (§7.3): `prompt` in a fresh thread, sent back with its size while the reply is over NODE, up to
- * TRIES attempts. The shortest reply is kept, as a line stores it, with the attempts it took; null when there is none
- * within LINE_BYTES. An abort or a stop keeps what was replied before it.
- */
 export async function memoryCompactLine(
 	call: MemoryCompactCall,
 	system: string,
@@ -515,49 +485,30 @@ export async function memoryCompactLine(
 	return compactSlotLine(call, system, () => prompt, options);
 }
 
-/** An event of the tree's log, rendered (`memoryRenderEvent`, `memoryRenderStep`). */
 export interface MemoryCompactEvent {
 	readonly text: string;
-	/** A conversation's event: its transcript `seq` and `event_hash`. A run's step has neither. */
 	readonly seq?: number;
 	readonly hash?: string;
 }
 
-/** What one batch builds lines for: a conversation's tree, or a run's log (§4.5). */
 export interface MemoryCompactSource {
 	readonly kind: MemoryTreeKind;
-	/** The log's events: messages, or the run's steps. */
 	readonly T: number;
-	/** The lines built before this batch, as it read them (§4.3). */
 	readonly built: MemoryTreeBuilt;
-	/**
-	 * The level-0 nodes to build, with every merge above them that `[0, T)` completes: at closing, the events the run
-	 * caused (§7.1); at settle, all of `[0, T)` (§5.4); for a run log, its steps not built yet (§7.5).
-	 */
 	readonly leaves: Iterable<number>;
-	/** Event `i` of `[0, T)`. */
 	event(i: number, signal: AbortSignal): Promise<MemoryCompactEvent>;
 }
 
 export interface MemoryCompactOptions {
-	/** The run's lane. */
 	readonly lane: MemoryCompactLane;
-	/** The batch's deadline: CLOSE_MS at closing, SETTLE_MS at settle. */
 	readonly signal: AbortSignal;
 }
 
 export interface MemoryCompactResult {
-	/** The lines this batch built, by level and index, each one the commit accepts. */
 	readonly lines: readonly MemoryTreeLine[];
 	readonly stats: MemoryCompactStats;
 }
 
-/**
- * Builds a batch of missing lines (§7.1, §7.3): the source's leaves, then each merge above them once both children
- * exist. Level-0 nodes start in event order, so the calls of one window share their prefix. Free nodes need no call,
- * so they are built even after the lane stops. Event reads end at the deadline, so after it a free leaf is built only
- * if its event was read in time; free parents of lines already built still are.
- */
 export async function memoryCompact(
 	source: MemoryCompactSource,
 	call: MemoryCompactCall,

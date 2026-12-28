@@ -18,6 +18,8 @@ import {
 	type NativeBindingProof,
 } from "@qorpera/runtime/cloud-secret-broker-http";
 import { CloudSecretKeyring } from "@qorpera/runtime/cloud-secret-crypto";
+import { cloudVaultDatabaseBusy, markCloudVaultDatabaseFailure } from "@qorpera/runtime/cloud-vault-database-failure";
+import { DatabaseError } from "pg";
 import { afterEach, expect, it, vi } from "vitest";
 import { nativeToolAuthorityFixture } from "./fixtures/native-tool-authority-fixture.ts";
 
@@ -867,6 +869,56 @@ it("enforces MAX_CONCURRENT_RELAYS and returns 503 with connection close once fu
 	expect(await overflow.json()).toEqual({ schema: "qorpera.cloud-secret-error/v1", error: "busy" });
 	await f.service.close(1_000);
 	await Promise.all(pending);
+	f.wrappingKey.fill(0);
+	f.keyring.close();
+});
+
+it("answers 503 busy when a broker operation hits a marked database outage and aborts route signals on forced close", async () => {
+	const f = fixture();
+	const lost = markCloudVaultDatabaseFailure(
+		Object.assign(new DatabaseError("terminating connection", 0, "error"), { code: "57P01", severity: "FATAL" }),
+	);
+	expect(cloudVaultDatabaseBusy(lost)).toBe(true);
+	vi.mocked(f.authority.authorizeOperation).mockRejectedValueOnce(lost);
+	const port = await f.service.start();
+	const busyResponse = await fetch(`http://127.0.0.1:${port}/v1/operations`, {
+		method: "POST",
+		headers: {
+			authorization: `Bearer ${f.runtimeToken}`,
+			"x-qorpera-identity": f.holder,
+			"content-type": "application/json",
+		},
+		body: JSON.stringify({ schema: "qorpera.cloud-secret-operation-request/v1", ...f.operation }),
+	});
+	expect(busyResponse.status).toBe(503);
+	expect(await busyResponse.json()).toEqual({ schema: "qorpera.cloud-secret-error/v1", error: "busy" });
+
+	let routeSignal: AbortSignal | undefined;
+	let routeStarted!: () => void;
+	const started = new Promise<void>((resolve) => {
+		routeStarted = resolve;
+	});
+	vi.mocked(f.authority.authorizeOperation).mockImplementationOnce(
+		async (_request, signal) =>
+			await new Promise((_resolve, reject) => {
+				routeSignal = signal;
+				routeStarted();
+				signal.addEventListener("abort", () => reject(signal.reason ?? new Error("aborted")), { once: true });
+			}),
+	);
+	const pending = fetch(`http://127.0.0.1:${port}/v1/operations`, {
+		method: "POST",
+		headers: {
+			authorization: `Bearer ${f.runtimeToken}`,
+			"x-qorpera-identity": f.holder,
+			"content-type": "application/json",
+		},
+		body: JSON.stringify({ schema: "qorpera.cloud-secret-operation-request/v1", ...f.operation }),
+	}).catch(() => undefined);
+	await started;
+	await f.service.close(50);
+	await pending;
+	expect(routeSignal?.aborted).toBe(true);
 	f.wrappingKey.fill(0);
 	f.keyring.close();
 });

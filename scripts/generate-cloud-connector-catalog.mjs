@@ -9,7 +9,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-export const CATALOG_MIGRATION = "supabase/migrations/20260930556000_github_create_repository.sql";
+export const CATALOG_MIGRATION = "supabase/migrations/20260930965000_external_host_cloudflare_proxy_and_site_access.sql";
 const BEGIN = "-- BEGIN GENERATED CONNECTOR CATALOG (scripts/generate-cloud-connector-catalog.mjs)";
 const END = "-- END GENERATED CONNECTOR CATALOG";
 
@@ -42,12 +42,11 @@ export async function renderCatalogSql() {
 	return [
 		BEGIN,
 		`-- Catalog version ${catalog.CLOUD_CONNECTOR_CATALOG_VERSION}: ${rows.length} operations.`,
-		"create temporary table qorpera_connector_catalog_release (like public.qorpera_cloud_connector_operations including defaults) on commit drop;",
+		"create temporary table qorpera_connector_catalog_release (like public.qorpera_cloud_connector_operations including defaults);",
 		"insert into pg_temp.qorpera_connector_catalog_release",
 		`\t(${columns})`,
 		"values",
 		values.map((value, index) => `\t(${value})${index === values.length - 1 ? ";" : ","}`).join("\n"),
-		"-- An existing version is immutable: refuse drift rather than updating a shipped row.",
 		"do $$ begin",
 		"\tif exists (select 1 from pg_temp.qorpera_connector_catalog_release as proposed",
 		"\t\tjoin public.qorpera_cloud_connector_operations as existing using (connector_id,operation_id,version)",
@@ -59,6 +58,7 @@ export async function renderCatalogSql() {
 		`insert into public.qorpera_cloud_connector_operations (${columns})`,
 		`select ${columns} from pg_temp.qorpera_connector_catalog_release`,
 		"on conflict (connector_id,operation_id,version) do nothing;",
+		"drop table pg_temp.qorpera_connector_catalog_release;",
 		END,
 	].join("\n");
 }

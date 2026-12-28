@@ -11,10 +11,38 @@ import { renderWorksFor, worksForCount } from "./works-for.ts";
 
 const ROLES: HostedProfileRole[] = ["viewer", "contributor", "admin", "owner"];
 
-/** The companies whose Delete/Leave company confirmation is being prepared. */
 const confirming = new WeakSet<CompanyController>();
 
 const worksForHosts = new WeakMap<HTMLElement, HTMLElement>();
+
+interface InvitePickerParts {
+	readonly details: HTMLDetailsElement;
+	readonly search: HTMLInputElement;
+	readonly invitee: HTMLInputElement;
+	readonly role: HTMLSelectElement;
+	readonly submit: HTMLButtonElement;
+	readonly results: HTMLElement;
+	roleKey: string;
+	choices: HostedFriend[] | undefined;
+	onSubmit: () => void;
+	onAddFriend: () => void;
+	drawFriends: () => void;
+}
+
+interface TeamParts {
+	readonly owner: string;
+	readonly section: HTMLElement;
+	readonly headingSlot: HTMLElement;
+	readonly noticesSlot: HTMLElement;
+	readonly bodySlot: HTMLElement;
+	readonly peopleSlot: HTMLElement;
+	readonly inviteSlot: HTMLElement;
+	readonly worksForSection: HTMLElement;
+	readonly inlineExitSlot: HTMLElement;
+	picker: InvitePickerParts | undefined;
+}
+
+const teamHosts = new WeakMap<HTMLElement, TeamParts>();
 
 async function agentsWorkingFor(company: CompanyController): Promise<number> {
 	const read = company
@@ -26,10 +54,8 @@ async function agentsWorkingFor(company: CompanyController): Promise<number> {
 	return Promise.race([read, slow]);
 }
 
-/** `exitError` is a failed Delete/Leave company, shown under that button rather than at the top. */
 export type TeamFeedback = { message?: string; error?: string; exitError?: string };
 
-/** A company role as the interface names it; the cloud sends the code. */
 export function roleLabel(role: HostedProfileRole): string {
 	switch (role) {
 		case "owner":
@@ -45,6 +71,114 @@ export function roleLabel(role: HostedProfileRole): string {
 	}
 }
 
+function createInvitePicker(): InvitePickerParts {
+	const invitee = h("input", {
+		type: "email",
+		placeholder: t("Friend’s email"),
+		"aria-label": t("Friend’s email"),
+		required: true,
+		"data-draft": "invite-email",
+	});
+	const search = h("input", {
+		type: "search",
+		placeholder: t("Search friends"),
+		"aria-label": t("Search friends to invite"),
+		"data-draft": "invite-search",
+	});
+	const results = h("div", { class: "invite-results", "aria-label": t("Friends to invite") });
+	const role = h("select", { "aria-label": t("Invitation role"), "data-draft": "invite-role" });
+	const submit = h("button", { type: "submit", class: "btn" }, t("Invite"));
+	const parts: InvitePickerParts = {
+		details: h(
+			"details",
+			{ class: "company-invite" },
+			h(
+				"summary",
+				null,
+				h("span", { class: "person-avatar invite-plus", "aria-hidden": "true" }, "+"),
+				h(
+					"span",
+					{ class: "settings-copy" },
+					h("strong", null, t("Invite a friend")),
+					h("small", null, t("Pick from your friends or add someone first")),
+				),
+			),
+		),
+		search,
+		invitee,
+		role,
+		submit,
+		results,
+		roleKey: "",
+		choices: undefined,
+		onSubmit: () => {},
+		onAddFriend: () => {},
+		drawFriends: () => {},
+	};
+	parts.drawFriends = () => {
+		const query = search.value.trim().toLowerCase();
+		const matching = parts.choices?.filter((friend) =>
+			`${friend.displayName} ${friend.email}`.toLowerCase().includes(query),
+		);
+		replace(
+			results,
+			...(matching ?? []).map((friend) =>
+				h(
+					"button",
+					{
+						type: "button",
+						class: "invite-friend",
+						onclick: () => {
+							invitee.value = friend.email;
+							invitee.focus();
+						},
+					},
+					personAvatar(friend.displayName, friend.userId),
+					h(
+						"span",
+						{ class: "settings-copy" },
+						h("strong", null, friend.displayName),
+						h("small", null, friend.email),
+					),
+				),
+			),
+			!matching?.length
+				? h(
+						"p",
+						{ class: "muted small" },
+						parts.choices
+							? t("No matching friends.")
+							: t("Your friends could not be loaded. Enter an existing friend’s email below."),
+					)
+				: null,
+		);
+	};
+	search.oninput = () => parts.drawFriends();
+	parts.details.append(
+		h(
+			"div",
+			{ class: "invite-picker" },
+			search,
+			results,
+			h(
+				"form",
+				{
+					class: "row",
+					onsubmit: (event: Event) => {
+						event.preventDefault();
+						parts.onSubmit();
+					},
+				},
+				invitee,
+				role,
+				submit,
+			),
+			h("button", { type: "button", class: "link-button", onclick: () => parts.onAddFriend() }, t("Add a friend")),
+		),
+	);
+	return parts;
+}
+
 export function renderTeam(
 	api: CloudApi,
 	company: CompanyController,
@@ -56,9 +190,7 @@ export function renderTeam(
 		signal?: AbortSignal;
 		embedded?: boolean;
 		onCompanyRemoved: (profileId: string) => void;
-		/** Opens the Friends tab: someone becomes a friend before they can be invited. */
 		addFriend: () => void;
-		/** Holds the Delete/Leave company button; without it the button ends the team page. */
 		exit?: HTMLElement;
 		openSubscriptions?: () => void;
 	},
@@ -67,10 +199,57 @@ export function renderTeam(
 	const team = state.team;
 	const profile = company.profile;
 	const owner = `team:${profile.profileId}:${company.userId}`;
-	const restore = preserveFormDrafts(container, owner);
-	const openDetails = [...container.querySelectorAll("details[open]")].map(
-		(details) => details.querySelector("summary")?.textContent,
-	);
+	const existing = teamHosts.get(container);
+	const reuse = existing !== undefined && existing.owner === owner && existing.section.parentElement === container;
+	const restore = reuse ? undefined : preserveFormDrafts(container, owner);
+	const openDetails = reuse
+		? undefined
+		: [...container.querySelectorAll("details[open]")].map(
+				(details) => details.querySelector("summary")?.textContent,
+			);
+	let worksFor = worksForHosts.get(container);
+	if (!worksFor) {
+		worksFor = h("div");
+		worksForHosts.set(container, worksFor);
+	}
+	let parts: TeamParts;
+	if (reuse) {
+		parts = existing;
+	} else {
+		const headingSlot = h("div");
+		const noticesSlot = h("div");
+		const bodySlot = h("div");
+		const peopleSlot = h("div");
+		const inviteSlot = h("div");
+		const worksForSection = h(
+			"section",
+			{ class: "settings-group team-works-for" },
+			h("h2", null, t("Who agents work for")),
+			worksFor,
+		);
+		const inlineExitSlot = h("div");
+		const section = h(
+			"section",
+			{ class: "page team", "data-form-owner": owner },
+			headingSlot,
+			noticesSlot,
+			bodySlot,
+			inlineExitSlot,
+		);
+		parts = {
+			owner,
+			section,
+			headingSlot,
+			noticesSlot,
+			bodySlot,
+			peopleSlot,
+			inviteSlot,
+			worksForSection,
+			inlineExitSlot,
+			picker: undefined,
+		};
+		teamHosts.set(container, parts);
+	}
 	const route = location.hash;
 	const current = () => !company.signal.aborted && !options.signal?.aborted && location.hash === route;
 	const confirm = async (message: string, label: string, danger?: boolean, typeName?: string): Promise<boolean> => {
@@ -99,10 +278,9 @@ export function renderTeam(
 			if (current()) setFeedback({ error: describeError(error) });
 		}
 	};
-	const content = h(
-		"section",
-		{ class: "page team", "data-form-owner": owner },
-		options.embedded ? null : h("h1", null, t("Team")),
+	replace(parts.headingSlot, options.embedded ? null : h("h1", null, t("Team")));
+	replace(
+		parts.noticesSlot,
 		feedback.error ? notice("danger", feedback.error) : null,
 		feedback.message ? notice("ok", feedback.message) : null,
 		state.error && !state.accessLost
@@ -122,11 +300,16 @@ export function renderTeam(
 	let exit: HTMLButtonElement | null = null;
 	let exitHint: string | null = null;
 	if (!team) {
-		if (state.accessLost) content.append(notice("danger", t("Your access to this company was revoked.")));
-		else if (!state.error) content.append(listSkeleton(t("Loading team")));
+		replace(
+			parts.bodySlot,
+			state.accessLost
+				? notice("danger", t("Your access to this company was revoked."))
+				: !state.error
+					? listSkeleton(t("Loading team"))
+					: null,
+		);
 	} else {
 		const people = h("div", { class: "company-people", "aria-label": t("Company members") });
-		// Founders make founders and manage admins; admins manage contributors and viewers.
 		const founder = team.role === "owner";
 		const assignable = ROLES.filter((role) =>
 			role === "owner" ? team.capabilities.manageFounders === true : role !== "admin" || founder,
@@ -145,7 +328,6 @@ export function renderTeam(
 			select.onchange = () =>
 				void (async () => {
 					const role = select.value as HostedProfileRole;
-					// A founder cannot be removed or changed by anyone else afterwards.
 					if (
 						role === "owner" &&
 						!(await confirm(
@@ -181,7 +363,6 @@ export function renderTeam(
 							member.role === "owner" ? t("Founder") : member.role === "viewer" ? t("Spectator") : t("Building"),
 						),
 					),
-					// A founder steps down on their own while another founder stays.
 					member.userId === company.userId && member.role === "owner" && team.capabilities.leave === true
 						? h(
 								"div",
@@ -286,143 +467,62 @@ export function renderTeam(
 				),
 			);
 		}
-		content.append(people);
+		replace(parts.peopleSlot, people);
 		if (team.capabilities.manageMembers) {
-			const picker = h(
-				"details",
-				{ class: "company-invite" },
-				h(
-					"summary",
-					null,
-					h("span", { class: "person-avatar invite-plus", "aria-hidden": "true" }, "+"),
-					h(
-						"span",
-						{ class: "settings-copy" },
-						h("strong", null, t("Invite a friend")),
-						h("small", null, t("Pick from your friends or add someone first")),
-					),
-				),
-			);
-			const choices = options.friends?.filter(
+			const picker = parts.picker ?? createInvitePicker();
+			parts.picker = picker;
+			picker.choices = options.friends?.filter(
 				(friend) =>
 					friend.status === "accepted" &&
 					!team.members.some((member) => member.userId === friend.userId) &&
 					!team.invitations.some((invitation) => invitation.email.toLowerCase() === friend.email.toLowerCase()),
 			);
-			const invitee = h("input", {
-				type: "email",
-				placeholder: t("Friend’s email"),
-				"aria-label": t("Friend’s email"),
-				required: true,
-				"data-draft": "invite-email",
-			});
-			const search = h("input", {
-				type: "search",
-				placeholder: t("Search friends"),
-				"aria-label": t("Search friends to invite"),
-				"data-draft": "invite-search",
-			});
-			const results = h("div", { class: "invite-results", "aria-label": t("Friends to invite") });
-			const drawFriends = () => {
-				const query = search.value.trim().toLowerCase();
-				const matching = choices?.filter((friend) =>
-					`${friend.displayName} ${friend.email}`.toLowerCase().includes(query),
-				);
+			const inviteRoles = ROLES.filter((value) => value !== "owner" && (value !== "admin" || team.role === "owner"));
+			const roleKey = inviteRoles.join(",");
+			if (picker.roleKey !== roleKey) {
+				const previousRole = picker.role.value;
 				replace(
-					results,
-					...(matching ?? []).map((friend) =>
-						h(
-							"button",
-							{
-								type: "button",
-								class: "invite-friend",
-								onclick: () => {
-									invitee.value = friend.email;
-									invitee.focus();
-								},
-							},
-							personAvatar(friend.displayName, friend.userId),
-							h(
-								"span",
-								{ class: "settings-copy" },
-								h("strong", null, friend.displayName),
-								h("small", null, friend.email),
-							),
-						),
+					picker.role,
+					...inviteRoles.map((value) =>
+						h("option", { value, selected: value === "contributor" }, roleLabel(value)),
 					),
-					!matching?.length
-						? h(
-								"p",
-								{ class: "muted small" },
-								choices
-									? t("No matching friends.")
-									: t("Your friends could not be loaded. Enter an existing friend’s email below."),
-							)
-						: null,
+				);
+				if (previousRole && inviteRoles.includes(previousRole as HostedProfileRole))
+					picker.role.value = previousRole;
+				else picker.role.value = "contributor";
+				picker.roleKey = roleKey;
+			}
+			picker.submit.disabled = false;
+			picker.onAddFriend = options.addFriend;
+			picker.onSubmit = () => {
+				if (!picker.invitee.value || picker.submit.disabled) return;
+				picker.submit.disabled = true;
+				void run(
+					() =>
+						api.inviteMember(
+							profile.profileId,
+							picker.invitee.value,
+							picker.role.value as Exclude<HostedProfileRole, "owner">,
+						),
+					t("Invitation created."),
 				);
 			};
-			search.oninput = drawFriends;
-			queueMicrotask(drawFriends);
-			const role = h(
-				"select",
-				{ "aria-label": t("Invitation role"), "data-draft": "invite-role" },
-				...ROLES.filter((value) => value !== "owner" && (value !== "admin" || team.role === "owner")).map((value) =>
-					h("option", { value, selected: value === "contributor" }, roleLabel(value)),
-				),
-			);
-			const submit = h("button", { type: "submit", class: "btn" }, t("Invite"));
-			picker.append(
-				h(
-					"div",
-					{ class: "invite-picker" },
-					search,
-					results,
-					h(
-						"form",
-						{
-							class: "row",
-							onsubmit: (event: Event) => {
-								event.preventDefault();
-								if (!invitee.value || submit.disabled) return;
-								submit.disabled = true;
-								void run(
-									() =>
-										api.inviteMember(
-											profile.profileId,
-											invitee.value,
-											role.value as Exclude<HostedProfileRole, "owner">,
-										),
-									t("Invitation created."),
-								);
-							},
-						},
-						invitee,
-						role,
-						submit,
-					),
-					h("button", { type: "button", class: "link-button", onclick: options.addFriend }, t("Add a friend")),
-				),
-			);
-			content.append(picker);
-		}
-		let worksFor = worksForHosts.get(container);
-		if (!worksFor) {
-			worksFor = h("div");
-			worksForHosts.set(container, worksFor);
+			if (picker.details.parentElement !== parts.inviteSlot) replace(parts.inviteSlot, picker.details);
+		} else {
+			parts.picker = undefined;
+			replace(parts.inviteSlot);
 		}
 		renderWorksFor(
 			worksFor,
 			company,
 			options.openSubscriptions ? { openSubscriptions: options.openSubscriptions } : {},
 		);
-		content.append(
-			h("section", { class: "settings-group team-works-for" }, h("h2", null, t("Who agents work for")), worksFor),
-		);
-		// Only the last member deletes; the last founder stays while others remain (2026-09-28). A
-		// cloud without several founders sends neither flag: its one owner deletes, others leave.
+		if (parts.worksForSection.firstElementChild)
+			parts.worksForSection.firstElementChild.textContent = t("Who agents work for");
+		if (parts.peopleSlot.parentElement !== parts.bodySlot)
+			replace(parts.bodySlot, parts.peopleSlot, parts.inviteSlot, parts.worksForSection);
 		const deleting = team.capabilities.deleteCompany ?? team.role === "owner";
 		const canLeave = deleting || (team.capabilities.leave ?? team.role !== "owner");
-		// Only a founder is kept: as the last founder, or while company setup runs for them.
 		if (!canLeave)
 			exitHint = team.members.some((member) => member.role === "owner" && member.userId !== company.userId)
 				? t("Company setup must finish before you can leave.")
@@ -431,8 +531,6 @@ export function renderTeam(
 			deleting ? t("Delete company") : t("Leave company"),
 			() =>
 				void (async () => {
-					// One confirmation at a time: a second click while the count is read (the button may be drawn again
-					// meanwhile) opens no second dialog.
 					if (confirming.has(company)) return;
 					confirming.add(company);
 					let carried = 0;
@@ -463,7 +561,6 @@ export function renderTeam(
 					try {
 						if (deleting) await api.deleteProfile(profile.profileId);
 						else await api.leaveProfile(profile.profileId);
-						// Membership revocation may stop this company before the RPC returns.
 						options.onCompanyRemoved(profile.profileId);
 					} catch (error) {
 						if (current()) setFeedback({ exitError: describeError(error) });
@@ -477,7 +574,6 @@ export function renderTeam(
 		);
 		exit.classList.add("company-exit");
 	}
-	// The button is rebuilt on every company update; keep keyboard focus on it.
 	const previousExit = (options.exit ?? container).querySelector(".company-exit");
 	const exitFocused = previousExit !== null && previousExit === document.activeElement;
 	const exitError = feedback.exitError
@@ -485,11 +581,20 @@ export function renderTeam(
 		: exitHint
 			? notice("neutral", exitHint)
 			: null;
-	if (options.exit) replace(options.exit, exit, exitError);
-	else for (const part of [exit, exitError]) if (part) content.append(part);
-	replace(container, content);
-	for (const details of container.querySelectorAll("details"))
-		details.open = openDetails.includes(details.querySelector("summary")?.textContent);
-	restore();
+	if (options.exit) {
+		replace(options.exit, exit, exitError);
+		replace(parts.inlineExitSlot);
+	} else {
+		replace(parts.inlineExitSlot, exit, exitError);
+	}
+	if (!reuse) {
+		replace(container, parts.section);
+		if (openDetails) {
+			for (const details of container.querySelectorAll("details"))
+				details.open = openDetails.includes(details.querySelector("summary")?.textContent);
+		}
+		restore?.();
+	}
+	parts.picker?.drawFriends();
 	if (exitFocused) exit?.focus({ preventScroll: true });
 }

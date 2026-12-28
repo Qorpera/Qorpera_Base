@@ -1,13 +1,7 @@
-// The curve kit's engine: "Where is it going?"
-// One value over time, drawn big: the past as a filled area, the expected part as a dotted line inside a band that
-// widens with how unsure it is, a "now" line, a dashed safe level and a few marked points, with the value that matters
-// large at the top. A member runs a finger or the pointer along it (or the arrow keys) and the big number follows.
-// The agent writes only curve.json (see KIT.md). Plain ES2020, one IIFE, no network, colours only from --q-* tokens.
 (() => {
 	"use strict";
 
 	const KIT = window.QORPERA_KIT || {};
-	// A concept's page is the thing itself: no title block (kitPage says so, never the data).
 	const BARE = KIT.concept === true;
 	const D = document;
 	const SVGNS = "http://www.w3.org/2000/svg";
@@ -27,7 +21,6 @@
 	const reduceMQ = window.matchMedia ? window.matchMedia("(prefers-reduced-motion: reduce)") : { matches: false };
 	const still = () => reduceMQ.matches;
 
-	// ---------------------------------------------------------------- style
 	const CSS = `
 body{margin:0}
 .ck{position:relative;box-sizing:border-box;min-height:100vh;padding:clamp(16px,2.6vw,36px);background:var(--q-bg);color:var(--q-text);font-family:var(--q-font);display:flex;flex-direction:column;-webkit-tap-highlight-color:transparent;overflow-x:hidden;
@@ -85,17 +78,16 @@ body{margin:0}
 .ck-hair-dot{fill:var(--ck-tone);stroke:var(--q-bg);stroke-width:3}
 .ck-hair-ring{fill:var(--q-bg);stroke:var(--ck-tone);stroke-width:2.5;stroke-dasharray:3 3}
 .ck-quiet{margin:0;font-size:15px;color:var(--q-muted)}
-.ck.intro .ck-past{animation:ck-draw 1s var(--ck-ease) both}
+.ck.intro .ck-past:not(.a){stroke-dasharray:1;animation:ck-draw 1s var(--ck-ease) both}
 .ck.intro .ck-area{animation:ck-fade .9s var(--ck-ease) .15s both}
 .ck.intro .ck-later{animation:ck-fade .8s var(--ck-ease) .55s both}
 .ck.intro .ck-marks{animation:ck-fade .6s var(--ck-ease) .85s both}
-@keyframes ck-draw{from{stroke-dashoffset:var(--ck-len)}to{stroke-dashoffset:0}}
+@keyframes ck-draw{from{stroke-dashoffset:1}to{stroke-dashoffset:0}}
 @keyframes ck-fade{from{opacity:0}to{opacity:1}}
 @media (max-width:560px){.ck-plot{cursor:default}}
 @media (prefers-reduced-motion:reduce){.ck *,.ck *::before,.ck *::after{transition:none!important;animation:none!important}}
 `;
 
-	// ---------------------------------------------------------------- helpers
 	const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 	const list = (v) => (Array.isArray(v) ? v : []);
 	const text = (v) => (typeof v === "string" ? v : typeof v === "number" && Number.isFinite(v) ? String(v) : "");
@@ -123,14 +115,11 @@ body{margin:0}
 	const r1 = (v) => Math.round(v * 10) / 10;
 	const say = (tpl, map) => tpl.replace(/\{(\w+)\}/g, (_, k) => (k in map ? map[k] : ""));
 
-	// The page's own element: it takes the place of the one before and leaves the rest of the body (the pictures the
-	// page names in #kit-media) where it is.
 	function show(main) {
 		for (const old of D.querySelectorAll("body > main.ck")) old.remove();
 		D.body.append(main);
 	}
 
-	// ---------------------------------------------------------------- data
 	function bandOf(v) {
 		let lo = null;
 		let hi = null;
@@ -191,11 +180,12 @@ body{margin:0}
 			marks,
 			headline,
 			source,
+			fmt: null,
 		};
 	}
 
-	// ---------------------------------------------------------------- numbers
 	function formatter(m) {
+		if (m.fmt) return m.fmt;
 		const all = [];
 		for (const p of m.points) {
 			if (p.value !== null) all.push(p.value);
@@ -209,10 +199,10 @@ body{margin:0}
 		} catch {
 			nf = new Intl.NumberFormat("en", { maximumFractionDigits: digits });
 		}
-		return (v) => nf.format(v);
+		m.fmt = (v) => nf.format(v);
+		return m.fmt;
 	}
 
-	// A smooth line through points that never overshoots them (monotone cubic, Fritsch and Carlson).
 	function smooth(pts) {
 		if (pts.length < 2) return pts.length ? `M${r1(pts[0][0])} ${r1(pts[0][1])}` : "";
 		if (pts.length === 2) return `M${r1(pts[0][0])} ${r1(pts[0][1])}L${r1(pts[1][0])} ${r1(pts[1][1])}`;
@@ -250,19 +240,20 @@ body{margin:0}
 		}
 		return d;
 	}
-	// The same line backwards, for the lower edge of a band.
 	const reversed = (pts) => smooth(pts.slice().reverse()).replace(/^M/, "L");
 
-	// ---------------------------------------------------------------- page
 	let style = null;
 	function ensureStyle() {
 		if (style) return;
 		style = h("style", null, { "data-kit": "curve" }, CSS);
 		D.head.append(style);
 	}
-	const ui = { model: null, root: null, plot: null, svg: null, hero: null, scrub: null, frame: 0, count: 0, width: 0, height: 0, shown: false };
+	const ui = { model: null, root: null, plot: null, svg: null, hero: null, scrub: null, frame: 0, count: 0, introTimer: 0, width: 0, height: 0, shown: false };
 
 	function quiet(line) {
+		clearTimeout(ui.introTimer);
+		cancelAnimationFrame(ui.count);
+		ui.count = 0;
 		ensureStyle();
 		show(h("main", `ck${BARE ? " ck--bare" : ""}`, null, h("p", "ck-quiet", null, line)));
 		ui.root = null;
@@ -270,6 +261,9 @@ body{margin:0}
 
 	function render(intro) {
 		const m = ui.model;
+		clearTimeout(ui.introTimer);
+		cancelAnimationFrame(ui.count);
+		ui.count = 0;
 		ensureStyle();
 		D.documentElement.lang = m.lang;
 		const root = h("main", `ck t-${m.tone}${BARE ? " ck--bare" : ""}${intro && !still() ? " intro" : ""}`, { lang: m.lang });
@@ -287,10 +281,9 @@ body{margin:0}
 		bindPlot(plot);
 		draw();
 		paintHero(intro && !still());
-		if (intro) setTimeout(() => root.classList.remove("intro"), 2200);
+		if (intro && !still()) ui.introTimer = setTimeout(() => root.classList.remove("intro"), 2200);
 	}
 
-	// The index whose value the big number shows when nobody points: now, or the last point with a value.
 	function restIndex(m) {
 		if (m.now >= 0) return m.now;
 		for (let i = m.points.length - 1; i >= 0; i--) if (m.points[i].value !== null) return i;
@@ -299,6 +292,10 @@ body{margin:0}
 	const isAhead = (m, i) => m.now >= 0 && i > m.now;
 
 	function paintHero(count) {
+		if (!count) {
+			cancelAnimationFrame(ui.count);
+			ui.count = 0;
+		}
 		const m = ui.model;
 		const fmt = formatter(m);
 		const i = ui.scrub;
@@ -350,18 +347,17 @@ body{margin:0}
 		const t0 = performance.now();
 		const from = to * 0.6;
 		let frames = 0;
-		// by the clock, and never longer than about 100 frames, so a page whose frames come slowly still ends there
 		const step = (t) => {
 			const k = Math.min(1, Math.max((t - t0) / 800, ++frames / 96));
 			const e = 1 - (1 - k) ** 3;
 			el.textContent = fmt(k >= 1 ? to : from + (to - from) * e);
 			if (k < 1) ui.count = requestAnimationFrame(step);
+			else ui.count = 0;
 		};
 		el.textContent = fmt(from);
 		ui.count = requestAnimationFrame(step);
 	}
 
-	// ---------------------------------------------------------------- the drawing
 	function size() {
 		const plot = ui.plot;
 		const W = Math.max(240, plot.clientWidth || 0);
@@ -389,9 +385,10 @@ body{margin:0}
 		const padB = 36;
 		const x = (i) => padL + ((W - padL - padR) * i) / (n - 1);
 		const vals = [];
-		for (const p of m.points) {
+		for (let i = 0; i < n; i++) {
+			const p = m.points[i];
 			if (p.value !== null) vals.push(p.value);
-			if (p.band && isAhead(m, m.points.indexOf(p))) vals.push(p.band[0], p.band[1]);
+			if (p.band && isAhead(m, i)) vals.push(p.band[0], p.band[1]);
 		}
 		if (m.safe) vals.push(m.safe.value);
 		if (m.headline && m.headline.value !== null && !vals.length) vals.push(m.headline.value);
@@ -409,7 +406,6 @@ body{margin:0}
 		svg.append(defs);
 		const last = m.now >= 0 ? m.now : n - 1;
 
-		// the past: runs of points with a value, each a filled area under a solid line
 		const past = s("g");
 		let run = [];
 		let prevEnd = null;
@@ -420,12 +416,7 @@ body{margin:0}
 			const line = smooth(pts);
 			if (pts.length > 1) past.append(s("path", { class: "ck-area", d: `${line}L${r1(pts[pts.length - 1][0])} ${bottom}L${r1(pts[0][0])} ${bottom}Z` }));
 			const assumed = run.some((i) => m.points[i].state === "assumed");
-			const stroke = s("path", { class: `ck-past${assumed ? " a" : ""}`, d: line });
-			const len = pts.reduce((sum, p, k) => (k ? sum + Math.hypot(p[0] - pts[k - 1][0], p[1] - pts[k - 1][1]) : 0), 0) * 1.15 + 20;
-			if (!assumed) {
-				stroke.style.setProperty("--ck-len", String(Math.round(len)));
-				stroke.style.strokeDasharray = String(Math.round(len));
-			}
+			const stroke = s("path", assumed ? { class: "ck-past a", d: line } : { class: "ck-past", d: line, pathLength: "1" });
 			past.append(stroke);
 			prevEnd = pts[pts.length - 1];
 			run = [];
@@ -436,7 +427,6 @@ body{margin:0}
 		}
 		flush();
 
-		// what is expected: a band from now outwards, a dotted line inside it, and fog where nothing is said
 		const later = s("g", { class: "ck-later" });
 		if (m.now >= 0 && m.now < n - 1) {
 			const start = m.points[m.now].value;
@@ -481,9 +471,7 @@ body{margin:0}
 			}
 		}
 
-		// the safe level
 		const safeG = s("g");
-		// where the safe level's words stand: [left, top, bottom], which a mark's words keep clear of
 		let safeBox = null;
 		if (m.safe && m.safe.value >= lo && m.safe.value <= hi) {
 			const sy = r1(y(m.safe.value));
@@ -492,7 +480,6 @@ body{margin:0}
 			safeBox = [W - padR - Array.from(m.safe.label).length * 7.4 - 8, sy - 26, sy + 4];
 		}
 
-		// now
 		const nowG = s("g");
 		if (m.now >= 0) {
 			const nx = r1(x(m.now));
@@ -501,7 +488,6 @@ body{margin:0}
 			if (v !== null) nowG.append(s("circle", { class: "ck-now-dot", cx: nx, cy: r1(y(v)), r: 8.5 }));
 		}
 
-		// the labels along the bottom: as many as fit, now always
 		const xs = s("g");
 		const widest = Math.max(...m.points.map((p) => Array.from(p.label).length), Array.from(m.words.now).length) * 7.6 + 18;
 		const fit = Math.max(2, Math.floor((W - padL - padR) / widest));
@@ -517,7 +503,6 @@ body{margin:0}
 			xs.append(t);
 		}
 
-		// the marked points, each with its value and a few words, below a low and above a high
 		const marks = s("g", { class: "ck-marks" });
 		for (const mk of m.marks) {
 			const p = m.points[mk.i];
@@ -531,7 +516,6 @@ body{margin:0}
 			const low = around.length ? v <= Math.min(...around) : my > (padT + bottom) / 2;
 			marks.append(s("circle", { class: "ck-mark", cx: r1(mx), cy: r1(my), r: 8 }));
 			const cx = Math.min(W - 64, Math.max(64, mx));
-			// below a low and above a high, outside the band where there is one, and clear of the safe level's words
 			const band = isAhead(m, mk.i) && p.band ? p.band : [v, v];
 			const under = Math.max(my, y(band[0])) + 34;
 			const over = Math.min(my, y(band[1])) - 40;
@@ -546,7 +530,6 @@ body{margin:0}
 			if (mk.text) marks.append(s("text", { class: "ck-mark-t", x: r1(cx), y: r1(ty + 19) }, mk.text));
 		}
 
-		// what follows a finger or the pointer
 		const scrub = s("g", { class: "ck-scrub" });
 		const hair = s("line", { class: "ck-hair", y1: padT - 18, y2: bottom });
 		const dot = s("circle", { class: "ck-hair-dot", r: 7 });
@@ -586,6 +569,8 @@ body{margin:0}
 
 	function setScrub(i) {
 		if (i === ui.scrub) return;
+		cancelAnimationFrame(ui.count);
+		ui.count = 0;
 		ui.scrub = i;
 		paintScrub();
 		paintHero(false);
@@ -628,7 +613,6 @@ body{margin:0}
 		});
 	}
 
-	// ---------------------------------------------------------------- size changes
 	let resizeFrame = 0;
 	function onResize() {
 		cancelAnimationFrame(resizeFrame);
@@ -642,26 +626,32 @@ body{margin:0}
 	}
 	window.addEventListener("resize", onResize);
 
-	// ---------------------------------------------------------------- loading
 	let lastRead = 0;
 	let pending = 0;
 	let lastText = null;
+	let loads = 0;
+	let latest = 0;
 	async function load() {
+		const seq = ++loads;
 		lastRead = Date.now();
 		let txt;
 		let raw = null;
 		try {
 			const bridge = window.qorpera;
 			if (!bridge || typeof bridge.read !== "function") throw new Error("no bridge");
-			// the page puts the company's live values in place of the data's bindings
 			const res = await (typeof KIT.load === "function" ? KIT.load() : bridge.read(`apps/${KIT.app || ""}/${KIT.data || "curve.json"}`));
+			if (seq < latest) return;
 			txt = typeof res === "string" ? res : res && (res.text ?? (res.content && res.content.text) ?? res.content);
 			if (typeof txt !== "string") throw new Error("no text");
-			if (txt === lastText && ui.root) return;
+			if (txt === lastText && ui.root) {
+				latest = seq;
+				return;
+			}
 			raw = JSON.parse(txt);
 			const next = normalize(raw);
 			const first = !ui.shown;
 			const keep = ui.scrub;
+			latest = seq;
 			ui.model = next;
 			ui.scrub = keep !== null && keep < next.points.length ? keep : null;
 			lastText = txt;
@@ -669,8 +659,8 @@ body{margin:0}
 			ui.shown = true;
 			ui.lastH = window.innerHeight;
 		} catch {
+			if (seq < latest) return;
 			if (!ui.root) quiet((raw && isObj(raw.words) && cut(raw.words.empty, 60)) || WORDS.empty);
-			// a read that gave no text: keep what is shown, and read again ten seconds later, until a read works
 			if (typeof txt !== "string") {
 				clearTimeout(pending);
 				pending = setTimeout(load, 10000);
@@ -684,12 +674,11 @@ body{margin:0}
 	function start() {
 		ensureStyle();
 		load();
-		// a live value that moved: read again at once
 		if (typeof KIT.onLive === "function") KIT.onLive(load);
 		try {
 			if (window.qorpera && typeof window.qorpera.onChange === "function") window.qorpera.onChange(onChange);
-		} catch {
-			/* the frame may not offer it */
+		} catch (err) {
+			if (err) console.warn(err);
 		}
 	}
 	if (D.readyState === "loading") D.addEventListener("DOMContentLoaded", start, { once: true });

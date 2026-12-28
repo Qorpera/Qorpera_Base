@@ -1,6 +1,7 @@
 import { createVerify, generateKeyPairSync } from "node:crypto";
 import {
 	ENABLE_BANKING_ORIGIN,
+	EnableBankingApplicationInactive,
 	EnableBankingClient,
 	EnableBankingSessionEnded,
 } from "@qorpera/runtime/cloud-connector-enable-banking";
@@ -262,6 +263,15 @@ describe("the Enable Banking client", () => {
 		await expect(answer({ error: "EXPIRED_SESSION", message: "Session expired" }, 401)).rejects.toBeInstanceOf(
 			EnableBankingSessionEnded,
 		);
+		await expect(answer({ code: 403, message: "Application is not active" }, 403)).rejects.toSatisfy(
+			(error: unknown) =>
+				error instanceof EnableBankingApplicationInactive &&
+				error instanceof ConnectorRequestError &&
+				error.reason === "forbidden",
+		);
+		await expect(answer({ error: "APPLICATION_NOT_ACTIVE" }, 403)).rejects.toBeInstanceOf(
+			EnableBankingApplicationInactive,
+		);
 		await expect(answer({ error: "REVOKED_SESSION" }, 401)).rejects.toMatchObject({ code: "REVOKED_SESSION" });
 		await expect(answer({ error: "ASPSP_RATE_LIMIT_EXCEEDED" }, 429)).rejects.toMatchObject({
 			reason: "rate_limited",
@@ -272,14 +282,16 @@ describe("the Enable Banking client", () => {
 		await expect(answer("oops", 500)).rejects.toMatchObject({ reason: "provider_error" });
 	});
 
-	it("closes a session, and a session already gone counts as closed", async () => {
+	it("closes a session, and a session already gone counts as already_ended", async () => {
 		const closed = enableBanking((url, init) => {
 			expect(init?.method).toBe("DELETE");
 			expect(url.pathname).toBe("/sessions/s-1");
 			return json({}, 200);
 		});
-		await new EnableBankingClient(app, closed, () => now).closeSession("s-1", signal);
+		await expect(new EnableBankingClient(app, closed, () => now).closeSession("s-1", signal)).resolves.toBe("closed");
 		const gone = enableBanking(() => json({ error: "CLOSED_SESSION" }, 400));
-		await expect(new EnableBankingClient(app, gone, () => now).closeSession("s-1", signal)).resolves.toBeUndefined();
+		await expect(new EnableBankingClient(app, gone, () => now).closeSession("s-1", signal)).resolves.toBe(
+			"already_ended",
+		);
 	});
 });

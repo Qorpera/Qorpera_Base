@@ -4,7 +4,6 @@
 
 pub mod bridge;
 pub mod cache;
-pub mod command;
 pub mod data;
 pub mod frame;
 pub mod git;
@@ -14,6 +13,7 @@ pub mod link;
 pub mod local;
 pub mod lxd;
 pub mod mount;
+mod mux;
 pub mod peers;
 pub mod proto;
 pub mod re;

@@ -25,11 +25,8 @@ const runId = "30000000-0000-4000-8000-000000000001";
 const runnerId = "30000000-0000-4000-8000-000000000002";
 const computeIdentityId = "30000000-0000-4000-8000-000000000011";
 const companyId = "30000000-0000-4000-8000-000000000004";
-const secretBrokerCa = readFileSync(
-	new URL("../../../deploy/cloud-secret-broker/supabase-prod-ca-2021.crt", import.meta.url),
-	"utf-8",
-);
-const sha256 = (value: string | Buffer): string => createHash("sha256").update(value).digest("hex");
+const secretBrokerCa = readFileSync(new URL("../../runtime/test/fixtures/test-ca.crt", import.meta.url), "utf-8");
+const sha256Hex = (value: string | Buffer): string => createHash("sha256").update(value).digest("hex");
 const token = (): string => randomBytes(32).toString("base64url");
 /** The execution host's own credential (G2-3e): every database call of the service goes through its entry points. */
 const hostCredential = token();
@@ -171,6 +168,7 @@ interface Fixture {
 async function fixture(
 	options: {
 		slotCount?: number;
+		maxActiveRuns?: number;
 		epoch?: number;
 		codingCommand?: { origin: string; token: string };
 		companyData?: { origin: string; token: string; caCertificate: string; caSha256: string };
@@ -178,6 +176,7 @@ async function fixture(
 		warmIdleMs?: number;
 		folderSearch?: boolean;
 		surfaceFirst?: boolean;
+		claudeRuns?: boolean;
 		executionHostCredential?: string;
 		runnerIdFor?: (runId: string) => string;
 		onRpc?: (name: string, body: Record<string, unknown>) => Promise<void> | void;
@@ -188,7 +187,7 @@ async function fixture(
 	const runRoot = join(await root(), "run");
 	const identityRoot = join(await root(), "identities");
 	const masterKey = token();
-	const keySha256 = sha256(Buffer.from(masterKey, "base64url"));
+	const keySha256 = sha256Hex(Buffer.from(masterKey, "base64url"));
 	const epoch = options.epoch ?? 1;
 	const volume = join(identityRoot, computeIdentityId);
 	await mkdir(volume, { recursive: true, mode: 0o700 });
@@ -224,7 +223,7 @@ async function fixture(
 			origin: "https://broker.example.test",
 			runtimeToken: token(),
 			caCertificate: secretBrokerCa,
-			caSha256: sha256(secretBrokerCa),
+			caSha256: sha256Hex(secretBrokerCa),
 		},
 		network: "qorpera0",
 		recoveryVolumePrefix: "phql-a1-recovery-",
@@ -262,6 +261,7 @@ async function fixture(
 		runRoot,
 		identityRoot,
 		slotCount: options.slotCount ?? 4,
+		...(options.maxActiveRuns === undefined ? {} : { maxActiveRuns: options.maxActiveRuns }),
 		portBase: 20_000,
 		hostUnitPrefix: "qorpera-shared-run-host@",
 		runnerUnitPrefix: "qorpera-shared-runner@",
@@ -276,6 +276,7 @@ async function fixture(
 		nativeCompanyRuntime: runtime,
 		startTimeoutMs: 5000,
 		...(options.warmIdleMs === undefined ? {} : { warmIdleMs: options.warmIdleMs }),
+		...(options.claudeRuns !== undefined ? { claudeRuns: options.claudeRuns } : {}),
 		...(options.folderSearch ? { folderSearch: true } : {}),
 		executionHostCredential: options.executionHostCredential ?? hostCredential,
 	};
@@ -493,7 +494,7 @@ describe("shared execution provider backend", () => {
 			origin: "https://10.41.0.1:8481",
 			token: token(),
 			caCertificate: secretBrokerCa,
-			caSha256: sha256(secretBrokerCa),
+			caSha256: sha256Hex(secretBrokerCa),
 		};
 		const f = await fixture({ companyData: door });
 		await f.backend.acquire(runId, work(), new AbortController().signal);
@@ -607,10 +608,10 @@ describe("shared execution provider backend", () => {
 			p_provider_adapter: "native26-test",
 			p_instance_sha256: (f.rpc[1]?.body as { p_instance_sha256: string }).p_instance_sha256,
 			p_holder_kind: "exec_slot",
-			p_credential_sha256: sha256(identityToken),
+			p_credential_sha256: sha256Hex(identityToken),
 		});
 		expect(JSON.stringify(f.rpc)).not.toContain(identityToken);
-		expect(await journal(f)).toMatchObject({ credentials: { nativeIdentitySha256: sha256(identityToken) } });
+		expect(await journal(f)).toMatchObject({ credentials: { nativeIdentitySha256: sha256Hex(identityToken) } });
 		expect((await readFile(join(slotRun, "credentials", "qorpera-native-provider-master-key"), "utf-8")).trim()).toBe(
 			f.masterKey,
 		);
@@ -620,7 +621,7 @@ describe("shared execution provider backend", () => {
 			computeIdentityId,
 			companyId,
 			epoch: 1,
-			keySha256: sha256(Buffer.from(f.masterKey, "base64url")),
+			keySha256: sha256Hex(Buffer.from(f.masterKey, "base64url")),
 		});
 		expect(await readFile(join(slotRun, "credentials", "qorpera-office-native"), "utf-8")).toBe("");
 		expect(await readFile(join(slotRun, "credentials", "qorpera-coding-command"), "utf-8")).toBe("");
@@ -816,6 +817,26 @@ describe("shared execution provider backend", () => {
 		expect(((await journal(f, retry)) as { instanceSha256: string }).instanceSha256).not.toBe(firstMachine);
 	});
 
+	it("admits a run a Claude login pays for", async () => {
+		const f = await fixture();
+		const sponsor = { ...work().sponsor, provider: "anthropic", nativeHarness: "claude-code" };
+		const modelPolicy = { ...work().modelPolicy, provider: "anthropic", model: "claude-opus-5-6" };
+		await f.backend.acquire(runId, work({ sponsor, modelPolicy }), new AbortController().signal);
+		expect(await liveJournalNames(f)).toHaveLength(1);
+	});
+
+	it("leaves a Claude run to another host when this one lacks a part of the Claude Code box", async () => {
+		const f = await fixture({ claudeRuns: false });
+		const signal = new AbortController().signal;
+		const sponsor = { ...work().sponsor, provider: "anthropic", nativeHarness: "claude-code" };
+		const modelPolicy = { ...work().modelPolicy, provider: "anthropic", model: "claude-opus-5-6" };
+		const refused = await f.backend.acquire(runId, work({ sponsor, modelPolicy }), signal).catch((value) => value);
+		expect(refused).toMatchObject({ state: "deferred", reason: "NODE_NOT_PREFERRED" });
+		expect(f.provisioned).toBe(0);
+		await f.backend.acquire(runId, work(), signal);
+		expect(await liveJournalNames(f)).toHaveLength(1);
+	});
+
 	it("refuses work outside the governed native runtime", async () => {
 		const f = await fixture();
 		const signal = new AbortController().signal;
@@ -824,10 +845,21 @@ describe("shared execution provider backend", () => {
 			.catch((value) => value);
 		expect(review).toBeInstanceOf(ProviderAdmissionRefused);
 		expect(review).toMatchObject({ category: "admission_refused", state: "deferred", reason: "NODE_NOT_PREFERRED" });
-		const harness = await f.backend
-			.acquire(runId, work({ sponsor: { ...work().sponsor, nativeHarness: "claude-code" } }), signal)
-			.catch((value) => value);
-		expect(harness).toMatchObject({ category: "admission_refused", state: "deferred", reason: "NODE_NOT_PREFERRED" });
+		for (const payer of [
+			{ provider: "openai", nativeHarness: "claude-code" },
+			{ provider: "anthropic", nativeHarness: "codex-cli" },
+			{ provider: "google", nativeHarness: "codex-cli" },
+		]) {
+			const modelPolicy = { ...work().modelPolicy, provider: payer.provider };
+			const harness = await f.backend
+				.acquire(runId, work({ sponsor: { ...work().sponsor, ...payer }, modelPolicy }), signal)
+				.catch((value) => value);
+			expect(harness).toMatchObject({
+				category: "admission_refused",
+				state: "deferred",
+				reason: "NODE_NOT_PREFERRED",
+			});
+		}
 		expect(f.provisioned).toBe(0);
 		expect(await liveJournalNames(f)).toEqual([]);
 	});
@@ -1137,6 +1169,7 @@ describe("shared execution provider backend", () => {
 		expect(await readFile(join(f.runRoot, "slots", "0", "native-provider.env"), "utf8")).toContain(
 			"QORPERA_NATIVE_LOGIN_CUSTODY=vault",
 		);
+		expect(f.rpc.filter((call) => call.name === "qorpera_compute_identity_login_in_vault")).toHaveLength(1);
 	});
 
 	it("does not hold the service lock while units are stopping", async () => {
@@ -1332,7 +1365,7 @@ describe("warm conversations", () => {
 		const binds = f.rpc.filter((call) => call.name === "qorpera_bind_native_identity_credential");
 		expect(binds.map((call) => call.body.p_allocation_id)).toEqual([runId, secondRun]);
 		expect(binds[0]?.body.p_credential_sha256).not.toBe(binds[1]?.body.p_credential_sha256);
-		expect(binds[1]?.body.p_credential_sha256).toBe(sha256(identityToken));
+		expect(binds[1]?.body.p_credential_sha256).toBe(sha256Hex(identityToken));
 		const runnerConfig = JSON.parse(
 			await readFile(join(f.stateRoot, "slots", "0", "runner", "config.json"), "utf-8"),
 		);
@@ -1392,10 +1425,13 @@ describe("warm conversations", () => {
 		f.loginInVault = true;
 		const signal = new AbortController().signal;
 		await f.backend.acquire(runId, work(), signal);
+		expect(f.rpc.filter((call) => call.name === "qorpera_compute_identity_login_in_vault")).toHaveLength(1);
 		await finishRun(f);
 		expect(f.units.activeUnits.has(hostUnit(0))).toBe(true);
 		f.units.log.length = 0;
+		f.rpc.length = 0;
 		await f.backend.acquire(secondRun, work({ runId: secondRun, sourceId: secondRun }), signal);
+		expect(f.rpc.filter((call) => call.name === "qorpera_compute_identity_login_in_vault")).toHaveLength(1);
 		expect(f.units.log).toEqual([`start ${runnerUnit(0)}`]);
 		expect(
 			await readFile(join(f.runRoot, "slots", "0", "credentials", "qorpera-native-provider-master-key"), "utf8"),
@@ -1894,5 +1930,143 @@ describe("warm conversations", () => {
 
 		releaseKill();
 		await reconciling;
+	});
+
+	it("escalates an in-flight parking retirement when stop(revoked) races during runner stop and awaits full host termination", async () => {
+		const f = await fixture({ warmIdleMs: 300_000, slotCount: 2 });
+		const signal = new AbortController().signal;
+		const runner = await f.backend.acquire(runId, work(), signal);
+		f.units.activeUnits.delete(runnerUnit(0));
+
+		let enteredRunnerStop!: () => void;
+		let releaseRunnerStop!: () => void;
+		const runnerStopStarted = new Promise<void>((resolve) => {
+			enteredRunnerStop = resolve;
+		});
+		const runnerStopGate = new Promise<void>((resolve) => {
+			releaseRunnerStop = resolve;
+		});
+		const origStop = f.units.stop.bind(f.units);
+		f.units.stop = async (unit: string, stopSignal?: AbortSignal, waitMs?: number) => {
+			if (unit === runnerUnit(0)) {
+				enteredRunnerStop();
+				await runnerStopGate;
+			}
+			return origStop(unit, stopSignal, waitMs);
+		};
+
+		const reconciling = f.backend.reconcile(signal);
+		await runnerStopStarted;
+
+		let stopSettled = false;
+		const revoking = f.backend.stop(runner, "revoked", signal).then(() => {
+			stopSettled = true;
+		});
+		await delay(20);
+		expect(stopSettled).toBe(false);
+		expect(f.units.activeUnits.has(hostUnit(0))).toBe(true);
+
+		releaseRunnerStop();
+		await Promise.all([reconciling, revoking]);
+		expect(stopSettled).toBe(true);
+		expect(f.units.activeUnits.has(hostUnit(0))).toBe(false);
+		await expect(stat(join(f.stateRoot, "warm", "0.json"))).rejects.toThrow();
+		await expect(stat(join(f.runRoot, "slots", "0"))).rejects.toThrow();
+	});
+
+	it("escalates an in-flight parking retirement when stop(revoked) races during capacity release and never writes a warm slot", async () => {
+		let enteredRelease!: () => void;
+		let releaseRelease!: () => void;
+		const releaseStarted = new Promise<void>((resolve) => {
+			enteredRelease = resolve;
+		});
+		const releaseGate = new Promise<void>((resolve) => {
+			releaseRelease = resolve;
+		});
+		const f = await fixture({
+			warmIdleMs: 300_000,
+			slotCount: 2,
+			onRpc: async (name) => {
+				if (name === "qorpera_release_runtime_machine") {
+					enteredRelease();
+					await releaseGate;
+				}
+			},
+		});
+		const signal = new AbortController().signal;
+		const runner = await f.backend.acquire(runId, work(), signal);
+		f.units.activeUnits.delete(runnerUnit(0));
+
+		const reconciling = f.backend.reconcile(signal);
+		await releaseStarted;
+		expect(f.units.activeUnits.has(hostUnit(0))).toBe(true);
+
+		let stopSettled = false;
+		const revoking = f.backend.stop(runner, "revoked", signal).then(() => {
+			stopSettled = true;
+		});
+		await delay(20);
+		expect(stopSettled).toBe(false);
+
+		releaseRelease();
+		await Promise.all([reconciling, revoking]);
+		expect(stopSettled).toBe(true);
+		expect(f.units.activeUnits.has(hostUnit(0))).toBe(false);
+		await expect(stat(join(f.stateRoot, "warm", "0.json"))).rejects.toThrow();
+		await expect(stat(join(f.runRoot, "slots", "0"))).rejects.toThrow();
+	});
+
+	it("accepts up to 128 slots and rejects 129", async () => {
+		const max = await fixture({ slotCount: 128 });
+		expect(max.backend.slotCount).toBe(128);
+		await expect(fixture({ slotCount: 129 })).rejects.toThrow("Slot count is outside the supported range");
+	});
+
+	it("caps concurrent active runs at maxActiveRuns while preserving parked warm slots", async () => {
+		await expect(fixture({ slotCount: 4, maxActiveRuns: 0 })).rejects.toThrow(
+			"Max active runs is outside the supported range",
+		);
+		await expect(fixture({ slotCount: 4, maxActiveRuns: 5 })).rejects.toThrow(
+			"Max active runs is outside the supported range",
+		);
+
+		const f = await fixture({
+			slotCount: 4,
+			maxActiveRuns: 2,
+			warmIdleMs: 300_000,
+			runnerIdFor: (id) => id.replace(/^30000000/, "60000000"),
+		});
+		const signal = new AbortController().signal;
+		const run1 = "30000000-0000-4000-8000-0000000000c1";
+		const run2 = "30000000-0000-4000-8000-0000000000c2";
+		const run3 = "30000000-0000-4000-8000-0000000000c3";
+		const run4 = "30000000-0000-4000-8000-0000000000c4";
+
+		await f.backend.acquire(
+			run1,
+			work({ runId: run1, sourceId: run1, sessionId: "30000000-0000-4000-8000-0000000000d1" }),
+			signal,
+		);
+		await finishRun(f, 0);
+		expect(f.units.activeUnits.has(hostUnit(0))).toBe(true);
+
+		const w2 = work({ runId: run2, sourceId: run2, sessionId: "30000000-0000-4000-8000-0000000000d2" });
+		const w3 = work({ runId: run3, sourceId: run3, sessionId: "30000000-0000-4000-8000-0000000000d3" });
+		const w4 = work({ runId: run4, sourceId: run4, sessionId: "30000000-0000-4000-8000-0000000000d4" });
+		const r2 = await f.backend.acquire(run2, w2, signal);
+		await f.backend.acquire(run3, w3, signal);
+
+		await expect(f.backend.acquire(run4, w4, signal)).rejects.toMatchObject({
+			state: "deferred",
+			reason: "SANDBOX_CAPACITY_EXHAUSTED",
+		});
+		expect(f.units.activeUnits.has(hostUnit(0))).toBe(true);
+
+		const replay2 = await f.backend.acquire(run2, w2, signal);
+		expect(replay2.runnerId).toBe(r2.runnerId);
+
+		await finishRun(f, 1);
+		const r4 = await f.backend.acquire(run4, w4, signal);
+		expect(r4.runnerId).toBe(run4.replace(/^30000000/, "60000000"));
 	});
 });

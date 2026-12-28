@@ -6,6 +6,7 @@ import type {
 	CloudMemberDataWrite,
 } from "@qorpera/cloud-client/cloud-member-data";
 import { CLOUD_MEMBER_DATA_ZONE } from "@qorpera/cloud-client/cloud-member-data";
+import type { HostedProfileMember } from "../../cloud/types.ts";
 import { agentFigure } from "../../ui/avatar.ts";
 import { button, h, personAvatar, replace } from "../../ui/dom.ts";
 import { presentationDay, presentationLocale, presentationTimeZone, t, timeZoneOption } from "../../ui/preferences.ts";
@@ -21,13 +22,19 @@ const HEIGHT = 300;
 export type ChangesGroup = "agents" | "you" | "others";
 const GROUPS: readonly ChangesGroup[] = ["agents", "you", "others"];
 
+interface DatedWrite {
+	readonly write: CloudMemberDataWrite;
+	readonly day: string | null;
+}
+
 interface Read {
 	readonly database: string;
 	readonly zone: string;
+	readonly today: string;
 	zoneRefused: boolean;
 	readonly days: readonly string[];
 	readonly stop: AbortController;
-	writes: CloudMemberDataWrite[];
+	writes: DatedWrite[];
 	counts: readonly CloudMemberDataChangedDay[] | null | undefined;
 	next: string | undefined;
 	more: boolean;
@@ -37,6 +44,18 @@ interface Read {
 	failed: boolean;
 }
 
+interface ChartRefs {
+	readonly read: Read;
+	readonly values: readonly Record<ChangesGroup, number>[];
+	readonly marker: SVGPathElement;
+	readonly dot: HTMLElement;
+	readonly columns: readonly HTMLButtonElement[];
+	readonly picked: HTMLElement;
+	readonly firstLabel: HTMLElement;
+	readonly todayLabel: HTMLElement;
+	list: HTMLElement;
+}
+
 export type RowTitle = (database: string, table: string, key: Readonly<Record<string, unknown>>) => unknown;
 
 interface Who {
@@ -44,6 +63,29 @@ interface Who {
 	readonly you: boolean;
 	readonly group: ChangesGroup;
 	readonly figure: () => Element;
+}
+
+const numberFormats = new Map<string, Intl.NumberFormat>();
+const dateFormats = new Map<string, Intl.DateTimeFormat>();
+
+const locale = () => (presentationLocale() === "da" ? "da-DK" : "en-GB");
+
+function cachedNumberFormat(loc: string): Intl.NumberFormat {
+	let fmt = numberFormats.get(loc);
+	if (!fmt) {
+		fmt = new Intl.NumberFormat(loc);
+		numberFormats.set(loc, fmt);
+	}
+	return fmt;
+}
+
+function cachedDateFormat(key: string, create: () => Intl.DateTimeFormat): Intl.DateTimeFormat {
+	let fmt = dateFormats.get(key);
+	if (!fmt) {
+		fmt = create();
+		dateFormats.set(key, fmt);
+	}
+	return fmt;
 }
 
 function humanWords(name: string): string {
@@ -58,12 +100,10 @@ function listed(items: readonly string[]): string {
 
 function plainValue(value: unknown): string | undefined {
 	if (typeof value === "string") return value.length > 48 ? `${value.slice(0, 47)}…` : value;
-	if (typeof value === "number") return new Intl.NumberFormat(locale()).format(value);
+	if (typeof value === "number") return cachedNumberFormat(locale()).format(value);
 	if (typeof value === "boolean") return value ? t("Yes") : t("No");
 	return undefined;
 }
-
-const locale = () => (presentationLocale() === "da" ? "da-DK" : "en-GB");
 
 export function lastDays(today: string, count = DAYS): string[] {
 	const [year, month, day] = today.split("-").map(Number);
@@ -77,6 +117,21 @@ function dayDate(day: string): Date {
 	return new Date(Date.UTC(year ?? 1970, (month ?? 1) - 1, date ?? 1, 12));
 }
 
+function dayNameFor(read: Read, day: string, index: number, loc: string): string {
+	if (index === read.days.length - 1) return t("Today");
+	if (index === read.days.length - 2) return t("Yesterday");
+	const recent = index >= read.days.length - 7;
+	const fmt = cachedDateFormat(
+		`${loc}:day:${recent ? "weekday" : "dayMonth"}`,
+		() =>
+			new Intl.DateTimeFormat(
+				loc,
+				recent ? { weekday: "long", timeZone: "UTC" } : { day: "numeric", month: "long", timeZone: "UTC" },
+			),
+	);
+	return fmt.format(dayDate(day));
+}
+
 export class DataChanges {
 	readonly el = h("div", { class: "data-scroll data-changes" });
 	readonly #company: CompanyController;
@@ -85,6 +140,7 @@ export class DataChanges {
 	#database: CloudMemberDatabase | undefined;
 	#read: Read | undefined;
 	#day: string | undefined;
+	#chartRefs: ChartRefs | undefined;
 
 	constructor(company: CompanyController, calls: () => CompanyDataCalls, titleOf: RowTitle = () => undefined) {
 		this.#company = company;
@@ -94,16 +150,20 @@ export class DataChanges {
 
 	dispose(): void {
 		this.#read?.stop.abort();
+		this.#chartRefs = undefined;
 	}
 
 	open(database: CloudMemberDatabase): void {
 		this.#database = database;
 		this.#read?.stop.abort();
+		this.#chartRefs = undefined;
 		const zone = presentationTimeZone();
+		const validZone = CLOUD_MEMBER_DATA_ZONE.test(zone) ? zone : "";
 		const today = presentationDay(new Date(), timeZoneOption().timeZone);
 		this.#read = {
 			database: database.database,
-			zone: CLOUD_MEMBER_DATA_ZONE.test(zone) ? zone : "",
+			zone: validZone,
+			today,
 			zoneRefused: false,
 			days: lastDays(today),
 			stop: new AbortController(),
@@ -122,12 +182,25 @@ export class DataChanges {
 	}
 
 	show(database: CloudMemberDatabase): HTMLElement {
-		if (this.#read?.database !== database.database) this.open(database);
-		else {
+		const zone = presentationTimeZone();
+		const validZone = CLOUD_MEMBER_DATA_ZONE.test(zone) ? zone : "";
+		const today = presentationDay(new Date(), timeZoneOption().timeZone);
+		if (this.#read?.database !== database.database || this.#read.zone !== validZone || this.#read.today !== today) {
+			this.open(database);
+		} else {
 			this.#database = database;
 			this.#render();
 		}
 		return this.el;
+	}
+
+	#memberMap(): Map<string, HostedProfileMember> {
+		const members = this.#company.store.get().team?.members;
+		const map = new Map<string, HostedProfileMember>();
+		if (members) {
+			for (const member of members) map.set(member.userId, member);
+		}
+		return map;
 	}
 
 	async #page(read: Read): Promise<void> {
@@ -146,7 +219,13 @@ export class DataChanges {
 			);
 			if (read.stop.signal.aborted) return;
 			if (read.pages === 0) read.counts = page.days;
-			read.writes.push(...page.writes);
+			const zone = read.zone || undefined;
+			for (const write of page.writes) {
+				read.writes.push({
+					write,
+					day: write.at === null ? null : presentationDay(new Date(write.at), zone),
+				});
+			}
 			read.next = page.next;
 			read.more = page.more;
 			read.pages++;
@@ -168,28 +247,27 @@ export class DataChanges {
 		read.loading = false;
 		if (this.#read !== read) return;
 		if (this.#day === undefined) this.#day = this.#latest(read);
+		this.#render();
 		if (!read.failed && this.#wants(read) && read.followed < FOLLOW_PAGES) {
 			void this.#page(read);
-			return;
 		}
-		this.#render();
 	}
 
 	#wants(read: Read): boolean {
 		if (!read.more || this.#day === undefined) return false;
-		const oldest = read.writes
-			.map((write) => write.at)
-			.filter((at): at is string => at !== null)
-			.at(-1);
-		return oldest === undefined || this.#dayOf(oldest, read) >= this.#day;
-	}
-
-	#dayOf(at: string, read: Read): string {
-		return presentationDay(new Date(at), read.zone || undefined);
+		let oldest: string | undefined;
+		for (let i = read.writes.length - 1; i >= 0; i--) {
+			const day = read.writes[i]?.day;
+			if (day !== null && day !== undefined) {
+				oldest = day;
+				break;
+			}
+		}
+		return oldest === undefined || oldest >= this.#day;
 	}
 
 	#latest(read: Read): string {
-		const totals = this.#totals(read);
+		const totals = this.#totals(read, this.#memberMap());
 		for (let index = read.days.length - 1; index >= 0; index--) {
 			const day = read.days[index] ?? "";
 			if (GROUPS.some((group) => (totals.get(day)?.[group] ?? 0) > 0)) return day;
@@ -197,10 +275,9 @@ export class DataChanges {
 		return read.days.at(-1) ?? "";
 	}
 
-	#who(by: CloudMemberDataWrite["by"], id: string | null): Who {
-		const state = this.#company.store.get();
+	#who(by: CloudMemberDataWrite["by"], id: string | null, membersById: ReadonlyMap<string, HostedProfileMember>): Who {
 		const me = this.#company.userId;
-		const member = id ? state.team?.members.find((one) => one.userId === id) : undefined;
+		const member = id ? membersById.get(id) : undefined;
 		const agent = id && by !== "member" ? this.#company.staffById(id) : undefined;
 		if (id && id === me && (by === "member" || by === "step"))
 			return {
@@ -240,22 +317,29 @@ export class DataChanges {
 		return { name: t("Someone"), you: false, group: "others", figure: () => personAvatar("?", id ?? "") };
 	}
 
-	#totals(read: Read): Map<string, Record<ChangesGroup, number>> {
+	#totals(
+		read: Read,
+		membersById: ReadonlyMap<string, HostedProfileMember>,
+	): Map<string, Record<ChangesGroup, number>> {
 		const totals = new Map<string, Record<ChangesGroup, number>>();
 		const add = (day: string, group: ChangesGroup, rows: number) => {
 			const now = totals.get(day) ?? { agents: 0, you: 0, others: 0 };
 			now[group] += rows;
 			totals.set(day, now);
 		};
-		if (read.counts) for (const one of read.counts) add(one.day, this.#who(one.by, one.id).group, one.rows);
-		else
-			for (const write of read.writes)
-				if (write.at)
+		if (read.counts) {
+			for (const one of read.counts) add(one.day, this.#who(one.by, one.id, membersById).group, one.rows);
+		} else {
+			for (const entry of read.writes) {
+				if (entry.day !== null) {
 					add(
-						this.#dayOf(write.at, read),
-						this.#who(write.by, write.id).group,
-						write.tables.reduce((sum, table) => sum + table.rows, 0),
+						entry.day,
+						this.#who(entry.write.by, entry.write.id, membersById).group,
+						entry.write.tables.reduce((sum, table) => sum + table.rows, 0),
 					);
+				}
+			}
+		}
 		return totals;
 	}
 
@@ -275,12 +359,13 @@ export class DataChanges {
 	}
 
 	sentence(write: CloudMemberDataWrite): string {
+		const fmt = cachedNumberFormat(locale());
 		const parts = write.tables.map((table) => {
 			const name = humanWords(table.table);
 			const lines = write.lines.filter((line) => line.table === table.table && line.op === table.op);
 			const line = table.rows === 1 && lines.length === 1 ? lines[0] : undefined;
 			const thing = this.#thing(table.table, line);
-			const count = new Intl.NumberFormat(locale()).format(table.rows);
+			const count = fmt.format(table.rows);
 			if (table.op === "add") {
 				if (table.rows > 1) return t("added {count} rows to {table}", { count, table: name });
 				return thing && line?.after
@@ -322,6 +407,7 @@ export class DataChanges {
 	#render(): void {
 		const active = document.activeElement;
 		const focus = active instanceof HTMLElement && this.el.contains(active) ? active.dataset.focusKey : undefined;
+		this.#chartRefs = undefined;
 		replace(this.el, ...this.#content());
 		if (focus !== undefined)
 			[...this.el.querySelectorAll<HTMLElement>("[data-focus-key]")]
@@ -355,16 +441,17 @@ export class DataChanges {
 					button(t("Try again"), () => this.#database && this.open(this.#database)),
 				),
 			];
-		const totals = this.#totals(read);
+		const membersById = this.#memberMap();
+		const totals = this.#totals(read, membersById);
+		const daySet = new Set(read.days);
 		const shown = GROUPS.filter((group) => read.days.some((day) => (totals.get(day)?.[group] ?? 0) > 0));
-		if (
-			shown.length === 0 &&
-			!read.writes.some((write) => write.at && read.days.includes(this.#dayOf(write.at, read)))
-		)
+		if (shown.length === 0 && !read.writes.some((entry) => entry.day !== null && daySet.has(entry.day)))
 			return [
 				head(null),
 				h("p", { class: "data-changes-quiet data-changes-none" }, t("Nothing has changed in the last two weeks.")),
 			];
+		const list = this.#list(read, membersById);
+		const chart = this.#chart(read, totals, list);
 		return [
 			head(
 				shown.length > 0
@@ -382,8 +469,8 @@ export class DataChanges {
 						)
 					: null,
 			),
-			this.#chart(read, totals),
-			this.#list(read),
+			chart,
+			list,
 		];
 	}
 
@@ -398,7 +485,28 @@ export class DataChanges {
 		);
 	}
 
-	#chart(read: Read, totals: Map<string, Record<ChangesGroup, number>>): HTMLElement {
+	#chart(read: Read, totals: Map<string, Record<ChangesGroup, number>>, list: HTMLElement): HTMLElement {
+		const loc = locale();
+		const numFmt = cachedNumberFormat(loc);
+		const fullDayFmt = cachedDateFormat(
+			`${loc}:fullDay`,
+			() =>
+				new Intl.DateTimeFormat(loc, {
+					weekday: "long",
+					day: "numeric",
+					month: "long",
+					timeZone: "UTC",
+				}),
+		);
+		const dayMonthFmt = cachedDateFormat(
+			`${loc}:dayMonth`,
+			() =>
+				new Intl.DateTimeFormat(loc, {
+					day: "numeric",
+					month: "long",
+					timeZone: "UTC",
+				}),
+		);
 		const values = read.days.map((day) => totals.get(day) ?? { agents: 0, you: 0, others: 0 });
 		const peak = Math.max(1, ...values.map((one) => one.agents + one.you + one.others));
 		const x = (index: number) => (index * WIDTH) / (read.days.length - 1);
@@ -423,34 +531,15 @@ export class DataChanges {
 			svg.append(area);
 		}
 		const chosen = Math.max(0, read.days.indexOf(this.#day ?? ""));
-		const top = values[chosen] ?? { agents: 0, you: 0, others: 0 };
-		const at = (x(chosen) / WIDTH) * 100;
-		const height = (y(top.agents + top.you + top.others) / HEIGHT) * 100;
 		const marker = document.createElementNS(SVG, "path");
-		marker.setAttribute("d", `M${x(chosen)} ${y(top.agents + top.you + top.others)}V${HEIGHT}`);
 		marker.setAttribute("class", "data-changes-marker");
 		marker.setAttribute("vector-effect", "non-scaling-stroke");
 		svg.append(marker);
-		const dayName = (day: string, index: number) => {
-			if (index === read.days.length - 1) return t("Today");
-			if (index === read.days.length - 2) return t("Yesterday");
-			return dayDate(day).toLocaleDateString(
-				locale(),
-				index >= read.days.length - 7
-					? { weekday: "long", timeZone: "UTC" }
-					: { day: "numeric", month: "long", timeZone: "UTC" },
-			);
-		};
 		const columns = read.days.map((day, index) => {
 			const sum = (values[index]?.agents ?? 0) + (values[index]?.you ?? 0) + (values[index]?.others ?? 0);
 			const label = t("{day}: {count} changes", {
-				day: dayDate(day).toLocaleDateString(locale(), {
-					weekday: "long",
-					day: "numeric",
-					month: "long",
-					timeZone: "UTC",
-				}),
-				count: new Intl.NumberFormat(locale()).format(sum),
+				day: fullDayFmt.format(dayDate(day)),
+				count: numFmt.format(sum),
 			});
 			const one = h("button", {
 				type: "button",
@@ -464,21 +553,14 @@ export class DataChanges {
 			one.style.setProperty("--at", String(index / (read.days.length - 1)));
 			return one;
 		});
-		const edge = chosen < 3 ? "is-start" : chosen > read.days.length - 4 ? "is-end" : "";
-		const picked = h(
-			"span",
-			{ class: `data-changes-picked ${edge}`.trim() },
-			dayName(read.days[chosen] ?? "", chosen),
-		);
-		picked.style.setProperty("--at", `${at}%`);
+		const picked = h("span", { class: "data-changes-picked" });
 		const dot = h("span", { class: "data-changes-dot", "aria-hidden": "true" });
-		dot.style.setProperty("--at", `${at}%`);
-		dot.style.setProperty("--top", `${height}%`);
-		const first = dayDate(read.days[0] ?? "").toLocaleDateString(locale(), {
-			day: "numeric",
-			month: "long",
-			timeZone: "UTC",
-		});
+		const first = dayMonthFmt.format(dayDate(read.days[0] ?? ""));
+		const firstLabel = h("span", { class: "data-changes-first" }, first);
+		const todayLabel = h("span", { class: "data-changes-today" }, t("Today"));
+		const refs: ChartRefs = { read, values, marker, dot, columns, picked, firstLabel, todayLabel, list };
+		this.#chartRefs = refs;
+		this.#syncChartSelection(refs, chosen, loc);
 		return h(
 			"div",
 			{ class: "data-changes-chart" },
@@ -489,14 +571,31 @@ export class DataChanges {
 				dot,
 				...columns,
 			),
-			h(
-				"div",
-				{ class: "data-changes-axis", "aria-hidden": "true" },
-				chosen < 3 ? null : h("span", { class: "data-changes-first" }, first),
-				picked,
-				chosen > read.days.length - 4 ? null : h("span", { class: "data-changes-today" }, t("Today")),
-			),
+			h("div", { class: "data-changes-axis", "aria-hidden": "true" }, firstLabel, picked, todayLabel),
 		);
+	}
+
+	#syncChartSelection(refs: ChartRefs, chosen: number, loc = locale()): void {
+		const { read, values, marker, dot, columns, picked, firstLabel, todayLabel } = refs;
+		const peak = Math.max(1, ...values.map((one) => one.agents + one.you + one.others));
+		const x = (index: number) => (index * WIDTH) / (read.days.length - 1);
+		const y = (value: number) => HEIGHT - (value / peak) * (HEIGHT - 24);
+		const top = values[chosen] ?? { agents: 0, you: 0, others: 0 };
+		const total = top.agents + top.you + top.others;
+		const at = (x(chosen) / WIDTH) * 100;
+		const height = (y(total) / HEIGHT) * 100;
+		marker.setAttribute("d", `M${x(chosen)} ${y(total)}V${HEIGHT}`);
+		dot.style.setProperty("--at", `${at}%`);
+		dot.style.setProperty("--top", `${height}%`);
+		const edge = chosen < 3 ? "is-start" : chosen > read.days.length - 4 ? "is-end" : "";
+		picked.className = `data-changes-picked ${edge}`.trim();
+		picked.textContent = dayNameFor(read, read.days[chosen] ?? "", chosen, loc);
+		picked.style.setProperty("--at", `${at}%`);
+		firstLabel.hidden = chosen < 3;
+		todayLabel.hidden = chosen > read.days.length - 4;
+		for (let i = 0; i < columns.length; i++) {
+			columns[i]?.setAttribute("aria-pressed", String(i === chosen));
+		}
 	}
 
 	#choose(day: string): void {
@@ -505,25 +604,37 @@ export class DataChanges {
 		const read = this.#read;
 		if (read) read.followed = 0;
 		if (read && !read.loading && this.#wants(read)) void this.#page(read);
+		if (read && this.#chartRefs && this.#chartRefs.read === read && this.#chartRefs.list.isConnected) {
+			const chosen = Math.max(0, read.days.indexOf(day));
+			this.#syncChartSelection(this.#chartRefs, chosen);
+			const nextList = this.#list(read, this.#memberMap());
+			this.#chartRefs.list.replaceWith(nextList);
+			this.#chartRefs.list = nextList;
+			return;
+		}
 		this.#render();
 	}
 
-	#list(read: Read): HTMLElement {
+	#list(read: Read, membersById: ReadonlyMap<string, HostedProfileMember>): HTMLElement {
 		const day = this.#day;
-		const writes = read.writes.filter((write) => write.at !== null && this.#dayOf(write.at, read) === day);
+		const writes = read.writes.filter((entry) => entry.day === day);
 		const waiting = this.#wants(read);
-		const time = (at: string) =>
-			new Date(at).toLocaleTimeString(locale(), {
-				hour: "2-digit",
-				minute: "2-digit",
-				...(read.zone ? { timeZone: read.zone } : {}),
-			});
+		const loc = locale();
+		const timeFmt = cachedDateFormat(
+			`${loc}:time:${read.zone}`,
+			() =>
+				new Intl.DateTimeFormat(loc, {
+					hour: "2-digit",
+					minute: "2-digit",
+					...(read.zone ? { timeZone: read.zone } : {}),
+				}),
+		);
+		const [before, after] = t("You {did}").split("{did}");
 		return h(
 			"div",
 			{ class: "data-changes-list" },
-			...writes.map((write) => {
-				const who = this.#who(write.by, write.id);
-				const [before, after] = t("You {did}").split("{did}");
+			...writes.map(({ write }) => {
+				const who = this.#who(write.by, write.id, membersById);
 				const via = write.by !== "step" && write.via && write.via !== "list" ? humanWords(write.via) : undefined;
 				return h(
 					"div",
@@ -537,7 +648,9 @@ export class DataChanges {
 							: [h("b", null, who.name), " ", this.sentence(write)],
 						via ? h("span", { class: "data-changes-via" }, ` · ${via}`) : null,
 					),
-					write.at ? h("time", { class: "data-changes-time", datetime: write.at }, time(write.at)) : null,
+					write.at
+						? h("time", { class: "data-changes-time", datetime: write.at }, timeFmt.format(new Date(write.at)))
+						: null,
 				);
 			}),
 			writes.length === 0 && !waiting && !read.loading
@@ -562,7 +675,17 @@ export class DataChanges {
 					)
 				: null,
 			read.failed && read.pages > 0
-				? h("p", { class: "data-changes-quiet", role: "alert" }, t("What changed can't be read just now"))
+				? h(
+						"div",
+						{ class: "data-changes-trouble", role: "alert" },
+						h("p", { class: "data-changes-quiet" }, t("What changed can't be read just now")),
+						button(t("Try again"), () => {
+							read.failed = false;
+							read.followed = 0;
+							void this.#page(read);
+							this.#render();
+						}),
+					)
 				: null,
 		);
 	}

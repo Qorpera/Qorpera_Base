@@ -4,7 +4,12 @@ import { profileA } from "./fixtures.ts";
 
 describe("company routes", () => {
 	it("opens the company home for a section it does not know", () => {
-		for (const section of ["nowhere", "nowhere/00000000-0000-4000-8000-000000000001"])
+		for (const section of [
+			"missions",
+			"missions/old-link",
+			"nowhere",
+			"nowhere/00000000-0000-4000-8000-000000000001",
+		])
 			expect(parseRoute(`#/c/${profileA.profileId}/${section}`)).toEqual({
 				name: "company",
 				profileId: profileA.profileId,

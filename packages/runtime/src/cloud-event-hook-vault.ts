@@ -21,27 +21,7 @@ import {
 	vaultRefused,
 	withCaptureRetries,
 } from "./cloud-vault-capture.ts";
-
-/* Signed hooks' secrets in the vault (E3b-2; deploy/first-node/RUNTIME-COMPANY-FOLDER-EVENTS.md §5.7). The runtime
- * sends an agent's manage_hook create of a GitHub or HMAC hook here, with the run's binding; the vault makes the
- * hook's signing secret, seals it under the company's key and opens the hook with it in one database step
- * (qorpera_folder_open_signed_hook, 20260930160000). The secret never leaves the vault: the answer is the hook's
- * receipt, as manage_hook's host path gives it, or the database's refusal in its own words. Every other failure is
- * the broker's plain refusal, which the runtime asks again with the same operation key (a replay answers from the
- * receipt and stores nothing).
- *
- * The secret goes to the sender's settings page only as A1's account values go (E3b-3): an agent's computer_browser
- * vault_fill of the hook, already begun as an effect receipt, has the vault read the secret
- * (qorpera_fill_event_hook_secret) and seal it to the boot key of the computer the run's screen lease holds, for that
- * one call and the hook's site alone (cloud-company-account-fill-box.ts).
- *
- * Stripe makes a hook's secret itself (E3c-2, §5.8). The vault opens a Stripe hook with no secret, only the id the
- * secret will have and the public half of the hook's capture key, which the vault derives from the company's key and
- * never stores (qorpera_folder_open_stripe_hook, 20260930344000). An agent's computer_browser vault_capture has the
- * office read the secret off Stripe's page and seal it to that key (cloud-event-hook-capture-box.ts); the native host
- * relays the sealed box here, and the vault opens it, keeps the version it holds when the page shows the same secret,
- * or seals the new one as the next version. A capture key made under an older broker authority or company key is made
- * again first (rekey). */
+import { cloudVaultDatabaseBusy } from "./cloud-vault-database-failure.ts";
 
 export const EVENT_HOOK_REQUEST_SCHEMA = "qorpera.event-hook-request/v1";
 export const EVENT_HOOK_FILL_REQUEST_SCHEMA = "qorpera.event-hook-fill-request/v1";
@@ -56,29 +36,23 @@ const CAPTURE_CONTEXT_SCHEMA = "qorpera.event-hook-capture-context/v1";
 const CAPTURE_STORED_SCHEMA = "qorpera.event-hook-capture-stored/v1";
 const CAPTURE_ANSWER_SCHEMA = "qorpera.event-hook-capture-answer/v1";
 const REKEY_ANSWER_SCHEMA = "qorpera.event-hook-rekey-answer/v1";
-/** The only page a Stripe hook's secret is read on (the database holds the hook to it). */
 const STRIPE_SITE = "dashboard.stripe.com";
 const KEY_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const SHA256 = /^[0-9a-f]{64}$/;
-/** As manage_hook takes it (E3a). */
 const OPERATION_KEY = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,191}$/;
 
-/** One manage_hook create of a signed hook, as the runtime checked it. The database checks it again. */
 export interface EventHookCreate {
 	readonly action: "create";
 	readonly kind: "hook";
 	readonly name: string;
 	readonly purpose: string;
 	readonly proof: "github" | "hmac-sha256" | "stripe";
-	/** Where the vault may type the secret: github.com for a GitHub hook unless named, and named for an HMAC hook.
-	 * A Stripe hook's is read on dashboard.stripe.com, named or not. */
 	readonly site?: string;
 	readonly maxBodyBytes?: number;
 	readonly perMinute?: number;
 	readonly operationKey: string;
 }
 
-/** A Stripe hook's capture key made again under the broker's current authority and company key (E3c-2). */
 export interface EventHookRekey {
 	readonly action: "rekey";
 	readonly hook: string;
@@ -95,12 +69,10 @@ export interface EventHookRefusal {
 	readonly message: string;
 }
 
-/** The hook's receipt, as manage_hook's host path answers it; the runtime checks it as it checks that path's. */
 export type EventHookReceipt = Readonly<Record<string, unknown>>;
 
 export type EventHookAnswer = EventHookReceipt | EventHookRekeyAnswer | EventHookRefusal;
 
-/** What the opening sealed into the envelope's associated data and stores beside it. */
 export interface EventHookOpening {
 	readonly secretId: string;
 	readonly companyId: string;
@@ -110,39 +82,30 @@ export interface EventHookOpening {
 	readonly envelopeSha256: string;
 }
 
-/** One `computer_browser` `vault_fill` of a hook's secret in an agent's run, as the native host began it (E3b-3). */
 export interface EventHookFillRequest {
 	readonly binding: CloudNativeToolBinding;
 	readonly receiptId: string;
-	/** The receipt's downstream idempotency key; the database keeps its SHA-256. */
 	readonly idempotencyKey: string;
-	/** The call's operation envelope, exactly as the receipt's input digest was taken of it. */
 	readonly envelope: string;
 }
 
-/** The secret sealed to the computer's boot key; only that office service opens it. */
 export interface EventHookFillAnswer {
 	readonly schema: typeof FILL_ANSWER_SCHEMA;
 	readonly box: Readonly<Record<string, string>>;
 }
 
-/** What a Stripe hook's opening stores instead of an envelope: the id its secret will have and the capture key. */
 export interface EventHookStripeOpening {
 	readonly secretId: string;
 	readonly companyId: string;
 	readonly environmentId: string;
 	readonly keyId: string;
-	/** The public half of the hook's capture key (32 raw bytes, base64url); the vault derives the private half. */
 	readonly capturePublicKey: string;
 }
 
-/** One `computer_browser` `vault_capture` of a Stripe hook's secret, as the native host relays it after the office
- * read the secret and sealed it (E3c-2). The call is identified as a fill's is. */
 export interface EventHookCaptureRequest extends EventHookFillRequest {
 	readonly box: Readonly<Record<string, string>>;
 }
 
-/** The version a capture sealed, as the vault stores it for this call. */
 export interface EventHookCaptureVersion {
 	readonly secretId: string;
 	readonly version: number;
@@ -153,24 +116,19 @@ export interface EventHookCaptureVersion {
 	readonly envelopeSha256: string;
 }
 
-/** Which version of the hook's secret the vault holds after a capture. */
 export interface EventHookCaptureAnswer {
 	readonly schema: typeof CAPTURE_ANSWER_SCHEMA;
 	readonly hook: string;
 	readonly version: number;
-	/** The page showed the secret the vault already held: nothing was stored. */
 	readonly unchanged: boolean;
 }
 
 export interface EventHookRekeyAnswer {
 	readonly schema: typeof REKEY_ANSWER_SCHEMA;
 	readonly hook: string;
-	/** False when the stored key was already current. */
 	readonly replaced: boolean;
 }
 
-/** The broker-role database calls (supabase migration 20260930160000; the Stripe calls 20260930344000, which a
- * broker without them refuses). */
 export interface EventHookAuthority {
 	describeSignedHook(binding: CloudNativeToolBinding, signal: AbortSignal): Promise<unknown>;
 	openSignedHook(
@@ -204,8 +162,6 @@ export interface EventHookAuthority {
 
 type EventHookCaptureAuthority = Required<EventHookAuthority>;
 
-/** A signed hook's create as the runtime sends it; anything else is refused. The bounds are loose: the database
- * refuses what breaks its rules, in words the model reads. */
 export function parseEventHookRequest(value: unknown): EventHookRequest {
 	const input = parseClosedRecord(value, "Event hook request", ["schema", "binding", "request"]);
 	if (input.schema !== EVENT_HOOK_REQUEST_SCHEMA) throw new Error("Event hook request is malformed");
@@ -248,7 +204,6 @@ export function parseEventHookRequest(value: unknown): EventHookRequest {
 	};
 }
 
-/** The vault's answer, as the runtime reads it: a create's receipt, a rekey's answer or a refusal, nothing else. */
 export function parseEventHookAnswer(value: unknown): EventHookAnswer {
 	const input = parseRecord(value, "Event hook answer");
 	if (input.schema === REKEY_ANSWER_SCHEMA) {
@@ -272,12 +227,10 @@ export function parseEventHookAnswer(value: unknown): EventHookAnswer {
 	return input;
 }
 
-/** The answer of this file's refusal schema, or none. */
 export function isEventHookRefusal(answer: EventHookAnswer): answer is EventHookRefusal {
 	return answer.schema === REFUSAL_SCHEMA;
 }
 
-/** A fill request as the runtime sends it; anything else is refused. */
 export function parseEventHookFillRequest(value: unknown): EventHookFillRequest {
 	const input = parseClosedRecord(value, "Event hook fill request", [
 		"schema",
@@ -295,7 +248,6 @@ export function parseEventHookFillRequest(value: unknown): EventHookFillRequest 
 	};
 }
 
-/** The vault's answer to a fill, as the runtime reads it: a sealed box or a refusal. */
 export function parseEventHookFillAnswer(value: unknown): EventHookFillAnswer | EventHookRefusal {
 	const input = parseRecord(value, "Event hook fill answer");
 	if (input.schema === REFUSAL_SCHEMA) return parseEventHookAnswer(input) as EventHookRefusal;
@@ -313,7 +265,6 @@ export function parseEventHookFillAnswer(value: unknown): EventHookFillAnswer | 
 	return { schema: FILL_ANSWER_SCHEMA, box: out };
 }
 
-/** A capture as the native host relays it; anything else is refused. The box is opened, and checked, by the vault. */
 export function parseEventHookCaptureRequest(value: unknown): EventHookCaptureRequest {
 	const input = parseClosedRecord(value, "Event hook capture request", [
 		"schema",
@@ -342,7 +293,6 @@ export function parseEventHookCaptureRequest(value: unknown): EventHookCaptureRe
 	};
 }
 
-/** The vault's answer to a capture, as the runtime reads it: the version it holds, or a refusal. */
 export function parseEventHookCaptureAnswer(value: unknown): EventHookCaptureAnswer | EventHookRefusal {
 	const input = parseRecord(value, "Event hook capture answer");
 	if (input.schema === REFUSAL_SCHEMA) return parseEventHookAnswer(input) as EventHookRefusal;
@@ -367,7 +317,6 @@ interface CaptureKey {
 	readonly replaced?: boolean;
 }
 
-/** What the database answers for a hook's capture key: describe's, or replace's with `replaced`. */
 function captureKey(value: unknown, hookId: string): CaptureKey {
 	const input = parseClosedRecord(
 		value,
@@ -398,7 +347,6 @@ function captureKey(value: unknown, hookId: string): CaptureKey {
 interface CaptureContext {
 	readonly hookId: string;
 	readonly secretId: string;
-	/** The version a new value is stored as. */
 	readonly version: number;
 	readonly companyId: string;
 	readonly environmentId: string;
@@ -406,13 +354,10 @@ interface CaptureContext {
 	readonly receiptId: string;
 	readonly companyComputerId: string;
 	readonly computerGeneration: number;
-	/** The version the vault holds, sealed under this broker's key; none while it is held (E3c-4) or before the first. */
 	readonly current?: HeldVersion;
-	/** This call stored its value already. */
 	readonly captured?: { readonly version: number };
 }
 
-/** What the database answers for a capture; a held version's envelope is checked against its digest. */
 function captureContext(value: unknown): CaptureContext {
 	const input = parseClosedRecord(
 		value,
@@ -487,7 +432,6 @@ interface FillContext {
 	readonly fillPublicKey: string;
 }
 
-/** What the database answers for a fill; the envelope is checked against its digest. */
 function fillContext(value: unknown): FillContext {
 	const input = parseClosedRecord(value, "Event hook fill context", [
 		"schema",
@@ -508,7 +452,6 @@ function fillContext(value: unknown): FillContext {
 		"fillPublicKey",
 	]);
 	const { site, keyId, encryptedEnvelopeBase64, envelopeSha256, fillPublicKey } = input;
-	// PostgreSQL's encode(…, 'base64') breaks lines every 76 characters; the line breaks carry nothing.
 	const base64 = typeof encryptedEnvelopeBase64 === "string" ? encryptedEnvelopeBase64.replace(/\n/g, "") : null;
 	if (
 		input.schema !== FILL_CONTEXT_SCHEMA ||
@@ -567,7 +510,6 @@ function captureAnswer(hook: string, version: number, unchanged: boolean): Event
 	return { schema: CAPTURE_ANSWER_SCHEMA, hook, version, unchanged };
 }
 
-/** The store's answer: this call's version, stored now or by its first attempt. */
 function storedAnswer(value: unknown, context: CaptureContext): EventHookCaptureAnswer {
 	const input = parseClosedRecord(value, "Event hook capture", [
 		"schema",
@@ -611,18 +553,15 @@ export class EventHookVault {
 		this.#now = options.now ?? Date.now;
 	}
 
-	/**
-	 * One vault_fill of a hook's secret (E3b-3): the secret sealed to the boot key of the computer the run's screen
-	 * lease holds, for this tool call and the hook's site; or the database's refusal. The secret is never in an
-	 * answer, a log or an error.
-	 */
 	async fill(request: EventHookFillRequest, signal: AbortSignal): Promise<EventHookFillAnswer | EventHookRefusal> {
 		try {
 			return await this.#fill(request, signal);
 		} catch (error) {
 			const refused = refusal(error);
 			if (refused) return refused;
-			throw new Error("Event hook fill unconfirmed");
+			throw cloudVaultDatabaseBusy(error)
+				? new Error("Event hook fill unconfirmed", { cause: error })
+				: new Error("Event hook fill unconfirmed");
 		}
 	}
 
@@ -644,7 +583,6 @@ export class EventHookVault {
 						? fields[EVENT_HOOK_SECRET_FIELD]
 						: undefined;
 					if (typeof secret !== "string") throw new Error("Event hook secret is malformed");
-					// Typed only on the hook's own site: the sender's settings page.
 					return sealCompanyAccountFill(
 						{ value: secret, hosts: [context.site] },
 						context.fillPublicKey,
@@ -666,12 +604,6 @@ export class EventHookVault {
 		}
 	}
 
-	/**
-	 * One vault_capture of a Stripe hook's secret (E3c-2): the version the vault holds after it, or the database's
-	 * refusal. The box opens only for this call's computer, boot and hook; the secret is never in an answer, a log or
-	 * an error. A call asked again answers what it stored. A store that met another capture of the hook (40003: the
-	 * version it read is no longer the next) reads again for the same receipt and box, a few times, never the page.
-	 */
 	async capture(
 		request: EventHookCaptureRequest,
 		signal: AbortSignal,
@@ -681,7 +613,9 @@ export class EventHookVault {
 		} catch (error) {
 			const refused = refusal(error);
 			if (refused) return refused;
-			throw new Error("Event hook capture unconfirmed");
+			throw cloudVaultDatabaseBusy(error)
+				? new Error("Event hook capture unconfirmed", { cause: error })
+				: new Error("Event hook capture unconfirmed");
 		}
 	}
 
@@ -740,7 +674,6 @@ export class EventHookVault {
 					this.#now(),
 				)
 				.catch((error: unknown) => {
-					// Read too long before it reached the vault: the model reads it off the page again.
 					if (error instanceof Error && error.message === "Hook capture expired")
 						throw vaultRefused("55000", "The signing secret was read too long ago; read it off the page again");
 					throw error;
@@ -750,8 +683,6 @@ export class EventHookVault {
 		}
 	}
 
-	/** One signed manage_hook create, or a Stripe hook's rekey: the hook's receipt or the rekey's answer, or the
-	 * database's refusal the runtime reads. */
 	async handle({ binding, request }: EventHookRequest, signal: AbortSignal): Promise<EventHookAnswer> {
 		try {
 			return request.action === "rekey"
@@ -760,11 +691,12 @@ export class EventHookVault {
 		} catch (error) {
 			const refused = refusal(error);
 			if (refused) return refused;
-			throw new Error("Event hook outcome unconfirmed");
+			throw cloudVaultDatabaseBusy(error)
+				? new Error("Event hook outcome unconfirmed", { cause: error })
+				: new Error("Event hook outcome unconfirmed");
 		}
 	}
 
-	/** The hook's capture key, made again when the one stored is not under this broker's authority and key. */
 	async #rekey(
 		binding: CloudNativeToolBinding,
 		{ hook }: EventHookRekey,
@@ -783,7 +715,6 @@ export class EventHookVault {
 		return { schema: REKEY_ANSWER_SCHEMA, hook, replaced: made.replaced };
 	}
 
-	/** The Stripe calls, or an error: a broker without them takes no Stripe hook. */
 	#capturing(): EventHookCaptureAuthority {
 		const authority = this.#authority;
 		if (
@@ -802,7 +733,6 @@ export class EventHookVault {
 		request: EventHookCreate,
 		signal: AbortSignal,
 	): Promise<EventHookAnswer> {
-		// The run's company, environment and the company's key: the envelope's associated data needs them first.
 		const context = parseClosedRecord(
 			await this.#authority.describeSignedHook(binding, signal),
 			"Event hook context",
@@ -817,8 +747,6 @@ export class EventHookVault {
 		const secretId = this.#newId();
 		if (!isUuid(secretId)) throw new Error("Event hook secret id is malformed");
 		if (request.proof === "stripe") {
-			// Stripe makes the secret, so nothing is sealed yet: the database keeps the id the secret will have and the
-			// public half of its capture key, which the Company Computer seals the read secret to (vault_capture).
 			const capturePublicKey = this.#keys.capturePublicKey({ companyId, environmentId, secretId, keyId });
 			return parseEventHookAnswer(
 				await this.#capturing().openStripeHook(
@@ -829,8 +757,6 @@ export class EventHookVault {
 				),
 			);
 		}
-		// 32 random bytes in the form each sender's verification reads (cloud-event-verification.ts): GitHub keys its
-		// HMAC with the secret's text, so hex; Standard Webhooks' secret is whsec_ and the base64 of the key.
 		const bytes = this.#random(32);
 		if (bytes.byteLength !== 32) throw new Error("Event hook secret is malformed");
 		const key = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -841,8 +767,6 @@ export class EventHookVault {
 			{ companyId, environmentId, secretId, version: 1, keyId },
 		);
 		try {
-			// A repeat of the same create answers the hook its first attempt opened; this attempt's envelope was never
-			// stored and goes with the buffer below.
 			return parseEventHookAnswer(
 				await this.#authority.openSignedHook(
 					binding,

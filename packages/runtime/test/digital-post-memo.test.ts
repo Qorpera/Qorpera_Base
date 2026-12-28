@@ -173,6 +173,7 @@ describe("readDigitalPostLetter", () => {
 		const files = main.File as Record<string, unknown>[];
 		expect(files).toHaveLength(2);
 		expect(files[0]?.content).toEqual({ bytes: String(PDF.byteLength), sha256: sha(PDF) });
+		expect(letter.documents[0]?.files[0]?.sha256).toBe(sha(PDF));
 		expect(JSON.stringify(letter.record)).not.toContain(b64(PDF));
 	});
 

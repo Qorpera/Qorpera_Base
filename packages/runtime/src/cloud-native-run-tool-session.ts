@@ -1,15 +1,20 @@
 import type { JsonValue } from "@qorpera/contracts";
+import { withAbortScopes } from "./abort-scope.ts";
 import { CloudActionReviewChannel, type CloudActionReviewer } from "./cloud-action-review.ts";
+import type { ClaudeLoginUsage } from "./cloud-claude-login-usage.ts";
+import { type CloudClaudeSessionHost, runCloudClaudeToolSession } from "./cloud-claude-tool-session.ts";
 import { type CloudCodexHome, type CloudCodexHomeReview, cloudHomeActionReview } from "./cloud-codex-home.ts";
 import {
 	type CloudChatGptPlanAuth,
 	type CloudCodexContextComposer,
 	type CloudCodexLightAsk,
 	type CloudCodexOpening,
+	type CloudCodexSubagentChannel,
 	type CloudCodexToolSessionResult,
 	runCloudCodexToolSession,
 } from "./cloud-codex-tool-session.ts";
 import {
+	type GeminiRunMeter,
 	type GeminiToolSessionUsage,
 	type GeminiUsageReceipt,
 	runCloudGeminiToolSession,
@@ -45,6 +50,8 @@ import { type CloudRunLog, CloudRunLogGone } from "./cloud-run-log.ts";
 import { NATIVE_AUTHORITY_LEASE_SECONDS } from "./cloud-runner-broker.ts";
 import { type CloudRuntimeObservability, cloudRuntimeErrorCategory } from "./cloud-runtime-observability.ts";
 import type {
+	CloudRuntimeClaudeEffort,
+	CloudRuntimeClaudeModel,
 	CloudRuntimeGeminiEffort,
 	CloudRuntimeGeminiModel,
 	CloudRuntimeServiceTier,
@@ -52,6 +59,22 @@ import type {
 import type { CloudVoiceChannel } from "./cloud-voice-channel.ts";
 import type { MemoryCompactChannel } from "./memory-tree/compact.ts";
 import type { CloudRunStepLines } from "./memory-tree/step-lines.ts";
+import { CLOSE_MS } from "./memory-tree/tree.ts";
+
+async function finishRunLogLines(lines: Pick<CloudRunStepLines, "finish">, closeSignal: AbortSignal): Promise<void> {
+	// WHY: Bound derived step-summary compaction to CLOSE_MS after durable log.close so slow summaries never stall turn release.
+	const deadline = new AbortController();
+	const timer = setTimeout(() => deadline.abort(new Error("Run log summary finish deadline reached")), CLOSE_MS);
+	timer.unref?.();
+	try {
+		await withAbortScopes([closeSignal, deadline.signal], (finishSignal) => lines.finish(finishSignal));
+	} catch (error) {
+		if (deadline.signal.aborted && !closeSignal.aborted) return;
+		throw error;
+	} finally {
+		clearTimeout(timer);
+	}
+}
 
 async function withTimeoutSignal<T>(timeoutMs: number, fn: (signal: AbortSignal) => Promise<T>): Promise<T> {
 	const controller = new AbortController();
@@ -110,6 +133,7 @@ export interface CloudNativeRunToolAdapters {
  */
 export async function runCloudNativeRunToolSession(options: {
 	binding: CloudNativeToolBinding;
+	prefetchedRun?: Promise<CloudNativeToolRun>;
 	/** The run's admitted tier, from its company context; absent runs at standard speed. */
 	serviceTier?: CloudRuntimeServiceTier;
 	controlPlane: CloudNativeToolAuthorityReader & CloudNativeToolOperationControlPlane;
@@ -132,6 +156,7 @@ export async function runCloudNativeRunToolSession(options: {
 	opening?: (signal: AbortSignal) => Promise<CloudCodexOpening>;
 	/** The memory compactor and closing (§7.1), as runCloudCodexToolSession takes them. */
 	compactor?: MemoryCompactChannel;
+	subagents?: CloudCodexSubagentChannel;
 	/** A voice call's lane, as runCloudCodexToolSession takes it. */
 	voice?: CloudVoiceChannel;
 	/** The picture lane, as runCloudCodexToolSession takes it. */
@@ -163,6 +188,14 @@ export async function runCloudNativeRunToolSession(options: {
 	observability?: CloudRuntimeObservability;
 	/** Auto-review (v130): the review step for acting calls, given the reviewer this run's Codex session answers. */
 	actionReview?: (reviewer: CloudActionReviewer) => CloudNativeActionReview;
+	claude?: {
+		readonly host: CloudClaudeSessionHost;
+		readonly model: CloudRuntimeClaudeModel;
+		readonly effort: CloudRuntimeClaudeEffort;
+		readonly root: string;
+		readonly onUsage?: (usage: ClaudeLoginUsage) => void;
+		readonly onLimit?: (resetsAt: string) => void;
+	};
 	gemini?: {
 		readonly model: CloudRuntimeGeminiModel;
 		readonly effort: CloudRuntimeGeminiEffort;
@@ -172,6 +205,7 @@ export async function runCloudNativeRunToolSession(options: {
 		readonly fetch?: typeof fetch;
 		readonly initialSpendMicrodollars: number;
 		readonly monthlyCapCents: number | null;
+		readonly meter?: GeminiRunMeter;
 		readonly onUsage?: (
 			usage: GeminiToolSessionUsage,
 			signal: AbortSignal,
@@ -183,12 +217,14 @@ export async function runCloudNativeRunToolSession(options: {
 	try {
 		// A short control-plane outage does not close the run (WB-001, 28 Oct 2026): it holds for the native lease's
 		// length. The run's worker renews that lease and stops the run when the lease ends.
-		run = await CloudNativeToolRun.open(
-			options.binding,
-			options.controlPlane,
-			options.signal,
-			NATIVE_AUTHORITY_LEASE_SECONDS * 1000,
-		);
+		run = options.prefetchedRun
+			? await options.prefetchedRun
+			: await CloudNativeToolRun.open(
+					options.binding,
+					options.controlPlane,
+					options.signal,
+					NATIVE_AUTHORITY_LEASE_SECONDS * 1000,
+				);
 		admission?.finish("succeeded");
 	} catch (error) {
 		admission?.finish("denied", {
@@ -313,13 +349,13 @@ export async function runCloudNativeRunToolSession(options: {
 		});
 		const runLog = adapters.runLog;
 		const beforeModelStart = async (startSignal: AbortSignal) => {
-			await assertActive(startSignal);
+			// WHY: assertActive ran right before harness launch and beginExecution re-checks run+context atomically in SQL.
+			await run.assertFresh(startSignal, 5_000, CLOUD_RUN_ROW_READ_MS);
 			await cloudToolRequest(
 				(requestSignal) => options.beginExecution(boundary!.specification, requestSignal),
 				startSignal,
 				CLOUD_RUN_ROW_READ_MS,
 			);
-			await assertActive(startSignal);
 		};
 		const recordContextView = async (
 			frame: CloudNativeFenceRequest,
@@ -356,7 +392,7 @@ export async function runCloudNativeRunToolSession(options: {
 								hasLogError = true;
 							}
 							const settled = await Promise.allSettled([
-								runLog.lines.finish(closeSignal),
+								finishRunLogLines(runLog.lines, closeSignal),
 								...(options.closing ? [options.closing(closeSignal)] : []),
 							]);
 							if (hasLogError) throw logError;
@@ -366,7 +402,25 @@ export async function runCloudNativeRunToolSession(options: {
 						await options.closing?.(closeSignal);
 					}
 				: undefined;
-		if (options.gemini) {
+		if (options.claude) {
+			result = await runCloudClaudeToolSession({
+				...options.claude,
+				boundary,
+				prompt: options.prompt,
+				runtimeInstructions: options.runtimeInstructions,
+				...(options.composeContext ? { composeContext: options.composeContext } : {}),
+				...(options.opening ? { opening: options.opening } : {}),
+				...(options.turnCorrection ? { turnCorrection: options.turnCorrection } : {}),
+				...(closing ? { closing } : {}),
+				...(reviewer ? { reviewer } : {}),
+				beforeModelStart,
+				...(activeAdapters.fenceContextView ? { recordChecksAuthority: true } : {}),
+				recordContextView,
+				...(options.observability ? { observability: options.observability } : {}),
+				signal: run.signal,
+				...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+			});
+		} else if (options.gemini) {
 			result = await runCloudGeminiToolSession({
 				boundary,
 				model: options.gemini.model,
@@ -377,6 +431,7 @@ export async function runCloudNativeRunToolSession(options: {
 				...(options.gemini.fetch ? { fetch: options.gemini.fetch } : {}),
 				initialSpendMicrodollars: options.gemini.initialSpendMicrodollars,
 				monthlyCapCents: options.gemini.monthlyCapCents,
+				meter: options.gemini.meter,
 				...(options.gemini.onUsage ? { onUsage: options.gemini.onUsage } : {}),
 				prompt: options.prompt,
 				runtimeInstructions: options.runtimeInstructions,
@@ -406,6 +461,7 @@ export async function runCloudNativeRunToolSession(options: {
 				...(options.composeContext ? { composeContext: options.composeContext } : {}),
 				...(options.opening ? { opening: options.opening } : {}),
 				...(options.compactor ? { compactor: options.compactor } : {}),
+				...(options.subagents ? { subagents: options.subagents } : {}),
 				...(options.voice ? { voice: options.voice } : {}),
 				...(options.pictures ? { pictures: options.pictures } : {}),
 				...(options.turnCorrection ? { turnCorrection: options.turnCorrection } : {}),

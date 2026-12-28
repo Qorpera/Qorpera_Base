@@ -1,20 +1,34 @@
-import { readBoundedCloudResponse } from "@qorpera/cloud-client/cloud-request";
 import type { TableValue } from "@qorpera/cloud-client/interfaces";
-import { withScopedCloudDeadline } from "./abort-scope.ts";
+import { CLAUDE_HOLD_REASONS } from "@qorpera/cloud-client/surfaces";
+import { isRecord, POSTGRES_UUID_ANY_CASE_PATTERN } from "@qorpera/contracts";
 import { type Cloud, CloudRpcError } from "./client.ts";
+import { parseScopedCloudOrigin, postScopedCloudRpc } from "./scoped-rpc.ts";
+
+const KEY_REASONS = [...CLAUDE_HOLD_REASONS, "refused"] as const;
+const CLAUDE_STOPS = ["sign_in", "ended", "off"] as const;
 
 export type MemberNotificationSubject =
+	| {
+			schema: "claude-routine-waits";
+			claude: (typeof CLAUDE_STOPS)[number];
+			title: string;
+			automation: boolean;
+			over?: true;
+			key?: true;
+	  }
+	| {
+			schema: "claude-key-held";
+			reason: (typeof KEY_REASONS)[number];
+			keyHint: string | null;
+			until: string | null;
+	  }
 	| {
 			schema: "qorpera.member-notification.provider-usage-limit/v1";
 			provider: string;
 			resetsAt: string | null;
 			runId: string;
 			connectionId: string;
-			/** The login's email, on a notice to the member whose own login it is (20260930575000); absent on older
-			 * notices and on a company account's. */
 			accountEmail?: string | null;
-			/** The run it names stopped there instead of waiting (it could not wait, or was stopped), so its work does
-			 * not go on by itself (20260930703000); absent while it waits or goes on, and from an older cloud. */
 			runStopped?: true;
 	  }
 	| {
@@ -25,63 +39,48 @@ export type MemberNotificationSubject =
 			allocationId: string;
 	  }
 	| {
-			/** A run with no progress for 15 minutes (session-buildup audit gap 4, migration 20260930002600). */
 			schema: "qorpera.member-notification.run-no-progress/v1";
 			runId: string;
 			staffAgentId: string;
 			sessionId: string | null;
 			since: string;
 			minutes: number;
-			/** A worker's own run, which a member may stop from the notice (gap 4b, 20260930002800). */
 			worker: boolean;
 	  }
 	| {
-			/** The kernel writes this subject without a schema (20260920000000); the web names it. */
 			schema: "routine-needs-model-account";
 			staffAgentId: string;
 			routineId: string;
 			title: string;
+			refused?: true;
+			refusal?: string;
 	  }
 	| {
-			/** A routine that ran on this member's login moved to another by someone else's save or pick
-			 * (20260930095000: a routine's payer never changes without permission). */
 			schema: "qorpera.member-notification.routine-payer-changed/v1";
 			routineId: string;
 			routineVersion: number;
 			staffAgentId: string;
-			/** Who pays now: a member's own login (`payerUserId`), or a company account (no member). */
 			payer: "member" | "company";
 			payerUserId: string | null;
-			/** The member whose save or pick moved it; null when the cloud names no one. */
 			changedByUserId: string | null;
 			reason: "save" | "pick";
 			at: string;
 	  }
 	| {
-			/** A member no longer supervises the agents of an area (Interfaces I9b, 20260930371000): they withdrew their
-			 * consent, the area's `supervisor` names someone else or no one, the area is gone, or they left the company. */
 			schema: "qorpera.member-notification.interface-supervision-ended/v1";
 			supervisionId: string;
-			/** The areas table's id. */
 			tableId: string;
-			/** The area's row key, as the client's table parse gives it; null when too long to carry. */
 			key: readonly TableValue[] | null;
 			supervisorUserId: string;
 			reason: "withdrawn" | "released" | "gone" | "left";
-			/** The member whose save or call ended it; null when no member did (a leaving, the platform's or an agent's save). */
 			byUserId: string | null;
 			at: string;
 	  }
 	| {
-			/** The good will invoice of a month could not charge the company's card (20260930571000). Stripe tries again;
-			 * the line goes once it is paid. */
 			schema: "qorpera.member-notification.good-will-card-failed/v1";
-			/** YYYY-MM. */
 			month: string;
 			dueOre: number;
-			/** Stripe's invoice page, only on invoice.stripe.com. */
 			invoiceUrl: string | null;
-			/** The card is this member's. */
 			mine: boolean;
 	  }
 	| {
@@ -99,6 +98,7 @@ export interface MemberNotification {
 		| "provider_usage_limit"
 		| "company_ceiling_tripped"
 		| "routine_needs_model_account"
+		| "claude_key_held"
 		| "run_no_progress"
 		| "routine_payer_changed"
 		| "interface_supervision_ended"
@@ -113,38 +113,30 @@ export interface WebMemberNotifications {
 	acknowledgeNotification(notificationId: string, signal?: AbortSignal): Promise<MemberNotification>;
 }
 
-/* Company spend, token and wake limits and the member pause are gone. Rows
- * written before that (a tripped limit, a pause or resume) can still be in a
- * member's list; they are skipped, never shown and never a failed read. Runtime
- * bundle v89 deletes those rows and stops writing them; remove this once it is
- * live. Each retired schema maps to the kinds it was written with. */
 const RETIRED = new Map([
 	["qorpera.member-notification.company-ceiling-tripped/v1", ["company_ceiling_tripped"]],
 	["qorpera.member-notification.company-execution-stop/v1", ["company_execution_paused", "company_execution_resumed"]],
 ]);
-/** A suspended routine's notice (20260920000000) carries no subject schema, and this band does
- * not show it: it is skipped, so it never empties the band. (A routine that waits for its member's
- * account is read: a ChatGPT plan's member is asked to turn on work while away.) */
 const UNSHOWN = new Set(["routine_suspended"]);
 
 const invalid = () => new Error("Company notices returned an invalid response.");
+class UnknownNoticeError extends Error {}
+const unknown = () => new UnknownNoticeError("Company notices returned an invalid response.");
 const invalidFlag = (): never => {
 	throw invalid();
 };
-function record(value: unknown): Record<string, unknown> {
-	if (!value || typeof value !== "object" || Array.isArray(value)) throw invalid();
-	return value as Record<string, unknown>;
+function noticeRecord(value: unknown): Record<string, unknown> {
+	if (!isRecord(value)) throw invalid();
+	return value;
 }
-function uuid(value: unknown): string {
-	if (typeof value !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value))
-		throw invalid();
+function noticeUuid(value: unknown): string {
+	if (typeof value !== "string" || !POSTGRES_UUID_ANY_CASE_PATTERN.test(value)) throw invalid();
 	return value;
 }
 function integer(value: unknown, min = 0, max = Number.MAX_SAFE_INTEGER): number {
 	if (typeof value !== "number" || !Number.isSafeInteger(value) || value < min || value > max) throw invalid();
 	return value;
 }
-/** A login's email as the cloud recorded it, or null: it is only shown, so one that can't be shown is left out. */
 function email(value: unknown): string | null {
 	if (
 		typeof value !== "string" ||
@@ -165,7 +157,6 @@ function date(value: unknown): string {
 		throw invalid();
 	return value;
 }
-/** A table row's typed key: at least one value, each text, a number, a yes/no, empty, or a list of text. */
 function keyValues(value: unknown): TableValue[] {
 	if (!Array.isArray(value) || value.length === 0 || value.length > 64) throw invalid();
 	return value.map((item: unknown) => {
@@ -175,20 +166,18 @@ function keyValues(value: unknown): TableValue[] {
 		throw invalid();
 	});
 }
-/** A retired record is skipped only when its envelope is otherwise sound; anything
- * else falls through to full validation and fails the read like any bad record. */
 function retired(value: unknown, profileId: string): boolean {
-	const v = record(value);
+	const v = noticeRecord(value);
 	if (
 		typeof v.kind === "string" &&
 		UNSHOWN.has(v.kind) &&
 		v.schema === "qorpera.member-notification/v1" &&
 		v.profile_id === profileId
 	) {
-		record(v.subject);
+		noticeRecord(v.subject);
 		return true;
 	}
-	const kinds = RETIRED.get(record(v.subject).schema as string);
+	const kinds = RETIRED.get(noticeRecord(v.subject).schema as string);
 	return (
 		kinds !== undefined &&
 		v.schema === "qorpera.member-notification/v1" &&
@@ -198,19 +187,40 @@ function retired(value: unknown, profileId: string): boolean {
 	);
 }
 function notification(value: unknown, profileId: string): MemberNotification {
-	const v = record(value),
-		s = record(v.subject);
+	const v = noticeRecord(value),
+		s = noticeRecord(v.subject);
 	if (v.schema !== "qorpera.member-notification/v1" || v.profile_id !== profileId) throw invalid();
 	let subject: MemberNotificationSubject;
 	const kind = v.kind;
-	if (kind === "provider_usage_limit" && s.schema === "qorpera.member-notification.provider-usage-limit/v1") {
+	if (kind === "routine_needs_model_account" && s.schema === undefined && (s.claude ?? null) !== null) {
+		const claude = CLAUDE_STOPS.find((item) => item === s.claude);
+		if (!claude) throw unknown();
+		if (typeof s.title !== "string" || s.title.length > 200) throw invalid();
+		subject = {
+			schema: "claude-routine-waits",
+			claude,
+			title: s.title,
+			automation: typeof s.automationId === "string",
+			...(s.over === true ? { over: true as const } : {}),
+			...(s.kind === "api_key" ? { key: true as const } : {}),
+		};
+	} else if (kind === "claude_key_held") {
+		const reason = KEY_REASONS.find((item) => item === s.reason);
+		if (!reason) throw unknown();
+		subject = {
+			schema: "claude-key-held",
+			reason,
+			keyHint: typeof s.keyHint === "string" && s.keyHint.length <= 32 ? s.keyHint : null,
+			until: (s.until ?? null) === null ? null : date(s.until),
+		};
+	} else if (kind === "provider_usage_limit" && s.schema === "qorpera.member-notification.provider-usage-limit/v1") {
 		if (typeof s.provider !== "string" || !/^[a-z][a-z0-9_-]{0,63}$/.test(s.provider)) throw invalid();
 		subject = {
 			schema: s.schema,
 			provider: s.provider,
 			resetsAt: s.resetsAt === null ? null : date(s.resetsAt),
-			runId: uuid(s.runId),
-			connectionId: uuid(s.connectionId),
+			runId: noticeUuid(s.runId),
+			connectionId: noticeUuid(s.connectionId),
 			...(s.accountEmail === undefined ? {} : { accountEmail: email(s.accountEmail) }),
 			...(v.run_stopped === true ? { runStopped: true as const } : {}),
 		};
@@ -221,22 +231,24 @@ function notification(value: unknown, profileId: string): MemberNotification {
 			dimension: s.dimension,
 			ceiling: integer(s.ceiling, 1),
 			used: integer(s.used),
-			allocationId: uuid(s.allocationId),
+			allocationId: noticeUuid(s.allocationId),
 		};
 	} else if (kind === "routine_needs_model_account" && s.schema === undefined) {
 		if (typeof s.title !== "string" || s.title.length > 200) throw invalid();
 		subject = {
 			schema: "routine-needs-model-account",
-			staffAgentId: uuid(s.staffAgentId),
-			routineId: uuid(s.routineId),
+			staffAgentId: noticeUuid(s.staffAgentId),
+			routineId: noticeUuid(s.routineId),
 			title: s.title,
+			...(s.refused === true ? { refused: true as const } : {}),
+			...(typeof s.refusal === "string" && /^[a-z_]{1,64}$/.test(s.refusal) ? { refusal: s.refusal } : {}),
 		};
 	} else if (kind === "run_no_progress" && s.schema === "qorpera.member-notification.run-no-progress/v1") {
 		subject = {
 			schema: s.schema,
-			runId: uuid(s.runId),
-			staffAgentId: uuid(s.staffAgentId),
-			sessionId: s.sessionId === null ? null : uuid(s.sessionId),
+			runId: noticeUuid(s.runId),
+			staffAgentId: noticeUuid(s.staffAgentId),
+			sessionId: s.sessionId === null ? null : noticeUuid(s.sessionId),
 			since: date(s.since),
 			minutes: integer(s.minutes, 1, 1440),
 			worker: s.worker === undefined ? false : s.worker === true ? true : s.worker === false ? false : invalidFlag(),
@@ -247,13 +259,12 @@ function notification(value: unknown, profileId: string): MemberNotification {
 		if ((payer !== "member" && payer !== "company") || (reason !== "save" && reason !== "pick")) throw invalid();
 		subject = {
 			schema: s.schema,
-			routineId: uuid(s.routineId),
+			routineId: noticeUuid(s.routineId),
 			routineVersion: integer(s.routineVersion, 1),
-			staffAgentId: uuid(s.staffAgentId),
+			staffAgentId: noticeUuid(s.staffAgentId),
 			payer,
-			// A member's login names its member; a company account none.
-			payerUserId: payer === "member" ? uuid(s.payerUserId) : s.payerUserId === null ? null : invalidFlag(),
-			changedByUserId: s.changedByUserId === null ? null : uuid(s.changedByUserId),
+			payerUserId: payer === "member" ? noticeUuid(s.payerUserId) : s.payerUserId === null ? null : invalidFlag(),
+			changedByUserId: s.changedByUserId === null ? null : noticeUuid(s.changedByUserId),
 			reason,
 			at: date(s.at),
 		};
@@ -265,12 +276,12 @@ function notification(value: unknown, profileId: string): MemberNotification {
 		if (reason !== "withdrawn" && reason !== "released" && reason !== "gone" && reason !== "left") throw invalid();
 		subject = {
 			schema: s.schema,
-			supervisionId: uuid(s.supervisionId),
-			tableId: uuid(s.tableId),
+			supervisionId: noticeUuid(s.supervisionId),
+			tableId: noticeUuid(s.tableId),
 			key: s.key === null ? null : keyValues(s.key),
-			supervisorUserId: uuid(s.supervisorUserId),
+			supervisorUserId: noticeUuid(s.supervisorUserId),
 			reason,
-			byUserId: s.byUserId === null ? null : uuid(s.byUserId),
+			byUserId: s.byUserId === null ? null : noticeUuid(s.byUserId),
 			at: date(s.at),
 		};
 	} else if (kind === "good_will_card_failed" && s.schema === "qorpera.member-notification.good-will-card-failed/v1") {
@@ -298,26 +309,29 @@ function notification(value: unknown, profileId: string): MemberNotification {
 			month: s.month,
 			spendMicrodollars: integer(s.spendMicrodollars),
 			monthlyCapCents: integer(s.monthlyCapCents, 100),
-			runId: uuid(s.runId),
-			sessionId: s.sessionId === null ? null : uuid(s.sessionId),
+			runId: noticeUuid(s.runId),
+			sessionId: s.sessionId === null ? null : noticeUuid(s.sessionId),
 		};
-	} else throw invalid();
+	} else throw unknown();
 	return {
-		notificationId: uuid(v.notification_id),
+		notificationId: noticeUuid(v.notification_id),
 		profileId,
-		kind,
+		kind: kind as MemberNotification["kind"],
 		subject,
 		createdAt: date(v.created_at),
 		acknowledgedAt: v.acknowledged_at === null ? null : date(v.acknowledged_at),
 	};
 }
 
-/** Public member RPC wire contracts: migrations 20260828019980 (list, acknowledge)
- * and 20260908000300 (machine capacity). A run that reaches its login's usage
- * limit stops on that login (20260928349910), so no sponsor hand-off notice
- * (20260828024000) is written any more. The cloud
- * alone enforces notification authority. The SDK supplies bounded transport; this
- * browser host validates display records only. */
+function knownNotification(value: unknown, profileId: string): MemberNotification[] {
+	try {
+		return [notification(value, profileId)];
+	} catch (error) {
+		if (error instanceof UnknownNoticeError) return [];
+		throw error;
+	}
+}
+
 export function createWebMemberNotifications(
 	cloud: Cloud,
 	profileId: string,
@@ -325,78 +339,37 @@ export function createWebMemberNotifications(
 	companySignal: AbortSignal,
 	current: () => void,
 ): WebMemberNotifications {
-	uuid(profileId);
-	uuid(memberId);
-	const origin = new URL(cloud.config.projectUrl);
-	if (
-		origin.protocol !== "https:" ||
-		origin.username ||
-		origin.password ||
-		origin.pathname !== "/" ||
-		origin.search ||
-		origin.hash
-	)
-		throw new Error("Invalid cloud notices configuration.");
+	noticeUuid(profileId);
+	noticeUuid(memberId);
+	const origin = parseScopedCloudOrigin(
+		cloud.config.projectUrl,
+		() => new Error("Invalid cloud notices configuration."),
+	);
 	let observedNotifications = new Set<string>();
-	const rpc = (method: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> => {
-		const body = JSON.stringify(args);
-		return withScopedCloudDeadline(
-			[companySignal, signal],
-			async (deadline) => {
-				const check = () => {
-					deadline.throwIfAborted();
-					current();
-				};
-				check();
-				const { data, error } = await cloud.supabase.auth.getSession();
-				check();
-				if (
-					error ||
-					!data.session ||
-					data.session.user.id !== memberId ||
-					!/^[A-Za-z0-9._~-]{1,8192}$/.test(data.session.access_token)
-				)
-					throw new Error("Sign in again to read company notices.");
-				// No `cache` option: see cloud/native-subscription.ts (the CORS preflight).
-				const response = await fetch(`${origin.origin}/rest/v1/rpc/${method}`, {
-					method: "POST",
-					headers: {
-						authorization: `Bearer ${data.session.access_token}`,
-						apikey: cloud.config.publishableKey,
-						"content-type": "application/json",
-					},
-					body,
-					signal: deadline,
-					redirect: "error",
-					credentials: "omit",
-				});
-				cloud.noticeResponse?.(`${origin.origin}/rest/v1/rpc/${method}`, data.session.access_token, response);
-				try {
-					check();
-					if (response.status === 401 || response.status === 403)
-						throw new CloudRpcError(
-							method,
-							{ message: "You do not have permission to read this company's notices.", code: "42501" },
-							response.status,
-						);
-					if (response.status !== 200) throw new Error("Company notices response was unavailable.");
-					const value: unknown = JSON.parse(
-						new TextDecoder("utf-8", { fatal: true }).decode(
-							await readBoundedCloudResponse(response, 1024 * 1024, deadline),
-						),
+	const rpc = (method: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> =>
+		postScopedCloudRpc({
+			cloud,
+			origin,
+			memberId,
+			method,
+			args,
+			signals: [companySignal, signal],
+			timeoutMs: 10000,
+			checkCurrent: current,
+			authErrorMessage: "Sign in again to read company notices.",
+			onStatus: (response) => {
+				if (response.status === 401 || response.status === 403)
+					throw new CloudRpcError(
+						method,
+						{ message: "You do not have permission to read this company's notices.", code: "42501" },
+						response.status,
 					);
-					check();
-					return value;
-				} finally {
-					if (!response.body?.locked) void response.body?.cancel().catch(() => undefined);
-				}
+				throw new Error("Company notices response was unavailable.");
 			},
-			10000,
-		).catch((error: unknown) => {
+		}).catch((error: unknown) => {
 			if (error instanceof CloudRpcError && error.denied) throw error;
 			throw new Error("Company notices could not be confirmed.");
 		});
-	};
 	const confirm = <T>(value: T, signal?: AbortSignal): T => {
 		try {
 			companySignal.throwIfAborted();
@@ -413,7 +386,7 @@ export function createWebMemberNotifications(
 			if (!Array.isArray(value) || value.length > 50) throw invalid();
 			const notifications = value
 				.filter((v: unknown) => !retired(v, profileId))
-				.map((v: unknown) => notification(v, profileId));
+				.flatMap((v: unknown) => knownNotification(v, profileId));
 			const ids = new Set(notifications.map((v) => v.notificationId));
 			if (ids.size !== notifications.length) throw invalid();
 			confirm(notifications, signal);
@@ -421,7 +394,7 @@ export function createWebMemberNotifications(
 			return notifications;
 		},
 		acknowledgeNotification: async (notificationId, signal) => {
-			if (!observedNotifications.has(uuid(notificationId)))
+			if (!observedNotifications.has(noticeUuid(notificationId)))
 				throw new Error("Refresh notifications before acknowledging this item.");
 			const result = notification(
 				await rpc("qorpera_acknowledge_member_notification", { p_notification_id: notificationId }, signal),

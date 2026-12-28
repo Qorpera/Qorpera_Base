@@ -160,6 +160,7 @@ async function fixture() {
 		reconcile: (desiredState: "running" | "stopped" | "deleted" = "running") =>
 			reconcileCodingMachine({ ...options, desiredState }),
 		instance: fake.instance,
+		set: fake.set,
 	};
 }
 
@@ -1731,5 +1732,39 @@ describe("a kept per-session VM from before", () => {
 			.filter((name) => /^\d{6}\.json$/.test(name))
 			.sort();
 		expect(entries).toEqual(["000000.json", "000001.json"]);
+	});
+
+	it("keeps standby create settled cleanly when starting hook throws before start dispatch", async () => {
+		const f = await fixture();
+		let created = false;
+		const claimStandby = vi.fn(async (_project: string, req: { name: string }) => {
+			created = true;
+			f.set({
+				name: req.name,
+				type: "virtual-machine",
+				status: "Stopped",
+				statusCode: 102,
+				profiles: [],
+				devices: structuredClone(f.created.devices),
+				expandedDevices: structuredClone(f.created.devices),
+				config: { ...f.plan.request.config, "volatile.base_image": f.value.imageFingerprint },
+				expandedConfig: { ...f.plan.request.config, "volatile.base_image": f.value.imageFingerprint },
+			});
+			return { operationId: id(99) };
+		});
+		await expect(
+			reconcileCodingMachine({
+				...f.options,
+				claimStandby,
+				starting: async () => {
+					throw new Error("STARTING_TRANSIENT");
+				},
+			}),
+		).rejects.toThrow("STARTING_TRANSIENT");
+		expect(created).toBe(true);
+		const createTail = JSON.parse(await readFile(join(f.journalRoot, f.value.machineId, "000002.json"), "utf8"));
+		expect(createTail).toMatchObject({ action: "create", kind: "settled", state: "succeeded" });
+		expect((await f.reconcile()).state).toBe("pending");
+		expect((await f.reconcile()).state).toBe("running");
 	});
 });

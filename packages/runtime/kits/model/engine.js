@@ -1,21 +1,13 @@
-/* Qorpera interface kit "model": an interactive model of how a business works in numbers.
- * The agent hands in model.json (inputs, small formulas, a flow, a curve). This engine draws it:
- * sliders on the left, the one figure that matters, a waterfall from what the customer pays down to what is left,
- * and a curve of the month against volume with its break-even. Plain ES2020, one file, no libraries, no network. */
 (() => {
 	"use strict";
 	const KIT = window.QORPERA_KIT || {};
-	// A concept's page is the thing itself: the Concepts viewer beside it already names the app, says what it is and
-	// who made it, so the page carries no title block and keeps almost nothing around its stage (Jonas, 13 November
-	// 2026: "get rid of it ... minimize the borders/framing around the visual we are just trying to show"). Every
-	// control, sheet and detail stays as it is. `concept` comes from the page (kitPage), never from the data.
 	const BARE = KIT.concept === true;
 	const D = document;
 	const NS = "http://www.w3.org/2000/svg";
 	const reduced = () => {
 		try {
 			return matchMedia("(prefers-reduced-motion: reduce)").matches;
-		} catch (e) {
+		} catch {
 			return false;
 		}
 	};
@@ -40,7 +32,6 @@
 		saved: "Saved",
 		error: "Can't compute",
 		empty: "Nothing to show yet.",
-		// a note to the app's owner: the button's label, naming the agent ("Ask Luna"), and what it says once sent
 		tell: "",
 		told: "",
 	};
@@ -48,7 +39,6 @@
 	const RANK = { known: 0, yours: 1, assumed: 2, unknown: 3 };
 	const ID = /^[\p{L}_][\p{L}\p{N}_]*$/u;
 
-	// ---------- small helpers
 	const arr = (v) => (Array.isArray(v) ? v : []);
 	const toNum = (v) => (typeof v === "number" ? v : typeof v === "string" && v.trim() !== "" ? Number(v) : NaN);
 	const fin = Number.isFinite;
@@ -91,7 +81,6 @@
 		return out;
 	}
 
-	// ---------- formulas: a small safe parser and evaluator (no eval, no Function)
 	const FUNCS = Object.assign(dict(), {
 		min: [1, 99],
 		max: [1, 99],
@@ -136,20 +125,22 @@
 			if (!t) throw new Error("ends too early");
 			if (t.t === "n") return { k: "n", v: t.v };
 			if (t.t === "i") {
-				if (!op("(")) return { k: "i", n: t.v };
+				if (!op("(")) return { k: "i", n: t.v, s: -1 };
 				p++;
 				const f = t.v;
 				if (!FUNCS[f]) throw new Error(`no function "${f}"`);
 				const args = [];
-				if (!op(")"))
+				if (!op(")")) {
 					for (;;) {
 						args.push(or());
 						if (!op(",")) break;
 						p++;
 					}
+				}
 				need(")");
-				if (args.length < FUNCS[f][0] || args.length > FUNCS[f][1] || (f === "tiers" && args.length % 2))
+				if (args.length < FUNCS[f][0] || args.length > FUNCS[f][1] || (f === "tiers" && args.length % 2)) {
 					throw new Error(`${f}() takes other values`);
+				}
 				return { k: "f", f, args };
 			}
 			if (t.v === "(") {
@@ -191,23 +182,39 @@
 		if (n.args) for (const x of n.args) namesIn(x, out);
 		return out;
 	};
-	function ev(n, get) {
+	function bindSlots(n, slotOf) {
+		if (!n) return;
+		if (n.k === "i") n.s = n.n in slotOf ? slotOf[n.n] : -1;
+		if (n.a) bindSlots(n.a, slotOf);
+		if (n.b) bindSlots(n.b, slotOf);
+		if (n.args) for (const x of n.args) bindSlots(x, slotOf);
+	}
+	function maskOfAst(n, slotMask) {
+		if (!n) return 0;
+		if (n.k === "i") return n.s >= 0 ? slotMask[n.s] : 0;
+		let mask = 0;
+		if (n.a) mask |= maskOfAst(n.a, slotMask);
+		if (n.b) mask |= maskOfAst(n.b, slotMask);
+		if (n.args) for (let i = 0; i < n.args.length; i++) mask |= maskOfAst(n.args[i], slotMask);
+		return mask;
+	}
+	function evSlot(n, vals) {
 		switch (n.k) {
 			case "n":
 				return n.v;
 			case "i":
-				return get(n.n);
+				return n.s >= 0 ? vals[n.s] : NaN;
 			case "neg":
-				return -ev(n.a, get);
+				return -evSlot(n.a, vals);
 			case "not":
-				return ev(n.a, get) ? 0 : 1;
+				return evSlot(n.a, vals) ? 0 : 1;
 			case "f":
-				return call(n.f, n.args, get);
+				return callSlot(n.f, n.args, vals);
 		}
-		if (n.o === "&&") return ev(n.a, get) && ev(n.b, get) ? 1 : 0;
-		if (n.o === "||") return ev(n.a, get) || ev(n.b, get) ? 1 : 0;
-		const a = ev(n.a, get);
-		const b = ev(n.b, get);
+		if (n.o === "&&") return evSlot(n.a, vals) && evSlot(n.b, vals) ? 1 : 0;
+		if (n.o === "||") return evSlot(n.a, vals) || evSlot(n.b, vals) ? 1 : 0;
+		const a = evSlot(n.a, vals);
+		const b = evSlot(n.b, vals);
 		switch (n.o) {
 			case "+":
 				return a + b;
@@ -232,66 +239,73 @@
 		}
 		return NaN;
 	}
-	function call(f, A, get) {
-		const e = (i) => ev(A[i], get);
+	function callSlot(f, A, vals) {
 		switch (f) {
 			case "if":
-				return e(0) ? e(1) : e(2);
-			case "min":
-				return Math.min(...A.map((_, i) => e(i)));
-			case "max":
-				return Math.max(...A.map((_, i) => e(i)));
+				return evSlot(A[0], vals) ? evSlot(A[1], vals) : evSlot(A[2], vals);
+			case "min": {
+				let best = evSlot(A[0], vals);
+				for (let i = 1; i < A.length; i++) {
+					const v = evSlot(A[i], vals);
+					if (Number.isNaN(v) || v < best) best = v;
+				}
+				return best;
+			}
+			case "max": {
+				let best = evSlot(A[0], vals);
+				for (let i = 1; i < A.length; i++) {
+					const v = evSlot(A[i], vals);
+					if (Number.isNaN(v) || v > best) best = v;
+				}
+				return best;
+			}
 			case "round": {
-				const k = 10 ** clamp(Math.round(A.length > 1 ? e(1) : 0), -6, 6);
-				return Math.round(e(0) * k) / k;
+				const k = 10 ** clamp(Math.round(A.length > 1 ? evSlot(A[1], vals) : 0), -6, 6);
+				return Math.round(evSlot(A[0], vals) * k) / k;
 			}
 			case "abs":
-				return Math.abs(e(0));
+				return Math.abs(evSlot(A[0], vals));
 			case "floor":
-				return Math.floor(e(0));
+				return Math.floor(evSlot(A[0], vals));
 			case "ceil":
-				return Math.ceil(e(0));
+				return Math.ceil(evSlot(A[0], vals));
 			case "clamp":
-				return Math.min(Math.max(e(0), e(1)), e(2));
+				return Math.min(Math.max(evSlot(A[0], vals), evSlot(A[1], vals)), evSlot(A[2], vals));
 			case "tiers": {
-				// tiers(x, limit1, rate1, limit2, rate2, ..., rateRest): a stepped share of x.
-				const x = e(0);
+				const x = evSlot(A[0], vals);
 				let prev = 0;
 				let sum = 0;
 				for (let i = 1; i < A.length - 1; i += 2) {
 					if (x <= prev) return sum;
-					const lim = e(i);
+					const lim = evSlot(A[i], vals);
 					if (lim > prev) {
-						sum += (Math.min(x, lim) - prev) * e(i + 1);
+						sum += (Math.min(x, lim) - prev) * evSlot(A[i + 1], vals);
 						prev = lim;
 					}
 				}
-				return x > prev ? sum + (x - prev) * e(A.length - 1) : sum;
+				return x > prev ? sum + (x - prev) * evSlot(A[A.length - 1], vals) : sum;
 			}
 		}
 		return NaN;
 	}
+	function safeEval(ast, vals) {
+		const v = evSlot(ast, vals);
+		return fin(v) ? v : NaN;
+	}
 
-	// ---------- a note to the app's owner
-	// qorpera.tell (RUNTIME-INTERFACE-APPS.md §3b and §5): one quiet button at the foot of an input's note, which a tap on
-	// its label opens, drawn only where the bridge has `tell` (an older web, or the page opened outside Qorpera, has none).
-	// It asks from a press on it alone, once per press; the member writes the note on Qorpera's bar above the page.
 	const TELL_AT = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$/;
-	// each thing's note so far, by what it is about: { busy }, { done } or { why } (the reason it did not go)
 	const TOLD = new Map();
-	// the timer that takes a thing's reason away again
 	const QUIET = new Map();
-	// a closed detail keeps no reason: it is gone at once
 	function hushTold() {
-		for (const [key, st] of TOLD)
+		for (const [key, st] of TOLD) {
 			if (st.why) {
 				clearTimeout(QUIET.get(key));
 				TOLD.delete(key);
 			}
+		}
 		for (const x of D.querySelectorAll(".mk-tell-b")) if (x.__tell) x.__tell.paint();
 	}
 	const canTell = () => !!(window.qorpera && typeof window.qorpera.tell === "function");
-	// what a note is about, as one line of at most 60 characters, cut at a word
 	function noteAbout(...parts) {
 		const chars = Array.from(parts.filter(Boolean).join(" · "));
 		if (chars.length <= 60) return chars.join("");
@@ -299,7 +313,6 @@
 		while (end > 0 && chars[end] !== " ") end--;
 		return `${(end > 0 ? chars.slice(0, end) : chars.slice(0, 59)).join("").replace(/[\s·]+$/, "")}…`;
 	}
-	// a draft for the note, as a thing's `ask` gives it: one line of at most 40 characters, or none
 	function askOf(v) {
 		const t = typeof v === "string" ? v.replace(/\s+/g, " ").trim() : "";
 		return Array.from(t).length <= 40 ? t : "";
@@ -310,10 +323,8 @@
 	};
 	function tellFoot(about, id, ask) {
 		if (!canTell() || !about) return null;
-		// `at` is only what goes out: the state is the thing's own, so two ids the call cannot take stay two things
 		const at = TELL_AT.test(id || "") ? id : null;
 		const key = `${id}\n${about}`;
-		// a new view of the thing starts without the reason an earlier one showed
 		if ((TOLD.get(key) || {}).why) {
 			clearTimeout(QUIET.get(key));
 			TOLD.delete(key);
@@ -350,7 +361,6 @@
 			const settle = (next) => {
 				clearTimeout(QUIET.get(key));
 				TOLD.set(key, next);
-				// most often the reason is the member's own "not now" of a moment ago: it goes by itself
 				if (next.why) QUIET.set(key, setTimeout(() => TOLD.get(key) === next && settle({}), 6000));
 				for (const x of D.querySelectorAll(".mk-tell-b")) if (x.__tell && x.__tell.key === key) x.__tell.paint();
 			};
@@ -366,7 +376,6 @@
 		return h("div", "mk-tell", [b, h("div", "mk-tell-c", why)]);
 	}
 
-	// ---------- the data, made safe
 	function normInput(r, M) {
 		if (!r || typeof r !== "object") return null;
 		if (typeof r.id !== "string" || !ID.test(r.id) || FUNCS[r.id]) {
@@ -385,10 +394,8 @@
 		if (!fin(max) || max <= min) max = fin(v0) && v0 > min ? min + (v0 - min) * 2 : min + 100;
 		let step = toNum(r.step);
 		if (!(step > 0) || step > max - min) step = niceStep((max - min) / 100);
-		// a slider's values are min + k × step, so they carry the decimals of both
 		const dec = Math.max(decimals(step), decimals(min));
 		const snap = (v) => clamp(Number((Math.round((v - min) / step) * step + min).toFixed(dec)), min, max);
-		// the company's own numbers are kept exactly; only what a slider sets lands on its steps
 		const fit = (v) => clamp(v, min, max);
 		const v1 = fin(v0) ? (state === "unknown" ? snap(v0) : fit(v0)) : snap(min + (max - min) / 2);
 		const inp = {
@@ -412,12 +419,10 @@
 		for (const m of arr(r.marks).slice(0, 6)) {
 			if (!m || typeof m !== "object") continue;
 			const ast = compile(m.value, `«${inp.id}» mark`, M.errs);
-			if (ast) inp.marks.push({ label: cut(m.label, 24), note: cut(m.note, 40), ast });
+			if (ast) inp.marks.push({ label: cut(m.label, 24), note: cut(m.note, 40), ast, deps: null });
 		}
 		return inp;
 	}
-	// a save's key as the bridge takes it: the value of the table's key column, or {column: value} for a key of several
-	// columns; null when there is none (the button adds a row), undefined when it is no key at all
 	function saveKey(k) {
 		const one = (v) => (typeof v === "string" && v.trim() !== "") || typeof v === "boolean" || (typeof v === "number" && fin(v));
 		if (k == null) return null;
@@ -437,12 +442,102 @@
 			return null;
 		}
 	}
+	function compileDag(M) {
+		const slotOf = dict();
+		const astBySlot = [];
+		const inpCount = M.inputs.length;
+		for (let i = 0; i < inpCount; i++) {
+			slotOf[M.inputs[i].id] = i;
+			astBySlot.push(null);
+		}
+		const compIds = Object.keys(M.comp);
+		for (let i = 0; i < compIds.length; i++) {
+			const id = compIds[i];
+			slotOf[id] = inpCount + i;
+			astBySlot.push(M.comp[id].ast);
+		}
+		const slotCount = inpCount + compIds.length;
+		for (const id of compIds) bindSlots(M.comp[id].ast, slotOf);
+		for (const inp of M.inputs) for (const mk of inp.marks) bindSlots(mk.ast, slotOf);
+		if (M.flow) {
+			bindSlots(M.flow.from.ast, slotOf);
+			for (const s of M.flow.steps) bindSlots(s.ast, slotOf);
+		}
+		if (M.head.ast) bindSlots(M.head.ast, slotOf);
+		if (M.curve) bindSlots(M.curve.ast, slotOf);
+
+		const seen = dict();
+		const cyclic = new Set();
+		const order = [];
+		const walk = (id, path) => {
+			if (seen[id] === 2) return;
+			if (seen[id] === 1) {
+				const loop = path.slice(path.indexOf(id));
+				for (const cid of loop) cyclic.add(cid);
+				M.errs.push(`loop: ${loop.concat(id).join(" → ")}`);
+				return;
+			}
+			seen[id] = 1;
+			for (const n of namesIn(M.comp[id].ast)) if (M.comp[n]) walk(n, path.concat(id));
+			seen[id] = 2;
+			if (!cyclic.has(id)) order.push(slotOf[id]);
+		};
+		for (const id of compIds) walk(id, []);
+
+		const slotMask = new Int32Array(slotCount);
+		for (let i = 0; i < inpCount; i++) slotMask[i] = 1 << i;
+		for (let i = 0; i < order.length; i++) {
+			const slot = order[i];
+			slotMask[slot] = maskOfAst(astBySlot[slot], slotMask);
+		}
+		const maskToSet = (mask) => {
+			const set = new Set();
+			for (let i = 0; i < inpCount; i++) if (mask & (1 << i)) set.add(M.inputs[i].id);
+			return set;
+		};
+		const compDeps = new Array(slotCount);
+		for (const id of compIds) {
+			const slot = slotOf[id];
+			compDeps[slot] = maskToSet(slotMask[slot]);
+		}
+		for (const inp of M.inputs) for (const mk of inp.marks) mk.deps = maskToSet(maskOfAst(mk.ast, slotMask));
+		if (M.flow) {
+			M.flow.from.deps = maskToSet(maskOfAst(M.flow.from.ast, slotMask));
+			for (const s of M.flow.steps) s.deps = maskToSet(maskOfAst(s.ast, slotMask));
+		}
+		if (M.head.ast) M.head.deps = maskToSet(maskOfAst(M.head.ast, slotMask));
+		let xSlot = -1;
+		const xDepOrder = [];
+		const xInvOrder = [];
+		if (M.curve) {
+			M.curve.deps = maskToSet(maskOfAst(M.curve.ast, slotMask));
+			xSlot = slotOf[M.curve.x];
+			const xBit = xSlot >= 0 ? 1 << xSlot : 0;
+			for (let i = 0; i < order.length; i++) {
+				const slot = order[i];
+				if (slotMask[slot] & xBit) xDepOrder.push(slot);
+				else xInvOrder.push(slot);
+			}
+		}
+		M.slotOf = slotOf;
+		M.astBySlot = astBySlot;
+		M.inpCount = inpCount;
+		M.slotCount = slotCount;
+		M.order = order;
+		M.xSlot = xSlot;
+		M.xDepOrder = xDepOrder;
+		M.xInvOrder = xInvOrder;
+		M.compDeps = compDeps;
+		M.vals = new Float64Array(slotCount);
+		M.curveVals = new Float64Array(slotCount);
+	}
 	function normalize(d) {
 		const errs = [];
 		const lang = typeof d.lang === "string" && /^[a-z]{2,3}(-[A-Za-z0-9]{2,8})?$/.test(d.lang) ? d.lang : D.documentElement.lang || "en";
 		const words = { ...WORDS };
-		if (d.words && typeof d.words === "object")
+		if (d.words && typeof d.words === "object") {
 			for (const k of Object.keys(WORDS)) if (typeof d.words[k] === "string" && d.words[k].trim()) words[k] = cut(d.words[k], 40);
+		}
 		const M = {
 			lang,
 			words,
@@ -485,7 +580,6 @@
 			const ast = compile(c.formula ?? c.value, `«${c.id}»`, errs);
 			M.comp[c.id] = { id: c.id, ast: ast || { k: "n", v: NaN } };
 		}
-		// flow
 		const f = d.flow;
 		if (f && typeof f === "object") {
 			const from = f.from && typeof f.from === "object" ? f.from : { value: f.from };
@@ -494,42 +588,43 @@
 			for (const s of arr(f.steps).slice(0, 10)) {
 				if (!s || typeof s !== "object") continue;
 				const ast = compile(s.value, `«${cut(s.label, 22)}»`, errs);
-				if (ast) steps.push({ label: cut(s.label, 22), ast, state: STATES.includes(s.state) ? s.state : null });
+				if (ast) steps.push({ label: cut(s.label, 22), ast, state: STATES.includes(s.state) ? s.state : null, deps: null });
 			}
-			if (fromAst && steps.length)
+			if (fromAst && steps.length) {
 				M.flow = {
-					from: { label: cut(from.label, 22), ast: fromAst },
+					from: { label: cut(from.label, 22), ast: fromAst, deps: null },
 					steps,
 					result: cut(typeof f.result === "string" ? f.result : f.result && f.result.label, 22),
 				};
+			}
 		}
-		// headline
 		const hd = typeof d.headline === "string" ? { value: d.headline } : d.headline && typeof d.headline === "object" ? d.headline : {};
 		M.head = {
 			label: cut(hd.label || (M.flow && M.flow.result), 28),
 			unit: cut(hd.unit ?? M.unit, 8),
 			ast: hd.value != null ? compile(hd.value, "headline", errs) : null,
+			deps: null,
 		};
 		if (!M.head.ast && !M.flow) {
 			const last = Object.keys(M.comp).pop();
-			if (last) M.head.ast = { k: "i", n: last };
+			if (last) M.head.ast = { k: "i", n: last, s: -1 };
 		}
-		// curve
 		const cv = d.curve;
 		if (cv && typeof cv === "object") {
 			if (typeof cv.x === "string" && M.inp[cv.x] && M.inp[cv.x].max > M.inp[cv.x].min) {
 				const ast = compile(cv.y, "curve", errs);
-				if (ast)
+				if (ast) {
 					M.curve = {
 						x: cv.x,
 						ast,
+						deps: null,
 						label: cut(cv.label, 28),
 						unit: cut(cv.unit ?? M.inp[cv.x].unit, 12),
 						yUnit: cut(cv.yUnit ?? M.unit, 8),
 					};
+				}
 			} else errs.push("curve: x");
 		}
-		// scenarios
 		M.scen = [];
 		for (const s of arr(d.scenarios).slice(0, 4)) {
 			if (!s || typeof s !== "object" || !s.values || typeof s.values !== "object") continue;
@@ -537,7 +632,6 @@
 			for (const k of Object.keys(s.values)) if (M.inp[k] && fin(toNum(s.values[k]))) values[k] = M.inp[k].fit(toNum(s.values[k]));
 			if (cut(s.label, 16) && Object.keys(values).length) M.scen.push({ label: cut(s.label, 16), values });
 		}
-		// save: one row, the named columns or else every input; a keyed row takes at most 12 cells (setRow's limit)
 		const sv0 = d.save;
 		if (sv0 && typeof sv0 === "object" && typeof sv0.table === "string" && sv0.table.trim()) {
 			const key = saveKey(sv0.key);
@@ -547,7 +641,6 @@
 			else if (key !== null && columns.length > 12) errs.push("save: name at most 12 columns");
 			else M.save = { table: sv0.table.trim(), key, columns };
 		}
-		// names that point nowhere, and loops
 		const check = (ast, where) => {
 			for (const n of namesIn(ast)) if (!M.inp[n] && !M.comp[n]) errs.push(`${where}: no “${n}”`);
 		};
@@ -559,70 +652,38 @@
 		}
 		if (M.head.ast) check(M.head.ast, "headline");
 		if (M.curve) check(M.curve.ast, "curve");
-		const seen = dict();
-		const walk = (id, path) => {
-			if (seen[id] === 2) return;
-			if (seen[id] === 1) {
-				errs.push(`loop: ${path.slice(path.indexOf(id)).concat(id).join(" → ")}`);
-				return;
-			}
-			seen[id] = 1;
-			for (const n of namesIn(M.comp[id].ast)) if (M.comp[n]) walk(n, path.concat(id));
-			seen[id] = 2;
-		};
-		for (const id in M.comp) walk(id, []);
+		compileDag(M);
 		return M;
 	}
 
-	// ---------- state
 	let M = null;
 	let ui = null;
-	// touched: the member's values; hand: those they set themselves; example: those set only by "Try an example"
 	const S = { values: dict(), touched: new Set(), hand: new Set(), example: new Set() };
 
-	function evaluator(over) {
-		const memo = new Map();
-		const busy = new Set();
-		const inVal = (id) => (over && id in over ? over[id] : S.values[id]);
-		const getter = (deps) => (name) => {
-			if (M.inp[name]) {
-				deps.add(name);
-				return inVal(name);
-			}
-			if (M.comp[name]) {
-				const r = getC(name);
-				for (const x of r.deps) deps.add(x);
-				return r.v;
-			}
-			return NaN;
-		};
-		const getC = (id) => {
-			let r = memo.get(id);
-			if (r) return r;
-			if (busy.has(id)) return { v: NaN, deps: new Set() };
-			busy.add(id);
-			const deps = new Set();
-			let v;
-			try {
-				v = ev(M.comp[id].ast, getter(deps));
-			} catch (e) {
-				v = NaN;
-			}
-			busy.delete(id);
-			r = { v: fin(v) ? v : NaN, deps };
-			memo.set(id, r);
-			return r;
-		};
-		return (ast) => {
-			const deps = new Set();
-			let v;
-			try {
-				v = ev(ast, getter(deps));
-			} catch (e) {
-				v = NaN;
-			}
-			return { v: fin(v) ? v : NaN, deps };
-		};
+	function evalCurrent() {
+		const vals = M.vals;
+		const inputs = M.inputs;
+		const inpCount = M.inpCount;
+		for (let i = 0; i < inpCount; i++) vals[i] = S.values[inputs[i].id];
+		for (let i = inpCount; i < M.slotCount; i++) vals[i] = NaN;
+		const order = M.order;
+		const astBySlot = M.astBySlot;
+		for (let i = 0; i < order.length; i++) {
+			const slot = order[i];
+			vals[slot] = safeEval(astBySlot[slot], vals);
+		}
+		return vals;
+	}
+	function evalCurveAt(x) {
+		const vals = M.curveVals;
+		vals[M.xSlot] = x;
+		const dep = M.xDepOrder;
+		const astBySlot = M.astBySlot;
+		for (let i = 0; i < dep.length; i++) {
+			const slot = dep[i];
+			vals[slot] = safeEval(astBySlot[slot], vals);
+		}
+		return safeEval(M.curve.ast, vals);
 	}
 	const stOf = (id) => (S.touched.has(id) ? "yours" : M.inp[id].state);
 	function stateOf(deps, skip) {
@@ -636,7 +697,6 @@
 	}
 	const missing = (deps, skip) => [...deps].filter((id) => id !== skip && stOf(id) === "unknown");
 
-	// ---------- numbers
 	const NF = new Map();
 	function fmt(v, dec) {
 		if (!fin(v)) return "–";
@@ -647,7 +707,7 @@
 		if (!f) {
 			try {
 				f = new Intl.NumberFormat(M ? M.lang : "en", { maximumFractionDigits: dec, minimumFractionDigits: 0 });
-			} catch (e) {
+			} catch {
 				f = new Intl.NumberFormat("en", { maximumFractionDigits: dec });
 			}
 			NF.set(dec, f);
@@ -660,7 +720,6 @@
 		return Math.ceil(v * k - 1e-9) / k;
 	};
 
-	// ---------- motion: every drawn number eases to its target (exponential ease-out), within ~200 ms while dragging
 	const A = { cur: dict(), tgt: dict(), tau: dict(), otau: dict(), raf: 0, t: 0, opening: true, openUntil: 0 };
 	function target(key, v, tau, openTau) {
 		const val = fin(v) ? v : 0;
@@ -705,19 +764,17 @@
 		else A.raf = 0;
 	}
 
-	// ---------- the page
 	const CSS = `
 body{margin:0}
 .mk{--ink:color-mix(in srgb,var(--q-text) 80%,var(--q-bg));--soft:color-mix(in srgb,var(--q-text) 17%,var(--q-bg));--hatch:repeating-linear-gradient(-45deg,color-mix(in srgb,var(--q-text) 32%,transparent) 0 1.5px,transparent 1.5px 6px);--phatch:repeating-linear-gradient(-45deg,color-mix(in srgb,var(--q-accent) 52%,transparent) 0 1.5px,transparent 1.5px 6px);--pbase:color-mix(in srgb,var(--q-accent) 6%,var(--q-bg));--pale:color-mix(in srgb,var(--q-accent) 62%,var(--q-bg));--ease:cubic-bezier(.2,.7,.2,1);
 box-sizing:border-box;position:relative;display:grid;grid-template-columns:minmax(0,36fr) minmax(0,64fr);grid-template-rows:auto auto minmax(0,1.2fr) minmax(0,1fr);grid-template-areas:"head head" "inputs top" "inputs flow" "inputs curve";column-gap:clamp(28px,4.8vw,72px);height:100vh;min-height:600px;padding:clamp(16px,2.6vw,36px);background:var(--q-bg);color:var(--q-text);font-family:var(--q-font);font-size:15px;line-height:1.4;-webkit-tap-highlight-color:transparent}
 .mk *,.mk *::before,.mk *::after{box-sizing:border-box}
 :where(.mk) button{font:inherit;color:inherit}
-.mk-head{grid-area:head;min-width:0;padding-bottom:clamp(10px,2vh,20px)}
+.mk-head{grid-area:head;min-width:0;padding-bottom:0}
 .mk--bare{padding:clamp(12px,1vw,16px)}
 .mk--bare .mk-title,.mk--bare .mk-line{display:none}
 .mk--bare .mk-head{padding-bottom:0}
 .mk .mk-title,.mk .mk-line{position:absolute;width:1px;height:1px;margin:-1px;padding:0;border:0;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
-.mk .mk-head{padding-bottom:0}
 .mk .mk-line .mk-src{display:none}
 .mk-title{margin:0;font-size:17px;font-weight:650;line-height:1.3;letter-spacing:-.005em}
 .mk-line{margin:2px 0 0;font-size:15px;line-height:1.4;color:var(--q-muted)}
@@ -800,11 +857,8 @@ box-sizing:border-box;position:relative;display:grid;grid-template-columns:minma
 .mk-tip.mk-note{transform:translate(0,6px);font-size:14px}
 .mk-tip.mk-note.mk-on{pointer-events:auto}
 .mk-tip.mk-note:has(.mk-tell){padding:7px}
-/* room beside the button for the reason a note did not go: a tip with only the button widens to the right for it */
 .mk-tip.mk-note:has(.mk-tip-txt):has(.mk-tell),.mk-tip.mk-note:has(.mk-tell-why:not(:empty)){width:280px}
 .mk-tip:has(.mk-tell) .mk-tip-txt{padding:2px 4px 0}
-/* the reason a note did not go stands quietly beside the button, over a cell that holds no height of its own, so
-   nothing moves when it comes and goes */
 .mk-tell{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;column-gap:12px}
 .mk-tell-c{position:relative;align-self:stretch}
 .mk-tip-txt+.mk-tell{margin-top:8px}
@@ -931,8 +985,6 @@ box-sizing:border-box;position:relative;display:grid;grid-template-columns:minma
 .mk-tw{height:30px}
 .mk{grid-template-columns:minmax(0,1fr);grid-template-rows:none;grid-template-areas:"head" "top" "flow" "tools" "inputs" "curve";height:auto;min-height:100vh}
 .mk-tools{grid-area:tools}
-.mk-head{padding-right:0!important}
-.mk-head{padding-bottom:18px}
 .mk-tools{justify-self:stretch;justify-content:flex-start;margin:22px 0 4px}
 .mk-reason{text-align:left}
 .mk-inputs{overflow:visible;margin:0;padding:0}
@@ -981,12 +1033,10 @@ box-sizing:border-box;position:relative;display:grid;grid-template-columns:minma
 		const W = M.words;
 		const root = h("main", BARE ? "mk mk--bare" : "mk");
 		root.lang = M.lang;
-		ui = { root, rows: [], W, hl: null };
-		// head
+		ui = { root, rows: [], W, hl: null, dragging: false };
 		ui.err = h("p", "mk-err");
 		const line = M.line || M.source ? h("p", "mk-line", [M.line || null, M.source ? srcLink(M.source) : null]) : null;
 		const head = h("header", "mk-head", [h("h1", "mk-title", M.title || D.title || ""), line, ui.err]);
-		// tools: scenarios, reset, save
 		const tools = h("div", "mk-tools");
 		ui.chips = M.scen.map((sc) => {
 			const b = h("button", "mk-chip", sc.label);
@@ -1009,7 +1059,6 @@ box-sizing:border-box;position:relative;display:grid;grid-template-columns:minma
 			ui.reason.setAttribute("role", "status");
 			tools.append(ui.save, ui.reason);
 		}
-		// inputs
 		const inputs = h("section", "mk-inputs");
 		let i = 0;
 		for (const g of M.groups) {
@@ -1022,22 +1071,29 @@ box-sizing:border-box;position:relative;display:grid;grid-template-columns:minma
 		const legend = h(
 			"div",
 			"mk-legend",
-			["known", "assumed", "unknown", "yours"].filter((k) => present.has(k)).map((k) => {
-				const sw = h("i", "mk-sw");
-				sw.dataset.st = k;
-				return h("span", "mk-lg", [sw, k === "yours" ? W.yours : W[k]]);
-			}),
+			["known", "assumed", "unknown", "yours"]
+				.filter((k) => present.has(k))
+				.map((k) => {
+					const sw = h("i", "mk-sw");
+					sw.dataset.st = k;
+					return h("span", "mk-lg", [sw, k === "yours" ? W.yours : W[k]]);
+				}),
 		);
 		legend.setAttribute("aria-hidden", "true");
 		inputs.append(legend);
-		const longest = Math.max(...M.inputs.map((x) => Math.max(fmt(x.max, x.dec).length, fmt(x.min, x.dec).length) * 10 + (x.unit ? x.unit.length * 7.5 + 4 : 0)));
+		const longest = Math.max(
+			...M.inputs.map((x) => Math.max(fmt(x.max, x.dec).length, fmt(x.min, x.dec).length) * 10 + (x.unit ? x.unit.length * 7.5 + 4 : 0)),
+		);
 		inputs.style.setProperty("--vw", `${Math.round(clamp(longest + 4, 56, 132))}px`);
 		root.append(head, tools);
 		ui.head = head;
 		ui.tools = tools;
 		ui.inputs = inputs;
-		inputs.addEventListener("scroll", () => inputs.classList.toggle("mk-more", inputs.scrollTop + inputs.clientHeight < inputs.scrollHeight - 2), { passive: true });
-		// the hero comes first in reading order (the grid places it on the right)
+		inputs.addEventListener(
+			"scroll",
+			() => inputs.classList.toggle("mk-more", inputs.scrollTop + inputs.clientHeight < inputs.scrollHeight - 2),
+			{ passive: true },
+		);
 		buildTop(root);
 		if (M.flow) buildFlow(root);
 		root.append(inputs);
@@ -1050,13 +1106,11 @@ box-sizing:border-box;position:relative;display:grid;grid-template-columns:minma
 		ui.tip.setAttribute("role", "tooltip");
 		ui.tip.addEventListener("keydown", (e) => {
 			if (!ui.noteFor || (e.key !== "Escape" && e.key !== "Tab")) return;
-			// out of the note: hideTip puts the focus back on its label, and Tab goes on from there
 			if (e.key === "Escape" || e.shiftKey) e.preventDefault();
 			hideTip();
 		});
 		D.body.append(root, ui.tip);
 		ui.err.textContent = M.errs.length ? `${W.error}: ${M.errs[0]}${M.errs.length > 1 ? ` (+${M.errs.length - 1})` : ""}` : "";
-		// sizes
 		const ro = new ResizeObserver(() => layout());
 		if (ui.flow) ro.observe(ui.flow.box);
 		if (ui.curve) ro.observe(ui.curve.box);
@@ -1071,7 +1125,6 @@ box-sizing:border-box;position:relative;display:grid;grid-template-columns:minma
 		const W = M.words;
 		const row = h("div", "mk-row");
 		row.style.setProperty("--i", i);
-		// a label opens the input's note, and where the bridge takes a note to the app's owner, its button
 		const opens = !!inp.note || canTell();
 		const lab = h("span", opens ? "mk-label mk-noted" : "mk-label", inp.label);
 		const r = { inp, row, lab };
@@ -1088,7 +1141,6 @@ box-sizing:border-box;position:relative;display:grid;grid-template-columns:minma
 					e.preventDefault();
 					toggleNote(lab, inp);
 				} else if (e.key === "Tab" && !e.shiftKey && ui.noteFor === lab) {
-					// the open note's button comes next
 					const b = ui.tip.querySelector(".mk-tell-b");
 					if (b) {
 						e.preventDefault();
@@ -1180,8 +1232,9 @@ box-sizing:border-box;position:relative;display:grid;grid-template-columns:minma
 			ui.dragging = true;
 			touch();
 		});
-		range.addEventListener("pointerup", () => (ui.dragging = false));
-		range.addEventListener("pointercancel", () => (ui.dragging = false));
+		range.addEventListener("pointerup", endDrag);
+		range.addEventListener("pointercancel", endDrag);
+		range.addEventListener("change", endDrag);
 		range.addEventListener("keydown", (e) => {
 			if (e.key === "Enter" || e.key === " ") {
 				e.preventDefault();
@@ -1226,7 +1279,10 @@ box-sizing:border-box;position:relative;display:grid;grid-template-columns:minma
 		}
 		ui.go = h("div", "mk-go", [ui.goBtn, ui.hint]);
 		const unit = M.head.unit ? h("span", "mk-hl-unit", M.head.unit) : null;
-		ui.hl = h("div", "mk-hl", [h("div", "mk-hl-label", [h("span", null, M.head.label || ""), ui.hlTag, ui.provTag]), h("div", "mk-hl-fig", [ui.hlNum, unit])]);
+		ui.hl = h("div", "mk-hl", [
+			h("div", "mk-hl-label", [h("span", null, M.head.label || ""), ui.hlTag, ui.provTag]),
+			h("div", "mk-hl-fig", [ui.hlNum, unit]),
+		]);
 		top.append(ui.hl, ui.go);
 		if (M.curve) {
 			ui.beNum = h("span", null, "");
@@ -1278,14 +1334,13 @@ box-sizing:border-box;position:relative;display:grid;grid-template-columns:minma
 	}
 
 	function buildCurve(root) {
-		const W = M.words;
 		const xi = M.inp[M.curve.x];
 		const box = h("div", "mk-cv-box");
 		const svg = sv("svg", "mk-cv-svg", { tabindex: "0", role: "slider", "aria-label": `${M.curve.label || ""} · ${xi.label}` });
 		const defs = sv("defs");
 		const cu = sv("clipPath", null, { id: "mk-cu" });
 		const cd = sv("clipPath", null, { id: "mk-cd" });
-		const C = { box, svg, w: 0, h: 0, N: 121 };
+		const C = { box, svg, w: 0, h: 0, N: 121, hover: null, hoverY: NaN, xtKey: "" };
 		C.ru = sv("rect");
 		C.rd = sv("rect");
 		cu.append(C.ru);
@@ -1314,7 +1369,6 @@ box-sizing:border-box;position:relative;display:grid;grid-template-columns:minma
 		ui.curve = C;
 		C.wrap = wrap;
 		root.append(wrap);
-		// drag on the curve moves the x slider; hover reads the curve
 		const xAt = (e) => {
 			const r = svg.getBoundingClientRect();
 			return C.invX ? xi.snap(C.invX(e.clientX - r.left)) : null;
@@ -1325,6 +1379,7 @@ box-sizing:border-box;position:relative;display:grid;grid-template-columns:minma
 			S.touched.add(xi.id);
 			S.hand.add(xi.id);
 			C.hover = null;
+			C.hoverY = NaN;
 			update();
 		};
 		let down = null;
@@ -1332,7 +1387,13 @@ box-sizing:border-box;position:relative;display:grid;grid-template-columns:minma
 			if (e.button) return;
 			down = { x: e.clientX, y: e.clientY, id: e.pointerId, touch: e.pointerType === "touch", moved: false };
 			if (!down.touch) {
-				svg.setPointerCapture(e.pointerId);
+				if (typeof svg.setPointerCapture === "function" && e.pointerId !== undefined) {
+					try {
+						svg.setPointerCapture(e.pointerId);
+					} catch (err) {
+						if (err && err.name !== "NotFoundError" && err.name !== "InvalidStateError") console.error(err);
+					}
+				}
 				ui.dragging = true;
 				setX(xAt(e));
 			}
@@ -1346,10 +1407,12 @@ box-sizing:border-box;position:relative;display:grid;grid-template-columns:minma
 						return;
 					}
 					down.moved = true;
-					try {
-						svg.setPointerCapture(e.pointerId);
-					} catch (err) {
-						/* the pointer is gone */
+					if (typeof svg.setPointerCapture === "function" && e.pointerId !== undefined) {
+						try {
+							svg.setPointerCapture(e.pointerId);
+						} catch (err) {
+							if (err && err.name !== "NotFoundError" && err.name !== "InvalidStateError") console.error(err);
+						}
 					}
 					ui.dragging = true;
 				}
@@ -1357,38 +1420,51 @@ box-sizing:border-box;position:relative;display:grid;grid-template-columns:minma
 				return;
 			}
 			if (e.pointerType === "mouse") {
-				C.hover = xAt(e);
-				drawCurve();
+				const hx = xAt(e);
+				if (hx !== C.hover) {
+					C.hover = hx;
+					C.hoverY = hx != null ? evalCurveAt(hx) : NaN;
+					drawCurve();
+				}
 			}
 		});
 		const end = (e) => {
 			if (down && down.touch && !down.moved && e.type === "pointerup") setX(xAt(e));
 			down = null;
-			ui.dragging = false;
+			endDrag();
 		};
 		svg.addEventListener("pointerup", end);
 		svg.addEventListener("pointercancel", end);
 		svg.addEventListener("pointerleave", () => {
-			C.hover = null;
-			drawCurve();
+			if (C.hover !== null) {
+				C.hover = null;
+				C.hoverY = NaN;
+				drawCurve();
+			}
 		});
 		svg.addEventListener("keydown", (e) => {
 			const v = S.values[xi.id];
 			const big = Math.max(xi.step, niceStep((xi.max - xi.min) / 10));
-			const map = { ArrowRight: v + xi.step, ArrowUp: v + xi.step, ArrowLeft: v - xi.step, ArrowDown: v - xi.step, PageUp: v + big, PageDown: v - big, Home: xi.min, End: xi.max };
+			const map = {
+				ArrowRight: v + xi.step,
+				ArrowUp: v + xi.step,
+				ArrowLeft: v - xi.step,
+				ArrowDown: v - xi.step,
+				PageUp: v + big,
+				PageDown: v - big,
+				Home: xi.min,
+				End: xi.max,
+			};
 			if (!(e.key in map)) return;
 			e.preventDefault();
 			setX(xi.snap(map[e.key]));
 		});
 		svg.setAttribute("aria-valuemin", String(xi.min));
 		svg.setAttribute("aria-valuemax", String(xi.max));
-		void W;
 	}
 
-	// ---------- layout (sizes come from the boxes)
 	function layout() {
 		if (!ui) return;
-		ui.head.style.paddingRight = isPhone() ? "" : `${ui.tools.offsetWidth + 24}px`;
 		const inp = ui.inputs;
 		ui.root.classList.remove("mk-tight");
 		if (!isPhone() && inp.scrollHeight > inp.clientHeight + 2) ui.root.classList.add("mk-tight");
@@ -1404,7 +1480,6 @@ box-sizing:border-box;position:relative;display:grid;grid-template-columns:minma
 			F.h = F.box.clientHeight;
 		}
 		if (F && F.o === "h") {
-			// names shrink a little to keep whole words, before any word is broken
 			draw();
 			const over = () => F.cols.some((c) => c.name.scrollWidth > c.name.clientWidth + 1);
 			const size = (v) => {
@@ -1417,7 +1492,9 @@ box-sizing:border-box;position:relative;display:grid;grid-template-columns:minma
 				size(fs);
 			}
 			for (const c of F.cols) if (c.name.scrollWidth > c.name.clientWidth + 1) c.name.style.overflowWrap = "anywhere";
-		} else if (F) for (const c of F.cols) c.name.style.fontSize = "";
+		} else if (F) {
+			for (const c of F.cols) c.name.style.fontSize = "";
+		}
 		const C = ui.curve;
 		if (C) {
 			C.w = C.box.clientWidth;
@@ -1427,37 +1504,50 @@ box-sizing:border-box;position:relative;display:grid;grid-template-columns:minma
 		draw();
 	}
 
-	// ---------- update: compute everything from the values, then let the frames ease there
 	function update() {
 		if (!M || !ui) return;
-		const E = evaluator();
-		for (const r of ui.rows) paintRow(r, E);
+		const vals = evalCurrent();
+		for (const r of ui.rows) paintRow(r, vals);
 		let rem = null;
 		if (ui.flow) {
 			const F = ui.flow;
 			const fl = M.flow;
-			const parts = [E(fl.from.ast), ...fl.steps.map((s) => E(s.ast))];
 			const all = new Set();
-			let left = parts[0].v;
-			parts.forEach((p, i) => {
-				if (i) left -= p.v;
-				for (const d of p.deps) all.add(d);
+			const v0 = safeEval(fl.from.ast, vals);
+			let left = v0;
+			const stepCount = fl.steps.length;
+			for (let i = 0; i <= stepCount; i++) {
+				const spec = i === 0 ? fl.from : fl.steps[i - 1];
+				const v = i === 0 ? v0 : safeEval(spec.ast, vals);
+				if (i) left -= v;
+				for (const d of spec.deps) all.add(d);
 				const c = F.cols[i];
-				c.deps = p.deps;
-				let st = stateOf(p.deps);
-				const own = i ? fl.steps[i - 1].state : null;
+				c.deps = spec.deps;
+				let st = stateOf(spec.deps);
+				const own = i ? spec.state : null;
 				if (own && RANK[own] > RANK[st]) st = own;
 				c.st = st;
-				c.v = p.v;
-				target(`f${i}`, p.v, 70, 180 + i * 45);
-			});
+				c.v = v;
+				target(`f${i}`, v, 70, 180 + i * 45);
+			}
 			const rc = F.cols[F.cols.length - 1];
 			rc.deps = all;
 			rc.st = stateOf(all) === "unknown" || F.cols.some((c) => c !== rc && c.st === "unknown") ? "unknown" : "known";
 			rc.v = left;
 			rem = { v: left, deps: all };
 			for (const c of F.cols) {
-				const sign = c.st === "unknown" ? "" : c.k === "res" ? (!fin(c.v) || Math.round(c.v) === 0 ? "" : c.v > 0 ? "pos" : "neg") : c.k === "step" && c.v < 0 ? "up" : "";
+				const sign =
+					c.st === "unknown"
+						? ""
+						: c.k === "res"
+							? !fin(c.v) || Math.round(c.v) === 0
+								? ""
+								: c.v > 0
+									? "pos"
+									: "neg"
+							: c.k === "step" && c.v < 0
+								? "up"
+								: "";
 				for (const e of [c.bar, c.amt]) {
 					e.dataset.st = c.st;
 					e.dataset.sign = sign;
@@ -1465,11 +1555,12 @@ box-sizing:border-box;position:relative;display:grid;grid-template-columns:minma
 			}
 			F.box.setAttribute(
 				"aria-label",
-				F.cols.map((c, i) => `${i === 0 ? M.flow.from.label : i === F.cols.length - 1 ? M.flow.result : M.flow.steps[i - 1].label}: ${c.st === "unknown" ? "?" : fmt(c.v, 0)}`).join(", "),
+				F.cols
+					.map((c, i) => `${i === 0 ? M.flow.from.label : i === F.cols.length - 1 ? M.flow.result : M.flow.steps[i - 1].label}: ${c.st === "unknown" ? "?" : fmt(c.v, 0)}`)
+					.join(", "),
 			);
 		}
-		// headline
-		const hv = M.head.ast ? E(M.head.ast) : rem;
+		const hv = M.head.ast ? { v: safeEval(M.head.ast, vals), deps: M.head.deps } : rem;
 		if (hv) {
 			ui.hv = hv;
 			const was = ui.hst;
@@ -1480,12 +1571,8 @@ box-sizing:border-box;position:relative;display:grid;grid-template-columns:minma
 			target("hl", hv.v, 80, 320);
 		}
 		paintHead();
-		if (ui.curve) computeCurve();
-		// tools
-		if (ui.reset.hidden !== (S.touched.size === 0)) {
-			ui.reset.hidden = S.touched.size === 0;
-			ui.head.style.paddingRight = isPhone() ? "" : `${ui.tools.offsetWidth + 24}px`;
-		}
+		if (ui.curve) computeCurve(vals);
+		if (ui.reset.hidden !== (S.touched.size === 0)) ui.reset.hidden = S.touched.size === 0;
 		if (ui.save) ui.save.disabled = S.touched.size === 0;
 		for (let i = 0; i < ui.chips.length; i++) {
 			const sc = M.scen[i];
@@ -1498,7 +1585,7 @@ box-sizing:border-box;position:relative;display:grid;grid-template-columns:minma
 		kick();
 	}
 
-	function paintRow(r, E) {
+	function paintRow(r, vals) {
 		const inp = r.inp;
 		const v = S.values[inp.id];
 		const st = stOf(inp.id);
@@ -1511,12 +1598,12 @@ box-sizing:border-box;position:relative;display:grid;grid-template-columns:minma
 		r.mine.hidden = st !== "yours";
 		r.range.setAttribute("aria-valuetext", st === "unknown" ? `${M.words.unknown}` : `${fmt(v, inp.vdec)} ${inp.unit}`.trim());
 		for (const mk of r.marks) {
-			const res = E(mk.m.ast);
-			mk.m.v = res.v;
-			mk.m.st = stateOf(res.deps);
-			const ok = fin(res.v) && res.v >= inp.min && res.v <= inp.max;
+			const mv = safeEval(mk.m.ast, vals);
+			mk.m.v = mv;
+			mk.m.st = stateOf(mk.m.deps);
+			const ok = fin(mv) && mv >= inp.min && mv <= inp.max;
 			mk.b.hidden = !ok;
-			if (ok) mk.b.style.setProperty("--r", String((res.v - inp.min) / (inp.max - inp.min)));
+			if (ok) mk.b.style.setProperty("--r", String((mv - inp.min) / (inp.max - inp.min)));
 			mk.b.dataset.st = mk.m.st === "assumed" ? "assumed" : "known";
 		}
 	}
@@ -1535,26 +1622,24 @@ box-sizing:border-box;position:relative;display:grid;grid-template-columns:minma
 		ui.hl.dataset.sign = prov || !fin(v) || Math.round(v) === 0 ? "" : v > 0 ? "pos" : "neg";
 	}
 
-	function computeCurve() {
+	function computeCurve(vals) {
 		const C = ui.curve;
 		const cv = M.curve;
 		const xi = M.inp[cv.x];
 		const N = C.N;
 		if (!C.yT) C.yT = new Float64Array(N);
-		const all = new Set();
-		const xs = [];
+		if (!C.xs) C.xs = new Float64Array(N);
+		M.curveVals.set(vals);
+		const span = xi.max - xi.min;
 		for (let i = 0; i < N; i++) {
-			const x = xi.min + (i / (N - 1)) * (xi.max - xi.min);
-			const r = evaluator({ [cv.x]: x })(cv.ast);
-			xs.push(x);
-			C.yT[i] = r.v;
-			for (const d of r.deps) all.add(d);
+			const x = xi.min + (i / (N - 1)) * span;
+			C.xs[i] = x;
+			C.yT[i] = evalCurveAt(x);
 		}
 		if (!C.y) C.y = Float64Array.from(C.yT, (v) => (A.opening && !reduced() ? 0 : v));
-		C.xs = xs;
-		C.deps = all;
+		C.deps = cv.deps;
 		const was = C.st;
-		C.st = stateOf(all, cv.x);
+		C.st = stateOf(cv.deps, cv.x);
 		if (was === "unknown" && C.st !== "unknown" && !reduced()) {
 			C.y.fill(0);
 			A.cur.dy = 0;
@@ -1562,43 +1647,55 @@ box-sizing:border-box;position:relative;display:grid;grid-template-columns:minma
 		C.wrap.dataset.st = C.st;
 		C.xKnown = stOf(cv.x) !== "unknown";
 		C.wrap.dataset.x = C.xKnown ? "known" : "unknown";
-		const cur = evaluator()(cv.ast);
-		C.cur = cur.v;
+		const curV = safeEval(cv.ast, vals);
+		C.cur = curV;
+		if (C.hover != null) C.hoverY = evalCurveAt(C.hover);
 		target("dx", S.values[cv.x], 60, 300);
-		target("dy", cur.v, 70, 300);
-		// break-even: the first x where the curve reaches zero, searched past the range when needed
-		const f = (x) => evaluator({ [cv.x]: x })(cv.ast).v;
+		target("dy", curV, 70, 300);
 		const bisect = (a, b) => {
 			for (let k = 0; k < 40; k++) {
 				const m = (a + b) / 2;
-				if (f(m) >= 0) b = m;
+				if (evalCurveAt(m) >= 0) b = m;
 				else a = m;
 			}
 			return b;
 		};
+		let firstFin = -1;
+		for (let i = 0; i < N; i++) {
+			if (fin(C.yT[i])) {
+				firstFin = i;
+				break;
+			}
+		}
 		let be = { kind: "never" };
-		if (C.yT[0] >= 0) be = { kind: xi.min > 0 && C.yT[0] > 0 ? "below" : "in", x: xi.min };
-		else {
-			for (let i = 1; i < N; i++)
-				if (C.yT[i - 1] < 0 && C.yT[i] >= 0) {
-					be = { kind: "in", x: bisect(xs[i - 1], xs[i]) };
-					break;
-				}
-			if (be.kind === "never" && fin(C.yT[N - 1]) && C.yT[N - 1] > C.yT[0]) {
-				let a = xi.max;
-				for (let k = 2; k <= 256; k *= 2) {
-					const b = xi.min + (xi.max - xi.min) * k;
-					if (f(b) >= 0) {
-						be = { kind: "out", x: bisect(a, b) };
+		if (firstFin >= 0) {
+			if (C.yT[firstFin] >= 0) {
+				be = { kind: C.xs[firstFin] > 0 && C.yT[firstFin] > 0 ? "below" : "in", x: C.xs[firstFin] };
+			} else {
+				let prev = firstFin;
+				for (let i = firstFin + 1; i < N; i++) {
+					if (!fin(C.yT[i])) continue;
+					if (C.yT[prev] < 0 && C.yT[i] >= 0) {
+						be = { kind: "in", x: bisect(C.xs[prev], C.xs[i]) };
 						break;
 					}
-					a = b;
+					prev = i;
+				}
+				if (be.kind === "never" && fin(C.yT[N - 1]) && C.yT[N - 1] > C.yT[firstFin]) {
+					let a = xi.max;
+					for (let k = 2; k <= 256; k *= 2) {
+						const b = xi.min + span * k;
+						if (evalCurveAt(b) >= 0) {
+							be = { kind: "out", x: bisect(a, b) };
+							break;
+						}
+						a = b;
+					}
 				}
 			}
 		}
 		C.be = be;
 		if (be.x != null) target("bx", Math.min(be.x, xi.max), 70, 300);
-		// the secondary figure in the top
 		const W = M.words;
 		if (ui.be) {
 			const prov = C.st === "unknown";
@@ -1615,7 +1712,6 @@ box-sizing:border-box;position:relative;display:grid;grid-template-columns:minma
 		C.svg.setAttribute("aria-valuetext", `${fmt(S.values[cv.x], xi.dec)} ${M.curve.unit}`.trim());
 	}
 
-	// ---------- drawing, every frame while something moves
 	function draw() {
 		if (!ui) return;
 		if (ui.flow) drawFlow();
@@ -1775,25 +1871,27 @@ box-sizing:border-box;position:relative;display:grid;grid-template-columns:minma
 			C.grid.innerHTML = g;
 			C.gk = g;
 		}
-		const xt = niceTicks(xi.min, xi.max, W < 420 ? 3 : 5);
-		let gx = "";
-		let stop = Infinity;
-		for (let i = xt.length - 1; i >= 0; i--) {
-			const t = xt[i];
-			const last = i === xt.length - 1;
-			const xx = X(t);
-			const tx = `${fmt(t, xi.dec)}${last && M.curve.unit ? ` ${M.curve.unit}` : ""}`;
-			const w = tx.length * 7;
-			const anchor = last && R - xx < w / 2 + 4 ? "end" : "middle";
-			const left = anchor === "end" ? R - w : xx - w / 2;
-			const rightEdge = anchor === "end" ? R : xx + w / 2;
-			if (rightEdge > stop - 10) continue;
-			stop = left;
-			gx += `<text class="mk-cv-t" x="${f1(anchor === "end" ? R : xx)}" y="${f1(B + 19)}" text-anchor="${anchor}">${esc(tx)}</text>`;
-		}
-		if (C.xk !== gx) {
+		const xTickCount = W < 420 ? 3 : 5;
+		const xtKey = `${f1(L)}|${f1(R)}|${f1(B)}|${xTickCount}`;
+		if (C.xtKey !== xtKey) {
+			const xt = niceTicks(xi.min, xi.max, xTickCount);
+			let gx = "";
+			let stop = Infinity;
+			for (let i = xt.length - 1; i >= 0; i--) {
+				const t = xt[i];
+				const last = i === xt.length - 1;
+				const xx = X(t);
+				const tx = `${fmt(t, xi.dec)}${last && M.curve.unit ? ` ${M.curve.unit}` : ""}`;
+				const w = tx.length * 7;
+				const anchor = last && R - xx < w / 2 + 4 ? "end" : "middle";
+				const left = anchor === "end" ? R - w : xx - w / 2;
+				const rightEdge = anchor === "end" ? R : xx + w / 2;
+				if (rightEdge > stop - 10) continue;
+				stop = left;
+				gx += `<text class="mk-cv-t" x="${f1(anchor === "end" ? R : xx)}" y="${f1(B + 19)}" text-anchor="${anchor}">${esc(tx)}</text>`;
+			}
 			C.xt.innerHTML = gx;
-			C.xk = gx;
+			C.xtKey = xtKey;
 		}
 		const z = Y(0);
 		let d = "";
@@ -1827,7 +1925,6 @@ box-sizing:border-box;position:relative;display:grid;grid-template-columns:minma
 		rect(C.rd, z, B + 20);
 		setLine(C.zero, L, z, R, z);
 		const W0 = M.words;
-		// the current x: a dot that follows the slider
 		const dx = X(clamp(A.cur.dx, xi.min, xi.max));
 		const dy = fin(C.cur) ? Y(A.cur.dy) : z;
 		C.dot.setAttribute("cx", f1(dx));
@@ -1835,7 +1932,6 @@ box-sizing:border-box;position:relative;display:grid;grid-template-columns:minma
 		setLine(C.drop, dx, dy + 8, dx, B);
 		let lbl = `<tspan class="mk-m">${esc(`${fmt(S.values[xi.id], xi.dec)} ${M.curve.unit}`.trim())}</tspan>`;
 		if (fin(C.cur)) lbl += `<tspan dx="8">${esc(`${C.cur > 0 ? "+" : ""}${fmt(A.cur.dy, 0)} ${M.curve.yUnit}`.trim())}</tspan>`;
-		// the label goes on the open side of the line: below a rising line, above a falling one
 		const at = clamp(Math.round(((A.cur.dx - xi.min) / (xi.max - xi.min)) * (N - 1)), 0, N - 1);
 		const ya = C.y[Math.max(0, at - 2)];
 		const yb = C.y[Math.min(N - 1, at + 2)];
@@ -1852,7 +1948,6 @@ box-sizing:border-box;position:relative;display:grid;grid-template-columns:minma
 			C.dl.innerHTML = lbl;
 			C.dk = lbl;
 		}
-		// break-even marker
 		const be = C.be || { kind: "never" };
 		const showBe = be.kind !== "never" && fin(A.cur.bx);
 		for (const e of [C.bev, C.bed, C.bel]) e.style.display = showBe ? "" : "none";
@@ -1871,14 +1966,13 @@ box-sizing:border-box;position:relative;display:grid;grid-template-columns:minma
 			if (C.bel.textContent !== tx) C.bel.textContent = tx;
 			C.bev.style.display = near ? "none" : "";
 		}
-		// hover readout
 		const hv = C.hover;
 		const showHv = hv != null;
 		C.hv.style.display = showHv ? "" : "none";
 		C.hl.style.display = showHv ? "" : "none";
 		if (showHv) {
 			const hx = X(hv);
-			const hy = evaluator({ [xi.id]: hv })(M.curve.ast).v;
+			const hy = C.hoverY;
 			setLine(C.hv, hx, T, hx, B);
 			C.hl.setAttribute("x", f1(hx + (hx > R - 140 ? -8 : 8)));
 			C.hl.setAttribute("y", f1(B - 8));
@@ -1894,7 +1988,6 @@ box-sizing:border-box;position:relative;display:grid;grid-template-columns:minma
 		l.setAttribute("y2", y2.toFixed(1));
 	}
 
-	// ---------- highlight: a slice and the sliders that drive it light up together
 	function setHL(next) {
 		if (!ui) return;
 		ui.hlState = next;
@@ -1916,16 +2009,16 @@ box-sizing:border-box;position:relative;display:grid;grid-template-columns:minma
 			r.row.classList.toggle("mk-dim", !!rows && rows.size > 0 && !rows.has(r.inp.id));
 			r.row.classList.toggle("mk-hot", !!rows && rows.has(r.inp.id));
 		}
-		if (F)
+		if (F) {
 			for (const c of F.cols) {
 				const dim = !!cols && !cols.has(c.i);
 				for (const e of [c.bar, c.amt, c.name]) e.classList.toggle("mk-dim", dim);
 				c.bar.classList.toggle("mk-hot", !!cols && cols.has(c.i) && !!H && H.col != null);
 				c.name.classList.toggle("mk-hot", !!cols && cols.has(c.i));
 			}
+		}
 	}
 
-	// ---------- tips and notes
 	function showTip(b, m, inp) {
 		const t = ui.tip;
 		t.classList.remove("mk-note");
@@ -1944,7 +2037,6 @@ box-sizing:border-box;position:relative;display:grid;grid-template-columns:minma
 	}
 	function hideTip() {
 		if (!ui || !ui.tip) return;
-		// a closed tip is hidden, so nothing in it takes the focus: what was focused in it goes back to its label
 		const inside = ui.tip.contains(D.activeElement);
 		hushTold();
 		ui.tip.classList.remove("mk-on");
@@ -1959,7 +2051,6 @@ box-sizing:border-box;position:relative;display:grid;grid-template-columns:minma
 		hideTip();
 		const t = ui.tip;
 		t.classList.add("mk-note");
-		// what the note is about: the input and its value as the member sees it now
 		const st = stOf(inp.id);
 		const shown = st === "unknown" ? "?" : `${fmt(S.values[inp.id], inp.vdec)} ${inp.unit}`.trim();
 		const tell = tellFoot(noteAbout(inp.label, shown), inp.id, inp.ask);
@@ -1974,7 +2065,6 @@ box-sizing:border-box;position:relative;display:grid;grid-template-columns:minma
 		const w = t.offsetWidth;
 		const ht = t.offsetHeight;
 		t.style.left = `${clamp(r.left, 8, innerWidth - w - 8)}px`;
-		// under the label, or over it where the window has no room under it
 		t.style.top = `${r.bottom + 6 + ht > innerHeight - 8 && r.top - ht - 12 >= 8 ? r.top - ht - 12 : r.bottom}px`;
 		ui.noteFor = lab;
 		lab.setAttribute("aria-expanded", "true");
@@ -1986,7 +2076,6 @@ box-sizing:border-box;position:relative;display:grid;grid-template-columns:minma
 		if (e.key === "Escape") hideTip();
 	}
 
-	// ---------- actions
 	let glideT = 0;
 	function glide() {
 		if (reduced() || !ui) return;
@@ -2005,19 +2094,20 @@ box-sizing:border-box;position:relative;display:grid;grid-template-columns:minma
 	}
 	function tryExample() {
 		let any = false;
-		for (const inp of M.inputs)
+		for (const inp of M.inputs) {
 			if (stOf(inp.id) === "unknown") {
 				S.values[inp.id] = inp.value;
 				S.touched.add(inp.id);
 				S.example.add(inp.id);
 				any = true;
 			}
+		}
 		if (!any) return;
 		if (!reduced()) for (const k in A.cur) if (/^f\d+$/.test(k)) A.cur[k] = 0;
 		let had = false;
 		try {
 			had = ui.goBtn.matches(":focus-visible");
-		} catch (e) {
+		} catch {
 			had = false;
 		}
 		glide();
@@ -2055,13 +2145,14 @@ box-sizing:border-box;position:relative;display:grid;grid-template-columns:minma
 		const W = M.words;
 		const b = ui.save;
 		const cols = M.save.columns;
-		const E = evaluator();
+		const vals = evalCurrent();
 		const cells = {};
 		for (const c of cols) {
 			if (M.inp[c]) cells[c] = stOf(c) === "unknown" ? null : S.values[c];
 			else {
-				const r = E({ k: "i", n: c });
-				cells[c] = stateOf(r.deps) === "unknown" || !fin(r.v) ? null : Math.round(r.v * 100) / 100;
+				const slot = M.slotOf[c];
+				const v = vals[slot];
+				cells[c] = stateOf(M.compDeps[slot]) === "unknown" || !fin(v) ? null : Math.round(v * 100) / 100;
 			}
 		}
 		b.disabled = true;
@@ -2084,38 +2175,50 @@ box-sizing:border-box;position:relative;display:grid;grid-template-columns:minma
 	function speak() {
 		if (!ui || !ui.live) return;
 		const parts = [];
-		if (ui.hv && M.head.label) parts.push(`${M.head.label}: ${ui.hst === "unknown" ? M.words.unknown : `${fmt(ui.hv.v, autoDec(ui.hv.v))} ${M.head.unit}`}`);
+		if (ui.hv && M.head.label) {
+			parts.push(`${M.head.label}: ${ui.hst === "unknown" ? M.words.unknown : `${fmt(ui.hv.v, autoDec(ui.hv.v))} ${M.head.unit}`}`);
+		}
 		if (ui.curve && ui.be) parts.push(`${M.words.breakEven}: ${ui.beNum.textContent} ${ui.curve.st === "unknown" ? "" : M.curve.unit}`.trim());
 		ui.live.textContent = parts.join(". ");
 	}
 
-	// ---------- loading, and keeping up with the company folder
 	let lastText = null;
 	let lastLoad = 0;
 	let pending = 0;
-	// each load's number, and the latest whose result was shown or held for a drag: an older result never replaces it
 	let loads = 0;
 	let latest = 0;
+	let deferredLoad = false;
+	let held = null;
+	function endDrag() {
+		if (!ui || !ui.dragging) return;
+		ui.dragging = false;
+		if (deferredLoad) {
+			deferredLoad = false;
+			held = null;
+			load();
+		} else if (held) {
+			const next = held;
+			held = null;
+			show(next.text, next.mine);
+		}
+	}
 	async function load() {
 		const mine = ++loads;
 		lastLoad = Date.now();
-		// this read is the newest: a result held for a drag, or a read planned for later, gives way to it
 		clearTimeout(pending);
 		if (ui && ui.dragging) {
-			clearTimeout(pending);
-			pending = setTimeout(load, 1500);
+			deferredLoad = true;
 			return;
 		}
 		let text;
 		try {
 			const q = window.qorpera;
 			if (!q || typeof q.read !== "function") throw new Error("no bridge");
-			// the page puts the company's live values in place of the data's bindings
 			const raw = await (typeof KIT.load === "function" ? KIT.load() : q.read(`apps/${KIT.app}/${KIT.data || "model.json"}`));
 			text = typeof raw === "string" ? raw : raw && (raw.text ?? (raw.content && raw.content.text) ?? raw.content);
 			if (typeof text !== "string") throw new Error("no text");
-		} catch (e) {
-			// keep what is shown, and read again ten seconds later, until a read works
+		} catch {
+			if (mine < latest) return;
 			quiet();
 			clearTimeout(pending);
 			pending = setTimeout(load, 10000);
@@ -2126,31 +2229,26 @@ box-sizing:border-box;position:relative;display:grid;grid-template-columns:minma
 	function show(text, mine) {
 		if (mine < latest) return;
 		latest = mine;
-		// the member took hold of a slider while the read ran: keep what was read, and show it when they let go
 		if (ui && ui.dragging) {
-			clearTimeout(pending);
-			pending = setTimeout(() => show(text, mine), 1500);
+			held = { text, mine };
 			return;
 		}
 		if (text === lastText) return;
 		let data;
 		try {
 			data = JSON.parse(text);
-		} catch (e) {
+		} catch {
 			return quiet();
 		}
 		if (!data || typeof data !== "object") return quiet();
 		let next;
 		try {
 			next = normalize(data);
-		} catch (e) {
+		} catch {
 			return quiet();
 		}
 		if (!next.inputs.length) return quiet(next.words.empty);
 		lastText = text;
-		// keep what the member chose: every input they touched stays where they put it (clamped to the new range), whatever
-		// its new value or state, until they reset it. An example gives way once the data knows the input: a guess never
-		// sits on a fact the member did not choose against.
 		const keep = new Map();
 		for (const id of S.touched) {
 			const n = next.inp[id];
@@ -2170,13 +2268,17 @@ box-sizing:border-box;position:relative;display:grid;grid-template-columns:minma
 		}
 		const first = !M;
 		M = next;
+		const keepFlow = next.flow ? next.flow.steps.length + 1 : 0;
+		for (const store of [A.cur, A.tgt, A.tau, A.otau]) {
+			for (const k of Object.keys(store)) {
+				if (/^f\d+$/.test(k) && Number(k.slice(1)) >= keepFlow) delete store[k];
+				if (!next.curve && (k === "dx" || k === "dy" || k === "bx")) delete store[k];
+			}
+		}
 		if (ui && ui.ro) ui.ro.disconnect();
 		D.removeEventListener("pointerdown", onDocDown, true);
 		D.removeEventListener("keydown", onDocKey);
-		if (!first) {
-			// a redraw after a change: no entry animation, values ease from where they were
-			A.opening = false;
-		}
+		if (!first) A.opening = false;
 		const C0 = ui && ui.curve;
 		build();
 		if (C0 && C0.y && ui.curve && C0.y.length === ui.curve.N) ui.curve.y = C0.y;
@@ -2185,7 +2287,6 @@ box-sizing:border-box;position:relative;display:grid;grid-template-columns:minma
 			const r = ui.rows.find((x) => x.inp.id === focused.inp.id);
 			if (r) r.range.focus({ preventScroll: true });
 		}
-		// a note the member opened stays open
 		const note = noted && ui.rows.find((x) => x.inp.id === noted.inp.id && (x.inp.note || canTell()));
 		if (note) toggleNote(note.lab, note.inp);
 	}
@@ -2195,13 +2296,15 @@ box-sizing:border-box;position:relative;display:grid;grid-template-columns:minma
 	}
 	function start() {
 		load();
-		// a live value that moved: read again at once
 		if (typeof KIT.onLive === "function") KIT.onLive(load);
 		try {
 			if (window.qorpera && typeof qorpera.onChange === "function") qorpera.onChange(changed);
-		} catch (e) {
-			/* no live updates in this frame */
+		} catch (err) {
+			if (err && err.name !== "TypeError") console.error(err);
 		}
+		addEventListener("pointerup", endDrag);
+		addEventListener("pointercancel", endDrag);
+		addEventListener("blur", endDrag);
 		addEventListener("resize", () => {
 			if (ui) layout();
 		});

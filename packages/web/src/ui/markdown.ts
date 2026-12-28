@@ -1,4 +1,5 @@
 import { appLinkName } from "@qorpera/cloud-client/interface-apps";
+import { surfaceLinkTarget } from "@qorpera/contracts";
 import { Lexer, type MarkedToken, type Tokens } from "marked";
 import { h, icon } from "./dom.ts";
 import { folderLinkPath } from "./folder-links.ts";
@@ -41,6 +42,44 @@ function decodeEntities(value: string): string {
 		entityCache.set(entity, decoded);
 		return decoded;
 	});
+}
+
+const MAX_INLINE_COLOR_LENGTH = 80;
+const CSS_NUM = "[+-]?(?:\\d+(?:\\.\\d+)?|\\.\\d+)";
+const CSS_PCT = `${CSS_NUM}%`;
+const CSS_NUM_OR_PCT = `${CSS_NUM}%?`;
+const CSS_HUE = `${CSS_NUM}(?:deg|grad|rad|turn)?`;
+const CSS_COLOR_SPACES = "srgb|srgb-linear|display-p3|a98-rgb|prophoto-rgb|rec2020|xyz|xyz-d50|xyz-d65";
+const INLINE_COLOR_RE = new RegExp(
+	`^(?:${[
+		"#(?:[0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})",
+		`rgba?\\( *${CSS_NUM} *, *${CSS_NUM} *, *${CSS_NUM}(?: *, *${CSS_NUM_OR_PCT})? *\\)`,
+		`rgba?\\( *${CSS_PCT} *, *${CSS_PCT} *, *${CSS_PCT}(?: *, *${CSS_NUM_OR_PCT})? *\\)`,
+		`rgba?\\( *${CSS_NUM_OR_PCT} +${CSS_NUM_OR_PCT} +${CSS_NUM_OR_PCT}(?: *\\/ *${CSS_NUM_OR_PCT})? *\\)`,
+		`hsla?\\( *${CSS_HUE} *, *${CSS_PCT} *, *${CSS_PCT}(?: *, *${CSS_NUM_OR_PCT})? *\\)`,
+		`hsla?\\( *${CSS_HUE} +${CSS_NUM_OR_PCT} +${CSS_NUM_OR_PCT}(?: *\\/ *${CSS_NUM_OR_PCT})? *\\)`,
+		`hwb\\( *${CSS_HUE} +${CSS_PCT} +${CSS_PCT}(?: *\\/ *${CSS_NUM_OR_PCT})? *\\)`,
+		`(?:ok)?lch\\( *${CSS_NUM_OR_PCT} +${CSS_NUM_OR_PCT} +${CSS_HUE}(?: *\\/ *${CSS_NUM_OR_PCT})? *\\)`,
+		`(?:ok)?lab\\( *${CSS_NUM_OR_PCT} +${CSS_NUM_OR_PCT} +${CSS_NUM_OR_PCT}(?: *\\/ *${CSS_NUM_OR_PCT})? *\\)`,
+		`color\\( *(?:${CSS_COLOR_SPACES}) +${CSS_NUM_OR_PCT} +${CSS_NUM_OR_PCT} +${CSS_NUM_OR_PCT}(?: *\\/ *${CSS_NUM_OR_PCT})? *\\)`,
+	].join("|")})$`,
+	"i",
+);
+
+export function inlineColorValue(text: string): string | undefined {
+	const value = text.trim();
+	if (!value || value.length > MAX_INLINE_COLOR_LENGTH) return undefined;
+	return INLINE_COLOR_RE.test(value) ? value : undefined;
+}
+
+function codespanNode(token: Tokens.Codespan): HTMLElement {
+	const code = h("code", null, drawn(token, token.text));
+	const color = inlineColorValue(token.text);
+	if (color !== undefined) {
+		code.className = "is-color";
+		code.style.setProperty("--code-color", color);
+	}
+	return code;
 }
 
 /** Only explicit web/mail links can leave a transcript. Images are links,
@@ -90,6 +129,81 @@ function referenced(start: number, raw: string, text: string): Stretch | undefin
 			found += draws.length;
 		}
 		return start + raw.length;
+	};
+}
+
+interface TextSpanMap {
+	readonly cleaned: string;
+	readonly toDecoded: (offset: number) => number;
+}
+
+const INLINE_CITATION_BRACKET =
+	/([ \t]*)\[(?:\d+(?:\.\d+){2,}(?:\s*,\s*\d+(?:\.\d+){2,})*)\](?:[ \t]*\[(?:\d+(?:\.\d+){2,}(?:\s*,\s*\d+(?:\.\d+){2,})*)\])*([ \t]*)/g;
+
+function stripInlineCitationText(decoded: string): { decoded: string; map: TextSpanMap } {
+	const kept: Array<{ cleanedStart: number; cleanedEnd: number; decodedStart: number }> = [];
+	let cleaned = "";
+	let cursor = 0;
+
+	const pushKept = (from: number, to: number): void => {
+		if (to <= from) return;
+		const cleanedStart = cleaned.length;
+		cleaned += decoded.slice(from, to);
+		kept.push({ cleanedStart, cleanedEnd: cleaned.length, decodedStart: from });
+	};
+
+	for (const match of decoded.matchAll(INLINE_CITATION_BRACKET)) {
+		const offset = match.index;
+		const full = match[0];
+		const beforeSpace = match[1] ?? "";
+		const afterSpace = match[2] ?? "";
+		const tail = decoded.slice(offset + full.length);
+		const prevChar = offset > 0 ? decoded[offset - 1] : "";
+		const nextChar = tail[0] ?? "";
+		if (nextChar === "(" || nextChar === "[") continue;
+		if (offset === 0 && beforeSpace.length === 0 && afterSpace.length > 0 && !/^[.,;:!?)}\]\r\n]/.test(tail)) {
+			continue;
+		}
+		const lineStart = decoded.lastIndexOf("\n", offset - 1) + 1;
+		const linePrefix = decoded.slice(lineStart, offset);
+		if (/^[ \t]*$/.test(linePrefix) && nextChar === ":") continue;
+
+		const dropEnd = offset + full.length;
+		let keepBefore = 0;
+		let keepAfter = 0;
+		if (beforeSpace.length > 0 && (nextChar === "" || /^[.,;:!?)}\]\r\n]/.test(nextChar))) {
+			keepBefore = 0;
+		} else if (prevChar === "" || prevChar === "\n" || prevChar === "(" || prevChar === "[") {
+			keepAfter = 0;
+		} else if (beforeSpace.length > 0 && afterSpace.length > 0) {
+			keepBefore = 1;
+		} else if (beforeSpace.length === 0 && afterSpace.length > 0 && !/^[.,;:!?)}\]\r\n]/.test(tail)) {
+			keepAfter = 1;
+		}
+
+		pushKept(cursor, offset + keepBefore);
+		cursor = dropEnd - keepAfter;
+		if (keepAfter > 0) {
+			pushKept(dropEnd - keepAfter, dropEnd);
+			cursor = dropEnd;
+		}
+	}
+	pushKept(cursor, decoded.length);
+
+	return {
+		decoded,
+		map: {
+			cleaned,
+			toDecoded: (cleanedOffset) => {
+				const clamped = Math.max(0, Math.min(cleaned.length, cleanedOffset));
+				for (const span of kept) {
+					if (clamped < span.cleanedEnd || (clamped === span.cleanedEnd && clamped === cleaned.length)) {
+						return span.decodedStart + (clamped - span.cleanedStart);
+					}
+				}
+				return decoded.length;
+			},
+		},
 	};
 }
 
@@ -150,11 +264,15 @@ function stretchOf(token: MarkedToken, { start, raw }: Place, text: string): Str
 }
 
 /** A token's own text as a node of the page, with its way to the source where it has one. */
-function drawn(token: MarkedToken, text: string): Text {
+function drawn(token: MarkedToken, text: string, decodedMap?: { decoded: string; map: TextSpanMap }): Text {
 	const node = document.createTextNode(text);
 	const place = places.get(token);
-	const stretch = place && stretchOf(token, place, text);
-	if (place && stretch) drawnFrom.set(node, (offset) => place.layer.toSource(stretch(offset)));
+	const stretch = place && stretchOf(token, place, decodedMap ? decodedMap.decoded : text);
+	if (place && stretch) {
+		drawnFrom.set(node, (offset) =>
+			place.layer.toSource(stretch(decodedMap ? decodedMap.map.toDecoded(offset) : offset)),
+		);
+	}
 	return node;
 }
 
@@ -252,6 +370,96 @@ function placeCells(layer: Layer, cells: Tokens.Table["header"], line: string, b
 	}
 }
 
+export function surfaceFigureLink(slug: string, name: string | Node[], tab?: string): HTMLElement {
+	return h(
+		"button",
+		{
+			type: "button",
+			class: "surface-card is-figure",
+			"data-surface-slug": slug,
+			...(tab ? { "data-surface-tab": tab } : {}),
+			title: t("Open {name}", { name: slug }),
+		},
+		h("span", { class: "app-card-emblem", "aria-hidden": "true" }, interfaceEmblem("page", 34)),
+		h("strong", { class: "app-card-title" }, name),
+	);
+}
+
+const COMPACT_FIGURE_ROW = 6;
+
+const FIGURE_ROW_COLUMNS = 4;
+
+function surfaceFigureRow(figures: readonly HTMLElement[]): HTMLElement {
+	const row = h(
+		"div",
+		{
+			class:
+				figures.length > COMPACT_FIGURE_ROW ? "app-cards surface-figures is-compact" : "app-cards surface-figures",
+		},
+		[...figures],
+	);
+	row.style.setProperty("--figure-columns", String(Math.min(figures.length, FIGURE_ROW_COLUMNS)));
+	return row;
+}
+
+interface NamedSurface {
+	readonly slug: string;
+	readonly tab?: string;
+	readonly name: string;
+}
+
+interface FoundSurfaces {
+	readonly named: Map<string, NamedSurface>;
+	readonly shown: Set<string>;
+}
+
+const foundSurfaces = (): FoundSurfaces => ({ named: new Map(), shown: new Set() });
+const surfaceKey = (surface: { slug: string; tab?: string }) =>
+	surface.tab ? `${surface.slug}#${surface.tab}` : surface.slug;
+const LINK_SEPARATOR = /^[\s,;·•|&+/–—-]*(?:(?:and|og|und|et|y)[\s,;·•|&+/–—-]*)?$/iu;
+
+function surfaceLinksOnly(parts: readonly MarkedToken[]): MarkedToken[] | undefined {
+	const found: MarkedToken[] = [];
+	for (const part of parts) {
+		if (part.type === "link" && surfaceLinkTarget(decodeEntities(part.href))) found.push(part);
+		else if (part.type === "strong" || part.type === "em" || part.type === "text") {
+			const inner =
+				"tokens" in part && part.tokens?.length ? surfaceLinksOnly(part.tokens as MarkedToken[]) : undefined;
+			if (inner) found.push(...inner);
+			else if (!LINK_SEPARATOR.test(part.raw)) return undefined;
+		} else if (part.type !== "br" && part.type !== "space") return undefined;
+	}
+	return found.length ? found : undefined;
+}
+
+function surfaceFigures(linksOnly: readonly MarkedToken[], surfaces: FoundSurfaces, depth: number): Node[] {
+	const figures = linksOnly.flatMap((part) => {
+		if (part.type !== "link") return [];
+		const target = surfaceLinkTarget(decodeEntities(part.href));
+		if (!target) return [];
+		const key = surfaceKey(target);
+		if (surfaces.shown.has(key)) return [];
+		surfaces.shown.add(key);
+		return [
+			surfaceFigureLink(
+				target.slug,
+				renderTokens((part.tokens ?? []) as MarkedToken[], depth + 1, false, undefined, surfaces),
+				target.tab,
+			),
+		];
+	});
+	return figures.length ? [surfaceFigureRow(figures)] : [];
+}
+
+function namedSurfacesRow(surfaces: FoundSurfaces): HTMLElement | undefined {
+	const figures = [...surfaces.named.entries()].flatMap(([key, named]) => {
+		if (surfaces.shown.has(key)) return [];
+		surfaces.shown.add(key);
+		return [surfaceFigureLink(named.slug, named.name, named.tab)];
+	});
+	return figures.length ? surfaceFigureRow(figures) : undefined;
+}
+
 /** An agent's interface app linked in a message (`app:<name>`): a card the app answers by opening the app's own page
  * (deploy/first-node/RUNTIME-INTERFACE-APPS.md §4). It is drawn plain here, as this has no company: a page's emblem
  * and "App" under the name. Once the company's apps are read it shows the app as the drawer does, its own emblem in
@@ -295,11 +503,25 @@ interface FoundSites {
 
 /** `links` false draws a link as its text and an image as its alt text: nothing leaves the page or is fetched. `sites`:
  * links to the company's own sites, found while drawing (a thread's message). */
-function renderTokens(tokens: readonly MarkedToken[], depth = 0, links = true, sites?: FoundSites): Node[] {
+function renderTokens(
+	tokens: readonly MarkedToken[],
+	depth = 0,
+	links = true,
+	sites?: FoundSites,
+	surfaces: FoundSurfaces = foundSurfaces(),
+	stripCitations = false,
+): Node[] {
 	if (depth > 32) return [document.createTextNode(tokens.map((token) => token.raw).join(""))];
 	return tokens.flatMap((token): Node[] => {
-		const children = () =>
-			renderTokens(("tokens" in token ? (token.tokens ?? []) : []) as MarkedToken[], depth + 1, links, sites);
+		const children = (keepCitations = false) =>
+			renderTokens(
+				("tokens" in token ? (token.tokens ?? []) : []) as MarkedToken[],
+				depth + 1,
+				links,
+				sites,
+				surfaces,
+				keepCitations ? false : stripCitations,
+			);
 		switch (token.type) {
 			case "space":
 			case "def":
@@ -308,22 +530,27 @@ function renderTokens(tokens: readonly MarkedToken[], depth = 0, links = true, s
 			case "checkbox":
 				return [];
 			case "heading":
-				return [h(token.depth <= 2 ? "h2" : "h3", { "data-heading-level": token.depth }, children())];
+				return [h(token.depth <= 2 ? "h2" : "h3", { "data-heading-level": token.depth }, children(true))];
 			case "paragraph": {
-				// An app's link among words: the sentence stays whole, with the name as a link, and the app's card stands
-				// under it, once however often the sentence names the app. Cards stand in a row of their own
-				// (`.app-cards`), never in a paragraph: a thread draws that row under the words' bubble, not in it
-				// (`markdownBubbles`).
 				const parts = ("tokens" in token ? (token.tokens ?? []) : []) as MarkedToken[];
+				const linksOnly = links ? surfaceLinksOnly(parts) : undefined;
+				if (linksOnly) return surfaceFigures(linksOnly, surfaces, depth);
 				const appOf = (part: MarkedToken) =>
 					links && part.type === "link" ? appLinkName(decodeEntities(part.href)) : undefined;
 				const inner = (part: MarkedToken) =>
-					renderTokens(("tokens" in part ? (part.tokens ?? []) : []) as MarkedToken[], depth + 1, links, sites);
-				const named = new Set<string>();
+					renderTokens(
+						("tokens" in part ? (part.tokens ?? []) : []) as MarkedToken[],
+						depth + 1,
+						links,
+						sites,
+						surfaces,
+						stripCitations,
+					);
+				const namedApps = new Set<string>();
 				const cards = parts.flatMap((part) => {
 					const app = appOf(part);
-					if (app === undefined || named.has(app)) return [];
-					named.add(app);
+					if (app === undefined || namedApps.has(app)) return [];
+					namedApps.add(app);
 					return [appCard(app, inner(part))];
 				});
 				if (!cards.length) return [h("p", null, children())];
@@ -335,7 +562,8 @@ function renderTokens(tokens: readonly MarkedToken[], depth = 0, links = true, s
 						null,
 						parts.flatMap((part): Node[] => {
 							const app = appOf(part);
-							if (app === undefined) return renderTokens([part], depth + 1, links, sites);
+							if (app === undefined)
+								return renderTokens([part], depth + 1, links, sites, surfaces, stripCitations);
 							return [
 								h(
 									"button",
@@ -362,14 +590,33 @@ function renderTokens(tokens: readonly MarkedToken[], depth = 0, links = true, s
 			case "del":
 				return [h("del", null, children())];
 			case "codespan":
-				return [h("code", null, drawn(token, token.text))];
+				return [codespanNode(token)];
 			case "code":
 				return [h("pre", null, h("code", null, drawn(token, token.text)))];
 			case "br":
 				return [h("br")];
 			case "hr":
 				return [h("hr")];
-			case "list":
+			case "list": {
+				const itemLinks = links
+					? token.items.map((item) =>
+							item.task
+								? undefined
+								: surfaceLinksOnly(
+										(item.tokens as MarkedToken[]).flatMap((part) =>
+											part.type === "text" || part.type === "paragraph"
+												? ((part.tokens ?? []) as MarkedToken[])
+												: [part],
+										),
+									),
+						)
+					: [];
+				if (itemLinks.length && itemLinks.every(Boolean))
+					return surfaceFigures(
+						itemLinks.flatMap((found) => found ?? []),
+						surfaces,
+						depth,
+					);
 				return [
 					h(
 						token.ordered ? "ol" : "ul",
@@ -386,18 +633,19 @@ function renderTokens(tokens: readonly MarkedToken[], depth = 0, links = true, s
 											"aria-label": t("Task status"),
 										})
 									: null,
-								renderTokens(item.tokens as MarkedToken[], depth + 1, links, sites),
+								renderTokens(item.tokens as MarkedToken[], depth + 1, links, sites, surfaces, stripCitations),
 							),
 						),
 					),
 				];
+			}
 			case "table": {
 				const cells = (row: typeof token.header, heading: boolean) =>
 					row.map((cell) =>
 						h(
 							heading ? "th" : "td",
 							heading ? { scope: "col" } : null,
-							renderTokens(cell.tokens as MarkedToken[], depth + 1, links, sites),
+							renderTokens(cell.tokens as MarkedToken[], depth + 1, links, sites, surfaces, stripCitations),
 						),
 					);
 				return [
@@ -418,14 +666,45 @@ function renderTokens(tokens: readonly MarkedToken[], depth = 0, links = true, s
 				if (!links)
 					return token.type === "image"
 						? [drawn(token, decodeEntities(token.text))]
-						: [h("span", null, children())];
+						: [h("span", null, children(true))];
 				const content =
 					token.type === "image"
 						? t("Image: {name}", { name: decodeEntities(token.text) || t("Open image") })
-						: children();
-				// An agent's interface app where no paragraph placed it (a list's item, a table's cell): its card, in place.
+						: children(true);
 				const app = token.type === "link" ? appLinkName(decodeEntities(token.href)) : undefined;
 				if (app !== undefined) return [appCard(app, content)];
+				const surface = token.type === "link" ? surfaceLinkTarget(decodeEntities(token.href)) : undefined;
+				if (surface !== undefined) {
+					const key = surfaceKey(surface);
+					if (!surfaces.named.has(key))
+						surfaces.named.set(key, {
+							slug: surface.slug,
+							...(surface.tab ? { tab: surface.tab } : {}),
+							name: renderTokens(
+								(token.tokens ?? []) as MarkedToken[],
+								depth + 1,
+								false,
+								undefined,
+								surfaces,
+								false,
+							)
+								.map((node) => node.textContent ?? "")
+								.join(""),
+						});
+					return [
+						h(
+							"button",
+							{
+								type: "button",
+								class: "folder-link surface-link",
+								"data-surface-slug": surface.slug,
+								...(surface.tab ? { "data-surface-tab": surface.tab } : {}),
+								title: t("Open {name}", { name: surface.slug }),
+							},
+							content,
+						),
+					];
+				}
 				const path = folderLinkPath(decodeEntities(token.href));
 				if (path !== undefined)
 					return [
@@ -469,8 +748,15 @@ function renderTokens(tokens: readonly MarkedToken[], depth = 0, links = true, s
 						: h("span", null, content),
 				];
 			}
-			case "text":
-				return token.tokens ? children() : [drawn(token, decodeEntities(token.text))];
+			case "text": {
+				if (token.tokens) return children();
+				const decoded = decodeEntities(token.text);
+				if (!stripCitations) return [drawn(token, decoded)];
+				const stripped = stripInlineCitationText(decoded);
+				return [
+					stripped.map.cleaned === decoded ? drawn(token, decoded) : drawn(token, stripped.map.cleaned, stripped),
+				];
+			}
 			case "escape":
 			case "html":
 				return [drawn(token, token.text)];
@@ -488,6 +774,8 @@ export interface MarkdownOptions {
 	/** Each drawn run of text keeps which stretch of the source it stands for, so a place in the drawn text can be
 	 * found in the text behind it (`markdownSourceOffset`). */
 	readonly sourceRanges?: boolean;
+	readonly surfaceRow?: boolean;
+	readonly stripGroundingCitations?: boolean;
 }
 
 export function markdown(source: string, options: MarkdownOptions = {}): HTMLElement {
@@ -501,7 +789,17 @@ export function markdown(source: string, options: MarkdownOptions = {}): HTMLEle
 			const first = tokens.find((token) => !["space", "def", "heading", "hr"].includes(token.type));
 			tokens = first ? [first] : [];
 		}
-		return h("div", { class: "message-prose" }, renderTokens(tokens, 0, options.links !== false));
+		const surfaces = foundSurfaces();
+		const drawnTokens = renderTokens(
+			tokens,
+			0,
+			options.links !== false,
+			undefined,
+			surfaces,
+			Boolean(options.stripGroundingCitations),
+		);
+		const row = options.surfaceRow ? namedSurfacesRow(surfaces) : undefined;
+		return h("div", { class: "message-prose" }, row ? [...drawnTokens, row] : drawnTokens);
 	} catch {
 		return h("div", { class: "text" }, source);
 	}
@@ -537,8 +835,13 @@ export function markdownSourceOffset(node: Node, offset: number): number | undef
  * is display grouping only: all admitted text stays in its canonical message.
  * `site`: the company's site a link leads to, in a thread: its card stands in a row of its own under the words that
  * link it, as an app's card does, once per site in the message. */
-export function markdownBubbles(source: string, site?: (href: string) => LinkedSite | undefined): HTMLElement[] {
+export function markdownBubbles(
+	source: string,
+	site?: (href: string) => LinkedSite | undefined,
+	options?: { readonly stripGroundingCitations?: boolean },
+): HTMLElement[] {
 	try {
+		const stripCitations = Boolean(options?.stripGroundingCitations);
 		const tokens = Lexer.lex(source, { gfm: true, breaks: true }) as MarkedToken[];
 		const groups: MarkedToken[][] = [];
 		let boundary = false;
@@ -554,18 +857,19 @@ export function markdownBubbles(source: string, site?: (href: string) => LinkedS
 			else previous.push(token);
 			boundary = /\n[\t ]*\n[\t ]*$/.test(token.raw);
 		}
-		if (!groups.length) return [markdown(source)];
+		if (!groups.length) return [markdown(source, { stripGroundingCitations: stripCitations })];
 		// A row of app cards is a part of its own, after the words it followed: the thread draws it without a bubble. So is
 		// the row of the sites the words link.
 		const parts: HTMLElement[] = [];
 		const sites: FoundSites | undefined = site ? { of: site, seen: new Set(), cards: [] } : undefined;
+		const surfaces = foundSurfaces();
 		for (const group of groups) {
 			let prose: Node[] = [];
 			const words = () => {
 				if (prose.length) parts.push(h("div", { class: "message-prose" }, prose));
 				prose = [];
 			};
-			for (const node of renderTokens(group, 0, true, sites)) {
+			for (const node of renderTokens(group, 0, true, sites, surfaces, stripCitations)) {
 				if (node instanceof HTMLElement && node.classList.contains("app-cards")) {
 					words();
 					parts.push(node);
@@ -577,7 +881,8 @@ export function markdownBubbles(source: string, site?: (href: string) => LinkedS
 				sites.cards = [];
 			}
 		}
-		return parts;
+		const row = namedSurfacesRow(surfaces);
+		return row ? [...parts, row] : parts;
 	} catch {
 		return [h("div", { class: "text" }, source)];
 	}

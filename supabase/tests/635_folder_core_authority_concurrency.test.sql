@@ -300,7 +300,8 @@ begin
 		(select resource_id::text from public.qorpera_company_path_grants where id = v_grant), v_grant::text));
 	if not pg_temp.waits_for('auth_two', 'auth_one') then raise exception 'The revoke did not queue on the clock'; end if;
 	perform dblink_send_query('auth_three', pg_temp.sql_commit(pg_temp.member(2), 'after-revoke-1', v_units));
-	if not pg_temp.waits_for('auth_three', 'auth_one') then raise exception 'The commit did not wait for the clock holder'; end if;
+	-- WHY: incoming folder FKs target qorpera_folder_roots, so auth_three queues behind auth_two on the clock tuple lock.
+	if not pg_temp.waits_for('auth_three', 'auth_two') then raise exception 'The commit did not wait for the clock holder'; end if;
 	perform dblink_exec('auth_one', 'commit');
 	v_state := pg_temp.outcome('auth_two');
 	if v_state <> 'ok' then raise exception 'The revoke: %', v_state; end if;

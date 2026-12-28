@@ -4,45 +4,44 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { HostedDbCluster, migrationNames, newestBundleActivation, sessionPerFile } from "./test-hosted-db-cluster.mjs";
+import { HostedDbCluster, migrationNames, sessionPerFile } from "./test-hosted-db-cluster.mjs";
 
-/** Debian's image, not Alpine's: PostgreSQL on musl spends as long in the kernel as on its own code, mostly page faults
- * and munmap from musl's allocator. The same 924 migrations and 49 SQL tests in one slot, alternating (7 Nov): replay
- * 57 s and 60 CPU s on Alpine, 28 s and 31 CPU s here; tests 48 s and 39 CPU s, 33 s and 25 CPU s. Production's
- * supabase/postgres:17.6.1.136 is no musl build either: its version string says x86_64-pc-linux-gnu (read 7 Nov), though
- * the os-release in that image says Alpine. deploy/test-machine/guest-setup.sh pulls this same image. */
+// WHY: Bookworm glibc image avoids musl allocator/page-fault overhead (~2x CPU) and matches production's glibc PostgreSQL.
 export const POSTGRES_IMAGE =
 	"docker.io/library/postgres:17.6-bookworm@sha256:f3bd19c606e442c3d7bdfa8002e03fe260a1023351e0ea4598032022b68dd6e3";
 
-/** Every test PostgreSQL starts on production's locale: read from production on 7 Nov, its database has provider ICU, locale
- * en-US (datcollate en_US.UTF-8, collation version 153.121). The image's own default is the libc provider, and libc en_US
- * sorts text and changes case differently from ICU en-US (`_x` and `-x`, `mail_1` and `mail1`, `upper('ß')`), so a test
- * there could pass on an order production does not give. This image's ICU is an older release (72, collation version
- * 153.120); the provider and the locale are the same. */
+// WHY: match production ICU en-US collation because libc en_US sorts punctuation and case differently.
 export const POSTGRES_LOCALE = ["--env", "POSTGRES_INITDB_ARGS=--locale-provider=icu --encoding=UTF-8 --icu-locale=en_US.UTF-8"];
-/** The query whose one row checkLocale reads: the provider and locale of the database it runs in. */
 export const LOCALE_QUERY = "select datlocprovider::text || '|' || coalesce(datlocale, '') from pg_database where datname = current_database();";
 
-/** Refuses a cluster not on production's locale (POSTGRES_LOCALE). `line`: LOCALE_QUERY's answer. Every script that starts
- * POSTGRES_IMAGE calls it once its PostgreSQL is ready, before any migration. */
 export function checkLocale(line) {
 	if (line.trim() !== "i|en-US") throw new Error(`The disposable PostgreSQL is not on ICU en-US as production is: ${line.trim()}`);
 }
 
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
-/** Without `--only`, the SQL tests run in these databases at the same time, each a fresh copy of the migrated
- * database. A database runs the tests from its first name on, in their usual order, up to the next database's;
- * the five take about the same time (100-125 s each on a test machine, 7 Nov). The tests that keep rows for a later
- * one, 000 and 040 and its readers up to 200, stay in the first, so a test still sees only rows its usual predecessors
- * left. A test connecting to its database again uses `current_database()`, not a name. */
 export const SQL_TEST_DATABASES = [
 	["qorpera_test", ""],
-	["qorpera_test_2", "509"],
-	["qorpera_test_3", "672"],
-	["qorpera_test_4", "826"],
-	["qorpera_test_5", "893"],
+	["qorpera_test_2", "508"],
+	["qorpera_test_3", "510"],
+	["qorpera_test_4", "676"],
+	["qorpera_test_5", "840"],
+	["qorpera_test_6", "965"],
+	["qorpera_test_7", "1211"],
+	["qorpera_test_8", "1251"],
 ];
+
+export function compareTestNames(a, b) {
+	const numA = /^(\d+)/.exec(a);
+	const numB = /^(\d+)/.exec(b);
+	if (numA && numB) {
+		const diff = Number(numA[1]) - Number(numB[1]);
+		if (diff !== 0) return diff;
+	} else if (numA || numB) {
+		return numA ? -1 : 1;
+	}
+	return a < b ? -1 : a > b ? 1 : 0;
+}
 
 export function sortMigrationNames(names) {
 	const migrations = names.filter((name) => /^\d{14}_[a-z0-9_]+\.sql$/.test(name)).sort();
@@ -57,12 +56,266 @@ export function sortMigrationNames(names) {
 	return migrations;
 }
 
-/** A test may begin with `-- @fixture <file> until "<marker>"` to run after another test's
- * fixture section instead of copying it. The marker line itself is not included. The other
- * test may itself run after a third one; a cycle is refused. */
+const FIXTURE_DIRECTIVE = /^-- @fixture ([0-9a-z_.-]+\.test\.sql) until "([^"\n]+)"\n/;
+const BATCH_SAVEPOINT = "qorpera_batch_fixture";
+const BATCH_LIMIT = 16;
+const DISALLOWED_BATCH_META = /^\s*\\(?!g\s+\/dev\/null\b|echo\b)/m;
+const DISALLOWED_BATCH_SQL =
+	/\b(?:listen|unlisten|notify|pg_advisory|pg_locks|pg_stat_activity|pg_backend_pid|dblink|discard|prepare\s+transaction|vacuum|reindex|cluster|alter\s+system|set\s+transaction|qorpera_batch_fixture)\b/i;
+const DOLLAR_MAYBE_DISALLOWED =
+	/\b(?:commit|rollback)\s*;|\b(?:listen|unlisten|notify|pg_advisory|pg_locks|pg_stat_activity|pg_backend_pid|dblink|discard|prepare\s+transaction|vacuum|reindex|cluster|alter\s+system|set\s+transaction|qorpera_batch_fixture)\b/i;
+
+function isIdentCharCode(cc) {
+	return (cc >= 97 && cc <= 122) || (cc >= 65 && cc <= 90) || (cc >= 48 && cc <= 57) || cc === 95 || cc === 36;
+}
+
+function scanSqlForBatching(sql, splitDollars = true) {
+	const len = sql.length;
+	const outerParts = [];
+	const dollarParts = [];
+	const scanner = splitDollars
+		? /--[^\n]*|\/\*|'[^']*(?:''[^']*)*'|'|"[^"]*(?:""[^"]*)*"|"|\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/g
+		: /--[^\n]*|\/\*|'[^']*(?:''[^']*)*'|'|"[^"]*(?:""[^"]*)*"|"/g;
+	let plainStart = 0;
+	let i = 0;
+	while (i < len) {
+		scanner.lastIndex = i;
+		const hit = scanner.exec(sql);
+		if (!hit) break;
+		const pos = hit.index;
+		const tok = hit[0];
+		const c0 = tok.charCodeAt(0);
+		if (c0 === 39) {
+			if (pos > plainStart) outerParts.push(sql.slice(plainStart, pos));
+			const prev = pos > 0 ? sql.charCodeAt(pos - 1) : 0;
+			const escaped = (prev === 69 || prev === 101) && (pos === 1 || !isIdentCharCode(sql.charCodeAt(pos - 2)));
+			let end;
+			if (!escaped && tok.length >= 2) {
+				end = pos + tok.length;
+			} else if (!escaped) {
+				end = len;
+			} else {
+				let j = pos + 1;
+				while (j < len) {
+					const cur = sql.charCodeAt(j);
+					if (cur === 92 && j + 1 < len) {
+						j += 2;
+					} else if (cur === 39) {
+						if (sql.charCodeAt(j + 1) === 39) j += 2;
+						else {
+							j++;
+							break;
+						}
+					} else {
+						j++;
+					}
+				}
+				end = j;
+			}
+			outerParts.push(" ".repeat(end - pos));
+			i = end;
+			plainStart = i;
+		} else if (c0 === 45) {
+			if (pos > plainStart) outerParts.push(sql.slice(plainStart, pos));
+			const end = pos + tok.length;
+			outerParts.push(" ".repeat(end - pos));
+			i = end;
+			plainStart = i;
+		} else if (c0 === 34) {
+			if (pos > plainStart) outerParts.push(sql.slice(plainStart, pos));
+			const end = tok.length >= 2 ? pos + tok.length : len;
+			outerParts.push(" ".repeat(end - pos));
+			i = end;
+			plainStart = i;
+		} else if (c0 === 47) {
+			if (pos > plainStart) outerParts.push(sql.slice(plainStart, pos));
+			let depth = 1;
+			let j = pos + 2;
+			while (j < len && depth > 0) {
+				const nextOpen = sql.indexOf("/*", j);
+				const nextClose = sql.indexOf("*/", j);
+				if (nextClose < 0) {
+					j = len;
+					break;
+				}
+				if (nextOpen >= 0 && nextOpen < nextClose) {
+					depth++;
+					j = nextOpen + 2;
+				} else {
+					depth--;
+					j = nextClose + 2;
+				}
+			}
+			outerParts.push(" ".repeat(j - pos));
+			i = j;
+			plainStart = i;
+		} else {
+			const end = sql.indexOf(tok, pos + tok.length);
+			if (end >= 0) {
+				if (pos > plainStart) outerParts.push(sql.slice(plainStart, pos));
+				const inner = sql.slice(pos + tok.length, end);
+				if (DOLLAR_MAYBE_DISALLOWED.test(inner)) {
+					dollarParts.push(`\n${scanSqlForBatching(inner, false).outer}`);
+				}
+				const finish = end + tok.length;
+				outerParts.push(" ".repeat(finish - pos));
+				i = finish;
+				plainStart = i;
+			} else {
+				i = pos + 1;
+			}
+		}
+	}
+	if (len > plainStart) outerParts.push(sql.slice(plainStart, len));
+	return { outer: outerParts.join(""), dollarBodies: dollarParts.join("") };
+}
+
+function maskRollbackTo(outer) {
+	return outer.replace(/\brollback\s+(?:work\s+|transaction\s+)?to\b/gi, (match) =>
+		match.replace(/[^\n]+/g, (segment) => " ".repeat(segment.length)),
+	);
+}
+
+function isSingleRolledBackTransaction(sql) {
+	if (DISALLOWED_BATCH_META.test(sql)) return false;
+	const scanned = scanSqlForBatching(sql);
+	const outer = maskRollbackTo(scanned.outer);
+	return (
+		/^\s*begin\s*(?:transaction|work)?\s*;/i.test(outer) &&
+		!/\b(?:commit|end\s+(?:transaction|work)?)\s*;/i.test(outer) &&
+		!/\bcommit\s*;/i.test(scanned.dollarBodies)
+	);
+}
+
+function inspectFixturePrefix(fixtureName, marker, read, expandedCache, prefixCache, requester) {
+	const key = `${fixtureName}\0${marker}`;
+	if (prefixCache.has(key)) return prefixCache.get(key);
+	const fixture = expandTestFixtureCached(fixtureName, read, [requester], expandedCache);
+	const end = fixture.indexOf(marker);
+	if (end < 0) throw new Error(`Test fixture is unavailable: ${fixtureName}`);
+	const prefix = fixture.slice(0, end);
+	const hasDisallowedMeta = DISALLOWED_BATCH_META.test(prefix);
+	const p = scanSqlForBatching(prefix);
+	const pOuter = maskRollbackTo(p.outer);
+	const startsWithBegin = /^\s*begin\s*(?:transaction|work)?\s*;/i.test(pOuter);
+	const hasCommit = /\b(?:commit|end\s+(?:transaction|work)?)\s*;/i.test(pOuter);
+	const hasDollarCommit = /\bcommit\s*;/i.test(p.dollarBodies);
+	const valid =
+		!hasDisallowedMeta &&
+		startsWithBegin &&
+		!hasCommit &&
+		!/\brollback\s*(?:work|transaction)?\s*;/i.test(pOuter) &&
+		!/\bbegin\s*(?:transaction|work)?\s*;/i.test(pOuter.replace(/^\s*begin\s*(?:transaction|work)?\s*;/i, "")) &&
+		!/\b(?:commit|rollback)\s*;/i.test(p.dollarBodies) &&
+		!DISALLOWED_BATCH_SQL.test(`${p.outer}\n${p.dollarBodies}`);
+	const info = { key, prefix, valid, hasDisallowedMeta, startsWithBegin, hasCommit, hasDollarCommit };
+	prefixCache.set(key, info);
+	return info;
+}
+
+function inspectBatchableFixtureTest(name, read, expandedCache, prefixCache) {
+	if (compareTestNames(name, "201") < 0) return { batchable: null, rolledBack: false };
+	const source = read(name);
+	const directive = FIXTURE_DIRECTIVE.exec(source);
+	if (!directive) return { batchable: null, rolledBack: null };
+	const [line, fixtureName, marker] = directive;
+	if (fixtureName === name) throw new Error(`Test fixture is unavailable: ${fixtureName}`);
+	const prefixInfo = inspectFixturePrefix(fixtureName, marker, read, expandedCache, prefixCache, name);
+	const rawTail = source.slice(line.length);
+	const body = `--\n${rawTail}`;
+	const bodyHasMeta = DISALLOWED_BATCH_META.test(body);
+	if (!prefixInfo.valid || bodyHasMeta) {
+		return { batchable: null, rolledBack: null };
+	}
+	const b = scanSqlForBatching(body);
+	const bOuter = maskRollbackTo(b.outer);
+	const bodyHasCommit = /\b(?:commit|end\s+(?:transaction|work)?)\s*;/i.test(bOuter);
+	const bodyHasDollarCommit = /\bcommit\s*;/i.test(b.dollarBodies);
+	const rolledBack =
+		!prefixInfo.hasDisallowedMeta &&
+		!bodyHasMeta &&
+		prefixInfo.startsWithBegin &&
+		!prefixInfo.hasCommit &&
+		!bodyHasCommit &&
+		!prefixInfo.hasDollarCommit &&
+		!bodyHasDollarCommit;
+	const tailRollback = /\brollback\s*(?:work|transaction)?\s*;\s*$/i.exec(bOuter);
+	const bOuterNoTail = tailRollback ? bOuter.slice(0, tailRollback.index) : bOuter;
+	if (bodyHasCommit) return { batchable: null, rolledBack };
+	if (/\brollback\s*(?:work|transaction)?\s*;/i.test(bOuterNoTail)) return { batchable: null, rolledBack };
+	if (/\bbegin\s*(?:transaction|work)?\s*;/i.test(bOuter)) return { batchable: null, rolledBack };
+	if (/\b(?:commit|rollback)\s*;/i.test(b.dollarBodies)) return { batchable: null, rolledBack };
+	if (DISALLOWED_BATCH_SQL.test(`${b.outer}\n${b.dollarBodies}`)) return { batchable: null, rolledBack };
+	const trimmedOuter = bOuterNoTail.trimEnd();
+	if (!trimmedOuter.endsWith(";") && !/\\g\s+\/dev\/null$/.test(trimmedOuter)) return { batchable: null, rolledBack };
+	const strippedBody = tailRollback ? body.slice(0, tailRollback.index) : body;
+	return { batchable: { key: prefixInfo.key, prefix: prefixInfo.prefix, body: strippedBody }, rolledBack };
+}
+
+function expandTestFixtureCached(name, read, chain, cache) {
+	if (cache.has(name)) return cache.get(name);
+	const source = read(name);
+	const directive = FIXTURE_DIRECTIVE.exec(source);
+	if (!directive) {
+		cache.set(name, source);
+		return source;
+	}
+	const [line, fixtureName, marker] = directive;
+	if (fixtureName === name || chain.includes(fixtureName)) throw new Error(`Test fixture is unavailable: ${fixtureName}`);
+	const fixture = expandTestFixtureCached(fixtureName, read, [...chain, name], cache);
+	const end = fixture.indexOf(marker);
+	if (end < 0) throw new Error(`Test fixture is unavailable: ${fixtureName}`);
+	const expanded = fixture.slice(0, end) + source.slice(line.length);
+	cache.set(name, expanded);
+	return expanded;
+}
+
+export function planSqlTestBatches(tests, read, limit = BATCH_LIMIT) {
+	const readCache = new Map();
+	const cachedRead = (name) => {
+		if (!readCache.has(name)) readCache.set(name, read(name));
+		return readCache.get(name);
+	};
+	const expandedCache = new Map();
+	const prefixCache = new Map();
+	const plan = [];
+	const open = new Map();
+	const flush = () => {
+		open.clear();
+	};
+	for (const name of tests) {
+		const { batchable, rolledBack } = inspectBatchableFixtureTest(name, cachedRead, expandedCache, prefixCache);
+		if (batchable) {
+			let batch = open.get(batchable.key);
+			if (!batch || batch.items.length >= limit) {
+				batch = { type: "batch", prefix: batchable.prefix, items: [] };
+				plan.push(batch);
+				open.set(batchable.key, batch);
+			}
+			batch.items.push({ name, body: batchable.body });
+		} else {
+			const expanded = expandTestFixtureCached(name, cachedRead, [], expandedCache);
+			if (open.size > 0) {
+				const safe =
+					compareTestNames(name, "201") >= 0 &&
+					(rolledBack !== null ? rolledBack : isSingleRolledBackTransaction(expanded));
+				if (!safe) flush();
+			}
+			plan.push({ type: "single", name, sql: expanded });
+		}
+	}
+	return plan.map((entry) => {
+		if (entry.type === "batch" && entry.items.length === 1) {
+			const [{ name }] = entry.items;
+			return { type: "single", name, sql: expandTestFixtureCached(name, cachedRead, [], expandedCache) };
+		}
+		return entry;
+	});
+}
+
 export function expandTestFixture(name, read, chain = []) {
 	const source = read(name);
-	const directive = /^-- @fixture ([0-9a-z_.-]+\.test\.sql) until "([^"\n]+)"\n/.exec(source);
+	const directive = FIXTURE_DIRECTIVE.exec(source);
 	if (!directive) return source;
 	const [line, fixtureName, marker] = directive;
 	if (fixtureName === name || chain.includes(fixtureName)) throw new Error(`Test fixture is unavailable: ${fixtureName}`);
@@ -79,16 +332,11 @@ export function buildContainerName(pid, suffix) {
 	return `qorpera-hosted-db-${pid}-${suffix}`;
 }
 
-/** The PostgreSQL scripts the hosted-db step runs with the SQL tests (`--scripts`), each against its own
- * database: in this run's PostgreSQL, in turn in two lanes beside the SQL tests, or in one of its own
- * (OWN_SERVER_SCRIPTS). */
 export const HOSTED_DB_SCRIPTS = [
 	"scripts/test-runtime-bundle-activation.mjs",
 	"scripts/test-email-draft-e2e.mjs",
 	"scripts/test-runtime-node-capacity.mjs",
 	"scripts/test-runtime-cpu-allocation-ratio.mjs",
-	"scripts/test-runtime-office-delete-disposition.mjs",
-	"scripts/test-runtime-office-current-provider-activation.mjs",
 	"scripts/test-folder-service-core-shapes.mjs",
 	"scripts/test-runtime-roll.mjs",
 	"scripts/test-sql-only-packets.mjs",
@@ -98,30 +346,23 @@ export const HOSTED_DB_SCRIPTS = [
 	"scripts/test-company-machine-v2-retire.mjs",
 	"scripts/test-folder-core-acceptance.mjs",
 	"scripts/test-folder-key.mjs",
+	"scripts/test-rpc-contracts-live.mjs",
 ];
 
-/** Scripts that keep a PostgreSQL of their own (they restart the server or alter the cluster-wide postgres
- * role). The suite starts them first and lets them run beside the SQL tests; a script missing here waits for
- * the run's replay and then runs in turn with the others. */
 const OWN_SERVER_SCRIPTS = new Set([
 	"scripts/test-runtime-node-capacity.mjs",
-	"scripts/test-runtime-office-delete-disposition.mjs",
 ]);
 
-/** Where those scripts start in the migration chain; the one replay leaves a copy at each. A point missing
- * here costs time only: the script copies the nearest earlier snapshot and replays the gap. */
 function scriptStartPoints(names) {
 	return [
-		"20260926034000_runtime_bundle_activation_v128.sql", // test-runtime-bundle-activation
-		newestBundleActivation(names), // test-runtime-office-delete-disposition holds it back
+		"20260926034000_runtime_bundle_activation_v128.sql",
+		"20260928489995_runtime_node_agent_exit_placement.sql",
+		"20260930506000_company_machine_repository_retired.sql",
 	].filter((name) => names.includes(name));
 }
 
 const seconds = (since) => `${((performance.now() - since) / 1000).toFixed(1)} s`;
 
-/** Starts `script` with `environment` added and its output going to a file (nothing to drain while this
- * process blocks on psql); the promise settles with its exit, output and time once it ends. The exit is seen
- * only when this process next waits, so the time is taken from the output's last write. */
 function startInBackground(script, environment = {}) {
 	const output = mkdtempSync(join(tmpdir(), "qorpera-hosted-db-script-"));
 	const file = join(output, "output.log");
@@ -144,16 +385,14 @@ function startInBackground(script, environment = {}) {
 	});
 }
 
-/** The shared-server scripts that run in a second lane: the longest (about 61 s on a busy test machine) and the
- * one after it (28 s), together about as long as all the others in the first (79 s). */
 const SECOND_LANE = new Set([
 	"scripts/test-folder-core-acceptance.mjs",
+]);
+const THIRD_LANE = new Set([
+	"scripts/test-runtime-roll.mjs",
 	"scripts/test-object-gateway-company-creation.mjs",
 ]);
 
-/** Starts `scripts` in lanes that run at the same time (`lane(script)` names a script's lane). A lane starts its
- * scripts one at a time, each as the one before it ends (failed or not), so each lane uses about one script's CPU.
- * Returns each script with the promise of its exit, in the scripts' order. */
 export function startInTurn(scripts, environment, lane = () => 0) {
 	const previous = new Map();
 	return scripts.map((script) => {
@@ -168,7 +407,6 @@ function report(failed, script, code, signal, time) {
 	process.stdout.write(`== hosted-db: ${script} ${code === 0 ? "passed" : `FAILED (exit ${code ?? signal})`} in ${time}\n`);
 }
 
-/** Waits for each started script in order and prints its output and result. */
 async function reportEach(failed, started) {
 	for (const [script, exited] of started) {
 		const { code, signal, output, time } = await exited;
@@ -177,24 +415,37 @@ async function reportEach(failed, started) {
 	}
 }
 
-/** Runs the SQL tests in order, each in a fresh session of one psql process, on `database`. Stops at the
- * first failure, as one psql run per test did. */
 async function runSqlTests(cluster, database, tests) {
 	const testsRoot = join(repositoryRoot, "supabase", "tests");
-	const files = cluster.copyIn(
-		Object.fromEntries(tests.map((test) => [test, expandTestFixture(test, (name) => readFileSync(join(testsRoot, name), "utf-8"))])),
-	);
-	await cluster.scriptInBackground(
-		database,
-		tests.map((test) => `\\echo Running ${test}\n${sessionPerFile(database, [files[test]])}`).join(""),
-		{ progress: true },
-	);
+	const read = (name) => readFileSync(join(testsRoot, name), "utf-8");
+	const plan = planSqlTestBatches(tests, read);
+	const copyMap = {};
+	let fixtureIndex = 0;
+	for (const entry of plan) {
+		if (entry.type === "single") {
+			copyMap[entry.name] = entry.sql;
+		} else {
+			entry.fixtureFile = `__fixture_${fixtureIndex++}.sql`;
+			copyMap[entry.fixtureFile] = `${entry.prefix}\nSAVEPOINT ${BATCH_SAVEPOINT};\n`;
+			for (const item of entry.items) copyMap[item.name] = item.body;
+		}
+	}
+	const files = cluster.copyIn(copyMap);
+	const script = plan
+		.map((entry) => {
+			if (entry.type === "single") return `\\echo Running ${entry.name}\n${sessionPerFile(database, [files[entry.name]])}`;
+			const head = sessionPerFile(database, [files[entry.fixtureFile]]);
+			const body = entry.items
+				.map((item) => `\\echo Running ${item.name}\n\\i ${files[item.name]}\nROLLBACK TO SAVEPOINT ${BATCH_SAVEPOINT};\n`)
+				.join("");
+			return `${head}${body}ROLLBACK;\n`;
+		})
+		.join("");
+	await cluster.scriptInBackground(database, script, { progress: true });
 }
 
 const USAGE = "Usage: node scripts/test-hosted-db.mjs [--scripts] [--only <test>[,<test>...]]";
 
-/** The command line: `--scripts` also runs the hosted-db scripts; `--only` keeps the SQL tests whose file name
- * starts with one of the comma-separated values (`--only 811,818` or `--only=811_folder_company_search`). */
 export function parseArguments(args) {
 	let withScripts = false;
 	let only = null;
@@ -211,8 +462,6 @@ export function parseArguments(args) {
 	return { withScripts, only };
 }
 
-/** The tests `--only` keeps, in their usual order. Every value must match at least one test, so a typo never
- * passes as an empty run. A test that runs after another test's fixture (`-- @fixture`) still reads that file. */
 export function selectTests(tests, only) {
 	if (only === null) return tests;
 	const missing = only.filter((prefix) => !tests.some((test) => test.startsWith(prefix)));
@@ -220,14 +469,19 @@ export function selectTests(tests, only) {
 	return tests.filter((test) => only.some((prefix) => test.startsWith(prefix)));
 }
 
-/** Each database with the tests it runs, in their usual order. `--only` runs every test it keeps on the first
- * database alone, as before. */
 export function splitTests(tests, only, databases = SQL_TEST_DATABASES) {
 	if (only !== null) return [[databases[0][0], tests]];
 	return databases
 		.map(([database, first], index) => {
 			const next = databases[index + 1]?.[1];
-			return [database, tests.filter((test) => test >= first && (next === undefined || test < next))];
+			return [
+				database,
+				tests.filter(
+					(test) =>
+						(first === "" || compareTestNames(test, first) >= 0) &&
+						(next === undefined || compareTestNames(test, next) < 0),
+				),
+			];
 		})
 		.filter(([, part]) => part.length > 0);
 }
@@ -237,7 +491,7 @@ async function main() {
 	const testsRoot = join(repositoryRoot, "supabase", "tests");
 	const all = readdirSync(testsRoot)
 		.filter((name) => name.endsWith(".test.sql"))
-		.sort();
+		.sort(compareTestNames);
 	if (all.length === 0) {
 		throw new Error("No hosted database regression tests were found");
 	}
@@ -250,7 +504,6 @@ async function main() {
 	let cluster;
 	let shared = [];
 	try {
-		// Every run takes the scripts' start points, so a warm copy a run keeps serves runs with and without --scripts.
 		const names = migrationNames();
 		const built = await HostedDbCluster.startBuilt({ snapshotBefore: scriptStartPoints(names) });
 		cluster = built.cluster;
@@ -263,20 +516,22 @@ async function main() {
 
 		const testing = performance.now();
 		const databases = splitTests(tests, only);
-		for (const [database] of databases) cluster.create(database);
-		// The scripts that share this PostgreSQL run in turn in two lanes beside the SQL tests, each in a database of its own.
+		await cluster.createManyAsync(databases.map(([database]) => database));
 		if (withScripts)
 			shared = startInTurn(
 				HOSTED_DB_SCRIPTS.filter((name) => !OWN_SERVER_SCRIPTS.has(name)),
 				cluster.environment(),
-				(name) => (SECOND_LANE.has(name) ? 1 : 0),
+				(name) => (SECOND_LANE.has(name) ? 1 : THIRD_LANE.has(name) ? 2 : 0),
 			);
-		// A database stops at its first failure; the others run to their end.
 		const results = await Promise.allSettled(
 			databases.map(async ([database, part]) => {
 				const since = performance.now();
-				await runSqlTests(cluster, database, part);
-				if (databases.length > 1) process.stdout.write(`${part.length} tests passed on ${database} in ${seconds(since)}\n`);
+				try {
+					await runSqlTests(cluster, database, part);
+					if (databases.length > 1) process.stdout.write(`${part.length} tests passed on ${database} in ${seconds(since)}\n`);
+				} finally {
+					await cluster.dropAsync(database);
+				}
 			}),
 		);
 		const errors = results.filter(({ status }) => status === "rejected");
@@ -286,9 +541,7 @@ async function main() {
 			process.stdout.write(
 				`Hosted database checks passed (${migrations} migrations, ${tests.length}${only ? ` of ${all.length}` : ""} tests) in ${seconds(testing)}\n`,
 			);
-		for (const [database] of databases) cluster.drop(database);
 	} finally {
-		// The scripts using this run's PostgreSQL end before it is removed.
 		await reportEach(failed, shared);
 		cluster?.stop();
 		await reportEach(failed, background);

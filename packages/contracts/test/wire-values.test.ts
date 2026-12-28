@@ -1,7 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
+	hasExactKeys,
+	hasLoneSurrogate,
+	isRecord,
 	isUuid,
+	isUuidAnyCase,
 	normalizeUuid,
+	POSTGRES_UUID_ANY_CASE_PATTERN,
 	POSTGRES_UUID_PATTERN,
 	parseBoundedText,
 	parseClosedRecord,
@@ -10,7 +15,9 @@ import {
 	parseSha256Hex,
 	parseTimestamp,
 	parseUuid,
+	UUID_ANY_CASE_PATTERN,
 	UUID_PATTERN,
+	utf8ByteLength,
 	WireValueError,
 } from "../src/index.ts";
 
@@ -81,6 +88,11 @@ describe("wire values", () => {
 	});
 
 	it("checks plain and closed objects", () => {
+		expect(isRecord({ a: 1 })).toBe(true);
+		for (const value of [null, [], "x", 1, undefined]) expect(isRecord(value)).toBe(false);
+		expect(isUuidAnyCase(lower.toUpperCase())).toBe(true);
+		expect(UUID_ANY_CASE_PATTERN.test(lower.toUpperCase())).toBe(true);
+		expect(POSTGRES_UUID_ANY_CASE_PATTERN.test("00000000-0000-0000-0000-000000000000")).toBe(true);
 		expect(parseRecord({ a: 1 }, "body")).toEqual({ a: 1 });
 		for (const value of [null, [], "x", 1, undefined])
 			expect(() => parseRecord(value, "body")).toThrow("body is invalid");
@@ -196,5 +208,23 @@ describe("wire values", () => {
 				expect((error as Error).message).not.toContain(secret);
 			}
 		}
+	});
+
+	it("computes browser-safe UTF-8 byte lengths, detects lone surrogates, and checks exact keys", () => {
+		const encoder = new TextEncoder();
+		for (const sample of ["", "ascii", "café", "日本語", "😀🚀", "a\uD800b", "\uDC00", "a\uD83D\uDE00z"]) {
+			expect(utf8ByteLength(sample)).toBe(encoder.encode(sample).byteLength);
+		}
+		expect(hasLoneSurrogate("plain text 😀")).toBe(false);
+		expect(hasLoneSurrogate("\uD800")).toBe(true);
+		expect(hasLoneSurrogate("\uDC00")).toBe(true);
+		expect(hasLoneSurrogate("\uD800a")).toBe(true);
+		expect(hasLoneSurrogate("a\uDC00")).toBe(true);
+		expect(hasLoneSurrogate("\uD83D\uDE00")).toBe(false);
+
+		expect(hasExactKeys({ a: 1, b: 2 }, ["a", "b"])).toBe(true);
+		expect(hasExactKeys({ a: 1 }, ["a", "b"])).toBe(false);
+		expect(hasExactKeys({ a: 1, b: 2, c: 3 }, ["a", "b"])).toBe(false);
+		expect(hasExactKeys(Object.assign(Object.create({ a: 1 }), { b: 2 }), ["a", "b"])).toBe(false);
 	});
 });

@@ -315,7 +315,7 @@ describe("What's new: the read", () => {
 			await calls.openPreview("qorpera", "wristband-shop", { change: 17, slug: "wristband-shop" }, signal),
 		).toEqual({ state: "open", url: NEXT });
 		expect(rpc.mock.calls).toEqual([
-			["qorpera_list_code_releases", { p_profile_id: profileA.profileId }],
+			["qorpera_list_code_releases", { p_profile_id: profileA.profileId }, expect.any(AbortSignal)],
 			[
 				"qorpera_put_code_release_live",
 				{
@@ -324,6 +324,7 @@ describe("What's new: the read", () => {
 					p_name: "wristband-shop",
 					p_shown: { live: 3, change: 17, token: TOKEN },
 				},
+				expect.any(AbortSignal),
 			],
 			[
 				"qorpera_code_release_back",
@@ -333,10 +334,12 @@ describe("What's new: the read", () => {
 					p_name: "wristband-shop",
 					p_shown: { live: 3, to: 2 },
 				},
+				expect.any(AbortSignal),
 			],
 			[
 				"qorpera_open_site_preview",
 				{ p_profile_id: profileA.profileId, p_owner: "qorpera", p_name: "wristband-shop", p_change: 17 },
+				expect.any(AbortSignal),
 			],
 		]);
 	});
@@ -1914,11 +1917,11 @@ describe("What's new: a site Qorpera took down (step 5.1)", () => {
 
 describe("What's new's live row at every width", () => {
 	const css = readFileSync(resolve("src/styles/sites.css"), "utf8");
-	const app = readFileSync(resolve("src/styles/app.css"), "utf8");
+	const deferred = readFileSync(resolve("src/styles/deferred.css"), "utf8");
 
 	it("lays its rows out by its own width, not the window's", () => {
 		expect(css).toMatch(/\.whats-new \{[^}]*container: site-rows \/ inline-size;/);
-		expect(app).toContain('@import "./sites.css";');
+		expect(deferred).toContain('@import "./sites.css";');
 	});
 
 	it("puts its buttons under its line on a narrow page", () => {

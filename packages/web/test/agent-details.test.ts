@@ -527,7 +527,10 @@ describe("agent pages", () => {
 			save: vi.fn(async (): Promise<"saved" | "unchanged"> => "saved"),
 			setEnabled: vi.fn(async () => {}),
 			payer: vi.fn(async () => null),
+			claude: vi.fn(async () => null),
 			setLogin: vi.fn(async () => null),
+			rename: vi.fn(async () => {}),
+			delete: vi.fn(async () => {}),
 		} satisfies WebRoutines;
 		const nativeSubscription = {
 			listConnections: vi.fn(async () => ({ connections: [] })),

@@ -1,12 +1,23 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { UUID_ANY_CASE_PATTERN as UUID, UUID_PATTERN } from "@qorpera/contracts";
 import {
 	type CloudConnectorDefinition,
 	type CloudConnectorOAuthProvider,
 	cloudConnector,
 } from "./cloud-connector-catalog.ts";
-import type { EnableBankingClient, EnableBankingSession } from "./cloud-connector-enable-banking.ts";
+import {
+	EnableBankingApplicationInactive,
+	type EnableBankingClient,
+	type EnableBankingSession,
+} from "./cloud-connector-enable-banking.ts";
 import type { GoogleOAuthClient } from "./cloud-connector-google.ts";
-import { connectorRequest, jsonRecord, jsonString, parseJsonResponse } from "./cloud-connector-http.ts";
+import {
+	ConnectorRequestError,
+	connectorRequest,
+	jsonRecord,
+	jsonString,
+	parseJsonResponse,
+} from "./cloud-connector-http.ts";
 
 /**
  * Runtime Step 7: OAuth authorization inside the cloud secret broker.
@@ -128,6 +139,23 @@ export class CloudConnectorOAuthError extends Error {
 	}
 }
 
+export type CloudBankStartFailureReason =
+	| "bank_service_inactive"
+	| "bank_unavailable"
+	| "rate_limited"
+	| "provider_error";
+
+export class CloudBankStartError extends Error {
+	readonly reason: CloudBankStartFailureReason;
+	readonly providerReason: string | undefined;
+	constructor(reason: CloudBankStartFailureReason, message: string, providerReason?: string) {
+		super(message);
+		this.name = "CloudBankStartError";
+		this.reason = reason;
+		this.providerReason = providerReason;
+	}
+}
+
 interface ProviderEndpoints {
 	readonly authorization: string;
 	readonly token: string;
@@ -150,12 +178,10 @@ export const CLOUD_CONNECTOR_OAUTH_PROVIDERS: Readonly<Record<CloudConnectorOAut
 	},
 };
 
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const CAPABILITY = /^[A-Za-z0-9_-]{32,256}$/;
 /** `<company profile id>.<32 random bytes, base64url>`. The router's nginx map
  * matches the same prefix (deploy/first-node/RUNTIME-STEP-7-CLOUD-CONNECTORS.md). */
-export const CLOUD_CONNECTOR_OAUTH_STATE =
-	/^([0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\.([A-Za-z0-9_-]{43})$/;
+export const CLOUD_CONNECTOR_OAUTH_STATE = new RegExp(`^(${UUID_PATTERN.source.slice(1, -1)})\\.([A-Za-z0-9_-]{43})$`);
 const CODE = /^[\x21-\x7e]{1,2048}$/;
 const TOKEN = /^[A-Za-z0-9_./-]{20,4096}$/;
 const STATE_TTL_MS = 10 * 60_000;
@@ -209,7 +235,7 @@ interface PendingConfirmation {
 	readonly ticketExpiresAt?: number;
 }
 
-function sha256(value: string | Uint8Array): string {
+function sha256Hex(value: string | Uint8Array): string {
 	return createHash("sha256").update(value).digest("hex");
 }
 
@@ -338,7 +364,7 @@ export class CloudConnectorOAuthFlows {
 	}
 
 	#client(connector: CloudConnectorDefinition): GoogleOAuthClient | undefined {
-		return this.#clients[connector.oauth.provider];
+		return connector.oauth ? this.#clients[connector.oauth.provider] : undefined;
 	}
 
 	#sweep(): void {
@@ -376,10 +402,11 @@ export class CloudConnectorOAuthFlows {
 		this.#checkStart(input);
 		const companyId = input.companyId.toLowerCase();
 		const connector = cloudConnector(input.connectorId);
+		const oauth = connector.oauth;
 		const client = this.#client(connector);
-		if (!client) throw new Error("Connector OAuth client is unavailable");
+		if (!oauth || !client) throw new Error("Connector OAuth client is unavailable");
 		const returnTo = this.#admit(input, companyId);
-		const endpoints = CLOUD_CONNECTOR_OAUTH_PROVIDERS[connector.oauth.provider];
+		const endpoints = CLOUD_CONNECTOR_OAUTH_PROVIDERS[oauth.provider];
 		const state = `${companyId}.${Buffer.from(this.#random(32)).toString("base64url")}`;
 		const codeVerifier = endpoints.pkce ? Buffer.from(this.#random(32)).toString("base64url") : undefined;
 		const expiresAt = this.#now() + STATE_TTL_MS;
@@ -387,9 +414,9 @@ export class CloudConnectorOAuthFlows {
 		url.searchParams.set("client_id", client.clientId);
 		url.searchParams.set("redirect_uri", this.#callbackUrl);
 		url.searchParams.set("response_type", "code");
-		url.searchParams.set("scope", connector.oauth.scopes.join(" "));
+		url.searchParams.set("scope", oauth.scopes.join(" "));
 		url.searchParams.set("state", state);
-		if (connector.oauth.provider === "google") {
+		if (oauth.provider === "google") {
 			url.searchParams.set("access_type", "offline");
 			url.searchParams.set("prompt", "consent");
 			url.searchParams.set("include_granted_scopes", "false");
@@ -398,8 +425,8 @@ export class CloudConnectorOAuthFlows {
 			url.searchParams.set("code_challenge", createHash("sha256").update(codeVerifier).digest("base64url"));
 			url.searchParams.set("code_challenge_method", "S256");
 		}
-		this.#pending.set(sha256(state), {
-			stateSha256: sha256(state),
+		this.#pending.set(sha256Hex(state), {
+			stateSha256: sha256Hex(state),
 			ticketId: input.ticketId.toLowerCase(),
 			captureCapability: input.captureCapability,
 			companyId,
@@ -435,32 +462,53 @@ export class CloudConnectorOAuthFlows {
 			(choice.psuType !== "business" && choice.psuType !== "personal")
 		)
 			throw new Error("Connector OAuth start is invalid");
-		const bankClient = this.#bank;
-		if (!bankClient) throw new Error("Connector OAuth client is unavailable");
 		const companyId = input.companyId.toLowerCase();
 		this.#admit(input, companyId);
-		const bank = (await bankClient.banks(choice.country, choice.psuType, signal)).find(
-			(item) => item.name === choice.name && item.country === choice.country,
-		);
-		if (!bank) throw new Error("The bank is not available");
+		const bankClient = this.#bank;
+		if (!bankClient)
+			throw new CloudBankStartError(
+				"bank_service_inactive",
+				"Connector OAuth client is unavailable",
+				"unconfigured",
+			);
+		const classifyBankCallError = (error: unknown): never => {
+			if (error instanceof EnableBankingApplicationInactive)
+				throw new CloudBankStartError("bank_service_inactive", error.message, "inactive");
+			if (error instanceof ConnectorRequestError)
+				throw new CloudBankStartError(
+					error.reason === "rate_limited" ? "rate_limited" : "provider_error",
+					error.message,
+					error.reason,
+				);
+			throw new CloudBankStartError(
+				"provider_error",
+				"Enable Banking request failed",
+				signal.aborted ? "timeout" : "transport",
+			);
+		};
+		const banks = await bankClient.banks(choice.country, choice.psuType, signal).catch(classifyBankCallError);
+		const bank = banks.find((item) => item.name === choice.name && item.country === choice.country);
+		if (!bank) throw new CloudBankStartError("bank_unavailable", "The bank is not available");
 		const longest = bank.maximumConsentSeconds ? bank.maximumConsentSeconds * 1000 : BANK_CONSENT_MS;
 		const state = `${companyId}.${Buffer.from(this.#random(32)).toString("base64url")}`;
-		const authorization = await bankClient.authorize(
-			{
-				bank: { name: bank.name, country: bank.country },
-				// A minute short of the longest, so a clock a little ahead of the bank's is never refused.
-				validUntil: new Date(this.#now() + Math.min(longest, BANK_CONSENT_MS) - 60_000),
-				state,
-				redirectUrl: this.#callbackUrl,
-				psuType: choice.psuType,
-			},
-			signal,
-		);
+		const authorization = await bankClient
+			.authorize(
+				{
+					bank: { name: bank.name, country: bank.country },
+					// A minute short of the longest, so a clock a little ahead of the bank's is never refused.
+					validUntil: new Date(this.#now() + Math.min(longest, BANK_CONSENT_MS) - 60_000),
+					state,
+					redirectUrl: this.#callbackUrl,
+					psuType: choice.psuType,
+				},
+				signal,
+			)
+			.catch(classifyBankCallError);
 		// The room is counted again: other starts may have come in while Enable Banking answered.
 		const returnTo = this.#admit(input, companyId);
 		const expiresAt = Math.min(this.#now() + BANK_STATE_TTL_MS, ticketExpiresAt);
-		this.#pending.set(sha256(state), {
-			stateSha256: sha256(state),
+		this.#pending.set(sha256Hex(state), {
+			stateSha256: sha256Hex(state),
 			ticketId: input.ticketId.toLowerCase(),
 			captureCapability: input.captureCapability,
 			companyId,
@@ -487,7 +535,7 @@ export class CloudConnectorOAuthFlows {
 	}): CloudConnectorOAuthReceipt {
 		const state = typeof query.state === "string" ? CLOUD_CONNECTOR_OAUTH_STATE.exec(query.state) : null;
 		if (!state) throw new CloudConnectorOAuthError("state_unknown");
-		const key = sha256(state[0]);
+		const key = sha256Hex(state[0]);
 		const pending = this.#pending.get(key);
 		// The prefix only routes; the whole state must be one this broker issued
 		// for that same company.
@@ -508,8 +556,8 @@ export class CloudConnectorOAuthFlows {
 		if (this.#confirmations.size >= MAX_PENDING)
 			throw new CloudConnectorOAuthError("provider_error", pending.returnTo, pending.connectorId);
 		const confirmation = Buffer.from(this.#random(32)).toString("base64url");
-		this.#confirmations.set(sha256(confirmation), {
-			confirmationSha256: sha256(confirmation),
+		this.#confirmations.set(sha256Hex(confirmation), {
+			confirmationSha256: sha256Hex(confirmation),
 			ticketId: pending.ticketId,
 			captureCapability: pending.captureCapability,
 			companyId: pending.companyId,
@@ -536,7 +584,7 @@ export class CloudConnectorOAuthFlows {
 			!UUID.test(input.ticketId)
 		)
 			throw new CloudConnectorOAuthError("state_unknown");
-		const key = sha256(input.confirmation);
+		const key = sha256Hex(input.confirmation);
 		const parked = this.#confirmations.get(key);
 		if (!parked || !digestsMatch(parked.confirmationSha256, key)) throw new CloudConnectorOAuthError("state_unknown");
 		// Any confirm naming this confirmation id burns it, a wrong ticket included.
@@ -548,16 +596,17 @@ export class CloudConnectorOAuthFlows {
 		if (
 			typeof input.browserProof !== "string" ||
 			!PROOF.test(input.browserProof) ||
-			!digestsMatch(parked.browserProofSha256, sha256(input.browserProof))
+			!digestsMatch(parked.browserProofSha256, sha256Hex(input.browserProof))
 		)
 			throw new CloudConnectorOAuthError("browser_mismatch", parked.returnTo, parked.connectorId);
 		if (parked.expiresAt <= this.#now())
 			throw new CloudConnectorOAuthError("expired", parked.returnTo, parked.connectorId);
 		if (parked.connectorId === BANK_CONNECTOR_ID) return this.#confirmBank(parked, signal);
 		const connector = cloudConnector(parked.connectorId);
+		const oauth = connector.oauth;
 		const client = this.#client(connector);
-		if (!client) throw new CloudConnectorOAuthError("provider_error", parked.returnTo, parked.connectorId);
-		const endpoints = CLOUD_CONNECTOR_OAUTH_PROVIDERS[connector.oauth.provider];
+		if (!oauth || !client) throw new CloudConnectorOAuthError("provider_error", parked.returnTo, parked.connectorId);
+		const endpoints = CLOUD_CONNECTOR_OAUTH_PROVIDERS[oauth.provider];
 		let tokens: Record<string, unknown>;
 		try {
 			tokens = await this.#exchange(endpoints, client, parked.code, parked.codeVerifier, signal);

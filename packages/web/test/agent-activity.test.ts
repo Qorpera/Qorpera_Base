@@ -83,7 +83,7 @@ describe("shared agent activity", () => {
 				{
 					p_environment_id: profileA.environmentId,
 				},
-				f.company.signal,
+				f.company.readSignal,
 			);
 			const indicator = f.view.el.querySelector<HTMLElement>(".thread-activity")!;
 			const label = phase === "writing" ? "Writing" : "Working";
@@ -142,7 +142,7 @@ describe("shared agent activity", () => {
 		await f.company.refreshMentions();
 		await settle();
 		f.draw();
-		expect(waiting).toHaveBeenCalledWith(profileA.profileId);
+		expect(waiting).toHaveBeenCalledWith(profileA.profileId, expect.any(AbortSignal));
 		expect(f.company.agentState(staff.id)).toBe("decision");
 		expect(f.rail.querySelector(".rail-row-copy small")?.textContent).toBe("Needs you");
 		expect(f.rail.querySelector(".rail-row")?.getAttribute("aria-label")).toContain("Needs you");

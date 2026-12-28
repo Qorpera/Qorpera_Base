@@ -795,6 +795,60 @@ test("nodeLxd rejects non-array metadata and service sets UMask=0077", async () 
 	}
 });
 
+test("createNodeSystemd excludes uninstantiated template units, reuses list-unit-files, and batches systemctl show", async () => {
+	const calls = [];
+	const systemd = createNodeSystemd(async (_bin, args) => {
+		calls.push(args);
+		if (args[0] === "list-units") {
+			return {
+				stdout: "qorpera-node-provider.service loaded active running Provider\n",
+			};
+		}
+		if (args[0] === "list-unit-files") {
+			return {
+				stdout: [
+					"qorpera-node-provider.service enabled",
+					"qorpera-agent-exit-resolver@.service static",
+					"qorpera-worker@1.service disabled",
+					"qorpera-old-provider.service disabled",
+				].join("\n"),
+			};
+		}
+		if (args[0] === "show") {
+			return {
+				stdout: [
+					"ExecStart=/usr/local/libexec/qorpera-a.sh",
+					"MainPID=0",
+					"",
+					"ExecStart=/usr/local/libexec/qorpera-b.sh",
+					"MainPID=0",
+				].join("\n"),
+			};
+		}
+		throw new Error(`unexpected systemctl args: ${args.join(" ")}`);
+	});
+	assert.deepEqual(await systemd.installedUnits("qorpera*"), [
+		"qorpera-node-provider.service",
+		"qorpera-worker@1.service",
+		"qorpera-old-provider.service",
+	]);
+	calls.length = 0;
+	const inv = await systemd.unitInventory("qorpera*");
+	assert.deepEqual(inv.live, ["qorpera-node-provider.service"]);
+	assert.deepEqual(inv.installed, [
+		"qorpera-node-provider.service",
+		"qorpera-worker@1.service",
+		"qorpera-old-provider.service",
+	]);
+	assert.equal(calls.filter((args) => args[0] === "list-unit-files").length, 1);
+	const paths = await systemd.startPathsMany(["qorpera-worker@1.service", "qorpera-old-provider.service"]);
+	assert.deepEqual(paths, ["/usr/local/libexec/qorpera-a.sh", "/usr/local/libexec/qorpera-b.sh"]);
+	const showCalls = calls.filter((args) => args[0] === "show");
+	assert.equal(showCalls.length, 1);
+	assert.ok(showCalls[0].includes("qorpera-worker@1.service"));
+	assert.ok(showCalls[0].includes("qorpera-old-provider.service"));
+});
+
 test("the installer pins the tool, unit and timer it installs", async () => {
 	const here = new URL(".", import.meta.url);
 	const installer = await readFile(new URL("install-node-tidy.sh", here), "utf8");

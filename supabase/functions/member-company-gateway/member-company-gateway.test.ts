@@ -11,6 +11,7 @@ const id = "11111111-1111-4111-8111-111111111111";
 const object = `/v1/member-folder-objects/${id}/${"a".repeat(64)}`;
 const commit = `/v1/member-folder-commits/${id}`;
 const screen = `/v1/member-machine-screens/${id}/${id}`;
+const eraseStatus = `/v1/member-message-erases/${id}/${id}`;
 const upstreamUrl = "https://node.tailnet.ts.net:10000";
 const base = "https://project.supabase.co/functions/v1/member-company-gateway";
 /** The issuer as a stack states it: the pinned self-hosted configuration issues with `API_EXTERNAL_URL` unchanged, so
@@ -62,7 +63,7 @@ describe("public member Company File gateway", () => {
 	it("keeps concurrent tiny replies small while assembling their streamed bytes", async () => {
 		const original = globalThis.Uint8Array;
 		const allocations: number[] = [];
-		const requests = Array.from({ length: 8 }, () => request(screen));
+		const requests = Array.from({ length: 8 }, () => request(eraseStatus));
 		globalThis.Uint8Array = new Proxy(original, {
 			construct(target, args, newTarget) {
 				if (typeof args[0] === "number") allocations.push(args[0]);
@@ -396,7 +397,7 @@ describe("public member Company File gateway", () => {
 	});
 	it("bounds response streaming and cancels a stalled body at the deadline", async () => {
 		let cancelled = false;
-		const pending = forward(request(screen), {
+		const pending = forward(request(eraseStatus), {
 			upstreamUrl,
 			timeoutMs: 10,
 			fetchImplementation: async () =>
@@ -443,7 +444,7 @@ describe("public member Company File gateway", () => {
 	it("cancels upstream response streaming when the caller leaves", async () => {
 		const abort = new AbortController();
 		let cancelled = false;
-		const pending = forward(request(screen, { signal: abort.signal }), {
+		const pending = forward(request(eraseStatus, { signal: abort.signal }), {
 			upstreamUrl,
 			fetchImplementation: async (_url, init) => {
 				queueMicrotask(() => abort.abort());
@@ -462,7 +463,7 @@ describe("public member Company File gateway", () => {
 	});
 	it("bounds response bytes even without a content length", async () => {
 		let cancelled = false;
-		const response = await forward(request(screen), {
+		const response = await forward(request(eraseStatus), {
 			upstreamUrl,
 			fetchImplementation: async () =>
 				new Response(
@@ -1558,7 +1559,8 @@ describe("public member Company File gateway", () => {
 					cookie: "secret=1",
 					"content-type": "application/json",
 					"content-length": String(body.length),
-					"x-forwarded-for": "203.0.113.9",
+					"cf-connecting-ip": "203.0.113.9",
+					"x-forwarded-for": "198.51.100.77, 10.0.0.1",
 				},
 				body,
 			});
@@ -1621,6 +1623,96 @@ describe("public member Company File gateway", () => {
 			{ upstreamUrl, fetchImplementation: async () => assert.fail("must not forward") },
 		);
 		assert.equal(memberRoute.status, 403);
+
+		const ipCases: Array<{ cf: string | null; xff?: string; expected: string | undefined }> = [
+			{ cf: "::ffff:203.0.113.9", xff: "1.2.3.4", expected: "203.0.113.9" },
+			{ cf: "2001:0db8::0001", xff: "1.2.3.4", expected: "2001:db8::1" },
+			{ cf: "203.0.113.9, 10.0.0.1", xff: "1.2.3.4", expected: undefined },
+			{ cf: null, xff: "1.2.3.4", expected: undefined },
+		];
+		for (const item of ipCases) {
+			let forwardedXff: string | null = "unset";
+			const body = JSON.stringify({ database: "shop", question: "open-catalog" });
+			const reqHeaders: Record<string, string> = {
+				origin: "https://shop.customer.example",
+				"content-type": "application/json",
+				"content-length": String(body.length),
+			};
+			if (item.cf !== null) reqHeaders["cf-connecting-ip"] = item.cf;
+			if (item.xff !== undefined) reqHeaders["x-forwarded-for"] = item.xff;
+			const res = await forwardMemberCompanyGateway(
+				new Request(`${base}/v1/company-data-public/${id}/query`, {
+					method: "POST",
+					headers: reqHeaders,
+					body,
+				}),
+				{
+					upstreamUrl,
+					fetchImplementation: async (_url, init) => {
+						forwardedXff = new Headers(init?.headers).get("x-forwarded-for");
+						return Response.json({ rows: [], columns: [] });
+					},
+				},
+			);
+			assert.equal(res.status, 200);
+			assert.equal(forwardedXff, item.expected ?? null);
+		}
+	});
+
+	it("streams machine screen and attachment GET bodies through without buffering and short-circuits 304", async () => {
+		const attachmentInput = `/v1/member-session-attachments/input/${id}/${id}/${"b".repeat(64)}`;
+		for (const path of [screen, attachmentInput]) {
+			let release: () => void = () => {};
+			const held = new Promise<void>((resolve) => {
+				release = resolve;
+			});
+			let step = 0;
+			const response = await forward(request(path), {
+				upstreamUrl,
+				fetchImplementation: async () =>
+					new Response(
+						new ReadableStream<Uint8Array>({
+							async pull(controller) {
+								if (step === 0) {
+									step = 1;
+									controller.enqueue(new Uint8Array([1, 2, 3]));
+								} else if (step === 1) {
+									step = 2;
+									await held;
+									controller.enqueue(new Uint8Array([4, 5]));
+									controller.close();
+								}
+							},
+						}),
+					),
+			});
+			assert.equal(response.status, 200, path);
+			const reader = response.body!.getReader();
+			const first = await reader.read();
+			assert.deepEqual(first.value, new Uint8Array([1, 2, 3]));
+			release();
+			const second = await reader.read();
+			assert.deepEqual(second.value, new Uint8Array([4, 5]));
+			assert.equal((await reader.read()).done, true);
+		}
+
+		let cancelled = false;
+		const res304 = await forward(request(eraseStatus), {
+			upstreamUrl,
+			fetchImplementation: async () =>
+				({
+					status: 304,
+					headers: new Headers({ etag: '"v1"' }),
+					body: new ReadableStream({
+						cancel() {
+							cancelled = true;
+						},
+					}),
+				}) as Response,
+		});
+		assert.equal(res304.status, 304);
+		assert.equal(res304.body, null);
+		assert.equal(cancelled, true);
 	});
 });
 
@@ -1740,13 +1832,21 @@ describe("the bridge's own entrypoint (index.ts)", () => {
 		assert.equal(oversized.status, 502);
 		assert.equal(getEventListeners(req3.signal, "abort").length, 0);
 
-		const req4 = request(screen);
+		const req4 = request(eraseStatus);
 		const buffered = await forward(req4, {
 			upstreamUrl,
 			fetchImplementation: async () => new Response(new Uint8Array([9, 8, 7])),
 		});
 		assert.deepEqual(new Uint8Array(await buffered.arrayBuffer()), new Uint8Array([9, 8, 7]));
 		assert.equal(getEventListeners(req4.signal, "abort").length, 0);
+
+		const req4b = request(screen);
+		const streamedScreen = await forward(req4b, {
+			upstreamUrl,
+			fetchImplementation: async () => new Response(new Uint8Array([9, 8, 7])),
+		});
+		assert.deepEqual(new Uint8Array(await streamedScreen.arrayBuffer()), new Uint8Array([9, 8, 7]));
+		assert.equal(getEventListeners(req4b.signal, "abort").length, 0);
 
 		const req5 = request(object);
 		const failed = await forward(req5, {

@@ -8,14 +8,14 @@
   },
   "nativeHarnesses": {
     "codex": "0.147.0",
-    "claudeCode": "2.1.325"
+    "claudeCode": "2.1.358"
   },
   "nativeCompany": {
     "schema": "qorpera.native-company-guest/v1",
     "binaryPath": "/opt/qorpera-harnesses/native-company/codex",
-    "binarySha256": "9d6a86ec6e280e43d76653d9514aa92769ec67ec157e4ff3bb598fb4a4b48211",
-    "sourceCommit": "29eb79e9866b3262a777fdf8195c1b9e63684c91",
-    "patchSha256": "7218a9e25e4857ead3c40ff4e1d780e0f4b232a48373ba6c998d569e3fad8221",
+    "binarySha256": "1ecbc9377a0421604f2bb354ec92cda8d028527fd3997e26204c8fe1f1036e42",
+    "sourceCommit": "58a34cdec07973026e933ce8ee6d436df11d22b9",
+    "patchSha256": "be380a47cb6f7c0396cf8dbe531f36bb169ae0e03ac18aff0089a98d05dcaaa9",
     "target": "x86_64-unknown-linux-gnu",
     "profile": "release"
   },
@@ -52,23 +52,23 @@
     },
     {
       "file": "install-image-contract.sh",
-      "bytes": 28045,
-      "sha256": "e015461dae89d41f42e2bf91c1552cf0b846ab27f24b92eb8f90198c971a5a9d"
+      "bytes": 27997,
+      "sha256": "c2967d6596ad44a4118eeca926db56000074c038cb31cf835622e6b3504d0f8b"
     },
     {
       "file": "native-claude/artifact.json",
       "bytes": 772,
-      "sha256": "627db070d2b195f74813a63dd0d0e78589c19716fa1498ec58e8fd07808c2124"
+      "sha256": "2cb52f1214410f45affcfd75834dc542c9b1a3ba5b11304c0da12a8b2b6fa992"
     },
     {
       "file": "native-company/artifact.json",
       "bytes": 1816,
-      "sha256": "117a5f2e6faca21a4cab044c5b35fd53cfe4e928bb60c9bfb45d4f0f43ba6894"
+      "sha256": "25add5588ffcad715b37b93da60d825f0cb0804d05642f992b6078cb1ae5872f"
     },
     {
       "file": "native-company/codex",
-      "bytes": 398449416,
-      "sha256": "9d6a86ec6e280e43d76653d9514aa92769ec67ec157e4ff3bb598fb4a4b48211"
+      "bytes": 438251440,
+      "sha256": "1ecbc9377a0421604f2bb354ec92cda8d028527fd3997e26204c8fe1f1036e42"
     },
     {
       "file": "native-company/LICENSE",
@@ -87,13 +87,13 @@
     },
     {
       "file": "qorpera-claude-box-stage.sh",
-      "bytes": 2798,
-      "sha256": "e414a21dbd9b87d5cd005fd1a18dd18a2cb3ee3911e6599b1a31fac034e9e1ca"
+      "bytes": 3325,
+      "sha256": "d163f06252faf27f8d90b1722d459e0d5c3834c4caa609fb1fbec788e3233c03"
     },
     {
       "file": "qorpera-claude-home-shell.mjs",
-      "bytes": 4949,
-      "sha256": "10fdda8a69a8c54c66c1e00b883f9248e6f182966cd72c511634be9c0cf60b16"
+      "bytes": 10427,
+      "sha256": "09f85cda6557e94a18b580eb8611d6fd43d63964d1c7d8ad248bd59cd060945d"
     },
     {
       "file": "qorpera-company-runner.service",
@@ -102,8 +102,8 @@
     },
     {
       "file": "qorpera-ephemeral-runner.mjs",
-      "bytes": 156060,
-      "sha256": "dddbe980eea7284d37384a88cb1a5664a24da5f93d4cae28b2fdb621ce47acb5"
+      "bytes": 138895,
+      "sha256": "2802db03e6af9c9ecd4f85514fd03714e872685b2fa4aba04d25ea791011a162"
     },
     {
       "file": "qorpera-ephemeral-runner.service",
@@ -112,13 +112,13 @@
     },
     {
       "file": "qorpera-identity-recovery-restore.mjs",
-      "bytes": 30242,
-      "sha256": "42c982ff439e8a35786de760fdeef340c7e882795c70003b7e20192f598f2b1a"
+      "bytes": 24157,
+      "sha256": "7141128a2e300953eba97ebd950543e49de832a6f0ef9437d11ce006231962df"
     },
     {
       "file": "qorpera-lxd-native-login-bootstrap.mjs",
-      "bytes": 56423,
-      "sha256": "ab70c7fd4ff0ee56a3d6c8d4f930e8b2258ce45cbaf223b4a0adea808ac94ba2"
+      "bytes": 52896,
+      "sha256": "584113b2e0681d4f9ca202e78e704f877207688c34856948fb992d12358f8dee"
     },
     {
       "file": "qorpera-lxd-native-login-bootstrap.service",
@@ -127,8 +127,8 @@
     },
     {
       "file": "qorpera-lxd-runner-bootstrap.mjs",
-      "bytes": 79882,
-      "sha256": "fc3f7c7338cc53e6410a54a9321a733d8c40415e39aad67ad9ca4a627bb177f6"
+      "bytes": 72381,
+      "sha256": "3d395e3e11a60c87743d75025686d5b5d928d305f12476d8c0eb4a973de4319f"
     },
     {
       "file": "qorpera-lxd-runner-bootstrap.service",
@@ -142,8 +142,8 @@
     },
     {
       "file": "qorpera-native-isolation-child.mjs",
-      "bytes": 3657,
-      "sha256": "ad2159b143f53dcfa00ae483c516e0a740d56e5349eb2e529695a4751594dfad"
+      "bytes": 5688,
+      "sha256": "b25f7c4b87ba97e4d059403fc61d14bf498696e36ef2fc6845b8110c59483ded"
     },
     {
       "file": "qorpera-native-login-provider-host.service",
@@ -152,8 +152,8 @@
     },
     {
       "file": "qorpera-native-provider-host.mjs",
-      "bytes": 6295887,
-      "sha256": "291f37e89cfc29e88f55075c8b2ae25f44a6b304e61bbff09480aa70d38df820"
+      "bytes": 5345607,
+      "sha256": "750971a428a280667eb5de7e4c341b07d314aff4b3d02d03b2b6271149110cad"
     },
     {
       "file": "qorpera-native-provider-host.service",
@@ -162,8 +162,8 @@
     },
     {
       "file": "qorpera-sandbox-probe.mjs",
-      "bytes": 20679,
-      "sha256": "b989290f952a70bd12609761eec69be212aa0b942e705740fbf6f2f858062937"
+      "bytes": 17499,
+      "sha256": "2051a86dd53553c7d499fa8f645b18b5624cd00cc3c217157316d7b6c9f86b4a"
     },
     {
       "file": "run-job",

@@ -15,11 +15,12 @@ import {
 	utimesSync,
 	writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { tmpdir, userInfo } from "node:os";
 import { join, relative } from "node:path";
 import test from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
+	AUTO_PARTS_MIN_WORK,
 	baseCopyCompare,
 	buildClearCaretakerCloseScript,
 	buildClearSleepMarkerScript,
@@ -37,6 +38,7 @@ import {
 	describeProbes,
 	diskTidyLine,
 	dockerLabelScript,
+	effectiveParts,
 	EXTRA_MEMORY_MIB,
 	EXTRA_PAUSE_SECONDS,
 	EXTRA_PRESSURE,
@@ -79,6 +81,7 @@ import {
 	quickMemoryLine,
 	RUNNERS,
 	rankMachines,
+	resolveGatewaySettings,
 	roomyScript,
 	runCommandLine,
 	runOrder,
@@ -94,6 +97,8 @@ import {
 	shellQuote,
 	slotsTaken,
 	suiteCommand,
+	TMP_IDLE_HOURS,
+	tmpTidyLine,
 	treeDigest,
 	WIDE_SLOTS,
 	wholeBlocks,
@@ -384,8 +389,9 @@ test("the first in the quick lane's queue takes no slot while the machine is sho
 
 test("a rebuilt test machine must hold the pinned Codex", () => {
 	const setup = readFileSync(new URL("../deploy/test-machine/guest-setup.sh", import.meta.url), "utf8");
-	const manifest = JSON.parse(readFileSync(new URL("../deploy/first-node/native-codex/guest-package-manifest.json", import.meta.url), "utf8"));
-	assert.match(setup, new RegExp(`^CODEX_SHA256=${manifest.nativeCompany.binarySha256}$`, "m"));
+	// WHY: The guest manifest stays on the previous release until the release branch checks it against this artifact.
+	const pin = JSON.parse(readFileSync(new URL("../deploy/first-node/native-codex/linux-x64-artifact.json", import.meta.url), "utf8"));
+	assert.equal(setup.match(/^CODEX_SHA256=([a-f0-9]{64})$/m)?.[1], pin.artifact.sha256);
 	// The check stops the script before it writes the versions file, without which the machine counts as not set up.
 	assert.ok(setup.indexOf('echo "${CODEX_SHA256}  /opt/qorpera-codex-fence/codex" | sha256sum -c -') > 0);
 	assert.ok(setup.indexOf("sha256sum -c - || {") < setup.indexOf("| tee /etc/qorpera-test-machine-versions"));
@@ -1312,8 +1318,11 @@ test(
 			await exited;
 		};
 		const free = (file) => spawnSync("flock", ["--nonblock", file, "true"]).status === 0;
+		// WHY: a live session's grow locks each free slot for the instant of its probe, every turn, so a free slot can be
+		// found locked just then. A slot it took stays locked however long this waits.
+		const freeBetweenProbes = (file) => spawnSync("flock", ["--timeout", "5", file, "true"]).status === 0;
 		const until = async (what, check) => {
-			for (const end = Date.now() + 15_000; !check(); await sleep(100)) if (Date.now() > end) assert.fail(`timed out waiting for ${what}`);
+			for (const end = Date.now() + 15_000; !check(); await sleep(25)) if (Date.now() > end) assert.fail(`timed out waiting for ${what}`);
 		};
 		// A session as runScript leaves it for grow: its first slot locked on fd 9, one slot's cores in the file.
 		const session = (want) => {
@@ -1325,7 +1334,7 @@ test(
 						"set -uo pipefail",
 						`exec 9>${shellQuote(slot(1))}; flock -n 9 || exit 3`,
 						`per=2; want=${want}; cores_file=${shellQuote(cores)}; echo "$per" >"$cores_file"`,
-						freeGrowScript({ locks, allStarted, sideBySide, using, meminfo, arriving }),
+						freeGrowScript({ locks, allStarted, sideBySide, using, meminfo, arriving, tickSeconds: 0.1 }),
 						"exec 4> >(grow)",
 						"echo started",
 						"read -r _",
@@ -1359,7 +1368,7 @@ test(
 			// first, without a queue ticket, and keeps them until its session ends. On an idle machine it reaches three.
 			const first = session(3);
 			await until("the session", () => first.out.includes("started"));
-			await sleep(3_000);
+			await sleep(350);
 			assert.doesNotMatch(first.out, /too/);
 			writeFileSync(sideBySide, "");
 			await until("slots 4 and 3", () => first.out.includes("slot 3 too: 3 slots, 6 cores\n"));
@@ -1372,28 +1381,28 @@ test(
 			for (const n of [2, 3, 4]) await hold(slot(n));
 			const second = session(3);
 			await until("the session", () => second.out.includes("started"));
-			await sleep(3_000);
+			await sleep(350);
 			assert.doesNotMatch(second.out, /too/);
 			assert.deepEqual([5, 6, 7].map((n) => existsSync(slot(n))), [false, false, false]);
 			assert.equal(budget(), "2");
 			// A run waits in the queue: slots 3 and 2 free, and it takes neither, saying so once.
 			const owner = join(queue, "1760650000000000000-2");
 			await hold(owner);
+			await until("the wait", () => second.out.includes(waits));
 			await release(slot(3));
 			await release(slot(2));
-			await until("the wait", () => second.out.includes(waits));
-			await sleep(3_000);
+			await sleep(350);
 			assert.doesNotMatch(second.out, /too/);
-			assert.deepEqual([free(slot(3)), free(slot(2))], [true, true]);
+			assert.deepEqual([freeBetweenProbes(slot(3)), freeBetweenProbes(slot(2))], [true, true]);
 			// A ticket nobody holds is a run that died, not one that waits: once the live one has gone, it takes slot 3, and
 			// leaves slot 2, the last free one, for the next run that comes, saying so once.
 			writeFileSync(join(queue, "1760640000000000000-3"), "");
 			await release(owner);
 			await until("slot 3", () => second.out.includes("== run-on-node: slot 3 too: 2 slots, 4 cores\n"));
 			await until("the last free slot", () => second.out.includes(last));
-			await sleep(3_000);
+			await sleep(350);
 			assert.equal(second.out, `started\n${waits}== run-on-node: slot 3 too: 2 slots, 4 cores\n${last}`);
-			assert.deepEqual([free(slot(2)), budget()], [true, "4"]);
+			assert.deepEqual([freeBetweenProbes(slot(2)), budget()], [true, "4"]);
 			await end(second);
 			// A --front run's growing ticket, a quick run's and a copy under way each count as a run that waits; a copy's marker
 			// older than 10 minutes does not. Slots 2 and 3 free: once none waits, it takes slot 3.
@@ -1411,7 +1420,7 @@ test(
 				const third = session(2);
 				writeFileSync(sideBySide, "");
 				await until(`the wait for ${what}`, () => third.out.includes(waits));
-				await sleep(2_500);
+				await sleep(300);
 				assert.doesNotMatch(third.out, /too/, what);
 				if (ticket) await release(file);
 				else rmSync(file);
@@ -1422,7 +1431,7 @@ test(
 			memory(2047);
 			const fourth = session(2);
 			await until("the low-memory stop", () => fourth.out.includes("== run-on-node: 2047 MiB available, under 2048: no more slots until there is more\n"));
-			await sleep(2_500);
+			await sleep(300);
 			assert.doesNotMatch(fourth.out, /too/);
 			memory(2048);
 			await until("slot 3", () => fourth.out.includes("under 2048: no more slots until there is more\n== run-on-node: slot 3 too: 2 slots, 4 cores\n"));
@@ -1431,7 +1440,7 @@ test(
 			writeFileSync(allStarted, "");
 			const fifth = session(3);
 			await until("the stop", () => fifth.out.includes("== run-on-node: every step has started: no more slots (1 of 3)\n"));
-			await sleep(2_500);
+			await sleep(300);
 			assert.deepEqual([fifth.out.includes("too"), free(slot(3)), budget()], [false, true, "2"]);
 			await end(fifth);
 			assert.deepEqual([free(slot(1)), free(slot(3)), existsSync(cores)], [true, true, false]);
@@ -1441,7 +1450,7 @@ test(
 			await until("slot 3 and the last free slot", () => sixth.out.includes(last));
 			// Its first turn may come before the session's own line.
 			assert.equal(sixth.out.replace("started\n", ""), `== run-on-node: slot 3 too: 2 slots, 4 cores\n${last}`);
-			assert.deepEqual([free(slot(2)), budget()], [true, "4"]);
+			assert.deepEqual([freeBetweenProbes(slot(2)), budget()], [true, "4"]);
 			await end(sixth);
 			// While a run waits, it gives its extra slots back, the last taken first: one slot's cores less at once, so its steps
 			// start nothing past them, and the slot on a later turn, once its running steps fit in the slots it keeps.
@@ -1460,7 +1469,7 @@ test(
 			// Its steps need 300 hundredths, which fit in two slots; but the line it published names the generation before the
 			// lowered budget, so that is no answer for this one and the slot stays.
 			assert.deepEqual([budget(), free(slot(3))], ["4", false]);
-			await sleep(4_500);
+			await sleep(450);
 			assert.deepEqual([seventh.out.includes("back for"), free(slot(3))], [false, false]);
 			// It answers for the lowered budget's own generation: now the slot goes back, on a later turn.
 			answer(300, 1);
@@ -1469,7 +1478,7 @@ test(
 			// A run still waits: one slot's cores less again, but two steps needing 250 do not fit in one slot, so slot 4 stays.
 			await until("the lower budget again", () => seventh.out.includes(lower(2)));
 			answer(250, 2);
-			await sleep(4_500);
+			await sleep(450);
 			assert.deepEqual([budget(), free(slot(4)), seventh.out.includes("slot 4 back")], ["2", false, false]);
 			// The waiting run goes before the steps fit: the cores go back up to its two slots', while another run holds slot 2
 			// and so slot 3 stays free for the next; once slot 2 frees too, it takes slot 3 again.
@@ -1488,7 +1497,7 @@ test(
 			rmSync(using);
 			await hold(owner2);
 			await until("the lower budget once more", () => seventh.out.split(lower(4)).length === 3);
-			await sleep(4_500);
+			await sleep(450);
 			assert.deepEqual([budget(), free(slot(3)), free(slot(4))], ["4", false, false]);
 			// One step runs alone, needing more than two slots give: it fits all the same (planScript always lets one step
 			// run, as a run in one slot does), so both slots go back, the last taken first, each after its own lowering and
@@ -1499,7 +1508,7 @@ test(
 			answer(500, 1);
 			await until("slot 4 back", () => seventh.out.includes("== run-on-node: slot 4 back for a run that waits: 1 slot, 2 cores\n"));
 			assert.match(seventh.out, /== run-on-node: slot 3 back for a run that waits: 2 slots, 4 cores\n[^]*== run-on-node: slot 4 back/);
-			assert.deepEqual([budget(), free(slot(3)), free(slot(4))], ["2", true, true]);
+			assert.deepEqual([budget(), freeBetweenProbes(slot(3)), freeBetweenProbes(slot(4))], ["2", true, true]);
 			// Two steps that need more than one slot gives are not one alone: from three slots, none goes back.
 			await end(seventh);
 			assert.deepEqual([free(slot(3)), free(slot(4)), existsSync(cores)], [true, true, false]);
@@ -1510,7 +1519,7 @@ test(
 			await hold(owner2);
 			await until("the lower budget", () => eighth.out.includes(lower(4)));
 			answer(500, 2);
-			await sleep(4_500);
+			await sleep(450);
 			assert.deepEqual([eighth.out.includes("back for"), budget(), free(slot(3))], [false, "4", false]);
 			await end(eighth);
 			assert.deepEqual([free(slot(3)), free(slot(4)), existsSync(cores)], [true, true, false]);
@@ -1523,10 +1532,10 @@ test(
 			chmodSync(locks, 0o555);
 			try {
 				await hold(owner2);
-				await sleep(4_500);
+				await sleep(450);
 				assert.deepEqual([ninth.out.includes("no new step past"), ninth.out.includes("back for"), budget()], [false, false, "6"]);
 				answer(300, 1);
-				await sleep(4_500);
+				await sleep(450);
 				assert.deepEqual([ninth.out.includes("back for"), free(slot(3))], [false, false]);
 			} finally {
 				chmodSync(locks, 0o755);
@@ -2067,7 +2076,7 @@ test("untracked files that look like secrets are named", () => {
 test("cleanup prunes runs by the UTC time in their name, never by mtime", () => {
 	const script = pruneScript()
 		.split("\n")
-		.filter((line) => line !== laneTidyLine())
+		.filter((line) => line !== laneTidyLine() && line !== tmpTidyLine())
 		.join("\n");
 	assert.match(script, /date -u -d '-1 day' \+%Y%m%dT%H%M%S/);
 	assert.match(script, /\$\{n%%-\*\}" < "\$cutoff"/);
@@ -2311,6 +2320,62 @@ test("a stale lane goes; a kept, linked, fresh or unreadable one stays", { skip:
 	}
 });
 
+test("cleanup removes what runner users left in /tmp once nothing in it changed for a day", () => {
+	assert.equal(TMP_IDLE_HOURS, 24);
+	const line = tmpTidyLine();
+	assert.ok(pruneScript().split("\n").includes(line));
+	assert.match(line, /^if \[ -z "\$\(find \/home\/tester\/\.tmp-tidy -mmin -60 2>\/dev\/null\)" \]; then touch \/home\/tester\/\.tmp-tidy; /);
+	assert.match(line, /sudo -n find \/tmp -mindepth 1 -maxdepth 1 \\\( -type f -o -type d \\\) ! -mmin -1440 ! -cmin -1440 -printf '%u %p\\0' 2>\/dev\/null \| while /);
+	assert.match(line, /case " ci01 ci02 [ci0-9 ]+ ci16 " in \*" \$\{e%% \*\} "\*\) ;; \*\) continue ;; esac; p=\$\{e#\* \};/);
+	assert.match(line, /recent=\$\(sudo -n find "\$p" \\\( -mmin -1440 -o -cmin -1440 \\\) -print -quit 2>\/dev\/null\) \|\| continue;/);
+	assert.match(line, /\[ -z "\$recent" \] && sudo -n rm -rf -- "\$p"; done; fi$/);
+	assert.equal(spawnSync("bash", ["-n", "-c", line]).status, 0);
+});
+
+test("a runner's stale temp file or folder goes; a fresh one, another owner's, a pipe and one that cannot be read stay", { skip: gnuFind ? false : "no GNU find here; the test machines have it" }, () => {
+	const root = mkdtempSync(join(tmpdir(), "run-on-node-tmp-"));
+	try {
+		const tmp = join(root, "tmp");
+		mkdirSync(join(tmp, "left by a run", "client"), { recursive: true });
+		writeFileSync(join(tmp, "left by a run", "client", "cache.bin"), "x");
+		writeFileSync(join(tmp, "left.log"), "x");
+		writeFileSync(join(root, "precious"), "x");
+		const stamp = join(root, "stamp");
+		const me = userInfo().username;
+		const tidy = (options) => {
+			rmSync(stamp, { force: true });
+			const line = tmpTidyLine({ tmp, owners: [`${me}-other`, me], sudo: "", stamp, ...options });
+			const result = spawnSync("bash", ["-c", line], { encoding: "utf8" });
+			assert.equal(result.stderr, "");
+		};
+		tidy({ idleMinutes: 60 });
+		assert.deepEqual(readdirSync(tmp).sort(), ["left by a run", "left.log"]);
+		tidy({ idleMinutes: 0, owners: [`${me}-other`, `other-${me}`] });
+		assert.deepEqual(readdirSync(tmp).sort(), ["left by a run", "left.log"]);
+		tidy({ idleMinutes: 0, sudo: "/nonexistent/sudo " });
+		assert.deepEqual(readdirSync(tmp).sort(), ["left by a run", "left.log"]);
+		assert.equal(spawnSync("mkfifo", [join(tmp, "pipe")]).status, 0);
+		mkdirSync(join(tmp, "locked", "inner"), { recursive: true });
+		chmodSync(join(tmp, "locked", "inner"), 0o000);
+		const kept = process.getuid() === 0 ? ["pipe"] : ["locked", "pipe"];
+		tidy({ idleMinutes: 0 });
+		assert.deepEqual(readdirSync(tmp).sort(), kept);
+		assert.deepEqual(readdirSync(root).sort(), ["precious", "stamp", "tmp"]);
+		rmSync(join(tmp, "pipe"));
+		if (kept.includes("locked")) {
+			chmodSync(join(tmp, "locked", "inner"), 0o755);
+			tidy({ idleMinutes: 0 });
+			assert.deepEqual(readdirSync(tmp), []);
+		}
+		writeFileSync(join(tmp, "new.log"), "x");
+		spawnSync("bash", ["-c", tmpTidyLine({ tmp, owners: [me], idleMinutes: 0, sudo: "", stamp })]);
+		assert.deepEqual(readdirSync(tmp), ["new.log"]);
+	} finally {
+		if (existsSync(join(root, "tmp", "locked", "inner"))) chmodSync(join(root, "tmp", "locked", "inner"), 0o755);
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
 test("a machine short of disk ranks after every machine with room, in every lane, and the probe line says so", () => {
 	assert.equal(LOW_DISK_MIB, 15 * 1024);
 	const idle = (name) => ({ name, busy: 0, waiting: 0, quickBusy: 0, quickWaiting: 0, arriving: 0, frontWaiting: 0, closed: false, setUp: true, cpus: 10, load: 0.1 });
@@ -2341,7 +2406,72 @@ test("pruneScript reaps orphaned cdgateway/qext containers and diskTidyLine pars
 	assert.match(script, /--filter name=\^cdgateway-/);
 	assert.match(script, /--filter name=\^qext-/);
 	assert.match(script, /docker volume prune -f/);
-	assert.equal(spawnSync("bash", ["-n", "-c", diskTidyLine()]).status, 0);
+	const tidy = diskTidyLine();
+	assert.match(tidy, /date -u -d '-2 hours' \+%Y%m%dT%H%M%S/);
+	assert.match(tidy, /date -u -d '-30 minutes' \+%Y%m%dT%H%M%S/);
+	assert.match(tidy, /docker builder prune -f --filter until=1h/);
+	assert.equal(spawnSync("bash", ["-n", "-c", tidy]).status, 0);
+});
+
+test("effectiveParts defaults large changed plans to 2 parts across healthy open machines while honoring overrides", () => {
+	const idle = (name, extra = {}) => ({
+		name,
+		busy: 0,
+		waiting: 0,
+		quickBusy: 0,
+		quickWaiting: 0,
+		arriving: 0,
+		frontWaiting: 0,
+		keptBusy: 0,
+		extraBusy: 0,
+		closed: false,
+		setUp: true,
+		cpus: 10,
+		diskMiB: 50_000,
+		load: 0.1,
+		...extra,
+	});
+	const probes = [idle("node02"), idle("node01")];
+	const ranked = [{ name: "node02" }, { name: "node01" }];
+	const bigPlan = {
+		steps: [
+			{ name: "lint", commands: [], alone: ["true"], seconds: 0, cores: 1 },
+			{ name: "hosted-db", commands: ["true"], seconds: 100, cores: 2 },
+			{ name: "runtime-1", commands: ["true"], seconds: AUTO_PARTS_MIN_WORK, cores: 1 },
+		],
+	};
+	const smallPlan = {
+		steps: [
+			{ name: "web-1", commands: ["true"], seconds: 35, cores: 1.5 },
+			{ name: "web-2", commands: ["true"], seconds: 35, cores: 1.5 },
+		],
+	};
+	assert.equal(effectiveParts({ requestedParts: null, explicitMachine: false, plan: bigPlan, probes, ranked }), 2);
+	assert.equal(effectiveParts({ requestedParts: 1, explicitMachine: false, plan: bigPlan, probes, ranked }), 1);
+	assert.equal(effectiveParts({ requestedParts: null, explicitMachine: true, plan: bigPlan, probes, ranked }), 1);
+	assert.equal(effectiveParts({ requestedParts: null, explicitMachine: false, plan: smallPlan, probes, ranked }), 1);
+	assert.equal(effectiveParts({ requestedParts: 2, explicitMachine: false, plan: smallPlan, probes, ranked }), 2);
+	assert.equal(
+		effectiveParts({
+			requestedParts: null,
+			explicitMachine: false,
+			plan: bigPlan,
+			probes: [idle("node02", { diskMiB: LOW_DISK_MIB - 1 }), idle("node01")],
+			ranked,
+		}),
+		1,
+	);
+	assert.equal(
+		effectiveParts({
+			requestedParts: null,
+			explicitMachine: false,
+			plan: bigPlan,
+			probes: [idle("node02", { busy: 4 }), idle("node01")],
+			ranked,
+		}),
+		1,
+	);
+	assert.equal(effectiveParts({ requestedParts: null, explicitMachine: false, plan: null, probes, ranked }), 1);
 });
 
 test("vmNameForMachine and shouldWakeStoppedMachines identify wakeable sleeping VMs only when needed", () => {
@@ -2401,4 +2531,49 @@ test("auto-wake only wakes caretaker-slept VMs with matching jump-host marker an
 	assert.equal(spawnSync("bash", ["-n", "-c", clearScript]).status, 0);
 	assert.match(closeScript, /noclobber/);
 	assert.match(clearScript, new RegExp(CARETAKER_CLOSE_REASON));
+});
+
+test("gateway flags and environment resolution control ops-gateway dispatch", () => {
+	const explicit = parseArgs(["--gateway", "https://ops.qorpera.com/", "hosted-db", "--", "--only", "810"]);
+	assert.equal(explicit.gateway, "https://ops.qorpera.com");
+	assert.equal(explicit.noGateway, false);
+	assert.deepEqual(explicit.extraArgs, ["--only", "810"]);
+	assert.deepEqual(resolveGatewaySettings(explicit, { QORPERA_OPS_GATEWAY_TOKEN: "tok" }), {
+		url: "https://ops.qorpera.com",
+		token: "tok",
+	});
+
+	const disabled = parseArgs(["--no-gateway", "changed"]);
+	assert.equal(disabled.noGateway, true);
+	assert.equal(
+		resolveGatewaySettings(disabled, {
+			QORPERA_OPS_GATEWAY_URL: "https://ops.qorpera.com",
+			QORPERA_OPS_GATEWAY_TOKEN: "tok",
+		}),
+		null,
+	);
+
+	const fromEnv = parseArgs(["changed"]);
+	assert.deepEqual(
+		resolveGatewaySettings(fromEnv, {
+			OPS_GATEWAY_URL: "https://ops.qorpera.com",
+			OPS_GATEWAY_TOKEN: "tok1",
+		}),
+		{ url: "https://ops.qorpera.com", token: "tok1" },
+	);
+	assert.deepEqual(
+		resolveGatewaySettings(fromEnv, {
+			QORPERA_OPS_GATEWAY_URL: "https://ops.qorpera.com",
+			QORPERA_OPS_GATEWAY_TOKEN: "tok2",
+		}),
+		{ url: "https://ops.qorpera.com", token: "tok2" },
+	);
+	assert.equal(resolveGatewaySettings(fromEnv, {}), null);
+	assert.throws(() => parseArgs(["--gateway", "ftp://bad.example", "changed"]), /Invalid --gateway/);
+	assert.throws(() => parseArgs(["--gateway", "http://ops.qorpera.com", "changed"]), /https required/);
+	assert.equal(parseArgs(["--gateway", "http://127.0.0.1:8890", "changed"]).gateway, "http://127.0.0.1:8890");
+	assert.throws(
+		() => resolveGatewaySettings(fromEnv, { OPS_GATEWAY_URL: "http://ops.qorpera.com", OPS_GATEWAY_TOKEN: "tok" }),
+		/https required/,
+	);
 });

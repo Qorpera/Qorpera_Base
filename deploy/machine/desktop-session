@@ -22,23 +22,16 @@ STARTED=$(date +%s)
 Xvnc :1 -geometry "$SIZE" -depth 24 -SecurityTypes None -localhost yes -rfbport 5901 -nolisten tcp -AlwaysShared \
 	-nocursor -desktop "Qorpera machine" &
 export DISPLAY=:1
-# The display answers: the socket alone may be one a killed display left.
-for _ in $(seq 1 100); do xdpyinfo >/dev/null 2>&1 && break; sleep 0.1; done
-xdpyinfo >/dev/null 2>&1 || { echo "the display did not start" >&2; exit 1; }
-xhost +SI:localuser:root >/dev/null
-# No screen saver, blanking or power saving: an agent's screenshot always shows the screen.
-xset s off -dpms s noblank
-# The desktop's look, written into the account at every start, before XFCE reads it: a desktop never drifts from the
-# image, and nothing that was changed or removed in the account can leave it bare. It is only a look: XFCE starts
-# whatever came of it.
-/opt/qorpera-machine/desktop-look write || echo "the desktop starts without its whole look" >&2
-# One pointer set for the programs, where the image has it (none is drawn: -nocursor above).
-if [[ -d /usr/share/icons/Adwaita/cursors ]]; then export XCURSOR_THEME=Adwaita XCURSOR_SIZE=24; fi
-# One session bus at a known address, so a program started later (desktop run, desktop open) joins it.
 export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
 dbus-daemon --session --address="$DBUS_SESSION_BUS_ADDRESS" --nofork --nopidfile &
-for _ in $(seq 1 50); do [[ -S $XDG_RUNTIME_DIR/bus ]] && break; sleep 0.1; done
+for _ in $(seq 1 200); do xdpyinfo >/dev/null 2>&1 && break; sleep 0.05; done
+xdpyinfo >/dev/null 2>&1 || { echo "the display did not start" >&2; exit 1; }
+for _ in $(seq 1 100); do [[ -S $XDG_RUNTIME_DIR/bus ]] && break; sleep 0.05; done
 [[ -S $XDG_RUNTIME_DIR/bus ]] || { echo "the session bus did not start" >&2; exit 1; }
+xhost +SI:localuser:root >/dev/null
+xset s off -dpms s noblank
+if [[ -d /usr/share/icons/Adwaita/cursors ]]; then export XCURSOR_THEME=Adwaita XCURSOR_SIZE=24; fi
+/opt/qorpera-machine/desktop-look write || echo "the desktop starts without its whole look" >&2
 # The XFCE session is started with a milder protection than the X server and the session bus keep from the unit (-900,
 # qorpera-machine-desktop.service): its window manager and panel are still never ended before a real program, and a big
 # program someone starts from its menus, which inherits this, can still be the one that is ended when memory runs out.

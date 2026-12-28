@@ -3,6 +3,7 @@ import { h, replace } from "../../ui/dom.ts";
 export class DataParams {
 	readonly el = h("div", { class: "data-params", hidden: true });
 	#shown: string | undefined;
+	readonly #fields = new Map<string, { readonly input: HTMLInputElement; readonly labelEl: HTMLElement }>();
 
 	show(
 		place: string | undefined,
@@ -13,8 +14,20 @@ export class DataParams {
 	): void {
 		this.el.hidden = place === undefined || names.length === 0;
 		const shown = place === undefined ? undefined : JSON.stringify([place, names]);
-		if (shown === this.#shown) return;
+		if (shown === this.#shown) {
+			for (const name of names) {
+				const entry = this.#fields.get(name);
+				if (!entry) continue;
+				const nextLabel = label(name);
+				if (entry.labelEl.textContent !== nextLabel) entry.labelEl.textContent = nextLabel;
+				const nextValue = values[name] ?? "";
+				if (document.activeElement !== entry.input && entry.input.value !== nextValue)
+					entry.input.value = nextValue;
+			}
+			return;
+		}
 		this.#shown = shown;
+		this.#fields.clear();
 		if (place === undefined) {
 			replace(this.el);
 			return;
@@ -40,12 +53,9 @@ export class DataParams {
 					const next = this.el.querySelectorAll<HTMLInputElement>(".data-param-input")[index + 1];
 					if (next && next.value.trim() === "") next.focus();
 				});
-				return h(
-					"label",
-					{ class: "data-param", for: id },
-					h("span", { class: "data-param-label" }, label(name)),
-					field,
-				);
+				const labelEl = h("span", { class: "data-param-label" }, label(name));
+				this.#fields.set(name, { input: field, labelEl });
+				return h("label", { class: "data-param", for: id }, labelEl, field);
 			}),
 		);
 	}

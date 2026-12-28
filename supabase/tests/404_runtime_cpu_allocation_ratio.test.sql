@@ -36,13 +36,14 @@ select pg_temp.base_assert(pg_temp.cap()->>'state'='eligible' and (pg_temp.cap()
 select pg_temp.base_assert(pg_temp.cap_reserve(5)->>'reason'='NODE_CAPACITY_EXHAUSTED','CPU boundary is enforced');
 select pg_temp.base_error($q$select public.qorpera_configure_runtime_node(pg_temp.ratio_policy(1),2)$q$,'55000');
 select pg_temp.base_error($q$select public.qorpera_configure_runtime_node(pg_temp.ratio_policy()||'{"headroomCpuMillis":3000}',2)$q$,'55000');
-select pg_temp.base_error($q$select public.qorpera_configure_runtime_node(pg_temp.ratio_policy(3),2)$q$,'42501');
+select pg_temp.base_error($q$select public.qorpera_configure_runtime_node(pg_temp.ratio_policy(65),2)$q$,'42501');
 select pg_temp.base_error($q$select public.qorpera_configure_runtime_node(pg_temp.ratio_policy()||'{"cpuAllocationRatio":null}',2)$q$,'42501');
 select pg_temp.base_error($q$select public.qorpera_configure_runtime_node(pg_temp.ratio_policy()||'{"cpuAllocationRatio":"2"}',2)$q$,'42501');
 select pg_temp.base_error($q$select public.qorpera_configure_runtime_node(pg_temp.ratio_policy()||'{"cpuAllocationRatio":1.5}',2)$q$,'42501');
 select public.qorpera_configure_runtime_node(pg_temp.ratio_policy()-'cpuAllocationRatio',2);
 select pg_temp.base_assert((select cpu_allocation_ratio=2 and cpu_millis=6000 and version=3 from public.qorpera_runtime_nodes
  where id='40300000-0000-4000-8000-000000000010') and (select policy->>'cpuAllocationRatio'='2'
+ and policy->>'memoryAllocationRatio'='1'
  from public.qorpera_runtime_node_policies where node_id='40300000-0000-4000-8000-000000000010' and version=3),
  'Existing callers preserve ratio, and normalized policy history records it');
 select pg_temp.base_error($q$select public.qorpera_configure_runtime_node(pg_temp.ratio_policy(),2)$q$,'PGRST');

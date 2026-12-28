@@ -308,4 +308,27 @@ describe("digitalPostTransport", () => {
 			"Digital Post request ended",
 		);
 	});
+
+	it("reuses pooled mTLS connections across repeated Digital Post requests", async () => {
+		const send = digitalPostTransport(app(), { host: "localhost", port, ca: server.certPem });
+		let connections = 0;
+		const onConn = () => {
+			connections += 1;
+		};
+		https.on("secureConnection", onConn);
+		try {
+			for (let i = 0; i < 5; i++) {
+				const answer = await send(
+					{ method: "GET", path: `/apis/v1/memos/${i}`, headers: { authorization: "Basic abc" } },
+					1024,
+					5000,
+					signal,
+				);
+				expect(answer.status).toBe(201);
+			}
+			expect(connections).toBe(1);
+		} finally {
+			https.off("secureConnection", onConn);
+		}
+	});
 });

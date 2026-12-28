@@ -41,6 +41,10 @@ const STAFF_DIRECT = [
 	"send_coworker_message",
 	"manage_todo",
 	"manage_worker",
+	"subagent_spawn",
+	"subagent_wait",
+	"subagent_status",
+	"subagent_cancel",
 	"machine_start",
 	"machine_run",
 	"machine_read",
@@ -59,9 +63,18 @@ export const CLOUD_DIRECT_TOOLS: Readonly<Record<CloudToolKind, ReadonlySet<stri
 		"hire_agent",
 		"hire_team",
 		"update_reading",
-		"propose_surface",
+		"create_surface",
+		"archive_surface",
 		"start_surface_session",
+		"steer_surface_session",
+		"inspect_surface_session",
+		"cancel_surface_session_turn",
+		"configure_surface_runtime",
 		"manage_surface_automation",
+		"manage_mission",
+		"swarm_post_note",
+		"swarm_read_board",
+		"spawn_cross_surface_session",
 	]),
 	employee: new Set(STAFF_DIRECT),
 	worker: new Set([
@@ -74,6 +87,7 @@ export const CLOUD_DIRECT_TOOLS: Readonly<Record<CloudToolKind, ReadonlySet<stri
 		"recall_memory",
 		"read_skill",
 		"report_work",
+		"manage_worker",
 		"machine_start",
 		"machine_run",
 		"machine_read",
@@ -81,13 +95,26 @@ export const CLOUD_DIRECT_TOOLS: Readonly<Record<CloudToolKind, ReadonlySet<stri
 		"save_app",
 		"post_app",
 		"app_guide",
+		"subagent_spawn",
+		"subagent_wait",
+		"subagent_status",
+		"subagent_cancel",
+		"swarm_post_note",
+		"swarm_read_board",
 	]),
 };
 
 /** Tools a run has only in the situation that needs them, so they are always carried in full: a dynamic routine's owed
  * decision, the node's folder search, the summary tree's zoom, the changes waiting for review, and a Company Computer's
  * tools. */
-const SITUATIONAL = new Set(["decide_routine", "company_search", "zoom", "apply_proposal", "discard_proposal"]);
+const SITUATIONAL = new Set([
+	"decide_routine",
+	"company_search",
+	"zoom",
+	"apply_proposal",
+	"discard_proposal",
+	"verify_surface_session",
+]);
 
 /** Whether a run of this kind carries the tool in full. A connector's tools are a company's own choice (a member
  * connected that app), so they are too. */
@@ -104,78 +131,136 @@ export function cloudToolDirect(kind: CloudToolKind, tool: Pick<CloudNativeTool,
 const INDEX_LINES: Readonly<Record<string, string>> = {
 	company_move: "move or rename a file, link or folder",
 	company_delete: "delete a file, link or empty folder",
-	table_read: "read a table's rows (QorperaOS/tables/)",
-	table_write: "set or remove rows of a table you may write",
-	make_picture: "make a new picture (an idea, a scene, an illustration) as a PNG",
-	narrate_app: "give your explainer video its voice: a spoken clip for each caption",
-	data_describe: "the company's databases: tables, steps, questions",
-	data_query: "read a database: a named question or one select",
-	data_apply: "apply a database's waiting steps",
-	data_change: "add, change or remove a database's rows through its named change",
-	manage_routine: "set up, change, pause or remove routines: standing work that wakes you",
-	organize_sidebar: "sort agents into the sidebar's sections",
-	organize_apps: "sort the company's apps into groups in the apps drawer",
-	add_review_rule: "add an Ask first rule a member asked for",
-	good_will_list: "a month's payments and what counted for good will",
-	good_will_mark: "sort payments for the company's good will",
+	table_read: "read table rows",
+	table_write: "write or remove table rows",
+	make_picture: "generate a PNG image",
+	narrate_app: "voice an explainer video",
+	data_describe: "list database schema and queries",
+	data_query: "run a named query or SELECT",
+	data_apply: "apply pending database steps",
+	data_change: "run a named database change",
+	manage_routine: "schedule or change recurring work",
+	organize_sidebar: "group agents in the sidebar",
+	organize_apps: "group apps in the drawer",
+	add_review_rule: "add a member's Ask first rule",
+	good_will_list: "list monthly good will payments",
+	good_will_mark: "classify good will payments",
 	crew_and_members: "the members, the team, and whose ChatGPT can carry work",
 	offer_agents_to_member: "ask a member to take agents onto their ChatGPT",
 	company_account: "the company's accounts on websites: find, open, record",
-	list_hooks: "the company's hooks and mailboxes",
-	read_event: "read one event that arrived at a hook",
-	send_mail: "send an email from a company mailbox",
-	find_mail: "find email that arrived at the company's mailboxes",
-	manage_hook: "open a hook or mailbox, or pause, resume or remove one",
-	publish_site: "publish a static website from the company folder at a private link",
-	unpublish_site: "take a website or app link offline",
-	share_app: "share a server app on a machine at a private link",
-	manage_site: "list site versions, roll back a static site, or supervise and inspect a hosted app",
+	list_hooks: "list hooks and mailboxes",
+	read_event: "read a hook event",
+	send_mail: "send company email",
+	find_mail: "search company mailboxes",
+	manage_mail: "manage messages and senders",
+	manage_hook: "manage hooks and mailboxes",
+	publish_site: "publish a private static site",
+	unpublish_site: "take a site or app offline",
+	share_app: "share a private server app",
+	manage_site: "inspect sites or roll back versions",
 	update_memory: "write a fact in your notebook",
 	search_skills: "search the skill libraries",
 	update_skill: "save, change or delete a skill",
-	hire_agent: "hire a new coworker for a continuing responsibility",
+	hire_agent: "hire a permanent coworker",
 	hire_team: "hire two or more coworkers at once, each knowing the others",
-	create_group_chat: "open a group chat with coworkers",
+	create_group_chat: "open a coworker group chat",
 	end_role: "end an agent's role when its work is over",
-	manage_code: "the company's code kept in Qorpera: status, changes and records",
-	machine_screen: "see and drive a running machine's desktop",
-	machine_cancel: "stop a running machine command",
-	machine_stop: "stop a machine; its disk is kept",
+	manage_code: "inspect company code and changes",
+	machine_screen: "control a machine's desktop",
+	machine_cancel: "stop a command",
+	machine_stop: "stop a machine and keep its disk",
 	machine_delete: "delete a machine and its disk",
-	save_coding_value: "save a key made on npm, GitHub, Stripe or Resend as a coding value",
+	save_coding_value: "save a key for coding",
 	fill_company_account: "have the vault type a company account's login or password on a machine",
 	record_reflection: "record what the company decided about a platform update",
-	propose_surface: "create or propose a primary Surface for the company sidebar",
-	start_surface_session: "launch a scoped session or 2-3 comparable directions on a Surface",
-	manage_surface_automation: "create, update, pause, or delete a recurring Scheduled Agent targeting a Surface",
+	create_surface: "add a company surface",
+	archive_surface: "archive a custom surface",
+	start_surface_session: "start a session or alternatives",
+	steer_surface_session: "queue or interrupt a turn",
+	inspect_surface_session: "read progress, checks and changes",
+	cancel_surface_session_turn: "stop work and keep changes",
+	configure_surface_runtime: "manage app secrets, environment and database",
+	manage_surface_automation: "schedule work on a surface",
+	place_phone_call: "place a phone call",
+	read_phone_call: "read a phone call's transcript",
+	subagent_spawn: "spawn 1 to 6 parallel ephemeral subagents (scout, verifier, analyst, editor)",
+	subagent_wait: "wait for async subagents and collect their structured findings",
+	subagent_status: "check live status and results of subagents spawned in this run",
+	subagent_cancel: "cancel a running ephemeral subagent",
+	manage_mission: "coordinate work across surfaces in the background",
+	swarm_post_note: "share a mission note",
+	swarm_read_board: "read mission notes and contracts",
+	spawn_cross_surface_session: "hand off to another surface",
 };
 
 /** Bytes of a tool's description: the boundary's bound. */
 const DESCRIPTION_BYTES = 4096;
+const TARGET_DESCRIPTION_BYTES = 3600;
 /** The most tools one describe shows. */
 const DESCRIBE_MOST = 8;
 
+function parameterSignature(tool: CloudNativeTool, mode: "full" | "compact"): string {
+	const schema = tool.inputSchema;
+	const props =
+		schema.properties && typeof schema.properties === "object" && !Array.isArray(schema.properties)
+			? (schema.properties as Record<string, JsonValue>)
+			: undefined;
+	if (!props) return "";
+	const names = Object.keys(props);
+	if (names.length === 0) return " ()";
+	const requiredSet = new Set(
+		Array.isArray(schema.required) ? schema.required.filter((item): item is string => typeof item === "string") : [],
+	);
+	const req = names.filter((name) => requiredSet.has(name));
+	const opt = names.filter((name) => !requiredSet.has(name));
+	if (mode === "compact") {
+		const hasOpKey = req.includes("operationKey");
+		const coreReq = req.filter((name) => name !== "operationKey");
+		const star = hasOpKey ? "*" : "";
+		if (coreReq.length === 0 && !hasOpKey)
+			return opt.length > 0
+				? ` (${opt
+						.slice(0, 2)
+						.map((n) => `${n}?`)
+						.join(",")})`
+				: " ()";
+		return ` (${coreReq.join(",")}${star})`;
+	}
+	const maxTotal = 4;
+	const shown: string[] = [...req];
+	let omitted = false;
+	for (const name of opt) {
+		if (shown.length < maxTotal) shown.push(`${name}?`);
+		else {
+			omitted = true;
+			break;
+		}
+	}
+	return ` (${shown.join(",")}${omitted ? ",..." : ""})`;
+}
+
 /** A tool's line in more_tools' list: its own words, or the first sentence of its description, cut to 100 bytes. */
-function indexLine(tool: CloudNativeTool): string {
+function indexLine(tool: CloudNativeTool, hintMode?: "full" | "compact"): string {
 	const own = INDEX_LINES[tool.name];
-	if (own) return `- ${tool.name}: ${own}`;
+	const suffix = hintMode ? parameterSignature(tool, hintMode) : "";
+	if (own) return `- ${tool.name}: ${own}${suffix}`;
 	const first = [...(tool.description.split(/(?<=\.)\s|\n/, 1)[0] ?? "")];
-	if (Buffer.byteLength(first.join("")) <= 100) return `- ${tool.name}: ${first.join("")}`;
+	if (Buffer.byteLength(first.join("")) <= 100) return `- ${tool.name}: ${first.join("")}${suffix}`;
 	while (Buffer.byteLength(first.join("")) > 97) first.pop();
-	return `- ${tool.name}: ${first.join("")}…`;
+	return `- ${tool.name}: ${first.join("")}…${suffix}`;
 }
 
 const MORE_TOOLS_HEAD = [
-	"More of your tools, opened when you need one. They are yours as fully as the tools beside this one; only their descriptions and forms are not shown until you ask. Each line below names one and what it is for.",
-	"- describe (names): each tool's full description and form (JSON Schema, with every bound). Describe a tool before you first use it in a run.",
-	"- use (name, arguments): calls that tool with those arguments, as a direct call would: the same checks, review, approval cards, operation keys and answer. Arguments that do not fit its form are refused with its form.",
-	"A card's approved call of one of these tools is made again with use: its name, and the card's call as arguments.",
-	"Your tools here:",
+	"Set action=describe with names for full schemas, or action=use with name and arguments to call or repeat an approved request. Normal checks and receipts apply. ? means optional. * means operationKey required.",
 ].join("\n");
 
 /** more_tools' description: what it does, then the list. Past the bound, the list keeps every name and drops the words. */
 export function cloudMoreToolsDescription(deferred: readonly CloudNativeTool[]): string {
-	const full = [MORE_TOOLS_HEAD, ...deferred.map(indexLine)].join("\n");
+	const withFullHints = [MORE_TOOLS_HEAD, ...deferred.map((tool) => indexLine(tool, "full"))].join("\n");
+	if (Buffer.byteLength(withFullHints) <= TARGET_DESCRIPTION_BYTES) return withFullHints;
+	const withCompactHints = [MORE_TOOLS_HEAD, ...deferred.map((tool) => indexLine(tool, "compact"))].join("\n");
+	if (Buffer.byteLength(withCompactHints) <= TARGET_DESCRIPTION_BYTES) return withCompactHints;
+	const full = [MORE_TOOLS_HEAD, ...deferred.map((tool) => indexLine(tool))].join("\n");
 	if (Buffer.byteLength(full) <= DESCRIPTION_BYTES) return full;
 	return [MORE_TOOLS_HEAD, ...deferred.map((tool) => `- ${tool.name}`)].join("\n");
 }
@@ -235,6 +320,8 @@ function moreToolsTool(tools: readonly CloudNativeTool[], deferred: readonly Clo
 	return {
 		name: CLOUD_MORE_TOOLS,
 		source: "runtime",
+		parallelRead: (value) =>
+			value !== null && typeof value === "object" && !Array.isArray(value) && value.action === "describe",
 		description: cloudMoreToolsDescription(deferred),
 		inputSchema: MORE_TOOLS_SCHEMA,
 		parseArguments(value) {

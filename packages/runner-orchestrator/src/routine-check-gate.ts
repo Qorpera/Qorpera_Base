@@ -78,26 +78,144 @@ function stripBrackets(host: string): string {
 	return host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
 }
 
+function parseIpv4Octets(ip: string): readonly [number, number, number, number] | null {
+	const parts = ip.split(".");
+	if (parts.length !== 4) return null;
+	const octets: number[] = [];
+	for (const part of parts) {
+		if (!/^\d{1,3}$/.test(part)) return null;
+		const n = Number.parseInt(part, 10);
+		if (n < 0 || n > 255) return null;
+		octets.push(n);
+	}
+	return octets as unknown as readonly [number, number, number, number];
+}
+
+function isPrivateOrLinkLocalIpv4(a: number, b: number, c: number): boolean {
+	if (a === 0 || a === 10 || a === 127 || a >= 224) return true;
+	if (a === 169 && b === 254) return true;
+	if (a === 172 && b >= 16 && b <= 31) return true;
+	if (a === 192 && b === 168) return true;
+	if (a === 100 && b >= 64 && b <= 127) return true;
+	if (a === 192 && b === 0 && (c === 0 || c === 2)) return true;
+	if (a === 198 && (b === 18 || b === 19)) return true;
+	if (a === 198 && b === 51 && c === 100) return true;
+	if (a === 203 && b === 0 && c === 113) return true;
+	return false;
+}
+
+function parseIpv6Bytes(raw: string): Uint8Array | null {
+	const zoneIndex = raw.indexOf("%");
+	const ip = zoneIndex === -1 ? raw : raw.slice(0, zoneIndex);
+	const halves = ip.split("::");
+	if (halves.length > 2) return null;
+	const parseGroups = (segment: string, allowIpv4Tail: boolean): number[] | null => {
+		if (segment === "") return [];
+		const parts = segment.split(":");
+		const out: number[] = [];
+		for (let i = 0; i < parts.length; i += 1) {
+			const part = parts[i]!;
+			if (part.includes(".")) {
+				if (!allowIpv4Tail || i !== parts.length - 1) return null;
+				const v4 = parseIpv4Octets(part);
+				if (!v4) return null;
+				out.push((v4[0] << 8) | v4[1], (v4[2] << 8) | v4[3]);
+			} else {
+				if (!/^[0-9a-fA-F]{1,4}$/.test(part)) return null;
+				out.push(Number.parseInt(part, 16));
+			}
+		}
+		return out;
+	};
+	let groups: number[];
+	if (halves.length === 2) {
+		const left = parseGroups(halves[0]!, false);
+		const right = parseGroups(halves[1]!, true);
+		if (!left || !right) return null;
+		const missing = 8 - (left.length + right.length);
+		if (missing < 1) return null;
+		groups = [...left, ...new Array<number>(missing).fill(0), ...right];
+	} else {
+		const parsed = parseGroups(halves[0]!, true);
+		if (!parsed || parsed.length !== 8) return null;
+		groups = parsed;
+	}
+	const bytes = new Uint8Array(16);
+	for (let i = 0; i < 8; i += 1) {
+		const g = groups[i]!;
+		bytes[i * 2] = (g >> 8) & 0xff;
+		bytes[i * 2 + 1] = g & 0xff;
+	}
+	return bytes;
+}
+
+function bytesAllZero(bytes: Uint8Array, start: number, endExclusive: number): boolean {
+	for (let i = start; i < endExclusive; i += 1) {
+		if (bytes[i] !== 0) return false;
+	}
+	return true;
+}
+
+function isIpv6LoopbackBytes(bytes: Uint8Array): boolean {
+	return bytesAllZero(bytes, 0, 15) && bytes[15] === 1;
+}
+
+function isPrivateOrLinkLocalIpv6Bytes(bytes: Uint8Array): boolean {
+	if (bytesAllZero(bytes, 0, 12)) return true;
+	if (bytesAllZero(bytes, 0, 10) && bytes[10] === 0xff && bytes[11] === 0xff) {
+		return isPrivateOrLinkLocalIpv4(bytes[12]!, bytes[13]!, bytes[14]!);
+	}
+	if (bytesAllZero(bytes, 0, 8) && bytes[8] === 0xff && bytes[9] === 0xff && bytes[10] === 0 && bytes[11] === 0) {
+		return true;
+	}
+	if (bytes[0] === 0x00 && bytes[1] === 0x64 && bytes[2] === 0xff && bytes[3] === 0x9b && bytesAllZero(bytes, 4, 12)) {
+		return true;
+	}
+	if (
+		bytes[0] === 0x00 &&
+		bytes[1] === 0x64 &&
+		bytes[2] === 0xff &&
+		bytes[3] === 0x9b &&
+		bytes[4] === 0x00 &&
+		bytes[5] === 0x01
+	) {
+		return true;
+	}
+	if (bytes[0] === 0x01 && bytes[1] === 0x00 && bytesAllZero(bytes, 2, 8)) return true;
+	if (bytes[0] === 0x20 && bytes[1] === 0x01 && (bytes[2]! & 0xfe) === 0x00) return true;
+	if (bytes[0] === 0x20 && bytes[1] === 0x01 && bytes[2] === 0x0d && bytes[3] === 0xb8) return true;
+	if (bytes[0] === 0x20 && bytes[1] === 0x02) return true;
+	if ((bytes[0]! & 0xfe) === 0xfc) return true;
+	if (bytes[0] === 0xfe && ((bytes[1]! & 0xc0) === 0x80 || (bytes[1]! & 0xc0) === 0xc0)) return true;
+	if (bytes[0] === 0xff) return true;
+	return false;
+}
+
+function isLoopbackIp(address: string): boolean {
+	const cleaned = stripBrackets(address);
+	const version = isIP(cleaned);
+	if (version === 4) return cleaned === "127.0.0.1";
+	if (version === 6) {
+		const bytes = parseIpv6Bytes(cleaned);
+		return bytes !== null && isIpv6LoopbackBytes(bytes);
+	}
+	return false;
+}
+
 export function isPrivateOrLinkLocalIp(host: string): boolean {
-	const cleaned = stripBrackets(host);
+	const stripped = stripBrackets(host);
+	const zoneIndex = stripped.indexOf("%");
+	const cleaned = zoneIndex === -1 ? stripped : stripped.slice(0, zoneIndex);
 	const version = isIP(cleaned);
 	if (version === 4) {
-		const parts = cleaned.split(".").map((part) => Number.parseInt(part, 10));
-		if (parts.length !== 4 || parts.some((n) => !Number.isFinite(n))) return true;
-		const [a, b] = parts as [number, number, number, number];
-		if (a === 0 || a === 10 || a === 127 || a >= 224) return true;
-		if (a === 169 && b === 254) return true;
-		if (a === 172 && b >= 16 && b <= 31) return true;
-		if (a === 192 && b === 168) return true;
-		if (a === 100 && b >= 64 && b <= 127) return true;
-		if (a === 198 && (b === 18 || b === 19)) return true;
-		return false;
+		const octets = parseIpv4Octets(cleaned);
+		if (!octets) return true;
+		return isPrivateOrLinkLocalIpv4(octets[0], octets[1], octets[2]);
 	}
 	if (version === 6) {
-		const lower = cleaned.toLowerCase();
-		if (lower === "::1" || lower === "::" || lower.startsWith("fc") || lower.startsWith("fd")) return true;
-		if (/^fe[89ab]/.test(lower) || lower.startsWith("ff") || lower.startsWith("::ffff:")) return true;
-		return false;
+		const bytes = parseIpv6Bytes(cleaned);
+		if (!bytes) return true;
+		return isPrivateOrLinkLocalIpv6Bytes(bytes);
 	}
 	return false;
 }
@@ -225,7 +343,7 @@ export async function resolveAndValidateProbeAddress(
 	for (const entry of resolved) {
 		const version = isIP(entry.address);
 		if (version === 0) throw new RangeError("Probe URL resolved to an invalid address");
-		const entryLocal = entry.address === "127.0.0.1" || entry.address === "::1";
+		const entryLocal = isLoopbackIp(entry.address);
 		if (!(allowLocalhost && isLocalHostname(host) && entryLocal) && isPrivateOrLinkLocalIp(entry.address)) {
 			throw new RangeError("Probe URL resolved to a blocked IP address");
 		}
@@ -243,6 +361,28 @@ export function sendPinnedIpProbe(
 		const port = url.port ? Number.parseInt(url.port, 10) : isHttps ? 443 : 80;
 		const path = `${url.pathname}${url.search}`;
 		const bareHostname = stripBrackets(url.hostname);
+		let settled = false;
+		const settleResolve = (value: { readonly status: number }) => {
+			if (settled) return;
+			settled = true;
+			resolvePromise(value);
+		};
+		const settleReject = (error: unknown) => {
+			if (settled) return;
+			settled = true;
+			rejectPromise(error);
+		};
+		const handleResponse = (res: {
+			statusCode?: number;
+			on(event: string, listener: () => void): void;
+			destroy(): void;
+		}) => {
+			const status = res.statusCode ?? 0;
+			res.on("error", () => undefined);
+			settleResolve({ status });
+			res.destroy();
+			req.destroy();
+		};
 		const req = isHttps
 			? httpsRequest(
 					{
@@ -255,12 +395,7 @@ export function sendPinnedIpProbe(
 						headers: { host: url.host, "user-agent": "qorpera-routine-probe/1" },
 						signal,
 					},
-					(res) => {
-						const status = res.statusCode ?? 0;
-						res.resume();
-						res.on("error", () => undefined);
-						resolvePromise({ status });
-					},
+					handleResponse,
 				)
 			: httpRequest(
 					{
@@ -272,14 +407,9 @@ export function sendPinnedIpProbe(
 						headers: { host: url.host, "user-agent": "qorpera-routine-probe/1" },
 						signal,
 					},
-					(res) => {
-						const status = res.statusCode ?? 0;
-						res.resume();
-						res.on("error", () => undefined);
-						resolvePromise({ status });
-					},
+					handleResponse,
 				);
-		req.on("error", rejectPromise);
+		req.on("error", settleReject);
 		req.end();
 	});
 }
@@ -327,9 +457,7 @@ async function runHttpProbe(
 	try {
 		let status: number;
 		if (options.fetch) {
-			if (options.lookup) {
-				await resolveAndValidateProbeAddress(url, { allowLocalhost, lookup: options.lookup });
-			}
+			await resolveAndValidateProbeAddress(url, { allowLocalhost, lookup: options.lookup });
 			const response = await options.fetch(url.toString(), {
 				method: "GET",
 				redirect: "manual",

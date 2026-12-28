@@ -1,45 +1,31 @@
 import { composeStudioPreview } from "@qorpera/cloud-client/surface-studio-patches";
 import {
 	type CompiledIdentityTokens,
-	compileIdentityTokensCss,
-	IDENTITY_TOKENS_CSS_PATH,
-	IDENTITY_TOKENS_JSON_PATH,
 	type StudioBinaryRef,
 	type StudioPatchChange,
 	type StudioPatchOp,
-	type SurfacePreviewConflict,
 	type SurfaceStarterKind,
 	type SurfaceSummary,
-	sharedAssetsConsumedBy,
-	sharedAssetsProducedBy,
+	surfaceCompanyPath,
 	surfaceFilesHaveModel,
 	surfaceLegacyModelKey,
 	surfaceStarterKind,
 } from "@qorpera/contracts";
-import { AppFrame } from "../../ui/app-frame.ts";
+import { type AppAnswer, type AppCall, AppFrame } from "../../ui/app-frame.ts";
 import { h } from "../../ui/dom.ts";
 import { markdown } from "../../ui/markdown.ts";
 import { playOnce } from "../../ui/motion.ts";
-import { frameParsedPage } from "../../ui/page-frame.ts";
+import { htmlScriptSignature } from "../../ui/page-frame.ts";
 import { t } from "../../ui/preferences.ts";
 import { surfaceSkeleton } from "../../ui/skeleton.ts";
 import { createFrameBudget, hasBrowserCompositor, yieldToMain } from "../../ui/time-slice.ts";
 import {
 	effectiveStudioBaseBinaries,
 	effectiveStudioBaseFiles,
-	formatConflictPaths,
 	isLocalSurfaceId,
-	isOpenChange,
-	normalizeStudioPatchOps,
 	type SurfacesStore,
 	type SurfaceUpdatePhase,
 } from "../surfaces-store.ts";
-import {
-	parseJsonObject,
-	readableName,
-	type StudioSectionTask,
-	type SurfaceFileLayer,
-} from "./surface-blocks/context.ts";
 import {
 	docPriority,
 	HTML_FILE_RE,
@@ -48,23 +34,56 @@ import {
 	PROSE_TEXT_FILE_RE,
 	renderPlainDoc,
 	type StudioDoc,
+	type StudioHtmlSectionSpec,
 	type StudioSvgAsset,
 	SVG_FILE_RE,
 	svgDataUrl,
-} from "./surface-blocks/files.ts";
+} from "./surface-blocks/artifacts.ts";
+import {
+	isPlainRecord,
+	parseJsonObject,
+	readableName,
+	type StudioSectionTask,
+	type SurfaceFileLayer,
+} from "./surface-blocks/context.ts";
+import type { SurfaceLiveHosts } from "./surface-blocks/live.ts";
 import { collectSpecs, type SpecEntry } from "./surface-blocks/specs.ts";
 import type { LegacyStudioModel } from "./surface-blocks/stage.ts";
 import { SurfaceLayoutView } from "./surface-layout-view.ts";
 import { surfaceTile } from "./surface-rail.ts";
+import {
+	compiledTokensCssFrom,
+	prepareStudioHtmlPreview,
+	resolveStudioFrameAssetPath,
+	studioAssetMimeType,
+	studioFrameBase,
+	studioHtmlDependencyChanged,
+} from "./surface-studio-html.ts";
+import {
+	collectOrderedStudioChanges,
+	MemoizedRecordMerge,
+	type PendingRetryTarget,
+	resolveStudioReconciliation,
+	sameDeps,
+	sameOrderedChanges,
+	updatingLabel,
+} from "./surface-studio-shared.ts";
+import type { StudioBinaryReader } from "./surface-studio-stage.ts";
+import { StudioTourController } from "./surface-tour.ts";
+
+export { prepareStudioHtmlPreview };
 
 export interface SurfaceStudioOptions {
 	readonly store: SurfacesStore;
 	readonly surface: SurfaceSummary;
 	readonly signal: AbortSignal;
 	readonly baseFiles?: Readonly<Record<string, string>>;
+	readonly baseBinaries?: Readonly<Record<string, StudioBinaryRef>>;
+	readonly readBinary?: StudioBinaryReader;
 	readonly patches?: Readonly<Record<string, readonly StudioPatchOp[]>>;
 	readonly loadFiles?: (surface: SurfaceSummary, signal: AbortSignal) => Promise<Readonly<Record<string, string>>>;
 	readonly timeSlice?: boolean;
+	readonly live?: SurfaceLiveHosts;
 }
 
 interface SpecSection {
@@ -84,165 +103,6 @@ interface StudioHtmlPage {
 
 const OBJECT_JSON_RE = /(?:^|\/)object\.json$/i;
 const REPORT_JSON_RE = /\.report\.json$/i;
-const TOKEN_STYLESHEET_RE = /(?:^|\/)(?:tokens|qorpera-identity)\.css$/i;
-const SCRIPT_FILE_RE = /\.m?js$/i;
-
-function resolveRelativeStudioPath(fromFilePath: string, href: string): string | null {
-	const trimmed = href.trim();
-	if (!trimmed || /^[a-z][a-z0-9+.-]*:/i.test(trimmed) || trimmed.startsWith("//")) return null;
-	const withoutQuery = trimmed.split(/[?#]/, 1)[0] ?? "";
-	if (!withoutQuery) return null;
-	const fromParts = fromFilePath.includes("/") ? fromFilePath.slice(0, fromFilePath.lastIndexOf("/")).split("/") : [];
-	const minDepth = fromParts.length > 0 ? 1 : 0;
-	const baseParts = withoutQuery.startsWith("/") ? [] : [...fromParts];
-	for (const part of withoutQuery.split("/")) {
-		if (!part || part === ".") continue;
-		if (part === "..") {
-			if (baseParts.length <= (withoutQuery.startsWith("/") ? 0 : minDepth)) return null;
-			baseParts.pop();
-			continue;
-		}
-		baseParts.push(part);
-	}
-	const resolved = baseParts.join("/");
-	if (!resolved) return null;
-	if (withoutQuery.startsWith("/") && minDepth > 0 && !TOKEN_STYLESHEET_RE.test(resolved)) {
-		if (resolved !== fromParts[0] && !resolved.startsWith(`${fromParts[0]}/`)) return null;
-	}
-	return resolved;
-}
-
-function compiledTokensCssFrom(
-	files: Readonly<Record<string, string>>,
-	folderRoot: string | null | undefined,
-	fallbackCss: string,
-): string {
-	const cleanRoot = folderRoot?.replace(/^\/+|\/+$/g, "");
-	const tokensJson =
-		files[IDENTITY_TOKENS_JSON_PATH] ??
-		(cleanRoot ? files[`${cleanRoot}/tokens.json`] : undefined) ??
-		files["tokens.json"];
-	if (tokensJson?.trim()) {
-		const compiled = compileIdentityTokensCss(tokensJson);
-		if (compiled) return compiled;
-	}
-	return files[IDENTITY_TOKENS_CSS_PATH] ?? (cleanRoot ? files[`${cleanRoot}/tokens.css`] : undefined) ?? fallbackCss;
-}
-
-function studioHtmlDependencyChanged(
-	html: string,
-	htmlPath: string,
-	files: Readonly<Record<string, string>>,
-	baseFiles: Readonly<Record<string, string>>,
-	previewTokensCss: string,
-	baseTokensCss: string,
-): boolean {
-	for (const match of html.matchAll(/<link\b[^>]*>/gi)) {
-		const tag = match[0];
-		if (!/\brel\s*=\s*(?:"[^"]*\bstylesheet\b[^"]*"|'[^']*\bstylesheet\b[^']*'|stylesheet\b)/i.test(tag)) continue;
-		const href = tag.match(/\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i);
-		const rawHref = href?.[1] ?? href?.[2] ?? href?.[3] ?? "";
-		const resolved = resolveRelativeStudioPath(htmlPath, rawHref);
-		if (!resolved) continue;
-		if (TOKEN_STYLESHEET_RE.test(resolved)) {
-			const nextCss = previewTokensCss || files[resolved] || files[IDENTITY_TOKENS_CSS_PATH] || "";
-			const prevCss = baseTokensCss || baseFiles[resolved] || baseFiles[IDENTITY_TOKENS_CSS_PATH] || "";
-			if (nextCss !== prevCss) return true;
-		} else if (/\.css$/i.test(resolved)) {
-			if ((files[resolved] ?? "") !== (baseFiles[resolved] ?? "")) return true;
-		}
-	}
-	for (const match of html.matchAll(/<img\b[^>]*>/gi)) {
-		const src = match[0].match(/\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i);
-		const rawSrc = src?.[1] ?? src?.[2] ?? src?.[3] ?? "";
-		const resolved = resolveRelativeStudioPath(htmlPath, rawSrc);
-		if (!resolved || !SVG_FILE_RE.test(resolved)) continue;
-		if ((files[resolved] ?? "") !== (baseFiles[resolved] ?? "")) return true;
-	}
-	return false;
-}
-
-export function prepareStudioHtmlPreview(
-	html: string,
-	htmlPath: string,
-	files: Readonly<Record<string, string>>,
-	compiledTokensCss: string,
-): string | null {
-	const doc = new DOMParser().parseFromString(html, "text/html");
-	let modified = false;
-	for (const link of [...doc.querySelectorAll("link[href]")]) {
-		const rel = (link.getAttribute("rel") ?? "").toLowerCase().split(/\s+/);
-		if (!rel.includes("stylesheet")) continue;
-		const resolved = resolveRelativeStudioPath(htmlPath, link.getAttribute("href") ?? "");
-		if (!resolved) continue;
-		let css: string | undefined;
-		if (TOKEN_STYLESHEET_RE.test(resolved)) {
-			css = compiledTokensCss || files[resolved] || files[IDENTITY_TOKENS_CSS_PATH];
-		} else if (/\.css$/i.test(resolved)) {
-			css = files[resolved];
-		}
-		if (!css) continue;
-		const style = doc.createElement("style");
-		style.textContent = css.replace(/<\/(style)/gi, "<\\/$1");
-		link.replaceWith(style);
-		modified = true;
-	}
-	const deferred: HTMLScriptElement[] = [];
-	for (const script of [...doc.querySelectorAll("script[src]")]) {
-		const resolved = resolveRelativeStudioPath(htmlPath, script.getAttribute("src") ?? "");
-		const code = resolved && SCRIPT_FILE_RE.test(resolved) ? files[resolved] : undefined;
-		if (code === undefined) continue;
-		const classic = (script.getAttribute("type") ?? "").trim().toLowerCase() !== "module";
-		const inline = doc.createElement("script");
-		for (const attribute of [...script.attributes])
-			if (attribute.name !== "src" && !(classic && (attribute.name === "defer" || attribute.name === "async")))
-				inline.setAttribute(attribute.name, attribute.value);
-		inline.textContent = code.replace(/<\/(script)/gi, "<\\/$1").replace(/<!--/g, "\\x3c!--");
-		if (classic && script.hasAttribute("defer")) {
-			script.remove();
-			deferred.push(inline);
-		} else {
-			script.replaceWith(inline);
-		}
-		modified = true;
-	}
-	doc.body.append(...deferred);
-	for (const img of [...doc.querySelectorAll("img[src]")]) {
-		const resolved = resolveRelativeStudioPath(htmlPath, img.getAttribute("src") ?? "");
-		if (!resolved || !SVG_FILE_RE.test(resolved)) continue;
-		const svg = files[resolved]?.trim();
-		if (!svg || !/<svg[\s>]/i.test(svg)) continue;
-		img.setAttribute("src", svgDataUrl(svg));
-		modified = true;
-	}
-	if (!modified) return frameParsedPage(doc, html);
-	return frameParsedPage(doc);
-}
-
-function updatingLabel(phase: SurfaceUpdatePhase): string {
-	if (phase === "publishing") return t("Publishing…");
-	if (phase === "merging") return t("Applying…");
-	return t("Updating…");
-}
-
-function sameDeps(prev: readonly unknown[] | undefined, next: readonly unknown[]): boolean {
-	if (!prev || prev.length !== next.length) return false;
-	for (let i = 0; i < next.length; i++) {
-		if (!Object.is(prev[i], next[i])) return false;
-	}
-	return true;
-}
-
-function sameOrderedChanges(
-	prev: readonly StudioPatchChange[] | undefined,
-	next: readonly StudioPatchChange[],
-): boolean {
-	if (!prev || prev.length !== next.length) return false;
-	for (let i = 0; i < next.length; i++) {
-		if (prev[i]!.changeId !== next[i]!.changeId || prev[i]!.ops !== next[i]!.ops) return false;
-	}
-	return true;
-}
 
 interface ParsedStudioFiles {
 	readonly specs: SpecSection[];
@@ -264,6 +124,9 @@ function parseSingleStudioFile(
 	baseTokensCss: string,
 	compare: boolean,
 	out: ParsedStudioFiles,
+	binaries?: Readonly<Record<string, StudioBinaryRef>>,
+	baseBinaries?: Readonly<Record<string, StudioBinaryRef>>,
+	folderRoot?: string | null,
 ): void {
 	if (OBJECT_JSON_RE.test(path) || REPORT_JSON_RE.test(path)) return;
 	const content = files[path] ?? "";
@@ -275,7 +138,9 @@ function parseSingleStudioFile(
 		const baseParsed = parseJsonObject(baseContent);
 		if (!out.legacyModel) {
 			const key = surfaceLegacyModelKey(parsed);
-			if (key) out.legacyModel = { value: parsed[key], base: baseParsed?.[key] };
+			if (key !== undefined && isPlainRecord(parsed[key])) {
+				out.legacyModel = { value: parsed[key], base: baseParsed?.[key] };
+			}
 		}
 		if (!compare) return;
 		const entries: SpecEntry[] = [];
@@ -291,7 +156,18 @@ function parseSingleStudioFile(
 			html: content,
 			...(baseContent !== undefined ? { baseHtml: baseContent } : {}),
 			changed:
-				changed || studioHtmlDependencyChanged(content, path, files, baseFiles, previewTokensCss, baseTokensCss),
+				changed ||
+				studioHtmlDependencyChanged(
+					content,
+					path,
+					files,
+					baseFiles,
+					previewTokensCss,
+					baseTokensCss,
+					binaries,
+					baseBinaries,
+					folderRoot,
+				),
 		});
 		return;
 	}
@@ -343,13 +219,40 @@ export class SurfaceStudioView {
 	readonly #options: SurfaceStudioOptions;
 	readonly #lifetime = new AbortController();
 	#baseFiles: Readonly<Record<string, string>>;
+	readonly #mergedBaseFiles = new MemoizedRecordMerge<string>();
+	readonly #mergedBaseBinaries = new MemoizedRecordMerge<StudioBinaryRef>();
 	#loading = false;
 	#showingSkeleton = false;
 	#renderSeq = 0;
-	#lastConflict: SurfacePreviewConflict | null = null;
+	#renderSettled: Promise<void> = Promise.resolve();
+	#resolveRenderSettled: (() => void) | null = null;
+	#pendingRetryTarget: PendingRetryTarget | null = null;
 	#layout: SurfaceLayoutView | undefined;
-	readonly #htmlFrames: AppFrame[] = [];
+	readonly #tour: StudioTourController;
+	readonly #htmlFrames: { readonly frame: AppFrame; readonly owner: symbol }[] = [];
+	readonly #persistentSections = new Map<
+		string,
+		{
+			readonly frame: AppFrame;
+			readonly owner: symbol;
+			readonly section: HTMLElement;
+			head: HTMLElement | null;
+			readonly base: string;
+			readonly moduleBridge: boolean;
+			readonly scriptSignature: string | undefined;
+			readonly ctx: {
+				readable: Readonly<Record<string, string>>;
+				binaries: Readonly<Record<string, StudioBinaryRef>>;
+				folderRoot: string;
+				title: string;
+				listen: ((data: unknown) => void) | undefined;
+			};
+			html: string;
+		}
+	>();
+	readonly #claimedSections = new Set<string>();
 	#tab = "overview";
+	#shownTab: string | undefined;
 	#renderedTab: string | null = null;
 	#renderedGrid: HTMLElement | null = null;
 	#shownDeps: readonly unknown[] | undefined;
@@ -357,12 +260,43 @@ export class SurfaceStudioView {
 	#appliedIdentityVars: string[] = [];
 	#wasUpdating = false;
 	#settleTimer: ReturnType<typeof setTimeout> | undefined;
+	#pendingTell: {
+		readonly bar: HTMLElement;
+		readonly owner: symbol;
+		readonly cancel: () => void;
+		readonly isSending: () => boolean;
+		readonly onDone: (cb: () => void) => void;
+	} | null = null;
+	#lastTellAt = Number.NEGATIVE_INFINITY;
+	#active = true;
+	#parked = false;
 
 	constructor(options: SurfaceStudioOptions) {
 		this.#options = options;
 		this.#baseFiles = options.baseFiles ? { ...options.baseFiles } : {};
+		this.#tour = new StudioTourController({
+			root: this.el,
+			signal: this.#lifetime.signal,
+			readBinary: options.readBinary ?? ((file, signal) => options.store.readStudioBinary(file, signal)),
+			switchTab: (tab) => {
+				if (tab && tab !== this.#tab) {
+					this.#tab = tab;
+					this.update();
+				}
+			},
+			currentTab: () => this.#tab,
+			waitForRender: () => this.#renderSettled,
+		});
 		options.signal.addEventListener("abort", () => this.dispose(), { once: true, signal: this.#lifetime.signal });
 		this.el.addEventListener("click", (event) => this.#click(event), { signal: this.#lifetime.signal });
+		const dropHost = options.store.hostDeliverables(options.surface.id, (path) => this.#revealDeliverable(path));
+		this.#lifetime.signal.addEventListener("abort", dropHost, { once: true });
+		queueMicrotask(() => {
+			const { mode, activeReportSlug } = options.store.state;
+			if (!this.#lifetime.signal.aborted && mode === "preview" && activeReportSlug) {
+				options.store.selectReport(undefined);
+			}
+		});
 		if (!options.baseFiles) {
 			const cloudManaged =
 				options.store.canLoadCloudFiles &&
@@ -382,27 +316,411 @@ export class SurfaceStudioView {
 		this.update();
 	}
 
-	deactivate(): void {
-		this.#renderSeq++;
-		this.#renderedTab = null;
-		this.#renderedGrid = null;
-		this.#layout?.deactivate();
-	}
-
-	dispose(): void {
-		this.#renderSeq += 1;
-		this.#disposeHtmlFrames();
+	#clearSettleTimer(): void {
 		if (this.#settleTimer) {
 			clearTimeout(this.#settleTimer);
 			this.#settleTimer = undefined;
 		}
+	}
+
+	#finishRenderSettled(): void {
+		const resolve = this.#resolveRenderSettled;
+		if (!resolve) return;
+		this.#resolveRenderSettled = null;
+		resolve();
+	}
+
+	#beginRenderSettled(): void {
+		this.#finishRenderSettled();
+		this.#renderSettled = new Promise<void>((resolve) => {
+			this.#resolveRenderSettled = resolve;
+		});
+	}
+
+	park(): void {
+		if (this.#parked || this.#lifetime.signal.aborted) return;
+		this.#active = false;
+		this.#parked = true;
+		this.#renderSeq++;
+		this.#finishRenderSettled();
+		this.#cancelPendingTell();
+		this.#clearSettleTimer();
+		this.#disposeHtmlFrames();
+		this.#tour.deactivate();
+		this.#layout?.park();
+	}
+
+	activate(): void {
+		if (this.#lifetime.signal.aborted) return;
+		this.#active = true;
+		if (!this.#parked) return;
+		this.#parked = false;
+		this.#shownDeps = undefined;
+		this.#shownTab = undefined;
+		this.#shownOrdered = undefined;
+		this.#renderedTab = null;
+		this.#renderedGrid = null;
+		this.#layout?.activate();
+		this.update();
+	}
+
+	deactivate(): void {
+		this.#active = false;
+		this.#parked = false;
+		this.#renderSeq++;
+		this.#finishRenderSettled();
+		this.#renderedTab = null;
+		this.#renderedGrid = null;
+		this.#cancelPendingTell();
+		this.#clearSettleTimer();
+		this.#disposeHtmlFrames(true);
+		this.#tour.deactivate();
+		this.#layout?.deactivate();
+	}
+
+	dispose(): void {
+		this.#active = false;
+		this.#parked = false;
+		this.#renderSeq += 1;
+		this.#finishRenderSettled();
+		this.#cancelPendingTell();
+		this.#disposeHtmlFrames();
+		this.#clearSettleTimer();
+		this.#tour.dispose();
 		this.#layout?.dispose();
 		this.#lifetime.abort();
 	}
 
-	#disposeHtmlFrames(): void {
-		for (const frame of this.#htmlFrames) frame.dispose();
+	#revealDeliverable(path: string): boolean {
+		const place = this.#layout?.placeOf(path);
+		if (!place) return false;
+		this.#tab = place.tab;
+		queueMicrotask(() => {
+			if (this.#lifetime.signal.aborted) return;
+			if (place.in === "library") this.#layout?.showPost(path);
+			this.update();
+			if (place.in === "files") this.#showFile(path, 40);
+		});
+		return true;
+	}
+
+	#showFile(path: string, triesLeft: number): void {
+		if (this.#lifetime.signal.aborted) return;
+		const card = [...this.el.querySelectorAll<HTMLElement>("[data-file]")].find((item) => item.dataset.file === path);
+		if (!card) {
+			if (triesLeft > 0) setTimeout(() => this.#showFile(path, triesLeft - 1), 50);
+			return;
+		}
+		card.scrollIntoView?.({ behavior: "smooth", block: "center" });
+		card.classList.remove("is-revealed");
+		void card.offsetWidth;
+		card.classList.add("is-revealed");
+		card.addEventListener("animationend", () => card.classList.remove("is-revealed"), { once: true });
+	}
+
+	#disposeFrameEntry(
+		entry: { readonly frame: AppFrame; readonly owner: symbol },
+		preserveInFlightTell: boolean,
+	): void {
+		const pending = preserveInFlightTell ? this.#pendingTell : null;
+		const keepOwner = pending?.isSending() ? pending.owner : undefined;
+		if (keepOwner !== undefined && entry.owner === keepOwner && pending) {
+			const frame = entry.frame;
+			pending.onDone(() => {
+				setTimeout(() => frame.dispose(), 0);
+			});
+		} else {
+			entry.frame.dispose();
+		}
+	}
+
+	#disposeHtmlFrames(preserveInFlightTell = false, keepPersistent = false): void {
+		for (const entry of this.#htmlFrames) {
+			this.#disposeFrameEntry(entry, preserveInFlightTell);
+		}
 		this.#htmlFrames.length = 0;
+		if (!keepPersistent) {
+			for (const entry of this.#persistentSections.values()) {
+				this.#disposeFrameEntry(entry, preserveInFlightTell);
+			}
+			this.#persistentSections.clear();
+		}
+	}
+
+	#sweepPersistentSections(): void {
+		for (const [key, entry] of [...this.#persistentSections.entries()]) {
+			if (this.#claimedSections.has(key)) continue;
+			this.#disposeFrameEntry(entry, false);
+			this.#persistentSections.delete(key);
+		}
+	}
+
+	async #askSurface(prompt: string, title?: string): Promise<boolean> {
+		const trimmed = prompt.trim();
+		if (!trimmed) return false;
+		const session = await this.#options.store.startSession(this.#options.surface.id, trimmed, {
+			originKind: "member",
+			...(title?.trim() ? { originLabel: title.trim().slice(0, 160) } : {}),
+		});
+		if (!session) return false;
+		if (
+			this.#active &&
+			!this.#lifetime.signal.aborted &&
+			this.#options.store.isActiveSurface(this.#options.surface.id) &&
+			!this.#options.store.isDirectApply(this.#options.surface.id)
+		) {
+			this.#options.store.openDrawer(this.#options.surface.id, session.id);
+		}
+		return true;
+	}
+
+	#cancelPendingTell(owner?: symbol): void {
+		const pending = this.#pendingTell;
+		if (!pending) return;
+		if (owner !== undefined && pending.owner !== owner) return;
+		pending.cancel();
+	}
+
+	#confirmModuleTell(
+		moduleTitle: string,
+		draftText: string,
+		owner: symbol,
+		hostEl: HTMLElement,
+		about?: string,
+	): Promise<AppAnswer> {
+		if (this.#pendingTell) {
+			return Promise.resolve({ ok: false, error: t("Finish or cancel the note already waiting.") });
+		}
+		if (Date.now() - this.#lastTellAt < 3000) {
+			return Promise.resolve({
+				ok: false,
+				error: t("A note was sent a moment ago: try again in a few seconds."),
+			});
+		}
+		return new Promise((resolve) => {
+			let settled = false;
+			let sending = false;
+			let dismissed = false;
+			const input = h("textarea", {
+				class: "studio-tell-input",
+				rows: 2,
+				"aria-label": t("Note to send"),
+			});
+			input.value = draftText;
+			const errorLine = h("p", { class: "studio-tell-error", role: "alert", hidden: true });
+			const sendBtn = h(
+				"button",
+				{ type: "button", class: "btn btn-primary btn-small", "data-tell-act": "send" },
+				t("Send"),
+			);
+			const cancelBtn = h(
+				"button",
+				{ type: "button", class: "btn btn-small", "data-tell-act": "cancel" },
+				t("Cancel"),
+			);
+			const labelText = about
+				? t("Send note from {title}: {about}", { title: moduleTitle, about })
+				: t("Send note from {title}", { title: moduleTitle });
+			const bar = h(
+				"div",
+				{ class: "studio-tell-bar", role: "region", "aria-label": labelText },
+				h("div", { class: "studio-tell-head" }, h("strong", null, labelText)),
+				input,
+				errorLine,
+				h("div", { class: "studio-tell-actions" }, cancelBtn, sendBtn),
+			);
+			const doneCallbacks: (() => void)[] = [];
+			const hostDialog = hostEl instanceof HTMLDialogElement ? hostEl : null;
+			const finish = (answer: AppAnswer) => {
+				if (settled) return;
+				settled = true;
+				hostDialog?.removeEventListener("close", onDialogClose);
+				if (this.#pendingTell?.bar === bar) this.#pendingTell = null;
+				bar.remove();
+				resolve(answer);
+				for (const cb of doneCallbacks) cb();
+			};
+			const dismiss = () => {
+				if (settled) return;
+				if (sending) {
+					dismissed = true;
+					hostDialog?.removeEventListener("close", onDialogClose);
+					bar.remove();
+					return;
+				}
+				finish({ ok: false, error: t("Cancelled.") });
+			};
+			const onDialogClose = () => dismiss();
+			hostDialog?.addEventListener("close", onDialogClose, { once: true });
+			cancelBtn.addEventListener("click", () => {
+				if (sending || settled) return;
+				finish({ ok: false, error: t("Cancelled.") });
+			});
+			sendBtn.addEventListener("click", async () => {
+				if (sending || settled) return;
+				const finalText = input.value.trim();
+				if (!finalText || finalText.length > 4000) {
+					input.focus();
+					return;
+				}
+				sending = true;
+				input.disabled = true;
+				sendBtn.disabled = true;
+				cancelBtn.disabled = true;
+				errorLine.hidden = true;
+				errorLine.textContent = "";
+				let started = false;
+				try {
+					started = await this.#askSurface(finalText, about);
+				} catch {
+					started = false;
+				}
+				sending = false;
+				if (started) {
+					this.#lastTellAt = Date.now();
+					finish({ ok: true, value: { sent: true } });
+					return;
+				}
+				const message = this.#options.store.state.error ?? t("That didn't work. Try again.");
+				if (dismissed || !bar.isConnected) {
+					finish({ ok: false, error: message });
+					return;
+				}
+				input.disabled = false;
+				sendBtn.disabled = false;
+				cancelBtn.disabled = false;
+				errorLine.textContent = message;
+				errorLine.hidden = false;
+				sendBtn.focus?.({ preventScroll: true });
+			});
+			this.#pendingTell = {
+				bar,
+				owner,
+				cancel: dismiss,
+				isSending: () => sending,
+				onDone: (cb) => {
+					if (settled) cb();
+					else doneCallbacks.push(cb);
+				},
+			};
+			hostEl.append(bar);
+			sendBtn.focus?.({ preventScroll: true });
+		});
+	}
+
+	async #readFrameFile(
+		call: AppCall,
+		files: Readonly<Record<string, string>>,
+		binaries: Readonly<Record<string, StudioBinaryRef>>,
+		folderRoot: string,
+		signal: AbortSignal,
+	): Promise<AppAnswer> {
+		const rawPath = typeof call.params.path === "string" ? call.params.path : "";
+		const rawBase = typeof call.params.base === "string" ? call.params.base : "";
+		const key = resolveStudioFrameAssetPath(folderRoot, rawBase, rawPath);
+		if (!key) return { ok: false, error: t("This file isn't available.") };
+		if (Object.hasOwn(binaries, key)) {
+			const ref = binaries[key]!;
+			const read =
+				this.#options.readBinary ?? ((file, reqSignal) => this.#options.store.readStudioBinary(file, reqSignal));
+			try {
+				const bytes = await read(ref, signal);
+				if (signal.aborted) return { ok: false, error: t("This file isn't available.") };
+				return { ok: true, value: new Blob([new Uint8Array(bytes)], { type: ref.mediaType }) };
+			} catch {
+				return { ok: false, error: t("This file isn't available.") };
+			}
+		}
+		if (Object.hasOwn(files, key)) {
+			return { ok: true, value: new Blob([files[key]!], { type: studioAssetMimeType(key) }) };
+		}
+		return { ok: false, error: t("This file isn't available.") };
+	}
+
+	async #handleModuleCall(
+		call: AppCall,
+		files: Readonly<Record<string, string>>,
+		binaries: Readonly<Record<string, StudioBinaryRef>>,
+		folderRoot: string,
+		moduleTitle: string,
+		frameOwner: symbol,
+		resolveTellHost: () => HTMLElement,
+		signal: AbortSignal,
+	): Promise<AppAnswer> {
+		if (call.method === "file") {
+			return this.#readFrameFile(call, files, binaries, folderRoot, signal);
+		}
+		if (call.method === "read") {
+			const rawPath = typeof call.params.path === "string" ? call.params.path.trim() : "";
+			if (!rawPath || rawPath.length > 512) return { ok: false, error: t("This file isn't available.") };
+			let resolved: string;
+			try {
+				resolved = folderRoot ? surfaceCompanyPath(folderRoot, rawPath) : rawPath.replace(/^\/+/, "");
+			} catch {
+				return { ok: false, error: t("This file isn't available.") };
+			}
+			const ownText = files[resolved];
+			if (ownText !== undefined) return { ok: true, value: ownText };
+			const identityFiles = this.#options.store.companyIdentityFiles();
+			const sharedText = identityFiles?.files[resolved];
+			if (sharedText !== undefined) return { ok: true, value: sharedText };
+			return { ok: false, error: t("This file isn't available.") };
+		}
+		if (call.method === "list") {
+			const rawPath = typeof call.params.path === "string" ? call.params.path.trim() : "";
+			if (rawPath.length > 512 || rawPath.includes("\\") || rawPath.includes("\0")) {
+				return { ok: false, error: t("This file isn't available.") };
+			}
+			const cleanRoot = folderRoot.replace(/^\/+|\/+$/g, "");
+			let targetPrefix = cleanRoot;
+			if (rawPath) {
+				const stripped = rawPath.replace(/^\/+|\/+$/g, "");
+				const parts = stripped ? stripped.split("/") : [];
+				if (parts.some((part) => !part || part === "." || part === "..")) {
+					return { ok: false, error: t("This file isn't available.") };
+				}
+				if (stripped) {
+					try {
+						targetPrefix = cleanRoot ? surfaceCompanyPath(cleanRoot, stripped) : stripped;
+					} catch {
+						return { ok: false, error: t("This file isn't available.") };
+					}
+					if (cleanRoot && targetPrefix !== cleanRoot && !targetPrefix.startsWith(`${cleanRoot}/`)) {
+						return { ok: false, error: t("This file isn't available.") };
+					}
+				}
+			}
+			const dirPrefix = targetPrefix ? `${targetPrefix}/` : "";
+			const encoder = new TextEncoder();
+			const byPath = new Map<string, number>();
+			for (const [path, content] of Object.entries(files)) {
+				if (!dirPrefix || path === targetPrefix || path.startsWith(dirPrefix)) {
+					byPath.set(path, encoder.encode(content).byteLength);
+				}
+			}
+			for (const [path, ref] of Object.entries(binaries)) {
+				if ((!dirPrefix || path === targetPrefix || path.startsWith(dirPrefix)) && !byPath.has(path)) {
+					byPath.set(path, ref.bytes);
+				}
+			}
+			const entries = [...byPath.entries()]
+				.sort(([a], [b]) => a.localeCompare(b))
+				.map(([path, bytes]) => ({
+					name: path.slice(path.lastIndexOf("/") + 1),
+					path: cleanRoot && path.startsWith(`${cleanRoot}/`) ? path.slice(cleanRoot.length + 1) : path,
+					kind: "file" as const,
+					bytes,
+				}));
+			return { ok: true, value: entries };
+		}
+		if (call.method === "tell") {
+			const text = typeof call.params.text === "string" ? call.params.text.trim() : "";
+			const aboutRaw = typeof call.params.about === "string" ? call.params.about.trim() : "";
+			const about = aboutRaw ? aboutRaw.slice(0, 160) : undefined;
+			if (!text || text.length > 4000) return { ok: false, error: t("Write a short note first.") };
+			return this.#confirmModuleTell(moduleTitle, text, frameOwner, resolveTellHost(), about);
+		}
+		return { ok: false, error: t("This page can't be shown here.") };
 	}
 
 	#createHtmlFrame(
@@ -410,23 +728,53 @@ export class SurfaceStudioView {
 		htmlPath: string,
 		title: string,
 		files: Readonly<Record<string, string>>,
+		binaries: Readonly<Record<string, StudioBinaryRef>>,
 		compiledTokensCss: string,
 		className: string,
 		listen?: (data: unknown) => void,
+		owned?: (dispose: () => void) => void,
+		allFiles?: Readonly<Record<string, string>>,
+		moduleBridge = false,
 	): HTMLElement {
-		const live = prepareStudioHtmlPreview(html, htmlPath, files, compiledTokensCss);
+		const folderRoot = this.#options.surface.folderRoot?.replace(/^\/+|\/+$/g, "") ?? "";
+		const live = prepareStudioHtmlPreview(html, htmlPath, files, compiledTokensCss, binaries, folderRoot);
 		if (live === null) {
 			return h("p", { class: "studio-html-fallback" }, t("This page can't be shown live."));
 		}
-		const frame = new AppFrame(
-			{ html: live },
+		const readable = allFiles ?? files;
+		const frameOwner = Symbol(title);
+		const base = studioFrameBase(htmlPath, folderRoot);
+		const frame: AppFrame = new AppFrame(
+			{ html: live, base },
 			t("Page: {name}", { name: title }),
 			className,
-			async () => ({ ok: false, error: t("This page can't be shown here.") }),
+			moduleBridge
+				? (call) =>
+						this.#handleModuleCall(
+							call,
+							readable,
+							binaries,
+							folderRoot,
+							title,
+							frameOwner,
+							() => frame.frame.closest("dialog") ?? this.el,
+							frame.signal,
+						)
+				: (call) =>
+						call.method === "file"
+							? this.#readFrameFile(call, readable, binaries, folderRoot, frame.signal)
+							: Promise.resolve({ ok: false, error: t("This page can't be shown here.") }),
 			() => undefined,
 			{ again: true },
 		);
-		this.#htmlFrames.push(frame);
+		if (owned) {
+			owned(() => {
+				this.#cancelPendingTell(frameOwner);
+				frame.dispose();
+			});
+		} else {
+			this.#htmlFrames.push({ frame, owner: frameOwner });
+		}
 		if (listen) {
 			window.addEventListener(
 				"message",
@@ -437,6 +785,182 @@ export class SurfaceStudioView {
 			);
 		}
 		return frame.frame;
+	}
+
+	#createStudioAppFrame(
+		live: string,
+		base: string,
+		className: string,
+		moduleBridge: boolean,
+		frameOwner: symbol,
+		ctx: {
+			readable: Readonly<Record<string, string>>;
+			binaries: Readonly<Record<string, StudioBinaryRef>>;
+			folderRoot: string;
+			title: string;
+			listen: ((data: unknown) => void) | undefined;
+		},
+	): AppFrame {
+		const frame: AppFrame = new AppFrame(
+			{ html: live, base },
+			t("Page: {name}", { name: ctx.title }),
+			className,
+			moduleBridge
+				? (call) =>
+						this.#handleModuleCall(
+							call,
+							ctx.readable,
+							ctx.binaries,
+							ctx.folderRoot,
+							ctx.title,
+							frameOwner,
+							() => frame.frame.closest("dialog") ?? this.el,
+							frame.signal,
+						)
+				: (call) =>
+						call.method === "file"
+							? this.#readFrameFile(call, ctx.readable, ctx.binaries, ctx.folderRoot, frame.signal)
+							: Promise.resolve({ ok: false, error: t("This page can't be shown here.") }),
+			() => undefined,
+			{ again: true },
+		);
+		window.addEventListener(
+			"message",
+			(event) => {
+				if (event.source !== null && event.source === frame.frame.contentWindow) ctx.listen?.(event.data);
+			},
+			{ signal: frame.signal },
+		);
+		return frame;
+	}
+
+	#mountOrPatchSection(
+		spec: StudioHtmlSectionSpec,
+		binaries: Readonly<Record<string, StudioBinaryRef>>,
+		compiledTokensCss: string,
+		allFiles: Readonly<Record<string, string>>,
+	): HTMLElement {
+		const folderRoot = this.#options.surface.folderRoot?.replace(/^\/+|\/+$/g, "") ?? "";
+		const live = prepareStudioHtmlPreview(
+			spec.frame.html,
+			spec.frame.path,
+			spec.frame.files,
+			compiledTokensCss,
+			binaries,
+			folderRoot,
+		);
+		if (live === null) {
+			const existing = this.#persistentSections.get(spec.key);
+			if (existing) {
+				this.#disposeFrameEntry(existing, false);
+				this.#persistentSections.delete(spec.key);
+			}
+			const fallback = h("p", { class: "studio-html-fallback" }, t("This page can't be shown live."));
+			if (spec.styleProp) fallback.style.setProperty(spec.styleProp[0], spec.styleProp[1]);
+			return h("section", { class: spec.className, ...(spec.attrs ?? {}) }, spec.head, fallback);
+		}
+		const base = studioFrameBase(spec.frame.path, folderRoot);
+		const moduleBridge = spec.frame.moduleBridge === true;
+		const scriptSignature = htmlScriptSignature(live);
+		const prev = this.#persistentSections.get(spec.key);
+		if (
+			prev &&
+			prev.section.parentElement === this.#renderedGrid &&
+			prev.frame.frame.parentElement === prev.section &&
+			prev.base === base &&
+			prev.moduleBridge === moduleBridge &&
+			prev.frame.canPatch &&
+			scriptSignature !== undefined &&
+			scriptSignature === prev.scriptSignature
+		) {
+			this.#claimedSections.add(spec.key);
+			const filesChanged = prev.ctx.readable !== allFiles || prev.ctx.binaries !== binaries;
+			prev.ctx.readable = allFiles;
+			prev.ctx.binaries = binaries;
+			prev.ctx.folderRoot = folderRoot;
+			prev.ctx.title = spec.frame.title;
+			prev.ctx.listen = spec.frame.listen;
+			prev.section.className = spec.className;
+			if (spec.attrs) {
+				for (const [attr, value] of Object.entries(spec.attrs)) prev.section.setAttribute(attr, value);
+			}
+			if (prev.head && spec.head) {
+				prev.head.replaceWith(spec.head);
+				prev.head = spec.head;
+			} else if (prev.head && !spec.head) {
+				prev.head.remove();
+				prev.head = null;
+			} else if (!prev.head && spec.head) {
+				prev.section.prepend(spec.head);
+				prev.head = spec.head;
+			}
+			prev.frame.frame.className = spec.frame.className;
+			prev.frame.frame.title = t("Page: {name}", { name: spec.frame.title });
+			if (spec.styleProp) prev.frame.frame.style.setProperty(spec.styleProp[0], spec.styleProp[1]);
+			if (live !== prev.html) {
+				prev.html = live;
+				const liveFrame = prev.frame;
+				const startedAt = performance.now();
+				void liveFrame.patch({ html: live, base }).then((ok) => {
+					if (this.#lifetime.signal.aborted || this.#persistentSections.get(spec.key)?.frame !== liveFrame) return;
+					if (ok) {
+						this.el.dataset.projectionMode = "patch";
+						this.el.dataset.projectionMs = String(Math.max(0, Math.round(performance.now() - startedAt)));
+						if (moduleBridge) liveFrame.changed();
+						return;
+					}
+					liveFrame.dispose();
+					const replacement = this.#createStudioAppFrame(
+						live,
+						base,
+						spec.frame.className,
+						moduleBridge,
+						prev.owner,
+						prev.ctx,
+					);
+					if (spec.styleProp) replacement.frame.style.setProperty(spec.styleProp[0], spec.styleProp[1]);
+					this.#persistentSections.set(spec.key, {
+						...prev,
+						frame: replacement,
+						html: live,
+					});
+					liveFrame.frame.replaceWith(replacement.frame);
+					this.el.dataset.projectionMode = "mount";
+				});
+			} else if (moduleBridge && filesChanged) {
+				prev.frame.changed();
+			}
+			return prev.section;
+		}
+		if (prev) {
+			this.#disposeFrameEntry(prev, false);
+			this.#persistentSections.delete(spec.key);
+		}
+		const owner = Symbol(spec.frame.title);
+		const ctx = {
+			readable: allFiles,
+			binaries,
+			folderRoot,
+			title: spec.frame.title,
+			listen: spec.frame.listen,
+		};
+		const frame = this.#createStudioAppFrame(live, base, spec.frame.className, moduleBridge, owner, ctx);
+		if (spec.styleProp) frame.frame.style.setProperty(spec.styleProp[0], spec.styleProp[1]);
+		const section = h("section", { class: spec.className, ...(spec.attrs ?? {}) }, spec.head, frame.frame);
+		this.#persistentSections.set(spec.key, {
+			frame,
+			owner,
+			section,
+			head: spec.head,
+			base,
+			moduleBridge,
+			scriptSignature,
+			ctx,
+			html: live,
+		});
+		this.#claimedSections.add(spec.key);
+		this.el.dataset.projectionMode = "mount";
+		return section;
 	}
 
 	async #load(): Promise<void> {
@@ -459,25 +983,26 @@ export class SurfaceStudioView {
 	}
 
 	#orderedChanges(folderRoot: string | null | undefined): StudioPatchChange[] {
-		const store = this.#options.store;
-		const state = store.state;
-		if (state.mode === "live") return [];
-		const ordered: StudioPatchChange[] = [];
-		for (const session of store.activePreviewSessions(this.#options.surface.id)) {
-			for (const change of session.changes) {
-				if (change.kind !== "folder_patch" || !isOpenChange(change) || !store.isChangeShown(change.id)) continue;
-				const ops = this.#options.patches?.[change.id] ?? state.studioPatches[change.id];
-				if (ops?.length) ordered.push({ changeId: change.id, ops: normalizeStudioPatchOps(ops, folderRoot) });
-			}
-		}
-		return ordered;
+		return collectOrderedStudioChanges(
+			this.#options.store,
+			this.#options.surface.id,
+			folderRoot,
+			this.#options.patches,
+		);
 	}
 
 	#effectiveBaseFiles(surfaceId: string): Readonly<Record<string, string>> {
 		const state = this.#options.store.state;
 		const storeBase = effectiveStudioBaseFiles(state, surfaceId);
 		if (!storeBase) return this.#baseFiles;
-		return this.#options.baseFiles ? { ...this.#baseFiles, ...storeBase } : storeBase;
+		return this.#options.baseFiles ? this.#mergedBaseFiles.merge(this.#baseFiles, storeBase) : storeBase;
+	}
+
+	#effectiveBaseBinaries(surfaceId: string): Readonly<Record<string, StudioBinaryRef>> {
+		const storeBase = effectiveStudioBaseBinaries(this.#options.store.state, surfaceId);
+		return this.#options.baseBinaries
+			? this.#mergedBaseBinaries.merge(this.#options.baseBinaries, storeBase)
+			: storeBase;
 	}
 
 	#applyIdentityVars(isIdentity: boolean, tokens: CompiledIdentityTokens | null): void {
@@ -496,7 +1021,7 @@ export class SurfaceStudioView {
 	}
 
 	update(): void {
-		if (this.#lifetime.signal.aborted) return;
+		if (this.#lifetime.signal.aborted || this.#parked) return;
 		const store = this.#options.store;
 		const state = store.state;
 		const surface = state.surfaces.find((item) => item.id === this.#options.surface.id) ?? this.#options.surface;
@@ -515,7 +1040,6 @@ export class SurfaceStudioView {
 		this.#applyIdentityVars(isIdentitySurface, identityTokens);
 		const workspace = store.workspace(surface.id);
 		const ordered = this.#orderedChanges(surface.folderRoot);
-		const busyReconcile = Boolean(state.busy[`reconcile:${surface.id}`]);
 		const updatingPhase = store.surfaceUpdatePhase(surface.id);
 		const updating = updatingPhase !== null;
 		const initialLoading =
@@ -537,29 +1061,14 @@ export class SurfaceStudioView {
 			}, 600);
 		}
 		this.#wasUpdating = updating;
-		const activeOtherSurfaces = state.surfaces.filter((item) => item.status === "active" && item.id !== surface.id);
+		const requestedTab = store.consumeRequestedStudioTab(surface.slug);
+		if (requestedTab) this.#tab = requestedTab;
 		const identityFiles = store.companyIdentityFiles();
 		const companyFiles = identityFiles && identityFiles.surfaceId !== surface.id ? identityFiles : undefined;
-		const linkedSurfacesKey = JSON.stringify(
-			activeOtherSurfaces.map((item) => {
-				const itemLook = store.lookOf(item);
-				return [
-					item.id,
-					item.slug,
-					item.title,
-					item.group,
-					item.isGlobal === true,
-					item.icon,
-					itemLook.kind,
-					itemLook.accent ?? "",
-				];
-			}),
-		);
 		const deps: readonly unknown[] = [
 			initialLoading,
 			updatingPhase,
 			state.mode,
-			this.#tab,
 			this.#baseFiles,
 			state.cloudSurfaceFiles[surface.id],
 			state.pendingStudioPatches[surface.id],
@@ -577,11 +1086,17 @@ export class SurfaceStudioView {
 			identityTokens?.css ?? "",
 			companyFiles,
 			workspace?.briefSummary ?? "",
-			linkedSurfacesKey,
-			busyReconcile,
+			workspace?.reconciliations,
+			state.reconciliationRequests,
 		];
-		if (sameDeps(this.#shownDeps, deps) && sameOrderedChanges(this.#shownOrdered, ordered)) return;
+		if (
+			this.#shownTab === this.#tab &&
+			sameDeps(this.#shownDeps, deps) &&
+			sameOrderedChanges(this.#shownOrdered, ordered)
+		)
+			return;
 		this.#shownDeps = deps;
+		this.#shownTab = this.#tab;
 		this.#shownOrdered = ordered;
 		const seq = ++this.#renderSeq;
 
@@ -604,12 +1119,10 @@ export class SurfaceStudioView {
 			identityTokens,
 			workspace,
 			baseFiles,
-			baseBinaries: effectiveStudioBaseBinaries(state, surface.id),
+			baseBinaries: this.#effectiveBaseBinaries(surface.id),
 			ordered,
 			initialLoading,
 			updatingPhase,
-			busyReconcile,
-			activeOtherSurfaces,
 			companyFiles,
 			mode: state.mode,
 		};
@@ -620,10 +1133,14 @@ export class SurfaceStudioView {
 					this.el.replaceChildren(surfaceSkeleton(t("Opening studio…"), "studio"));
 				}
 			}
-			void this.#renderSliced(renderParams);
+			this.#beginRenderSettled();
+			void this.#renderSliced(renderParams).finally(() => {
+				if (this.#renderSeq === seq) this.#finishRenderSettled();
+			});
 			return;
 		}
 		this.#renderSync(renderParams);
+		this.#finishRenderSettled();
 	}
 
 	#isRenderActive(seq: number): boolean {
@@ -643,8 +1160,6 @@ export class SurfaceStudioView {
 		readonly ordered: readonly StudioPatchChange[];
 		readonly initialLoading: boolean;
 		readonly updatingPhase: SurfaceUpdatePhase | null;
-		readonly busyReconcile: boolean;
-		readonly activeOtherSurfaces: readonly SurfaceSummary[];
 		readonly companyFiles: SurfaceFileLayer | undefined;
 		readonly mode: SurfacesStore["state"]["mode"];
 	}): Promise<void> {
@@ -658,8 +1173,8 @@ export class SurfaceStudioView {
 			params.ordered,
 			params.surface.folderRoot,
 			params.baseBinaries,
+			{ reconciliations: params.workspace?.reconciliations },
 		);
-		this.#lastConflict = composition.status === "conflicted" ? composition.conflictReport : null;
 		const files = composition.files;
 		const filePaths = Object.keys(files).sort();
 		const previewTokensCss = compiledTokensCssFrom(
@@ -675,7 +1190,18 @@ export class SurfaceStudioView {
 		const compare = params.mode === "compare";
 		const parsed = emptyParsedStudioFiles();
 		for (const path of filePaths) {
-			parseSingleStudioFile(path, files, params.baseFiles, previewTokensCss, baseTokensCss, compare, parsed);
+			parseSingleStudioFile(
+				path,
+				files,
+				params.baseFiles,
+				previewTokensCss,
+				baseTokensCss,
+				compare,
+				parsed,
+				composition.binaries,
+				params.baseBinaries,
+				params.surface.folderRoot,
+			);
 			if (!(await budget.yieldIfNeeded(signal)) || !this.#isRenderActive(params.seq)) return;
 		}
 		parsed.docs.sort((a, b) => docPriority(a.path) - docPriority(b.path) || a.path.localeCompare(b.path));
@@ -689,21 +1215,27 @@ export class SurfaceStudioView {
 			parsed,
 		);
 		if (!this.#isRenderActive(params.seq)) return;
-		this.#disposeHtmlFrames();
+		const reuseGrid =
+			Boolean(plan.gridTasks) && this.#renderedTab === this.#tab && this.#renderedGrid?.parentElement === this.el;
+		this.#disposeHtmlFrames(false, reuseGrid);
+		this.#claimedSections.clear();
+		const tail = [
+			...(this.#tour.el.hidden ? [] : [this.#tour.el]),
+			...(this.#pendingTell && this.#pendingTell.bar.parentElement === this.el ? [this.#pendingTell.bar] : []),
+		];
 		if (!plan.gridTasks) {
 			this.#renderedTab = null;
 			this.#renderedGrid = null;
-			this.el.replaceChildren(...plan.children);
+			this.el.replaceChildren(...plan.children, ...tail);
 			if (plan.leavingSkeleton) playOnce(this.el, "is-entering");
 			return;
 		}
-		const reuseGrid = this.#renderedTab === this.#tab && this.#renderedGrid?.parentElement === this.el;
 		const grid = reuseGrid ? this.#renderedGrid! : h("div", { class: "studio-grid" });
 		this.#renderedTab = this.#tab;
 		this.#renderedGrid = grid;
 		const tasks = plan.gridTasks;
 		if (reuseGrid) {
-			reconcileChildren(this.el, [...plan.children, grid]);
+			reconcileChildren(this.el, [...plan.children, grid, ...tail]);
 			const built: HTMLElement[] = [];
 			budget.reset();
 			for (let i = 0; i < tasks.length; i++) {
@@ -718,6 +1250,7 @@ export class SurfaceStudioView {
 				built.push(task.build());
 			}
 			reconcileChildren(grid, built);
+			this.#sweepPersistentSections();
 			return;
 		}
 		let start = 0;
@@ -725,7 +1258,7 @@ export class SurfaceStudioView {
 			grid.append(tasks[0].build());
 			start = 1;
 		}
-		this.el.replaceChildren(...plan.children, grid);
+		this.el.replaceChildren(...plan.children, grid, ...tail);
 		if (plan.leavingSkeleton) playOnce(this.el, "is-entering");
 		budget.reset();
 		for (let i = start; i < tasks.length; i++) {
@@ -739,6 +1272,7 @@ export class SurfaceStudioView {
 			}
 			grid.append(task.build());
 		}
+		this.#sweepPersistentSections();
 	}
 
 	#renderSync(params: {
@@ -754,8 +1288,6 @@ export class SurfaceStudioView {
 		readonly ordered: readonly StudioPatchChange[];
 		readonly initialLoading: boolean;
 		readonly updatingPhase: SurfaceUpdatePhase | null;
-		readonly busyReconcile: boolean;
-		readonly activeOtherSurfaces: readonly SurfaceSummary[];
 		readonly companyFiles: SurfaceFileLayer | undefined;
 		readonly mode: SurfacesStore["state"]["mode"];
 	}): void {
@@ -764,8 +1296,8 @@ export class SurfaceStudioView {
 			params.ordered,
 			params.surface.folderRoot,
 			params.baseBinaries,
+			{ reconciliations: params.workspace?.reconciliations },
 		);
-		this.#lastConflict = composition.status === "conflicted" ? composition.conflictReport : null;
 		const files = composition.files;
 		const filePaths = Object.keys(files).sort();
 		const previewTokensCss = compiledTokensCssFrom(
@@ -781,7 +1313,18 @@ export class SurfaceStudioView {
 		const compare = params.mode === "compare";
 		const parsed = emptyParsedStudioFiles();
 		for (const path of filePaths) {
-			parseSingleStudioFile(path, files, params.baseFiles, previewTokensCss, baseTokensCss, compare, parsed);
+			parseSingleStudioFile(
+				path,
+				files,
+				params.baseFiles,
+				previewTokensCss,
+				baseTokensCss,
+				compare,
+				parsed,
+				composition.binaries,
+				params.baseBinaries,
+				params.surface.folderRoot,
+			);
 		}
 		parsed.docs.sort((a, b) => docPriority(a.path) - docPriority(b.path) || a.path.localeCompare(b.path));
 		const plan = this.#buildRenderPlan(
@@ -793,26 +1336,34 @@ export class SurfaceStudioView {
 			baseTokensCss,
 			parsed,
 		);
-		this.#disposeHtmlFrames();
+		const reuseGrid =
+			Boolean(plan.gridTasks) && this.#renderedTab === this.#tab && this.#renderedGrid?.parentElement === this.el;
+		this.#disposeHtmlFrames(false, reuseGrid);
+		this.#claimedSections.clear();
+		const tail = [
+			...(this.#tour.el.hidden ? [] : [this.#tour.el]),
+			...(this.#pendingTell && this.#pendingTell.bar.parentElement === this.el ? [this.#pendingTell.bar] : []),
+		];
 		if (!plan.gridTasks) {
 			this.#renderedTab = null;
 			this.#renderedGrid = null;
-			this.el.replaceChildren(...plan.children);
+			this.el.replaceChildren(...plan.children, ...tail);
 			if (plan.leavingSkeleton) playOnce(this.el, "is-entering");
 			return;
 		}
-		const reuseGrid = this.#renderedTab === this.#tab && this.#renderedGrid?.parentElement === this.el;
 		const grid = reuseGrid ? this.#renderedGrid! : h("div", { class: "studio-grid" });
 		this.#renderedTab = this.#tab;
 		this.#renderedGrid = grid;
 		if (reuseGrid) {
 			const built = plan.gridTasks.map((task) => task.build());
-			reconcileChildren(this.el, [...plan.children, grid]);
+			reconcileChildren(this.el, [...plan.children, grid, ...tail]);
 			reconcileChildren(grid, built);
+			this.#sweepPersistentSections();
 			return;
 		}
 		for (const task of plan.gridTasks) grid.append(task.build());
-		this.el.replaceChildren(...plan.children, grid);
+		this.el.replaceChildren(...plan.children, grid, ...tail);
+		this.#sweepPersistentSections();
 		if (plan.leavingSkeleton) playOnce(this.el, "is-entering");
 	}
 
@@ -825,10 +1376,9 @@ export class SurfaceStudioView {
 			readonly workspace: ReturnType<SurfacesStore["workspace"]>;
 			readonly baseFiles: Readonly<Record<string, string>>;
 			readonly baseBinaries: Readonly<Record<string, StudioBinaryRef>>;
+			readonly ordered: readonly StudioPatchChange[];
 			readonly initialLoading: boolean;
 			readonly updatingPhase: SurfaceUpdatePhase | null;
-			readonly busyReconcile: boolean;
-			readonly activeOtherSurfaces: readonly SurfaceSummary[];
 			readonly companyFiles: SurfaceFileLayer | undefined;
 			readonly mode: SurfacesStore["state"]["mode"];
 		},
@@ -843,75 +1393,58 @@ export class SurfaceStudioView {
 		readonly gridTasks?: readonly StudioSectionTask[];
 		readonly leavingSkeleton: boolean;
 	} {
-		const {
-			surface,
-			look,
-			lookKind,
-			identityTokens,
-			workspace,
-			baseFiles,
-			initialLoading,
-			updatingPhase,
-			busyReconcile,
-			mode,
-		} = params;
+		const { surface, look, lookKind, identityTokens, workspace, baseFiles, initialLoading, updatingPhase, mode } =
+			params;
 		const { specs, docs, htmlPages, svgs, legacyModel } = parsed;
 
-		const badgeText =
-			composition.status === "conflicted"
-				? t("Conflict")
-				: composition.appliedChangeIds.length === 1
-					? t("1 live change applied")
-					: composition.appliedChangeIds.length > 1
-						? t("{count} live changes applied", { count: composition.appliedChangeIds.length })
-						: null;
-		const badgeClass = composition.status === "conflicted" ? "studio-badge is-conflict" : "studio-badge is-live";
+		const { reconcilingPreview, reconciliationFailed, retryTarget, reason } = resolveStudioReconciliation(
+			this.#options.store,
+			surface.id,
+			composition,
+			params.ordered,
+		);
+		this.#pendingRetryTarget = retryTarget;
+
+		const effectiveUpdatingPhase = updatingPhase ?? (reconcilingPreview ? "updating" : null);
+		const updatingText =
+			updatingPhase !== null ? updatingLabel(updatingPhase) : reconcilingPreview ? t("Updating preview…") : null;
 
 		const children: HTMLElement[] = [];
-		if (badgeText || updatingPhase) {
+		if (effectiveUpdatingPhase && updatingText) {
 			children.push(
 				h(
 					"div",
 					{ class: "studio-head" },
-					badgeText ? h("span", { class: badgeClass }, badgeText) : h("span"),
-					updatingPhase
-						? h(
-								"span",
-								{
-									class: "studio-updating-pill",
-									role: "status",
-									"aria-live": "polite",
-									"data-updating-phase": updatingPhase,
-								},
-								h("span", { class: "surface-state is-running", "aria-hidden": "true" }),
-								h("span", null, updatingLabel(updatingPhase)),
-							)
-						: null,
+					h("span"),
+					h(
+						"span",
+						{
+							class: "studio-updating-pill",
+							role: "status",
+							"aria-live": "polite",
+							"data-updating-phase": effectiveUpdatingPhase,
+						},
+						h("span", { class: "surface-state is-running", "aria-hidden": "true" }),
+						h("span", null, updatingText),
+					),
 				),
 			);
 		}
 
-		if (composition.status === "conflicted") {
-			const paths = formatConflictPaths(composition.conflictReport.paths);
+		if (reconciliationFailed && this.#pendingRetryTarget) {
 			children.push(
 				h(
 					"div",
-					{ class: "studio-conflict", role: "alert" },
-					h("span", { class: "surface-state is-conflicted", "aria-hidden": "true" }),
-					h(
-						"span",
-						{ title: composition.conflictReport.paths.join(", ") },
-						t("Studio changes conflict in {paths}", { paths }),
-					),
+					{ class: "studio-reconcile-retry", role: "status" },
+					h("span", null, reason ?? t("Couldn't update preview")),
 					h(
 						"button",
 						{
 							type: "button",
-							class: "btn btn-primary btn-small",
-							"data-act": "studio-reconcile",
-							disabled: busyReconcile || composition.conflictReport.changeIds.length === 0,
+							class: "btn btn-small",
+							"data-act": "studio-retry-preview",
 						},
-						t("Reconcile"),
+						t("Retry"),
 					),
 				),
 			);
@@ -931,10 +1464,12 @@ export class SurfaceStudioView {
 
 		if (filePaths.length === 0 && (mode !== "compare" || allChangedPaths.length === 0)) {
 			if (initialLoading) {
+				this.#layout?.deactivate();
 				this.#showingSkeleton = true;
 				return { children: [surfaceSkeleton(t("Opening studio…"), "studio")], leavingSkeleton: false };
 			}
 			if (mode === "compare") {
+				this.#layout?.deactivate();
 				const leavingSkeleton = this.#showingSkeleton;
 				this.#showingSkeleton = false;
 				children.push(
@@ -959,6 +1494,7 @@ export class SurfaceStudioView {
 		const gridTasks: StudioSectionTask[] = [];
 
 		if (mode === "compare") {
+			this.#layout?.deactivate();
 			const changedSpecs = specs.filter((spec) => spec.changed);
 			const changedDocs = docs.filter((doc) => doc.changed);
 			const changedSvgs = svgs.filter((asset) => asset.changed);
@@ -973,12 +1509,7 @@ export class SurfaceStudioView {
 						h(
 							"section",
 							{ class: "studio-section studio-compare-card", "data-compare-file": spec.path },
-							h(
-								"div",
-								{ class: "studio-section-head" },
-								h("h2", null, spec.title),
-								h("code", { class: "studio-file-tag" }, spec.path),
-							),
+							h("div", { class: "studio-section-head" }, h("h2", null, spec.title)),
 							h(
 								"div",
 								{ class: "studio-compare-grid" },
@@ -1009,12 +1540,7 @@ export class SurfaceStudioView {
 						h(
 							"section",
 							{ class: "studio-section studio-compare-card", "data-compare-file": asset.path },
-							h(
-								"div",
-								{ class: "studio-section-head" },
-								h("h2", null, asset.title),
-								h("code", { class: "studio-file-tag" }, asset.path),
-							),
+							h("div", { class: "studio-section-head" }, h("h2", null, asset.title)),
 							h(
 								"div",
 								{ class: "studio-compare-grid" },
@@ -1043,12 +1569,7 @@ export class SurfaceStudioView {
 						h(
 							"section",
 							{ class: "studio-section studio-compare-card", "data-compare-file": doc.path },
-							h(
-								"div",
-								{ class: "studio-section-head" },
-								h("h2", null, doc.title),
-								h("code", { class: "studio-file-tag" }, doc.path),
-							),
+							h("div", { class: "studio-section-head" }, h("h2", null, doc.title)),
 							h(
 								"div",
 								{ class: "studio-compare-grid" },
@@ -1082,12 +1603,7 @@ export class SurfaceStudioView {
 						h(
 							"section",
 							{ class: "studio-section studio-compare-card", "data-compare-file": page.path },
-							h(
-								"div",
-								{ class: "studio-section-head" },
-								h("h2", null, page.title),
-								h("code", { class: "studio-file-tag" }, page.path),
-							),
+							h("div", { class: "studio-section-head" }, h("h2", null, page.title)),
 							h(
 								"div",
 								{ class: "studio-compare-grid" },
@@ -1102,6 +1618,7 @@ export class SurfaceStudioView {
 												page.path,
 												page.title,
 												baseFiles,
+												params.baseBinaries,
 												baseTokensCss,
 												"studio-html-frame is-compare",
 											)
@@ -1115,6 +1632,7 @@ export class SurfaceStudioView {
 										page.path,
 										page.title,
 										files,
+										composition.binaries,
 										previewTokensCss,
 										"studio-html-frame is-compare",
 									),
@@ -1174,90 +1692,12 @@ export class SurfaceStudioView {
 		});
 	}
 
-	#sharedLinks(
-		surface: SurfaceSummary,
-		lookKind: ReturnType<SurfacesStore["lookOf"]>["kind"],
-		activeOtherSurfaces: readonly SurfaceSummary[],
-	): HTMLElement | null {
-		const store = this.#options.store;
-		const consumed = sharedAssetsConsumedBy(lookKind);
-		const produced = sharedAssetsProducedBy(lookKind);
-		const builtOn = new Map<string, (typeof activeOtherSurfaces)[number]>();
-		const seenIncomingProducers = new Set<string>();
-		for (const link of consumed) {
-			if (link.liveSyncMode === "prompt_context" && link.producedBy.every((k) => seenIncomingProducers.has(k))) {
-				continue;
-			}
-			const producers = activeOtherSurfaces.filter((item) => {
-				const targetKind = store.lookOf(item).kind;
-				return (
-					link.producedBy.includes(targetKind) || (link.producedBy.includes("identity") && item.isGlobal === true)
-				);
-			});
-			if (!producers.length) continue;
-			for (const k of link.producedBy) seenIncomingProducers.add(k);
-			for (const target of producers) builtOn.set(target.slug, target);
-		}
-		const cleanFolderRoot = surface.folderRoot?.replace(/^\/+|\/+$/g, "") ?? "";
-		const primaryProductRoot = store.state.surfaces
-			.filter(
-				(item) =>
-					item.status === "active" &&
-					item.archetype === "studio" &&
-					store.lookOf(item).kind === "product" &&
-					Boolean(item.folderRoot?.replace(/^\/+|\/+$/g, "")),
-			)
-			.sort((a, b) => (a.group < b.group ? -1 : a.group > b.group ? 1 : 0) || a.sortOrder - b.sortOrder)
-			.at(0)
-			?.folderRoot?.replace(/^\/+|\/+$/g, "");
-		const usedBy = new Map<string, (typeof activeOtherSurfaces)[number]>();
-		for (const link of produced) {
-			if (link.id === "product-catalog" && primaryProductRoot && primaryProductRoot !== cleanFolderRoot) {
-				continue;
-			}
-			const consumers = activeOtherSurfaces
-				.filter((item) => link.consumedBy.includes(store.lookOf(item).kind))
-				.sort((a, b) => (a.group === "products" ? 0 : 1) - (b.group === "products" ? 0 : 1));
-			for (const target of consumers) usedBy.set(target.slug, target);
-		}
-		if (builtOn.size === 0 && usedBy.size === 0) return null;
-		const group = (dir: "in" | "out", label: string, targets: Map<string, (typeof activeOtherSurfaces)[number]>) =>
-			targets.size === 0
-				? null
-				: h(
-						"span",
-						{ class: "studio-reach-group", "data-link-dir": dir },
-						h("span", { class: "studio-reach-label" }, label),
-						[...targets.values()].map((target) =>
-							h(
-								"button",
-								{
-									type: "button",
-									class: "studio-reach-chip",
-									"data-act": "studio-open-surface",
-									"data-slug": target.slug,
-								},
-								surfaceTile(target, store.lookOf(target), "is-tiny"),
-								h("span", null, target.title),
-							),
-						),
-					);
-		return h(
-			"section",
-			{ class: "studio-reach", "data-live-linked": "true" },
-			group("in", t("Builds on"), builtOn),
-			group("out", t("Used by"), usedBy),
-		);
-	}
-
 	#layoutPlan(
 		params: {
 			readonly surface: SurfaceSummary;
-			readonly lookKind: ReturnType<SurfacesStore["lookOf"]>["kind"];
 			readonly workspace: ReturnType<SurfacesStore["workspace"]>;
 			readonly baseFiles: Readonly<Record<string, string>>;
 			readonly baseBinaries: Readonly<Record<string, StudioBinaryRef>>;
-			readonly activeOtherSurfaces: readonly SurfaceSummary[];
 			readonly companyFiles: SurfaceFileLayer | undefined;
 		},
 		children: HTMLElement[],
@@ -1279,8 +1719,16 @@ export class SurfaceStudioView {
 			surface: this.#options.surface,
 			signal: this.#lifetime.signal,
 			baseFiles: () => this.#baseFiles,
+			askSurface: async (prompt, title) => {
+				await this.#askSurface(prompt, title);
+			},
+			reveal: (path) => {
+				this.#revealDeliverable(path);
+			},
+			...(this.#options.readBinary ? { readBinary: this.#options.readBinary } : {}),
 			...(this.#options.patches ? { patches: this.#options.patches } : {}),
 			...(this.#options.timeSlice !== undefined ? { timeSlice: this.#options.timeSlice } : {}),
+			...(this.#options.live ? { live: this.#options.live } : {}),
 		});
 		const plan = this.#layout.plan({
 			surface: params.surface,
@@ -1300,10 +1748,15 @@ export class SurfaceStudioView {
 						frame.path,
 						frame.title,
 						frame.files,
+						binaries,
 						page.previewTokensCss,
 						frame.className,
 						frame.listen,
+						frame.owned,
+						files,
+						frame.moduleBridge === true,
 					),
+				section: (spec) => this.#mountOrPatchSection(spec, binaries, page.previewTokensCss, files),
 				linksChanged: (html, path) =>
 					studioHtmlDependencyChanged(
 						html,
@@ -1312,20 +1765,19 @@ export class SurfaceStudioView {
 						params.baseFiles,
 						page.previewTokensCss,
 						page.baseTokensCss,
+						binaries,
+						params.baseBinaries,
+						params.surface.folderRoot,
 					),
 			},
 		});
 		this.#tab = plan.tab;
+		this.#shownTab = plan.tab;
+		this.#tour.sync(files, binaries, params.surface.folderRoot);
 		if (plan.tabBar) children.push(plan.tabBar);
-		const gridTasks: StudioSectionTask[] = [];
-		if (plan.firstTab) {
-			const links = this.#sharedLinks(params.surface, params.lookKind, params.activeOtherSurfaces);
-			if (links) gridTasks.push({ build: () => links });
-		}
-		gridTasks.push(...plan.tasks);
 		const leavingSkeleton = this.#showingSkeleton;
 		this.#showingSkeleton = false;
-		return { children, gridTasks, leavingSkeleton };
+		return { children, gridTasks: plan.tasks, leavingSkeleton };
 	}
 
 	#click(event: MouseEvent): void {
@@ -1337,17 +1789,21 @@ export class SurfaceStudioView {
 			const next = target.dataset.tab;
 			if (next && next !== this.#tab) {
 				this.#tab = next;
+				this.#options.store.selectReport(undefined);
 				this.update();
 			}
 			return;
 		}
-		if (act === "studio-open-surface" && target.dataset.slug) {
-			this.#options.store.navigateSurface(target.dataset.slug);
-			return;
-		}
-		if (act === "studio-reconcile") {
-			const ids = this.#lastConflict?.changeIds ?? [];
-			if (ids.length) void this.#options.store.reconcileChanges(this.#options.surface.id, ids);
+		if (act === "studio-retry-preview") {
+			const target = this.#pendingRetryTarget;
+			if (target && target.changeIds.length > 0) {
+				void this.#options.store.ensureReconciliation(
+					this.#options.surface.id,
+					target.changeIds,
+					target.paths,
+					true,
+				);
+			}
 			return;
 		}
 	}

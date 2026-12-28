@@ -473,13 +473,22 @@ describe("putting an app's page together", () => {
 			["apps/many/a.css", "apps/many/s.js", "apps/many/p.png"],
 			["apps/many/q.png"],
 		]);
-		// A call that fails reads each path alone, and asks again next time; a 404 (no such call yet) is not asked again.
 		const failing = withMany(async () => {
 			throw new CloudMemberFolderError("Company folder is unavailable (503)", 503);
 		});
-		expect(await assembleApp(failing.folder, { path: "apps/many", entry: "index.html" }, signal)).toEqual(assembled);
-		expect(failing.alone).toHaveLength(5);
-		expect(failing.many).toHaveLength(3);
+		await expect(assembleApp(failing.folder, { path: "apps/many", entry: "index.html" }, signal)).rejects.toThrow(
+			"Company folder is unavailable (503)",
+		);
+		expect(failing.alone).toHaveLength(0);
+		expect(failing.many).toHaveLength(1);
+		const aborted = new AbortController();
+		aborted.abort(new DOMException("aborted", "AbortError"));
+		const onAbort = withMany(async () => undefined);
+		await expect(
+			assembleApp(onAbort.folder, { path: "apps/many", entry: "index.html" }, aborted.signal),
+		).rejects.toThrow();
+		expect(onAbort.many).toHaveLength(0);
+		expect(onAbort.alone).toHaveLength(0);
 		const missing = withMany(async () => {
 			throw new CloudMemberFolderError("Company folder is unavailable (404)", 404);
 		});

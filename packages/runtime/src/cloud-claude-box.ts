@@ -1,44 +1,31 @@
-// The Claude Code box on the run host (lanes/agent-box-20261113/CLAUDE-HOME-BUILD.md, slice C2; the set-up A5 that
-// P4-CLAUDE-CODE-ON-THE-HOME.md proved).
-//
-// One run's UNMODIFIED Claude Code, pinned, in a sealed box beside the agent's home. Its sign-in and its program stay
-// in the box; its work happens on the home:
-//
-//   run host                                                              | the agent's home (the agent is root there)
-//   this driver --exec channel (one per run, the mux) --------------------+--> `codex exec-server` (as qorpera-agent)
-//              --sftp channel (the same home session) -------------------+--> `sftp-server` (as qorpera-agent)
-//   qorpera-claude-box-ns (user + mount + PID namespace of the run's own)
-//     sshfs (passive, over the sftp channel) mounted at <scratch>/mnt, seen only in this namespace
-//     bwrap, no capability, no network but Anthropic through the egress relay:
-//       Claude Code -p, sign-in on descriptor 3 or its own login folder at /slot/config
-//         Bash      -> CLAUDE_CODE_SHELL_PREFIX -> /run/qorpera-home/shell.sock -> the mux -> the home
-//         Read/Edit/Write/NotebookEdit -> /company, /var/lib/qorpera-agent, /tmp = the home's, through the mount
-//
-// What holds the sign-in where it is (P4 section 3.3, each of these was needed):
-// - the token on a descriptor, never a file, an argument or the environment (or Claude Code's own login folder,
-//   which this driver never opens);
-// - deny rules for the box's own paths only: `Read/Edit/Write(//slot/**)`, `Read(//opt/claude/**)`; never `/etc`,
-//   `/usr` or `/proc` (Claude Code applies Read rules to the paths a Bash command names, and those mean the home's);
-// - settings from the box alone: `--settings <read-only file> --setting-sources user --strict-mcp-config`;
-// - links resolved on the home (sshfs `follow_symlinks`), so a planted link means what it means on the home;
-// - HOME and CLAUDE_CONFIG_DIR under /slot, never on the home (the shell snapshot's login shell reads HOME).
-
-import { type ChildProcess, spawn } from "node:child_process";
-import { createHash } from "node:crypto";
-import { createReadStream } from "node:fs";
-import { lstat, mkdir, mkdtemp, rm, rmdir, writeFile } from "node:fs/promises";
+import { type ChildProcess, execFile, spawn } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
+import { constants, createReadStream } from "node:fs";
+import { chmod, copyFile, lstat, mkdir, mkdtemp, readdir, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import { extname, isAbsolute, join } from "node:path";
 import type { Readable, Writable } from "node:stream";
+import { setTimeout as delay } from "node:timers/promises";
+import { promisify } from "node:util";
+import { CLAUDE_BOX_LIBRARIES, CLAUDE_BOX_SETPRIV, claudeBoxHostProblem } from "@qorpera/contracts";
 import { withAbortScopes } from "./abort-scope.ts";
-import { CLOUD_ACTION_REVIEW_SPECIFICATION, type CloudActionReviewer } from "./cloud-action-review.ts";
+import {
+	CLOUD_ACTION_REVIEW_SPECIFICATION,
+	CloudActionReviewBusy,
+	type CloudActionReviewer,
+	CloudActionReviewHeld,
+} from "./cloud-action-review.ts";
+import { CLAUDE_HOME_ENVIRONMENT_MARK } from "./cloud-claude-home-command.ts";
 import {
 	CLAUDE_FILE_UNACCOUNTED,
 	CLAUDE_FILE_UNREADABLE,
+	CLAUDE_REVIEW_FAILED,
 	CLAUDE_REVIEW_HOOK_PATH,
 	CLAUDE_REVIEW_HOOK_TOOLS,
+	CLAUDE_SUBAGENT_GUARD_HOOK_SECONDS,
 	type ClaudeFileChange,
 	CloudClaudeFilesGate,
 	cloudClaudeFileCall,
+	cloudClaudeSubagentTerminalToolGuard,
 } from "./cloud-claude-home-review.ts";
 import {
 	CLOUD_CLAUDE_SHELL_SOCKET_NAME,
@@ -46,6 +33,17 @@ import {
 	CloudClaudeHomeShell,
 	type CloudClaudeHomeStream,
 } from "./cloud-claude-home-shell.ts";
+import {
+	CLAUDE_KEY_MAX_RETRIES,
+	CLAUDE_KEY_SOURCE,
+	type ClaudeKeyMeter,
+	type ClaudeKeyProcess,
+	claudeKeyFailure,
+	claudeKeyFailureWords,
+	claudeKeyStopWords,
+	claudeSaidLength,
+	withoutClaudeKeys,
+} from "./cloud-claude-key-use.ts";
 import type { CloudClaudePictures } from "./cloud-claude-picture-command.ts";
 import type { CloudCodexHomeMachine, CloudCodexHomeReview } from "./cloud-codex-home.ts";
 import { cloudHomeSftpBytes } from "./cloud-home-channel.ts";
@@ -59,17 +57,16 @@ import {
 import { privateDirectory, rootOwnedFile } from "./cloud-native-isolation.ts";
 import { CLOUD_RUNTIME_CLAUDE_EFFORTS } from "./cloud-runtime-policy.ts";
 
-/** The Claude Code this box runs: deploy/first-node/native-claude/linux-x64-artifact.json (a test keeps them equal).
- * Never older than 2.1.311 (P2: 2.1.231 reads /proc/self/environ through a link). */
 export const CLAUDE_CODE_PIN = Object.freeze({
 	package: "@anthropic-ai/claude-code-linux-x64",
-	version: "2.1.325",
-	bytes: 365_842_960,
-	sha256: "0dc4f4a9a165fc60746d7ae8489712e5fc352f1e7ad4eb22e7141bd0812eb0cf",
+	version: "2.1.358",
+	bytes: 326_460_080,
+	sha256: "b4867406bbf4053e627d466a46dde08b509962e4f0cd240deefc08ed440617d5",
 });
-export const CLAUDE_CODE_MINIMUM_VERSION = "2.1.311";
+// WHY: each subagent at work holds a connection, and the relay and the box's entry carry 32 for a run.
+export const CLAUDE_BOX_SUBAGENTS = 20;
+export const CLAUDE_CODE_MINIMUM_VERSION = "2.1.354";
 
-/** Where the run host keeps the box's parts (the execution host image installs them root-owned). */
 export const CLAUDE_BOX_CONFIGURATION = Object.freeze({
 	binary: "/opt/qorpera-harnesses/native-claude/claude",
 	entryPoint: "/opt/qorpera-runner/qorpera-native-isolation-child.mjs",
@@ -82,46 +79,91 @@ export const CLAUDE_BOX_CONFIGURATION = Object.freeze({
 });
 export type ClaudeBoxConfiguration = { readonly [K in keyof typeof CLAUDE_BOX_CONFIGURATION]: string };
 
-/** The paths inside the box. */
 export const CLAUDE_BOX_PATHS = Object.freeze({
 	binary: "/opt/claude/claude",
-	/** The entry and the shell client keep their own file's extension in the box (`.mjs` as the image installs them). */
 	entryPoint: "/opt/qorpera/native-entry",
-	shellPrefix: "/opt/qorpera/home-shell",
+	homeClient: "/opt/qorpera/home-client",
 	reviewHook: CLAUDE_REVIEW_HOOK_PATH,
-	/** Ahead of the box's own PATH: `rg`, the bridge that runs ripgrep on the home (Grep and Glob). */
 	searchBin: "/opt/qorpera/bin",
 	settings: "/opt/qorpera/settings.json",
-	/** The caller's short note appended to Claude Code's system prompt (`--append-system-prompt-file`), written per run
-	 * and bound read-only, as the settings are. */
 	systemNote: "/opt/qorpera/system-note.md",
 	shellSocket: "/run/qorpera-home/shell.sock",
+	mcpSocket: "/run/qorpera-home/mcp.sock",
+	mcpClient: "/opt/qorpera/mcp-client",
+	mcpConfig: "/opt/qorpera/mcp-config.json",
+	bin: "/usr/bin",
+	node: "/opt/qorpera/node",
+	setpriv: "/opt/qorpera/setpriv",
+	noChildren: "/opt/qorpera/no-children.bpf",
 	config: "/slot/config",
 	home: "/slot/home",
 	extraCa: "/opt/qorpera/extra-ca.pem",
 });
-/** The home's folders the box sees at the same paths: the work, the agent's home folder, and /tmp (Claude Code's
- * working-folder file and its commands' output files are written on the home and read in the box). */
 export const CLAUDE_BOX_HOME_FOLDERS = Object.freeze(["/company", "/var/lib/qorpera-agent", "/tmp"]);
+export const CLAUDE_BOX_CODING_FOLDERS = Object.freeze(["/company", "/tmp"]);
 
-/** The deny rules: the box's own folders only (A5). */
 export const CLAUDE_BOX_DENY = Object.freeze([
 	"Read(//slot/**)",
 	"Edit(//slot/**)",
 	"Write(//slot/**)",
 	"Read(//opt/claude/**)",
+	"Read(//opt/qorpera/**)",
 ]);
 
-/** Switches that make the box weaker, for the proof's positive controls only (P4's A2 and A3 leaked the sign-in). */
 export interface ClaudeBoxProofWeakening {
 	readonly noDenyRules?: true;
 	readonly noFollowSymlinks?: true;
 }
 
-/** The settings file the box reads (read-only in the box), as text. */
 export const CLAUDE_REVIEW_HOOK_SECONDS = 600;
+export const CLAUDE_WARM_REVIEWER_CONCURRENCY = 4;
+const CLAUDE_SUBAGENT_GUARD_TOOL_NAME = /^[A-Za-z0-9_:-]{1,128}$/;
 
-export function claudeBoxSettings(weakening?: ClaudeBoxProofWeakening, options: { reviewHook?: boolean } = {}): string {
+function normalizeSubagentGuardTools(tools?: readonly string[]): readonly string[] {
+	if (!tools || tools.length === 0) return [];
+	const unique = new Set<string>();
+	for (const tool of tools) {
+		if (!CLAUDE_SUBAGENT_GUARD_TOOL_NAME.test(tool) || unique.has(tool)) {
+			throw new Error("Invalid Claude subagent guard tools");
+		}
+		unique.add(tool);
+	}
+	return [...unique];
+}
+
+export function claudeBoxSettings(
+	weakening?: ClaudeBoxProofWeakening,
+	options: { reviewHook?: boolean; subagentGuardTools?: readonly string[] } = {},
+): string {
+	const guardTools = normalizeSubagentGuardTools(options.subagentGuardTools);
+	const preToolUse: {
+		matcher: string;
+		hooks: { type: "command"; command: string; timeout: number }[];
+	}[] = [];
+	if (options.reviewHook) {
+		preToolUse.push({
+			matcher: CLAUDE_REVIEW_HOOK_TOOLS.join("|"),
+			hooks: [
+				{
+					type: "command",
+					command: CLAUDE_BOX_PATHS.reviewHook,
+					timeout: CLAUDE_REVIEW_HOOK_SECONDS,
+				},
+			],
+		});
+	}
+	if (guardTools.length > 0) {
+		preToolUse.push({
+			matcher: guardTools.join("|"),
+			hooks: [
+				{
+					type: "command",
+					command: CLAUDE_BOX_PATHS.reviewHook,
+					timeout: CLAUDE_SUBAGENT_GUARD_HOOK_SECONDS,
+				},
+			],
+		});
+	}
 	return `${JSON.stringify({
 		permissions: {
 			defaultMode: "bypassPermissions",
@@ -129,34 +171,11 @@ export function claudeBoxSettings(weakening?: ClaudeBoxProofWeakening, options: 
 		},
 		sandbox: { enabled: false },
 		attribution: { commit: "", pr: "" },
-		...(options.reviewHook
-			? {
-					hooks: {
-						PreToolUse: [
-							{
-								matcher: CLAUDE_REVIEW_HOOK_TOOLS.join("|"),
-								hooks: [
-									{
-										type: "command",
-										command: CLAUDE_BOX_PATHS.reviewHook,
-										timeout: CLAUDE_REVIEW_HOOK_SECONDS,
-									},
-								],
-							},
-						],
-					},
-				}
-			: {}),
+		...(preToolUse.length > 0 ? { hooks: { PreToolUse: preToolUse } } : {}),
 	})}\n`;
 }
 
-/**
- * The sshfs options: the home resolves links, nothing on the mount runs or is a device or a set-id program. Every file
- * is shown as the box's own account (`uid`, `gid`): the namespace the mount lives in maps that account alone, and the
- * kernel refuses any write to a file whose owner it cannot map (the home's root and agent accounts), so without this
- * no tool could write anything (look1.log). Who may change what is still the home's to say: sftp-server runs there as
- * the agent's account and answers each change with the home's own permissions.
- */
+// WHY: sshfs must map all files to the box account uid/gid because the user namespace only maps that account and the kernel refuses writes to unmapped owners.
 export function claudeBoxMountOptions(
 	owner: { uid: number; gid: number },
 	weakening?: ClaudeBoxProofWeakening,
@@ -209,15 +228,26 @@ export const CLAUDE_BOX_TOOLS_KEPT_OUT = Object.freeze({
 });
 export type ClaudeBoxTool = (typeof CLAUDE_BOX_TOOLS)[number];
 
-/** Claude Code's arguments: print mode, its prompt on stdin, its stream as JSON lines, settings from the box only, and
- * the tools named, no others. */
+export const CLAUDE_BOX_RESUME_SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
 export function claudeBoxArguments(
-	options: { model?: string; effort?: string; tools?: readonly ClaudeBoxTool[]; systemNote?: boolean } = {},
+	options: {
+		model?: string;
+		effort?: string;
+		tools?: readonly ClaudeBoxTool[];
+		systemNote?: boolean;
+		mcpConfig?: boolean;
+		resumeSessionId?: string;
+		partialMessages?: boolean;
+		maxBudgetUsd?: number;
+	} = {},
 ): string[] {
 	if (options.model !== undefined && !/^[A-Za-z0-9._:[\]-]{1,128}$/.test(options.model))
 		throw new Error("Invalid Claude model");
 	if (options.effort !== undefined && !(CLOUD_RUNTIME_CLAUDE_EFFORTS as readonly string[]).includes(options.effort))
 		throw new Error("Invalid Claude effort");
+	if (options.resumeSessionId !== undefined && !CLAUDE_BOX_RESUME_SESSION_ID.test(options.resumeSessionId))
+		throw new Error("Invalid Claude resume session");
 	const tools = options.tools ?? CLAUDE_BOX_TOOLS;
 	if (
 		tools.length === 0 ||
@@ -229,6 +259,7 @@ export function claudeBoxArguments(
 		"-p",
 		"--output-format",
 		"stream-json",
+		...(options.partialMessages ? ["--include-partial-messages", "--forward-subagent-text"] : []),
 		"--verbose",
 		"--permission-mode",
 		"bypassPermissions",
@@ -237,24 +268,90 @@ export function claudeBoxArguments(
 		"--setting-sources",
 		"user",
 		"--strict-mcp-config",
+		...(options.mcpConfig ? ["--mcp-config", CLAUDE_BOX_PATHS.mcpConfig] : []),
 		"--tools",
 		tools.join(","),
 		...(options.systemNote ? ["--append-system-prompt-file", CLAUDE_BOX_PATHS.systemNote] : []),
 		...(options.model ? ["--model", options.model] : []),
 		...(options.effort ? ["--effort", options.effort] : []),
+		...claudeBudgetArguments(options.maxBudgetUsd),
+		...(options.resumeSessionId ? ["--resume", options.resumeSessionId] : []),
 	];
 }
 
-/** The sign-in the box runs with. A token is handed in on descriptor 3 and never written anywhere. A login folder is
- * Claude Code's own config folder (its `.credentials.json` and what Claude Code keeps beside it), the caller's,
- * private to this account: the driver mounts it at /slot/config and never opens what is in it. */
-export type ClaudeBoxLogin = { readonly token: string } | { readonly folder: string };
+export type ClaudeBoxLogin =
+	| { readonly token: string }
+	| { readonly apiKey: string; readonly folder?: string }
+	| { readonly folder: string };
+export type ClaudeBoxInvocationLogin = "token" | "key" | { readonly folder: string } | { readonly keyFolder: string };
 
-/** The box's environment (bwrap sets it after clearing its own). */
+function claudeBoxLoginKind(login: ClaudeBoxInvocationLogin): "token" | "key" | "folder" {
+	if (typeof login === "string") return login;
+	return "keyFolder" in login ? "key" : "folder";
+}
+
+function claudeBoxConfigFolder(login: ClaudeBoxInvocationLogin, own: string): string {
+	if (typeof login === "string") return own;
+	return "keyFolder" in login ? login.keyFolder : login.folder;
+}
+
+export interface ClaudeBoxSpending {
+	readonly maxRetries?: number;
+	readonly maxBudgetUsd?: number;
+}
+
+const CLAUDE_API_KEY = /^sk-ant-api03-[A-Za-z0-9_-]{1,512}$/;
+
+export function claudeBoxSecret(login: ClaudeBoxLogin): string | undefined {
+	if ("token" in login) {
+		if (!/^[\x21-\x7e]{1,16384}$/.test(login.token)) throw new Error("Invalid Claude sign-in token");
+		return login.token;
+	}
+	if (!("apiKey" in login)) return undefined;
+	if (!CLAUDE_API_KEY.test(login.apiKey)) throw new Error("Invalid Anthropic API key");
+	return login.apiKey;
+}
+
+export function claudeBoxInvocationLogin(login: ClaudeBoxLogin): ClaudeBoxInvocationLogin {
+	if ("token" in login) return "token";
+	if (!("apiKey" in login)) return { folder: login.folder };
+	return login.folder === undefined ? "key" : { keyFolder: login.folder };
+}
+
+export function claudeKeySpending(meter: ClaudeKeyMeter): ClaudeBoxSpending {
+	const { maxBudgetUsd } = meter;
+	return { maxRetries: CLAUDE_KEY_MAX_RETRIES, ...(maxBudgetUsd !== undefined ? { maxBudgetUsd } : {}) };
+}
+
+export function claudeBudgetArguments(maxBudgetUsd: number | undefined): string[] {
+	if (maxBudgetUsd === undefined) return [];
+	if (!Number.isFinite(maxBudgetUsd) || maxBudgetUsd <= 0) throw new Error("Invalid Claude budget");
+	return ["--max-budget-usd", maxBudgetUsd.toFixed(6)];
+}
+
+export function giveClaudeBoxSecret(pipe: Writable, secret: string): void {
+	pipe.on("error", () => undefined);
+	pipe.end(secret);
+}
+
+export const CLAUDE_BOX_SYSTEM_NOTE_MAX_BYTES = 65_536;
+const CLAUDE_TMP_DIR_PATH = /^\/tmp\/[A-Za-z0-9._-]{1,64}$/;
+
+function assertClaudeTmpDir(tmpDir: string): void {
+	if (!CLAUDE_TMP_DIR_PATH.test(tmpDir) || tmpDir === "/tmp/." || tmpDir === "/tmp/..")
+		throw new Error("Invalid Claude tmpDir");
+}
+
 export function claudeBoxEnvironment(options: {
-	login: "token" | "folder";
+	login: "token" | "key" | "folder";
 	extraCa?: boolean;
+	mcp?: boolean;
+	tmpDir?: string;
+	ownContextOnly?: true;
+	noAccountMemory?: true;
+	maxRetries?: number;
 }): Record<string, string> {
+	if (options.tmpDir !== undefined) assertClaudeTmpDir(options.tmpDir);
 	return {
 		HOME: CLAUDE_BOX_PATHS.home,
 		USER: "claude",
@@ -266,14 +363,28 @@ export function claudeBoxEnvironment(options: {
 		TERM: "dumb",
 		NO_COLOR: "1",
 		CLAUDE_CONFIG_DIR: CLAUDE_BOX_PATHS.config,
-		CLAUDE_CODE_SHELL_PREFIX: CLAUDE_BOX_PATHS.shellPrefix,
-		// Grep and Glob run the `rg` on PATH, the bridge to the home, not the copy built into Claude Code.
 		USE_BUILTIN_RIPGREP: "0",
 		DISABLE_AUTOUPDATER: "1",
 		CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
 		DISABLE_TELEMETRY: "1",
 		DISABLE_ERROR_REPORTING: "1",
+		CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS: String(CLAUDE_BOX_SUBAGENTS),
+		CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK: "1",
+		CLAUDE_CODE_NO_MODEL_FALLBACK: "1",
+		...(options.mcp ? { ENABLE_TOOL_SEARCH: "false" } : {}),
+		...(options.tmpDir ? { CLAUDE_CODE_TMPDIR: options.tmpDir } : {}),
+		// WHY: Claude Code reads any file a message names after an @ into the model's context, even with no tools.
+		// It also adds an organisation's instructions and memory, which it fetches for the account.
+		...(options.ownContextOnly
+			? {
+					CLAUDE_CODE_DISABLE_ATTACHMENTS: "1",
+					CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1",
+				}
+			: {}),
+		...(options.ownContextOnly || options.noAccountMemory ? { CLAUDE_CODE_DISABLE_ORG_MEMORY: "1" } : {}),
+		...(options.maxRetries !== undefined ? { CLAUDE_CODE_MAX_RETRIES: String(options.maxRetries) } : {}),
 		...(options.login === "token" ? { CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR: "3" } : {}),
+		...(options.login === "key" ? { CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR: "3" } : {}),
 		...(options.extraCa ? { NODE_EXTRA_CA_CERTS: CLAUDE_BOX_PATHS.extraCa } : {}),
 	};
 }
@@ -308,7 +419,6 @@ export function claudeBoxSocketPaths(scratchRoot: string): string[] {
 	return [join(scratchRoot, CLOUD_CLAUDE_SHELL_SOCKET_NAME), join(scratchRoot, NATIVE_EGRESS_SOCKET_NAME)];
 }
 
-/** The scratch root's own parts, made per run. */
 function scratchPaths(root: string) {
 	return {
 		config: join(root, "slot-config"),
@@ -316,15 +426,240 @@ function scratchPaths(root: string) {
 		mount: join(root, "mnt"),
 		settings: join(root, "settings.json"),
 		systemNote: join(root, "system-note.md"),
-		prefix: join(root, "home-shell"),
-		rg: join(root, "rg"),
-		reviewHook: join(root, "review-hook"),
+		node: join(root, "node"),
+		homeProgram: join(root, "home-program"),
+		noMemoryFiles: join(root, "no-memory-files.bpf"),
+		mcpConfig: join(root, "mcp-config.json"),
 		passwd: join(root, "passwd"),
 		group: join(root, "group"),
 	};
 }
 
-function claudeBoxSystem(passwd: string, group: string): string[] {
+const BOX_MOUNT_PATH = /^\/[A-Za-z0-9._/-]{1,256}$/;
+const MCP_SERVER_NAME = /^[a-z][a-z0-9_-]{0,63}$/;
+
+function validBoxPath(path: string): boolean {
+	if (!BOX_MOUNT_PATH.test(path) || path.endsWith("/") || path.includes("//")) return false;
+	return !path.split("/").some((segment) => segment === "." || segment === "..");
+}
+
+function resolveBoxFoldersAndCwd(
+	homeFolders?: readonly string[],
+	cwd?: string,
+): { readonly folders: readonly string[]; readonly cwd: string } {
+	const folders = homeFolders ?? CLAUDE_BOX_HOME_FOLDERS;
+	if (
+		folders.length === 0 ||
+		new Set(folders).size !== folders.length ||
+		folders.some((folder) => !validBoxPath(folder))
+	)
+		throw new Error("Invalid Claude box home folders");
+	const targetCwd = cwd ?? "/company";
+	if (
+		!validBoxPath(targetCwd) ||
+		!folders.some((folder) => targetCwd === folder || targetCwd.startsWith(`${folder}/`))
+	)
+		throw new Error("Invalid Claude box working directory");
+	return { folders, cwd: targetCwd };
+}
+
+export function claudeBoxNoChildrenFilter(): Buffer {
+	const load = 0x20;
+	const equal = 0x15;
+	const atLeast = 0x35;
+	const and = 0x54;
+	const answer = 0x06;
+	const refuse = (errno: number) => 0x0005_0000 + errno;
+	const steps: readonly (readonly [number, number, number, number])[] = [
+		[load, 0, 0, 4],
+		[equal, 1, 0, 0xc000_003e],
+		[answer, 0, 0, 0x8000_0000],
+		[load, 0, 0, 0],
+		[atLeast, 7, 0, 0x4000_0000],
+		[equal, 6, 0, 57],
+		[equal, 5, 0, 58],
+		[equal, 5, 0, 435],
+		[equal, 0, 5, 56],
+		[load, 0, 0, 16],
+		[and, 0, 0, 0x0001_0000],
+		[equal, 0, 2, 0],
+		[answer, 0, 0, refuse(1)],
+		[answer, 0, 0, refuse(38)],
+		[answer, 0, 0, 0x7fff_0000],
+	];
+	return seccompFilter(steps);
+}
+
+// WHY: the dynamic loader starts a file that lives in memory alone too, by its place in /proc, and no mount covers it.
+export function claudeBoxNoMemoryFilesFilter(): Buffer {
+	const refused = 0x0005_0000 + 38;
+	return seccompFilter([
+		[0x20, 0, 0, 4],
+		[0x15, 1, 0, 0xc000_003e],
+		[0x06, 0, 0, 0x8000_0000],
+		[0x20, 0, 0, 0],
+		[0x35, 3, 0, 0x4000_0000],
+		[0x15, 2, 0, 319],
+		[0x15, 1, 0, 447],
+		[0x06, 0, 0, 0x7fff_0000],
+		[0x06, 0, 0, refused],
+	]);
+}
+
+function seccompFilter(steps: readonly (readonly [number, number, number, number])[]): Buffer {
+	const filter = Buffer.alloc(steps.length * 8);
+	steps.forEach(([code, matched, otherwise, value], index) => {
+		filter.writeUInt16LE(code, index * 8);
+		filter.writeUInt8(matched, index * 8 + 2);
+		filter.writeUInt8(otherwise, index * 8 + 3);
+		filter.writeUInt32LE(value, index * 8 + 4);
+	});
+	return filter;
+}
+
+export const CLAUDE_BOX_HOME_PROGRAMS = Object.freeze(["bash", "sh", "git"]);
+
+// WHY: a script's interpreter would take NODE_OPTIONS or LD_PRELOAD from an organisation's settings, and run what they
+// name on this host. This one program starts Node with no environment and hands it the variables as plain arguments.
+export function claudeBoxHomeProgram(node: string, client: string): Buffer {
+	const origin = 0x40_0000;
+	const start = 120;
+	const leaRdx = [0x48, 0x8d, 0x15];
+	const steps: readonly (
+		| readonly number[]
+		| readonly [readonly number[], "marker" | "client" | "node" | "nothing"]
+	)[] = [
+		[0x48, 0x8b, 0x04, 0x24],
+		[0x48, 0x8d, 0x4c, 0xc4, 0x08],
+		[leaRdx, "marker"],
+		[0x48, 0x89, 0x11],
+		[leaRdx, "client"],
+		[0x48, 0x89, 0x14, 0x24],
+		[[0x48, 0x8d, 0x3d], "node"],
+		[0x57],
+		[0x48, 0x89, 0xe6],
+		[leaRdx, "nothing"],
+		[0xb8, 59, 0, 0, 0],
+		[0x0f, 0x05],
+		[0xbf, 127, 0, 0, 0],
+		[0xb8, 60, 0, 0, 0],
+		[0x0f, 0x05],
+	];
+	const sized = steps.map((step) => (Array.isArray(step[0]) ? step[0].length + 4 : step.length));
+	const data = { nothing: Buffer.alloc(8), node, client, marker: CLAUDE_HOME_ENVIRONMENT_MARK };
+	const places = new Map<string, number>();
+	const chunks: Buffer[] = [];
+	let at = start + sized.reduce((sum, size) => sum + size, 0);
+	for (const [name, value] of Object.entries(data)) {
+		const bytes = typeof value === "string" ? Buffer.from(`${value}\0`) : value;
+		places.set(name, at);
+		chunks.push(bytes);
+		at += bytes.length;
+	}
+	const header = Buffer.alloc(start);
+	header.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1], 0);
+	header.writeUInt16LE(2, 16);
+	header.writeUInt16LE(62, 18);
+	header.writeUInt32LE(1, 20);
+	header.writeBigUInt64LE(BigInt(origin + start), 24);
+	header.writeBigUInt64LE(64n, 32);
+	header.writeUInt16LE(64, 52);
+	header.writeUInt16LE(56, 54);
+	header.writeUInt16LE(1, 56);
+	header.writeUInt32LE(1, 64);
+	header.writeUInt32LE(5, 68);
+	header.writeBigUInt64LE(BigInt(origin), 80);
+	header.writeBigUInt64LE(BigInt(origin), 88);
+	header.writeBigUInt64LE(BigInt(at), 96);
+	header.writeBigUInt64LE(BigInt(at), 104);
+	header.writeBigUInt64LE(0x1000n, 112);
+	let here = start;
+	const code = steps.map((step, index) => {
+		here += sized[index] as number;
+		const [opcode, name] = step as readonly [readonly number[], string];
+		if (!Array.isArray(opcode)) return Buffer.from(step as readonly number[]);
+		const bytes = Buffer.alloc(opcode.length + 4);
+		bytes.set(opcode);
+		bytes.writeInt32LE((places.get(name) as number) - here, opcode.length);
+		return bytes;
+	});
+	return Buffer.concat([header, ...code, ...chunks]);
+}
+
+export function rememberedOnceItWorks<T>(find: () => Promise<T>): () => Promise<T> {
+	let known: Promise<T> | undefined;
+	return () => {
+		if (known) return known;
+		const finding = find();
+		known = finding;
+		finding.catch(() => {
+			known = undefined;
+		});
+		return finding;
+	};
+}
+
+const libraryProgramsHere = rememberedOnceItWorks(() => claudeBoxLibraryPrograms());
+
+export function claudeBoxLibraryPrograms(folders = [CLAUDE_BOX_LIBRARIES, "/usr/lib64"]): Promise<string[]> {
+	const find = async (folder: string): Promise<string[]> => {
+		const found = await readdir(folder, { withFileTypes: true, recursive: true }).catch((error) => {
+			if (error.code === "ENOENT" && error.path === folder) return [];
+			throw error;
+		});
+		const files = found.filter((entry) => entry.isFile() && !/\.so(\.|$)/.test(entry.name));
+		const programs = await Promise.all(
+			files.map(async (entry) => {
+				const path = join(entry.parentPath, entry.name);
+				return ((await stat(path)).mode & 0o111) === 0 ? [] : [path];
+			}),
+		);
+		return programs.flat();
+	};
+	return Promise.all(folders.map(find)).then((lists) => lists.flat().sort());
+}
+
+function claudeBoxLibraries(): string[] {
+	return [
+		...["--ro-bind", CLAUDE_BOX_LIBRARIES, CLAUDE_BOX_LIBRARIES],
+		...["--ro-bind", "/usr/lib64", "/usr/lib64"],
+		...["--ro-bind-try", "/usr/share/nodejs", "/usr/share/nodejs"],
+	];
+}
+
+function claudeBoxOwnFiles(passwd: string, group: string, given: readonly string[]): string[] {
+	const system = claudeBoxSystem(passwd, group);
+	system.splice(system.indexOf("/usr") - 1, 3, ...claudeBoxLibraries(), ...given);
+	return system;
+}
+
+export function claudeBoxAlone(options: {
+	readonly passwd: string;
+	readonly group: string;
+	readonly node: string;
+	readonly noChildren: string;
+}): string[] {
+	return claudeBoxOwnFiles(options.passwd, options.group, [
+		...["--ro-bind", options.node, CLAUDE_BOX_PATHS.node],
+		...["--ro-bind", CLAUDE_BOX_SETPRIV, CLAUDE_BOX_PATHS.setpriv],
+		...["--ro-bind", options.noChildren, CLAUDE_BOX_PATHS.noChildren],
+	]);
+}
+
+export function claudeBoxAloneCommand(entryPoint: string, relayPath: string): string[] {
+	return [
+		CLAUDE_BOX_PATHS.node,
+		`${CLAUDE_BOX_PATHS.entryPoint}${extname(entryPoint)}`,
+		relayPath,
+		CLAUDE_BOX_PATHS.setpriv,
+		"--seccomp-filter",
+		CLAUDE_BOX_PATHS.noChildren,
+		"--",
+		CLAUDE_BOX_PATHS.binary,
+	];
+}
+
+export function claudeBoxSystem(passwd: string, group: string): string[] {
 	return [
 		"--unshare-user",
 		"--unshare-pid",
@@ -375,34 +710,70 @@ function claudeBoxSystem(passwd: string, group: string): string[] {
 	];
 }
 
-/** The whole command: the namespace helper, the mount stage, and the box. No file system checks, so its shape can be
- * checked anywhere. */
 export function claudeBoxInvocation(options: {
 	configuration: ClaudeBoxConfiguration;
 	scratchRoot: string;
 	relayPath: string;
 	shellSocket: string;
-	/** The run host's account the box runs as (the mount shows every file as its own). */
 	owner: { uid: number; gid: number };
-	login: "token" | { folder: string };
+	login: ClaudeBoxInvocationLogin;
 	weakening?: ClaudeBoxProofWeakening;
 	extraCa?: string;
 	model?: string;
 	effort?: string;
 	tools?: readonly ClaudeBoxTool[];
-	/** The run wrote a system note (scratch `system-note.md`): bound read-only and appended to the system prompt. */
 	systemNote?: boolean;
 	reviewHook?: boolean;
+	subagentGuardTools?: readonly string[];
+	homeFolders?: readonly string[];
+	cwd?: string;
+	mcp?: { readonly socketPath: string; readonly serverName?: string };
+	tmpDir?: string;
+	noAccountMemory?: true;
+	resumeSessionId?: string;
+	spending?: ClaudeBoxSpending;
+	nodeFolder: string;
+	libraryPrograms: readonly string[];
 }): { command: string; args: string[] } {
 	const c = options.configuration;
 	const s = scratchPaths(options.scratchRoot);
-	const login = options.login === "token" ? "token" : "folder";
-	const config = options.login === "token" ? s.config : options.login.folder;
+	const login = claudeBoxLoginKind(options.login);
+	const config = claudeBoxConfigFolder(options.login, s.config);
+	const { folders, cwd } = resolveBoxFoldersAndCwd(options.homeFolders, options.cwd);
+	const guardTools = normalizeSubagentGuardTools(options.subagentGuardTools);
+	const hasHookBinary = Boolean(options.reviewHook) || guardTools.length > 0;
+	if (options.tmpDir !== undefined) {
+		assertClaudeTmpDir(options.tmpDir);
+		if (!folders.includes("/tmp") || options.reviewHook) throw new Error("Invalid Claude tmpDir");
+	}
+	if (options.mcp) {
+		if (!isAbsolute(options.mcp.socketPath) || options.mcp.socketPath.includes("\0"))
+			throw new Error("Invalid Claude MCP socket");
+		if (options.mcp.serverName !== undefined && !MCP_SERVER_NAME.test(options.mcp.serverName))
+			throw new Error("Invalid Claude MCP server name");
+	}
 	const box = [
-		...claudeBoxSystem(s.passwd, s.group),
+		...claudeBoxOwnFiles(s.passwd, s.group, [
+			...["--ro-bind", s.node, `${options.nodeFolder}/node`],
+			...CLAUDE_BOX_HOME_PROGRAMS.flatMap((name) => ["--ro-bind", s.homeProgram, `${CLAUDE_BOX_PATHS.bin}/${name}`]),
+			...options.libraryPrograms.flatMap((path) => ["--ro-bind", "/dev/null", path]),
+		]),
 		"--ro-bind",
 		options.shellSocket,
 		CLAUDE_BOX_PATHS.shellSocket,
+		...(options.mcp
+			? [
+					"--ro-bind",
+					options.mcp.socketPath,
+					CLAUDE_BOX_PATHS.mcpSocket,
+					"--ro-bind",
+					s.homeProgram,
+					CLAUDE_BOX_PATHS.mcpClient,
+					"--ro-bind",
+					s.mcpConfig,
+					CLAUDE_BOX_PATHS.mcpConfig,
+				]
+			: []),
 		"--ro-bind",
 		options.relayPath,
 		options.relayPath,
@@ -414,14 +785,11 @@ export function claudeBoxInvocation(options: {
 		`${CLAUDE_BOX_PATHS.entryPoint}${extname(c.entryPoint)}`,
 		"--ro-bind",
 		c.shellClient,
-		`${CLAUDE_BOX_PATHS.shellPrefix}${extname(c.shellClient)}`,
+		`${CLAUDE_BOX_PATHS.homeClient}${extname(c.shellClient)}`,
 		"--ro-bind",
-		s.prefix,
-		CLAUDE_BOX_PATHS.shellPrefix,
-		"--ro-bind",
-		s.rg,
+		s.homeProgram,
 		`${CLAUDE_BOX_PATHS.searchBin}/rg`,
-		...(options.reviewHook ? ["--ro-bind", s.reviewHook, CLAUDE_BOX_PATHS.reviewHook] : []),
+		...(hasHookBinary ? ["--ro-bind", s.homeProgram, CLAUDE_BOX_PATHS.reviewHook] : []),
 		"--ro-bind",
 		s.settings,
 		CLAUDE_BOX_PATHS.settings,
@@ -433,17 +801,32 @@ export function claudeBoxInvocation(options: {
 		"--bind",
 		s.home,
 		CLAUDE_BOX_PATHS.home,
-		...CLAUDE_BOX_HOME_FOLDERS.flatMap((folder) => ["--bind", `${s.mount}${folder}`, folder]),
+		...folders.flatMap((folder) => ["--bind", `${s.mount}${folder}`, folder]),
 	];
-	for (const [name, value] of Object.entries(claudeBoxEnvironment({ login, extraCa: Boolean(options.extraCa) })))
+	for (const [name, value] of Object.entries(
+		claudeBoxEnvironment({
+			login,
+			extraCa: Boolean(options.extraCa),
+			mcp: options.mcp !== undefined,
+			...(options.tmpDir !== undefined ? { tmpDir: options.tmpDir } : {}),
+			...(options.noAccountMemory ? { noAccountMemory: true as const } : {}),
+			...(options.spending?.maxRetries !== undefined ? { maxRetries: options.spending.maxRetries } : {}),
+		}),
+	))
 		box.push("--setenv", name, value);
 	box.push(
+		"--setenv",
+		"QORPERA_SEALED_PROGRAM",
+		CLAUDE_BOX_PATHS.binary,
+		// WHY: without it the first process is bwrap itself, which any program in the box can start again through /proc/1.
+		"--as-pid-1",
+		"--seccomp",
+		"7",
 		"--chdir",
-		"/company",
-		"--remount-ro",
-		"/",
+		cwd,
+		...["/run", "/dev", "/"].flatMap((folder) => ["--remount-ro", folder]),
 		"--",
-		c.node,
+		`${options.nodeFolder}/node`,
 		`${CLAUDE_BOX_PATHS.entryPoint}${extname(c.entryPoint)}`,
 		options.relayPath,
 		CLAUDE_BOX_PATHS.binary,
@@ -452,6 +835,10 @@ export function claudeBoxInvocation(options: {
 			effort: options.effort,
 			tools: options.tools,
 			systemNote: options.systemNote,
+			mcpConfig: options.mcp !== undefined,
+			partialMessages: login === "key",
+			...(options.spending?.maxBudgetUsd !== undefined ? { maxBudgetUsd: options.spending.maxBudgetUsd } : {}),
+			...(options.resumeSessionId !== undefined ? { resumeSessionId: options.resumeSessionId } : {}),
 		}),
 	);
 	return {
@@ -471,6 +858,8 @@ export function claudeBoxInvocation(options: {
 			s.mount,
 			c.sshfs,
 			claudeBoxMountOptions(options.owner, options.weakening),
+			c.binary,
+			s.noMemoryFiles,
 			"--",
 			c.bwrap,
 			...box,
@@ -478,41 +867,83 @@ export function claudeBoxInvocation(options: {
 	};
 }
 
+export function claudeBoxProblemHere(): Promise<string | null> {
+	return claudeBoxHostProblem({
+		platform: process.platform,
+		architecture: process.arch,
+		isFile: (path) =>
+			stat(path).then(
+				(found) => found.isFile(),
+				() => false,
+			),
+		help: async (program) => (await promisify(execFile)(program, ["--help"], { timeout: 10_000 })).stdout,
+	});
+}
+
 const MAX_PIN_CHECKED = 32;
+const PIN_HASH_CHUNK_BYTES = 1024 * 1024;
 const pinChecked = new Map<string, Promise<void>>();
 
-/** The binary is the pinned build: size and sha-256, once per file this process sees (366 MB). */
-export function checkClaudeCodePin(path: string): Promise<void> {
-	return lstat(path).then((metadata) => {
-		const key = `${path}:${metadata.dev}:${metadata.ino}:${metadata.size}:${metadata.mtimeMs}`;
-		let known = pinChecked.get(key);
-		if (!known) {
-			known = (async (): Promise<void> => {
-				if (metadata.size !== CLAUDE_CODE_PIN.bytes) throw new Error("Claude Code is not the pinned build");
-				const hash = createHash("sha256");
-				for await (const chunk of createReadStream(path)) hash.update(chunk as Buffer);
-				if (hash.digest("hex") !== CLAUDE_CODE_PIN.sha256) throw new Error("Claude Code is not the pinned build");
-			})();
-			pinChecked.set(key, known);
-			while (pinChecked.size > MAX_PIN_CHECKED) pinChecked.delete(pinChecked.keys().next().value as string);
-			known.catch(() => pinChecked.delete(key));
-		}
-		return known;
-	});
+export async function checkClaudeCodePin(path: string, signal?: AbortSignal): Promise<void> {
+	signal?.throwIfAborted();
+	const metadata = await lstat(path, { bigint: true });
+	signal?.throwIfAborted();
+	const key = `${path}:${metadata.dev}:${metadata.ino}:${metadata.size}:${metadata.mtimeNs}:${metadata.ctimeNs}`;
+	let known = pinChecked.get(key);
+	if (!known) {
+		known = (async (): Promise<void> => {
+			if (metadata.size !== BigInt(CLAUDE_CODE_PIN.bytes)) throw new Error("Claude Code is not the pinned build");
+			const hash = createHash("sha256");
+			const stream = createReadStream(path, { highWaterMark: PIN_HASH_CHUNK_BYTES });
+			try {
+				for await (const chunk of stream) {
+					hash.update(chunk as Buffer);
+				}
+			} finally {
+				stream.destroy();
+			}
+			if (hash.digest("hex") !== CLAUDE_CODE_PIN.sha256) throw new Error("Claude Code is not the pinned build");
+		})();
+		pinChecked.set(key, known);
+		while (pinChecked.size > MAX_PIN_CHECKED) pinChecked.delete(pinChecked.keys().next().value as string);
+		known.catch(() => pinChecked.delete(key));
+	}
+	if (!signal) return known;
+	let onAbort: (() => void) | undefined;
+	try {
+		await Promise.race([
+			known,
+			new Promise<never>((_resolve, reject) => {
+				onAbort = () => reject(signal.reason ?? new Error("Aborted"));
+				if (signal.aborted) onAbort();
+				else signal.addEventListener("abort", onAbort, { once: true });
+			}),
+		]);
+	} finally {
+		if (onAbort !== undefined) signal.removeEventListener("abort", onAbort);
+	}
 }
 
 export const CLAUDE_ACTION_REVIEW_MODEL = "haiku";
 const REVIEW_OUTPUT_BYTES = 1024 * 1024;
+const CLAUDE_WARM_REVIEWER_MAX_TURNS = 16;
+const CLAUDE_WARM_REVIEWER_MAX_BYTES = 128 * 1024;
+const CLAUDE_WARM_REVIEWER_MAX_AGE_MS = 5 * 60_000;
 const VERDICT_SCHEMA = (CLOUD_ACTION_REVIEW_SPECIFICATION as { tools: { inputSchema: unknown }[] }).tools[0]
 	?.inputSchema;
 export const CLAUDE_ACTION_REVIEW_ANSWER = `Here you have no tools, and qorpera.review_verdict is not one you can call: your whole reply is its arguments, exactly one JSON object and nothing before or after it, matching this JSON schema: ${JSON.stringify(VERDICT_SCHEMA)}`;
 
-export function claudeReviewerArguments(model: string): string[] {
+function assertClaudeReviewerModel(model: string): void {
 	if (!/^[A-Za-z0-9._:[\]-]{1,128}$/.test(model)) throw new Error("Invalid Claude model");
+}
+
+export function claudeReviewerArguments(model: string): string[] {
+	assertClaudeReviewerModel(model);
 	return [
 		"-p",
 		"--output-format",
-		"json",
+		"stream-json",
+		"--verbose",
 		"--max-turns",
 		"1",
 		"--tools",
@@ -529,9 +960,41 @@ export function claudeReviewerArguments(model: string): string[] {
 	];
 }
 
-export function claudeReviewerVerdict(stdout: string): unknown {
-	const last = stdout.trim().split("\n").at(-1) ?? "";
-	const result = JSON.parse(last) as { type?: unknown; is_error?: unknown; result?: unknown };
+// WHY: Persistent stream-json mode keeps the sandboxed Claude reviewer warm across allowed actions instead of cold-spawning bwrap + node + 366 MB claude per action.
+export function claudeWarmReviewerArguments(model: string): string[] {
+	assertClaudeReviewerModel(model);
+	return [
+		"-p",
+		"--input-format",
+		"stream-json",
+		"--output-format",
+		"stream-json",
+		"--verbose",
+		"--tools",
+		"",
+		"--settings",
+		CLAUDE_BOX_PATHS.settings,
+		"--setting-sources",
+		"user",
+		"--strict-mcp-config",
+		"--system-prompt-file",
+		CLAUDE_BOX_PATHS.systemNote,
+		"--model",
+		model,
+	];
+}
+
+interface ClaudeVerdictResult {
+	type?: unknown;
+	is_error?: unknown;
+	result?: unknown;
+	api_error_status?: unknown;
+}
+
+function parseClaudeVerdictResult(result: ClaudeVerdictResult): unknown {
+	const status = result.api_error_status;
+	if (result.type === "result" && result.is_error === true && typeof status === "number")
+		if (status === 429 || status >= 500) throw new CloudActionReviewBusy();
 	if (result.type !== "result" || result.is_error !== false || typeof result.result !== "string")
 		throw new Error("The reviewer gave no verdict");
 	const text = result.result;
@@ -549,21 +1012,27 @@ function reviewerPaths(root: string) {
 		system: join(root, "system.md"),
 		passwd: join(root, "passwd"),
 		group: join(root, "group"),
+		noChildren: join(root, "no-children.bpf"),
 	};
 }
 
-export function claudeReviewerInvocation(options: {
-	configuration: ClaudeBoxConfiguration;
-	root: string;
-	relayPath: string;
-	login: "token" | { folder: string };
-	extraCa?: string;
-	model: string;
-}): string[] {
+function reviewerInvocationArgs(
+	options: {
+		configuration: ClaudeBoxConfiguration;
+		root: string;
+		relayPath: string;
+		login: ClaudeBoxInvocationLogin;
+		extraCa?: string;
+		model: string;
+		maxRetries?: number;
+		maxBudgetUsd?: number;
+	},
+	claudeArgs: readonly string[],
+): string[] {
 	const c = options.configuration;
 	const r = reviewerPaths(options.root);
 	const args = [
-		...claudeBoxSystem(r.passwd, r.group),
+		...claudeBoxAlone({ passwd: r.passwd, group: r.group, node: c.node, noChildren: r.noChildren }),
 		"--ro-bind",
 		options.relayPath,
 		options.relayPath,
@@ -581,7 +1050,7 @@ export function claudeReviewerInvocation(options: {
 		CLAUDE_BOX_PATHS.systemNote,
 		...(options.extraCa ? ["--ro-bind", options.extraCa, CLAUDE_BOX_PATHS.extraCa] : []),
 		"--bind",
-		options.login === "token" ? r.config : options.login.folder,
+		claudeBoxConfigFolder(options.login, r.config),
 		CLAUDE_BOX_PATHS.config,
 		"--bind",
 		r.home,
@@ -589,8 +1058,15 @@ export function claudeReviewerInvocation(options: {
 		"--tmpfs",
 		"/tmp",
 	];
-	const login = options.login === "token" ? "token" : "folder";
-	for (const [name, value] of Object.entries(claudeBoxEnvironment({ login, extraCa: Boolean(options.extraCa) })))
+	const login = claudeBoxLoginKind(options.login);
+	for (const [name, value] of Object.entries(
+		claudeBoxEnvironment({
+			login,
+			extraCa: Boolean(options.extraCa),
+			ownContextOnly: true,
+			...(options.maxRetries !== undefined ? { maxRetries: options.maxRetries } : {}),
+		}),
+	))
 		args.push("--setenv", name, value);
 	args.push(
 		"--chdir",
@@ -598,133 +1074,602 @@ export function claudeReviewerInvocation(options: {
 		"--remount-ro",
 		"/",
 		"--",
-		c.node,
-		`${CLAUDE_BOX_PATHS.entryPoint}${extname(c.entryPoint)}`,
-		options.relayPath,
-		CLAUDE_BOX_PATHS.binary,
-		...claudeReviewerArguments(options.model),
+		...claudeBoxAloneCommand(c.entryPoint, options.relayPath),
+		...claudeArgs,
+		...claudeBudgetArguments(options.maxBudgetUsd),
 	);
 	return args;
+}
+
+export function claudeReviewerInvocation(options: {
+	configuration: ClaudeBoxConfiguration;
+	root: string;
+	relayPath: string;
+	login: ClaudeBoxInvocationLogin;
+	extraCa?: string;
+	model: string;
+	maxRetries?: number;
+	maxBudgetUsd?: number;
+}): string[] {
+	return reviewerInvocationArgs(options, claudeReviewerArguments(options.model));
+}
+
+export function claudeWarmReviewerInvocation(options: {
+	configuration: ClaudeBoxConfiguration;
+	root: string;
+	relayPath: string;
+	login: ClaudeBoxInvocationLogin;
+	extraCa?: string;
+	model: string;
+	maxRetries?: number;
+	maxBudgetUsd?: number;
+}): string[] {
+	return reviewerInvocationArgs(options, claudeWarmReviewerArguments(options.model));
 }
 
 type ReviewInput = Parameters<CloudActionReviewer["review"]>[0];
 
 export class ClaudeCodeReviewer implements CloudActionReviewer {
 	readonly #run: (input: ReviewInput, signal: AbortSignal) => Promise<unknown>;
+	readonly #onClose?: () => void | Promise<void>;
 	readonly #closing = new AbortController();
-	#queue: Promise<unknown> = Promise.resolve();
+	readonly #maxConcurrency: number;
+	#active = 0;
+	readonly #waiters: (() => void)[] = [];
 	reviews = 0;
 
-	constructor(run: (input: ReviewInput, signal: AbortSignal) => Promise<unknown>) {
+	constructor(
+		run: (input: ReviewInput, signal: AbortSignal) => Promise<unknown>,
+		onClose?: () => void | Promise<void>,
+		maxConcurrency = 1,
+	) {
 		this.#run = run;
+		this.#onClose = onClose;
+		this.#maxConcurrency = Math.max(1, Math.floor(maxConcurrency));
+	}
+
+	#release(): void {
+		const next = this.#waiters.shift();
+		if (next) next();
+		else this.#active = Math.max(0, this.#active - 1);
 	}
 
 	review(input: ReviewInput, signal: AbortSignal): Promise<unknown> {
 		return withAbortScopes([signal, this.#closing.signal], async (both) => {
 			both.throwIfAborted();
-			const wait = this.#queue;
-			let release!: () => void;
-			const mine = new Promise<void>((resolve) => {
-				release = resolve;
-			});
-			this.#queue = wait.then(() => mine);
-			try {
+			if (this.#active < this.#maxConcurrency) {
+				this.#active += 1;
+			} else {
 				await new Promise<void>((resolve, reject) => {
-					const onAbort = () => reject(both.reason);
+					let settled = false;
+					const onGrant = (): void => {
+						if (settled) return;
+						settled = true;
+						both.removeEventListener("abort", onAbort);
+						resolve();
+					};
+					const onAbort = (): void => {
+						if (settled) return;
+						settled = true;
+						const index = this.#waiters.indexOf(onGrant);
+						if (index >= 0) this.#waiters.splice(index, 1);
+						reject(both.reason);
+					};
 					both.addEventListener("abort", onAbort, { once: true });
-					wait.then(
-						() => {
-							both.removeEventListener("abort", onAbort);
-							resolve();
-						},
-						() => {
-							both.removeEventListener("abort", onAbort);
-							resolve();
-						},
-					);
+					this.#waiters.push(onGrant);
 				});
+			}
+			try {
 				both.throwIfAborted();
 				this.reviews += 1;
 				return await this.#run(input, both);
 			} finally {
-				release();
+				this.#release();
 			}
 		});
 	}
 
 	close(): void {
 		this.#closing.abort();
+		void this.#onClose?.();
+	}
+
+	async dispose(): Promise<void> {
+		this.#closing.abort();
+		await this.#onClose?.();
+	}
+}
+
+interface ReviewerRunnerOptions {
+	configuration: ClaudeBoxConfiguration;
+	scratchRoot: string;
+	relayPath?: string;
+	login: ClaudeBoxLogin;
+	proof?: ClaudeCodeBoxOptions["proof"];
+	spawnBox: typeof spawn;
+	maxRetries?: number;
+	keyMeter?: ClaudeKeyMeter;
+}
+
+function reviewerSpending(options: ReviewerRunnerOptions): { maxRetries?: number; maxBudgetUsd?: number } {
+	const maxRetries = options.maxRetries ?? (options.keyMeter ? CLAUDE_KEY_MAX_RETRIES : undefined);
+	const maxBudgetUsd = options.keyMeter?.maxBudgetUsd;
+	return {
+		...(maxRetries !== undefined ? { maxRetries } : {}),
+		...(maxBudgetUsd !== undefined ? { maxBudgetUsd } : {}),
+	};
+}
+
+export function claudeBoxCredentialSource(login: ClaudeBoxLogin): string {
+	return "apiKey" in login ? CLAUDE_KEY_SOURCE : "none";
+}
+
+class ClaudeReviewerCredentialError extends Error {
+	constructor() {
+		super("The reviewer started on another credential");
+	}
+}
+
+class ClaudeReviewerBudgetError extends Error {
+	constructor() {
+		super("The reviewer's budget was older than the key's");
+	}
+}
+
+class ClaudeReviewerReading {
+	readonly #options: ReviewerRunnerOptions;
+	readonly #use: ClaudeKeyProcess | undefined;
+	#started = false;
+
+	constructor(options: ReviewerRunnerOptions) {
+		this.#options = options;
+		this.#use = options.keyMeter?.process("review");
+	}
+
+	line(line: string): ClaudeVerdictResult | undefined {
+		let event: Record<string, unknown>;
+		try {
+			event = JSON.parse(line) as Record<string, unknown>;
+		} catch {
+			return undefined;
+		}
+		if (event.type === "system" && event.subtype === "init") {
+			if (event.apiKeySource !== claudeBoxCredentialSource(this.#options.login))
+				throw new ClaudeReviewerCredentialError();
+			this.#started = true;
+		}
+		const message = (event.message ?? {}) as Record<string, unknown>;
+		if (event.type === "assistant" && typeof message.id === "string" && message.model !== "<synthetic>") {
+			this.#use?.began(message.id, String(message.model), message.usage);
+			this.#use?.said(message.id, claudeSaidLength(message.content));
+		}
+		return event.type === "result" ? event : undefined;
+	}
+
+	async finish(): Promise<void> {
+		await this.#use?.finish();
+	}
+
+	async verdict(result: ClaudeVerdictResult): Promise<unknown> {
+		if (!this.#started) throw new Error("The reviewer gave no verdict");
+		if (!this.#use) return parseClaudeVerdictResult(result);
+		const event = result as Record<string, unknown>;
+		const failure = result.is_error === true ? claudeKeyFailure(event) : null;
+		this.#use.settle(event);
+		this.#use.failed(failure);
+		if (result.is_error === false) this.#use.succeeded();
+		await this.#use.report();
+		if (!failure) return parseClaudeVerdictResult(result);
+		if (failure.kind === "budget") {
+			if (await this.#use.goesOnAfterBudget()) throw new ClaudeReviewerBudgetError();
+			const stop = this.#options.keyMeter?.stop;
+			throw stop
+				? new CloudActionReviewHeld(claudeKeyStopWords(stop.reason))
+				: new Error("The reviewer gave no verdict");
+		}
+		if (failure.kind === "brief" || failure.kind === "outage") throw new CloudActionReviewBusy();
+		throw new CloudActionReviewHeld(claudeKeyFailureWords(failure));
+	}
+}
+
+async function prepareReviewerRoot(root: string, instructions: string, login: ClaudeBoxInvocationLogin): Promise<void> {
+	const uid = process.getuid?.() ?? 0;
+	const gid = process.getgid?.() ?? uid;
+	const r = reviewerPaths(root);
+	await Promise.all([
+		mkdir(r.home, { mode: 0o700 }),
+		writeFile(r.settings, claudeBoxSettings(), { mode: 0o400, flag: "wx" }),
+		writeFile(r.system, `${instructions}\n\n${CLAUDE_ACTION_REVIEW_ANSWER}\n`, { mode: 0o400, flag: "wx" }),
+		writeFile(r.passwd, `claude:x:${uid}:${gid}::${CLAUDE_BOX_PATHS.home}:/bin/bash\n`, {
+			mode: 0o400,
+			flag: "wx",
+		}),
+		writeFile(r.group, `claude:x:${gid}:\n`, { mode: 0o400, flag: "wx" }),
+		writeFile(r.noChildren, claudeBoxNoChildrenFilter(), { mode: 0o400, flag: "wx" }),
+		...(login === "key" ? [mkdir(r.config, { mode: 0o700 })] : []),
+		...(login === "token"
+			? [
+					mkdir(r.config, { mode: 0o700 }).then(() =>
+						writeFile(
+							join(r.config, ".claude.json"),
+							`${JSON.stringify({ hasCompletedOnboarding: true, bypassPermissionsModeAccepted: true })}\n`,
+							{ mode: 0o600, flag: "wx" },
+						),
+					),
+				]
+			: []),
+	]);
+}
+
+export function killClaudeBoxChild(child: ChildProcess | undefined): void {
+	if (child?.pid === undefined || child.exitCode !== null || child.signalCode !== null) return;
+	try {
+		process.kill(-child.pid, "SIGKILL");
+	} catch {
+		child.kill("SIGKILL");
+	}
+}
+
+export async function waitClaudeBoxExit(exited: Promise<void> | undefined): Promise<void> {
+	if (!exited) return;
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	await Promise.race([
+		exited,
+		new Promise<void>((resolve) => {
+			timer = setTimeout(resolve, 5_000);
+			timer.unref();
+		}),
+	]);
+	clearTimeout(timer);
+}
+
+interface WarmClaudeReviewerSession {
+	readonly child: ChildProcess;
+	readonly exited: Promise<void>;
+	readonly root: string;
+	readonly relay?: Awaited<ReturnType<typeof startNativeCodexEgress>>;
+	readonly stdin: Writable;
+	readonly lines: AsyncGenerator<string>;
+	readonly model: string;
+	readonly instructions: string;
+	readonly startedAt: number;
+	readonly getErr: () => string;
+	readonly reading: ClaudeReviewerReading;
+	turns: number;
+	promptBytes: number;
+	overflowed: boolean;
+}
+
+function nextWarmLine(lines: AsyncGenerator<string>, signal: AbortSignal): Promise<IteratorResult<string>> {
+	if (signal.aborted) return Promise.reject(signal.reason);
+	return new Promise<IteratorResult<string>>((resolve, reject) => {
+		const onAbort = () => reject(signal.reason);
+		signal.addEventListener("abort", onAbort, { once: true });
+		lines.next().then(
+			(value) => {
+				signal.removeEventListener("abort", onAbort);
+				resolve(value);
+			},
+			(error) => {
+				signal.removeEventListener("abort", onAbort);
+				reject(error);
+			},
+		);
+	});
+}
+
+// WHY: Reusing one sandboxed Claude reviewer process across allowed actions removes cold per-action spawn overhead while recycling on non-allow verdicts prevents prior refusal/ask context from leaking into subsequent reviews.
+export class WarmClaudeReviewer {
+	readonly #options: ReviewerRunnerOptions;
+	#session: WarmClaudeReviewerSession | undefined;
+	#closing: Promise<void> = Promise.resolve();
+	#closed = false;
+
+	constructor(options: ReviewerRunnerOptions) {
+		this.#options = options;
+	}
+
+	#usable(session: WarmClaudeReviewerSession, input: ReviewInput): boolean {
+		return (
+			session.child.exitCode === null &&
+			session.child.signalCode === null &&
+			!session.overflowed &&
+			!session.stdin.destroyed &&
+			!session.stdin.writableEnded &&
+			session.model === input.model &&
+			session.instructions === input.instructions &&
+			session.turns < CLAUDE_WARM_REVIEWER_MAX_TURNS &&
+			session.promptBytes + Buffer.byteLength(input.prompt) <= CLAUDE_WARM_REVIEWER_MAX_BYTES &&
+			Date.now() - session.startedAt < CLAUDE_WARM_REVIEWER_MAX_AGE_MS
+		);
+	}
+
+	async #closeSession(): Promise<void> {
+		const session = this.#session;
+		this.#session = undefined;
+		if (!session) return;
+		const closing = (async () => {
+			killClaudeBoxChild(session.child);
+			await waitClaudeBoxExit(session.exited);
+			await session.reading.finish();
+			await session.relay?.close().catch(() => undefined);
+			await rm(session.root, { recursive: true, force: true }).catch(() => undefined);
+		})();
+		this.#closing = this.#closing.then(
+			() => closing,
+			() => closing,
+		);
+		await closing;
+	}
+
+	async #start(input: ReviewInput, signal: AbortSignal): Promise<WarmClaudeReviewerSession> {
+		const secret = claudeBoxSecret(this.#options.login);
+		const login = claudeBoxInvocationLogin(this.#options.login);
+		const root = await mkdtemp(join(this.#options.scratchRoot, "rw"));
+		let ownedRelay: Awaited<ReturnType<typeof startNativeCodexEgress>> | undefined;
+		let child: ChildProcess | undefined;
+		let exited: Promise<void> | undefined;
+		try {
+			await prepareReviewerRoot(root, input.instructions, login);
+			let relayPath = this.#options.relayPath;
+			if (!relayPath) {
+				ownedRelay = await startNativeCodexEgress({
+					root,
+					signal,
+					hosts: NATIVE_CLAUDE_CODE_EGRESS_HOSTS,
+					...(this.#options.proof?.transport ? { transport: this.#options.proof.transport } : {}),
+				});
+				relayPath = ownedRelay.path;
+			}
+			signal.throwIfAborted();
+			const launched = this.#options.spawnBox(
+				this.#options.configuration.bwrap,
+				claudeWarmReviewerInvocation({
+					configuration: this.#options.configuration,
+					root,
+					relayPath,
+					login,
+					...(this.#options.proof?.extraCa ? { extraCa: this.#options.proof.extraCa } : {}),
+					model: input.model,
+					...reviewerSpending(this.#options),
+				}),
+				{
+					cwd: root,
+					env: { PATH: "/usr/bin:/bin", LANG: "C.UTF-8" },
+					stdio: ["pipe", "pipe", "pipe", secret !== undefined ? "pipe" : "ignore"],
+					detached: true,
+				},
+			);
+			child = launched;
+			exited = new Promise<void>((resolve) => {
+				launched.once("error", () => resolve());
+				launched.once("close", () => resolve());
+			});
+			const stdio = launched.stdio as unknown as readonly (Readable | Writable | null)[];
+			if (secret !== undefined) giveClaudeBoxSecret(stdio[3] as Writable, secret);
+			const stdin = stdio[0] as Writable;
+			stdin.on("error", () => undefined);
+			let err = "";
+			const stderr = stdio[2] as Readable;
+			stderr.setEncoding("utf8");
+			stderr.on("data", (text: string) => {
+				err = (err + text).slice(-4096);
+			});
+			const stdout = stdio[1] as Readable;
+			stdout.setEncoding("utf8");
+			const session: WarmClaudeReviewerSession = {
+				child: launched,
+				exited,
+				root,
+				...(ownedRelay ? { relay: ownedRelay } : {}),
+				stdin,
+				lines: claudeBoxStdoutLines(
+					stdout as AsyncIterable<string>,
+					undefined,
+					() => {
+						session.overflowed = true;
+						killClaudeBoxChild(launched);
+					},
+					REVIEW_OUTPUT_BYTES,
+				),
+				model: input.model,
+				instructions: input.instructions,
+				startedAt: Date.now(),
+				getErr: () => err,
+				reading: new ClaudeReviewerReading(this.#options),
+				turns: 0,
+				promptBytes: 0,
+				overflowed: false,
+			};
+			return session;
+		} catch (error) {
+			killClaudeBoxChild(child);
+			await waitClaudeBoxExit(exited);
+			await ownedRelay?.close().catch(() => undefined);
+			await rm(root, { recursive: true, force: true }).catch(() => undefined);
+			throw error;
+		}
+	}
+
+	async review(input: ReviewInput, signal: AbortSignal): Promise<unknown> {
+		signal.throwIfAborted();
+		if (this.#closed) throw new Error("The reviewer is closed");
+		let wasReused = false;
+		let sawResult = false;
+		let lastLine = "";
+		let errTail = "";
+		try {
+			if (!this.#session || !this.#usable(this.#session, input)) {
+				await this.#closeSession();
+				if (this.#closed) throw new Error("The reviewer is closed");
+				this.#session = await this.#start(input, signal);
+			} else {
+				wasReused = true;
+			}
+			const session = this.#session;
+			const turnLine = `${JSON.stringify({ type: "user", message: { role: "user", content: input.prompt } })}\n`;
+			await new Promise<void>((resolve, reject) => {
+				const onAbort = () => reject(signal.reason);
+				signal.addEventListener("abort", onAbort, { once: true });
+				session.stdin.write(turnLine, (error) => {
+					signal.removeEventListener("abort", onAbort);
+					if (error) reject(error);
+					else resolve();
+				});
+			});
+			while (true) {
+				const next = await nextWarmLine(session.lines, signal);
+				if (next.done) break;
+				const line = next.value.trim();
+				if (!line) continue;
+				lastLine = line;
+				const parsed = session.reading.line(line);
+				if (!parsed) continue;
+				sawResult = true;
+				errTail = session.getErr();
+				const verdict = await session.reading.verdict(parsed);
+				session.turns += 1;
+				session.promptBytes += Buffer.byteLength(input.prompt);
+				const isAllow =
+					verdict !== null &&
+					typeof verdict === "object" &&
+					!Array.isArray(verdict) &&
+					(verdict as { decision?: unknown }).decision === "allow";
+				if (
+					!isAllow ||
+					session.turns >= CLAUDE_WARM_REVIEWER_MAX_TURNS ||
+					session.promptBytes >= CLAUDE_WARM_REVIEWER_MAX_BYTES ||
+					Date.now() - session.startedAt >= CLAUDE_WARM_REVIEWER_MAX_AGE_MS
+				)
+					await this.#closeSession();
+				return verdict;
+			}
+			errTail = session.getErr();
+			throw new Error("The reviewer gave no verdict");
+		} catch (error) {
+			await this.#closeSession();
+			if (error instanceof ClaudeReviewerBudgetError && !signal.aborted && !this.#closed)
+				return await this.review(input, signal);
+			if (
+				signal.aborted ||
+				this.#closed ||
+				error instanceof ClaudeReviewerCredentialError ||
+				error instanceof CloudActionReviewBusy ||
+				error instanceof CloudActionReviewHeld
+			)
+				throw error;
+			// WHY: Fall back once to single-shot cold review when the warm stream exits early or a reused session fails.
+			if (!sawResult || wasReused) return await runClaudeReviewer(this.#options, input, signal);
+			console.error("The Claude Code warm reviewer gave no verdict");
+			this.#options.proof?.onReviewerFailure?.(withoutClaudeKeys(`${errTail}\n${lastLine.slice(-2000)}`));
+			throw error;
+		}
+	}
+
+	async close(): Promise<void> {
+		this.#closed = true;
+		await this.#closeSession();
+		await this.#closing;
+	}
+}
+
+export class WarmClaudeReviewerPool {
+	readonly #options: ReviewerRunnerOptions;
+	readonly #idle: WarmClaudeReviewer[] = [];
+	readonly #all = new Set<WarmClaudeReviewer>();
+	#closed = false;
+
+	constructor(options: ReviewerRunnerOptions) {
+		this.#options = options;
+	}
+
+	async review(input: ReviewInput, signal: AbortSignal): Promise<unknown> {
+		signal.throwIfAborted();
+		if (this.#closed) throw new Error("The reviewer is closed");
+		const stop = this.#options.keyMeter?.stop;
+		if (stop) throw new CloudActionReviewHeld(claudeKeyStopWords(stop.reason));
+		let worker = this.#idle.pop();
+		if (!worker) {
+			worker = new WarmClaudeReviewer(this.#options);
+			this.#all.add(worker);
+		}
+		try {
+			return await worker.review(input, signal);
+		} finally {
+			if (this.#closed) {
+				this.#all.delete(worker);
+				await worker.close().catch(() => undefined);
+			} else {
+				this.#idle.push(worker);
+			}
+		}
+	}
+
+	async close(): Promise<void> {
+		this.#closed = true;
+		this.#idle.length = 0;
+		const workers = [...this.#all];
+		this.#all.clear();
+		await Promise.all(workers.map((worker) => worker.close().catch(() => undefined)));
 	}
 }
 
 async function runClaudeReviewer(
-	options: {
-		configuration: ClaudeBoxConfiguration;
-		scratchRoot: string;
-		login: ClaudeBoxLogin;
-		proof?: ClaudeCodeBoxOptions["proof"];
-		spawnBox: typeof spawn;
-	},
+	options: ReviewerRunnerOptions,
 	input: ReviewInput,
 	signal: AbortSignal,
 ): Promise<unknown> {
-	const uid = process.getuid?.() ?? 0;
-	const gid = process.getgid?.() ?? uid;
-	const token = "token" in options.login ? options.login.token : undefined;
+	for (;;) {
+		try {
+			return await runClaudeReviewerOnce(options, input, signal);
+		} catch (error) {
+			if (!(error instanceof ClaudeReviewerBudgetError)) throw error;
+			signal.throwIfAborted();
+		}
+	}
+}
+
+async function runClaudeReviewerOnce(
+	options: ReviewerRunnerOptions,
+	input: ReviewInput,
+	signal: AbortSignal,
+): Promise<unknown> {
+	const secret = claudeBoxSecret(options.login);
+	const login = claudeBoxInvocationLogin(options.login);
 	const root = await mkdtemp(join(options.scratchRoot, "r"));
-	let relay: Awaited<ReturnType<typeof startNativeCodexEgress>> | undefined;
+	let ownedRelay: Awaited<ReturnType<typeof startNativeCodexEgress>> | undefined;
 	let child: ChildProcess | undefined;
 	let exited: Promise<void> | undefined;
-	const kill = (): void => {
-		if (child?.pid === undefined || child.exitCode !== null || child.signalCode !== null) return;
-		try {
-			process.kill(-child.pid, "SIGKILL");
-		} catch {
-			child.kill("SIGKILL");
-		}
-	};
+	const kill = (): void => killClaudeBoxChild(child);
+	const reading = new ClaudeReviewerReading(options);
 	try {
-		const r = reviewerPaths(root);
-		await mkdir(r.home, { mode: 0o700 });
-		await writeFile(r.settings, claudeBoxSettings(), { mode: 0o400, flag: "wx" });
-		await writeFile(r.system, `${input.instructions}\n\n${CLAUDE_ACTION_REVIEW_ANSWER}\n`, {
-			mode: 0o400,
-			flag: "wx",
-		});
-		await writeFile(r.passwd, `claude:x:${uid}:${gid}::${CLAUDE_BOX_PATHS.home}:/bin/bash\n`, {
-			mode: 0o400,
-			flag: "wx",
-		});
-		await writeFile(r.group, `claude:x:${gid}:\n`, { mode: 0o400, flag: "wx" });
-		if (token !== undefined) {
-			await mkdir(r.config, { mode: 0o700 });
-			await writeFile(
-				join(r.config, ".claude.json"),
-				`${JSON.stringify({ hasCompletedOnboarding: true, bypassPermissionsModeAccepted: true })}\n`,
-				{ mode: 0o600, flag: "wx" },
-			);
+		await prepareReviewerRoot(root, input.instructions, login);
+		let relayPath = options.relayPath;
+		if (!relayPath) {
+			ownedRelay = await startNativeCodexEgress({
+				root,
+				signal,
+				hosts: NATIVE_CLAUDE_CODE_EGRESS_HOSTS,
+				...(options.proof?.transport ? { transport: options.proof.transport } : {}),
+			});
+			relayPath = ownedRelay.path;
 		}
-		relay = await startNativeCodexEgress({
-			root,
-			signal,
-			hosts: NATIVE_CLAUDE_CODE_EGRESS_HOSTS,
-			...(options.proof?.transport ? { transport: options.proof.transport } : {}),
-		});
 		signal.throwIfAborted();
 		const launched = options.spawnBox(
 			options.configuration.bwrap,
 			claudeReviewerInvocation({
 				configuration: options.configuration,
 				root,
-				relayPath: relay.path,
-				login: token !== undefined ? "token" : { folder: (options.login as { folder: string }).folder },
+				relayPath,
+				login,
 				...(options.proof?.extraCa ? { extraCa: options.proof.extraCa } : {}),
 				model: input.model,
+				...reviewerSpending(options),
 			}),
 			{
 				cwd: root,
 				env: { PATH: "/usr/bin:/bin", LANG: "C.UTF-8" },
-				stdio: ["pipe", "pipe", "pipe", token !== undefined ? "pipe" : "ignore"],
+				stdio: ["pipe", "pipe", "pipe", secret !== undefined ? "pipe" : "ignore"],
 				detached: true,
 			},
 		);
@@ -735,11 +1680,7 @@ async function runClaudeReviewer(
 		});
 		signal.addEventListener("abort", kill, { once: true });
 		const stdio = launched.stdio as unknown as readonly (Readable | Writable | null)[];
-		if (token !== undefined) {
-			const tokenPipe = stdio[3] as Writable;
-			tokenPipe.on("error", () => undefined);
-			tokenPipe.end(token);
-		}
+		if (secret !== undefined) giveClaudeBoxSecret(stdio[3] as Writable, secret);
 		const stdin = stdio[0] as Writable;
 		stdin.on("error", () => undefined);
 		stdin.end(input.prompt);
@@ -758,33 +1699,34 @@ async function runClaudeReviewer(
 		await exited;
 		signal.throwIfAborted();
 		try {
-			return claudeReviewerVerdict(out);
+			let result: ClaudeVerdictResult | undefined;
+			for (const line of out.split("\n")) result = reading.line(line) ?? result;
+			if (!result) throw new Error("The reviewer gave no verdict");
+			return await reading.verdict(result);
 		} catch (error) {
+			if (
+				error instanceof CloudActionReviewBusy ||
+				error instanceof CloudActionReviewHeld ||
+				error instanceof ClaudeReviewerBudgetError
+			)
+				throw error;
 			console.error(`The Claude Code reviewer gave no verdict (exit ${launched.exitCode ?? launched.signalCode})`);
-			options.proof?.onReviewerFailure?.(`${err}\n${out.slice(-2000)}`);
+			options.proof?.onReviewerFailure?.(withoutClaudeKeys(`${err}\n${out.slice(-2000)}`));
 			throw error;
 		}
 	} finally {
 		signal.removeEventListener("abort", kill);
 		kill();
-		if (exited) {
-			let timer: ReturnType<typeof setTimeout> | undefined;
-			await Promise.race([
-				exited,
-				new Promise<void>((resolve) => {
-					timer = setTimeout(resolve, 5_000);
-					timer.unref();
-				}),
-			]);
-			clearTimeout(timer);
-		}
-		await relay?.close().catch(() => undefined);
+		await waitClaudeBoxExit(exited);
+		await reading.finish();
+		await ownedRelay?.close().catch(() => undefined);
 		await rm(root, { recursive: true, force: true }).catch(() => undefined);
 	}
 }
 
-/** How long closing the box waits for the session's close in SQL (as CLOUD_HOME_CLOSE_MS). */
 const CLAUDE_BOX_CLOSE_MS = 5_000;
+const MOUNT_RMDIR_RETRIES = 10;
+const MOUNT_RMDIR_DELAY_MS = 50;
 export const CLAUDE_BOX_MAX_STDOUT_LINE_CHARS = 16 * 1024 * 1024;
 
 export async function* claudeBoxStdoutLines(
@@ -793,80 +1735,82 @@ export async function* claudeBoxStdoutLines(
 	onOverflow?: () => void,
 	maxLineChars = CLAUDE_BOX_MAX_STDOUT_LINE_CHARS,
 ): AsyncGenerator<string> {
-	let rest = "";
+	let parts: string[] = [];
+	let partLen = 0;
 	for await (const chunk of stdout) {
-		const scanFrom = rest.length;
-		rest += chunk;
 		let start = 0;
-		let end = rest.indexOf("\n", scanFrom);
+		let end = chunk.indexOf("\n", start);
 		while (end >= 0) {
-			const line = rest.slice(start, end);
-			if (line.length > maxLineChars) {
+			const tail = chunk.slice(start, end);
+			const length = partLen + tail.length;
+			if (length > maxLineChars) {
 				onOverflow?.();
 				return;
 			}
+			const line = parts.length === 0 ? tail : `${parts.join("")}${tail}`;
+			parts = [];
+			partLen = 0;
 			onLine?.(line);
 			yield line;
 			start = end + 1;
-			end = rest.indexOf("\n", start);
+			end = chunk.indexOf("\n", start);
 		}
-		if (start > 0) rest = rest.slice(start);
-		if (rest.length > maxLineChars) {
-			onOverflow?.();
-			return;
+		if (start < chunk.length) {
+			const tail = start === 0 ? chunk : chunk.slice(start);
+			partLen += tail.length;
+			if (partLen > maxLineChars) {
+				onOverflow?.();
+				return;
+			}
+			parts.push(tail);
 		}
 	}
-	if (rest) {
-		if (rest.length > maxLineChars) {
+	if (partLen > 0) {
+		if (partLen > maxLineChars) {
 			onOverflow?.();
 			return;
 		}
-		onLine?.(rest);
-		yield rest;
+		const line = parts.length === 1 ? parts[0]! : parts.join("");
+		onLine?.(line);
+		yield line;
 	}
 }
 
-/** One piece of the SFTP stream as a channel line (C1's contract: standard base64, at most 768 KiB a piece). */
 const SFTP_PIECE = 768 * 1024;
 
-/** A started box. */
 export interface ClaudeCodeBox {
-	/** Claude Code's stream-json lines, as they come. */
 	readonly lines: AsyncIterable<string>;
-	/** Resolves with the box's exit code when it ends (Claude Code's, or the stage's 70 when the home did not mount). */
 	readonly exited: Promise<number>;
-	/** Claude Code's stderr and the stage's, bounded, for the host's journal. */
 	readonly stderr: () => string;
 	readonly overflowed?: () => boolean;
 	readonly shell: CloudClaudeHomeShell;
 	readonly files?: CloudClaudeFilesGate;
 	readonly reviewer?: ClaudeCodeReviewer;
-	/** Ends the box, the mount, both channels and the egress relay; removes the box's own folders. Idempotent. */
 	close(): Promise<void>;
 }
 
-/** What starting one run's box takes. */
 export interface ClaudeCodeBoxOptions {
 	configuration?: ClaudeBoxConfiguration;
-	/** The run's private scratch root (this account's, mode 0700), made for this run and removed by the caller. */
 	scratchRoot: string;
 	login: ClaudeBoxLogin;
-	/** The home: its channels and the one session that authorizes both (C1's contract: a second id for the same run
-	 * on the same boot supersedes the first in SQL, so the caller makes ONE id per run and boot and passes it here). */
 	channel: CloudClaudeHomeChannel;
 	sessionId: string;
 	machineId: string;
-	/** Closes the session in SQL (`qorpera_close_home_session`), called once by `close()` after both channels are
-	 * closed: "stopped" when the run's signal ended it, "ended" otherwise. As Codex's home does (cloud-codex-home.ts). */
 	endSession?: (sessionId: string, reason: "ended" | "stopped") => Promise<void>;
-	/** What the model is asked; Claude Code reads it on stdin. */
 	prompt: string;
-	/** A short note appended to Claude Code's own system prompt (at most 16 KiB), read-only in the box. */
 	systemNote?: string;
 	model?: string;
 	effort?: string;
-	/** The tools Claude Code offers, no others (default and slice 1: CLAUDE_BOX_TOOLS). */
 	tools?: readonly ClaudeBoxTool[];
+	homeFolders?: readonly string[];
+	cwd?: string;
+	shellBaseEnv?: Readonly<Record<string, string>>;
+	mcp?: { readonly socketPath: string; readonly serverName?: string };
+	subagentGuardTools?: readonly string[];
+	tmpDir?: string;
+	noAccountMemory?: true;
+	resumeSessionId?: string;
+	keyMeter?: ClaudeKeyMeter;
 	signal: AbortSignal;
 	review?: {
 		readonly gate: CloudCodexHomeReview;
@@ -874,21 +1818,16 @@ export interface ClaudeCodeBoxOptions {
 		readonly attach: (reviewer: CloudActionReviewer | undefined) => void;
 	};
 	pictures?: CloudClaudePictures;
-	/** Proofs only: the egress transport (as startNativeCodexEgress takes it), a CA file the box trusts for the stub's
-	 * TLS, and the positive controls' weaker set-ups. */
 	proof?: {
 		transport?: NativeEgressTransport;
 		extraCa?: string;
 		weakening?: ClaudeBoxProofWeakening;
+		libraryPrograms?: () => Promise<string[]>;
 		onLone?: (change: ClaudeFileChange) => void;
 		onReviewerFailure?: (stderr: string) => void;
 	};
 }
 
-/**
- * Starts one run's Claude Code box beside its home. No fallback: a part that is not root's, not the pin, a channel that
- * will not open or a mount that fails ends the start, and nothing of the box runs outside it.
- */
 export async function launchClaudeCodeBox(options: ClaudeCodeBoxOptions): Promise<ClaudeCodeBox> {
 	const configuration = options.configuration ?? CLAUDE_BOX_CONFIGURATION;
 	let stage: ClaudeBoxStartStage = "platform";
@@ -906,23 +1845,18 @@ export async function launchClaudeCodeBox(options: ClaudeCodeBoxOptions): Promis
 			configuration.sshfs,
 			configuration.bwrap,
 			configuration.node,
+			CLAUDE_BOX_SETPRIV,
 			...(options.proof?.extraCa ? [options.proof.extraCa] : []),
 		])
 			await rootOwnedFile(file);
 		stage = "pin";
-		await checkClaudeCodePin(configuration.binary);
+		await checkClaudeCodePin(configuration.binary, options.signal);
 	} catch (error) {
 		throw claudeBoxStartFailure(error, stage);
 	}
 	return startClaudeCodeBox({ ...options, configuration }, spawn);
 }
 
-/**
- * The start itself, once launchClaudeCodeBox has checked every part (root's, the pin).
- *
- * @internal Exported for the tests alone, which give it a stand-in for the box's process. A run starts its box with
- * launchClaudeCodeBox: this function checks neither whose the parts are nor that Claude Code is the pinned build.
- */
 export async function startClaudeCodeBox(
 	options: ClaudeCodeBoxOptions & { configuration: ClaudeBoxConfiguration },
 	spawnBox: typeof spawn,
@@ -935,73 +1869,76 @@ export async function startClaudeCodeBox(
 	}
 }
 
+async function removeMountDir(mountPath: string): Promise<void> {
+	for (let attempt = 0; attempt < MOUNT_RMDIR_RETRIES; attempt += 1) {
+		try {
+			await rmdir(mountPath);
+			return;
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (code === "ENOENT") return;
+			if ((code === "EBUSY" || code === "ENOTEMPTY") && attempt + 1 < MOUNT_RMDIR_RETRIES) {
+				await delay(MOUNT_RMDIR_DELAY_MS * (attempt + 1));
+				continue;
+			}
+			return;
+		}
+	}
+}
+
 async function startBox(
 	options: ClaudeCodeBoxOptions & { configuration: ClaudeBoxConfiguration },
 	spawnBox: typeof spawn,
 	progress: { stage: ClaudeBoxStartStage },
 ): Promise<ClaudeCodeBox> {
-	// Said again here, where the account is used: the box's own account is this process's, never root's (review r2, F1).
 	const uid = process.getuid?.();
 	if (process.platform !== "linux" || !uid) throw new Error("The Claude Code box needs unprivileged Linux");
 	options.signal.throwIfAborted();
 	progress.stage = "arguments";
 	const configuration = options.configuration;
 	const login = options.login;
-	const token = "token" in login ? login.token : undefined;
-	if (token !== undefined && !/^[\x21-\x7e]{1,16384}$/.test(token)) throw new Error("Invalid Claude sign-in token");
-	// The model and the tools are checked before anything of the home opens: a start that fails on them has used
-	// nothing of the caller's one session (review r2, F3).
-	claudeBoxArguments({ model: options.model, effort: options.effort, tools: options.tools });
-	if (options.systemNote !== undefined && (!options.systemNote || Buffer.byteLength(options.systemNote) > 16_384))
+	const secret = claudeBoxSecret(login);
+	claudeBoxArguments({
+		model: options.model,
+		effort: options.effort,
+		tools: options.tools,
+		mcpConfig: options.mcp !== undefined,
+		...(options.resumeSessionId !== undefined ? { resumeSessionId: options.resumeSessionId } : {}),
+	});
+	const { folders } = resolveBoxFoldersAndCwd(options.homeFolders, options.cwd);
+	const guardTools = normalizeSubagentGuardTools(options.subagentGuardTools);
+	const guardToolSet = new Set(guardTools);
+	if (options.mcp) {
+		if (!isAbsolute(options.mcp.socketPath) || options.mcp.socketPath.includes("\0"))
+			throw new Error("Invalid Claude MCP socket");
+		if (options.mcp.serverName !== undefined && !MCP_SERVER_NAME.test(options.mcp.serverName))
+			throw new Error("Invalid Claude MCP server name");
+	}
+	if (options.tmpDir !== undefined) {
+		assertClaudeTmpDir(options.tmpDir);
+		if (!folders.includes("/tmp") || options.review !== undefined) throw new Error("Invalid Claude tmpDir");
+	}
+	if (
+		options.systemNote !== undefined &&
+		(!options.systemNote || Buffer.byteLength(options.systemNote) > CLAUDE_BOX_SYSTEM_NOTE_MAX_BYTES)
+	)
 		throw new Error("Invalid Claude system note");
+	progress.stage = "parts";
+	const libraryPrograms = await (options.proof?.libraryPrograms ?? libraryProgramsHere)();
 	progress.stage = "scratch";
 	await privateDirectory(options.scratchRoot);
 	progress.stage = "socket-path";
 	for (const path of claudeBoxSocketPaths(options.scratchRoot)) assertNativeSocketPath(path, "The Claude Code box's");
+	if (options.mcp) assertNativeSocketPath(options.mcp.socketPath, "The Claude Code box's MCP");
 	progress.stage = "scratch";
-	if ("folder" in login) {
+	if ("folder" in login && login.folder !== undefined) {
 		if (!isAbsolute(login.folder) || login.folder.startsWith(`${options.scratchRoot}/`))
 			throw new Error("Invalid Claude login folder");
 		await privateDirectory(login.folder);
 	}
 	const s = scratchPaths(options.scratchRoot);
-	for (const folder of [s.config, s.home, s.mount]) await mkdir(folder, { mode: 0o700 });
 	const gid = process.getgid?.() ?? uid;
 	const review = options.review;
-	await writeFile(s.settings, claudeBoxSettings(options.proof?.weakening, { reviewHook: review !== undefined }), {
-		mode: 0o400,
-		flag: "wx",
-	});
-	if (options.systemNote !== undefined) await writeFile(s.systemNote, options.systemNote, { mode: 0o400, flag: "wx" });
-	await writeFile(s.passwd, `claude:x:${uid}:${gid}::${CLAUDE_BOX_PATHS.home}:/bin/bash\n`, {
-		mode: 0o400,
-		flag: "wx",
-	});
-	await writeFile(s.group, `claude:x:${gid}:\n`, { mode: 0o400, flag: "wx" });
-	await writeFile(
-		s.prefix,
-		`#!/bin/sh\nexec ${configuration.node} ${CLAUDE_BOX_PATHS.shellPrefix}${extname(configuration.shellClient)} "$@"\n`,
-		{ mode: 0o500, flag: "wx" },
-	);
-	await writeFile(
-		s.rg,
-		`#!/bin/sh\nexec ${configuration.node} ${CLAUDE_BOX_PATHS.shellPrefix}${extname(configuration.shellClient)} --rg "$@"\n`,
-		{ mode: 0o500, flag: "wx" },
-	);
-	if (review)
-		await writeFile(
-			s.reviewHook,
-			`#!/bin/sh\nexec ${configuration.node} ${CLAUDE_BOX_PATHS.shellPrefix}${extname(configuration.shellClient)} --hook\n`,
-			{ mode: 0o500, flag: "wx" },
-		);
-	// Claude Code's own first-run state for a box of its own; a login folder is the caller's and is left as it is.
-	if (token !== undefined)
-		await writeFile(
-			join(s.config, ".claude.json"),
-			`${JSON.stringify({ hasCompletedOnboarding: true, bypassPermissionsModeAccepted: true })}\n`,
-			{ mode: 0o600, flag: "wx" },
-		);
-
 	const controller = new AbortController();
 	const onParentAbort = (): void => controller.abort(options.signal.reason);
 	if (options.signal.aborted) onParentAbort();
@@ -1009,8 +1946,6 @@ async function startBox(
 	const signal = controller.signal;
 	const cleanups: (() => Promise<void>)[] = [];
 	let closing: Promise<void> | undefined;
-	// Whether a channel of the session ever opened: only then is there a session for SQL to close. A launch that failed
-	// before leaves the caller's id unused, to start again with (review round 1, F3).
 	let filesOpened = false;
 	let shellOf: CloudClaudeHomeShell | undefined;
 	let gate: CloudClaudeFilesGate | undefined;
@@ -1020,7 +1955,6 @@ async function startBox(
 			options.signal.removeEventListener("abort", onParentAbort);
 			controller.abort();
 			for (const cleanup of cleanups.reverse()) await cleanup().catch(() => undefined);
-			// Both channels are closed now; then the one session that authorized them, if one ever opened.
 			if (options.endSession && (filesOpened || (shellOf?.counts.channels ?? 0) > 0)) {
 				let endTimer: ReturnType<typeof setTimeout> | undefined;
 				await Promise.race([
@@ -1034,7 +1968,6 @@ async function startBox(
 				]);
 				clearTimeout(endTimer);
 			}
-			// The box's own folders: transcripts, Claude Code's state, its big outputs. Never the caller's login folder.
 			for (const path of [
 				s.config,
 				s.home,
@@ -1042,28 +1975,84 @@ async function startBox(
 				s.systemNote,
 				s.passwd,
 				s.group,
-				s.prefix,
-				s.rg,
-				s.reviewHook,
+				s.node,
+				s.homeProgram,
+				s.noMemoryFiles,
+				s.mcpConfig,
 			])
 				await rm(path, { recursive: true, force: true }).catch(() => undefined);
-			// The mount point stays empty in this namespace (the mount lives in the box's): only an empty folder goes.
-			await rmdir(s.mount).catch(() => undefined);
+			// WHY: Only remove s.mount once empty so a lingering FUSE mount inside the child namespace is never recursively walked.
+			await removeMountDir(s.mount);
 		})();
 		return closing;
 	};
 	try {
-		// The shell: one exec channel, opened on the first command.
+		for (const folder of [s.config, s.home, s.mount]) await mkdir(folder, { mode: 0o700 });
+		await writeFile(
+			s.settings,
+			claudeBoxSettings(options.proof?.weakening, {
+				reviewHook: review !== undefined,
+				...(guardTools.length > 0 ? { subagentGuardTools: guardTools } : {}),
+			}),
+			{
+				mode: 0o400,
+				flag: "wx",
+			},
+		);
+		if (options.systemNote !== undefined)
+			await writeFile(s.systemNote, options.systemNote, { mode: 0o400, flag: "wx" });
+		await writeFile(s.passwd, `claude:x:${uid}:${gid}::${CLAUDE_BOX_PATHS.home}:/bin/bash\n`, {
+			mode: 0o400,
+			flag: "wx",
+		});
+		await writeFile(s.group, `claude:x:${gid}:\n`, { mode: 0o400, flag: "wx" });
+		// WHY: a program its own account cannot read is closed to its children: they cannot start it through /proc.
+		await writeFile(s.noMemoryFiles, claudeBoxNoMemoryFilesFilter(), { mode: 0o400, flag: "wx" });
+		await copyFile(configuration.node, s.node, constants.COPYFILE_FICLONE | constants.COPYFILE_EXCL);
+		await chmod(s.node, 0o111);
+		const nodeFolder = `/opt/qorpera/${randomBytes(16).toString("hex")}`;
+		await writeFile(
+			s.homeProgram,
+			claudeBoxHomeProgram(
+				`${nodeFolder}/node`,
+				`${CLAUDE_BOX_PATHS.homeClient}${extname(configuration.shellClient)}`,
+			),
+			{ mode: 0o555, flag: "wx" },
+		);
+		if (options.mcp) {
+			const serverName = options.mcp.serverName ?? "qorpera";
+			await writeFile(
+				s.mcpConfig,
+				`${JSON.stringify({
+					mcpServers: {
+						[serverName]: { type: "stdio", command: CLAUDE_BOX_PATHS.mcpClient, args: [] },
+					},
+				})}\n`,
+				{ mode: 0o400, flag: "wx" },
+			);
+		}
+		if ("token" in login)
+			await writeFile(
+				join(s.config, ".claude.json"),
+				`${JSON.stringify({ hasCompletedOnboarding: true, bypassPermissionsModeAccepted: true })}\n`,
+				{ mode: 0o600, flag: "wx" },
+			);
 		const shell = new CloudClaudeHomeShell({
 			channel: options.channel,
 			sessionId: options.sessionId,
 			machineId: options.machineId,
 			signal,
+			...(options.shellBaseEnv ? { baseEnv: options.shellBaseEnv } : {}),
 			...(options.pictures ? { pictures: options.pictures } : {}),
-			...(review
+			...(review ? { review: { gate: review.gate, machine: review.machine } } : {}),
+			...(review || guardTools.length > 0
 				? {
-						review: { gate: review.gate, machine: review.machine },
 						hook: async (text: string, hookSignal: AbortSignal, realPath?: string) => {
+							if (guardToolSet.size > 0) {
+								const guard = cloudClaudeSubagentTerminalToolGuard(text, guardToolSet);
+								if (guard.matched) return guard.refusal;
+							}
+							if (!review) return CLAUDE_REVIEW_FAILED;
 							const call = cloudClaudeFileCall(text, realPath);
 							if (!call) return CLAUDE_FILE_UNREADABLE;
 							return gate ? await gate.admit(call, hookSignal) : CLAUDE_FILE_UNACCOUNTED;
@@ -1075,7 +2064,6 @@ async function startBox(
 		await shell.listen(options.scratchRoot);
 		shellOf = shell;
 		cleanups.push(() => shell.close());
-		// The files: the sftp channel of the same session, open before sshfs says its first word.
 		progress.stage = "files-channel";
 		const files: CloudClaudeHomeStream = await options.channel.open(
 			{ sessionId: options.sessionId, machineId: options.machineId, kind: "sftp" },
@@ -1092,24 +2080,25 @@ async function startBox(
 		});
 		cleanups.push(() => relay.close());
 		if (review) {
-			const made = new ClaudeCodeReviewer((input, reviewSignal) =>
-				runClaudeReviewer(
-					{
-						configuration,
-						scratchRoot: options.scratchRoot,
-						login,
-						...(options.proof ? { proof: options.proof } : {}),
-						spawnBox,
-					},
-					input,
-					reviewSignal,
-				),
+			const warmPool = new WarmClaudeReviewerPool({
+				configuration,
+				scratchRoot: options.scratchRoot,
+				relayPath: relay.path,
+				login: "apiKey" in login ? { apiKey: login.apiKey } : login,
+				...(options.proof ? { proof: options.proof } : {}),
+				spawnBox,
+				...(options.keyMeter ? { keyMeter: options.keyMeter } : {}),
+			});
+			const made = new ClaudeCodeReviewer(
+				(input, reviewSignal) => warmPool.review(input, reviewSignal),
+				() => warmPool.close(),
+				CLAUDE_WARM_REVIEWER_CONCURRENCY,
 			);
 			reviewer = made;
 			review.attach(made);
 			cleanups.push(async () => {
 				review.attach(undefined);
-				made.close();
+				await made.dispose();
 			});
 		}
 		signal.throwIfAborted();
@@ -1120,7 +2109,8 @@ async function startBox(
 			relayPath: relay.path,
 			shellSocket: shell.socketPath,
 			owner: { uid, gid },
-			login: token !== undefined ? "token" : { folder: (login as { folder: string }).folder },
+			login: claudeBoxInvocationLogin(login),
+			...(options.keyMeter ? { spending: claudeKeySpending(options.keyMeter) } : {}),
 			weakening: options.proof?.weakening,
 			extraCa: options.proof?.extraCa,
 			model: options.model,
@@ -1128,14 +2118,22 @@ async function startBox(
 			tools: options.tools,
 			systemNote: options.systemNote !== undefined,
 			reviewHook: review !== undefined,
+			nodeFolder,
+			libraryPrograms,
+			...(guardTools.length > 0 ? { subagentGuardTools: guardTools } : {}),
+			...(options.homeFolders ? { homeFolders: options.homeFolders } : {}),
+			...(options.cwd ? { cwd: options.cwd } : {}),
+			...(options.mcp ? { mcp: options.mcp } : {}),
+			...(options.tmpDir !== undefined ? { tmpDir: options.tmpDir } : {}),
+			...(options.noAccountMemory ? { noAccountMemory: true as const } : {}),
+			...(options.resumeSessionId !== undefined ? { resumeSessionId: options.resumeSessionId } : {}),
 		});
 		const child = spawnBox(invocation.command, invocation.args, {
 			cwd: options.scratchRoot,
 			env: { PATH: "/usr/bin:/bin", LANG: "C.UTF-8" },
-			stdio: ["pipe", "pipe", "pipe", token !== undefined ? "pipe" : "ignore", "pipe", "pipe"],
+			stdio: ["pipe", "pipe", "pipe", secret !== undefined ? "pipe" : "ignore", "pipe", "pipe"],
 			detached: true,
 		});
-		// Node's types name five descriptors; the box has six (3: the token, 4 and 5: the mount's SFTP stream).
 		const stdio = child.stdio as unknown as readonly (Readable | Writable | null)[];
 		const exited = new Promise<number>((resolve) => {
 			child.once("error", () => resolve(255));
@@ -1159,28 +2157,34 @@ async function startBox(
 			]);
 			clearTimeout(exitTimer);
 		});
-		// The run's stop ends the box at once, as close() does: the process group first, then the relay, both channels
-		// (so no write of the turn reaches the home after it, and the home ends the commands running there) and the
-		// session (review round 1, F1). Set once the kill is among the cleanups, so a stop always ends the process
-		// before anything else; nothing waits between the check above and here, so no stop can fall in between
-		// (review r2, F2). close() takes the listener off again.
 		const stop = (): void => void close();
 		options.signal.addEventListener("abort", stop, { once: true });
 		cleanups.push(async () => options.signal.removeEventListener("abort", stop));
-		// The sign-in: written once into descriptor 3 and closed; Claude Code reads it and the pipe is empty after.
-		if (token !== undefined) {
-			const tokenPipe = stdio[3] as Writable;
-			tokenPipe.on("error", () => undefined);
-			tokenPipe.end(token);
-		}
-		// sshfs <-> the home's sftp channel.
+		if (secret !== undefined) giveClaudeBoxSecret(stdio[3] as Writable, secret);
 		const toMount = stdio[4] as Writable;
 		const fromMount = stdio[5] as Readable;
 		toMount.on("error", () => undefined);
 		fromMount.on("error", () => undefined);
+		const backpressureFiles = files as Omit<CloudClaudeHomeStream, "write"> & {
+			write(line: string): unknown;
+			drain?(drainSignal: AbortSignal): Promise<boolean>;
+		};
 		const toHome = (bytes: Buffer): void => {
 			for (let at = 0; at < bytes.length; at += SFTP_PIECE)
 				files.write(bytes.subarray(at, at + SFTP_PIECE).toString("base64"));
+		};
+		const toHomeBackpressured = async (bytes: Buffer): Promise<boolean> => {
+			for (let at = 0; at < bytes.length; at += SFTP_PIECE) {
+				if (signal.aborted) return false;
+				const result: unknown = backpressureFiles.write(bytes.subarray(at, at + SFTP_PIECE).toString("base64"));
+				if (result instanceof Promise) {
+					const settled: unknown = await result;
+					if (settled === false) return false;
+				} else if (result === false && backpressureFiles.drain) {
+					if (!(await backpressureFiles.drain(signal))) return false;
+				}
+			}
+			return !signal.aborted;
 		};
 		if (review) {
 			gate = new CloudClaudeFilesGate({
@@ -1197,8 +2201,9 @@ async function startBox(
 		void (async () => {
 			try {
 				for await (const chunk of fromMount) {
-					if (!filesGate) toHome(chunk as Buffer);
-					else {
+					if (!filesGate) {
+						if (!(await toHomeBackpressured(chunk as Buffer))) break;
+					} else {
 						filesGate.fromMount(chunk as Buffer);
 						if (filesGate.broken) break;
 						await filesGate.waitForSpace();
@@ -1206,7 +2211,7 @@ async function startBox(
 					}
 				}
 			} catch {
-				// The mount ended; the box's close ends the channel.
+				// WHY: Mount EOF/error ends the read loop; close() tears down the sftp channel.
 			}
 			if (filesGate?.broken) void files.close().catch(() => undefined);
 		})();
@@ -1239,7 +2244,7 @@ async function startBox(
 					if (filesGate?.broken) break;
 				}
 			} catch {
-				// The channel ended.
+				// WHY: Channel close terminates the reverse sftp pump cleanly before ending toMount.
 			}
 			toMount.end();
 		})();

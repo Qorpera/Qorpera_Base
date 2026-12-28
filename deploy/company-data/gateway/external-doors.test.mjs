@@ -19,7 +19,9 @@ import {
 	createTriggerWakeDispatcher,
 	DataChangeNotifier,
 	Gateway,
+	listMembers,
 	parsePublicConfig,
+	Platform,
 	relayClusterBroadcast,
 	serve,
 	serveRuns,
@@ -616,6 +618,194 @@ describe("parsePublicConfig and DataChangeNotifier", () => {
 			[2, 4, 2, 4, 2, 4, 2, 4, 2, 4],
 		);
 	});
+
+	it("enforces JWT exp, authenticates test-schema routes before Postgres, tombstones dropped test schemas, scales cluster rate limits, caches directory reads, and keeps TOML/SQL parity", async () => {
+		const envId = randomUUID();
+		const userId = randomUUID();
+		const jwtWith = (payload) =>
+			`Bearer ${Buffer.from(JSON.stringify({ alg: "HS256" })).toString("base64url")}.${Buffer.from(JSON.stringify(payload)).toString("base64url")}.sig`;
+
+		let platformCalls = 0;
+		const rejectingPlatform = new Platform({
+			url: "http://platform.local",
+			publishableKey: "pub-key",
+			fetch: async () => {
+				platformCalls++;
+				return new Response(JSON.stringify({ message: "JWT invalid" }), {
+					status: 401,
+					headers: { "content-type": "application/json" },
+				});
+			},
+		});
+		const authGw = new Gateway({
+			store: { host: "127.0.0.1", port: 1, logins: { admin: "a", keeper: "k", watch: "w", folderKey: "ab".repeat(32) } },
+			platform: rejectingPlatform,
+			testSchemas: { reaper: false },
+		});
+		const authSrv = await serve(authGw, { host: "127.0.0.1", port: 0 });
+		try {
+			const baseUrl = `http://127.0.0.1:${authSrv.address().port}`;
+			const expiredJwt = jwtWith({ sub: userId, exp: Math.floor(Date.now() / 1000) - 5 });
+			const expiredRes = await fetch(`${baseUrl}/v1/company-data/${envId}/test-schemas`, {
+				headers: { authorization: expiredJwt },
+			});
+			assert.equal(expiredRes.status, 401);
+			assert.equal(platformCalls, 0);
+
+			const forgedJwt = jwtWith({ sub: userId, exp: Math.floor(Date.now() / 1000) + 300 });
+			const listAllRes = await fetch(`${baseUrl}/v1/company-data/${envId}/test-schemas`, {
+				headers: { authorization: forgedJwt },
+			});
+			assert.equal(listAllRes.status, 401);
+			assert.equal(platformCalls, 1);
+
+			const listFilteredRes = await fetch(`${baseUrl}/v1/company-data/${envId}/test-schemas?database=shop`, {
+				headers: { authorization: forgedJwt },
+			});
+			assert.equal(listFilteredRes.status, 401);
+			assert.equal(platformCalls, 2);
+
+			const dropRes = await fetch(`${baseUrl}/v1/company-data/${envId}/test-schemas/qorpera_test_0123456789abcdef`, {
+				method: "DELETE",
+				headers: { authorization: forgedJwt },
+			});
+			assert.equal(dropRes.status, 401);
+			assert.equal(platformCalls, 3);
+		} finally {
+			authSrv.close();
+			await authGw.close();
+		}
+
+		let shortReads = 0;
+		const shortPlatform = {
+			async memberReads(_tok, _env, paths) {
+				shortReads++;
+				return paths.map(() => null);
+			},
+			async memberFolders() {
+				return [];
+			},
+		};
+		const expGw = new Gateway({
+			store: { host: "127.0.0.1", port: 1, logins: { admin: "a", keeper: "k", watch: "w", folderKey: "ab".repeat(32) } },
+			platform: shortPlatform,
+			testSchemas: { reaper: false },
+		});
+		const expSrv = await serve(expGw, { host: "127.0.0.1", port: 0 });
+		try {
+			const baseUrl = `http://127.0.0.1:${expSrv.address().port}`;
+			const shortJwt = jwtWith({ sub: userId, exp: (Date.now() + 180) / 1000 });
+			const first = await fetch(`${baseUrl}/v1/company-data/${envId}/test-schemas?database=shop`, {
+				headers: { authorization: shortJwt },
+			});
+			assert.equal(first.status, 200);
+			assert.equal(shortReads, 1);
+			await new Promise((r) => setTimeout(r, 250));
+			const afterExpiry = await fetch(`${baseUrl}/v1/company-data/${envId}/test-schemas?database=shop`, {
+				headers: { authorization: shortJwt },
+			});
+			assert.equal(afterExpiry.status, 401);
+			assert.equal(shortReads, 1);
+		} finally {
+			expSrv.close();
+			await expGw.close();
+		}
+
+		const tombGw = new Gateway({
+			store: { host: "127.0.0.1", port: 1, logins: { admin: "a", keeper: "k", watch: "w", folderKey: "ab".repeat(32) } },
+			platform: shortPlatform,
+			testSchemas: { reaper: false },
+		});
+		try {
+			const db = companyDatabase(envId);
+			const schema = "qorpera_test_0123456789abcdef";
+			const future = Date.now() + 60_000;
+			assert.equal(tombGw.touchTestSchema({ database: db, schema, expiresAt: future, activate: true }).ok, true);
+			await tombGw.evictTestSchema(db, schema);
+			assert.deepEqual(tombGw.touchTestSchema({ database: db, schema, expiresAt: future + 10_000, activate: false }), {
+				ok: false,
+				expiresAt: null,
+			});
+			assert.equal(tombGw.checkTestSchema(db, schema).expiresAt, null);
+		} finally {
+			await tombGw.close();
+		}
+
+		const rateGw = new Gateway({
+			store: { host: "127.0.0.1", port: 1, logins: { admin: "a", keeper: "k", watch: "w", folderKey: "ab".repeat(32) } },
+			platform: shortPlatform,
+			workers: 2,
+			publicReader: async (_env, paths) =>
+				new Map(
+					paths.map((p) => [
+						p,
+						p.endsWith("database.toml")
+							? 'format = "qorpera.database/v1"\n[public]\nquestions = ["ping"]\nrate_limit = 4\n'
+							: "select :viewer;\n",
+					]),
+				),
+		});
+		try {
+			const readBody = () => Promise.resolve(JSON.stringify({ database: "shop", question: "ping" }));
+			for (let i = 0; i < 2; i++) {
+				await assert.rejects(
+					() => rateGw.handle("POST", `/v1/company-data-public/${envId}/query`, {}, readBody, new AbortController().signal, "", "10.0.0.1"),
+					(err) => err.status === 400,
+				);
+			}
+			await assert.rejects(
+				() => rateGw.handle("POST", `/v1/company-data-public/${envId}/query`, {}, readBody, new AbortController().signal, "", "10.0.0.1"),
+				(err) => err.status === 429,
+			);
+			await assert.rejects(
+				() => rateGw.handle("POST", `/v1/company-data-public/${envId}/query`, {}, readBody, new AbortController().signal, "", "10.0.0.2"),
+				(err) => err.status === 400,
+			);
+		} finally {
+			await rateGw.close();
+		}
+
+		const cacheRoot = mkdtempSync(join(tmpdir(), "qorpera-pub-cache-"));
+		try {
+			mkdirSync(join(cacheRoot, envId, "data", "shop", "queries"), { recursive: true });
+			const qPath = join(cacheRoot, envId, "data", "shop", "queries", "q.sql");
+			writeFileSync(qPath, "select 1;\n");
+			const cachedReader = createDirectoryPublicReader({ rootDir: cacheRoot, cacheMs: 5_000 });
+			assert.equal((await cachedReader(envId, ["data/shop/queries/q.sql"])).get("data/shop/queries/q.sql"), "select 1;\n");
+			writeFileSync(qPath, "select 2;\n");
+			assert.equal((await cachedReader(envId, ["data/shop/queries/q.sql"])).get("data/shop/queries/q.sql"), "select 1;\n");
+			const freshReader = createDirectoryPublicReader({ rootDir: cacheRoot, cacheMs: 0 });
+			assert.equal((await freshReader(envId, ["data/shop/queries/q.sql"])).get("data/shop/queries/q.sql"), "select 2;\n");
+		} finally {
+			rmSync(cacheRoot, { recursive: true, force: true });
+		}
+
+		const multilineToml = [
+			'format = "qorpera.database/v1"',
+			'tags = [\n  "alpha",\n  "beta",\n]',
+			"[public]",
+			'questions = [\n  "list-items",\n  "get-item",\n]',
+			"rate_limit = 45",
+			"[list]",
+			'members = "readers"',
+		].join("\n");
+		assert.deepEqual(parsePublicConfig(multilineToml), { questions: ["list-items", "get-item"], changes: [], rateLimit: 45 });
+		assert.equal(listMembers(multilineToml, ["select :viewer;\n"], false), "readers");
+
+		const parseFns = (sql) => {
+			const out = new Map();
+			for (const m of sql.matchAll(/create(?:\s+or\s+replace)?\s+function\s+(qorpera_data\.[a-z_]+\([^)]*\))[\s\S]*?as\s+\$\$([\s\S]*?)\$\$;/g)) {
+				out.set(m[1], m[2]);
+			}
+			return out;
+		};
+		const templateFns = parseFns(storeFile("template.sql"));
+		const updateFns = parseFns(storeFile("update.sql"));
+		assert.ok(updateFns.size >= 11);
+		for (const [sig, body] of updateFns) {
+			assert.equal(templateFns.get(sig), body, `SQL body mismatch for ${sig}`);
+		}
+	});
 });
 
 describe("external doors, direct logins, hooks, and live triggers against PostgreSQL 17", { skip: !dockerUsable }, () => {
@@ -850,6 +1040,127 @@ describe("external doors, direct logins, hooks, and live triggers against Postgr
 		assert.equal(revoked.revoked, true);
 		const afterRevoke = new pg.Client({ connectionString: roCreds.connectionString });
 		await assert.rejects(() => afterRevoke.connect());
+
+		const liveCreds = await gateway.provisionDirectLogin(envId, "shop", {
+			access: "read-write",
+			connectionLimit: 2,
+			principal: "dep-live-1",
+		});
+		const previewCreds = await gateway.provisionDirectLogin(envId, "shop", {
+			access: "read-only",
+			connectionLimit: 2,
+			principal: "dep-preview-2",
+		});
+		assert.notEqual(liveCreds.user, previewCreds.user);
+		assert.match(liveCreds.user, /^c_[0-9a-f]{32}_s[0-9]+_d[0-9a-f]{16}$/);
+
+		const liveClient = new pg.Client({ connectionString: liveCreds.connectionString });
+		await liveClient.connect();
+		try {
+			const inserted = await liveClient.query("insert into items (title) values ('Sencha') returning title");
+			assert.equal(inserted.rows[0].title, "Sencha");
+		} finally {
+			await liveClient.end();
+		}
+
+		const previewClient = new pg.Client({ connectionString: previewCreds.connectionString });
+		await previewClient.connect();
+		try {
+			const count = await previewClient.query("select count(*)::int as n from items");
+			assert.ok(count.rows[0].n >= 4);
+			await assert.rejects(() => previewClient.query("insert into items (title) values ('BlockedPreview')"), /permission denied/);
+		} finally {
+			await previewClient.end();
+		}
+
+		const revokedPreview = await gateway.revokeDirectLogin(envId, "shop", { principal: "dep-preview-2" });
+		assert.equal(revokedPreview.revoked, true);
+		const deadPreview = new pg.Client({ connectionString: previewCreds.connectionString });
+		await assert.rejects(() => deadPreview.connect());
+
+		const rollbackGenCreds = await gateway.provisionDirectLogin(envId, "shop", {
+			access: "read-write",
+			connectionLimit: 2,
+			principal: "dep-live-1",
+			generation: "failed-dep-9",
+		});
+		assert.notEqual(rollbackGenCreds.user, liveCreds.user);
+		assert.match(rollbackGenCreds.user, /^c_[0-9a-f]{32}_s[0-9]+_d[0-9a-f]{16}$/);
+		assert.equal(liveCreds.user.slice(0, -4), rollbackGenCreds.user.slice(0, -4));
+		assert.ok(liveCreds.user.endsWith("0000"));
+		assert.notEqual(rollbackGenCreds.user.slice(-4), "0000");
+
+		const liveStillWorksBeforeGenRevoke = new pg.Client({ connectionString: liveCreds.connectionString });
+		await liveStillWorksBeforeGenRevoke.connect();
+		try {
+			const check = await liveStillWorksBeforeGenRevoke.query("select count(*)::int as n from items");
+			assert.ok(check.rows[0].n >= 4);
+		} finally {
+			await liveStillWorksBeforeGenRevoke.end();
+		}
+
+		const revokedRollbackGen = await gateway.revokeDirectLogin(envId, null, {
+			principal: "dep-live-1",
+			generation: "failed-dep-9",
+		});
+		assert.equal(revokedRollbackGen.revoked, true);
+		const deadRollbackGen = new pg.Client({ connectionString: rollbackGenCreds.connectionString });
+		await assert.rejects(() => deadRollbackGen.connect());
+
+		const liveStillWorks = new pg.Client({ connectionString: liveCreds.connectionString });
+		await liveStillWorks.connect();
+		try {
+			const check = await liveStillWorks.query("select count(*)::int as n from items");
+			assert.ok(check.rows[0].n >= 4);
+		} finally {
+			await liveStillWorks.end();
+		}
+
+		const watchGw = new Gateway({
+			store: { host: "127.0.0.1", port, logins },
+			platform,
+			limits: { changeMs: 250 },
+		});
+		try {
+			const runaway = new pg.Client({ connectionString: liveCreds.connectionString });
+			await runaway.connect();
+			try {
+				await runaway.query("set statement_timeout = 0");
+				const sleepError = runaway.query("select pg_sleep(10)").then(
+					() => null,
+					(error) => error,
+				);
+				await new Promise((r) => setTimeout(r, 2_500));
+				const watched = await watchGw.watchOnce({ housekeeping: false });
+				assert.ok(
+					watched.ended.some((entry) => entry.login === liveCreds.user && entry.how === "cancelled"),
+					`expected watchOnce to cancel principal role ${liveCreds.user}, got ${JSON.stringify(watched.ended)}`,
+				);
+				const cancelledError = await sleepError;
+				assert.ok(
+					cancelledError && /canceling statement due to user request/.test(cancelledError.message),
+					`expected cancellation error, got ${cancelledError}`,
+				);
+			} finally {
+				await runaway.end().catch(() => undefined);
+			}
+		} finally {
+			await watchGw.close();
+		}
+
+		const secondGenCreds = await gateway.provisionDirectLogin(envId, "shop", {
+			access: "read-write",
+			connectionLimit: 2,
+			principal: "dep-live-1",
+			generation: "failed-dep-10",
+		});
+		const revokedPrincipalAll = await gateway.revokeDirectLogin(envId, null, { principal: "dep-live-1" });
+		assert.equal(revokedPrincipalAll.revoked, true);
+		assert.equal(revokedPrincipalAll.revokedUsers.length, 2);
+		const deadLive = new pg.Client({ connectionString: liveCreds.connectionString });
+		await assert.rejects(() => deadLive.connect());
+		const deadSecondGen = new pg.Client({ connectionString: secondGenCreds.connectionString });
+		await assert.rejects(() => deadSecondGen.connect());
 	});
 
 	it("handles trigger re-registration, auto-reconnects LISTEN after PG backend disconnect, serializes concurrent direct login provisioning, resists X-Forwarded-For spoofing, and fails closed on malformed public TOML", async () => {
@@ -1130,6 +1441,22 @@ describe("external doors, direct logins, hooks, and live triggers against Postgr
 			});
 			assert.equal(revokedAgain.status, 200);
 			assert.equal(revokedAgain.value.revoked, false);
+
+			const mintedPrincipal = await request(
+				"POST",
+				`/v1/admin/company-data/${envId}/direct-login`,
+				{ database: "shop", access: "read-write", connectionLimit: 2, principal: "http-dep-1", generation: "rb-1" },
+				{ authorization: `Bearer ${directToken}` },
+			);
+			assert.equal(mintedPrincipal.status, 200, JSON.stringify(mintedPrincipal.value));
+			const revokedNoDb = await request(
+				"DELETE",
+				`/v1/admin/company-data/${envId}/direct-login?principal=http-dep-1&generation=rb-1`,
+				null,
+				{ authorization: `Bearer ${directToken}` },
+			);
+			assert.equal(revokedNoDb.status, 200, JSON.stringify(revokedNoDb.value));
+			assert.equal(revokedNoDb.value.revoked, true);
 
 			assert.equal((await request("GET", `/v1/admin/company-data/${envId}/triggers`)).status, 401);
 			assert.equal(
@@ -2304,6 +2631,13 @@ describe("external doors, direct logins, hooks, and live triggers against Postgr
 			for (const r of afterReap) {
 				assert.equal(r.status, 404, `workers must return 404 after primary drop broadcast, got ${r.status}: ${JSON.stringify(r.value)}`);
 			}
+			// WHY: Stop the cluster child before testing reaper-disabled gateways so its periodic reaper cannot drop ipcSchema mid-test.
+			if (child && child.exitCode === null) {
+				const exited = new Promise((resolve) => child.once("exit", resolve));
+				child.kill("SIGTERM");
+				await Promise.race([exited, new Promise((r) => setTimeout(r, 5_000))]);
+				if (child.exitCode === null) child.kill("SIGKILL");
+			}
 
 			const ipcPlatform = {
 				async memberReads(_tok, _env, paths) {
@@ -2328,13 +2662,13 @@ describe("external doors, direct logins, hooks, and live triggers against Postgr
 			const primaryReapGw = new Gateway({
 				store: { host: "127.0.0.1", port, logins },
 				platform: ipcPlatform,
-				limits: { testSchemaTtlMs: 220 },
+				limits: { testSchemaTtlMs: 600 },
 				testSchemas: { reaper: false },
 			});
 			const failingRpcWorkerGw = new Gateway({
 				store: { host: "127.0.0.1", port, logins },
 				platform: ipcPlatform,
-				limits: { testSchemaTtlMs: 220 },
+				limits: { testSchemaTtlMs: 600 },
 				testSchemas: {
 					reaper: false,
 					rpc: {
@@ -2355,7 +2689,7 @@ describe("external doors, direct logins, hooks, and live triggers against Postgr
 			try {
 				const res = await primaryReapGw.createTestSchema(callerObj, clusterEnv, { database: "clusterdb", texts: allTexts() });
 				ipcSchema = res.schema;
-				await new Promise((r) => setTimeout(r, 140));
+				await new Promise((r) => setTimeout(r, 250));
 				const extended = await failingRpcWorkerGw.query(
 					callerObj,
 					clusterEnv,
@@ -2363,7 +2697,7 @@ describe("external doors, direct logins, hooks, and live triggers against Postgr
 					{ testSchema: res.schema },
 				);
 				assert.deepEqual(extended.rows, [[1, "live-row"]]);
-				await new Promise((r) => setTimeout(r, 110));
+				await new Promise((r) => setTimeout(r, 400));
 				const reapedEarly = await primaryReapGw.reapExpiredTestSchemas();
 				assert.equal(
 					reapedEarly.some((one) => one.schema === res.schema),
@@ -2377,7 +2711,7 @@ describe("external doors, direct logins, hooks, and live triggers against Postgr
 				);
 				assert.equal(stillInPg.length, 1);
 
-				await new Promise((r) => setTimeout(r, 260));
+				await new Promise((r) => setTimeout(r, 650));
 				await assert.rejects(
 					() =>
 						failingRpcWorkerGw.query(

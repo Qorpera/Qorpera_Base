@@ -4,28 +4,36 @@ import {
 	surfaceFolderRoots,
 } from "@qorpera/cloud-client/surface-folder-files";
 import { CloudSurfacesClient } from "@qorpera/cloud-client/surfaces";
-import { inferSurfaceKind, type StudioBinaryRef, type SurfaceSummary } from "@qorpera/contracts";
+import {
+	inferSurfaceKind,
+	isSurfaceLinkedDatabaseName,
+	type StudioBinaryRef,
+	type SurfaceSummary,
+} from "@qorpera/contracts";
 import type { User } from "@supabase/supabase-js";
 import { withAbortScopes } from "../cloud/abort-scope.ts";
 import { CloudApi } from "../cloud/api.ts";
 import { forgetChatGptPlanSignIn, takeChatGptPlanReturn } from "../cloud/chatgpt-plan-sign-in.ts";
 import { type Cloud, CloudRpcError, describeError, translateCloudErrors } from "../cloud/client.ts";
+import { createWebCodingEnvironment } from "../cloud/coding-environment.ts";
 import { createWebCompanyAgents } from "../cloud/company-agents.ts";
 import { WebCompanyFiles } from "../cloud/company-files.ts";
 import { askCompanyNumbers } from "../cloud/company-numbers.ts";
-import { WebCompanyComputer } from "../cloud/computer.ts";
 import { createWebConnectors, takeConnectorReturn } from "../cloud/connectors.ts";
+import { createWebDefaultModels } from "../cloud/default-models.ts";
 import { createDigitalPostKeys, readDigitalPost } from "../cloud/digital-post.ts";
 import { createWebEventHooks } from "../cloud/event-hooks.ts";
 import { interfacePageCalls } from "../cloud/interface-pages.ts";
+import { connectExistingGoogleMailbox, pauseGoogleMailbox, reusableGoogleMailAccounts } from "../cloud/mail.ts";
 import { createWebMemberNotifications } from "../cloud/member-notifications.ts";
+import { createWebMissions } from "../cloud/missions.ts";
 import { createWebNativeSubscription } from "../cloud/native-subscription.ts";
 import { UUID_PATTERN } from "../cloud/parse.ts";
 import { type CodeReleases, codeReleaseCalls } from "../cloud/releases.ts";
-import { createWebRoutines } from "../cloud/routines.ts";
+import { canPayForRoutine, createWebRoutines, latestVersions } from "../cloud/routines.ts";
 import { createWebSessionAttachments } from "../cloud/session-attachments.ts";
 import { createWebSessionInputWriter } from "../cloud/session-input.ts";
-import { createWebSessionModel } from "../cloud/session-model.ts";
+import { createWebSessionModel, modelProvider } from "../cloud/session-model.ts";
 import { createWebSessionRunControl } from "../cloud/session-run-control.ts";
 import { type CompanySiteHostingState, createWebSiteHosting } from "../cloud/site-hosting.ts";
 import { type CompanySite, createWebSites } from "../cloud/sites.ts";
@@ -35,6 +43,7 @@ import { agentFigure, nativeColorOf } from "../ui/avatar.ts";
 import { watchBrowserBar } from "../ui/browser-bar.ts";
 import { companyLogos, setCompanyLogos } from "../ui/company-logos.ts";
 import { companyInSentence, companyNameText } from "../ui/company-name.ts";
+import { waitForDeferredStyles } from "../ui/deferred-styles.ts";
 import { button, h, icon, notice, replace } from "../ui/dom.ts";
 import { installHoverGlides } from "../ui/hover-glide.ts";
 import { disposeCardPictures, type InteractionCardApp, refreshAppPreviews } from "../ui/interaction-card.ts";
@@ -61,9 +70,11 @@ import { CompanyDatabases } from "./company-data.ts";
 import { CompanyLogos } from "./company-logos.ts";
 import { CompanyMail } from "./company-mail.ts";
 import { CompanyReading, readCompanyStanding } from "./company-reading.ts";
+import { CompanyWordmarkCache, companyWordmarks, setCompanyWordmarks } from "./company-wordmark.ts";
 import { DATA_PAGE, wantDataList } from "./data-page.ts";
+import { deepEqual } from "./deep-equal.ts";
 import { folderImageReader } from "./folder-images.ts";
-import { FoundingController } from "./founding.ts";
+import type { FoundingController } from "./founding.ts";
 import {
 	type CompanyApp,
 	CompanyApps,
@@ -72,11 +83,12 @@ import {
 	companyConcepts,
 	sharedFolderHints,
 } from "./interface-apps.ts";
-import type { InterfaceWrites } from "./interface-claims.ts";
+import { type InterfaceWrites, writesUnderSurfaceBar } from "./interface-claims.ts";
 import { CompanyInterfaceFolder } from "./interface-folder.ts";
 import { CompanyInterfacePages } from "./interface-pages.ts";
 import { companyInterfaces, pagesOn } from "./interfaces.ts";
 import { MemberPictures } from "./member-pictures.ts";
+import { MissionsStore } from "./missions-store.ts";
 import { newVersionNotice, runningBuildFiles, watchNewVersion } from "./new-version.ts";
 import { watchOnline } from "./online-mark.ts";
 import { OpenQuestions } from "./open-questions.ts";
@@ -85,29 +97,36 @@ import { type CompanyReleaseReads, companyReleaseReads } from "./release-reads.t
 import { currentRoute, navigate, type Route, routeHash } from "./router.ts";
 import { createConversationStarter } from "./start-conversation.ts";
 import { debounce } from "./state.ts";
-import { attachSurfaces, isLocalSurfaceId, SurfacesStore, surfacesDisabledOf, surfacesOf } from "./surfaces-store.ts";
+import { isLayeredWebsite } from "./surface-kinds.ts";
+import {
+	attachSurfaces,
+	isLocalSurfaceId,
+	SurfacesStore,
+	surfaceBySlug,
+	surfacesDisabledOf,
+	surfacesOf,
+	surfacesStoreOf,
+} from "./surfaces-store.ts";
 import { showWaitingInTitle } from "./tab-title.ts";
 import { noteReceiver, type TellAccounts, tellAgent } from "./tell-agent.ts";
 import { createGroupDeleter, createGroupUpdater } from "./update-group.ts";
-import { type AccountViewState, renderAccount } from "./views/account.ts";
-import { AgentDetails } from "./views/agent-details.ts";
+import type { AccountViewState } from "./views/account.ts";
+import type { AgentDetails } from "./views/agent-details.ts";
 import { savedAgentDraft } from "./views/agent-edits.ts";
 import { AppPanel, type AppPanelHost, type SidePanelTarget, sameTarget } from "./views/app-panel.ts";
-import { noteBankReturn } from "./views/bank.ts";
-import { CompanyFolderBrowser } from "./views/company-folder.ts";
-import { chooseInCompanyFolder } from "./views/company-folder-choose.ts";
-import { ComputerPanels } from "./views/computer.ts";
-import { ConceptsView } from "./views/concepts.ts";
+import type { CachedFolderListing, CompanyFolderBrowser } from "./views/company-folder.ts";
+import { type ComputerPanelsLike, LazyComputerPanels } from "./views/computer-lazy.ts";
+import type { ConceptsView } from "./views/concepts.ts";
 import { type AgentPage, ConversationView } from "./views/conversation.ts";
 import { ExecutionNotices } from "./views/execution-notices.ts";
-import { FeedbackView } from "./views/feedback.ts";
-import { FoundingView } from "./views/founding.ts";
-import { FriendsWindow } from "./views/friends-window.ts";
-import { GroupDetails } from "./views/group-details.ts";
+import type { FeedbackView } from "./views/feedback.ts";
+import type { FoundingView } from "./views/founding.ts";
+import type { FriendsWindow } from "./views/friends-window.ts";
+import { takeGoodWillReturn } from "./views/good-will-format.ts";
+import type { GroupDetails } from "./views/group-details.ts";
 import { HubController, renderHub } from "./views/hub.ts";
-import { disposeInterface, renderInterface } from "./views/interface.ts";
-import { type MeetState, renderMeet } from "./views/meet.ts";
-import { MemberChatView } from "./views/member-chat.ts";
+import { _bootHub } from "./views/lazy-boot-hub.ts";
+import type { MemberChatView } from "./views/member-chat.ts";
 import {
 	hasWebsiteIdea,
 	keepWebsiteIdea,
@@ -115,34 +134,197 @@ import {
 	renderNewCompany,
 	type Viewer,
 } from "./views/new-company.ts";
-import { NewConversationView } from "./views/new-conversation.ts";
-import { NewProgramPage, type ProgramAddHost } from "./views/program-add.ts";
+import type { NewConversationView } from "./views/new-conversation.ts";
+import type { NewProgramPage, ProgramAddHost } from "./views/program-add.ts";
 import type { QuestionDockHost } from "./views/question-dock.ts";
-import { type SettingsTab, SettingsView } from "./views/settings.ts";
-import { finishPlanSignIn, memberPlanSignIn } from "./views/settings-connections.ts";
-import { MyGoodWillView, takeGoodWillReturn } from "./views/settings-good-will.ts";
+import { whatsNewEntry } from "./views/release-desk.ts";
+import type { SettingsView } from "./views/settings.ts";
+import type { MyGoodWillView } from "./views/settings-good-will.ts";
+import type { SettingsTab } from "./views/settings-places.ts";
 import {
 	appLook,
 	clearShellCompanyState,
 	installSearchShortcut,
+	invalidateShellSearchFiles,
 	renderRail,
 	renderTopbar,
 	type ShellContext,
 } from "./views/shell.ts";
 import { renderNameAsk, renderPasswordAsk, renderSignIn } from "./views/signin.ts";
-import { SiteView } from "./views/site-view.ts";
+import type { SiteView } from "./views/site-view.ts";
 import { landStartCrown, settleStartCrown } from "./views/start-crown.ts";
-import { openMigrationSheet } from "./views/surface-migration-sheet.ts";
-import { type SurfaceMount, SurfaceView } from "./views/surface-view.ts";
-import { renderTeam, type TeamFeedback } from "./views/team.ts";
-import { WhatsNewView, whatsNewEntry } from "./views/whats-new.ts";
+import { decorateSurfaceFigure, surfacesBySlug } from "./views/surface-figure-row.ts";
+import type { SurfaceMount, SurfaceView } from "./views/surface-view.ts";
+import type { TeamFeedback } from "./views/team.ts";
+import type { WhatsNewView } from "./views/whats-new.ts";
 import type { WorkspaceActions } from "./workspace-actions.ts";
 
-/* Entry point. One cloud client, one auth controller, one company controller
- * at a time. The route decides the view; every view renders from cloud state
- * and re-renders on store changes. */
+interface LazyModule<T> {
+	value: T | undefined;
+	promise: Promise<T> | undefined;
+}
 
-/** Each company's skill lists, shared by its conversations' composers. */
+function lazyModule<T>(load: () => Promise<T>): {
+	get: () => T | undefined;
+	set: (mod: T) => void;
+	load: () => Promise<T>;
+} {
+	const state: LazyModule<T> = { value: undefined, promise: undefined };
+	return {
+		get: () => state.value,
+		set: (mod: T) => {
+			state.value = mod;
+		},
+		load: () => {
+			if (state.value) return Promise.resolve(state.value);
+			state.promise ??= load().then(
+				(mod) => {
+					state.value = mod;
+					return mod;
+				},
+				(error: unknown) => {
+					state.promise = undefined;
+					throw error;
+				},
+			);
+			return state.promise;
+		},
+	};
+}
+
+// WHY: Keep lazy-boot-hub anchored in main's static graph so lazy barrels never emit a separate hub chunk.
+void _bootHub;
+
+// WHY: Wait for deferred view stylesheets alongside lazy bundles so Surface and secondary views paint without FOUC.
+const surfaceViewModule = lazyModule(() =>
+	Promise.all([import("./views/surface-view.ts"), waitForDeferredStyles()]).then(([mod]) => mod),
+);
+// WHY: Splitting secondary views into four domain barrels keeps Cmd+K small without exploding boot preload chunks.
+const lazyQuickModule = lazyModule(() =>
+	Promise.all([import("./views/lazy-quick.ts"), waitForDeferredStyles()]).then(([mod]) => mod),
+);
+const lazyOpsModule = lazyModule(() =>
+	Promise.all([import("./views/lazy-ops.ts"), waitForDeferredStyles()]).then(([mod]) => mod),
+);
+const lazySettingsModule = lazyModule(() =>
+	Promise.all([import("./views/lazy-settings.ts"), waitForDeferredStyles()]).then(([mod]) => mod),
+);
+const lazyFoundingModule = lazyModule(() =>
+	Promise.all([import("./views/lazy-founding.ts"), waitForDeferredStyles()]).then(([mod]) => mod),
+);
+const interfaceViewModule = lazyModule(() => lazyOpsModule.load().then((mod) => mod.interfaceView));
+const companyFolderModule = lazyModule(() => lazyOpsModule.load().then((mod) => mod.companyFolder));
+const foundingModule = lazyModule(() =>
+	lazyFoundingModule.load().then((mod) => ({
+		FoundingController: mod.foundingController.FoundingController,
+		FoundingView: mod.foundingView.FoundingView,
+	})),
+);
+const conceptsModule = lazyModule(() => lazyOpsModule.load().then((mod) => mod.concepts));
+const newProgramModule = lazyModule(() => lazyOpsModule.load().then((mod) => mod.newProgram));
+const siteViewModule = lazyModule(() => lazyOpsModule.load().then((mod) => mod.siteView));
+const settingsViewModule = lazyModule(() => lazySettingsModule.load().then((mod) => mod.settingsView));
+const friendsWindowModule = lazyModule(() => lazySettingsModule.load().then((mod) => mod.friendsWindow));
+const feedbackViewModule = lazyModule(() => lazySettingsModule.load().then((mod) => mod.feedbackView));
+const accountViewModule = lazyModule(() =>
+	lazySettingsModule.load().then((mod) => ({
+		renderAccount: mod.account.renderAccount,
+		MyGoodWillView: mod.goodWill.MyGoodWillView,
+	})),
+);
+const teamViewModule = lazyModule(() => lazySettingsModule.load().then((mod) => mod.teamView));
+const memberChatModule = lazyModule(() => lazyQuickModule.load().then((mod) => mod.memberChat));
+const newConversationModule = lazyModule(() => lazyQuickModule.load().then((mod) => mod.newConversation));
+const whatsNewModule = lazyModule(() => lazyOpsModule.load().then((mod) => mod.whatsNew));
+const agentDetailsModule = lazyModule(() => lazyOpsModule.load().then((mod) => mod.agentDetails));
+const groupDetailsModule = lazyModule(() => lazyQuickModule.load().then((mod) => mod.groupDetails));
+
+export function registerLazyApplicationModules(modules: {
+	readonly lazyQuick?: typeof import("./views/lazy-quick.ts");
+	readonly lazyOps?: typeof import("./views/lazy-ops.ts");
+	readonly lazySettings?: typeof import("./views/lazy-settings.ts");
+	readonly lazyFounding?: typeof import("./views/lazy-founding.ts");
+	readonly interfaceView?: typeof import("./views/interface.ts");
+	readonly surfaceView?: typeof import("./views/surface-view.ts");
+	readonly companyFolder?: typeof import("./views/company-folder.ts");
+	readonly founding?: {
+		readonly FoundingController: typeof FoundingController;
+		readonly FoundingView: typeof FoundingView;
+	};
+	readonly concepts?: typeof import("./views/concepts.ts");
+	readonly newProgram?: typeof import("./views/program-add.ts");
+	readonly siteView?: typeof import("./views/site-view.ts");
+	readonly settingsView?: typeof import("./views/settings.ts");
+	readonly friendsWindow?: typeof import("./views/friends-window.ts");
+	readonly feedbackView?: typeof import("./views/feedback.ts");
+	readonly accountView?: {
+		readonly renderAccount: typeof import("./views/account.ts").renderAccount;
+		readonly MyGoodWillView: typeof MyGoodWillView;
+	};
+	readonly teamView?: typeof import("./views/team.ts");
+	readonly memberChat?: typeof import("./views/member-chat.ts");
+	readonly newConversation?: typeof import("./views/new-conversation.ts");
+	readonly whatsNew?: typeof import("./views/whats-new.ts");
+	readonly agentDetails?: typeof import("./views/agent-details.ts");
+	readonly groupDetails?: typeof import("./views/group-details.ts");
+}): void {
+	if (modules.lazyQuick) {
+		const mod = modules.lazyQuick;
+		lazyQuickModule.set(mod);
+		memberChatModule.set(mod.memberChat);
+		newConversationModule.set(mod.newConversation);
+		groupDetailsModule.set(mod.groupDetails);
+	}
+	if (modules.lazyOps) {
+		const mod = modules.lazyOps;
+		lazyOpsModule.set(mod);
+		interfaceViewModule.set(mod.interfaceView);
+		companyFolderModule.set(mod.companyFolder);
+		conceptsModule.set(mod.concepts);
+		newProgramModule.set(mod.newProgram);
+		siteViewModule.set(mod.siteView);
+		whatsNewModule.set(mod.whatsNew);
+		agentDetailsModule.set(mod.agentDetails);
+	}
+	if (modules.lazySettings) {
+		const mod = modules.lazySettings;
+		lazySettingsModule.set(mod);
+		settingsViewModule.set(mod.settingsView);
+		friendsWindowModule.set(mod.friendsWindow);
+		feedbackViewModule.set(mod.feedbackView);
+		accountViewModule.set({
+			renderAccount: mod.account.renderAccount,
+			MyGoodWillView: mod.goodWill.MyGoodWillView,
+		});
+		teamViewModule.set(mod.teamView);
+	}
+	if (modules.lazyFounding) {
+		const mod = modules.lazyFounding;
+		lazyFoundingModule.set(mod);
+		foundingModule.set({
+			FoundingController: mod.foundingController.FoundingController,
+			FoundingView: mod.foundingView.FoundingView,
+		});
+	}
+	if (modules.interfaceView) interfaceViewModule.set(modules.interfaceView);
+	if (modules.surfaceView) surfaceViewModule.set(modules.surfaceView);
+	if (modules.companyFolder) companyFolderModule.set(modules.companyFolder);
+	if (modules.founding) foundingModule.set(modules.founding);
+	if (modules.concepts) conceptsModule.set(modules.concepts);
+	if (modules.newProgram) newProgramModule.set(modules.newProgram);
+	if (modules.siteView) siteViewModule.set(modules.siteView);
+	if (modules.settingsView) settingsViewModule.set(modules.settingsView);
+	if (modules.friendsWindow) friendsWindowModule.set(modules.friendsWindow);
+	if (modules.feedbackView) feedbackViewModule.set(modules.feedbackView);
+	if (modules.accountView) accountViewModule.set(modules.accountView);
+	if (modules.teamView) teamViewModule.set(modules.teamView);
+	if (modules.memberChat) memberChatModule.set(modules.memberChat);
+	if (modules.newConversation) newConversationModule.set(modules.newConversation);
+	if (modules.whatsNew) whatsNewModule.set(modules.whatsNew);
+	if (modules.agentDetails) agentDetailsModule.set(modules.agentDetails);
+	if (modules.groupDetails) groupDetailsModule.set(modules.groupDetails);
+}
+
 const skillLists = new WeakMap<CompanyController, SkillLists>();
 
 function sitesListed(list: readonly CompanySite[]): { siteCount: number; siteList: readonly CompanySite[] } {
@@ -159,8 +341,6 @@ function appsByName(apps: readonly CompanyApp[]): Map<string, CompanyApp> {
 	return index;
 }
 
-/** An app of the company a question option's preview names (`app:<name>`): its title, emblem and cover, from the
- * company's apps as last read. Undefined while they have not been read, or when no such app is there. */
 function cardAppOf(apps: readonly CompanyApp[] | undefined, name: string): InteractionCardApp | undefined {
 	const found = apps ? appsByName(apps).get(name) : undefined;
 	const manifest = found?.manifest;
@@ -173,35 +353,40 @@ function cardAppOf(apps: readonly CompanyApp[] | undefined, name: string): Inter
 		: undefined;
 }
 
+export function linkedCompanyDatabaseNames(
+	data: { readonly databases: readonly { readonly database: string }[] } | null | undefined,
+): readonly string[] | undefined {
+	if (!data) return undefined;
+	return data.databases.map((db) => db.database).filter((name) => isSurfaceLinkedDatabaseName(name));
+}
+
 export function mountApplication(
 	root: HTMLElement,
 	cloud: Cloud,
 	api = new CloudApi(cloud),
 	workspaceActions: WorkspaceActions = {},
+	options?: { readonly localeReady?: Promise<void> },
 ): () => void {
 	translateCloudErrors(t);
 	const auth = new AuthController(cloud);
 	let hub = new HubController(api);
-	/** The founding table on screen, if any; one at a time, like the company. */
 	let founding: { controller: FoundingController; view: FoundingView } | undefined;
 	function teardownFounding(): void {
 		if (!founding) return;
 		founding.controller.dispose();
 		founding = undefined;
-		// Leaving a table's page: joins, answers and closes made there show on the hub.
 		void hub.refresh();
 	}
-	// Every initials disc on the page shows the person's own picture through this store.
 	const pictures = new MemberPictures(api);
 	setPersonPictures(pictures);
-	// Every company figure shows the company's own logo through this store, once it has one.
-	const logos = new CompanyLogos(api);
+	const logos = new CompanyLogos(api, { scope: cloud.config.projectUrl });
 	setCompanyLogos(logos);
+	const wordmarks = new CompanyWordmarkCache(cloud.config.projectUrl);
+	setCompanyWordmarks(wordmarks);
 
 	const topbar = h("header", { class: "topbar" });
 	const rail = h("aside", { id: "company-navigation", class: "rail", "aria-label": t("Company navigation") });
 	const main = h("main", { class: "main", tabindex: "-1" });
-	// Company notices are no popup: the open conversation places this above its composer.
 	const executionNotices = h("div", { class: "company-notices" });
 	const backdrop = h("button", {
 		type: "button",
@@ -219,15 +404,10 @@ export function mountApplication(
 			"aria-controls": "company-navigation",
 			"aria-expanded": "false",
 			hidden: true,
-			onclick: () => {
-				railLayout.setHidden(false);
-				syncRailReopen();
-				render();
-			},
+			onclick: toggleSidebar,
 		},
 		icon("navigation"),
 	);
-	// A deploy since this tab loaded: one quiet line offers the new build (app/new-version.ts).
 	const versionLine = h("div", { class: "app-version-notice", hidden: true });
 	const versionWatch = new AbortController();
 	const frame = h(
@@ -251,6 +431,14 @@ export function mountApplication(
 	);
 	const railLayout = new RailLayout(frame, rail);
 	rail.after(railLayout.el);
+	function toggleSidebar(): void {
+		const toggle = rail.querySelector<HTMLButtonElement>(".rail-sidebar-toggle");
+		const focused = document.activeElement === reopenRailBtn || document.activeElement === toggle;
+		railLayout.toggleHidden();
+		syncRailReopen();
+		render();
+		if (focused) (railLayout.hidden ? reopenRailBtn : toggle)?.focus({ preventScroll: true });
+	}
 	function syncRailReopen(): void {
 		const show = !rail.hidden && railLayout.hidden && !isPhoneLayout();
 		reopenRailBtn.hidden = !show;
@@ -260,18 +448,16 @@ export function mountApplication(
 	installHoverGlides(versionWatch.signal);
 	syncRailReopen();
 	applyLanguage();
-	// Interface text and times are read when they are drawn: a new language or
-	// time zone redraws the screens in place (see redrawScreens).
 	window.addEventListener("languagechange", onLanguage);
 	window.addEventListener("qorpera-language-change", onLanguage);
 	window.addEventListener("qorpera-time-zone-change", redrawScreens);
 	const unwatchTheme = watchTheme();
 	const unwatchBrowserBar = watchBrowserBar(root);
 	let disposed = false;
+	let localePending = Boolean(options?.localeReady);
 	let settings: SettingsView | undefined;
 	let feedback: FeedbackView | undefined;
 	let friendsWindow: FriendsWindow | undefined;
-	/** Friends see this account online while a tab is in front (online-mark.ts). */
 	const online = watchOnline(
 		() => api.markOnline(),
 		() => Boolean(auth.userId),
@@ -281,19 +467,22 @@ export function mountApplication(
 		friendsWindow.dispose();
 		friendsWindow = undefined;
 		if (!restoreFocus) return;
-		// Opened over Settings, Friends give the focus back to Settings' own Friends button.
 		(
 			settings?.el.querySelector<HTMLElement>(".settings-friends") ??
 			frame.querySelector<HTMLElement>(".account-friends")
 		)?.focus();
 	}
-	/** Friends as a window of its own, over whatever is open: Settings stay open behind it (Jonas, 9 Nov 2026). */
 	function openFriends(): void {
 		if (friendsWindow || feedback || !auth.userId) return;
-		// Over Settings it shares their friends list, so the invitation picker behind it follows every change.
-		friendsWindow = new FriendsWindow(api, hub, () => closeFriends(), settings?.friends);
-		root.append(friendsWindow.el);
-		friendsWindow.open();
+		const mount = (Loaded: typeof FriendsWindow) => {
+			if (disposed || friendsWindow || feedback || !auth.userId) return;
+			friendsWindow = new Loaded(api, hub, () => closeFriends(), settings?.friends);
+			root.append(friendsWindow.el);
+			friendsWindow.open();
+		};
+		const cached = friendsWindowModule.get();
+		if (cached) mount(cached.FriendsWindow);
+		else void friendsWindowModule.load().then((mod) => mount(mod.FriendsWindow));
 	}
 	function closeFeedback(restoreFocus = true): void {
 		if (!feedback) return;
@@ -303,12 +492,17 @@ export function mountApplication(
 	}
 	function openFeedback(): void {
 		if (feedback || settings || friendsWindow || !auth.userId) return;
-		feedback = new FeedbackView(api, () => closeFeedback());
-		root.append(feedback.el);
-		feedback.open();
+		const mount = (Loaded: typeof FeedbackView) => {
+			if (disposed || feedback || settings || friendsWindow || !auth.userId) return;
+			feedback = new Loaded(api, () => closeFeedback());
+			root.append(feedback.el);
+			feedback.open();
+		};
+		const cached = feedbackViewModule.get();
+		if (cached) mount(cached.FeedbackView);
+		else void feedbackViewModule.load().then((mod) => mount(mod.FeedbackView));
 	}
 	function closeSettings(restoreFocus = true): void {
-		// A Friends window over Settings uses their friends list: it closes with them (access to the company lost).
 		if (settings) closeFriends(false);
 		settings?.dispose();
 		settings = undefined;
@@ -341,22 +535,29 @@ export function mountApplication(
 	function openSettings(tab?: SettingsTab): void {
 		if (settings || feedback || !auth.userId) return;
 		closeFriends(false);
-		settings = new SettingsView(
-			api,
-			auth,
-			hub,
-			profiles,
-			company?.store.get().accessLost ? undefined : company,
-			() => closeSettings(),
-			companyRemovedHandler(),
-			tab,
-			openFriends,
-		);
-		frame.inert = true;
-		root.append(settings.el);
-		settings.focus();
+		const mount = (Loaded: typeof SettingsView) => {
+			if (disposed || settings || feedback || !auth.userId) return;
+			settings = new Loaded(
+				api,
+				auth,
+				hub,
+				profiles,
+				company?.store.get().accessLost ? undefined : company,
+				() => closeSettings(),
+				companyRemovedHandler(),
+				tab,
+				openFriends,
+				executionNotices,
+			);
+			frame.inert = true;
+			root.append(settings.el);
+			notices?.reveal();
+			settings.focus();
+		};
+		const cached = settingsViewModule.get();
+		if (cached) mount(cached.SettingsView);
+		else void settingsViewModule.load().then((mod) => mount(mod.SettingsView));
 	}
-	/** Shows a Company File page beside the open chat. Again on what is shown already, it reads it again. */
 	function openSide(target: SidePanelTarget): void {
 		if (!conversation?.el.isConnected || !sidePanel) return;
 		const shown = conversation.beside;
@@ -367,8 +568,6 @@ export function mountApplication(
 		}
 		conversation.showBeside(sidePanel(target));
 	}
-	/** Opens an agent's app as a page of its own (`#/c/{id}/a/{name}`), or a concept of the company's product in the
-	 * Concepts viewer (`#/c/{id}/concepts/{name}`); shown already, it reads it again. */
 	function openApp(name: string): void {
 		const controller = company;
 		if (!controller) return;
@@ -400,7 +599,6 @@ export function mountApplication(
 		}
 		navigate({ name: "company", profileId: controller.profile.profileId, section: "app", id: name });
 	}
-	/** Whether the open company's app `name` is a concept of its product, as its apps were last read. */
 	function isConcept(controller: CompanyController, name: string): boolean {
 		return companyConcepts(controller.store.get().apps ?? []).some((app) => app.name === name);
 	}
@@ -419,9 +617,23 @@ export function mountApplication(
 			openApp(app.dataset.appName);
 			return;
 		}
-		// A link to the page of the app that is already open (its icon in the rail) leads nowhere new, and the app's page
-		// has no Reload of its own: an ordinary press on it reads the app again, which also lets it ask again (§5). A
-		// modified click stays the link's own (a new tab), and a link to any other place goes there by itself.
+		const surfaceTarget =
+			event.target instanceof Element ? event.target.closest<HTMLElement>("[data-surface-slug]") : null;
+		if (surfaceTarget?.dataset.surfaceSlug && company && !event.defaultPrevented) {
+			event.preventDefault();
+			const slug = surfaceTarget.dataset.surfaceSlug;
+			const tab = surfaceTarget.dataset.surfaceTab;
+			if (tab) surfacesOf(company)?.requestStudioTab(slug, tab);
+			if (settings) closeSettings(false);
+			if (surfaceView?.company === company && surfaceView.view.slug === slug && main.contains(surfaceView.view.el)) {
+				surfaceView.view.update();
+			} else {
+				const before = location.hash;
+				navigate({ name: "company", profileId: company.profile.profileId, section: "surface", id: slug });
+				if (location.hash === before) render();
+			}
+			return;
+		}
 		const here = event.target instanceof Element ? event.target.closest<HTMLElement>("a[data-href]") : null;
 		if (here && !event.defaultPrevented && appPage && here.getAttribute("data-href") === location.hash) {
 			const route = currentRoute();
@@ -437,7 +649,6 @@ export function mountApplication(
 		if (path === undefined || event.defaultPrevented) return;
 		event.preventDefault();
 		const fromConversation = conversation !== undefined && main.contains(link);
-		// An HTML page in an agent's message opens beside the chat, live.
 		if (fromConversation && conversation?.el.isConnected && sidePanel && /\.html?$/i.test(path)) {
 			openSide({ kind: "page", path });
 			return;
@@ -446,79 +657,180 @@ export function mountApplication(
 	}
 	root.addEventListener("click", onFolderLink);
 	installSearchShortcut();
-	// An app's card in a message names it by its folder; once the company's apps are read it shows the app as the drawer
-	// does (its emblem in its colour there, views/shell.ts `appLook`) and what it is about in one line, whole on a
-	// hover (ui/markdown.ts draws the card plain, as it has no company). The card a note from an app opens with keeps
-	// what the note is about as its line, and takes the app's own name as its title.
-	// A question card's option that previews an app gets the app's cover, or its emblem and title, the same way: in a
-	// thread, in an app's page and in the Concepts viewer's dock, all on this page, and without redrawing the card, so
-	// a pick or an answer being typed stays (ui/interaction-card.ts refreshAppPreviews; review r1 of #1763, F1).
-	const APP_CARD_SELECTOR = ".app-card[data-app-name], [data-preview-app]";
-	const hasDecoratableCard = (records: readonly MutationRecord[]): boolean => {
+	const APP_CARD_SELECTOR = ".app-card[data-app-name], .surface-card[data-surface-slug], [data-preview-app]";
+	const pendingCardRoots = new Set<Element>();
+	let observedCardTarget: Element | undefined;
+	let lastDecorated:
+		| {
+				readonly target: Element;
+				readonly company: CompanyController;
+				readonly apps: readonly CompanyApp[] | undefined;
+				readonly appGroups: unknown;
+				readonly appLayout: unknown;
+				readonly appIcons: unknown;
+				readonly surfaces: unknown;
+		  }
+		| undefined;
+	const isDirectAppCard = (node: Element): boolean =>
+		(node.classList.contains("app-card") && node.hasAttribute("data-app-name")) ||
+		(node.classList.contains("surface-card") && node.hasAttribute("data-surface-slug")) ||
+		node.hasAttribute("data-preview-app");
+	const collectDecoratableRoots = (records: readonly MutationRecord[]): boolean => {
+		let found = false;
 		for (const record of records) {
 			for (const node of record.addedNodes) {
 				if (!(node instanceof Element)) continue;
-				if (node.matches(APP_CARD_SELECTOR) || node.querySelector(APP_CARD_SELECTOR) !== null) return true;
+				if (isDirectAppCard(node)) {
+					pendingCardRoots.add(node);
+					found = true;
+					continue;
+				}
+				// WHY: Skip leaf streaming nodes in O(1) instead of running DOM selector scans across the tree.
+				if (node.childElementCount === 0) continue;
+				if (node.querySelector(APP_CARD_SELECTOR) !== null) {
+					pendingCardRoots.add(node);
+					found = true;
+				}
 			}
 		}
-		return false;
+		return found;
 	};
-	const decorateAppCards = () => {
-		const apps = company?.store.get().apps;
-		if (!company || !apps) return;
+	const decorateCardElement = (
+		card: HTMLElement,
+		activeCompany: CompanyController,
+		byName: Map<string, CompanyApp>,
+	): void => {
+		const app = card.dataset.appName ? byName.get(card.dataset.appName) : undefined;
+		const look = app && appLook(activeCompany, app);
+		if (!app?.manifest || !look) return;
+		const about = app.manifest.about ?? "";
+		const shown = JSON.stringify([look.key, about, app.manifest.name]);
+		if (card.dataset.shown === shown) return;
+		card.dataset.shown = shown;
+		card.querySelector(".app-card-emblem")?.replaceChildren(look.emblem());
+		if (look.colour) card.style.setProperty("--app-colour", look.colour);
+		else card.style.removeProperty("--app-colour");
+		if (card.classList.contains("is-note")) {
+			const title = card.querySelector<HTMLElement>(".app-card-title");
+			if (title) title.textContent = app.manifest.name;
+			return;
+		}
+		const note = card.querySelector<HTMLElement>(".app-card-note");
+		if (!note) return;
+		note.textContent = about || t("App");
+		if (about) note.title = about;
+		else note.removeAttribute("title");
+	};
+	const decorateAppCards = (roots?: readonly Element[]) => {
+		const activeCompany = company;
+		if (!activeCompany) return;
+		const targets = roots ?? (observedCardTarget ? [observedCardTarget] : []);
+		if (!targets.length) return;
+		const companyState = activeCompany.store.get();
+		const surfaces = surfacesOf(activeCompany);
+		const apps = companyState.apps;
+		if (!roots) {
+			const target = targets[0]!;
+			if (
+				lastDecorated &&
+				lastDecorated.target === target &&
+				lastDecorated.company === activeCompany &&
+				lastDecorated.apps === apps &&
+				lastDecorated.appGroups === companyState.appGroups &&
+				lastDecorated.appLayout === companyState.appLayout &&
+				lastDecorated.appIcons === companyState.appIcons &&
+				lastDecorated.surfaces === surfaces?.state.surfaces
+			) {
+				return;
+			}
+			lastDecorated = {
+				target,
+				company: activeCompany,
+				apps,
+				appGroups: companyState.appGroups,
+				appLayout: companyState.appLayout,
+				appIcons: companyState.appIcons,
+				surfaces: surfaces?.state.surfaces,
+			};
+		}
+		if (surfaces?.state.surfaces.length) {
+			const bySlug = surfacesBySlug(surfaces);
+			for (const target of targets) {
+				if (!target.isConnected) continue;
+				if (
+					target instanceof HTMLElement &&
+					target.classList.contains("surface-card") &&
+					target.dataset.surfaceSlug
+				) {
+					decorateSurfaceFigure(target, surfaces, bySlug);
+					continue;
+				}
+				for (const card of target.querySelectorAll<HTMLElement>(".surface-card[data-surface-slug]")) {
+					decorateSurfaceFigure(card, surfaces, bySlug);
+				}
+			}
+		}
+		if (!apps?.length) return;
 		const byName = appsByName(apps);
-		refreshAppPreviews(main, (name) => cardAppOf(apps, name), cardImages.get(company));
-		for (const card of main.querySelectorAll<HTMLElement>(".app-card[data-app-name]")) {
-			const app = card.dataset.appName ? byName.get(card.dataset.appName) : undefined;
-			const look = app && appLook(company, app);
-			if (!app?.manifest || !look) continue;
-			const about = app.manifest.about ?? "";
-			const shown = JSON.stringify([look.key, about, app.manifest.name]);
-			if (card.dataset.shown === shown) continue;
-			card.dataset.shown = shown;
-			card.querySelector(".app-card-emblem")?.replaceChildren(look.emblem());
-			if (look.colour) card.style.setProperty("--app-colour", look.colour);
-			else card.style.removeProperty("--app-colour");
-			if (card.classList.contains("is-note")) {
-				const title = card.querySelector<HTMLElement>(".app-card-title");
-				if (title) title.textContent = app.manifest.name;
+		const reader = cardImages.get(activeCompany);
+		for (const target of targets) {
+			if (!target.isConnected) continue;
+			refreshAppPreviews(target, (name) => cardAppOf(apps, name), reader);
+			if (target instanceof HTMLElement && target.classList.contains("app-card") && target.dataset.appName) {
+				decorateCardElement(target, activeCompany, byName);
 				continue;
 			}
-			const note = card.querySelector<HTMLElement>(".app-card-note");
-			if (!note) continue;
-			note.textContent = about || t("App");
-			if (about) note.title = about;
-			else note.removeAttribute("title");
+			for (const card of target.querySelectorAll<HTMLElement>(".app-card[data-app-name]")) {
+				decorateCardElement(card, activeCompany, byName);
+			}
 		}
 	};
+	const hasDecoratableTargets = (): boolean =>
+		Boolean(
+			company &&
+				((company.store.get().apps?.length ?? 0) > 0 || (surfacesOf(company)?.state.surfaces.length ?? 0) > 0),
+		);
 	let decorating = false;
 	const appCardObserver = new MutationObserver((records) => {
-		if (decorating || !hasDecoratableCard(records)) return;
+		if (decorating || !hasDecoratableTargets() || !collectDecoratableRoots(records)) return;
 		decorating = true;
 		queueMicrotask(() => {
 			try {
-				if (!disposed) decorateAppCards();
+				const roots = [...pendingCardRoots];
+				pendingCardRoots.clear();
+				if (!disposed && roots.length) decorateAppCards(roots);
 			} finally {
 				appCardObserver.takeRecords();
 				decorating = false;
 			}
 		});
 	});
-	appCardObserver.observe(main, { childList: true, subtree: true });
+	const activeCardTarget = (): Element | undefined => {
+		const route = currentRoute();
+		if (route.name !== "company") return undefined;
+		if (route.section === "chat" && conversation?.el.isConnected) return conversation.el;
+		if (route.section === "app" && appPage?.el.isConnected) return appPage.el;
+		if (route.section === "concepts" && conceptsView?.el.isConnected) return conceptsView.el;
+		return undefined;
+	};
+	const syncAppCardObserver = (target: Element | undefined = activeCardTarget()): void => {
+		const nextTarget =
+			!disposed && company && !company.store.get().accessLost && hasDecoratableTargets() ? target : undefined;
+		if (nextTarget === observedCardTarget) return;
+		appCardObserver.disconnect();
+		pendingCardRoots.clear();
+		observedCardTarget = nextTarget;
+		if (nextTarget) appCardObserver.observe(nextTarget, { childList: true, subtree: true });
+	};
 	let routeRevision = 0;
 	let accountRevision = 0;
 	holdWebsiteIdea();
-	// Taken from the page hash once at startup and on every route change; the
-	// broker appends it after the provider consent (see cloud/connectors.ts).
 	let connectorReturn = takeConnectorReturn();
-	// "Continue with ChatGPT": OpenAI's callback sends the member back with a one-time confirmation.
 	let planReturn = takeChatGptPlanReturn();
-	// Stripe's card page sends the member back to the account page.
 	let checkoutReturn = takeGoodWillReturn();
 	let accountUserId: string | undefined;
 	let navigationOpen = false;
 	let navigationFocus: "rail" | "toggle" | undefined;
-	/** Why the app could not start, when reading the cloud session failed. */
 	let startError: HTMLElement | undefined;
 	let pendingCompany:
 		| { profileId: string; revision: number; promise: Promise<CompanyController | undefined> }
@@ -560,7 +872,6 @@ export function mountApplication(
 		checkoutReturn = takeGoodWillReturn() ?? checkoutReturn;
 		closeSettings(false);
 		closeFeedback(false);
-		// An accepted company invitation opens the company: the Friends window gives way to it.
 		closeFriends(false);
 		settingsAfterHome = undefined;
 		routeRevision++;
@@ -572,30 +883,26 @@ export function mountApplication(
 	window.addEventListener("keydown", onEscape);
 	window.addEventListener("resize", syncNavigation);
 
+	const WARM_COMPANIES_MAX = 3;
+	const WARM_SURFACES_MAX = 3;
+	const warmCompanies = new Map<string, CompanyController>();
+	const warmSurfaces = new Map<string, SurfaceView>();
+	let companyActiveAbort: AbortController | undefined;
 	let company: CompanyController | undefined;
 	let notices: ExecutionNotices | undefined;
-	/** Which of the open company's two pages are on (Interfaces C6a), read with its folder. */
+	let shownAccountAlerts = 0;
 	let interfacePages: CompanyInterfacePages | undefined;
 	let companyDatabases: CompanyDatabases | undefined;
-	/** What the open company's pages read from its folder, its tables and files, followed there (Interfaces step I7). */
 	let interfaceFolder: CompanyInterfaceFolder | undefined;
 	let surfaceFolderHints: { close(): Promise<void> } | undefined;
-	/** The agents' interface apps in the open company's folder, followed there (RUNTIME-INTERFACE-APPS.md §4). */
 	let companyApps: CompanyApps | undefined;
-	/** The agents' next runs for the rail's line under each name (app/agent-notes.ts), while the company is open. */
 	let agentNotes: AgentNotes | undefined;
-	/** Makes the side panel of a Company File page for the open company: set while one is drawn. */
 	let sidePanel: ((target: SidePanelTarget) => AppPanel) | undefined;
-	/** The agent's app on its own page (`#/c/{id}/a/{name}`), while that route shows. */
 	let appPage: AppPanel | undefined;
-	/** The open company's last conversation, where an app's page leads back to. */
 	let appReturn: string | undefined;
-	/** The company's concepts, full screen (`#/c/{id}/concepts`), while that route shows. */
 	let conceptsView: ConceptsView | undefined;
-	/** The company whose sites were read for the apps drawer. */
 	let sitesRead: CompanyController | undefined;
 	let sitesOncePublished: ReturnType<typeof readSitesOncePublished> | undefined;
-	/** One of the company's websites, live with its numbers (`#/c/{id}/site/{slug}`), kept while that route shows. */
 	let siteView:
 		| {
 				readonly company: CompanyController;
@@ -604,11 +911,20 @@ export function mountApplication(
 				readonly el: HTMLElement;
 		  }
 		| undefined;
-	/** The company's What's new page (`#/c/{id}/whats-new`), kept while that route shows, and the company read for the
-	 * apps drawer's entry. */
 	let whatsNewPage:
 		| { readonly company: CompanyController; readonly view: WhatsNewView; readonly el: HTMLElement }
 		| undefined;
+	const missionsClient = createWebMissions(cloud);
+	const appMissions = new WeakMap<CompanyController, MissionsStore>();
+	const openDecisionSurface = (controller: CompanyController, surfaceSlug: string, sessionId?: string): void => {
+		if (sessionId) surfacesOf(controller)?.openSessionReview(surfaceSlug, sessionId);
+		navigate({
+			name: "company",
+			profileId: controller.profile.profileId,
+			section: "surface",
+			id: surfaceSlug,
+		});
+	};
 	let newProgramPage: { readonly company: CompanyController; readonly view: NewProgramPage } | undefined;
 	let surfaceView: { readonly company: CompanyController; readonly view: SurfaceView } | undefined;
 	const pendingSurfaceDisposals = new Set<() => void>();
@@ -627,21 +943,59 @@ export function mountApplication(
 		pendingSurfaceDisposals.add(finish);
 		cancel = deferOffFrame(finish);
 	};
+	const disposeWarmSurfaces = (): void => {
+		for (const view of warmSurfaces.values()) view.dispose();
+		warmSurfaces.clear();
+	};
+	const stopWarmCompany = (profileId: string): void => {
+		const cached = warmCompanies.get(profileId);
+		if (!cached) return;
+		warmCompanies.delete(profileId);
+		cached.stop();
+	};
+	const clearWarmCompanies = (): void => {
+		for (const cached of warmCompanies.values()) cached.stop();
+		warmCompanies.clear();
+	};
+	const warmCompanyFor = (profileId: string): CompanyController | undefined => {
+		const cached = warmCompanies.get(profileId);
+		if (!cached) return undefined;
+		if (
+			disposed ||
+			cached.userId !== auth.userId ||
+			cached.signal.aborted ||
+			cached.store.get().accessLost ||
+			!profiles.some((item) => item.profileId === profileId)
+		) {
+			stopWarmCompany(profileId);
+			return undefined;
+		}
+		return cached;
+	};
 	let releasesRead: CompanyController | undefined;
-	/** The open company's mail as the member reads it, for the Mailbox page (Interfaces step I5c). */
 	let mail: CompanyMail | undefined;
-	let computer: WebCompanyComputer | undefined;
-	let computerPanels: ComputerPanels | undefined;
+	let computerPanels: ComputerPanelsLike | undefined;
 	let conversation: ConversationView | undefined;
-	/** The chat with another member on screen, and the company it is in. */
 	let memberChat: { view: MemberChatView; company: CompanyController } | undefined;
-	/** The agent or group chat card opened from the rail, and what an agent card asked for once its chat is on screen. */
 	let agentCard: AgentDetails | GroupDetails | undefined;
 	let agentPage: { agentId: string; page: AgentPage; until: number } | undefined;
 	const cardImages = new WeakMap<CompanyController, ReturnType<typeof folderImageReader>>();
-	/** Each company's What's new reads and writes, as the apps drawer, What's new's page and the threads' "a change is
-	 * ready" cards make them: numbered as they start, one shared read out at a time for the drawer and the threads, never
-	 * across a write from any of them, and the latest-started answer as the company's last read (app/release-reads.ts). */
+	// WHY: Scope folder listing SWR caches per company and authority so role changes never reuse stale listings.
+	const folderListingCaches = new WeakMap<
+		CompanyController,
+		{ authority: string; cache: Map<string, CachedFolderListing> }
+	>();
+	const folderListingCacheFor = (
+		controller: CompanyController,
+		authority: string,
+	): Map<string, CachedFolderListing> => {
+		const existing = folderListingCaches.get(controller);
+		if (existing && existing.authority === authority) return existing.cache;
+		existing?.cache.clear();
+		const created = new Map<string, CachedFolderListing>();
+		folderListingCaches.set(controller, { authority, cache: created });
+		return created;
+	};
 	const releaseReads = new WeakMap<CompanyController, CompanyReleaseReads>();
 	const companyReleases = (controller: CompanyController): CompanyReleaseReads => {
 		let reads = releaseReads.get(controller);
@@ -654,23 +1008,17 @@ export function mountApplication(
 	const showReleases = (controller: CompanyController, read: CodeReleases) => {
 		const newest = companyReleases(controller).last ?? read;
 		const nextWhatsNew = whatsNewEntry(controller, newest);
-		if (JSON.stringify(controller.store.get().whatsNew) === JSON.stringify(nextWhatsNew)) return;
+		if (deepEqual(controller.store.get().whatsNew, nextWhatsNew)) return;
 		controller.store.set({ whatsNew: nextWhatsNew });
 	};
-	/** Each company's open questions for its app pages and Concepts viewer, read only while one is on screen. */
 	const appQuestions = new WeakMap<CompanyController, OpenQuestions>();
-	/** Each company's databases for its app pages: one held watch call for all of them, while the company is open. */
 	const appData = new WeakMap<CompanyController, CompanyData>();
-	/** Each company's platform numbers for its app pages (`qorpera/*`), while the company is open. */
 	const appNumbers = new WeakMap<CompanyController, CompanyNumbers>();
-	/** Notes held for the company's apps, by app, while their thread could not take them (app/app-actions.ts
-	 * `HeldNote`): kept while the company is open, whichever page the member goes to meanwhile. */
 	const heldNotes = new WeakMap<
 		CompanyController,
 		{ readonly notes: Map<string, HeldNote>; readonly back: Map<string, () => void> }
 	>();
 	const askAccounts = new WeakMap<CompanyController, TellAccounts>();
-	/** Each company's reading of itself for its app pages that read `reading` (the map kit), while the company is open. */
 	const appReading = new WeakMap<CompanyController, CompanyReading>();
 	let newConversation: NewConversationView | undefined;
 	let startingSession: { sessionId: string } | undefined;
@@ -678,20 +1026,26 @@ export function mountApplication(
 	let teamFeedback: TeamFeedback = {};
 	let accountState: AccountViewState = {};
 	let accountPayments: MyGoodWillView | undefined;
-	let meetState: MeetState = {};
+	let accountPaymentsAbort: AbortController | undefined;
+	let accountAbort = new AbortController();
 	let unsubscribeCompany: (() => void) | undefined;
 	let homeReason: string | undefined;
-	/** A Settings tab to open once the company home has resolved: home moves on to the Co-Founder's
-	 * conversation, and that route change would close Settings opened before it. */
 	let settingsAfterHome: SettingsTab | undefined;
 
-	const render = debounce(() => void draw(), 10);
+	const render = debounce(() => void draw().catch((error) => console.error("render failed:", error)), 10);
 
 	function observeAccount(): void {
 		const currentHub = hub;
 		hub.store.subscribe(() => {
 			if (hub !== currentHub) return;
-			profiles = currentHub.store.get().profiles;
+			const hubState = currentHub.store.get();
+			profiles = hubState.profiles;
+			if (hubState.loaded) {
+				const valid = new Set(profiles.map((item) => item.profileId));
+				for (const profileId of [...warmCompanies.keys()]) {
+					if (!valid.has(profileId)) stopWarmCompany(profileId);
+				}
+			}
 			settings?.updateProfiles(profiles);
 			render();
 		});
@@ -700,11 +1054,9 @@ export function mountApplication(
 	auth.store.subscribe(() => {
 		const userId = auth.userId;
 		if (userId !== accountUserId) {
-			// A return from Stripe belongs to the member who paid, not to whoever signs in next;
-			// the first sign-in of the page (back from Stripe) keeps it.
-			if (accountUserId !== undefined) checkoutReturn = undefined;
-			// So does a ChatGPT plan sign-in: it is finished only for the member who started it.
-			if (accountUserId !== undefined && planReturn) {
+			const switchingAccount = accountUserId !== undefined;
+			if (switchingAccount) checkoutReturn = undefined;
+			if (switchingAccount && planReturn) {
 				planReturn = undefined;
 				forgetChatGptPlanSignIn();
 			}
@@ -712,19 +1064,23 @@ export function mountApplication(
 			closeFeedback(false);
 			closeFriends(false);
 			accountUserId = userId;
+			accountAbort.abort();
+			accountAbort = new AbortController();
 			online.mark();
 			pictures.reset();
-			logos.reset();
+			logos.setAccount(userId, switchingAccount);
+			wordmarks.setAccount(userId, switchingAccount);
 			accountRevision++;
 			routeRevision++;
-			teardownCompany();
+			teardownCompany(true);
 			teardownFounding();
 			hub.dispose();
 			profiles = [];
 			accountState = {};
+			accountPaymentsAbort?.abort();
+			accountPaymentsAbort = undefined;
 			accountPayments?.dispose();
 			accountPayments = undefined;
-			meetState = {};
 			resolvingRoute = undefined;
 			routeError = undefined;
 			navigationOpen = false;
@@ -742,6 +1098,19 @@ export function mountApplication(
 	});
 	window.addEventListener("hashchange", onRouteChange);
 
+	const wordmarkFolder = (profile: HostedProfile, userId: string, signal: AbortSignal) =>
+		new WebCompanyFiles(
+			cloud,
+			profile,
+			userId,
+			"viewer",
+			signal,
+			() => {
+				if (disposed || auth.userId !== userId) throw new Error(t("Company access changed."));
+			},
+			false,
+		).folder();
+
 	function shellContext(user: User | null, route: Route): ShellContext {
 		return {
 			profiles,
@@ -753,16 +1122,25 @@ export function mountApplication(
 			openFriends,
 			invites: api,
 			invitations: hub.store.get().invitations.length,
-			...(route.name === "company" && route.section !== "meet" && company && !company.store.get().accessLost
+			accountAlerts: notices?.count ?? 0,
+			prefetchCompanyWordmarks: (list) => {
+				const userId = auth.userId;
+				if (!userId || disposed) return;
+				const currentProfileId = company?.profile.profileId;
+				const targets = list
+					.filter((profile) => profile.profileId !== currentProfileId)
+					.map((profile) => ({
+						profileId: profile.profileId,
+						createFolder: (signal: AbortSignal) => wordmarkFolder(profile, userId, signal),
+					}));
+				if (targets.length > 0) void wordmarks.prefetchMany(targets);
+			},
+			...(route.name === "company" && company && !company.store.get().accessLost
 				? {
 						navigation: { open: navigationOpen, toggle: () => setNavigationOpen(!navigationOpen) },
 						sidebar: {
 							hidden: railLayout.hidden,
-							toggle: () => {
-								railLayout.toggleHidden();
-								syncRailReopen();
-								render();
-							},
+							toggle: toggleSidebar,
 						},
 					}
 				: {}),
@@ -770,8 +1148,6 @@ export function mountApplication(
 	}
 
 	let shownLocale = presentationLocale();
-	/** A new language redraws everything with text in it, Settings included:
-	 * it reopens on the same tab with the focus back on the language. */
 	function onLanguage(): void {
 		applyLanguage();
 		if (disposed || presentationLocale() === shownLocale) return;
@@ -789,21 +1165,21 @@ export function mountApplication(
 		settings?.el.querySelector<HTMLElement>(".preference-picker-button")?.focus();
 	}
 
-	/** Rebuild the route's screens from the stores, which keep drafts,
-	 * attachments and edits. A new-conversation draft lives only in its screen,
-	 * so that stays until it is left. */
 	function redrawScreens(): void {
 		if (disposed) return;
-		// The founding table's page and the new-company box keep their text between refreshes; a new language
-		// builds them again.
 		relabelNewCompany(hub);
-		if (founding)
-			founding = {
-				controller: founding.controller,
-				view: new FoundingView(founding.controller, founding.view.drafts()),
-			};
-		notices?.dispose();
+		if (founding) {
+			const mod = foundingModule.get();
+			if (mod)
+				founding = {
+					controller: founding.controller,
+					view: new mod.FoundingView(founding.controller, founding.view.drafts()),
+				};
+		}
+		const oldNotices = notices;
 		notices = undefined;
+		shownAccountAlerts = 0;
+		oldNotices?.dispose();
 		executionNotices.replaceChildren();
 		conversation?.dispose();
 		conversation = undefined;
@@ -821,6 +1197,7 @@ export function mountApplication(
 		newProgramPage = undefined;
 		surfaceView?.view.dispose();
 		surfaceView = undefined;
+		disposeWarmSurfaces();
 		flushPendingSurfaceDisposals();
 		if (newConversation && !newConversation.hasInput) {
 			newConversation.dispose();
@@ -830,9 +1207,11 @@ export function mountApplication(
 	}
 
 	function disposeCompanyViews(): void {
-		disposeInterface(main);
-		notices?.dispose();
+		interfaceViewModule.get()?.disposeInterface(main);
+		const oldNotices = notices;
 		notices = undefined;
+		shownAccountAlerts = 0;
+		oldNotices?.dispose();
 		interfacePages?.dispose();
 		interfacePages = undefined;
 		companyDatabases?.dispose();
@@ -847,6 +1226,19 @@ export function mountApplication(
 		agentNotes = undefined;
 		sidePanel = undefined;
 		appPage?.dispose();
+		for (const el of [
+			appPage?.el,
+			siteView?.el,
+			whatsNewPage?.el,
+			newProgramPage?.view.el,
+			surfaceView?.view.el,
+			conceptsView?.el,
+			conversation?.el,
+			memberChat?.view.el,
+			newConversation?.el,
+		]) {
+			if (el?.parentElement === main) el.remove();
+		}
 		appPage = undefined;
 		appReturn = undefined;
 		siteView?.view.dispose();
@@ -857,6 +1249,7 @@ export function mountApplication(
 		newProgramPage = undefined;
 		surfaceView?.view.dispose();
 		surfaceView = undefined;
+		disposeWarmSurfaces();
 		flushPendingSurfaceDisposals();
 		conceptsView?.dispose();
 		conceptsView = undefined;
@@ -874,14 +1267,19 @@ export function mountApplication(
 		computerPanels = undefined;
 	}
 
-	function teardownCompany(): void {
+	function detachCompany(park: boolean): void {
+		const active = company;
+		lastDecorated = undefined;
+		syncAppCardObserver(undefined);
 		settingsAfterHome = undefined;
-		clearShellCompanyState(company);
+		clearShellCompanyState(active);
+		if (!disposed) railLayout.setWebsiteMode(false);
 		disposeCompanyViews();
 		executionNotices.replaceChildren();
 		unsubscribeCompany?.();
 		unsubscribeCompany = undefined;
-		company?.stop();
+		companyActiveAbort?.abort();
+		companyActiveAbort = undefined;
 		pendingCompany = undefined;
 		company = undefined;
 		sitesRead = undefined;
@@ -889,16 +1287,53 @@ export function mountApplication(
 		releasesRead = undefined;
 		showWaitingInTitle(0);
 		agentPage = undefined;
-		computer = undefined;
 		homeReason = undefined;
 		teamFeedback = {};
-		meetState = {};
+		if (!active) return;
+		const state = active.store.get();
+		const cacheable =
+			park &&
+			!disposed &&
+			!active.signal.aborted &&
+			!state.accessLost &&
+			!state.loading &&
+			active.userId === auth.userId &&
+			profiles.some((item) => item.profileId === active.profile.profileId);
+		if (cacheable) {
+			active.suspend();
+			surfacesStoreOf(active)?.suspend();
+			appQuestions.get(active)?.pause();
+			appMissions.get(active)?.setAccess(false, false);
+			appData.get(active)?.pause();
+			appNumbers.get(active)?.pause();
+			warmCompanies.delete(active.profile.profileId);
+			warmCompanies.set(active.profile.profileId, active);
+			while (warmCompanies.size > WARM_COMPANIES_MAX) {
+				const oldestKey = warmCompanies.keys().next().value;
+				if (!oldestKey) break;
+				stopWarmCompany(oldestKey);
+			}
+			return;
+		}
+		active.stop();
+	}
+
+	function parkCompany(): void {
+		detachCompany(true);
+	}
+
+	function teardownCompany(clearWarm = false): void {
+		detachCompany(false);
+		if (clearWarm) clearWarmCompanies();
 	}
 
 	function companyRemovedHandler(): (profileId: string) => void {
 		const currentHub = hub;
 		return (profileId) => {
 			if (disposed || hub !== currentHub) return;
+			logos.forget(profileId);
+			wordmarks.forget(profileId);
+			stopWarmCompany(profileId);
 			void currentHub.companyRemoved(profileId);
 			const route = currentRoute();
 			if (route.name === "company" && route.profileId === profileId) {
@@ -909,13 +1344,127 @@ export function mountApplication(
 		};
 	}
 
+	function createComputerPanels(
+		controller: CompanyController,
+		profile: HostedProfile,
+		userId: string,
+	): ComputerPanelsLike {
+		return new LazyComputerPanels(
+			(WebComputer) =>
+				new WebComputer(cloud, profile, userId, controller.signal, () => {
+					if (disposed || company !== controller || auth.userId !== userId || controller.store.get().accessLost)
+						throw new Error(t("Company access is unavailable."));
+				}),
+			controller.signal,
+			{
+				hints: (listener) => controller.onInvalidate(listener),
+				timeZone: () => controller.store.get().team?.timeZone,
+				apps: () =>
+					controller.store
+						.get()
+						.apps?.filter((app) => app.manifest !== null && app.manifest.kit !== "program")
+						.map((app) => ({
+							name: app.manifest?.name ?? app.name,
+							path:
+								app.manifest === null || app.manifest.entry === "index.html"
+									? app.path
+									: `${app.path}/${app.manifest.entry}`,
+						})),
+				chooseFile: (signal) => {
+					const role = controller.store.get().team?.role;
+					if (!role) return Promise.resolve(null);
+					return lazyOpsModule.load().then(({ companyFolderChoose: { chooseInCompanyFolder } }) =>
+						chooseInCompanyFolder(
+							new WebCompanyFiles(cloud, profile, userId, role, controller.signal, () => {
+								if (
+									disposed ||
+									company !== controller ||
+									auth.userId !== userId ||
+									controller.store.get().accessLost
+								)
+									throw new Error(t("Company access changed."));
+							}),
+							signal,
+						),
+					);
+				},
+			},
+		);
+	}
+
+	function bindCompanyLogoIdentity(controller: CompanyController, surfaces: SurfacesStore): void {
+		const activeSignal = companyActiveAbort
+			? AbortSignal.any([controller.signal, companyActiveAbort.signal])
+			: controller.signal;
+		const syncCompanyLogo = () => {
+			const team = controller.store.get().team;
+			if (!team || !team.capabilities.write || controller.store.get().accessLost || activeSignal.aborted) return;
+			const current = () => {
+				if (
+					disposed ||
+					company !== controller ||
+					auth.userId !== controller.userId ||
+					controller.store.get().accessLost
+				)
+					throw new Error(t("Company access changed."));
+			};
+			void logos
+				.sync(
+					controller.profile.profileId,
+					() =>
+						new WebCompanyFiles(
+							cloud,
+							controller.profile,
+							controller.userId,
+							team.role,
+							activeSignal,
+							current,
+						).folder(),
+					activeSignal,
+				)
+				.catch(() => undefined);
+		};
+		logos.bindIdentity(controller.profile.profileId, surfaces, activeSignal, {
+			disabled: surfacesDisabledOf(controller),
+			onBaseLogoChange: syncCompanyLogo,
+		});
+	}
+
 	async function ensureCompany(profileId: string): Promise<CompanyController | undefined> {
-		if (company?.profile.profileId === profileId) return company;
+		if (company?.profile.profileId === profileId) {
+			if (!company.signal.aborted || company.store.get().accessLost) return company;
+			teardownCompany();
+		}
+		const warm = warmCompanyFor(profileId);
+		if (warm) {
+			warmCompanies.delete(profileId);
+			parkCompany();
+			if (!warm.signal.aborted && !warm.store.get().accessLost) {
+				const latest = profiles.find((item) => item.profileId === profileId);
+				if (latest && !deepEqual(latest, warm.profile)) {
+					warm.store.set({ profile: latest });
+				}
+				company = warm;
+				companyActiveAbort = new AbortController();
+				computerPanels = createComputerPanels(warm, warm.profile, warm.userId);
+				unsubscribeCompany = warm.store.subscribe(() => render());
+				warm.resume();
+				const warmSurfacesStore = surfacesStoreOf(warm);
+				warmSurfacesStore?.resume();
+				appQuestions.get(warm)?.resume();
+				appData.get(warm)?.resume();
+				appNumbers.get(warm)?.resume();
+				if (warmSurfacesStore) bindCompanyLogoIdentity(warm, warmSurfacesStore);
+				logos.resumeIdentity(profileId);
+				return warm;
+			}
+			warm.stop();
+		}
 		if (pendingCompany?.profileId === profileId && pendingCompany.revision === routeRevision) {
 			if (!profiles.some((item) => item.profileId === profileId)) return pendingCompany.promise;
 			pendingCompany = undefined;
 		}
-		teardownCompany();
+		parkCompany();
 		const current = captureRoute();
 		const currentHub = hub;
 		if (!profiles.find((item) => item.profileId === profileId) && currentHub.store.get().connectionLost)
@@ -927,7 +1476,8 @@ export function mountApplication(
 			try {
 				let profile = profiles.find((item) => item.profileId === profileId);
 				if (!profile) {
-					await currentHub.refresh();
+					// WHY: Opening a company only needs the profile list; do not block boot on invitations or founding tables.
+					await currentHub.ensureProfiles();
 					if (!current()) return undefined;
 					profile = currentHub.store.get().profiles.find((item) => item.profileId === profileId);
 				}
@@ -956,9 +1506,6 @@ export function mountApplication(
 									!(
 										(route.section === "chat" && route.id === target) ||
 										(route.section === "new" && startingSession?.sessionId === target) ||
-										// A note the member sent from elsewhere in the company (an app's page, the Mailbox, Generate icon
-										// in the apps drawer), on its way: their press, which named the agent, stands for the thread on
-										// screen (CompanyController.sendNote).
 										controller.noteOnItsWay(target)
 									)
 								)
@@ -976,6 +1523,7 @@ export function mountApplication(
 					online,
 				);
 				company = controller;
+				companyActiveAbort = new AbortController();
 				const localDev =
 					typeof location !== "undefined" &&
 					(location.hostname === "127.0.0.1" || location.hostname === "localhost");
@@ -1039,18 +1587,52 @@ export function mountApplication(
 						current,
 						team.capabilities.write,
 					).folder();
-					const bytes = new Uint8Array(file.bytes);
-					let offset = 0;
-					await folder.readFilePieces(
+					const bytes = await folder.readFile(
 						{ ...file, executable: (file as { readonly executable?: unknown }).executable === true },
 						readSignal,
-						(piece) => {
-							bytes.set(piece, offset);
-							offset += piece.byteLength;
-						},
+						file.bytes,
+						{ cached: true },
 					);
 					current();
 					return bytes;
+				};
+				const withLegacyRoutine = async (
+					signal: AbortSignal,
+					run: (
+						routines: ReturnType<typeof createWebRoutines>,
+						scopeSignal: AbortSignal,
+						current: () => void,
+					) => Promise<void>,
+				): Promise<void> => {
+					await withAbortScopes([controller.signal, signal], async (scopeSignal) => {
+						const current = () => {
+							scopeSignal.throwIfAborted();
+							if (
+								disposed ||
+								company !== controller ||
+								auth.userId !== userId ||
+								controller.store.get().accessLost
+							)
+								throw new Error(t("Company access changed."));
+							if (!controller.store.get().team?.capabilities.authorize)
+								throw new Error(t("Only founders and admins can change this."));
+						};
+						current();
+						const routines = createWebRoutines(cloud, controller.profile, scopeSignal, current, () => {
+							current();
+							const role = controller.store.get().team?.role;
+							if (!role) throw new Error(t("Company access changed."));
+							return new WebCompanyFiles(
+								cloud,
+								controller.profile,
+								controller.userId,
+								role,
+								scopeSignal,
+								current,
+							).folder();
+						});
+						await run(routines, scopeSignal, current);
+					});
 				};
 				const surfaces = new SurfacesStore({
 					companyId: profile.profileId,
@@ -1098,7 +1680,6 @@ export function mountApplication(
 						(controller.store.get().team?.members ?? [])
 							.filter((member) => member.userId !== controller.userId)
 							.map((member) => ({ userId: member.userId, name: member.displayName || member.email })),
-					selfUserId: controller.userId,
 					peopleAtSurface: (slug) => controller.peopleByPlace().get(`surface:${slug.toLowerCase()}`) ?? [],
 					userId,
 					publishers: () =>
@@ -1107,6 +1688,72 @@ export function mountApplication(
 							.map((member) => ({ userId: member.userId, name: member.displayName || member.email })),
 					loadCloudFiles: loadSurfaceCloudFiles,
 					readCloudBinary: readSurfaceCloudBinary,
+					renameLegacyRoutine: (routineId, clientRoutineId, title, signal) =>
+						withLegacyRoutine(signal, (routines, scopeSignal, current) =>
+							routines.rename(routineId, clientRoutineId, title, {
+								userId: controller.userId,
+								accounts: async () =>
+									(
+										await createWebNativeSubscription(
+											cloud,
+											controller.profile.profileId,
+											controller.userId,
+											scopeSignal,
+											current,
+										).listConnections()
+									).connections,
+							}),
+						),
+					codesOnKey: async (signal) => {
+						const current = () => {
+							signal.throwIfAborted();
+							if (disposed || company !== controller || auth.userId !== userId)
+								throw new Error(t("Company access changed."));
+						};
+						const { profileId } = controller.profile;
+						const native = createWebNativeSubscription(cloud, profileId, userId, signal, current);
+						const { logins } = await native.listClaudeLogins!(signal);
+						if (!logins.some((login) => login.inUse && login.kind === "api_key")) return false;
+						const model = (await createWebDefaultModels(cloud, profileId, userId, signal, current).read(signal))
+							.storedCodingModel;
+						return model !== null && modelProvider(model) === "anthropic";
+					},
+					automationLogins: async (signal) => {
+						const current = () => {
+							if (
+								disposed ||
+								company !== controller ||
+								auth.userId !== userId ||
+								controller.store.get().accessLost
+							)
+								throw new Error(t("Company access changed."));
+						};
+						const own = await createWebRoutines(cloud, controller.profile, signal, current, () => {
+							throw new Error(t("Company access changed."));
+						}).claude();
+						const listed = await createWebNativeSubscription(
+							cloud,
+							controller.profile.profileId,
+							controller.userId,
+							signal,
+							current,
+						).listConnections();
+						const chatGpt = latestVersions(listed.connections).some(
+							(item) =>
+								item.connectionStatus === "active" &&
+								item.authorizationState === "active" &&
+								item.allowAutonomous === true &&
+								canPayForRoutine(item),
+						);
+						return [
+							...(own?.available
+								? [own.kind === "api_key" ? ("claude_key" as const) : ("claude" as const)]
+								: []),
+							...(chatGpt ? ["chatgpt" as const] : []),
+						];
+					},
+					deleteLegacyRoutine: (routineId, clientRoutineId, signal) =>
+						withLegacyRoutine(signal, (routines) => routines.delete(routineId, clientRoutineId)),
 					uploadImage: async (surfaceId, clientInputId, file, signal) => {
 						const current = () => {
 							signal.throwIfAborted();
@@ -1152,21 +1799,57 @@ export function mountApplication(
 					},
 				});
 				attachSurfaces(controller, surfaces);
-				surfaces.store.subscribe(() => render());
-				controller.store.subscribe(() => surfaces.resynthesize());
+				// WHY: Guard store listeners against parked warm companies so background updates never render an inactive company.
+				surfaces.store.subscribe(() => {
+					if (company === controller) render();
+				});
+				controller.store.subscribe(() => {
+					if (company === controller) surfaces.resynthesize();
+				});
 				const stopSurfaceHints = controller.onInvalidate((resource) => {
 					if (resource === "surfaces" || resource === "company-file") surfaces.onRealtimeHint(resource);
+					if (resource === "surfaces") appMissions.get(controller)?.hint();
+					if (resource === "company-file") {
+						folderListingCaches.get(controller)?.cache.clear();
+						invalidateShellSearchFiles(profile.profileId);
+					}
 				});
 				controller.signal.addEventListener("abort", stopSurfaceHints, { once: true });
 				void surfaces.load();
-				// A member who may write the folder brings the logo everyone sees in step with QorperaOS/brand/logo.svg once
-				// the company has opened: its Branding & Identity agent may have drawn a new one meanwhile.
+				void wordmarks.prefetch(
+					profile.profileId,
+					(signal) => wordmarkFolder(profile, userId, signal),
+					controller.signal,
+				);
+				const syncIdentityFiles = () => {
+					if (
+						controller.signal.aborted ||
+						company !== controller ||
+						controller.store.get().accessLost ||
+						!controller.store.get().team ||
+						surfaces.state.source !== "cloud"
+					) {
+						return;
+					}
+					stopIdentitySync();
+					surfaces.refreshPendingCloudFiles();
+				};
+				const stopIdentitySurfaces = surfaces.store.subscribe(syncIdentityFiles);
+				const stopIdentityTeam = controller.store.subscribe(syncIdentityFiles);
+				const stopIdentitySync = () => {
+					stopIdentitySurfaces();
+					stopIdentityTeam();
+				};
+				controller.signal.addEventListener("abort", stopIdentitySync, { once: true });
+				bindCompanyLogoIdentity(controller, surfaces);
 				const syncLogo = controller.store.subscribe(() => {
 					const team = controller.store.get().team;
 					if (!team || controller.store.get().accessLost) return;
 					syncLogo();
-					surfaces.refreshPendingCloudFiles();
-					if (!team.capabilities.write) return;
+					if (!team.capabilities.write || controller.signal.aborted) return;
+					const activeSignal = companyActiveAbort
+						? AbortSignal.any([controller.signal, companyActiveAbort.signal])
+						: controller.signal;
 					const current = () => {
 						if (disposed || company !== controller || auth.userId !== userId || controller.store.get().accessLost)
 							throw new Error(t("Company access changed."));
@@ -1174,13 +1857,12 @@ export function mountApplication(
 					void logos
 						.sync(
 							profile.profileId,
-							() => new WebCompanyFiles(cloud, profile, userId, team.role, controller.signal, current).folder(),
-							controller.signal,
+							() => new WebCompanyFiles(cloud, profile, userId, team.role, activeSignal, current).folder(),
+							activeSignal,
 						)
 						.catch(() => undefined);
 				});
-				// On a cloud from before each member's own sidebar (20260930727000), the company's sections are
-				// QorperaOS/agents/sections.md and the rail's moves are the member's edits of it.
+				controller.signal.addEventListener("abort", syncLogo, { once: true });
 				controller.useSectionsFile((signal) => {
 					const current = () => {
 						if (disposed || company !== controller || auth.userId !== userId || controller.store.get().accessLost)
@@ -1196,19 +1878,29 @@ export function mountApplication(
 					planReturn = undefined;
 					if (outcome.signIn.memberId !== userId) forgetChatGptPlanSignIn();
 					else {
-						// A ChatGPT plan sign-in for this company. Its confirm belongs to the member, not to a
-						// page: it finishes while Settings closes or the route changes, stopping only if the
-						// account changes, and AI subscriptions shows the outcome.
 						const plan = createWebNativeSubscription(
 							cloud,
 							profile.profileId,
 							userId,
-							new AbortController().signal,
+							accountAbort.signal,
 							() => {
 								if (auth.userId !== userId) throw new Error("The account changed.");
 							},
 						);
-						void finishPlanSignIn(memberPlanSignIn(userId, profile.profileId), plan, outcome);
+						const loadedSettings = lazySettingsModule.get();
+						if (loadedSettings) {
+							loadedSettings.settingsConnections.finishPlanSignIn(
+								loadedSettings.settingsConnections.memberPlanSignIn(userId, profile.profileId),
+								plan,
+								outcome,
+							);
+						} else {
+							void lazySettingsModule
+								.load()
+								.then(({ settingsConnections: { finishPlanSignIn, memberPlanSignIn } }) =>
+									finishPlanSignIn(memberPlanSignIn(userId, profile.profileId), plan, outcome),
+								);
+						}
 						queueMicrotask(() => {
 							if (disposed || company !== controller) return;
 							const route = currentRoute();
@@ -1217,51 +1909,52 @@ export function mountApplication(
 						});
 					}
 				}
-				// The bank's sign-in sent the member back to the Bank page they started it on, which finishes it. No other
-				// connector is signed in from the web since Company connections left Settings (10 Nov 2026).
-				if (connectorReturn?.connector === "bank") noteBankReturn(connectorReturn);
+				if (connectorReturn?.connector === "bank") {
+					const bankReturn = connectorReturn;
+					const loadedOps = lazyOpsModule.get();
+					if (loadedOps) loadedOps.bank.noteBankReturn(bankReturn);
+					else void lazyOpsModule.load().then(({ bank: { noteBankReturn } }) => noteBankReturn(bankReturn));
+				} else if (
+					connectorReturn?.signIn.target === "github_autosync" &&
+					connectorReturn.signIn.companyId === controller.profile.profileId.toLowerCase()
+				) {
+					void controller.githubAutosync().finishConnect(connectorReturn);
+				} else if (connectorReturn?.signIn.target === "mailbox") {
+					const mailboxReturn = connectorReturn;
+					const loadedOps = lazyOpsModule.get();
+					if (loadedOps) loadedOps.mailbox.noteGoogleMailReturn(mailboxReturn);
+					else
+						void lazyOpsModule.load().then(({ mailbox: { noteGoogleMailReturn } }) => {
+							noteGoogleMailReturn(mailboxReturn);
+							if (!disposed && company === controller) render();
+						});
+				} else if (connectorReturn) {
+					const serviceReturn = connectorReturn;
+					const openReturnedSettings = () => {
+						if (disposed || company !== controller) return;
+						const route = currentRoute();
+						if (
+							route.name === "company" &&
+							route.section === "home" &&
+							(resolvingRoute !== undefined || !homeReason)
+						)
+							settingsAfterHome = "company-connections";
+						else openSettings("company-connections");
+					};
+					const loadedSettings = lazySettingsModule.get();
+					if (loadedSettings) {
+						loadedSettings.settingsServices.noteConnectorReturn(serviceReturn);
+						queueMicrotask(openReturnedSettings);
+					} else {
+						void lazySettingsModule.load().then((mod) => {
+							if (disposed || company !== controller) return;
+							mod.settingsServices.noteConnectorReturn(serviceReturn);
+							openReturnedSettings();
+						});
+					}
+				}
 				connectorReturn = undefined;
-				computer = new WebCompanyComputer(cloud, profile, userId, controller.signal, () => {
-					if (disposed || company !== controller || auth.userId !== userId || controller.store.get().accessLost)
-						throw new Error(t("Company access is unavailable."));
-				});
-				// Open computers outlive the thread they were opened in; leaving the company ends them. A `machines` hint
-				// reads an open window's machines at once.
-				computerPanels = new ComputerPanels(computer, controller.signal, {
-					hints: (listener) => controller.onInvalidate(listener),
-					// The machine's clock and backdrop follow the company's time zone (20260930739000).
-					timeZone: () => controller.store.get().team?.timeZone,
-					// The company's apps a member may open on a computer (20260930758000): each by its name, its entry page's
-					// folder when the page is its index.html (the helper serves the folder), else the page itself.
-					apps: () =>
-						controller.store
-							.get()
-							.apps?.filter((app) => app.manifest !== null && app.manifest.kit !== "program")
-							.map((app) => ({
-								name: app.manifest?.name ?? app.name,
-								path:
-									app.manifest === null || app.manifest.entry === "index.html"
-										? app.path
-										: `${app.path}/${app.manifest.entry}`,
-							})),
-					// Open's "A file…": the company folder's own browser in choose mode, read as the member.
-					chooseFile: (signal) => {
-						const role = controller.store.get().team?.role;
-						if (!role) return Promise.resolve(null);
-						return chooseInCompanyFolder(
-							new WebCompanyFiles(cloud, profile, userId, role, controller.signal, () => {
-								if (
-									disposed ||
-									company !== controller ||
-									auth.userId !== userId ||
-									controller.store.get().accessLost
-								)
-									throw new Error(t("Company access changed."));
-							}),
-							signal,
-						);
-					},
-				});
+				computerPanels = createComputerPanels(controller, profile, userId);
 				unsubscribeCompany = controller.store.subscribe(() => render());
 				void controller.start();
 				return controller;
@@ -1326,10 +2019,7 @@ export function mountApplication(
 		}
 	}
 
-	/** A company or conversation that is still opening shows the thread's placeholder.
-	 * A redraw keeps the one already shown and only renames what it is waiting for. */
 	function showThreadSkeleton(label: string): void {
-		// On a phone the thread brings its own header, with the rail's button, as an open conversation does.
 		frame.classList.add("has-thread");
 		const shown = main.childElementCount === 1 ? main.firstElementChild : null;
 		if (shown?.classList.contains("thread-skeleton")) {
@@ -1346,15 +2036,13 @@ export function mountApplication(
 		settleStartCrown();
 		const current = captureRoute();
 		const authState = auth.store.get();
-		if (!authState.ready) {
-			// A start that failed keeps saying so; a redraw (a route change) never blanks it again. index.html's
-			// first screen (ui/boot.ts) stands until the app knows which screen to draw.
+		if (!authState.ready || localePending) {
 			if (startError) replace(root!, startError);
 			else if (!root!.querySelector(":scope > .boot")) replace(root!, blankSkeleton(t("Connecting to the cloud")));
 			return;
 		}
 		if (!authState.session || (authState.step.name === "reset" && authState.step.verified)) {
-			teardownCompany();
+			teardownCompany(true);
 			let container = root!.querySelector<HTMLElement>(':scope > .auth:not([data-step="name"])');
 			if (!container) {
 				container = h("div", { class: "brand-field" });
@@ -1364,7 +2052,7 @@ export function mountApplication(
 			return;
 		}
 		if (!accountName(authState.user)) {
-			teardownCompany();
+			teardownCompany(true);
 			if (root!.querySelector(':scope > .auth[data-step="name"]')) return;
 			const container = h("div", { class: "brand-field" });
 			replace(root!, container);
@@ -1372,7 +2060,7 @@ export function mountApplication(
 			return;
 		}
 		if (needsPassword(authState.user)) {
-			teardownCompany();
+			teardownCompany(true);
 			if (root!.querySelector(':scope > .auth[data-step="password"]')) return;
 			const container = h("div", { class: "brand-field" });
 			replace(root!, container);
@@ -1381,9 +2069,9 @@ export function mountApplication(
 		}
 		if (!root!.contains(frame)) replace(root!, frame);
 		const route: Route = currentRoute();
-		// The account page's good will lives while it shows: its notice goes with it, and a failed
-		// read is tried again on the next visit.
 		if (route.name !== "account" && accountPayments) {
+			accountPaymentsAbort?.abort();
+			accountPaymentsAbort = undefined;
 			accountPayments.dispose();
 			accountPayments = undefined;
 		}
@@ -1392,10 +2080,9 @@ export function mountApplication(
 			route.name === "company" &&
 				(route.section === "chat" || route.section === "new" || route.section === "member"),
 		);
-		// The Concepts viewer is full screen: no rail and no top bar, its own side panel instead.
 		frame.classList.toggle("has-concepts", route.name === "company" && route.section === "concepts");
 		if (route.name !== "company") {
-			teardownCompany();
+			parkCompany();
 			rail.hidden = true;
 			syncRailReopen();
 			renderTopbar(topbar, shellContext(authState.user, route), undefined);
@@ -1403,82 +2090,114 @@ export function mountApplication(
 			const viewer: Viewer | undefined =
 				authState.user && auth.userId ? { userId: auth.userId, name: displayName(authState.user) } : undefined;
 			if (route.name === "hub" && hasWebsiteIdea()) {
-				// qorpera.com's idea is waiting (a sign-in came back to the app's root): show it in its box.
 				navigate({ name: "new" }, true);
 			} else if (route.name === "hub") {
 				renderHub(hub, main, viewer);
+				if (auth.userId && profiles.length > 0) {
+					const userId = auth.userId;
+					void logos.prefetchManyIdentity(
+						profiles.map((profile) => ({
+							profileId: profile.profileId,
+							createFolder: (signal: AbortSignal) => wordmarkFolder(profile, userId, signal),
+						})),
+					);
+				}
 			} else if (route.name === "new") {
 				renderNewCompany(hub, main, viewer);
 			} else if (route.name === "found") {
 				const userId = auth.userId!;
+				const loadedFounding = foundingModule.get();
+				if (!loadedFounding) {
+					if (!main.querySelector(":scope > .page > .skeleton-page"))
+						replace(main, h("section", { class: "page" }, pageSkeleton(t("Opening company"))));
+					void foundingModule.load().then(() => {
+						if (!disposed) render();
+					});
+					return;
+				}
 				if (founding?.controller.profileId !== route.profileId) {
 					teardownFounding();
 					const profileId = route.profileId;
-					const controller = new FoundingController(api, userId, profileId, {
+					const controller = new loadedFounding.FoundingController(api, userId, profileId, {
 						currentUserId: () => auth.userId,
+						accountSignal: accountAbort.signal,
 						onSeatChanged: () => void hub.refresh(),
-						// Still on this table's page: open the company, which opens its Co-Founder's thread. The table's
-						// page leaves the history, so Back does not return to a table that is done. A company list read
-						// before the company was made may still be out, and opening a company it leaves out would fail:
-						// open only after a read that started after this one, and only once it lists the company (else
-						// the table's own Open button stays).
 						onCompanyReady: () => {
 							const page = routeHash({ name: "found", profileId });
 							const currentHub = hub;
-							void currentHub.refreshAfter().then(() => {
+							// WHY: Enter the ready company as soon as a fresh profile list confirms it instead of blocking navigation on full hub refresh (invitations/founding tables).
+							void currentHub.refreshProfilesAfter().then(() => {
 								if (disposed || hub !== currentHub || location.hash !== page) return;
 								if (currentHub.store.get().profiles.some((item) => item.profileId === profileId)) {
 									landStartCrown();
 									navigate({ name: "company", profileId, section: "home" }, true);
+									void currentHub.refresh();
 								}
 							});
 						},
 					});
-					founding = { controller, view: new FoundingView(controller) };
+					founding = { controller, view: new loadedFounding.FoundingView(controller) };
 					let companyListed = false;
 					controller.store.subscribe(() => {
 						if (founding?.controller !== controller) return;
-						// A started table's company joins the hub's list once it is ready.
-						if (!companyListed && controller.store.get().table?.start?.companyReady) {
+						const start = controller.store.get().table?.start;
+						const autoOpening =
+							start?.companyReady &&
+							!start.firstRunWaitsUntil &&
+							(start.firstRun === null ||
+								start.firstRun === undefined ||
+								start.firstRun === "queued" ||
+								start.firstRun === "started");
+						if (!companyListed && start?.companyReady && !autoOpening) {
 							companyListed = true;
 							void hub.refresh();
 						}
 						render();
 					});
 				}
-				// The table's page is kept and updated in place, never rebuilt (typing, focus and scroll).
 				if (!main.contains(founding.view.el)) replace(main, founding.view.el);
 				founding.view.update();
 			} else if (route.name === "account") {
+				const loadedAccount = accountViewModule.get();
+				if (!loadedAccount) {
+					if (!main.querySelector(":scope > .page > .skeleton-page"))
+						replace(main, h("section", { class: "page" }, pageSkeleton(t("Account"))));
+					void accountViewModule.load().then(() => {
+						if (!disposed) render();
+					});
+					return;
+				}
 				const revision = accountRevision;
-				renderAccount(auth, main, accountState, (next) => {
+				loadedAccount.renderAccount(auth, main, accountState, (next) => {
 					if (disposed || accountRevision !== revision) return;
 					accountState = { ...accountState, ...next };
 					render();
 				});
-				// The standalone account page shows the good will of the member's companies below the general settings.
 				if (checkoutReturn) {
+					accountPaymentsAbort?.abort();
+					accountPaymentsAbort = undefined;
 					accountPayments?.dispose();
 					accountPayments = undefined;
 				}
-				accountPayments ??= new MyGoodWillView(
-					() => api.getMyGoodWill(),
-					new AbortController().signal,
-					checkoutReturn === "card-saved" ? t("Card saved. It pays the company's next invoice.") : undefined,
-				);
+				if (!accountPayments) {
+					accountPaymentsAbort = new AbortController();
+					accountPayments = new loadedAccount.MyGoodWillView(
+						() => api.getMyGoodWill(),
+						accountPaymentsAbort.signal,
+						checkoutReturn === "card-saved" ? t("Card saved. It pays the company's next invoice.") : undefined,
+					);
+				}
 				checkoutReturn = undefined;
 				main.append(accountPayments.el);
 			}
 			return;
 		}
 		teardownFounding();
-		if (company?.profile.profileId !== route.profileId) {
-			// Opening a company takes a round trip or two. Meanwhile its rail and page stand
-			// as placeholders, never a blank frame or the page it came from.
+		if (company?.profile.profileId !== route.profileId && !warmCompanyFor(route.profileId)) {
 			topbar.classList.remove("topbar-plain");
 			topbar.classList.add("topbar-company");
 			replace(topbar);
-			rail.hidden = route.section === "meet" || route.section === "concepts";
+			rail.hidden = route.section === "concepts";
 			syncRailReopen();
 			if (!rail.hidden) replace(rail, ...railSkeleton());
 			if (
@@ -1494,7 +2213,6 @@ export function mountApplication(
 		const controller = await ensureCompany(route.profileId);
 		if (!current()) return;
 		if (!controller) {
-			// A drawer opened from the placeholder closes with the company it was opening.
 			navigationOpen = false;
 			navigationFocus = undefined;
 			syncNavigation();
@@ -1526,8 +2244,6 @@ export function mountApplication(
 			);
 			return;
 		}
-		// Agents are company folders (QorperaOS/agents/<handle>/agent.md). Each write re-checks
-		// that this member still holds the authority the company showed when it began.
 		const agents = () => {
 			const team = controller.store.get().team;
 			if (!team?.capabilities.authorize) throw new Error(t("Only an owner or admin can change agents."));
@@ -1543,7 +2259,6 @@ export function mountApplication(
 					)
 						throw new Error(t("Company access changed."));
 				}),
-				// A field the member did not touch keeps the file's own value; a figure's own shade is no colour.
 				{ saved: savedAgentDraft, native: nativeColorOf },
 			);
 		};
@@ -1552,7 +2267,6 @@ export function mountApplication(
 			updateAgent: (agent, draft, signal) => agents().update(agent, draft, signal),
 			deleteAgent: (agent, signal) => agents().delete(agent, signal),
 		};
-		// The rail renames and deletes group chats from their menu, with the same rechecks.
 		const companyCurrent = () => {
 			const now = controller.store.get();
 			if (disposed || company !== controller || auth.userId !== controller.userId || now.accessLost)
@@ -1568,8 +2282,6 @@ export function mountApplication(
 					throw new Error(t("Group chat editing access changed."));
 			}).folder();
 		};
-		// The member's own client for the company's folder under a caller's checks: a routine's file is read and written
-		// with the access its routine calls have (P34r).
 		const memberFolder = (current: () => void, lost: string) => {
 			current();
 			const role = controller.store.get().team?.role;
@@ -1583,10 +2295,19 @@ export function mountApplication(
 				current,
 			).folder();
 		};
-		// An agent's app on its page, or a Company File page beside the chat (RUNTIME-INTERFACE-APPS.md §4, §5): read with
-		// the member's own folder client, under the company's checks.
-		// The agents' open questions about an app, answered on its page and in the Concepts viewer as in the chat
-		// (app/open-questions.ts): the member's own model account for the thread, chosen as the thread chooses it.
+		let missions = appMissions.get(controller);
+		if (!missions) {
+			missions = new MissionsStore(controller.profile.profileId, missionsClient, controller.signal);
+			appMissions.set(controller, missions);
+		}
+		const membership = controller.store.get();
+		missions.setAccess(
+			!membership.accessLost &&
+				membership.team?.capabilities.read === true &&
+				!surfacesDisabledOf(controller) &&
+				(surfacesOf(controller)?.state.surfaces.length ?? 0) > 0,
+			membership.team?.capabilities.write === true,
+		);
 		const questionsHost = (): QuestionDockHost => {
 			let questions = appQuestions.get(controller);
 			if (!questions) {
@@ -1610,11 +2331,12 @@ export function mountApplication(
 				image: (path, signal) => (cardImage ? cardImage(path, signal) : Promise.resolve(null)),
 				app: (name) => cardApp(name),
 				conversation: (sessionId) => controller.conversation(sessionId, false),
+				cofounderId: controller.cofounderId(),
+				openSurface: (surfaceSlug, sessionId) => openDecisionSurface(controller, surfaceSlug, sessionId),
+				missions,
 			};
 		};
 		questionsHost();
-		// The company's databases, asked and watched as the member through the member gateway; none where the build
-		// names no member gateway.
 		const dataHost = (): CompanyData | undefined => {
 			if (!cloud.config.memberCompanyGatewayUrl) return undefined;
 			let data = appData.get(controller);
@@ -1642,8 +2364,6 @@ export function mountApplication(
 			}
 			return data;
 		};
-		// The platform's own numbers of the company (`qorpera/money-now` and the like), asked as the member with a plain
-		// call to the cloud, so also where the build names no member gateway.
 		const numbersHost = (): CompanyNumbers => {
 			let numbers = appNumbers.get(controller);
 			if (!numbers) {
@@ -1656,9 +2376,6 @@ export function mountApplication(
 			}
 			return numbers;
 		};
-		// A note an app's page asks the member to send to the agent that owns the app (RUNTIME-INTERFACE-APPS.md §5
-		// "tell"), written by the member on the bar: their own message in that agent's thread, or the Co-Founder's, on
-		// their own model account for the thread, chosen as the thread chooses it (app/tell-agent.ts).
 		const appNotes = (): AppTellSource => {
 			let accounts: TellAccounts | undefined;
 			const kept = () => {
@@ -1676,8 +2393,6 @@ export function mountApplication(
 				},
 				agent: (agentId) => controller.staffById(agentId),
 				held: (app) => kept().notes.get(app),
-				// A note that was on its way and is held again is back for the app's page on screen, whichever sent it. Any
-				// other kept note comes back when the app's page is next shown.
 				hold: (app, note, isBack) => {
 					const { notes, back } = kept();
 					if (note) notes.set(app, note);
@@ -1703,8 +2418,6 @@ export function mountApplication(
 				},
 			};
 		};
-		// The company's reading of itself, its agents and its standing, for a page that reads `reading`
-		// (app/company-reading.ts): read as the member, handed over as plain names.
 		const readingHost = (): CompanyReading => {
 			let reading = appReading.get(controller);
 			if (!reading) {
@@ -1782,11 +2495,9 @@ export function mountApplication(
 			agentName: (agentId) => (agentId ? (controller.staffById(agentId)?.displayName ?? null) : null),
 			onFolderChange: (listener) => companyApps?.onChange(listener) ?? (() => {}),
 			openInFiles,
-			// A link to an app in an app's page, as its card in a message.
 			openApp,
 			budgetKey: controller.profile.profileId,
 			questions: questionsHost(),
-			// A change an app asked for and the member allowed is the member's own save, under the company's checks.
 			writer: () => memberFolder(companyCurrent, t("Company access changed.")),
 			current: companyCurrent,
 			data: dataHost(),
@@ -1795,7 +2506,6 @@ export function mountApplication(
 		});
 		sidePanel = (target) =>
 			new AppPanel(panelHost(), target, { kind: "beside", onClose: () => conversation?.closeBeside(true) });
-		// The member's erases of single messages under a caller's checks (summary trees M3c).
 		const messageErases = (current: () => void) => {
 			current();
 			const role = controller.store.get().team?.role;
@@ -1813,23 +2523,28 @@ export function mountApplication(
 			updateGroup: createGroupUpdater({ company: controller, current: companyCurrent, folder: groupFolder }),
 			deleteGroup: createGroupDeleter({ company: controller, current: companyCurrent, folder: groupFolder }),
 		};
-		// First run is a moment, not a workspace: the rail stays away until the
-		// Co-Founder has a face.
-		// The Concepts viewer is full screen: its own side panel leads back.
-		rail.hidden =
-			route.section === "meet" || route.section === "concepts" || controller.store.get().accessLost === true;
+		rail.hidden = route.section === "concepts" || controller.store.get().accessLost === true;
+		const surfaces = surfacesOf(controller);
+		const activeSurface =
+			!rail.hidden && route.section === "surface" && route.id && surfaces
+				? surfaceBySlug(surfaces.state, route.id)
+				: undefined;
+		railLayout.setWebsiteMode(
+			activeSurface !== undefined &&
+				isLayeredWebsite(
+					activeSurface,
+					siteServed(controller.store.get(), activeSurface),
+					surfaces?.state.surfaceLooks,
+				),
+		);
 		syncRailReopen();
 		const context = shellContext(authState.user, route);
 		renderTopbar(topbar, context, rail.hidden ? undefined : controller);
-		// The card's Computer opens in the agent's own chat: here when it is on screen, else once it opens.
 		const showAgentPage = (agentId: string, page: AgentPage) => {
-			// The member's own click: a sleeping computer wakes (computer.ts OPEN_STARTS).
 			if (conversation?.show(agentId, page, true)) return;
-			// It waits a little while for the chat; a request the member moved away from does not come back later.
 			agentPage = { agentId, page, until: Date.now() + AGENT_PAGE_WAIT_MS };
 			navigate({ name: "company", profileId: controller.profile.profileId, section: "staff", id: agentId });
 		};
-		// Pictures of the folder for previews, one reader per company, so what a card read is not read again per thread.
 		let cardImage = cardImages.get(controller);
 		if (!cardImage) {
 			const reader = folderImageReader(() => memberFolder(companyCurrent, t("Company access changed.")));
@@ -1837,24 +2552,13 @@ export function mountApplication(
 			cardImages.set(controller, reader);
 			controller.signal.addEventListener("abort", () => disposeCardPictures(reader), { once: true });
 		}
-		// The apps that question options' previews name, as the company's apps were last read; a card drawn before they
-		// were read is brought up to date by decorateAppCards.
 		const cardApp = (name: string) => cardAppOf(controller.store.get().apps, name);
-		// What's new's calls and what it reads beside them: its page and the "a change is ready" card in an agent's thread
-		// share them (views/release-desk.ts).
 		const releaseDesk = (shared = false) => ({
 			client: shared ? companyReleases(controller).shared : companyReleases(controller).own,
-			// The company's last read, which a thread's card starts from.
 			last: () => companyReleases(controller).last,
 			options: {
 				image: (path: string, signal: AbortSignal) => (cardImage ? cardImage(path, signal) : Promise.resolve(null)),
-				// Every read, from What's new's page or a thread's card, is numbered as it starts (its client), so the latest
-				// to start is the company's last read: a thread opened next starts from what is true now (a change put live on
-				// the page is no card), with no read of its own. The drawer counts from it too.
 				listed: (read: CodeReleases) => showReleases(controller, read),
-				// The sites Qorpera took down (step 5.1): no link to one. Their names come with the access read, so a
-				// project's site that never went live is one too (the review of #1774, F4); the list is read only for an
-				// entry that names none.
 				takenDown: async (signal: AbortSignal) => {
 					const sites = createWebSites(cloud, controller.profile);
 					const access = await sites.access(signal);
@@ -1869,112 +2573,123 @@ export function mountApplication(
 				},
 			},
 		});
-		// Who may see a site's password and change it: owners and admins (the kernel enforces the same rule).
 		const managesSites = () => {
 			const role = controller.store.get().team?.role;
 			return role === "owner" || role === "admin";
 		};
 		const openAgentCard: ShellContext["openAgentCard"] = (agent, anchor, card, findAnchor) => {
 			agentCard?.dispose();
-			const opened = new AgentDetails(
-				controller,
-				agent,
-				{
-					...agentActions,
-					...workspaceActions,
-					// The card's routines page: routines are files, written through the member's own folder client, with
-					// the company's own checks (the chat's routines check the conversation instead).
-					routines: createWebRoutines(cloud, controller.profile, controller.signal, companyCurrent, () =>
-						memberFolder(companyCurrent, t("Company access changed.")),
-					),
-					eventHooks: createWebEventHooks(cloud, controller.profile),
-					nativeSubscription: createWebNativeSubscription(
-						cloud,
-						controller.profile.profileId,
-						controller.userId,
-						controller.signal,
-						companyCurrent,
-					),
-				},
-				() => {
-					if (agentCard === opened) agentCard = undefined;
-				},
-				anchor,
-				controller.signal,
-				{
-					computer: () => showAgentPage(agent.id, "computer"),
-					...card,
-				},
-				"beside",
-			);
-			opened.dialog.findOpener = findAnchor;
-			agentCard = opened;
+			const mount = (Loaded: typeof AgentDetails) => {
+				if (disposed || company !== controller || controller.signal.aborted) return;
+				agentCard?.dispose();
+				const opened = new Loaded(
+					controller,
+					agent,
+					{
+						...agentActions,
+						...workspaceActions,
+						routines: createWebRoutines(cloud, controller.profile, controller.signal, companyCurrent, () =>
+							memberFolder(companyCurrent, t("Company access changed.")),
+						),
+						eventHooks: createWebEventHooks(cloud, controller.profile),
+						nativeSubscription: createWebNativeSubscription(
+							cloud,
+							controller.profile.profileId,
+							controller.userId,
+							controller.signal,
+							companyCurrent,
+						),
+					},
+					() => {
+						if (agentCard === opened) agentCard = undefined;
+					},
+					anchor,
+					controller.signal,
+					{
+						computer: () => showAgentPage(agent.id, "computer"),
+						...card,
+					},
+					"beside",
+				);
+				opened.dialog.findOpener = findAnchor;
+				agentCard = opened;
+			};
+			const cached = agentDetailsModule.get();
+			if (cached) mount(cached.AgentDetails);
+			else void agentDetailsModule.load().then((mod) => mount(mod.AgentDetails));
 		};
 		const openGroupCard: ShellContext["openGroupCard"] = (session, anchor, card, findAnchor) => {
 			agentCard?.dispose();
-			const opened = new GroupDetails(
-				controller,
-				session.sessionId,
-				() => {
-					if (agentCard === opened) agentCard = undefined;
-				},
-				anchor,
-				controller.signal,
-				{ ...agentActions, ...groupActions, ...workspaceActions },
-				card,
-				"beside",
-			);
-			opened.dialog.findOpener = findAnchor;
-			agentCard = opened;
+			const mount = (Loaded: typeof GroupDetails) => {
+				if (disposed || company !== controller || controller.signal.aborted) return;
+				agentCard?.dispose();
+				const opened = new Loaded(
+					controller,
+					session.sessionId,
+					() => {
+						if (agentCard === opened) agentCard = undefined;
+					},
+					anchor,
+					controller.signal,
+					{ ...agentActions, ...groupActions, ...workspaceActions },
+					card,
+					"beside",
+				);
+				opened.dialog.findOpener = findAnchor;
+				agentCard = opened;
+			};
+			const cached = groupDetailsModule.get();
+			if (cached) mount(cached.GroupDetails);
+			else void groupDetailsModule.load().then((mod) => mount(mod.GroupDetails));
 		};
-		// The tab counts the agents that wait on the member here (app/tab-title.ts).
 		showWaitingInTitle(
-			controller.agentsWaitingOnMe() +
-				offersWaitingOn(surfacesOf(controller)?.state.automations ?? [], controller.userId),
+			controller.agentsWaitingOnMe() + offersWaitingOn(surfaces?.state.automations ?? [], controller.userId),
 		);
-		if (!rail.hidden)
-			renderRail(rail, controller, {
-				...context,
-				agentActions: { ...agentActions, ...groupActions, ...workspaceActions },
-				openAgentCard,
-				openGroupCard,
-				hideInterfacePage: (page, hidden) =>
-					(interfacePages?.hide(page, hidden) ?? Promise.resolve()).then(() => {
-						// Reset sidebar counts hidden pages among the member's changes (20260930727000), and a newer choice
-						// is never undone by an older reset's Undo.
-						if (controller.ownSidebar()) {
-							controller.store.set({ sidebarReset: undefined });
-							void controller.refreshSidebar();
-						}
-					}),
-				refreshInterfacePages: () => void interfacePages?.refresh(),
-				searchFolder: () => {
-					const role = controller.store.get().team?.role;
-					const current = () => {
-						if (
-							disposed ||
-							company !== controller ||
-							auth.userId !== controller.userId ||
-							controller.store.get().accessLost
-						)
-							throw new Error(t("Company access changed."));
-					};
-					current();
-					if (!role) throw new Error(t("Company access changed."));
-					return new WebCompanyFiles(
-						cloud,
-						controller.profile,
-						controller.userId,
-						role,
-						controller.signal,
-						current,
-					).folder();
-				},
-				openInFiles,
-				searchBlocked: () => Boolean(settings || feedback || friendsWindow),
-			});
-		// The drawer may draw an app otherwise now (the member's icon or colour for it, its group's colour): its cards
-		// in the messages follow.
+		if (!rail.hidden) {
+			try {
+				renderRail(rail, controller, {
+					...context,
+					agentActions: { ...agentActions, ...groupActions, ...workspaceActions },
+					openAgentCard,
+					openGroupCard,
+					hideInterfacePage: (page, hidden) =>
+						(interfacePages?.hide(page, hidden) ?? Promise.resolve()).then(() => {
+							if (controller.ownSidebar()) {
+								controller.store.set({ sidebarReset: undefined });
+								void controller.refreshSidebar();
+							}
+						}),
+					refreshInterfacePages: () => void interfacePages?.refresh(),
+					searchFolder: () => {
+						const role = controller.store.get().team?.role;
+						const current = () => {
+							if (
+								disposed ||
+								company !== controller ||
+								auth.userId !== controller.userId ||
+								controller.store.get().accessLost
+							)
+								throw new Error(t("Company access changed."));
+						};
+						current();
+						if (!role) throw new Error(t("Company access changed."));
+						return new WebCompanyFiles(
+							cloud,
+							controller.profile,
+							controller.userId,
+							role,
+							controller.signal,
+							current,
+						).folder();
+					},
+					openInFiles,
+					searchBlocked: () => Boolean(settings || feedback || friendsWindow),
+				});
+			} catch (error) {
+				console.error("rail render failed:", error);
+			}
+		}
+		syncAppCardObserver();
 		decorateAppCards();
 		if (navigationFocus) {
 			const target =
@@ -1987,6 +2702,7 @@ export function mountApplication(
 		}
 		const state = controller.store.get();
 		if (state.accessLost) {
+			syncAppCardObserver(undefined);
 			disposeCompanyViews();
 			closeSettings(false);
 			navigationOpen = false;
@@ -2029,7 +2745,6 @@ export function mountApplication(
 				controller.signal,
 				noticeAccess,
 			);
-			// A ChatGPT plan's member is asked once to turn on work while away for an agent's routine.
 			const native = createWebNativeSubscription(
 				cloud,
 				controller.profile.profileId,
@@ -2046,7 +2761,6 @@ export function mountApplication(
 								recordRoutineOffer: native.recordRoutineOffer,
 								chatGptPlanAvailable: native.chatGptPlanAvailable,
 							},
-							// A routine is a file: its resume writes it through the member's own folder client.
 							routines: createWebRoutines(cloud, controller.profile, controller.signal, noticeAccess, () =>
 								memberFolder(noticeAccess, t("Company notification access changed.")),
 							),
@@ -2054,20 +2768,24 @@ export function mountApplication(
 							canManage: () => controller.store.get().team?.capabilities.authorize === true,
 						}
 					: undefined;
-			notices = new ExecutionNotices(
+			const createdNotices = new ExecutionNotices(
 				client,
 				controller.signal,
-				() => main.focus({ preventScroll: true }),
+				() => (settings ? settings.focus() : main.focus({ preventScroll: true })),
 				plan,
 				(staffAgentId) => controller.store.get().staff.find((agent) => agent.id === staffAgentId)?.displayName,
-				api,
 				(userId) => controller.store.get().team?.members.find((member) => member.userId === userId)?.displayName,
+				(count) => {
+					if (disposed || notices !== createdNotices || count === shownAccountAlerts) return;
+					shownAccountAlerts = count;
+					render();
+				},
+				() => openSettings("ai-subscriptions"),
+				() => controller.store.get().team?.capabilities.write === true,
 			);
-			executionNotices.append(notices.el);
+			notices = createdNotices;
+			executionNotices.append(createdNotices.el);
 		}
-		// The company's pages are the two the web ships, shown once they are on (Interfaces C6a). What they read comes from
-		// its folder, read with the member's own access as the Company File page reads it, and followed while the
-		// company is open.
 		if (interfaceFolder && !state.team?.capabilities.read) {
 			interfacePages?.dispose();
 			interfacePages = undefined;
@@ -2104,7 +2822,6 @@ export function mountApplication(
 				controller.signal,
 				folderCurrent,
 			);
-			// The pages' reader and the apps' share one hint channel.
 			const hints = sharedFolderHints(files);
 			surfaceFolderHints = hints(() => {
 				surfacesOf(controller)?.onFolderHint();
@@ -2127,13 +2844,15 @@ export function mountApplication(
 							return client;
 						},
 						(described) => {
-							if (companyDatabases === databases) controller.store.set({ companyData: described });
+							if (companyDatabases === databases) {
+								controller.store.set({ companyData: described });
+								if (surfaceView?.company === controller) surfaceView.view.update();
+							}
 						},
 						controller.signal,
 					)
 				: undefined;
 			companyDatabases = databases;
-			// The folder is read for the pages that are on: a page switched on is read for at the next sync.
 			const pages = new CompanyInterfacePages(
 				interfacePageCalls(cloud, controller.profile.environmentId),
 				(next) => {
@@ -2148,24 +2867,24 @@ export function mountApplication(
 			interfaceFolder = reader;
 			pages.open();
 			void reader.open();
-			// The agents' apps, for the apps drawer and the apps' own pages (RUNTIME-INTERFACE-APPS.md §4).
 			const apps = new CompanyApps(
 				shared,
 				(next) => {
 					if (companyApps !== apps) return;
 					controller.store.set({ apps: next });
+					syncAppCardObserver();
 					decorateAppCards();
-					// The apps changed: the icons read for some of them may have too (an agent drew new ones).
 					controller.refreshAppIcons();
 				},
 				(groups) => {
 					if (companyApps !== apps) return;
 					controller.store.set({ appGroups: groups });
 				},
+				// WHY: Skip 24 MiB legacy app prefetch on boot while the surface rail hides the legacy apps drawer.
+				() => !rail.classList.contains("has-surface-rail"),
 			);
 			companyApps = apps;
 			controller.appIconReader = (app) => apps.icons(app);
-			// Generate icon's message takes the thread's own model account, as an answer from an app does.
 			controller.appIconAccounts = createWebNativeSubscription(
 				cloud,
 				controller.profile.profileId,
@@ -2173,11 +2892,7 @@ export function mountApplication(
 				controller.signal,
 				companyCurrent,
 			);
-			// An agent's icons-only save changes no app's manifest: every read of the apps (a hint, the minute's clock, the tab
-			// coming back) reads the icons read before (review F5 on #1696).
 			apps.onRead(() => controller.refreshAppIcons());
-			// The rail's line under each agent's name: its next planned run, read with the member's own access and again on
-			// each change hint of the folder (routines are files of it).
 			const routines = createWebRoutines(cloud, controller.profile, files.signal, folderCurrent, () =>
 				files.folder(),
 			);
@@ -2196,39 +2911,43 @@ export function mountApplication(
 				},
 			);
 			agentNotes = notes;
-			window.addEventListener("focus", () => notes.changed(), { signal: files.signal });
+			const notesFocusSignal = companyActiveAbort
+				? AbortSignal.any([files.signal, companyActiveAbort.signal])
+				: files.signal;
+			window.addEventListener("focus", () => notes.changed(), { signal: notesFocusSignal });
 			apps.onChange(() => notes.changed());
 			apps.open();
 			notes.open();
 		}
-		// The roster arrives after the company opens, and agents are hired and let go: the rail's notes follow it.
 		agentNotes?.agentsChanged();
 		if (sitesRead !== controller && state.team?.capabilities.read) {
 			sitesRead = controller;
+			const activeSignal = companyActiveAbort
+				? AbortSignal.any([controller.signal, companyActiveAbort.signal])
+				: controller.signal;
 			const sites = createWebSites(cloud, controller.profile);
 			let sitesInFlight = false;
 			let sitesPending = false;
 			const readSites = () => {
-				if (controller.signal.aborted) return;
+				if (activeSignal.aborted || company !== controller) return;
 				if (sitesInFlight) {
 					sitesPending = true;
 					return;
 				}
 				sitesInFlight = true;
 				void sites
-					.list(controller.signal)
+					.list(activeSignal)
 					.then(
 						async (list) => {
-							if (controller.signal.aborted) return;
+							if (activeSignal.aborted) return;
 							const prevList = controller.store.get().siteList;
-							if (prevList === undefined || JSON.stringify(prevList) !== JSON.stringify(list))
-								controller.store.set(sitesListed(list));
+							if (prevList === undefined || !deepEqual(prevList, list)) controller.store.set(sitesListed(list));
 							if (controller.store.get().siteListUnread) controller.store.set({ siteListUnread: false });
 							// WHY: ask for taken-down sites only while a live files site exists; keep the last set on failure.
 							if (list.some((site) => site.kind === "files" && site.state === "live")) {
 								try {
-									const access = await sites.access(controller.signal);
-									if (controller.signal.aborted) return;
+									const access = await sites.access(activeSignal);
+									if (activeSignal.aborted) return;
 									const nextTaken = new Set(access.takenDown.keys());
 									const prevTaken = controller.store.get().sitesTakenDown;
 									if (
@@ -2237,19 +2956,21 @@ export function mountApplication(
 										[...nextTaken].some((slug) => !prevTaken.has(slug))
 									)
 										controller.store.set({ sitesTakenDown: nextTaken });
-								} catch {}
+								} catch {
+									if (activeSignal.aborted) return;
+								}
 								const notePublic = startPublicRead(controller.store);
 								let hosting: CompanySiteHostingState | undefined;
 								try {
-									hosting = await createWebSiteHosting(cloud, controller.profile).read(controller.signal);
+									hosting = await createWebSiteHosting(cloud, controller.profile).read(activeSignal);
 								} catch {
 									hosting = undefined;
 								}
-								if (!controller.signal.aborted) notePublic(hosting);
+								if (!activeSignal.aborted) notePublic(hosting);
 							}
 						},
 						() => {
-							if (controller.signal.aborted) return;
+							if (activeSignal.aborted) return;
 							controller.store.set({
 								siteListUnread: true,
 								...(controller.store.get().siteList === undefined ? { siteList: [] } : {}),
@@ -2258,46 +2979,42 @@ export function mountApplication(
 					)
 					.finally(() => {
 						sitesInFlight = false;
-						if (sitesPending && !controller.signal.aborted) {
+						if (sitesPending && !activeSignal.aborted && company === controller) {
 							sitesPending = false;
 							readSites();
 						}
 					});
 			};
 			readSites();
-			window.addEventListener("focus", readSites, { signal: controller.signal });
+			window.addEventListener("focus", readSites, { signal: activeSignal });
 			sitesOncePublished = readSitesOncePublished(readSites);
 		} else if (state.team && !state.team.capabilities.read && state.siteList === undefined)
-			// A member the company's sites are never read for: a site's own page says it can't be shown, not waits.
 			controller.store.set({ siteList: [], siteListUnread: true });
 		if (sitesRead === controller)
 			sitesOncePublished?.(controller.store.get(), surfacesOf(controller)?.state.surfaces ?? []);
-		// What's new, read the same way for its entry and badge. A cloud without the read (before 20260930729000), or one
-		// that refuses this member, shows no entry; a read that did not answer leaves the entry as it was.
 		if (releasesRead !== controller && state.team?.capabilities.read) {
 			releasesRead = controller;
+			const activeSignal = companyActiveAbort
+				? AbortSignal.any([controller.signal, companyActiveAbort.signal])
+				: controller.signal;
 			const releases = companyReleases(controller).shared;
 			let releasesInFlight = false;
 			let releasesPending = false;
 			const readReleases = () => {
-				if (controller.signal.aborted) return;
+				if (activeSignal.aborted || company !== controller) return;
 				if (releasesInFlight) {
 					releasesPending = true;
 					return;
 				}
 				releasesInFlight = true;
 				void releases
-					.list(controller.signal)
+					.list(activeSignal)
 					.then(
 						(read) => {
-							if (!controller.signal.aborted) showReleases(controller, read);
+							if (!activeSignal.aborted) showReleases(controller, read);
 						},
 						(error: unknown) => {
-							if (
-								!controller.signal.aborted &&
-								error instanceof CloudRpcError &&
-								(error.missing || error.denied)
-							) {
+							if (!activeSignal.aborted && error instanceof CloudRpcError && (error.missing || error.denied)) {
 								if (controller.store.get().whatsNew !== undefined)
 									controller.store.set({ whatsNew: undefined });
 							}
@@ -2305,22 +3022,20 @@ export function mountApplication(
 					)
 					.finally(() => {
 						releasesInFlight = false;
-						if (releasesPending && !controller.signal.aborted) {
+						if (releasesPending && !activeSignal.aborted && company === controller) {
 							releasesPending = false;
 							readReleases();
 						}
 					});
 			};
 			readReleases();
-			window.addEventListener("focus", readReleases, { signal: controller.signal });
+			window.addEventListener("focus", readReleases, { signal: activeSignal });
 		}
-		// The company's mail, read the same way: whether it is on (the Mailbox's `mail` need) and what waits for a person.
 		if (mail && !state.team?.capabilities.read) {
 			mail.dispose();
 			mail = undefined;
 		}
 		if (!mail && state.team?.capabilities.read) {
-			// A waiting send's answer runs its agent on the member's model account, chosen as the agent's thread chooses it.
 			const accounts = createWebNativeSubscription(
 				cloud,
 				controller.profile.profileId,
@@ -2338,7 +3053,6 @@ export function mountApplication(
 						throw new Error(t("Company access changed."));
 				},
 			);
-			// The company's Digital Post letters are files of its folder, read with the member's own access.
 			const mailFolder = (signal: AbortSignal) => {
 				const current = () => {
 					const now = controller.store.get();
@@ -2371,7 +3085,6 @@ export function mountApplication(
 			memberChat?.view.dispose();
 			memberChat = undefined;
 		}
-		// Where this tab is in the rail, for the other members' rails (a conversation says its own: company.ts).
 		controller.setOpenPlace(
 			route.section === "surface" && route.id
 				? `surface:${route.id.toLowerCase()}`
@@ -2387,9 +3100,9 @@ export function mountApplication(
 									? route.section
 									: COMPANY_PRESENCE_PLACE,
 		);
-		// A card's request waits only while its agent's chat is on the way.
 		if (route.section !== "chat" && route.section !== "staff") agentPage = undefined;
 		if (route.section === "chat") appReturn = routeHash(route);
+		if (route.section === "app" || route.section === "concepts") companyApps?.warmIfNeeded();
 		if (route.section !== "app" || (appPage && !sameTarget(appPage.target, { kind: "app", name: route.id ?? "" }))) {
 			appPage?.dispose();
 			appPage = undefined;
@@ -2411,15 +3124,31 @@ export function mountApplication(
 			newProgramPage = undefined;
 		}
 		if (route.section !== "surface" || surfaceView?.company !== controller || surfaceView.view.slug !== route.id) {
-			if (surfaceView) deferSurfaceDisposal(surfaceView.view);
+			if (surfaceView) {
+				if (surfaceView.company === controller && !state.accessLost && !disposed) {
+					// WHY: Keep recently visited surfaces warm so switching back paints instantly without skeleton flash.
+					surfaceView.view.park();
+					const key = `${controller.profile.profileId}:${surfaceView.view.slug}`;
+					warmSurfaces.delete(key);
+					warmSurfaces.set(key, surfaceView.view);
+					while (warmSurfaces.size > WARM_SURFACES_MAX) {
+						const oldestKey = warmSurfaces.keys().next().value;
+						if (!oldestKey) break;
+						const evicted = warmSurfaces.get(oldestKey);
+						warmSurfaces.delete(oldestKey);
+						if (evicted) deferSurfaceDisposal(evicted);
+					}
+				} else {
+					deferSurfaceDisposal(surfaceView.view);
+				}
+			}
 			surfaceView = undefined;
 		}
 		if (route.section !== "new") {
 			newConversation?.dispose();
 			newConversation = undefined;
 		}
-		if (route.section !== "interface") disposeInterface(main);
-		if (route.section !== "meet") meetState = {};
+		if (route.section !== "interface") interfaceViewModule.get()?.disposeInterface(main);
 		const interfaceWrites = (): InterfaceWrites => ({
 			mailManage: () => {
 				const environment = {
@@ -2427,6 +3156,7 @@ export function mountApplication(
 					environmentId: controller.profile.environmentId,
 				};
 				const keys = createDigitalPostKeys(cloud, environment);
+				const connectors = createWebConnectors(cloud, controller.profile);
 				const accounts = createWebNativeSubscription(
 					cloud,
 					controller.profile.profileId,
@@ -2441,12 +3171,19 @@ export function mountApplication(
 						save: (apiKey, existingSecretId, abort) => keys.save(apiKey, existingSecretId, abort),
 						disconnect: (secretId, abort) => keys.disconnect(secretId, abort),
 					},
-					// Who answers an address: the agent's routine that starts on its mail, written as the member's own
-					// save, on one of the member's own model accounts.
 					routines: createWebRoutines(cloud, controller.profile, controller.signal, companyCurrent, () =>
 						memberFolder(companyCurrent, t("Company access changed.")),
 					),
 					accounts: (signal) => accounts.listConnections(signal),
+					google: {
+						begin: (signal, mailboxId) => connectors.beginMailboxSignIn(signal, mailboxId),
+						finish: (outcome, signal) => connectors.finishSignIn(outcome, signal),
+						pause: (mailboxId, paused, signal) => pauseGoogleMailbox(cloud, mailboxId, paused, signal),
+						existing: async (signal) => reusableGoogleMailAccounts(await connectors.list(signal)),
+						connectExisting: (secretId, signal) =>
+							connectExistingGoogleMailbox(cloud, environment.environmentId, secretId, signal),
+						go: (url) => location.assign(url),
+					},
 				};
 			},
 			bankConnection: () => createWebConnectors(cloud, controller.profile),
@@ -2475,8 +3212,15 @@ export function mountApplication(
 				const slug = surface.siteSlug;
 				const website = () => liveWebsite(slug);
 				if (!website()) return undefined;
+				const loadedSite = siteViewModule.get();
+				if (!loadedSite) {
+					void siteViewModule.load().then(() => {
+						if (!disposed && !signal.aborted) render();
+					});
+					return undefined;
+				}
 				const sites = createWebSites(cloud, controller.profile);
-				const view = new SiteView(
+				const view = new loadedSite.SiteView(
 					{
 						site: website,
 						pass: (site, passSignal) => sites.memberPass(site, passSignal),
@@ -2488,6 +3232,7 @@ export function mountApplication(
 				);
 				let wasPublishing = surface.publishStatus === "publishing";
 				let lastUnpublished = surface.unpublishedChangeCount;
+				let lastHeadSha = surface.liveHeadSha ?? null;
 				return {
 					el: h("div", { class: "surface-site is-alone" }, view.el),
 					update: () => {
@@ -2495,13 +3240,22 @@ export function mountApplication(
 						const latest = surfacesOf(controller)?.state.surfaces.find((item) => item.id === surface.id);
 						if (!latest) return;
 						const nowPublishing = latest.publishStatus === "publishing";
+						const nextHeadSha = latest.liveHeadSha ?? null;
 						const publishFinished =
 							(wasPublishing && !nowPublishing && latest.publishStatus !== "failed") ||
-							(!wasPublishing && !nowPublishing && lastUnpublished > 0 && latest.unpublishedChangeCount === 0);
+							(!wasPublishing && !nowPublishing && lastUnpublished > 0 && latest.unpublishedChangeCount === 0) ||
+							(!nowPublishing &&
+								latest.publishStatus !== "failed" &&
+								nextHeadSha !== null &&
+								lastHeadSha !== null &&
+								nextHeadSha !== lastHeadSha);
 						wasPublishing = nowPublishing;
 						lastUnpublished = latest.unpublishedChangeCount;
+						if (!nowPublishing && latest.publishStatus !== "failed") lastHeadSha = nextHeadSha;
 						if (publishFinished) view.reload();
 					},
+					park: () => view.park(),
+					activate: () => view.activate(),
 					dispose: () => view.dispose(),
 				};
 			}
@@ -2516,12 +3270,24 @@ export function mountApplication(
 							: undefined;
 			if (page) {
 				const el = h("div", { class: "surface-ops" });
-				const update = () => renderInterface(el, controller, page, interfaceWrites());
+				let closed = false;
+				const update = () => {
+					if (closed) return;
+					const mod = interfaceViewModule.get();
+					if (!mod) {
+						void interfaceViewModule.load().then(() => {
+							if (!closed && !disposed && !signal.aborted) update();
+						});
+						return;
+					}
+					mod.renderInterface(el, controller, page, writesUnderSurfaceBar(interfaceWrites()));
+				};
 				return {
 					el,
 					update,
 					dispose: () => {
-						disposeInterface(el);
+						closed = true;
+						interfaceViewModule.get()?.disposeInterface(el);
 						el.replaceChildren();
 					},
 				};
@@ -2529,7 +3295,9 @@ export function mountApplication(
 			if (!controller.store.get().team) return undefined;
 			const el = h("div", { class: "surface-files" });
 			let shown: { browser: CompanyFolderBrowser; stop: AbortController; authority: string } | undefined;
+			let closedFiles = false;
 			const close = () => {
+				closedFiles = true;
 				if (!shown) return;
 				if (filesShown?.browser === shown.browser) filesShown = undefined;
 				shown.stop.abort();
@@ -2537,17 +3305,36 @@ export function mountApplication(
 				shown = undefined;
 			};
 			const draw = () => {
+				if (closedFiles) return;
 				const team = controller.store.get().team;
 				const authority =
 					team && !controller.store.get().accessLost
 						? JSON.stringify([team.role, team.capabilities.read, team.capabilities.write])
 						: "";
-				if (shown?.authority === authority) return;
-				close();
+				if (shown?.authority === authority) {
+					if (filesPending?.owner === controller) {
+						shown.browser.reveal(filesPending.path);
+						filesPending = undefined;
+					}
+					return;
+				}
+				if (shown) {
+					if (filesShown?.browser === shown.browser) filesShown = undefined;
+					shown.stop.abort();
+					shown.browser.dispose();
+					shown = undefined;
+				}
 				el.replaceChildren();
 				if (!team || !authority) return;
+				const folderMod = companyFolderModule.get();
+				if (!folderMod) {
+					void companyFolderModule.load().then(() => {
+						if (!closedFiles && !disposed && !signal.aborted) draw();
+					});
+					return;
+				}
 				const stop = new AbortController();
-				const browser = new CompanyFolderBrowser(
+				const browser = new folderMod.CompanyFolderBrowser(
 					el,
 					new WebCompanyFiles(
 						cloud,
@@ -2563,7 +3350,10 @@ export function mountApplication(
 						members: controller.store.get().team?.members ?? [],
 						staff: controller.store.get().staff,
 					}),
-					{ usage: () => api.getCompanyFile(controller.profile.environmentId) },
+					{
+						usage: () => api.getCompanyFile(controller.profile.environmentId),
+						listingCache: folderListingCacheFor(controller, authority),
+					},
 				);
 				shown = { browser, stop, authority };
 				filesShown = { owner: controller, browser };
@@ -2576,7 +3366,7 @@ export function mountApplication(
 				);
 			};
 			draw();
-			return { el, update: draw, dispose: close };
+			return { el, update: draw, activate: () => shown?.browser.refreshUsage(), dispose: close };
 		};
 		switch (route.section) {
 			case "new": {
@@ -2595,6 +3385,16 @@ export function mountApplication(
 							controller.signal,
 							check,
 						),
+						conversationDefault: async (signal) =>
+							(
+								await createWebDefaultModels(
+									cloud,
+									controller.profile.profileId,
+									controller.userId,
+									controller.signal,
+									check,
+								).read(signal)
+							).conversationModel,
 						current: check,
 						folder: (signal) => {
 							check();
@@ -2614,12 +3414,19 @@ export function mountApplication(
 							try {
 								return await controller.sendPrompt(sessionId, text, signal);
 							} finally {
-								// A disposed composer may finish refreshing after a newer send starts.
 								if (startingSession === attempt) startingSession = undefined;
 							}
 						},
 					});
-					newConversation = new NewConversationView(
+					const loadedNewConversation = newConversationModule.get();
+					if (!loadedNewConversation) {
+						showThreadSkeleton(t("Opening conversation"));
+						void newConversationModule.load().then(() => {
+							if (!disposed) render();
+						});
+						return;
+					}
+					newConversation = new loadedNewConversation.NewConversationView(
 						controller,
 						{ ...agentActions, startConversation, ...workspaceActions },
 						() => navigate({ name: "company", profileId: controller.profile.profileId, section: "home" }),
@@ -2632,8 +3439,14 @@ export function mountApplication(
 				return;
 			}
 			case "home": {
-				// Home needs organization, membership and sessions, not just staff.
-				if (state.loading) {
+				// WHY: Resolve Co-Founder home once org, team, staff, and sessions load instead of waiting on sidebar/groups/activity.
+				const homeReady =
+					!state.loading ||
+					(state.organizationState !== "loading" &&
+						state.team !== undefined &&
+						state.staffLoaded === true &&
+						state.sessionsLoaded === true);
+				if (!homeReady) {
 					showThreadSkeleton(t("Opening company"));
 					return;
 				}
@@ -2643,7 +3456,6 @@ export function mountApplication(
 					return;
 				}
 				const first = state.hierarchy.primary.find((node) => node.kind === "agent");
-				// One sentence around the agent's link, so Danish can order it its own way.
 				const [before, after] = t("Start with {agent} or pick a conversation in the rail.").split("{agent}");
 				replace(
 					main,
@@ -2697,8 +3509,6 @@ export function mountApplication(
 						route.id ?? "",
 						{
 							sendMessage: (id, text, signal) => controller.sendPrompt(id, text, signal),
-							// One read serves the company's threads for a minute, so it lives with the company,
-							// not with this thread; a thread that closes simply stops listening.
 							skills: async (agentId) => {
 								checkConversationAccess();
 								const lists = skillLists.get(controller) ?? new SkillLists();
@@ -2718,7 +3528,6 @@ export function mountApplication(
 									current();
 									const role = controller.store.get().team?.role;
 									if (!role) throw new Error(t("Conversation access changed."));
-									// Read with the member's own access to the company's folder, as the Company File page reads.
 									const folder = new WebCompanyFiles(
 										cloud,
 										controller.profile,
@@ -2816,9 +3625,6 @@ export function mountApplication(
 									check();
 									return new Blob([new Uint8Array(bytes)], { type: ref.mediaType });
 								}),
-							// Routines are files (QorperaOS/agents/<handle>/routines/<key>.md): the editor and the switch
-							// write them through the member's own folder client, with the same checks as every other routine
-							// call.
 							routines: createWebRoutines(
 								cloud,
 								controller.profile,
@@ -2827,10 +3633,6 @@ export function mountApplication(
 								() => memberFolder(() => checkConversationAccess(), t("Conversation access changed.")),
 							),
 							eventHooks: createWebEventHooks(cloud, controller.profile),
-							// No Undo on an agent's interface change: agents don't make pages (Interfaces C6a), and the save
-							// check refuses an agent's change under QorperaOS/interfaces/ or to a table's definition (C6c).
-							// A message is erased for the whole company through the member's own route; the route checks the
-							// role, and the thread offers it to the roles that route takes (M3c).
 							folderImage: cardImage,
 							folderApp: cardApp,
 							decisions: questionsHost(),
@@ -2844,18 +3646,20 @@ export function mountApplication(
 							},
 							...agentActions,
 							...workspaceActions,
-							computer,
 							computerPanels,
-							notificationHost: executionNotices,
 						},
 						() => setNavigationOpen(!navigationOpen),
 					);
 					replace(main, conversation.el);
-					// Not while Settings covers the frame (a redraw behind it after a language change).
+					syncAppCardObserver(conversation.el);
+					decorateAppCards([conversation.el]);
 					if (!frame.inert) conversation.focus();
-				} else conversation.update();
+				} else {
+					if (!main.contains(conversation.el)) replace(main, conversation.el);
+					conversation.update();
+					syncAppCardObserver(conversation.el);
+				}
 				conversation.setNavigationOpen(navigationOpen);
-				// Asked for from an agent's card before its chat was open: shown once the chat knows its agent.
 				if (
 					agentPage &&
 					(Date.now() > agentPage.until || conversation.show(agentPage.agentId, agentPage.page, true))
@@ -2864,7 +3668,6 @@ export function mountApplication(
 				return;
 			}
 			case "member": {
-				// This member's chat with another member of the company. A link to oneself, or to no member's id, leads home.
 				const userId = route.id?.toLowerCase() ?? "";
 				if (!UUID_PATTERN.test(userId) || userId === controller.userId) {
 					navigate({ name: "company", profileId: controller.profile.profileId, section: "home" }, true);
@@ -2875,9 +3678,19 @@ export function mountApplication(
 					return;
 				}
 				if (memberChat?.view.userId !== userId || memberChat.company !== controller) {
+					const loadedMemberChat = memberChatModule.get();
+					if (!loadedMemberChat) {
+						showThreadSkeleton(t("Opening company"));
+						void memberChatModule.load().then(() => {
+							if (!disposed) render();
+						});
+						return;
+					}
 					memberChat?.view.dispose();
 					memberChat = {
-						view: new MemberChatView(controller, userId, () => setNavigationOpen(!navigationOpen)),
+						view: new loadedMemberChat.MemberChatView(controller, userId, () =>
+							setNavigationOpen(!navigationOpen),
+						),
 						company: controller,
 					};
 					replace(main, memberChat.view.el);
@@ -2890,9 +3703,6 @@ export function mountApplication(
 				return;
 			}
 			case "app": {
-				// An agent's app as a page of its own, in the frame the app's own folder fills (Jonas, 8 November 2026). It
-				// stays as it is through the company's redraws; its page follows the folder itself. A concept of the
-				// company's product opens in the Concepts viewer instead, once the apps are read that say it is one.
 				if (route.id && isConcept(controller, route.id)) {
 					navigate(
 						{ name: "company", profileId: controller.profile.profileId, section: "concepts", id: route.id },
@@ -2902,8 +3712,6 @@ export function mountApplication(
 				}
 				if (appPage && main.contains(appPage.el)) return;
 				const home = `#/c/${controller.profile.profileId}`;
-				// A deep link or a reload: the page waits for the company's first read, so its header names the agent that
-				// made it and the app's first `agents()` gets the whole roster (the staff read may land after the folder's).
 				if (state.loading) {
 					if (!main.querySelector(":scope > .page > .skeleton-page"))
 						replace(main, h("section", { class: "page" }, pageSkeleton(t("Opening company"))));
@@ -2933,12 +3741,12 @@ export function mountApplication(
 					},
 				);
 				replace(main, appPage.el);
+				syncAppCardObserver(appPage.el);
+				decorateAppCards([appPage.el]);
 				if (!frame.inert) appPage.focus();
 				return;
 			}
 			case "concepts": {
-				// The company's concepts, full screen with a side panel to pick one (Jonas, 8 November 2026). The viewer
-				// stays through the company's redraws and a change of concept: only the stage's frame changes.
 				const home = `#/c/${controller.profile.profileId}`;
 				if (state.loading) {
 					if (!main.querySelector(":scope > .page > .skeleton-page"))
@@ -2957,7 +3765,6 @@ export function mountApplication(
 					);
 					return;
 				}
-				// An app the route names that is no concept opens as a page of its own.
 				const named = route.id ? (state.apps ?? []).find((app) => app.name === route.id) : undefined;
 				if (route.id && named?.manifest && !named.manifest.concept) {
 					navigate(
@@ -2970,9 +3777,18 @@ export function mountApplication(
 					conceptsView.update(state.apps ?? [], route.id);
 					return;
 				}
+				const loadedConcepts = conceptsModule.get();
+				if (!loadedConcepts) {
+					if (!main.querySelector(":scope > .page > .skeleton-page"))
+						replace(main, h("section", { class: "page" }, pageSkeleton(t("Opening company"))));
+					void conceptsModule.load().then(() => {
+						if (!disposed) render();
+					});
+					return;
+				}
 				conceptsView?.dispose();
 				const reader = cardImage;
-				conceptsView = new ConceptsView(
+				conceptsView = new loadedConcepts.ConceptsView(
 					{
 						panel: panelHost(),
 						profileId: controller.profile.profileId,
@@ -2984,6 +3800,8 @@ export function mountApplication(
 					route.id,
 				);
 				replace(main, conceptsView.el);
+				syncAppCardObserver(conceptsView.el);
+				decorateAppCards([conceptsView.el]);
 				if (!frame.inert) conceptsView.focus();
 				return;
 			}
@@ -3012,38 +3830,26 @@ export function mountApplication(
 				);
 				return;
 			}
-			case "meet":
-				renderMeet(
-					controller,
-					(agent, figure, color) =>
-						agents().update(
-							agent,
-							{ displayName: agent.displayName, role: agent.role, charter: agent.charter, figure, color },
-							controller.signal,
-						),
-					main,
-					meetState,
-					(next) => {
-						if (!current() || company !== controller) return;
-						meetState = next;
-						render();
-					},
-					current,
-				);
+			case "interface": {
+				const loadedInterface = interfaceViewModule.get();
+				if (!loadedInterface) {
+					if (!main.querySelector(":scope > .page > .skeleton-page"))
+						replace(main, h("section", { class: "page" }, pageSkeleton(t("Opening company"))));
+					void interfaceViewModule.load().then(() => {
+						if (!disposed) render();
+					});
+					return;
+				}
+				loadedInterface.renderInterface(main, controller, route.id ?? "", interfaceWrites());
 				return;
-			case "interface":
-				renderInterface(main, controller, route.id ?? "", interfaceWrites());
-				return;
+			}
 			case "site": {
-				// One of the company's websites, live, with its numbers (company views step 4): the site in a frame the member
-				// is let into without its password, and the numbers watched while it shows.
 				const slug = route.id ?? "";
 				const website = () =>
 					controller.store
 						.get()
 						.siteList?.find((site) => site.slug === slug && site.kind === "files" && site.state === "live");
 				if (!siteView) {
-					// A deep link or a reload: the page waits for the company's sites to be read.
 					if (state.siteList === undefined) {
 						if (!main.querySelector(":scope > .page > .skeleton-page"))
 							replace(main, h("section", { class: "page" }, pageSkeleton(t("Opening company"))));
@@ -3061,8 +3867,17 @@ export function mountApplication(
 						);
 						return;
 					}
+					const loadedSite = siteViewModule.get();
+					if (!loadedSite) {
+						if (!main.querySelector(":scope > .page > .skeleton-page"))
+							replace(main, h("section", { class: "page" }, pageSkeleton(t("Opening company"))));
+						void siteViewModule.load().then(() => {
+							if (!disposed) render();
+						});
+						return;
+					}
 					const sites = createWebSites(cloud, controller.profile);
-					const view = new SiteView(
+					const view = new loadedSite.SiteView(
 						{
 							site: website,
 							pass: (site, signal) => sites.memberPass(site, signal),
@@ -3079,14 +3894,38 @@ export function mountApplication(
 				return;
 			}
 			case "surface": {
-				const surfaces = surfacesOf(controller);
 				if (!surfaces) {
 					if (surfacesDisabledOf(controller)) {
 						navigate({ name: "company", profileId: controller.profile.profileId, section: "home" }, true);
+					} else if (surfacesStoreOf(controller)?.state.source === "loading") {
+						if (!main.querySelector(":scope > .page > .skeleton-page"))
+							replace(main, h("section", { class: "page" }, pageSkeleton(t("Opening company"))));
 					}
 					return;
 				}
 				if (!surfaceView) {
+					const slug = route.id ?? "";
+					const warmKey = `${controller.profile.profileId}:${slug}`;
+					const cachedView = warmSurfaces.get(warmKey);
+					if (cachedView) {
+						warmSurfaces.delete(warmKey);
+						surfaceView = { company: controller, view: cachedView };
+						replace(main, cachedView.el);
+						cachedView.activate();
+						if (!frame.inert) cachedView.focus();
+						return;
+					}
+				}
+				if (!surfaceView) {
+					const loadedSurface = surfaceViewModule.get();
+					if (!loadedSurface) {
+						if (!main.querySelector(":scope > .page > .skeleton-page"))
+							replace(main, h("section", { class: "page" }, pageSkeleton(t("Opening company"))));
+						void surfaceViewModule.load().then(() => {
+							if (!disposed) render();
+						});
+						return;
+					}
 					const loadStudioFiles = async (
 						surface: SurfaceSummary,
 						signal: AbortSignal,
@@ -3110,7 +3949,7 @@ export function mountApplication(
 						controller.store,
 						createWebSiteHosting(cloud, controller.profile),
 					);
-					const view = new SurfaceView(
+					const view = new loadedSurface.SurfaceView(
 						{
 							store: surfaces,
 							mount: surfaceMount,
@@ -3120,6 +3959,14 @@ export function mountApplication(
 								return site ? { siteId: site.id, client: siteHosting } : undefined;
 							},
 							managesSites,
+							githubAutosync: () => controller.githubAutosync(),
+							createCompanySecret: (input, signal) =>
+								createWebCodingEnvironment(cloud, controller.profile, controller.userId).capture(
+									{ ownerKind: "company", name: input.name, value: input.value, purpose: input.purpose },
+									signal,
+								),
+							availableDatabases: () => linkedCompanyDatabaseNames(controller.store.get().companyData),
+							refreshDatabases: () => companyDatabases?.refresh(),
 							canWrite: () => controller.store.get().team?.capabilities.write === true,
 							isSiteLive: (surface) => siteServed(controller.store.get(), surface),
 							isMountLoading: (surface) => {
@@ -3141,8 +3988,36 @@ export function mountApplication(
 								}
 								return false;
 							},
-							openMigration: () => openMigrationSheet(surfaces),
+							openMigration: () => {
+								void lazyQuickModule
+									.load()
+									.then(({ surfaceMigrationSheet: { openMigrationSheet } }) => openMigrationSheet(surfaces));
+							},
 							loadStudioFiles,
+							live: { numbers: numbersHost(), data: dataHost() },
+							sitePanel: true,
+							cloudflare: () => {
+								if (!managesSites()) return undefined;
+								const connectors = createWebConnectors(cloud, controller.profile);
+								const current = async (signal?: AbortSignal) =>
+									(await connectors.list(signal)).find(
+										(item) =>
+											item.connectorId === "cloudflare" &&
+											item.ownerKind === "company" &&
+											item.secretName === "primary" &&
+											item.status === "active",
+									);
+								return {
+									connected: async (signal) => Boolean(await current(signal)),
+									connect: async (token, signal) => {
+										if (await current(signal)) throw new Error("Cloudflare is already connected.");
+										await connectors.captureToken("cloudflare", token, undefined, signal);
+										const fresh = await current(signal);
+										if (!fresh) throw new Error("Cloudflare connection unavailable.");
+										if (!fresh.availableToAllAgents) await connectors.grantAllAgents(fresh.secretId, signal);
+									},
+								};
+							},
 						},
 						route.id ?? "",
 					);
@@ -3164,7 +4039,16 @@ export function mountApplication(
 					return;
 				}
 				if (!newProgramPage) {
-					const view = new NewProgramPage(programAdds());
+					const loadedProgram = newProgramModule.get();
+					if (!loadedProgram) {
+						if (!main.querySelector(":scope > .page > .skeleton-page"))
+							replace(main, h("section", { class: "page" }, pageSkeleton(t("Opening company"))));
+						void newProgramModule.load().then(() => {
+							if (!disposed) render();
+						});
+						return;
+					}
+					const view = new loadedProgram.NewProgramPage(programAdds());
 					newProgramPage = { company: controller, view };
 				}
 				const shown = newProgramPage.view.el.parentElement;
@@ -3173,11 +4057,18 @@ export function mountApplication(
 				return;
 			}
 			case "whats-new": {
-				// The changes to the company's sites made from its code, ready to go live, and what is live (own code storage
-				// step 4). Every member sees it; owners and admins put a version live and go back (the kernel's own rule).
 				if (!whatsNewPage) {
+					const loadedWhatsNew = whatsNewModule.get();
+					if (!loadedWhatsNew) {
+						if (!main.querySelector(":scope > .page > .skeleton-page"))
+							replace(main, h("section", { class: "page" }, pageSkeleton(t("What's new"))));
+						void whatsNewModule.load().then(() => {
+							if (!disposed) render();
+						});
+						return;
+					}
 					const desk = releaseDesk();
-					const view = new WhatsNewView(controller, desk.client, controller.signal, desk.options);
+					const view = new loadedWhatsNew.WhatsNewView(controller, desk.client, controller.signal, desk.options);
 					whatsNewPage = {
 						company: controller,
 						view,
@@ -3198,8 +4089,17 @@ export function mountApplication(
 				if (whatsNewPage.el.parentElement !== main) replace(main, whatsNewPage.el);
 				return;
 			}
-			case "team":
-				renderTeam(
+			case "team": {
+				const loadedTeam = teamViewModule.get();
+				if (!loadedTeam) {
+					if (!main.querySelector(":scope > .page > .skeleton-page"))
+						replace(main, h("section", { class: "page" }, pageSkeleton(t("Team"))));
+					void teamViewModule.load().then(() => {
+						if (!disposed) render();
+					});
+					return;
+				}
+				loadedTeam.renderTeam(
 					api,
 					controller,
 					main,
@@ -3216,9 +4116,25 @@ export function mountApplication(
 					},
 				);
 				return;
+			}
 		}
 	}
 
+	if (options?.localeReady) {
+		// WHY: Keep the boot skeleton until the Danish chunk lands while auth.start() and hub.refresh() overlap in parallel.
+		void options.localeReady.finally(() => {
+			localePending = false;
+			if (disposed) return;
+			applyLanguage();
+			shownLocale = presentationLocale();
+			rail.setAttribute("aria-label", t("Company navigation"));
+			backdrop.setAttribute("aria-label", t("Close company navigation"));
+			reopenRailBtn.setAttribute("aria-label", t("Show sidebar"));
+			reopenRailBtn.title = t("Show sidebar");
+			railLayout.relabel();
+			render();
+		});
+	}
 	if (hasWebsiteIdea()) auth.showStep("create");
 	void auth.start().then(
 		() => render(),
@@ -3236,6 +4152,10 @@ export function mountApplication(
 
 	return () => {
 		disposed = true;
+		render.cancel();
+		accountAbort.abort();
+		accountPaymentsAbort?.abort();
+		accountPaymentsAbort = undefined;
 		appCardObserver.disconnect();
 		railLayout.dispose();
 		window.removeEventListener("languagechange", onLanguage);
@@ -3250,13 +4170,15 @@ export function mountApplication(
 		auth.dispose();
 		hub.dispose();
 		teardownFounding();
-		teardownCompany();
+		teardownCompany(true);
 		clearShellCompanyState();
 		accountPayments?.dispose();
 		pictures.reset();
 		if (personPictures() === pictures) setPersonPictures(undefined);
-		logos.reset();
+		logos.dispose();
 		if (companyLogos() === logos) setCompanyLogos(undefined);
+		wordmarks.dispose();
+		if (companyWordmarks() === wordmarks) setCompanyWordmarks(undefined);
 		window.removeEventListener("hashchange", onRouteChange);
 		root.removeEventListener("click", onFolderLink);
 		window.removeEventListener("keydown", onEscape);
@@ -3265,15 +4187,9 @@ export function mountApplication(
 	};
 }
 
-/** The query keys qorpera.com's box sends (landing/src/site/site.js): the idea, and the kind of company picked.
- * "kind", not "type": the sign-in callback takes a type parameter. */
 export const WEBSITE_KEYS = ["ide", "idea", "kind"] as const;
-/** How long a card's request for its agent's computer waits for that agent's chat to open. */
 const AGENT_PAGE_WAIT_MS = 20_000;
 
-/** qorpera.com's arrow opens `app.qorpera.com/?ide=…&kind=…`; a link may also say `#/new?idea=…`. What it carries
- * is kept for the new-company box (a sign-in may come first), the page goes to that box, and the words leave the
- * address at once, so they never stay in the history or a copied link. */
 function holdWebsiteIdea(): void {
 	const route = currentRoute();
 	const url = new URL(location.href);

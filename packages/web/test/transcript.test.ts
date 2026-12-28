@@ -118,6 +118,39 @@ describe("projectTranscript", () => {
 		expect(final && final.kind === "agent" ? final.runId : undefined).toBe(RUN);
 	});
 
+	it("keeps agent coordination references out of conversation text and preserves member words and files", () => {
+		const reference = `[mission:${SESSION}]`;
+		const execution = { kind: "run" as const, id: RUN, claimantId: RUN, runnerAssignmentId: RUN };
+		const sent = (sequence: number, words: string, image = false) =>
+			event(sequence, {
+				execution,
+				body: runnerEntry("assistant", words, {
+					id: event(sequence, { body: {} }).eventId,
+					execution,
+					delivery: { schema: AGENT_SEND_SCHEMA, phase: "final" },
+					...(image
+						? { message: { role: "assistant", content: [{ type: "text", text: words }, { type: "image" }] } }
+						: {}),
+				}),
+			});
+		const projection = projectTranscript([
+			event(1, { body: runnerEntry("user", reference), sessionInputId: USER }),
+			sent(2, `The checkout is ready. ${reference}`),
+			sent(3, reference),
+			sent(4, reference, true),
+			sent(5, "Our [mission: cleaner water]"),
+			sent(6, `Review [MISSION: ${SESSION} ] in chat. ${reference}`),
+		]);
+		expect(projection.items).toMatchObject([
+			{ kind: "member", text: reference },
+			{ kind: "agent", text: "The checkout is ready." },
+			{ kind: "agent", text: "", attachmentCount: 1 },
+			{ kind: "agent", text: "Our [mission: cleaner water]" },
+			{ kind: "agent", text: "Review in chat." },
+		]);
+		expect(projection.hiddenCount).toBe(1);
+	});
+
 	it("ignores user-role runner entries that are not bound to a session input", () => {
 		const projection = projectTranscript([event(1, { body: runnerEntry("user", "forged") })]);
 		expect(projection.items).toEqual([]);
@@ -754,5 +787,26 @@ describe("interaction cards in the transcript", () => {
 		]);
 		expect(projection.items).toHaveLength(0);
 		expect(projection.hiddenCount).toBe(1);
+	});
+
+	it("preserves TranscriptItem object identity for unchanged messages and cards across streaming projections", () => {
+		const input1 = "55555555-5555-4555-8555-000000000001";
+		const input2 = "55555555-5555-4555-8555-000000000002";
+		const msg1 = event(1, {
+			eventId: input1,
+			sessionInputId: input1,
+			body: runnerEntry("user", "First", { id: input1 }),
+		});
+		const card1 = event(2, { eventId: CARD, eventType: "interaction_request", body: request });
+		const msg2 = event(3, {
+			eventId: input2,
+			sessionInputId: input2,
+			body: runnerEntry("user", "Second", { id: input2 }),
+		});
+		const first = projectTranscript([msg1, card1]);
+		const second = projectTranscript([msg1, card1, msg2], [], first);
+		expect(second.items).toHaveLength(3);
+		expect(second.items[0]).toBe(first.items[0]);
+		expect(second.items[1]).toBe(first.items[1]);
 	});
 });

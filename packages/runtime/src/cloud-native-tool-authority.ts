@@ -1,5 +1,5 @@
 import { performance } from "node:perf_hooks";
-import { UUID_PATTERN } from "@qorpera/contracts";
+import { isRecord, UUID_ANY_CASE_PATTERN as UUID, UUID_PATTERN } from "@qorpera/contracts";
 import {
 	cloudControlBackoffMs,
 	cloudControlEnded,
@@ -12,14 +12,20 @@ import { type CloudRuntimeReasoningEffort, isCloudRuntimeReasoningEffort } from 
 export const CLOUD_NATIVE_TOOL_AUTHORITY_SCHEMA = "qorpera.native-tool-authority/v1";
 export const CLOUD_NATIVE_TOOL_AUTHORITY_WINDOW_MS = 30_000;
 const REQUEST_TIMEOUT_MS = 5_000;
-/** The longest one attempt of a cloud tool request may wait. A transport that `CloudNativeToolRun.retry` calls waits
- * this long, so the run's retry decides how long each attempt is (6 Oct 2026). */
 export const CLOUD_TOOL_REQUEST_MAX_MS = 300_000;
 const REFRESH_MS = 10_000;
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const SHA256 = /^[0-9a-f]{64}$/;
 
-/** Host-only binding. No field in this object is a model-selectable tool argument. */
+export type CloudNativePayer =
+	| { readonly provider: "openai"; readonly nativeHarness: "codex-cli" }
+	| { readonly provider: "anthropic"; readonly nativeHarness: "claude-code" };
+
+export function cloudNativePayer(provider: unknown, nativeHarness: unknown): CloudNativePayer | undefined {
+	if (provider === "openai" && nativeHarness === "codex-cli") return { provider, nativeHarness };
+	if (provider === "anthropic" && nativeHarness === "claude-code") return { provider, nativeHarness };
+	return undefined;
+}
+
 export interface CloudNativeToolBinding {
 	readonly leaseId: string;
 	readonly runId: string;
@@ -28,12 +34,11 @@ export interface CloudNativeToolBinding {
 	readonly assignmentId: string;
 	readonly credentialCapsuleId: string;
 	readonly computeIdentityId: string;
-	readonly provider: "openai";
-	readonly nativeHarness: "codex-cli";
+	readonly provider: CloudNativePayer["provider"];
+	readonly nativeHarness: CloudNativePayer["nativeHarness"];
 	readonly model: string;
 }
 
-/** Projected by the cloud from the admitted run, not reconstructed from a prompt or a local file. */
 export interface CloudNativeToolIdentity {
 	readonly companyId: string;
 	readonly environmentId: string;
@@ -58,43 +63,35 @@ export interface CloudNativeToolIdentity {
 	readonly runtimeBundleSha256: string;
 	readonly reasoningEffort: CloudRuntimeReasoningEffort;
 	readonly reasoningPolicySha256: string;
-	readonly provider: "openai";
-	readonly nativeHarness: "codex-cli";
+	readonly provider: CloudNativePayer["provider"];
+	readonly nativeHarness: CloudNativePayer["nativeHarness"];
 	readonly model: string;
 }
 
 export interface CloudNativeToolAuthority {
 	readonly schema: typeof CLOUD_NATIVE_TOOL_AUTHORITY_SCHEMA;
 	readonly identity: CloudNativeToolIdentity;
-	/** Server-derived remaining time, bounded by all leases and the run deadline. */
 	readonly validForMs: number;
 }
 
 export interface CloudNativeToolAuthorityReader {
 	describeToolAuthority(binding: CloudNativeToolBinding, signal: AbortSignal): Promise<unknown>;
-	/**
-	 * Set when `describeToolAuthority` takes the run's budget row (the run mutex), as the coding turn's authorize does:
-	 * the longest the database may run it after it was sent (CLOUD_RUN_ROW_READ_MS). The run's own checks give each
-	 * attempt at least that long, so a slow answer lands, and pass it to `retry`, so a copy whose answer was lost or late
-	 * is waited out before the check is asked again. A reader without it (the native host's describe, which reads the run
-	 * without the mutex: 20260930487000) is asked again as before (R2, 31 Oct 2026).
-	 */
 	readonly runRowMs?: number;
 }
 
-function record(value: unknown): Record<string, unknown> {
-	if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid cloud tool authority");
-	return value as Record<string, unknown>;
+function authorityObject(value: unknown): Record<string, unknown> {
+	if (!isRecord(value)) throw new Error("Invalid cloud tool authority");
+	return value;
 }
 
 export function parseCloudNativeToolBinding(value: unknown): CloudNativeToolBinding {
-	const input = record(value);
+	const input = authorityObject(value);
+	const payer = cloudNativePayer(input.provider, input.nativeHarness);
 	const keys = ["leaseId", "runId", "jobId", "runnerId", "assignmentId", "credentialCapsuleId", "computeIdentityId"];
 	if (
 		keys.some((key) => typeof input[key] !== "string" || !UUID.test(input[key] as string)) ||
 		Object.keys(input).some((key) => ![...keys, "provider", "nativeHarness", "model"].includes(key)) ||
-		input.provider !== "openai" ||
-		input.nativeHarness !== "codex-cli" ||
+		!payer ||
 		typeof input.model !== "string" ||
 		!input.model.trim() ||
 		input.model.length > 160 ||
@@ -109,15 +106,11 @@ export function parseCloudNativeToolBinding(value: unknown): CloudNativeToolBind
 		assignmentId: input.assignmentId as string,
 		credentialCapsuleId: input.credentialCapsuleId as string,
 		computeIdentityId: input.computeIdentityId as string,
-		provider: "openai",
-		nativeHarness: "codex-cli",
+		...payer,
 		model: input.model,
 	});
 }
 
-/** The holder credential a native host sends with a run's request (G2-6): `job.<job id>.<lease token>` in
- * x-qorpera-identity, as NativeHostDispatch.holderHeader() gives it while the job runs. A server proves it against
- * the request's binding with qorpera_native_binding_proven; its value never reaches a log, an error or a reply. */
 export function isNativeJobHolder(value: unknown): value is string {
 	const [kind, jobId, token, ...rest] = typeof value === "string" ? value.split(".") : [];
 	return kind === "job" && UUID_PATTERN.test(jobId ?? "") && /^[A-Za-z0-9_-]{43}$/.test(token ?? "") && !rest.length;
@@ -127,8 +120,8 @@ export function parseCloudNativeToolAuthority(
 	value: unknown,
 	binding: CloudNativeToolBinding,
 ): CloudNativeToolAuthority {
-	const input = record(value);
-	const identity = record(input.identity);
+	const input = authorityObject(value);
+	const identity = authorityObject(input.identity);
 	const uuidKeys = [
 		"companyId",
 		"environmentId",
@@ -194,7 +187,6 @@ export function parseCloudNativeToolAuthority(
 		].some((key) => identity[key] !== binding[key as keyof CloudNativeToolBinding])
 	)
 		throw new Error("Cloud tool authority does not match its run");
-	// Build a closed copy so extra data and references cannot become provenance.
 	const projected = Object.fromEntries(
 		[
 			...uuidKeys,
@@ -216,35 +208,12 @@ export function parseCloudNativeToolAuthority(
 	});
 }
 
-/** Two cloud reads sent together that the database serialises on the run's job row. */
 export const CLOUD_PAIRED_REQUEST_TIMEOUT_MS = 10_000;
-/**
- * The longest the database may still run a read of the run's budget row (the run mutex) through the native host's
- * standard entry point after it was sent: PostgREST's wait for a connection (10 s, its hosted setting), the entry
- * point's 8 s statement bound, and 2 s for the round trip. A read of the row is not sent again sooner unless the
- * database answered that the copy ended (R1, 28 Oct 2026: one run's reads queued 11 to 14 deep on its row).
- */
 export const CLOUD_RUN_ROW_READ_MS = 20_000;
-/** The same through the long entry point (its 25 s statement bound): the one call before each model request. */
 export const CLOUD_RUN_ROW_LONG_READ_MS = 37_000;
-/** A tool call's receipt begin and completion take the run's row too, through the standard entry point: each waits as
- * long, and is asked again as such a read is. Both are safe to repeat: the begin by its key with the same receipt, the
- * completion with the same result (item 7, 29 Oct 2026). */
 export const CLOUD_RUN_ROW_WRITE_MS = CLOUD_RUN_ROW_READ_MS;
-/** The first attempt of the one call before each model request (qorpera_fence_native_context). A lost or late answer
- * is asked again for as long as the run's authority holds, with no budget of its own (5 Oct 2026), each attempt cut at
- * its deadline giving the next twice as long (6 Oct 2026). Its first attempt waits as long as the database may run it
- * (R1). */
 export const CLOUD_NATIVE_FENCE_CALL_TIMEOUT_MS = CLOUD_RUN_ROW_LONG_READ_MS;
 
-/**
- * A write of the run that takes its row and is safe to repeat as it is (it replays by a key of its own): a send, or a
- * card's append. Each try waits as long as the database may run it, and a lost or late answer is asked again through
- * the run while its authority holds, as a receipt's begin and completion are (CLOUD_RUN_ROW_WRITE_MS,
- * `CloudNativeToolRun.retry`). `signal` is the caller's own, a tool call's: once it is aborted (the tool boundary
- * closed, the turn failed) nothing is asked again, also while the run itself is still being closed, so no try commits
- * after the call that made it has ended. Before the run exists there is one try.
- */
 export async function cloudRunRowWrite<T>(
 	run: CloudNativeToolRun | undefined,
 	write: (signal: AbortSignal) => Promise<T>,
@@ -255,7 +224,6 @@ export async function cloudRunRowWrite<T>(
 		: cloudToolRequest(write, signal, CLOUD_RUN_ROW_WRITE_MS);
 }
 
-/** Bounded, cancellation-aware wait, including transports which ignore AbortSignal. */
 export function cloudToolRequest<T>(
 	operation: (signal: AbortSignal) => Promise<T>,
 	signal: AbortSignal,
@@ -318,7 +286,20 @@ async function withCombinedAbort<T>(
 	}
 }
 
-/** Live authority, not a path grant. Each effect gateway must still check its exact target atomically. */
+interface CheckWaiter {
+	readonly signal: AbortSignal;
+	readonly resolve: () => void;
+	readonly reject: (error: unknown) => void;
+	onAbort?: () => void;
+}
+
+interface CheckBatch {
+	readonly waiters: Set<CheckWaiter>;
+	readonly abort: AbortController;
+	timeoutMs: number | undefined;
+	started: boolean;
+}
+
 export class CloudNativeToolRun {
 	readonly binding: CloudNativeToolBinding;
 	readonly signal: AbortSignal;
@@ -331,11 +312,13 @@ export class CloudNativeToolRun {
 	#identity?: CloudNativeToolIdentity;
 	#identityText?: string;
 	#deadline = 0;
-	/** When the read whose authority is applied started: answers apply in the order their reads started. */
+	#validForMs = 0;
 	#readAt = Number.NEGATIVE_INFINITY;
 	#watchdog?: ReturnType<typeof setTimeout>;
 	#refresh?: ReturnType<typeof setTimeout>;
-	#checking: Promise<void> = Promise.resolve();
+	#activeBatch: CheckBatch | null = null;
+	#queuedBatch: CheckBatch | null = null;
+	#flushScheduled = false;
 
 	private constructor(
 		binding: CloudNativeToolBinding,
@@ -364,13 +347,6 @@ export class CloudNativeToolRun {
 		);
 	}
 
-	/**
-	 * `holdMs` (at least the authority window) is how long a run may go on after a read that found its leases
-	 * reaching past the window (an answer of the full window), while reads that follow are lost or late: a native run
-	 * passes its native lease's length, so a short control-plane outage does not end it (WB-001, 28 Oct 2026). Its
-	 * worker, which renews that lease, still stops it when the lease ends; a refusal still closes it at once, and an
-	 * answer shorter than the window is kept exactly. Without it the run goes on for the answer's validity only.
-	 */
 	static async open(
 		binding: CloudNativeToolBinding,
 		reader: CloudNativeToolAuthorityReader,
@@ -400,37 +376,35 @@ export class CloudNativeToolRun {
 		return this.#identity;
 	}
 
-	/**
-	 * Rechecks from the cloud after queuing and again before releasing tool data.
-	 * `timeoutMs` widens the read's deadline for a caller that sends another read of the same run with it.
-	 * A read whose answer is lost or late is asked again (see `retry`). When the reader takes the run's row (its
-	 * `runRowMs`), each attempt waits at least that long and its copy is waited out first; a refusal closes the run at once.
-	 */
+	markChecked(checkedAt = performance.now()): void {
+		if (this.signal.aborted || !this.#identity || checkedAt >= this.#deadline) return;
+		// WHY: Authoritative SQL RPCs verify live run authority without extending server lease deadlines.
+		if (checkedAt > this.#readAt) this.#readAt = checkedAt;
+	}
+
 	async assertActive(signal: AbortSignal, timeoutMs?: number): Promise<void> {
 		const runRowMs = this.#runRowMs;
 		await this.#check(
-			(requestSignal) => this.#reader.describeToolAuthority(this.binding, requestSignal),
 			signal,
-			// As long as the database may run it, as the turn check's attempts: a slow answer lands, not cut and asked again.
 			runRowMs === undefined ? timeoutMs : Math.max(timeoutMs ?? REQUEST_TIMEOUT_MS, runRowMs),
-			runRowMs,
 		);
 	}
 
-	/**
-	 * assertActive with another cloud call that reads the run's authority in its own
-	 * transaction (the one-call context fence and run check read it with the same describe function), safe to repeat.
-	 * The same checks before the call (not closed, the last authority not lapsed) and after
-	 * it (same identity, not expired, new deadline). Returns false, changing nothing, when `read` returns undefined:
-	 * the database lacks the call and nothing ran.
-	 *
-	 * It is not queued behind the run's own checks: a lost or late answer is asked again for as long as the run's
-	 * authority holds, while the background refresh keeps renewing it. So a slow database never ends the run here; lost
-	 * authority, a refusal or a cancellation do (5 Oct 2026). The database still cuts each attempt at its own statement
-	 * budget (25 s for the fence, through `qorpera_native_host_call_long`, migration 20260930109500), and that is asked
-	 * again like a lost answer: a fence that needs longer in the database never lands. `runRowMs` is for a read that
-	 * takes the run's budget row (see `retry`).
-	 */
+	async assertFresh(signal: AbortSignal, maxAgeMs: number, timeoutMs?: number): Promise<void> {
+		if (this.signal.aborted) {
+			this.close();
+			throw new Error("Cloud tool authority unavailable", { cause: this.signal.reason });
+		}
+		if (signal !== this.signal && signal.aborted) {
+			throw new Error("Cloud tool authority unavailable", { cause: signal.reason });
+		}
+		const now = performance.now();
+		const boundedMs = Math.min(maxAgeMs, this.#validForMs);
+		// WHY: honor server validForMs within a short bounded window after a live check without weakening lease expiry or hold fences.
+		if (this.#identity && now < this.#deadline && now - this.#readAt < boundedMs) return;
+		await this.assertActive(signal, timeoutMs);
+	}
+
 	async assertActiveWith(
 		read: (signal: AbortSignal) => Promise<unknown>,
 		signal: AbortSignal,
@@ -452,27 +426,6 @@ export class CloudNativeToolRun {
 		});
 	}
 
-	/**
-	 * Asks an idempotent read of this run again while its answer is lost or late (a timeout, a connection or gateway
-	 * error, a serialization failure, a lock or statement timeout), pausing 250 ms doubling to 2 s, until the run's
-	 * authority would lapse (its validity, which the cloud bounds by the run's lease, or the run's hold from `open`, as
-	 * renewed meanwhile) or, before the first authority, within the authority window. A refusal, a cancellation, or any
-	 * other failure is thrown at once. A slow database is not a stopped run (control calls, 4 Oct 2026).
-	 *
-	 * An attempt cut at its deadline gives the next one twice as long, still within the limit: a read slower than one
-	 * attempt, queued behind the transaction its cut attempt left running, still lands (6 Oct 2026). That needs a read
-	 * whose own transport does not cut it first: the fence's waits `CLOUD_TOOL_REQUEST_MAX_MS`. It helps a delay outside
-	 * the database statement (a connection pool wait), or a statement shorter than the database's own budget (25 s for
-	 * the fence, 8 s for the native host's other reads). A statement the database cancels at that budget is not a cut
-	 * here: it is asked again at the same length.
-	 *
-	 * A read that takes the run's budget row (the run mutex) passes `runRowMs`, the longest the database may run it
-	 * after it was sent (CLOUD_RUN_ROW_READ_MS): a copy whose answer was lost or late is asked again only once that
-	 * long has passed since it was sent, so no two copies wait for the row at once, unless the database answered that
-	 * the copy ended (a lock or statement timeout, or PostgREST's pool wait: cloudControlEnded). What is asked again,
-	 * and for how long, stays as above (R1, 28 Oct 2026). The run's own checks pass their reader's `runRowMs` (R2).
-	 * Before the first authority nothing extends the window, so a wait that would reach its end gives up at once (R2).
-	 */
 	async retry<T>(
 		read: (signal: AbortSignal) => Promise<T>,
 		signal: AbortSignal,
@@ -481,14 +434,12 @@ export class CloudNativeToolRun {
 	): Promise<{ value: T; started: number }> {
 		return withCombinedAbort(signal, this.signal, async (combined) => {
 			const begun = performance.now();
-			// Read at each step: a refresh that lands meanwhile extends it.
 			const limit = (): number => (this.#identity ? this.#deadline : begun + CLOUD_NATIVE_TOOL_AUTHORITY_WINDOW_MS);
 			let attemptLimitMs = timeoutMs ?? REQUEST_TIMEOUT_MS;
 			for (let attempt = 0; ; attempt += 1) {
 				combined.throwIfAborted();
 				const started = performance.now();
 				try {
-					// Every attempt ends by the limit: none starts with less than 1 ms of it.
 					const attemptMs = Math.min(attemptLimitMs, Math.floor(limit() - started));
 					if (attemptMs < 1) throw new Error("Cloud tool authority unavailable");
 					return { value: await cloudToolRequest(read, combined, attemptMs), started };
@@ -498,8 +449,6 @@ export class CloudNativeToolRun {
 					const pause = cloudControlBackoffMs(attempt);
 					if (combined.aborted || !cloudControlRetryable(error) || performance.now() + pause >= limit())
 						throw error;
-					// A read of the run's row waits out the copy it replaces, unless the database answered that it ended (R1).
-					// The limit is read again after the wait: a refresh that lands meanwhile extends it.
 					const copyMs =
 						runRowMs === undefined || cloudControlEnded(error)
 							? 0
@@ -522,61 +471,108 @@ export class CloudNativeToolRun {
 		);
 	}
 
-	async #check(
-		read: (signal: AbortSignal) => Promise<unknown>,
-		signal: AbortSignal,
-		timeoutMs: number | undefined,
-		runRowMs: number | undefined,
-	): Promise<void> {
+	#check(signal: AbortSignal, timeoutMs: number | undefined): Promise<void> {
 		if (this.signal.aborted) {
 			this.close();
-			throw new Error("Cloud tool authority unavailable", { cause: this.signal.reason });
+			return Promise.reject(new Error("Cloud tool authority unavailable", { cause: this.signal.reason }));
 		}
 		if (signal !== this.signal && signal.aborted) {
-			throw new Error("Cloud tool authority unavailable", { cause: signal.reason });
+			return Promise.reject(new Error("Cloud tool authority unavailable", { cause: signal.reason }));
 		}
-		const check = this.#checking.then(() =>
-			withCombinedAbort(signal, this.signal, async (combined) => {
+		const effectiveTimeout = timeoutMs ?? REQUEST_TIMEOUT_MS;
+		let batch = this.#queuedBatch;
+		if (!batch) {
+			batch = {
+				waiters: new Set(),
+				abort: new AbortController(),
+				timeoutMs: effectiveTimeout,
+				started: false,
+			};
+			this.#queuedBatch = batch;
+		} else {
+			batch.timeoutMs = Math.max(batch.timeoutMs ?? REQUEST_TIMEOUT_MS, effectiveTimeout);
+		}
+		const target = batch;
+		return new Promise<void>((resolve, reject) => {
+			const waiter: CheckWaiter = { signal, resolve, reject };
+			if (signal !== this.signal) {
+				const onAbort = (): void => {
+					// WHY: a caller signal derived from this.signal aborts when check closes the run; let check's cause win.
+					if (this.signal.aborted) return;
+					target.waiters.delete(waiter);
+					reject(new Error("Cloud tool authority unavailable", { cause: signal.reason }));
+					if (target.waiters.size === 0) {
+						if (target.started) target.abort.abort(signal.reason);
+						else if (this.#queuedBatch === target) this.#queuedBatch = null;
+					}
+				};
+				waiter.onAbort = onAbort;
+				signal.addEventListener("abort", onAbort, { once: true });
+			}
+			target.waiters.add(waiter);
+			this.#scheduleFlush();
+		});
+	}
+
+	#scheduleFlush(): void {
+		if (this.#activeBatch || this.#flushScheduled || !this.#queuedBatch) return;
+		this.#flushScheduled = true;
+		queueMicrotask(() => {
+			this.#flushScheduled = false;
+			if (this.#activeBatch || !this.#queuedBatch) return;
+			const batch = this.#queuedBatch;
+			this.#queuedBatch = null;
+			if (batch.waiters.size === 0) return;
+			this.#activeBatch = batch;
+			void this.#runBatch(batch);
+		});
+	}
+
+	async #runBatch(batch: CheckBatch): Promise<void> {
+		batch.started = true;
+		const read = (requestSignal: AbortSignal): Promise<unknown> =>
+			this.#reader.describeToolAuthority(this.binding, requestSignal);
+		try {
+			await withCombinedAbort(batch.abort.signal, this.signal, async (combined) => {
 				combined.throwIfAborted();
 				if (this.#identity && performance.now() >= this.#deadline) throw new Error("Cloud tool authority expired");
-				// The attempt that answered dates the authority it read.
-				const { value, started } = await this.retry(read, combined, timeoutMs, runRowMs);
+				// WHY: one RPC serves every caller queued before it started, preserving post-arrival freshness.
+				const { value, started } = await this.retry(read, combined, batch.timeoutMs, this.#runRowMs);
 				this.#apply(value, started, combined);
-			}),
-		);
-		const wait =
-			signal === this.signal
-				? check
-				: new Promise<void>((resolve, reject) => {
-						const onAbort = () => {
-							// WHY: a caller signal derived from this.signal aborts when check closes the run; let check's cause win.
-							if (!this.signal.aborted) reject(signal.reason);
-						};
-						if (signal.aborted && !this.signal.aborted) {
-							onAbort();
-							return;
-						}
-						signal.addEventListener("abort", onAbort, { once: true });
-						check.then(
-							() => {
-								signal.removeEventListener("abort", onAbort);
-								resolve();
-							},
-							(error) => {
-								signal.removeEventListener("abort", onAbort);
-								reject(error);
-							},
-						);
-					});
-		this.#checking = check.catch((error) => {
-			if (!this.#isCallerOnlyAbort(signal, error)) this.close();
-		});
-		try {
-			await wait;
+			});
+			const waiters = [...batch.waiters];
+			batch.waiters.clear();
+			for (const waiter of waiters) {
+				if (waiter.onAbort) waiter.signal.removeEventListener("abort", waiter.onAbort);
+				waiter.resolve();
+			}
 		} catch (error) {
-			if (!this.#isCallerOnlyAbort(signal, error)) this.close();
-			// The cause only tells a timed-out check apart in observations.
-			throw new Error("Cloud tool authority unavailable", { cause: error });
+			const callerOnlyAbort =
+				batch.waiters.size === 0 &&
+				batch.abort.signal.aborted &&
+				!this.signal.aborted &&
+				!(this.#identity && performance.now() >= this.#deadline) &&
+				(error === batch.abort.signal.reason ||
+					(error instanceof CloudRuntimeDiagnosticError && error.category === "cancelled") ||
+					(error instanceof Error && error.name === "AbortError"));
+			if (!callerOnlyAbort) this.close();
+			const waiters = [...batch.waiters];
+			batch.waiters.clear();
+			const failure = new Error("Cloud tool authority unavailable", { cause: error });
+			for (const waiter of waiters) {
+				if (waiter.onAbort) waiter.signal.removeEventListener("abort", waiter.onAbort);
+				waiter.reject(failure);
+			}
+		} finally {
+			this.#activeBatch = null;
+			if (this.#queuedBatch) {
+				const next = this.#queuedBatch;
+				this.#queuedBatch = null;
+				if (next.waiters.size > 0) {
+					this.#activeBatch = next;
+					void this.#runBatch(next);
+				}
+			}
 		}
 	}
 
@@ -585,10 +581,7 @@ export class CloudNativeToolRun {
 		signal.throwIfAborted();
 		const identityText = JSON.stringify(authority.identity);
 		if (this.#identityText && this.#identityText !== identityText) throw new Error("Cloud tool authority changed");
-		// A context fence's read may answer after a refresh that started later: the later read's authority stands.
 		if (started <= this.#readAt) return;
-		// The cloud caps validity at the window: an answer of the full window says the leases reach further, so the
-		// run holds for `holdMs`. A nearer end (a lease or the run's deadline within the window) is kept as answered.
 		const deadline =
 			started +
 			(this.#holdMs !== undefined && authority.validForMs === CLOUD_NATIVE_TOOL_AUTHORITY_WINDOW_MS
@@ -596,6 +589,7 @@ export class CloudNativeToolRun {
 				: authority.validForMs);
 		if (deadline <= performance.now()) throw new Error("Cloud tool authority expired");
 		this.#readAt = started;
+		this.#validForMs = authority.validForMs;
 		this.#identity = authority.identity;
 		this.#identityText = identityText;
 		this.#deadline = deadline;

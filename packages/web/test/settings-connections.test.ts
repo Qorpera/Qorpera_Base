@@ -86,6 +86,8 @@ async function setup(
 		| "onboardingAvailable"
 		| "beginProviderLogin"
 		| "listClaudeLogins"
+		| "getClaudeParallelCap"
+		| "setClaudeParallelCap"
 	> = {
 		listConnections: vi.fn(async () => structuredClone(initial)),
 		// Claude is offered while the member may sign in with it (20260930564000); these flows are the same for both.
@@ -1859,7 +1861,7 @@ describe("Claude sign-in (coding only, offered while the member may sign in with
 		expect(link.textContent).toBe("Open Claude sign-in");
 		expect(link.href).toBe("https://claude.com/cai/oauth/authorize?code=true&state=fixture");
 		expect(status(CLAUDE)).toBe("Sign in on Claude's page, then paste the code it shows you here.");
-		expect(card(CLAUDE).textContent).toContain("Claude chats and Claude Code work. Never routines.");
+		expect(card(CLAUDE).textContent).toContain("Claude chats, Claude Code work and the routines you put on it.");
 		// Nothing is sent without a code.
 		paste("   ");
 		await settle();
@@ -1879,7 +1881,9 @@ describe("Claude sign-in (coding only, offered while the member may sign in with
 		expect(view.el.textContent).toContain("Claude is connected. New Claude work in all your companies uses it.");
 		const saved = claudeLoginCard()!;
 		expect(saved.textContent).toContain("member@example.com");
-		expect(saved.textContent).toContain("Claude chats and Claude Code work, in all your companies. Never routines.");
+		expect(saved.textContent).toContain(
+			"Claude chats, Claude Code work and the routines you put on it, in all your companies.",
+		);
 		expect(saved.querySelector(".badge")).toBeNull();
 		expect(saved.textContent).not.toContain("Use this");
 		// No sponsor is made for it: it is no provider connection.
@@ -2424,7 +2428,7 @@ describe("several Claude logins, one In use", () => {
 		expect(cards[0]!.querySelector("strong")!.textContent).toBe("Claude In use");
 		expect(cards[0]!.querySelector(".badge.badge-ok")!.textContent).toBe("In use");
 		expect(cards[0]!.textContent).toContain(
-			"Claude chats and Claude Code work, in all your companies. Never routines.",
+			"Claude chats, Claude Code work and the routines you put on it, in all your companies.",
 		);
 		expect(buttons(cards[0]!)).toEqual(["Sign out"]);
 		expect(cards[1]!.querySelector(".badge")).toBeNull();
@@ -2478,7 +2482,7 @@ describe("several Claude logins, one In use", () => {
 		const strip = claudeLoginCard(id(70))!.querySelector<HTMLElement>(".connection-resets.is-ready")!;
 		expect(strip.querySelector("strong")!.textContent).toBe("Sign out of this Claude login?");
 		expect(strip.querySelector("small")!.textContent).toBe(
-			"New Claude work moves to home@example.com. Work already running keeps this login until it ends.",
+			"New Claude work moves to home@example.com. Chats, routines and waiting work on this login stop. Routines stay paused until you turn them on again. Claude Code work already running may finish first.",
 		);
 		expect(buttons(strip)).toEqual(["Sign out", "Cancel"]);
 		press(strip, "Cancel");
@@ -2491,7 +2495,7 @@ describe("several Claude logins, one In use", () => {
 		expect(client.signOutClaude).toHaveBeenCalledWith(id(70), expect.any(AbortSignal), id(72));
 		expect(claudeLoginCard(id(70))).toBeNull();
 		expect(claudeLoginCard(id(72))!.querySelector(".badge")).toBeNull();
-		expect(claudeLoginCard(id(72))!.textContent).toContain("Claude chats and Claude Code work");
+		expect(claudeLoginCard(id(72))!.textContent).toContain("Claude chats, Claude Code work");
 	});
 
 	it("offers one Use button per other login with three, and signs out a login not in use at once", async () => {
@@ -2509,9 +2513,38 @@ describe("several Claude logins, one In use", () => {
 		await settle();
 		const strip = claudeLoginCard(id(70))!.querySelector<HTMLElement>(".connection-resets")!;
 		expect(strip.querySelector("small")!.textContent).toBe(
-			"Pick the login new Claude work uses. Work already running keeps this one until it ends.",
+			"Pick the login new Claude work uses. Chats, routines and waiting work on this login stop. Routines stay paused until you turn them on again. Claude Code work already running may finish first.",
 		);
 		expect(buttons(strip)).toEqual(["Use home@example.com", "Use spare@example.com", "Cancel"]);
+	});
+
+	it("warns before the only login is signed out, and signs out on the second press", async () => {
+		const { client } = await several([{ ...work }]);
+		press(claudeLoginCard(id(70))!, "Sign out");
+		await settle();
+		expect(client.signOutClaude).not.toHaveBeenCalled();
+		const strip = claudeLoginCard(id(70))!.querySelector<HTMLElement>(".connection-resets.is-ready")!;
+		expect(strip.querySelector("small")!.textContent).toBe(
+			"Chats, routines and waiting work on this login stop. Routines stay paused until you turn them on again. Claude Code work already running may finish first.",
+		);
+		expect(buttons(strip)).toEqual(["Sign out", "Cancel"]);
+		press(strip, "Sign out");
+		await settle();
+		expect(client.signOutClaude).toHaveBeenCalledExactlyOnceWith(id(70), expect.any(AbortSignal), undefined);
+	});
+
+	it("says a login Claude no longer accepts needs a new sign-in, and never offers it as the next one", async () => {
+		const { client } = await several([{ ...work }, { ...home, needsSignIn: true }, { ...spare }]);
+		const refused = claudeLoginCard(id(72))!;
+		expect(refused.querySelector('[role="status"]')!.textContent).toBe("Claude no longer accepts this sign-in.");
+		expect(buttons(refused)).toEqual(["Sign in again", "Sign out"]);
+		press(claudeLoginCard(id(70))!, "Sign out");
+		await settle();
+		const strip = claudeLoginCard(id(70))!.querySelector<HTMLElement>(".connection-resets")!;
+		expect(strip.textContent).toContain("New Claude work moves to spare@example.com.");
+		press(refused, "Sign in again");
+		await settle();
+		expect(vi.mocked(client.beginProviderLogin).mock.calls[0]![0].provider).toBe("anthropic");
 	});
 
 	it("says so when Use this could not switch the login, and keeps the tag where it was", async () => {
@@ -2589,5 +2622,53 @@ describe("several Claude logins, one In use", () => {
 		expect(claudeCard.querySelector('.connection-usage-credits [role="meter"]')?.getAttribute("aria-valuenow")).toBe(
 			"75",
 		);
+	});
+
+	it("renders and updates the member parallel Claude sessions cap on the primary Claude card", async () => {
+		const claudePrimary: WebClaudeLogin = {
+			loginId: id(76),
+			clientConnectionId: id(176),
+			createdAt: timestamp,
+			providerAccountEmail: "parallel@example.com",
+			inUse: true,
+		};
+		const { client } = await setup(true, observed());
+		client.listClaudeLogins = vi.fn(async () => ({
+			signInOpen: true,
+			readable: false,
+			logins: [claudePrimary],
+		}));
+		client.getClaudeParallelCap = vi.fn(async () => ({
+			effectiveCap: 16,
+			globalDefaultCap: 16,
+			overrideCap: null,
+			activeCount: 3,
+			minCap: 1,
+			maxCap: 64,
+		}));
+		client.setClaudeParallelCap = vi.fn(async (cap) => ({
+			effectiveCap: cap ?? 16,
+			globalDefaultCap: 16,
+			overrideCap: cap,
+			activeCount: 3,
+			minCap: 1,
+			maxCap: 64,
+		}));
+		view.dispose();
+		document.body.replaceChildren();
+		view = new ConnectionsView(client, new AbortController().signal);
+		document.body.append(view.el);
+		await settle();
+
+		const select = view.el.querySelector<HTMLSelectElement>('[data-focus-key="claude-parallel-cap"]')!;
+		expect(select).not.toBeNull();
+		expect(select.value).toBe("16");
+		expect(view.el.textContent).not.toContain("active now");
+
+		select.value = "32";
+		select.dispatchEvent(new Event("change"));
+		await settle();
+		expect(client.setClaudeParallelCap).toHaveBeenCalledWith(32, expect.any(AbortSignal));
+		expect(view.el.querySelector<HTMLSelectElement>('[data-focus-key="claude-parallel-cap"]')?.value).toBe("32");
 	});
 });

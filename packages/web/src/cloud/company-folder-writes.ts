@@ -11,6 +11,8 @@ import {
 	freeCompanyStateName,
 	parseCompanyStateFile,
 } from "@qorpera/cloud-client/company-state-files";
+import { addsClaudeKey } from "./claude-key-text.ts";
+import { ClaudeKeyInTextError, refuseClaudeKey } from "./client.ts";
 
 /*
  * A member's changes to a folder-v2 company's state files (folder core C4, P34a-2;
@@ -83,7 +85,7 @@ export async function readStateFile(
 	if (!read.entry) return null;
 	if (read.entry.kind !== "file" || !read.entry.file || read.entry.file.bytes > COMPANY_STATE_FILE_MAX_BYTES)
 		throw new Error(`${path} is not a company state file`);
-	const bytes = await folder.readFile(read.entry.file, signal, COMPANY_STATE_FILE_MAX_BYTES);
+	const bytes = await folder.readFile(read.entry.file, signal, COMPANY_STATE_FILE_MAX_BYTES, { cached: true });
 	return { entry: read.entry, text: new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes) };
 }
 
@@ -169,6 +171,7 @@ export async function createStateFolder(
 	signal: AbortSignal,
 	check: () => void,
 ): Promise<string> {
+	refuseClaudeKey([creation.name, creation.contents]);
 	const taken = await folderNames(folder, creation.parent, signal);
 	check();
 	for (const name of creation.reserved ?? []) taken.add(name);
@@ -205,6 +208,7 @@ export async function rewriteStateFile(
 	options: {
 		readonly locate: () => Promise<string | null>;
 		readonly rewrite: (text: string, path: string) => string | null;
+		readonly beforeWrite?: (file: CompanyStateFile, path: string) => Promise<void>;
 		readonly key: () => string;
 		readonly gone: string;
 		readonly failure: string;
@@ -223,8 +227,13 @@ export async function rewriteStateFile(
 		if (path === null || current === null) throw new Error(options.gone);
 		const text = options.rewrite(current.text, path);
 		if (text === null) return false;
+		if (addsClaudeKey(text, current.text)) throw new ClaudeKeyInTextError();
 		const parsed = parseStateFile(path, text);
 		if (!parsed.ok) throw invalid(options.failure, parsed.problems);
+		if (options.beforeWrite) {
+			await options.beforeWrite(parsed.file, path);
+			check();
+		}
 		options.sent?.(true);
 		const result = await commitUnit(
 			folder,
@@ -235,6 +244,44 @@ export async function rewriteStateFile(
 		if (result.outcome !== "saved" && result.outcome !== "waiting_for_review") options.sent?.(false);
 		check();
 		if (result.outcome === "saved") return true;
+		if (result.outcome === "conflict" && result.reason === "version_changed" && attempt < RETRIES) continue;
+		throw unsaved(result, options.failure);
+	}
+}
+
+export async function deleteStateFile(
+	folder: WebMemberFolder,
+	options: {
+		readonly locate: (attempt: number) => Promise<string | null>;
+		readonly verify?: (text: string, path: string) => void;
+		readonly key: () => string;
+		readonly failure: string;
+	},
+	signal: AbortSignal,
+	check: () => void,
+): Promise<void> {
+	for (let attempt = 0; ; attempt++) {
+		const path = await options.locate(attempt);
+		check();
+		if (path === null) return;
+		const current = options.verify
+			? await readStateFile(folder, path, signal)
+			: await folder.read(path, signal).then((read) => {
+					if (!read.entry) return null;
+					if (read.entry.kind !== "file") throw new Error(options.failure);
+					return { entry: read.entry, text: "" };
+				});
+		check();
+		if (current === null) return;
+		options.verify?.(current.text, path);
+		const result = await commitUnit(
+			folder,
+			options.key(),
+			{ op: "delete", path, expectedVersion: current.entry.version },
+			signal,
+		);
+		check();
+		if (result.outcome === "saved" || (result.outcome === "conflict" && result.reason === "missing")) return;
 		if (result.outcome === "conflict" && result.reason === "version_changed" && attempt < RETRIES) continue;
 		throw unsaved(result, options.failure);
 	}

@@ -20,6 +20,7 @@ import {
 	CloudToolAuthorizeRefusal,
 	CloudToolRefusal,
 	type CloudToolResult,
+	cloudSecretSpans,
 	MAX_CLOUD_TOOL_RESULT_BYTES,
 	MAX_TOOL_ARGUMENT_BYTES,
 	redactCloudWebhookSecrets,
@@ -538,6 +539,49 @@ describe("cloud-owned native tool boundary", () => {
 		expect(redactCloudWebhookSecrets(cut)).toBe(cut);
 	});
 
+	const anthropic = "T7fake_Not-ASecret".repeat(5);
+	const dashes = ["-", "%2D", "%2d", "\\u002d", "\\u002D", "\\\\u002d"];
+	it.each(["api03", "api01", "admin01", "admin", "oat01", "oat", "ort01", "ort"])(
+		"cuts an Anthropic key or login token of kind %s out of an answer, however its dashes are written",
+		async (kind) => {
+			for (const dash of dashes) {
+				const secret = `sk-ant-${kind}-${anthropic}`.replaceAll("-", dash);
+				expect(redactCloudWebhookSecrets(`k=${secret};`)).toBe("k=sk-ant-[REDACTED];");
+				expect(cloudSecretSpans(`k=${secret};`)).toEqual([{ start: 2, end: 2 + secret.length }]);
+			}
+			const { call } = fixture({
+				execute: async () => ({ kind: "text", value: `Config: a\nsk-ant-${kind}-${anthropic}` }),
+			});
+			expect((await call()).result.content.text).toBe("Config: a\nsk-ant-[REDACTED]");
+		},
+	);
+
+	it("cuts an Anthropic key inside JSON, one that holds another secret's shape, and never the same text twice", () => {
+		const serialized = JSON.stringify({ [`sk-ant-api03-${anthropic}`]: `x\nsk-ant-oat01-${anthropic}"end` });
+		const cut = redactCloudWebhookSecrets(serialized);
+		expect(JSON.parse(cut)).toEqual({ "sk-ant-[REDACTED]": 'x\nsk-ant-[REDACTED]"end' });
+		expect(redactCloudWebhookSecrets(cut)).toBe(cut);
+		expect(redactCloudWebhookSecrets(`sk-ant-api03-Ab1-npm_${fake.repeat(3)}-tail_Cd2-end`)).toBe(
+			"sk-ant-[REDACTED]",
+		);
+	});
+
+	it("leaves ordinary text that only looks like an Anthropic key", () => {
+		const text = [
+			"An API key starts with sk-ant-api03- and a login token with sk-ant-oat01-",
+			"sk-ant-api03-...",
+			"sk-ant-",
+			"sk-ant-api03-short",
+			"task-ant-admin-panel-with-a-very-long-description",
+			"risk-ant-api-overview-of-everything-in-one-place",
+			"desk-antelope-administration-of-the-northern-park",
+			"ask-ant-design-to-render-this-component-again",
+			"packages/desk-ant-order/src/index.ts",
+		].join(" | ");
+		expect(redactCloudWebhookSecrets(text)).toBe(text);
+		expect(cloudSecretSpans(text)).toEqual([]);
+	});
+
 	it("leaves JSON valid where it cuts an escaped secret, and leaves what is not one", () => {
 		const value = {
 			php: "whsec_T7f\\/akeNotASecret",
@@ -556,6 +600,8 @@ describe("cloud-owned native tool boundary", () => {
 		expect(redactCloudWebhookSecretsIn({ [value.php]: [value.php, 1, null, { a: value.quoted }] })).toEqual({
 			"whsec_[REDACTED]": ["whsec_[REDACTED]", 1, null, { a: 'whsec_[REDACTED]"end' }],
 		});
+		const clean = { ok: true, items: ["alpha", { nested: "beta" }] };
+		expect(redactCloudWebhookSecretsIn(clean)).toBe(clean);
 		// A cut text never matches again, and never grows.
 		expect(redactCloudWebhookSecrets(cut)).toBe(cut);
 		expect(cut.length).toBeLessThanOrEqual(serialized.length);
@@ -1102,6 +1148,228 @@ describe("cloud-owned native tool boundary", () => {
 			expect(assertActive).toHaveBeenCalledTimes(3);
 		} finally {
 			boundary.close();
+		}
+	});
+
+	it("runs parallelRead tools concurrently while preserving exclusive barriers for writes", async () => {
+		const { tool } = fixture();
+		const events: string[] = [];
+		let inFlightReads = 0;
+		let peakReads = 0;
+		const resolvers: Array<() => void> = [];
+		const readTool: CloudNativeTool = {
+			...tool,
+			name: "parallel_read",
+			parallelRead: true,
+			execute: async (args) => {
+				const path = (args as { path: string }).path;
+				events.push(`read-start:${path}`);
+				inFlightReads += 1;
+				peakReads = Math.max(peakReads, inFlightReads);
+				await new Promise<void>((resolve) => {
+					resolvers.push(resolve);
+				});
+				inFlightReads -= 1;
+				events.push(`read-end:${path}`);
+				return { kind: "text", value: `content:${path}` };
+			},
+		};
+		const writeTool: CloudNativeTool = {
+			...tool,
+			name: "exclusive_write",
+			execute: async (args) => {
+				const path = (args as { path: string }).path;
+				events.push(`write:${path}`);
+				return { kind: "text", value: `wrote:${path}` };
+			},
+		};
+		const boundary = new CloudNativeToolBoundary({
+			companyId,
+			runId,
+			tools: [readTool, writeTool],
+			assertActive: async () => undefined,
+			signal: new AbortController().signal,
+		});
+		try {
+			const r1 = boundary.invoke("c_r1", "qorpera", "parallel_read", { path: "a.md" });
+			const r2 = boundary.invoke("c_r2", "qorpera", "parallel_read", { path: "b.md" });
+			const r3 = boundary.invoke("c_r3", "qorpera", "parallel_read", { path: "c.md" });
+			const w1 = boundary.invoke("c_w1", "qorpera", "exclusive_write", { path: "mut.md" });
+			const r4 = boundary.invoke("c_r4", "qorpera", "parallel_read", { path: "after.md" });
+
+			await vi.waitFor(() => expect(resolvers.length).toBe(3));
+			expect(peakReads).toBe(3);
+			expect(events).not.toContain("write:mut.md");
+			expect(events).not.toContain("read-start:after.md");
+
+			for (const done of resolvers.splice(0)) done();
+			await vi.waitFor(() => expect(resolvers.length).toBe(1));
+			expect(events.indexOf("write:mut.md")).toBeGreaterThan(events.indexOf("read-end:a.md"));
+			expect(events.indexOf("write:mut.md")).toBeGreaterThan(events.indexOf("read-end:b.md"));
+			expect(events.indexOf("write:mut.md")).toBeGreaterThan(events.indexOf("read-end:c.md"));
+			expect(events.indexOf("read-start:after.md")).toBeGreaterThan(events.indexOf("write:mut.md"));
+
+			for (const done of resolvers.splice(0)) done();
+			const settled = await Promise.all([r1, r2, r3, w1, r4]);
+			expect(settled.every((item) => item.success)).toBe(true);
+		} finally {
+			boundary.close();
+		}
+	});
+
+	it("runs action-aware parallelRead predicates concurrently for read actions while serializing mutations", async () => {
+		const events: string[] = [];
+		let inFlightReads = 0;
+		let peakReads = 0;
+		const resolvers: Array<() => void> = [];
+		const todoTool: CloudNativeTool = {
+			name: "manage_todo",
+			description: "Manage todos",
+			source: "runtime",
+			parallelRead: (value) =>
+				value !== null && typeof value === "object" && !Array.isArray(value) && value.action === "list",
+			inputSchema: {
+				type: "object",
+				properties: { action: { type: "string" }, label: { type: "string" } },
+				required: ["action"],
+				additionalProperties: false,
+			},
+			parseArguments: (value) => value,
+			execute: async (args) => {
+				const { action, label } = args as { action: string; label?: string };
+				if (action === "list") {
+					events.push(`list-start:${label}`);
+					inFlightReads += 1;
+					peakReads = Math.max(peakReads, inFlightReads);
+					await new Promise<void>((resolve) => {
+						resolvers.push(resolve);
+					});
+					inFlightReads -= 1;
+					events.push(`list-end:${label}`);
+					return { kind: "text", value: `listed:${label}` };
+				}
+				events.push(`write:${label}`);
+				return { kind: "text", value: `wrote:${label}` };
+			},
+		};
+		const boundary = new CloudNativeToolBoundary({
+			companyId,
+			runId,
+			tools: [todoTool],
+			assertActive: async () => undefined,
+			signal: new AbortController().signal,
+		});
+		try {
+			const l1 = boundary.invoke("c_l1", "qorpera", "manage_todo", { action: "list", label: "a" });
+			const l2 = boundary.invoke("c_l2", "qorpera", "manage_todo", { action: "list", label: "b" });
+			const w1 = boundary.invoke("c_w1", "qorpera", "manage_todo", { action: "upsert", label: "u1" });
+			const l3 = boundary.invoke("c_l3", "qorpera", "manage_todo", { action: "list", label: "c" });
+			await vi.waitFor(() => expect(resolvers.length).toBe(2));
+			expect(peakReads).toBe(2);
+			expect(events).not.toContain("write:u1");
+			expect(events).not.toContain("list-start:c");
+
+			for (const done of resolvers.splice(0)) done();
+			await vi.waitFor(() => expect(resolvers.length).toBe(1));
+			expect(events.indexOf("write:u1")).toBeGreaterThan(events.indexOf("list-end:a"));
+			expect(events.indexOf("write:u1")).toBeGreaterThan(events.indexOf("list-end:b"));
+			expect(events.indexOf("list-start:c")).toBeGreaterThan(events.indexOf("write:u1"));
+
+			for (const done of resolvers.splice(0)) done();
+			const settled = await Promise.all([l1, l2, w1, l3]);
+			expect(settled.every((item) => item.success)).toBe(true);
+		} finally {
+			boundary.close();
+		}
+	});
+
+	it("never breaches MAX_PARALLEL_READS under staggered completions and synchronous follow-up arrivals", async () => {
+		const { tool } = fixture();
+		let inFlight = 0;
+		let peak = 0;
+		let completed = 0;
+		const gates: Array<() => void> = [];
+		const readTool: CloudNativeTool = {
+			...tool,
+			name: "bounded_read",
+			parallelRead: true,
+			execute: async (args) => {
+				inFlight += 1;
+				peak = Math.max(peak, inFlight);
+				await new Promise<void>((resolve) => {
+					gates.push(resolve);
+				});
+				inFlight -= 1;
+				completed += 1;
+				return { kind: "text", value: (args as { path: string }).path };
+			},
+		};
+		const boundary = new CloudNativeToolBoundary({
+			companyId,
+			runId,
+			tools: [readTool],
+			assertActive: async () => undefined,
+			signal: new AbortController().signal,
+		});
+		try {
+			const calls: Array<Promise<{ success: boolean }>> = [];
+			for (let i = 0; i < 24; i += 1) {
+				calls.push(boundary.invoke(`slot_${i}`, "qorpera", "bounded_read", { path: `f_${i}.md` }));
+			}
+			await vi.waitFor(() => expect(gates.length).toBe(16));
+			expect(peak).toBe(16);
+
+			for (let i = 24; i < 30; i += 1) {
+				await vi.waitFor(() => expect(gates.length).toBeGreaterThan(0));
+				const release = gates.shift();
+				release?.();
+				calls.push(boundary.invoke(`slot_${i}`, "qorpera", "bounded_read", { path: `f_${i}.md` }));
+				await Promise.resolve();
+			}
+			while (completed < 30) {
+				if (gates.length > 0) {
+					const batch = gates.splice(0);
+					for (const done of batch) done();
+				}
+				await new Promise((resolve) => setTimeout(resolve, 1));
+			}
+			const settled = await Promise.all(calls);
+			expect(settled.every((item) => item.success)).toBe(true);
+			expect(peak).toBe(16);
+		} finally {
+			boundary.close();
+		}
+	});
+
+	it("drains queued parallelRead waiters cleanly when the boundary closes", async () => {
+		const { tool } = fixture();
+		let started = 0;
+		const readTool: CloudNativeTool = {
+			...tool,
+			name: "stalled_read",
+			parallelRead: true,
+			execute: async () => {
+				started += 1;
+				return new Promise(() => undefined);
+			},
+		};
+		const boundary = new CloudNativeToolBoundary({
+			companyId,
+			runId,
+			tools: [readTool],
+			assertActive: async () => undefined,
+			signal: new AbortController().signal,
+		});
+		const calls = Array.from({ length: 20 }, (_, i) =>
+			boundary.invoke(`stall_${i}`, "qorpera", "stalled_read", { path: `s_${i}.md` }),
+		);
+		await vi.waitFor(() => expect(started).toBe(16));
+		boundary.close();
+		const settled = await Promise.all(calls);
+		expect(settled).toHaveLength(20);
+		for (const item of settled) {
+			expect(item.success).toBe(false);
+			expect(item.contentItems[0].text).toContain("AUTHORITY_UNAVAILABLE");
 		}
 	});
 });

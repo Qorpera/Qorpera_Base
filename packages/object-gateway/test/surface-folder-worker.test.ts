@@ -344,6 +344,7 @@ function createHarness(
 						folderRoot: args.p_folder_root,
 						changeIds: args.p_change_ids,
 						filesBefore: args.p_files_before,
+						filesAfter: args.p_files_after ?? null,
 						versionsAfter: args.p_versions_after,
 						afterContentSha256: args.p_after_content_sha256,
 					});
@@ -2110,5 +2111,677 @@ describe("SurfaceFolderWorker", () => {
 		expect(hOverlap.completedMerges[0]).toMatchObject({ p_job_id: jobA, p_status: "landed" });
 		expect(hOverlap.completedMerges[1]).toMatchObject({ p_job_id: jobB, p_status: "landed" });
 		expect(hOverlap.readText("site/blog/post.md")).toBe("v2");
+	});
+
+	it("3-way merges drifted text on land using baseFiles, reports conflicts on same-line collisions, and lands reconciledPatchManifest directly", async () => {
+		const originalBase = "line 1\nline 2\nline 3\nline 4\nline 5\n";
+		const liveAfterFirstLand = "line 1 edited by C1\nline 2\nline 3\nline 4\nline 5\n";
+
+		const hMerge = createHarness({ "identity/guide.md": liveAfterFirstLand });
+		const mergeJobId = randomUUID();
+		const c2 = randomUUID();
+		hMerge.setPendingClaim({
+			merges: [
+				{
+					jobId: mergeJobId,
+					kind: "land_change",
+					surfaceId: hMerge.surfaceId,
+					profileId: hMerge.profileId,
+					environmentId: hMerge.environmentId,
+					leaseToken: randomUUID(),
+					folderRoot: "identity",
+					payload: { changeIds: [c2] },
+					preMergeSnapshot: null,
+					approvedChanges: [
+						{
+							changeId: c2,
+							kind: "folder_patch",
+							title: "Edit bottom",
+							summary: "Updates line 5",
+							affectedPaths: ["identity/guide.md"],
+							baseFiles: { "identity/guide.md": originalBase },
+							patchManifest: [
+								{
+									op: "write_text",
+									path: "identity/guide.md",
+									content: "line 1\nline 2\nline 3\nline 4\nline 5 edited by C2\n",
+								},
+							],
+						},
+					],
+				},
+			],
+		});
+		expect(await hMerge.worker.processDue(8)).toBe(1);
+		expect(hMerge.completedMerges[0]).toMatchObject({ p_job_id: mergeJobId, p_status: "landed" });
+		expect(hMerge.readText("identity/guide.md")).toBe(
+			"line 1 edited by C1\nline 2\nline 3\nline 4\nline 5 edited by C2\n",
+		);
+
+		const hConflict = createHarness({ "identity/guide.md": liveAfterFirstLand });
+		const conflictJobId = randomUUID();
+		const c3 = randomUUID();
+		hConflict.setPendingClaim({
+			merges: [
+				{
+					jobId: conflictJobId,
+					kind: "land_change",
+					surfaceId: hConflict.surfaceId,
+					profileId: hConflict.profileId,
+					environmentId: hConflict.environmentId,
+					leaseToken: randomUUID(),
+					folderRoot: "identity",
+					payload: { changeIds: [c3] },
+					preMergeSnapshot: null,
+					approvedChanges: [
+						{
+							changeId: c3,
+							kind: "folder_patch",
+							title: "Edit line 1 differently",
+							summary: "Collides with C1",
+							affectedPaths: ["identity/guide.md"],
+							baseFiles: { "identity/guide.md": originalBase },
+							patchManifest: [
+								{
+									op: "write_text",
+									path: "identity/guide.md",
+									content: "line 1 edited by C3\nline 2\nline 3\nline 4\nline 5\n",
+								},
+							],
+						},
+					],
+				},
+			],
+		});
+		expect(await hConflict.worker.processDue(8)).toBe(1);
+		expect(hConflict.completedMerges[0]).toMatchObject({
+			p_job_id: conflictJobId,
+			p_status: "conflicted",
+			p_conflict_paths: ["identity/guide.md"],
+		});
+		expect(hConflict.readText("identity/guide.md")).toBe(liveAfterFirstLand);
+
+		const hReconciled = createHarness({ "identity/guide.md": liveAfterFirstLand });
+		const reconciledJobId = randomUUID();
+		hReconciled.setPendingClaim({
+			merges: [
+				{
+					jobId: reconciledJobId,
+					kind: "land_change",
+					surfaceId: hReconciled.surfaceId,
+					profileId: hReconciled.profileId,
+					environmentId: hReconciled.environmentId,
+					leaseToken: randomUUID(),
+					folderRoot: "identity",
+					payload: { changeIds: [c3] },
+					preMergeSnapshot: null,
+					reconciledPatchManifest: [
+						{
+							op: "write_text",
+							path: "identity/guide.md",
+							content: "line 1 reconciled\nline 2\nline 3\nline 4\nline 5\n",
+						},
+					],
+					approvedChanges: [
+						{
+							changeId: c3,
+							kind: "folder_patch",
+							title: "Edit line 1 differently",
+							summary: "Collides with C1",
+							affectedPaths: ["identity/guide.md"],
+							baseFiles: { "identity/guide.md": originalBase },
+							patchManifest: [
+								{
+									op: "write_text",
+									path: "identity/guide.md",
+									content: "line 1 edited by C3\nline 2\nline 3\nline 4\nline 5\n",
+								},
+							],
+						},
+					],
+				},
+			],
+		});
+		expect(await hReconciled.worker.processDue(8)).toBe(1);
+		expect(hReconciled.completedMerges[0]).toMatchObject({ p_job_id: reconciledJobId, p_status: "landed" });
+		expect(hReconciled.readText("identity/guide.md")).toBe("line 1 reconciled\nline 2\nline 3\nline 4\nline 5\n");
+
+		const hPreserved = createHarness({ "identity/report.md": "base\n" });
+		const preservedJobId = randomUUID();
+		const cA = randomUUID();
+		const cB = randomUUID();
+		hPreserved.setPendingClaim({
+			merges: [
+				{
+					jobId: preservedJobId,
+					kind: "land_change",
+					surfaceId: hPreserved.surfaceId,
+					profileId: hPreserved.profileId,
+					environmentId: hPreserved.environmentId,
+					leaseToken: randomUUID(),
+					folderRoot: "identity",
+					payload: { changeIds: [cA, cB] },
+					preMergeSnapshot: null,
+					reconciledConflictPaths: ["identity/report.md"],
+					reconciledPatchManifest: [{ op: "write_text", path: "identity/report.md", content: "combined\n" }],
+					approvedChanges: [
+						{
+							changeId: cA,
+							kind: "folder_patch",
+							title: "A",
+							summary: "",
+							affectedPaths: ["identity/report.md", "identity/journey.svg"],
+							patchManifest: [
+								{ op: "write_text", path: "identity/report.md", content: "A\n" },
+								{ op: "write_text", path: "identity/journey.svg", content: "<svg>A</svg>" },
+							],
+						},
+						{
+							changeId: cB,
+							kind: "folder_patch",
+							title: "B",
+							summary: "",
+							affectedPaths: ["identity/report.md"],
+							patchManifest: [{ op: "write_text", path: "identity/report.md", content: "B\n" }],
+						},
+					],
+				},
+			],
+		});
+		expect(await hPreserved.worker.processDue(8)).toBe(1);
+		expect(hPreserved.completedMerges[0]).toMatchObject({ p_job_id: preservedJobId, p_status: "landed" });
+		expect(hPreserved.readText("identity/report.md")).toBe("combined\n");
+		expect(hPreserved.readText("identity/journey.svg")).toBe("<svg>A</svg>");
+
+		const hIncomplete = createHarness({ "identity/report.md": "base\n" });
+		const incompleteJobId = randomUUID();
+		hIncomplete.setPendingClaim({
+			merges: [
+				{
+					jobId: incompleteJobId,
+					kind: "land_change",
+					surfaceId: hIncomplete.surfaceId,
+					profileId: hIncomplete.profileId,
+					environmentId: hIncomplete.environmentId,
+					leaseToken: randomUUID(),
+					folderRoot: "identity",
+					payload: { changeIds: [cA, cB] },
+					preMergeSnapshot: null,
+					reconciledConflictPaths: ["identity/report.md"],
+					reconciledPatchManifest: [{ op: "write_text", path: "identity/unrelated.md", content: "wrong\n" }],
+					approvedChanges: [
+						{
+							changeId: cA,
+							kind: "folder_patch",
+							title: "A",
+							summary: "",
+							affectedPaths: ["identity/report.md"],
+							patchManifest: [{ op: "write_text", path: "identity/report.md", content: "A\n" }],
+						},
+						{
+							changeId: cB,
+							kind: "folder_patch",
+							title: "B",
+							summary: "",
+							affectedPaths: ["identity/report.md"],
+							patchManifest: [{ op: "write_text", path: "identity/report.md", content: "B\n" }],
+						},
+					],
+				},
+			],
+		});
+		expect(await hIncomplete.worker.processDue(8)).toBe(1);
+		expect(hIncomplete.completedMerges[0]).toMatchObject({
+			p_job_id: incompleteJobId,
+			p_status: "failed",
+		});
+		expect(hIncomplete.completedMerges[0]?.p_error_detail).toContain("SURFACE_RECONCILIATION_INCOMPLETE");
+		expect(hIncomplete.getCommitCount()).toBe(0);
+	});
+
+	it("retries once on benign CAS conflict for non-overlapping 3-way text and JSON edits while preserving true conflicts", async () => {
+		const initialDoc = "line 1\nline 2\nline 3\nline 4\nline 5\n";
+		const initialJson = `${JSON.stringify({ palette: { primary: "#111111" }, typography: { font: "Inter" } }, null, 2)}\n`;
+		let raced = false;
+		const hSafe = createHarness(
+			{ "identity/guide.md": initialDoc, "identity/settings.json": initialJson },
+			{
+				onBeforeCommit: () => {
+					if (!raced) {
+						raced = true;
+						hSafe.putFile("identity/guide.md", "line 1 concurrent\nline 2\nline 3\nline 4\nline 5\n");
+						hSafe.putFile(
+							"identity/settings.json",
+							`${JSON.stringify({ palette: { primary: "#222222" }, typography: { font: "Inter" } }, null, 2)}\n`,
+						);
+					}
+				},
+			},
+		);
+		const safeJobId = randomUUID();
+		const safeChangeId = randomUUID();
+		hSafe.setPendingClaim({
+			merges: [
+				{
+					jobId: safeJobId,
+					kind: "land_change",
+					surfaceId: hSafe.surfaceId,
+					profileId: hSafe.profileId,
+					environmentId: hSafe.environmentId,
+					leaseToken: randomUUID(),
+					folderRoot: "identity",
+					payload: { changeIds: [safeChangeId] },
+					preMergeSnapshot: null,
+					approvedChanges: [
+						{
+							changeId: safeChangeId,
+							kind: "folder_patch",
+							title: "Non-overlapping guide & typography edit",
+							summary: "Updates bottom line and typography key",
+							affectedPaths: ["identity/guide.md", "identity/settings.json"],
+							baseFiles: { "identity/guide.md": initialDoc },
+							patchManifest: [
+								{
+									op: "write_text",
+									path: "identity/guide.md",
+									content: "line 1\nline 2\nline 3\nline 4\nline 5 patch\n",
+								},
+								{
+									op: "merge_json",
+									path: "identity/settings.json",
+									patch: { typography: { font: "Newsreader" } },
+								},
+							],
+						},
+					],
+				},
+			],
+		});
+		expect(await hSafe.worker.processDue(8)).toBe(1);
+		expect(hSafe.completedMerges[0]).toMatchObject({ p_job_id: safeJobId, p_status: "landed" });
+		expect(hSafe.getCommitCount()).toBe(2);
+		expect(hSafe.readText("identity/guide.md")).toBe("line 1 concurrent\nline 2\nline 3\nline 4\nline 5 patch\n");
+		expect(JSON.parse(hSafe.readText("identity/settings.json") ?? "{}")).toEqual({
+			palette: { primary: "#222222" },
+			typography: { font: "Newsreader" },
+		});
+		const snapshot = hSafe.completedMerges[0]?.p_pre_merge_snapshot as {
+			filesBefore?: Record<string, string>;
+		} | null;
+		expect(snapshot?.filesBefore?.["identity/guide.md"]).toBe("line 1 concurrent\nline 2\nline 3\nline 4\nline 5\n");
+
+		let racedOverlap = false;
+		const hOverlap = createHarness(
+			{ "identity/guide.md": initialDoc },
+			{
+				onBeforeCommit: () => {
+					if (!racedOverlap) {
+						racedOverlap = true;
+						hOverlap.putFile("identity/guide.md", "line 1\nline 2\nline 3\nline 4\nline 5 concurrent\n");
+					}
+				},
+			},
+		);
+		const overlapJobId = randomUUID();
+		const overlapChangeId = randomUUID();
+		hOverlap.setPendingClaim({
+			merges: [
+				{
+					jobId: overlapJobId,
+					kind: "land_change",
+					surfaceId: hOverlap.surfaceId,
+					profileId: hOverlap.profileId,
+					environmentId: hOverlap.environmentId,
+					leaseToken: randomUUID(),
+					folderRoot: "identity",
+					payload: { changeIds: [overlapChangeId] },
+					preMergeSnapshot: null,
+					approvedChanges: [
+						{
+							changeId: overlapChangeId,
+							kind: "folder_patch",
+							title: "Overlapping bottom line edit",
+							summary: "Edits line 5 concurrently",
+							affectedPaths: ["identity/guide.md"],
+							baseFiles: { "identity/guide.md": initialDoc },
+							patchManifest: [
+								{
+									op: "write_text",
+									path: "identity/guide.md",
+									content: "line 1\nline 2\nline 3\nline 4\nline 5 patch\n",
+								},
+							],
+						},
+					],
+				},
+			],
+		});
+		expect(await hOverlap.worker.processDue(8)).toBe(1);
+		expect(hOverlap.completedMerges[0]).toMatchObject({
+			p_job_id: overlapJobId,
+			p_status: "conflicted",
+			p_conflict_paths: ["identity/guide.md"],
+		});
+		expect(hOverlap.readText("identity/guide.md")).toBe("line 1\nline 2\nline 3\nline 4\nline 5 concurrent\n");
+	});
+
+	it("fails fast on attempt-0 423/55000 completion rejections and aborts hung pre-commit snapshot RPCs on jobTimeoutMs", async () => {
+		const h423 = createHarness({ "brand/voice.md": "Old." });
+		const job423 = randomUUID();
+		const change423 = randomUUID();
+		h423.setCompleteMergeAttemptErrors([new ObjectDependencyError(423), new ObjectDependencyError(423)]);
+		h423.setPendingClaim({
+			merges: [
+				{
+					jobId: job423,
+					kind: "land_change",
+					surfaceId: h423.surfaceId,
+					profileId: h423.profileId,
+					environmentId: h423.environmentId,
+					leaseToken: randomUUID(),
+					folderRoot: "brand",
+					payload: { changeIds: [change423] },
+					preMergeSnapshot: null,
+					approvedChanges: [
+						{
+							changeId: change423,
+							kind: "folder_patch",
+							title: "Update",
+							summary: "Update",
+							affectedPaths: ["voice.md"],
+							patchManifest: [{ op: "write_text", path: "voice.md", content: "New." }],
+						},
+					],
+				},
+			],
+		});
+		expect(await h423.worker.processDue(8)).toBe(1);
+		expect(h423.completedMerges).toHaveLength(0);
+		expect(h423.events.some((ev) => ev.kind === "surface_folder_merge_completion_failed")).toBe(true);
+		expect(h423.events.some((ev) => ev.kind === "surface_folder_merge_completion_unconfirmed")).toBe(false);
+
+		const h55000 = createHarness({ "brand/voice.md": "Old." });
+		const job55000 = randomUUID();
+		const change55000 = randomUUID();
+		const notRunning = Object.assign(new Error("Surface job is not running"), { code: "55000" });
+		h55000.setCompleteMergeAttemptErrors([notRunning, notRunning]);
+		h55000.setPendingClaim({
+			merges: [
+				{
+					jobId: job55000,
+					kind: "land_change",
+					surfaceId: h55000.surfaceId,
+					profileId: h55000.profileId,
+					environmentId: h55000.environmentId,
+					leaseToken: randomUUID(),
+					folderRoot: "brand",
+					payload: { changeIds: [change55000] },
+					preMergeSnapshot: null,
+					approvedChanges: [
+						{
+							changeId: change55000,
+							kind: "folder_patch",
+							title: "Update",
+							summary: "Update",
+							affectedPaths: ["voice.md"],
+							patchManifest: [{ op: "write_text", path: "voice.md", content: "New." }],
+						},
+					],
+				},
+			],
+		});
+		expect(await h55000.worker.processDue(8)).toBe(1);
+		expect(h55000.events.some((ev) => ev.kind === "surface_folder_merge_completion_failed")).toBe(true);
+		expect(h55000.events.some((ev) => ev.kind === "surface_folder_merge_landed")).toBe(false);
+
+		let publishCalls = 0;
+		const publishFailed: Record<string, unknown>[] = [];
+		const publishWorker = new SurfaceFolderWorker({
+			authority: {
+				async publisher(method, args) {
+					if (method === "qorpera_surface_claim_pending_jobs_for_lane") {
+						return {
+							merges: [],
+							publishes: [
+								{
+									jobId: randomUUID(),
+									surfaceId: randomUUID(),
+									profileId: randomUUID(),
+									environmentId: randomUUID(),
+									leaseToken: randomUUID(),
+								},
+							],
+						};
+					}
+					if (method === "qorpera_surface_complete_publish") {
+						if (args.p_status === "published") {
+							publishCalls++;
+							throw new ObjectDependencyError(403);
+						}
+						publishFailed.push(args);
+						return { ok: true };
+					}
+					return { renewed: true };
+				},
+			},
+			store: { get: async () => new Uint8Array() },
+			replication: { uploadWithAuthority: async () => "stored" },
+			completionRetryDelaysMs: [500, 500, 500],
+		});
+		const pubStarted = Date.now();
+		expect(await publishWorker.processDue(8)).toBe(1);
+		expect(publishCalls).toBe(1);
+		expect(publishFailed).toHaveLength(1);
+		expect(Date.now() - pubStarted).toBeLessThan(400);
+
+		let loadAborted = false;
+		const snapWorker = new SurfaceFolderWorker({
+			authority: {
+				async publisher(method, _args, signal) {
+					if (method === "qorpera_surface_claim_pending_jobs_for_lane") {
+						return {
+							merges: [
+								{
+									jobId: randomUUID(),
+									kind: "land_change",
+									surfaceId: randomUUID(),
+									profileId: randomUUID(),
+									environmentId: randomUUID(),
+									leaseToken: randomUUID(),
+									folderRoot: "brand",
+									payload: { changeIds: [randomUUID()] },
+									preMergeSnapshot: null,
+									approvedChanges: [
+										{
+											changeId: randomUUID(),
+											kind: "folder_patch",
+											title: "Hung snapshot",
+											summary: "Hung snapshot",
+											affectedPaths: ["voice.md"],
+											patchManifest: [{ op: "write_text", path: "voice.md", content: "New." }],
+										},
+									],
+								},
+							],
+							publishes: [],
+						};
+					}
+					if (method === "qorpera_surface_load_folder_snapshot") {
+						return await new Promise((_resolve, reject) => {
+							signal.addEventListener(
+								"abort",
+								() => {
+									loadAborted = true;
+									reject(signal.reason ?? new Error("aborted"));
+								},
+								{ once: true },
+							);
+						});
+					}
+					if (method === "qorpera_folder_read") {
+						return { schema: "qorpera.folder-read/v1", asOfSeq: 1, found: false, entry: null };
+					}
+					return { ok: true };
+				},
+			},
+			store: { get: async () => new Uint8Array() },
+			replication: { uploadWithAuthority: async () => "stored" },
+			jobTimeoutMs: 60,
+			completionRetryDelaysMs: [500],
+		});
+		const snapStart = Date.now();
+		expect(await snapWorker.processDue(8)).toBe(1);
+		expect(loadAborted).toBe(true);
+		expect(Date.now() - snapStart).toBeLessThan(1_000);
+	});
+
+	it("persists filesAfter in folder snapshots and steps back and forward cleanly via restore_history", async () => {
+		const h = createHarness({
+			"identity/tokens.json": JSON.stringify({ colors: { accent: "#111111" } }),
+			"identity/legacy.md": "Legacy copy.",
+		});
+		const landJobId = randomUUID();
+		const changeId = randomUUID();
+		const snapshotId = `merge:${landJobId}`;
+
+		h.setPendingClaim({
+			merges: [
+				{
+					jobId: landJobId,
+					kind: "land_change",
+					surfaceId: h.surfaceId,
+					profileId: h.profileId,
+					environmentId: h.environmentId,
+					leaseToken: randomUUID(),
+					folderRoot: "identity",
+					payload: { changeIds: [changeId] },
+					preMergeSnapshot: null,
+					approvedChanges: [
+						{
+							changeId,
+							kind: "folder_patch",
+							title: "Update palette and voice",
+							summary: "Sets warm accent, adds voice, removes legacy doc",
+							affectedPaths: ["tokens.json", "voice.md", "legacy.md"],
+							patchManifest: [
+								{ op: "merge_json", path: "tokens.json", patch: { colors: { accent: "#c84b31" } } },
+								{ op: "write_text", path: "voice.md", content: "Calm Nordic voice." },
+								{ op: "delete", path: "legacy.md" },
+							],
+						},
+					],
+				},
+			],
+		});
+
+		expect(await h.worker.processDue(8)).toBe(1);
+		expect(h.completedMerges[0]).toMatchObject({ p_job_id: landJobId, p_status: "landed" });
+		const savedSnapshot = h.externalSnapshots.get(snapshotId) as {
+			filesBefore?: Record<string, unknown>;
+			filesAfter?: Record<string, unknown>;
+		};
+		expect(savedSnapshot?.filesBefore?.["identity/legacy.md"]).toBe("Legacy copy.");
+		expect(savedSnapshot?.filesAfter?.["identity/voice.md"]).toBe("Calm Nordic voice.");
+		expect(savedSnapshot?.filesAfter?.["identity/legacy.md"]).toBeNull();
+		expect(typeof savedSnapshot?.filesAfter?.["identity/tokens.css"]).toBe("string");
+
+		const backJobId = randomUUID();
+		h.setPendingClaim({
+			merges: [
+				{
+					jobId: backJobId,
+					kind: "restore_history",
+					surfaceId: h.surfaceId,
+					profileId: h.profileId,
+					environmentId: h.environmentId,
+					leaseToken: randomUUID(),
+					folderRoot: "identity",
+					payload: { snapshotId, applySide: "before", direction: "back", fromSeq: 1, toSeq: 0 },
+					preMergeSnapshot: null,
+					approvedChanges: [],
+				},
+			],
+		});
+		expect(await h.worker.processDue(8)).toBe(1);
+		expect(h.completedMerges[1]).toMatchObject({ p_job_id: backJobId, p_status: "landed" });
+		expect(JSON.parse(h.readText("identity/tokens.json") ?? "{}")).toEqual({ colors: { accent: "#111111" } });
+		expect(h.readText("identity/tokens.css")).toBeNull();
+		expect(h.readText("identity/voice.md")).toBeNull();
+		expect(h.readText("identity/legacy.md")).toBe("Legacy copy.");
+
+		const forwardJobId = randomUUID();
+		h.setPendingClaim({
+			merges: [
+				{
+					jobId: forwardJobId,
+					kind: "restore_history",
+					surfaceId: h.surfaceId,
+					profileId: h.profileId,
+					environmentId: h.environmentId,
+					leaseToken: randomUUID(),
+					folderRoot: "identity",
+					payload: { snapshotId, applySide: "after", direction: "forward", fromSeq: 0, toSeq: 1 },
+					preMergeSnapshot: null,
+					approvedChanges: [],
+				},
+			],
+		});
+		expect(await h.worker.processDue(8)).toBe(1);
+		expect(h.completedMerges[2]).toMatchObject({ p_job_id: forwardJobId, p_status: "landed" });
+		expect(JSON.parse(h.readText("identity/tokens.json") ?? "{}")).toEqual({ colors: { accent: "#c84b31" } });
+		expect(h.readText("identity/tokens.css")).toContain("#c84b31");
+		expect(h.readText("identity/voice.md")).toBe("Calm Nordic voice.");
+		expect(h.readText("identity/legacy.md")).toBeNull();
+
+		h.putFile("identity/voice.md", "Out-of-band edit in Files.");
+		const conflictBackJobId = randomUUID();
+		h.setPendingClaim({
+			merges: [
+				{
+					jobId: conflictBackJobId,
+					kind: "restore_history",
+					surfaceId: h.surfaceId,
+					profileId: h.profileId,
+					environmentId: h.environmentId,
+					leaseToken: randomUUID(),
+					folderRoot: "identity",
+					payload: { snapshotId, applySide: "before", direction: "back", fromSeq: 1, toSeq: 0 },
+					preMergeSnapshot: null,
+					approvedChanges: [],
+				},
+			],
+		});
+		expect(await h.worker.processDue(8)).toBe(1);
+		expect(h.completedMerges[3]).toMatchObject({
+			p_job_id: conflictBackJobId,
+			p_status: "conflicted",
+			p_conflict_paths: ["identity/voice.md"],
+		});
+		expect(h.readText("identity/voice.md")).toBe("Out-of-band edit in Files.");
+
+		const conflictForwardJobId = randomUUID();
+		h.setPendingClaim({
+			merges: [
+				{
+					jobId: conflictForwardJobId,
+					kind: "restore_history",
+					surfaceId: h.surfaceId,
+					profileId: h.profileId,
+					environmentId: h.environmentId,
+					leaseToken: randomUUID(),
+					folderRoot: "identity",
+					payload: { snapshotId, applySide: "after", direction: "forward", fromSeq: 0, toSeq: 1 },
+					preMergeSnapshot: null,
+					approvedChanges: [],
+				},
+			],
+		});
+		expect(await h.worker.processDue(8)).toBe(1);
+		expect(h.completedMerges[4]).toMatchObject({
+			p_job_id: conflictForwardJobId,
+			p_status: "conflicted",
+			p_conflict_paths: ["identity/legacy.md", "identity/tokens.css", "identity/tokens.json", "identity/voice.md"],
+		});
+		expect(h.readText("identity/voice.md")).toBe("Out-of-band edit in Files.");
 	});
 });

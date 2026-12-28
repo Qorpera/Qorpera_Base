@@ -1,41 +1,20 @@
 import { createHash, createHmac } from "node:crypto";
 
-/**
- * The save check's matcher (5j-5 (a); RUNTIME-FOLDER-CODING-MACHINES.md, "Masking"): a coding machine's secret values
- * as its executor sends them, as keyed hashes only, and the scan that looks for them in what the machine saves. The
- * service never holds a value. For each value the executor sends its length in bytes (UTF-8), `start`, a 20-bit keyed
- * tag of its first 8 bytes, and `whole`, the first 16 bytes of HMAC-SHA256(kv, value). The tag's constants and kv come
- * from the set's key: kw = HMAC-SHA256(key, "qorpera-secret-window/v1"), kv = HMAC-SHA256(key, "qorpera-secret-value/v1").
- * The scan rolls an 8-byte window over the bytes; a window whose tag is one of the set's is a candidate, confirmed by
- * `whole` over each length that tag has. A tag keeps 20 bits so that about 2^44 prefixes share each: the set does not
- * give a value's first bytes away. The executor makes the same hashes; the vectors in secret-scan.test.ts pin the
- * formula both sides follow.
- */
-
-/** A value is at least one window long: the executor sends no shorter one. */
 export const SECRET_MIN_BYTES = 8;
 export const SECRET_MAX_BYTES = 32 * 1024;
-/** Values one machine's set holds at most. */
 export const SECRET_VALUES_MAX = 4096;
 export const SECRET_TAG_BITS = 20;
 const WINDOW_LABEL = "qorpera-secret-window/v1";
 const VALUE_LABEL = "qorpera-secret-value/v1";
-/** The bytes one file's candidates may hash to be confirmed: this many, or 4 times the file's, whichever is more. Past
- * it the file is refused as not checked: the service is one event loop for the node, and a file made of a value's first
- * 8 bytes over and over would cost one HMAC over the value's length for every 8 bytes. */
 const CONFIRM_FLOOR = 64 * 1024 * 1024;
 const CONFIRM_FACTOR = 4;
 const ASYNC_SLICE_BYTES = 256 * 1024;
 const TAG_SHIFT = 32 - SECRET_TAG_BITS;
 const imul = Math.imul;
 
-/** Why the check refuses a file: what a report says, and nothing of the value or where it is. */
 export const CARRIES = "it carries a secret value";
 export const UNCHECKED = "it could not be checked for secret values";
 
-/** A file's bytes carry one of the values, or could not be checked within the bound. No value, tag or offset in it.
- * `again`: not checked for the node's load (too many packs waiting their turn), not for the file's bytes, so the file is
- * checked again at the next boundary; until then it is refused as any file not checked. */
 export class SecretRefusal extends Error {
 	readonly again: boolean;
 	constructor(reason: typeof CARRIES | typeof UNCHECKED, again = false) {
@@ -45,7 +24,6 @@ export class SecretRefusal extends Error {
 	}
 }
 
-/** One value as the executor sends it: never the value itself. `whole` is base64url. */
 export interface SecretValue {
 	readonly length: number;
 	readonly start: number;
@@ -69,14 +47,11 @@ interface Matcher {
 	readonly c6: number;
 	readonly c7: number;
 	readonly kv: Buffer;
-	/** A bit for each tag some value has. */
 	readonly bitmap: Uint32Array;
-	/** Each tag's lengths, and the wholes of each. */
 	readonly tags: ReadonlyMap<number, ReadonlyMap<number, ReadonlySet<string>>>;
 	readonly longest: number;
 }
 
-/** What a scan may still hash to confirm candidates. */
 interface Budget {
 	left: number;
 }
@@ -120,12 +95,12 @@ function foundRange(m: Matcher, bytes: Buffer, firstStart: number, last: number,
 	return false;
 }
 
-/** One machine's secret values (the control socket's `secrets`), kept for this run only. */
 export class SecretSet {
 	readonly #key: Buffer;
 	readonly #values: ReadonlyMap<string, SecretValue>;
 	#matcher: Matcher | undefined;
 	#digest: string | undefined;
+	#specPrefix: Buffer | undefined;
 
 	constructor(key: Buffer, values: Iterable<SecretValue>) {
 		this.#key = Buffer.from(key);
@@ -152,7 +127,6 @@ export class SecretSet {
 		return this.#digest;
 	}
 
-	/** The same key and values: what was checked against one was checked against the other. */
 	equals(other: SecretSet): boolean {
 		if (other === this) return true;
 		if (!this.#key.equals(other.#key) || this.#values.size !== other.#values.size) return false;
@@ -160,7 +134,6 @@ export class SecretSet {
 		return true;
 	}
 
-	/** The values a check against `older` did not look for: those it lacks, under the same key; under another, all. */
 	since(older: SecretSet | undefined): SecretSet {
 		if (older === this) return new SecretSet(this.#key, []);
 		if (!older || !this.#key.equals(older.#key)) return this;
@@ -170,7 +143,6 @@ export class SecretSet {
 		);
 	}
 
-	/** Whether `text` (a name, a link's target) holds one of the values, as UTF-8. */
 	carries(text: string): boolean {
 		const m = this.#matching();
 		if (!m) return false;
@@ -178,7 +150,6 @@ export class SecretSet {
 		return foundRange(m, bytes, 0, bytes.length - 8, { left: Number.POSITIVE_INFINITY });
 	}
 
-	/** A scan of a file of `size` bytes, given its bytes in order. */
 	scan(size: number): SecretScan {
 		return new SecretScan(this.#matching(), Math.max(CONFIRM_FLOOR, CONFIRM_FACTOR * size));
 	}
@@ -190,6 +161,14 @@ export class SecretSet {
 			confirmFloor: CONFIRM_FLOOR,
 			confirmFactor: CONFIRM_FACTOR,
 		};
+	}
+
+	specPrefixBuffer(): Buffer {
+		if (this.#specPrefix === undefined) {
+			const base = JSON.stringify(this.toSpec());
+			this.#specPrefix = Buffer.from(`${base.slice(0, -1)},"rebuiltMax":`, "utf8");
+		}
+		return this.#specPrefix;
 	}
 
 	#matching(): Matcher | undefined {
@@ -226,12 +205,9 @@ export class SecretSet {
 	}
 }
 
-/** One file's scan: its bytes pushed in order, then `end`. Each throws `SecretRefusal` at the first value found, or once
- * confirming candidates passed the file's budget. A set with no values scans nothing. */
 export class SecretScan {
 	readonly #m: Matcher | undefined;
 	readonly #budget: Budget;
-	/** The bytes from the first offset not scanned yet: a value starting there may end in the next chunk. */
 	#tail = Buffer.alloc(0);
 
 	constructor(m: Matcher | undefined, budget: number) {
@@ -243,7 +219,6 @@ export class SecretScan {
 		const m = this.#m;
 		if (!m) return;
 		const bytes = this.#tail.length === 0 ? chunk : Buffer.concat([this.#tail, chunk]);
-		// Every offset up to `last` has the longest value's bytes here.
 		const last = bytes.length - m.longest;
 		if (last >= 0 && foundRange(m, bytes, 0, last, this.#budget)) throw new SecretRefusal(CARRIES);
 		this.#tail = Buffer.from(bytes.subarray(Math.max(0, last + 1)));

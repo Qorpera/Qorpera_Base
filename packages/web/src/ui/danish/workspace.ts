@@ -87,6 +87,8 @@ export const WORKSPACE: Record<string, string> = {
 	Yes: "Ja",
 	No: "Nej",
 	"The Co-Founder's thread can't be opened here.": "Co-Founderens tråd kan ikke åbnes her.",
+	"This view could not be loaded. Try again.": "Visningen kunne ikke indlæses. Prøv igen.",
+	"Search could not be opened. Try again.": "Søgning kunne ikke åbnes. Prøv igen.",
 
 	// app/interfaces.ts and app/views/interface.ts
 	"{name} needs you": "{name} har brug for dig",
@@ -164,6 +166,7 @@ export const WORKSPACE: Record<string, string> = {
 	"Automated email": "Automatisk e-mail",
 	"This email is longer; only its start is shown.": "Denne e-mail er længere; kun starten vises.",
 	"This email's text is no longer kept.": "Denne e-mails tekst gemmes ikke længere.",
+	"Open link": "Åbn link",
 	"This send waits for someone who can answer it.": "Denne afsendelse venter på en, der kan svare på den.",
 	"This answer needs your model account. Answer it in {name}'s thread, where you can choose one.":
 		"Dette svar kræver din modelkonto. Svar i tråden med {name}, hvor du kan vælge en.",
@@ -213,6 +216,35 @@ export const WORKSPACE: Record<string, string> = {
 	"Please have {name} read the company's Digital Post: a routine that wakes on new letters in digital-post/ (a file change, the whole folder), reads each letter's letter.md and acts on it.":
 		"Lad {name} læse virksomhedens Digital Post: en rutine, der vågner ved nye breve i digital-post/ (en filændring, hele mappen), læser hvert brevs letter.md og handler på det.",
 	"Asked {cofounder} to have {name} read Digital Post": "Bad {cofounder} om at lade {name} læse Digital Post",
+	"Mail at Google": "Post hos Google",
+	"Bring your mail in. It stays at Google too.": "Hent jeres post ind. Den bliver også hos Google.",
+	"Connect Google": "Forbind Google",
+	"You sign in at Google once. Everyone in the company and your agents can read this mail.":
+		"Du logger ind hos Google én gang. Alle i virksomheden og jeres agenter kan læse denne post.",
+	"Sign in at Google": "Log ind hos Google",
+	"{address} is connected in Company connections. Everyone in the company and your agents can read this mail.":
+		"{address} er forbundet under Virksomhedens forbindelser. Alle i virksomheden og jeres agenter kan læse denne post.",
+	"Bring in {address}": "Hent {address} ind",
+	"Bringing in…": "Henter ind…",
+	"Bringing in your mail from Google": "Henter jeres post fra Google",
+	"of {total}": "af {total}",
+	"in the last 7 days": "de seneste 7 dage",
+	"Google asked you to sign in again": "Google bad dig logge ind igen",
+	"Mail from Google is paused until you sign in again.": "Post fra Google er sat på pause, til du logger ind igen.",
+	"The newest {count} messages are here.": "De nyeste {count} beskeder er her.",
+	"Google was not given access. Nothing was brought in.": "Google fik ikke adgang. Intet blev hentet ind.",
+	"This address is already brought in by another company.":
+		"Denne adresse er allerede hentet ind af en anden virksomhed.",
+	"This company has reached its address limit. Remove an address first.":
+		"Virksomheden har nået sin grænse for adresser. Fjern en adresse først.",
+	"This Google connection can no longer be used here. Sign in with Google instead.":
+		"Denne Google-forbindelse kan ikke længere bruges her. Log ind hos Google i stedet.",
+	"Google mail could not be brought in. Try again.": "Posten fra Google kunne ikke hentes ind. Prøv igen.",
+	"The sign-in at Google could not be started. Try again.": "Login hos Google kunne ikke startes. Prøv igen.",
+	"Sign in with {address}.": "Log ind med {address}.",
+	"Remove {name}? Mail stops coming in from Google. The mail already brought in stays.":
+		"Fjern {name}? Der kommer ikke længere post ind fra Google. Den post, der allerede er hentet ind, bliver.",
+	"Sign in with the Google account this address belongs to.": "Log ind med den Google-konto, adressen hører til.",
 	"No mail matches.": "Ingen post passer.",
 	"Nothing has been sent yet.": "Der er ikke sendt noget endnu.",
 	"Everything else": "Alt andet",
@@ -230,6 +262,40 @@ export const WORKSPACE: Record<string, string> = {
 	"{name} wants to send this": "{name} vil sende denne",
 	"Back to Sent": "Tilbage til Sendt",
 	"Back to Inbox": "Tilbage til Indbakke",
+	"Back to Starred": "Tilbage til Stjernemarkeret",
+	"Back to Archived": "Tilbage til Arkiveret",
+	"Back to Trash": "Tilbage til Papirkurv",
+	Starred: "Stjernemarkeret",
+	Trash: "Papirkurv",
+	"Remove star": "Fjern stjerne",
+	"Move to Trash": "Flyt til papirkurv",
+	"Move back to Inbox": "Flyt til Indbakke",
+	"Restore to Inbox": "Flyt tilbage til Indbakke",
+	"Moved to Trash": "Flyttet til papirkurv",
+	"Moved back to Inbox": "Flyttet tilbage til Indbakke",
+	Archived: "Arkiveret",
+	"No starred emails.": "Ingen stjernemarkerede e-mails.",
+	"No archived emails.": "Ingen arkiverede e-mails.",
+	"Trash is empty.": "Papirkurven er tom.",
+	Unsubscribe: "Afmeld",
+	"Unsubscribing…": "Afmelder…",
+	Unsubscribed: "Afmeldt",
+	"Unsubscribe requested": "Afmelding anmodet",
+	"Open unsubscribe page": "Åbn afmeldingsside",
+	"Open the sender's page to finish unsubscribing": "Åbn afsenderens side for at fuldføre afmeldingen",
+	"Opens the sender's unsubscribe page": "Åbner afsenderens afmeldingsside",
+	"Block sender": "Blokér afsender",
+	"Unblock sender": "Fjern blokering af afsender",
+	"Block {sender}": "Blokér {sender}",
+	"Block {sender}? Future emails from this sender go to Trash, and existing conversations move to Trash.":
+		"Blokér {sender}? Fremtidige e-mails fra denne afsender går i papirkurven, og eksisterende samtaler flyttes til papirkurven.",
+	"Blocked {sender}": "Blokerede {sender}",
+	"Unblocked {sender}": "Fjernede blokering af {sender}",
+	"Blocked senders": "Blokerede afsendere",
+	"Could not load blocked senders.": "Kunne ikke hente blokerede afsendere.",
+	Unblock: "Fjern blokering",
+	"Future emails from these senders go straight to Trash.":
+		"Fremtidige e-mails fra disse afsendere går direkte i papirkurven.",
 	outside: "udefra",
 	"to {who}": "til {who}",
 	"cc {who}": "cc {who}",
@@ -452,17 +518,7 @@ export const WORKSPACE: Record<string, string> = {
 
 	// app/views/approvals.ts
 
-	// app/views/meet.ts
-	"This company has no Co-Founder yet. The cloud seeds one when Order 0 bootstraps the company; until then there is no agent to dress.":
-		"Denne virksomhed har ingen Co-Founder endnu. Skyen opretter en, når Order 0 starter virksomheden; indtil da er der ingen agent at give et udseende.",
-	"Open the company": "Åbn virksomheden",
-	"Your journey starts here": "Din rejse starter her",
-	"Choose a figure": "Vælg en figur",
 	"Saving…": "Gemmer…",
-	"Save appearance and continue": "Gem udseende og fortsæt",
-	"The appearance change could not be confirmed. Open the company to check it before saving again.":
-		"Ændringen af udseendet kunne ikke bekræftes. Åbn virksomheden og tjek det, før du gemmer igen.",
-	"Open the company without changing appearance": "Åbn virksomheden uden at ændre udseende",
 
 	// app/views/computer.ts, ui/machine-screen-view.ts: an agent's computer window (20260930712000)
 	"Connecting…": "Forbinder…",
@@ -597,27 +653,9 @@ export const WORKSPACE: Record<string, string> = {
 	Purple: "Lilla",
 	Pink: "Pink",
 	Slate: "Skifergrå",
-	// ui/computer-viewer.ts: the desktop's screen viewer, translated where it shows
 	"Back to thread": "Tilbage til tråden",
-	"Checking your private sign-in access": "Tjekker din private login-adgang",
-	"Close screen viewer": "Luk skærmen",
-	"Cloud screen unavailable. Reconnect to check access again.":
-		"Skærmen er ikke tilgængelig. Forbind igen for at tjekke adgangen.",
-	"Connecting to cloud desktop": "Forbinder til computeren",
 	Connecting: "Forbinder",
-	Disconnected: "Afbrudt",
 	Enter: "Gå ind",
-	"Full screen unavailable": "Fuld skærm er ikke tilgængelig",
-	"Private sign-in · Closing this view leaves the office private":
-		"Privat login · Lukker du visningen, forbliver kontoret privat",
-	Reconnect: "Forbind igen",
-	"Release control": "Giv kontrollen tilbage",
-	"Shared with the agent": "Delt med agenten",
-	"Starting the screen and connecting…": "Starter skærmen og forbinder…",
-	"Take control": "Overtag",
-	"Waiting for the cloud screen to release agent control": "Venter på, at agenten slipper kontrollen",
-	"Watching only": "Ser kun med",
-	"You control this cloud screen": "Du styrer skærmen",
 	"Opening Company File": "Åbner Virksomhedsfilen",
 	"The cloud could not be reached. {error}": "Skyen kunne ikke nås. {error}",
 	"Loading agents": "Henter agenter",
@@ -696,6 +734,18 @@ export const WORKSPACE: Record<string, string> = {
 	Group: "Gruppe",
 	"Move to": "Flyt til",
 	"No group": "Ingen gruppe",
+	"No section": "Ingen sektion",
+	"New section…": "Ny sektion…",
+	"Move up": "Flyt op",
+	"Move down": "Flyt ned",
+	"Delete your section {name}?": "Slet din sektion {name}?",
+	"Delete your section {name}? Its interfaces move out of it, to the end of the list.":
+		"Slet din sektion {name}? Dens interfaces flyttes ud af den, nederst på listen.",
+	"Your interfaces changed in another tab. Try again.": "Dine interfaces blev ændret i en anden fane. Prøv igen.",
+	"The interfaces could not be arranged. Try again.": "Dine interfaces kunne ikke arrangeres. Prøv igen.",
+	"Only {count} interfaces can be arranged.": "Kun {count} interfaces kan arrangeres.",
+	"That name can't be used for a section.": "Det navn kan ikke bruges til en sektion.",
+	"The order and sections of your interfaces": "Rækkefølgen og sektionerne af dine interfaces",
 	"Rename group": "Omdøb gruppe",
 	Ungroup: "Opløs gruppe",
 	// The drawer's Colour menu (12 Nov 2026): its first row takes the member's own colour away.
@@ -820,6 +870,12 @@ export const WORKSPACE: Record<string, string> = {
 	"{name} is on it": "{name} er i gang",
 	"The thread could not be opened.": "Tråden kunne ikke åbnes.",
 	"The bank connection could not be read.": "Bankforbindelsen kunne ikke læses.",
+	"Not available yet: Qorpera's bank connection is not active yet.":
+		"Ikke tilgængelig endnu: Qorperas bankforbindelse er ikke aktiv endnu.",
+	"This bank is not available for that account type right now.":
+		"Denne bank er ikke tilgængelig for den kontotype lige nu.",
+	"The bank is busy right now. Wait a moment and try again.":
+		"Banken har travlt lige nu. Vent et øjeblik og prøv igen.",
 	"Connect again": "Forbind igen",
 	"Connect the company's bank": "Forbind virksomhedens bank",
 	"Which bank does the company use?": "Hvilken bank bruger virksomheden?",
@@ -896,6 +952,12 @@ export const WORKSPACE: Record<string, string> = {
 	"You have a seat at {company}.": "Du har en plads ved {company}.",
 	"You are invited to {company} as {role}.": "Du er inviteret til {company} som {role}.",
 	"What changed": "Hvad er ændret",
+	Questions: "Spørgsmål",
+	Find: "Find",
+	"Find in {table}": "Find i {table}",
+	"Nothing found": "Intet fundet",
+	"Open in {table}": "Åbn i {table}",
+	"All of {database}": "Hele {database}",
 	"Last two weeks": "De sidste to uger",
 	"Who changed what": "Hvem ændrede hvad",
 	"Your agents": "Dine agenter",
@@ -961,6 +1023,7 @@ export const WORKSPACE: Record<string, string> = {
 	"This table is gone.": "Tabellen findes ikke længere.",
 	"When an agent makes a database, its tables show here.": "Når en agent laver en database, vises dens tabeller her.",
 	"You can't change this table.": "Du kan ikke ændre denne tabel.",
+	"1 row": "1 række",
 	"{count} rows": "{count} rækker",
 	"{used} of {limit}": "{used} af {limit}",
 	Ask: "Spørg",

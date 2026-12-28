@@ -4,6 +4,7 @@ import { type CodeHostJob, CodeHostJobFailure } from "./code-host-jobs.ts";
 import { type CodeHostChangeRange, composePreviewTree } from "./code-host-surfaces.ts";
 import { CODE_SITE_MAX_FILES, CODE_SITE_MAX_FOLDERS, type CodeSiteProblem } from "./code-site.ts";
 import { parseCodingJson } from "./coding-setup.ts";
+import { NATIVE_SITE_MAX_FILES, type SiteManifestPayload } from "./site-blob-upload.ts";
 
 export interface SurfacePreviewRecipe {
 	readonly run: string;
@@ -11,6 +12,25 @@ export interface SurfacePreviewRecipe {
 	readonly folder: string;
 	readonly timeoutSeconds: number;
 }
+
+export interface SurfaceAppSpec {
+	readonly kind: "server" | "hybrid";
+	readonly port: number;
+	readonly healthPath: string;
+	readonly dockerfile: string | null;
+	readonly buildContext?: string | null;
+	readonly idleTimeoutSec: number;
+	readonly memoryMb: number;
+	readonly vcpuLimit: number;
+	readonly spaFallback: string | null;
+	readonly folder: string;
+	readonly recipe: SurfacePreviewRecipe | null;
+}
+
+export type SurfaceAppSpecRead =
+	| { readonly kind: "none" }
+	| { readonly kind: "app"; readonly app: SurfaceAppSpec }
+	| { readonly kind: "invalid"; readonly detail: string };
 
 export type SurfacePreviewRecipeRead =
 	| { readonly kind: "none" }
@@ -20,6 +40,7 @@ export type SurfacePreviewRecipeRead =
 export type SurfacePreviewPlan =
 	| { readonly kind: "static" }
 	| { readonly kind: "build"; readonly recipe: SurfacePreviewRecipe }
+	| { readonly kind: "app"; readonly app: SurfaceAppSpec }
 	| { readonly kind: "invalid"; readonly detail: string };
 
 export const PREVIEW_BUILD_FAILED = "PREVIEW_BUILD_FAILED";
@@ -34,6 +55,12 @@ export type PreviewBuildCode =
 
 export const PREVIEW_BUILD_DETAIL_CHARS = 1000;
 const INVALID_PROBLEMS_SHOWN = 5;
+
+export function formatSurfaceErrorDetail(error: unknown, fallback: string): string {
+	const raw = error instanceof Error ? error.message : typeof error === "string" ? error : fallback;
+	const cleaned = raw.replace(/\0/g, "").trim().slice(0, PREVIEW_BUILD_DETAIL_CHARS).trim();
+	return cleaned.length > 0 ? cleaned : fallback;
+}
 
 export function previewBuildDetail(code: PreviewBuildCode, text: string): string {
 	const whole = `${code}\n${text}`;
@@ -50,7 +77,12 @@ const SITE_LIMIT_PROBLEMS: ReadonlySet<CodeSiteProblem["code"]> = new Set([
 	"SITE_FILE_NAME",
 ]);
 
-export function previewSiteProblemDetail(problem: CodeSiteProblem, folder: string | null): string {
+export function previewSiteProblemDetail(
+	problem: CodeSiteProblem,
+	folder: string | null,
+	options?: { readonly native?: boolean },
+): string {
+	const native = options?.native === true;
 	const path = problem.path === null || /[\r\n]/.test(problem.path) ? null : problem.path;
 	const named = (what: string) => (path === null ? what : `${what}: ${path}`);
 	let what: string;
@@ -62,19 +94,21 @@ export function previewSiteProblemDetail(problem: CodeSiteProblem, folder: strin
 			what = "has no index.html at its top";
 			break;
 		case "SITE_TOO_MANY_FILES":
-			what = `has more than ${CODE_SITE_MAX_FILES} web files`;
+			what = `has more than ${native ? NATIVE_SITE_MAX_FILES : CODE_SITE_MAX_FILES} web files`;
 			break;
 		case "SITE_TOO_MANY_FOLDERS":
-			what = `has web files in more than ${CODE_SITE_MAX_FOLDERS} folders`;
+			what = `has web files in more than ${native ? NATIVE_SITE_MAX_FILES : CODE_SITE_MAX_FOLDERS} folders`;
 			break;
 		case "SITE_FILE_TOO_LARGE":
-			what = named("has a file over 10 MB");
+			what = named(native ? "has a file over 100 MB" : "has a file over 10 MB");
 			break;
 		case "SITE_TOO_LARGE":
-			what = "is over 25 MB";
+			what = native ? "is over 512 MB" : "is over 25 MB";
 			break;
 		case "SITE_FILE_NAME":
-			what = `${named("has a file whose name a site cannot serve")} (each part of a path takes only letters, digits, dots, hyphens and underscores, and starts with a letter, a digit or an underscore)`;
+			what = native
+				? named("has a file whose name a site cannot serve")
+				: `${named("has a file whose name a site cannot serve")} (each part of a path takes only letters, digits, dots, hyphens and underscores, and starts with a letter, a digit or an underscore)`;
 			break;
 		case "SITE_HOLDS_SECRET":
 			what = "holds the value of one of the company's secrets";
@@ -90,12 +124,23 @@ export function previewSiteProblemDetail(problem: CodeSiteProblem, folder: strin
 	);
 }
 
+export interface SurfacePreviewBuiltManifest {
+	readonly manifestSha256: string;
+	readonly manifest: SiteManifestPayload;
+	readonly fileCount: number;
+	readonly totalBytes: number;
+	readonly hasCredentialInputs: boolean;
+}
+
 export type SurfacePreviewBuildOutcome =
-	| { readonly outcome: "built"; readonly builtTreeSha: string }
+	| {
+			readonly outcome: "built";
+			readonly builtTreeSha: string | null;
+			readonly native?: SurfacePreviewBuiltManifest;
+	  }
 	| { readonly outcome: "failed"; readonly errorDetail: string };
 
 const PREVIEW_BUILD_RUN_SHOWN = 200;
-const NOT_RUN_FOR_THE_MACHINE: ReadonlySet<string> = new Set(["machine", "transport", "authority", "budget"]);
 
 function withTail(head: string, tail: string): string {
 	const room = PREVIEW_BUILD_DETAIL_CHARS - [...head].length - 1;
@@ -112,7 +157,11 @@ function withTail(head: string, tail: string): string {
 	return kept.length === 0 ? head : `${head}\n${kept.join("\n")}`;
 }
 
-export function previewBuildOutcome(run: CodeChecksRun, recipe: SurfacePreviewRecipe): SurfacePreviewBuildOutcome {
+export function previewBuildOutcome(
+	run: CodeChecksRun,
+	recipe: SurfacePreviewRecipe,
+	options?: { readonly native?: boolean },
+): SurfacePreviewBuildOutcome {
 	const command = [...recipe.run.replace(/\s+/g, " ").trim()];
 	const shownRun =
 		command.length <= PREVIEW_BUILD_RUN_SHOWN
@@ -129,16 +178,12 @@ export function previewBuildOutcome(run: CodeChecksRun, recipe: SurfacePreviewRe
 		};
 	}
 	if (run.state === "site_refused")
-		return { outcome: "failed", errorDetail: previewSiteProblemDetail(run.problem, recipe.folder) };
+		return { outcome: "failed", errorDetail: previewSiteProblemDetail(run.problem, recipe.folder, options) };
 	if (run.state === "not_run") {
 		return {
 			outcome: "failed",
 			errorDetail: previewBuildDetail(
-				run.code.endsWith("COMPUTER_HOURS_EXHAUSTED")
-					? PREVIEW_BUILD_NO_HOURS
-					: NOT_RUN_FOR_THE_MACHINE.has(run.why)
-						? PREVIEW_BUILD_NO_MACHINE
-						: PREVIEW_BUILD_FAILED,
+				run.code.endsWith("COMPUTER_HOURS_EXHAUSTED") ? PREVIEW_BUILD_NO_HOURS : PREVIEW_BUILD_NO_MACHINE,
 				`The build "${shownRun}" did not run: ${run.code.endsWith("COMPUTER_HOURS_EXHAUSTED") ? "the company ran out of computer hours" : run.why === "copy" ? "the composed commit could not be copied into the coding machine" : "the coding machine could not run it"}. [code=${run.code}]`,
 			),
 		};
@@ -166,6 +211,62 @@ function declaresBuild(checksText: string): boolean {
 	} catch {
 		return false;
 	}
+}
+
+function declaresServerOrHybridSite(checksText: string): boolean {
+	try {
+		const root = parseCodingJson(checksText.startsWith("﻿") ? checksText.slice(1) : checksText, false);
+		if (!root || typeof root !== "object" || Array.isArray(root)) return false;
+		const site = (root as Record<string, unknown>).site;
+		if (!site || typeof site !== "object" || Array.isArray(site)) return false;
+		const kind = (site as Record<string, unknown>).kind;
+		return kind === "server" || kind === "hybrid";
+	} catch {
+		return false;
+	}
+}
+
+export function readSurfaceAppSpec(checksText: string | null): SurfaceAppSpecRead {
+	if (checksText === null) return { kind: "none" };
+	const parsed = parseCodeChecksText(checksText);
+	if (!parsed.ok) {
+		if (!declaresServerOrHybridSite(checksText)) return { kind: "none" };
+		const problems = parsed.problems
+			.slice(0, INVALID_PROBLEMS_SHOWN)
+			.map((problem) => `${problem.at || "/"}: ${problem.message}`)
+			.join("; ");
+		return {
+			kind: "invalid",
+			detail: previewBuildDetail(
+				PREVIEW_BUILD_FAILED,
+				`.qorpera/checks.json declares a server or hybrid site but is not valid, so nothing was deployed: ${problems}`,
+			),
+		};
+	}
+	const site = parsed.site;
+	if (!site || (site.kind !== "server" && site.kind !== "hybrid")) return { kind: "none" };
+	let recipe: SurfacePreviewRecipe | null = null;
+	if (site.kind === "hybrid") {
+		const readRecipe = readSurfacePreviewRecipe(checksText);
+		if (readRecipe.kind === "invalid") return readRecipe;
+		if (readRecipe.kind === "recipe") recipe = readRecipe.recipe;
+	}
+	return {
+		kind: "app",
+		app: {
+			kind: site.kind,
+			port: site.port ?? 3000,
+			healthPath: site.healthPath ?? "/",
+			dockerfile: site.dockerfile ?? null,
+			buildContext: null,
+			idleTimeoutSec: site.idleTimeoutSec ?? 900,
+			memoryMb: site.memoryMb ?? 512,
+			vcpuLimit: site.vcpuLimit ?? 1,
+			spaFallback: site.spaFallback ?? null,
+			folder: site.folder,
+			recipe,
+		},
+	};
 }
 
 export function readSurfacePreviewRecipe(checksText: string | null): SurfacePreviewRecipeRead {
@@ -208,6 +309,7 @@ export interface SurfacePreviewBuildRequest {
 	readonly shortHostId: string;
 	readonly repository: CloudCodingRepository;
 	readonly baseSha?: string;
+	readonly reconciledCommitSha?: string;
 	readonly exploration?: {
 		readonly sessionId: string;
 		readonly baseSha: string;
@@ -245,6 +347,7 @@ export async function buildCompositeSurfacePreview(
 		const composed = await composePreviewTree(job, {
 			repository: request.repository,
 			...(request.baseSha ? { baseSha: request.baseSha } : {}),
+			...(request.reconciledCommitSha ? { reconciledCommitSha: request.reconciledCommitSha } : {}),
 			...(request.exploration ? { exploration: request.exploration } : {}),
 			changes: request.changes,
 		});
@@ -286,7 +389,7 @@ export async function buildCompositeSurfacePreview(
 		if ((error instanceof CodeHostJobFailure && error.code === "CODE_HOST_JOB_YIELDED") || job.signal.aborted) {
 			throw error;
 		}
-		const detail = error instanceof Error ? error.message.slice(0, 1000) : "Preview build failed";
+		const detail = formatSurfaceErrorDetail(error, "Preview build failed");
 		const completion: SurfacePreviewBuildCompletion = {
 			status: "failed",
 			errorDetail: detail,

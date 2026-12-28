@@ -1,4 +1,6 @@
 import {
+	isDirectApplySurface as isDirectApplyContractSurface,
+	isSurfaceExternalHostUrl,
 	SURFACE_KINDS as STORED_KINDS,
 	type SurfaceLookKind,
 	type SurfaceSummary,
@@ -31,6 +33,12 @@ const KIND_SPECS: Readonly<Record<SurfaceKind, KindSpec>> = {
 		figure: "seal",
 		tint: "#d76f45",
 		subtitle: phrase("Brand, voice, design & philosophy"),
+	},
+	strategy: {
+		emblem: "map",
+		figure: "lighthouse",
+		tint: "#0f766e",
+		subtitle: phrase("Grand plan, bets, economics & hypotheses"),
 	},
 	website: { emblem: "globe", figure: "browser", tint: "#2a9ae0", subtitle: phrase("Marketing site") },
 	web_app: { emblem: "spark", figure: "pointer", tint: "#5a5fe0", subtitle: phrase("Interactive web app") },
@@ -87,14 +95,6 @@ export function surfaceLookOf(
 	};
 }
 
-export function surfaceKindEmblem(kind: SurfaceKind): Emblem {
-	return KIND_SPECS[kind].emblem;
-}
-
-export function surfaceKindTint(kind: SurfaceKind): string {
-	return KIND_SPECS[kind].tint;
-}
-
 export function surfaceTint(look: SurfaceLook): string {
 	return KIND_SPECS[look.kind].tint;
 }
@@ -114,8 +114,58 @@ export function surfaceKindSubtitle(kind: SurfaceKind): string {
 	return t(KIND_SPECS[kind].subtitle);
 }
 
+export function surfaceSubtitleOf(surface: Pick<SurfaceSummary, "archetype">, look: Pick<SurfaceLook, "kind">): string {
+	if (look.kind === "dashboard" && surface.archetype === "studio") return t("Sales, money & visitors");
+	return surfaceKindSubtitle(look.kind);
+}
+
 export function isOpsKind(kind: SurfaceKind): boolean {
 	return kind === "inbox" || kind === "money" || kind === "data" || kind === "files";
+}
+
+export function isAppWorkbenchSurface(
+	surface: Pick<SurfaceSummary, "id" | "sourceKind">,
+	look: Pick<SurfaceLook, "kind">,
+): boolean {
+	return (
+		!surface.id.startsWith("local-") &&
+		surface.sourceKind === "code_repo" &&
+		(look.kind === "web_app" || look.kind === "mobile_app" || look.kind === "desktop_app")
+	);
+}
+
+export function isExternallyHostedWebsite(surface: Pick<SurfaceSummary, "externalHostUrl" | "publishTarget">): boolean {
+	return (
+		(surface.publishTarget === "github_pr" || surface.publishTarget === "github_push") &&
+		isSurfaceExternalHostUrl(surface.externalHostUrl)
+	);
+}
+
+export function isLayeredWebsite(
+	surface: SurfaceSummary,
+	edgeLive: boolean | undefined,
+	looks: Readonly<Record<string, SurfaceLook>> = {},
+): boolean {
+	if (surface.archetype !== "live_build" || surface.sourceKind !== "code_repo") return false;
+	const boundRepository =
+		surface.repositoryKey && (surface.repositoryKey !== `surfaces/${surface.slug}` || surface.repositorySubpath);
+	if (edgeLive !== true && !boundRepository && !isSurfaceExternalHostUrl(surface.externalHostUrl)) return false;
+	const look = surfaceLookOf(surface, looks);
+	return look.kind === "website" && !isDirectApplySurface(surface, look);
+}
+
+export function isDirectApplySurface(
+	surface: Pick<SurfaceSummary, "archetype" | "sourceKind" | "kind" | "slug" | "icon" | "directApply">,
+	look?: Pick<SurfaceLook, "kind">,
+): boolean {
+	if (typeof surface.directApply === "boolean") return surface.directApply;
+	return isDirectApplyContractSurface({
+		archetype: surface.archetype,
+		sourceKind: surface.sourceKind,
+		kind: look ? look.kind : surface.kind,
+		slug: surface.slug,
+		icon: surface.icon,
+	});
 }
 
 export function supportsViewportSplit(
@@ -123,7 +173,7 @@ export function supportsViewportSplit(
 	look: Pick<SurfaceLook, "kind">,
 ): boolean {
 	if (surface.archetype !== "live_build") return false;
-	return look.kind === "website" || look.kind === "web_app" || look.kind === "custom";
+	return look.kind === "website" || look.kind === "web_app";
 }
 
 export function opsComposerPlaceholder(kind: SurfaceKind): string {
@@ -139,4 +189,23 @@ export function opsComposerPlaceholder(kind: SurfaceKind): string {
 		default:
 			return t("Ask an agent to handle a task here…");
 	}
+}
+
+export function isThetabandCompany(companyName: string): boolean {
+	return /\bthetaband\b/i.test(companyName);
+}
+
+export function slugifySurfaceTitle(title: string, taken: ReadonlySet<string>): string {
+	const raw = title
+		.toLowerCase()
+		.normalize("NFKD")
+		.replace(/[\u0300-\u036f]/g, "")
+		.replace(/[^a-z0-9]+/g, "-")
+		.replace(/^-+|-+$/g, "")
+		.slice(0, 34);
+	const base = raw && /^[a-z0-9]/.test(raw) ? raw : "surface";
+	if (!taken.has(base)) return base;
+	let index = 2;
+	while (taken.has(`${base}-${index}`)) index += 1;
+	return `${base}-${index}`;
 }

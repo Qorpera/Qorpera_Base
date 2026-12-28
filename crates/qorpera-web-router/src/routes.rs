@@ -1,10 +1,157 @@
 use crate::security::sanitize_redirect_location;
 use arc_swap::{ArcSwap, Guard};
-use http::HeaderValue;
+use http::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::borrow::Cow;
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, Hasher};
+use std::sync::{Arc, Mutex, OnceLock};
+
+static ROUTE_HASH_SEED: OnceLock<u64> = OnceLock::new();
+
+#[derive(Clone, Default)]
+struct FastStrBuildHasher;
+
+struct FastStrHasher {
+    state: u64,
+}
+
+impl BuildHasher for FastStrBuildHasher {
+    type Hasher = FastStrHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        let seed = *ROUTE_HASH_SEED.get_or_init(|| {
+            use std::collections::hash_map::RandomState;
+            let mut h = RandomState::new().build_hasher();
+            h.write_u64(0x9e37_79b9_7f4a_7c15);
+            h.finish()
+        });
+        FastStrHasher { state: seed }
+    }
+}
+
+impl Hasher for FastStrHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut s = self.state ^ (bytes.len() as u64);
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            let v = u64::from_ne_bytes(chunk.try_into().unwrap());
+            s = (s ^ v).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut tail = 0u64;
+            for (idx, &b) in rem.iter().enumerate() {
+                tail |= u64::from(b) << (idx * 8);
+            }
+            s = (s ^ tail).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+        self.state = s ^ (s >> 32);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.state
+    }
+}
+
+#[derive(Clone)]
+struct SnapshotUpstream {
+    addr: Option<String>,
+    active: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct CompiledHeaderRule {
+    pub path_prefix: String,
+    is_wildcard: bool,
+    pub public_headers: Vec<(HeaderName, HeaderValue)>,
+    pub private_headers: Vec<(HeaderName, HeaderValue)>,
+}
+
+impl CompiledHeaderRule {
+    #[inline]
+    pub fn matches_path(&self, req_path: &str) -> bool {
+        if self.is_wildcard || self.path_prefix.is_empty() {
+            return true;
+        }
+        if req_path.starts_with('/') {
+            req_path.starts_with(&self.path_prefix)
+        } else if let Some(rest) = self.path_prefix.strip_prefix('/') {
+            req_path.starts_with(rest)
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    pub fn headers(&self, is_public: bool) -> &[(HeaderName, HeaderValue)] {
+        if is_public {
+            &self.public_headers
+        } else {
+            &self.private_headers
+        }
+    }
+}
+
+fn compile_manifest_headers(manifest: &SiteManifest) -> Option<Arc<[CompiledHeaderRule]>> {
+    if manifest.headers.is_empty() {
+        return None;
+    }
+    let mut rules = Vec::with_capacity(manifest.headers.len());
+    for rule in &manifest.headers {
+        let mut public_headers = Vec::with_capacity(rule.headers.len());
+        let mut private_headers = Vec::with_capacity(rule.headers.len());
+        for (k, v) in &rule.headers {
+            if !is_safe_custom_header(k, true) {
+                continue;
+            }
+            let Ok(name) = HeaderName::from_bytes(k.as_bytes()) else {
+                continue;
+            };
+            let Ok(val) = HeaderValue::from_str(v) else {
+                continue;
+            };
+            if is_safe_custom_header(k, false) {
+                private_headers.push((name.clone(), val.clone()));
+            }
+            public_headers.push((name, val));
+        }
+        if !public_headers.is_empty() || !private_headers.is_empty() {
+            rules.push(CompiledHeaderRule {
+                is_wildcard: rule.path_prefix == "*",
+                path_prefix: rule.path_prefix.clone(),
+                public_headers,
+                private_headers,
+            });
+        }
+    }
+    if rules.is_empty() {
+        None
+    } else {
+        Some(Arc::from(rules))
+    }
+}
+
+pub fn apply_compiled_custom_headers(
+    rules: &[CompiledHeaderRule],
+    path: &str,
+    is_public: bool,
+    out: &mut HeaderMap,
+) {
+    if rules.is_empty() {
+        return;
+    }
+    for rule in rules {
+        if rule.matches_path(path) {
+            for (name, val) in rule.headers(is_public) {
+                out.insert(name.clone(), val.clone());
+            }
+        }
+    }
+}
 
 fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
@@ -136,6 +283,8 @@ pub struct DeploymentRecord {
     pub vcpu_limit: f32,
     #[serde(default, deserialize_with = "null_as_default")]
     pub env_spec: HashMap<String, String>,
+    #[serde(default)]
+    pub has_credential_inputs: bool,
 }
 
 fn default_health_path() -> String {
@@ -161,6 +310,8 @@ pub struct CustomDomainRecord {
     pub hostname: String,
     pub is_apex: bool,
     pub is_primary: bool,
+    #[serde(default)]
+    pub proxied: bool,
     pub status: DomainStatus,
     pub verification_token: String,
     #[serde(default)]
@@ -175,6 +326,8 @@ pub struct SiteRecord {
     pub slug: String,
     pub is_public: bool,
     pub taken_down: bool,
+    #[serde(default)]
+    pub offline_message: Option<String>,
     pub password_sha256: Option<String>,
     pub password_version: i32,
     pub live_deployment: Option<DeploymentRecord>,
@@ -213,6 +366,13 @@ impl SiteRecord {
                     }
                 }
                 self.preview_deployments.values().next().map(deployed).or_else(live)
+            }
+            HostScope::PreviewSlot(_) => {
+                let version_id = preview_version_id?;
+                if let Some(deployment) = self.preview_deployments.get(version_id) {
+                    return Some(deployed(deployment));
+                }
+                self.db_previews.get(version_id).and_then(database_stored)
             }
             HostScope::OwnHost | HostScope::CustomDomain => live(),
         }
@@ -269,6 +429,7 @@ fn default_hosts_domain() -> String {
 pub enum HostScope {
     OwnHost,
     NextHost,
+    PreviewSlot(u8),
     CustomDomain,
 }
 
@@ -282,6 +443,7 @@ pub enum ResolvedHost {
     UnknownOwnHost {
         scope: HostScope,
     },
+    AlmostReady,
 }
 
 #[derive(Debug, Clone)]
@@ -296,6 +458,10 @@ pub enum StaticResolution<'a> {
         file: &'a ManifestFile,
         status: u16,
     },
+    SpaFallback {
+        path: Cow<'a, str>,
+        file: &'a ManifestFile,
+    },
     NotFound,
 }
 
@@ -309,13 +475,16 @@ pub struct RouteTable {
     pub edge_ipv4: Option<String>,
     pub edge_ipv6: Option<String>,
     pub edge_cname_target: Option<String>,
-    sites_by_slug: Arc<HashMap<String, Arc<SiteRecord>>>,
-    sites_by_id: Arc<HashMap<String, Arc<SiteRecord>>>,
-    domains_by_host: Arc<HashMap<String, CustomDomainRecord>>,
-    deployment_snapshot_upstreams: Arc<HashMap<String, Option<String>>>,
+    sites_by_slug: Arc<HashMap<String, Arc<SiteRecord>, FastStrBuildHasher>>,
+    sites_by_id: Arc<HashMap<String, Arc<SiteRecord>, FastStrBuildHasher>>,
+    domains_by_host: Arc<HashMap<String, CustomDomainRecord, FastStrBuildHasher>>,
+    routing_ok_domain_ids: Arc<HashSet<String>>,
+    deployment_snapshot_upstreams: Arc<HashMap<String, SnapshotUpstream, FastStrBuildHasher>>,
     upstream_overrides: HashMap<String, UpstreamOverride>,
-    content_type_headers: Arc<HashMap<String, HeaderValue>>,
-    etag_headers: Arc<HashMap<String, HeaderValue>>,
+    content_type_headers: Arc<HashMap<String, HeaderValue, FastStrBuildHasher>>,
+    compiled_headers: Arc<HashMap<String, Arc<[CompiledHeaderRule]>, FastStrBuildHasher>>,
+    preview_blobs_by_deployment:
+        Arc<HashMap<String, Arc<HashMap<String, String, FastStrBuildHasher>>, FastStrBuildHasher>>,
 }
 
 pub struct SharedRoutes {
@@ -343,32 +512,100 @@ impl SharedRoutes {
         self.inner.store(Arc::new(next));
         out
     }
+
+    pub fn apply_prebuilt(&self, prebuilt: RouteTable) {
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let current = self.inner.load();
+        let mut next = prebuilt;
+        next.inherit_runtime_state_from(&current);
+        self.inner.store(Arc::new(next));
+    }
+}
+
+fn with_stack_prefix_or_suffix<'a, R>(
+    prefix: &str,
+    mid: &str,
+    suffix: &str,
+    f: impl FnOnce(&str) -> R,
+) -> R {
+    let total = prefix.len() + mid.len() + suffix.len();
+    if total <= 512 {
+        let mut buf = [0u8; 512];
+        buf[..prefix.len()].copy_from_slice(prefix.as_bytes());
+        buf[prefix.len()..prefix.len() + mid.len()].copy_from_slice(mid.as_bytes());
+        buf[prefix.len() + mid.len()..total].copy_from_slice(suffix.as_bytes());
+        if let Ok(s) = std::str::from_utf8(&buf[..total]) {
+            return f(s);
+        }
+    }
+    let mut owned = String::with_capacity(total);
+    owned.push_str(prefix);
+    owned.push_str(mid);
+    owned.push_str(suffix);
+    f(&owned)
 }
 
 impl RouteTable {
     pub fn from_snapshot(snapshot: EdgeSnapshot) -> Self {
-        let mut sites_by_slug = HashMap::with_capacity(snapshot.sites.len());
-        let mut sites_by_id = HashMap::with_capacity(snapshot.sites.len());
-        let mut deployment_snapshot_upstreams = HashMap::with_capacity(snapshot.sites.len());
-        let mut content_type_headers = HashMap::new();
-        let mut etag_headers = HashMap::new();
+        let mut sites_by_slug =
+            HashMap::with_capacity_and_hasher(snapshot.sites.len(), FastStrBuildHasher);
+        let mut sites_by_id =
+            HashMap::with_capacity_and_hasher(snapshot.sites.len(), FastStrBuildHasher);
+        let mut deployment_snapshot_upstreams =
+            HashMap::with_capacity_and_hasher(snapshot.sites.len(), FastStrBuildHasher);
+        let mut content_type_headers = HashMap::with_hasher(FastStrBuildHasher);
+        let mut compiled_headers =
+            HashMap::with_capacity_and_hasher(snapshot.sites.len(), FastStrBuildHasher);
+        let mut preview_blobs_by_deployment =
+            HashMap::with_capacity_and_hasher(snapshot.sites.len(), FastStrBuildHasher);
         for site in snapshot.sites {
+            let active = !site.taken_down;
             if let Some(ref dep) = site.live_deployment {
-                collect_precomputed_headers(&dep.manifest, &mut content_type_headers, &mut etag_headers);
-                deployment_snapshot_upstreams.insert(dep.id.clone(), dep.upstream_addr.clone());
+                collect_precomputed_headers(&dep.manifest, &mut content_type_headers);
+                if let Some(rules) = compile_manifest_headers(&dep.manifest) {
+                    compiled_headers.insert(dep.id.clone(), rules);
+                }
+                deployment_snapshot_upstreams.insert(
+                    dep.id.clone(),
+                    SnapshotUpstream {
+                        addr: dep.upstream_addr.clone(),
+                        active,
+                    },
+                );
             }
             for dep in site.preview_deployments.values() {
-                collect_precomputed_headers(&dep.manifest, &mut content_type_headers, &mut etag_headers);
-                deployment_snapshot_upstreams.insert(dep.id.clone(), dep.upstream_addr.clone());
+                collect_precomputed_headers(&dep.manifest, &mut content_type_headers);
+                if let Some(rules) = compile_manifest_headers(&dep.manifest) {
+                    compiled_headers.insert(dep.id.clone(), rules);
+                }
+                if let Some(index) = collect_preview_blob_index(&dep.manifest) {
+                    preview_blobs_by_deployment.insert(dep.id.clone(), index);
+                }
+                deployment_snapshot_upstreams.insert(
+                    dep.id.clone(),
+                    SnapshotUpstream {
+                        addr: dep.upstream_addr.clone(),
+                        active,
+                    },
+                );
             }
             for dep in site.db_live.iter().chain(site.db_previews.values()) {
-                collect_precomputed_headers(&dep.manifest, &mut content_type_headers, &mut etag_headers);
+                collect_precomputed_headers(&dep.manifest, &mut content_type_headers);
+                if let Some(rules) = compile_manifest_headers(&dep.manifest) {
+                    compiled_headers.insert(dep.id.clone(), rules);
+                }
+            }
+            for dep in site.db_previews.values() {
+                if let Some(index) = collect_preview_blob_index(&dep.manifest) {
+                    preview_blobs_by_deployment.insert(dep.id.clone(), index);
+                }
             }
             let arc = Arc::new(site);
             sites_by_slug.insert(arc.slug.clone(), Arc::clone(&arc));
             sites_by_id.insert(arc.id.clone(), arc);
         }
-        let mut domains_by_host = HashMap::with_capacity(snapshot.custom_domains.len());
+        let mut domains_by_host =
+            HashMap::with_capacity_and_hasher(snapshot.custom_domains.len(), FastStrBuildHasher);
         for domain in snapshot.custom_domains {
             if let Some(norm) = normalize_host(&domain.hostname) {
                 domains_by_host.insert(norm, domain);
@@ -390,11 +627,31 @@ impl RouteTable {
             sites_by_slug: Arc::new(sites_by_slug),
             sites_by_id: Arc::new(sites_by_id),
             domains_by_host: Arc::new(domains_by_host),
+            routing_ok_domain_ids: Arc::new(HashSet::new()),
             deployment_snapshot_upstreams: Arc::new(deployment_snapshot_upstreams),
             upstream_overrides: HashMap::new(),
             content_type_headers: Arc::new(content_type_headers),
-            etag_headers: Arc::new(etag_headers),
+            compiled_headers: Arc::new(compiled_headers),
+            preview_blobs_by_deployment: Arc::new(preview_blobs_by_deployment),
         }
+    }
+
+    #[inline]
+    pub fn site_by_id(&self, site_id: &str) -> Option<Arc<SiteRecord>> {
+        self.sites_by_id.get(site_id).map(Arc::clone)
+    }
+
+    #[inline]
+    pub fn preview_blob_path_for(&self, deployment_id: &str, sha256: &str) -> Option<&str> {
+        self.preview_blobs_by_deployment
+            .get(deployment_id)
+            .and_then(|map| map.get(sha256))
+            .map(String::as_str)
+    }
+
+    #[inline]
+    pub fn compiled_headers_for(&self, deployment_id: &str) -> Option<Arc<[CompiledHeaderRule]>> {
+        self.compiled_headers.get(deployment_id).map(Arc::clone)
     }
 
     #[inline]
@@ -408,54 +665,95 @@ impl RouteTable {
 
     #[inline]
     pub fn etag_header(&self, sha256: &str) -> Option<HeaderValue> {
-        if let Some(val) = self.etag_headers.get(sha256) {
-            return Some(val.clone());
+        // WHY: Format 64-byte SHA-256 ETags on the stack instead of duplicating every manifest digest into a RouteTable HashMap.
+        let bytes = sha256.as_bytes();
+        if bytes.len() == 64 {
+            let mut buf = [0u8; 66];
+            buf[0] = b'"';
+            buf[1..65].copy_from_slice(bytes);
+            buf[65] = b'"';
+            return HeaderValue::from_bytes(&buf).ok();
         }
         HeaderValue::from_str(&format!("\"{sha256}\"")).ok()
     }
 
     pub fn apply_snapshot(&mut self, snapshot: EdgeSnapshot) {
-        let old_overrides = std::mem::take(&mut self.upstream_overrides);
-        let mut next = Self::from_snapshot(snapshot);
-        if !old_overrides.is_empty() {
-            let mut active_upstreams: HashMap<&str, Option<&str>> = HashMap::new();
-            for site in next.sites_by_id.values() {
-                if site.taken_down {
-                    continue;
-                }
-                if let Some(ref dep) = site.live_deployment {
-                    active_upstreams.insert(dep.id.as_str(), dep.upstream_addr.as_deref());
-                }
-                for dep in site.preview_deployments.values() {
-                    active_upstreams.insert(dep.id.as_str(), dep.upstream_addr.as_deref());
+        self.apply_prebuilt(Self::from_snapshot(snapshot));
+    }
+
+    fn inherit_runtime_state_from(&mut self, prev: &RouteTable) {
+        if !prev.domains_by_host.is_empty() && !self.domains_by_host.is_empty() {
+            let mut prev_misses: HashMap<&str, (DomainStatus, i32)> = HashMap::new();
+            for domain in prev.domains_by_host.values() {
+                if domain.consecutive_misses > 0 {
+                    prev_misses.insert(domain.id.as_str(), (domain.status, domain.consecutive_misses));
                 }
             }
-            for (dep_id, ov) in old_overrides {
-                let Some(next_snap_addr) = active_upstreams.get(dep_id.as_str()).copied() else {
-                    continue;
-                };
-                match ov {
-                    UpstreamOverride::Set(addr) => {
-                        if next_snap_addr.is_none() {
-                            next.upstream_overrides.insert(dep_id, UpstreamOverride::Set(addr));
-                        }
-                    }
-                    UpstreamOverride::Cleared(cleared_addr) => {
-                        if next_snap_addr.is_some() && next_snap_addr == cleared_addr.as_deref() {
-                            next.upstream_overrides
-                                .insert(dep_id, UpstreamOverride::Cleared(cleared_addr));
+            if !prev_misses.is_empty() {
+                let needs_update = self.domains_by_host.values().any(|domain| {
+                    prev_misses
+                        .get(domain.id.as_str())
+                        .is_some_and(|&(old_status, old_misses)| {
+                            old_status == domain.status && old_misses > domain.consecutive_misses
+                        })
+                });
+                if needs_update {
+                    let next_domains = Arc::make_mut(&mut self.domains_by_host);
+                    for domain in next_domains.values_mut() {
+                        if let Some(&(old_status, old_misses)) = prev_misses.get(domain.id.as_str()) {
+                            if old_status == domain.status && old_misses > domain.consecutive_misses {
+                                domain.consecutive_misses = old_misses;
+                            }
                         }
                     }
                 }
             }
         }
+        if !prev.routing_ok_domain_ids.is_empty() {
+            self.routing_ok_domain_ids = Arc::new(
+                self.domains_by_host
+                    .values()
+                    .filter(|domain| prev.routing_ok_domain_ids.contains(&domain.id))
+                    .map(|domain| domain.id.clone())
+                    .collect(),
+            );
+        }
+        if !prev.upstream_overrides.is_empty() {
+            for (dep_id, ov) in &prev.upstream_overrides {
+                let Some(entry) = self.deployment_snapshot_upstreams.get(dep_id.as_str()) else {
+                    continue;
+                };
+                if !entry.active {
+                    continue;
+                }
+                let next_snap_addr = entry.addr.as_deref();
+                match ov {
+                    UpstreamOverride::Set(addr) => {
+                        if next_snap_addr.is_none() {
+                            self.upstream_overrides
+                                .insert(dep_id.clone(), UpstreamOverride::Set(addr.clone()));
+                        }
+                    }
+                    UpstreamOverride::Cleared(cleared_addr) => {
+                        if next_snap_addr.is_some() && next_snap_addr == cleared_addr.as_deref() {
+                            self.upstream_overrides
+                                .insert(dep_id.clone(), UpstreamOverride::Cleared(cleared_addr.clone()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn apply_prebuilt(&mut self, mut next: RouteTable) {
+        next.inherit_runtime_state_from(self);
         *self = next;
     }
 
     fn snapshot_upstream_for(&self, deployment_id: &str) -> Option<String> {
         self.deployment_snapshot_upstreams
             .get(deployment_id)
-            .and_then(|addr| addr.clone())
+            .and_then(|entry| entry.addr.clone())
     }
 
     pub fn set_upstream_override(&mut self, deployment_id: String, upstream_addr: Option<String>) {
@@ -493,28 +791,41 @@ impl RouteTable {
     }
 
     pub fn update_domain_status(&mut self, domain_id: &str, status: DomainStatus) -> bool {
-        let domains = Arc::make_mut(&mut self.domains_by_host);
-        for domain in domains.values_mut() {
-            if domain.id == domain_id {
-                domain.status = status;
-                return true;
-            }
+        let Some(host_key) = self
+            .domains_by_host
+            .iter()
+            .find(|(_, d)| d.id == domain_id)
+            .map(|(k, d)| (k.clone(), d.status))
+        else {
+            return false;
+        };
+        if host_key.1 == status {
+            return true;
+        }
+        if let Some(domain) = Arc::make_mut(&mut self.domains_by_host).get_mut(&host_key.0) {
+            domain.status = status;
+            return true;
         }
         false
     }
 
     pub fn update_domain_check(&mut self, domain_id: &str, status: DomainStatus, verified: bool) -> bool {
-        let domains = Arc::make_mut(&mut self.domains_by_host);
-        for domain in domains.values_mut() {
-            if domain.id == domain_id {
-                domain.status = status;
-                domain.consecutive_misses = if verified {
-                    0
-                } else {
-                    domain.consecutive_misses.saturating_add(1)
-                };
-                return true;
-            }
+        let Some(host_key) = self
+            .domains_by_host
+            .iter()
+            .find(|(_, d)| d.id == domain_id)
+            .map(|(k, _)| k.clone())
+        else {
+            return false;
+        };
+        if let Some(domain) = Arc::make_mut(&mut self.domains_by_host).get_mut(&host_key) {
+            domain.status = status;
+            domain.consecutive_misses = if verified {
+                0
+            } else {
+                domain.consecutive_misses.saturating_add(1)
+            };
+            return true;
         }
         false
     }
@@ -561,6 +872,26 @@ impl RouteTable {
         updated
     }
 
+    pub fn domain_routing_differs(&self, results: &[(String, bool)]) -> bool {
+        results
+            .iter()
+            .any(|(id, routing_ok)| self.routing_ok_domain_ids.contains(id) != *routing_ok)
+    }
+
+    pub fn set_domain_routing(&mut self, results: &[(String, bool)]) {
+        if !self.domain_routing_differs(results) {
+            return;
+        }
+        let ids = Arc::make_mut(&mut self.routing_ok_domain_ids);
+        for (id, routing_ok) in results {
+            if *routing_ok {
+                ids.insert(id.clone());
+            } else {
+                ids.remove(id);
+            }
+        }
+    }
+
     pub fn upstream_for(&self, deployment: &DeploymentRecord) -> Option<String> {
         match self.upstream_overrides.get(&deployment.id) {
             Some(UpstreamOverride::Set(addr)) => Some(addr.clone()),
@@ -577,7 +908,7 @@ impl RouteTable {
             if !self.domains_enabled {
                 return false;
             }
-            if !matches!(domain.status, DomainStatus::DnsVerified | DomainStatus::TlsActive) {
+            if !is_verified(domain.status) && !self.routing_ok_domain_ids.contains(&domain.id) {
                 return false;
             }
             return self
@@ -603,10 +934,10 @@ impl RouteTable {
             if !self.domains_enabled {
                 return None;
             }
-            if !matches!(domain.status, DomainStatus::DnsVerified | DomainStatus::TlsActive) {
-                return None;
-            }
             let site = self.sites_by_id.get(&domain.site_id)?.clone();
+            if !is_verified(domain.status) {
+                return (!site.taken_down).then_some(ResolvedHost::AlmostReady);
+            }
             let redirect = match &site.primary_custom_domain {
                 Some(primary) if !domain.is_primary && primary.as_str() != host.as_ref() && !site.taken_down => {
                     Some(primary.clone())
@@ -629,9 +960,10 @@ impl RouteTable {
                         .as_ref()
                         .filter(|primary| {
                             self.domains_enabled
-                                && self.domains_by_host.get(*primary).map_or(false, |d| {
-                                    matches!(d.status, DomainStatus::DnsVerified | DomainStatus::TlsActive)
-                                })
+                                && self
+                                    .domains_by_host
+                                    .get(*primary)
+                                    .map_or(false, |d| is_verified(d.status))
                         })
                         .cloned()
                 } else {
@@ -667,6 +999,15 @@ impl RouteTable {
                     }
                     return None;
                 }
+                if let Some((slug, slot_str)) = label.rsplit_once("--p") {
+                    if slot_str.len() == 1 {
+                        let b = slot_str.as_bytes()[0];
+                        if (b'0'..=b'7').contains(&b) && is_valid_slug(slug) {
+                            return Some((slug, HostScope::PreviewSlot(b - b'0')));
+                        }
+                    }
+                    return None;
+                }
                 if is_valid_slug(label) {
                     return Some((label, HostScope::OwnHost));
                 }
@@ -677,22 +1018,64 @@ impl RouteTable {
     }
 }
 
+fn is_verified(status: DomainStatus) -> bool {
+    matches!(status, DomainStatus::DnsVerified | DomainStatus::TlsActive)
+}
+
 fn collect_precomputed_headers(
     manifest: &SiteManifest,
-    content_types: &mut HashMap<String, HeaderValue>,
-    etags: &mut HashMap<String, HeaderValue>,
+    content_types: &mut HashMap<String, HeaderValue, FastStrBuildHasher>,
 ) {
+    let mut last_ct: &str = "";
     for file in manifest.files.values() {
-        if !content_types.contains_key(&file.content_type) {
-            let hv = HeaderValue::from_str(&file.content_type)
+        let ct = file.content_type.as_str();
+        if ct == last_ct {
+            continue;
+        }
+        last_ct = ct;
+        if !content_types.contains_key(ct) {
+            let hv = HeaderValue::from_str(ct)
                 .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
             content_types.insert(file.content_type.clone(), hv);
         }
-        if !etags.contains_key(&file.sha256) {
-            if let Ok(ev) = HeaderValue::from_str(&format!("\"{}\"", file.sha256)) {
-                etags.insert(file.sha256.clone(), ev);
-            }
+    }
+}
+
+fn collect_preview_blob_index(
+    manifest: &SiteManifest,
+) -> Option<Arc<HashMap<String, String, FastStrBuildHasher>>> {
+    if manifest.files.is_empty() {
+        return None;
+    }
+    let mut index: HashMap<String, String, FastStrBuildHasher> =
+        HashMap::with_capacity_and_hasher(manifest.files.len(), FastStrBuildHasher);
+    let mut ambiguous: HashSet<String> = HashSet::new();
+    for (path, file) in &manifest.files {
+        if file.content_type.starts_with("text/html") {
+            continue;
         }
+        if ambiguous.contains(&file.sha256) {
+            continue;
+        }
+        if let Some(existing_path) = index.get(&file.sha256) {
+            let existing_ct = manifest
+                .files
+                .get(existing_path)
+                .map_or("", |f| f.content_type.as_str());
+            if existing_ct != file.content_type.as_str() {
+                index.remove(&file.sha256);
+                ambiguous.insert(file.sha256.clone());
+            } else if path.as_str() < existing_path.as_str() {
+                index.insert(file.sha256.clone(), path.clone());
+            }
+            continue;
+        }
+        index.insert(file.sha256.clone(), path.clone());
+    }
+    if index.is_empty() {
+        None
+    } else {
+        Some(Arc::new(index))
     }
 }
 
@@ -705,33 +1088,62 @@ pub fn normalize_host_cow(raw: &str) -> Option<Cow<'_, str>> {
     if trimmed.is_empty() || trimmed.len() > 260 {
         return None;
     }
-    let without_port = if trimmed.starts_with('[') {
-        return None;
-    } else if let Some((h, _port)) = trimmed.split_once(':') {
-        h
-    } else {
-        trimmed
-    };
-    let stripped = without_port.strip_suffix('.').unwrap_or(without_port);
-    if stripped.is_empty() || stripped.len() > 253 {
+    let bytes = trimmed.as_bytes();
+    if bytes[0] == b'[' {
         return None;
     }
-    if stripped.starts_with('.') || stripped.ends_with('.') || stripped.contains("..") {
-        return None;
-    }
-    let mut needs_lower = false;
-    for label in stripped.split('.') {
-        if label.is_empty() || label.len() > 63 || label.starts_with('-') || label.ends_with('-') {
-            return None;
+    let mut end = bytes.len();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b':' {
+            let port = &trimmed[idx + 1..];
+            if port.is_empty()
+                || port.len() > 5
+                || port.starts_with('0')
+                || !port.bytes().all(|p| p.is_ascii_digit())
+                || port.parse::<u16>().is_err()
+            {
+                return None;
+            }
+            end = idx;
+            break;
         }
-        for b in label.bytes() {
+    }
+    if end > 0 && bytes[end - 1] == b'.' {
+        end -= 1;
+    }
+    if end == 0 || end > 253 {
+        return None;
+    }
+    let slice = &bytes[..end];
+    let mut needs_lower = false;
+    let mut label_len = 0usize;
+    let mut prev = b'.';
+    for &b in slice {
+        if b == b'.' {
+            if label_len == 0 || label_len > 63 || prev == b'-' {
+                return None;
+            }
+            label_len = 0;
+        } else {
+            if label_len == 0 && b == b'-' {
+                return None;
+            }
             if matches!(b, b'A'..=b'Z') {
                 needs_lower = true;
             } else if !matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-') {
                 return None;
             }
+            label_len += 1;
+            if label_len > 63 {
+                return None;
+            }
         }
+        prev = b;
     }
+    if label_len == 0 || prev == b'-' {
+        return None;
+    }
+    let stripped = &trimmed[..end];
     if needs_lower {
         Some(Cow::Owned(stripped.to_ascii_lowercase()))
     } else {
@@ -743,53 +1155,96 @@ pub fn is_valid_slug(slug: &str) -> bool {
     if !(3..=48).contains(&slug.len()) {
         return false;
     }
-    if slug.starts_with('-') || slug.ends_with('-') || slug.contains("--") {
+    let bytes = slug.as_bytes();
+    if bytes[0] == b'-' || bytes[bytes.len() - 1] == b'-' {
         return false;
     }
-    slug.bytes().all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+    let mut prev = 0u8;
+    for &b in bytes {
+        if b == b'-' && prev == b'-' {
+            return false;
+        }
+        if !matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-') {
+            return false;
+        }
+        prev = b;
+    }
+    true
+}
+
+#[inline]
+fn has_dot_segment(normalized: &str) -> bool {
+    let bytes = normalized.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    if bytes[0] == b'.' {
+        return true;
+    }
+    for i in 1..bytes.len() {
+        if bytes[i] == b'.' && bytes[i - 1] == b'/' {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_reserved_normalized_path(normalized: &str) -> bool {
+    (normalized.starts_with("__qorpera")
+        && (normalized.len() == 9 || normalized.as_bytes()[9] == b'/'))
+        || (normalized.starts_with(".qorpera")
+            && (normalized.len() == 8 || normalized.as_bytes()[8] == b'/'))
+}
+
+pub fn is_reserved_platform_path(raw_path: &str) -> bool {
+    let decoded = percent_decode_path(raw_path);
+    is_reserved_normalized_path(decoded.trim_start_matches('/'))
 }
 
 pub fn resolve_static_path<'a>(manifest: &'a SiteManifest, raw_path: &'a str) -> StaticResolution<'a> {
     let decoded = percent_decode_path(raw_path);
     let normalized = decoded.trim_start_matches('/');
-    if normalized.starts_with("__qorpera") && (normalized.len() == 9 || normalized.as_bytes()[9] == b'/') {
-        return StaticResolution::ReservedPlatformPath;
-    }
-    if normalized.starts_with(".qorpera") && (normalized.len() == 8 || normalized.as_bytes()[8] == b'/') {
+    if is_reserved_normalized_path(normalized) {
         return StaticResolution::ReservedPlatformPath;
     }
 
     if !manifest.redirects.is_empty() {
-        let request_path = format!("/{normalized}");
-        for rule in &manifest.redirects {
-            if let Some(target) = match_redirect(rule, &request_path) {
+        let eval_redirects = |request_path: &str| {
+            for rule in &manifest.redirects {
+                let Some(target) = match_redirect(rule, request_path) else {
+                    continue;
+                };
                 if matches!(rule.status, 301 | 302 | 303 | 307 | 308) {
                     if let Some(safe_loc) = sanitize_redirect_location(&target) {
-                        return StaticResolution::Redirect {
+                        return Some(StaticResolution::Redirect {
                             status: rule.status,
                             location: safe_loc,
-                        };
+                        });
                     }
-                    continue;
-                }
-                if rule.status == 200 {
+                } else if rule.status == 200 {
                     let rewritten = target.trim_start_matches('/');
                     if let Some((key, file)) = manifest.files.get_key_value(rewritten) {
-                        return StaticResolution::File {
+                        return Some(StaticResolution::File {
                             path: Cow::Borrowed(key.as_str()),
                             file,
                             status: 200,
-                        };
+                        });
                     }
                 }
             }
+            None
+        };
+        let redirect_res = if decoded.len() == normalized.len() + 1 && decoded.starts_with('/') {
+            eval_redirects(decoded.as_ref())
+        } else {
+            with_stack_prefix_or_suffix("/", normalized, "", eval_redirects)
+        };
+        if let Some(res) = redirect_res {
+            return res;
         }
     }
 
-    if normalized
-        .split('/')
-        .any(|seg| seg == ".." || seg == "." || seg.starts_with('.'))
-    {
+    if has_dot_segment(normalized) {
         return StaticResolution::NotFound;
     }
 
@@ -802,8 +1257,9 @@ pub fn resolve_static_path<'a>(manifest: &'a SiteManifest, raw_path: &'a str) ->
             };
         }
     } else if normalized.ends_with('/') {
-        let index = format!("{normalized}index.html");
-        if let Some((key, file)) = manifest.files.get_key_value(&index) {
+        if let Some((key, file)) = with_stack_prefix_or_suffix("", normalized, "index.html", |k| {
+            manifest.files.get_key_value(k)
+        }) {
             return StaticResolution::File {
                 path: Cow::Borrowed(key.as_str()),
                 file,
@@ -818,18 +1274,22 @@ pub fn resolve_static_path<'a>(manifest: &'a SiteManifest, raw_path: &'a str) ->
                 status: 200,
             };
         }
-        let html_clean = format!("{normalized}.html");
-        if let Some((key, file)) = manifest.files.get_key_value(&html_clean) {
+        if let Some((key, file)) = with_stack_prefix_or_suffix("", normalized, ".html", |k| {
+            manifest.files.get_key_value(k)
+        }) {
             return StaticResolution::File {
                 path: Cow::Borrowed(key.as_str()),
                 file,
                 status: 200,
             };
         }
-        let dir_index = format!("{normalized}/index.html");
-        if manifest.files.contains_key(&dir_index) {
-            let loc = format!("/{normalized}/");
-            if let Some(safe_loc) = sanitize_redirect_location(&loc) {
+        let has_dir_index = with_stack_prefix_or_suffix("", normalized, "/index.html", |k| {
+            manifest.files.contains_key(k)
+        });
+        if has_dir_index {
+            let safe_loc =
+                with_stack_prefix_or_suffix("/", normalized, "/", sanitize_redirect_location);
+            if let Some(safe_loc) = safe_loc {
                 return StaticResolution::Redirect {
                     status: 308,
                     location: safe_loc,
@@ -846,10 +1306,9 @@ pub fn resolve_static_path<'a>(manifest: &'a SiteManifest, raw_path: &'a str) ->
         if !looks_like_asset {
             let spa_key = spa.trim_start_matches('/');
             if let Some((key, file)) = manifest.files.get_key_value(spa_key) {
-                return StaticResolution::File {
+                return StaticResolution::SpaFallback {
                     path: Cow::Borrowed(key.as_str()),
                     file,
-                    status: 200,
                 };
             }
         }
@@ -883,58 +1342,59 @@ pub fn matching_custom_headers(
     if manifest.headers.is_empty() {
         return Vec::new();
     }
-    let normalized = if path.starts_with('/') {
-        std::borrow::Cow::Borrowed(path)
-    } else {
-        std::borrow::Cow::Owned(format!("/{path}"))
-    };
-    let mut out = Vec::new();
-    for rule in &manifest.headers {
-        if rule.path_prefix == "*" || normalized.starts_with(&rule.path_prefix) {
-            for (k, v) in &rule.headers {
-                if is_safe_custom_header(k, is_public) {
-                    out.push((k.clone(), v.clone()));
+    let collect = |normalized: &str| {
+        let mut out = Vec::new();
+        for rule in &manifest.headers {
+            if rule.path_prefix == "*" || normalized.starts_with(&rule.path_prefix) {
+                for (k, v) in &rule.headers {
+                    if is_safe_custom_header(k, is_public) {
+                        out.push((k.clone(), v.clone()));
+                    }
                 }
             }
         }
+        out
+    };
+    if path.starts_with('/') {
+        collect(path)
+    } else {
+        with_stack_prefix_or_suffix("/", path, "", collect)
     }
-    out
 }
 
 fn is_safe_custom_header(name: &str, is_public: bool) -> bool {
-    let lower = name.to_ascii_lowercase();
-    if matches!(
-        lower.as_str(),
-        "set-cookie"
-            | "strict-transport-security"
-            | "content-length"
-            | "transfer-encoding"
-            | "connection"
-            | "upgrade"
-            | "host"
-            | "x-qorpera-client-ip"
-            | "content-encoding"
-            | "etag"
-            | "content-range"
-            | "accept-ranges"
-            | "location"
-            | "content-type"
-            | "vary"
-    ) {
+    let blocked_common = match name.len() {
+        4 => name.eq_ignore_ascii_case("host")
+            || name.eq_ignore_ascii_case("etag")
+            || name.eq_ignore_ascii_case("vary"),
+        7 => name.eq_ignore_ascii_case("upgrade"),
+        8 => name.eq_ignore_ascii_case("location"),
+        10 => name.eq_ignore_ascii_case("set-cookie") || name.eq_ignore_ascii_case("connection"),
+        12 => name.eq_ignore_ascii_case("content-type"),
+        13 => name.eq_ignore_ascii_case("content-range") || name.eq_ignore_ascii_case("accept-ranges"),
+        14 => name.eq_ignore_ascii_case("content-length"),
+        16 => name.eq_ignore_ascii_case("content-encoding"),
+        17 => name.eq_ignore_ascii_case("transfer-encoding"),
+        19 => name.eq_ignore_ascii_case("x-qorpera-client-ip"),
+        25 => name.eq_ignore_ascii_case("strict-transport-security"),
+        _ => false,
+    };
+    if blocked_common {
         return false;
     }
-    if !is_public
-        && matches!(
-            lower.as_str(),
-            "cache-control"
-                | "expires"
-                | "cdn-cache-control"
-                | "surrogate-control"
-                | "x-robots-tag"
-                | "cross-origin-resource-policy"
-        )
-    {
-        return false;
+    if !is_public {
+        let blocked_private = match name.len() {
+            7 => name.eq_ignore_ascii_case("expires"),
+            12 => name.eq_ignore_ascii_case("x-robots-tag"),
+            13 => name.eq_ignore_ascii_case("cache-control"),
+            17 => name.eq_ignore_ascii_case("cdn-cache-control")
+                || name.eq_ignore_ascii_case("surrogate-control"),
+            28 => name.eq_ignore_ascii_case("cross-origin-resource-policy"),
+            _ => false,
+        };
+        if blocked_private {
+            return false;
+        }
     }
     true
 }
@@ -1027,6 +1487,7 @@ mod tests {
                 slug: "nordic-bakery".to_string(),
                 is_public: true,
                 taken_down: false,
+                offline_message: None,
                 password_sha256: None,
                 password_version: 1,
                 live_deployment: Some(DeploymentRecord {
@@ -1065,6 +1526,7 @@ mod tests {
                     memory_mb: 512,
                     vcpu_limit: 1.0,
                     env_spec: HashMap::new(),
+                    has_credential_inputs: false,
                 }),
                 preview_deployments: HashMap::new(),
                 primary_custom_domain: Some("nordicbakery.dk".to_string()),
@@ -1078,6 +1540,7 @@ mod tests {
                     hostname: "nordicbakery.dk".to_string(),
                     is_apex: true,
                     is_primary: true,
+                    proxied: false,
                     status: DomainStatus::TlsActive,
                     verification_token: "tok".to_string(),
                     last_checked_at: None,
@@ -1089,6 +1552,7 @@ mod tests {
                     hostname: "www.nordicbakery.dk".to_string(),
                     is_apex: false,
                     is_primary: false,
+                    proxied: false,
                     status: DomainStatus::DnsVerified,
                     verification_token: "tok2".to_string(),
                     last_checked_at: None,
@@ -1100,6 +1564,7 @@ mod tests {
                     hostname: "unverified.dk".to_string(),
                     is_apex: true,
                     is_primary: false,
+                    proxied: false,
                     status: DomainStatus::PendingDns,
                     verification_token: "tok3".to_string(),
                     last_checked_at: None,
@@ -1117,9 +1582,63 @@ mod tests {
         assert!(table.is_tls_allowed("www.nordicbakery.dk"));
         assert!(table.is_tls_allowed("nordic-bakery.qorpera.site"));
         assert!(table.is_tls_allowed("nordic-bakery--next.qorpera.site"));
+        assert!(table.is_tls_allowed("nordic-bakery--p0.qorpera.site"));
+        assert!(table.is_tls_allowed("nordic-bakery--p7.qorpera.site"));
+        assert!(!table.is_tls_allowed("nordic-bakery--p8.qorpera.site"));
+        assert!(!table.is_tls_allowed("nordic-bakery--pab12cd34.qorpera.site"));
         assert!(!table.is_tls_allowed("unverified.dk"));
         assert!(!table.is_tls_allowed("random-attacker.com"));
         assert!(!table.is_tls_allowed("nonexistent.qorpera.site"));
+        assert!(!table.is_tls_allowed("nonexistent--p0.qorpera.site"));
+        assert!(matches!(
+            table.resolve_host("nordic-bakery--p2.qorpera.site"),
+            Some(ResolvedHost::Site { scope: HostScope::PreviewSlot(2), canonical_redirect: None, .. })
+        ));
+    }
+
+    #[test]
+    fn tls_allowed_once_routing_points_here_before_the_txt_is_found() {
+        let mut table = RouteTable::from_snapshot(sample_snapshot());
+        assert!(!table.is_tls_allowed("unverified.dk"));
+        assert!(matches!(table.resolve_host("unverified.dk"), Some(ResolvedHost::AlmostReady)));
+        assert!(table.resolve_host("random-attacker.com").is_none());
+
+        let routing = vec![("dom-3".to_string(), true), ("dom-unknown".to_string(), true)];
+        assert!(table.domain_routing_differs(&routing));
+        table.set_domain_routing(&routing);
+        assert!(!table.domain_routing_differs(&routing));
+        assert!(table.is_tls_allowed("unverified.dk"));
+        assert!(!table.is_tls_allowed("random-attacker.com"));
+        assert!(matches!(table.resolve_host("unverified.dk"), Some(ResolvedHost::AlmostReady)));
+
+        table.apply_snapshot(sample_snapshot());
+        assert!(table.is_tls_allowed("unverified.dk"));
+
+        let mut disabled = sample_snapshot();
+        disabled.domains_enabled = false;
+        let mut off = table.clone();
+        off.apply_snapshot(disabled);
+        assert!(!off.is_tls_allowed("unverified.dk"));
+        assert!(off.resolve_host("unverified.dk").is_none());
+
+        let mut taken_down = sample_snapshot();
+        taken_down.sites[0].taken_down = true;
+        let mut down = table.clone();
+        down.apply_snapshot(taken_down);
+        assert!(!down.is_tls_allowed("unverified.dk"));
+        assert!(down.resolve_host("unverified.dk").is_none());
+
+        let mut removed = sample_snapshot();
+        removed.custom_domains.retain(|d| d.id != "dom-3");
+        table.apply_snapshot(removed);
+        assert!(!table.is_tls_allowed("unverified.dk"));
+        table.apply_snapshot(sample_snapshot());
+        assert!(!table.is_tls_allowed("unverified.dk"));
+
+        table.set_domain_routing(&[("dom-3".to_string(), true)]);
+        assert!(table.is_tls_allowed("unverified.dk"));
+        table.set_domain_routing(&[("dom-3".to_string(), false)]);
+        assert!(!table.is_tls_allowed("unverified.dk"));
     }
 
     #[test]
@@ -1301,5 +1820,151 @@ mod tests {
         let next = site.deployment_for(HostScope::NextHost, None).unwrap();
         assert_eq!(next.deployment.id, "dep-1");
         assert!(next.db_version_id.is_none());
+    }
+
+    #[test]
+    fn spa_fallback_is_distinct_and_reserved_paths_match_standalone() {
+        let mut snap = sample_snapshot();
+        let manifest = &mut snap.sites[0].live_deployment.as_mut().unwrap().manifest;
+        manifest.spa_fallback = Some("index.html".to_string());
+
+        assert!(matches!(
+            resolve_static_path(manifest, "/"),
+            StaticResolution::File { ref path, status: 200, .. } if path == "index.html"
+        ));
+        assert!(matches!(
+            resolve_static_path(manifest, "/api/users"),
+            StaticResolution::SpaFallback { ref path, .. } if path == "index.html"
+        ));
+        assert!(matches!(
+            resolve_static_path(manifest, "/assets/missing.js"),
+            StaticResolution::NotFound
+        ));
+
+        assert!(is_reserved_platform_path("/__qorpera"));
+        assert!(is_reserved_platform_path("/__qorpera/member"));
+        assert!(is_reserved_platform_path("/%5f%5fqorpera/inspector.js"));
+        assert!(is_reserved_platform_path("/.qorpera/unlock"));
+        assert!(is_reserved_platform_path("/%2eqorpera/enter"));
+        assert!(!is_reserved_platform_path("/__qorpera_public"));
+        assert!(!is_reserved_platform_path("/api/health"));
+    }
+
+    #[test]
+    fn normalize_host_validates_ports_strictly() {
+        assert_eq!(normalize_host("Example.COM:443").as_deref(), Some("example.com"));
+        assert_eq!(normalize_host("example.com:8080").as_deref(), Some("example.com"));
+        assert_eq!(normalize_host("example.com:65535").as_deref(), Some("example.com"));
+        assert!(normalize_host("example.com:").is_none());
+        assert!(normalize_host("example.com:0").is_none());
+        assert!(normalize_host("example.com:080").is_none());
+        assert!(normalize_host("example.com:abc").is_none());
+        assert!(normalize_host("example.com:99999").is_none());
+        assert!(normalize_host("example.com:80:80").is_none());
+    }
+
+    #[test]
+    fn apply_prebuilt_preserves_consecutive_misses_when_status_unchanged() {
+        let snap = sample_snapshot();
+        let mut table = RouteTable::from_snapshot(snap.clone());
+        assert!(table.update_domain_check("dom-1", DomainStatus::TlsActive, false));
+        assert!(table.update_domain_check("dom-1", DomainStatus::TlsActive, false));
+        let before = table
+            .custom_domains()
+            .into_iter()
+            .find(|d| d.id == "dom-1")
+            .unwrap();
+        assert_eq!(before.consecutive_misses, 2);
+
+        table.apply_snapshot(snap.clone());
+        let after_same = table
+            .custom_domains()
+            .into_iter()
+            .find(|d| d.id == "dom-1")
+            .unwrap();
+        assert_eq!(after_same.status, DomainStatus::TlsActive);
+        assert_eq!(after_same.consecutive_misses, 2);
+
+        let mut moved_snap = snap;
+        moved_snap.custom_domains[0].status = DomainStatus::Moved;
+        moved_snap.custom_domains[0].consecutive_misses = 0;
+        table.apply_snapshot(moved_snap);
+        let after_changed = table
+            .custom_domains()
+            .into_iter()
+            .find(|d| d.id == "dom-1")
+            .unwrap();
+        assert_eq!(after_changed.status, DomainStatus::Moved);
+        assert_eq!(after_changed.consecutive_misses, 0);
+    }
+
+    #[test]
+    fn precompiles_manifest_custom_headers_per_deployment() {
+        let table = RouteTable::from_snapshot(sample_snapshot());
+        let rules = table.compiled_headers_for("dep-1").unwrap();
+        assert_eq!(rules.len(), 1);
+        assert!(rules[0].matches_path("/index.html"));
+        assert!(rules[0].matches_path("index.html"));
+        let pub_hdrs = rules[0].headers(true);
+        let priv_hdrs = rules[0].headers(false);
+        assert!(pub_hdrs.iter().any(|(k, _)| k.as_str() == "cache-control"));
+        assert!(!priv_hdrs.iter().any(|(k, _)| k.as_str() == "cache-control"));
+        assert!(priv_hdrs.iter().any(|(k, v)| k.as_str() == "x-custom" && v == "ok"));
+    }
+
+    #[test]
+    fn resolve_static_path_falls_through_missing_rewrite_and_unsafe_redirect() {
+        let mut files = HashMap::new();
+        files.insert(
+            "index.html".to_string(),
+            ManifestFile {
+                sha256: "a".repeat(64),
+                bytes: 10,
+                content_type: "text/html".to_string(),
+                immutable: false,
+            },
+        );
+        let manifest = SiteManifest {
+            files,
+            redirects: vec![
+                RedirectRule {
+                    from: "/app/*".to_string(),
+                    to: "/app/:splat.html".to_string(),
+                    status: 200,
+                },
+                RedirectRule {
+                    from: "/app/*".to_string(),
+                    to: "/index.html".to_string(),
+                    status: 200,
+                },
+                RedirectRule {
+                    from: "/go".to_string(),
+                    to: "//evil.example/phish".to_string(),
+                    status: 301,
+                },
+                RedirectRule {
+                    from: "/go".to_string(),
+                    to: "/safe".to_string(),
+                    status: 301,
+                },
+            ],
+            headers: Vec::new(),
+            spa_fallback: None,
+            not_found_page: None,
+        };
+        match resolve_static_path(&manifest, "/app/dashboard") {
+            StaticResolution::File { path, status, .. } => {
+                assert_eq!(path.as_ref(), "index.html");
+                assert_eq!(status, 200);
+            }
+            other => panic!("expected SPA fallback file, got {other:?}"),
+        }
+        match resolve_static_path(&manifest, "/go") {
+            StaticResolution::Redirect { status, location } => {
+                assert_eq!(status, 301);
+                assert_eq!(location, "/safe");
+            }
+            other => panic!("expected safe fallback redirect, got {other:?}"),
+        }
     }
 }

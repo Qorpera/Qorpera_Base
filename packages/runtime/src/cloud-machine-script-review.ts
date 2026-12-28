@@ -417,7 +417,7 @@ function quote(text: string): string {
 const READ_MARK = "QORPERA-REVIEW-READ";
 
 export function cloudScriptReadProgram(paths: readonly string[]): string {
-	return `echo ${READ_MARK}; { for f in ${paths.map(quote).join(" ")}; do if [ ! -e "$f" ]; then echo M; elif [ ! -f "$f" ] || [ ! -r "$f" ]; then echo X; else s=$(stat -c %s -- "$f") || s=0; if [ "$s" -gt ${CLOUD_SCRIPT_FILE_BYTES} ]; then echo "L $s"; else echo "F $s"; base64 -w 0 < "$f"; echo; fi; fi; done; } 2>/dev/null`;
+	return `echo ${READ_MARK}; { for f in ${paths.map(quote).join(" ")}; do if [ ! -e "$f" ]; then echo M; elif [ ! -f "$f" ] || [ ! -r "$f" ]; then echo X; elif ! s=$(stat -c %s -- "$f" || stat -f %z -- "$f"); then echo X; elif [ "$s" -gt ${CLOUD_SCRIPT_FILE_BYTES} ]; then echo "L $s"; elif ! b=$(base64 -w 0 < "$f"); then echo X; else echo "F $s"; printf '%s\\n' "$b"; fi; done; } 2>/dev/null`;
 }
 
 export type CloudScriptEntry =
@@ -461,11 +461,11 @@ export function parseCloudScriptRead(output: string, files: readonly CloudComman
 			});
 			continue;
 		}
-		if (kind !== "F" || head.length < 3) throw new Error("Script read differs");
+		if (kind !== "F" || head.length < 3 || !Number.isSafeInteger(size) || size < 0 || size > CLOUD_SCRIPT_FILE_BYTES)
+			throw new Error("Script read differs");
 		const encoded = lines[at++] ?? "";
 		const bytes = Buffer.from(encoded, "base64");
-		if (bytes.toString("base64") !== encoded || bytes.length > CLOUD_SCRIPT_FILE_BYTES)
-			throw new Error("Script read differs");
+		if (bytes.toString("base64") !== encoded || bytes.length !== size) throw new Error("Script read differs");
 		let text: string;
 		try {
 			text = UTF8.decode(bytes);

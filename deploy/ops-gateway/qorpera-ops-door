@@ -1,0 +1,119 @@
+#!/bin/bash
+set -euo pipefail
+set +x
+umask 077
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+UNIT=qorpera-ops-tunnel.service
+STORE=/etc/credstore.encrypted
+SEALED=$STORE/qorpera-ops-tunnel
+SEALED_WITH=/var/lib/qorpera-ops-door/sealed-with
+
+cannot_start() {
+	[[ -s ${SEALED} ]] || return 1
+	local active sub
+	active=$(systemctl show -p ActiveState --value "${UNIT}" 2>/dev/null || true)
+	sub=$(systemctl show -p SubState --value "${UNIT}" 2>/dev/null || true)
+	[[ ${active} == failed || ${sub} == auto-restart ]] || return 1
+	echo "the connector cannot start: the sealed token may no longer open on this host; run token again, then on"
+}
+
+if [[ ${EUID} -ne 0 ]]; then
+	echo "run it as root (sudo -n)" >&2
+	exit 1
+fi
+
+case "${1:-}:$#" in
+token:1)
+	line=""
+	if [[ -t 0 ]]; then
+		read -r -s -p "Paste the tunnel's install command or its token (nothing shows), then Enter: " line || true
+		echo >&2
+	else
+		IFS= read -r line || true
+	fi
+	token=""
+	if [[ ${line} =~ (eyJ[A-Za-z0-9+/=_-]{40,4096}) ]]; then token=${BASH_REMATCH[1]}; fi
+	line=""
+	[[ x =~ x ]]
+	if [[ -z ${token} ]]; then
+		echo "that is not a tunnel token; nothing written" >&2
+		exit 2
+	fi
+	install -d -o root -g root -m 0700 "${STORE}" "${SEALED_WITH%/*}"
+	# WHY: Serialize token sealing and atomic renames under one lock so concurrent runs cannot race.
+	exec 9>"${SEALED_WITH%/*}/.lock"
+	flock 9
+	tmp_dir=$(mktemp -d "${STORE}/.seal.XXXXXX")
+	sealed_tmp="${tmp_dir}/token"
+	with_tmp=""
+	trap 'rm -rf -- "${tmp_dir}" "${with_tmp}"' EXIT
+	seal() { rm -f -- "${sealed_tmp}" && printf %s "${token}" | systemd-creds encrypt "$@" --name=token - "${sealed_tmp}" 2>&1; }
+	if systemd-creds has-tpm2 >/dev/null 2>&1 && said=$(seal --with-key=host+tpm2 --tpm2-pcrs=); then
+		key=host+tpm2
+	elif said=$(seal --with-key=host); then
+		key=host
+	else
+		token=""
+		rm -rf -- "${tmp_dir}"
+		echo "the token could not be sealed; nothing written (systemd-creds said: ${said})" >&2
+		exit 1
+	fi
+	token=""
+	chmod 0600 "${sealed_tmp}"
+	mv -f -- "${sealed_tmp}" "${SEALED}"
+	with_tmp=$(mktemp "${SEALED_WITH}.new.XXXXXX")
+	printf '%s\n' "${key}" >"${with_tmp}"
+	mv -f -- "${with_tmp}" "${SEALED_WITH}"
+	rm -rf -- "${tmp_dir}"
+	trap - EXIT
+	echo "written"
+	if systemctl is-active --quiet "${UNIT}"; then systemctl --quiet restart "${UNIT}"; fi
+	;;
+on:1)
+	if [[ ! -s ${SEALED} ]]; then
+		echo "no token sealed (qorpera-ops-door token first)" >&2
+		exit 2
+	fi
+	systemctl --quiet unmask "${UNIT}" >/dev/null 2>&1 || true
+	systemctl --quiet reset-failed "${UNIT}" >/dev/null 2>&1 || true
+	systemctl --quiet enable "${UNIT}"
+	if ! systemctl is-active --quiet "${UNIT}"; then systemctl --quiet restart "${UNIT}"; fi
+	# WHY: Bound readiness polling to 30 s wall-clock time and stop early if the unit fails.
+	deadline=$((SECONDS + 30))
+	while (( SECONDS < deadline )); do
+		if curl -fsS --max-time 2 -o /dev/null http://127.0.0.1:20243/ready 2>/dev/null; then
+			echo "on"
+			exit 0
+		fi
+		[[ $(systemctl show -p ActiveState --value "${UNIT}" 2>/dev/null || true) == failed ]] && break
+		(( SECONDS < deadline )) && sleep 1
+	done
+	if ! cannot_start >&2; then
+		echo "started, but not connected after 30 s: $(systemctl is-active "${UNIT}" 2>/dev/null || true); see status, or off" >&2
+	fi
+	exit 3
+	;;
+off:1)
+	systemctl --quiet disable --now "${UNIT}" >/dev/null 2>&1 || true
+	systemctl --quiet mask "${UNIT}"
+	echo "off"
+	;;
+status:1)
+	state=$(systemctl is-active "${UNIT}" 2>/dev/null || true)
+	if curl -fsS --max-time 2 -o /dev/null http://127.0.0.1:20243/ready 2>/dev/null; then ready=ready; else ready=not-ready; fi
+	sealed=none
+	if [[ -s ${SEALED} ]]; then
+		case $(cat -- "${SEALED_WITH}" 2>/dev/null || true) in
+		host) sealed="sealed (host key)" ;;
+		host+tpm2) sealed="sealed (host key + tpm)" ;;
+		*) sealed="sealed (key not recorded)" ;;
+		esac
+	fi
+	echo "${UNIT} ${state:-unknown}, connector ${ready}, token ${sealed}"
+	cannot_start || true
+	;;
+*)
+	echo "usage: qorpera-ops-door token|on|off|status" >&2
+	exit 64
+	;;
+esac

@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { isDeepStrictEqual } from "node:util";
+import { SHA256_HEX_PATTERN as SHA256 } from "@qorpera/contracts";
 import { ObjectDependencyError, readBoundedIncomingBody } from "./dependency.ts";
 import type {
 	MemberCompanyAuthority,
@@ -11,22 +12,6 @@ import { UUID } from "./native-objects.ts";
 import { type FileSystemObjectStore, type VerifiedObjectBytes, verifyObjectBytes } from "./object-store.ts";
 import { PlatformFolderWriter } from "./platform-folder-writer.ts";
 import type { ObjectGatewayReplication } from "./replication.ts";
-
-/*
- * A member's chat images on folder-v2 (supabase/CLIENT-CONTRACT.md "Chat images", migration 20260930260000): each image
- * is a folder file under the conversation's tree root, `<root>/images/<client input id>/<sha256>.<ext>`, which only the
- * platform writes.
- * - `PUT …/upload/<sessionId>/<clientInputId>/<sha256>`: the member's begin (`qorpera_room_image_begin`, with their
- *   token) checks the room, the input and its limits and names the company's folder, and the writer check
- *   (`qorpera_member_folder_writer`, with their token) names the member. The body must be the bytes begun. The gateway
- *   stages them as the platform and saves the file for that member (`qorpera_room_image_commit`, with the service key).
- *   Answers `{sha256, bytes, mediaType}`.
- * - `GET …/input/<sessionId>/<inputId>/<sha256>`: one image of a posted input, for a member who may read the
- *   conversation (`qorpera_room_image_download`, with their token), read by its manifest as the platform, and served
- *   only if the member may still read it after the read.
- * The database's refusals keep their statuses: 42501 is 403, 22023 400, 23505 (another member's input) 409, 54000 (the
- * input's limits) 413, and 55000 (no folder, the file gone, a paused company) 423.
- */
 
 interface AttachmentRpcs {
 	readonly begin: { rpc: MemberCompanyRpc; schema: string; owner: "sessionId" | "surfaceId"; arg: string };
@@ -75,7 +60,6 @@ const ROUTES: Record<string, { readonly upload: boolean; readonly rpcs: Attachme
 
 const MAX_BYTES = 8 * 1024 * 1024;
 const MEDIA = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
-const SHA256 = /^[0-9a-f]{64}$/;
 
 export interface MemberSessionAttachmentOptions {
 	readonly authority: Pick<MemberCompanyAuthority, "member" | "publisher">;
@@ -85,7 +69,6 @@ export interface MemberSessionAttachmentOptions {
 	readonly bodyTimeoutMs?: number;
 }
 
-/** The database's answer: exactly `keys`, with the values the route asked for in `expected`; 503 otherwise. */
 function answer(value: unknown, keys: readonly string[], expected: Record<string, unknown>): Record<string, unknown> {
 	if (!value || typeof value !== "object" || Array.isArray(value)) throw new ObjectDependencyError(503);
 	const item = value as Record<string, unknown>;
@@ -98,14 +81,13 @@ function answer(value: unknown, keys: readonly string[], expected: Record<string
 	return item;
 }
 
-/** An image the download names: its folder, its manifest and an image within the limits; 503 otherwise. */
 function download(
 	value: unknown,
 	rpcs: AttachmentRpcs,
 	sessionId: string,
 	inputId: string,
 	sha256: string,
-): { environmentId: string; manifestSha256: string; bytes: number } {
+): { environmentId: string; manifestSha256: string; bytes: number; mediaType: string } {
 	const item = answer(
 		value,
 		[
@@ -135,11 +117,14 @@ function download(
 		typeof item.path !== "string"
 	)
 		throw new ObjectDependencyError(503);
-	return { environmentId: item.environmentId, manifestSha256: item.manifestSha256, bytes: item.bytes as number };
+	return {
+		environmentId: item.environmentId,
+		manifestSha256: item.manifestSha256,
+		bytes: item.bytes as number,
+		mediaType: item.mediaType,
+	};
 }
 
-/** Upload proof and download authority are separate. Neither a known hash nor an unposted upload gives access to
- * another input's bytes. */
 export async function serveMemberSessionAttachment(
 	request: IncomingMessage,
 	response: ServerResponse,
@@ -213,7 +198,6 @@ export async function serveMemberSessionAttachment(
 			)
 				throw new ObjectDependencyError(503);
 			const environmentId = begun.environmentId;
-			// The commit is the service key's, for the member the database names for this token.
 			const member = memberFolderWriter(
 				await options.authority.member(
 					"qorpera_member_folder_writer",
@@ -266,10 +250,15 @@ export async function serveMemberSessionAttachment(
 				sha256,
 			);
 		const access = await authorize();
-		// The read checks the bytes against the file's hash, which is the URL's.
 		const bytes = await folder.read(
 			access.environmentId,
-			{ manifestSha256: access.manifestSha256, fileSha256: sha256, bytes: access.bytes },
+			{
+				manifestSha256: access.manifestSha256,
+				fileSha256: sha256,
+				bytes: access.bytes,
+				mediaType: access.mediaType,
+				executable: false,
+			},
 			MAX_BYTES,
 			signal,
 		);

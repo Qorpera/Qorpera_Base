@@ -27,7 +27,7 @@ declare
 	r jsonb; v_mapping_version bigint;
 begin
 	perform pg_temp.same(pg_temp.model_of(cofounder),
-		'{"provider":"openai","model":"gpt-6.2-sol","mapping":[{"provider":"openai","model":"gpt-6.2-sol"}]}', 'The seeded Co-Founder');
+		'{"provider":"openai","model":"gpt-6.3-astra","mapping":[{"provider":"openai","model":"gpt-6.3-astra"}]}', 'The seeded Co-Founder');
 	r := pg_temp.commit(pg_temp.owner(), 'model-hire-1', jsonb_build_array(jsonb_build_object('op','new_folder','path','QorperaOS/agents/ada',
 		'contents', jsonb_build_array(jsonb_build_object('path','agent.md','kind','file',
 			'file', pg_temp.stage(pg_temp.model_text(ada, 'Ada', 'gpt-6-sol'))),
@@ -57,7 +57,7 @@ begin
 		pg_temp.version('QorperaOS/agents/ada/agent.md'))));
 	perform pg_temp.expect(r, 1, 'saved');
 	perform pg_temp.same(pg_temp.model_of(ada),
-		'{"provider":"openai","model":"gpt-6.2-sol","mapping":[{"provider":"openai","model":"gpt-6.2-sol"}]}', 'A file without a model');
+		'{"provider":"openai","model":"gpt-6.3-astra","mapping":[{"provider":"openai","model":"gpt-6.3-astra"}]}', 'A file without a model');
 end $$;
 
 -- 2. An owner names an API-key company account as the agent's standing account (it answered 22023 before: the agent had

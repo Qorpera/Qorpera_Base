@@ -519,15 +519,21 @@ it("retains the fence when authority is revoked after reservation but before the
 });
 
 it("withholds a finished effect's result if cloud authority has been revoked", async () => {
-	const f = await fixture();
-	f.perform.mockImplementationOnce(async () => {
-		f.reader.describeToolAuthority.mockRejectedValueOnce(new Error("PRIVATE_RUN_REVOKED"));
-		return { content: { kind: "text", value: "PRIVATE_EFFECT_RESULT" } };
-	});
-	await expect(f.execute()).rejects.toThrow("outcome unconfirmed");
-	expect(f.run.signal.aborted).toBe(true);
-	expect(f.control.completeToolOperation).not.toHaveBeenCalled();
-	expect([...f.ledger.values()][0].state).toBe("executing");
+	const clock = fakeClock();
+	try {
+		const f = await fixture();
+		f.perform.mockImplementationOnce(async () => {
+			clock.now += 2_000;
+			f.reader.describeToolAuthority.mockRejectedValueOnce(new Error("PRIVATE_RUN_REVOKED"));
+			return { content: { kind: "text", value: "PRIVATE_EFFECT_RESULT" } };
+		});
+		await expect(f.execute()).rejects.toThrow("outcome unconfirmed");
+		expect(f.run.signal.aborted).toBe(true);
+		expect(f.control.completeToolOperation).not.toHaveBeenCalled();
+		expect([...f.ledger.values()][0].state).toBe("executing");
+	} finally {
+		clock.restore();
+	}
 });
 
 it("bounds an uncooperative effect and keeps its outcome uncertain", async () => {
@@ -770,30 +776,36 @@ it.each(["succeeded", "proposed"] as const)("preserves %s when subsequent grant 
 });
 
 it("retains canonical completion when the run is revoked only at result release", async () => {
-	const f = await fixture();
-	const observed = observe(f.binding.assignmentId);
-	const complete = f.control.completeToolOperation.getMockImplementation()!;
-	f.control.completeToolOperation.mockImplementationOnce(async (...args) => {
-		const result = await complete(...args);
-		f.reader.describeToolAuthority.mockRejectedValueOnce(new Error("PRIVATE_RUN_REVOKED"));
-		return result;
-	});
-	const span = observed.observability.start("connector");
-	await expect(f.execute({ observation: span })).rejects.toThrow("outcome unconfirmed");
-	expect(span.result).toMatchObject({
-		status: "succeeded",
-		receiptId: f.control.beginToolOperation.mock.calls[0][1].receiptId,
-	});
-	expect(f.run.signal.aborted).toBe(true);
-	await observed.observability.close();
-	expect(observed.rows).toContainEqual(
-		expect.objectContaining({
-			parentAttemptId: span.attemptId,
-			operation: "context_authority",
-			phase: "finish",
-			status: "denied",
-		}),
-	);
+	const clock = fakeClock();
+	try {
+		const f = await fixture();
+		const observed = observe(f.binding.assignmentId);
+		const complete = f.control.completeToolOperation.getMockImplementation()!;
+		f.control.completeToolOperation.mockImplementationOnce(async (...args) => {
+			const result = await complete(...args);
+			clock.now += 2_000;
+			f.reader.describeToolAuthority.mockRejectedValueOnce(new Error("PRIVATE_RUN_REVOKED"));
+			return result;
+		});
+		const span = observed.observability.start("connector");
+		await expect(f.execute({ observation: span })).rejects.toThrow("outcome unconfirmed");
+		expect(span.result).toMatchObject({
+			status: "succeeded",
+			receiptId: f.control.beginToolOperation.mock.calls[0][1].receiptId,
+		});
+		expect(f.run.signal.aborted).toBe(true);
+		await observed.observability.close();
+		expect(observed.rows).toContainEqual(
+			expect.objectContaining({
+				parentAttemptId: span.attemptId,
+				operation: "context_authority",
+				phase: "finish",
+				status: "denied",
+			}),
+		);
+	} finally {
+		clock.restore();
+	}
 });
 
 it("retains a receipt for lost completion and ambiguous cache hits until canonical durable replay", async () => {
@@ -878,10 +890,8 @@ it("names a timeout in the permission check before the receipt as its own child 
 it("names a timeout in the run's own recheck before the receipt, although the run then closes", async () => {
 	const f = await fixture();
 	const observed = observe(f.binding.assignmentId);
-	// A timeout is asked again (control calls, 4 Oct 2026): one that lasts until the run's authority would lapse is the
-	// recheck's answer. Both clocks move together.
 	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-	let now = performance.now();
+	let now = performance.now() + 2_000;
 	const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
 	const span = observed.observability.start("connector");
 	try {
@@ -1537,4 +1547,19 @@ it("sends and compares a folder commit's id in the lower case SQL echoes", async
 		f.execute({ operation: { ...f.operation, logicalOperationKey: "upper", requiresCompanyRevision: true } }),
 	).resolves.toEqual({ kind: "text", value: "saved" });
 	expect(f.control.completeFolderToolOperation.mock.calls[0][1]).toMatchObject({ folderCommitId });
+});
+
+it("avoids redundant serial authority RPCs inside operations.execute when boundary and SQL receipts keep freshness", async () => {
+	const f = await fixture();
+	f.reader.describeToolAuthority.mockClear();
+	const via = viaBoundary(f);
+	try {
+		const res = await via.invoke("call_fast_mut");
+		expect(res.success).toBe(true);
+		expect(f.reader.describeToolAuthority).toHaveBeenCalledTimes(2);
+		expect(f.control.beginToolOperation).toHaveBeenCalledOnce();
+		expect(f.control.completeToolOperation).toHaveBeenCalledOnce();
+	} finally {
+		via.boundary.close();
+	}
 });

@@ -238,7 +238,7 @@ describe("the agent's state", () => {
 		// The fixture's cloud is before 20260930742000.
 		await f.controller.start();
 		await settle();
-		expect(list).toHaveBeenCalledWith(profileA.profileId);
+		expect(list).toHaveBeenCalledWith(profileA.profileId, expect.any(AbortSignal));
 		expect(f.controller.store.get().atComputersUnavailable).toBe(true);
 		f.controller.store.set({ activity: [run()] });
 		expect(f.controller.agentState(staff.id)).toBe("working");

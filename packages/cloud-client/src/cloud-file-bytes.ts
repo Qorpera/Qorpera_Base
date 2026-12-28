@@ -1,8 +1,14 @@
-/** Browser-safe SHA-256 of bytes (Web Crypto), as lowercase hex. */
+export const EMPTY_BYTES_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+const BYTE_TO_HEX = Array.from({ length: 256 }, (_, byte) => byte.toString(16).padStart(2, "0"));
+
 export async function cloudFileBytesSha256(bytes: Uint8Array): Promise<string> {
 	const input = bytes.buffer instanceof ArrayBuffer ? (bytes as Uint8Array<ArrayBuffer>) : new Uint8Array(bytes);
 	const digest = await crypto.subtle.digest("SHA-256", input);
-	return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+	const view = new Uint8Array(digest);
+	let hex = "";
+	for (let i = 0; i < view.length; i++) hex += BYTE_TO_HEX[view[i]!]!;
+	return hex;
 }
 
 const ROUND = new Uint32Array([

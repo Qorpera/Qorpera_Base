@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
+import type { JsonValue } from "@qorpera/contracts";
 import { CloudActionReviewChannel } from "@qorpera/runtime/cloud-action-review";
 import {
 	GeminiCapReachedError,
@@ -12,10 +13,12 @@ import {
 	geminiProviderErrorCode,
 	geminiProviderFailureCode,
 	runCloudGeminiToolSession,
+	stripGeminiGroundingCitations,
 } from "@qorpera/runtime/cloud-gemini-tool-session";
 import { nativeRuntimeFailureMetadata } from "@qorpera/runtime/cloud-native-failure";
 import { type CloudNativeTool, CloudNativeToolBoundary } from "@qorpera/runtime/cloud-native-tool-boundary";
 import type { CloudRuntimeObservability } from "@qorpera/runtime/cloud-runtime-observability";
+import { CLOUD_ASK_MEMBER_PAYLOAD_SCHEMA } from "@qorpera/runtime/cloud-thread-interactions";
 import { cloudRunWorkComposer } from "@qorpera/runtime/memory-tree/run-work";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { nativeToolAuthorityFixture } from "./fixtures/native-tool-authority-fixture.ts";
@@ -110,6 +113,249 @@ describe("geminiFunctionDeclarations schema conversion", () => {
 				},
 				required: ["path"],
 			},
+		});
+	});
+
+	it("preserves multi-variant oneOf/anyOf unions and dynamic map schemas across production tools without sibling fields on anyOf", () => {
+		const assertValidGeminiSchema = (node: Record<string, unknown>, path: string): void => {
+			if ("anyOf" in node) {
+				expect(Object.keys(node), `${path} must only contain anyOf`).toEqual(["anyOf"]);
+				const branches = node.anyOf as Array<Record<string, unknown>>;
+				expect(branches.length, `${path} anyOf should have 2+ branches`).toBeGreaterThanOrEqual(2);
+				branches.forEach((branch, index) => {
+					expect("anyOf" in branch, `${path}.anyOf[${index}] must not nest anyOf`).toBe(false);
+					assertValidGeminiSchema(branch, `${path}.anyOf[${index}]`);
+				});
+				return;
+			}
+			expect(typeof node.type, `${path} must define type`).toBe("string");
+			if (node.properties && typeof node.properties === "object") {
+				for (const [key, child] of Object.entries(node.properties as Record<string, Record<string, unknown>>)) {
+					assertValidGeminiSchema(child, `${path}.properties.${key}`);
+				}
+			}
+			if (node.items && typeof node.items === "object") {
+				assertValidGeminiSchema(node.items as Record<string, unknown>, `${path}.items`);
+			}
+		};
+
+		const declarations = geminiFunctionDeclarations({
+			tools: [
+				{
+					type: "function",
+					name: "ask_member",
+					description: "Ask a member",
+					inputSchema: {
+						type: "object",
+						additionalProperties: false,
+						required: ["surface", "title", "payload"],
+						properties: {
+							surface: { type: "string", enum: ["question", "secret", "takeover", "draft", "github_autosync"] },
+							title: { type: "string" },
+							payload: CLOUD_ASK_MEMBER_PAYLOAD_SCHEMA,
+						},
+					},
+				},
+				{
+					type: "function",
+					name: "manage_routine",
+					description: "Manage a routine",
+					inputSchema: {
+						type: "object",
+						additionalProperties: false,
+						required: ["trigger"],
+						properties: {
+							trigger: {
+								oneOf: [
+									{
+										type: "object",
+										required: ["kind", "timeZone"],
+										properties: { kind: { const: "dynamic" }, timeZone: { type: "string" } },
+									},
+									{
+										type: "object",
+										required: ["kind", "minutes"],
+										properties: {
+											kind: { const: "every" },
+											minutes: { type: "integer", minimum: 5, maximum: 10080 },
+										},
+									},
+									{
+										type: "object",
+										required: ["kind", "database", "timeZone"],
+										properties: {
+											kind: { const: "data_change" },
+											database: { type: "string" },
+											tables: { type: "array", items: { type: "string" } },
+											timeZone: { type: "string" },
+										},
+									},
+								],
+							},
+						},
+					},
+				},
+				{
+					type: "function",
+					name: "app_guide",
+					description: "Read app guides",
+					inputSchema: {
+						type: "object",
+						required: ["about"],
+						properties: {
+							about: {
+								oneOf: [
+									{ type: "string", enum: ["layout", "data", "auth"] },
+									{
+										type: "array",
+										items: { type: "string", enum: ["layout", "data", "auth"] },
+										minItems: 1,
+										maxItems: 6,
+									},
+								],
+							},
+						},
+					},
+				},
+				{
+					type: "function",
+					name: "company_read",
+					description: "Read files",
+					inputSchema: {
+						type: "object",
+						properties: {
+							paths: {
+								type: "array",
+								items: {
+									anyOf: [
+										{ type: "string", minLength: 1 },
+										{
+											type: "object",
+											required: ["path"],
+											properties: {
+												path: { type: "string", minLength: 1 },
+												startLine: { type: "integer", minimum: 1 },
+												endLine: { type: "integer", minimum: 1 },
+											},
+										},
+									],
+								},
+							},
+						},
+					},
+				},
+				{
+					type: "function",
+					name: "table_write",
+					description: "Write table rows",
+					inputSchema: {
+						type: "object",
+						required: ["set", "remove"],
+						properties: {
+							set: {
+								type: "array",
+								items: {
+									type: "object",
+									maxProperties: 64,
+									additionalProperties: {
+										anyOf: [
+											{ type: ["string", "number", "boolean", "null"] },
+											{ type: "array", maxItems: 32, items: { type: "string" } },
+										],
+									},
+								},
+							},
+							remove: {
+								type: "array",
+								items: {
+									type: "object",
+									maxProperties: 64,
+									additionalProperties: { type: ["string", "number", "boolean"] },
+								},
+							},
+						},
+					},
+				},
+				{
+					type: "function",
+					name: "update_reading",
+					description: "Update company reading",
+					inputSchema: {
+						type: "object",
+						properties: {
+							team: {
+								anyOf: [
+									{
+										type: "array",
+										items: {
+											type: "object",
+											required: ["agent", "what", "line"],
+											properties: {
+												agent: { type: "string" },
+												what: { type: "string", enum: ["hire", "keep"] },
+												line: { type: "string" },
+											},
+										},
+									},
+									{
+										type: "object",
+										required: ["none"],
+										properties: { none: { type: "string" } },
+									},
+								],
+							},
+						},
+					},
+				},
+			],
+		});
+
+		const byName = new Map(declarations.map((decl) => [decl.name, decl]));
+		for (const decl of declarations) {
+			assertValidGeminiSchema(decl.parameters as unknown as Record<string, unknown>, decl.name);
+		}
+
+		const askPayload = byName.get("ask_member")?.parameters?.properties?.payload;
+		expect(askPayload?.anyOf).toHaveLength(5);
+		expect(askPayload?.anyOf?.[0]?.properties).toHaveProperty("options");
+		expect(askPayload?.anyOf?.[0]?.required).toEqual(["options"]);
+		expect(askPayload?.anyOf?.[1]?.properties).toHaveProperty("purpose");
+		expect(askPayload?.anyOf?.[2]?.properties).toHaveProperty("instruction");
+		expect(askPayload?.anyOf?.[3]?.properties).toHaveProperty("from");
+		expect(askPayload?.anyOf?.[4]?.properties).toHaveProperty("note");
+
+		const trigger = byName.get("manage_routine")?.parameters?.properties?.trigger;
+		expect(trigger?.anyOf).toHaveLength(3);
+		expect(trigger?.anyOf?.[0]?.properties?.kind).toEqual({ type: "STRING", enum: ["dynamic"] });
+		expect(trigger?.anyOf?.[1]?.properties?.minutes).toEqual({ type: "INTEGER", minimum: 5, maximum: 10080 });
+		expect(trigger?.anyOf?.[2]?.properties?.database).toEqual({ type: "STRING" });
+
+		const about = byName.get("app_guide")?.parameters?.properties?.about;
+		expect(about).toEqual({
+			anyOf: [
+				{ type: "STRING", enum: ["layout", "data", "auth"] },
+				{ type: "ARRAY", items: { type: "STRING", enum: ["layout", "data", "auth"] }, minItems: 1, maxItems: 6 },
+			],
+		});
+
+		const readItems = byName.get("company_read")?.parameters?.properties?.paths?.items;
+		expect(readItems?.anyOf).toHaveLength(2);
+		expect(readItems?.anyOf?.[0]).toEqual({ type: "STRING", minLength: 1 });
+		expect(readItems?.anyOf?.[1]?.properties).toHaveProperty("startLine");
+		expect(readItems?.anyOf?.[1]?.required).toEqual(["path"]);
+
+		const tableSetItem = byName.get("table_write")?.parameters?.properties?.set?.items;
+		expect(tableSetItem?.type).toBe("OBJECT");
+		expect(tableSetItem?.description).toContain("STRING | NUMBER | BOOLEAN | ARRAY<STRING> (maxItems: 32) | null");
+
+		const readingTeam = byName.get("update_reading")?.parameters?.properties?.team;
+		expect(readingTeam?.anyOf).toHaveLength(2);
+		expect(readingTeam?.anyOf?.[0]?.type).toBe("ARRAY");
+		expect(readingTeam?.anyOf?.[0]?.items?.properties?.what).toEqual({ type: "STRING", enum: ["hire", "keep"] });
+		expect(readingTeam?.anyOf?.[1]).toEqual({
+			type: "OBJECT",
+			properties: { none: { type: "STRING" } },
+			required: ["none"],
 		});
 	});
 });
@@ -228,7 +474,7 @@ describe("runCloudGeminiToolSession", () => {
 		expect(result.codexVersion).toBe("gemini-4-neon");
 		expect(recordedViews).toHaveBeenCalledTimes(2);
 		expect(requests).toHaveLength(2);
-		expect(requests[0]?.path).toBe("/v1beta/models/gemini-4-neon:generateContent");
+		expect(requests[0]?.path).toBe("/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse");
 		expect(requests[0]?.apiKeyHeader).toBe(CANARY_KEY);
 		expect(requests[0]?.body.generationConfig).toEqual({ thinkingConfig: { thinkingLevel: "high" } });
 		expect(requests[0]?.body.tools).toEqual([
@@ -578,7 +824,7 @@ describe("runCloudGeminiToolSession", () => {
 									role: "model",
 									parts: [
 										{ thought: true, text: "Thinking about part 1" },
-										{ text: "Checking part 1..." },
+										{ text: `Checking part 1... ${"x".repeat(70_000)}` },
 										{
 											functionCall: { id: "call_1", name: "big_read", args: { part: 1 } },
 											thoughtSignature: "sig-1",
@@ -1106,6 +1352,7 @@ describe("runCloudGeminiToolSession", () => {
 		});
 
 		expect(observed).toEqual([
+			{ kind: "model_turn", status: "succeeded" },
 			{ kind: "model_request", status: "succeeded" },
 			{ kind: "model_request", status: "succeeded" },
 		]);
@@ -1211,7 +1458,7 @@ describe("runCloudGeminiToolSession", () => {
 				expectedCode: "quota_exhausted",
 				expectedDetail: "rate_limited",
 				expectedFailure: "GEMINI_API:QUOTA_EXHAUSTED",
-				expectedAttempts: 3,
+				expectedAttempts: 4,
 			},
 			{
 				status: 503,
@@ -1224,42 +1471,50 @@ describe("runCloudGeminiToolSession", () => {
 				expectedCode: "provider_outage",
 				expectedDetail: "overloaded",
 				expectedFailure: "GEMINI_API:PROVIDER_OUTAGE",
-				expectedAttempts: 3,
+				expectedAttempts: 4,
 			},
 		] as const;
 
-		for (const item of cases) {
-			let attempts = 0;
-			const errorFetch: typeof fetch = async () => {
-				attempts += 1;
-				return new Response(JSON.stringify(item.body), {
-					status: item.status,
-					headers: { "content-type": "application/json" },
-				});
-			};
-			const err = await runCloudGeminiToolSession({
-				boundary: makeBoundary([]),
-				observability,
-				model: "gemini-4-neon",
-				effort: "low",
-				apiKey: CANARY_KEY,
-				apiBaseUrl: "http://127.0.0.1:1",
-				allowLoopback: true,
-				fetch: errorFetch,
-				initialSpendMicrodollars: 0,
-				monthlyCapCents: null,
-				prompt: "Check error classification",
-				signal: AbortSignal.timeout(15_000),
-			}).catch((failure: unknown) => failure);
-			expect(attempts).toBe(item.expectedAttempts);
-			expect(err).toBeInstanceOf(GeminiProviderError);
-			expect(geminiProviderErrorCode(err)).toBe(item.expectedCode);
-			expect(geminiProviderFailureCode(err)).toBe(item.expectedFailure);
-			const diag = geminiProviderDiagnostic(err) ?? "";
-			expect(diag).toContain(`geminiCode=${item.expectedCode}`);
-			if (item.expectedDetail) expect(diag).toContain(`geminiDetail=${item.expectedDetail}`);
-			expect(diag).toContain(`httpStatus=${item.status}`);
-			expect(diag).not.toContain("secret");
+		vi.useFakeTimers();
+		try {
+			for (const item of cases) {
+				let attempts = 0;
+				const controller = new AbortController();
+				const errorFetch: typeof fetch = async () => {
+					attempts += 1;
+					return new Response(JSON.stringify(item.body), {
+						status: item.status,
+						headers: { "content-type": "application/json" },
+					});
+				};
+				const run = runCloudGeminiToolSession({
+					boundary: makeBoundary([]),
+					observability,
+					model: "gemini-4-neon",
+					effort: "low",
+					apiKey: CANARY_KEY,
+					apiBaseUrl: "http://127.0.0.1:1",
+					allowLoopback: true,
+					fetch: errorFetch,
+					initialSpendMicrodollars: 0,
+					monthlyCapCents: null,
+					prompt: "Check error classification",
+					signal: controller.signal,
+				}).catch((failure: unknown) => failure);
+				await vi.advanceTimersByTimeAsync(15_000);
+				const err = await run;
+				expect(attempts).toBe(item.expectedAttempts);
+				expect(err).toBeInstanceOf(GeminiProviderError);
+				expect(geminiProviderErrorCode(err)).toBe(item.expectedCode);
+				expect(geminiProviderFailureCode(err)).toBe(item.expectedFailure);
+				const diag = geminiProviderDiagnostic(err) ?? "";
+				expect(diag).toContain(`geminiCode=${item.expectedCode}`);
+				if (item.expectedDetail) expect(diag).toContain(`geminiDetail=${item.expectedDetail}`);
+				expect(diag).toContain(`httpStatus=${item.status}`);
+				expect(diag).not.toContain("secret");
+			}
+		} finally {
+			vi.useRealTimers();
 		}
 	});
 
@@ -1344,6 +1599,798 @@ describe("runCloudGeminiToolSession", () => {
 			expect(attempts).toBe(2);
 			await vi.advanceTimersByTimeAsync(1);
 			expect(attempts).toBe(3);
+
+			const result = await run;
+			expect(result.codexVersion).toBe("gemini-4-neon");
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("parses SSE streams incrementally, assembles split UTF-8 text/thoughts/tool calls, and emits live message_composition", async () => {
+		const observed: Array<{
+			operation: string;
+			phase: "start" | "finish";
+			status?: string;
+			parentAttemptId?: string;
+			logicalOperationSha256?: string;
+		}> = [];
+		let attemptCounter = 0;
+		const observability = {
+			start: (operation: string, opts?: { logicalOperationSha256?: string; parentAttemptId?: string }) => {
+				const attemptId = `attempt-${++attemptCounter}`;
+				observed.push({
+					operation,
+					phase: "start",
+					parentAttemptId: opts?.parentAttemptId,
+					logicalOperationSha256: opts?.logicalOperationSha256,
+				});
+				return {
+					attemptId,
+					finish: (status: string) => {
+						observed.push({
+							operation,
+							phase: "finish",
+							status,
+							parentAttemptId: opts?.parentAttemptId,
+							logicalOperationSha256: opts?.logicalOperationSha256,
+						});
+					},
+				};
+			},
+		} as unknown as CloudRuntimeObservability;
+
+		const executeLookup = vi.fn<CloudNativeTool["execute"]>(async () => ({
+			kind: "text",
+			value: "Q4 revenue is 420k",
+		}));
+		const boundary = makeBoundary([
+			{
+				name: "lookup_metric",
+				description: "Lookup a metric",
+				source: "company_file",
+				inputSchema: {
+					type: "object",
+					additionalProperties: false,
+					properties: { key: { type: "string" } },
+					required: ["key"],
+				},
+				parseArguments: (args) => args,
+				execute: executeLookup,
+			},
+		]);
+
+		let sawCompositionMidStream = false;
+		let releaseSecondTextChunk!: () => void;
+		const secondChunkGate = new Promise<void>((resolve) => {
+			releaseSecondTextChunk = resolve;
+		});
+		const seenUrls: string[] = [];
+		const seenBodies: Array<Record<string, unknown>> = [];
+		let callCount = 0;
+		const sseFetch: typeof fetch = async (input, init) => {
+			seenUrls.push(String(input));
+			seenBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+			callCount += 1;
+			const enc = new TextEncoder();
+			if (callCount === 1) {
+				// WHY: Thought-only + tool-call turn must preserve thoughtSignature verbatim without emitting message_composition.
+				const frames = [
+					`: keepalive\n\n`,
+					`data: ${JSON.stringify({
+						candidates: [{ content: { role: "model", parts: [{ thought: true, text: "Need to " }] } }],
+						usageMetadata: { promptTokenCount: 1000 },
+					})}\n\n`,
+					`data: ${JSON.stringify({
+						candidates: [
+							{
+								content: {
+									role: "model",
+									parts: [
+										{ thought: true, text: "check metric", thoughtSignature: "sig-thought-1" },
+										{
+											functionCall: { id: "call_sse_1", name: "lookup_metric", args: { key: "rev" } },
+											thoughtSignature: "sig-call-1",
+										},
+									],
+								},
+								finishReason: "STOP",
+							},
+						],
+						usageMetadata: { promptTokenCount: 1000, candidatesTokenCount: 30, thoughtsTokenCount: 20 },
+					})}\n\n`,
+				];
+				const stream = new ReadableStream<Uint8Array>({
+					start(controller) {
+						for (const frame of frames) controller.enqueue(enc.encode(frame));
+						controller.close();
+					},
+				});
+				return new Response(stream, {
+					status: 200,
+					headers: { "content-type": "text/event-stream; charset=utf-8" },
+				});
+			}
+
+			// WHY: Split a multi-byte UTF-8 character across chunks and gate the final chunk to prove message_composition starts live.
+			const euroFrame = enc.encode(
+				`data: ${JSON.stringify({
+					candidates: [{ content: { role: "model", parts: [{ text: "Revenue €" }] } }],
+					usageMetadata: { promptTokenCount: 1200 },
+				})}\n\n`,
+			);
+			const euroIdx = euroFrame.indexOf(0xe2);
+			const firstHalf = euroFrame.slice(0, euroIdx + 1);
+			const secondHalf = euroFrame.slice(euroIdx + 1);
+			const finalFrame = enc.encode(
+				`data: ${JSON.stringify({
+					candidates: [
+						{
+							content: { role: "model", parts: [{ text: "420k." }] },
+							finishReason: "STOP",
+							groundingMetadata: { webSearchQueries: ["q4 revenue"] },
+						},
+					],
+					usageMetadata: {
+						promptTokenCount: 1200,
+						cachedContentTokenCount: 400,
+						candidatesTokenCount: 25,
+						thoughtsTokenCount: 5,
+					},
+				})}\n\n`,
+			);
+			const stream = new ReadableStream<Uint8Array>({
+				async start(controller) {
+					controller.enqueue(firstHalf);
+					controller.enqueue(secondHalf);
+					await secondChunkGate;
+					controller.enqueue(finalFrame);
+					controller.close();
+				},
+			});
+			return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });
+		};
+
+		const usageCalls: GeminiToolSessionUsage[] = [];
+		const runPromise = runCloudGeminiToolSession({
+			boundary,
+			observability,
+			model: "gemini-4-neon",
+			effort: "high",
+			apiKey: CANARY_KEY,
+			apiBaseUrl: "http://127.0.0.1:1",
+			allowLoopback: true,
+			fetch: sseFetch,
+			initialSpendMicrodollars: 0,
+			monthlyCapCents: null,
+			prompt: "What is Q4 revenue?",
+			onUsage: async (usage) => {
+				usageCalls.push(usage);
+				return { monthSpendMicrodollars: 0, monthlyCapCents: null, capReached: false };
+			},
+			signal: AbortSignal.timeout(10_000),
+		});
+
+		await vi.waitFor(() => {
+			if (observed.some((row) => row.operation === "message_composition" && row.phase === "start")) {
+				sawCompositionMidStream = true;
+			}
+			expect(sawCompositionMidStream).toBe(true);
+		});
+		// WHY: While the SSE stream is still open, message_composition must be started and not yet finished.
+		expect(observed.filter((row) => row.operation === "message_composition")).toHaveLength(1);
+		releaseSecondTextChunk();
+
+		const result = await runPromise;
+		expect(result.toolCalls).toBe(1);
+		expect(seenUrls).toEqual([
+			"http://127.0.0.1:1/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse",
+			"http://127.0.0.1:1/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse",
+		]);
+		expect(usageCalls).toEqual([
+			{ inputTokens: 1000, cachedTokens: 0, outputTokens: 50 },
+			{ inputTokens: 2200, cachedTokens: 400, outputTokens: 80 },
+		]);
+
+		const secondTurnContents = seenBodies[1]?.contents as Array<{
+			role: string;
+			parts: Array<Record<string, unknown>>;
+		}>;
+		expect(secondTurnContents[1]?.parts).toEqual([
+			{ thought: true, text: "Need to check metric", thoughtSignature: "sig-thought-1" },
+			{
+				functionCall: { id: "call_sse_1", name: "lookup_metric", args: { key: "rev" } },
+				thoughtSignature: "sig-call-1",
+			},
+		]);
+
+		const compositions = observed.filter((row) => row.operation === "message_composition");
+		expect(compositions).toHaveLength(2);
+		expect(compositions[0]).toMatchObject({ operation: "message_composition", phase: "start" });
+		expect(compositions[1]).toMatchObject({
+			operation: "message_composition",
+			phase: "finish",
+			status: "succeeded",
+			logicalOperationSha256: compositions[0]?.logicalOperationSha256,
+			parentAttemptId: compositions[0]?.parentAttemptId,
+		});
+	});
+
+	it("handles SSE errors: retries mid-stream disconnect, fails closed on malformed JSON, byte limit, and in-stream error frames", async () => {
+		const enc = new TextEncoder();
+
+		let disconnectAttempts = 0;
+		const disconnectResult = await runCloudGeminiToolSession({
+			boundary: makeBoundary([]),
+			model: "gemini-4-neon",
+			effort: "low",
+			apiKey: CANARY_KEY,
+			apiBaseUrl: "http://127.0.0.1:1",
+			allowLoopback: true,
+			fetch: async () => {
+				disconnectAttempts += 1;
+				if (disconnectAttempts === 1) {
+					const broken = new ReadableStream<Uint8Array>({
+						start(controller) {
+							controller.enqueue(
+								enc.encode(
+									`data: ${JSON.stringify({ candidates: [{ content: { role: "model", parts: [{ text: "Part" }] } }] })}\n\n`,
+								),
+							);
+							controller.error(new Error("stream reset"));
+						},
+					});
+					return new Response(broken, { status: 200, headers: { "content-type": "text/event-stream" } });
+				}
+				return new Response(
+					`data: ${JSON.stringify({
+						candidates: [{ content: { role: "model", parts: [{ text: "Recovered." }] } }],
+						usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5 },
+					})}`,
+					{ status: 200, headers: { "content-type": "text/event-stream" } },
+				);
+			},
+			initialSpendMicrodollars: 0,
+			monthlyCapCents: null,
+			prompt: "Recover from SSE drop",
+			signal: AbortSignal.timeout(10_000),
+		});
+		expect(disconnectAttempts).toBe(2);
+		expect(disconnectResult.fencedRequests).toBe(1);
+
+		let malformedAttempts = 0;
+		const malformedErr = await runCloudGeminiToolSession({
+			boundary: makeBoundary([]),
+			model: "gemini-4-neon",
+			effort: "low",
+			apiKey: CANARY_KEY,
+			apiBaseUrl: "http://127.0.0.1:1",
+			allowLoopback: true,
+			fetch: async () => {
+				malformedAttempts += 1;
+				return new Response("data: {not-valid-json\n\n", {
+					status: 200,
+					headers: { "content-type": "text/event-stream" },
+				});
+			},
+			initialSpendMicrodollars: 0,
+			monthlyCapCents: null,
+			prompt: "Malformed SSE",
+			signal: AbortSignal.timeout(10_000),
+		}).catch((failure: unknown) => failure);
+		expect(malformedAttempts).toBe(1);
+		expect(nativeRuntimeFailureMetadata(malformedErr)).toMatchObject({ category: "provider_failed" });
+
+		let streamErrAttempts = 0;
+		const streamErr = await runCloudGeminiToolSession({
+			boundary: makeBoundary([]),
+			model: "gemini-4-neon",
+			effort: "low",
+			apiKey: CANARY_KEY,
+			apiBaseUrl: "http://127.0.0.1:1",
+			allowLoopback: true,
+			fetch: async () => {
+				streamErrAttempts += 1;
+				return new Response(
+					`data: ${JSON.stringify({
+						error: { code: 403, status: "PERMISSION_DENIED", details: [{ reason: "BILLING_DISABLED" }] },
+					})}\n\n`,
+					{ status: 200, headers: { "content-type": "text/event-stream" } },
+				);
+			},
+			initialSpendMicrodollars: 0,
+			monthlyCapCents: null,
+			prompt: "In-stream error",
+			signal: AbortSignal.timeout(10_000),
+		}).catch((failure: unknown) => failure);
+		expect(streamErrAttempts).toBe(1);
+		expect(streamErr).toBeInstanceOf(GeminiProviderError);
+		expect(geminiProviderErrorCode(streamErr)).toBe("billing_required");
+
+		let oversizedAttempts = 0;
+		const oversizedErr = await runCloudGeminiToolSession({
+			boundary: makeBoundary([]),
+			model: "gemini-4-neon",
+			effort: "low",
+			apiKey: CANARY_KEY,
+			apiBaseUrl: "http://127.0.0.1:1",
+			allowLoopback: true,
+			fetch: async () => {
+				oversizedAttempts += 1;
+				let sent = 0;
+				const huge = new ReadableStream<Uint8Array>({
+					pull(controller) {
+						if (sent >= 17 * 1024 * 1024) {
+							controller.close();
+							return;
+						}
+						const chunk = new Uint8Array(1024 * 1024).fill(0x20);
+						sent += chunk.byteLength;
+						controller.enqueue(chunk);
+					},
+				});
+				return new Response(huge, { status: 200, headers: { "content-type": "text/event-stream" } });
+			},
+			initialSpendMicrodollars: 0,
+			monthlyCapCents: null,
+			prompt: "Oversized SSE",
+			signal: AbortSignal.timeout(10_000),
+		}).catch((failure: unknown) => failure);
+		expect(oversizedAttempts).toBe(1);
+		expect(nativeRuntimeFailureMetadata(oversizedErr)).toMatchObject({ category: "provider_failed" });
+	});
+
+	it("instructs against inline grounding citations and strips them from send_message and ask_member", async () => {
+		expect(
+			stripGeminiGroundingCitations(
+				"IKEA Kreativ is locked to IKEA's catalog [1.1.3, 1.1.4]. One store [1.1.4], and 3D [1.1.4, 1.1.5]. Pro tiers cost $14-$127 [1.2.5, 1.2.9].",
+			),
+		).toBe("IKEA Kreativ is locked to IKEA's catalog. One store, and 3D. Pro tiers cost $14-$127.");
+		expect(
+			stripGeminiGroundingCitations("Release [1.2.3] adds `[1.1.3, 1.1.4]` and [1.1.4](https://example.com)"),
+		).toBe("Release adds `[1.1.3, 1.1.4]` and [1.1.4](https://example.com)");
+		expect(stripGeminiGroundingCitations("## [1.2.3]\n- [1.2.4] Fixed bug")).toBe("## [1.2.3]\n- [1.2.4] Fixed bug");
+		expect(stripGeminiGroundingCitations("Summary [1.2].")).toBe("Summary [1.2].");
+		expect(stripGeminiGroundingCitations("Adjacent [1.1.3] [1.1.4]. Next.")).toBe("Adjacent. Next.");
+		expect(stripGeminiGroundingCitations("Summary [1.2] and detail [2.4, 3.1].", true)).toBe("Summary and detail.");
+
+		const sentMessages: JsonValue[] = [];
+		const askMessages: JsonValue[] = [];
+		const sendTool: CloudNativeTool = {
+			name: "send_message",
+			description: "Send message to the user",
+			source: "runtime",
+			inputSchema: {
+				type: "object",
+				additionalProperties: false,
+				properties: { text: { type: "string" } },
+				required: ["text"],
+			},
+			parseArguments: (args) => args,
+			execute: vi.fn<CloudNativeTool["execute"]>(async (args) => {
+				sentMessages.push(args);
+				return { kind: "text", value: "ok" };
+			}),
+		};
+		const askTool: CloudNativeTool = {
+			name: "ask_member",
+			description: "Ask a company member",
+			source: "runtime",
+			inputSchema: {
+				type: "object",
+				additionalProperties: false,
+				properties: { text: { type: "string" } },
+				required: ["text"],
+			},
+			parseArguments: (args) => args,
+			execute: vi.fn<CloudNativeTool["execute"]>(async (args) => {
+				askMessages.push(args);
+				return { kind: "text", value: "asked" };
+			}),
+		};
+		const seenBodies: Record<string, unknown>[] = [];
+		let turn = 0;
+		const { baseUrl } = await startMockGemini((req) => {
+			seenBodies.push(req.body);
+			turn += 1;
+			if (turn === 1) {
+				return {
+					body: {
+						candidates: [
+							{
+								content: {
+									role: "model",
+									parts: [
+										{
+											functionCall: {
+												id: "call_send",
+												name: "send_message",
+												args: {
+													text: "On the consumer side, IKEA Kreativ uses one catalog [1.1.3, 1.1.4]. One store [1.1.4], and stagers pay every week [1.2].",
+												},
+											},
+										},
+									],
+								},
+								groundingMetadata: { webSearchQueries: ["ikea kreativ"] },
+								finishReason: "STOP",
+							},
+						],
+						usageMetadata: { promptTokenCount: 20, candidatesTokenCount: 15 },
+					},
+				};
+			}
+			if (turn === 2) {
+				return {
+					body: {
+						candidates: [
+							{
+								content: {
+									role: "model",
+									parts: [
+										{
+											functionCall: {
+												id: "call_ask",
+												name: "ask_member",
+												args: { text: "Should we prioritize pros [1.2.5, 1.2.9]?" },
+											},
+										},
+									],
+								},
+								finishReason: "STOP",
+							},
+						],
+						usageMetadata: { promptTokenCount: 25, candidatesTokenCount: 10 },
+					},
+				};
+			}
+			return {
+				body: {
+					candidates: [{ content: { role: "model", parts: [{ text: "Done." }] }, finishReason: "STOP" }],
+					usageMetadata: { promptTokenCount: 30, candidatesTokenCount: 3 },
+				},
+			};
+		});
+
+		await runCloudGeminiToolSession({
+			boundary: makeBoundary([sendTool, askTool]),
+			model: "gemini-4-neon",
+			effort: "low",
+			apiKey: CANARY_KEY,
+			apiBaseUrl: baseUrl,
+			allowLoopback: true,
+			initialSpendMicrodollars: 0,
+			monthlyCapCents: null,
+			prompt: "Compare consumer vs pro markets",
+			runtimeInstructions: "Be concise.",
+			signal: AbortSignal.timeout(10_000),
+		});
+
+		const sysParts = (
+			(seenBodies[0]?.systemInstruction as { parts?: Array<{ text?: string }> } | undefined)?.parts ?? []
+		)
+			.map((p) => p.text ?? "")
+			.join("\n");
+		expect(sysParts).toContain("never include inline bracketed citation markers");
+		expect(sentMessages).toEqual([
+			{ text: "On the consumer side, IKEA Kreativ uses one catalog. One store, and stagers pay every week." },
+		]);
+		expect(askMessages).toEqual([{ text: "Should we prioritize pros?" }]);
+
+		const ungroundedSent: JsonValue[] = [];
+		const ungroundedSendTool: CloudNativeTool = {
+			...sendTool,
+			execute: vi.fn<CloudNativeTool["execute"]>(async (args) => {
+				ungroundedSent.push(args);
+				return { kind: "text", value: "ok" };
+			}),
+		};
+		let ungroundedTurn = 0;
+		const ungroundedMock = await startMockGemini(() => {
+			ungroundedTurn += 1;
+			if (ungroundedTurn === 1) {
+				return {
+					body: {
+						candidates: [
+							{
+								content: {
+									role: "model",
+									parts: [
+										{ executableCode: { language: "PYTHON", code: "print(1)" } },
+										{
+											functionCall: {
+												id: "call_ip",
+												name: "send_message",
+												args: { text: "The staging box is [10.0.0.5]." },
+											},
+										},
+									],
+								},
+								finishReason: "STOP",
+							},
+						],
+						usageMetadata: { promptTokenCount: 15, candidatesTokenCount: 8 },
+					},
+				};
+			}
+			return {
+				body: {
+					candidates: [{ content: { role: "model", parts: [{ text: "Done." }] }, finishReason: "STOP" }],
+					usageMetadata: { promptTokenCount: 20, candidatesTokenCount: 3 },
+				},
+			};
+		});
+		await runCloudGeminiToolSession({
+			boundary: makeBoundary([ungroundedSendTool]),
+			model: "gemini-4-neon",
+			effort: "low",
+			apiKey: CANARY_KEY,
+			apiBaseUrl: ungroundedMock.baseUrl,
+			allowLoopback: true,
+			initialSpendMicrodollars: 0,
+			monthlyCapCents: null,
+			prompt: "Report staging IP",
+			runtimeInstructions: "Be concise.",
+			signal: AbortSignal.timeout(10_000),
+		});
+		expect(ungroundedSent).toEqual([{ text: "The staging box is [10.0.0.5]." }]);
+	});
+
+	it("deduplicates duplicate and cross-turn provider call IDs without failing fencing", async () => {
+		const seenArgs: JsonValue[] = [];
+		const boundary = makeBoundary([
+			{
+				name: "echo_step",
+				description: "Echo step",
+				source: "company_file",
+				parallelRead: true,
+				inputSchema: {
+					type: "object",
+					additionalProperties: false,
+					properties: { n: { type: "integer" } },
+					required: ["n"],
+				},
+				parseArguments: (args) => args,
+				execute: async (args) => {
+					seenArgs.push(args);
+					return { kind: "text", value: `step-${(args as { n: number }).n}` };
+				},
+			},
+		]);
+
+		let turn = 0;
+		const { baseUrl, requests } = await startMockGemini(() => {
+			turn += 1;
+			if (turn === 1) {
+				return {
+					body: {
+						candidates: [
+							{
+								content: {
+									role: "model",
+									parts: [
+										{ functionCall: { id: "dup_id", name: "echo_step", args: { n: 1 } } },
+										{ functionCall: { id: "dup_id", name: "echo_step", args: { n: 2 } } },
+									],
+								},
+							},
+						],
+						usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 20 },
+					},
+				};
+			}
+			if (turn === 2) {
+				return {
+					body: {
+						candidates: [
+							{
+								content: {
+									role: "model",
+									parts: [{ functionCall: { id: "dup_id", name: "echo_step", args: { n: 3 } } }],
+								},
+							},
+						],
+						usageMetadata: { promptTokenCount: 120, candidatesTokenCount: 10 },
+					},
+				};
+			}
+			return {
+				body: {
+					candidates: [{ content: { role: "model", parts: [{ text: "All three done." }] } }],
+					usageMetadata: { promptTokenCount: 150, candidatesTokenCount: 10 },
+				},
+			};
+		});
+
+		const result = await runCloudGeminiToolSession({
+			boundary,
+			model: "gemini-4-neon",
+			effort: "low",
+			apiKey: CANARY_KEY,
+			apiBaseUrl: baseUrl,
+			allowLoopback: true,
+			initialSpendMicrodollars: 0,
+			monthlyCapCents: null,
+			prompt: "Run duplicate IDs",
+			signal: AbortSignal.timeout(10_000),
+		});
+
+		expect(result.toolCalls).toBe(3);
+		expect(seenArgs).toEqual([{ n: 1 }, { n: 2 }, { n: 3 }]);
+		const secondContents = requests[1]?.body.contents as Array<{
+			role: string;
+			parts: Array<Record<string, unknown>>;
+		}>;
+		const responses = secondContents[2]?.parts.map(
+			(part) => (part.functionResponse as { id?: string } | undefined)?.id,
+		);
+		expect(responses).toEqual(["dup_id", "dup_id"]);
+	});
+
+	it("serializes concurrent turn and action-review usage flushes, latches capReached, and honors reviewer model", async () => {
+		const reviewer = new CloudActionReviewChannel();
+		const boundary = makeBoundary([
+			{
+				name: "reviewed_step",
+				description: "Reviewed step",
+				source: "company_file",
+				inputSchema: { type: "object", additionalProperties: false },
+				parseArguments: () => ({}),
+				execute: async (_args, context) => {
+					await reviewer.review(
+						{
+							instructions: "Review carefully.",
+							prompt: "Perform action",
+							model: "gemini-2.5-flash",
+							effort: "medium",
+						},
+						context.signal,
+					);
+					return { kind: "text", value: "allowed" };
+				},
+			},
+		]);
+
+		let turn = 0;
+		const { baseUrl, requests } = await startMockGemini(() => {
+			turn += 1;
+			if (turn === 1) {
+				return {
+					body: {
+						candidates: [
+							{
+								content: {
+									role: "model",
+									parts: [{ functionCall: { id: "call_rev", name: "reviewed_step", args: {} } }],
+								},
+							},
+						],
+						usageMetadata: { promptTokenCount: 500, candidatesTokenCount: 20 },
+					},
+				};
+			}
+			if (turn === 2) {
+				return {
+					body: {
+						candidates: [
+							{
+								content: {
+									role: "model",
+									parts: [
+										{ functionCall: { name: "review_verdict", args: { decision: "allow", reason: "ok" } } },
+									],
+								},
+							},
+						],
+						usageMetadata: { promptTokenCount: 300, candidatesTokenCount: 15 },
+					},
+				};
+			}
+			return {
+				body: {
+					candidates: [{ content: { role: "model", parts: [{ text: "Should not reach" }] } }],
+					usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 5 },
+				},
+			};
+		});
+
+		let inFlight = 0;
+		let maxConcurrent = 0;
+		const seenUsage: GeminiToolSessionUsage[] = [];
+		const err = await runCloudGeminiToolSession({
+			boundary,
+			model: "gemini-4-neon",
+			effort: "high",
+			apiKey: CANARY_KEY,
+			apiBaseUrl: baseUrl,
+			allowLoopback: true,
+			initialSpendMicrodollars: 0,
+			monthlyCapCents: 100,
+			prompt: "Trigger review",
+			reviewer,
+			onUsage: async (usage) => {
+				inFlight += 1;
+				maxConcurrent = Math.max(maxConcurrent, inFlight);
+				seenUsage.push(usage);
+				await new Promise((resolve) => setTimeout(resolve, seenUsage.length === 1 ? 25 : 5));
+				inFlight -= 1;
+				if (seenUsage.length === 1) {
+					return { monthSpendMicrodollars: 900_000, monthlyCapCents: 100, capReached: true };
+				}
+				return { monthSpendMicrodollars: 200_000, monthlyCapCents: 100, capReached: false };
+			},
+			signal: AbortSignal.timeout(10_000),
+		}).catch((caught: unknown) => caught);
+
+		expect(err).toBeInstanceOf(GeminiCapReachedError);
+		expect(maxConcurrent).toBe(1);
+		expect(requests).toHaveLength(2);
+		expect(requests[1]?.path).toBe("/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse");
+		expect(requests[1]?.body.generationConfig).toEqual({ thinkingConfig: { thinkingLevel: "medium" } });
+	});
+
+	it("strips grounding citations in linear time on large prose with many unmatched backticks and citation brackets", () => {
+		const unmatchedTicks = `${"word ` ".repeat(400)}${"x".repeat(40_000)} Fact [1.2.3].`;
+		const denseCitations = `${"The metric rose [1.2.3, 1.2.4] in Q4 [2.3.4]. ".repeat(500)}`;
+		const start = performance.now();
+		const cleanedTicks = stripGeminiGroundingCitations(unmatchedTicks);
+		const cleanedCitations = stripGeminiGroundingCitations(denseCitations);
+		const elapsedMs = performance.now() - start;
+
+		expect(cleanedTicks.endsWith(" Fact.")).toBe(true);
+		expect(cleanedCitations).not.toContain("[1.2.3");
+		expect(cleanedCitations).toContain("The metric rose in Q4.");
+		expect(elapsedMs).toBeLessThan(200);
+	});
+
+	it("recovers after three consecutive 503 responses using 1s, 3s, and 7s retry waits", async () => {
+		vi.useFakeTimers();
+		try {
+			let attempts = 0;
+			const controller = new AbortController();
+			const run = runCloudGeminiToolSession({
+				boundary: makeBoundary([]),
+				model: "gemini-4-neon",
+				effort: "low",
+				apiKey: CANARY_KEY,
+				apiBaseUrl: "http://127.0.0.1:1",
+				allowLoopback: true,
+				fetch: async () => {
+					attempts += 1;
+					if (attempts <= 3) {
+						return new Response(
+							JSON.stringify({ error: { status: "UNAVAILABLE", message: "Transient overload" } }),
+							{ status: 503, headers: { "content-type": "application/json" } },
+						);
+					}
+					return new Response(
+						JSON.stringify({
+							candidates: [{ content: { role: "model", parts: [{ text: "Recovered after third retry." }] } }],
+							usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 12 },
+						}),
+						{ status: 200, headers: { "content-type": "application/json" } },
+					);
+				},
+				initialSpendMicrodollars: 0,
+				monthlyCapCents: null,
+				prompt: "Survive three transient 503 responses",
+				signal: controller.signal,
+			});
+
+			await vi.advanceTimersByTimeAsync(999);
+			expect(attempts).toBe(1);
+			await vi.advanceTimersByTimeAsync(1);
+			expect(attempts).toBe(2);
+
+			await vi.advanceTimersByTimeAsync(2_999);
+			expect(attempts).toBe(2);
+			await vi.advanceTimersByTimeAsync(1);
+			expect(attempts).toBe(3);
+
+			await vi.advanceTimersByTimeAsync(6_999);
+			expect(attempts).toBe(3);
+			await vi.advanceTimersByTimeAsync(1);
+			expect(attempts).toBe(4);
 
 			const result = await run;
 			expect(result.codexVersion).toBe("gemini-4-neon");

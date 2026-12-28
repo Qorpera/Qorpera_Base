@@ -3,30 +3,28 @@ import { lstat, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { CompanyComputerScreenLease } from "@qorpera/cloud-client/cloud-company-computer-contract";
 import { writeRoutineFile } from "@qorpera/cloud-client/company-state-files";
+import { UUID_PATTERN } from "@qorpera/contracts";
 import { CLOUD_AGENT_HEAD_BYTES, CLOUD_AGENT_HEAD_SCHEMA } from "@qorpera/runtime/cloud-agent-head";
 import {
 	CLOUD_AGENT_NO_FINAL_SEND_CODE,
 	CloudAgentNoFinalSend,
 	type CloudAgentSendReceipt,
 } from "@qorpera/runtime/cloud-agent-mouth";
-import { CLAUDE_WORKER_CATALOG } from "@qorpera/runtime/cloud-claude-worker";
-import {
-	type CloudCompanyComputerSessionFactory,
-	createCloudCompanyComputerSession,
-} from "@qorpera/runtime/cloud-company-computer-control";
-import type { CompanyComputerCloudEndpoint } from "@qorpera/runtime/cloud-company-computer-tools";
+import { CLAUDE_BOX_TOOLS, type ClaudeCodeBox, type ClaudeCodeBoxOptions } from "@qorpera/runtime/cloud-claude-box";
+import { CLAUDE_WORKER_CATALOG, runClaudeWorker } from "@qorpera/runtime/cloud-claude-worker";
 import { HttpCloudCompanyPathControl } from "@qorpera/runtime/cloud-company-path-control";
 import type { CloudCompanyPathControl, CloudCompanyPathRpc } from "@qorpera/runtime/cloud-company-path-gateway";
 import type {
 	CloudCompanyPathPresence,
 	CloudCompanyPathPresenceFactory,
 } from "@qorpera/runtime/cloud-company-path-presence";
-import { CloudCompanyFolderRpcError } from "@qorpera/runtime/cloud-company-path-refusal";
 import { CloudControlRpcEnded, CloudControlRpcRefused } from "@qorpera/runtime/cloud-control-errors";
+import { CloudFolderSearch } from "@qorpera/runtime/cloud-folder-search-tool";
+import { CloudFolderWorkers } from "@qorpera/runtime/cloud-folder-workers";
 import { GeminiCapReachedError, GeminiKeyRevokedError } from "@qorpera/runtime/cloud-gemini-tool-session";
 import { CLOUD_LIGHT_ASK_NAME_APP_GROUP, composeCloudLightAsk } from "@qorpera/runtime/cloud-light-ask";
+import { CloudNativeCodingRuntime } from "@qorpera/runtime/cloud-native-coding-runtime";
 import { compileCloudNativeCompanyInstructions } from "@qorpera/runtime/cloud-native-company-context";
 import { CLAUDE_WORKER_NOT_CARRIED, CloudNativeCompanyRuntime } from "@qorpera/runtime/cloud-native-company-runtime";
 import { nativeRuntimeFailureMetadata, tagNativeRuntimeFailure } from "@qorpera/runtime/cloud-native-failure";
@@ -66,16 +64,17 @@ import {
 	CLOUD_ASK_MEMBER_PAYLOAD_SCHEMA,
 	cloudAskMemberInstructions,
 } from "@qorpera/runtime/cloud-thread-interactions";
-import { MEMORY_BRANCHES_SCHEMA } from "@qorpera/runtime/memory-tree/branches";
 import { COMPACT_EFFORT, COMPACT_MODEL } from "@qorpera/runtime/memory-tree/compact";
-import { MEMORY_VIEW_RECORD_SCHEMA, MEMORY_VIEW_SCHEMA } from "@qorpera/runtime/memory-tree/compose";
-import { MEMORY_COMPACTION_RECORD_SCHEMA } from "@qorpera/runtime/memory-tree/conversation-lines";
-import { memoryBlockPath } from "@qorpera/runtime/memory-tree/tree";
-import { memoryPromptCacheKey } from "@qorpera/runtime/memory-tree/view";
-import { MEMORY_RELEASE_SCHEMA } from "@qorpera/runtime/memory-tree/zoom";
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "vitest";
+import { FakeClaude, type FakeClaudeScript, fakeClaudeBox } from "./fixtures/fake-claude-code.ts";
 import { nativeCompanyContextFixture } from "./fixtures/native-company-context-fixture.ts";
 
+vi.mock("../src/cloud-claude-worker.ts", async (load) => {
+	const real = await load<typeof import("../src/cloud-claude-worker.ts")>();
+	return { ...real, runClaudeWorker: vi.fn(real.runClaudeWorker) };
+});
+
+const subagentTools = ["subagent_spawn", "subagent_wait", "subagent_status", "subagent_cancel"];
 const rpcFixture = fileURLToPath(new URL("./fixtures/codex-boundary-rpc-fixture.cjs", import.meta.url));
 const binarySha256 = createHash("sha256")
 	.update(await readFile(process.execPath))
@@ -605,7 +604,7 @@ async function fixture(
 	const control = {
 		describeToolAuthority: vi.fn(async () => structuredClone(f.authority)),
 		beginToolOperation: vi.fn<CloudNativeToolOperationControlPlane["beginToolOperation"]>(async (_binding, input) => {
-			if (mode !== "company-secret" && mode !== "company-office") throw new Error("No generic effects expected");
+			if (mode !== "company-secret") throw new Error("No generic effects expected");
 			return {
 				run_id: f.binding.runId,
 				receipt_id: input.receiptId,
@@ -617,7 +616,7 @@ async function fixture(
 		}),
 		completeToolOperation: vi.fn<CloudNativeToolOperationControlPlane["completeToolOperation"]>(
 			async (_binding, input) => {
-				if (mode !== "company-secret" && mode !== "company-office") throw new Error("No generic effects expected");
+				if (mode !== "company-secret") throw new Error("No generic effects expected");
 				return {
 					run_id: f.binding.runId,
 					receipt_id: input.receiptId,
@@ -676,67 +675,6 @@ async function fixture(
 				}
 			: undefined;
 	const evidence = join(root, "evidence.json");
-	const officeScope = {
-		companyId: f.authority.identity.companyId,
-		environmentId: f.authority.identity.environmentId,
-		companyComputerId: randomUUID(),
-		logicalComputerId: randomUUID(),
-	};
-	const officeLease: CompanyComputerScreenLease = {
-		binding: {
-			...officeScope,
-			computerGeneration: 1,
-			screenId: randomUUID(),
-			screenOrdinal: 1,
-			screenGeneration: 1,
-			staffAgentId: f.authority.identity.staffAgentId,
-		},
-		leaseId: randomUUID(),
-		epoch: 1,
-		validForMs: 30_000,
-		driver: { kind: "agent", runId: f.binding.runId, staffAgentId: f.authority.identity.staffAgentId },
-	};
-	const officeCall = vi.fn(async (_method: string, args: Record<string, unknown>, signal: AbortSignal) => {
-		expect(args.p_binding).toEqual(f.binding);
-		expect(args.p_scope).toEqual(officeScope);
-		signal.throwIfAborted();
-		return args.p_action === "release"
-			? { state: "released" }
-			: { state: "admitted", lease: structuredClone(officeLease) };
-	});
-	const officeEndpoint: CompanyComputerCloudEndpoint = {
-		capabilities: ["shell"],
-		resourceTarget: { grantId: randomUUID(), version: 1 },
-		authorize: vi.fn(async () => {}),
-		perform: vi.fn<CompanyComputerCloudEndpoint["perform"]>(async (operation, lease, effect) => {
-			expect(operation).toMatchObject({
-				tool: "computer_shell",
-				arguments: { command: "printf office" },
-				target: { binding: officeLease.binding, resources: officeEndpoint.resourceTarget },
-			});
-			expect(lease).toEqual(officeLease);
-			expect(effect.identity).toEqual(f.authority.identity);
-			expect(effect.receiptId).toEqual(expect.any(String));
-			return { kind: "text", value: "SYNTHETIC_OFFICE_RESULT" };
-		}),
-	};
-	const officeClose = vi.fn<() => Promise<void>>();
-	const officeSession = vi.fn<CloudCompanyComputerSessionFactory>(async (run, operations) => {
-		expect(run.binding).toEqual(f.binding);
-		expect(run.signal.aborted).toBe(false);
-		const session = createCloudCompanyComputerSession({
-			run,
-			operations,
-			scope: officeScope,
-			control: { call: officeCall },
-			endpoint: officeEndpoint,
-		});
-		officeClose.mockImplementation(async () => {
-			expect(run.signal.aborted).toBe(true);
-			await session.close();
-		});
-		return { tools: session.tools, close: officeClose };
-	});
 	// The native host's dispatch with the job begun, as the provider service begins it; below its fetch, the entry point
 	// as SQL answers it: the call it names, with its arguments, or a test's own answer for one call.
 	const entryCalls: { entry: string; name: string; args: Record<string, unknown>; apikey: string | null }[] = [];
@@ -798,7 +736,6 @@ async function fixture(
 				throw new Error("No company account expected");
 			},
 		},
-		...(mode === "company-office" ? { computerSession: officeSession } : {}),
 		...extra,
 		// A relay socket only offers the search here; this suite never searches.
 		...(folderSearch ? { folderSearch: { socketPath: "/run/qorpera-folder-relay/0.sock" } } : {}),
@@ -932,10 +869,6 @@ async function fixture(
 		connectorGrantId,
 		moreConnectors,
 		observations,
-		officeCall,
-		officeSession,
-		officeClose,
-		officeEndpoint,
 	};
 }
 
@@ -1109,93 +1042,10 @@ it("starts a run whose continuation printed a webhook signing secret without the
 	expect(start.p_context_sha256).toBe(createHash("sha256").update(composed).digest("hex"));
 });
 
-it("composes office tools with the actual admitted native run and existing effect ledger, then releases occupancy", async () => {
-	const f = await fixture("company-office");
-	const result = await f.runtime.execute(f.request, f.identityRoot, new AbortController().signal);
-	// The office command is an acting call: it passed the review step (approved in this fixture).
-	expect(f.reviewedTools).toEqual(["computer_shell"]);
-	expect(result.delivery.messageCount).toBe(2);
-	expect(f.officeSession).toHaveBeenCalledTimes(1);
-	// The run's offline commands (F3 4d), which its computer tools add to and its review reads: none here.
-	expect(f.officeSession.mock.calls[0][2]).toEqual({ offlineShells: new Set() });
-	expect(f.officeEndpoint.perform).toHaveBeenCalledTimes(1);
-	expect(f.control.beginToolOperation).toHaveBeenCalledTimes(1);
-	expect(f.control.completeToolOperation).toHaveBeenCalledTimes(1);
-	expect(f.officeClose).toHaveBeenCalledTimes(1);
-	expect(f.officeCall.mock.calls.filter(([, args]) => args.p_action === "release")).toHaveLength(1);
-	// What the machine saved under QorperaOS/interfaces/ or QorperaOS/tables/ is noted in the run's conversation once,
-	// after it closed (Interfaces I10).
-	const notes = f.pathCall.mock.calls.flatMap(([method], index) =>
-		method === "qorpera_folder_note_interface_changes" ? [f.pathCall.mock.invocationCallOrder[index]] : [],
-	);
-	expect(notes).toHaveLength(1);
-	expect(notes[0]).toBeGreaterThan(f.officeClose.mock.invocationCallOrder[0]);
-	const evidence = JSON.parse(await readFile(f.evidence, "utf8"));
-	const names = evidence.threadParameters.dynamicTools[0].tools.map((tool: { name: string }) => tool.name);
-	expect(names).toContain("computer_shell");
-	expect(names).toContain("computer_screen");
-	expect(names).not.toContain("computer_browser");
-	expect(names).not.toContain("computer_screenshot");
-	expect(JSON.parse(evidence.fenced.outputs[1].output)).toMatchObject({ trust: "untrusted_data" });
-	expect(JSON.stringify(evidence.fenced.outputs)).toContain("SYNTHETIC_OFFICE_RESULT");
-	expect(await readFile(join(f.companyRoot, "private-sentinel"), "utf8")).toBe("UNCHANGED_COMPANY_BYTES");
-});
-
-it("fails the native result when office cleanup is unconfirmed, without repeating the effect", async () => {
-	const f = await fixture("company-office");
-	const original = f.officeCall.getMockImplementation()!;
-	f.officeCall.mockImplementation(async (method, args, signal) => {
-		if (args.p_action === "release") throw new Error("OFFICE_RELEASE_UNAVAILABLE");
-		return original(method, args, signal);
-	});
-	await expect(f.runtime.execute(f.request, f.identityRoot, new AbortController().signal)).rejects.toThrow("cleanup");
-	expect(f.officeEndpoint.perform).toHaveBeenCalledTimes(1);
-	expect(f.officeClose).toHaveBeenCalledTimes(1);
-	// A failed run's machine changes are noted too.
-	const methods = f.pathCall.mock.calls.map(([method]) => method);
-	expect(methods.filter((method) => method === "qorpera_folder_note_interface_changes")).toHaveLength(1);
-});
-
-it("keeps the run's outcome when its machine's changes could not be noted, and logs the category only", async () => {
-	const logged = vi.spyOn(console, "error").mockImplementation(() => undefined);
-	try {
-		const f = await fixture("company-office");
-		const original = f.pathCall.getMockImplementation()!;
-		f.pathCall.mockImplementation(async (method, args, signal) => {
-			if (method === "qorpera_folder_note_interface_changes")
-				throw new CloudCompanyFolderRpcError("55000", "PRIVATE_NOTE_ERROR");
-			return original(method, args, signal);
-		});
-		const result = await f.runtime.execute(f.request, f.identityRoot, new AbortController().signal);
-		expect(result.delivery.messageCount).toBe(2);
-		expect(f.officeClose).toHaveBeenCalledTimes(1);
-		expect(logged.mock.calls.filter(([line]) => String(line).startsWith("The run's interface changes"))).toEqual([
-			["The run's interface changes were not noted (authority_unavailable)"],
-		]);
-	} finally {
-		logged.mockRestore();
-	}
-});
-
 it("asks for no interface change notes after a run with no machine: its tools note their own", async () => {
 	const f = await fixture("company-runtime");
 	await f.runtime.execute(f.request, f.identityRoot, new AbortController().signal);
 	expect(f.pathCall.mock.calls.map(([method]) => method)).not.toContain("qorpera_folder_note_interface_changes");
-});
-
-it("closes an initialized office session when native execution admission fails", async () => {
-	const f = await fixture("company-office");
-	const original = f.pathCall.getMockImplementation()!;
-	f.pathCall.mockImplementation(async (method, args, signal) => {
-		if (method === "qorpera_begin_native_company_execution_v3") throw new Error("START_REVOKED");
-		return original(method, args, signal);
-	});
-	await expect(f.runtime.execute(f.request, f.identityRoot, new AbortController().signal)).rejects.toThrow(
-		"START_REVOKED",
-	);
-	expect(f.officeClose).toHaveBeenCalledTimes(1);
-	expect(f.officeEndpoint.perform).not.toHaveBeenCalled();
-	expect(f.control.sendMessage).not.toHaveBeenCalled();
 });
 
 it("waits for the run's admission and context bind as long as the database may run them, and sends each once", async () => {
@@ -1331,7 +1181,10 @@ it.each([
 				"read_event",
 				"send_mail",
 				"find_mail",
+				"manage_mail",
 				"manage_hook",
+				"place_phone_call",
+				"read_phone_call",
 				"publish_site",
 				"unpublish_site",
 				"share_app",
@@ -1343,6 +1196,7 @@ it.each([
 				"send_coworker_message",
 				"send_message",
 				"update_memory",
+				...subagentTools,
 				"update_skill",
 				// The Co-Founder deals the team out between the members (20260930702000).
 				// The Co-Founder keeps the company's reading of itself (20260930766000).
@@ -1372,6 +1226,7 @@ it.each([
 				"send_message",
 				"ask_member",
 				"update_memory",
+				...subagentTools,
 				"more_tools",
 				...(agentKind === "cofounder" ? ["hire_agent", "hire_team", "update_reading"] : []),
 			].sort(),
@@ -1395,7 +1250,14 @@ it.each([
 			role: f.context.agent.role,
 			startupAssignment: [],
 		});
-		expect(Object.keys(prompt).at(-1)).toBe("hireOverlay");
+		const promptKeys = Object.keys(prompt);
+		expect(promptKeys.slice(promptKeys.indexOf("skills"), promptKeys.indexOf("skills") + 3)).toEqual([
+			"skills",
+			"memory",
+			"hireOverlay",
+		]);
+		expect(promptKeys.indexOf("observedAt")).toBeGreaterThan(promptKeys.indexOf("hireOverlay"));
+		expect(promptKeys.indexOf("wake")).toBeGreaterThan(promptKeys.indexOf("hireOverlay"));
 		// Open work is counted, not listed: the list stays behind manage_todo and manage_worker.
 		expect(prompt.openWork).toEqual({ todos: { open: 40, blocked: 2 }, workers: { active: 5, blocked: 1 } });
 		// The Co-Founder's company runs read the company's senses beside it; no other run asks for them.
@@ -1413,8 +1275,11 @@ it.each([
 			expect(prompt).not.toHaveProperty("senses");
 			expect(asked).not.toContain("qorpera_describe_company_senses");
 		}
-		// Contract 15.2: the skill catalog sits before the notebook and the job; both libraries are empty here.
-		expect(Object.keys(prompt).slice(-3)).toEqual(["skills", "memory", "hireOverlay"]);
+		expect(promptKeys.slice(promptKeys.indexOf("skills"), promptKeys.indexOf("skills") + 3)).toEqual([
+			"skills",
+			"memory",
+			"hireOverlay",
+		]);
 		expect(prompt.skills).toMatchObject({
 			schema: "qorpera.agent-skills/v1",
 			trust: "guidance_not_authority",
@@ -1853,7 +1718,7 @@ it("hands a defaulted worker's run on a node without Claude Code back to Codex, 
 	);
 	const result = await f.runtime.execute(f.request, f.identityRoot, new AbortController().signal);
 	expect(result).toMatchObject({
-		providerSessionId: "claude-code/2.1.325/none/none/not-carried",
+		providerSessionId: "claude-code/2.1.358/none/none/not-carried",
 		delivery: { messageCount: 0, finalMessageId: null },
 	});
 	const calls = f.pathCall.mock.calls.map(([method]) => method);
@@ -2021,6 +1886,148 @@ it.each([
 		expect(journal.mock.calls.some(([line]) => String(line).startsWith("The agent's home was not asked"))).toBe(lost);
 		expect(launched).not.toHaveBeenCalled();
 		journal.mockRestore();
+	},
+);
+
+it.each([
+	["waits", 0],
+	["kept", 1],
+] as const)(
+	"asks for a held key's work back in its queue in a run another login pays for (%s), with no signal and no fallback",
+	async (state, reported) => {
+		const key = ["sk-ant", "api03", "testtesttesttesttest"].join("-");
+		const until = "2099-01-01T00:00:00.000Z";
+		const f = await fixture(
+			"company-claude-worker",
+			false,
+			undefined,
+			false,
+			false,
+			10_000,
+			false,
+			{},
+			{
+				homeChannel: () => ({ open: vi.fn() }) as never,
+				claudeWorker: {
+					logins: {
+						origin: "https://vault.example",
+						runtimeToken: "t".repeat(43),
+						companyId: randomUUID(),
+						holder: () => "holder",
+						fetch: vi.fn(async () =>
+							Response.json({
+								schema: "qorpera.claude-key-for-run/v1",
+								state: "open",
+								claudeLoginId: "22222222-2222-4222-8222-222222222222",
+								version: 1,
+								apiKey: key,
+								remainingMicrousd: 0,
+							}),
+						),
+					},
+				},
+			},
+		);
+		const original = f.pathCall.getMockImplementation()!;
+		f.pathCall.mockImplementation(async (method, args, signal) => {
+			if (method === "qorpera_company_home_available")
+				return {
+					schema: "qorpera.company-home/v1",
+					available: true,
+					machine: "home-a",
+					machineId: "33333333-3333-4333-8333-333333333333",
+				};
+			if (method === "qorpera_claude_worker_run_facts")
+				return { schema: "qorpera.claude-worker-run-facts/v1", member: "Ada", outputs: [] };
+			if (method === "qorpera_report_claude_key_use")
+				return {
+					schema: "qorpera.claude-key-use/v1",
+					stop: true,
+					reason: "cap",
+					holdUntil: until,
+					remainingMicrousd: 0,
+				};
+			if (method === "qorpera_requeue_claude_key_work") return { schema: "qorpera.claude-key-requeue/v1", state };
+			return original(method, args, signal);
+		});
+		const answer = await f.runtime
+			.execute(f.request, f.identityRoot, new AbortController().signal)
+			.catch((error: unknown) => error);
+		const calls = f.pathCall.mock.calls.map(([method]) => String(method));
+		expect(calls.filter((method) => method === "qorpera_requeue_claude_key_work")).toHaveLength(1);
+		expect(calls).not.toContain("qorpera_claude_worker_fall_back");
+		expect(calls).not.toContain("qorpera_record_provider_usage_signal");
+		expect(JSON.stringify(f.pathCall.mock.calls)).not.toContain(key);
+		if (reported) expect(answer).toBeInstanceOf(Error);
+		else expect(answer).toMatchObject({ delivery: { messageCount: 0, finalMessageId: null } });
+	},
+);
+
+it.each([
+	["saved", true],
+	["lost", false],
+])(
+	"tells the agent of a model the organisation does not allow (its report %s), and ends the run as that",
+	async (_what, saves) => {
+		const f = await fixture(
+			"company-claude-worker",
+			false,
+			undefined,
+			false,
+			false,
+			10_000,
+			false,
+			{},
+			{
+				homeChannel: () => ({ open: vi.fn() }) as never,
+				claudeWorker: {
+					logins: {
+						origin: "https://vault.example",
+						runtimeToken: "t".repeat(43),
+						companyId: randomUUID(),
+						holder: () => "holder",
+						fetch: vi.fn(async () => new Response(null, { status: 500 })),
+					},
+				},
+			},
+		);
+		const original = f.pathCall.getMockImplementation()!;
+		f.pathCall.mockImplementation(async (method, args, signal) => {
+			if (method === "qorpera_company_home_available")
+				return {
+					schema: "qorpera.company-home/v1",
+					available: true,
+					machine: "home-a",
+					machineId: "33333333-3333-4333-8333-333333333333",
+				};
+			if (method === "qorpera_claude_worker_run_facts")
+				return { schema: "qorpera.claude-worker-run-facts/v1", member: "Ada", outputs: ["notes/plan.md"] };
+			return original(method, args, signal);
+		});
+		vi.mocked(runClaudeWorker).mockResolvedValueOnce({
+			outcome: "blocked",
+			summary: "The member's Claude organisation does not allow this model.",
+			steps: 0,
+			claudeSide: "model_not_allowed",
+		});
+		const report = vi.spyOn(CloudFolderWorkers.prototype, "report");
+		if (saves) report.mockResolvedValueOnce({ kind: "text", value: '{"outcome":"saved"}' });
+		const error = await f.runtime
+			.execute(f.request, f.identityRoot, new AbortController().signal)
+			.catch((thrown: unknown) => thrown);
+		expect(report.mock.calls.map(([given]) => given)).toEqual([
+			expect.objectContaining({
+				outcome: "blocked",
+				summary: "The member's Claude organisation does not allow this model.",
+				outputs: ["notes/plan.md"],
+			}),
+		]);
+		report.mockRestore();
+		expect(nativeProviderFailureCode(error)).toBe("CLAUDE_MODEL_NOT_ALLOWED");
+		expect(nativeRuntimeFailureMetadata(error)).toMatchObject({ stage: "claude-worker", usageSignal: null });
+		const calls = f.pathCall.mock.calls.map(([method]) => String(method));
+		expect(calls).not.toContain("qorpera_claude_worker_fall_back");
+		expect(calls).not.toContain("qorpera_record_provider_usage_signal");
 	},
 );
 
@@ -2505,7 +2512,7 @@ it("raises one typed card for the member, appended before the final sentence, an
 	const [request, card] = f.control.appendInteractionRequest.mock.calls[0]!;
 	expect(request.authority.runId).toBe(f.binding.runId);
 	expect(card).toEqual({
-		eventId: expect.stringMatching(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-a[0-9a-f]{3}-[0-9a-f]{12}$/),
+		eventId: expect.stringMatching(UUID_PATTERN),
 		data: {
 			schema: "qorpera.interaction/v1",
 			surface: "question",
@@ -2518,6 +2525,8 @@ it("raises one typed card for the member, appended before the final sentence, an
 			},
 		},
 	});
+	expect(card.eventId[14]).toBe("4");
+	expect(card.eventId[19]).toBe("a");
 	// The retry reuses the same event id, so the kernel sees one card.
 	expect(f.control.appendInteractionRequest.mock.calls[1]![1].eventId).toBe(card.eventId);
 	const sends = f.control.sendMessage.mock.calls.map(([, input]) => input);
@@ -2618,13 +2627,20 @@ it("refuses unavailable form and credential cards without effects and lets the m
 	const ask = evidence.threadParameters.dynamicTools[0].tools.find(
 		(tool: { name: string }) => tool.name === "ask_member",
 	);
-	expect(ask.inputSchema.properties.surface.enum).toEqual(["question", "secret", "takeover", "draft"]);
+	expect(ask.inputSchema.properties.surface.enum).toEqual([
+		"question",
+		"secret",
+		"takeover",
+		"draft",
+		"github_autosync",
+	]);
 	expect(ask.inputSchema.properties.payload).toEqual(CLOUD_ASK_MEMBER_PAYLOAD_SCHEMA);
 	expect(ask.inputSchema.properties.payload.oneOf.map((branch: { required: string[] }) => branch.required)).toEqual([
 		["options"],
 		["name", "label", "purpose"],
 		["instruction"],
 		["platform", "connectorId", "from", "to", "body"],
+		[],
 	]);
 	for (const index of [0, 1]) {
 		const refused = JSON.parse(evidence.fenced.outputs[index].output);
@@ -2683,363 +2699,6 @@ it("offers no card in a group chat, where the kernel lets the agent stay silent"
 	expect(names).toContain("send_message");
 	expect(names).not.toContain("ask_member");
 	expect(f.control.appendInteractionRequest).not.toHaveBeenCalled();
-});
-
-/** What the summary tree's lines say, so a test finds them in the developer instructions. */
-const MEMORY_LINE = "MEMORY_LINE_CANARY";
-/** What the line of Nora's thread says, as a group chat's run shows it in its branch. */
-const BRANCH_LINE = "BRANCH_LINE_CANARY";
-
-/**
- * A folder-v2 run of Nora's, a post in the agent's own thread unless `final` says otherwise, whose host answers the
- * summary tree's calls (RUNTIME-AGENT-MEMORY-TREE.md §5.3, §5.4, M1b-4a, M4c, M1b-4b-3): qorpera_memory_view answers
- * the run's conversation with the tree of its first two messages (or `view`; `later` for the reads after the writer's
- * first), and the release and the record accept unless they are given an error to throw. A `bare` tree has no lines
- * yet, and its events are not read: settle builds nothing and records the batch. A post in a group chat (final
- * optional) is in the group chat "Launch", whose run has Nora's thread as its one branch, one message long; her own
- * thread's run has none. The fixture composes the run's model request and keeps the reply.
- */
-async function memoryTreeFixture(
-	options: {
-		mode?: string;
-		final?: "required" | "optional" | null;
-		view?: null | Error;
-		later?: null | Error;
-		bare?: boolean;
-		release?: Error;
-		record?: Error;
-		/** Text added to the first line, as a member's pasted words could be in a summary. */
-		lineExtra?: string;
-	} = {},
-) {
-	const f = await fixture(options.mode ?? "company-context");
-	if (options.final !== null) roomWake(f, options.final ?? "required");
-	f.folderFiles.set("note.md", "The company note.\n");
-	const sessionId = f.context.identity.sessionId as string;
-	const group = options.final === "optional";
-	// A line for each of the two messages, and one for both.
-	const root = group ? "agents/groups/launch/memory" : "agents/nora/memory/thread";
-	const blocks: { path: string; version: string }[] = [];
-	const lines: { l: number; k: number; text: string; block: number }[] = [];
-	for (let l = 0; l < 2 && !options.bare; l += 1)
-		for (let k = 0; k < 2 - l; k += 1) {
-			const path = `${root}/${memoryBlockPath(l, k)}`;
-			let block = blocks.findIndex((item) => item.path === path);
-			if (block < 0) block = blocks.push({ path, version: randomUUID() }) - 1;
-			lines.push({ l, k, text: `${MEMORY_LINE} ${l}.${k}${l + k === 0 ? (options.lineExtra ?? "") : ""}`, block });
-		}
-	let views = 0;
-	const thread = {
-		sessionId: randomUUID(),
-		generation: 1,
-		messages: 1,
-		root: "agents/nora/memory/thread",
-		nodeBytes: 512,
-		blocks: [{ path: `agents/nora/memory/thread/${memoryBlockPath(0, 0)}`, version: randomUUID() }],
-		lines: [{ l: 0, k: 0, text: BRANCH_LINE, block: 0 }],
-	};
-	const branches = group
-		? [{ ref: "thread:nora", kind: "thread", name: "Nora", sessionId: thread.sessionId, messages: 1 }]
-		: [];
-	const original = f.pathCall.getMockImplementation()!;
-	f.pathCall.mockImplementation(async (method, args, signal) => {
-		if (
-			!method.startsWith("qorpera_memory_") ||
-			method === "qorpera_memory_run_log_place" ||
-			method === "qorpera_memory_run_resume_receipts"
-		)
-			return original(method, args, signal);
-		expect(args.p_binding).toEqual(f.binding);
-		const request = (args.p_request ?? {}) as Record<string, unknown>;
-		if (method === "qorpera_memory_view") {
-			const view = views++ > 0 && options.later !== undefined ? options.later : options.view;
-			if (view !== undefined) {
-				if (view) throw view;
-				return null;
-			}
-			return {
-				schema: MEMORY_VIEW_SCHEMA,
-				conversation: { sessionId, kind: group ? "group" : "thread", name: group ? "Launch" : null },
-				messages: 2,
-				lastSequence: 2,
-				tree: { sessionId, generation: 3, messages: 2, root, nodeBytes: 512, blocks, lines },
-			};
-		}
-		if (method === "qorpera_memory_branches") {
-			const trees = (request.sessions as string[]).includes(thread.sessionId) ? [thread] : [];
-			return { schema: MEMORY_BRANCHES_SCHEMA, branches, trees };
-		}
-		if (method === "qorpera_memory_events_run" && options.bare) throw new Error("PRIVATE_EVENTS_ERROR");
-		if (method === "qorpera_memory_compaction_record")
-			return { schema: MEMORY_COMPACTION_RECORD_SCHEMA, batch: request.batch, payerConnectionId: null };
-		if (method === "qorpera_memory_release") {
-			if (options.release) throw options.release;
-			return {
-				schema: MEMORY_RELEASE_SCHEMA,
-				releaseId: request.releaseId,
-				reads: (request.blocks as unknown[]).length,
-				replay: false,
-			};
-		}
-		if (method !== "qorpera_memory_view_record") throw new Error(`Unexpected memory call ${method}`);
-		if (options.record) throw options.record;
-		return { schema: MEMORY_VIEW_RECORD_SCHEMA, step: request.step, asOfSeq: 7 };
-	});
-	return f;
-}
-
-/** The summary tree's calls a run made, in order (not its work log's place or its receipts, which every run asks for). */
-function memoryTreeCalls(f: Awaited<ReturnType<typeof fixture>>) {
-	return f.pathCall.mock.calls
-		.map(([method]) => method)
-		.filter(
-			(method) =>
-				method.startsWith("qorpera_memory_") &&
-				method !== "qorpera_memory_run_log_place" &&
-				method !== "qorpera_memory_run_resume_receipts",
-		);
-}
-
-it("shows an own-thread run its summary tree, released and recorded before the model starts", async () => {
-	const f = await memoryTreeFixture();
-	await f.runtime.execute(f.request, f.identityRoot, new AbortController().signal);
-	// The writer reads the tree before the catalog is admitted; the opening composes from a read after settle, and
-	// closing reads it again after the agent's turn.
-	expect(memoryTreeCalls(f)).toEqual([
-		"qorpera_memory_view",
-		"qorpera_memory_view",
-		"qorpera_memory_branches",
-		"qorpera_memory_release",
-		"qorpera_memory_view_record",
-		"qorpera_memory_view",
-	]);
-	const calls = f.pathCall.mock.calls;
-	const methods = calls.map(([method]) => method);
-	const at = (name: CloudCompanyPathRpc) => methods.indexOf(name);
-	const views = methods.flatMap((method, index) => (method === "qorpera_memory_view" ? [index] : []));
-	const admitted = at("qorpera_begin_native_company_execution_v3");
-	const start = at("qorpera_bind_native_company_context");
-	expect(views[0]).toBeLessThan(admitted);
-	expect(admitted).toBeLessThan(views[1]!);
-	expect(at("qorpera_memory_view_record")).toBeLessThan(start);
-	expect(methods.lastIndexOf("qorpera_memory_view")).toBeGreaterThan(start);
-	const request = (name: CloudCompanyPathRpc) =>
-		(calls[at(name)]![1] as { p_request: Record<string, unknown> }).p_request;
-	// The lines it shows are released under exactly the context the run starts with; its first request is recorded,
-	// with settle's wait: nothing was missing.
-	expect(request("qorpera_memory_release").outputSha256).toBe(
-		(calls[start]![1] as { p_context_sha256: string }).p_context_sha256,
-	);
-	expect(request("qorpera_memory_view_record")).toMatchObject({
-		step: 0,
-		messages: 2,
-		placeholders: 0,
-		waitedLines: 0,
-	});
-	expect(request("qorpera_memory_view_record").waitMs).toEqual(expect.any(Number));
-	const evidence = JSON.parse(await readFile(f.evidence, "utf8"));
-	expect(evidence.threadParameters.developerInstructions).toContain(MEMORY_LINE);
-	// The context message counts the messages the view covers and lists the branches.
-	expect(JSON.parse(evidence.turnParameters.input[0].text)).toMatchObject({ conversationMessages: 2, branches: [] });
-	const names = evidence.threadParameters.dynamicTools[0].tools.map((tool: { name: string }) => tool.name);
-	expect(names).toContain("zoom");
-	// Its model requests carry the conversation's prompt cache key (§6.2).
-	expect(evidence.context.agent.promptCacheKey).toBe(
-		memoryPromptCacheKey({
-			payerLoginConnectionId: f.context.identity.providerConnectionId,
-			agentId: f.context.identity.staffAgentId,
-			conversationId: f.context.identity.sessionId as string,
-		}),
-	);
-});
-
-it("cuts a webhook signing secret out of the conversation view before it is released, recorded and sent", async () => {
-	// Made up for this test: never a real secret.
-	const fake = `whsec_${"T7fakeNotASecret".repeat(2)}0000`;
-	const f = await memoryTreeFixture({ lineExtra: ` (pasted: ${fake})` });
-	await f.runtime.execute(f.request, f.identityRoot, new AbortController().signal);
-	const raw = await readFile(f.evidence, "utf8");
-	expect(raw).not.toContain(fake);
-	const evidence = JSON.parse(raw);
-	const instructions: string = evidence.threadParameters.developerInstructions;
-	expect(instructions).toContain(MEMORY_LINE);
-	expect(instructions).toContain("(pasted: whsec_[REDACTED])");
-	// The lines are released under the context the run starts with, and what is recorded holds no secret either.
-	const calls = f.pathCall.mock.calls;
-	const methods = calls.map(([method]) => method);
-	const start = calls[methods.indexOf("qorpera_bind_native_company_context")]![1] as { p_context_sha256: string };
-	const release = (calls[methods.indexOf("qorpera_memory_release")]![1] as { p_request: { outputSha256: string } })
-		.p_request;
-	expect(release.outputSha256).toBe(start.p_context_sha256);
-	const viewRecord = (
-		calls[methods.indexOf("qorpera_memory_view_record")]![1] as { p_request: Record<string, unknown> }
-	).p_request;
-	expect(JSON.stringify(viewRecord)).not.toContain(fake);
-});
-
-it("shows a group-chat run the chat's summary tree, with the agent's own thread as a branch", async () => {
-	const f = await memoryTreeFixture({ final: "optional" });
-	await f.runtime.execute(f.request, f.identityRoot, new AbortController().signal);
-	// The writer reads the chat's tree too, as in a thread (M1b-4b-3): before the catalog is admitted, and again at
-	// closing. Between them the opening's read, the list of branches, then the tree of the one there is.
-	expect(memoryTreeCalls(f)).toEqual([
-		"qorpera_memory_view",
-		"qorpera_memory_view",
-		"qorpera_memory_branches",
-		"qorpera_memory_branches",
-		"qorpera_memory_release",
-		"qorpera_memory_view_record",
-		"qorpera_memory_view",
-	]);
-	const calls = f.pathCall.mock.calls;
-	const requests = (name: string) =>
-		calls
-			.filter(([method]) => method === name)
-			.map(([, args]) => (args as { p_request: Record<string, unknown> }).p_request);
-	const [list, read] = requests("qorpera_memory_branches");
-	expect(list).toEqual({ sessions: [] });
-	expect(read?.sessions).toHaveLength(1);
-	// The lines of the chat and of the thread are released together, before the model starts.
-	const [release] = requests("qorpera_memory_release");
-	const released = (release?.blocks as { path: string }[]).map((block) => block.path);
-	expect(released.filter((path) => path.startsWith("agents/groups/launch/memory/"))).not.toHaveLength(0);
-	expect(released).toContain(`agents/nora/memory/thread/${memoryBlockPath(0, 0)}`);
-	expect(requests("qorpera_memory_view_record")).toEqual([expect.objectContaining({ step: 0, messages: 2 })]);
-	const evidence = JSON.parse(await readFile(f.evidence, "utf8"));
-	const instructions: string = evidence.threadParameters.developerInstructions;
-	expect(instructions).toContain(`<conversation ref="." name="Launch (group chat)">`);
-	expect(instructions).toContain(MEMORY_LINE);
-	const context = JSON.parse(evidence.turnParameters.input[0].text);
-	expect(context).toMatchObject({
-		conversationMessages: 2,
-		branches: [{ ref: "thread:nora", name: "Nora (thread)", messages: 1 }],
-	});
-	expect(context.branches[0].lines.join("\n")).toContain(BRANCH_LINE);
-	const names = evidence.threadParameters.dynamicTools[0].tools.map((tool: { name: string }) => tool.name);
-	expect(names).toContain("zoom");
-	// The chat's own cache key: its session, for this agent and payer (§6.2).
-	expect(evidence.context.agent.promptCacheKey).toBe(
-		memoryPromptCacheKey({
-			payerLoginConnectionId: f.context.identity.providerConnectionId,
-			agentId: f.context.identity.staffAgentId,
-			conversationId: f.context.identity.sessionId as string,
-		}),
-	);
-});
-
-it.each([
-	{ run: "a routine's run", mode: "company-dynamic", final: null },
-	{ run: "a background worker", mode: "company-worker", final: null },
-] as const)("asks no summary tree for $run, and gives it no zoom", async ({ mode, final }) => {
-	const f = await memoryTreeFixture({ mode, final });
-	await f.runtime.execute(f.request, f.identityRoot, new AbortController().signal);
-	expect(memoryTreeCalls(f)).toEqual([]);
-	const evidence = JSON.parse(await readFile(f.evidence, "utf8"));
-	const names = evidence.threadParameters.dynamicTools[0].tools.map((tool: { name: string }) => tool.name);
-	expect(names).not.toContain("zoom");
-});
-
-it.each([
-	{ answer: "null", view: null },
-	{ answer: "a failure", view: new Error("PRIVATE_VIEW_ERROR") },
-])("keeps the history when the view answers $answer: no release, record, zoom or cache key", async ({ view }) => {
-	const logged = vi.spyOn(console, "error").mockImplementation(() => undefined);
-	try {
-		const f = await memoryTreeFixture({ view });
-		await f.runtime.execute(f.request, f.identityRoot, new AbortController().signal);
-		// Nor settle or closing: the writer read no tree.
-		expect(memoryTreeCalls(f)).toEqual(["qorpera_memory_view"]);
-		const evidence = JSON.parse(await readFile(f.evidence, "utf8"));
-		expect(evidence.threadParameters.developerInstructions).not.toContain(MEMORY_LINE);
-		expect(JSON.parse(evidence.turnParameters.input[0].text)).not.toHaveProperty("conversationMessages");
-		const names = evidence.threadParameters.dynamicTools[0].tools.map((tool: { name: string }) => tool.name);
-		expect(names).not.toContain("zoom");
-		expect(evidence.context.agent).not.toHaveProperty("promptCacheKey");
-		// A failure is logged by its category only.
-		expect(logged.mock.calls.filter(([line]) => String(line).startsWith("Memory"))).toEqual(
-			view ? [["Memory tree was not read (unknown)"]] : [],
-		);
-	} finally {
-		logged.mockRestore();
-	}
-});
-
-it("keeps zoom for a run whose view failed after the catalog was admitted with it, and shows the history", async () => {
-	const logged = vi.spyOn(console, "error").mockImplementation(() => undefined);
-	try {
-		const f = await memoryTreeFixture({ later: new Error("PRIVATE_VIEW_ERROR") });
-		await f.runtime.execute(f.request, f.identityRoot, new AbortController().signal);
-		// Closing's read fails too, and builds nothing.
-		expect(memoryTreeCalls(f)).toEqual(["qorpera_memory_view", "qorpera_memory_view", "qorpera_memory_view"]);
-		const evidence = JSON.parse(await readFile(f.evidence, "utf8"));
-		expect(evidence.threadParameters.developerInstructions).not.toContain(MEMORY_LINE);
-		expect(JSON.parse(evidence.turnParameters.input[0].text)).not.toHaveProperty("conversationMessages");
-		const names = evidence.threadParameters.dynamicTools[0].tools.map((tool: { name: string }) => tool.name);
-		expect(names).toContain("zoom");
-		expect(evidence.context.agent).not.toHaveProperty("promptCacheKey");
-		expect(logged.mock.calls.filter(([line]) => String(line).startsWith("Memory"))).toEqual([
-			["Memory view was not composed (unknown)"],
-			["Memory tree lines were not closed (unknown)"],
-		]);
-	} finally {
-		logged.mockRestore();
-	}
-});
-
-it("settles an own-thread run's tree at the opening, after the admission, and records its wait", async () => {
-	const f = await memoryTreeFixture({ bare: true });
-	await f.runtime.execute(f.request, f.identityRoot, new AbortController().signal);
-	// Settle reads the events [0, T) misses lines for: none read, so it tried no line and has no batch to record. The
-	// view shows a placeholder for each message, and no block is released.
-	expect(memoryTreeCalls(f)).toEqual([
-		"qorpera_memory_view",
-		"qorpera_memory_events_run",
-		"qorpera_memory_view",
-		"qorpera_memory_branches",
-		"qorpera_memory_view_record",
-		"qorpera_memory_view",
-	]);
-	const calls = f.pathCall.mock.calls;
-	const methods = calls.map(([method]) => method);
-	expect(methods.indexOf("qorpera_begin_native_company_execution_v3")).toBeLessThan(
-		methods.indexOf("qorpera_memory_events_run"),
-	);
-	const request = (name: CloudCompanyPathRpc) =>
-		(calls[methods.indexOf(name)]![1] as { p_request: Record<string, unknown> }).p_request;
-	expect(request("qorpera_memory_events_run")).toEqual({ session: f.context.identity.sessionId, start: 0, count: 2 });
-	expect(request("qorpera_memory_view_record")).toMatchObject({ placeholders: 2, waitedLines: 0 });
-	expect(request("qorpera_memory_view_record").waitMs).toEqual(expect.any(Number));
-});
-
-it("starts a run whose first request was not recorded, with its view, zoom and cache key", async () => {
-	const logged = vi.spyOn(console, "error").mockImplementation(() => undefined);
-	try {
-		const f = await memoryTreeFixture({ record: new Error("PRIVATE_RECORD_ERROR") });
-		const result = await f.runtime.execute(f.request, f.identityRoot, new AbortController().signal);
-		expect(result.delivery).toEqual({ messageCount: 2, finalMessageId: f.deliveries.get("final")?.messageId });
-		const evidence = JSON.parse(await readFile(f.evidence, "utf8"));
-		expect(evidence.threadParameters.developerInstructions).toContain(MEMORY_LINE);
-		const names = evidence.threadParameters.dynamicTools[0].tools.map((tool: { name: string }) => tool.name);
-		expect(names).toContain("zoom");
-		expect(evidence.context.agent).toHaveProperty("promptCacheKey");
-		expect(logged).toHaveBeenCalledWith("Memory view was not recorded (unknown)");
-	} finally {
-		logged.mockRestore();
-	}
-});
-
-it("fails a run whose view's lines were not released, before the record and the model start", async () => {
-	const f = await memoryTreeFixture({ release: new Error("PRIVATE_RELEASE_ERROR") });
-	await expect(f.runtime.execute(f.request, f.identityRoot, new AbortController().signal)).rejects.toThrow();
-	// Nor is the context bound, or the tree closed.
-	expect(memoryTreeCalls(f)).toEqual([
-		"qorpera_memory_view",
-		"qorpera_memory_view",
-		"qorpera_memory_branches",
-		"qorpera_memory_release",
-	]);
-	expect(f.pathCall.mock.calls.map(([method]) => method)).not.toContain("qorpera_bind_native_company_context");
-	await expect(readFile(f.evidence)).rejects.toMatchObject({ code: "ENOENT" });
 });
 
 it("runs a background worker blank: reading tools and its report, no mouth, no coworkers, no delegation", async () => {
@@ -3514,7 +3173,15 @@ it("does not fall back to local context or another harness when cloud context is
 			f.identityRoot,
 			new AbortController().signal,
 		),
+	).rejects.toThrow("no engine for a turn a Claude login pays for");
+	await expect(
+		f.runtime.execute(
+			{ ...f.request, authority: { ...f.request.authority, provider: "anthropic" } },
+			f.identityRoot,
+			new AbortController().signal,
+		),
 	).rejects.toThrow("Invalid cloud tool binding");
+	await expect(readFile(f.evidence)).rejects.toMatchObject({ code: "ENOENT" });
 });
 
 it.each([
@@ -3966,14 +3633,16 @@ it("reaches the first model request of a simple turn in a pinned number of seria
 	// tools are built, and before and after the execution's start) asked for the run's admission and then
 	// its read set, one after the other, not together: 12 before that. Since 20260930618000 each of the three is one
 	// call again, with both reads in it (qorpera_check_native_run): 15 before that.
-	expect(wave("qorpera_memory_run_log_place")).toBe(6);
-	expect(wave("qorpera_memory_run_resume_receipts")).toBe(6);
+	// WHY: Authority open overlaps Wave 4 reads, run-log open follows in Wave 5, and beforeModelStart skips redundant check_native_run calls around begin_v3.
+	expect(wave("describeToolAuthority")).toBe(4);
+	expect(wave("qorpera_memory_run_log_place")).toBe(5);
+	expect(wave("qorpera_memory_run_resume_receipts")).toBe(5);
 	expect(wave("qorpera_bind_native_company_context")).toBeGreaterThan(
 		wave("qorpera_begin_native_company_execution_v3"),
 	);
 	expect(wave("qorpera_fence_native_context")).toBeGreaterThan(wave("qorpera_bind_native_company_context"));
 	expect(wave("qorpera_fence_native_context")).toBe(wave("qorpera_record_native_context_view"));
-	expect(wave("qorpera_record_native_context_view")).toBe(12);
+	expect(wave("qorpera_record_native_context_view")).toBe(9);
 });
 
 it("lists a company run's tool catalog, and the tools more_tools opens, in their order", async () => {
@@ -4002,6 +3671,7 @@ it("lists a company run's tool catalog, and the tools more_tools opens, in their
 		"manage_worker",
 		"send_message",
 		"ask_member",
+		...subagentTools,
 		"more_tools",
 	]);
 	// more_tools lists every other tool the run has, in the order the run has them.
@@ -4029,7 +3699,10 @@ it("lists a company run's tool catalog, and the tools more_tools opens, in their
 		"read_event",
 		"send_mail",
 		"find_mail",
+		"manage_mail",
 		"manage_hook",
+		"place_phone_call",
+		"read_phone_call",
 		"publish_site",
 		"unpublish_site",
 		"share_app",
@@ -4042,14 +3715,13 @@ it("lists a company run's tool catalog, and the tools more_tools opens, in their
 	]);
 });
 
-it("offers make_picture to a run on a Codex login, and never to one on a member's ChatGPT plan (20260930746000)", async () => {
+it("offers make_picture to both Codex login and ChatGPT plan runs with a token", async () => {
 	const codex = await fixture("company-runtime");
 	await codex.runtime.execute(codex.request, codex.identityRoot, new AbortController().signal);
 	const offered = offeredNames(JSON.parse(await readFile(codex.evidence, "utf8")));
 	expect(offered).toContain("make_picture");
 	await rm(codex.identityRoot, { recursive: true, force: true });
 	await rm(codex.companyRoot, { recursive: true, force: true });
-	// A plan run's identity root holds the plan's token and an empty Codex home.
 	const plan = await fixture("company-runtime");
 	await rm(join(plan.identityRoot, "codex", "auth.json"));
 	await mkdir(join(plan.identityRoot, "chatgpt-plan"), { mode: 0o700 });
@@ -4057,7 +3729,7 @@ it("offers make_picture to a run on a Codex login, and never to one on a member'
 	await plan.runtime.execute(plan.request, plan.identityRoot, new AbortController().signal);
 	const names = offeredNames(JSON.parse(await readFile(plan.evidence, "utf8")));
 	expect(names).toContain("save_app");
-	expect(names).not.toContain("make_picture");
+	expect(names).toContain("make_picture");
 });
 
 it("offers narrate_app to a Codex login's run with machines, on demand, and to no run without a voice lane", async () => {
@@ -4324,6 +3996,1204 @@ describe("Gemini 4 Neon conversation runs", () => {
 		};
 	}
 
+	const CLAUDE_LOGIN_ID = "33333333-3333-4333-8333-333333333333";
+	async function claudeFixture(
+		script: FakeClaudeScript,
+		claudeWorker = true,
+		wiring: { home?: boolean } = {},
+		mode = "company-runtime",
+		extra: Partial<ConstructorParameters<typeof CloudNativeCompanyRuntime>[0]> = {},
+		machines = false,
+	) {
+		const boxes: FakeClaude[] = [];
+		let loginAnswer: Record<string, unknown> | undefined;
+		const f = await fixture(mode, false, undefined, machines, false, 15_000, false, wiring, {
+			...extra,
+			...(claudeWorker
+				? {
+						claudeWorker: {
+							logins: {
+								origin: "https://vault.example",
+								runtimeToken: VAULT_TOKEN,
+								companyId: "22222222-2222-4222-8222-222222222222",
+								holder: () => "H".repeat(43),
+								fetch: async () => {
+									if (loginAnswer) return Response.json(loginAnswer);
+									const envelope = Buffer.from('{"claudeAiOauth":{}}');
+									return Response.json({
+										schema: "qorpera.claude-login-files-for-run/v1",
+										state: "open",
+										claudeLoginId: CLAUDE_LOGIN_ID,
+										version: 1,
+										envelopeSha256: "a".repeat(64),
+										files: { ".credentials.json": envelope.toString("base64") },
+									});
+								},
+							},
+							launchConversation: async (options) => {
+								const claude = new FakeClaude(options);
+								boxes.push(claude);
+								return fakeClaudeBox(claude, script);
+							},
+						},
+					}
+				: {}),
+		});
+		const paid = { provider: "anthropic", nativeHarness: "claude-code", model: "claude-opus-5-6" } as const;
+		Object.assign(f.request.authority, paid);
+		Object.assign(f.binding, paid);
+		Object.assign(f.context.identity, paid);
+		Object.assign(f.authority.identity, paid);
+		f.context.claude = { model: "claude-opus-5-6", effort: "high" };
+		const original = f.pathCall.getMockImplementation()!;
+		f.pathCall.mockImplementation(async (method, args, signal) =>
+			method === "qorpera_record_claude_run_usage" || method === "qorpera_record_provider_usage_signal"
+				? { recorded: true }
+				: original(method, args, signal),
+		);
+		await rm(join(f.identityRoot, "codex"), { recursive: true, force: true });
+		return {
+			...f,
+			boxes,
+			answerLogin: (answer: Record<string, unknown>) => {
+				loginAnswer = answer;
+			},
+		};
+	}
+	const claudeFinal = { idempotencyKey: "claude-final-1", text: "Done.", phase: "final" };
+
+	it("runs a conversation turn a Claude login pays for on Claude Code, and never starts Codex", async () => {
+		const f = await claudeFixture(
+			async (claude) => {
+				await claude.init();
+				claude.emit({
+					type: "rate_limit_event",
+					rate_limit_info: {
+						status: "allowed",
+						unifiedWindows: { seven_day: { utilization: 0.12, resetsAt: 1 } },
+					},
+				});
+				await claude.answer("", [{ id: "toolu_1", name: "send_message", input: claudeFinal }]);
+				claude.result();
+			},
+			true,
+			{ home: true },
+		);
+		const result = await f.runtime.execute(f.request, f.identityRoot, new AbortController().signal);
+		expect(result.providerSessionId).toMatch(/^claude-code:2\.1\.358:/);
+		expect(result.delivery.messageCount).toBe(1);
+		const [claude] = f.boxes;
+		expect(claude?.options).toMatchObject({ model: "claude-opus-5-6", effort: "high" });
+		expect(claude?.options.system).not.toContain("# Claude for this conversation");
+		const offered = (claude?.offered ?? []).map((entry) => `${entry.name} ${entry.description}`).join(" ");
+		expect(offered).toContain("send_message");
+		for (const absent of ["make_picture", "narrate_app", "subagent"]) expect(offered).not.toContain(absent);
+		expect(rpcCalls(f, "qorpera_record_claude_run_usage")).toHaveLength(1);
+		expect(rpcCalls(f, "qorpera_company_home_available")).toHaveLength(0);
+		expect(rpcCalls(f, "qorpera_record_provider_usage_signal")).toHaveLength(0);
+		await expect(readFile(f.evidence, "utf8")).rejects.toThrow();
+	});
+
+	it.each([
+		["another release's bundle", "e".repeat(64), "bundle-compatibility"],
+		["this bundle", undefined, "company-context"],
+	])("runs no turn on a model that is gone, and names %s first", async (_what, sha256, stage) => {
+		const f = await claudeFixture(async () => undefined);
+		Object.assign(f.context, { claude: { model: "claude-opus-5-5", effort: "high" } });
+		if (sha256) Object.assign(f.context.identity, { runtimeBundleSha256: sha256 });
+		const error = await f.runtime
+			.execute(f.request, f.identityRoot, new AbortController().signal)
+			.catch((thrown: unknown) => thrown);
+		expect(nativeRuntimeFailureMetadata(error)).toMatchObject({ stage });
+		expect(nativeProviderFailureCode(error)).toMatch(
+			sha256 ? /^NATIVE_BUNDLE_COMPATIBILITY:/ : /^NATIVE_COMPANY_CONTEXT:/,
+		);
+		expect(f.boxes).toEqual([]);
+	});
+
+	it("records a Claude plan's limit with its reset on the run's own login", async () => {
+		const resetsAt = Math.floor(Date.now() / 1000) + 3600;
+		const f = await claudeFixture(async (claude) => {
+			await claude.init();
+			claude.emit({ type: "rate_limit_event", rate_limit_info: { status: "rejected", resetsAt } });
+			claude.result({ is_error: true, api_error_status: 429 });
+		});
+		const error = await f.runtime
+			.execute(f.request, f.identityRoot, new AbortController().signal)
+			.catch((caught: unknown) => caught);
+		expect(nativeRuntimeFailureMetadata(error)).toMatchObject({ stage: "claude-engine", usageSignal: "usage_limit" });
+		expect(rpcCalls(f, "qorpera_record_provider_usage_signal").map(([, args]) => args)).toMatchObject([
+			{ p_signal_kind: "usage_limit", p_resets_at: new Date(resetsAt * 1000).toISOString() },
+		]);
+		await expect(readFile(f.evidence, "utf8")).rejects.toThrow();
+	});
+
+	it("refuses a turn a Claude login pays for on a host without Claude Code", async () => {
+		const without = await claudeFixture(async () => undefined, false);
+		const refused = await without.runtime
+			.execute(without.request, without.identityRoot, new AbortController().signal)
+			.catch((caught: unknown) => caught);
+		expect(nativeRuntimeFailureMetadata(refused)).toMatchObject({
+			stage: "claude-engine",
+			category: "authority_unavailable",
+		});
+		await expect(readFile(without.evidence, "utf8")).rejects.toThrow();
+	});
+
+	const CLAUDE_TURN_CLOSED =
+		"This session runs on a Claude login, and Qorpera cannot run it on Claude here right now. Nothing was changed. Reply here to try again later.";
+	const olderInterfaceWake = (wake: object, companyId: string, sessionId: string, leaseToken: string) => ({
+		...wake,
+		source: {
+			kind: "surface-session",
+			id: sessionId,
+			occurrenceKey: `surface-session:${sessionId}:${leaseToken}`,
+		},
+		payload: {
+			schema: "qorpera.surface-session-wake/v1",
+			surfaceSessionId: sessionId,
+			surfaceId: randomUUID(),
+			profileId: companyId,
+			surfaceSlug: "identity",
+			sourceKind: "folder",
+			originKind: "member",
+			memberInitiated: true,
+			leaseToken,
+		},
+	});
+	const codingWake = (wake: { payload: Record<string, unknown> }, harness: string) => ({
+		...wake,
+		payload: {
+			...wake.payload,
+			species: "coding",
+			...(harness === "claude-code" ? { harness } : {}),
+			coding: {
+				harness,
+				repository: { host: "github.com", owner: "acme", name: "shop", baseBranch: "main" },
+				branch: `qorpera/coding/${wake.payload.workerId}`,
+				baseSha: null,
+				harnessSessionRef: null,
+				sequence: wake.payload.sequence,
+			},
+		},
+	});
+
+	it("hands a Claude Code coding session on a Claude login to the coding driver, and records its plan's limit", async () => {
+		const resetsAt = new Date(Date.now() + 3600_000).toISOString();
+		const execute = vi.fn(async (...given: unknown[]): Promise<never> => {
+			const context = given[3] as { onClaudeLimit?: (at: string) => void };
+			context.onClaudeLimit?.(resetsAt);
+			throw tagNativeRuntimeFailure(
+				new Error("CODING_CLAUDE_RATE_LIMITED"),
+				"coding-session",
+				"provider_failed",
+				"usage_limit",
+			);
+		});
+		const f = await claudeFixture(async () => undefined, true, {}, "company-worker", { coding: { execute } });
+		const original = f.pathCall.getMockImplementation()!;
+		f.pathCall.mockImplementation(async (method, args, signal) => {
+			const answer = await original(method, args, signal);
+			return method === "qorpera_read_native_wake"
+				? codingWake(answer as { payload: Record<string, unknown> }, "claude-code")
+				: answer;
+		});
+		await expect(f.runtime.execute(f.request, f.identityRoot, new AbortController().signal)).rejects.toThrow(
+			"CODING_CLAUDE_RATE_LIMITED",
+		);
+		expect(execute).toHaveBeenCalledTimes(1);
+		const context = execute.mock.calls[0]?.[3] as Record<string, unknown>;
+		expect(context.claude).toEqual({ model: "claude-opus-5-6", effort: "high" });
+		for (const absent of ["pictures", "voice", "gemini", "inboxMail"]) expect(context).not.toHaveProperty(absent);
+		expect(rpcCalls(f, "qorpera_record_provider_usage_signal").map(([, args]) => args)).toMatchObject([
+			{ p_signal_kind: "usage_limit", p_resets_at: resetsAt },
+		]);
+		await expect(readFile(f.evidence, "utf8")).rejects.toThrow();
+	});
+
+	it.each([
+		["the Co-Founder", "company-runtime", true],
+		["the Co-Founder outside Surface-First", "company-runtime", false],
+		["a worker", "company-worker", true],
+	])("tells %s on Claude only what holds there", async (kind, mode, surfaceFirst) => {
+		let schemas = "";
+		const f = await claudeFixture(
+			async (claude) => {
+				await claude.init();
+				schemas = JSON.stringify(await claude.tools());
+				claude.result({ is_error: true, api_error_status: 500 });
+			},
+			true,
+			{},
+			mode,
+			{ surfaceFirst },
+			true,
+		);
+		await f.runtime.execute(f.request, f.identityRoot, new AbortController().signal).catch(() => undefined);
+		const system = f.boxes[0]?.options.system ?? "";
+		expect(system).toContain("You have no web search tool");
+		for (const wrong of [
+			/codex/i,
+			/web\.run/,
+			/picked Claude/,
+			/your machine is up/,
+			/tracked human tasks/,
+			/subagent_|narrate_app|make_picture/,
+		]) {
+			expect(system).not.toMatch(wrong);
+			expect(schemas).not.toMatch(wrong);
+		}
+		const staff = kind !== "a worker";
+		expect(system.includes("# This run is on Claude")).toBe(staff);
+		expect(system).not.toMatch(/Interface sessions cannot be started|sessions cannot be started from a conversation/);
+		for (const tool of [
+			"start_surface_session",
+			"steer_surface_session",
+			"manage_mission",
+			"manage_surface_automation",
+			"spawn_cross_surface_session",
+		])
+			expect(schemas.includes(`"name":"${tool}"`), tool).toBe(staff && surfaceFirst);
+		expect(system.includes("immediately launch a 2-to-3-direction Identity exploration")).toBe(staff && surfaceFirst);
+		expect(system.includes("needs an answer from the member, ask on a card (ask_member)")).toBe(
+			staff && surfaceFirst,
+		);
+		expect(system).not.toMatch(/cannot be saved|cannot be changed|company-wide Scheduled Agent/);
+		expect(system.includes("A routine you save here is paid by that login too")).toBe(staff);
+		expect(system.includes("# Standing work")).toBe(staff);
+		expect(system).not.toMatch(/event for webhooks|file_change for files/);
+		expect(system.includes("save a when_done one on its file")).toBe(staff);
+		if (staff && !surfaceFirst) {
+			expect(system).toContain("Set up your daily planning routine. Then send");
+			expect(system).toContain("If the routine is missing, set it up again.");
+		}
+		if (staff) expect(schemas).toContain("harness claude-code and repository");
+		expect(schemas.includes('"create_surface"')).toBe(staff && surfaceFirst);
+	});
+
+	const ownRoutine = (f: Awaited<ReturnType<typeof claudeFixture>>) => {
+		const { id, routineKey } = f.wake.routine as { id: string; routineKey: string };
+		const path = `QorperaOS/agents/nora/routines/${routineKey}.md`;
+		f.folderFiles.set(
+			path,
+			writeRoutineFile({
+				id,
+				title: "Invoice follow-up",
+				status: "active",
+				trigger: { when: "once", at: "2026-09-02T08:00:00Z" },
+				timezone: "Europe/Copenhagen",
+				ends: null,
+				runs: null,
+				quiet: null,
+				effort: "medium",
+				reply: "optional",
+				conclusion: null,
+				instructions: "Check the inbox and file anything new.",
+			}),
+		);
+		const staged = f.stagedBytes();
+		const saved: { path: string; text: string }[] = [];
+		f.control.beginToolOperation.mockImplementation(async (_binding, input) => ({
+			run_id: f.binding.runId,
+			receipt_id: input.receiptId,
+			state: "executing",
+			result: null,
+			output_snapshot_id: null,
+			proposal_id: null,
+		}));
+		f.control.completeFolderToolOperation.mockImplementation(async (_binding, input) => ({
+			run_id: f.binding.runId,
+			receipt_id: input.receiptId,
+			state: "completed",
+			result: input.result,
+			folder_commit_id: input.folderCommitId,
+		}));
+		const original = f.pathCall.getMockImplementation()!;
+		f.pathCall.mockImplementation(async (method, args, signal) => {
+			if (method === "qorpera_folder_follow_up_run_commit") return { more: false };
+			if (method !== "qorpera_folder_commit") return original(method, args, signal);
+			const units = args.p_units as { op: string; path: string; file: { fileSha256: string } }[];
+			for (const unit of units) saved.push({ path: unit.path, text: staged.get(unit.file.fileSha256) as string });
+			return {
+				schema: "qorpera.folder-commit/v1",
+				commitId: randomUUID(),
+				seq: 2,
+				replay: false,
+				units: units.map((unit, index) => ({
+					unit: index + 1,
+					op: unit.op,
+					path: unit.path,
+					outcome: "saved",
+					version: randomUUID(),
+				})),
+			};
+		});
+		return { path, saved };
+	};
+	const NEXT_RUN = "2099-01-05T09:00:00Z";
+	const decideNext = {
+		id: "decide",
+		name: "decide_routine",
+		input: { action: "next", operationKey: "next-1", at: NEXT_RUN },
+	};
+
+	it("runs a dynamic routine on Claude: its wake is the input, and its decision is saved", async () => {
+		const f = await claudeFixture(
+			async (claude) => {
+				await claude.init();
+				await claude.answer("", [decideNext]);
+				await claude.answer("", [{ id: "final", name: "send_message", input: claudeFinal }]);
+				claude.result();
+			},
+			true,
+			{},
+			"company-dynamic",
+		);
+		const { path, saved } = ownRoutine(f);
+		const result = await f.runtime.execute(f.request, f.identityRoot, new AbortController().signal);
+		expect(result.providerSessionId).toMatch(/^claude-code:/);
+		expect(result.delivery.messageCount).toBe(1);
+		const [claude] = f.boxes;
+		const input = JSON.parse(claude?.heard[0] ?? "{}");
+		expect(input.wake).toMatchObject({
+			kind: "routine",
+			routine: { intent: "Check the inbox and file anything new.", dynamic: true },
+		});
+		expect(claude?.heard).toHaveLength(1);
+		const system = claude?.options.system ?? "";
+		for (const told of [
+			"# This run: your routine",
+			"# This routine is dynamic",
+			"# Standing work",
+			"# This run is on Claude",
+		])
+			expect(system).toContain(told);
+		expect(system).not.toMatch(/conversation is on Claude|codex/i);
+		expect(claude?.offered.map((tool) => tool.name)).toContain("decide_routine");
+		expect(claude?.results.map((entry) => entry.isError)).toEqual([false, false]);
+		expect(saved).toHaveLength(1);
+		expect(saved[0]?.path).toBe(path);
+		expect(saved[0]?.text).toMatch(/2099-01-05T09:/);
+		await expect(readFile(f.evidence, "utf8")).rejects.toThrow();
+	});
+
+	it("asks a Claude run that forgot its routine's decision once, and takes it then", async () => {
+		const f = await claudeFixture(
+			async (claude, message) => {
+				if (message === 1) {
+					await claude.init();
+					await claude.answer("Nothing new.");
+				} else await claude.answer("", [decideNext]);
+				claude.result();
+			},
+			true,
+			{},
+			"company-dynamic",
+		);
+		const { saved } = ownRoutine(f);
+		await f.runtime.execute(f.request, f.identityRoot, new AbortController().signal);
+		expect(f.boxes[0]?.heard).toHaveLength(2);
+		expect(f.boxes[0]?.heard[1]).toContain("call decide_routine now, with next or conclude");
+		expect(f.boxes[0]?.results.map((entry) => entry.isError)).toEqual([false]);
+		expect(saved).toHaveLength(1);
+	});
+
+	it("runs a company-wide Scheduled Agent on Claude with the Co-Founder's planning, and may stay silent", async () => {
+		const f = await claudeFixture(
+			async (claude) => {
+				await claude.init();
+				await claude.answer("All quiet.");
+				claude.result();
+			},
+			true,
+			{},
+			"company-silent",
+			{ surfaceFirst: true },
+		);
+		const result = await f.runtime.execute(f.request, f.identityRoot, new AbortController().signal);
+		expect(result.delivery).toEqual({ messageCount: 0, finalMessageId: null });
+		expect(f.boxes[0]?.heard).toHaveLength(1);
+		const system = f.boxes[0]?.options.system ?? "";
+		expect(system).toContain("Co-Founder Pulse (cofounder-pulse) drives Day-1/Day-2 and ongoing check-ins");
+		expect(system).toContain("Review Scheduled Agents (including cofounder-pulse) with manage_surface_automation");
+		expect(system).not.toMatch(/codex|chatgpt/i);
+		const offered = f.boxes[0]?.offered.map((tool) => tool.name) ?? [];
+		expect(offered).toEqual(expect.arrayContaining(["start_surface_session", "manage_surface_automation"]));
+		for (const absent of ["decide_routine", "send_message", "ask_member"]) expect(offered).not.toContain(absent);
+	});
+
+	it("parks an approval of a routine's run on Claude at once, with nobody there to answer", async () => {
+		const reviewId = randomUUID();
+		const f = await claudeFixture(
+			async (claude) => {
+				await claude.init();
+				await claude.answer("", [
+					{
+						id: "hire",
+						name: "hire_agent",
+						input: {
+							operationKey: "hire-1",
+							name: "Vera",
+							role: "Support",
+							jobDescription: "Answer customers.",
+							firstAssignment: "Read the open mails.",
+						},
+					},
+				]);
+				claude.result();
+			},
+			true,
+			{},
+			"company-silent",
+		);
+		const original = f.pathCall.getMockImplementation()!;
+		const parks: unknown[] = [];
+		f.pathCall.mockImplementation(async (method, args, signal) => {
+			if (method === "qorpera_begin_action_review")
+				return { schema: "qorpera.action-review-begin/v1", state: "pending", reviewId, approverName: "Ada" };
+			if (method === "qorpera_await_action_review") {
+				parks.push(args.p_park);
+				return { schema: "qorpera.action-review-await/v1", state: "parked" };
+			}
+			return original(method, args, signal);
+		});
+		await f.runtime.execute(f.request, f.identityRoot, new AbortController().signal);
+		expect(JSON.stringify(f.boxes[0]?.results[0])).toContain(
+			"APPROVAL_PENDING: The action waits for approval from Ada",
+		);
+		expect(parks).toEqual([true]);
+	});
+
+	it.each([
+		["the plan's limit", 429, "usage_limit"],
+		["a refused sign-in", 401, "sign_in_refused"],
+	])("reports %s of a routine's run on its own login", async (_what, status, signal) => {
+		const resetsAt = Math.floor(Date.now() / 1000) + 3600;
+		const f = await claudeFixture(
+			async (claude) => {
+				await claude.init();
+				if (status === 429)
+					claude.emit({ type: "rate_limit_event", rate_limit_info: { status: "rejected", resetsAt } });
+				claude.result({ is_error: true, api_error_status: status });
+			},
+			true,
+			{},
+			"company-dynamic",
+		);
+		const error = await f.runtime
+			.execute(f.request, f.identityRoot, new AbortController().signal)
+			.catch((caught: unknown) => caught);
+		expect(nativeRuntimeFailureMetadata(error)).toMatchObject({ stage: "claude-engine", usageSignal: signal });
+		expect(rpcCalls(f, "qorpera_record_provider_usage_signal").map(([, args]) => args)).toEqual([
+			{
+				p_binding: f.binding,
+				p_signal_kind: signal,
+				...(status === 429 ? { p_resets_at: new Date(resetsAt * 1000).toISOString() } : {}),
+			},
+		]);
+		expect(f.boxes[0]?.heard).toHaveLength(1);
+	});
+
+	it("runs a conversation on a member's API key: the words name the key, and its use is reported", async () => {
+		const key = ["sk-ant", "api03", "testtesttesttesttest"].join("-");
+		const until = "2099-01-01T00:00:00.000Z";
+		let stopped = false;
+		const f = await claudeFixture(async (claude) => {
+			await claude.init();
+			stopped = true;
+			await claude.answer("", [
+				{ id: "toolu_1", name: "send_message", input: { ...claudeFinal, phase: "progress" } },
+			]);
+			claude.result();
+		});
+		const original = f.pathCall.getMockImplementation()!;
+		f.pathCall.mockImplementation(async (method, args, signal) => {
+			if (method === "qorpera_report_claude_key_use")
+				return {
+					schema: "qorpera.claude-key-use/v1",
+					stop: stopped,
+					reason: stopped ? "credit" : null,
+					holdUntil: stopped ? until : null,
+					remainingMicrousd: stopped ? 0 : null,
+				};
+			return original(method, args, signal);
+		});
+		f.answerLogin({
+			schema: "qorpera.claude-key-for-run/v1",
+			state: "open",
+			claudeLoginId: "22222222-2222-4222-8222-222222222222",
+			version: 1,
+			apiKey: key,
+			remainingMicrousd: null,
+		});
+		await f.runtime.execute(f.request, f.identityRoot, new AbortController().signal).catch(() => undefined);
+		const system = f.boxes[0]?.options.system ?? "";
+		expect(f.boxes[0]?.options.apiKey).toBe(key);
+		expect(system).toContain("A member's Anthropic API key pays for this run");
+		expect(system).not.toMatch(/Claude login pays|Claude plan|paid by that login/);
+		expect(rpcCalls(f, "qorpera_report_claude_key_use")[0]?.[1]).toMatchObject({
+			p_binding: f.binding,
+			p_report: { schema: "qorpera.claude-key-use-report/v1", part: "turn" },
+		});
+		expect(rpcCalls(f, "qorpera_record_provider_usage_signal").map(([, args]) => args)).toEqual([
+			{ p_binding: f.binding, p_signal_kind: "usage_limit", p_resets_at: until },
+		]);
+		expect(JSON.stringify(f.pathCall.mock.calls)).not.toContain(key);
+	});
+
+	it("starts a paused Claude run's second attempt from its earlier receipts", async () => {
+		const receipt = { receiptId: randomUUID(), logicalOperationKey: "mail_send:intro", status: "completed" };
+		const f = await claudeFixture(async (claude) => {
+			await claude.init();
+			await claude.answer("", [{ id: "toolu_1", name: "send_message", input: claudeFinal }]);
+			claude.result();
+		});
+		const original = f.pathCall.getMockImplementation()!;
+		f.pathCall.mockImplementation(async (method, args, signal) => {
+			if (method === "qorpera_memory_run_resume_receipts")
+				return {
+					schema: "qorpera.memory-run-resume-receipts/v1",
+					why: "limit_reset",
+					receipts: [receipt],
+					completedOmitted: 0,
+				};
+			if (method === "qorpera_memory_run_resume_record")
+				return {
+					schema: "qorpera.memory-run-resume-record/v1",
+					why: "limit_reset",
+					stepsRead: 0,
+					unknownCalls: [],
+				};
+			return original(method, args, signal);
+		});
+		const result = await f.runtime.execute(f.request, f.identityRoot, new AbortController().signal);
+		expect(result.delivery.messageCount).toBe(1);
+		const [first] = f.boxes[0]?.heard ?? [];
+		expect(first).toContain("mail_send:intro");
+		expect(first).toContain(receipt.receiptId);
+		expect(first).toContain('"schema":"qorpera.native-company-context/v2"');
+		expect(f.boxes[0]?.heard).toHaveLength(1);
+	});
+
+	it.each([
+		["a Codex coding session", "company-worker"],
+		["a Gemini coding session", "company-worker"],
+		["a light ask", "compact"],
+		["an Interface session", "compact"],
+	])("refuses %s on a Claude login, also where Claude Code runs", async (kind, mode) => {
+		const f = await claudeFixture(async () => undefined, true, {}, mode);
+		const original = f.pathCall.getMockImplementation()!;
+		f.pathCall.mockImplementation(async (method, args, signal) => {
+			const answer = await original(method, args, signal);
+			if (method !== "qorpera_read_native_wake" || kind === "a light ask") return answer;
+			const wake = answer as { source: Record<string, unknown>; payload: Record<string, unknown> };
+			if (kind.endsWith("coding session")) return codingWake(wake, kind.includes("Codex") ? "codex" : "gemini");
+			return olderInterfaceWake(wake, f.context.identity.companyId, randomUUID(), randomUUID());
+		});
+		const refused = await f.runtime
+			.execute(f.request, f.identityRoot, new AbortController().signal)
+			.catch((caught: unknown) => caught);
+		expect(nativeRuntimeFailureMetadata(refused)).toMatchObject({
+			stage: "claude-engine",
+			category: "authority_unavailable",
+		});
+		expect(f.boxes).toHaveLength(0);
+		await expect(readFile(f.evidence, "utf8")).rejects.toThrow();
+		expect(rpcCalls(f, "qorpera_native_surface_complete_turn")).toHaveLength(kind === "an Interface session" ? 1 : 0);
+	});
+
+	async function olderInterfaceTurn(complete: () => Promise<unknown>) {
+		const f = await claudeFixture(async () => undefined, true, {}, "compact");
+		const sessionId = randomUUID();
+		const leaseToken = randomUUID();
+		const original = f.pathCall.getMockImplementation()!;
+		f.pathCall.mockImplementation(async (method, args, signal) => {
+			if (method === "qorpera_native_surface_complete_turn") return await complete();
+			const answer = await original(method, args, signal);
+			return method === "qorpera_read_native_wake"
+				? olderInterfaceWake(answer as object, f.context.identity.companyId, sessionId, leaseToken)
+				: answer;
+		});
+		const error = await f.runtime
+			.execute(f.request, f.identityRoot, new AbortController().signal)
+			.catch((caught: unknown) => caught);
+		expect(nativeProviderFailureCode(error)).toBe("NATIVE_CLAUDE_ENGINE:AUTHORITY_UNAVAILABLE");
+		expect(f.boxes).toHaveLength(0);
+		await expect(readFile(f.evidence, "utf8")).rejects.toThrow();
+		expect(rpcCalls(f, "qorpera_native_surface_complete_turn").map(([, args]) => args)).toEqual([
+			{
+				p_profile_id: f.context.identity.companyId,
+				p_session_id: sessionId,
+				p_state: "failed",
+				p_reply_text: CLAUDE_TURN_CLOSED,
+				p_question: null,
+				p_note_paths: null,
+				p_branch_head_sha: null,
+				p_lease_token: leaseToken,
+			},
+		]);
+	}
+
+	it("tells an Interface session once that its older kind of turn cannot run on Claude, then refuses the run", async () => {
+		const logged = vi.spyOn(console, "error").mockImplementation(() => undefined);
+		await olderInterfaceTurn(async () => ({ state: "failed" }));
+		expect(logged.mock.calls.flat().join("\n")).not.toContain("The session was not told");
+	});
+
+	it("refuses that run the same way when the session cannot be told", async () => {
+		const logged = vi.spyOn(console, "error").mockImplementation(() => undefined);
+		await olderInterfaceTurn(async () => {
+			throw new Error("PRIVATE_CONTROL_PLANE_TEXT");
+		});
+		expect(logged.mock.calls).toContainEqual(["The session was not told it cannot run on Claude (unknown)"]);
+	});
+
+	it("never tells a session ChatGPT pays for that it runs on Claude", async () => {
+		const { f } = await runNarrationCase({
+			vaultAnswer: {
+				schema: "qorpera.gemini-key-for-run/v1",
+				state: "refused",
+				reason: "CAP_REACHED",
+				spendMonth: "2026-11",
+				monthSpendMicrodollars: 1_000_000,
+				monthlyCapCents: 100,
+			},
+			ttsFetch: vi.fn<typeof fetch>(),
+		});
+		const completed = rpcCalls(f, "qorpera_native_surface_complete_turn").map(([, args]) => args);
+		expect(completed).toHaveLength(1);
+		expect(completed[0]?.p_state).toBe("ready");
+		expect(completed[0]?.p_reply_text).not.toContain("Claude");
+	});
+
+	const INTERFACES = {
+		website: {
+			sourceKind: "code_repo",
+			workspaceKind: "git_repo",
+			slug: "website",
+			tools: ["coding_record_change", "coding_publish_artifact", "coding_report_progress"],
+			stage: {
+				name: "coding_record_change",
+				input: { title: "Hero", summary: "New hero", parentSha: "a".repeat(40), commitSha: "b".repeat(40) },
+			},
+			finish: { headSha: "b".repeat(40) },
+		},
+		"a Studio": {
+			sourceKind: "folder",
+			workspaceKind: "surface_folder",
+			slug: "pricing-lab",
+			tools: ["stage_surface_patch", "compose_surface_layout", "inspect_surface", "company_read"],
+			stage: {
+				name: "stage_surface_patch",
+				input: { title: "Prices", summary: "Prices", ops: [{ op: "write_text", path: "a.md", content: "# A\n" }] },
+			},
+			finish: {},
+		},
+		Identity: {
+			sourceKind: "folder",
+			workspaceKind: "surface_folder",
+			slug: "identity",
+			tools: ["stage_surface_patch", "compose_surface_layout", "inspect_surface", "company_read"],
+			stage: {
+				name: "stage_surface_patch",
+				input: {
+					title: "Voice",
+					summary: "Voice",
+					ops: [{ op: "write_text", path: "voice.md", content: "Calm\n" }],
+				},
+			},
+			finish: {},
+		},
+		"an Ops Interface": {
+			sourceKind: "native_ops",
+			workspaceKind: "surface_ops",
+			slug: "money",
+			tools: ["stage_surface_ops_action", "company_read", "company_list"],
+			stage: {
+				name: "stage_surface_ops_action",
+				input: {
+					title: "Mail",
+					summary: "Mail",
+					actionKind: "draft_email",
+					actionPayload: { to: "a@example.com" },
+				},
+			},
+			finish: {},
+		},
+		"the Inbox": {
+			sourceKind: "native_ops",
+			workspaceKind: "surface_ops",
+			slug: "inbox",
+			tools: ["stage_surface_ops_action", "find_mail", "read_event", "manage_mail"],
+			stage: {
+				name: "stage_surface_ops_action",
+				input: {
+					title: "Mail",
+					summary: "Mail",
+					actionKind: "draft_email",
+					actionPayload: { to: "a@example.com" },
+				},
+			},
+			finish: {},
+		},
+	} as const;
+
+	async function interfaceTurn(kind: keyof typeof INTERFACES, submits = true) {
+		const surface = INTERFACES[kind];
+		const ids = { sessionId: randomUUID(), surfaceId: randomUUID(), leaseToken: randomUUID() };
+		const boxes: { options: ClaudeCodeBoxOptions; claude: FakeClaude }[] = [];
+		const submissions: Record<string, unknown>[] = [];
+		const coding: Record<string, unknown> = {};
+		const usage = vi.fn(async () => undefined);
+		const open = vi.fn(async () => ({
+			claudeLoginId: CLAUDE_LOGIN_ID,
+			version: 1,
+			envelopeSha256: "a".repeat(64),
+			files: new Map([[".claude.json" as const, Buffer.from('{"oauthAccount":{"emailAddress":"m@example.test"}}')]]),
+			fileSha256: {},
+		}));
+		let authority: () => Record<string, unknown> = () => ({});
+		const driver = new CloudNativeCodingRuntime({
+			control: {
+				describeToolAuthority: async () => authority() as never,
+				beginToolOperation: vi.fn(),
+				completeToolOperation: vi.fn(),
+				call: async (method, args) => {
+					if (method === "qorpera_authorize_coding_turn") return { ...authority(), coding };
+					if (method === "qorpera_read_coding_turn_context")
+						return {
+							schema: "qorpera.coding-turn-context/v2",
+							workerId: coding.workerId,
+							sequence: 1,
+							input: { from: "dispatch", text: null, answers: null },
+							earlierTurns: [],
+							omittedEarlierTurns: 0,
+							commands: { running: [], stopped: [], omitted: 0 },
+						};
+					if (method === "qorpera_submit_coding_turn") {
+						const input = args.p_submission as Record<string, unknown>;
+						submissions.push(input);
+						coding.submission = {
+							schema: "qorpera.coding-submission/v1",
+							workerId: coding.workerId,
+							sequence: 1,
+							kind: input.kind,
+							state: "submitted",
+							headSha: input.headSha ?? null,
+							operationKey: input.operationKey,
+						};
+						return coding.submission;
+					}
+					const { identity } = authority() as { identity: Record<string, unknown> };
+					return {
+						schema: "qorpera.native-company-execution-start/v1",
+						runId: identity.runId,
+						jobId: identity.jobId,
+						leaseId: identity.leaseId,
+						binarySha256: args.p_binary_sha256,
+						runtimeBundleSha256: identity.runtimeBundleSha256,
+						reasoningEffort: identity.reasoningEffort,
+						reasoningPolicySha256: identity.reasoningPolicySha256,
+						toolCatalogSha256: createHash("sha256").update(String(args.p_tool_catalog_text)).digest("hex"),
+						contextSha256: args.p_context_sha256,
+						contextBytes: args.p_context_bytes,
+					};
+				},
+			},
+			gateway: () => ({ authorize: async () => undefined, start: vi.fn(), read: vi.fn(), cancel: vi.fn() }),
+			command: ["/pinned/codex"],
+			binarySha256: CLOUD_RUNTIME_NATIVE_BINARY_SHA256,
+			claude: {
+				channel: () => ({ open: vi.fn() }),
+				logins: { open },
+				recordUsage: usage,
+				launch: async (options) => {
+					const claude = new FakeClaude({
+						mcpSocketPath: options.mcp?.socketPath,
+						model: options.model,
+					} as unknown as ConstructorParameters<typeof FakeClaude>[0]);
+					boxes.push({ options, claude });
+					void (async () => {
+						const tools = (await claude.tools()).map((tool) => `mcp__qorpera__${tool.name}`);
+						await claude.init({ tools: [...CLAUDE_BOX_TOOLS, ...tools] });
+						claude.emit({
+							type: "rate_limit_event",
+							rate_limit_info: {
+								status: "allowed",
+								unifiedWindows: { seven_day: { utilization: 0.12, resetsAt: 1 } },
+							},
+						});
+						if (submits) {
+							await claude.call({ id: "stage", ...surface.stage });
+							await claude.call({
+								id: "finish",
+								name: "coding_finish",
+								input: { operationKey: "finish-1", summary: "Ready to look at.", ...surface.finish },
+							});
+						}
+						claude.result();
+						claude.stop();
+					})();
+					return {
+						lines: claude.lines(),
+						exited: claude.exited.then(() => 0),
+						stderr: () => "",
+						overflowed: () => false,
+						shell: {} as ClaudeCodeBox["shell"],
+						close: async () => claude.stop(),
+					};
+				},
+			},
+		});
+		const f = await claudeFixture(async () => undefined, true, {}, "company-worker", {
+			coding: driver,
+			surfaceFirst: true,
+		});
+		authority = () => f.authority as unknown as Record<string, unknown>;
+		const original = f.pathCall.getMockImplementation()!;
+		const wake = (await original(
+			"qorpera_read_native_wake",
+			{ p_binding: f.binding },
+			AbortSignal.timeout(1000),
+		)) as {
+			payload: Record<string, unknown>;
+		};
+		const workerId = String(wake.payload.workerId);
+		const repository =
+			surface.workspaceKind === "git_repo"
+				? { host: "qorpera", owner: "surfaces", name: surface.slug, baseBranch: "main" }
+				: null;
+		Object.assign(coding, {
+			workerId,
+			sequence: 1,
+			turnId: randomUUID(),
+			vmId: randomUUID(),
+			harness: "claude-code",
+			claude: { model: "claude-opus-5-6", effort: "high" },
+			workspaceKind: surface.workspaceKind,
+			surfaceSessionId: ids.sessionId,
+			repository,
+			branch: `qorpera/coding/${workerId}`,
+			baseSha: repository ? "a".repeat(40) : null,
+			title: "Work",
+			goal: "Do the work",
+			submission: null,
+		});
+		f.pathCall.mockImplementation(async (method, args, signal) => {
+			if (method === "qorpera_read_native_wake")
+				return {
+					...wake,
+					parentRunId: null,
+					payload: {
+						...wake.payload,
+						parentRunId: null,
+						species: "coding",
+						harness: "claude-code",
+						claude: { model: "claude-opus-5-6", effort: "high" },
+						surfaceSession: {
+							sessionId: ids.sessionId,
+							surfaceId: ids.surfaceId,
+							surfaceSlug: surface.slug,
+							leaseToken: ids.leaseToken,
+						},
+						coding: {
+							harness: "claude-code",
+							workspaceKind: surface.workspaceKind,
+							repository,
+							branch: coding.branch,
+							baseSha: null,
+							harnessSessionRef: null,
+							sequence: 1,
+						},
+					},
+				};
+			if (method === "qorpera_native_surface_read_session_turn")
+				return {
+					...ids,
+					surfaceSlug: surface.slug,
+					surfaceTitle: `The ${surface.slug} page`,
+					sourceKind: surface.sourceKind,
+					prompt: "Make it calmer.",
+					state: "running",
+					repositoryKey: repository ? `surfaces/${surface.slug}` : null,
+					folderRoot: surface.sourceKind === "folder" ? surface.slug : null,
+					briefSummary: null,
+					voiceModel: "chatgpt-voice",
+					voiceName: "cove",
+					imageModel: "chatgpt-image",
+					explorationVariantLabel: null,
+					originKind: "cofounder",
+					originRef: null,
+					baseSha: null,
+					branchHeadSha: null,
+					conflictPaths: [],
+				};
+			if (method === "qorpera_native_surface_session_images")
+				return {
+					schema: "qorpera.native-surface-session-images/v1",
+					sessionId: ids.sessionId,
+					latestMemberMessageId: null,
+					messages: [],
+				};
+			if (method === "qorpera_native_surface_record_change")
+				return { changeId: randomUUID(), seq: 1, session: { openChangeCount: 1 } };
+			return original(method, args, signal);
+		});
+		const outcome = await f.runtime.execute(f.request, f.identityRoot, new AbortController().signal).then(
+			(result) => ({ result, error: undefined }),
+			(error: unknown) => ({ result: undefined, error }),
+		);
+		return { ...outcome, f, ids, boxes, submissions, usage, open, surface };
+	}
+
+	it.each(Object.keys(INTERFACES) as (keyof typeof INTERFACES)[])(
+		"works a session on %s to its hand-in on the Claude login that pays for it",
+		async (kind) => {
+			const turn = await interfaceTurn(kind);
+			expect(turn.error).toBeUndefined();
+			expect(turn.result?.providerSessionId).toContain("claude-code/");
+			const [box] = turn.boxes;
+			expect(turn.boxes).toHaveLength(1);
+			expect(box?.options).toMatchObject({ model: "claude-opus-5-6", effort: "high", noAccountMemory: true });
+			const offered = box?.claude.offered.map((tool) => tool.name) ?? [];
+			expect(offered).toEqual(expect.arrayContaining([...turn.surface.tools, "coding_finish", "coding_ask"]));
+			for (const absent of ["make_picture", "narrate_explainer", "subagent_spawn"])
+				expect(offered).not.toContain(absent);
+			expect(box?.options.systemNote).toContain("mcp__qorpera__coding_finish");
+			const noVoice = "narrate_explainer is not here, also where a skill names it";
+			expect(box?.options.systemNote?.includes(noVoice)).toBe(turn.surface.sourceKind === "folder");
+			const told = `${box?.options.systemNote?.replace(noVoice, "")}\n${box?.options.prompt}\n${JSON.stringify(box?.claude.offered)}`;
+			expect(
+				told.match(
+					/.{0,60}(?:codex|chatgpt|narrate_explainer|make_picture|web\.run|coding_run_command).{0,60}/gi,
+				) ?? [],
+			).toEqual([]);
+			expect(told).toContain(`The ${turn.surface.slug} page`);
+			expect(box?.claude.results[0]).toMatchObject({ id: "stage", isError: false });
+			expect(rpcCalls(turn.f, "qorpera_native_surface_record_change").map(([, args]) => args)).toMatchObject([
+				{ p_session_id: turn.ids.sessionId },
+			]);
+			expect(turn.submissions).toMatchObject([{ kind: "finish", operationKey: "finish-1", ...turn.surface.finish }]);
+			expect(turn.open).toHaveBeenCalled();
+			expect(turn.usage).toHaveBeenCalledTimes(1);
+			expect(rpcCalls(turn.f, "qorpera_record_provider_usage_signal")).toHaveLength(0);
+			await expect(readFile(turn.f.evidence, "utf8")).rejects.toThrow();
+		},
+	);
+
+	it("corrects an Interface turn that ends without handing in, and fails it when it still does", async () => {
+		const turn = await interfaceTurn("a Studio", false);
+		expect((turn.error as Error).message).toBe("CODING_TURN_ENDED_WITHOUT_SUBMISSION");
+		expect(turn.boxes).toHaveLength(3);
+		expect(turn.boxes[1]?.options.prompt).toContain("stage_surface_patch, then call coding_finish");
+		expect(turn.submissions).toEqual([]);
+	});
+
+	async function interfaceReport(reason: string, script: FakeClaudeScript, conversation = false) {
+		const f = await claudeFixture(script, true, {}, conversation ? "company-runtime" : "company-silent", {
+			surfaceFirst: true,
+		});
+		const escalationId = randomUUID();
+		const surfaceSessionId = randomUUID();
+		const verdicts: Record<string, unknown>[] = [];
+		const original = f.pathCall.getMockImplementation()!;
+		f.pathCall.mockImplementation(async (method, args, signal) => {
+			if (method === "qorpera_native_surface_inspect_session")
+				return {
+					sessionId: surfaceSessionId,
+					surfaceSlug: "website",
+					surfaceTitle: "Website",
+					title: "Refresh pricing",
+					state: "needs_input",
+					reviewPolicy: "critic",
+					verificationPending: true,
+					prompt: "Put the yearly price first.",
+					latestReply: "The yearly price is first.",
+					checksSummary: { status: "passed", summary: null, commands: [] },
+					changes: [],
+					artifacts: [],
+					preview: null,
+				};
+			if (method === "qorpera_native_surface_review_turn") {
+				verdicts.push(args);
+				return { state: args.p_verdict === "approve" ? "ready" : "queued", fixNumber: 1 };
+			}
+			if (method === "qorpera_native_surface_steer_session") return { id: args.p_session_id, state: "queued" };
+			const answer = await original(method, args, signal);
+			if (method !== "qorpera_read_native_wake") return answer;
+			return {
+				...(answer as Record<string, unknown>),
+				kind: "agent",
+				actorStaffId: null,
+				actorUserId: null,
+				parentRunId: null,
+				routine: null,
+				source: {
+					kind: "surface-escalation",
+					id: escalationId,
+					occurrenceKey: `surface-escalation:${escalationId}`,
+				},
+				policy: {
+					schema: "qorpera.wake-policy/v1",
+					kind: "agent",
+					initial: conversation ? "optional" : "forbidden",
+					final: conversation ? "optional" : "forbidden",
+					silenceAllowed: true,
+					maxPublicSends: conversation ? null : 0,
+				},
+				payload: {
+					schema: "qorpera.surface-escalation-wake/v1",
+					escalationId,
+					surfaceSessionId,
+					surfaceId: randomUUID(),
+					surfaceSlug: "website",
+					surfaceTitle: "Website",
+					sessionTitle: "Refresh pricing",
+					reason,
+					summary: "The yearly price is first.",
+					question: null,
+					memberInitiated: false,
+				},
+			};
+		});
+		const outcome = await f.runtime.execute(f.request, f.identityRoot, new AbortController().signal).then(
+			(result) => ({ result, error: undefined }),
+			(error: unknown) => ({ result: undefined, error }),
+		);
+		return { ...outcome, f, verdicts, surfaceSessionId, claude: f.boxes[0] };
+	}
+	const verdict = { action: "revise", feedback: "The yearly price is still second on phones." };
+
+	it("reviews a session in the closed box and records one verdict", async () => {
+		const run = await interfaceReport("verification_requested", async (claude) => {
+			await claude.init();
+			await claude.answer("", [{ id: "look", name: "verify_surface_session", input: { action: "inspect" } }]);
+			await claude.answer("", [{ id: "say", name: "verify_surface_session", input: verdict }]);
+			claude.result();
+		});
+		expect(run.error).toBeUndefined();
+		expect(run.claude?.offered.map((tool) => tool.name)).toEqual(
+			expect.arrayContaining([
+				"company_read",
+				"company_list",
+				"read_skill",
+				"read_context",
+				"verify_surface_session",
+			]),
+		);
+		expect(JSON.stringify(run.claude?.offered)).not.toMatch(
+			/company_write|steer_surface_session|manage_worker|send_message|codex|chatgpt/i,
+		);
+		expect(run.claude?.options.system).toContain("you are the independent reviewer");
+		expect(run.claude?.options.system).not.toMatch(/# This run is on Claude|codex|chatgpt/i);
+		expect(JSON.stringify(run.claude?.results[0]?.content)).toContain("Put the yearly price first.");
+		expect(run.verdicts).toEqual([
+			{
+				p_binding: run.f.binding,
+				p_session_id: run.surfaceSessionId,
+				p_verdict: "revise",
+				p_feedback: verdict.feedback,
+			},
+		]);
+		expect(run.claude?.heard).toHaveLength(1);
+	});
+
+	it("corrects a review that ends without a verdict once", async () => {
+		const late = await interfaceReport("verification_requested", async (claude, message) => {
+			if (message === 1) {
+				await claude.init();
+				await claude.answer("Looks fine.");
+				claude.result();
+				return;
+			}
+			await claude.answer("", [{ id: "look", name: "verify_surface_session", input: { action: "inspect" } }]);
+			await claude.answer("", [
+				{ id: "say", name: "verify_surface_session", input: { action: "approve", feedback: "It is first." } },
+			]);
+			claude.result();
+		});
+		expect(late.error).toBeUndefined();
+		expect(late.claude?.heard).toHaveLength(2);
+		expect(late.claude?.heard[1]).toContain("submit an approve or revise verdict");
+		expect(late.verdicts).toMatchObject([{ p_verdict: "approve" }]);
+	});
+
+	it("fails a review that ends without a verdict twice", async () => {
+		const never = await interfaceReport("verification_requested", async (claude, message) => {
+			if (message === 1) await claude.init();
+			await claude.answer("Looks fine.");
+			claude.result();
+		});
+		expect((never.error as Error).message).toBe("Independent review ended without a verdict");
+		expect(never.claude?.heard).toHaveLength(2);
+		expect(never.verdicts).toEqual([]);
+	});
+
+	it("makes a review that meets the plan's limit wait instead of ending it without a verdict", async () => {
+		const resetsAt = Math.floor(Date.now() / 1000) + 3600;
+		const run = await interfaceReport("verification_requested", async (claude) => {
+			await claude.init();
+			claude.emit({ type: "rate_limit_event", rate_limit_info: { status: "rejected", resetsAt } });
+			claude.result({ is_error: true, api_error_status: 429 });
+		});
+		expect(nativeRuntimeFailureMetadata(run.error)).toMatchObject({ usageSignal: "usage_limit" });
+		expect(rpcCalls(run.f, "qorpera_record_provider_usage_signal")).toHaveLength(1);
+	});
+
+	it.each(["needs_input", "failed", "conflict", "verified_ready", "verification_failed", "exploration_complete"])(
+		"answers a %s report in the closed box with the tools its words name",
+		async (reason) => {
+			const run = await interfaceReport(
+				reason,
+				async (claude) => {
+					await claude.init();
+					await claude.answer("", [
+						{ id: "look", name: "inspect_surface_session", input: { sessionId: randomUUID() } },
+					]);
+					await claude.answer("", [
+						{
+							id: "steer",
+							name: "steer_surface_session",
+							input: { sessionId: randomUUID(), message: "Put the yearly price first." },
+						},
+					]);
+					claude.result();
+				},
+				true,
+			);
+			expect(run.error).toBeUndefined();
+			const offered = run.claude?.offered.map((tool) => tool.name) ?? [];
+			expect(offered).toEqual(
+				expect.arrayContaining([
+					"steer_surface_session",
+					"inspect_surface_session",
+					"ask_member",
+					"send_message",
+					"manage_worker",
+					"read_skill",
+				]),
+			);
+			const system = run.claude?.options.system ?? "";
+			expect(system).toContain("call steer_surface_session");
+			expect(system).toContain("ask on a card (ask_member)");
+			expect(system).not.toMatch(/codex|cannot be started or steered/i);
+			expect(run.claude?.results.map((result) => result.isError)).toEqual([false, false]);
+			expect(rpcCalls(run.f, "qorpera_native_surface_steer_session").map(([, args]) => args)).toMatchObject([
+				{ p_message: "Put the yearly price first.", p_run_id: run.f.binding.runId },
+			]);
+		},
+	);
+
+	it("starts nothing when the run's pick is not the model its login pays for", async () => {
+		const other = await claudeFixture(async () => undefined);
+		other.context.claude = { model: "claude-fable-5-2", effort: "high" };
+		await expect(
+			other.runtime.execute(other.request, other.identityRoot, new AbortController().signal),
+		).rejects.toThrow("not the model its login pays for");
+		expect(other.boxes).toHaveLength(0);
+		await expect(readFile(other.evidence, "utf8")).rejects.toThrow();
+	});
+
 	it("refuses at CAP_REACHED, records the cap notice once, never records a Codex usage signal, and never starts Codex", async () => {
 		const f = await fixture(
 			"company-runtime",
@@ -4517,10 +5387,17 @@ describe("Gemini 4 Neon conversation runs", () => {
 		expect(result.providerSessionId).toMatch(/^gemini:gemini-4-neon:/);
 		expect(result.delivery.messageCount).toBe(1);
 		expect(seenBodies).toHaveLength(2);
-		const tools = seenBodies[0]?.tools as Array<{ functionDeclarations?: Array<{ name: string }> }>;
-		const offered = (tools[0]?.functionDeclarations ?? []).map((decl) => decl.name);
+		const tools = seenBodies[0]?.tools as Array<{
+			functionDeclarations?: Array<{ name: string; description?: string }>;
+		}>;
+		const decls = tools[0]?.functionDeclarations ?? [];
+		const more = decls.find((decl) => decl.name === "more_tools");
+		const listed = more
+			? [...(more.description ?? "").matchAll(/^- ([a-z][a-z0-9_]*)(?::|$)/gm)].map((match) => match[1])
+			: [];
+		const offered = [...decls.map((decl) => decl.name), ...listed];
 		expect(offered).toContain("send_message");
-		expect(offered).not.toContain("make_picture");
+		expect(offered).toContain("make_picture");
 		expect(offered).not.toContain("narrate_app");
 		expect(offered).not.toContain("home");
 		expect(rpcCalls(f, "qorpera_record_gemini_run_usage")).toHaveLength(2);
@@ -4869,5 +5746,417 @@ describe("Gemini 4 Neon conversation runs", () => {
 		expect(rpcCalls(result.f, "qorpera_record_gemini_voice_usage").length).toBeGreaterThanOrEqual(1);
 		expect(result.outputs[1]).toMatchObject({ ok: true, state: "partly_spoken", spokenNow: 1, left: 1 });
 		expect(result.outputs[3]).toMatchObject({ ok: true, state: "spoken", spokenNow: 2, reused: 1, left: 0 });
+	});
+
+	it("overlaps openGeminiKeyForRun with Wave 2 context reads", async () => {
+		let releaseVault!: () => void;
+		const vaultGate = new Promise<void>((resolve) => {
+			releaseVault = resolve;
+		});
+		let vaultStarted = false;
+		let overlapped = false;
+		let geminiCalls = 0;
+		const geminiFetch = vi.fn<typeof fetch>(async () => {
+			geminiCalls += 1;
+			if (geminiCalls === 1) {
+				return Response.json({
+					candidates: [
+						{
+							content: {
+								role: "model",
+								parts: [
+									{
+										functionCall: {
+											id: "send_1",
+											name: "send_message",
+											args: { idempotencyKey: "overlap-final", text: "Done.", phase: "final" },
+										},
+									},
+								],
+							},
+						},
+					],
+					usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 10 },
+				});
+			}
+			return Response.json({
+				candidates: [{ content: { role: "model", parts: [{ text: "Done." }] } }],
+				usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 10 },
+			});
+		});
+		const vaultFetch = vi.fn<typeof fetch>(async () => {
+			vaultStarted = true;
+			await vaultGate;
+			return Response.json({
+				schema: "qorpera.gemini-key-for-run/v1",
+				state: "open",
+				geminiKeyId: GEMINI_KEY_ID,
+				apiKey: GEMINI_API_KEY,
+				spendMonth: "2026-11",
+				monthSpendMicrodollars: 0,
+				monthlyCapCents: 10_000,
+			});
+		});
+		const f = await fixture(
+			"company-runtime",
+			false,
+			undefined,
+			false,
+			false,
+			15_000,
+			false,
+			{},
+			{
+				geminiKeys: {
+					origin: "https://vault.example",
+					runtimeToken: VAULT_TOKEN,
+					companyId: "22222222-2222-4222-8222-222222222222",
+					holder: () => "H".repeat(43),
+					fetch: vaultFetch,
+				},
+				geminiFetch,
+			},
+		);
+		f.context.gemini = { model: "gemini-4-neon", effort: "low", keyId: GEMINI_KEY_ID };
+		const original = f.pathCall.getMockImplementation()!;
+		f.pathCall.mockImplementation(async (method, args, signal) => {
+			if (method === "qorpera_folder_read" && vaultStarted && !overlapped) {
+				overlapped = true;
+				releaseVault();
+			}
+			if (method === "qorpera_record_gemini_run_usage") {
+				return {
+					schema: "qorpera.gemini-run-usage/v1",
+					spendMonth: "2026-11",
+					monthSpendMicrodollars: 1_000,
+					monthlyCapCents: 10_000,
+					capReached: false,
+				};
+			}
+			return original(method, args, signal);
+		});
+		await f.runtime.execute(f.request, f.identityRoot, new AbortController().signal);
+		expect(vaultFetch).toHaveBeenCalledTimes(1);
+		expect(overlapped).toBe(true);
+	});
+
+	it("skips qorpera_company_home_available on Gemini company runs even when homeChannel is wired", async () => {
+		let calls = 0;
+		const geminiFetch = vi.fn<typeof fetch>(async () => {
+			calls += 1;
+			if (calls === 1) {
+				return Response.json({
+					candidates: [
+						{
+							content: {
+								role: "model",
+								parts: [
+									{
+										functionCall: {
+											id: "send_1",
+											name: "send_message",
+											args: { idempotencyKey: "no-home-1", text: "Done.", phase: "final" },
+										},
+									},
+								],
+							},
+						},
+					],
+					usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 10 },
+				});
+			}
+			return Response.json({
+				candidates: [{ content: { role: "model", parts: [{ text: "Done." }] } }],
+				usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 10 },
+			});
+		});
+		const f = await fixture(
+			"company-runtime",
+			false,
+			undefined,
+			false,
+			false,
+			15_000,
+			false,
+			{ home: true },
+			{
+				geminiKeys: geminiVaultClient({
+					schema: "qorpera.gemini-key-for-run/v1",
+					state: "open",
+					geminiKeyId: GEMINI_KEY_ID,
+					apiKey: GEMINI_API_KEY,
+					spendMonth: "2026-11",
+					monthSpendMicrodollars: 0,
+					monthlyCapCents: 10_000,
+				}),
+				geminiFetch,
+			},
+		);
+		f.context.gemini = { model: "gemini-4-neon", effort: "low", keyId: GEMINI_KEY_ID };
+		const original = f.pathCall.getMockImplementation()!;
+		f.pathCall.mockImplementation(async (method, args, signal) => {
+			if (method === "qorpera_company_home_available") {
+				throw new Error("Gemini runs must not query company home");
+			}
+			if (method === "qorpera_record_gemini_run_usage") {
+				return {
+					schema: "qorpera.gemini-run-usage/v1",
+					spendMonth: "2026-11",
+					monthSpendMicrodollars: 1_000,
+					monthlyCapCents: 10_000,
+					capReached: false,
+				};
+			}
+			return original(method, args, signal);
+		});
+		await f.runtime.execute(f.request, f.identityRoot, new AbortController().signal);
+		expect(rpcCalls(f, "qorpera_company_home_available")).toHaveLength(0);
+	});
+
+	it("skips machine and home preflight on light-ask wakes", async () => {
+		const f = await fixture("compact", false, undefined, true, false, 15_000, false, { home: true });
+		const original = f.pathCall.getMockImplementation()!;
+		f.pathCall.mockImplementation(async (method, args, signal) => {
+			if (method === "qorpera_company_machines_available" || method === "qorpera_company_home_available") {
+				throw new Error(`Unexpected preflight RPC ${method} on light-ask wake`);
+			}
+			return original(method, args, signal);
+		});
+		await f.runtime.execute(f.request, f.identityRoot, new AbortController().signal);
+		expect(rpcCalls(f, "qorpera_company_machines_available")).toHaveLength(0);
+		expect(rpcCalls(f, "qorpera_company_home_available")).toHaveLength(0);
+	});
+
+	async function surfaceOverlayCase(fetchImpl: typeof fetch) {
+		const f = await fixture(
+			"company-surface-narrate",
+			false,
+			undefined,
+			true,
+			true,
+			15_000,
+			false,
+			{ home: true },
+			{
+				surfaceFirst: true,
+				geminiKeys: geminiVaultClient({
+					schema: "qorpera.gemini-key-for-run/v1",
+					state: "open",
+					geminiKeyId: GEMINI_KEY_ID,
+					apiKey: GEMINI_API_KEY,
+					spendMonth: "2026-11",
+					monthSpendMicrodollars: 0,
+					monthlyCapCents: 10_000,
+				}),
+				geminiFetch: fetchImpl,
+			},
+		);
+		f.context.gemini = { model: "gemini-4-neon", effort: "low", keyId: GEMINI_KEY_ID };
+		f.context.agentKind = "cofounder";
+		const surfaceId = randomUUID();
+		const sessionId = randomUUID();
+		const leaseToken = randomUUID();
+		const original = f.pathCall.getMockImplementation()!;
+		f.pathCall.mockImplementation(async (method, args, signal) => {
+			if (method === "qorpera_company_machines_available" || method === "qorpera_company_home_available") {
+				throw new Error(`Unexpected preflight RPC ${method} on surface-session wake`);
+			}
+			if (method === "qorpera_read_native_wake") {
+				return {
+					schema: "qorpera.wake-envelope/v1",
+					id: randomUUID(),
+					runId: f.context.identity.runId,
+					kind: "agent",
+					companyId: f.context.identity.companyId,
+					environmentId: f.context.identity.environmentId,
+					staffAgentId: f.context.identity.staffAgentId,
+					requesterUserId: f.context.identity.requesterUserId,
+					actorStaffId: null,
+					actorUserId: null,
+					audience: {
+						kind: f.context.identity.audienceKind,
+						userId: f.context.identity.audienceUserId,
+						sessionId: null,
+					},
+					source: {
+						kind: "surface-session",
+						id: sessionId,
+						occurrenceKey: `surface-session:${sessionId}:${leaseToken}`,
+					},
+					policy: {
+						schema: "qorpera.wake-policy/v1",
+						kind: "agent",
+						initial: "forbidden",
+						final: "forbidden",
+						silenceAllowed: true,
+						maxPublicSends: 0,
+					},
+					time: {
+						utc: "2026-09-02T08:00:00.000000Z",
+						local: "2026-09-02T10:00:00.000000",
+						timeZone: "Europe/Copenhagen",
+					},
+					pins: {
+						companySnapshotId: null,
+						companySeq: 1,
+						staffVersion: f.context.identity.staffVersion,
+						wakeSchema: "qorpera.wake-envelope/v1",
+						runtimeBundleVersion: null,
+					},
+					routine: null,
+					payload: {
+						schema: "qorpera.surface-session-wake/v1",
+						surfaceSessionId: sessionId,
+						surfaceId,
+						profileId: f.context.identity.companyId,
+						surfaceSlug: "identity",
+						sourceKind: "folder",
+						originKind: "member",
+						memberInitiated: true,
+						leaseToken,
+					},
+					parentRunId: null,
+					causal: { rootId: randomUUID(), agentIds: [f.context.identity.staffAgentId] },
+				};
+			}
+			if (method === "qorpera_native_surface_read_session_turn") {
+				return {
+					sessionId,
+					surfaceId,
+					surfaceSlug: "identity",
+					surfaceTitle: "Identity",
+					sourceKind: "folder",
+					prompt: "Inspect the staged preview note.",
+					state: "queued",
+					repositoryKey: null,
+					folderRoot: "identity",
+					briefSummary: "Global visual identity",
+					openScenesOps: [],
+					sessionOpenChanges: [
+						{
+							changeId: randomUUID(),
+							seq: 1,
+							title: "Preview draft",
+							summary: "Add preview note",
+							kind: "folder_patch",
+							status: "staged",
+							affectedPaths: ["notes/preview-only.md"],
+							patchManifest: [
+								{ op: "write_text", path: "notes/preview-only.md", content: "Preview draft body" },
+							],
+						},
+					],
+					explorationVariantLabel: null,
+					originKind: "member",
+					originRef: null,
+					baseSha: null,
+					branchHeadSha: null,
+					conflictPaths: [],
+				};
+			}
+			if (method === "qorpera_native_surface_session_images") {
+				return {
+					schema: "qorpera.native-surface-session-images/v1",
+					sessionId,
+					latestMemberMessageId: null,
+					messages: [],
+				};
+			}
+			if (method === "qorpera_native_surface_complete_turn") {
+				return { id: sessionId, state: args.p_state };
+			}
+			if (method === "qorpera_native_surface_renew_lease") {
+				return { renewed: true };
+			}
+			if (method === "qorpera_record_gemini_run_usage") {
+				return {
+					schema: "qorpera.gemini-run-usage/v1",
+					spendMonth: "2026-11",
+					monthSpendMicrodollars: 1_000,
+					monthlyCapCents: 10_000,
+					capReached: false,
+				};
+			}
+			return original(method, args, signal);
+		});
+		return f;
+	}
+
+	it("skips machine/home preflight on surface-session turns and wires previewOverlay into company_read", async () => {
+		const closeSpy = vi.spyOn(CloudFolderSearch.prototype, "close");
+		const seenBodies: Record<string, unknown>[] = [];
+		const geminiFetch = vi.fn<typeof fetch>(async (_input, init) => {
+			const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+			seenBodies.push(body);
+			if (seenBodies.length === 1) {
+				return Response.json({
+					candidates: [
+						{
+							content: {
+								role: "model",
+								parts: [
+									{
+										functionCall: {
+											id: "read_preview_1",
+											name: "company_read",
+											args: { path: "identity/notes/preview-only.md" },
+										},
+									},
+								],
+							},
+						},
+					],
+					usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 15 },
+				});
+			}
+			if (seenBodies.length === 2) {
+				return Response.json({
+					candidates: [
+						{
+							content: {
+								role: "model",
+								parts: [
+									{
+										functionCall: {
+											id: "reply_1",
+											name: "surface_reply",
+											args: { replyText: "Read preview file." },
+										},
+									},
+								],
+							},
+						},
+					],
+					usageMetadata: { promptTokenCount: 120, candidatesTokenCount: 12 },
+				});
+			}
+			return Response.json({
+				candidates: [{ content: { role: "model", parts: [{ text: "Done." }] } }],
+				usageMetadata: { promptTokenCount: 80, candidatesTokenCount: 5 },
+			});
+		});
+
+		const okCase = await surfaceOverlayCase(geminiFetch);
+		await okCase.runtime.execute(okCase.request, okCase.identityRoot, new AbortController().signal);
+		expect(rpcCalls(okCase, "qorpera_company_machines_available")).toHaveLength(0);
+		expect(rpcCalls(okCase, "qorpera_company_home_available")).toHaveLength(0);
+		expect(JSON.stringify(seenBodies[1] ?? {})).toContain("Preview draft body");
+		expect(closeSpy).toHaveBeenCalledTimes(1);
+	});
+
+	it("closes surfaceFolderSearch when a surface-session turn fails mid-execution", async () => {
+		const closeSpy = vi.spyOn(CloudFolderSearch.prototype, "close");
+		const failingFetch = vi.fn<typeof fetch>(
+			async () =>
+				new Response(JSON.stringify({ error: { message: "overloaded" } }), {
+					status: 503,
+					headers: { "content-type": "application/json" },
+				}),
+		);
+		const failCase = await surfaceOverlayCase(failingFetch);
+		await expect(
+			failCase.runtime.execute(failCase.request, failCase.identityRoot, new AbortController().signal),
+		).rejects.toThrow();
+		expect(closeSpy).toHaveBeenCalledTimes(1);
 	});
 });

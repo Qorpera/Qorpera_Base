@@ -265,8 +265,46 @@ test("a release's pg_temp helpers and temporary tables are its own migration's; 
 		() => rollPackets(options({ migrations: [table("20260928400100_one.sql", false), { name: "20260928400200_two.sql", text: "select count(*) from pg_temp.roll_rows;\n" }] })),
 		/uses pg_temp\.roll_rows, which it does not create/,
 	);
-	// A name in a comment is not a use.
 	assert.ok(rollPackets(options({ migrations: [{ name: "20260928400100_one.sql", text: "-- like pg_temp.elsewhere(x)\nselect 1;\n" }] })));
+	assert.ok(
+		rollPackets(
+			options({
+				migrations: [
+					{
+						name: "20260928400100_one.sql",
+						text: "/* pg_temp.commented() /* nested pg_temp.inner() */ */\nselect 'pg_temp.quoted', e'it\\'s pg_temp.escaped', $$pg_temp.dollar_literal$$;\n",
+					},
+				],
+			}),
+		),
+	);
+	assert.throws(
+		() =>
+			rollPackets(
+				options({
+					migrations: [
+						first,
+						{
+							name: "20260928400200_two.sql",
+							text: "do $$ begin perform pg_temp.roll_patch(); end $$;\n",
+						},
+					],
+				}),
+			),
+		/uses pg_temp\.roll_patch, which it does not create/,
+	);
+	assert.ok(
+		rollPackets(
+			options({
+				migrations: [
+					{
+						name: "20260928400100_one.sql",
+						text: "do $$ begin /* pg_temp.not_used() */ raise notice 'pg_temp.not_used'; end $$;\n",
+					},
+				],
+			}),
+		),
+	);
 });
 
 test("bad inputs are refused", () => {

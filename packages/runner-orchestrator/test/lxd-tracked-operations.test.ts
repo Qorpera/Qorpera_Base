@@ -2,9 +2,8 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { LxdSubmissionRefused, LxdUnixClient } from "../src/lxd-client.ts";
-import { withShortDeadline } from "./helpers/short-deadline.ts";
 
 const roots: string[] = [];
 const servers: Server[] = [];
@@ -414,9 +413,26 @@ describe("journalable LXD operations over a real Unix HTTP socket", () => {
 			response.writeHead(200);
 			response.write('{"metadata":');
 		});
-		const deadlines = await withShortDeadline(5000, () =>
-			expect(client.inspectInstanceOperation(reference, signal())).rejects.toThrow(/^LXD_OPERATION_UNCONFIRMED$/),
-		);
+		const realSetTimeout = globalThis.setTimeout;
+		let deadlines = 0;
+		const spy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+			fn: (...args: unknown[]) => void,
+			delay?: number,
+			...args: unknown[]
+		) => {
+			if (delay === 5000) {
+				deadlines += 1;
+				return realSetTimeout(fn, 25, ...args);
+			}
+			return realSetTimeout(fn, delay, ...args);
+		}) as typeof setTimeout);
+		try {
+			await expect(client.inspectInstanceOperation(reference, signal())).rejects.toThrow(
+				/^LXD_OPERATION_UNCONFIRMED$/,
+			);
+		} finally {
+			spy.mockRestore();
+		}
 		expect(deadlines).toBeGreaterThan(0);
 	}, 8000);
 	it("rejects a truncated response instead of waiting forever or treating it as completion", async () => {
@@ -445,5 +461,29 @@ describe("journalable LXD operations over a real Unix HTTP socket", () => {
 			client.inspectInstanceOperation({ ...reference, project: "bad?project=other" }, signal()),
 		).rejects.toThrow("UNCONFIRMED");
 		expect(calls).toBe(0);
+	});
+	it("waits on /wait and falls back to inspectInstanceOperation on LXD 200 error envelopes", async () => {
+		const seen: string[] = [];
+		const answers: Array<[unknown, number]> = [
+			[envelope(operation({ status_code: 200, status: "Success" })), 200],
+			[{ type: "error", error_code: 500, error: "context deadline exceeded", metadata: null }, 200],
+			[envelope(operation({ status_code: 103, status: "Running" })), 200],
+			[{ type: "error", error_code: 404, error: "not found", metadata: null }, 404],
+		];
+		const client = await fixture((request, response) => {
+			seen.push(`${request.method} ${request.url}`);
+			const [body, status] = answers.shift() ?? [{}, 500];
+			send(response, body, status);
+		});
+		await expect(client.waitForInstanceOperation(reference, 15, signal())).resolves.toBe("succeeded");
+		await expect(client.waitForInstanceOperation(reference, 15, signal())).resolves.toBe("pending");
+		await expect(client.waitForInstanceOperation(reference, 15, signal())).rejects.toThrow(/^LXD_OPERATION_UNKNOWN$/);
+		expect(seen).toEqual([
+			`GET /1.0/operations/${operationId}/wait?timeout=15&project=offices`,
+			`GET /1.0/operations/${operationId}/wait?timeout=15&project=offices`,
+			`GET /1.0/operations/${operationId}?project=offices`,
+			`GET /1.0/operations/${operationId}/wait?timeout=15&project=offices`,
+		]);
+		client.close();
 	});
 });

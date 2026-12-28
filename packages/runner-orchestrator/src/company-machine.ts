@@ -1,29 +1,17 @@
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
+import { UUID_PATTERN } from "@qorpera/contracts";
 import { AGENT_BRIDGE, agentPlugCard, isAgentPlugCard } from "./agent-plug.ts";
 import type { CodingMachineIntent, CodingMachineJournalPlan } from "./coding-machine.ts";
 import type { LxdCreateInstanceRequest, LxdInstanceRecord } from "./lxd-client.ts";
 
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const SHA = /^[0-9a-f]{64}$/;
 const NAME = /^[a-z][a-z0-9-]{0,62}$/;
 const GiB = 1024 ** 3;
 
-/** One placement of a company machine (2026-09-28): the VM an agent started
- * for a job, of the size it asked for, from the node's reviewed machine image.
- * The machine is the company's record; this is where it runs now, disposable
- * (Stateless Compute: a machine that wakes where there is no room starts
- * fresh as a new placement elsewhere). SQL placed it
- * (qorpera_place_company_machine) on this executor's node and fixed this
- * binding; nothing in it is chosen by the model except the size. No
- * credential, identity volume or disk of the node is attached: a test machine
- * sees the company folder through its folder service (6d), and a coding
- * session's work is in that folder. v2 (6e-1) dropped v1's read-only
- * repository disk. */
 export interface LxdCompanyMachineBinding {
 	schema: "qorpera.lxd-company-machine/v2";
 	machineId: string;
-	/** The placement's id: its node allocation, LXD name and journal. */
 	placementId: string;
 	companyId: string;
 	environmentId: string;
@@ -38,7 +26,6 @@ export interface LxdCompanyMachineBinding {
 	memoryBytes: number;
 	rootDiskBytes: number;
 }
-/** The canonical key order SQL hashes (qorpera_company_machine_binding_text). */
 export const COMPANY_MACHINE_KEYS = [
 	"schema",
 	"machineId",
@@ -56,7 +43,6 @@ export const COMPANY_MACHINE_KEYS = [
 	"memoryBytes",
 	"rootDiskBytes",
 ] as const;
-/** The node policy an executor makes machines with; SQL copies it into every binding. */
 export type CompanyMachinePolicy = Pick<
 	LxdCompanyMachineBinding,
 	| "providerId"
@@ -89,7 +75,6 @@ export function parseCompanyMachinePolicy(value: unknown): Readonly<CompanyMachi
 			(sha) => typeof sha === "string" && SHA.test(sha),
 		) ||
 		![input.project, input.storagePool, input.network].every((name) => typeof name === "string" && NAME.test(name)) ||
-		// An agent road machine: its only card is on the agents' bridge (deploy/agent-exit).
 		input.network !== AGENT_BRIDGE
 	)
 		throw new Error("INVALID_COMPANY_MACHINE_POLICY");
@@ -99,12 +84,10 @@ export function parseCompanyMachinePolicy(value: unknown): Readonly<CompanyMachi
 }
 
 export function lxdCompanyMachineName(placementId: string): string {
-	if (!UUID.test(placementId)) throw new Error("INVALID_COMPANY_MACHINE_BINDING");
+	if (!UUID_PATTERN.test(placementId)) throw new Error("INVALID_COMPANY_MACHINE_BINDING");
 	return `qorpera-machine-${placementId.replaceAll("-", "")}`;
 }
 
-/** The binding in its canonical order, its exact text and digest (what SQL
- * pinned) and the LXD request that creates it. */
 export function lxdCompanyMachinePlan(value: LxdCompanyMachineBinding): {
 	binding: Readonly<LxdCompanyMachineBinding>;
 	text: string;
@@ -118,7 +101,7 @@ export function lxdCompanyMachinePlan(value: LxdCompanyMachineBinding): {
 		Object.keys(value).sort().join() !== [...COMPANY_MACHINE_KEYS].sort().join() ||
 		value.schema !== "qorpera.lxd-company-machine/v2" ||
 		![value.machineId, value.placementId, value.companyId, value.environmentId].every(
-			(id) => typeof id === "string" && UUID.test(id),
+			(id) => typeof id === "string" && UUID_PATTERN.test(id),
 		) ||
 		![value.cpus, value.memoryBytes, value.rootDiskBytes].every((n) => Number.isSafeInteger(n) && n > 0) ||
 		value.cpus > 64 ||
@@ -139,26 +122,16 @@ export function lxdCompanyMachinePlan(value: LxdCompanyMachineBinding): {
 	return { binding, text, instanceSha256, request: companyMachineRequest(binding, instanceSha256) };
 }
 
-/** How one executor release makes a placement's LXD request from its binding and the binding's digest. */
 export type CompanyMachineRequestShape = (
 	binding: Readonly<LxdCompanyMachineBinding>,
 	instanceSha256: string,
 ) => LxdCreateInstanceRequest;
 
-/** The request shapes of earlier executor releases, newest first. A placement's instance lives for months (a sleeping
- * machine keeps its disk and its instance across releases and machine images), and a run takes an instance only as one
- * of these or the current shape made it from the same binding. A release that changes the shape adds the shape as it
- * was here, written out as it stood (never derived from the current one). Empty: the shape has not changed since this
- * list began. */
-export const EARLIER_COMPANY_MACHINE_REQUESTS: readonly CompanyMachineRequestShape[] = [];
+export const COMPANY_MACHINE_QEMU_CONF =
+	'[device "qemu_balloon"]\nfree-page-reporting = "on"\n[object "mem0"]\nmerge = "on"\n';
 
-/** The current shape. Its name and its user.qorpera.placement_id and user.qorpera.instance_sha256 markers never change
- * from one shape to the next: a stop and a delete know the placement's instance by them alone. */
-function companyMachineRequest(
-	binding: Readonly<LxdCompanyMachineBinding>,
-	instanceSha256: string,
-): LxdCreateInstanceRequest {
-	return {
+export const EARLIER_COMPANY_MACHINE_REQUESTS: readonly CompanyMachineRequestShape[] = [
+	(binding, instanceSha256) => ({
 		name: lxdCompanyMachineName(binding.placementId),
 		type: "virtual-machine",
 		profiles: [],
@@ -168,8 +141,6 @@ function companyMachineRequest(
 			"boot.autostart": "false",
 			"limits.cpu": String(binding.cpus),
 			"limits.memory": String(binding.memoryBytes),
-			// /dev/lxd offers the guest nothing: no LXD API, no config, no metadata. The host starts every stream
-			// into the machine; no pass or secret is ever in its config.
 			"security.devlxd": "false",
 			"user.qorpera.schema": binding.schema,
 			"user.qorpera.machine_id": binding.machineId,
@@ -184,16 +155,45 @@ function companyMachineRequest(
 		},
 		devices: {
 			root: { type: "disk", path: "/", pool: binding.storagePool, size: String(binding.rootDiskBytes) },
-			// On the agents' bridge: machines never reach each other or pretend to be another machine (LXD's MAC
-			// filter and port isolation, and the exit's bridge rules). Its MAC comes from the agent plug right before
-			// the create (withAgentPlug).
+			network: agentPlugCard("eth0"),
+		},
+	}),
+];
+
+function companyMachineRequest(
+	binding: Readonly<LxdCompanyMachineBinding>,
+	instanceSha256: string,
+): LxdCreateInstanceRequest {
+	return {
+		name: lxdCompanyMachineName(binding.placementId),
+		type: "virtual-machine",
+		profiles: [],
+		source: { type: "image", fingerprint: binding.imageFingerprint },
+		config: {
+			"boot.mode": "uefi-secureboot",
+			"boot.autostart": "false",
+			"limits.cpu": String(binding.cpus),
+			"limits.memory": String(binding.memoryBytes),
+			"raw.qemu.conf": COMPANY_MACHINE_QEMU_CONF,
+			"security.devlxd": "false",
+			"user.qorpera.schema": binding.schema,
+			"user.qorpera.machine_id": binding.machineId,
+			"user.qorpera.placement_id": binding.placementId,
+			"user.qorpera.allocation_id": binding.placementId,
+			"user.qorpera.company_id": binding.companyId,
+			"user.qorpera.environment_id": binding.environmentId,
+			"user.qorpera.provider_id": binding.providerId,
+			"user.qorpera.instance_sha256": instanceSha256,
+			"user.qorpera.provider_policy_sha256": binding.providerPolicySha256,
+			"user.qorpera.bootstrap_sha256": binding.bootstrapSha256,
+		},
+		devices: {
+			root: { type: "disk", path: "/", pool: binding.storagePool, size: String(binding.rootDiskBytes) },
 			network: agentPlugCard("eth0"),
 		},
 	};
 }
 
-/** Whether the instance is this machine exactly: its name, configuration and devices, with nothing added; its agent
- * card carries a plug MAC. */
 function isLxdCompanyMachineInstance(
 	request: LxdCreateInstanceRequest,
 	imageFingerprint: string,
@@ -218,7 +218,6 @@ function isLxdCompanyMachineInstance(
 		)
 	);
 }
-/** The instance is this machine exactly (isLxdCompanyMachineInstance). */
 export function assertLxdCompanyMachineInstance(
 	request: LxdCreateInstanceRequest,
 	imageFingerprint: string,
@@ -227,10 +226,6 @@ export function assertLxdCompanyMachineInstance(
 	if (!isLxdCompanyMachineInstance(request, imageFingerprint, instance)) throw new Error("COMPANY_MACHINE_DRIFTED");
 }
 
-/** The instance is this placement's own, whatever else about it differs from any shape: its name, and in its own and
- * its expanded configuration the markers that name the placement and the binding's digest. Only the executor writes
- * them (the guest has no /dev/lxd), and the digest pins the whole binding. Enough for a stop (a forced power-off) and a
- * delete (the instance and its own root disk): neither runs anything in the instance or keeps anything of it. */
 export function assertLxdCompanyMachineIdentity(
 	placementId: string,
 	instanceSha256: string,
@@ -248,11 +243,6 @@ export function assertLxdCompanyMachineIdentity(
 		throw new Error("COMPANY_MACHINE_DRIFTED");
 }
 
-/** The coding machine's journaled lifecycle (reconcileCodingMachine) for a
- * company machine's placement: its own journal folder, request and instance
- * check. SQL's custody receipts name the placement. A stop or a delete checks
- * only that the instance is the placement's own; a run takes it only as the
- * current shape or one of `earlier` made it from this binding. */
 export function lxdCompanyMachineJournalPlan(
 	value: LxdCompanyMachineBinding,
 	earlier: readonly CompanyMachineRequestShape[] = EARLIER_COMPANY_MACHINE_REQUESTS,
@@ -278,7 +268,6 @@ export function lxdCompanyMachineJournalPlan(
 			},
 			device: "network",
 		},
-		// Scratch: LXD's view settles what the journal cannot (a poweroff inside, a node reboot, a failed create).
 		disposable: true,
 		text: plan.text,
 		assertInstance: (instance: LxdInstanceRecord, intent: CodingMachineIntent) => {

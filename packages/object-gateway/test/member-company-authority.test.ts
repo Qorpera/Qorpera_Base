@@ -6,6 +6,8 @@ const token = "synthetic-member-jwt";
 
 describe("human and publisher transport separation", () => {
 	it.each([
+		[400, "23514", 413],
+		[400, "22023", 400],
 		[409, "23505", 409],
 		[500, "40001", 409],
 		[500, "40P01", 409],
@@ -82,5 +84,26 @@ describe("human and publisher transport separation", () => {
 		await expect(
 			authority.member("qorpera_member_folder_writer", token, {}, new AbortController().signal),
 		).rejects.toMatchObject({ status: 403 });
+	});
+
+	it("maps HTTP 400 with SQLSTATE 23514 to 413 without opening the circuit", async () => {
+		let calls = 0;
+		const authority = new SupabaseMemberCompanyAuthority({
+			projectUrl: "https://cloud.test",
+			publishableKey: "public",
+			secretKey: "secret",
+			fetch: async () => {
+				calls++;
+				return calls === 1 ? Response.json({ code: "23514" }, { status: 400 }) : Response.json({ ok: true });
+			},
+		});
+		const signal = new AbortController().signal;
+		await expect(authority.publisher("qorpera_folder_authorize_object_upload", {}, signal)).rejects.toMatchObject({
+			status: 413,
+			unavailable: false,
+		});
+		await expect(authority.publisher("qorpera_folder_authorize_object_upload", {}, signal)).resolves.toEqual({
+			ok: true,
+		});
 	});
 });

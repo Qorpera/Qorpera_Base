@@ -257,6 +257,24 @@ describe("company notices member read", () => {
 			{ notificationId: id(90) },
 		]);
 		await expect(f.client.acknowledgeNotification(id(101))).rejects.toThrow("Refresh notifications");
+		f = setup();
+		const refused = routineNotice("routine_needs_model_account", 102);
+		f.fetch.mockResolvedValueOnce(Response.json([{ ...refused, subject: { ...refused.subject, refused: true } }]));
+		const [plain] = await f.client.listNotifications();
+		expect(plain?.subject).toMatchObject({ refused: true });
+		expect(plain?.subject).not.toHaveProperty("refusal");
+		for (const [refusal, read] of [
+			["model_not_allowed", "model_not_allowed"],
+			["something_new", "something_new"],
+			[null, undefined],
+			["Not a name!", undefined],
+		] as const) {
+			f.fetch.mockResolvedValueOnce(
+				Response.json([{ ...refused, subject: { ...refused.subject, refused: true, refusal } }]),
+			);
+			const [notice] = await f.client.listNotifications();
+			expect((notice?.subject as { refusal?: string }).refusal).toBe(read);
+		}
 		for (const bad of [
 			{ ...routineNotice("routine_needs_model_account", 100), profile_id: id(99) },
 			{ ...routineNotice("routine_needs_model_account", 100), subject: null },
@@ -265,6 +283,89 @@ describe("company notices member read", () => {
 			{ ...routineNotice("routine_suspended", 101), schema: "qorpera.member-notification/v2" },
 		]) {
 			f = setup();
+			f.fetch.mockResolvedValueOnce(Response.json([bad, full]));
+			await expect(f.client.listNotifications()).rejects.toThrow("invalid response");
+		}
+	});
+	it("reads a routine or an automation that waits for the member's Claude login", async () => {
+		const f = setup();
+		const waits = (subject: Record<string, unknown>, n: number) => ({
+			...full,
+			notification_id: id(n),
+			kind: "routine_needs_model_account",
+			subject: { title: "Morning brief", ...subject },
+		});
+		f.fetch.mockResolvedValueOnce(
+			Response.json([
+				waits({ routineId: id(71), staffAgentId: id(70), claude: "sign_in", private: "hidden" }, 100),
+				waits({ automationId: id(72), routineId: null, claude: "ended" }, 101),
+				waits({ routineId: id(71), automationId: null, claude: "off", over: true }, 102),
+				waits({ routineId: id(71), staffAgentId: id(70), claude: null }, 103),
+			]),
+		);
+		expect((await f.client.listNotifications()).map((item) => item.subject)).toEqual([
+			{ schema: "claude-routine-waits", claude: "sign_in", title: "Morning brief", automation: false },
+			{ schema: "claude-routine-waits", claude: "ended", title: "Morning brief", automation: true },
+			{ schema: "claude-routine-waits", claude: "off", title: "Morning brief", automation: false, over: true },
+			{
+				schema: "routine-needs-model-account",
+				staffAgentId: id(70),
+				routineId: id(71),
+				title: "Morning brief",
+			},
+		]);
+		f.fetch.mockResolvedValueOnce(Response.json([waits({ routineId: id(71), claude: "off", title: 7 }, 100)]));
+		await expect(f.client.listNotifications()).rejects.toThrow("invalid response");
+	});
+	it("reads that a key waits, and which routine a key paid for", async () => {
+		const f = setup();
+		const held = (subject: Record<string, unknown>, n: number) => ({
+			...full,
+			notification_id: id(n),
+			kind: "claude_key_held",
+			subject: { loginId: id(74), keyHint: "…cdef", until: null, ...subject },
+		});
+		f.fetch.mockResolvedValueOnce(
+			Response.json([
+				held({ reason: "credit", until: timestamp }, 100),
+				held({ reason: "refused" }, 101),
+				held({ reason: "moon" }, 102),
+				{
+					...full,
+					notification_id: id(103),
+					kind: "routine_needs_model_account",
+					subject: { routineId: id(71), title: "Morning brief", claude: "sign_in", kind: "api_key" },
+				},
+			]),
+		);
+		expect((await f.client.listNotifications()).map((item) => item.subject)).toEqual([
+			{ schema: "claude-key-held", reason: "credit", keyHint: "…cdef", until: timestamp },
+			{ schema: "claude-key-held", reason: "refused", keyHint: "…cdef", until: null },
+			{ schema: "claude-routine-waits", claude: "sign_in", title: "Morning brief", automation: false, key: true },
+		]);
+	});
+	it("leaves out a notice of a kind or subject it does not know, and shows the others", async () => {
+		const f = setup();
+		f.fetch.mockResolvedValueOnce(
+			Response.json([
+				{ ...full, notification_id: id(100), kind: "something_new", subject: { title: "x" } },
+				{ ...full, notification_id: id(101), subject: { schema: "qorpera.member-notification.new/v9" } },
+				{
+					...full,
+					notification_id: id(102),
+					kind: "routine_needs_model_account",
+					subject: { routineId: id(71), title: "x", claude: "later" },
+				},
+				full,
+			]),
+		);
+		expect(await f.client.listNotifications()).toMatchObject([{ notificationId: id(90) }]);
+		await expect(f.client.acknowledgeNotification(id(100))).rejects.toThrow("Refresh notifications");
+		for (const bad of [
+			{ ...full, kind: "something_new", profile_id: id(99) },
+			{ ...full, kind: "something_new", schema: "qorpera.member-notification/v2" },
+			{ ...full, kind: "something_new", subject: null },
+		]) {
 			f.fetch.mockResolvedValueOnce(Response.json([bad, full]));
 			await expect(f.client.listNotifications()).rejects.toThrow("invalid response");
 		}
@@ -323,9 +424,6 @@ describe("company notices member read", () => {
 			at: timestamp,
 		});
 		for (const bad of [
-			moved({ schema: undefined }),
-			moved({ schema: "qorpera.member-notification.routine-payer-changed/v2" }),
-			{ ...moved(), kind: "routine_suspended_payer" },
 			moved({ routineId: "routine" }),
 			moved({ routineVersion: 0 }),
 			moved({ staffAgentId: null }),
@@ -429,9 +527,6 @@ describe("company notices member read", () => {
 		});
 		expect(gone!.subject).toMatchObject({ key: [2, true, null, ["a", "b"]], reason: "gone" });
 		for (const bad of [
-			ended({ schema: undefined }),
-			ended({ schema: "qorpera.member-notification.interface-supervision-ended/v2" }),
-			{ ...ended(), kind: "routine_payer_changed" },
 			ended({ supervisionId: "supervision" }),
 			ended({ tableId: null }),
 			ended({ key: [] }),
@@ -449,7 +544,7 @@ describe("company notices member read", () => {
 			await expect(f.client.listNotifications(), JSON.stringify(bad)).rejects.toThrow("invalid response");
 		}
 	});
-	it("fails the read for a retired notice from another company, under another kind or envelope", async () => {
+	it("fails the read for a retired notice from another company or envelope, and skips one under another kind", async () => {
 		const pause = {
 			...full,
 			notification_id: id(100),
@@ -464,22 +559,23 @@ describe("company notices member read", () => {
 		};
 		for (const bad of [
 			{ ...pause, profile_id: id(99) },
-			{ ...pause, kind: "sponsor_handoff" },
-			{ ...pause, kind: "company_ceiling_tripped" },
 			{ ...pause, schema: "qorpera.member-notification/v2" },
 		]) {
 			const f = setup();
 			f.fetch.mockResolvedValueOnce(Response.json([bad, full]));
 			await expect(f.client.listNotifications()).rejects.toThrow("invalid response");
 		}
+		for (const kind of ["sponsor_handoff", "company_ceiling_tripped"]) {
+			const f = setup();
+			f.fetch.mockResolvedValueOnce(Response.json([{ ...pause, kind }, full]));
+			expect(await f.client.listNotifications()).toMatchObject([{ notificationId: id(90) }]);
+		}
 	});
-	it("rejects cross-profile notifications, duplicate identities, unknown kinds and mismatched receipts", async () => {
+	it("rejects cross-profile notifications, duplicate identities and mismatched receipts", async () => {
 		const f = setup();
 		f.fetch.mockResolvedValueOnce(Response.json([{ ...full, profile_id: id(99) }]));
 		await expect(f.client.listNotifications()).rejects.toThrow("invalid response");
 		f.fetch.mockResolvedValueOnce(Response.json([full, full]));
-		await expect(f.client.listNotifications()).rejects.toThrow("invalid response");
-		f.fetch.mockResolvedValueOnce(Response.json([{ ...full, kind: "something_new" }]));
 		await expect(f.client.listNotifications()).rejects.toThrow("invalid response");
 		f.fetch.mockResolvedValueOnce(Response.json([full]));
 		await f.client.listNotifications();

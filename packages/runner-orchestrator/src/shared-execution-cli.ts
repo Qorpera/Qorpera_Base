@@ -1,8 +1,12 @@
 #!/usr/bin/env node
+import { execFile } from "node:child_process";
 import { constants, realpathSync } from "node:fs";
-import { lstat, open } from "node:fs/promises";
+import { lstat, open, stat } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { claudeBoxHostProblem } from "@qorpera/contracts";
+import { withAbortScope } from "./abort-scope.ts";
 import { lxdNativeCompanyRuntimeFromEnvironment } from "./lxd-company-runtime.ts";
 import { nodeHttpFetch } from "./node-http-fetch.ts";
 import { ProviderNodeObservability } from "./node-observability.ts";
@@ -24,6 +28,20 @@ function required(name: string, environment: NodeJS.ProcessEnv = process.env): s
 	return value;
 }
 
+const DEFAULT_WARM_IDLE_MS = 300_000;
+const MAX_WARM_IDLE_MS = 5 * 60_000;
+
+// WHY: Warm conversation slots default to 5 minutes in production while supporting explicit 0 or "off" opt-out.
+export function warmIdleMs(environment: NodeJS.ProcessEnv = process.env): number | undefined {
+	const raw = environment.QORPERA_SHARED_EXECUTION_WARM_IDLE_MS?.trim();
+	if (raw === undefined || raw === "") return DEFAULT_WARM_IDLE_MS;
+	if (raw === "0" || raw === "off") return undefined;
+	const value = Number(raw);
+	if (!Number.isSafeInteger(value) || value < 1 || value > MAX_WARM_IDLE_MS)
+		throw new Error("QORPERA_SHARED_EXECUTION_WARM_IDLE_MS is invalid");
+	return value;
+}
+
 /** QORPERA_SHARED_EXECUTION_FOLDER_SEARCH: each slot's native host gets the node's folder search unless an operator set
  * it "off" (keyholes S4: search for every run; it was off unless "on" until then). */
 export function folderSearch(environment: NodeJS.ProcessEnv = process.env): boolean {
@@ -31,6 +49,15 @@ export function folderSearch(environment: NodeJS.ProcessEnv = process.env): bool
 	if (value === undefined || value === "on") return true;
 	if (value === "off") return false;
 	throw new Error("QORPERA_SHARED_EXECUTION_FOLDER_SEARCH must be on or off");
+}
+
+export function maxActiveRuns(slotCount: number, environment: NodeJS.ProcessEnv = process.env): number | undefined {
+	const raw = environment.QORPERA_SHARED_EXECUTION_MAX_ACTIVE_RUNS?.trim();
+	if (raw === undefined || raw === "") return undefined;
+	const value = Number(raw);
+	if (!Number.isSafeInteger(value) || value < 1 || value > slotCount)
+		throw new Error("QORPERA_SHARED_EXECUTION_MAX_ACTIVE_RUNS is invalid");
+	return value;
 }
 
 function integer(name: string, fallback: number, minimum: number, maximum: number): number {
@@ -115,7 +142,8 @@ export async function sharedExecutionConfigFromEnvironment(): Promise<{
 	const host = process.env.QORPERA_RUNNER_PROVIDER_HOST ?? "127.0.0.1";
 	if (host !== "127.0.0.1" && host !== "localhost")
 		throw new Error("The shared execution service answers its co-located orchestrator on loopback only");
-	const slotCount = integer("QORPERA_SHARED_EXECUTION_SLOTS", 16, 1, 64);
+	const slotCount = integer("QORPERA_SHARED_EXECUTION_SLOTS", 16, 1, 128);
+	const activeRunCap = maxActiveRuns(slotCount);
 	const config: SharedExecutionProviderConfig = {
 		adapterId: required("QORPERA_RUNNER_PROVIDER_ADAPTER"),
 		hostId: required("QORPERA_SHARED_EXECUTION_HOST_ID"),
@@ -126,6 +154,7 @@ export async function sharedExecutionConfigFromEnvironment(): Promise<{
 		runRoot: resolve(process.env.QORPERA_SHARED_EXECUTION_RUN_ROOT ?? "/run/qorpera-shared-execution"),
 		identityRoot: resolve(process.env.QORPERA_SHARED_EXECUTION_IDENTITY_ROOT ?? "/var/lib/qorpera/identities"),
 		slotCount,
+		...(activeRunCap !== undefined ? { maxActiveRuns: activeRunCap } : {}),
 		portBase: integer("QORPERA_SHARED_EXECUTION_PORT_BASE", 20_000, 1024, 65_535 - slotCount * 2),
 		hostUnitPrefix: "qorpera-shared-run-host@",
 		runnerUnitPrefix: "qorpera-shared-runner@",
@@ -139,19 +168,35 @@ export async function sharedExecutionConfigFromEnvironment(): Promise<{
 		claudePath: process.env.QORPERA_CLAUDE_PATH ?? "/usr/local/bin/claude",
 		nativeCompanyRuntime,
 		startTimeoutMs: integer("QORPERA_SHARED_EXECUTION_START_TIMEOUT_MS", 30_000, 1000, 600_000),
-		// Warm conversations (2026-09-27): off unless set.
-		...(process.env.QORPERA_SHARED_EXECUTION_WARM_IDLE_MS
-			? { warmIdleMs: integer("QORPERA_SHARED_EXECUTION_WARM_IDLE_MS", 300_000, 1, 5 * 60_000) }
-			: {}),
+		// WHY: Default warm conversation slots to 300000 ms unless explicitly set to 0 or off.
+		...(warmIdleMs() !== undefined ? { warmIdleMs: warmIdleMs() } : {}),
 		// The node's folder search (F3): on unless an operator set it off.
 		...(folderSearch() ? { folderSearch: true } : {}),
 	};
 	return { config, providerToken, host, port: integer("QORPERA_RUNNER_PROVIDER_PORT", 18_450, 1, 65_535) };
 }
 
+function claudeBoxProblemHere(): Promise<string | null> {
+	return claudeBoxHostProblem({
+		platform: process.platform,
+		architecture: process.arch,
+		isFile: (path) =>
+			stat(path).then(
+				(found) => found.isFile(),
+				() => false,
+			),
+		help: async (program) => (await promisify(execFile)(program, ["--help"], { timeout: 10_000 })).stdout,
+	});
+}
+
 async function main(): Promise<void> {
 	const { config, providerToken, host, port } = await sharedExecutionConfigFromEnvironment();
-	const backend = new SharedExecutionProviderBackend(config, { fetch: nodeHttpFetch });
+	const claudeProblem = await claudeBoxProblemHere();
+	if (claudeProblem) console.error(`This host offers no Claude runs: ${claudeProblem}`);
+	const backend = new SharedExecutionProviderBackend(
+		{ ...config, claudeRuns: claudeProblem === null },
+		{ fetch: nodeHttpFetch },
+	);
 	const service = new HttpCloudRunnerProviderService(backend, providerToken, host, port, {
 		nodeObservations: new ProviderNodeObservability({
 			providerAdapter: backend.adapterId,
@@ -167,9 +212,10 @@ async function main(): Promise<void> {
 	// run's slot and its company-ceiling reservation are released within a few
 	// seconds either way. Failures are counted, never printed with their text.
 	let reconcileFailures = 0;
+	let timer: ReturnType<typeof setTimeout> | undefined;
 	const reconcile = async (): Promise<void> => {
 		try {
-			await backend.reconcile(shutdown.signal);
+			await withAbortScope(shutdown.signal, (scoped) => backend.reconcile(scoped));
 			reconcileFailures = 0;
 		} catch {
 			if (++reconcileFailures === 1 || reconcileFailures % 60 === 0)
@@ -178,14 +224,21 @@ async function main(): Promise<void> {
 				);
 		}
 	};
-	const timer = setInterval(() => void reconcile(), 5000);
+	const schedule = (): void => {
+		if (shutdown.signal.aborted) return;
+		timer = setTimeout(() => {
+			void reconcile().finally(schedule);
+		}, 5000);
+		timer.unref();
+	};
+	schedule();
 	try {
 		await service.start();
 		await new Promise<void>((resolveWait) =>
 			shutdown.signal.addEventListener("abort", () => resolveWait(), { once: true }),
 		);
 	} finally {
-		clearInterval(timer);
+		if (timer) clearTimeout(timer);
 		process.removeListener("SIGINT", stop);
 		process.removeListener("SIGTERM", stop);
 		await service.close();

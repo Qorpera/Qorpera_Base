@@ -1,8 +1,8 @@
 import type { ApplySurfaceMigrationInput } from "@qorpera/cloud-client/surfaces";
-import type { SurfaceAutomationSummary, SurfaceMigrationChecklist } from "@qorpera/contracts";
+import type { SurfaceAutomationSummary, SurfaceMigrationChecklist, SurfaceSummary } from "@qorpera/contracts";
+import { claudeCosts } from "../../ui/claude-words.ts";
 import { SurfaceDialog } from "../../ui/dialog.ts";
-import { fmtTime, h, icon } from "../../ui/dom.ts";
-import { interfaceEmblem } from "../../ui/interface-emblem.ts";
+import { h, icon } from "../../ui/dom.ts";
 import { phrase, t } from "../../ui/preferences.ts";
 import {
 	markSurfaceFigure,
@@ -11,8 +11,10 @@ import {
 	surfaceFigureChoices,
 	surfaceFigureIcon,
 } from "../../ui/surface-figure.ts";
+import { automationClosedByClaude, automationOffForKey, automationOffOnKey, offKeyNote } from "../surface-claude.ts";
 import { type SurfaceKind, surfaceKindFigure, surfaceKindSubtitle } from "../surface-kinds.ts";
-import { migrationPending, type SurfacesStore } from "../surfaces-store.ts";
+import { type AutomationLogin, migrationPending, type SurfacesStore } from "../surfaces-store.ts";
+import { createCodeSourceFields } from "./surface-repo-picker.ts";
 
 type AgentAction = ApplySurfaceMigrationInput["agentDecisions"][number]["action"];
 
@@ -171,109 +173,6 @@ export function openMigrationSheet(store: SurfacesStore): void {
 	dialog.open();
 }
 
-function automationLine(automation: SurfaceAutomationSummary): string {
-	const parts = [automation.scheduleSummary];
-	if (automation.lastRunAt) parts.push(t("Last run {time}", { time: fmtTime(automation.lastRunAt) }));
-	if (automation.lastOutcomeSummary) parts.push(automation.lastOutcomeSummary);
-	return parts.join(" · ");
-}
-
-export function openAutomationsSheet(store: SurfacesStore): void {
-	const list = h("ul", { class: "surface-automations" });
-	const status = h("p", { class: "surface-sheet-status", role: "status" });
-	const toggling = new Set<string>();
-	let closed = false;
-	const draw = () => {
-		if (closed) return;
-		const state = store.state;
-		const rows = state.automations.map((automation) => {
-			const toggle = h("button", {
-				type: "button",
-				class: "surface-switch is-large",
-				role: "switch",
-				"aria-checked": String(automation.enabled),
-				"aria-label": t("Turn {name} on or off", { name: automation.title }),
-				disabled: toggling.has(automation.id) || Boolean(state.busy[`automation:${automation.id}`]),
-			});
-			toggle.addEventListener("click", async () => {
-				if (toggling.has(automation.id)) return;
-				toggling.add(automation.id);
-				toggle.disabled = true;
-				try {
-					await store.toggleAutomation(automation.id, !automation.enabled);
-				} finally {
-					toggling.delete(automation.id);
-				}
-				if (closed) return;
-				status.textContent = store.state.error ?? "";
-				draw();
-			});
-			return h(
-				"li",
-				{ class: automation.enabled ? "" : "is-paused" },
-				h("span", { class: "surface-automation-mark" }, interfaceEmblem("pulse", 18)),
-				h("div", null, h("strong", null, automation.title), h("small", null, automationLine(automation))),
-				toggle,
-			);
-		});
-		list.replaceChildren(
-			...(rows.length
-				? rows
-				: [
-						h(
-							"li",
-							{ class: "surface-automations-empty" },
-							t("No automations yet. Background routines appear here once they move out of agents."),
-						),
-					]),
-		);
-	};
-	const dialog = new SurfaceDialog(t("Automations"), "surface-sheet", () => {
-		closed = true;
-	});
-	const sections: HTMLElement[] = [
-		h("h2", null, t("Automations")),
-		h(
-			"p",
-			{ class: "surface-sheet-lead" },
-			t("Background routines work quietly and surface results as sessions or decisions."),
-		),
-		list,
-		status,
-	];
-	if (store.isLocalInteractive)
-		sections.push(
-			h(
-				"p",
-				{ class: "surface-local-note" },
-				t("Local preview — changes stay in this browser until Surfaces migrations are deployed."),
-			),
-		);
-	if (migrationPending(store.state.migration))
-		sections.push(
-			h(
-				"div",
-				{ class: "surface-sheet-actions" },
-				h(
-					"button",
-					{
-						type: "button",
-						class: "btn",
-						onclick: () => {
-							dialog.close(false);
-							openMigrationSheet(store);
-						},
-					},
-					icon("reset"),
-					t("Review the move to Surfaces"),
-				),
-			),
-		);
-	dialog.content.append(...sections);
-	draw();
-	dialog.open();
-}
-
 interface SurfacePreset {
 	readonly id: string;
 	readonly slug: string | null;
@@ -290,8 +189,16 @@ const SURFACE_PRESETS: readonly SurfacePreset[] = [
 		slug: null,
 		kind: "custom",
 		title: phrase("Custom Surface"),
-		line: phrase("Anything else: an inventory tracker, investor room, support desk…"),
-		archetype: "live_build",
+		line: phrase("A custom planning room, pricing lab, tracker, or sketching space…"),
+		archetype: "studio",
+	},
+	{
+		id: "strategy",
+		slug: "strategy",
+		kind: "strategy",
+		title: phrase("Strategy & Planning"),
+		line: phrase("Grand plan, competing bets, unit economics & hypotheses"),
+		archetype: "studio",
 	},
 	{
 		id: "identity",
@@ -337,6 +244,14 @@ const SURFACE_PRESETS: readonly SurfacePreset[] = [
 		archetype: "studio",
 	},
 	{
+		id: "analytics",
+		slug: "analytics",
+		kind: "dashboard",
+		title: phrase("Analytics"),
+		line: phrase("Sales, money and visitors as they happen"),
+		archetype: "studio",
+	},
+	{
 		id: "dashboard",
 		slug: "dashboard",
 		kind: "dashboard",
@@ -365,12 +280,72 @@ function kindLine(preset: SurfacePreset): string {
 	return preset.line ? t(preset.line) : surfaceKindSubtitle(preset.kind);
 }
 
-export function openCreateSurfaceSheet(store: SurfacesStore): void {
+export function openSurfaceCodeSourceSheet(store: SurfacesStore, surface: SurfaceSummary): void {
+	if (surface.sourceKind !== "code_repo") return;
+	const abort = new AbortController();
+	const dialog = new SurfaceDialog(t("Code source"), "surface-sheet surface-source-sheet", () => abort.abort());
+	const fields = createCodeSourceFields(
+		(signal) => store.listCodeRepositories(signal),
+		{
+			repositoryKey: surface.repositoryKey,
+			repositorySubpath: surface.repositorySubpath ?? null,
+			defaultBranch: surface.defaultBranch ?? "main",
+		},
+		abort.signal,
+	);
+	fields.loadRepositories();
+	const status = h("p", { class: "surface-sheet-status", role: "status" });
+	const submit = h("button", { type: "submit", class: "btn btn-primary" }, t("Save"));
+	const form = h(
+		"form",
+		{ class: "surface-create-form" },
+		h("h2", null, t("Code source")),
+		h(
+			"p",
+			{ class: "surface-sheet-lead" },
+			t("Connect this surface to an existing repository, subfolder, and upstream branch."),
+		),
+		fields.el,
+		h("div", { class: "surface-sheet-actions" }, status, submit),
+	);
+	form.addEventListener("submit", async (event) => {
+		event.preventDefault();
+		const parsed = fields.read();
+		if (!parsed.ok) {
+			status.textContent = parsed.message;
+			parsed.focusEl.focus();
+			return;
+		}
+		submit.disabled = true;
+		status.textContent = "";
+		const saved = await store.bindSurfaceRepository(surface.id, {
+			repositoryKey: parsed.repositoryKey,
+			repositorySubpath: parsed.repositorySubpath,
+			defaultBranch: parsed.defaultBranch,
+		});
+		if (saved) {
+			dialog.close(false);
+		} else {
+			submit.disabled = false;
+			status.textContent = store.state.error ?? t("That didn't work. Try again.");
+		}
+	});
+	dialog.content.append(form);
+	dialog.open();
+}
+
+export function openCreateSurfaceSheet(
+	store: SurfacesStore,
+	options?: { readonly canConnectExistingRepo?: boolean },
+): void {
+	const canConnectExistingRepo = options?.canConnectExistingRepo !== false;
 	let selected: SurfacePreset = SURFACE_PRESETS[0]!;
 	let figure: SurfaceFigureId = surfaceKindFigure(selected.kind);
 	let figureChosen = false;
 	let customName = false;
-	const dialog = new SurfaceDialog(t("New surface"), "surface-sheet surface-create-sheet", () => undefined);
+	let sourceMode: "fresh" | "existing" = "fresh";
+	const abort = new AbortController();
+	const dialog = new SurfaceDialog(t("New surface"), "surface-sheet surface-create-sheet", () => abort.abort());
 	const nameInput = h("input", {
 		type: "text",
 		class: "surface-create-name",
@@ -400,6 +375,45 @@ export function openCreateSurfaceSheet(store: SurfacesStore): void {
 		"div",
 		{ class: "surface-create-custom", hidden: selected.kind !== "custom" },
 		descriptionInput,
+	);
+	const sourceFields = createCodeSourceFields((signal) => store.listCodeRepositories(signal), undefined, abort.signal);
+	sourceFields.el.hidden = true;
+	const freshBtn = h(
+		"button",
+		{ type: "button", class: "surface-create-source-tab is-on", "aria-pressed": "true", "data-source-mode": "fresh" },
+		t("Start fresh"),
+	);
+	const existingBtn = h(
+		"button",
+		{
+			type: "button",
+			class: "surface-create-source-tab",
+			"aria-pressed": "false",
+			"data-source-mode": "existing",
+		},
+		t("Connect existing repository"),
+	);
+	const setSourceMode = (mode: "fresh" | "existing") => {
+		sourceMode = mode;
+		freshBtn.classList.toggle("is-on", mode === "fresh");
+		freshBtn.setAttribute("aria-pressed", String(mode === "fresh"));
+		existingBtn.classList.toggle("is-on", mode === "existing");
+		existingBtn.setAttribute("aria-pressed", String(mode === "existing"));
+		sourceFields.el.hidden = mode !== "existing";
+		if (mode === "existing") sourceFields.loadRepositories();
+	};
+	freshBtn.addEventListener("click", () => setSourceMode("fresh"));
+	existingBtn.addEventListener("click", () => setSourceMode("existing"));
+	const sourcePanel = h(
+		"div",
+		{ class: "surface-create-source", hidden: !canConnectExistingRepo || selected.archetype !== "live_build" },
+		h(
+			"div",
+			{ class: "surface-create-source-tabs", role: "group", "aria-label": t("Code source") },
+			freshBtn,
+			existingBtn,
+		),
+		sourceFields.el,
 	);
 
 	const heroTile = h("span", { class: "surface-tile is-stage", "aria-hidden": "true" }, surfaceFigure(figure));
@@ -457,6 +471,8 @@ export function openCreateSurfaceSheet(store: SurfacesStore): void {
 		}
 		line.textContent = kindLine(preset);
 		customPanel.hidden = preset.kind !== "custom";
+		sourcePanel.hidden = !canConnectExistingRepo || preset.archetype !== "live_build";
+		if (!canConnectExistingRepo || preset.archetype !== "live_build") setSourceMode("fresh");
 		if (!figureChosen) {
 			figure = surfaceKindFigure(preset.kind);
 			markSurfaceFigure(figures, figure);
@@ -519,6 +535,7 @@ export function openCreateSurfaceSheet(store: SurfacesStore): void {
 				nameInput,
 				line,
 				customPanel,
+				sourcePanel,
 				promptInput,
 				store.isLocalInteractive
 					? h(
@@ -543,7 +560,24 @@ export function openCreateSurfaceSheet(store: SurfacesStore): void {
 			nameInput.focus();
 			return;
 		}
+		let sourceBinding:
+			| { readonly repositoryKey: string; readonly repositorySubpath: string | null; readonly defaultBranch: string }
+			| undefined;
+		if (selected.archetype === "live_build" && sourceMode === "existing") {
+			const parsed = sourceFields.read();
+			if (!parsed.ok) {
+				status.textContent = parsed.message;
+				parsed.focusEl.focus();
+				return;
+			}
+			sourceBinding = {
+				repositoryKey: parsed.repositoryKey,
+				repositorySubpath: parsed.repositorySubpath,
+				defaultBranch: parsed.defaultBranch,
+			};
+		}
 		submit.disabled = true;
+		status.textContent = "";
 		const matchesPresetTitle = title.toLowerCase() === t(selected.title).trim().toLowerCase();
 		const usePresetSlug = selected.kind === "identity" || (!customName && matchesPresetTitle);
 		const created = await store.createSurface({
@@ -555,6 +589,13 @@ export function openCreateSurfaceSheet(store: SurfacesStore): void {
 			folderRoot: selected.kind === "identity" ? selected.folderRoot : undefined,
 			description: selected.kind === "custom" ? descriptionInput.value.trim() || undefined : undefined,
 			initialPrompt: promptInput.value.trim() || undefined,
+			...(sourceBinding
+				? {
+						repositoryKey: sourceBinding.repositoryKey,
+						repositorySubpath: sourceBinding.repositorySubpath,
+						defaultBranch: sourceBinding.defaultBranch,
+					}
+				: {}),
 		});
 		if (created) dialog.close(false);
 		else {
@@ -575,7 +616,25 @@ const SCHEDULE_PRESETS: readonly string[] = [
 	phrase("Every hour"),
 ];
 
-export function openScheduleAgentSheet(store: SurfacesStore, existing?: SurfaceAutomationSummary): void {
+const runOn = (login: AutomationLogin) =>
+	login === "claude"
+		? t("Run on my Claude login")
+		: login === "claude_key"
+			? t("Run on my Claude API key")
+			: t("Run on my ChatGPT login");
+const runsOn = (login: AutomationLogin) =>
+	login === "claude"
+		? t("Runs on your Claude login.")
+		: login === "claude_key"
+			? t("Runs on your Claude API key.")
+			: t("Runs on your ChatGPT login.");
+
+export function openScheduleAgentSheet(
+	store: SurfacesStore,
+	opened?: SurfaceAutomationSummary,
+	options?: { readonly onDelete?: () => void },
+): void {
+	const existing = opened && (store.state.automations.find((item) => item.id === opened.id) ?? opened);
 	const editing = Boolean(existing);
 	const titleText = editing ? t("Scheduled agent") : t("New scheduled agent");
 	const dialog = new SurfaceDialog(titleText, "surface-sheet surface-schedule-sheet", () => undefined);
@@ -616,7 +675,7 @@ export function openScheduleAgentSheet(store: SurfacesStore, existing?: SurfaceA
 					type: "button",
 					class: "surface-schedule-pill",
 					onclick: () => {
-						scheduleInput.value = label;
+						if (!scheduleInput.disabled) scheduleInput.value = label;
 					},
 				},
 				label,
@@ -632,18 +691,70 @@ export function openScheduleAgentSheet(store: SurfacesStore, existing?: SurfaceA
 			h("option", { value: surface.slug, selected: existing?.targetSurfaceSlug === surface.slug }, surface.title),
 		),
 	);
-	const status = h("p", { class: "surface-sheet-status", role: "status" });
+	const closed = existing && automationClosedByClaude(existing);
+	const status = h("p", { class: "surface-sheet-status", role: "status" }, closed);
 	const submit = h(
 		"button",
-		{ type: "submit", class: "btn btn-primary" },
+		{ type: "submit", class: "btn btn-primary", disabled: closed !== undefined },
 		editing ? t("Save") : t("Create scheduled agent"),
 	);
+	const login = h("div", { class: "surface-schedule-login", hidden: true });
+	const keyNote = h("p", { class: "surface-schedule-key", role: "status", hidden: true });
+	let codesOnKey = false;
+	const showKeyNote = () => {
+		const off = existing !== undefined && automationOffForKey(existing, store.userId);
+		const why = `${t("Switched off. It runs on your API key if you turn it on")}. ${claudeCosts()}`;
+		if (existing && automationOffOnKey(existing, store.userId))
+			keyNote.textContent = offKeyNote(existing) === undefined ? "" : why;
+		else if (!codesOnKey || !targetSelect.value) keyNote.textContent = "";
+		else if (off) keyNote.textContent = why;
+		else keyNote.textContent = existing ? "" : `${t("Runs on your Claude API key.")} ${claudeCosts()}`;
+		keyNote.hidden = !keyNote.textContent;
+	};
+	targetSelect.addEventListener("change", showKeyNote);
+	void store.codesOnKeyNow().then((value) => {
+		codesOnKey = value === true;
+		showKeyNote();
+	});
+	let canMove = false;
+	const showLogin = () => {
+		login.hidden = !canMove || targetSelect.value !== "";
+	};
+	targetSelect.addEventListener("change", showLogin);
+	if (existing)
+		void store.otherAutomationLogins(existing).then((others) => {
+			if (!others.length || !dialog.content.isConnected) return;
+			const buttons = others.map((other) => {
+				const move = h("button", { type: "button", class: "btn btn-small" }, runOn(other));
+				move.addEventListener("click", async () => {
+					if (move.disabled) return;
+					for (const item of buttons) item.disabled = true;
+					status.textContent = "";
+					if (await store.setAutomationLogin(existing.id, other)) {
+						login.replaceChildren(h("p", { role: "status" }, runsOn(other)));
+						return;
+					}
+					for (const item of buttons) item.disabled = false;
+					status.textContent = store.state.error ?? t("That didn't work. Try again.");
+				});
+				return move;
+			});
+			login.replaceChildren(...buttons, ...(others.includes("claude_key") ? [h("p", null, claudeCosts())] : []));
+			canMove = true;
+			showLogin();
+		});
+	if (closed) for (const field of [nameInput, promptInput, scheduleInput, targetSelect]) field.disabled = true;
 	const remove =
-		editing && existing && store.isLocalInteractive && existing.id.startsWith("local-")
+		editing && existing && (options?.onDelete || (store.isLocalInteractive && existing.id.startsWith("local-")))
 			? (() => {
 					const button = h("button", { type: "button", class: "btn" }, t("Delete"));
 					button.addEventListener("click", async () => {
 						if (button.disabled) return;
+						if (options?.onDelete) {
+							dialog.close(false);
+							options.onDelete();
+							return;
+						}
 						button.disabled = true;
 						submit.disabled = true;
 						const deleted = await store.deleteScheduledAgent(existing.id);
@@ -671,6 +782,8 @@ export function openScheduleAgentSheet(store: SurfacesStore, existing?: SurfaceA
 		h("label", { class: "surface-create-field" }, h("span", null, t("Prompt")), promptInput),
 		h("label", { class: "surface-create-field" }, h("span", null, t("Schedule")), scheduleInput, presets),
 		h("label", { class: "surface-create-field" }, h("span", null, t("Where results go")), targetSelect),
+		login,
+		keyNote,
 		store.isLocalInteractive
 			? h(
 					"p",

@@ -158,6 +158,9 @@ describe("the working loop", () => {
 					expect(Math.abs(value)).toBeLessThan(1e-9);
 				expect([frame.body.scaleX, frame.body.scaleY]).toEqual([1, 1]);
 				expect(draws()).toBe(0);
+				expect(frame.behind).toHaveLength(0);
+				expect(frame.front).toHaveLength(0);
+				expect(frame.over).toHaveLength(0);
 			}
 		}
 	});

@@ -1,14 +1,7 @@
-/** A skill file (contract 15.2) in the SKILL.md shape Grok Bots, Claude and Codex share:
- * YAML front matter with the skill's name and a description of when to use it, then the
- * Markdown steps. The runtime's skill tools and the member web client read skills through
- * this one parser, so an agent and a member always see the same description. Browser-safe. */
-
-/** The shared skill-name rule: lowercase letters and digits in hyphenated words. */
 const NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 export const CLOUD_SKILL_NAME_MAX_CHARS = 64;
 const FRONT_KEY = /^([A-Za-z0-9_][A-Za-z0-9_.-]*):(?:[ \t]+(.*?))?[ \t]*$/;
 const BLOCK_SCALAR = /^([|>])[+-]?[1-9]?[+-]?(?:[ \t]+#.*)?$/;
-/** YAML double-quoted escapes beyond \x, \u and \U. */
 const YAML_ESCAPES: Readonly<Record<string, string>> = {
 	"0": "\0",
 	a: String.fromCodePoint(7),
@@ -30,29 +23,24 @@ const YAML_ESCAPES: Readonly<Record<string, string>> = {
 	P: String.fromCodePoint(0x2029),
 };
 
-/** Whether a folder or mention names a skill. */
 export function isCloudSkillName(value: string): boolean {
 	return value.length <= CLOUD_SKILL_NAME_MAX_CHARS && NAME.test(value);
 }
 
 interface FrontField {
-	/** Line range inside the front matter, the key line and its continuation lines. */
 	readonly start: number;
 	readonly end: number;
 	readonly value: string | null;
 }
 
-/** A skill file split into its front matter (null when it has none) and body. */
 export interface CloudSkillDocument {
 	readonly front: readonly string[] | null;
 	readonly fields: ReadonlyMap<string, FrontField>;
 	readonly description: string | null;
 	readonly body: string;
-	/** The file's own line ending, kept when the file is rewritten. */
 	readonly newline: "\n" | "\r\n";
 }
 
-/** A YAML double-quoted scalar from its opening quote, up to the first quote no backslash escapes. */
 function doubleQuoted(quoted: string): string {
 	let text = "";
 	for (let index = 1; index < quoted.length; index++) {
@@ -74,9 +62,6 @@ function doubleQuoted(quoted: string): string {
 	return text;
 }
 
-/** One top-level YAML scalar, enough for the name and description of a skill file:
- * plain (continued on indented lines), single- or double-quoted, and | or > blocks.
- * A key whose value is a nested map or list has no scalar value. */
 function frontScalar(raw: string, more: readonly string[]): string | null {
 	const block = BLOCK_SCALAR.exec(raw);
 	if (block) {
@@ -87,20 +72,17 @@ function frontScalar(raw: string, more: readonly string[]): string | null {
 		);
 		const text = lines.map((line) => line.slice(Number.isFinite(indent) ? indent : 0));
 		if (block[1] === "|") return text.join("\n");
-		// Folded: lines join with a space, a blank line is a line break.
 		return text
 			.join("\n")
 			.split(/\n[ \t]*\n/)
 			.map((paragraph) => paragraph.replace(/\s*\n\s*/g, " "))
 			.join("\n");
 	}
-	// Continuation lines of a flow scalar; inside quotes a line starting with # is text, not a comment.
 	const lines = more.map((line) => line.trim()).filter(Boolean);
 	const continued = lines.filter((line) => !line.startsWith("#"));
 	const quoted = [raw, ...lines].join(" ");
 	if (raw.startsWith('"')) return doubleQuoted(quoted);
 	if (raw.startsWith("'")) {
-		// Inside single quotes '' is one quote; the first lone quote closes the scalar.
 		let text = "";
 		for (let index = 1; index < quoted.length; index++) {
 			if (quoted[index] !== "'") text += quoted[index];
@@ -110,21 +92,17 @@ function frontScalar(raw: string, more: readonly string[]): string | null {
 		return text;
 	}
 	if (!raw)
-		// A plain scalar may start on the next line; indented keys or list items make a nested value.
 		return continued.length && !continued.some((line) => /^[^\s:]+:(\s|$)/.test(line) || line.startsWith("- "))
 			? continued.join(" ")
 			: null;
 	return [raw.replace(/[ \t]+#.*$/, ""), ...continued].join(" ");
 }
 
-/** Whitespace collapsed to single spaces: a description is one line. */
 export function oneLine(text: string): string {
 	return text.trim().replace(/\s+/g, " ");
 }
 
-/** Reads a SKILL.md: YAML front matter between --- lines, then the body. */
 export function parseCloudSkillFile(text: string): CloudSkillDocument {
-	// A file keeps CRLF only when every line ends that way.
 	const newline = text.includes("\r\n") && !/(^|[^\r])\n/.test(text) ? "\r\n" : "\n";
 	const unmarked = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
 	const lines = unmarked.split(/\r?\n/);
@@ -156,8 +134,6 @@ export function parseCloudSkillFile(text: string): CloudSkillDocument {
 	};
 }
 
-/** A skill file: the existing front matter kept line for line (other keys such as
- * license or metadata survive), with a new description when one is given. */
 export function renderCloudSkillFile(
 	name: string,
 	change: { description?: string; body: string },

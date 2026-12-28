@@ -379,9 +379,8 @@ describe("a member's change set to a folder-v2 company", () => {
 		});
 		expect((restored?.structured as { parse: { name: string } }[])[0]?.parse.name).toBe("Nora A.");
 		expect(plain).toEqual({ op: "write", path: "drafts/scan.pdf", file: scan.file });
-		// Only the state file was read back, its manifest and then its chunk, as the member.
+		// WHY: Single-chunk state file skips manifest download via canonical hash check, reading only its chunk.
 		expect(g.read().map((call) => [call.args.p_sha256, call.args.p_actor])).toEqual([
-			[agent.file.manifestSha256, { kind: "member", userId }],
 			[agent.file.fileSha256, { kind: "member", userId }],
 		]);
 	});
@@ -727,7 +726,7 @@ describe("a member's change set to a folder-v2 company", () => {
 		}));
 		const response = await g.send(request(units, "web:batch-parallel-01"));
 		expect(response.status).toBe(200);
-		expect(g.peakUploads()).toBe(PLATFORM_STAGE_CONCURRENCY);
+		expect(g.peakUploads()).toBe(PLATFORM_STAGE_CONCURRENCY * 2);
 		const committed = g.commits()[0]?.args.p_units as { path: string; file: { fileSha256: string } }[];
 		expect(committed.map((unit) => unit.path)).toEqual(units.map((unit) => unit.path));
 		for (let i = 0; i < units.length; i++) {
@@ -924,5 +923,232 @@ describe("a member's change set to a folder-v2 company", () => {
 			),
 		).rejects.toMatchObject({ status: 403 });
 		expect(written).toBe(0);
+	});
+
+	it("marks only the discovery object preAuthorized when PlatformFolderWriter.stage runs without profileId", async () => {
+		let manifestText = "";
+		const authorizeHashes: string[] = [];
+		const uploadOptions: Array<{ hash: string; preAuthorized?: boolean }> = [];
+		const writer = new PlatformFolderWriter({
+			authority: {
+				async publisher(method, args) {
+					if (method === "qorpera_folder_open_upload") {
+						manifestText = args.p_manifest as string;
+						return {
+							schema: "qorpera.folder-upload/v1",
+							intentId: "34000000-0000-4000-8000-0000000000f3",
+							manifestSha256: digest(manifestText),
+							present: [],
+						};
+					}
+					if (method === "qorpera_folder_authorize_object_upload") {
+						authorizeHashes.push(String(args.p_sha256));
+						return { schema: "qorpera.folder-object-upload/v1", profileId };
+					}
+					if (method === "qorpera_folder_confirm_object") {
+						return { schema: "qorpera.folder-object/v1", sha256: args.p_sha256, bytes: args.p_bytes };
+					}
+					if (method === "qorpera_folder_seal_upload") {
+						const parsed = JSON.parse(manifestText);
+						return {
+							schema: "qorpera.folder-seal/v1",
+							state: "sealed",
+							intentId: args.p_intent,
+							file: {
+								manifestSha256: digest(manifestText),
+								fileSha256: parsed.fileSha256,
+								bytes: parsed.bytes,
+								mediaType: parsed.mediaType,
+								executable: parsed.executable,
+							},
+						};
+					}
+					throw new Error(`unexpected ${method}`);
+				},
+			},
+			store: {
+				async get() {
+					throw new Error("unused");
+				},
+			},
+			replication: {
+				async uploadWithAuthority(_profile, hash, _bytes, callbacks, _verified, options) {
+					uploadOptions.push({ hash, ...(options?.preAuthorized ? { preAuthorized: true } : {}) });
+					if (!options?.preAuthorized) await callbacks.authorize();
+					await callbacks.confirm();
+					return "stored" as const;
+				},
+			},
+		});
+		const body = new TextEncoder().encode("single authorize without profileId\n");
+		const file = await writer.stage(
+			environmentId,
+			body,
+			{ mediaType: "text/plain", executable: false },
+			new AbortController().signal,
+		);
+		expect(file.fileSha256).toBe(digest(body));
+		expect(authorizeHashes).toHaveLength(2);
+		expect(uploadOptions.filter((entry) => entry.preAuthorized)).toHaveLength(1);
+		expect(uploadOptions.filter((entry) => !entry.preAuthorized)).toHaveLength(1);
+	});
+
+	it("skips manifest fetch in PlatformFolderWriter.read for canonical single-chunk refs and falls back otherwise", async () => {
+		const sample = existing("canonical read fast path\n", "text/plain");
+		const nonCanonicalManifest = new TextEncoder().encode(
+			`${JSON.stringify({
+				schema: "qorpera.cloud-file-manifest/v2",
+				fileSha256: sample.file.fileSha256,
+				bytes: sample.file.bytes,
+				mediaType: "text/plain",
+				executable: false,
+				chunks: [{ sha256: sample.file.fileSha256, bytes: sample.file.bytes }],
+			})} `,
+		);
+		const nonCanonicalHash = digest(nonCanonicalManifest);
+		const objects = new Map(sample.objects);
+		objects.set(nonCanonicalHash, nonCanonicalManifest);
+		const fetched: string[] = [];
+		const writer = new PlatformFolderWriter({
+			authority: {
+				async publisher(method, args) {
+					if (method === "qorpera_folder_authorize_object_download") {
+						const obj = objects.get(String(args.p_sha256));
+						if (!obj) throw new Error("missing object");
+						return { schema: "qorpera.folder-object-download/v1", profileId, bytes: obj.byteLength };
+					}
+					throw new Error(`unexpected ${method}`);
+				},
+			},
+			store: {
+				async get(_profile, hash) {
+					fetched.push(hash);
+					const obj = objects.get(hash);
+					if (!obj) throw new Error("Object not found");
+					return obj;
+				},
+			},
+			replication: {
+				async uploadWithAuthority() {
+					throw new Error("unused");
+				},
+			},
+		});
+		const fast = await writer.read(environmentId, sample.file, 64 * 1024, new AbortController().signal);
+		expect(new TextDecoder().decode(fast)).toBe("canonical read fast path\n");
+		expect(fetched).toEqual([sample.file.fileSha256]);
+		fetched.length = 0;
+		const fallback = await writer.read(
+			environmentId,
+			{ ...sample.file, manifestSha256: nonCanonicalHash },
+			64 * 1024,
+			new AbortController().signal,
+		);
+		expect(new TextDecoder().decode(fallback)).toBe("canonical read fast path\n");
+		expect(fetched).toEqual([nonCanonicalHash, sample.file.fileSha256]);
+	});
+
+	it("aborts upstream staging and frees the member in-flight slot on client disconnect", async () => {
+		let sawSignalAbort = false;
+		let enteredOpen!: () => void;
+		const openEntered = new Promise<void>((resolve) => {
+			enteredOpen = resolve;
+		});
+		let holdFirst = true;
+		const authority = {
+			async member() {
+				return { schema: "qorpera.member-folder-writer/v1", actor: { kind: "member", userId }, profileId };
+			},
+			async publisher(method: string, args: Record<string, unknown>, signal: AbortSignal) {
+				if (method === "qorpera_folder_open_upload") {
+					if (holdFirst) {
+						holdFirst = false;
+						enteredOpen();
+						return await new Promise((_resolve, reject) => {
+							signal.addEventListener(
+								"abort",
+								() => {
+									sawSignalAbort = true;
+									reject(signal.reason ?? new Error("aborted"));
+								},
+								{ once: true },
+							);
+						});
+					}
+					const manifest = args.p_manifest as string;
+					return {
+						schema: "qorpera.folder-upload/v1",
+						intentId: "34000000-0000-4000-8000-0000000000aa",
+						manifestSha256: digest(manifest),
+						present: [digest(manifest), digest("hi")],
+					};
+				}
+				if (method === "qorpera_folder_seal_upload") {
+					const manifest = JSON.stringify({
+						schema: "qorpera.cloud-file-manifest/v2",
+						fileSha256: digest("hi"),
+						bytes: 2,
+						mediaType: "text/markdown",
+						executable: false,
+						chunks: [{ sha256: digest("hi"), bytes: 2 }],
+					});
+					return {
+						schema: "qorpera.folder-seal/v1",
+						state: "sealed",
+						intentId: args.p_intent,
+						file: {
+							manifestSha256: digest(manifest),
+							fileSha256: digest("hi"),
+							bytes: 2,
+							mediaType: "text/markdown",
+							executable: false,
+						},
+					};
+				}
+				if (method === "qorpera_folder_commit") {
+					return {
+						schema: "qorpera.folder-commit/v1",
+						commitId: "34000000-0000-4000-8000-0000000000c1",
+						seq: 1,
+						units: [{ unit: 1, outcome: "saved" }],
+					};
+				}
+				throw new Error(`unexpected ${method}`);
+			},
+		};
+		const server = createServer((req, res) => {
+			serveMemberFolderCommit(req, res, {
+				authority: authority as never,
+				store: { get: async () => new Uint8Array() },
+				replication: { uploadWithAuthority: async () => "stored" },
+			}).catch((error: unknown) => {
+				if (!res.writableEnded && !res.destroyed) {
+					res.writeHead(error instanceof ObjectDependencyError ? error.status : 500);
+					res.end();
+				}
+			});
+		});
+		servers.push(server);
+		await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+		const { port } = server.address() as { port: number };
+		const url = `http://127.0.0.1:${port}/v1/member-folder-commits/${environmentId}`;
+		const aborter = new AbortController();
+		const disconnected = fetch(url, {
+			method: "POST",
+			headers: { authorization: `Bearer ${memberToken}`, "content-type": "application/json" },
+			body: JSON.stringify(request([{ op: "write", path: "notes/disconnect.md", text: "hi" }], "web:disconnect-1")),
+			signal: aborter.signal,
+		}).catch(() => undefined);
+		await openEntered;
+		aborter.abort();
+		await disconnected;
+		for (let i = 0; i < 40 && !sawSignalAbort; i++) await new Promise((resolve) => setTimeout(resolve, 10));
+		expect(sawSignalAbort).toBe(true);
+		const retry = await fetch(url, {
+			method: "POST",
+			headers: { authorization: `Bearer ${memberToken}`, "content-type": "application/json" },
+			body: JSON.stringify(request([{ op: "write", path: "notes/disconnect.md", text: "hi" }], "web:disconnect-2")),
+		});
+		expect(retry.status).toBe(200);
 	});
 });

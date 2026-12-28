@@ -1,16 +1,26 @@
 import { setTimeout } from "node:timers/promises";
 import {
+	type CloudCodingHarness,
 	type CloudCodingPullRequest,
 	type CloudCodingRepository,
+	isCloudCodingHarness,
+	isRecord,
 	parseCloudCodingPullRequest,
 	parseCloudCodingRepository,
+	SURFACE_MAX_CHANGE_PATH_CHARS,
+	SURFACE_MAX_CHANGE_PATHS,
+	surfaceChangePaths,
+	UUID_PATTERN,
 } from "@qorpera/contracts";
 import { withAbortScope, withAbortScopes, withTimeoutScope } from "./abort-scope.ts";
 import { type AppAutoRedeployHooks, parseAppDeployConfig, runPostLandAppAutoRedeploy } from "./app-auto-redeploy.ts";
 import type { CompanyMachineSecretsManager } from "./company-machine-secrets.ts";
-import type { SurfacePreviewBuildOutcome, SurfacePreviewRecipe } from "./surface-preview-runner.ts";
+import type {
+	SurfacePreviewBuildOutcome,
+	SurfacePreviewBuiltManifest,
+	SurfacePreviewRecipe,
+} from "./surface-preview-runner.ts";
 
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const SHA40 = /^[0-9a-f]{40}$/;
 const PREVIEW_BUILDER_KIND = "surface-preview-build";
 /** Failure-path cleanup: the custody lookups (normally well under a second)
@@ -112,6 +122,15 @@ export class CodingControlRefused extends Error {
 		this.reason = reason;
 	}
 }
+export class CodingControlInvalid extends Error {
+	constructor(code = "CODING_CONTROL_INVALID", options?: ErrorOptions) {
+		super(code, options);
+	}
+}
+const JSON_ESCAPED_UNIT_BYTES = "\\u0000".length;
+const JSON_ARRAY_STRING_BYTES = '"",'.length;
+export const CODING_STAGED_PATHS_REQUEST_BYTES =
+	SURFACE_MAX_CHANGE_PATHS * (SURFACE_MAX_CHANGE_PATH_CHARS * JSON_ESCAPED_UNIT_BYTES + JSON_ARRAY_STRING_BYTES);
 /** What carries one of a session's secret values in a publication (F3 5j-5 b): a commit by its short id, a file
  * or a folder's names by the path the push reached it at ("" for the top folder), or the pull request's title or
  * summary. The id and the path went through the mask, and are null when what is left is not plain text. */
@@ -220,11 +239,32 @@ function recoveryRequired(error: unknown): boolean {
 }
 /** A workspace that could not be prepared for a reason the host does not name: the turn did not start, nothing changed,
  * and the step's own code, when it is one, travels in the summary for the agent and the session's card. */
+const STRUCTURED_FAILURE_CODE = /^[A-Z][A-Z0-9_]{2,41}(?::[A-Z0-9_]{1,42})?$/;
+const STRUCTURED_FAILURE_CODE_TAG = /\[code=([A-Z][A-Z0-9_]{2,41}(?::[A-Z0-9_]{1,42})?)\]/;
+const STRUCTURED_FAILURE_SEGMENT = /^[A-Z][A-Z0-9_]{2,41}$/;
+
+function structuredFailureCode(error: unknown, fallback: string): string {
+	let current: unknown = error;
+	for (let depth = 0; depth < 3 && current !== undefined && current !== null; depth += 1) {
+		const raw =
+			typeof current === "object" && typeof (current as { code?: unknown }).code === "string"
+				? (current as { code: string }).code
+				: current instanceof Error
+					? STRUCTURED_FAILURE_CODE.test(current.message)
+						? current.message
+						: STRUCTURED_FAILURE_CODE_TAG.exec(current.message)?.[1]
+					: undefined;
+		if (raw && STRUCTURED_FAILURE_CODE.test(raw)) {
+			if (raw.includes(":") || raw.startsWith("CODING_") || raw.startsWith("CODE_HOST_")) return raw;
+			if (STRUCTURED_FAILURE_SEGMENT.test(raw)) return `${fallback}:${raw}`;
+		}
+		current = current instanceof Error ? current.cause : undefined;
+	}
+	return fallback;
+}
+
 export function prepareUnfinished(error: unknown): string {
-	const code =
-		error instanceof Error && /^[A-Z][A-Z0-9_]{2,80}(?::[A-Z0-9_]{1,80})?$/.test(error.message)
-			? error.message
-			: "CODING_PREPARE_UNFINISHED";
+	const code = structuredFailureCode(error, "CODING_PREPARE_UNFINISHED");
 	return `Preparing the session's workspace did not finish, so the coding turn did not start. Nothing was changed; a follow-up tries again. [code=${code}]`;
 }
 /** A turn whose start did not go through once its workspace was ready (10 Nov 2026: one turn in six ended as "the
@@ -289,6 +329,15 @@ export function landRefusal(
 /** A publication that failed for another reason than a refusal (the step's own code is in the executor's log). */
 export const PUBLICATION_UNFINISHED =
 	"Handing in the work did not finish, so it may not have reached the repository yet. The work is kept on the session's branch; finishing again hands it in. [code=CODING_PUBLICATION_UNFINISHED]";
+
+export function publicationUnfinished(error: unknown): string {
+	const code = structuredFailureCode(error, "CODING_PUBLICATION_UNFINISHED");
+	return `Handing in the work did not finish, so it may not have reached the repository yet. The work is kept on the session's branch; finishing again hands it in. [code=${code}]`;
+}
+export const COMPLETION_REFUSED =
+	"The work this turn did is kept, but Qorpera could not save the turn's result, so it does not show as finished. The fault is on Qorpera's side, not in the work. Sending the same message again will fail the same way until it is fixed. [code=CODING_COMPLETION_REFUSED]";
+export const PUBLICATION_FOLDER_REFUSED =
+	"Handing in the work was refused by the company folder because the session has an unsaved change to a protected path outside its writable workspace. Revert or remove that change, or start a fresh session; finishing again without clearing it will fail the same way. [code=CODING_FOLDER_BOUNDARY_REFUSED]";
 /** The turn's step while the work of a session on a repository kept in Qorpera lands: its checks run, then it goes
  * into the default branch (own code storage, step 3). Set before the executor knows whether the repository has checks.
  * The web shows the founder's card line for checks by these exact words. */
@@ -325,6 +374,8 @@ export interface CodingExecutorControl {
 	): Promise<unknown>;
 }
 
+export type CodingWorkspaceKind = "git_repo" | "surface_folder" | "surface_ops";
+
 export interface CodingSurfaceSessionClaim {
 	readonly sessionId: string;
 	readonly surfaceId: string;
@@ -342,9 +393,10 @@ export interface CodingSessionClaim {
 	environmentId: string;
 	agentId: string;
 	ownerUserId: string;
-	harness: "codex" | "claude-code";
+	harness: CloudCodingHarness;
 	model: string | null;
-	repository: CloudCodingRepository;
+	workspaceKind?: CodingWorkspaceKind;
+	repository: CloudCodingRepository | null;
 	branch: string;
 	baseSha: string | null;
 	worktreeCreatedAt?: string | null;
@@ -361,18 +413,26 @@ export interface CodingSessionClaim {
 
 export interface CodingPreviewBuild {
 	readonly buildId: string;
+	readonly repositoryKey?: string;
+	readonly isolatedCheckout?: boolean;
 	readonly commitSha: string;
 	readonly treeSha: string;
 	readonly recipe: SurfacePreviewRecipe;
 	readonly attempt: number;
+	readonly surfaceTitle?: string | null;
+	readonly productFolderRoots?: readonly string[];
 }
 
 export function parseCodingPreviewBuild(value: unknown): CodingPreviewBuild {
-	const item = record(value, "Invalid preview build");
-	const recipe = record(item.recipe, "Invalid preview build");
+	const item = codingRecord(value, "Invalid preview build");
+	const recipe = codingRecord(item.recipe, "Invalid preview build");
 	if (
 		typeof item.buildId !== "string" ||
-		!UUID.test(item.buildId) ||
+		!UUID_PATTERN.test(item.buildId) ||
+		(item.repositoryKey !== undefined &&
+			(typeof item.repositoryKey !== "string" || !item.repositoryKey.trim() || item.repositoryKey.length > 200)) ||
+		(item.isolatedCheckout !== undefined && typeof item.isolatedCheckout !== "boolean") ||
+		(item.isolatedCheckout === true && !item.repositoryKey) ||
 		typeof item.commitSha !== "string" ||
 		!SHA40.test(item.commitSha) ||
 		typeof item.treeSha !== "string" ||
@@ -389,9 +449,22 @@ export function parseCodingPreviewBuild(value: unknown): CodingPreviewBuild {
 		Number(recipe.timeoutSeconds) > 600
 	)
 		throw new Error("Invalid preview build");
+	const surfaceTitle =
+		typeof item.surfaceTitle === "string" && Buffer.byteLength(item.surfaceTitle) <= 400
+			? item.surfaceTitle
+			: item.surfaceTitle === null
+				? null
+				: undefined;
+	const productFolderRoots = Array.isArray(item.productFolderRoots)
+		? item.productFolderRoots
+				.filter((root): root is string => typeof root === "string" && root.trim().length > 0)
+				.slice(0, 32)
+		: undefined;
 	return {
 		buildId: item.buildId,
 		commitSha: item.commitSha,
+		...(typeof item.repositoryKey === "string" ? { repositoryKey: item.repositoryKey } : {}),
+		...(item.isolatedCheckout === true ? { isolatedCheckout: true } : {}),
 		treeSha: item.treeSha,
 		recipe: {
 			run: recipe.run,
@@ -400,6 +473,8 @@ export function parseCodingPreviewBuild(value: unknown): CodingPreviewBuild {
 			timeoutSeconds: Number(recipe.timeoutSeconds),
 		},
 		attempt: Number(item.attempt),
+		...(surfaceTitle !== undefined ? { surfaceTitle } : {}),
+		...(productFolderRoots !== undefined ? { productFolderRoots } : {}),
 	};
 }
 
@@ -407,7 +482,7 @@ export function parseCodingPreviewBuild(value: unknown): CodingPreviewBuild {
  * session committed to show its change, by its path in the repository (own code storage, step 2b). The sentence on
  * what a customer will notice stays in the kernel: the executor never needs it. */
 export type CodingSubmission =
-	| { kind: "finish"; summary: string; headSha: string; operationKey: string; picture?: string }
+	| { kind: "finish"; summary: string; headSha: string | null; operationKey: string; picture?: string }
 	| { kind: "ask"; summary: string; question: string; options: string[]; operationKey: string };
 
 /** The turn as qorpera_describe_coding_turn reports it. */
@@ -431,7 +506,7 @@ export interface CodingTurnState {
 
 export interface CodingWorkspace {
 	vmId: string;
-	baseSha: string;
+	baseSha: string | null;
 }
 export interface CodingExecutorPublication {
 	readonly pullRequest: CloudCodingPullRequest | null;
@@ -453,12 +528,20 @@ export interface CodingExecutorPublication {
 		readonly baseSha: string;
 		readonly headSha: string;
 		readonly filesChanged: number;
+		readonly affectedPaths?: readonly string[];
+		readonly diffStats?: {
+			readonly filesChanged: number;
+			readonly additions: number;
+			readonly deletions: number;
+		} | null;
 	};
 }
 export interface CodingAutoRedeployContext {
 	readonly rawConfig: string;
 	readonly siteId: string;
 	readonly paths?: readonly string[];
+	readonly allowRuntimeSecretInjection?: boolean;
+	readonly allowDatabaseUrlInjection?: boolean;
 	readonly secretsManager?: CompanyMachineSecretsManager;
 	readonly hooks: AppAutoRedeployHooks;
 }
@@ -504,9 +587,9 @@ export interface CodingExecutorHost {
 	): Promise<CodingAutoRedeployContext | null>;
 }
 
-function record(value: unknown, label: string): Record<string, unknown> {
-	if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(label);
-	return value as Record<string, unknown>;
+function codingRecord(value: unknown, label: string): Record<string, unknown> {
+	if (!isRecord(value)) throw new Error(label);
+	return value;
 }
 function text(value: unknown, maximum = 8192): string {
 	if (typeof value !== "string" || Buffer.byteLength(value) > maximum) throw new Error("Invalid coding claim");
@@ -517,19 +600,19 @@ function optionalText(value: unknown, maximum = 8192): string | null {
 }
 
 export function parseCodingSessionClaim(value: unknown): CodingSessionClaim {
-	const item = record(value, "Invalid coding claim");
-	const dispatch = record(item.dispatch, "Invalid coding claim");
+	const item = codingRecord(value, "Invalid coding claim");
+	const dispatch = codingRecord(item.dispatch, "Invalid coding claim");
 	if (
 		item.schema !== "qorpera.coding-session-claim/v1" ||
 		![item.workerId, item.leaseToken, item.profileId, item.environmentId, item.agentId, item.ownerUserId].every(
-			(id) => typeof id === "string" && UUID.test(id),
+			(id) => typeof id === "string" && UUID_PATTERN.test(id),
 		) ||
 		typeof item.leaseUntil !== "string" ||
 		!Number.isFinite(Date.parse(item.leaseUntil)) ||
 		Date.parse(item.leaseUntil) <= Date.now() ||
 		!Number.isSafeInteger(item.sequence) ||
 		Number(item.sequence) < 1 ||
-		(item.harness !== "codex" && item.harness !== "claude-code") ||
+		!isCloudCodingHarness(item.harness) ||
 		typeof item.branch !== "string" ||
 		item.branch !== `qorpera/coding/${item.workerId}` ||
 		(item.baseSha !== null && item.baseSha !== undefined && !SHA40.test(String(item.baseSha))) ||
@@ -537,14 +620,24 @@ export function parseCodingSessionClaim(value: unknown): CodingSessionClaim {
 		!dispatch.goal.trim()
 	)
 		throw new Error("Invalid coding claim");
+	const workspaceKind: CodingWorkspaceKind =
+		item.workspaceKind === undefined
+			? "git_repo"
+			: item.workspaceKind === "git_repo" ||
+					item.workspaceKind === "surface_folder" ||
+					item.workspaceKind === "surface_ops"
+				? item.workspaceKind
+				: (() => {
+						throw new Error("Invalid coding claim");
+					})();
 	let surfaceSession: CodingSurfaceSessionClaim | undefined;
 	if (item.surfaceSession !== undefined && item.surfaceSession !== null) {
-		const rawSurface = record(item.surfaceSession, "Invalid coding claim");
+		const rawSurface = codingRecord(item.surfaceSession, "Invalid coding claim");
 		if (
 			typeof rawSurface.sessionId !== "string" ||
-			!UUID.test(rawSurface.sessionId) ||
+			!UUID_PATTERN.test(rawSurface.sessionId) ||
 			typeof rawSurface.surfaceId !== "string" ||
-			!UUID.test(rawSurface.surfaceId) ||
+			!UUID_PATTERN.test(rawSurface.surfaceId) ||
 			typeof rawSurface.slug !== "string" ||
 			!/^[a-z0-9][a-z0-9-]{0,63}$/.test(rawSurface.slug) ||
 			typeof rawSurface.title !== "string" ||
@@ -559,6 +652,9 @@ export function parseCodingSessionClaim(value: unknown): CodingSessionClaim {
 			title: rawSurface.title.trim(),
 		};
 	}
+	if (workspaceKind !== "git_repo" && (item.repository !== null || !surfaceSession || item.pullRequest != null))
+		throw new Error("Invalid coding claim");
+	const repository = workspaceKind === "git_repo" ? parseCloudCodingRepository(item.repository) : null;
 	return {
 		workerId: String(item.workerId),
 		leaseToken: String(item.leaseToken),
@@ -570,7 +666,8 @@ export function parseCodingSessionClaim(value: unknown): CodingSessionClaim {
 		ownerUserId: String(item.ownerUserId),
 		harness: item.harness,
 		model: optionalText(item.model, 96),
-		repository: parseCloudCodingRepository(item.repository),
+		...(workspaceKind !== "git_repo" ? { workspaceKind } : {}),
+		repository,
 		branch: item.branch,
 		baseSha: item.baseSha === undefined ? null : (item.baseSha as string | null),
 		...(item.worktreeCreatedAt === undefined ? {} : { worktreeCreatedAt: optionalText(item.worktreeCreatedAt, 64) }),
@@ -578,7 +675,7 @@ export function parseCodingSessionClaim(value: unknown): CodingSessionClaim {
 		pullRequest:
 			item.pullRequest === null || item.pullRequest === undefined
 				? null
-				: parseCloudCodingPullRequest(item.pullRequest, parseCloudCodingRepository(item.repository)),
+				: parseCloudCodingPullRequest(item.pullRequest, repository!),
 		title: text(item.title, 400),
 		goal: text(dispatch.goal),
 		definitionOfDone: text(dispatch.definitionOfDone ?? "", 4000),
@@ -594,9 +691,12 @@ export function parseCodingSessionClaim(value: unknown): CodingSessionClaim {
 const PICTURE_PATH =
 	/^[A-Za-z0-9._-][A-Za-z0-9._ -]*(?:\/[A-Za-z0-9._-][A-Za-z0-9._ -]*)*\.(?:png|jpg|jpeg|webp|PNG|JPG|JPEG|WEBP)$/;
 
-export function parseCodingSubmission(value: unknown): CodingSubmission | null {
+export function parseCodingSubmission(
+	value: unknown,
+	workspaceKind: CodingWorkspaceKind = "git_repo",
+): CodingSubmission | null {
 	if (value === null || value === undefined) return null;
-	const item = record(value, "Invalid coding submission");
+	const item = codingRecord(value, "Invalid coding submission");
 	if (
 		item.schema !== "qorpera.coding-submission/v1" ||
 		item.state !== "submitted" ||
@@ -605,9 +705,15 @@ export function parseCodingSubmission(value: unknown): CodingSubmission | null {
 	)
 		throw new Error("Invalid coding submission");
 	if (item.kind === "finish") {
-		if (typeof item.headSha !== "string" || !SHA40.test(item.headSha)) throw new Error("Invalid coding submission");
+		if (workspaceKind === "git_repo") {
+			if (typeof item.headSha !== "string" || !SHA40.test(item.headSha))
+				throw new Error("Invalid coding submission");
+		} else if (item.headSha !== null && item.headSha !== undefined) {
+			throw new Error("Invalid coding submission");
+		}
 		// A picture that is not a path the kernel takes is dropped: the work is handed in without one.
 		const picture =
+			workspaceKind === "git_repo" &&
 			typeof item.picture === "string" &&
 			Buffer.byteLength(item.picture) <= 300 &&
 			PICTURE_PATH.test(item.picture) &&
@@ -617,7 +723,7 @@ export function parseCodingSubmission(value: unknown): CodingSubmission | null {
 		return {
 			kind: "finish",
 			summary: item.summary,
-			headSha: item.headSha,
+			headSha: workspaceKind === "git_repo" ? (item.headSha as string) : null,
 			operationKey: item.operationKey,
 			...picture,
 		};
@@ -632,11 +738,11 @@ export function parseCodingSubmission(value: unknown): CodingSubmission | null {
 
 export function parseCodingTurnState(
 	value: unknown,
-	claim: Pick<CodingSessionClaim, "workerId" | "sequence" | "repository">,
+	claim: Pick<CodingSessionClaim, "workerId" | "sequence" | "repository" | "workspaceKind">,
 ): CodingTurnState {
-	const item = record(value, "Invalid coding turn state");
+	const item = codingRecord(value, "Invalid coding turn state");
 	const optionalUuid = (v: unknown) =>
-		v === null || v === undefined ? null : UUID.test(String(v)) ? String(v) : undefined;
+		v === null || v === undefined ? null : UUID_PATTERN.test(String(v)) ? String(v) : undefined;
 	const vmAllocationId = optionalUuid(item.vmAllocationId);
 	const storageVolumeId = optionalUuid(item.storageVolumeId);
 	const occurrenceId = optionalUuid(item.occurrenceId);
@@ -646,11 +752,12 @@ export function parseCodingTurnState(
 		item.workerId !== claim.workerId ||
 		item.sequence !== claim.sequence ||
 		typeof item.turnId !== "string" ||
-		!UUID.test(item.turnId) ||
+		!UUID_PATTERN.test(item.turnId) ||
 		typeof item.phase !== "string" ||
 		typeof item.workerState !== "string" ||
 		[vmAllocationId, storageVolumeId, occurrenceId, runId].includes(undefined) ||
-		(item.baseSha !== null && item.baseSha !== undefined && !SHA40.test(String(item.baseSha)))
+		(item.baseSha !== null && item.baseSha !== undefined && !SHA40.test(String(item.baseSha))) ||
+		(item.pullRequest !== null && item.pullRequest !== undefined && claim.repository === null)
 	)
 		throw new Error("Invalid coding turn state");
 	return {
@@ -667,11 +774,11 @@ export function parseCodingTurnState(
 		runId: runId ?? null,
 		jobStatus: optionalText(item.jobStatus, 64),
 		jobError: optionalText(item.jobError, 4000),
-		submission: parseCodingSubmission(item.submission),
+		submission: parseCodingSubmission(item.submission, claim.workspaceKind ?? "git_repo"),
 		pullRequest:
 			item.pullRequest === null || item.pullRequest === undefined
 				? null
-				: parseCloudCodingPullRequest(item.pullRequest, claim.repository),
+				: parseCloudCodingPullRequest(item.pullRequest, claim.repository!),
 	};
 }
 
@@ -702,7 +809,7 @@ function answerBefore<T>(call: () => Promise<T>, signal: AbortSignal): Promise<T
  * lease is another's): the kernel wrote what happened, and nothing is left for the executor to report. */
 export type CodingTurnOutcome = "completed" | "blocked" | "failed" | "deferred" | "released" | "recovery-required";
 /** Where a reported error happened. `watch`: a read of the running turn that stayed lost, which the turn outlives. */
-export type CodingReportStage = "turn" | "stop" | "defer" | "publish" | "watch" | "redeploy";
+export type CodingReportStage = "turn" | "stop" | "defer" | "publish" | "watch" | "redeploy" | "complete";
 
 /** Claims coding session turns and runs each to its end, many at once: every
  * member's sessions share that member's machine, and the node's capacity is
@@ -717,6 +824,7 @@ export class CloudCodingExecutor {
 	readonly #host: CodingExecutorHost;
 	readonly #owner: string;
 	readonly #turnPollMs: number;
+	readonly #wake: { subscribe(listener: () => void): () => void } | undefined;
 	readonly #report: ((stage: CodingReportStage, error: unknown) => void) | undefined;
 	readonly #turns = new Set<Promise<CodingTurnOutcome>>();
 	constructor(options: {
@@ -724,6 +832,7 @@ export class CloudCodingExecutor {
 		host: CodingExecutorHost;
 		owner: string;
 		turnPollMs?: number;
+		wake?: { subscribe(listener: () => void): () => void };
 		/** Observability only: which stage failed and with what error, before
 		 * recovery. Never decides anything; the kernel receipts do. */
 		report?: (stage: CodingReportStage, error: unknown) => void;
@@ -732,7 +841,8 @@ export class CloudCodingExecutor {
 		this.#control = options.control;
 		this.#host = options.host;
 		this.#owner = options.owner;
-		this.#turnPollMs = options.turnPollMs ?? 2000;
+		this.#turnPollMs = options.turnPollMs ?? 250;
+		this.#wake = options.wake;
 		this.#report = options.report;
 	}
 	/** Observability must never change the outcome: a throwing reporter is ignored. */
@@ -923,7 +1033,7 @@ export class CloudCodingExecutor {
 					outcome: "succeeded" | "blocked" | "failed",
 					summary: string,
 					extra: Record<string, unknown> = {},
-				) => {
+				): Promise<boolean> => {
 					active.throwIfAborted();
 					const report = {
 						...args,
@@ -944,18 +1054,25 @@ export class CloudCodingExecutor {
 						try {
 							answer = await again("qorpera_complete_coding_turn", report);
 						} catch (error) {
-							if (active.aborted || attempt === 3) throw error;
+							if (active.aborted) throw error;
+							if (error instanceof CodingControlInvalid) {
+								if (summary === COMPLETION_REFUSED) throw error;
+								this.#reported("complete", error);
+								await complete("failed", COMPLETION_REFUSED);
+								return false;
+							}
+							if (attempt === 3) throw error;
 							try {
 								await describe();
 							} catch (described) {
-								if (described instanceof CodingControlRefused && !active.aborted) return;
+								if (described instanceof CodingControlRefused && !active.aborted) return true;
 								throw error;
 							}
 							continue;
 						}
-						const view = record(answer, "Coding completion unconfirmed");
+						const view = codingRecord(answer, "Coding completion unconfirmed");
 						if (view.workerId !== claimed.workerId) throw new Error("Coding completion unconfirmed");
-						return;
+						return true;
 					}
 				};
 				// The end of every turn: nothing more starts or publishes for it. The
@@ -968,7 +1085,11 @@ export class CloudCodingExecutor {
 				const finishBuild = async (
 					buildId: string | null,
 					outcome: "built" | "failed" | "none",
-					extra: { builtTreeSha?: string; errorDetail?: string } = {},
+					extra: {
+						builtTreeSha?: string | null;
+						native?: SurfacePreviewBuiltManifest;
+						errorDetail?: string;
+					} = {},
 				) => {
 					await again("qorpera_complete_surface_preview_build", {
 						...args,
@@ -976,10 +1097,19 @@ export class CloudCodingExecutor {
 						p_outcome: outcome,
 						p_built_tree_sha: extra.builtTreeSha ?? null,
 						p_error_detail: extra.errorDetail ?? null,
+						...(extra.native
+							? {
+									p_manifest_sha256: extra.native.manifestSha256,
+									p_manifest_json: extra.native.manifest,
+									p_file_count: extra.native.fileCount,
+									p_total_bytes: extra.native.totalBytes,
+									p_has_credential_inputs: extra.native.hasCredentialInputs,
+								}
+							: {}),
 					});
 				};
 				const checkBuild = async () =>
-					record(await again("qorpera_check_surface_preview_build", args), "Preview build check unconfirmed")
+					codingRecord(await again("qorpera_check_surface_preview_build", args), "Preview build check unconfirmed")
 						.state;
 				if (claimed.previewBuilder) {
 					const held = await checkBuild();
@@ -1056,7 +1186,7 @@ export class CloudCodingExecutor {
 					return "deferred";
 				}
 				if (claimed.previewBuilder) {
-					const begun = record(
+					const begun = codingRecord(
 						await again("qorpera_begin_surface_preview_build", args),
 						"Preview build begin unconfirmed",
 					);
@@ -1085,7 +1215,10 @@ export class CloudCodingExecutor {
 					const result = await this.#host.buildPreview(claimed, build, active);
 					end();
 					if (result.outcome === "built") {
-						await finishBuild(build.buildId, "built", { builtTreeSha: result.builtTreeSha });
+						await finishBuild(build.buildId, "built", {
+							builtTreeSha: result.builtTreeSha,
+							...(result.native ? { native: result.native } : {}),
+						});
 						return "completed";
 					}
 					await finishBuild(build.buildId, "failed", { errorDetail: result.errorDetail });
@@ -1113,15 +1246,21 @@ export class CloudCodingExecutor {
 							{
 								kind: "step",
 								actor: "executor",
-								body: { text: `Prepared the repository at ${workspace.baseSha.slice(0, 7)}` },
+								body: {
+									text: workspace.baseSha
+										? `Prepared the repository at ${workspace.baseSha.slice(0, 7)}`
+										: "Prepared the surface workspace",
+								},
 							},
 						],
 					});
-					begun = record(
+					begun = codingRecord(
 						await again("qorpera_begin_coding_turn", admission, admitBy),
 						"Coding turn admission unconfirmed",
 					);
-					hours = begun.state === "refused" && begun.reason === "COMPUTER_HOURS_EXHAUSTED";
+					hours =
+						begun.state === "refused" &&
+						(begun.reason === "COMPUTER_HOURS_EXHAUSTED" || begun.reason === "CLAUDE_PARALLEL_LIMIT_REACHED");
 					if (!hours && (begun.workerId !== claimed.workerId || begun.sequence !== claimed.sequence))
 						throw new Error("Coding turn admission unconfirmed");
 				} catch (error) {
@@ -1150,22 +1289,66 @@ export class CloudCodingExecutor {
 				// The turn runs whether or not the executor can read it: a describe that stays lost past its budget is asked
 				// again at the next poll for as long as the lease is renewed, and said once (10 Nov 2026). A lease that can
 				// no longer be renewed ends the turn, as before; so does a refusal, which is the kernel's answer.
-				for (let unread = false; ; ) {
-					await setTimeout(this.#turnPollMs, undefined, { signal: active });
-					try {
-						turn = await describe();
-					} catch (error) {
-						if (active.aborted || error instanceof CodingControlRefused) throw error;
-						if (!unread) this.#reported("watch", error);
-						unread = true;
-						continue;
+				// WHY: Interrupt turn polling immediately when a Realtime wake reports job completion, keeping #turnPollMs as a durable backstop.
+				let wakePending = false;
+				let wakeWaiter: AbortController | undefined;
+				const unsubscribeTurnWake = this.#wake?.subscribe(() => {
+					if (wakeWaiter) {
+						wakeWaiter.abort("wake");
+					} else {
+						wakePending = true;
 					}
-					unread = false;
-					if (turnEnded(turn)) break;
+				});
+				try {
+					for (let unread = false; ; ) {
+						if (wakePending) {
+							wakePending = false;
+							await setTimeout(Math.min(50, this.#turnPollMs), undefined, { signal: active });
+						} else if (this.#wake) {
+							const pause = new AbortController();
+							wakeWaiter = pause;
+							const onActiveAbort = () => pause.abort(active.reason);
+							if (active.aborted) pause.abort(active.reason);
+							else active.addEventListener("abort", onActiveAbort, { once: true });
+							try {
+								await setTimeout(this.#turnPollMs, undefined, { signal: pause.signal });
+							} catch (pauseError) {
+								if (active.aborted) throw pauseError;
+							} finally {
+								wakeWaiter = undefined;
+								active.removeEventListener("abort", onActiveAbort);
+							}
+						} else {
+							await setTimeout(this.#turnPollMs, undefined, { signal: active });
+						}
+						try {
+							turn = await describe();
+						} catch (error) {
+							if (active.aborted || error instanceof CodingControlRefused) throw error;
+							if (!unread) this.#reported("watch", error);
+							unread = true;
+							continue;
+						}
+						unread = false;
+						if (turnEnded(turn)) break;
+					}
+				} finally {
+					unsubscribeTurnWake?.();
 				}
 				// 3. What the harness left behind decides the outcome; prose never does.
 				const submission = turn.submission;
 				if (submission?.kind === "finish" && turn.jobStatus === "completed") {
+					const isSurfaceWorkspace =
+						claimed.workspaceKind === "surface_folder" || claimed.workspaceKind === "surface_ops";
+					if (isSurfaceWorkspace) {
+						end();
+						const reported = await complete("succeeded", submission.summary, {
+							p_harness_session_ref: claimed.harnessSessionRef,
+						});
+						return reported ? "completed" : "failed";
+					}
+					const repository = claimed.repository;
+					if (!repository) throw new Error("Coding repository missing");
 					const noChanges =
 						submission.headSha === workspace.baseSha && !claimed.pullRequest && !claimed.surfaceSession;
 					await progress({
@@ -1176,7 +1359,7 @@ export class CloudCodingExecutor {
 							? CODING_STAGING_STEP
 							: noChanges
 								? CODING_NO_CHANGE_STEP
-								: claimed.repository.host === "qorpera"
+								: repository.host === "qorpera"
 									? CODING_LANDING_STEP
 									: "Publishing the draft pull request",
 					});
@@ -1189,8 +1372,8 @@ export class CloudCodingExecutor {
 								"qorpera_emit_code_change_routine_wakes",
 								{
 									p_environment_id: claimed.environmentId,
-									p_owner: claimed.repository.owner,
-									p_name: claimed.repository.name,
+									p_owner: repository.owner,
+									p_name: repository.name,
 									p_kind: kind,
 									p_event: event,
 								},
@@ -1208,7 +1391,7 @@ export class CloudCodingExecutor {
 						if (active.aborted) throw error;
 						end();
 						if (error instanceof CodingLandConflict) {
-							await complete("failed", landConflict(claimed.repository.baseBranch, error.paths, error.messages));
+							await complete("failed", landConflict(repository.baseBranch, error.paths, error.messages));
 							await emitCodeChange("conflict", {
 								workerId: claimed.workerId,
 								...(turn.runId ? { parentRunId: turn.runId } : {}),
@@ -1247,7 +1430,15 @@ export class CloudCodingExecutor {
 						// as "the executor stopped responding". The work stays on the session's branch, and every publication
 						// step checks what an earlier one did, so a later finish hands the same commit in again.
 						this.#reported("publish", error);
-						await complete("failed", PUBLICATION_UNFINISHED);
+						if (
+							error instanceof Error &&
+							(error.message === "CODING_FOLDER_BOUNDARY_HELD:UNSAVED_REFUSED" ||
+								error.message === "CODING_FOLDER_BOUNDARY_HELD:UNSAVED_DENIED")
+						) {
+							await complete("failed", PUBLICATION_FOLDER_REFUSED);
+							return "failed";
+						}
+						await complete("failed", publicationUnfinished(error));
 						return "failed";
 					}
 					if (!publication.pullRequest && !publication.noChange && !publication.landed && !publication.staged)
@@ -1270,7 +1461,7 @@ export class CloudCodingExecutor {
 									staged.filesChanged <= 2_147_483_647
 								? staged.filesChanged
 								: null;
-					await complete("succeeded", submission.summary, {
+					const reported = await complete("succeeded", submission.summary, {
 						p_pull_request: publication.pullRequest,
 						p_harness_session_ref: claimed.harnessSessionRef,
 						// Where a repository kept in Qorpera got the commit: the session's record, and its agent's report.
@@ -1282,6 +1473,10 @@ export class CloudCodingExecutor {
 											branch: staged.branch,
 											baseSha: staged.baseSha,
 											headSha: staged.headSha,
+											...(staged.affectedPaths && staged.affectedPaths.length > 0
+												? { affectedPaths: surfaceChangePaths(staged.affectedPaths) }
+												: {}),
+											...(staged.diffStats ? { diffStats: staged.diffStats } : {}),
 										},
 									],
 									p_files_changed: filesChanged,
@@ -1292,7 +1487,7 @@ export class CloudCodingExecutor {
 											{
 												kind: "landed",
 												state: landed.state,
-												branch: claimed.repository.baseBranch,
+												branch: repository.baseBranch,
 												headSha: submission.headSha,
 												mainSha: landed.mainSha,
 											},
@@ -1314,12 +1509,15 @@ export class CloudCodingExecutor {
 							try {
 								const redeploy = await this.#host.autoRedeploy(claimed, landed, signal);
 								if (redeploy) {
-									const config = parseAppDeployConfig(JSON.parse(redeploy.rawConfig));
+									const config = parseAppDeployConfig(JSON.parse(redeploy.rawConfig), {
+										allowRuntimeSecretInjection: redeploy.allowRuntimeSecretInjection === true,
+										allowDatabaseUrlInjection: redeploy.allowDatabaseUrlInjection === true,
+									});
 									await runPostLandAppAutoRedeploy({
 										config,
 										event: {
 											kind: "landed",
-											repo: `${claimed.repository.owner}/${claimed.repository.name}`,
+											repo: `${repository.owner}/${repository.name}`,
 											change: landed.change !== null ? String(landed.change) : landed.mainSha,
 											mainBefore: landed.mainBefore ?? null,
 											mainAfter: landed.mainSha,
@@ -1354,16 +1552,16 @@ export class CloudCodingExecutor {
 							}
 						}
 					}
-					return "completed";
+					return reported ? "completed" : "failed";
 				}
 				end();
 				if (submission?.kind === "ask" && turn.jobStatus === "completed") {
-					await complete("blocked", submission.summary, {
+					const reported = await complete("blocked", submission.summary, {
 						p_needs: submission.question,
 						p_options: submission.options.length ? submission.options : null,
 						p_harness_session_ref: claimed.harnessSessionRef,
 					});
-					return "blocked";
+					return reported ? "blocked" : "failed";
 				}
 				const reason =
 					turn.jobStatus === "completed"

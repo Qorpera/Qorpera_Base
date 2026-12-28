@@ -16,11 +16,13 @@ import {
 	type AppTellSource,
 	type HeldNote,
 	planRowChange,
+	prepareDataChange,
 } from "../src/app/app-actions.ts";
 import { AppBridge, type AppBridgeHost, type CompanyApp, TELL_AGAIN_MS } from "../src/app/interface-apps.ts";
 import type { OpenQuestionsState } from "../src/app/open-questions.ts";
 import { Store } from "../src/app/state.ts";
 import { AppAskBar, ASK_ALLOW_AFTER_MS } from "../src/app/views/app-ask-bar.ts";
+import { ClaudeKeyInTextError } from "../src/cloud/client.ts";
 import type { WebMemberFolder } from "../src/cloud/company-folder-writes.ts";
 import { type OpenQuestion, parseOpenQuestions } from "../src/cloud/open-questions.ts";
 import type { HostedStaffAgent } from "../src/cloud/types.ts";
@@ -1430,5 +1432,22 @@ describe("a page's Escape while its request waits", () => {
 		expect(escapes).toEqual(["Escape", "Escape"]);
 		frame.dispose();
 		frame.frame.remove();
+	});
+});
+
+describe("a data change with an API key in it", () => {
+	it("says that nothing was sent, never that it may have gone through", async () => {
+		const refused = new ClaudeKeyInTextError();
+		const asked = { database: "shop", change: {} } as unknown as Parameters<typeof prepareDataChange>[1];
+		const preview = vi.fn(async () => ({ words: "", values: [], sha256: "a" }));
+		const change = vi.fn(async () => {
+			throw refused;
+		});
+		const source = { previewChange: preview, change } as unknown as Parameters<typeof prepareDataChange>[0];
+		const signal = new AbortController().signal;
+		const prepared = await prepareDataChange(source, asked, signal);
+		await expect(prepared.perform()).rejects.toThrow("so it was not sent");
+		preview.mockRejectedValueOnce(refused);
+		await expect(prepareDataChange(source, asked, signal)).rejects.toThrow("so it was not sent");
 	});
 });

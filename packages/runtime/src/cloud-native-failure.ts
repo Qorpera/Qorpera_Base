@@ -10,6 +10,8 @@ const STAGES = [
 	"coding-session",
 	// A plain worker Claude Code does (20260930770000): its own composition, never a Codex turn.
 	"claude-worker",
+	"credential-download",
+	"claude-engine",
 	"native-tools",
 	"public-completion",
 	"codex-artifact",
@@ -37,12 +39,23 @@ export interface NativeRuntimeFailureMetadata {
 }
 
 /** Codex's `codexErrorInfo` discriminants without a payload, as pinned. */
-const CODEX_ERROR_NAMES: readonly string[] = [
+export const CODEX_ERROR_NAMES: readonly string[] = [
 	"contextWindowExceeded",
 	"sessionBudgetExceeded",
 	"usageLimitExceeded",
+	"apiKeySpendLimitExceeded",
+	"projectSpendLimitExceeded",
+	"organizationSpendLimitExceeded",
+	"rateLimitExceeded",
+	"flexUnavailable",
 	"serverOverloaded",
+	"modelNotFound",
+	"policyCapacityUnavailable",
 	"cyberPolicy",
+	"bioPolicy",
+	"misalignmentPolicyViolation",
+	"tooManyDenials",
+	"inferenceHookDenied",
 	"internalServerError",
 	"unauthorized",
 	"badRequest",
@@ -127,9 +140,43 @@ export function tagNativeRuntimeFailure(
 	return failure;
 }
 
+export const CLAUDE_ORGANISATION_SETTINGS_CODE = "CLAUDE_ORGANISATION_SETTINGS";
+export const CLAUDE_KEY_NO_ACCESS_CODE = "CLAUDE_KEY_NO_ACCESS";
+export const CLAUDE_MODEL_NOT_ALLOWED_CODE = "CLAUDE_MODEL_NOT_ALLOWED";
+export type NativeRuntimeFailureCode =
+	| typeof CLAUDE_ORGANISATION_SETTINGS_CODE
+	| typeof CLAUDE_KEY_NO_ACCESS_CODE
+	| typeof CLAUDE_MODEL_NOT_ALLOWED_CODE;
+
+const named = new WeakMap<Error, NativeRuntimeFailureCode>();
+export function nameNativeRuntimeFailure<T extends Error>(error: T, code: NativeRuntimeFailureCode): T {
+	named.set(error, code);
+	return error;
+}
+
+export function nativeRuntimeFailureCode(error: unknown): NativeRuntimeFailureCode | undefined {
+	let current = error;
+	for (let depth = 0; depth < 8 && current instanceof Error; depth++) {
+		const code = named.get(current);
+		if (code) return code;
+		current = current.cause;
+	}
+	return undefined;
+}
+
+export function assertNativeEngine(nativeHarness: string): void {
+	if (nativeHarness !== "codex-cli")
+		throw tagNativeRuntimeFailure(
+			new Error("This run has no engine for a turn a Claude login pays for"),
+			"claude-engine",
+			"authority_unavailable",
+		);
+}
+
 /** Pinned Codex discriminants only; context budgets and arbitrary 429 text are not quota exhaustion. */
 export function nativeRuntimeUsageSignal(value: unknown): NativeRuntimeUsageSignal | null {
 	if (value === "usageLimitExceeded") return "usage_limit";
+	if (value === "rateLimitExceeded") return "rate_limited";
 	if (value === "unauthorized") return "sign_in_refused";
 	if (value === "serverOverloaded" || value === "internalServerError") return "provider_outage";
 	if (!value || typeof value !== "object" || Array.isArray(value)) return null;

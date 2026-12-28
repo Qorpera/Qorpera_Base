@@ -1,5 +1,6 @@
 import { createPrivateKey } from "node:crypto";
-import { POSTGRES_UUID_PATTERN } from "@qorpera/contracts";
+import { POSTGRES_UUID_PATTERN, parseRecord } from "@qorpera/contracts";
+import { createCloudflareConnectorAdapters } from "./cloud-connector-cloudflare.ts";
 import { type DigitalPostApp, DigitalPostClient, parseDigitalPostApp } from "./cloud-connector-digital-post.ts";
 import { type EnableBankingApp, EnableBankingClient } from "./cloud-connector-enable-banking.ts";
 import { createGitHubConnectorAdapters } from "./cloud-connector-github.ts";
@@ -10,6 +11,7 @@ import {
 } from "./cloud-connector-google.ts";
 import { BANK_CONNECTOR_ID, CloudConnectorOAuthFlows, parseConnectorReturnOrigins } from "./cloud-connector-oauth.ts";
 import { CloudConnectorTokenRevoker } from "./cloud-connector-token-revocation.ts";
+import { GmailMailboxClient } from "./cloud-gmail-mailbox.ts";
 import type { CloudSecretConnectorAdapter } from "./cloud-secret-broker.ts";
 import { DigitalPostPdfText, type DigitalPostPdfTextReader } from "./digital-post-pdf-text.ts";
 
@@ -60,16 +62,12 @@ export interface CloudConnectorService {
 	readonly digitalPost?: DigitalPostClient;
 	/** With it, the reader of PDF-only letters' text. */
 	readonly digitalPostPdfText?: DigitalPostPdfTextReader;
-}
-
-function record(value: unknown, label: string): Record<string, unknown> {
-	if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`${label} is invalid`);
-	return value as Record<string, unknown>;
+	readonly gmailMailbox?: GmailMailboxClient;
 }
 
 function client(value: unknown, label: string): GoogleOAuthClient | undefined {
 	if (value === undefined) return undefined;
-	const input = record(value, label);
+	const input = parseRecord(value, label);
 	if (
 		Object.keys(input).sort().join() !== "clientId,clientSecret" ||
 		typeof input.clientId !== "string" ||
@@ -83,7 +81,7 @@ function client(value: unknown, label: string): GoogleOAuthClient | undefined {
 
 function enableBankingApp(value: unknown): EnableBankingApp | undefined {
 	if (value === undefined) return undefined;
-	const input = record(value, "Enable Banking application");
+	const input = parseRecord(value, "Enable Banking application");
 	if (
 		Object.keys(input).sort().join() !== "applicationId,privateKeyPem" ||
 		typeof input.applicationId !== "string" ||
@@ -104,7 +102,7 @@ function enableBankingApp(value: unknown): EnableBankingApp | undefined {
 }
 
 export function parseCloudConnectorServiceConfig(text: string): CloudConnectorServiceConfig {
-	const input = record(JSON.parse(text), "Cloud connector service configuration");
+	const input = parseRecord(JSON.parse(text), "Cloud connector service configuration");
 	const keys = Object.keys(input).sort();
 	if (
 		input.schema !== "qorpera.cloud-connector-service/v1" ||
@@ -152,6 +150,8 @@ export function composeCloudConnectorService(
 		adapters.push(...createGoogleDriveConnectorAdapters({ fetch: fetchImplementation, client: config.google }));
 		connectors.push("gmail", "google_drive");
 	}
+	adapters.push(...createCloudflareConnectorAdapters(fetchImplementation));
+	connectors.push("cloudflare");
 	const bank = config.enableBanking ? new EnableBankingClient(config.enableBanking, fetchImplementation) : undefined;
 	if (bank) connectors.push(BANK_CONNECTOR_ID);
 	const digitalPost = config.digitalPost ? new DigitalPostClient(config.digitalPost) : undefined;
@@ -177,5 +177,8 @@ export function composeCloudConnectorService(
 		}),
 		...(bank ? { bank } : {}),
 		...(digitalPost ? { digitalPost, digitalPostPdfText: new DigitalPostPdfText() } : {}),
+		...(config.google
+			? { gmailMailbox: new GmailMailboxClient({ client: config.google, fetch: fetchImplementation }) }
+			: {}),
 	});
 }

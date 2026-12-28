@@ -3,9 +3,8 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CODING_GUEST_HELPER_MAX_BYTES } from "@qorpera/contracts";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { LxdUnixClient } from "../src/lxd-client.ts";
-import { withShortDeadline } from "./helpers/short-deadline.ts";
 
 const directories: string[] = [];
 const servers: Server[] = [];
@@ -104,9 +103,24 @@ describe("bounded LXD guest file readback", () => {
 	});
 	it("has a total deadline even before response headers", async () => {
 		const value = await client(() => undefined);
-		const deadlines = await withShortDeadline(5000, () =>
-			expect(read(value)).rejects.toThrow(/^LXD_INSTANCE_FILE_UNCONFIRMED$/),
-		);
+		const realSetTimeout = globalThis.setTimeout;
+		let deadlines = 0;
+		const spy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+			fn: (...args: unknown[]) => void,
+			delay?: number,
+			...args: unknown[]
+		) => {
+			if (delay === 5000) {
+				deadlines += 1;
+				return realSetTimeout(fn, 25, ...args);
+			}
+			return realSetTimeout(fn, delay, ...args);
+		}) as typeof setTimeout);
+		try {
+			await expect(read(value)).rejects.toThrow(/^LXD_INSTANCE_FILE_UNCONFIRMED$/);
+		} finally {
+			spy.mockRestore();
+		}
 		expect(deadlines).toBeGreaterThan(0);
 	}, 10000);
 	it.each(["/", "relative", "/run/../secret", "/run/file\n", "/run/file\\name"])(

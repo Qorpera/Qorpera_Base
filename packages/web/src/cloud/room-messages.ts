@@ -1,8 +1,9 @@
-import { readBoundedCloudResponse } from "@qorpera/cloud-client/cloud-request";
+import { isRecord, isUuidAnyCase } from "@qorpera/contracts";
 import { withScopedCloudDeadline } from "./abort-scope.ts";
 import { type Cloud, CloudRpcError } from "./client.ts";
-import { UUID_PATTERN } from "./parse.ts";
+import { CLAUDE_PAYER, claudeRefused, type PayerChoice, payerArgs } from "./payer.ts";
 import { type MessageQuote, parseQuotes } from "./quotes.ts";
+import { fetchScopedCloudRpc, parseScopedCloudOrigin } from "./scoped-rpc.ts";
 
 export interface RoomMessageInput {
 	roomId: string;
@@ -10,12 +11,11 @@ export interface RoomMessageInput {
 	environmentId: string;
 	clientInputId: string;
 	text: string;
-	/** Staged uploads of this input: an agent thread takes them, a group chat since 20260928030000. */
 	images?: readonly { objectSha256: string; bytes: number; mediaType: string }[];
-	/** The text's quotes of outside content (20260928459100); a message without any leaves them out. */
 	quotes?: readonly MessageQuote[];
-	sponsorBindingId: string;
-	sponsorVersion: number;
+	payer: PayerChoice;
+	// WHY: Skip qorpera_list_company_rooms when roomId already came from the session scope; post RPC enforces authority.
+	skipDiscovery?: boolean;
 }
 export interface RoomMessageReceipt {
 	schema: "qorpera.company-room-post/v1";
@@ -28,18 +28,15 @@ export interface WebRoomMessages {
 	post(input: RoomMessageInput, signal?: AbortSignal): Promise<RoomMessageReceipt>;
 }
 
-function record(value: unknown): Record<string, unknown> {
-	if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid room response.");
-	return value as Record<string, unknown>;
+function roomRecord(value: unknown): Record<string, unknown> {
+	if (!isRecord(value)) throw new Error("Invalid room response.");
+	return value;
 }
-function uuid(value: unknown): string {
-	if (typeof value !== "string" || !UUID_PATTERN.test(value)) throw new Error("Invalid room identity.");
+function roomUuid(value: unknown): string {
+	if (!isUuidAnyCase(value)) throw new Error("Invalid room identity.");
 	return value;
 }
 
-/** Member room contracts: 20260828022000/23000, with the admission lock
- * correction in 20260907000200. The cloud creates the input and room wakes
- * atomically; this adapter never dispatches an agent or manufactures a run. */
 export function createWebRoomMessages(
 	cloud: Cloud,
 	profileId: string,
@@ -47,18 +44,9 @@ export function createWebRoomMessages(
 	companySignal: AbortSignal,
 	current: (sessionId: string) => void,
 ): WebRoomMessages {
-	uuid(profileId);
-	uuid(memberId);
-	const origin = new URL(cloud.config.projectUrl);
-	if (
-		origin.protocol !== "https:" ||
-		origin.username ||
-		origin.password ||
-		origin.pathname !== "/" ||
-		origin.search ||
-		origin.hash
-	)
-		throw new Error("Invalid room configuration.");
+	roomUuid(profileId);
+	roomUuid(memberId);
+	const origin = parseScopedCloudOrigin(cloud.config.projectUrl, () => new Error("Invalid room configuration."));
 	return {
 		post: (input, signal) => {
 			const request = { ...input };
@@ -81,11 +69,13 @@ export function createWebRoomMessages(
 									"text",
 									"images",
 									"quotes",
-									"sponsorBindingId",
-									"sponsorVersion",
+									"payer",
+									"skipDiscovery",
 								].includes(key),
 						)
 					)
+						throw new Error("Room messages support text, images and quotes only.");
+					if (request.skipDiscovery !== undefined && typeof request.skipDiscovery !== "boolean")
 						throw new Error("Room messages support text, images and quotes only.");
 					const images = request.images ?? [];
 					if (
@@ -105,95 +95,77 @@ export function createWebRoomMessages(
 						request.sessionId,
 						request.environmentId,
 						request.clientInputId,
-						request.sponsorBindingId,
+						...(request.payer === CLAUDE_PAYER ? [] : [request.payer.sponsorBindingId]),
 					])
-						uuid(value);
+						roomUuid(value);
 					if (
 						typeof request.text !== "string" ||
 						!request.text.trim() ||
 						request.text.includes("\0") ||
 						new TextEncoder().encode(request.text).length > 65536 ||
-						!Number.isSafeInteger(request.sponsorVersion) ||
-						request.sponsorVersion < 1
+						(request.payer !== CLAUDE_PAYER &&
+							(!Number.isSafeInteger(request.payer.sponsorVersion) || request.payer.sponsorVersion < 1))
 					)
 						throw new Error("Room message is invalid.");
-					// Quotes are checked as the cloud checks them; a message without any leaves them out.
 					const quotes = request.quotes?.length ? parseQuotes(request.quotes, request.text) : undefined;
 					if (request.quotes?.length && !quotes) throw new Error("Room message quotes are invalid.");
-					const rpc = async (
+					const rpc = (
 						method: "qorpera_list_company_rooms" | "qorpera_post_company_room_message",
 						args: Record<string, unknown>,
-					): Promise<unknown> => {
-						const body = JSON.stringify(args);
-						check();
-						const { data, error } = await cloud.supabase.auth.getSession();
-						check();
-						if (
-							error ||
-							!data.session ||
-							data.session.user.id !== memberId ||
-							!/^[A-Za-z0-9._~-]{1,8192}$/.test(data.session.access_token)
-						)
-							throw new Error("Room member account changed.");
-						const response = await fetch(`${origin.origin}/rest/v1/rpc/${method}`, {
-							method: "POST",
-							headers: {
-								authorization: `Bearer ${data.session.access_token}`,
-								apikey: cloud.config.publishableKey,
-								"content-type": "application/json",
+					): Promise<unknown> =>
+						fetchScopedCloudRpc({
+							cloud,
+							origin,
+							memberId,
+							method,
+							body: JSON.stringify(args),
+							deadline,
+							checkCurrent: () => current(request.sessionId),
+							authErrorMessage: "Room member account changed.",
+							onStatus: async (response, readError) => {
+								if (response.status === 401 || response.status === 403)
+									throw new CloudRpcError(
+										method,
+										{ message: "You do not have permission to post in this room.", code: "42501" },
+										response.status,
+									);
+								const failure = await readError();
+								if (failure.code === "QRC04")
+									throw new CloudRpcError(
+										method,
+										{ message: "Claude is not available to you in this conversation.", code: failure.code },
+										response.status,
+									);
+								throw new Error("Room response is unavailable.");
 							},
-							body,
-							signal: deadline,
-							redirect: "error",
-							// WHY: Omit cache: "no-store" on cross-origin POST so Chrome reuses the CORS preflight cache across room calls.
-							credentials: "omit",
 						});
-						cloud.noticeResponse?.(`${origin.origin}/rest/v1/rpc/${method}`, data.session.access_token, response);
-						try {
-							check();
-							if (response.status === 401 || response.status === 403)
-								throw new CloudRpcError(
-									method,
-									{ message: "You do not have permission to post in this room.", code: "42501" },
-									response.status,
-								);
-							if (response.status !== 200) throw new Error("Room response is unavailable.");
-							const value: unknown = JSON.parse(
-								new TextDecoder("utf-8", { fatal: true }).decode(
-									await readBoundedCloudResponse(response, 1024 * 1024, deadline),
-								),
-							);
-							check();
-							return value;
-						} finally {
-							if (!response.body?.locked) void response.body?.cancel().catch(() => undefined);
-						}
-					};
-					const rooms = await rpc("qorpera_list_company_rooms", { p_profile_id: profileId });
-					check();
-					if (!Array.isArray(rooms)) throw new Error("Invalid room discovery.");
-					const matches = rooms
-						.map((value: unknown) => record(value))
-						.filter((room) => room.roomId === request.roomId);
-					if (matches.length !== 1) throw new Error("Room is unavailable.");
-					const room = matches[0]!;
-					if (
-						room.status !== "active" ||
-						room.sessionId !== request.sessionId ||
-						room.environmentId !== request.environmentId ||
-						!Array.isArray(room.members)
-					)
-						throw new Error("Room scope changed.");
-					const members = room.members.map((value: unknown) => {
-						const member = record(value);
-						if (member.kind !== "member" && member.kind !== "staff_agent")
-							throw new Error("Invalid room member.");
-						return { kind: member.kind, id: uuid(member.id) };
-					});
-					if (members.filter((member) => member.kind === "member" && member.id === memberId).length !== 1)
-						throw new Error("Room membership changed.");
-					check();
-					const value = record(
+					if (!request.skipDiscovery) {
+						const rooms = await rpc("qorpera_list_company_rooms", { p_profile_id: profileId });
+						check();
+						if (!Array.isArray(rooms)) throw new Error("Invalid room discovery.");
+						const matches = rooms
+							.map((value: unknown) => roomRecord(value))
+							.filter((room) => room.roomId === request.roomId);
+						if (matches.length !== 1) throw new Error("Room is unavailable.");
+						const room = matches[0]!;
+						if (
+							room.status !== "active" ||
+							room.sessionId !== request.sessionId ||
+							room.environmentId !== request.environmentId ||
+							!Array.isArray(room.members)
+						)
+							throw new Error("Room scope changed.");
+						const members = room.members.map((value: unknown) => {
+							const member = roomRecord(value);
+							if (member.kind !== "member" && member.kind !== "staff_agent")
+								throw new Error("Invalid room member.");
+							return { kind: member.kind, id: roomUuid(member.id) };
+						});
+						if (members.filter((member) => member.kind === "member" && member.id === memberId).length !== 1)
+							throw new Error("Room membership changed.");
+						check();
+					}
+					const value = roomRecord(
 						await rpc("qorpera_post_company_room_message", {
 							p_room_id: request.roomId,
 							p_client_input_id: request.clientInputId,
@@ -203,8 +175,7 @@ export function createWebRoomMessages(
 								images: images.map((image) => ({ ...image })),
 								...(quotes ? { quotes } : {}),
 							},
-							p_sponsor_binding_id: request.sponsorBindingId,
-							p_sponsor_version: request.sponsorVersion,
+							...payerArgs(request.payer),
 						}),
 					);
 					if (
@@ -217,8 +188,8 @@ export function createWebRoomMessages(
 						)
 					)
 						throw new Error("Room receipt does not match the request.");
-					const inputId = uuid(value.inputId),
-						occurrenceIds = value.occurrenceIds.map((id: unknown) => uuid(id));
+					const inputId = roomUuid(value.inputId),
+						occurrenceIds = value.occurrenceIds.map((id: unknown) => roomUuid(id));
 					if (new Set(occurrenceIds).size !== occurrenceIds.length) throw new Error("Invalid room occurrences.");
 					check();
 					return {
@@ -238,7 +209,7 @@ export function createWebRoomMessages(
 					return result;
 				})
 				.catch((error: unknown) => {
-					if (error instanceof CloudRpcError && error.denied) throw error;
+					if (error instanceof CloudRpcError && (error.denied || claudeRefused(error))) throw error;
 					throw new Error("Room message could not be confirmed. Refresh the conversation before trying again.");
 				});
 		},

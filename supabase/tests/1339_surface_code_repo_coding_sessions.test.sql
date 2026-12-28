@@ -143,9 +143,9 @@ begin
 	perform public.qorpera_register_runner_orchestrator(v_orch, 'Surface coding fixture', 'process', repeat('0', 64), 3600);
 
 	perform pg_temp.scrcs_assert(
-		not has_function_privilege('anon', 'public.qorpera_surface_resolve_coding_sponsor(uuid,uuid,uuid,boolean,text,boolean)', 'EXECUTE')
-		and not has_function_privilege('authenticated', 'public.qorpera_surface_resolve_coding_sponsor(uuid,uuid,uuid,boolean,text,boolean)', 'EXECUTE')
-		and not has_function_privilege('service_role', 'public.qorpera_surface_resolve_coding_sponsor(uuid,uuid,uuid,boolean,text,boolean)', 'EXECUTE'),
+		not has_function_privilege('anon', 'public.qorpera_surface_resolve_coding_sponsor(uuid,uuid,uuid,boolean,text,boolean,boolean)', 'EXECUTE')
+		and not has_function_privilege('authenticated', 'public.qorpera_surface_resolve_coding_sponsor(uuid,uuid,uuid,boolean,text,boolean,boolean)', 'EXECUTE')
+		and not has_function_privilege('service_role', 'public.qorpera_surface_resolve_coding_sponsor(uuid,uuid,uuid,boolean,text,boolean,boolean)', 'EXECUTE'),
 		'internal surface coding helpers are revoked from all API roles'
 	);
 

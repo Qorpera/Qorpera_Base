@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 
 import { describe, expect, it, vi } from "vitest";
+import { ClaudeKeyInTextError } from "../src/cloud/client.ts";
 import type { EmailDraftEditor, EmailDraftState } from "../src/cloud/email-drafts.ts";
 import {
 	type InteractionCardContext,
@@ -63,6 +64,26 @@ function edit(card: HTMLElement, label: string, value: string): HTMLInputElement
 }
 
 describe("email draft card", () => {
+	it("stays open for edits when the text holds an API key, and says why", async () => {
+		const act = vi.fn(async (_action: string, content: EmailDraftState["content"]): Promise<EmailDraftState> => {
+			if (content.body.includes("sk-ant")) throw new ClaudeKeyInTextError();
+			return { ...ready, content, status: "sent" };
+		});
+		const ctx = context({ actEmailDraft: act });
+		const card = renderInteractionCard(item, ctx);
+		edit(card, "Email body", "Use sk-ant-api03-FixtureKeyNotReal0123456789");
+		for (const label of ["Send email", "Save to Gmail"]) {
+			click(card, label);
+			await vi.waitFor(() => expect(card.textContent).toContain("so it was not sent"));
+			expect(card.textContent).not.toMatch(/Check Gmail|unconfirmed/);
+			expect(card.querySelector<HTMLTextAreaElement>('[aria-label="Email body"]')!.readOnly).toBe(false);
+		}
+		expect(ctx.emailDraft!.unconfirmedAction).toBeUndefined();
+		edit(card, "Email body", "Hello again.");
+		click(card, "Send email");
+		await vi.waitFor(() => expect(card.querySelector(".email-draft-status")?.textContent).toBe("Sent"));
+	});
+
 	it("shows the reference layout, trusts only the connected sender, and sends edited content", async () => {
 		const ctx = context();
 		const card = renderInteractionCard(item, ctx);

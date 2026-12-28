@@ -1,16 +1,19 @@
 import { isAbsolute, resolve } from "node:path";
+import { UUID_ANY_CASE_PATTERN } from "@qorpera/contracts";
 import { FileRunnerOrchestratorControlTokenStore } from "./control-token-store.ts";
 import type { ServiceHttpFetch } from "./http-transport.ts";
 import { nodeHttpFetch } from "./node-http-fetch.ts";
+import { createOpsActionExecutor } from "./ops-action-executor.ts";
 import { CloudRunnerOrchestrator, SupabaseCloudRunnerOrchestratorControlPlane } from "./orchestrator.ts";
 import { RealtimeOrchestratorWake, type RealtimeOrchestratorWakeState } from "./orchestrator-wake.ts";
 import { CloudRunnerProviderRequestError, HttpCloudRunnerProviderAdapter } from "./provider-http.ts";
 import { createSurfaceExecutionHandlers, type SurfaceExecutionBridgePorts } from "./surface-execution-bridge.ts";
 import { type SurfaceClaimLane, SurfaceWorkerLoop, type SurfaceWorkerLoopPorts } from "./surface-worker-loop.ts";
 
-const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 const ADAPTER_PATTERN = /^[a-z][a-z0-9_-]{0,63}$/;
+const CLAUDE_SESSION_UNAVAILABLE =
+	"The Claude login that pays for this session cannot pay right now. Its owner can sign in to Claude in Settings, then reply here to go on.";
 
 export interface CloudRunnerOrchestratorServiceConfig {
 	supabaseUrl: string;
@@ -22,10 +25,8 @@ export interface CloudRunnerOrchestratorServiceConfig {
 	providerAdapterId: string;
 	providerServiceToken: string;
 	pollIntervalMs: number;
-	/** Control renewal, reconcilers and retained claims; defaults to 2 s. */
 	reconcileIntervalMs?: number;
 	dispatchConcurrency: number;
-	/** Push wake-ups over Supabase Realtime (off unless configured): the slow poll that backs them up. */
 	wake?: { backstopMs: number };
 	surfaceWorkerEnabled?: boolean;
 }
@@ -40,6 +41,7 @@ export interface CloudRunnerOrchestratorSurfaceWorkerOptions {
 	readonly runAutomationJob?: SurfaceWorkerLoopPorts["runAutomationJob"];
 	readonly onEvent?: SurfaceWorkerLoopPorts["onEvent"];
 	readonly pollIntervalMs?: number;
+	readonly backstopPollIntervalMs?: number;
 	readonly batchLimit?: number;
 }
 
@@ -68,6 +70,7 @@ export type DefaultSurfaceWorkerOverrides = Partial<Omit<SurfaceExecutionBridgeP
 	readonly runAutomationJob?: SurfaceWorkerLoopPorts["runAutomationJob"];
 	readonly onEvent?: SurfaceWorkerLoopPorts["onEvent"];
 	readonly pollIntervalMs?: number;
+	readonly backstopPollIntervalMs?: number;
 	readonly batchLimit?: number;
 };
 
@@ -86,27 +89,10 @@ export function createDefaultSurfaceWorkerConfig(
 				}),
 			);
 		});
-	const defaultRunOpsActionJob: NonNullable<SurfaceExecutionBridgePorts["runOpsActionJob"]> = async (job) => {
-		const changes = job.approvedChanges ?? [];
-		for (const change of changes) {
-			const manifest =
-				change.patchManifest && typeof change.patchManifest === "object" && !Array.isArray(change.patchManifest)
-					? (change.patchManifest as Record<string, unknown>)
-					: null;
-			const actionKind = typeof manifest?.actionKind === "string" ? manifest.actionKind.trim() : "";
-			if (!actionKind) {
-				return { status: "failed", errorDetail: `Missing actionKind on ops change ${change.changeId}` };
-			}
-			if (actionKind === "noop") {
-				continue;
-			}
-			return {
-				status: "failed",
-				errorDetail: `Ops action kind "${actionKind}" is not enabled on this orchestrator`,
-			};
-		}
-		return { status: "landed" };
-	};
+	const defaultRunOpsActionJob = createOpsActionExecutor({
+		controlPlane: context.controlPlane,
+		...(overrides.folder ? { folder: overrides.folder } : {}),
+	});
 	const handlers = createSurfaceExecutionHandlers({
 		controlPlane: context.controlPlane,
 		...(overrides.resolveRepository ? { resolveRepository: overrides.resolveRepository } : {}),
@@ -114,6 +100,7 @@ export function createDefaultSurfaceWorkerConfig(
 		...(overrides.buildAndUploadPreview ? { buildAndUploadPreview: overrides.buildAndUploadPreview } : {}),
 		...(overrides.onSessionChangesRebased ? { onSessionChangesRebased: overrides.onSessionChangesRebased } : {}),
 		...(overrides.undoCodeRepoChange ? { undoCodeRepoChange: overrides.undoCodeRepoChange } : {}),
+		...(overrides.restoreCodeRepoHistory ? { restoreCodeRepoHistory: overrides.restoreCodeRepoHistory } : {}),
 		...(overrides.folder ? { folder: overrides.folder } : {}),
 		...(overrides.folderSnapshots ? { folderSnapshots: overrides.folderSnapshots } : {}),
 		...(overrides.resolveProductFolderRoots
@@ -173,6 +160,9 @@ export function createDefaultSurfaceWorkerConfig(
 					}
 					if (enqueued.reason === "no_sponsor") {
 						throw new Error("Connect an AI model account in Settings to run this Surface session.");
+					}
+					if (enqueued.reason === "claude_unavailable") {
+						throw new Error(CLAUDE_SESSION_UNAVAILABLE);
 					}
 					throw new Error(`Surface session could not start (${enqueued.reason})`);
 				}
@@ -253,6 +243,9 @@ export function createDefaultSurfaceWorkerConfig(
 			}),
 		onEvent: logEvent,
 		...(overrides.pollIntervalMs !== undefined ? { pollIntervalMs: overrides.pollIntervalMs } : {}),
+		...(overrides.backstopPollIntervalMs !== undefined
+			? { backstopPollIntervalMs: overrides.backstopPollIntervalMs }
+			: {}),
 		...(overrides.batchLimit !== undefined ? { batchLimit: overrides.batchLimit } : {}),
 	};
 }
@@ -314,6 +307,9 @@ export function createSurfaceWorkerLoop(
 		},
 		{
 			...(options.pollIntervalMs !== undefined ? { pollIntervalMs: options.pollIntervalMs } : {}),
+			...(options.backstopPollIntervalMs !== undefined
+				? { backstopPollIntervalMs: options.backstopPollIntervalMs }
+				: {}),
 			...(options.batchLimit !== undefined ? { batchLimit: options.batchLimit } : {}),
 		},
 	);
@@ -350,9 +346,9 @@ export function cloudRunnerOrchestratorServiceConfigFromEnvironment(
 	const providerAdapterId = requiredEnvironmentValue(environment, "QORPERA_RUNNER_PROVIDER_ADAPTER");
 	const pollValue = environment.QORPERA_RUNNER_ORCHESTRATOR_POLL_MS?.trim() || "250";
 	const pollIntervalMs = Number(pollValue);
-	const reconcileIntervalMs = Number(environment.QORPERA_RUNNER_ORCHESTRATOR_RECONCILE_MS?.trim() || "2000");
+	const reconcileIntervalMs = Number(environment.QORPERA_RUNNER_ORCHESTRATOR_RECONCILE_MS?.trim() || "500");
 	const dispatchConcurrency = Number(environment.QORPERA_RUNNER_ORCHESTRATOR_CONCURRENCY?.trim() || "8");
-	if (!UUID_PATTERN.test(orchestratorId)) throw new Error("QORPERA_RUNNER_ORCHESTRATOR_ID is invalid");
+	if (!UUID_ANY_CASE_PATTERN.test(orchestratorId)) throw new Error("QORPERA_RUNNER_ORCHESTRATOR_ID is invalid");
 	if (!TOKEN_PATTERN.test(orchestratorControlToken)) {
 		throw new Error("QORPERA_RUNNER_ORCHESTRATOR_CONTROL_TOKEN is invalid");
 	}
@@ -375,8 +371,6 @@ export function cloudRunnerOrchestratorServiceConfigFromEnvironment(
 	if (wakeMode !== "off" && wakeMode !== "realtime") {
 		throw new Error("QORPERA_RUNNER_ORCHESTRATOR_WAKE must be off or realtime");
 	}
-	// A backstop equal to the poll interval keeps the claim cadence as without wake-ups (the runtime contract's
-	// 250 ms poll); wake-ups then only bring claims and reconcile passes forward.
 	const wakeBackstopMs = Number(environment.QORPERA_RUNNER_ORCHESTRATOR_WAKE_BACKSTOP_MS?.trim() || "5000");
 	if (
 		wakeMode === "realtime" &&
@@ -404,7 +398,6 @@ export function cloudRunnerOrchestratorServiceConfigFromEnvironment(
 	};
 }
 
-/** Logs a wake-up channel's state when it changes (a refused join retries every 30 s; it is logged once). */
 function wakeStateLogger(): (state: RealtimeOrchestratorWakeState, reason?: string) => void {
 	let last: string | undefined;
 	return (state, reason) => {
@@ -429,7 +422,6 @@ export async function runCloudRunnerOrchestratorService(options: CloudRunnerOrch
 		{
 			...(controlTokens.pending ? { pendingControlToken: controlTokens.pending } : {}),
 			persistControlTokens: (state) => controlTokenStore.save(state),
-			// Every start rotates the control token on its first reconcile pass: follow it to its new topic.
 			onControlRotated: () => wake?.refresh(),
 		},
 	);
@@ -471,8 +463,10 @@ export async function runCloudRunnerOrchestratorService(options: CloudRunnerOrch
 	const surfaceWorkerLoop = surfaceWorkerConfig
 		? createSurfaceWorkerLoop(controlPlane, {
 				...surfaceWorkerConfig,
-				...(surfaceWorkerConfig.pollIntervalMs === undefined && options.config.wake
-					? { pollIntervalMs: options.config.wake.backstopMs }
+				...(surfaceWorkerConfig.backstopPollIntervalMs === undefined &&
+				surfaceWorkerConfig.pollIntervalMs === undefined &&
+				options.config.wake
+					? { backstopPollIntervalMs: options.config.wake.backstopMs }
 					: {}),
 				...(!surfaceWorkerConfig.onEvent && options.onError
 					? {

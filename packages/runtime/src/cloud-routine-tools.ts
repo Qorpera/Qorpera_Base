@@ -6,6 +6,7 @@ import {
 	type RoutineCodeChangeEvent,
 	type RoutineDataChangeOperation,
 } from "@qorpera/cloud-client/company-state-files";
+import { UUID_ANY_CASE_PATTERN as UUID } from "@qorpera/contracts";
 import type { CloudFolderRoutineDecision, CloudFolderRoutineDecisionRequest } from "./cloud-folder-routine-decision.ts";
 import {
 	CLOUD_FOLDER_ROUTINE_NAME,
@@ -36,7 +37,6 @@ const WEEKDAYS = ["sunday", "monday", "tuesday", "wednesday", "thursday", "frida
 const BUSINESS_DAYS = ["monday", "tuesday", "wednesday", "thursday", "friday"] as const;
 const REPLY = ["optional", "required", "silent"] as const;
 const ACTIONS = ["list", "upsert", "pause", "resume", "remove", "conclude"] as const;
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 /** An event type as a sender names it: printable ASCII without spaces, at most 128 characters. */
 const EVENT_TYPE = /^[\x21-\x7e]{1,128}$/;
 const REPO_OWNER = /^[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
@@ -466,7 +466,7 @@ function spreadTrigger(trigger: Record<string, unknown>, offsetMinutes: number, 
 export const CLOUD_ROUTINE_TOOL_DESCRIPTION = [
 	"Your own standing work: a routine wakes you, this agent, with its stored intent, also while no member is online. Use one whenever a responsibility or a request needs repeated attention, and tell the member what you set up. Each change passes a quick automatic review against your job; your own routines need no member's approval unless a member's own rule asks for it. A routine is not a reminder to a person and acts only within your own authority.",
 	"Actions:",
-	"- list: your routines a page at a time (cursor), or one whole by routineKey. For one paused with pauseReason needs_model_account or authorization_failed it says what it waits for and what to tell the member.",
+	"- list: your routines a page at a time (cursor), or one whole by routineKey. For one paused with pauseReason needs_model_account, authorization_failed or provider_refused it says what it waits for and what to tell the member.",
 	"- upsert: make or change the routine of routineKey. One routineKey for one standing work makes a change a new version, not a duplicate; list first when unsure.",
 	"- pause and resume: resume switches it back on, also after a member or a failing model account stopped it.",
 	"- conclude: end it with a one-sentence summary of why; it stays listed as concluded, and saving it again restarts it.",
@@ -553,6 +553,8 @@ export function cloudRoutineTools(
 	const tool: CloudNativeTool = {
 		name: "manage_routine" satisfies CloudRuntimeToolOperation,
 		source: "runtime",
+		parallelRead: (value) =>
+			value !== null && typeof value === "object" && !Array.isArray(value) && value.action === "list",
 		description: CLOUD_ROUTINE_TOOL_DESCRIPTION,
 		inputSchema: {
 			type: "object",

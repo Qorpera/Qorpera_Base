@@ -117,6 +117,7 @@ export async function startCloudNativeResultFence(options: {
 	 * of the host's: each output is answered as unavailable, and none is the agent's context.
 	 * Returns undefined for every other request. */
 	releaseReviewOutputs?: (request: CloudNativeFenceRequest) => CloudNativeFencedResult[] | undefined;
+	fenceSubagentOutputs?: (request: CloudNativeFenceRequest) => Promise<CloudNativeFencedResult[]> | undefined;
 	/** Cloud runtime records exact released evidence before a provider request can leave. */
 	recordContextView?: (
 		request: CloudNativeFenceRequest,
@@ -253,6 +254,7 @@ export async function startCloudNativeResultFence(options: {
 				step("binding");
 				options.assertSession(request);
 				const review = options.releaseReviewOutputs?.(request);
+				const subagent = review ? undefined : options.fenceSubagentOutputs?.(request);
 				lane = review ? "side-thread" : request.purpose;
 				step("fence");
 				// Nothing below reaches the socket before recordContextView has returned, so when that
@@ -262,9 +264,10 @@ export async function startCloudNativeResultFence(options: {
 				void (
 					review
 						? Promise.resolve(review)
-						: options.boundary.fenceNativeResults(request.outputs, {
+						: (subagent ??
+							options.boundary.fenceNativeResults(request.outputs, {
 								authority: checkedByRecord ? "with-record" : "here",
-							})
+							}))
 				)
 					.then(async (outputs) => {
 						if (stopped || socket.destroyed || options.signal.aborted) return;
@@ -277,7 +280,9 @@ export async function startCloudNativeResultFence(options: {
 							requestId: request.requestId,
 							threadId: request.threadId,
 							turnId: request.turnId,
-							outputs: outputs.map(({ capture: _capture, ...output }) => output),
+							outputs: (subagent ? (options.releaseReviewOutputs?.(request) ?? outputs) : outputs).map(
+								({ capture: _capture, ...output }) => output,
+							),
 						});
 					})
 					.catch(() => fail("fence"));

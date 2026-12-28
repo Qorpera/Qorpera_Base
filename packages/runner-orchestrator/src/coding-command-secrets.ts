@@ -3,7 +3,6 @@ import { CODING_SECRET_MASK_MINIMUM_BYTES, CodingSecretMask } from "./coding-sec
 
 const MAX_SESSION_COMMANDS = 1024;
 
-/** What runs: a model's command, a terminal (5g-7) or a setup step (5h). */
 export type CodingCommandKind = "command" | "terminal" | "install";
 export type CodingSecretScope = "all" | "build" | "test" | "runtime";
 export type CodingSecretTargetEnv = "all" | "dev" | "test" | "prod";
@@ -21,15 +20,14 @@ export interface FilteredScopedEnvironment {
 	readonly config: Readonly<Record<string, string>>;
 }
 
-/** One byte stream's masking (a `CodingSecretMaskStream`): `push` holds back the tail that could still start a
- * value (`pending` raw bytes), and `end` lets it through. A new stream takes over at that tail with `resume` and what
- * `masked` said there, so the executor can pull the tail again on a later read. */
 export interface CodingCommandSecretMask {
 	push(chunk: Uint8Array): Uint8Array;
 	end(): Uint8Array;
 	pending(): number;
 	masked(): number | null;
 	resume(masked: number | null): void;
+	maskText?(text: string): string;
+	maskBytes?(bytes: Uint8Array): Uint8Array;
 }
 
 export interface CodingCommandSecretRequest {
@@ -41,23 +39,15 @@ export interface CodingCommandSecretRequest {
 	readonly vaultEnvVersion?: string;
 }
 
-/** A command's secrets. Each `mask()` is a new stream. A failure fails the call that asked. */
 export interface CodingCommandSecrets {
-	/** At the command's start: the environment it gets its secrets in, and a mask for its output, which covers every
-	 * value the environment holds. */
 	resolve(
 		request: CodingCommandSecretRequest,
 		signal: AbortSignal,
 	): Promise<{ environment: Readonly<Record<string, string>>; mask(): CodingCommandSecretMask }>;
-	/** At each read: the mask for the output of a command whose start the guest `accepted`, or `null` when the values
-	 * the command runs with are not known here. Then none of its output may be kept. */
 	output(request: CodingCommandSecretRequest, signal: AbortSignal): Promise<(() => CodingCommandSecretMask) | null>;
-	/** The guest took the command's start with the environment `resolve` gave. Until then, it may run the command with
-	 * another one: an earlier start's. */
 	accepted(request: CodingCommandSecretRequest): void;
 }
 
-/** No secrets: an empty environment, and a mask that changes nothing. */
 export const noCodingCommandSecrets: CodingCommandSecrets = Object.freeze({
 	async resolve() {
 		return { environment: Object.freeze({}), mask: () => new CodingSecretMask().stream() };
@@ -68,8 +58,6 @@ export const noCodingCommandSecrets: CodingCommandSecrets = Object.freeze({
 	accepted() {},
 });
 
-/** The leased session a vault environment is asked for (5j-4): the company whose secret broker holds it, and the
- * worker and lease the kernel checks before the broker releases anything. */
 export interface CodingEnvironmentScope {
 	readonly companyId: string;
 	readonly workerId: string;
@@ -77,15 +65,11 @@ export interface CodingEnvironmentScope {
 	readonly vaultEnvVersion?: string;
 }
 
-/** A session's environment from the vault. `mask` holds the older values used on the session's machine by its member,
- * from the vault too: masked in the machine's output, never put in an environment. */
 export interface CodingEnvironmentAnswer {
 	readonly environment: Readonly<Record<string, string>>;
 	readonly mask: readonly string[];
 }
 
-/** Where a session's environment secrets come from: the company's secret broker (deploy/coding-worker). Each call
- * asks again; a failure fails the call. */
 export interface CodingEnvironmentSource {
 	environment(scope: CodingEnvironmentScope, signal: AbortSignal): Promise<CodingEnvironmentAnswer>;
 }
@@ -141,18 +125,9 @@ function recordSessionCommand(session: Session, commandId: string, envHash: stri
 	session.commands.set(commandId, { envHash, accepted: false });
 }
 
-/** The secrets of the sessions attached to this executor's machines (5j-4). A command's start asks the source, and
- * its reads' masks cover the values it started with, even if one changes while it runs. A failed ask is not kept.
- * Each mask covers every value resolved for any session attached to the command's machine, and for any released while
- * another stayed: root on the machine reaches them all, and the other's commands may not have had their output kept
- * yet. It also covers the older values the vault's answers name for the machine, so a value from before a rotation and
- * an executor restart is masked too. A machine's values go once its last session is released. A command has no mask
- * until the guest takes the start this process resolved: one that started before the executor did, or whose start's
- * answer was lost or refused, may run with an earlier start's environment. */
 export class CodingMachineCommandSecrets {
 	readonly #source: CodingEnvironmentSource;
 	readonly #machines = new Map<string, Machine>();
-	/** The machines with a vault answer in this process since their first session attached. */
 	readonly #answered = new Set<string>();
 	constructor(source: CodingEnvironmentSource) {
 		this.#source = source;
@@ -180,9 +155,6 @@ export class CodingMachineCommandSecrets {
 		};
 	}
 
-	/** What the session's publication is checked against (5j-5 b): its environment asked again now, which no command
-	 * keeps, the older values that answer names, and every value kept for the machine, as a command's mask has. So a
-	 * value added since its commands started is in, and one removed since. A failed ask fails the publication. */
 	async publication(machineId: string, scope: CodingEnvironmentScope, signal: AbortSignal): Promise<CodingSecretMask> {
 		const session = this.#session(machineId, scope.workerId);
 		const asked = Object.freeze({
@@ -227,9 +199,6 @@ export class CodingMachineCommandSecrets {
 		this.#answered.delete(machineId);
 	}
 
-	/** The session attached (5j-5 (a)): its environment is asked for now, under `scope`, so the machine's values are
-	 * known before a command starts with them, also when there are none. No command takes this answer; the machine's
-	 * masks cover it, as its older values. A failed ask is not kept and fails the call. */
 	async attached(machineId: string, scope: CodingEnvironmentScope, signal: AbortSignal): Promise<void> {
 		const session = this.#session(machineId, scope.workerId);
 		const asked = Object.freeze({
@@ -242,7 +211,6 @@ export class CodingMachineCommandSecrets {
 		signal.throwIfAborted();
 		const machine = this.#activeMachine(machineId, asked, session);
 		const kept = [...Object.values(answer.environment), ...answer.mask];
-		// A value the mask refuses fails the call before the answer is kept, as does a release while it asked.
 		checkMaskValues(kept);
 		for (const value of kept) {
 			machine.history.add(value);
@@ -375,7 +343,6 @@ export class CodingMachineCommandSecrets {
 
 	#activeMachine(machineId: string, scope: CodingEnvironmentScope, session: Session): Machine {
 		const machine = this.#machines.get(machineId);
-		// Released (while it asked, or before): nothing is kept or handed out for a session that is gone.
 		if (!machine || machine.sessions.get(scope.workerId) !== session)
 			throw new Error("CODING_COMMAND_SECRETS_RELEASED");
 		return machine;

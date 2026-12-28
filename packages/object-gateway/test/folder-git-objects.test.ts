@@ -8,16 +8,10 @@ import { type PackReading, SaveChecks, type StoredForm, storedForm } from "../sr
 import { CARRIES, SecretRefusal, SecretSet, UNCHECKED } from "../src/folder-service/secret-scan.ts";
 import { looseObject, noSecrets, secretHashes, secretsOf } from "./folder-service-fixtures.ts";
 
-/** The save check of what git stores (5j-5 (a)): a loose object inflated, a pack as git reads it, each in its scratch
- * repository, and what cannot be read whole refused as not checked. Packs are made and read by the node's own git. */
-
-/** A test value, not a secret. */
 const VALUE = "test-value-0001";
 const GIT = "/usr/bin/git";
 const CHECKED = "checked";
 
-/** What checking `bytes` as `form` ends in, given in chunks of `chunk` as the staging gives them: "checked", or the
- * refusal's message. A check that fails is aborted, as the staging aborts it. */
 async function outcome(
 	checks: SaveChecks,
 	bytes: Buffer,
@@ -37,7 +31,6 @@ async function outcome(
 	}
 }
 
-/** Runs the node's git in `dir`, with no configuration but its own. */
 function git(dir: string, args: readonly string[], input?: string | Buffer): Buffer {
 	const run = spawnSync(GIT, ["-c", "user.name=Test", "-c", "user.email=test@example.com", ...args], {
 		cwd: dir,
@@ -49,7 +42,6 @@ function git(dir: string, args: readonly string[], input?: string | Buffer): Buf
 	return run.stdout;
 }
 
-/** A repository whose commits, in order, each write `files`. */
 async function repository(root: string, name: string, commits: readonly Record<string, string>[], sha256 = false) {
 	const dir = join(root, name);
 	await mkdir(dir);
@@ -62,13 +54,10 @@ async function repository(root: string, name: string, commits: readonly Record<s
 	return dir;
 }
 
-/** The pack of what `revs` name, as `git pack-objects` writes it. */
 function packOf(dir: string, revs = "HEAD\n", thin = false): Buffer {
 	return git(dir, ["pack-objects", "--revs", "--stdout", "-q", ...(thin ? ["--thin"] : [])], revs);
 }
 
-/** The settings file of the delta pack: `v1` holds the value; `v2`, git's base for it, is longer and has the value's
- * ninth byte changed, so the value is whole only in `v1` rebuilt (its delta copies around the one byte it inserts). */
 const LINES = Array.from({ length: 300 }, (_, i) => `setting_${i} = the value of setting number ${i}\n`);
 const V1 = [...LINES.slice(0, 150), `key = ${VALUE}\n`, ...LINES.slice(150)].join("");
 const V2 = [
@@ -112,9 +101,7 @@ describe("a loose object's check", () => {
 		const blob = looseObject("blob", `password = ${VALUE}\n`);
 		expect(blob.data.includes(VALUE)).toBe(false);
 		expect(await outcome(checks, blob.data, "loose")).toBe(CARRIES);
-		// One byte at a time: the stream and the value both cross every chunk.
 		expect(await outcome(checks, blob.data, "loose", undefined, 1)).toBe(CARRIES);
-		// A tree entry's name and a commit's message are contents as well.
 		const tree = looseObject("tree", Buffer.concat([Buffer.from(`100644 ${VALUE}.txt\0`), Buffer.alloc(20, 7)]));
 		expect(await outcome(checks, tree.data, "loose")).toBe(CARRIES);
 		const commit = looseObject(
@@ -122,7 +109,6 @@ describe("a loose object's check", () => {
 			`tree ${"0".repeat(40)}\nauthor T <t@example.com> 0 +0000\ncommitter T <t@example.com> 0 +0000\n\nUse ${VALUE}\n`,
 		);
 		expect(await outcome(checks, commit.data, "loose")).toBe(CARRIES);
-		// Stored as it is (zlib's level 0), it is in the stored bytes too.
 		expect(await outcome(checks, deflateSync(`blob 15\0${VALUE}`, { level: 0 }), "loose")).toBe(CARRIES);
 	});
 
@@ -186,7 +172,6 @@ describe("a pack's check", () => {
 		await rm(root, { recursive: true, force: true });
 	});
 
-	/** Every check has removed its scratch repository, whatever its end. */
 	async function scratchIsEmpty(): Promise<void> {
 		expect(await readdir(scratch)).toEqual([]);
 	}
@@ -194,7 +179,6 @@ describe("a pack's check", () => {
 	it("refuses a value that is whole only in an object rebuilt from its delta (e)", async () => {
 		const pack = packOf(settings);
 		expect(pack.includes(VALUE)).toBe(false);
-		// git stored the value's object as a delta against the other.
 		const file = join(root, "settings.pack");
 		await writeFile(file, pack);
 		git(settings, ["index-pack", file]);
@@ -208,7 +192,6 @@ describe("a pack's check", () => {
 		expect(await outcome(new SaveChecks(reading), pack, "pack")).toBe(CARRIES);
 		expect(await outcome(new SaveChecks(reading), pack, "pack", undefined, 1000)).toBe(CARRIES);
 		await scratchIsEmpty();
-		// The pack without the commit that holds the value is honest.
 		expect(await outcome(new SaveChecks(reading), packOf(settings, "HEAD\n^HEAD~1\n"), "pack")).toBe(CHECKED);
 		await scratchIsEmpty();
 	});
@@ -227,7 +210,6 @@ describe("a pack's check", () => {
 		expect(await outcome(checks, packOf(settings256), "sha256-pack")).toBe(CARRIES);
 		const honest256 = await repository(root, "honest256", [{ "a.md": "an honest file\n" }], true);
 		expect(await outcome(checks, packOf(honest256), "sha256-pack")).toBe(CHECKED);
-		// Read as the other object format, a pack is not read whole.
 		expect(await outcome(checks, packOf(honest256), "pack")).toBe(UNCHECKED);
 		expect(await outcome(checks, pack, "sha256-pack")).toBe(UNCHECKED);
 		await scratchIsEmpty();
@@ -239,7 +221,6 @@ describe("a pack's check", () => {
 		const flipped = Buffer.from(pack);
 		flipped[Math.floor(pack.length / 2)] ^= 0xff;
 		const thin = packOf(settings, "HEAD\n^HEAD~1\n", true);
-		// The thin pack is whole once the repository it came from gives it its base, the object holding the value.
 		const fixed = git(settings, ["index-pack", "--stdin", "--fix-thin"], thin).toString().trim().split(/\s+/).at(-1);
 		const completed = await readFile(join(settings, ".git/objects/pack", `pack-${fixed}.pack`));
 		const cases: Record<string, Buffer> = {
@@ -271,7 +252,6 @@ describe("a pack's check", () => {
 		expect(await bound(64, 0, 1024 ** 3)).toBe(UNCHECKED);
 		expect(await bound(64, 2 * rebuilt, 1024 ** 3)).toBe(CHECKED);
 		expect(await bound(1_000_000, 0, rebuilt / 2)).toBe(UNCHECKED);
-		// The node's own bounds read it.
 		expect(await outcome(new SaveChecks(reading), pack, "pack")).toBe(CHECKED);
 		await scratchIsEmpty();
 	});
@@ -308,7 +288,6 @@ describe("a pack's check", () => {
 			const checks = new SaveChecks({ ...reading, atOnce: 1, ...bound });
 			const holding = checks.start(secrets, pack.length, "pack");
 			await holding.push(pack.subarray(0, 20));
-			// Two wait their turn; the third is refused at once, for the node's load, not for its bytes.
 			const waiting = [checks.start(secrets, pack.length, "pack"), checks.start(secrets, pack.length, "pack")];
 			const pushed = waiting.map((check) => check.push(pack.subarray(0, 20)));
 			const third = checks.start(secrets, pack.length, "pack");
@@ -323,7 +302,6 @@ describe("a pack's check", () => {
 			await third.abort();
 			expect((refusal as SecretRefusal).message).toBe(UNCHECKED);
 			expect((refusal as SecretRefusal).again).toBe(true);
-			// The ones waiting are checked in their turn, and the bound is free again.
 			await holding.push(pack.subarray(20));
 			await holding.end();
 			for (const [n, check] of waiting.entries()) {
@@ -334,7 +312,6 @@ describe("a pack's check", () => {
 			expect(await outcome(checks, pack, "pack")).toBe(CHECKED);
 			await scratchIsEmpty();
 		}
-		// The bound is on checks waiting, not on one that has a turn; a refusal for a pack's bytes is not for the load.
 		expect(await outcome(new SaveChecks({ ...reading, waitingMax: 0, waitingBytes: 0 }), pack, "pack")).toBe(CHECKED);
 		for (const [checks, bytes] of [
 			[new SaveChecks(reading), packOf(settings)],
@@ -363,8 +340,6 @@ describe("a pack's check", () => {
 		await aborted.abort();
 		await scratchIsEmpty();
 		expect(await outcome(checks, pack, "pack")).toBe(CHECKED);
-		// A failure that is not the pack's is a plain error (the file waits), never a refusal; the turn comes back, so the
-		// next check fails the same way rather than waiting for it. (A directory passes the access check, and cannot run.)
 		for (const broken of [
 			{ git: "/nonexistent/git" },
 			{ prlimit: "/nonexistent/prlimit" },
@@ -432,7 +407,6 @@ describe("a pack's check", () => {
 		expect(config).toContain("hooksPath = /dev/null");
 		expect(config.some((l) => /remote|url|alternates|include/i.test(l))).toBe(false);
 
-		// A git that never ends is stopped at the time bound, its whole group with it, and the turn comes back.
 		const pidFile = join(root, "sleeping");
 		const sleeper = join(root, "sleeping-git");
 		await writeFile(sleeper, `#!/bin/sh\necho $$ > ${pidFile}\nexec sleep 600\n`);
@@ -444,7 +418,6 @@ describe("a pack's check", () => {
 		const sleeping = Number((await readFile(pidFile, "utf8")).trim());
 		expect(() => process.kill(sleeping, 0)).toThrow();
 		await scratchIsEmpty();
-		// The time bound counts from the turn, and it is the check's own: one left waiting is ended too.
 		const left = slow.start(secretsOf(VALUE), 100, "pack");
 		await left.push(Buffer.alloc(10));
 		await new Promise((resolve) => setTimeout(resolve, 1500));
@@ -1181,5 +1154,83 @@ describe.skipIf(!nativeProgram)("native qorpera-folder scan-stream and delta OID
 		expect(await outcome(dirtyLargeNativeChecks, seedPack, "pack", secrets)).toBe(CHECKED);
 		expect(await outcome(dirtyLargeNativeChecks, dirtyLargeDeltaPack, "pack", secrets)).toBe(CARRIES);
 		expect(await readdir(scratch)).toEqual([]);
+	});
+});
+
+describe("save-check spec prefix cache and cancellable pack queue", () => {
+	it("lazily caches SecretSet.specPrefixBuffer matching full JSON spec and cancels queued pack checks immediately on abort", async () => {
+		const secrets = secretsOf(VALUE, "second-secret-value-0002");
+		const prefix1 = secrets.specPrefixBuffer();
+		const prefix2 = secrets.specPrefixBuffer();
+		expect(prefix1).toBe(prefix2);
+		const rebuiltMax = 123_456;
+		const assembled = `${prefix1.toString("utf8")}${JSON.stringify(rebuiltMax)}}`;
+		expect(JSON.parse(assembled)).toEqual({ ...secrets.toSpec(), rebuiltMax });
+
+		const root = await mkdtemp(join(tmpdir(), "git-objects-cancel-"));
+		try {
+			const scratch = join(root, "scratch");
+			await mkdir(scratch);
+			const gate = join(root, "gate");
+			const started = join(root, "started");
+			await writeFile(gate, "hold");
+
+			const prlimitShim = join(root, "prlimit-shim.sh");
+			await writeFile(prlimitShim, '#!/bin/sh\nshift 2\nexec "$@"\n');
+			await chmod(prlimitShim, 0o755);
+
+			const slowGit = join(root, "slow-git.sh");
+			await writeFile(
+				slowGit,
+				`#!/bin/sh
+if [ "$1" = "index-pack" ]; then
+  cat >/dev/null
+  touch "${started}"
+  while [ -f "${gate}" ]; do sleep 0.02; done
+  exit 1
+fi
+exit 0
+`,
+			);
+			await chmod(slowGit, 0o755);
+
+			const checks = new SaveChecks({
+				git: slowGit,
+				prlimit: prlimitShim,
+				scratch,
+				atOnce: 1,
+				waitingMax: 4,
+				timeoutMs: 10_000,
+			});
+			const dummyPack = Buffer.from("PACK\0\0\0\x02\0\0\0\0fake-pack-bytes");
+			const first = checks.start(secrets, dummyPack.byteLength, "pack");
+			const firstPush = first.push(dummyPack).catch((err) => err);
+			for (let i = 0; i < 80; i++) {
+				const entries = await readdir(root);
+				if (entries.includes("started")) break;
+				await new Promise((resolve) => setTimeout(resolve, 25));
+			}
+			expect(await readdir(scratch)).toHaveLength(1);
+
+			const queued = checks.start(secrets, dummyPack.byteLength, "pack");
+			const queuedPush = queued.push(dummyPack).catch((err) => err);
+			await new Promise((resolve) => setTimeout(resolve, 30));
+
+			const abortStart = performance.now();
+			await queued.abort();
+			const abortElapsed = performance.now() - abortStart;
+			expect(abortElapsed).toBeLessThan(1_000);
+			const queuedErr = await queuedPush;
+			expect(queuedErr).toBeInstanceOf(SecretRefusal);
+			expect((queuedErr as SecretRefusal).message).toBe(UNCHECKED);
+			expect(await readdir(scratch)).toHaveLength(1);
+
+			await rm(gate, { force: true });
+			await first.abort();
+			await firstPush;
+			expect(await readdir(scratch)).toEqual([]);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
 	});
 });

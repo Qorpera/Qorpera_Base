@@ -1,9 +1,12 @@
 import { createHash } from "node:crypto";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { describe, expect, it } from "vitest";
 import {
 	buildCanonicalSiteManifest,
 	htmlContainsCredentialInputs,
 	parseRedirectsFile,
+	putBlobBatchToEdge,
 	scanSiteCredentialInputs,
 	uploadSiteBlobsToEdge,
 } from "../src/site-blob-upload.ts";
@@ -60,7 +63,7 @@ describe("site-blob-upload", () => {
 		expect(built.manifest.files["feed.atom"]?.content_type).toBe("application/atom+xml; charset=utf-8");
 	});
 
-	it("deduplicates identical blobs and uploads only missing ones via HEAD + PUT", async () => {
+	it("deduplicates identical blobs and uploads only missing ones via batch POST /exists + PUT", async () => {
 		const existing = makeFile("a.txt", "already-on-nas");
 		const fresh1 = makeFile("index.html", "<h1>Fresh</h1>");
 		const freshDup = makeFile("copy.html", "<h1>Fresh</h1>");
@@ -75,6 +78,13 @@ describe("site-blob-upload", () => {
 				expect(init.headers.authorization).toBe("Bearer tok-123");
 				const sha = url.split("/").at(-1) ?? "";
 				calls.push(`${init.method}:${sha}`);
+				if (init.method === "POST" && url.endsWith("/_internal/blobs/exists")) {
+					const payload = JSON.parse(new TextDecoder().decode(init.body)) as { hashes: string[] };
+					return {
+						status: 200,
+						json: async () => ({ existing: payload.hashes.filter((h) => stored.has(h)) }),
+					};
+				}
 				if (init.method === "HEAD") {
 					return { status: stored.has(sha) ? 200 : 404 };
 				}
@@ -87,7 +97,38 @@ describe("site-blob-upload", () => {
 		expect(result.uploadedBlobs).toBe(1);
 		expect(result.deduplicatedBlobs).toBe(1);
 		expect(result.hasCredentialInputs).toBe(false);
+		expect(calls.filter((c) => c.startsWith("POST:"))).toHaveLength(1);
+		expect(calls.filter((c) => c.startsWith("HEAD:"))).toHaveLength(0);
 		expect(calls.filter((c) => c.startsWith("PUT:"))).toHaveLength(1);
+	});
+
+	it("falls back to HEAD + PUT when POST /_internal/blobs/exists returns 404 or 405", async () => {
+		for (const unsupportedStatus of [404, 405] as const) {
+			const existing = makeFile("a.txt", "already-on-nas");
+			const fresh = makeFile("index.html", "<h1>Fresh</h1>");
+			const stored = new Set<string>([existing.sha256]);
+			const calls: string[] = [];
+
+			const result = await uploadSiteBlobsToEdge({
+				routerInternalUrl: "http://127.0.0.1:8094",
+				controlToken: "tok-fallback",
+				files: [existing, fresh],
+				fetchImpl: async (url, init) => {
+					const sha = url.split("/").at(-1) ?? "";
+					calls.push(`${init.method}:${sha}`);
+					if (init.method === "POST") return { status: unsupportedStatus };
+					if (init.method === "HEAD") return { status: stored.has(sha) ? 200 : 404 };
+					stored.add(sha);
+					return { status: 201 };
+				},
+			});
+
+			expect(result.uploadedBlobs).toBe(1);
+			expect(result.deduplicatedBlobs).toBe(1);
+			expect(calls.filter((c) => c.startsWith("POST:"))).toHaveLength(1);
+			expect(calls.filter((c) => c.startsWith("HEAD:"))).toHaveLength(2);
+			expect(calls.filter((c) => c.startsWith("PUT:"))).toHaveLength(1);
+		}
 	});
 
 	it("retries transient 5xx blob uploads and rejects protocol-relative open redirects", async () => {
@@ -114,5 +155,113 @@ describe("site-blob-upload", () => {
 		});
 		expect(res.uploadedBlobs).toBe(1);
 		expect(putAttempts).toBe(2);
+	});
+
+	it("uploads multiple missing blobs in one POST /_internal/blobs/batch request and falls back to PUT on 404", async () => {
+		const f1 = makeFile("index.html", "<h1>One</h1>");
+		const f2 = makeFile("app.js", "console.log('two')");
+		const f3 = makeFile("style.css", "body{color:#111}");
+		const calls: string[] = [];
+
+		const batched = await uploadSiteBlobsToEdge({
+			routerInternalUrl: "http://127.0.0.1:8094",
+			controlToken: "tok-batch",
+			files: [f1, f2, f3],
+			fetchImpl: async (url, init) => {
+				calls.push(`${init.method}:${url.split("/").at(-1)}`);
+				if (init.method === "POST" && url.endsWith("/_internal/blobs/exists")) {
+					return { status: 200, json: async () => ({ existing: [] }) };
+				}
+				if (init.method === "POST" && url.endsWith("/_internal/blobs/batch")) {
+					expect(init.headers["content-type"]).toBe("application/vnd.qorpera.blob-batch+v1");
+					return { status: 200, json: async () => ({ stored: 3, exists: 0 }) };
+				}
+				return { status: 404 };
+			},
+		});
+		expect(batched.uploadedBlobs).toBe(3);
+		expect(batched.deduplicatedBlobs).toBe(0);
+		expect(calls).toEqual(["POST:exists", "POST:batch"]);
+
+		const fallbackCalls: string[] = [];
+		const fallback = await uploadSiteBlobsToEdge({
+			routerInternalUrl: "http://127.0.0.1:8094",
+			controlToken: "tok-batch-fallback",
+			files: [f1, f2],
+			fetchImpl: async (url, init) => {
+				fallbackCalls.push(`${init.method}:${url.split("/").at(-1)}`);
+				if (init.method === "POST" && url.endsWith("/_internal/blobs/exists")) {
+					return { status: 200, json: async () => ({ existing: [] }) };
+				}
+				if (init.method === "POST" && url.endsWith("/_internal/blobs/batch")) {
+					return { status: 404 };
+				}
+				return { status: 201 };
+			},
+		});
+		expect(fallback.uploadedBlobs).toBe(2);
+		expect(fallbackCalls.filter((c) => c.startsWith("PUT:"))).toHaveLength(2);
+	});
+
+	it("runs /exists chunks and /batch uploads in parallel and parses 201 JSON in defaultFetch", async () => {
+		const files = Array.from({ length: 2_500 }, (_, i) => makeFile(`assets/f-${i}.js`, `export const v = ${i};`));
+		let activeExists = 0;
+		let maxConcurrentExists = 0;
+		let activeBatch = 0;
+		let maxConcurrentBatch = 0;
+		const result = await uploadSiteBlobsToEdge({
+			routerInternalUrl: "http://127.0.0.1:8094",
+			controlToken: "tok-parallel",
+			files,
+			fetchImpl: async (url, init) => {
+				if (init.method === "POST" && url.endsWith("/_internal/blobs/exists")) {
+					activeExists += 1;
+					maxConcurrentExists = Math.max(maxConcurrentExists, activeExists);
+					await new Promise((r) => setTimeout(r, 10));
+					activeExists -= 1;
+					return { status: 200, json: async () => ({ existing: [] }) };
+				}
+				if (init.method === "POST" && url.endsWith("/_internal/blobs/batch")) {
+					activeBatch += 1;
+					maxConcurrentBatch = Math.max(maxConcurrentBatch, activeBatch);
+					await new Promise((r) => setTimeout(r, 10));
+					activeBatch -= 1;
+					const raw = Buffer.from(init.body ?? new Uint8Array());
+					let offset = 0;
+					let count = 0;
+					while (offset < raw.byteLength) {
+						const nl = raw.indexOf(0x0a, offset);
+						const header = raw.toString("ascii", offset, nl);
+						const len = Number.parseInt(header.split(" ")[1] ?? "0", 10);
+						offset = nl + 1 + len;
+						count += 1;
+					}
+					return { status: 201, json: async () => ({ stored: count, exists: 0 }) };
+				}
+				return { status: 404 };
+			},
+		});
+		expect(result.uploadedBlobs).toBe(2_500);
+		expect(result.deduplicatedBlobs).toBe(0);
+		expect(maxConcurrentExists).toBeGreaterThanOrEqual(2);
+		expect(maxConcurrentBatch).toBeGreaterThanOrEqual(2);
+
+		const server = createServer((_req, res) => {
+			res.writeHead(201, { "content-type": "application/json" });
+			res.end(JSON.stringify({ stored: 2, exists: 1 }));
+		});
+		await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+		try {
+			const port = (server.address() as AddressInfo).port;
+			const batchRes = await putBlobBatchToEdge({
+				routerInternalUrl: `http://127.0.0.1:${port}`,
+				controlToken: "tok-201",
+				body: new Uint8Array(),
+			});
+			expect(batchRes).toEqual({ supported: true, stored: 2, exists: 1 });
+		} finally {
+			server.closeAllConnections();
+			await new Promise<void>((resolve) => server.close(() => resolve()));
+		}
 	});
 });

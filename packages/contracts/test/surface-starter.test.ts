@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import {
 	describeSurfaceFormats,
 	inferSurfaceKind,
+	SURFACE_ASK_FORMAT,
+	SURFACE_COLORS_FORMAT,
 	SURFACE_REPORT_FORMAT,
 	type SurfaceStudioFacts,
 	starterSurfaceLayout,
@@ -43,7 +45,7 @@ describe("which page an interface gets", () => {
 		expect(surfacePageKind({ archetype: "live_build", lookKind: "report" })).toBeNull();
 	});
 
-	it("picks the Identity, Product or Custom starter as the page does", () => {
+	it("picks the Identity, Product, Analytics or Custom starter as the page does", () => {
 		const facts = { lookKind: "custom" as const, slug: "field-notes", isGlobal: false, paths: [], hasModel: false };
 		expect(surfaceStarterKind(facts)).toBe("custom");
 		expect(surfaceStarterKind({ ...facts, isGlobal: true })).toBe("identity");
@@ -53,12 +55,15 @@ describe("which page an interface gets", () => {
 		expect(surfaceStarterKind({ ...facts, lookKind: "product" })).toBe("product");
 		expect(surfaceStarterKind({ ...facts, hasModel: true })).toBe("product");
 		expect(surfaceStarterKind({ ...facts, lookKind: "product", isGlobal: true })).toBe("identity");
+		expect(surfaceStarterKind({ ...facts, lookKind: "dashboard" })).toBe("analytics");
+		expect(surfaceStarterKind({ ...facts, slug: "analytics" })).toBe("analytics");
+		expect(surfaceStarterKind({ ...facts, lookKind: "dashboard", hasModel: true })).toBe("analytics");
 		expect(surfaceStudioPage({ ...studio, icon: "box" })).toEqual({ page: "layout", starter: "product" });
 		expect(surfaceStudioPage({ ...studio, icon: "book" })).toEqual({ page: "report" });
 		expect(surfaceStudioPage({ ...studio, archetype: "ops" })).toEqual({ page: null });
 	});
 
-	it("finds a model the way the page does: a .glb, or the first JSON file with a model group", () => {
+	it("finds a model in a .glb or any non-layout JSON file with an object model group", () => {
 		expect(surfaceFilesHaveModel({}, ["surfaces/x/model.GLB"])).toBe(true);
 		expect(surfaceFilesHaveModel({}, ["surfaces/x/photo.png"])).toBe(false);
 		expect(surfaceFilesHaveModel({ "surfaces/x/specs.json": '{"Geometry":{"kind":"device"}}' }, [])).toBe(true);
@@ -67,7 +72,8 @@ describe("which page an interface gets", () => {
 				{ "surfaces/x/a.json": '{"model":"box.glb"}', "surfaces/x/b.json": '{"model":{"kind":"device"}}' },
 				[],
 			),
-		).toBe(false);
+		).toBe(true);
+		expect(surfaceFilesHaveModel({ "surfaces/x/a.json": '{"model":"box.glb"}' }, [])).toBe(false);
 		expect(
 			surfaceFilesHaveModel(
 				{
@@ -105,12 +111,16 @@ describe("which page an interface gets", () => {
 describe("format notes beside the blocks", () => {
 	it("names the formats of the blocks a layout holds", () => {
 		const product = describeSurfaceFormats(starterSurfaceLayout("product"));
-		expect(product).toHaveLength(2);
+		expect(product).toHaveLength(4);
 		expect(product[0]).toContain("A stage_3d model file (default object.json)");
 		expect(product[1]).toBe(SURFACE_REPORT_FORMAT);
 		const identity = describeSurfaceFormats(starterSurfaceLayout("identity"));
-		expect(identity).toHaveLength(2);
+		expect(identity).toHaveLength(4);
 		expect(identity[0]).toContain("/identity/tokens.css is compiled from it");
-		expect(describeSurfaceFormats(starterSurfaceLayout("custom"))).toEqual([SURFACE_REPORT_FORMAT]);
+		expect(describeSurfaceFormats(starterSurfaceLayout("custom"))).toEqual([
+			SURFACE_REPORT_FORMAT,
+			SURFACE_ASK_FORMAT,
+			SURFACE_COLORS_FORMAT,
+		]);
 	});
 });

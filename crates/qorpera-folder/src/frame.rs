@@ -1,15 +1,8 @@
-//! Frames on the folder link: a u32 big-endian length (of the type byte plus the payload), one type
-//! byte, then the payload. Control messages carry JSON; a read reply carries the bytes as they are.
-
 use std::io::{self, IoSlice, Read, Write};
 
-/// The largest payload either side sends or accepts: one read reply (at most `MAX_READ`) or one
-/// listing page, with room to spare.
 pub const MAX_PAYLOAD: usize = 2 * 1024 * 1024;
 
-/// Frame types. Upper case is sent towards the node, lower case back towards the machine.
 pub mod kind {
-	/// Bridge to service only: the peer's vsock CID, as the node saw it. Never sent by a machine.
 	pub const BRIDGE: u8 = b'B';
 	pub const HELLO: u8 = b'H';
 	pub const HELLO_OK: u8 = b'h';
@@ -20,12 +13,9 @@ pub mod kind {
 	pub const CHANGE: u8 = b'c';
 	pub const ACK: u8 = b'a';
 	pub const ERROR: u8 = b'e';
-	// Writes (protocol 2).
 	pub const OPEN: u8 = b'O';
 	pub const OPENED: u8 = b'o';
-	/// One part of a chunk: `[u32 header length][header JSON][bytes]`.
 	pub const CHUNK: u8 = b'K';
-	/// Part of an open file's chunk back (answered with `d`).
 	pub const GET_CHUNK: u8 = b'G';
 	pub const CLOSE: u8 = b'C';
 	pub const MKDIR: u8 = b'M';
@@ -33,18 +23,12 @@ pub mod kind {
 	pub const RMDIR: u8 = b'D';
 	pub const RENAME: u8 = b'N';
 	pub const EXECUTABLE: u8 = b'X';
-	/// A write request's answer.
 	pub const DONE: u8 = b'k';
 	pub const PUBLISH: u8 = b'P';
 	pub const REPORT: u8 = b'p';
-	/// Protocol 3: transfer the mount's durable read log; acknowledge taken and released prefixes.
 	pub const READS: u8 = b'I';
 	pub const READS_OK: u8 = b'i';
-	// Links (protocol 4).
-	/// A link made, answered with `k` and the version made.
 	pub const SYMLINK: u8 = b'Y';
-	/// A hard link: a new file with the source's bytes, or a new link with its target, answered with `k` and the
-	/// version made.
 	pub const LINK: u8 = b'J';
 	pub const DATA_CALL: u8 = b'T';
 	pub const DATA_ANSWER: u8 = b't';
@@ -64,30 +48,54 @@ pub fn write_frame_parts(w: &mut impl Write, kind: u8, parts: &[&[u8]]) -> io::R
 	let mut head = [0u8; 5];
 	head[..4].copy_from_slice(&len.to_be_bytes());
 	head[4] = kind;
-	let mut slices: Vec<IoSlice<'_>> = Vec::with_capacity(parts.len() + 1);
-	slices.push(IoSlice::new(&head));
-	for p in parts {
-		if !p.is_empty() {
-			slices.push(IoSlice::new(p));
+	// WHY: Use stack slice arrays on the common <=7-part frame path to avoid per-frame Vec allocations on write.
+	let mut stack_bufs: [&[u8]; 8] = [&[]; 8];
+	let mut heap_bufs: Vec<&[u8]>;
+	let bufs: &mut [&[u8]] = if parts.len() < stack_bufs.len() {
+		stack_bufs[0] = &head;
+		let mut count = 1usize;
+		for p in parts {
+			if !p.is_empty() {
+				stack_bufs[count] = p;
+				count += 1;
+			}
 		}
-	}
+		&mut stack_bufs[..count]
+	} else {
+		heap_bufs = Vec::with_capacity(parts.len() + 1);
+		heap_bufs.push(&head);
+		for p in parts {
+			if !p.is_empty() {
+				heap_bufs.push(p);
+			}
+		}
+		heap_bufs.as_mut_slice()
+	};
+	let mut stack_io = [IoSlice::new(&[]); 8];
+	let mut heap_io: Vec<IoSlice<'_>> = Vec::new();
 	let mut idx = 0usize;
-	let mut off = 0usize;
-	while idx < slices.len() {
-		let rem: Vec<IoSlice<'_>> = std::iter::once(IoSlice::new(&slices[idx][off..]))
-			.chain(slices[idx + 1..].iter().copied())
-			.collect();
-		match w.write_vectored(&rem) {
+	while idx < bufs.len() {
+		let rem = bufs.len() - idx;
+		let io_slices: &[IoSlice<'_>] = if rem <= stack_io.len() {
+			for (slot, b) in stack_io[..rem].iter_mut().zip(&bufs[idx..]) {
+				*slot = IoSlice::new(b);
+			}
+			&stack_io[..rem]
+		} else {
+			heap_io.clear();
+			heap_io.extend(bufs[idx..].iter().map(|b| IoSlice::new(b)));
+			&heap_io
+		};
+		match w.write_vectored(io_slices) {
 			Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "failed to write frame")),
 			Ok(mut wrote) => {
-				while wrote > 0 && idx < slices.len() {
-					let left = slices[idx].len() - off;
+				while wrote > 0 && idx < bufs.len() {
+					let left = bufs[idx].len();
 					if wrote >= left {
 						wrote -= left;
 						idx += 1;
-						off = 0;
 					} else {
-						off += wrote;
+						bufs[idx] = &bufs[idx][wrote..];
 						wrote = 0;
 					}
 				}
@@ -100,25 +108,7 @@ pub fn write_frame_parts(w: &mut impl Write, kind: u8, parts: &[&[u8]]) -> io::R
 }
 
 pub fn write_frame(w: &mut impl Write, kind: u8, payload: &[u8]) -> io::Result<()> {
-	if payload.len() > MAX_PAYLOAD {
-		return Err(io::Error::new(io::ErrorKind::InvalidInput, "frame payload too large"));
-	}
-	let len = (payload.len() + 1) as u32;
-	// One write for the common small frame; two for a large read reply rather than copying it.
-	if payload.len() <= 64 * 1024 {
-		let mut buf = Vec::with_capacity(5 + payload.len());
-		buf.extend_from_slice(&len.to_be_bytes());
-		buf.push(kind);
-		buf.extend_from_slice(payload);
-		w.write_all(&buf)?;
-	} else {
-		let mut head = [0u8; 5];
-		head[..4].copy_from_slice(&len.to_be_bytes());
-		head[4] = kind;
-		w.write_all(&head)?;
-		w.write_all(payload)?;
-	}
-	w.flush()
+	write_frame_parts(w, kind, &[payload])
 }
 
 pub fn read_frame(r: &mut impl Read) -> io::Result<(u8, Vec<u8>)> {

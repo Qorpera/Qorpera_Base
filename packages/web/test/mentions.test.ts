@@ -65,6 +65,9 @@ describe("the mention rule", () => {
 		]);
 		const twin: MentionTarget = { kind: "agent", id: "e", name: "Bo" };
 		expect(findMentions("@Bo please", [bo, twin]).map((mention) => mention.target.id)).toEqual(["a", "e"]);
+		const atShort: MentionTarget = { kind: "member", id: "h", name: "foo @bar" };
+		const atLong: MentionTarget = { kind: "member", id: "i", name: "bar baz qux" };
+		expect(findMentions("@foo @bar baz qux", [atShort, atLong]).map((mention) => mention.target.id)).toEqual(["i"]);
 	});
 
 	it("splits a message into text and mentions", () => {

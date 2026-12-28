@@ -1,8 +1,13 @@
 import { parseStudioPatchOps, type StudioBinaryRef, type StudioPatchOp } from "@qorpera/contracts";
 import { describe, expect, it, vi } from "vitest";
 import { captionHash } from "../src/cloud-app-kit-explainer.ts";
+import { CloudControlRpcRefused } from "../src/cloud-control-errors.ts";
 import { GeminiCapReachedError } from "../src/cloud-gemini-tool-session.ts";
-import type { CloudToolContext } from "../src/cloud-native-tool-boundary.ts";
+import {
+	CloudToolArgumentRefusal,
+	type CloudToolContext,
+	CloudToolRefusal,
+} from "../src/cloud-native-tool-boundary.ts";
 import { createNarrateExplainerTool, extractExplainerCaptionEntries } from "../src/cloud-surface-narrate-tool.ts";
 
 function fakeContext(): CloudToolContext {
@@ -248,5 +253,49 @@ describe("cloud-surface-narrate-tool", () => {
 		await expect(failAllTool.execute({ scenesPath: "breakdowns/ux/scenes.js" }, fakeContext())).rejects.toThrow(
 			"daily quota exhausted",
 		);
+	});
+
+	it("validates voiceName in parseArguments/execute and relays CloudControlRpcRefused", async () => {
+		const tool = createNarrateExplainerTool({
+			sessionId: "33333333-3333-4333-8333-333333333333",
+			folderRoot: "identity",
+			voiceModel: "gemini-3.8-flash-tts",
+			voiceName: "Kore",
+			readStudioText: async (path) =>
+				path === "breakdowns/ux/scenes.js" ? 'V.scene((s) => { s.say("Hello."); });' : null,
+			stageBytes: async (bytes, mediaType) => ({
+				manifestSha256: "a".repeat(64),
+				fileSha256: "b".repeat(64),
+				bytes: bytes.byteLength,
+				mediaType,
+			}),
+			surfacePatch: {
+				stageSurfacePatch: async () => {
+					throw new CloudControlRpcRefused("P0001", "PATCH_REJECTED");
+				},
+			},
+			synthesizeGemini: async () => ({
+				audio: new Uint8Array([82, 73, 70, 70, 36, 0, 0, 0]),
+				mediaType: "audio/wav",
+				fileExtension: "wav",
+				seconds: 1.2,
+				usage: { inputTokens: 4, cachedTokens: 0, outputTokens: 40 },
+			}),
+		});
+
+		expect(() => tool.parseArguments({ scenesPath: "breakdowns/ux/scenes.js", voiceName: "NotARealVoice" })).toThrow(
+			CloudToolArgumentRefusal,
+		);
+		const invalidExec = await tool
+			.execute({ scenesPath: "breakdowns/ux/scenes.js", voiceName: "NotARealVoice" }, fakeContext())
+			.catch((err: unknown) => err);
+		expect(invalidExec).toBeInstanceOf(CloudToolRefusal);
+		expect((invalidExec as Error).message).toContain("INVALID_VOICE");
+
+		const rpcRefusal = await tool
+			.execute(tool.parseArguments({ scenesPath: "breakdowns/ux/scenes.js" }), fakeContext())
+			.catch((err: unknown) => err);
+		expect(rpcRefusal).toBeInstanceOf(CloudToolRefusal);
+		expect((rpcRefusal as Error).message).toContain("PATCH_REJECTED");
 	});
 });

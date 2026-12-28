@@ -22,9 +22,13 @@ echo "home: $(X sh -c 'echo $(hostname) $(uname -r) $(. /etc/os-release; echo $P
 # The home's lines of build-machine-image.sh (the agent account, its sudo rule, its Codex home, the pinned Codex)
 X sh -c 'getent group qorpera-agent >/dev/null || groupadd --gid 2000 qorpera-agent; id qorpera-agent >/dev/null 2>&1 || useradd --uid 2000 --gid 2000 --home-dir /var/lib/qorpera-agent --create-home --shell /bin/bash qorpera-agent; install -d -o qorpera-agent -g qorpera-agent -m 0700 /var/lib/qorpera-agent/.codex; install -d -o qorpera-agent -g qorpera-agent -m 0755 /company; install -d -m 0755 /opt/qorpera-machine'
 L file push "$HERE/../../machine/qorpera-agent.sudoers" $H/etc/sudoers.d/qorpera-agent --uid 0 --gid 0 --mode 0440
-if [[ "$(X sh -c 'sha256sum /opt/qorpera-machine/codex 2>/dev/null | cut -c1-16')" != 9d6a86ec6e280e43 ]]; then
-	L file push /opt/qorpera-codex-fence/codex $H/opt/qorpera-machine/codex --uid 0 --gid 0 --mode 0555
+PIN=$(node -p "require(process.argv[1]).artifact.sha256" "$HERE/../../first-node/native-codex/linux-x64-artifact.json")
+[[ "$PIN" =~ ^[0-9a-f]{64}$ ]]
+if [[ "$(X sh -c 'sha256sum /opt/qorpera-machine/codex 2>/dev/null | cut -d" " -f1')" != "$PIN" ]]; then
+	CODEX=$(bash "$HERE/codex-pin.sh")
+	lxc file push - "$H/opt/qorpera-machine/codex" --uid 0 --gid 0 --mode 0555 <"$CODEX"
 fi
+X sh -c "echo '$PIN  /opt/qorpera-machine/codex' | sha256sum -c -"
 X sh -c 'command -v sudo >/dev/null' || echo "WARN: no sudo in the home image"
 # The new piece for Claude Code's file tools: sftp-server (one binary, needs only libc)
 X test -x /usr/lib/openssh/sftp-server || { X install -d -m 0755 /usr/lib/openssh; L file push /usr/lib/openssh/sftp-server $H/usr/lib/openssh/sftp-server --uid 0 --gid 0 --mode 0755; }
@@ -33,6 +37,7 @@ if ! X sh -c 'command -v rg >/dev/null'; then
 	d=$(mktemp -d); (cd "$d" && apt-get download ripgrep >/dev/null 2>&1); L file push "$d"/ripgrep_*.deb $H/root/ripgrep.deb
 	X sh -c 'dpkg -i /root/ripgrep.deb >/dev/null && rm -f /root/ripgrep.deb'; rm -rf "$d"
 fi
+X sh -c 'command -v git >/dev/null' || L file push /usr/bin/git $H/usr/bin/git --uid 0 --gid 0 --mode 0755
 echo "home holds: codex $(X sh -c 'sha256sum /opt/qorpera-machine/codex | cut -c1-16'), sftp-server $(X sh -c 'sha256sum /usr/lib/openssh/sftp-server | cut -c1-16; stat -c %s /usr/lib/openssh/sftp-server' | tr '\n' ' ')B, sudo rule: $(X runuser -u qorpera-agent -- sudo -n id -u)"
 echo "home tools: $(X sh -c 'for b in python3 git rg grep find bash sudo systemd-run; do printf "%s=%s " $b $(command -v $b || echo -); done')"
 # The 5,000-file tree: 50 folders x 100 files, about 2 KB each; 37 hold the needle

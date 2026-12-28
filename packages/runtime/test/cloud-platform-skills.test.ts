@@ -1,18 +1,26 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { parseCloudSkillFile } from "@qorpera/cloud-client/cloud-skill-file";
-import { SURFACE_BLOCK_TYPES, SURFACE_STARTER_KINDS } from "@qorpera/contracts";
+import { SURFACE_BLOCK_TYPES, SURFACE_STARTER_KINDS, UUID_PATTERN } from "@qorpera/contracts";
 import { describe, expect, it } from "vitest";
-import { PLATFORM_SKILL_FILES } from "../src/cloud-platform-skills.generated.ts";
-import { CLOUD_PLATFORM_SKILLS, SURFACE_STARTER_SKILLS } from "../src/cloud-platform-skills.ts";
+import { CLOUD_PLATFORM_SKILLS, PLATFORM_SKILL_FILES, SURFACE_STARTER_SKILLS } from "../src/cloud-platform-skills.ts";
 import { cloudStudioSkill } from "../src/cloud-skill-tools.ts";
+import { SURFACE_ESCALATION_WAKE_PROTOCOL } from "../src/cloud-surface-escalation-wake.ts";
 
 const SKILLS = new URL("../skills/", import.meta.url);
 const STUDIO_TOOLS = [
 	"stage_surface_patch",
+	"compose_surface_layout",
+	"stage_surface_artifact",
+	"make_picture",
+	"inspect_surface",
 	"surface_reply",
 	"surface_ask",
+	"narrate_explainer",
 	"company_read",
 	"company_list",
+	"company_search",
+	"data_describe",
+	"data_query",
 	"read_skill",
 	"search_skills",
 ];
@@ -29,9 +37,39 @@ describe("the platform's skills", () => {
 		expect([...CLOUD_PLATFORM_SKILLS.keys()]).toEqual(names);
 	});
 
-	it("give every Studio starter its own skill, and ship no other", () => {
+	it("give every Studio starter its own skill, and ship five more: research's writer, second reader and upkeep, a talk's writer and cold listener", () => {
 		expect(Object.keys(SURFACE_STARTER_SKILLS).sort()).toEqual([...SURFACE_STARTER_KINDS].sort());
-		expect(Object.values(SURFACE_STARTER_SKILLS).sort()).toEqual([...CLOUD_PLATFORM_SKILLS.keys()]);
+		expect(
+			[
+				...Object.values(SURFACE_STARTER_SKILLS),
+				"research-check",
+				"research-posts",
+				"research-upkeep",
+				"talk-listen",
+				"talks",
+			].sort(),
+		).toEqual([...CLOUD_PLATFORM_SKILLS.keys()]);
+	});
+
+	it("hand a research question from Strategy to the writer, and the writer's draft to a second reader", () => {
+		const strategy = PLATFORM_SKILL_FILES["strategy-studio"] as string;
+		const writer = PLATFORM_SKILL_FILES["research-posts"] as string;
+		expect(strategy).toContain("Read the company's vision first, whole");
+		expect(strategy).toContain("ask the founder with `surface_ask`, as open questions");
+		expect(strategy).toContain("`read_skill` research-posts");
+		expect(strategy).not.toMatch(/light and scannable|Never pause to ask/);
+		expect(writer).toContain("the research-check skill (`read_skill`)");
+		expect(writer).toContain("A run on GPT has no helpers: read alone");
+		expect(writer).toContain(
+			"Set a source's checked day only from the second reader's line for it, never on your own",
+		);
+		for (const start of ['"Research plan:"', '"Second reader needed:"']) {
+			expect(writer, start).toContain(start);
+			expect(SURFACE_ESCALATION_WAKE_PROTOCOL, start).toContain(start);
+		}
+		expect(SURFACE_ESCALATION_WAKE_PROTOCOL).toContain("the research-check skill (read_skill)");
+		for (const name of ["research-posts", "research-check"])
+			expect(CLOUD_PLATFORM_SKILLS.get(name)?.description, name).toBeTruthy();
 	});
 
 	it("are short skill files that name no file, path or tool a Studio session does not have", () => {
@@ -48,8 +86,9 @@ describe("the platform's skills", () => {
 				name,
 				description: document.description,
 				body: document.body,
-				version: expect.stringMatching(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/),
+				version: expect.stringMatching(UUID_PATTERN),
 			});
+			expect(CLOUD_PLATFORM_SKILLS.get(name)?.version[14]).toBe("4");
 		}
 	});
 });

@@ -1,11 +1,17 @@
 import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import { setImmediate as nextTurn } from "node:timers/promises";
-import type { CoreReceipt } from "./core.ts";
 import { ObjectUnavailableError } from "./objects.ts";
 import { ErrorCode, ProtocolError, type SearchCursor, type SearchRequest } from "./protocol.ts";
 import { SearchPatternError } from "./regex.ts";
-import { SEARCH_SLICE_MS, type SearchAnswer, type SearchFile, type SearchHit, type SearchRead } from "./search.ts";
-import { byteOrder, type TreeDelta, type TreeEntry, type ViewTree } from "./view-tree.ts";
+import {
+	readEncodedBytes,
+	SEARCH_SLICE_MS,
+	type SearchAnswer,
+	type SearchFile,
+	type SearchHit,
+	type SearchRead,
+} from "./search.ts";
+import { type TreeDelta, type TreeEntry, treeOrder, type ViewTree } from "./view-tree.ts";
 
 const DEFAULT_INDEX_MIB = 512;
 const DEFAULT_THREADS = 4;
@@ -22,8 +28,6 @@ const DELTA_COPY_CHUNK = 4_096;
 const TURN_MS = 10;
 const STOP_KILL_MS = 2_000;
 const MAX_STDERR_BYTES = 8 * 1024;
-
-const authorityBytesCache = new WeakMap<CoreReceipt, number>();
 
 interface WorkerEntry {
 	readonly i: number;
@@ -183,39 +187,6 @@ export interface NativeSearchSource {
 	readonly longestLine?: number;
 }
 
-function isPlainAscii(text: string): boolean {
-	for (let i = 0; i < text.length; i++) {
-		const code = text.charCodeAt(i);
-		if (code < 0x20 || code > 0x7e || code === 0x22 || code === 0x5c) return false;
-	}
-	return true;
-}
-
-function jsonInnerBytes(text: string): number {
-	return isPlainAscii(text) ? text.length : Buffer.byteLength(JSON.stringify(text)) - 2;
-}
-
-function authorityExtraBytes(authority: CoreReceipt | undefined): number {
-	if (authority === undefined) return 0;
-	let cached = authorityBytesCache.get(authority);
-	if (cached === undefined) {
-		cached = 13 + Buffer.byteLength(JSON.stringify(authority));
-		authorityBytesCache.set(authority, cached);
-	}
-	return cached;
-}
-
-function readEncodedBytes(entry: TreeEntry): number {
-	if (entry.version === "") return 0;
-	return (
-		34 +
-		jsonInnerBytes(entry.path) +
-		entry.kind.length +
-		jsonInnerBytes(entry.version) +
-		authorityExtraBytes(entry.authority)
-	);
-}
-
 function entryCompactBytes(entry: TreeEntry): number {
 	return COMPACT_ENTRY_BYTES + Buffer.byteLength(entry.path);
 }
@@ -265,33 +236,12 @@ function hasOverlongName(path: string): boolean {
 	return false;
 }
 
-function treePathOrder(a: string, b: string): number {
-	if (a === b) return 0;
-	if (a === "") return -1;
-	if (b === "") return 1;
-	let ai = 0;
-	let bi = 0;
-	while (true) {
-		const aSlash = a.indexOf("/", ai);
-		const bSlash = b.indexOf("/", bi);
-		const aEnd = aSlash < 0 ? a.length : aSlash;
-		const bEnd = bSlash < 0 ? b.length : bSlash;
-		const ord = byteOrder(a.slice(ai, aEnd), b.slice(bi, bEnd));
-		if (ord !== 0) return ord;
-		if (aSlash < 0 && bSlash < 0) return 0;
-		if (aSlash < 0) return -1;
-		if (bSlash < 0) return 1;
-		ai = aSlash + 1;
-		bi = bSlash + 1;
-	}
-}
-
 function lowerBoundPathFrom(entries: readonly TreeEntry[], path: string, start: number): number {
 	let lo = start;
 	let hi = entries.length;
 	while (lo < hi) {
 		const mid = (lo + hi) >>> 1;
-		if (treePathOrder(entries[mid]!.path, path) < 0) lo = mid + 1;
+		if (treeOrder(entries[mid]!.path, path) < 0) lo = mid + 1;
 		else hi = mid;
 	}
 	return lo;
@@ -308,7 +258,7 @@ async function applyDeltasAsync(
 	readonly removes: string[];
 	readonly bytes: number;
 }> {
-	const sorted = deltas.slice().sort((a, b) => treePathOrder(a.path, b.path));
+	const sorted = deltas.slice().sort((a, b) => treeOrder(a.path, b.path));
 	const upserts: WorkerEntry[] = [];
 	const removes: string[] = [];
 	const next: TreeEntry[] = [];
@@ -795,6 +745,7 @@ export class NativeSearchWorker {
 		let firstChunk = true;
 		let walked = 0;
 		let turnAt = performance.now();
+		const inFlight: Promise<WorkerResponse>[] = [];
 		try {
 			for (const entry of tree.walk("")) {
 				entries.push(entry);
@@ -803,26 +754,33 @@ export class NativeSearchWorker {
 				walked++;
 				if (chunk.length > SYNC_CHUNK_ENTRIES) {
 					const toSend = chunk.splice(0, SYNC_CHUNK_ENTRIES);
-					await this.#sendFrame(
+					const wasFirst = firstChunk;
+					firstChunk = false;
+					const sent = this.#sendFrame(
 						{
 							op: "syncTree",
 							snapshotId,
-							append: !firstChunk,
+							append: !wasFirst,
 							complete: false,
 							entries: toSend,
 						},
 						generation,
 					);
-					firstChunk = false;
+					sent.catch(() => {});
+					inFlight.push(sent);
 					serving?.();
-					await nextTurn();
-					turnAt = performance.now();
+					if (inFlight.length >= 8) {
+						await inFlight.shift()!;
+						await nextTurn();
+						turnAt = performance.now();
+					}
 				} else if ((walked & 255) === 0 && performance.now() - turnAt >= TURN_MS) {
 					serving?.();
 					await nextTurn();
 					turnAt = performance.now();
 				}
 			}
+			if (inFlight.length > 0) await Promise.all(inFlight);
 			await this.#sendFrame(
 				{
 					op: "syncTree",
@@ -835,6 +793,7 @@ export class NativeSearchWorker {
 			);
 			firstChunk = false;
 		} catch (error) {
+			await Promise.allSettled(inFlight);
 			if (!firstChunk && !this.#closed && this.#proc && this.#generation === generation) {
 				this.#sendDropTree(snapshotId);
 			}
@@ -923,10 +882,11 @@ export class NativeSearchWorker {
 		const proc = this.#proc;
 		if (!proc || this.#closed) return;
 		const frame: DropTreeFrame = { op: "dropTree", id: 0, snapshotId };
-		const payload = Buffer.from(JSON.stringify(frame), "utf8");
-		const packet = Buffer.allocUnsafe(4 + payload.byteLength);
-		packet.writeUInt32BE(payload.byteLength, 0);
-		payload.copy(packet, 4);
+		const jsonText = JSON.stringify(frame);
+		const byteLength = Buffer.byteLength(jsonText, "utf8");
+		const packet = Buffer.allocUnsafe(4 + byteLength);
+		packet.writeUInt32BE(byteLength, 0);
+		packet.write(jsonText, 4, "utf8");
 		try {
 			proc.stdin.write(packet);
 		} catch (error) {
@@ -944,12 +904,14 @@ export class NativeSearchWorker {
 		}
 		const proc = this.#ensureRunning();
 		const id = this.#nextId++;
-		const payload = Buffer.from(JSON.stringify({ id, ...request }), "utf8");
-		if (payload.byteLength === 0 || payload.byteLength > MAX_FRAME_BYTES) {
+		const jsonText = JSON.stringify({ id, ...request });
+		const byteLength = Buffer.byteLength(jsonText, "utf8");
+		if (byteLength === 0 || byteLength > MAX_FRAME_BYTES) {
 			return Promise.reject(new ObjectUnavailableError("Search request frame exceeds worker limit"));
 		}
-		const header = Buffer.allocUnsafe(4);
-		header.writeUInt32BE(payload.byteLength, 0);
+		const frame = Buffer.allocUnsafe(4 + byteLength);
+		frame.writeUInt32BE(byteLength, 0);
+		frame.write(jsonText, 4, "utf8");
 		const timeoutMs =
 			this.#frameTimeoutMs ??
 			Math.max(
@@ -965,8 +927,7 @@ export class NativeSearchWorker {
 			timer.unref();
 			this.#pending.set(id, { resolve, reject, timer });
 			try {
-				proc.stdin.write(header);
-				proc.stdin.write(payload);
+				proc.stdin.write(frame);
 			} catch (error) {
 				this.#failProc(proc, new ObjectUnavailableError(`Search worker write failed: ${(error as Error).message}`));
 			}

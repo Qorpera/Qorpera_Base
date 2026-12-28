@@ -51,10 +51,12 @@ with recursive reached(table_id) as (
 select pg_temp.acct_assert(not exists (
 	select table_id::regclass::text from reached
 	except
-	select unnest(array['qorpera_account_presence', 'qorpera_claude_logins', 'qorpera_claude_sign_in_members',
+	select unnest(array['qorpera_account_presence', 'qorpera_claude_login_links', 'qorpera_claude_logins', 'qorpera_claude_sign_in_members',
+		'qorpera_claude_keys', 'qorpera_claude_key_opens', 'qorpera_claude_key_spend', 'qorpera_claude_key_tickets',
 		-- Which of a member's Claude Code workers runs on their Claude plan now (20260930770000): the member's own lease.
 		'qorpera_claude_member_parallel_caps',
 		'qorpera_claude_worker_leases',
+		'qorpera_code_git_tokens',
 		'qorpera_company_creation_requests', 'qorpera_company_founder_seats',
 		'qorpera_decision_votes',
 		-- Which machines a member watched and when (20260930712000): the member's own record, no picture.
@@ -63,7 +65,7 @@ select pg_temp.acct_assert(not exists (
 		'qorpera_gemini_key_tickets', 'qorpera_gemini_keys',
 		'qorpera_mail_thread_reads', 'qorpera_member_default_models', 'qorpera_member_email_actions', 'qorpera_member_email_drafts',
 		-- The pages a member hid from their own rail (20260930697000).
-		'qorpera_member_hidden_interface_pages', 'qorpera_member_notifications',
+		'qorpera_member_hidden_interface_pages', 'qorpera_member_notifications', 'qorpera_member_phone_settings',
 		'qorpera_member_pictures', 'qorpera_member_session_accounts', 'qorpera_member_sidebar_agents',
 		-- Where a member keeps their member contacts in their own rail; it hangs on the memberships (20260930717000).
 		'qorpera_member_sidebar_contacts',
@@ -71,11 +73,12 @@ select pg_temp.acct_assert(not exists (
 		'qorpera_member_sidebar_places', 'qorpera_member_sidebar_resets', 'qorpera_member_sidebar_sections',
 		-- A member's own arrangement of the apps drawer; it hangs on the memberships (20260930728000).
 		'qorpera_member_app_layouts',
+		'qorpera_member_surface_rails',
 		'qorpera_member_sidebar_rooms', 'qorpera_member_surface_state', 'qorpera_native_account_usage_marks', 'qorpera_native_presence_devices',
 		'qorpera_presence_devices',
 		'qorpera_product_feedback', 'qorpera_profile_access_state', 'qorpera_profile_invitation_deliveries',
 		'qorpera_profile_invitations', 'qorpera_profile_members', 'qorpera_review_rules', 'qorpera_room_drafts',
-		'qorpera_surface_publish_asks',
+		'qorpera_routine_payer_choices', 'qorpera_surface_publish_asks',
 		'qorpera_runtime_browser_membership_revocations', 'qorpera_runtime_office_wake_requests'])
 ), 'an account deletion reaches a table that is not the person''s own');
 select pg_temp.acct_assert(not has_function_privilege(role_name, 'public.qorpera_guard_founder_departure()', 'EXECUTE'),

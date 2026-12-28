@@ -12,6 +12,7 @@ import {
 import {
 	CHECK_RUNNING,
 	type CommitUnit,
+	gitAreaHeld,
 	MAX_COMMIT_STRUCTURED_BYTES,
 	MAX_COMMIT_STRUCTURED_FILES,
 	MAX_COMMIT_UNITS,
@@ -39,14 +40,11 @@ interface State {
 	readonly kind: "file" | "folder" | "symlink";
 	readonly version: string;
 	readonly manifest?: string;
-	/** A link's (protocol 4). */
 	readonly target?: string;
 }
 
-/** The live folder as the core keeps it: by folded key, each with its spelled path. */
 type Folder = Map<string, State>;
 
-/** A path's content: a file's text, a folder (null), or a link's target. */
 type Content = string | null | { readonly link: string };
 
 function folderOf(paths: Record<string, Content>): Folder {
@@ -85,10 +83,8 @@ function treeOf(state: Folder): ViewTree {
 	return tree;
 }
 
-/** A chunk of the given text (sizes are what the planner checks; the bytes are never read here). */
 const chunk = (text: string, bytes = text.length): ChunkRef => ({ sha256: hash(`chunk:${text}`), bytes });
 
-/** What a staged file's reference would be: named after its chunks and bit. */
 function staged(node: PendingFile): FileRef {
 	const chunks = node.content?.chunks ?? [];
 	const origin = node.origin?.entry ?? node.copyOf;
@@ -103,8 +99,6 @@ function staged(node: PendingFile): FileRef {
 	};
 }
 
-/** A view over a live folder; `publish` commits a boundary into it and settles the view, as the service does. */
-/** `codeHost`: the code host's view (5d), which writes git's session-local files. */
 function setup(paths: Record<string, Content>, codeHost = false) {
 	let state = folderOf(paths);
 	let tree = treeOf(state);
@@ -119,14 +113,12 @@ function setup(paths: Record<string, Content>, codeHost = false) {
 		view,
 		tree: () => tree,
 		advance: () => seq++,
-		/** Another machine's new file. */
 		create(path: string, content: string) {
 			state.set(folderKey(path), { path, kind: "file", version: version(), manifest: hash(`manifest:${content}`) });
 			tree = treeOf(state);
 			seq++;
 			view.liveChanged([path]);
 		},
-		/** Another machine's save of a file: a new version. */
 		change(path: string, content: string) {
 			const e = state.get(folderKey(path))!;
 			state.set(folderKey(path), { ...e, version: version(), manifest: hash(`manifest:${content}`) });
@@ -134,15 +126,12 @@ function setup(paths: Record<string, Content>, codeHost = false) {
 			seq++;
 			view.liveChanged([path]);
 		},
-		/** Another machine's new files, folders and links. */
 		make(paths: Record<string, Content>) {
 			for (const [key, e] of folderOf(paths)) state.set(key, e);
 			tree = treeOf(state);
 			seq++;
 			view.liveChanged(Object.keys(paths));
 		},
-		/** Another machine's move of a file, or a folder with what is in it (a rename only in case, too): a new version
-		 * at each new path. */
 		move(from: string, to: string) {
 			const key = folderKey(from);
 			const moved = [...state].filter(([k]) => k === key || k.startsWith(`${key}/`)).map(([, e]) => e);
@@ -157,8 +146,6 @@ function setup(paths: Record<string, Content>, codeHost = false) {
 			seq++;
 			view.liveChanged(paths);
 		},
-		/** Publishes the boundary: every unit must save, and the folder must then be what the view showed (but what the
-		 * boundary keeps pending). */
 		publish(check?: SecretCheck): CommitUnit[] {
 			const before = shown(view);
 			const plan = planBoundary(view, staged, check);
@@ -182,14 +169,12 @@ function setup(paths: Record<string, Content>, codeHost = false) {
 	};
 }
 
-/** Writes a small file through a handle, as the folder program does: its one chunk, then close. */
 function write(view: PendingView, path: string, text: string, options: { base?: string } = {}): void {
 	const { handle } = view.openWrite(path, { create: true, exclusive: false, truncate: true, ...options });
 	if (text.length > 0) view.setChunk(handle, 0, chunk(text));
 	view.close(handle, text.length);
 }
 
-/** The core's unit rules (core §3) over folded keys, applied in order to a copy of the folder. */
 function commit(folder: Folder, units: readonly CommitUnit[]) {
 	const state: Folder = new Map(folder);
 	const parentOk = (path: string) => {
@@ -202,7 +187,6 @@ function commit(folder: Folder, units: readonly CommitUnit[]) {
 		switch (u.op) {
 			case "write":
 			case "symlink": {
-				// Either replaces a file or a link at the version it names.
 				const now = state.get(folderKey(u.path));
 				if (
 					u.expectedVersion !== undefined
@@ -262,7 +246,6 @@ function commit(folder: Folder, units: readonly CommitUnit[]) {
 	return { outcomes, state };
 }
 
-/** The folder as the view shows it: each path's kind and, for a file, its bytes' identity; for a link, its target. */
 function shown(view: PendingView, path = ""): Record<string, string> {
 	const out: Record<string, string> = {};
 	const page = view.children(path, undefined, 100_000);
@@ -491,12 +474,10 @@ describe("a view's pending changes", () => {
 		expect(f.view.get("docs/long.log")).toBeDefined();
 		expect(f.view.get("docs/.~lock.report.odt#")).toBeDefined();
 		f.view.close(handle, 0);
-		// The closed file goes at the next boundary; the lock name stays pending, but is no unsaved work.
 		expect(f.view.unsaved).toBe(true);
 		expect(f.publish()).toEqual([expect.objectContaining({ op: "write", path: "docs/long.log" })]);
 		expect(f.view.empty).toBe(false);
 		expect(f.view.unsaved).toBe(false);
-		// A folder with a file open inside it moves only after the file is published.
 		const g = setup({ A: null, "A/f": "f" });
 		g.view.openWrite("A/f", { create: false, exclusive: false, truncate: false });
 		publishFirst(() => g.view.rename("A", "B"));
@@ -545,7 +526,6 @@ describe("a view's pending changes", () => {
 		refused(() => f.view.close(handle, CHUNK_BYTES + 11), "BAD_REQUEST");
 		expect(f.view.file(handle).open).toBe(1);
 		expect(f.view.close(handle, CHUNK_BYTES + 10).content?.size).toBe(CHUNK_BYTES + 10);
-		// A handle whose connection ended leaves the file as it was when the handle opened.
 		const node = f.view.resolve("big.bin");
 		const before = node?.kind === "node" ? (node.node as PendingFile) : undefined;
 		const version = before!.version;
@@ -561,10 +541,7 @@ describe("a view's pending changes", () => {
 		const f = setup({ D: null, "D/f": "v1", "D/g": "g" });
 		const seen = f.tree().get("D/f")!.version;
 		f.change("D/f", "v2");
-		// The machine's name still showed v1: the removal is refused, and it looks again.
 		refused(() => f.view.unlink("D/f", seen), "STALE");
-		// A save over it with a stale base keeps that base (it would conflict). If the saved file then goes, v2 shows
-		// again, as a changed file's newer version does (below), so no removal of D/f or of the folder can take it unseen.
 		write(f.view, "D/t", "mine");
 		f.view.rename("D/t", "D/f", { noReplace: false, toBase: seen });
 		f.view.unlink("D/f");
@@ -608,11 +585,9 @@ describe("a view's pending changes", () => {
 				const f = setup({ D: null, "D/A": live });
 				f.view.unlink("D/A", f.view.get("D/A")!.version);
 				make(f);
-				// Another machine renames the removed one only in case, to the new one's name: a new version there.
 				f.move("D/A", "D/a");
 				const theirs = f.tree().get("D/a")!.version;
 				go(f);
-				// The base the new one let go is gone; the newer version shows at its name, so the folder is not empty.
 				expect(f.view.get("D/a")?.version, `${kind} ${how}`).toBe(theirs);
 				refused(() => f.view.rmdir("D"), "NOT_EMPTY");
 				f.publish();
@@ -630,7 +605,6 @@ describe("a view's pending changes", () => {
 			for (const how of ["removed", "moved away"]) {
 				const f = setup({ D: null });
 				make(f);
-				// Another machine makes the same name: in the core it is new, as the view's is not published yet.
 				f.make(theirs);
 				const made = f.tree().get("D/x")!.version;
 				if (how === "moved away") f.view.rename("D/x", "y");
@@ -655,7 +629,6 @@ describe("a view's pending changes", () => {
 				make(f);
 				if (how === "moved away") f.view.rename("D/a", "D/c");
 				else f.view.unlink("D/a");
-				// The live one is at its new name in this view: it does not show where it left as well.
 				expect(f.view.get("D/a"), `${kind} ${how}`).toBeUndefined();
 				f.publish();
 				expect(f.tree().get("D/a"), `${kind} ${how}`).toBeUndefined();
@@ -665,7 +638,6 @@ describe("a view's pending changes", () => {
 	it("removes a folder as of the oldest position of the folders removed in it", () => {
 		const f = setup({ D: null, "D/sub": null });
 		f.view.rmdir("D/sub");
-		// Another machine adds a file to the removed subfolder; the view no longer shows it, so D looks empty.
 		f.create("D/sub/new", "n");
 		f.view.rmdir("D");
 		expect(f.plan().units.map((u) => u.unit)).toEqual([
@@ -693,7 +665,6 @@ describe("a view's pending changes", () => {
 		expect(node.version).toBe(version);
 		expect(node.content).toEqual({ chunks: [chunk("from b")], size: 6 });
 		expect(node.open).toBe(0);
-		// The other order: what a handle writes after another closed, and never closes itself, is lost with it.
 		const c = f.view.openWrite("log", { create: false, exclusive: false, truncate: false });
 		const d = f.view.openWrite("log", { create: false, exclusive: false, truncate: false });
 		f.view.setChunk(d.handle, 0, chunk("from d"));
@@ -703,7 +674,6 @@ describe("a view's pending changes", () => {
 		f.view.abandon(c.handle);
 		expect(node.version).toBe(closed);
 		expect(node.content).toEqual({ chunks: [chunk("from d")], size: 6 });
-		// A handle that wrote nothing closing after another wrote: the shared bytes changed, so the version does too.
 		const g = f.view.openWrite("log", { create: false, exclusive: false, truncate: false });
 		const h = f.view.openWrite("log", { create: false, exclusive: false, truncate: false });
 		f.view.setChunk(g.handle, 0, chunk("from g"));
@@ -724,7 +694,6 @@ describe("a view's pending changes", () => {
 	});
 
 	it("keeps a pending save's own base whatever changes at a path it spells otherwise", () => {
-		// Each a unit of its own: in the core it is at the save's path too, where it runs before or after the save.
 		const changes: [string, (f: ReturnType<typeof setup>, moved: string) => void][] = [
 			[
 				"a second save renamed over it",
@@ -758,11 +727,9 @@ describe("a view's pending changes", () => {
 			const base = f.view.get("plan.md")!.version;
 			write(f.view, "plan.md.new", "mine");
 			f.view.rename("plan.md.new", "plan.md", { noReplace: false, toBase: base });
-			// Another machine renames the file only in case: both names show.
 			f.move("plan.md", "Plan.md");
 			const moved = f.view.get("Plan.md")!.version;
 			change(f, moved);
-			// The save still replaces the version it saw, and nothing else does: the core's conflict, whatever the order.
 			const units = f.plan().units.map((u) => u.unit);
 			expect(
 				units.filter((u) => "expectedVersion" in u && u.expectedVersion === base),
@@ -778,19 +745,15 @@ describe("a view's pending changes", () => {
 		const f = setup({ "v2.md": "two", Docs: null });
 		write(f.view, "Docs/new.md", "mine");
 		f.view.mkdir("site");
-		// Another machine renames the folder only in case, and makes a folder the new one's name spells otherwise.
 		f.move("Docs", "docs");
 		f.make({ Site: null, "Site/latest": { link: "v1.md" } });
-		// In the core a new name there is the pending file's path, or goes into the pending folder's unit (a conflict).
 		publishFirst(() => write(f.view, "docs/new.md", "again"));
 		publishFirst(() => f.view.symlink("Site/CuXXXXXX", "v2.md"));
 		publishFirst(() => f.view.mkdir("Site/sub"));
 		publishFirst(() => f.view.link("v2.md", "Site/v2.md", undefined, () => undefined));
 		publishFirst(() => f.view.rename("v2.md", "Site/v2.md"));
-		// A name never published is no unit, until it is renamed, even only in case, to a published one.
 		write(f.view, "Site/draft.swp", "swap");
 		publishFirst(() => f.view.rename("Site/draft.swp", "Site/draft.SWP"));
-		// Inside the pending folder itself a new name is its own.
 		write(f.view, "site/index.html", "<p>");
 		const units = f.plan().units.map((u) => u.unit);
 		expect(units).toHaveLength(2);
@@ -814,7 +777,6 @@ describe("a view's pending changes", () => {
 		write(f.view, "notes/new.md", "new");
 		f.move("docs", "Docs");
 		f.move("notes", "Notes");
-		// Neither change shows under the new spelling, but in the core each is in the folder.
 		expect(Object.keys(shown(f.view)).sort()).toEqual(["Docs", "Docs/a.md", "Notes"]);
 		publishFirst(() => f.view.rename("Docs", "docs"));
 		publishFirst(() => f.view.rename("Notes", "elsewhere"));
@@ -827,7 +789,6 @@ describe("a view's pending changes", () => {
 				expect.objectContaining({ op: "write", path: "notes/new.md" }),
 			]),
 		);
-		// The save conflicts (the move made a new version); the new file goes into the folder.
 		expect(f.commit(units)).toEqual(
 			units.map((u) => (u.op === "write" && u.path === "docs/a.md" ? "conflict" : "saved")),
 		);
@@ -838,7 +799,6 @@ describe("a view's pending changes", () => {
 		write(f.view, "notes.md.swp", "swap");
 		f.create("notes.md.SWP", "theirs");
 		const theirs = f.view.get("notes.md.SWP")!.version;
-		// A swap file is no unit, so a save at a published name it spells otherwise does not wait for it.
 		write(f.view, "notes.md.SWP", "mine", { base: theirs });
 		expect(f.publish()).toEqual([
 			{ op: "write", path: "notes.md.SWP", file: expect.any(Object), expectedVersion: theirs },
@@ -865,15 +825,12 @@ describe("a view's pending changes", () => {
 		f.view.rename("notes.SWP.new", "notes.SWP", { noReplace: false, toBase: file });
 		f.view.symlink("docs/CuXXXXXX", "v2.md");
 		f.view.rename("docs/CuXXXXXX", "docs/latest.SWP", { noReplace: false, toBase: link });
-		// Another machine renames each only in case, to a name this machine never publishes (the member route takes it);
-		// the machine then removes it there.
 		f.move("notes.SWP", "notes.swp");
 		f.move("docs/latest.SWP", "docs/latest.swp");
 		const theirs = f.view.get("notes.swp")!.version;
 		const theirLink = f.view.get("docs/latest.swp")!.version;
 		f.view.unlink("notes.swp", theirs);
 		f.view.unlink("docs/latest.swp", theirLink);
-		// Each removal is a unit of its own; each save still replaces the version it saw, so it conflicts.
 		const units = f.plan().units.map((u) => u.unit);
 		expect(units).toHaveLength(4);
 		expect(units).toEqual(
@@ -938,13 +895,11 @@ describe("a view's pending changes", () => {
 			code: null,
 			"code/repo": null,
 		});
-		// The platform's seeded paths and agents' folders, under QorperaOS/.
 		refused(() => f.view.rmdir("QorperaOS"), "NOT_PERMITTED");
 		refused(() => f.view.unlink("QorperaOS/vision/vision.md"), "NOT_PERMITTED");
 		refused(() => f.view.unlink("QorperaOS/agents/nora/agent.md"), "NOT_PERMITTED");
 		refused(() => f.view.rename("QorperaOS/agents/nora", "docs/nora"), "NOT_PERMITTED");
 		refused(() => f.view.rename("QorperaOS/agents/nora", "agents/nora"), "NOT_PERMITTED");
-		// A file of an agent's folder may go; an agents/ folder of the company's own, outside QorperaOS/, is ordinary.
 		f.view.unlink("QorperaOS/agents/nora/notes.md");
 		f.view.unlink("agents/nora/agent.md");
 		refused(() => f.view.mkdir("docs/con.txt"), "BAD_REQUEST");
@@ -952,7 +907,6 @@ describe("a view's pending changes", () => {
 		refused(() => f.view.mkdir("Secrets"), "NOT_PERMITTED");
 		refused(() => f.view.mkdir("docs/.git"), "NOT_PERMITTED");
 		refused(() => f.view.mkdir("docs/NODE_MODULES"), "NOT_PERMITTED");
-		// git's directories only below code/<owner>/<name>/; there a name may hold '%' and ':' or be a device name.
 		refused(() => f.view.mkdir("code/repo/.git"), "NOT_PERMITTED");
 		refused(() => f.view.mkdir("docs/repo.git"), "NOT_PERMITTED");
 		refused(() => f.view.mkdir("docs/a%b"), "BAD_REQUEST");
@@ -965,7 +919,6 @@ describe("a view's pending changes", () => {
 		refused(() => f.view.rmdir("docs"), "NOT_EMPTY");
 		refused(() => f.view.rename("docs", "docs/inside"), "BAD_REQUEST");
 		refused(() => f.view.openWrite("docs/Plan.md", { create: true, exclusive: true, truncate: false }), "EXISTS");
-		// A case-only rename of the same file is allowed.
 		f.view.rename("docs/Plan.md", "docs/plan.md");
 		expect(f.view.get("docs/plan.md")).toBeDefined();
 		expect(f.view.get("docs/Plan.md")).toBeUndefined();
@@ -979,7 +932,6 @@ describe("a view's pending changes", () => {
 		f.view.mkdir("code/acme/app/tmp/.git");
 		f.view.mkdir("docs/kept");
 		const before = shown(f.view);
-		// '%' only under code/, and '.git' only below code/<owner>/<name>/.
 		refused(() => f.view.rename("code/acme/app/tmp", "docs/tmp"), "BAD_REQUEST");
 		refused(() => f.view.rename("code/acme/app/tmp", "code/tmp"), "NOT_PERMITTED");
 		expect(shown(f.view)).toEqual(before);
@@ -1003,14 +955,12 @@ describe("a view's pending changes", () => {
 	it("moves a new folder to git's session-local files, and what is in it, only in the code host's view (5d)", () => {
 		const repo = "code/acme/app/repo.git";
 		const paths = { code: null, "code/acme": null, "code/acme/app": null, [repo]: null };
-		// A session's view: git keeps its hooks on the machine.
 		const session = setup(paths);
 		session.view.mkdir(`${repo}/staged`);
 		session.view.mkdir(`${repo}/staged/sample`);
 		const before = shown(session.view);
 		refused(() => session.view.rename(`${repo}/staged`, `${repo}/hooks`), "NOT_PERMITTED");
 		expect(shown(session.view)).toEqual(before);
-		// The code host's view publishes the hooks sessions seed theirs from: the folder's names are hooks too.
 		const host = setup(paths, true);
 		host.view.mkdir(`${repo}/staged`);
 		host.view.mkdir(`${repo}/staged/sample`);
@@ -1034,8 +984,6 @@ describe("a view's pending changes", () => {
 			"code/acme/app/worktrees": null,
 			[tree]: null,
 		};
-		// A worktree's first commit makes its git files' `logs` and `logs/HEAD`; 5b refuses a session's `new_folder` in a
-		// git directory, and saves the `mkdir` and the write. A new folder in the worktree itself is still one unit.
 		const session = setup(paths);
 		session.view.mkdir(`${own}/logs`);
 		write(session.view, `${own}/logs/HEAD`, "0000 1111 commit (initial): first");
@@ -1054,7 +1002,6 @@ describe("a view's pending changes", () => {
 				},
 			]),
 		);
-		// The code host's view is the platform's, which 5b gives no git rule: there it stays one unit.
 		const host = setup(paths, true);
 		host.view.mkdir(`${own}/logs`);
 		write(host.view, `${own}/logs/HEAD`, "0000 1111 commit (initial): first");
@@ -1091,10 +1038,8 @@ describe("a view's pending changes", () => {
 			[`${web}/objects`]: null,
 			docs: null,
 		});
-		// What the session changes in the git directory, and outside it.
 		const inGit: string[] = [];
 		const outside: string[] = [];
-		/** Writes a loose object of `text` in a git directory, as git does: its folder first. */
 		const object = (area: string, text: string, into: string[]): string => {
 			const name = hash(text).slice(0, 40);
 			const folder = `${area}/objects/${name.slice(0, 2)}`;
@@ -1121,7 +1066,6 @@ describe("a view's pending changes", () => {
 		write(f.view, `${tree}/a.txt`, "the worktree's file");
 		write(f.view, "docs/plan.md", "a plan");
 		outside.push(`${tree}/a.txt`, "docs/plan.md");
-		/** A check that refuses the bytes of each text, for its reason. */
 		const refusing = (reasons: Record<string, string>): SecretCheck => ({
 			carries: () => false,
 			refused: (node) =>
@@ -1129,7 +1073,6 @@ describe("a view's pending changes", () => {
 			moved: () => undefined,
 			checking: () => false,
 		});
-		/** The boundary's plan under `check`: the paths it publishes, and why each it refused stays pending. */
 		const planned = (check: SecretCheck) => {
 			const plan = f.plan(check);
 			const refused = Object.fromEntries(plan.refused.map((r) => [r.path, r.reason]));
@@ -1139,19 +1082,14 @@ describe("a view's pending changes", () => {
 		};
 		const waits = (reason: string, but: readonly string[]) =>
 			Object.fromEntries(inGit.filter((p) => !but.includes(p)).map((p) => [p, reason]));
-		// One object refused for its bytes: everything else changed in its git directory waits for it, its folder, the
-		// other objects, the worktree's log and index, and the removals of the pack and of the worktree's MERGE_HEAD; the
-		// rest publishes.
 		expect(planned(refusing({ "a blob with the value": CARRIES }))).toEqual({
 			units: [...outside].sort(),
 			refused: { ...waits(WAITS_FOR_REFUSED, [carrier]), [carrier]: CARRIES },
 		});
-		// One not checked: the rest waits for that, and says so.
 		expect(planned(refusing({ "an object not read": UNCHECKED }))).toEqual({
 			units: [...outside].sort(),
 			refused: { ...waits(WAITS_FOR_UNCHECKED, [unread]), [unread]: UNCHECKED },
 		});
-		// Both, in either order: the rest waits for a value.
 		expect(planned(refusing({ "a blob with the value": CARRIES, "an object not read": UNCHECKED }))).toEqual({
 			units: [...outside].sort(),
 			refused: { ...waits(WAITS_FOR_REFUSED, [carrier, unread]), [carrier]: CARRIES, [unread]: UNCHECKED },
@@ -1160,7 +1098,6 @@ describe("a view's pending changes", () => {
 			units: [...outside].sort(),
 			refused: { ...waits(WAITS_FOR_REFUSED, [carrier, unread]), [carrier]: UNCHECKED, [unread]: CARRIES },
 		});
-		// The plan names the code area held, and what it waits for: a git lease there publishes nothing either.
 		expect(f.plan(refusing({ "a blob with the value": CARRIES })).gitHeld).toEqual(
 			new Map([["code/acme/app", WAITS_FOR_REFUSED]]),
 		);
@@ -1168,8 +1105,6 @@ describe("a view's pending changes", () => {
 			new Map([["code/acme/app", WAITS_FOR_UNCHECKED]]),
 		);
 		expect(f.plan(refusing({})).gitHeld).toEqual(new Map());
-		// An object whose check has not ended waits for it, kept, and so does the rest of its git directory, as the check
-		// may yet refuse it: waiting, not refused, and no code area held (a later boundary publishes it, or holds it).
 		const running: SecretCheck = { ...refusing({}), checking: (_node, path) => path === unread };
 		const whileChecking = f.plan(running);
 		expect(Object.fromEntries(whileChecking.waiting.map((w) => [w.path, w.reason]))).toEqual({
@@ -1180,8 +1115,6 @@ describe("a view's pending changes", () => {
 		expect(whileChecking.refused).toEqual([]);
 		expect(whileChecking.gitHeld).toEqual(new Map());
 		expect(whileChecking.units.flatMap((u) => u.paths).sort()).toEqual([...outside].sort());
-		// An unrelated save while the git directory stays held: what is outside it publishes, and its removals stay the
-		// view's, still not shown and still held back (the pack, the worktree's MERGE_HEAD).
 		const check = refusing({ "a blob with the value": CARRIES });
 		f.publish(check);
 		expect([...f.view.removed().keys()].sort()).toEqual([pack, `${own}/MERGE_HEAD`].sort());
@@ -1191,8 +1124,6 @@ describe("a view's pending changes", () => {
 			units: [],
 			refused: { ...waits(WAITS_FOR_REFUSED, [carrier]), [carrier]: CARRIES },
 		});
-		// The way out (git's prune) removes the refused object: the rest is then published, the removals too, and the
-		// folder is what the view shows.
 		f.view.unlink(carrier);
 		expect(planned(check)).toEqual({ units: inGit.filter((p) => p !== carrier).sort(), refused: {} });
 		f.publish(check);
@@ -1219,7 +1150,6 @@ describe("a view's pending changes", () => {
 			[stashed]: "an object saved outside a git directory",
 		});
 		const asked: string[] = [];
-		/** A check that refuses each move it is asked about for `reason`, and notes the paths it was asked about. */
 		const moving = (reason: string | undefined): SecretCheck => ({
 			carries: () => false,
 			refused: () => undefined,
@@ -1231,7 +1161,6 @@ describe("a view's pending changes", () => {
 		});
 		f.view.rename(temporary, object);
 		f.view.rename("docs/a.md", "docs/b.md");
-		// The object's move waits for the check of its bytes as an object; the plain rename asks nothing.
 		const refusing = f.plan(moving(CARRIES));
 		expect(asked).toEqual([object]);
 		expect(refusing.refused).toEqual([{ path: object, reason: CARRIES }]);
@@ -1239,12 +1168,9 @@ describe("a view's pending changes", () => {
 		expect(refusing.gitHeld).toEqual(new Map([["code/acme/app", WAITS_FOR_REFUSED]]));
 		expect(refusing.units.flatMap((u) => u.paths)).toEqual(["docs/b.md"]);
 		expect(f.plan(moving(UNCHECKED)).refused).toEqual([{ path: object, reason: UNCHECKED }]);
-		// Checked clean, it publishes as the move it is.
 		const passing = f.plan(moving(undefined));
 		expect(passing.refused).toEqual([]);
 		expect(passing.units.flatMap((u) => u.paths).sort()).toEqual([object, "docs/b.md"]);
-		// A folder moved so that a file it holds gets a git form is not checked file by file: refused as not checked, and
-		// the rest of its git directory waits for it.
 		f.view.rename("docs/22", `${repo}/objects/22`);
 		const folder = f.plan(moving(undefined));
 		expect(Object.fromEntries(folder.refused.map((r) => [r.path, r.reason]))).toEqual({
@@ -1254,13 +1180,11 @@ describe("a view's pending changes", () => {
 		expect(folder.keep.has(`${repo}/objects/22`)).toBe(true);
 		expect(folder.gitHeld).toEqual(new Map([["code/acme/app", WAITS_FOR_UNCHECKED]]));
 		expect(folder.units.flatMap((u) => u.paths)).toEqual(["docs/b.md"]);
-		// With no check (an office desktop's view), every move publishes as before.
 		expect(f.plan().refused).toEqual([]);
 	});
 });
 
 describe("a view's links (protocol 4)", () => {
-	/** No live version replaced: `J` from a version the view no longer serves. */
 	const none = () => undefined;
 
 	it("shows a new link at once with its target, and publishes it as a symlink of an absent path", () => {
@@ -1271,10 +1195,8 @@ describe("a view's links (protocol 4)", () => {
 		refused(() => f.view.symlink("docs/latest", "v2.md"), "EXISTS");
 		refused(() => f.view.mkdir("docs/latest"), "EXISTS");
 		refused(() => f.view.openWrite("docs/latest", { create: true, exclusive: false, truncate: true }), "EXISTS");
-		// A link is never followed: nothing is below one.
 		refused(() => f.view.mkdir("docs/latest/x"), "NOT_A_FOLDER");
 		expect(f.view.get("docs/latest/x")).toBeUndefined();
-		// Below protocol 4 a listing leaves it out.
 		const page = f.view.children("docs", undefined, 100, false);
 		expect(typeof page === "object" && page.entries.map((e) => e.name)).toEqual(["v1.md"]);
 		expect(f.publish()).toEqual([{ op: "symlink", path: "docs/latest", target: "v1.md" }]);
@@ -1858,5 +1780,80 @@ describe("a view's links (protocol 4)", () => {
 		f.view.unlink("small/b.txt");
 		f.view.rmdir("small");
 		expect(f.view.get("small")).toBeUndefined();
+	});
+
+	it("increments PendingView.mutationSeq on every mutation and scopes gitAreaHeld identically to planBoundary", () => {
+		const f = setup({
+			"live.txt": "hello",
+			"dir/inner.txt": "in",
+			code: null,
+			"code/acme": null,
+			"code/acme/app": null,
+			"code/acme/app/repo.git": null,
+			"code/acme/app/repo.git/objects": null,
+			"code/acme/app/repo.git/objects/00": null,
+			"code/acme/app/worktrees": null,
+			"code/acme/app/worktrees/w1": null,
+		});
+		let seq = f.view.mutationSeq;
+		const expectBump = () => {
+			expect(f.view.mutationSeq).toBeGreaterThan(seq);
+			seq = f.view.mutationSeq;
+		};
+		const opened = f.view.openWrite("live.txt", { create: false, exclusive: false, truncate: false });
+		expectBump();
+		f.view.abandon(opened.handle);
+		expectBump();
+		f.view.unlink("dir/inner.txt");
+		expectBump();
+		f.view.rmdir("dir");
+		expectBump();
+		f.view.setExecutable("live.txt", true);
+		expectBump();
+		f.view.symlink("sym.txt", "live.txt");
+		expectBump();
+		write(f.view, "dropme.txt", "x");
+		expectBump();
+		f.view.drop(["dropme.txt"]);
+		expectBump();
+		f.view.rebind(
+			() => f.tree(),
+			() => 1,
+		);
+		expectBump();
+
+		const worktreeSecret = "code/acme/app/worktrees/w1/secret.txt";
+		write(f.view, worktreeSecret, "secret-outside");
+		const checkOutside: SecretCheck = {
+			carries: () => false,
+			refused: (node) => (f.view.pathOf(node) === worktreeSecret ? CARRIES : undefined),
+			moved: () => undefined,
+			checking: () => false,
+		};
+		expect(gitAreaHeld(f.view, "code/acme/app", checkOutside)).toBeUndefined();
+		expect(f.plan(checkOutside).gitHeld.get("code/acme/app")).toBeUndefined();
+
+		const gitObj = `code/acme/app/repo.git/objects/00/${"a".repeat(38)}`;
+		write(f.view, gitObj, "obj");
+		const checkUnchecked: SecretCheck = {
+			carries: () => false,
+			refused: (node) => (f.view.pathOf(node) === gitObj ? UNCHECKED : undefined),
+			moved: () => undefined,
+			checking: () => false,
+		};
+		expect(gitAreaHeld(f.view, "code/acme/app", checkUnchecked)).toBe(WAITS_FOR_UNCHECKED);
+		expect(f.plan(checkUnchecked).gitHeld.get("code/acme/app")).toBe(WAITS_FOR_UNCHECKED);
+
+		const checkCarries: SecretCheck = {
+			carries: () => false,
+			refused: (node) => (f.view.pathOf(node) === gitObj ? CARRIES : undefined),
+			moved: () => undefined,
+			checking: () => false,
+		};
+		expect(gitAreaHeld(f.view, "code/acme/app", checkCarries)).toBe(WAITS_FOR_REFUSED);
+		expect(f.plan(checkCarries).gitHeld.get("code/acme/app")).toBe(WAITS_FOR_REFUSED);
+
+		f.view.clear();
+		expectBump();
 	});
 });

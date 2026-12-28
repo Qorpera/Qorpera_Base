@@ -413,6 +413,14 @@ describe("names", () => {
 });
 
 describe("agent.md", () => {
+	it.each([
+		["gpt-6.3-astra", "gpt-6.3-astra"],
+		["gpt-6.2-sol", "gpt-6.2-sol"],
+		["gpt-6-astra", "gpt-6.3-astra"],
+	])("reads %s as %s", (model, expected) => {
+		expect(ok("QorperaOS/agents/a/agent.md", agentFields({ model }))).toMatchObject({ model: expected });
+	});
+
 	it("reads the settings and the instructions", () => {
 		expect(ok("QorperaOS/agents/anna-berg/agent.md", agentText)).toEqual({
 			kind: "agent",
@@ -1408,6 +1416,11 @@ describe("connections, rules, todos and worker files", () => {
 			expect(ok(PATH, text)).toEqual({ kind: "worker-brief", ...coding });
 			const followed = appendWorkerFollowUp(PATH, text, "Fix the test too.", "2026-10-03T09:00:00Z");
 			expect(ok(PATH, followed)).toMatchObject({ harness: "codex", repository: coding.repository, followUps: 1 });
+			expect(ok(PATH, writeWorkerBriefFile({ ...coding, harness: "gemini" }))).toMatchObject({
+				species: "coding",
+				harness: "gemini",
+				repository: coding.repository,
+			});
 			// An in-house brief's parse has no such keys.
 			expect(Object.keys(ok(PATH, writeWorkerBriefFile(brief)) as object)).not.toContain("harness");
 			const head = (lines: string) =>
@@ -2735,10 +2748,14 @@ describe("companyStateSeedTree", () => {
 		});
 		const agent = tree.find((entry) => entry.path === "QorperaOS/agents/co-founder/agent.md")?.text ?? "";
 		expect(agent).toContain("Populate Identity (identity/) first");
+		expect(agent).toContain("active Interfaces hold the live essence of the company");
+		expect(agent).not.toContain("QorperaOS/vision/vision.md");
 		expect(agent).not.toContain("Hire owners when the work needs them");
 		expect(agent).not.toContain("sections.md");
 		const todo = tree.find((entry) => entry.path === "QorperaOS/agents/co-founder/todos/start-with-the-founders.md");
 		expect(todo?.text).toContain("Identity exploration");
+		expect(todo?.text).toContain("surfaces/strategy");
+		expect(todo?.text).not.toContain("QorperaOS/vision/vision.md");
 		const brief = tree.find((entry) => entry.path === "identity/brief.md")?.text ?? "";
 		expect(brief).toContain("# Thetaband — Identity");
 		expect(brief).toContain("Calm wearable EEG headband for deep rest.");
@@ -2747,5 +2764,27 @@ describe("companyStateSeedTree", () => {
 		const tokensCss = tree.find((entry) => entry.path === "identity/tokens.css")?.text ?? "";
 		expect(tokensCss).toContain("--q-color-accent: #2563eb;");
 		expect(tokensCss).toContain("--brand-accent: #2563eb;");
+	});
+
+	it("reports disallowed check_* routine keys once without a duplicate unknown_key error", () => {
+		const source = [
+			"---",
+			`id: ${ID}`,
+			"title: Health check",
+			"status: active",
+			"when: every",
+			"minutes: 30",
+			"check_url: https://example.com/health",
+			"check_timeout_ms: 5000",
+			"---",
+			"Check service health.",
+		].join("\n");
+		const parsed = parseCompanyStateFile("QorperaOS/agents/nora/routines/health.md", source);
+		expect(parsed?.ok).toBe(false);
+		if (!parsed || parsed.ok) throw new Error("expected invalid routine");
+		expect(parsed.problems).toEqual([
+			{ line: 7, key: "check_url", code: "value", message: "check_url requires check_kind" },
+			{ line: 8, key: "check_timeout_ms", code: "value", message: "check_timeout_ms requires check_kind" },
+		]);
 	});
 });

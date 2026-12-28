@@ -1,4 +1,4 @@
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { isIP } from "node:net";
 import {
@@ -10,7 +10,7 @@ import {
 	parseNativeAccountRefreshDescription,
 	parseNativeAccountRefreshRequest,
 } from "@qorpera/cloud-client/native-account-refresh";
-import type { JsonValue } from "@qorpera/contracts";
+import { isUuidAnyCase, type JsonValue, parseRecord, UUID_ANY_CASE_PATTERN as UUID_PATTERN } from "@qorpera/contracts";
 import {
 	CLOUD_AGENT_NO_FINAL_SEND_CODE,
 	CloudAgentNoFinalSend,
@@ -30,7 +30,8 @@ import {
 	cloudPostgrestError,
 } from "./cloud-control-errors.ts";
 import { geminiProviderDiagnostic, geminiProviderFailureCode } from "./cloud-gemini-tool-session.ts";
-import { nativeRuntimeFailureMetadata } from "./cloud-native-failure.ts";
+import { bearerTokenMatches, readBoundedJsonBody } from "./cloud-http-server-kit.ts";
+import { nativeRuntimeFailureCode, nativeRuntimeFailureMetadata } from "./cloud-native-failure.ts";
 import {
 	isNativeHostPublishableKey,
 	NativeHostCredentialError,
@@ -73,7 +74,6 @@ const EXECUTION_SCHEMA = "qorpera.native-company-execution/v1";
 const CANCEL_SCHEMA = "qorpera.native-provider-cancel/v1";
 const EXECUTE_KEEPALIVE_MS = 60_000;
 const RESULT_SCHEMA = "qorpera.native-provider-result/v1";
-const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 const MAX_REQUEST_BYTES = 256 * 1024;
 const MAX_CAPSULE_BYTES = 64 * 1024 * 1024 + 1024 * 1024;
@@ -93,13 +93,8 @@ function nativeCloudBaseUrl(value: string): URL {
 	return url;
 }
 
-function record(value: unknown, label: string): Record<string, unknown> {
-	if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`${label} is invalid`);
-	return value as Record<string, unknown>;
-}
-
-function uuid(value: unknown, label: string): string {
-	if (typeof value !== "string" || !UUID_PATTERN.test(value)) throw new Error(`${label} is invalid`);
+function serviceUuid(value: unknown, label: string): string {
+	if (!isUuidAnyCase(value)) throw new Error(`${label} is invalid`);
 	return value;
 }
 
@@ -111,7 +106,7 @@ function text(value: unknown, label: string, maximum = 512): string {
 }
 
 function nullableUuid(value: unknown, label: string): string | undefined {
-	return value === null || value === undefined ? undefined : uuid(value, label);
+	return value === null || value === undefined ? undefined : serviceUuid(value, label);
 }
 
 function nullableText(value: unknown, label: string, maximum = 512): string | undefined {
@@ -142,8 +137,6 @@ function internalRejectionCategory(error: unknown): string {
 	return "unknown";
 }
 
-// The diagnostics this service passes on verbatim: closed lists only, so the
-// log line and the runner's code are a fixed vocabulary by construction.
 const MOUTH_STATE = / \[mouth=(?:uninitialized|initialized|ready|send-unconfirmed|delivered)\]$/;
 const HARNESS_UNAVAILABLE =
 	"authentication|model|provider allowance|provider capacity|provider context|provider network|provider policy|local sandbox|provider request|provider authorization|provider tool schema|harness configuration|harness internal|public message transport";
@@ -157,30 +150,20 @@ const EXECUTION_STAGE_FAILED =
 	/^Native provider execution (initial-authority-validation|temporary-workspace|credential-download|credential-opening|harness-execution|completion-authority-validation|credential-sealing|credential-upload|authority-monitor|cleanup|internal-completion) stage failed(?: \((storage-budget|unsupported-entry|invalid-path|symbolic-link|filesystem-(?:not-found|permission|read-only|layout)|resource-(?:capacity|file-descriptors|memory)|process-pipe|cancelled|timeout|unknown)\))?$/;
 const HARNESS_OUTPUT_LIMIT = "Provider harness output exceeded its byte limit";
 
-/** The fixed code a failed request carries back to the runner: the coding
- * runtime's own code (e.g. CODING_TURN_ENDED_WITHOUT_SUBMISSION) or the company
- * runtime's for a turn that ended without the final send it owed
- * (CLOUD_AGENT_NO_FINAL_SEND_CODE), also when the host wrapped it as a cause,
- * else its native stage and category, else a
- * diagnostic from the closed lists above, else UNCLASSIFIED. Never free text.
- * Each segment stays under 43 characters, so the runner's token redaction never
- * cuts it. */
 export function nativeProviderFailureCode(error: unknown): string {
 	const fits = (code: string) => /^[A-Z][A-Z0-9_]{0,41}(:[A-Z0-9][A-Z0-9_]{0,41})?$/.test(code);
 	const upper = (value: string) => value.toUpperCase().replace(/[^A-Z0-9]+/g, "_");
 	const coded = (code: string) => (fits(code) ? code : "UNCLASSIFIED");
-	// Only the coding runtime's own codes pass; other upper-case text is not vetted. The host
-	// wraps every harness failure (safeHarnessExecutionFailure), so the code is usually a cause.
 	if (error instanceof NativeHostCredentialError) return error.code;
 	let current = error;
 	for (let depth = 0; depth < 8 && current instanceof Error; depth++) {
 		const own = codingErrorCode(current);
 		if (own.startsWith("CODING_") && fits(own)) return own;
-		// By its type, never by its text: the stage and category it also carries (public-completion, unknown) said
-		// only that something at the run's end went wrong, and read as a refused step (10 November 2026).
 		if (current instanceof CloudAgentNoFinalSend) return CLOUD_AGENT_NO_FINAL_SEND_CODE;
 		current = current.cause;
 	}
+	const namedCode = nativeRuntimeFailureCode(error);
+	if (namedCode) return namedCode;
 	const geminiCode = geminiProviderFailureCode(error);
 	if (geminiCode) return coded(geminiCode);
 	const failure = nativeRuntimeFailureMetadata(error);
@@ -198,8 +181,6 @@ export function nativeProviderFailureCode(error: unknown): string {
 function safeRequestDiagnostic(error: unknown): string {
 	const failure = nativeRuntimeFailureMetadata(error);
 	const gemini = geminiProviderDiagnostic(error);
-	// Codex's error discriminant, as a fixed name, goes to this journal line only: the stored code keeps its two parts,
-	// which the runner and older runners check exactly (bridgeRefusalCode).
 	if (failure)
 		return `Native provider execution failed (stage=${failure.stage}, category=${failure.category}${failure.codexError === null ? "" : `, codexError=${failure.codexError}`}${gemini ? `, ${gemini}` : ""})`;
 	if (gemini) return `Gemini provider execution failed (${gemini})`;
@@ -255,14 +236,14 @@ function parseProvider(value: unknown): "openai" | "anthropic" {
 }
 
 function parseLogin(value: unknown): NativeProviderLoginRequest {
-	const input = record(value, "Native login request");
+	const input = parseRecord(value, "Native login request");
 	if (input.schema !== LOGIN_SCHEMA || !TOKEN_PATTERN.test(String(input.login_capability))) {
 		throw new Error("Native login request is invalid");
 	}
 	return {
-		loginId: uuid(input.login_id, "Native login id"),
-		clientConnectionId: uuid(input.client_connection_id, "Native client connection id"),
-		computeIdentityId: uuid(input.compute_identity_id, "Native compute identity id"),
+		loginId: serviceUuid(input.login_id, "Native login id"),
+		clientConnectionId: serviceUuid(input.client_connection_id, "Native client connection id"),
+		computeIdentityId: serviceUuid(input.compute_identity_id, "Native compute identity id"),
 		...ownership(
 			input.compute_identity_ownership_kind,
 			input.compute_identity_owner_user_id,
@@ -276,10 +257,10 @@ function parseLogin(value: unknown): NativeProviderLoginRequest {
 }
 
 function parseExecution(value: unknown): NativeCompanyExecutionRequest {
-	const input = record(value, "Native execution request");
+	const input = parseRecord(value, "Native execution request");
 	if (input.schema !== EXECUTION_SCHEMA) throw new Error("Native execution schema is invalid");
-	const authority = record(input.authority, "Native execution authority");
-	const job = record(input.job, "Native execution job");
+	const authority = parseRecord(input.authority, "Native execution authority");
+	const job = parseRecord(input.job, "Native execution job");
 	if (
 		authority.authentication_mode !== "native_subscription" ||
 		Object.keys(input).some((key) => !["schema", "authority", "job", "native_host"].includes(key)) ||
@@ -292,21 +273,21 @@ function parseExecution(value: unknown): NativeCompanyExecutionRequest {
 	const model = text(authority.model, "Native execution model", 160);
 	return {
 		authority: {
-			leaseId: uuid(authority.lease_id, "Native lease id"),
-			runId: uuid(authority.run_id, "Native run id"),
-			credentialCapsuleId: uuid(authority.credential_capsule_id, "Native capsule id"),
+			leaseId: serviceUuid(authority.lease_id, "Native lease id"),
+			runId: serviceUuid(authority.run_id, "Native run id"),
+			credentialCapsuleId: serviceUuid(authority.credential_capsule_id, "Native capsule id"),
 			encryptedCapsuleReference: text(authority.encrypted_capsule_reference, "Native capsule reference"),
 			attestationPolicySha256: text(authority.attestation_policy_sha256, "Native attestation hash", 64),
-			computeIdentityId: uuid(authority.compute_identity_id, "Native compute identity id"),
-			runnerId: uuid(authority.runner_id, "Native runner id"),
-			assignmentId: uuid(authority.assignment_id, "Native assignment id"),
+			computeIdentityId: serviceUuid(authority.compute_identity_id, "Native compute identity id"),
+			runnerId: serviceUuid(authority.runner_id, "Native runner id"),
+			assignmentId: serviceUuid(authority.assignment_id, "Native assignment id"),
 			provider: parseProvider(authority.provider),
 			nativeHarness: parseHarness(authority.native_harness),
 			model,
 			expiresAt: new Date(text(authority.expires_at, "Native authority expiry", 64)).toISOString(),
 		},
 		job: {
-			jobId: uuid(job.job_id, "Native job id"),
+			jobId: serviceUuid(job.job_id, "Native job id"),
 			jobType: "agent_turn" as const,
 			requiredCapability: "agent_turn" as const,
 			attemptCount: job.attempt_count as number,
@@ -316,15 +297,12 @@ function parseExecution(value: unknown): NativeCompanyExecutionRequest {
 	};
 }
 
-/** G2-2: what a company execution brings for the native host's calls through qorpera_native_host_call (the runner job's
- * lease token and the publishable key). Kept apart from the request, which the host, the runtime and its tool sessions
- * pass on; read only by the dispatch, never logged. */
 function parseNativeHostCredential(value: unknown): NativeHostJobCredential | undefined {
-	const input = record(value, "Native execution request");
+	const input = parseRecord(value, "Native execution request");
 	if (input.schema !== "qorpera.native-company-execution/v1") return undefined;
-	const job = record(input.job, "Native execution job");
+	const job = parseRecord(input.job, "Native execution job");
 	if (job.lease_token === undefined && input.native_host === undefined) return undefined;
-	const nativeHost = record(input.native_host, "Native host credential");
+	const nativeHost = parseRecord(input.native_host, "Native host credential");
 	if (
 		typeof job.lease_token !== "string" ||
 		!TOKEN_PATTERN.test(job.lease_token) ||
@@ -344,14 +322,9 @@ function parseNativeHostCredential(value: unknown): NativeHostJobCredential | un
 }
 
 function tokenMatches(expected: string, authorization: string | undefined): boolean {
-	if (!authorization?.startsWith("Bearer ")) return false;
-	const left = Buffer.from(expected, "utf-8");
-	const right = Buffer.from(authorization.slice("Bearer ".length), "utf-8");
-	return left.byteLength === right.byteLength && timingSafeEqual(left, right);
+	return bearerTokenMatches(expected, authorization);
 }
 
-// Uncapped by default (founder decision 2026-09-02): the schema maximum per
-// connection. The provider's own quota is the real ceiling.
 const DEFAULT_CONNECTION_CONCURRENCY = 64;
 
 function sourceMatches(expected: string | undefined, remoteAddress: string | undefined): boolean {
@@ -381,9 +354,6 @@ export class SupabaseNativeProviderControlPlane
 		this.#rpcUrl = url.href;
 		this.#serviceKey = serviceKey;
 		this.#fetch = fetchImplementation;
-		// Contract section 17 (amended 2026-09-01): a connection sponsors several
-		// concurrent runs under a configurable policy, uncapped by default. The
-		// cloud still bounds the consented value by the global provider policy.
 		const concurrency = policy?.connectionConcurrency ?? DEFAULT_CONNECTION_CONCURRENCY;
 		if (!Number.isSafeInteger(concurrency) || concurrency < 1 || concurrency > 64)
 			throw new Error("Native connection concurrency policy is invalid");
@@ -392,7 +362,7 @@ export class SupabaseNativeProviderControlPlane
 			throw new Error("Native identity generation is invalid");
 		this.#identityEpoch = identityEpoch
 			? {
-					computeIdentityId: uuid(identityEpoch.computeIdentityId, "Native local identity id"),
+					computeIdentityId: serviceUuid(identityEpoch.computeIdentityId, "Native local identity id"),
 					epoch: identityEpoch.epoch,
 				}
 			: undefined;
@@ -414,12 +384,10 @@ export class SupabaseNativeProviderControlPlane
 		);
 		if (!Array.isArray(result) || result.length > 64) throw new Error("Native account refresh list is invalid");
 		return result.map((entry) => {
-			const value = record(entry, "Native account refresh");
+			const value = parseRecord(entry, "Native account refresh");
 			if (!Number.isSafeInteger(value.connection_version) || (value.connection_version as number) < 1)
 				throw new Error("Native account connection version is invalid");
-			const capsuleId = uuid(value.credential_capsule_id, "Native account capsule id");
-			// A login kept by the vault (`model-login/<login id>`, Stateless Compute step 1) is listed
-			// too; the host leaves its usage check to the vault.
+			const capsuleId = serviceUuid(value.credential_capsule_id, "Native account capsule id");
 			const reference = value.encrypted_capsule_reference;
 			if (
 				typeof reference !== "string" ||
@@ -428,7 +396,7 @@ export class SupabaseNativeProviderControlPlane
 			)
 				throw new Error("Native account capsule reference is invalid");
 			return {
-				connectionId: uuid(value.connection_id, "Native account connection id"),
+				connectionId: serviceUuid(value.connection_id, "Native account connection id"),
 				connectionVersion: value.connection_version as number,
 				capsuleId,
 				encryptedCapsuleReference: reference,
@@ -501,7 +469,7 @@ export class SupabaseNativeProviderControlPlane
 		capability: string,
 		signal?: AbortSignal,
 	): Promise<NativeProviderLoginDescription> {
-		const value = record(
+		const value = parseRecord(
 			await this.#rpc(
 				"qorpera_describe_native_provider_login",
 				{
@@ -513,10 +481,10 @@ export class SupabaseNativeProviderControlPlane
 			"Native login description",
 		);
 		return {
-			loginId: uuid(value.login_id, "Native login id"),
-			profileId: uuid(value.profile_id, "Native login profile id"),
-			clientConnectionId: uuid(value.client_connection_id, "Native client connection id"),
-			computeIdentityId: uuid(value.compute_identity_id, "Native compute identity id"),
+			loginId: serviceUuid(value.login_id, "Native login id"),
+			profileId: serviceUuid(value.profile_id, "Native login profile id"),
+			clientConnectionId: serviceUuid(value.client_connection_id, "Native client connection id"),
+			computeIdentityId: serviceUuid(value.compute_identity_id, "Native compute identity id"),
 			...ownership(
 				value.compute_identity_ownership_kind,
 				value.compute_identity_owner_user_id,
@@ -557,7 +525,7 @@ export class SupabaseNativeProviderControlPlane
 	async validateExecution(request: NativeCompanyExecutionRequest, signal?: AbortSignal): Promise<void> {
 		if (!this.#identityEpoch || this.#identityEpoch.computeIdentityId !== request.authority.computeIdentityId)
 			throw new Error("Native host has no matching local identity generation");
-		const result = record(
+		const result = parseRecord(
 			await this.#rpc(
 				"qorpera_validate_native_provider_execution_lease",
 				{
@@ -708,14 +676,10 @@ export class SupabaseNativeProviderControlPlane
 					redirect: "error",
 					signal: requestSignal,
 				}).catch((error: unknown) => {
-					// No answer at all: a lost connection, which an idempotent read may ask again.
 					if (requestSignal.aborted) throw error;
 					throw new CloudRuntimeDiagnosticError("transport_unavailable", "Native control-plane RPC failed");
 				});
 				if (!response.ok) {
-					// Control calls (4 Oct 2026): a refusal the database raised stays a refusal; a lost or late answer (a
-					// 5xx with no SQLSTATE, PostgREST's connection errors, a timeout or serialization SQLSTATE) is
-					// transient; anything else fails as before.
 					const text = await cloudControlErrorBody(response);
 					let error: { code: string; message: string } | undefined;
 					try {
@@ -729,8 +693,6 @@ export class SupabaseNativeProviderControlPlane
 							error.message,
 							`Native control-plane RPC failed (${response.status})`,
 						);
-					// A lost answer whose statement ended (a lock or statement timeout) or never began (PostgREST's pool
-					// wait): a call that takes the run's row may be asked again without waiting out the copy (item 7).
 					if (error && cloudControlTransientCode(error.code) && cloudControlEndedCode(error.code))
 						throw new CloudControlRpcEnded(`Native control-plane RPC failed (${response.status})`);
 					if (
@@ -755,7 +717,6 @@ export class SupabaseNativeProviderControlPlane
 					while (true) {
 						requestSignal.throwIfAborted();
 						const next = await reader.read().catch((error: unknown) => {
-							// The connection ended mid-answer: a lost answer, like a failed fetch (control calls).
 							if (requestSignal.aborted) throw error;
 							throw new CloudRuntimeDiagnosticError("transport_unavailable", "Native control-plane RPC failed");
 						});
@@ -778,9 +739,6 @@ export class SupabaseNativeProviderControlPlane
 	}
 }
 
-/** The identity's credential capsules in Storage (bucket qorpera-native-compute-capsules, `<capsule id>.capsule`). Its
- * fetch is the native host's NativeHostDispatch, which signs each request with the publishable key and the holder's
- * credential (G2-4); the store itself holds no key. */
 export class SupabaseNativeCredentialCapsuleStore implements NativeCredentialCapsuleStore {
 	readonly #objectUrl: string;
 	readonly #fetch: typeof fetch;
@@ -843,6 +801,7 @@ export class HttpNativeProviderHostService {
 	readonly #port: number;
 	readonly #trustedSource?: string;
 	readonly #executions = new Map<string, { controller: AbortController; runId: string; assignmentId: string }>();
+	readonly #inFlight = new Set<Promise<void>>();
 	readonly #dispatch?: NativeHostDispatch;
 	#server?: Server;
 
@@ -887,37 +846,30 @@ export class HttpNativeProviderHostService {
 	}
 
 	async close(): Promise<void> {
-		// Each execution drops its job's credential as it unwinds, after its own cleanup (G2-2).
+		const server = this.#server;
+		this.#server = undefined;
 		for (const { controller } of this.#executions.values())
 			controller.abort(new Error("Native provider host stopped"));
 		this.#executions.clear();
-		const server = this.#server;
-		this.#server = undefined;
-		if (!server) return;
-		const closed = new Promise<void>((resolve, reject) =>
-			server.close((error) => (error ? reject(error) : resolve())),
-		);
-		// Incomplete uploads and stalled clients cannot hold shutdown open or
-		// finish an execution request after the host has stopped accepting work.
-		server.closeAllConnections();
-		await closed;
+		if (server) {
+			const closed = new Promise<void>((resolve, reject) =>
+				server.close((error) => (error ? reject(error) : resolve())),
+			);
+			server.closeAllConnections();
+			await closed;
+		}
+		while (this.#inFlight.size > 0) {
+			await Promise.allSettled([...this.#inFlight]);
+		}
 	}
 
 	async #readBody(request: IncomingMessage): Promise<unknown> {
-		const deadline = setTimeout(() => request.destroy(new Error("Native request body deadline exceeded")), 10_000);
-		const chunks: Buffer[] = [];
-		let length = 0;
-		try {
-			for await (const chunk of request) {
-				const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
-				length += bytes.length;
-				if (length > MAX_REQUEST_BYTES) throw new Error("Native provider request is too large");
-				chunks.push(bytes);
-			}
-			return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks))) as unknown;
-		} finally {
-			clearTimeout(deadline);
-		}
+		return readBoundedJsonBody(request, {
+			maxBytes: MAX_REQUEST_BYTES,
+			timeoutMs: 10_000,
+			timeoutError: "Native request body deadline exceeded",
+			tooLargeError: "Native provider request is too large",
+		});
 	}
 
 	async #handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
@@ -968,45 +920,56 @@ export class HttpNativeProviderHostService {
 				const credential = parseNativeHostCredential(body);
 				if (this.#executions.has(parsed.authority.leaseId))
 					throw new Error("Native execution lease is already active");
-				// The job's credential is held for this execution only and dropped when it ends, so a warm host's
-				// next job cannot use it (G2-2).
 				const releaseCredential = this.#dispatch?.begin(parsed.job.jobId, credential) ?? (() => {});
-				try {
-					const controller = new AbortController();
-					this.#executions.set(parsed.authority.leaseId, {
-						controller,
-						runId: parsed.authority.runId,
-						assignmentId: parsed.authority.assignmentId,
-					});
-					const disconnected = (): void => {
-						if (!response.writableFinished) controller.abort(new Error("Native runner connection closed"));
-					};
-					response.once("close", disconnected);
-					// A run has no deadline (founder, 2026-09-24). Headers go out now and a
-					// newline every minute keeps the runner's HTTP client (whose header and
-					// idle-body timeouts are five minutes) and anything between from giving up.
-					response.writeHead(200, { "content-type": "application/json" });
-					response.flushHeaders();
-					const keepalive = setInterval(() => {
-						if (!response.destroyed && !response.writableEnded) response.write("\n");
-					}, EXECUTE_KEEPALIVE_MS);
-					keepalive.unref();
+				let executeValue: JsonValue | undefined;
+				let executeError: unknown;
+				let hasExecuteError = false;
+				const tracked = (async () => {
 					try {
-						value = {
-							schema: RESULT_SCHEMA,
-							lease_id: parsed.authority.leaseId,
-							result: await this.#host.execute(parsed, controller.signal),
+						const controller = new AbortController();
+						this.#executions.set(parsed.authority.leaseId, {
+							controller,
+							runId: parsed.authority.runId,
+							assignmentId: parsed.authority.assignmentId,
+						});
+						const disconnected = (): void => {
+							if (!response.writableFinished) controller.abort(new Error("Native runner connection closed"));
 						};
+						response.once("close", disconnected);
+						response.writeHead(200, { "content-type": "application/json" });
+						response.flushHeaders();
+						const keepalive = setInterval(() => {
+							if (!response.destroyed && !response.writableEnded) response.write("\n");
+						}, EXECUTE_KEEPALIVE_MS);
+						keepalive.unref();
+						try {
+							executeValue = {
+								schema: RESULT_SCHEMA,
+								lease_id: parsed.authority.leaseId,
+								result: await this.#host.execute(parsed, controller.signal),
+							};
+						} finally {
+							clearInterval(keepalive);
+							response.off("close", disconnected);
+							this.#executions.delete(parsed.authority.leaseId);
+						}
+					} catch (error) {
+						executeError = error;
+						hasExecuteError = true;
 					} finally {
-						clearInterval(keepalive);
-						response.off("close", disconnected);
-						this.#executions.delete(parsed.authority.leaseId);
+						releaseCredential();
 					}
+				})();
+				this.#inFlight.add(tracked);
+				try {
+					await tracked;
 				} finally {
-					releaseCredential();
+					this.#inFlight.delete(tracked);
 				}
+				if (hasExecuteError) throw executeError;
+				value = executeValue as JsonValue;
 			} else {
-				const cancel = record(body, "Native provider cancellation");
+				const cancel = parseRecord(body, "Native provider cancellation");
 				if (
 					cancel.schema !== CANCEL_SCHEMA ||
 					Object.keys(cancel).some(
@@ -1015,9 +978,9 @@ export class HttpNativeProviderHostService {
 					(cancel.reason !== "cancelled" && cancel.reason !== "deadline_exceeded")
 				)
 					throw new Error("Native provider cancellation is invalid");
-				const leaseId = uuid(cancel.lease_id, "Native cancellation lease id");
-				const runId = uuid(cancel.run_id, "Native cancellation run id");
-				const assignmentId = uuid(cancel.assignment_id, "Native cancellation assignment id");
+				const leaseId = serviceUuid(cancel.lease_id, "Native cancellation lease id");
+				const runId = serviceUuid(cancel.run_id, "Native cancellation run id");
+				const assignmentId = serviceUuid(cancel.assignment_id, "Native cancellation assignment id");
 				const active = this.#executions.get(leaseId);
 				if (active && (active.runId !== runId || active.assignmentId !== assignmentId))
 					throw new Error("Native cancellation scope differs");
@@ -1028,15 +991,12 @@ export class HttpNativeProviderHostService {
 			response.end(`${JSON.stringify(value)}\n`);
 		} catch (error) {
 			const code = nativeProviderFailureCode(error);
-			// The diagnostic is fixed text or a hash; any token-shaped run (a lease token or bridge credential) is
-			// redacted all the same (G2-2).
 			console.error(
 				`Native provider request rejected: ${safeRequestDiagnostic(error)} [code=${code}]`.replace(
 					/[A-Za-z0-9_-]{43}/g,
 					"[redacted]",
 				),
 			);
-			// An execution already answered 200 with its keepalive; its failure is in the body.
 			const rejected = `${JSON.stringify({ error: "request rejected", code })}\n`;
 			if (!response.destroyed && response.headersSent) response.end(rejected);
 			else if (!response.destroyed)

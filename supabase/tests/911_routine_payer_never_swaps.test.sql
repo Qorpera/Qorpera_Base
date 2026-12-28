@@ -48,9 +48,9 @@ $$;
 -- 0. Privileges: members call the pick and the read; the helpers and the change table are nobody's.
 do $$
 begin
-	if not has_function_privilege('authenticated', 'public.qorpera_set_routine_login(uuid,uuid)', 'execute')
+	if not has_function_privilege('authenticated', 'public.qorpera_set_routine_login(uuid,uuid,boolean)', 'execute')
 		or not has_function_privilege('authenticated', 'public.qorpera_get_routine_payer(uuid)', 'execute')
-		or has_function_privilege('anon', 'public.qorpera_set_routine_login(uuid,uuid)', 'execute')
+		or has_function_privilege('anon', 'public.qorpera_set_routine_login(uuid,uuid,boolean)', 'execute')
 		or has_function_privilege('authenticated', 'public.qorpera_company_state_routine_serves(uuid,uuid,uuid)', 'execute')
 		or has_function_privilege('authenticated',
 			'public.qorpera_record_routine_payer_change(uuid,bigint,uuid,bigint,uuid,bigint,uuid,text)', 'execute')
@@ -146,6 +146,11 @@ begin
 	p := pg_temp.p911_payer(e);
 	perform pg_temp.p911_assert((p ->> 'canPay')::boolean and p ->> 'changeReason' = 'pick'
 		and (p ->> 'since')::timestamptz = c.changed_at, 'the read says since when: ' || p::text);
+	perform pg_temp.fx(format('update public.qorpera_cloud_routines set status = %L, pause_reason = %L where id = %L',
+		'paused', 'provider_refused', e));
+	perform pg_temp.p911_assert(pg_temp.p911_pick('1', e, '70800000-0000-4000-8000-0000000000c1')
+		= '70800000-0000-4000-8000-0000000000c1' and (pg_temp.rt(e)).status = 'active'
+		and (pg_temp.rt(e)).pause_reason is null, 'a pick ends a pause for refused runs');
 end $$;
 
 -- 4. Who may pick what: the member never the owner's login nor, as a contributor, a company account.
@@ -207,6 +212,19 @@ begin
 	perform pg_temp.p911_assert(c.reason = 'save' and c.changed_by_user_id = '70700000-0000-4000-8000-000000000002',
 		'the save is recorded: ' || to_jsonb(c)::text);
 	perform pg_temp.p911_assert(pg_temp.p911_told('1', e) = 1, 'the owner is told');
+end $$;
+
+do $$
+declare e uuid := '91100000-0000-4000-8000-0000000000e4'; c public.qorpera_routine_payer_changes;
+begin
+	perform pg_temp.expect(pg_temp.commit(pg_temp.owner(), 'p911-0008', jsonb_build_array(pg_temp.routine('QorperaOS/agents/nora/routines/handed.md',
+		pg_temp.rparse(e, 'Handed', pg_temp.every())))), 1, 'saved');
+	perform pg_temp.expect(pg_temp.commit(pg_temp.mem(), 'p911-0009', jsonb_build_array(pg_temp.move('QorperaOS/agents/nora/routines/handed.md',
+		'QorperaOS/agents/otto/routines/handed.md'))), 1, 'saved');
+	select * into strict c from public.qorpera_routine_payer_changes where routine_id = e;
+	perform pg_temp.p911_assert(c.reason = 'save' and c.changed_by_user_id = '70700000-0000-4000-8000-000000000002'
+		and (pg_temp.rv(e)).sponsor_binding_id = '70800000-0000-4000-8000-0000000000b2' and pg_temp.p911_told('1', e) = 1,
+		'a handover to another agent that changes the payer is recorded, and the owner told: ' || to_jsonb(c)::text);
 end $$;
 
 -- 8. An agent's routine is prepared only on the login its run pays with.

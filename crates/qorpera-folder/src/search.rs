@@ -1,18 +1,73 @@
 use crate::re::{
-	find_subslice_ascii_icase, fold_char_utf8_len, fold_text, trigrams_of_bytes, ExecScratch, PatternError, Regex,
-	TrigramQuery,
+	find_subslice_ascii_icase, fold_char_utf8_len, fold_text, trigrams_of_bytes, PatternError, Regex, TrigramQuery,
 };
+use memchr::memmem::Finder;
+use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt;
 use std::fs::OpenOptions;
+use std::hash::{BuildHasher, Hasher};
 use std::io::{self, BufWriter, ErrorKind, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
+
+static SEARCH_HASH_SEED: OnceLock<u64> = OnceLock::new();
+
+#[derive(Clone, Default)]
+struct FastSearchBuildHasher;
+
+struct FastSearchHasher {
+	state: u64,
+}
+
+impl BuildHasher for FastSearchBuildHasher {
+	type Hasher = FastSearchHasher;
+
+	#[inline]
+	fn build_hasher(&self) -> Self::Hasher {
+		let seed = *SEARCH_HASH_SEED.get_or_init(|| {
+			use std::collections::hash_map::RandomState;
+			let mut h = RandomState::new().build_hasher();
+			h.write_u64(0x9e37_79b9_7f4a_7c15);
+			h.finish()
+		});
+		FastSearchHasher { state: seed }
+	}
+}
+
+impl Hasher for FastSearchHasher {
+	#[inline]
+	fn write_u32(&mut self, i: u32) {
+		let x = (self.state ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+		self.state = x ^ (x >> 32);
+	}
+
+	#[inline]
+	fn write(&mut self, bytes: &[u8]) {
+		let mut s = self.state;
+		let mut chunks = bytes.chunks_exact(8);
+		for chunk in &mut chunks {
+			let v = u64::from_ne_bytes(chunk.try_into().unwrap());
+			s = (s ^ v).wrapping_mul(0x517c_c1b7_2722_0a95);
+		}
+		for &b in chunks.remainder() {
+			s = (s ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+		}
+		self.state = s ^ (s >> 32);
+	}
+
+	#[inline]
+	fn finish(&self) -> u64 {
+		self.state
+	}
+}
 
 pub const CHUNK_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CHUNKS: usize = 64;
@@ -30,7 +85,7 @@ const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 const INDEX_SHARDS: usize = 16;
 const SMALL_EXACT_TRIGRAM_LIMIT: usize = 32;
 const SMALL_FILE_COLLECT_LIMIT: u64 = 16 * 1024;
-const MEDIUM_FILE_LIMIT: u64 = 256 * 1024;
+const MEDIUM_FILE_LIMIT: u64 = 1024 * 1024;
 const MAX_INVERTED_TRIGRAMS_PER_DOC: usize = 16_384;
 const PREFETCH_BATCH_SIZE: usize = 256;
 const PREFETCH_MAX_FILE_BYTES: u64 = (CHUNK_BYTES as u64) * 2;
@@ -140,7 +195,7 @@ struct LruNode<K, V> {
 }
 
 struct LruShard<K, V> {
-	map: HashMap<K, usize>,
+	map: HashMap<K, usize, FastSearchBuildHasher>,
 	nodes: Vec<Option<LruNode<K, V>>>,
 	free: Vec<usize>,
 	head: usize,
@@ -154,7 +209,7 @@ const NIL: usize = usize::MAX;
 impl<K: Eq + std::hash::Hash + Clone, V: Clone> LruShard<K, V> {
 	fn new(max_bytes: usize) -> Self {
 		Self {
-			map: HashMap::new(),
+			map: HashMap::with_hasher(FastSearchBuildHasher),
 			nodes: Vec::new(),
 			free: Vec::new(),
 			head: NIL,
@@ -340,6 +395,15 @@ impl CompiledTrigramQuery {
 			TrigramQuery::Or(xs) => Self::Or(xs.iter().map(Self::from_query).collect()),
 		}
 	}
+
+	fn matches_sorted_trigrams(&self, tris: &[u32]) -> bool {
+		match self {
+			Self::All => true,
+			Self::Exact { tri, .. } => tris.binary_search(tri).is_ok(),
+			Self::And(xs) => xs.iter().all(|c| c.matches_sorted_trigrams(tris)),
+			Self::Or(xs) => xs.iter().any(|c| c.matches_sorted_trigrams(tris)),
+		}
+	}
 }
 
 #[derive(Clone)]
@@ -401,7 +465,8 @@ struct TrigramBuilder {
 	file_bytes: u64,
 	last2: [u8; 2],
 	have: usize,
-	utf8_tail: Vec<u8>,
+	utf8_tail: [u8; 4],
+	utf8_tail_len: u8,
 	cur_line_bytes: u64,
 	max_line_bytes: u64,
 	long_lines_1m: u32,
@@ -419,7 +484,8 @@ impl TrigramBuilder {
 			file_bytes,
 			last2: [0, 0],
 			have: 0,
-			utf8_tail: Vec::new(),
+			utf8_tail: [0; 4],
+			utf8_tail_len: 0,
 			cur_line_bytes: 0,
 			max_line_bytes: 0,
 			long_lines_1m: 0,
@@ -492,9 +558,14 @@ impl TrigramBuilder {
 		}
 		let mut b0 = self.last2[0];
 		let mut b1 = self.last2[1];
+		let mut seen = [u32::MAX; 512];
 		for &b2 in &bytes[i..] {
 			let tri = ((b0 as u32) << 16) | ((b1 as u32) << 8) | (b2 as u32);
-			self.add_tri(tri);
+			let slot = (tri.wrapping_mul(0x9e37_79b1) >> 23) as usize & 511;
+			if seen[slot] != tri {
+				seen[slot] = tri;
+				self.add_tri(tri);
+			}
 			b0 = b1;
 			b1 = b2;
 		}
@@ -516,10 +587,15 @@ impl TrigramBuilder {
 		}
 		let mut b0 = self.last2[0];
 		let mut b1 = self.last2[1];
+		let mut seen = [u32::MAX; 512];
 		for &raw in &bytes[i..] {
 			let b2 = raw.to_ascii_lowercase();
 			let tri = ((b0 as u32) << 16) | ((b1 as u32) << 8) | (b2 as u32);
-			self.add_tri(tri);
+			let slot = (tri.wrapping_mul(0x9e37_79b1) >> 23) as usize & 511;
+			if seen[slot] != tri {
+				seen[slot] = tri;
+				self.add_tri(tri);
+			}
 			b0 = b1;
 			b1 = b2;
 		}
@@ -528,18 +604,16 @@ impl TrigramBuilder {
 
 	fn push_raw_chunk(&mut self, chunk: &[u8], is_last: bool) {
 		let mut start = 0usize;
-		for (i, &b) in chunk.iter().enumerate() {
-			if b == b'\n' {
-				let line_len = self.cur_line_bytes + (i - start) as u64;
-				if line_len > self.max_line_bytes {
-					self.max_line_bytes = line_len;
-				}
-				if line_len > DEFAULT_LONGEST_LINE as u64 {
-					self.long_lines_1m = self.long_lines_1m.saturating_add(1);
-				}
-				self.cur_line_bytes = 0;
-				start = i + 1;
+		for nl in memchr::memchr_iter(b'\n', chunk) {
+			let line_len = self.cur_line_bytes + (nl - start) as u64;
+			if line_len > self.max_line_bytes {
+				self.max_line_bytes = line_len;
 			}
+			if line_len > DEFAULT_LONGEST_LINE as u64 {
+				self.long_lines_1m = self.long_lines_1m.saturating_add(1);
+			}
+			self.cur_line_bytes = 0;
+			start = nl + 1;
 		}
 		self.cur_line_bytes += (chunk.len() - start) as u64;
 		if is_last && self.cur_line_bytes > 0 {
@@ -552,22 +626,55 @@ impl TrigramBuilder {
 			self.cur_line_bytes = 0;
 		}
 
-		if self.utf8_tail.is_empty() && chunk.is_ascii() {
+		if self.utf8_tail_len == 0 && chunk.is_ascii() {
 			self.push_ascii_folded_bytes(chunk);
 			return;
 		}
-		let combined: Vec<u8>;
-		let data: &[u8] = if self.utf8_tail.is_empty() {
-			chunk
-		} else {
-			combined = [self.utf8_tail.as_slice(), chunk].concat();
-			self.utf8_tail.clear();
-			&combined
-		};
-		let cut = if is_last { data.len() } else { whole_utf8(data) };
-		let head = &data[..cut];
-		if cut < data.len() {
-			self.utf8_tail.extend_from_slice(&data[cut..]);
+		let mut rem = chunk;
+		if self.utf8_tail_len > 0 {
+			let tail_len = self.utf8_tail_len as usize;
+			let lead = self.utf8_tail[0];
+			let expected: usize = if lead >= 0xf0 {
+				4
+			} else if lead >= 0xe0 {
+				3
+			} else if lead >= 0xc0 {
+				2
+			} else {
+				1
+			};
+			let need = expected.saturating_sub(tail_len);
+			let mut take = 0usize;
+			while take < need && take < rem.len() && (rem[take] & 0xc0) == 0x80 {
+				take += 1;
+			}
+			if take == rem.len() && take < need && !is_last {
+				self.utf8_tail[tail_len..tail_len + take].copy_from_slice(&rem[..take]);
+				self.utf8_tail_len = (tail_len + take) as u8;
+				return;
+			}
+			let mut boundary = [0u8; 4];
+			boundary[..tail_len].copy_from_slice(&self.utf8_tail[..tail_len]);
+			boundary[tail_len..tail_len + take].copy_from_slice(&rem[..take]);
+			self.utf8_tail_len = 0;
+			let decoded = String::from_utf8_lossy(&boundary[..tail_len + take]);
+			let folded = fold_text(&decoded);
+			self.push_folded_bytes(folded.as_bytes());
+			rem = &rem[take..];
+		}
+		if rem.is_empty() {
+			return;
+		}
+		if rem.is_ascii() {
+			self.push_ascii_folded_bytes(rem);
+			return;
+		}
+		let cut = if is_last { rem.len() } else { whole_utf8(rem) };
+		let head = &rem[..cut];
+		if cut < rem.len() {
+			let left = rem.len() - cut;
+			self.utf8_tail[..left].copy_from_slice(&rem[cut..]);
+			self.utf8_tail_len = left as u8;
 		}
 		if head.is_ascii() {
 			self.push_ascii_folded_bytes(head);
@@ -642,7 +749,7 @@ const FLAG_GM: u32 = 1 << 7;
 
 struct MediaInternerState {
 	by_str: HashMap<Box<str>, u16>,
-	list: Vec<Arc<str>>,
+	next_id: u16,
 }
 
 struct MediaInterner {
@@ -651,7 +758,7 @@ struct MediaInterner {
 
 impl MediaInterner {
 	fn new() -> Self {
-		Self { inner: Mutex::new(MediaInternerState { by_str: HashMap::new(), list: Vec::new() }) }
+		Self { inner: Mutex::new(MediaInternerState { by_str: HashMap::new(), next_id: 1 }) }
 	}
 
 	fn intern_id(&self, s: &str) -> u16 {
@@ -659,21 +766,13 @@ impl MediaInterner {
 		if let Some(&id) = guard.by_str.get(s) {
 			return id;
 		}
-		if guard.list.len() >= (MEDIA_EXTRA as usize) - 1 {
+		if guard.next_id == MEDIA_EXTRA {
 			return MEDIA_EXTRA;
 		}
-		let id = (guard.list.len() + 1) as u16;
-		guard.list.push(Arc::from(s));
+		let id = guard.next_id;
+		guard.next_id += 1;
 		guard.by_str.insert(Box::from(s), id);
 		id
-	}
-
-	fn resolve(&self, id: u16) -> Option<Arc<str>> {
-		if id == MEDIA_NONE || id == MEDIA_EXTRA {
-			return None;
-		}
-		let guard = self.inner.lock().unwrap();
-		guard.list.get((id - 1) as usize).cloned()
 	}
 }
 
@@ -1117,17 +1216,6 @@ impl<'a> EntryRef<'a> {
 		self.tree.extras[self.raw.extra_idx as usize].media.as_deref()
 	}
 
-	fn media_type(&self, media: &MediaInterner) -> Option<String> {
-		let id = self.raw.media_id();
-		if id == MEDIA_NONE {
-			None
-		} else if id == MEDIA_EXTRA {
-			self.extra_media().map(str::to_string)
-		} else {
-			media.resolve(id).map(|s| s.to_string())
-		}
-	}
-
 	#[inline]
 	fn version_is_empty(&self) -> bool {
 		self.raw.ver_kind() == 0
@@ -1172,15 +1260,20 @@ struct ManifestMeta {
 }
 
 impl ManifestMeta {
-	fn from_manifest(m: &ParsedManifest, media: &MediaInterner) -> Self {
-		let (media_id, media_extra) = match m.media_type.as_deref() {
-			None => (MEDIA_NONE, None),
-			Some(s) => {
-				let id = media.intern_id(s);
-				if id == MEDIA_EXTRA { (id, Some(Arc::from(s))) } else { (id, None) }
-			}
+	fn from_manifest(m: &ParsedManifest) -> Self {
+		let media_extra = if m.media_id == MEDIA_EXTRA {
+			m.media_type.as_deref().map(Arc::from)
+		} else {
+			None
 		};
-		Self { v2: m.v2, file_sha256: m.file_sha256, bytes: m.bytes, media_id, media_extra, executable: m.executable }
+		Self {
+			v2: m.v2,
+			file_sha256: m.file_sha256,
+			bytes: m.bytes,
+			media_id: m.media_id,
+			media_extra,
+			executable: m.executable,
+		}
 	}
 
 	fn matches_entry(&self, entry: EntryRef<'_>) -> bool {
@@ -1237,6 +1330,7 @@ struct ParsedManifest {
 	v2: bool,
 	file_sha256: [u8; 32],
 	bytes: u64,
+	media_id: u16,
 	media_type: Option<String>,
 	executable: Option<bool>,
 	chunks: Vec<ManifestChunk>,
@@ -1373,7 +1467,7 @@ impl PostingList {
 }
 
 struct InvertedBase {
-	postings: HashMap<u32, PostingList>,
+	postings: HashMap<u32, PostingList, FastSearchBuildHasher>,
 	doc_info: Vec<DocInfo>,
 	postings_bytes: usize,
 	extra_doc_info_bytes: usize,
@@ -1392,7 +1486,13 @@ impl InvertedBase {
 		// WHY: live DocInfo slots are charged in TS COMPACT_ENTRY_BYTES (136); charge any dead-slot overflow to InvertedBudget.
 		let extra_doc_info_bytes = doc_count.saturating_sub(live_docs) * std::mem::size_of::<DocInfo>();
 		budget.charge(extra_doc_info_bytes);
-		Self { postings: HashMap::new(), doc_info, postings_bytes: 0, extra_doc_info_bytes, budget }
+		Self {
+			postings: HashMap::with_hasher(FastSearchBuildHasher),
+			doc_info,
+			postings_bytes: 0,
+			extra_doc_info_bytes,
+			budget,
+		}
 	}
 
 	fn try_push_posting(&mut self, tri: u32, doc_id: u32) -> bool {
@@ -1413,7 +1513,7 @@ struct InvertedIndex {
 	base: Arc<InvertedBase>,
 	removed_docs: HashSet<u32>,
 	added_docs: HashMap<u32, DocInfo>,
-	added_postings: HashMap<u32, Vec<u32>>,
+	added_postings: HashMap<u32, Vec<u32>, FastSearchBuildHasher>,
 	delta_bytes: usize,
 	budget: Arc<InvertedBudget>,
 	live_docs: usize,
@@ -1435,7 +1535,7 @@ impl InvertedIndex {
 			base: Arc::new(InvertedBase::with_docs(doc_count, doc_count, budget.clone())),
 			removed_docs: HashSet::new(),
 			added_docs: HashMap::new(),
-			added_postings: HashMap::new(),
+			added_postings: HashMap::with_hasher(FastSearchBuildHasher),
 			delta_bytes: 0,
 			budget,
 			live_docs: doc_count,
@@ -1497,15 +1597,15 @@ fn insert_sorted_posting(list: &mut Vec<u32>, doc_id: u32) -> bool {
 	}
 }
 
-	fn record_doc(&mut self, profile_uuid: [u8; 16], doc_id: u32, mut info: DocInfo, trigrams: Option<&[u32]>) {
+	fn record_doc(&mut self, profile_uuid: [u8; 16], doc_id: u32, mut info: DocInfo, trigrams: Option<&[u32]>) -> Option<u8> {
 		if self.profile_uuid.is_none() {
 			self.profile_uuid = Some(profile_uuid);
 		}
 		if self.profile_uuid != Some(profile_uuid) {
-			return;
+			return None;
 		}
 		if self.doc_info_of(doc_id).kind != DOC_UNINDEXED {
-			return;
+			return None;
 		}
 		if info.kind == DOC_INDEXED {
 			match trigrams {
@@ -1568,6 +1668,7 @@ fn insert_sorted_posting(list: &mut Vec<u32>, doc_id: u32) -> bool {
 		}
 		self.indexed_docs += 1;
 		self.generation = self.generation.wrapping_add(1);
+		Some(info.kind)
 	}
 
 	fn patch_from(&self, removed: &[u32], next_doc_id: u32, live_docs: usize) -> Self {
@@ -1612,6 +1713,7 @@ fn insert_sorted_posting(list: &mut Vec<u32>, doc_id: u32) -> bool {
 	fn compact(&mut self) {
 		let doc_len = (self.next_doc_id as usize).max(self.base.doc_info.len());
 		let mut new_base = InvertedBase::with_docs(doc_len, self.live_docs, self.budget.clone());
+		new_base.postings.reserve(self.base.postings.len() + self.added_postings.len());
 		for (idx, &info) in self.base.doc_info.iter().enumerate() {
 			let doc_id = idx as u32;
 			if !self.removed_docs.contains(&doc_id) {
@@ -1623,28 +1725,10 @@ fn insert_sorted_posting(list: &mut Vec<u32>, doc_id: u32) -> bool {
 				new_base.doc_info[doc_id as usize] = info;
 			}
 		}
-		let mut merged_buf: Vec<u32> = Vec::new();
 		for (&tri, plist) in &self.base.postings {
-			merged_buf.clear();
-			for d in plist.iter() {
-				if !self.removed_docs.contains(&d) {
-					merged_buf.push(d);
-				}
-			}
-			if let Some(added) = self.added_postings.get(&tri) {
-				for &d in added {
-					if !self.removed_docs.contains(&d) {
-						merged_buf.push(d);
-					}
-				}
-				merged_buf.sort_unstable();
-				merged_buf.dedup();
-			}
-			if !merged_buf.is_empty() {
-				let mut np = PostingList::default();
-				for &d in &merged_buf {
-					let _ = np.try_push_monotonic(d);
-				}
+			let added = self.added_postings.get(&tri).map_or(&[][..], Vec::as_slice);
+			let np = encode_merged_postings(plist.iter(), added, &self.removed_docs);
+			if np.count > 0 {
 				let cost = np.bytes.len() + 48;
 				new_base.postings_bytes += cost;
 				new_base.budget.charge(cost);
@@ -1655,19 +1739,12 @@ fn insert_sorted_posting(list: &mut Vec<u32>, doc_id: u32) -> bool {
 			if self.base.postings.contains_key(&tri) {
 				continue;
 			}
-			merged_buf.clear();
-			for &d in added {
-				if !self.removed_docs.contains(&d) {
-					merged_buf.push(d);
-				}
-			}
-			if !merged_buf.is_empty() {
-				merged_buf.sort_unstable();
-				merged_buf.dedup();
-				let mut np = PostingList::default();
-				for &d in &merged_buf {
-					let _ = np.try_push_monotonic(d);
-				}
+			let np = encode_merged_postings(
+				PostingIter { bytes: &[], pos: 0, cur: 0, started: false },
+				added.as_slice(),
+				&self.removed_docs,
+			);
+			if np.count > 0 {
 				let cost = np.bytes.len() + 48;
 				new_base.postings_bytes += cost;
 				new_base.budget.charge(cost);
@@ -1715,34 +1792,133 @@ fn insert_sorted_posting(list: &mut Vec<u32>, doc_id: u32) -> bool {
 		}
 		let mut out = Vec::with_capacity(cap);
 		let has_removed = !self.removed_docs.is_empty();
-		if let Some(plist) = b_opt {
-			if has_removed {
-				for d in plist.iter() {
-					if !self.removed_docs.contains(&d) {
+		match (b_opt, a_opt) {
+			(Some(plist), Some(added)) => {
+				let mut b_iter = plist.iter();
+				let mut b = b_iter.next();
+				let mut ai = 0usize;
+				while let (Some(bd), Some(&ad)) = (b, added.get(ai)) {
+					let d = match bd.cmp(&ad) {
+						Ordering::Less => {
+							b = b_iter.next();
+							bd
+						}
+						Ordering::Greater => {
+							ai += 1;
+							ad
+						}
+						Ordering::Equal => {
+							b = b_iter.next();
+							ai += 1;
+							bd
+						}
+					};
+					if !has_removed || !self.removed_docs.contains(&d) {
 						out.push(d);
 					}
 				}
-			} else {
-				out.extend(plist.iter());
-			}
-		}
-		if let Some(added) = a_opt {
-			let base_len = out.len();
-			if has_removed {
-				for &d in added {
-					if !self.removed_docs.contains(&d) {
-						out.push(d);
+				while let Some(bd) = b {
+					if !has_removed || !self.removed_docs.contains(&bd) {
+						out.push(bd);
+					}
+					b = b_iter.next();
+				}
+				for &ad in &added[ai..] {
+					if !has_removed || !self.removed_docs.contains(&ad) {
+						out.push(ad);
 					}
 				}
-			} else {
-				out.extend_from_slice(added);
 			}
-			if out.len() > base_len && out.len() > 1 {
-				out.sort_unstable();
-				out.dedup();
+			(Some(plist), None) => {
+				if has_removed {
+					for d in plist.iter() {
+						if !self.removed_docs.contains(&d) {
+							out.push(d);
+						}
+					}
+				} else {
+					out.extend(plist.iter());
+				}
 			}
+			(None, Some(added)) => {
+				if has_removed {
+					for &d in added {
+						if !self.removed_docs.contains(&d) {
+							out.push(d);
+						}
+					}
+				} else {
+					out.extend_from_slice(added);
+				}
+			}
+			(None, None) => {}
 		}
 		out
+	}
+
+	fn intersect_trigram_in_place(&self, acc: &mut Vec<u32>, tri: u32) {
+		if acc.is_empty() {
+			return;
+		}
+		let b_opt = self.base.postings.get(&tri);
+		let a_opt = self.added_postings.get(&tri);
+		let est = b_opt.map_or(0, |p| p.count as usize) + a_opt.map_or(0, Vec::len);
+		if est == 0 {
+			acc.clear();
+			return;
+		}
+		// WHY: Trigram prefiltering is a sound superset; skipping ubiquitous lists when acc is tiny avoids scanning tens of thousands of postings.
+		if acc.len() <= 8 && est > 4096 {
+			return;
+		}
+		let min_doc = acc[0];
+		let max_doc = *acc.last().unwrap();
+		let has_removed = !self.removed_docs.is_empty();
+		let mut base_iter = b_opt.filter(|p| p.count > 0 && p.last_doc >= min_doc).map(PostingList::iter);
+		let mut b_cur = base_iter.as_mut().and_then(Iterator::next);
+		let added: &[u32] = a_opt.map_or(&[], Vec::as_slice);
+		let mut a_idx = 0usize;
+		let use_binary_added = acc.len().saturating_mul(8) < added.len();
+		let mut write = 0usize;
+		for read in 0..acc.len() {
+			let target = acc[read];
+			if has_removed && self.removed_docs.contains(&target) {
+				continue;
+			}
+			let mut matched = false;
+			if let Some(ref mut iter) = base_iter {
+				while let Some(bd) = b_cur {
+					if bd < target {
+						b_cur = iter.next();
+					} else {
+						if bd == target {
+							matched = true;
+						}
+						break;
+					}
+				}
+			}
+			if !matched && a_idx < added.len() {
+				if use_binary_added {
+					a_idx += added[a_idx..].partition_point(|&d| d < target);
+				} else {
+					while a_idx < added.len() && added[a_idx] < target {
+						a_idx += 1;
+					}
+				}
+				if a_idx < added.len() && added[a_idx] == target {
+					matched = true;
+				}
+			}
+			if matched {
+				acc[write] = target;
+				write += 1;
+			}
+			if b_cur.map_or(true, |d| d > max_doc) && (a_idx >= added.len() || added[a_idx] > max_doc) {
+				break;
+			}
+		}
+		acc.truncate(write);
 	}
 
 	fn eval_query(&self, q: &CompiledTrigramQuery) -> Option<Vec<u32>> {
@@ -1750,23 +1926,44 @@ fn insert_sorted_posting(list: &mut Vec<u32>, doc_id: u32) -> bool {
 			CompiledTrigramQuery::All => None,
 			CompiledTrigramQuery::Exact { tri, .. } => Some(self.postings_for(*tri)),
 			CompiledTrigramQuery::And(xs) => {
-				let mut order: Vec<(usize, usize)> =
-					xs.iter().enumerate().map(|(i, c)| (self.estimate_cost(c), i)).collect();
+				let mut small_order = [(0usize, 0usize); 32];
+				let mut big_order: Vec<(usize, usize)>;
+				let order: &mut [(usize, usize)] = if xs.len() <= 32 {
+					for (i, c) in xs.iter().enumerate() {
+						small_order[i] = (self.estimate_cost(c), i);
+					}
+					&mut small_order[..xs.len()]
+				} else {
+					big_order = xs.iter().enumerate().map(|(i, c)| (self.estimate_cost(c), i)).collect();
+					&mut big_order
+				};
 				order.sort_unstable_by_key(|&(cost, _)| cost);
 				let mut acc: Option<Vec<u32>> = None;
-				for (_, idx) in order {
-					let Some(next) = self.eval_query(&xs[idx]) else {
+				for &(_, idx) in order.iter() {
+					let child = &xs[idx];
+					if let Some(ref mut prev) = acc {
+						if let CompiledTrigramQuery::Exact { tri, .. } = child {
+							self.intersect_trigram_in_place(prev, *tri);
+							if prev.is_empty() {
+								return Some(Vec::new());
+							}
+							continue;
+						}
+					}
+					let Some(next) = self.eval_query(child) else {
 						continue;
 					};
 					if next.is_empty() {
 						return Some(Vec::new());
 					}
-					acc = Some(match acc {
-						None => next,
-						Some(prev) => intersect_sorted(&prev, &next),
-					});
-					if acc.as_ref().is_some_and(Vec::is_empty) {
-						return Some(Vec::new());
+					match acc {
+						None => acc = Some(next),
+						Some(ref mut prev) => {
+							intersect_sorted_in_place(prev, &next);
+							if prev.is_empty() {
+								return Some(Vec::new());
+							}
+						}
 					}
 				}
 				acc
@@ -1787,21 +1984,102 @@ fn insert_sorted_posting(list: &mut Vec<u32>, doc_id: u32) -> bool {
 	}
 }
 
-fn intersect_sorted(a: &[u32], b: &[u32]) -> Vec<u32> {
-	let mut out = Vec::with_capacity(a.len().min(b.len()));
+fn encode_merged_postings(
+	mut base_iter: PostingIter<'_>,
+	added: &[u32],
+	removed: &HashSet<u32>,
+) -> PostingList {
+	let mut np = PostingList::default();
+	let has_removed = !removed.is_empty();
+	let mut b = base_iter.next();
+	let mut ai = 0usize;
+	while let (Some(bd), Some(&ad)) = (b, added.get(ai)) {
+		let d = match bd.cmp(&ad) {
+			Ordering::Less => {
+				b = base_iter.next();
+				bd
+			}
+			Ordering::Greater => {
+				ai += 1;
+				ad
+			}
+			Ordering::Equal => {
+				b = base_iter.next();
+				ai += 1;
+				bd
+			}
+		};
+		if !has_removed || !removed.contains(&d) {
+			let _ = np.try_push_monotonic(d);
+		}
+	}
+	while let Some(bd) = b {
+		if !has_removed || !removed.contains(&bd) {
+			let _ = np.try_push_monotonic(bd);
+		}
+		b = base_iter.next();
+	}
+	for &ad in &added[ai..] {
+		if !has_removed || !removed.contains(&ad) {
+			let _ = np.try_push_monotonic(ad);
+		}
+	}
+	np
+}
+
+fn intersect_sorted_in_place(a: &mut Vec<u32>, b: &[u32]) {
+	if a.is_empty() || b.is_empty() {
+		a.clear();
+		return;
+	}
+	let mut write = 0usize;
+	if a.len().saturating_mul(8) < b.len() {
+		let mut j = 0usize;
+		for i in 0..a.len() {
+			let x = a[i];
+			j += b[j..].partition_point(|&y| y < x);
+			if j >= b.len() {
+				break;
+			}
+			if b[j] == x {
+				a[write] = x;
+				write += 1;
+				j += 1;
+			}
+		}
+		a.truncate(write);
+		return;
+	}
+	if b.len().saturating_mul(8) < a.len() {
+		let mut i = 0usize;
+		for &y in b {
+			i += a[i..].partition_point(|&x| x < y);
+			if i >= a.len() {
+				break;
+			}
+			if a[i] == y {
+				a[write] = y;
+				write += 1;
+				i += 1;
+			}
+		}
+		a.truncate(write);
+		return;
+	}
 	let (mut i, mut j) = (0usize, 0usize);
 	while i < a.len() && j < b.len() {
 		match a[i].cmp(&b[j]) {
 			Ordering::Less => i += 1,
 			Ordering::Greater => j += 1,
 			Ordering::Equal => {
-				out.push(a[i]);
+				a[write] = a[i];
+				write += 1;
 				i += 1;
 				j += 1;
 			}
 		}
 	}
-	out
+	a.truncate(write);
 }
 
 fn union_sorted(a: &[u32], b: &[u32]) -> Vec<u32> {
@@ -2090,6 +2368,47 @@ impl<T: Clone> SingleFlight<T> {
 	}
 }
 
+const REGEX_CACHE_CAP: usize = 64;
+
+struct CachedPattern {
+	regex: Arc<Regex>,
+	trigram_query: CompiledTrigramQuery,
+}
+
+struct RegexCache {
+	entries: VecDeque<((String, bool), Arc<CachedPattern>)>,
+}
+
+impl RegexCache {
+	fn new() -> Self {
+		Self { entries: VecDeque::with_capacity(REGEX_CACHE_CAP) }
+	}
+
+	fn get(&mut self, pattern: &str, case_sensitive: bool) -> Option<Arc<CachedPattern>> {
+		let pos = self
+			.entries
+			.iter()
+			.position(|((p, cs), _)| *cs == case_sensitive && p == pattern)?;
+		let entry = self.entries.remove(pos)?;
+		let hit = Arc::clone(&entry.1);
+		self.entries.push_back(entry);
+		Some(hit)
+	}
+
+	fn insert(&mut self, pattern: String, case_sensitive: bool, val: Arc<CachedPattern>) {
+		if let Some(pos) = self
+			.entries
+			.iter()
+			.position(|((p, cs), _)| *cs == case_sensitive && p == &pattern)
+		{
+			self.entries.remove(pos);
+		} else if self.entries.len() >= REGEX_CACHE_CAP {
+			self.entries.pop_front();
+		}
+		self.entries.push_back(((pattern, case_sensitive), val));
+	}
+}
+
 pub struct SharedIndex {
 	storage_root: PathBuf,
 	trigrams: ShardedLru<ObjectKey, IndexedEntry>,
@@ -2098,6 +2417,7 @@ pub struct SharedIndex {
 	chunk_flight: SingleFlight<Arc<Vec<u8>>>,
 	trees: TreeCache,
 	media: MediaInterner,
+	regex_cache: Mutex<RegexCache>,
 }
 
 #[derive(Debug, Clone)]
@@ -2138,7 +2458,19 @@ impl SharedIndex {
 			chunk_flight: SingleFlight::new(),
 			trees: TreeCache::new(inverted_bytes),
 			media: MediaInterner::new(),
+			regex_cache: Mutex::new(RegexCache::new()),
 		}
+	}
+
+	fn get_or_compile_regex(&self, pattern: &str, case_sensitive: bool) -> Result<Arc<CachedPattern>, PatternError> {
+		if let Some(hit) = self.regex_cache.lock().unwrap().get(pattern, case_sensitive) {
+			return Ok(hit);
+		}
+		let regex = Arc::new(Regex::compile(pattern, case_sensitive)?);
+		let trigram_query = CompiledTrigramQuery::from_query(regex.trigram_query());
+		let compiled = Arc::new(CachedPattern { regex, trigram_query });
+		self.regex_cache.lock().unwrap().insert(pattern.to_string(), case_sensitive, Arc::clone(&compiled));
+		Ok(compiled)
 	}
 
 	pub fn sync_tree(&self, snapshot_id: u64, entries: Vec<WorkerEntry>, append: bool, complete: bool) -> bool {
@@ -2258,7 +2590,7 @@ impl SharedIndex {
 		let key = ObjectKey { profile_uuid, sha256: manifest_sha };
 		let shard = shard_of(&key);
 		if let Some(CachedObject::Manifest(parsed)) = self.objects.get(shard, &key) {
-			verify_manifest_against_entry(&parsed, entry, &self.media)?;
+			verify_manifest_against_entry(&parsed, entry)?;
 			return Ok(parsed);
 		}
 		let parsed = self.manifest_flight.run(key, || {
@@ -2267,12 +2599,12 @@ impl SharedIndex {
 			}
 			let manifest_hex = hex_encode_32(&manifest_sha);
 			let raw = self.read_verified_file(profile_id, &manifest_hex, manifest_sha, MAX_MANIFEST_BYTES, None)?;
-			let parsed = Arc::new(parse_manifest_raw(&raw)?);
+			let parsed = Arc::new(parse_manifest_raw(&raw, &self.media)?);
 			let cost = 256 + parsed.chunks.len() * 128;
 			self.objects.insert(shard, key, CachedObject::Manifest(parsed.clone()), cost);
 			Ok(parsed)
 		})?;
-		verify_manifest_against_entry(&parsed, entry, &self.media)?;
+		verify_manifest_against_entry(&parsed, entry)?;
 		Ok(parsed)
 	}
 
@@ -2401,11 +2733,11 @@ impl SharedIndex {
 			let data = self.load_chunk(profile_id, profile_uuid, chunk).ok()?;
 			if !checked_binary {
 				checked_binary = true;
-				if data[..data.len().min(BINARY_PROBE)].contains(&0) {
+				if memchr::memchr(0, &data[..data.len().min(BINARY_PROBE)]).is_some() {
 					self.put_trigram(
 						profile_uuid,
 						manifest_sha,
-						IndexedEntry::Binary { meta: ManifestMeta::from_manifest(&manifest, &self.media) },
+						IndexedEntry::Binary { meta: ManifestMeta::from_manifest(&manifest) },
 					);
 					return Some((
 						entry.doc_id(),
@@ -2419,98 +2751,256 @@ impl SharedIndex {
 		}
 		let max_line_bytes = builder.max_line_bytes;
 		let long_lines_1m = builder.long_lines_1m;
-		let (indexed_entry, exact_tris) = builder.finish(ManifestMeta::from_manifest(&manifest, &self.media));
+		let (indexed_entry, exact_tris) = builder.finish(ManifestMeta::from_manifest(&manifest));
 		self.put_trigram(profile_uuid, manifest_sha, indexed_entry);
 		let kind = if exact_tris.is_some() { DOC_INDEXED } else { DOC_BLOOM_ONLY };
 		Some((entry.doc_id(), DocInfo { kind, long_lines_1m, max_line_bytes }, exact_tris))
 	}
 }
 
-fn verify_manifest_against_entry(
-	m: &ParsedManifest,
-	entry: EntryRef<'_>,
-	media: &MediaInterner,
-) -> Result<(), ObjectError> {
+fn verify_manifest_against_entry(m: &ParsedManifest, entry: EntryRef<'_>) -> Result<(), ObjectError> {
 	if entry.file_sha() != Some(m.file_sha256) || m.bytes != entry.bytes() {
 		return Err(ObjectError::Integrity("Manifest does not match its entry".to_string()));
 	}
-	if m.v2
-		&& (m.media_type.is_none()
-			|| m.media_type.as_deref() != entry.media_type(media).as_deref()
-			|| m.executable != Some(entry.executable()))
-	{
-		return Err(ObjectError::Integrity("Manifest does not match its entry".to_string()));
+	if m.v2 {
+		if m.media_id == MEDIA_NONE
+			|| m.media_id != entry.media_id()
+			|| m.executable != Some(entry.executable())
+		{
+			return Err(ObjectError::Integrity("Manifest does not match its entry".to_string()));
+		}
+		if m.media_id == MEDIA_EXTRA && m.media_type.as_deref() != entry.extra_media() {
+			return Err(ObjectError::Integrity("Manifest does not match its entry".to_string()));
+		}
 	}
 	Ok(())
 }
 
-fn parse_manifest_raw(raw: &[u8]) -> Result<ParsedManifest, ObjectError> {
+struct RawManifestChunk {
+	sha256: String,
+	bytes: u64,
+}
+
+impl<'de> Deserialize<'de> for RawManifestChunk {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		struct ChunkVisitor;
+		impl<'de> Visitor<'de> for ChunkVisitor {
+			type Value = RawManifestChunk;
+
+			fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+				formatter.write_str("Manifest chunk is invalid")
+			}
+
+			fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+				let mut sha256: Option<String> = None;
+				let mut bytes: Option<u64> = None;
+				while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+					match key.as_ref() {
+						"sha256" => {
+							if sha256.is_some() {
+								return Err(de::Error::custom("Manifest chunk is invalid"));
+							}
+							sha256 = Some(map.next_value::<String>()?);
+						}
+						"bytes" => {
+							if bytes.is_some() {
+								return Err(de::Error::custom("Manifest chunk is invalid"));
+							}
+							bytes = Some(map.next_value::<u64>()?);
+						}
+						_ => return Err(de::Error::custom("Manifest chunk is invalid")),
+					}
+				}
+				match (sha256, bytes) {
+					(Some(sha256), Some(bytes)) => Ok(RawManifestChunk { sha256, bytes }),
+					_ => Err(de::Error::custom("Manifest chunk is invalid")),
+				}
+			}
+		}
+		deserializer.deserialize_map(ChunkVisitor)
+	}
+}
+
+struct RawManifestChunks(Vec<RawManifestChunk>);
+
+impl<'de> Deserialize<'de> for RawManifestChunks {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		struct ChunksVisitor;
+		impl<'de> Visitor<'de> for ChunksVisitor {
+			type Value = RawManifestChunks;
+
+			fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+				formatter.write_str("Manifest does not match its entry")
+			}
+
+			fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+				let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(MAX_CHUNKS));
+				while let Some(chunk) = seq.next_element::<RawManifestChunk>()? {
+					if out.len() >= MAX_CHUNKS {
+						return Err(de::Error::custom("Manifest does not match its entry"));
+					}
+					out.push(chunk);
+				}
+				Ok(RawManifestChunks(out))
+			}
+		}
+		deserializer.deserialize_seq(ChunksVisitor)
+	}
+}
+
+struct RawManifest {
+	v2: bool,
+	file_sha256: String,
+	bytes: u64,
+	media_type: Option<String>,
+	executable: Option<bool>,
+	chunks: Vec<RawManifestChunk>,
+}
+
+impl<'de> Deserialize<'de> for RawManifest {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		struct ManifestVisitor;
+		impl<'de> Visitor<'de> for ManifestVisitor {
+			type Value = RawManifest;
+
+			fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+				formatter.write_str("Manifest is not an object")
+			}
+
+			fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+				let mut schema: Option<String> = None;
+				let mut file_sha256: Option<String> = None;
+				let mut bytes: Option<u64> = None;
+				let mut media_type: Option<Option<String>> = None;
+				let mut executable: Option<Option<bool>> = None;
+				let mut chunks: Option<RawManifestChunks> = None;
+				while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+					match key.as_ref() {
+						"schema" => {
+							if schema.is_some() {
+								return Err(de::Error::custom("Manifest has an unknown shape"));
+							}
+							schema = Some(map.next_value::<String>()?);
+						}
+						"fileSha256" => {
+							if file_sha256.is_some() {
+								return Err(de::Error::custom("Manifest has an unknown shape"));
+							}
+							file_sha256 = Some(map.next_value::<String>()?);
+						}
+						"bytes" => {
+							if bytes.is_some() {
+								return Err(de::Error::custom("Manifest has an unknown shape"));
+							}
+							bytes = Some(map.next_value::<u64>()?);
+						}
+						"mediaType" => {
+							if media_type.is_some() {
+								return Err(de::Error::custom("Manifest has an unknown shape"));
+							}
+							media_type = Some(map.next_value::<Option<String>>()?);
+						}
+						"executable" => {
+							if executable.is_some() {
+								return Err(de::Error::custom("Manifest has an unknown shape"));
+							}
+							executable = Some(map.next_value::<Option<bool>>()?);
+						}
+						"chunks" => {
+							if chunks.is_some() {
+								return Err(de::Error::custom("Manifest has an unknown shape"));
+							}
+							chunks = Some(map.next_value::<RawManifestChunks>()?);
+						}
+						_ => return Err(de::Error::custom("Manifest has an unknown shape")),
+					}
+				}
+				let v2 = match schema.as_deref() {
+					Some("qorpera.cloud-file-manifest/v2") => {
+						if executable.is_none() {
+							return Err(de::Error::custom("Manifest has an unknown shape"));
+						}
+						true
+					}
+					Some("qorpera.cloud-file-manifest/v1") => {
+						if executable.is_some() {
+							return Err(de::Error::custom("Manifest has an unknown shape"));
+						}
+						false
+					}
+					_ => return Err(de::Error::custom("Manifest has an unknown shape")),
+				};
+				let (Some(file_sha256), Some(bytes), Some(media_type), Some(chunks)) =
+					(file_sha256, bytes, media_type, chunks)
+				else {
+					return Err(de::Error::custom("Manifest has an unknown shape"));
+				};
+				Ok(RawManifest {
+					v2,
+					file_sha256,
+					bytes,
+					media_type,
+					executable: executable.flatten(),
+					chunks: chunks.0,
+				})
+			}
+		}
+		deserializer.deserialize_map(ManifestVisitor)
+	}
+}
+
+fn parse_manifest_raw(raw: &[u8], media: &MediaInterner) -> Result<ParsedManifest, ObjectError> {
 	let text = std::str::from_utf8(raw).map_err(|_| ObjectError::Integrity("Manifest is not JSON".to_string()))?;
-	let val: serde_json::Value =
-		serde_json::from_str(text).map_err(|_| ObjectError::Integrity("Manifest is not JSON".to_string()))?;
-	let obj = val.as_object().ok_or_else(|| ObjectError::Integrity("Manifest is not an object".to_string()))?;
-	let schema = obj.get("schema").and_then(|v| v.as_str()).unwrap_or("");
-	let v2 = schema == "qorpera.cloud-file-manifest/v2";
-	let expected_keys: &[&str] = if v2 {
-		&["schema", "fileSha256", "bytes", "mediaType", "executable", "chunks"]
-	} else if schema == "qorpera.cloud-file-manifest/v1" {
-		&["schema", "fileSha256", "bytes", "mediaType", "chunks"]
-	} else {
-		return Err(ObjectError::Integrity("Manifest has an unknown shape".to_string()));
-	};
-	if obj.len() != expected_keys.len() || expected_keys.iter().any(|k| !obj.contains_key(*k)) {
-		return Err(ObjectError::Integrity("Manifest has an unknown shape".to_string()));
-	}
-	let file_sha256 = obj
-		.get("fileSha256")
-		.and_then(|v| v.as_str())
-		.and_then(parse_hex_sha256)
+	let parsed: RawManifest = serde_json::from_str(text).map_err(|err| {
+		if err.is_syntax() || err.is_eof() {
+			return ObjectError::Integrity("Manifest is not JSON".to_string());
+		}
+		let msg = err.to_string();
+		if msg.contains("Manifest is not an object") {
+			ObjectError::Integrity("Manifest is not an object".to_string())
+		} else if msg.contains("Manifest has an unknown shape") {
+			ObjectError::Integrity("Manifest has an unknown shape".to_string())
+		} else if msg.contains("Manifest chunk is invalid") {
+			ObjectError::Integrity("Manifest chunk is invalid".to_string())
+		} else {
+			ObjectError::Integrity("Manifest does not match its entry".to_string())
+		}
+	})?;
+	let file_sha256 = parse_hex_sha256(&parsed.file_sha256)
 		.ok_or_else(|| ObjectError::Integrity("Manifest does not match its entry".to_string()))?;
-	let bytes = obj
-		.get("bytes")
-		.and_then(|v| v.as_u64())
-		.ok_or_else(|| ObjectError::Integrity("Manifest does not match its entry".to_string()))?;
-	let media_type = obj.get("mediaType").and_then(|v| v.as_str()).map(str::to_string);
-	let executable = obj.get("executable").and_then(|v| v.as_bool());
-	let raw_chunks = obj
-		.get("chunks")
-		.and_then(|v| v.as_array())
-		.ok_or_else(|| ObjectError::Integrity("Manifest does not match its entry".to_string()))?;
-	if raw_chunks.len() > MAX_CHUNKS {
-		return Err(ObjectError::Integrity("Manifest does not match its entry".to_string()));
-	}
 	let mut start = 0u64;
-	let mut chunks = Vec::with_capacity(raw_chunks.len());
-	for (idx, item) in raw_chunks.iter().enumerate() {
-		let c = item.as_object().ok_or_else(|| ObjectError::Integrity("Manifest chunk is invalid".to_string()))?;
-		if c.len() != 2 {
-			return Err(ObjectError::Integrity("Manifest chunk is invalid".to_string()));
-		}
-		let sha_str = c
-			.get("sha256")
-			.and_then(|v| v.as_str())
-			.ok_or_else(|| ObjectError::Integrity("Manifest chunk is invalid".to_string()))?;
+	let total_chunks = parsed.chunks.len();
+	let mut chunks = Vec::with_capacity(total_chunks);
+	for (idx, item) in parsed.chunks.into_iter().enumerate() {
 		let sha_bytes =
-			parse_hex_sha256(sha_str).ok_or_else(|| ObjectError::Integrity("Manifest chunk is invalid".to_string()))?;
-		let c_bytes = c
-			.get("bytes")
-			.and_then(|v| v.as_u64())
-			.ok_or_else(|| ObjectError::Integrity("Manifest chunk is invalid".to_string()))?;
-		if c_bytes < 1 || c_bytes > CHUNK_BYTES as u64 {
+			parse_hex_sha256(&item.sha256).ok_or_else(|| ObjectError::Integrity("Manifest chunk is invalid".to_string()))?;
+		if item.bytes < 1 || item.bytes > CHUNK_BYTES as u64 {
 			return Err(ObjectError::Integrity("Manifest chunk is invalid".to_string()));
 		}
-		if !v2 && idx + 1 < raw_chunks.len() && c_bytes != CHUNK_BYTES as u64 {
+		if !parsed.v2 && idx + 1 < total_chunks && item.bytes != CHUNK_BYTES as u64 {
 			return Err(ObjectError::Integrity("Manifest chunk is invalid".to_string()));
 		}
-		chunks.push(ManifestChunk { sha256: sha_str.to_string(), sha256_bytes: sha_bytes, bytes: c_bytes as usize, start });
+		chunks.push(ManifestChunk { sha256: item.sha256, sha256_bytes: sha_bytes, bytes: item.bytes as usize, start });
 		start = start
-			.checked_add(c_bytes)
+			.checked_add(item.bytes)
 			.ok_or_else(|| ObjectError::Integrity("Manifest chunks do not add up to the file".to_string()))?;
 	}
-	if start != bytes {
+	if start != parsed.bytes {
 		return Err(ObjectError::Integrity("Manifest chunks do not add up to the file".to_string()));
 	}
-	Ok(ParsedManifest { v2, file_sha256, bytes, media_type, executable, chunks })
+	let media_id = match parsed.media_type.as_deref() {
+		Some(s) => media.intern_id(s),
+		None => MEDIA_NONE,
+	};
+	Ok(ParsedManifest {
+		v2: parsed.v2,
+		file_sha256,
+		bytes: parsed.bytes,
+		media_id,
+		media_type: parsed.media_type,
+		executable: parsed.executable,
+		chunks,
+	})
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -2669,15 +3159,28 @@ enum WorkerMessage {
 }
 
 fn parse_worker_message(bytes: &[u8]) -> Result<WorkerMessage, serde_json::Error> {
-	if let Ok(tagged) = serde_json::from_slice::<TaggedWorkerMessage>(bytes) {
-		return Ok(match tagged {
-			TaggedWorkerMessage::SyncTree(m) => WorkerMessage::SyncTree(m),
-			TaggedWorkerMessage::PatchTree(m) => WorkerMessage::PatchTree(m),
-			TaggedWorkerMessage::DropTree(m) => WorkerMessage::DropTree(m),
-			TaggedWorkerMessage::Search(m) => WorkerMessage::Search(m),
-		});
+	let head = &bytes[..bytes.len().min(256)];
+	if memchr::memmem::find(head, b"\"op\"").is_some() {
+		if let Ok(tagged) = serde_json::from_slice::<TaggedWorkerMessage>(bytes) {
+			return Ok(match tagged {
+				TaggedWorkerMessage::SyncTree(m) => WorkerMessage::SyncTree(m),
+				TaggedWorkerMessage::PatchTree(m) => WorkerMessage::PatchTree(m),
+				TaggedWorkerMessage::DropTree(m) => WorkerMessage::DropTree(m),
+				TaggedWorkerMessage::Search(m) => WorkerMessage::Search(m),
+			});
+		}
+		return serde_json::from_slice::<WorkerRequest>(bytes).map(WorkerMessage::Search);
 	}
-	serde_json::from_slice::<WorkerRequest>(bytes).map(WorkerMessage::Search)
+	match serde_json::from_slice::<WorkerRequest>(bytes) {
+		Ok(req) => Ok(WorkerMessage::Search(req)),
+		Err(err) => match serde_json::from_slice::<TaggedWorkerMessage>(bytes) {
+			Ok(TaggedWorkerMessage::SyncTree(m)) => Ok(WorkerMessage::SyncTree(m)),
+			Ok(TaggedWorkerMessage::PatchTree(m)) => Ok(WorkerMessage::PatchTree(m)),
+			Ok(TaggedWorkerMessage::DropTree(m)) => Ok(WorkerMessage::DropTree(m)),
+			Ok(TaggedWorkerMessage::Search(m)) => Ok(WorkerMessage::Search(m)),
+			Err(_) => Err(err),
+		},
+	}
 }
 
 #[derive(Debug, Serialize)]
@@ -2741,8 +3244,8 @@ fn tree_order(a: &str, b: &str) -> Ordering {
 	let mut ai = 0usize;
 	let mut bi = 0usize;
 	loop {
-		let a_slash = ab[ai..].iter().position(|&c| c == b'/').map(|p| ai + p);
-		let b_slash = bb[bi..].iter().position(|&c| c == b'/').map(|p| bi + p);
+		let a_slash = memchr::memchr(b'/', &ab[ai..]).map(|p| ai + p);
+		let b_slash = memchr::memchr(b'/', &bb[bi..]).map(|p| bi + p);
 		let a_end = a_slash.unwrap_or(ab.len());
 		let b_end = b_slash.unwrap_or(bb.len());
 		let ord = ab[ai..a_end].cmp(&bb[bi..b_end]);
@@ -3251,62 +3754,55 @@ fn around(line: &str, found_folded_byte: usize, raw_byte_offset: bool) -> String
 	out
 }
 
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-	if needle.is_empty() {
-		return Some(0);
-	}
-	if needle.len() > haystack.len() {
-		return None;
-	}
-	let first = needle[0];
-	let last_idx = needle.len() - 1;
-	let last = needle[last_idx];
-	let limit = haystack.len() - needle.len() + 1;
-	let mut i = 0usize;
-	while i < limit {
-		let Some(rel) = haystack[i..limit].iter().position(|&b| b == first) else {
-			return None;
-		};
-		let pos = i + rel;
-		if haystack[pos + last_idx] == last && &haystack[pos..pos + needle.len()] == needle {
-			return Some(pos);
-		}
-		i = pos + 1;
-	}
-	None
+#[derive(Clone, Copy)]
+enum ChunkJump<'a> {
+	RawBytes,
+	AsciiIcase,
+	RegexUtf8(&'a str),
+	RegexAsciiFolded,
 }
 
 enum Matcher {
 	Always,
 	Literal {
 		query_folded: String,
-		raw_bytes: Option<Vec<u8>>,
+		raw_finder: Option<Finder<'static>>,
+		folded_finder: Option<Finder<'static>>,
 		case_sensitive: bool,
 	},
 	Pattern {
-		regex: Regex,
+		regex: Arc<Regex>,
 	},
 }
 
 impl Matcher {
-	fn build(query: Option<&str>, regex: bool, case_sensitive: bool) -> Result<(Self, CompiledTrigramQuery), PatternError> {
+	fn build_cached(
+		index: &SharedIndex,
+		query: Option<&str>,
+		regex: bool,
+		case_sensitive: bool,
+	) -> Result<(Self, CompiledTrigramQuery), PatternError> {
 		let Some(q) = query else {
 			return Ok((Self::Always, CompiledTrigramQuery::All));
 		};
 		if regex {
-			let re = Regex::compile(q, case_sensitive)?;
-			let tq = CompiledTrigramQuery::from_query(re.trigram_query());
-			return Ok((Self::Pattern { regex: re }, tq));
+			let cached = index.get_or_compile_regex(q, case_sensitive)?;
+			return Ok((Self::Pattern { regex: Arc::clone(&cached.regex) }, cached.trigram_query.clone()));
 		}
 		let folded = fold_text(q);
 		let tq = CompiledTrigramQuery::from_query(&trigrams_of_bytes(folded.as_bytes()));
-		let raw_bytes = if case_sensitive && !q.is_empty() && !q.contains('\u{fffd}') {
-			Some(q.as_bytes().to_vec())
+		let raw_finder = if case_sensitive && !q.is_empty() && !q.contains('\u{fffd}') {
+			Some(Finder::new(q.as_bytes()).into_owned())
 		} else {
 			None
 		};
 		let query_match = if case_sensitive { q.to_string() } else { folded };
-		Ok((Self::Literal { query_folded: query_match, raw_bytes, case_sensitive }, tq))
+		let folded_finder = if raw_finder.is_none() && !query_match.is_empty() {
+			Some(Finder::new(query_match.as_bytes()).into_owned())
+		} else {
+			None
+		};
+		Ok((Self::Literal { query_folded: query_match, raw_finder, folded_finder, case_sensitive }, tq))
 	}
 
 	fn uses_raw_byte_offsets(&self) -> bool {
@@ -3317,36 +3813,110 @@ impl Matcher {
 		}
 	}
 
-	fn find_str(&self, text: &str, scratch: &mut ExecScratch) -> Option<usize> {
+	fn literal_single_line_needle_len(&self) -> Option<usize> {
 		match self {
-			Self::Always => Some(0),
-			Self::Literal { query_folded, case_sensitive, .. } => {
-				if *case_sensitive {
-					text.find(query_folded.as_str())
-				} else if text.is_ascii() && query_folded.is_ascii() {
-					find_subslice_ascii_icase(text.as_bytes(), query_folded.as_bytes())
-				} else {
-					fold_text(text).find(query_folded.as_str())
-				}
+			Self::Literal { query_folded, raw_finder, case_sensitive, .. }
+				if (raw_finder.is_some() || (!*case_sensitive && query_folded.is_ascii()))
+					&& !query_folded.is_empty()
+					&& !query_folded.as_bytes().contains(&b'\n') =>
+			{
+				Some(query_folded.len())
 			}
-			Self::Pattern { regex } => regex.find_in_text(text, scratch),
+			_ => None,
 		}
 	}
 
-	fn chunk_has_match(&self, whole: &[u8], scratch: &mut ExecScratch) -> bool {
+	fn find_str(&self, text: &str) -> Option<usize> {
+		match self {
+			Self::Always => Some(0),
+			Self::Literal { query_folded, raw_finder, folded_finder, case_sensitive } => {
+				if *case_sensitive {
+					if query_folded.is_empty() {
+						Some(0)
+					} else if let Some(finder) = raw_finder {
+						finder.find(text.as_bytes())
+					} else if let Some(finder) = folded_finder {
+						finder.find(text.as_bytes())
+					} else {
+						text.find(query_folded.as_str())
+					}
+				} else if text.is_ascii() && query_folded.is_ascii() {
+					find_subslice_ascii_icase(text.as_bytes(), query_folded.as_bytes())
+				} else if query_folded.is_empty() {
+					Some(0)
+				} else {
+					let folded = fold_text(text);
+					if let Some(finder) = folded_finder {
+						finder.find(folded.as_bytes())
+					} else {
+						folded.find(query_folded.as_str())
+					}
+				}
+			}
+			Self::Pattern { regex } => regex.find_in_text(text),
+		}
+	}
+
+	fn prepare_chunk_jump<'a>(&self, whole: &'a [u8]) -> Option<ChunkJump<'a>> {
+		match self {
+			Self::Always => None,
+			Self::Literal { raw_finder, case_sensitive, query_folded, .. } => {
+				if raw_finder.is_some() {
+					Some(ChunkJump::RawBytes)
+				} else if !*case_sensitive && !query_folded.is_empty() && query_folded.is_ascii() && whole.is_ascii() {
+					Some(ChunkJump::AsciiIcase)
+				} else {
+					None
+				}
+			}
+			Self::Pattern { regex } => {
+				if regex.has_text_anchor() {
+					None
+				} else if !regex.runs_on_folded() {
+					std::str::from_utf8(whole).ok().map(ChunkJump::RegexUtf8)
+				} else if whole.is_ascii() {
+					Some(ChunkJump::RegexAsciiFolded)
+				} else {
+					None
+				}
+			}
+		}
+	}
+
+	fn find_in_chunk_from(&self, whole: &[u8], jump: ChunkJump<'_>, from: usize) -> Option<usize> {
+		match (self, jump) {
+			(Self::Literal { raw_finder: Some(finder), .. }, ChunkJump::RawBytes) => finder.find(&whole[from..]),
+			(Self::Literal { query_folded, .. }, ChunkJump::AsciiIcase) => {
+				find_subslice_ascii_icase(&whole[from..], query_folded.as_bytes())
+			}
+			(Self::Pattern { regex }, ChunkJump::RegexUtf8(s)) => regex.find_in_text(&s[from..]),
+			(Self::Pattern { regex }, ChunkJump::RegexAsciiFolded) => regex.find_in_ascii_folded(&whole[from..]),
+			_ => None,
+		}
+	}
+
+	fn chunk_has_match(&self, whole: &[u8]) -> bool {
 		match self {
 			Self::Always => true,
-			Self::Literal { query_folded, raw_bytes, case_sensitive, .. } => {
-				if let Some(raw) = raw_bytes {
-					return find_subslice(whole, raw).is_some();
+			Self::Literal { query_folded, raw_finder, folded_finder, case_sensitive } => {
+				if let Some(finder) = raw_finder {
+					return finder.find(whole).is_some();
 				}
 				if *case_sensitive {
-					return String::from_utf8_lossy(whole).contains(query_folded.as_str());
+					let decoded = String::from_utf8_lossy(whole);
+					return match folded_finder {
+						Some(finder) => finder.find(decoded.as_bytes()).is_some(),
+						None => decoded.contains(query_folded.as_str()),
+					};
 				}
 				if whole.is_ascii() && query_folded.is_ascii() {
 					return find_subslice_ascii_icase(whole, query_folded.as_bytes()).is_some();
 				}
-				fold_text(&String::from_utf8_lossy(whole)).contains(query_folded.as_str())
+				let folded = fold_text(&String::from_utf8_lossy(whole));
+				match folded_finder {
+					Some(finder) => finder.find(folded.as_bytes()).is_some(),
+					None => folded.contains(query_folded.as_str()),
+				}
 			}
 			Self::Pattern { regex } => {
 				if regex.has_text_anchor() {
@@ -3355,14 +3925,65 @@ impl Matcher {
 				}
 				if !regex.runs_on_folded() {
 					let decoded = String::from_utf8_lossy(whole);
-					return regex.find_in_text(&decoded, scratch).is_some();
+					return regex.find_in_text(&decoded).is_some();
 				}
 				if whole.is_ascii() {
-					return regex.find_in_ascii_folded(whole, scratch).is_some();
+					return regex.find_in_ascii_folded(whole).is_some();
 				}
 				let folded = fold_text(&String::from_utf8_lossy(whole));
-				regex.find_in_folded(&folded, scratch).is_some()
+				regex.find_in_folded(&folded).is_some()
 			}
+		}
+	}
+}
+
+fn count_skipped_lines(slice: &[u8], use_regex: bool, longest_line: usize, line: &mut u64, long_lines: &mut u64) {
+	if !use_regex {
+		*line += memchr::memchr_iter(b'\n', slice).count() as u64;
+		return;
+	}
+	let mut prev = 0usize;
+	for nl in memchr::memchr_iter(b'\n', slice) {
+		if nl - prev > longest_line {
+			*long_lines += 1;
+		}
+		*line += 1;
+		prev = nl + 1;
+	}
+}
+
+fn push_context_tail(
+	ring: &mut VecDeque<ContextLine>,
+	whole: &[u8],
+	start: usize,
+	end: usize,
+	base: u64,
+	context: usize,
+) {
+	if context == 0 || end <= start {
+		return;
+	}
+	let mut tail: Vec<ContextLine> = Vec::with_capacity(context);
+	let mut stop = end - 1;
+	while tail.len() < context {
+		let begin = if stop <= start {
+			start
+		} else {
+			memchr::memrchr(b'\n', &whole[start..stop]).map_or(start, |p| start + p + 1)
+		};
+		tail.push(ContextLine { text: context_text(&whole[begin..stop]), start: base + begin as u64 });
+		if begin <= start {
+			break;
+		}
+		stop = begin - 1;
+	}
+	if tail.len() >= context {
+		ring.clear();
+	}
+	for item in tail.into_iter().rev() {
+		ring.push_back(item);
+		if ring.len() > context {
+			ring.pop_front();
 		}
 	}
 }
@@ -3417,6 +4038,23 @@ struct ActiveChunk {
 	data: Arc<Vec<u8>>,
 }
 
+enum PieceSlice {
+	Empty,
+	Borrowed { data: Arc<Vec<u8>>, start: usize, end: usize },
+	Owned(Vec<u8>),
+}
+
+impl PieceSlice {
+	#[inline]
+	fn as_slice(&self) -> &[u8] {
+		match self {
+			Self::Empty => &[],
+			Self::Borrowed { data, start, end } => &data[*start..*end],
+			Self::Owned(v) => v.as_slice(),
+		}
+	}
+}
+
 fn read_manifest_slice(
 	index: &SharedIndex,
 	profile_id: &str,
@@ -3425,19 +4063,37 @@ fn read_manifest_slice(
 	offset: u64,
 	length: usize,
 	active: &mut Option<ActiveChunk>,
-) -> Result<Vec<u8>, ObjectError> {
+) -> Result<PieceSlice, ObjectError> {
 	let end = manifest.bytes.min(offset.saturating_add(length as u64));
 	if offset >= end {
-		return Ok(Vec::new());
+		return Ok(PieceSlice::Empty);
+	}
+	let first = manifest.chunks.partition_point(|c| c.start + c.bytes as u64 <= offset);
+	if let Some(chunk) = manifest.chunks.get(first) {
+		if chunk.start < end && end <= chunk.start + chunk.bytes as u64 {
+			let data = if let Some(cached) =
+				active.as_ref().filter(|a| a.chunk_idx == first && a.sha256 == chunk.sha256_bytes)
+			{
+				cached.data.clone()
+			} else {
+				let loaded = index.load_chunk(profile_id, profile_uuid, chunk)?;
+				*active = Some(ActiveChunk { chunk_idx: first, sha256: chunk.sha256_bytes, data: loaded.clone() });
+				loaded
+			};
+			let from = offset.saturating_sub(chunk.start) as usize;
+			let to = (end - chunk.start).min(chunk.bytes as u64) as usize;
+			return Ok(PieceSlice::Borrowed { data, start: from, end: to });
+		}
 	}
 	let mut out = Vec::with_capacity((end - offset) as usize);
-	let first = manifest.chunks.partition_point(|c| c.start + c.bytes as u64 <= offset);
 	for (rel, chunk) in manifest.chunks[first..].iter().enumerate() {
 		if chunk.start >= end {
 			break;
 		}
 		let chunk_idx = first + rel;
-		let data = if let Some(cached) = active.as_ref().filter(|a| a.chunk_idx == chunk_idx && a.sha256 == chunk.sha256_bytes) {
+		let data = if let Some(cached) =
+			active.as_ref().filter(|a| a.chunk_idx == chunk_idx && a.sha256 == chunk.sha256_bytes)
+		{
 			cached.data.clone()
 		} else {
 			let loaded = index.load_chunk(profile_id, profile_uuid, chunk)?;
@@ -3448,7 +4104,7 @@ fn read_manifest_slice(
 		let to = (end - chunk.start).min(chunk.bytes as u64) as usize;
 		out.extend_from_slice(&data[from..to]);
 	}
-	Ok(out)
+	Ok(PieceSlice::Owned(out))
 }
 
 struct InvUpdate {
@@ -3473,10 +4129,71 @@ impl<'a> InvFlushGuard<'a> {
 			self.updates.sort_unstable_by_key(|u| u.doc_id);
 			let mut guard = inv.write().unwrap();
 			for upd in self.updates.drain(..) {
-				guard.record_doc(uuid, upd.doc_id, upd.info, upd.trigrams.as_deref());
+				let _ = guard.record_doc(uuid, upd.doc_id, upd.info, upd.trigrams.as_deref());
 			}
 		} else {
 			self.updates.clear();
+		}
+	}
+
+	fn flush_incremental(
+		&mut self,
+		trigram_query: &CompiledTrigramQuery,
+		inv_candidates_gen: &mut Option<u64>,
+		inv_active: &mut bool,
+		inv_candidates: &mut Option<Vec<u32>>,
+	) {
+		if self.updates.is_empty() {
+			return;
+		}
+		let (Some(inv), Some(uuid)) = (self.inverted, self.profile_uuid) else {
+			self.updates.clear();
+			return;
+		};
+		// WHY: parallel prefetch workers collect updates out of doc_id order; sorting preserves O(1) monotonic varint appends.
+		self.updates.sort_unstable_by_key(|u| u.doc_id);
+		let mut guard = inv.write().unwrap();
+		let can_update = *inv_candidates_gen == Some(guard.generation);
+		let had_indexed = guard.indexed_docs > 0;
+		let query_is_all = matches!(trigram_query, CompiledTrigramQuery::All);
+		let mut new_hits: Vec<u32> = Vec::new();
+		for upd in self.updates.drain(..) {
+			let doc_id = upd.doc_id;
+			let tris = upd.trigrams;
+			let recorded_kind = guard.record_doc(uuid, doc_id, upd.info, tris.as_deref());
+			if can_update && recorded_kind == Some(DOC_INDEXED) && !query_is_all {
+				if let Some(ref ts) = tris {
+					if trigram_query.matches_sorted_trigrams(ts) {
+						new_hits.push(doc_id);
+					}
+				}
+			}
+		}
+		if can_update && guard.profile_uuid == Some(uuid) {
+			if guard.indexed_docs > 0 {
+				if !*inv_active {
+					if !had_indexed {
+						*inv_active = true;
+						*inv_candidates = if query_is_all {
+							None
+						} else {
+							new_hits.dedup();
+							Some(new_hits)
+						};
+						*inv_candidates_gen = Some(guard.generation);
+					}
+				} else {
+					if !new_hits.is_empty() {
+						if let Some(ref mut cands) = inv_candidates {
+							new_hits.dedup();
+							*cands = union_sorted(cands, &new_hits);
+						}
+					}
+					*inv_candidates_gen = Some(guard.generation);
+				}
+			} else {
+				*inv_candidates_gen = Some(guard.generation);
+			}
 		}
 	}
 }
@@ -3523,7 +4240,7 @@ fn execute_search_with_tree(
 	let files_only = v2 && req.files_only;
 	let context = if v2 { req.context.min(5) } else { 0 };
 	let (matcher, trigram_query) =
-		Matcher::build(req.query.as_deref(), use_regex, req.case_sensitive)
+		Matcher::build_cached(index, req.query.as_deref(), use_regex, req.case_sensitive)
 			.map_err(|e| WorkerError::simple("pattern", e.0))?;
 	let raw_offsets = matcher.uses_raw_byte_offsets();
 	let use_ranges = req.snapshot_id.is_some();
@@ -3564,7 +4281,6 @@ fn execute_search_with_tree(
 	let mut binary: u64 = 0;
 	let mut unreadable: u64 = 0;
 	let mut long_lines: u64 = 0;
-	let mut scratch = ExecScratch::new();
 	let mut profile_uuid_checked: Option<[u8; 16]> = None;
 	let mut inv_candidates_gen: Option<u64> = None;
 	let mut inv_candidates: Option<Vec<u32>> = None;
@@ -3646,7 +4362,7 @@ fn execute_search_with_tree(
 				&& entry_path != req.path.as_str()
 				&& !entry.version_is_empty()
 				&& glob_matched
-				&& matcher.find_str(basename(entry_path), &mut scratch).is_some()
+				&& matcher.find_str(basename(entry_path)).is_some()
 			{
 				let hit = SearchHit {
 					path: entry_path.to_string(),
@@ -3681,7 +4397,7 @@ fn execute_search_with_tree(
 			continue;
 		}
 		if req.names_only {
-			if glob_matched && matcher.find_str(basename(entry_path), &mut scratch).is_some() {
+			if glob_matched && matcher.find_str(basename(entry_path)).is_some() {
 				let hit = SearchHit {
 					path: entry_path.to_string(),
 					kind: kind_name(kind).to_string(),
@@ -3827,7 +4543,12 @@ fn execute_search_with_tree(
 							trigrams: exact_tris.map(|t| t.to_vec()),
 						});
 						if inv_flush.updates.len() >= 64 {
-							inv_flush.flush();
+							inv_flush.flush_incremental(
+								&trigram_query,
+								&mut inv_candidates_gen,
+								&mut inv_active,
+								&mut inv_candidates,
+							);
 						}
 					}
 				}
@@ -3876,7 +4597,9 @@ fn execute_search_with_tree(
 							}
 							prefetched_until = scan_end;
 							if batch.len() >= 4 {
-								let workers = PREFETCH_THREADS.min(batch.len());
+								let max_workers = std::thread::available_parallelism()
+									.map_or(PREFETCH_THREADS, |n| n.get().clamp(PREFETCH_THREADS, 8));
+								let workers = max_workers.min(batch.len());
 								let cursor = AtomicUsize::new(0);
 								let prefetch_deadline = deadline.checked_sub(Duration::from_millis(15)).unwrap_or(deadline);
 								let batch_ref = batch.as_slice();
@@ -3919,7 +4642,12 @@ fn execute_search_with_tree(
 								let updates = collected.into_inner().unwrap();
 								if !updates.is_empty() {
 									inv_flush.updates.extend(updates);
-									inv_flush.flush();
+									inv_flush.flush_incremental(
+										&trigram_query,
+										&mut inv_candidates_gen,
+										&mut inv_active,
+										&mut inv_candidates,
+									);
 								}
 								let (reprobe, _) = index.probe_trigram(
 									profile_uuid,
@@ -4049,16 +4777,17 @@ fn execute_search_with_tree(
 					break;
 				}
 			};
+			let piece_slice = piece.as_slice();
 			if !started {
 				started = true;
 				record_read(entry, entry_idx, &mut state, &mut read_indices, &mut read_ranges);
-				if offset == 0 && piece[..piece.len().min(BINARY_PROBE)].contains(&0) {
+				if offset == 0 && memchr::memchr(0, &piece_slice[..piece_slice.len().min(BINARY_PROBE)]).is_some() {
 					if piece_bytes >= BINARY_PROBE {
 						if let Some(m_sha) = manifest_sha {
 							index.put_trigram(
 								profile_uuid,
 								m_sha,
-								IndexedEntry::Binary { meta: ManifestMeta::from_manifest(&manifest, &index.media) },
+								IndexedEntry::Binary { meta: ManifestMeta::from_manifest(&manifest) },
 							);
 							if synced_inv.is_some() {
 								inv_flush.updates.push(InvUpdate {
@@ -4075,63 +4804,102 @@ fn execute_search_with_tree(
 					break;
 				}
 			}
-			let end = offset + piece.len() as u64;
-			let last = end >= entry_bytes || piece.is_empty();
+			let end = offset + piece_slice.len() as u64;
+			let last = end >= entry_bytes || piece_slice.is_empty();
 			if let Some(b) = builder.as_mut() {
-				b.push_raw_chunk(&piece, last);
+				b.push_raw_chunk(piece_slice, last);
 			}
-			let bytes: Vec<u8> = if carry.is_empty() {
-				piece
+			let bytes: Cow<'_, [u8]> = if carry.is_empty() {
+				Cow::Borrowed(piece_slice)
 			} else {
-				let mut merged = Vec::with_capacity(carry.len() + piece.len());
+				let mut merged = Vec::with_capacity(carry.len() + piece_slice.len());
 				merged.extend_from_slice(&carry);
-				merged.extend_from_slice(&piece);
-				merged
+				merged.extend_from_slice(piece_slice);
+				Cow::Owned(merged)
 			};
 			let base = offset - carry.len() as u64;
-			let cut_at = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |p| p + 1);
+			let cut_at = memchr::memrchr(b'\n', &bytes).map_or(0, |p| p + 1);
 			let whole = &bytes[..cut_at];
+			let rest_non_empty = cut_at < bytes.len();
 
-			if cut_at > 0 && !line_hit && !long && wanted == 0 && !matcher.chunk_has_match(whole, &mut scratch) {
-				let mut from_pos = 0usize;
-				while let Some(rel) = whole[from_pos..].iter().position(|&b| b == b'\n') {
-					let nl = from_pos + rel;
-					if use_regex && nl - from_pos > longest_line {
-						long_lines += 1;
-					}
-					line += 1;
-					from_pos = nl + 1;
-				}
-				if context > 0 {
-					let mut tail: Vec<ContextLine> = Vec::with_capacity(context);
-					let mut stop = cut_at - 1;
-					while tail.len() < context {
-						let begin = if stop == 0 {
-							0
-						} else {
-							whole[..stop].iter().rposition(|&b| b == b'\n').map_or(0, |p| p + 1)
-						};
-						tail.push(ContextLine { text: context_text(&whole[begin..stop]), start: base + begin as u64 });
-						if begin == 0 {
-							break;
-						}
-						stop = begin - 1;
-					}
-					for item in tail.into_iter().rev() {
-						ring.push_back(item);
-						if ring.len() > context {
-							ring.pop_front();
-						}
-					}
+			let chunk_jump = if cut_at > 0 { matcher.prepare_chunk_jump(whole) } else { None };
+			let literal_single_line_len = matcher.literal_single_line_needle_len();
+			if cut_at > 0
+				&& chunk_jump.is_none()
+				&& !line_hit
+				&& !long
+				&& !unsearched
+				&& wanted == 0
+				&& !matcher.chunk_has_match(whole)
+			{
+				count_skipped_lines(whole, use_regex, longest_line, &mut line, &mut long_lines);
+				if context > 0 && (!last || rest_non_empty) {
+					push_context_tail(&mut ring, whole, 0, cut_at, base, context);
 				}
 				line_start = base + cut_at as u64;
 			} else {
 				let mut start = 0usize;
 				while start < cut_at {
-					let Some(rel) = bytes[start..cut_at].iter().position(|&b| b == b'\n') else {
-						break;
+					let mut jumped_literal_offset: Option<usize> = None;
+					let stop = if let Some(jump) =
+						chunk_jump.filter(|_| !line_hit && !long && !unsearched && wanted == 0)
+					{
+						let Some(rel_match) = matcher.find_in_chunk_from(whole, jump, start) else {
+							count_skipped_lines(
+								&whole[start..cut_at],
+								use_regex,
+								longest_line,
+								&mut line,
+								&mut long_lines,
+							);
+							if context > 0 && (!last || rest_non_empty) {
+								push_context_tail(&mut ring, whole, start, cut_at, base, context);
+							}
+							line_start = base + cut_at as u64;
+							break;
+						};
+						let abs_match = start + rel_match;
+						if abs_match >= cut_at {
+							count_skipped_lines(
+								&whole[start..cut_at],
+								use_regex,
+								longest_line,
+								&mut line,
+								&mut long_lines,
+							);
+							if context > 0 && (!last || rest_non_empty) {
+								push_context_tail(&mut ring, whole, start, cut_at, base, context);
+							}
+							line_start = base + cut_at as u64;
+							break;
+						}
+						let line_begin =
+							memchr::memrchr(b'\n', &whole[start..abs_match]).map_or(start, |p| start + p + 1);
+						let line_end = memchr::memchr(b'\n', &whole[abs_match..cut_at]).map_or(cut_at, |p| abs_match + p);
+						if line_begin > start {
+							count_skipped_lines(
+								&whole[start..line_begin],
+								use_regex,
+								longest_line,
+								&mut line,
+								&mut long_lines,
+							);
+							push_context_tail(&mut ring, whole, start, line_begin, base, context);
+							line_start = base + line_begin as u64;
+							start = line_begin;
+						}
+						if let Some(needle_len) = literal_single_line_len {
+							if abs_match + needle_len <= line_end {
+								jumped_literal_offset = Some(abs_match - line_begin);
+							}
+						}
+						line_end
+					} else {
+						let Some(rel) = memchr::memchr(b'\n', &bytes[start..cut_at]) else {
+							break;
+						};
+						start + rel
 					};
-					let stop = start + rel;
 					let line_bytes = &bytes[start..stop];
 					if use_regex && !unsearched && line_bytes.len() > longest_line {
 						unsearched = true;
@@ -4139,7 +4907,14 @@ fn execute_search_with_tree(
 					}
 					if !line_hit && !unsearched && (!line_bytes.is_empty() || use_regex) {
 						let text_line = String::from_utf8_lossy(line_bytes);
-						if let Some(found) = matcher.find_str(&text_line, &mut scratch) {
+						let found = if let Some(jump_off) =
+							jumped_literal_offset.filter(|_| matches!(text_line, Cow::Borrowed(_)))
+						{
+							Some(jump_off)
+						} else {
+							matcher.find_str(&text_line)
+						};
+						if let Some(found) = found {
 							line_hit = true;
 							if files_only {
 								count += 1;
@@ -4231,7 +5006,7 @@ fn execute_search_with_tree(
 					}
 					if !line_hit && !unsearched {
 						let text_line = String::from_utf8_lossy(rest);
-						if let Some(found) = matcher.find_str(&text_line, &mut scratch) {
+						if let Some(found) = matcher.find_str(&text_line) {
 							line_hit = true;
 							if files_only {
 								count += 1;
@@ -4313,7 +5088,7 @@ fn execute_search_with_tree(
 				} else {
 					if !line_hit && !unsearched && whole_len > 0 {
 						let text_line = String::from_utf8_lossy(&rest[..whole_len]);
-						if let Some(found) = matcher.find_str(&text_line, &mut scratch) {
+						if let Some(found) = matcher.find_str(&text_line) {
 							line_hit = true;
 							if files_only {
 								count += 1;
@@ -4419,7 +5194,7 @@ fn execute_search_with_tree(
 			if !skipped {
 				let max_line_bytes = b.max_line_bytes;
 				let long_lines_1m = b.long_lines_1m;
-				let (indexed_entry, exact_tris) = b.finish(ManifestMeta::from_manifest(&manifest, &index.media));
+				let (indexed_entry, exact_tris) = b.finish(ManifestMeta::from_manifest(&manifest));
 				index.put_trigram(profile_uuid, m_sha, indexed_entry);
 				if synced_inv.is_some() {
 					let kind = if exact_tris.is_some() { DOC_INDEXED } else { DOC_BLOOM_ONLY };
@@ -4429,7 +5204,12 @@ fn execute_search_with_tree(
 						trigrams: exact_tris,
 					});
 					if inv_flush.updates.len() >= 64 {
-						inv_flush.flush();
+						inv_flush.flush_incremental(
+							&trigram_query,
+							&mut inv_candidates_gen,
+							&mut inv_active,
+							&mut inv_candidates,
+						);
 					}
 				}
 			}
@@ -5842,6 +6622,289 @@ mod tests {
 		assert_eq!(got, vec![1, 2, 3, 5, 7, 8, 9, 10]);
 	}
 
+	#[test]
+	fn inverted_index_streaming_intersection_and_merge_compact() {
+		let budget = Arc::new(InvertedBudget::new(8 * 1024 * 1024));
+		let mut inv = InvertedIndex::new(5000, budget);
+		let profile = [9u8; 16];
+		let info = DocInfo { kind: DOC_INDEXED, long_lines_1m: 0, max_line_bytes: 64 };
+		let tri_rare = 0x726172u32;
+		let tri_mid = 0x6d6964u32;
+		let tri_ubiq = 0x756269u32;
+		for d in [10u32, 20, 30, 40, 50] {
+			inv.record_doc(profile, d, info, Some(&[tri_rare, tri_mid, tri_ubiq]));
+		}
+		for d in [15u32, 25, 35, 45, 55, 65, 75, 85, 95, 105] {
+			inv.record_doc(profile, d, info, Some(&[tri_mid, tri_ubiq]));
+		}
+		let mut patched = inv.patch_from(&[20, 40], 5000, 4998);
+		patched.record_doc(profile, 22, info, Some(&[tri_rare, tri_mid, tri_ubiq]));
+		patched.record_doc(profile, 5, info, Some(&[tri_rare, tri_ubiq]));
+		let and_q = CompiledTrigramQuery::from_query(&TrigramQuery::And(vec![
+			TrigramQuery::Exact(tri_rare),
+			TrigramQuery::Exact(tri_mid),
+		]));
+		assert_eq!(patched.eval_query(&and_q).unwrap(), vec![10, 22, 30, 50]);
+
+		patched.compact();
+		assert_eq!(patched.eval_query(&and_q).unwrap(), vec![10, 22, 30, 50]);
+
+		for d in 110u32..4300 {
+			patched.record_doc(profile, d, info, Some(&[tri_ubiq]));
+		}
+		let ubiq_and = CompiledTrigramQuery::from_query(&TrigramQuery::And(vec![
+			TrigramQuery::Exact(tri_rare),
+			TrigramQuery::Exact(tri_ubiq),
+		]));
+		let cands = patched.eval_query(&ubiq_and).unwrap();
+		for expected in [5u32, 10, 22, 30, 50] {
+			assert!(cands.binary_search(&expected).is_ok());
+		}
+	}
+
+	#[test]
+	fn trigram_builder_handles_split_multibyte_utf8_without_chunk_clone() {
+		let sample = "alpha café €100 Straße 😀 omega\nsecond line\n".as_bytes();
+		let meta = ManifestMeta {
+			v2: true,
+			file_sha256: [0u8; 32],
+			bytes: sample.len() as u64,
+			media_id: 0,
+			media_extra: None,
+			executable: Some(false),
+		};
+		let mut whole = TrigramBuilder::new(sample.len() as u64);
+		whole.push_raw_chunk(sample, true);
+		let whole_max = whole.max_line_bytes;
+		let (_, expected_tris) = whole.finish(meta.clone());
+		let expected = expected_tris.unwrap();
+
+		for split in 1..sample.len() {
+			let mut b = TrigramBuilder::new(sample.len() as u64);
+			b.push_raw_chunk(&sample[..split], false);
+			b.push_raw_chunk(&sample[split..], true);
+			assert_eq!(b.max_line_bytes, whole_max, "split={split}");
+			let (_, tris) = b.finish(meta.clone());
+			assert_eq!(tris.unwrap(), expected, "split={split}");
+		}
+
+		let mut one_byte = TrigramBuilder::new(sample.len() as u64);
+		for (i, ch) in sample.chunks(1).enumerate() {
+			one_byte.push_raw_chunk(ch, i + 1 == sample.len());
+		}
+		assert_eq!(one_byte.max_line_bytes, whole_max);
+		let (_, one_byte_tris) = one_byte.finish(meta);
+		assert_eq!(one_byte_tris.unwrap(), expected);
+	}
+
+	#[test]
+	fn chunk_jump_matches_literal_and_regex_with_context_and_long_lines() {
+		let dir = temp_dir("chunk-jump");
+		let mut body = String::new();
+		for i in 1..=120 {
+			if i == 10 || i == 11 || i == 80 {
+				body.push_str(&format!("line {i} NEEDLE_{i} tail\n"));
+			} else if i == 40 {
+				body.push_str(&"x".repeat(80));
+				body.push_str(" NEEDLE_LONG\n");
+			} else if i == 60 {
+				body.push('\n');
+			} else {
+				body.push_str(&format!("filler line number {i} content\n"));
+			}
+		}
+		let entry = write_object_file(
+			&dir,
+			"big.txt",
+			"00000000-0000-4000-8000-0000000000b1",
+			body.as_bytes(),
+			64 * 1024,
+			0,
+		);
+		let index = SharedIndex::new(dir.clone(), 8);
+
+		for (query, regex, case_sensitive, context, files_only, longest_line) in [
+			("NEEDLE_", false, true, 2, false, None),
+			("needle_", false, false, 2, false, None),
+			("NEEDLE_[0-9]+", true, true, 2, false, Some(60)),
+			("needle_[0-9]+", true, false, 1, false, Some(60)),
+			("^$", true, true, 0, false, Some(60)),
+			("NEEDLE_", false, true, 0, true, None),
+		] {
+			let mut large = base_request(vec![entry.clone()], Some(query));
+			large.regex = regex;
+			large.case_sensitive = case_sensitive;
+			large.context = context;
+			large.files_only = files_only;
+			large.longest_line = longest_line;
+			large.piece_bytes = Some(256 * 1024);
+
+			let mut small = base_request(vec![entry.clone()], Some(query));
+			small.regex = regex;
+			small.case_sensitive = case_sensitive;
+			small.context = context;
+			small.files_only = files_only;
+			small.longest_line = longest_line;
+			small.piece_bytes = Some(64);
+
+			let r_large = execute_search(&index, &large).unwrap();
+			let r_small = execute_search(&index, &small).unwrap();
+			assert_eq!(r_large.hits, r_small.hits, "query={query} regex={regex} cs={case_sensitive}");
+			assert_eq!(r_large.files, r_small.files, "query={query} regex={regex} cs={case_sensitive}");
+			assert_eq!(r_large.long_lines, r_small.long_lines, "query={query} regex={regex} cs={case_sensitive}");
+		}
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn regex_non_word_boundary_across_chunk_boundary_has_no_phantom_hit() {
+		let dir = temp_dir("non-word-boundary-chunk");
+		let entry = write_object_file(
+			&dir,
+			"lines.txt",
+			"00000000-0000-4000-8000-000000000092",
+			b"a\nbb\nc\n",
+			1024,
+			0,
+		);
+		let index = SharedIndex::new(dir.clone(), 4);
+		let mut expected: Option<Vec<(u64, String)>> = None;
+		for piece_bytes in [256 * 1024usize, 2usize, 3usize] {
+			let mut req = base_request(vec![entry.clone()], Some(r"\B"));
+			req.regex = true;
+			req.piece_bytes = Some(piece_bytes);
+			let res = execute_search(&index, &req).unwrap();
+			let got: Vec<(u64, String)> = res.hits.into_iter().map(|h| (h.line, h.text)).collect();
+			assert_eq!(got, vec![(2, "bb".to_string())], "piece_bytes={piece_bytes}");
+			if let Some(ref prev) = expected {
+				assert_eq!(&got, prev, "piece_bytes={piece_bytes}");
+			} else {
+				expected = Some(got);
+			}
+		}
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn typed_manifest_parser_validates_v1_v2_and_rejects_malformed_shapes() {
+		let media = MediaInterner::new();
+		let sha = "a".repeat(64);
+		let v1_null = format!(
+			r#"{{"schema":"qorpera.cloud-file-manifest/v1","fileSha256":"{sha}","bytes":10,"mediaType":null,"chunks":[{{"sha256":"{sha}","bytes":10}}]}}"#
+		);
+		let parsed_v1 = parse_manifest_raw(v1_null.as_bytes(), &media).unwrap();
+		assert!(!parsed_v1.v2);
+		assert_eq!(parsed_v1.media_id, MEDIA_NONE);
+		assert_eq!(parsed_v1.media_type, None);
+		assert_eq!(parsed_v1.executable, None);
+		assert_eq!(parsed_v1.chunks.len(), 1);
+
+		let v2_ok = format!(
+			r#"{{"schema":"qorpera.cloud-file-manifest/v2","fileSha256":"{sha}","bytes":10,"mediaType":"text/plain","executable":true,"chunks":[{{"sha256":"{sha}","bytes":10}}]}}"#
+		);
+		let parsed_v2 = parse_manifest_raw(v2_ok.as_bytes(), &media).unwrap();
+		assert!(parsed_v2.v2);
+		assert_ne!(parsed_v2.media_id, MEDIA_NONE);
+		assert_eq!(parsed_v2.media_type.as_deref(), Some("text/plain"));
+		assert_eq!(parsed_v2.executable, Some(true));
+
+		let bad_cases: Vec<(String, &str)> = vec![
+			("{broken".to_string(), "Manifest is not JSON"),
+			("[]".to_string(), "Manifest is not an object"),
+			(
+				format!(
+					r#"{{"schema":"qorpera.cloud-file-manifest/v1","fileSha256":"{sha}","bytes":10,"chunks":[{{"sha256":"{sha}","bytes":10}}]}}"#
+				),
+				"Manifest has an unknown shape",
+			),
+			(
+				format!(
+					r#"{{"schema":"qorpera.cloud-file-manifest/v1","fileSha256":"{sha}","bytes":10,"mediaType":null,"executable":false,"chunks":[{{"sha256":"{sha}","bytes":10}}]}}"#
+				),
+				"Manifest has an unknown shape",
+			),
+			(
+				format!(
+					r#"{{"schema":"qorpera.cloud-file-manifest/v2","fileSha256":"{sha}","bytes":10,"mediaType":"text/plain","executable":false,"extra":1,"chunks":[{{"sha256":"{sha}","bytes":10}}]}}"#
+				),
+				"Manifest has an unknown shape",
+			),
+			(
+				format!(
+					r#"{{"schema":"qorpera.cloud-file-manifest/v2","fileSha256":"{sha}","bytes":10,"mediaType":"text/plain","executable":false,"chunks":[{{"sha256":"{sha}","bytes":10,"extra":1}}]}}"#
+				),
+				"Manifest chunk is invalid",
+			),
+			(
+				format!(
+					r#"{{"schema":"qorpera.cloud-file-manifest/v2","fileSha256":"{sha}","bytes":12,"mediaType":"text/plain","executable":false,"chunks":[{{"sha256":"{sha}","bytes":10}}]}}"#
+				),
+				"Manifest chunks do not add up to the file",
+			),
+		];
+		for (raw, expected_msg) in bad_cases {
+			let err = parse_manifest_raw(raw.as_bytes(), &media).err().expect("expected integrity error");
+			assert_eq!(err.message(), expected_msg);
+		}
+	}
+
+	#[test]
+	fn incremental_flush_updates_candidates_and_re_evaluates_on_concurrent_writes() {
+		let budget = Arc::new(InvertedBudget::new(4 * 1024 * 1024));
+		let inv = RwLock::new(InvertedIndex::new(16, budget));
+		let profile = [4u8; 16];
+		let info = DocInfo { kind: DOC_INDEXED, long_lines_1m: 0, max_line_bytes: 32 };
+		let tri_a = 0x616263u32;
+		let tri_b = 0x646566u32;
+		let query = CompiledTrigramQuery::from_query(&TrigramQuery::Exact(tri_a));
+
+		let mut cand_gen: Option<u64> = None;
+		let mut active = false;
+		let mut cands: Option<Vec<u32>> = None;
+		{
+			let guard = inv.read().unwrap();
+			sync_inv_candidates(&guard, profile, &query, &mut cand_gen, &mut active, &mut cands);
+		}
+		assert!(!active);
+		assert_eq!(cand_gen, Some(0));
+
+		let mut flush = InvFlushGuard { inverted: Some(&inv), profile_uuid: Some(profile), updates: Vec::new() };
+		flush.updates.push(InvUpdate { doc_id: 1, info, trigrams: Some(vec![tri_a]) });
+		flush.updates.push(InvUpdate { doc_id: 2, info, trigrams: Some(vec![tri_b]) });
+		flush.flush_incremental(&query, &mut cand_gen, &mut active, &mut cands);
+		assert!(active);
+		assert_eq!(cands, Some(vec![1]));
+		assert_eq!(cand_gen, Some(inv.read().unwrap().generation));
+
+		flush.updates.push(InvUpdate { doc_id: 3, info, trigrams: Some(vec![tri_a, tri_b]) });
+		flush.flush_incremental(&query, &mut cand_gen, &mut active, &mut cands);
+		assert_eq!(cands, Some(vec![1, 3]));
+		let gen_before_concurrent = inv.read().unwrap().generation;
+		assert_eq!(cand_gen, Some(gen_before_concurrent));
+
+		inv.write().unwrap().record_doc(profile, 4, info, Some(&[tri_a]));
+		flush.updates.push(InvUpdate { doc_id: 5, info, trigrams: Some(vec![tri_b]) });
+		flush.flush_incremental(&query, &mut cand_gen, &mut active, &mut cands);
+		assert_eq!(cand_gen, Some(gen_before_concurrent));
+		{
+			let guard = inv.read().unwrap();
+			sync_inv_candidates(&guard, profile, &query, &mut cand_gen, &mut active, &mut cands);
+		}
+		assert_eq!(cands, Some(vec![1, 3, 4]));
+	}
+
+	#[test]
+	fn parse_worker_message_handles_tagged_and_untagged_frames() {
+		let drop_msg = br#"{"op":"dropTree","id":7,"snapshotId":99}"#;
+		assert!(matches!(parse_worker_message(drop_msg).unwrap(), WorkerMessage::DropTree(m) if m.snapshot_id == 99));
+
+		let untagged_search = br#"{"id":1,"version":2,"query":"abc","regex":false,"path":"","namesOnly":false,"filesOnly":false,"caseSensitive":false,"context":0,"links":true,"after":null,"sliceMs":1000}"#;
+		assert!(matches!(parse_worker_message(untagged_search).unwrap(), WorkerMessage::Search(r) if r.id == 1));
+
+		let pad = " ".repeat(300);
+		let late_op = format!(r#"{{"id":8,{pad}"snapshotId":42,"op":"dropTree"}}"#);
+		assert!(matches!(parse_worker_message(late_op.as_bytes()).unwrap(), WorkerMessage::DropTree(m) if m.snapshot_id == 42));
+	}
 	fn pipe_buffer() -> (SharedBuf, SharedReader) {
 		let arc = Arc::new(Mutex::new(Vec::new()));
 		(SharedBuf(arc.clone()), SharedReader { buf: arc, pos: 0 })

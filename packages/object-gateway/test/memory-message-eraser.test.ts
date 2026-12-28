@@ -141,7 +141,8 @@ function database(
 	const plans = [...(options.plans ?? [])];
 	const steps = new Map<string, unknown[]>();
 	for (const [method, answers] of Object.entries(options.steps ?? {})) steps.set(method, [...answers]);
-	let manifest = "";
+	const manifests = new Map<string, string>();
+	let intentSeq = 0;
 	const authority = {
 		async publisher(method: string, args: Record<string, unknown>) {
 			calls.push({ method, args });
@@ -169,25 +170,34 @@ function database(
 					options.queue?.settle(args.p_erase_id as string, answer);
 					return reply(answer, args.p_erase_id as string);
 				}
-				case "qorpera_folder_open_upload":
-					manifest = args.p_manifest as string;
+				case "qorpera_folder_open_upload": {
+					const manifest = args.p_manifest as string;
+					const currentIntent =
+						intentSeq === 0
+							? intentId
+							: `96000000-0000-4000-8000-${(0xf0 + intentSeq).toString(16).padStart(12, "0")}`;
+					intentSeq++;
+					manifests.set(currentIntent, manifest);
 					return {
 						schema: "qorpera.folder-upload/v1",
-						intentId,
+						intentId: currentIntent,
 						manifestSha256: digest(manifest),
 						expiresAt: "x",
 						present: [],
 					};
+				}
 				case "qorpera_folder_authorize_object_upload":
 					return { schema: "qorpera.folder-object-upload/v1", profileId };
 				case "qorpera_folder_confirm_object":
 					return { schema: "qorpera.folder-object/v1", sha256: args.p_sha256, bytes: args.p_bytes };
 				case "qorpera_folder_seal_upload": {
+					const currentIntent = args.p_intent as string;
+					const manifest = manifests.get(currentIntent) ?? "";
 					const sealed = JSON.parse(manifest);
 					return {
 						schema: "qorpera.folder-seal/v1",
 						state: "sealed",
-						intentId,
+						intentId: currentIntent,
 						file: {
 							manifestSha256: digest(manifest),
 							fileSha256: sealed.fileSha256,

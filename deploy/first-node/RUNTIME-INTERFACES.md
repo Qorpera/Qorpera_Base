@@ -552,7 +552,7 @@ Jonas, 2 October 2026 (decision 4); contract amendment item 10.
   - A ChatGPT plan pays only for work its own member starts, and no other member's activity triggers calls on it
     (2026-10-01 amendment). So it never pays for work alone. On a plan login, supervision brings the cards and the
     personal rules, and payment follows today's rule.
-  - A Claude login never pays for agent work.
+  - A Claude login never pays for work alone (contract, 2026-12-26 amendment).
   - Work stops at a usage limit.
   - Where the supervisor's login may not pay, today's rule applies.
 - **Consent is a record, not a cell.** Payment follows the member's own consent record, kept with their settings in

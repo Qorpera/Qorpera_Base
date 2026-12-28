@@ -1,8 +1,8 @@
-import { randomBytes } from "node:crypto";
-import { chmod, lstat, mkdir, open, readFile, rename, unlink } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { createHash, randomBytes } from "node:crypto";
+import { chmod, lstat, mkdir, open, readFile, realpath, rename, unlink } from "node:fs/promises";
+import { basename, dirname, join, resolve } from "node:path";
 import { Transform } from "node:stream";
-import { parseUuid } from "@qorpera/contracts";
+import { isReservedBaseEnvName, parseUuid } from "@qorpera/contracts";
 import { buildAppSecretMask } from "./coding-command-secrets.ts";
 import { CODING_SECRET_MASK_MINIMUM_BYTES, CodingSecretMask } from "./coding-secret-mask.ts";
 
@@ -11,48 +11,28 @@ export const APP_SECRETS_FILE_MODE = 0o400;
 export const APP_SECRETS_DIR_MODE = 0o700;
 export const APP_SLUG_PATTERN = /^[a-z0-9][a-z0-9-]{1,46}[a-z0-9]$/;
 const APP_ENV_NAME_PATTERN = /^[A-Z][A-Z0-9_]{0,63}$/;
-const APP_ENV_REFUSED_PREFIX = /^(LC|GIT|LD|DYLD|QORPERA|SSH|XDG|DOCKER|CLAUDE|CODEX)_/;
-const APP_ENV_RESERVED = new Set([
-	"HOME",
-	"PATH",
-	"TMPDIR",
+const APP_ENV_EXTRA_REFUSED_PREFIX = /^(PYTHON|PERL5|RUBY)/;
+const APP_ENV_EXTRA_RESERVED = new Set([
 	"TMP",
 	"TEMP",
-	"USER",
-	"LOGNAME",
-	"SHELL",
 	"PWD",
 	"OLDPWD",
 	"TERM",
 	"COLORTERM",
 	"COLUMNS",
 	"LINES",
-	"LANG",
 	"LANGUAGE",
 	"TZ",
-	"BASH_ENV",
-	"ENV",
-	"IFS",
 	"PS1",
 	"PS2",
 	"PS4",
-	"PROMPT_COMMAND",
-	"SHELLOPTS",
-	"BASHOPTS",
-	"CDPATH",
-	"GLOBIGNORE",
 	"HOSTNAME",
 	"SHLVL",
 	"MAIL",
 	"MAILPATH",
-	"HTTP_PROXY",
-	"HTTPS_PROXY",
-	"NO_PROXY",
-	"ALL_PROXY",
-	"FTP_PROXY",
-	"SSL_CERT_FILE",
-	"SSL_CERT_DIR",
-	"NODE_EXTRA_CA_CERTS",
+	"GCONV_PATH",
+	"HOSTALIASES",
+	"ZDOTDIR",
 ]);
 const LONE_SURROGATE = /[\ud800-\udfff]/u;
 const MAX_VALUE_BYTES = 32 * 1024;
@@ -104,8 +84,9 @@ export function appSecretEnvNameAllowed(name: string): boolean {
 	return (
 		typeof name === "string" &&
 		APP_ENV_NAME_PATTERN.test(name) &&
-		!APP_ENV_REFUSED_PREFIX.test(name) &&
-		!APP_ENV_RESERVED.has(name)
+		!isReservedBaseEnvName(name) &&
+		!APP_ENV_EXTRA_REFUSED_PREFIX.test(name) &&
+		!APP_ENV_EXTRA_RESERVED.has(name)
 	);
 }
 
@@ -214,6 +195,69 @@ export function formatAppEnvFile(entries: Readonly<Record<string, string>>): Buf
 	return payload;
 }
 
+function unescapeDotenvValue(raw: string): string {
+	if (raw.length >= 2 && raw.startsWith('"') && raw.endsWith('"')) {
+		const inner = raw.slice(1, -1);
+		let out = "";
+		for (let i = 0; i < inner.length; i += 1) {
+			const ch = inner[i]!;
+			if (ch === "\\" && i + 1 < inner.length) {
+				const next = inner[i + 1]!;
+				i += 1;
+				if (next === "n") out += "\n";
+				else if (next === "r") out += "\r";
+				else out += next;
+			} else {
+				out += ch;
+			}
+		}
+		return out;
+	}
+	return raw;
+}
+
+function maskFromEnvBytes(bytes: Buffer): CodingSecretMask {
+	const mask = new CodingSecretMask();
+	const text = bytes.toString("utf8");
+	for (const line of text.split("\n")) {
+		const eq = line.indexOf("=");
+		if (eq <= 0) continue;
+		const value = unescapeDotenvValue(line.slice(eq + 1));
+		if (
+			value.includes("\0") ||
+			LONE_SURROGATE.test(value) ||
+			Buffer.byteLength(value, "utf8") < CODING_SECRET_MASK_MINIMUM_BYTES
+		) {
+			continue;
+		}
+		mask.add(value);
+	}
+	return mask;
+}
+
+async function resolveRealOrAncestorPath(targetPath: string): Promise<string | null> {
+	let cursor = resolve(targetPath);
+	const tail: string[] = [];
+	for (;;) {
+		try {
+			await lstat(cursor);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException | null)?.code !== "ENOENT") return null;
+			const parent = dirname(cursor);
+			if (parent === cursor) return null;
+			tail.push(basename(cursor));
+			cursor = parent;
+			continue;
+		}
+		try {
+			const real = await realpath(cursor);
+			return tail.length > 0 ? join(real, ...tail.reverse()) : real;
+		} catch {
+			return null;
+		}
+	}
+}
+
 function unescapeMountPath(raw: string): string {
 	return raw.replace(/\\([0-7]{3})/g, (_match, octal: string) => String.fromCharCode(Number.parseInt(octal, 8)));
 }
@@ -228,7 +272,8 @@ export async function isTmpfsMountedPath(
 	} catch {
 		return false;
 	}
-	const resolved = resolve(targetPath);
+	const resolved = await resolveRealOrAncestorPath(targetPath);
+	if (resolved === null) return false;
 	let bestMount = "";
 	let bestFs = "";
 	for (const line of content.split("\n")) {
@@ -460,6 +505,7 @@ export class CompanyMachineSecretsManager {
 	readonly #rootDir: string;
 	readonly #verifyTmpfs: TmpfsVerifier;
 	readonly #active = new Map<string, { readonly envPath: string; readonly mask: CodingSecretMask }>();
+	readonly #snapshots = new Map<string, { readonly digest: string; readonly mask: CodingSecretMask }>();
 
 	constructor(options?: { readonly rootDir?: string; readonly verifyTmpfs?: TmpfsVerifier }) {
 		this.#rootDir = validateRootDir(options?.rootDir ?? APP_SECRETS_TMPFS_DIR);
@@ -467,12 +513,33 @@ export class CompanyMachineSecretsManager {
 	}
 
 	async #writeAtomicEnv(targetPath: string, slug: string, envBuffer: Buffer): Promise<void> {
-		const tmpfsOk = await this.#verifyTmpfs(this.#rootDir);
-		if (!tmpfsOk) {
+		try {
+			const existing = await lstat(this.#rootDir);
+			if (existing.isSymbolicLink() || !existing.isDirectory()) {
+				throw new Error("APP_SECRETS_SYMLINK_REFUSED");
+			}
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException | null)?.code !== "ENOENT") throw error;
+		}
+		const candidateDir = await resolveRealOrAncestorPath(this.#rootDir);
+		if (candidateDir === null) {
+			throw new Error("APP_SECRETS_SYMLINK_REFUSED");
+		}
+		if (!(await this.#verifyTmpfs(candidateDir))) {
 			throw new Error("APP_SECRETS_NOT_TMPFS");
 		}
-		await mkdir(dirname(targetPath), { recursive: true, mode: APP_SECRETS_DIR_MODE });
-		const tmpPath = join(dirname(targetPath), `.${slug}.${randomBytes(8).toString("hex")}.tmp`);
+		await mkdir(this.#rootDir, { recursive: true, mode: APP_SECRETS_DIR_MODE });
+		const rootInfo = await lstat(this.#rootDir);
+		if (rootInfo.isSymbolicLink() || !rootInfo.isDirectory()) {
+			throw new Error("APP_SECRETS_SYMLINK_REFUSED");
+		}
+		await chmod(this.#rootDir, APP_SECRETS_DIR_MODE);
+		const realRootDir = await realpath(this.#rootDir);
+		if (realRootDir !== candidateDir && !(await this.#verifyTmpfs(realRootDir))) {
+			throw new Error("APP_SECRETS_NOT_TMPFS");
+		}
+		const resolvedTarget = join(realRootDir, basename(targetPath));
+		const tmpPath = join(realRootDir, `.${slug}.${randomBytes(8).toString("hex")}.tmp`);
 		const handle = await open(tmpPath, "wx", 0o600);
 		try {
 			await handle.writeFile(envBuffer);
@@ -483,7 +550,7 @@ export class CompanyMachineSecretsManager {
 			throw error;
 		}
 		await handle.close();
-		await rename(tmpPath, targetPath);
+		await rename(tmpPath, resolvedTarget);
 	}
 
 	async deliver(bundle: HostedAppSecretBundle): Promise<HostedAppDeliveredSecrets> {
@@ -526,11 +593,19 @@ export class CompanyMachineSecretsManager {
 	}
 
 	async snapshot(slug: string): Promise<Buffer | null> {
-		const envPath = appSecretEnvPath(slug, this.#rootDir);
+		const validSlug = validateAppSlug(slug);
+		const envPath = appSecretEnvPath(validSlug, this.#rootDir);
 		try {
 			const info = await lstat(envPath);
 			if (!info.isFile()) return null;
-			return await readFile(envPath);
+			const bytes = await readFile(envPath);
+			const active = this.#active.get(validSlug);
+			const digest = createHash("sha256").update(bytes).digest("hex");
+			this.#snapshots.set(validSlug, {
+				digest,
+				mask: active?.mask ?? maskFromEnvBytes(bytes),
+			});
+			return bytes;
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException | null)?.code === "ENOENT") return null;
 			throw error;
@@ -540,11 +615,17 @@ export class CompanyMachineSecretsManager {
 	async restore(slug: string, previousBytes: Buffer | null): Promise<void> {
 		const validSlug = validateAppSlug(slug);
 		if (previousBytes === null) {
+			this.#snapshots.delete(validSlug);
 			await this.scrub(validSlug);
 			return;
 		}
 		const envPath = appSecretEnvPath(validSlug, this.#rootDir);
 		await this.#writeAtomicEnv(envPath, validSlug, previousBytes);
+		const digest = createHash("sha256").update(previousBytes).digest("hex");
+		const saved = this.#snapshots.get(validSlug);
+		const restoredMask = saved && saved.digest === digest ? saved.mask : maskFromEnvBytes(previousBytes);
+		this.#snapshots.delete(validSlug);
+		this.#active.set(validSlug, { envPath, mask: restoredMask });
 	}
 
 	maskFor(slug: string): CodingSecretMask | null {
@@ -566,6 +647,7 @@ export class CompanyMachineSecretsManager {
 		const active = this.#active.get(validSlug);
 		const envPath = active?.envPath ?? appSecretEnvPath(validSlug, this.#rootDir);
 		this.#active.delete(validSlug);
+		this.#snapshots.delete(validSlug);
 		await scrubFile(envPath);
 	}
 

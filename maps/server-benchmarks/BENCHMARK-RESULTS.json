@@ -1,0 +1,456 @@
+{
+  "schema": "qorpera.benchmark-results/v2",
+  "environment": {
+    "machine": "qorpera-testvm-node02",
+    "os": "Ubuntu 26.04.1 LTS",
+    "kernel": "7.0.0-30-generic",
+    "nodeVersion": "v24.21.0",
+    "platform": "linux-x64",
+    "cpus": 10,
+    "postgresImage": "postgres:17.6-bookworm"
+  },
+  "runs": {
+    "pre_2535_baseline": {
+      "ref": "b7539e18556044260815d594b41675c44539ec36",
+      "description": "Exact commit before PR #2535 (8494bafd09^1)",
+      "runId": "20261130T142917-90269-53d7c4a1",
+      "ranAt": "2026-11-30T14:29:24.548Z",
+      "loadAtStart": 2.47
+    },
+    "origin_master_hydrogen": {
+      "ref": "7cabf4ca9e68f0862616d8a9837751fdd27e7305",
+      "description": "origin/master with Hydrogen PR #2535 plus PRs #2538, #2541, #2542",
+      "runId": "20261130T143456-91616-54b1247e",
+      "ranAt": "2026-11-30T14:35:09.180Z",
+      "loadAtStart": 6.16
+    },
+    "neon_head": {
+      "ref": "neon/redo-harness-audit-perf",
+      "description": "Gemini 4 Neon redo over 7cabf4ca9e",
+      "runId": "20261130T143817-92991-74f94ea8",
+      "ranAt": "2026-11-30T14:38:24.711Z",
+      "loadAtStart": 3.15
+    }
+  },
+  "reproduction": {
+    "fullNodeLivePgAndRust": "node scripts/run-on-node.mjs --machine node02 --build -- node scripts/benchmark-harness.mjs --with-rust --live-pg </dev/null",
+    "rustCrateIndividual": "cargo test --locked --release --test bench -- --ignored --nocapture"
+  },
+  "categories": {
+    "01_startup_and_provisioning": {
+      "metric": "node_agent_verify_stage_16mib_and_health_checks",
+      "pre_2535_baseline": {
+        "verify_4x4mib_ms": 31.605,
+        "stage_4x4mib_ms": 69.761,
+        "restart_health_and_switch_loopback_ms": 98.144
+      },
+      "origin_master_hydrogen": {
+        "verify_4x4mib_ms": 42.092,
+        "stage_4x4mib_ms": 97.667,
+        "restart_health_and_switch_loopback_ms": 54.741
+      },
+      "neon_head": {
+        "verify_4x4mib_ms": 27.042,
+        "stage_4x4mib_ms": 37.219,
+        "restart_health_and_switch_loopback_ms": 36.54
+      },
+      "comparison": {
+        "verify_neon_vs_baseline_x": 1.17,
+        "verify_neon_vs_hydrogen_x": 1.56,
+        "stage_neon_vs_baseline_x": 1.87,
+        "stage_neon_vs_hydrogen_x": 2.62,
+        "restart_health_neon_vs_baseline_x": 2.69,
+        "restart_health_neon_vs_hydrogen_x": 1.5
+      }
+    },
+    "02_database_and_sql": {
+      "metric": "company_data_gateway_live_postgres_17_6",
+      "pre_2535_baseline": {
+        "pool_keeper_size": 4,
+        "pool_read_size": 12,
+        "pool_write_size": 8,
+        "change_60_ms": 113.384,
+        "unwatched_schema_queries": 60,
+        "watch_once_20_ms": 41.674,
+        "size_queries": 20,
+        "size_target_db_skips": 0
+      },
+      "origin_master_hydrogen": {
+        "pool_keeper_size": 8,
+        "pool_read_size": 12,
+        "pool_write_size": 8,
+        "change_60_ms": 276.382,
+        "unwatched_schema_queries": 1,
+        "watch_once_20_ms": 54.269,
+        "size_queries": 20,
+        "size_target_db_skips": 19
+      },
+      "neon_head": {
+        "pool_keeper_size": 8,
+        "pool_read_size": 12,
+        "pool_write_size": 8,
+        "change_60_ms": 88.312,
+        "unwatched_schema_queries": 1,
+        "watch_once_20_ms": 27.079,
+        "size_queries": 20,
+        "size_target_db_skips": 19
+      },
+      "comparison": {
+        "unwatched_schema_query_reduction_x": 60,
+        "live_change_60_neon_vs_baseline_x": 1.28,
+        "live_watch_once_20_neon_vs_baseline_x": 1.54,
+        "note": "Real live PostgreSQL 17.6 Docker container via createGatewayHarness; replaces prior dummy Map microbenchmark."
+      }
+    },
+    "04_coding_work_and_git": {
+      "metric": "github_get_issue_and_pr_5x_loopback_12ms_rtt",
+      "pre_2535_baseline": {
+        "get_issue_5x_ms": 133.553,
+        "get_pr_5x_ms": 129.685
+      },
+      "origin_master_hydrogen": {
+        "get_issue_5x_ms": 82.626,
+        "get_pr_5x_ms": 75.864
+      },
+      "neon_head": {
+        "get_issue_5x_ms": 72.089,
+        "get_pr_5x_ms": 64.998
+      },
+      "comparison": {
+        "get_issue_neon_vs_baseline_x": 1.85,
+        "get_pr_neon_vs_baseline_x": 2.0
+      }
+    },
+    "05_computer_use_and_desktop": {
+      "metric": "computer_use_image_view_and_desktop_stream",
+      "pre_2535_baseline": {
+        "resize_1400x900_to_1120x720_ms": 76.684,
+        "resize_output_bytes": 264219,
+        "rgb_1280x720_reencode_ms": 39.807,
+        "rgb_1280x720_fast_path_ms": 2.118,
+        "desktop_encode_png_1280x720_ms": 5.234,
+        "desktop_encode_png_bytes": 13731,
+        "visible_rects_4096_ms": 0.815,
+        "visible_rects_kept": 4050
+      },
+      "origin_master_hydrogen": {
+        "resize_1400x900_to_1120x720_ms": 51.964,
+        "resize_output_bytes": 285451,
+        "rgb_1280x720_reencode_ms": 22.715,
+        "rgb_1280x720_fast_path_ms": 4.653,
+        "desktop_encode_png_1280x720_ms": 8.126,
+        "desktop_encode_png_bytes": 13731,
+        "visible_rects_4096_ms": 0.983,
+        "visible_rects_kept": 4050
+      },
+      "neon_head": {
+        "resize_1400x900_to_1120x720_ms": 43.298,
+        "resize_output_bytes": 358180,
+        "rgb_1280x720_reencode_ms": 13.376,
+        "rgb_1280x720_fast_path_ms": 2.736,
+        "desktop_encode_png_1280x720_ms": 5.469,
+        "desktop_encode_png_bytes": 13731,
+        "visible_rects_4096_ms": 0.61,
+        "visible_rects_kept": 4050
+      },
+      "comparison": {
+        "resize_1400x900_neon_vs_baseline_x": 1.77,
+        "resize_1400x900_neon_vs_hydrogen_x": 1.2,
+        "rgb_1280x720_reencode_neon_vs_baseline_x": 2.98,
+        "rgb_1280x720_reencode_neon_vs_hydrogen_x": 1.7,
+        "visible_rects_4096_neon_vs_baseline_x": 1.34,
+        "visible_rects_4096_neon_vs_hydrogen_x": 1.61
+      }
+    },
+    "06_search_and_indexing_ts": {
+      "metric": "folder_search_text_fit_600_hits_x20",
+      "pre_2535_baseline": {
+        "after_ms": 1082.573,
+        "output_bytes": 31334
+      },
+      "origin_master_hydrogen": {
+        "after_ms": 28.523,
+        "output_bytes": 31334
+      },
+      "neon_head": {
+        "after_ms": 36.96,
+        "output_bytes": 31334
+      },
+      "comparison": {
+        "neon_vs_baseline_x": 29.29
+      }
+    },
+    "07_reads_writes_and_storage": {
+      "metric": "journal_audit_50_fsync_and_artifact_gc_48_loopback",
+      "pre_2535_baseline": {
+        "journal_audit_50_ms": 13.318,
+        "artifact_gc_48_conc4_ms": 112.475,
+        "artifact_gc_48_conc12_ms": 48.315
+      },
+      "origin_master_hydrogen": {
+        "journal_audit_50_ms": 30.22,
+        "artifact_gc_48_conc4_ms": 128.239,
+        "artifact_gc_48_conc12_ms": 46.986
+      },
+      "neon_head": {
+        "journal_audit_50_ms": 6.97,
+        "artifact_gc_48_conc4_ms": 112.098,
+        "artifact_gc_48_conc12_ms": 48.536
+      },
+      "comparison": {
+        "journal_audit_50_neon_vs_baseline_x": 1.91,
+        "journal_audit_50_neon_vs_hydrogen_x": 4.34,
+        "artifact_gc_conc12_vs_conc4_x": 2.31
+      }
+    },
+    "08_network_egress_and_security": {
+      "metric": "oauth_cache_digital_post_mtls_and_enable_banking_jwt",
+      "pre_2535_baseline": {
+        "oauth_20_concurrent_ms": 19.246,
+        "oauth_20_concurrent_upstream_calls": 20,
+        "oauth_25_seq_uncached_ms": 163.405,
+        "oauth_25_seq_cached_ms": 166.973,
+        "digital_post_25_mtls_unpooled_ms": 47.404,
+        "digital_post_25_mtls_pooled_ms": 40.527,
+        "digital_post_handshakes_unpooled": 25,
+        "digital_post_handshakes_pooled": 25,
+        "enable_banking_40_jwt_uncached_ms": 7.559,
+        "enable_banking_40_jwt_cached_ms": 10.587,
+        "gmail_unblock_4_filters_loopback_ms": 52.362
+      },
+      "origin_master_hydrogen": {
+        "oauth_20_concurrent_ms": 10.87,
+        "oauth_20_concurrent_upstream_calls": 1,
+        "oauth_25_seq_uncached_ms": 178.596,
+        "oauth_25_seq_cached_ms": 0.069,
+        "digital_post_25_mtls_unpooled_ms": 61.02,
+        "digital_post_25_mtls_pooled_ms": 8.063,
+        "digital_post_handshakes_unpooled": 25,
+        "digital_post_handshakes_pooled": 1,
+        "enable_banking_40_jwt_uncached_ms": 8.049,
+        "enable_banking_40_jwt_cached_ms": 3.046,
+        "gmail_unblock_4_filters_loopback_ms": 34.276
+      },
+      "neon_head": {
+        "oauth_20_concurrent_ms": 10.53,
+        "oauth_20_concurrent_upstream_calls": 1,
+        "oauth_25_seq_uncached_ms": 163.858,
+        "oauth_25_seq_cached_ms": 0.322,
+        "digital_post_25_mtls_unpooled_ms": 44.918,
+        "digital_post_25_mtls_pooled_ms": 7.091,
+        "digital_post_handshakes_unpooled": 25,
+        "digital_post_handshakes_pooled": 1,
+        "enable_banking_40_jwt_uncached_ms": 7.546,
+        "enable_banking_40_jwt_cached_ms": 2.776,
+        "gmail_unblock_4_filters_loopback_ms": 29.882
+      },
+      "comparison": {
+        "oauth_concurrent_upstream_reduction_x": 20,
+        "oauth_25_seq_neon_vs_baseline_x": 518.55,
+        "digital_post_mtls_neon_vs_baseline_x": 5.72,
+        "digital_post_mtls_handshake_reduction_x": 25,
+        "enable_banking_jwt_neon_vs_baseline_x": 3.81,
+        "gmail_unblock_neon_vs_baseline_x": 1.75,
+        "security_note": "Neon hashes refreshToken cache keys with per-instance random-key HMAC-SHA256 (bounded 1024 entries) and configures Digital Post mTLS keepalive pooling on a dedicated per-transport HttpsAgent."
+      }
+    },
+    "09_orchestration_scheduling_and_agents": {
+      "metric": "mail_outbox_16_rejected_and_tool_boundary_16_parallel_reads",
+      "pre_2535_baseline": {
+        "mail_outbox_16_rejected_ms": 135.503,
+        "mail_outbox_rejected_verified": 16,
+        "tool_boundary_16_parallel_reads_ms": 38.411
+      },
+      "origin_master_hydrogen": {
+        "mail_outbox_16_rejected_ms": 17.035,
+        "mail_outbox_rejected_verified": 16,
+        "tool_boundary_16_parallel_reads_ms": 25.398
+      },
+      "neon_head": {
+        "mail_outbox_16_rejected_ms": 23.377,
+        "mail_outbox_rejected_verified": 16,
+        "tool_boundary_16_parallel_reads_ms": 18.642
+      },
+      "comparison": {
+        "mail_outbox_16_rejected_neon_vs_baseline_x": 5.8,
+        "tool_boundary_16_parallel_reads_neon_vs_baseline_x": 2.06,
+        "tool_boundary_16_parallel_reads_neon_vs_hydrogen_x": 1.36,
+        "action_review_first_poll_reduction_x": 10,
+        "note": "mail-outbox bounds rejected failure RPCs to 8 concurrent workers (prevents unbounded Promise.all fan-out); prior 99.72x Hydrogen claim measured an invalid HTTP 503 error response."
+      }
+    },
+    "10_capacity_density_and_releases": {
+      "metric": "release_4_distinct_keys_and_16_signed_releases_verify",
+      "pre_2535_baseline": {
+        "after_ms": 9.471,
+        "keys_loaded": 4,
+        "images_verified": 16
+      },
+      "origin_master_hydrogen": {
+        "after_ms": 32.763,
+        "keys_loaded": 4,
+        "images_verified": 16
+      },
+      "neon_head": {
+        "after_ms": 7.609,
+        "keys_loaded": 4,
+        "images_verified": 16
+      },
+      "comparison": {
+        "neon_vs_baseline_x": 1.24,
+        "neon_vs_hydrogen_x": 4.31
+      }
+    }
+  },
+  "rust": {
+    "qorpera-app-host": {
+      "pre_2535_baseline": {
+        "concurrent_starts": 24,
+        "lxd_calls": 148,
+        "wave1_wall_ms": 8.479336,
+        "wave2_wall_ms": 7.97693,
+        "wave1_new_unix_conns": 24,
+        "wave2_new_unix_conns": 24,
+        "start_p50_ms": 8.219787,
+        "start_p95_ms": 8.329897,
+        "oci_6layer_360files_import_ms": 40.713128
+      },
+      "origin_master_hydrogen": {
+        "concurrent_starts": 24,
+        "lxd_calls": 148,
+        "wave1_wall_ms": 9.891808,
+        "wave2_wall_ms": 8.963032,
+        "wave1_new_unix_conns": 24,
+        "wave2_new_unix_conns": 16,
+        "start_p50_ms": 9.46575,
+        "start_p95_ms": 9.567119,
+        "oci_6layer_360files_import_ms": 38.454083
+      },
+      "neon_head": {
+        "concurrent_starts": 24,
+        "lxd_calls": 148,
+        "wave1_wall_ms": 8.451487,
+        "wave2_wall_ms": 7.28996,
+        "wave1_new_unix_conns": 24,
+        "wave2_new_unix_conns": 0,
+        "start_p50_ms": 8.250937,
+        "start_p95_ms": 8.360797,
+        "oci_6layer_360files_import_ms": 32.845501
+      },
+      "comparison": {
+        "wave2_wall_neon_vs_baseline_x": 1.09,
+        "wave2_wall_neon_vs_hydrogen_x": 1.23,
+        "wave2_new_unix_conns_before_vs_hydrogen_vs_neon": [24, 16, 0],
+        "oci_6layer_import_neon_vs_baseline_x": 1.24,
+        "oci_6layer_import_neon_vs_hydrogen_x": 1.17
+      }
+    },
+    "qorpera-web-router": {
+      "pre_2535_baseline": {
+        "put_64x32k_total_ms": 29.043774,
+        "put_p50_ms": 17.777,
+        "put_p95_ms": 27.96,
+        "get_6400_encoded_total_ms": 12.805408,
+        "get_ops_per_sec": 499788.84,
+        "exists_batch_20x128_ms": 2.353655,
+        "routes_apply_50x200_sites_ms": 28.674527,
+        "routes_50k_static_lookups_legacy_ms": 6.310499,
+        "routes_50k_legacy_ops_per_sec": 7923303.69,
+        "hits": 112500
+      },
+      "origin_master_hydrogen": {
+        "put_64x32k_total_ms": 22.668038,
+        "put_p50_ms": 19.169,
+        "put_p95_ms": 21.859,
+        "get_6400_encoded_total_ms": 10.902351,
+        "get_ops_per_sec": 587029.35,
+        "exists_batch_20x128_ms": 2.166375,
+        "routes_apply_50x200_sites_ms": 31.004426,
+        "routes_50k_static_lookups_legacy_ms": 4.201309,
+        "routes_50k_legacy_ops_per_sec": 11901052.74,
+        "hits": 112500
+      },
+      "neon_head": {
+        "put_64x32k_total_ms": 22.870637,
+        "put_p50_ms": 19.519,
+        "put_p95_ms": 22.501,
+        "get_6400_encoded_total_ms": 11.164099,
+        "get_ops_per_sec": 573266.15,
+        "exists_batch_20x128_ms": 2.046284,
+        "routes_apply_50x200_sites_ms": 29.61682,
+        "routes_50k_static_lookups_legacy_ms": 3.543511,
+        "routes_50k_static_lookups_compiled_ms": 3.348781,
+        "routes_50k_compiled_ops_per_sec": 14930806.16,
+        "hits": 112500
+      },
+      "comparison": {
+        "put_64x32k_neon_vs_baseline_x": 1.27,
+        "get_6400_encoded_neon_vs_baseline_x": 1.15,
+        "exists_batch_neon_vs_baseline_x": 1.15,
+        "routes_50k_compiled_vs_baseline_x": 1.88,
+        "routes_50k_compiled_vs_hydrogen_x": 1.25
+      }
+    },
+    "qorpera-folder": {
+      "pre_2535_baseline": {
+        "files_indexed": 200,
+        "corpus_bytes": 1638400,
+        "sync_and_cold_search_ms": 7.343904,
+        "warm_200_substr_ms": 73.721437,
+        "warm_substr_qps": 2712.92,
+        "warm_100_regex_ms": 42.787876,
+        "warm_regex_qps": 2337.11,
+        "large_sparse_20x10mb_ms": 577.548049,
+        "large_sparse_regex_20x10mb_ms": 352.560341,
+        "peers_100x4_raw_tell_ms": 3.310979,
+        "peers_raw_heard_events": 404,
+        "peers_5x4_delayed_tell_ms": 40.986217,
+        "peers_delayed_heard_events": 20
+      },
+      "origin_master_hydrogen": {
+        "files_indexed": 200,
+        "corpus_bytes": 1638400,
+        "sync_and_cold_search_ms": 6.621303,
+        "warm_200_substr_ms": 67.659307,
+        "warm_substr_qps": 2955.99,
+        "warm_100_regex_ms": 38.924094,
+        "warm_regex_qps": 2569.1,
+        "large_sparse_20x10mb_ms": 523.207308,
+        "large_sparse_regex_20x10mb_ms": 301.826216,
+        "peers_100x4_raw_tell_ms": 11.18879,
+        "peers_raw_heard_events": 404,
+        "peers_5x4_delayed_tell_ms": 40.91385,
+        "peers_delayed_heard_events": 20
+      },
+      "neon_head": {
+        "files_indexed": 200,
+        "corpus_bytes": 1638400,
+        "sync_and_cold_search_ms": 2.550154,
+        "warm_200_substr_ms": 11.543738,
+        "warm_substr_qps": 17325.41,
+        "warm_100_regex_ms": 4.137299,
+        "warm_regex_qps": 24170.36,
+        "large_sparse_20x10mb_ms": 88.390602,
+        "large_sparse_regex_20x10mb_ms": 84.134642,
+        "peers_100x4_raw_tell_ms": 2.935153,
+        "peers_raw_heard_events": 404,
+        "peers_5x4_delayed_tell_ms": 41.153599,
+        "peers_delayed_heard_events": 20
+      },
+      "comparison": {
+        "sync_and_cold_search_neon_vs_baseline_x": 2.88,
+        "sync_and_cold_search_neon_vs_hydrogen_x": 2.6,
+        "warm_200_substr_neon_vs_baseline_x": 6.39,
+        "warm_200_substr_neon_vs_hydrogen_x": 5.86,
+        "warm_100_regex_neon_vs_baseline_x": 10.34,
+        "warm_100_regex_neon_vs_hydrogen_x": 9.41,
+        "large_sparse_20x10mb_neon_vs_baseline_x": 6.53,
+        "large_sparse_20x10mb_neon_vs_hydrogen_x": 5.92,
+        "large_sparse_regex_20x10mb_neon_vs_baseline_x": 4.19,
+        "large_sparse_regex_20x10mb_neon_vs_hydrogen_x": 3.59,
+        "peers_100x4_raw_tell_neon_vs_baseline_x": 1.13,
+        "peers_100x4_raw_tell_neon_vs_hydrogen_x": 3.81
+      }
+    }
+  }
+}

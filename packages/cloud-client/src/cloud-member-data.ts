@@ -1,39 +1,22 @@
 import { isUuid } from "@qorpera/contracts";
 import { cloudFileBytesSha256 } from "./cloud-file-bytes.ts";
-import { readBoundedCloudResponse, withCloudDeadline } from "./cloud-request.ts";
-
-/*
- * A member's questions to the company's databases (deploy/first-node/RUNTIME-COMPANY-DATABASES.md §3 and §5): named
- * reads kept as files, `data/<database>/queries/<question>.sql`, asked through the member gateway with the member's own
- * token. The data gateway reads each question's entry as the member, so the member's rights decide. When it does not
- * hold a question's text yet it names the file and its hash (`need`): the file is read here as the member, checked
- * against that hash, and the call is sent once more with it. Every answer is parsed with closed key sets. A watch is
- * held by the gateway until an answer differs from the one the caller holds, or for 20 s. Browser-safe.
- */
+import { CloudResponseLimitError, readBoundedCloudResponse, withCloudDeadline } from "./cloud-request.ts";
 
 export const CLOUD_MEMBER_DATA_DATABASE = /^[a-z][a-z0-9_]{0,39}$/;
 export const CLOUD_MEMBER_DATA_QUESTION = /^(?=.{1,60}$)[a-z0-9]+(?:-[a-z0-9]+)*$/;
-/** Questions one watch call holds, at most: the gateway's limit. */
 export const CLOUD_MEMBER_DATA_WATCHES = 24;
-/** A question's file, at most. */
 export const CLOUD_MEMBER_DATA_TEXT_BYTES = 16 * 1024;
-/** How long the gateway holds a watch call, in seconds, and how long the client waits for it: past the 30 s the member
- * gateway gives the route. */
 const WATCH_WAIT_S = 20;
 const WATCH_DEADLINE_MS = 35_000;
 const QUERY_DEADLINE_MS = 15_000;
-/** A question's answer, at most; a watch call's answers together, at most (each question's rows are at most 256 KiB at
- * the gateway and a call holds up to 24, and the member gateway passes at most 8 MiB); a refusal's body, at most. */
 const MAX_ANSWER_BYTES = 1024 * 1024;
 const MAX_WATCH_BYTES = 8 * 1024 * 1024;
 const MAX_REFUSAL_BYTES = 16 * 1024;
-/** Calls sent again with the texts the gateway asked for, at most. */
 const NEED_ROUNDS = 2;
 const SHA = /^[0-9a-f]{64}$/;
 const ETAG = /^[A-Za-z0-9_-]{1,128}$/;
 
 export class CloudMemberDataError extends Error {
-	/** The HTTP status that refused the call, or null when no answer did. */
 	readonly status: number | null;
 	readonly code: string | undefined;
 	readonly row: CloudMemberDataRow | null | undefined;
@@ -79,6 +62,12 @@ export interface CloudMemberDataColumn {
 	readonly settable: boolean;
 }
 
+export interface CloudMemberDataReference {
+	readonly columns: readonly string[];
+	readonly table: string;
+	readonly to: readonly string[];
+}
+
 export interface CloudMemberDataTable {
 	readonly name: string;
 	readonly kind: "table" | "view";
@@ -86,6 +75,7 @@ export interface CloudMemberDataTable {
 	readonly rows?: number;
 	readonly rowsAbout?: number;
 	readonly columns: readonly CloudMemberDataColumn[];
+	readonly references?: readonly CloudMemberDataReference[];
 }
 
 export interface CloudMemberDataNamed {
@@ -111,6 +101,7 @@ export interface CloudMemberDataDescription {
 	readonly databases: readonly CloudMemberDatabase[];
 	readonly companyBytes: number;
 	readonly limitBytes: number;
+	readonly can?: readonly string[];
 }
 
 export interface CloudMemberDataRow {
@@ -136,11 +127,19 @@ export interface CloudMemberDataTableAsked {
 	readonly order?: string;
 	readonly desc?: boolean;
 	readonly limit?: number;
+	readonly find?: string;
 }
 
 export interface CloudMemberDataTableWatch extends CloudMemberDataTableAsked {
 	readonly etag: string;
 }
+
+export const CLOUD_MEMBER_DATA_FIND_MAX = 200;
+export const CLOUD_MEMBER_DATA_AT_LIST = 200;
+export type CloudMemberDataAtValue = string | number | boolean;
+export type CloudMemberDataAt = Readonly<
+	Record<string, CloudMemberDataAtValue | null | readonly CloudMemberDataAtValue[]>
+>;
 
 export type CloudMemberDataValues = Readonly<Record<string, unknown>>;
 export type CloudMemberDataKey = Readonly<Record<string, unknown>>;
@@ -256,12 +255,10 @@ export interface CloudMemberDataChanged {
 	readonly asOf: string;
 }
 
-/** A question with the answer's etag the caller holds. */
 export interface CloudMemberDataWatch extends CloudMemberDataQuestion {
 	readonly etag: string;
 }
 
-/** An answer: rows are arrays in the columns' order. */
 export interface CloudMemberDataAnswer {
 	readonly columns: readonly string[];
 	readonly rows: readonly (readonly unknown[])[];
@@ -270,8 +267,6 @@ export interface CloudMemberDataAnswer {
 	readonly asOf: string;
 }
 
-/** `partial`: the call reached its deadline before it asked every question; the answers it has are good, and the next
- * call for the same questions goes on from the first one it did not reach. */
 export type CloudMemberDataWatchAnswer =
 	| {
 			readonly changed: readonly { readonly index: number; readonly answer: CloudMemberDataAnswer }[];
@@ -291,8 +286,6 @@ export type CloudMemberDataWatchedAnswer =
 	  }
 	| { readonly same: true; readonly partial?: true };
 
-/** A company file's text, read as the member, with the sha256 of its bytes; null when the member may not read it or
- * it is not there or not text. */
 export type CloudMemberDataTextReader = (
 	path: string,
 	maximumBytes: number,
@@ -303,7 +296,6 @@ function invalid(): never {
 	throw new CloudMemberDataError("The company's databases gave an answer this page does not know");
 }
 
-/** Exactly `keys`. */
 function closed(value: unknown, keys: readonly string[]): Record<string, unknown> {
 	if (!value || typeof value !== "object" || Array.isArray(value)) invalid();
 	const own = Object.keys(value);
@@ -329,7 +321,13 @@ export function parseCloudMemberDataAnswer(value: unknown): CloudMemberDataAnswe
 	return { columns: columns as string[], rows: rows as unknown[][], more, etag, asOf };
 }
 
-function parseWatchAnswer(value: unknown, count: number): CloudMemberDataWatchAnswer {
+function parseWatchResult<T>(
+	value: unknown,
+	count: number,
+	parseItem: (index: number, raw: unknown) => T,
+):
+	| { readonly changed: readonly { readonly index: number; readonly answer: T }[]; readonly partial?: true }
+	| { readonly same: true; readonly partial?: true } {
 	const partial = !!value && typeof value === "object" && Object.hasOwn(value, "partial");
 	if (partial && (value as Record<string, unknown>).partial !== true) invalid();
 	const more = partial ? (["partial"] as const) : ([] as const);
@@ -352,7 +350,7 @@ function parseWatchAnswer(value: unknown, count: number): CloudMemberDataWatchAn
 			)
 				invalid();
 			seen.add(index as number);
-			return { index: index as number, answer: parseCloudMemberDataAnswer(one.answer) };
+			return { index: index as number, answer: parseItem(index as number, one.answer) };
 		}),
 		...(partial ? { partial: true as const } : {}),
 	};
@@ -385,8 +383,25 @@ function parseNamed(value: unknown): CloudMemberDataNamed {
 	};
 }
 
+const isNames = (value: unknown): value is string[] =>
+	Array.isArray(value) && value.length > 0 && value.every((item) => isText(item, 200));
+
+function referenceOf(item: unknown, columns: readonly CloudMemberDataColumn[]): CloudMemberDataReference[] {
+	if (!item || typeof item !== "object") return [];
+	const { type, columns: from, references } = item as Record<string, unknown>;
+	if (type !== "foreign_key" || !references || typeof references !== "object") return [];
+	const { table, schema, columns: to } = references as Record<string, unknown>;
+	if (schema !== undefined || !isText(table, 200) || !isNames(from) || !isNames(to)) return [];
+	if (from.length !== to.length || from.some((name) => !columns.some((column) => column.name === name))) return [];
+	return [{ columns: from, table, to }];
+}
+
 function parseTable(value: unknown): CloudMemberDataTable {
-	const table = shapedKeys(value, ["name", "kind", "key", "columns"], ["rows", "rowsAbout"]);
+	const table = shapedKeys(
+		value,
+		["name", "kind", "key", "columns"],
+		["rows", "rowsAbout", "constraints", "indexes", "viewDefinition"],
+	);
 	if (!isText(table.name, 200) || (table.kind !== "table" && table.kind !== "view")) invalid();
 	if (
 		(table.rows !== undefined && !isCount(table.rows)) ||
@@ -395,12 +410,20 @@ function parseTable(value: unknown): CloudMemberDataTable {
 		invalid();
 	if (!Array.isArray(table.columns)) invalid();
 	const columns = table.columns.map((item) => {
-		const column = closed(item, ["name", "type", "settable"]);
+		const column = shapedKeys(item, ["name", "type", "settable"], ["nullable", "default"]);
 		if (!isText(column.name, 200) || !isText(column.type, 1024) || typeof column.settable !== "boolean") invalid();
+		if (column.nullable !== undefined && typeof column.nullable !== "boolean") invalid();
+		if (column.default !== undefined && column.default !== null && !isText(column.default, 4096)) invalid();
 		return { name: column.name, type: column.type, settable: column.settable };
 	});
 	const key = texts(table.key, 200);
 	if (key.some((name) => !columns.some((column) => column.name === name))) invalid();
+	if (table.constraints !== undefined && !Array.isArray(table.constraints)) invalid();
+	if (table.indexes !== undefined && !Array.isArray(table.indexes)) invalid();
+	if (table.viewDefinition !== undefined && typeof table.viewDefinition !== "string") invalid();
+	const references = ((table.constraints as unknown[] | undefined) ?? []).flatMap((item) =>
+		referenceOf(item, columns),
+	);
 	return {
 		name: table.name,
 		kind: table.kind,
@@ -408,18 +431,21 @@ function parseTable(value: unknown): CloudMemberDataTable {
 		...(table.rows === undefined ? {} : { rows: table.rows as number }),
 		...(table.rowsAbout === undefined ? {} : { rowsAbout: table.rowsAbout as number }),
 		columns,
+		...(references.length > 0 ? { references } : {}),
 	};
 }
 
 export function parseCloudMemberDataDescription(value: unknown): CloudMemberDataDescription {
-	const described = closed(value, ["databases", "companyBytes", "limitBytes"]);
+	const described = shapedKeys(value, ["databases", "companyBytes", "limitBytes"], ["can"]);
 	if (!Array.isArray(described.databases) || !isCount(described.companyBytes) || !isCount(described.limitBytes))
 		invalid();
+	const can = described.can === undefined ? undefined : texts(described.can, 40);
+	if (can && can.length > 32) invalid();
 	const databases = described.databases.map((item): CloudMemberDatabase => {
 		const one = shapedKeys(
 			item,
 			["database", "name", "about", "write", "list", "questions", "changes"],
-			["applied", "tables"],
+			["applied", "tables", "enums", "extensions", "ddlTruncated"],
 		);
 		if (typeof one.database !== "string" || !CLOUD_MEMBER_DATA_DATABASE.test(one.database)) invalid();
 		if ((one.name !== null && !isText(one.name, 16 * 1024)) || (one.about !== null && !isText(one.about, 16 * 1024)))
@@ -427,6 +453,9 @@ export function parseCloudMemberDataDescription(value: unknown): CloudMemberData
 		if (typeof one.write !== "boolean" || typeof one.list !== "boolean") invalid();
 		if (!Array.isArray(one.questions) || !Array.isArray(one.changes)) invalid();
 		if (!one.list && (one.tables !== undefined || one.applied !== undefined)) invalid();
+		if (one.enums !== undefined && !Array.isArray(one.enums)) invalid();
+		if (one.extensions !== undefined && !Array.isArray(one.extensions)) invalid();
+		if (one.ddlTruncated !== undefined && one.ddlTruncated !== true) invalid();
 		const applied =
 			one.applied === undefined
 				? undefined
@@ -459,7 +488,12 @@ export function parseCloudMemberDataDescription(value: unknown): CloudMemberData
 		};
 	});
 	if (new Set(databases.map((one) => one.database)).size !== databases.length) invalid();
-	return { databases, companyBytes: described.companyBytes, limitBytes: described.limitBytes };
+	return {
+		databases,
+		companyBytes: described.companyBytes,
+		limitBytes: described.limitBytes,
+		...(can ? { can } : {}),
+	};
 }
 
 function parseRow(value: unknown, width: number | null): CloudMemberDataRow {
@@ -632,50 +666,12 @@ function parseEdited(value: unknown): CloudMemberDataEdited {
 	return { columns, key, row: edited.row === null ? null : parseRow(edited.row, columns.length), asOf: edited.asOf };
 }
 
-function parseWatchedAnswer(value: unknown, watches: readonly CloudMemberDataWatched[]): CloudMemberDataWatchedAnswer {
-	const partial = !!value && typeof value === "object" && Object.hasOwn(value, "partial");
-	if (partial && (value as Record<string, unknown>).partial !== true) invalid();
-	const more = partial ? (["partial"] as const) : ([] as const);
-	if (value && typeof value === "object" && Object.hasOwn(value, "same")) {
-		if (closed(value, ["same", ...more]).same !== true) invalid();
-		return partial ? { same: true, partial: true } : { same: true };
-	}
-	const changed = closed(value, ["changed", ...more]).changed;
-	if (!Array.isArray(changed) || changed.length === 0 || changed.length > watches.length) invalid();
-	const seen = new Set<number>();
-	return {
-		changed: changed.map((item) => {
-			const one = closed(item, ["index", "answer"]);
-			const index = one.index;
-			if (
-				!Number.isSafeInteger(index) ||
-				(index as number) < 0 ||
-				(index as number) >= watches.length ||
-				seen.has(index as number)
-			)
-				invalid();
-			seen.add(index as number);
-			const watched = watches[index as number];
-			return {
-				index: index as number,
-				answer:
-					watched && "table" in watched
-						? parseCloudMemberDataPage(one.answer)
-						: parseCloudMemberDataAnswer(one.answer),
-			};
-		}),
-		...(partial ? { partial: true as const } : {}),
-	};
-}
-
-/** The files the gateway asked for, each a question of this call: `{ path, sha256 }`. */
 function parseNeed(value: unknown, paths: ReadonlySet<string>): { path: string; sha256: string }[] {
 	const need = closed(value, ["need"]).need;
 	if (!Array.isArray(need) || need.length === 0 || need.length > CLOUD_MEMBER_DATA_WATCHES) invalid();
 	return need.map((item) => {
 		const one = closed(item, ["path", "sha256"]);
 		if (typeof one.sha256 !== "string" || !SHA.test(one.sha256)) invalid();
-		// Only a question's own file of this call is read and sent: never another path the gateway names.
 		if (typeof one.path !== "string" || !paths.has(one.path))
 			throw new CloudMemberDataError("The company's databases asked for a file that is not this call's question");
 		return { path: one.path, sha256: one.sha256 };
@@ -749,6 +745,14 @@ function checkTable(asked: CloudMemberDataTableAsked): void {
 		(!Number.isSafeInteger(asked.limit) || asked.limit < 1 || asked.limit > CLOUD_MEMBER_DATA_PAGE_ROWS)
 	)
 		throw new CloudMemberDataError(`A page holds 1 to ${CLOUD_MEMBER_DATA_PAGE_ROWS} rows`);
+	if (
+		asked.find !== undefined &&
+		(typeof asked.find !== "string" ||
+			asked.find.trim() === "" ||
+			asked.find.length > CLOUD_MEMBER_DATA_FIND_MAX ||
+			asked.find.includes("\0"))
+	)
+		throw new CloudMemberDataError(`find is 1 to ${CLOUD_MEMBER_DATA_FIND_MAX} characters`);
 }
 
 function tableBody(asked: CloudMemberDataTableAsked): Record<string, unknown> {
@@ -758,7 +762,22 @@ function tableBody(asked: CloudMemberDataTableAsked): Record<string, unknown> {
 		...(asked.order === undefined ? {} : { order: asked.order }),
 		...(asked.desc === undefined ? {} : { desc: asked.desc }),
 		...(asked.limit === undefined ? {} : { limit: asked.limit }),
+		...(asked.find === undefined ? {} : { find: asked.find }),
 	};
+}
+
+function checkAt(at: CloudMemberDataAt): void {
+	const named = at && typeof at === "object" && !Array.isArray(at) ? Object.entries(at) : [];
+	const plain = (value: unknown) =>
+		typeof value === "boolean" ||
+		(typeof value === "string" && !value.includes("\0")) ||
+		(typeof value === "number" && Number.isFinite(value));
+	const given = (value: unknown) =>
+		value === null ||
+		plain(value) ||
+		(Array.isArray(value) && value.length >= 1 && value.length <= CLOUD_MEMBER_DATA_AT_LIST && value.every(plain));
+	if (named.length < 1 || named.length > 32 || named.some(([column, value]) => !isName(column) || !given(value)))
+		throw new CloudMemberDataError("at names 1 to 32 columns, each with a value, null or a list of values");
 }
 
 const plainObject = (value: unknown): value is Record<string, unknown> =>
@@ -809,8 +828,6 @@ export class CloudMemberData {
 	readonly #fetch: typeof fetch;
 	readonly #readText: CloudMemberDataTextReader;
 
-	/** `gatewayUrl`: the member gateway, an origin or the URL of the member gateway's function; calls go to
-	 * `<gatewayUrl>/v1/company-data/<environmentId>/…`. `readText` reads a question's file as the member. */
 	constructor(options: {
 		environmentId: string;
 		gatewayUrl: string;
@@ -869,9 +886,10 @@ export class CloudMemberData {
 			})),
 			wait: WATCH_WAIT_S,
 		};
-		return parseWatchAnswer(
+		return parseWatchResult(
 			await this.#ask("watch", body, watches.map(pathOf), WATCH_DEADLINE_MS, signal),
 			watches.length,
+			(_index, raw) => parseCloudMemberDataAnswer(raw),
 		);
 	}
 
@@ -889,16 +907,25 @@ export class CloudMemberData {
 	}
 
 	async rows(
-		asked: CloudMemberDataTableAsked & { readonly after?: readonly unknown[] },
+		asked: CloudMemberDataTableAsked & { readonly after?: readonly unknown[]; readonly at?: CloudMemberDataAt },
 		signal: AbortSignal,
 	): Promise<CloudMemberDataPage> {
 		checkTable(asked);
+		if (asked.at !== undefined) {
+			checkAt(asked.at);
+			if (asked.after !== undefined)
+				throw new CloudMemberDataError("at reads rows by their values: it takes no after");
+		}
 		if (
 			asked.after !== undefined &&
 			(!Array.isArray(asked.after) || asked.after.length === 0 || asked.after.length > 33)
 		)
 			throw new CloudMemberDataError("after is the next a page gave");
-		const body = { ...tableBody(asked), ...(asked.after === undefined ? {} : { after: asked.after }) };
+		const body = {
+			...tableBody(asked),
+			...(asked.after === undefined ? {} : { after: asked.after }),
+			...(asked.at === undefined ? {} : { at: asked.at }),
+		};
 		const answer = await this.#askFolder(
 			"rows",
 			body,
@@ -975,7 +1002,10 @@ export class CloudMemberData {
 			MAX_WATCH_BYTES,
 			signal,
 		);
-		return parseWatchedAnswer(answer, watches);
+		return parseWatchResult(answer, watches.length, (index, raw) => {
+			const watched = watches[index];
+			return watched && "table" in watched ? parseCloudMemberDataPage(raw) : parseCloudMemberDataAnswer(raw);
+		});
 	}
 
 	async #askFolder(
@@ -1060,7 +1090,6 @@ export class CloudMemberData {
 		}
 	}
 
-	/** A question's file, read as the member, when its bytes are the ones the gateway named. */
 	async #text(wanted: { path: string; sha256: string }, signal: AbortSignal): Promise<string> {
 		const read = await this.#readText(wanted.path, CLOUD_MEMBER_DATA_TEXT_BYTES, signal);
 		signal.throwIfAborted();
@@ -1068,7 +1097,6 @@ export class CloudMemberData {
 		const bytes = new TextEncoder().encode(read.text);
 		if (bytes.byteLength > CLOUD_MEMBER_DATA_TEXT_BYTES)
 			throw new CloudMemberDataError(`${wanted.path} is larger than 16 KiB`);
-		// The reader's word and the bytes themselves: both must be the file the gateway named.
 		if (read.sha256 !== wanted.sha256 || (await cloudFileBytesSha256(bytes)) !== wanted.sha256)
 			throw new CloudMemberDataError(`${wanted.path} changed while it was asked: try again`);
 		return read.text;
@@ -1111,7 +1139,7 @@ export class CloudMemberData {
 					bytes = await readBoundedCloudResponse(response, maximumBytes, requestSignal);
 				} catch (error) {
 					requestSignal.throwIfAborted();
-					if (error instanceof Error && /byte limit/.test(error.message))
+					if (error instanceof CloudResponseLimitError)
 						throw new CloudMemberDataError(`The answer is larger than ${maximumBytes / 1024 / 1024} MiB`);
 					throw error;
 				}
@@ -1143,7 +1171,6 @@ function refusedDetail(said: Record<string, unknown>): {
 	return { ...(code ? { code } : {}), ...(row !== undefined ? { row } : {}) };
 }
 
-/** A refusal in plain words: the gateway's own for a 4xx, sign in again for a 401. */
 async function refusal(response: Response, signal: AbortSignal): Promise<CloudMemberDataError> {
 	const status = response.status;
 	if (status === 401) {

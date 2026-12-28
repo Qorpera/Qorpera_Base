@@ -1,3 +1,4 @@
+import { claudeKeyInText } from "../../cloud/client.ts";
 import { QUOTES_MAX } from "../../cloud/quotes.ts";
 import type { RoomDraft } from "../../cloud/room-drafts.ts";
 import { h, icon, personAvatar, replace } from "../../ui/dom.ts";
@@ -53,6 +54,7 @@ const droppedText = () => t("A quote was taken out: the draft now quotes the sam
  * composer's own quote note; a teammate's draft, open in its panel, says all of them. */
 function statusText(status: DraftStatus, own: boolean): string {
 	if (status === "retrying") return own ? "" : t("Not saved yet. Trying again…");
+	if (status === "api-key") return claudeKeyInText();
 	if (status === "too-long") return t("Too long to share. Shorten it to share your changes.");
 	if (status === "quote-limit")
 		return own
@@ -508,8 +510,9 @@ export class SharedDrafts {
 	#autosize(input: HTMLTextAreaElement): void {
 		input.style.height = "auto";
 		const tallest = Number.parseFloat(getComputedStyle(input).maxHeight) || Number.POSITIVE_INFINITY;
-		input.style.height = `${Math.min(input.scrollHeight, tallest)}px`;
-		input.style.overflowY = input.scrollHeight > tallest ? "auto" : "hidden";
+		const contentHeight = input.scrollHeight;
+		input.style.height = `${Math.min(contentHeight, tallest)}px`;
+		input.style.overflowY = contentHeight > tallest ? "auto" : "hidden";
 		this.#resized();
 	}
 }

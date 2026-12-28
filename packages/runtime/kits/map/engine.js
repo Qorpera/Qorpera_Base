@@ -1,16 +1,7 @@
-// The map kit's engine: "What are we making, and who is at it?"
-// The company, or one owner's area, as one picture: three to seven things, each its shape, pale and filled from the
-// bottom as far as it is known or built; the agents' figures at the things they work on, a mark where a thing waits
-// for a member; layers a member opens (a product opens into its parts), zoomed into with a spring. The first layer of
-// the company's own map is its reading of itself, live through qorpera.reading(): the company's sentence as the title,
-// the thing it attends to biggest and in the middle, a quiet line of what changed with "Not right?", and grey and still
-// while the company cannot run. Where things stand is this engine's rule, never the data's.
-// The agent writes only map.json (see KIT.md). Plain ES2020, one IIFE, no network, colours only from --q-* tokens.
 (() => {
 	"use strict";
 
 	const KIT = window.QORPERA_KIT || {};
-	// A concept's page is the thing itself: no title block (kitPage says so, never the data).
 	const BARE = KIT.concept === true;
 	const D = document;
 	const MAX = { title: 40, line: 60, sentence: 200, name: 24, rname: 40, note: 40, word: 120, top: 7, layer: 12, all: 80, depth: 4, agents: 4, crumb: 40, change: 120, draft: 280, about: 60 };
@@ -43,7 +34,6 @@
 		months: "{n} mo",
 		source: "Source",
 		empty: "Nothing to show yet.",
-		// a note to the app's owner from "Not right?": what the pill says once the note went
 		tell: "",
 		told: "Sent",
 	};
@@ -80,13 +70,11 @@
 		told: "Sendt",
 	};
 	const STATES = ["known", "assumed", "unknown"];
-	const SHAPE_NAMES = ["board", "box", "screen", "phone", "gear", "code", "person", "people", "heart", "pin", "globe", "chart", "coin", "bank", "drop", "megaphone", "cart", "handshake", "truck", "factory", "scale", "document", "chat", "wrench", "blob"];
 	const ID = /^[A-Za-z0-9-]{1,64}$/;
 	const STALE_DAYS = 14;
 	const reduceMQ = window.matchMedia ? window.matchMedia("(prefers-reduced-motion: reduce)") : { matches: false };
 	const calm = () => reduceMQ.matches;
 
-	// ---------------------------------------------------------------- style
 	const CSS = `
 body{margin:0}
 .mp{position:relative;box-sizing:border-box;min-height:100vh;display:flex;flex-direction:column;background:var(--q-bg);color:var(--q-text);font-family:var(--q-font);-webkit-tap-highlight-color:transparent;overflow-x:hidden;
@@ -182,9 +170,6 @@ body{margin:0}
 @media (prefers-reduced-motion:reduce){.mp *,.mp *::before,.mp *::after{transition:none!important;animation:none!important}}
 `;
 
-	// ---------------------------------------------------------------- the shapes
-	// One path per name, one solid shape with white cuts in a 100 x 100 box (the cuts are subpaths: fill-rule evenodd).
-	// The same set as the company's reading names (READING_SHAPES); another name draws the blob.
 	const n2 = (v) => Number(v.toFixed(2));
 	const rr = (x, y, w, h, r) => `M${n2(x + r)},${n2(y)}h${n2(w - 2 * r)}a${r},${r} 0 0 1 ${r},${r}v${n2(h - 2 * r)}a${r},${r} 0 0 1 ${-r},${r}h${n2(-(w - 2 * r))}a${r},${r} 0 0 1 ${-r},${-r}v${n2(-(h - 2 * r))}a${r},${r} 0 0 1 ${r},${-r}z`;
 	const ci = (cx, cy, rx, ry) => `M${n2(cx - rx)},${n2(cy)}a${rx},${ry === undefined ? rx : ry} 0 1 0 ${n2(2 * rx)},0a${rx},${ry === undefined ? rx : ry} 0 1 0 ${n2(-2 * rx)},0z`;
@@ -210,8 +195,6 @@ body{margin:0}
 		}
 		return `M${pts.join("L")}Z`;
 	}
-	// Each shape: its solid parts, its cuts, and where a "?" stands inside its outline. A thing not known, or only
-	// assumed, is drawn by the outline alone: the solid parts, dashed, with no cut.
 	const SHAPES = {
 		board: [rr(8, 12, 84, 76, 14), rr(19, 25, 17, 30, 4) + rr(41.5, 25, 17, 44, 4) + rr(64, 25, 17, 20, 4)],
 		box: [rr(10, 18, 80, 70, 10), rr(18, 32, 64, 12, 6) + rr(40, 56, 20, 14, 7), 50, 56],
@@ -240,18 +223,10 @@ body{margin:0}
 		blob: ["M50,8C72,8 92,22 90,46C88,70 74,92 50,90C26,88 8,74 10,50C12,26 28,8 50,8Z", ""],
 	};
 	const shapeEntry = (name) => (Object.prototype.hasOwnProperty.call(SHAPES, name) ? SHAPES[name] : SHAPES.blob);
-	/** The whole shape: its solid parts with their cuts. */
 	const shapeOf = (name) => shapeEntry(name)[0] + shapeEntry(name)[1];
-	/** The outline alone: the solid parts with no cut. */
 	const outlineOf = (name) => shapeEntry(name)[0];
-	/** Where a "?" stands inside the outline, in the 100 x 100 box. */
 	const askAt = (name) => [shapeEntry(name)[2] ?? 50, shapeEntry(name)[3] ?? 50];
 
-	// ---------------------------------------------------------------- where things stand
-	// The canvas is 1052 x 620 units, one unit one pixel at most; it shrinks whole, so it never overlaps itself. Each
-	// slot (middle x, middle y, size) keeps its footprint (the shape, two lines of label under it, the figures at its
-	// lower corners) clear of every other one and inside the canvas. Three to seven are the company page's own tables;
-	// one, two and eight to twelve (a layer's) follow the same rule. Under 720 px the things stack in one column.
 	const CANVAS = { w: 1052, h: 620 };
 	const LABEL = 76;
 	const REACH = 75;
@@ -270,7 +245,6 @@ body{margin:0}
 		if (SLOTS[count]) return SLOTS[count];
 		if (count <= 1) return [[526, 280, 240]];
 		if (count === 2) return [[330, 290, 210], [722, 290, 210]];
-		// eight to twelve: three rows, the middle row's middle first
 		const rows = { 8: [3, 2, 3], 9: [3, 3, 3], 10: [3, 4, 3], 11: [4, 3, 4] }[count] || [4, 4, 4];
 		const size = Math.max(...rows) === 4 ? 100 : 116;
 		const rowH = size + LABEL;
@@ -283,7 +257,6 @@ body{margin:0}
 		const mid = rows[0] + Math.floor((rows[1] - 1) / 2);
 		return [out[mid], ...out.filter((_, i) => i !== mid)];
 	}
-	/** The things in slot order: the attended one (or, in a layer, the first with the most agents), then by agents. */
 	function slotOrder(things, attention) {
 		const ranked = things.map((t, i) => ({ t, i })).sort((a, b) => b.t.stands.agents.length - a.t.stands.agents.length || a.i - b.i);
 		const first = things.find((t) => t.id === attention) || (ranked[0] && ranked[0].t);
@@ -307,8 +280,6 @@ body{margin:0}
 		const u = Math.max(0.2, Math.min(1, W / CANVAS.w, H > 0 ? H / CANVAS.h : 1));
 		return { column: false, u, width: CANVAS.w * u, height: CANVAS.h * u, spots: ordered.map((t, i) => spot(t, table[i][0], table[i][1], table[i][2], u)) };
 	}
-	/** Where the figures at a thing stand: agents first, then the members it waits for (smaller); right, then left, then
-	 * outward. Each side holds two at full size; more shrink and close up. */
 	function figureSpots(at, u, count, faces) {
 		const sides = [Math.ceil(count / 2), Math.floor(count / 2)];
 		const out = [];
@@ -326,7 +297,6 @@ body{margin:0}
 		return out;
 	}
 
-	// ---------------------------------------------------------------- helpers
 	const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 	const list = (v) => (Array.isArray(v) ? v : []);
 	const text = (v) => (typeof v === "string" ? v : typeof v === "number" && Number.isFinite(v) ? String(v) : "");
@@ -377,22 +347,27 @@ body{margin:0}
 	}
 	const initials = (name) =>
 		Array.from(name.split(/\s+/).filter(Boolean).slice(0, 2).map((w) => Array.from(w)[0] || "").join("")).join("").toUpperCase() || "?";
+	const dateFmtCache = new Map();
+	function dateFormatter(lang, kind, options) {
+		const key = `${lang}|${kind}`;
+		let df = dateFmtCache.get(key);
+		if (!df) {
+			try {
+				df = new Intl.DateTimeFormat(lang, options);
+			} catch {
+				df = new Intl.DateTimeFormat("en", options);
+			}
+			dateFmtCache.set(key, df);
+		}
+		return df;
+	}
 	function when(iso, lang, date) {
 		const at = new Date(iso);
 		if (Number.isNaN(at.getTime())) return "";
 		const now = new Date();
-		const options = date
-			? { day: "numeric", month: "long" }
-			: at.toDateString() === now.toDateString()
-				? { hour: "2-digit", minute: "2-digit" }
-				: Math.abs(now.getTime() - at.getTime()) < 6 * 864e5
-					? { weekday: "long", hour: "2-digit", minute: "2-digit" }
-					: { day: "numeric", month: "long" };
-		try {
-			return new Intl.DateTimeFormat(lang, options).format(at);
-		} catch {
-			return new Intl.DateTimeFormat("en", options).format(at);
-		}
+		const kind = date ? "d" : at.toDateString() === now.toDateString() ? "t" : Math.abs(now.getTime() - at.getTime()) < 6 * 864e5 ? "w" : "d";
+		const options = kind === "t" ? { hour: "2-digit", minute: "2-digit" } : kind === "w" ? { weekday: "long", hour: "2-digit", minute: "2-digit" } : { day: "numeric", month: "long" };
+		return dateFormatter(lang, kind, options).format(at);
 	}
 	function age(seen, words) {
 		const at = Date.parse(seen);
@@ -403,8 +378,6 @@ body{margin:0}
 		return weeks < 9 ? fill(words.weeks, { n: weeks }) : fill(words.months, { n: Math.floor(days / 30) });
 	}
 
-	// ---------------------------------------------------------------- data
-	/** One thing of map.json as the engine draws it. */
 	function thingOf(t, words) {
 		const id = text(t.id).trim();
 		const name = cut(t.name, MAX.name);
@@ -465,10 +438,28 @@ body{margin:0}
 		return { lang, words, top, layers, names: top === "reading" || [top, ...layers.values()].some((l) => l.things.some((t) => t.names.length)) };
 	}
 
-	// ---------------------------------------------------------------- what the page draws now
-	const ui = { model: null, live: { reading: undefined, agents: null }, path: [], root: null, parts: null, things: new Map(), figs: new Map(), drawn: "", width: 0, height: 0, told: null, toldFor: "", u: 1, arriving: false, zooming: false, zoomKeep: "" };
+	const ui = {
+		model: null,
+		live: { reading: undefined, agents: null },
+		path: [],
+		root: null,
+		parts: null,
+		things: new Map(),
+		figs: new Map(),
+		drawn: "",
+		width: 0,
+		height: 0,
+		told: null,
+		toldFor: "",
+		toldTimer: 0,
+		zoomFrame: 0,
+		zoomTimer: 0,
+		u: 1,
+		arriving: false,
+		zooming: false,
+		zoomKeep: "",
+	};
 
-	/** The team as the company has it (reading's team), by lower-case name; null where it is not known. */
 	function teamByName() {
 		const r = ui.live.reading;
 		if (!r || !Array.isArray(r.team)) return null;
@@ -476,14 +467,12 @@ body{margin:0}
 		for (const a of r.team) if (a && typeof a.name === "string") by.set(a.name.toLowerCase(), a);
 		return by;
 	}
-	function workingOf(name) {
-		const r = ui.live.reading;
-		const fromTeam = r && Array.isArray(r.team) ? r.team.find((a) => a && a.name === name) : null;
-		if (fromTeam) return fromTeam.working === true;
-		const a = Array.isArray(ui.live.agents) ? ui.live.agents.find((x) => x && x.name === name) : null;
-		return !!(a && a.working === true);
+	function agentsByName() {
+		if (!Array.isArray(ui.live.agents)) return null;
+		const by = new Map();
+		for (const a of ui.live.agents) if (a && typeof a.name === "string") by.set(a.name, a);
+		return by;
 	}
-	/** The company's reading as the first layer's things. */
 	function readingThings(reading, words) {
 		return list(reading.things)
 			.slice(0, MAX.top)
@@ -505,28 +494,27 @@ body{margin:0}
 				words,
 			}));
 	}
-	/** Who stands at a thing of map.json: the agents the company has (all named, where the team is not known). */
-	function standsOf(t) {
-		const team = teamByName();
+	function standsOf(t, team, fallbackAgents) {
 		const agents = [];
 		for (const name of t.names) {
 			const found = team ? team.get(name.toLowerCase()) : null;
 			if (team && !found) continue;
-			agents.push(found ? { name: found.name, figure: text(found.figure), working: found.working === true } : { name, figure: "", working: workingOf(name) });
+			const fallback = !found && fallbackAgents ? fallbackAgents.get(name) : null;
+			agents.push(found ? { name: found.name, figure: text(found.figure), working: found.working === true } : { name, figure: "", working: !!(fallback && fallback.working === true) });
 		}
 		return { agents, faces: t.waits ? [{ name: "", me: false, founder: true }] : [] };
 	}
-	/** The layer on screen: its title, line, things and how it was reached. */
 	function current() {
 		const m = ui.model;
+		const team = teamByName();
+		const fallbackAgents = team ? null : agentsByName();
 		const reading = m.top === "reading" ? ui.live.reading && ui.live.reading.reading : null;
 		const first =
 			m.top === "reading"
 				? reading
 					? { title: cut(reading.sentence, MAX.sentence), line: cut(reading.line, MAX.sentence), attention: text(reading.attention), things: readingThings(reading, m.words) }
 					: null
-				: { title: m.top.title, line: m.top.line, attention: m.top.attention, things: m.top.things.map((t) => ({ ...t, stands: standsOf(t) })) };
-		// the way down, as far as it still goes
+				: { title: m.top.title, line: m.top.line, attention: m.top.attention, things: m.top.things.map((t) => ({ ...t, stands: standsOf(t, team, fallbackAgents) })) };
 		const trail = [];
 		let layer = first;
 		const path = [];
@@ -537,14 +525,17 @@ body{margin:0}
 			if (!inner) break;
 			trail.push({ title: layer.title, thing });
 			path.push(id);
-			layer = { title: thing.name, line: inner.line, attention: "", things: inner.things.map((t) => ({ ...t, stands: standsOf(t) })), thing };
+			layer = { title: thing.name, line: inner.line, attention: "", things: inner.things.map((t) => ({ ...t, stands: standsOf(t, team, fallbackAgents) })), thing };
 		}
 		if (path.length !== ui.path.length) ui.path = path;
 		return { first, layer, trail, depth: path.length };
 	}
 	const opensLayer = (t, depth) => !t.opens && ui.model.layers.has(t.id) && depth < MAX.depth - 1;
+	function isStopped() {
+		const standing = ui.live.reading && isObj(ui.live.reading.standing) ? ui.live.reading.standing : null;
+		return !!(standing && standing.stopped);
+	}
 
-	// ---------------------------------------------------------------- drawing
 	let style = null;
 	function ensureStyle() {
 		if (style) return;
@@ -555,7 +546,21 @@ body{margin:0}
 		for (const old of D.querySelectorAll("body > main.mp")) if (old !== main) old.remove();
 		if (main.parentNode !== D.body) D.body.append(main);
 	}
+	function clearZoom() {
+		cancelAnimationFrame(ui.zoomFrame);
+		clearTimeout(ui.zoomTimer);
+		ui.zoomFrame = 0;
+		ui.zoomTimer = 0;
+		if (ui.parts && ui.parts.canvas) {
+			ui.parts.canvas.style.removeProperty("transition");
+			ui.parts.canvas.style.removeProperty("transform-origin");
+			ui.parts.canvas.style.removeProperty("transform");
+		}
+	}
 	function quiet(line) {
+		clearZoom();
+		clearTimeout(ui.toldTimer);
+		ui.toldTimer = 0;
 		ensureStyle();
 		const main = h("main", `mp${BARE ? " mp--bare" : ""}`, null, h("p", "mp-quiet", null, line));
 		show(main);
@@ -585,7 +590,6 @@ body{margin:0}
 		show(root);
 	}
 
-	/** The title and its line: the layer's, or on the company's own map why it stands still. */
 	function words(view, standing) {
 		const p = ui.parts;
 		const w = ui.model.words;
@@ -596,7 +600,6 @@ body{margin:0}
 		if (stopped) {
 			title = standing.since ? fill(w.stood, { time: when(standing.since, lang) }) : w.stoodNow;
 			const member = typeof standing.member === "string" && standing.member ? standing.member.split(/\s+/)[0] : "";
-			// "Your" only when the reading says the login is the member looking's; another member by name; else no one
 			const you = standing.you === true;
 			const of = (own, other, any) => (you ? own : member ? fill(other, { member }) : any);
 			if (standing.why === "login_full") {
@@ -614,7 +617,6 @@ body{margin:0}
 		p.title.textContent = title;
 		p.line.textContent = line;
 		p.line.hidden = !line;
-		// where you are: the opened thing's own shape, small, filled as far as it is, left of its name
 		const thing = view.layer && view.layer.thing;
 		p.here.hidden = !thing;
 		if (thing) {
@@ -659,7 +661,6 @@ body{margin:0}
 		return { el, shape, paths: [dash, pale, solid].map((s) => s.firstChild), solid, fill: fillEl, q, name, label, hit: null, look: "" };
 	}
 
-	/** One thing where its spot is: its shape filled, its name and label, and what a press does. */
 	function placeThing(t, s, depth, i, still) {
 		let parts = ui.things.get(t.id);
 		const fresh = !parts;
@@ -668,7 +669,6 @@ body{margin:0}
 			ui.things.set(t.id, parts);
 		}
 		const el = parts.el;
-		const u = ui.u;
 		el.style.left = `${s.left}px`;
 		el.style.top = `${s.y - s.size / 2}px`;
 		el.style.width = `${s.width}px`;
@@ -677,7 +677,6 @@ body{margin:0}
 		parts.shape.style.height = `${s.size}px`;
 		parts.shape.style.setProperty("--s", `${s.size}px`);
 		parts.solid.style.height = `${s.size}px`;
-		// a thing not known, or only assumed, is its outline alone: dashed, pale inside when assumed, no cut
 		const whole = shapeOf(t.shape);
 		const outline = outlineOf(t.shape);
 		const open = t.state !== "known";
@@ -696,7 +695,6 @@ body{margin:0}
 		parts.name.textContent = t.name;
 		parts.label.textContent = t.label;
 		parts.label.hidden = !t.label;
-		// what a press does: a layer opens, another interface opens, a source opens, or nothing
 		const w = ui.model.words;
 		const dive = opensLayer(t, depth);
 		const kind = dive ? "dive" : t.opens ? "leave" : t.source ? "source" : "";
@@ -728,35 +726,41 @@ body{margin:0}
 		return parts;
 	}
 
-	/** A figure: an agent by its picture (or its initial), a member who is waited for by a face. Kept by its key, so it
-	 * walks to its new place. */
 	function placeFigure(key, stand, left, top, size, still, flow) {
 		let el = ui.figs.get(key);
 		const fresh = !el;
-		const look = JSON.stringify(stand);
-		if (!el || el.__look !== look) {
+		const src = stand.face ? "" : figureSrc(stand.figure);
+		const baseLook = stand.face
+			? `f:${stand.me ? 1 : 0}:${stand.founder ? 1 : 0}:${stand.founder ? "" : stand.name}`
+			: `a:${src || `i:${stand.name}`}`;
+		if (!el || el.__look !== baseLook) {
 			const next = stand.face
 				? h("span", `mp-face mp-fig${stand.me ? " me" : ""}${stand.founder ? " founder" : ""}`, { role: "img" })
-				: h("span", `mp-fig${figureSrc(stand.figure) ? "" : " ini"}`, { role: "img" });
+				: h("span", `mp-fig${src ? "" : " ini"}`, { role: "img" });
 			if (stand.face) {
 				if (stand.founder) next.append(svgPath(null, shapeOf("person")));
 				else next.append(initials(stand.name));
 			} else {
-				const src = figureSrc(stand.figure);
 				if (src) next.append(h("img", null, { src, alt: "", draggable: "false" }));
 				else next.append(initials(stand.name));
-				if (stand.working) next.append(h("i", "mp-dot", { "aria-hidden": "true" }));
 			}
-			const label = stand.face ? (stand.founder ? ui.model.words.waits : stand.name) : stand.working ? `${stand.name}, ${ui.model.words.working}` : stand.name;
-			next.setAttribute("aria-label", label);
-			next.title = label;
-			next.__look = look;
+			next.__look = baseLook;
 			if (el) {
 				next.style.cssText = el.style.cssText;
 				el.replaceWith(next);
 			}
 			el = next;
 			ui.figs.set(key, el);
+		}
+		if (!stand.face) {
+			const dot = el.querySelector(".mp-dot");
+			if (stand.working && !dot) el.append(h("i", "mp-dot", { "aria-hidden": "true" }));
+			else if (!stand.working && dot) dot.remove();
+		}
+		const label = stand.face ? (stand.founder ? ui.model.words.waits : stand.name) : stand.working ? `${stand.name}, ${ui.model.words.working}` : stand.name;
+		if (el.getAttribute("aria-label") !== label) {
+			el.setAttribute("aria-label", label);
+			el.title = label;
 		}
 		el.classList.toggle("is-flow", !!flow);
 		if (flow) {
@@ -788,6 +792,7 @@ body{margin:0}
 		if (!ui.model) return;
 		ensureStyle();
 		if (!ui.root) skeleton();
+		clearZoom();
 		const m = ui.model;
 		const p = ui.parts;
 		D.documentElement.lang = m.lang;
@@ -805,7 +810,6 @@ body{margin:0}
 		ui.zooming = !!(how && how.zoom);
 		ui.zoomKeep = how && how.zoom === "out" ? how.id : "";
 		if (how && how.zoom) {
-			// another layer: none of the things before are kept
 			for (const [, parts] of ui.things) parts.el.remove();
 			ui.things.clear();
 			for (const [, el] of ui.figs) el.remove();
@@ -815,7 +819,6 @@ body{margin:0}
 		const keepFigs = new Set();
 		const canvas = p.canvas;
 		if (!view.layer) {
-			// no reading yet: the team in a row, the Co-Founder first; no shapes
 			canvas.classList.add("is-row");
 			canvas.classList.remove("is-column");
 			canvas.style.removeProperty("width");
@@ -859,8 +862,6 @@ body{margin:0}
 					placeFigure(stands[k].key, stands[k].stand, at.left, at.top, at.size, still, false);
 				});
 			});
-			// the zoom: into a thing, the new layer grows out of where the thing stood; out of one, it shrinks back into
-			// the thing's place. The canvas moves as one, from its top left corner.
 			if (before && !calm() && !still) {
 				const came = how.zoom === "out" ? ui.things.get(how.id) : null;
 				const C = canvas.getBoundingClientRect();
@@ -871,10 +872,12 @@ body{margin:0}
 					canvas.style.transformOrigin = "0 0";
 					canvas.style.transform = `translate(${before.left - C.left - k * (A.left - C.left)}px,${before.top - C.top - k * (A.top - C.top)}px) scale(${k})`;
 					canvas.getBoundingClientRect();
-					requestAnimationFrame(() => {
+					ui.zoomFrame = requestAnimationFrame(() => {
+						ui.zoomFrame = 0;
 						canvas.style.transition = "transform calc(var(--mp-t) * 1.25) var(--mp-spring)";
 						canvas.style.transform = "";
-						setTimeout(() => {
+						ui.zoomTimer = setTimeout(() => {
+							ui.zoomTimer = 0;
 							canvas.style.removeProperty("transition");
 							canvas.style.removeProperty("transform-origin");
 						}, 900);
@@ -896,7 +899,6 @@ body{margin:0}
 		ui.height = window.innerHeight;
 	}
 
-	// ---------------------------------------------------------------- what changed, and "Not right?"
 	function drawChanges(view, still) {
 		const box = ui.parts.changes;
 		const w = ui.model.words;
@@ -904,12 +906,18 @@ body{margin:0}
 		const changes = ui.model.top === "reading" && view.depth === 0 && r && !still ? list(r.changes).filter((c) => isObj(c) && typeof c.line === "string" && c.line.trim()) : [];
 		box.hidden = changes.length === 0;
 		box.setAttribute("aria-label", w.changed);
-		if (!changes.length) return box.replaceChildren();
+		if (!changes.length) {
+			box.__key = "";
+			return box.replaceChildren();
+		}
 		const key = JSON.stringify(changes);
 		if (box.__key === key && box.childElementCount) return;
 		box.__key = key;
-		// a note sent about other changes says nothing of these
-		if (ui.toldFor !== key) ui.told = null;
+		if (ui.toldFor !== key) {
+			clearTimeout(ui.toldTimer);
+			ui.toldTimer = 0;
+			ui.told = null;
+		}
 		const items = [];
 		changes.slice(0, 6).forEach((c, i) => {
 			if (i) items.push(h("span", "mp-cdot", { "aria-hidden": "true" }, "·"));
@@ -922,8 +930,6 @@ body{margin:0}
 		const pill = notRight(changes, view, key);
 		box.replaceChildren(...items, ...(pill || []).filter(Boolean));
 	}
-	// A note to the app's owner (qorpera.tell, RUNTIME-INTERFACE-APPS.md §5): a draft the member sends or changes on
-	// Qorpera's bar above the page, never sent by itself. Only where the bridge has tell.
 	function notRight(changes, view, key) {
 		const bridge = window.qorpera;
 		if (!bridge || typeof bridge.tell !== "function") return null;
@@ -936,26 +942,31 @@ body{margin:0}
 			const now = ui.told || {};
 			if (now.busy || now.done) return;
 			const settle = (next) => {
+				clearTimeout(ui.toldTimer);
+				ui.toldTimer = 0;
 				ui.told = next;
 				ui.toldFor = key;
-				ui.parts.changes.__key = "";
-				drawChanges(current(), false);
+				if (ui.parts) {
+					ui.parts.changes.__key = "";
+					drawChanges(current(), isStopped());
+				}
 			};
 			settle({ busy: true });
 			try {
 				await bridge.tell({ about: cut(view.first ? view.first.title : w.changed, MAX.about), text: cut(fill(w.draft, { changes: changes.map((c) => c.line.trim()).join("; ") }), MAX.draft) });
 				settle({ done: true });
 			} catch (err) {
-				settle({ why: cut((err && err.message) || String(err || ""), 140) || "—" });
-				setTimeout(() => {
-					if (ui.told && ui.told.why) settle(null);
+				const errState = { why: cut((err && err.message) || String(err || ""), 140) || "—" };
+				settle(errState);
+				ui.toldTimer = setTimeout(() => {
+					ui.toldTimer = 0;
+					if (ui.told === errState) settle(null);
 				}, 6000);
 			}
 		});
 		return [b, why];
 	}
 
-	// ---------------------------------------------------------------- diving in and coming back
 	function rectOf(el) {
 		return el ? el.getBoundingClientRect() : null;
 	}
@@ -967,7 +978,6 @@ body{margin:0}
 		const first = ui.parts.canvas.querySelector(".mp-hit:is(button,a)");
 		(first || ui.parts.trail.querySelector(".mp-crumb") || ui.parts.title).focus({ preventScroll: true });
 	}
-	/** Up to the layer at `depth` (0: the first), the focus on the thing that was opened from it. */
 	function go(depth) {
 		if (depth >= ui.path.length) return;
 		const came = ui.path[depth];
@@ -983,7 +993,6 @@ body{margin:0}
 		go(ui.path.length - 1);
 	});
 
-	// ---------------------------------------------------------------- size changes
 	let resizeFrame = 0;
 	window.addEventListener("resize", () => {
 		cancelAnimationFrame(resizeFrame);
@@ -995,24 +1004,25 @@ body{margin:0}
 		});
 	});
 
-	// ---------------------------------------------------------------- loading
 	let lastRead = 0;
 	let pending = 0;
 	let lastText = null;
-	// a reading that could not be read waits before it is asked again: every refusal counts against the page
 	let readingWait = 0;
 	let readingFails = 0;
-	async function live(model) {
+	let loads = 0;
+	let latest = 0;
+	async function live(model, seq) {
 		const bridge = window.qorpera;
 		if (!bridge) return;
 		if (model.names && typeof bridge.reading === "function" && Date.now() >= readingWait) {
 			try {
 				const answer = await bridge.reading();
+				if (seq < latest) return;
 				if (isObj(answer)) ui.live.reading = answer;
 				readingFails = 0;
 			} catch (err) {
+				if (seq < latest) return;
 				readingFails++;
-				// a manifest without reading asks no more until the page opens again: the company's map then has none
 				if (/reads in app\.toml/.test(String(err && err.message))) {
 					readingWait = Infinity;
 					if (ui.live.reading === undefined) ui.live.reading = null;
@@ -1022,12 +1032,14 @@ body{margin:0}
 		if (typeof bridge.agents === "function" && typeof bridge.reading !== "function")
 			try {
 				const agents = await bridge.agents();
+				if (seq < latest) return;
 				if (Array.isArray(agents)) ui.live.agents = agents;
-			} catch {
-				/* the page may not read agents */
+			} catch (err) {
+				if (err) console.warn(err);
 			}
 	}
 	async function load() {
+		const seq = ++loads;
 		lastRead = Date.now();
 		let txt;
 		let raw = null;
@@ -1035,26 +1047,33 @@ body{margin:0}
 			const bridge = window.qorpera;
 			if (!bridge || typeof bridge.read !== "function") throw new Error("no bridge");
 			const res = await (typeof KIT.load === "function" ? KIT.load() : bridge.read(`apps/${KIT.app || ""}/${KIT.data || "map.json"}`));
+			if (seq < latest) return;
 			txt = typeof res === "string" ? res : res && (res.text ?? (res.content && res.content.text) ?? res.content);
 			if (typeof txt !== "string") throw new Error("no text");
 			raw = JSON.parse(txt);
 			const model = txt === lastText && ui.model ? ui.model : normalize(raw);
-			await live(model);
-			// the company's map before its reading could be read once: nothing to draw yet, and asked again
+			await live(model, seq);
+			if (seq < latest) return;
 			if (model.top === "reading" && ui.live.reading === undefined) {
+				latest = seq;
 				if (!ui.root) quiet(model.words.empty);
 				clearTimeout(pending);
 				pending = setTimeout(load, Math.min(6e5, Math.max(1e4, readingWait - Date.now())));
 				return;
 			}
 			const key = JSON.stringify([txt, ui.live.reading, ui.live.agents]);
-			if (key === ui.drawn && ui.root) return;
+			if (key === ui.drawn && ui.root) {
+				latest = seq;
+				return;
+			}
 			const first = !ui.drawn || !ui.root;
+			latest = seq;
 			ui.model = model;
 			lastText = txt;
 			ui.drawn = key;
 			render(first ? null : "update");
 		} catch {
+			if (seq < latest) return;
 			if (!ui.root) quiet((raw && isObj(raw.words) && cut(raw.words.empty, 60)) || EN.empty);
 			if (typeof txt !== "string") {
 				clearTimeout(pending);
@@ -1072,8 +1091,8 @@ body{margin:0}
 		if (typeof KIT.onLive === "function") KIT.onLive(load);
 		try {
 			if (window.qorpera && typeof window.qorpera.onChange === "function") window.qorpera.onChange(onChange);
-		} catch {
-			/* the frame may not offer it */
+		} catch (err) {
+			if (err) console.warn(err);
 		}
 	}
 	if (D.readyState === "loading") D.addEventListener("DOMContentLoaded", start, { once: true });

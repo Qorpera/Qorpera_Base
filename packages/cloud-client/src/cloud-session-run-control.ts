@@ -1,5 +1,6 @@
-/** Member-authenticated controls for one exact cloud conversation/run. No
- * runner credentials, provider output, or local execution enter this lane. */
+import { isRecord, POSTGRES_UUID_ANY_CASE_PATTERN } from "@qorpera/contracts";
+import { CloudRequestTimeoutError, withCloudDeadline } from "./cloud-request.ts";
+
 export interface CloudSessionRun {
 	runId: string;
 	status: "queued" | "leased";
@@ -20,15 +21,15 @@ export type CloudSessionRunRpc = (
 	signal: AbortSignal,
 ) => Promise<{ data: unknown; error: { code?: string } | null }>;
 
-function record(value: unknown): Record<string, unknown> {
-	if (!value || typeof value !== "object" || Array.isArray(value)) {
+function runControlRecord(value: unknown): Record<string, unknown> {
+	if (!isRecord(value)) {
 		throw new Error("Cloud run control returned an invalid response.");
 	}
-	return value as Record<string, unknown>;
+	return value;
 }
 
-function uuid(value: unknown): value is string {
-	return typeof value === "string" && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value);
+function isRunControlUuid(value: unknown): value is string {
+	return typeof value === "string" && POSTGRES_UUID_ANY_CASE_PATTERN.test(value);
 }
 
 export class CloudSessionRunControl {
@@ -46,46 +47,39 @@ export class CloudSessionRunControl {
 	private async request(
 		name: Parameters<CloudSessionRunRpc>[0],
 		args: Record<string, string>,
+		signal?: AbortSignal,
 	): Promise<Record<string, unknown>> {
-		const controller = new AbortController();
 		const message =
 			name === "qorpera_cancel_session_run"
 				? "Could not confirm that the cloud run stopped. Refresh its status before trying again."
 				: "Cloud run status is unavailable. Try again.";
-		let timer: ReturnType<typeof setTimeout> | undefined;
+		let result: { data: unknown; error: { code?: string } | null };
 		try {
-			const result = await Promise.race([
-				this.rpc(name, args, controller.signal),
-				new Promise<never>((_resolve, reject) => {
-					timer = setTimeout(() => {
-						controller.abort();
-						reject(new Error(message));
-					}, this.timeoutMs);
-				}),
-			]).catch(() => {
-				throw new Error(message);
-			});
-			if (result.error) {
-				throw new Error(
-					result.error.code === "42501" ? "You do not have permission to control this cloud run." : message,
-				);
-			}
-			return record(result.data);
-		} finally {
-			if (timer) clearTimeout(timer);
+			result = await withCloudDeadline((deadline) => this.rpc(name, args, deadline), this.timeoutMs, signal);
+		} catch (error) {
+			if (signal?.aborted) throw error;
+			if (error instanceof CloudRequestTimeoutError) throw new CloudRequestTimeoutError(message);
+			throw new Error(message);
 		}
+		if (result.error) {
+			throw new Error(
+				result.error.code === "42501" ? "You do not have permission to control this cloud run." : message,
+			);
+		}
+		return runControlRecord(result.data);
 	}
 
-	async read(sessionId: string, staffAgentId: string): Promise<CloudSessionRunState> {
-		if (!uuid(sessionId) || !uuid(staffAgentId)) throw new Error("Cloud conversation identity is invalid.");
-		const data = await this.request("qorpera_get_session_run_control", { p_session_id: sessionId });
+	async read(sessionId: string, staffAgentId: string, signal?: AbortSignal): Promise<CloudSessionRunState> {
+		if (!isRunControlUuid(sessionId) || !isRunControlUuid(staffAgentId))
+			throw new Error("Cloud conversation identity is invalid.");
+		const data = await this.request("qorpera_get_session_run_control", { p_session_id: sessionId }, signal);
 		if (data.session_id !== sessionId || data.staff_agent_id !== staffAgentId) {
 			throw new Error("Cloud run status belongs to a different conversation.");
 		}
 		if (data.run === null) return { sessionId, staffAgentId, run: null };
-		const run = record(data.run);
+		const run = runControlRecord(data.run);
 		if (
-			!uuid(run.run_id) ||
+			!isRunControlUuid(run.run_id) ||
 			(run.status !== "queued" && run.status !== "leased") ||
 			typeof run.can_cancel !== "boolean"
 		) {
@@ -94,9 +88,14 @@ export class CloudSessionRunControl {
 		return { sessionId, staffAgentId, run: { runId: run.run_id, status: run.status, canCancel: run.can_cancel } };
 	}
 
-	async cancel(sessionId: string, runId: string): Promise<CloudSessionRunTerminalStatus> {
-		if (!uuid(sessionId) || !uuid(runId)) throw new Error("Select an exact cloud run to stop.");
-		const data = await this.request("qorpera_cancel_session_run", { p_session_id: sessionId, p_run_id: runId });
+	async cancel(sessionId: string, runId: string, signal?: AbortSignal): Promise<CloudSessionRunTerminalStatus> {
+		if (!isRunControlUuid(sessionId) || !isRunControlUuid(runId))
+			throw new Error("Select an exact cloud run to stop.");
+		const data = await this.request(
+			"qorpera_cancel_session_run",
+			{ p_session_id: sessionId, p_run_id: runId },
+			signal,
+		);
 		if (
 			data.session_id !== sessionId ||
 			data.run_id !== runId ||

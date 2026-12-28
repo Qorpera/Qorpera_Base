@@ -2,14 +2,18 @@ import {
 	parseSurfaceBinding,
 	resolveSurfaceSource,
 	type StudioBinaryRef,
-	type SurfaceSource,
+	type SurfaceAskSource,
+	type SurfaceJsonReader,
+	type SurfaceLiveSource,
+	type SurfaceResolvedColors,
 	type SurfaceSourceChoice,
 	type SurfaceSummary,
 	surfaceCompanyPath,
 	surfaceGlobMatches,
 } from "@qorpera/contracts";
-import { h } from "../../../ui/dom.ts";
+import { h, icon } from "../../../ui/dom.ts";
 import { phrase, t } from "../../../ui/preferences.ts";
+import type { SurfaceAskHandle } from "./live.ts";
 
 export interface StudioSectionTask {
 	readonly heavy?: boolean;
@@ -32,6 +36,12 @@ export interface SurfaceBlockRead {
 	readonly binding?: string;
 }
 
+export interface SurfacePageColors {
+	readonly light: SurfaceResolvedColors;
+	readonly dark: SurfaceResolvedColors;
+	readonly own: boolean;
+}
+
 export interface SurfaceFolderFile {
 	readonly path: string;
 	readonly relative?: string;
@@ -49,8 +59,13 @@ export interface SurfaceBlockContext extends SurfaceFileLayer {
 	readonly folderRoot: string;
 	readonly briefSummary: string;
 	readonly signal: AbortSignal;
+	readonly renderSignal?: AbortSignal;
 	readonly words: (text: string) => string;
-	readonly read: (source: SurfaceSource | undefined) => SurfaceBlockRead;
+	readonly read: (source: SurfaceLiveSource | undefined) => SurfaceBlockRead;
+	readonly readJson: SurfaceJsonReader;
+	readonly colors?: SurfacePageColors;
+	readonly ask?: (source: SurfaceAskSource) => SurfaceAskHandle;
+	readonly askAfter?: (source: SurfaceAskSource, parent: string) => SurfaceAskHandle;
 	readonly companyPath: (bindingPath: string) => string | undefined;
 	readonly text: (path: string) => { readonly value: string | undefined; readonly base: string | undefined };
 	readonly binary: (path: string) => {
@@ -61,6 +76,8 @@ export interface SurfaceBlockContext extends SurfaceFileLayer {
 		globs: readonly string[] | undefined,
 		skip?: readonly string[] | undefined,
 	) => readonly SurfaceFolderFile[];
+	readonly askSurface?: (prompt: string, title?: string) => Promise<void>;
+	readonly why?: (pointer: string | undefined, at: string) => HTMLElement | null;
 }
 
 export interface SurfaceBlockContextInput extends SurfaceFileLayer {
@@ -68,7 +85,12 @@ export interface SurfaceBlockContextInput extends SurfaceFileLayer {
 	readonly company?: SurfaceFileLayer | undefined;
 	readonly briefSummary: string;
 	readonly signal: AbortSignal;
+	readonly renderSignal?: AbortSignal;
 	readonly fromStarter: boolean;
+	readonly askSurface?: (prompt: string, title?: string) => Promise<void>;
+	readonly colors?: (readJson: SurfaceJsonReader) => SurfacePageColors;
+	readonly ask?: (source: SurfaceAskSource) => SurfaceAskHandle;
+	readonly askAfter?: (source: SurfaceAskSource, parent: string) => SurfaceAskHandle;
 }
 
 const STARTER_WORDS: ReadonlySet<string> = new Set([
@@ -77,7 +99,7 @@ const STARTER_WORDS: ReadonlySet<string> = new Set([
 	phrase("Vendors"),
 	phrase("Reports"),
 	phrase("Breakdowns"),
-	phrase("Files"),
+	phrase("Artifacts"),
 	phrase("Parts"),
 	phrase("Production plan"),
 	phrase("Other details"),
@@ -93,6 +115,47 @@ const STARTER_WORDS: ReadonlySet<string> = new Set([
 	phrase("Voice"),
 	phrase("Design system"),
 	phrase("Tokens"),
+	phrase("Grand plan"),
+	phrase("Strategy walkthrough"),
+	phrase("Competing plays"),
+	phrase("Sketches & visuals"),
+	phrase("Economics"),
+	phrase("How the money works"),
+	phrase("Unit economics"),
+	phrase("Market"),
+	phrase("Market & wedge"),
+	phrase("Competitive landscape"),
+	phrase("Market visuals"),
+	phrase("Hypotheses"),
+	phrase("Critical bets"),
+	phrase("Assumptions & kill criteria"),
+	phrase("Video breakdowns"),
+	phrase("Research"),
+	phrase("Now"),
+	phrase("Sales"),
+	phrase("Money"),
+	phrase("Visitors"),
+	phrase("Questions"),
+	phrase("Numbers"),
+	phrase("Orders today"),
+	phrase("Sales today"),
+	phrase("To pack"),
+	phrase("In the bank"),
+	phrase("Are more people buying?"),
+	phrase("Refunds, 30 days"),
+	phrase("On the way"),
+	phrase("Open disputes"),
+	phrase("Are refunds eating sales?"),
+	phrase("How long does the money last?"),
+	phrase("Do we earn more than we spend?"),
+	phrase("Are more people visiting?"),
+	phrase("What do they read?"),
+	phrase("Page"),
+	phrase("Views"),
+	phrase("Visits"),
+	phrase("Number"),
+	phrase("What it counts"),
+	phrase("Leaves out"),
 ]);
 
 export function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -153,19 +216,31 @@ export function changedPill(changed: boolean): HTMLElement | null {
 	return changed ? h("span", { class: "studio-changed-pill" }, t("Updated")) : null;
 }
 
-export function sectionHead(title: string, changed: boolean, tag?: HTMLElement | null): HTMLElement {
-	return h("div", { class: "studio-section-head" }, h("h2", null, title), tag ?? null, changedPill(changed));
+export function sectionHead(title: string, changed: boolean, action?: HTMLElement | null): HTMLElement {
+	return h("div", { class: "studio-section-head" }, h("h2", null, title), changedPill(changed), action ?? null);
 }
 
 export function homeEmpty(line: string): HTMLElement {
 	return h("p", { class: "studio-home-empty" }, line);
 }
 
-function isChoiceList(source: SurfaceSource): source is readonly SurfaceSourceChoice[] {
+export function homeLocked(): HTMLElement {
+	return h("p", { class: "studio-home-locked" }, icon("lock"), h("span", null, t("Not shared with you")));
+}
+
+export function homeUnconnected(): HTMLElement {
+	return h("p", { class: "studio-home-unconnected" }, t("Not connected yet"));
+}
+
+export function homeUnknown(): HTMLElement {
+	return h("p", { class: "studio-home-unknown" }, "?");
+}
+
+function isChoiceList(source: SurfaceLiveSource): source is readonly SurfaceSourceChoice[] {
 	return Array.isArray(source);
 }
 
-function sourceChoices(source: SurfaceSource): readonly SurfaceSourceChoice[] {
+function sourceChoices(source: SurfaceLiveSource): readonly (SurfaceSourceChoice | SurfaceAskSource)[] {
 	return isChoiceList(source) ? source : [source];
 }
 
@@ -248,8 +323,14 @@ export function createBlockContext(input: SurfaceBlockContextInput): SurfaceBloc
 	};
 	const readPreview = reader((layer) => layer.files);
 	const readBase = reader((layer) => layer.baseFiles);
-	const companyOnly = company ? Object.keys(company.files).filter((path) => !Object.hasOwn(input.files, path)) : [];
-	const allFiles = [...Object.keys(input.files), ...companyOnly].sort().map((path): SurfaceFolderFile => {
+	const colors = input.colors?.(readPreview);
+	const seenPaths = new Set<string>([
+		...Object.keys(input.files),
+		...Object.keys(input.binaries),
+		...(company ? Object.keys(company.files) : []),
+		...(company ? Object.keys(company.binaries) : []),
+	]);
+	const allFiles = [...seenPaths].sort().map((path): SurfaceFolderFile => {
 		const relative = folderRelative(folderRoot, path);
 		return relative === undefined ? { path } : { path, relative };
 	});
@@ -265,6 +346,7 @@ export function createBlockContext(input: SurfaceBlockContextInput): SurfaceBloc
 		baseBinaries: input.baseBinaries,
 		briefSummary: input.briefSummary,
 		signal: input.signal,
+		renderSignal: input.renderSignal ?? input.signal,
 		words: input.fromStarter ? (text) => (STARTER_WORDS.has(text) ? t(text) : text) : (text) => text,
 		read: (source) => {
 			if (source === undefined) return { found: false, value: undefined, base: undefined, changed: false };
@@ -281,6 +363,10 @@ export function createBlockContext(input: SurfaceBlockContextInput): SurfaceBloc
 				...(typeof binding === "string" ? { binding } : {}),
 			};
 		},
+		readJson: readPreview,
+		...(colors ? { colors } : {}),
+		...(input.ask ? { ask: input.ask } : {}),
+		...(input.askAfter ? { askAfter: input.askAfter } : {}),
 		companyPath,
 		text: (path) => {
 			const layer = layerOf(path);
@@ -294,5 +380,6 @@ export function createBlockContext(input: SurfaceBlockContextInput): SurfaceBloc
 			(globs === undefined ? folderFiles : allFiles.filter((file) => finds(globs, file))).filter(
 				(file) => !skip || !finds(skip, file),
 			),
+		...(input.askSurface ? { askSurface: input.askSurface } : {}),
 	};
 }

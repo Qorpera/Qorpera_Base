@@ -13,24 +13,16 @@ import {
 	type OpenDraft,
 } from "../cloud/open-decisions.ts";
 import type { OpenQuestion } from "../cloud/open-questions.ts";
+import { claudeCanPay } from "../cloud/payer.ts";
 import type { ActionReviewAnswer } from "../cloud/review-rules.ts";
 import { selectSessionExecutionSponsor } from "../cloud/session-input.ts";
 import type { JsonValue } from "../cloud/types.ts";
+import type { MailAddressCalls } from "../ui/mail-address.ts";
 import type { CompanyController, ConversationState } from "./company.ts";
+import { deepEqual } from "./deep-equal.ts";
 import { Store, throttle } from "./state.ts";
+import { chooseThreadAccount } from "./tell-agent.ts";
 
-/* An agent's open questions on the interface app they are about (Jonas, 10 November 2026: agents show their work in
- * apps and engage the founder in its decisions there). The question cards waiting for the member in the company's
- * agent threads (migration 20260930706000) are read while an app page or the Concepts viewer is open, and the dock on
- * that page (views/question-dock.ts) shows the ones that point at what is on screen. An answer goes the way it goes
- * in the thread (CompanyController.answerInteraction, qorpera_answer_interaction with its checks), on the member's own
- * model account for that thread. The app itself never answers: it reads only (ui/app-frame.ts).
- *
- * Which app a card points at (questionApps): an option whose preview is `app:<name>` or a picture inside
- * `apps/<name>/`, or a link `app:<name>` in the card's body. A card may point at several apps (two concepts to pick
- * from): it shows on each of their pages, and in the Concepts viewer once. */
-
-/** The apps a question card points at. */
 export function questionApps(request: InteractionRequest): ReadonlySet<string> {
 	const apps = new Set<string>();
 	if (request.surface !== "question") return apps;
@@ -44,7 +36,6 @@ export function questionApps(request: InteractionRequest): ReadonlySet<string> {
 		const inside = appPath(option.preview);
 		if (inside) apps.add(inside.name);
 	}
-	// A Markdown link in the body: `[the concepts](app:concepts)`.
 	for (const match of (request.body ?? "").matchAll(/\]\(\s*<?([^\s)>]+)>?\s*\)/g)) {
 		const name = appLinkName(match[1] ?? "");
 		if (name !== undefined) apps.add(name);
@@ -53,14 +44,13 @@ export function questionApps(request: InteractionRequest): ReadonlySet<string> {
 }
 
 export interface OpenQuestionsState {
-	/** Newest first, as the cloud lists them, without the ones answered here. */
 	readonly questions: readonly OpenQuestion[];
 	readonly decisions: readonly OpenDecision[];
-	/** The first read is in. */
 	readonly read: boolean;
-	/** The cloud has no such read yet (before 20260930706000): nothing is asked again. */
 	readonly unavailable: boolean;
 	readonly hasLogin?: boolean;
+	readonly threadAnswers?: Readonly<Record<string, boolean>>;
+	readonly canChooseMailAddress?: boolean;
 }
 
 function unsettled(editor: EmailDraftEditor): boolean {
@@ -74,29 +64,32 @@ function unsettled(editor: EmailDraftEditor): boolean {
 	);
 }
 
-export type QuestionAccounts = Pick<WebNativeSubscription, "listConnections" | "selectSessionAccount">;
+export type QuestionAccounts = Pick<
+	WebNativeSubscription,
+	"listConnections" | "selectSessionAccount" | "sessionClaude"
+>;
 
-/** A hint in the company's conversations reads again at most this often; with none, the clock does. */
 const HINT_MS = 4_000;
 const HEARTBEAT_MS = 30_000;
 const LOGIN_MISSING_AGAIN_MS = 10_000;
 const LOGIN_AGAIN_MS = 300_000;
-/** An answered card stays on screen this long, answered, before it goes (views/question-dock.ts plays it out). */
 export const ANSWERED_HOLD_MS = 2_200;
 
 export class OpenQuestions {
-	readonly store = new Store<OpenQuestionsState>({ questions: [], decisions: [], read: false, unavailable: false });
+	readonly store: Store<OpenQuestionsState>;
 	readonly #company: CompanyController;
 	readonly #accounts: QuestionAccounts;
-	/** Cards answered from here: a read on its way when the answer went keeps them off the list. */
 	readonly #answered = new Set<string>();
 	#watchers = 0;
+	#paused = false;
 	#stopWatching: (() => void) | undefined;
 	#reads = 0;
 	#source: "company" | "member" | "questions" = "company";
 	#applied = 0;
 	#loginReading = false;
 	#loginReadAt: number | undefined;
+	#threadsReadAt: number | undefined;
+	#claudeOffered = false;
 	readonly #onTheirWay = new Set<string>();
 	readonly #drafts = new Map<string, OpenDraft>();
 	readonly #myVotes = new Map<
@@ -105,34 +98,53 @@ export class OpenQuestions {
 	>();
 	#reading: Promise<void> | undefined;
 	#again = false;
-	/** A hint's read, at most once an interval; one still queued when the last watcher left is not made. */
 	readonly #readSoon = throttle(() => {
-		if (this.#watchers > 0) void this.refresh();
+		if (this.#watchers > 0 && !this.#paused) void this.refresh();
 	}, HINT_MS);
 
 	constructor(company: CompanyController, accounts: QuestionAccounts) {
 		this.#company = company;
 		this.#accounts = accounts;
+		this.store = new Store<OpenQuestionsState>({
+			questions: [],
+			decisions: [],
+			read: false,
+			unavailable: false,
+			canChooseMailAddress: company.canChooseMailAddress(),
+		});
 	}
 
-	/** Reads while someone looks: the first watcher starts the reads, the last one's stop ends them. */
+	pause(): void {
+		if (this.#paused) return;
+		this.#paused = true;
+		this.#readSoon.reset();
+		this.#stopWatching?.();
+		this.#stopWatching = undefined;
+	}
+
+	resume(): void {
+		if (!this.#paused) return;
+		this.#paused = false;
+		if (this.#watchers > 0 && !this.#stopWatching) this.#start();
+	}
+
 	watch(): () => void {
 		this.#watchers++;
-		if (this.#watchers === 1) this.#start();
+		if (this.#watchers === 1 && !this.#paused) this.#start();
 		let stopped = false;
 		return () => {
 			if (stopped) return;
 			stopped = true;
 			if (--this.#watchers === 0) {
+				this.#readSoon.cancel();
 				this.#stopWatching?.();
 				this.#stopWatching = undefined;
 			}
 		};
 	}
 
-	/** Reads the list again: one read at a time, and one more after it when asked meanwhile. */
 	refresh(): Promise<void> {
-		if (this.store.get().unavailable || this.#company.signal.aborted) return Promise.resolve();
+		if (this.store.get().unavailable || this.#company.signal.aborted || this.#paused) return Promise.resolve();
 		if (this.#reading) {
 			this.#again = true;
 			return this.#reading;
@@ -143,18 +155,23 @@ export class OpenQuestions {
 				(listed) => {
 					if (version !== this.#reads) return;
 					this.#applied++;
-					for (const [id, mine] of this.#myVotes)
-						if (mine.settledAt !== undefined && version > mine.settledAt) this.#myVotes.delete(id);
+					const listedIds = new Set(listed.map((decision) => decision.interactionId));
+					for (const id of this.#answered) {
+						if (!listedIds.has(id)) this.#answered.delete(id);
+					}
+					for (const [id, mine] of this.#myVotes) {
+						if (mine.settledAt !== undefined && (version > mine.settledAt || !listedIds.has(id))) {
+							this.#myVotes.delete(id);
+						}
+					}
 					const decisions = listed
 						.filter((decision) => !this.#answered.has(decision.interactionId))
 						.map((decision) => this.#withMyVote(decision));
-					if (decisions.some((decision) => decision.kind === "question" && decision.votes !== undefined))
-						void this.readLogin();
 					for (const decision of decisions)
 						if (decision.kind === "draft" && !decision.othersAnswer)
 							this.#drafts.set(decision.interactionId, decision);
 					const current = this.store.get();
-					if (!current.read || JSON.stringify(current.decisions) !== JSON.stringify(decisions)) {
+					if (!current.read || !deepEqual(current.decisions, decisions)) {
 						this.store.set({
 							decisions,
 							questions: decisions.filter(
@@ -163,20 +180,20 @@ export class OpenQuestions {
 							read: true,
 						});
 					}
+					if (decisions.some((decision) => decision.kind === "question" && decision.votes !== undefined))
+						void this.readLogin();
 					this.#count();
 				},
 				(error: unknown) => {
 					if (error instanceof CloudRpcError && error.missing) {
 						this.store.set({ unavailable: true, questions: [], decisions: [], read: true });
 						this.#count();
-					}
-					// Otherwise what was shown stands; the next hint or the clock reads again.
-					else if (!this.store.get().read) this.store.set({ read: true });
+					} else if (!this.store.get().read) this.store.set({ read: true });
 				},
 			)
 			.finally(() => {
 				this.#reading = undefined;
-				if (this.#again && this.#watchers > 0) {
+				if (this.#again && this.#watchers > 0 && !this.#paused) {
 					this.#again = false;
 					void this.refresh();
 				}
@@ -184,18 +201,33 @@ export class OpenQuestions {
 		return this.#reading;
 	}
 
-	/** Answers a card as its thread does. The card shows the answer at once (the conversation's own optimistic answer,
-	 * CompanyController.answerInteraction); a refusal opens it again and says why there. */
 	async answer(question: OpenQuestion, outcome: InteractionOutcome, value: Record<string, JsonValue>): Promise<void> {
-		await this.#chooseAccount(question.sessionId);
+		await chooseThreadAccount(this.#company, this.#accounts, question.sessionId);
 		await this.#company.answerInteraction(question.sessionId, question.interactionId, outcome, value);
 		this.#answered.add(question.interactionId);
 	}
 
 	async answerApproval(approval: OpenApproval, answer: ActionReviewAnswer, ruleText?: string): Promise<void> {
-		await this.#chooseAccount(approval.sessionId);
+		await chooseThreadAccount(this.#company, this.#accounts, approval.sessionId);
 		await this.#company.answerActionReview(approval.sessionId, approval.interactionId, answer, ruleText);
 		this.#answered.add(approval.interactionId);
+	}
+
+	canChooseMailAddress(): boolean {
+		return this.#company.canChooseMailAddress();
+	}
+
+	mailAddressCalls(question: OpenQuestion): MailAddressCalls {
+		const calls = this.#company.mailAddressCalls(question.sessionId, question.interactionId);
+		return {
+			...calls,
+			choose: async (handle) => {
+				await chooseThreadAccount(this.#company, this.#accounts, question.sessionId);
+				const address = await calls.choose(handle);
+				this.#answered.add(question.interactionId);
+				return address;
+			},
+		};
 	}
 
 	draftEditor(draft: OpenDraft): EmailDraftEditor {
@@ -220,12 +252,12 @@ export class OpenQuestions {
 	async loadDraft(draft: OpenDraft): Promise<EmailDraftState> {
 		const state = await this.#company.loadEmailDraft(draft.sessionId, draft.interactionId);
 		if (!state.notificationPending) return state;
-		await this.#chooseAccount(draft.sessionId);
+		await chooseThreadAccount(this.#company, this.#accounts, draft.sessionId);
 		return this.#company.loadEmailDraft(draft.sessionId, draft.interactionId);
 	}
 
 	async actDraft(draft: OpenDraft, action: EmailDraftAction, content: EmailDraftContent): Promise<EmailDraftState> {
-		await this.#chooseAccount(draft.sessionId);
+		await chooseThreadAccount(this.#company, this.#accounts, draft.sessionId);
 		return this.#company.actEmailDraft(draft.sessionId, draft.interactionId, action, content);
 	}
 
@@ -239,27 +271,60 @@ export class OpenQuestions {
 	async readLogin(): Promise<void> {
 		const wait = this.store.get().hasLogin === true ? LOGIN_AGAIN_MS : LOGIN_MISSING_AGAIN_MS;
 		if (this.#loginReading || !this.#accounts.listConnections) return;
-		if (this.#loginReadAt !== undefined && Date.now() - this.#loginReadAt < wait) return;
+		const due = this.#loginReadAt === undefined || Date.now() - this.#loginReadAt >= wait;
+		const threadsDue = this.#claudeOffered && Date.now() - (this.#threadsReadAt ?? 0) >= LOGIN_MISSING_AGAIN_MS;
+		if (!due && !threadsDue) return;
 		this.#loginReading = true;
 		try {
-			const observed = await this.#accounts.listConnections(this.#company.signal);
-			const userId = this.#company.userId;
-			this.store.set({
-				hasLogin: observed.connections.some((connection) => {
-					try {
-						selectSessionExecutionSponsor(observed, connection.connectionId, userId);
-						return true;
-					} catch {
-						return false;
-					}
-				}),
-			});
-			this.#loginReadAt = Date.now();
+			const hasLogin = due ? await this.#readHasLogin() : this.store.get().hasLogin === true;
+			const threadAnswers = await this.#readThreadAnswers(hasLogin);
+			const now = this.store.get();
+			if (now.hasLogin !== hasLogin || !deepEqual(now.threadAnswers, threadAnswers))
+				this.store.set({ hasLogin, threadAnswers });
+			if (due) this.#loginReadAt = Date.now();
 		} catch {
 			this.#loginReadAt = undefined;
 		} finally {
 			this.#loginReading = false;
 		}
+	}
+
+	async #readHasLogin(): Promise<boolean> {
+		const observed = await this.#accounts.listConnections(this.#company.signal);
+		return observed.connections.some((connection) => {
+			try {
+				selectSessionExecutionSponsor(observed, connection.connectionId, this.#company.userId);
+				return true;
+			} catch {
+				return false;
+			}
+		});
+	}
+
+	async #readThreadAnswers(hasLogin: boolean): Promise<Readonly<Record<string, boolean>>> {
+		if (!this.#accounts.sessionClaude) return {};
+		const threads = new Set(
+			this.store
+				.get()
+				.decisions.filter((decision) => decision.kind === "question")
+				.map((decision) => decision.sessionId),
+		);
+		const answers: Record<string, boolean> = {};
+		for (const sessionId of threads) {
+			try {
+				const claude = await this.#accounts.sessionClaude(sessionId, this.#company.signal);
+				this.#claudeOffered = claude !== undefined;
+				if (!claude) break;
+				answers[sessionId] = claudeCanPay(claude) || (hasLogin && !claude.runs);
+			} catch {}
+		}
+		this.#threadsReadAt = Date.now();
+		return answers;
+	}
+
+	canAnswer(sessionId: string): boolean | undefined {
+		const { hasLogin, threadAnswers } = this.store.get();
+		return hasLogin === undefined ? undefined : (threadAnswers?.[sessionId] ?? hasLogin);
 	}
 
 	get viewerId(): string {
@@ -374,9 +439,14 @@ export class OpenQuestions {
 	}
 
 	dispose(): void {
+		this.#readSoon.reset();
 		this.#stopWatching?.();
 		this.#stopWatching = undefined;
 		this.#watchers = 0;
+		this.#answered.clear();
+		this.#drafts.clear();
+		this.#myVotes.clear();
+		this.#onTheirWay.clear();
 		this.store.dispose();
 	}
 
@@ -385,15 +455,31 @@ export class OpenQuestions {
 		const stopHints = this.#company.onInvalidate((resource) => {
 			if (resource === "sessions") this.#readSoon();
 		});
+		let connectedTick = 0;
 		const clock = setInterval(() => {
-			if (typeof document === "undefined" || document.visibilityState !== "hidden") void this.refresh();
+			if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+			// WHY: Sessions Realtime hints drive live updates; back off connected fallback polls from 30s to 2m.
+			if (this.#company.store.get().realtime === "connected") {
+				if (++connectedTick % 4 !== 0) return;
+			} else {
+				connectedTick = 0;
+			}
+			void this.refresh();
 		}, HEARTBEAT_MS);
 		const mayWrite = () => {
 			const capabilities = this.#company.store.get().team?.capabilities;
 			return `${capabilities?.read === true} ${capabilities?.write === true}`;
 		};
 		let could = mayWrite();
+		let canChooseMail = this.#company.canChooseMailAddress();
+		if (this.store.get().canChooseMailAddress !== canChooseMail)
+			this.store.set({ canChooseMailAddress: canChooseMail });
 		const stopTeam = this.#company.store.subscribe(() => {
+			const nextMail = this.#company.canChooseMailAddress();
+			if (nextMail !== canChooseMail) {
+				canChooseMail = nextMail;
+				this.store.set({ canChooseMailAddress: nextMail });
+			}
 			const can = mayWrite();
 			if (can === could) return;
 			could = can;
@@ -406,27 +492,8 @@ export class OpenQuestions {
 		};
 	}
 
-	/** WHY: peeks an already-cached thread without creating or loading a new store so docks do not churn LRU. */
+	// WHY: Peeks an already-cached thread without creating or loading a new store so docks do not churn LRU.
 	conversationState(sessionId: string): ConversationState | undefined {
 		return this.#company.conversations.get(sessionId)?.get();
-	}
-
-	/** Gives the thread the model account the cloud chooses for it now, as the thread does when it opens and as Mailbox
-	 * does (app/company-mail.ts): the conversation's own account, never another, read afresh each time so a change made
-	 * elsewhere (another tab, a replaced login) is followed. A message on its way keeps the account it carries. */
-	async #chooseAccount(sessionId: string): Promise<void> {
-		const conversation = this.#company.conversation(sessionId, false).get();
-		if (conversation.sending || conversation.retrySend || !this.#accounts.selectSessionAccount) return;
-		const signal = this.#company.signal;
-		try {
-			const connectionId = await this.#accounts.selectSessionAccount(sessionId, signal);
-			if (!connectionId) return;
-			const observed = await this.#accounts.listConnections(signal);
-			const now = this.#company.conversation(sessionId, false).get();
-			if (now.sending || now.retrySend) return;
-			this.#company.setExecutionSponsor(sessionId, observed, connectionId);
-		} catch {
-			// The answer says what is missing (no account for this thread).
-		}
 	}
 }

@@ -1,42 +1,20 @@
 import assert from "node:assert/strict";
-import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
-import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { build } from "esbuild";
+import {
+	controlPlane,
+	createScriptedProvider,
+	Database,
+	gatewayFetch,
+	postgrestFetch,
+	sha256,
+} from "./lib/prove-standin.mjs";
 import { hostedDatabase } from "./test-hosted-db-cluster.mjs";
-
-// A command's output fills one tool result (keyholes S1, PR #1707), from the machine to the model and back: an agent's
-// run starts commands on company machines and reads their logs through the real patched Codex, and each page that comes
-// back is checked against the bytes the command printed, at every hop, with old and new parts in both orders.
-//
-//   QORPERA_CODEX_FENCE_BINARY=<patched codex> QORPERA_S1_OLD_TREE=<old tree> node scripts/prove-s1-command-output.mjs
-//
-// The old tree is the PR's base without the slice: `packages/{contracts,runtime,cloud-client,runner-orchestrator}/src`,
-// `deploy/coding-worker`, `tsconfig.json`, `tsconfig.base.json` and a `REF` file naming its commit (git archive of the
-// base). Old parts are bundled from it, new parts from this tree.
-//
-// Real: the migrated database and its functions; SQL test 924's company and Alice's run (claimed and leased through the
-// real contracts, in Shared context so it keeps a work log) and SQL test 628's machine helpers, which place three
-// machines on two nodes of two machine executors; the runtime's own run session, boundary, result fence, context view
-// and run log; machine_run and machine_read with their HTTP gateway; each executor's command service (its guest-facing
-// listener and its peer listener), its router, the SQL authority it asks for every call, and its machine host
-// (LxdCompanyMachineHost), whose pass claims each machine's boot and marks it running in SQL; each machine's guest helper
-// (runMachineGuestCli), which runs the command in a real bash and pages its real log; coding_run_command and
-// coding_read_command with their gateway and the command service's coding route; the patched Codex app-server.
-// Stand-ins: PostgREST (one psql call as the service role), LXD (instances in memory; an exec runs the guest helper in
-// this process on the machine's own folders, and a file read is bounded as LXD's 64 KiB is), systemd and the kernel's
-// files on each machine (a transient unit runs the helper's own `execute` step at once, and the helper reads its log as
-// this process's user, not root), the NAS journal storage, the guest listener's lease proof (G2-6b), the coding route's
-// authority and its executor (pages of a real log, read by the guests' reader), the object gateway (bytes in memory) and
-// the model provider (scripted; no model is called). Not covered: a node, a real VM, nginx in front of the executors,
-// the company folder's release of a command's output (heldBack), the coding image's helper (the NAS model) and the
-// folder model's own pages, a real coding session and its own context view call, a real model.
-// Prints one PASS line per check and exits 1 on the first failure; without the binary or the old tree it prints NOT RUN
-// and exits 0.
 
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const databaseName = "qorpera_s1_command_output";
@@ -65,8 +43,6 @@ const NAS = {
 	source: "10.0.0.2:/coding",
 	serverAddress: "10.0.0.2",
 };
-/** What the commands print: one long plain run, escape-heavy bytes, bytes that are not UTF-8 among characters of two to
- * four bytes, and a short line. */
 const COMMANDS = {
 	big: "head -c 100000 /dev/zero | tr '\\0' a",
 	escaped: "python3 -c 'import sys;sys.stdout.buffer.write(bytes([60,34,38,92,10,1])*5000)'",
@@ -75,7 +51,6 @@ const COMMANDS = {
 };
 const CODING_BIG = Buffer.alloc(90_000, "c");
 
-const sha256 = (value) => createHash("sha256").update(value).digest("hex");
 let passed = 0;
 const pass = (what) => {
 	passed++;
@@ -84,8 +59,6 @@ const pass = (what) => {
 const notRun = (what) => process.stdout.write(`NOT RUN ${what}\n`);
 const token = () => randomBytes(32).toString("base64url");
 
-/** One bundle of `exports` from the tree at `root`, resolved by that tree's own tsconfig paths (its packages' sources),
- * with this checkout's node_modules for anything else. The machine host's NAS journal storage is a stand-in. */
 async function bundle(root, scratch, name, exports) {
 	const outfile = join(scratch, `${name}.mjs`);
 	await build({
@@ -160,178 +133,6 @@ const GUEST = [
 	'export {readCodingCommandLog} from "./packages/runtime/src/cloud-coding-command-log.ts";',
 ];
 
-/** The database through psql, as the service role. A function's arguments are typed as it declares them, as PostgREST
- * types a JSON body's fields; an error names its SQLSTATE, as PostgREST's `code` does. */
-class Database {
-	#run;
-	#signatures = new Map();
-	calls = [];
-	refusals = [];
-	constructor(run) {
-		this.#run = run;
-	}
-	query(sql) {
-		return this.#run(sql).trim();
-	}
-	#signature(method, keys) {
-		assert(/^qorpera_[a-z0-9_]+$/.test(method), `function name ${method}`);
-		if (!this.#signatures.has(method))
-			this.#signatures.set(
-				method,
-				JSON.parse(
-					this.query(`select coalesce(json_agg(json_build_object('names', p.proargnames, 'nargs', p.pronargs,
-						'defaults', p.pronargdefaults, 'set', p.proretset, 'void', p.prorettype = 'void'::regtype,
-						'types', (select json_agg(format_type(t, null) order by o) from unnest(p.proargtypes) with ordinality u(t, o)))), '[]')
-						from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = 'public' and p.proname = '${method}'`),
-				),
-			);
-		const [signature] = this.#signatures
-			.get(method)
-			.filter((candidate) => {
-				const names = (candidate.names ?? []).slice(0, candidate.nargs);
-				return (
-					keys.every((key) => names.includes(key)) &&
-					names.slice(0, candidate.nargs - candidate.defaults).every((name) => keys.includes(name))
-				);
-			})
-			.sort((a, b) => a.nargs - b.nargs);
-		if (!signature) return null;
-		return { ...signature, typeOf: (key) => signature.types[signature.names.indexOf(key)] };
-	}
-	rpc(method, args) {
-		this.calls.push(method);
-		const keys = Object.keys(args);
-		const signature = this.#signature(method, keys);
-		if (!signature) return { status: 404, value: { code: "PGRST202", details: null, hint: null, message: `No ${method}` } };
-		const tag = `q${randomBytes(6).toString("hex")}`;
-		const body = `$${tag}$${JSON.stringify(args)}$${tag}$::jsonb`;
-		const parameters = keys.map((key) => {
-			assert(/^p_[a-z][a-z0-9_]*$/.test(key), `argument name ${key}`);
-			const type = signature.typeOf(key);
-			// A JSON null is SQL's NULL, as PostgREST reads a body's fields (jsonb_populate_record).
-			const value = `nullif(${body} -> '${key}', 'null'::jsonb)`;
-			if (type === "jsonb") return `${key} => ${value}`;
-			if (type === "json") return `${key} => ${value}::json`;
-			if (type.endsWith("[]"))
-				return `${key} => case when jsonb_typeof(${value}) = 'array' then array(select e from jsonb_array_elements_text(${value}) e) end::${type}`;
-			return `${key} => (${body} ->> '${key}')::${type}`;
-		});
-		const call = `public.${method}(${parameters.join(", ")})`;
-		const select = signature.set
-			? `select coalesce(jsonb_agg(to_jsonb(r)), '[]') from ${call} r;`
-			: signature.void
-				? `select ${call}; select 'null';`
-				: `select to_jsonb(${call});`;
-		try {
-			const out = this.query(`\\set VERBOSITY verbose
-				begin;
-				select set_config('request.jwt.claims', '{"role":"service_role"}', true) \\g /dev/null
-				${select}
-				commit;`);
-			return { status: 200, value: out ? JSON.parse(out.split("\n").at(-1)) : null };
-		} catch (error) {
-			const failed = /ERROR:\s+([0-9A-Z]{5}):\s*(.*)/.exec(error?.message ?? "");
-			if (!failed) throw error;
-			this.refusals.push(`${method}: ${failed[1]} ${failed[2]}`);
-			return { status: postgrestStatus(failed[1]), value: { code: failed[1], details: null, hint: null, message: failed[2] } };
-		}
-	}
-	direct(method, args) {
-		const { status, value } = this.rpc(method, args);
-		if (status === 200) return value;
-		throw Object.assign(new Error(value.message), { code: value.code, status });
-	}
-}
-
-function postgrestStatus(code) {
-	if (code === "42501") return 403;
-	if (code === "23503" || code === "23505") return 409;
-	if (code === "P0001") return 400;
-	if (code === "42883" || code === "42P01") return 404;
-	const group = code.slice(0, 2);
-	if (group === "08" || group === "53") return 503;
-	if (["0L", "0P", "28"].includes(group)) return 403;
-	if (["09", "25", "2D", "38", "39", "3B", "40", "54", "55", "57", "58", "F0", "HV", "P0", "XX"].includes(group)) return 500;
-	return 400;
-}
-
-function postgrestFetch(db) {
-	return async (input, init = {}) => {
-		const url = new URL(String(input));
-		const rpc = /^\/rest\/v1\/rpc\/(qorpera_[a-z0-9_]+)$/.exec(url.pathname);
-		const { status, value } =
-			init.method === "POST" && rpc
-				? db.rpc(rpc[1], JSON.parse(init.body ?? "{}"))
-				: { status: 404, value: { code: "PGRST202", details: null, hint: null, message: `No ${url.pathname}` } };
-		return new Response(JSON.stringify(value), { status, headers: { "content-type": "application/json" } });
-	};
-}
-
-/** The object gateway's folder object route, for the run log's bytes: a put is confirmed with the folder core under the
- * run's upload intent, as the gateway does; a get answers the bytes. */
-function gatewayFetch(db, objects) {
-	return async (input, init = {}) => {
-		const url = new URL(String(input));
-		const route = /^\/v1\/folder-objects\/([0-9a-f-]{36})\/([0-9a-f]{64})$/.exec(url.pathname);
-		if (!route) return new Response("{}", { status: 404 });
-		const [, environmentId, hash] = route;
-		if (init.method === "PUT") {
-			const bytes = Buffer.from(init.body);
-			if (sha256(bytes) !== hash) return new Response("{}", { status: 400 });
-			const binding = JSON.parse(Buffer.from(init.headers["x-qorpera-native-binding"], "base64url").toString("utf8"));
-			const actor = { kind: "run", runId: binding.runId, jobId: binding.jobId, runnerId: binding.runnerId, assignmentId: binding.assignmentId };
-			const existed = objects.has(hash);
-			const { status } = db.rpc("qorpera_folder_confirm_object", {
-				p_environment_id: environmentId,
-				p_actor: actor,
-				p_intent: init.headers["x-qorpera-upload-intent"],
-				p_sha256: hash,
-				p_bytes: bytes.length,
-			});
-			if (status !== 200) return new Response("{}", { status: 403 });
-			objects.set(hash, bytes);
-			return new Response(
-				JSON.stringify({ status: existed ? "exists" : "stored", sha256: hash, bytes: bytes.length, replication: "pending" }),
-				{ status: existed ? 200 : 201 },
-			);
-		}
-		const bytes = objects.get(hash);
-		return bytes ? new Response(bytes, { status: 200 }) : new Response("{}", { status: 404 });
-	};
-}
-
-function controlPlane(db) {
-	return {
-		describeToolAuthority: async (binding) => db.direct("qorpera_describe_native_tool_authority", { p_binding: binding }),
-		beginToolOperation: async (binding, input) =>
-			db.direct("qorpera_begin_native_tool_operation", {
-				p_binding: binding,
-				p_receipt_id: input.receiptId,
-				p_logical_operation_key: input.logicalOperationKey,
-				p_input_sha256: input.inputSha256,
-				p_downstream_idempotency_sha256: sha256(input.downstreamIdempotencyKey),
-				p_requires_company_revision: input.requiresCompanyRevision,
-			}),
-		completeToolOperation: async (binding, input) =>
-			db.direct("qorpera_complete_native_tool_operation", {
-				p_binding: binding,
-				p_receipt_id: input.receiptId,
-				p_input_sha256: input.inputSha256,
-				p_result: input.result,
-			}),
-		completeFolderToolOperation: async (binding, input) =>
-			db.direct("qorpera_folder_complete_run_receipt", {
-				p_binding: binding,
-				p_receipt_id: input.receiptId,
-				p_input_sha256: input.inputSha256,
-				p_result: input.result,
-				p_folder_commit_id: input.folderCommitId,
-			}),
-	};
-}
-
-/** HTTPS origins as the nodes' proxies serve them, each answered by one of this process's listeners; every request on
- * the way is recorded with the page it asked for and the page size the answer said. */
 function network(record) {
 	const routes = new Map();
 	const via = (from) => async (input, init = {}) => {
@@ -357,8 +158,6 @@ function network(record) {
 	return { routes, via };
 }
 
-/** A machine's disk and /run in temporary folders, with systemd and the kernel's files simulated as the guest helper's
- * own tests do; a transient unit runs the helper's `execute` step at once, in a real bash, and ends with its exit. */
 async function machineGuest(guest, name, uid) {
 	const root = await realpath(await mkdtemp(join(tmpdir(), `qorpera-s1-${name}-`)));
 	const home = join(root, "home");
@@ -404,13 +203,10 @@ async function machineGuest(guest, name, uid) {
 		listSystemDirectory: async (path) => [
 			...new Set([...files.keys()].flatMap((file) => (file.startsWith(`${path}/`) ? [file.slice(path.length + 1).split("/")[0]] : []))),
 		],
-		// The helper's own log reader, which expects root's files on the machine; here the machine's folders are this
-		// process's user's.
 		readLog: (options) => guest.module.readCodingCommandLog({ ...options, owner: uid, protectedOwner: uid }),
 		home,
 		requireRoot: false,
 	};
-	/** A path on the machine, in its folders here. */
 	const local = (path) => {
 		for (const [from, to] of [
 			["/var/lib/qorpera-machine", ports.stateRoot],
@@ -422,8 +218,6 @@ async function machineGuest(guest, name, uid) {
 	return { name, guest, root, ports, bootId, execs, local, log: (commandId) => join(ports.stateRoot, "commands", commandId, "output.log") };
 }
 
-/** LXD on one node, as the machine host uses it: instances in memory, each exec on a machine run by its guest helper in
- * this process, and each file read bounded as LXD's (64 KiB). */
 function fakeLxd(machines) {
 	const instances = new Map();
 	const pending = new Map();
@@ -484,8 +278,6 @@ function fakeLxd(machines) {
 	};
 }
 
-/** One node's coding executor, from one tree: its command service's guest-facing listener and its peer listener, its
- * router, and its machine host over LXD with these machines. SQL answers every authority question. */
 async function executor(code, options) {
 	const { db, owner, providerId, policy, machineIdSha256, machines, peers, tokens, net, coding, helpers } = options;
 	const via = net.via(owner);
@@ -572,8 +364,6 @@ async function executor(code, options) {
 	};
 }
 
-/** The coding route's executor stand-in: a command's log is kept in a folder of this process's user, and each call is
- * answered with a page of it read by the executor tree's own reader (the guests' readCodingCommandLog). */
 async function codingExecutor(scratch, uid) {
 	const root = join(scratch, "coding");
 	await mkdir(root, { mode: 0o700 });
@@ -614,44 +404,15 @@ async function codingExecutor(scratch, uid) {
 	};
 }
 
-/** The scripted provider: the agent's calls, each from the answers before it, and a line for every compactor request. */
 function provider(state) {
-	const event = (response, value) => response.write(`event: ${value.type}\ndata: ${JSON.stringify(value)}\n\n`);
-	const stream = (response, model, item) => {
-		const base = { id: `resp_${randomBytes(8).toString("hex")}`, object: "response", model, created_at: 1 };
-		response.writeHead(200, { "content-type": "text/event-stream" });
-		event(response, { type: "response.created", response: { ...base, status: "in_progress", output: [] } });
-		const text = item.type === "message" ? item.content[0].text : undefined;
-		const started = { ...item, status: "in_progress", ...(text === undefined ? {} : { content: [] }) };
-		event(response, { type: "response.output_item.added", output_index: 0, item: started });
-		if (text) event(response, { type: "response.output_text.delta", output_index: 0, item_id: item.id, content_index: 0, delta: text });
-		event(response, { type: "response.output_item.done", output_index: 0, item });
-		const usage = { input_tokens: 10, input_tokens_details: { cached_tokens: 0 }, output_tokens: 1, total_tokens: 11 };
-		event(response, { type: "response.completed", response: { ...base, status: "completed", output: [item], usage } });
-		response.end();
-	};
-	const message = (text) => ({
-		type: "message",
-		id: `msg_${randomBytes(6).toString("hex")}`,
-		role: "assistant",
-		status: "completed",
-		content: [{ type: "output_text", text, annotations: [] }],
-	});
-	return createServer((request, response) => {
-		void (async () => {
-			if (request.method !== "POST" || request.url !== "/v1/responses") {
-				response.writeHead(404);
-				response.end();
-				return;
-			}
-			// Decoded once, whole: a character may straddle two chunks.
-			const chunks = [];
-			for await (const chunk of request) chunks.push(chunk);
-			const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-			const input = JSON.stringify(body.input);
-			if (/Compress this step into one line|Merge these two adjacent lines|That line is \d+ bytes/.test(input)) {
+	return createScriptedProvider({
+		onFailure: (error) => {
+			state.failure ??= error;
+		},
+		onResponses: ({ body, isCompactor, stream, message }) => {
+			if (isCompactor) {
 				state.compactor++;
-				stream(response, body.model, message(LINE));
+				stream(body.model, message(LINE));
 				return;
 			}
 			const last = state.calls.at(-1);
@@ -665,12 +426,12 @@ function provider(state) {
 			}
 			const next = state.script.next(answer);
 			if (next.done) {
-				stream(response, body.model, message("S1_DONE"));
+				stream(body.model, message("S1_DONE"));
 				return;
 			}
 			const call = { callId: `call_${state.calls.length + 1}`, name: next.value.name, args: next.value.args };
 			state.calls.push(call);
-			stream(response, body.model, {
+			stream(body.model, {
 				type: "function_call",
 				id: `fc_${state.calls.length}`,
 				call_id: call.callId,
@@ -679,16 +440,10 @@ function provider(state) {
 				arguments: JSON.stringify(call.args),
 				status: "completed",
 			});
-		})().catch((error) => {
-			state.failure ??= error;
-			if (!response.headersSent) response.writeHead(500);
-			response.end();
-		});
+		},
 	});
 }
 
-/** What the agent does: each long command read to its end, a tail, a smaller and a too large limit, a short command,
- * the machines behind an old guest and an old executor, and a coding command when the run offers coding tools. */
 function* agent(state) {
 	const read = (machine, commandId, more) => ({ name: "machine_read", args: { machine, commandId, ...more } });
 	const toEnd = function* (machine, first, key) {
@@ -720,7 +475,6 @@ function* agent(state) {
 	}
 }
 
-/** SQL test 924's helpers (`base_*`), and SQL test 628's machine helpers (`mc_*`), for a session after the fixture's. */
 function helperText(file, from, to) {
 	const text = readFileSync(join(repositoryRoot, "supabase/tests", file), "utf8");
 	const start = text.indexOf(from);
@@ -758,7 +512,6 @@ async function main() {
 	const net = network(record);
 	const closing = [];
 	try {
-		// 1. The parts: new from this tree, old from the base without the slice.
 		const runtime = (await bundle(repositoryRoot, scratch, "runtime", [...RUNTIME, ...TOOLS, ...NEW_TOOLS])).module;
 		const newExecutor = await bundle(repositoryRoot, scratch, "executor-new", EXECUTOR);
 		const newGuest = await bundle(repositoryRoot, scratch, "guest-new", GUEST);
@@ -785,9 +538,6 @@ async function main() {
 		assert.throws(() => old.executor.module.parseCloudCodingCommandRead({ commandId: id, limit: LEGACY + 1 }));
 		pass(`the old parts are the base without the slice (${oldRef.slice(0, 9)}): their parse refuses a page past ${LEGACY}`);
 
-		// 2. The company, Alice's run (Shared context: it keeps a work log), and three machines: m-new and m-oldguest on
-		//    node a (executor mx-s1a), m-peer on node b (executor mx-s1b), placed through the run's own machine_start
-		//    receipts.
 		const fixture = readFileSync(join(repositoryRoot, "supabase/tests/924_folder_runtime_base.test.sql"), "utf8");
 		const marker = "-- The checks start here: a test that runs after this file's fixture part stops at this line.";
 		const end = fixture.indexOf(marker);
@@ -839,9 +589,6 @@ async function main() {
 		);
 		pass(`SQL test 924's run of Alice is leased (run ${binding.runId.slice(0, 8)}), and her machine_start receipts placed m-new and m-oldguest on node a, m-peer on node b`);
 
-		// 3. The executors: a (this tree's) with m-new (this tree's guest) and m-oldguest (the base's guest); b (the base's)
-		//    with m-peer (this tree's guest). Each machine host's pass makes its machines, claims each guest's boot and
-		//    marks it running in SQL.
 		const instance = (placementId) => `qorpera-machine-${placementId.replaceAll("-", "")}`;
 		const machineNew = await machineGuest(newGuest, "m-new", uid);
 		const machineOldGuest = await machineGuest(old.guest, "m-oldguest", uid);
@@ -885,7 +632,6 @@ async function main() {
 			peers: [{ owner: "mx-s1a", providerId: POLICY_A.providerId, origin: "https://mx-s1a-peer.s1.test", tokenCredential: "peer-mx-s1a" }],
 		});
 		closing.push(b.close);
-		// Node a's executor as the base's, with a's own credentials and machines: what a rolls back to (step 9).
 		const aBefore = await executor(old.executor, nodeA);
 		closing.push(aBefore.close);
 		for (const node of [a, b]) {
@@ -909,8 +655,6 @@ async function main() {
 			"each executor's pass made its machines, claimed their guests' boots and marked them running in SQL (executor a this tree's, b the base's; m-oldguest's guest the base's)",
 		);
 
-		// 4. The run, through the real patched Codex: its session, boundary, fence, context view and log, with the machine
-		//    tools on executor a's guest-facing listener and the coding tools.
 		await new Promise((resolveListen, reject) => {
 			server.once("error", reject);
 			server.listen(0, "127.0.0.1", resolveListen);
@@ -1047,7 +791,6 @@ async function main() {
 		const byteLengths = state.calls.map((call) => Buffer.byteLength(call.envelope));
 		assert(byteLengths.every((bytes) => bytes <= RESULT), JSON.stringify(byteLengths));
 
-		// 5. A long command in one call: machine_run's own answer shows how it ended and a full result of its output.
 		const big = state.answers.big;
 		const bigLog = log(machineNew, big.commandId);
 		const bigEnvelope = Buffer.byteLength(state.calls[0].envelope);
@@ -1064,7 +807,6 @@ async function main() {
 			`machine_run on m-new answered in one call: succeeded, exit 0, the first ${big.log.nextOffset} of ${bigLog.length} bytes in a ${bigEnvelope}-byte envelope through the patched Codex; the runtime asked executor a for ${runtime.CLOUD_COMMAND_PAGE_ASK} and the guest was asked the same`,
 		);
 		const second = state.answers.second;
-		// The same room a page, give or take the cursor's digits and the answer's own fields.
 		assert(
 			second.log.offset === big.log.nextOffset && Math.abs(second.log.nextOffset - second.log.offset - big.log.nextOffset) <= 64,
 			JSON.stringify(second.log),
@@ -1083,8 +825,6 @@ async function main() {
 			`limit 100 asked for less and got 100 bytes; limit 40000 was refused by the tool (${state.answers.tooLarge.error.status}) before any request left the runtime`,
 		);
 
-		// 6. Output that escapes to several bytes a byte, and bytes that are not UTF-8: every page fits one result at an
-		//    exact cursor, and the pages give back the whole log.
 		for (const key of ["escaped", "mixed"]) {
 			const pagesOf = state.pages[key];
 			const bytes = log(machineNew, pagesOf[0].commandId);
@@ -1117,7 +857,6 @@ async function main() {
 		assert.equal(reads(short.commandId).length, 0);
 		pass("a short command came back whole in machine_run's own answer, with no read at all");
 
-		// 7. The old guest, and the old executor behind a peer: each asked only for what it takes.
 		const oldGuest = state.answers.oldGuest;
 		const oldGuestReads = guestReads(machineOldGuest, oldGuest.commandId);
 		assert.equal(oldGuest.log.nextOffset, LEGACY);
@@ -1137,7 +876,6 @@ async function main() {
 			`m-peer on executor b (the base's): executor a forwarded the read asking ${LEGACY} (b never says what it takes), b asked its guest for ${LEGACY}, and machine_run showed ${LEGACY} bytes`,
 		);
 
-		// 8. What was kept of each answer: the context view (SQL), the run's log, and machine_run's receipt.
 		const views = JSON.parse(
 			db.query(`select coalesce(jsonb_agg(o), '[]')::text from public.qorpera_native_context_views v,
 				jsonb_array_elements(v.view -> 'outputs') o where v.run_id = '${binding.runId}'`),
@@ -1183,9 +921,6 @@ async function main() {
 			`machine_run's receipt keeps the start's own answer (its first ${stored.log.nextOffset} bytes): a replay answers the start and reads again; the read's page is the answer, never stored in the receipt`,
 		);
 
-		// 9. The run's tools called directly (no model) for what the run above did not do: the base's runtime on this tree's
-		//    executor, this tree's runtime entering at the base's executor, the first read of a fresh runtime process, an
-		//    executor rolled back to the base under a running runtime, and a read outside the run's company.
 		const context = (args, as = identity) => ({
 			companyId: identity.companyId,
 			runId: identity.runId,
@@ -1221,7 +956,6 @@ async function main() {
 		const viaB = await readWith(runtime, machineGateway(runtime, b.origin, enteringB), bigRead({}));
 		const viaBAgain = await readWith(runtime, machineGateway(runtime, b.origin, enteringB), bigRead({ offset: LEGACY }));
 		assert(viaB.output === "a".repeat(LEGACY) && viaB.log.nextOffset === LEGACY && viaBAgain.log.nextOffset === 2 * LEGACY);
-		// Each hop is recorded as its answer comes: the peer's before the entry's.
 		assert.deepEqual(seen(), [
 			["mx-s1b", "https://mx-s1a-peer.s1.test", LEGACY, 200, String(PAGE)],
 			["runtime", b.origin, LEGACY, 200, null],
@@ -1243,7 +977,6 @@ async function main() {
 		const rolled = new runtime.CloudCommandPages();
 		await readWith(runtime, machineGateway(runtime, a.origin, rolled), bigRead({}));
 		await readWith(runtime, machineGateway(runtime, a.origin, rolled), bigRead({}));
-		// Executor a rolls back to the base's, with a's own credentials and machines, under the same origin.
 		net.routes.set(a.origin, aBefore.listener);
 		let refused;
 		const swapped = await readWith(runtime, machineGateway(runtime, a.origin, rolled), bigRead({})).catch((error) => {
@@ -1274,9 +1007,6 @@ async function main() {
 		assert(db.refusals.some((refusal) => refusal.startsWith("qorpera_authorize_machine_command: 42501")));
 		pass(`a read naming a machine outside the run's company, asking ${stranger[0][2]} bytes, was refused by SQL's authority at executor a (403) and never reached a guest`);
 
-		// 10. Coding commands: this tree's coding_run_command answers an ended command's output in one call, and the
-		//     gateways and command services take pages in both orders. The run's identity is a company agent's; a coding
-		//     session's run is a worker's, which these tools check, so they are called directly here with that audience.
 		const worker = { ...identity, audienceKind: "company", audienceUserId: null };
 		const codingTool = (code, gateway, name, operations = noOperations) =>
 			code.cloudCodingCommandTools({ scope: codingScope, identity: worker, operations, gateway }).find((entry) => entry.name === name);
@@ -1329,8 +1059,6 @@ async function main() {
 			pass(`the run's own coding_run_command and coding_read_command, through the patched Codex, showed the same ${viaCodex.log.nextOffset}-byte pages`);
 		} else notRun(`coding tools through the patched Codex: ${codingOffered ? "offered, not called" : "this run's identity takes none (a coding session's run does)"}`);
 
-		// 11. The coding sessions' own context view: on a folder-v2 company it is the run's folder view, whose bound on an
-		//     output is one result's (20260930733000).
 		const definition = (signature) => db.query(`select pg_get_functiondef('public.${signature}'::regprocedure)`);
 		const codingView = definition("qorpera_record_coding_context_view(jsonb,jsonb)");
 		const legacyView = definition("qorpera_record_native_context_view(uuid,jsonb,jsonb)");

@@ -1,7 +1,6 @@
-import { readBoundedCloudResponse } from "@qorpera/cloud-client/cloud-request";
-import { withScopedCloudDeadline } from "./abort-scope.ts";
 import { type Cloud, CloudRpcError } from "./client.ts";
-import { boundedInteger, CloudShapeError, nonEmptyString, record, UUID_PATTERN } from "./parse.ts";
+import { boundedInteger, CloudShapeError, cloudRecord, nonEmptyString, UUID_PATTERN } from "./parse.ts";
+import { parseScopedCloudOrigin, postScopedCloudRpc } from "./scoped-rpc.ts";
 import {
 	EFFORTS_BEFORE_LIST,
 	modelProvider,
@@ -79,6 +78,15 @@ export function voiceModelName(modelId: string): string {
 	return VOICE_MODELS.find((model) => model.id === modelId)?.name ?? modelId;
 }
 
+export const IMAGE_MODELS = [
+	{ id: "gemini-3-pro-image", name: "Gemini 3 Pro Image", provider: "google" },
+	{ id: "chatgpt-image", name: "ChatGPT Image", provider: "openai" },
+] as const satisfies ReadonlyArray<{ id: string; name: string; provider: SessionProvider }>;
+
+export function imageModelName(modelId: string): string {
+	return IMAGE_MODELS.find((model) => model.id === modelId)?.name ?? modelId;
+}
+
 export interface MemberDefaultModels {
 	conversationModel: string;
 	conversationEffort: SessionEffort;
@@ -86,13 +94,17 @@ export interface MemberDefaultModels {
 	codingEffort: SessionEffort;
 	voiceModel: string;
 	voiceName: string;
+	imageModel: string;
 	storedConversationModel: string | null;
 	storedCodingModel: string | null;
 	storedVoiceModel: string | null;
 	storedVoiceName: string | null;
+	storedImageModel: string | null;
 	conversationModels: readonly string[];
 	codingModels: readonly string[];
 	voiceModels: readonly string[];
+	imageModels: readonly string[];
+	imageModelSupported?: boolean;
 	conversationEfforts: Readonly<Record<string, readonly SessionEffort[]>>;
 	codingEfforts: Readonly<Record<string, readonly SessionEffort[]>>;
 	voiceProfiles: Readonly<Record<string, readonly string[]>>;
@@ -106,6 +118,7 @@ export interface MemberDefaultModelsUpdate {
 	codingEffort?: SessionEffort;
 	voiceModel?: string;
 	voiceName?: string;
+	imageModel?: string;
 	expectedVersion: number;
 }
 
@@ -117,19 +130,7 @@ export interface WebDefaultModels {
 const VALID_EFFORTS = new Set<string>(["low", "medium", "high", "xhigh", "max"]);
 
 function parseHttpsOrigin(value: unknown, label: string): string {
-	const raw = nonEmptyString(value, label, 2048);
-	const parsed = new URL(raw);
-	if (
-		parsed.protocol !== "https:" ||
-		parsed.username ||
-		parsed.password ||
-		parsed.pathname !== "/" ||
-		parsed.search ||
-		parsed.hash
-	) {
-		throw new CloudShapeError(label);
-	}
-	return parsed.origin;
+	return parseScopedCloudOrigin(nonEmptyString(value, label, 2048), () => new CloudShapeError(label));
 }
 
 function parseEffort(value: unknown, label: string): SessionEffort {
@@ -152,7 +153,7 @@ function parseModelList(value: unknown, label: string): readonly string[] {
 }
 
 function parseEffortMap(value: unknown, label: string): Readonly<Record<string, readonly SessionEffort[]>> {
-	const input = record(value, label);
+	const input = cloudRecord(value, label);
 	const entries = Object.entries(input);
 	if (entries.length > 32) throw new CloudShapeError(label);
 	const out: Record<string, readonly SessionEffort[]> = {};
@@ -172,7 +173,7 @@ function parseEffortMap(value: unknown, label: string): Readonly<Record<string, 
 }
 
 function parseVoiceProfileMap(value: unknown, label: string): Readonly<Record<string, readonly string[]>> {
-	const input = record(value, label);
+	const input = cloudRecord(value, label);
 	const entries = Object.entries(input);
 	if (entries.length > 32) throw new CloudShapeError(label);
 	const out: Record<string, readonly string[]> = {};
@@ -224,10 +225,12 @@ export function defaultVoiceProfiles(state: MemberDefaultModels | undefined, mod
 }
 
 export function parseMemberDefaultModels(value: unknown): MemberDefaultModels {
-	const input = record(value, "default models");
+	const input = cloudRecord(value, "default models");
 	if (input.schema !== "qorpera.member-default-models/v1") {
 		throw new CloudShapeError("default models");
 	}
+	const hasImageFields =
+		input.imageModel !== undefined || input.storedImageModel !== undefined || input.imageModels !== undefined;
 	return {
 		conversationModel: nonEmptyString(input.conversationModel, "conversation default model", 128),
 		conversationEffort: parseEffort(input.conversationEffort, "conversation default effort"),
@@ -235,13 +238,17 @@ export function parseMemberDefaultModels(value: unknown): MemberDefaultModels {
 		codingEffort: parseEffort(input.codingEffort, "coding default effort"),
 		voiceModel: nonEmptyString(input.voiceModel, "voice default model", 128),
 		voiceName: nonEmptyString(input.voiceName, "voice default profile", 128),
+		imageModel: hasImageFields ? nonEmptyString(input.imageModel, "image default model", 128) : "chatgpt-image",
 		storedConversationModel: parseOptionalModel(input.storedConversationModel, "stored conversation model"),
 		storedCodingModel: parseOptionalModel(input.storedCodingModel, "stored coding model"),
 		storedVoiceModel: parseOptionalModel(input.storedVoiceModel, "stored voice model"),
 		storedVoiceName: parseOptionalModel(input.storedVoiceName, "stored voice profile"),
+		storedImageModel: hasImageFields ? parseOptionalModel(input.storedImageModel, "stored image model") : null,
 		conversationModels: parseModelList(input.conversationModels, "conversation models"),
 		codingModels: parseModelList(input.codingModels, "coding models"),
 		voiceModels: parseModelList(input.voiceModels, "voice models"),
+		imageModels: hasImageFields ? parseModelList(input.imageModels, "image models") : ["chatgpt-image"],
+		imageModelSupported: hasImageFields,
 		conversationEfforts: parseEffortMap(input.conversationEfforts, "conversation model efforts"),
 		codingEfforts: parseEffortMap(input.codingEfforts, "coding model efforts"),
 		voiceProfiles: parseVoiceProfileMap(input.voiceProfiles, "voice model profiles"),
@@ -263,84 +270,44 @@ export function createWebDefaultModels(
 	}
 	const normalizedProfileId = profileId === null ? null : profileId.toLowerCase();
 
-	const rpc = async (method: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> => {
-		return withScopedCloudDeadline(
-			[companySignal, signal],
-			async (deadline) => {
-				const check = () => {
-					deadline.throwIfAborted();
-					current();
-				};
-				check();
-				const { data, error } = await cloud.supabase.auth.getSession();
-				check();
-				if (
-					error ||
-					!data.session ||
-					data.session.user.id !== memberId ||
-					!/^[A-Za-z0-9._~-]{1,8192}$/.test(data.session.access_token)
-				) {
-					throw new Error("Sign in again to manage default models.");
+	const rpc = (method: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> =>
+		postScopedCloudRpc({
+			cloud,
+			origin,
+			memberId,
+			method,
+			args,
+			signals: [companySignal, signal],
+			timeoutMs: 15_000,
+			maxBytes: 32768,
+			checkCurrent: current,
+			authErrorMessage: "Sign in again to manage default models.",
+			fetchImplementation,
+			onStatus: async (response, readError) => {
+				const failure = await readError();
+				if (failure.code === "QRC01") {
+					throw new DefaultModelsStaleError();
 				}
-				const response = await fetchImplementation(`${origin}/rest/v1/rpc/${method}`, {
-					method: "POST",
-					headers: {
-						authorization: `Bearer ${data.session.access_token}`,
-						apikey: cloud.config.publishableKey,
-						"content-type": "application/json",
+				if (failure.code === "QRC02") {
+					throw new DefaultModelsUnavailableError();
+				}
+				if (response.status === 401 || response.status === 403) {
+					throw new CloudRpcError(
+						method,
+						{ code: "42501", message: "You do not have permission to manage default models." },
+						response.status,
+					);
+				}
+				throw new CloudRpcError(
+					method,
+					{
+						code: failure.code,
+						message: failure.message ?? "Default models request failed.",
 					},
-					body: JSON.stringify(args),
-					signal: deadline,
-					redirect: "error",
-					credentials: "omit",
-				});
-				cloud.noticeResponse?.(`${origin}/rest/v1/rpc/${method}`, data.session.access_token, response);
-				try {
-					check();
-					const bytes = await readBoundedCloudResponse(response, 32768, deadline);
-					let value: unknown = null;
-					try {
-						value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)) as unknown;
-					} catch {
-						value = null;
-					}
-					check();
-					if (response.status !== 200) {
-						const body =
-							value && typeof value === "object" && !Array.isArray(value)
-								? (value as Record<string, unknown>)
-								: {};
-						const code = typeof body.code === "string" ? body.code : undefined;
-						if (code === "QRC01") {
-							throw new DefaultModelsStaleError();
-						}
-						if (code === "QRC02") {
-							throw new DefaultModelsUnavailableError();
-						}
-						if (response.status === 401 || response.status === 403) {
-							throw new CloudRpcError(
-								method,
-								{ code: "42501", message: "You do not have permission to manage default models." },
-								response.status,
-							);
-						}
-						throw new CloudRpcError(
-							method,
-							{
-								code,
-								message: typeof body.message === "string" ? body.message : "Default models request failed.",
-							},
-							response.status,
-						);
-					}
-					return value;
-				} finally {
-					if (!response.body?.locked) void response.body?.cancel().catch(() => undefined);
-				}
+					response.status,
+				);
 			},
-			15_000,
-		);
-	};
+		});
 
 	return {
 		read: async (signal) => {
@@ -353,6 +320,7 @@ export function createWebDefaultModels(
 				throw new Error("Invalid default models version.");
 			}
 			const hasVoicePatch = update.voiceModel !== undefined || update.voiceName !== undefined;
+			const hasImagePatch = update.imageModel !== undefined;
 			const raw = await rpc(
 				"qorpera_set_member_default_models",
 				{
@@ -368,6 +336,7 @@ export function createWebDefaultModels(
 								p_voice_name: update.voiceName ?? null,
 							}
 						: {}),
+					...(hasImagePatch ? { p_image_model: update.imageModel ?? null } : {}),
 				},
 				signal,
 			);

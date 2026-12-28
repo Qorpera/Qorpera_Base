@@ -79,13 +79,13 @@ do $$
 declare v_result jsonb; v_bob uuid := '92400000-0000-4000-8000-000000000031';
 begin
 	v_result := pg_temp.gx_get(v_bob);
-	perform pg_temp.base_assert(pg_temp.gx_efforts(v_result, 'gpt-6-astra') = 'low,medium,high'
+	perform pg_temp.base_assert(pg_temp.gx_efforts(v_result, 'gpt-6.3-astra') = 'low,medium,high'
 		and pg_temp.gx_efforts(v_result, 'gpt-6.2-sol') = 'low,medium,high'
-		and pg_temp.gx_efforts(v_result, 'claude-opus-5-5') = 'low,medium,high,xhigh,max'
+		and pg_temp.gx_efforts(v_result, 'claude-opus-5-6') = 'low,medium,high,xhigh,max'
 		and pg_temp.gx_efforts(v_result, 'claude-fable-5-2') = 'low,medium,high,xhigh,max'
 		and (select count(*) from jsonb_object_keys(v_result -> 'efforts')) = 4,
 		'1: without threadEfforts, GPT is offered low to high: ' || v_result::text);
-	v_result := pg_temp.gx_set(v_bob, 'claude-opus-5-5', 'xhigh');
+	v_result := pg_temp.gx_set(v_bob, 'claude-opus-5-6', 'xhigh');
 	perform pg_temp.base_assert(v_result ->> 'reasoning_effort' = 'xhigh', '1: Claude keeps extra high: ' || v_result::text);
 	v_result := pg_temp.gx_set(v_bob, 'gpt-6.2-sol');
 	perform pg_temp.base_assert(pg_temp.gx_refused(v_result) = '22023',
@@ -95,9 +95,9 @@ select pg_temp.gx_activate(null, false) \g /dev/null
 do $$
 declare v_result jsonb := pg_temp.gx_get('92400000-0000-4000-8000-000000000031');
 begin
-	perform pg_temp.base_assert(pg_temp.gx_efforts(v_result, 'gpt-6-astra') = 'low,medium,high'
+	perform pg_temp.base_assert(pg_temp.gx_efforts(v_result, 'gpt-6.3-astra') = 'low,medium,high'
 		and (select count(*) from jsonb_object_keys(v_result -> 'efforts')) = 2
-		and v_result -> 'models' = '["gpt-6-astra","gpt-6.2-sol"]'::jsonb,
+		and v_result -> 'models' = '["gpt-6.3-astra","gpt-6.2-sol"]'::jsonb,
 		'1: efforts name exactly the models offered: ' || v_result::text);
 end $$;
 delete from public.qorpera_session_models;
@@ -110,28 +110,28 @@ declare v_result jsonb; v_bob uuid := '92400000-0000-4000-8000-000000000031';
 	v_carol uuid := '92400000-0000-4000-8000-000000000032';
 begin
 	v_result := pg_temp.gx_get(v_bob);
-	perform pg_temp.base_assert(pg_temp.gx_efforts(v_result, 'gpt-6-astra') = 'low,medium,high,xhigh'
+	perform pg_temp.base_assert(pg_temp.gx_efforts(v_result, 'gpt-6.3-astra') = 'low,medium,high,xhigh'
 		and pg_temp.gx_efforts(v_result, 'gpt-6.2-sol') = 'low,medium,high,xhigh'
-		and pg_temp.gx_efforts(v_result, 'claude-opus-5-5') = 'low,medium,high,xhigh,max',
+		and pg_temp.gx_efforts(v_result, 'claude-opus-5-6') = 'low,medium,high,xhigh,max',
 		'2: with threadEfforts, GPT is offered extra high: ' || v_result::text);
 	v_result := pg_temp.gx_set(v_bob, null, 'xhigh');
 	perform pg_temp.base_assert(pg_temp.gx_refused(v_result) = '22023',
 		'2: extra high with no model chosen is refused: ' || v_result::text);
-	v_result := pg_temp.gx_set(v_bob, 'gpt-6-astra', 'xhigh');
-	perform pg_temp.base_assert(v_result ->> 'model_id' = 'gpt-6-astra' and v_result ->> 'reasoning_effort' = 'xhigh'
-		and pg_temp.gx_efforts(v_result, 'gpt-6-astra') = 'low,medium,high,xhigh',
-		'2: GPT-6 Astra at extra high: ' || v_result::text);
+	v_result := pg_temp.gx_set(v_bob, 'gpt-6.3-astra', 'xhigh');
+	perform pg_temp.base_assert(v_result ->> 'model_id' = 'gpt-6.3-astra' and v_result ->> 'reasoning_effort' = 'xhigh'
+		and pg_temp.gx_efforts(v_result, 'gpt-6.3-astra') = 'low,medium,high,xhigh',
+		'2: GPT-6.3 Astra at extra high: ' || v_result::text);
 	v_result := pg_temp.gx_set(v_bob, 'gpt-6.2-sol');
 	perform pg_temp.base_assert(v_result ->> 'model_id' = 'gpt-6.2-sol' and v_result ->> 'reasoning_effort' = 'xhigh',
 		'2: GPT-6.2 Sol keeps extra high: ' || v_result::text);
 	v_result := pg_temp.gx_set(v_bob, null, 'max');
 	perform pg_temp.base_assert(pg_temp.gx_refused(v_result) = '22023', '2: max stays Claude only: ' || v_result::text);
-	v_result := pg_temp.gx_set(v_bob, 'claude-opus-5-5', 'max');
-	perform pg_temp.base_assert(v_result ->> 'reasoning_effort' = 'max', '2: Opus 5.5 at max: ' || v_result::text);
-	v_result := pg_temp.gx_set(v_bob, 'gpt-6-astra');
+	v_result := pg_temp.gx_set(v_bob, 'claude-opus-5-6', 'max');
+	perform pg_temp.base_assert(v_result ->> 'reasoning_effort' = 'max', '2: Opus 5.6 at max: ' || v_result::text);
+	v_result := pg_temp.gx_set(v_bob, 'gpt-6.3-astra');
 	perform pg_temp.base_assert(pg_temp.gx_refused(v_result) = '22023', '2: GPT with max kept is refused: ' || v_result::text);
-	v_result := pg_temp.gx_set(v_bob, 'gpt-6-astra', 'xhigh');
-	perform pg_temp.base_assert(v_result ->> 'model_id' = 'gpt-6-astra' and v_result ->> 'reasoning_effort' = 'xhigh',
+	v_result := pg_temp.gx_set(v_bob, 'gpt-6.3-astra', 'xhigh');
+	perform pg_temp.base_assert(v_result ->> 'model_id' = 'gpt-6.3-astra' and v_result ->> 'reasoning_effort' = 'xhigh',
 		'2: Claude max to GPT steps down to extra high: ' || v_result::text);
 	v_result := pg_temp.gx_set(v_bob, 'claude-fable-5-2', 'xhigh');
 	v_result := pg_temp.gx_set(v_bob, 'gpt-6.2-sol');
@@ -141,8 +141,9 @@ begin
 	perform pg_temp.base_assert(v_result ->> 'model_id' = 'gpt-6-luna' and v_result ->> 'reasoning_effort' = 'xhigh',
 		'2: an earlier GPT model takes extra high too (Codex lists it): ' || v_result::text);
 	delete from public.qorpera_session_models where session_id = pg_temp.gx_session(v_carol);
-	perform pg_temp.base_error(format('insert into public.qorpera_session_models(session_id, reasoning_effort, version,'
-		' updated_by_user_id) values (%L, %L, 1, %L)', pg_temp.gx_session(v_carol), 'xhigh', pg_temp.gx_owner()), '23514');
+	v_result := pg_temp.gx_set(v_carol, null, 'xhigh');
+	perform pg_temp.base_assert(pg_temp.gx_refused(v_result) = '22023',
+		'2: extra high without a model is refused: ' || v_result::text);
 	insert into public.qorpera_session_models(session_id, model_id, reasoning_effort, version, updated_by_user_id)
 	values (pg_temp.gx_session(v_carol), 'gpt-6.2-sol', 'xhigh', 1, pg_temp.gx_owner());
 end $$;
@@ -175,9 +176,9 @@ savepoint gx_claude;
 do $$
 declare v_run public.qorpera_execution_runs; v_carol uuid := '92400000-0000-4000-8000-000000000032';
 begin
-	perform pg_temp.gx_set(v_carol, 'claude-opus-5-5', 'xhigh');
+	perform pg_temp.gx_set(v_carol, 'claude-opus-5-6', 'xhigh');
 	v_run := pg_temp.gx_turn(v_carol, 'Build the onboarding PDF.');
-	perform pg_temp.base_assert(v_run.reasoning_effort = 'low' and v_run.claude_model = 'claude-opus-5-5'
+	perform pg_temp.base_assert(v_run.reasoning_effort = 'low' and v_run.claude_model = 'claude-opus-5-6'
 		and v_run.claude_effort = 'xhigh', '3: a Claude pick at extra high still leaves the front at its default: '
 		|| to_jsonb(v_run)::text);
 end $$;
@@ -187,10 +188,10 @@ savepoint gx_old_bundle;
 do $$
 declare v_run public.qorpera_execution_runs; v_binding jsonb; v_bob uuid := '92400000-0000-4000-8000-000000000031';
 begin
-	perform pg_temp.gx_set(v_bob, 'gpt-6-astra', 'xhigh');
+	perform pg_temp.gx_set(v_bob, 'gpt-6.3-astra', 'xhigh');
 	perform pg_temp.gx_activate(null);
 	v_run := pg_temp.gx_turn(v_bob, 'Think this through carefully.');
-	perform pg_temp.base_assert(v_run.model_id = 'gpt-6-astra' and v_run.reasoning_effort = 'high',
+	perform pg_temp.base_assert(v_run.model_id = 'gpt-6.3-astra' and v_run.reasoning_effort = 'high',
 		'4: under a bundle without threadEfforts a conversation saved at extra high runs at high: ' || to_jsonb(v_run)::text);
 	v_binding := pg_temp.base_start(v_run.id);
 	perform pg_temp.base_assert(public.qorpera_describe_native_tool_authority(v_binding) #>> '{identity,reasoningEffort}' = 'high'
@@ -205,7 +206,7 @@ do $$
 declare v_run public.qorpera_execution_runs; v_bob uuid := '92400000-0000-4000-8000-000000000031';
 	v_manifest jsonb;
 begin
-	perform pg_temp.gx_set(v_bob, 'gpt-6-astra', 'xhigh');
+	perform pg_temp.gx_set(v_bob, 'gpt-6.3-astra', 'xhigh');
 	perform pg_temp.gx_activate(null);
 	select b.manifest into strict v_manifest from public.qorpera_active_runtime_bundle a
 	join public.qorpera_runtime_bundles b on b.id = a.runtime_bundle_id where a.singleton;
@@ -229,8 +230,8 @@ do $$
 declare v_carol uuid := '92400000-0000-4000-8000-000000000032'; v_bob_run public.qorpera_execution_runs;
 	v_bob jsonb; v_message jsonb; v_run public.qorpera_execution_runs; v_manifest jsonb; v_wake public.qorpera_execution_runs;
 begin
-	perform pg_temp.gx_set(v_carol, 'gpt-6-astra', 'xhigh');
-	perform pg_temp.gx_set('92400000-0000-4000-8000-000000000031', 'gpt-6-astra', 'low');
+	perform pg_temp.gx_set(v_carol, 'gpt-6.3-astra', 'xhigh');
+	perform pg_temp.gx_set('92400000-0000-4000-8000-000000000031', 'gpt-6.3-astra', 'low');
 	v_bob_run := pg_temp.gx_turn('92400000-0000-4000-8000-000000000031', 'Hand Carol the note.');
 	v_bob := pg_temp.base_start(v_bob_run.id);
 	perform pg_temp.base_public_send(v_bob, 'progress', 'gx-ack');

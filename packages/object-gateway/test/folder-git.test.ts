@@ -2,6 +2,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { ObjectStatementTimeout } from "../src/dependency.ts";
 import { CoreAnswerError, type CoreReceipt, SupabaseFolderCore } from "../src/folder-service/core.ts";
 import {
 	type GitUnit,
@@ -38,8 +39,11 @@ import {
 	noSecrets,
 	OFFICE,
 	PASS,
+	PLACEMENT,
 	secretsOf,
 	storeFile,
+	TEST_MACHINE,
+	testGrants,
 	v,
 } from "./folder-service-fixtures.ts";
 
@@ -212,6 +216,18 @@ describe("git paths", () => {
 			expect(gitPlatformObjectIndex(`${R}/${rest}`), rest).toBe(false);
 		expect(gitUnpublished("code/acme/app/worktrees/w1/objects/info/packs")).toBe(false);
 		expect(gitUnpublished("code/acme/app/worktrees/w1/yarn.lock")).toBe(false);
+
+		const ownWorker = "11111111-2222-4333-8444-555555555551";
+		const otherWorker = "11111111-2222-4333-8444-555555555552";
+		expect(gitUnpublished(`${R}/worktrees/main/index`, false)).toBe(true);
+		expect(gitUnpublished(`${R}/worktrees/main/index`, false, ownWorker)).toBe(true);
+		expect(gitUnpublished(`${R}/worktrees/main/index`, false, null)).toBe(true);
+		expect(gitUnpublished(`${R}/worktrees/main/index`, true, null)).toBe(false);
+		expect(gitUnpublished(`${R}/worktrees/${otherWorker}/index`, false, ownWorker)).toBe(true);
+		expect(gitUnpublished(`${R}/worktrees/${ownWorker}/index`, false, ownWorker)).toBe(false);
+		expect(gitUnpublished(`${R}/worktrees/${ownWorker.toUpperCase()}/index`, false, ownWorker)).toBe(false);
+		expect(gitUnpublished(`${R}/worktrees/${ownWorker}/index`, false, null)).toBe(true);
+		expect(gitUnpublished(`${R}/worktrees/${otherWorker}/index`, true, ownWorker)).toBe(false);
 	});
 
 	it("carries only git's objects in a lock's publish, as the core takes them", () => {
@@ -251,7 +267,6 @@ describe("git paths", () => {
 		const [ab, ab2, cd] = [object(171), object(371), object(205)];
 		const ref = { path: MAIN };
 		expect(gitBatches([ab, ab2, cd, ref], 5)).toEqual([[ab, ab2], [cd], [ref]]);
-		// 800 objects in 200 folders: the first 799 with `objects` and its 200 folders make 1000.
 		const units = Array.from({ length: 800 }, (_, i) => object(i));
 		const batches = gitBatches(units);
 		expect(batches.map((batch) => batch.length)).toEqual([799, 1]);
@@ -364,7 +379,6 @@ const MAIN_LOG = `${R}/logs/refs/heads/main`;
 const TOPIC = `${R}/refs/heads/topic`;
 const TOPIC_LOG = `${R}/logs/refs/heads/topic`;
 const OBJECT = `${R}/objects/ab/${"cdef01".padEnd(38, "0")}`;
-/** A second loose object, in a folder of its own. */
 const NAME_CD = "ef0123".padEnd(38, "0");
 const OBJECT_CD = `${R}/objects/cd/${NAME_CD}`;
 const LOG = "7a8b9c0d-1e2f-4a3b-8c4d-5e6f7a8b9c0d";
@@ -374,12 +388,8 @@ const receipt = (n: number): CoreReceipt => ({
 	grantId: v(61),
 	grantRevision: 1,
 });
-/** A read of `main` the machine logged, as its read log hands it over. */
 const readOfMain = (seq: number): ReadLogEntry => ({ seq, path: MAIN, version: v(101), authority: receipt(1) });
 
-/** A code area's git directory with two branches, two shell commands' views on it (two sessions, as the core opens
- * them), and the node's service. `coding`: the two are coding sessions' views on one coding machine (F3 5c), whose
- * executor sent `secrets` as its secret values (5j-5), or none yet. */
 async function repo(grants = companyGrants(), coding = false, secrets: SecretSet | null = noSecrets()) {
 	const root = await mkdtemp(join(tmpdir(), "qorpera-folder-git-"));
 	const core = new FakeCore();
@@ -425,8 +435,6 @@ async function repo(grants = companyGrants(), coding = false, secrets: SecretSet
 	return { core, service, open, openAs };
 }
 
-/** A small file, written as the folder program writes it: opened (exclusively, as git takes a lock), its one chunk,
- * closed. */
 async function write(view: ViewHandle, path: string, text: string | Buffer, exclusive = false): Promise<void> {
 	const { handle } = await view.open({ path, create: true, exclusive, truncate: true });
 	const data = typeof text === "string" ? Buffer.from(text) : text;
@@ -447,7 +455,6 @@ describe("the lock protocol in the folder service", () => {
 		const { core, open } = await repo();
 		const view = await open("first");
 		await write(view, OBJECT, "blob");
-		// Not an object but git's own index of them: no publish carries it (nor a boundary: it stays in this view).
 		await view.mkdir(`${R}/objects/info`);
 		await write(view, `${R}/objects/info/packs`, "P pack-1.pack\n");
 		await write(view, `${MAIN}.lock`, "3333\n", true);
@@ -488,10 +495,9 @@ describe("the lock protocol in the folder service", () => {
 		expect(core.entries.has(`${R}/objects/info/packs`)).toBe(false);
 	});
 
-	it("saves a publish's objects first when it would take more than the core's 1000 units", async () => {
+	it("saves a publish's objects first, in change sets of at most 200 units, when it would take more than one", async () => {
 		const { core, open } = await repo();
 		const view = await open("first");
-		// 740 objects in 256 folders, with `objects`, the ref, its log and their folders: 1004 units in one change set.
 		for (let n = 0; n < 256; n++) {
 			const folder = n.toString(16).padStart(2, "0");
 			if (folder !== "ab") await view.mkdir(`${R}/objects/${folder}`);
@@ -507,9 +513,11 @@ describe("the lock protocol in the folder service", () => {
 		const before = core.commits.length;
 		await view.rename({ from: `${MAIN}.lock`, to: MAIN, noReplace: false });
 		const saves = core.commits.slice(before);
-		expect(saves).toHaveLength(1);
-		expect(saves[0]?.units.flatMap((u) => (u.op === "write" ? [u.path] : [])).sort()).toEqual([...objects].sort());
-		expect(saves[0]?.units.filter((u) => u.op === "mkdir")).toHaveLength(257);
+		expect(saves.length).toBeGreaterThan(1);
+		for (const save of saves) expect(save.units.length).toBeLessThanOrEqual(200);
+		expect(saves.flatMap((save) => save.units.flatMap((u) => (u.op === "write" ? [u.path] : []))).sort()).toEqual(
+			[...objects].sort(),
+		);
 		expect(core.gitPublishes).toEqual([
 			{
 				leaseId: expect.any(String),
@@ -521,6 +529,78 @@ describe("the lock protocol in the folder service", () => {
 		expect(core.entries.get(MAIN)?.fileSha256).toBe(hashOf("3333\n"));
 		expect(core.gitLeases.size).toBe(0);
 	}, 60_000);
+
+	it("fails a publish whose object change set the database cancels for its time, keeps the lock, and publishes at the next rename in smaller ones", async () => {
+		const { core, open } = await repo();
+		const view = await open("first");
+		const objects: string[] = [];
+		for (let i = 0; i < 300; i++) {
+			const path = `${R}/objects/ab/${i.toString(16).padStart(38, "0")}`;
+			await write(view, path, `object ${i}`);
+			objects.push(path);
+		}
+		await write(view, `${MAIN}.lock`, "3333\n", true);
+		await write(view, MAIN_LOG, "0000 1111\n1111 3333\n");
+		const commit = core.commit.bind(core);
+		const asked: number[] = [];
+		core.commit = async (...args) => {
+			asked.push(args[3].length);
+			if (args[3].length > 60) throw new ObjectStatementTimeout();
+			return commit(...args);
+		};
+		const before = core.commits.length;
+
+		await refused(view.rename({ from: `${MAIN}.lock`, to: MAIN, noReplace: false }), "UNAVAILABLE");
+		expect(asked).toHaveLength(1);
+		expect(asked[0]).toBeGreaterThan(60);
+		expect(core.commits).toHaveLength(before);
+		expect(core.gitPublishes).toEqual([]);
+		expect(core.gitLeases.get(MAIN)?.viewId).toBe(SESSIONS.first.viewId);
+
+		const quarter = Math.floor((asked[0] as number) / 4);
+		await view.rename({ from: `${MAIN}.lock`, to: MAIN, noReplace: false });
+		const saves = core.commits.slice(before);
+		expect(saves.length).toBeGreaterThan(1);
+		for (const save of saves) expect(save.units.length).toBeLessThanOrEqual(quarter);
+		expect(saves.flatMap((save) => save.units.flatMap((u) => (u.op === "write" ? [u.path] : []))).sort()).toEqual(
+			[...objects].sort(),
+		);
+		expect(core.gitPublishes).toEqual([
+			{
+				leaseId: expect.any(String),
+				units: [expect.objectContaining({ path: MAIN }), expect.objectContaining({ path: MAIN_LOG })],
+				published: true,
+			},
+		]);
+		expect(core.entries.get(MAIN)?.fileSha256).toBe(hashOf("3333\n"));
+		expect(core.gitLeases.size).toBe(0);
+	}, 60_000);
+
+	it("asks a git publish the database cancels for its time once, not three times, and publishes at the next rename", async () => {
+		const { core, open } = await repo();
+		const view = await open("first");
+		await write(view, OBJECT, "blob");
+		await write(view, `${MAIN}.lock`, "3333\n", true);
+		await write(view, MAIN_LOG, "0000 1111\n1111 3333\n");
+		const gitPublish = core.gitPublish.bind(core);
+		let asked = 0;
+		core.gitPublish = async (...args) => {
+			asked++;
+			if (asked === 1) throw new ObjectStatementTimeout();
+			return gitPublish(...args);
+		};
+
+		await refused(view.rename({ from: `${MAIN}.lock`, to: MAIN, noReplace: false }), "UNAVAILABLE");
+		expect(asked).toBe(1);
+		expect(core.gitPublishes).toEqual([]);
+		expect(core.gitLeases.get(MAIN)?.viewId).toBe(SESSIONS.first.viewId);
+
+		await view.rename({ from: `${MAIN}.lock`, to: MAIN, noReplace: false });
+		expect(asked).toBe(2);
+		expect(core.entries.get(MAIN)?.fileSha256).toBe(hashOf("3333\n"));
+		expect(core.entries.get(OBJECT)?.fileSha256).toBe(hashOf("blob"));
+		expect(core.gitLeases.size).toBe(0);
+	});
 
 	it("refuses a lock another session holds, a shared file written without its lock, and session-local files", async () => {
 		const { core, open } = await repo();
@@ -665,7 +745,6 @@ describe("the lock protocol in the folder service", () => {
 		await host.unlink(`${R}/tXXXXXX`, undefined);
 		await write(host, `${R}/HEAD.lock`, "ref: refs/heads/main\n", true);
 		await host.rename({ from: `${R}/HEAD.lock`, to: `${R}/HEAD`, noReplace: false });
-		// A ref is still written only under its lock.
 		await refused(write(host, MAIN, "4444\n"), "NOT_PERMITTED");
 		await host.publish();
 		expect(core.entries.get(`${R}/HEAD`)?.fileSha256).toBe(hashOf("ref: refs/heads/main\n"));
@@ -686,15 +765,12 @@ describe("the lock protocol in the folder service", () => {
 		for (const folder of ["code/acme/fresh", fresh, `${fresh}/refs`, `${fresh}/refs/heads`, `${fresh}/refs/tags`])
 			await host.mkdir(folder);
 		await write(host, `${fresh}/HEAD`, "ref: refs/heads/main\n", true);
-		// The core makes only the folders below a git directory for a lease's change set (446300).
 		await write(host, `${fresh}/refs/heads/main.lock`, "5555\n", true);
 		await host.rename({ from: `${fresh}/refs/heads/main.lock`, to: `${fresh}/refs/heads/main`, noReplace: false });
 		expect(core.entries.get(fresh)?.kind).toBe("folder");
 		expect(core.entries.get(`${fresh}/HEAD`)?.fileSha256).toBe(hashOf("ref: refs/heads/main\n"));
 		expect(core.entries.get(`${fresh}/refs/heads/main`)?.fileSha256).toBe(hashOf("5555\n"));
 		expect(core.gitPublishes.map((publish) => publish.published)).toEqual([true]);
-		// The view shows the ref it published, in the folders the lease's change set made, beside its own empty
-		// `refs/tags` (leased: no boundary publishes it).
 		expect(await names(host, `${fresh}/refs`)).toEqual(["heads", "tags"]);
 		const listed = (await host.list(`${fresh}/refs/heads`, undefined)).entries.find((e) => e.name === "main");
 		expect(listed?.version).toBe(core.entries.get(`${fresh}/refs/heads/main`)?.version);
@@ -706,17 +782,14 @@ describe("the lock protocol in the folder service", () => {
 		const host = await openAs(CODE_HOST);
 		const packed = `${R}/packed-refs`;
 		const lines = "1111 refs/heads/main\n2222 refs/heads/topic\n";
-		// packed-refs.new is a file packed-refs' lease guards, in the code host's view too.
 		await refused(write(host, `${packed}.new`, lines, true), "NOT_PERMITTED");
 		await write(host, `${packed}.lock`, "", true);
 		await write(host, `${packed}.new`, lines, true);
-		// The rename is the publish, as a lock's onto its ref: it ends the lease, and the lock goes when git removes it.
 		await host.rename({ from: `${packed}.new`, to: packed, noReplace: false });
 		expect(core.entries.get(packed)?.fileSha256).toBe(hashOf(lines));
 		expect(core.entries.has(`${packed}.new`)).toBe(false);
 		expect(core.gitLeases.has(packed)).toBe(false);
 		await refused(write(host, `${packed}.new`, lines, true), "NOT_PERMITTED");
-		// The lock is git's until git removes it: another git's create of it fails as on a disk, and that git waits.
 		await refused(write(host, `${packed}.lock`, "", true), "EXISTS");
 		await host.unlink(`${packed}.lock`, undefined);
 		expect(await names(host, R)).not.toContain("packed-refs.lock");
@@ -729,7 +802,6 @@ describe("the lock protocol in the folder service", () => {
 			[`write ${packed}`],
 			[`delete ${MAIN}`],
 		]);
-		// A packed-refs that changed since the lease found it fails the rename, so git stops before it prunes a ref.
 		await write(host, `${packed}.lock`, "", true);
 		await write(host, `${packed}.new`, "2222 refs/heads/topic\n", true);
 		const live = core.entries.get(packed)!;
@@ -747,7 +819,6 @@ describe("the lock protocol in the folder service", () => {
 		core.openView(CODE_HOST.viewId, CODE_HOST.pass, { kind: "code_host", machineId: null });
 		const host = await openAs(CODE_HOST);
 		expect(await names(host, `${R}/refs/heads`)).toEqual(["main", "topic"]);
-		// Another session deleted the loose topic (`git branch -D`); the view has not read the feed since.
 		core.remove(TOPIC);
 		core.remove(TOPIC_LOG);
 		await write(host, `${R}/packed-refs.lock`, "", true);
@@ -876,6 +947,178 @@ describe("the lock protocol in the folder service", () => {
 		]);
 	});
 
+	it("keeps non-owned worktree indexes and live object indexes view-local without publishing writes or deletes", async () => {
+		const root = await mkdtemp(join(tmpdir(), "qorpera-folder-git-idx-"));
+		cleanups.push(() => rm(root, { recursive: true, force: true }));
+		const core = new FakeCore();
+		const ownWorker = "11111111-2222-4333-8444-555555555551";
+		const otherWorker = "11111111-2222-4333-8444-555555555552";
+		const mainIdx = await storeFile(root, `${R}/worktrees/main/index`, "live-main-idx", 201);
+		const otherIdx = await storeFile(root, `${R}/worktrees/${otherWorker}/index`, "live-other-idx", 202);
+		const ownIdx = await storeFile(root, `${R}/worktrees/${ownWorker}/index`, "live-own-idx", 203);
+		const liveGraph = await storeFile(root, `${R}/objects/info/commit-graph`, "live-cgph", 204);
+		core.seed([
+			folder("code"),
+			folder("code/acme"),
+			folder("code/acme/app"),
+			folder(R),
+			folder(`${R}/objects`),
+			folder(`${R}/objects/info`),
+			liveGraph,
+			folder(`${R}/worktrees`),
+			folder(`${R}/worktrees/main`),
+			mainIdx,
+			folder(`${R}/worktrees/${otherWorker}`),
+			otherIdx,
+			folder(`${R}/worktrees/${ownWorker}`),
+			ownIdx,
+		]);
+		core.openView(SESSIONS.first.viewId, SESSIONS.first.pass, {
+			kind: "coding_session",
+			codingMachineId: CODING_MACHINE_ID,
+			workerId: ownWorker,
+		});
+		const objects = new NasObjects({ root, cacheBytes: 64 * 1024 * 1024 });
+		const service = new FolderService({
+			core,
+			objects,
+			grants: codingGrants(),
+			staging: new FolderStaging(core, new FakeUploads(root, core), objects),
+			log: () => undefined,
+		});
+		service.secrets(CODING_MACHINE_ID, noSecrets());
+		const handle = await service.open({ protocol: 3, environmentId: ENV, ...SESSIONS.first, role: "io" }, AT_CODING);
+		cleanups.push(async () => {
+			handle.release();
+			service.stop();
+		});
+
+		await write(handle, `${R}/worktrees/main/index.lock`, "refreshed-main", true);
+		await handle.rename({
+			from: `${R}/worktrees/main/index.lock`,
+			to: `${R}/worktrees/main/index`,
+			noReplace: false,
+		});
+		await write(handle, `${R}/worktrees/${otherWorker}/index.lock`, "refreshed-other", true);
+		await handle.rename({
+			from: `${R}/worktrees/${otherWorker}/index.lock`,
+			to: `${R}/worktrees/${otherWorker}/index`,
+			noReplace: false,
+		});
+		await write(handle, `${R}/objects/info/commit-graph.lock`, "local-cgph", true);
+		await handle.rename({
+			from: `${R}/objects/info/commit-graph.lock`,
+			to: `${R}/objects/info/commit-graph`,
+			noReplace: false,
+		});
+
+		const boundaryOnlyNonOwned = await service.boundary(CODING_MACHINE_ID, []);
+		expect(boundaryOnlyNonOwned.views[0]?.report?.paths).toEqual([]);
+		expect(core.commits).toHaveLength(0);
+		expect(core.entries.get(`${R}/worktrees/main/index`)?.version).toBe(mainIdx.version);
+		expect(core.entries.get(`${R}/worktrees/${otherWorker}/index`)?.version).toBe(otherIdx.version);
+		expect(core.entries.get(`${R}/objects/info/commit-graph`)?.version).toBe(liveGraph.version);
+
+		await write(handle, `${R}/worktrees/${ownWorker}/index.lock`, "updated-own", true);
+		await handle.rename({
+			from: `${R}/worktrees/${ownWorker}/index.lock`,
+			to: `${R}/worktrees/${ownWorker}/index`,
+			noReplace: false,
+		});
+		const boundaryOwn = await service.boundary(CODING_MACHINE_ID, []);
+		expect(boundaryOwn.views[0]?.report?.paths).toEqual([
+			expect.objectContaining({ path: `${R}/worktrees/${ownWorker}/index`, outcome: "saved" }),
+		]);
+		expect(core.entries.get(`${R}/worktrees/${ownWorker}/index`)?.fileSha256).toBe(hashOf("updated-own"));
+		expect(core.entries.get(`${R}/worktrees/main/index`)?.version).toBe(mainIdx.version);
+		expect(core.entries.get(`${R}/worktrees/${otherWorker}/index`)?.version).toBe(otherIdx.version);
+		expect(core.entries.get(`${R}/objects/info/commit-graph`)?.version).toBe(liveGraph.version);
+	});
+
+	it("keeps all worktree indexes view-local on test_machine and computer_shell_command views", async () => {
+		const root = await mkdtemp(join(tmpdir(), "qorpera-folder-git-noncoding-"));
+		cleanups.push(() => rm(root, { recursive: true, force: true }));
+		const worker = "11111111-2222-4333-8444-555555555559";
+		const workerIdx = await storeFile(root, `${R}/worktrees/${worker}/index`, "live-worker-idx", 210);
+		const seedEntries = [
+			folder("code"),
+			folder("code/acme"),
+			folder("code/acme/app"),
+			folder(R),
+			folder(`${R}/worktrees`),
+			folder(`${R}/worktrees/${worker}`),
+			workerIdx,
+		];
+
+		const testCore = new FakeCore();
+		testCore.seed(seedEntries);
+		testCore.openView(SESSIONS.first.viewId, SESSIONS.first.pass, {
+			kind: "test_machine",
+			machineId: PLACEMENT,
+			codingMachineId: null,
+		});
+		const testObjects = new NasObjects({ root, cacheBytes: 64 * 1024 * 1024 });
+		const testService = new FolderService({
+			core: testCore,
+			objects: testObjects,
+			grants: testGrants(),
+			staging: new FolderStaging(testCore, new FakeUploads(root, testCore), testObjects),
+			log: () => undefined,
+		});
+		const testHandle = await testService.open(
+			{ protocol: 3, environmentId: ENV, ...SESSIONS.first, role: "io" },
+			{ cid: 81, lookup: "found", machine: TEST_MACHINE },
+		);
+		cleanups.push(async () => {
+			testHandle.release();
+			testService.stop();
+		});
+		await write(testHandle, `${R}/worktrees/${worker}/index.lock`, "test-refreshed", true);
+		await testHandle.rename({
+			from: `${R}/worktrees/${worker}/index.lock`,
+			to: `${R}/worktrees/${worker}/index`,
+			noReplace: false,
+		});
+		const testBoundary = await testService.boundary(PLACEMENT, []);
+		expect(testBoundary.views[0]?.report?.paths).toEqual([]);
+		expect(testCore.commits).toHaveLength(0);
+		expect(testCore.entries.get(`${R}/worktrees/${worker}/index`)?.version).toBe(workerIdx.version);
+
+		const cmdCore = new FakeCore();
+		cmdCore.seed(seedEntries);
+		cmdCore.openView(SESSIONS.second.viewId, SESSIONS.second.pass, {
+			kind: "computer_shell_command",
+			machineId: ALLOCATION,
+			codingMachineId: null,
+		});
+		const cmdObjects = new NasObjects({ root, cacheBytes: 64 * 1024 * 1024 });
+		const cmdService = new FolderService({
+			core: cmdCore,
+			objects: cmdObjects,
+			grants: companyGrants(),
+			staging: new FolderStaging(cmdCore, new FakeUploads(root, cmdCore), cmdObjects),
+			log: () => undefined,
+		});
+		const cmdHandle = await cmdService.open(
+			{ protocol: 3, environmentId: ENV, ...SESSIONS.second, role: "io" },
+			{ cid: 82, lookup: "found", machine: OFFICE },
+		);
+		cleanups.push(async () => {
+			cmdHandle.release();
+			cmdService.stop();
+		});
+		await write(cmdHandle, `${R}/worktrees/${worker}/index.lock`, "shell-refreshed", true);
+		await cmdHandle.rename({
+			from: `${R}/worktrees/${worker}/index.lock`,
+			to: `${R}/worktrees/${worker}/index`,
+			noReplace: false,
+		});
+		const cmdReport = await cmdHandle.publish();
+		expect(cmdReport.paths).toEqual([]);
+		expect(cmdCore.commits).toHaveLength(0);
+		expect(cmdCore.entries.get(`${R}/worktrees/${worker}/index`)?.version).toBe(workerIdx.version);
+	});
+
 	it("deletes a branch and its log when the lock is removed after them", async () => {
 		const { core, open } = await repo();
 		const view = await open("first");
@@ -937,7 +1180,6 @@ describe("the lock protocol in the folder service", () => {
 			core.releases
 				.filter((r) => r.viewId === SESSIONS.second.viewId)
 				.flatMap((r) => r.reads.map((read) => read.path));
-		// The other view's reads the core had when each git change reached it (a ref's update, a lease's release with units).
 		const atPublish: string[][] = [];
 		const publish = core.gitPublish.bind(core);
 		core.gitPublish = async (...args) => {
@@ -949,7 +1191,6 @@ describe("the lock protocol in the folder service", () => {
 			if (args[3] !== null) atPublish.push(otherReads());
 			return release(...args);
 		};
-		// git on the machine read a branch's log through the other view.
 		await other.read({ path: MAIN_LOG, version: v(102), offset: 0, length: 10 });
 		await write(view, `${MAIN}.lock`, "3333\n", true);
 		expect(otherReads()).toEqual([]);
@@ -969,7 +1210,6 @@ describe("the lock protocol in the folder service", () => {
 		const view = await open("first");
 		const other = await open("second");
 		await other.read({ path: MAIN_LOG, version: v(102), offset: 0, length: 10 });
-		// The branch's log is no longer readable: the read the machine made of it through the other view is refused.
 		core.hidden = (path) => path === MAIN_LOG;
 		await write(view, `${MAIN}.lock`, "3333\n", true);
 		await refused(view.rename({ from: `${MAIN}.lock`, to: MAIN, noReplace: false }), "DENIED");
@@ -994,12 +1234,10 @@ describe("the lock protocol in the folder service", () => {
 		expect(core.entries.has(TOPIC)).toBe(true);
 		expect(core.entries.has(TOPIC_LOG)).toBe(true);
 		expect(core.gitLeases.has(TOPIC)).toBe(true);
-		// A lock git gives up publishes nothing, so its lease goes.
 		await write(view, `${R}/refs/heads/other.lock`, "", true);
 		expect(core.gitLeases.has(`${R}/refs/heads/other`)).toBe(true);
 		await view.unlink(`${R}/refs/heads/other.lock`, undefined);
 		expect(core.gitLeases.has(`${R}/refs/heads/other`)).toBe(false);
-		// Once they are in, git's retries publish each.
 		service.secrets(CODING_MACHINE_ID, noSecrets());
 		await view.rename({ from: `${MAIN}.lock`, to: MAIN, noReplace: false });
 		await view.unlink(`${TOPIC}.lock`, undefined);
@@ -1081,7 +1319,6 @@ describe("the lock protocol in the folder service", () => {
 		await write(view, `${TOPIC}.lock`, "", true);
 		await view.unlink(TOPIC, undefined);
 		await view.unlink(TOPIC_LOG, undefined);
-		// The core dropped the view's leases meanwhile.
 		core.gitLeases.clear();
 		await refused(view.unlink(`${TOPIC}.lock`, undefined), "BUSY");
 		expect(core.entries.has(TOPIC)).toBe(true);
@@ -1129,5 +1366,43 @@ describe("the lock protocol in the folder service", () => {
 		await service.poll();
 		await service.settled();
 		expect(await file(first)).toMatchObject({ version: live?.version, mtimeMs: Date.parse(live?.updatedAt ?? "") });
+	});
+
+	it("nudges sibling views of the same environment immediately on settle and git publish without waiting for poll", async () => {
+		const { core, service, open } = await repo();
+		const first = await open("first");
+		const second = await open("second");
+
+		await write(first, "code/acme/app/fresh.txt", "settled-now\n");
+		await first.publish();
+		await service.settled();
+		const fresh = (await second.list("code/acme/app", undefined)).entries.find((e) => e.name === "fresh.txt");
+		expect(fresh?.version).toBe(core.entries.get("code/acme/app/fresh.txt")?.version);
+
+		await write(first, `${MAIN}.lock`, "9999\n", true);
+		await first.rename({ from: `${MAIN}.lock`, to: MAIN, noReplace: false });
+		await service.settled();
+		const mainEntry = (await second.list(`${R}/refs/heads`, undefined)).entries.find((e) => e.name === "main");
+		expect(mainEntry?.version).toBe(core.entries.get(MAIN)?.version);
+	});
+
+	it("enforces git guard in setExecutable and rejects git-refused rmdir while allowing empty ref folder cleanup", async () => {
+		const { core, open } = await repo();
+		const tmp = await mkdtemp(join(tmpdir(), "qorpera-folder-git-exec-"));
+		cleanups.push(() => rm(tmp, { recursive: true, force: true }));
+		const hookFile = await storeFile(tmp, `${R}/hooks/pre-commit`, "#!/bin/sh\n", 301);
+		core.seed([
+			...core.entries.values(),
+			folder(`${R}/hooks`),
+			folder(`${R}/hooks/empty`),
+			hookFile,
+			folder(`${R}/refs/heads/feature`),
+		]);
+		const view = await open("first");
+		await refused(view.setExecutable(`${R}/hooks/pre-commit`, true, undefined), "NOT_PERMITTED");
+		await refused(view.setExecutable(MAIN, true, undefined), "NOT_PERMITTED");
+		await refused(view.rmdir(`${R}/hooks/empty`, undefined), "NOT_PERMITTED");
+		await view.rmdir(`${R}/refs/heads/feature`, undefined);
+		expect(await names(view, `${R}/refs/heads`)).not.toContain("feature");
 	});
 });

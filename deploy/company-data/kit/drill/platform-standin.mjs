@@ -1,10 +1,3 @@
-// A stand-in for the platform's API in the kit's drill (drill.yml). It is not the platform and proves nothing about
-// it: it answers the gateway's two folder reads (gateway.mjs Platform) from /folder/folder.json, which the drill writes:
-//   { "member": "<uuid>", "environment": "<uuid>", "run": "<uuid>", "files": { "data/shop/database.toml": "<text>", ... },
-//     "passes": { "<43-character pass>": "<database>" } }
-// It takes any token whose subject is that member, and the publishable key STANDIN_KEY. It redeems each listed pass
-// once (qorpera_data_pass_redeem, with the key alone), keeping every file under data/<database>/; any other pass, or
-// one redeemed already, answers null, as the platform does.
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import http from "node:http";
@@ -48,7 +41,9 @@ http
 			let subject = null;
 			try {
 				subject = JSON.parse(Buffer.from(token ?? "", "base64url").toString("utf8")).sub;
-			} catch {}
+			} catch {
+				subject = null;
+			}
 			if (subject !== folder.member) return answer(response, 401, { message: "JWT invalid" });
 			const body = JSON.parse(Buffer.concat(parts).toString("utf8") || "{}");
 			if (request.url === "/rest/v1/rpc/qorpera_member_folder_read_many") {

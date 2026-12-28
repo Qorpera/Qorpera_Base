@@ -68,10 +68,29 @@ describe("coding executor service configuration", () => {
 		);
 		expect(parseCodingExecutorConfiguration(fixture()).snapshots).toBeNull();
 		expect(parseCodingExecutorConfiguration(fixture()).standbyPoolSize).toBe(0);
+		expect(parseCodingExecutorConfiguration(fixture()).machineStandby).toBeNull();
 		const withStandby = parseCodingExecutorConfiguration({
 			...fixture(),
 			snapshots: { enabled: true, ttlSeconds: 86400, housekeepIntervalMs: 60000 },
 			standbyPoolSize: 2,
+			machines: {
+				helperSha256: "b".repeat(64),
+				policy: {
+					providerId: "native-node",
+					providerPolicySha256: "e".repeat(64),
+					project: "machines",
+					imageFingerprint: "f".repeat(64),
+					bootstrapSha256: "a".repeat(64),
+					storagePool: "qorpera-vm",
+					network: "qagent0",
+				},
+			},
+			machineStandby: {
+				poolSize: 3,
+				cpus: 2,
+				memoryBytes: 4294967296,
+				rootDiskBytes: 42949672960,
+			},
 		});
 		expect(withStandby.snapshots).toEqual({
 			enabled: true,
@@ -79,6 +98,12 @@ describe("coding executor service configuration", () => {
 			housekeepIntervalMs: 60000,
 		});
 		expect(withStandby.standbyPoolSize).toBe(2);
+		expect(withStandby.machineStandby).toEqual({
+			poolSize: 3,
+			cpus: 2,
+			memoryBytes: 4294967296,
+			rootDiskBytes: 42949672960,
+		});
 		for (const bad of [
 			{ snapshots: { enabled: "yes" } },
 			{ snapshots: { enabled: true, ttlSeconds: 10 } },
@@ -86,6 +111,37 @@ describe("coding executor service configuration", () => {
 			{ snapshots: { enabled: true, extra: 1 } },
 			{ standbyPoolSize: -1 },
 			{ standbyPoolSize: 99 },
+			{ machineStandby: { poolSize: 2, cpus: 2, memoryBytes: 4294967296, rootDiskBytes: 42949672960 } },
+			{
+				machines: {
+					helperSha256: "b".repeat(64),
+					policy: {
+						providerId: "native-node",
+						providerPolicySha256: "e".repeat(64),
+						project: "machines",
+						imageFingerprint: "f".repeat(64),
+						bootstrapSha256: "a".repeat(64),
+						storagePool: "qorpera-vm",
+						network: "qagent0",
+					},
+				},
+				machineStandby: { poolSize: -1, cpus: 2, memoryBytes: 4294967296, rootDiskBytes: 42949672960 },
+			},
+			{
+				machines: {
+					helperSha256: "b".repeat(64),
+					policy: {
+						providerId: "native-node",
+						providerPolicySha256: "e".repeat(64),
+						project: "machines",
+						imageFingerprint: "f".repeat(64),
+						bootstrapSha256: "a".repeat(64),
+						storagePool: "qorpera-vm",
+						network: "qagent0",
+					},
+				},
+				machineStandby: { poolSize: 2, cpus: 2, memoryBytes: 123, rootDiskBytes: 42949672960 },
+			},
 			{ statefulSleep: true },
 		]) {
 			expect(() => parseCodingExecutorConfiguration({ ...fixture(), ...bad })).toThrow(

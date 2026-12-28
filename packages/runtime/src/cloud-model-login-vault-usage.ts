@@ -5,6 +5,7 @@ import {
 	parseNativeAccountRefreshDescription,
 	parseNativeAccountRefreshRequest,
 } from "@qorpera/cloud-client/native-account-refresh";
+import { isUuid, parseRecord } from "@qorpera/contracts";
 import { withAbortScopes } from "./abort-scope.ts";
 import type { ClaudeLoginReads } from "./cloud-claude-login-reader.ts";
 import {
@@ -20,32 +21,13 @@ import type { CloudSecretKeyring } from "./cloud-secret-crypto.ts";
 import { nativeProviderAccountEmail, nativeProviderAccountIdentity } from "./native-provider-account.ts";
 import { type NativeProviderAccountUsage, readNativeProviderAccountUsage } from "./native-provider-usage.ts";
 
-/**
- * The vault reads the usage of the logins it keeps (Stateless Compute step 1, change 2C).
- *
- * The web client's account refresh is unchanged: its edge function posts
- * `qorpera.native-account-refresh/v1` to the base the account refresh chooser named, here the
- * company's vault, with the refresh's capability as bearer. The vault reads the database's record
- * of the refresh and the current version of each vault login of that identity, opens each one,
- * reads its usage with the pass (the same `wham/usage` call a node makes, no machine), records the
- * display metadata, and completes the refresh. The pass is never renewed here.
- *
- * The daily usage check (migration 20260930575000) is the same refresh, which the vault asks for itself: the database
- * names one login at its usage limit that is due a reading (once a day, and once a reset it named has passed) and makes
- * a refresh of its member's identity under a capability the vault made for that one refresh. A reading with room ends
- * the login's wall, and the refresh's completion brings the runs paused on it back.
- */
-
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const TOKEN = /^[A-Za-z0-9_-]{43}$/;
 const KEY_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const SHA256 = /^[0-9a-f]{64}$/;
 const MAX_LOGINS = 8;
-/** Each usage read gets this long; the whole refresh stays inside the edge function's 30 s. */
 const USAGE_DEADLINE_MS = 8_000;
 const SAVE_DEADLINE_MS = 5_000;
 
-/** The usage side of the vault's database authority. */
 export interface ModelLoginUsageAuthority {
 	describeModelLoginAccountRefresh(
 		request: { requestId: string; capabilitySha256: string },
@@ -68,7 +50,6 @@ export interface ModelLoginUsageAuthority {
 		request: { requestId: string; capabilitySha256: string },
 		signal: AbortSignal,
 	): Promise<unknown>;
-	/** The daily usage check's refresh, if a login is due one (qorpera_begin_model_login_usage_recheck). */
 	beginModelLoginUsageRecheck?(request: { capabilitySha256: string }, signal: AbortSignal): Promise<unknown>;
 	describeClaudeLoginRead?(
 		request: { requestId: string; capabilitySha256: string },
@@ -118,10 +99,10 @@ function parseClaudeRead(value: unknown): ClaudeReadDescription {
 	if (!input || typeof input !== "object" || input.schema !== CLAUDE_READ_SCHEMA)
 		throw new Error("Vault Claude read is invalid");
 	if (input.state === "none" || input.state === "completed") {
-		record(input, ["schema", "state"], "Vault Claude read");
+		closedObject(input, ["schema", "state"], "Vault Claude read");
 		return { state: input.state };
 	}
-	record(
+	closedObject(
 		input,
 		[
 			"schema",
@@ -154,8 +135,8 @@ function parseClaudeRead(value: unknown): ClaudeReadDescription {
 		(input.reset === null) !== (input.resetState === null)
 	)
 		throw new Error("Vault Claude read is invalid");
-	const claudeLoginId = uuid(input.claudeLoginId, "Vault Claude read login");
-	const ownerUserId = uuid(input.ownerUserId, "Vault Claude read member");
+	const claudeLoginId = strictUuid(input.claudeLoginId, "Vault Claude read login");
+	const ownerUserId = strictUuid(input.ownerUserId, "Vault Claude read member");
 	const version = positive(input.version, "Vault Claude read version");
 	const envelope = Buffer.from(input.encryptedEnvelopeBase64, "base64");
 	if (
@@ -190,7 +171,6 @@ export interface ModelLoginUsageAnswer {
 
 interface RefreshLogin {
 	loginId: string;
-	/** An account login's member (20260930548000): its member's key opens it. */
 	ownerUserId?: string;
 	version: number;
 	keyId: string;
@@ -209,15 +189,14 @@ interface RefreshDescription {
 	logins: RefreshLogin[];
 }
 
-function record(value: unknown, keys: readonly string[], label: string): Record<string, unknown> {
-	if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`${label} is invalid`);
-	const input = value as Record<string, unknown>;
+function closedObject(value: unknown, keys: readonly string[], label: string): Record<string, unknown> {
+	const input = parseRecord(value, label);
 	if (Object.keys(input).sort().join() !== [...keys].sort().join()) throw new Error(`${label} is invalid`);
 	return input;
 }
 
-function uuid(value: unknown, label: string): string {
-	if (typeof value !== "string" || !UUID.test(value)) throw new Error(`${label} is invalid`);
+function strictUuid(value: unknown, label: string): string {
+	if (!isUuid(value)) throw new Error(`${label} is invalid`);
 	return value;
 }
 
@@ -240,7 +219,11 @@ const LOGIN_KEYS = [
 function parseLogin(item: unknown): RefreshLogin {
 	const account =
 		Boolean(item) && typeof item === "object" && !Array.isArray(item) && Object.hasOwn(item as object, "ownerUserId");
-	const login = record(item, account ? [...LOGIN_KEYS, "ownerUserId"] : LOGIN_KEYS, "Vault account refresh login");
+	const login = closedObject(
+		item,
+		account ? [...LOGIN_KEYS, "ownerUserId"] : LOGIN_KEYS,
+		"Vault account refresh login",
+	);
 	if (
 		typeof login.keyId !== "string" ||
 		!KEY_ID.test(login.keyId) ||
@@ -249,12 +232,11 @@ function parseLogin(item: unknown): RefreshLogin {
 		!SHA256.test(login.envelopeSha256)
 	)
 		throw new Error("Vault account refresh login is invalid");
-	// Every other field first: an envelope is decoded only for an otherwise valid login.
-	uuid(login.credentialCapsuleId, "Vault account refresh capsule");
-	const loginId = uuid(login.loginId, "Vault account refresh login id");
-	const ownerUserId = account ? uuid(login.ownerUserId, "Vault account refresh login member") : undefined;
+	strictUuid(login.credentialCapsuleId, "Vault account refresh capsule");
+	const loginId = strictUuid(login.loginId, "Vault account refresh login id");
+	const ownerUserId = account ? strictUuid(login.ownerUserId, "Vault account refresh login member") : undefined;
 	const version = positive(login.version, "Vault account refresh login version");
-	const connectionId = uuid(login.connectionId, "Vault account refresh connection");
+	const connectionId = strictUuid(login.connectionId, "Vault account refresh connection");
 	const connectionVersion = positive(login.connectionVersion, "Vault account refresh connection version");
 	const envelope = Buffer.from(login.encryptedEnvelopeBase64, "base64");
 	if (
@@ -277,7 +259,7 @@ function parseLogin(item: unknown): RefreshLogin {
 }
 
 function parseDescription(value: unknown): RefreshDescription {
-	const input = record(
+	const input = closedObject(
 		value,
 		["schema", "requestId", "profileId", "computeIdentityId", "requestedByUserId", "status", "expiresAt", "logins"],
 		"Vault account refresh",
@@ -290,12 +272,10 @@ function parseDescription(value: unknown): RefreshDescription {
 		!Array.isArray(input.logins)
 	)
 		throw new Error("Vault account refresh is invalid");
-	// The header first: no envelope is decoded for an answer that fails it.
-	const requestId = uuid(input.requestId, "Vault account refresh id");
-	const companyId = uuid(input.profileId, "Vault account refresh company");
-	const computeIdentityId = uuid(input.computeIdentityId, "Vault account refresh identity");
-	const requestedByUserId = uuid(input.requestedByUserId, "Vault account refresh member");
-	// Every envelope read so far is wiped if a later login is unreadable.
+	const requestId = strictUuid(input.requestId, "Vault account refresh id");
+	const companyId = strictUuid(input.profileId, "Vault account refresh company");
+	const computeIdentityId = strictUuid(input.computeIdentityId, "Vault account refresh identity");
+	const requestedByUserId = strictUuid(input.requestedByUserId, "Vault account refresh member");
 	const read: RefreshLogin[] = [];
 	try {
 		for (const item of input.logins.slice(0, MAX_LOGINS)) read.push(parseLogin(item));
@@ -310,7 +290,6 @@ function parseDescription(value: unknown): RefreshDescription {
 		requestedByUserId,
 		status: input.status === "pending" || input.status === "completed" ? input.status : "expired",
 		expiresAt: input.expiresAt,
-		// The database hands out at most this many; any more would wait for the next refresh.
 		logins: read,
 	};
 }
@@ -324,6 +303,7 @@ export class CloudModelLoginUsage {
 	readonly #resetting = new Map<string, Promise<void>>();
 	readonly #claimSecret = randomBytes(32);
 	readonly #started = new Set<string>();
+	#closed = false;
 
 	constructor(options: {
 		authority: ModelLoginUsageAuthority;
@@ -337,6 +317,13 @@ export class CloudModelLoginUsage {
 		this.#fetch = options.fetch ?? fetch;
 		this.#claude = options.claude;
 		this.#renewClaude = options.renewClaude;
+	}
+
+	async close(): Promise<void> {
+		this.#closed = true;
+		while (this.#resetting.size > 0) {
+			await Promise.allSettled([...this.#resetting.values()]);
+		}
 	}
 
 	async #claudeDescription(
@@ -446,7 +433,8 @@ export class CloudModelLoginUsage {
 			);
 			return "completed";
 		}
-		if (this.#resetting.has(request.requestId) || this.#started.has(request.requestId)) return "preparing";
+		if (this.#closed || this.#resetting.has(request.requestId) || this.#started.has(request.requestId))
+			return "preparing";
 		const claim = this.#claimToken(request);
 		let claimed = false;
 		for (let attempt = 0; attempt < CLAUDE_SAVE_ATTEMPTS && !claimed; attempt++) {
@@ -470,6 +458,11 @@ export class CloudModelLoginUsage {
 		}
 		if (!claimed) return "preparing";
 		this.#started.add(request.requestId);
+		while (this.#started.size > 2_048) {
+			const oldest = this.#started.values().next().value;
+			if (oldest === undefined) break;
+			this.#started.delete(oldest);
+		}
 		const kind = claude.reset as ClaudeResetKind;
 		const envelope = Buffer.from(claude.envelope);
 		const job = (async () => {
@@ -515,14 +508,11 @@ export class CloudModelLoginUsage {
 		return "preparing";
 	}
 
-	/** The daily usage check: the refresh of a login at its usage limit that is due a reading, run as a member's refresh
-	 * is. "none" when nothing is due, or the database has no such call. */
 	async recheck(signal: AbortSignal, companyId?: string): Promise<"read" | "none"> {
 		if (!this.#authority.beginModelLoginUsageRecheck) return "none";
-		// A capability for this one refresh; only its digest reaches the database.
 		const capability = randomBytes(32).toString("base64url");
 		const capabilitySha256 = createHash("sha256").update(capability).digest("hex");
-		const answer = record(
+		const answer = closedObject(
 			await this.#authority.beginModelLoginUsageRecheck({ capabilitySha256 }, signal),
 			["schema", "request"],
 			"Vault usage recheck",
@@ -530,7 +520,6 @@ export class CloudModelLoginUsage {
 		if (answer.schema !== RECHECK_SCHEMA) throw new Error("Vault usage recheck is invalid");
 		if (answer.request === null) return "none";
 		const due = parseNativeAccountRefreshDescription(answer.request);
-		// The database names the broker's own company (a single-company broker has no other); a shared vault checks it.
 		if ((companyId !== undefined && due.profileId !== companyId.toLowerCase()) || due.status !== "pending")
 			throw new Error("Vault usage recheck crossed its authority");
 		await this.refresh(
@@ -550,7 +539,6 @@ export class CloudModelLoginUsage {
 		return "read";
 	}
 
-	/** One account refresh: reads and records each vault login's usage, then completes. */
 	async refresh(
 		request: { companyId: string; capability: string; body: unknown },
 		signal: AbortSignal,
@@ -590,8 +578,6 @@ export class CloudModelLoginUsage {
 				claude = await this.#renewedClaude(claude, claudeRequest, signal);
 			if (claude.state === "open" && claude.reset !== null)
 				return answer(await this.#claudeReset(claude, claudeRequest, signal));
-			// Every login is read at once, each on its own deadline inside the route's: one that
-			// fails to open or answer is unknown usage, and the refresh still settles.
 			await Promise.all([
 				...description.logins.map((login) => this.#read(description, refresh, capabilitySha256, login, signal)),
 				...(claude.state === "open" ? [this.#claudeRead(claude, claudeRequest, signal)] : []),
@@ -636,7 +622,6 @@ export class CloudModelLoginUsage {
 						)) ?? null,
 				};
 			};
-			// An account login is the refresh's own member's (the database lists no other): its member's key opens it.
 			if (login.ownerUserId !== undefined && login.ownerUserId !== description.requestedByUserId) return;
 			const metadata =
 				login.ownerUserId !== undefined

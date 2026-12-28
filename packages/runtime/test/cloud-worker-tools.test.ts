@@ -35,9 +35,10 @@ const workerWake = {
 
 /** The tools over folder writers that answer every call (the writers' own tests cover what they save). */
 async function fixture(
-	wake: typeof parentWake | typeof workerWake = parentWake,
+	wake: typeof parentWake | (typeof workerWake & { readonly payload?: Record<string, unknown> }) = parentWake,
 	folderReports?: CloudNativeFolderReports,
 	extraTools: readonly CloudNativeTool[] = [],
+	claudeRuns = false,
 ) {
 	const { binding, authority } = nativeToolAuthorityFixture();
 	const run = await CloudNativeToolRun.open(
@@ -61,6 +62,7 @@ async function fixture(
 		identity: run.identity,
 		tools: [
 			...cloudWorkerTools(binding, run.identity, wake, {
+				claudeRuns,
 				folderTodos: folderTodos as unknown as CloudFolderTodos,
 				folderWorkers: folderWorkers as unknown as CloudFolderWorkers,
 			}),
@@ -591,6 +593,21 @@ describe("agent todo and worker tools", () => {
 			const request = f.folderWorkers.change.mock.calls.at(-1)?.[0];
 			expect(request?.species).toBe("coding");
 			expect(request).not.toHaveProperty("owner");
+			const gemini = await f.boundary.invoke("cg", "qorpera", "manage_worker", {
+				...coding,
+				operationKey: "cg",
+				workerKey: "gemini-code",
+				harness: "gemini",
+			});
+			expect(body(gemini).status).toBe("ok");
+			expect(f.folderWorkers.change.mock.calls.at(-1)?.[0]).toMatchObject({ species: "coding", harness: "gemini" });
+			const plain = await f.boundary.invoke("cp", "qorpera", "manage_worker", {
+				...dispatch,
+				operationKey: "cp",
+				workerKey: "plain-gemini",
+				harness: "gemini",
+			});
+			expect(body(plain).status).toBe("denied");
 			const calls = f.writerCalls();
 			// The session runs for the member who asked (the run's requester); the model cannot pick a payer.
 			const refused = await f.boundary.invoke("c2", "qorpera", "manage_worker", {
@@ -618,7 +635,7 @@ describe("agent todo and worker tools", () => {
 			};
 			const { harness: _harness, ...noHarness } = coding;
 			const cases: [Record<string, unknown>, string][] = [
-				[noHarness, "a coding session needs harness codex or claude-code"],
+				[noHarness, "a coding session needs harness codex, claude-code or gemini"],
 				[{ ...coding, access: "write" }, "a coding session takes access read"],
 				[
 					{ ...coding, repository: { host: "qorpera", owner: "company", name: "shop" } },
@@ -685,6 +702,93 @@ describe("agent todo and worker tools", () => {
 				expect(body(refused).status).toBe("denied");
 			}
 			expect(f.writerCalls()).toBe(calls);
+		} finally {
+			f.run.close();
+		}
+	});
+
+	it("requires a write-enabled in-house Codex dispatch for delegated workers", async () => {
+		const f = await fixture();
+		try {
+			const root = { ...dispatch, access: "write", harness: "codex", allowSubworkers: true, operationKey: "root" };
+			expect(body(await f.boundary.invoke("root", "qorpera", "manage_worker", root)).status).toBe("ok");
+			expect(f.folderWorkers.change.mock.calls.at(-1)?.[0]).toMatchObject({
+				allowSubworkers: true,
+				harness: "codex",
+			});
+			for (const change of [
+				{ access: "read" },
+				{ species: "coding" },
+				{ harness: "claude-code" },
+				{ allowSubworkers: 1 },
+			]) {
+				const id = randomUUID();
+				expect(
+					body(
+						await f.boundary.invoke(id, "qorpera", "manage_worker", {
+							...root,
+							operationKey: id,
+							...change,
+						}),
+					).status,
+				).toBe("denied");
+			}
+			expect(f.folderWorkers.change).toHaveBeenCalledTimes(1);
+		} finally {
+			f.run.close();
+		}
+	});
+
+	it("keeps a Claude run's workers on Claude and its coding on Claude Code", async () => {
+		const f = await fixture(parentWake, undefined, [], true);
+		try {
+			const send = async (key: string, change: Record<string, unknown>) =>
+				body(
+					await f.boundary.invoke(key, "qorpera", "manage_worker", {
+						...dispatch,
+						operationKey: key,
+						workerKey: key,
+						...change,
+					}),
+				);
+			const repository = { host: "qorpera", owner: "company", name: "shop", baseBranch: "main" };
+			const coding = { access: "read", species: "coding", repository };
+			expect((await send("w1", {})).status).toBe("ok");
+			expect(f.folderWorkers.change.mock.calls.at(-1)?.[0]).not.toHaveProperty("harness");
+			expect((await send("w2", { access: "write", allowSubworkers: true })).status).toBe("ok");
+			expect(f.folderWorkers.change.mock.calls.at(-1)?.[0]).toMatchObject({
+				allowSubworkers: true,
+				harness: "codex",
+			});
+			expect((await send("w3", { ...coding, harness: "claude-code" })).status).toBe("ok");
+			const calls = f.writerCalls();
+			for (const named of [{ harness: "codex" }, { harness: "gemini" }, {}])
+				expect((await send(`c-${named.harness ?? "none"}`, { ...coding, ...named })).content.text).toContain(
+					"This run is on Claude, so its coding runs on Claude Code. Dispatch with harness claude-code.",
+				);
+			expect((await send("w4", { harness: "codex" })).content.text).toContain("Leave harness out");
+			expect(f.writerCalls()).toBe(calls);
+		} finally {
+			f.run.close();
+		}
+	});
+
+	it.each([true, false])("lets a delegating worker dispatch on its own engine (on Claude: %s)", async (claudeRuns) => {
+		const delegating = {
+			...workerWake,
+			payload: {
+				workerId: randomUUID(),
+				species: "in-house",
+				access: "write",
+				sequence: 1,
+				todo: { todoKey: "market-scan", title: "Market", path: "todos/market-scan.md" },
+				delegation: { depth: 0, parentWorkerId: null, allowed: true },
+			},
+		};
+		const f = await fixture(delegating, undefined, [], claudeRuns);
+		try {
+			expect(body(await f.boundary.invoke("sub", "qorpera", "manage_worker", dispatch)).status).toBe("ok");
+			expect(f.folderWorkers.change.mock.calls.at(-1)?.[0]).toMatchObject({ harness: "codex", revival: "batch" });
 		} finally {
 			f.run.close();
 		}
@@ -945,5 +1049,23 @@ describe("a folder-v2 agent's todos", () => {
 		const listing = todo.parseArguments({ action: "list", includeClosed: true });
 		await expect(todo.execute(listing, context)).resolves.toEqual({ kind: "text", value: '{"todos":[]}' });
 		expect(list).toHaveBeenCalledWith({ action: "list", includeClosed: true }, context, fitsOneResult);
+	});
+
+	it("refuses manage_worker coding dispatches targeting surfaces/* repositories", async () => {
+		const f = await fixture();
+		try {
+			const result = await f.boundary.invoke("c_surface_repo", "qorpera", "manage_worker", {
+				...dispatch,
+				access: "read",
+				species: "coding",
+				harness: "codex",
+				repository: { host: "qorpera", owner: "surfaces", name: "web-app", baseBranch: "main" },
+			});
+			expect(body(result)).toMatchObject({ status: "denied" });
+			expect(JSON.stringify(body(result))).toContain("start_surface_session");
+			expect(f.writerCalls()).toBe(0);
+		} finally {
+			f.run.close();
+		}
 	});
 });

@@ -1,10 +1,7 @@
+import { parseServerTiming, QORPERA_TRACE_ID_HEADER, SERVER_TIMING_HEADER, TraceRecorder } from "@qorpera/contracts";
 import { createClient, navigatorLock, processLock, type SupabaseClient } from "@supabase/supabase-js";
+import { holdsClaudeKey } from "./claude-key-text.ts";
 import type { CloudConfig } from "./config.ts";
-
-/* The client is a viewing, input, approval, upload, download endpoint
- * (runtime contract §2). It holds the publishable key and the member's token,
- * nothing else. Every cloud call goes through `rpc` so failures carry the
- * PostgREST/Postgres code the views use to tell "not deployed" from "denied". */
 
 export class CloudRpcError extends Error {
 	readonly rpc: string;
@@ -12,11 +9,13 @@ export class CloudRpcError extends Error {
 	readonly status: number | undefined;
 	readonly details: string | undefined;
 	readonly hint: string | undefined;
+	readonly traceId: string | undefined;
 
 	constructor(
 		rpc: string,
 		error: { message: string; code?: string | null; details?: string | null; hint?: string | null },
 		status?: number,
+		traceId?: string,
 	) {
 		super(error.message);
 		this.name = "CloudRpcError";
@@ -25,40 +24,32 @@ export class CloudRpcError extends Error {
 		this.status = status;
 		this.details = error.details ?? undefined;
 		this.hint = error.hint ?? undefined;
+		this.traceId = traceId;
 	}
 
-	/** PostgREST could not find the function: the machinery is not deployed. */
 	get missing(): boolean {
 		return this.code === "PGRST202";
 	}
 
-	/** The cloud authority refused: no membership, wrong role, or signed out. */
 	get denied(): boolean {
 		return this.code === "42501" || this.status === 401 || this.status === 403;
 	}
 }
 
-/** The cloud refused the member's stored session itself: the token, not the request. */
 export interface SessionRejection {
-	/** The access token the refused request carried (Auth's /user, PostgREST, functions, storage). */
 	accessToken?: string;
-	/** The refresh token a refused token refresh carried. */
 	refreshToken?: string;
 }
 
 export interface Cloud {
 	readonly config: CloudConfig;
 	readonly supabase: SupabaseClient;
+	readonly traces?: TraceRecorder;
 	rpc(name: string, args?: Record<string, unknown>, signal?: AbortSignal): Promise<unknown>;
-	/** Tells the listener each time the cloud refuses the session token it was sent. */
 	onSessionRejected?(listener: (rejection: SessionRejection) => void): () => void;
-	/** The web's own requests outside the SDK (direct PostgREST and function calls) report their answer here, with the
-	 * session token they sent, so a refused session is noticed there too. */
 	noticeResponse?(url: string, accessToken: string, response: Response): void;
 }
 
-/** The words PostgREST, Auth and the functions gateway use when the token itself fails:
- * a key that no longer matches (new signing keys), a bad signature, an expired or malformed JWT. */
 const TOKEN_REFUSAL = /jwt|jws|no suitable key|wrong key type|invalid signature|token is expired/i;
 const TOKEN_REFUSAL_CODES = new Set(["PGRST301", "PGRST303", "bad_jwt", "session_not_found", "session_expired"]);
 
@@ -86,12 +77,6 @@ function refusesToken(text: string): boolean {
 	});
 }
 
-/**
- * Whether a cloud response refuses the member's session itself, and with which token.
- * Auth's /user and a token refresh answering 401/403 do; PostgREST, functions and storage
- * do when they answer 401 with a JWT error. A permission refusal (403, 42501), a network
- * failure or a 5xx never does: those keep the member signed in.
- */
 export async function sessionRejection(
 	projectUrl: string,
 	input: string | URL | Request,
@@ -130,21 +115,52 @@ export async function sessionRejection(
 	return refusesToken(text.slice(0, 4096)) ? { accessToken } : undefined;
 }
 
-/** Where this browser keeps the member's session (Auth's storage key). */
 export const AUTH_STORAGE_KEY = "qorpera-web-auth/v1";
 
-/** Removes the stored session when Auth's own sign-out could not (it keeps a session it failed to load). */
 export function forgetStoredSession(): void {
 	try {
 		globalThis.localStorage?.removeItem(AUTH_STORAGE_KEY);
-	} catch {
-		// Storage that cannot be written holds nothing to forget.
-	}
+	} catch {}
 }
 
 export const DATABASE_ANSWER_MS = 20_000;
 
 export const NO_ANSWER = "Qorpera did not answer in time.";
+
+function abortRpcError(name: string, signal: AbortSignal): CloudRpcError {
+	const reason = signal.reason;
+	const message =
+		reason instanceof Error
+			? `${reason.name}: ${reason.message}`
+			: typeof reason === "string" && reason
+				? reason
+				: "AbortError: The operation was aborted.";
+	return new CloudRpcError(name, { message }, 0);
+}
+
+function raceAbort<T>(name: string, promise: Promise<T>, signal: AbortSignal): Promise<T> {
+	if (signal.aborted) {
+		void promise.catch(() => undefined);
+		return Promise.reject(abortRpcError(name, signal));
+	}
+	return new Promise<T>((resolve, reject) => {
+		const onAbort = (): void => {
+			void promise.catch(() => undefined);
+			reject(abortRpcError(name, signal));
+		};
+		signal.addEventListener("abort", onAbort, { once: true });
+		promise.then(
+			(value) => {
+				signal.removeEventListener("abort", onAbort);
+				resolve(value);
+			},
+			(error: unknown) => {
+				signal.removeEventListener("abort", onAbort);
+				reject(error);
+			},
+		);
+	});
+}
 
 function requestUrl(input: string | URL | Request): string {
 	return typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
@@ -217,9 +233,10 @@ async function answeredWithin(ms: number, input: string | URL | Request, init?: 
 				return;
 			}
 			controller.signal.addEventListener("abort", onBodyAbort, { once: true });
-			armTimer();
 		},
 		async pull(ctrl) {
+			// WHY: Arm the per-chunk body inactivity timer lazily on pull so responses whose body is never read leave no dangling timer.
+			if (!done) armTimer();
 			try {
 				const { value, done: ended } = await reader.read();
 				if (ended) {
@@ -227,7 +244,8 @@ async function answeredWithin(ms: number, input: string | URL | Request, init?: 
 					ctrl.close();
 					return;
 				}
-				if (!done) armTimer();
+				clearTimeout(timer);
+				timer = undefined;
 				if (value) ctrl.enqueue(value);
 			} catch (error) {
 				release();
@@ -250,43 +268,85 @@ async function answeredWithin(ms: number, input: string | URL | Request, init?: 
 	});
 }
 
+function shortTraceOperationName(url: string): string {
+	try {
+		const parsed = new URL(url, "https://app.qorpera.invalid");
+		const path = parsed.pathname;
+		const rpcMatch = /\/rest\/v1\/rpc\/([a-z0-9_]+)/i.exec(path);
+		if (rpcMatch) return `rpc:${rpcMatch[1]}`;
+		const fnMatch = /\/functions\/v1\/([a-z0-9_-]+)/i.exec(path);
+		if (fnMatch) return `edge:${fnMatch[1]}`;
+		if (path.includes("/auth/v1/")) return `auth:${path.split("/auth/v1/")[1]?.split("/")[0] || "session"}`;
+		if (path.includes("/storage/v1/")) return "storage:object";
+		return `http:${path.slice(0, 48)}`;
+	} catch {
+		return "http:request";
+	}
+}
+
 export function createCloud(config: CloudConfig): Cloud {
+	const traces = new TraceRecorder(200);
 	const rejectionListeners = new Set<(rejection: SessionRejection) => void>();
-	// Every SDK request (Auth, PostgREST, functions, storage) passes here, so a session the
-	// cloud no longer accepts is noticed wherever it is first refused. The global fetch is
-	// looked up per call, as the SDK does without a custom fetch.
 	const notice = (input: string | URL | Request, init: RequestInit | undefined, response: Response): void => {
 		if ((response.status !== 401 && response.status !== 403) || rejectionListeners.size === 0) return;
-		void sessionRejection(config.projectUrl, input, init, response.clone()).then(
-			(rejection) => {
-				if (rejection) for (const listener of [...rejectionListeners]) listener(rejection);
-			},
-			() => {},
-		);
+		const needsClone = response.status === 401 && /\/(?:rest|functions|storage)\/v1\//.test(requestUrl(input));
+		const observed = needsClone ? response.clone() : response;
+		void sessionRejection(config.projectUrl, input, init, observed)
+			.then(
+				(rejection) => {
+					if (rejection) for (const listener of [...rejectionListeners]) listener(rejection);
+				},
+				() => {},
+			)
+			.finally(() => {
+				if (needsClone && !observed.body?.locked) void observed.body?.cancel().catch(() => undefined);
+			});
 	};
 	const base = config.projectUrl.replace(/\/+$/, "");
 	const database = `${base}/rest/v1/`;
 	const auth = `${base}/auth/v1/`;
 	const observedFetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
 		const url = requestUrl(input);
-		// WHY: Bound /auth/v1/ fetches alongside /rest/v1/ so a stalled token refresh cannot hold the cross-tab navigatorLock forever.
-		const response =
-			url.startsWith(database) || url.startsWith(auth)
-				? await answeredWithin(DATABASE_ANSWER_MS, input, init)
-				: await globalThis.fetch(input, init);
-		notice(input, init, response);
-		return response;
+		const isRpc = url.includes("/rest/v1/rpc/");
+		const span = isRpc
+			? undefined
+			: traces.startSpan({
+					service: "web",
+					name: shortTraceOperationName(url),
+					stage: "http",
+				});
+		try {
+			// WHY: Bound /auth/v1/ fetches alongside /rest/v1/ so a stalled token refresh cannot hold the cross-tab navigatorLock forever.
+			const response =
+				url.startsWith(database) || url.startsWith(auth)
+					? await answeredWithin(DATABASE_ANSWER_MS, input, init)
+					: await globalThis.fetch(input, init);
+			notice(input, init, response);
+			if (span) {
+				const serverTiming = parseServerTiming(response.headers?.get(SERVER_TIMING_HEADER));
+				const serverTraceId = response.headers?.get(QORPERA_TRACE_ID_HEADER);
+				span.end({
+					status: response.ok ? "ok" : "error",
+					statusCode: response.status,
+					...(serverTiming.length > 0 ? { serverTiming } : {}),
+					...(serverTraceId ? { attributes: { serverTraceId } } : {}),
+					...(!response.ok ? { error: `HTTP ${response.status}` } : {}),
+				});
+			}
+			return response;
+		} catch (error) {
+			span?.end({
+				status: "error",
+				error: error instanceof Error ? error.message : String(error),
+			});
+			throw error;
+		}
 	};
 	const supabase = createClient(config.projectUrl, config.publishableKey, {
 		global: { fetch: observedFetch },
 		auth: {
-			// updateUser persists its captured session before notifying subscribers.
-			// Serialize it with sign-out, including across tabs, so a late name save
-			// cannot restore a session that the member has already signed out of.
 			lock:
 				typeof navigator !== "undefined" && "locks" in navigator && navigator.locks ? navigatorLock : processLock,
-			// A timeout must not steal a lock while the original request can still
-			// commit its session. Wait for that request (or its tab) to release it.
 			lockAcquireTimeout: -1,
 			flowType: "pkce",
 			persistSession: true,
@@ -296,14 +356,41 @@ export function createCloud(config: CloudConfig): Cloud {
 		},
 		realtime: { params: { eventsPerSecond: 10 } },
 	});
+	const send = supabase.rpc.bind(supabase);
+	supabase.rpc = ((...call: Parameters<typeof send>) => {
+		refuseClaudeKey(call[1]);
+		return send(...call);
+	}) as typeof supabase.rpc;
 	return {
 		config,
 		supabase,
+		traces,
 		async rpc(name, args = {}, signal) {
-			const call = supabase.rpc(name, args);
-			const { data, error, status } = await (signal ? call.abortSignal(signal) : call);
-			if (error) throw new CloudRpcError(name, error, status);
-			return data;
+			if (signal?.aborted) throw abortRpcError(name, signal);
+			const span = traces.startSpan({
+				service: "web",
+				name: `rpc:${name}`,
+				stage: "rpc",
+			});
+			try {
+				const call = supabase.rpc(name, args);
+				const pending = Promise.resolve(signal ? call.abortSignal(signal) : call);
+				const { data, error, status } = signal ? await raceAbort(name, pending, signal) : await pending;
+				if (error) {
+					span.end({ status: "error", statusCode: status, error: error.message });
+					throw new CloudRpcError(name, error, status, span.traceId);
+				}
+				span.end({ status: "ok", statusCode: status ?? 200 });
+				return data;
+			} catch (error) {
+				if (!(error instanceof CloudRpcError)) {
+					span.end({
+						status: "error",
+						error: error instanceof Error ? error.message : String(error),
+					});
+				}
+				throw error;
+			}
 		},
 		onSessionRejected(listener) {
 			rejectionListeners.add(listener);
@@ -326,6 +413,34 @@ export function translateCloudErrors(translate: (source: string) => string): voi
 	t = translate;
 }
 
+export class ClaudeKeyInTextError extends Error {
+	constructor() {
+		super(claudeKeyInText());
+	}
+}
+
+export function claudeKeyInText(): string {
+	return t(
+		"This has an Anthropic API key in it, so it was not sent. Take the key out. A key belongs only in Settings → AI subscriptions.",
+	);
+}
+
+export function refuseClaudeKey(value: unknown): void {
+	if (holdsClaudeKey(value)) throw new ClaudeKeyInTextError();
+}
+
+export function claudeKeyRefusal(): string {
+	return t(
+		"Claude can't answer you here right now. Look at your Claude API key in Settings → AI subscriptions, or choose another model for this conversation.",
+	);
+}
+
+export function claudeRefusal(): string {
+	return t(
+		"Claude can't answer you here right now. Sign in to Claude in Settings → AI subscriptions, or choose another model for this conversation.",
+	);
+}
+
 export function connectionLost(error: unknown): boolean {
 	if (!(error instanceof Error)) return false;
 	return (
@@ -336,9 +451,8 @@ export function connectionLost(error: unknown): boolean {
 export function describeError(error: unknown): string {
 	if (connectionLost(error)) return t("Qorpera can't be reached right now. Check your connection and try again.");
 	if (error instanceof CloudRpcError) {
+		if (error.code === "QRC04") return claudeRefusal();
 		if (error.missing) return `${error.rpc} is not deployed on this cloud yet.`;
-		// A refusal usually says exactly what rule was hit, and that sentence is
-		// worth more than a paraphrase of the code.
 		if (error.denied) {
 			return error.message.trim() ? error.message : "The cloud refused this operation for your account.";
 		}

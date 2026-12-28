@@ -1,3 +1,6 @@
+import { isReservedBaseEnvName } from "./env-allowlist.ts";
+import { hasLoneSurrogate, isRecord, utf8ByteLength } from "./wire-values.ts";
+
 export const MAX_CODE_CHECKS_FILE_BYTES = 16 * 1024;
 export const MAX_CODE_CHECKS = 20;
 export const CODE_CHECK_DEFAULT_SECONDS = 600;
@@ -41,54 +44,8 @@ const ENV_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 const CACHE_KEY_STATIC_PATTERN = /^[A-Za-z0-9._:-]*$/;
 const CACHE_HASH_TOKEN = /(?:\$\{hash\('([^']*)'\)\}|hash\('([^']*)'\))/g;
 
-const RESERVED_ENV_PREFIXES: readonly string[] = /* @__PURE__ */ Object.freeze([
-	"QORPERA_",
-	"LD_",
-	"DYLD_",
-	"GIT_",
-	"BASH_",
-	"SSH_",
-	"SUDO_",
-	"XDG_",
-	"DBUS_",
-	"DOCKER_",
-	"SYSTEMD_",
-]);
-
-const RESERVED_ENV_NAMES = /* @__PURE__ */ new Set<string>([
-	"PATH",
-	"HOME",
-	"USER",
-	"LOGNAME",
-	"SHELL",
-	"LANG",
-	"LC_ALL",
-	"TMPDIR",
+const CODE_CHECK_EXTRA_RESERVED_ENV_NAMES = /* @__PURE__ */ new Set<string>([
 	"CI",
-	"IFS",
-	"ENV",
-	"PROMPT_COMMAND",
-	"CDPATH",
-	"GLOBIGNORE",
-	"NODE_OPTIONS",
-	"NODE_PATH",
-	"PYTHONPATH",
-	"PYTHONSTARTUP",
-	"PERL5OPT",
-	"RUBYOPT",
-	"CLASSPATH",
-	"HTTP_PROXY",
-	"HTTPS_PROXY",
-	"NO_PROXY",
-	"ALL_PROXY",
-	"http_proxy",
-	"https_proxy",
-	"no_proxy",
-	"all_proxy",
-	"SSL_CERT_FILE",
-	"SSL_CERT_DIR",
-	"NODE_EXTRA_CA_CERTS",
-	"NODE_TLS_REJECT_UNAUTHORIZED",
 	"npm_config_cache",
 	"npm_config_store_dir",
 	"pnpm_config_store_dir",
@@ -122,7 +79,8 @@ const JSON_LITERALS: readonly [string, boolean | null][] = /* @__PURE__ */ Objec
 ]);
 
 const JSON_NUMBER = /-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?/y;
-const LONE_SURROGATE = /[\uD800-\uDFFF]/u;
+const MAX_GLOB_BRACE_EXPANSIONS = 32;
+const MAX_COMPILED_CHECK_GLOBS = 256;
 
 export interface CodeCheckCache {
 	readonly key: string;
@@ -223,16 +181,8 @@ class ChecksJsonSyntaxError extends Error {
 
 type Refuse = (at: string, code: string, message: string) => void;
 
-function utf8Bytes(text: string): number {
-	return Buffer.byteLength(text, "utf8");
-}
-
 function pointer(at: string, key: string | number): string {
 	return `${at}/${String(key).replaceAll("~", "~0").replaceAll("/", "~1")}`;
-}
-
-function isObject(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function isControlPoint(point: number): boolean {
@@ -240,21 +190,16 @@ function isControlPoint(point: number): boolean {
 }
 
 export function isCodeCheckEnvNameAllowed(name: string): boolean {
-	if (!ENV_NAME_PATTERN.test(name)) return false;
-	if (RESERVED_ENV_NAMES.has(name)) return false;
-	for (const prefix of RESERVED_ENV_PREFIXES) {
-		if (name.startsWith(prefix)) return false;
-	}
-	return true;
+	return ENV_NAME_PATTERN.test(name) && !isReservedBaseEnvName(name) && !CODE_CHECK_EXTRA_RESERVED_ENV_NAMES.has(name);
 }
 
 export function isCodeCheckSecretNameAllowed(name: string): boolean {
-	return ENV_NAME_PATTERN.test(name) && !name.startsWith("QORPERA_");
+	return ENV_NAME_PATTERN.test(name) && !isReservedBaseEnvName(name) && !CODE_CHECK_EXTRA_RESERVED_ENV_NAMES.has(name);
 }
 
 export function isCodeCheckFolder(folder: string): boolean {
 	if (folder === ".") return true;
-	if (folder === "" || utf8Bytes(folder) > MAX_CODE_CHECK_CWD_BYTES) return false;
+	if (folder === "" || utf8ByteLength(folder) > MAX_CODE_CHECK_CWD_BYTES) return false;
 	for (let index = 0; index < folder.length; index++) {
 		const code = folder.charCodeAt(index);
 		if (code < 0x20 || code === 0x7f || code === 0x5c) return false;
@@ -263,7 +208,7 @@ export function isCodeCheckFolder(folder: string): boolean {
 }
 
 export function isWorkspaceRelativePath(path: string, allowGlobs: boolean): boolean {
-	if (path === "" || path === "." || utf8Bytes(path) > MAX_CODE_CHECK_CWD_BYTES) return false;
+	if (path === "" || path === "." || utf8ByteLength(path) > MAX_CODE_CHECK_CWD_BYTES) return false;
 	if (path.startsWith("/") || path.endsWith("/")) return false;
 	for (const char of path) {
 		const point = char.codePointAt(0) as number;
@@ -276,13 +221,21 @@ export function isWorkspaceRelativePath(path: string, allowGlobs: boolean): bool
 	if (!allowGlobs && /[*?[\]{}]/.test(path)) return false;
 	if (allowGlobs) {
 		let braceDepth = 0;
+		let branchCount = 0;
+		let expansions = 1;
 		for (const char of path) {
 			if (char === "{") {
 				braceDepth++;
 				if (braceDepth > 1) return false;
+				branchCount = 1;
+			} else if (char === "," && braceDepth === 1) {
+				branchCount++;
+				if (expansions * branchCount > MAX_GLOB_BRACE_EXPANSIONS) return false;
 			} else if (char === "}") {
 				braceDepth--;
 				if (braceDepth < 0) return false;
+				expansions *= branchCount;
+				if (expansions > MAX_GLOB_BRACE_EXPANSIONS) return false;
 			}
 		}
 		if (braceDepth !== 0) return false;
@@ -291,7 +244,7 @@ export function isWorkspaceRelativePath(path: string, allowGlobs: boolean): bool
 }
 
 export function isCacheKeyTemplateValid(template: string): boolean {
-	if (template === "" || utf8Bytes(template) > MAX_CHECK_CACHE_KEY_BYTES) return false;
+	if (template === "" || utf8ByteLength(template) > MAX_CHECK_CACHE_KEY_BYTES) return false;
 	if (template === "." || template === ".." || template.startsWith(".")) return false;
 	for (const char of template) {
 		if (isControlPoint(char.codePointAt(0) as number)) return false;
@@ -316,7 +269,7 @@ export function isCacheKeyTemplateValid(template: string): boolean {
 
 export function isCodeSiteFolderValid(folder: string): boolean {
 	if (folder === ".") return true;
-	if (folder === "" || utf8Bytes(folder) > MAX_CODE_CHECK_CWD_BYTES) return false;
+	if (folder === "" || utf8ByteLength(folder) > MAX_CODE_CHECK_CWD_BYTES) return false;
 	for (const char of folder) {
 		if (isControlPoint(char.codePointAt(0) as number) || char === "\\") return false;
 	}
@@ -386,7 +339,7 @@ function parseChecksJson(text: string): unknown {
 			from = i;
 		}
 		out += text.slice(from, i);
-		if (LONE_SURROGATE.test(out)) throw fail("A string holds half of a UTF-16 surrogate pair.");
+		if (hasLoneSurrogate(out)) throw fail("A string holds half of a UTF-16 surrogate pair.");
 		i++;
 		return out;
 	};
@@ -480,7 +433,7 @@ function isValidHealthPath(field: string): boolean {
 }
 
 function parseSite(value: unknown, at: string, refuse: Refuse): CodeSiteRecipe | null {
-	if (!isObject(value)) {
+	if (!isRecord(value)) {
 		refuse(at, "WRONG_TYPE", "Must be an object.");
 		return null;
 	}
@@ -576,7 +529,7 @@ function parseSite(value: unknown, at: string, refuse: Refuse): CodeSiteRecipe |
 }
 
 function parsePreview(value: unknown, at: string, refuse: Refuse): CodePreviewRecipe | undefined {
-	if (!isObject(value)) {
+	if (!isRecord(value)) {
 		refuse(at, "WRONG_TYPE", "Must be an object.");
 		return undefined;
 	}
@@ -588,7 +541,7 @@ function parsePreview(value: unknown, at: string, refuse: Refuse): CodePreviewRe
 		const fieldAt = pointer(at, key);
 		if (key === "run") {
 			if (typeof field !== "string") refuse(fieldAt, "WRONG_TYPE", "Must be a string.");
-			else if (field.trim() === "" || utf8Bytes(field) > MAX_CODE_CHECK_RUN_BYTES || field.includes("\0"))
+			else if (field.trim() === "" || utf8ByteLength(field) > MAX_CODE_CHECK_RUN_BYTES || field.includes("\0"))
 				refuse(
 					fieldAt,
 					"INVALID_VALUE",
@@ -646,7 +599,7 @@ function parseCaches(value: unknown, at: string, refuse: Refuse): CodeCheckCache
 	const seenKeys = new Set<string>();
 	for (const [index, item] of value.entries()) {
 		const itemAt = pointer(at, index);
-		if (!isObject(item)) {
+		if (!isRecord(item)) {
 			refuse(itemAt, "WRONG_TYPE", "Must be an object.");
 			continue;
 		}
@@ -756,7 +709,7 @@ function parseGlobList(value: unknown, at: string, refuse: Refuse): string[] | u
 }
 
 function parseEnvMap(value: unknown, at: string, refuse: Refuse): Record<string, string> | undefined {
-	if (!isObject(value)) {
+	if (!isRecord(value)) {
 		refuse(at, "WRONG_TYPE", "Must be an object.");
 		return undefined;
 	}
@@ -776,7 +729,7 @@ function parseEnvMap(value: unknown, at: string, refuse: Refuse): Record<string,
 			continue;
 		}
 		if (typeof field !== "string") refuse(fieldAt, "WRONG_TYPE", "Must be a string.");
-		else if (field.includes("\0") || utf8Bytes(field) > MAX_CHECK_ENV_VALUE_BYTES)
+		else if (field.includes("\0") || utf8ByteLength(field) > MAX_CHECK_ENV_VALUE_BYTES)
 			refuse(fieldAt, "INVALID_VALUE", `Must be at most ${MAX_CHECK_ENV_VALUE_BYTES} bytes without NUL.`);
 		else out[key] = field;
 	}
@@ -797,7 +750,7 @@ function parseSecretsList(value: unknown, at: string, refuse: Refuse): string[] 
 		const entryAt = pointer(at, index);
 		if (typeof entry !== "string") refuse(entryAt, "WRONG_TYPE", "Must be a string.");
 		else if (!isCodeCheckSecretNameAllowed(entry))
-			refuse(entryAt, "INVALID_VALUE", "Must be a valid non-QORPERA_ secret variable name.");
+			refuse(entryAt, "INVALID_VALUE", "Must be a valid non-reserved secret variable name.");
 		else if (seen.has(entry)) refuse(entryAt, "DUPLICATE", `The secret "${entry}" is listed twice.`);
 		else {
 			seen.add(entry);
@@ -808,7 +761,7 @@ function parseSecretsList(value: unknown, at: string, refuse: Refuse): string[] 
 }
 
 function parseArtifacts(value: unknown, at: string, refuse: Refuse): CodeCheckArtifacts | undefined {
-	if (!isObject(value)) {
+	if (!isRecord(value)) {
 		refuse(at, "WRONG_TYPE", "Must be an object.");
 		return undefined;
 	}
@@ -906,14 +859,26 @@ function computeCriticalPathFromGraph(
 	return longest;
 }
 
-function parseChecksArray(
-	value: unknown,
-	at: string,
-	refuse: Refuse,
-): { checks: CodeCheck[]; criticalPathSeconds: number; totalTimeoutSeconds: number } {
+interface ParsedChecksArrayResult {
+	readonly checks: CodeCheck[];
+	readonly criticalPathSeconds: number;
+	readonly totalTimeoutSeconds: number;
+	readonly isDag: boolean;
+	readonly hasCycle: boolean;
+	readonly checksAt: string;
+}
+
+function parseChecksArray(value: unknown, at: string, refuse: Refuse): ParsedChecksArrayResult {
 	if (!Array.isArray(value)) {
 		refuse(at, "WRONG_TYPE", "Must be an array.");
-		return { checks: [], criticalPathSeconds: 0, totalTimeoutSeconds: 0 };
+		return {
+			checks: [],
+			criticalPathSeconds: 0,
+			totalTimeoutSeconds: 0,
+			isDag: false,
+			hasCycle: false,
+			checksAt: at,
+		};
 	}
 	if (value.length < 1 || value.length > MAX_CODE_CHECKS)
 		refuse(at, "INVALID_VALUE", `Must hold 1 to ${MAX_CODE_CHECKS} checks.`);
@@ -928,7 +893,7 @@ function parseChecksArray(
 	let total = 0;
 	for (const [index, item] of value.entries()) {
 		const itemAt = pointer(at, index);
-		if (!isObject(item)) {
+		if (!isRecord(item)) {
 			refuse(itemAt, "WRONG_TYPE", "Must be an object.");
 			continue;
 		}
@@ -963,7 +928,7 @@ function parseChecksArray(
 				}
 			} else if (key === "run") {
 				if (typeof field !== "string") refuse(fieldAt, "WRONG_TYPE", "Must be a string.");
-				else if (field === "" || utf8Bytes(field) > MAX_CODE_CHECK_RUN_BYTES || field.includes("\0"))
+				else if (field === "" || utf8ByteLength(field) > MAX_CODE_CHECK_RUN_BYTES || field.includes("\0"))
 					refuse(
 						fieldAt,
 						"INVALID_VALUE",
@@ -1080,22 +1045,7 @@ function parseChecksArray(
 	if (cycle !== null) refuse(at, "CYCLE", `The checks form a dependency cycle: ${cycle.join(" -> ")}.`);
 	const isDag = parsed.some((entry) => entry.hasNeeds);
 	const criticalPathSeconds = !isDag || cycle !== null ? total : computeCriticalPathFromGraph(durations, edges);
-	if (criticalPathSeconds > CODE_CHECKS_CRITICAL_PATH_SECONDS) {
-		refuse(
-			at,
-			"TOO_LONG",
-			isDag
-				? `The DAG critical-path time limit is ${criticalPathSeconds} s; checks may take at most ${CODE_CHECKS_CRITICAL_PATH_SECONDS} s.`
-				: `The time limits add up to ${total} s; all checks together may take at most ${CODE_CHECKS_CRITICAL_PATH_SECONDS} s.`,
-		);
-	} else if (total > CODE_CHECKS_TOTAL_CPU_SECONDS) {
-		refuse(
-			at,
-			"TOO_LONG",
-			`The time limits add up to ${total} s; total check CPU time may be at most ${CODE_CHECKS_TOTAL_CPU_SECONDS} s.`,
-		);
-	}
-	return { checks, criticalPathSeconds, totalTimeoutSeconds: total };
+	return { checks, criticalPathSeconds, totalTimeoutSeconds: total, isDag, hasCycle: cycle !== null, checksAt: at };
 }
 
 function parseRootText(source: string, refuse: Refuse): ParsedCodeChecksOk | null {
@@ -1110,14 +1060,17 @@ function parseRootText(source: string, refuse: Refuse): ParsedCodeChecksOk | nul
 		refuse("", "SYNTAX", `Line ${line}, column ${column}: ${error.message}`);
 		return null;
 	}
-	if (!isObject(root)) {
+	if (!isRecord(root)) {
 		refuse("", "WRONG_TYPE", "The checks file must hold one JSON object.");
 		return null;
 	}
-	let parsedChecks: { checks: CodeCheck[]; criticalPathSeconds: number; totalTimeoutSeconds: number } = {
+	let parsedChecks: ParsedChecksArrayResult = {
 		checks: [],
 		criticalPathSeconds: 0,
 		totalTimeoutSeconds: 0,
+		isDag: false,
+		hasCycle: false,
+		checksAt: "/checks",
 	};
 	let site: CodeSiteRecipe | null = null;
 	let preview: CodePreviewRecipe | undefined;
@@ -1152,7 +1105,42 @@ function parseRootText(source: string, refuse: Refuse): ParsedCodeChecksOk | nul
 		} else if (key === "caches") caches = parseCaches(value, at, refuse);
 		else refuse(at, "UNKNOWN_KEY", UNKNOWN_KEY_MESSAGE);
 	}
-	if (!("checks" in root)) refuse("", "MISSING_KEY", "Needs checks.");
+	if (!("checks" in root)) {
+		refuse("", "MISSING_KEY", "Needs checks.");
+	} else {
+		const effectiveParallel = maxParallel ?? MAX_PARALLEL_CHECKS;
+		let wallTooLong = false;
+		if (parsedChecks.criticalPathSeconds > CODE_CHECKS_CRITICAL_PATH_SECONDS) {
+			refuse(
+				parsedChecks.checksAt,
+				"TOO_LONG",
+				parsedChecks.isDag
+					? `The DAG critical-path time limit is ${parsedChecks.criticalPathSeconds} s; checks may take at most ${CODE_CHECKS_CRITICAL_PATH_SECONDS} s.`
+					: `The time limits add up to ${parsedChecks.totalTimeoutSeconds} s; all checks together may take at most ${CODE_CHECKS_CRITICAL_PATH_SECONDS} s.`,
+			);
+			wallTooLong = true;
+		} else if (parsedChecks.isDag && !parsedChecks.hasCycle && parsedChecks.checks.length > 0) {
+			const plan = codeChecksPlan(parsedChecks.checks);
+			if (plan !== null) {
+				const wallSeconds = codeChecksWallBudget(parsedChecks.checks, plan, effectiveParallel).wallSeconds;
+				if (wallSeconds > CODE_CHECKS_CRITICAL_PATH_SECONDS) {
+					refuse(
+						parsedChecks.checksAt,
+						"TOO_LONG",
+						`The DAG wall-time limit is ${wallSeconds} s (with maxParallel ${effectiveParallel}); checks may take at most ${CODE_CHECKS_CRITICAL_PATH_SECONDS} s.`,
+					);
+					wallTooLong = true;
+				}
+			}
+		}
+		if (!wallTooLong && parsedChecks.totalTimeoutSeconds > CODE_CHECKS_TOTAL_CPU_SECONDS) {
+			refuse(
+				parsedChecks.checksAt,
+				"TOO_LONG",
+				`The time limits add up to ${parsedChecks.totalTimeoutSeconds} s; total check CPU time may be at most ${CODE_CHECKS_TOTAL_CPU_SECONDS} s.`,
+			);
+		}
+	}
 	return {
 		ok: true,
 		checks: parsedChecks.checks,
@@ -1194,7 +1182,7 @@ export function parseCodeChecksText(text: string): ParsedCodeChecks {
 	const refuse: Refuse = (at, code, message) => {
 		problems.push({ at, code, message });
 	};
-	if (utf8Bytes(text) > MAX_CODE_CHECKS_FILE_BYTES) {
+	if (utf8ByteLength(text) > MAX_CODE_CHECKS_FILE_BYTES) {
 		refuse("", "TOO_LARGE", "The checks file is over 16 KiB.");
 		return { ok: false, problems };
 	}
@@ -1275,8 +1263,12 @@ export function codeChecksWallBudget(
 	const durations = checks.map((check) => check.timeoutSeconds * (1 + (check.retries ?? 0)));
 	const memoSeconds = new Array<number>(checks.length).fill(-1);
 	const memoNodes = new Array<number>(checks.length).fill(-1);
+	const visiting = new Uint8Array(checks.length);
 	const visit = (index: number): { seconds: number; nodes: number } => {
-		if (memoSeconds[index] >= 0) return { seconds: memoSeconds[index], nodes: memoNodes[index] };
+		if (index < 0 || index >= checks.length) return { seconds: 0, nodes: 0 };
+		if (memoSeconds[index]! >= 0) return { seconds: memoSeconds[index]!, nodes: memoNodes[index]! };
+		if (visiting[index] === 1) return { seconds: 0, nodes: 0 };
+		visiting[index] = 1;
 		let bestSeconds = 0;
 		let bestNodes = 0;
 		for (const dep of dependencies[index] ?? []) {
@@ -1286,9 +1278,10 @@ export function codeChecksWallBudget(
 				bestNodes = child.nodes;
 			}
 		}
+		visiting[index] = 0;
 		memoSeconds[index] = bestSeconds + (durations[index] as number);
 		memoNodes[index] = bestNodes + (1 + (checks[index]?.retries ?? 0));
-		return { seconds: memoSeconds[index], nodes: memoNodes[index] };
+		return { seconds: memoSeconds[index]!, nodes: memoNodes[index]! };
 	};
 	let criticalSeconds = 0;
 	let criticalNodes = 0;
@@ -1310,10 +1303,18 @@ export function codeChecksWallBudget(
 			criticalPathNodes: checks.reduce((sum, check) => sum + 1 + (check.retries ?? 0), 0),
 		};
 	}
-	const remainingDeps = dependencies.map((deps) => deps.length);
+	const remainingDeps = Array.from({ length: checks.length }, (_, index) => {
+		let count = 0;
+		for (const dep of dependencies[index] ?? []) {
+			if (dep >= 0 && dep < checks.length) count += 1;
+		}
+		return count;
+	});
 	const dependents: number[][] = Array.from({ length: checks.length }, () => []);
 	for (let index = 0; index < checks.length; index++) {
-		for (const dep of dependencies[index] ?? []) dependents[dep]?.push(index);
+		for (const dep of dependencies[index] ?? []) {
+			if (dep >= 0 && dep < checks.length) dependents[dep]!.push(index);
+		}
 	}
 	const ready: number[] = [];
 	const finishAt = new Array<number>(checks.length).fill(0);
@@ -1395,6 +1396,30 @@ export function expandCodeCheckNeeds(
 	return { selected, autoIncluded };
 }
 
+type WildcardToken =
+	| { readonly kind: "star" }
+	| { readonly kind: "any" }
+	| { readonly kind: "lit"; readonly char: string }
+	| {
+			readonly kind: "class";
+			readonly negate: boolean;
+			readonly chars: string;
+			readonly ranges: readonly (readonly [string, string])[];
+	  };
+
+type CompiledCheckSegment =
+	| { readonly kind: "deep" }
+	| { readonly kind: "any" }
+	| { readonly kind: "lit"; readonly value: string }
+	| { readonly kind: "suffix"; readonly suffix: string }
+	| { readonly kind: "prefix"; readonly prefix: string }
+	| { readonly kind: "affix"; readonly prefix: string; readonly suffix: string }
+	| { readonly kind: "wild"; readonly tokens: readonly WildcardToken[] };
+
+type CompiledCheckGlob = readonly (readonly CompiledCheckSegment[])[];
+
+const COMPILED_CHECK_GLOB_CACHE = /* @__PURE__ */ new Map<string, CompiledCheckGlob>();
+
 function expandBraces(pattern: string): string[] {
 	const open = pattern.indexOf("{");
 	if (open < 0) return [pattern];
@@ -1408,91 +1433,208 @@ function expandBraces(pattern: string): string[] {
 	for (const alt of alternatives) {
 		for (const tail of expandBraces(suffix)) {
 			results.push(`${prefix}${alt}${tail}`);
-			if (results.length >= 32) return results;
+			if (results.length >= MAX_GLOB_BRACE_EXPANSIONS) return results;
 		}
 	}
 	return results;
 }
 
-function matchSegment(pattern: string, text: string): boolean {
-	const pLen = pattern.length;
-	const tLen = text.length;
-	const memo = new Int8Array((pLen + 1) * (tLen + 1));
-	const matchAt = (pi: number, ti: number): boolean => {
-		const key = pi * (tLen + 1) + ti;
-		const cached = memo[key];
-		if (cached !== 0) return cached === 1;
-		let ok = false;
-		if (pi === pLen) {
-			ok = ti === tLen;
-		} else if (pattern[pi] === "*") {
-			ok = matchAt(pi + 1, ti) || (ti < tLen && matchAt(pi, ti + 1));
-		} else if (pattern[pi] === "?") {
-			ok = ti < tLen && matchAt(pi + 1, ti + 1);
-		} else if (pattern[pi] === "[") {
-			const close = pattern.indexOf("]", pi + 1);
-			if (close > pi + 1 && ti < tLen) {
-				let cursor = pi + 1;
+function compileSegment(segment: string): CompiledCheckSegment {
+	if (segment === "**") return { kind: "deep" };
+	if (segment === "*") return { kind: "any" };
+	let hasQuestion = false;
+	let hasBracket = false;
+	let starCount = 0;
+	let firstStar = -1;
+	for (let i = 0; i < segment.length; i += 1) {
+		const ch = segment[i];
+		if (ch === "*") {
+			if (firstStar < 0) firstStar = i;
+			starCount += 1;
+		} else if (ch === "?") {
+			hasQuestion = true;
+		} else if (ch === "[") {
+			hasBracket = true;
+		}
+	}
+	if (starCount === 0 && !hasQuestion && !hasBracket) {
+		return { kind: "lit", value: segment };
+	}
+	if (!hasQuestion && !hasBracket && starCount === 1) {
+		if (firstStar === 0) return { kind: "suffix", suffix: segment.slice(1) };
+		if (firstStar === segment.length - 1) return { kind: "prefix", prefix: segment.slice(0, -1) };
+		return { kind: "affix", prefix: segment.slice(0, firstStar), suffix: segment.slice(firstStar + 1) };
+	}
+	const tokens: WildcardToken[] = [];
+	let i = 0;
+	while (i < segment.length) {
+		const ch = segment[i]!;
+		if (ch === "*") {
+			if (tokens.at(-1)?.kind !== "star") tokens.push({ kind: "star" });
+			i += 1;
+		} else if (ch === "?") {
+			tokens.push({ kind: "any" });
+			i += 1;
+		} else if (ch === "[") {
+			const close = segment.indexOf("]", i + 1);
+			if (close > i + 1) {
+				let cursor = i + 1;
 				let negate = false;
-				if (pattern[cursor] === "!" || pattern[cursor] === "^") {
+				if (segment[cursor] === "!" || segment[cursor] === "^") {
 					negate = true;
-					cursor++;
+					cursor += 1;
 				}
-				const ch = text[ti]!;
-				let hit = false;
+				let chars = "";
+				const ranges: [string, string][] = [];
 				while (cursor < close) {
-					if (cursor + 2 < close && pattern[cursor + 1] === "-") {
-						if (ch >= pattern[cursor]! && ch <= pattern[cursor + 2]!) hit = true;
+					if (cursor + 2 < close && segment[cursor + 1] === "-") {
+						ranges.push([segment[cursor]!, segment[cursor + 2]!]);
 						cursor += 3;
 					} else {
-						if (ch === pattern[cursor]) hit = true;
-						cursor++;
+						chars += segment[cursor]!;
+						cursor += 1;
 					}
 				}
-				ok = (negate ? !hit : hit) && matchAt(close + 1, ti + 1);
+				tokens.push({ kind: "class", negate, chars, ranges });
+				i = close + 1;
 			} else {
-				ok = ti < tLen && text[ti] === "[" && matchAt(pi + 1, ti + 1);
+				tokens.push({ kind: "lit", char: "[" });
+				i += 1;
 			}
 		} else {
-			ok = ti < tLen && pattern[pi] === text[ti] && matchAt(pi + 1, ti + 1);
+			tokens.push({ kind: "lit", char: ch });
+			i += 1;
 		}
-		memo[key] = ok ? 1 : 2;
-		return ok;
-	};
-	return matchAt(0, 0);
+	}
+	return { kind: "wild", tokens };
 }
 
-function matchSingleGlob(pattern: string, filePath: string): boolean {
-	const pParts = pattern.split("/");
-	const sParts = filePath.split("/");
-	const pLen = pParts.length;
-	const sLen = sParts.length;
-	const memo = new Int8Array((pLen + 1) * (sLen + 1));
-	const matchParts = (pi: number, si: number): boolean => {
-		const key = pi * (sLen + 1) + si;
-		const cached = memo[key];
-		if (cached !== 0) return cached === 1;
-		let ok = false;
-		if (pi === pLen) {
-			ok = si === sLen;
-		} else if (pParts[pi] === "**") {
-			ok = matchParts(pi + 1, si) || (si < sLen && matchParts(pi, si + 1));
-		} else if (si < sLen) {
-			ok = matchSegment(pParts[pi]!, sParts[si]!) && matchParts(pi + 1, si + 1);
+function compileCheckGlob(pattern: string): CompiledCheckGlob {
+	const cached = COMPILED_CHECK_GLOB_CACHE.get(pattern);
+	if (cached !== undefined) return cached;
+	const variants: CompiledCheckSegment[][] = [];
+	for (const expanded of expandBraces(pattern)) {
+		const segments: CompiledCheckSegment[] = [];
+		for (const part of expanded.split("/")) {
+			const compiled = compileSegment(part);
+			if (compiled.kind === "deep" && segments.at(-1)?.kind === "deep") continue;
+			segments.push(compiled);
 		}
-		memo[key] = ok ? 1 : 2;
-		return ok;
-	};
-	return matchParts(0, 0);
+		variants.push(segments);
+	}
+	if (COMPILED_CHECK_GLOB_CACHE.size >= MAX_COMPILED_CHECK_GLOBS) {
+		const oldest = COMPILED_CHECK_GLOB_CACHE.keys().next().value;
+		if (oldest !== undefined) COMPILED_CHECK_GLOB_CACHE.delete(oldest);
+	}
+	COMPILED_CHECK_GLOB_CACHE.set(pattern, variants);
+	return variants;
+}
+
+function matchWildcardAtom(token: Exclude<WildcardToken, { readonly kind: "star" }>, ch: string): boolean {
+	if (token.kind === "any") return true;
+	if (token.kind === "lit") return ch === token.char;
+	let hit = token.chars.includes(ch);
+	if (!hit) {
+		for (let i = 0; i < token.ranges.length; i += 1) {
+			const range = token.ranges[i]!;
+			if (ch >= range[0] && ch <= range[1]) {
+				hit = true;
+				break;
+			}
+		}
+	}
+	return token.negate ? !hit : hit;
+}
+
+function matchWildcardTokens(tokens: readonly WildcardToken[], text: string): boolean {
+	let pi = 0;
+	let ti = 0;
+	let starPi = -1;
+	let starTi = 0;
+	const pLen = tokens.length;
+	const tLen = text.length;
+	while (ti < tLen) {
+		const token = tokens[pi];
+		if (token !== undefined && token.kind !== "star" && matchWildcardAtom(token, text[ti]!)) {
+			pi += 1;
+			ti += 1;
+		} else if (token !== undefined && token.kind === "star") {
+			starPi = pi;
+			pi += 1;
+			starTi = ti;
+		} else if (starPi >= 0) {
+			pi = starPi + 1;
+			starTi += 1;
+			ti = starTi;
+		} else {
+			return false;
+		}
+	}
+	while (pi < pLen && tokens[pi]!.kind === "star") pi += 1;
+	return pi === pLen;
+}
+
+function matchCompiledSegment(seg: Exclude<CompiledCheckSegment, { readonly kind: "deep" }>, text: string): boolean {
+	switch (seg.kind) {
+		case "any":
+			return true;
+		case "lit":
+			return text === seg.value;
+		case "suffix":
+			return text.endsWith(seg.suffix);
+		case "prefix":
+			return text.startsWith(seg.prefix);
+		case "affix":
+			return (
+				text.length >= seg.prefix.length + seg.suffix.length &&
+				text.startsWith(seg.prefix) &&
+				text.endsWith(seg.suffix)
+			);
+		case "wild":
+			return matchWildcardTokens(seg.tokens, text);
+	}
+}
+
+function matchCompiledSegments(segments: readonly CompiledCheckSegment[], pathParts: readonly string[]): boolean {
+	let pi = 0;
+	let si = 0;
+	let starPi = -1;
+	let starSi = 0;
+	const pLen = segments.length;
+	const sLen = pathParts.length;
+	while (si < sLen) {
+		const seg = segments[pi];
+		if (seg !== undefined && seg.kind !== "deep" && matchCompiledSegment(seg, pathParts[si]!)) {
+			pi += 1;
+			si += 1;
+		} else if (seg !== undefined && seg.kind === "deep") {
+			starPi = pi;
+			pi += 1;
+			starSi = si;
+		} else if (starPi >= 0) {
+			pi = starPi + 1;
+			starSi += 1;
+			si = starSi;
+		} else {
+			return false;
+		}
+	}
+	while (pi < pLen && segments[pi]!.kind === "deep") pi += 1;
+	return pi === pLen;
+}
+
+function matchCompiledGlob(compiled: CompiledCheckGlob, pathParts: readonly string[] | null): boolean {
+	if (pathParts === null) return false;
+	for (let i = 0; i < compiled.length; i += 1) {
+		if (matchCompiledSegments(compiled[i]!, pathParts)) return true;
+	}
+	return false;
 }
 
 export function matchCheckGlob(pattern: string, filePath: string): boolean {
 	const normalized = filePath.startsWith("./") ? filePath.slice(2) : filePath;
 	if (!normalized || normalized.startsWith("/")) return false;
-	for (const expanded of expandBraces(pattern)) {
-		if (matchSingleGlob(expanded, normalized)) return true;
-	}
-	return false;
+	return matchCompiledGlob(compileCheckGlob(pattern), normalized.split("/"));
 }
 
 export function filterCodeChecksByPaths(
@@ -1502,21 +1644,46 @@ export function filterCodeChecksByPaths(
 ): ReadonlyMap<string, "paths_unmatched"> {
 	const skipped = new Map<string, "paths_unmatched">();
 	if (checksFileChanged || changedPaths === undefined) return skipped;
-	const normalized = changedPaths
-		.map((entry) => (entry.startsWith("./") ? entry.slice(2) : entry))
-		.filter((entry) => entry.length > 0);
-	if (normalized.includes(".qorpera/checks.json")) return skipped;
+	const splitPaths: (readonly string[] | null)[] = [];
+	for (let i = 0; i < changedPaths.length; i += 1) {
+		const raw = changedPaths[i]!;
+		const normalized = raw.startsWith("./") ? raw.slice(2) : raw;
+		if (normalized.length === 0) continue;
+		if (normalized === ".qorpera/checks.json") return skipped;
+		splitPaths.push(normalized.startsWith("/") ? null : normalized.split("/"));
+	}
 	for (const check of checks) {
 		if (check.alwaysRun === true) continue;
 		if (check.paths === undefined && check.pathsIgnore === undefined) continue;
-		const matched = normalized.some((path) => {
-			const included = check.paths === undefined || check.paths.some((pattern) => matchCheckGlob(pattern, path));
-			if (!included) return false;
-			if (check.pathsIgnore?.some((pattern) => matchCheckGlob(pattern, path))) {
-				return false;
+		const includeGlobs = check.paths?.map(compileCheckGlob);
+		const ignoreGlobs = check.pathsIgnore?.map(compileCheckGlob);
+		let matched = false;
+		for (let i = 0; i < splitPaths.length; i += 1) {
+			const parts = splitPaths[i]!;
+			let included = includeGlobs === undefined;
+			if (includeGlobs !== undefined) {
+				for (let j = 0; j < includeGlobs.length; j += 1) {
+					if (matchCompiledGlob(includeGlobs[j]!, parts)) {
+						included = true;
+						break;
+					}
+				}
 			}
-			return true;
-		});
+			if (!included) continue;
+			let ignored = false;
+			if (ignoreGlobs !== undefined) {
+				for (let j = 0; j < ignoreGlobs.length; j += 1) {
+					if (matchCompiledGlob(ignoreGlobs[j]!, parts)) {
+						ignored = true;
+						break;
+					}
+				}
+			}
+			if (!ignored) {
+				matched = true;
+				break;
+			}
+		}
 		if (!matched) skipped.set(check.name, "paths_unmatched");
 	}
 	return skipped;
@@ -1562,16 +1729,49 @@ function cleanFailureText(text: string | undefined, maxBytes = 300): string | un
 		.slice(0, 3)
 		.join(" | ");
 	if (!firstLines) return undefined;
-	if (utf8Bytes(firstLines) <= maxBytes) return firstLines;
+	if (utf8ByteLength(firstLines) <= maxBytes) return firstLines;
 	let kept = "";
 	let used = 0;
 	for (const char of firstLines) {
-		const size = utf8Bytes(char);
+		const size = utf8ByteLength(char);
 		if (used + size > maxBytes - 3) break;
 		kept += char;
 		used += size;
 	}
 	return `${kept}…`;
+}
+
+function extractXmlBodyText(raw: string): string {
+	let out = "";
+	let pos = 0;
+	while (pos < raw.length) {
+		const cdataStart = raw.indexOf("<![CDATA[", pos);
+		if (cdataStart < 0) {
+			out += decodeXmlEntities(raw.slice(pos));
+			break;
+		}
+		if (cdataStart > pos) out += decodeXmlEntities(raw.slice(pos, cdataStart));
+		const cdataEnd = raw.indexOf("]]>", cdataStart + 9);
+		if (cdataEnd < 0) {
+			out += raw.slice(cdataStart + 9);
+			break;
+		}
+		out += raw.slice(cdataStart + 9, cdataEnd);
+		pos = cdataEnd + 3;
+	}
+	return out;
+}
+
+function isXmlNameCharCode(code: number): boolean {
+	return (
+		(code >= 0x41 && code <= 0x5a) ||
+		(code >= 0x61 && code <= 0x7a) ||
+		(code >= 0x30 && code <= 0x39) ||
+		code === 0x5f ||
+		code === 0x2d ||
+		code === 0x2e ||
+		code === 0x3a
+	);
 }
 
 function normalizeArtifactFilePath(file: string | undefined): string | undefined {
@@ -1596,7 +1796,6 @@ export function parseJunitXmlFailedTests(xml: string, maxTests = MAX_FAILED_TEST
 	const results: FailedTestCase[] = [];
 	if (!xml || maxTests <= 0) return results;
 	const suiteStack: { name?: string; file?: string }[] = [];
-	const tokenPattern = /<(\/?)(testsuite|testcase|failure|error)\b([^>]*?)(\/?)>/gi;
 	let activeCase:
 		| {
 				suite?: string;
@@ -1609,13 +1808,90 @@ export function parseJunitXmlFailedTests(xml: string, maxTests = MAX_FAILED_TEST
 				failureBodyStart?: number;
 		  }
 		| undefined;
-	for (;;) {
-		const match = tokenPattern.exec(xml);
-		if (!match) break;
-		const closing = match[1] === "/";
-		const tag = match[2]!.toLowerCase();
-		const attrRaw = match[3] ?? "";
-		const selfClosing = match[4] === "/";
+	const len = xml.length;
+	let pos = 0;
+	while (pos < len) {
+		const lt = xml.indexOf("<", pos);
+		if (lt < 0) break;
+		if (xml.startsWith("<!--", lt)) {
+			const end = xml.indexOf("-->", lt + 4);
+			if (end < 0) break;
+			pos = end + 3;
+			continue;
+		}
+		if (xml.startsWith("<![CDATA[", lt)) {
+			const end = xml.indexOf("]]>", lt + 9);
+			if (end < 0) break;
+			pos = end + 3;
+			continue;
+		}
+		if (xml.startsWith("<?", lt)) {
+			const end = xml.indexOf("?>", lt + 2);
+			if (end < 0) break;
+			pos = end + 2;
+			continue;
+		}
+		if (xml.startsWith("<!", lt)) {
+			let i = lt + 2;
+			let quote = 0;
+			let bracketDepth = 0;
+			while (i < len) {
+				const code = xml.charCodeAt(i);
+				if (quote !== 0) {
+					if (code === quote) quote = 0;
+				} else if (code === 0x22 || code === 0x27) {
+					quote = code;
+				} else if (code === 0x5b) {
+					bracketDepth += 1;
+				} else if (code === 0x5d && bracketDepth > 0) {
+					bracketDepth -= 1;
+				} else if (code === 0x3e && bracketDepth === 0) {
+					break;
+				}
+				i += 1;
+			}
+			if (i >= len) break;
+			pos = i + 1;
+			continue;
+		}
+		let i = lt + 1;
+		const closing = xml.charCodeAt(i) === 0x2f;
+		if (closing) i += 1;
+		const nameStart = i;
+		while (i < len && isXmlNameCharCode(xml.charCodeAt(i))) i += 1;
+		if (i === nameStart) {
+			pos = lt + 1;
+			continue;
+		}
+		const tag = xml.slice(nameStart, i).toLowerCase();
+		const attrStart = i;
+		let quote = 0;
+		let selfClosing = false;
+		let selfCloseSlash = -1;
+		while (i < len) {
+			const code = xml.charCodeAt(i);
+			if (quote !== 0) {
+				if (code === quote) quote = 0;
+			} else if (code === 0x22 || code === 0x27) {
+				quote = code;
+				selfClosing = false;
+			} else if (code === 0x3e) {
+				break;
+			} else if (code === 0x2f) {
+				selfClosing = true;
+				selfCloseSlash = i;
+			} else if (code !== 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d) {
+				selfClosing = false;
+			}
+			i += 1;
+		}
+		if (i >= len) break;
+		const tagEnd = i + 1;
+		pos = tagEnd;
+		if (tag !== "testsuite" && tag !== "testcase" && tag !== "failure" && tag !== "error") continue;
+		const attrRaw = closing
+			? ""
+			: xml.slice(attrStart, selfClosing && selfCloseSlash >= attrStart ? selfCloseSlash : i);
 		if (tag === "testsuite") {
 			if (closing) {
 				suiteStack.pop();
@@ -1662,6 +1938,7 @@ export function parseJunitXmlFailedTests(xml: string, maxTests = MAX_FAILED_TEST
 		}
 		if ((tag === "failure" || tag === "error") && activeCase) {
 			if (!closing) {
+				if (activeCase.openFailureTag !== undefined) continue;
 				const attrs = parseXmlAttributes(attrRaw);
 				activeCase.failed = true;
 				if (!activeCase.message && attrs.message) {
@@ -1669,12 +1946,12 @@ export function parseJunitXmlFailedTests(xml: string, maxTests = MAX_FAILED_TEST
 				}
 				if (!selfClosing) {
 					activeCase.openFailureTag = tag;
-					activeCase.failureBodyStart = tokenPattern.lastIndex;
+					activeCase.failureBodyStart = tagEnd;
 				}
 			} else if (activeCase.openFailureTag === tag && activeCase.failureBodyStart !== undefined) {
-				const body = xml.slice(activeCase.failureBodyStart, match.index);
+				const body = xml.slice(activeCase.failureBodyStart, lt);
 				if (!activeCase.message) {
-					activeCase.message = cleanFailureText(decodeXmlEntities(body));
+					activeCase.message = cleanFailureText(extractXmlBodyText(body));
 				}
 				activeCase.openFailureTag = undefined;
 				activeCase.failureBodyStart = undefined;
@@ -1714,8 +1991,27 @@ export function parseTapFailedTests(tap: string, maxTests = MAX_FAILED_TESTS): F
 			if (yamlIndent >= indent) {
 				cursor++;
 				const diag: string[] = [];
-				while (cursor < lines.length && !/^\s*\.\.\.\s*$/.test(lines[cursor]!)) {
-					const kv = /^\s*([A-Za-z0-9_-]+):\s*(.*)$/.exec(lines[cursor]!);
+				let closedYaml = false;
+				while (cursor < lines.length) {
+					const diagLine = lines[cursor]!;
+					if (/^\s*\.\.\.\s*$/.test(diagLine)) {
+						closedYaml = true;
+						break;
+					}
+					const diagTrimmed = diagLine.trimStart();
+					const diagIndent = diagLine.length - diagTrimmed.length;
+					if (
+						diagTrimmed.length > 0 &&
+						(diagIndent < yamlIndent ||
+							(diagIndent === yamlIndent &&
+								(/^(?:not\s+)?ok(?:\s|$)/.test(diagTrimmed) ||
+									/^\d+\.\.\d+(?:\s|$)/.test(diagTrimmed) ||
+									/^#\s*Subtest:/.test(diagTrimmed) ||
+									/^Bail out!/i.test(diagTrimmed))))
+					) {
+						break;
+					}
+					const kv = /^\s*([A-Za-z0-9_-]+):\s*(.*)$/.exec(diagLine);
 					if (kv) {
 						const k = kv[1]!.toLowerCase();
 						const v = kv[2]!.trim().replace(/^['"]|['"]$/g, "");
@@ -1735,7 +2031,7 @@ export function parseTapFailedTests(tap: string, maxTests = MAX_FAILED_TESTS): F
 					cursor++;
 				}
 				if (!message && diag.length > 0) message = cleanFailureText(diag.join(", "));
-				i = cursor;
+				i = closedYaml ? cursor : cursor - 1;
 			}
 		} else {
 			const comments: string[] = [];
@@ -1769,16 +2065,16 @@ export function parseVitestJsonFailedTests(jsonText: string, maxTests = MAX_FAIL
 	} catch {
 		return results;
 	}
-	if (!isObject(parsed) || !Array.isArray(parsed.testResults)) return results;
+	if (!isRecord(parsed) || !Array.isArray(parsed.testResults)) return results;
 	for (const fileResult of parsed.testResults) {
 		if (results.length >= maxTests) break;
-		if (!isObject(fileResult)) continue;
+		if (!isRecord(fileResult)) continue;
 		const file = normalizeArtifactFilePath(typeof fileResult.name === "string" ? fileResult.name : undefined);
 		const assertions = Array.isArray(fileResult.assertionResults) ? fileResult.assertionResults : [];
 		let addedForFile = 0;
 		for (const assertion of assertions) {
 			if (results.length >= maxTests) break;
-			if (!isObject(assertion) || assertion.status !== "failed") continue;
+			if (!isRecord(assertion) || assertion.status !== "failed") continue;
 			const ancestors = Array.isArray(assertion.ancestorTitles)
 				? assertion.ancestorTitles.filter((t): t is string => typeof t === "string" && t.length > 0)
 				: [];
@@ -1786,7 +2082,7 @@ export function parseVitestJsonFailedTests(jsonText: string, maxTests = MAX_FAIL
 			const title = typeof assertion.title === "string" && assertion.title ? assertion.title : undefined;
 			const fullName = typeof assertion.fullName === "string" && assertion.fullName ? assertion.fullName : undefined;
 			const name = title ?? fullName ?? "unnamed";
-			const location = isObject(assertion.location) ? assertion.location : undefined;
+			const location = isRecord(assertion.location) ? assertion.location : undefined;
 			const line = parsePositiveInt(location?.line as number | string | undefined);
 			const failureMessages = Array.isArray(assertion.failureMessages)
 				? assertion.failureMessages.filter((m): m is string => typeof m === "string" && m.trim().length > 0)

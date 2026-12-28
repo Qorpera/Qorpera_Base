@@ -35,7 +35,9 @@ $$;
 do $$
 declare v_drain jsonb; v_i integer;
 begin
-	perform pg_temp.base_assert(public.qorpera_claude_worker_run_cap() = 1, '1: the migration keeps one');
+	perform pg_temp.base_assert(public.qorpera_claude_worker_run_cap() = 16, '1: the default parallel cap is sixteen');
+	update public.qorpera_claude_parallel_runs set cap = 1;
+	perform pg_temp.base_assert(public.qorpera_claude_worker_run_cap() = 1, '1: lowering to one takes effect');
 	perform pg_temp.p_dispatch(1);
 	perform pg_temp.p_dispatch(2);
 	v_drain := pg_temp.c4_drain();
@@ -226,8 +228,8 @@ begin
 	v := pg_temp.p_take('poll');
 	perform pg_temp.base_assert(pg_temp.p_release(v, 'refused') ->> 'state' = 'signed_out', '3: the second refusal signs out');
 	l := pg_temp.p_login();
-	perform pg_temp.base_assert(l.status = 'revoked' and l.revoked_at is not null and l.encrypted_envelope is null
-		and l.envelope_sha256 is null and l.key_id is null and l.renewal_token is null, '3: signed out as the member''s own sign-out: ' || to_jsonb(l)::text);
+	perform pg_temp.base_assert(l.status = 'needs_sign_in' and l.needs_sign_in_at is not null and l.revoked_at is null and l.encrypted_envelope is null
+		and l.envelope_sha256 is null and l.key_id is null and l.renewal_token is null, '3: it keeps no secret and needs a new sign-in: ' || to_jsonb(l)::text);
 	perform pg_temp.base_assert(pg_temp.p_open(1) = '{"schema":"qorpera.claude-login-for-run/v1","state":"refused","reason":"SIGNED_OUT"}'::jsonb,
 		'3: a run''s open then answers SIGNED_OUT');
 	perform pg_temp.p_back(interval '1 day');
@@ -431,7 +433,7 @@ begin
 		'7: a second refusal signs out the login In use: ' || (v - 'encryptedEnvelopeBase64')::text);
 	execute 'set constraints all immediate';
 	execute 'set constraints all deferred';
-	perform pg_temp.base_assert(pg_temp.p_in_use() = 'c1:active c3:revoked c4*:active',
+	perform pg_temp.base_assert(pg_temp.p_in_use() = 'c1:active c3:needs_sign_in c4*:active',
 		'7: In use moves to the member''s login that is not used up, and every active login keeps one In use: '
 		|| pg_temp.p_in_use());
 	perform pg_temp.base_assert(pg_temp.p_open(9) = '{"schema":"qorpera.claude-login-for-run/v1","state":"refused","reason":"SIGNED_OUT"}'::jsonb

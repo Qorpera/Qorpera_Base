@@ -24,12 +24,6 @@ import type { CodingFolderControl } from "./coding-folder-control.ts";
 import { CodingGuestRefused, type LxdCodingGuestClient } from "./coding-guest-client.ts";
 import { type LxdCodingMachineBinding, lxdCodingMachinePlan } from "./coding-machine.ts";
 
-// A model's commands on a member's coding machine on the folder model (F3 step 5g-3c; the plan's "Commands"). The
-// guest agent runs each command as the session's user and keeps its output in a ring; the executor pulls the output,
-// asks the folder service for the machine's boundary, and only then keeps the output, masked, in the worker's custody
-// on the host, where the machine can't reach it. Pages and receipts are read from what the host kept. Nothing wires it
-// in yet: 5g-6 chooses it for sessions on the folder model.
-
 const SHA = /^[0-9a-f]{64}$/;
 const ENVIRONMENT_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 type Action = "start" | "read" | "cancel";
@@ -43,21 +37,76 @@ type Authorize = (
 	signal: AbortSignal,
 ) => Promise<void>;
 
-/** Each call's own budget, inside the runtime's 30 s deadline for a command request. */
 const BUDGET_MS = 25_000;
-/** A first page, as the NAS transport answers a start and a cancel. */
 const FIRST_PAGE = { offset: 0, limit: 4096 } as const;
 const MAX_RECORD_BYTES = 65_536;
-/** The most a page's output takes as JSON writes it, as the guests' pages (readCodingCommandLog): a page of up to 64 KiB
- * of output (keyholes S1) stays well inside the command service's 128 KiB answer, however its characters escape. */
 const PAGE_ESCAPED_BYTES = 60_000;
+const SHARED_UTF8_DECODER = new TextDecoder("utf-8", { ignoreBOM: true });
+const SHARED_FATAL_UTF8_DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+const JSON_ESCAPED_BYTE_LENGTH = (() => {
+	const table = new Uint8Array(256);
+	for (let b = 0; b < 128; b++) {
+		if (b === 0x08 || b === 0x09 || b === 0x0a || b === 0x0c || b === 0x0d || b === 0x22 || b === 0x5c) table[b] = 2;
+		else if (b < 0x20) table[b] = 6;
+		else table[b] = 1;
+	}
+	for (let b = 128; b < 256; b++) table[b] = 3;
+	return table;
+})();
+
+function utf8CharWidth(buffer: Buffer, index: number): number {
+	const b = buffer[index] as number;
+	if (b < 0x80) return 1;
+	if (b >= 0xc2 && b <= 0xdf) {
+		if (index + 2 <= buffer.length && ((buffer[index + 1] as number) & 0xc0) === 0x80) return 2;
+		return 1;
+	}
+	if (b >= 0xe0 && b <= 0xef) {
+		if (index + 3 > buffer.length) return 1;
+		const b1 = buffer[index + 1] as number;
+		const b2 = buffer[index + 2] as number;
+		if ((b1 & 0xc0) !== 0x80 || (b2 & 0xc0) !== 0x80) return 1;
+		if ((b === 0xe0 && b1 < 0xa0) || (b === 0xed && b1 > 0x9f)) return 1;
+		return 3;
+	}
+	if (b >= 0xf0 && b <= 0xf4) {
+		if (index + 4 > buffer.length) return 1;
+		const b1 = buffer[index + 1] as number;
+		const b2 = buffer[index + 2] as number;
+		const b3 = buffer[index + 3] as number;
+		if ((b1 & 0xc0) !== 0x80 || (b2 & 0xc0) !== 0x80 || (b3 & 0xc0) !== 0x80) return 1;
+		if ((b === 0xf0 && b1 < 0x90) || (b === 0xf4 && b1 > 0x8f)) return 1;
+		return 4;
+	}
+	return 1;
+}
+
+function decodePageSlice(buffer: Buffer, start: number, end: number, hasInvalidUtf8: boolean): string {
+	if (start >= end) return "";
+	if (!hasInvalidUtf8) return SHARED_UTF8_DECODER.decode(buffer.subarray(start, end));
+	let output = "";
+	let runStart = start;
+	let pos = start;
+	while (pos < end) {
+		const b = buffer[pos] as number;
+		const n = utf8CharWidth(buffer, pos);
+		if (b >= 0x80 && n === 1) {
+			if (pos > runStart) output += SHARED_UTF8_DECODER.decode(buffer.subarray(runStart, pos));
+			output += "\uFFFD";
+			pos += 1;
+			runStart = pos;
+		} else {
+			pos += n;
+		}
+	}
+	if (runStart < end) output += SHARED_UTF8_DECODER.decode(buffer.subarray(runStart, end));
+	return output;
+}
 const PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 const UNPROTECTED = "CODING_COMMAND_CUSTODY_UNPROTECTED";
 const INVALID = "CODING_COMMAND_CUSTODY_INVALID";
 const FINAL: readonly string[] = ["succeeded", "failed", "cancelled", "unconfirmed", "machine_stopped"];
 
-/** One command at a time per custody and command, across every transport of this process: the runtime builds a
- * transport per request. */
 const LOCKS = new Map<string, Promise<void>>();
 async function locked<T>(key: string, work: () => Promise<T>): Promise<T> {
 	const run = (LOCKS.get(key) ?? Promise.resolve()).then(work);
@@ -73,7 +122,6 @@ async function locked<T>(key: string, work: () => Promise<T>): Promise<T> {
 	}
 }
 
-/** `request.json`: the command as it was first started. Linked once. */
 interface Request {
 	readonly schema: "qorpera.coding-host-command/v1";
 	readonly workerId: string;
@@ -83,11 +131,8 @@ interface Request {
 	readonly timeoutMs: number | null;
 	readonly limitBytes: number;
 	readonly turn: number;
-	/** The machine the command was started on: the session's custody stays with it when it moves to another. */
 	readonly machineId: string;
-	/** The machine's LXD start the command was started under. */
 	readonly startOperationId: string;
-	/** The rebuild that gave the machine the disk the command was started on, null for the disk it was made with. */
 	readonly diskOperationId: string | null;
 }
 const REQUEST_KEYS = [
@@ -104,24 +149,15 @@ const REQUEST_KEYS = [
 	"diskOperationId",
 ];
 
-/** `progress.json`: how far the host kept the command's output. Replaced whole. */
 interface Progress {
 	readonly schema: "qorpera.coding-host-command-progress/v1";
-	/** The guest's byte offset the next pull starts at: every byte before it is kept, masked, or counted lost. */
 	readonly raw: number;
-	/** The mask's state at `raw` (`CodingCommandSecretMask.masked`): the bytes from there that the kept `***` already
-	 * covers, or `null` when the kept output doesn't end in one. */
 	readonly masked: number | null;
-	/** The bytes of output.log, all kept. */
 	readonly logBytes: number;
-	/** The guest's bytes lost before the host kept them. */
 	readonly gapBytes: number;
 	readonly limitReached: boolean;
-	/** The guest has the command. */
 	readonly acknowledged: boolean;
-	/** A cancel was asked for. */
 	readonly cancelled: boolean;
-	/** The guest's end when last seen. */
 	readonly end: number;
 }
 const PROGRESS_KEYS = [
@@ -147,8 +183,6 @@ const NO_PROGRESS: Progress = Object.freeze({
 	end: 0,
 });
 
-/** `outcome.json`: how the command ended, kept once all its output was. Linked once; from then on nothing asks the
- * guest about the command. */
 interface Outcome {
 	readonly schema: "qorpera.coding-host-command-outcome/v1";
 	readonly state: Final;
@@ -171,11 +205,7 @@ function custodyRecord<T>(
 ): T {
 	let value: Record<string, unknown>;
 	try {
-		value = parseClosedRecord(
-			JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes)),
-			"coding host command",
-			keys,
-		);
+		value = parseClosedRecord(JSON.parse(SHARED_FATAL_UTF8_DECODER.decode(bytes)), "coding host command", keys);
 	} catch {
 		throw new Error(INVALID);
 	}
@@ -232,8 +262,6 @@ const outcomeOf = (bytes: Buffer) =>
 const euid = () => process.geteuid?.() ?? -1;
 const errno = (error: unknown) => (error as NodeJS.ErrnoException | undefined)?.code;
 
-/** A folder of the executor's alone: its own, mode exactly 0700. The custody root above it only needs to be the
- * executor's with no group or other write. */
 async function assertFolder(path: string, exact: boolean): Promise<void> {
 	const stat = await lstat(path);
 	if (
@@ -250,7 +278,6 @@ async function makeFolder(path: string): Promise<void> {
 	await assertFolder(path, true);
 }
 
-/** A kept file, opened without following a link: one link, the executor's, of exactly `mode`. */
 async function openKept(path: string, flags: number, mode: number): Promise<FileHandle | undefined> {
 	let handle: FileHandle;
 	try {
@@ -293,7 +320,6 @@ async function syncFolder(path: string): Promise<void> {
 		await handle.close();
 	}
 }
-/** Writes `.<name>.new` whole and synced. */
 async function writeTemporary(folder: string, name: string, text: string, mode: number): Promise<string> {
 	const path = `${folder}/.${name}.new`;
 	const handle = await open(
@@ -310,7 +336,6 @@ async function writeTemporary(folder: string, name: string, text: string, mode: 
 	}
 	return path;
 }
-/** Links a record into place once: false when one is there already. */
 async function linkOnce(folder: string, name: string, value: object): Promise<boolean> {
 	const temporary = await writeTemporary(folder, name, `${JSON.stringify(value)}\n`, 0o400);
 	let linked = true;
@@ -329,7 +354,6 @@ async function replace(folder: string, name: string, value: object): Promise<voi
 	await rename(await writeTemporary(folder, name, `${JSON.stringify(value)}\n`, 0o600), `${folder}/${name}`);
 	await syncFolder(folder);
 }
-/** A call that stopped half way leaves its temporary file; the next call under the lock removes it. */
 async function sweep(folder: string): Promise<void> {
 	for (const name of ["request.json", "progress.json", "outcome.json"])
 		await unlink(`${folder}/.${name}.new`).catch((error: unknown) => {
@@ -337,7 +361,6 @@ async function sweep(folder: string): Promise<void> {
 		});
 }
 
-/** Puts `bytes` at `at` in output.log and cuts the file there, so a call that stopped half way leaves nothing. */
 async function keepOutput(folder: string, at: number, bytes: Buffer): Promise<void> {
 	const path = `${folder}/output.log`;
 	let handle: FileHandle | undefined;
@@ -367,9 +390,6 @@ async function keepOutput(folder: string, at: number, bytes: Buffer): Promise<vo
 	}
 }
 
-/** A page of output.log, as the runtime's readCodingCommandLog pages a command's log: raw-byte offsets, at most
- * `limit` bytes of UTF-8 output and PAGE_ESCAPED_BYTES of it escaped, and a page that never ends inside a character
- * while more may follow. The log is the first `progress.logBytes` bytes of the file. */
 async function readPage(
 	folder: string,
 	progress: Progress,
@@ -396,65 +416,66 @@ async function readPage(
 			await handle.close();
 		}
 	}
-	const width = (index: number): number => {
-		const b = buffer[index];
-		const n = b < 128 ? 1 : b >= 194 && b <= 223 ? 2 : b >= 224 && b <= 239 ? 3 : b >= 240 && b <= 244 ? 4 : 1;
-		if (index + n > buffer.length) return 1;
-		for (let j = 1; j < n; j++) if ((buffer[index + j] & 192) !== 128) return 1;
-		if (
-			(b === 224 && buffer[index + 1] < 160) ||
-			(b === 237 && buffer[index + 1] > 159) ||
-			(b === 240 && buffer[index + 1] < 144) ||
-			(b === 244 && buffer[index + 1] > 143)
-		)
-			return 1;
-		return n;
-	};
 	for (let i = 0; i < offset - base; i++) {
-		const n = width(i);
+		const n = utf8CharWidth(buffer, i);
 		if (i + n > offset - base) {
 			if (!read.tail) throw new Error("CODING_LOG_OFFSET_SPLITS_UTF8");
 			offset = base + i + n;
 			break;
 		}
 	}
-	let cursor = offset - base,
-		bytes = 0,
-		escapedBytes = 0,
-		output = "";
-	const tailParts: { rawBytes: number; text: string; bytes: number; escapedBytes: number }[] = [];
+	let sliceStart = offset - base;
+	let cursor = sliceStart;
+	let bytes = 0;
+	let escapedBytes = 0;
+	let hasInvalidUtf8 = false;
 	while (cursor < buffer.length) {
-		const lead = buffer[cursor],
-			expected =
-				lead >= 194 && lead <= 223 ? 2 : lead >= 224 && lead <= 239 ? 3 : lead >= 240 && lead <= 244 ? 4 : 1;
-		// While more may follow, a character the log has only the start of waits for the rest.
-		if (
-			!terminal &&
-			!limitReached &&
-			base + cursor + expected > totalBytes &&
-			buffer.subarray(cursor + 1).every((b) => (b & 192) === 128)
-		)
-			break;
-		const n = width(cursor),
-			part = new TextDecoder("utf8", { ignoreBOM: true }).decode(buffer.subarray(cursor, cursor + n)),
-			size = Buffer.byteLength(part),
-			escapedSize = Buffer.byteLength(JSON.stringify(part)) - 2;
+		const lead = buffer[cursor] as number;
+		if (lead >= 0xc2 && lead <= 0xf4 && !terminal && !limitReached) {
+			const expected = lead <= 0xdf ? 2 : lead <= 0xef ? 3 : 4;
+			if (base + cursor + expected > totalBytes) {
+				let allContinuation = true;
+				for (let k = cursor + 1; k < buffer.length; k++) {
+					if (((buffer[k] as number) & 0xc0) !== 0x80) {
+						allContinuation = false;
+						break;
+					}
+				}
+				if (allContinuation) break;
+			}
+		}
+		const n = utf8CharWidth(buffer, cursor);
+		let size: number;
+		let escapedSize: number;
+		if (lead < 0x80) {
+			size = 1;
+			escapedSize = JSON_ESCAPED_BYTE_LENGTH[lead] as number;
+		} else if (n > 1) {
+			size = n;
+			escapedSize = n;
+		} else {
+			size = 3;
+			escapedSize = 3;
+			hasInvalidUtf8 = true;
+		}
 		if ((bytes + size > limit || escapedBytes + escapedSize > PAGE_ESCAPED_BYTES) && !read.tail) break;
-		output += part;
 		bytes += size;
 		escapedBytes += escapedSize;
 		cursor += n;
-		if (read.tail) tailParts.push({ rawBytes: n, text: part, bytes: size, escapedBytes: escapedSize });
 	}
-	let removedCharacters = 0;
-	for (const part of tailParts) {
-		if (bytes <= limit && escapedBytes <= PAGE_ESCAPED_BYTES) break;
-		bytes -= part.bytes;
-		escapedBytes -= part.escapedBytes;
-		offset += part.rawBytes;
-		removedCharacters += part.text.length;
+	if (read.tail) {
+		while (sliceStart < cursor && (bytes > limit || escapedBytes > PAGE_ESCAPED_BYTES)) {
+			const lead = buffer[sliceStart] as number;
+			const n = utf8CharWidth(buffer, sliceStart);
+			const size = lead < 0x80 ? 1 : n > 1 ? n : 3;
+			const escapedSize = lead < 0x80 ? (JSON_ESCAPED_BYTE_LENGTH[lead] as number) : size;
+			bytes -= size;
+			escapedBytes -= escapedSize;
+			sliceStart += n;
+			offset += n;
+		}
 	}
-	if (removedCharacters) output = output.slice(removedCharacters);
+	const output = decodePageSlice(buffer, sliceStart, cursor, hasInvalidUtf8);
 	const nextOffset = base + cursor;
 	return {
 		output,
@@ -463,14 +484,11 @@ async function readPage(
 	};
 }
 
-/** How the guest's command ended, as a receipt says it; null while it runs. A command the guest lost ended with the
- * machine when the machine started again since the command did. */
 function finalOf(command: CodingGuestCommand, moved: boolean): Omit<Outcome, "schema"> | null {
 	switch (command.state) {
 		case "running":
 			return null;
 		case "exited": {
-			// A signal ends a shell's command with 128 and the signal's number; one this host doesn't know with 1.
 			const signal = command.exit?.signal ? os.signals[command.exit.signal as keyof typeof os.signals] : undefined;
 			const code = command.exit?.code ?? (signal ? 128 + signal : 1);
 			return code === 0 ? { state: "succeeded", exitCode: 0 } : { state: "failed", exitCode: code };
@@ -484,8 +502,6 @@ function finalOf(command: CodingGuestCommand, moved: boolean): Omit<Outcome, "sc
 	}
 }
 
-/** What a command's process gets besides its secrets: the session user's home, a login's usual names, and the
- * user's own runtime folder with its bus and rootless Docker. Nothing of the guest's is added. */
 function sessionEnvironment(uid: number): Record<string, string> {
 	const user = `qorpera-${uid}`,
 		runtime = `/run/user/${uid}`;
@@ -510,8 +526,6 @@ const absolute = (path: unknown): path is string =>
 	posix.normalize(path) === path &&
 	!path.endsWith("/");
 
-/** A command as the host kept it when it started: its turn and its text, as the executor reports a machine's running
- * commands (5g-6a). Undefined when the host kept no start of it in `custody`. */
 export async function codingFolderKeptCommand(
 	custody: string,
 	workerId: string,
@@ -534,11 +548,6 @@ export async function codingFolderKeptCommand(
 	return { turn, command };
 }
 
-/** A refusal a call met once it read its command's kept start (F3 5g-5): a page past the log's end or inside a
- * character, the guest's answer, the host's own files, the call's budget. Each may tell of a command the call's answer
- * is to show nothing of, which only the command service decides, after its final authorization. So the call answers
- * `receipt`, which shows nothing of the command, and the refusal stands only once the command is shown
- * (`codingCommandExecution`). Its message is the refusal's. */
 export class CodingCommandHeld extends Error {
 	readonly refusal: unknown;
 	readonly receipt: CloudCodingCommandReceipt;
@@ -550,8 +559,6 @@ export class CodingCommandHeld extends Error {
 	}
 }
 
-/** What a held call answers: the command's identity and limit and nothing else, as the command service answers a
- * command it shows nothing of, whatever page was asked (an empty log at offset 0). */
 function heldReceipt(request: Request): CloudCodingCommandReceipt {
 	return parseCloudCodingCommandReceipt({
 		schema: "qorpera.coding-command-result/v2",
@@ -566,7 +573,6 @@ function heldReceipt(request: Request): CloudCodingCommandReceipt {
 	});
 }
 
-/** A call's work once its command's kept start was read, with any refusal held. */
 async function holding(
 	request: Request,
 	work: () => Promise<CloudCodingCommandReceipt>,
@@ -578,16 +584,11 @@ async function holding(
 	}
 }
 
-/** A call's answer, after its last authorization: a held refusal is thrown only then, so a call takes the same steps
- * whatever its work met. */
 function answered(receipt: CloudCodingCommandReceipt | CodingCommandHeld): CloudCodingCommandReceipt {
 	if (receipt instanceof CodingCommandHeld) throw receipt;
 	return receipt;
 }
 
-/** A call on a coding machine's command transport as the command service takes it (`@qorpera/runtime`'s
- * `CloudCodingCommandExecution`): its receipt, and `hidden`, which the service asks once, after its final
- * authorization. A refusal the folder model's transport held stands there, and only for a command it shows. */
 export async function codingCommandExecution(
 	transport: LxdCodingCommandTransport | LxdCodingFolderCommandTransport,
 	commandId: string,
@@ -612,14 +613,10 @@ export async function codingCommandExecution(
 	};
 }
 
-/** The session a turn's commands run in, as the host set it up. */
 export interface LxdCodingFolderCommandSession {
-	/** The session user's ids in the guest. */
 	readonly uid: number;
 	readonly gid: number;
-	/** Where each command starts: the session's worktree in the company folder. */
 	readonly cwd: string;
-	/** The host's own names for the session, such as GIT_CONFIG_*. */
 	readonly environment?: Readonly<Record<string, string>>;
 	readonly allowedSecrets?: readonly string[];
 }
@@ -733,7 +730,6 @@ export class LxdCodingFolderCommandTransport {
 		signal.throwIfAborted();
 	}
 
-	/** The call's work under the command's lock, with the call's budget, in the command's custody folder. */
 	async #within<T>(
 		commandId: string,
 		signal: AbortSignal,
@@ -798,12 +794,8 @@ export class LxdCodingFolderCommandTransport {
 			throw new Error("CODING_COMMAND_INPUT_INVALID");
 		await this.#gate("start", scope, input.commandId, input.inputSha256, signal);
 		const receipt = await this.#within(input.commandId, signal, true, async (folder, budget) => {
-			// A command starts under the start the machine runs now, whenever this transport was made; none while it starts
-			// again.
 			const start = this.#currentStart();
 			if (start === undefined || !isUuid(start)) throw new Error("CODING_MACHINE_START_UNCONFIRMED");
-			// ...and on the disk the machine has now. A rebuild in between changed the start first: the command does not
-			// run under the one read here (below).
 			const disk = await this.#disk(budget);
 			if (disk !== null && !isUuid(disk)) throw new Error("CODING_MACHINE_DISK_UNCONFIRMED");
 			await linkOnce(folder, "request.json", {
@@ -822,8 +814,6 @@ export class LxdCodingFolderCommandTransport {
 			const records = await this.#records(folder, input.commandId);
 			const { request, outcome } = records;
 			let { progress } = records;
-			// The same command again is the same command; another one under its id is refused. (The input is the call's
-			// own, and its hash is in every receipt of the command.)
 			if (
 				request.inputSha256 !== input.inputSha256 ||
 				request.command !== input.command ||
@@ -831,7 +821,6 @@ export class LxdCodingFolderCommandTransport {
 			)
 				throw new Error("CODING_COMMAND_CONFLICT");
 			return holding(request, async () => {
-				// Only on the machine it was first started on: one that started again since may have run it already.
 				if (!outcome && !progress.acknowledged && !progress.cancelled && request.startOperationId === start) {
 					const secrets = await this.#secrets.resolve(this.#secretRequest(input.commandId), budget);
 					const injectedSecrets =
@@ -841,8 +830,6 @@ export class LxdCodingFolderCommandTransport {
 									Object.entries(secrets.environment).filter(([name]) => this.#allowedSecrets?.has(name)),
 								);
 					const { uid, gid, cwd, environment } = this.#session;
-					// Nor once it started again while the secrets were read: the command then ended with the boot it was
-					// started under, before it ran.
 					if (request.startOperationId !== this.#currentStart())
 						return this.#settle(folder, request, progress, outcome, budget, signal, FIRST_PAGE, false);
 					try {
@@ -860,11 +847,8 @@ export class LxdCodingFolderCommandTransport {
 							},
 							budget,
 						);
-						// Only now does this start's environment mask the command's output. A start whose answer was lost, or
-						// that the guest refused, may run with an earlier start's environment.
 						this.#secrets.accepted(this.#secretRequest(input.commandId));
 					} catch (error) {
-						// The guest has the command with another environment, such as a secret's earlier value: it is this one.
 						if (!(error instanceof CodingGuestRefused && error.code === "CODING_GUEST_COMMAND_CONFLICT"))
 							throw error;
 					}
@@ -926,7 +910,6 @@ export class LxdCodingFolderCommandTransport {
 			return holding(request, async () => {
 				let { progress } = records;
 				if (!outcome) {
-					// Kept first, so a start that lands after the cancel is stopped too, when it is next read.
 					if (!progress.cancelled) progress = await this.#save(folder, { ...progress, cancelled: true });
 					await this.#stop(commandId, budget, signal);
 				}
@@ -937,12 +920,6 @@ export class LxdCodingFolderCommandTransport {
 		return answered(receipt);
 	}
 
-	/** Whether a call's receipt shows nothing of its command (F3 5g-5), and as what: `machine_stopped` for one started
-	 * on a disk the machine no longer has, or on another machine, though it ended and nothing asks the machine about it
-	 * any more, as the reads it may hold were cleared with that disk or never were this machine's; `unconfirmed` while
-	 * the machine shows nothing of its commands (`withheld`), or its disk is not known. The command service asks it once,
-	 * after its final authorization, right before it sends the answer. The marks are asked first: a rebuild writes its
-	 * new disk down before SQL clears them, so a call that finds the machine no longer marked finds its new disk after. */
 	async hidden(commandId: string, signal: AbortSignal): Promise<"machine_stopped" | "unconfirmed" | undefined> {
 		if (!isUuid(commandId)) throw new Error("CODING_COMMAND_SCOPE_DIFFERS");
 		return this.#within(commandId, signal, false, async (folder, budget) => {
@@ -1036,14 +1013,12 @@ export class LxdCodingFolderCommandTransport {
 				error.code === "CODING_GUEST_COMMAND_UNKNOWN"
 			)
 				return this.#unknown(folder, progress, moved, budget, signal);
-			// Out of time: what was kept stands.
 			if (budget.aborted) return { progress, shown: "running" };
 			throw error;
 		}
 		if (!command) throw new Error("CODING_GUEST_ANSWER_INVALID");
 		const end = command.end,
 			final = finalOf(command, moved);
-		// A start that landed after its cancel is stopped now.
 		if (progress.cancelled && command.state === "running" && !cancelSent) await this.#stop(commandId, budget, signal);
 		const gap = pages.some((page) => page.gap > 0),
 			pulled = pages.some((page) => page.bytes.length > 0);
@@ -1052,12 +1027,9 @@ export class LxdCodingFolderCommandTransport {
 				progress: await this.#note(folder, progress, { acknowledged: true, end, raw: skip ? at : progress.raw }),
 				shown: "running",
 			};
-		// Held: nothing of the machine's reaches the model until its reads are released (5g-5 restarts a machine whose
-		// reads are left unproven).
 		if (!(await this.#released(budget, signal)))
 			return { progress: await this.#note(folder, progress, { acknowledged: true, end }), shown: "running" };
 		const masks = await this.#secrets.output(this.#secretRequest(commandId), budget);
-		// The guest's offset up to which the kept output's last `***` already covers the bytes.
 		const covered = progress.raw + (progress.masked ?? 0);
 		const caughtUp = at >= end;
 		const kept: Uint8Array[] = [];
@@ -1065,18 +1037,12 @@ export class LxdCodingFolderCommandTransport {
 			pending = 0,
 			masked: number | null = null;
 		if (!masks) {
-			// The values the command runs with are not known here (an executor before this one started it, or the guest
-			// did not take this start): nothing more of its output is kept, and what it printed is counted lost. Past the
-			// limit nothing more is kept anyway.
 			if (!skip) gapBytes += Math.max(0, at - covered);
 		} else {
 			let mask = masks();
-			// The pull starts with the bytes the last one's mask held back, so this mask takes over from that one there.
 			mask.resume(progress.masked);
 			for (const page of pages) {
 				if (page.gap) {
-					// The tail the mask held back may start a secret whose rest was lost: it is lost with the gap, and the
-					// mask starts again after it. Bytes past the gap that the kept `***` already covers stay behind it.
 					gapBytes += mask.pending();
 					mask = masks();
 					if (covered > page.offset) mask.resume(covered - page.offset);
@@ -1092,13 +1058,9 @@ export class LxdCodingFolderCommandTransport {
 				masked = null;
 			}
 		}
-		// Bytes the mask still holds are pulled again next time, with what follows them.
 		const bytes = Buffer.concat(kept),
 			room = request.limitBytes - progress.logBytes,
 			full = bytes.length > room;
-		// A restart writes the command's boot down as dropped before the machine's boundary answers released again, and a
-		// rebuild its new disk, and this call may have begun before either: both are read again now. Either keeps nothing
-		// of what was pulled, which is counted lost.
 		if (!(await this.#hasDisk(request, budget)) || (await this.#dropped(request.startOperationId, budget)))
 			return this.#unknown(
 				folder,
@@ -1124,9 +1086,6 @@ export class LxdCodingFolderCommandTransport {
 		return { progress: next, outcome, shown: outcome.state };
 	}
 
-	/** The guest has no record of the command: its start hasn't landed, or the session's records went with the session
-	 * or with the machine. Or its record is not to be read: the boot it ran in may have been served a read that went
-	 * unreleased (F3 5g-5). Bytes it printed that the host didn't keep are counted lost. */
 	async #unknown(
 		folder: string,
 		progress: Progress,
@@ -1134,16 +1093,11 @@ export class LxdCodingFolderCommandTransport {
 		budget: AbortSignal,
 		signal: AbortSignal,
 	): Promise<{ progress: Progress; outcome?: Outcome; shown: State }> {
-		// That the guest has no such command is the guest's word, as its output and its end are: none of it reaches the
-		// model until the machine's reads are released. Until then the command shows running.
 		if (!(await this.#released(budget, signal))) return { progress, shown: "running" };
-		// A start may still land.
 		if (!progress.acknowledged && !moved)
 			return { progress, shown: progress.cancelled ? "cancelled" : "unconfirmed" };
 		const state: Final =
 			!progress.acknowledged && progress.cancelled ? "cancelled" : moved ? "machine_stopped" : "unconfirmed";
-		// Past the limit nothing more would have been kept anyway. The bytes counted lost are passed over with the count,
-		// so a call that stops before the outcome is linked doesn't count them again.
 		const lost = progress.limitReached ? 0 : Math.max(0, progress.end - progress.raw);
 		const next = await this.#note(
 			folder,
@@ -1168,9 +1122,6 @@ export class LxdCodingFolderCommandTransport {
 		return !(await this.#withholds(budget, signal));
 	}
 
-	/** Whether the command was started on a disk the machine no longer has, or on another machine's (`machine_stopped`),
-	 * or the disk it has is not known (`unconfirmed`: no answer, or one that names no rebuild); undefined while it has
-	 * the command's. */
 	async #replaced(
 		request: Request,
 		budget: AbortSignal,
@@ -1188,12 +1139,10 @@ export class LxdCodingFolderCommandTransport {
 		return disk === request.diskOperationId ? undefined : "machine_stopped";
 	}
 
-	/** Whether the machine has the disk the command was started on: it is the same machine, and not rebuilt since. */
 	async #hasDisk(request: Request, budget: AbortSignal): Promise<boolean> {
 		return request.machineId === this.#machineId && (await this.#disk(budget)) === request.diskOperationId;
 	}
 
-	/** Whether the machine shows nothing of its commands now. No answer withholds. */
 	async #withholds(budget: AbortSignal, signal: AbortSignal): Promise<boolean> {
 		try {
 			return await this.#withheld(budget);
@@ -1203,7 +1152,6 @@ export class LxdCodingFolderCommandTransport {
 		}
 	}
 
-	/** Asks the guest to stop the command. One it doesn't have has nothing to stop. */
 	async #stop(commandId: string, budget: AbortSignal, signal: AbortSignal): Promise<void> {
 		try {
 			await this.#guest.cancel(
@@ -1231,7 +1179,6 @@ export class LxdCodingFolderCommandTransport {
 		await replace(folder, "progress.json", progress);
 		return progress;
 	}
-	/** Saves a change, if it changes anything. */
 	async #note(folder: string, progress: Progress, change: Partial<Progress>): Promise<Progress> {
 		const next: Progress = { ...progress, ...change };
 		return PROGRESS_KEYS.every((key) => next[key as keyof Progress] === progress[key as keyof Progress])

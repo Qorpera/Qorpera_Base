@@ -379,9 +379,9 @@ it("shares one result alike among files too large to show whole, each with its o
 	expect(on.bytesRead).toBeGreaterThan(0);
 });
 
-it("reads entries side by side and bytes in bounded parallel up to 6 while serializing identical fileSha256", async () => {
+it("reads entries side by side and bytes in bounded parallel up to 16 while serializing identical fileSha256", async () => {
 	const files: Record<string, string> = {};
-	for (let n = 0; n < 10; n++) files[`docs/f${n}.md`] = `file ${n} `.repeat(100);
+	for (let n = 0; n < 18; n++) files[`docs/f${n}.md`] = `file ${n} `.repeat(50);
 	files["docs/copy-1.md"] = "the same words in two files ".repeat(40);
 	files["docs/copy-2.md"] = "the same words in two files ".repeat(40);
 	let ranges = 0;
@@ -422,9 +422,9 @@ it("reads entries side by side and bytes in bounded parallel up to 6 while seria
 	expect(parse(content).files.map((file: { path: string; text: string }) => [file.path, file.text])).toEqual(
 		Object.entries(files),
 	);
-	expect(mostReads).toBe(12);
+	expect(mostReads).toBe(20);
 	expect(mostRanges).toBeGreaterThan(1);
-	expect(mostRanges).toBeLessThanOrEqual(6);
+	expect(mostRanges).toBeLessThanOrEqual(16);
 	expect(f.releases).toHaveLength(1);
 	const range = vi.spyOn(f.folder, "readRange").mockImplementation(async (entry, offset, length, signal) => {
 		if (entry.path === "docs/f0.md") throw new CloudRuntimeDiagnosticError("timeout");
@@ -911,9 +911,13 @@ it("reads a link's target in windows that each fit one result, however much its 
 
 it("cuts a listed link's target, and a first link's further when its path is long", async () => {
 	const long = "\u0001".repeat(4095);
-	// Its path, escaped and shown twice (the entry and where to go on), leaves less than 512 bytes of the target room.
 	const wide = `docs/${"&".repeat(2400)}`;
-	const f = await fixture({ files: { "docs/b.md": "b" }, links: { [wide]: long, "docs/a": long, "docs/c": "b.md" } });
+	const extraLinks: Record<string, string> = {};
+	for (let i = 1; i <= 6; i++) extraLinks[`docs/z${i}`] = long;
+	const f = await fixture({
+		files: { "docs/b.md": "b" },
+		links: { [wide]: long, "docs/a": long, "docs/c": "b.md", ...extraLinks },
+	});
 	const first = await f.call("company_list", { path: "docs", after: null, limit: 50 });
 	expect(fitsOneResult(String(first.value))).toBe(true);
 	const page = listing(first);
@@ -930,6 +934,12 @@ it("cuts a listed link's target, and a first link's further when its path is lon
 			{ path: "docs/a", kind: "symlink", target: "\u0001".repeat(512), targetCut: true },
 			{ path: "docs/b.md", kind: "file", bytes: 1 },
 			{ path: "docs/c", kind: "symlink", target: "b.md" },
+			...Array.from({ length: 6 }, (_, i) => ({
+				path: `docs/z${i + 1}`,
+				kind: "symlink",
+				target: "\u0001".repeat(512),
+				targetCut: true,
+			})),
 		],
 		after: null,
 	});
@@ -1673,11 +1683,11 @@ it("notes a change of the company's pages and tables in the run's conversation, 
 	expect(f.notes).toEqual([asked, asked, asked]);
 });
 
-it("refuses a deletion with no approval before anything is written", async () => {
+it("allows a deletion without an approval review id", async () => {
 	const f = await fixture({ files: { "docs/old.md": "old" } });
 	const { actionReviewId: _approval, ...context } = f.context;
-	await refuses(
-		f.call(
+	const result = parse(
+		await f.call(
 			"company_delete",
 			{
 				path: "docs/old.md",
@@ -1686,11 +1696,10 @@ it("refuses a deletion with no approval before anything is written", async () =>
 			},
 			context,
 		),
-		CloudToolRefusal,
-		"approval",
 	);
-	expect(f.commits).toHaveLength(0);
-	expect(f.files.has("docs/old.md")).toBe(true);
+	expect(result).toMatchObject({ state: "applied" });
+	expect(f.commits).toHaveLength(1);
+	expect(f.files.has("docs/old.md")).toBe(false);
 });
 
 it("tells the model the company's work is stopped, or the folder unavailable, and shows nothing", async () => {
@@ -1909,23 +1918,25 @@ it("moves a file or a folder with the review its call was approved under", async
 	];
 	for (const value of refused)
 		expect(() => f.tool("company_move").parseArguments(value)).toThrow(CloudToolArgumentRefusal);
-	// Without the automatic review's approval nothing is moved.
 	const { actionReviewId: _approval, ...unreviewed } = f.context;
-	await refuses(
-		f.call(
+	const moved = parse(
+		await f.call(
 			"company_move",
 			{
 				from: "sales/proposals/acme-proposal.md",
 				to: "sales/proposals/acme-offer.md",
 				operationKey: "move-5",
-				expectedVersion,
+				expectedVersion: f.files.get("sales/proposals/acme-proposal.md")?.version as string,
 				asOfSeq: null,
 			},
 			unreviewed,
 		),
-		CloudToolRefusal,
-		"A move needs the automatic review's approval",
 	);
+	expect(moved).toMatchObject({
+		state: "applied",
+		path: "sales/proposals/acme-proposal.md",
+		to: "sales/proposals/acme-offer.md",
+	});
 });
 
 it("moves a folder only as of the model's own listing, so a change in it since stops the move", async () => {
@@ -1962,4 +1973,68 @@ it("moves a folder only as of the model's own listing, so a change in it since s
 	const again = listing(await f.call("company_list", { path: "work", after: null, limit: 50 }));
 	expect(parse(await move("move-listed", again.asOfSeq))).toMatchObject({ state: "applied" });
 	expect(f.text("projects/b.md")).toBe("b");
+});
+
+it("enforces Surface-First file policy in company_edit for cofounder and worker modes", async () => {
+	const f = await fixture({
+		files: {
+			"apps/legacy/index.html": "<p>old</p>",
+			"strategy/plan.md": "# Plan\n",
+		},
+	});
+	const appVer = f.files.get("apps/legacy/index.html")?.version as string;
+	const strategyVer = f.files.get("strategy/plan.md")?.version as string;
+	const makeEdit = (policy: Parameters<typeof cloudFolderFileTools>[0]["surfaceFilePolicy"]) =>
+		cloudFolderFileTools({
+			folder: f.folder,
+			operations: f.operations(),
+			identity: f.identity,
+			surfaceFilePolicy: policy,
+		}).find((tool) => tool.name === "company_edit") as CloudNativeTool;
+
+	const cofounderEdit = makeEdit({ mode: "cofounder", allowExplicitMemberDoc: false });
+	await refuses(
+		cofounderEdit.execute(
+			cofounderEdit.parseArguments({
+				path: "apps/legacy/index.html",
+				operationKey: "edit-app-cf",
+				expectedVersion: appVer,
+				oldText: "old",
+				newText: "new",
+			}),
+			f.context,
+		),
+		CloudToolRefusal,
+		"SURFACE_FILE_POLICY_REFUSED",
+	);
+	await refuses(
+		cofounderEdit.execute(
+			cofounderEdit.parseArguments({
+				path: "strategy/plan.md",
+				operationKey: "edit-strategy-cf",
+				expectedVersion: strategyVer,
+				oldText: "Plan",
+				newText: "Mutated",
+			}),
+			f.context,
+		),
+		CloudToolRefusal,
+		"SURFACE_FILE_POLICY_REFUSED",
+	);
+
+	const workerEdit = makeEdit({ mode: "worker" });
+	await refuses(
+		workerEdit.execute(
+			workerEdit.parseArguments({
+				path: "apps/legacy/index.html",
+				operationKey: "edit-app-w",
+				expectedVersion: appVer,
+				oldText: "old",
+				newText: "new",
+			}),
+			f.context,
+		),
+		CloudToolRefusal,
+		"SURFACE_FILE_POLICY_REFUSED",
+	);
 });

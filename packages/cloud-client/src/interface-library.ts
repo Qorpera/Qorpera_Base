@@ -1,110 +1,5 @@
-/** Qorpera's library of interfaces (RUNTIME-INTERFACES.md §8): the files of Mailbox and Members with the areas table,
- * which the platform copies into a new company's folder (step I6) and the web draws its two pages from. Pulse, its
- * numbers table and the cards table are no longer seeded (Jonas, 21 October 2026; the 2026-10-17 scope reset): they
- * stay here as examples of the format, which tests read. Every file parses with ./interfaces.ts; the tests hold them to
- * it. The ids are the library's; a copy gets fresh ones (`interfaceLibraryFiles`). */
-
 import { osPath } from "./company-state-shared.ts";
 import { writeInterfaceOrderFile } from "./interfaces.ts";
-
-export const PULSE_INTERFACE = `# QorperaOS/interfaces/pulse/interface.toml
-format = "qorpera.interface/v0"
-
-[interface]
-id = "5b0e7c52-2f4e-4c1e-9d0a-7f3c1a9e6b21"
-name = "Pulse"
-about = "Everything happening in the company now: what needs you, the numbers, the work and what's next."
-emblem = "pulse"
-colour = "coral"
-main = true
-status = "active"
-
-[template]
-from = "qorpera/pulse"
-version = "1.0.0"
-
-[access]
-members = "all"
-agents = "all"
-edit = "anyone"
-
-[[view]]
-name = "Now"
-
-[[view.block]]
-kind = "text"
-from = "vision"
-show = "first-paragraph"
-
-[[view.block]]
-kind = "list"
-title = "Needs you"
-from = "waiting"
-layout = "cards"
-line = "{title}"
-limit = 4
-buttons = ["answer"]
-
-[[view.block]]
-kind = "numbers"
-title = "The numbers"
-from = "table:numbers"
-latest_by = "number"
-value = "value"
-target = "target"
-trend = { over = "at", weeks = 12 }
-opens = "number"
-
-[[view.block]]
-kind = "list"
-title = "Working now"
-from = "working"
-line = "{what}"
-figure = "agent"
-width = "half"
-
-[[view.block]]
-kind = "list"
-title = "What happened"
-from = "activity"
-line = "{line}"
-since = "today"
-order = "-at"
-width = "half"
-
-[[view.block]]
-kind = "list"
-title = "The work"
-from = "todos"
-line = "{title}"
-figure = "agent"
-status = "status"
-where = { status = ["open", "blocked"] }
-order = "-updated"
-limit = 5
-width = "half"
-
-[[view.block]]
-kind = "calendar"
-title = "Coming up"
-from = ["routines", "human_tasks"]
-days = 14
-width = "half"
-
-[[view.block]]
-id = "number"
-kind = "detail"
-from = "table:numbers"
-chart = { x = "at", y = "value", target = "target", weeks = 12 }
-buttons = ["ask-keeper"]
-
-[[button]]
-id = "ask-keeper"
-verb = "message"
-label = "Ask {kept_by} about it"
-to = "{kept_by}"
-text = "About {number}: "
-`;
 
 export const NUMBERS_TABLE = `# QorperaOS/tables/numbers/table.toml (rows in QorperaOS/tables/numbers/rows.csv)
 format = "qorpera.table/v0"
@@ -399,22 +294,17 @@ export interface InterfaceLibraryEntry {
 	readonly tables: Readonly<Record<string, string>>;
 }
 
-/** The two pages a company may show, in the Interfaces tab's order, each with the tables a new company gets for it.
- * Members still names the cards table, which the web leaves out of the page; no company is seeded with it. */
 export const INTERFACE_LIBRARY: readonly InterfaceLibraryEntry[] = Object.freeze<InterfaceLibraryEntry[]>([
 	{ name: "mailbox", interface: MAILBOX_INTERFACE, tables: {} },
 	{ name: "members", interface: MEMBERS_INTERFACE, tables: { areas: AREAS_TABLE } },
 ]);
 
-/** The header line each table's rows file starts with. */
 function rowsHeader(table: string): string {
 	const names: string[] = [];
 	for (const match of table.matchAll(/^\[\[column\]\]\nname = "([a-z][a-z0-9_]*)"$/gm)) names.push(match[1] ?? "");
 	return `${names.join(",")}\n`;
 }
 
-/** The files a new company gets (path → text): each interface and table with fresh ids, empty rows files, and
- * `QorperaOS/interfaces/order.md`. `newId` makes a uuid. */
 export function interfaceLibraryFiles(newId: () => string): Record<string, string> {
 	const files: Record<string, string> = {};
 	const order: string[] = [];

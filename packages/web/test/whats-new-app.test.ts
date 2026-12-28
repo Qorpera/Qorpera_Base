@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mountApplication } from "../src/app/application.ts";
 import { type Cloud, CloudRpcError } from "../src/cloud/client.ts";
 import { fixture, profileA, session, settle, team, timestamp, userA, userB } from "./fixtures.ts";
+import "./register-lazy.ts";
 
 /* What's new in the app (own code storage step 4): the read for the apps drawer's entry when the company opens and
  * when the window gets focus, a cloud without it (or one that refuses the member) showing no entry, and the page at
@@ -90,7 +91,11 @@ const reads = (cloud: Cloud) =>
 describe("What's new in the app", () => {
 	it("reads it when the company opens, shows its entry with what is ready, and its page at its address", async () => {
 		const f = await mount(`#/c/${profileA.profileId}/whats-new`, () => read);
-		expect(reads(f.cloud)[0]).toEqual(["qorpera_list_code_releases", { p_profile_id: profileA.profileId }]);
+		expect(reads(f.cloud)[0]).toEqual([
+			"qorpera_list_code_releases",
+			{ p_profile_id: profileA.profileId },
+			expect.any(AbortSignal),
+		]);
 		expect(entry(f.root)?.querySelector(".rail-count")?.textContent).toBe("2");
 		expect(entry(f.root)?.getAttribute("aria-current")).toBe("page");
 		const page = f.root.querySelector<HTMLElement>(".page.whats-new-page")!;
@@ -149,12 +154,16 @@ describe("What's new in the app", () => {
 		expect(open).toHaveBeenCalledWith("about:blank", "_blank");
 		expect(tab.opener).toBeNull();
 		await draw();
-		expect(vi.mocked(f.cloud.rpc)).toHaveBeenCalledWith("qorpera_open_site_preview", {
-			p_profile_id: profileA.profileId,
-			p_owner: "qorpera",
-			p_name: "wristband-shop",
-			p_change: 17,
-		});
+		expect(vi.mocked(f.cloud.rpc)).toHaveBeenCalledWith(
+			"qorpera_open_site_preview",
+			{
+				p_profile_id: profileA.profileId,
+				p_owner: "qorpera",
+				p_name: "wristband-shop",
+				p_change: 17,
+			},
+			expect.any(AbortSignal),
+		);
 		expect(tab.location.replace).toHaveBeenCalledWith(link);
 		expect(tab.close).not.toHaveBeenCalled();
 		expect(document.documentElement.outerHTML).not.toContain(ticket);

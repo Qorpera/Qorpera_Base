@@ -2,6 +2,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CompanyController, type ConversationState } from "../src/app/company.ts";
+import { MissionsStore } from "../src/app/missions-store.ts";
 import type { OpenQuestions, OpenQuestionsState } from "../src/app/open-questions.ts";
 import { Store } from "../src/app/state.ts";
 import { ConversationView } from "../src/app/views/conversation.ts";
@@ -12,6 +13,7 @@ import type { OpenQuestion } from "../src/cloud/open-questions.ts";
 import { actionReviewCard } from "../src/cloud/review-rules.ts";
 import type { TranscriptCard, TranscriptInteraction, TranscriptItem } from "../src/cloud/transcript.ts";
 import { fixture, id, profileA, session, settle, staff, team, userA } from "./fixtures.ts";
+import { makeMission, missionClient } from "./helpers/mission.ts";
 
 const card: TranscriptInteraction = {
 	kind: "interaction",
@@ -46,7 +48,7 @@ afterEach(() => {
 	sessionStorage.clear();
 });
 
-function setup(cofounder: boolean) {
+function setup(cofounder: boolean, missions?: MissionsStore) {
 	const f = fixture();
 	const company = new CompanyController(f.api, profileA, userA.id);
 	vi.spyOn(company, "loadConversation").mockResolvedValue();
@@ -62,9 +64,12 @@ function setup(cofounder: boolean) {
 		unavailable: false,
 	});
 	const stopped = vi.fn();
+	const openSurface = vi.fn();
 	const answered = vi.fn(async () => {});
 	const approved = vi.fn(async () => {});
 	const decisions: QuestionDockHost = {
+		missions,
+		openSurface,
 		questions: {
 			store,
 			watch: () => stopped,
@@ -79,6 +84,7 @@ function setup(cofounder: boolean) {
 			unsettledDrafts: () => [],
 			conversationState: (sessionId: string) => company.conversations.get(sessionId)?.get(),
 			mayVote: () => true,
+			canAnswer: () => store.get().hasLogin,
 			viewerId: userA.id,
 			loadDraft: async () => ({
 				from: "jonas@mywave.test",
@@ -90,7 +96,9 @@ function setup(cofounder: boolean) {
 		memberName: () => "Jonas",
 		conversation: (sessionId) => company.conversation(sessionId, false) as Store<ConversationState>,
 	};
-	const view = new ConversationView(company, session.sessionId, { decisions });
+	const view = new ConversationView(company, session.sessionId, {
+		decisions,
+	});
 	document.body.append(view.el);
 	dispose = () => {
 		view.dispose();
@@ -104,7 +112,7 @@ function setup(cofounder: boolean) {
 		company.conversation(session.sessionId).set({
 			projection: { items: [{ ...card, answerFailed: true }], hiddenCount: 0, lastSequence: 1 },
 		});
-	return { view, company, store, stopped, answered, approved, reopen, show };
+	return { view, openSurface, company, store, stopped, answered, approved, reopen, show };
 }
 
 function waitingApproval(f: ReturnType<typeof setup>, reviewId: string): TranscriptCard {
@@ -353,6 +361,129 @@ describe("open decisions in the Co-Founder's chat", () => {
 		runId: id(500 + n),
 		wokenBy: "agent",
 		createdAt: `2026-09-05T10:0${n}:00Z`,
+	});
+	it("asks once for a verified outcome, binds approval to the review and warns before publishing", async () => {
+		vi.useFakeTimers();
+		const ac = new AbortController();
+		const ready = makeMission({ profileId: profileA.profileId });
+		const updated = {
+			...ready,
+			reviewToken: "b".repeat(64),
+			tasks: ready.tasks.map((task) => ({ ...task, autoPublish: task.taskKey === "web" })),
+		};
+		const client = missionClient(ready);
+		client.listMissions.mockResolvedValueOnce([{ ...ready, status: "active" }]);
+		const missions = new MissionsStore(ready.profileId, client, ac.signal);
+		missions.setAccess(true, true);
+		const f = setup(true, missions);
+		try {
+			f.store.set({ questions: [], decisions: [] });
+			f.show([update(2, "Checkout is being updated.")]);
+			await settle();
+			const dock = f.view.el.querySelector<HTMLElement>(".decision-dock")!;
+			const primary = () => dock.querySelector<HTMLButtonElement>(".decision-actions .btn-primary");
+			expect(dock.hidden).toBe(true);
+			expect(f.view.el.textContent).not.toContain(ready.title);
+			await missions.refresh();
+			await vi.advanceTimersByTimeAsync(SETTLE_MS + 1);
+			expect(dock.querySelectorAll(".decision-stage .auth-card")).toHaveLength(1);
+			expect(dock.querySelector(".decision-surface-strip")).toBeNull();
+			expect(f.view.el.querySelector(".messages")?.textContent).not.toContain(ready.title);
+			expect(dock.textContent).toContain(ready.title);
+			expect(dock.textContent).not.toMatch(/mission|agent|tasks|orderId|checkout endpoint/i);
+			expect(primary()?.textContent).toBe("Review changes");
+			primary()!.click();
+			const links = [...dock.querySelectorAll<HTMLButtonElement>(".interaction-options [aria-label^=Review]")];
+			expect(links.map((link) => link.textContent)).toEqual(["Backend API", "Customer Web"]);
+			primary()!.click();
+			expect(client.shipMission).not.toHaveBeenCalled();
+			await vi.advanceTimersByTimeAsync(SETTLE_MS + 1);
+			links[1]!.click();
+			expect(f.openSurface).toHaveBeenCalledWith("customer-web", "99999999-9999-4999-8999-999999999999");
+			expect(client.shipMission).not.toHaveBeenCalled();
+			const prior = primary()!;
+			expect(prior.textContent).toBe("Approve changes");
+			client.shipMission.mockRejectedValueOnce(new Error("Mission approval changed"));
+			client.getMission.mockResolvedValueOnce(updated);
+			prior.click();
+			prior.click();
+			await settle();
+			expect(client.shipMission).toHaveBeenCalledTimes(1);
+			expect(client.shipMission).toHaveBeenCalledWith(ready.id, ready.reviewToken, expect.any(AbortSignal));
+			expect(dock.querySelector("[role=alert]")?.textContent).toContain("Review them again");
+			expect(dock.textContent).not.toContain("Mission");
+			expect(dock.textContent).toContain("Approval also publishes changes on Customer Web.");
+			expect(primary()?.textContent).toBe("Review changes");
+			prior.click();
+			primary()!.click();
+			expect(client.shipMission).toHaveBeenCalledTimes(1);
+			expect(primary()?.textContent).toBe("Approve and publish");
+			await vi.advanceTimersByTimeAsync(SETTLE_MS + 1);
+			primary()!.click();
+			await settle();
+			expect(client.shipMission).toHaveBeenCalledTimes(2);
+			expect(client.shipMission).toHaveBeenLastCalledWith(ready.id, updated.reviewToken, expect.any(AbortSignal));
+			expect(dock.hidden).toBe(true);
+			expect(f.view.el.textContent).not.toContain(ready.title);
+		} finally {
+			ac.abort();
+			vi.useRealTimers();
+		}
+	});
+
+	it("uses the same decision tabs as questions and lets the member defer without approving", async () => {
+		const ac = new AbortController();
+		const ready = makeMission({ profileId: profileA.profileId });
+		const client = missionClient(ready);
+		const missions = new MissionsStore(ready.profileId, client, ac.signal);
+		missions.setAccess(true, true);
+		try {
+			const f = setup(true, missions);
+			await settle();
+			const dock = f.view.el.querySelector<HTMLElement>(".decision-dock")!;
+			const stage = dock.querySelector(".decision-stage")!;
+			const tabs = dock.querySelector(".decision-tabs")!;
+			expect(stage.querySelector(".interaction-title")?.textContent).toBe(card.request.title);
+			expect(stage.textContent).not.toContain(ready.title);
+			expect(tabs.querySelectorAll("[role=tab]")).toHaveLength(2);
+			tabs.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+			expect(stage.querySelectorAll(".decision-card")).toHaveLength(1);
+			expect(stage.querySelector(".review-headline")?.textContent).toBe(ready.title);
+			const later = stage.querySelector<HTMLButtonElement>(".decision-actions .btn")!;
+			expect(later.textContent).toBe("Not now");
+			later.click();
+			await missions.refresh();
+			expect(stage.querySelector(".interaction-title")?.textContent).toBe(card.request.title);
+			expect(dock.textContent).not.toContain(ready.title);
+			f.store.set({ questions: [], decisions: [] });
+			await settle();
+			expect(dock.hidden).toBe(true);
+			client.listMissions.mockResolvedValueOnce([{ ...ready, reviewToken: "c".repeat(64) }]);
+			await missions.refresh();
+			expect(stage.querySelector(".review-headline")?.textContent).toBe(ready.title);
+			missions.setAccess(true, false);
+			await settle();
+			expect(dock.hidden).toBe(true);
+			expect(f.answered).not.toHaveBeenCalled();
+			expect(client.shipMission).not.toHaveBeenCalled();
+		} finally {
+			ac.abort();
+		}
+	});
+
+	it("does not load linked approvals when talking to another agent", async () => {
+		const ac = new AbortController();
+		const client = missionClient(makeMission({ profileId: profileA.profileId }));
+		const missions = new MissionsStore(profileA.profileId, client, ac.signal);
+		missions.setAccess(true, true);
+		try {
+			const f = setup(false, missions);
+			await settle();
+			expect(client.listMissions).not.toHaveBeenCalled();
+			expect(f.view.el.querySelector(".decision-surface-strip")).toBeNull();
+		} finally {
+			ac.abort();
+		}
 	});
 	const folds = (f: ReturnType<typeof setup>) =>
 		[...f.view.el.querySelectorAll(".messages .thread-fold")].map((row) => row.textContent);

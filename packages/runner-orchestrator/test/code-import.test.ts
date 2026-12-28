@@ -476,15 +476,16 @@ const FOLDER_CASES: readonly [string, boolean][] = [
 
 describe("the folder's path rule, twinned", () => {
 	it("is the newest migration's rule, with the clauses the twin keeps", () => {
-		expect(SQL_RULE.file).toBe("20260928569110_folder_code_names.sql");
+		expect(SQL_RULE.file).toBe("20260930963000_folder_core_multixact_and_hot_path_perf.sql");
 		for (const clause of [
 			"octet_length(p_path) not between 1 and 4096",
 			"p_path <> normalize(p_path, NFC)",
-			"v_code := split_part(public.qorpera_company_path_key(p_path), '/', 1) = 'code'",
-			"foreach v_candidate in array array[p_path, public.qorpera_company_path_key(p_path)] loop",
+			"v_key := public.qorpera_company_path_key(p_path)",
+			"v_code := split_part(v_key, '/', 1) = 'code'",
+			"foreach v_candidate in array array[p_path, v_key] loop",
 			"v_candidate ~ '[[:cntrl:]]' or strpos(v_candidate, chr(92)) > 0",
 			"(strpos(v_candidate, '%') > 0 and not v_code)",
-			"cardinality(string_to_array(v_candidate,'/')) <> cardinality(string_to_array(p_path,'/'))",
+			"cardinality(string_to_array(v_candidate, '/')) <> cardinality(v_parts)",
 			"v_part in ('', '.', '..') or v_part ~ '[. ]$'",
 			"(not v_code and (strpos(v_part, ':') > 0",
 		])

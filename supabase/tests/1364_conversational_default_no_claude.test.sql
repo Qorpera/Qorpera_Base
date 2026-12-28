@@ -84,27 +84,27 @@ begin
 	v_defaults := pg_temp.cn_call(pg_temp.cn_owner(),
 		format('select public.qorpera_get_member_default_models(%L)', pg_temp.cn_profile()));
 	perform pg_temp.base_assert(
-		v_defaults -> 'conversationModels' = '["gpt-6.2-sol","gpt-6-astra","gemini-4-neon"]'::jsonb
-		and not (v_defaults -> 'conversationEfforts' ? 'claude-opus-5-5')
+		v_defaults -> 'conversationModels' = '["gpt-6.3-astra","gpt-6.2-sol","gemini-4-neon"]'::jsonb
+		and not (v_defaults -> 'conversationEfforts' ? 'claude-opus-5-6')
 		and not (v_defaults -> 'conversationEfforts' ? 'claude-fable-5-2')
-		and v_defaults -> 'codingModels' = '["claude-opus-5-5","claude-fable-5-2","gpt-6.2-sol","gpt-6-astra"]'::jsonb
-		and v_defaults ->> 'codingModel' = 'claude-opus-5-5',
+		and v_defaults -> 'codingModels' = '["claude-opus-5-6","claude-fable-5-2","gpt-6.3-astra","gpt-6.2-sol"]'::jsonb
+		and v_defaults ->> 'codingModel' = 'claude-opus-5-6',
 		'1: conversational defaults exclude Claude while coding defaults keep Claude: ' || v_defaults::text);
 
 	v_defaults := pg_temp.cn_call(pg_temp.cn_owner(), 'select public.qorpera_get_member_default_models(null)');
 	perform pg_temp.base_assert(
-		v_defaults -> 'conversationModels' = '["gpt-6.2-sol","gpt-6-astra","gemini-4-neon"]'::jsonb
-		and v_defaults -> 'codingModels' = '["claude-opus-5-5","claude-fable-5-2","gpt-6.2-sol","gpt-6-astra"]'::jsonb,
+		v_defaults -> 'conversationModels' = '["gpt-6.3-astra","gpt-6.2-sol","gemini-4-neon"]'::jsonb
+		and v_defaults -> 'codingModels' = '["claude-opus-5-6","claude-fable-5-2","gpt-6.3-astra","gpt-6.2-sol"]'::jsonb,
 		'1: account-wide defaults exclude Claude from conversational models: ' || v_defaults::text);
 
 	v_defaults := pg_temp.cn_call(pg_temp.cn_owner(),
-		format('select public.qorpera_set_member_default_models(%L, ''claude-opus-5-5'', ''high'', null, null, 0)', pg_temp.cn_profile()));
-	perform pg_temp.base_assert(pg_temp.cn_refused(v_defaults) = '22023',
-		'2: claude-opus-5-5 refused for conversational default: ' || v_defaults::text);
+		format('select public.qorpera_set_member_default_models(%L, ''claude-opus-5-6'', ''high'', null, null, 0)', pg_temp.cn_profile()));
+	perform pg_temp.base_assert(pg_temp.cn_refused(v_defaults) = 'QRC02',
+		'2: claude-opus-5-6 refused for conversational default while no release runs conversations on Claude: ' || v_defaults::text);
 
 	v_defaults := pg_temp.cn_call(pg_temp.cn_owner(),
 		format('select public.qorpera_set_member_default_models(%L, ''claude-fable-5-2'', ''high'', null, null, 0)', pg_temp.cn_profile()));
-	perform pg_temp.base_assert(pg_temp.cn_refused(v_defaults) = '22023',
+	perform pg_temp.base_assert(pg_temp.cn_refused(v_defaults) = 'QRC02',
 		'2: claude-fable-5-2 refused for conversational default: ' || v_defaults::text);
 
 	v_defaults := pg_temp.cn_call(pg_temp.cn_owner(),
@@ -124,19 +124,11 @@ begin
 
 	v_check_failed := false;
 	begin
-		update public.qorpera_member_default_models set conversation_model = 'claude-opus-5-5' where user_id = pg_temp.cn_owner();
+		update public.qorpera_member_default_models set conversation_model = 'gpt-6-astra' where user_id = pg_temp.cn_owner();
 	exception when check_violation then
 		v_check_failed := true;
 	end;
-	perform pg_temp.base_assert(v_check_failed, '3: table check rejects claude-opus-5-5 in conversation_model');
-
-	v_check_failed := false;
-	begin
-		update public.qorpera_member_default_models set conversation_model = 'claude-fable-5-2' where user_id = pg_temp.cn_owner();
-	exception when check_violation then
-		v_check_failed := true;
-	end;
-	perform pg_temp.base_assert(v_check_failed, '3: table check rejects claude-fable-5-2 in conversation_model');
+	perform pg_temp.base_assert(v_check_failed, '3: table check rejects a retired model in conversation_model');
 
 	v_check_failed := false;
 	begin
@@ -147,8 +139,8 @@ begin
 	perform pg_temp.base_assert(v_check_failed, '3: table check rejects max in conversation_effort');
 
 	v_menu := pg_temp.cn_call(pg_temp.cn_owner(),
-		format('select public.qorpera_set_session_model(%L, ''claude-opus-5-5'', 0, ''max'')', pg_temp.cn_session(v_bob)));
+		format('select public.qorpera_set_session_model(%L, ''claude-opus-5-6'', 0, ''max'')', pg_temp.cn_session(v_bob)));
 	perform pg_temp.base_assert(
-		v_menu ->> 'model_id' = 'claude-opus-5-5' and v_menu ->> 'reasoning_effort' = 'max',
+		v_menu ->> 'model_id' = 'claude-opus-5-6' and v_menu ->> 'reasoning_effort' = 'max',
 		'4: explicit per-session Claude model remains available: ' || v_menu::text);
 end $$;

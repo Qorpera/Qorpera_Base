@@ -10,20 +10,32 @@ import {
 	type CloudMemberFolderUnit,
 	type CloudMemberFolderVersion,
 } from "@qorpera/cloud-client/cloud-member-folder";
-import { WebFileDownloads } from "../../../../member-web/src/files.ts";
 import type { CodeDownloadCalls } from "../../cloud/code-downloads.ts";
 import { withProblems } from "../../cloud/company-folder-writes.ts";
 import { AppFrame } from "../../ui/app-frame.ts";
 import { SurfaceDialog } from "../../ui/dialog.ts";
 import { button, fmtBytes, fmtTime, h, icon, replace } from "../../ui/dom.ts";
+import { WebFileDownloads } from "../../ui/file-downloads.ts";
 import { markdown } from "../../ui/markdown.ts";
 import { reducedMotion } from "../../ui/motion.ts";
-import { framePage } from "../../ui/page-frame.ts";
+import { framePage, htmlScriptSignature } from "../../ui/page-frame.ts";
 import { presentationDay, presentationLocale, previousDay, t, timeZoneOption } from "../../ui/preferences.ts";
 import { linesSkeleton, listSkeleton } from "../../ui/skeleton.ts";
 import { assembleApp, PageFiles } from "../interface-apps.ts";
 import { CodeDownload } from "./code-download.ts";
 import { CodeImport } from "./code-import.ts";
+import {
+	folderBaseName as baseName,
+	folderExtension as extension,
+	type FileCategory,
+	fileCategory,
+	IMAGE_TYPES,
+	MARKDOWN,
+	MAX_DOWNLOAD_BYTES,
+	tileGlyph,
+} from "./company-folder-meta.ts";
+
+export { type FileCategory, fileCategory, MAX_DOWNLOAD_BYTES, tileGlyph };
 
 type Client = Pick<
 	CloudMemberFolderClient,
@@ -48,6 +60,12 @@ export interface CompanyFolderPeople {
 	readonly staff: readonly { readonly id: string; readonly displayName: string }[];
 }
 
+export interface CachedFolderListing {
+	readonly entries: readonly CloudMemberFolderEntry[];
+	readonly next: string | null;
+	readonly asOfSeq: number;
+}
+
 export interface CompanyFolderBrowserOptions {
 	/** Choose mode (Open's "A file…" on an agent's computer, 20260930758000): the same rows, where a file's row picks it
 	 * (again: unpicks it) and a folder's still opens it; the folder open is the pick while no file is. Nothing that
@@ -55,25 +73,13 @@ export interface CompanyFolderBrowserOptions {
 	 * import, and a link is shown but not picked. Told every pick, null at the top with nothing picked. */
 	readonly choose?: (pick: CompanyFolderPick | null) => void;
 	readonly usage?: () => Promise<{ readonly storageUsedBytes: number }>;
+	readonly listingCache?: Map<string, CachedFolderListing>;
 }
 
 /** What choose mode picked: a file, or the folder open. */
 export interface CompanyFolderPick {
 	readonly path: string;
 	readonly kind: "file" | "folder";
-}
-
-export type FileCategory = "folder" | "document" | "spreadsheet" | "image" | "pdf" | "link" | "other";
-
-export function fileCategory(item: Pick<CloudMemberFolderEntry, "kind" | "path">): FileCategory {
-	if (item.kind === "folder") return "folder";
-	if (item.kind === "symlink") return "link";
-	const ext = extension(item.path);
-	if (IMAGE_TYPES[ext] || ["svg", "heic", "ico"].includes(ext)) return "image";
-	if (["csv", "tsv", "xls", "xlsx", "numbers"].includes(ext)) return "spreadsheet";
-	if (ext === "pdf") return "pdf";
-	if (MARKDOWN.has(ext) || ["txt", "rtf", "doc", "docx", "odt", "pages"].includes(ext)) return "document";
-	return "other";
 }
 
 function fileKind(item: Pick<CloudMemberFolderEntry, "kind" | "path">): string {
@@ -84,67 +90,6 @@ function fileKind(item: Pick<CloudMemberFolderEntry, "kind" | "path">): string {
 	if (MARKDOWN.has(ext)) return t("Markdown");
 	if (ext === "txt") return t("Text document");
 	return ext ? ext.toUpperCase() : t("File");
-}
-
-const SVG = "http://www.w3.org/2000/svg";
-
-function svgNode(name: string, attributes: Record<string, string | number>, text?: string): SVGElement {
-	const node = document.createElementNS(SVG, name);
-	for (const [key, value] of Object.entries(attributes)) node.setAttribute(key, String(value));
-	if (text) node.textContent = text;
-	return node;
-}
-
-/** The icon view's large glyphs, drawn as one family: a two-tone folder, and a page with a folded corner whose coloured
- * tag names the file's type, the way a desktop file manager draws them. Colours come from the category's CSS. */
-export function tileGlyph(
-	item: Pick<CloudMemberFolderEntry, "path">,
-	category: FileCategory,
-	tagged = true,
-): SVGSVGElement {
-	const svg = svgNode("svg", { class: "storage-glyph", viewBox: "0 0 64 64", "aria-hidden": "true" }) as SVGSVGElement;
-	if (category === "folder") {
-		svg.append(
-			svgNode("path", {
-				class: "storage-glyph-back",
-				d: "M6 16a4 4 0 0 1 4-4h14l5 5h25a4 4 0 0 1 4 4v29a4 4 0 0 1-4 4H10a4 4 0 0 1-4-4Z",
-			}),
-			svgNode("path", {
-				class: "storage-glyph-front",
-				d: "M6 24a4 4 0 0 1 4-4h44a4 4 0 0 1 4 4v26a4 4 0 0 1-4 4H10a4 4 0 0 1-4-4Z",
-			}),
-		);
-		return svg;
-	}
-	svg.append(
-		svgNode("path", {
-			class: "storage-glyph-page",
-			d: "M15 5h24l13 13v38a3 3 0 0 1-3 3H15a3 3 0 0 1-3-3V8a3 3 0 0 1 3-3Z",
-		}),
-		svgNode("path", { class: "storage-glyph-fold", d: "M39 5v10a3 3 0 0 0 3 3h10" }),
-	);
-	if (category === "image")
-		svg.append(
-			svgNode("path", { class: "storage-glyph-mark", d: "M19 44l7-8 5 5 4-4 9 7Z" }),
-			svgNode("circle", { class: "storage-glyph-mark", cx: 36, cy: 29, r: 3 }),
-		);
-	else if (category === "link")
-		svg.append(
-			svgNode("path", {
-				class: "storage-glyph-line",
-				d: "M27 38h-2a5 5 0 0 1 0-10h2M37 28h2a5 5 0 0 1 0 10h-2M27 33h10",
-			}),
-		);
-	else svg.append(svgNode("path", { class: "storage-glyph-line", d: "M20 26h18M20 32h24M20 38h14" }));
-	const tag = category === "link" || !tagged ? "" : extension(item.path).slice(0, 4).toUpperCase();
-	if (tag) {
-		const width = Math.max(22, tag.length * 7 + 10);
-		svg.append(
-			svgNode("rect", { class: "storage-glyph-tag", x: 32 - width / 2, y: 46, width, height: 12, rx: 3 }),
-			svgNode("text", { class: "storage-glyph-tag-text", x: 32, y: 54.6, "text-anchor": "middle" }, tag),
-		);
-	}
-	return svg;
 }
 
 /** An open file, with its text or a picture's object URL when it has a preview, or an open link, which shows its target
@@ -161,27 +106,29 @@ interface Opened {
 	image?: string;
 }
 
+interface ActivePageSlot {
+	readonly path: string;
+	readonly source: HTMLElement;
+	readonly stage: HTMLElement;
+	frame: AppFrame | undefined;
+	scriptSignature: string | undefined;
+	base: string;
+	handedTokens: Set<string>;
+	html: string;
+	live: string;
+	seq: number;
+}
+
 const PAGE = 200;
 const HISTORY_PAGE = 50;
 /** Text larger than this only downloads. */
 const MAX_PREVIEW_TEXT_BYTES = 1024 * 1024;
 const MAX_PREVIEW_IMAGE_BYTES = 8 * 1024 * 1024;
-/** The browser hands out at most this much in one download (member-web's WebFileDownloads): a folder file's most,
- * read piece by piece. */
-export const MAX_DOWNLOAD_BYTES = 256 * 1024 * 1024;
 const POLL_MS = 60_000;
 const SYNC_DELAY_MS = 1000;
+const LISTING_CACHE_MAX = 64;
 /** How many newest Recents pages a refresh reads to reach the changes already shown. */
 const RECENTS_CATCH_UP_PAGES = 5;
-const IMAGE_TYPES: Record<string, string> = {
-	png: "image/png",
-	jpg: "image/jpeg",
-	jpeg: "image/jpeg",
-	gif: "image/gif",
-	webp: "image/webp",
-	avif: "image/avif",
-};
-const MARKDOWN = new Set(["md", "markdown", "mdown"]);
 /** HTML pages: shown live, in a locked-down frame (ui/page-frame.ts), or as their source. */
 const PAGES = new Set(["html", "htm"]);
 /** Kinds that are never text: no read is spent finding that out. */
@@ -191,15 +138,8 @@ const BINARY = new Set(
 	),
 );
 
-function baseName(path: string): string {
-	return path.slice(path.lastIndexOf("/") + 1);
-}
 function parentOf(path: string): string {
 	return path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
-}
-function extension(path: string): string {
-	const name = baseName(path);
-	return name.includes(".") ? name.slice(name.lastIndexOf(".") + 1).toLowerCase() : "";
 }
 const UTF8 = new TextDecoder("utf-8", { fatal: true });
 const INTL_CACHE_LIMIT = 16;
@@ -277,6 +217,7 @@ export class CompanyFolderBrowser {
 	readonly #source: CompanyFolderSource;
 	readonly #people: () => CompanyFolderPeople;
 	readonly #options: CompanyFolderBrowserOptions;
+	readonly #listingCache: Map<string, CachedFolderListing>;
 	readonly #stop: AbortController;
 	readonly #locale = presentationLocale();
 	readonly #root = h("div", { class: "files-root" });
@@ -313,6 +254,7 @@ export class CompanyFolderBrowser {
 	#loading = false;
 	readonly #search: HTMLInputElement;
 	readonly #frames = new Set<AppFrame>();
+	#activePage: ActivePageSlot | undefined;
 	/** A page's view, kept while the same page stays open. */
 	#pageView: "page" | "source" = "page";
 	/** The open page across the window. */
@@ -349,6 +291,7 @@ export class CompanyFolderBrowser {
 	readonly #lost = new Map<string, { key: string; unit: CloudMemberFolderUnit; version: string }>();
 	#busy = false;
 	#disposed = false;
+	#usageSeq = 0;
 
 	constructor(
 		host: HTMLElement,
@@ -360,6 +303,7 @@ export class CompanyFolderBrowser {
 		this.#source = source;
 		this.#people = people;
 		this.#options = options;
+		this.#listingCache = options.listingCache ?? new Map<string, CachedFolderListing>();
 		this.#view = options.choose ? "list" : "grid";
 		this.#search = h("input", {
 			type: "search",
@@ -478,7 +422,7 @@ export class CompanyFolderBrowser {
 		const sections = h("div", {
 			class: "storage-view-toggle files-sections",
 			role: "group",
-			"aria-label": t("Company File"),
+			"aria-label": t("Company files"),
 		});
 		for (const [section, label] of [
 			["documents", t("Documents")],
@@ -505,7 +449,7 @@ export class CompanyFolderBrowser {
 				: h(
 						"header",
 						{ class: "files-head" },
-						h("h1", null, t("Company File")),
+						h("h1", null, t("Company files")),
 						h(
 							"div",
 							{ class: "files-tools" },
@@ -531,18 +475,32 @@ export class CompanyFolderBrowser {
 		);
 	}
 
-	/** Opens the top of the folder, then follows its hint. */
-	async open(): Promise<void> {
-		replace(this.#status, h("span", { class: "visually-hidden" }, t("Opening Company File")));
-		replace(this.#root, listSkeleton(t("Opening Company File"), 4));
-		this.#client = this.#source.folder();
-		void this.#options.usage?.().then(
+	refreshUsage(): void {
+		if (!this.#disposed && this.#ready) this.#refreshUsage();
+	}
+
+	#refreshUsage(): void {
+		const load = this.#options.usage;
+		if (!load || this.#disposed) return;
+		const seq = ++this.#usageSeq;
+		void load().then(
 			(file) => {
-				if (!this.#disposed)
+				if (!this.#disposed && seq === this.#usageSeq)
 					this.#usage.textContent = t("{used} in total", { used: fmtBytes(file.storageUsedBytes) });
 			},
 			() => undefined,
 		);
+	}
+
+	/** Opens the top of the folder, then follows its hint. */
+	async open(): Promise<void> {
+		const cachedRoot = this.#readCache("");
+		if (!cachedRoot) {
+			replace(this.#status, h("span", { class: "visually-hidden" }, t("Opening Company File")));
+			replace(this.#root, listSkeleton(t("Opening Company File"), 4));
+		}
+		this.#client = this.#source.folder();
+		this.#refreshUsage();
 		this.#downloads ??= new WebFileDownloads({ signal: this.#signal(), current: () => this.#live() });
 		const downloads = this.#downloads;
 		const client = this.#client;
@@ -564,7 +522,9 @@ export class CompanyFolderBrowser {
 				code: this.#code,
 				open: (path) => this.reveal(path),
 				changed: (path) => {
+					this.#invalidatePath(path);
 					this.#changed.add(path);
+					this.#refreshUsage();
 					this.#navigate();
 				},
 			});
@@ -597,10 +557,19 @@ export class CompanyFolderBrowser {
 			),
 		);
 		replace(this.#root, this.#documents, this.#recents);
-		await this.#load("");
-		replace(this.#status);
+		if (cachedRoot) {
+			// WHY: Render cached root immediately without a skeleton flash, then revalidate quietly in the background.
+			await this.#applyListing("", cachedRoot, false, false);
+			replace(this.#status);
+		} else {
+			await this.#load("");
+			replace(this.#status);
+		}
 		try {
-			this.#hints ??= this.#source.folderHints(() => this.#scheduleSync());
+			this.#hints ??= this.#source.folderHints(() => {
+				this.#listingCache.clear();
+				this.#scheduleSync();
+			});
 		} catch {
 			/* The hint is a nudge; the slow poll keeps the page current without it. */
 		}
@@ -619,6 +588,13 @@ export class CompanyFolderBrowser {
 		}
 		this.#ready = true;
 		this.#navigate();
+		if (cachedRoot) {
+			void this.#run(
+				() => this.#load("", false, true),
+				() => this.#load(""),
+				true,
+			);
+		}
 	}
 
 	/** Whether the folder's top has been read: from then on, what reveal is handed is shown. */
@@ -782,11 +758,38 @@ export class CompanyFolderBrowser {
 
 	// ---- the folder -------------------------------------------------------------
 
-	/** `quiet`: the open folder read again for an import (code-import.ts); when it holds what is shown, nothing is drawn
-	 * again, so no row fades in twice and focus stays where it is. */
-	async #load(dir: string, append = false, quiet = false): Promise<void> {
-		const page = await this.#client!.list(dir || null, append ? this.#next : null, PAGE, this.#signal());
-		this.#live();
+	#readCache(dir: string): CachedFolderListing | undefined {
+		const hit = this.#listingCache.get(dir);
+		if (!hit) return undefined;
+		this.#listingCache.delete(dir);
+		this.#listingCache.set(dir, hit);
+		return hit;
+	}
+
+	#writeCache(dir: string, page: CachedFolderListing): void {
+		this.#listingCache.delete(dir);
+		this.#listingCache.set(dir, { entries: [...page.entries], next: page.next, asOfSeq: page.asOfSeq });
+		while (this.#listingCache.size > LISTING_CACHE_MAX) {
+			const oldest = this.#listingCache.keys().next().value;
+			if (oldest === undefined) break;
+			this.#listingCache.delete(oldest);
+		}
+	}
+
+	#invalidatePath(path: string): void {
+		if (!path) {
+			this.#listingCache.clear();
+			return;
+		}
+		this.#listingCache.delete(path);
+		this.#listingCache.delete(parentOf(path));
+		const prefix = `${path}/`;
+		for (const key of [...this.#listingCache.keys()]) {
+			if (key.startsWith(prefix)) this.#listingCache.delete(key);
+		}
+	}
+
+	async #applyListing(dir: string, page: CachedFolderListing, append: boolean, quiet: boolean): Promise<void> {
 		// A place's mark is left out while its import runs (code-import.ts), so the count says what is shown.
 		const entries = page.entries.filter((entry) => !this.#import?.hidden(entry.path));
 		if (
@@ -821,6 +824,15 @@ export class CompanyFolderBrowser {
 		if (jumped) await this.#refreshOpened();
 	}
 
+	/** `quiet`: the open folder read again for an import (code-import.ts); when it holds what is shown, nothing is drawn
+	 * again, so no row fades in twice and focus stays where it is. */
+	async #load(dir: string, append = false, quiet = false): Promise<void> {
+		const page = await this.#client!.list(dir || null, append ? this.#next : null, PAGE, this.#signal());
+		this.#live();
+		if (!append) this.#writeCache(dir, page);
+		await this.#applyListing(dir, page, append, quiet);
+	}
+
 	/** Choose mode: a file's row picks it, or unpicks it when it is the pick; the rows are marked where they stand. */
 	#pick(path: string): void {
 		this.#picked = this.#picked === path ? null : path;
@@ -844,6 +856,15 @@ export class CompanyFolderBrowser {
 
 	async #enter(dir: string): Promise<void> {
 		this.#close();
+		const cached = this.#readCache(dir);
+		if (cached) {
+			// WHY: Paint cached folder entries at 0ms on navigation, then revalidate quietly so updates still land.
+			await this.#applyListing(dir, cached, false, false);
+			this.#setSection("documents");
+			this.#list.querySelector<HTMLElement>("button.files-row-main")?.focus();
+			await this.#load(dir, false, true);
+			return;
+		}
 		await this.#load(dir);
 		this.#setSection("documents");
 		this.#list.querySelector<HTMLElement>("button.files-row-main")?.focus();
@@ -1038,6 +1059,7 @@ export class CompanyFolderBrowser {
 		}
 		let touchedFolder = false,
 			touchedFile = false,
+			touchedUsage = false,
 			authority = false,
 			reset = false;
 		for (let pages = 0; ; pages++) {
@@ -1055,6 +1077,7 @@ export class CompanyFolderBrowser {
 			for (const event of page.events) {
 				// An authority change may change what this member may read anywhere.
 				if (event.kind === "authority") {
+					this.#listingCache.clear();
 					touchedFolder = true;
 					touchedFile = this.#opened !== null;
 					// What this member may read may have changed: Recents read before goes at once, before any read
@@ -1063,7 +1086,10 @@ export class CompanyFolderBrowser {
 					authority = true;
 					continue;
 				}
+				if (event.changes.length > 0) touchedUsage = true;
 				for (const change of event.changes) {
+					this.#listingCache.delete(parentOf(change.path));
+					this.#listingCache.delete(change.path);
 					if (parentOf(change.path) === this.#dir || change.path === this.#dir) touchedFolder = true;
 					if (change.path === this.#opened?.path) touchedFile = true;
 				}
@@ -1073,12 +1099,15 @@ export class CompanyFolderBrowser {
 			if (!page.more) break;
 		}
 		if (reset) {
+			this.#listingCache.clear();
 			this.#position = null;
 			await this.#reload();
+			this.#refreshUsage();
 			return;
 		}
 		if (touchedFolder) await this.#reloadFolder();
 		if (touchedFile) await this.#refreshOpened();
+		if (touchedUsage) this.#refreshUsage();
 		if (this.#section === "recents") await this.#loadRecents("refresh");
 	}
 
@@ -1140,7 +1169,7 @@ export class CompanyFolderBrowser {
 		const waiting = this.#viewer !== null && !refresh;
 		if (waiting) this.#drawLoading(entry.path);
 		try {
-			await this.#show({ path: entry.path, file: entry.file, target: entry.target });
+			await this.#show({ path: entry.path, file: entry.file, target: entry.target }, refresh);
 		} catch (error) {
 			if (waiting && this.#loading) {
 				this.#loading = false;
@@ -1158,7 +1187,7 @@ export class CompanyFolderBrowser {
 	}
 
 	/** Reads what has a preview, and draws the preview. A link's is its target: nothing is read. */
-	async #show(opened: Opened): Promise<void> {
+	async #show(opened: Opened, cached = false): Promise<void> {
 		const type = IMAGE_TYPES[extension(opened.path)];
 		if (
 			opened.file &&
@@ -1166,7 +1195,13 @@ export class CompanyFolderBrowser {
 				? opened.file.bytes <= MAX_PREVIEW_IMAGE_BYTES
 				: opened.file.bytes <= MAX_PREVIEW_TEXT_BYTES && !BINARY.has(extension(opened.path)))
 		) {
-			const bytes = await this.#client!.readFile(opened.file, this.#signal());
+			// WHY: Only reuse the content-addressed file cache when the caller just read the entry live as this member.
+			const bytes = await this.#client!.readFile(
+				opened.file,
+				this.#signal(),
+				undefined,
+				cached ? { cached: true } : undefined,
+			);
 			this.#live();
 			if (type) opened.image = URL.createObjectURL(new Blob([bytes.slice()], { type }));
 			else opened.text = decodeText(bytes);
@@ -1337,9 +1372,26 @@ export class CompanyFolderBrowser {
 		const page = opened.text !== undefined && PAGES.has(extension(opened.path)) ? opened.text : undefined;
 		// What the frame is handed, or null when the page can't be shown live (ui/page-frame.ts).
 		const live = page !== undefined ? framePage(page) : null;
+		const activePage = this.#activePage;
+		if (
+			page !== undefined &&
+			live !== null &&
+			opened.version === undefined &&
+			activePage &&
+			activePage.path === opened.path &&
+			activePage.stage.isConnected &&
+			this.#preview.contains(activePage.stage)
+		) {
+			activePage.source.textContent = page;
+			activePage.live = live;
+			if (activePage.frame && activePage.frame.frame.parentElement === activePage.stage) {
+				void this.#patchActivePage(activePage, name, live);
+			}
+			return;
+		}
 		let body: HTMLElement;
 		if (opened.image) body = h("img", { class: "files-image", src: opened.image, alt: name });
-		else if (page !== undefined) body = this.#page(page, live, name, opened.path);
+		else if (page !== undefined) body = this.#page(page, live, name, opened.path, opened.version === undefined);
 		else if (opened.text !== undefined)
 			body = MARKDOWN.has(extension(opened.path))
 				? h("div", { class: "files-doc" }, markdown(opened.text))
@@ -1365,10 +1417,10 @@ export class CompanyFolderBrowser {
 		if (file)
 			actions.unshift(
 				file.bytes <= MAX_DOWNLOAD_BYTES
-					? button(
-							[icon("download"), t("Download")],
-							() => void this.#run(() => this.#download(opened.path, file)),
-						)
+					? button([icon("download"), t("Download")], () => {
+							const latest = this.#opened?.file ?? file;
+							void this.#run(() => this.#download(opened.path, latest));
+						})
 					: h(
 							"span",
 							{ class: "files-note" },
@@ -1397,7 +1449,11 @@ export class CompanyFolderBrowser {
 			live !== null
 				? [
 						this.#iconButton("expand", t("Show {name} large", { name }), () =>
-							this.#showLarge(live, name, opened.path),
+							this.#showLarge(
+								this.#activePage?.path === opened.path ? this.#activePage.live : live,
+								name,
+								opened.path,
+							),
 						),
 					]
 				: [],
@@ -1406,7 +1462,7 @@ export class CompanyFolderBrowser {
 
 	/** A page, live in its frame or as its source. The frame is made the first time the page shows and kept while the
 	 * source shows, so the page keeps its state. A page that can't be shown live shows its source, and says so. */
-	#page(html: string, live: string | null, name: string, path: string): HTMLElement {
+	#page(html: string, live: string | null, name: string, path: string, trackActive = false): HTMLElement {
 		const stage = h("div", { class: "files-page-stage" });
 		const source = h("pre", { class: "files-text files-page-source" }, html);
 		if (live === null)
@@ -1421,15 +1477,32 @@ export class CompanyFolderBrowser {
 			role: "group",
 			"aria-label": t("Show the page or its source"),
 		});
+		const slot = trackActive
+			? {
+					path,
+					source,
+					stage,
+					frame: undefined as AppFrame | undefined,
+					scriptSignature: htmlScriptSignature(live),
+					base: "",
+					handedTokens: new Set<string>(),
+					html: live,
+					live,
+					seq: 0,
+				}
+			: undefined;
+		if (slot) this.#activePage = slot;
 		let frame: HTMLIFrameElement | undefined;
 		const show = (view: "page" | "source") => {
 			this.#pageView = view;
-			if (view === "page" && !frame) {
-				const made = this.#frame(path, live, t("Page: {name}", { name }), "files-page-frame");
+			const current = slot ? slot.frame?.frame : frame;
+			if (view === "page" && !current) {
+				const made = this.#frame(path, slot?.live ?? live, t("Page: {name}", { name }), "files-page-frame", slot);
 				frame = made;
 				stage.prepend(made);
 			}
-			if (frame) frame.hidden = view !== "page";
+			const shown = slot ? slot.frame?.frame : frame;
+			if (shown) shown.hidden = view !== "page";
 			source.hidden = view !== "source";
 			for (const control of views.querySelectorAll<HTMLButtonElement>("button"))
 				control.setAttribute("aria-pressed", String(control.dataset.view === view));
@@ -1466,23 +1539,98 @@ export class CompanyFolderBrowser {
 		dialog.open();
 	}
 
-	#disposeDisconnectedFrames(): void {
+	#disposeDisconnectedFrames(keepSlot?: ActivePageSlot): void {
 		for (const done of this.#frames)
 			if (!done.frame.isConnected) {
 				done.dispose();
 				this.#frames.delete(done);
 			}
+		if (this.#activePage && this.#activePage !== keepSlot && !this.#activePage.stage.isConnected) {
+			this.#activePage = undefined;
+		}
 	}
 
-	#frame(path: string, live: string, title: string, className: string): HTMLIFrameElement {
-		this.#disposeDisconnectedFrames();
+	async #patchActivePage(slot: ActivePageSlot, name: string, live: string): Promise<void> {
+		const seq = ++slot.seq;
+		const signal = this.#signal();
+		const root = slot.path.includes("/") ? slot.path.slice(0, slot.path.lastIndexOf("/")) : "";
+		const folder = this.#client;
+		if (!folder) return;
+		const startedAt = performance.now();
+		const assembled = await assembleApp(folder, { path: root, entry: baseName(slot.path) }, signal).catch(() => null);
+		if (signal.aborted || this.#activePage !== slot || slot.seq !== seq) return;
+		const nextPage = assembled?.ok ? assembled.framed : { html: live };
+		const nextSig = assembled?.ok ? assembled.scriptSignature : htmlScriptSignature(live);
+		const nextBase = nextPage.base ?? "";
+		const liveFrame = slot.frame;
+		if (
+			liveFrame &&
+			liveFrame.frame.parentElement === slot.stage &&
+			liveFrame.canPatch &&
+			nextSig !== undefined &&
+			nextSig === slot.scriptSignature &&
+			nextBase === slot.base
+		) {
+			if (nextPage.html === slot.html) return;
+			const allFiles = nextPage.files ?? [];
+			const deltaFiles = allFiles.filter(([token]) => !slot.handedTokens.has(token));
+			const keepTokens = allFiles.map(([token]) => token);
+			const patched = await liveFrame.patch({ ...nextPage, files: deltaFiles }, keepTokens);
+			if (signal.aborted || this.#activePage !== slot || slot.seq !== seq) return;
+			if (patched && slot.frame === liveFrame) {
+				slot.html = nextPage.html;
+				slot.handedTokens = new Set(keepTokens);
+				this.#preview.dataset.projectionMode = "patch";
+				this.#preview.dataset.projectionMs = String(Math.max(0, Math.round(performance.now() - startedAt)));
+				return;
+			}
+		}
+		if (slot.frame) {
+			const oldEl = slot.frame.frame;
+			const wasHidden = oldEl.hidden;
+			slot.frame.dispose();
+			this.#frames.delete(slot.frame);
+			const nextEl = this.#frame(slot.path, live, t("Page: {name}", { name }), "files-page-frame", slot);
+			nextEl.hidden = wasHidden;
+			oldEl.replaceWith(nextEl);
+			this.#preview.dataset.projectionMode = "mount";
+		}
+	}
+
+	#frame(path: string, live: string, title: string, className: string, slot?: ActivePageSlot): HTMLIFrameElement {
+		this.#disposeDisconnectedFrames(slot);
 		const signal = this.#signal();
 		const root = path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
 		const folder = this.#client!;
 		const files = new PageFiles(folder, root, signal);
 		const page = assembleApp(folder, { path: root, entry: baseName(path) }, signal).then(
-			(assembled) => (assembled.ok ? assembled.framed : { html: live }),
-			() => ({ html: live }),
+			(assembled) => {
+				if (assembled.ok) {
+					if (slot) {
+						slot.scriptSignature = assembled.scriptSignature;
+						slot.base = assembled.framed.base ?? "";
+						slot.handedTokens = new Set((assembled.framed.files ?? []).map(([token]) => token));
+						slot.html = assembled.framed.html;
+					}
+					return assembled.framed;
+				}
+				if (slot) {
+					slot.scriptSignature = htmlScriptSignature(live);
+					slot.base = "";
+					slot.handedTokens = new Set();
+					slot.html = live;
+				}
+				return { html: live };
+			},
+			() => {
+				if (slot) {
+					slot.scriptSignature = htmlScriptSignature(live);
+					slot.base = "";
+					slot.handedTokens = new Set();
+					slot.html = live;
+				}
+				return { html: live };
+			},
 		);
 		const frame = new AppFrame(
 			page,
@@ -1492,6 +1640,10 @@ export class CompanyFolderBrowser {
 			() => undefined,
 			{ again: true },
 		);
+		if (slot) {
+			slot.frame = frame;
+			this.#preview.dataset.projectionMode = "mount";
+		}
 		this.#frames.add(frame);
 		frame.frame.addEventListener("load", () => {
 			frame.frame.dataset.shown = "true";
@@ -1508,7 +1660,7 @@ export class CompanyFolderBrowser {
 			this.#say(t("{name} is no longer in this folder.", { name: baseName(path) }));
 			return;
 		}
-		await this.#show({ path, file: entry.file, target: entry.target });
+		await this.#show({ path, file: entry.file, target: entry.target }, true);
 	}
 
 	/** Reads the file piece by piece and hands it to the browser as one file. A large one says how far it is. Then it is
@@ -1677,6 +1829,8 @@ export class CompanyFolderBrowser {
 		this.#drawRetries();
 		const result = answer.units[0];
 		if (result?.outcome === "saved") {
+			this.#listingCache.delete(parentOf(path));
+			this.#refreshUsage();
 			this.#say(t("Restored {name}.", { name }));
 			await this.#reopen(path);
 		} else if (result?.outcome === "conflict") {
@@ -1874,7 +2028,7 @@ export class CompanyFolderBrowser {
 		}
 		if (parentOf(path) !== this.#dir) await this.#load(parentOf(path));
 		else this.#drawList(false);
-		await this.#show({ path, file: entry.file, target: entry.target });
+		await this.#show({ path, file: entry.file, target: entry.target }, true);
 	}
 
 	/** Opens a file's or a link's folder and the file or link, when it is still there. */
@@ -1891,6 +2045,6 @@ export class CompanyFolderBrowser {
 		this.#filter.value = "all";
 		this.#drawList(false);
 		this.#setSection("documents");
-		await this.#show({ path, file: entry.file, target: entry.target });
+		await this.#show({ path, file: entry.file, target: entry.target }, true);
 	}
 }

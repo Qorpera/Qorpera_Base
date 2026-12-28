@@ -1,12 +1,16 @@
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
+import { SURFACE_MAX_CHANGE_PATH_CHARS, SURFACE_MAX_CHANGE_PATHS, surfaceChangePaths } from "@qorpera/contracts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
 	CLEANUP_STOP_BUDGET_MS,
 	CloudCodingExecutor,
 	CODING_LEASE_MARGIN_MS,
 	CODING_RETRY_PAUSES_MS,
+	CODING_STAGED_PATHS_REQUEST_BYTES,
+	COMPLETION_REFUSED,
 	CodingControlBusy,
+	CodingControlInvalid,
 	CodingControlRefused,
 	type CodingExecutorControl,
 	type CodingExecutorHost,
@@ -23,11 +27,13 @@ import {
 	CodingWorkspaceFailed,
 	landConflict,
 	landRefusal,
+	PUBLICATION_FOLDER_REFUSED,
 	PUBLICATION_UNFINISHED,
 	parseCodingSessionClaim,
 	parseCodingSubmission,
 	parseCodingTurnState,
 	prepareUnfinished,
+	publicationUnfinished,
 	TURN_START_UNFINISHED,
 	withinBytes,
 } from "../src/coding-executor.ts";
@@ -832,6 +838,131 @@ describe("the coding executor over a session turn", () => {
 		expect(completion.p_artifacts).toEqual([{ kind: "staged", branch, baseSha, headSha }]);
 	});
 
+	it("hands in a staged change of more and longer paths than a track keeps, cut to what the control sends", async () => {
+		const w = world();
+		w.world.claim.repository = { host: "qorpera", owner: "surfaces", name: "website", baseBranch: "main" } as never;
+		(w.world.claim as Record<string, unknown>).surfaceSession = {
+			sessionId: randomUUID(),
+			surfaceId: randomUUID(),
+			slug: "website",
+			title: "Hjemmeside",
+		};
+		const branch = `qorpera/coding/${w.world.claim.workerId}`;
+		const changed = Array.from(
+			{ length: SURFACE_MAX_CHANGE_PATHS + 40 },
+			(_, index) => `${index}/${"\u0001".repeat(SURFACE_MAX_CHANGE_PATH_CHARS + 40)}`,
+		);
+		const diffStats = { filesChanged: changed.length, additions: 9000, deletions: 12 };
+		vi.mocked(w.host.publish).mockResolvedValueOnce({
+			pullRequest: null,
+			noChange: false,
+			staged: { branch, baseSha, headSha, filesChanged: changed.length, affectedPaths: changed, diffStats },
+		});
+		const finish = {
+			schema: "qorpera.coding-submission/v1",
+			workerId: w.world.claim.workerId,
+			sequence: 1,
+			kind: "finish",
+			state: "submitted",
+			summary: "\u0001".repeat(4000),
+			headSha,
+			operationKey: "done",
+		};
+		const control = withHook(w.control, endTurnOnPoll(w.world, "completed", finish));
+		const executor = new CloudCodingExecutor({ control, host: w.host, owner: "exec-test", turnPollMs: 1 });
+		expect(await executor.runOnce(new AbortController().signal)).toBe("completed");
+		const completion = w.world.calls.find((c) => c.method === "qorpera_complete_coding_turn")!.args;
+		const sent = (completion.p_artifacts as { affectedPaths: string[] }[])[0]!.affectedPaths;
+		expect(sent).toHaveLength(SURFACE_MAX_CHANGE_PATHS);
+		expect(sent.every((path) => path.length === SURFACE_MAX_CHANGE_PATH_CHARS)).toBe(true);
+		expect(completion.p_artifacts).toEqual([
+			{ kind: "staged", branch, baseSha, headSha, affectedPaths: surfaceChangePaths(changed), diffStats },
+		]);
+		expect(completion.p_files_changed).toBe(changed.length);
+		expect(Buffer.byteLength(JSON.stringify(completion))).toBeLessThanOrEqual(
+			128 * 1024 + CODING_STAGED_PATHS_REQUEST_BYTES,
+		);
+	});
+
+	it("a report the kernel refuses for what it carries fails the turn once, in plain words, and is never sent again as it was", async () => {
+		const finish = (workerId: string) => ({
+			schema: "qorpera.coding-submission/v1",
+			workerId,
+			sequence: 1,
+			kind: "finish",
+			state: "submitted",
+			summary: "Tests passed",
+			headSha,
+			operationKey: "done",
+		});
+		const refusal = () =>
+			new CodingControlInvalid(undefined, {
+				cause: new Error("qorpera_complete_coding_turn: HTTP 400 23514 new row violates check constraint"),
+			});
+
+		const w = world();
+		const inner = withHook(w.control, endTurnOnPoll(w.world, "completed", finish(w.world.claim.workerId)));
+		const refused: CodingExecutorControl = {
+			call: (method, args, signal) => {
+				if (method !== "qorpera_complete_coding_turn" || args.p_outcome !== "succeeded")
+					return inner.call(method, args, signal);
+				w.world.calls.push({ method, args });
+				return Promise.reject(refusal());
+			},
+		};
+		const report = vi.fn();
+		const executor = new CloudCodingExecutor({
+			control: refused,
+			host: w.host,
+			owner: "exec-test",
+			turnPollMs: 1,
+			report,
+		});
+		expect(await executor.runOnce(new AbortController().signal)).toBe("failed");
+		const reports = w.world.calls.filter((c) => c.method === "qorpera_complete_coding_turn");
+		expect(
+			reports.map((c) => [c.args.p_outcome, c.args.p_summary, c.args.p_pull_request, c.args.p_artifacts]),
+		).toEqual([
+			["succeeded", "Tests passed", { url: "https://github.com/Qorpera/app/pull/12", number: 12, headSha }, null],
+			["failed", COMPLETION_REFUSED, null, null],
+		]);
+		expect(w.world.phase).toBe("failed");
+		expect(report.mock.calls).toEqual([["complete", expect.any(CodingControlInvalid)]]);
+		expect(w.host.publish).toHaveBeenCalledTimes(1);
+		expect(w.host.endTurn).toHaveBeenCalledTimes(1);
+		expect(w.host.detachSession).not.toHaveBeenCalled();
+		expect(COMPLETION_REFUSED).toMatch(/ \[code=CODING_COMPLETION_REFUSED\]$/);
+		expect(COMPLETION_REFUSED.replace(/ \[code=CODING_COMPLETION_REFUSED\]$/, "")).not.toMatch(
+			/[[\]_]|[A-Z]{3}|executor|lease|database|responding/,
+		);
+
+		const v = world();
+		const ask = {
+			schema: "qorpera.coding-submission/v1",
+			workerId: v.world.claim.workerId,
+			sequence: 1,
+			kind: "ask",
+			state: "submitted",
+			summary: "Blocked",
+			question: "Which key?",
+			options: [],
+			operationKey: "ask",
+		};
+		const asking = withHook(v.control, endTurnOnPoll(v.world, "completed", ask));
+		const both: CodingExecutorControl = {
+			call: (method, args, signal) => {
+				if (method !== "qorpera_complete_coding_turn") return asking.call(method, args, signal);
+				v.world.calls.push({ method, args });
+				return Promise.reject(refusal());
+			},
+		};
+		const lost = new CloudCodingExecutor({ control: both, host: v.host, owner: "exec-test", turnPollMs: 1 });
+		expect(await lost.runOnce(new AbortController().signal)).toBe("recovery-required");
+		expect(
+			v.world.calls.filter((c) => c.method === "qorpera_complete_coding_turn").map((c) => c.args.p_outcome),
+		).toEqual(["blocked", "failed"]);
+	});
+
 	it.each([
 		[
 			"CODING_CHECKS_FAILED",
@@ -880,10 +1011,59 @@ describe("the coding executor over a session turn", () => {
 		expect(w.host.detachSession).not.toHaveBeenCalled();
 	});
 
-	it("a publication that fails for another reason fails the turn and says so, instead of letting the lease lapse", async () => {
+	it("a publication that fails for another reason fails the turn and preserves its structured code, falling back to PUBLICATION_UNFINISHED", async () => {
+		for (const [failure, expected] of [
+			[
+				new Error("CODING_GIT_RECONCILIATION_REQUIRED"),
+				publicationUnfinished(new Error("CODING_GIT_RECONCILIATION_REQUIRED")),
+			],
+			[
+				Object.assign(new Error("broken pipe"), { code: "EPIPE" }),
+				publicationUnfinished(Object.assign(new Error("broken pipe"), { code: "EPIPE" })),
+			],
+			[new Error("socket hang up"), PUBLICATION_UNFINISHED],
+		] as [Error, string][]) {
+			const w = world();
+			const report = vi.fn();
+			vi.mocked(w.host.publish).mockRejectedValueOnce(failure);
+			const finish = {
+				schema: "qorpera.coding-submission/v1",
+				workerId: w.world.claim.workerId,
+				sequence: 1,
+				kind: "finish",
+				state: "submitted",
+				summary: "Tests passed",
+				headSha,
+				operationKey: "done",
+			};
+			const control = withHook(w.control, endTurnOnPoll(w.world, "completed", finish));
+			const executor = new CloudCodingExecutor({ control, host: w.host, owner: "exec-test", turnPollMs: 1, report });
+			expect(await executor.runOnce(new AbortController().signal)).toBe("failed");
+			const completion = w.world.calls.find((c) => c.method === "qorpera_complete_coding_turn")!.args;
+			expect(completion.p_outcome).toBe("failed");
+			expect(completion.p_summary).toBe(expected);
+			expect(completion.p_pull_request).toBeNull();
+			expect(report).toHaveBeenCalledWith("publish", failure);
+			expect(w.host.endTurn).toHaveBeenCalledTimes(1);
+			expect(w.host.detachSession).not.toHaveBeenCalled();
+		}
+		expect(publicationUnfinished(new Error("CODING_GIT_RECONCILIATION_REQUIRED"))).toContain(
+			"[code=CODING_GIT_RECONCILIATION_REQUIRED]",
+		);
+		expect(publicationUnfinished(Object.assign(new Error("broken pipe"), { code: "EPIPE" }))).toContain(
+			"[code=CODING_PUBLICATION_UNFINISHED:EPIPE]",
+		);
+		expect(
+			publicationUnfinished(
+				new Error("wrapped", { cause: Object.assign(new Error("x"), { code: "CODE_HOST_TIMEOUT" }) }),
+			),
+		).toContain("[code=CODE_HOST_TIMEOUT]");
+	});
+
+	it("reports a non-retryable folder refusal instead of PUBLICATION_UNFINISHED on UNSAVED_REFUSED", async () => {
 		const w = world();
 		const report = vi.fn();
-		vi.mocked(w.host.publish).mockRejectedValueOnce(new Error("CODING_GIT_RECONCILIATION_REQUIRED"));
+		vi.mocked(w.host.publish).mockRejectedValueOnce(new Error("CODING_FOLDER_BOUNDARY_HELD:UNSAVED_REFUSED"));
 		const finish = {
 			schema: "qorpera.coding-submission/v1",
 			workerId: w.world.claim.workerId,
@@ -892,21 +1072,18 @@ describe("the coding executor over a session turn", () => {
 			state: "submitted",
 			summary: "Tests passed",
 			headSha,
-			operationKey: "done",
+			operationKey: "done-refused",
 		};
 		const control = withHook(w.control, endTurnOnPoll(w.world, "completed", finish));
 		const executor = new CloudCodingExecutor({ control, host: w.host, owner: "exec-test", turnPollMs: 1, report });
 		expect(await executor.runOnce(new AbortController().signal)).toBe("failed");
 		const completion = w.world.calls.find((c) => c.method === "qorpera_complete_coding_turn")!.args;
 		expect(completion.p_outcome).toBe("failed");
-		expect(completion.p_summary).toBe(PUBLICATION_UNFINISHED);
-		expect(completion.p_pull_request).toBeNull();
+		expect(completion.p_summary).toBe(PUBLICATION_FOLDER_REFUSED);
 		expect(report).toHaveBeenCalledWith(
 			"publish",
-			expect.objectContaining({ message: "CODING_GIT_RECONCILIATION_REQUIRED" }),
+			expect.objectContaining({ message: "CODING_FOLDER_BOUNDARY_HELD:UNSAVED_REFUSED" }),
 		);
-		expect(w.host.endTurn).toHaveBeenCalledTimes(1);
-		expect(w.host.detachSession).not.toHaveBeenCalled();
 	});
 
 	it("a question blocks the session with its choices and leaves it standing by", async () => {
@@ -979,6 +1156,8 @@ describe("the coding executor over a session turn", () => {
 		// stopped responding". Now the turn says what stopped it; an error that is no code reads as the generic one.
 		for (const [failure, code] of [
 			[new Error("CODING_ENVIRONMENT_UNAVAILABLE"), "CODING_ENVIRONMENT_UNAVAILABLE"],
+			[Object.assign(new Error("timed out"), { code: "ETIMEDOUT" }), "CODING_PREPARE_UNFINISHED:ETIMEDOUT"],
+			[Object.assign(new Error("git failed"), { code: "CODE_HOST_MAIN_FAILED" }), "CODE_HOST_MAIN_FAILED"],
 			[new Error("socket hang up"), "CODING_PREPARE_UNFINISHED"],
 		] as [Error, string][]) {
 			const w = world();
@@ -1478,6 +1657,27 @@ describe("the coding executor over a session turn", () => {
 		expect(w.world.phase).toBe("queued");
 	});
 
+	it("a Claude coding turn whose parallel cap was reached before it began waits in the queue", async () => {
+		const w = world();
+		const control: CodingExecutorControl = {
+			call: (method, args, signal) =>
+				method === "qorpera_begin_coding_turn"
+					? Promise.resolve({ state: "refused", reason: "CLAUDE_PARALLEL_LIMIT_REACHED" })
+					: w.control.call(method, args, signal),
+		};
+		const executor = new CloudCodingExecutor({ control, host: w.host, owner: "exec-test", turnPollMs: 1 });
+		expect(await executor.runOnce(new AbortController().signal)).toBe("deferred");
+		expect(w.host.endTurn).toHaveBeenCalled();
+		expect(w.host.detachSession).not.toHaveBeenCalled();
+		expect(w.world.calls.find((c) => c.method === "qorpera_defer_coding_session")!.args).toEqual({
+			p_worker_id: w.world.claim.workerId,
+			p_lease_token: w.world.claim.leaseToken,
+			p_reason: "CLAUDE_PARALLEL_LIMIT_REACHED",
+		});
+		expect(w.world.calls.map((c) => c.method)).not.toContain("qorpera_complete_coding_turn");
+		expect(w.world.phase).toBe("queued");
+	});
+
 	it("a begin refusal for any other reason is never taken for a wait", async () => {
 		const w = world();
 		const control: CodingExecutorControl = {
@@ -1620,6 +1820,14 @@ describe("the coding executor over a session turn", () => {
 		expect(() => parseCodingSessionClaim(claimJson(workerId, randomUUID(), { branch: "main" }))).toThrow(
 			"Invalid coding claim",
 		);
+		expect(
+			parseCodingSessionClaim(
+				claimJson(workerId, randomUUID(), {
+					harness: "gemini",
+					model: "gemini-4-neon",
+				}),
+			),
+		).toMatchObject({ harness: "gemini", model: "gemini-4-neon" });
 		expect(() => parseCodingSessionClaim(claimJson(workerId, randomUUID(), { harness: "cursor" }))).toThrow(
 			"Invalid coding claim",
 		);
@@ -2246,14 +2454,15 @@ describe("the coding executor over a preview builder's turn", () => {
 	const build = { buildId: randomUUID(), commitSha: headSha, treeSha: baseSha, recipe, attempt: 1 };
 
 	it("parses a builder's claim and runs its build without a model, reporting the built tree", async () => {
-		const { w, control } = builderWorld({ state: "build", build });
+		const websiteBuild = { ...build, repositoryKey: "acme/shop", isolatedCheckout: true };
+		const { w, control } = builderWorld({ state: "build", build: websiteBuild });
 		expect(parseCodingSessionClaim(w.world.claim).previewBuilder).toBe(true);
 		w.host.buildPreview = vi.fn(async () => ({ outcome: "built" as const, builtTreeSha: "c".repeat(40) }));
 		const executor = new CloudCodingExecutor({ control, host: w.host, owner: "exec-test", turnPollMs: 1 });
 		expect(await executor.runOnce(new AbortController().signal)).toBe("completed");
 		expect(w.world.calls.some((call) => call.method === "qorpera_begin_coding_turn")).toBe(false);
 		expect(w.host.buildPreview).toHaveBeenCalledTimes(1);
-		expect(vi.mocked(w.host.buildPreview).mock.calls[0]?.[1]).toEqual(build);
+		expect(vi.mocked(w.host.buildPreview).mock.calls[0]?.[1]).toEqual(websiteBuild);
 		const progress = w.world.calls.find(
 			(call) => call.method === "qorpera_record_coding_progress" && call.args.p_phase,
 		);
@@ -2266,6 +2475,55 @@ describe("the coding executor over a preview builder's turn", () => {
 			p_error_detail: null,
 		});
 		expect(w.host.endTurn).toHaveBeenCalled();
+
+		const nativeBuild = {
+			...build,
+			surfaceTitle: "Marketing site",
+			productFolderRoots: ["products/band"],
+		};
+		const nativeWorld = builderWorld({ state: "build", build: nativeBuild });
+		const manifestSha256 = "f".repeat(64);
+		const manifest = {
+			files: {
+				"index.html": {
+					sha256: "e".repeat(64),
+					bytes: 12,
+					content_type: "text/html; charset=utf-8",
+					immutable: false,
+				},
+			},
+			redirects: [],
+			headers: [],
+			spa_fallback: null,
+			not_found_page: null,
+		};
+		nativeWorld.w.host.buildPreview = vi.fn(async () => ({
+			outcome: "built" as const,
+			builtTreeSha: null,
+			native: { manifestSha256, manifest, fileCount: 1, totalBytes: 12, hasCredentialInputs: false },
+		}));
+		const nativeExecutor = new CloudCodingExecutor({
+			control: nativeWorld.control,
+			host: nativeWorld.w.host,
+			owner: "exec-test",
+			turnPollMs: 1,
+		});
+		expect(await nativeExecutor.runOnce(new AbortController().signal)).toBe("completed");
+		expect(vi.mocked(nativeWorld.w.host.buildPreview).mock.calls[0]?.[1]).toEqual(nativeBuild);
+		const nativeDone = nativeWorld.w.world.calls.find(
+			(call) => call.method === "qorpera_complete_surface_preview_build",
+		);
+		expect(nativeDone?.args).toMatchObject({
+			p_build_id: nativeBuild.buildId,
+			p_outcome: "built",
+			p_built_tree_sha: null,
+			p_manifest_sha256: manifestSha256,
+			p_manifest_json: manifest,
+			p_file_count: 1,
+			p_total_bytes: 12,
+			p_has_credential_inputs: false,
+			p_error_detail: null,
+		});
 	});
 
 	it("reports a failed build with its detail, waits when the company has two builds running, and ends a turn with nothing to build", async () => {
@@ -2434,5 +2692,152 @@ describe("the coding executor over a preview builder's turn", () => {
 			p_build_id: null,
 			p_outcome: "none",
 		});
+	});
+
+	it("wakes immediately from turn polling when the coding wake source signals", async () => {
+		vi.useFakeTimers();
+		try {
+			const w = world();
+			let admitted = false;
+			let pollCount = 0;
+			let subscribed!: () => void;
+			const wakeSubscribed = new Promise<void>((resolve) => {
+				subscribed = resolve;
+			});
+			let firstPolled!: () => void;
+			const firstPollDone = new Promise<void>((resolve) => {
+				firstPolled = resolve;
+			});
+			const control = withHook(w.control, (method) => {
+				if (method === "qorpera_begin_coding_turn") admitted = true;
+				if (method === "qorpera_describe_coding_turn" && admitted) {
+					pollCount++;
+					if (pollCount === 1) {
+						w.world.jobStatus = "running";
+						firstPolled();
+					}
+				}
+			});
+			const listeners = new Set<() => void>();
+			const wake = {
+				listening: true,
+				subscribe(listener: () => void) {
+					listeners.add(listener);
+					subscribed();
+					return () => {
+						listeners.delete(listener);
+					};
+				},
+			};
+			const exec = new CloudCodingExecutor({
+				control,
+				host: w.host,
+				owner: "exec-test",
+				turnPollMs: 60_000,
+				wake,
+			});
+			const running = exec.runOnce(new AbortController().signal);
+			await wakeSubscribed;
+			await vi.advanceTimersByTimeAsync(0);
+			expect(pollCount).toBe(0);
+
+			for (const listener of listeners) listener();
+			await firstPollDone;
+			await vi.advanceTimersByTimeAsync(0);
+			expect(pollCount).toBe(1);
+
+			w.world.jobStatus = "completed";
+			w.world.submission = {
+				schema: "qorpera.coding-submission/v1",
+				workerId: w.world.claim.workerId,
+				sequence: 1,
+				kind: "finish",
+				state: "submitted",
+				summary: "Done fast",
+				headSha,
+				operationKey: "done-fast",
+			};
+			for (const listener of listeners) listener();
+			await vi.advanceTimersByTimeAsync(0);
+			expect(await running).toBe("completed");
+			expect(pollCount).toBe(2);
+			expect(listeners.size).toBe(0);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("parses and completes surface_folder and surface_ops claims with null repository and null baseSha without calling publish", async () => {
+		for (const workspaceKind of ["surface_folder", "surface_ops"] as const) {
+			const w = world();
+			const surfaceSession = {
+				sessionId: randomUUID(),
+				surfaceId: randomUUID(),
+				slug: workspaceKind === "surface_folder" ? "brand" : "ops",
+				title: workspaceKind === "surface_folder" ? "Brand Studio" : "Operations",
+			};
+			Object.assign(w.world.claim, {
+				workspaceKind,
+				repository: null,
+				baseSha: null,
+				pullRequest: null,
+				surfaceSession,
+			});
+			const parsed = parseCodingSessionClaim(w.world.claim);
+			expect(parsed.workspaceKind).toBe(workspaceKind);
+			expect(parsed.repository).toBeNull();
+			expect(parsed.surfaceSession).toEqual(surfaceSession);
+
+			vi.mocked(w.host.prepareWorkspace).mockResolvedValueOnce({ vmId: randomUUID(), baseSha: null });
+			const finish = {
+				schema: "qorpera.coding-submission/v1",
+				workerId: w.world.claim.workerId,
+				sequence: 1,
+				kind: "finish",
+				state: "submitted",
+				summary: `Staged ${workspaceKind} deliverable`,
+				headSha: null,
+				operationKey: `done-${workspaceKind}`,
+			};
+			const exec = new CloudCodingExecutor({
+				control: withHook(w.control, endTurnOnPoll(w.world, "completed", finish)),
+				host: w.host,
+				owner: "exec-test",
+				turnPollMs: 1,
+			});
+			expect(await exec.runOnce(new AbortController().signal)).toBe("completed");
+			expect(w.host.publish).not.toHaveBeenCalled();
+			expect(w.host.endTurn).toHaveBeenCalledTimes(1);
+			expect(w.world.calls).toContainEqual({
+				method: "qorpera_record_coding_progress",
+				args: expect.objectContaining({
+					p_base_sha: null,
+					p_events: [
+						{
+							kind: "step",
+							actor: "executor",
+							body: { text: "Prepared the surface workspace" },
+						},
+					],
+				}),
+			});
+			expect(w.world.calls).toContainEqual({
+				method: "qorpera_complete_coding_turn",
+				args: expect.objectContaining({
+					p_outcome: "succeeded",
+					p_summary: `Staged ${workspaceKind} deliverable`,
+					p_artifacts: null,
+					p_pull_request: null,
+				}),
+			});
+		}
+
+		const badSurface = world();
+		Object.assign(badSurface.world.claim, {
+			workspaceKind: "surface_folder",
+			repository: null,
+			surfaceSession: null,
+		});
+		expect(() => parseCodingSessionClaim(badSurface.world.claim)).toThrow("Invalid coding claim");
 	});
 });

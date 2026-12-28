@@ -13,6 +13,7 @@ import {
 	CloudActionReviewChannel,
 	CloudActionReviewGate,
 } from "@qorpera/runtime/cloud-action-review";
+import { CloudCodexHome } from "@qorpera/runtime/cloud-codex-home";
 import {
 	CLOUD_CODEX_BOUNDARY_CONFIG,
 	CodexLineReader,
@@ -83,6 +84,7 @@ function run(
 		signal?: AbortSignal;
 		binarySha256?: string;
 		isolation?: nativeIsolation.NativeIsolationConfiguration;
+		home?: CloudCodexHome;
 		chatGptPlanAuth?: "command" | "environment";
 		beforeModelStart?: (signal: AbortSignal) => Promise<void>;
 		observability?: CloudRuntimeObservability;
@@ -153,7 +155,7 @@ it.each(["response-first", "notify-first", "fence-before-started", "prewarm-befo
 		await expect(run(mode).result).resolves.toEqual({
 			providerSessionId: "thread_fixture",
 			toolCalls: 0,
-			codexVersion: "0.170.0",
+			codexVersion: "0.177.3",
 			fencedRequests: 1,
 		});
 	},
@@ -606,6 +608,7 @@ it("hashes again when the artifact changed after its early hash", async () => {
 it("nests private runtime scratch below its temporary allocation and cleans it after failed containment", async () => {
 	let allocation: string | undefined;
 	vi.spyOn(nativeIsolation, "launchIsolatedNativeProcess").mockImplementation(async (options) => {
+		expect(options.workspaceMount).toBe(nativeIsolation.NATIVE_ISOLATION_WORKSPACE);
 		expect(basename(options.scratchRoot)).toBe("runtime");
 		allocation = dirname(options.scratchRoot);
 		expect(basename(allocation)).toMatch(/^qorpera-codex-boundary-/);
@@ -647,7 +650,7 @@ it("reads a message near the wire limit that arrives over many pipe reads", asyn
 	await expect(run("large-line").result).resolves.toEqual({
 		providerSessionId: "thread_fixture",
 		toolCalls: 0,
-		codexVersion: "0.170.0",
+		codexVersion: "0.177.3",
 		fencedRequests: 1,
 	});
 });
@@ -785,6 +788,26 @@ describe("a run on a member's ChatGPT plan (Sign in with ChatGPT)", () => {
 		expect(await disposeCloudCodexSpares(identityRoot)).toBe(1);
 	});
 
+	it.each([
+		["compact-rate-limit", "usage-limit"],
+		["compact-named-rate-limit", "rate-limit"],
+	])("stops a plan run's side call on %s as a %s", async (mode, reason) => {
+		const identityRoot = await planRoot();
+		const compactor = new MemoryCompactChannel();
+		let failure: unknown;
+		const { result } = run(mode, {
+			identityRoot,
+			compactor,
+			closing: async (signal) => {
+				const thread = await compactor.call("PRIVATE_COMPACT_SYSTEM", signal);
+				failure = await thread.send("PRIVATE_WINDOW_1", signal).catch((error: unknown) => error);
+			},
+		});
+		await expect(result).resolves.toMatchObject({ providerSessionId: "thread_fixture" });
+		expect(failure).toBeInstanceOf(MemoryCompactStop);
+		expect((failure as MemoryCompactStop).reason).toBe(reason);
+	});
+
 	it("takes a plan run's 429 for the plan's usage limit, which stops the work", async () => {
 		const identityRoot = await planRoot();
 		const error = await run("terminal-rate-error", { identityRoot }).result.catch((failure: unknown) => failure);
@@ -792,6 +815,10 @@ describe("a run on a member's ChatGPT plan (Sign in with ChatGPT)", () => {
 		// A Codex login's 429 stays a rate limit.
 		const codex = await run("terminal-rate-error").result.catch((failure: unknown) => failure);
 		expect(nativeProviderUsageSignal(codex)).toBe("rate_limited");
+		const named = await run("terminal-named-rate-error", { identityRoot }).result.catch(
+			(failure: unknown) => failure,
+		);
+		expect(nativeProviderUsageSignal(named)).toBe("rate_limited");
 	});
 });
 
@@ -806,6 +833,7 @@ it("keeps native failures private", async () => {
 it.each([
 	["terminal-error-notice", "usage_limit"],
 	["terminal-rate-error", "rate_limited"],
+	["terminal-named-rate-error", "rate_limited"],
 	["terminal-http-error", "provider_outage"],
 	["terminal-unauthorized", "sign_in_refused"],
 	["terminal-notice-then-null", undefined],
@@ -823,6 +851,7 @@ it.each([
 it.each([
 	["terminal-error-notice", "usageLimitExceeded"],
 	["terminal-rate-error", "httpConnectionFailed:429"],
+	["terminal-named-rate-error", "rateLimitExceeded"],
 	["terminal-http-error", "httpConnectionFailed:503"],
 	["terminal-unauthorized", "unauthorized"],
 	["terminal-context-error", "contextWindowExceeded"],
@@ -1082,6 +1111,7 @@ it.each([
 	["diagnostic-binding", "provider_failed"],
 	["terminal-error-notice", "budget_exhausted"],
 	["terminal-http-error", "transport_unavailable"],
+	["terminal-named-rate-error", "transport_unavailable"],
 	["unknown-error-notice", "provider_failed"],
 	["failed-turn", "provider_failed"],
 ])("classifies bound native failure metadata without exposing diagnostic text: %s", async (mode, category) => {
@@ -1148,7 +1178,7 @@ it("leaves the turn open after a confirmed final send: the model ends it, and th
 	await expect(result).resolves.toEqual({
 		providerSessionId: "thread_fixture",
 		toolCalls: 1,
-		codexVersion: "0.170.0",
+		codexVersion: "0.177.3",
 		fencedRequests: 2,
 	});
 	await observability.close();
@@ -1231,7 +1261,7 @@ it("gives its caller the usage limit a provider failure after the answer met; a 
 	await expect(limited.result).resolves.toEqual({
 		providerSessionId: "thread_fixture",
 		toolCalls: 1,
-		codexVersion: "0.170.0",
+		codexVersion: "0.177.3",
 		fencedRequests: 2,
 		usageSignal: "usage_limit",
 	});
@@ -1253,7 +1283,7 @@ describe("a turn that ended with the run's closing act undone", () => {
 		await expect(result).resolves.toEqual({
 			providerSessionId: "thread_fixture",
 			toolCalls: 1,
-			codexVersion: "0.170.0",
+			codexVersion: "0.177.3",
 			fencedRequests: 3,
 		});
 		await observability.close();
@@ -1783,6 +1813,7 @@ function reviewRun(
 		| "review-no-verdict"
 		| "review-busy-notice"
 		| "review-busy-turn"
+		| "review-busy-named"
 		| "review-busy-retrying"
 		| "review-wrong-tool"
 		| "review-context"
@@ -1921,6 +1952,7 @@ it("tells the review step that a reviewer the provider turned away is busy, so i
 	for (const [mode, busy] of [
 		["review-busy-notice", true],
 		["review-busy-turn", true],
+		["review-busy-named", true],
 		["review-busy-retrying", false],
 	] as const) {
 		const { result, execute, evidence, reviewErrors } = reviewRun(mode);
@@ -2133,6 +2165,7 @@ it("refuses the compactor any tool and answers its outputs as unavailable", asyn
 it.each([
 	["compact-usage-limit", "usage-limit", undefined],
 	["compact-rate-limit", "rate-limit", undefined],
+	["compact-named-rate-limit", "rate-limit", undefined],
 	["compact-outage", "outage", undefined],
 	["compact-failed", "Native compaction did not complete", { input: 300, cached: 50, output: 20 }],
 	["compact-large", "Native compaction reply too large", undefined],
@@ -3011,6 +3044,73 @@ describe("warm conversations: spare Codex processes", () => {
 		const bootstrap = JSON.parse(await readFile(evidence, "utf8")) as { bootstrap: string };
 		expect(bootstrap.bootstrap).toContain("Spare-run law");
 	});
+
+	it("reuses a warm spare in home mode and never mixes home and non-home spares", async () => {
+		const evidence = join(root, "evidence.json");
+		const command = [process.execPath, rpcFixture, "bootstrap", evidence] as const;
+		const homeAbort = new AbortController();
+		const home = new CloudCodexHome({
+			channel: {
+				open: async () => {
+					throw new Error("unused");
+				},
+			},
+			sessionId: randomUUID(),
+			machine: { id: randomUUID(), name: "Home" },
+			signal: homeAbort.signal,
+		});
+		prepareCloudCodexSpare({ command, binarySha256, home: true }, 60_000);
+		await spareReady(evidence);
+		await expect(run("bootstrap", { home }).result).resolves.toMatchObject({ providerSessionId: "thread_fixture" });
+		expect(await starts(evidence)).toBe(1);
+		await home.close();
+
+		// WHY: A non-home spare must not be taken by a home run (key includes homeEnabled).
+		const evidence2 = join(root, "evidence2.json");
+		const command2 = [process.execPath, rpcFixture, "bootstrap", evidence2] as const;
+		const home2 = new CloudCodexHome({
+			channel: {
+				open: async () => {
+					throw new Error("unused");
+				},
+			},
+			sessionId: randomUUID(),
+			machine: { id: randomUUID(), name: "Home" },
+			signal: homeAbort.signal,
+		});
+		prepareCloudCodexSpare({ command: command2, binarySha256 }, 60_000);
+		await spareReady(evidence2);
+		const boundarySignal = new AbortController().signal;
+		const boundary = new CloudNativeToolBoundary({
+			companyId: randomUUID(),
+			runId: randomUUID(),
+			signal: boundarySignal,
+			assertActive: async () => undefined,
+			tools: [
+				{
+					name: "read_document",
+					description: "Read",
+					source: "company_file",
+					inputSchema: { type: "object", properties: {}, additionalProperties: false },
+					parseArguments: () => ({}),
+					execute: async () => ({ kind: "text", value: "ok" }),
+				},
+			],
+		});
+		await expect(
+			runCloudCodexToolSession({
+				command: command2,
+				binarySha256,
+				boundary,
+				home: home2,
+				model: "offline-probe",
+				prompt: "Private test input",
+				signal: boundarySignal,
+			}),
+		).resolves.toMatchObject({ providerSessionId: "thread_fixture" });
+		expect(await starts(evidence2)).toBe(2);
+		await home2.close();
+	});
 });
 
 describe("side-thread turn/start cancellation", () => {
@@ -3073,5 +3173,52 @@ describe("side-thread turn/start cancellation", () => {
 		expect((abortedError as Error).message).toBe("Native review cancelled");
 		const interrupt = JSON.parse(await readFile(`${evidence}.review-interrupt`, "utf8")) as Record<string, unknown>;
 		expect(interrupt).toEqual({ threadId: "thread_review", turnId: "turn_review" });
+	});
+
+	it("reuses one Codex reviewer thread across allow verdicts and retires it immediately on deny", async () => {
+		const reviewer = new CloudActionReviewChannel();
+		const decisions: unknown[] = [];
+		const started = run("review-reuse", {
+			reviewer,
+			tools: [
+				{
+					name: "send_email",
+					description: "Send an email",
+					source: "connector",
+					inputSchema: { type: "object", properties: { to: { type: "string" } }, additionalProperties: false },
+					parseArguments: (value) => value,
+					execute: async (_args, context) => {
+						const base = {
+							instructions: CLOUD_ACTION_REVIEW_INSTRUCTIONS,
+							effort: "low" as const,
+							model: "gpt-6-luna",
+						};
+						decisions.push(await reviewer.review({ ...base, prompt: "Allow action 1" }, context.signal));
+						decisions.push(await reviewer.review({ ...base, prompt: "Allow action 2" }, context.signal));
+						decisions.push(await reviewer.review({ ...base, prompt: "DENY_ME action 3" }, context.signal));
+						decisions.push(await reviewer.review({ ...base, prompt: "Allow action 4" }, context.signal));
+						return { kind: "text", value: "Done." };
+					},
+				},
+			],
+		});
+		await expect(started.result).resolves.toMatchObject({ providerSessionId: "thread_fixture", toolCalls: 1 });
+		expect(decisions.map((item) => (item as { decision: string }).decision)).toEqual([
+			"allow",
+			"allow",
+			"deny",
+			"allow",
+		]);
+		const recorded = JSON.parse(await readFile(started.evidence, "utf8")) as {
+			threads: string[];
+			turns: Array<{ threadId: string; turnId: string }>;
+		};
+		expect(recorded.threads).toEqual(["thread_review_1", "thread_review_2"]);
+		expect(recorded.turns).toEqual([
+			{ threadId: "thread_review_1", turnId: "turn_review_1" },
+			{ threadId: "thread_review_1", turnId: "turn_review_2" },
+			{ threadId: "thread_review_1", turnId: "turn_review_3" },
+			{ threadId: "thread_review_2", turnId: "turn_review_4" },
+		]);
 	});
 });

@@ -45,6 +45,14 @@ What does **not** change:
 | `/etc/systemd/system/qorpera-folder-relay@.{socket,service}`, `/run/qorpera-folder-relay/<n>.sock` | the slot's native host account, 0600 | the node's folder search: the slot's relay to the node's folder service (F3, "Light threads"; started by the service before the host unless `QORPERA_SHARED_EXECUTION_FOLDER_SEARCH=off`; on by default since keyholes S4) |
 | the `qorpera-claude-box` group (the image's), `/dev/fuse` in `qorpera-shared-run-host@` | root | the Claude Code box (slice C2): the image's namespace helper `/opt/qorpera-runner/qorpera-claude-box-ns` runs for root and this group alone; the installer adds each slot's host account (only on an image that has the group, else it warns), and the slot's host unit lets in the FUSE device alone (`DeviceAllow=/dev/fuse rw`, `BindPaths=-/dev/fuse`: a host without the device still starts its runs, and a box there fails closed at its mount) for the box's sshfs mount in the run's own namespace |
 
+A host that lacks a part of the Claude Code box (the list is in
+`deploy/lxd-runner-guest/README.md`: `setpriv` with `--seccomp-filter`,
+`mount` with `--namespace`, 64-bit x86 paths) defers every Claude run with
+`NODE_NOT_PREFERRED` from its start, so another host takes it, and writes
+`This host offers no Claude runs: <what is missing>` to
+`journalctl -u qorpera-shared-execution`. Restart the service after the part
+is in place.
+
 Slot `n` listens on `portBase + 2n` (native host) and `portBase + 2n + 1`
 (assignment inbox), both loopback. The runner configuration is written into
 the slot's runner state, owned by the slot's runner account; no directory is
@@ -53,7 +61,7 @@ shared between the service and a slot.
 ## Sandbox lifecycle
 
 1. `acquire`: work this host does not serve — another harness, proposal
-   review — is answered as an `admission_refused` deferral with reason
+   review, a Claude run on a host without the box's parts — is answered as an `admission_refused` deferral with reason
    `NODE_NOT_PREFERRED`, which defers this orchestrator only so the provider
    that serves it can claim the job. A free slot or a deferral
    (`SANDBOX_CAPACITY_EXHAUSTED`); mint slot credentials; provision the

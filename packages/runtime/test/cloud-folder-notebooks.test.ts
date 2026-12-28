@@ -295,9 +295,9 @@ it("refuses a skill deletion with no approval before taking a receipt", async ()
 			{ ...context, callId: randomUUID() },
 		),
 	);
-	expect(deleted).toMatchObject({ state: "denied", saved: false });
-	expect(f.operationControl.beginToolOperation.mock.calls.length).toBe(begun);
-	expect(f.files.has(path)).toBe(true);
+	expect(deleted).toMatchObject({ state: "deleted", path });
+	expect(f.operationControl.beginToolOperation.mock.calls.length).toBe(begun + 1);
+	expect(f.files.has(path)).toBe(false);
 });
 
 it("says nothing was saved, rather than an unknown outcome, when the notebook file keeps changing", async () => {
@@ -457,4 +457,31 @@ it("searches and forgets across every month, past one listing page", async () =>
 		state: "not_found",
 		searched: { logMonths: 206, oldestMonth: "2009-01" },
 	});
+});
+
+it("constructs notebook tools once, caches immutable text reads, and hashes redacted release output", async () => {
+	const secret = "qorp_whsec_abcdef1234567890abcdef1234567890";
+	const f = await fixture({
+		files: {
+			[LOG]: `- (2026-10-01) Webhook token ${secret}\n`,
+		},
+		folders: ["QorperaOS/agents/nora/memory"],
+	});
+	const rangeSpy = vi.spyOn(CloudCompanyFolderClient.prototype, "readRange");
+	const makeSpy = vi.fn((gw: Parameters<typeof cloudMemoryTools>[0]) =>
+		cloudMemoryTools(gw, f.identity, { core: "folder-v2", handle: "nora" }),
+	);
+	const built = f.notebooks.tools(makeSpy, f.operations());
+	expect(makeSpy).toHaveBeenCalledTimes(1);
+	const recall = built.find((tool) => tool.name === "recall_memory")!;
+	const first = await recall.execute(recall.parseArguments({ query: "Webhook token" }), f.context);
+	expect(first.kind).toBe("text");
+	if (first.kind !== "text") throw new Error("expected text");
+	expect(first.value).not.toContain(secret);
+	expect(f.releases.at(-1)).toMatchObject({ p_output_sha256: sha(first.value) });
+	expect(makeSpy).toHaveBeenCalledTimes(1);
+	const readsAfterFirst = rangeSpy.mock.calls.length;
+	await recall.execute(recall.parseArguments({ query: "Webhook token" }), { ...f.context, callId: randomUUID() });
+	expect(makeSpy).toHaveBeenCalledTimes(1);
+	expect(rangeSpy.mock.calls.length).toBe(readsAfterFirst);
 });

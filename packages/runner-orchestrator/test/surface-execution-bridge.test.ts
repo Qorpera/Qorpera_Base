@@ -16,19 +16,47 @@ import {
 import { cherryPickChangeUnits } from "../src/code-host-surfaces.ts";
 import { SupabaseCloudRunnerOrchestratorControlPlane } from "../src/orchestrator.ts";
 import {
+	applyStudioFolderPatches,
 	assertSurfaceFolderPatchPath,
 	collectSharedCompanyAssets,
 	createSurfaceExecutionHandlers,
-	InMemorySurfaceFolderSnapshotStore,
 	parseSurfaceRepositoryKey,
+	restoreSurfaceCodeRepoHistory,
 	type SurfaceCompanyFolderCommitOperation,
 	type SurfaceCompanyFolderPort,
 	type SurfaceCompanyFolderStoredFile,
 	type SurfaceCompanyFolderVersionedFile,
+	type SurfaceFolderSnapshotPort,
+	type SurfaceFolderUndoSnapshot,
 	undoSurfaceCodeRepoChange,
 } from "../src/surface-execution-bridge.ts";
+import { buildCompositeSurfacePreview } from "../src/surface-preview-runner.ts";
 import { SurfaceWorkerLoop } from "../src/surface-worker-loop.ts";
 import { localShell } from "./helpers/code-host-shell.ts";
+
+class InMemorySurfaceFolderSnapshotStore implements SurfaceFolderSnapshotPort {
+	readonly #byKey = new Map<string, SurfaceFolderUndoSnapshot>();
+	async saveSnapshot(snapshot: SurfaceFolderUndoSnapshot): Promise<void> {
+		const copy = structuredClone(snapshot);
+		this.#byKey.set(`${snapshot.profileId}:${snapshot.surfaceId}:sha:${snapshot.snapshotId}`, copy);
+		for (const changeId of snapshot.changeIds) {
+			this.#byKey.set(`${snapshot.profileId}:${snapshot.surfaceId}:change:${changeId}`, copy);
+		}
+	}
+	async loadSnapshot(input: {
+		readonly profileId: string;
+		readonly surfaceId: string;
+		readonly changeId: string;
+		readonly snapshotId?: string | null;
+	}): Promise<SurfaceFolderUndoSnapshot | null> {
+		if (input.snapshotId) {
+			const bySha = this.#byKey.get(`${input.profileId}:${input.surfaceId}:sha:${input.snapshotId}`);
+			if (bySha) return structuredClone(bySha);
+		}
+		const byChange = this.#byKey.get(`${input.profileId}:${input.surfaceId}:change:${input.changeId}`);
+		return byChange ? structuredClone(byChange) : null;
+	}
+}
 
 const exec = promisify(execFile);
 const GIT = "/usr/bin/git";
@@ -1693,6 +1721,39 @@ describe("surface execution bridge Company Folder studio patches and publishing"
 			},
 			expect.any(AbortSignal),
 		);
+
+		completeSurfacePublish.mockClear();
+		publishSurface.mockReset();
+		const freshSha = "d".repeat(40);
+		publishSurface.mockResolvedValueOnce({ publishedHeadSha: freshSha });
+		const freshJobId = randomUUID();
+		await handlers.runPublishJob(
+			{
+				jobId: freshJobId,
+				surfaceId,
+				profileId,
+				repositoryKey: "thetaband/website",
+				siteId,
+				liveHeadSha: freshSha,
+				payload: { liveHeadSha: sha, repositoryKey: "thetaband/website" },
+			},
+			new AbortController().signal,
+		);
+		expect(publishSurface).toHaveBeenCalledWith(
+			expect.objectContaining({
+				jobId: freshJobId,
+				liveHeadSha: freshSha,
+			}),
+			expect.any(AbortSignal),
+		);
+		expect(completeSurfacePublish).toHaveBeenCalledWith(
+			{
+				jobId: freshJobId,
+				status: "published",
+				publishedHeadSha: freshSha,
+			},
+			expect.any(AbortSignal),
+		);
 	});
 
 	it("parses enriched claimSurfaceJobs payloads and plugs directly into SurfaceWorkerLoop", async () => {
@@ -2420,4 +2481,652 @@ describe("surface execution bridge Company Folder studio patches and publishing"
 			expect.any(AbortSignal),
 		);
 	});
+
+	it("3-way merges disjoint write_text ops in applyStudioFolderPatches and lands reconciledPatchManifest in runMergeJob", async () => {
+		const baseText = "a\nb\nc\nd\ne\n";
+		const merged = applyStudioFolderPatches(
+			{ "identity/guide.md": baseText },
+			[
+				{
+					changeId: randomUUID(),
+					ops: [{ op: "write_text", path: "identity/guide.md", content: "A\nb\nc\nd\ne\n" }],
+					baseFiles: { "identity/guide.md": baseText },
+				},
+				{
+					changeId: randomUUID(),
+					ops: [{ op: "write_text", path: "identity/guide.md", content: "a\nb\nc\nd\nE\n" }],
+					baseFiles: { "identity/guide.md": baseText },
+				},
+			],
+			"identity",
+		);
+		expect(merged.status).toBe("ready");
+		if (merged.status === "ready") {
+			expect(merged.files["identity/guide.md"]).toBe("A\nb\nc\nd\nE\n");
+		}
+
+		const profileId = randomUUID();
+		const surfaceId = randomUUID();
+		const sessionId = randomUUID();
+		const changeA = randomUUID();
+		const changeB = randomUUID();
+		const mem = createInMemoryCompanyFolder({ "identity/guide.md": baseText });
+		const completeSurfaceMerge = vi.fn().mockResolvedValue(undefined);
+		const handlers = createSurfaceExecutionHandlers({
+			controlPlane: {
+				completeSurfacePreview: vi.fn(),
+				completeSurfaceMerge,
+				completeSurfacePublish: vi.fn(),
+			},
+			folder: mem.folder,
+		});
+		await handlers.runMergeJob(
+			{
+				jobId: randomUUID(),
+				kind: "land_change",
+				surfaceId,
+				sessionId,
+				profileId,
+				sourceKind: "folder",
+				repositoryKey: null,
+				folderRoot: "identity",
+				payload: { changeIds: [changeA, changeB] },
+				reconciledPatchManifest: [{ op: "write_text", path: "identity/guide.md", content: "combined\n" }],
+				approvedChanges: [
+					{
+						changeId: changeA,
+						kind: "folder_patch",
+						parentSha: null,
+						headSha: null,
+						title: "A",
+						summary: "",
+						patchManifest: [{ op: "write_text", path: "identity/guide.md", content: "A\n" }],
+						affectedPaths: ["identity/guide.md"],
+					},
+					{
+						changeId: changeB,
+						kind: "folder_patch",
+						parentSha: null,
+						headSha: null,
+						title: "B",
+						summary: "",
+						patchManifest: [{ op: "write_text", path: "identity/guide.md", content: "B\n" }],
+						affectedPaths: ["identity/guide.md"],
+					},
+				],
+			},
+			new AbortController().signal,
+		);
+		expect(completeSurfaceMerge).toHaveBeenCalledWith(
+			expect.objectContaining({
+				status: "landed",
+				preMergeSnapshot: expect.objectContaining({ changeIds: [changeA, changeB] }),
+			}),
+			expect.any(AbortSignal),
+		);
+		expect(mem.files.get("identity/guide.md")).toBe("combined\n");
+
+		const memPreserved = createInMemoryCompanyFolder({ "identity/report.md": "base\n" });
+		const completePreserved = vi.fn().mockResolvedValue(undefined);
+		const preservedHandlers = createSurfaceExecutionHandlers({
+			controlPlane: {
+				completeSurfacePreview: vi.fn(),
+				completeSurfaceMerge: completePreserved,
+				completeSurfacePublish: vi.fn(),
+			},
+			folder: memPreserved.folder,
+		});
+		await preservedHandlers.runMergeJob(
+			{
+				jobId: randomUUID(),
+				kind: "land_change",
+				surfaceId,
+				sessionId,
+				profileId,
+				sourceKind: "folder",
+				repositoryKey: null,
+				folderRoot: "identity",
+				payload: { changeIds: [changeA, changeB] },
+				reconciledConflictPaths: ["identity/report.md"],
+				reconciledPatchManifest: [{ op: "write_text", path: "identity/report.md", content: "merged report\n" }],
+				approvedChanges: [
+					{
+						changeId: changeA,
+						kind: "folder_patch",
+						parentSha: null,
+						headSha: null,
+						title: "A",
+						summary: "",
+						patchManifest: [
+							{ op: "write_text", path: "identity/report.md", content: "A\n" },
+							{ op: "write_text", path: "identity/diagram.svg", content: "<svg>ok</svg>" },
+						],
+						affectedPaths: ["identity/report.md", "identity/diagram.svg"],
+					},
+					{
+						changeId: changeB,
+						kind: "folder_patch",
+						parentSha: null,
+						headSha: null,
+						title: "B",
+						summary: "",
+						patchManifest: [{ op: "write_text", path: "identity/report.md", content: "B\n" }],
+						affectedPaths: ["identity/report.md"],
+					},
+				],
+			},
+			new AbortController().signal,
+		);
+		expect(completePreserved).toHaveBeenCalledWith(
+			expect.objectContaining({ status: "landed" }),
+			expect.any(AbortSignal),
+		);
+		expect(memPreserved.files.get("identity/report.md")).toBe("merged report\n");
+		expect(memPreserved.files.get("identity/diagram.svg")).toBe("<svg>ok</svg>");
+
+		const memIncomplete = createInMemoryCompanyFolder({ "identity/report.md": "base\n" });
+		const completeIncomplete = vi.fn().mockResolvedValue(undefined);
+		const incompleteHandlers = createSurfaceExecutionHandlers({
+			controlPlane: {
+				completeSurfacePreview: vi.fn(),
+				completeSurfaceMerge: completeIncomplete,
+				completeSurfacePublish: vi.fn(),
+			},
+			folder: memIncomplete.folder,
+		});
+		await incompleteHandlers.runMergeJob(
+			{
+				jobId: randomUUID(),
+				kind: "land_change",
+				surfaceId,
+				sessionId,
+				profileId,
+				sourceKind: "folder",
+				repositoryKey: null,
+				folderRoot: "identity",
+				payload: { changeIds: [changeA, changeB] },
+				reconciledConflictPaths: ["identity/report.md"],
+				reconciledPatchManifest: [{ op: "write_text", path: "identity/other.md", content: "partial\n" }],
+				approvedChanges: [
+					{
+						changeId: changeA,
+						kind: "folder_patch",
+						parentSha: null,
+						headSha: null,
+						title: "A",
+						summary: "",
+						patchManifest: [{ op: "write_text", path: "identity/report.md", content: "A\n" }],
+						affectedPaths: ["identity/report.md"],
+					},
+					{
+						changeId: changeB,
+						kind: "folder_patch",
+						parentSha: null,
+						headSha: null,
+						title: "B",
+						summary: "",
+						patchManifest: [{ op: "write_text", path: "identity/report.md", content: "B\n" }],
+						affectedPaths: ["identity/report.md"],
+					},
+				],
+			},
+			new AbortController().signal,
+		);
+		expect(completeIncomplete).toHaveBeenCalledWith(
+			expect.objectContaining({
+				status: "failed",
+				errorDetail: expect.stringContaining("SURFACE_RECONCILIATION_INCOMPLETE"),
+			}),
+			expect.any(AbortSignal),
+		);
+		expect(memIncomplete.commitCalls).toHaveLength(0);
+	});
+
+	it("completes surface merge before scheduling or running peer session rebases", async () => {
+		const f = await createGitSurfaceFixture();
+		const s1 = await f.startSession(f.baseSha);
+		const s2 = await f.startSession(f.baseSha);
+		const change1 = randomUUID();
+		const change2 = randomUUID();
+		const sha1 = await s1.commit({ "hero.html": "<h1>One</h1>\n" }, "Hero");
+		const sha2 = await s2.commit({ "footer.html": "<footer>Two</footer>\n" }, "Footer");
+		const profileId = randomUUID();
+		const surfaceId = randomUUID();
+		const session1 = randomUUID();
+		const session2 = randomUUID();
+
+		const events: string[] = [];
+		const scheduled: unknown[] = [];
+		const rebasedEvents: unknown[] = [];
+		const handlers = createSurfaceExecutionHandlers({
+			controlPlane: {
+				completeSurfacePreview: vi.fn(),
+				completeSurfaceMerge: vi.fn().mockImplementation(async () => {
+					events.push("completeMerge");
+				}),
+				completeSurfacePublish: vi.fn(),
+			},
+			resolveCodeHostJob: async () => f.job,
+			onSessionChangesRebased: async (ev) => {
+				events.push("onSessionChangesRebased");
+				rebasedEvents.push(ev);
+			},
+			schedulePeerSessionSync: (req) => {
+				events.push("schedulePeerSessionSync");
+				scheduled.push(req);
+			},
+		});
+
+		await handlers.runMergeJob(
+			{
+				jobId: randomUUID(),
+				kind: "land_change",
+				surfaceId,
+				sessionId: session1,
+				profileId,
+				sourceKind: "code_repo",
+				repositoryKey: "thetaband/website",
+				folderRoot: null,
+				expectMainSha: f.baseSha,
+				sessionWorkerId: s1.workerId,
+				sessionState: "ready",
+				sessionHasActiveChat: false,
+				payload: { changeIds: [change1] },
+				approvedChanges: [
+					{
+						changeId: change1,
+						kind: "git_range",
+						parentSha: f.baseSha,
+						headSha: sha1,
+						title: "Hero",
+						summary: "",
+						patchManifest: null,
+						affectedPaths: ["hero.html"],
+					},
+				],
+				siblingRemainingChanges: [],
+				peerSessions: [
+					{
+						sessionId: session2,
+						workerId: s2.workerId,
+						remainingChanges: [{ changeId: change2, parentSha: f.baseSha, headSha: sha2, title: "Footer" }],
+					},
+				],
+			},
+			new AbortController().signal,
+		);
+
+		expect(events).toEqual(["completeMerge", "onSessionChangesRebased", "schedulePeerSessionSync"]);
+		expect(scheduled).toHaveLength(1);
+		expect(rebasedEvents).toHaveLength(1);
+		expect(rebasedEvents[0]).toMatchObject({ peerSync: [] });
+	}, 20_000);
+
+	it("forwards non-main defaultBranch across preview, land, undo, and publish, retries committed code-repo completions, yields on abort/preemption, and sanitizes preview errors", async () => {
+		const profileId = randomUUID();
+		const surfaceId = randomUUID();
+		const changeId = randomUUID();
+		const shaBefore = "a".repeat(40);
+		const shaAfter = "b".repeat(40);
+		const resolvedInputs: Array<{ repositoryKey: string; defaultBranch?: string | null }> = [];
+		const publishRepos: Array<{ baseBranch: string }> = [];
+		const undoRepos: Array<{ baseBranch: string }> = [];
+
+		let undoCompleteCalls = 0;
+		const completeSurfaceMerge = vi.fn(async () => {
+			undoCompleteCalls += 1;
+			if (undoCompleteCalls === 1) throw new Error("502 Bad Gateway");
+		});
+		const completeSurfacePublish = vi.fn(async () => undefined);
+		const completeSurfacePreview = vi.fn(async () => undefined);
+
+		const handlers = createSurfaceExecutionHandlers({
+			controlPlane: {
+				completeSurfacePreview,
+				completeSurfaceMerge,
+				completeSurfacePublish,
+			},
+			resolveRepository: (input) => {
+				resolvedInputs.push({ repositoryKey: input.repositoryKey, defaultBranch: input.defaultBranch });
+				return { host: "qorpera", owner: "acme", name: "app", baseBranch: input.defaultBranch ?? "main" };
+			},
+			undoCodeRepoChange: async (input) => {
+				undoRepos.push({ baseBranch: input.repository.baseBranch });
+				return { status: "landed", mainBefore: shaAfter, mainAfter: shaBefore };
+			},
+			publishSurface: async (input) => {
+				if (input.repository) publishRepos.push({ baseBranch: input.repository.baseBranch });
+				return { publishedHeadSha: shaAfter };
+			},
+			completionRetryDelaysMs: [1, 1],
+		});
+
+		await handlers.runMergeJob(
+			{
+				jobId: randomUUID(),
+				kind: "undo_change",
+				surfaceId,
+				sessionId: null,
+				profileId,
+				sourceKind: "code_repo",
+				repositoryKey: "acme/app",
+				defaultBranch: "master",
+				folderRoot: null,
+				payload: { changeId, landedMainBefore: shaBefore, landedMainAfter: shaAfter },
+			},
+			new AbortController().signal,
+		);
+		expect(undoRepos).toEqual([{ baseBranch: "master" }]);
+		expect(completeSurfaceMerge).toHaveBeenCalledTimes(2);
+		expect(completeSurfaceMerge).toHaveBeenLastCalledWith(
+			expect.objectContaining({ status: "landed", mainBefore: shaAfter, mainAfter: shaBefore }),
+			expect.any(AbortSignal),
+		);
+
+		await handlers.runPublishJob(
+			{
+				jobId: randomUUID(),
+				surfaceId,
+				profileId,
+				repositoryKey: "acme/app",
+				defaultBranch: "master",
+				siteId: null,
+				payload: { liveHeadSha: shaAfter },
+			},
+			new AbortController().signal,
+		);
+		expect(publishRepos).toEqual([{ baseBranch: "master" }]);
+		expect(resolvedInputs).toEqual([
+			{ repositoryKey: "acme/app", defaultBranch: "master" },
+			{ repositoryKey: "acme/app", defaultBranch: "master" },
+		]);
+
+		const abortedMergeComplete = vi.fn();
+		const abortHandlers = createSurfaceExecutionHandlers({
+			controlPlane: {
+				completeSurfacePreview: vi.fn(),
+				completeSurfaceMerge: abortedMergeComplete,
+				completeSurfacePublish: vi.fn(),
+			},
+			runOpsActionJob: async (_job, sig) => {
+				sig.throwIfAborted();
+				return { status: "landed" };
+			},
+		});
+		const ac = new AbortController();
+		ac.abort(new Error("shutdown"));
+		await expect(
+			abortHandlers.runMergeJob(
+				{
+					jobId: randomUUID(),
+					kind: "land_change",
+					surfaceId,
+					sessionId: null,
+					profileId,
+					sourceKind: "native_ops",
+					repositoryKey: null,
+					folderRoot: null,
+					payload: {},
+				},
+				ac.signal,
+			),
+		).rejects.toThrow(/shutdown/);
+		expect(abortedMergeComplete).not.toHaveBeenCalled();
+
+		const f = await createGitSurfaceFixture();
+		const nulPreviewComplete = vi.fn(async () => undefined);
+		const nulPreview = await buildCompositeSurfacePreview(
+			f.job,
+			{
+				previewId: randomUUID(),
+				surfaceId,
+				shortHostId: "ab12cd34",
+				repository: f.repository,
+				changes: [],
+			},
+			{
+				buildAndUploadPreview: async () => {
+					throw new Error("\0  \0");
+				},
+				completePreview: nulPreviewComplete,
+			},
+		);
+		expect(nulPreview).toEqual({ status: "failed", errorDetail: "Preview build failed" });
+		expect(nulPreviewComplete).toHaveBeenCalledWith(expect.any(String), {
+			status: "failed",
+			errorDetail: "Preview build failed",
+		});
+
+		const jsonConflict = applyStudioFolderPatches(
+			{ "identity/tokens.json": '{"theme":{"color":{"primary":"#111"}}}\n', "identity/keep.txt": "keep" },
+			[
+				{
+					changeId: randomUUID(),
+					ops: [
+						{ op: "merge_json", path: "identity/tokens.json", patch: { theme: { color: { primary: "#222" } } } },
+					],
+				},
+				{
+					changeId: randomUUID(),
+					ops: [
+						{ op: "write_text", path: "identity/keep.txt", content: "modified-before-conflict" },
+						{ op: "merge_json", path: "identity/tokens.json", patch: { theme: { color: "#333" } } },
+					],
+				},
+			],
+			"identity",
+		);
+		expect(jsonConflict.status).toBe("conflicted");
+		expect(jsonConflict.files["identity/keep.txt"]).toBe("keep");
+		expect(jsonConflict.files["identity/tokens.json"]).toContain("#222");
+	});
+
+	it("executes restore_history merge jobs for both code_repo and folder surfaces", async () => {
+		const f = await createGitSurfaceFixture();
+		const s1 = await f.startSession(f.baseSha);
+		const sha1 = await s1.commit({ "index.html": "<h1>Rev 1</h1>\n" }, "Rev 1");
+		const m1 = await cherryPickChangeUnits(f.job, {
+			repository: f.repository,
+			expectMainSha: f.baseSha,
+			changes: [{ changeId: randomUUID(), parentSha: f.baseSha, headSha: sha1, title: "Rev 1" }],
+		});
+		const s2 = await f.startSession(m1.mainAfter);
+		const sha2 = await s2.commit({ "index.html": "<h1>Rev 2</h1>\n" }, "Rev 2");
+		const m2 = await cherryPickChangeUnits(f.job, {
+			repository: f.repository,
+			expectMainSha: m1.mainAfter,
+			changes: [{ changeId: randomUUID(), parentSha: m1.mainAfter, headSha: sha2, title: "Rev 2" }],
+		});
+
+		const profileId = randomUUID();
+		const surfaceId = randomUUID();
+		const sessionId = randomUUID();
+		const completeMerge = vi.fn().mockResolvedValue(undefined);
+		const mem = createInMemoryCompanyFolder({
+			"identity/voice.md": "Initial voice\n",
+		});
+		const snapshots = new InMemorySurfaceFolderSnapshotStore();
+
+		const handlers = createSurfaceExecutionHandlers({
+			controlPlane: {
+				completeSurfacePreview: vi.fn(),
+				completeSurfaceMerge: completeMerge,
+				completeSurfacePublish: vi.fn(),
+			},
+			resolveCodeHostJob: () => f.job,
+			restoreCodeRepoHistory: (input) => restoreSurfaceCodeRepoHistory(f.job, input),
+			folder: mem.folder,
+			folderSnapshots: snapshots,
+		});
+
+		const codeRestoreJobId = randomUUID();
+		await handlers.runMergeJob(
+			{
+				jobId: codeRestoreJobId,
+				kind: "restore_history",
+				surfaceId,
+				sessionId: null,
+				profileId,
+				sourceKind: "code_repo",
+				repositoryKey: "thetaband/website",
+				folderRoot: null,
+				payload: { targetSha: m1.mainAfter, title: "Step back to Rev 1", direction: "back", fromSeq: 2, toSeq: 1 },
+			},
+			new AbortController().signal,
+		);
+		expect(completeMerge).toHaveBeenCalledWith(
+			expect.objectContaining({
+				jobId: codeRestoreJobId,
+				status: "landed",
+				mainBefore: m2.mainAfter,
+			}),
+			expect.any(AbortSignal),
+		);
+		const restoredMainSha = completeMerge.mock.calls[0]?.[0].mainAfter as string;
+		expect(await readFile(join(f.code, "main/index.html"), "utf8")).toBe("<h1>Rev 1</h1>\n");
+
+		completeMerge.mockClear();
+		const folderChangeId = randomUUID();
+		const folderLandJobId = randomUUID();
+		await handlers.runMergeJob(
+			{
+				jobId: folderLandJobId,
+				kind: "land_change",
+				surfaceId,
+				sessionId,
+				profileId,
+				sourceKind: "folder",
+				repositoryKey: null,
+				folderRoot: "identity",
+				payload: { changeIds: [folderChangeId] },
+				approvedChanges: [
+					{
+						changeId: folderChangeId,
+						kind: "folder_patch",
+						parentSha: null,
+						headSha: null,
+						title: "Refine voice",
+						summary: "",
+						patchManifest: [{ op: "write_text", path: "identity/voice.md", content: "Updated voice\n" }],
+						affectedPaths: ["identity/voice.md"],
+					},
+				],
+			},
+			new AbortController().signal,
+		);
+		const folderLandCall = completeMerge.mock.calls[0]?.[0];
+		expect(folderLandCall.status).toBe("landed");
+		expect(mem.files.get("identity/voice.md")).toBe("Updated voice\n");
+		const snapshotId = folderLandCall.mainBefore as string;
+
+		completeMerge.mockClear();
+		const folderBackJobId = randomUUID();
+		await handlers.runMergeJob(
+			{
+				jobId: folderBackJobId,
+				kind: "restore_history",
+				surfaceId,
+				sessionId: null,
+				profileId,
+				sourceKind: "folder",
+				repositoryKey: null,
+				folderRoot: "identity",
+				payload: { snapshotId, applySide: "before", direction: "back", fromSeq: 1, toSeq: 0 },
+			},
+			new AbortController().signal,
+		);
+		expect(completeMerge).toHaveBeenCalledWith(
+			expect.objectContaining({ jobId: folderBackJobId, status: "landed" }),
+			expect.any(AbortSignal),
+		);
+		expect(mem.files.get("identity/voice.md")).toBe("Initial voice\n");
+
+		completeMerge.mockClear();
+		const folderForwardJobId = randomUUID();
+		await handlers.runMergeJob(
+			{
+				jobId: folderForwardJobId,
+				kind: "restore_history",
+				surfaceId,
+				sessionId: null,
+				profileId,
+				sourceKind: "folder",
+				repositoryKey: null,
+				folderRoot: "identity",
+				payload: { snapshotId, applySide: "after", direction: "forward", fromSeq: 0, toSeq: 1 },
+			},
+			new AbortController().signal,
+		);
+		expect(completeMerge).toHaveBeenCalledWith(
+			expect.objectContaining({ jobId: folderForwardJobId, status: "landed" }),
+			expect.any(AbortSignal),
+		);
+		expect(mem.files.get("identity/voice.md")).toBe("Updated voice\n");
+
+		completeMerge.mockClear();
+		mem.mutateExternal("identity/voice.md", "Out-of-band manual edit\n");
+		const folderConflictBackId = randomUUID();
+		await handlers.runMergeJob(
+			{
+				jobId: folderConflictBackId,
+				kind: "restore_history",
+				surfaceId,
+				sessionId: null,
+				profileId,
+				sourceKind: "folder",
+				repositoryKey: null,
+				folderRoot: "identity",
+				payload: { snapshotId, applySide: "before", direction: "back", fromSeq: 1, toSeq: 0 },
+			},
+			new AbortController().signal,
+		);
+		expect(completeMerge).toHaveBeenCalledWith(
+			expect.objectContaining({
+				jobId: folderConflictBackId,
+				status: "conflicted",
+				conflictPaths: ["identity/voice.md"],
+			}),
+			expect.any(AbortSignal),
+		);
+		expect(mem.files.get("identity/voice.md")).toBe("Out-of-band manual edit\n");
+
+		completeMerge.mockClear();
+		const sOverlap = await f.startSession(restoredMainSha);
+		const shaOverlap = await sOverlap.commit({ "index.html": "<h1>Manual hotfix</h1>\n" }, "Manual hotfix");
+		await cherryPickChangeUnits(f.job, {
+			repository: f.repository,
+			changes: [{ changeId: randomUUID(), parentSha: restoredMainSha, headSha: shaOverlap, title: "Hotfix" }],
+		});
+		const codeConflictId = randomUUID();
+		await handlers.runMergeJob(
+			{
+				jobId: codeConflictId,
+				kind: "restore_history",
+				surfaceId,
+				sessionId: null,
+				profileId,
+				sourceKind: "code_repo",
+				repositoryKey: "thetaband/website",
+				folderRoot: null,
+				payload: {
+					fromSha: m1.mainAfter,
+					targetSha: m2.mainAfter,
+					title: "Restore Rev 2",
+					direction: "forward",
+					fromSeq: 1,
+					toSeq: 2,
+				},
+			},
+			new AbortController().signal,
+		);
+		expect(completeMerge).toHaveBeenCalledWith(
+			expect.objectContaining({
+				jobId: codeConflictId,
+				status: "conflicted",
+				conflictPaths: ["index.html"],
+			}),
+			expect.any(AbortSignal),
+		);
+		expect(await readFile(join(f.code, "main/index.html"), "utf8")).toBe("<h1>Manual hotfix</h1>\n");
+	}, 20_000);
 });

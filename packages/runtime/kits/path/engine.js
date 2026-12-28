@@ -1,16 +1,7 @@
-// The path kit's engine: "How does it go, and where is the hole?"
-// One to three lanes (groups of people) run left to right through the same steps. Each step is a node on the path;
-// the evidence (marks) sits as dots under the step it supports; a step nobody has shown dissolves into fog with a
-// gently pulsing "?". When steps carry values the path becomes a band to scale (a funnel).
-// The agent writes only path.json (see KIT.md). Plain ES2020, one IIFE, no network, colours only from --q-* tokens.
 (() => {
 	"use strict";
 
 	const KIT = window.QORPERA_KIT || {};
-	// A concept's page is the thing itself: the Concepts viewer beside it already names the app, says what it is and
-	// who made it, so the page carries no title block and keeps almost nothing around its stage (Jonas, 13 November
-	// 2026: "get rid of it ... minimize the borders/framing around the visual we are just trying to show"). Every
-	// control, sheet and detail stays as it is. `concept` comes from the page (kitPage), never from the data.
 	const BARE = KIT.concept === true;
 	const SVGNS = "http://www.w3.org/2000/svg";
 	const MAX = { title: 40, line: 60, step: 22, lane: 22, note: 90, mark: 40, kind: 14, next: 60, by: 22, figValue: 10, figLabel: 28, word: 28 };
@@ -24,7 +15,6 @@
 		next: "Next",
 		empty: "Nothing to show yet.",
 		more: "more",
-		// a note to the app's owner: the button's label, naming the agent ("Ask Luna"), and what it says once sent
 		tell: "",
 		told: "",
 	};
@@ -32,8 +22,6 @@
 	const reduceMQ = window.matchMedia ? matchMedia("(prefers-reduced-motion: reduce)") : { matches: false };
 	const still = () => reduceMQ.matches;
 
-	// ---------------------------------------------------------------- figures (drawn pictures for a lane)
-	// 48 x 48, stroked in the company colour; class f = soft fill, s = solid, w = window dots, bg = page-coloured.
 	const FIG = {
 		person: '<circle class="f" cx="24" cy="15.5" r="7"/><path class="f" d="M10.5 40.5c1.4-7.6 6.6-12 13.5-12s12.1 4.4 13.5 12z"/>',
 		group:
@@ -60,7 +48,6 @@
 	};
 	const FIG_ALIAS = { people: "group", team: "group", company: "office", building: "office", house: "home", shop: "store", money: "coin", price: "coin", package: "box", delivery: "truck", talk: "chat", speech: "chat", unknown: "question", love: "heart", headband: "headset" };
 
-	// ---------------------------------------------------------------- style
 	const CSS = `
 body{margin:0}
 .pk{position:relative;box-sizing:border-box;min-height:100vh;padding:clamp(16px,2.6vw,36px);background:var(--q-bg);color:var(--q-text);font-family:var(--q-font);-webkit-tap-highlight-color:transparent;overflow-x:hidden;
@@ -90,7 +77,6 @@ body{margin:0}
 .pk-map{position:relative;margin-top:clamp(10px,2.2vh,26px)}
 .pk-map svg{position:absolute;left:0;top:0;overflow:visible;pointer-events:none;max-width:none}
 .pk-quiet{color:var(--q-muted);font-size:15px;margin:0}
-/* paths */
 .pk-ln{fill:none;stroke-linecap:round;stroke-linejoin:round}
 .pk-ln.k{stroke:var(--q-accent)}
 .pk-ln.body{stroke:var(--q-accent);stroke-opacity:.11}
@@ -106,7 +92,6 @@ body{margin:0}
 .pk-fog-hatch{color:var(--pk-fog);opacity:.24}
 .pk-hatch-line{fill:currentColor}
 .pk-mask-blob{fill:currentColor}
-/* lane identity */
 .pk-ident{position:absolute;display:flex;flex-direction:column;align-items:center;text-align:center;gap:10px}
 .pk-pic{position:relative;border-radius:50%;overflow:hidden;display:grid;place-items:center;flex:none;
  background:radial-gradient(130% 130% at 28% 20%,color-mix(in srgb,var(--q-accent) 22%,var(--q-bg)),var(--pk-pic) 64%);
@@ -121,13 +106,11 @@ body{margin:0}
 .pk-pic.ph span{font-size:28px;font-weight:600;color:var(--q-muted)}
 .pk-ident.sm .pk-lane-name{font-size:14px}
 .pk-lane-name{font-size:16px;font-weight:600;line-height:1.25;letter-spacing:-.005em;max-width:100%;overflow-wrap:anywhere}
-/* step labels */
 .pk-step{position:absolute;font-size:15px;font-weight:600;line-height:1.25;letter-spacing:-.005em;text-wrap:balance;transition:color .2s}
 .pk-step.h{text-align:center}
 .pk-step.dim{color:var(--q-muted);font-weight:550}
 .pk-step.hl{color:var(--q-warn)}
 .pk-step small{display:block;font-size:13px;font-weight:500;color:var(--q-muted);margin-top:2px}
-/* nodes */
 .pk-node{position:absolute;margin:0;padding:0;border:0;background:none;border-radius:50%;cursor:pointer;color:inherit;font:inherit;display:grid;place-items:center;transition:scale .25s var(--pk-ease),opacity .25s}
 .pk-node:focus-visible{outline:2px solid var(--q-accent);outline-offset:0}
 .pk-ring{position:relative;display:grid;place-items:center;border-radius:50%;transition:box-shadow .25s var(--pk-ease),transform .25s var(--pk-ease)}
@@ -144,7 +127,6 @@ body{margin:0}
 .pk-val{position:absolute;font-size:clamp(22px,2.4vw,30px);font-weight:650;letter-spacing:-.025em;line-height:1;font-variant-numeric:tabular-nums;white-space:nowrap;pointer-events:none}
 .pk-val.a{color:var(--q-muted)}
 .pk-tag{position:absolute;font-size:12.5px;line-height:1;padding:4px 8px 5px;border-radius:999px;border:1px dashed color-mix(in srgb,var(--q-muted) 70%,transparent);color:var(--q-muted);white-space:nowrap;pointer-events:none}
-/* evidence dots */
 .pk-dot{position:absolute;margin:0;padding:0;border:0;background:none;border-radius:50%;cursor:pointer;display:grid;place-items:center}
 .pk-dot i{display:grid;place-items:center;width:var(--dd,16px);height:var(--dd,16px);border-radius:50%;background:var(--q-accent);color:var(--q-on-accent);transition:transform .2s var(--pk-ease),box-shadow .2s}
 .pk-dot i svg{position:static;width:58%;height:58%;fill:none;stroke:currentColor;stroke-width:1.45;stroke-linecap:round;stroke-linejoin:round}
@@ -160,7 +142,6 @@ body{margin:0}
 .pk-map.focus .pk-lanegroup,.pk-map.focus .pk-node:not(.open),.pk-map.focus .pk-dot:not(.mine),.pk-map.focus .pk-val:not(.mine),.pk-map.focus .pk-count:not(.mine){opacity:.32}
 .pk-lanegroup{transition:opacity .25s}
 .pk-dot,.pk-val{transition:opacity .25s}
-/* the next flag */
 .pk-flag{position:absolute;pointer-events:none}
 .pk-flag svg{position:absolute;overflow:visible}
 .pk-pole{stroke:var(--q-text);stroke-width:1.8;stroke-linecap:round}
@@ -172,7 +153,6 @@ body{margin:0}
 .pk-flag-text .by{display:flex;align-items:center;gap:6px;margin-top:8px;line-height:1.2;font-size:13px;font-weight:500;color:var(--q-muted)}
 .pk-flag-text .by b{display:grid;place-items:center;width:20px;height:20px;border-radius:50%;background:var(--q-accent);color:var(--q-on-accent);font-size:11px;font-weight:650}
 .pk-flag-text .lbl{display:block;font-size:12.5px;line-height:16px;font-weight:650;letter-spacing:.05em;text-transform:uppercase;color:var(--q-accent);margin-bottom:4px}
-/* floating sheet and tip */
 .pk-sheet,.pk-tip{position:absolute;z-index:5;background:color-mix(in srgb,var(--q-text) 3%,var(--q-bg));border:1px solid var(--q-line);border-radius:16px;
  box-shadow:0 1px 2px color-mix(in srgb,var(--q-text) 6%,transparent),0 14px 40px -8px color-mix(in srgb,var(--q-text) 22%,transparent)}
 .pk-sheet{width:320px;padding:16px 16px 10px;animation:pk-sheet .22s var(--pk-ease) both}
@@ -201,9 +181,6 @@ a.pk-row:hover .go{color:var(--q-accent)}
 .pk-tip a{flex:none;display:grid;place-items:center;width:34px;height:34px;border-radius:10px;color:var(--q-accent);text-decoration:none;font-size:16px}
 .pk-tip a:hover{background:var(--q-surface)}
 .pk-sheet.dock{position:fixed;left:12px;right:12px;bottom:12px;top:auto;width:auto;max-height:62vh;overflow:auto}
-/* a note to the app's owner, at the foot of a step's sheet */
-/* the reason a note did not go stands quietly beside the button, over a cell that holds no height of its own, so
-   nothing moves when it comes and goes */
 .pk-tell{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;column-gap:12px;margin:6px 0}
 .pk-tell-c{position:relative;align-self:stretch}
 .pk-tell-b{display:inline-flex;align-items:center;justify-content:center;gap:8px;min-width:40px;min-height:40px;margin:0;padding:0 15px 0 11px;border:0;border-radius:999px;background:color-mix(in srgb,var(--q-text) 7%,transparent);color:var(--q-text);font:inherit;font-size:14px;font-weight:550;line-height:1.2;cursor:pointer;transition:background .2s,opacity .2s}
@@ -216,11 +193,9 @@ a.pk-row:hover .go{color:var(--q-accent)}
 .pk-tell-b.pk-told.pk-bare{padding:0}
 .pk-tell-b.pk-told svg{color:var(--q-good)}
 .pk-tell-why{position:absolute;left:0;right:0;top:50%;transform:translateY(-50%);margin:0;font-size:13px;line-height:1.3;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3;overflow:hidden;color:var(--q-muted)}
-/* motion */
 @keyframes pk-pulse{0%{transform:scale(1);opacity:.6}70%,100%{transform:scale(1.75);opacity:0}}
 @keyframes pk-sheet{from{opacity:0;transform:translateY(4px)}}
 @keyframes pk-wave{0%,100%{transform:skewY(0deg) scaleX(1)}50%{transform:skewY(-5deg) scaleX(.94)}}
-@keyframes pk-drift{from{transform:translateX(0)}to{transform:translateX(-26px)}}
 .pk-pennant{animation:pk-wave 4.2s ease-in-out infinite}
 .pk-intro .pk-lanepath{animation:pk-revealx .52s var(--pk-ease) both;animation-delay:var(--d)}
 .pk-intro.pk-v .pk-lanepath{animation-name:pk-revealy}
@@ -244,7 +219,6 @@ a.pk-row:hover .go{color:var(--q-accent)}
 @media (max-width:520px){.pk-fig-l{font-size:13px}}
 `;
 
-	// ---------------------------------------------------------------- small helpers
 	const isObj = (v) => v != null && typeof v === "object" && !Array.isArray(v);
 	const list = (v) => (Array.isArray(v) ? v : []);
 	const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
@@ -289,16 +263,9 @@ a.pk-row:hover .go{color:var(--q-accent)}
 		return measureCtx.measureText(str).width;
 	}
 
-	// ---------------------------------------------------------------- a note to the app's owner
-	// qorpera.tell (RUNTIME-INTERFACE-APPS.md §3b and §5): one quiet button at the foot of a step's sheet, drawn only
-	// where the bridge has `tell` (an older web, or the page opened outside Qorpera, has none). It asks from a press on
-	// it alone, once per press; the member writes the note on Qorpera's bar above the page.
 	const TELL_AT = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$/;
-	// each thing's note so far, by what it is about: { busy }, { done } or { why } (the reason it did not go)
 	const TOLD = new Map();
-	// the timer that takes a thing's reason away again
 	const QUIET = new Map();
-	// a closed detail keeps no reason: it is gone at once
 	function hushTold() {
 		for (const [key, st] of TOLD)
 			if (st.why) {
@@ -308,7 +275,6 @@ a.pk-row:hover .go{color:var(--q-accent)}
 		for (const x of document.querySelectorAll(".pk-tell-b")) if (x.__tell) x.__tell.paint();
 	}
 	const canTell = () => !!(window.qorpera && typeof window.qorpera.tell === "function");
-	// what a note is about, as one line of at most 60 characters, cut at a word
 	function noteAbout(...parts) {
 		const chars = Array.from(parts.filter(Boolean).join(" · "));
 		if (chars.length <= 60) return chars.join("");
@@ -316,7 +282,6 @@ a.pk-row:hover .go{color:var(--q-accent)}
 		while (end > 0 && chars[end] !== " ") end--;
 		return `${(end > 0 ? chars.slice(0, end) : chars.slice(0, 59)).join("").replace(/[\s·]+$/, "")}…`;
 	}
-	// a draft for the note, as a thing's `ask` gives it: one line of at most 40 characters, or none
 	function askOf(v) {
 		const s = typeof v === "string" ? v.replace(/\s+/g, " ").trim() : "";
 		return Array.from(s).length <= 40 ? s : "";
@@ -327,10 +292,8 @@ a.pk-row:hover .go{color:var(--q-accent)}
 	};
 	function tellFoot(words, about, id, ask) {
 		if (!canTell() || !about) return null;
-		// `at` is only what goes out: the state is the thing's own, so two ids the call cannot take stay two things
 		const at = TELL_AT.test(id || "") ? id : null;
 		const key = `${id}\n${about}`;
-		// a new view of the thing starts without the reason an earlier one showed
 		if ((TOLD.get(key) || {}).why) {
 			clearTimeout(QUIET.get(key));
 			TOLD.delete(key);
@@ -364,7 +327,6 @@ a.pk-row:hover .go{color:var(--q-accent)}
 			const settle = (next) => {
 				clearTimeout(QUIET.get(key));
 				TOLD.set(key, next);
-				// most often the reason is the member's own "not now" of a moment ago: it goes by itself
 				if (next.why) QUIET.set(key, setTimeout(() => TOLD.get(key) === next && settle({}), 6000));
 				for (const x of document.querySelectorAll(".pk-tell-b")) if (x.__tell && x.__tell.key === key) x.__tell.paint();
 			};
@@ -380,7 +342,6 @@ a.pk-row:hover .go{color:var(--q-accent)}
 		return el("div", "pk-tell", null, [b, el("div", "pk-tell-c", null, why)]);
 	}
 
-	// ---------------------------------------------------------------- the data
 	function markWords(v, fallback) {
 		if (typeof v === "string" && v.trim()) return { one: cut(v, MAX.word), many: cut(v, MAX.word) };
 		if (Array.isArray(v) && v.length) return { one: cut(v[0], MAX.word), many: cut(v[1] ?? v[0], MAX.word) };
@@ -399,7 +360,6 @@ a.pk-row:hover .go{color:var(--q-accent)}
 		if (isObj(raw.words)) for (const k of Object.keys(WORDS)) if (cut(raw.words[k], MAX.word)) words[k] = cut(raw.words[k], MAX.word);
 		const mw = markWords(raw.markWord ?? raw.markWords, lang === "da" ? { one: "kilde", many: "kilder" } : { one: "mark", many: "marks" });
 
-		// steps
 		const steps = [];
 		const byId = new Map();
 		for (const s of list(raw.steps)) {
@@ -417,7 +377,6 @@ a.pk-row:hover .go{color:var(--q-accent)}
 			return byId.get(k) || steps.find((s) => s.name.toLowerCase() === k.toLowerCase() || s.id.toLowerCase() === k.toLowerCase()) || null;
 		};
 
-		// lanes
 		let lanesRaw = list(raw.lanes).filter(isObj).slice(0, 3);
 		if (!lanesRaw.length) lanesRaw = [{ id: "_", name: "" }];
 		const lanes = [];
@@ -467,7 +426,6 @@ a.pk-row:hover .go{color:var(--q-accent)}
 			return lanes.find((l) => l.id.toLowerCase() === k || l.name.toLowerCase() === k) || null;
 		};
 
-		// marks
 		const marks = [];
 		for (const m of list(raw.marks).slice(0, 120)) {
 			if (!isObj(m)) continue;
@@ -488,7 +446,6 @@ a.pk-row:hover .go{color:var(--q-accent)}
 			for (const l of targets) l.at.get(st.id).marks.push(mark);
 		}
 
-		// states: what the agent said, else read from the marks (a mark reaches its step and every step before it)
 		for (const lane of lanes) {
 			const order = steps.filter((s) => lane.at.has(s.id));
 			let last = -1;
@@ -507,7 +464,6 @@ a.pk-row:hover .go{color:var(--q-accent)}
 			lane.order = order.map((s) => s.id);
 		}
 
-		// next
 		let next = null;
 		if (isObj(raw.next) && cut(raw.next.text, MAX.next)) {
 			const nl = raw.next.lane == null || raw.next.lane === "all" ? null : findLane(raw.next.lane);
@@ -521,7 +477,6 @@ a.pk-row:hover .go{color:var(--q-accent)}
 			if (st) next = { text: cut(raw.next.text, MAX.next), by: cut(raw.next.by, MAX.by), step: st.id, lane: nl ? nl.id : (lanes.length === 1 ? lanes[0].id : "all") };
 		}
 
-		// hand-given figures
 		const figures = list(raw.figures)
 			.filter(isObj)
 			.slice(0, 3)
@@ -535,13 +490,22 @@ a.pk-row:hover .go{color:var(--q-accent)}
 		return { lang, title: cut(raw.title, MAX.title), line: cut(raw.line, MAX.line), words, mw, steps, lanes, marks, next, figures };
 	}
 
-	// ---------------------------------------------------------------- what the engine works out by itself
 	function compute(m) {
-		const nf = new Intl.NumberFormat(m.lang);
-		const pf = (v) => new Intl.NumberFormat(m.lang, { style: "percent", maximumFractionDigits: v < 0.1 ? 1 : 0 }).format(v);
+		let nf;
+		let pf0;
+		let pf1;
+		try {
+			nf = new Intl.NumberFormat(m.lang);
+			pf0 = new Intl.NumberFormat(m.lang, { style: "percent", maximumFractionDigits: 0 });
+			pf1 = new Intl.NumberFormat(m.lang, { style: "percent", maximumFractionDigits: 1 });
+		} catch {
+			nf = new Intl.NumberFormat("en");
+			pf0 = new Intl.NumberFormat("en", { style: "percent", maximumFractionDigits: 0 });
+			pf1 = new Intl.NumberFormat("en", { style: "percent", maximumFractionDigits: 1 });
+		}
+		const pf = (v) => (v < 0.1 ? pf1 : pf0).format(v);
 		const out = [];
 		const unit = (n) => (n === 1 ? m.mw.one : m.mw.many);
-		// a mark counts for its step and every step before it in its lane
 		const reach = new Map(m.steps.map((s) => [s.id, new Set()]));
 		for (const lane of m.lanes) {
 			lane.order.forEach((sid, k) => {
@@ -559,7 +523,6 @@ a.pk-row:hover .go{color:var(--q-accent)}
 			if (weakest && weakest.c < m.marks.length)
 				out.push({ n: weakest.c, text: nf.format(weakest.c), unit: unit(weakest.c), label: weakest.step.name, hole: true, kind: "weak", step: weakest.step.id, warn: true });
 		}
-		// a funnel: the end of the first lane with numbers, and its weakest passage
 		const funnel = m.lanes.find((l) => l.order.filter((id) => l.at.get(id).value != null).length >= 2);
 		if (funnel) {
 			const pts = funnel.order.filter((id) => funnel.at.get(id).value != null).map((id) => ({ id, v: funnel.at.get(id).value, name: m.steps.find((s) => s.id === id).name }));
@@ -581,12 +544,12 @@ a.pk-row:hover .go{color:var(--q-accent)}
 		return { figures, nf };
 	}
 
-	// ---------------------------------------------------------------- the page
 	let model = null;
 	let calc = null;
 	let root = null;
 	let mapEl = null;
 	let introDone = false;
+	let introTimer = 0;
 	const ui = { open: null, tip: null, tipPinned: false };
 	let tipEl = null;
 	let sheetEl = null;
@@ -602,6 +565,7 @@ a.pk-row:hover .go{color:var(--q-accent)}
 	}
 
 	function quiet(msg) {
+		clearTimeout(introTimer);
 		injectStyle();
 		if (!root) {
 			root = el("main", BARE ? "pk pk--bare" : "pk");
@@ -611,6 +575,7 @@ a.pk-row:hover .go{color:var(--q-accent)}
 	}
 
 	function render() {
+		clearTimeout(introTimer);
 		injectStyle();
 		const m = model;
 		document.documentElement.lang = m.lang;
@@ -647,7 +612,7 @@ a.pk-row:hover .go{color:var(--q-accent)}
 		layout();
 		if (animate) {
 			introDone = true;
-			setTimeout(() => root && root.classList.remove("pk-intro"), 1700);
+			introTimer = setTimeout(() => root && root.classList.remove("pk-intro"), 1700);
 		}
 	}
 
@@ -670,7 +635,6 @@ a.pk-row:hover .go{color:var(--q-accent)}
 	}
 	const CSS_escape = (s) => (window.CSS && CSS.escape ? CSS.escape(s) : String(s).replace(/["\\]/g, "\\$&"));
 
-	// ---------------------------------------------------------------- layout and drawing
 	function pictureFor(lane, size) {
 		const pic = el("div", "pk-pic");
 		pic.style.width = pic.style.height = `${Math.round(size)}px`;
@@ -715,7 +679,6 @@ a.pk-row:hover .go{color:var(--q-accent)}
 		const keepFocus = document.activeElement && mapEl.contains(document.activeElement) ? document.activeElement.getAttribute("data-key") : null;
 		mapEl.replaceChildren();
 		closeTip(true);
-		// a sheet docked on a phone hangs on root, not on the map: take it away too before it is drawn again
 		if (sheetEl) sheetEl.remove();
 		sheetEl = null;
 		draw(m, g);
@@ -726,7 +689,6 @@ a.pk-row:hover .go{color:var(--q-accent)}
 		if (ui.open) openSheet(ui.open.lane, ui.open.step, true);
 	}
 
-	// Sizes that grow with the room: k = 1 at a 1280 x 800 laptop with two lanes.
 	function sizes(k, phone) {
 		if (phone) return { nodeD: 24, ringW: 5, uD: 44, uQ: 19, dotD: 22, pitch: 27, lineW: 5, bodyW: 18 };
 		return {
@@ -741,7 +703,6 @@ a.pk-row:hover .go{color:var(--q-accent)}
 		};
 	}
 
-	// how the flag's words wrap, for room above a lane
 	function flagTextH(m, width) {
 		if (!m.next) return 0;
 		const font = getComputedStyle(root).fontFamily;
@@ -751,7 +712,6 @@ a.pk-row:hover .go{color:var(--q-accent)}
 	const flagLanes = (m) => {
 		if (!m.next) return [];
 		if (m.next.lane === "all") {
-			// every lane where that step is still a hole; else where it is only assumed; else every lane that has it
 			const where = (ok) => m.lanes.map((l, i) => (l.at.has(m.next.step) && ok(l.at.get(m.next.step).state) ? i : -1)).filter((i) => i >= 0);
 			const holes = where((st) => st === "unknown");
 			if (holes.length) return holes;
@@ -762,7 +722,6 @@ a.pk-row:hover .go{color:var(--q-accent)}
 		return i >= 0 ? [i] : [];
 	};
 
-	// Horizontal: lanes are rows, steps are columns.
 	function geomH(m, W) {
 		const L = m.lanes.length;
 		const S = m.steps.length;
@@ -787,7 +746,6 @@ a.pk-row:hover .go{color:var(--q-accent)}
 		const fl = flagLanes(m);
 		const textW = clamp(spacing * 0.8, 160, 270);
 		const fH = flagTextH(m, textW);
-		// room each lane needs above its line and below it
 		const above = [];
 		const below = [];
 		m.lanes.forEach((lane, i) => {
@@ -822,7 +780,6 @@ a.pk-row:hover .go{color:var(--q-accent)}
 		return { vertical: false, W, H, L, S, k, z, headerH, headerTop, above, below, between, pic, identW, x0, x1, spacing, stepPos, lines, maxBand, hasVal, perRow, textW, P: (f, c) => [f, c] };
 	}
 
-	// Vertical (phone): lanes are columns, steps are rows; step names in the left column.
 	function geomV(m, W) {
 		const L = m.lanes.length;
 		const S = m.steps.length;
@@ -854,7 +811,6 @@ a.pk-row:hover .go{color:var(--q-accent)}
 		return { vertical: true, W, H, L, S, k: 1, z, headerH, rowH, pic, stepW, colW, laneX, lines: laneX, perRow, spacing: rowH, stepPos, maxBand, hasVal, flagH, textW, P: (f, c) => [c, f] };
 	}
 
-	// a small sign for the kind of a mark, from words in Danish and English; else the kind's first letter
 	const KIND_SIGNS = [
 		["bars", "statisti data tal survey spørgeskema måling measure poll analyse analysis undersøgelse"],
 		["pillars", "myndighed authority government offentlig public ministeri styrelse agency regulator lov law"],
@@ -910,12 +866,10 @@ a.pk-row:hover .go{color:var(--q-accent)}
 		const intro = root.classList.contains("pk-intro");
 		const lineDur = 520;
 		const laneDelay = (i) => 30 + i * 60;
-		// time at which the drawing line reaches a flow position
 		const reachAt = (i, f) => {
 			const start = g.vertical ? g.headerH : 0;
 			const end = g.vertical ? g.H : g.W;
 			const p = clamp((f - start) / Math.max(1, end - start), 0, 1);
-			// the reveal eases out, so the line reaches far columns early
 			return laneDelay(i) + lineDur * 0.85 * (1 - (1 - p) ** (1 / 3));
 		};
 		const maxVal = Math.max(1, ...m.lanes.flatMap((l) => l.order.map((id) => l.at.get(id).value ?? 0)));
@@ -928,7 +882,6 @@ a.pk-row:hover .go{color:var(--q-accent)}
 		const fogAt = 360;
 		const flagAt = 560;
 
-		// meridians and step labels
 		const back = sv("svg", { width: g.W, height: g.H, "aria-hidden": "true" });
 		mapEl.append(back);
 		const font = getComputedStyle(root).fontFamily;
@@ -949,7 +902,6 @@ a.pk-row:hover .go{color:var(--q-accent)}
 				lab.style.display = "flex";
 				lab.style.alignItems = "flex-end";
 				lab.style.justifyContent = "center";
-				// a quiet meridian through the column
 				const lastI = g.lines.length - 1;
 				back.append(sv("line", { class: "pk-meridian", x1: r1(g.stepPos[k]), y1: r1(g.headerTop + g.headerH - 2), x2: r1(g.stepPos[k]), y2: r1(Math.min(g.H - 4, g.lines[lastI] + g.below[lastI] * 0.8)) }));
 			}
@@ -957,7 +909,6 @@ a.pk-row:hover .go{color:var(--q-accent)}
 			labels.push(lab);
 		});
 
-		// layers: lane lines, then the fog, then nodes and dots on top
 		const fogBlobs = [];
 		const front = document.createDocumentFragment();
 
@@ -966,7 +917,6 @@ a.pk-row:hover .go{color:var(--q-accent)}
 			const group = el("div", "pk-lanegroup");
 			group.dataset.lane = lane.id;
 			mapEl.append(group);
-			// identity
 			const ident = el("div", "pk-ident");
 			ident.append(pictureFor(lane, g.pic));
 			if (lane.name) ident.append(el("div", "pk-lane-name", null, lane.name));
@@ -979,7 +929,6 @@ a.pk-row:hover .go{color:var(--q-accent)}
 			ident.style.setProperty("--d", `${Math.max(0, laneDelay(i) - 40)}ms`);
 			group.append(ident);
 
-			// the lane's path
 			const svg = sv("svg", { class: "pk-lanepath", width: g.W, height: g.H, "aria-hidden": "true" });
 			svg.style.setProperty("--d", `${laneDelay(i)}ms`);
 			const defs = sv("defs");
@@ -997,7 +946,6 @@ a.pk-row:hover .go{color:var(--q-accent)}
 				const tB = thick(e.value);
 				const tA = prev ? thick(prev.value) : tB;
 				if (e.state === "unknown") {
-					// the line fades out and goes on as a faint dotted trail into the fog
 					if (!prev || prev.state !== "unknown") {
 						const gid = `pk-fade-${i}-${k}`;
 						const [ax, ay] = P(fromF, c);
@@ -1012,7 +960,6 @@ a.pk-row:hover .go{color:var(--q-accent)}
 						else svg.append(sv("path", { class: "pk-ln", d: `M${pt(prev ? prevF : fromF, c)}L${pt(toF, c)}`, stroke: `url(#${gid})`, "stroke-width": z.lineW }));
 					}
 					svg.append(sv("path", { class: `pk-ln dots${prev && prev.state === "unknown" ? " deep" : ""}`, d: `M${pt(fromF + 8, c)}L${pt(toF, c)}`, "stroke-width": r1(z.lineW * 0.55) }));
-					// fog: around the node, over the trail leading in, and joining a neighbour lane that is also unknown here
 					const rc = g.vertical ? g.colW * 0.46 : clamp((g.above[i] + g.below[i]) * 0.42, 58, 150);
 					cloud(fogBlobs, f, c, g.spacing * 0.52, rc, i * 7 + k);
 					if (!prev || prev.state !== "unknown") cloud(fogBlobs, f - g.spacing * 0.4, c, g.spacing * 0.3, rc * 0.55, i * 7 + k + 3);
@@ -1032,7 +979,6 @@ a.pk-row:hover .go{color:var(--q-accent)}
 				prevF = f;
 			});
 
-			// a slow, sparse flow along the known part of the lane, fading where knowledge ends
 			if (!still()) {
 				let endF = null;
 				let endUnknown = false;
@@ -1061,7 +1007,6 @@ a.pk-row:hover .go{color:var(--q-accent)}
 				}
 			}
 
-			// nodes, values, tags, dots, counts
 			lane.order.forEach((sid) => {
 				const s = m.steps.find((x) => x.id === sid);
 				const e = lane.at.get(sid);
@@ -1086,7 +1031,6 @@ a.pk-row:hover .go{color:var(--q-accent)}
 				});
 				front.append(node);
 				const half = Math.max(thick(e.value) / 2, nodeHalf(e));
-				// value (funnel number)
 				if (e.value != null || e.valueText) {
 					const v = el("div", `pk-val${e.state === "assumed" ? " a" : ""}`, { "data-lane": lane.id, "data-step": sid }, e.value != null ? calc.nf.format(e.value) : e.valueText);
 					if (g.vertical) {
@@ -1109,7 +1053,6 @@ a.pk-row:hover .go{color:var(--q-accent)}
 					tag.style.setProperty("--d", `${t + 60}ms`);
 					front.append(tag);
 				}
-				// the dots: a neat cluster under the step (beside it on a phone), each with a sign for its kind
 				const marks = e.marks;
 				if (!marks.length) return;
 				const n = marks.length;
@@ -1172,7 +1115,6 @@ a.pk-row:hover .go{color:var(--q-accent)}
 					});
 					front.append(dot);
 				});
-				// how much is behind the step, said without hovering
 				const cnt = el("div", "pk-count", { "data-lane": lane.id, "data-step": sid, "aria-hidden": "true" }, [el("b", null, null, calc.nf.format(n)), word]);
 				if (g.vertical) place(cnt, leftX, lastY + dd / 2 + 4);
 				else place(cnt, right + 10, firstY - 11);
@@ -1181,7 +1123,6 @@ a.pk-row:hover .go{color:var(--q-accent)}
 			});
 		});
 
-		// the fog (the hole), arriving last
 		if (fogBlobs.length) {
 			const wrap = el("div", "pk-fogwrap");
 			wrap.style.cssText = "position:absolute;left:0;top:0;pointer-events:none";
@@ -1216,7 +1157,6 @@ a.pk-row:hover .go{color:var(--q-accent)}
 			}
 			mask.append(blobs);
 			const pat = sv("pattern", { id: "pk-hatch", width: "8", height: "8", patternUnits: "userSpaceOnUse", patternTransform: "rotate(-40)" }, [sv("rect", { class: "pk-hatch-line", width: "1.4", height: "8" })]);
-			if (!still()) pat.append(sv("animate", { attributeName: "x", from: "0", to: "8", dur: "10s", repeatCount: "indefinite" }));
 			fog.append(
 				sv("defs", null, [sv("filter", { id: "pk-feather", x: "-60%", y: "-60%", width: "220%", height: "220%" }, [sv("feGaussianBlur", { stdDeviation: r1(blur) })]), mask, pat]),
 				sv("g", { mask: "url(#pk-fogmask)" }, [
@@ -1230,7 +1170,6 @@ a.pk-row:hover .go{color:var(--q-accent)}
 		mapEl.append(front);
 		mapEl.append(...labels);
 
-		// the next flag, planted in the hole
 		if (m.next) drawFlag(m, g, flagAt);
 	}
 
@@ -1240,7 +1179,6 @@ a.pk-row:hover .go{color:var(--q-accent)}
 		return `M${p(fA, c - tA / 2)}C${p(mid, c - tA / 2)} ${p(mid, c - tB / 2)} ${p(fB, c - tB / 2)}L${p(fB, c + tB / 2)}C${p(mid, c + tB / 2)} ${p(mid, c + tA / 2)} ${p(fA, c + tA / 2)}Z`;
 	}
 
-	// a soft cloud: one ellipse and a few smaller puffs around it, the same every time for the same place
 	function cloud(out, f, c, rf, rc, seed) {
 		const rnd = (k) => {
 			const x = Math.sin((seed + 1) * 12.9898 + k * 78.233) * 43758.5453;
@@ -1253,7 +1191,6 @@ a.pk-row:hover .go{color:var(--q-accent)}
 		}
 	}
 
-	// The next step: a flag planted in each "?" it will fill, the words beside the first one.
 	function drawFlag(m, g, at) {
 		const nx = m.next;
 		const s = m.steps.find((x) => x.id === nx.step);
@@ -1272,7 +1209,6 @@ a.pk-row:hover .go{color:var(--q-accent)}
 		lanesIdx.forEach((i, n) => {
 			const [x, y] = g.P(f, g.lines[i]);
 			const r = ringR(i);
-			// the foot sits on the ring's upper right
 			const fx = x + r * 0.62;
 			const fy = y - r * 0.62;
 			const withText = n === 0 && !g.vertical;
@@ -1305,7 +1241,6 @@ a.pk-row:hover .go{color:var(--q-accent)}
 			} else mapEl.append(wrap);
 		});
 		if (g.vertical) {
-			// on a phone the words stand in the room kept under the step's row
 			const i = lanesIdx[0];
 			const [x, y] = g.P(f, g.lines[i]);
 			const box = el("div", "pk-flag pk-flag-v", { role: "note" });
@@ -1323,7 +1258,6 @@ a.pk-row:hover .go{color:var(--q-accent)}
 		}
 	}
 
-	// ---------------------------------------------------------------- the detail sheet (a tapped step)
 	function openSheet(laneId, stepId, quietly) {
 		const m = model;
 		const lane = m.lanes.find((l) => l.id === laneId);
@@ -1375,7 +1309,6 @@ a.pk-row:hover .go{color:var(--q-accent)}
 		if (m.next && m.next.step === stepId && (m.next.lane === "all" || m.next.lane === laneId)) {
 			sh.append(el("div", "pk-none", null, [el("span", null, { "aria-hidden": "true", style: "color:var(--q-accent)" }, "⚑"), `${m.words.next}: ${m.next.text}${m.next.by ? ` (${m.next.by})` : ""}`]));
 		}
-		// a path with no lanes of its own is one lane for all: its steps are named alone
 		const one = laneId === "_";
 		const tell = tellFoot(m.words, noteAbout(step.name, one ? "" : lane.name), one ? stepId : `${laneId}:${stepId}`, e.ask);
 		if (tell) sh.append(tell);
@@ -1392,7 +1325,6 @@ a.pk-row:hover .go{color:var(--q-accent)}
 			sh.style.left = "0px";
 			sh.style.top = "0px";
 			const h = sh.offsetHeight;
-			// under the step's own dots when there is room, else beside the step
 			let below = ny + 24;
 			for (const d of mapEl.querySelectorAll(`.pk-dot${sel}`)) below = Math.max(below, parseFloat(d.style.top) + d.offsetHeight + 8);
 			below = Math.max(below, ny + (lane.at.get(stepId).state === "unknown" ? geom.z.uD : geom.z.nodeD) / 2 + 12);
@@ -1433,7 +1365,6 @@ a.pk-row:hover .go{color:var(--q-accent)}
 		}
 	}
 
-	// ---------------------------------------------------------------- the tip (a dot under the pointer)
 	function showTip(dot, mk, laneId, pin) {
 		clearTimeout(tipTimer);
 		if (ui.tip && ui.tip.key === mk.key && ui.tip.lane === laneId && tipEl) {
@@ -1456,7 +1387,6 @@ a.pk-row:hover .go{color:var(--q-accent)}
 			if (ev.relatedTarget && (t.contains(ev.relatedTarget) || ev.relatedTarget === dot)) return;
 			if (!ui.tipPinned) scheduleTipClose();
 		});
-		// right after the dot in the document, so Tab reaches the ↗
 		dot.after(t);
 		tipEl = t;
 		const dx = parseFloat(dot.style.left) + dot.offsetWidth / 2;
@@ -1464,7 +1394,7 @@ a.pk-row:hover .go{color:var(--q-accent)}
 		const w = t.offsetWidth;
 		const h = t.offsetHeight;
 		const W = mapEl.clientWidth;
-		let left = clamp(dx - w / 2, -4, W - w + 4);
+		const left = clamp(dx - w / 2, -4, W - w + 4);
 		let top = dy + dot.offsetHeight / 2 + 8;
 		if (top + h > mapEl.clientHeight + 30) top = dy - dot.offsetHeight / 2 - 8 - h;
 		t.style.left = `${left}px`;
@@ -1474,7 +1404,7 @@ a.pk-row:hover .go{color:var(--q-accent)}
 		clearTimeout(tipTimer);
 		tipTimer = setTimeout(() => closeTip(), 160);
 	}
-	function closeTip(now) {
+	function closeTip() {
 		clearTimeout(tipTimer);
 		if (tipEl) tipEl.remove();
 		tipEl = null;
@@ -1483,7 +1413,6 @@ a.pk-row:hover .go{color:var(--q-accent)}
 		ui.tipPinned = false;
 	}
 
-	// ---------------------------------------------------------------- global keys and taps
 	document.addEventListener("keydown", (ev) => {
 		if (ev.key !== "Escape") return;
 		if (tipEl) {
@@ -1518,10 +1447,13 @@ a.pk-row:hover .go{color:var(--q-accent)}
 	window.addEventListener("resize", onResize);
 	if (window.ResizeObserver) new ResizeObserver(onResize).observe(document.documentElement);
 
-	// ---------------------------------------------------------------- loading
 	let lastRead = 0;
 	let pending = 0;
+	let lastText = null;
+	let loads = 0;
+	let latest = 0;
 	async function load() {
+		const seq = ++loads;
 		lastRead = Date.now();
 		let raw;
 		let txt;
@@ -1530,19 +1462,26 @@ a.pk-row:hover .go{color:var(--q-accent)}
 			if (!bridge || typeof bridge.read !== "function") throw new Error("no bridge");
 			const app = KIT.app || "";
 			const file = KIT.data || "path.json";
-			// the page puts the company's live values in place of the data's bindings
 			const res = await (typeof KIT.load === "function" ? KIT.load() : bridge.read(`apps/${app}/${file}`));
-			txt = typeof res === "string" ? res : res && (res.text ?? res.content);
-			raw = JSON.parse(String(txt));
+			if (seq < latest) return;
+			txt = typeof res === "string" ? res : res && (res.text ?? (res.content && res.content.text) ?? res.content);
+			if (typeof txt !== "string") throw new Error("no text");
+			if (txt === lastText && model && root) {
+				latest = seq;
+				return;
+			}
+			raw = JSON.parse(txt);
 			const next = normalize(raw);
 			if (!next.steps.length) throw new Error("no steps");
+			latest = seq;
+			lastText = txt;
 			model = next;
 			render();
 			lastW = root.clientWidth;
 			lastH = window.innerHeight;
-		} catch (err) {
+		} catch {
+			if (seq < latest) return;
 			if (!model) quiet((raw && isObj(raw.words) && cut(raw.words.empty, 60)) || WORDS.empty);
-			// a read that gave no text: keep what is shown, and read again ten seconds later, until a read works
 			if (typeof txt !== "string") {
 				clearTimeout(pending);
 				pending = setTimeout(load, 10000);
@@ -1555,12 +1494,11 @@ a.pk-row:hover .go{color:var(--q-accent)}
 	}
 	function start() {
 		load();
-		// a live value that moved: read again at once
 		if (typeof KIT.onLive === "function") KIT.onLive(load);
 		try {
 			if (window.qorpera && typeof window.qorpera.onChange === "function") window.qorpera.onChange(onChange);
-		} catch (e) {
-			/* the frame may not offer it */
+		} catch (err) {
+			if (err) console.warn(err);
 		}
 	}
 	if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start);

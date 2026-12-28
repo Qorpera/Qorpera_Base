@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
-import type { StudioBinaryRef, SurfaceSummary } from "@qorpera/contracts";
+import type { StudioBinaryRef, SurfaceSummary, SurfaceWorkspace } from "@qorpera/contracts";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { surfaceDocSlug } from "../src/app/surfaces-store.ts";
 import { SurfaceReportView } from "../src/app/views/surface-report-view.ts";
 import { prepareStudioHtmlPreview, SurfaceStudioView } from "../src/app/views/surface-studio-view.ts";
-import { frameParsedPage, PAGE_FRAME_URL } from "../src/ui/page-frame.ts";
+import { frameParsedPage } from "../src/ui/page-frame.ts";
 import { deferred } from "./fixtures.ts";
 import {
 	CHANGES,
@@ -271,7 +272,7 @@ async function settle(): Promise<void> {
 }
 
 describe("SurfaceStudioView", () => {
-	it("composes toggled folder_patch ChangeUnits live over Brand palette, typography, and voice docs", async () => {
+	it("composes the open session's folder_patch ChangeUnits live over Brand palette, typography, and voice docs", async () => {
 		const brand = brandSummary();
 		const c1 = change(CHANGES[0], 1, "staged", {
 			surfaceId: BRAND_ID,
@@ -305,6 +306,7 @@ describe("SurfaceStudioView", () => {
 			},
 			{ op: "write_text", path: "brand/voice.md", content: "Warm, quiet, Danish craft.\n" },
 		]);
+		store.openDrawer(BRAND_ID, SESSION);
 
 		const view = new SurfaceStudioView({
 			store,
@@ -320,7 +322,7 @@ describe("SurfaceStudioView", () => {
 		});
 		document.body.append(view.el);
 
-		expect(view.el.querySelector(".studio-badge")?.textContent).toBe("2 live changes applied");
+		expect(view.el.querySelector(".studio-badge")).toBeNull();
 		expect(view.el.querySelector('[data-token="colors.accent"] code')?.textContent).toBe("#c9643b");
 		expect(view.el.querySelector('[data-token="colors.accent"]')?.classList.contains("is-changed")).toBe(true);
 		expect(view.el.querySelector('[data-token="colors.paper"]')?.classList.contains("is-changed")).toBe(false);
@@ -332,11 +334,16 @@ describe("SurfaceStudioView", () => {
 			"Warm, quiet, Danish craft.",
 		);
 
-		await store.toggleChange(BRAND_ID, CHANGES[0]);
+		store.closeDrawer();
 		view.update();
-		expect(view.el.querySelector(".studio-badge")?.textContent).toBe("1 live change applied");
 		expect(view.el.querySelector('[data-token="colors.accent"] code')?.textContent).toBe("#d76f45");
 		expect(view.el.querySelector('[data-token="colors.accent"]')?.classList.contains("is-changed")).toBe(false);
+		expect(view.el.querySelector('[data-token="typography.display"] code')?.textContent).toBe("Georgia");
+		expect(view.el.querySelector('[data-file="brand/voice.md"]')?.textContent).toContain("Calm and direct.");
+
+		store.openDrawer(BRAND_ID, SESSION);
+		view.update();
+		expect(view.el.querySelector('[data-token="colors.accent"] code')?.textContent).toBe("#c9643b");
 		expect(view.el.querySelector('[data-file="brand/voice.md"]')?.textContent).toContain(
 			"Warm, quiet, Danish craft.",
 		);
@@ -353,19 +360,30 @@ describe("SurfaceStudioView", () => {
 		store.dispose();
 	});
 
-	it("surfaces overlapping folder_patch conflicts inline with 1-click Reconcile while preserving the last clean snapshot", async () => {
+	it("silently reconciles overlapping folder_patch edits, slots in cached overlays, and shows a plain retry bar only on failure", async () => {
 		const brand = brandSummary();
 		const c1 = change(CHANGES[0], 1, "staged", { surfaceId: BRAND_ID, kind: "folder_patch" });
 		const c2 = change(CHANGES[1], 2, "staged", { surfaceId: BRAND_ID, kind: "folder_patch" });
-		const reconcileChanges = vi.fn(async () =>
-			session(["staged", "staged"], { id: SESSION, surfaceId: BRAND_ID, state: "reconciling" }),
-		);
+		const recId = "55555555-5555-4555-8555-555555555555";
+		const ensureSurfaceReconciliation = vi.fn(async () => ({
+			id: recId,
+			surfaceId: BRAND_ID,
+			compositionKey: "k1",
+			baseFingerprint: "folder-rev:0",
+			selectedChangeIds: [CHANGES[0], CHANGES[1]],
+			status: "queued" as const,
+			patchManifest: null,
+			commitSha: null,
+			treeSha: null,
+			errorDetail: null,
+			updatedAt: "2026-11-24T00:00:00Z",
+		}));
 		const client = fakeClient({
 			listSurfaces: vi.fn(async () => [summary(), brand]),
 			getSurfaceWorkspace: vi.fn(async () =>
 				workspace([session(["staged", "staged"], { surfaceId: BRAND_ID, changes: [c1, c2] })], { surface: brand }),
 			),
-			reconcileChanges,
+			ensureSurfaceReconciliation,
 		});
 		const store = storeWith(client);
 		await store.load();
@@ -376,6 +394,7 @@ describe("SurfaceStudioView", () => {
 		store.setStudioPatch(CHANGES[1], [
 			{ op: "merge_json", path: "brand/tokens.json", patch: { colors: { accent: "#1f5e5b" } } },
 		]);
+		store.openDrawer(BRAND_ID, SESSION);
 
 		const view = new SurfaceStudioView({
 			store,
@@ -384,13 +403,138 @@ describe("SurfaceStudioView", () => {
 			baseFiles: { "brand/tokens.json": JSON.stringify({ colors: { accent: "#d76f45" } }) },
 		});
 		document.body.append(view.el);
-
-		const conflict = view.el.querySelector(".studio-conflict")!;
-		expect(conflict.textContent).toContain("brand/tokens.json");
-		expect(view.el.querySelector('[data-token="colors.accent"] code')?.textContent).toBe("#c9643b");
-		conflict.querySelector<HTMLButtonElement>('[data-act="studio-reconcile"]')!.click();
 		await new Promise((resolve) => setTimeout(resolve, 0));
-		expect(reconcileChanges).toHaveBeenCalledWith(BRAND_ID, [CHANGES[0], CHANGES[1]]);
+
+		expect(view.el.querySelector(".studio-conflict")).toBeNull();
+		expect(view.el.querySelector('[data-act="studio-reconcile"]')).toBeNull();
+		expect(view.el.querySelector(".studio-updating-pill")).not.toBeNull();
+		expect(view.el.querySelector('[data-token="colors.accent"] code')?.textContent).toBe("#c9643b");
+		expect(ensureSurfaceReconciliation).toHaveBeenCalledTimes(1);
+		expect(ensureSurfaceReconciliation).toHaveBeenCalledWith(
+			BRAND_ID,
+			[CHANGES[0], CHANGES[1]],
+			["brand/tokens.json"],
+			false,
+		);
+
+		const currentWs = store.workspace(BRAND_ID)!;
+		store.store.set({
+			workspaces: {
+				...store.state.workspaces,
+				[BRAND_ID]: {
+					...currentWs,
+					reconciliations: [
+						{
+							id: recId,
+							surfaceId: BRAND_ID,
+							compositionKey: "k1",
+							baseFingerprint: "folder-rev:0",
+							selectedChangeIds: [CHANGES[0], CHANGES[1]],
+							status: "ready",
+							patchManifest: [
+								{ op: "merge_json", path: "brand/tokens.json", patch: { colors: { accent: "#1f5e5b" } } },
+							],
+							commitSha: null,
+							treeSha: null,
+							errorDetail: null,
+							updatedAt: "2026-11-24T00:00:05Z",
+						},
+					],
+				},
+			},
+		});
+		view.update();
+		expect(view.el.querySelector(".studio-reconcile-retry")).toBeNull();
+		expect(view.el.querySelector('[data-token="colors.accent"] code')?.textContent).toBe("#1f5e5b");
+
+		store.store.set({
+			workspaces: {
+				...store.state.workspaces,
+				[BRAND_ID]: {
+					...currentWs,
+					reconciliations: [
+						{
+							id: recId,
+							surfaceId: BRAND_ID,
+							compositionKey: "k1",
+							baseFingerprint: "folder-rev:0",
+							selectedChangeIds: [CHANGES[0], CHANGES[1]],
+							status: "failed",
+							patchManifest: null,
+							commitSha: null,
+							treeSha: null,
+							errorDetail: "Couldn't update preview",
+							updatedAt: "2026-11-24T00:00:10Z",
+						},
+					],
+				},
+			},
+		});
+		view.update();
+		const retryBar = view.el.querySelector(".studio-reconcile-retry")!;
+		expect(retryBar.textContent).toContain("Couldn't update preview");
+		const REASON = "These changes were made on a member's own Claude account. Combine them yourself to go on.";
+		const failed = store.state.workspaces[BRAND_ID]!;
+		const withDetail = (errorDetail: string) =>
+			store.store.set({
+				workspaces: {
+					...store.state.workspaces,
+					[BRAND_ID]: {
+						...failed,
+						reconciliations: failed.reconciliations!.map((item) => ({ ...item, errorDetail })),
+					},
+				},
+			});
+		withDetail(REASON);
+		view.update();
+		expect(view.el.querySelector(".studio-reconcile-retry span")!.textContent).toBe(REASON);
+		withDetail("Couldn't update preview");
+		view.update();
+		view.el.querySelector<HTMLButtonElement>('[data-act="studio-retry-preview"]')!.click();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		expect(ensureSurfaceReconciliation).toHaveBeenLastCalledWith(
+			BRAND_ID,
+			[CHANGES[0], CHANGES[1]],
+			["brand/tokens.json"],
+			true,
+		);
+
+		store.store.set({
+			workspaces: {
+				...store.state.workspaces,
+				[BRAND_ID]: {
+					...currentWs,
+					reconciliations: [
+						{
+							id: recId,
+							surfaceId: BRAND_ID,
+							compositionKey: "k1",
+							baseFingerprint: "folder-rev:0",
+							selectedChangeIds: [CHANGES[0], CHANGES[1]],
+							status: "ready",
+							patchManifest: [{ op: "write_text", path: "brand/other.md", content: "missing tokens\n" }],
+							commitSha: null,
+							treeSha: null,
+							conflictPaths: ["brand/tokens.json"],
+							errorDetail: null,
+							updatedAt: "2026-11-24T00:00:20Z",
+						},
+					],
+				},
+			},
+		});
+		view.update();
+		expect(view.el.querySelector(".studio-updating-pill")).toBeNull();
+		const staleReadyRetry = view.el.querySelector(".studio-reconcile-retry")!;
+		expect(staleReadyRetry.textContent).toContain("Couldn't update preview");
+		staleReadyRetry.querySelector<HTMLButtonElement>('[data-act="studio-retry-preview"]')!.click();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		expect(ensureSurfaceReconciliation).toHaveBeenLastCalledWith(
+			BRAND_ID,
+			[CHANGES[0], CHANGES[1]],
+			["brand/tokens.json"],
+			true,
+		);
 
 		view.dispose();
 		store.dispose();
@@ -447,9 +591,9 @@ describe("SurfaceStudioView", () => {
 		expect(brand.el.querySelector(".studio-empty")).toBeNull();
 		expect(brand.el.querySelector(".studio-product-head h2")?.textContent).toBe("Brand");
 		expect(brand.el.querySelector(".studio-product-line.is-empty")).not.toBeNull();
-		expect(brand.el.querySelector(".studio-section-head h2")?.textContent).toBe("Files");
+		expect(brand.el.querySelector(".studio-section-head h2")?.textContent).toBe("Artifacts");
 		expect(brand.el.querySelector(".studio-home-empty")?.textContent).toBe(
-			"Working files. Models, pictures and notes live here.",
+			"Artifacts. Models, pictures and notes live here.",
 		);
 		brand.dispose();
 		store.dispose();
@@ -501,6 +645,7 @@ describe("SurfaceStudioView", () => {
 			{ op: "write_text", path: "index.html", content: htmlDoc },
 			{ op: "write_text", path: "logo.svg", content: logoSvg },
 		]);
+		store.openDrawer(IDENTITY_ID, SESSION);
 
 		const view = new SurfaceStudioView({
 			store,
@@ -517,7 +662,7 @@ describe("SurfaceStudioView", () => {
 		document.body.append(view.el);
 
 		const tabs = () => [...view.el.querySelectorAll<HTMLButtonElement>(".studio-tab")].map((tab) => tab.textContent);
-		expect(tabs()).toEqual(["Overview", "Strategy", "Philosophy", "Voice", "Design system", "Breakdowns", "Files"]);
+		expect(tabs()).toEqual(["Overview", "Strategy", "Philosophy", "Voice", "Design system", "Breakdowns"]);
 		const palette = view.el.querySelector('[data-block="palette"]')!;
 		expect(palette.querySelector("h2")?.textContent).toBe("Palette");
 		expect(palette.querySelector(".studio-changed-pill")).not.toBeNull();
@@ -545,21 +690,13 @@ describe("SurfaceStudioView", () => {
 		expect(wordmark?.querySelector("img")).toBeNull();
 		expect(wordmark?.querySelector(".studio-mark-grounds.is-empty")).not.toBeNull();
 
-		view.el.querySelector<HTMLButtonElement>('[data-act="studio-tab"][data-tab="files"]')!.click();
-		const htmlCard = view.el.querySelector('[data-file="identity/index.html"]')!;
-		expect(htmlCard.querySelector("h2")?.textContent).toBe("Visuelt grundlag");
-		expect(htmlCard.querySelector("pre")).toBeNull();
-		const iframe = htmlCard.querySelector<HTMLIFrameElement>("iframe.studio-html-frame");
-		expect(iframe?.getAttribute("src")).toBe(PAGE_FRAME_URL);
-		expect(iframe?.getAttribute("sandbox")).toBe("allow-scripts");
-		expect(view.el.querySelector('[data-file="identity/logo.svg"]')).toBeNull();
-
 		store.setMode("compare");
 		view.update();
 		expect(
 			view.el.querySelector('[data-compare-file="identity/index.html"] iframe.studio-html-frame'),
 		).not.toBeNull();
 		expect(view.el.querySelector('[data-compare-file="identity/index.html"] pre')).toBeNull();
+		expect(view.el.querySelector('[data-compare-file="identity/index.html"] .studio-file-tag')).toBeNull();
 		expect(view.el.querySelector('[data-compare-file="identity/logo.svg"] img.studio-svg-img')).not.toBeNull();
 		expect(view.el.querySelector('[data-compare-file="identity/tokens.css"]')).toBeNull();
 		view.dispose();
@@ -584,10 +721,6 @@ describe("SurfaceStudioView", () => {
 		expect(withVoice.el.querySelector('[data-file="identity/tokens.css"]')).toBeNull();
 		expect(withVoice.el.querySelector('[data-file="identity/logo.svg"]')).toBeNull();
 		expect(withVoice.el.querySelector("pre")).toBeNull();
-		withVoice.el.querySelector<HTMLButtonElement>('[data-act="studio-tab"][data-tab="files"]')!.click();
-		expect(withVoice.el.querySelector('[data-file="identity/voice.md"]')).toBeNull();
-		expect(withVoice.el.querySelector('[data-file="identity/index.html"]')).not.toBeNull();
-		expect(withVoice.el.querySelector('[data-file="identity/tokens.css"]')).toBeNull();
 
 		withVoice.dispose();
 		store.dispose();
@@ -634,6 +767,27 @@ describe("SurfaceStudioView", () => {
 		);
 		expect(cased).toContain('content: "<\\/STYLE>";');
 		expect(cased).toContain('const tag = "<\\/SCRIPT>";');
+
+		const pngRef = {
+			manifestSha256: "a".repeat(64),
+			fileSha256: "b".repeat(64),
+			bytes: 4096,
+			mediaType: "image/png",
+		};
+		const withBinaries = prepareStudioHtmlPreview(
+			'<!doctype html><html><body><img src="img/hero.png"><img src="../outside.png"></body></html>',
+			"surfaces/headband/modules/pod/index.html",
+			{},
+			"",
+			{
+				"surfaces/headband/modules/pod/img/hero.png": pngRef,
+				"surfaces/outside.png": pngRef,
+			},
+			"surfaces/headband",
+		);
+		expect(withBinaries).toContain('data-qorpera-src="modules/pod/img/hero.png"');
+		expect(withBinaries).not.toContain('src="img/hero.png"');
+		expect(withBinaries).not.toContain('data-qorpera-src="outside.png"');
 	});
 
 	it("hands the page frame only text that reads back as the page it checked", () => {
@@ -763,12 +917,17 @@ describe("SurfaceStudioView", () => {
 			{ op: "write_text", path: "config.yaml", content: "theme: evening\n" },
 			{ op: "write_text", path: "broken.json", content: "{not valid json" },
 		]);
+		store.openDrawer(IDENTITY_ID, SESSION);
 
 		const view = new SurfaceStudioView({
 			store,
 			surface: identity,
 			signal: new AbortController().signal,
 			baseFiles: {
+				"identity/layout.json": JSON.stringify({
+					schema: "qorpera.surface-layout/v1",
+					tabs: [{ id: "artifacts", title: "Artifacts", blocks: [{ type: "artifacts" }] }],
+				}),
 				"identity/index.html":
 					'<!doctype html><html><head><title>Preview</title><link rel="stylesheet" href="./extra.css"></head><body>Hi</body></html>',
 				"identity/extra.css": "body { background: #fff; }",
@@ -777,10 +936,10 @@ describe("SurfaceStudioView", () => {
 		});
 		document.body.append(view.el);
 
-		view.el.querySelector<HTMLButtonElement>('[data-act="studio-tab"][data-tab="files"]')!.click();
 		const pageCard = view.el.querySelector('[data-file="identity/index.html"]')!;
 		expect(pageCard.classList.contains("is-changed")).toBe(true);
 		expect(pageCard.querySelector(".studio-changed-pill")?.textContent).toBe("Updated");
+		expect(pageCard.querySelector(".studio-file-tag")).toBeNull();
 
 		store.setMode("compare");
 		view.update();
@@ -864,6 +1023,7 @@ describe("SurfaceStudioView", () => {
 		await store.load();
 		await store.openSurface("brand");
 		await Promise.resolve();
+		store.openDrawer(BRAND_ID, SESSION);
 
 		const view = new SurfaceStudioView({
 			store,
@@ -981,7 +1141,147 @@ describe("SurfaceStudioView", () => {
 		store.dispose();
 	});
 
-	it("keeps Product Studio tabbed on SVG and markdown drafts and shows its isolated specs path", async () => {
+	it("opens HTML posts in whichever tab holds them: a posts block first, else a files block", async () => {
+		const headband = summary({
+			id: HEADBAND_ID,
+			slug: "headband",
+			title: "Headband",
+			archetype: "studio",
+			folderRoot: "hardware/headband",
+			siteSlug: null,
+			liveUrl: null,
+		});
+		const store = storeWith(fakeClient({ listSurfaces: vi.fn(async () => [headband]) }));
+		await store.load();
+		const launchPath = "hardware/headband/story/launch.html";
+		const flyerPath = "hardware/headband/flyer.html";
+		const page = (title: string) =>
+			`<!doctype html><html><head><title>${title}</title></head><body><p>${title}</p></body></html>`;
+		const view = new SurfaceStudioView({
+			store,
+			surface: headband,
+			signal: new AbortController().signal,
+			loadFiles: async () => ({
+				"hardware/headband/layout.json": JSON.stringify({
+					schema: "qorpera.surface-layout/v1",
+					tabs: [
+						{
+							id: "overview",
+							title: "Overview",
+							blocks: [{ type: "title" }, { type: "artifacts", heading: "Files" }],
+						},
+						{ id: "story", title: "Story", blocks: [{ type: "report", match: "story/**" }] },
+					],
+				}),
+				"hardware/headband/story/why.report.json": JSON.stringify({
+					slug: "why",
+					headline: "Why a headband",
+					sections: [{ id: "s1", heading: "Body", paragraphs: ["Why"] }],
+				}),
+				[launchPath]: page("Launch post"),
+				[flyerPath]: page("Flyer"),
+			}),
+		});
+		document.body.append(view.el);
+		const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+		await flush();
+		const onTab = () => view.el.querySelector<HTMLElement>(".studio-tab.is-on")?.dataset.tab;
+
+		expect(onTab()).toBe("overview");
+		await store.openChangeDeliverable(headband.id, "change-1", surfaceDocSlug(launchPath), launchPath);
+		await flush();
+		expect(store.state.mode).toBe("preview");
+		expect(onTab()).toBe("story");
+		const launch = view.el.querySelector<HTMLElement>(
+			`[data-act="report-select"][data-slug="${surfaceDocSlug(launchPath)}"]`,
+		);
+		expect(launch?.getAttribute("aria-selected")).toBe("true");
+
+		const scrolled: Element[] = [];
+		const scrollIntoView = vi.fn(function (this: Element) {
+			scrolled.push(this);
+		});
+		Object.assign(Element.prototype, { scrollIntoView });
+		try {
+			await store.openChangeDeliverable(headband.id, "change-2", surfaceDocSlug(flyerPath), flyerPath);
+			await flush();
+			expect(store.state.mode).toBe("preview");
+			expect(onTab()).toBe("overview");
+			await vi.waitFor(() =>
+				expect(scrolled.map((card) => (card as HTMLElement).dataset.file)).toEqual([flyerPath]),
+			);
+			expect(scrolled[0]?.classList.contains("is-revealed")).toBe(true);
+		} finally {
+			Reflect.deleteProperty(Element.prototype, "scrollIntoView");
+		}
+
+		view.dispose();
+		store.dispose();
+	});
+
+	it("opens a change's article in the tab that holds it, even when the store already points at it", async () => {
+		const headband = summary({
+			id: HEADBAND_ID,
+			slug: "headband",
+			title: "Headband",
+			archetype: "studio",
+			folderRoot: "hardware/headband",
+			siteSlug: null,
+			liveUrl: null,
+		});
+		const store = storeWith(fakeClient({ listSurfaces: vi.fn(async () => [headband]) }));
+		await store.load();
+		const report = (slug: string, headline: string) =>
+			JSON.stringify({ slug, headline, sections: [{ id: "s1", heading: "Body", paragraphs: [headline] }] });
+		const sourcingPath = "hardware/headband/sourcing.report.json";
+		const files = {
+			"hardware/headband/specs.json": JSON.stringify({ weight: "42g" }),
+			"hardware/headband/buyers.report.json": report("buyers", "What customers can already buy"),
+			[sourcingPath]: report("sourcing", "Two ways to source the EEG module"),
+		};
+		const mount = async () => {
+			const view = new SurfaceStudioView({
+				store,
+				surface: headband,
+				signal: new AbortController().signal,
+				loadFiles: async () => files,
+			});
+			document.body.append(view.el);
+			await new Promise((resolve) => setTimeout(resolve, 0));
+			return view;
+		};
+		const onTab = (view: SurfaceStudioView) => view.el.querySelector<HTMLElement>(".studio-tab.is-on")?.dataset.tab;
+		const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+		const first = await mount();
+		expect(onTab(first)).toBe("overview");
+		await store.openChangeDeliverable(headband.id, "change-1", "sourcing", sourcingPath);
+		await flush();
+		expect(store.state.mode).toBe("preview");
+		expect(onTab(first)).toBe("reports");
+		expect(first.el.querySelector(".report-article")?.textContent).toContain("Two ways to source the EEG module");
+		first.dispose();
+
+		const second = await mount();
+		expect(onTab(second)).toBe("overview");
+		expect(store.state.activeReportSlug).toBeUndefined();
+		await store.openChangeDeliverable(headband.id, "change-1", "sourcing", sourcingPath);
+		await flush();
+		expect(onTab(second)).toBe("reports");
+		expect(second.el.querySelector(".report-article")?.textContent).toContain("Two ways to source the EEG module");
+
+		second.el.querySelector<HTMLButtonElement>('[data-act="report-select"][data-slug="buyers"]')!.click();
+		expect(store.state.activeReportSlug).toBe("buyers");
+		second.el.querySelector<HTMLButtonElement>('[data-act="studio-tab"][data-tab="overview"]')!.click();
+		expect(store.state.activeReportSlug).toBeUndefined();
+		second.dispose();
+
+		await store.openChangeDeliverable(headband.id, "change-1", "sourcing", sourcingPath);
+		expect(store.state.mode).toBe("report");
+		store.dispose();
+	});
+
+	it("keeps Product Studio tabbed on SVG and markdown drafts without a link indicator", async () => {
 		const thetabands = summary({
 			id: HEADBAND_ID,
 			slug: "thetabands",
@@ -1019,14 +1319,7 @@ describe("SurfaceStudioView", () => {
 		document.body.append(view.el);
 
 		const tabs = [...view.el.querySelectorAll<HTMLButtonElement>(".studio-tab")];
-		expect(tabs.map((tab) => tab.textContent)).toEqual([
-			"Overview",
-			"Specs",
-			"Vendors",
-			"Reports",
-			"Breakdowns",
-			"Files",
-		]);
+		expect(tabs.map((tab) => tab.textContent)).toEqual(["Overview", "Specs", "Vendors", "Reports", "Breakdowns"]);
 		expect(tabs.filter((tab) => tab.classList.contains("is-empty")).map((tab) => tab.dataset.tab)).toEqual([
 			"specs",
 			"vendors",
@@ -1036,16 +1329,8 @@ describe("SurfaceStudioView", () => {
 		expect(view.el.querySelector(".studio-product-head h2")?.textContent).toBe("Thetabands");
 		expect(view.el.querySelector('[data-file="surfaces/thetabands/concepts.svg"]')).toBeNull();
 		expect(view.el.querySelector('[data-file="surfaces/thetabands/brief.md"]')).toBeNull();
-		const usedBy = view.el.querySelector<HTMLElement>('.studio-reach [data-link-dir="out"]')!;
-		expect(usedBy.textContent).toContain("Used by");
-		expect(usedBy.textContent).toContain("Hjemmeside");
-		expect(view.el.querySelector(".studio-reach")?.textContent).not.toContain("specs.json");
-
-		view.el.querySelector<HTMLButtonElement>('[data-act="studio-tab"][data-tab="files"]')!.click();
-		expect(view.el.querySelector('[data-file="surfaces/thetabands/brief.md"]')?.textContent).toContain(
-			"Initial concept notes.",
-		);
-		expect(view.el.querySelector('[data-file="surfaces/thetabands/concepts.svg"]')).not.toBeNull();
+		expect(view.el.querySelector(".studio-reach")).toBeNull();
+		expect(view.el.querySelector("[data-link-dir]")).toBeNull();
 		view.dispose();
 		store.dispose();
 	});
@@ -1080,7 +1365,6 @@ describe("SurfaceStudioView", () => {
 			"Vendors",
 			"Reports",
 			"Breakdowns",
-			"Files",
 		]);
 		expect(view.el.querySelector(".studio-stage .studio-stage-floor")).not.toBeNull();
 		expect(view.el.querySelector(".studio-product-head h2")?.textContent).toBe("Thetabands");
@@ -1112,10 +1396,6 @@ describe("SurfaceStudioView", () => {
 		expect(view.el.querySelectorAll(".studio-vendor-card.is-empty")).toHaveLength(2);
 		view.el.querySelector<HTMLButtonElement>('[data-act="studio-tab"][data-tab="reports"]')!.click();
 		expect(view.el.querySelector(".studio-home-empty")?.textContent).toBe("Reports and posts live here.");
-		view.el.querySelector<HTMLButtonElement>('[data-act="studio-tab"][data-tab="files"]')!.click();
-		expect(view.el.querySelector(".studio-home-empty")?.textContent).toBe(
-			"Working files. Models, pictures and notes live here.",
-		);
 		view.dispose();
 		store.dispose();
 	});
@@ -1353,7 +1633,22 @@ describe("SurfaceStudioView", () => {
 		store.dispose();
 	});
 
-	it("shows the shared product Feeds link only on the primary Product Studio when multiple exist", async () => {
+	it("omits link indicators across Product and Identity studios even when linked interfaces exist", async () => {
+		const identity = summary({
+			id: "00000000-0000-4000-8000-000000000101",
+			slug: "identity",
+			title: "Identity",
+			archetype: "studio",
+			kind: "identity",
+			isGlobal: true,
+			sortOrder: 0,
+			sourceKind: "folder",
+			repositoryKey: null,
+			folderRoot: "identity",
+			siteSlug: null,
+			previewMode: "studio_overlay",
+			liveUrl: null,
+		});
 		const thetabands = summary({
 			id: HEADBAND_ID,
 			slug: "thetabands",
@@ -1389,8 +1684,20 @@ describe("SurfaceStudioView", () => {
 			archetype: "live_build",
 			kind: "website",
 		});
-		const store = storeWith(fakeClient({ listSurfaces: vi.fn(async () => [website, travelCase, thetabands]) }));
+		const store = storeWith(
+			fakeClient({ listSurfaces: vi.fn(async () => [identity, website, travelCase, thetabands]) }),
+		);
 		await store.load();
+
+		const identityView = new SurfaceStudioView({
+			store,
+			surface: identity,
+			signal: new AbortController().signal,
+			baseFiles: { "identity/tokens.json": JSON.stringify({ colors: { Accent: "#6f61cf" } }) },
+		});
+		expect(identityView.el.querySelector(".studio-reach")).toBeNull();
+		expect(identityView.el.querySelector("[data-link-dir]")).toBeNull();
+		identityView.dispose();
 
 		const primaryView = new SurfaceStudioView({
 			store,
@@ -1398,7 +1705,8 @@ describe("SurfaceStudioView", () => {
 			signal: new AbortController().signal,
 			baseFiles: { "surfaces/thetabands/specs.json": JSON.stringify({ weight: "42g" }) },
 		});
-		expect(primaryView.el.querySelector('[data-link-dir="out"] [data-slug="website"]')).not.toBeNull();
+		expect(primaryView.el.querySelector(".studio-reach")).toBeNull();
+		expect(primaryView.el.querySelector("[data-link-dir]")).toBeNull();
 		primaryView.dispose();
 
 		const secondaryView = new SurfaceStudioView({
@@ -1407,7 +1715,8 @@ describe("SurfaceStudioView", () => {
 			signal: new AbortController().signal,
 			baseFiles: { "surfaces/travel-case/specs.json": JSON.stringify({ weight: "95g" }) },
 		});
-		expect(secondaryView.el.querySelector('[data-link-dir="out"]')).toBeNull();
+		expect(secondaryView.el.querySelector(".studio-reach")).toBeNull();
+		expect(secondaryView.el.querySelector("[data-link-dir]")).toBeNull();
 		secondaryView.dispose();
 		store.dispose();
 	});
@@ -1524,7 +1833,7 @@ describe("SurfaceStudioView", () => {
 		});
 		document.body.append(view.el);
 		expect(view.el.querySelector(".skeleton-surface-studio")).not.toBeNull();
-		await new Promise((resolve) => setTimeout(resolve, 40));
+		await vi.waitFor(() => expect(view.el.querySelectorAll(".studio-html-card")).toHaveLength(2), { timeout: 2000 });
 		expect(view.el.querySelector(".skeleton-surface-studio")).toBeNull();
 		const htmlCards = [...view.el.querySelectorAll<HTMLElement>(".studio-html-card")];
 		expect(htmlCards).toHaveLength(2);
@@ -1622,6 +1931,7 @@ describe("SurfaceReportView", () => {
 		store.setStudioPatch(CHANGES[0], [
 			{ op: "merge_json", path: "brand/q3.report.json", patch: { headline: "Q3, sharper" } },
 		]);
+		store.openDrawer(BRAND_ID, SESSION);
 
 		const view = new SurfaceReportView({
 			store,
@@ -1630,11 +1940,13 @@ describe("SurfaceReportView", () => {
 			baseFiles: { "brand/q3.report.json": JSON.stringify({ headline: "Q3", sections: [] }) },
 		});
 		document.body.append(view.el);
-		expect(view.el.querySelector(".studio-badge")?.textContent).toBe("1 live change applied");
-
-		await store.toggleChange(BRAND_ID, CHANGES[0]);
-		view.update();
 		expect(view.el.querySelector(".studio-badge")).toBeNull();
+		expect(view.el.textContent).toContain("Q3, sharper");
+
+		store.closeDrawer();
+		view.update();
+		expect(view.el.textContent).not.toContain("Q3, sharper");
+		expect(view.el.textContent).toContain("Q3");
 		expect(view.el.querySelector(".report-chrome")).not.toBeNull();
 		view.dispose();
 		store.dispose();
@@ -1698,6 +2010,473 @@ describe("SurfaceReportView", () => {
 		await new Promise((resolve) => setTimeout(resolve, 35));
 		expect(view.el.querySelector(".skeleton-surface-report")).toBeNull();
 		expect(view.el.querySelectorAll(".report-section")).toHaveLength(4);
+		view.dispose();
+		store.dispose();
+	});
+
+	it("silently reconciles a C1 -> C2 + C3 chain in the open session and a lone change built on C1 in another, without exposing dependency jargon", async () => {
+		const identity = summary({
+			id: BRAND_ID,
+			slug: "identity",
+			title: "Identity",
+			archetype: "studio",
+			kind: "identity",
+			sourceKind: "folder",
+			repositoryKey: null,
+			folderRoot: "identity",
+			siteSlug: null,
+			previewMode: "studio_overlay",
+			liveUrl: null,
+		});
+		const baseTokens = `${JSON.stringify({ colors: { accent: "#222222", primary: "#111111" } }, null, 2)}\n`;
+		const afterC1 = `${JSON.stringify({ colors: { accent: "#0070f3", primary: "#111111" } }, null, 2)}\n`;
+		const c1 = change(CHANGES[0], 1, "staged", {
+			surfaceId: BRAND_ID,
+			kind: "folder_patch",
+			title: "Electric Blue",
+			affectedPaths: ["identity/tokens.json"],
+			baseFiles: { "identity/tokens.json": baseTokens },
+			patchManifest: [{ op: "write_text", path: "identity/tokens.json", content: afterC1 }],
+		});
+		const c2 = change(CHANGES[1], 2, "staged", {
+			surfaceId: BRAND_ID,
+			kind: "folder_patch",
+			title: "Launch Promo",
+			previewBaseChangeIds: [CHANGES[0]],
+			affectedPaths: ["identity/voice.md"],
+			patchManifest: [{ op: "write_text", path: "identity/voice.md", content: "# Electric Blue Launch\n" }],
+		});
+		const c3 = change(CHANGES[2], 3, "staged", {
+			surfaceId: BRAND_ID,
+			kind: "folder_patch",
+			title: "Sunset Orange",
+			affectedPaths: ["identity/tokens.json"],
+			baseFiles: { "identity/tokens.json": baseTokens },
+			patchManifest: [
+				{
+					op: "write_text",
+					path: "identity/tokens.json",
+					content: `${JSON.stringify({ colors: { accent: "#ff5500", primary: "#111111" } }, null, 2)}\n`,
+				},
+			],
+		});
+		const loneSessionId = "22222222-2222-4222-8222-222222222202";
+		const loneChangeId = "44444444-4444-4444-8444-444444444444";
+		const lone = change(loneChangeId, 1, "staged", {
+			surfaceId: BRAND_ID,
+			sessionId: loneSessionId,
+			kind: "folder_patch",
+			title: "Launch Teaser",
+			previewBaseChangeIds: [CHANGES[0]],
+			affectedPaths: ["identity/voice.md"],
+			patchManifest: [{ op: "write_text", path: "identity/voice.md", content: "# Electric Blue Teaser\n" }],
+		});
+		const chain = session(["staged", "staged", "staged"], { surfaceId: BRAND_ID, changes: [c1, c2, c3] });
+		const loneSession = session(["staged"], { id: loneSessionId, surfaceId: BRAND_ID, changes: [lone] });
+
+		const ensureSurfaceReconciliation = vi.fn(
+			async (surfaceId: string, changeIds: readonly string[], conflictPaths: readonly string[]) => ({
+				id: `99999999-9999-4999-8999-99999999990${changeIds.length}`,
+				surfaceId,
+				compositionKey: `k-${changeIds.join("-")}`,
+				baseFingerprint: "folder-rev:0",
+				selectedChangeIds: [...changeIds],
+				status: "queued" as const,
+				patchManifest: null,
+				conflictPaths: [...conflictPaths],
+				commitSha: null,
+				treeSha: null,
+				errorDetail: null,
+				updatedAt: "2026-11-24T06:00:00Z",
+			}),
+		);
+		let reconciliations: SurfaceWorkspace["reconciliations"] = [
+			{
+				id: "99999999-9999-4999-8999-999999999902",
+				surfaceId: BRAND_ID,
+				compositionKey: "k-pair",
+				baseFingerprint: "folder-rev:0",
+				selectedChangeIds: [CHANGES[0], CHANGES[2]],
+				status: "ready",
+				conflictPaths: ["tokens.json"],
+				patchManifest: [
+					{
+						op: "write_text",
+						path: "identity/tokens.json",
+						content: `${JSON.stringify({ colors: { accent: "#ff5500", primary: "#111111" } }, null, 2)}\n`,
+					},
+				],
+				commitSha: null,
+				treeSha: null,
+				errorDetail: null,
+				updatedAt: "2026-11-24T06:00:00Z",
+			},
+		];
+		const client = fakeClient({
+			listSurfaces: vi.fn(async () => [summary(), identity]),
+			getSurfaceWorkspace: vi.fn(async () =>
+				workspace([chain, loneSession], { surface: identity, reconciliations }),
+			),
+			setPreviewSelection: vi.fn(async () => workspace([], { surface: identity }).previewState),
+			ensureSurfaceReconciliation,
+		});
+		const store = storeWith(client);
+		await store.load();
+		await store.openSurface("identity");
+		store.setStudioPatch(CHANGES[0], c1.patchManifest!);
+		store.setStudioPatch(CHANGES[1], c2.patchManifest!);
+		store.setStudioPatch(CHANGES[2], c3.patchManifest!);
+		store.setStudioPatch(loneChangeId, lone.patchManifest!);
+		store.openDrawer(BRAND_ID, SESSION);
+
+		const view = new SurfaceStudioView({
+			store,
+			surface: identity,
+			signal: new AbortController().signal,
+			baseFiles: { "identity/tokens.json": baseTokens, "identity/voice.md": "Base voice.\n" },
+			timeSlice: false,
+		});
+		document.body.append(view.el);
+		await Promise.resolve();
+
+		expect(ensureSurfaceReconciliation).toHaveBeenCalledWith(
+			BRAND_ID,
+			[CHANGES[0], CHANGES[1], CHANGES[2]],
+			["tokens.json"],
+			false,
+		);
+		expect(view.el.querySelector(".studio-updating-pill")?.textContent).toContain("Updating preview");
+		expect(view.el.textContent?.toLowerCase()).not.toContain("reconcil");
+		expect(view.el.textContent?.toLowerCase()).not.toContain("lineage");
+		expect(view.el.textContent?.toLowerCase()).not.toContain("depends on");
+
+		reconciliations = [
+			...reconciliations,
+			{
+				id: "99999999-9999-4999-8999-999999999903",
+				surfaceId: BRAND_ID,
+				compositionKey: "k-chain",
+				baseFingerprint: "folder-rev:0",
+				selectedChangeIds: [CHANGES[0], CHANGES[1], CHANGES[2]],
+				status: "ready",
+				conflictPaths: ["tokens.json"],
+				patchManifest: [
+					{
+						op: "write_text",
+						path: "identity/tokens.json",
+						content: `${JSON.stringify({ colors: { accent: "#ff5500", primary: "#111111" } }, null, 2)}\n`,
+					},
+					{ op: "write_text", path: "identity/voice.md", content: "# Sunset Orange Launch\n" },
+				],
+				commitSha: null,
+				treeSha: null,
+				errorDetail: null,
+				updatedAt: "2026-11-24T06:01:00Z",
+			},
+		];
+		await store.refreshWorkspace(BRAND_ID);
+		view.update();
+		expect(view.el.querySelector(".studio-updating-pill")).toBeNull();
+		expect(view.el.textContent).toContain("#ff5500");
+		view.el.querySelector<HTMLButtonElement>('[data-act="studio-tab"][data-tab="voice"]')!.click();
+		expect(view.el.textContent).toContain("Sunset Orange Launch");
+
+		store.openDrawer(BRAND_ID, loneSessionId);
+		view.update();
+		await Promise.resolve();
+		expect(ensureSurfaceReconciliation).toHaveBeenCalledWith(BRAND_ID, [loneChangeId], ["voice.md"], false);
+		expect(view.el.querySelector(".studio-updating-pill")?.textContent).toContain("Updating preview");
+
+		view.dispose();
+		store.dispose();
+	});
+
+	it("surfaces Couldn't update preview and Retry without looping when ensureSurfaceReconciliation rejects", async () => {
+		const identity = summary({
+			id: BRAND_ID,
+			slug: "identity",
+			title: "Identity",
+			archetype: "studio",
+			kind: "identity",
+			sourceKind: "folder",
+			repositoryKey: null,
+			folderRoot: "identity",
+			siteSlug: null,
+			previewMode: "studio_overlay",
+			liveUrl: null,
+		});
+		const c1 = change(CHANGES[0], 1, "staged", {
+			surfaceId: BRAND_ID,
+			kind: "folder_patch",
+			affectedPaths: ["tokens.json"],
+			patchManifest: [
+				{ op: "write_text", path: "identity/tokens.json", content: '{"colors":{"accent":"#0070f3"}}\n' },
+			],
+		});
+		const c2 = change(CHANGES[1], 1, "staged", {
+			surfaceId: BRAND_ID,
+			sessionId: "22222222-2222-4222-8222-222222222292",
+			kind: "folder_patch",
+			affectedPaths: ["voice.md"],
+			previewBaseChangeIds: [CHANGES[0]],
+			patchManifest: [{ op: "write_text", path: "identity/voice.md", content: "# Electric Blue Voice\n" }],
+		});
+		const s1 = session(["staged"], { surfaceId: BRAND_ID, changes: [c1] });
+		const s2 = session(["staged"], {
+			id: "22222222-2222-4222-8222-222222222292",
+			surfaceId: BRAND_ID,
+			changes: [c2],
+		});
+
+		let attempt = 0;
+		const ensureSurfaceReconciliation = vi.fn(
+			async (surfaceId: string, changeIds: readonly string[], conflictPaths: readonly string[]) => {
+				attempt += 1;
+				if (attempt === 1) throw new Error("Only workspace editors can enqueue reconciliation");
+				return {
+					id: "99999999-9999-4999-8999-999999999999",
+					surfaceId,
+					compositionKey: "k-retry",
+					baseFingerprint: "folder-rev:0",
+					selectedChangeIds: [...changeIds],
+					status: "queued" as const,
+					patchManifest: null,
+					conflictPaths: [...conflictPaths],
+					commitSha: null,
+					treeSha: null,
+					errorDetail: null,
+					updatedAt: "2026-11-24T06:10:00Z",
+				};
+			},
+		);
+		const client = fakeClient({
+			listSurfaces: vi.fn(async () => [summary(), identity]),
+			getSurfaceWorkspace: vi.fn(async () => workspace([s1, s2], { surface: identity })),
+			setPreviewSelection: vi.fn(async () => workspace([], { surface: identity }).previewState),
+			ensureSurfaceReconciliation,
+		});
+		const store = storeWith(client);
+		await store.load();
+		await store.openSurface("identity");
+		store.setStudioPatch(CHANGES[0], c1.patchManifest!);
+		store.setStudioPatch(CHANGES[1], c2.patchManifest!);
+		store.openDrawer(BRAND_ID, "22222222-2222-4222-8222-222222222292");
+
+		const view = new SurfaceStudioView({
+			store,
+			surface: identity,
+			signal: new AbortController().signal,
+			baseFiles: { "identity/tokens.json": '{"colors":{"accent":"#222"}}\n', "identity/voice.md": "Base voice.\n" },
+			timeSlice: false,
+		});
+		const unsub = store.store.subscribe(() => view.update());
+		document.body.append(view.el);
+		await new Promise((resolve) => setTimeout(resolve, 0));
+
+		expect(ensureSurfaceReconciliation).toHaveBeenCalledTimes(1);
+		expect(view.el.querySelector(".studio-updating-pill")).toBeNull();
+		const retryBar = view.el.querySelector(".studio-reconcile-retry");
+		expect(retryBar?.textContent).toContain("Couldn't update preview");
+
+		view.update();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		expect(ensureSurfaceReconciliation).toHaveBeenCalledTimes(1);
+
+		retryBar!.querySelector<HTMLButtonElement>('[data-act="studio-retry-preview"]')!.click();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		expect(ensureSurfaceReconciliation).toHaveBeenCalledTimes(2);
+		expect(ensureSurfaceReconciliation).toHaveBeenLastCalledWith(BRAND_ID, [CHANGES[1]], ["voice.md"], true);
+		expect(view.el.querySelector(".studio-reconcile-retry")).toBeNull();
+		expect(view.el.querySelector(".studio-updating-pill")?.textContent).toContain("Updating");
+
+		unsub();
+		view.dispose();
+		store.dispose();
+	});
+
+	it("renders standalone HTML deliverables alongside reports, keeps switcher interactive, switches multiple Markdown files, and compares brand-new reports", async () => {
+		const reportSurface = summary({
+			id: "22222222-2222-4222-8222-222222222252",
+			slug: "editorial",
+			title: "Editorial",
+			archetype: "studio",
+			kind: "report",
+			sourceKind: "folder",
+			repositoryKey: null,
+			folderRoot: "surfaces/editorial",
+			siteSlug: null,
+			liveUrl: null,
+		});
+		const c1 = change(CHANGES[0], 1, "staged", {
+			surfaceId: reportSurface.id,
+			title: "Q3 report",
+			kind: "folder_patch",
+			patchManifest: [
+				{
+					op: "write_text",
+					path: "q3.report.json",
+					content: JSON.stringify({
+						slug: "q3-report",
+						headline: "Q3 Retention Analysis",
+						subtitle: "Retention rose across every tier.",
+						sections: [{ id: "s1", heading: "Findings", paragraphs: ["Strong quarter."] }],
+					}),
+				},
+			],
+		});
+		const c2 = change(CHANGES[1], 2, "staged", {
+			surfaceId: reportSurface.id,
+			title: "Launch HTML post",
+			kind: "folder_patch",
+			patchManifest: [
+				{
+					op: "write_text",
+					path: "launch.html",
+					content:
+						"<!doctype html><html><head><title>Launch Day Essay</title></head><body><h1>Launch</h1></body></html>",
+				},
+			],
+		});
+		const store = storeWith(
+			fakeClient({
+				listSurfaces: vi.fn(async () => [reportSurface]),
+				getSurfaceWorkspace: vi.fn(async () =>
+					workspace([session([], { surfaceId: reportSurface.id, changes: [c1, c2], openChangeCount: 2 })], {
+						surface: reportSurface,
+					}),
+				),
+			}),
+			{ loadCloudFiles: vi.fn(async () => folderContents({})) },
+		);
+		await store.load();
+		await store.openSurface(reportSurface.slug);
+		await Promise.resolve();
+		store.openDrawer(reportSurface.id, SESSION);
+		store.selectReport("q3-report");
+
+		const view = new SurfaceReportView({
+			store,
+			surface: reportSurface,
+			signal: new AbortController().signal,
+			baseFiles: {},
+			timeSlice: false,
+		});
+		document.body.append(view.el);
+
+		const pills = [...view.el.querySelectorAll<HTMLButtonElement>(".report-switch-pill")];
+		expect(pills.map((pill) => pill.textContent)).toEqual(["Q3 Retention Analysis", "Launch Day Essay"]);
+		expect(view.el.querySelector(".report-headline")?.textContent).toBe("Q3 Retention Analysis");
+
+		pills[1]!.click();
+		expect(view.el.querySelector(".report-html-card h2")?.textContent).toBe("Launch Day Essay");
+		expect(view.el.querySelector("iframe.report-html-frame")).not.toBeNull();
+		expect(store.state.activeReportSlug).toBe("doc:surfaces/editorial/launch.html");
+
+		store.setMode("compare");
+		view.update();
+		const compareCards = [...view.el.querySelectorAll(".studio-compare-card")];
+		expect(compareCards).toHaveLength(2);
+		expect(compareCards[0]!.textContent).toContain("Q3 Retention Analysis");
+		expect(compareCards[0]!.textContent).toContain("Added");
+		expect(compareCards[1]!.textContent).toContain("Launch Day Essay");
+		view.dispose();
+
+		const mdView = new SurfaceReportView({
+			store,
+			surface: reportSurface,
+			signal: new AbortController().signal,
+			baseFiles: {
+				"surfaces/editorial/a.md": "# First Note\n\nAlpha body.",
+				"surfaces/editorial/b.md": "# Second Note\n\nBeta body.",
+			},
+			patches: {},
+			timeSlice: false,
+		});
+		store.setMode("live");
+		mdView.update();
+		const mdPills = [...mdView.el.querySelectorAll<HTMLButtonElement>(".report-switch-pill")];
+		expect(mdPills.map((pill) => pill.textContent)).toEqual(["First Note", "Second Note"]);
+		expect(mdView.el.querySelector(".report-article")?.textContent).toContain("Alpha body.");
+		expect(mdView.el.querySelector(".report-article")?.textContent).not.toContain("Beta body.");
+		mdPills[1]!.click();
+		expect(mdView.el.querySelector(".report-article")?.textContent).toContain("Beta body.");
+		mdView.dispose();
+		store.dispose();
+	});
+
+	it("does not pin a failed reconciliation banner when the current preview selection composes cleanly", async () => {
+		const brandSurface = summary({
+			id: BRAND_ID,
+			slug: "identity",
+			title: "Identity",
+			archetype: "studio",
+			folderRoot: "identity",
+		});
+		const recId = "77777777-7777-4777-8777-777777777777";
+		const s1 = session(["staged"], {
+			id: "11111111-1111-4111-8111-111111111111",
+			surfaceId: BRAND_ID,
+			changes: [
+				{
+					id: CHANGES[0],
+					sessionId: "11111111-1111-4111-8111-111111111111",
+					surfaceId: BRAND_ID,
+					seq: 1,
+					kind: "folder_patch",
+					title: "Update voice",
+					summary: "",
+					status: "staged",
+					parentSha: null,
+					headSha: null,
+					dependsOnChangeIds: [],
+					diffStats: null,
+					affectedPaths: ["identity/voice.md"],
+					conflictPaths: null,
+					landedChangeNumber: null,
+					canUndo: false,
+					patchManifest: [{ op: "write_text", path: "identity/voice.md", content: "# Voice\nCalm.\n" }],
+					createdAt: "2026-11-26T00:00:00Z",
+					resolvedAt: null,
+				},
+			],
+		});
+		const ws = workspace([s1], {
+			surface: brandSurface,
+			reconciliations: [
+				{
+					id: recId,
+					surfaceId: BRAND_ID,
+					compositionKey: "stale-failed",
+					baseFingerprint: "folder-rev:0",
+					selectedChangeIds: [CHANGES[0]],
+					status: "failed",
+					patchManifest: null,
+					commitSha: null,
+					treeSha: null,
+					conflictPaths: ["identity/voice.md"],
+					errorDetail: "Couldn't update preview",
+					updatedAt: "2026-11-26T00:00:01Z",
+				},
+			],
+		});
+		const store = storeWith(
+			fakeClient({
+				listSurfaces: vi.fn(async () => [brandSurface]),
+				getSurfaceWorkspace: vi.fn(async () => ws),
+			}),
+		);
+		await store.load();
+		await store.openSurface("identity");
+		const view = new SurfaceStudioView({
+			store,
+			surface: brandSurface,
+			signal: new AbortController().signal,
+			baseFiles: { "identity/voice.md": "# Voice\nOriginal.\n" },
+			timeSlice: false,
+		});
+		document.body.append(view.el);
+		view.update();
+		expect(view.el.querySelector(".studio-reconcile-retry")).toBeNull();
 		view.dispose();
 		store.dispose();
 	});

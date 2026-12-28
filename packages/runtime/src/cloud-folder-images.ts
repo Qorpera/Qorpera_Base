@@ -6,50 +6,22 @@ import { JpegDecoder } from "image-in-browser/lib/src/formats/jpeg-decoder.js";
 import { WebPDecoder } from "image-in-browser/lib/src/formats/webp-decoder.js";
 import type { MemoryImage } from "image-in-browser/lib/src/image/image.js";
 
-/*
- * The images company_read shows the model (chat images on folder-v2, PR3; the coordinator's decision of 14 October
- * 2026): a folder file that is a PNG, JPEG, GIF or WebP image is shown as one PNG of at most 1920×1200 pixels made
- * here, and the file itself stays exactly what the member or the machine wrote.
- *
- * - The pinned fence (0001-cloud-result-fence.patch) takes a tool result's image only as such a PNG, and it counts
- *   every image a request carries against one batch, so the PNG is also fitted to at most SHOWN_MAX_BYTES.
- * - Everything is JavaScript in this process: our own PNG decoder and encoder over node:zlib, and the pinned
- *   image-in-browser for JPEG, GIF and WebP. Those decoders trust their input (a JPEG allocates every block of its
- *   frame when it reads the frame header, its EXIF reader follows IFD loops, a GIF or WebP decodes every frame), so
- *   each gets a canonical file rebuilt here from what that format allows, after its size is checked: an image of more
- *   than MAX_IMAGE_PIXELS pixels, or a JPEG coding more than MAX_JPEG_SAMPLES samples, is refused by name before
- *   anything is allocated for its pixels.
- * - A JPEG's EXIF orientation is applied; a GIF or an animated WebP shows its first frame.
- * - The work is synchronous and takes a few seconds for a large image (2.7 seconds for a 26-megapixel JPEG on the test
- *   machine), during which this process does nothing else. Images are read and converted one at a time, with the event
- *   loop turning between them (oneImageAtATime), so the company host holds one image file and one decode, the peak
- *   measured for MAX_JPEG_SAMPLES.
- */
-
 export type FolderImageFormat = "png" | "jpeg" | "gif" | "webp";
 
-/** The largest image file read whole; a larger one is refused by name. */
 export const MAX_FOLDER_IMAGE_BYTES = 64 * 1024 * 1024;
-/** The most pixels an image may have (its canvas, for a GIF), a guard against decompression bombs. */
 export const MAX_IMAGE_PIXELS = 40_000_000;
-/**
- * The most samples a JPEG's frame may code, every component at its own sampling. The library holds every block of the
- * frame at once, some 13 bytes a sample: on the test machine a 40-megapixel JPEG at full colour detail (4:4:4, 120
- * million samples) peaked at 1.6 GB, and the company host may use 2 GB. 40 million samples is a 26-megapixel photo at
- * the usual 4:2:0, 13 megapixels at 4:4:4.
- */
+const MAX_PNG_INFLATED_BYTES = 160 * 1024 * 1024;
+const PNG_INFLATE_CHUNK_BYTES = 64 * 1024;
+// WHY: image-in-browser holds all decoded MCU blocks (~13 B/sample); capping samples keeps peak memory under the 2 GB host limit.
 export const MAX_JPEG_SAMPLES = 40_000_000;
-/** The fence's limits for a tool result's image, and the size each PNG is fitted to. */
 export const SHOWN_MAX_WIDTH = 1920;
 export const SHOWN_MAX_HEIGHT = 1200;
 export const SHOWN_MAX_BYTES = 1024 * 1024;
-/** A JPEG's scans each decode the whole frame again, and its other segments are tables. */
 const MAX_JPEG_SCANS = 32;
 const MAX_JPEG_SEGMENTS = 256;
 
 export type FolderImageRefusalReason = "too_large" | "unreadable";
 
-/** An image that is not shown: too large to convert here, or not one this module can read. */
 export class FolderImageRefusal extends Error {
 	readonly reason: FolderImageRefusalReason;
 	constructor(reason: FolderImageRefusalReason, message: string) {
@@ -61,20 +33,16 @@ export class FolderImageRefusal extends Error {
 
 export interface FolderImageView {
 	format: FolderImageFormat;
-	/** The image upright, as a viewer shows it. */
 	width: number;
 	height: number;
-	/** The PNG the model sees. */
 	shownWidth: number;
 	shownHeight: number;
 	png: Buffer;
 	sha256: string;
 }
 
-/** How much of a file's start tells its image format. */
 export const IMAGE_HEAD_BYTES = 32;
 
-/** The format an image file starts with (its first 16 bytes are enough), or undefined. */
 export function folderImageFormat(head: Uint8Array): FolderImageFormat | undefined {
 	const at = (offset: number, ...expected: number[]) => expected.every((byte, i) => head[offset + i] === byte);
 	if (at(0, 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)) return "png";
@@ -84,8 +52,6 @@ export function folderImageFormat(head: Uint8Array): FolderImageFormat | undefin
 	return undefined;
 }
 
-/** The name of another image format a file starts with (one that is not shown here; its first IMAGE_HEAD_BYTES bytes
- * are enough), or undefined. */
 export function otherImageFormat(head: Uint8Array): string | undefined {
 	const at = (offset: number, ...expected: number[]) => expected.every((byte, i) => head[offset + i] === byte);
 	const text = (offset: number, length: number) => String.fromCharCode(...head.subarray(offset, offset + length));
@@ -96,20 +62,13 @@ export function otherImageFormat(head: Uint8Array): string | undefined {
 		if (brand === "avif" || brand === "avis") return "AVIF";
 		if (["heic", "heix", "hevc", "hevx", "heim", "heis", "mif1", "msf1"].includes(brand)) return "HEIF";
 	}
-	// A BMP's "BM" alone is too common a start of text: its reserved bytes are zero and its header size is a known one.
 	if (at(0, 0x42, 0x4d) && at(6, 0, 0, 0, 0) && [12, 40, 52, 56, 64, 108, 124].includes(head[14]) && at(15, 0, 0, 0))
 		return "BMP";
 	return undefined;
 }
 
-/** Settles when the last image task queued in this process, and every one before it, is done. */
 let lastImageTask: Promise<void> = Promise.resolve();
 
-/**
- * Runs an image task (reading a file whole and making its PNG) once every one queued before it in this process is done,
- * and the event loop has turned since, so the work waiting behind an image runs before the next image. A task waits its
- * turn with nothing read; one whose signal aborts while it waits stops waiting and never runs.
- */
 export async function oneImageAtATime<T>(signal: AbortSignal, task: () => Promise<T>): Promise<T> {
 	const before = lastImageTask;
 	let done = () => {};
@@ -130,35 +89,163 @@ export async function oneImageAtATime<T>(signal: AbortSignal, task: () => Promis
 		});
 		return await task();
 	} finally {
-		// The next task starts only after this one and every one before it, even when this one stopped waiting.
+		// WHY: Chain release onto prior task so later tasks still wait for earlier ones even if this caller aborted.
 		void before.then(done);
 	}
 }
 
-/** The PNG the model sees of an image file. Throws FolderImageRefusal for anything it does not show. */
-export function folderImageView(bytes: Uint8Array): FolderImageView {
+export interface FolderImageViewOptions {
+	readonly fastPathValidPng?: boolean;
+	readonly maxWidth?: number;
+	readonly maxHeight?: number;
+	readonly maxBytes?: number;
+}
+
+export interface FastPathPngBounds {
+	readonly maxWidth?: number;
+	readonly maxHeight?: number;
+	readonly maxBytes?: number;
+}
+
+const MAX_FAST_PNG_CHUNKS = 64;
+const FAST_PNG_SAFE_ANCILLARY: Readonly<Record<string, number>> = Object.freeze({
+	sRGB: 1,
+	gAMA: 4,
+	cHRM: 32,
+	pHYs: 9,
+});
+
+// WHY: Clean 8-bit RGB/RGBA PNGs already within bounds can skip pure-JS filter+deflate re-encoding after full chunk, CRC, and zlib verification.
+export function tryFastPathValidPng(bytes: Uint8Array, bounds?: FastPathPngBounds): FolderImageView | null {
+	const maxWidth = bounds?.maxWidth ?? SHOWN_MAX_WIDTH;
+	const maxHeight = bounds?.maxHeight ?? SHOWN_MAX_HEIGHT;
+	const maxBytes = bounds?.maxBytes ?? SHOWN_MAX_BYTES;
+	if (folderImageFormat(bytes) !== "png") return null;
+	if (bytes.byteLength < 8 + 12 + 13 + 12 || bytes.byteLength > maxBytes) return null;
+	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+	let at = 8;
+	let width = 0;
+	let height = 0;
+	let channels = 0;
+	let seenIhdr = false;
+	let seenIdat = false;
+	let idatEnded = false;
+	let seenIend = false;
+	let chunks = 0;
+	let idatBytes = 0;
+	const idats: Uint8Array[] = [];
+	while (at < bytes.byteLength) {
+		if (++chunks > MAX_FAST_PNG_CHUNKS || at + 12 > bytes.byteLength) return null;
+		const length = view.getUint32(at, false);
+		if (length > bytes.byteLength - at - 12) return null;
+		const dataOff = at + 8;
+		const crcOff = dataOff + length;
+		if (crc32(bytes.subarray(at + 4, crcOff)) >>> 0 !== view.getUint32(crcOff, false)) return null;
+		const type = String.fromCharCode(bytes[at + 4]!, bytes[at + 5]!, bytes[at + 6]!, bytes[at + 7]!);
+		at = crcOff + 4;
+		if (!seenIhdr) {
+			if (type !== "IHDR" || length !== 13) return null;
+			width = view.getUint32(dataOff, false);
+			height = view.getUint32(dataOff + 4, false);
+			const bitDepth = bytes[dataOff + 8];
+			const colorType = bytes[dataOff + 9];
+			const compression = bytes[dataOff + 10];
+			const filter = bytes[dataOff + 11];
+			const interlace = bytes[dataOff + 12];
+			if (
+				width < 1 ||
+				width > maxWidth ||
+				height < 1 ||
+				height > maxHeight ||
+				bitDepth !== 8 ||
+				(colorType !== 2 && colorType !== 6) ||
+				compression !== 0 ||
+				filter !== 0 ||
+				interlace !== 0
+			)
+				return null;
+			channels = colorType === 2 ? 3 : 4;
+			seenIhdr = true;
+			continue;
+		}
+		if (type === "IDAT") {
+			if (idatEnded) return null;
+			seenIdat = true;
+			if (length > 0) {
+				idats.push(bytes.subarray(dataOff, crcOff));
+				idatBytes += length;
+			}
+			continue;
+		}
+		if (type === "IEND") {
+			if (length !== 0 || !seenIdat || idatBytes === 0 || at !== bytes.byteLength) return null;
+			seenIend = true;
+			break;
+		}
+		if (seenIdat) idatEnded = true;
+		const expectedLen = FAST_PNG_SAFE_ANCILLARY[type];
+		if (expectedLen === undefined || length !== expectedLen || seenIdat) return null;
+	}
+	if (!seenIend || idatBytes === 0) return null;
+	const stride = width * channels + 1;
+	const expectedRaw = stride * height;
+	if (expectedRaw > MAX_PNG_INFLATED_BYTES) return null;
+	const idat = idats.length === 1 ? (idats[0] as Uint8Array) : Buffer.concat(idats, idatBytes);
+	let raw: Buffer;
+	try {
+		raw = inflateSync(idat, { chunkSize: PNG_INFLATE_CHUNK_BYTES, maxOutputLength: expectedRaw });
+	} catch {
+		return null;
+	}
+	if (raw.byteLength !== expectedRaw) return null;
+	for (let y = 0; y < height; y++) {
+		if ((raw[y * stride] as number) > 4) return null;
+	}
+	const png = Buffer.from(bytes);
+	return {
+		format: "png",
+		width,
+		height,
+		shownWidth: width,
+		shownHeight: height,
+		png,
+		sha256: createHash("sha256").update(png).digest("hex"),
+	};
+}
+
+export function folderImageView(bytes: Uint8Array, options?: FolderImageViewOptions): FolderImageView {
 	const format = folderImageFormat(bytes);
 	if (format === undefined)
 		throw new FolderImageRefusal("unreadable", "the file is not a PNG, JPEG, GIF or WebP image");
 	if (bytes.byteLength > MAX_FOLDER_IMAGE_BYTES)
 		throw new FolderImageRefusal("too_large", `the file is larger than ${MAX_FOLDER_IMAGE_BYTES / 1024 / 1024} MiB`);
+	const maxWidth = Math.max(1, Math.min(SHOWN_MAX_WIDTH, options?.maxWidth ?? SHOWN_MAX_WIDTH));
+	const maxHeight = Math.max(1, Math.min(SHOWN_MAX_HEIGHT, options?.maxHeight ?? SHOWN_MAX_HEIGHT));
+	const maxBytes = Math.max(4096, Math.min(SHOWN_MAX_BYTES, options?.maxBytes ?? SHOWN_MAX_BYTES));
+	if (options?.fastPathValidPng === true && format === "png") {
+		const fast = tryFastPathValidPng(bytes, { maxWidth, maxHeight, maxBytes });
+		if (fast !== null) return fast;
+	}
 	try {
 		const raster = RASTERS[format](bytes);
-		const scale = Math.min(1, SHOWN_MAX_WIDTH / raster.width, SHOWN_MAX_HEIGHT / raster.height);
-		const fitWidth = Math.min(SHOWN_MAX_WIDTH, Math.max(1, Math.round(raster.width * scale)));
-		const fitHeight = Math.min(SHOWN_MAX_HEIGHT, Math.max(1, Math.round(raster.height * scale)));
+		const scale = Math.min(1, maxWidth / raster.width, maxHeight / raster.height);
+		const fitWidth = Math.min(maxWidth, Math.max(1, Math.round(raster.width * scale)));
+		const fitHeight = Math.min(maxHeight, Math.max(1, Math.round(raster.height * scale)));
 		const fitted = resample(raster, fitWidth, fitHeight);
-		// Fitted to the byte budget from the fitted pixels: each try shrinks by what the last one overshot.
+		const useFast = fitWidth * fitHeight > 65_536;
 		let shownWidth = fitWidth;
 		let shownHeight = fitHeight;
-		let png = encodePng(fitted, shownWidth, shownHeight);
-		for (let tries = 0; png.byteLength > SHOWN_MAX_BYTES; tries++) {
+		let png = encodePng(fitted, shownWidth, shownHeight, useFast);
+		if (useFast && png.byteLength > maxBytes && png.byteLength <= Math.floor(maxBytes * 1.4)) {
+			png = encodePng(fitted, shownWidth, shownHeight, false);
+		}
+		for (let tries = 0; png.byteLength > maxBytes; tries++) {
 			if (tries === 16) throw new Error("The image does not fit the byte budget");
-			const factor = Math.sqrt(SHOWN_MAX_BYTES / png.byteLength) * 0.9;
+			const factor = Math.sqrt(maxBytes / png.byteLength) * 0.9;
 			shownWidth = Math.max(1, Math.floor(shownWidth * factor));
 			shownHeight = Math.max(1, Math.floor(shownHeight * factor));
 			const smaller = resample(bufferRaster(fitted, fitWidth, fitHeight), shownWidth, shownHeight);
-			png = encodePng(smaller, shownWidth, shownHeight);
+			png = encodePng(smaller, shownWidth, shownHeight, useFast);
 		}
 		return {
 			format,
@@ -175,7 +262,28 @@ export function folderImageView(bytes: Uint8Array): FolderImageView {
 	}
 }
 
-/** An upright image as rows of 8-bit RGBA, top to bottom, delivered once. */
+export function convertImageBytesToPng(bytes: Uint8Array): Buffer {
+	const format = folderImageFormat(bytes);
+	if (format === undefined) {
+		throw new FolderImageRefusal("unreadable", "the file is not a PNG, JPEG, GIF or WebP image");
+	}
+	if (bytes.byteLength > MAX_FOLDER_IMAGE_BYTES) {
+		throw new FolderImageRefusal("too_large", `the file is larger than ${MAX_FOLDER_IMAGE_BYTES / 1024 / 1024} MiB`);
+	}
+	try {
+		if (format === "png") {
+			validatePngBytes(bytes);
+			return Buffer.from(bytes);
+		}
+		const raster = RASTERS[format](bytes);
+		const rgba = resample(raster, raster.width, raster.height);
+		return encodePng(rgba, raster.width, raster.height);
+	} catch (error) {
+		if (error instanceof FolderImageRefusal) throw error;
+		throw new FolderImageRefusal("unreadable", `the ${format.toUpperCase()} image could not be read here`);
+	}
+}
+
 interface Raster {
 	width: number;
 	height: number;
@@ -211,12 +319,6 @@ function bufferRaster(rgba: Uint8Array, width: number, height: number): Raster {
 	};
 }
 
-/*
- * Resampling: each target pixel is the area average of the source pixels it covers, with alpha premultiplied, so
- * transparent pixels add no colour. It never enlarges. In units of 1/(source × target) of the image, a source pixel
- * spans `target` units and a target pixel `source` units, so a source pixel falls into at most two target pixels; the
- * same holds for rows, and rows arrive one at a time into float sums the size of the target.
- */
 function resample(source: Raster, width: number, height: number): Uint8Array {
 	const sourceWidth = source.width;
 	const sourceHeight = source.height;
@@ -243,22 +345,34 @@ function resample(source: Raster, width: number, height: number): Uint8Array {
 	}
 	const sums = new Float32Array(width4 * height);
 	const line = new Float32Array(width4 + 4);
-	let y = 0;
-	source.rows((row) => {
-		line.fill(0);
+	const invSourceWidth = 1 / sourceWidth;
+	const invSourceHeight = 1 / sourceHeight;
+	const xOffset = new Int32Array(sourceWidth);
+	const xLeftWeight = new Float32Array(sourceWidth);
+	const xRightWeight = new Float32Array(sourceWidth);
+	{
 		let column = 0;
 		let boundary = sourceWidth;
-		for (let x = 0, i = 0; x < sourceWidth; x++, i += 4) {
+		for (let x = 0; x < sourceWidth; x++) {
 			const start = x * width;
 			while (start >= boundary) {
 				column++;
 				boundary += sourceWidth;
 			}
+			const leftUnits = Math.min(start + width, boundary) - start;
+			xOffset[x] = column * 4;
+			xLeftWeight[x] = leftUnits * invSourceWidth;
+			xRightWeight[x] = leftUnits < width ? (width - leftUnits) * invSourceWidth : 0;
+		}
+	}
+	let y = 0;
+	source.rows((row) => {
+		line.fill(0);
+		for (let x = 0, i = 0; x < sourceWidth; x++, i += 4) {
 			const alpha = row[i + 3];
 			if (alpha === 0) continue;
-			const leftUnits = Math.min(start + width, boundary) - start;
-			const left = (leftUnits / sourceWidth) * alpha;
-			const j = column * 4;
+			const j = xOffset[x];
+			const left = xLeftWeight[x] * alpha;
 			const r = row[i];
 			const g = row[i + 1];
 			const b = row[i + 2];
@@ -266,8 +380,9 @@ function resample(source: Raster, width: number, height: number): Uint8Array {
 			line[j + 1] += g * left;
 			line[j + 2] += b * left;
 			line[j + 3] += left;
-			if (leftUnits < width) {
-				const right = ((width - leftUnits) / sourceWidth) * alpha;
+			const rightFactor = xRightWeight[x];
+			if (rightFactor > 0) {
+				const right = rightFactor * alpha;
 				line[j + 4] += r * right;
 				line[j + 5] += g * right;
 				line[j + 6] += b * right;
@@ -275,12 +390,12 @@ function resample(source: Raster, width: number, height: number): Uint8Array {
 			}
 		}
 		const rowStart = y * height;
-		const target = Math.floor(rowStart / sourceHeight);
+		const target = Math.floor(rowStart * invSourceHeight);
 		const topUnits = Math.min(rowStart + height, (target + 1) * sourceHeight) - rowStart;
-		const topWeight = topUnits / sourceHeight;
+		const topWeight = topUnits * invSourceHeight;
 		for (let i = 0, j = target * width4; i < width4; i++, j++) sums[j] += line[i] * topWeight;
 		if (topUnits < height) {
-			const bottomWeight = (height - topUnits) / sourceHeight;
+			const bottomWeight = (height - topUnits) * invSourceHeight;
 			for (let i = 0, j = (target + 1) * width4; i < width4; i++, j++) sums[j] += line[i] * bottomWeight;
 		}
 		y++;
@@ -290,16 +405,16 @@ function resample(source: Raster, width: number, height: number): Uint8Array {
 	for (let i = 0; i < out.length; i += 4) {
 		const alpha = sums[i + 3];
 		if (alpha <= 0) continue;
-		out[i] = Math.min(255, Math.round(sums[i] / alpha));
-		out[i + 1] = Math.min(255, Math.round(sums[i + 1] / alpha));
-		out[i + 2] = Math.min(255, Math.round(sums[i + 2] / alpha));
+		const invAlpha = 1 / alpha;
+		out[i] = Math.min(255, Math.round(sums[i] * invAlpha));
+		out[i + 1] = Math.min(255, Math.round(sums[i + 1] * invAlpha));
+		out[i + 2] = Math.min(255, Math.round(sums[i + 2] * invAlpha));
 		out[i + 3] = Math.min(255, Math.round(alpha));
 	}
 	return out;
 }
 
-/** An 8-bit PNG of RGBA pixels: RGB when every pixel is opaque, each row with the filter that varies least. */
-function encodePng(rgba: Uint8Array, width: number, height: number): Buffer {
+function encodePng(rgba: Uint8Array, width: number, height: number, fast = false): Buffer {
 	let opaque = true;
 	for (let i = 3; i < rgba.length; i += 4) {
 		if (rgba[i] !== 255) {
@@ -310,6 +425,61 @@ function encodePng(rgba: Uint8Array, width: number, height: number): Buffer {
 	const channels = opaque ? 3 : 4;
 	const stride = width * channels;
 	const filtered = Buffer.allocUnsafe((stride + 1) * height);
+	if (fast) {
+		if (opaque) {
+			const rowInStride = width * 4;
+			for (let y = 0; y < height; y++) {
+				const rowOut = y * (stride + 1);
+				filtered[rowOut] = 1;
+				let inOff = y * rowInStride;
+				let outOff = rowOut + 1;
+				let prevR = 0;
+				let prevG = 0;
+				let prevB = 0;
+				for (let x = 0; x < width; x++) {
+					const r = rgba[inOff];
+					const g = rgba[inOff + 1];
+					const b = rgba[inOff + 2];
+					filtered[outOff] = (r - prevR) & 0xff;
+					filtered[outOff + 1] = (g - prevG) & 0xff;
+					filtered[outOff + 2] = (b - prevB) & 0xff;
+					prevR = r;
+					prevG = g;
+					prevB = b;
+					inOff += 4;
+					outOff += 3;
+				}
+			}
+		} else {
+			for (let y = 0; y < height; y++) {
+				const rowOut = y * (stride + 1);
+				filtered[rowOut] = 1;
+				let inOff = y * stride;
+				let outOff = rowOut + 1;
+				let prevR = 0;
+				let prevG = 0;
+				let prevB = 0;
+				let prevA = 0;
+				for (let x = 0; x < width; x++) {
+					const r = rgba[inOff];
+					const g = rgba[inOff + 1];
+					const b = rgba[inOff + 2];
+					const a = rgba[inOff + 3];
+					filtered[outOff] = (r - prevR) & 0xff;
+					filtered[outOff + 1] = (g - prevG) & 0xff;
+					filtered[outOff + 2] = (b - prevB) & 0xff;
+					filtered[outOff + 3] = (a - prevA) & 0xff;
+					prevR = r;
+					prevG = g;
+					prevB = b;
+					prevA = a;
+					inOff += 4;
+					outOff += 4;
+				}
+			}
+		}
+		return assemblePng(width, height, opaque ? 2 : 6, deflateSync(filtered, { level: 1 }));
+	}
 	const zeroRow = new Uint8Array(stride);
 	const rowA = opaque ? new Uint8Array(stride) : zeroRow;
 	const rowB = opaque ? new Uint8Array(stride) : zeroRow;
@@ -423,44 +593,46 @@ function encodePng(rgba: Uint8Array, width: number, height: number): Buffer {
 		previous = current;
 		if (opaque) current = current === rowA ? rowB : rowA;
 	}
+	return assemblePng(width, height, opaque ? 2 : 6, deflateSync(filtered, { level: 6 }));
+}
+
+const PNG_IEND_CHUNK = (() => {
+	const buf = Buffer.alloc(12);
+	buf.write("IEND", 4, "latin1");
+	buf.writeUInt32BE(crc32(buf.subarray(4, 8)), 8);
+	return buf;
+})();
+
+function writePngChunk(target: Buffer, offset: number, type: string, data: Uint8Array): number {
+	target.writeUInt32BE(data.byteLength, offset);
+	target.write(type, offset + 4, "latin1");
+	target.set(data, offset + 8);
+	target.writeUInt32BE(crc32(target.subarray(offset + 4, offset + 8 + data.byteLength)), offset + 8 + data.byteLength);
+	return offset + 12 + data.byteLength;
+}
+
+function assemblePng(width: number, height: number, colorType: 2 | 6, compressed: Buffer): Buffer {
 	const header = Buffer.alloc(13);
 	header.writeUInt32BE(width, 0);
 	header.writeUInt32BE(height, 4);
 	header[8] = 8;
-	header[9] = opaque ? 2 : 6;
-	return Buffer.concat([
-		PNG_SIGNATURE,
-		pngChunk("IHDR", header),
-		pngChunk("IDAT", deflateSync(filtered, { level: 6 })),
-		pngChunk("IEND", new Uint8Array(0)),
-	]);
+	header[9] = colorType;
+	const out = Buffer.allocUnsafe(PNG_SIGNATURE.byteLength + 12 + 13 + 12 + compressed.byteLength + 12);
+	PNG_SIGNATURE.copy(out, 0);
+	let at = PNG_SIGNATURE.byteLength;
+	at = writePngChunk(out, at, "IHDR", header);
+	at = writePngChunk(out, at, "IDAT", compressed);
+	PNG_IEND_CHUNK.copy(out, at);
+	return out;
 }
 
-function pngChunk(type: string, data: Uint8Array): Buffer {
-	const chunk = Buffer.alloc(12 + data.byteLength);
-	chunk.writeUInt32BE(data.byteLength, 0);
-	chunk.write(type, 4, "latin1");
-	chunk.set(data, 8);
-	chunk.writeUInt32BE(crc32(chunk.subarray(4, 8 + data.byteLength)), 8 + data.byteLength);
-	return chunk;
-}
-
-/*
- * PNG. Our own decoder, because the library's inflates without an output limit: the chunks are walked strictly (the
- * CRCs of the chunks it uses are checked, and an unknown critical chunk refuses the file), the size is checked from
- * IHDR, and the image data is inflated with node:zlib to exactly the length its rows take, and no more. Rows are
- * unfiltered in place and delivered one at a time; an interlaced image is assembled first. An APNG shows its default
- * image.
- */
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const IHDR = 0x49484452;
 const PLTE = 0x504c5445;
 const TRNS = 0x74524e53;
 const IDAT = 0x49444154;
 const IEND = 0x49454e44;
-/** A chunk whose type's first letter is upper case is critical. */
 const ANCILLARY = 0x20000000;
-/** Channels per colour type, and the bit depths each allows. */
 const PNG_COLOUR_TYPES = new Map<number, { channels: number; depths: readonly number[] }>([
 	[0, { channels: 1, depths: [1, 2, 4, 8, 16] }],
 	[2, { channels: 3, depths: [8, 16] }],
@@ -468,7 +640,6 @@ const PNG_COLOUR_TYPES = new Map<number, { channels: number; depths: readonly nu
 	[4, { channels: 2, depths: [8, 16] }],
 	[6, { channels: 4, depths: [8, 16] }],
 ]);
-/** The seven Adam7 passes: first column and row, then the step between columns and rows. */
 const ADAM7 = [
 	[0, 0, 8, 8],
 	[4, 0, 8, 8],
@@ -490,9 +661,24 @@ interface PngImage {
 	transparency: Uint8Array | undefined;
 }
 
-function pngRaster(bytes: Uint8Array): Raster {
+interface PngPass {
+	readonly x0: number;
+	readonly y0: number;
+	readonly dx: number;
+	readonly dy: number;
+	readonly width: number;
+	readonly height: number;
+}
+
+interface DecodedPngStream {
+	readonly png: PngImage;
+	readonly bitsPerPixel: number;
+	readonly passes: readonly PngPass[];
+	readonly data: Buffer;
+}
+
+function decodePngStream(bytes: Uint8Array): DecodedPngStream {
 	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-	/** Every chunk after the signature, in order, up to IEND. */
 	const chunks = (each: (type: number, data: Uint8Array) => void) => {
 		for (let at = 8; at < bytes.byteLength; ) {
 			if (at + 12 > bytes.byteLength) unreadable("the PNG ends inside a chunk");
@@ -510,8 +696,7 @@ function pngRaster(bytes: Uint8Array): Raster {
 	};
 	let image: PngImage | undefined;
 	let idatBytes = 0;
-	let idatChunks = 0;
-	let firstIdat: Uint8Array | undefined;
+	const idatParts: Uint8Array[] = [];
 	chunks((type, data) => {
 		if (image === undefined) {
 			if (type !== IHDR || data.byteLength !== 13) unreadable("the PNG does not start with its header");
@@ -539,9 +724,8 @@ function pngRaster(bytes: Uint8Array): Raster {
 		if (type === IHDR) unreadable("the PNG has two headers");
 		if (type === IDAT) {
 			idatBytes += data.byteLength;
-			idatChunks++;
-			firstIdat ??= data;
-		} else if (idatChunks > 0) {
+			idatParts.push(data);
+		} else if (idatParts.length > 0) {
 			if ((type & ANCILLARY) === 0) unreadable("the PNG has a critical chunk after its image data");
 		} else if (type === PLTE) {
 			if (image.palette || data.byteLength === 0 || data.byteLength % 3 !== 0 || data.byteLength > 768)
@@ -551,17 +735,16 @@ function pngRaster(bytes: Uint8Array): Raster {
 		else if ((type & ANCILLARY) === 0) unreadable("the PNG has a critical chunk this reader does not know");
 	});
 	const png = image;
-	if (png === undefined || firstIdat === undefined) unreadable("the PNG has no image data");
+	if (png === undefined || idatParts.length === 0) unreadable("the PNG has no image data");
 	if (png.colour === 3 && png.palette === undefined) unreadable("the PNG has no palette");
-	let compressed = firstIdat;
-	if (idatChunks > 1) {
+	let compressed = idatParts[0]!;
+	if (idatParts.length > 1) {
 		const whole = Buffer.allocUnsafe(idatBytes);
 		let at = 0;
-		chunks((type, data) => {
-			if (type !== IDAT) return;
-			whole.set(data, at);
-			at += data.byteLength;
-		});
+		for (const part of idatParts) {
+			whole.set(part, at);
+			at += part.byteLength;
+		}
 		compressed = whole;
 	}
 	const bitsPerPixel = png.channels * png.depth;
@@ -577,13 +760,35 @@ function pngRaster(bytes: Uint8Array): Raster {
 			})).filter((pass) => pass.width > 0 && pass.height > 0)
 		: [{ x0: 0, y0: 0, dx: 1, dy: 1, width: png.width, height: png.height }];
 	const expected = passes.reduce((sum, pass) => sum + pass.height * (1 + rowBytes(pass.width)), 0);
-	// One output buffer of exactly the rows' length: a stream that inflates to more fails at maxOutputLength.
-	const data = inflateSync(compressed, { chunkSize: Math.max(64, expected + 1), maxOutputLength: expected });
+	if (expected > MAX_PNG_INFLATED_BYTES) {
+		throw new FolderImageRefusal(
+			"too_large",
+			`the PNG inflates to ${Math.ceil(expected / (1024 * 1024))} MiB, more than the ${MAX_PNG_INFLATED_BYTES / (1024 * 1024)} MiB limit`,
+		);
+	}
+	const data = inflateSync(compressed, { chunkSize: PNG_INFLATE_CHUNK_BYTES, maxOutputLength: expected });
 	if (data.byteLength !== expected) unreadable("the PNG's image data is cut short");
+	return { png, bitsPerPixel, passes, data };
+}
+
+function validatePngBytes(bytes: Uint8Array): void {
+	const { bitsPerPixel, passes, data } = decodePngStream(bytes);
+	let offset = 0;
+	for (const pass of passes) {
+		const stride = 1 + Math.ceil((pass.width * bitsPerPixel) / 8);
+		for (let y = 0; y < pass.height; y++) {
+			if ((data[offset] as number) > 4) unreadable("a PNG row has an unknown filter");
+			offset += stride;
+		}
+	}
+}
+
+function pngRaster(bytes: Uint8Array): Raster {
+	const { png, bitsPerPixel, passes, data } = decodePngStream(bytes);
+	const rowBytes = (width: number) => Math.ceil((width * bitsPerPixel) / 8);
 	const step = Math.max(1, bitsPerPixel >> 3);
 	const toRgba = pngRowReader(png);
 	let at = 0;
-	/** Unfilters the next row of a pass in place, and returns where its bytes start. */
 	const unfilter = (length: number, first: boolean): number => {
 		const filter = data[at];
 		const start = at + 1;
@@ -654,10 +859,6 @@ function pngRaster(bytes: Uint8Array): Raster {
 	};
 }
 
-/**
- * Converts one unfiltered PNG row to 8-bit RGBA: 16-bit samples keep their high byte, lower depths scale up, and the
- * tRNS chunk's colour key or palette alphas make pixels transparent.
- */
 function pngRowReader(png: PngImage): (data: Uint8Array, start: number, width: number, out: Uint8Array) => void {
 	const { depth, colour, channels } = png;
 	const palette = png.palette ?? new Uint8Array(0);
@@ -677,7 +878,6 @@ function pngRowReader(png: PngImage): (data: Uint8Array, start: number, width: n
 	}
 	const mask = (1 << depth) - 1;
 	const scale = depth < 8 ? 255 / mask : 1;
-	/** Sample i of a row at the image's depth. */
 	const sample = (data: Uint8Array, start: number, i: number): number => {
 		if (depth === 8) return data[start + i];
 		if (depth === 16) return (data[start + 2 * i] << 8) | data[start + 2 * i + 1];
@@ -685,7 +885,6 @@ function pngRowReader(png: PngImage): (data: Uint8Array, start: number, width: n
 		return (data[start + (bit >> 3)] >> (8 - depth - (bit & 7))) & mask;
 	};
 	const eight = (value: number) => (depth === 16 ? value >> 8 : value * scale);
-	/** A colour key from tRNS, as wide as the samples it is compared with, or -1. */
 	const key = (i: number) =>
 		transparency.byteLength >= 2 * i + 2 ? (transparency[2 * i] << 8) | transparency[2 * i + 1] : -1;
 	const [red, green, blue] = keyed ? [key(0), key(1), key(2)] : [-1, -1, -1];
@@ -721,7 +920,6 @@ function pngRowReader(png: PngImage): (data: Uint8Array, start: number, width: n
 	};
 }
 
-/** The pixels of a decoded library image as 8-bit samples, 3 or 4 a pixel, row after row. */
 function libraryPixels(image: MemoryImage, width: number, height: number): { data: Uint8Array; channels: number } {
 	if (image.width !== width || image.height !== height) unreadable("the decoded image has the wrong size");
 	let pixels = image;
@@ -732,11 +930,6 @@ function libraryPixels(image: MemoryImage, width: number, height: number): { dat
 	return { data, channels: pixels.numChannels };
 }
 
-/**
- * For each EXIF orientation (1 to 8), the stored pixel (x, y) of an upright pixel (X, Y), as [ax, bx, ay, by]:
- * x = ax·X + bx·Y and y = ay·X + by·Y, counted from the far edge where a factor is negative. Orientations 5 to 8
- * swap width and height.
- */
 const ORIENTATIONS: readonly (readonly [number, number, number, number])[] = [
 	[1, 0, 0, 1],
 	[1, 0, 0, 1],
@@ -749,7 +942,6 @@ const ORIENTATIONS: readonly (readonly [number, number, number, number])[] = [
 	[0, -1, 1, 0],
 ];
 
-/** A stored image's rows as RGBA, turned upright by its EXIF orientation. */
 function uprightRaster(
 	pixels: { data: Uint8Array; channels: number },
 	width: number,
@@ -782,14 +974,7 @@ function uprightRaster(
 	};
 }
 
-/*
- * JPEG. The library decodes a canonical file rebuilt from the original: SOI; the tables (DQT, DHT, DRI); the first
- * Adobe APP14 (its colour transform); one 8-bit baseline, extended or progressive frame header, checked first; each
- * scan's header and its entropy-coded data; EOI. Other application segments and comments are dropped (the first EXIF
- * segment is read here for its orientation only), any other marker refuses the file, and a file cut short after a scan
- * keeps what it has. The library's scan reader can overrun a short scan into the segments after it and then look for
- * markers inside them, so no byte pair in a kept segment may read as a marker that allocates, decodes or parses.
- */
+// WHY: image-in-browser's scan reader can overrun short scans into subsequent segments and interpret 0xFF pairs as markers.
 const JPEG_UNSAFE_PAIRS = new Set([
 	0xc0, 0xc1, 0xc2, 0xc4, 0xda, 0xdb, 0xdd, 0xfe, 0xe0, 0xe1, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea,
 	0xeb, 0xec, 0xed, 0xee, 0xef,
@@ -808,7 +993,6 @@ function jpegRaster(bytes: Uint8Array): Raster {
 	return uprightRaster(libraryPixels(image, jpeg.width, jpeg.height), jpeg.width, jpeg.height, jpeg.orientation);
 }
 
-/** The canonical JPEG the library decodes, the stored size, and the EXIF orientation. */
 export function canonicalJpeg(bytes: Uint8Array): { file: Buffer; width: number; height: number; orientation: number } {
 	const parts: Uint8Array[] = [Uint8Array.of(0xff, 0xd8)];
 	let frame: { width: number; height: number; components: number } | undefined;
@@ -819,8 +1003,6 @@ export function canonicalJpeg(bytes: Uint8Array): { file: Buffer; width: number;
 	let orientation = 1;
 	const keep = (segment: Uint8Array) => {
 		if (++segments > MAX_JPEG_SEGMENTS) unreadable("the JPEG has too many segments");
-		// The segment after its marker: its length and payload. A run of 0xFF that reaches its end runs into the next
-		// segment's marker, so only a pair inside it can be read as a marker.
 		if (segment[2] === 0xff) unreadable("a JPEG segment is too long");
 		for (let i = 2; i < segment.byteLength; i++) {
 			if (segment[i] !== 0xff) continue;
@@ -833,7 +1015,6 @@ export function canonicalJpeg(bytes: Uint8Array): { file: Buffer; width: number;
 	const end = bytes.byteLength;
 	let at = 2;
 	walk: for (;;) {
-		// The next marker as the decoder finds it: past other bytes and fill bytes, and never a stuffed zero.
 		let marker = 0;
 		do {
 			while (at < end && bytes[at] !== 0xff) at++;
@@ -877,7 +1058,6 @@ export function canonicalJpeg(bytes: Uint8Array): { file: Buffer; width: number;
 			)
 				unreadable("a JPEG scan is not valid");
 			keep(segment);
-			// Its entropy-coded data runs to the next marker; stuffed zeros and restart markers belong to it.
 			const first = at;
 			while (at < end) {
 				const next = bytes[at + 1];
@@ -895,11 +1075,6 @@ export function canonicalJpeg(bytes: Uint8Array): { file: Buffer; width: number;
 	return { file: Buffer.concat(parts), width: frame.width, height: frame.height, orientation };
 }
 
-/**
- * A frame header (SOF0, SOF1, SOF2): 8-bit samples, 1, 3 or 4 distinct components each sampled 1 to 4 times, a size
- * within MAX_IMAGE_PIXELS, and within MAX_JPEG_SAMPLES the blocks the library allocates for it: whole MCUs of every
- * component.
- */
 function jpegFrame(payload: Uint8Array): { width: number; height: number; components: number } {
 	if (payload.byteLength < 6) unreadable("the JPEG's frame header is not valid");
 	const height = (payload[1] << 8) | payload[2];
@@ -935,7 +1110,6 @@ function jpegFrame(payload: Uint8Array): { width: number; height: number; compon
 	return { width, height, components };
 }
 
-/** The orientation (tag 0x0112) in the first IFD of an EXIF block, 1 when it has none or it cannot be read. */
 export function exifOrientation(tiff: Uint8Array): number {
 	if (tiff.byteLength < 8) return 1;
 	const little = tiff[0] === 0x49 && tiff[1] === 0x49;
@@ -956,16 +1130,9 @@ export function exifOrientation(tiff: Uint8Array): number {
 	return 1;
 }
 
-/*
- * GIF. The library decodes a canonical single-frame file rebuilt from the original: its header and global colour
- * table, the graphic control extension that applies to the first frame (its transparent colour), and that frame at
- * the top left of a screen its own size. That frame is then placed at its offset on a transparent canvas the size of
- * the original's screen (grown to hold the frame, as browsers do), which counts against MAX_IMAGE_PIXELS.
- */
 function gifRaster(bytes: Uint8Array): Raster {
 	const gif = canonicalGif(bytes);
 	const image = new GifDecoder().decode({ bytes: gif.file });
-	// A palette image: one index a pixel (its numChannels is the palette's).
 	if (!image || image.width !== gif.width || image.height !== gif.height || image.data?.numChannels !== 1)
 		unreadable("the GIF could not be decoded");
 	const palette = image.palette;
@@ -999,7 +1166,6 @@ function gifRaster(bytes: Uint8Array): Raster {
 	};
 }
 
-/** The canonical GIF the library decodes, and where its frame sits on the original's canvas. */
 export function canonicalGif(bytes: Uint8Array): {
 	file: Buffer;
 	canvasWidth: number;
@@ -1017,7 +1183,6 @@ export function canonicalGif(bytes: Uint8Array): {
 	let at = 13 + globalTable;
 	if (at > end) unreadable("the GIF ends early");
 	let control: Uint8Array | undefined;
-	// Extensions before the first frame; only the last graphic control extension among them applies to it.
 	while (bytes[at] !== 0x2c) {
 		if (at >= end) unreadable("the GIF has no image");
 		if (bytes[at] !== 0x21) unreadable("the GIF has a block this reader does not know");
@@ -1043,7 +1208,6 @@ export function canonicalGif(bytes: Uint8Array): {
 	const codeSizeAt = at + 10 + localTable;
 	if (codeSizeAt >= end) unreadable("the GIF ends early");
 	if (bytes[codeSizeAt] < 2 || bytes[codeSizeAt] > 8) unreadable("the GIF's image data is not valid");
-	// The frame's data sub-blocks; of a file cut short, the whole ones.
 	let dataEnd = codeSizeAt + 1;
 	while (dataEnd < end && bytes[dataEnd] !== 0 && dataEnd + 1 + bytes[dataEnd] <= end) dataEnd += 1 + bytes[dataEnd];
 	const screen = Buffer.from(bytes.subarray(0, 13 + globalTable));
@@ -1069,12 +1233,6 @@ export function canonicalGif(bytes: Uint8Array): {
 	};
 }
 
-/*
- * WebP. The library decodes a canonical still file rebuilt from the original's first image (the only one of a still
- * file, the first frame of an animation, shown alone): a lossless VP8L bitstream alone, or a lossy VP8 one with its
- * ALPH chunk when it has one. Its size is read from the bitstream itself first. The chunks are walked only up to that
- * image, at most MAX_WEBP_CHUNKS of them before it, and nothing is kept of the ones skipped.
- */
 function webpRaster(bytes: Uint8Array): Raster {
 	const webp = canonicalWebp(bytes);
 	const image = new WebPDecoder().decode({ bytes: webp.file });
@@ -1087,7 +1245,6 @@ interface RiffChunk {
 	data: Uint8Array;
 }
 
-/** The chunks a WebP may hold before its image (VP8X, ICCP, ANIM, ALPH, and ones this reader skips); more is refused. */
 const MAX_WEBP_CHUNKS = 64;
 const VP8X = 0x56503858;
 const ANMF = 0x414e4d46;
@@ -1095,16 +1252,11 @@ const VP8L = 0x5650384c;
 const VP8 = 0x56503820;
 const ALPH = 0x414c5048;
 
-/** The canonical WebP the library decodes, and its size. */
 export function canonicalWebp(bytes: Uint8Array): { file: Buffer; width: number; height: number } {
 	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 	if (bytes.byteLength < 12) unreadable("the WebP ends early");
 	const end = 8 + view.getUint32(4, true);
 	if (end > bytes.byteLength || end < 12) unreadable("the WebP ends early");
-	/**
-	 * The image among the chunks from one offset to another: the first VP8L or VP8 chunk (or, when `frames`, ANMF), and
-	 * the ALPH chunk before it. The chunks after it are not read, and of the ones before it only their tags and sizes.
-	 */
 	const image = (from: number, to: number, frames: boolean): { tag: number; data: Uint8Array; alpha?: Uint8Array } => {
 		let alpha: Uint8Array | undefined;
 		for (let at = from, skipped = 0; at + 8 <= to; ) {

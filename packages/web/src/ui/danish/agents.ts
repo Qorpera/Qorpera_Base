@@ -59,6 +59,13 @@ export const AGENTS: Record<string, string> = {
 	"Paused by {name}": "Sat på pause af {name}",
 	"Paused: it could not start with the access it had": "På pause: den kunne ikke starte med den adgang, den havde",
 	"Paused: no model account pays for it": "På pause: ingen modelkonto betaler for den",
+	"Paused: ChatGPT refused its last runs": "På pause: ChatGPT afviste de seneste kørsler",
+	"Paused: the Claude organisation does not allow its model": "På pause: Claude-organisationen tillader ikke modellen",
+	"Paused: the Claude API key can't use its model": "På pause: Claude API-nøglen kan ikke bruge modellen",
+	"Paused: the Claude organisation's settings do not allow it":
+		"På pause: Claude-organisationens indstillinger tillader det ikke",
+	"Paused: the account that pays refused its last runs":
+		"På pause: den konto, der betaler, afviste de seneste kørsler",
 	"Paused when its agent was archived": "Sat på pause, da dens agent blev arkiveret",
 	"{every} between {start} and {end}, {days} ({zone})": "{every} mellem {start} og {end}, {days} ({zone})",
 	"{every} between {start} and {end} ({zone})": "{every} mellem {start} og {end} ({zone})",
@@ -129,6 +136,22 @@ export const AGENTS: Record<string, string> = {
 		"Slå først “Arbejd, mens du er væk” til for ChatGPT-abonnementet i Indstillinger.",
 	"This routine runs on your own account that works while you're away.":
 		"Rutinen kører på din egen konto, der arbejder, mens du er væk.",
+	"It runs on your Claude login, also while you're away.": "Den kører på dit Claude-login, også mens du er væk.",
+	"Your Claude login is used up until {time}. Runs wait until then.":
+		"Dit Claude-login er brugt op indtil {time}. Kørslerne venter til da.",
+	"Your Claude login is used up. Runs wait until it resets.":
+		"Dit Claude-login er brugt op. Kørslerne venter, til det nulstilles.",
+	"Your Claude login is used up until {time}. Try again then.":
+		"Dit Claude-login er brugt op indtil {time}. Prøv igen til den tid.",
+	"Your Claude login is used up. Try again when it resets.":
+		"Dit Claude-login er brugt op. Prøv igen, når det er nulstillet.",
+	"Only {name} can change it or turn it on. You can pause it.":
+		"Kun {name} kan ændre den eller slå den til. Du kan sætte den på pause.",
+	"Use my own login": "Brug mit eget login",
+	"Use another login": "Brug et andet login",
+	"Paused: your Claude login no longer pays for it here. Once you are signed in to Claude in Settings, turn it on again":
+		"På pause: dit Claude-login kan ikke længere betale for den. Slå den til igen, når du er logget ind på Claude under Indstillinger",
+	"Paused: your Claude login no longer pays for it here": "På pause: dit Claude-login kan ikke længere betale for den",
 	"The routine could not be saved. Your draft is still here.": "Rutinen kunne ikke gemmes. Din kladde er her stadig.",
 	"The routine could not be saved.": "Rutinen kunne ikke gemmes.",
 	"Nothing changed.": "Intet er ændret.",
@@ -281,8 +304,8 @@ export const AGENTS: Record<string, string> = {
 		"Modelkontoen, der betaler for sessionen, har nået sin forbrugsgrænse. Arbejdsområdet er gemt; en opfølgning venter og fortsætter af sig selv, når grænsen er nulstillet.",
 	"ChatGPT no longer accepts the sign-in of the login that pays for this session. Sign in again in Settings → AI subscriptions. The workspace is kept; a follow-up continues it.":
 		"ChatGPT godtager ikke længere det login, der betaler for sessionen. Log ind igen under Indstillinger → AI-abonnementer. Arbejdsområdet er gemt; en opfølgning fortsætter den.",
-	"ChatGPT refused or could not answer the session's request. Check the login that pays for it in Settings → AI subscriptions. The workspace is kept; a follow-up continues it.":
-		"ChatGPT afviste eller kunne ikke besvare sessionens forespørgsel. Tjek det login, der betaler for den, under Indstillinger → AI-abonnementer. Arbejdsområdet er gemt; en opfølgning fortsætter den.",
+	"ChatGPT refused or could not answer the session's request. The ChatGPT subscription behind it may have ended. Check the login that pays for it in Settings → AI subscriptions. The workspace is kept; a follow-up continues it.":
+		"ChatGPT afviste eller kunne ikke besvare sessionens forespørgsel. ChatGPT-abonnementet bag den kan være udløbet. Tjek det login, der betaler for den, under Indstillinger → AI-abonnementer. Arbejdsområdet er gemt; en opfølgning fortsætter den.",
 	"Your monthly Gemini spend cap was reached. Raise the cap in Settings → AI subscriptions. The workspace is kept; a follow-up continues it.":
 		"Din månedlige forbrugsgrænse for Gemini blev nået. Hæv grænsen under Indstillinger → AI-abonnementer. Arbejdsområdet er gemt; en opfølgning fortsætter den.",
 	"Google reported that billing or credits are not active for the Gemini API key. Check Google AI Studio. The workspace is kept; a follow-up continues it.":
@@ -297,12 +320,28 @@ export const AGENTS: Record<string, string> = {
 		"Googles Gemini-tjeneste afviste sessionens forespørgsel. Arbejdsområdet er gemt; en opfølgning fortsætter den.",
 	"ChatGPT was overloaded or had a server error while the session worked. This is usually brief, and the login is fine. The workspace is kept; a follow-up continues it.":
 		"ChatGPT var overbelastet eller havde en serverfejl, mens sessionen arbejdede. Det går som regel hurtigt over, og loginnet er i orden. Arbejdsområdet er gemt; en opfølgning fortsætter den.",
+	"Claude no longer accepts the sign-in of the login that pays for this session. Sign in again in Settings → AI subscriptions. The workspace is kept; a follow-up continues it.":
+		"Claude godtager ikke længere det login, der betaler for sessionen. Log ind igen under Indstillinger → AI-abonnementer. Arbejdsområdet er gemt; en opfølgning fortsætter den.",
+	"Claude turned the session's request away because too many requests came at once. The login is fine. The workspace is kept; a follow-up continues it.":
+		"Claude afviste sessionens forespørgsel, fordi der kom for mange på én gang. Loginnet er i orden. Arbejdsområdet er gemt; en opfølgning fortsætter den.",
+	"Claude refused or could not answer the session's request. Check the login that pays for it in Settings → AI subscriptions. The workspace is kept; a follow-up continues it.":
+		"Claude afviste eller kunne ikke besvare sessionens forespørgsel. Tjek det login, der betaler for den, under Indstillinger → AI-abonnementer. Arbejdsområdet er gemt; en opfølgning fortsætter den.",
+	"Claude had too much to do or a server error while the session worked. This is usually brief, and the login is fine. The workspace is kept; a follow-up continues it.":
+		"Claude havde for meget at lave eller en serverfejl, mens sessionen arbejdede. Det går som regel hurtigt over, og loginnet er i orden. Arbejdsområdet er gemt; en opfølgning fortsætter den.",
+	"The Claude account paying for this session reached its usage limit. The workspace is kept; try a follow-up once the limit resets.":
+		"Claude-kontoen, der betaler for sessionen, har nået sin forbrugsgrænse. Arbejdsområdet er gemt; prøv en opfølgning, når grænsen er nulstillet.",
+	"Claude is not enabled for your account in this company. Ask an owner or admin to enable it, or choose another default model in Settings → AI subscriptions. The workspace is kept; a follow-up continues it.":
+		"Claude er ikke slået til for din konto i denne virksomhed. Bed en ejer eller administrator om at slå det til, eller vælg en anden standardmodel under Indstillinger → AI-abonnementer. Arbejdsområdet er gemt; en opfølgning fortsætter den.",
+	"Claude is not enabled for the session owner in this company. An owner or admin can enable it, or they can choose another default model in Settings → AI subscriptions. The workspace is kept; a follow-up continues it.":
+		"Claude er ikke slået til for sessionens ejer i denne virksomhed. En ejer eller administrator kan slå det til, eller de kan vælge en anden standardmodel under Indstillinger → AI-abonnementer. Arbejdsområdet er gemt; en opfølgning fortsætter den.",
+	"The session's output grew too large for one turn. The workspace is kept; a follow-up continues it.":
+		"Sessionens output blev for stort til én tur. Arbejdsområdet er gemt; en opfølgning fortsætter den.",
 	"The session lost its connection while it was working. The workspace is kept; a follow-up continues it.":
 		"Sessionen mistede forbindelsen, mens den arbejdede. Arbejdsområdet er gemt; en opfølgning fortsætter den.",
 	"The session could not load the login that pays for it. Check that login in Settings → AI subscriptions. The workspace is kept; a follow-up continues it.":
 		"Sessionen kunne ikke hente det login, der betaler for den. Tjek loginnet under Indstillinger → AI-abonnementer. Arbejdsområdet er gemt; en opfølgning fortsætter den.",
-	"ChatGPT refused or could not answer the session's request. The member whose login pays for it can check that login in Settings → AI subscriptions. The workspace is kept; a follow-up continues it.":
-		"ChatGPT afviste eller kunne ikke besvare sessionens forespørgsel. Det medlem, hvis login betaler for den, kan tjekke loginnet under Indstillinger → AI-abonnementer. Arbejdsområdet er gemt; en opfølgning fortsætter den.",
+	"ChatGPT refused or could not answer the session's request. The ChatGPT subscription behind it may have ended. The member whose login pays for it can check that login in Settings → AI subscriptions. The workspace is kept; a follow-up continues it.":
+		"ChatGPT afviste eller kunne ikke besvare sessionens forespørgsel. ChatGPT-abonnementet bag den kan være udløbet. Det medlem, hvis login betaler for den, kan tjekke loginnet under Indstillinger → AI-abonnementer. Arbejdsområdet er gemt; en opfølgning fortsætter den.",
 	"The session could not load the login that pays for it. The member whose login it is can check it in Settings → AI subscriptions. The workspace is kept; a follow-up continues it.":
 		"Sessionen kunne ikke hente det login, der betaler for den. Det medlem, der ejer loginnet, kan tjekke det under Indstillinger → AI-abonnementer. Arbejdsområdet er gemt; en opfølgning fortsætter den.",
 	"The model account needs to be connected again. The workspace is kept; a follow-up continues it once the account is connected.":
@@ -369,4 +408,17 @@ export const AGENTS: Record<string, string> = {
 	today: "i dag",
 	yesterday: "i går",
 	"tomorrow {time}": "i morgen {time}",
+	"Paused: {name}'s Claude account no longer pays for it here":
+		"På pause: {name}s Claude-konto kan ikke længere betale for den",
+	"Paused: your Claude API key no longer pays for it here. Add a key in Settings and press Use this, then turn it on again":
+		"På pause: din Claude API-nøgle kan ikke længere betale for den. Tilføj en nøgle under Indstillinger, tryk på Brug denne, og slå den så til igen",
+	"Paused: your Claude API key no longer pays for it here":
+		"På pause: din Claude API-nøgle kan ikke længere betale for den",
+	"This ran on the Claude account of someone who has left. Open it to use your own login.":
+		"Den kørte på en Claude-konto fra en, der ikke er her længere. Åbn den for at bruge dit eget login.",
+	"The Claude account it ran on no longer pays for it. Open it and press Use another login to move it.":
+		"Den Claude-konto, den kørte på, betaler ikke længere. Åbn rutinen, og tryk på Brug et andet login for at flytte den.",
+	"The Claude account of someone who has left": "En Claude-konto fra en, der ikke er her længere",
+	"{name}'s Claude account": "{name}s Claude-konto",
+	"It runs on your Claude API key, also while you're away.": "Den kører på din Claude API-nøgle, også mens du er væk.",
 };

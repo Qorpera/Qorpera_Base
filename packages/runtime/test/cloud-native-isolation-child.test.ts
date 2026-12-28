@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { transformSync } from "esbuild";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { serveNativeMcp } from "../src/cloud-native-isolation-child.ts";
 
 const CHILD = fileURLToPath(new URL("../src/cloud-native-isolation-child.ts", import.meta.url));
 /** Larger than a Unix socket's send buffer (212,992 bytes by default), as a PNG in a tool result is. */
@@ -252,4 +253,59 @@ describe.skipIf(process.platform !== "linux")("the native entry", () => {
 		},
 		30_000,
 	);
+});
+
+describe("the native entry's tool server", () => {
+	let root: string;
+	let tools: Server;
+	let heard: string[];
+	let answer: (line: string) => void;
+	let server: Awaited<ReturnType<typeof serveNativeMcp>>;
+	const token = "Bearer private-to-this-box";
+	let url: string;
+
+	beforeEach(async () => {
+		root = await mkdtemp(join(tmpdir(), "q-native-mcp-"));
+		heard = [];
+		tools = createServer((socket) => {
+			answer = (line) => void socket.write(`${line}\n`);
+			socket.on("data", (chunk) => heard.push(...String(chunk).split("\n").filter(Boolean)));
+		});
+		await new Promise<void>((resolve) => tools.listen(join(root, "mcp.sock"), resolve));
+		const free = createServer();
+		await new Promise<void>((resolve) => free.listen(0, "127.0.0.1", resolve));
+		const { port } = free.address() as { port: number };
+		await new Promise((resolve) => free.close(resolve));
+		url = `http://127.0.0.1:${port}/mcp`;
+		const config = join(root, "mcp.json");
+		await writeFile(config, JSON.stringify({ mcpServers: { qorpera: { url, headers: { Authorization: token } } } }));
+		server = await serveNativeMcp(config, join(root, "mcp.sock"));
+	});
+	afterEach(async () => {
+		server.closeAllConnections();
+		server.close();
+		await new Promise((resolve) => tools.close(resolve));
+		await rm(root, { recursive: true, force: true });
+	});
+
+	const post = (message: unknown, authorization = token) =>
+		fetch(url, { method: "POST", headers: { authorization }, body: JSON.stringify(message) });
+
+	it("gives each question its own answer, whatever their order", async () => {
+		const first = post({ jsonrpc: "2.0", id: 1, method: "tools/call" });
+		const second = post({ jsonrpc: "2.0", id: 2, method: "tools/call" });
+		while (heard.length < 2) await new Promise((resolve) => setTimeout(resolve, 5));
+		answer('{"jsonrpc":"2.0","id":2,"result":"two"}');
+		answer('{"jsonrpc":"2.0","id":1,"result":"one"}');
+		expect(await (await first).text()).toContain('data: {"jsonrpc":"2.0","id":1,"result":"one"}');
+		expect(await (await second).text()).toContain('data: {"jsonrpc":"2.0","id":2,"result":"two"}');
+		expect((await post({ jsonrpc: "2.0", method: "notifications/initialized" })).status).toBe(202);
+	});
+
+	it("hears nobody without its token, such as a hook's own request", async () => {
+		expect((await post({ jsonrpc: "2.0", id: 1, method: "tools/call" }, "")).status).toBe(403);
+		expect((await post({ jsonrpc: "2.0", id: 1, method: "tools/call" }, "Bearer other")).status).toBe(403);
+		expect((await fetch(url, { headers: { authorization: token } })).status).toBe(405);
+		expect(heard).toEqual([]);
+	});
 });

@@ -9,7 +9,6 @@ import {
 	type CloudRoutine,
 	CloudRoutineClient,
 	type CloudRoutineOccurrence,
-	type CloudRoutineSaveInput,
 	type CloudRoutineTrigger,
 	describeCloudRoutineTrigger,
 	parseCloudRoutine,
@@ -21,6 +20,7 @@ import {
 	writeAgentFile,
 	writeRoutineFile,
 } from "@qorpera/cloud-client/company-state-files";
+import { SURFACE_CLAUDE_STATES } from "@qorpera/cloud-client/surfaces";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CompanyController } from "../src/app/company.ts";
 import { AgentRoutines, routineAccessFor } from "../src/app/views/agent-routines.ts";
@@ -30,7 +30,11 @@ import { WebCompanyFolderRejectedError } from "../src/cloud/company-folder-write
 import type { WebMemberConnection } from "../src/cloud/native-subscription.ts";
 import {
 	createWebRoutines,
+	type MemberRoutineClaude,
+	parseMemberRoutineClaude,
 	parseRoutinePayer,
+	type RoutineClaude,
+	type RoutineLogin,
 	type WebRoutine,
 	WebRoutineChangedError,
 	type WebRoutineDraft,
@@ -38,9 +42,12 @@ import {
 	type WebRoutineFile,
 	WebRoutineGoneError,
 	WebRoutineLoginRefusedError,
+	WebRoutineNoPayerError,
 	type WebRoutinePayer,
 	type WebRoutines,
 } from "../src/cloud/routines.ts";
+import { fmtTime } from "../src/ui/dom.ts";
+import { setLanguagePreference, untranslated } from "../src/ui/preferences.ts";
 import { deferred, profileA, settle, staff } from "./fixtures.ts";
 import { type FolderFake, folderFake } from "./folder-fake.ts";
 
@@ -262,9 +269,10 @@ function mocked(items: CloudRoutine[]) {
 		setEnabled: vi.fn(async () => {}),
 		// A cloud without the payer calls, unless a test says who pays.
 		payer: vi.fn(async (_routineId: string): Promise<WebRoutinePayer | null> => null),
-		setLogin: vi.fn(
-			async (_routineId: string, _account: WebMemberConnection): Promise<WebRoutinePayer | null> => null,
-		),
+		claude: vi.fn(async (): Promise<MemberRoutineClaude | null> => null),
+		setLogin: vi.fn(async (_routineId: string, _account: RoutineLogin): Promise<WebRoutinePayer | null> => null),
+		rename: vi.fn(async () => {}),
+		delete: vi.fn(async () => {}),
 	} satisfies WebRoutines;
 }
 /** The page over routine calls that answer at once. `write`: a member who may write (contributors and up), as one
@@ -307,6 +315,7 @@ function mountFolder(
 		setEnabled: vi.fn(w.routines.setEnabled),
 		// Who pays is read here, so the cloud's log has only what the member did; a test says who pays.
 		payer: vi.fn(async (_routineId: string): Promise<WebRoutinePayer | null> => null),
+		claude: vi.fn(async (): Promise<MemberRoutineClaude | null> => null),
 		setLogin: vi.fn(w.routines.setLogin),
 	} satisfies WebRoutines;
 	const view = new AgentRoutines(
@@ -680,6 +689,16 @@ describe("agent routines section", () => {
 					runs_for_user_id: "someone",
 				},
 				{ ...row, routine_id: "10000000-0000-4000-8000-000000000024" },
+				...[
+					["30", "model_not_allowed"],
+					["31", null],
+					["32", "Not a name!"],
+				].map(([n, refusal]) => ({
+					...row,
+					routine_id: `10000000-0000-4000-8000-0000000000${n}`,
+					pause_reason: "provider_refused",
+					refusal,
+				})),
 			];
 		});
 		const signal = new AbortController().signal;
@@ -703,12 +722,17 @@ describe("agent routines section", () => {
 			).toBeUndefined();
 		expect(
 			listed
-				.filter((item) => !/-0000000000(2[5-9])$/.test(item.routineId))
+				.filter((item) => !/-0000000000(2[5-9]|3[0-2])$/.test(item.routineId))
 				.map((item) => [item.routineId, item.pauseReason, item.runsForUserId]),
 		).toEqual([
 			[row.routine_id, "needs_model_account", member],
 			["10000000-0000-4000-8000-000000000023", undefined, undefined],
 			["10000000-0000-4000-8000-000000000024", undefined, undefined],
+		]);
+		expect(listed.slice(-3).map((item) => [item.pauseReason, item.refusal])).toEqual([
+			["provider_refused", "model_not_allowed"],
+			["provider_refused", undefined],
+			["provider_refused", undefined],
 		]);
 	});
 	it("reads an ended routine and shows it as ended, next to the others", async () => {
@@ -866,26 +890,6 @@ describe("agent routines section", () => {
 			},
 		});
 	});
-	it("refuses a routine save that does not say its effort, before asking the cloud", async () => {
-		const rpc = vi.fn(async () => ({}));
-		const { effort: _, ...unsaid } = {
-			environmentId: profileA.environmentId,
-			clientRoutineId: routine().clientRoutineId,
-			clientVersionId: routine().routineId,
-			staffAgentId: staff.id,
-			title: "Morning brief",
-			prompt: "Summarise what changed.",
-			triggers: routine().triggers,
-			effort: "high" as const,
-			sponsorBindingId: routine().sponsorBindingId,
-			sponsorVersion: 1,
-			enabled: true,
-		};
-		await expect(
-			new CloudRoutineClient(rpc).save(unsaid as CloudRoutineSaveInput, new AbortController().signal),
-		).rejects.toThrow("Invalid routine effort");
-		expect(rpc).not.toHaveBeenCalled();
-	});
 	it("offers Edit for a routine whose triggers the composer does not make: it keeps how they run", async () => {
 		const windowed = routine({
 			routineId: "10000000-0000-4000-8000-000000000010",
@@ -1011,6 +1015,7 @@ describe("agent routines section", () => {
 			paused(5, "agent_archived"),
 			paused(6, "something_new"),
 			paused(7),
+			paused(8, "provider_refused"),
 		];
 		// The line says when it runs, then why it waits.
 		const reasons = (root: Element) => rowsOf(root).map((row) => line(row)?.split(" · ").at(-1));
@@ -1024,6 +1029,7 @@ describe("agent routines section", () => {
 			"Paused when its agent was archived",
 			"Paused",
 			"Paused",
+			"Paused: ChatGPT refused its last runs",
 		]);
 		expect(rowsOf(f.view.el).every((row) => row.classList.contains("is-quiet"))).toBe(true);
 		// An active agent's paused routine resumes from its switch as before.
@@ -3081,6 +3087,147 @@ describe("who pays for a routine (20260930095000)", () => {
 		}
 	});
 
+	describe("a routine whose runs ChatGPT refused", () => {
+		const refusal = { status: "paused", pauseReason: "provider_refused" };
+		const stopped = (update: Partial<CloudRoutine> = {}): WebRoutine => ({
+			...routine({ ...update, status: "paused" }),
+			pauseReason: "provider_refused",
+		});
+		const second = {
+			...account,
+			connectionId: "10000000-0000-4000-8000-0000000000d2",
+			providerAccountReference: "second@example.invalid",
+		} as unknown as NativeMemberConnection;
+		const own = (available: boolean): MemberRoutineClaude => ({
+			available,
+			first: false,
+			state: available ? "ok" : "ended",
+			email: "me@example.test",
+			resetsAt: null,
+		});
+		const hook = {
+			id: "h",
+			kind: "listener",
+			source: "event",
+			hookId: OTHER_FILE,
+			timeZone: "Europe/Copenhagen",
+		} as unknown as CloudRoutineTrigger;
+		type Options = {
+			item?: WebRoutine;
+			connections?: NativeMemberConnection[];
+			claude?: MemberRoutineClaude | null;
+			manage?: boolean;
+			write?: boolean;
+			payer?: Record<string, unknown>;
+		};
+		async function page(options: Options = {}) {
+			const items = [options.item ?? stopped()];
+			const f = mount(items, options.manage, options.connections, options.write);
+			f.routines.payer.mockResolvedValue(paid({ ...refusal, ...options.payer }));
+			f.routines.claude.mockResolvedValue(options.claude ?? null);
+			await vi.waitFor(() => expect(f.routines.payer).toHaveBeenCalled());
+			await settle();
+			return { ...f, items };
+		}
+		const row = (view: AgentRoutines) => rowsOf(view.el)[0]!;
+		const press = (view: AgentRoutines) => row(view).querySelector<HTMLButtonElement>('[role="switch"]')!.click();
+		const offered = (view: AgentRoutines) =>
+			[...view.el.querySelectorAll<HTMLOptionElement>(".routine-login select option")].map((item) => item.value);
+
+		it("offers Choose a login on the row, also when its login reads as able to pay, until it runs again", async () => {
+			const f = await page({ manage: false, write: true });
+			expect(line(row(f.view))).toContain("Paused: ChatGPT refused its last runs");
+			expect(controls(row(f.view))).toEqual(["Open", "Choose a login", "switch:false"]);
+			await choose(f.view);
+			expect(offered(f.view)).toEqual([account.connectionId]);
+			f.view.refresh();
+			await settle();
+			expect(offered(f.view)).toEqual([account.connectionId]);
+			f.items[0] = routine();
+			f.routines.payer.mockResolvedValue(paid());
+			f.view.refresh();
+			await vi.waitFor(() => expect(f.view.el.querySelector(".routine-login")).toBeNull());
+			expect(controls(row(f.view))).toEqual(["Open", "switch:true"]);
+			f.stop.abort();
+		});
+
+		it("offers no choice to a viewer, for another pause or once the routine has ended", async () => {
+			for (const options of [
+				{ manage: false, write: false },
+				{ item: { ...stopped(), pauseReason: "member" } },
+				{ item: { ...stopped(), status: "expired" } as WebRoutine },
+			]) {
+				const f = await page(options);
+				expect(controls(row(f.view))).not.toContain("Choose a login");
+				f.stop.abort();
+				document.body.replaceChildren();
+			}
+		});
+
+		it("opens the choice from the switch when another login can pay, the refused one last", async () => {
+			const cases: readonly (readonly [Options, string[]])[] = [
+				[{ connections: [account, second] }, [second.connectionId, account.connectionId]],
+				[{ claude: own(true) }, ["claude", account.connectionId]],
+				[{ connections: [], claude: own(true) }, ["claude"]],
+				[
+					{ connections: [account, second], claude: own(true), payer: { canPay: false, waitsFor: "sign_in" } },
+					[second.connectionId, "claude", account.connectionId],
+				],
+			];
+			for (const [options, logins] of cases) {
+				const f = await page(options);
+				press(f.view);
+				await vi.waitFor(() => expect(offered(f.view)).toEqual(logins));
+				expect(field(f.view.el, "Login").value).toBe(logins[0]);
+				expect(document.activeElement).toBe(field(f.view.el, "Login"));
+				expect(controls(row(f.view))).toContain("switch:false");
+				const reads = f.routines.claude.mock.calls.length;
+				press(f.view);
+				await settle();
+				expect(offered(f.view)).toEqual(logins);
+				expect(f.routines.claude).toHaveBeenCalledTimes(reads);
+				expect(f.routines.setEnabled).not.toHaveBeenCalled();
+				click(f.view.el, "Use this login");
+				await vi.waitFor(() =>
+					expect(f.routines.setLogin).toHaveBeenCalledWith(ROUTINE_ID, logins[0] === "claude" ? "claude" : second),
+				);
+				f.stop.abort();
+				document.body.replaceChildren();
+			}
+		});
+
+		it("resumes on the same login when no other can pay, also with the choice open", async () => {
+			const cases: readonly Options[] = [
+				{},
+				{ claude: own(false) },
+				{ connections: [account, plan(false) as unknown as NativeMemberConnection] },
+				{ item: stopped({ triggers: [hook] }), claude: own(true) },
+			];
+			for (const options of cases)
+				for (const open of [false, true]) {
+					const f = await page(options);
+					if (open) await choose(f.view);
+					f.routines.setEnabled.mockImplementation(async () => {
+						f.items[0] = routine();
+						f.routines.payer.mockResolvedValue(paid());
+					});
+					press(f.view);
+					await vi.waitFor(() =>
+						expect(f.routines.setEnabled).toHaveBeenCalledWith(
+							expect.anything(),
+							account,
+							true,
+							expect.any(String),
+						),
+					);
+					await vi.waitFor(() => expect(controls(row(f.view))).toEqual(["Open", "switch:true"]));
+					expect(f.view.el.querySelector(".routine-login")).toBeNull();
+					f.stop.abort();
+					document.body.replaceChildren();
+				}
+		});
+	});
+
 	it("says what to do when no login can pay, and offers the choice only to an owner or admin while it waits", async () => {
 		const claude = {
 			...account,
@@ -3357,5 +3504,1054 @@ describe("who pays for a routine (20260930095000)", () => {
 			stop.abort();
 			document.body.replaceChildren();
 		}
+	});
+});
+
+describe("WebRoutines.rename and WebRoutines.delete", () => {
+	const EVENT_HOOK = "10000000-0000-4000-8000-000000000099";
+	const VIEWER_ID = "10000000-0000-4000-8000-0000000000a1";
+	const TEAMMATE_ID = "10000000-0000-4000-8000-0000000000a2";
+	const PAYER_RPC = "qorpera_get_routine_payer";
+	const payerRow = (overrides: Record<string, unknown> = {}) => ({
+		schema: "qorpera.routine-payer/v1",
+		routineId: ROUTINE_ID,
+		routineVersion: 1,
+		status: "active",
+		pauseReason: null,
+		connectionId: account.connectionId,
+		payer: "member",
+		payerUserId: VIEWER_ID,
+		savedByUserId: VIEWER_ID,
+		canPay: true,
+		waitsFor: null,
+		since: "2026-09-17T06:00:00.000Z",
+		changedByUserId: null,
+		changeReason: null,
+		...overrides,
+	});
+	const withPayer = (fake: FolderFake, getPayer: () => unknown = () => payerRow(), rows: () => unknown[] = () => []) =>
+		writer(fake, rows, (name) => {
+			if (name === PAYER_RPC) return getPayer();
+			throw new Error(`Unexpected call ${name}`);
+		});
+
+	it("sponsors the member's own login before committing an active rename, keeps other fields, retries version_changed, and skips no-op writes", async () => {
+		const fake = seeded({ text: routineText({ status: "active" }) });
+		const w = withPayer(fake);
+		const accounts = vi.fn(async () => [account]);
+		const originalCommit = fake.folder.commit.getMockImplementation()!;
+		let conflicted = false;
+		fake.folder.commit.mockImplementation(async (key, units, signal) => {
+			if (!conflicted) {
+				conflicted = true;
+				w.log.push("commit");
+				fake.put(PATH, routineText({ status: "active", instructions: "Updated by agent meanwhile." }));
+				return {
+					commitId: "10000000-0000-4000-8000-0000000000c1",
+					seq: 0,
+					replay: false,
+					units: [
+						{
+							unit: 0,
+							op: "write",
+							path: PATH,
+							to: null,
+							version: null,
+							outcome: "conflict",
+							reason: "version_changed",
+							problems: [],
+						},
+					],
+				};
+			}
+			return originalCommit(key, units, signal);
+		});
+
+		await w.routines.rename(ROUTINE_ID, FILE_ID, "  Daily brief  ", { userId: VIEWER_ID, accounts });
+		const after = parsed(fake.text(PATH));
+		expect(after.title).toBe("Daily brief");
+		expect(after.status).toBe("active");
+		expect(after.instructions).toBe("Updated by agent meanwhile.");
+		expect(w.log).toEqual([PAYER_RPC, CONSENT, SPONSOR, "commit", PAYER_RPC, "commit"]);
+		expect(accounts).toHaveBeenCalledTimes(1);
+
+		w.log.length = 0;
+		await w.routines.rename(ROUTINE_ID, FILE_ID, "Daily brief", { userId: VIEWER_ID, accounts });
+		expect(w.log).toEqual([PAYER_RPC]);
+		expect(accounts).toHaveBeenCalledTimes(1);
+	});
+
+	it("renames a paused listener routine paid by the member and a company-paid active routine without swapping payer", async () => {
+		const planAccount = {
+			...account,
+			provider: "openai-codex",
+			loginKind: "chatgpt_plan",
+			allowAutonomous: false,
+		} as unknown as NativeMemberConnection;
+		const pausedFake = seeded({
+			text: routineText({
+				status: "paused",
+				trigger: { when: "event", hook: EVENT_HOOK, only: null },
+				timezone: "Europe/Copenhagen",
+			}),
+		});
+		const pausedWriter = withPayer(pausedFake, () =>
+			payerRow({ status: "paused", pauseReason: "member", canPay: false, waitsFor: "login" }),
+		);
+		await pausedWriter.routines.rename(ROUTINE_ID, FILE_ID, "Answer Brooks mail", {
+			userId: VIEWER_ID,
+			accounts: async () => [planAccount],
+		});
+		const renamed = parsed(pausedFake.text(PATH));
+		expect(renamed.title).toBe("Answer Brooks mail");
+		expect(renamed.status).toBe("paused");
+		expect(renamed.trigger).toEqual({ when: "event", hook: EVENT_HOOK, only: null });
+		expect(pausedWriter.log).toEqual([PAYER_RPC, "commit"]);
+
+		const companyFake = seeded({ text: routineText({ status: "active" }) });
+		const companyAccounts = vi.fn(async () => [account]);
+		const companyWriter = withPayer(companyFake, () =>
+			payerRow({ payer: "company", payerUserId: null, canPay: true }),
+		);
+		await companyWriter.routines.rename(ROUTINE_ID, FILE_ID, "Company brief", {
+			userId: VIEWER_ID,
+			accounts: companyAccounts,
+		});
+		expect(parsed(companyFake.text(PATH)).title).toBe("Company brief");
+		expect(companyAccounts).not.toHaveBeenCalled();
+		expect(companyWriter.log).toEqual([PAYER_RPC, "commit"]);
+	});
+
+	it("refuses renaming another member's routine, an unpaid active routine, a needs_model_account routine, an unavailable payer RPC, or an ended routine", async () => {
+		const teammateFake = seeded({ text: routineText({ status: "active" }) });
+		const teammateWriter = withPayer(teammateFake, () =>
+			payerRow({ payer: "member", payerUserId: TEAMMATE_ID, savedByUserId: TEAMMATE_ID }),
+		);
+		await expect(
+			teammateWriter.routines.rename(ROUTINE_ID, FILE_ID, "Hijacked", {
+				userId: VIEWER_ID,
+				accounts: async () => [account],
+			}),
+		).rejects.toThrow(WebRoutineNoPayerError);
+		expect(teammateFake.folder.commit).not.toHaveBeenCalled();
+
+		const noLoginFake = seeded({ text: routineText({ status: "active" }) });
+		const noLoginWriter = withPayer(noLoginFake);
+		await expect(
+			noLoginWriter.routines.rename(ROUTINE_ID, FILE_ID, "Would pause", {
+				userId: VIEWER_ID,
+				accounts: async () => [],
+			}),
+		).rejects.toThrow(WebRoutineNoPayerError);
+		expect(noLoginFake.folder.commit).not.toHaveBeenCalled();
+
+		const companyUnpaidFake = seeded({ text: routineText({ status: "active" }) });
+		const companyUnpaidWriter = withPayer(companyUnpaidFake, () =>
+			payerRow({ payer: "company", payerUserId: null, canPay: false, waitsFor: "usage_limit" }),
+		);
+		await expect(
+			companyUnpaidWriter.routines.rename(ROUTINE_ID, FILE_ID, "Would pause company", {
+				userId: VIEWER_ID,
+				accounts: async () => [account],
+			}),
+		).rejects.toThrow(WebRoutineNoPayerError);
+		expect(companyUnpaidFake.folder.commit).not.toHaveBeenCalled();
+
+		const waitingFake = seeded({ text: routineText({ status: "active" }) });
+		const waitingWriter = withPayer(waitingFake, () =>
+			payerRow({ status: "paused", pauseReason: "needs_model_account", canPay: false, waitsFor: "login" }),
+		);
+		await expect(
+			waitingWriter.routines.rename(ROUTINE_ID, FILE_ID, "Would resume", {
+				userId: VIEWER_ID,
+				accounts: async () => [account],
+			}),
+		).rejects.toThrow(WebRoutineNoPayerError);
+		expect(waitingFake.folder.commit).not.toHaveBeenCalled();
+
+		const missingRpcFake = seeded({ text: routineText({ status: "active" }) });
+		const missingRpcWriter = writer(
+			missingRpcFake,
+			() => [],
+			(name) => {
+				if (name === PAYER_RPC)
+					throw new CloudRpcError(PAYER_RPC, { message: "Could not find the function", code: "PGRST202" }, 404);
+				throw new Error(`Unexpected call ${name}`);
+			},
+		);
+		await expect(
+			missingRpcWriter.routines.rename(ROUTINE_ID, FILE_ID, "Old cloud", {
+				userId: VIEWER_ID,
+				accounts: async () => [account],
+			}),
+		).rejects.toThrow(WebRoutineNoPayerError);
+		expect(missingRpcFake.folder.commit).not.toHaveBeenCalled();
+
+		const expiredFake = seeded({ text: routineText({ status: "active" }) });
+		const expiredWriter = withPayer(expiredFake, () => payerRow({ status: "expired" }));
+		await expect(
+			expiredWriter.routines.rename(ROUTINE_ID, FILE_ID, "Would revive", {
+				userId: VIEWER_ID,
+				accounts: async () => [account],
+			}),
+		).rejects.toThrow(WebRoutineEndedError);
+		expect(expiredFake.folder.commit).not.toHaveBeenCalled();
+
+		const retryExpiredFake = seeded({ text: routineText({ status: "active" }) });
+		let reads = 0;
+		const retryExpiredWriter = withPayer(retryExpiredFake, () =>
+			payerRow({ status: reads++ === 0 ? "active" : "expired" }),
+		);
+		retryExpiredFake.folder.commit.mockResolvedValueOnce({
+			commitId: "10000000-0000-4000-8000-0000000000c3",
+			seq: 0,
+			replay: false,
+			units: [
+				{
+					unit: 0,
+					op: "write",
+					path: PATH,
+					to: null,
+					version: null,
+					outcome: "conflict",
+					reason: "version_changed",
+					problems: [],
+				},
+			],
+		});
+		await expect(
+			retryExpiredWriter.routines.rename(ROUTINE_ID, FILE_ID, "Expired mid-retry", {
+				userId: VIEWER_ID,
+				accounts: async () => [account],
+			}),
+		).rejects.toThrow(WebRoutineEndedError);
+		expect(retryExpiredFake.folder.commit).toHaveBeenCalledTimes(1);
+	});
+
+	it("accepts a routine file whose frontmatter id matches routineId and refuses a different or concluded routine", async () => {
+		const byRoutineId = folderFake({ listsRoutines: true });
+		byRoutineId.put(
+			AGENT_PATH,
+			writeAgentFile({
+				id: staff.id,
+				name: "Nora",
+				role: "Designer",
+				agentKind: "agent",
+				status: "active",
+				colour: null,
+				figure: null,
+				model: null,
+				effort: null,
+				instructions: "Design.",
+			}),
+		);
+		byRoutineId.mkdir(ROUTINES);
+		byRoutineId.put(PATH, routineText({ id: ROUTINE_ID, title: "Old title" }));
+		const w1 = withPayer(byRoutineId);
+		await w1.routines.rename(ROUTINE_ID, FILE_ID, "New title", {
+			userId: VIEWER_ID,
+			accounts: async () => [account],
+		});
+		expect(parsed(byRoutineId.text(PATH)).title).toBe("New title");
+
+		const concludedFake = seeded({ text: routineText({ status: "concluded", conclusion: "Done." }) });
+		const concludedWriter = withPayer(concludedFake, () => payerRow({ status: "concluded" }));
+		await expect(
+			concludedWriter.routines.rename(ROUTINE_ID, FILE_ID, "After", {
+				userId: VIEWER_ID,
+				accounts: async () => [account],
+			}),
+		).rejects.toThrow(WebRoutineEndedError);
+
+		const swappedFake = seeded({ text: routineText({ id: OTHER_FILE }) });
+		const swapped = withPayer(swappedFake);
+		swappedFake.folder.stateFolders.mockResolvedValueOnce({
+			agents: [{ staffAgentId: staff.id, file: AGENT_PATH }],
+			groups: [],
+			routines: [{ routineId: ROUTINE_ID, staffAgentId: staff.id, file: PATH }],
+		});
+		await expect(
+			swapped.routines.rename(ROUTINE_ID, FILE_ID, "Wrong", {
+				userId: VIEWER_ID,
+				accounts: async () => [account],
+			}),
+		).rejects.toThrow(WebRoutineChangedError);
+	});
+
+	it("deletes a routine file, retries version_changed, handles already-retired routines, and refuses unbacked active or swapped files", async () => {
+		const fake = seeded({
+			text: routineText({ status: "paused", trigger: { when: "event", hook: EVENT_HOOK, only: null } }),
+		});
+		const w = writer(fake);
+		const originalCommit = fake.folder.commit.getMockImplementation()!;
+		let conflicted = false;
+		fake.folder.commit.mockImplementation(async (key, units, signal) => {
+			if (!conflicted) {
+				conflicted = true;
+				fake.put(PATH, routineText({ status: "paused", trigger: { when: "event", hook: EVENT_HOOK, only: null } }));
+				return {
+					commitId: "10000000-0000-4000-8000-0000000000c2",
+					seq: 0,
+					replay: false,
+					units: [
+						{
+							unit: 0,
+							op: "delete",
+							path: PATH,
+							to: null,
+							version: null,
+							outcome: "conflict",
+							reason: "version_changed",
+							problems: [],
+						},
+					],
+				};
+			}
+			return originalCommit(key, units, signal);
+		});
+
+		await w.routines.delete(ROUTINE_ID, FILE_ID);
+		expect(fake.has(PATH)).toBe(false);
+		expect(fake.folder.commit).toHaveBeenCalledTimes(2);
+
+		await expect(w.routines.delete(ROUTINE_ID, FILE_ID)).resolves.toBeUndefined();
+
+		const unbacked = seeded({ text: null });
+		await expect(writer(unbacked, () => [indexRow("active")]).routines.delete(ROUTINE_ID, FILE_ID)).rejects.toThrow(
+			WebRoutineGoneError,
+		);
+
+		const swappedFake = seeded({ text: routineText({ id: OTHER_FILE }) });
+		const swapped = writer(swappedFake);
+		swappedFake.folder.stateFolders.mockResolvedValueOnce({
+			agents: [{ staffAgentId: staff.id, file: AGENT_PATH }],
+			groups: [],
+			routines: [{ routineId: ROUTINE_ID, staffAgentId: staff.id, file: PATH }],
+		});
+		await expect(swapped.routines.delete(ROUTINE_ID, FILE_ID)).rejects.toThrow(WebRoutineChangedError);
+		expect(swappedFake.has(PATH)).toBe(true);
+	});
+});
+
+describe("a routine on a Claude login", () => {
+	const ME = "10000000-0000-4000-8000-0000000000a1";
+	const RESET = "2099-01-01T00:00:00.000Z";
+	const OFFER = "qorpera_member_routine_payer";
+	const CHOOSE = "qorpera_choose_routine_payer";
+	const SET = "qorpera_set_routine_login";
+	const GET = "qorpera_get_routine_payer";
+	const REFUSED =
+		"Your Claude login can't pay for this right now. Sign in to Claude in Settings → AI subscriptions, then try again.";
+	const login = (more: Partial<MemberRoutineClaude> = {}): MemberRoutineClaude => ({
+		available: true,
+		first: true,
+		state: "ok",
+		email: "me@example.test",
+		resetsAt: null,
+		...more,
+	});
+	const claude = (more: Partial<RoutineClaude> = {}): RoutineClaude => ({
+		own: true,
+		state: "ok",
+		resetsAt: null,
+		ownerName: "Jonas",
+		email: "me@example.test",
+		...more,
+	});
+	const theirs = (more: Partial<RoutineClaude> = {}) =>
+		claude({ own: false, ownerName: "Sofie", email: null, ...more });
+	const on = (more: Partial<RoutineClaude> = {}, update: Partial<WebRoutine> = {}): WebRoutine => ({
+		...routine(),
+		claude: claude(more),
+		...update,
+	});
+	const payerRow = (more: Record<string, unknown> = {}) => ({
+		schema: "qorpera.routine-payer/v1",
+		routineId: ROUTINE_ID,
+		routineVersion: 1,
+		status: "active",
+		pauseReason: null,
+		connectionId: "10000000-0000-4000-8000-0000000000c2",
+		payer: "member",
+		payerUserId: ME,
+		savedByUserId: ME,
+		canPay: true,
+		waitsFor: null,
+		since: "2026-12-20T06:00:00.000Z",
+		changedByUserId: null,
+		changeReason: null,
+		claude: claude(),
+		...more,
+	});
+	const away = { ...account, allowAutonomous: true } as unknown as NativeMemberConnection;
+	const refused = () => new CloudRpcError(CHOOSE, { message: "Words of the server", code: "QRC04" }, 409);
+	function page(items: WebRoutine[], own: MemberRoutineClaude | null = login(), connections = [away], write = true) {
+		const f = mount(items, write, connections, true);
+		f.routines.claude.mockResolvedValue(own);
+		return f;
+	}
+	const runsOn = (view: AgentRoutines) =>
+		[...view.el.querySelectorAll(".routine-field")].find(
+			(item) => item.querySelector(".routine-label")?.textContent === "Runs on",
+		)!;
+	const picker = (view: AgentRoutines) => field<HTMLSelectElement>(view.el, "Model account");
+	function pick(view: AgentRoutines, value: string) {
+		click(view.el, "Change");
+		picker(view).value = value;
+		picker(view).dispatchEvent(new Event("change"));
+	}
+	function write(view: AgentRoutines) {
+		field(view.el, "Routine name").value = "Weekly close";
+		field<HTMLTextAreaElement>(view.el, "What to do").value = "Close the week.";
+	}
+	const saved = (f: ReturnType<typeof mount>) => {
+		const [draft, by] = f.routines.save.mock.calls.at(-1) as unknown as [WebRoutineDraft, RoutineLogin];
+		return { recorded: draft.recordLogin, by: by === "claude" ? by : by?.connectionId };
+	};
+	afterEach(() => setLanguagePreference("system"));
+
+	it("reads the member's Claude login and the routine's strictly", () => {
+		const answer = (value: unknown) => ({ schema: "qorpera.member-routine-payer/v1", claude: value });
+		expect(parseMemberRoutineClaude(answer(null))).toBeNull();
+		expect(parseMemberRoutineClaude(answer(login()))).toEqual(login());
+		for (const bad of [
+			null,
+			answer(undefined),
+			{ ...answer(login()), schema: "other" },
+			answer({ ...login(), available: "yes" }),
+			answer({ ...login(), state: "new" }),
+			answer({ ...login(), resetsAt: "soon" }),
+		])
+			expect(() => parseMemberRoutineClaude(bad), JSON.stringify(bad)).toThrow("Invalid cloud response");
+		expect(parseRoutinePayer(payerRow(), ROUTINE_ID).claude).toEqual(claude());
+		expect(parseRoutinePayer(payerRow({ claude: null }), ROUTINE_ID)).not.toHaveProperty("claude");
+		expect(() => parseRoutinePayer(payerRow({ claude: { own: true, state: "new" } }), ROUTINE_ID)).toThrow();
+	});
+
+	it("records the choice before a new routine's first save, and touches a ChatGPT login only when it is chosen", async () => {
+		const f = writer(seeded({ text: null }), undefined, () => ({}));
+		await f.routines.save(newDraft({ recordLogin: true }), "claude", "one");
+		expect(f.log).toEqual([CHOOSE, "commit"]);
+		expect(f.calls[0]![1]).toEqual({
+			p_profile_id: profileA.profileId,
+			p_routine_id: newDraft().clientRoutineId,
+			p_claude: true,
+		});
+		const g = writer(seeded({ text: null }), undefined, () => ({}));
+		await g.routines.save(newDraft({ recordLogin: true }), account, "one");
+		expect(g.log).toEqual([CHOOSE, CONSENT, SPONSOR, "commit"]);
+		expect(g.calls[0]![1]).toMatchObject({ p_claude: false });
+		const none = writer(seeded({ text: null }));
+		await none.routines.save(newDraft(), account, "one");
+		expect(none.log).toEqual([CONSENT, SPONSOR, "commit"]);
+	});
+
+	it("writes no Anthropic API key into a routine, and says so in the form", async () => {
+		const prompt = "Use sk-ant-api03-FixtureKeyNotReal0123456789";
+		const fake = seeded();
+		const f = writer(fake);
+		await expect(f.routines.save(newDraft({ prompt }), account, "one")).rejects.toThrow("so it was not sent");
+		const opened = await f.routines.open(indexed(routineText()));
+		await expect(f.routines.save(editDraft(opened, { prompt }), account, "two")).rejects.toThrow(
+			"so it was not sent",
+		);
+		expect(fake.commits).toHaveLength(0);
+
+		const g = mountFolder([], { fake: seeded({ text: null }) });
+		await openEditor(g.view, "New routine");
+		field(g.view.el, "Routine name").value = "Weekly close";
+		field<HTMLTextAreaElement>(g.view.el, "What to do").value = prompt;
+		click(g.view.el, "Save");
+		await vi.waitFor(() => expect(status(g.view.el)).toContain("so it was not sent"));
+		g.stop.abort();
+	});
+
+	it("saves nothing when Claude can't pay for the routine", async () => {
+		const f = writer(seeded({ text: null }), undefined, () => {
+			throw refused();
+		});
+		await expect(f.routines.save(newDraft({ recordLogin: true }), "claude", "one")).rejects.toMatchObject({
+			code: "QRC04",
+		});
+		expect(f.log).toEqual([CHOOSE]);
+	});
+
+	it("sends a lost save again on the login recorded for it, and says so when another was chosen meanwhile", async () => {
+		const fake = seeded({ text: null });
+		const f = writer(fake, undefined, () => ({}));
+		fake.loseAnswer();
+		await expect(f.routines.save(newDraft({ recordLogin: true }), "claude", "one")).rejects.toThrow();
+		await f.routines.save(newDraft({ recordLogin: true }), "claude", "one");
+		expect(f.log).toEqual([CHOOSE, "commit", "commit"]);
+
+		const other = seeded({ text: null });
+		let made = false;
+		const g = writer(other, undefined, (name) => {
+			if (made) throw new CloudRpcError(name, { message: "This routine exists", code: "22023" }, 400);
+			return {};
+		});
+		other.loseAnswer();
+		await expect(g.routines.save(newDraft({ recordLogin: true }), "claude", "two")).rejects.toThrow();
+		made = true;
+		await expect(g.routines.save(newDraft({ recordLogin: true }), account, "two")).rejects.toBeInstanceOf(
+			WebRoutineChangedError,
+		);
+		expect(g.log).not.toContain(SPONSOR);
+	});
+
+	it("resumes and renames without a ChatGPT login, and picks Claude by name", async () => {
+		const f = writer(seeded({ text: routineText({ status: "paused" }) }));
+		await f.routines.setEnabled(on(), "claude", true, "one");
+		expect(f.log).toEqual(["commit"]);
+
+		const accounts = vi.fn(async () => [account]);
+		const renamed = seeded();
+		const g = writer(renamed, undefined, (name) =>
+			name === GET ? payerRow() : { schema: "qorpera.member-routine-payer/v1", claude: login() },
+		);
+		await g.routines.rename(ROUTINE_ID, FILE_ID, "Daily brief", { userId: ME, accounts });
+		expect(g.log).toEqual([GET, OFFER, "commit"]);
+		expect(accounts).not.toHaveBeenCalled();
+		expect(parsed(renamed.text(PATH)).title).toBe("Daily brief");
+
+		const h = writer(seeded(), undefined, () => payerRow({ changeReason: "pick", changedByUserId: ME }));
+		expect((await h.routines.setLogin(ROUTINE_ID, "claude"))?.claude).toEqual(claude());
+		expect(h.calls).toEqual([[SET, { p_routine_id: ROUTINE_ID, p_claude: true }]]);
+		const no = writer(seeded(), undefined, () => {
+			throw refused();
+		});
+		await expect(no.routines.setLogin(ROUTINE_ID, "claude")).rejects.toMatchObject({ reason: "claude" });
+	});
+
+	it("asks a cloud without the call once, and then knows no Claude login", async () => {
+		const f = writer(seeded(), undefined, (name) => {
+			throw new CloudRpcError(name, { message: "Not found", code: "PGRST202" }, 404);
+		});
+		expect([await f.routines.claude(), await f.routines.claude()]).toEqual([null, null]);
+		expect(f.log).toEqual([OFFER]);
+	});
+
+	it("shows which login a new routine runs on, and saves the one the member sees", async () => {
+		const f = page([]);
+		await openEditor(f.view, "New routine");
+		expect(runsOn(f.view).querySelector(".routine-account")?.textContent).toBe("Claude · me@example.test");
+		expect(runsOn(f.view).textContent).toContain("It runs on your Claude login, also while you're away.");
+		write(f.view);
+		click(f.view.el, "Save");
+		await settle();
+		expect(saved(f)).toEqual({ recorded: true, by: "claude" });
+
+		const g = page([]);
+		await openEditor(g.view, "New routine");
+		pick(g.view, account.connectionId);
+		write(g.view);
+		click(g.view.el, "Save");
+		await settle();
+		expect(saved(g)).toEqual({ recorded: true, by: account.connectionId });
+
+		const other = page([], login({ first: false }));
+		await openEditor(other.view, "New routine");
+		expect(runsOn(other.view).querySelector(".routine-account")?.textContent).toBe("ChatGPT · owner@example.invalid");
+		expect([...picker(other.view).options].map((item) => item.value)).toEqual(["claude", account.connectionId]);
+	});
+
+	it("keeps today's form for a member without a Claude login, or while Claude does not run routines", async () => {
+		const f = page([], null);
+		await openEditor(f.view, "New routine");
+		expect(f.view.el.querySelector('[aria-label="Model account"]')).toBeNull();
+		expect(runsOn(f.view).textContent).toContain(
+			"This routine runs on your own account that works while you're away.",
+		);
+		expect(f.view.el.textContent).not.toContain("Claude");
+		write(f.view);
+		click(f.view.el, "Save");
+		await settle();
+		expect(saved(f)).toEqual({ recorded: undefined, by: account.connectionId });
+	});
+
+	it("says why Claude can't pay instead of taking ChatGPT, and keeps the draft when it is refused", async () => {
+		const f = page([], login({ available: false, state: "sign_in" }));
+		await openEditor(f.view, "New routine");
+		expect(runsOn(f.view).querySelector(".routine-account")?.textContent).toBe("Claude · me@example.test");
+		expect(runsOn(f.view).querySelector(".routine-hint")?.textContent).toBe(REFUSED);
+		f.routines.save.mockRejectedValue(refused());
+		write(f.view);
+		click(f.view.el, "Save");
+		await vi.waitFor(() => expect(status(f.view.el)).toBe(REFUSED));
+		expect(field(f.view.el, "Routine name").value).toBe("Weekly close");
+	});
+
+	it("saves a new routine on a used-up login, and says that its runs wait", async () => {
+		for (const [resetsAt, said] of [
+			[RESET, `Your Claude login is used up until ${fmtTime(RESET)}. Runs wait until then.`],
+			[null, "Your Claude login is used up. Runs wait until it resets."],
+		] as const) {
+			const f = page([], login({ available: false, state: "used_up", resetsAt }));
+			await openEditor(f.view, "New routine");
+			expect(runsOn(f.view).querySelector(".routine-hint")?.textContent).toBe(said);
+			write(f.view);
+			click(f.view.el, "Save");
+			await settle();
+			expect(saved(f)).toEqual({ recorded: true, by: "claude" });
+			f.stop.abort();
+			document.body.replaceChildren();
+		}
+	});
+
+	it("resumes and edits on another Claude login that is only used up", async () => {
+		const paused = on({ state: "ended" }, { status: "paused", pauseReason: "needs_model_account" });
+		const other = login({ available: false, state: "used_up", resetsAt: RESET, email: "b@example.test" });
+		const f = page([paused], other);
+		await listed(f.view);
+		f.view.el.querySelector<HTMLElement>(".routine-switch")!.click();
+		await vi.waitFor(() =>
+			expect(f.routines.setEnabled).toHaveBeenCalledWith(paused, "claude", true, expect.any(String)),
+		);
+		f.stop.abort();
+		document.body.replaceChildren();
+
+		const g = page([paused], other);
+		await openEditor(g.view);
+		field(g.view.el, "Routine name").value = "Morning digest";
+		click(g.view.el, "Save");
+		await settle();
+		expect(saved(g)).toEqual({ recorded: undefined, by: "claude" });
+	});
+
+	it("lets a contributor pause and resume a routine on their own Claude login, and no other", async () => {
+		for (const [item, enabled] of [
+			[on(), false],
+			[on({}, { status: "paused", pauseReason: "member" }), true],
+			[on({ state: "ended" }, { status: "paused", pauseReason: "needs_model_account" }), true],
+		] as const) {
+			const f = page([item], login(), [], false);
+			await listed(f.view);
+			const lever = f.view.el.querySelector<HTMLElement>(".routine-switch")!;
+			expect(lever.classList.contains("is-locked")).toBe(false);
+			lever.click();
+			await vi.waitFor(() =>
+				expect(f.routines.setEnabled).toHaveBeenCalledWith(
+					item,
+					enabled ? "claude" : undefined,
+					enabled,
+					expect.any(String),
+				),
+			);
+			f.stop.abort();
+			document.body.replaceChildren();
+		}
+		const theirRoutine: WebRoutine = { ...on(), claude: theirs() };
+		for (const [item, write] of [
+			[routine(), true],
+			[theirRoutine, true],
+			[on(), false],
+		] as const) {
+			const f = mount([item], false, [away], write);
+			await listed(f.view);
+			const lever = f.view.el.querySelector<HTMLElement>(".routine-switch")!;
+			expect(lever.title).toBe("Only owners and admins can pause or resume routines.");
+			lever.click();
+			await settle();
+			expect(f.routines.setEnabled).not.toHaveBeenCalled();
+			f.stop.abort();
+			document.body.replaceChildren();
+		}
+	});
+
+	it("offers the member's Claude login again for a routine that stopped without one", async () => {
+		const f = page([on({}, { status: "paused", pauseReason: "needs_model_account" })], login(), [], false);
+		await listed(f.view);
+		editButton(f.view.el).click();
+		click(f.view.el, "Use another login");
+		await vi.waitFor(() => expect(f.view.el.querySelector(".routine-login select")).not.toBeNull());
+		expect(field<HTMLSelectElement>(f.view.el, "Login").value).toBe("claude");
+	});
+
+	it("tells a member whose only login is Claude what it waits for, never to connect an account", async () => {
+		const teammates: WebRoutine = { ...on(), claude: theirs() };
+		for (const [own, said] of [
+			[
+				login({ available: false, state: "used_up", resetsAt: RESET }),
+				`Your Claude login is used up until ${fmtTime(RESET)}. Try again then.`,
+			],
+			[login({ available: false, state: "used_up" }), "Your Claude login is used up. Try again when it resets."],
+			[login({ available: false, state: "sign_in" }), REFUSED],
+		] as const) {
+			const f = page([teammates], own, []);
+			await listed(f.view);
+			editButton(f.view.el).click();
+			click(f.view.el, "Use my own login");
+			await vi.waitFor(() =>
+				expect(f.view.el.querySelector(".routine-login [role=status]")?.textContent).toBe(said),
+			);
+			f.stop.abort();
+			document.body.replaceChildren();
+
+			const g = page([routine({ status: "paused" })], own, []);
+			await listed(g.view);
+			g.view.el.querySelector<HTMLElement>(".routine-switch")!.click();
+			await vi.waitFor(() => expect(g.view.el.querySelector(".surface-status")?.textContent).toBe(said));
+			g.stop.abort();
+			document.body.replaceChildren();
+
+			const h = page([routine()], own, []);
+			await openEditor(h.view);
+			expect(runsOn(h.view).textContent).toContain(said);
+			h.stop.abort();
+			document.body.replaceChildren();
+		}
+	});
+
+	it("opens a routine on its own login, and moves it only when the member picks another", async () => {
+		const f = page([on({ email: "old@example.test" })]);
+		await openEditor(f.view);
+		expect(runsOn(f.view).querySelector(".routine-account")?.textContent).toBe("Claude · old@example.test");
+		field(f.view.el, "Routine name").value = "Morning digest";
+		click(f.view.el, "Save");
+		await settle();
+		expect(f.routines.setLogin).not.toHaveBeenCalled();
+		expect(saved(f)).toEqual({ recorded: undefined, by: "claude" });
+
+		const away = page([on()]);
+		await openEditor(away.view);
+		away.routines.save.mockResolvedValue("unchanged");
+		pick(away.view, account.connectionId);
+		click(away.view.el, "Save");
+		await settle();
+		expect(away.routines.setLogin).toHaveBeenCalledWith(ROUTINE_ID, expect.objectContaining(account));
+		expect(away.view.el.querySelector(COMPOSER)).toBeNull();
+
+		const to = page([routine()]);
+		await openEditor(to.view);
+		expect(runsOn(to.view).querySelector(".routine-account")?.textContent).toBe("ChatGPT · owner@example.invalid");
+		pick(to.view, "claude");
+		to.routines.setLogin.mockRejectedValue(new WebRoutineLoginRefusedError("claude"));
+		click(to.view.el, "Save");
+		await vi.waitFor(() => expect(status(to.view.el)).toBe(REFUSED));
+		expect(to.routines.setLogin).toHaveBeenCalledWith(ROUTINE_ID, "claude");
+		expect(to.routines.save).not.toHaveBeenCalled();
+	});
+
+	it("never takes Claude for a member whose own accounts can't pay for a routine of someone else", async () => {
+		const f = page([routine()], login(), []);
+		await openEditor(f.view);
+		expect(picker(f.view).hidden).toBe(false);
+		expect(picker(f.view).value).toBe("");
+		f.routines.save.mockRejectedValue(new WebRoutineNoPayerError("none"));
+		click(f.view.el, "Save");
+		await vi.waitFor(() => expect(status(f.view.el)).toBe("Choose a login"));
+		expect(f.routines.setLogin).not.toHaveBeenCalled();
+	});
+
+	it("does not offer Claude for a routine that starts on a webhook", async () => {
+		const hook: CloudRoutineTrigger = {
+			id: "h",
+			kind: "listener",
+			source: "event",
+			hookId: OTHER_FILE,
+			timeZone: "Europe/Copenhagen",
+		} as unknown as CloudRoutineTrigger;
+		const waits = { ...routine({ triggers: [hook] }) };
+		const f = page([waits]);
+		f.routines.payer.mockResolvedValue(
+			parseRoutinePayer(payerRow({ claude: null, canPay: false, waitsFor: "login" }), ROUTINE_ID),
+		);
+		f.view.refresh();
+		await vi.waitFor(() => expect(f.view.el.textContent).toContain("Choose a login"));
+		click(f.view.el, "Choose a login");
+		await settle();
+		expect(f.routines.claude).not.toHaveBeenCalled();
+		expect(f.view.el.querySelector(".routine-login")?.textContent).not.toContain("Claude");
+	});
+
+	it("says on the row what a routine on Claude waits for, without offering another login", async () => {
+		const time = fmtTime(RESET);
+		const rows: readonly (readonly [WebRoutine, string | null])[] = [
+			[on(), null],
+			[on({ state: "slots" }), null],
+			[on({ state: "used_up", resetsAt: RESET }), `Your Claude login is used up. The next run waits until ${time}`],
+			[on({ state: "sign_in" }), "The next run waits until you sign in to Claude again"],
+			[
+				on({ state: "ended" }, { status: "paused", pauseReason: "needs_model_account" }),
+				"Paused: your Claude login no longer pays for it here. Once you are signed in to Claude in Settings, turn it on again",
+			],
+			[on({ state: "off" }), "Paused: Claude can't run work here right now"],
+			[
+				{ ...on(), claude: theirs({ state: "sign_in" }) },
+				"The next run waits until Sofie's Claude account works again",
+			],
+			[{ ...on(), claude: theirs({ state: "ended" }) }, "Paused: Sofie's Claude account no longer pays for it here"],
+			[
+				{ ...on(), claude: theirs({ state: "ended", ownerName: null }) },
+				"Paused: it ran on the Claude account of someone who has left",
+			],
+			[on({ state: "used_up" }, { status: "paused", pauseReason: "member" }), null],
+		];
+		for (const [item, said] of rows) {
+			const f = page([item]);
+			await listed(f.view);
+			await settle();
+			expect(problem(rowsOf(f.view.el)[0]!)).toBe(said);
+			expect(f.view.el.textContent).not.toMatch(/Choose a login|no model account/);
+			f.stop.abort();
+			document.body.replaceChildren();
+		}
+		const back = page([on({}, { status: "paused", pauseReason: "needs_model_account" })]);
+		await listed(back.view);
+		expect(line(rowsOf(back.view.el)[0]!)).toMatch(/ · Paused$/);
+	});
+
+	it("says why Claude refused its runs, and lets its owner turn it on again or move it", async () => {
+		const reasons = [
+			["model_not_allowed", "Paused: the Claude organisation does not allow its model"],
+			["key_no_access", "Paused: the Claude API key can't use its model"],
+			["organisation_settings", "Paused: the Claude organisation's settings do not allow it"],
+			["something_new", "Paused: the account that pays refused its last runs"],
+			[undefined, "Paused: ChatGPT refused its last runs"],
+		] as const;
+		const stopped = (refusal?: string) =>
+			on({}, { status: "paused", pauseReason: "provider_refused", ...(refusal ? { refusal } : {}) });
+		for (const [refusal, words] of reasons) {
+			const f = page([stopped(refusal)]);
+			await listed(f.view);
+			expect(line(rowsOf(f.view.el)[0]!)?.split(" · ").at(-1)).toBe(words);
+			f.stop.abort();
+			document.body.replaceChildren();
+		}
+		const said = page([stopped()]);
+		said.routines.payer.mockResolvedValue(
+			parseRoutinePayer(payerRow({ pauseReason: "provider_refused", refusal: "model_not_allowed" }), ROUTINE_ID),
+		);
+		said.view.refresh();
+		await vi.waitFor(() => expect(line(rowsOf(said.view.el)[0]!)).toContain("does not allow its model"));
+		said.stop.abort();
+		document.body.replaceChildren();
+
+		const item = stopped("model_not_allowed");
+		const f = page([item]);
+		await listed(f.view);
+		editButton(f.view.el).click();
+		click(f.view.el, "Use another login");
+		await vi.waitFor(() => expect(f.view.el.querySelector(".routine-login select")).not.toBeNull());
+		expect([...field<HTMLSelectElement>(f.view.el, "Login").options].map((option) => option.value)).toEqual([
+			away.connectionId,
+		]);
+		click(f.view.el, "Cancel");
+		f.view.el.querySelector<HTMLElement>(".routine-switch")!.click();
+		await vi.waitFor(() =>
+			expect(f.routines.setEnabled).toHaveBeenCalledWith(item, "claude", true, expect.any(String)),
+		);
+	});
+
+	it("resumes on the member's own Claude login, and says when it can't pay", async () => {
+		const paused = on({ state: "ended" }, { status: "paused", pauseReason: "needs_model_account" });
+		const f = page([paused]);
+		const accounts = f.routines.claude;
+		await listed(f.view);
+		f.view.el.querySelector<HTMLElement>(".routine-switch")!.click();
+		await vi.waitFor(() => expect(f.routines.setEnabled).toHaveBeenCalled());
+		expect(accounts).toHaveBeenCalledTimes(1);
+		expect(f.routines.setEnabled).toHaveBeenCalledWith(paused, "claude", true, expect.any(String));
+		f.stop.abort();
+		document.body.replaceChildren();
+
+		const g = page([paused], null);
+		await listed(g.view);
+		g.view.el.querySelector<HTMLElement>(".routine-switch")!.click();
+		await vi.waitFor(() => expect(g.view.el.querySelector(".surface-status")?.textContent).toBe(REFUSED));
+		expect(g.routines.setEnabled).not.toHaveBeenCalled();
+		expect(g.view.el.querySelector(".routine-login")).toBeNull();
+	});
+
+	it("lets a teammate pause it and use their own login, and nothing else", async () => {
+		const item = { ...on(), claude: theirs() };
+		const f = page([item]);
+		await listed(f.view);
+		editButton(f.view.el).click();
+		expect(f.view.el.querySelector(".routine-edit")).toBeNull();
+		expect(runsOn(f.view).textContent).toContain("Sofie's Claude account");
+		expect(runsOn(f.view).textContent).toContain("Only Sofie can change it or turn it on. You can pause it.");
+		click(f.view.el, "Use my own login");
+		await vi.waitFor(() => expect(f.view.el.querySelector(".routine-login select")).not.toBeNull());
+		const select = field<HTMLSelectElement>(f.view.el, "Login");
+		expect([...select.options].map((option) => option.value)).toEqual(["claude", account.connectionId]);
+		f.view.refresh();
+		await settle();
+		expect(f.view.el.querySelector(".routine-login select")).not.toBeNull();
+		click(f.view.el, "Use this login");
+		await settle();
+		expect(f.routines.setLogin).toHaveBeenCalledWith(ROUTINE_ID, "claude");
+		f.stop.abort();
+		document.body.replaceChildren();
+
+		const g = page([item]);
+		await listed(g.view);
+		const lever = () => g.view.el.querySelector<HTMLElement>(".routine-switch")!;
+		expect(lever().classList.contains("is-locked")).toBe(false);
+		lever().click();
+		await vi.waitFor(() =>
+			expect(g.routines.setEnabled).toHaveBeenCalledWith(item, undefined, false, expect.any(String)),
+		);
+		g.stop.abort();
+		document.body.replaceChildren();
+
+		const stopped = page([{ ...item, status: "paused", pauseReason: "member" }]);
+		await listed(stopped.view);
+		const off = stopped.view.el.querySelector<HTMLElement>(".routine-switch")!;
+		expect(off.title).toBe("This runs on Sofie's Claude account. Only Sofie can change it or turn it on.");
+		off.click();
+		await settle();
+		expect(stopped.routines.setEnabled).not.toHaveBeenCalled();
+	});
+
+	it("offers the owner who may not edit another login, and a member who may not write nothing", async () => {
+		const f = page([on()], login(), [away], false);
+		await listed(f.view);
+		editButton(f.view.el).click();
+		click(f.view.el, "Use another login");
+		await vi.waitFor(() => expect(f.view.el.querySelector(".routine-login select")).not.toBeNull());
+		const select = field<HTMLSelectElement>(f.view.el, "Login");
+		expect([...select.options].map((option) => option.value)).toEqual([account.connectionId]);
+
+		const teammates: WebRoutine = { ...on(), claude: theirs() };
+		const g = mount([teammates], false, [away], false);
+		await listed(g.view);
+		editButton(g.view.el).click();
+		expect(g.view.el.textContent).not.toMatch(/Use my own login|You can pause it/);
+	});
+
+	it("lets an owner move their own routine to the Claude login they use now", async () => {
+		const f = page([on({ state: "used_up", email: "a@example.test" })], login({ email: "b@example.test" }), []);
+		await listed(f.view);
+		editButton(f.view.el).click();
+		expect(f.view.el.querySelector(".routine-edit")).not.toBeNull();
+		click(f.view.el, "Use another login");
+		await vi.waitFor(() => expect(f.view.el.querySelector(".routine-login select")).not.toBeNull());
+		const select = field<HTMLSelectElement>(f.view.el, "Login");
+		expect([...select.options].map((option) => option.textContent)).toEqual(["Claude · b@example.test"]);
+		click(f.view.el, "Use this login");
+		await settle();
+		expect(f.routines.setLogin).toHaveBeenCalledWith(ROUTINE_ID, "claude");
+	});
+
+	it("does not ask a member who may only view the company to turn a routine on", async () => {
+		const mine = on({ state: "ended" }, { status: "paused", pauseReason: "needs_model_account" });
+		for (const [language, said] of [
+			["en", "Paused: your Claude login no longer pays for it here"],
+			["da", "På pause: dit Claude-login kan ikke længere betale for den"],
+		] as const) {
+			setLanguagePreference(language);
+			const f = mount([mine], false, [away], false);
+			await listed(f.view);
+			expect(problem(rowsOf(f.view.el)[0]!)).toBe(said);
+			f.stop.abort();
+			document.body.replaceChildren();
+		}
+	});
+
+	it("opens the choice when only the member's Claude login could pay for a resume", async () => {
+		const f = page([routine({ status: "paused" })], login(), []);
+		await listed(f.view);
+		f.view.el.querySelector<HTMLElement>(".routine-switch")!.click();
+		await vi.waitFor(() => expect(f.view.el.querySelector(".routine-login select")).not.toBeNull());
+		expect(field<HTMLSelectElement>(f.view.el, "Login").value).toBe("claude");
+		expect(f.routines.setEnabled).not.toHaveBeenCalled();
+		expect(f.routines.setLogin).not.toHaveBeenCalled();
+	});
+
+	it("names the API key and says that it costs money wherever Claude can be picked", async () => {
+		const COSTS = "Anthropic bills you for what Claude uses.";
+		const byKey = login({ email: null, kind: "api_key", keyHint: "…cdef" });
+		const f = page([], byKey);
+		await openEditor(f.view, "New routine");
+		expect(runsOn(f.view).querySelector(".routine-account")?.textContent).toBe("Claude API key …cdef");
+		expect(runsOn(f.view).textContent).toContain(`It runs on your Claude API key, also while you're away. ${COSTS}`);
+		f.stop.abort();
+		document.body.replaceChildren();
+
+		const teammates: WebRoutine = { ...on(), claude: theirs() };
+		const g = page([teammates], byKey);
+		await listed(g.view);
+		editButton(g.view.el).click();
+		click(g.view.el, "Use my own login");
+		await vi.waitFor(() => expect(g.view.el.querySelector(".routine-login select")).not.toBeNull());
+		expect(g.view.el.querySelector(".routine-login")!.textContent).toContain(COSTS);
+		const select = field<HTMLSelectElement>(g.view.el, "Login");
+		select.value = account.connectionId;
+		select.dispatchEvent(new Event("change"));
+		expect(g.view.el.querySelector(".routine-login")!.textContent).not.toContain(COSTS);
+	});
+
+	it("does not resume a plan's routine on the key by itself", async () => {
+		const paused = on({ state: "ended" }, { status: "paused", pauseReason: "needs_model_account" });
+		const f = page([paused], login({ email: null, kind: "api_key", keyHint: "…cdef" }));
+		await listed(f.view);
+		f.view.el.querySelector<HTMLElement>(".routine-switch")!.click();
+		await vi.waitFor(() =>
+			expect(f.view.el.querySelector(".surface-status")?.textContent).toBe(
+				"The Claude account it ran on no longer pays for it. Open it and press Use another login to move it.",
+			),
+		);
+		expect(f.routines.setEnabled).not.toHaveBeenCalled();
+		editButton(f.view.el).click();
+		click(f.view.el, "Use another login");
+		await vi.waitFor(() => expect(f.view.el.querySelector(".routine-login select")).not.toBeNull());
+		expect(field<HTMLSelectElement>(f.view.el, "Login").selectedOptions[0]!.textContent).toBe("Claude API key …cdef");
+	});
+
+	it("says why a routine on the key waits, and reads the key for its owner only", async () => {
+		const f = page([
+			on({ kind: "api_key", keyHint: "…cdef", state: "used_up", holdReason: "credit", email: null }),
+			on({ kind: "api_key", state: "sign_in", email: null }, { routineId: OTHER_FILE }),
+		]);
+		await listed(f.view);
+		expect(rowsOf(f.view.el).map(problem)).toEqual([
+			"Your Anthropic account is out of credit. Add credit there, then press Try again in Settings → AI subscriptions.",
+			"Your Claude API key no longer works. Add a new one in Settings → AI subscriptions.",
+		]);
+		const row = { ...claude(), kind: "api_key", keyHint: "…cdef", holdReason: "cap" };
+		expect(parseRoutinePayer(payerRow({ claude: row }), ROUTINE_ID).claude).toMatchObject({ kind: "api_key" });
+		expect(parseRoutinePayer(payerRow({ claude: { ...row, own: false } }), ROUTINE_ID).claude).not.toHaveProperty(
+			"kind",
+		);
+	});
+
+	it("says all of it in Danish", async () => {
+		setLanguagePreference("da");
+		for (const item of [
+			claude(),
+			claude({ kind: "api_key", holdReason: "busy" }),
+			theirs(),
+			theirs({ ownerName: null }),
+		])
+			for (const state of SURFACE_CLAUDE_STATES)
+				for (const status of ["active", "paused"] as const) {
+					const shown: WebRoutine = { ...on(), claude: { ...item, state }, status };
+					const f = page([shown]);
+					await listed(f.view);
+					editButton(f.view.el).click();
+					expect(f.view.el.textContent).not.toMatch(/undefined|null|\{/);
+					f.stop.abort();
+					document.body.replaceChildren();
+				}
+		for (const own of [login(), login({ available: false, state: "used_up", resetsAt: RESET })]) {
+			const f = page([], own, []);
+			await openEditor(f.view, "Ny rutine");
+			f.stop.abort();
+			document.body.replaceChildren();
+		}
+		const mine: WebRoutine = { ...on(), claude: theirs() };
+		for (const resetsAt of [RESET, null]) {
+			const f = page([mine], login({ available: false, state: "used_up", resetsAt }), []);
+			await listed(f.view);
+			editButton(f.view.el).click();
+			click(f.view.el, "Brug mit eget login");
+			await vi.waitFor(() =>
+				expect(f.view.el.querySelector(".routine-login [role=status]")?.textContent).toContain("er brugt op"),
+			);
+			f.stop.abort();
+			document.body.replaceChildren();
+		}
+		expect(untranslated()).toEqual([]);
 	});
 });

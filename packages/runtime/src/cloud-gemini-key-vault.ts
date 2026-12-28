@@ -127,6 +127,14 @@ function parseRetryAfterHeaderMs(value: string | null | undefined): number | nul
 	return Math.min(MAX_RETRY_AFTER_MS, seconds * 1_000);
 }
 
+function tryParseJson(text: string): unknown {
+	try {
+		return JSON.parse(text) as unknown;
+	} catch {
+		return undefined;
+	}
+}
+
 export function classifyGeminiHttpError(
 	status: number,
 	bodyBytes?: Uint8Array,
@@ -143,69 +151,67 @@ export function classifyGeminiHttpError(
 	let retryAfterMs: number | null = null;
 	let message = "";
 	if (bodyBytes && bodyBytes.byteLength > 0 && bodyBytes.byteLength <= MAX_GEMINI_ERROR_BYTES) {
-		try {
-			const parsed = JSON.parse(new TextDecoder("utf-8", { fatal: false }).decode(bodyBytes)) as unknown;
-			const err =
-				parsed && typeof parsed === "object" && !Array.isArray(parsed)
-					? (parsed as Record<string, unknown>).error
-					: undefined;
-			if (err && typeof err === "object" && !Array.isArray(err)) {
-				const errObj = err as Record<string, unknown>;
-				if (typeof errObj.status === "string" && GOOGLE_RPC_STATUSES.has(errObj.status)) {
-					providerStatus = errObj.status;
-				}
-				if (typeof errObj.message === "string") {
-					message = errObj.message.slice(0, 2048);
-				}
-				if (Array.isArray(errObj.details)) {
-					for (const detail of errObj.details.slice(0, 12)) {
-						if (!detail || typeof detail !== "object" || Array.isArray(detail)) continue;
-						const detailObj = detail as Record<string, unknown>;
-						if (typeof detailObj.reason === "string") {
-							const reason = detailObj.reason;
-							if (BILLING_REASONS.has(reason)) {
-								billingReason = true;
-							} else if (KEY_INVALID_REASONS.has(reason)) {
-								keyDetail = "api_key_invalid";
-							} else if (KEY_EXPIRED_REASONS.has(reason)) {
-								keyDetail = "api_key_expired";
-							} else if (KEY_BLOCKED_REASONS.has(reason)) {
-								keyDetail = "api_key_blocked";
-							} else if (reason === "SERVICE_DISABLED") {
-								keyDetail = "service_disabled";
-							} else if (REGION_REASONS.has(reason)) {
-								regionUnsupported = true;
+		const parsed = tryParseJson(new TextDecoder("utf-8", { fatal: false }).decode(bodyBytes));
+		const err =
+			parsed && typeof parsed === "object" && !Array.isArray(parsed)
+				? (parsed as Record<string, unknown>).error
+				: undefined;
+		if (err && typeof err === "object" && !Array.isArray(err)) {
+			const errObj = err as Record<string, unknown>;
+			if (typeof errObj.status === "string" && GOOGLE_RPC_STATUSES.has(errObj.status)) {
+				providerStatus = errObj.status;
+			}
+			if (typeof errObj.message === "string") {
+				message = errObj.message.slice(0, 2048);
+			}
+			if (Array.isArray(errObj.details)) {
+				for (const detail of errObj.details.slice(0, 12)) {
+					if (!detail || typeof detail !== "object" || Array.isArray(detail)) continue;
+					const detailObj = detail as Record<string, unknown>;
+					if (typeof detailObj.reason === "string") {
+						const reason = detailObj.reason;
+						if (BILLING_REASONS.has(reason)) {
+							billingReason = true;
+						} else if (KEY_INVALID_REASONS.has(reason)) {
+							keyDetail = "api_key_invalid";
+						} else if (KEY_EXPIRED_REASONS.has(reason)) {
+							keyDetail = "api_key_expired";
+						} else if (KEY_BLOCKED_REASONS.has(reason)) {
+							keyDetail = "api_key_blocked";
+						} else if (reason === "SERVICE_DISABLED") {
+							keyDetail = "service_disabled";
+						} else if (REGION_REASONS.has(reason)) {
+							regionUnsupported = true;
+						}
+					}
+					if (Array.isArray(detailObj.violations)) {
+						for (const violation of detailObj.violations.slice(0, 16)) {
+							if (!violation || typeof violation !== "object" || Array.isArray(violation)) continue;
+							const v = violation as Record<string, unknown>;
+							const metric = typeof v.quotaMetric === "string" ? v.quotaMetric.slice(0, 256) : "";
+							const quotaId = typeof v.quotaId === "string" ? v.quotaId.slice(0, 256) : "";
+							const description = typeof v.description === "string" ? v.description.slice(0, 512) : "";
+							const combined = `${metric} ${quotaId} ${description}`;
+							if (FREE_TIER_PATTERN.test(combined)) hasFreeTierQuota = true;
+							if (v.quotaValue === "0" || v.quotaValue === 0 || ZERO_LIMIT_PATTERN.test(description)) {
+								hasZeroQuotaLimit = true;
 							}
-						}
-						if (Array.isArray(detailObj.violations)) {
-							for (const violation of detailObj.violations.slice(0, 16)) {
-								if (!violation || typeof violation !== "object" || Array.isArray(violation)) continue;
-								const v = violation as Record<string, unknown>;
-								const metric = typeof v.quotaMetric === "string" ? v.quotaMetric.slice(0, 256) : "";
-								const quotaId = typeof v.quotaId === "string" ? v.quotaId.slice(0, 256) : "";
-								const description = typeof v.description === "string" ? v.description.slice(0, 512) : "";
-								const combined = `${metric} ${quotaId} ${description}`;
-								if (FREE_TIER_PATTERN.test(combined)) hasFreeTierQuota = true;
-								if (v.quotaValue === "0" || v.quotaValue === 0 || ZERO_LIMIT_PATTERN.test(description)) {
-									hasZeroQuotaLimit = true;
-								}
-								if (
-									SPEND_METRIC_PATTERN.test(metric) ||
-									SPEND_METRIC_PATTERN.test(quotaId) ||
-									SPEND_LIMIT_PATTERN.test(description)
-								) {
-									hasSpendQuota = true;
-								}
-								if (DAILY_QUOTA_PATTERN.test(combined)) hasDailyQuota = true;
+							if (
+								SPEND_METRIC_PATTERN.test(metric) ||
+								SPEND_METRIC_PATTERN.test(quotaId) ||
+								SPEND_LIMIT_PATTERN.test(description)
+							) {
+								hasSpendQuota = true;
 							}
+							if (DAILY_QUOTA_PATTERN.test(combined)) hasDailyQuota = true;
 						}
-						if (retryAfterMs === null && detailObj.retryDelay !== undefined) {
-							retryAfterMs = parseGoogleRetryDelayMs(detailObj.retryDelay);
-						}
+					}
+					if (retryAfterMs === null && detailObj.retryDelay !== undefined) {
+						retryAfterMs = parseGoogleRetryDelayMs(detailObj.retryDelay);
 					}
 				}
 			}
-		} catch {}
+		}
 	}
 	if (retryAfterMs === null) retryAfterMs = parseRetryAfterHeaderMs(retryAfterHeader);
 
@@ -651,6 +657,7 @@ export class CloudGeminiKeyVault {
 				createHash("sha256").update(envelope).digest("hex") !== described.envelopeSha256
 			)
 				throw new Error(`${label} is invalid`);
+			// WHY: qorpera_gemini_keys.version increments on settings updates without re-sealing; the envelope itself is always sealed at version 1.
 			outcome = await this.#keys.useMember(
 				envelope,
 				{ memberId, loginId: geminiKeyId, version: 1, keyId },
@@ -767,6 +774,7 @@ export class CloudGeminiKeyVault {
 		try {
 			if (envelope.byteLength < 1 || createHash("sha256").update(envelope).digest("hex") !== envelopeSha256)
 				throw new Error(`${label} is invalid`);
+			// WHY: qorpera_gemini_keys.version increments on settings updates without re-sealing; the envelope itself is always sealed at version 1.
 			const apiKey = await this.#keys.useMember(
 				envelope,
 				{ memberId, loginId: geminiKeyId, version: 1, keyId },

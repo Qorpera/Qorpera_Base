@@ -3,22 +3,28 @@ import type {
 	NativeMemberConnection,
 } from "@qorpera/cloud-client/cloud-native-subscription-control";
 import { withAbortScopes } from "../../cloud/abort-scope.ts";
+import { claudeKeyRefusal, claudeRefusal } from "../../cloud/client.ts";
 import type {
 	WebClaudeLogin,
 	WebExecutionConnections,
 	WebMemberConnection,
 	WebNativeSubscription,
 } from "../../cloud/native-subscription.ts";
-import { selectSessionExecutionSponsor } from "../../cloud/session-input.ts";
+import {
+	CLAUDE_PAYER,
+	claudeCanPay,
+	claudeCostsMoney,
+	type SessionClaude,
+	sameSessionClaude,
+} from "../../cloud/payer.ts";
+import { type SessionPayer, selectSessionExecutionSponsor } from "../../cloud/session-input.ts";
 import { withReply } from "../../cloud/wall-reply.ts";
+import { claudeCosts, claudeHold, claudeName } from "../../ui/claude-words.ts";
 import { button, fmtTime, h, replace } from "../../ui/dom.ts";
-import { t } from "../../ui/preferences.ts";
+import { presentationLocale, t } from "../../ui/preferences.ts";
 import type { RunPayer } from "../../ui/run-failure.ts";
 import type { CompanyController } from "../company.ts";
 
-/** The usage windows that count now: "limit" while a usage-limit signal is open, undefined
- * while the reading is unknown or stale. Expired windows no longer establish exhaustion; the
- * provider supplies the next observation. */
 function currentWindows(
 	connection: NativeMemberConnection,
 	now: number,
@@ -33,17 +39,12 @@ function currentWindows(
 	return windows.length ? windows : undefined;
 }
 
-/** The least room left of the login's windows, in percent. Unknown windows sort after measured allowance. */
 function remainingAllowance(connection: NativeMemberConnection, now: number): number | undefined {
 	const windows = currentWindows(connection, now);
 	if (windows === "limit") return 0;
 	return windows ? Math.min(...windows.map((window) => 100 - window.usedPercent)) : undefined;
 }
 
-/** The login's room on one scale (migration 20260930559000, qorpera_native_account_paced_room): each
- * window's remaining percent divided by the share of that window still to run (5% to all of it; all
- * of it when the reading has no length or reset), the tightest window deciding. 50% left of a week
- * that resets in a day is 350; 97% left of a 30-day window with 27 days to go is about 108. */
 function pacedRoom(connection: NativeMemberConnection, now: number): number | undefined {
 	const windows = currentWindows(connection, now);
 	if (windows === "limit") return 0;
@@ -60,10 +61,6 @@ function pacedRoom(connection: NativeMemberConnection, now: number): number | un
 	);
 }
 
-/** How a first choice orders a login, best first, as the cloud's qorpera_native_account_rank does
- * (migration 20260930559000): a login whose provider refused its last three runs last; then one at
- * its limit; then one that completed a run this week with at least 20% left (or unknown usage) first;
- * then the most room on one scale, unknown usage after measured room. */
 function loginRank(connection: WebMemberConnection, now: number): readonly number[] {
 	const remaining = remainingAllowance(connection, now);
 	return [
@@ -83,6 +80,20 @@ function compareRanks(a: readonly number[], b: readonly number[]): number {
 		if (difference) return difference;
 	}
 	return 0;
+}
+
+function sameSponsor(a: SessionPayer | undefined, b: SessionPayer | undefined): boolean {
+	if (a === b) return true;
+	if (!a || !b || a === CLAUDE_PAYER || b === CLAUDE_PAYER) return false;
+	return (
+		a.connectionId === b.connectionId &&
+		a.provider === b.provider &&
+		a.nativeHarness === b.nativeHarness &&
+		a.sponsorBindingId === b.sponsorBindingId &&
+		a.sponsorVersion === b.sponsorVersion &&
+		a.computeIdentityId === b.computeIdentityId &&
+		a.workerClass === b.workerClass
+	);
 }
 
 const SVG = "http://www.w3.org/2000/svg";
@@ -126,47 +137,118 @@ export function usageCard(
 	);
 }
 
-/** The waits before reading the accounts again after a read failed: 2 s, 5 s, 10 s, 30 s, then every minute. Coming
- * back to the window or online reads at once. (3 Nov 2026: the composer stayed locked on "Model accounts are
- * unavailable" until the page was reloaded.) */
 export const ACCOUNT_RETRY_DELAYS_MS: readonly number[] = [2_000, 5_000, 10_000, 30_000, 60_000];
 
 const CLAUDE_READ_EVERY_MS = 60_000;
+const EXECUTION_CACHE_TTL_MS = 30_000;
 
-/** One of the member's logins that can pay for a conversation, as the composer's Login page lists it. */
+interface ExecutionCache {
+	connections?: { value: WebExecutionConnections; at: number };
+	sessionAccounts: Map<string, { connectionId: string | undefined; at: number }>;
+}
+
+interface RenderSnapshot {
+	readonly spectator: boolean;
+	readonly room: boolean;
+	readonly observed: WebExecutionConnections | undefined;
+	readonly error: string | undefined;
+	readonly selected: SessionPayer | undefined;
+	readonly serverConnectionId: string | undefined;
+	readonly locked: boolean;
+	readonly canWrite: boolean;
+	readonly busy: boolean;
+	readonly sending: boolean;
+	readonly hasRetry: boolean;
+	readonly canSend: boolean;
+	readonly available: readonly string[];
+	readonly waiting: string | undefined;
+	readonly sameLogin: { connectionId: string; count: number } | undefined;
+	readonly moved:
+		| { login: string | undefined; stuck: boolean; done: boolean; title: string; detail?: string }
+		| undefined;
+	readonly claudeOut: { login: WebClaudeLogin; until: string; next: WebClaudeLogin } | undefined;
+	readonly claudeMoved: { loginId: string; account: string } | undefined;
+	readonly claudeSwitching: boolean;
+	readonly claudeAsk: WebClaudeLogin | undefined;
+	readonly claudeLogins: readonly WebClaudeLogin[] | undefined;
+	readonly claude: SessionClaude | undefined;
+	readonly refusalShown: boolean;
+	readonly modelReading: boolean;
+	readonly locale: string;
+}
+
+const executionCaches = new WeakMap<CompanyController, ExecutionCache>();
+
+function executionCacheFor(company: CompanyController): ExecutionCache {
+	let cache = executionCaches.get(company);
+	if (!cache) {
+		cache = { sessionAccounts: new Map() };
+		executionCaches.set(company, cache);
+		if (company.signal.aborted) executionCaches.delete(company);
+		else company.signal.addEventListener("abort", () => executionCaches.delete(company), { once: true });
+	}
+	return cache;
+}
+
+function invalidateExecutionCache(company: CompanyController, sessionId?: string): void {
+	const cache = executionCaches.get(company);
+	if (!cache) return;
+	cache.connections = undefined;
+	if (sessionId) cache.sessionAccounts.delete(sessionId);
+	else cache.sessionAccounts.clear();
+}
+
 export interface SessionLogin {
 	readonly connectionId: string;
-	/** The account's email, else "Model account N". */
 	readonly account: string;
-	/** The login the conversation is bound to now. */
 	readonly current: boolean;
 }
 
-/** A conversation keeps its own account, also at its usage limit, and only the member moves a
- * conversation to another account (founder decision 2026-10-04, migration 20260930059000). At
- * the limit a message may still be sent: it waits in the cloud and goes on by itself, on the
- * same account, once the limit resets (2026-11-05, migration 20260930575000). New conversations choose the member's account that
- * works and has the most room on one scale (loginRank, migration 20260930559000). */
+export interface SessionModelReads {
+	readonly reading: boolean;
+	recheck(): void;
+}
+
 export class SessionExecutionView {
 	readonly el = h("div", { class: "session-execution" });
 	readonly #company: CompanyController;
 	readonly #sessionId: string;
 	readonly #native: WebNativeSubscription;
 	readonly #changed: () => void;
+	readonly #model: (() => SessionModelReads) | undefined;
 	readonly #lifetime = new AbortController();
 	#request: AbortController | undefined;
 	#observed: WebExecutionConnections | undefined;
 	#started = false;
 	#busy = false;
+	#inFlight: "blocking" | "background" | undefined;
+	#generation = 0;
 	#error: string | undefined;
-	#renderKey = "";
+	#lastRender: RenderSnapshot | undefined;
+	#availableCache:
+		| {
+				readonly observed: WebExecutionConnections;
+				readonly userId: string;
+				readonly at: number;
+				readonly validUntil: number;
+				readonly ids: readonly string[];
+		  }
+		| undefined;
+	#loginsCache:
+		| {
+				readonly observed: WebExecutionConnections;
+				readonly available: readonly string[];
+				readonly own: string | undefined;
+				readonly locale: string;
+				readonly list: readonly SessionLogin[];
+		  }
+		| undefined;
 	#room = false;
 	#serverSelection = false;
 	#serverConnectionId: string | undefined;
 	#usageHydratedAt: number | undefined;
 	#usageRequest: AbortController | undefined;
 	#refreshTimer: ReturnType<typeof setTimeout> | undefined;
-	/** Account reads that failed in a row; the next read waits by ACCOUNT_RETRY_DELAYS_MS. */
 	#failures = 0;
 	#sameLogin: { connectionId: string; count: number } | undefined;
 	#countedFor: string | undefined;
@@ -175,7 +257,19 @@ export class SessionExecutionView {
 	#claudeOut: { login: WebClaudeLogin; until: string; next: WebClaudeLogin } | undefined;
 	#claudeMoved: { loginId: string; account: string } | undefined;
 	#claudeSwitching = false;
+	#claudeAsk: WebClaudeLogin | undefined;
+	readonly #claudeCostly = new Set<string>();
 	#claudeReadAt: number | undefined;
+	#claudeLogins: readonly WebClaudeLogin[] | undefined;
+	#claudeError: string | undefined;
+	#claudeLoginsCache:
+		| {
+				readonly logins: readonly WebClaudeLogin[] | undefined;
+				readonly claude: SessionClaude;
+				readonly locale: string;
+				readonly list: readonly SessionLogin[];
+		  }
+		| undefined;
 
 	constructor(
 		company: CompanyController,
@@ -183,16 +277,17 @@ export class SessionExecutionView {
 		native: WebNativeSubscription,
 		changed: () => void,
 		signal: AbortSignal,
+		model?: () => SessionModelReads,
 	) {
 		this.#company = company;
 		this.#sessionId = sessionId;
 		this.#native = native;
 		this.#changed = changed;
+		this.#model = model;
 		if (signal.aborted) this.dispose();
 		else signal.addEventListener("abort", () => this.dispose(), { signal: this.#lifetime.signal, once: true });
 		window.addEventListener("online", () => void this.refresh(), { signal: this.#lifetime.signal });
 		window.addEventListener("focus", () => void this.refresh(), { signal: this.#lifetime.signal });
-		// A tab the browser froze in the background runs no timer: its first moment back reads the accounts.
 		document.addEventListener(
 			"visibilitychange",
 			() => {
@@ -201,6 +296,15 @@ export class SessionExecutionView {
 			{ signal: this.#lifetime.signal },
 		);
 		window.addEventListener("pageshow", () => void this.refresh(), { signal: this.#lifetime.signal });
+	}
+
+	#cancelInFlight(): number {
+		clearTimeout(this.#refreshTimer);
+		this.#refreshTimer = undefined;
+		this.#request?.abort();
+		this.#request = undefined;
+		this.#inFlight = undefined;
+		return ++this.#generation;
 	}
 
 	get canSend(): boolean {
@@ -213,17 +317,18 @@ export class SessionExecutionView {
 				retry.files.length === files.length &&
 				retry.files.every((file, index) => file === files[index])
 			);
+		return conversation.claude?.runs ? claudeCanPay(conversation.claude) : this.#accountCanSend();
+	}
+
+	#accountCanSend(): boolean {
+		const conversation = this.#company.conversation(this.#sessionId).get();
 		if (!conversation.executionSponsor || !this.#observed || this.#busy) return false;
-		if (this.#serverSelection && conversation.executionSponsor.connectionId !== this.#serverConnectionId)
-			return false;
-		if (!this.#sendable().includes(conversation.executionSponsor.connectionId)) return false;
+		const connectionId = conversation.executionSponsor.connectionId;
+		if (this.#serverSelection && connectionId !== this.#serverConnectionId) return false;
+		if (!this.#available().includes(connectionId) && this.#waiting() !== connectionId) return false;
 		try {
-			const current = selectSessionExecutionSponsor(
-				this.#observed,
-				conversation.executionSponsor.connectionId,
-				this.#company.userId,
-			);
-			return JSON.stringify(current) === JSON.stringify(conversation.executionSponsor);
+			const current = selectSessionExecutionSponsor(this.#observed, connectionId, this.#company.userId);
+			return sameSponsor(current, conversation.executionSponsor);
 		} catch {
 			return false;
 		}
@@ -235,40 +340,66 @@ export class SessionExecutionView {
 		const room =
 			typeof company.sessions.find((s) => s.sessionId === this.#sessionId)?.executionScope?.roomId === "string";
 		if (room !== this.#room) {
-			this.#request?.abort();
-			this.#request = undefined;
+			this.#cancelInFlight();
 			this.#busy = false;
 			this.#started = false;
 			this.#room = room;
+			executionCaches.get(this.#company)?.sessionAccounts.delete(this.#sessionId);
 		}
 		const canRead =
 			!company.accessLost &&
 			company.team?.capabilities.read &&
 			company.sessions.some((s) => s.sessionId === this.#sessionId);
 		if (!canRead) {
-			clearTimeout(this.#refreshTimer);
-			this.#refreshTimer = undefined;
-			this.#request?.abort();
-			this.#request = undefined;
+			this.#cancelInFlight();
 			this.#observed = undefined;
+			this.#availableCache = undefined;
+			this.#loginsCache = undefined;
 			this.#started = false;
 			this.#busy = false;
+			if (company.accessLost) executionCaches.delete(this.#company);
 			this.#usageHydratedAt = undefined;
 			this.#usageRequest?.abort();
 			this.#usageRequest = undefined;
 			this.el.replaceChildren();
-			this.#renderKey = "";
+			this.#lastRender = undefined;
 			return;
 		}
 		if (!this.#started) {
 			this.#started = true;
-			void this.refresh();
+			const cache = executionCacheFor(this.#company);
+			const now = Date.now();
+			const cachedConnections =
+				cache.connections && now - cache.connections.at < EXECUTION_CACHE_TTL_MS
+					? cache.connections.value
+					: undefined;
+			const conversation = this.#company.conversation(this.#sessionId).get();
+			const serverSelection = Boolean(
+				this.#native.selectSessionAccount && !conversation.retrySend && !conversation.sending,
+			);
+			const cachedAccount = cache.sessionAccounts.get(this.#sessionId);
+			const freshAccount = cachedAccount !== undefined && now - cachedAccount.at < EXECUTION_CACHE_TTL_MS;
+			if (cachedConnections && (!serverSelection || freshAccount)) {
+				// WHY: Hydrate synchronously from the company cache so switching back to a thread unlocks Send at 0 ms.
+				this.#observed = cachedConnections;
+				this.#serverSelection = serverSelection;
+				this.#serverConnectionId = serverSelection ? cachedAccount?.connectionId : undefined;
+				this.#choose();
+				void this.refresh({ background: true, useCachedConnections: true });
+			} else if (cachedConnections) {
+				void this.refresh({ useCachedConnections: true });
+			} else {
+				void this.refresh();
+			}
 		}
 		this.#render();
 	}
 
-	async refresh(): Promise<void> {
-		if (this.#lifetime.signal.aborted || this.#busy) return;
+	async refresh(options?: { background?: boolean; useCachedConnections?: boolean }): Promise<void> {
+		if (this.#lifetime.signal.aborted) return;
+		this.#model?.().recheck();
+		if (this.#busy) return;
+		if (this.#inFlight === "background" && options?.background) return;
 		const company = this.#company.store.get();
 		if (
 			company.accessLost ||
@@ -276,44 +407,88 @@ export class SessionExecutionView {
 			!company.sessions.some((s) => s.sessionId === this.#sessionId)
 		)
 			return;
-		clearTimeout(this.#refreshTimer);
-		this.#refreshTimer = undefined;
+		const generation = this.#cancelInFlight();
 		const request = new AbortController();
 		this.#request = request;
+		const background = options?.background === true && this.#observed !== undefined;
 		let readClaude = false;
 		await withAbortScopes([request.signal, this.#lifetime.signal], async (signal) => {
-			this.#busy = true;
-			// The line that says the accounts are unavailable stays while they are read again, instead of blinking.
-			if (!this.#failures) this.#error = undefined;
-			this.#render();
-			this.#changed();
+			this.#inFlight = background ? "background" : "blocking";
+			if (!background) {
+				this.#busy = true;
+				if (!this.#failures) this.#error = undefined;
+				this.#claudeError = undefined;
+				this.#render();
+				this.#changed();
+			}
 			const conversation = this.#company.conversation(this.#sessionId).get();
 			this.#serverSelection = Boolean(
 				this.#native.selectSessionAccount && !conversation.retrySend && !conversation.sending,
 			);
-			// The cloud's last answer stands until this read lands, so the composer's Login page keeps its
-			// tick through a read; sending, the choice and the reasons wait for #busy to clear anyway.
+			const cache = executionCacheFor(this.#company);
+			const cachedConnections =
+				options?.useCachedConnections &&
+				cache.connections &&
+				Date.now() - cache.connections.at < EXECUTION_CACHE_TTL_MS
+					? cache.connections.value
+					: undefined;
 			let serverConnectionId: string | undefined;
+			let fetchedConnections = false;
 			const readConnections = async (): Promise<WebExecutionConnections> => {
-				if (this.#serverSelection) {
+				if (!this.#serverSelection) {
+					if (cachedConnections) return cachedConnections;
+					fetchedConnections = true;
+					return this.#native.listConnections(signal);
+				}
+				if (cachedConnections) {
 					serverConnectionId = await this.#native.selectSessionAccount!(this.#sessionId, signal);
 					signal.throwIfAborted();
+					if (
+						!serverConnectionId ||
+						cachedConnections.connections.some((connection) => connection.connectionId === serverConnectionId)
+					)
+						return cachedConnections;
+					fetchedConnections = true;
+					return this.#native.listConnections(signal);
 				}
-				return this.#native.listConnections(signal);
+				// WHY: selectSessionAccount only reads bindings on steady state, so fetch selection and connections in parallel.
+				fetchedConnections = true;
+				const [selected, connections] = await Promise.all([
+					this.#native.selectSessionAccount!(this.#sessionId, signal),
+					this.#native.listConnections(signal),
+				]);
+				signal.throwIfAborted();
+				serverConnectionId = selected;
+				return connections;
 			};
 			const connections = await readConnections().catch(() => undefined);
-			if (signal.aborted) return;
+			if (signal.aborted || this.#generation !== generation) {
+				if (this.#generation === generation && this.#request === request) {
+					this.#busy = false;
+					this.#inFlight = undefined;
+					this.#request = undefined;
+				}
+				return;
+			}
 			this.#serverConnectionId = serverConnectionId;
+			const observedAt = Date.now();
 			if (connections) {
 				this.#observed = connections;
+				if (fetchedConnections) cache.connections = { value: connections, at: observedAt };
+				if (this.#serverSelection)
+					cache.sessionAccounts.set(this.#sessionId, { connectionId: serverConnectionId, at: observedAt });
 				if (this.#failures) this.#error = undefined;
 				this.#failures = 0;
 			} else {
 				this.#observed = undefined;
+				this.#availableCache = undefined;
+				this.#loginsCache = undefined;
+				invalidateExecutionCache(this.#company, this.#sessionId);
 				this.#failures++;
 				this.#error = t("Model accounts are unavailable. Trying again…");
 			}
 			this.#busy = false;
+			this.#inFlight = undefined;
 			this.#request = undefined;
 			this.#choose();
 			this.#settleMoved();
@@ -328,7 +503,7 @@ export class SessionExecutionView {
 			void this.#hydrateUsage();
 			readClaude = this.#claudeReadAt === undefined || Date.now() - this.#claudeReadAt >= CLAUDE_READ_EVERY_MS;
 		});
-		if (readClaude && !request.signal.aborted && !this.#lifetime.signal.aborted)
+		if (readClaude && this.#generation === generation && !request.signal.aborted && !this.#lifetime.signal.aborted)
 			void this.#readClaude(request.signal);
 	}
 
@@ -338,43 +513,93 @@ export class SessionExecutionView {
 		await withAbortScopes([requestSignal, this.#lifetime.signal], async (signal) => {
 			let logins: readonly WebClaudeLogin[];
 			try {
-				logins = (await this.#native.listClaudeLogins!(signal)).logins;
+				const listed = await this.#native.listClaudeLogins!(signal);
+				logins = listed.logins.filter((login) => login.kind !== "api_key" || login.inUse || listed.keyOpen);
 			} catch {
 				return;
 			}
 			if (signal.aborted) return;
+			const listed = JSON.stringify(logins) !== JSON.stringify(this.#claudeLogins);
+			if (listed) this.#claudeLogins = logins;
 			const now = Date.now();
 			const usedUp = (login: WebClaudeLogin) =>
 				login.usedUpUntil !== undefined && Date.parse(login.usedUpUntil) > now;
 			const inUse = logins.find((login) => login.inUse);
-			const next = inUse && usedUp(inUse) ? logins.find((login) => login !== inUse && !usedUp(login)) : undefined;
+			const ready =
+				inUse && usedUp(inUse)
+					? logins.filter(
+							(login) => login !== inUse && !usedUp(login) && !login.needsSignIn && login.kind !== "other",
+						)
+					: [];
+			const next = ready.find((login) => login.kind === undefined) ?? ready[0];
 			this.#claudeOut = inUse?.usedUpUntil && next ? { login: inUse, until: inUse.usedUpUntil, next } : undefined;
 			if (this.#claudeMoved && (inUse?.loginId !== this.#claudeMoved.loginId || usedUp(inUse)))
 				this.#claudeMoved = undefined;
 			this.#render();
+			if (listed && this.onClaude) this.#changed();
 		});
 	}
 
-	async #useClaude(next: WebClaudeLogin): Promise<void> {
+	#costs(login: WebClaudeLogin): boolean {
+		return login.kind !== undefined || this.#claudeCostly.has(login.loginId);
+	}
+
+	async #useClaude(next: WebClaudeLogin, agreed = false): Promise<void> {
 		if (!this.#native.useClaude || this.#claudeSwitching || this.#lifetime.signal.aborted) return;
+		if (this.#costs(next) && !agreed) {
+			this.#claudeAsk = next;
+			this.#render();
+			return;
+		}
+		this.#claudeAsk = undefined;
 		this.#claudeSwitching = true;
+		this.#claudeError = undefined;
 		this.#render();
+		if (this.onClaude) this.#changed();
 		try {
-			await this.#native.useClaude(next.loginId, this.#lifetime.signal);
+			if (agreed) await this.#native.useClaude(next.loginId, this.#lifetime.signal, true);
+			else await this.#native.useClaude(next.loginId, this.#lifetime.signal);
 			this.#claudeMoved = {
 				loginId: next.loginId,
-				account: next.providerAccountEmail ?? t("your other Claude login"),
+				account: claudeName(next) ?? next.providerAccountEmail ?? t("your other Claude login"),
 			};
 			this.#claudeOut = undefined;
-		} catch {
-			this.#error = t("The Claude login could not be switched. Try again.");
+			this.#claudeLogins = this.#claudeLogins?.map((login) => ({
+				...login,
+				inUse: login.loginId === next.loginId,
+			}));
+			this.#model?.().recheck();
+		} catch (error) {
+			if (claudeCostsMoney(error)) {
+				this.#claudeCostly.add(next.loginId);
+				this.#claudeAsk = next;
+			} else this.#claudeError = t("The Claude login could not be switched. Try again.");
 		} finally {
 			this.#claudeSwitching = false;
 		}
-		if (!this.#lifetime.signal.aborted) this.#render();
+		if (this.#lifetime.signal.aborted) return;
+		this.#render();
+		if (this.onClaude) this.#changed();
 	}
 
 	#claudeCard(): HTMLElement | null {
+		const ask = this.#claudeAsk;
+		if (ask)
+			return usageCard(t("Use your API key for new Claude work?"), claudeCosts(), false, [
+				button(t("Use the key"), () => void this.#useClaude(ask, true), {
+					small: true,
+					primary: true,
+					disabled: this.#claudeSwitching,
+				}),
+				button(
+					t("Cancel"),
+					() => {
+						this.#claudeAsk = undefined;
+						this.#render();
+					},
+					{ small: true },
+				),
+			]);
 		if (this.#claudeMoved) {
 			const card = usageCard(
 				t("New Claude work now uses {account}", { account: this.#claudeMoved.account }),
@@ -387,16 +612,22 @@ export class SessionExecutionView {
 		}
 		const out = this.#claudeOut;
 		if (!out) return null;
-		const other = out.next.providerAccountEmail ?? t("your other Claude login");
+		const other = claudeName(out.next) ?? out.next.providerAccountEmail ?? t("your other Claude login");
+		const costs = this.#costs(out.next);
+		const held = out.login.kind === "api_key" ? claudeHold(out.login.hold?.reason, out.until) : undefined;
 		return usageCard(
-			t("Claude is out of usage until {time}", { time: fmtTime(out.until) }),
-			t("{account} is used up. Keep going with {other}", {
-				account: out.login.providerAccountEmail ?? t("Your Claude login"),
-				other,
-			}),
+			held?.title ?? t("Claude is out of usage until {time}", { time: fmtTime(out.until) }),
+			held
+				? `${held.detail} ${t("Or keep going with {other}.", { other })}`
+				: costs
+					? `${t("Keep going with your API key?")} ${claudeCosts()}`
+					: t("{account} is used up. Keep going with {other}", {
+							account: out.login.providerAccountEmail ?? t("Your Claude login"),
+							other,
+						}),
 			false,
 			[
-				button(t("Continue"), () => void this.#useClaude(out.next), {
+				button(t("Continue"), () => void this.#useClaude(out.next, costs), {
 					small: true,
 					primary: true,
 					disabled: this.#claudeSwitching,
@@ -428,14 +659,10 @@ export class SessionExecutionView {
 		await withAbortScopes([request.signal, this.#lifetime.signal], async (signal) => {
 			let refreshed = false;
 			try {
-				// Usage improves account ranking, but an unavailable refresh host must
-				// not prevent the cloud from selecting an already eligible account.
-				// The accounts were read just now: the refresh asks about those, not the cloud again.
 				await this.#native.refreshAccountMetadata!(signal, false, this.#observed);
 				signal.throwIfAborted();
 				refreshed = true;
 			} catch {
-				// Eligibility and known usage walls remain enforced by the account read.
 			} finally {
 				if (this.#usageRequest === request) {
 					this.#usageRequest = undefined;
@@ -444,15 +671,10 @@ export class SessionExecutionView {
 			}
 			if (signal.aborted || !refreshed) return;
 			const current = this.#company.conversation(this.#sessionId).get();
-			// Let a submission awaiting its account check start before another read.
-			// The timer also preserves the sponsor if that send becomes uncertain.
 			if (!this.#busy && !current.sending && !current.retrySend) this.#scheduleRefresh(1000);
 		});
 	}
 
-	/** Usage is asked for once per opened thread and again only once a known
-	 * reset has passed since: an idle thread never asks on a clock. Sends in
-	 * between keep the account the conversation already has. */
 	#usageDue(now: number): boolean {
 		const hydratedAt = this.#usageHydratedAt;
 		if (hydratedAt === undefined) return true;
@@ -485,14 +707,10 @@ export class SessionExecutionView {
 		this.#refreshTimer = setTimeout(() => {
 			this.#refreshTimer = undefined;
 			const conversation = this.#company.conversation(this.#sessionId).get();
-			// Never replace the account while a write or its exact replay is outstanding.
 			if (conversation.sending || conversation.retrySend) {
 				this.#scheduleRefresh();
 				return;
 			}
-			// A hidden tab asks on no clock (a tab left open asked twice a minute all night): nothing is on screen to send
-			// from, and its first moment back reads the accounts (the constructor's listeners). The timer stays armed, for
-			// a return no event told of.
 			if (document.visibilityState === "hidden") {
 				this.#scheduleRefresh();
 				return;
@@ -501,18 +719,43 @@ export class SessionExecutionView {
 		}, delay);
 	}
 
-	#available(): string[] {
+	#available(): readonly string[] {
 		const observed = this.#observed;
 		if (!observed) return [];
 		const now = Date.now();
+		const userId = this.#company.userId;
+		const cached = this.#availableCache;
+		if (
+			cached &&
+			cached.observed === observed &&
+			cached.userId === userId &&
+			now >= cached.at &&
+			now < cached.validUntil
+		)
+			return cached.ids;
+		let validUntil = now + 1000;
+		const clamp = (at: number) => {
+			if (Number.isFinite(at) && at > now && at < validUntil) validUntil = at;
+		};
+		for (const connection of observed.connections) {
+			if (connection.usageLimitResetAt) clamp(Date.parse(connection.usageLimitResetAt));
+			const observedAt = Date.parse(connection.providerAccountUsage?.observedAt ?? "");
+			if (Number.isFinite(observedAt)) {
+				clamp(observedAt + 5 * 60_000);
+				clamp(observedAt - 60_000);
+			}
+			for (const window of connection.providerAccountUsage?.windows ?? []) {
+				if (window.resetAt) clamp(Date.parse(window.resetAt));
+			}
+		}
 		const seen = new Set<string>();
-		return observed.connections
+		const ids = observed.connections
 			.filter((connection) => {
 				if (seen.has(connection.connectionId)) return false;
 				seen.add(connection.connectionId);
 				if (remainingAllowance(connection, now) === 0 || refusedSignIn(connection)) return false;
 				try {
-					selectSessionExecutionSponsor(observed, connection.connectionId, this.#company.userId);
+					selectSessionExecutionSponsor(observed, connection.connectionId, userId);
 					return true;
 				} catch {
 					return false;
@@ -523,11 +766,10 @@ export class SessionExecutionView {
 					compareRanks(loginRank(a, now), loginRank(b, now)) || a.connectionId.localeCompare(b.connectionId),
 			)
 			.map((connection) => connection.connectionId);
+		this.#availableCache = { observed, userId, at: now, validUntil, ids };
+		return ids;
 	}
 
-	/** The conversation's own login while it is at its usage limit, still the member's and able to pay otherwise: a
-	 * message sent on it waits in the cloud and goes on by itself, on the same login, once the limit resets
-	 * (20260930575000). Undefined otherwise. */
 	#waiting(): string | undefined {
 		const observed = this.#observed;
 		const own = this.#own();
@@ -543,8 +785,7 @@ export class SessionExecutionView {
 		}
 	}
 
-	/** The logins a message may be sent on: those that can pay now, and the conversation's own at its usage limit. */
-	#sendable(): string[] {
+	#sendable(): readonly string[] {
 		const available = this.#available();
 		const waiting = this.#waiting();
 		return waiting && !available.includes(waiting) ? [...available, waiting] : available;
@@ -553,9 +794,8 @@ export class SessionExecutionView {
 	#choose(): void {
 		const conversation = this.#company.conversation(this.#sessionId).get();
 		if (!this.#observed || conversation.sending || conversation.retrySend) return;
-		// A conversation waiting at its limit still follows its binding to the member's new connection (below).
 		if (
-			this.canSend &&
+			this.#accountCanSend() &&
 			(!this.#serverSelection || conversation.executionSponsor?.connectionId === this.#serverConnectionId) &&
 			(this.#serverSelection || this.#waiting() === undefined)
 		)
@@ -563,14 +803,7 @@ export class SessionExecutionView {
 		const available = this.#available();
 		const sendable = this.#sendable();
 		const kept = conversation.executionSponsor;
-		// A conversation keeps its account even when it cannot pay now (also while an
-		// owner or admin has it disabled). One the member disconnected leaves it with no
-		// account until the member picks another by hand (#unchosen); only a new
-		// conversation takes a first choice.
 		const keeps = kept !== undefined && this.#keeps(kept.connectionId);
-		// Follow the conversation's binding to the member's new connection after they
-		// sign in again; never to another account. A retry still keeps its exact
-		// original request authority.
 		const handedOff =
 			kept &&
 			this.#observed.connections
@@ -587,21 +820,25 @@ export class SessionExecutionView {
 				: undefined
 			: (handedOff?.connectionId ??
 				(kept ? (keeps && sendable.includes(kept.connectionId) ? kept.connectionId : undefined) : available[0]));
-		// A conversation waiting at its limit on the login it already has keeps everything as it is.
-		if (!next || (next === kept?.connectionId && !handedOff && this.canSend)) return;
+		if (
+			!next &&
+			this.#serverSelection &&
+			conversation.claude !== undefined &&
+			claudeCanPay(conversation.claude) &&
+			this.#observed.connections.some(
+				(connection) => connection.connectionId === kept?.connectionId && refusedSignIn(connection),
+			)
+		) {
+			this.#company.setExecutionSponsor(this.#sessionId, this.#observed);
+			return;
+		}
+		if (!next || (next === kept?.connectionId && !handedOff && this.#accountCanSend())) return;
 		try {
 			this.#company.setExecutionSponsor(this.#sessionId, this.#observed, next);
 			this.#error = undefined;
-		} catch {
-			// Sending stays off until the member has a usable account and authority.
-		}
+		} catch {}
 	}
 
-	/** What this member's own logins tell of the login behind a sponsor binding (a failed run's payer): whether it is
-	 * one of theirs, and when its usage limit resets, from the provider's own usage reading: the latest reset still
-	 * ahead of its full windows, as the agent reads it (qorpera_worker_usage_limit_text, 20260930549300). Nothing for
-	 * another member's login, which this member's list does not hold, or before the list is read; and never the cloud's
-	 * estimate for a limit with no known reset (usageLimitResetAt may be the signal's time plus six hours). */
 	payer(sponsorBindingId: string | undefined, now = Date.now()): RunPayer {
 		let own = false;
 		let resetsAt: string | undefined;
@@ -617,16 +854,12 @@ export class SessionExecutionView {
 		return own ? { own, ...(resetsAt ? { resetsAt } : {}) } : {};
 	}
 
-	/** The member still has this login: listed, and not disconnected (revoked). */
 	#keeps(connectionId: string): boolean {
 		return (this.#observed?.connections ?? []).some(
 			(connection) => connection.connectionId === connectionId && connection.connectionStatus !== "revoked",
 		);
 	}
 
-	/** The conversation lost its login to a disconnect and waits for the member's own
-	 * pick: the cloud answered no account although a login could pay, or (without the
-	 * cloud's choice) the kept account is gone. */
 	#unchosen(available: readonly string[]): boolean {
 		if (!available.length) return false;
 		if (this.#serverSelection) return Boolean(this.#native.chooseSessionAccount) && !this.#serverConnectionId;
@@ -634,11 +867,42 @@ export class SessionExecutionView {
 		return kept !== undefined && !this.#keeps(kept.connectionId);
 	}
 
-	/** The member's own logins that can pay for this conversation now, in the order and with the names
-	 * "Choose a login to continue" gives them, the conversation's own marked: what the composer's Login
-	 * page lists. None where the member's pick would not reach the cloud: where the cloud chooses, also
-	 * after a read made while a message was on its way, which has no answer from the cloud to move. */
+	get onClaude(): boolean {
+		return this.#company.conversation(this.#sessionId).get().claude?.runs === true;
+	}
+
 	get logins(): readonly SessionLogin[] {
+		const claude = this.#company.conversation(this.#sessionId).get().claude;
+		return claude?.runs ? this.#claudeSessionLogins(claude) : this.#accountLogins();
+	}
+
+	#claudeSessionLogins(claude: SessionClaude): readonly SessionLogin[] {
+		const logins = this.#claudeLogins;
+		const locale = presentationLocale();
+		const cached = this.#claudeLoginsCache;
+		if (cached && cached.logins === logins && sameSessionClaude(cached.claude, claude) && cached.locale === locale)
+			return cached.list;
+		const usable = (logins ?? []).filter((login) => login.inUse || !login.needsSignIn);
+		const list = usable.length
+			? usable.map((login) => ({
+					connectionId: login.loginId,
+					account: claudeName(login) ?? login.providerAccountEmail ?? t("Your Claude login"),
+					current: login.inUse === true,
+				}))
+			: claude.state === "none"
+				? []
+				: [
+						{
+							connectionId: CLAUDE_PAYER,
+							account: claudeName(claude) ?? claude.email ?? t("Your Claude login"),
+							current: true,
+						},
+					];
+		this.#claudeLoginsCache = { logins, claude, locale, list };
+		return list;
+	}
+
+	#accountLogins(): readonly SessionLogin[] {
 		const observed = this.#observed;
 		if (
 			!observed ||
@@ -647,35 +911,49 @@ export class SessionExecutionView {
 			return [];
 		const available = this.#available();
 		const own = this.#own();
-		return available.map((connectionId) => ({
+		const locale = presentationLocale();
+		const cached = this.#loginsCache;
+		if (
+			cached &&
+			cached.observed === observed &&
+			cached.available === available &&
+			cached.own === own &&
+			cached.locale === locale
+		)
+			return cached.list;
+		const list = available.map((connectionId) => ({
 			connectionId,
 			account: this.#account(observed, connectionId, available),
 			current: connectionId === own,
 		}));
+		this.#loginsCache = { observed, available, own, locale, list };
+		return list;
 	}
 
-	/** No login is picked while a message is on its way, an uncertain retry waits (it keeps its original
-	 * login), a pick or a read is outstanding, or the member can't write here. */
 	get locked(): boolean {
 		const conversation = this.#company.conversation(this.#sessionId).get();
-		return this.#busy || conversation.sending || Boolean(conversation.retrySend) || !this.#canWrite();
+		return (
+			(conversation.claude?.runs ? this.#claudeSwitching : this.#busy) ||
+			conversation.sending ||
+			Boolean(conversation.retrySend) ||
+			!this.#canWrite()
+		);
 	}
 
-	/** Why the last read or pick failed, as the line above the composer says it. */
 	get error(): string | undefined {
-		return this.#error;
+		return this.onClaude ? this.#claudeError : (this.#error ?? this.#claudeError);
 	}
 
-	/** The member's pick from the composer's Login page: one of the logins listed there, never while locked. */
 	async pick(connectionId: string): Promise<void> {
 		if (this.locked || !this.logins.some((login) => login.connectionId === connectionId)) return;
+		if (this.onClaude) {
+			const login = this.#claudeLogins?.find((item) => item.loginId === connectionId);
+			if (login) await this.#useClaude(login);
+			return;
+		}
 		await this.#pick(connectionId);
 	}
 
-	/** The logins a run that stopped at its usage limit may go on with, from its card ("Continue with …"): those the
-	 * Login page lists, less the login that paid for the run, and only those `accepts` takes (a move of a waiting run has
-	 * rules of its own). None unless that login is this member's own: only the member whose login paid chooses where the
-	 * work goes on, and only with their own logins that can pay now. */
 	continueLogins(
 		sponsorBindingId: string | undefined,
 		accepts: (connection: WebMemberConnection) => boolean = () => true,
@@ -687,15 +965,12 @@ export class SessionExecutionView {
 				.map((connection) => connection.connectionId),
 		);
 		if (!paid.size) return [];
-		return this.logins.filter((login) => {
+		return this.#accountLogins().filter((login) => {
 			const connection = connections.find((candidate) => candidate.connectionId === login.connectionId);
 			return !paid.has(login.connectionId) && connection !== undefined && accepts(connection);
 		});
 	}
 
-	/** The member's pick of one of the logins `continueLogins` offers, for this conversation, as the Login page picks
-	 * it. Answers whether the conversation now pays with that login, once the cloud's choice is read again: the
-	 * member's next message here runs on it. */
 	async continueWith(connectionId: string): Promise<boolean> {
 		if (this.locked || !this.logins.some((login) => login.connectionId === connectionId)) return false;
 		if (this.#own() !== connectionId && !(await this.#pick(connectionId))) return false;
@@ -744,14 +1019,12 @@ export class SessionExecutionView {
 		});
 	}
 
-	/** The conversation's own login: the cloud's choice where the cloud chooses, else the one it keeps. */
 	#own(): string | undefined {
 		return this.#serverSelection
 			? this.#serverConnectionId
 			: this.#company.conversation(this.#sessionId).get().executionSponsor?.connectionId;
 	}
 
-	/** A login's name: its account's email, else its number among the logins that can pay. */
 	#account(observed: NativeExecutionConnections, connectionId: string, available: readonly string[]): string {
 		return (
 			observed.connections.find((candidate) => candidate.connectionId === connectionId)?.providerAccountEmail ??
@@ -767,12 +1040,11 @@ export class SessionExecutionView {
 		);
 	}
 
-	/** The member's own pick of a login for this conversation: their permission to pay with it. Answers whether it was
-	 * taken; the cloud's choice has been read again by then. */
 	async #pick(connectionId: string): Promise<boolean> {
 		if (this.#lifetime.signal.aborted || this.#busy || !this.#observed) return false;
 		this.#moved = undefined;
 		if (!this.#serverSelection) {
+			this.#cancelInFlight();
 			let picked = false;
 			try {
 				this.#company.setExecutionSponsor(this.#sessionId, this.#observed, connectionId);
@@ -785,19 +1057,22 @@ export class SessionExecutionView {
 			this.#changed();
 			return picked;
 		}
+		const generation = this.#cancelInFlight();
 		this.#busy = true;
 		this.#render();
 		this.#changed();
 		let picked = false;
 		try {
 			await this.#native.chooseSessionAccount!(this.#sessionId, connectionId, this.#lifetime.signal);
+			if (this.#generation !== generation) return false;
+			invalidateExecutionCache(this.#company, this.#sessionId);
 			picked = true;
 		} catch {
-			this.#error = t("The login could not be chosen. Try again.");
+			if (this.#generation === generation) this.#error = t("The login could not be chosen. Try again.");
 		} finally {
-			this.#busy = false;
+			if (this.#generation === generation) this.#busy = false;
 		}
-		if (this.#lifetime.signal.aborted) return false;
+		if (this.#lifetime.signal.aborted || this.#generation !== generation) return false;
 		if (picked) await this.refresh();
 		else {
 			this.#render();
@@ -808,6 +1083,7 @@ export class SessionExecutionView {
 
 	async #pickAll(fromConnectionId: string, connectionId: string, account: string): Promise<void> {
 		if (this.locked || this.#lifetime.signal.aborted || !this.#native.chooseSessionsAccount) return;
+		const generation = this.#cancelInFlight();
 		this.#busy = true;
 		this.#moved = undefined;
 		this.#render();
@@ -815,12 +1091,14 @@ export class SessionExecutionView {
 		let moved: number | undefined;
 		try {
 			moved = await this.#native.chooseSessionsAccount(fromConnectionId, connectionId, this.#lifetime.signal);
+			if (this.#generation !== generation) return;
+			invalidateExecutionCache(this.#company);
 		} catch {
-			this.#error = t("The chats could not be moved. Try again.");
+			if (this.#generation === generation) this.#error = t("The chats could not be moved. Try again.");
 		} finally {
-			this.#busy = false;
+			if (this.#generation === generation) this.#busy = false;
 		}
-		if (this.#lifetime.signal.aborted) return;
+		if (this.#lifetime.signal.aborted || this.#generation !== generation) return;
 		if (moved === undefined) {
 			this.#render();
 			this.#changed();
@@ -829,7 +1107,7 @@ export class SessionExecutionView {
 		this.#sameLogin = undefined;
 		this.#countedFor = undefined;
 		await this.refresh();
-		if (this.#lifetime.signal.aborted) return;
+		if (this.#lifetime.signal.aborted || this.#busy) return;
 		const login = this.#own();
 		const stuck = login === fromConnectionId;
 		const title =
@@ -861,38 +1139,113 @@ export class SessionExecutionView {
 	}
 
 	#render(): void {
-		if (this.#company.store.get().team?.role === "viewer") {
-			if (this.#renderKey !== "spectator") replace(this.el);
-			this.#renderKey = "spectator";
+		const spectator = this.#company.store.get().team?.role === "viewer";
+		if (spectator) {
+			if (!this.#lastRender?.spectator) replace(this.el);
+			this.#lastRender = {
+				spectator: true,
+				room: this.#room,
+				observed: undefined,
+				error: undefined,
+				selected: undefined,
+				serverConnectionId: undefined,
+				locked: false,
+				canWrite: false,
+				busy: false,
+				sending: false,
+				hasRetry: false,
+				canSend: false,
+				available: [],
+				waiting: undefined,
+				sameLogin: undefined,
+				moved: undefined,
+				claudeOut: undefined,
+				claudeMoved: undefined,
+				claudeSwitching: false,
+				claudeAsk: undefined,
+				claudeLogins: undefined,
+				claude: undefined,
+				refusalShown: false,
+				modelReading: false,
+				locale: presentationLocale(),
+			};
 			return;
 		}
 		const conversation = this.#company.conversation(this.#sessionId).get();
 		const canWrite = this.#canWrite();
 		const selected = conversation.retrySend?.executionSponsor ?? conversation.executionSponsor;
 		const locked = this.locked;
-		const key = JSON.stringify([
-			this.#room,
-			this.#observed,
-			this.#error,
+		const available = this.#available();
+		const waiting = this.#waiting();
+		const canSend = this.canSend;
+		const hasRetry = Boolean(conversation.retrySend);
+		const sending = Boolean(conversation.sending);
+		const claude = conversation.claude?.runs ? conversation.claude : undefined;
+		const refusalShown = conversation.sendError === claudeRefusal() || conversation.sendError === claudeKeyRefusal();
+		const modelReading = !conversation.claude && this.#model?.().reading === true;
+		const error = this.error;
+		const locale = presentationLocale();
+		const prev = this.#lastRender;
+		if (
+			prev &&
+			!prev.spectator &&
+			prev.room === this.#room &&
+			prev.observed === this.#observed &&
+			prev.error === error &&
+			sameSponsor(prev.selected, selected) &&
+			prev.serverConnectionId === this.#serverConnectionId &&
+			prev.locked === locked &&
+			prev.canWrite === canWrite &&
+			prev.busy === this.#busy &&
+			prev.sending === sending &&
+			prev.hasRetry === hasRetry &&
+			prev.canSend === canSend &&
+			prev.available === available &&
+			prev.waiting === waiting &&
+			prev.sameLogin === this.#sameLogin &&
+			prev.moved === this.#moved &&
+			prev.claudeOut === this.#claudeOut &&
+			prev.claudeMoved === this.#claudeMoved &&
+			prev.claudeSwitching === this.#claudeSwitching &&
+			prev.claudeAsk === this.#claudeAsk &&
+			prev.claudeLogins === this.#claudeLogins &&
+			prev.claude === claude &&
+			prev.refusalShown === refusalShown &&
+			prev.modelReading === modelReading &&
+			prev.locale === locale
+		)
+			return;
+		this.#lastRender = {
+			spectator: false,
+			room: this.#room,
+			observed: this.#observed,
+			error,
 			selected,
-			this.#serverConnectionId,
+			serverConnectionId: this.#serverConnectionId,
 			locked,
-			this.#busy,
-			conversation.sending,
-			Boolean(conversation.retrySend),
-			this.canSend,
-			this.#sameLogin,
-			this.#moved,
-			this.#claudeOut,
-			this.#claudeMoved,
-			this.#claudeSwitching,
-		]);
-		if (key === this.#renderKey) return;
-		this.#renderKey = key;
+			canWrite,
+			busy: this.#busy,
+			sending,
+			hasRetry,
+			canSend,
+			available,
+			waiting,
+			sameLogin: this.#sameLogin,
+			moved: this.#moved,
+			claudeOut: this.#claudeOut,
+			claudeMoved: this.#claudeMoved,
+			claudeSwitching: this.#claudeSwitching,
+			claudeAsk: this.#claudeAsk,
+			claudeLogins: this.#claudeLogins,
+			claude,
+			refusalShown,
+			modelReading,
+			locale,
+		};
 
 		replace(
 			this.el,
-			this.#error ? h("p", { class: "muted" }, this.#error) : null,
+			error ? h("p", { class: "muted" }, error) : null,
 			conversation.retrySend
 				? h(
 						"div",
@@ -922,19 +1275,68 @@ export class SessionExecutionView {
 							{ small: true, disabled: conversation.sending || !canWrite },
 						),
 					)
-				: (this.#movedCard() ??
-						(this.#observed && !this.#error && this.canSend && !this.#busy && this.#waiting() !== undefined
+				: claude
+					? this.#claudeLine(claude, refusalShown)
+					: (this.#movedCard() ??
+						(this.#observed && !this.#error && canSend && !this.#busy && waiting !== undefined
 							? this.#usageWall(this.#observed, locked, true)
-							: this.#observed && !this.#error && !this.canSend && !this.#busy
-								? this.#unchosen(this.#available())
-									? this.#choice(this.#observed, !canWrite)
-									: (this.#usageWall(this.#observed, locked, false) ??
-										h("p", { class: "muted" }, this.#unavailableReason(this.#observed)))
+							: this.#observed && !this.#error && !canSend && !this.#busy
+								? modelReading
+									? null
+									: this.#unchosen(available)
+										? this.#choice(this.#observed, !canWrite)
+										: (this.#usageWall(this.#observed, locked, false) ??
+											h("p", { class: "muted" }, this.#unavailableReason(this.#observed)))
 								: this.#claudeCard())),
 		);
 	}
 
-	/** "Choose a login to continue": one button per login of the member's that can pay now. */
+	#claudeLine(claude: SessionClaude, refusalShown: boolean): HTMLElement | null {
+		if (this.#claudeAsk) return this.#claudeCard();
+		if (!claudeCanPay(claude)) {
+			const idle = this.#claudeLogins?.some((login) => login.kind === "api_key") && !this.#claudeInUse();
+			if (refusalShown && !idle) return null;
+			const reason =
+				claude.state === "none"
+					? idle
+						? t(
+								"Your Claude API key is not in use. Press Use this in Settings → AI subscriptions, or choose another model for this conversation.",
+							)
+						: claudeRefusal()
+					: claude.kind === "api_key"
+						? t(
+								"Your Claude API key no longer works. Add a new one in Settings → AI subscriptions, or choose another model for this conversation.",
+							)
+						: claude.email
+							? t(
+									"Claude no longer accepts the sign-in for {email}. Sign in again in Settings → AI subscriptions, or choose another model for this conversation.",
+									{ email: claude.email },
+								)
+							: t(
+									"Claude no longer accepts your sign-in. Sign in again in Settings → AI subscriptions, or choose another model for this conversation.",
+								);
+			return h("p", { class: "muted" }, reason);
+		}
+		const card = this.#claudeCard();
+		if (card || claude.state !== "used_up") return card;
+		if (claude.kind === "api_key") {
+			const held = claudeHold(claude.holdReason, claude.resetsAt);
+			return usageCard(held.title, held.detail, false, []);
+		}
+		return usageCard(
+			claude.resetsAt && Date.parse(claude.resetsAt) > Date.now()
+				? t("Claude is out of usage until {time}", { time: fmtTime(claude.resetsAt) })
+				: t("Claude is out of usage"),
+			t("A message you send now goes on when it resets."),
+			false,
+			[],
+		);
+	}
+
+	#claudeInUse(): boolean {
+		return this.#claudeLogins?.some((login) => login.inUse) === true;
+	}
+
 	#choice(observed: NativeExecutionConnections, disabled: boolean): HTMLElement {
 		const available = this.#available();
 		return h(
@@ -1068,7 +1470,6 @@ export class SessionExecutionView {
 				})
 			: t("ChatGPT no longer accepts this login's sign-in. Sign in again in Settings → AI subscriptions.");
 		if (signIn && signIn.connectionId === own) return signInAgain;
-		// Kept although it cannot pay now (disabled, a new sign-in, its computer recovering).
 		if (own && this.#keeps(own))
 			return t(
 				"This conversation's model account can't be used right now. Check it in Settings → AI subscriptions.",
@@ -1076,17 +1477,29 @@ export class SessionExecutionView {
 		if (signIn) return signInAgain;
 		if (atLimit.length)
 			return t("Your model accounts have reached their usage limits. Sending resumes when an account resets.");
+		const key = this.#claudeLogins?.find((login) => login.kind === "api_key" && !login.needsSignIn);
+		if (key && !this.#claudeInUse())
+			return t(
+				"Your Claude API key is not in use. Press Use this in Settings → AI subscriptions, or connect ChatGPT there.",
+			);
+		if (key?.inUse)
+			return t(
+				"This conversation runs on ChatGPT. Choose Claude as its model to use your API key, or connect ChatGPT in Settings → AI subscriptions.",
+			);
 		return t("Connect a model account in Settings → AI subscriptions to send messages.");
 	}
 
 	dispose(): void {
+		this.#cancelInFlight();
 		this.#lifetime.abort();
-		clearTimeout(this.#refreshTimer);
-		this.#refreshTimer = undefined;
-		this.#request?.abort();
 		this.#usageRequest?.abort();
 		this.#usageRequest = undefined;
+		this.#countRequest?.abort();
+		this.#countRequest = undefined;
 		this.#observed = undefined;
+		this.#availableCache = undefined;
+		this.#loginsCache = undefined;
+		this.#lastRender = undefined;
 		this.el.replaceChildren();
 	}
 }

@@ -119,12 +119,14 @@ describe("the provider revoke calls", () => {
 		expect(github.requests).toEqual([]);
 	});
 	it("closes a disconnected bank's session at Enable Banking, and counts an ended one as already closed", async () => {
-		const closeSession = vi.fn(async () => undefined);
+		const closeSession = vi.fn<() => Promise<"closed" | "already_ended" | undefined>>(async () => "closed");
 		const revoker = new CloudConnectorTokenRevoker({ bank: { closeSession } });
 		await expect(revoker.revoke("bank", { session_id: "session-7f3e", accounts: "[]" }, signal())).resolves.toBe(
 			"revoked",
 		);
 		expect(closeSession).toHaveBeenCalledWith("session-7f3e", expect.any(AbortSignal));
+		closeSession.mockResolvedValueOnce("already_ended");
+		await expect(revoker.revoke("bank", { session_id: "session-7f3e" }, signal())).resolves.toBe("already_invalid");
 		closeSession.mockRejectedValueOnce(new EnableBankingSessionEnded("CLOSED_SESSION"));
 		await expect(revoker.revoke("bank", { session_id: "session-7f3e" }, signal())).resolves.toBe("already_invalid");
 		closeSession.mockRejectedValueOnce(new Error("Enable Banking: secret detail"));

@@ -299,15 +299,17 @@ describe("company machine host: NAS storage checks", () => {
 			const f = await fixture();
 			const [first] = f.machines;
 			f.list(first);
-			// The checks' own bounds (5 s), fired by hand; every other bound as it is.
-			const timeout = AbortSignal.timeout.bind(AbortSignal);
-			const bounds: AbortController[] = [];
-			vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
-				if (ms !== 5000) return timeout(ms);
-				const bound = new AbortController();
-				bounds.push(bound);
-				return bound.signal;
-			});
+			const realSetTimeout = globalThis.setTimeout.bind(globalThis);
+			const bounds: Array<() => void> = [];
+			vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+				callback: (...args: unknown[]) => void,
+				ms?: number,
+				...args: unknown[]
+			) => {
+				if (ms !== 5000) return realSetTimeout(callback, ms, ...args);
+				bounds.push(() => callback(...args));
+				return realSetTimeout(() => {}, 600_000);
+			}) as typeof globalThis.setTimeout);
 			let release = () => {};
 			nas.hang = new Promise<void>((resolve) => {
 				release = resolve;
@@ -315,10 +317,9 @@ describe("company machine host: NAS storage checks", () => {
 			const stop = new AbortController();
 			const hung = f.host.pass(stop.signal);
 			await vi.waitFor(() => expect(nas.active).toBe(1));
-			// The hung check's own bound is the only one so far (SQL's calls have 10 s, the start 300 s).
 			expect(bounds).toHaveLength(1);
 			if (how === "abort") stop.abort(new Error("EXECUTOR_STOPPING"));
-			else bounds[0].abort(new DOMException("The operation was aborted due to timeout", "TimeoutError"));
+			else bounds[0]!();
 			// Its caller leaves; the check itself still runs.
 			expect(await hung).toEqual([
 				{

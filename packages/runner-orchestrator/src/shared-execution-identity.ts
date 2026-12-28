@@ -2,18 +2,10 @@ import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { open, readFile } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
+import { parseRecord, UUID_ANY_CASE_PATTERN } from "@qorpera/contracts";
 import { withTimeoutScope } from "./abort-scope.ts";
 import type { ServiceHttpFetch } from "./http-transport.ts";
 
-/** One member's Compute Identity volume, attached to the execution host at a
- * fixed per-identity mount. The volume carries the capsule master key, the
- * identity marker and the recovery epoch markers written by the login guest;
- * it never carries a provider credential. The execution host reads the key
- * for one run and hands it to that run's native host as a systemd credential.
- * Nothing here initialises an identity: a missing key or marker is a refusal,
- * exactly as the one-run guest bootstrap refuses it outside a login. */
-
-const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const SHA256_PATTERN = /^[0-9a-f]{64}$/;
 const TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 const IDENTITY_SCHEMA = "qorpera.compute-identity-volume/v1";
@@ -31,45 +23,30 @@ export interface SharedExecutionIdentityState {
 }
 
 export interface SharedExecutionIdentityMaterial {
-	/** The 32-byte base64url capsule master key, for one run's native host credential. */
 	masterKey: string;
-	/** The exact bytes the native host expects as its `qorpera-native-identity-epoch` credential. */
 	epochCredential: string;
 	epoch: number;
 	companyId: string;
 }
 
-/** `runId` is the run the identity is read for: with the execution host's own credential (G2-3e) the entry point
- * allows an identity only with a run its adapter holds a live claim on. */
 export type SharedExecutionIdentityAuthority = (
 	computeIdentityId: string,
 	signal: AbortSignal,
 	runId: string,
 ) => Promise<SharedExecutionIdentityState>;
 
-/** Whether an identity's login is kept by the vault (Stateless Compute step 1): then no volume,
- * key or epoch file exists for it on this host, and its run asks the vault for its login. */
 export type SharedExecutionLoginCustody = (
 	computeIdentityId: string,
 	signal: AbortSignal,
 	runId: string,
 ) => Promise<boolean>;
 
-function record(value: unknown, label: string): Record<string, unknown> {
-	if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`${label} is invalid`);
-	return value as Record<string, unknown>;
-}
-
-/** The arguments of an identity read: the identity and the run it is read for, which the execution host's entry
- * point checks and removes (G2-3e). */
 function identityArguments(computeIdentityId: string, runId: string): string {
-	if (!UUID_PATTERN.test(computeIdentityId)) throw new Error("Compute Identity id is invalid");
-	if (!UUID_PATTERN.test(runId)) throw new Error("Run id is invalid");
+	if (!UUID_ANY_CASE_PATTERN.test(computeIdentityId)) throw new Error("Compute Identity id is invalid");
+	if (!UUID_ANY_CASE_PATTERN.test(runId)) throw new Error("Run id is invalid");
 	return JSON.stringify({ p_compute_identity_id: computeIdentityId, p_run_id: runId });
 }
 
-/** The cloud recovery authority for one identity, read through the execution host's entry point: `fetchImplementation`
- * is the service's `executionHostFetch`, which sends it with the host's credential. */
 export function supabaseSharedExecutionIdentityAuthority(
 	supabaseUrl: string,
 	fetchImplementation: ServiceHttpFetch,
@@ -106,7 +83,6 @@ export function supabaseSharedExecutionIdentityAuthority(
 	};
 }
 
-/** Whether the identity's login is in the vault, read as the recovery authority is. */
 export function supabaseSharedExecutionLoginCustody(
 	supabaseUrl: string,
 	fetchImplementation: ServiceHttpFetch,
@@ -146,12 +122,12 @@ export function supabaseSharedExecutionLoginCustody(
 }
 
 export function parseSharedExecutionIdentityState(value: unknown): SharedExecutionIdentityState {
-	const input = record(value, "Identity recovery runtime state");
+	const input = parseRecord(value, "Identity recovery runtime state");
 	if (
 		typeof input.companyId !== "string" ||
-		!UUID_PATTERN.test(input.companyId) ||
+		!UUID_ANY_CASE_PATTERN.test(input.companyId) ||
 		typeof input.computeIdentityId !== "string" ||
-		!UUID_PATTERN.test(input.computeIdentityId) ||
+		!UUID_ANY_CASE_PATTERN.test(input.computeIdentityId) ||
 		!Number.isSafeInteger(input.epoch) ||
 		(input.epoch as number) < 0 ||
 		typeof input.blocked !== "boolean" ||
@@ -173,7 +149,6 @@ function mountPoint(value: string): string {
 	return value.replace(/\\([0-7]{3})/g, (_match, octal: string) => String.fromCharCode(Number.parseInt(octal, 8)));
 }
 
-/** True when `path` is itself a mount point in this mount namespace. */
 export function mountInfoHasMountPoint(mountInfo: string, path: string): boolean {
 	for (const line of mountInfo.split("\n")) {
 		if (!line) continue;
@@ -203,29 +178,22 @@ async function readRootPrivateFile(path: string, maximum: number, label: string,
 }
 
 export interface ReadSharedExecutionIdentityOptions {
-	/** Directory holding one mount per identity: `<identityRoot>/<computeIdentityId>`. */
 	identityRoot: string;
 	computeIdentityId: string;
 	authority: SharedExecutionIdentityAuthority;
-	/** The run the identity is read for (G2-3e). */
 	runId: string;
 	signal: AbortSignal;
 	mountInfoPath?: string;
-	/** Tests only: skip the mount-point requirement on non-Linux hosts. */
+	mountInfo?: string;
 	requireMount?: boolean;
-	/** Owner of the volume files; root in production, the test user in tests. */
 	expectedUid?: number;
 }
 
-/** Verify one identity volume against the current cloud recovery authority and
- * return the material one run's native host receives. Refuses a blocked or
- * fenced identity, a missing or foreign key, and any epoch the volume has not
- * recovered to; it never creates key or marker. */
 export async function readSharedExecutionIdentity(
 	options: ReadSharedExecutionIdentityOptions,
 ): Promise<SharedExecutionIdentityMaterial> {
 	const { computeIdentityId } = options;
-	if (!UUID_PATTERN.test(computeIdentityId)) throw new Error("Compute Identity id is invalid");
+	if (!UUID_ANY_CASE_PATTERN.test(computeIdentityId)) throw new Error("Compute Identity id is invalid");
 	if (!isAbsolute(options.identityRoot) || resolve(options.identityRoot) !== options.identityRoot)
 		throw new Error("Identity root must be an absolute physical path");
 	const volume = join(options.identityRoot, computeIdentityId);
@@ -234,11 +202,11 @@ export async function readSharedExecutionIdentity(
 	if (state.computeIdentityId !== computeIdentityId || state.blocked)
 		throw new Error("Compute Identity is fenced by cloud recovery authority");
 	if (options.requireMount ?? process.platform === "linux") {
-		const mountInfo = await readFile(options.mountInfoPath ?? "/proc/self/mountinfo", "utf-8");
+		const mountInfo = options.mountInfo ?? (await readFile(options.mountInfoPath ?? "/proc/self/mountinfo", "utf-8"));
 		if (!mountInfoHasMountPoint(mountInfo, volume))
 			throw new Error("Compute Identity volume is not a distinct mounted filesystem");
 	}
-	const marker = record(
+	const marker = parseRecord(
 		JSON.parse(
 			await readRootPrivateFile(
 				join(volume, "qorpera-compute-identity.json"),
@@ -275,7 +243,7 @@ export async function readSharedExecutionIdentity(
 	if (state.keySha256 !== null && state.keySha256 !== keySha256)
 		throw new Error("Local identity key differs from cloud recovery history");
 	if (state.epoch > 0) {
-		const recovery = record(
+		const recovery = parseRecord(
 			JSON.parse(
 				await readRootPrivateFile(
 					join(volume, `qorpera-identity-recovery-${state.epoch}.json`),

@@ -10,7 +10,9 @@ import {
 } from "../src/coding-machine.ts";
 import {
 	assertLxdCompanyMachineInstance,
+	COMPANY_MACHINE_QEMU_CONF,
 	type CompanyMachineRequestShape,
+	EARLIER_COMPANY_MACHINE_REQUESTS,
 	type LxdCompanyMachineBinding,
 	lxdCompanyMachineJournalPlan,
 	lxdCompanyMachinePlan,
@@ -182,6 +184,7 @@ describe("company machine plan", () => {
 				"boot.autostart": "false",
 				"limits.cpu": "8",
 				"limits.memory": "34359738368",
+				"raw.qemu.conf": COMPANY_MACHINE_QEMU_CONF,
 				"security.devlxd": "false",
 				"user.qorpera.schema": "qorpera.lxd-company-machine/v2",
 				"user.qorpera.machine_id": id(2),
@@ -210,6 +213,16 @@ describe("company machine plan", () => {
 				},
 			},
 		});
+	});
+
+	it("accepts an instance created under EARLIER_COMPANY_MACHINE_REQUESTS without raw.qemu.conf", () => {
+		const binding = companyMachineBinding();
+		const plan = lxdCompanyMachinePlan(binding);
+		const journal = lxdCompanyMachineJournalPlan(binding);
+		expect(EARLIER_COMPANY_MACHINE_REQUESTS.length).toBeGreaterThanOrEqual(1);
+		const legacyInstance = instance(EARLIER_COMPANY_MACHINE_REQUESTS.at(-1)!(plan.binding, plan.instanceSha256));
+		expect(legacyInstance.config["raw.qemu.conf"]).toBeUndefined();
+		expect(() => journal.assertInstance(legacyInstance, "run")).not.toThrow();
 	});
 
 	it("refuses a v1 binding and v1's repository key: no disk of the node is attached (6e-1)", () => {
@@ -295,8 +308,9 @@ describe("company machine plan", () => {
 		// Its config is its limits, its boot and the binding's markers: no key names a pass, secret or cloud-init.
 		for (const key of Object.keys(request.config))
 			expect(key).toMatch(
-				/^(boot\.(mode|autostart)|limits\.(cpu|memory)|security\.devlxd|user\.qorpera\.[a-z0-9_]+)$/,
+				/^(boot\.(mode|autostart)|limits\.(cpu|memory)|raw\.qemu\.conf|security\.devlxd|user\.qorpera\.[a-z0-9_]+)$/,
 			);
+		expect(request.config["raw.qemu.conf"]).toBe(COMPANY_MACHINE_QEMU_CONF);
 		expect(Object.keys(request.config).filter((key) => /pass|secret|token|credential|cloud-init/i.test(key))).toEqual(
 			[],
 		);

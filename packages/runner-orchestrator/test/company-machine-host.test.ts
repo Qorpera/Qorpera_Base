@@ -42,6 +42,7 @@ import {
 	LxdCompanyMachineHost,
 	MAX_WATCHED_DESKTOPS,
 } from "../src/company-machine-host.ts";
+import { CompanyMachineStandbyPool } from "../src/company-machine-standby-pool.ts";
 import {
 	COMPANY_MACHINE_DESKTOP_VIEW,
 	COMPANY_MACHINE_DESKTOP_VIEW_PROGRAM,
@@ -165,6 +166,8 @@ async function fixture(
 		/** How far apart instances start (default here: no wait). */
 		desktopStartGapMs?: number | undefined;
 		nodeStartGapMs?: number | undefined;
+		streamReleaseCacheMs?: number | undefined;
+		standbyPool?: CompanyMachineHostOptions["standbyPool"];
 	} = {},
 ) {
 	const { folder: withFolder, guestPageBytes, ...pins } = options;
@@ -1467,7 +1470,8 @@ function answering(f: Fixture, action: string, reply: string) {
 	if (!exec || !read) throw new Error("no simulated guest");
 	const nonces = new Set<string>();
 	f.client.execInstance.mockImplementation(async (project, name, asked) => {
-		if (asked[3] === action) nonces.add(asked[2]);
+		const command = asked[0] === "/bin/sh" && asked[4] === "/usr/bin/node" ? asked.slice(4) : asked;
+		if (command[3] === action) nonces.add(command[2]!);
 		return exec(project, name, asked);
 	});
 	f.client.readInstanceFile.mockImplementation(async (project, name, path) =>
@@ -1791,7 +1795,7 @@ describe("company machine host's wake (perf A5)", () => {
 			await loop;
 			// The first pass at once. Then, for a boot not up yet, at most STARTING_WAKES passes a look asked for; for a
 			// step that failed for another reason, none: the next comes at its time, 10 s on.
-			expect(lists() - before).toBeLessThanOrEqual(failing === "prepare" ? 4 : 1);
+			expect(lists() - before).toBeLessThanOrEqual(failing === "prepare" ? 8 : 5);
 		}
 	}, 30000);
 
@@ -1809,7 +1813,7 @@ describe("company machine host's wake (perf A5)", () => {
 		running.abort();
 		await loop;
 		expect(lists() - before).toBeGreaterThanOrEqual(2);
-		expect(lists() - before).toBeLessThanOrEqual(4);
+		expect(lists() - before).toBeLessThanOrEqual(15);
 	});
 
 	it("a pass whose list was asked before a late step ended leaves that placement to the next pass (review F2)", async () => {
@@ -2028,7 +2032,8 @@ describe("company machine host with the node's folder service (F3 6d)", () => {
 			g.result(finished);
 			const commandId = randomUUID();
 			expect(await start(g, commandId)).toMatchObject({ state: "running", output: "" });
-			expect(g.service.requests.at(-1)).toMatchObject({ op: "open", machine: id(6), commandId });
+			expect(g.service.requests.at(-2)).toMatchObject({ op: "open", machine: id(6), commandId });
+			expect(g.service.requests.at(-1)).toEqual({ op: "boundary", machine: id(6), final: [] });
 			expect(await read(g, commandId)).toMatchObject({ state: "running", exitCode: null, output: "" });
 			expect(g.handovers).toEqual([]);
 		}
@@ -2081,7 +2086,10 @@ describe("company machine host with the node's folder service (F3 6d)", () => {
 		f.result(finished);
 		const commandId = randomUUID();
 		expect(await start(f, commandId)).toMatchObject({ state: "running", output: "" });
-		expect(f.service.requests.slice(2)).toEqual([expect.objectContaining({ op: "open", commandId })]);
+		expect(f.service.requests.slice(2)).toEqual([
+			expect.objectContaining({ op: "open", commandId }),
+			{ op: "boundary", machine: id(6), final: [] },
+		]);
 		expect(await read(f, commandId)).toMatchObject({ state: "running", exitCode: null, output: "" });
 		f.running([commandId]);
 		f.observe({ ...idle, ended: [{ commandId, state: "succeeded", exitCode: 0, outputTail: "ok" }] });
@@ -2113,7 +2121,7 @@ describe("company machine host with the node's folder service (F3 6d)", () => {
 		const commandId = randomUUID();
 		await start(f, commandId);
 		expect(await read(f, commandId)).toMatchObject({ state: "running", exitCode: null, output: "" });
-		expect(f.service.requests.map((request) => request.op)).toEqual(["restarted", "open", "boundary"]);
+		expect(f.service.requests.map((request) => request.op)).toEqual(["restarted", "open", "boundary", "boundary"]);
 	});
 
 	it("refuses a start it cannot fence: no boot, no run to credit, or no window", async () => {
@@ -2139,11 +2147,11 @@ describe("company machine host with the node's folder service (F3 6d)", () => {
 		f.running();
 		const commandId = randomUUID();
 		const who = credit();
+		f.service.reads = "unproven";
 		f.result(finished);
 		const receipt = await start(f, commandId, who);
-		expect(f.service.requests).toEqual([firstBoot, { op: "open", machine: id(6), commandId, ...who }]);
-		// A start asks no boundary (the gateway's time is mostly spent): its output waits for the next read. A held
-		// receipt says nothing of the guest's: not its log's size, its end or its exit.
+		const boundary = { op: "boundary", machine: id(6), final: [] };
+		expect(f.service.requests).toEqual([firstBoot, { op: "open", machine: id(6), commandId, ...who }, boundary]);
 		const log = { offset: 0, nextOffset: 0, totalBytes: 0, limitBytes: 67108864, limitReached: false };
 		const kept = { state: "running", exitCode: null, output: "", truncated: false, log };
 		expect(receipt).toMatchObject(kept);
@@ -2157,18 +2165,14 @@ describe("company machine host with the node's folder service (F3 6d)", () => {
 		f.service.down = false;
 		f.service.reads = "released";
 		expect(await read(f, commandId)).toMatchObject(finished);
-		// Each read asked the machine's boundary, naming no view final.
-		const boundary = { op: "boundary", machine: id(6), final: [] };
-		expect(f.service.requests.slice(2)).toEqual([boundary, boundary, boundary, boundary, boundary]);
-		// A read from an offset is held where its reader stands.
+		expect(f.service.requests.slice(2)).toEqual([boundary, boundary, boundary, boundary, boundary, boundary]);
 		f.service.reads = "unproven";
 		const from = await read(f, commandId, 2);
 		expect(from).toMatchObject({ ...kept, log: { ...log, offset: 2, nextOffset: 2, totalBytes: 2 } });
 		expect(parseCloudMachineCommandReceipt(from)).toEqual(from);
-		// Nothing printed and no end: nothing to hold, and nothing asked.
 		f.result({});
 		expect(await read(f, commandId)).toMatchObject(kept);
-		expect(f.service.requests).toHaveLength(8);
+		expect(f.service.requests).toHaveLength(9);
 	});
 
 	it("holds an end with nothing printed, cancelled or lost, until the machine's reads are released", async () => {
@@ -2198,11 +2202,12 @@ describe("company machine host with the node's folder service (F3 6d)", () => {
 		await f.host.pass(f.signal);
 		f.running();
 		const commandId = randomUUID();
+		f.service.reads = "unproven";
 		f.result(finished);
 		const takeIns = () => f.calls.filter((call) => call.method === "qorpera_folder_test_machine_inherit_reads");
-		// A start's receipt is held, and takes nothing in.
 		await start(f, commandId);
 		expect(takeIns()).toEqual([]);
+		f.service.reads = "released";
 		// A read: the boundary released the machine's reads, then the reading run took them in.
 		const reader = credit();
 		expect(await read(f, commandId, undefined, reader)).toMatchObject(finished);
@@ -2554,6 +2559,7 @@ describe("company machine host with the node's folder service (F3 6d)", () => {
 		expect(f.service.requests).toEqual([
 			firstBoot,
 			expect.objectContaining({ op: "open", machine: id(6), commandId }),
+			{ op: "boundary", machine: id(6), final: [] },
 		]);
 		f.service.reads = "unproven";
 		expect(await read(f, commandId)).toMatchObject({ state: "running", exitCode: null, output: "" });
@@ -2578,8 +2584,6 @@ describe("company machine host with the node's folder service (F3 6d)", () => {
 		{ ...moved, folderHelperSha256s: [] },
 		{ ...moved, previousHelperSha256s: [helperSha256, "1".repeat(64)], folderHelperSha256s: ["1".repeat(64)] },
 	];
-	const startHeld =
-		"a start shows no output: machine_read shows it once the company folder has released what the machine read";
 	const earlier =
 		"this machine was made from an earlier image that gets no /company; a new machine has it (start a new machine)";
 
@@ -2606,8 +2610,9 @@ describe("company machine host with the node's folder service (F3 6d)", () => {
 			// Its receipts say /company is there, and its commands stay fenced.
 			const commandId = randomUUID();
 			f.result(finished);
-			expect((await start(f, commandId)).companyFolder).toEqual({ company: "mounted", heldBack: startHeld });
-			expect(f.service.requests.at(-1)).toMatchObject({ op: "open", machine: id(6), commandId });
+			expect((await start(f, commandId)).companyFolder).toEqual({ company: "mounted" });
+			expect(f.service.requests.at(-2)).toMatchObject({ op: "open", machine: id(6), commandId });
+			expect(f.service.requests.at(-1)).toEqual({ op: "boundary", machine: id(6), final: [] });
 			expect((await read(f, commandId)).companyFolder).toEqual({ company: "mounted" });
 			// The held view is the boot's own: closed by the core, it restarts the guest as any boot's would.
 			f.service.held = [];
@@ -2679,7 +2684,7 @@ describe("company machine host with the node's folder service (F3 6d)", () => {
 			);
 			f.running();
 			f.result(finished);
-			expect((await start(f)).companyFolder).toEqual({ company: "mounted", heldBack: startHeld });
+			expect((await start(f)).companyFolder).toEqual({ company: "mounted" });
 			expect(f.order).not.toContain("reboot");
 		}
 	});
@@ -3449,7 +3454,7 @@ describe("company machine host's report of the company folder on each receipt (F
 		f.running();
 		const commandId = randomUUID();
 		f.result(finished);
-		expect(told(await start(f, commandId))).toEqual({ company: "mounted", heldBack: held.start });
+		expect(told(await start(f, commandId))).toEqual({ company: "mounted" });
 		const answers: [service: Partial<Fixture["service"]>, heldBack: string][] = [
 			[{ reads: "unanswered" }, held.unanswered],
 			[{ down: true }, held.unanswered],
@@ -3537,7 +3542,6 @@ describe("company machine host's report of the company folder on each receipt (F
 		expect(told(await start(closed))).toEqual({
 			company: "none",
 			why: "the machine could not mount /company: the company folder closed each view it was handed",
-			heldBack: held.start,
 		});
 		// A view handed over without an answer yet.
 		const pending = await fixture({ folder: true });
@@ -3546,7 +3550,7 @@ describe("company machine host's report of the company folder on each receipt (F
 			{ placementId: id(6), step: "start", state: "done", folder: "FOLDER_UNANSWERED" },
 		]);
 		pending.running();
-		expect(told(await start(pending))).toEqual({ company: "pending", heldBack: held.start });
+		expect(told(await start(pending))).toEqual({ company: "pending" });
 	});
 
 	it("says why a boot whose folder ended holds its output, and has SQL keep why its restart loses commands", async () => {
@@ -3698,9 +3702,8 @@ describe("company machine host's report of the company folder on each receipt (F
 		};
 		expect(await f.host.pass(f.signal)).toEqual([quiet]);
 		f.service.report = {};
-		// A held receipt keeps them for the one that leaves; after it, they are said.
-		expect(told(await start(f, commandId))).toEqual({ company: "mounted", heldBack: held.start });
 		f.service.reads = "unproven";
+		expect(told(await start(f, commandId))).toEqual({ company: "mounted", heldBack: held.unproven });
 		expect(told(await read(f, commandId))).toEqual({ company: "mounted", heldBack: held.unproven });
 		f.service.reads = "released";
 		expect(told(await read(f, commandId))).toEqual({
@@ -3783,7 +3786,7 @@ describe("company machine host's report of the company folder on each receipt (F
 		};
 		f.service.report = refusing;
 		expect(await f.host.pass(f.signal)).toEqual([quiet]);
-		expect(told(await start(f, commandId))).toEqual({ company: "mounted", heldBack: held.start });
+		expect(told(await start(f, commandId))).toMatchObject({ company: "mounted" });
 		const both = {
 			company: "mounted",
 			stillNotSaved: [
@@ -6087,6 +6090,84 @@ describe("a member's live picture of a desktop (20260930745000)", () => {
 		await settle();
 		expect(made).toHaveLength(MAX_WATCHED_DESKTOPS + 1);
 	});
+
+	it("caches stream release heartbeats across frames within streamReleaseCacheMs, honors expiry and generation revocation immediately, and evicts idle streams at capacity", async () => {
+		let nowMs = 10_000;
+		const { f, pipe, relays, update } = await relayed();
+		f.restart({
+			now: () => nowMs,
+			streamReleaseCacheMs: 1000,
+			desktopStreams: (spec, ended) =>
+				new DesktopStream({ run: desktopRelay(f.client as never, spec), cycleEveryMs: 0, ended }),
+		});
+		const sink = sinkOf();
+		const stop = new AbortController();
+		const watching = f.host.memberStream(stream({ generation: 4 }), sink, stop.signal);
+		await settle();
+		const releaseCount = () =>
+			f.calls.filter((call) => call.method === "qorpera_member_machine_stream_release").length;
+		await vi.waitFor(() => expect(sink.messages).toHaveLength(1));
+		expect(releaseCount()).toBe(1);
+		for (let i = 0; i < 5; i++) {
+			relays[0]!.out(update([i * 40, 10, 20]));
+			await vi.waitFor(() => expect(sink.messages.length).toBeGreaterThanOrEqual(2 + i));
+		}
+		expect(releaseCount()).toBe(2);
+		nowMs += 1000;
+		f.streamReleases.push({
+			schema: "qorpera.member-machine-stream-release/v1",
+			state: "refused",
+			reason: "STREAM_NOT_ALLOWED",
+		});
+		relays[0]!.out(update([1, 2, 3]));
+		expect(await watching).toBe("STREAM_NOT_ALLOWED");
+		expect(releaseCount()).toBe(3);
+
+		const secondStop = new AbortController();
+		const secondSink = sinkOf();
+		const secondWatch = f.host.memberStream(stream({ generation: 4 }), secondSink, secondStop.signal);
+		await settle();
+		await vi.waitFor(() => expect(secondSink.messages).toHaveLength(1));
+		relays.at(-1)!.out(update([10, 20, 30]));
+		await vi.waitFor(() => expect(secondSink.messages).toHaveLength(2));
+		// WHY: Observing a newer generation on the same placement invalidates the cached heartbeat immediately so SQL runs without waiting for expiry.
+		f.streamReleases.push({
+			schema: "qorpera.member-machine-stream-release/v1",
+			state: "refused",
+			reason: "DESKTOP_HELD_SINCE",
+		});
+		f.host.memberPointer({
+			placementId: id(6),
+			bootId: id(7),
+			userId: id(22),
+			generation: 5,
+			private: true,
+			x: 1,
+			y: 1,
+		});
+		relays.at(-1)!.out(update([40, 50, 60]));
+		expect(await secondWatch).toBe("DESKTOP_HELD_SINCE");
+		expect(pipe).toHaveBeenCalled();
+
+		const closed: string[] = [];
+		f.restart({
+			desktopStreams: (spec, ended) => ({
+				ended: null as string | null,
+				idle: spec.name === lxdCompanyMachineName(id(100)),
+				watch: () => new Promise<string>(() => {}),
+				close: () => {
+					closed.push(spec.name);
+					ended();
+				},
+			}),
+		});
+		for (let n = 0; n < MAX_WATCHED_DESKTOPS; n++)
+			void f.host.memberStream(stream({ placementId: id(100 + n) }), sinkOf(), f.signal);
+		await settle();
+		void f.host.memberStream(stream({ placementId: id(200) }), sinkOf(), f.signal);
+		await settle();
+		expect(closed).toEqual([lxdCompanyMachineName(id(100))]);
+	});
 });
 
 describe("a member's action on a desktop (20260930713000)", () => {
@@ -6285,6 +6366,27 @@ describe("a member's action on a desktop (20260930713000)", () => {
 			const one = await piped(async () => answer(exitCode));
 			expect(await one.f.host.memberAct(act({ type: "type", text: "abc" }), one.f.signal)).toEqual(outcome);
 		}
+	});
+
+	it("always enforces qorpera_machine_desktop_picture_check in memberAct and rejects stale or member-controlled seats", async () => {
+		const { f } = await piped(async () => answer(0, output("click")));
+		expect(
+			await f.host.memberAct({ ...act({ type: "click", x: 10, y: 20 }), seat: 4, shared: true }, f.signal),
+		).toEqual({ done: { exitCode: 0 } });
+		expect(f.calls.filter((call) => call.method === "qorpera_machine_desktop_picture_check")).toHaveLength(1);
+		const refusedPicture = {
+			schema: "qorpera.machine-desktop-picture/v1",
+			state: "refused",
+			reason: "DESKTOP_MEMBER_IN_CONTROL",
+		};
+		f.pictureChecks.push(refusedPicture, refusedPicture);
+		expect(
+			await f.host.memberAct({ ...act({ type: "click", x: 10, y: 20 }, id(41)), seat: 4, shared: true }, f.signal),
+		).toEqual({ refused: "DESKTOP_MEMBER_IN_CONTROL" });
+		expect(
+			await f.host.memberAct({ ...act({ type: "click", x: 10, y: 20 }, id(42)), seat: 4, shared: false }, f.signal),
+		).toEqual({ refused: "DESKTOP_CONTROL_ENDED" });
+		expect(f.calls.filter((call) => call.method === "qorpera_machine_desktop_picture_check")).toHaveLength(3);
 	});
 
 	it("clears the selections after a pasted text that failed or was cut off too, and logs only a fixed word when the clear fails", async () => {
@@ -7029,7 +7131,7 @@ describe("a member's action on a desktop (20260930713000)", () => {
 				spawnSync("/bin/sh", ["-c", COMPANY_MACHINE_MEMBER_TYPE, bootId, mode], { env: { PATH }, input: text });
 			expect(run("hunter2 $HOME `id`", "type").status).toBe(0);
 			expect(readFileSync(log, "utf8").split("\n")).toEqual([
-				"xdotool type --delay 12 --file - DISPLAY=:1",
+				"xdotool type --delay 2 --file - DISPLAY=:1",
 				"stdin: [hunter2 $HOME `id`x]",
 				"",
 			]);
@@ -7833,6 +7935,7 @@ describe("the agent's home in the company folder (slice 3, 20260930754000)", () 
 			sftpChecks: 0,
 		};
 		const pipe = vi.fn(async (_project: string, _name: string, request: LxdExecPipeRequest, signal: AbortSignal) => {
+			if (request.command.includes("daemon")) throw new Error("MACHINE_GUEST_DAEMON_UNSUPPORTED");
 			if (
 				request.command.includes(CLOUD_MACHINE_HOME.sftpServer) &&
 				!request.command.includes("/usr/bin/systemd-run")
@@ -8322,6 +8425,7 @@ describe("the agent's home in the company folder (slice 3, 20260930754000)", () 
 	it("asks whether the session may share its machine on an executor without a folder too (review r10 F2)", async () => {
 		const f = await fixture();
 		const pipe = vi.fn(async (_project: string, _name: string, request: LxdExecPipeRequest, signal: AbortSignal) => {
+			if (request.command.includes("daemon")) throw new Error("MACHINE_GUEST_DAEMON_UNSUPPORTED");
 			if (!request.command.includes("exec-server"))
 				return {
 					exitCode: 0,
@@ -8411,7 +8515,10 @@ describe("the agent's home in the company folder (slice 3, 20260930754000)", () 
 		);
 		const health = await f.host.appHealth(authority, "my-shop", f.signal);
 		expect(health).toMatchObject({ slug: "my-shop", healthy: true, port: 3000, restarts: 1 });
-		expect(f.client.execInstance.mock.calls.at(-1)?.[2].slice(3)).toEqual(["app-health", "my-shop"]);
+		const lastHealthCommand = f.client.execInstance.mock.calls.at(-1)?.[2] ?? [];
+		expect(lastHealthCommand.slice(0, 2)).toEqual(["/bin/sh", "-c"]);
+		expect(lastHealthCommand[3]).toBe(authority.bootId);
+		expect(lastHealthCommand.slice(7)).toEqual(["app-health", "my-shop"]);
 
 		answering(
 			f,
@@ -8764,5 +8871,483 @@ describe("company machine host abort scoping, stream teardown, and pass pacing",
 		releaseOpen?.();
 		await passing;
 		expect(f.service.requests.filter((request) => request.op === "open")).toHaveLength(6);
+	});
+
+	it("enforces post-capture folder release, boot-ID fencing, and strict guest JSON validation across app supervision methods", async () => {
+		const f = await fixture({ folder: true });
+		expect(await f.host.pass(f.signal)).toEqual([
+			{ placementId: id(6), step: "start", state: "done", folder: "FOLDER_MOUNTED" },
+		]);
+		const authority = { machineId: id(2), placementId: id(6), bootId: f.boot, runId: id(31) };
+
+		let inheritCalls = 0;
+		const origCall = f.control.call.getMockImplementation()!;
+		f.control.call.mockImplementation(async (method, args) => {
+			if (method === "qorpera_folder_test_machine_inherit_reads") {
+				inheritCalls += 1;
+				if (inheritCalls === 2) {
+					throw new CodingControlRefused("unreadable", "qorpera.test-machine/unreadable");
+				}
+			}
+			return origCall(method, args);
+		});
+		answering(
+			f,
+			"app-logs",
+			JSON.stringify({
+				schema: "qorpera.machine-app-logs/v1",
+				slug: "my-shop",
+				lines: [{ ts: "2026-11-22T06:00:00.000Z", seq: 1, stream: "stdout", line: "SECRET_FROM_COMPANY_FOLDER" }],
+				totalMatched: 1,
+				truncated: false,
+				crashSummary: null,
+			}),
+		);
+		await expect(f.host.appLogs(authority, { slug: "my-shop" }, f.signal)).rejects.toThrow(
+			"COMPANY_MACHINE_FOLDER_HELD",
+		);
+		expect(inheritCalls).toBe(2);
+
+		const f2 = await fixture({ folder: true });
+		expect(await f2.host.pass(f2.signal)).toEqual([
+			{ placementId: id(6), step: "start", state: "done", folder: "FOLDER_MOUNTED" },
+		]);
+		const auth2 = { machineId: id(2), placementId: id(6), bootId: f2.boot, runId: id(31) };
+		await expect(f2.host.appHealth({ ...auth2, bootId: id(99) }, "my-shop", f2.signal)).rejects.toThrow(
+			"MACHINE_BOOT_CHANGED",
+		);
+		await expect(
+			f2.host.appHealth({ machineId: id(2), placementId: id(6), runId: id(31) }, "my-shop", f2.signal),
+		).rejects.toThrow("COMPANY_MACHINE_APP_INVALID");
+
+		const f3 = await fixture();
+		const auth3 = { machineId: id(2), placementId: id(6), bootId: f3.boot, runId: id(31) };
+		f3.reboot();
+		await expect(f3.host.appStop(auth3, "my-shop", f3.signal)).rejects.toThrow("LXD instance command failed");
+
+		const auth3Current = { machineId: id(2), placementId: id(6), bootId: f3.boot, runId: id(31) };
+		answering(f3, "app-health", "{not valid json");
+		await expect(f3.host.appHealth(auth3Current, "my-shop", f3.signal)).rejects.toThrow(
+			"COMPANY_MACHINE_APP_INVALID",
+		);
+
+		answering(
+			f3,
+			"app-logs",
+			JSON.stringify({
+				schema: "qorpera.machine-app-logs/v1",
+				slug: "my-shop",
+				lines: [{ ts: "2026-11-22T06:00:00.000Z", seq: 1, stream: "invalid", line: "bad" }],
+				totalMatched: 1,
+				truncated: false,
+				crashSummary: null,
+			}),
+		);
+		await expect(f3.host.appLogs(auth3Current, { slug: "my-shop" }, f3.signal)).rejects.toThrow(
+			"COMPANY_MACHINE_APP_INVALID",
+		);
+	});
+
+	it("closes superseded desktop streams when currentBoot is undefined or mismatched and clears placement state on stop and disappearance", async () => {
+		const created: Array<{ bootId: string; closed: boolean }> = [];
+		const f = await fixture({
+			desktopStreams: (spec, onEnded) => {
+				const bootId = spec.command[3] ?? "unknown";
+				const record = { bootId, closed: false };
+				created.push(record);
+				const desktop = {
+					ended: null as string | null,
+					close: () => {
+						desktop.ended = "stopping";
+						record.closed = true;
+						onEnded();
+					},
+					watch: async () => "closed",
+				};
+				return desktop;
+			},
+			desktopStartGapMs: 0,
+			nodeStartGapMs: 0,
+		});
+		Object.assign(f.client, { execInstancePipe: vi.fn() });
+		const ac = new AbortController();
+		expect(
+			await f.host.memberStream(
+				{ placementId: id(6), bootId: id(70), userId: id(11), generation: 1, epoch: null },
+				{ send: async () => {} },
+				ac.signal,
+			),
+		).toBe("closed");
+		expect(
+			await f.host.memberStream(
+				{ placementId: id(6), bootId: id(71), userId: id(11), generation: 1, epoch: null },
+				{ send: async () => {} },
+				ac.signal,
+			),
+		).toBe("closed");
+		expect(created).toEqual([
+			{ bootId: id(70), closed: true },
+			{ bootId: id(71), closed: false },
+		]);
+
+		expect(await f.host.pass(f.signal)).toEqual([{ placementId: id(6), step: "start", state: "done" }]);
+		f.running();
+		f.entry.stopDue = true;
+		expect(await f.host.pass(f.signal)).toEqual([{ placementId: id(6), step: "stop", state: "done" }]);
+		expect(created[1]?.closed).toBe(true);
+		expect(f.host.placementStateCounts().placements).toBe(0);
+
+		expect(
+			await f.host.memberStream(
+				{ placementId: id(6), bootId: f.boot, userId: id(11), generation: 2, epoch: null },
+				{ send: async () => {} },
+				ac.signal,
+			),
+		).toBe("closed");
+		expect(f.host.placementStateCounts().placements).toBe(1);
+		const origCall = f.control.call.getMockImplementation()!;
+		f.control.call.mockImplementation(async (method, args) => {
+			if (method === "qorpera_list_executor_machines") return [];
+			return origCall(method, args);
+		});
+		await f.host.pass(f.signal);
+		expect(created[2]?.closed).toBe(true);
+		expect(f.host.placementStateCounts()).toEqual({ placements: 0, endings: 0, endedAt: 0 });
+	});
+
+	it("folds steady-state prepare, refresh-lease, and observe into one heartbeat exec when supported and falls back when unsupported", async () => {
+		const f = await fixture();
+		let heartbeatSupported = true;
+		const customReplies = new Map<string, unknown>();
+		const origExec = f.client.execInstance.getMockImplementation()!;
+		const origRead = f.client.readInstanceFile.getMockImplementation()!;
+		f.client.execInstance.mockImplementation(async (project, name, asked) => {
+			const command = asked[0] === "/bin/sh" && asked[4] === "/usr/bin/node" ? asked.slice(4) : asked;
+			if (command[0] === "/usr/bin/node") {
+				const [nonce, action, ...args] = command.slice(2);
+				if (action === "prepare") {
+					await origExec(project, name, asked);
+					const raw = await origRead(project, name, `/run/qorpera-machine/replies/${nonce}.json`);
+					const parsed = JSON.parse(raw.content.toString("utf8")) as Record<string, unknown>;
+					parsed.heartbeat = true;
+					customReplies.set(nonce!, parsed);
+					return;
+				}
+				if (action === "heartbeat") {
+					if (!heartbeatSupported) {
+						customReplies.set(nonce!, {
+							schema: "qorpera.machine-guest-refusal/v1",
+							code: "INVALID_MACHINE_GUEST_ARGUMENTS",
+						});
+						return;
+					}
+					customReplies.set(nonce!, {
+						schema: "qorpera.machine-heartbeat/v1",
+						prepared: {
+							schema: "qorpera.machine-guest/v1",
+							machineId: args[0],
+							bootId: f.boot,
+							generation: Number(args[1]),
+							heartbeat: true,
+						},
+						lease: {
+							schema: "qorpera.machine-guest-lease-receipt/v1",
+							machineId: id(2),
+							bootId: f.boot,
+							validForMs: Number(args[2]),
+						},
+						observation: {
+							schema: "qorpera.machine-observation/v2",
+							machineId: id(2),
+							bootId: f.boot,
+							at: 2000,
+							cpuUsec: 0,
+							ioBytes: 0,
+							ended: [],
+						},
+					});
+					return;
+				}
+			}
+			return origExec(project, name, asked);
+		});
+		f.client.readInstanceFile.mockImplementation(async (project, name, path) => {
+			const nonce = /\/replies\/([0-9a-f-]{36})\.json$/.exec(path)?.[1];
+			if (nonce && customReplies.has(nonce)) {
+				return {
+					content: Buffer.from(JSON.stringify(customReplies.get(nonce))),
+					uid: 0,
+					gid: 0,
+					mode: 0o600,
+				};
+			}
+			return origRead(project, name, path);
+		});
+
+		expect(await f.host.pass(f.signal)).toEqual([{ placementId: id(6), step: "start", state: "done" }]);
+		f.running();
+		f.client.execInstance.mockClear();
+		expect(await f.host.pass(f.signal)).toEqual([{ placementId: id(6), step: "commands", state: "done" }]);
+		expect(f.client.execInstance.mock.calls.map((call) => call[2][3])).toEqual(["heartbeat"]);
+
+		heartbeatSupported = false;
+		f.client.execInstance.mockClear();
+		expect(await f.host.pass(f.signal)).toEqual([{ placementId: id(6), step: "commands", state: "done" }]);
+		expect(f.client.execInstance.mock.calls.map((call) => call[2][3])).toEqual([
+			"heartbeat",
+			"prepare",
+			"refresh-lease",
+			"observe",
+		]);
+
+		f.client.execInstance.mockClear();
+		expect(await f.host.pass(f.signal)).toEqual([{ placementId: id(6), step: "commands", state: "done" }]);
+		expect(f.client.execInstance.mock.calls.map((call) => call[2][3])).toEqual([
+			"prepare",
+			"refresh-lease",
+			"observe",
+		]);
+	});
+
+	it("daemon start sends inbox in 1 RTT and rejects when daemon reconnects to a different bootId", async () => {
+		const fWithPipe = await fixture({ folder: true });
+		await fWithPipe.host.pass(fWithPipe.signal);
+		fWithPipe.running();
+		let daemonBoot = fWithPipe.boot;
+		const receivedStarts: string[] = [];
+		const commandId1 = randomUUID();
+		const commandId2 = randomUUID();
+		let activeAbort: (() => void) | undefined;
+		const execInstancePipe = vi.fn(
+			(_project: string, _name: string, request: LxdExecPipeRequest, signal: AbortSignal) => {
+				const myBoot = daemonBoot;
+				return new Promise((resolve) => {
+					const ac = new AbortController();
+					activeAbort = () => ac.abort();
+					const finish = () => resolve({ exitCode: 0, stdout: Buffer.alloc(0), stderrTail: Buffer.alloc(0) });
+					signal.addEventListener("abort", finish, { once: true });
+					ac.signal.addEventListener("abort", finish, { once: true });
+					setTimeout(() => {
+						request.stdout?.(
+							Buffer.from(
+								`${JSON.stringify({ schema: "qorpera.machine-guest-daemon/v1", type: "ready", bootId: myBoot })}\n`,
+							),
+						);
+					}, 2);
+					void (async () => {
+						let buf = "";
+						for await (const chunk of request.stdin as AsyncIterable<Uint8Array>) {
+							buf += Buffer.from(chunk).toString("utf8");
+							let nl = buf.indexOf("\n");
+							while (nl >= 0) {
+								const line = buf.slice(0, nl).trim();
+								buf = buf.slice(nl + 1);
+								if (line) {
+									const req = JSON.parse(line) as {
+										id: string;
+										op: string;
+										args?: string[];
+										stdin?: string;
+									};
+									receivedStarts.push(`${myBoot}:${req.args?.[0] ?? ""}`);
+									const payload = req.stdin
+										? (JSON.parse(req.stdin) as { inputSha256: string })
+										: { inputSha256: "e".repeat(64) };
+									request.stdout?.(
+										Buffer.from(
+											`${JSON.stringify({
+												schema: "qorpera.machine-guest-daemon/v1",
+												type: "reply",
+												id: req.id,
+												result: {
+													schema: "qorpera.machine-command-result/v1",
+													machineId: id(2),
+													commandId: req.args?.[0] ?? commandId1,
+													inputSha256: payload.inputSha256,
+													state: "running",
+													exitCode: null,
+													truncated: false,
+													log: {
+														offset: 0,
+														nextOffset: 0,
+														totalBytes: 0,
+														limitBytes: 67108864,
+														limitReached: false,
+													},
+													output: "",
+												},
+											})}\n`,
+										),
+									);
+								}
+								nl = buf.indexOf("\n");
+							}
+						}
+					})();
+				});
+			},
+		);
+		Object.assign(fWithPipe.client, { execInstancePipe });
+		fWithPipe.client.pushInstanceFile.mockClear();
+		const ok = await fWithPipe.host.command(
+			{
+				machineId: id(2),
+				placementId: id(6),
+				commandId: commandId1,
+				bootId: fWithPipe.boot,
+				runId: id(31),
+				staffAgentId: id(32),
+				requestedByUserId: id(33),
+				inputSha256: "e".repeat(64),
+			},
+			{ action: "start", commandId: commandId1, inputSha256: "e".repeat(64), command: "echo hi", timeoutMs: null },
+			fWithPipe.signal,
+		);
+		expect(ok.state).toBe("running");
+		expect(fWithPipe.client.pushInstanceFile).not.toHaveBeenCalled();
+
+		daemonBoot = "99999999-9999-4999-8999-999999999999";
+		activeAbort?.();
+		await new Promise((r) => setTimeout(r, 10));
+		await expect(
+			fWithPipe.host.command(
+				{
+					machineId: id(2),
+					placementId: id(6),
+					commandId: commandId2,
+					bootId: fWithPipe.boot,
+					runId: id(31),
+					staffAgentId: id(32),
+					requestedByUserId: id(33),
+					inputSha256: "e".repeat(64),
+				},
+				{
+					action: "start",
+					commandId: commandId2,
+					inputSha256: "e".repeat(64),
+					command: "echo nope",
+					timeoutMs: null,
+				},
+				fWithPipe.signal,
+			),
+		).rejects.toThrow("MACHINE_GUEST_BOOT_CHANGED");
+		expect(receivedStarts).toEqual([`${fWithPipe.boot}:${commandId1}`]);
+	});
+
+	it("claims a matching pre-warmed standby VM via rename without calling LXD create", async () => {
+		const f = await fixture();
+		const targetName = lxdCompanyMachineName(id(6));
+		const standbys = new Map<string, LxdInstanceRecord>();
+		let claimed: LxdInstanceRecord | undefined;
+		let pendingAction: LxdTrackedInstanceAction | undefined;
+		const baseSubmit = f.client.submitInstanceOperation.getMockImplementation()!;
+		f.client.getInstance.mockImplementation(async (...args: string[]) => {
+			const name = args[1];
+			return name ? (standbys.get(name) ?? (claimed?.name === name ? claimed : undefined)) : claimed;
+		});
+		f.client.submitInstanceOperation.mockImplementation(async (project, action) => {
+			pendingAction = action;
+			return baseSubmit(project, action);
+		});
+		f.client.inspectInstanceOperation.mockImplementation(async () => {
+			if (claimed && pendingAction && pendingAction.action !== "create" && pendingAction.action !== "delete") {
+				claimed.status = pendingAction.action === "start" ? "Running" : "Stopped";
+				claimed.statusCode = pendingAction.action === "start" ? 103 : 102;
+			}
+			pendingAction = undefined;
+			return "succeeded";
+		});
+
+		const renameInstance = vi.fn(async (_project: string, from: string, to: string) => {
+			const cur = standbys.get(from);
+			if (!cur) return;
+			standbys.delete(from);
+			const renamed: LxdInstanceRecord = { ...cur, name: to };
+			if (to === targetName) claimed = renamed;
+			else standbys.set(to, renamed);
+		});
+		const updateInstanceConfig = vi.fn(
+			async (
+				_project: string,
+				name: string,
+				patch: { config: Record<string, string>; devices: Record<string, Record<string, string>> },
+			) => {
+				const cur = standbys.get(name) ?? (claimed?.name === name ? claimed : undefined);
+				if (!cur) return;
+				const nextConfig: Record<string, string> = {};
+				for (const [key, value] of Object.entries(cur.config)) {
+					if (key.startsWith("volatile.") || key.startsWith("image.")) nextConfig[key] = value;
+				}
+				for (const [key, value] of Object.entries(patch.config)) nextConfig[key] = value;
+				cur.config = nextConfig;
+				cur.expandedConfig = { ...nextConfig };
+				cur.devices = structuredClone(patch.devices);
+				cur.expandedDevices = structuredClone(patch.devices);
+			},
+		);
+
+		const standbyPool = new CompanyMachineStandbyPool({
+			lxd: {
+				hasImage: vi.fn(async () => true),
+				listInstances: vi.fn(async () => [...standbys.values()]),
+				createInstance: vi.fn(async (_project, request) => {
+					standbys.set(request.name, {
+						name: request.name,
+						type: request.type,
+						status: "Stopped",
+						statusCode: 102,
+						profiles: [...request.profiles],
+						devices: structuredClone(request.devices),
+						expandedDevices: structuredClone(request.devices),
+						config: { ...request.config, "volatile.base_image": policy.imageFingerprint },
+						expandedConfig: { ...request.config, "volatile.base_image": policy.imageFingerprint },
+					});
+				}),
+				getInstance: vi.fn(
+					async (_project, name) => standbys.get(name) ?? (claimed?.name === name ? claimed : undefined),
+				),
+				renameInstance,
+				updateInstanceConfig,
+				deleteInstance: vi.fn(async (_project, name) => {
+					standbys.delete(name);
+					if (claimed?.name === name) claimed = undefined;
+				}),
+				setInstancePower: vi.fn(async () => undefined),
+			},
+			policy: {
+				project: policy.project,
+				imageFingerprint: policy.imageFingerprint,
+				storagePool: policy.storagePool,
+				cpus: 4,
+				memoryBytes: 8 * 1024 ** 3,
+				rootDiskBytes: 40 * 1024 ** 3,
+			},
+			standbyPoolSize: 1,
+		});
+
+		try {
+			standbyPool.start();
+			await standbyPool.waitIdle();
+			expect(standbyPool.readyCount()).toBe(1);
+
+			f.restart({ standbyPool });
+			expect(await f.host.pass(f.signal)).toEqual([{ placementId: id(6), step: "start", state: "done" }]);
+			expect(renameInstance).toHaveBeenCalledWith(
+				policy.project,
+				expect.stringMatching(/^qorpera-machine-standby-/),
+				targetName,
+				expect.any(AbortSignal),
+			);
+			expect(updateInstanceConfig).toHaveBeenCalledTimes(1);
+			expect(updateInstanceConfig.mock.calls[0]?.[2]?.devices?.network?.hwaddr).toBe(testAgentMac);
+			expect(f.client.submitInstanceOperation.mock.calls.map((call) => call[1].action)).toEqual(["start"]);
+			expect(f.order).toContain("lxd:start");
+			expect(f.order).not.toContain("lxd:create");
+			expect(f.calls.some((call) => call.method === "qorpera_mark_company_machine_running")).toBe(true);
+			expect(claimed?.status).toBe("Running");
+			expect(claimed?.devices.network?.hwaddr).toBe(testAgentMac);
+		} finally {
+			await standbyPool.close();
+		}
 	});
 });

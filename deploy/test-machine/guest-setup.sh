@@ -18,7 +18,7 @@ NODE22_TEST_IMAGE='docker.io/library/node:22-bookworm-slim'
 # api-front's image (the dbhome kit's docker-compose.dbhome-front.yml), for deploy/sites/envoy-front-sites.test.mjs
 # (--pull never; required on a machine whose versions file names it).
 ENVOY_TEST_IMAGE='docker.io/envoyproxy/envoy:v1.39.1@sha256:57e14a549d7bd43c8d3f6d03e8cfa653e037d4b38e133acd9b54f38c524401b4'
-CODEX_SHA256=9d6a86ec6e280e43d76653d9514aa92769ec67ec157e4ff3bb598fb4a4b48211
+CODEX_SHA256=1ecbc9377a0421604f2bb354ec92cda8d028527fd3997e26204c8fe1f1036e42
 NODE_VERSION=v24.21.0
 NODE_SHA256=fd8e59d5a511510f6a298afb548f18c7d2b1be404d8b4a27d94fbe49f56cb2d6  # node-v24.21.0-linux-x64.tar.xz, nodejs.org SHASUMS256
 
@@ -247,9 +247,6 @@ snap refresh --hold=forever
 usermod -aG lxd tester
 
 log "runner users ci01..ci16"
-# scripts/run-on-node.mjs runs each suite as one of these, locked for the run's duration, so per-user
-# kernel limits count one run: the coding Git sandbox caps RLIMIT_NPROC (all tasks of the user) at 512,
-# which concurrent runs under the one shared user exhausted together. Same trust as tester.
 chmod 0711 /home/tester
 runners=$(seq -f 'ci%02g' 1 16 | paste -sd, -)
 for runner in ${runners//,/ }; do

@@ -1,13 +1,25 @@
 import type { SurfaceFolderContents } from "@qorpera/cloud-client/surface-folder-files";
-import { composeStudioPreview } from "@qorpera/cloud-client/surface-studio-patches";
+import {
+	composeStudioPreview,
+	detectLineageReconciliationTarget,
+	findMatchingStudioReconciliation,
+	type LineageReconciliationTarget,
+} from "@qorpera/cloud-client/surface-studio-patches";
 import {
 	type ApplySurfaceMigrationInput,
+	type BindSurfaceRepositoryInput,
 	type CloudSurfacesClient,
+	CloudSurfacesError,
+	type ConnectSurfaceWebsiteInput,
+	type GrantSurfaceAppSecretInput,
 	isMissingSurfaceRpcError,
 	isSurfacesDisabledError,
+	type SetSurfaceAppRuntimeConfigInput,
 	type StartSurfaceSessionOptions,
+	surfaceClaude,
 } from "@qorpera/cloud-client/surfaces";
 import {
+	type CompanyCodeRepositorySummary,
 	type CompiledIdentityTokens,
 	type CrossSurfaceHandoffRequest,
 	compileIdentityTokens,
@@ -19,38 +31,100 @@ import {
 	type StudioBinaryRef,
 	type StudioPatchChange,
 	type StudioPatchOp,
+	type SurfaceAppRuntimeConfig,
 	type SurfaceAutomationSummary,
 	type SurfaceChangeUnit,
+	type SurfaceCombineTracksResult,
+	type SurfaceDiscardCategory,
 	type SurfaceExplorationSet,
+	type SurfaceHistoryDirection,
 	type SurfaceImageRef,
 	type SurfaceMigrationChecklist,
 	type SurfacePreviewCompositionState,
+	type SurfacePreviewFrameState,
+	type SurfacePublishTarget,
+	type SurfaceReconciliation,
 	type SurfaceSession,
+	type SurfaceSessionArtifact,
 	type SurfaceSessionImages,
+	type SurfaceSteerMode,
 	type SurfaceSummary,
 	type SurfaceUnseenNote,
 	type SurfaceUsageWait,
 	type SurfaceWorkspace,
 } from "@qorpera/contracts";
+import { holdsClaudeKey } from "../cloud/claude-key-text.ts";
+import { claudeKeyInText } from "../cloud/client.ts";
 import { phrase, t } from "../ui/preferences.ts";
 import { type SurfaceFigureId, surfaceFigureIcon } from "../ui/surface-figure.ts";
+import { deepEqual } from "./deep-equal.ts";
 import { Store } from "./state.ts";
-import { isOpsKind, type SurfaceKind, type SurfaceLook, surfaceLookOf } from "./surface-kinds.ts";
 import {
+	automationClosedByClaude,
+	automationOffForKey,
+	chatGptCannotStart,
+	claudeCannotStart,
+	closedByClaude,
+} from "./surface-claude.ts";
+import {
+	isAppWorkbenchSurface,
+	isDirectApplySurface,
+	isExternallyHostedWebsite,
+	isOpsKind,
 	isThetabandCompany,
-	localStudioBinaryBytes,
+	type SurfaceKind,
+	type SurfaceLook,
 	slugifySurfaceTitle,
-	starterOrchestrationPlan,
-	starterStudioBinaries,
-	starterStudioFiles,
-	synthesizeLocalChanges,
-} from "./surface-local-sandbox.ts";
+	surfaceLookOf,
+} from "./surface-kinds.ts";
+import { surfaceMessageLength } from "./surface-message-length.ts";
+
+type LocalSandboxModule = typeof import("./surface-local-sandbox.ts");
+let localSandbox: LocalSandboxModule | undefined;
+let localSandboxLoading: Promise<LocalSandboxModule> | undefined;
+
+export function registerLocalSandbox(mod: LocalSandboxModule): void {
+	localSandbox = mod;
+}
+
+export function getLocalSandbox(): LocalSandboxModule | undefined {
+	return localSandbox;
+}
+
+export function loadLocalSandbox(): Promise<LocalSandboxModule> {
+	if (localSandbox) return Promise.resolve(localSandbox);
+	localSandboxLoading ??= import("./surface-local-sandbox.ts").then(
+		(mod) => {
+			localSandbox = mod;
+			return mod;
+		},
+		(error: unknown) => {
+			localSandboxLoading = undefined;
+			throw error;
+		},
+	);
+	return localSandboxLoading;
+}
+
+const SURFACE_BATCH_CONCURRENCY = 4;
+
+async function runBounded<T>(items: readonly T[], limit: number, worker: (item: T) => Promise<void>): Promise<void> {
+	const count = Math.min(limit, items.length);
+	let next = 0;
+	await Promise.all(
+		Array.from({ length: count }, async () => {
+			while (next < items.length) {
+				const index = next++;
+				await worker(items[index]!);
+			}
+		}),
+	);
+}
 
 export type SurfacesClient = Pick<
 	CloudSurfacesClient,
 	| "listSurfaces"
 	| "getSurfaceWorkspace"
-	| "approveProposedSurface"
 	| "archiveSurface"
 	| "setSurfaceAutoPublish"
 	| "startSurfaceSession"
@@ -59,6 +133,9 @@ export type SurfacesClient = Pick<
 	| "approveSurfaceChange"
 	| "approveSessionAll"
 	| "discardSurfaceChange"
+	| "chooseSurfaceChangeOption"
+	| "discardSurfaceOptionGroup"
+	| "discardSurfaceSession"
 	| "undoSurfaceChange"
 	| "chooseExploration"
 	| "reconcileChanges"
@@ -76,6 +153,13 @@ export type SurfacesClient = Pick<
 			| "isSurfacesEnabled"
 			| "mintPreviewPass"
 			| "createSurface"
+			| "listCompanyCodeRepositories"
+			| "bindSurfaceRepository"
+			| "connectSurfaceWebsite"
+			| "getSurfaceAppRuntimeConfig"
+			| "setSurfaceAppRuntimeConfig"
+			| "grantAppSecret"
+			| "revokeAppSecretGrant"
 			| "bootstrapCompanySurfaces"
 			| "discardExploration"
 			| "createAutomation"
@@ -83,6 +167,7 @@ export type SurfacesClient = Pick<
 			| "deleteAutomation"
 			| "offerAutomation"
 			| "answerAutomationOffer"
+			| "setAutomationLogin"
 			| "setSurfaceFigure"
 			| "surfaceSessionImages"
 			| "noteSurfaceSession"
@@ -92,6 +177,13 @@ export type SurfacesClient = Pick<
 			| "askSurfacePublish"
 			| "declineSurfacePublishAsk"
 			| "withdrawSurfacePublishAsk"
+			| "ensureSurfaceReconciliation"
+			| "selectSurfaceTrackPreview"
+			| "shipSurfaceTrack"
+			| "combineSurfaceTracks"
+			| "cancelSurfaceSessionTurn"
+			| "getSurfaceSessionArtifact"
+			| "stepSurfaceHistory"
 		>
 	>;
 
@@ -102,12 +194,36 @@ export type SurfaceDevice = "desktop" | "mobile";
 export type ApprovalOutcome = "open" | "hold" | "history";
 export type SurfaceUpdatePhase = "publishing" | "merging" | "updating";
 
+export const SURFACE_ZOOM_LEVELS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2] as const;
+export const DEFAULT_SURFACE_ZOOM = 1;
+export const MIN_SURFACE_ZOOM: number = SURFACE_ZOOM_LEVELS[0];
+export const MAX_SURFACE_ZOOM: number = SURFACE_ZOOM_LEVELS[SURFACE_ZOOM_LEVELS.length - 1]!;
+
+export function clampSurfaceZoom(zoom: number): number {
+	if (!Number.isFinite(zoom)) return DEFAULT_SURFACE_ZOOM;
+	const clamped = Math.min(MAX_SURFACE_ZOOM, Math.max(MIN_SURFACE_ZOOM, zoom));
+	return Math.round(clamped * 100) / 100;
+}
+
+export function stepSurfaceZoom(current: number, direction: -1 | 1): number {
+	const value = clampSurfaceZoom(current);
+	if (direction > 0) {
+		return SURFACE_ZOOM_LEVELS.find((level) => level > value + 0.001) ?? MAX_SURFACE_ZOOM;
+	}
+	for (let index = SURFACE_ZOOM_LEVELS.length - 1; index >= 0; index -= 1) {
+		const level = SURFACE_ZOOM_LEVELS[index]!;
+		if (level < value - 0.001) return level;
+	}
+	return MIN_SURFACE_ZOOM;
+}
+
 export const SURFACE_UNDO_MS = 5_000;
 const POLL_MS = 4_000;
 const FAST_POLL_MS = 1_000;
 const HINT_DEBOUNCE_MS = 50;
 const FOLDER_HINT_DEBOUNCE_MS = 50;
-export const PREVIEW_TOGGLE_DEBOUNCE_MS = 150;
+export const PREVIEW_SELECTION_DEBOUNCE_MS = 50;
+const PREVIEW_SYNC_RETRY_MS = [1_500, 3_000, 6_000] as const;
 export const PREVIEW_PASS_TTL_MS = 45_000;
 const MAX_LOCAL_SANDBOX_CACHE = 8;
 const LOCAL_AUTOMATION_OWNER = { ownable: false, ownerUserId: null, offer: null } as const;
@@ -176,6 +292,13 @@ function sameBinaryMap(
 	);
 }
 
+export function normalizeSurfacePath(path: string, folderRoot: string | null | undefined): string {
+	const cleaned = path.trim().replace(/^\/+|\/+$/g, "");
+	const root = folderRoot?.trim().replace(/^\/+|\/+$/g, "") ?? "";
+	if (!root || !cleaned || cleaned === root || cleaned.startsWith(`${root}/`)) return cleaned;
+	return `${root}/${cleaned}`;
+}
+
 export function normalizeStudioPatchOps(
 	ops: readonly StudioPatchOp[],
 	folderRoot: string | null | undefined,
@@ -184,8 +307,7 @@ export function normalizeStudioPatchOps(
 	if (!root) return ops;
 	let changed = false;
 	const next = ops.map((op) => {
-		const cleaned = op.path.trim().replace(/^\/+|\/+$/g, "");
-		const target = !cleaned || cleaned === root || cleaned.startsWith(`${root}/`) ? cleaned : `${root}/${cleaned}`;
+		const target = normalizeSurfacePath(op.path, root);
 		if (target === op.path) return op;
 		changed = true;
 		return { ...op, path: target };
@@ -231,6 +353,9 @@ export interface CreateSurfaceInput {
 	readonly initialPrompt?: string;
 	readonly kind?: SurfaceKind;
 	readonly description?: string;
+	readonly repositoryKey?: string | null;
+	readonly repositorySubpath?: string | null;
+	readonly defaultBranch?: string;
 }
 
 export interface CreateScheduledAgentInput {
@@ -263,24 +388,48 @@ export interface SurfacesState {
 	readonly loadingCloudFiles: Readonly<Record<string, true>>;
 	readonly updatingCloudFiles: Readonly<Record<string, true>>;
 	readonly surfaceLooks: Readonly<Record<string, SurfaceLook>>;
-	readonly drawer?: { readonly surfaceId: string; readonly sessionId: string; readonly explorationId?: string };
+	readonly drawer?: {
+		readonly surfaceId: string;
+		readonly sessionId: string;
+		readonly explorationId?: string;
+		readonly changeId?: string;
+	};
 	readonly highlight?: { readonly surfaceId: string; readonly sessionId: string };
 	readonly mode: SurfacePreviewMode;
 	readonly activeReportSlug?: string;
 	readonly previewPanel: SurfacePreviewPanelState;
+	readonly opsPanelSurfaceId?: string;
 	readonly compareTargetId?: string;
 	readonly compareFocusSessionId?: string;
 	readonly compareExcludedSessions: Readonly<Record<string, true>>;
 	readonly device: SurfaceDevice;
-	readonly hiddenChanges: Readonly<Record<string, true>>;
+	readonly websiteZoom: number;
+	readonly phoneZoom: number;
+	readonly optionPick: Readonly<Record<string, string | null>>;
 	readonly publishedChangeIds: Readonly<Record<string, true>>;
 	readonly studioPatches: Readonly<Record<string, readonly StudioPatchOp[]>>;
 	readonly variantPick: Readonly<Record<string, string>>;
+	readonly layersOff: Readonly<Record<string, true>>;
+	readonly layered: Readonly<Record<string, true>>;
+	readonly layerTrial?: {
+		readonly surfaceId: string;
+		readonly proposalId: string;
+		readonly versionId?: string;
+		readonly sessionId?: string;
+	};
+	readonly layerPublish: Readonly<Record<string, LayerPublishRun>>;
 	readonly insteadOf?: { readonly surfaceId: string; readonly explorationId: string };
 	readonly collapsed: Readonly<Record<string, true>>;
 	readonly notes: readonly SurfaceNote[];
 	readonly sessionImages: Readonly<Record<string, SurfaceSessionImages>>;
 	readonly unseenNotes: Readonly<Record<string, SurfaceUnseenNote>>;
+	readonly reconciliationRequests: Readonly<Record<string, "pending" | "failed">>;
+	readonly codesOnKey: boolean;
+	readonly previewSyncing: Readonly<Record<string, true>>;
+	readonly selectedTrackId: Readonly<Record<string, string | null>>;
+	readonly sessionArtifacts: Readonly<Record<string, SurfaceSessionArtifact>>;
+	readonly loadingArtifacts: Readonly<Record<string, true>>;
+	readonly failedArtifacts: Readonly<Record<string, number>>;
 	readonly undo?: SurfaceUndo;
 	readonly busy: Readonly<Record<string, true>>;
 	readonly error?: string;
@@ -412,6 +561,28 @@ export function isRunningSession(session: Pick<SurfaceSession, "state">): boolea
 	return RUNNING_SURFACE_SESSION_STATES.has(session.state);
 }
 
+export function isVerifyingSession(session: SurfaceSession): boolean {
+	return session.state === "needs_input" && !session.question && session.approvalBlock === "verification";
+}
+
+export function formatTrackTitle(session: Pick<SurfaceSession, "title" | "prompt" | "changes">): string {
+	const raw = session.title.trim();
+	const prompt = session.prompt.trim();
+	const fromPrompt = Boolean(raw && prompt && prompt.startsWith(raw));
+	if (fromPrompt && raw.length >= 50) {
+		const changeTitles = [...new Set(session.changes.map((change) => change.title.trim()).filter(Boolean))];
+		if (changeTitles.length === 1) return changeTitles[0]!;
+	}
+	if (fromPrompt && prompt.length > raw.length && raw.length >= 70) {
+		const nextChar = prompt[raw.length] ?? "";
+		if (nextChar && !/\s/.test(nextChar)) {
+			const cut = raw.lastIndexOf(" ");
+			if (cut >= Math.floor(raw.length / 2)) return `${raw.slice(0, cut).trimEnd()}…`;
+		}
+	}
+	return raw;
+}
+
 export function isOpenChange(change: Pick<SurfaceChangeUnit, "status">): boolean {
 	return OPEN_SURFACE_CHANGE_STATUSES.has(change.status);
 }
@@ -485,23 +656,326 @@ export function activeTaskSessions(state: Pick<SurfacesState, "surfaces" | "work
 	}
 	return items.sort((a, b) => {
 		const rank = (entry: ActiveTaskSessionEntry) =>
-			entry.running ? 0 : entry.session.state === "needs_input" || hasConflictedChange(entry.session) ? 1 : 2;
+			entry.running ? 0 : entry.session.state === "needs_input" ? 1 : 2;
 		return rank(a) - rank(b) || b.session.updatedAt.localeCompare(a.session.updatedAt);
 	});
+}
+
+export function optionGroupId(sessionId: string, optionGroupKey: string): string {
+	return `${sessionId}:${optionGroupKey}`;
+}
+
+export interface SurfaceChangeOptionGroup {
+	readonly key: string;
+	readonly title: string | null;
+	readonly options: readonly SurfaceChangeUnit[];
+}
+
+export type SurfaceSessionChangeEntry =
+	| { readonly kind: "change"; readonly change: SurfaceChangeUnit }
+	| { readonly kind: "option_group"; readonly group: SurfaceChangeOptionGroup };
+
+interface SessionOptionGroupCache {
+	readonly length: number;
+	readonly groups: ReadonlyMap<string, readonly SurfaceChangeUnit[]>;
+}
+
+const sessionOptionGroupCache = new WeakMap<readonly SurfaceChangeUnit[], SessionOptionGroupCache>();
+
+function getSessionOptionGroups(
+	changes: readonly SurfaceChangeUnit[],
+): ReadonlyMap<string, readonly SurfaceChangeUnit[]> {
+	const cached = sessionOptionGroupCache.get(changes);
+	if (cached && cached.length === changes.length) return cached.groups;
+	const groups = new Map<string, SurfaceChangeUnit[]>();
+	for (const change of changes) {
+		if (!isOpenChange(change) || !change.optionGroupKey) continue;
+		const bucket = groups.get(change.optionGroupKey);
+		if (bucket) bucket.push(change);
+		else groups.set(change.optionGroupKey, [change]);
+	}
+	sessionOptionGroupCache.set(changes, { length: changes.length, groups });
+	return groups;
+}
+
+export function groupSessionChanges(changes: readonly SurfaceChangeUnit[]): SurfaceSessionChangeEntry[] {
+	const groups = getSessionOptionGroups(changes);
+	const emitted = new Set<string>();
+	const entries: SurfaceSessionChangeEntry[] = [];
+	for (const change of changes) {
+		const key = isOpenChange(change) ? (change.optionGroupKey ?? null) : null;
+		const options = key ? groups.get(key) : undefined;
+		if (key && options && options.length >= 2) {
+			if (emitted.has(key)) continue;
+			emitted.add(key);
+			const title = options.find((item) => item.optionGroupTitle?.trim())?.optionGroupTitle?.trim() ?? null;
+			entries.push({ kind: "option_group", group: { key, title, options } });
+		} else {
+			entries.push({ kind: "change", change });
+		}
+	}
+	return entries;
+}
+
+export function pickedOptionChangeId(
+	session: Pick<SurfaceSession, "id" | "changes">,
+	optionGroupKey: string,
+	optionPick: Readonly<Record<string, string | null>>,
+): string | null {
+	const options = getSessionOptionGroups(session.changes).get(optionGroupKey);
+	if (!options || options.length === 0) return null;
+	const key = optionGroupId(session.id, optionGroupKey);
+	if (Object.hasOwn(optionPick, key)) {
+		const picked = optionPick[key];
+		if (picked === null) return null;
+		if (picked && options.some((item) => item.id === picked)) return picked;
+	}
+	return options[0]!.id;
+}
+
+export function isSessionChangeShown(
+	session: Pick<SurfaceSession, "id" | "changes">,
+	change: SurfaceChangeUnit,
+	state: Pick<SurfacesState, "optionPick" | "layerTrial">,
+	shown: ReadonlySet<string>,
+): boolean {
+	if (change.status === "merging") return true;
+	if (!isOpenChange(change) || !shown.has(session.id)) return false;
+	if (change.optionGroupKey) {
+		const options = getSessionOptionGroups(session.changes).get(change.optionGroupKey);
+		if (options && options.length >= 2) {
+			if (state.layerTrial?.sessionId === session.id) return state.layerTrial.versionId === change.id;
+			return pickedOptionChangeId(session, change.optionGroupKey, state.optionPick) === change.id;
+		}
+	}
+	return true;
+}
+
+interface OpenExplorationCache {
+	readonly length: number;
+	readonly ids: ReadonlySet<string>;
+}
+
+const openExplorationIdCache = new WeakMap<readonly SurfaceExplorationSet[], OpenExplorationCache>();
+
+function openExplorationIds(
+	explorations: readonly SurfaceExplorationSet[] | undefined,
+): ReadonlySet<string> | undefined {
+	if (!explorations || explorations.length === 0) return undefined;
+	const cached = openExplorationIdCache.get(explorations);
+	if (cached && cached.length === explorations.length) return cached.ids;
+	const ids = new Set<string>();
+	for (const set of explorations) {
+		if (set.status === "open") ids.add(set.id);
+	}
+	openExplorationIdCache.set(explorations, { length: explorations.length, ids });
+	return ids;
+}
+
+interface ActiveChangeEntry {
+	readonly workspace: SurfaceWorkspace;
+	readonly session: SurfaceSession;
+	readonly change: SurfaceChangeUnit;
+}
+
+const activeChangeIndexCache = new WeakMap<
+	Readonly<Record<string, SurfaceWorkspace>>,
+	ReadonlyMap<string, ActiveChangeEntry>
+>();
+
+function getActiveChangeIndex(
+	workspaces: Readonly<Record<string, SurfaceWorkspace>>,
+): ReadonlyMap<string, ActiveChangeEntry> {
+	const cached = activeChangeIndexCache.get(workspaces);
+	if (cached) return cached;
+	const index = new Map<string, ActiveChangeEntry>();
+	for (const workspace of Object.values(workspaces)) {
+		for (const session of workspace.activeSessions) {
+			for (const change of session.changes) {
+				if (!index.has(change.id)) index.set(change.id, { workspace, session, change });
+			}
+		}
+	}
+	activeChangeIndexCache.set(workspaces, index);
+	return index;
 }
 
 export function openExplorations(workspace: SurfaceWorkspace | undefined): SurfaceExplorationSet[] {
 	return workspace?.explorations.filter((set) => set.status === "open") ?? [];
 }
 
+export type LayerPublishStep = "build" | "review" | "ship" | "done" | "failed";
+
+export interface LayerPublishRun {
+	readonly step: LayerPublishStep;
+	readonly sessionIds: readonly string[];
+	readonly count: number;
+	readonly target: SurfacePublishTarget;
+	readonly prNumber?: number;
+	readonly error?: string;
+}
+
+export interface SurfaceLayer {
+	readonly session: SurfaceSession;
+	readonly ready: boolean;
+	readonly on: boolean;
+}
+
+const LAYER_PUBLISH_POLL_MS = 3_000;
+const LAYER_PUBLISH_WAIT_MS = 10 * 60_000;
+
+export interface LayerVersion {
+	readonly id: string;
+	readonly letter: string;
+	readonly title: string;
+	readonly summary: string;
+	readonly session: SurfaceSession;
+	readonly change?: SurfaceChangeUnit;
+}
+
+export interface LayerProposal {
+	readonly id: string;
+	readonly parentId?: string;
+	readonly title: string;
+	readonly source:
+		| { readonly kind: "exploration"; readonly exploration: SurfaceExplorationSet }
+		| { readonly kind: "options"; readonly sessionId: string; readonly key: string };
+	readonly versions: readonly LayerVersion[];
+}
+
+function hasOptions(session: SurfaceSession): boolean {
+	for (const options of getSessionOptionGroups(session.changes).values()) {
+		if (options.length >= 2) return true;
+	}
+	return false;
+}
+
+export function layerProposals(workspace: SurfaceWorkspace | undefined): LayerProposal[] {
+	if (!workspace) return [];
+	const proposals: LayerProposal[] = [];
+	const sessions = new Map(workspace.activeSessions.map((session) => [session.id, session]));
+	for (const exploration of openExplorations(workspace)) {
+		const versions: LayerVersion[] = [];
+		for (const [index, id] of exploration.variantSessionIds.entries()) {
+			const session = sessions.get(id);
+			if (!session || session.explorationId !== exploration.id) continue;
+			const changes = session.changes.filter(isOpenChange);
+			const change = changes.length === 1 ? changes[0] : undefined;
+			versions.push({
+				id,
+				letter: String.fromCharCode(65 + index),
+				title: session.explorationVariantLabel?.trim() || change?.title || formatTrackTitle(session),
+				summary: change?.summary || changes.map((item) => item.title).join(" · "),
+				session,
+				change,
+			});
+		}
+		proposals.push({
+			id: `exploration:${exploration.id}`,
+			title: exploration.title,
+			source: { kind: "exploration", exploration },
+			versions,
+		});
+	}
+	for (const session of workspace.activeSessions) {
+		if (!hasOptions(session)) continue;
+		const parentId = isOpenVariant(session, workspace) ? `exploration:${session.explorationId}` : undefined;
+		for (const entry of groupSessionChanges(session.changes)) {
+			if (entry.kind !== "option_group") continue;
+			const { key, title, options } = entry.group;
+			proposals.push({
+				id: `options:${optionGroupId(session.id, key)}`,
+				parentId,
+				title:
+					parentId && title
+						? `${session.explorationVariantLabel || formatTrackTitle(session)} · ${title}`
+						: title || formatTrackTitle(session),
+				source: { kind: "options", sessionId: session.id, key },
+				versions: options.map((change, index) => ({
+					id: change.id,
+					letter: String.fromCharCode(65 + index),
+					title: change.title,
+					summary: change.summary,
+					session,
+					change,
+				})),
+			});
+		}
+	}
+	return proposals;
+}
+
+export function isLayerUpdating(session: SurfaceSession): boolean {
+	return (
+		isVerifyingSession(session) || (isRunningSession(session) && session.state !== "needs_input" && !session.question)
+	);
+}
+
+export function isLayerReady(session: SurfaceSession): boolean {
+	return (
+		(session.state === "ready" || session.state === "completed") &&
+		!session.question &&
+		!hasOptions(session) &&
+		session.changes.some((change) => change.status === "staged") &&
+		!session.changes.some((change) => change.status === "conflicted" || change.status === "merging")
+	);
+}
+
+export function surfaceLayers(
+	state: Pick<SurfacesState, "layersOff">,
+	workspace: SurfaceWorkspace | undefined,
+): SurfaceLayer[] {
+	if (!workspace) return [];
+	const layers: SurfaceLayer[] = [];
+	for (const session of workspace.activeSessions) {
+		if (isOpenVariant(session, workspace) || hasOptions(session)) continue;
+		const ready = isLayerReady(session);
+		const needsYou =
+			session.state === "failed" ||
+			session.state === "needs_input" ||
+			Boolean(session.question) ||
+			session.changes.some((change) => change.status === "conflicted");
+		if (!ready && !needsYou && !isRunningSession(session)) continue;
+		layers.push({ session, ready, on: ready && !state.layersOff[session.id] });
+	}
+	return layers;
+}
+
+export function shownSessionIds(
+	state: Pick<SurfacesState, "drawer" | "variantPick"> &
+		Partial<Pick<SurfacesState, "layersOff" | "layered" | "layerTrial">>,
+	workspace: SurfaceWorkspace | undefined,
+): ReadonlySet<string> {
+	if (!workspace) return new Set();
+	const layersOff = state.layersOff;
+	if (layersOff && state.layered?.[workspace.surface.id]) {
+		const shown = new Set<string>();
+		for (const layer of surfaceLayers({ layersOff }, workspace)) if (layer.on) shown.add(layer.session.id);
+		const trial = state.layerTrial;
+		if (trial?.surfaceId === workspace.surface.id && trial.sessionId) shown.add(trial.sessionId);
+		return shown;
+	}
+	const drawer = state.drawer;
+	if (drawer?.surfaceId === workspace.surface.id && !drawer.explorationId) return new Set([drawer.sessionId]);
+	return new Set(
+		openExplorations(workspace)
+			.map((exploration) => state.variantPick[exploration.id] ?? exploration.variantSessionIds[0])
+			.filter((id): id is string => Boolean(id)),
+	);
+}
+
+function workspaceHasOpenWork(workspace: SurfaceWorkspace | undefined): boolean {
+	if (!workspace) return false;
+	if (workspace.activeSessions.length > 0) return true;
+	return (openExplorationIds(workspace.explorations)?.size ?? 0) > 0;
+}
+
 export function isOpenVariant(
 	session: Pick<SurfaceSession, "explorationId">,
 	workspace: Pick<SurfaceWorkspace, "explorations"> | undefined,
 ): boolean {
-	return (
-		Boolean(session.explorationId) &&
-		(workspace?.explorations.some((set) => set.id === session.explorationId && set.status === "open") ?? false)
-	);
+	if (!session.explorationId || !workspace) return false;
+	return openExplorationIds(workspace.explorations)?.has(session.explorationId) ?? false;
 }
 
 export interface UnpublishedChangeEntry {
@@ -518,7 +992,13 @@ export function unpublishedChanges(
 	state: Pick<SurfacesState, "workspaces" | "publishedChangeIds">,
 	surfaceId: string,
 ): UnpublishedChangeEntry[] {
-	const workspace = state.workspaces[surfaceId];
+	return pendingChanges(state.workspaces[surfaceId], state.publishedChangeIds);
+}
+
+function pendingChanges(
+	workspace: SurfaceWorkspace | undefined,
+	publishedChangeIds: SurfacesState["publishedChangeIds"],
+): UnpublishedChangeEntry[] {
 	if (!workspace) return [];
 	const seen = new Set<string>();
 	const items: UnpublishedChangeEntry[] = [];
@@ -528,12 +1008,7 @@ export function unpublishedChanges(
 			? workspace.explorations.find((item) => item.id === session.explorationId)
 			: undefined;
 		for (const change of session.changes) {
-			if (
-				change.status !== "merged" ||
-				change.publishedAt ||
-				state.publishedChangeIds[change.id] ||
-				seen.has(change.id)
-			)
+			if (change.status !== "merged" || change.publishedAt || publishedChangeIds[change.id] || seen.has(change.id))
 				continue;
 			seen.add(change.id);
 			items.push({ change, session, ...(exploration ? { exploration } : {}) });
@@ -556,6 +1031,32 @@ function findIdentitySurface(state: Pick<SurfacesState, "surfaces" | "surfaceLoo
 	);
 }
 
+const EMPTY_BINARIES: Readonly<Record<string, StudioBinaryRef>> = {};
+const dualBaseFilesCache = new WeakMap<
+	Readonly<Record<string, string>>,
+	WeakMap<Readonly<Record<string, string>>, Readonly<Record<string, string>>>
+>();
+const pendingBaseFilesCache = new WeakMap<
+	readonly PendingStudioPatch[],
+	{
+		readonly cloudFiles: Readonly<Record<string, string>> | undefined;
+		readonly localFiles: Readonly<Record<string, string>> | undefined;
+		readonly result: Readonly<Record<string, string>>;
+	}
+>();
+const dualBaseBinariesCache = new WeakMap<
+	Readonly<Record<string, StudioBinaryRef>>,
+	WeakMap<Readonly<Record<string, StudioBinaryRef>>, Readonly<Record<string, StudioBinaryRef>>>
+>();
+const pendingBaseBinariesCache = new WeakMap<
+	readonly PendingStudioPatch[],
+	{
+		readonly cloud: Readonly<Record<string, StudioBinaryRef>> | undefined;
+		readonly local: Readonly<Record<string, StudioBinaryRef>> | undefined;
+		readonly result: Readonly<Record<string, StudioBinaryRef>>;
+	}
+>();
+
 export function effectiveStudioBaseFiles(
 	state: Pick<SurfacesState, "localStudioBase"> &
 		Partial<Pick<SurfacesState, "cloudSurfaceFiles" | "pendingStudioPatches">>,
@@ -565,15 +1066,31 @@ export function effectiveStudioBaseFiles(
 	const localFiles = state.localStudioBase[surfaceId];
 	const pending = state.pendingStudioPatches?.[surfaceId];
 	if (!cloudFiles && !localFiles && (!pending || pending.length === 0)) return undefined;
-	let base: Readonly<Record<string, string>> =
-		cloudFiles && localFiles ? { ...cloudFiles, ...localFiles } : (cloudFiles ?? localFiles ?? {});
 	if (pending && pending.length > 0) {
-		base = composeStudioPreview(
-			base,
+		const cached = pendingBaseFilesCache.get(pending);
+		if (cached && cached.cloudFiles === cloudFiles && cached.localFiles === localFiles) return cached.result;
+		const mergedBase: Readonly<Record<string, string>> =
+			cloudFiles && localFiles ? { ...cloudFiles, ...localFiles } : (cloudFiles ?? localFiles ?? {});
+		const result = composeStudioPreview(
+			mergedBase,
 			pending.map((item) => ({ changeId: item.changeId, ops: item.ops })),
 		).files;
+		pendingBaseFilesCache.set(pending, { cloudFiles, localFiles, result });
+		return result;
 	}
-	return base;
+	if (cloudFiles && localFiles) {
+		let byLocal = dualBaseFilesCache.get(cloudFiles);
+		if (!byLocal) {
+			byLocal = new WeakMap();
+			dualBaseFilesCache.set(cloudFiles, byLocal);
+		}
+		const cached = byLocal.get(localFiles);
+		if (cached) return cached;
+		const merged: Readonly<Record<string, string>> = { ...cloudFiles, ...localFiles };
+		byLocal.set(localFiles, merged);
+		return merged;
+	}
+	return cloudFiles ?? localFiles;
 }
 
 export function effectiveStudioBaseBinaries(
@@ -583,15 +1100,35 @@ export function effectiveStudioBaseBinaries(
 	const cloud = state.cloudSurfaceBinaries?.[surfaceId];
 	const local = state.localStudioBinaries?.[surfaceId];
 	const pending = state.pendingStudioPatches?.[surfaceId];
-	const base: Readonly<Record<string, StudioBinaryRef>> =
-		cloud && local ? { ...cloud, ...local } : (cloud ?? local ?? {});
-	if (!pending?.some((item) => item.ops.some((op) => op.op === "write_file" || op.op === "delete"))) return base;
-	return composeStudioPreview(
-		{},
-		pending.map((item) => ({ changeId: item.changeId, ops: item.ops })),
-		undefined,
-		base,
-	).binaries;
+	if (pending && pending.length > 0) {
+		const cached = pendingBaseBinariesCache.get(pending);
+		if (cached && cached.cloud === cloud && cached.local === local) return cached.result;
+		const base: Readonly<Record<string, StudioBinaryRef>> =
+			cloud && local ? { ...cloud, ...local } : (cloud ?? local ?? EMPTY_BINARIES);
+		const result = pending.some((item) => item.ops.some((op) => op.op === "write_file" || op.op === "delete"))
+			? composeStudioPreview(
+					{},
+					pending.map((item) => ({ changeId: item.changeId, ops: item.ops })),
+					undefined,
+					base,
+				).binaries
+			: base;
+		pendingBaseBinariesCache.set(pending, { cloud, local, result });
+		return result;
+	}
+	if (!cloud && !local) return EMPTY_BINARIES;
+	if (!cloud) return local!;
+	if (!local) return cloud;
+	let byLocal = dualBaseBinariesCache.get(cloud);
+	if (!byLocal) {
+		byLocal = new WeakMap();
+		dualBaseBinariesCache.set(cloud, byLocal);
+	}
+	const cached = byLocal.get(local);
+	if (cached) return cached;
+	const merged: Readonly<Record<string, StudioBinaryRef>> = { ...cloud, ...local };
+	byLocal.set(local, merged);
+	return merged;
 }
 
 export interface CompanyIdentityFiles {
@@ -603,25 +1140,27 @@ export interface CompanyIdentityFiles {
 	readonly baseBinaries: Readonly<Record<string, StudioBinaryRef>>;
 }
 
+interface LastIdentityFilesEntry {
+	readonly identityId: string;
+	readonly folderRoot: string | null | undefined;
+	readonly liveMode: boolean;
+	readonly cloudFiles: Readonly<Record<string, string>> | undefined;
+	readonly localFiles: Readonly<Record<string, string>> | undefined;
+	readonly cloudBinaries: Readonly<Record<string, StudioBinaryRef>> | undefined;
+	readonly localBinaries: Readonly<Record<string, StudioBinaryRef>> | undefined;
+	readonly pendingPatches: readonly PendingStudioPatch[] | undefined;
+	readonly workspace: SurfaceWorkspace | undefined;
+	readonly variantPick: Readonly<Record<string, string>>;
+	readonly drawer: SurfacesState["drawer"];
+	readonly optionPick: Readonly<Record<string, string | null>>;
+	readonly studioPatches: Readonly<Record<string, readonly StudioPatchOp[]>>;
+	readonly result: CompanyIdentityFiles;
+}
+
+const MAX_IDENTITY_CACHE_ENTRIES = 16;
 const identityFilesByState = new WeakMap<SurfacesState, CompanyIdentityFiles | null>();
 const compiledIdentityByFiles = new WeakMap<CompanyIdentityFiles, CompiledIdentityTokens | null>();
-let lastIdentityFiles:
-	| {
-			readonly identityId: string;
-			readonly folderRoot: string | null | undefined;
-			readonly liveMode: boolean;
-			readonly cloudFiles: Readonly<Record<string, string>> | undefined;
-			readonly localFiles: Readonly<Record<string, string>> | undefined;
-			readonly cloudBinaries: Readonly<Record<string, StudioBinaryRef>> | undefined;
-			readonly localBinaries: Readonly<Record<string, StudioBinaryRef>> | undefined;
-			readonly pendingPatches: readonly PendingStudioPatch[] | undefined;
-			readonly workspace: SurfaceWorkspace | undefined;
-			readonly variantPick: Readonly<Record<string, string>>;
-			readonly hiddenChanges: Readonly<Record<string, true>>;
-			readonly studioPatches: Readonly<Record<string, readonly StudioPatchOp[]>>;
-			readonly result: CompanyIdentityFiles;
-	  }
-	| undefined;
+const lastIdentityFilesBySurfaceId = new Map<string, LastIdentityFilesEntry>();
 
 function sameRecord<T>(a: Readonly<Record<string, T>>, b: Readonly<Record<string, T>>): boolean {
 	if (a === b) return true;
@@ -655,7 +1194,7 @@ export function companyIdentityFiles(state: SurfacesState): CompanyIdentityFiles
 	const pendingPatches = state.pendingStudioPatches[identity.id];
 	const liveMode = state.mode === "live";
 	const workspace = liveMode ? undefined : state.workspaces[identity.id];
-	const last = lastIdentityFiles;
+	const last = lastIdentityFilesBySurfaceId.get(identity.id);
 	if (
 		last &&
 		last.identityId === identity.id &&
@@ -669,9 +1208,12 @@ export function companyIdentityFiles(state: SurfacesState): CompanyIdentityFiles
 		(liveMode ||
 			(last.workspace === workspace &&
 				last.variantPick === state.variantPick &&
-				last.hiddenChanges === state.hiddenChanges &&
+				last.drawer === state.drawer &&
+				last.optionPick === state.optionPick &&
 				last.studioPatches === state.studioPatches))
 	) {
+		lastIdentityFilesBySurfaceId.delete(identity.id);
+		lastIdentityFilesBySurfaceId.set(identity.id, last);
 		identityFilesByState.set(state, last.result);
 		return last.result;
 	}
@@ -680,23 +1222,25 @@ export function companyIdentityFiles(state: SurfacesState): CompanyIdentityFiles
 	let files: Readonly<Record<string, string>> = baseFiles;
 	let binaries: Readonly<Record<string, StudioBinaryRef>> = baseBinaries;
 	if (!liveMode && workspace) {
-		const pickedVariants = new Set(
-			openExplorations(workspace)
-				.map((exploration) => state.variantPick[exploration.id] ?? exploration.variantSessionIds[0])
-				.filter((id): id is string => Boolean(id)),
-		);
+		const shown = shownSessionIds(state, workspace);
 		const ordered: StudioPatchChange[] = [];
 		for (const session of workspace.activeSessions) {
-			if (isOpenVariant(session, workspace) && !pickedVariants.has(session.id)) continue;
 			for (const change of session.changes) {
-				if (change.kind !== "folder_patch" || !isOpenChange(change) || state.hiddenChanges[change.id]) continue;
+				if (change.kind !== "folder_patch" || !isSessionChangeShown(session, change, state, shown)) continue;
 				const ops = state.studioPatches[change.id] ?? change.patchManifest;
 				if (ops?.length)
-					ordered.push({ changeId: change.id, ops: normalizeStudioPatchOps(ops, identity.folderRoot) });
+					ordered.push({
+						changeId: change.id,
+						ops: normalizeStudioPatchOps(ops, identity.folderRoot),
+						...(change.baseFiles ? { baseFiles: change.baseFiles } : {}),
+						...(change.previewBaseChangeIds?.length ? { previewBaseChangeIds: change.previewBaseChangeIds } : {}),
+					});
 			}
 		}
 		if (ordered.length > 0) {
-			const composed = composeStudioPreview(baseFiles, ordered, identity.folderRoot ?? "identity", baseBinaries);
+			const composed = composeStudioPreview(baseFiles, ordered, identity.folderRoot ?? "identity", baseBinaries, {
+				reconciliations: workspace.reconciliations,
+			});
 			files = composed.files;
 			binaries = composed.binaries;
 		}
@@ -710,7 +1254,8 @@ export function companyIdentityFiles(state: SurfacesState): CompanyIdentityFiles
 		baseBinaries,
 	};
 	const result = last && sameIdentityFiles(last.result, fresh) ? last.result : fresh;
-	lastIdentityFiles = {
+	lastIdentityFilesBySurfaceId.delete(identity.id);
+	lastIdentityFilesBySurfaceId.set(identity.id, {
 		identityId: identity.id,
 		folderRoot: identity.folderRoot,
 		liveMode,
@@ -721,12 +1266,38 @@ export function companyIdentityFiles(state: SurfacesState): CompanyIdentityFiles
 		pendingPatches,
 		workspace,
 		variantPick: state.variantPick,
-		hiddenChanges: state.hiddenChanges,
+		drawer: state.drawer,
+		optionPick: state.optionPick,
 		studioPatches: state.studioPatches,
 		result,
-	};
+	});
+	while (lastIdentityFilesBySurfaceId.size > MAX_IDENTITY_CACHE_ENTRIES) {
+		const oldest = lastIdentityFilesBySurfaceId.keys().next().value;
+		if (oldest === undefined) break;
+		lastIdentityFilesBySurfaceId.delete(oldest);
+	}
 	identityFilesByState.set(state, result);
 	return result;
+}
+
+export type IdentityWordmarkStatus = "loading" | "preview-loading" | "settled";
+
+export function identityWordmarkStatus(store: SurfacesStore | undefined, disabled = false): IdentityWordmarkStatus {
+	if (disabled) return "settled";
+	if (!store) return "loading";
+	const state = store.state;
+	if (state.source === "loading") return "loading";
+	if (state.source === "local" && store.fellBackAfterLoadError) return "loading";
+	if (state.source !== "cloud") return "settled";
+	const identity = findIdentitySurface(state);
+	if (!identity) return "settled";
+	if (state.cloudSurfaceFiles[identity.id] === undefined && state.localStudioBase[identity.id] === undefined) {
+		return "loading";
+	}
+	if (state.mode !== "live" && identity.activeSessionCount > 0 && !state.workspaces[identity.id]) {
+		return "preview-loading";
+	}
+	return "settled";
 }
 
 export function compiledCompanyIdentity(state: SurfacesState): CompiledIdentityTokens | null {
@@ -750,53 +1321,418 @@ export interface SurfaceReportSummary {
 	readonly ownerTitle?: string;
 }
 
+export type SurfaceDeliverableKind = "report" | "html" | "pdf";
+
+export interface SurfaceChangeDeliverable {
+	readonly kind: SurfaceDeliverableKind;
+	readonly path: string;
+	readonly slug: string;
+	readonly title: string;
+	readonly category?: string;
+	readonly readingTime?: string;
+}
+
+export function surfaceDocSlug(path: string): string {
+	return `doc:${path.trim().replace(/^\/+|\/+$/g, "")}`;
+}
+
+const REPORT_FILE_RE = /\.report\.json$/i;
+const HTML_DELIVERABLE_RE = /\.html?$/i;
+const PDF_DELIVERABLE_RE = /\.pdf$/i;
+const MODULE_DELIVERABLE_RE = /(?:^|\/)modules\/[^/]+\//i;
+const HTML_TITLE_ENTITIES: Readonly<Record<string, string>> = {
+	amp: "&",
+	lt: "<",
+	gt: ">",
+	quot: '"',
+	apos: "'",
+	nbsp: " ",
+};
+
+export function isStandaloneHtmlDeliverablePath(path: string, folderRoot?: string | null): boolean {
+	if (!HTML_DELIVERABLE_RE.test(path)) return false;
+	const normalized = path.trim().replace(/^\/+|\/+$/g, "");
+	const root = folderRoot?.trim().replace(/^\/+|\/+$/g, "") ?? "";
+	const relative = root && normalized.startsWith(`${root}/`) ? normalized.slice(root.length + 1) : normalized;
+	return !MODULE_DELIVERABLE_RE.test(relative);
+}
+
+function readableDeliverableTitle(path: string): string {
+	const base =
+		path
+			.split("/")
+			.at(-1)
+			?.replace(/\.report\.json$/i, "")
+			.replace(/\.[a-z0-9]+$/i, "") ?? path;
+	const spaced = base
+		.replace(/[-_]+/g, " ")
+		.replace(/([a-z])([A-Z])/g, "$1 $2")
+		.trim();
+	if (!spaced) return path;
+	return spaced.charAt(0).toUpperCase() + spaced.slice(1);
+}
+
+function extractHtmlDeliverableTitle(html: string, fallbackPath: string): string {
+	const match = html.match(/<title\b[^>]*>([\s\S]{1,200}?)<\/title>/i);
+	if (!match) return readableDeliverableTitle(fallbackPath);
+	const title = match[1]!
+		.replace(/&(?:#x([0-9a-f]+)|#([0-9]+)|([a-z]+));/gi, (full, hex, dec, named) => {
+			if (hex) {
+				const code = Number.parseInt(hex, 16);
+				return Number.isFinite(code) ? String.fromCodePoint(code) : full;
+			}
+			if (dec) {
+				const code = Number.parseInt(dec, 10);
+				return Number.isFinite(code) ? String.fromCodePoint(code) : full;
+			}
+			return HTML_TITLE_ENTITIES[String(named).toLowerCase()] ?? full;
+		})
+		.trim()
+		.replace(/\s+/g, " ");
+	return title && title.length <= 80 ? title : readableDeliverableTitle(fallbackPath);
+}
+
 const EMPTY_REPORTS: readonly SurfaceReportSummary[] = [];
+const EMPTY_DELIVERABLES: readonly SurfaceChangeDeliverable[] = [];
 const singleFileReportCache = new WeakMap<Readonly<Record<string, string>>, readonly SurfaceReportSummary[]>();
 const dualFileReportCache = new WeakMap<
 	Readonly<Record<string, string>>,
 	WeakMap<Readonly<Record<string, string>>, readonly SurfaceReportSummary[]>
 >();
 
+interface StagedReportsCacheEntry {
+	readonly cloudFiles: Readonly<Record<string, string>> | undefined;
+	readonly localFiles: Readonly<Record<string, string>> | undefined;
+	readonly pending: readonly PendingStudioPatch[] | undefined;
+	readonly studioPatches: Readonly<Record<string, readonly StudioPatchOp[]>> | undefined;
+	readonly reports: readonly SurfaceReportSummary[];
+}
+
+const stagedReportsCache = new WeakMap<SurfaceWorkspace, StagedReportsCacheEntry>();
+
+function parseSingleReportSummary(path: string, content: string): SurfaceReportSummary | undefined {
+	if (!REPORT_FILE_RE.test(path) || !content) return undefined;
+	try {
+		const parsed: unknown = JSON.parse(content);
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+		const rec = parsed as Record<string, unknown>;
+		const slug =
+			typeof rec.slug === "string" && rec.slug.trim()
+				? rec.slug.trim()
+				: path.replace(/^.*\//, "").replace(REPORT_FILE_RE, "");
+		const title =
+			(typeof rec.headline === "string" && rec.headline.trim()) ||
+			(typeof rec.title === "string" && rec.title.trim()) ||
+			slug;
+		const category = typeof rec.category === "string" ? rec.category.trim() : "";
+		const readingTime = typeof rec.readingTime === "string" ? rec.readingTime.trim() : "";
+		const ownerTitle =
+			typeof rec.ownerTitle === "string" && rec.ownerTitle.trim() ? rec.ownerTitle.trim() : undefined;
+		return { path, slug, title, category, readingTime, ...(ownerTitle ? { ownerTitle } : {}) };
+	} catch {
+		return undefined;
+	}
+}
+
 function parseReportsFromFiles(files: Readonly<Record<string, string>>): readonly SurfaceReportSummary[] {
 	const results: SurfaceReportSummary[] = [];
 	for (const path of Object.keys(files).sort()) {
-		if (!/\.report\.json$/i.test(path)) continue;
 		const content = files[path];
 		if (!content) continue;
-		try {
-			const parsed: unknown = JSON.parse(content);
-			if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
-			const rec = parsed as Record<string, unknown>;
-			const slug =
-				typeof rec.slug === "string" && rec.slug.trim()
-					? rec.slug.trim()
-					: path.replace(/^.*\//, "").replace(/\.report\.json$/i, "");
-			const title =
-				(typeof rec.headline === "string" && rec.headline.trim()) ||
-				(typeof rec.title === "string" && rec.title.trim()) ||
-				slug;
-			const category = typeof rec.category === "string" ? rec.category.trim() : "";
-			const readingTime = typeof rec.readingTime === "string" ? rec.readingTime.trim() : "";
-			const ownerTitle =
-				typeof rec.ownerTitle === "string" && rec.ownerTitle.trim() ? rec.ownerTitle.trim() : undefined;
-			results.push({ path, slug, title, category, readingTime, ...(ownerTitle ? { ownerTitle } : {}) });
-		} catch {}
+		const summary = parseSingleReportSummary(path, content);
+		if (summary) results.push(summary);
 	}
 	return results.length > 0 ? results : EMPTY_REPORTS;
 }
 
-export function surfaceReports(
-	state: Pick<SurfacesState, "localStudioBase"> &
-		Partial<Pick<SurfacesState, "cloudSurfaceFiles" | "pendingStudioPatches">>,
-	surfaceId: string,
-): readonly SurfaceReportSummary[] {
-	const pending = state.pendingStudioPatches?.[surfaceId];
-	if (pending && pending.length > 0) {
-		const effective = effectiveStudioBaseFiles(state, surfaceId);
-		return effective ? parseReportsFromFiles(effective) : EMPTY_REPORTS;
+type SurfaceReportReadState = Pick<SurfacesState, "localStudioBase"> &
+	Partial<
+		Pick<
+			SurfacesState,
+			| "cloudSurfaceFiles"
+			| "cloudSurfaceBinaries"
+			| "localStudioBinaries"
+			| "pendingStudioPatches"
+			| "workspaces"
+			| "studioPatches"
+		>
+	>;
+
+function folderRootForState(state: SurfaceReportReadState, surfaceId: string): string | null {
+	return state.workspaces?.[surfaceId]?.surface.folderRoot ?? null;
+}
+
+function composedFilesForSingleChange(
+	baseFiles: Readonly<Record<string, string>>,
+	changeId: string,
+	ops: readonly StudioPatchOp[],
+	folderRoot: string | null,
+): Readonly<Record<string, string>> {
+	const normalizedOps = normalizeStudioPatchOps(ops, folderRoot);
+	return composeStudioPreview(baseFiles, [{ changeId, ops: normalizedOps }], folderRoot).files;
+}
+
+interface ChangeDeliverablesCacheEntry {
+	readonly surfaceId: string;
+	readonly folderRoot: string | null;
+	readonly ops: readonly StudioPatchOp[] | undefined;
+	readonly needsBase: boolean;
+	readonly baseFiles: Readonly<Record<string, string>> | undefined;
+	readonly baseBinaries: Readonly<Record<string, StudioBinaryRef>> | undefined;
+	readonly result: readonly SurfaceChangeDeliverable[];
+}
+
+const changeDeliverablesCache = new WeakMap<SurfaceChangeUnit, ChangeDeliverablesCacheEntry>();
+const hasStandaloneHtmlCache = new WeakMap<
+	Readonly<Record<string, string>>,
+	{ readonly folderRoot: string | null; readonly result: boolean }
+>();
+const hasPdfBinaryCache = new WeakMap<Readonly<Record<string, StudioBinaryRef>>, boolean>();
+
+interface SurfaceHasDeliverablesCacheEntry {
+	readonly cloudFiles: Readonly<Record<string, string>> | undefined;
+	readonly localFiles: Readonly<Record<string, string>> | undefined;
+	readonly cloudBinaries: Readonly<Record<string, StudioBinaryRef>> | undefined;
+	readonly localBinaries: Readonly<Record<string, StudioBinaryRef>> | undefined;
+	readonly pending: readonly PendingStudioPatch[] | undefined;
+	readonly studioPatches: Readonly<Record<string, readonly StudioPatchOp[]>> | undefined;
+	readonly result: boolean;
+}
+
+const surfaceHasDeliverablesCache = new WeakMap<SurfaceWorkspace, SurfaceHasDeliverablesCacheEntry>();
+
+function isDeliverablePathCandidate(path: string, folderRoot: string | null): boolean {
+	return (
+		REPORT_FILE_RE.test(path) || PDF_DELIVERABLE_RE.test(path) || isStandaloneHtmlDeliverablePath(path, folderRoot)
+	);
+}
+
+function filesHaveStandaloneHtml(files: Readonly<Record<string, string>>, folderRoot: string | null): boolean {
+	const cached = hasStandaloneHtmlCache.get(files);
+	if (cached && cached.folderRoot === folderRoot) return cached.result;
+	let result = false;
+	for (const path in files) {
+		if (Object.hasOwn(files, path) && isStandaloneHtmlDeliverablePath(path, folderRoot)) {
+			result = true;
+			break;
+		}
 	}
+	hasStandaloneHtmlCache.set(files, { folderRoot, result });
+	return result;
+}
+
+function binariesHavePdf(binaries: Readonly<Record<string, StudioBinaryRef>>): boolean {
+	const cached = hasPdfBinaryCache.get(binaries);
+	if (cached !== undefined) return cached;
+	let result = false;
+	for (const path in binaries) {
+		if (Object.hasOwn(binaries, path) && PDF_DELIVERABLE_RE.test(path)) {
+			result = true;
+			break;
+		}
+	}
+	hasPdfBinaryCache.set(binaries, result);
+	return result;
+}
+
+export function changeDeliverables(
+	state: SurfaceReportReadState,
+	surfaceId: string,
+	change: SurfaceChangeUnit,
+): readonly SurfaceChangeDeliverable[] {
+	const folderRoot = folderRootForState(state, surfaceId);
+	const ops = state.studioPatches?.[change.id];
+	const cached = changeDeliverablesCache.get(change);
+	if (cached && cached.surfaceId === surfaceId && cached.folderRoot === folderRoot && cached.ops === ops) {
+		if (!cached.needsBase) return cached.result;
+		const baseFiles = effectiveStudioBaseFiles(state, surfaceId);
+		const baseBinaries = effectiveStudioBaseBinaries(state, surfaceId);
+		if (cached.baseFiles === baseFiles && cached.baseBinaries === baseBinaries) return cached.result;
+	}
+	const touched = new Map<string, "deleted" | "present">();
+	let deliverableOps: StudioPatchOp[] | undefined;
+	let hasPresentDeliverable = false;
+	if (ops && ops.length > 0) {
+		const normalizedOps = normalizeStudioPatchOps(ops, folderRoot);
+		for (const op of normalizedOps) {
+			if (!isDeliverablePathCandidate(op.path, folderRoot)) continue;
+			deliverableOps ??= [];
+			deliverableOps.push(op);
+			touched.set(op.path, op.op === "delete" ? "deleted" : "present");
+		}
+		for (const status of touched.values()) {
+			if (status === "present") {
+				hasPresentDeliverable = true;
+				break;
+			}
+		}
+	} else {
+		for (const rawPath of change.affectedPaths) {
+			const path = normalizeSurfacePath(rawPath, folderRoot);
+			if (!path || !isDeliverablePathCandidate(path, folderRoot)) continue;
+			touched.set(path, "present");
+			hasPresentDeliverable = true;
+		}
+	}
+	if (!hasPresentDeliverable) {
+		changeDeliverablesCache.set(change, {
+			surfaceId,
+			folderRoot,
+			ops,
+			needsBase: false,
+			baseFiles: undefined,
+			baseBinaries: undefined,
+			result: EMPTY_DELIVERABLES,
+		});
+		return EMPTY_DELIVERABLES;
+	}
+	const baseFiles = effectiveStudioBaseFiles(state, surfaceId);
+	const baseBinaries = effectiveStudioBaseBinaries(state, surfaceId);
+	let files: Readonly<Record<string, string>> = baseFiles ?? {};
+	let binaries: Readonly<Record<string, StudioBinaryRef>> = baseBinaries;
+	if (deliverableOps && deliverableOps.length > 0) {
+		const baseSubset: Record<string, string> = {};
+		const binarySubset: Record<string, StudioBinaryRef> = {};
+		for (const path of touched.keys()) {
+			if (baseFiles && Object.hasOwn(baseFiles, path)) baseSubset[path] = baseFiles[path]!;
+			if (Object.hasOwn(baseBinaries, path)) binarySubset[path] = baseBinaries[path]!;
+		}
+		const composed = composeStudioPreview(
+			baseSubset,
+			[{ changeId: change.id, ops: deliverableOps }],
+			folderRoot,
+			binarySubset,
+		);
+		files = composed.files;
+		binaries = composed.binaries;
+	}
+	const results: SurfaceChangeDeliverable[] = [];
+	const seen = new Set<string>();
+	for (const [path, status] of touched) {
+		if (status === "deleted" || seen.has(path)) continue;
+		if (REPORT_FILE_RE.test(path)) {
+			const content = files[path];
+			const summary = content ? parseSingleReportSummary(path, content) : undefined;
+			if (!summary) continue;
+			seen.add(path);
+			results.push({
+				kind: "report",
+				path: summary.path,
+				slug: summary.slug,
+				title: summary.title,
+				...(summary.category ? { category: summary.category } : {}),
+				...(summary.readingTime ? { readingTime: summary.readingTime } : {}),
+			});
+			continue;
+		}
+		if (isStandaloneHtmlDeliverablePath(path, folderRoot)) {
+			const content = files[path];
+			if (content === undefined && ops && ops.length > 0) continue;
+			seen.add(path);
+			results.push({
+				kind: "html",
+				path,
+				slug: surfaceDocSlug(path),
+				title: content ? extractHtmlDeliverableTitle(content, path) : readableDeliverableTitle(path),
+			});
+			continue;
+		}
+		if (PDF_DELIVERABLE_RE.test(path) && binaries[path]) {
+			seen.add(path);
+			results.push({
+				kind: "pdf",
+				path,
+				slug: surfaceDocSlug(path),
+				title: readableDeliverableTitle(path),
+			});
+		}
+	}
+	const result = results.length > 0 ? results : EMPTY_DELIVERABLES;
+	changeDeliverablesCache.set(change, {
+		surfaceId,
+		folderRoot,
+		ops,
+		needsBase: true,
+		baseFiles,
+		baseBinaries,
+		result,
+	});
+	return result;
+}
+
+function collectOpenChangeOps(
+	workspace: SurfaceWorkspace | undefined,
+	studioPatches: Readonly<Record<string, readonly StudioPatchOp[]>> | undefined,
+): { readonly changeId: string; readonly ops: readonly StudioPatchOp[] }[] {
+	if (!workspace || !studioPatches) return [];
+	const entries: { readonly changeId: string; readonly ops: readonly StudioPatchOp[] }[] = [];
+	for (const session of workspace.activeSessions) {
+		for (const change of session.changes) {
+			if (change.kind !== "folder_patch" || !isOpenChange(change)) continue;
+			const ops = studioPatches[change.id];
+			if (ops && ops.length > 0) entries.push({ changeId: change.id, ops });
+		}
+	}
+	return entries;
+}
+
+export function surfaceReports(state: SurfaceReportReadState, surfaceId: string): readonly SurfaceReportSummary[] {
+	const workspace = state.workspaces?.[surfaceId];
+	const pending = state.pendingStudioPatches?.[surfaceId];
 	const cloudFiles = state.cloudSurfaceFiles?.[surfaceId];
 	const localFiles = state.localStudioBase[surfaceId];
+	const openPatches = collectOpenChangeOps(workspace, state.studioPatches);
+	if (workspace && openPatches.length > 0) {
+		const cached = stagedReportsCache.get(workspace);
+		if (
+			cached &&
+			cached.cloudFiles === cloudFiles &&
+			cached.localFiles === localFiles &&
+			cached.pending === pending &&
+			cached.studioPatches === state.studioPatches
+		) {
+			return cached.reports;
+		}
+		const folderRoot = workspace.surface.folderRoot ?? null;
+		const baseFiles = effectiveStudioBaseFiles(state, surfaceId) ?? {};
+		const byPath = new Map<string, SurfaceReportSummary>();
+		for (const summary of parseReportsFromFiles(baseFiles)) byPath.set(summary.path, summary);
+		// WHY: Compose each open change independently against base so a conflict on an unrelated file cannot hide staged reports.
+		for (const entry of openPatches) {
+			const normalizedOps = normalizeStudioPatchOps(entry.ops, folderRoot);
+			const reportOps = normalizedOps.filter((op) => REPORT_FILE_RE.test(op.path));
+			if (reportOps.length === 0) continue;
+			const composed = composedFilesForSingleChange(baseFiles, entry.changeId, reportOps, folderRoot);
+			for (const op of reportOps) {
+				if (op.op === "delete") {
+					byPath.delete(op.path);
+					continue;
+				}
+				const content = composed[op.path];
+				const summary = content ? parseSingleReportSummary(op.path, content) : undefined;
+				if (summary) byPath.set(summary.path, summary);
+			}
+		}
+		const reports =
+			byPath.size > 0 ? [...byPath.values()].sort((a, b) => a.path.localeCompare(b.path)) : EMPTY_REPORTS;
+		stagedReportsCache.set(workspace, {
+			cloudFiles,
+			localFiles,
+			pending,
+			studioPatches: state.studioPatches,
+			reports,
+		});
+		return reports;
+	}
+	if (pending && pending.length > 0) {
+		const effective = effectiveStudioBaseFiles(state, surfaceId);
+		if (!effective) return EMPTY_REPORTS;
+		const cached = singleFileReportCache.get(effective);
+		if (cached) return cached;
+		const parsed = parseReportsFromFiles(effective);
+		singleFileReportCache.set(effective, parsed);
+		return parsed;
+	}
 	if (!cloudFiles && !localFiles) return EMPTY_REPORTS;
 	if (cloudFiles && localFiles) {
 		let byLocal = dualFileReportCache.get(cloudFiles);
@@ -818,11 +1754,69 @@ export function surfaceReports(
 	return parsed;
 }
 
-export function surfaceHasReports(
-	state: Pick<SurfacesState, "localStudioBase"> & Partial<Pick<SurfacesState, "cloudSurfaceFiles">>,
-	surfaceId: string,
-): boolean {
+export function surfaceHasReports(state: SurfaceReportReadState, surfaceId: string): boolean {
 	return surfaceReports(state, surfaceId).length > 0;
+}
+
+export function surfaceHasDeliverables(state: SurfaceReportReadState, surfaceId: string): boolean {
+	const workspace = state.workspaces?.[surfaceId];
+	const cloudFiles = state.cloudSurfaceFiles?.[surfaceId];
+	const localFiles = state.localStudioBase[surfaceId];
+	const cloudBinaries = state.cloudSurfaceBinaries?.[surfaceId];
+	const localBinaries = state.localStudioBinaries?.[surfaceId];
+	const pending = state.pendingStudioPatches?.[surfaceId];
+	if (workspace) {
+		const cached = surfaceHasDeliverablesCache.get(workspace);
+		if (
+			cached &&
+			cached.cloudFiles === cloudFiles &&
+			cached.localFiles === localFiles &&
+			cached.cloudBinaries === cloudBinaries &&
+			cached.localBinaries === localBinaries &&
+			cached.pending === pending &&
+			cached.studioPatches === state.studioPatches
+		) {
+			return cached.result;
+		}
+	}
+	let result = false;
+	if (surfaceReports(state, surfaceId).length > 0) {
+		result = true;
+	} else {
+		const folderRoot = workspace?.surface.folderRoot ?? null;
+		if (workspace) {
+			for (const session of workspace.activeSessions) {
+				for (const change of session.changes) {
+					if (change.kind !== "folder_patch" || !isOpenChange(change)) continue;
+					if (changeDeliverables(state, surfaceId, change).length > 0) {
+						result = true;
+						break;
+					}
+				}
+				if (result) break;
+			}
+		}
+		if (!result) {
+			const baseFiles = effectiveStudioBaseFiles(state, surfaceId);
+			if (baseFiles && filesHaveStandaloneHtml(baseFiles, folderRoot)) result = true;
+		}
+		if (!result) {
+			const baseBinaries = effectiveStudioBaseBinaries(state, surfaceId);
+			if (binariesHavePdf(baseBinaries)) result = true;
+		}
+	}
+	if (workspace) {
+		surfaceHasDeliverablesCache.set(workspace, {
+			cloudFiles,
+			localFiles,
+			cloudBinaries,
+			localBinaries,
+			pending,
+			studioPatches: state.studioPatches,
+			result,
+		});
+	}
+	return result;
 }
 
 interface ReportsOwnerCacheEntry {
@@ -835,7 +1829,7 @@ const reportsOwnerCache = new WeakMap<SurfaceWorkspace, ReportsOwnerCacheEntry>(
 
 export function reportsOwnedBy(
 	state: Pick<SurfacesState, "localStudioBase" | "workspaces" | "studioPatches"> &
-		Partial<Pick<SurfacesState, "cloudSurfaceFiles">>,
+		Partial<Pick<SurfacesState, "cloudSurfaceFiles" | "pendingStudioPatches">>,
 	surfaceId: string,
 	owner: { readonly kind: "exploration"; readonly id: string } | { readonly kind: "session"; readonly id: string },
 ): readonly SurfaceReportSummary[] {
@@ -848,6 +1842,9 @@ export function reportsOwnedBy(
 	if (cached && cached.reports === reports && cached.studioPatches === state.studioPatches) {
 		return cached.byOwner.get(wantedKey) ?? EMPTY_REPORTS;
 	}
+	const folderRoot = workspace.surface.folderRoot ?? null;
+	const matchesReportPath = (candidate: string, reportPath: string): boolean =>
+		candidate === reportPath || normalizeSurfacePath(candidate, folderRoot) === reportPath;
 	const explorations = openExplorations(workspace);
 	const plainSessions = workspace.activeSessions.filter((session) => !isOpenVariant(session, workspace));
 	const variantsByExploration = new Map<string, SurfaceSession[]>();
@@ -862,13 +1859,13 @@ export function reportsOwnedBy(
 	);
 	const ownerKeyFor = (report: SurfaceReportSummary): string | undefined => {
 		for (const exp of explorations) {
-			if (exp.notePaths?.includes(report.path)) return `exploration:${exp.id}`;
+			if (exp.notePaths?.some((p) => matchesReportPath(p, report.path))) return `exploration:${exp.id}`;
 		}
 		for (const exp of chosen) {
-			if (exp.notePaths?.includes(report.path)) return `session:${exp.chosenSessionId}`;
+			if (exp.notePaths?.some((p) => matchesReportPath(p, report.path))) return `session:${exp.chosenSessionId}`;
 		}
 		for (const sess of plainSessions) {
-			if (sess.notePaths?.includes(report.path)) return `session:${sess.id}`;
+			if (sess.notePaths?.some((p) => matchesReportPath(p, report.path))) return `session:${sess.id}`;
 		}
 		if (report.ownerTitle) {
 			const wanted = report.ownerTitle.toLowerCase();
@@ -882,15 +1879,19 @@ export function reportsOwnedBy(
 		for (const sess of plainSessions) {
 			const touches = sess.changes.some(
 				(change) =>
-					change.affectedPaths.includes(report.path) ||
-					(state.studioPatches[change.id] ?? []).some((op) => op.path === report.path),
+					change.affectedPaths.some((p) => matchesReportPath(p, report.path)) ||
+					(state.studioPatches[change.id] ?? []).some((op) => matchesReportPath(op.path, report.path)),
 			);
 			if (touches) return `session:${sess.id}`;
 		}
 		for (const exp of explorations) {
 			const variants = variantsByExploration.get(exp.id) ?? [];
 			const touches = variants.some((variant) =>
-				variant.changes.some((change) => change.affectedPaths.includes(report.path)),
+				variant.changes.some(
+					(change) =>
+						change.affectedPaths.some((p) => matchesReportPath(p, report.path)) ||
+						(state.studioPatches[change.id] ?? []).some((op) => matchesReportPath(op.path, report.path)),
+				),
 			);
 			if (touches) return `exploration:${exp.id}`;
 		}
@@ -924,6 +1925,60 @@ function replaceSession(
 	return { ...workspace, activeSessions: next, recentHistory: history };
 }
 
+function previewMatchesSurface(surface: SurfaceSummary, state: SurfacePreviewCompositionState): boolean {
+	const { website } = state;
+	return (
+		state.surfaceId === surface.id &&
+		(!website ||
+			(isExternallyHostedWebsite(surface) &&
+				website.address === surface.externalHostUrl &&
+				website.repositoryKey === surface.repositoryKey &&
+				website.repositorySubpath === (surface.repositorySubpath ?? null) &&
+				website.defaultBranch === (surface.defaultBranch ?? "main")))
+	);
+}
+
+function previewFrames(state: SurfacePreviewCompositionState): SurfacePreviewFrameState[] {
+	const frames = [state.primary, ...state.compareFrames.map((entry) => entry.frame)];
+	if (state.website?.frame) frames.push(state.website.frame);
+	if (state.website?.deployed?.frame) frames.push(state.website.deployed.frame);
+	return frames;
+}
+
+function mapPreviewFrames(
+	state: SurfacePreviewCompositionState,
+	map: (frame: SurfacePreviewFrameState) => SurfacePreviewFrameState,
+): SurfacePreviewCompositionState {
+	const { website } = state;
+	return {
+		...state,
+		primary: map(state.primary),
+		compareFrames: state.compareFrames.map((entry) => ({ ...entry, frame: map(entry.frame) })),
+		...(website && {
+			website: {
+				...website,
+				frame: website.frame && map(website.frame),
+				deployed: website.deployed && {
+					...website.deployed,
+					frame: website.deployed.frame && map(website.deployed.frame),
+				},
+			},
+		}),
+	};
+}
+
+function workspaceNeedsFastPoll(workspace: SurfaceWorkspace): boolean {
+	return (
+		workspace.surface.publishStatus === "publishing" ||
+		workspace.surface.history?.busy === true ||
+		previewFrames(workspace.previewState).some(
+			(frame) => frame.status === "composing" || frame.status === "reconciling" || frame.status === "building",
+		) ||
+		(workspace.reconciliations ?? []).some((rec) => rec.status === "queued" || rec.status === "running") ||
+		workspace.activeSessions.some((session) => session.changes.some((change) => change.status === "merging"))
+	);
+}
+
 function emptyPreview(surfaceId: string): SurfacePreviewCompositionState {
 	return {
 		surfaceId,
@@ -954,12 +2009,15 @@ export function localWorkspace(surface: SurfaceSummary): SurfaceWorkspace {
 }
 
 function describe(error: unknown): string {
+	if (error instanceof CloudSurfacesError && error.code === "QRC04") return claudeCannotStart();
 	return error instanceof Error && error.message ? error.message : String(error);
 }
 
 export interface QuietCall {
 	readonly quiet?: boolean;
 }
+
+export type AutomationLogin = "claude" | "claude_key" | "chatgpt";
 
 export interface SurfacesStoreOptions {
 	readonly companyId: string;
@@ -975,7 +2033,6 @@ export interface SurfacesStoreOptions {
 	readonly realtimeLive?: () => boolean;
 	readonly memberName?: (userId: string) => string | undefined;
 	readonly teammates?: () => readonly SurfaceTeammate[];
-	readonly selfUserId?: string;
 	readonly peopleAtSurface?: (slug: string) => readonly { readonly userId: string; readonly name: string }[];
 	readonly userId?: string;
 	readonly publishers?: () => readonly { readonly userId: string; readonly name: string }[];
@@ -996,6 +2053,15 @@ export interface SurfacesStoreOptions {
 		image: SurfaceImageRef,
 		signal: AbortSignal,
 	) => Promise<Blob>;
+	readonly renameLegacyRoutine?: (
+		routineId: string,
+		clientRoutineId: string,
+		title: string,
+		signal: AbortSignal,
+	) => Promise<void>;
+	readonly deleteLegacyRoutine?: (routineId: string, clientRoutineId: string, signal: AbortSignal) => Promise<void>;
+	readonly codesOnKey?: (signal: AbortSignal) => Promise<boolean>;
+	readonly automationLogins?: (signal: AbortSignal) => Promise<readonly AutomationLogin[]>;
 }
 
 interface LocalSandboxCacheEntry {
@@ -1010,7 +2076,7 @@ interface LocalSandboxCacheEntry {
 	readonly localStudioBinaries: Readonly<Record<string, Readonly<Record<string, StudioBinaryRef>>>>;
 	readonly surfaceLooks: Readonly<Record<string, SurfaceLook>>;
 	readonly studioPatches: Readonly<Record<string, readonly StudioPatchOp[]>>;
-	readonly hiddenChanges: Readonly<Record<string, true>>;
+	readonly optionPick: Readonly<Record<string, string | null>>;
 	readonly publishedChangeIds: Readonly<Record<string, true>>;
 	readonly localCreatedIds: readonly string[];
 	readonly localSeq: number;
@@ -1032,6 +2098,7 @@ export class SurfacesStore {
 	readonly #cloudFilesDirty = new Set<string>();
 	readonly #cloudFilesDirtyVisible = new Set<string>();
 	readonly #cloudFilesRev = new Map<string, number>();
+	readonly #deliverableHosts = new Map<string, (path: string) => boolean>();
 	readonly #mintingPreviewPasses = new Map<string, Promise<boolean>>();
 	readonly #previewPassMeta = new Map<
 		string,
@@ -1039,16 +2106,23 @@ export class SurfacesStore {
 	>();
 	readonly #workspaceEpoch = new Map<string, number>();
 	readonly #latestWorkspaceReq = new Map<string, number>();
+	readonly #websiteRefreshAfter = new Map<string, number>();
 	readonly #inFlightWorkspaceRefreshes = new Set<string>();
 	readonly #hydratedAttempted = new Set<string>();
 	readonly #previewSyncInFlight = new Set<string>();
 	readonly #previewSyncDirty = new Set<string>();
 	readonly #previewSyncForeground = new Set<string>();
+	readonly #previewSyncOnResume = new Set<string>();
 	readonly #previewSyncGen = new Map<string, number>();
 	readonly #previewSyncWaiters = new Map<string, (() => void)[]>();
 	readonly #previewSyncDebounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
 	readonly #previewSyncDebounceWaiters = new Map<string, (() => void)[]>();
 	readonly #lastPreviewSyncKey = new Map<string, string>();
+	readonly #previewSyncSettledBaselineKey = new Map<string, string>();
+	readonly #requestedWebsiteBuild = new Map<string, string>();
+	#followedDrawer: SurfacesState["drawer"];
+	readonly #previewSyncRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+	readonly #previewSyncRetryCounts = new Map<string, { readonly key: string; readonly count: number }>();
 	readonly #previewIdSelectionKey = new Map<string, string>();
 	readonly #pendingMerges = new Map<
 		string,
@@ -1058,6 +2132,7 @@ export class SurfacesStore {
 			readonly changeIds: readonly string[];
 			readonly verb: SurfaceUndoVerb;
 			readonly undoId: number;
+			missedPolls: number;
 		}
 	>();
 	readonly #pendingPublishChanges = new Map<string, readonly string[]>();
@@ -1071,13 +2146,26 @@ export class SurfacesStore {
 	#hintTimer: ReturnType<typeof setTimeout> | undefined;
 	#folderHintTimer: ReturnType<typeof setTimeout> | undefined;
 	#retryLoadTimer: ReturnType<typeof setTimeout> | undefined;
+	#suspended = false;
+	#visitAbort = new AbortController();
 	#pendingHintFiles = false;
 	#undoSeq = 0;
 	#noteSeq = 0;
 	#localSeq = 0;
 	readonly #imageReads = new Map<string, string>();
+	readonly #artifactReads = new Map<string, Promise<SurfaceSessionArtifact | undefined>>();
+	readonly #pendingTrackPreview = new Map<
+		string,
+		{
+			readonly sessionId?: string | null;
+			readonly combineSessionIds?: readonly string[] | null;
+			readonly activeRoute?: string;
+		}
+	>();
 	readonly #binaryReads = new Map<string, { readonly read: Promise<Uint8Array>; readonly bytes: number }>();
+	readonly #reconciliationRequested = new Set<string>();
 	#loaded: Promise<void> | undefined;
+	#fallbackAfterLoadError = false;
 
 	constructor(options: SurfacesStoreOptions) {
 		this.#options = options;
@@ -1101,23 +2189,41 @@ export class SurfacesStore {
 			previewPanel: "auto",
 			compareExcludedSessions: {},
 			device: "desktop",
-			hiddenChanges: {},
+			websiteZoom: DEFAULT_SURFACE_ZOOM,
+			phoneZoom: DEFAULT_SURFACE_ZOOM,
+			optionPick: {},
 			publishedChangeIds: {},
 			studioPatches: {},
 			variantPick: {},
+			layersOff: {},
+			layered: {},
+			layerPublish: {},
 			collapsed: {},
 			notes: [],
 			sessionImages: {},
 			unseenNotes: {},
+			reconciliationRequests: {},
+			codesOnKey: false,
+			previewSyncing: {},
+			selectedTrackId: {},
+			sessionArtifacts: {},
+			loadingArtifacts: {},
+			failedArtifacts: {},
 			busy: {},
 		});
+		if (options.signal.aborted) this.#visitAbort.abort();
 		options.signal.addEventListener("abort", () => this.dispose(), { once: true });
 		if (typeof document !== "undefined") {
 			document.addEventListener(
 				"visibilitychange",
 				() => {
-					if (this.#options.signal.aborted) return;
+					if (this.#options.signal.aborted || this.#suspended) return;
 					this.#syncPolling();
+					if (document.visibilityState !== "hidden" && this.#activeSurfaceId) {
+						const id = this.#activeSurfaceId;
+						if (this.#websiteRefreshAfter.has(id)) void this.refreshWorkspace(id);
+						else if (this.state.layered[id] && this.unseenNotesOn(id)) this.store.notify();
+					}
 					if (
 						document.visibilityState !== "hidden" &&
 						this.state.source === "cloud" &&
@@ -1134,6 +2240,21 @@ export class SurfacesStore {
 			this.store.subscribe(() => {
 				if (this.isLocalInteractive) this.#persistLocalSandbox();
 			});
+		}
+		this.store.subscribe((state) => this.#followDrawer(state.drawer));
+	}
+
+	#followDrawer(drawer: SurfacesState["drawer"]): void {
+		const previous = this.#followedDrawer;
+		if (previous?.surfaceId === drawer?.surfaceId && previous?.sessionId === drawer?.sessionId) return;
+		this.#followedDrawer = drawer;
+		for (const surfaceId of new Set([previous?.surfaceId, drawer?.surfaceId])) {
+			if (!surfaceId || this.state.layered[surfaceId]) continue;
+			const surface = this.state.surfaces.find((item) => item.id === surfaceId);
+			if (!surface || surface.archetype === "ops") continue;
+			this.#previewSyncSettledBaselineKey.delete(surfaceId);
+			this.#clearPreviewSyncRetry(surfaceId);
+			void this.#syncPreview(surfaceId, { debounceMs: PREVIEW_SELECTION_DEBOUNCE_MS });
 		}
 	}
 
@@ -1152,7 +2273,7 @@ export class SurfacesStore {
 			localStudioBinaries: state.localStudioBinaries,
 			surfaceLooks: state.surfaceLooks,
 			studioPatches: state.studioPatches,
-			hiddenChanges: state.hiddenChanges,
+			optionPick: state.optionPick,
 			publishedChangeIds: state.publishedChangeIds,
 			localCreatedIds: [...this.#localCreatedIds],
 			localSeq: this.#localSeq,
@@ -1170,6 +2291,10 @@ export class SurfacesStore {
 
 	get isLocalInteractive(): boolean {
 		return this.state.source === "local" && this.#options.localInteractive === true;
+	}
+
+	get fellBackAfterLoadError(): boolean {
+		return this.#fallbackAfterLoadError;
 	}
 
 	get companyId(): string {
@@ -1190,7 +2315,7 @@ export class SurfacesStore {
 	}
 
 	turnHolder(session: SurfaceSession): SurfaceTurnHolder | undefined {
-		if (!this.teammates().length || !(isRunningSession(session) || session.state === "needs_input")) return undefined;
+		if (!this.teammates().length || !isRunningSession(session) || isVerifyingSession(session)) return undefined;
 		const waiting = session.waitingOnUsage?.userId;
 		const userId = waiting ?? session.turnRequestedByUserId;
 		const name = this.memberName(userId);
@@ -1199,7 +2324,7 @@ export class SurfacesStore {
 
 	myUsageWait(session: SurfaceSession): SurfaceUsageWait | undefined {
 		const wait = session.waitingOnUsage;
-		return wait && this.#options.selfUserId && wait.userId === this.#options.selfUserId ? wait : undefined;
+		return wait && wait.userId === this.#options.userId ? wait : undefined;
 	}
 
 	unseenNotesOn(surfaceId: string): number {
@@ -1209,7 +2334,15 @@ export class SurfacesStore {
 	}
 
 	seeNotes(sessionId: string): void {
-		if (!this.state.unseenNotes[sessionId]) return;
+		const note = this.state.unseenNotes[sessionId];
+		if (!note) return;
+		if (
+			this.state.layered[note.surfaceId] &&
+			(this.#websiteRefreshAfter.has(note.surfaceId) ||
+				this.isWorkspaceLoading(note.surfaceId) ||
+				(typeof document !== "undefined" && document.visibilityState === "hidden"))
+		)
+			return;
 		this.store.set((state) => {
 			const { [sessionId]: _seen, ...rest } = state.unseenNotes;
 			return { unseenNotes: rest };
@@ -1245,9 +2378,17 @@ export class SurfacesStore {
 		return Boolean(this.#options.loadCloudFiles);
 	}
 
+	get canRenameLegacyRoutine(): boolean {
+		return Boolean(this.#options.renameLegacyRoutine);
+	}
+
+	get canDeleteLegacyRoutine(): boolean {
+		return Boolean(this.#options.deleteLegacyRoutine);
+	}
+
 	readStudioBinary(file: StudioBinaryRef, signal: AbortSignal): Promise<Uint8Array> {
 		signal.throwIfAborted();
-		const read = localStudioBinaryBytes(file) ?? this.#binaryRead(file);
+		const read = localSandbox?.localStudioBinaryBytes(file) ?? this.#binaryRead(file);
 		if (!read) return Promise.reject(new Error("No folder to read from"));
 		return new Promise<Uint8Array>((resolve, reject) => {
 			const stop = () => reject(signal.reason);
@@ -1296,31 +2437,42 @@ export class SurfacesStore {
 		return Boolean(this.state.loadingCloudFiles[surfaceId]);
 	}
 
+	isSurfaceMerging(surfaceId: string): boolean {
+		const state = this.state;
+		const workspace = state.workspaces[surfaceId];
+		if (!workspace) return false;
+		for (const session of workspace.activeSessions) {
+			if (state.busy[`session:${session.id}`]) return true;
+			for (const change of session.changes) {
+				if (change.status === "merging" || state.busy[`change:${change.id}`] || state.busy[`undo:${change.id}`]) {
+					return true;
+				}
+			}
+		}
+		for (const session of workspace.recentHistory) {
+			for (const change of session.changes) {
+				if (state.busy[`undo:${change.id}`]) return true;
+			}
+		}
+		for (const exploration of workspace.explorations) {
+			if (state.busy[`exploration:${exploration.id}`]) return true;
+		}
+		return false;
+	}
+
 	surfaceUpdatePhase(surfaceId: string): SurfaceUpdatePhase | null {
 		const state = this.state;
 		const surface = state.surfaces.find((item) => item.id === surfaceId);
 		if (state.busy[`publish:${surfaceId}`] || surface?.publishStatus === "publishing") return "publishing";
+		if (this.isSurfaceMerging(surfaceId)) return "merging";
+		if (state.busy[`history:${surfaceId}`] || surface?.history?.busy) return "updating";
 		const workspace = state.workspaces[surfaceId];
 		if (workspace) {
-			for (const session of workspace.activeSessions) {
-				if (state.busy[`session:${session.id}`]) return "merging";
-				for (const change of session.changes) {
-					if (
-						change.status === "merging" ||
-						state.busy[`change:${change.id}`] ||
-						state.busy[`undo:${change.id}`]
-					) {
-						return "merging";
-					}
-				}
-			}
-			for (const session of workspace.recentHistory) {
-				for (const change of session.changes) {
-					if (state.busy[`undo:${change.id}`]) return "merging";
-				}
-			}
-			for (const exploration of workspace.explorations) {
-				if (state.busy[`exploration:${exploration.id}`]) return "merging";
+			if (
+				workspace.previewState.primary.status === "reconciling" ||
+				(workspace.reconciliations ?? []).some((rec) => rec.status === "queued" || rec.status === "running")
+			) {
+				return "updating";
 			}
 		}
 		if (state.updatingCloudFiles[surfaceId]) return "updating";
@@ -1331,7 +2483,144 @@ export class SurfacesStore {
 		return this.surfaceUpdatePhase(surfaceId) !== null;
 	}
 
+	get suspended(): boolean {
+		return this.#suspended;
+	}
+
+	// WHY: Parked company controllers hibernate surface timers without discarding warm workspace state.
+	suspend(): void {
+		if (this.#options.signal.aborted || this.#suspended) return;
+		this.#suspended = true;
+		this.#visitAbort.abort();
+		if (this.state.source === "loading") this.#loaded = undefined;
+		this.#activeSurfaceId = undefined;
+		if (this.#pollTimer) clearInterval(this.#pollTimer);
+		if (this.#hintTimer) clearTimeout(this.#hintTimer);
+		if (this.#folderHintTimer) clearTimeout(this.#folderHintTimer);
+		if (this.#retryLoadTimer) clearTimeout(this.#retryLoadTimer);
+		this.#pollTimer = undefined;
+		this.#pollIntervalMs = 0;
+		this.#hintTimer = undefined;
+		this.#folderHintTimer = undefined;
+		this.#retryLoadTimer = undefined;
+		for (const id of this.#previewSyncRetryTimers.keys()) this.#clearPreviewSyncRetry(id, false);
+		const clearedDebounceIds = [...this.#previewSyncDebounceTimers.keys()];
+		for (const timer of this.#previewSyncDebounceTimers.values()) clearTimeout(timer);
+		this.#previewSyncDebounceTimers.clear();
+		for (const waiters of this.#previewSyncDebounceWaiters.values()) {
+			for (const resolve of waiters) resolve();
+		}
+		this.#previewSyncDebounceWaiters.clear();
+		if (clearedDebounceIds.length > 0) {
+			for (const id of clearedDebounceIds) {
+				this.#previewSyncOnResume.add(id);
+				if (!this.#previewSyncInFlight.has(id)) this.#previewSyncForeground.delete(id);
+			}
+			this.store.set((state) => {
+				let nextBusy: Record<string, true> | undefined;
+				let nextSyncing: Record<string, true> | undefined;
+				for (const id of clearedDebounceIds) {
+					if (this.#previewSyncInFlight.has(id)) continue;
+					const busyKey = `preview:${id}`;
+					if (state.busy[busyKey]) {
+						nextBusy ??= { ...state.busy };
+						delete nextBusy[busyKey];
+					}
+					if (state.previewSyncing[id]) {
+						nextSyncing ??= { ...state.previewSyncing };
+						delete nextSyncing[id];
+					}
+				}
+				if (!nextBusy && !nextSyncing) return {};
+				return {
+					...(nextBusy ? { busy: nextBusy } : {}),
+					...(nextSyncing ? { previewSyncing: nextSyncing } : {}),
+				};
+			});
+		}
+	}
+
+	resume(): void {
+		if (this.#options.signal.aborted || !this.#suspended) return;
+		this.#suspended = false;
+		this.#visitAbort = new AbortController();
+		if (this.state.source === "loading" || this.#fallbackAfterLoadError) {
+			this.#loaded = undefined;
+			void this.load();
+			return;
+		}
+		this.#syncPolling();
+		if (this.state.source === "cloud") {
+			const pendingPreviewSyncs = [...this.#previewSyncOnResume];
+			this.#previewSyncOnResume.clear();
+			for (const id of pendingPreviewSyncs) {
+				void this.#syncPreview(id, { background: true });
+			}
+			const retryHydrate = [...this.#hydratedAttempted].filter(
+				(id) =>
+					!this.state.workspaces[id] &&
+					this.state.surfaces.some(
+						(surface) => surface.id === id && surface.status === "active" && surface.activeSessionCount > 0,
+					),
+			);
+			this.#hydratedAttempted.clear();
+			for (const id of retryHydrate) this.hydrateWorkspace(id);
+			void this.refreshSurfaces();
+			const dirty = [...this.#cloudFilesDirty].map((id) => ({
+				id,
+				visible: this.#cloudFilesDirtyVisible.has(id),
+			}));
+			this.#cloudFilesDirty.clear();
+			this.#cloudFilesDirtyVisible.clear();
+			const missingDirty: string[] = [];
+			for (const entry of dirty) {
+				const surface =
+					this.state.surfaces.find((item) => item.id === entry.id) ?? this.state.workspaces[entry.id]?.surface;
+				if (surface && !isLocalSurfaceId(surface.id)) {
+					void this.refreshCloudFiles(surface, { visible: entry.visible });
+				} else {
+					missingDirty.push(entry.id);
+				}
+			}
+			if (missingDirty.length > 0) {
+				this.store.set((state) => {
+					let nextLoading: Record<string, true> | undefined;
+					let nextUpdating: Record<string, true> | undefined;
+					for (const id of missingDirty) {
+						if (state.loadingCloudFiles[id]) {
+							nextLoading ??= { ...state.loadingCloudFiles };
+							delete nextLoading[id];
+						}
+						if (state.updatingCloudFiles[id]) {
+							nextUpdating ??= { ...state.updatingCloudFiles };
+							delete nextUpdating[id];
+						}
+					}
+					if (!nextLoading && !nextUpdating) return {};
+					return {
+						...(nextLoading ? { loadingCloudFiles: nextLoading } : {}),
+						...(nextUpdating ? { updatingCloudFiles: nextUpdating } : {}),
+					};
+				});
+			}
+			this.refreshPendingCloudFiles();
+			for (const workspace of Object.values(this.state.workspaces)) {
+				if (isLocalSurfaceId(workspace.surface.id)) continue;
+				const hasCrew = workspace.activeSessions.length > 0 || openExplorations(workspace).length > 0;
+				if (hasCrew || this.#workspaceNeedsPoll(workspace)) {
+					void this.refreshWorkspace(workspace.surface.id, 0, { background: true });
+				}
+			}
+			const client = this.#options.client;
+			if (client) {
+				void this.#loadAutomations(client);
+				void this.#loadUnseenNotes(client);
+			}
+		}
+	}
+
 	dispose(): void {
+		this.#visitAbort.abort();
 		if (this.#undoTimer) clearTimeout(this.#undoTimer);
 		if (this.#pollTimer) clearInterval(this.#pollTimer);
 		if (this.#hintTimer) clearTimeout(this.#hintTimer);
@@ -1345,10 +2634,22 @@ export class SurfacesStore {
 		this.#previewPassMeta.clear();
 		this.#previewSyncDirty.clear();
 		this.#previewSyncForeground.clear();
+		this.#previewSyncOnResume.clear();
 		this.#lastPreviewSyncKey.clear();
+		this.#previewSyncSettledBaselineKey.clear();
+		this.#requestedWebsiteBuild.clear();
+		for (const timer of this.#previewSyncRetryTimers.values()) clearTimeout(timer);
+		this.#previewSyncRetryTimers.clear();
+		this.#previewSyncRetryCounts.clear();
 		this.#previewIdSelectionKey.clear();
 		this.#pendingMerges.clear();
 		this.#pendingPublishChanges.clear();
+		this.#reconciliationRequested.clear();
+		this.#pendingTrackPreview.clear();
+		this.#imageReads.clear();
+		this.#artifactReads.clear();
+		this.#deliverableHosts.clear();
+		this.#requestedStudioTabs.clear();
 		for (const timer of this.#previewSyncDebounceTimers.values()) clearTimeout(timer);
 		this.#previewSyncDebounceTimers.clear();
 		for (const waiters of this.#previewSyncDebounceWaiters.values()) {
@@ -1365,7 +2666,14 @@ export class SurfacesStore {
 		this.#hintTimer = undefined;
 		this.#folderHintTimer = undefined;
 		this.#retryLoadTimer = undefined;
-		lastIdentityFiles = undefined;
+		const ownIdentity = findIdentitySurface(this.state);
+		if (ownIdentity) {
+			const cachedIdentity = identityFilesByState.get(this.state);
+			const entry = lastIdentityFilesBySurfaceId.get(ownIdentity.id);
+			if (entry && (!cachedIdentity || entry.result === cachedIdentity)) {
+				lastIdentityFilesBySurfaceId.delete(ownIdentity.id);
+			}
+		}
 		this.store.dispose();
 	}
 
@@ -1381,19 +2689,19 @@ export class SurfacesStore {
 		const activeSessions = workspace.activeSessions;
 		const running = activeSessions.filter(isRunningSession).length;
 		const pending = activeSessions.reduce((sum, session) => sum + session.changes.filter(isOpenChange).length, 0);
-		const needsAttention = activeSessions.filter(
-			(session) => session.state === "needs_input" || hasConflictedChange(session),
-		).length;
 		return {
 			...workspace.surface,
 			activeSessionCount: activeSessions.length,
 			runningSessionCount: running,
 			pendingChangeCount: pending,
-			needsAttentionCount: needsAttention,
+			needsAttentionCount: 0,
 		};
 	}
 
 	load(): Promise<void> {
+		if (this.#options.signal.aborted || this.#suspended || this.#visitAbort.signal.aborted) {
+			return Promise.resolve();
+		}
 		this.#loaded ??= this.#load();
 		return this.#loaded;
 	}
@@ -1404,27 +2712,42 @@ export class SurfacesStore {
 			this.#useLocal();
 			return;
 		}
+		const signal = this.#visitAbort.signal;
+		if (this.#options.signal.aborted || this.#suspended || signal.aborted) {
+			if (this.state.source === "loading" && this.#visitAbort.signal === signal) this.#loaded = undefined;
+			return;
+		}
 		if (client.isSurfacesEnabled) {
 			try {
-				const enabled = await client.isSurfacesEnabled();
+				const enabled = await client.isSurfacesEnabled(signal);
 				if (this.#options.signal.aborted) return;
+				if (signal.aborted) {
+					if (this.state.source === "loading" && this.#visitAbort.signal === signal) this.#loaded = undefined;
+					return;
+				}
 				if (!enabled) {
+					this.#fallbackAfterLoadError = false;
 					this.store.set({ source: "disabled", surfaces: [], automations: [], error: undefined });
 					return;
 				}
 			} catch (error) {
 				if (this.#options.signal.aborted) return;
+				if (signal.aborted) {
+					if (this.state.source === "loading" && this.#visitAbort.signal === signal) this.#loaded = undefined;
+					return;
+				}
 				if (isMissingSurfaceRpcError(error) || isSurfacesDisabledError(error)) {
+					this.#fallbackAfterLoadError = false;
 					this.store.set({ source: "disabled", surfaces: [], automations: [], error: undefined });
 					return;
 				}
 				// WHY: Keep loading on transient network errors so Surfaces do not stay hidden or redirect home for the rest of the session.
-				this.#loaded = undefined;
+				if (this.#visitAbort.signal === signal) this.#loaded = undefined;
 				this.store.set({ source: "loading", error: describe(error) });
-				if (!this.#retryLoadTimer) {
+				if (!this.#retryLoadTimer && !this.#suspended) {
 					this.#retryLoadTimer = setTimeout(() => {
 						this.#retryLoadTimer = undefined;
-						if (!this.#options.signal.aborted && this.state.source === "loading") {
+						if (!this.#options.signal.aborted && !this.#suspended && this.state.source === "loading") {
 							void this.load();
 						}
 					}, POLL_MS);
@@ -1433,23 +2756,43 @@ export class SurfacesStore {
 			}
 		}
 		try {
-			let surfaces = await client.listSurfaces(this.#options.companyId);
+			let surfaces = await client.listSurfaces(this.#options.companyId, signal);
 			if (this.#options.signal.aborted) return;
+			if (signal.aborted) {
+				if (this.state.source === "loading" && this.#visitAbort.signal === signal) this.#loaded = undefined;
+				return;
+			}
 			if (surfaces.length === 0 && client.bootstrapCompanySurfaces) {
 				try {
-					surfaces = await client.bootstrapCompanySurfaces(this.#options.companyId);
+					surfaces = await client.bootstrapCompanySurfaces(this.#options.companyId, signal);
 					if (this.#options.signal.aborted) return;
+					if (signal.aborted) {
+						if (this.state.source === "loading" && this.#visitAbort.signal === signal) this.#loaded = undefined;
+						return;
+					}
 				} catch (bootstrapError) {
+					if (this.#options.signal.aborted || signal.aborted) {
+						if (this.state.source === "loading" && this.#visitAbort.signal === signal) this.#loaded = undefined;
+						return;
+					}
 					if (!isMissingSurfaceRpcError(bootstrapError)) {
 						/* WHY: Viewers without write rights cannot bootstrap rows; fall through cleanly. */
 					}
 				}
 			}
 			if (surfaces.length === 0) this.#useLocal();
-			else this.store.set({ source: "cloud", surfaces: sortSurfaces(surfaces) });
+			else {
+				this.#fallbackAfterLoadError = false;
+				this.store.set({ source: "cloud", surfaces: sortSurfaces(surfaces) });
+			}
 		} catch (error) {
 			if (this.#options.signal.aborted) return;
+			if (signal.aborted) {
+				if (this.state.source === "loading" && this.#visitAbort.signal === signal) this.#loaded = undefined;
+				return;
+			}
 			if (isSurfacesDisabledError(error)) {
+				this.#fallbackAfterLoadError = false;
 				this.store.set({ source: "disabled", surfaces: [], automations: [], error: undefined });
 				return;
 			}
@@ -1460,6 +2803,7 @@ export class SurfacesStore {
 	}
 
 	#useLocal(error?: string): void {
+		this.#fallbackAfterLoadError = Boolean(error);
 		const cached = this.#options.localInteractive ? localSandboxCache.get(this.#options.companyId) : undefined;
 		if (cached) {
 			localSandboxCache.delete(this.#options.companyId);
@@ -1479,7 +2823,7 @@ export class SurfacesStore {
 				localStudioBinaries: cached.localStudioBinaries,
 				surfaceLooks: cached.surfaceLooks,
 				studioPatches: cached.studioPatches,
-				hiddenChanges: cached.hiddenChanges,
+				optionPick: cached.optionPick ?? {},
 				publishedChangeIds: cached.publishedChangeIds ?? {},
 				...(error ? { error } : {}),
 			});
@@ -1497,13 +2841,26 @@ export class SurfacesStore {
 			this.#options.sandboxMode !== false &&
 			isThetabandCompany(this.companyName)
 		) {
-			this.orchestrateStarterSurfaces();
+			if (localSandbox) {
+				this.orchestrateStarterSurfaces();
+			} else {
+				void loadLocalSandbox().then(() => {
+					if (!this.#options.signal.aborted) this.orchestrateStarterSurfaces();
+				});
+			}
 		}
 	}
 
 	orchestrateStarterSurfaces(): readonly SurfaceSummary[] {
 		if (!this.isLocalInteractive) return [];
-		const plan = starterOrchestrationPlan(this.companyName);
+		const sandbox = localSandbox;
+		if (!sandbox) {
+			void loadLocalSandbox().then(() => {
+				if (!this.#options.signal.aborted) this.orchestrateStarterSurfaces();
+			});
+			return [];
+		}
+		const plan = sandbox.starterOrchestrationPlan(this.companyName);
 		const now = new Date().toISOString();
 		const createdSurfaces: SurfaceSummary[] = [];
 		const taken = new Set(this.state.surfaces.map((surface) => surface.slug));
@@ -1532,10 +2889,10 @@ export class SurfacesStore {
 			nextLooks[surface.id] = look;
 			if (spec.archetype === "studio") {
 				nextStudioBase[surface.id] = {
-					...starterStudioFiles(surface, this.companyName, spec.kind, spec.brief),
+					...sandbox.starterStudioFiles(surface, this.companyName, spec.kind, spec.brief),
 					...(spec.attachedReports ?? {}),
 				};
-				const binaries = starterStudioBinaries(surface, this.companyName, spec.kind);
+				const binaries = sandbox.starterStudioBinaries(surface, this.companyName, spec.kind);
 				if (Object.keys(binaries).length > 0) nextStudioBinaries[surface.id] = binaries;
 			} else if (spec.attachedReports && Object.keys(spec.attachedReports).length > 0) {
 				nextStudioBase[surface.id] = { ...spec.attachedReports };
@@ -1769,25 +3126,56 @@ export class SurfacesStore {
 	): Promise<SurfaceAutomationSummary | undefined> {
 		const existing = this.state.automations.find((item) => item.id === id);
 		if (!existing) return undefined;
-		if (this.state.source === "cloud" && !id.startsWith("local-") && this.#options.client?.updateAutomation) {
-			const updated = await this.#run(`automation:${id}`, (client) =>
-				client.updateAutomation!(id, {
-					...(patch.title !== undefined ? { title: patch.title.trim() } : {}),
-					...(patch.prompt !== undefined ? { prompt: patch.prompt.trim() } : {}),
-					...(patch.scheduleSummary !== undefined ? { scheduleSummary: patch.scheduleSummary.trim() } : {}),
-					...(patch.targetSurfaceSlug !== undefined ? { targetSurfaceSlug: patch.targetSurfaceSlug } : {}),
-				}),
-			);
-			if (!updated) return undefined;
-			this.store.set((state) => ({
-				automations: state.automations.map((item) => (item.id === id ? updated : item)),
-				scheduledAgentPrompts: {
-					...state.scheduledAgentPrompts,
-					[id]: updated.prompt ?? patch.prompt?.trim() ?? state.scheduledAgentPrompts[id] ?? "",
-				},
-				error: undefined,
-			}));
-			return updated;
+		if (this.state.source === "cloud" && !id.startsWith("local-")) {
+			if (!existing.ownable) {
+				const nextTitle = patch.title?.trim();
+				const initialPrompt =
+					this.state.scheduledAgentPrompts[id] ?? existing.lastOutcomeSummary ?? existing.scheduleSummary;
+				const promptChanged = patch.prompt !== undefined && patch.prompt.trim() !== initialPrompt.trim();
+				const scheduleChanged =
+					patch.scheduleSummary !== undefined && patch.scheduleSummary.trim() !== existing.scheduleSummary.trim();
+				const targetChanged =
+					patch.targetSurfaceSlug !== undefined &&
+					(patch.targetSurfaceSlug || null) !== (existing.targetSurfaceSlug || null);
+				if (!nextTitle || promptChanged || scheduleChanged || targetChanged || !this.#options.renameLegacyRoutine) {
+					this.store.set({ error: this.#options.unavailableMessage });
+					return undefined;
+				}
+				const renameLegacyRoutine = this.#options.renameLegacyRoutine;
+				const ok = await this.#run(`automation:${id}`, async () => {
+					await renameLegacyRoutine(id, existing.key, nextTitle, this.#visitAbort.signal);
+					return true;
+				});
+				if (!ok) return undefined;
+				const updated: SurfaceAutomationSummary = { ...existing, title: nextTitle };
+				this.store.set((state) => ({
+					automations: state.automations.map((item) => (item.id === id ? updated : item)),
+					error: undefined,
+				}));
+				return updated;
+			}
+			if (this.#options.client?.updateAutomation) {
+				const updated = await this.#run(`automation:${id}`, (client) =>
+					client.updateAutomation!(id, {
+						...(patch.title !== undefined ? { title: patch.title.trim() } : {}),
+						...(patch.prompt !== undefined ? { prompt: patch.prompt.trim() } : {}),
+						...(patch.scheduleSummary !== undefined ? { scheduleSummary: patch.scheduleSummary.trim() } : {}),
+						...(patch.targetSurfaceSlug !== undefined
+							? { targetSurfaceSlug: patch.targetSurfaceSlug || null }
+							: {}),
+					}),
+				);
+				if (!updated) return undefined;
+				this.store.set((state) => ({
+					automations: state.automations.map((item) => (item.id === id ? updated : item)),
+					scheduledAgentPrompts: {
+						...state.scheduledAgentPrompts,
+						[id]: updated.prompt ?? patch.prompt?.trim() ?? state.scheduledAgentPrompts[id] ?? "",
+					},
+					error: undefined,
+				}));
+				return updated;
+			}
 		}
 		if (!this.isLocalInteractive || !id.startsWith("local-")) {
 			this.store.set({ error: this.#options.unavailableMessage });
@@ -1796,7 +3184,8 @@ export class SurfacesStore {
 		const title = patch.title?.trim() || existing.title;
 		const schedule = patch.scheduleSummary?.trim() || existing.scheduleSummary;
 		const prompt = patch.prompt?.trim() ?? this.state.scheduledAgentPrompts[id] ?? existing.lastOutcomeSummary ?? "";
-		const target = patch.targetSurfaceSlug !== undefined ? patch.targetSurfaceSlug : existing.targetSurfaceSlug;
+		const target =
+			patch.targetSurfaceSlug !== undefined ? patch.targetSurfaceSlug || null : existing.targetSurfaceSlug;
 		const updated: SurfaceAutomationSummary = {
 			...existing,
 			title,
@@ -1815,18 +3204,42 @@ export class SurfacesStore {
 	}
 
 	async deleteScheduledAgent(id: string): Promise<boolean> {
-		if (this.state.source === "cloud" && !id.startsWith("local-") && this.#options.client?.deleteAutomation) {
-			const ok = await this.#run(`automation:delete:${id}`, (client) => client.deleteAutomation!(id));
-			if (!ok) return false;
-			this.store.set((state) => {
-				const scheduledAgentPrompts = { ...state.scheduledAgentPrompts };
-				delete scheduledAgentPrompts[id];
-				return {
-					automations: state.automations.filter((item) => item.id !== id),
-					scheduledAgentPrompts,
-				};
-			});
-			return true;
+		const existing = this.state.automations.find((item) => item.id === id);
+		if (this.state.source === "cloud" && !id.startsWith("local-")) {
+			if (existing && !existing.ownable) {
+				const deleteLegacyRoutine = this.#options.deleteLegacyRoutine;
+				if (!deleteLegacyRoutine) {
+					this.store.set({ error: this.#options.unavailableMessage });
+					return false;
+				}
+				const ok = await this.#run(`automation:delete:${id}`, async () => {
+					await deleteLegacyRoutine(id, existing.key, this.#visitAbort.signal);
+					return true;
+				});
+				if (!ok) return false;
+				this.store.set((state) => {
+					const scheduledAgentPrompts = { ...state.scheduledAgentPrompts };
+					delete scheduledAgentPrompts[id];
+					return {
+						automations: state.automations.filter((item) => item.id !== id),
+						scheduledAgentPrompts,
+					};
+				});
+				return true;
+			}
+			if (this.#options.client?.deleteAutomation) {
+				const ok = await this.#run(`automation:delete:${id}`, (client) => client.deleteAutomation!(id));
+				if (!ok) return false;
+				this.store.set((state) => {
+					const scheduledAgentPrompts = { ...state.scheduledAgentPrompts };
+					delete scheduledAgentPrompts[id];
+					return {
+						automations: state.automations.filter((item) => item.id !== id),
+						scheduledAgentPrompts,
+					};
+				});
+				return true;
+			}
 		}
 		if (!this.isLocalInteractive || !id.startsWith("local-")) return false;
 		this.store.set((state) => {
@@ -1841,21 +3254,24 @@ export class SurfacesStore {
 	}
 
 	async #loadUnseenNotes(client: SurfacesClient): Promise<void> {
-		if (!client.unseenSurfaceNotes) return;
+		if (!client.unseenSurfaceNotes || this.#suspended) return;
+		const signal = this.#visitAbort.signal;
 		try {
-			const unseen = await client.unseenSurfaceNotes(this.#options.companyId);
-			if (this.#options.signal.aborted) return;
+			const unseen = await client.unseenSurfaceNotes(this.#options.companyId, signal);
+			if (this.#options.signal.aborted || signal.aborted) return;
 			const next = Object.fromEntries(unseen.map((item) => [item.sessionId, item]));
-			if (JSON.stringify(next) !== JSON.stringify(this.state.unseenNotes)) this.store.set({ unseenNotes: next });
+			if (!deepEqual(next, this.state.unseenNotes)) this.store.set({ unseenNotes: next });
 		} catch {
 			/* WHY: Unseen notes are a mark on the rail; the last good list stays on screen. */
 		}
 	}
 
 	async #loadAutomations(client: SurfacesClient): Promise<void> {
+		if (this.#suspended) return;
+		const signal = this.#visitAbort.signal;
 		try {
-			const automations = await client.listAutomations(this.#options.companyId);
-			if (!this.#options.signal.aborted) {
+			const automations = await client.listAutomations(this.#options.companyId, signal);
+			if (!this.#options.signal.aborted && !signal.aborted) {
 				const prompts: Record<string, string> = {};
 				for (const item of automations) {
 					if (item.prompt) prompts[item.id] = item.prompt;
@@ -1864,26 +3280,45 @@ export class SurfacesStore {
 					const mergedPrompts = { ...state.scheduledAgentPrompts, ...prompts };
 					const promptsUnchanged = sameFileMap(state.scheduledAgentPrompts, mergedPrompts);
 					const automationsUnchanged =
-						state.automations.length === automations.length &&
-						JSON.stringify(state.automations) === JSON.stringify(automations);
+						state.automations.length === automations.length && deepEqual(state.automations, automations);
 					if (automationsUnchanged && promptsUnchanged) return {};
 					return {
 						...(automationsUnchanged ? {} : { automations }),
 						...(promptsUnchanged ? {} : { scheduledAgentPrompts: mergedPrompts }),
 					};
 				});
+				await this.#readCodesOnKey(signal);
 			}
 		} catch {
 			/* WHY: Automations are a quiet extra; a failed read must not block the surfaces themselves. */
 		}
 	}
 
+	async #readCodesOnKey(signal: AbortSignal): Promise<void> {
+		const { codesOnKey: read, userId } = this.#options;
+		if (!read || !this.state.automations.some((item) => automationOffForKey(item, userId))) return;
+		const codesOnKey = await read(signal).catch(() => this.state.codesOnKey);
+		if (!signal.aborted && codesOnKey !== this.state.codesOnKey) this.store.set({ codesOnKey });
+	}
+
+	async codesOnKeyNow(): Promise<boolean | undefined> {
+		const signal = this.#visitAbort.signal;
+		const read = this.#options.codesOnKey;
+		if (!read) return false;
+		const codesOnKey = await read(signal).catch(() => undefined);
+		if (signal.aborted) return undefined;
+		if (codesOnKey !== undefined && codesOnKey !== this.state.codesOnKey) this.store.set({ codesOnKey });
+		return codesOnKey;
+	}
+
 	async #loadMigration(client: SurfacesClient): Promise<void> {
+		if (this.#suspended) return;
+		const signal = this.#visitAbort.signal;
 		try {
-			const migration = await client.getMigrationChecklist(this.#options.companyId);
-			if (!this.#options.signal.aborted) this.store.set({ migration });
+			const migration = await client.getMigrationChecklist(this.#options.companyId, signal);
+			if (!this.#options.signal.aborted && !signal.aborted) this.store.set({ migration });
 		} catch {
-			if (!this.#options.signal.aborted)
+			if (!this.#options.signal.aborted && !signal.aborted)
 				this.store.set({ migration: synthesizeMigration(this.#options.migration()) });
 		}
 	}
@@ -1912,14 +3347,11 @@ export class SurfacesStore {
 			...synthesized,
 			...keptCreated.filter((surface) => !taken.has(surface.slug)),
 		]);
-		const nextSurfaces =
-			JSON.stringify(mergedSurfaces) !== JSON.stringify(this.state.surfaces) ? mergedSurfaces : undefined;
+		const nextSurfaces = !deepEqual(mergedSurfaces, this.state.surfaces) ? mergedSurfaces : undefined;
 		const nextMigration = !this.state.migration?.alreadyMigrated
 			? (() => {
 					const synthesizedMigration = synthesizeMigration(this.#options.migration());
-					return JSON.stringify(synthesizedMigration) !== JSON.stringify(this.state.migration)
-						? synthesizedMigration
-						: undefined;
+					return !deepEqual(synthesizedMigration, this.state.migration) ? synthesizedMigration : undefined;
 				})()
 			: undefined;
 		if (nextSurfaces || nextMigration) {
@@ -1938,26 +3370,84 @@ export class SurfacesStore {
 		return this.#inFlightWorkspaceRefreshes.has(surfaceId);
 	}
 
-	setActiveSurface(surfaceId: string | undefined): void {
-		this.#activeSurfaceId = surfaceId;
+	isPreviewSyncing(surfaceId: string): boolean {
+		return Boolean(this.state.previewSyncing[surfaceId]);
 	}
 
+	readonly #requestedStudioTabs = new Map<string, string>();
+
+	requestStudioTab(slug: string, tab: string): void {
+		this.#requestedStudioTabs.set(slug.toLowerCase(), tab.toLowerCase());
+	}
+
+	consumeRequestedStudioTab(slug: string): string | undefined {
+		const key = slug.toLowerCase();
+		const tab = this.#requestedStudioTabs.get(key);
+		if (tab !== undefined) this.#requestedStudioTabs.delete(key);
+		return tab;
+	}
+
+	setActiveSurface(surfaceId: string | undefined): void {
+		const changed = this.#activeSurfaceId !== surfaceId;
+		this.#activeSurfaceId = surfaceId;
+		if (changed && this.state.layerTrial?.surfaceId !== surfaceId && this.state.layerTrial)
+			this.store.set({ layerTrial: undefined });
+		if (surfaceId && this.isDirectApply(surfaceId) && this.state.drawer?.surfaceId === surfaceId) {
+			this.closeDrawer();
+		}
+		if (
+			changed &&
+			surfaceId &&
+			this.state.workspaces[surfaceId] &&
+			!this.#inFlightWorkspaceRefreshes.has(surfaceId)
+		) {
+			this.#maybeAutoSyncPreview(surfaceId);
+		}
+	}
+
+	#openSeq = 0;
+	#openingSlug: string | undefined;
+
 	clearActiveSurface(surfaceId: string): void {
-		if (this.#activeSurfaceId === surfaceId) this.#activeSurfaceId = undefined;
+		const clearingOpening =
+			this.#openingSlug !== undefined && surfaceBySlug(this.state, this.#openingSlug)?.id === surfaceId;
+		if (this.#activeSurfaceId === surfaceId || clearingOpening) {
+			if (this.#activeSurfaceId === surfaceId) {
+				this.#activeSurfaceId = undefined;
+				this.#clearPreviewSyncRetry(surfaceId, false);
+			}
+			this.#openSeq += 1;
+			this.#openingSlug = undefined;
+		}
+		if (this.state.opsPanelSurfaceId === surfaceId) this.store.set({ opsPanelSurfaceId: undefined });
+	}
+
+	isActiveSurface(surfaceId: string): boolean {
+		return this.#activeSurfaceId === surfaceId;
 	}
 
 	async openSurface(slug: string): Promise<SurfaceWorkspace | undefined> {
-		await this.load();
+		const seq = ++this.#openSeq;
+		this.#openingSlug = slug;
+		if (this.state.source === "loading") await this.load();
+		if (this.#openSeq !== seq) return undefined;
 		const surface = surfaceBySlug(this.state, slug);
 		if (!surface) return undefined;
 		this.#activeSurfaceId = surface.id;
 		this.#hydratedAttempted.delete(surface.id);
+		this.#requestedWebsiteBuild.delete(surface.id);
+		this.#previewSyncSettledBaselineKey.delete(surface.id);
+		this.#clearPreviewSyncRetry(surface.id);
 		if (isLocalSurfaceId(surface.id) || !this.#options.client) {
 			const existing = this.workspace(surface.id) ?? localWorkspace(surface);
 			this.#putWorkspace({ ...existing, surface });
 			return this.workspace(surface.id);
 		}
-		return this.refreshWorkspace(surface.id);
+		const workspace = await this.refreshWorkspace(surface.id);
+		if (!workspace && this.state.workspaces[surface.id]) {
+			this.#maybeAutoSyncPreview(surface.id);
+		}
+		return workspace;
 	}
 
 	hydrateWorkspace(surfaceId: string): void {
@@ -1981,16 +3471,17 @@ export class SurfacesStore {
 		options?: { readonly background?: boolean },
 	): Promise<SurfaceWorkspace | undefined> {
 		const client = this.#options.client;
-		if (!client || isLocalSurfaceId(surfaceId)) return this.workspace(surfaceId);
+		if (!client || isLocalSurfaceId(surfaceId) || this.#suspended) return this.workspace(surfaceId);
 		const reqId = ++this.#workspaceReqSeq;
 		const startEpoch = this.#workspaceEpoch.get(surfaceId) ?? 0;
+		const signal = this.#visitAbort.signal;
 		this.#latestWorkspaceReq.set(surfaceId, reqId);
 		this.#inFlightWorkspaceRefreshes.add(surfaceId);
 		let rerun = false;
 		let result: SurfaceWorkspace | undefined;
 		try {
-			const workspace = await client.getSurfaceWorkspace(surfaceId);
-			if (this.#options.signal.aborted) return undefined;
+			const workspace = await client.getSurfaceWorkspace(surfaceId, signal);
+			if (this.#options.signal.aborted || signal.aborted) return undefined;
 			if (this.#latestWorkspaceReq.get(surfaceId) !== reqId) {
 				return this.workspace(surfaceId);
 			}
@@ -1999,10 +3490,15 @@ export class SurfacesStore {
 				result = this.workspace(surfaceId);
 			} else {
 				this.#putWorkspace(workspace, false, options);
+				const hint = this.#websiteRefreshAfter.get(surfaceId);
+				if (hint !== undefined && reqId > hint) this.#websiteRefreshAfter.delete(surfaceId);
+				if (this.state.layered[surfaceId] && this.unseenNotesOn(surfaceId)) this.store.notify();
 				result = workspace;
 			}
 		} catch (error) {
-			if (
+			if (signal.aborted && !this.#options.signal.aborted) {
+				if (!this.state.workspaces[surfaceId]) this.#hydratedAttempted.delete(surfaceId);
+			} else if (
 				!options?.background &&
 				!this.#options.signal.aborted &&
 				this.#latestWorkspaceReq.get(surfaceId) === reqId
@@ -2015,7 +3511,13 @@ export class SurfacesStore {
 				this.#inFlightWorkspaceRefreshes.delete(surfaceId);
 			}
 		}
-		if (rerun && !this.#options.signal.aborted && this.#latestWorkspaceReq.get(surfaceId) === reqId) {
+		if (
+			rerun &&
+			!this.#options.signal.aborted &&
+			!signal.aborted &&
+			!this.#suspended &&
+			this.#latestWorkspaceReq.get(surfaceId) === reqId
+		) {
 			return this.refreshWorkspace(surfaceId, retryDepth + 1, options);
 		}
 		return result;
@@ -2036,12 +3538,27 @@ export class SurfacesStore {
 		this.#previewPassMeta.set(previewId, { pass, mintedAt: Date.now(), consumed: true });
 	}
 
+	websitePreview(surface: SurfaceSummary): SurfacePreviewCompositionState["website"] {
+		const state = this.workspace(surface.id)?.previewState;
+		return this.state.source === "cloud" && state && previewMatchesSurface(surface, state)
+			? state.website
+			: undefined;
+	}
+
 	remintPreviewPass(surfaceId: string, previewId: string, stalePass?: string): Promise<boolean> {
 		if (stalePass) this.markPreviewPassConsumed(previewId, stalePass);
 		return this.#ensurePreviewPass(surfaceId, previewId);
 	}
 
-	#putWorkspace(workspace: SurfaceWorkspace, bumpEpoch = true, options?: { readonly background?: boolean }): void {
+	#putWorkspace(
+		workspace: SurfaceWorkspace,
+		bumpEpoch = true,
+		options?: { readonly background?: boolean; readonly fromPreviewSync?: boolean },
+	): void {
+		if (!previewMatchesSurface(workspace.surface, workspace.previewState)) {
+			const preview = emptyPreview(workspace.surface.id);
+			workspace = { ...workspace, previewState: { ...preview, primary: { ...preview.primary, status: "failed" } } };
+		}
 		const surfaceId = workspace.surface.id;
 		const background =
 			options?.background === true &&
@@ -2049,19 +3566,50 @@ export class SurfacesStore {
 			surfaceId !== this.state.drawer?.surfaceId;
 		const prevWorkspace = this.state.workspaces[surfaceId];
 		const prevSurface = prevWorkspace?.surface ?? this.state.surfaces.find((surface) => surface.id === surfaceId);
+		const recPrefix = `${surfaceId}:`;
+		const recRevision = workspace.surface.folderRevision ?? 0;
+		const recHead = workspace.previewState.website?.commitSha ?? workspace.surface.liveHeadSha ?? "";
+		const recCurrentPrefix = `${surfaceId}:${recRevision}:${recHead}:`;
+		const presentRecKeys = new Set<string>();
+		for (const rec of workspace.reconciliations ?? []) {
+			const ids = [...new Set(rec.selectedChangeIds.filter(Boolean))].sort();
+			if (ids.length) presentRecKeys.add(`${recCurrentPrefix}${ids.join(",")}`);
+		}
+		const staleRecKeys: string[] = [];
+		for (const key of Object.keys(this.state.reconciliationRequests)) {
+			if (!key.startsWith(recPrefix)) continue;
+			if (this.state.reconciliationRequests[key] === "pending") continue;
+			if (!key.startsWith(recCurrentPrefix)) staleRecKeys.push(key);
+		}
+		for (const key of staleRecKeys) this.#reconciliationRequested.delete(key);
+		for (const key of [...this.#reconciliationRequested]) {
+			if (!key.startsWith(recPrefix)) continue;
+			if (this.state.reconciliationRequests[key] !== undefined && !staleRecKeys.includes(key)) continue;
+			if (!presentRecKeys.has(key)) this.#reconciliationRequested.delete(key);
+		}
 		if (bumpEpoch) {
 			this.#workspaceEpoch.set(surfaceId, (this.#workspaceEpoch.get(surfaceId) ?? 0) + 1);
 		}
 		const now = Date.now();
 		const trackIncomingPass = (frame: SurfaceWorkspace["previewState"]["primary"]): void => {
-			if (!frame.previewId || !frame.memberPass) return;
-			const existing = this.#previewPassMeta.get(frame.previewId);
-			if (!existing || existing.pass !== frame.memberPass) {
-				this.#previewPassMeta.set(frame.previewId, { pass: frame.memberPass, mintedAt: now, consumed: false });
+			if (frame.previewId && frame.memberPass) {
+				const existing = this.#previewPassMeta.get(frame.previewId);
+				if (!existing || existing.pass !== frame.memberPass) {
+					this.#previewPassMeta.set(frame.previewId, { pass: frame.memberPass, mintedAt: now, consumed: false });
+				}
+			}
+			if (frame.kept?.previewId && frame.kept.memberPass) {
+				const existing = this.#previewPassMeta.get(frame.kept.previewId);
+				if (!existing || existing.pass !== frame.kept.memberPass) {
+					this.#previewPassMeta.set(frame.kept.previewId, {
+						pass: frame.kept.memberPass,
+						mintedAt: now,
+						consumed: false,
+					});
+				}
 			}
 		};
-		trackIncomingPass(workspace.previewState.primary);
-		for (const entry of workspace.previewState.compareFrames) trackIncomingPass(entry.frame);
+		for (const frame of previewFrames(workspace.previewState)) trackIncomingPass(frame);
 		const sessions = [...workspace.activeSessions, ...workspace.recentHistory];
 		const extractedPatches: Record<string, readonly StudioPatchOp[]> = {};
 		for (const session of sessions) {
@@ -2114,7 +3662,9 @@ export class SurfacesStore {
 				isFolderSurface &&
 				prevSurface &&
 				(workspace.surface.publishStatus !== prevSurface.publishStatus ||
-					workspace.surface.unpublishedChangeCount !== prevSurface.unpublishedChangeCount)
+					workspace.surface.unpublishedChangeCount !== prevSurface.unpublishedChangeCount ||
+					workspace.surface.folderRevision !== prevSurface.folderRevision ||
+					workspace.surface.history?.cursorSeq !== prevSurface.history?.cursorSeq)
 			) {
 				needsVisibleFileReload = true;
 			}
@@ -2128,56 +3678,66 @@ export class SurfacesStore {
 		this.store.set((state) => {
 			const prevState = state.workspaces[surfaceId]?.previewState;
 			const prevPasses = new Map<string, { readonly doorActionUrl: string | null; readonly memberPass: string }>();
-			if (prevState?.primary.previewId && prevState.primary.memberPass) {
-				prevPasses.set(prevState.primary.previewId, {
-					doorActionUrl: prevState.primary.doorActionUrl,
-					memberPass: prevState.primary.memberPass,
-				});
-			}
-			for (const entry of prevState?.compareFrames ?? []) {
-				if (entry.frame.previewId && entry.frame.memberPass) {
-					prevPasses.set(entry.frame.previewId, {
-						doorActionUrl: entry.frame.doorActionUrl,
-						memberPass: entry.frame.memberPass,
-					});
+			for (const frame of prevState ? previewFrames(prevState) : []) {
+				for (const item of [frame, frame.kept]) {
+					if (item?.previewId && item.memberPass) {
+						prevPasses.set(item.previewId, { doorActionUrl: item.doorActionUrl, memberPass: item.memberPass });
+					}
 				}
 			}
-			const keepPass = <T extends SurfaceWorkspace["previewState"]["primary"]>(frame: T): T => {
-				if (frame.status !== "ready" || !frame.previewId || frame.memberPass) return frame;
-				const prev = prevPasses.get(frame.previewId);
-				if (!prev) return frame;
-				const meta = this.#previewPassMeta.get(frame.previewId);
-				if (
-					meta &&
+			const usablePrevPass = (
+				previewId: string,
+			): { readonly doorActionUrl: string | null; readonly memberPass: string } | null => {
+				const prev = prevPasses.get(previewId);
+				if (!prev) return null;
+				const meta = this.#previewPassMeta.get(previewId);
+				return meta &&
 					meta.pass === prev.memberPass &&
 					(meta.consumed || now - meta.mintedAt >= PREVIEW_PASS_TTL_MS)
-				) {
-					return frame;
-				}
-				return {
-					...frame,
-					doorActionUrl: frame.doorActionUrl ?? prev.doorActionUrl,
-					memberPass: prev.memberPass,
-				};
+					? null
+					: prev;
 			};
-			const nextPrimary = keepPass(workspace.previewState.primary);
-			const nextCompare = workspace.previewState.compareFrames.map((entry) => ({
-				...entry,
-				frame: keepPass(entry.frame),
-			}));
+			const keepPass = <T extends SurfaceWorkspace["previewState"]["primary"]>(frame: T): T => {
+				let next: T = frame;
+				if (next.kept && !next.kept.memberPass) {
+					const prevKept = usablePrevPass(next.kept.previewId);
+					if (prevKept) {
+						next = {
+							...next,
+							kept: {
+								...next.kept,
+								doorActionUrl: next.kept.doorActionUrl ?? prevKept.doorActionUrl,
+								memberPass: prevKept.memberPass,
+							},
+						};
+					}
+				}
+				if (next.status === "ready" && next.previewId && !next.memberPass) {
+					const prev = usablePrevPass(next.previewId);
+					if (prev) {
+						next = {
+							...next,
+							doorActionUrl: next.doorActionUrl ?? prev.doorActionUrl,
+							memberPass: prev.memberPass,
+						};
+					}
+				}
+				return next;
+			};
 			const mergedWorkspace: SurfaceWorkspace = {
 				...workspace,
-				previewState: {
-					...workspace.previewState,
-					primary: nextPrimary,
-					compareFrames: nextCompare,
-				},
+				previewState: mapPreviewFrames(workspace.previewState, keepPass),
 			};
 			const notes = reconcileNotes(state.notes, sessions);
-			const nextPatches =
-				Object.keys(extractedPatches).length > 0
-					? { ...state.studioPatches, ...extractedPatches }
-					: state.studioPatches;
+			let patchesChanged = false;
+			for (const changeId in extractedPatches) {
+				if (!Object.hasOwn(extractedPatches, changeId)) continue;
+				if (!deepEqual(state.studioPatches[changeId], extractedPatches[changeId])) {
+					patchesChanged = true;
+					break;
+				}
+			}
+			const nextPatches = patchesChanged ? { ...state.studioPatches, ...extractedPatches } : state.studioPatches;
 			let nextPendingStudioPatches = state.pendingStudioPatches;
 			if (newlyLandedPatches.length > 0 || unmergedChangeIds.size > 0) {
 				const existingPending = (state.pendingStudioPatches[surfaceId] ?? []).filter(
@@ -2194,20 +3754,38 @@ export class SurfacesStore {
 				else delete copy[surfaceId];
 				nextPendingStudioPatches = copy;
 			}
+			let nextReconciliationRequests = state.reconciliationRequests;
+			if (staleRecKeys.length > 0) {
+				let copied: Record<string, "pending" | "failed"> | undefined;
+				for (const key of staleRecKeys) {
+					if (Object.hasOwn(state.reconciliationRequests, key)) {
+						copied ??= { ...state.reconciliationRequests };
+						delete copied[key];
+					}
+				}
+				if (copied) nextReconciliationRequests = copied;
+			}
 			const existingWorkspace = state.workspaces[surfaceId];
-			const workspaceUnchanged =
-				existingWorkspace !== undefined && JSON.stringify(existingWorkspace) === JSON.stringify(mergedWorkspace);
+			const workspaceUnchanged = existingWorkspace !== undefined && deepEqual(existingWorkspace, mergedWorkspace);
 			const existingSurface = state.surfaces.find((surface) => surface.id === surfaceId);
-			const surfaceUnchanged =
-				existingSurface !== undefined && JSON.stringify(existingSurface) === JSON.stringify(workspace.surface);
-			const patchesChanged =
-				nextPatches !== state.studioPatches && JSON.stringify(nextPatches) !== JSON.stringify(state.studioPatches);
+			const surfaceUnchanged = existingSurface !== undefined && deepEqual(existingSurface, workspace.surface);
+			const trial = state.layerTrial;
+			const trialClosed =
+				trial?.surfaceId === surfaceId &&
+				!layerProposals(mergedWorkspace).some(
+					(proposal) =>
+						proposal.id === trial.proposalId &&
+						(!trial.versionId || proposal.versions.some((version) => version.id === trial.versionId)),
+				);
+			const clearOpsPanel = state.opsPanelSurfaceId === surfaceId && !workspaceHasOpenWork(mergedWorkspace);
 			if (
 				workspaceUnchanged &&
 				surfaceUnchanged &&
 				!patchesChanged &&
 				nextPendingStudioPatches === state.pendingStudioPatches &&
-				notes.length === state.notes.length
+				nextReconciliationRequests === state.reconciliationRequests &&
+				notes.length === state.notes.length &&
+				!clearOpsPanel
 			) {
 				return {};
 			}
@@ -2224,7 +3802,12 @@ export class SurfacesStore {
 				...(nextPendingStudioPatches !== state.pendingStudioPatches
 					? { pendingStudioPatches: nextPendingStudioPatches }
 					: {}),
+				...(nextReconciliationRequests !== state.reconciliationRequests
+					? { reconciliationRequests: nextReconciliationRequests }
+					: {}),
 				...(notes.length !== state.notes.length ? { notes } : {}),
+				...(trialClosed ? { layerTrial: undefined } : {}),
+				...(clearOpsPanel ? { opsPanelSurfaceId: undefined } : {}),
 			};
 		});
 		const stored = this.state.workspaces[surfaceId];
@@ -2232,15 +3815,24 @@ export class SurfacesStore {
 			this.#reconcilePendingPublish(stored.surface);
 			this.#reconcilePendingMerges(stored);
 		}
-		if (!background && stored && !isLocalSurfaceId(surfaceId) && this.#options.client?.mintPreviewPass) {
+		if (
+			!background &&
+			stored &&
+			!isLocalSurfaceId(surfaceId) &&
+			!this.isWorkbenchSurface(stored.surface) &&
+			this.#options.client?.mintPreviewPass
+		) {
 			const frames = [stored.previewState.primary, ...stored.previewState.compareFrames.map((entry) => entry.frame)];
-			for (const frame of frames) {
-				if (frame.status === "ready" && frame.previewId && !frame.memberPass) {
-					const meta = this.#previewPassMeta.get(frame.previewId);
-					if (!meta || !meta.consumed || meta.retryMint) {
-						void this.#ensurePreviewPass(surfaceId, frame.previewId);
-					}
+			const maybeMint = (previewId: string | null | undefined, memberPass: string | null | undefined): void => {
+				if (!previewId || memberPass) return;
+				const meta = this.#previewPassMeta.get(previewId);
+				if (!meta || !meta.consumed || meta.retryMint) {
+					void this.#ensurePreviewPass(surfaceId, previewId);
 				}
+			};
+			for (const frame of frames) {
+				if (frame.status === "ready") maybeMint(frame.previewId, frame.memberPass);
+				if (frame.status === "failed" && frame.kept) maybeMint(frame.kept.previewId, frame.kept.memberPass);
 			}
 		}
 		if (canSyncCloudFiles) {
@@ -2250,53 +3842,118 @@ export class SurfacesStore {
 				void this.refreshCloudFiles(workspace.surface);
 			}
 		}
-		if (
-			!background &&
-			stored &&
-			this.state.source === "cloud" &&
-			!isLocalSurfaceId(workspace.surface.id) &&
-			this.#options.client &&
-			stored.surface.archetype === "live_build" &&
-			stored.surface.sourceKind === "code_repo" &&
-			stored.previewState.mode !== "compare"
-		) {
-			const info = this.#previewSelectionInfo(workspace.surface.id);
-			if (info.hasOpenChanges) {
-				const primary = stored.previewState.primary;
-				const primaryIds = [...new Set(primary.toggledChangeIds)].sort().join(",");
-				const stalePreviewId = Boolean(
-					primary.previewId &&
-						this.#previewIdSelectionKey.has(primary.previewId) &&
-						this.#previewIdSelectionKey.get(primary.previewId) !== info.selectionKey,
-				);
-				const matchesPrimary =
-					primary.status !== "live_baseline" &&
-					primary.status !== "failed" &&
-					!stalePreviewId &&
-					primaryIds === info.toggledKey;
-				if (matchesPrimary) {
-					this.#lastPreviewSyncKey.set(workspace.surface.id, info.selectionKey);
-				} else if (this.#lastPreviewSyncKey.get(workspace.surface.id) !== info.selectionKey) {
-					this.#lastPreviewSyncKey.set(workspace.surface.id, info.selectionKey);
-					void this.#syncPreview(workspace.surface.id, { background: true });
-				}
-			} else {
-				const primary = stored.previewState.primary;
-				if (primary.status !== "live_baseline") {
-					const emptyKey = `empty|${info.selectionKey}`;
-					if (this.#lastPreviewSyncKey.get(workspace.surface.id) !== emptyKey) {
-						this.#lastPreviewSyncKey.set(workspace.surface.id, emptyKey);
-						void this.#syncPreview(workspace.surface.id, { background: true });
-					}
-				} else {
-					this.#lastPreviewSyncKey.delete(workspace.surface.id);
-				}
-			}
+		if (!background) {
+			this.#maybeAutoSyncPreview(workspace.surface.id, { fromPreviewSync: options?.fromPreviewSync });
 		}
 		this.#syncPolling();
 	}
 
+	#maybeAutoSyncPreview(surfaceId: string, options?: { readonly fromPreviewSync?: boolean }): void {
+		const stored = this.state.workspaces[surfaceId];
+		if (
+			!stored ||
+			this.state.source !== "cloud" ||
+			isLocalSurfaceId(surfaceId) ||
+			!this.#options.client ||
+			stored.surface.archetype !== "live_build" ||
+			stored.surface.sourceKind !== "code_repo" ||
+			this.isWorkbenchSurface(stored.surface) ||
+			this.isDirectApply(stored.surface)
+		) {
+			return;
+		}
+		const info = this.#previewSelectionInfo(surfaceId);
+		if (this.state.mode === "compare" && (info.selection.compareSessionIds?.length ?? 0) >= 2) {
+			return;
+		}
+		const website = this.websitePreview(stored.surface);
+		if (!website || (website.frame && website.deployed?.frame !== null)) {
+			this.#requestedWebsiteBuild.delete(surfaceId);
+		} else if (this.state.layered[surfaceId] && !options?.fromPreviewSync) {
+			const key = JSON.stringify([info.selectionKey, website.deployed?.commitSha]);
+			if (this.#requestedWebsiteBuild.get(surfaceId) !== key && !this.isPreviewSyncing(surfaceId)) {
+				this.#requestedWebsiteBuild.set(surfaceId, key);
+				void this.#syncPreview(surfaceId, { background: true });
+				return;
+			}
+		}
+		const primary = stored.previewState.primary;
+		if (info.hasOpenChanges) {
+			const primaryIds = [...new Set(primary.toggledChangeIds)].sort().join(",");
+			const stalePreviewId = Boolean(
+				primary.previewId &&
+					(this.state.layered[surfaceId] || this.#previewIdSelectionKey.has(primary.previewId)) &&
+					this.#previewIdSelectionKey.get(primary.previewId) !== info.selectionKey,
+			);
+			const matchesPrimary =
+				primary.status !== "live_baseline" &&
+				primary.status !== "failed" &&
+				!stalePreviewId &&
+				primaryIds === info.toggledKey;
+			if (matchesPrimary) {
+				this.#lastPreviewSyncKey.set(surfaceId, info.selectionKey);
+				if (primary.previewId && !this.#previewIdSelectionKey.has(primary.previewId)) {
+					this.#previewIdSelectionKey.set(primary.previewId, info.selectionKey);
+				}
+				this.#previewSyncSettledBaselineKey.delete(surfaceId);
+				this.#clearPreviewSyncRetry(surfaceId);
+				return;
+			}
+			if (options?.fromPreviewSync) {
+				if (primary.status === "live_baseline") {
+					this.#previewSyncSettledBaselineKey.set(surfaceId, info.selectionKey);
+				}
+				return;
+			}
+			if (this.#previewSyncInFlight.has(surfaceId) || this.#previewSyncDebounceTimers.has(surfaceId)) {
+				return;
+			}
+			if (primary.status === "failed" && !stalePreviewId && primaryIds === info.toggledKey) {
+				if (this.#lastPreviewSyncKey.get(surfaceId) === info.selectionKey) return;
+				this.#lastPreviewSyncKey.set(surfaceId, info.selectionKey);
+				void this.#syncPreview(surfaceId, { background: true });
+				return;
+			}
+			if (
+				primary.status === "live_baseline" &&
+				this.#previewSyncSettledBaselineKey.get(surfaceId) === info.selectionKey
+			) {
+				return;
+			}
+			this.#lastPreviewSyncKey.set(surfaceId, info.selectionKey);
+			void this.#syncPreview(surfaceId, { background: true });
+		} else {
+			this.#previewSyncSettledBaselineKey.delete(surfaceId);
+			this.#clearPreviewSyncRetry(surfaceId);
+			if (primary.status !== "live_baseline") {
+				if (
+					options?.fromPreviewSync ||
+					this.#previewSyncInFlight.has(surfaceId) ||
+					this.#previewSyncDebounceTimers.has(surfaceId)
+				) {
+					return;
+				}
+				const emptyKey = `empty|${info.selectionKey}`;
+				if (this.#lastPreviewSyncKey.get(surfaceId) !== emptyKey) {
+					this.#lastPreviewSyncKey.set(surfaceId, emptyKey);
+					void this.#syncPreview(surfaceId, { background: true });
+				}
+			} else {
+				this.#lastPreviewSyncKey.delete(surfaceId);
+			}
+		}
+	}
+
 	#ensurePreviewPass(surfaceId: string, previewId: string): Promise<boolean> {
+		const workspace = this.workspace(surfaceId);
+		if (
+			!workspace ||
+			!previewFrames(workspace.previewState).some(
+				(frame) =>
+					(frame.status === "ready" && frame.previewId === previewId) || frame.kept?.previewId === previewId,
+			)
+		)
+			return Promise.resolve(false);
 		const mint = this.#options.client?.mintPreviewPass;
 		if (!mint || isLocalSurfaceId(surfaceId)) return Promise.resolve(false);
 		const inFlight = this.#mintingPreviewPasses.get(previewId);
@@ -2316,34 +3973,28 @@ export class SurfacesStore {
 					if (!workspace) return {};
 					let changed = false;
 					const patchFrame = <T extends SurfaceWorkspace["previewState"]["primary"]>(frame: T): T => {
-						if (frame.previewId !== grant.previewId) return frame;
-						changed = true;
-						return {
-							...frame,
-							doorActionUrl: grant.doorActionUrl,
-							memberPass: grant.memberPass,
-						};
+						let next: T = frame;
+						if (next.kept?.previewId === grant.previewId) {
+							changed = true;
+							next = {
+								...next,
+								kept: { ...next.kept, doorActionUrl: grant.doorActionUrl, memberPass: grant.memberPass },
+							};
+						}
+						if (next.previewId === grant.previewId) {
+							changed = true;
+							next = {
+								...next,
+								doorActionUrl: grant.doorActionUrl,
+								memberPass: grant.memberPass,
+							};
+						}
+						return next;
 					};
-					const primary = patchFrame(workspace.previewState.primary);
-					const compareFrames = workspace.previewState.compareFrames.map((entry) => ({
-						...entry,
-						frame: patchFrame(entry.frame),
-					}));
+					const previewState = mapPreviewFrames(workspace.previewState, patchFrame);
 					if (!changed) return {};
 					applied = true;
-					return {
-						workspaces: {
-							...state.workspaces,
-							[surfaceId]: {
-								...workspace,
-								previewState: {
-									...workspace.previewState,
-									primary,
-									compareFrames,
-								},
-							},
-						},
-					};
+					return { workspaces: { ...state.workspaces, [surfaceId]: { ...workspace, previewState } } };
 				});
 				return applied;
 			} catch {
@@ -2361,7 +4012,7 @@ export class SurfacesStore {
 
 	async refreshCloudFiles(surface: SurfaceSummary, options?: { readonly visible?: boolean }): Promise<void> {
 		const loadFiles = this.#options.loadCloudFiles;
-		if (!loadFiles || isLocalSurfaceId(surface.id)) return;
+		if (!loadFiles || this.#suspended || isLocalSurfaceId(surface.id)) return;
 		const visible = options?.visible === true;
 		if (this.#cloudFilesLoading.has(surface.id)) {
 			this.#cloudFilesDirty.add(surface.id);
@@ -2390,8 +4041,9 @@ export class SurfacesStore {
 		}
 		let shouldRerun = false;
 		let rerunVisible = false;
+		const signal = this.#visitAbort.signal;
 		try {
-			const contents = await loadFiles(surface, this.#options.signal);
+			const contents = await loadFiles(surface, signal);
 			if (!this.#options.signal.aborted && contents !== undefined) {
 				const { files, binaries } = contents;
 				this.store.set((state) => {
@@ -2445,7 +4097,10 @@ export class SurfacesStore {
 				});
 			}
 		} catch {
-			if (!this.#options.signal.aborted) {
+			if (signal.aborted && !this.#options.signal.aborted) {
+				this.#cloudFilesDirty.add(surface.id);
+				if (visible) this.#cloudFilesDirtyVisible.add(surface.id);
+			} else if (!this.#options.signal.aborted) {
 				this.store.set((state) => {
 					const existingPending = state.pendingStudioPatches[surface.id];
 					if (!existingPending?.length) return {};
@@ -2459,9 +4114,14 @@ export class SurfacesStore {
 			}
 		} finally {
 			this.#cloudFilesLoading.delete(surface.id);
-			if (!this.#options.signal.aborted && this.#cloudFilesDirty.delete(surface.id)) {
-				shouldRerun = true;
-				rerunVisible = this.#cloudFilesDirtyVisible.delete(surface.id) || visible;
+			if (!this.#options.signal.aborted && this.#cloudFilesDirty.has(surface.id)) {
+				if (this.#suspended) {
+					if (visible) this.#cloudFilesDirtyVisible.add(surface.id);
+				} else {
+					this.#cloudFilesDirty.delete(surface.id);
+					shouldRerun = true;
+					rerunVisible = this.#cloudFilesDirtyVisible.delete(surface.id) || visible;
+				}
 			} else {
 				this.#cloudFilesDirtyVisible.delete(surface.id);
 				if (!this.#options.signal.aborted) {
@@ -2481,18 +4141,18 @@ export class SurfacesStore {
 				}
 			}
 		}
-		if (shouldRerun && !this.#options.signal.aborted) {
+		if (shouldRerun && !this.#options.signal.aborted && !this.#suspended) {
 			const latestSurface = this.state.surfaces.find((item) => item.id === surface.id) ?? surface;
 			await this.refreshCloudFiles(latestSurface, { visible: rerunVisible });
 		}
 	}
 
 	onFolderHint(): void {
-		if (this.#options.signal.aborted || !this.#options.loadCloudFiles) return;
+		if (this.#options.signal.aborted || this.#suspended || !this.#options.loadCloudFiles) return;
 		if (this.#folderHintTimer) return;
 		this.#folderHintTimer = setTimeout(() => {
 			this.#folderHintTimer = undefined;
-			if (this.#options.signal.aborted || this.state.source !== "cloud") return;
+			if (this.#options.signal.aborted || this.#suspended || this.state.source !== "cloud") return;
 			const workspaces = Object.values(this.state.workspaces).filter(
 				(workspace) => !isLocalSurfaceId(workspace.surface.id),
 			);
@@ -2515,7 +4175,7 @@ export class SurfacesStore {
 	}
 
 	refreshPendingCloudFiles(): void {
-		if (this.state.source !== "cloud" || !this.#options.loadCloudFiles) return;
+		if (this.state.source !== "cloud" || this.#suspended || !this.#options.loadCloudFiles) return;
 		const seen = new Set<string>();
 		for (const workspace of Object.values(this.state.workspaces)) {
 			seen.add(workspace.surface.id);
@@ -2524,23 +4184,29 @@ export class SurfacesStore {
 			}
 		}
 		const identity = findIdentitySurface(this.state);
-		if (
-			identity &&
-			!seen.has(identity.id) &&
-			!isLocalSurfaceId(identity.id) &&
-			!this.state.cloudSurfaceFiles[identity.id]
-		) {
-			void this.refreshCloudFiles(identity);
+		if (identity && !isLocalSurfaceId(identity.id)) {
+			if (!seen.has(identity.id) && !this.state.cloudSurfaceFiles[identity.id]) {
+				void this.refreshCloudFiles(identity);
+			}
+			if (identity.activeSessionCount > 0 && !this.state.workspaces[identity.id]) {
+				this.hydrateWorkspace(identity.id);
+			}
 		}
 	}
 
+	refreshIdentityFiles(): void {
+		if (this.state.source !== "cloud" || !this.#options.loadCloudFiles) return;
+		const identity = findIdentitySurface(this.state);
+		if (identity && !isLocalSurfaceId(identity.id)) void this.refreshCloudFiles(identity);
+	}
+
 	onRealtimeHint(resource: "surfaces" | "company-file"): void {
-		if (this.#options.signal.aborted) return;
+		if (this.#options.signal.aborted || this.#suspended) return;
 		if (resource === "company-file") this.#pendingHintFiles = true;
 		if (this.#hintTimer) return;
 		this.#hintTimer = setTimeout(() => {
 			this.#hintTimer = undefined;
-			if (this.#options.signal.aborted) return;
+			if (this.#options.signal.aborted || this.#suspended) return;
 			const reloadFiles = this.#pendingHintFiles;
 			this.#pendingHintFiles = false;
 			if (this.state.source === "loading" && !this.#loaded) {
@@ -2578,7 +4244,17 @@ export class SurfacesStore {
 					const hasCrew = workspace.activeSessions.length > 0 || openExplorations(workspace).length > 0;
 					if (!activePoll && !hasCrew) continue;
 					refreshed.add(workspace.surface.id);
-					void this.refreshWorkspace(workspace.surface.id, 0, { background: !foreground });
+					const website = foreground && this.state.layered[workspace.surface.id];
+					if (website) this.#websiteRefreshAfter.set(workspace.surface.id, this.#workspaceReqSeq);
+					if (
+						!website ||
+						typeof document === "undefined" ||
+						document.visibilityState !== "hidden" ||
+						this.#workspaceNeedsPoll(workspace) ||
+						this.isSurfaceUpdating(workspace.surface.id)
+					) {
+						void this.refreshWorkspace(workspace.surface.id, 0, { background: !foreground });
+					}
 					if (reloadFiles && activePoll) void this.refreshCloudFiles(workspace.surface);
 				}
 				if (reloadFiles) {
@@ -2592,17 +4268,7 @@ export class SurfacesStore {
 	}
 
 	#workspaceNeedsPoll(workspace: SurfaceWorkspace): boolean {
-		return (
-			workspace.surface.publishStatus === "publishing" ||
-			workspace.previewState.primary.status === "composing" ||
-			workspace.previewState.primary.status === "building" ||
-			workspace.previewState.compareFrames.some(
-				(entry) => entry.frame.status === "composing" || entry.frame.status === "building",
-			) ||
-			workspace.activeSessions.some(
-				(session) => isRunningSession(session) || session.changes.some((change) => change.status === "merging"),
-			)
-		);
+		return workspaceNeedsFastPoll(workspace) || workspace.activeSessions.some(isRunningSession);
 	}
 
 	#pollDueWorkspaces(): void {
@@ -2620,17 +4286,16 @@ export class SurfacesStore {
 	}
 
 	#syncPolling(): void {
+		if (this.#suspended) {
+			if (this.#pollTimer) {
+				clearInterval(this.#pollTimer);
+				this.#pollTimer = undefined;
+				this.#pollIntervalMs = 0;
+			}
+			return;
+		}
 		const workspaces = Object.values(this.state.workspaces);
-		const fast = workspaces.some(
-			(workspace) =>
-				workspace.surface.publishStatus === "publishing" ||
-				workspace.previewState.primary.status === "composing" ||
-				workspace.previewState.primary.status === "building" ||
-				workspace.previewState.compareFrames.some(
-					(entry) => entry.frame.status === "composing" || entry.frame.status === "building",
-				) ||
-				workspace.activeSessions.some((session) => session.changes.some((change) => change.status === "merging")),
-		);
+		const fast = workspaces.some(workspaceNeedsFastPoll);
 		const running = fast || workspaces.some((workspace) => this.#workspaceNeedsPoll(workspace));
 		const realtimeConnected = this.#options.realtimeLive?.() === true;
 		const hidden = typeof document !== "undefined" && document.visibilityState === "hidden";
@@ -2662,6 +4327,14 @@ export class SurfacesStore {
 		return this.isLocalInteractive;
 	}
 
+	readonly #unsentStarts = new Map<string, string>();
+
+	takeUnsentStart(surfaceId: string): string | undefined {
+		const text = this.#unsentStarts.get(surfaceId);
+		this.#unsentStarts.delete(surfaceId);
+		return text;
+	}
+
 	async createSurface(input: CreateSurfaceInput): Promise<SurfaceSummary | undefined> {
 		const title = input.title.trim();
 		if (!title) return undefined;
@@ -2675,6 +4348,10 @@ export class SurfacesStore {
 			input.archetype === "studio"
 				? explicitFolderRoot || (input.kind === "identity" ? "identity" : `surfaces/${slug}`)
 				: null;
+		const repositoryKey = input.archetype === "live_build" ? input.repositoryKey?.trim() || undefined : undefined;
+		const repositorySubpath =
+			input.archetype === "live_build" ? input.repositorySubpath?.trim() || undefined : undefined;
+		const defaultBranch = input.archetype === "live_build" ? input.defaultBranch?.trim() || undefined : undefined;
 		if (this.state.source === "cloud" && this.#options.client?.createSurface) {
 			const cloudSlug = input.archetype === "studio" ? slug : explicitSlug || undefined;
 			const created = await this.#run("surface:create", (client) =>
@@ -2687,6 +4364,9 @@ export class SurfacesStore {
 					folderRoot,
 					briefSummary: description,
 					isGlobal: input.kind === "identity",
+					...(repositoryKey ? { repositoryKey } : {}),
+					...(repositorySubpath ? { repositorySubpath } : {}),
+					...(defaultBranch ? { defaultBranch } : {}),
 				}),
 			);
 			if (!created) return undefined;
@@ -2702,25 +4382,41 @@ export class SurfacesStore {
 				...(look.kind === "mobile_app" ? { device: "mobile" as const } : {}),
 				error: undefined,
 			}));
-			this.#options.onNavigateSurface?.(created.slug);
+			this.#navigateSurface(created.slug);
 			const prompt = input.initialPrompt?.trim();
-			if (prompt && this.canStartSessions(created)) void this.startSession(created.id, prompt);
+			if (prompt && this.canStartSessions(created))
+				void this.startSession(created.id, prompt).then((started) => {
+					if (started || this.#options.signal.aborted) return;
+					this.#unsentStarts.set(created.id, prompt);
+					this.store.notify();
+				});
 			return created;
 		}
 		const sortOrder = this.state.surfaces.filter((surface) => surface.group === "products").length;
 		const created = localSurface(slug, title, "products", input.archetype, icon, sortOrder, {
 			sourceKind: input.archetype === "studio" ? "folder" : "code_repo",
+			repositoryKey: input.archetype === "live_build" ? (repositoryKey ?? `surfaces/${slug}`) : null,
+			...(input.archetype === "live_build"
+				? {
+						repositorySubpath: repositorySubpath ?? null,
+						defaultBranch: defaultBranch ?? "main",
+					}
+				: {}),
 			folderRoot,
 			previewMode: input.archetype === "studio" ? "studio_overlay" : "static_site",
 		});
 		this.#localCreatedIds.add(created.id);
 		const look: SurfaceLook = { kind: input.kind ?? surfaceLookOf(created).kind };
+		const sandbox = input.archetype === "studio" ? (localSandbox ?? (await loadLocalSandbox())) : undefined;
+		if (this.#options.signal.aborted) return undefined;
 		const starterFiles =
-			input.archetype === "studio"
-				? starterStudioFiles(created, this.companyName, look.kind, description ?? undefined)
+			sandbox && input.archetype === "studio"
+				? sandbox.starterStudioFiles(created, this.companyName, look.kind, description ?? undefined)
 				: undefined;
 		const starterBinaries =
-			input.archetype === "studio" ? starterStudioBinaries(created, this.companyName, look.kind) : {};
+			sandbox && input.archetype === "studio"
+				? sandbox.starterStudioBinaries(created, this.companyName, look.kind)
+				: {};
 		this.store.set((state) => ({
 			surfaces: sortSurfaces([...state.surfaces, created]),
 			workspaces: { ...state.workspaces, [created.id]: { ...localWorkspace(created), briefSummary: description } },
@@ -2732,22 +4428,110 @@ export class SurfacesStore {
 			...(look.kind === "mobile_app" ? { device: "mobile" as const } : {}),
 			error: undefined,
 		}));
-		this.#options.onNavigateSurface?.(created.slug);
+		this.#navigateSurface(created.slug);
 		const prompt = input.initialPrompt?.trim();
 		if (prompt && this.canStartSessions(created)) void this.startSession(created.id, prompt);
 		return created;
+	}
+
+	async listCodeRepositories(signal?: AbortSignal): Promise<readonly CompanyCodeRepositorySummary[]> {
+		if (this.state.source !== "cloud" || !this.#options.client?.listCompanyCodeRepositories) return [];
+		return this.#options.client.listCompanyCodeRepositories(this.#options.companyId, signal);
+	}
+
+	async getSurfaceAppRuntimeConfig(
+		surfaceId: string,
+		signal?: AbortSignal,
+	): Promise<SurfaceAppRuntimeConfig | undefined> {
+		if (
+			this.state.source !== "cloud" ||
+			isLocalSurfaceId(surfaceId) ||
+			!this.#options.client?.getSurfaceAppRuntimeConfig
+		) {
+			return undefined;
+		}
+		return this.#options.client.getSurfaceAppRuntimeConfig(surfaceId, signal);
+	}
+
+	async setSurfaceAppRuntimeConfig(
+		surfaceId: string,
+		input: SetSurfaceAppRuntimeConfigInput,
+	): Promise<SurfaceAppRuntimeConfig | undefined> {
+		if (
+			this.state.source !== "cloud" ||
+			isLocalSurfaceId(surfaceId) ||
+			!this.#options.client?.setSurfaceAppRuntimeConfig
+		) {
+			return undefined;
+		}
+		return this.#options.client.setSurfaceAppRuntimeConfig(surfaceId, input);
+	}
+
+	async grantSurfaceAppSecret(input: GrantSurfaceAppSecretInput): Promise<void> {
+		if (this.state.source !== "cloud" || !this.#options.client?.grantAppSecret) return;
+		await this.#options.client.grantAppSecret(this.#options.companyId, input);
+	}
+
+	async revokeSurfaceAppSecretGrant(grantId: string): Promise<void> {
+		if (this.state.source !== "cloud" || !this.#options.client?.revokeAppSecretGrant) return;
+		await this.#options.client.revokeAppSecretGrant(this.#options.companyId, grantId);
+	}
+
+	async bindSurfaceRepository(
+		surfaceId: string,
+		input: BindSurfaceRepositoryInput,
+	): Promise<SurfaceSummary | undefined> {
+		if (
+			this.state.source === "cloud" &&
+			!isLocalSurfaceId(surfaceId) &&
+			this.#options.client?.bindSurfaceRepository
+		) {
+			const updated = await this.#run(`surface:bind-repo:${surfaceId}`, (client) =>
+				client.bindSurfaceRepository!(surfaceId, input),
+			);
+			if (!updated) return undefined;
+			const previous =
+				this.workspace(surfaceId)?.surface ?? this.state.surfaces.find((item) => item.id === surfaceId);
+			this.#acceptRepositoryBinding(previous, updated);
+			return updated;
+		}
+		const surface = this.state.surfaces.find((item) => item.id === surfaceId);
+		if (!surface || surface.sourceKind !== "code_repo") return undefined;
+		const updated: SurfaceSummary = {
+			...surface,
+			repositoryKey: input.repositoryKey.trim().toLowerCase(),
+			repositorySubpath: input.repositorySubpath?.trim().replace(/^\/+|\/+$/g, "") || null,
+			defaultBranch: input.defaultBranch?.trim() || "main",
+		};
+		this.store.set((state) => {
+			const existing = state.workspaces[surfaceId];
+			return {
+				surfaces: state.surfaces.map((item) => (item.id === surfaceId ? updated : item)),
+				...(existing
+					? { workspaces: { ...state.workspaces, [surfaceId]: { ...existing, surface: updated } } }
+					: {}),
+				error: undefined,
+			};
+		});
+		return updated;
 	}
 
 	setMode(mode: SurfacePreviewMode): void {
 		const wasCompare = this.state.mode === "compare";
 		this.store.set({
 			mode,
+			...(mode !== "preview" ? { layerTrial: undefined } : {}),
 			...(mode !== "compare" ? { compareFocusSessionId: undefined } : {}),
 			...(mode !== "report" ? { activeReportSlug: undefined } : {}),
 		});
-		if (wasCompare && mode !== "compare" && this.#activeSurfaceId) {
+		if ((mode === "live" || mode === "preview") && this.#activeSurfaceId) {
+			const current = this.workspace(this.#activeSurfaceId);
+			if (current && this.websitePreview(current.surface)) void this.refreshWorkspace(current.surface.id);
+		}
+		if (mode !== "compare" && mode !== "live" && this.#activeSurfaceId) {
 			const ws = this.workspace(this.#activeSurfaceId);
 			if (
+				wasCompare &&
 				ws &&
 				this.state.source === "cloud" &&
 				!isLocalSurfaceId(ws.surface.id) &&
@@ -2755,14 +4539,31 @@ export class SurfacesStore {
 				ws.previewState.mode === "compare"
 			) {
 				void this.#syncPreview(ws.surface.id, { background: true });
+			} else {
+				this.#maybeAutoSyncPreview(this.#activeSurfaceId);
 			}
 		}
 	}
 
+	selectReport(slug: string | undefined): void {
+		if (this.state.activeReportSlug === slug) return;
+		this.store.set({ activeReportSlug: slug });
+	}
+
 	openReport(surfaceId: string, slug?: string): void {
 		const state = this.state;
+		const surface = state.surfaces.find((item) => item.id === surfaceId);
+		const dedicatedReport = Boolean(surface && this.lookOf(surface).kind === "report");
 		const reports = surfaceReports(state, surfaceId);
 		const targetSlug = slug ?? reports[0]?.slug;
+		if (dedicatedReport) {
+			this.store.set({
+				mode: "preview",
+				activeReportSlug: targetSlug,
+				...(state.previewPanel === "closed" ? { previewPanel: "open" as const } : {}),
+			});
+			return;
+		}
 		if (state.mode === "report" && (!targetSlug || state.activeReportSlug === targetSlug || reports.length <= 1)) {
 			this.store.set({ mode: "preview", activeReportSlug: undefined });
 			return;
@@ -2774,36 +4575,99 @@ export class SurfacesStore {
 		});
 	}
 
-	openPreviewPanel(): void {
-		if (this.state.drawer) this.closeDrawer();
-		this.store.set({ previewPanel: "open" });
+	hostDeliverables(surfaceId: string, reveal: (path: string) => boolean): () => void {
+		this.#deliverableHosts.set(surfaceId, reveal);
+		return () => {
+			if (this.#deliverableHosts.get(surfaceId) === reveal) this.#deliverableHosts.delete(surfaceId);
+		};
 	}
 
-	closePanel(): void {
+	async openChangeDeliverable(surfaceId: string, changeId: string, slug: string, path?: string): Promise<void> {
+		const state = this.state;
+		const surface = state.surfaces.find((item) => item.id === surfaceId);
+		const dedicatedReport = Boolean(surface && this.lookOf(surface).kind === "report");
+		const owner = this.workspace(surfaceId)?.activeSessions.find((session) =>
+			session.changes.some((change) => change.id === changeId),
+		);
+		const wasShown = this.isChangeShown(changeId);
+		if (owner && !wasShown) this.openDrawer(surfaceId, owner.id);
+		const inTab = Boolean(!dedicatedReport && path && this.#deliverableHosts.get(surfaceId)?.(path));
+		if (inTab && state.mode === "compare") this.setMode("preview");
+		if (!inTab && !dedicatedReport && wasShown && state.mode === "report" && state.activeReportSlug === slug) {
+			this.store.set({ mode: "preview", activeReportSlug: undefined });
+			return;
+		}
+		this.store.set((current) => ({
+			mode: dedicatedReport || inTab ? ("preview" as const) : ("report" as const),
+			activeReportSlug: slug,
+			...(current.previewPanel === "closed" ? { previewPanel: "open" as const } : {}),
+		}));
+	}
+
+	openPreviewPanel(surfaceId?: string): void {
+		const targetId = surfaceId ?? this.state.drawer?.surfaceId ?? this.#activeSurfaceId;
+		const target = targetId ? this.state.surfaces.find((item) => item.id === targetId) : undefined;
+		if (target && this.isDirectApply(target)) return;
 		if (this.state.drawer) this.closeDrawer();
-		this.store.set({ previewPanel: "closed" });
+		if (target?.archetype === "ops") {
+			this.store.set({
+				opsPanelSurfaceId: workspaceHasOpenWork(this.state.workspaces[target.id]) ? target.id : undefined,
+			});
+			return;
+		}
+		this.store.set({ previewPanel: "open", opsPanelSurfaceId: undefined });
+	}
+
+	returnToOverview(surfaceId?: string): void {
+		const targetId = surfaceId ?? this.state.drawer?.surfaceId ?? this.#activeSurfaceId;
+		if (this.state.drawer) this.closeDrawer();
+		if (!targetId) {
+			this.store.set({ previewPanel: "open", opsPanelSurfaceId: undefined });
+			return;
+		}
+		if (this.isDirectApply(targetId)) return;
+		if (this.isPreviewPanelOpen(targetId)) return;
+		this.openPreviewPanel(targetId);
+	}
+
+	closePanel(surfaceId?: string): void {
+		const targetId = surfaceId ?? this.state.drawer?.surfaceId ?? this.#activeSurfaceId;
+		const target = targetId ? this.state.surfaces.find((item) => item.id === targetId) : undefined;
+		if (this.state.drawer) this.closeDrawer();
+		if (target?.archetype === "ops") {
+			if (this.state.opsPanelSurfaceId !== undefined) this.store.set({ opsPanelSurfaceId: undefined });
+			return;
+		}
+		this.store.set({ previewPanel: "closed", opsPanelSurfaceId: undefined });
 	}
 
 	isPreviewPanelOpen(surfaceId: string): boolean {
 		const state = this.state;
+		const surface = state.surfaces.find((item) => item.id === surfaceId);
+		if (!surface) return false;
+		if (this.isDirectApply(surface)) return false;
 		if (state.drawer?.surfaceId === surfaceId) return true;
+		const hasWork = workspaceHasOpenWork(state.workspaces[surfaceId]);
+		if (surface.archetype === "ops") return hasWork && state.opsPanelSurfaceId === surfaceId;
 		if (state.previewPanel === "closed") return false;
 		if (state.previewPanel === "open") return true;
 		if (state.mode === "live") return false;
-		const surface = state.surfaces.find((item) => item.id === surfaceId);
-		if (!surface || surface.archetype === "ops") return false;
-		const workspace = state.workspaces[surfaceId];
-		if (!workspace) return false;
-		return workspace.activeSessions.length > 0 || openExplorations(workspace).length > 0;
+		return hasWork;
 	}
 
 	togglePreviewPanel(surfaceId: string): void {
-		if (this.isPreviewPanelOpen(surfaceId)) this.closePanel();
-		else this.openPreviewPanel();
+		if (this.isDirectApply(surfaceId)) return;
+		if (this.isPreviewPanelOpen(surfaceId)) this.closePanel(surfaceId);
+		else this.openPreviewPanel(surfaceId);
+	}
+
+	#navigateSurface(slug: string): void {
+		if (this.#suspended || this.#options.signal.aborted) return;
+		this.#options.onNavigateSurface?.(slug);
 	}
 
 	navigateSurface(slug: string): void {
-		this.#options.onNavigateSurface?.(slug);
+		this.#navigateSurface(slug);
 	}
 
 	compareExploration(explorationId: string): void {
@@ -2864,6 +4728,16 @@ export class SurfacesStore {
 		this.store.set({ device });
 	}
 
+	setWebsiteZoom(zoom: number): void {
+		const next = clampSurfaceZoom(zoom);
+		if (this.state.websiteZoom !== next) this.store.set({ websiteZoom: next });
+	}
+
+	setPhoneZoom(zoom: number): void {
+		const next = clampSurfaceZoom(zoom);
+		if (this.state.phoneZoom !== next) this.store.set({ phoneZoom: next });
+	}
+
 	toggleCollapsed(sessionId: string): void {
 		this.store.set((state) => {
 			const collapsed = { ...state.collapsed };
@@ -2900,6 +4774,7 @@ export class SurfacesStore {
 	}
 
 	async #run<T>(key: string, work: (client: SurfacesClient) => Promise<T>, quiet = false): Promise<T | undefined> {
+		if (this.#options.signal.aborted) return undefined;
 		const client = this.#options.client;
 		if (!client) {
 			if (!quiet) this.store.set({ error: this.#options.unavailableMessage });
@@ -2908,7 +4783,9 @@ export class SurfacesStore {
 		if (this.state.busy[key]) return undefined;
 		this.store.set((state) => ({ busy: { ...state.busy, [key]: true }, ...(quiet ? {} : { error: undefined }) }));
 		try {
-			return await work(client);
+			const result = await work(client);
+			if (this.#options.signal.aborted) return undefined;
+			return result;
 		} catch (error) {
 			if (!this.#options.signal.aborted && !quiet)
 				this.store.set({
@@ -2928,46 +4805,51 @@ export class SurfacesStore {
 
 	#stageLocalSession(surface: SurfaceSummary, sessionId: string, prompt: string): void {
 		this.#scheduleLocal(650, () => {
-			const workspace = this.workspace(surface.id);
-			const current = workspace?.activeSessions.find((item) => item.id === sessionId);
-			if (!workspace || !current) return;
-			const plan = synthesizeLocalChanges(
-				workspace.surface,
-				sessionId,
-				prompt,
-				() => `local-change-${++this.#localSeq}`,
-				this.companyName,
-				this.lookOf(workspace.surface).kind,
-			);
-			const now = new Date().toISOString();
-			const ready: SurfaceSession = {
-				...current,
-				state: "ready",
-				changes: [...plan.changes],
-				openChangeCount: plan.changes.length,
-				messages: [
-					...current.messages,
-					{
-						id: `local-message-${++this.#localSeq}`,
-						sessionId,
-						authorKind: "session",
-						text: plan.replyText,
-						changeId: null,
-						createdAt: now,
-					},
-				],
-				updatedAt: now,
+			const finish = (sandbox: LocalSandboxModule): void => {
+				if (this.#options.signal.aborted) return;
+				const workspace = this.workspace(surface.id);
+				const current = workspace?.activeSessions.find((item) => item.id === sessionId);
+				if (!workspace || !current) return;
+				const plan = sandbox.synthesizeLocalChanges(
+					workspace.surface,
+					sessionId,
+					prompt,
+					() => `local-change-${++this.#localSeq}`,
+					this.companyName,
+					this.lookOf(workspace.surface).kind,
+				);
+				const now = new Date().toISOString();
+				const ready: SurfaceSession = {
+					...current,
+					state: "ready",
+					changes: [...plan.changes],
+					openChangeCount: plan.changes.length,
+					messages: [
+						...current.messages,
+						{
+							id: `local-message-${++this.#localSeq}`,
+							sessionId,
+							authorKind: "session",
+							text: plan.replyText,
+							changeId: null,
+							createdAt: now,
+						},
+					],
+					updatedAt: now,
+				};
+				if (Object.keys(plan.studioPatches).length > 0) {
+					this.store.set((state) => ({
+						studioPatches: { ...state.studioPatches, ...plan.studioPatches },
+					}));
+				}
+				const nextWorkspace = replaceSession(workspace, ready, "open");
+				this.#putWorkspace({
+					...nextWorkspace,
+					surface: this.#syncLocalSurfaceCounts(nextWorkspace),
+				});
 			};
-			if (Object.keys(plan.studioPatches).length > 0) {
-				this.store.set((state) => ({
-					studioPatches: { ...state.studioPatches, ...plan.studioPatches },
-				}));
-			}
-			const nextWorkspace = replaceSession(workspace, ready, "open");
-			this.#putWorkspace({
-				...nextWorkspace,
-				surface: this.#syncLocalSurfaceCounts(nextWorkspace),
-			});
+			if (localSandbox) finish(localSandbox);
+			else void loadLocalSandbox().then(finish);
 		});
 	}
 
@@ -2986,8 +4868,9 @@ export class SurfacesStore {
 		const upload = this.#options.uploadImage;
 		if (!upload || !client.surfaceSessionImages) throw new Error(t("Images can't be sent here yet."));
 		const clientInputId = crypto.randomUUID();
-		const images: SurfaceImageRef[] = [];
-		for (const file of files) images.push(await upload(surfaceId, clientInputId, file, this.#options.signal));
+		const images = await Promise.all(
+			files.map((file) => upload(surfaceId, clientInputId, file, this.#options.signal)),
+		);
 		return { clientInputId, images };
 	}
 
@@ -3028,6 +4911,15 @@ export class SurfacesStore {
 	): Promise<SurfaceSession | undefined> {
 		const text = prompt.trim();
 		if (!text) return undefined;
+		if (holdsClaudeKey(text)) {
+			this.store.set({ error: claudeKeyInText() });
+			return undefined;
+		}
+		const length = surfaceMessageLength(text);
+		if (length.tooLong) {
+			this.store.set({ error: length.note });
+			return undefined;
+		}
 		if (this.isLocalInteractive && isLocalSurfaceId(surfaceId)) {
 			const surface = this.state.surfaces.find((item) => item.id === surfaceId);
 			if (!surface) return undefined;
@@ -3035,7 +4927,8 @@ export class SurfacesStore {
 			const now = new Date().toISOString();
 			const id = `local-session-${++this.#localSeq}`;
 			const cleanTitle = text.split(/[.!?\n]/)[0]?.trim() || text;
-			const title = cleanTitle.length <= 42 ? cleanTitle : `${cleanTitle.slice(0, 39).trimEnd()}…`;
+			const title =
+				options.title?.trim() || (cleanTitle.length <= 42 ? cleanTitle : `${cleanTitle.slice(0, 39).trimEnd()}…`);
 			const local: SurfaceSession = {
 				id,
 				surfaceId,
@@ -3073,13 +4966,47 @@ export class SurfacesStore {
 			this.#stageLocalSession(surface, id, text);
 			return local;
 		}
+		const targetSurface = this.state.surfaces.find((item) => item.id === surfaceId);
+		const isWorkbench = Boolean(targetSurface && this.isWorkbenchSurface(targetSurface));
+		const resolvedOptions: StartSurfaceSessionOptions =
+			options.previewBaseChangeIds === undefined && isWorkbench
+				? { ...options, previewBaseChangeIds: [] }
+				: options.previewBaseChangeIds === undefined && this.state.mode !== "live"
+					? (() => {
+							const previewBaseChangeIds = (this.workspace(surfaceId)?.activeSessions ?? []).flatMap((session) =>
+								session.changes.filter((change) => change.status === "merging").map((change) => change.id),
+							);
+							return previewBaseChangeIds.length > 0 ? { ...options, previewBaseChangeIds } : options;
+						})()
+					: options;
 		const session = await this.#run(`start:${surfaceId}:${text}`, async (client) => {
 			const attached = await this.#uploadImages(client, surfaceId, files);
-			return client.startSurfaceSession(surfaceId, text, attached ? { ...options, ...attached } : options);
+			return client.startSurfaceSession(
+				surfaceId,
+				text,
+				attached ? { ...resolvedOptions, ...attached } : resolvedOptions,
+			);
 		});
 		if (!session) return undefined;
 		const workspace = this.workspace(surfaceId);
 		if (workspace) this.#putWorkspace({ ...workspace, activeSessions: [...workspace.activeSessions, session] });
+		if (isWorkbench) {
+			this.store.set((state) => ({
+				selectedTrackId: { ...state.selectedTrackId, [surfaceId]: session.id },
+			}));
+			const preview = workspace?.previewState;
+			if (
+				preview &&
+				(preview.selectedSessionId !== session.id ||
+					preview.previewScope === "explicit" ||
+					preview.primary.status !== "live_baseline")
+			) {
+				void this.selectTrackPreview(surfaceId, {
+					sessionId: session.id,
+					activeRoute: preview.primary.activeRoute || "/",
+				});
+			}
+		}
 		void this.refreshWorkspace(surfaceId);
 		return session;
 	}
@@ -3128,20 +5055,6 @@ export class SurfacesStore {
 		return reconciled;
 	}
 
-	async approveProposedSurface(surfaceId: string): Promise<SurfaceSummary | undefined> {
-		if (!this.#options.client || isLocalSurfaceId(surfaceId)) {
-			const existing = this.state.surfaces.find((surface) => surface.id === surfaceId);
-			if (!existing) return undefined;
-			const activated: SurfaceSummary = { ...existing, status: "active" };
-			this.#putSurface(activated);
-			return activated;
-		}
-		const updated = await this.#run(`surface:${surfaceId}`, (client) => client.approveProposedSurface(surfaceId));
-		if (!updated) return undefined;
-		this.#putSurface(updated);
-		return updated;
-	}
-
 	async archiveSurface(surfaceId: string): Promise<boolean> {
 		const remove = () => {
 			this.#surfacesMutationEpoch += 1;
@@ -3163,6 +5076,8 @@ export class SurfacesStore {
 				delete loadingCloudFiles[surfaceId];
 				const updatingCloudFiles = { ...state.updatingCloudFiles };
 				delete updatingCloudFiles[surfaceId];
+				const selectedTrackId = { ...state.selectedTrackId };
+				delete selectedTrackId[surfaceId];
 				return {
 					surfaces: state.surfaces.filter((surface) => surface.id !== surfaceId),
 					workspaces,
@@ -3173,6 +5088,7 @@ export class SurfacesStore {
 					pendingStudioPatches,
 					loadingCloudFiles,
 					updatingCloudFiles,
+					selectedTrackId,
 					...(state.drawer?.surfaceId === surfaceId ? { drawer: undefined } : {}),
 					...(state.highlight?.surfaceId === surfaceId ? { highlight: undefined } : {}),
 				};
@@ -3198,6 +5114,7 @@ export class SurfacesStore {
 	}
 
 	async spawnCrossSurfaceSession(request: CrossSurfaceHandoffRequest): Promise<SurfaceSession | undefined> {
+		if (this.#options.signal.aborted) return undefined;
 		const prompt = request.prompt.trim();
 		const targetSlug = request.targetSurfaceSlug.trim();
 		if (!prompt || !targetSlug) return undefined;
@@ -3220,7 +5137,7 @@ export class SurfacesStore {
 				delete collapsed[session.id];
 				return { collapsed, highlight: { surfaceId: session.surfaceId, sessionId: session.id } };
 			});
-			this.#options.onNavigateSurface?.(slug);
+			this.#navigateSurface(slug);
 			return session;
 		};
 		const createLocal = (): SurfaceSession | undefined => {
@@ -3283,7 +5200,7 @@ export class SurfacesStore {
 			return created;
 		} catch (error) {
 			if (this.#options.signal.aborted) return undefined;
-			if (isMissingSurfaceRpcError(error) && targetSurface) return createLocal();
+			if (this.isLocalInteractive && targetSurface && isMissingSurfaceRpcError(error)) return createLocal();
 			this.store.set({
 				error: isMissingSurfaceRpcError(error) ? this.#options.unavailableMessage : describe(error),
 			});
@@ -3439,7 +5356,14 @@ export class SurfacesStore {
 		const previous = this.state.undo;
 		if (previous) this.#evictStudioUndoSnapshots(previous.changeIds);
 		const id = ++this.#undoSeq;
-		this.#pendingMerges.set(`${surfaceId}:${id}`, { surfaceId, label, changeIds, verb, undoId: id });
+		this.#pendingMerges.set(`${surfaceId}:${id}`, {
+			surfaceId,
+			label,
+			changeIds,
+			verb,
+			undoId: id,
+			missedPolls: 0,
+		});
 		this.store.set({ undo: { id, label, changeIds, verb, pending: true } });
 	}
 
@@ -3454,7 +5378,15 @@ export class SurfacesStore {
 			const statuses = entry.changeIds
 				.map((id) => statusById.get(id))
 				.filter((s): s is SurfaceChangeUnit["status"] => Boolean(s));
-			if (statuses.length === 0) continue;
+			if (statuses.length === 0) {
+				entry.missedPolls += 1;
+				if (entry.missedPolls >= 5) {
+					this.#pendingMerges.delete(key);
+					if (this.state.undo?.id === entry.undoId) this.store.set({ undo: undefined });
+				}
+				continue;
+			}
+			entry.missedPolls = 0;
 			if (statuses.every((s) => s === "merged")) {
 				this.#pendingMerges.delete(key);
 				this.#offerUndo(entry.label, entry.changeIds, entry.verb);
@@ -3486,7 +5418,20 @@ export class SurfacesStore {
 		return this.state.drawer?.sessionId === sessionId;
 	}
 
+	#approvalBlocked(sessionId: string): boolean {
+		const block = this.session(sessionId)?.approvalBlock;
+		if (!block) return false;
+		this.store.set({
+			error:
+				block === "mission"
+					? t("Related changes are reviewed together in the Co-Founder chat.")
+					: t("These changes must pass checks before approval."),
+		});
+		return true;
+	}
+
 	async approveChange(sessionId: string, changeId: string): Promise<ApprovalOutcome | undefined> {
+		if (this.#approvalBlocked(sessionId)) return undefined;
 		const found = this.#sessionAt(sessionId);
 		if (this.isLocalInteractive && found && isLocalSurfaceId(found.workspace.surface.id)) {
 			const drawerOpen = this.drawerOpenOn(sessionId);
@@ -3538,12 +5483,22 @@ export class SurfacesStore {
 			);
 		} else if (!change || change.status === "merged") {
 			this.#offerUndo(change?.title ?? updated.title, [changeId], verb);
+		} else if (change.status === "staged") {
+			void this.refreshWorkspace(updated.surfaceId);
 		}
 		void this.refreshSurfaces();
 		return outcome;
 	}
 
-	async approveAll(sessionId: string): Promise<boolean> {
+	async approveAll(
+		sessionId: string,
+		options: {
+			readonly offerUndo?: boolean;
+			readonly review?: Parameters<CloudSurfacesClient["approveSessionAll"]>[2];
+		} = {},
+	): Promise<boolean> {
+		if (this.#approvalBlocked(sessionId)) return false;
+		const offerUndo = options.offerUndo !== false;
 		const before = this.session(sessionId);
 		const found = this.#sessionAt(sessionId);
 		if (this.isLocalInteractive && found && isLocalSurfaceId(found.workspace.surface.id)) {
@@ -3564,10 +5519,16 @@ export class SurfacesStore {
 			this.#commitLocalChangesToBase(found.workspace.surface.id, openIds);
 			if (this.drawerOpenOn(sessionId)) this.store.set({ drawer: undefined });
 			this.#applySession(updated, "history");
-			if (openIds.length > 0) this.#offerUndo(updated.title, openIds, this.#undoVerb(found.workspace.surface));
+			if (offerUndo && openIds.length > 0) {
+				this.#offerUndo(formatTrackTitle(updated), openIds, this.#undoVerb(found.workspace.surface));
+			}
 			return true;
 		}
-		const updated = await this.#run(`session:${sessionId}`, (client) => client.approveSessionAll(sessionId));
+		const updated = await this.#run(`session:${sessionId}`, (client) =>
+			options.review
+				? client.approveSessionAll(sessionId, undefined, options.review)
+				: client.approveSessionAll(sessionId),
+		);
 		if (!updated) return false;
 		const merged = updated.changes
 			.filter(
@@ -3588,29 +5549,48 @@ export class SurfacesStore {
 		}
 		this.#applySession(updated, approvalOutcome(updated, false));
 		const verb = this.#undoVerbFor(updated.surfaceId);
-		if (merged.length > 0) this.#offerUndo(updated.title, merged, verb);
-		else if (merging.length > 0) this.#offerPendingMerge(updated.surfaceId, updated.title, merging, verb);
+		const label = formatTrackTitle(updated);
+		if (offerUndo && merged.length > 0) this.#offerUndo(label, merged, verb);
+		else if (offerUndo && merging.length > 0) this.#offerPendingMerge(updated.surfaceId, label, merging, verb);
+		else if (updated.changes.some(isOpenChange)) void this.refreshWorkspace(updated.surfaceId);
 		void this.refreshSurfaces();
 		return true;
 	}
 
-	async discardChange(sessionId: string, changeId: string): Promise<boolean> {
+	async discardChange(
+		sessionId: string,
+		changeId: string,
+		options?: { readonly reason?: string | null; readonly category?: SurfaceDiscardCategory | null },
+	): Promise<boolean> {
 		const found = this.#sessionAt(sessionId);
 		if (!found) return false;
 		if (this.isLocalInteractive && isLocalSurfaceId(found.workspace.surface.id)) {
 			const drawerOpen = this.drawerOpenOn(sessionId);
 			const now = new Date().toISOString();
 			const target = found.session.changes.find((item) => item.id === changeId);
-			const changes = found.session.changes.map((change) =>
+			let changes = found.session.changes.map((change) =>
 				change.id === changeId ? { ...change, status: "discarded" as const, resolvedAt: now } : change,
 			);
+			if (target?.optionGroupKey) {
+				const survivors = changes.filter(
+					(change) => isOpenChange(change) && change.optionGroupKey === target.optionGroupKey,
+				);
+				if (survivors.length === 1) {
+					const survivorId = survivors[0]!.id;
+					changes = changes.map((change) =>
+						change.id === survivorId ? { ...change, optionGroupKey: null, optionGroupTitle: null } : change,
+					);
+				}
+			}
 			const openCount = countOpenSurfaceChanges(changes);
 			const hasMerged = changes.some((change) => change.status === "merged");
-			const allDiscarded = openCount === 0 && !hasMerged;
+			const stillRunning = isRunningSession(found.session);
+			const allDiscarded = !stillRunning && openCount === 0 && !hasMerged;
+			const closes = !stillRunning && openCount === 0 && !drawerOpen;
 			const updated: SurfaceSession = {
 				...found.session,
-				state: allDiscarded ? "discarded" : openCount === 0 && !drawerOpen ? "completed" : "ready",
-				hasActiveChat: !allDiscarded && drawerOpen,
+				state: stillRunning ? found.session.state : allDiscarded ? "discarded" : closes ? "completed" : "ready",
+				hasActiveChat: stillRunning ? found.session.hasActiveChat : !allDiscarded && drawerOpen,
 				changes,
 				openChangeCount: openCount,
 				messages: [
@@ -3625,35 +5605,52 @@ export class SurfacesStore {
 					},
 				],
 				updatedAt: now,
-				closedAt: allDiscarded || (openCount === 0 && !drawerOpen) ? now : null,
+				closedAt: allDiscarded || closes ? now : null,
 			};
-			this.store.set((state) => {
-				if (!state.hiddenChanges[changeId]) return {};
-				const hiddenChanges = { ...state.hiddenChanges };
-				delete hiddenChanges[changeId];
-				return { hiddenChanges };
-			});
-			const outcome: ApprovalOutcome = allDiscarded ? "history" : approvalOutcome(updated, drawerOpen);
+			const outcome: ApprovalOutcome = stillRunning
+				? "open"
+				: allDiscarded
+					? "history"
+					: approvalOutcome(updated, drawerOpen);
 			if (outcome === "history" && this.drawerOpenOn(sessionId)) this.store.set({ drawer: undefined });
 			this.#applySession(updated, outcome);
 			return true;
 		}
-		const updated = await this.#run(`change:${changeId}`, (client) => client.discardSurfaceChange(changeId));
+		const updated = await this.#run(`change:${changeId}`, (client) =>
+			options?.reason || options?.category
+				? client.discardSurfaceChange(changeId, undefined, options)
+				: client.discardSurfaceChange(changeId),
+		);
 		if (!updated) return false;
 		const openCount = countOpenSurfaceChanges(updated.changes);
 		const hasMerged = updated.changes.some((change) => change.status === "merged");
-		const outcome: ApprovalOutcome =
-			openCount === 0 && !hasMerged ? "history" : approvalOutcome(updated, this.drawerOpenOn(sessionId));
+		const outcome: ApprovalOutcome = isRunningSession(updated)
+			? "open"
+			: openCount === 0 && !hasMerged
+				? "history"
+				: approvalOutcome(updated, this.drawerOpenOn(sessionId));
 		if (outcome === "history" && this.drawerOpenOn(sessionId)) {
 			this.store.set({ drawer: undefined });
 			void this.#options.client?.setSessionChatOpen(sessionId, false).catch(() => undefined);
 		}
+		const hasDependents = this.workspace(updated.surfaceId)?.activeSessions.some((session) =>
+			session.changes.some(
+				(change) =>
+					change.id !== changeId &&
+					isOpenChange(change) &&
+					(change.previewBaseChangeIds?.includes(changeId) ?? false),
+			),
+		);
 		this.#applySession(updated, outcome);
+		if (hasDependents) void this.refreshWorkspace(updated.surfaceId);
 		void this.refreshSurfaces();
 		return true;
 	}
 
-	async discardExploration(exploration: SurfaceExplorationSet): Promise<boolean> {
+	async discardExploration(
+		exploration: SurfaceExplorationSet,
+		options?: { readonly reason?: string | null; readonly category?: SurfaceDiscardCategory | null },
+	): Promise<boolean> {
 		if (this.state.insteadOf?.explorationId === exploration.id) this.store.set({ insteadOf: undefined });
 		if (this.isLocalInteractive && isLocalSurfaceId(exploration.surfaceId)) {
 			const workspace = this.workspace(exploration.surfaceId);
@@ -3697,22 +5694,36 @@ export class SurfacesStore {
 		}
 		if (this.#options.client?.discardExploration && !isLocalSurfaceId(exploration.surfaceId)) {
 			const result = await this.#run(`exploration:discard:${exploration.id}`, async (client) => {
-				await client.discardExploration!(exploration.id);
+				if (options?.reason || options?.category) {
+					await client.discardExploration!(exploration.id, undefined, options);
+				} else {
+					await client.discardExploration!(exploration.id);
+				}
 				return true;
 			});
 			if (!result) return false;
 		} else {
 			for (const variantId of exploration.variantSessionIds) {
-				await this.discardSession(variantId);
+				if (!(await this.discardSession(variantId, options))) return false;
 			}
 		}
-		if (this.state.drawer?.explorationId === exploration.id) this.store.set({ drawer: undefined });
+		const drawer = this.state.drawer;
+		const variantIds = new Set(exploration.variantSessionIds);
+		if (drawer && (drawer.explorationId === exploration.id || variantIds.has(drawer.sessionId))) {
+			this.store.set({ drawer: undefined });
+			if (!isLocalSurfaceId(exploration.surfaceId)) {
+				void this.#options.client?.setSessionChatOpen(drawer.sessionId, false).catch(() => undefined);
+			}
+		}
 		await this.refreshWorkspace(exploration.surfaceId);
 		void this.refreshSurfaces();
 		return true;
 	}
 
-	async discardSession(sessionId: string): Promise<boolean> {
+	async discardSession(
+		sessionId: string,
+		options?: { readonly reason?: string | null; readonly category?: SurfaceDiscardCategory | null },
+	): Promise<boolean> {
 		const session = this.session(sessionId);
 		if (!session) return false;
 		if (this.isLocalInteractive && isLocalSurfaceId(session.surfaceId)) {
@@ -3733,23 +5744,31 @@ export class SurfacesStore {
 			this.#applySession(updated, "history");
 			return true;
 		}
-		let latest: SurfaceSession | undefined;
-		for (const change of session.changes.filter(isOpenChange)) {
-			const next = await this.#run(`change:${change.id}`, (client) => client.discardSurfaceChange(change.id));
-			if (!next) {
-				if (latest) {
-					this.#applySession(latest, approvalOutcome(latest, this.drawerOpenOn(sessionId)));
-					void this.refreshSurfaces();
-				}
-				return false;
-			}
-			latest = next;
-		}
-		if (this.drawerOpenOn(sessionId)) {
-			this.store.set({ drawer: undefined });
-			void this.#options.client?.setSessionChatOpen(sessionId, false).catch(() => undefined);
-		}
-		this.#applySession(latest ?? session, "history");
+		const closed = await this.#run(`discard-session:${sessionId}`, (client) =>
+			options?.reason || options?.category
+				? client.discardSurfaceSession(sessionId, undefined, options)
+				: client.discardSurfaceSession(sessionId),
+		);
+		if (!closed) return false;
+		if (this.drawerOpenOn(sessionId)) this.store.set({ drawer: undefined });
+		const discardedIds = new Set<string>([
+			...session.changes.filter(isOpenChange).map((change) => change.id),
+			...closed.changes.filter((change) => change.status === "discarded").map((change) => change.id),
+		]);
+		const hasDependents =
+			discardedIds.size > 0 &&
+			(this.workspace(closed.surfaceId)?.activeSessions.some(
+				(other) =>
+					other.id !== sessionId &&
+					other.changes.some(
+						(change) =>
+							isOpenChange(change) &&
+							(change.previewBaseChangeIds?.some((baseId) => discardedIds.has(baseId)) ?? false),
+					),
+			) ??
+				false);
+		this.#applySession(closed, "history");
+		if (hasDependents) void this.refreshWorkspace(closed.surfaceId);
 		void this.refreshSurfaces();
 		return true;
 	}
@@ -3765,21 +5784,47 @@ export class SurfacesStore {
 		if (this.isLocalInteractive && undo.changeIds.every((id) => id.startsWith("local-"))) {
 			return Boolean(this.#undoLocalChangeIds(undo.changeIds));
 		}
-		let restored: SurfaceSession | undefined;
-		for (const changeId of undo.changeIds) {
-			if (restored?.changes.find((item) => item.id === changeId)?.status === "staged") continue;
-			const next = await this.#run(`undo:${changeId}`, (client) => client.undoSurfaceChange(changeId));
-			if (!next) {
-				if (restored) {
-					this.#applySession(restored, approvalOutcome(restored, this.drawerOpenOn(restored.id)));
-					void this.refreshSurfaces();
-				}
-				return false;
+		const restored = new Map<string, SurfaceSession>();
+		const applyRestored = (): void => {
+			for (const session of restored.values())
+				this.#applySession(session, approvalOutcome(session, this.drawerOpenOn(session.id)));
+			if (restored.size > 0) void this.refreshSurfaces();
+		};
+		const sessionForChange = (changeId: string): string | undefined => {
+			for (const workspace of Object.values(this.state.workspaces)) {
+				const session =
+					workspace.activeSessions.find((item) => item.changes.some((change) => change.id === changeId)) ??
+					workspace.recentHistory.find((item) => item.changes.some((change) => change.id === changeId));
+				if (session) return session.id;
 			}
-			restored = next;
+			return undefined;
+		};
+		const grouped = new Map<string, string[]>();
+		for (const changeId of undo.changeIds) {
+			const key = sessionForChange(changeId) ?? `unknown:${changeId}`;
+			const bucket = grouped.get(key) ?? [];
+			bucket.push(changeId);
+			grouped.set(key, bucket);
 		}
-		if (restored) this.#applySession(restored, approvalOutcome(restored, this.drawerOpenOn(restored.id)));
-		void this.refreshSurfaces();
+		let failed = false;
+		// WHY: Undo distinct sessions concurrently while keeping same-session batch undos sequential so atomic batches skip cleanly.
+		await runBounded([...grouped.values()], SURFACE_BATCH_CONCURRENCY, async (changeIds) => {
+			for (const changeId of changeIds) {
+				const already = [...restored.values()].some(
+					(session) => session.changes.find((item) => item.id === changeId)?.status === "staged",
+				);
+				if (already) continue;
+				const next = await this.#run(`undo:${changeId}`, (client) => client.undoSurfaceChange(changeId));
+				if (!next) {
+					failed = true;
+					return;
+				}
+				restored.set(next.id, next);
+			}
+		});
+		applyRestored();
+		if (failed) return false;
+		if (restored.size === 0) void this.refreshSurfaces();
 		return true;
 	}
 
@@ -3803,7 +5848,7 @@ export class SurfacesStore {
 			const exploration = found.session.explorationId
 				? found.workspace.explorations.find((item) => item.id === found.session.explorationId)
 				: undefined;
-			if (exploration) {
+			if (exploration && !this.state.layered[surfaceId]) {
 				const now = new Date().toISOString();
 				const variantIds = new Set(exploration.variantSessionIds);
 				const allSessions = [...found.workspace.activeSessions, ...found.workspace.recentHistory];
@@ -3860,7 +5905,11 @@ export class SurfacesStore {
 		return true;
 	}
 
-	async chooseVariant(exploration: SurfaceExplorationSet, sessionId: string): Promise<boolean> {
+	async chooseVariant(
+		exploration: SurfaceExplorationSet,
+		sessionId: string,
+		review?: SurfaceSession,
+	): Promise<boolean> {
 		const focusChosen = (state: SurfacesState): Partial<SurfacesState> => ({
 			mode: state.mode === "compare" ? "preview" : state.mode,
 			...(state.insteadOf?.explorationId === exploration.id ? { insteadOf: undefined } : {}),
@@ -3906,7 +5955,9 @@ export class SurfacesStore {
 			return true;
 		}
 		const chosen = await this.#run(`exploration:${exploration.id}`, (client) =>
-			client.chooseExploration(exploration.id, sessionId),
+			review
+				? client.chooseExploration(exploration.id, sessionId, undefined, review)
+				: client.chooseExploration(exploration.id, sessionId),
 		);
 		if (!chosen) return false;
 		this.store.set(focusChosen);
@@ -3919,10 +5970,32 @@ export class SurfacesStore {
 		return this.reply(sessionId, t("Retry and complete the requested changes."));
 	}
 
-	async reply(sessionId: string, text: string, files: readonly File[] = []): Promise<boolean> {
+	async reply(
+		sessionId: string,
+		text: string,
+		files: readonly File[] = [],
+		changeId?: string,
+		keepOpen = true,
+		mode?: SurfaceSteerMode,
+	): Promise<boolean> {
 		const message = text.trim();
 		if (!message || this.state.busy[`reply:${sessionId}`]) return false;
+		if (holdsClaudeKey(message)) {
+			this.store.set({ error: claudeKeyInText() });
+			return false;
+		}
+		const length = surfaceMessageLength(message);
+		if (length.tooLong) {
+			this.store.set({ error: length.note });
+			return false;
+		}
+		const targetChangeId = changeId?.trim() || undefined;
 		const existing = this.session(sessionId);
+		const closed = closedByClaude(existing);
+		if (closed) {
+			this.store.set({ error: closed });
+			return false;
+		}
 		if (this.isLocalInteractive && existing && isLocalSurfaceId(existing.surfaceId)) {
 			const now = new Date().toISOString();
 			const refMatch = message.match(/^Re:\s*\[([^\]]+)\]\s*\n([\s\S]*)$/);
@@ -3941,7 +6014,7 @@ export class SurfacesStore {
 						sessionId,
 						authorKind: "member",
 						text: message,
-						changeId: null,
+						changeId: targetChangeId ?? null,
 						createdAt: now,
 					},
 					{
@@ -3974,9 +6047,21 @@ export class SurfacesStore {
 			const surfaceId = existing?.surfaceId;
 			if (files.length && !surfaceId) throw new Error(t("This session is not available."));
 			const attached = surfaceId ? await this.#uploadImages(client, surfaceId, files) : undefined;
-			return attached
-				? client.replySurfaceSession(sessionId, message, true, attached)
-				: client.replySurfaceSession(sessionId, message);
+			return mode
+				? client.replySurfaceSession(
+						sessionId,
+						message,
+						keepOpen,
+						attached,
+						targetChangeId ?? null,
+						undefined,
+						mode,
+					)
+				: targetChangeId || !keepOpen
+					? client.replySurfaceSession(sessionId, message, keepOpen, attached, targetChangeId)
+					: attached
+						? client.replySurfaceSession(sessionId, message, true, attached)
+						: client.replySurfaceSession(sessionId, message);
 		});
 		if (!updated) {
 			this.store.set((state) => ({ notes: state.notes.filter((item) => item.id !== note.id) }));
@@ -4045,24 +6130,52 @@ export class SurfacesStore {
 		return true;
 	}
 
-	openDrawer(surfaceId: string, sessionId: string): void {
+	openSessionReview(slug: string, sessionId: string): void {
+		const surface = surfaceBySlug(this.state, slug);
+		if (!surface) return;
+		if (this.isWorkbenchSurface(surface)) this.selectTrack(surface.id, sessionId);
+		else this.openDrawer(surface.id, sessionId);
+	}
+
+	openDrawer(surfaceId: string, sessionId: string, changeId?: string): void {
 		if (this.state.highlight?.sessionId === sessionId) this.store.set({ highlight: undefined });
 		const previous = this.state.drawer;
-		if (previous?.sessionId === sessionId && !previous.explorationId) return;
+		if (previous?.sessionId === sessionId && !previous.explorationId && previous.changeId === changeId) return;
 		if (previous) this.closeDrawer();
-		this.store.set({ drawer: { surfaceId, sessionId } });
+		const surface = this.state.surfaces.find((item) => item.id === surfaceId);
+		this.store.set((state) => ({
+			layerTrial:
+				state.layerTrial?.surfaceId === surfaceId &&
+				(state.layered[surfaceId] || state.layerTrial.sessionId === sessionId)
+					? state.layerTrial
+					: undefined,
+			drawer: { surfaceId, sessionId, ...(changeId ? { changeId } : {}) },
+			...(state.mode === "live" && surface && surface.archetype !== "ops" ? { mode: "preview" as const } : {}),
+		}));
 		if (!isLocalSurfaceId(surfaceId))
 			void this.#options.client?.setSessionChatOpen(sessionId, true).catch(() => undefined);
 	}
 
+	openLayerProposal(surfaceId: string, proposalId: string): void {
+		const trial = this.state.layerTrial;
+		this.closeDrawer();
+		if (trial?.surfaceId === surfaceId && trial.proposalId === proposalId) return;
+		if (this.state.mode !== "preview") this.setMode("preview");
+		this.tryLayerVersion(surfaceId, proposalId);
+	}
+
 	openExplorationDrawer(surfaceId: string, explorationId: string): void {
+		if (this.state.layered[surfaceId]) {
+			this.openLayerProposal(surfaceId, `exploration:${explorationId}`);
+			return;
+		}
 		const previous = this.state.drawer;
 		if (previous?.explorationId === explorationId) return;
 		const exploration = this.workspace(surfaceId)?.explorations.find((item) => item.id === explorationId);
 		const sessionId = exploration ? this.pickedVariant(exploration) : undefined;
 		if (!exploration || !sessionId) return;
 		if (previous) this.closeDrawer();
-		this.store.set({ drawer: { surfaceId, sessionId, explorationId } });
+		this.store.set({ layerTrial: undefined, drawer: { surfaceId, sessionId, explorationId } });
 		if (!isLocalSurfaceId(surfaceId))
 			void this.#options.client?.setSessionChatOpen(sessionId, true).catch(() => undefined);
 	}
@@ -4078,37 +6191,452 @@ export class SurfacesStore {
 	}
 
 	isChangeShown(changeId: string): boolean {
-		return !this.state.hiddenChanges[changeId];
+		const state = this.state;
+		const entry = getActiveChangeIndex(state.workspaces).get(changeId);
+		if (entry)
+			return isSessionChangeShown(entry.session, entry.change, state, shownSessionIds(state, entry.workspace));
+		return false;
 	}
 
-	async retryPreview(surfaceId: string): Promise<void> {
+	pickedOption(session: Pick<SurfaceSession, "id" | "changes">, optionGroupKey: string): string | null {
+		return pickedOptionChangeId(session, optionGroupKey, this.state.optionPick);
+	}
+
+	async pickOption(surfaceId: string, sessionId: string, optionGroupKey: string, changeId: string): Promise<void> {
+		const key = optionGroupId(sessionId, optionGroupKey);
+		const session = this.session(sessionId);
+		const current = session ? pickedOptionChangeId(session, optionGroupKey, this.state.optionPick) : null;
+		const nextPick = current === changeId ? null : changeId;
+		this.store.set((state) => ({
+			optionPick: { ...state.optionPick, [key]: nextPick },
+			...(state.mode === "live" || state.mode === "report"
+				? { mode: "preview" as const, activeReportSlug: undefined }
+				: {}),
+		}));
+		await this.#syncPreview(surfaceId);
+	}
+
+	async chooseOption(sessionId: string, changeId: string, review?: SurfaceSession): Promise<boolean> {
+		const found = this.#sessionAt(sessionId);
+		if (!found) return false;
+		const target = found.session.changes.find((item) => item.id === changeId);
+		const groupKey = target?.optionGroupKey ?? null;
+		const pickKey = groupKey ? optionGroupId(sessionId, groupKey) : null;
+		const finalizeLocalState = (): void => {
+			this.store.set((state) => {
+				const optionPick = { ...state.optionPick };
+				if (pickKey) delete optionPick[pickKey];
+				return {
+					optionPick,
+					...(state.mode === "live" || state.mode === "report"
+						? { mode: "preview" as const, activeReportSlug: undefined }
+						: {}),
+				};
+			});
+		};
+		if (this.isLocalInteractive && isLocalSurfaceId(found.workspace.surface.id)) {
+			if (!target || !isOpenChange(target)) return false;
+			const now = new Date().toISOString();
+			const changes = found.session.changes.map((change) => {
+				if (change.id === changeId) {
+					return { ...change, optionGroupKey: null, optionGroupTitle: null };
+				}
+				if (groupKey && change.optionGroupKey === groupKey && isOpenChange(change)) {
+					return { ...change, status: "discarded" as const, resolvedAt: now };
+				}
+				return change;
+			});
+			const updated: SurfaceSession = {
+				...found.session,
+				changes,
+				openChangeCount: countOpenSurfaceChanges(changes),
+				messages: [
+					...found.session.messages,
+					{
+						id: `local-message-${++this.#localSeq}`,
+						sessionId,
+						authorKind: "system",
+						text: t("Selected option: {title}", { title: target.title }),
+						changeId,
+						createdAt: now,
+					},
+				],
+				updatedAt: now,
+			};
+			finalizeLocalState();
+			this.#applySession(updated, "open");
+			return true;
+		}
+		const busyKey = pickKey ? `option-group:${pickKey}` : `change:${changeId}`;
+		const droppedIds = new Set(
+			found.session.changes
+				.filter(
+					(change) =>
+						groupKey && change.optionGroupKey === groupKey && change.id !== changeId && isOpenChange(change),
+				)
+				.map((change) => change.id),
+		);
+		const updated = await this.#run(busyKey, (client) =>
+			review
+				? client.chooseSurfaceChangeOption(changeId, undefined, review)
+				: client.chooseSurfaceChangeOption(changeId),
+		);
+		if (!updated) return false;
+		const hasDependents =
+			droppedIds.size > 0 &&
+			Boolean(
+				this.workspace(updated.surfaceId)?.activeSessions.some((session) =>
+					session.changes.some(
+						(change) =>
+							!droppedIds.has(change.id) &&
+							isOpenChange(change) &&
+							(change.previewBaseChangeIds?.some((id) => droppedIds.has(id)) ?? false),
+					),
+				),
+			);
+		finalizeLocalState();
+		this.#applySession(updated, "open");
+		await this.#syncPreview(found.workspace.surface.id);
+		if (hasDependents) void this.refreshWorkspace(updated.surfaceId);
+		void this.refreshSurfaces();
+		return true;
+	}
+
+	async discardOptionGroup(
+		sessionId: string,
+		optionGroupKey: string,
+		options?: { readonly reason?: string | null; readonly category?: SurfaceDiscardCategory | null },
+	): Promise<boolean> {
+		const found = this.#sessionAt(sessionId);
+		if (!found) return false;
+		const pickKey = optionGroupId(sessionId, optionGroupKey);
+		const clearPick = (): void => {
+			this.store.set((state) => {
+				if (!Object.hasOwn(state.optionPick, pickKey)) return {};
+				const optionPick = { ...state.optionPick };
+				delete optionPick[pickKey];
+				return { optionPick };
+			});
+		};
+		if (this.isLocalInteractive && isLocalSurfaceId(found.workspace.surface.id)) {
+			const drawerOpen = this.drawerOpenOn(sessionId);
+			const now = new Date().toISOString();
+			const dropped = found.session.changes.filter(
+				(change) => change.optionGroupKey === optionGroupKey && isOpenChange(change),
+			);
+			const changes = found.session.changes.map((change) =>
+				change.optionGroupKey === optionGroupKey && isOpenChange(change)
+					? { ...change, status: "discarded" as const, resolvedAt: now }
+					: change,
+			);
+			const openCount = countOpenSurfaceChanges(changes);
+			const hasMerged = changes.some((change) => change.status === "merged");
+			const stillRunning = isRunningSession(found.session);
+			const allDiscarded = !stillRunning && openCount === 0 && !hasMerged;
+			const closes = !stillRunning && openCount === 0 && !drawerOpen;
+			const updated: SurfaceSession = {
+				...found.session,
+				state: stillRunning ? found.session.state : allDiscarded ? "discarded" : closes ? "completed" : "ready",
+				hasActiveChat: stillRunning ? found.session.hasActiveChat : !allDiscarded && drawerOpen,
+				changes,
+				openChangeCount: openCount,
+				messages:
+					dropped.length > 0
+						? [
+								...found.session.messages,
+								{
+									id: `local-message-${++this.#localSeq}`,
+									sessionId,
+									authorKind: "system",
+									text:
+										dropped.length === 1
+											? t("Discarded option “{title}”", { title: dropped[0]!.title })
+											: t("Discarded options: {titles}", { titles: dropped.map((c) => c.title).join(", ") }),
+									changeId: dropped.length === 1 ? dropped[0]!.id : null,
+									createdAt: now,
+								},
+							]
+						: found.session.messages,
+				updatedAt: now,
+				closedAt: allDiscarded || closes ? now : null,
+			};
+			clearPick();
+			const outcome: ApprovalOutcome = stillRunning
+				? "open"
+				: allDiscarded
+					? "history"
+					: approvalOutcome(updated, drawerOpen);
+			if (outcome === "history" && this.drawerOpenOn(sessionId)) this.store.set({ drawer: undefined });
+			this.#applySession(updated, outcome);
+			return true;
+		}
+		const droppedIds = new Set(
+			found.session.changes
+				.filter((change) => change.optionGroupKey === optionGroupKey && isOpenChange(change))
+				.map((change) => change.id),
+		);
+		const updated = await this.#run(`option-group:${pickKey}`, (client) =>
+			options?.reason || options?.category
+				? client.discardSurfaceOptionGroup(sessionId, optionGroupKey, undefined, options)
+				: client.discardSurfaceOptionGroup(sessionId, optionGroupKey),
+		);
+		if (!updated) return false;
+		clearPick();
+		const openCount = countOpenSurfaceChanges(updated.changes);
+		const hasMerged = updated.changes.some((change) => change.status === "merged");
+		const outcome: ApprovalOutcome = isRunningSession(updated)
+			? "open"
+			: openCount === 0 && !hasMerged
+				? "history"
+				: approvalOutcome(updated, this.drawerOpenOn(sessionId));
+		if (outcome === "history" && this.drawerOpenOn(sessionId)) {
+			this.store.set({ drawer: undefined });
+			void this.#options.client?.setSessionChatOpen(sessionId, false).catch(() => undefined);
+		}
+		const hasDependents =
+			droppedIds.size > 0 &&
+			Boolean(
+				this.workspace(updated.surfaceId)?.activeSessions.some((session) =>
+					session.changes.some(
+						(change) =>
+							!droppedIds.has(change.id) &&
+							isOpenChange(change) &&
+							(change.previewBaseChangeIds?.some((id) => droppedIds.has(id)) ?? false),
+					),
+				),
+			);
+		this.#applySession(updated, outcome);
+		await this.#syncPreview(found.workspace.surface.id);
+		if (hasDependents) void this.refreshWorkspace(updated.surfaceId);
+		void this.refreshSurfaces();
+		return true;
+	}
+
+	canEnsureReconciliation(surfaceId: string): boolean {
+		return !isLocalSurfaceId(surfaceId) && Boolean(this.#options.client?.ensureSurfaceReconciliation);
+	}
+
+	reconciliationFor(surfaceId: string, changeIds: readonly string[]): SurfaceReconciliation | undefined {
+		const workspace = this.workspace(surfaceId);
+		return findMatchingStudioReconciliation(workspace?.reconciliations, changeIds) ?? undefined;
+	}
+
+	lineageReconciliationTarget(
+		surfaceId: string,
+		selectedChangeIds: readonly string[],
+	): LineageReconciliationTarget | null {
+		const workspace = this.workspace(surfaceId);
+		if (!workspace || selectedChangeIds.length === 0) return null;
+		const openChanges: SurfaceChangeUnit[] = [];
+		for (const session of workspace.activeSessions) {
+			for (const change of session.changes) {
+				if (isOpenChange(change)) openChanges.push(change);
+			}
+		}
+		return detectLineageReconciliationTarget(openChanges, selectedChangeIds, workspace.surface.folderRoot);
+	}
+
+	activeReconciliationFor(surfaceId: string, selectedChangeIds: readonly string[]): SurfaceReconciliation | undefined {
+		const workspace = this.workspace(surfaceId);
+		const recs = workspace?.reconciliations;
+		if (!workspace || !recs || recs.length === 0 || selectedChangeIds.length === 0) return undefined;
+		const exact = findMatchingStudioReconciliation(recs, selectedChangeIds);
+		if (exact) return exact;
+		const activeSet = new Set(selectedChangeIds);
+		const basesById = new Map<string, readonly string[]>();
+		for (const session of workspace.activeSessions) {
+			for (const change of session.changes) {
+				if (change.previewBaseChangeIds && change.previewBaseChangeIds.length > 0) {
+					basesById.set(change.id, change.previewBaseChangeIds);
+				}
+			}
+		}
+		const matching = recs
+			.filter((rec) => {
+				if (rec.selectedChangeIds.length === 0 || !rec.selectedChangeIds.every((id) => activeSet.has(id))) {
+					return false;
+				}
+				const covered = new Set(rec.selectedChangeIds);
+				for (const id of rec.selectedChangeIds) {
+					if (basesById.get(id)?.some((baseId) => activeSet.has(baseId) && !covered.has(baseId))) {
+						return false;
+					}
+				}
+				return true;
+			})
+			.sort((a, b) => b.selectedChangeIds.length - a.selectedChangeIds.length);
+		return matching[0];
+	}
+
+	visiblePreviewChangeIds(surfaceId: string): string[] {
+		const state = this.state;
+		const shown = shownSessionIds(state, this.workspace(surfaceId));
+		const ids: string[] = [];
+		for (const session of this.activePreviewSessions(surfaceId)) {
+			for (const change of session.changes) {
+				if (isOpenChange(change) && isSessionChangeShown(session, change, state, shown)) ids.push(change.id);
+			}
+		}
+		return ids;
+	}
+
+	shownPreviewChangeCount(surfaceId: string): number {
+		const surface = this.workspace(surfaceId)?.surface;
+		const builtByCloud =
+			this.state.source === "cloud" &&
+			!isLocalSurfaceId(surfaceId) &&
+			surface?.archetype === "live_build" &&
+			surface.sourceKind === "code_repo";
+		if (!builtByCloud) return this.visiblePreviewChangeIds(surfaceId).length;
+		const { toggledChangeIds, explorationSessionId } = this.previewSelection(surfaceId);
+		const variant = explorationSessionId
+			? this.workspace(surfaceId)?.activeSessions.find((session) => session.id === explorationSessionId)
+			: undefined;
+		return toggledChangeIds.length + (variant?.changes.filter(isOpenChange).length ?? 0);
+	}
+
+	#reconciliationRequestKey(surfaceId: string, changeIds: readonly string[]): string | null {
+		const ids = [...new Set(changeIds.filter(Boolean))];
+		if (!ids.length) return null;
+		const workspace = this.workspace(surfaceId);
+		const revision = workspace?.surface.folderRevision ?? 0;
+		const head = workspace?.previewState.website?.commitSha ?? workspace?.surface.liveHeadSha ?? "";
+		return `${surfaceId}:${revision}:${head}:${ids.sort().join(",")}`;
+	}
+
+	#clearReconciliationRequest(key: string): void {
+		if (!(key in this.state.reconciliationRequests)) return;
+		this.store.set((state) => {
+			if (!(key in state.reconciliationRequests)) return {};
+			const next = { ...state.reconciliationRequests };
+			delete next[key];
+			return { reconciliationRequests: next };
+		});
+	}
+
+	reconciliationRequestState(surfaceId: string, changeIds: readonly string[]): "pending" | "failed" | undefined {
+		const key = this.#reconciliationRequestKey(surfaceId, changeIds);
+		return key ? this.state.reconciliationRequests[key] : undefined;
+	}
+
+	async ensureReconciliation(
+		surfaceId: string,
+		changeIds: readonly string[],
+		conflictPaths: readonly string[] = [],
+		retry = false,
+	): Promise<SurfaceReconciliation | undefined> {
+		const ids = [...new Set(changeIds.filter(Boolean))];
+		if (!ids.length) return undefined;
+		const client = this.#options.client;
+		if (isLocalSurfaceId(surfaceId) || !client?.ensureSurfaceReconciliation) return undefined;
+		const workspace = this.workspace(surfaceId);
+		const existing = findMatchingStudioReconciliation(workspace?.reconciliations, ids);
+		if (!retry && existing) return existing;
+		const key = this.#reconciliationRequestKey(surfaceId, ids);
+		if (!key) return undefined;
+		if (this.state.reconciliationRequests[key] === "pending") return undefined;
+		if (!retry && this.#reconciliationRequested.has(key)) return undefined;
+		this.#reconciliationRequested.add(key);
+		this.store.set((state) => ({
+			reconciliationRequests: { ...state.reconciliationRequests, [key]: "pending" },
+		}));
+		try {
+			const record = await client.ensureSurfaceReconciliation(surfaceId, ids, conflictPaths, retry);
+			if (this.#options.signal.aborted) return record;
+			this.#clearReconciliationRequest(key);
+			const current = this.workspace(surfaceId);
+			if (current && this.#reconciliationRequestKey(surfaceId, ids) === key) {
+				const prior = current.reconciliations ?? [];
+				const nextReconciliations = [record, ...prior.filter((item) => item.id !== record.id)];
+				const flipPreview =
+					retry &&
+					current.surface.sourceKind === "code_repo" &&
+					(current.previewState.primary.status === "failed" ||
+						current.previewState.primary.status === "conflicted");
+				this.#putWorkspace({
+					...current,
+					reconciliations: nextReconciliations,
+					...(flipPreview
+						? {
+								previewState: {
+									...current.previewState,
+									primary: {
+										...current.previewState.primary,
+										status: "reconciling",
+										conflictReport: null,
+										errorDetail: null,
+									},
+								},
+							}
+						: {}),
+				});
+			}
+			return record;
+		} catch (error) {
+			if (this.#reconciliationRequestKey(surfaceId, ids) !== key) {
+				this.#clearReconciliationRequest(key);
+				this.#reconciliationRequested.delete(key);
+			} else if (!this.#options.signal.aborted) {
+				this.store.set((state) => ({
+					reconciliationRequests: { ...state.reconciliationRequests, [key]: "failed" },
+					...(retry ? { error: describe(error) } : {}),
+				}));
+			}
+			return undefined;
+		}
+	}
+
+	async retryPreview(surfaceId: string, options: { keepExplicitCombine?: boolean } = {}): Promise<void> {
+		const workspace = this.workspace(surfaceId);
+		const primary = workspace?.previewState.primary;
+		if (
+			workspace &&
+			primary &&
+			primary.status === "failed" &&
+			primary.toggledChangeIds.length > 0 &&
+			findMatchingStudioReconciliation(workspace.reconciliations, primary.toggledChangeIds)?.status === "failed" &&
+			this.#options.client?.ensureSurfaceReconciliation
+		) {
+			await this.ensureReconciliation(surfaceId, primary.toggledChangeIds, [], true);
+			return;
+		}
+		if (workspace && this.isWorkbenchSurface(workspace.surface)) {
+			const preview = workspace.previewState;
+			const activeRoute = preview.primary.activeRoute || "/";
+			if (
+				options.keepExplicitCombine !== false &&
+				preview.previewScope === "explicit" &&
+				preview.primary.toggledChangeIds.length > 0
+			) {
+				const toggled = new Set(preview.primary.toggledChangeIds);
+				const combineSessionIds = workspace.activeSessions
+					.filter((session) => session.changes.some((change) => toggled.has(change.id)))
+					.map((session) => session.id);
+				if (combineSessionIds.length >= 2) {
+					await this.selectTrackPreview(surfaceId, { combineSessionIds, activeRoute });
+					return;
+				}
+			}
+			const sessionId = this.selectedTrackOf(surfaceId);
+			await this.selectTrackPreview(surfaceId, { sessionId, activeRoute });
+			return;
+		}
 		const timer = this.#previewSyncDebounceTimers.get(surfaceId);
 		if (timer) {
 			clearTimeout(timer);
 			this.#previewSyncDebounceTimers.delete(surfaceId);
 		}
 		this.#lastPreviewSyncKey.delete(surfaceId);
-		const primaryId = this.workspace(surfaceId)?.previewState.primary.previewId;
+		this.#previewSyncSettledBaselineKey.delete(surfaceId);
+		this.#clearPreviewSyncRetry(surfaceId);
+		const primaryId = primary?.previewId;
 		if (primaryId) this.#previewIdSelectionKey.delete(primaryId);
 		await this.#syncPreview(surfaceId);
 	}
 
-	async toggleChange(surfaceId: string, changeId: string): Promise<void> {
-		this.store.set((state) => {
-			const hiddenChanges = { ...state.hiddenChanges };
-			if (hiddenChanges[changeId]) delete hiddenChanges[changeId];
-			else hiddenChanges[changeId] = true;
-			return {
-				hiddenChanges,
-				...(state.mode === "live" || state.mode === "report"
-					? { mode: "preview" as const, activeReportSlug: undefined }
-					: {}),
-			};
-		});
-		await this.#syncPreview(surfaceId, { debounceMs: PREVIEW_TOGGLE_DEBOUNCE_MS });
-	}
-
 	async pickVariant(surfaceId: string, explorationId: string, sessionId: string): Promise<void> {
+		this.#previewSyncSettledBaselineKey.delete(surfaceId);
+		this.#clearPreviewSyncRetry(surfaceId);
 		const previousDrawer = this.state.drawer;
 		const switchingDrawer = previousDrawer?.explorationId === explorationId && previousDrawer.sessionId !== sessionId;
 		this.store.set((state) => ({
@@ -4145,35 +6673,34 @@ export class SurfacesStore {
 
 	activePreviewSessions(surfaceId: string): SurfaceSession[] {
 		const workspace = this.workspace(surfaceId);
-		const pickedExplorationSessions = new Set(
-			openExplorations(workspace)
-				.map((exploration) => this.pickedVariant(exploration))
-				.filter((id): id is string => Boolean(id)),
+		const shown = shownSessionIds(this.state, workspace);
+		return (workspace?.activeSessions ?? []).filter(
+			(session) => shown.has(session.id) || session.changes.some((change) => change.status === "merging"),
 		);
-		const sessions: SurfaceSession[] = [];
-		for (const session of workspace?.activeSessions ?? []) {
-			if (isOpenVariant(session, workspace) && !pickedExplorationSessions.has(session.id)) continue;
-			sessions.push(session);
-		}
-		return sessions;
 	}
 
 	previewSelection(surfaceId: string): { toggledChangeIds: string[]; explorationSessionId: string | null } {
+		const state = this.state;
 		const workspace = this.workspace(surfaceId);
-		const explorations = openExplorations(workspace);
-		const primaryExploration = explorations[0];
-		const explorationSessionId = primaryExploration ? (this.pickedVariant(primaryExploration) ?? null) : null;
+		const shown = shownSessionIds(state, workspace);
+		const primaryExploration = state.layered[surfaceId] ? undefined : openExplorations(workspace)[0];
+		const picked = primaryExploration ? this.pickedVariant(primaryExploration) : undefined;
+		const explorationSessionId = picked && shown.has(picked) ? picked : null;
 		const toggledChangeIds: string[] = [];
 		for (const session of this.activePreviewSessions(surfaceId)) {
 			if (explorationSessionId && session.id === explorationSessionId) continue;
 			for (const change of session.changes) {
-				if (isOpenChange(change) && this.isChangeShown(change.id)) toggledChangeIds.push(change.id);
+				if (isOpenChange(change) && isSessionChangeShown(session, change, state, shown))
+					toggledChangeIds.push(change.id);
 			}
 		}
 		return { toggledChangeIds, explorationSessionId };
 	}
 
-	#previewSelectionInfo(surfaceId: string): {
+	#previewSelectionInfo(
+		surfaceId: string,
+		response?: SurfacePreviewCompositionState,
+	): {
 		readonly selection: {
 			toggledChangeIds: string[];
 			explorationSessionId: string | null;
@@ -4209,8 +6736,9 @@ export class SurfacesStore {
 				: undefined;
 		const explorationChangeStamps =
 			explorationSession?.changes.filter(isOpenChange).map((change) => changeStamp(change.id)) ?? [];
-		const toggledKey = [...new Set(selection.toggledChangeIds)].sort().join(",");
-		const toggledStampKey = [...new Set(selection.toggledChangeIds)].sort().map(changeStamp).join(",");
+		const toggled = [...new Set(selection.toggledChangeIds)].sort();
+		const toggledKey = toggled.join(",");
+		const toggledStampKey = toggled.map(changeStamp).join(",");
 		const explorationKey = [...new Set(explorationChangeStamps)].sort().join(",");
 		const explorationHeadKey = explorationSession?.branchHeadSha ?? "";
 		const compareKey = compareSessionIds
@@ -4219,7 +6747,20 @@ export class SurfacesStore {
 				return `${sid}:${sess?.branchHeadSha ?? ""}`;
 			})
 			.join(",");
-		const surfaceStamp = `${workspace?.surface.liveHeadSha ?? ""}:${workspace?.surface.unpublishedChangeCount ?? 0}`;
+		const surface = workspace?.surface;
+		const website = (response ?? workspace?.previewState)?.website;
+		const surfaceStamp = JSON.stringify([
+			surfaceId,
+			surface?.siteSlug,
+			surface?.liveHeadSha,
+			surface?.unpublishedChangeCount,
+			surface?.repositoryKey,
+			surface?.repositorySubpath,
+			surface?.defaultBranch,
+			surface?.externalHostUrl,
+			surface?.publishTarget,
+			website?.commitSha,
+		]);
 		return {
 			selection,
 			toggledKey,
@@ -4228,21 +6769,334 @@ export class SurfacesStore {
 		};
 	}
 
+	#setPreviewSyncing(surfaceId: string, active: boolean): void {
+		const current = Boolean(this.state.previewSyncing[surfaceId]);
+		if (current === active || this.#options.signal.aborted) return;
+		this.store.set((state) => {
+			const next = { ...state.previewSyncing };
+			if (active) next[surfaceId] = true;
+			else delete next[surfaceId];
+			return { previewSyncing: next };
+		});
+	}
+
+	#clearPreviewSyncRetry(surfaceId: string, resetCount = true): void {
+		const timer = this.#previewSyncRetryTimers.get(surfaceId);
+		if (timer) {
+			clearTimeout(timer);
+			this.#previewSyncRetryTimers.delete(surfaceId);
+		}
+		if (resetCount) this.#previewSyncRetryCounts.delete(surfaceId);
+		this.#setPreviewSyncing(
+			surfaceId,
+			this.#previewSyncInFlight.has(surfaceId) || this.#previewSyncDebounceTimers.has(surfaceId),
+		);
+	}
+
+	#schedulePreviewSyncRetry(surfaceId: string, selectionKey: string): void {
+		if (this.#options.signal.aborted) return;
+		const active = surfaceId === this.#activeSurfaceId || surfaceId === this.state.drawer?.surfaceId;
+		if (!active) return;
+		const prev = this.#previewSyncRetryCounts.get(surfaceId);
+		const attempt = prev && prev.key === selectionKey ? prev.count : 0;
+		if (attempt >= PREVIEW_SYNC_RETRY_MS.length) {
+			this.#clearPreviewSyncRetry(surfaceId, false);
+			return;
+		}
+		const delayMs = PREVIEW_SYNC_RETRY_MS[attempt]!;
+		this.#previewSyncRetryCounts.set(surfaceId, { key: selectionKey, count: attempt + 1 });
+		const existing = this.#previewSyncRetryTimers.get(surfaceId);
+		if (existing) clearTimeout(existing);
+		const timer = setTimeout(() => {
+			this.#clearPreviewSyncRetry(surfaceId, false);
+			if (this.#options.signal.aborted) return;
+			const stillActive = surfaceId === this.#activeSurfaceId || surfaceId === this.state.drawer?.surfaceId;
+			if (stillActive) this.#maybeAutoSyncPreview(surfaceId);
+		}, delayMs);
+		this.#previewSyncRetryTimers.set(surfaceId, timer);
+	}
+
+	isWorkbenchSurface(surface: SurfaceSummary): boolean {
+		return isAppWorkbenchSurface(surface, this.lookOf(surface));
+	}
+
+	isDirectApply(surfaceOrId: SurfaceSummary | string): boolean {
+		const surface =
+			typeof surfaceOrId === "string"
+				? (this.state.surfaces.find((item) => item.id === surfaceOrId) ??
+					this.state.workspaces[surfaceOrId]?.surface)
+				: surfaceOrId;
+		if (!surface) return false;
+		return isDirectApplySurface(surface, this.lookOf(surface));
+	}
+
+	async stepHistory(surfaceId: string, direction: SurfaceHistoryDirection): Promise<boolean> {
+		if (isLocalSurfaceId(surfaceId) || !this.#options.client?.stepSurfaceHistory) return false;
+		const busyKey = `history:${surfaceId}`;
+		if (this.state.busy[busyKey]) return false;
+		const res = await this.#run(busyKey, (client) => client.stepSurfaceHistory!(surfaceId, direction));
+		if (!res) return false;
+		this.store.set((state) => {
+			const nextHistory = res.history ? { ...res.history, busy: true } : undefined;
+			const surfaces = state.surfaces.map((item) =>
+				item.id === surfaceId
+					? {
+							...item,
+							...(nextHistory
+								? { history: nextHistory }
+								: item.history
+									? { history: { ...item.history, busy: true } }
+									: {}),
+						}
+					: item,
+			);
+			const existingWs = state.workspaces[surfaceId];
+			const nextSurface = surfaces.find((item) => item.id === surfaceId);
+			return {
+				surfaces,
+				...(existingWs && nextSurface
+					? { workspaces: { ...state.workspaces, [surfaceId]: { ...existingWs, surface: nextSurface } } }
+					: {}),
+			};
+		});
+		this.#syncPolling();
+		void this.refreshWorkspace(surfaceId);
+		return true;
+	}
+
+	selectedTrackOf(surfaceId: string): string | null {
+		const workspace = this.workspace(surfaceId);
+		const explicit = this.state.selectedTrackId[surfaceId];
+		if (!explicit) return null;
+		const sessions = [...(workspace?.activeSessions ?? []), ...(workspace?.recentHistory ?? [])];
+		return sessions.some((session) => session.id === explicit) ? explicit : null;
+	}
+
+	selectTrack(surfaceId: string, sessionId: string | null): void {
+		const current = this.state.selectedTrackId[surfaceId];
+		if (current !== sessionId || (sessionId !== null && this.state.highlight?.sessionId === sessionId)) {
+			this.store.set((state) => ({
+				selectedTrackId: { ...state.selectedTrackId, [surfaceId]: sessionId },
+				...(sessionId !== null && state.highlight?.sessionId === sessionId ? { highlight: undefined } : {}),
+			}));
+		}
+		if (sessionId) {
+			const session = this.session(sessionId);
+			if (session) this.ensureSessionImages(session);
+			if (this.state.unseenNotes[sessionId]) this.seeNotes(sessionId);
+		}
+	}
+
+	async selectTrackPreview(
+		surfaceId: string,
+		options: {
+			readonly sessionId?: string | null;
+			readonly combineSessionIds?: readonly string[] | null;
+			readonly activeRoute?: string;
+		} = {},
+	): Promise<SurfacePreviewCompositionState | undefined> {
+		if (this.#options.signal.aborted || isLocalSurfaceId(surfaceId)) return undefined;
+		if (!this.#options.client?.selectSurfaceTrackPreview) return undefined;
+		const busyKey = `track-preview:${surfaceId}`;
+		if (this.state.busy[busyKey]) {
+			this.#pendingTrackPreview.set(surfaceId, options);
+			return undefined;
+		}
+		let next: typeof options | undefined = options;
+		let latest: SurfacePreviewCompositionState | undefined;
+		while (next && !this.#options.signal.aborted) {
+			const current = next;
+			next = undefined;
+			const previewState = await this.#run(busyKey, async (client) => {
+				if (!client.selectSurfaceTrackPreview) return undefined;
+				return await client.selectSurfaceTrackPreview(surfaceId, current);
+			});
+			if (this.#options.signal.aborted) break;
+			if (previewState) {
+				latest = previewState;
+				const workspace = this.workspace(surfaceId);
+				if (workspace) {
+					this.#putWorkspace({ ...workspace, previewState }, true, { fromPreviewSync: true });
+				}
+			}
+			const queued = this.#pendingTrackPreview.get(surfaceId);
+			if (queued) {
+				this.#pendingTrackPreview.delete(surfaceId);
+				next = queued;
+			}
+		}
+		return latest;
+	}
+
+	async shipTrack(sessionId: string, publish = false): Promise<SurfaceSession | undefined> {
+		if (this.#approvalBlocked(sessionId)) return undefined;
+		const existing = this.session(sessionId);
+		const updated = await this.#run(`ship-track:${sessionId}`, async (client) => {
+			if (!client.shipSurfaceTrack) throw new Error(this.#options.unavailableMessage);
+			return await client.shipSurfaceTrack(sessionId, publish);
+		});
+		if (!updated) return undefined;
+		const verb = this.#undoVerbFor(updated.surfaceId);
+		const prevStatus = new Map((existing?.changes ?? []).map((change) => [change.id, change.status]));
+		const newlyMerging = updated.changes
+			.filter((change) => change.status === "merging" && prevStatus.get(change.id) !== "merging")
+			.map((change) => change.id);
+		const newlyMerged = updated.changes
+			.filter((change) => change.status === "merged" && prevStatus.get(change.id) !== "merged")
+			.map((change) => change.id);
+		const outcome: ApprovalOutcome =
+			updated.state === "completed" || updated.state === "discarded" ? "history" : "open";
+		this.#applySession(updated, outcome);
+		const label = formatTrackTitle(updated);
+		if (newlyMerging.length > 0) this.#offerPendingMerge(updated.surfaceId, label, newlyMerging, verb);
+		else if (newlyMerged.length > 0) this.#offerUndo(label, newlyMerged, verb);
+		void this.refreshWorkspace(updated.surfaceId);
+		void this.refreshSurfaces();
+		return updated;
+	}
+
+	async combineTracks(
+		surfaceId: string,
+		sessionIds: readonly string[],
+		land = false,
+	): Promise<SurfaceCombineTracksResult | undefined> {
+		const ids = [...new Set(sessionIds.filter(Boolean))];
+		if (ids.length < 2 || isLocalSurfaceId(surfaceId) || (land && ids.some((id) => this.#approvalBlocked(id))))
+			return undefined;
+		const result = await this.#run(`combine-tracks:${surfaceId}`, async (client) => {
+			if (!client.combineSurfaceTracks) throw new Error(this.#options.unavailableMessage);
+			return await client.combineSurfaceTracks(surfaceId, ids, land);
+		});
+		if (!result) return undefined;
+		if (result.mode === "preview") {
+			const workspace = this.workspace(surfaceId);
+			if (workspace) {
+				this.#putWorkspace({ ...workspace, previewState: result.previewState }, true, { fromPreviewSync: true });
+			}
+		} else {
+			if (result.changeIds.length > 0) {
+				const verb = this.#undoVerbFor(surfaceId);
+				const label = t("{count} combined tracks", { count: result.sessionIds.length });
+				if (result.jobId) this.#offerPendingMerge(surfaceId, label, result.changeIds, verb);
+				else this.#offerUndo(label, result.changeIds, verb);
+			}
+			void this.refreshWorkspace(surfaceId);
+			void this.refreshSurfaces();
+		}
+		return result;
+	}
+
+	async stopSessionTurn(sessionId: string): Promise<SurfaceSession | undefined> {
+		const updated = await this.#run(`stop-turn:${sessionId}`, async (client) => {
+			if (!client.cancelSurfaceSessionTurn) throw new Error(this.#options.unavailableMessage);
+			return await client.cancelSurfaceSessionTurn(sessionId);
+		});
+		if (!updated) return undefined;
+		this.#applySession(updated, "open");
+		void this.refreshSurfaces();
+		return updated;
+	}
+
+	async loadSessionArtifact(
+		artifactId: string,
+		expectedRevision?: number,
+		options?: { readonly force?: boolean },
+	): Promise<SurfaceSessionArtifact | undefined> {
+		const cached = this.state.sessionArtifacts[artifactId];
+		if (
+			cached &&
+			(cached.contentText !== null || cached.contentFormat === "image_ref") &&
+			(expectedRevision === undefined || cached.revision >= expectedRevision)
+		) {
+			return cached;
+		}
+		const failedRev = this.state.failedArtifacts[artifactId];
+		if (
+			!options?.force &&
+			failedRev !== undefined &&
+			(expectedRevision === undefined || failedRev >= expectedRevision)
+		) {
+			return cached;
+		}
+		const client = this.#options.client;
+		if (!client?.getSurfaceSessionArtifact) return cached;
+		const key = `${artifactId}:${expectedRevision ?? ""}`;
+		const inFlight = this.#artifactReads.get(key);
+		if (inFlight) return inFlight;
+		this.store.set((state) => {
+			const failedArtifacts = { ...state.failedArtifacts };
+			delete failedArtifacts[artifactId];
+			return {
+				loadingArtifacts: { ...state.loadingArtifacts, [artifactId]: true },
+				failedArtifacts,
+			};
+		});
+		const promise = (async (): Promise<SurfaceSessionArtifact | undefined> => {
+			try {
+				const loaded = await client.getSurfaceSessionArtifact!(artifactId, this.#options.signal);
+				if (this.#options.signal.aborted) return undefined;
+				const satisfied = Boolean(
+					loaded &&
+						(loaded.contentText !== null || loaded.contentFormat === "image_ref") &&
+						(expectedRevision === undefined || loaded.revision >= expectedRevision),
+				);
+				this.store.set((state) => {
+					const loadingArtifacts = { ...state.loadingArtifacts };
+					delete loadingArtifacts[artifactId];
+					const failedArtifacts = { ...state.failedArtifacts };
+					if (satisfied) delete failedArtifacts[artifactId];
+					else failedArtifacts[artifactId] = expectedRevision ?? 0;
+					return {
+						...(loaded ? { sessionArtifacts: { ...state.sessionArtifacts, [artifactId]: loaded } } : {}),
+						loadingArtifacts,
+						failedArtifacts,
+					};
+				});
+				return loaded;
+			} catch (error) {
+				if (!this.#options.signal.aborted) {
+					this.store.set((state) => {
+						const loadingArtifacts = { ...state.loadingArtifacts };
+						delete loadingArtifacts[artifactId];
+						return {
+							loadingArtifacts,
+							failedArtifacts: { ...state.failedArtifacts, [artifactId]: expectedRevision ?? 0 },
+							error: isMissingSurfaceRpcError(error) ? this.#options.unavailableMessage : describe(error),
+						};
+					});
+				}
+				return undefined;
+			} finally {
+				this.#artifactReads.delete(key);
+			}
+		})();
+		this.#artifactReads.set(key, promise);
+		return promise;
+	}
+
 	async #syncPreview(surfaceId: string, options?: { background?: boolean; debounceMs?: number }): Promise<void> {
 		const client = this.#options.client;
-		if (isLocalSurfaceId(surfaceId) || !client) return;
+		if (this.#options.signal.aborted || isLocalSurfaceId(surfaceId) || !client) return;
+		if (this.#suspended) {
+			this.#previewSyncOnResume.add(surfaceId);
+			return;
+		}
+		const currentWs = this.workspace(surfaceId);
+		if (currentWs && this.isWorkbenchSurface(currentWs.surface)) return;
 		const foreground = !options?.background;
 		const debounceMs = options?.debounceMs ?? 0;
 		const busyKey = `preview:${surfaceId}`;
 		if (debounceMs > 0 && !this.#previewSyncInFlight.has(surfaceId)) {
 			const existingTimer = this.#previewSyncDebounceTimers.get(surfaceId);
 			if (existingTimer) clearTimeout(existingTimer);
+			this.#clearPreviewSyncRetry(surfaceId, false);
 			if (foreground) {
 				this.#previewSyncForeground.add(surfaceId);
 				if (!this.#options.signal.aborted && (!this.state.busy[busyKey] || this.state.error !== undefined)) {
 					this.store.set((state) => ({ busy: { ...state.busy, [busyKey]: true }, error: undefined }));
 				}
 			}
+			this.#setPreviewSyncing(surfaceId, true);
 			await new Promise<void>((resolve) => {
 				const list = this.#previewSyncDebounceWaiters.get(surfaceId);
 				if (list) list.push(resolve);
@@ -4276,6 +7130,7 @@ export class SurfacesStore {
 			clearTimeout(pendingTimer);
 			this.#previewSyncDebounceTimers.delete(surfaceId);
 		}
+		this.#clearPreviewSyncRetry(surfaceId, false);
 		this.#previewSyncGen.set(surfaceId, (this.#previewSyncGen.get(surfaceId) ?? 0) + 1);
 		this.#previewSyncDirty.add(surfaceId);
 		if (foreground) {
@@ -4293,21 +7148,64 @@ export class SurfacesStore {
 			return;
 		}
 		this.#previewSyncInFlight.add(surfaceId);
+		this.#setPreviewSyncing(surfaceId, true);
+		let retryKey: string | undefined;
 		try {
 			while (this.#previewSyncDirty.has(surfaceId) && !this.#options.signal.aborted) {
 				this.#previewSyncDirty.delete(surfaceId);
+				retryKey = undefined;
 				const gen = this.#previewSyncGen.get(surfaceId) ?? 0;
 				const info = this.#previewSelectionInfo(surfaceId);
 				this.#lastPreviewSyncKey.set(surfaceId, info.selectionKey);
+				const currentWorkspace = this.workspace(surfaceId);
+				if (
+					currentWorkspace?.surface.sourceKind === "code_repo" &&
+					info.selection.explorationSessionId === null &&
+					info.selection.toggledChangeIds.length > 0
+				) {
+					const lineageTarget = this.lineageReconciliationTarget(surfaceId, info.selection.toggledChangeIds);
+					if (lineageTarget && !this.reconciliationFor(surfaceId, lineageTarget.changeIds)) {
+						void this.ensureReconciliation(surfaceId, lineageTarget.changeIds, lineageTarget.conflictPaths);
+					}
+				}
 				try {
 					const previewState = await client.setPreviewSelection(surfaceId, info.selection);
 					if (this.#options.signal.aborted) return;
 					if ((this.#previewSyncGen.get(surfaceId) ?? 0) !== gen) continue;
+					if (
+						this.state.layered[surfaceId] &&
+						(this.#previewSelectionInfo(surfaceId).selectionKey !== info.selectionKey ||
+							currentWorkspace?.previewState.website?.deployed?.deployedAt !==
+								this.workspace(surfaceId)?.previewState.website?.deployed?.deployedAt ||
+							currentWorkspace?.previewState.website?.deployed?.commitSha !==
+								this.workspace(surfaceId)?.previewState.website?.deployed?.commitSha)
+					) {
+						this.#previewSyncDirty.add(surfaceId);
+						continue;
+					}
 					if (previewState?.primary.previewId) {
-						this.#previewIdSelectionKey.set(previewState.primary.previewId, info.selectionKey);
+						const { previewId, toggledChangeIds } = previewState.primary;
+						if (
+							!currentWorkspace ||
+							!previewMatchesSurface(currentWorkspace.surface, previewState) ||
+							(this.state.layered[surfaceId] && [...toggledChangeIds].sort().join(",") !== info.toggledKey)
+						) {
+							this.#previewIdSelectionKey.delete(previewId);
+						} else {
+							this.#previewIdSelectionKey.set(
+								previewId,
+								this.#previewSelectionInfo(surfaceId, previewState).selectionKey,
+							);
+						}
+					}
+					if (previewState && (previewState.primary.status !== "live_baseline" || !info.hasOpenChanges)) {
+						this.#previewSyncRetryCounts.delete(surfaceId);
+						this.#previewSyncSettledBaselineKey.delete(surfaceId);
 					}
 					const workspace = this.workspace(surfaceId);
-					if (previewState && workspace) this.#putWorkspace({ ...workspace, previewState });
+					if (previewState && workspace) {
+						this.#putWorkspace({ ...workspace, previewState }, true, { fromPreviewSync: true });
+					}
 				} catch (error) {
 					if (this.#lastPreviewSyncKey.get(surfaceId) === info.selectionKey) {
 						this.#lastPreviewSyncKey.delete(surfaceId);
@@ -4320,13 +7218,15 @@ export class SurfacesStore {
 						this.store.set({
 							error: isMissingSurfaceRpcError(error) ? this.#options.unavailableMessage : describe(error),
 						});
+					} else if (!this.#options.signal.aborted && !this.#previewSyncDirty.has(surfaceId)) {
+						retryKey = info.selectionKey;
 					}
 					if (!this.#previewSyncDirty.has(surfaceId)) break;
 				}
 			}
 		} finally {
 			this.#previewSyncInFlight.delete(surfaceId);
-			this.#previewSyncForeground.delete(surfaceId);
+			const wasForeground = this.#previewSyncForeground.delete(surfaceId);
 			if (!this.#options.signal.aborted && this.state.busy[busyKey]) {
 				this.store.set((state) => {
 					const busy = { ...state.busy };
@@ -4334,6 +7234,14 @@ export class SurfacesStore {
 					return { busy };
 				});
 			}
+			if (retryKey && !wasForeground && !this.#previewSyncDirty.has(surfaceId)) {
+				this.#schedulePreviewSyncRetry(surfaceId, retryKey);
+			}
+			this.#setPreviewSyncing(
+				surfaceId,
+				this.#previewSyncDebounceTimers.has(surfaceId) ||
+					(this.state.layered[surfaceId] === true && this.#previewSyncRetryTimers.has(surfaceId)),
+			);
 			const waiters = this.#previewSyncWaiters.get(surfaceId);
 			if (waiters) {
 				this.#previewSyncWaiters.delete(surfaceId);
@@ -4347,7 +7255,440 @@ export class SurfacesStore {
 		}
 	}
 
-	async publish(surfaceId: string, options: QuietCall = {}): Promise<boolean> {
+	useLayers(surfaceId: string, on: boolean): void {
+		if (Boolean(this.state.layered[surfaceId]) === on) return;
+		this.store.set((state) => {
+			const layered = { ...state.layered };
+			if (on) layered[surfaceId] = true;
+			else delete layered[surfaceId];
+			return { layered, ...(!on && state.layerTrial?.surfaceId === surfaceId ? { layerTrial: undefined } : {}) };
+		});
+		const drawer = this.state.drawer;
+		if (on && drawer?.surfaceId === surfaceId && drawer.explorationId) {
+			this.openLayerProposal(surfaceId, `exploration:${drawer.explorationId}`);
+			return;
+		}
+		if (this.workspace(surfaceId)) void this.#syncPreview(surfaceId);
+	}
+
+	tryLayerVersion(surfaceId: string, proposalId?: string, versionId?: string): void {
+		const state = this.state;
+		if (!state.layered[surfaceId] || state.mode !== "preview") return;
+		const proposal = proposalId && layerProposals(this.workspace(surfaceId)).find((item) => item.id === proposalId);
+		if (proposalId && !proposal) return;
+		const version = proposal ? proposal.versions.find((item) => item.id === versionId) : undefined;
+		if (versionId && !version) return;
+		const layerTrial = proposal
+			? { surfaceId, proposalId: proposal.id, versionId, sessionId: version?.session.id }
+			: undefined;
+		this.store.set({ layerTrial });
+		if (state.layerTrial?.versionId !== versionId) void this.#syncPreview(surfaceId);
+	}
+
+	previewMatchesLayers(surfaceId: string, previewId: string | undefined): boolean {
+		return (
+			!!previewId &&
+			this.#previewIdSelectionKey.get(previewId) === this.#previewSelectionInfo(surfaceId).selectionKey
+		);
+	}
+
+	canShowEdgePreview(surfaceId: string, frame: SurfacePreviewFrameState): boolean {
+		const info = this.#previewSelectionInfo(surfaceId);
+		if (!info.hasOpenChanges) return false;
+		if (frame.status === "failed" && frame.kept) return this.previewMatchesLayers(surfaceId, frame.kept.previewId);
+		if (frame.status !== "ready") return true;
+		if (!frame.previewId || [...frame.toggledChangeIds].sort().join(",") !== info.toggledKey) return false;
+		const known = this.#previewIdSelectionKey.get(frame.previewId);
+		return known === undefined || known === info.selectionKey;
+	}
+
+	#websiteHeadChanged(surfaceId: string): boolean {
+		const workspace = this.workspace(surfaceId);
+		return Boolean(
+			workspace?.previewState.website &&
+				this.hasPendingWebsiteChanges(workspace.surface) &&
+				workspace.previewState.website.commitSha !== workspace.surface.liveHeadSha,
+		);
+	}
+
+	layerPreviewReady(surfaceId: string): boolean {
+		return this.layerFrameReady(surfaceId) && !this.#websiteHeadChanged(surfaceId);
+	}
+
+	layerFrameReady(surfaceId: string): boolean {
+		if (isLocalSurfaceId(surfaceId)) return true;
+		const workspace = this.workspace(surfaceId);
+		if (
+			!workspace ||
+			!previewMatchesSurface(workspace.surface, workspace.previewState) ||
+			this.isPreviewSyncing(surfaceId)
+		)
+			return false;
+		const { primary, website } = workspace.previewState;
+		const info = this.#previewSelectionInfo(surfaceId);
+		if (!info.hasOpenChanges) {
+			if (primary.status !== "live_baseline") return false;
+			return !website || Boolean(website.frame?.status === "ready" && website.frame.previewId);
+		}
+		return Boolean(
+			primary.status === "ready" &&
+				!primary.conflictReport &&
+				primary.previewId &&
+				this.#previewIdSelectionKey.get(primary.previewId) === info.selectionKey &&
+				[...primary.toggledChangeIds].sort().join(",") === info.toggledKey,
+		);
+	}
+
+	layerPreviewIssue(surfaceId: string): "failed" | "conflicted" | "changed" | undefined {
+		if (this.isPreviewSyncing(surfaceId)) return undefined;
+		if (this.layerFrameReady(surfaceId)) return this.#websiteHeadChanged(surfaceId) ? "changed" : undefined;
+		const state = this.workspace(surfaceId)?.previewState;
+		const primary = state?.primary.status === "live_baseline" && state.website ? state.website.frame : state?.primary;
+		if (primary?.status === "conflicted" || primary?.conflictReport) return "conflicted";
+		if (!primary || primary.status === "failed" || primary.status === "ready" || primary.status === "live_baseline")
+			return "failed";
+		return undefined;
+	}
+
+	layers(surfaceId: string): SurfaceLayer[] {
+		return surfaceLayers(this.state, this.workspace(surfaceId));
+	}
+
+	async setLayerOn(surfaceId: string, sessionId: string, on: boolean): Promise<void> {
+		this.store.set((state) => {
+			const layersOff = { ...state.layersOff };
+			if (on) delete layersOff[sessionId];
+			else layersOff[sessionId] = true;
+			return {
+				layersOff,
+				...(state.mode === "live" || state.mode === "report"
+					? { mode: "preview" as const, activeReportSlug: undefined }
+					: {}),
+			};
+		});
+		await this.#syncPreview(surfaceId);
+	}
+
+	layerPublish(surfaceId: string): LayerPublishRun | undefined {
+		return this.state.layerPublish[surfaceId];
+	}
+
+	clearLayerPublish(surfaceId: string): void {
+		const run = this.state.layerPublish[surfaceId];
+		if (!run || run.step === "build" || run.step === "review" || run.step === "ship") return;
+		this.store.set((state) => {
+			const layerPublish = { ...state.layerPublish };
+			delete layerPublish[surfaceId];
+			return { layerPublish };
+		});
+	}
+
+	layerApprovalBlock(surfaceId: string): SurfaceSession["approvalBlock"] {
+		return this.layers(surfaceId).find(({ on, session }) => on && session.approvalBlock)?.session.approvalBlock;
+	}
+
+	layerSelection(surfaceId: string) {
+		return this.layers(surfaceId)
+			.filter((layer) => layer.on)
+			.map(({ session }) => ({
+				id: session.id,
+				approvalBlock: session.approvalBlock ?? null,
+				changes: session.changes
+					.filter((change) => change.status === "staged")
+					.map(({ id, headSha, parentSha }) => ({ id, headSha, parentSha })),
+			}));
+	}
+
+	hasPendingWebsiteChanges(surface: SurfaceSummary): boolean {
+		return (
+			surface.unpublishedChangeCount > 0 ||
+			(isExternallyHostedWebsite(surface)
+				? unpublishedChanges(this.state, surface.id).length > 0
+				: surface.hasUnpublishedChanges)
+		);
+	}
+
+	layerPublishKey(surface: SurfaceSummary): string {
+		return JSON.stringify([
+			surface.publishTarget,
+			surface.externalHostUrl,
+			surface.repositoryKey,
+			surface.repositorySubpath,
+			surface.defaultBranch,
+			surface.liveHeadSha,
+			surface.unpublishedChangeCount,
+			surface.hasUnpublishedChanges,
+			this.websitePreview(surface)?.commitSha,
+			this.websitePreview(surface)?.frame?.previewId,
+			surface.autoPublish,
+			surface.publishAsk,
+			unpublishedChanges(this.state, surface.id)
+				.sort((a, b) => a.change.id.localeCompare(b.change.id))
+				.map(({ change }) => [change.id, change.headSha]),
+			this.layerSelection(surface.id).sort((a, b) => a.id.localeCompare(b.id)),
+		]);
+	}
+
+	async publishLayers(surfaceId: string): Promise<boolean> {
+		const surface = this.state.surfaces.find((item) => item.id === surfaceId);
+		const running = this.state.layerPublish[surfaceId];
+		if (
+			this.state.layered[surfaceId] &&
+			(this.state.layerTrial?.surfaceId === surfaceId ||
+				this.state.drawer?.surfaceId === surfaceId ||
+				!this.layerPreviewReady(surfaceId))
+		)
+			return false;
+		if (!surface || (running && running.step !== "done" && running.step !== "failed")) return false;
+		const selected = this.layerSelection(surfaceId);
+		const sessionIds = selected.map((session) => session.id);
+		if (sessionIds.some((sessionId) => this.#approvalBlocked(sessionId))) return false;
+		if (surface.publishStatus === "publishing" || this.isSurfaceMerging(surfaceId)) return false;
+		if (sessionIds.length === 0 && !this.hasPendingWebsiteChanges(surface)) return false;
+		const target = surface.publishTarget ?? "qorpera_edge";
+		const put = (step: LayerPublishStep, error?: string, prNumber?: number) =>
+			this.store.set((state) => ({
+				layerPublish: {
+					...state.layerPublish,
+					[surfaceId]: {
+						step,
+						sessionIds,
+						count: sessionIds.length,
+						target,
+						...(prNumber ? { prNumber } : {}),
+						...(error ? { error } : {}),
+					},
+				},
+			}));
+		const fail = (error: string | undefined) => {
+			put("failed", error || t("Publishing stopped. Check the site before retrying."));
+			return false;
+		};
+		put("build");
+		const changed = t("The layers or publishing settings changed. Review them and try again.");
+		const sameTarget = (current: SurfaceSummary) =>
+			current.repositoryKey === surface.repositoryKey &&
+			current.repositorySubpath === surface.repositorySubpath &&
+			current.defaultBranch === surface.defaultBranch &&
+			current.externalHostUrl === surface.externalHostUrl &&
+			(current.publishTarget ?? "qorpera_edge") === target;
+		if (this.state.layered[surfaceId]) {
+			const confirmation = this.layerPublishKey(surface);
+			const fresh = await this.refreshWorkspace(surfaceId);
+			if (!fresh || this.#options.signal.aborted) return fail(this.state.error);
+			if (
+				this.layerPublishKey(fresh.surface) !== confirmation ||
+				!this.layerPreviewReady(surfaceId) ||
+				fresh.surface.publishStatus === "publishing" ||
+				this.isSurfaceMerging(surfaceId) ||
+				this.state.layerTrial?.surfaceId === surfaceId ||
+				this.state.drawer?.surfaceId === surfaceId
+			)
+				return fail(changed);
+		}
+		const staged = selected.flatMap((session) => session.changes);
+		const changeIds = new Set(staged.map((change) => change.id));
+		const confirmed = [...staged, ...unpublishedChanges(this.state, surfaceId).map(({ change }) => change)];
+		if (surface.autoPublish && selected.length && !(await this.setAutoPublish(surfaceId, false, { quiet: true })))
+			return fail(this.state.error);
+		const changeStatus = (ids = changeIds) => {
+			const statuses: SurfaceChangeUnit["status"][] = [];
+			for (const session of this.workspace(surfaceId)?.activeSessions ?? []) {
+				for (const change of session.changes) if (ids.has(change.id)) statuses.push(change.status);
+			}
+			for (const session of this.workspace(surfaceId)?.recentHistory ?? []) {
+				for (const change of session.changes) if (ids.has(change.id)) statuses.push(change.status);
+			}
+			return statuses;
+		};
+		let websiteBaseSha = this.websitePreview(surface)?.commitSha;
+		if (websiteBaseSha && selected.length > 1) {
+			const remaining = new Map(selected.map((layer) => [layer.id, layer]));
+			const owners = new Map(
+				selected.flatMap((layer) => layer.changes.map((change) => [change.id, layer.id] as const)),
+			);
+			selected.length = 0;
+			while (remaining.size) {
+				const next = [...remaining.values()].find(
+					({ id }) =>
+						!this.session(id)?.changes.some(
+							(change) =>
+								change.status === "staged" &&
+								[...change.dependsOnChangeIds, ...(change.previewBaseChangeIds ?? [])].some((base) => {
+									const owner = owners.get(base);
+									return owner && owner !== id && remaining.has(owner);
+								}),
+						),
+				);
+				if (!next) return fail(t("These changes depend on each other. Review them separately."));
+				selected.push(next);
+				remaining.delete(next.id);
+			}
+		}
+		for (const [index, layer] of selected.entries()) {
+			const current = this.state.surfaces.find((item) => item.id === surfaceId);
+			const active = this.layerSelection(surfaceId).find((item) => item.id === layer.id);
+			if (!current || current.autoPublish || !sameTarget(current) || !deepEqual(active, layer)) return fail(changed);
+			const review = this.session(layer.id);
+			if (!review || !isLayerReady(review)) return fail(changed);
+			const approved = await this.approveAll(layer.id, {
+				offerUndo: false,
+				review: websiteBaseSha
+					? { ...review, websiteBaseSha, websiteFollowing: selected.slice(index + 1).map((item) => item.id) }
+					: review,
+			});
+			if (!approved) return fail(this.state.error);
+			if (websiteBaseSha && index + 1 < selected.length) {
+				const ids = new Set(layer.changes.map((change) => change.id));
+				const landed = await this.#waitForSurface(surfaceId, () => !changeStatus(ids).includes("merging"));
+				if (!landed) return fail(t("Building took too long. Try Publish again."));
+				const next = await this.refreshWorkspace(surfaceId);
+				const statuses = changeStatus(ids);
+				if (statuses.includes("conflicted"))
+					return fail(t("A layer clashed with the live site. Ask for a fix, then publish again."));
+				if (
+					!next ||
+					statuses.length !== ids.size ||
+					statuses.some((status) => status !== "merged") ||
+					!next.previewState.website ||
+					next.previewState.website.commitSha !== next.surface.liveHeadSha
+				)
+					return fail(changed);
+				websiteBaseSha = next.previewState.website.commitSha;
+			}
+		}
+		const landed = await this.#waitForSurface(
+			surfaceId,
+			() => !changeStatus().some((status) => status === "merging" || (!websiteBaseSha && status === "staged")),
+		);
+		if (!landed) return fail(t("Building took too long. Try Publish again."));
+		if (changeStatus().some((status) => status === "conflicted"))
+			return fail(t("A layer clashed with the live site. Ask for a fix, then publish again."));
+		if (websiteBaseSha && changeStatus().includes("staged")) return fail(changed);
+		put("review");
+		const [review] = await Promise.all([this.refreshWorkspace(surfaceId), this.refreshSurfaces()]);
+		if (!review || this.#options.signal.aborted) return fail(this.state.error);
+		const merged = new Map(
+			pendingChanges(review, this.state.publishedChangeIds).map(({ change }) => [change.id, change]),
+		);
+		const before = review.surface;
+		if (
+			before.publishStatus === "publishing" ||
+			(review.previewState.website && review.previewState.website.commitSha !== before.liveHeadSha) ||
+			merged.size !== confirmed.length ||
+			confirmed.some(({ id, headSha, parentSha }) => {
+				const landed = merged.get(id);
+				return !landed || landed.headSha !== headSha || landed.parentSha !== parentSha;
+			}) ||
+			(!staged.length && before.liveHeadSha !== surface.liveHeadSha) ||
+			!sameTarget(before) ||
+			(selected.length > 0 && before.autoPublish) ||
+			before.unpublishedChangeCount > surface.unpublishedChangeCount + changeIds.size ||
+			this.isSurfaceMerging(surfaceId)
+		)
+			return fail(changed);
+		put("ship");
+		if (before.unpublishedChangeCount === 0 && !before.hasUnpublishedChanges)
+			return fail(before.lastPublishError ?? changed);
+		if (!(await this.publish(surfaceId, { quiet: true, review: before }))) return fail(this.state.error);
+		const shipped = await this.#waitForSurface(
+			surfaceId,
+			() => this.state.surfaces.find((item) => item.id === surfaceId)?.publishStatus !== "publishing",
+		);
+		if (!shipped) return fail(t("Publishing took too long. Check back in a moment."));
+		const after = this.state.surfaces.find((item) => item.id === surfaceId);
+		if (!after || !sameTarget(after)) return fail(changed);
+		if (after.publishStatus === "failed") return fail(after.lastPublishError?.split("\n")[0]);
+		if (after.hasUnpublishedChanges || after.unpublishedChangeCount > 0) return fail(changed);
+		put("done", undefined, target === "github_pr" ? after.lastPublishPrNumber : undefined);
+		return true;
+	}
+
+	#waitForSurface(surfaceId: string, done: () => boolean): Promise<boolean> {
+		if (this.#options.signal.aborted) return Promise.resolve(false);
+		if (done()) return Promise.resolve(true);
+		return new Promise((resolve) => {
+			const signal = this.#options.signal;
+			const started = Date.now();
+			let poll: ReturnType<typeof setTimeout> | undefined;
+			const finish = (value: boolean) => {
+				unsubscribe();
+				clearTimeout(poll);
+				signal.removeEventListener("abort", aborted);
+				resolve(value);
+			};
+			const aborted = () => finish(false);
+			const unsubscribe = this.store.subscribe(() => {
+				if (done()) finish(true);
+			});
+			const tick = () => {
+				if (Date.now() - started > LAYER_PUBLISH_WAIT_MS) return finish(false);
+				void Promise.all([this.refreshWorkspace(surfaceId), this.refreshSurfaces()]).then(() => {
+					if (done()) finish(true);
+				});
+				poll = setTimeout(tick, LAYER_PUBLISH_POLL_MS);
+			};
+			signal.addEventListener("abort", aborted, { once: true });
+			poll = setTimeout(tick, LAYER_PUBLISH_POLL_MS);
+		});
+	}
+
+	async connectSurfaceWebsite(input: ConnectSurfaceWebsiteInput): Promise<string | undefined> {
+		const surfaceId = input.previous.id;
+		const unavailable = this.#options.unavailableMessage;
+		if (this.state.source !== "cloud" || isLocalSurfaceId(surfaceId)) {
+			if (input.source || input.previous.sourceKind !== "code_repo") return unavailable;
+			this.#putSurface({
+				...input.previous,
+				externalHostUrl: input.externalHostUrl,
+				externalHostProvider: input.externalHostUrl ? (input.externalHostProvider ?? "custom") : null,
+				publishTarget: input.publishTarget,
+			});
+			return undefined;
+		}
+		const result = await this.#run(
+			`surface:external-host:${surfaceId}`,
+			async (client) => {
+				if (!client.connectSurfaceWebsite) return unavailable;
+				try {
+					return await client.connectSurfaceWebsite(input);
+				} catch (error) {
+					return isMissingSurfaceRpcError(error) ? unavailable : describe(error);
+				}
+			},
+			true,
+		);
+		if (!result || typeof result === "string") {
+			void this.refreshWorkspace(surfaceId, 0, { background: true });
+			return result || unavailable;
+		}
+		this.#acceptRepositoryBinding(input.previous, result);
+		return undefined;
+	}
+
+	#acceptRepositoryBinding(previous: SurfaceSummary | undefined, result: SurfaceSummary): void {
+		const surfaceId = result.id;
+		this.#workspaceEpoch.set(surfaceId, (this.#workspaceEpoch.get(surfaceId) ?? 0) + 1);
+		if (
+			previous?.repositoryKey !== result.repositoryKey ||
+			(previous?.repositorySubpath ?? null) !== (result.repositorySubpath ?? null) ||
+			(previous?.defaultBranch ?? "main") !== (result.defaultBranch ?? "main")
+		) {
+			this.#previewSyncGen.set(surfaceId, (this.#previewSyncGen.get(surfaceId) ?? 0) + 1);
+			this.#lastPreviewSyncKey.delete(surfaceId);
+			this.#previewSyncSettledBaselineKey.delete(surfaceId);
+			this.#clearPreviewSyncRetry(surfaceId);
+			this.#setPreviewSyncing(surfaceId, false);
+			const workspace = this.workspace(surfaceId);
+			if (workspace) this.#putWorkspace({ ...localWorkspace(result), briefSummary: workspace.briefSummary }, false);
+		}
+		this.#putSurface(result);
+		void this.refreshWorkspace(surfaceId, 0, { background: true });
+	}
+
+	async publish(surfaceId: string, options: QuietCall & { readonly review?: SurfaceSummary } = {}): Promise<boolean> {
+		const target = this.state.surfaces.find((item) => item.id === surfaceId)?.publishTarget;
+		if (!options.review && (this.state.layered[surfaceId] || (target && target !== "qorpera_edge"))) return false;
 		const pendingIds = unpublishedChanges(this.state, surfaceId).map((entry) => entry.change.id);
 		const markPublished = () => {
 			if (!pendingIds.length) return;
@@ -4366,7 +7707,10 @@ export class SurfacesStore {
 		}
 		const surface = await this.#run(
 			`publish:${surfaceId}`,
-			(client) => client.publishSurface(surfaceId),
+			(client) =>
+				options.review
+					? client.publishSurface(surfaceId, undefined, options.review)
+					: client.publishSurface(surfaceId),
 			options.quiet,
 		);
 		if (!surface) return false;
@@ -4438,10 +7782,24 @@ export class SurfacesStore {
 			this.#putSurface({ ...current, icon: surfaceFigureIcon(figure) });
 			return true;
 		}
-		const surface = await this.#run(`figure:${surfaceId}`, (client) => client.setSurfaceFigure!(surfaceId, figure));
+		const surface = await this.#run(`figure:${surfaceId}`, async (client) => {
+			if (!client.setSurfaceFigure) throw new Error(this.#options.unavailableMessage);
+			return await client.setSurfaceFigure(surfaceId, figure);
+		});
 		if (!surface) return false;
 		this.#putSurface(surface);
 		return true;
+	}
+
+	noteSiteSlug(surfaceId: string, slug: string, url: string): void {
+		const current = this.state.surfaces.find((item) => item.id === surfaceId);
+		if (!current) return;
+		if (current.siteSlug !== slug || current.liveUrl !== url) {
+			this.#putSurface({ ...current, siteSlug: slug, liveUrl: url });
+		}
+		if (this.state.source === "cloud" && this.state.workspaces[surfaceId] && !isLocalSurfaceId(surfaceId)) {
+			void this.refreshWorkspace(surfaceId, 0, { background: false });
+		}
 	}
 
 	#putSurface(surface: SurfaceSummary): void {
@@ -4460,24 +7818,30 @@ export class SurfacesStore {
 
 	async refreshSurfaces(): Promise<void> {
 		const client = this.#options.client;
-		if (!client || this.state.source !== "cloud") return;
+		if (!client || this.state.source !== "cloud" || this.#suspended) return;
 		const reqId = ++this.#surfacesReqSeq;
 		const startEpoch = this.#surfacesMutationEpoch;
+		const signal = this.#visitAbort.signal;
 		try {
-			const surfaces = await client.listSurfaces(this.#options.companyId);
+			const surfaces = await client.listSurfaces(this.#options.companyId, signal);
 			if (
 				!this.#options.signal.aborted &&
+				!signal.aborted &&
+				!this.#suspended &&
 				reqId === this.#surfacesReqSeq &&
-				startEpoch === this.#surfacesMutationEpoch &&
-				surfaces.length
+				startEpoch === this.#surfacesMutationEpoch
 			) {
 				const prevById = new Map(this.state.surfaces.map((surface) => [surface.id, surface]));
 				const next = sortSurfaces(surfaces);
-				if (
-					this.state.surfaces.length !== next.length ||
-					JSON.stringify(this.state.surfaces) !== JSON.stringify(next)
-				) {
+				if (this.state.surfaces.length !== next.length || !deepEqual(this.state.surfaces, next)) {
 					this.store.set({ surfaces: next });
+				}
+				const identity = findIdentitySurface(this.state);
+				if (identity && prevById.get(identity.id)?.status !== "active" && !isLocalSurfaceId(identity.id)) {
+					if (!this.state.cloudSurfaceFiles[identity.id]) void this.refreshCloudFiles(identity);
+					if (identity.activeSessionCount > 0 && !this.state.workspaces[identity.id]) {
+						this.hydrateWorkspace(identity.id);
+					}
 				}
 				for (const surface of next) {
 					if (surface.status !== "active" || isLocalSurfaceId(surface.id)) continue;
@@ -4502,6 +7866,12 @@ export class SurfacesStore {
 	}
 
 	async toggleAutomation(automationId: string, enabled: boolean): Promise<boolean> {
+		const automation = this.state.automations.find((item) => item.id === automationId);
+		const closed = enabled && automation ? automationClosedByClaude(automation) : undefined;
+		if (closed) {
+			this.store.set({ error: closed });
+			return false;
+		}
 		if (this.isLocalInteractive && automationId.startsWith("local-")) {
 			this.store.set((state) => ({
 				automations: state.automations.map((item) => (item.id === automationId ? { ...item, enabled } : item)),
@@ -4526,15 +7896,49 @@ export class SurfacesStore {
 		return this.#ownAutomation(automationId, (client) => client.answerAutomationOffer?.(offerId, yes));
 	}
 
+	async otherAutomationLogins(automation: SurfaceAutomationSummary): Promise<readonly AutomationLogin[]> {
+		const { automationLogins, client, userId } = this.#options;
+		if (
+			!automationLogins ||
+			!client?.setAutomationLogin ||
+			this.isLocalInteractive ||
+			!automation.ownable ||
+			automation.targetSurfaceSlug ||
+			!userId ||
+			automation.ownerUserId !== userId
+		)
+			return [];
+		const claude = surfaceClaude(automation);
+		const logins = await automationLogins(this.#visitAbort.signal).catch(() => []);
+		if (!claude) return logins.filter((login) => login !== "chatgpt");
+		const same = claude.kind === "api_key" ? "claude_key" : "claude";
+		return logins.filter((login) => login === "chatgpt" || (claude.state === "ended" && login !== same));
+	}
+
+	async setAutomationLogin(automationId: string, login: AutomationLogin): Promise<boolean> {
+		return this.#ownAutomation(automationId, (client) =>
+			client.setAutomationLogin?.(automationId, login !== "chatgpt").catch((error: unknown) => {
+				throw login === "chatgpt" && error instanceof CloudSurfacesError && error.code === "22023"
+					? new Error(chatGptCannotStart())
+					: error;
+			}),
+		);
+	}
+
 	async #ownAutomation(
 		automationId: string,
 		call: (client: SurfacesClient) => Promise<SurfaceAutomationSummary> | undefined,
 	): Promise<boolean> {
-		const updated = await this.#run(`automation:${automationId}`, async (client) => call(client));
+		const updated = await this.#run(`automation:${automationId}`, async (client) => {
+			const pending = call(client);
+			if (!pending) throw new Error(this.#options.unavailableMessage);
+			return await pending;
+		});
 		if (!updated) return false;
 		this.store.set((state) => ({
 			automations: state.automations.map((item) => (item.id === updated.id ? updated : item)),
 		}));
+		void this.#readCodesOnKey(this.#visitAbort.signal);
 		return true;
 	}
 
@@ -4580,6 +7984,7 @@ export class SurfacesStore {
 		if (!surfaces) return false;
 		this.#surfacesMutationEpoch += 1;
 		const migration = this.state.migration;
+		if (surfaces.length) this.#fallbackAfterLoadError = false;
 		this.store.set({
 			source: surfaces.length ? "cloud" : this.state.source,
 			surfaces: surfaces.length ? sortSurfaces(surfaces) : this.state.surfaces,
@@ -4597,7 +8002,9 @@ function surfaceCountsChanged(prev: SurfaceSummary | undefined, next: SurfaceSum
 		prev.activeSessionCount !== next.activeSessionCount ||
 		prev.runningSessionCount !== next.runningSessionCount ||
 		prev.pendingChangeCount !== next.pendingChangeCount ||
-		prev.needsAttentionCount !== next.needsAttentionCount
+		prev.needsAttentionCount !== next.needsAttentionCount ||
+		prev.siteSlug !== next.siteSlug ||
+		prev.liveUrl !== next.liveUrl
 	);
 }
 
@@ -4614,6 +8021,10 @@ const registry = new WeakMap<object, SurfacesStore>();
 
 export function attachSurfaces(owner: object, store: SurfacesStore): void {
 	registry.set(owner, store);
+}
+
+export function surfacesStoreOf(owner: object): SurfacesStore | undefined {
+	return registry.get(owner);
 }
 
 export function surfacesOf(owner: object): SurfacesStore | undefined {

@@ -52,9 +52,13 @@ describe("group detail read boundary", () => {
 			status: "active",
 			members: f.room.members,
 		});
-		expect(f.rpc).toHaveBeenCalledExactlyOnceWith("qorpera_list_company_rooms", {
-			p_profile_id: profileA.profileId,
-		});
+		expect(f.rpc).toHaveBeenCalledExactlyOnceWith(
+			"qorpera_list_company_rooms",
+			{
+				p_profile_id: profileA.profileId,
+			},
+			expect.any(AbortSignal),
+		);
 	});
 
 	it.each(["missing", "room", "session", "environment", "duplicate"] as const)(

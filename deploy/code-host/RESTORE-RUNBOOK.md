@@ -83,7 +83,8 @@ What a restore brings back, and what not:
           bundle_name, bundle_at, fsck_state
    from public.qorpera_code_repositories where profile_id = '<company id>';
    ```
-2. List the stored bundles, on the node whose coding executor holds the company:
+2. List the stored bundles, on the node whose coding executor holds the company
+   (`select public.qorpera_code_care_holder_owner('<environment>')`, as the database owner):
    `ls <executor storage>/control/code-bundles/<company id>/<owner>/<name>/`.
    Each bundle is `<UTC time>-<main, 12 hex>.bundle` with its manifest `.json` beside it. A bundle's **name** is the
    file's name without `.bundle`. The newest is last.

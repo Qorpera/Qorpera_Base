@@ -3,7 +3,19 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AppFrame } from "../src/ui/app-frame.ts";
-import { framePage, PAGE_CONTENT, PAGE_ESCAPE, PAGE_FRAME_URL, PAGE_READY } from "../src/ui/page-frame.ts";
+import {
+	framePage,
+	frameParsedPage,
+	PAGE_CONTENT,
+	PAGE_ESCAPE,
+	PAGE_FRAME_URL,
+	PAGE_PATCH,
+	PAGE_PATCH_READY,
+	PAGE_PATCHED,
+	PAGE_READY,
+	parseHtmlInert,
+	serializeHtmlInert,
+} from "../src/ui/page-frame.ts";
 
 // Read from the package root, where the tests run.
 const headers = readFileSync(resolve("public/_headers"), "utf8");
@@ -277,6 +289,80 @@ describe("an HTML page's frame", () => {
 		expect(parses).toBe(2);
 	});
 
+	it("skips DOMParser on clean pages without unfit constructs and runs the real parser when preconnect or declarative shadow roots appear inside svg style", () => {
+		const parse = DOMParser.prototype.parseFromString;
+		const parsedInputs: string[] = [];
+		vi.spyOn(DOMParser.prototype, "parseFromString").mockImplementation(function (this: DOMParser, text, type) {
+			parsedInputs.push(text);
+			return Reflect.apply(parse, this, [text, type]) as Document;
+		});
+
+		const clean =
+			'<!doctype html><html><head><style>.a{color:red}</style></head><body><div style="padding:8px">Hi</div></body></html>';
+		expect(framePage(clean)).toBe(clean);
+		expect(parsedInputs).toHaveLength(0);
+
+		const svgPreconnect =
+			"<svg><style><p><noframes></noframes><link rel=preconnect href=https://evil.example></style></svg>";
+		const cleanedPreconnect = framePage(svgPreconnect);
+		expect(cleanedPreconnect).not.toBeNull();
+		expect(cleanedPreconnect).not.toMatch(/preconnect/i);
+
+		const svgShadow =
+			'<svg><style><p><noframes></noframes><template shadowrootmode="open"><iframe srcdoc="x"></iframe></template></style></svg>';
+		const cleanedShadow = framePage(svgShadow);
+		expect(cleanedShadow).not.toBeNull();
+		expect(cleanedShadow).not.toMatch(/shadowroot/i);
+
+		const entityPreconnect = '<!doctype html><link rel="&#112;reconnect" href="https://evil.example"><p>Hi</p>';
+		const cleanedEntity = framePage(entityPreconnect);
+		expect(cleanedEntity).not.toBeNull();
+		expect(cleanedEntity).not.toMatch(/<link/i);
+		expect(cleanedEntity).toContain("<p>Hi</p>");
+
+		const inertSvg = parseHtmlInert(svgPreconnect);
+		const cleanedInertSvg = frameParsedPage(inertSvg.doc, undefined, inertSvg);
+		expect(cleanedInertSvg).not.toBeNull();
+		expect(cleanedInertSvg).not.toMatch(/preconnect/i);
+
+		const inertSvgShadow = parseHtmlInert(svgShadow);
+		const cleanedInertShadow = frameParsedPage(inertSvgShadow.doc, undefined, inertSvgShadow);
+		expect(cleanedInertShadow).not.toBeNull();
+		expect(cleanedInertShadow).not.toMatch(/shadowroot/i);
+
+		const svgCss = "<!doctype html><html><body><svg><style>.a > .b { fill: red; }</style></svg></body></html>";
+		const inertCss = parseHtmlInert(svgCss);
+		const restoredCss = frameParsedPage(inertCss.doc, undefined, inertCss)!;
+		const parsedRestored = new DOMParser().parseFromString(restoredCss, "text/html");
+		expect(parsedRestored.querySelector("svg style")?.textContent).toBe(".a > .b { fill: red; }");
+
+		const foreignObjStyle =
+			'<!doctype html><html><body><svg><foreignObject><style>a::after{content:"</noframes>"}</style></foreignObject></svg></body></html>';
+		const inertForeignObj = parseHtmlInert(foreignObjStyle);
+		const restoredForeignObj = serializeHtmlInert(inertForeignObj.doc, inertForeignObj);
+		expect(restoredForeignObj).toContain('<style>a::after{content:"</noframes>"}</style>');
+
+		const unclosedSvgScript =
+			'<!doctype html><html><body><svg><p><script>const tag = "<style>";</script><style>.ok{color:blue}</style></body></html>';
+		const inertUnclosed = parseHtmlInert(unclosedSvgScript);
+		const restoredUnclosed = serializeHtmlInert(inertUnclosed.doc, inertUnclosed);
+		expect(restoredUnclosed).toContain('<script>const tag = "<style>";</script>');
+		expect(restoredUnclosed).toContain("<style>.ok{color:blue}</style>");
+	});
+
+	it("preserves literal data-qorpera-style text inside inlined scripts when serializing an inert parse", () => {
+		const html =
+			'<!doctype html><html><head><style>.a{color:red}/*</noframes>*/</style></head><body><div style="padding:8px">Hi</div></body></html>';
+		const parsed = parseHtmlInert(html);
+		const script = parsed.doc.createElement("script");
+		script.textContent = 'const s = "data-qorpera-style=1 __qorpera_endnf__";';
+		parsed.doc.body.append(script);
+		const out = serializeHtmlInert(parsed.doc, parsed);
+		expect(out).toContain("<style>.a{color:red}/*</noframes>*/</style>");
+		expect(out).toContain('style="padding:8px"');
+		expect(out).toContain('const s = "data-qorpera-style=1 __qorpera_endnf__";');
+	});
+
 	it("hears Escape pressed in its own frames' pages as Escape pressed on the frame, and nothing else", () => {
 		const one = standAlone("<p>One</p>", "Page: one.html");
 		const stranger = document.createElement("iframe");
@@ -440,7 +526,7 @@ describe("an HTML page's frame", () => {
 		expect(script).toContain(
 			'apply(send, port, [{ type: "qorpera-app-call", id: ++next, method: "open", params: { href } }]);',
 		);
-		const api = script.slice(script.indexOf("const page = freeze({"), script.indexOf("// Sent as a call"));
+		const api = script.slice(script.indexOf("const page = freeze({"), script.indexOf("const follow = (href) =>"));
 		expect(api).toContain('read: freeze((path) => call("read", { path: String(path) })),');
 		expect(api).not.toMatch(/open|follow|href/);
 		expect(script.match(/app\.postMessage\(/g)).toHaveLength(2);
@@ -606,7 +692,7 @@ describe("an HTML page's frame", () => {
 
 	it("hands an app's page a note to its owner as one more call that only asks, its parts as plain values", () => {
 		const script = frameDocument.slice(frameDocument.indexOf("<script>"), frameDocument.indexOf("</script>"));
-		const api = script.slice(script.indexOf("const page = freeze({"), script.indexOf("// Sent as a call"));
+		const api = script.slice(script.indexOf("const page = freeze({"), script.indexOf("const follow = (href) =>"));
 		const source = /\n\t\t\ttell: (freeze\(\(note\) => \{[\s\S]*?\n\t\t\t\}\)),\n/.exec(api)?.[1];
 		expect(source).toBeDefined();
 		const calls: [string, unknown][] = [];
@@ -652,6 +738,103 @@ describe("an HTML page's frame", () => {
 		guarded('define(Document.prototype, "write", function writeRefused() {});');
 		guarded('define(Document.prototype, "writeln", function writelnRefused() {});');
 		guarded('define(Document.prototype, "open", function openRefused() {');
+		guarded('for (const prop of ["contentWindow", "contentDocument"])');
+		guarded('define(Document.prototype, "createElement", function createElementSafe(tagName, options) {');
+		guarded('define(Node.prototype, "appendChild", function appendChildSafe(child) {');
+		guarded("const ownUrl = dataOf(own);");
+		guarded(["await import($", "{quote(ownUrl)});"].join(""));
+		guarded(
+			'for (const name of ["SharedWorker", "ServiceWorker", "ServiceWorkerContainer", "ServiceWorkerRegistration"])',
+		);
+		guarded("const safeOptions = makeObj(null);");
+	});
+
+	it("neutralizes inline styles after HTML5 abrupt comments and --!> comment endings", () => {
+		const abrupt = parseHtmlInert('<!--><div style="color:red">A</div>-->');
+		expect(abrupt.doc.querySelector("div")?.hasAttribute("style")).toBe(false);
+		expect(abrupt.doc.querySelector("div")?.getAttribute(abrupt.styleAttr)).toBe("color:red");
+
+		const abruptDash = parseHtmlInert('<!---><div style="color:blue">B</div>-->');
+		expect(abruptDash.doc.querySelector("div")?.hasAttribute("style")).toBe(false);
+		expect(abruptDash.doc.querySelector("div")?.getAttribute(abruptDash.styleAttr)).toBe("color:blue");
+
+		const bang = parseHtmlInert('<!--x--!><div style="color:green">C</div>-->');
+		expect(bang.doc.querySelector("div")?.hasAttribute("style")).toBe(false);
+		expect(bang.doc.querySelector("div")?.getAttribute(bang.styleAttr)).toBe("color:green");
+	});
+
+	it("evaluates guardWorkers before dynamic import so module worker static imports cannot hoist past the guard", () => {
+		const script = frameDocument.slice(frameDocument.indexOf("<script>"), frameDocument.indexOf("</script>"));
+		const guardStart = script.indexOf("const guardWorkers = function guard(scope, source) {");
+		const guardEnd = script.indexOf(["guardWorkers(window, `$", "{guardWorkers}`);"].join(""));
+		const guardCode = script.slice(guardStart, guardEnd);
+		const captured: { url: string; options: Record<string, unknown> | undefined }[] = [];
+		function FakeWorker(this: Record<string, unknown>, url: string, options?: Record<string, unknown>) {
+			captured.push({ url, options });
+		}
+		class FakeXHR {
+			#url = "";
+			#status = 200;
+			get status() {
+				return this.#status;
+			}
+			get responseText() {
+				return 'import "data:text/javascript,postMessage(typeof RTCPeerConnection)";';
+			}
+			open(_method: string, url: string) {
+				this.#url = url;
+			}
+			send() {
+				if (!this.#url.startsWith("blob:")) this.#status = 404;
+			}
+		}
+		const fakeScope: Record<string, unknown> = {
+			RTCPeerConnection: function RTCPeerConnection() {},
+			webkitRTCPeerConnection: function webkitRTCPeerConnection() {},
+			SharedWorker: function SharedWorker() {},
+			ServiceWorker: function ServiceWorker() {},
+			Worker: FakeWorker,
+			URL: { createObjectURL: () => "blob:wrapped" },
+			Blob,
+			JSON,
+			Reflect,
+			Object,
+			String,
+			XMLHttpRequest: FakeXHR,
+			TextEncoder,
+			Uint8Array,
+			btoa,
+			console,
+		};
+		const run = new Function(`${guardCode}\nreturn guardWorkers;`)() as (
+			scope: Record<string, unknown>,
+			source: string,
+		) => void;
+		run(fakeScope, `${run}`);
+		expect(fakeScope.RTCPeerConnection).toBeUndefined();
+		expect(fakeScope.webkitRTCPeerConnection).toBeUndefined();
+		expect(fakeScope.SharedWorker).toBeUndefined();
+		expect(fakeScope.ServiceWorker).toBeUndefined();
+
+		let reads = 0;
+		const trickyOptions = {
+			get type() {
+				reads += 1;
+				return reads === 1 ? "module" : "classic";
+			},
+		};
+		const GuardedWorker = fakeScope.Worker as new (url: string, options?: unknown) => unknown;
+		new GuardedWorker("blob:evil-module", trickyOptions);
+		expect(reads).toBe(1);
+		expect(captured).toHaveLength(1);
+		expect(Object.getPrototypeOf(captured[0]!.options)).toBeNull();
+		expect(captured[0]!.options?.type).toBe("module");
+		const decoded = Buffer.from(captured[0]!.url.replace("data:text/javascript;base64,", ""), "base64").toString(
+			"utf8",
+		);
+		expect(decoded).not.toContain('import "data:text/javascript');
+		expect(decoded).toContain('await import("data:text/javascript;base64,');
+		expect(decoded.indexOf("eval")).toBeLessThan(decoded.indexOf("await import("));
 	});
 
 	it("keeps the frame document's policy and the site's rule for it in step, and locked down", () => {
@@ -694,5 +877,258 @@ describe("an HTML page's frame", () => {
 		expect(policy(site)).toContain("frame-ancestors 'none'");
 		expect(policy(site)).toMatch(/^default-src 'self';/);
 		expect(policy(site)).not.toMatch(/frame-src|child-src/);
+	});
+
+	it("patches over the private port only after PAGE_PATCH_READY and handles ok, failure, timeout, and dispose", async () => {
+		const frame = standAlone("<p>One</p>", "Page: one.html");
+		document.body.append(frame.frame);
+		const post = vi.spyOn(frame.frame.contentWindow!, "postMessage").mockImplementation(() => {});
+		loaded(frame);
+		ready(frame.frame.contentWindow);
+		const [, , transfer] = post.mock.calls[0] as unknown as [unknown, string, MessagePort[]];
+		const port = transfer[0]!;
+		port.start();
+
+		expect(frame.canPatch).toBe(false);
+		expect(await frame.patch({ html: "<p>Early</p>" })).toBe(false);
+
+		const received: Record<string, unknown>[] = [];
+		port.addEventListener("message", (event: MessageEvent) => {
+			received.push(event.data as Record<string, unknown>);
+		});
+		port.postMessage({ type: PAGE_PATCH_READY });
+		await vi.waitFor(() => expect(frame.canPatch).toBe(true));
+
+		const okPromise = frame.patch({ html: "<p>Two</p>" }, ["tok-1"]);
+		await vi.waitFor(() => expect(received).toHaveLength(1));
+		expect(received[0]).toMatchObject({ type: PAGE_PATCH, id: 1, html: "<p>Two</p>", keepTokens: ["tok-1"] });
+		port.postMessage({ type: PAGE_PATCHED, id: 999, ok: false });
+		port.postMessage({ type: PAGE_PATCHED, id: 1, ok: true });
+		expect(await okPromise).toBe(true);
+
+		const failPromise = frame.patch({ html: "<p>Three</p>" });
+		await vi.waitFor(() => expect(received).toHaveLength(2));
+		port.postMessage({ type: PAGE_PATCHED, id: 2, ok: false });
+		expect(await failPromise).toBe(false);
+
+		const timeoutPromise = frame.patch({ html: "<p>Timeout</p>" }, undefined, 20);
+		expect(await timeoutPromise).toBe(false);
+
+		const disposedPromise = frame.patch({ html: "<p>Disposed</p>" }, undefined, 5000);
+		frame.dispose();
+		expect(await disposedPromise).toBe(false);
+		expect(frame.canPatch).toBe(false);
+	});
+
+	it("morphs page-preview DOM in place, preserves inputs and scripts, revokes dropped blobs, and strips forbidden frames during patches", () => {
+		const script = frameDocument.slice(frameDocument.indexOf("<script>"), frameDocument.indexOf("</script>"));
+		const body = script.slice(
+			script.indexOf("const isScriptNode ="),
+			script.indexOf('addEventListener("message", function take'),
+		);
+		const doc = document.implementation.createHTMLDocument("App");
+		doc.head.innerHTML = "<style>p { color: black; }</style><script>window.boot = 1;</script>";
+		doc.body.innerHTML =
+			'<main id="app"><h1 id="title">Before</h1><input id="note" value="init"><img id="pic" src="blob:old-1"></main><script>window.run = 1;</script>';
+		const titleEl = doc.getElementById("title")!;
+		const inputEl = doc.getElementById("note") as HTMLInputElement;
+		inputEl.value = "typed by user";
+		const headScript = doc.head.querySelector("script")!;
+		const bodyScript = doc.body.querySelector("script")!;
+
+		const sent: Record<string, unknown>[] = [];
+		const createdBlobs: string[] = [];
+		const revokedBlobs: string[] = [];
+		const makeUrl = (blob: Blob) => {
+			const url = `blob:new-${createdBlobs.length + 1}-${blob.size}`;
+			createdBlobs.push(url);
+			return url;
+		};
+		const dropUrl = (url: string) => {
+			revokedBlobs.push(url);
+		};
+		const getter = (proto: object, prop: string) => Object.getOwnPropertyDescriptor(proto, prop)?.get;
+		const allFrames = "iframe, frame, frameset, object, embed, portal, fencedframe";
+		const isForbiddenFrame = (node: Node | null) =>
+			Boolean(node && node.nodeType === 1 && (node as Element).matches(allFrames));
+		const strip = (node: Node | null) => {
+			if (!node || typeof node !== "object") return;
+			if (node.nodeType === 1 && (node as Element).matches(allFrames)) {
+				(node as Element).remove();
+				return;
+			}
+			if (node.nodeType === 1 || node.nodeType === 11) {
+				for (const el of [...(node as ParentNode).querySelectorAll(allFrames)]) el.remove();
+			}
+		};
+		const stripMarkupFrames = (html: string) => {
+			const parsed = new DOMParser().parseFromString(html, "text/html");
+			for (const el of [...parsed.querySelectorAll(allFrames)]) el.remove();
+			return parsed.documentElement.outerHTML;
+		};
+
+		const factory = new Function(
+			"apply",
+			"document",
+			"window",
+			"DOMParser",
+			"Parser",
+			"BlobOf",
+			"TOKEN",
+			"replaceText",
+			"parseHtml",
+			"stripMarkupFrames",
+			"strip",
+			"isForbiddenFrame",
+			"seenFiles",
+			"said",
+			"send",
+			"makeUrl",
+			"dropUrl",
+			"nodeType",
+			"localNameOf",
+			"namespaceOf",
+			"attribute",
+			"hasAttribute",
+			"setAttribute",
+			"removeAttribute",
+			"attributesOf",
+			"attrCountOf",
+			"attrItemOf",
+			"attrNameOf",
+			"attrValueOf",
+			"documentElementOf",
+			"headOf",
+			"bodyOf",
+			"titleDesc",
+			"importNode",
+			"childNodesOf",
+			"firstChildOf",
+			"nextSiblingOf",
+			"parentNodeOf",
+			"nodeNameOf",
+			"nodeValueDesc",
+			"textContentDesc",
+			"count",
+			"item",
+			"nativeRemoveChild",
+			"nativeInsertBefore",
+			"activeElementOf",
+			"isConnectedOf",
+			"focusEl",
+			"scrollToWin",
+			"mapGet",
+			"mapSet",
+			"mapHas",
+			"mapDelete",
+			"mapForEach",
+			"setAdd",
+			"setHas",
+			"inputValueDesc",
+			"inputCheckedDesc",
+			"textareaValueDesc",
+			"textareaDefaultDesc",
+			"selectValueDesc",
+			"selectOptionsOf",
+			"optionValueOf",
+			"detailsOpenDesc",
+			`${body}\nreturn createPatchHandler;`,
+		) as (
+			...args: unknown[]
+		) => (port: object, handed: Map<string, string>) => (data: Record<string, unknown>) => void;
+
+		const createPatchHandler = factory(
+			Reflect.apply,
+			doc,
+			window,
+			DOMParser,
+			DOMParser,
+			Blob,
+			/qorpera-file-[0-9a-f]{32}-[a-z0-9]*/g,
+			String.prototype.replace,
+			DOMParser.prototype.parseFromString,
+			stripMarkupFrames,
+			strip,
+			isForbiddenFrame,
+			null,
+			() => {},
+			(message: Record<string, unknown>) => sent.push(message),
+			makeUrl,
+			dropUrl,
+			getter(Node.prototype, "nodeType"),
+			getter(Element.prototype, "localName"),
+			getter(Element.prototype, "namespaceURI"),
+			Element.prototype.getAttribute,
+			Element.prototype.hasAttribute,
+			Element.prototype.setAttribute,
+			Element.prototype.removeAttribute,
+			getter(Element.prototype, "attributes"),
+			getter(NamedNodeMap.prototype, "length"),
+			NamedNodeMap.prototype.item,
+			getter(Attr.prototype, "name"),
+			getter(Attr.prototype, "value"),
+			getter(Document.prototype, "documentElement"),
+			getter(Document.prototype, "head"),
+			getter(Document.prototype, "body"),
+			Object.getOwnPropertyDescriptor(Document.prototype, "title"),
+			Document.prototype.importNode,
+			getter(Node.prototype, "childNodes"),
+			getter(Node.prototype, "firstChild"),
+			getter(Node.prototype, "nextSibling"),
+			getter(Node.prototype, "parentNode"),
+			getter(Node.prototype, "nodeName"),
+			Object.getOwnPropertyDescriptor(Node.prototype, "nodeValue"),
+			Object.getOwnPropertyDescriptor(Node.prototype, "textContent"),
+			getter(NodeList.prototype, "length"),
+			NodeList.prototype.item,
+			Node.prototype.removeChild,
+			Node.prototype.insertBefore,
+			getter(Document.prototype, "activeElement"),
+			getter(Node.prototype, "isConnected"),
+			HTMLElement.prototype.focus,
+			null,
+			Map.prototype.get,
+			Map.prototype.set,
+			Map.prototype.has,
+			Map.prototype.delete,
+			Map.prototype.forEach,
+			Set.prototype.add,
+			Set.prototype.has,
+			Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value"),
+			Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "checked"),
+			Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value"),
+			Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "defaultValue"),
+			Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value"),
+			getter(HTMLSelectElement.prototype, "options"),
+			getter(HTMLOptionElement.prototype, "value"),
+			Object.getOwnPropertyDescriptor(HTMLDetailsElement.prototype, "open"),
+		);
+
+		const oldToken = `qorpera-file-${"1".repeat(32)}-svg`;
+		const newToken = `qorpera-file-${"2".repeat(32)}-svg`;
+		const handed = new Map<string, string>([[oldToken, "blob:old-1"]]);
+		const onPatch = createPatchHandler({}, handed);
+
+		onPatch({
+			id: 4,
+			html: `<!doctype html><html><head><title>Patched</title><style>p { color: blue; }</style><script>window.boot = 1;</script></head><body><main id="app"><h1 id="title">After</h1><input id="note" value="init"><img id="pic" src="${newToken}"><iframe srcdoc="<p>evil</p>"></iframe><object data="x"></object></main><script>window.run = 1;</script></body></html>`,
+			files: [[newToken, new Blob(["<svg/>"], { type: "image/svg+xml" })]],
+			keepTokens: [newToken],
+		});
+
+		expect(sent).toEqual([{ type: PAGE_PATCHED, id: 4, ok: true }]);
+		expect(doc.title).toBe("Patched");
+		expect(doc.getElementById("title")).toBe(titleEl);
+		expect(titleEl.textContent).toBe("After");
+		expect(doc.getElementById("note")).toBe(inputEl);
+		expect(inputEl.value).toBe("typed by user");
+		expect(doc.head.querySelector("script")).toBe(headScript);
+		expect(doc.body.querySelector("script")).toBe(bodyScript);
+		expect(doc.head.querySelector("style")?.textContent).toContain("blue");
+		expect(doc.getElementById("pic")?.getAttribute("src")).toBe("blob:new-1-6");
+		expect(doc.querySelector("iframe, object")).toBeNull();
+		expect(revokedBlobs).toEqual(["blob:old-1"]);
+		expect(handed.has(oldToken)).toBe(false);
+		expect(handed.get(newToken)).toBe("blob:new-1-6");
 	});
 });

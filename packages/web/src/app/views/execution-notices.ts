@@ -1,5 +1,4 @@
 import { withAbortScopes } from "../../cloud/abort-scope.ts";
-import type { CloudApi } from "../../cloud/api.ts";
 import { formatUsdCents, formatUsdMicrodollars } from "../../cloud/gemini-key.ts";
 import type { MemberNotification, WebMemberNotifications } from "../../cloud/member-notifications.ts";
 import {
@@ -9,42 +8,36 @@ import {
 	type WebNativeSubscription,
 } from "../../cloud/native-subscription.ts";
 import type { WebRoutine, WebRoutines } from "../../cloud/routines.ts";
+import { claudeHoldText, deadClaudeKey } from "../../ui/claude-words.ts";
 import { button, h } from "../../ui/dom.ts";
 import { matchesKey } from "../../ui/keys.ts";
 import { t } from "../../ui/preferences.ts";
-import { goodWillName, kroner, monthName } from "./settings-good-will.ts";
+import { goodWillName, kroner, monthName } from "./good-will-format.ts";
 
 type Client = Pick<WebMemberNotifications, "listNotifications" | "acknowledgeNotification">;
-/** A worker's own run, which has no conversation: the notice line offers its Stop (gap 4b). */
-export type WorkerRuns = Pick<CloudApi, "workerRunControl" | "stopWorkerRun">;
-/** What the band needs to ask a ChatGPT plan's member to turn on work while away (Sign in with ChatGPT). */
 export interface PlanOffer {
 	native: Pick<WebNativeSubscription, "listConnections"> &
 		Required<Pick<WebNativeSubscription, "setWorkWhileAway" | "recordRoutineOffer" | "chatGptPlanAvailable">>;
 	routines: Pick<WebRoutines, "list" | "setEnabled">;
-	/** The signed-in member: the card restarts only routines that run for them. */
 	memberId: string;
-	/** Owners and admins save routines; for anyone else the card turns the plan on and says what is next. */
 	canManage: () => boolean;
 }
-/** The card while it stands: the notices that raised it, the member's waiting routines, the plan. */
 interface Offer {
 	notices: readonly Waiting[];
 	routines: readonly WebRoutine[];
 	plan: WebMemberConnection;
 }
-/** A routine of this member that waits for a payer a plan can be: never a file-change or webhook routine. */
 const waitsForPlan = (routine: WebRoutine, memberId: string) =>
 	routine.status === "paused" &&
 	routine.pauseReason === "needs_model_account" &&
 	routine.runsForUserId === memberId &&
+	!routine.claude &&
 	!routine.triggers.some((trigger) => trigger.kind === "listener");
 type Waiting = MemberNotification & {
 	subject: { schema: "routine-needs-model-account"; routineId: string; title: string };
 };
-const waiting = (item: MemberNotification): item is Waiting => item.subject.schema === "routine-needs-model-account";
-/** The member's ChatGPT plan that may be offered: signed in, not turned on, its card not shown
- * before (or shown, and not answered, in this window). Undefined for every member without a plan login. */
+const waiting = (item: MemberNotification): item is Waiting =>
+	item.subject.schema === "routine-needs-model-account" && item.subject.refused !== true;
 function offerable(
 	connections: readonly WebMemberConnection[],
 	offered: ReadonlySet<string>,
@@ -66,18 +59,58 @@ function offerable(
 	);
 }
 
-/** What a notice tells the member, in plain words; undefined when it gets no line.
- * A reached usage limit is told by the failed run's card in the thread, and to the member whose
- * own login it is in one line: the work waits and goes on by itself. */
 function sentence(
 	item: MemberNotification,
 	agentName?: (staffAgentId: string) => string | undefined,
 	memberName?: (userId: string) => string | undefined,
+	canWrite = true,
 ): string | undefined {
 	const subject = item.subject;
 	switch (subject.schema) {
+		case "claude-routine-waits": {
+			const { title } = subject;
+			const key = subject.key === true;
+			if (key && subject.claude === "sign_in")
+				return t("{title} waits because your Claude API key no longer works. Add a new one in Settings.", {
+					title,
+				});
+			if (key && subject.over && subject.claude === "ended")
+				return t(
+					"The last run of {title} did not finish, because your Claude API key no longer pays for it here.",
+					{
+						title,
+					},
+				);
+			if (subject.claude === "sign_in") return t("{title} waits for you to sign in to Claude again.", { title });
+			if (subject.over)
+				return subject.claude === "off"
+					? t("The last run of {title} did not finish, because Claude could not run work here.", { title })
+					: t("The last run of {title} did not finish, because your Claude login no longer pays for it here.", {
+							title,
+						});
+			if (subject.claude === "off")
+				return subject.automation
+					? `${t("{title} is paused because Claude can't run work here right now.", { title })} ${t("It goes on by itself when Claude works here again.")}`
+					: `${t("{title} was paused because Claude could not run work here.", { title })}${canWrite ? ` ${t("Turn it on again once Claude works here.")}` : ""}`;
+			const stopped = key
+				? t("{title} is paused because your Claude API key no longer pays for it here.", { title })
+				: t("{title} is paused because your Claude login no longer pays for it here.", { title });
+			if (!canWrite) return stopped;
+			if (key)
+				return `${stopped} ${
+					subject.automation
+						? t("It goes on by itself once a key is in use in Settings.")
+						: t("Add a key in Settings and press Use this, then turn it on again.")
+				}`;
+			return `${stopped} ${
+				subject.automation
+					? t("It goes on by itself once you are signed in to Claude in Settings.")
+					: t("Once you are signed in to Claude in Settings, turn it on again.")
+			}`;
+		}
+		case "claude-key-held":
+			return subject.reason === "refused" ? deadClaudeKey() : claudeHoldText(subject.reason, subject.until);
 		case "qorpera.member-notification.routine-payer-changed/v1": {
-			// Someone else's save or pick moved a routine off this member's login (20260930095000).
 			const agent = agentName?.(subject.staffAgentId) ?? t("An agent");
 			const member = (subject.changedByUserId && memberName?.(subject.changedByUserId)) || t("A member");
 			if (subject.payer === "company")
@@ -94,7 +127,6 @@ function sentence(
 					});
 		}
 		case "qorpera.member-notification.interface-supervision-ended/v1": {
-			// An area's supervisor no longer supervises its agents, who act for no one until someone does (20260930371000).
 			const member = memberName?.(subject.supervisorUserId) || t("A member");
 			const name = subject.key
 				?.map((value) => (Array.isArray(value) ? value.join(", ") : value === null ? "" : String(value)))
@@ -110,62 +142,20 @@ function sentence(
 			return t("{member} left the company, so the agents in {area} have no supervisor.", { member, area });
 		}
 		case "qorpera.member-notification.run-no-progress/v1":
-			return t("{agent} has made no progress for {minutes} minutes.", {
-				agent: agentName?.(subject.staffAgentId) ?? t("An agent"),
-				minutes: subject.minutes,
-			});
+			return undefined;
 		case "qorpera.member-notification.provider-usage-limit/v1": {
-			// The member whose own login it is reads one line: the work waits on that login and goes on by itself
-			// (20260930575000; a run that can resume waits too, 20260930703000). Older notices, and a company account's, get
-			// none: the run's card tells of the limit.
-			if (subject.accountEmail === undefined) return undefined;
+			if (subject.accountEmail === undefined || !subject.runStopped) return undefined;
 			const account = subject.accountEmail;
-			// Its run could not wait (or was stopped): that work does not go on by itself (20260930703000). Its card in the
-			// agent's thread says how to continue it.
-			if (subject.runStopped)
-				return account
-					? t(
-							"Your login {account} reached its usage limit, and the work it paid for stopped. It does not go on by itself.",
-							{
-								account,
-							},
-						)
-					: t(
-							"Your login reached its usage limit, and the work it paid for stopped. It does not go on by itself.",
-						);
-			const reset = Date.parse(subject.resetsAt ?? "");
-			const left = reset - Date.now();
-			if (Number.isFinite(reset) && left > 0) {
-				const minutes = Math.ceil(left / 60_000);
-				const time =
-					minutes < 60
-						? t("{count} min", { count: minutes })
-						: minutes < 48 * 60
-							? t("{count} h", { count: Math.round(minutes / 60) })
-							: t("{count} days", { count: Math.round(minutes / 1440) });
-				return account
-					? t(
-							"Your login {account} reached its usage limit. Work will go on by itself when it resets (about {time}).",
-							{
-								account,
-								time,
-							},
-						)
-					: t("Your login reached its usage limit. Work will go on by itself when it resets (about {time}).", {
-							time,
-						});
-			}
 			return account
 				? t(
-						"Your login {account} reached its usage limit. Work will go on by itself once it has room again; it is checked at least once a day.",
-						{ account },
+						"Your login {account} reached its usage limit, and the work it paid for stopped. It does not go on by itself.",
+						{
+							account,
+						},
 					)
-				: t(
-						"Your login reached its usage limit. Work will go on by itself once it has room again; it is checked at least once a day.",
-					);
+				: t("Your login reached its usage limit, and the work it paid for stopped. It does not go on by itself.");
 		}
 		case "qorpera.member-notification.good-will-card-failed/v1":
-			// The month's good will invoice could not charge the card (20260930571000); Stripe tries again.
 			return subject.mine
 				? t(
 						"Your card could not pay {month}'s {name} of {amount}. Stripe tries again, or open the invoice to pay it another way.",
@@ -193,22 +183,50 @@ function sentence(
 				},
 			);
 		case "qorpera.member-notification.machine-capacity/v1":
-			return t("All {count} company computers are in use. Close one to open another.", { count: subject.ceiling });
-		case "routine-needs-model-account":
-			// Only a ChatGPT plan's member is asked, once, by the plan card below.
 			return undefined;
+		case "routine-needs-model-account":
+			return subject.refused ? refusedRoutine(subject.title, subject.refusal) : undefined;
 	}
 }
 
-/** The unacknowledged notices that get a line. */
+function refusedRoutine(title: string, refusal: string | undefined): string {
+	const why = (): string => {
+		switch (refusal) {
+			case undefined:
+			case "chatgpt":
+				return t(
+					"{title} is paused because ChatGPT refused its last runs. Your ChatGPT subscription may have ended. Check the login in Settings → AI subscriptions, then turn it on again.",
+					{ title },
+				);
+			case "model_not_allowed":
+				return t(
+					"{title} is paused because your Claude organisation does not allow its model. Ask the organisation's admin to allow it, then turn the routine on again.",
+					{ title },
+				);
+			case "key_no_access":
+				return t(
+					"{title} is paused because your Claude API key can't use its model. Check at Anthropic what the key may use, then turn the routine on again.",
+					{ title },
+				);
+			case "organisation_settings":
+				return t(
+					"{title} is paused because your Claude organisation's settings do not allow Claude to work here. Ask the organisation's admin, then turn the routine on again.",
+					{ title },
+				);
+			default:
+				return t(
+					"{title} is paused because the account that pays refused its last runs. Check it in Settings → AI subscriptions, then turn the routine on again.",
+					{ title },
+				);
+		}
+	};
+	return `${why()} ${t("If you have another login, you can choose it in the agent's Routines instead.")}`;
+}
+
 function told(items: readonly MemberNotification[]): MemberNotification[] {
 	return items.filter((item) => !item.acknowledgedAt && sentence(item) !== undefined);
 }
 
-/** Member-addressed runtime notices are one quiet line above the composer, never a
- * popup, and stay until explicitly dismissed. Polling never acknowledges, replays a
- * write or steals focus. A failed read or an unconfirmed dismissal shows nothing: the
- * line returns with the next good read if the notice still stands. */
 export class ExecutionNotices {
 	readonly el = h("section", { class: "execution-notices", "aria-label": t("Company updates"), hidden: true });
 	readonly #client: Client;
@@ -216,27 +234,19 @@ export class ExecutionNotices {
 	readonly #restoreFocus: (() => void) | undefined;
 	readonly #plan: PlanOffer | undefined;
 	readonly #agentName: ((staffAgentId: string) => string | undefined) | undefined;
-	readonly #workerRuns: WorkerRuns | undefined;
-	/** A member's name, for who moved a routine off this member's login. */
 	readonly #memberName: ((userId: string) => string | undefined) | undefined;
-	/** Per notice of a worker's run: whether this member may stop it, once read. */
-	readonly #stoppable = new Map<string, boolean>();
-	#stopping = false;
-	/** Notices whose Stop failed: the line says so and keeps the button. */
-	readonly #stopFailed = new Set<string>();
+	readonly #onCountChange: ((count: number) => void) | undefined;
+	readonly #openSubscriptions: (() => void) | undefined;
+	readonly #canWrite: () => boolean;
+	#lastCount = 0;
 	#items: readonly MemberNotification[] = [];
 	#offer: Offer | undefined;
-	/** Plans whose card this window showed (and recorded): it stays until answered here. */
 	readonly #offered = new Set<string>();
-	/** Plans answered in this window (Turn on or Not now): their card never comes back. */
 	readonly #answered = new Set<string>();
-	/** Plans this window turned on: a retry after a failed routine save does not turn them on again. */
 	readonly #turnedOn = new Set<string>();
-	/** The waiting notices last read with nothing to offer: the next poll reads no more unless they change. */
 	#offerChecked = "";
 	#offerBusy: "on" | "not-now" | undefined;
 	#offerError: string | undefined;
-	/** After Turn on, for a member who does not save routines: what to do next. */
 	#offerDone: string | undefined;
 	readonly #hidden = new Set<string>();
 	#request: AbortController | undefined;
@@ -250,25 +260,53 @@ export class ExecutionNotices {
 		restoreFocus?: () => void,
 		plan?: PlanOffer,
 		agentName?: (staffAgentId: string) => string | undefined,
-		workerRuns?: WorkerRuns,
 		memberName?: (userId: string) => string | undefined,
+		onCountChange?: (count: number) => void,
+		openSubscriptions?: () => void,
+		canWrite: () => boolean = () => true,
 	) {
 		this.#client = client;
 		this.#restoreFocus = restoreFocus;
 		this.#plan = plan;
 		this.#agentName = agentName;
-		this.#workerRuns = workerRuns;
 		this.#memberName = memberName;
+		this.#onCountChange = onCountChange;
+		this.#openSubscriptions = openSubscriptions;
+		this.#canWrite = canWrite;
 		if (signal.aborted) {
 			this.dispose();
 			return;
 		}
 		signal.addEventListener("abort", () => this.dispose(), { once: true, signal: this.#lifetime.signal });
-		for (const event of ["focus", "online"])
-			window.addEventListener(event, () => void this.refresh(), { signal: this.#lifetime.signal });
-		document.addEventListener("visibilitychange", () => void this.refresh(), { signal: this.#lifetime.signal });
+		let lastFront: { type: string; at: number } | undefined;
+		const onFront = (event: Event) => {
+			if (document.visibilityState === "hidden") return;
+			const now = Date.now();
+			if (lastFront && lastFront.type !== event.type && now - lastFront.at < 250) return;
+			lastFront = { type: event.type, at: now };
+			void this.refresh();
+		};
+		window.addEventListener("focus", onFront, { signal: this.#lifetime.signal });
+		window.addEventListener("online", () => void this.refresh(), { signal: this.#lifetime.signal });
+		document.addEventListener("visibilitychange", onFront, { signal: this.#lifetime.signal });
 		this.#timer = setInterval(() => void this.refresh(), 30_000);
 		void this.refresh();
+	}
+
+	get count(): number {
+		const visibleItems = this.#items.filter((entry) => !this.#hidden.has(entry.notificationId)).length;
+		return visibleItems + (this.#offer ? 1 : 0);
+	}
+
+	reveal(): void {
+		if (!this.#lifetime.signal.aborted && this.#offer) this.#drawOffer(this.#offer);
+	}
+
+	#notifyCount(): void {
+		const next = this.count;
+		if (next === this.#lastCount) return;
+		this.#lastCount = next;
+		this.#onCountChange?.(next);
 	}
 
 	async refresh(): Promise<void> {
@@ -287,8 +325,6 @@ export class ExecutionNotices {
 				const items = await this.#client!.listNotifications(signal);
 				if (signal.aborted) return;
 				this.#items = told(items);
-				await this.#readStop(signal);
-				// The plan card has its own reads; a failed one hides only the card, and the next poll reads again.
 				if (!this.#offerDone)
 					this.#offer = await this.#readOffer(items, signal).catch((error: unknown) => {
 						if (signal.aborted) throw error;
@@ -297,8 +333,6 @@ export class ExecutionNotices {
 					});
 			} catch {
 				if (signal.aborted) return;
-				// Nothing stale is shown, and nothing can be dismissed, until a read succeeds. A card shown
-				// before comes back then: its plan is still offered in this window.
 				this.#items = [];
 				this.#offer = undefined;
 				this.#offerChecked = "";
@@ -309,8 +343,6 @@ export class ExecutionNotices {
 		});
 	}
 
-	/** An agent's routine waits for this member's account, and the member has a ChatGPT plan they have not
-	 * turned on, while plans are on: the card asks them once. Members without a plan login never get here. */
 	async #readOffer(items: readonly MemberNotification[], signal: AbortSignal): Promise<Offer | undefined> {
 		const plan = this.#plan;
 		const notices = items.filter(
@@ -324,19 +356,18 @@ export class ExecutionNotices {
 		if (this.#offer && key === this.#offerChecked) return this.#offer;
 		if (key === this.#offerChecked) return undefined;
 		this.#offerChecked = key;
-		if (!(await plan.native.chatGptPlanAvailable(signal))) return undefined;
-		const connection = offerable(
-			(await plan.native.listConnections(signal)).connections,
-			this.#offered,
-			this.#answered,
-		);
+		const [available, listedConnections, listedRoutines] = await Promise.all([
+			plan.native.chatGptPlanAvailable(signal),
+			plan.native.listConnections(signal),
+			plan.routines.list(),
+		]);
+		if (!available) return undefined;
+		const connection = offerable(listedConnections.connections, this.#offered, this.#answered);
 		if (!connection) return undefined;
-		const routines = (await plan.routines.list()).filter((routine) => waitsForPlan(routine, plan.memberId));
+		const routines = listedRoutines.filter((routine) => waitsForPlan(routine, plan.memberId));
 		return routines.length ? { notices, routines, plan: connection } : undefined;
 	}
 
-	/** Turns on work while away for the plan, then (for an owner or admin) saves each waiting routine on it
-	 * again; anyone else is told to ask the agent. */
 	async #turnOn(): Promise<void> {
 		const offer = this.#offer;
 		const plan = this.#plan;
@@ -348,7 +379,6 @@ export class ExecutionNotices {
 		this.#offerBusy = "on";
 		this.#offerError = undefined;
 		this.#draw();
-		// What still waits after the switch (undefined until it is read), and how many of those were started.
 		let still: WebRoutine[] | undefined;
 		let started = 0;
 		try {
@@ -357,17 +387,12 @@ export class ExecutionNotices {
 				this.#turnedOn.add(id);
 			}
 			this.#answered.add(id);
-			// Turning the plan on starts the member's routines that waited only for it (20260929985000). Read again
-			// what still waits: one the kernel left (busy at that moment, or one it does not start, such as one whose
-			// payer changed), or every one on a kernel without that step. The card never says a routine started that
-			// did not.
 			still = (await plan.routines.list()).filter((entry) => waitsForPlan(entry, plan.memberId));
 			if (still.length && plan.canManage()) {
 				const account = (await plan.native.listConnections(signal)).connections
 					.filter((item) => item.connectionId === id && item.allowAutonomous === true)
 					.sort((a, b) => b.connectionVersion - a.connectionVersion)[0];
 				if (!account) throw new Error("The plan did not turn on");
-				// One the agent paused, concluded or removed meanwhile is not in the list read above.
 				for (const routine of still) {
 					await plan.routines.setEnabled(routine, account, true, crypto.randomUUID());
 					started += 1;
@@ -385,14 +410,15 @@ export class ExecutionNotices {
 							: t(
 									"Your ChatGPT plan now works while you're away. Ask the agent to set those routines up again.",
 								);
-			for (const item of offer.notices) {
-				await this.#client.acknowledgeNotification(item.notificationId, signal).catch(() => undefined);
-				this.#hidden.add(item.notificationId);
-			}
+			await Promise.all(
+				offer.notices.map(async (item) => {
+					await this.#client.acknowledgeNotification(item.notificationId, signal).catch(() => undefined);
+					this.#hidden.add(item.notificationId);
+				}),
+			);
 			if (!this.#offerDone) this.#offer = undefined;
 		} catch (error) {
 			if (!signal.aborted)
-				// Only what is known: the switch failed, the routines could not be read again, or these could not start.
 				this.#offerError = !this.#turnedOn.has(id)
 					? error instanceof PlanSwitchBusyError
 						? t("Busy right now. Try again in a moment.")
@@ -408,7 +434,6 @@ export class ExecutionNotices {
 		}
 	}
 
-	/** "Not now": the routines keep waiting, and the card never comes back. */
 	async #notNow(): Promise<void> {
 		const offer = this.#offer;
 		if (this.#lifetime.signal.aborted || this.#acking || this.#offerBusy || !offer) return;
@@ -417,10 +442,14 @@ export class ExecutionNotices {
 		this.#offerBusy = "not-now";
 		this.#answered.add(offer.plan.connectionId);
 		this.#draw();
-		for (const item of offer.notices) {
-			await this.#client.acknowledgeNotification(item.notificationId, this.#lifetime.signal).catch(() => undefined);
-			this.#hidden.add(item.notificationId);
-		}
+		await Promise.all(
+			offer.notices.map(async (item) => {
+				await this.#client
+					.acknowledgeNotification(item.notificationId, this.#lifetime.signal)
+					.catch(() => undefined);
+				this.#hidden.add(item.notificationId);
+			}),
+		);
 		this.#offerBusy = undefined;
 		if (!this.#lifetime.signal.aborted) {
 			this.#offer = undefined;
@@ -428,17 +457,15 @@ export class ExecutionNotices {
 		}
 	}
 
-	/** Closes the line that says what to do next. */
 	#closeDone(): void {
 		this.#offerDone = undefined;
 		this.#offer = undefined;
 		this.#draw();
 	}
 
-	/** Dismisses the shown notice, or the one a finished Stop names; nothing else while a Stop runs. */
-	async #acknowledge(stopped?: MemberNotification): Promise<void> {
-		if (this.#lifetime.signal.aborted || this.#acking || (this.#stopping && !stopped)) return;
-		const item = stopped ?? this.#items.find((entry) => !this.#hidden.has(entry.notificationId));
+	async #acknowledge(): Promise<void> {
+		if (this.#lifetime.signal.aborted || this.#acking) return;
+		const item = this.#items.find((entry) => !this.#hidden.has(entry.notificationId));
 		if (!item) return;
 		this.#request?.abort();
 		this.#request = undefined;
@@ -454,7 +481,7 @@ export class ExecutionNotices {
 			)
 				throw new Error("Notification receipt mismatch");
 		} catch {
-			// The write is never replayed. The line stays closed in this window either way.
+			// WHY: failed acknowledgments are never replayed; the line stays closed for this session either way.
 		} finally {
 			if (!this.#lifetime.signal.aborted) {
 				this.#hidden.add(item.notificationId);
@@ -464,65 +491,18 @@ export class ExecutionNotices {
 		}
 	}
 
-	/** A shown notice of a worker's run asks once whether this member may stop it; a failed read offers nothing. */
-	async #readStop(signal: AbortSignal): Promise<void> {
-		const item = this.#items.find((entry) => !this.#hidden.has(entry.notificationId));
-		const subject = item?.subject;
-		if (!item || !this.#workerRuns || subject?.schema !== "qorpera.member-notification.run-no-progress/v1") return;
-		if (!subject.worker || this.#stoppable.has(item.notificationId)) return;
-		const control = await this.#workerRuns.workerRunControl(subject.runId).catch(() => undefined);
-		// A failed read offers nothing now and is asked again at the next poll.
-		if (signal.aborted || !control) return;
-		this.#stoppable.set(item.notificationId, control.canCancel);
-	}
-
-	/** Stops the worker's run the shown notice names. Once stopped (or already ended), the notice is done. */
-	async #stop(): Promise<void> {
-		const item = this.#items.find((entry) => !this.#hidden.has(entry.notificationId));
-		const subject = item?.subject;
-		if (
-			this.#lifetime.signal.aborted ||
-			this.#stopping ||
-			this.#acking ||
-			!item ||
-			!this.#workerRuns ||
-			subject?.schema !== "qorpera.member-notification.run-no-progress/v1"
-		)
-			return;
-		this.#stopping = true;
-		this.#stopFailed.delete(item.notificationId);
-		this.#draw();
-		let ended = false;
-		try {
-			const control = await this.#workerRuns.stopWorkerRun(subject.runId);
-			ended = control.status !== "queued" && control.status !== "leased";
-		} catch {
-			// Never replayed; the member may press Stop again.
-		}
-		if (this.#lifetime.signal.aborted) return;
-		if (ended) {
-			// The stopped notice itself, even if another one shows meanwhile.
-			await this.#acknowledge(item);
-			this.#stopping = false;
-			this.#draw();
-		} else {
-			this.#stopping = false;
-			this.#stopFailed.add(item.notificationId);
-			this.#draw();
-		}
-	}
-
 	#draw(): void {
 		if (this.#offer) {
 			this.#drawOffer(this.#offer);
 			return;
 		}
 		const item = this.#items.find((entry) => !this.#hidden.has(entry.notificationId));
-		const text = item && sentence(item, this.#agentName, this.#memberName);
-		const stoppable = item ? this.#stoppable.get(item.notificationId) === true : false;
-		const stopFailed = item ? this.#stopFailed.has(item.notificationId) : false;
-		const key = JSON.stringify([item?.notificationId, text, this.#acking, stoppable, this.#stopping, stopFailed]);
-		if (key === this.#drawn) return;
+		const text = item && sentence(item, this.#agentName, this.#memberName, this.#canWrite());
+		const key = JSON.stringify([item?.notificationId, text, this.#acking]);
+		if (key === this.#drawn) {
+			this.#notifyCount();
+			return;
+		}
 		const focused = this.el.contains(document.activeElement);
 		const focusedAction = focused ? (document.activeElement as HTMLElement).dataset.action : undefined;
 		if (text) {
@@ -530,14 +510,15 @@ export class ExecutionNotices {
 				small: true,
 			});
 			dismiss.dataset.action = "dismiss-notification";
-			if (this.#acking || this.#stopping) dismiss.setAttribute("aria-disabled", "true");
-			// A worker's run has no conversation: its Stop is here, for a member who may stop it (gap 4b).
-			let stop: HTMLElement | null = null;
-			if (stoppable) {
-				stop = button(t("Stop"), (event) => event.detail < 2 && void this.#stop(), { small: true });
-				stop.dataset.action = "stop-worker-run";
-				if (this.#stopping || this.#acking) stop.setAttribute("aria-disabled", "true");
-			}
+			if (this.#acking) dismiss.setAttribute("aria-disabled", "true");
+			const signIn =
+				this.#openSubscriptions &&
+				this.#canWrite() &&
+				(item?.subject.schema === "claude-key-held" ||
+					(item?.subject.schema === "claude-routine-waits" && item.subject.claude !== "off" && !item.subject.over))
+					? button(t("Settings"), () => this.#openSubscriptions?.(), { small: true })
+					: null;
+			if (signIn) signIn.dataset.action = "open-subscriptions";
 			this.el.replaceChildren(
 				h(
 					"div",
@@ -565,27 +546,23 @@ export class ExecutionNotices {
 								t("Open the invoice"),
 							)
 						: null,
-					stopFailed
-						? h("p", { class: "company-notice-error" }, t("The work could not be stopped. Try again."))
-						: null,
-					stop,
+					signIn,
 					dismiss,
 				),
 			);
 		} else this.el.replaceChildren();
 		this.el.hidden = !text;
 		if (focused) {
+			const buttons = [...this.el.querySelectorAll<HTMLElement>("button[data-action]")];
 			const target =
-				(focusedAction && this.el.querySelector<HTMLElement>(`button[data-action="${focusedAction}"]`)) ||
-				this.el.querySelector<HTMLElement>("button[data-action]");
+				(focusedAction ? buttons.find((item) => item.dataset.action === focusedAction) : undefined) ?? buttons[0];
 			if (target) target.focus({ preventScroll: true });
 			else this.#restoreFocus?.();
 		}
 		this.#drawn = key;
+		this.#notifyCount();
 	}
 
-	/** The plan card, in the notice's shape: what waits, and Turn on or Not now. Showing it, on a page
-	 * the member can see, records the showing, so it comes once per member. */
 	#drawOffer(offer: Offer): void {
 		const first = offer.routines[0]!;
 		const key = JSON.stringify([
@@ -606,7 +583,10 @@ export class ExecutionNotices {
 				.recordRoutineOffer(offer.plan.connectionId, this.#lifetime.signal)
 				.catch(() => undefined);
 		}
-		if (key === this.#drawn) return;
+		if (key === this.#drawn) {
+			this.#notifyCount();
+			return;
+		}
 		const focused = this.el.contains(document.activeElement);
 		const card = (text: (Node | string | null)[], ...actions: HTMLElement[]) =>
 			h(
@@ -660,6 +640,7 @@ export class ExecutionNotices {
 		this.el.hidden = false;
 		if (focused) this.el.querySelector<HTMLElement>("button[data-action]")?.focus({ preventScroll: true });
 		this.#drawn = key;
+		this.#notifyCount();
 	}
 
 	dispose(): void {
@@ -667,6 +648,8 @@ export class ExecutionNotices {
 		this.#request?.abort();
 		clearInterval(this.#timer);
 		this.#items = [];
+		this.#offer = undefined;
+		this.#notifyCount();
 		this.el.replaceChildren();
 		this.el.hidden = true;
 		this.el.remove();

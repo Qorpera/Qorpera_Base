@@ -57,7 +57,7 @@ describe.skipIf(process.platform !== "linux")("the box's start", () => {
 		const ended: string[] = [];
 		const box = await startClaudeCodeBox(
 			{
-				configuration: CLAUDE_BOX_CONFIGURATION,
+				configuration: { ...CLAUDE_BOX_CONFIGURATION, node: process.execPath },
 				scratchRoot: await scratch(),
 				login: { token: "sk-ant-oat01-test" },
 				channel,
@@ -89,7 +89,7 @@ describe.skipIf(process.platform !== "linux")("the box's start", () => {
 		await expect(
 			startClaudeCodeBox(
 				{
-					configuration: CLAUDE_BOX_CONFIGURATION,
+					configuration: { ...CLAUDE_BOX_CONFIGURATION, node: process.execPath },
 					scratchRoot: await scratch(),
 					login: { token: "sk-ant-oat01-test" },
 					channel,
@@ -115,7 +115,7 @@ describe.skipIf(process.platform !== "linux")("the box's start", () => {
 		const { channel, opened } = home();
 		const failure = await startClaudeCodeBox(
 			{
-				configuration: CLAUDE_BOX_CONFIGURATION,
+				configuration: { ...CLAUDE_BOX_CONFIGURATION, node: process.execPath },
 				scratchRoot: root,
 				login: { token: "sk-ant-oat01-test" },
 				channel,
@@ -137,7 +137,7 @@ describe.skipIf(process.platform !== "linux")("the box's start", () => {
 		const refused = home(true);
 		const closedChannel = await startClaudeCodeBox(
 			{
-				configuration: CLAUDE_BOX_CONFIGURATION,
+				configuration: { ...CLAUDE_BOX_CONFIGURATION, node: process.execPath },
 				scratchRoot: await scratch(),
 				login: { token: "sk-ant-oat01-test" },
 				channel: refused.channel,
@@ -154,6 +154,35 @@ describe.skipIf(process.platform !== "linux")("the box's start", () => {
 		expect(claudeBoxFailureCode(closedChannel)).toBe("box-files-channel");
 	});
 
+	it("does not start when the libraries cannot be looked through, and opens nothing of the home", async () => {
+		const { channel, opened } = home();
+		const root = await scratch();
+		const failure = await startClaudeCodeBox(
+			{
+				configuration: { ...CLAUDE_BOX_CONFIGURATION, node: process.execPath },
+				scratchRoot: root,
+				login: { token: "sk-ant-oat01-test" },
+				channel,
+				sessionId: SESSION,
+				machineId: MACHINE,
+				prompt: "hi",
+				signal: new AbortController().signal,
+				proof: {
+					libraryPrograms: async () => {
+						throw Object.assign(new Error("denied"), { code: "EACCES" });
+					},
+				},
+			},
+			standIn,
+		).then(
+			() => undefined,
+			(error: unknown) => error,
+		);
+		expect(claudeBoxFailureCode(failure)).toBe("box-parts:EACCES");
+		expect(opened).toEqual([]);
+		expect(readdirSync(root)).toEqual([]);
+	});
+
 	it("refuses a tool or a model it does not know before anything of the home opens (review round 2, F3)", async () => {
 		for (const bad of [
 			{ tools: ["Bash", "WebFetch"] },
@@ -168,7 +197,7 @@ describe.skipIf(process.platform !== "linux")("the box's start", () => {
 			await expect(
 				startClaudeCodeBox(
 					{
-						configuration: CLAUDE_BOX_CONFIGURATION,
+						configuration: { ...CLAUDE_BOX_CONFIGURATION, node: process.execPath },
 						scratchRoot: root,
 						login: { token: "sk-ant-oat01-test" },
 						channel,
@@ -198,7 +227,7 @@ describe.skipIf(process.platform !== "linux")("the box's start", () => {
 			await expect(
 				startClaudeCodeBox(
 					{
-						configuration: CLAUDE_BOX_CONFIGURATION,
+						configuration: { ...CLAUDE_BOX_CONFIGURATION, node: process.execPath },
 						scratchRoot: await scratch(),
 						login: { token: "sk-ant-oat01-test" },
 						channel,
@@ -282,7 +311,7 @@ describe.skipIf(process.platform !== "linux")("the box's start", () => {
 			};
 			const box = await startClaudeCodeBox(
 				{
-					configuration: CLAUDE_BOX_CONFIGURATION,
+					configuration: { ...CLAUDE_BOX_CONFIGURATION, node: process.execPath },
 					scratchRoot: await scratch(),
 					login: { token: "sk-ant-oat01-test" },
 					channel,
@@ -314,5 +343,54 @@ describe.skipIf(process.platform !== "linux")("the box's start", () => {
 				await box.close();
 			}
 		}
+	});
+
+	it("starts a second Claude box with --resume in the same scratchRoot and login folder after close", async () => {
+		const root = await scratch();
+		const loginFolder = join(root, "..", "claude-login");
+		await mkdir(loginFolder, { mode: 0o700 });
+		const { channel, opened, closed } = home();
+		const spawnedArgs: string[][] = [];
+		const capturingStandIn: typeof spawn = ((_command: string, args: readonly string[], options: object) => {
+			spawnedArgs.push([...args]);
+			return spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], options);
+		}) as unknown as typeof spawn;
+
+		const first = await startClaudeCodeBox(
+			{
+				configuration: { ...CLAUDE_BOX_CONFIGURATION, node: process.execPath },
+				scratchRoot: root,
+				login: { folder: loginFolder },
+				channel,
+				sessionId: SESSION,
+				machineId: MACHINE,
+				prompt: "first attempt",
+				signal: new AbortController().signal,
+			},
+			capturingStandIn,
+		);
+		await first.close();
+
+		const second = await startClaudeCodeBox(
+			{
+				configuration: { ...CLAUDE_BOX_CONFIGURATION, node: process.execPath },
+				scratchRoot: root,
+				login: { folder: loginFolder },
+				channel,
+				sessionId: SESSION,
+				machineId: MACHINE,
+				prompt: "second attempt",
+				resumeSessionId: "sess-relaunch-1",
+				signal: new AbortController().signal,
+			},
+			capturingStandIn,
+		);
+		await second.close();
+
+		expect(spawnedArgs).toHaveLength(2);
+		expect(spawnedArgs[0]).not.toContain("--resume");
+		expect(spawnedArgs[1]?.slice(-2)).toEqual(["--resume", "sess-relaunch-1"]);
+		expect(opened).toEqual(["sftp", "sftp"]);
+		expect(closed).toEqual(["sftp", "sftp"]);
 	});
 });

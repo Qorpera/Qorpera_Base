@@ -248,8 +248,8 @@ Run statements 2, 3 and 6 again: 2 is still all 0; 6 fell by `removed`.
   - `restored` is fine now and then (an object named again while it was being collected).
   - `stopped` under load is normal: GC gives way to live traffic.
 - **The gateway on node 1:**
-  - `$QORPERA_OBJECT_GATEWAY_STATE_ROOT/audit.jsonl` gets one `folder_object_removed` or `folder_object_restored`
-    line per collected object; count them against the worker's answers (counts only, no hashes in chat);
+  - `$QORPERA_OBJECT_GATEWAY_STATE_ROOT/audit.jsonl` (plus rotated `$QORPERA_OBJECT_GATEWAY_STATE_ROOT/audit.1..3.jsonl`, rotated every 128 MiB with an `object_gateway_audit_rotated` JSON warning on stderr) gets one `folder_object_removed` or `folder_object_restored`
+    line per collected object; count across active and rotated audit files against the worker's answers (counts only, no hashes in chat);
   - `<storage root>/.quarantine/` empties within minutes of each run (the scan settles 50 files per 15 seconds once
     their lease has expired); do not move files there by hand;
   - `GET /healthz`: `folderGc.degraded` false.

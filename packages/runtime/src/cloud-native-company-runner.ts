@@ -6,6 +6,7 @@ import {
 import type { CloudRunnerJob } from "@qorpera/cloud-client/node/cloud-runner-protocol";
 import type { JsonValue } from "@qorpera/contracts";
 import { type NativeProviderComputerBridge, parseNativeHarnessResult } from "./cloud-native-provider.ts";
+import { cloudNativePayer } from "./cloud-native-tool-authority.ts";
 import type { CloudRunnerNativeAuthority } from "./cloud-runner-broker.ts";
 import {
 	type CloudRunnerExecutionResult,
@@ -53,8 +54,7 @@ export async function executeNativeCompanyRunnerJob(options: {
 		job.runId !== authority.runId ||
 		job.assignmentId !== authority.assignmentId ||
 		job.runnerId !== authority.runnerId ||
-		authority.provider !== "openai" ||
-		authority.nativeHarness !== "codex-cli" ||
+		!cloudNativePayer(authority.provider, authority.nativeHarness) ||
 		authority.authenticationMode !== "native_subscription" ||
 		!["virtual_machine", "microvm", "rootless_container"].includes(bridge.executionGuarantees.boundary)
 	) {

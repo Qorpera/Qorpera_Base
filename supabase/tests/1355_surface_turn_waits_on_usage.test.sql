@@ -178,6 +178,11 @@ declare
 	v_wake public.qorpera_wake_occurrences%rowtype;
 	v_row public.qorpera_surface_sessions%rowtype;
 begin
+	-- WHY: Exercise the pre-v284 wake-based surface session path tested by this suite.
+	update public.qorpera_active_runtime_bundle a
+	set runtime_bundle_id = b.id, runtime_bundle_sha256 = b.sha256
+	from public.qorpera_runtime_bundles b
+	where a.singleton and b.bundle_key = 'qorpera.cloud-runtime' and b.version = 283;
 	update public.qorpera_surface_settings set enabled = true, updated_at = clock_timestamp() where singleton = true;
 
 	perform pg_temp.uw_as(pg_temp.uw_anna());
@@ -565,7 +570,8 @@ declare
 	v_row public.qorpera_surface_sessions%rowtype;
 begin
 	set local session_replication_role = replica;
-	update public.qorpera_coding_sessions set updated_at = clock_timestamp() - interval '31 minutes'
+	update public.qorpera_coding_sessions set phase = 'running', lease_owner = 'exec-1355', lease_token = extensions.gen_random_uuid(),
+		lease_until = clock_timestamp() - interval '5 minutes', updated_at = clock_timestamp() - interval '31 minutes'
 	where worker_id = current_setting('uw.worker')::uuid;
 	set local session_replication_role = origin;
 	perform pg_temp.uw_due(v_session);

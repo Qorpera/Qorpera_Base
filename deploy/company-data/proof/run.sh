@@ -1,14 +1,10 @@
 #!/usr/bin/env bash
-# Company data proofs: one throwaway PostgreSQL 17 in a container on a test machine, never production.
-# Run through scripts/run-on-node.mjs: `node scripts/run-on-node.mjs --no-status -- bash deploy/company-data/proof/run.sh p1 p2 p3`
-# The container is capped (2 CPUs, 4 GiB), listens on loopback only, and is removed when the script ends.
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 IMAGE="docker.io/library/postgres:17.6-bookworm@sha256:f3bd19c606e442c3d7bdfa8002e03fe260a1023351e0ea4598032022b68dd6e3"
 NAME="cdproof-$$-$(date +%s)"
 PASS="$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
 PORT="$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')"
-# The snapshot proof writes its files here, inside this run's own folder; it is removed when the script ends.
 SNAP="$PWD/.cdproof-snap-$$"
 mkdir -m 0777 "$SNAP"
 chmod 0777 "$SNAP"

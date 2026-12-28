@@ -1257,4 +1257,97 @@ describe("Good will", () => {
 		});
 		assert.equal(abortedRes.status, 408);
 	});
+
+	it("caches verified Stripe prices for 60s, runs good-will invoices with bounded concurrency (4), verifies raw-byte HMAC, and enforces exact routes", async () => {
+		let clockSec = NOW;
+		const f = fixture(
+			{
+				"/v1/prices/price_basis": {
+					id: "price_basis",
+					active: true,
+					currency: "dkk",
+					unit_amount: 18500,
+					tax_behavior: "exclusive",
+					recurring: { interval: "month", interval_count: 1 },
+				},
+				"POST /v1/checkout/sessions": { id: "cs_plan", url: "https://checkout.stripe.com/c/pay/cs_plan" },
+			},
+			{
+				checkout_begin: () => ({
+					checkoutId: "c0ffee00-0000-4000-8000-000000000002",
+					kind: "plan",
+					priceId: "price_basis",
+					priceMinor: 18500,
+					customerId: "cus_A1",
+				}),
+			},
+		);
+		f.deps.options.nowSeconds = () => clockSec;
+		const checkoutReq = () =>
+			new Request("https://example.supabase.co/functions/v1/computer-billing/checkout", {
+				method: "POST",
+				headers: { origin: "https://app.qorpera.com", authorization: "Bearer member-token" },
+				body: JSON.stringify({ itemKey: "basis" }),
+			});
+		assert.equal((await handleComputerBilling(checkoutReq(), f.deps)).status, 200);
+		assert.equal((await handleComputerBilling(checkoutReq(), f.deps)).status, 200);
+		assert.equal(f.gets.filter((p) => p === "/v1/prices/price_basis").length, 1);
+		clockSec += 61;
+		assert.equal((await handleComputerBilling(checkoutReq(), f.deps)).status, 200);
+		assert.equal(f.gets.filter((p) => p === "/v1/prices/price_basis").length, 2);
+
+		const authDown = fixture();
+		authDown.deps.auth = {
+			member: async () => {
+				throw new Error("HTTP 503");
+			},
+		};
+		const auth503 = await handleComputerBilling(checkoutReq(), authDown.deps);
+		assert.equal(auth503.status, 503);
+		assert.equal(auth503.headers.get("access-control-allow-origin"), "https://app.qorpera.com");
+
+		const badPath = await handleComputerBilling(
+			new Request("https://example.supabase.co/functions/v1/computer-billing/extra/checkout", {
+				method: "POST",
+				headers: { origin: "https://app.qorpera.com", authorization: "Bearer member-token" },
+				body: "{}",
+			}),
+			f.deps,
+		);
+		assert.equal(badPath.status, 404);
+
+		const rawBytes = new Uint8Array([0x7b, 0x22, 0xff, 0x22, 0x7d]);
+		const rawSig = `t=${NOW},v1=${createHmac("sha256", SECRET).update(`${NOW}.`, "utf8").update(rawBytes).digest("hex")}`;
+		assert.equal(await verifyStripeSignature(rawBytes, rawSig, SECRET, NOW), true);
+
+		let activeGw = 0;
+		let peakGw = 0;
+		const gwMonths = Array.from({ length: 8 }, (_, idx) => ({
+			profileId: `30000000-0000-4000-8000-0000000000c${idx}`,
+			month: "2026-10",
+			dueOre: 1000,
+			customerId: `cus_${idx}`,
+			paymentMethodId: `pm_${idx}`,
+		}));
+		const gwResult = await sendGoodWillInvoices({
+			livemode: false,
+			returnUrl: "https://app.qorpera.com/plan",
+			goodWill: {
+				call: async (method) => (method === "due" ? { months: gwMonths } : { recorded: true }),
+			},
+			stripe: {
+				get: async () => ({ id: "in_x", status: "open", lines: { data: [] } }),
+				post: async (path) => {
+					activeGw += 1;
+					peakGw = Math.max(peakGw, activeGw);
+					await new Promise((resolve) => setTimeout(resolve, 10));
+					activeGw -= 1;
+					if (path === "/v1/invoices") return { id: "in_concurrent", status: "draft", lines: { data: [] } };
+					return { id: "in_concurrent", status: "open", hosted_invoice_url: "https://stripe.test/inv" };
+				},
+			},
+		});
+		assert.deepEqual(gwResult, { invoiced: 8, failed: 0 });
+		assert.equal(peakGw, 4);
+	});
 });

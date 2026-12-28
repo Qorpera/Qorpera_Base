@@ -19,8 +19,7 @@ function setup() {
 		environmentId: id(92),
 		clientInputId: id(93),
 		text: "Review the company plan",
-		sponsorBindingId: id(94),
-		sponsorVersion: 5,
+		payer: { sponsorBindingId: id(94), sponsorVersion: 5 },
 	};
 	const room = {
 		roomId: input.roomId,
@@ -91,7 +90,7 @@ describe("room messages use the public room admission contract", () => {
 		const posting = f.client.post(f.input);
 		f.input.clientInputId = id(999);
 		f.input.text = "Changed";
-		f.input.sponsorVersion = 6;
+		f.input.payer = { sponsorBindingId: id(94), sponsorVersion: 6 };
 		response.resolve(Response.json([f.room]));
 		await posting;
 		expect(JSON.parse(f.fetch.mock.calls[1]![1]!.body as string)).toMatchObject({
@@ -207,6 +206,19 @@ describe("room messages use the public room admission contract", () => {
 			message: "You do not have permission to post in this room.",
 		});
 	});
+	it("names no login for Claude, and lets only the cloud's refusal of Claude through by its code", async () => {
+		const f = setup();
+		const input = { ...f.input, payer: "claude" as const, skipDiscovery: true };
+		await f.client.post(input);
+		expect(JSON.parse(f.fetch.mock.calls[0]![1]!.body as string)).toMatchObject({
+			p_sponsor_binding_id: null,
+			p_sponsor_version: null,
+		});
+		f.fetch.mockResolvedValueOnce(Response.json({ code: "QRC04", message: "server words" }, { status: 409 }));
+		await expect(f.client.post(input)).rejects.toMatchObject({ code: "QRC04", status: 409 });
+		f.fetch.mockResolvedValueOnce(Response.json({ code: "55000", message: "server words" }, { status: 409 }));
+		await expect(f.client.post(input)).rejects.toThrow("Room message could not be confirmed.");
+	});
 	it("never retries uncertain admission and bounds delayed authentication", async () => {
 		const f = setup();
 		f.fetch.mockResolvedValueOnce(Response.json([f.room])).mockRejectedValueOnce(new Error("private server detail"));
@@ -224,5 +236,16 @@ describe("room messages use the public room admission contract", () => {
 		token.resolve(original);
 		await settle();
 		expect(f.fetch).toHaveBeenCalledTimes(2);
+	});
+	it("skips room discovery when skipDiscovery is true while still validating auth, fence, and receipt", async () => {
+		const f = setup();
+		expect(await f.client.post({ ...f.input, skipDiscovery: true }, f.view.signal)).toEqual(f.receipt);
+		expect(f.fetch).toHaveBeenCalledTimes(1);
+		expect(String(f.fetch.mock.calls[0]![0])).toBe(
+			"https://fixture.invalid/rest/v1/rpc/qorpera_post_company_room_message",
+		);
+		expect(f.current).toHaveBeenCalledWith(id(91));
+		f.receipt.roomId = id(999);
+		await expect(f.client.post({ ...f.input, skipDiscovery: true })).rejects.toThrow("Refresh the conversation");
 	});
 });

@@ -218,7 +218,7 @@ declare
 begin
 	perform pg_temp.dcs_surface('dcs-old', v_old, 'archived');
 	perform pg_temp.dcs_surface('dcs-kept-old', v_kept, 'archived');
-	perform pg_temp.dcs_surface('dcs-kept-new', v_kept, 'proposed');
+	perform pg_temp.dcs_surface('dcs-kept-new', v_kept, 'active');
 	perform pg_temp.dcs_surface('dcs-quiet', v_quiet, 'archived');
 	v_old_before := pg_temp.dcs_row(v_old);
 	v_kept_before := pg_temp.dcs_row(v_kept);
