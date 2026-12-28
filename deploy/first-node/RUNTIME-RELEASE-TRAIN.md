@@ -178,8 +178,9 @@ Enforced only when `QORPERA_ENFORCE_RUNTIME_BUNDLE=1`:
   the image the containment test builds. Without enforcement that package goes
   to `.artifacts/ephemeral-runner-committed-bundle-test`, never to the install
   folder `.artifacts/ephemeral-runner`.
-- `npm run check`: the generator check. `check:runtime-bundle` itself is
-  unchanged.
+- `npm run check`: the generator check, and the two machine images' Codex
+  ("Machine images"). `check:runtime-bundle` and the generator check the images
+  with and without the switch.
 - Web `build:release` (the Cloudflare Pages command): it now runs
   `check:runtime-bundle:release-train` instead of `check:runtime-bundle`, then
   `build:release-artifact`. The web client workflow also runs the strict
@@ -213,7 +214,8 @@ plus the overlapping `home-path` subset or unconditional `C4c` nested-VM proof:
   whether `C4c` (`deploy/claude-box/test/prove-worker.sh`) is required (gated on
   `claude-box` or base-image diffs), the targeted provers
   (`scripts/prove-home-channel.mjs`, `scripts/prove-hire-team.mjs`), the
-  recommended `zstd` image compression, and the scoped watch policy (gating
+  recommended `zstd` image compression, whether the release names a new machine
+  image to install (`machineImages`), and the scoped watch policy (gating
   15-minute `codex-home` / `claude-worker` watches to releases that changed
   those subsystems).
 - Verify the release branch on the node test machines with:

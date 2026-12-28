@@ -213,6 +213,18 @@ test("folder-service and runner-orchestrator code/surface changes trigger node r
 	}
 });
 
+test("a newly named machine image makes a runtime release whose plan names the images, and keeps the fast release-check path", () => {
+	const files = [
+		"deploy/first-node/native-codex/machine-images.json",
+		"supabase/migrations/20260929031299_runtime_bundle_activation_v312.sql",
+	];
+	assert.equal(isReleaseDerivedOnly(files), true);
+	const plan = buildReleasePrepPlan(classifyReleaseDiff(files), { thinRuntimeEnabled: true });
+	assert.equal(plan.mode, "thin-runtime");
+	assert.equal(plan.changedComponents.machineImages, true);
+	assert.equal(buildReleasePrepPlan(classifyReleaseDiff(files.slice(1))).changedComponents.machineImages, false);
+});
+
 test("parseCliArgs rejects missing values, flag-like values, and unknown flags", () => {
 	assert.deepEqual(parseCliArgs(["--from", "abc123", "--to", "HEAD", "--thin-runtime", "--json"]), {
 		from: "abc123",

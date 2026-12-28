@@ -82,6 +82,7 @@ export function classifyReleaseDiff(files, options = {}) {
 	let orchestratorChanged = false;
 	let folderServiceChanged = false;
 	let gatewayChanged = false;
+	let machineImagesChanged = false;
 	let nonSqlOperationalChanged = false;
 
 	for (const file of unique) {
@@ -105,6 +106,9 @@ export function classifyReleaseDiff(files, options = {}) {
 		}
 		if (RELEASE_OWNED_FILES.includes(file)) {
 			continue;
+		}
+		if (file === MACHINE_IMAGES) {
+			machineImagesChanged = true;
 		}
 		if (BASE_IMAGE_PATTERNS.some((pattern) => pattern.test(file))) {
 			baseImageChanged = true;
@@ -153,6 +157,7 @@ export function classifyReleaseDiff(files, options = {}) {
 
 	const anyRuntimeOperational =
 		nonSqlOperationalChanged ||
+		machineImagesChanged ||
 		runtimeJsChanged ||
 		baseImageChanged ||
 		claudeBoxChanged ||
@@ -184,6 +189,7 @@ export function classifyReleaseDiff(files, options = {}) {
 		orchestratorChanged,
 		folderServiceChanged,
 		gatewayChanged,
+		machineImagesChanged,
 	};
 }
 
@@ -233,6 +239,7 @@ export function buildReleasePrepPlan(classification, options = {}) {
 			orchestrator: classification.orchestratorChanged,
 			folderService: classification.folderServiceChanged,
 			gateway: classification.gatewayChanged,
+			machineImages: classification.machineImagesChanged,
 		},
 	};
 }
@@ -316,6 +323,7 @@ function main(argv) {
 		`base_image_rebuild=${plan.needsBaseImageRebuild} (compression=${plan.imageCompression})`,
 		`c4c=${plan.runC4c}`,
 		`provers=${plan.provers.length ? plan.provers.join(",") : "none"}`,
+		`machine_images=${plan.changedComponents.machineImages ? "install the images machine-images.json names" : "unchanged"}`,
 		`migrations=${plan.migrations.length ? plan.migrations.join(",") : "none"}`,
 		`watches=home:${plan.watchPolicy.homeWatchMinutes}m claude:${plan.watchPolicy.claudeWatchMinutes}m smoke:${plan.watchPolicy.smokeMinutes}m`,
 	];
