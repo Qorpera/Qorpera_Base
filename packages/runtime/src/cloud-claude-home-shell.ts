@@ -23,10 +23,17 @@ import { chmod, rm } from "node:fs/promises";
 import { createServer, type Server, type Socket } from "node:net";
 import { isAbsolute, join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { isDeepStrictEqual } from "node:util";
+import {
+	type CloudClaudeBashCall,
+	cloudClaudeBashArguments,
+	cloudClaudeBashCall,
+	cloudClaudeReadBashCall,
+} from "./cloud-claude-home-command.ts";
 import {
 	CLAUDE_REVIEW_FAILED,
 	CLAUDE_REVIEW_HOOK_PATH,
-	cloudClaudeInvocationCommand,
+	cloudClaudeCallCommand,
 	cloudClaudeShellAction,
 } from "./cloud-claude-home-review.ts";
 import {
@@ -39,6 +46,7 @@ import {
 	runClaudePictureCommand,
 } from "./cloud-claude-picture-command.ts";
 import type { CloudCodexHomeMachine, CloudCodexHomeReview } from "./cloud-codex-home.ts";
+import { type CloudExecProcessOrder, cloudExecProcessOrder } from "./cloud-exec-process-order.ts";
 import { assertNativeSocketPath } from "./cloud-native-egress.ts";
 
 /** The socket the box's prefix reaches, in the run's own scratch root. */
@@ -89,6 +97,14 @@ export const CLOUD_CLAUDE_SHELL_UNAVAILABLE =
 	"HOME_UNAVAILABLE: this agent's machine could not be reached, so the command did not run there.";
 export const CLOUD_CLAUDE_SHELL_LOST =
 	"HOME_LOST: the connection to this agent's machine broke while the command was running there. Part of it may have happened.";
+export const CLOUD_CLAUDE_SHELL_EXIT_UNKNOWN =
+	"HOME_EXIT_UNKNOWN: the command ended on this agent's machine, but its exit code did not come, so whether it succeeded is not known. Look at what it did before running it again.";
+
+const wordsOf = (value: unknown): readonly string[] | undefined => {
+	if (value === undefined) return [];
+	const words = Array.isArray(value) && value.every((word) => typeof word === "string" && !word.includes("\0"));
+	return words ? (value as string[]) : undefined;
+};
 
 /** One channel to the home, as the run's host opens it (C1's contract: one route, the kind in the handshake). */
 export interface CloudClaudeHomeStream {
@@ -104,10 +120,14 @@ export interface CloudClaudeHomeChannel {
 }
 
 /** A command's request as the prefix sends it, or undefined for anything else. */
-export function parseCloudClaudeShellRequest(
-	line: string,
-):
-	| { cmd: string; cwd: string; env: Record<string, string>; dropped: string[]; hook?: string; real?: string }
+export function parseCloudClaudeShellRequest(line: string):
+	| (CloudClaudeBashCall & {
+			cwd: string;
+			env: Record<string, string>;
+			dropped: string[];
+			hook?: string;
+			real?: string;
+	  })
 	| undefined {
 	let value: unknown;
 	try {
@@ -120,6 +140,11 @@ export function parseCloudClaudeShellRequest(
 	if (typeof record.cmd !== "string" || typeof record.cwd !== "string") return undefined;
 	if (!isAbsolute(record.cwd) || record.cwd.length > VALUE_CHARS || record.cwd.includes("\0")) return undefined;
 	if (record.cmd.includes("\0")) return undefined;
+	const options = wordsOf(record.options);
+	const args = wordsOf(record.args);
+	if (!options || !args) return undefined;
+	const call = cloudClaudeBashCall(record.cmd, options, args);
+	if (!isDeepStrictEqual(cloudClaudeReadBashCall(cloudClaudeBashArguments(call)), call)) return undefined;
 	if (record.hook !== undefined && typeof record.hook !== "string") return undefined;
 	if (record.real !== undefined && (typeof record.real !== "string" || !isAbsolute(record.real))) return undefined;
 	const env: Record<string, string> = {};
@@ -136,7 +161,7 @@ export function parseCloudClaudeShellRequest(
 		else dropped.push(name.slice(0, 64));
 	}
 	return {
-		cmd: record.cmd,
+		...call,
 		cwd: record.cwd,
 		env,
 		dropped,
@@ -332,7 +357,7 @@ export class CloudClaudeHomeShell {
 		return opening;
 	}
 
-	async #reviewed(request: { cmd: string; cwd: string }, signal: AbortSignal): Promise<string | undefined> {
+	async #reviewed(request: CloudClaudeBashCall & { cwd: string }, signal: AbortSignal): Promise<string | undefined> {
 		if (!this.#review) return undefined;
 		const action = cloudClaudeShellAction(
 			this.#review.machine,
@@ -354,13 +379,13 @@ export class CloudClaudeHomeShell {
 
 	#picture(
 		call: { readonly path: string; readonly prompt: string },
-		request: { cmd: string; cwd: string },
+		request: CloudClaudeBashCall & { cwd: string },
 		signal: AbortSignal,
 	): Promise<ClaudePictureOutcome> {
 		const pictures = this.#pictures as CloudClaudePictures;
 		return runClaudePictureCommand({
 			call,
-			command: cloudClaudeInvocationCommand(request.cmd).command,
+			command: cloudClaudeCallCommand(request).command,
 			cwd: request.cwd,
 			machine: this.#review?.machine ?? { id: this.#machineId, name: this.#machineId },
 			...(this.#review ? { review: this.#review.gate } : {}),
@@ -448,6 +473,7 @@ export class CloudClaudeHomeShell {
 		const onRunAbort = (): void => askedController.abort(this.#signal.reason);
 		const onSocketClose = (): void => askedController.abort();
 		let onDrop: (() => void) | undefined;
+		let order: CloudExecProcessOrder | undefined;
 		try {
 			const line = await firstLine(socket, this.#signal);
 			if (line === undefined && (socket.destroyed || this.#signal.aborted)) {
@@ -482,7 +508,7 @@ export class CloudClaudeHomeShell {
 				return;
 			}
 			const picture = this.#pictures
-				? cloudClaudePictureCall(cloudClaudeInvocationCommand(request.cmd).command, request.cwd)
+				? cloudClaudePictureCall(cloudClaudeCallCommand(request).command, request.cwd)
 				: undefined;
 			if (picture) {
 				this.counts.pictures += 1;
@@ -529,6 +555,11 @@ export class CloudClaudeHomeShell {
 			let overflowed = false;
 			const overflowController = new AbortController();
 			let wake: (() => void) | undefined;
+			order = cloudExecProcessOrder((event) => {
+				events.push(event);
+				wake?.();
+			});
+			const ordered = order;
 			channel.processes.set(processId, (message) => {
 				if (overflowed) return;
 				if (message.method === "process/output") {
@@ -545,15 +576,14 @@ export class CloudClaudeHomeShell {
 					}
 					eventBytes += size;
 				}
-				events.push(message);
-				wake?.();
+				ordered.take(message);
 			});
 			const started = await call(
 				channel,
 				"process/start",
 				{
 					processId,
-					argv: ["/bin/bash", "-c", request.cmd],
+					argv: ["/bin/bash", ...cloudClaudeBashArguments(request)],
 					cwd: `file://${encodeURI(request.cwd)}`,
 					env: { ...this.#baseEnv, ...request.env },
 					tty: false,
@@ -630,14 +660,18 @@ export class CloudClaudeHomeShell {
 						if (!overflowed) dropped = true;
 					}
 				} else if (message.method === "process/exited") {
-					if (typeof params.exitCode === "number") exitCode = params.exitCode;
+					exitCode = exitCodeOf(params);
 				} else if (message.method === "process/closed") {
 					if (message.lost) {
 						this.counts.lost += 1;
 						fail(CLOUD_CLAUDE_SHELL_LOST, 255);
 						return;
 					}
-					send({ x: exitCode ?? 255 });
+					if (exitCode === undefined) {
+						fail(CLOUD_CLAUDE_SHELL_EXIT_UNKNOWN, 255);
+						return;
+					}
+					send({ x: exitCode });
 					socket.end();
 					return;
 				}
@@ -649,9 +683,16 @@ export class CloudClaudeHomeShell {
 			socket.removeListener("close", onSocketClose);
 			if (onDrop) askedController.signal.removeEventListener("abort", onDrop);
 			if (processId) channel?.processes.delete(processId);
+			order?.stop();
 			this.#sockets.delete(socket);
 		}
 	}
+}
+
+function exitCodeOf({ exitCode }: Record<string, unknown>): number | undefined {
+	return Number.isInteger(exitCode) && (exitCode as number) >= 0 && (exitCode as number) < 256
+		? (exitCode as number)
+		: undefined;
 }
 
 function call(
@@ -719,7 +760,7 @@ async function quiet(
 	const done = new Promise<void>((resolve) => {
 		closed = resolve;
 	});
-	channel.processes.set(processId, (message) => {
+	const order = cloudExecProcessOrder((message) => {
 		const params = (message.params ?? {}) as Record<string, unknown>;
 		if (message.method === "process/output" && params.stream !== "stderr" && typeof params.chunk === "string") {
 			if (overflow) return;
@@ -732,12 +773,13 @@ async function quiet(
 				return;
 			}
 			out.push(decoded);
-		} else if (message.method === "process/exited" && typeof params.exitCode === "number") exitCode = params.exitCode;
+		} else if (message.method === "process/exited") exitCode = exitCodeOf(params);
 		else if (message.method === "process/closed") {
 			lost = message.lost === true;
 			closed();
 		}
 	});
+	channel.processes.set(processId, (message) => order.take(message));
 	const deadlineAt = performance.now() + PICTURE_PLACE_MS;
 	const remainingMs = () => Math.max(0, Math.ceil(deadlineAt - performance.now()));
 	try {
@@ -774,6 +816,7 @@ async function quiet(
 		}
 		return lost ? undefined : { code: exitCode, out: Buffer.concat(out).toString("utf8") };
 	} finally {
+		order.stop();
 		channel.processes.delete(processId);
 	}
 }

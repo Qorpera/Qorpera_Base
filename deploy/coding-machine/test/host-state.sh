@@ -1,12 +1,3 @@
-# What a test machine looks like, for the image proofs (test/prove-coding-image.sh, and
-# ../code-host/test/prove-code-host-image.sh), sourced after they set WORK (a private directory), POOL (the storage
-# pool their machines use) and fail. `snapshot <name>` lists the test machine's modules, sysctls, nft ruleset, links
-# and LXD state into $WORK; `compare <a> <b>` fails when anything differs between two of them, leaving out what
-# other runs on the test machine change meanwhile: Docker's tables, chains, rules, links and addresses, the sysctls
-# of links that come and go, the sysctls that changed on their own between the snapshots "calibrate" and "before",
-# LXD projects that come and go (a proof checks its own are gone), and storage pools other than POOL that come and go
-# (a proof makes none).
-
 # LXD's state, one line per thing, each led by its project ("-" for storage pools, which have none).
 lxd_state() {
 	local kind
@@ -50,9 +41,9 @@ ma, mb = set(lines(a, "modules")), set(lines(b, "modules"))
 report("modules", ma - mb, mb - ma)
 
 # Sysctls: the same keys and values, but for counters, keys that changed on their own between "calibrate" and
-# "before", and the keys of links that are not there in both.
+# "before", and the keys of links that are not there in both. ZFS' memory statistics (kernel.spl.kmem) are counters.
 VOLATILE = re.compile(r"^(kernel\.random\.|fs\.(dentry-state|file-nr|inode-nr|inode-state|aio-nr|quota\.)|"
-                      r"kernel\.(ns_last_pid|pty\.nr|perf_event_max_sample_rate|hung_task_detect_count)|"
+                      r"kernel\.(spl\.kmem\.|ns_last_pid|pty\.nr|perf_event_max_sample_rate|hung_task_detect_count)|"
                       r"net\.netfilter\.nf_conntrack_count)")
 LINK = re.compile(r"^net\.ipv[46]\.(conf|neigh)\.([^.]+)\.")
 def sysctls(name):
@@ -103,15 +94,16 @@ def nft(name):
 na, nb = nft(a), nft(b)
 report("nft rules", list((na - nb).elements()), list((nb - na).elements()))
 
-# Links: the same, but Docker's and the veths of containers.
-OTHERS = re.compile(r"^(veth|br-|docker)")
+# Links: the same, but Docker's, the veths of containers and the taps of virtual machines.
+OTHERS = re.compile(r"^(veth|br-|docker|tap)")
 la = {l for l in lines(a, "links") if not OTHERS.match(l)}
 lb = {l for l in lines(b, "links") if not OTHERS.match(l)}
 report("links", la - lb, lb - la)
 
 # LXD: the same projects, managed networks, pools, profiles, instances, images and volumes, but in projects that are
 # not there in both (other runs', and this run's, which the run checks are gone), and pools other runs make or
-# remove meanwhile (the run's own pool stays as it was).
+# remove meanwhile (the run's own pool stays as it was). Instances, images and volumes count in the default project
+# only: the others are other runs'.
 xa, xb = set(lines(a, "lxd")), set(lines(b, "lxd"))
 def named(entries, kind, field):
     return {f[field] for e in entries if (f := e.split("\t"))[1:2] == [kind]}
@@ -119,7 +111,7 @@ steady = (named(xa, "project", 0) & named(xb, "project", 0)) | {"-"}
 coming = (named(xa, "pool", 2) ^ named(xb, "pool", 2)) - {pool}
 def kept(entry):
     f = entry.split("\t")
-    return f[0] in steady and not (f[1] == "pool" and f[2] in coming)
+    return f[0] in steady and not (f[1] == "pool" and f[2] in coming) and not (f[1] == "listed" and f[0] != "default")
 report("LXD state", {e for e in xa - xb if kept(e)}, {e for e in xb - xa if kept(e)})
 if passing := named(xa, "project", 0) ^ named(xb, "project", 0):
     print(f"(LXD projects in only one of {a} and {b}, left out: {', '.join(sorted(passing))})")

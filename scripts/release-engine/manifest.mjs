@@ -212,10 +212,10 @@ export function validateReleaseManifest(manifest) {
 
 	assertExactKeys(
 		manifest.components,
-		["vaultChanged", "executorChanged", "sharedExecutionChanged"],
+		["vaultChanged", "executorChanged", "sharedExecutionChanged", "machineImagesChanged"],
 		"components",
 	);
-	for (const key of ["vaultChanged", "executorChanged", "sharedExecutionChanged"]) {
+	for (const key of ["vaultChanged", "executorChanged", "sharedExecutionChanged", "machineImagesChanged"]) {
 		assertCondition(typeof manifest.components[key] === "boolean", `components.${key} must be boolean`);
 	}
 	return manifest;
@@ -271,6 +271,7 @@ export function createReleaseManifest({
 			vaultChanged: plan.changedComponents.vault,
 			executorChanged: plan.changedComponents.executor,
 			sharedExecutionChanged: plan.changedComponents.sharedExecution,
+			machineImagesChanged: plan.changedComponents.machineImages,
 		},
 	};
 	return validateReleaseManifest(manifest);

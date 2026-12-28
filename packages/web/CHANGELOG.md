@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- A member's turn in an interface session waits on their own ChatGPT login at its usage limit instead of failing (Jonas, 23 Nov 2026: "yes to all five, build it"; `waitingOnUsage`, `qorpera_surface_session_continue`, migration `20260930873000`), and goes on by itself after the reset. That member sees the usage card ("Out of usage until …") in the session panel and the app workbench (`app/views/surface-usage-card.ts`), with Continue only when another of their own logins has room. Everyone else reads "Waiting for usage to reset" and sees that member's face in amber on the session's figure in the rail and on their last message, with no button. Every place that lists sessions says "Waiting" in place of "Working" (`app/surface-usage.ts`), in English and Danish.
 - A coding or Interface session that Claude's safety rules stopped says so, and to word the task differently or choose another model (`ui/run-failure.ts`, code `CODING_CLAUDE_DECLINED`), in English and Danish.
 - A routine paused because Claude refused its runs says why: the organisation does not allow the model, the API key can't use it, or the organisation's settings stop Claude (`app/views/agent-routines.ts`, `app/views/execution-notices.ts`, `cloud/routines.ts`, `cloud/member-notifications.ts`, field `refusal`), in English and Danish.
 - The app works with a database that offers Opus 5.5 and with one that offers 5.6 (`cloud/session-model.ts`): the menu shows the one the database names.

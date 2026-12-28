@@ -1,0 +1,11 @@
+{
+  "schema": "qorpera.machine-images/v1",
+  "coding": {
+    "imageFingerprint": "7d6cf03c0d576356dbcde3af9016e7c47a151d6eb1ad7564c94500209e53aa60",
+    "codexSha256": "1ecbc9377a0421604f2bb354ec92cda8d028527fd3997e26204c8fe1f1036e42"
+  },
+  "company": {
+    "imageFingerprint": "137bcb117e3f084d2c4c815a94bb0253310fe79c89503187e332cdcd93b099a2",
+    "codexSha256": "1ecbc9377a0421604f2bb354ec92cda8d028527fd3997e26204c8fe1f1036e42"
+  }
+}

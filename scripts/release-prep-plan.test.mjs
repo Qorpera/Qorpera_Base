@@ -15,6 +15,7 @@ test("isReleaseDerivedOnly accepts strictly derived bundle files and docs", () =
 			"packages/runtime/src/cloud-runtime-bundle.generated.ts",
 			"deploy/first-node/native-codex/runtime-bundle-manifest.json",
 			"deploy/first-node/native-codex/guest-package-manifest.json",
+			"deploy/first-node/native-codex/machine-images.json",
 			"supabase/migrations/20260929027099_runtime_bundle_activation_v270.sql",
 			"packages/runtime/CHANGELOG.md",
 		]),
@@ -210,6 +211,18 @@ test("folder-service and runner-orchestrator code/surface changes trigger node r
 		const plan = buildReleasePrepPlan(classification, { thinRuntimeEnabled: true });
 		assert.equal(plan.needsNodeRelease, true, file);
 	}
+});
+
+test("a newly named machine image makes a runtime release whose plan names the images, and keeps the fast release-check path", () => {
+	const files = [
+		"deploy/first-node/native-codex/machine-images.json",
+		"supabase/migrations/20260929031299_runtime_bundle_activation_v312.sql",
+	];
+	assert.equal(isReleaseDerivedOnly(files), true);
+	const plan = buildReleasePrepPlan(classifyReleaseDiff(files), { thinRuntimeEnabled: true });
+	assert.equal(plan.mode, "thin-runtime");
+	assert.equal(plan.changedComponents.machineImages, true);
+	assert.equal(buildReleasePrepPlan(classifyReleaseDiff(files.slice(1))).changedComponents.machineImages, false);
 });
 
 test("parseCliArgs rejects missing values, flag-like values, and unknown flags", () => {

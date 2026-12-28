@@ -1,9 +1,10 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	CLOUD_CLAUDE_SHELL_ENVIRONMENT,
+	CLOUD_CLAUDE_SHELL_EXIT_UNKNOWN,
 	CLOUD_CLAUDE_SHELL_LOST,
 	type CloudClaudeHomeChannel,
 	CloudClaudeHomeShell,
@@ -473,6 +474,173 @@ it("hashes only a readable file of a picture's size at the place, and answers an
 	expect(script).toContain('[ -f "$t" ] && [ -r "$t" ]');
 	expect(script).toContain(`-le ${CLAUDE_PICTURE_MAX_BYTES} ]`);
 	expect(made).toBe(0);
+	await shell.close();
+});
+
+const [, ...HANDED_OVER] = JSON.parse(
+	readFileSync(join(import.meta.dirname, "fixtures/claude-code-2.1.358-pgrep-arguments.json"), "utf8"),
+) as string[];
+const handedOver = (text: string) => ({
+	options: [HANDED_OVER[0]],
+	cmd: HANDED_OVER[2],
+	args: [HANDED_OVER[3], text],
+	cwd: "/company",
+	env: {},
+});
+
+it("starts a command handed over as bash's argument with every argument, and only after its review", async () => {
+	const home = fakeHome(exited);
+	const summaries: string[] = [];
+	const { shell } = await shellWith(home.channel, {
+		review: {
+			gate: {
+				check: async (action) => {
+					summaries.push(action.summary);
+					return action.summary.includes("pkill") ? { run: false, text: "REVIEW_DENIED: no." } : { run: true };
+				},
+			},
+			machine: { id: MACHINE, name: "studio" },
+		},
+	});
+	const refused = await command(shell.socketPath, handedOver(asClaudeCode("pkill -f server")));
+	expect(refused).toEqual({ out: "", err: "REVIEW_DENIED: no.\n", code: 126 });
+	expect(home.opened).toEqual([]);
+	expect((await command(shell.socketPath, handedOver(HANDED_OVER[4] as string))).code).toBe(0);
+	expect(summaries).toEqual(["pkill -f server", "touch /company/repo/x; pgrep -f no-such-7799; echo code=$?"]);
+	const start = home.sent.find((message) => message.method === "process/start") as { params: { argv: string[] } };
+	expect(start.params.argv).toEqual(["/bin/bash", ...HANDED_OVER]);
+	for (const bad of [
+		{ args: "x" },
+		{ args: [1] },
+		{ options: ["a\0b"] },
+		{ options: ["--"] },
+		{ options: ["-c", "x"] },
+	])
+		expect((await command(shell.socketPath, { cmd: "true", cwd: "/company", env: {}, ...bad })).code).toBe(126);
+	await shell.close();
+});
+
+it("makes a picture whose words name pgrep, which Claude Code hands over as bash's argument", async () => {
+	const home = pictureHome();
+	const asked: string[] = [];
+	const { shell } = await shellWith(home.channel, {
+		pictures: {
+			make: async (input) => {
+				asked.push(input.prompt);
+				return { png: PNG };
+			},
+		},
+	});
+	const made = await command(shell.socketPath, handedOver(asClaudeCode("picture /company/a.png 'a pgrep poster'")));
+	expect(made.code).toBe(0);
+	expect(asked).toEqual(["a pgrep poster"]);
+	expect(shell.counts).toMatchObject({ picturesSaved: 1, commands: 0 });
+	await shell.close();
+});
+
+it("knows a picture command in every form Claude Code gives it, and runs none on the machine", async () => {
+	const calls = JSON.parse(
+		readFileSync(join(import.meta.dirname, "fixtures/claude-code-2.1.358-shell-calls.json"), "utf8"),
+	) as { name: string; calls: string[][] }[];
+	const cmd = (name: string) => calls.find((call) => call.name === name)?.calls[0]?.at(-1) as string;
+	const home = pictureHome();
+	const asked: string[] = [];
+	const { shell } = await shellWith(home.channel, {
+		pictures: {
+			make: async (input) => {
+				asked.push(input.prompt);
+				return { png: PNG };
+			},
+		},
+	});
+	const refused = await command(shell.socketPath, { cmd: cmd("picture-refused"), cwd: "/company", env: {} });
+	expect(refused).toEqual({ out: "", err: `${CLAUDE_PICTURE_USAGE}\n`, code: 2 });
+	expect(home.opened).toEqual([]);
+	const made = await command(shell.socketPath, { cmd: cmd("picture-less-than"), cwd: "/company", env: {} });
+	expect(made.code).toBe(0);
+	expect(asked).toEqual(['a sign that says "x < y"']);
+	expect(shell.counts).toMatchObject({ picturesSaved: 1, commands: 0 });
+	await shell.close();
+});
+
+type Said = readonly [method: "output" | "exited" | "closed", params: Record<string, unknown>];
+const said = (text: string, seq: number, stream = "stdout"): Said => [
+	"output",
+	{ seq, stream, chunk: Buffer.from(text).toString("base64") },
+];
+const saying = (events: readonly Said[], then?: () => void) =>
+	fakeHome((message, send) => {
+		if (message.method !== "process/start") return;
+		const { processId } = message.params as { processId: string };
+		send({ id: message.id, result: {} });
+		for (const [method, params] of events) send({ method: `process/${method}`, params: { processId, ...params } });
+		then?.();
+	});
+const TRUE = { cmd: "true", cwd: "/company", env: {} };
+
+it("answers with the command's own exit code and its output in order, however the machine's events arrive", async () => {
+	for (const events of [
+		[said("a", 1), said("b", 2), ["closed", { seq: 4 }], ["exited", { seq: 3, exitCode: 63 }]],
+		[said("b", 2), ["closed", { seq: 4 }], said("a", 1), ["exited", { seq: 3, exitCode: 63 }]],
+		[["exited", { seq: 2, exitCode: 63 }], said("b", 3), ["closed", { seq: 4 }], said("a", 1)],
+		[said("a", 1), said("b", 2), ["closed", {}], ["exited", { exitCode: 63 }]],
+	] as const) {
+		const { shell } = await shellWith(saying(events).channel);
+		expect(await command(shell.socketPath, TRUE)).toEqual({ out: "ab", err: "", code: 63 });
+		await shell.close();
+	}
+});
+
+it("says the connection was lost when it ends between the command's end and its exit code", async () => {
+	const home = saying([said("a", 1), ["closed", { seq: 3 }]], () => setTimeout(() => home.drop(), 20));
+	const { shell } = await shellWith(home.channel);
+	expect(await command(shell.socketPath, TRUE)).toEqual({
+		out: "a",
+		err: `${CLOUD_CLAUDE_SHELL_LOST}\n`,
+		code: 255,
+	});
+	expect(shell.counts.lost).toBe(1);
+	await shell.close();
+});
+
+it("says so when the exit code never comes or is none, never as the command's own", async () => {
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+	try {
+		for (const events of [
+			[said("a", 1), ["closed", { seq: 3 }]],
+			[said("a", 1), ["exited", { seq: 2, exitCode: -1 }], ["closed", { seq: 3 }]],
+		] as const) {
+			const { shell } = await shellWith(saying(events).channel);
+			let answer: Awaited<ReturnType<typeof command>> | undefined;
+			void command(shell.socketPath, TRUE).then((result) => {
+				answer = result;
+			});
+			for (let step = 0; step < 400 && !answer; step += 1) {
+				await new Promise<void>((resolve) => setImmediate(resolve));
+				await vi.advanceTimersByTimeAsync(50);
+			}
+			expect(answer).toEqual({ out: "a", err: `${CLOUD_CLAUDE_SHELL_EXIT_UNKNOWN}\n`, code: 255 });
+			await shell.close();
+		}
+	} finally {
+		vi.useRealTimers();
+	}
+});
+
+it("finds a picture's place when the machine says closed before exited", async () => {
+	const home = fakeHome((message, send) => {
+		if (message.method === "fs/writeFile") send({ id: message.id, result: {} });
+		if (message.method !== "process/start") return;
+		const { processId, argv } = message.params as { processId: string; argv: string[] };
+		send({ id: message.id, result: {} });
+		const chunk = Buffer.from(`- ${argv[4]}`).toString("base64");
+		send({ method: "process/output", params: { processId, seq: 1, stream: "stdout", chunk } });
+		send({ method: "process/closed", params: { processId, seq: 3 } });
+		setTimeout(() => send({ method: "process/exited", params: { processId, seq: 2, exitCode: 0 } }), 20);
+	});
+	const { shell } = await shellWith(home.channel, { pictures: { make: async () => ({ png: PNG }) } });
+	const made = await command(shell.socketPath, { ...TRUE, cmd: asClaudeCode("picture /company/a.png red") });
+	expect(made.code).toBe(0);
 	await shell.close();
 });
 

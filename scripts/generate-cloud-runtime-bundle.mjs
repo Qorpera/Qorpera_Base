@@ -4,6 +4,7 @@ import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { CLOUD_RUNTIME_MODEL_POLICY } from "../packages/runtime/src/cloud-runtime-policy.ts";
+import { assertMachineImageCodex } from "./machine-image-codex.mjs";
 import { runtimeEmbeddedAssetPaths } from "./runtime-assets-plugin.mjs";
 
 const repository = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -418,8 +419,13 @@ export async function generateCloudRuntimeBundle(check = false, root = repositor
 	return bundle;
 }
 
+export async function releaseCloudRuntimeBundle(check = false, root = repository) {
+	await assertMachineImageCodex(root);
+	return generateCloudRuntimeBundle(check, root);
+}
+
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
 	if (process.argv.slice(2).some((arg) => arg !== "--check")) throw new Error("Usage: generate-cloud-runtime-bundle.mjs [--check]");
-	const bundle = await generateCloudRuntimeBundle(process.argv.includes("--check"));
+	const bundle = await releaseCloudRuntimeBundle(process.argv.includes("--check"));
 	console.log(`Runtime bundle ${bundle.sha256}: ${process.argv.includes("--check") ? "verified" : "generated"}`);
 }

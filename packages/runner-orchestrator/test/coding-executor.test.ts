@@ -34,6 +34,7 @@ import {
 	parseCodingTurnState,
 	prepareUnfinished,
 	publicationUnfinished,
+	SHELL_REFUSED,
 	TURN_START_UNFINISHED,
 	withinBytes,
 } from "../src/coding-executor.ts";
@@ -324,6 +325,38 @@ describe("the coding executor over a session turn", () => {
 		expect(w.world.calls.filter((c) => c.method === "qorpera_record_coding_progress").at(-1)?.args.p_phase).toBe(
 			"publishing",
 		);
+	});
+
+	it("a turn whose shell was refused for the image's Codex says so before its own report, whether it finished or asked", async () => {
+		for (const [submission, outcome] of [
+			[{ kind: "finish", summary: "Built and tested", headSha }, "succeeded"],
+			[{ kind: "ask", summary: "Blocked", question: "Which price?", options: [] }, "blocked"],
+		] as const) {
+			for (const refused of [true, false]) {
+				const w = world();
+				const shellRefused = vi.fn(() => refused);
+				Object.assign(w.host, { shellRefused });
+				const control = withHook(
+					w.control,
+					endTurnOnPoll(w.world, "completed", {
+						schema: "qorpera.coding-submission/v1",
+						workerId: w.world.claim.workerId,
+						sequence: 1,
+						state: "submitted",
+						operationKey: "done",
+						...submission,
+					}),
+				);
+				await new CloudCodingExecutor({ control, host: w.host, owner: "exec-test", turnPollMs: 1 }).runOnce(
+					new AbortController().signal,
+				);
+				expect(shellRefused).toHaveBeenCalledWith(expect.objectContaining({ sequence: 1 }));
+				expect(w.world.calls.find((c) => c.method === "qorpera_complete_coding_turn")!.args).toMatchObject({
+					p_outcome: outcome,
+					p_summary: refused ? `${SHELL_REFUSED}\n\n${submission.summary}` : submission.summary,
+				});
+			}
+		}
 	});
 
 	it("a publication refused for a secret value fails the turn with what to change, and leaves the session attached", async () => {
