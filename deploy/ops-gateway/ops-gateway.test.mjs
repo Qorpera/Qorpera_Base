@@ -470,7 +470,7 @@ test("end-to-end gateway: passkey enrollment, recovery codes, CORS/CSRF, scoped 
 				const joined = argv.join(" ");
 				if (joined.includes("InvocationID")) {
 					assert.match(joined, /_SYSTEMD_INVOCATION_ID=\$i" PRIORITY=3 /);
-					if (node.name !== "node01") throw new Error("journal unreadable");
+					if (node.name !== "node01") throw new Error("journal unreadable: token=abcdef123456");
 					return {
 						stdout: [
 							{ event: "operator-notice", code: "CODING_CODEX_NOT_PINNED", imageFingerprint: "a".repeat(64), text: "Build a coding image." },
@@ -749,6 +749,9 @@ test("end-to-end gateway: passkey enrollment, recovery codes, CORS/CSRF, scoped 
 				text: "Build a coding image.",
 			},
 		]);
+		assert.equal(overview.nodes.node02.ok, true);
+		assert.deepEqual(overview.nodes.node02.notices, []);
+		assert.equal(overview.nodes.node02.noticesError, "journal unreadable: token=[REDACTED]");
 		assert.equal(overview.databases["db-primary"].activeRuntimeBundle.version, 290);
 
 		const svcRes = await fetch(`${baseUrl}/v1/nodes/node01/services`, {

@@ -72,9 +72,10 @@ images built again. v305 raised it with an old coding image, and Claude's coding
 `npm run check:runtime-bundle` and every check run with `QORPERA_ENFORCE_RUNTIME_BUNDLE=1` refuse while either
 `codexSha256` differs from `linux-x64-artifact.json`. A feature PR may raise the pin before the images exist; the
 release may not be cut. Change the file only for an image that is installed, or that this release installs. The check
-reads the file, not the nodes: whether the named image is the one installed is for the cut's own checks. An executor
-that meets another Codex says so in the ops gateway's fleet overview (`operator-notice`), and the turn's report says
-that its command line did not work.
+reads the file, not the nodes: whether the named image is the one installed is for the cut's own checks. A coding
+machine with another Codex shows in the ops gateway's fleet overview (`operator-notice`), and the coding turn's report
+says that its command line did not work. A company machine with another Codex gives no notice: its agent is told
+`HOME_OUTDATED`.
 
 ## Release branches
 

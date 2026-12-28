@@ -1,23 +1,4 @@
 #!/usr/bin/env bash
-# The coding machine image, checked from inside a machine made from it (5f), as root. test/prove-coding-image.sh makes
-# that machine in a throwaway project on a test machine and pushes this in; never run it anywhere else. It sets up one
-# session the way the guest agent (5g) will, with a plain folder standing in for the folder program's mount, and runs
-# that session's commands as 5g's units will (its uid, its slice, ProtectProc=invisible, PrivateIPC=yes, /company
-# bound), then checks:
-# - the machine: no /dev/lxd, its root grown to the disk, its network and name without cloud-init, the self-updates
-#   masked, the pinned tools;
-# - the session: its user in the sudo group, NOPASSWD sudo, its rootless Docker daemon started on first
-#   use, compose running a two-service app (a build, a published port, /company bound into a container), stdin closed
-#   half-way through the socket, container limits, `sudo docker` reaching the system daemon (which leaves the
-#   FORWARD policy at ACCEPT), Chromium with its
-#   sandbox, tmux, the pinned git, and the toolbox and languages of the contract's 2026-10-14 amendment (items 7 and
-#   11): TypeScript (tsc, tsx, node), C and C++ (gcc, clang), Ruby, Python with uv, mise installing a language in the
-#   user's home, LibreOffice converting a document, and sqlite3, zip and unzip;
-# - a repository's checks and site (own code storage, steps 3 and 4): the executor's own clean copy, collect and drop
-#   (QORPERA_PROOF_SCRIPTS, printed by test/code-checks-scripts.mjs), run as the session's commands are, on a
-#   repository's storage in the session's /company; and step 5's: links from the root taken only while the host says
-#   QORPERA_SITE_ROOT_LINKS=allowed, and a site drill's folder said not to be there;
-# Prints PASS lines (and TIME lines: each tool's first and second install), then ALL PASSED.
 set -euo pipefail
 
 W32=${QORPERA_PROOF_WORKER32:-0123456789abcdef0123456789abcdef}
@@ -342,7 +323,8 @@ mkdir -p dist/css dist/.cache
 printf '<h1>Proof</h1>\n' >dist/index.html
 printf 'body { color: #333; }\n' >dist/css/app.css
 printf 'hidden\n' >dist/.cache/x.js
-printf 'not served\n' >dist/notes.md
+printf 'plain text\n' >dist/notes.md
+printf 'not served\n' >dist/data.bin
 ln -s index.html dist/link.html
 SH
 git -C "$SOURCE" init -q -b main
