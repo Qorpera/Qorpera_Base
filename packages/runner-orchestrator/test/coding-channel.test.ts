@@ -525,4 +525,91 @@ describe("maskCodingChannelExecLines", () => {
 		expect(collected).toHaveLength(1026);
 		expect(collected.some((m) => m.method === "process/output")).toBe(false);
 	});
+
+	describe("the end of a process", () => {
+		const secret = "made-up-secret-0123456789";
+		const output = (seq: number, text: string, stream = "stdout") => ({
+			method: "process/output",
+			params: { processId: "p1", seq, stream, chunk: Buffer.from(text).toString("base64") },
+		});
+		const exited = (seq: number) => ({ method: "process/exited", params: { processId: "p1", seq, exitCode: 0 } });
+		const closed = (seq: number) => ({ method: "process/closed", params: { processId: "p1", seq } });
+		interface Event {
+			method: string;
+			params: { stream?: string; chunk?: string };
+		}
+		const said = (events: readonly Event[], stream = "stdout"): string =>
+			Buffer.concat(
+				events
+					.filter((event) => event.method === "process/output" && event.params.stream === stream)
+					.map((event) => Buffer.from(event.params.chunk ?? "", "base64")),
+			).toString("utf8");
+		const whileOpen = async (sent: readonly object[]): Promise<Event[]> => {
+			const mask = new CodingSecretMask([secret]);
+			const events: Event[] = [];
+			let endChannel = (): void => undefined;
+			const channelEnd = new Promise<void>((resolve) => {
+				endChannel = resolve;
+			});
+			let taken = (): void => undefined;
+			const allTaken = new Promise<void>((resolve) => {
+				taken = resolve;
+			});
+			const reading = (async () => {
+				for await (const line of maskCodingChannelExecLines(
+					(async function* () {
+						for (const event of sent) yield JSON.stringify(event);
+						taken();
+						await channelEnd;
+					})(),
+					() => mask.stream(),
+				))
+					events.push(JSON.parse(line) as Event);
+			})();
+			await allTaken;
+			const seen = [...events];
+			endChannel();
+			await reading;
+			return seen;
+		};
+
+		it("masks a secret whose rest is written after the process exited", async () => {
+			for (let cut = 1; cut < secret.length; cut += 1) {
+				const events = await whileOpen([
+					output(1, `key=${secret.slice(0, cut)}`),
+					exited(2),
+					output(3, `${secret.slice(cut)} end`),
+					closed(4),
+				]);
+				expect(said(events)).toBe("key=*** end");
+			}
+		});
+
+		it("masks a secret whose rest was numbered before the exit and arrives after it", async () => {
+			const events = await whileOpen([
+				output(1, secret.slice(0, 9)),
+				output(2, secret.slice(0, 12), "stderr"),
+				exited(5),
+				output(3, secret.slice(9)),
+				output(4, secret.slice(12), "stderr"),
+				closed(6),
+			]);
+			expect(said(events)).toBe("***");
+			expect(said(events, "stderr")).toBe("***");
+		});
+
+		it("sends the bytes it held back before closed, while the channel stays open", async () => {
+			const late = await whileOpen([output(1, "a"), exited(2), output(3, "end made-up"), closed(4)]);
+			expect(said(late)).toBe("aend made-up");
+			expect(late.at(-1)?.method).toBe("process/closed");
+			const closedFirst = await whileOpen([output(1, "end made-up"), closed(3), exited(2)]);
+			expect(said(closedFirst)).toBe("end made-up");
+			expect(closedFirst.map((event) => event.method)).toEqual([
+				"process/output",
+				"process/output",
+				"process/closed",
+				"process/exited",
+			]);
+		});
+	});
 });
