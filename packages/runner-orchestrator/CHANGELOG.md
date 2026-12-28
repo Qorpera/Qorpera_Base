@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- A coding session's secret stays masked when a command prints it in two pieces around its exit (`coding-channel-proxy.ts`). `maskCodingChannelExecLines` ended a process's masks at `process/exited`, but output follows it: late, or from a child that still writes. Only `process/closed`, which Codex sends after the last output, ends them now.
 - A coding turn of a member without their own account can create its payer on the company's shared account (migration `20260930994000_coding_company_payer_kind.sql`, SQL test `1465`): `qorpera_surface_resolve_coding_provider_binding` stored the sponsor kind `company_connection`, which the table refuses (23514). It now stores `company_api_billing` for an API key and `company_service_account` for any other account, and reuses a payer of either company kind. A member's login held under that payer's client id is refused.
 - Connected website builds check the repository and use a clean checkout for each preview revision. This prevents untracked files or cached output from a previous edit appearing in a preview.
 - A website whose publish target is `github_pr` or `github_push` publishes to GitHub instead of Qorpera Edge (`surface-code-host-worker.ts`, `surface-worker-loop.ts`, `orchestrator-surface-wire.ts`, `deploy/coding-worker/executor.ts`, migration `20260930965000_external_host_cloudflare_proxy_and_site_access.sql`): a pull request from a release branch, or a push to the default branch, and a clear failure when GitHub refuses a push to a protected branch. Ported from #2600.
