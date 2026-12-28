@@ -2603,8 +2603,8 @@ sign-in of the same account (26 December, what follows, item 8).
    slots, at most four, are kept for conversations. Work that waits for a new
    sign-in holds none, and may go past the cap for a while when it comes back.
 7. **Off by default.** It is open only while the active release's model policy
-   declares `claudeEngine: "conversation"`. No release does. The engine is the
-   next amendment's. A conversation that ran on Claude stays refused
+   declares `claudeEngine: "conversation"`. Release v312 is the first that does,
+   for the members on the sign-in list. The engine is the next amendment's. A conversation that ran on Claude stays refused
    when a later release takes the declaration away, until its member picks
    another model. Runs already at work finish.
 
