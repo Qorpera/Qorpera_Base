@@ -59,7 +59,7 @@ begin
 		'p_tool_catalog_text', '{"type":"namespace","name":"qorpera","description":"Fixture","tools":[{"type":"function","name":"read_document","description":"Read","inputSchema":{"type":"object","additionalProperties":false}}]}',
 		'p_context_sha256', repeat('c', 64), 'p_context_bytes', 10));
 end $$;
-create function pg_temp.cus_start(p_run uuid) returns jsonb language plpgsql as $$
+create function pg_temp.cus_slot(p_run uuid) returns jsonb language plpgsql as $$
 declare v_claim jsonb := pg_temp.cus_claim(p_run); v_allocation uuid := extensions.gen_random_uuid(); v_runner jsonb;
 	v_identity jsonb; v_assignment jsonb; v_started jsonb; v_binding jsonb; v_run public.qorpera_execution_runs;
 begin
@@ -98,20 +98,39 @@ begin
 		'credentialCapsuleId', v_started #>> '{native_authority,credential_capsule_id}', 'computeIdentityId', v_run.compute_identity_id,
 		'provider', v_run.model_provider, 'nativeHarness', public.qorpera_native_harness_for(v_run.model_provider),
 		'model', v_run.model_id);
-	v_started := pg_temp.cis_broker(format('select public.%s(''12680000-0000-4000-8000-000000000040'', repeat(''c'', 64), %L%s)',
-		case when v_run.gemini_model is not null then 'qorpera_open_gemini_key_for_run'
-			when v_run.model_provider = 'anthropic' then 'qorpera_open_claude_login_for_run' else 'qorpera_issue_model_login' end,
-		v_binding - array['provider', 'nativeHarness', 'model'],
-		case when v_run.gemini_model is null and v_run.model_provider = 'openai' then ', null, false' else '' end));
-	perform pg_temp.base_assert(v_started ->> 'error' is null and coalesce(v_started ->> 'state', 'open') <> 'refused',
-		'the vault opens the payer''s login for the run: ' || v_started::text);
-	perform pg_temp.cus_begin(v_binding);
 	perform set_config('qorpera_test.cus_allocation', v_allocation::text, true);
 	return v_binding;
 end $$;
+create function pg_temp.cus_open(p_binding jsonb) returns jsonb language plpgsql as $$
+declare v_run public.qorpera_execution_runs;
+begin
+	select * into strict v_run from public.qorpera_execution_runs where id = (p_binding ->> 'runId')::uuid;
+	return pg_temp.cis_broker(format('select public.%s(''12680000-0000-4000-8000-000000000040'', repeat(''c'', 64), %L%s)',
+		case when v_run.gemini_model is not null then 'qorpera_open_gemini_key_for_run'
+			when v_run.model_provider = 'anthropic' then 'qorpera_open_claude_login_for_run' else 'qorpera_issue_model_login' end,
+		p_binding - array['provider', 'nativeHarness', 'model'],
+		case when v_run.gemini_model is null and v_run.model_provider = 'openai' then ', null, false' else '' end));
+end $$;
+create function pg_temp.cus_start(p_run uuid) returns jsonb language plpgsql as $$
+declare v_binding jsonb := pg_temp.cus_slot(p_run); v_opened jsonb := pg_temp.cus_open(v_binding);
+begin
+	perform pg_temp.base_assert(v_opened ->> 'error' is null and coalesce(v_opened ->> 'state', 'open') <> 'refused',
+		'the vault opens the payer''s login for the run: ' || v_opened::text);
+	perform pg_temp.cus_begin(v_binding);
+	return v_binding;
+end $$;
+create function pg_temp.cus_release() returns void language plpgsql as $$
+declare v_allocation uuid := current_setting('qorpera_test.cus_allocation')::uuid;
+begin
+	perform pg_temp.base_assert(pg_temp.cus_host('qorpera_release_runtime_machine', jsonb_build_object('p_allocation_id', v_allocation,
+		'p_provider_adapter', 'process', 'p_instance_sha256', encode(sha256(convert_to(v_allocation::text, 'UTF8')), 'hex')),
+		'qorpera_execution_host_call_long') ->> 'state' = 'released', 'the slot is released');
+	perform pg_temp.base_assert((select released_at is not null from public.qorpera_runtime_machine_allocations where id = v_allocation),
+		'the slot is free again');
+end $$;
 create function pg_temp.cus_finish(p_binding jsonb) returns void language plpgsql as $$
 declare v_runner uuid := (p_binding ->> 'runnerId')::uuid; v_job uuid := (p_binding ->> 'jobId')::uuid; v jsonb; v_sends integer;
-	v_final text; v_allocation uuid := current_setting('qorpera_test.cus_allocation')::uuid;
+	v_final text;
 begin
 	perform public.qorpera_renew_runner_job(v_runner, repeat('2', 64), v_job, pg_temp.cus_lease());
 	perform public.qorpera_renew_native_provider_connection_lease((p_binding ->> 'leaseId')::uuid, v_runner, repeat('2', 64), v_job,
@@ -146,9 +165,7 @@ begin
 		'the run completes: ' || v::text);
 	perform pg_temp.base_assert((select status <> 'active' from public.qorpera_native_provider_connection_leases
 		where id = (p_binding ->> 'leaseId')::uuid), 'its login lease ends');
-	perform pg_temp.base_assert(pg_temp.cus_host('qorpera_release_runtime_machine', jsonb_build_object('p_allocation_id', v_allocation,
-		'p_provider_adapter', 'process', 'p_instance_sha256', encode(sha256(convert_to(v_allocation::text, 'UTF8')), 'hex')),
-		'qorpera_execution_host_call_long') ->> 'state' = 'released', 'the slot is free again');
+	perform pg_temp.cus_release();
 end $$;
 create function pg_temp.cus_pick(p_staff uuid, p_model text) returns void language plpgsql as $$
 begin
@@ -313,6 +330,75 @@ begin
 		exception when raise_exception then if sqlerrm <> 'cus-undo' then raise; end if;
 		end;
 	end loop;
+end $$;
+
+do $$
+declare v_run uuid; v_binding jsonb; v_login uuid; v jsonb; v_before jsonb;
+begin
+	select id into strict v_login from public.qorpera_model_logins where owner_user_id = pg_temp.cis_dana() and status = 'active';
+	begin
+		v_run := pg_temp.cus_post('gpt-6.2-sol', 'a ChatGPT run whose login needs a new sign-in');
+		update public.qorpera_model_logins set access_issued_at = clock_timestamp() - interval '9 days',
+			access_expires_at = clock_timestamp() + interval '1 day' where id = v_login;
+		v := pg_temp.cis_broker('select public.qorpera_take_idle_account_model_login_renewal(''12680000-0000-4000-8000-000000000050'',
+			repeat(''a'', 64))');
+		v := pg_temp.cis_broker(format('select public.qorpera_release_account_model_login_renewal(''12680000-0000-4000-8000-000000000050'',
+			repeat(''a'', 64), %L, %L, 1, true, ''refused'')', v_login, v #>> '{renewal,token}'));
+		perform pg_temp.base_assert(v ->> 'status' = 'needs_sign_in' and pg_temp.cus_vault(),
+			'the ChatGPT login needs a new sign-in, the Claude login works: ' || v::text);
+		v_binding := pg_temp.cus_slot(v_run);
+		select to_jsonb(login) into v_before from public.qorpera_model_logins as login where login.id = v_login;
+		v := pg_temp.cus_open(v_binding);
+		perform pg_temp.base_assert(v ->> 'error' = '55000' and v ->> 'message' = 'model login needs a new sign-in',
+			'the vault refuses the run: ' || v::text);
+		perform public.qorpera_fail_runner_job((v_binding ->> 'runnerId')::uuid, repeat('2', 64), (v_binding ->> 'jobId')::uuid,
+			pg_temp.cus_lease(), 'model login needs a new sign-in', false);
+		perform pg_temp.cus_release();
+		perform pg_temp.base_assert((select to_jsonb(login) = v_before from public.qorpera_model_logins as login where login.id = v_login)
+			and (select job.status = 'failed' from public.qorpera_runner_jobs job where job.run_id = v_run)
+			and (select lease.status <> 'active' from public.qorpera_native_provider_connection_leases lease where lease.run_id = v_run)
+			and not exists (select 1 from public.qorpera_execution_run_events event where event.run_id = v_run
+				and event.payload ->> 'schema' = 'qorpera.native-company-execution-start/v1')
+			and not exists (select 1 from public.qorpera_agent_sends send where send.run_id = v_run)
+			and not exists (select 1 from public.qorpera_folder_commits saved where saved.run_id = v_run),
+			'nothing is written for it');
+		raise exception 'cus-undo';
+	exception when raise_exception then if sqlerrm <> 'cus-undo' then raise; end if;
+	end;
+
+	update public.qorpera_model_logins set status = 'needs_sign_in' where id = v_login;
+	perform pg_temp.base_assert(pg_temp.cus_vault(), 'the linked Claude login is enough by itself');
+	begin
+		update public.qorpera_claude_login_links set login_id = pg_temp.cwf_one() where owner_user_id = pg_temp.cis_dana();
+		update public.qorpera_native_credential_capsules set encrypted_capsule_reference = 'claude-login/' || pg_temp.cwf_one()
+		where compute_identity_id = pg_temp.cus_dana() and native_harness = 'claude-code' and status = 'active';
+		perform pg_temp.base_assert(found and not pg_temp.cus_vault(), 'another member''s Claude login is not');
+		raise exception 'cus-undo';
+	exception when raise_exception then if sqlerrm <> 'cus-undo' then raise; end if;
+	end;
+	begin
+		set local session_replication_role = replica;
+		update public.qorpera_native_credential_capsules set compute_identity_id = (select id from public.qorpera_member_compute_identities
+			where profile_id = pg_temp.clp_company() and owner_user_id = pg_temp.clp_owner())
+		where compute_identity_id = pg_temp.cus_dana() and native_harness = 'claude-code' and status = 'active';
+		set local session_replication_role = origin;
+		perform pg_temp.base_assert(not pg_temp.cus_vault(), 'nor a link whose capsule is another identity''s');
+		raise exception 'cus-undo';
+	exception when raise_exception then if sqlerrm <> 'cus-undo' then raise; end if;
+	end;
+	begin
+		v_run := pg_temp.cus_queue();
+		perform pg_temp.cis_member(pg_temp.cis_dana(), format('select public.qorpera_revoke_native_provider_connection(%L, %L)',
+			pg_temp.clp_company(), (select connection_id from public.qorpera_claude_login_links where owner_user_id = pg_temp.cis_dana())));
+		perform pg_temp.cus_claim(null);
+		perform pg_temp.base_assert(not pg_temp.cus_vault()
+			and (select status = 'active' from public.qorpera_claude_logins where id = pg_temp.cis('login')::uuid)
+			and (select job.status = 'failed' from public.qorpera_runner_jobs job where job.run_id = v_run),
+			'nor a link whose connection is revoked');
+		raise exception 'cus-undo';
+	exception when raise_exception then if sqlerrm <> 'cus-undo' then raise; end if;
+	end;
+	update public.qorpera_model_logins set status = 'active' where id = v_login;
 end $$;
 
 do $$
