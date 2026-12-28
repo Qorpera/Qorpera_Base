@@ -1,5 +1,11 @@
 -- @fixture 856_folder_company_creation.test.sql until "-- 4. No usable login"
 
+create function pg_temp.sp2_asking_run(p_company uuid) returns uuid language sql stable security definer as $$
+	select id from public.qorpera_execution_runs where profile_id = p_company order by created_at, id limit 1
+$$;
+select pg_temp.as_service() \g /dev/null
+select set_config('qorpera.folder_wake_admission', '', true) \g /dev/null
+select public.qorpera_folder_materialize_company((current_setting('qorpera_test.claim')::jsonb ->> 'profileId')::uuid, 16) \g /dev/null
 create function pg_temp.sp2_assert(p_condition boolean, p_message text)
 returns void language plpgsql as $$
 begin
@@ -59,7 +65,7 @@ begin
 	begin
 		perform public.qorpera_native_surface_start_session(
 			v_company, v_surface_id, 'Escape path', 'Bad', 'cofounder', 'Co-Founder',
-			null, null, null, null, false, null, null, null, 'none', array['../secret']
+			null, null, null, null, false, null, null, pg_temp.sp2_asking_run(v_company), 'none', array['../secret']
 		);
 	exception when others then
 		v_errcode := sqlstate;
@@ -68,7 +74,7 @@ begin
 
 	v_res_a := public.qorpera_native_surface_start_session(
 		v_company, v_surface_id, 'Build auth module', 'Auth module', 'cofounder', 'Co-Founder',
-		null, null, null, null, true, null, null, null, 'checks_only', array['src/auth', 'src/shared/types.ts']
+		null, null, null, null, true, null, null, pg_temp.sp2_asking_run(v_company), 'checks_only', array['src/auth', 'src/shared/types.ts']
 	);
 	v_sess_a := (v_res_a ->> 'sessionId')::uuid;
 	perform pg_temp.sp2_assert(
@@ -80,7 +86,7 @@ begin
 
 	v_res_b := public.qorpera_native_surface_start_session(
 		v_company, v_surface_id, 'Build login page', 'Login page', 'cofounder', 'Co-Founder',
-		null, null, null, null, false, null, null, null, 'none', array['src/auth/login.tsx']
+		null, null, null, null, false, null, null, pg_temp.sp2_asking_run(v_company), 'none', array['src/auth/login.tsx']
 	);
 	v_sess_b := (v_res_b ->> 'sessionId')::uuid;
 	perform pg_temp.sp2_assert(
@@ -92,7 +98,7 @@ begin
 
 	v_res_c := public.qorpera_native_surface_start_session(
 		v_company, v_surface_id, 'Build billing page', 'Billing page', 'cofounder', 'Co-Founder',
-		null, null, null, null, false, null, null, null, 'none', array['src/billing']
+		null, null, null, null, false, null, null, pg_temp.sp2_asking_run(v_company), 'none', array['src/billing']
 	);
 	v_sess_c := (v_res_c ->> 'sessionId')::uuid;
 	perform pg_temp.sp2_assert(

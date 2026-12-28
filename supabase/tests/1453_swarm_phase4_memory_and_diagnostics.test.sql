@@ -1,5 +1,11 @@
 -- @fixture 856_folder_company_creation.test.sql until "-- 4. No usable login"
 
+create function pg_temp.sp4_asking_run(p_company uuid) returns uuid language sql stable security definer as $$
+	select id from public.qorpera_execution_runs where profile_id = p_company order by created_at, id limit 1
+$$;
+select pg_temp.as_service() \g /dev/null
+select set_config('qorpera.folder_wake_admission', '', true) \g /dev/null
+select public.qorpera_folder_materialize_company((current_setting('qorpera_test.claim')::jsonb ->> 'profileId')::uuid, 16) \g /dev/null
 create function pg_temp.sp4_assert(p_condition boolean, p_message text)
 returns void language plpgsql as $$
 begin
@@ -40,7 +46,7 @@ begin
 	set local role service_role;
 	v_sess_1 := (public.qorpera_native_surface_start_session(
 		v_company, v_surface_id, 'Redesign hero', 'Hero v1', 'cofounder', 'Co-Founder',
-		null, null, null, null, false, null, null, null, 'none', array['src/hero.tsx']
+		null, null, null, null, false, null, null, pg_temp.sp4_asking_run(v_company), 'none', array['src/hero.tsx']
 	) ->> 'sessionId')::uuid;
 	reset role;
 
@@ -57,7 +63,7 @@ begin
 	set local role service_role;
 	v_sess_2 := (public.qorpera_native_surface_start_session(
 		v_company, v_surface_id, 'Redesign hero v2', 'Hero v2', 'cofounder', 'Co-Founder',
-		null, null, null, null, false, null, null, null, 'none', array['src/hero.tsx']
+		null, null, null, null, false, null, null, pg_temp.sp4_asking_run(v_company), 'none', array['src/hero.tsx']
 	) ->> 'sessionId')::uuid;
 
 	v_claimed := public.qorpera_surface_claim_pending_jobs_for_lane(16, 'sessions');

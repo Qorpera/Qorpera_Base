@@ -1,5 +1,8 @@
 -- @fixture 924_folder_runtime_base.test.sql until "-- The checks start here"
 
+create function pg_temp.sp1_asking_run(p_company uuid) returns uuid language sql stable security definer as $$
+	select id from public.qorpera_execution_runs where profile_id = p_company order by created_at, id limit 1
+$$;
 create function pg_temp.sp1_assert(p_ok boolean, p_message text) returns void language plpgsql as $$
 begin
 	if not coalesce(p_ok, false) then
@@ -108,7 +111,7 @@ begin
 
 	perform set_config('request.jwt.claims', '{"role":"service_role"}', true);
 	set local role service_role;
-	v_mission := (public.qorpera_native_mission_create(v_company, 'Checkout mission', 'Launch checkout') ->> 'id')::uuid;
+	v_mission := (public.qorpera_native_mission_create(v_company, 'Checkout mission', 'Launch checkout', p_run_id => pg_temp.sp1_asking_run(v_company)) ->> 'id')::uuid;
 	v_started := public.qorpera_native_surface_start_session(
 		v_company, v_surface, 'Build checkout flow', 'Checkout', 'cofounder', 'Co-Founder',
 		null, null, null, null, true, null, v_mission, v_run_id, 'critic'
@@ -142,7 +145,7 @@ begin
 		update public.qorpera_surface_sessions set state = 'completed', closed_for_repository_switch = true where id = v_sess;
 		set local role service_role;
 		begin
-			perform public.qorpera_native_surface_steer_session(v_company, v_sess, 'Wrong repository', 'Co-Founder', null, 'queue');
+			perform public.qorpera_native_surface_steer_session(v_company, v_sess, 'Wrong repository', 'Co-Founder', null, 'queue', p_run_id => pg_temp.sp1_asking_run(v_company));
 			raise exception 'Agent steering reopened a previous repository';
 		exception when sqlstate '55000' then
 			if sqlerrm <> 'This conversation belongs to the previous repository. Start a new change.' then raise; end if;
@@ -175,7 +178,7 @@ begin
 		perform public.qorpera_surface_hold_for_usage(v_sess, jsonb_build_object('userId', v_owner), true);
 		perform set_config('request.jwt.claims', '{"role":"service_role"}', true);
 		set local role service_role;
-		v_steered := public.qorpera_native_surface_steer_session(v_company, v_sess, 'Check the tax', 'Co-Founder', null, 'interrupt');
+		v_steered := public.qorpera_native_surface_steer_session(v_company, v_sess, 'Check the tax', 'Co-Founder', null, 'interrupt', p_run_id => pg_temp.sp1_asking_run(v_company));
 		perform pg_temp.sp1_assert(
 			v_steered -> 'waitingOnUsage' = 'null'::jsonb,
 			'a replacement turn clears the old usage wait'
@@ -188,7 +191,7 @@ begin
 	where (elem ->> 'sessionId')::uuid = v_sess;
 
 	v_steered := public.qorpera_native_surface_steer_session(
-		v_company, v_sess, 'Also add invoice export button', 'Co-Founder', null, 'queue'
+		v_company, v_sess, 'Also add invoice export button', 'Co-Founder', null, 'queue', p_run_id => pg_temp.sp1_asking_run(v_company)
 	);
 	perform pg_temp.sp1_assert(
 		v_steered ->> 'state' = 'running' and (v_steered ->> 'pendingSteer')::boolean,
@@ -215,7 +218,7 @@ begin
 	);
 
 	v_steered := public.qorpera_native_surface_steer_session(
-		v_company, v_sess, 'Resume with invoice export', 'Co-Founder', null, 'interrupt'
+		v_company, v_sess, 'Resume with invoice export', 'Co-Founder', null, 'interrupt', p_run_id => pg_temp.sp1_asking_run(v_company)
 	);
 	perform pg_temp.sp1_assert(v_steered ->> 'state' = 'queued', 'steering ready session re-queues it');
 	reset role;
@@ -240,7 +243,7 @@ begin
 	perform pg_temp.sp1_set_bundle(true);
 	perform set_config('request.jwt.claims', '{"role":"service_role"}', true);
 	set local role service_role;
-	perform public.qorpera_native_surface_steer_session(v_company, v_sess, 'Final polish', 'Co-Founder', null, 'interrupt');
+	perform public.qorpera_native_surface_steer_session(v_company, v_sess, 'Final polish', 'Co-Founder', null, 'interrupt', p_run_id => pg_temp.sp1_asking_run(v_company));
 	v_claimed := public.qorpera_surface_claim_pending_jobs_for_lane(16, 'sessions');
 	select (elem ->> 'leaseToken')::uuid into strict v_lease
 	from jsonb_array_elements(v_claimed -> 'sessions') elem
