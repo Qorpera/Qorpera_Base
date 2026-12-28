@@ -20,7 +20,6 @@ end $$;
 create function pg_temp.cus_lease() returns text language sql immutable as $$
 	select encode(sha256('cus-job-lease-token'::bytea), 'hex')
 $$;
--- A call of the run's own native host, as the publishable key's role with the job's lease token.
 create function pg_temp.cus_native(p_binding jsonb, p_name text, p_args jsonb, p_entry text default 'qorpera_native_host_call') returns jsonb
 language plpgsql as $$
 declare v jsonb;
@@ -60,7 +59,6 @@ begin
 		'p_tool_catalog_text', '{"type":"namespace","name":"qorpera","description":"Fixture","tools":[{"type":"function","name":"read_document","description":"Read","inputSchema":{"type":"object","additionalProperties":false}}]}',
 		'p_context_sha256', repeat('c', 64), 'p_context_bytes', 10));
 end $$;
--- One run from claim to release as the shared execution host drives it; answers the binding.
 create function pg_temp.cus_start(p_run uuid) returns jsonb language plpgsql as $$
 declare v_claim jsonb := pg_temp.cus_claim(p_run); v_allocation uuid := extensions.gen_random_uuid(); v_runner jsonb;
 	v_identity jsonb; v_assignment jsonb; v_started jsonb; v_binding jsonb; v_run public.qorpera_execution_runs;
@@ -158,7 +156,6 @@ begin
 		pg_temp.clp_session(p_staff), p_model,
 		coalesce((select version from public.qorpera_session_models where session_id = pg_temp.clp_session(p_staff)), 0)));
 end $$;
--- Dana's post on a model, as the run the materializer makes of it (null: it waits).
 create function pg_temp.cus_post(p_model text, p_text text) returns uuid language plpgsql as $$
 declare v_state text; v_binding uuid;
 begin
@@ -214,8 +211,6 @@ end $$;
 create function pg_temp.cus_initializes() returns boolean language sql as $$
 	select (public.qorpera_identity_recovery_runtime_state(pg_temp.cus_dana()) ->> 'canInitialize')::boolean
 $$;
--- Dana's Claude run waits in the queue while her login changes: no host claims it, and it does not fail. A run made while
--- the engine was on still runs once a later bundle turns it off.
 create function pg_temp.cus_queue() returns uuid language plpgsql as $$
 declare v_state text := pg_temp.clp_post(pg_temp.cwf_carol(), 'Queued', pg_temp.cis_dana()); v_run public.qorpera_execution_runs;
 begin
@@ -320,7 +315,6 @@ begin
 	end loop;
 end $$;
 
--- 3. A reference that is neither vault's keeps meaning a node disk.
 do $$
 declare v_reference text;
 begin
@@ -349,7 +343,6 @@ begin
 		'3: the owner''s node login keeps its node disk beside a linked Claude login');
 end $$;
 
--- 4. With dispatch roles, as production has them: the fresh-machine path leaves a Claude run to the shared host.
 select public.qorpera_register_runner_orchestrator('14720000-0000-4000-8000-0000000000a2', 'Fresh machines', 'process', repeat('5', 64), 3600)
 \g /dev/null
 select public.qorpera_set_runner_orchestrator_dispatch_role('92400000-0000-4000-8000-000000000092', 'fast') \g /dev/null
@@ -364,7 +357,6 @@ begin
 	perform pg_temp.cus_others('4');
 end $$;
 
--- 5. The member leaves, then the company goes: nothing of the link stays, the login does.
 do $$
 declare v_run uuid := pg_temp.cus_queue(); v jsonb; v_member uuid;
 begin
