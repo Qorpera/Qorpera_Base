@@ -1,5 +1,15 @@
 -- @fixture 928_folder_coding_dispatch.test.sql until "-- 1. The refusals"
 
+with made as (
+	insert into public.qorpera_runtime_bundles(bundle_key, version, manifest, sha256)
+	select next.bundle_key, next.version, next.manifest, encode(extensions.digest(convert_to(next.manifest::text, 'utf8'), 'sha256'), 'hex')
+	from (select bundle.bundle_key, (select max(version) + 1 from public.qorpera_runtime_bundles) as version,
+			bundle.manifest #- '{modelPolicy,claudeEngine}' || '{"fixture1323":true}' as manifest
+		from public.qorpera_active_runtime_bundle as active join public.qorpera_runtime_bundles as bundle on bundle.id = active.runtime_bundle_id
+		where active.singleton) as next
+	returning id, sha256)
+update public.qorpera_active_runtime_bundle set runtime_bundle_id = made.id, runtime_bundle_sha256 = made.sha256 from made where singleton;
+
 create function pg_temp.t1323_ok(p_ok boolean, p_message text) returns void language plpgsql as $$
 begin if p_ok is distinct from true then raise exception 'Parallel coding scale 1323: %', p_message; end if; end $$;
 

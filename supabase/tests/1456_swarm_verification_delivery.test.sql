@@ -1,5 +1,11 @@
 -- @fixture 1435_surface_reply_reaches_coding_turn_whole.test.sql until "create function pg_temp.srct_lose_lease"
 
+create function pg_temp.svd_asking_run(p_company uuid) returns uuid language sql stable security definer as $$
+	select id from public.qorpera_execution_runs where profile_id = p_company order by created_at, id limit 1
+$$;
+select pg_temp.as_service() \g /dev/null
+select set_config('qorpera.folder_wake_admission', '', true) \g /dev/null
+select public.qorpera_folder_materialize_company((current_setting('qorpera_test.claim')::jsonb ->> 'profileId')::uuid, 16) \g /dev/null
 do $$
 declare
 	v_company uuid := (current_setting('qorpera_test.claim')::jsonb ->> 'profileId')::uuid;
@@ -31,7 +37,7 @@ begin
 			jsonb_build_object('taskKey','shop','title','Build','prompt','Build the shop','surfaceId',v_surface),
 			jsonb_build_object('taskKey','docs','title','Explain','prompt','Explain shipping','surfaceId',v_surface,
 				'dependsOn',jsonb_build_array('shop'))
-		)
+		), p_run_id => pg_temp.svd_asking_run(v_company)
 	);
 	reset role;
 	select surface_session_id into strict v_session from public.qorpera_swarm_tasks
