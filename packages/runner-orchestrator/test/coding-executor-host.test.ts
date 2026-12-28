@@ -11541,7 +11541,8 @@ describe("coding machine load reporting and horizontal overflow (step 5k)", () =
 			expect.objectContaining({
 				event: "operator-notice",
 				code: "CODING_CODEX_NOT_PINNED",
-				imageFingerprint: g.machine.imageFingerprint,
+				configuredImageFingerprint: g.options.vmPolicy.imageFingerprint,
+				machineImageFingerprint: g.machine.imageFingerprint,
 				codexSha256: "0".repeat(64),
 				pinnedCodexSha256: CODING_MACHINE_CHANNEL.codexSha256,
 			}),

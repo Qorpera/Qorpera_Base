@@ -3490,6 +3490,7 @@ export class LxdCodingExecutorHost implements CodingExecutorHost {
 			{
 				ready,
 				readyFolder,
+				configuredImageFingerprint: this.#options.vmPolicy.imageFingerprint,
 				kind,
 				exec,
 				assertCurrent: () => this.#current(ready),
