@@ -672,14 +672,14 @@ export function createFleetAdapter(config, overrides = {}) {
 			],
 			{ timeoutMs: 15_000, env },
 		);
-		return parseJournalJsonLines(stdout).flatMap((entry) => {
+		const latest = new Map();
+		for (const entry of parseJournalJsonLines(stdout)) {
 			try {
 				const { event, ...notice } = JSON.parse(entry.message);
-				return event === "operator-notice" ? [{ at: entry.timestamp, unit: NOTICE_UNIT, ...notice }] : [];
-			} catch {
-				return [];
-			}
-		});
+				if (event === "operator-notice") latest.set(JSON.stringify(notice), { at: entry.timestamp, unit: NOTICE_UNIT, ...notice });
+			} catch {}
+		}
+		return [...latest.values()];
 	}
 
 	function streamNodeLogs(nodeName, query, { onEntry, onError, onClose, signal }) {

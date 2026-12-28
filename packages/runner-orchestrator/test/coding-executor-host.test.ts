@@ -11546,6 +11546,15 @@ describe("coding machine load reporting and horizontal overflow (step 5k)", () =
 				pinnedCodexSha256: CODING_MACHINE_CHANNEL.codexSha256,
 			}),
 		);
+		const clock = performance.now.bind(performance);
+		const later = vi.spyOn(performance, "now").mockImplementation(() => clock() + 3_600_000);
+		try {
+			await expect(gHost.openCodingChannel(gScope, "exec", g.signal)).rejects.toThrow("CODING_CODEX_NOT_PINNED");
+			await expect(gHost.openCodingChannel(gScope, "exec", g.signal)).rejects.toThrow("CODING_CODEX_NOT_PINNED");
+		} finally {
+			later.mockRestore();
+		}
+		expect(reportNotice).toHaveBeenCalledTimes(2);
 		expect(gHost.shellRefused(g.claim)).toBe(true);
 		expect(gHost.shellRefused({ ...g.claim, sequence: g.claim.sequence + 1 })).toBe(false);
 

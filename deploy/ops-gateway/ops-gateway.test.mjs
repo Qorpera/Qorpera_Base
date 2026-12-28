@@ -476,7 +476,11 @@ test("end-to-end gateway: passkey enrollment, recovery codes, CORS/CSRF, scoped 
 							{ event: "operator-notice", code: "CODING_CODEX_NOT_PINNED", imageFingerprint: "a".repeat(64), text: "Build a coding image." },
 							{ event: "coding-turn-error", code: "OTHER" },
 						]
-							.map((message) => JSON.stringify({ __REALTIME_TIMESTAMP: "1764740000000000", PRIORITY: "3", MESSAGE: JSON.stringify(message) }))
+							.flatMap((message) =>
+								["1764736400000000", "1764740000000000"].map((at) =>
+									JSON.stringify({ __REALTIME_TIMESTAMP: at, PRIORITY: "3", MESSAGE: JSON.stringify(message) }),
+								),
+							)
 							.concat(JSON.stringify({ PRIORITY: "3", MESSAGE: "not json" }))
 							.join("\n"),
 						stderr: "",

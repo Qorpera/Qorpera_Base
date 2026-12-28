@@ -438,6 +438,8 @@ export interface CodingChannelOpenContext {
 	) => Pick<CodingFolderControl, "boundary"> & Partial<Pick<CodingFolderControl, "releaseReads">>;
 }
 
+const CODING_IMAGE_NOTICE_MS = 3_600_000;
+
 export interface CodingImageCodexMismatch {
 	readonly event: "operator-notice";
 	readonly code: "CODING_CODEX_NOT_PINNED";
@@ -449,7 +451,7 @@ export interface CodingImageCodexMismatch {
 
 export class CodingChannelProxy {
 	readonly #report: ((notice: CodingImageCodexMismatch) => void) | undefined;
-	readonly #reportedImages = new Set<string>();
+	readonly #reportedImages = new Map<string, number>();
 	readonly #refusedTurns = new Map<string, { sequence: number; machineId: string }>();
 	readonly #channelCodexes = new Map<
 		string,
@@ -469,15 +471,16 @@ export class CodingChannelProxy {
 	#refuseCodex(ready: CodingHostPrepared, codexSha256: string): Error {
 		const { imageFingerprint, machineId } = ready.machine;
 		this.#refusedTurns.set(ready.claim.workerId, { sequence: ready.claim.sequence, machineId });
-		if (!this.#reportedImages.has(imageFingerprint)) {
-			this.#reportedImages.add(imageFingerprint);
+		const now = performance.now();
+		if (now - (this.#reportedImages.get(imageFingerprint) ?? Number.NEGATIVE_INFINITY) >= CODING_IMAGE_NOTICE_MS) {
+			this.#reportedImages.set(imageFingerprint, now);
 			this.#report?.({
 				event: "operator-notice",
 				code: "CODING_CODEX_NOT_PINNED",
 				imageFingerprint,
 				codexSha256,
 				pinnedCodexSha256: CODING_MACHINE_CHANNEL.codexSha256,
-				text: "This coding image holds another Codex than this executor's pin, so every shell command of a Claude coding turn on it is refused. Build a coding image with the pinned Codex and install it on this node.",
+				text: "This coding image holds another Codex than this executor's pin, so every shell command of a Claude coding turn on it is refused. Install the coding image and the executor of the same release on this node, so that both have the same Codex.",
 			});
 		}
 		return new Error("CODING_CODEX_NOT_PINNED");

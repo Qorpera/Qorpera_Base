@@ -69,7 +69,8 @@ images built again. v305 raised it with an old coding image, and Claude's coding
 
 `deploy/first-node/native-codex/machine-images.json` names the image each kind of machine runs on, with the
 `imageFingerprint` and `codexSha256` of its build record (`image-build.json`). `npm run generate:runtime-bundle`,
-`npm run check:runtime-bundle` and every check run with `QORPERA_ENFORCE_RUNTIME_BUNDLE=1` refuse while either
+`npm run check:runtime-bundle` and, with `QORPERA_ENFORCE_RUNTIME_BUNDLE=1`,
+`npm run check:runtime-bundle:release-train` (so `npm run check` and `release-check` too) refuse while either
 `codexSha256` differs from `linux-x64-artifact.json`. A feature PR may raise the pin before the images exist; the
 release may not be cut. Change the file only for an image that is installed, or that this release installs. The check
 reads the file, not the nodes: whether the named image is the one installed is for the cut's own checks. A coding
