@@ -97,7 +97,8 @@ class GuestDaemonSession {
 				project,
 				name,
 				{
-					command: ["/usr/bin/node", helperPath, "daemon"],
+					// WHY: Node's young generation grows to over 100 MB for a helper that holds 7 MB, in machines of 4 GB.
+					command: ["/usr/bin/node", "--max-semi-space-size=2", helperPath, "daemon"],
 					environment: { PATH: "/usr/sbin:/usr/bin:/sbin:/bin", LANG: "C.UTF-8" },
 					cwd: "/",
 					stdin: this.#toGuest.read(),
