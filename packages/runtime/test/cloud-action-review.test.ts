@@ -3071,6 +3071,35 @@ describe("the review step", () => {
 		expect(CLOUD_REVIEW_UNAVAILABLE).toContain("never that a safety review or the platform was unavailable");
 	});
 
+	it("records what stopped a review, in the span's own words and never the error's", async () => {
+		const spans: string[] = [];
+		const rejected = new CloudRuntimeDiagnosticError("provider_failed", "PRIVATE_REVIEWER_FAILURE");
+		const refused = gate({ reviewAnswers: [rejected], spans });
+		expect(await refused.check()).toEqual({ run: false, text: CLOUD_REVIEW_UNAVAILABLE });
+		expect(refused.review).toHaveBeenCalledTimes(1);
+		expect(spans).toEqual(["action_review failed provider_failed"]);
+		spans.length = 0;
+		vi.useFakeTimers();
+		try {
+			const late = gate({ spans });
+			late.review.mockImplementationOnce(
+				(_input, deadline) =>
+					new Promise((_resolve, reject) =>
+						deadline.addEventListener("abort", () => reject(new Error("Native review cancelled")), {
+							once: true,
+						}),
+					),
+			);
+			const checked = late.check();
+			await vi.advanceTimersByTimeAsync(90_000);
+			expect(await checked).toEqual({ run: false, text: CLOUD_REVIEW_UNAVAILABLE });
+			expect(late.review).toHaveBeenCalledTimes(1);
+			expect(spans).toEqual(["action_review failed timeout"]);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it("refuses an ask where no card can be raised", async () => {
 		const { check } = gate({ record: { decision: "ask", card: false, reason: "Needs approval." } });
 		expect(await check()).toEqual({ run: false, text: expect.stringMatching(/^APPROVAL_UNAVAILABLE_HERE: /) });
