@@ -510,6 +510,10 @@ export class CloudSurfacesClient {
 		return sessionOf(data);
 	}
 
+	async continueSurfaceSession(sessionId: string): Promise<SurfaceSession> {
+		return sessionOf(await this.#rpc("qorpera_surface_session_continue", { p_session_id: sessionId }));
+	}
+
 	async noteSurfaceSession(
 		sessionId: string,
 		message: string,

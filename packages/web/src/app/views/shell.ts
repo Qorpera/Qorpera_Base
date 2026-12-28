@@ -92,6 +92,7 @@ import { contactPlaces, MEMBERS_ZONE, type RailContact, railContacts, weave } fr
 import { appHash, conceptsHash, type Route, siteHash, surfaceHash } from "../router.ts";
 import { automationClosedByClaude, automationOffForKey, automationOffOnKey } from "../surface-claude.ts";
 import { surfaceLookOf, surfaceSubtitleOf } from "../surface-kinds.ts";
+import { waitsToRun } from "../surface-usage.ts";
 import {
 	activeTaskSessions,
 	isOpenChange,
@@ -2477,8 +2478,9 @@ function syncAgentsHub(company: CompanyController, input: AgentsHubInput): HTMLE
 		const open = liveChanges.filter(isOpenChange).length;
 		const turn = store.turnHolder(session);
 		const key = `session:${session.id}`;
-		const standKey = `${session.id}\0${session.state}\0${running ? 1 : 0}\0${turn?.userId ?? ""}\0${turn?.name ?? ""}`;
-		const shown = `${locale}\0${surface.slug}\0${surface.title}\0${session.id}\0${session.title}\0${session.state}\0${running ? 1 : 0}\0${open}\0${actions ? 1 : 0}\0${turn?.userId ?? ""}\0${turn?.name ?? ""}`;
+		const waits = running && waitsToRun(session);
+		const standKey = `${session.id}\0${session.state}\0${running ? 1 : 0}\0${waits ? 1 : 0}\0${turn?.waiting ? 1 : 0}\0${turn?.userId ?? ""}\0${turn?.name ?? ""}`;
+		const shown = `${locale}\0${surface.slug}\0${surface.title}\0${session.id}\0${session.title}\0${session.state}\0${running ? 1 : 0}\0${open}\0${actions ? 1 : 0}\0${standKey}`;
 		workingOrderParts.push(key);
 		const taken = takeHubRow(hub.workingRows, nextWorking, key, shown, (kept) => {
 			let stand = reusableStand(kept, standKey);
@@ -2486,19 +2488,21 @@ function syncAgentsHub(company: CompanyController, input: AgentsHubInput): HTMLE
 				workingCrewUsed = true;
 				stand = hub.workingCrew.take(session, 32, "", turn);
 			}
-			const status: HTMLElement | string = running
-				? crewWave()
-				: session.state === "needs_input"
-					? t("Paused")
-					: actions
-						? open > 1
-							? t("{count} actions ready", { count: open })
-							: t("Action ready")
-						: open === 1
-							? t("1 change ready")
-							: open > 1
-								? t("{count} changes ready", { count: open })
-								: t("Ready");
+			const status: HTMLElement | string = waits
+				? t("Waiting")
+				: running
+					? crewWave()
+					: session.state === "needs_input"
+						? t("Paused")
+						: actions
+							? open > 1
+								? t("{count} actions ready", { count: open })
+								: t("Action ready")
+							: open === 1
+								? t("1 change ready")
+								: open > 1
+									? t("{count} changes ready", { count: open })
+									: t("Ready");
 			return {
 				standKey,
 				stand,

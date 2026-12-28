@@ -1,7 +1,8 @@
 import type { SurfaceSession, SurfaceSummary } from "@qorpera/contracts";
 import { h, icon } from "../../ui/dom.ts";
 import { t } from "../../ui/preferences.ts";
-import { claudeLine, claudeSessionText, closedByClaude, waitsForClaude } from "../surface-claude.ts";
+import { claudeSessionText, closedByClaude } from "../surface-claude.ts";
+import { waitLine, waitsToRun } from "../surface-usage.ts";
 import { isRunningSession, isVerifyingSession, type SurfacesStore } from "../surfaces-store.ts";
 
 type AgentDisplayStatus = "working" | "waiting" | "applying" | "needs_input" | "failed" | "replied";
@@ -9,7 +10,7 @@ type AgentDisplayStatus = "working" | "waiting" | "applying" | "needs_input" | "
 function agentStatusOf(session: SurfaceSession): AgentDisplayStatus {
 	if (session.state === "needs_input") return "needs_input";
 	if (session.state === "failed") return "failed";
-	if (isRunningSession(session)) return waitsForClaude(session) ? "waiting" : "working";
+	if (isRunningSession(session)) return waitsToRun(session) ? "waiting" : "working";
 	if (session.changes.some((change) => change.status === "merging")) return "applying";
 	return "replied";
 }
@@ -251,7 +252,7 @@ export class SurfaceAgentsWindow {
 				progressSummaryOf(session),
 				session.question,
 				latestAgentExcerpt(session),
-				claudeLine(session) ?? null,
+				waitLine(session) ?? null,
 				closedByClaude(session) ?? null,
 				Boolean(state.busy[`reply:${session.id}`]),
 				Boolean(state.busy[`stop-turn:${session.id}`]),
@@ -356,7 +357,7 @@ export class SurfaceAgentsWindow {
 		this.#list.replaceChildren(
 			...statuses.map(({ session, status }) => {
 				const isWorking = status === "working" || status === "waiting";
-				const payer = claudeLine(session);
+				const payer = waitLine(session);
 				const closed = closedByClaude(session);
 				const isBusy =
 					Boolean(state.busy[`reply:${session.id}`]) ||

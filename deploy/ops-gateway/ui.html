@@ -358,8 +358,11 @@ async function loadOverview() {
       const cpuTemp = typeof node.temperatures?.cpuCelsius === "number" ? ` · CPU ${node.temperatures.cpuCelsius}°C` : "";
       const nvmeTemp = typeof node.temperatures?.nvmeCelsius === "number" ? ` · NVMe ${node.temperatures.nvmeCelsius}°C` : "";
       const loadPct = typeof node.loadPercent === "number" && node.cpuCount ? ` (${node.loadPercent}% of ${node.cpuCount}c)` : "";
+      const notices = (node.notices || []).map((n) => `${n.code}: ${n.text}`);
+      if (node.noticesError) notices.push(`Operator notices could not be read: ${node.noticesError}`);
       cards.push(`<div class="card" style="margin:0">
-        <div style="display:flex;justify-content:space-between"><strong>${esc(name)}</strong><span class="pill ${node.ok ? "ok" : "bad"}">${node.ok ? "online" : "error"}</span></div>
+        <div style="display:flex;justify-content:space-between"><strong>${esc(name)}</strong><span class="pill ${node.ok && !notices.length ? "ok" : "bad"}">${node.ok ? (notices.length ? "needs attention" : "online") : "error"}</span></div>
+        ${notices.map((words) => `<div class="msg err">${esc(words)}</div>`).join("")}
         <div class="muted mono" style="margin-top:6px">${esc(node.ok ? `load ${(node.loadAverage || []).join(", ")}${loadPct} · ${mem}${cpuTemp}${nvmeTemp}` : node.error)}</div>
       </div>`);
     }

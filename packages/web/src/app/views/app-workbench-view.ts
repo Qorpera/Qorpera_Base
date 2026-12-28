@@ -17,8 +17,9 @@ import { gitHubAutosyncPieceLine } from "../../ui/github-autosync-card.ts";
 import { framePage, htmlScriptSignature } from "../../ui/page-frame.ts";
 import { t } from "../../ui/preferences.ts";
 import { uiScale } from "../../ui/scale.ts";
-import { claudeLine, claudeSessionText, closedByClaude, waitsForClaude } from "../surface-claude.ts";
+import { claudeSessionText, closedByClaude } from "../surface-claude.ts";
 import { surfaceMessageLength } from "../surface-message-length.ts";
+import { waitLine, waitsToRun } from "../surface-usage.ts";
 import {
 	formatTrackTitle,
 	groupSessionChanges,
@@ -40,6 +41,7 @@ import {
 	type KeyedNodeSpec,
 	PendingImageStore,
 } from "./surface-thread-shared.ts";
+import { usageWaitCard } from "./surface-usage-card.ts";
 import type { SurfaceMount, SurfaceViewHost } from "./surface-view.ts";
 
 export type WorkbenchPanelTab = "browser" | "files" | "design";
@@ -112,8 +114,7 @@ function isClosedSession(session: Pick<SurfaceSession, "state">): boolean {
 }
 
 function trackStateMeta(session: SurfaceSession): { readonly label: string; readonly tone: string } {
-	if (isWorkingSession(session))
-		return { label: waitsForClaude(session) ? t("Waiting") : t("Working"), tone: "running" };
+	if (isWorkingSession(session)) return { label: waitsToRun(session) ? t("Waiting") : t("Working"), tone: "running" };
 	if (isVerifyingSession(session)) return { label: t("Verifying"), tone: "running" };
 	if (session.state === "needs_input") return { label: t("Needs you"), tone: "attention" };
 	if (session.state === "failed") return { label: t("Failed"), tone: "danger" };
@@ -1393,7 +1394,9 @@ export class AppWorkbenchView {
 				selected.id,
 				selected.state,
 				running,
-				waitsForClaude(selected),
+				waitsToRun(selected),
+				store.myUsageWait(selected) ?? null,
+				Boolean(store.state.busy[`continue:${selected.id}`]),
 				selected.currentActivity ?? null,
 				steps,
 				selected.checksSummary ?? null,
@@ -1531,12 +1534,13 @@ export class AppWorkbenchView {
 		running: boolean,
 		steps: readonly SurfaceSessionProgressStep[],
 	): HTMLElement {
-		const waits = running && waitsForClaude(session);
+		const waits = running && waitsToRun(session);
 		const activity = session.currentActivity || (waits ? t("Waiting") : running ? t("Working…") : null);
 		const checks = session.checksSummary;
 		return h(
 			"section",
 			{ class: `workbench-progress${running ? " is-running" : ""}` },
+			usageWaitCard(this.#host.store, session) ?? null,
 			activity
 				? h(
 						"div",
@@ -2402,7 +2406,7 @@ export class AppWorkbenchView {
 		const textReady = this.#composerInput.value.trim().length > 0 && !length.tooLong && !this.#images.problem;
 
 		const closed = closedByClaude(resolved);
-		this.#composerLength.textContent = length.note || (resolved && claudeLine(resolved)) || "";
+		this.#composerLength.textContent = length.note || (resolved && waitLine(resolved)) || "";
 		this.#composerLength.classList.toggle("is-over", length.tooLong);
 		if (length.tooLong) {
 			this.#composerLength.setAttribute("role", "status");

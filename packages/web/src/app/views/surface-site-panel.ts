@@ -26,8 +26,9 @@ import {
 import { conversationTimestampLabel } from "../../ui/conversation-timestamps.ts";
 import { h, icon } from "../../ui/dom.ts";
 import { phrase, t } from "../../ui/preferences.ts";
-import { claudeCannotStart, claudeLine, waitsForClaude } from "../surface-claude.ts";
+import { claudeCannotStart } from "../surface-claude.ts";
 import { isExternallyHostedWebsite } from "../surface-kinds.ts";
+import { waitLine, waitsToRun } from "../surface-usage.ts";
 import {
 	hasConflictedChange,
 	isRunningSession,
@@ -937,7 +938,7 @@ export class SurfaceSitePanel {
 				? mark.label || session.currentActivity?.trim() || t("Building")
 				: mark.mark === "is-failed" ||
 						mark.mark === "is-asking" ||
-						(isRunningSession(session) && waitsForClaude(session))
+						(isRunningSession(session) && waitsToRun(session))
 					? mark.label
 					: conversationTimestampLabel(new Date(layerTime(layer)));
 		const title = session.title || session.prompt;
@@ -2724,7 +2725,7 @@ export class SurfaceSitePanel {
 		const at = this.#cloudflareAt();
 		const session = this.#cfSessionId ? this.#host.store.session(this.#cfSessionId) : undefined;
 		const failed = session?.state === "failed";
-		const waits = session && at === 0 && isRunningSession(session) && waitsForClaude(session);
+		const waits = session && at === 0 && isRunningSession(session) && waitsToRun(session);
 		const doing = waits ? -1 : at;
 		return h(
 			"div",
@@ -2746,7 +2747,7 @@ export class SurfaceSitePanel {
 					h("span", null, step.label),
 				),
 			),
-			waits ? h("span", { class: "surface-site-note" }, claudeLine(session)) : null,
+			waits ? h("span", { class: "surface-site-note" }, waitLine(session)) : null,
 			failed
 				? h(
 						"span",

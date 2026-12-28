@@ -468,6 +468,24 @@ test("end-to-end gateway: passkey enrollment, recovery codes, CORS/CSRF, scoped 
 		fleetOverrides: {
 			async execSsh(node, argv) {
 				const joined = argv.join(" ");
+				if (joined.includes("InvocationID")) {
+					assert.match(joined, /_SYSTEMD_INVOCATION_ID=\$i" PRIORITY=3 /);
+					if (node.name !== "node01") throw new Error("journal unreadable: token=abcdef123456");
+					return {
+						stdout: [
+							{ event: "operator-notice", code: "CODING_CODEX_NOT_PINNED", imageFingerprint: "a".repeat(64), text: "Build a coding image." },
+							{ event: "coding-turn-error", code: "OTHER" },
+						]
+							.flatMap((message) =>
+								["1764736400000000", "1764740000000000"].map((at) =>
+									JSON.stringify({ __REALTIME_TIMESTAMP: at, PRIORITY: "3", MESSAGE: JSON.stringify(message) }),
+								),
+							)
+							.concat(JSON.stringify({ PRIORITY: "3", MESSAGE: "not json" }))
+							.join("\n"),
+						stderr: "",
+					};
+				}
 				if (joined.includes("===HOSTNAME===")) {
 					return {
 						stdout: [
@@ -726,6 +744,18 @@ test("end-to-end gateway: passkey enrollment, recovery codes, CORS/CSRF, scoped 
 		const overview = await overviewRes.json();
 		assert.equal(overview.nodes.node01.ok, true);
 		assert.equal(overview.nodes.node01.nodeAgent.current, 12);
+		assert.deepEqual(overview.nodes.node01.notices, [
+			{
+				at: "2025-12-03T05:33:20.000Z",
+				unit: "qorpera-coding-executor.service",
+				code: "CODING_CODEX_NOT_PINNED",
+				imageFingerprint: "a".repeat(64),
+				text: "Build a coding image.",
+			},
+		]);
+		assert.equal(overview.nodes.node02.ok, true);
+		assert.deepEqual(overview.nodes.node02.notices, []);
+		assert.equal(overview.nodes.node02.noticesError, "journal unreadable: token=[REDACTED]");
 		assert.equal(overview.databases["db-primary"].activeRuntimeBundle.version, 290);
 
 		const svcRes = await fetch(`${baseUrl}/v1/nodes/node01/services`, {

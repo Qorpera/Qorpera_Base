@@ -205,6 +205,45 @@ describe("AppWorkbenchView", () => {
 		vi.restoreAllMocks();
 	});
 
+	it("shows a turn waiting on usage as waiting, with Continue only for the member whose login is full", async () => {
+		const member = "77777777-7777-4777-8777-777777777702";
+		const waiting = session([], {
+			state: "queued",
+			waitingOnUsage: { userId: member, until: null, continueWith: { account: "sofie@lund.dk" } },
+		});
+		const continueSurfaceSession = vi.fn(async () => ({ ...waiting, waitingOnUsage: null }));
+		const shown = async (userId: string) => {
+			const client = fakeClient({
+				listSurfaces: vi.fn(async () => [appSummary()]),
+				getSurfaceWorkspace: vi.fn(async () => workspace([waiting], { surface: appSummary() })),
+				continueSurfaceSession,
+			});
+			const store = storeWith(client, { userId });
+			await store.load();
+			const view = await mountApp(store);
+			await openSession(view, SESSION);
+			return { store, view };
+		};
+		const other = await shown("77777777-7777-4777-8777-777777777701");
+		expect(headState(other.view)?.textContent).toBe("Waiting");
+		expect(q(other.view, ".workbench-progress-activity").textContent).toBe("Waiting");
+		expect(other.view.el.textContent).toContain("Waiting for usage to reset");
+		expect(other.view.el.querySelector(".usage-wall")).toBeNull();
+		other.view.dispose();
+		other.store.dispose();
+
+		const own = await shown(member);
+		expect(q(own.view, ".usage-wall-sub").textContent).toBe("Keep going with sofie@lund.dk");
+		press(own.view, ".usage-wall button");
+		await flush();
+		own.view.update();
+		expect(continueSurfaceSession).toHaveBeenCalledWith(SESSION);
+		expect(own.view.el.querySelector(".usage-wall")).toBeNull();
+		expect(headState(own.view)?.textContent).toBe("Working");
+		own.view.dispose();
+		own.store.dispose();
+	});
+
 	it("mounts AppWorkbenchView only for code_repo app surfaces, lists sessions first, and leaves website, studio, and ops unchanged", async () => {
 		const webApp = appSummary();
 		const website = summary({ id: "22222222-2222-4222-8222-222222222223", slug: "website", kind: "website" });

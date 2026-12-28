@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { RELEASE_OWNED_FILES } from "./check-release-train-derived-files.mjs";
+import { MACHINE_IMAGES } from "./machine-image-codex.mjs";
 import { isEmbeddedRuntimeAssetPath } from "./runtime-assets-plugin.mjs";
 
 const ACTIVATION_MIGRATION = /^supabase\/migrations\/\d{14}_runtime_bundle_activation(?:_v\d+)?\.sql$/;
@@ -11,6 +12,7 @@ const QUIET_PATH = /(?:^|\/)(?:CHANGELOG\.md|[^/]+\.md)$|^docs-audit\/|^LICENSE$
 
 const RELEASE_DERIVED_EXACT = new Set([
 	...RELEASE_OWNED_FILES,
+	MACHINE_IMAGES,
 	"scripts/generate-cloud-runtime-bundle.mjs",
 	"scripts/test-runtime-bundle-activation.mjs",
 ]);
@@ -80,6 +82,7 @@ export function classifyReleaseDiff(files, options = {}) {
 	let orchestratorChanged = false;
 	let folderServiceChanged = false;
 	let gatewayChanged = false;
+	let machineImagesChanged = false;
 	let nonSqlOperationalChanged = false;
 
 	for (const file of unique) {
@@ -103,6 +106,9 @@ export function classifyReleaseDiff(files, options = {}) {
 		}
 		if (RELEASE_OWNED_FILES.includes(file)) {
 			continue;
+		}
+		if (file === MACHINE_IMAGES) {
+			machineImagesChanged = true;
 		}
 		if (BASE_IMAGE_PATTERNS.some((pattern) => pattern.test(file))) {
 			baseImageChanged = true;
@@ -151,6 +157,7 @@ export function classifyReleaseDiff(files, options = {}) {
 
 	const anyRuntimeOperational =
 		nonSqlOperationalChanged ||
+		machineImagesChanged ||
 		runtimeJsChanged ||
 		baseImageChanged ||
 		claudeBoxChanged ||
@@ -182,6 +189,7 @@ export function classifyReleaseDiff(files, options = {}) {
 		orchestratorChanged,
 		folderServiceChanged,
 		gatewayChanged,
+		machineImagesChanged,
 	};
 }
 
@@ -231,6 +239,7 @@ export function buildReleasePrepPlan(classification, options = {}) {
 			orchestrator: classification.orchestratorChanged,
 			folderService: classification.folderServiceChanged,
 			gateway: classification.gatewayChanged,
+			machineImages: classification.machineImagesChanged,
 		},
 	};
 }
@@ -314,6 +323,7 @@ function main(argv) {
 		`base_image_rebuild=${plan.needsBaseImageRebuild} (compression=${plan.imageCompression})`,
 		`c4c=${plan.runC4c}`,
 		`provers=${plan.provers.length ? plan.provers.join(",") : "none"}`,
+		`machine_images=${plan.changedComponents.machineImages ? "install the images machine-images.json names" : "unchanged"}`,
 		`migrations=${plan.migrations.length ? plan.migrations.join(",") : "none"}`,
 		`watches=home:${plan.watchPolicy.homeWatchMinutes}m claude:${plan.watchPolicy.claudeWatchMinutes}m smoke:${plan.watchPolicy.smokeMinutes}m`,
 	];

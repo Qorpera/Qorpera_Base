@@ -736,6 +736,7 @@ export async function runCodingExecutorMain(environment: NodeJS.ProcessEnv = pro
 	const host = new LxdCodingExecutorHost({
 		control, owner: config.owner, machineIdSha256,
 		vmPolicy: config.vmPolicy, storagePolicy: config.storagePolicy, client: lxd, guest: config.guest, journalRoot, ...(folder ? { folder } : {}),
+		reportNotice: (notice) => console.error(`<3>${JSON.stringify(notice)}`),
 		...(commandSecrets ? { commandSecrets } : {}),
 		...(snapshotBuilder ? { snapshotBuilder } : {}),
 		...(standbyPool ? { standbyPool } : {}),

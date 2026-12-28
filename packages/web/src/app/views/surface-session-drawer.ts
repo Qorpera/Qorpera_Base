@@ -11,8 +11,9 @@ import { confirmDialog, fmtTime, h, icon, personAvatar, replace } from "../../ui
 import { leadingMentions, type MentionTarget, matchTargets, mentionQuery } from "../../ui/mentions.ts";
 import { t } from "../../ui/preferences.ts";
 import { uiScale } from "../../ui/scale.ts";
-import { claudeFailure, claudeLine, claudeSessionText, closedByClaude, waitsForClaude } from "../surface-claude.ts";
+import { claudeFailure, claudeSessionText, closedByClaude } from "../surface-claude.ts";
 import type { SurfaceLook } from "../surface-kinds.ts";
+import { waitLine, waitsOnUsage, waitsToRun } from "../surface-usage.ts";
 import {
 	changeDeliverables,
 	formatConflictPaths,
@@ -46,6 +47,7 @@ import {
 	type KeyedNodeSpec,
 	PendingImageStore,
 } from "./surface-thread-shared.ts";
+import { usageWaitCard } from "./surface-usage-card.ts";
 
 const DRAWER_WIDTH_KEY = "qorpera.web.surface-drawer-width.v1";
 const DRAWER_DEFAULT = 296;
@@ -321,7 +323,7 @@ export function sessionMark(session: SurfaceSession): { readonly mark: string; r
 	if (isVerifyingSession(session)) return { mark: "is-running", label: t("Verifying") };
 	if (session.state === "needs_input" || session.question) return { mark: "is-asking", label: t("Needs you") };
 	if (isRunningSession(session))
-		return waitsForClaude(session) ? { mark: "", label: t("Waiting") } : { mark: "is-running", label: "" };
+		return waitsToRun(session) ? { mark: "", label: t("Waiting") } : { mark: "is-running", label: "" };
 	if (hasConflictedChange(session)) return { mark: "is-failed", label: t("Needs a fix") };
 	const open = session.changes.filter(isOpenChange);
 	if (groupSessionChanges(open).some((entry) => entry.kind === "option_group"))
@@ -431,11 +433,13 @@ export class SurfaceSessionDrawer {
 		hidden: true,
 		"aria-label": t("Teammates to write to"),
 	});
+	readonly #usage = h("div", { class: "surface-drawer-usage", hidden: true });
 	readonly #recipient = h("span", { class: "surface-note-recipient", role: "status", hidden: true });
 	readonly #form = h(
 		"form",
 		{ class: "surface-drawer-foot" },
 		this.#picker,
+		this.#usage,
 		this.#replyStrip,
 		this.#recipient,
 		this.#compose,
@@ -1283,6 +1287,7 @@ export class SurfaceSessionDrawer {
 		];
 		if (sameDeps(this.#shown, deps)) return;
 		this.#shown = deps;
+		this.#syncUsage(undefined);
 		this.#focusedHeadDeps = undefined;
 		this.#focusedTailDeps = undefined;
 		this.#bodyMode = "overview";
@@ -1496,6 +1501,7 @@ export class SurfaceSessionDrawer {
 		if (picked && state.unseenNotes[picked.id]) store.seeNotes(picked.id);
 		if (sameDeps(this.#shown, deps)) return;
 		this.#shown = deps;
+		this.#syncUsage(picked);
 		this.#focusedHeadDeps = undefined;
 		this.#focusedTailDeps = undefined;
 		this.#input.placeholder = closedByClaude(picked) ?? t("Steer this session…");
@@ -1645,6 +1651,7 @@ export class SurfaceSessionDrawer {
 		if (!state.layered[session.surfaceId] && state.unseenNotes[session.id]) store.seeNotes(session.id);
 		if (sameDeps(this.#shown, deps)) return;
 		this.#shown = deps;
+		this.#syncUsage(session);
 		this.#input.placeholder =
 			closedByClaude(session) ??
 			(state.layered[session.surfaceId]
@@ -1694,7 +1701,8 @@ export class SurfaceSessionDrawer {
 		}
 		const tailDeps: readonly unknown[] = [
 			layered,
-			claudeLine(session),
+			waitLine(session),
+			store.myUsageWait(session),
 			closedByClaude(session),
 			this.#canWrite(),
 			session.id,
@@ -1763,9 +1771,9 @@ export class SurfaceSessionDrawer {
 			if (surface && standaloneNotes.length > 0) parts.push(...this.#noteButtons(standaloneNotes));
 			if (unplaced.length > 0) parts.push(this.#deliverableButtons(look, unplaced));
 		}
-		const payer = session.state === "failed" ? undefined : claudeLine(session);
+		const payer = session.state === "failed" || store.myUsageWait(session) ? undefined : waitLine(session);
 		if (payer) parts.push(h("p", { class: "surface-drawer-working", role: "status" }, payer));
-		if (isRunningSession(session) && session.state !== "needs_input" && !waitsForClaude(session))
+		if (isRunningSession(session) && session.state !== "needs_input" && !waitsToRun(session))
 			parts.push(
 				h(
 					"p",
@@ -2212,6 +2220,12 @@ export class SurfaceSessionDrawer {
 		for (const entry of this.#sessionDeliverables(session, surface).open)
 			written.set(entry.change.id, [...(written.get(entry.change.id) ?? []), entry]);
 		const writtenAt = lastStagedNotes(session);
+		const waiting = waitsOnUsage(session) ? session.waitingOnUsage?.userId : undefined;
+		const waitingMessage =
+			waiting &&
+			session.messages
+				.filter((message) => message.authorKind === "member" && message.authorUserId === waiting)
+				.at(-1)?.id;
 		if (session.messages.length > 0) {
 			for (const message of session.messages) {
 				if (isStagedNote(message)) {
@@ -2261,9 +2275,18 @@ export class SurfaceSessionDrawer {
 					author?.userId ?? "",
 					author?.name ?? "",
 					imgKey,
+					message.id === waitingMessage,
 					to?.map((who) => `${who.userId}:${who.name}`) ?? null,
 				]);
-				specs.push({ id, key: contentKey, build: () => messageRow(message, author, images, to) });
+				specs.push({
+					id,
+					key: contentKey,
+					build: () => {
+						const row = messageRow(message, author, images, to);
+						row.classList.toggle("is-waiting", message.id === waitingMessage);
+						return row;
+					},
+				});
 			}
 		} else if (session.prompt) {
 			const creator = this.#person(session.createdByUserId);
@@ -2287,6 +2310,12 @@ export class SurfaceSessionDrawer {
 		}
 		this.#media.prune(keepImages, sending);
 		this.#threadNodes.reconcile(this.#body, specs);
+	}
+
+	#syncUsage(session: SurfaceSession | undefined): void {
+		const card = session && usageWaitCard(this.#store, session);
+		this.#usage.replaceChildren(...(card ? [card] : []));
+		this.#usage.hidden = !card;
 	}
 
 	#person(userId: string | null | undefined): SurfaceTeammate | undefined {

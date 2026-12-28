@@ -1,23 +1,4 @@
 #!/usr/bin/env bash
-# Proof of the coding machine image (5f), run as root on a test machine:
-#
-#   node scripts/run-on-node.mjs --machine node02 --sudo --no-install --no-status -- \
-#     bash deploy/coding-machine/test/prove-coding-image.sh </dev/null
-#
-# It builds the image with build-coding-image.sh in a throwaway build project, makes a throwaway coding machine from
-# it as 5g will (no profiles, no /dev/lxd), and runs test/prove-in-coding-machine.sh inside. The builder and the
-# machine each have one plain card on the test machine's existing bridge (no filters, so LXD adds no nft rule for
-# them); everything else they do happens in their own kernels. The bridge forwards nothing (Docker's FORWARD policy on
-# the test machine drops it), so their downloads go through test/proof-proxy.py, run here as nobody on the bridge's
-# address for the run's length. The test machine's modules, sysctls, nft ruleset, links and LXD state are listed
-# before, while the machine runs and after everything is gone: anything that differs between before and after fails
-# the run. Other runs on the test machine come and go meanwhile, so Docker's tables, chains, rules, links and
-# addresses are left out, and so are the sysctls of links that come and go, the sysctls that changed on their own in
-# the 15 seconds before, and LXD projects that come and go (this run's own are checked gone). Both projects and
-# everything in them are removed at the end, also on failure. Prints PASS lines (the inner proof's among them), then
-# ALL PASSED. The proof inside also runs the executor's commands for a repository's checks and site, as the test
-# machine's Node prints them from the source (test/code-checks-scripts.mjs), and the guest agent itself from its source
-# for the machine's package caches.
 set -euo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)

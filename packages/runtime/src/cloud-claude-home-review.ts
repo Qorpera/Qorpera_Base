@@ -2,7 +2,12 @@ import { createHash, randomUUID } from "node:crypto";
 import { posix } from "node:path";
 import type { JsonValue } from "@qorpera/contracts";
 import { withAbortScopes } from "./abort-scope.ts";
-import { cloudClaudeGitReading } from "./cloud-claude-home-command.ts";
+import {
+	type CloudClaudeBashCall,
+	cloudClaudeBashArguments,
+	cloudClaudeGitReading,
+	cloudClaudeQuoted,
+} from "./cloud-claude-home-command.ts";
 import {
 	bounded,
 	type CloudCodexHomeAction,
@@ -35,8 +40,12 @@ export const CLAUDE_FILE_UNACCOUNTED =
 export const CLAUDE_REVIEW_FAILED =
 	"REVIEW_UNAVAILABLE: The safety review of this action could not run, so it did not happen. You may try the identical action once more; if it fails again, say so in your report.";
 
-const SNAPSHOT = /^source \/slot\/config\/shell-snapshots\/snapshot-bash-[a-z0-9]{1,64}\.sh /;
-const CWD_FILE = / < \/dev\/null && pwd -P >\| \/tmp\/claude-[0-9a-f]{1,16}-cwd$/;
+export const CLAUDE_HANDED_OVER = `__CLAUDE_CC_COMMAND_TEXT="$1" \\builtin exec "$0" -c '\\eval "\\builtin unset -v __CLAUDE_CC_COMMAND_TEXT; \${__CLAUDE_CC_COMMAND_TEXT?}"'`;
+// WHY: Claude Code 2.1.358 starts with the BASH_VERSINFO check when an old bash would read the command differently, and
+// ends without `< /dev/null` when the command has a `<` anywhere, even in quotes.
+const SNAPSHOT =
+	/^(\{ case "\$\{BASH_VERSINFO-\}" in '2'\|'3'(?:\|'4')?\) \\builtin printf '%s\\n' '__CLAUDE_CODE_DID_NOT_RUN_BASH_TOO_OLD='"\$\{BASH_VERSION-\}" >&2; \\builtin exit 126; \\exit 126;; esac; \} && )?source \/slot\/config\/shell-snapshots\/snapshot-bash-[a-z0-9]{1,64}\.sh /;
+const CWD_FILE = /( < \/dev\/null)? && pwd -P >\| \/tmp\/claude-[0-9a-f]{1,16}-cwd$/;
 const BARE = /^[A-Za-z0-9_/.,:@%+=-]$/;
 const RIPGREP_ARGUMENT = /^'((?:[^']|'\\'')*)'(?: |$)/;
 const CALL_ID = /^[A-Za-z0-9_:.-]{1,160}$/;
@@ -81,9 +90,7 @@ export function cloudClaudeShellWord(text: string): string | undefined {
 }
 
 export function cloudClaudeInvocationCommand(invocation: string): { command: string; shape: string } {
-	const shape = invocation
-		.replace(SNAPSHOT, "source <snapshot> ")
-		.replace(CWD_FILE, " < /dev/null && pwd -P >| <cwd>");
+	const shape = invocation.replace(SNAPSHOT, "$1source <snapshot> ").replace(CWD_FILE, "$1 && pwd -P >| <cwd>");
 	const tail = CWD_FILE.exec(invocation);
 	if (!tail) return { command: invocation, shape };
 	const body = invocation.slice(0, tail.index);
@@ -92,6 +99,25 @@ export function cloudClaudeInvocationCommand(invocation: string): { command: str
 	const at = found === 0 ? 0 : found + 4;
 	const command = cloudClaudeShellWord(body.slice(at + 5));
 	return { command: command && command.length > 0 ? command : invocation, shape };
+}
+
+export function cloudClaudeCallCommand(call: CloudClaudeBashCall): { command: string; shape: string } {
+	const { cmd, options = [], args = [] } = call;
+	if (options.length === 0 && args.length === 0) return cloudClaudeInvocationCommand(cmd);
+	const given = cloudClaudeBashArguments(call);
+	const [shell, invocation] = args;
+	if (
+		cmd === CLAUDE_HANDED_OVER &&
+		options.every((option) => option === "--norc") &&
+		args.length === 2 &&
+		shell === "/bin/bash" &&
+		invocation !== undefined
+	) {
+		const { command, shape } = cloudClaudeInvocationCommand(invocation);
+		return { command, shape: `bash ${cloudClaudeQuoted(given.slice(0, -1))} ${shape}` };
+	}
+	const whole = `bash ${cloudClaudeQuoted(given)}`;
+	return { command: whole, shape: whole };
 }
 
 export function cloudClaudeSearchArguments(cmd: string): string[] | undefined {
@@ -109,11 +135,12 @@ export function cloudClaudeSearchArguments(cmd: string): string[] | undefined {
 
 export function cloudClaudeShellAction(
 	machine: CloudCodexHomeMachine,
-	request: { readonly cmd: string; readonly cwd: string },
+	request: CloudClaudeBashCall & { readonly cwd: string },
 	callId: string,
 ): CloudCodexHomeAction | undefined {
-	if (cloudClaudeSearchArguments(request.cmd) || cloudClaudeGitReading(request.cmd)) return undefined;
-	const { command, shape } = cloudClaudeInvocationCommand(request.cmd);
+	const alone = !request.options?.length && !request.args?.length;
+	if (alone && (cloudClaudeSearchArguments(request.cmd) || cloudClaudeGitReading(request.cmd))) return undefined;
+	const { command, shape } = cloudClaudeCallCommand(request);
 	const action = finishAction({
 		tool: "home_command",
 		machine,
