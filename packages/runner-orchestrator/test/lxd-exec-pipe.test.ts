@@ -939,4 +939,55 @@ describe("LXD exec pipe", () => {
 			client.close();
 		}
 	});
+
+	it("leaves every other call its connection while many commands stay open", async () => {
+		const root = await mkdtemp(join(tmpdir(), "qorpera-lxd-many-"));
+		roots.push(root);
+		const socketPath = join(root, "lxd.socket");
+		const sockets = new Set<Socket>();
+		let waits = 0;
+		const server = createServer((request, response) => {
+			request.resume();
+			if (request.method === "GET" && request.url?.includes("/wait?")) {
+				waits++;
+				return;
+			}
+			const body =
+				request.method === "POST"
+					? { type: "async", operation: OPERATION, metadata: { metadata: { fds: SECRETS } } }
+					: { type: "error", error_code: 404, error: "not found" };
+			response
+				.writeHead(request.method === "POST" ? 202 : 404, { "content-type": "application/json" })
+				.end(JSON.stringify(body));
+		});
+		server.on("connection", (socket) => {
+			sockets.add(socket);
+			socket.on("error", () => undefined);
+		});
+		server.on("upgrade", (request: IncomingMessage, socket: Socket) => {
+			const accept = createHash("sha1")
+				.update(`${request.headers["sec-websocket-key"]}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+				.digest("base64");
+			socket.resume();
+			socket.write(
+				`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
+			);
+		});
+		servers.push(server);
+		await new Promise<void>((resolveListen) => server.listen(socketPath, () => resolveListen()));
+		const client = new LxdUnixClient(socketPath, 30);
+		const stop = new AbortController();
+		const open = Array.from({ length: 40 }, () =>
+			client.execInstancePipe(PROJECT, INSTANCE, { ...request, stdin: stalled().stdin }, stop.signal),
+		);
+		const ended = Promise.allSettled(open);
+		try {
+			await expect.poll(() => waits, { timeout: 5000 }).toBe(40);
+			await expect(client.getInstance(PROJECT, INSTANCE, AbortSignal.timeout(2000))).resolves.toBeUndefined();
+		} finally {
+			stop.abort();
+			await ended;
+			for (const socket of sockets) socket.destroy();
+		}
+	});
 });

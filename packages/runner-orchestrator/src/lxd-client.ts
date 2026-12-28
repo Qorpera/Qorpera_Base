@@ -2169,7 +2169,17 @@ export class LxdUnixClient
 		const waitPath = `${envelope.operation}/wait?timeout=${this.#operationTimeoutSeconds}`;
 		for (;;) {
 			signal.throwIfAborted();
-			const wait = await this.#request("GET", waitPath, undefined, signal);
+			const wait = await this.#requestPayload(
+				"GET",
+				waitPath,
+				undefined,
+				undefined,
+				signal,
+				MAX_RESPONSE_BYTES,
+				"json",
+				false,
+				false,
+			);
 			const waited = parseRecord(wait.body, "LXD response");
 			if (wait.status >= 200 && wait.status < 300 && waited.type === "error") {
 				const status = await this.#inspectOperationStatus(envelope.operation, signal);
@@ -2464,6 +2474,7 @@ export class LxdUnixClient
 		maximumResponseBytes = MAX_RESPONSE_BYTES,
 		format: "json" | "text" = "json",
 		allowReusedRetry = true,
+		agent: HttpAgent | false = this.#agent,
 	): Promise<HttpResult> {
 		if (!signal) {
 			const defaultTimeoutMs = defaultLxdRequestTimeoutMs(path, this.#operationTimeoutSeconds);
@@ -2477,6 +2488,7 @@ export class LxdUnixClient
 					maximumResponseBytes,
 					format,
 					allowReusedRetry,
+					agent,
 				),
 			);
 		}
@@ -2487,7 +2499,7 @@ export class LxdUnixClient
 					method,
 					path,
 					socketPath: this.#socketPath,
-					agent: this.#agent,
+					agent,
 					headers: payload ? { ...headers, "content-length": String(payload.byteLength) } : headers,
 					signal,
 				},

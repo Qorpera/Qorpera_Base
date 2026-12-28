@@ -73,6 +73,8 @@ const COMMAND_ENV = Object.freeze({
 });
 const TERMINAL = new Set(["succeeded", "failed", "cancelled", "lost"]);
 const PROC_CONCURRENCY = 24;
+const LAUNCH_GRACE_MS = 60_000;
+const ENDS_READ_AT_START = 4096;
 const REPLY_PRUNE_INTERVAL_MS = 60_000;
 const REPLY_MAX_AGE_MS = 300_000;
 
@@ -114,6 +116,7 @@ interface Intent {
 	schema: "qorpera.machine-command-intent/v1";
 	request: CloudMachineCommandRequest;
 	bootId: string;
+	startedAtMonoMs?: number;
 }
 
 interface Completion {
@@ -379,13 +382,14 @@ async function readIntent(ports: MachineGuestPorts, commandId: string): Promise<
 		| undefined;
 	if (!value) return undefined;
 	if (
-		Object.keys(value).sort().join() !== "bootId,request,schema" ||
+		!/^bootId,request,schema(,startedAtMonoMs)?$/.test(Object.keys(value).sort().join()) ||
 		value.schema !== "qorpera.machine-command-intent/v1"
 	)
 		throw new Error("MACHINE_GUEST_INTENT_INVALID");
 	const request = parseCloudMachineCommandRequest(value.request);
 	if (request.commandId !== commandId) throw new Error("MACHINE_GUEST_INTENT_INVALID");
-	return { schema: "qorpera.machine-command-intent/v1", request, bootId: guestUuid(value.bootId) };
+	guestUuid(value.bootId);
+	return { ...(value as unknown as Intent), request };
 }
 
 async function readCompletion(ports: MachineGuestPorts, commandId: string): Promise<Completion | undefined> {
@@ -441,8 +445,17 @@ async function observe(
 					if (state === "cancelled") exitCode = null;
 					else if (state === "failed" && (exitCode === null || exitCode < 1 || exitCode > 255)) exitCode = 1;
 				}
-			} else if (fields.LoadState === "not-found" && cancelled && launched) {
-				state = "cancelled";
+			} else if (fields.LoadState === "not-found") {
+				// WHY: The daemon stops a unit once its completion is on disk, which may be after the read above.
+				const late = await readCompletion(ports, commandId);
+				if (late) return { state: late.state, exitCode: late.exitCode };
+				if (cancelled && launched) state = "cancelled";
+				else if (
+					!launched &&
+					intent.startedAtMonoMs !== undefined &&
+					(await (ports.nowMs ?? uptimeMs)()) - intent.startedAtMonoMs > LAUNCH_GRACE_MS
+				)
+					state = "lost";
 			}
 		} catch {
 			state = "unconfirmed";
@@ -516,7 +529,12 @@ export async function startMachineCommand(
 	}
 	if (!(await leaseLive(ports))) throw new Error("MACHINE_GUEST_LEASE_UNAVAILABLE");
 	await mkdir(paths.directory, { mode: 0o755 });
-	await retain(paths.intent, { schema: "qorpera.machine-command-intent/v1", request, bootId: guest.bootId });
+	await retain(paths.intent, {
+		schema: "qorpera.machine-command-intent/v1",
+		request,
+		bootId: guest.bootId,
+		startedAtMonoMs: await (ports.nowMs ?? uptimeMs)(),
+	});
 	const log = await open(
 		paths.log,
 		constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
@@ -2187,10 +2205,10 @@ export async function runMachineGuestDaemon(
 	const boot = await (p.bootId ?? currentBoot)().catch(() => undefined);
 	const sl = p.sleep ?? ((ms: number) => new Promise<void>((d) => setTimeout(d, ms)));
 	const send = (f: Record<string, unknown>) => {
-		if (!output.destroyed && !output.writableEnded) output.write(`${JSON.stringify(f)}\n`);
+		if (!output.destroyed && !output.writableEnded)
+			output.write(`${JSON.stringify({ schema: MACHINE_GUEST_DAEMON_SCHEMA, ...f })}\n`);
 	};
 	send({
-		schema: MACHINE_GUEST_DAEMON_SCHEMA,
 		type: "ready",
 		...(boot ? { bootId: boot } : {}),
 		...(hasCmdExec(p) ? { screenDaemon: true } : {}),
@@ -2201,15 +2219,18 @@ export async function runMachineGuestDaemon(
 	let tail: Promise<unknown> = Promise.resolve();
 	const ws = new Map<string, Set<() => void>>();
 	const wd = new Set<string>();
-	let off = 0;
+	let off = await lstat(roots(p).relaysEnded).then(
+		(s) => Math.max(0, s.size - ENDS_READ_AT_START),
+		() => 0,
+	);
 	let fsw: FSWatcher | undefined;
 	let tm: NodeJS.Timeout | undefined;
 	let rd = false;
+	let again = false;
 	let closed = false;
 
 	const emitEnd = (commandId: string, state: string, exitCode: number | null) =>
 		send({
-			schema: MACHINE_GUEST_DAEMON_SCHEMA,
 			type: "event",
 			event: "command-ended",
 			commandId,
@@ -2233,6 +2254,7 @@ export async function runMachineGuestDaemon(
 	};
 
 	const readEnded = async (): Promise<void> => {
+		again = rd;
 		if (rd || closed) return;
 		rd = true;
 		try {
@@ -2254,6 +2276,7 @@ export async function runMachineGuestDaemon(
 			if (nl < 0) return;
 			const done = raw.slice(0, nl + 1);
 			off += Buffer.byteLength(done);
+			const units: string[] = [];
 			for (const l of done.split("\n")) {
 				const [lb, cid] = l.split(" ");
 				if (!cid || !UUID.test(cid) || (boot && lb !== boot)) continue;
@@ -2263,11 +2286,13 @@ export async function runMachineGuestDaemon(
 					for (const fn of s) fn();
 				}
 				if (wd.delete(cid)) void checkEnd(cid, 4);
-				if (hasCmdExec(p) && existsSync(commandPaths(p, cid).completion))
-					void ctl(p, ["stop", commandPaths(p, cid).unit]).catch(() => undefined);
+				const { completion, unit } = commandPaths(p, cid);
+				if (existsSync(completion)) units.push(unit);
 			}
+			if (units.length) void ctl(p, ["stop", ...units]).catch(() => undefined);
 		} finally {
 			rd = false;
+			if (again) void readEnded();
 		}
 	};
 
@@ -2373,9 +2398,9 @@ export async function runMachineGuestDaemon(
 							dm,
 							typeof j.expectedBootId === "string" ? j.expectedBootId : undefined,
 						);
-						send({ schema: MACHINE_GUEST_DAEMON_SCHEMA, type: "reply", id, result });
+						send({ type: "reply", id, result });
 					} catch (e) {
-						send({ schema: MACHINE_GUEST_DAEMON_SCHEMA, type: "reply", id, error: codingErrorCode(e) });
+						send({ type: "reply", id, error: codingErrorCode(e) });
 					}
 				})();
 				inf.add(w);

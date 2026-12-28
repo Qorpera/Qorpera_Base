@@ -1,10 +1,13 @@
+import { randomUUID } from "node:crypto";
 import { PassThrough } from "node:stream";
+import { setTimeout as delay } from "node:timers/promises";
 import { describe, expect, it } from "vitest";
 import {
 	MACHINE_GUEST_DAEMON_SCHEMA,
 	MachineGuestDaemonPool,
 	MachineGuestDaemonRefusal,
 } from "../src/machine-guest-daemon.ts";
+import { GuestDaemonClient, type GuestDaemonFrame } from "./helpers/guest-daemon-client.ts";
 
 describe("MachineGuestDaemonPool", () => {
 	it("multiplexes concurrent requests, emits events, recovers on close, and beats cold spawn >=10x", async () => {
@@ -245,5 +248,119 @@ describe("MachineGuestDaemonPool", () => {
 		);
 		expect(spawns).toBe(2);
 		pool.closeAll();
+	});
+
+	it("calls the client as its own method, which a client with private members needs", async () => {
+		const client = new GuestDaemonClient({
+			schema: MACHINE_GUEST_DAEMON_SCHEMA,
+			reply: (frame) => ({ result: { op: frame.op } }),
+		});
+		const pool = new MachineGuestDaemonPool({ client, helperPath: "/opt/helper.mjs" });
+		const signal = new AbortController().signal;
+		await expect(pool.request("machines", "vm", { op: "ping" }, signal)).resolves.toEqual({ op: "ping" });
+		await expect(pool.request("machines", "vm", { op: "read" }, signal)).resolves.toEqual({ op: "read" });
+		expect(client.sessions).toBe(1);
+		await pool.closeAll();
+		expect(client.open).toEqual([]);
+	});
+
+	it("lets the other calls of a session finish when one of them gets no answer, and opens the next beside it", async () => {
+		const client = new GuestDaemonClient({
+			schema: MACHINE_GUEST_DAEMON_SCHEMA,
+			reply: async (frame, session) => {
+				if (frame.op === "stuck") return undefined;
+				if (frame.op === "start") await delay(100);
+				return { result: { op: frame.op, session } };
+			},
+		});
+		const pool = new MachineGuestDaemonPool({ client, helperPath: "/opt/helper.mjs" });
+		const signal = new AbortController().signal;
+		const start = pool.request("machines", "vm", { op: "start" }, signal);
+		await expect(pool.request("machines", "vm", { op: "stuck" }, signal, 20)).rejects.toThrow(
+			"MACHINE_GUEST_DAEMON_TIMEOUT",
+		);
+		await expect(pool.request("machines", "vm", { op: "read" }, signal)).resolves.toEqual({ op: "read", session: 2 });
+		await expect(start).resolves.toEqual({ op: "start", session: 1 });
+		await expect.poll(() => client.open).toEqual([2]);
+		await pool.closeAll();
+		expect(client.open).toEqual([]);
+	});
+
+	it("gives up a session of another boot than the caller expects, once its other calls are done", async () => {
+		const [before, now] = [randomUUID(), randomUUID()];
+		const fake = {
+			schema: MACHINE_GUEST_DAEMON_SCHEMA,
+			ready: { bootId: before },
+			reply: async (frame: GuestDaemonFrame, session: number) => {
+				if (frame.op === "read") await delay(100);
+				return { result: { op: frame.op, session } };
+			},
+		};
+		const client = new GuestDaemonClient(fake);
+		const pool = new MachineGuestDaemonPool({ client, helperPath: "/opt/helper.mjs" });
+		const signal = new AbortController().signal;
+		await pool.request("machines", "vm", { op: "ping" }, signal);
+		fake.ready = { bootId: now };
+		const read = pool.request("machines", "vm", { op: "read" }, signal);
+		await expect(
+			pool.request("machines", "vm", { op: "start", args: ["one"], expectedBootId: now }, signal),
+		).rejects.toThrow("MACHINE_GUEST_BOOT_CHANGED");
+		await expect(
+			pool.request("machines", "vm", { op: "start", args: ["one"], expectedBootId: now }, signal),
+		).resolves.toEqual({ op: "start", session: 2 });
+		await expect(read).resolves.toEqual({ op: "read", session: 1 });
+		await expect.poll(() => client.open).toEqual([2]);
+		await pool.closeAll();
+	});
+
+	it("closes only once the guest is done with what it was asked, also when the caller is gone", async () => {
+		let done = false;
+		const client = new GuestDaemonClient({
+			schema: MACHINE_GUEST_DAEMON_SCHEMA,
+			reply: async (frame) => {
+				if (frame.op !== "start") return { result: {} };
+				await delay(100);
+				done = true;
+				return { result: {} };
+			},
+		});
+		const pool = new MachineGuestDaemonPool({ client, helperPath: "/opt/helper.mjs" });
+		const leaving = new AbortController();
+		await pool.request("machines", "vm", { op: "ping" }, leaving.signal);
+		const start = pool.request("machines", "vm", { op: "start" }, leaving.signal);
+		await delay(20);
+		leaving.abort(new Error("LEFT"));
+		await expect(start).rejects.toThrow("LEFT");
+		expect(done).toBe(false);
+		await pool.closeAll();
+		expect(done).toBe(true);
+	});
+
+	it("opens nothing for a call that is already over, and a session nobody waits for ends quietly", async () => {
+		const unhandled: unknown[] = [];
+		const seen = (error: unknown) => unhandled.push(error);
+		process.on("unhandledRejection", seen);
+		try {
+			const client = new GuestDaemonClient({
+				schema: MACHINE_GUEST_DAEMON_SCHEMA,
+				ready: false,
+				reply: () => undefined,
+			});
+			const pool = new MachineGuestDaemonPool({ client, helperPath: "/opt/helper.mjs", connectTimeoutMs: 20 });
+			await expect(
+				pool.request("machines", "vm", { op: "ping" }, AbortSignal.abort(new Error("OVER"))),
+			).rejects.toThrow("OVER");
+			expect(client.sessions).toBe(0);
+			const leaving = new AbortController();
+			const left = pool.request("machines", "vm", { op: "ping" }, leaving.signal);
+			leaving.abort(new Error("LEFT"));
+			await expect(left).rejects.toThrow("LEFT");
+			await delay(50);
+			expect(client.sessions).toBe(1);
+			expect(client.open).toEqual([]);
+			expect(unhandled).toEqual([]);
+		} finally {
+			process.off("unhandledRejection", seen);
+		}
 	});
 });

@@ -60,6 +60,7 @@ import type {
 } from "../src/lxd-client.ts";
 import { watchAbortSignalAny } from "./helpers/abort-any.ts";
 import { testAgentMac, testAgentPlug } from "./helpers/coding-machine.ts";
+import { GuestDaemonClient } from "./helpers/guest-daemon-client.ts";
 
 const state = vi.hoisted(() => ({
 	controlPath: "",
@@ -9232,6 +9233,48 @@ describe("company machine host abort scoping, stream teardown, and pass pacing",
 			),
 		).rejects.toThrow("MACHINE_GUEST_BOOT_CHANGED");
 		expect(receivedStarts).toEqual([`${fWithPipe.boot}:${commandId1}`]);
+	});
+
+	it("reads a command whose start the daemon answers as unconfirmed, and starts it once", async () => {
+		const f = await fixture();
+		await f.host.pass(f.signal);
+		f.running();
+		const commandId = randomUUID();
+		const ops: unknown[] = [];
+		const daemon = new GuestDaemonClient({
+			schema: "qorpera.machine-guest-daemon/v1",
+			ready: { bootId: f.boot },
+			reply: (frame) => {
+				ops.push(frame.op);
+				const ended = frame.op === "read";
+				const bytes = ended ? 3 : 0;
+				return {
+					result: {
+						schema: "qorpera.machine-command-result/v1",
+						machineId: id(2),
+						commandId,
+						inputSha256: "e".repeat(64),
+						state: ended ? "succeeded" : "unconfirmed",
+						exitCode: ended ? 0 : null,
+						truncated: false,
+						log: { offset: 0, nextOffset: bytes, totalBytes: bytes, limitBytes: 67108864, limitReached: false },
+						output: ended ? "hi\n" : "",
+					},
+				};
+			},
+		});
+		Object.assign(f.client, { execInstancePipe: daemon.execInstancePipe.bind(daemon) });
+		f.client.pushInstanceFile.mockClear();
+		await expect(
+			f.host.command(
+				{ machineId: id(2), placementId: id(6), commandId, inputSha256: "e".repeat(64) },
+				{ action: "start", commandId, inputSha256: "e".repeat(64), command: "echo hi", timeoutMs: null },
+				f.signal,
+			),
+		).resolves.toMatchObject({ state: "succeeded", output: "hi\n" });
+		expect(ops).toEqual(["start", "read"]);
+		expect(f.client.pushInstanceFile).not.toHaveBeenCalled();
+		await f.host.close();
 	});
 
 	it("claims a matching pre-warmed standby VM via rename without calling LXD create", async () => {

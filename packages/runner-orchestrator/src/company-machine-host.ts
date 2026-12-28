@@ -194,6 +194,8 @@ export const COMPANY_MACHINE_SCREEN_HELPER = "/opt/qorpera-machine/cloud-machine
 const SCREEN_HEADER_BYTES = 65536;
 const SCREEN_PNG_BYTES = 8 * 1024 * 1024;
 const SCREEN_OUTPUT_BYTES = SCREEN_PNG_BYTES + SCREEN_HEADER_BYTES;
+const GUEST_DAEMON_CONNECT_MS = 30000;
+const GUEST_START_WAIT_MS = 250;
 const SCREEN_DAEMON_SCHEMA = "qorpera.machine-screen-daemon/v1";
 const SCREEN_DAEMON_MAX_FRAME_BYTES = 12 * 1024 * 1024;
 const SCREEN_REFUSAL_SCHEMA = "qorpera.machine-screen-refusal/v1";
@@ -1135,13 +1137,13 @@ export class LxdCompanyMachineHost {
 		this.#daemon = new MachineGuestDaemonPool({
 			client: client as LxdInstanceExecPipeClient,
 			helperPath: PATHS.helper,
-			connectTimeoutMs: 2500,
+			connectTimeoutMs: GUEST_DAEMON_CONNECT_MS,
 			onEvent: () => this.wake(),
 		});
 		this.#screenDaemon = new MachineGuestDaemonPool({
 			client: client as LxdInstanceExecPipeClient,
 			helperPath: COMPANY_MACHINE_SCREEN_HELPER,
-			connectTimeoutMs: 2500,
+			connectTimeoutMs: GUEST_DAEMON_CONNECT_MS,
 			schema: SCREEN_DAEMON_SCHEMA,
 			maxFrameBytes: SCREEN_DAEMON_MAX_FRAME_BYTES,
 		});
@@ -1359,7 +1361,6 @@ export class LxdCompanyMachineHost {
 						JSON.stringify({ schema: "qorpera.machine-guest-refusal/v1", code: error.code }),
 						"utf8",
 					);
-				this.#daemon.evict(plan.project, plan.name);
 			}
 		}
 		const nonce = randomUUID();
@@ -1961,7 +1962,6 @@ export class LxdCompanyMachineHost {
 			} catch (error) {
 				if (signal.aborted) throw error;
 				if (error instanceof MachineGuestDaemonRefusal) throw new Error(error.code);
-				this.#daemon.evict(plan.project, plan.name);
 			}
 		}
 		if (!answer) {
@@ -2491,9 +2491,8 @@ export class LxdCompanyMachineHost {
 		await Promise.allSettled([...this.#work.values(), this.#diskReport]);
 	}
 
-	close(): void {
-		this.#daemon.closeAll();
-		this.#screenDaemon.closeAll();
+	async close(): Promise<void> {
+		await Promise.all([this.#daemon.closeAll(), this.#screenDaemon.closeAll()]);
 	}
 	async codingValue(run: CompanyMachineCodingValue, signal: AbortSignal): Promise<CompanyMachineCodingValueOutcome> {
 		const pipe = this.#options.client.execInstancePipe?.bind(this.#options.client);
@@ -4165,26 +4164,30 @@ export class LxdCompanyMachineHost {
 			let value: Record<string, unknown> | undefined;
 			if (this.#daemon.supported) {
 				try {
-					const daemonResult = await this.#daemon.request(
+					let daemonResult = await this.#daemon.request(
 						machine.project,
 						name,
 						{
 							op: "start",
 							args: [commandId],
 							stdin: startPayload(),
-							waitMs: 1500,
+							waitMs: GUEST_START_WAIT_MS,
 							...(on ? { expectedBootId: on } : {}),
 						},
 						signal,
 					);
+					// WHY: Images up to 12 Dec 2026 say unconfirmed when the command ends while its start looks at the unit.
+					if (isRecord(daemonResult) && daemonResult.state === "unconfirmed")
+						daemonResult = await this.#daemon.request(
+							machine.project,
+							name,
+							{ op: "read", args: [commandId] },
+							signal,
+						);
 					if (isRecord(daemonResult)) value = daemonResult;
 				} catch (error) {
 					if (signal.aborted) throw error;
-					if (error instanceof MachineGuestDaemonRefusal) {
-						if (error.code === "MACHINE_GUEST_BOOT_CHANGED") this.#daemon.evict(machine.project, name);
-						throw new Error(error.code);
-					}
-					this.#daemon.evict(machine.project, name);
+					if (error instanceof MachineGuestDaemonRefusal) throw new Error(error.code);
 				}
 			}
 			if (!value) {
@@ -4242,7 +4245,6 @@ export class LxdCompanyMachineHost {
 			} catch (error) {
 				if (signal.aborted) throw error;
 				if (error instanceof MachineGuestDaemonRefusal) throw new Error(error.code);
-				this.#daemon.evict(machine.project, name);
 			}
 		}
 		if (!value) {
