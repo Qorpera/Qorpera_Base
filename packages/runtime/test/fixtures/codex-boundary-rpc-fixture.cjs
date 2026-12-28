@@ -230,8 +230,15 @@ const reviewThreadId = "thread_review";
 const reviewTurnId = "turn_review";
 const reviewThreadIds = [];
 let reviewTurnCount = 0;
+const reviewMany = mode === "review-many";
+const reviewPrompts = [];
+const garbledOutput = { kind: "function_call_output", callId: "garbled_1", output: "failed to parse function arguments" };
+const reviewVerdict = (id, threadId, turnId, decision) => write({ id, method: "item/tool/call", params: {
+	threadId, turnId, callId: id === "verdict_request" ? "verdict_1" : id, namespace: "qorpera", tool: "review_verdict",
+	arguments: { decision, ruleIds: [], builtIn: decision === "deny" ? "not_requested" : "none", reason: decision === "deny" ? "Denied." : "Fine.", proposedRule: "" },
+} });
 let reviewClosingFence;
-const reviewEvidence = { reviewerThread: null, reviewerTurn: null, prewarm: null, verdictReply: null, closingFence: null, interrupt: null, threads: [], turns: [] };
+const reviewEvidence = { reviewerThread: null, reviewerTurn: null, prewarm: null, verdictReply: null, closingFence: null, interrupt: null, interrupts: [], turns: [], replies: {} };
 const usage = (total = {}, last = {}) => ({
 	total: { inputTokens: 23, outputTokens: 7, cachedInputTokens: 3, cacheWriteInputTokens: 5, reasoningOutputTokens: 2, totalTokens: 30, ...total },
 	last: { inputTokens: 2, outputTokens: 1, cachedInputTokens: 0, cacheWriteInputTokens: 0, reasoningOutputTokens: 0, totalTokens: 3, ...last },
@@ -464,9 +471,8 @@ async function handle(message) {
 		write({ id: message.id, result: { thread: { id } } });
 	} else if (message.method === "thread/start" && mode.startsWith("review") && threadParameters) {
 		reviewEvidence.reviewerThread = message.params;
-		const id = mode === "review-reuse" ? `thread_review_${reviewThreadIds.length + 1}` : reviewThreadId;
+		const id = reviewMany ? `thread_review_${reviewThreadIds.length + 1}` : reviewThreadId;
 		reviewThreadIds.push(id);
-		reviewEvidence.threads.push(id);
 		if (mode === "review-compact") writeFileSync(`${evidencePath}.review-started`, "");
 		else reviewEvidence.prewarm = await fence([], { threadId: id, turnId: "", purpose: "prewarm" });
 		write({ id: message.id, result: { thread: { id } } });
@@ -476,9 +482,12 @@ async function handle(message) {
 		(message.params.threadId === reviewThreadId || reviewThreadIds.includes(message.params.threadId))
 	) {
 		const activeThreadId = message.params.threadId;
-		const activeTurnId = mode === "review-reuse" ? `turn_review_${++reviewTurnCount}` : reviewTurnId;
+		const activeTurnId = reviewMany ? `turn_review_${++reviewTurnCount}` : reviewTurnId;
 		reviewEvidence.reviewerTurn = message.params;
 		reviewEvidence.turns.push({ threadId: activeThreadId, turnId: activeTurnId });
+		const promptText = String(message.params.input?.[0]?.text ?? "");
+		reviewPrompts.push(promptText);
+		if (promptText.includes("OTHER_TURN")) reviewVerdict("verdict_other_turn", activeThreadId, "turn_of_another_review", "allow");
 		if (mode === "review-turn-start-stalled") {
 			writeFileSync(`${evidencePath}.review-turn-start`, "");
 			setTimeout(() => write({ id: message.id, result: { turn: { id: activeTurnId } } }), 350);
@@ -490,6 +499,13 @@ async function handle(message) {
 		await fence([], { threadId: activeThreadId, turnId: activeTurnId });
 		// The reviewer's text never matters; only its verdict tool call does.
 		write({ method: "item/agentMessage/delta", params: { threadId: activeThreadId, turnId: activeTurnId, delta: "PRIVATE_REVIEW_CANARY" } });
+		if (promptText.includes("NO_ANSWER")) {
+			writeFileSync(`${evidencePath}.review-waiting`, "");
+			return;
+		}
+		if (promptText.includes("GARBLED"))
+			reviewEvidence.secondFence = await fence([garbledOutput], { threadId: activeThreadId, turnId: activeTurnId });
+		if (promptText.includes("ASKED_AGAIN")) reviewEvidence.secondFence = await fence([], { threadId: activeThreadId, turnId: activeTurnId });
 		if (mode === "review-no-verdict") {
 			write({ method: "turn/completed", params: { threadId: activeThreadId, turn: { id: activeTurnId, status: "completed", error: null } } });
 			return;
@@ -516,13 +532,7 @@ async function handle(message) {
 			} });
 			return;
 		}
-		const promptText = String(message.params.input?.[0]?.text ?? "");
-		const decision = mode === "review-reuse" && promptText.includes("DENY_ME") ? "deny" : "allow";
-		const callId = mode === "review-reuse" ? `verdict_${reviewTurnCount}` : "verdict_1";
-		write({ id: mode === "review-reuse" ? `verdict_request_${reviewTurnCount}` : "verdict_request", method: "item/tool/call", params: {
-			threadId: activeThreadId, turnId: activeTurnId, callId, namespace: "qorpera", tool: "review_verdict",
-			arguments: { decision, ruleIds: [], builtIn: decision === "deny" ? "not_requested" : "none", reason: decision === "deny" ? "Denied." : "Fine.", proposedRule: "" },
-		} });
+		reviewVerdict(reviewMany ? `verdict_request_${reviewTurnCount}` : "verdict_request", activeThreadId, activeTurnId, promptText.includes("DENY_ME") ? "deny" : "allow");
 	} else if (message.method === "turn/start" && compacting && compactThreadIds.includes(message.params.threadId)) {
 		const turn = compactEvidence.compactTurns.push(message.params);
 		if (mode === "compact-side-turn-start-stalled") {
@@ -1101,15 +1111,40 @@ async function handle(message) {
 		(message.params.threadId === reviewThreadId || reviewThreadIds.includes(message.params.threadId))
 	) {
 		reviewEvidence.interrupt = message.params;
+		reviewEvidence.interrupts.push(message.params);
 		if (mode === "review-turn-start-stalled") writeFileSync(`${evidencePath}.review-interrupt`, JSON.stringify(message.params));
 		write({ id: message.id, result: {} });
+		if (existsSync(`${evidencePath}.review-waiting`)) reviewVerdict("verdict_late", message.params.threadId, message.params.turnId, "allow");
 		write({ method: "turn/completed", params: { threadId: message.params.threadId, turn: { id: message.params.turnId ?? reviewTurnId, status: "interrupted", error: null } } });
+	} else if (reviewMany && String(message.id).startsWith("verdict_")) {
+		reviewEvidence.replies[message.id] = message.error?.code ?? "recorded";
+		if (message.error) return;
+		const number = message.id.split("_").at(-1);
+		const at = { threadId: `thread_review_${number}`, turnId: `turn_review_${number}` };
+		const prompt = reviewPrompts[number - 1];
+		if (prompt.includes("UNFINISHED")) {
+			const error = { message: "Rate limit", codexErrorInfo: "rateLimitExceeded" };
+			write({ method: "turn/completed", params: { threadId: at.threadId, turn: { id: at.turnId, status: "failed", error } } });
+			return;
+		}
+		if (prompt.includes("NO_END")) return;
+		if (prompt.includes("THEN_ALLOW")) reviewVerdict(`verdict_after_${number}`, at.threadId, at.turnId, "allow");
+		const verdictOutput = { kind: "function_call_output", callId: message.id, output: message.result.contentItems[0].text };
+		if (prompt.includes("USAGE_OF_ANOTHER_TURN")) tokenUpdate(usage(), { ...at, turnId: "turn_of_another_review" });
+		else if (!prompt.includes("BROKEN_OFF") && !prompt.includes("USAGE_LATE")) tokenUpdate(usage(), at);
+		await fence(prompt.includes("TWO_ANSWERS") ? [garbledOutput, verdictOutput] : [verdictOutput], at);
+		if (prompt.includes("USAGE_LATE")) {
+			await new Promise((resolve) => setTimeout(resolve, 50));
+			tokenUpdate(usage(), at);
+		}
+		const error = { message: "Fatal error: Cloud result boundary unavailable", codexErrorInfo: "other" };
+		write({ method: "turn/completed", params: { threadId: at.threadId, turn: { id: at.turnId, status: "failed", error } } });
 	} else if (message.id === "reviewer_wrong_tool") {
 		reviewEvidence.wrongTool = message;
 		write({ method: "turn/completed", params: { threadId: reviewThreadId, turn: { id: reviewTurnId, status: "completed", error: null } } });
 	} else if (message.id === "verdict_request") {
 		reviewEvidence.verdictReply = message;
-		// A closing request of the reviewer can still arrive before the interrupt lands.
+		tokenUpdate(usage(), { threadId: reviewThreadId, turnId: reviewTurnId });
 		reviewClosingFence = fence([{ kind: "function_call_output", callId: "verdict_1", output: message.result.contentItems[0].text }], { threadId: reviewThreadId, turnId: reviewTurnId });
 		reviewEvidence.closingFence = await reviewClosingFence;
 	} else if (message.id === "review_tool") {

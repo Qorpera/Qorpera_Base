@@ -44,7 +44,11 @@ import {
 	CloudPictureUnavailable,
 } from "@qorpera/runtime/cloud-picture-channel";
 import { CloudRunLog } from "@qorpera/runtime/cloud-run-log";
-import { CloudRuntimeObservability, type CloudRuntimeObservation } from "@qorpera/runtime/cloud-runtime-observability";
+import {
+	CloudRuntimeObservability,
+	type CloudRuntimeObservation,
+	cloudRuntimeErrorCategory,
+} from "@qorpera/runtime/cloud-runtime-observability";
 import {
 	CLOUD_VOICE_READER_RULE,
 	CloudVoiceChannel,
@@ -1911,15 +1915,13 @@ it("reviews an acting call in a second thread of the same app-server before runn
 		request: "Email Bob.",
 		action: { tool: "send_email", target: "bob@acme.test" },
 	});
-	// The verdict is acknowledged, the reviewer's turn is stopped, and its closing
-	// request releases only that acknowledgement, never an agent tool result.
 	expect(recorded.verdictReply.result).toEqual({
 		contentItems: [{ type: "inputText", text: '{"recorded":true}' }],
 		success: true,
 	});
-	expect(recorded.interrupt).toEqual({ threadId: "thread_review", turnId: "turn_review" });
 	expect(recorded.closingFence.outputs).toEqual([
 		{ kind: "function_call_output", callId: "verdict_1", output: '{"recorded":true}' },
+		{ kind: "function_call_output", callId: recorded.closingFence.requestId, output: '{"recorded":false}' },
 	]);
 	expect(recorded.prewarm).toMatchObject({ threadId: "thread_review", outputs: [] });
 	// Only the agent's own requests are recorded as its context.
@@ -3175,11 +3177,14 @@ describe("side-thread turn/start cancellation", () => {
 		expect(interrupt).toEqual({ threadId: "thread_review", turnId: "turn_review" });
 	});
 
-	it("reuses one Codex reviewer thread across allow verdicts and retires it immediately on deny", async () => {
+	function reviewsInOneCall(
+		judge: (review: (prompt: string, signal?: AbortSignal) => Promise<string>, evidence: string) => Promise<unknown>,
+		signal?: AbortSignal,
+	) {
 		const reviewer = new CloudActionReviewChannel();
-		const decisions: unknown[] = [];
-		const started = run("review-reuse", {
+		const started = run("review-many", {
 			reviewer,
+			...(signal ? { signal } : {}),
 			tools: [
 				{
 					name: "send_email",
@@ -3188,37 +3193,158 @@ describe("side-thread turn/start cancellation", () => {
 					inputSchema: { type: "object", properties: { to: { type: "string" } }, additionalProperties: false },
 					parseArguments: (value) => value,
 					execute: async (_args, context) => {
-						const base = {
-							instructions: CLOUD_ACTION_REVIEW_INSTRUCTIONS,
-							effort: "low" as const,
-							model: "gpt-6-luna",
-						};
-						decisions.push(await reviewer.review({ ...base, prompt: "Allow action 1" }, context.signal));
-						decisions.push(await reviewer.review({ ...base, prompt: "Allow action 2" }, context.signal));
-						decisions.push(await reviewer.review({ ...base, prompt: "DENY_ME action 3" }, context.signal));
-						decisions.push(await reviewer.review({ ...base, prompt: "Allow action 4" }, context.signal));
+						await judge(
+							(prompt, reviewSignal = context.signal) =>
+								reviewer
+									.review(
+										{
+											instructions: CLOUD_ACTION_REVIEW_INSTRUCTIONS,
+											effort: "low",
+											model: "gpt-6-luna",
+											prompt,
+										},
+										reviewSignal,
+									)
+									.then(
+										(value) => (value as { decision: string }).decision,
+										(error: unknown) => `${cloudRuntimeErrorCategory(error)}: ${(error as Error).message}`,
+									),
+							started.evidence,
+						);
 						return { kind: "text", value: "Done." };
 					},
 				},
 			],
 		});
-		await expect(started.result).resolves.toMatchObject({ providerSessionId: "thread_fixture", toolCalls: 1 });
-		expect(decisions.map((item) => (item as { decision: string }).decision)).toEqual([
-			"allow",
-			"allow",
-			"deny",
-			"allow",
-		]);
-		const recorded = JSON.parse(await readFile(started.evidence, "utf8")) as {
-			threads: string[];
-			turns: Array<{ threadId: string; turnId: string }>;
+		return {
+			result: started.result,
+			recorded: async () =>
+				JSON.parse(await readFile(started.evidence, "utf8")) as {
+					turns: Array<{ threadId: string; turnId: string }>;
+					interrupts: Array<{ threadId: string; turnId: string }>;
+					replies: Record<string, unknown>;
+					secondFence?: { requestId: string; outputs: Array<{ callId: string; output: string }> };
+				},
 		};
-		expect(recorded.threads).toEqual(["thread_review_1", "thread_review_2"]);
-		expect(recorded.turns).toEqual([
-			{ threadId: "thread_review_1", turnId: "turn_review_1" },
-			{ threadId: "thread_review_1", turnId: "turn_review_2" },
-			{ threadId: "thread_review_1", turnId: "turn_review_3" },
-			{ threadId: "thread_review_2", turnId: "turn_review_4" },
+	}
+
+	it("gives every review a thread of its own, one after another and several at once", async () => {
+		const answers: string[] = [];
+		const { result, recorded } = reviewsInOneCall(async (review) => {
+			for (const prompt of ["One", "Two", "DENY_ME three", "Four"]) answers.push(await review(prompt));
+			answers.push(...(await Promise.all([review("Five"), review("DENY_ME six"), review("Seven")])));
+		});
+		await expect(result).resolves.toMatchObject({ providerSessionId: "thread_fixture", toolCalls: 1 });
+		expect(answers).toEqual(["allow", "allow", "deny", "allow", "allow", "deny", "allow"]);
+		expect((await recorded()).turns).toEqual(
+			answers.map((_, index) => ({ threadId: `thread_review_${index + 1}`, turnId: `turn_review_${index + 1}` })),
+		);
+	});
+
+	it("refuses an answer that is no verdict, also when an allow follows it in the same turn", async () => {
+		const answers: string[] = [];
+		const { result, recorded } = reviewsInOneCall(async (review) => {
+			for (const prompt of ["GARBLED one", "Two"]) answers.push(await review(prompt));
+		});
+		await result;
+		expect(answers).toEqual(["invalid_response: Native review answer was not one verdict", "allow"]);
+		const { replies, secondFence } = await recorded();
+		expect(replies).toEqual({ verdict_request_1: -32601, verdict_request_2: "recorded" });
+		expect(secondFence?.outputs.map(({ callId }) => callId)).toEqual(["garbled_1", secondFence?.requestId]);
+	});
+
+	it("ends a review whose model would be asked again, and takes no later allow", async () => {
+		const answers: string[] = [];
+		const { result, recorded } = reviewsInOneCall(async (review) => {
+			for (const prompt of ["ASKED_AGAIN one", "Two"]) answers.push(await review(prompt));
+		});
+		await result;
+		expect(answers).toEqual(["provider_failed: Native review was not answered in one request", "allow"]);
+		const { replies, secondFence } = await recorded();
+		expect(replies).toEqual({ verdict_request_1: -32601, verdict_request_2: "recorded" });
+		expect(secondFence?.outputs.map(({ callId }) => callId)).toEqual([secondFence?.requestId]);
+	});
+
+	it("refuses a verdict that is not the whole answer, and never as a busy provider to ask again", async () => {
+		const answers: string[] = [];
+		const { result } = reviewsInOneCall(async (review) => {
+			for (const prompt of ["TWO_ANSWERS one", "UNFINISHED two", "Three"]) answers.push(await review(prompt));
+		});
+		await result;
+		expect(answers).toEqual([
+			"invalid_response: Native review answer was not one verdict",
+			expect.stringMatching(/: Native review ended without a verdict$/),
+			"allow",
 		]);
+	});
+
+	it("settles a deny as it arrives, whatever becomes of its turn, and stops that turn", async () => {
+		const answers: string[] = [];
+		const { result, recorded } = reviewsInOneCall(async (review) => {
+			for (const prompt of ["UNFINISHED DENY_ME one", "NO_END DENY_ME two", "THEN_ALLOW DENY_ME three"])
+				answers.push(await review(prompt, AbortSignal.timeout(5_000)));
+			answers.push(await review("Four"));
+		});
+		await result;
+		expect(answers).toEqual(["deny", "deny", "deny", "allow"]);
+		const { interrupts, replies } = await recorded();
+		expect(interrupts).toEqual(
+			[1, 2, 3].map((number) => ({ threadId: `thread_review_${number}`, turnId: `turn_review_${number}` })),
+		);
+		expect(replies).toMatchObject({ verdict_after_3: -32601 });
+	});
+
+	it("takes an allow only once Codex has reported the usage of its answer, before or after the next request", async () => {
+		const answers: string[] = [];
+		const { result } = reviewsInOneCall(async (review) => {
+			for (const prompt of ["BROKEN_OFF one", "USAGE_OF_ANOTHER_TURN two", "USAGE_LATE three", "Four"])
+				answers.push(await review(prompt));
+		});
+		await result;
+		expect(answers).toEqual([
+			"provider_failed: Native review ended without a verdict",
+			"provider_failed: Native review ended without a verdict",
+			"allow",
+			"allow",
+		]);
+	});
+
+	it("takes a verdict only from the review's own turn", async () => {
+		const answers: string[] = [];
+		const { result, recorded } = reviewsInOneCall(async (review) => {
+			answers.push(await review("OTHER_TURN DENY_ME"));
+		});
+		await result;
+		expect(answers).toEqual(["deny"]);
+		expect((await recorded()).replies).toEqual({ verdict_other_turn: -32601, verdict_request_1: "recorded" });
+	});
+
+	it("refuses a cancelled review and its late verdict, and judges the next one", async () => {
+		const answers: string[] = [];
+		const { result, recorded } = reviewsInOneCall(async (review, evidence) => {
+			const cancel = new AbortController();
+			const waiting = review("NO_ANSWER", cancel.signal);
+			await vi.waitFor(() => stat(`${evidence}.review-waiting`), { timeout: 5_000 });
+			cancel.abort();
+			answers.push(await waiting, await review("DENY_ME two"));
+		});
+		await result;
+		expect(answers).toEqual(["unknown: Native review cancelled", "deny"]);
+		expect((await recorded()).replies).toMatchObject({ verdict_late: -32601, verdict_request_2: "recorded" });
+	});
+
+	it("refuses a review whose session ends in the middle", async () => {
+		const stop = new AbortController();
+		const own = new AbortController();
+		const answers: string[] = [];
+		const { result } = reviewsInOneCall(async (review, evidence) => {
+			const waiting = [review("NO_ANSWER", own.signal), review("Queued", own.signal)];
+			await vi.waitFor(() => stat(`${evidence}.review-waiting`), { timeout: 5_000 });
+			stop.abort();
+			answers.push(...(await Promise.all(waiting)));
+		}, stop.signal);
+		await expect(result).rejects.toThrow();
+		await vi.waitFor(() => expect(answers).toHaveLength(2), { timeout: 5_000 });
+		expect(answers).not.toContain("allow");
 	});
 });

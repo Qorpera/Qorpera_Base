@@ -147,10 +147,6 @@ function addBounded<T>(set: Set<T>, value: T, limit = TRACKED_REQUESTS): void {
 	while (set.size > limit) set.delete(set.values().next().value as T);
 }
 
-function setBounded<K, V>(map: Map<K, V>, key: K, value: V, limit = TRACKED_REQUESTS): void {
-	map.set(key, value);
-	while (map.size > limit) map.delete(map.keys().next().value as K);
-}
 const MAX_PROMPT_BYTES = 1024 * 1024;
 const MAX_RUNTIME_INSTRUCTIONS_BYTES = 256 * 1024;
 const MAX_TURN_CORRECTION_BYTES = 4 * 1024;
@@ -209,29 +205,15 @@ type ModelRequestIdentity = Pick<CloudNativeFenceRequest, "threadId" | "turnId" 
 	outputs: readonly unknown[];
 };
 
-const MAX_REUSABLE_REVIEW_TURNS = 16;
-const MAX_REUSABLE_REVIEW_BYTES = 128 * 1024;
-const REVIEW_SETTLE_WAIT_MS = 1_500;
-
-interface ReviewTurn {
-	id?: string;
-	verdictReceived: boolean;
+interface ReviewThread {
+	turnId?: string;
+	asked?: true;
+	verdict?: { readonly callId: string; readonly value: unknown };
+	alone?: true;
+	whole?: true;
 	busy?: true;
 	resolve(value: unknown): void;
 	reject(error: Error): void;
-}
-
-interface ReviewThread {
-	readonly threadId: string;
-	readonly key: string;
-	readonly issued: Map<string, string>;
-	readonly endedTurnIds: Set<string>;
-	turn?: ReviewTurn;
-	turns: number;
-	promptBytes: number;
-	settling?: Promise<void>;
-	settled?: () => void;
-	retire?: boolean;
 }
 
 export interface CloudCodexSubagentChannel {
@@ -769,8 +751,7 @@ class CodexBoundaryRpc {
 	#fencedPrefixTailId?: string;
 	#turnEndFenced = false;
 	readonly #reviews = new Map<string, ReviewThread>();
-	readonly #endedReviews = new Map<string, ReviewThread>();
-	#reusableReview?: ReviewThread;
+	readonly #endedReviews = new Set<string>();
 	#reviewQueue: Promise<void> = Promise.resolve();
 	readonly #subagents = new Map<string, SubagentThread>();
 	readonly #endedSubagents = new Set<string>();
@@ -1290,21 +1271,43 @@ class CodexBoundaryRpc {
 		}
 		if (this.#endedReviews.has(request.threadId)) return;
 		const review = this.#reviews.get(request.threadId);
-		if (!review || request.turnId === null) throw new Error("Native review binding failed");
-		// WHY: A closing request from an interrupted prior turn on a reused reviewer thread still releases only recorded acknowledgements.
-		if (review.endedTurnIds.has(request.turnId)) return;
-		if (!review.turn || (review.turn.id !== undefined && review.turn.id !== request.turnId))
+		if (!review || request.turnId === null || (review.turnId !== undefined && review.turnId !== request.turnId))
 			throw new Error("Native review binding failed");
-		review.turn.id = request.turnId;
+		review.turnId = request.turnId;
 	}
 
 	releaseReviewOutputs(request: CloudNativeFenceRequest): CloudNativeFencedResult[] {
-		const review = this.#reviews.get(request.threadId) ?? this.#endedReviews.get(request.threadId);
-		return request.outputs.map((output) => ({
-			kind: output.kind,
-			callId: output.callId,
-			output: review?.issued.get(output.callId) ?? REVIEW_UNAVAILABLE_OUTPUT,
+		const review = this.#reviews.get(request.threadId);
+		const outputs: CloudNativeFencedResult[] = request.outputs.map(({ kind, callId }) => ({
+			kind,
+			callId,
+			output: callId === review?.verdict?.callId ? REVIEW_RECORDED_OUTPUT : REVIEW_UNAVAILABLE_OUTPUT,
 		}));
+		if (request.purpose === "prewarm") return outputs;
+		if (review && !review.asked && outputs.length === 0) {
+			review.asked = true;
+			return outputs;
+		}
+		if (review?.verdict && outputs.length === 1 && outputs[0].callId === review.verdict.callId) {
+			review.alone = true;
+			this.#settleAllow(review);
+		} else
+			review?.reject(
+				outputs.length > 0
+					? new CloudRuntimeDiagnosticError("invalid_response", "Native review answer was not one verdict")
+					: new CloudRuntimeDiagnosticError("provider_failed", "Native review was not answered in one request"),
+			);
+		// WHY: Codex ends the turn when the host returns an output it never sent, so no review's model is asked twice.
+		return [
+			...outputs,
+			{ kind: "function_call_output", callId: request.requestId, output: REVIEW_UNAVAILABLE_OUTPUT },
+		];
+	}
+
+	// WHY: Codex asks again after a broken answer as after a whole one, but only a whole one's token usage comes too.
+	// The two take separate channels, in either order. Without the usage, the end of the turn refuses the allow.
+	#settleAllow(review: ReviewThread): void {
+		if (review.verdict && review.alone && review.whole) review.resolve(review.verdict.value);
 	}
 
 	#assertCompactRequest(request: ModelRequestIdentity): void {
@@ -1370,89 +1373,28 @@ class CodexBoundaryRpc {
 	async #review(input: Parameters<CodexBoundaryRpc["review"]>[0], signal: AbortSignal): Promise<unknown> {
 		signal.throwIfAborted();
 		if (this.#failure || this.#closed || this.#finished) throw new Error("Native review is unavailable");
-		const key = JSON.stringify([input.model, input.cwd, input.instructions]);
-		const promptBytes = Buffer.byteLength(input.prompt);
-		let review: ReviewThread | undefined;
-		const candidate = this.#reusableReview;
-		if (candidate) {
-			if (
-				!candidate.retire &&
-				candidate.key === key &&
-				candidate.turns < MAX_REUSABLE_REVIEW_TURNS &&
-				candidate.promptBytes + promptBytes <= MAX_REUSABLE_REVIEW_BYTES &&
-				this.#reviews.get(candidate.threadId) === candidate
-			) {
-				if (candidate.settling) {
-					let timer: ReturnType<typeof setTimeout> | undefined;
-					const timed = new Promise<void>((resolve) => {
-						timer = setTimeout(resolve, REVIEW_SETTLE_WAIT_MS);
-						timer.unref?.();
-					});
-					try {
-						await untilAborted(Promise.race([candidate.settling, timed]), signal, "Native review cancelled");
-					} finally {
-						clearTimeout(timer);
-					}
-				}
-				if (
-					!candidate.retire &&
-					!candidate.turn &&
-					!candidate.settling &&
-					this.#reviews.get(candidate.threadId) === candidate
-				) {
-					review = candidate;
-				} else {
-					this.#endReview(candidate.threadId);
-				}
-			} else {
-				this.#endReview(candidate.threadId);
-			}
+		const started = this.#startSide("review", signal, {
+			model: input.model,
+			cwd: input.cwd,
+			runtimeWorkspaceRoots: [],
+			environments: [],
+			ephemeral: true,
+			approvalPolicy: "never",
+			approvalsReviewer: "user",
+			sandbox: "read-only",
+			developerInstructions: input.instructions,
+			dynamicTools: [CLOUD_ACTION_REVIEW_SPECIFICATION],
+		});
+		let threadId: string;
+		try {
+			threadId = await untilAborted(started, signal);
+		} catch (error) {
+			void started.then(
+				(id) => addBounded(this.#endedReviews, id),
+				() => undefined,
+			);
+			throw error;
 		}
-		if (!review) {
-			const started = this.#startSide("review", signal, {
-				model: input.model,
-				cwd: input.cwd,
-				runtimeWorkspaceRoots: [],
-				environments: [],
-				ephemeral: true,
-				approvalPolicy: "never",
-				approvalsReviewer: "user",
-				sandbox: "read-only",
-				developerInstructions: input.instructions,
-				dynamicTools: [CLOUD_ACTION_REVIEW_SPECIFICATION],
-			});
-			let threadId: string;
-			try {
-				threadId = await untilAborted(started, signal);
-			} catch (error) {
-				void started.then(
-					(id) => {
-						this.#endedReviews.set(id, {
-							threadId: id,
-							key,
-							issued: new Map(),
-							endedTurnIds: new Set(),
-							turns: 0,
-							promptBytes: 0,
-							retire: true,
-						});
-					},
-					() => undefined,
-				);
-				throw error;
-			}
-			review = {
-				threadId,
-				key,
-				issued: new Map(),
-				endedTurnIds: new Set(),
-				turns: 0,
-				promptBytes: 0,
-			};
-			this.#reviews.set(threadId, review);
-		}
-		const threadId = review.threadId;
-		this.#reusableReview = review;
 		let resolveVerdict: (value: unknown) => void = () => undefined;
 		let rejectVerdict: (error: Error) => void = () => undefined;
 		const verdict = new Promise<unknown>((resolve, reject) => {
@@ -1460,22 +1402,18 @@ class CodexBoundaryRpc {
 			rejectVerdict = reject;
 		});
 		void verdict.catch(() => undefined);
-		const turn: ReviewTurn = {
-			verdictReceived: false,
+		const review: ReviewThread = {
 			resolve: resolveVerdict,
 			reject: (error) => {
-				review.retire = true;
 				rejectVerdict(error);
 				this.#endReview(threadId);
 			},
 		};
-		review.turn = turn;
-		review.settling = new Promise<void>((resolve) => {
-			review.settled = resolve;
-		});
+		this.#reviews.set(threadId, review);
 		const abort = (): void => {
-			if (turn.id) void this.request("turn/interrupt", { threadId, turnId: turn.id }).catch(() => undefined);
-			turn.reject(new Error("Native review cancelled"));
+			if (review.turnId)
+				void this.request("turn/interrupt", { threadId, turnId: review.turnId }).catch(() => undefined);
+			review.reject(new Error("Native review cancelled"));
 		};
 		signal.addEventListener("abort", abort, { once: true });
 		try {
@@ -1498,28 +1436,21 @@ class CodexBoundaryRpc {
 			void starting.then(
 				(value) => {
 					const tid = (value as { turn?: { id?: unknown } } | null)?.turn?.id;
-					if (turn.id === undefined && typeof tid === "string" && /^[A-Za-z0-9_:.-]{1,160}$/.test(tid)) {
-						turn.id = tid;
-						if (this.#reviews.get(threadId) !== review || review.turn !== turn)
+					if (review.turnId === undefined && typeof tid === "string" && /^[A-Za-z0-9_:.-]{1,160}$/.test(tid)) {
+						review.turnId = tid;
+						if (this.#reviews.get(threadId) !== review)
 							void this.request("turn/interrupt", { threadId, turnId: tid }).catch(() => undefined);
 					}
 				},
 				() => undefined,
 			);
-			const startedTurn = object(await untilAborted(starting, signal, "Native review cancelled"));
-			const turnId = identifier(object(startedTurn.turn).id);
-			if (turn.id !== undefined && turn.id !== turnId) throw new Error("Native review binding failed");
-			turn.id = turnId;
-			const result = await verdict;
-			review.turns += 1;
-			review.promptBytes += promptBytes;
-			if (review.turns >= MAX_REUSABLE_REVIEW_TURNS || review.promptBytes >= MAX_REUSABLE_REVIEW_BYTES) {
-				review.retire = true;
-			}
-			if (review.retire && !review.turn && !review.settling) this.#endReview(threadId);
-			return result;
+			const turn = object(await untilAborted(starting, signal, "Native review cancelled"));
+			const turnId = identifier(object(turn.turn).id);
+			if (review.turnId !== undefined && review.turnId !== turnId) throw new Error("Native review binding failed");
+			review.turnId = turnId;
+			return await verdict;
 		} catch (error) {
-			turn.reject(error instanceof Error ? error : new Error("Native review failed"));
+			review.reject(error instanceof Error ? error : new Error("Native review failed"));
 			throw error;
 		} finally {
 			signal.removeEventListener("abort", abort);
@@ -1527,15 +1458,7 @@ class CodexBoundaryRpc {
 	}
 
 	#endReview(threadId: string): void {
-		const review = this.#reviews.get(threadId);
-		if (!review) return;
-		this.#reviews.delete(threadId);
-		if (this.#reusableReview === review) this.#reusableReview = undefined;
-		review.turn = undefined;
-		review.settled?.();
-		review.settled = undefined;
-		review.settling = undefined;
-		setBounded(this.#endedReviews, threadId, review);
+		if (this.#reviews.delete(threadId)) addBounded(this.#endedReviews, threadId);
 	}
 
 	#reviewMessage(message: Record<string, unknown>): boolean {
@@ -1551,16 +1474,17 @@ class CodexBoundaryRpc {
 		)
 			return false;
 		const review = this.#reviews.get(threadId);
-		const turn = review?.turn;
 		if (message.id !== undefined) {
+			const value = params!.arguments;
+			const allows = (value as { decision?: unknown } | null | undefined)?.decision === "allow";
 			if (
 				message.method !== "item/tool/call" ||
 				!review ||
-				!turn ||
-				turn.verdictReceived ||
+				(review.verdict && allows) ||
 				params!.namespace !== "qorpera" ||
 				params!.tool !== CLOUD_ACTION_REVIEW_TOOL ||
-				(turn.id !== undefined && params!.turnId !== turn.id)
+				review.turnId === undefined ||
+				params!.turnId !== review.turnId
 			) {
 				this.#write({
 					id: message.id,
@@ -1568,31 +1492,22 @@ class CodexBoundaryRpc {
 				});
 				return true;
 			}
-			const callId = identifier(params!.callId);
-			turn.verdictReceived = true;
-			review.issued.set(callId, REVIEW_RECORDED_OUTPUT);
-			while (review.issued.size > TRACKED_REQUESTS)
-				review.issued.delete(review.issued.keys().next().value as string);
+			review.verdict = { callId: identifier(params!.callId), value };
 			this.#write({
 				id: message.id,
 				result: { contentItems: [{ type: "inputText", text: REVIEW_RECORDED_OUTPUT }], success: true },
 			});
-			const args = params!.arguments;
-			// WHY: Only reuse a reviewer thread after an allow verdict so refusal/ask context never biases subsequent actions.
-			if (
-				args === null ||
-				typeof args !== "object" ||
-				Array.isArray(args) ||
-				(args as { decision?: unknown }).decision !== "allow"
-			) {
-				review.retire = true;
+			if (!allows) {
+				review.resolve(value);
+				void this.request("turn/interrupt", { threadId, turnId: review.turnId }).catch(() => undefined);
 			}
-			turn.resolve(args);
-			if (typeof params!.turnId === "string")
-				void this.request("turn/interrupt", { threadId, turnId: params!.turnId }).catch(() => undefined);
 			return true;
 		}
 		if (message.method === "thread/tokenUsage/updated") {
+			if (review?.turnId !== undefined && params?.turnId === review.turnId) {
+				review.whole = true;
+				this.#settleAllow(review);
+			}
 			try {
 				const usage = nativeTokenUsage(params?.tokenUsage);
 				if (usage && (usage.last.inputTokens as number) > 0) {
@@ -1607,40 +1522,28 @@ class CodexBoundaryRpc {
 			}
 			return true;
 		}
-		if (message.method === "turn/started" && review && turn) {
+		if (message.method === "turn/started" && review) {
 			const turnId = identifier(object(params!.turn).id);
-			if (turn.id !== undefined && turn.id !== turnId) turn.reject(new Error("Native review binding failed"));
-			else turn.id = turnId;
-		} else if (message.method === "error" && review && turn && params?.willRetry === false) {
-			if (providerBusy(params.error)) turn.busy = true;
+			if (review.turnId !== undefined && review.turnId !== turnId)
+				review.reject(new Error("Native review binding failed"));
+			else review.turnId = turnId;
+		} else if (message.method === "error" && review && params?.willRetry === false) {
+			if (providerBusy(params.error)) review.busy = true;
 		} else if (message.method === "turn/completed" && review) {
-			const finishedTurn = review.turn;
-			review.turn = undefined;
-			const completedTurnId =
-				params?.turn && typeof params.turn === "object" ? (params.turn as Record<string, unknown>).id : undefined;
-			if (finishedTurn?.id !== undefined) review.endedTurnIds.add(finishedTurn.id);
-			if (typeof completedTurnId === "string") review.endedTurnIds.add(completedTurnId);
-			review.settled?.();
-			review.settled = undefined;
-			review.settling = undefined;
-			if (finishedTurn && !finishedTurn.verdictReceived) {
-				finishedTurn.reject(
-					finishedTurn.busy ||
-						providerBusy(
-							params?.turn && typeof params.turn === "object"
-								? (params.turn as Record<string, unknown>).error
-								: undefined,
-						)
-						? new CloudActionReviewBusy()
-						: new Error("Native review ended without a verdict"),
-				);
-			} else if (
-				review.retire ||
-				review.turns >= MAX_REUSABLE_REVIEW_TURNS ||
-				review.promptBytes >= MAX_REUSABLE_REVIEW_BYTES
-			) {
-				this.#endReview(threadId);
-			}
+			const error =
+				params?.turn && typeof params.turn === "object"
+					? (params.turn as Record<string, unknown>).error
+					: undefined;
+			review.reject(
+				!review.verdict && (review.busy || providerBusy(error))
+					? new CloudActionReviewBusy()
+					: new CloudRuntimeDiagnosticError(
+							error && typeof error === "object"
+								? (nativeErrorCategory((error as Record<string, unknown>).codexErrorInfo) ?? "provider_failed")
+								: "invalid_response",
+							"Native review ended without a verdict",
+						),
+			);
 		}
 		return true;
 	}
@@ -2643,11 +2546,7 @@ class CodexBoundaryRpc {
 		this.#boundary?.close();
 		for (const pending of this.#pending.values()) pending.reject(this.#failure);
 		this.#pending.clear();
-		for (const review of [...this.#reviews.values()]) {
-			review.retire = true;
-			review.turn?.reject(this.#failure);
-			this.#endReview(review.threadId);
-		}
+		for (const review of this.#reviews.values()) review.reject(this.#failure);
 		for (const thread of this.#subagents.values()) {
 			thread.boundary.close();
 			thread.reject(new Error("Native subagent connection closed"));
@@ -2788,11 +2687,7 @@ class CodexBoundaryRpc {
 		this.#boundary?.close();
 		for (const pending of this.#pending.values()) pending.reject(new Error("Native boundary transport closed"));
 		this.#pending.clear();
-		for (const review of [...this.#reviews.values()]) {
-			review.retire = true;
-			review.turn?.reject(new Error("Native boundary transport closed"));
-			this.#endReview(review.threadId);
-		}
+		for (const review of this.#reviews.values()) review.reject(new Error("Native boundary transport closed"));
 		for (const thread of this.#subagents.values()) {
 			thread.boundary.close();
 			thread.reject(new Error("Native subagent connection closed"));
