@@ -1,8 +1,8 @@
 {
   "schema": "qorpera.machine-images/v1",
   "coding": {
-    "imageFingerprint": "22a5c98e3f52de7c990c82f4f37fb73346bb83eee77a93ef783d3907c4d07bbb",
-    "codexSha256": "9d6a86ec6e280e43d76653d9514aa92769ec67ec157e4ff3bb598fb4a4b48211"
+    "imageFingerprint": "7d6cf03c0d576356dbcde3af9016e7c47a151d6eb1ad7564c94500209e53aa60",
+    "codexSha256": "1ecbc9377a0421604f2bb354ec92cda8d028527fd3997e26204c8fe1f1036e42"
   },
   "company": {
     "imageFingerprint": "137bcb117e3f084d2c4c815a94bb0253310fe79c89503187e332cdcd93b099a2",
