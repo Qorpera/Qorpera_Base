@@ -3,7 +3,14 @@ import { connect } from "node:net";
 import { constants } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { CLAUDE_HOME_ENVIRONMENT_MARK, cloudClaudeGitCommand, cloudClaudeQuoted } from "./cloud-claude-home-command.ts";
+import {
+	CLAUDE_HOME_ENVIRONMENT_MARK,
+	type CloudClaudeBashCall,
+	cloudClaudeBashCall,
+	cloudClaudeGitCommand,
+	cloudClaudeQuoted,
+	cloudClaudeReadBashCall,
+} from "./cloud-claude-home-command.ts";
 import {
 	type CloudClaudeSnapshotAsk,
 	cloudClaudeAsksForEnvironment,
@@ -15,6 +22,9 @@ const MCP_SOCKET = "/run/qorpera-home/mcp.sock";
 export const CLAUDE_HOME_REVIEW_HOOK = "/opt/qorpera/review-hook";
 export const CLAUDE_HOME_MCP_CLIENT = "/opt/qorpera/mcp-client";
 
+const EXIT_UNKNOWN =
+	"HOME_LOST: the connection to this agent's machine ended before the command's exit code came. Part of it may have happened.\n";
+const HOOK_UNANSWERED = "REVIEW_UNAVAILABLE: The safety review gave no answer, so the tool call did not happen.\n";
 const REQUEST_BYTES = 4 * 1024 * 1024 - 64 * 1024;
 const FORWARDED = [
 	"CLAUDECODE",
@@ -105,13 +115,14 @@ export function cloudClaudeHookRealPath(
 	}
 }
 
-export function cloudClaudeShellRequestLine(request: {
-	cmd: string;
-	cwd: string;
-	env: Record<string, string>;
-	hook?: string;
-	real?: string;
-}): string {
+export function cloudClaudeShellRequestLine(
+	request: CloudClaudeBashCall & {
+		cwd: string;
+		env: Record<string, string>;
+		hook?: string;
+		real?: string;
+	},
+): string {
 	const line = `${JSON.stringify(request)}\n`;
 	if (request.hook === undefined || Buffer.byteLength(line) <= REQUEST_BYTES) return line;
 	return `${JSON.stringify({ ...request, hook: "" })}\n`;
@@ -138,7 +149,7 @@ export type CloudClaudeHomeAsk =
 	| { readonly kind: "hook" }
 	| { readonly kind: "nothing" }
 	| ({ readonly kind: "snapshot" } & CloudClaudeSnapshotAsk)
-	| { readonly kind: "command"; readonly cmd: string };
+	| ({ readonly kind: "command" } & CloudClaudeBashCall);
 
 export function cloudClaudeHomeAsk(
 	program: string,
@@ -155,14 +166,14 @@ export function cloudClaudeHomeAsk(
 		const cmd = own ? undefined : cloudClaudeGitCommand(args);
 		return cmd === undefined ? { kind: "nothing" } : { kind: "command", cmd };
 	}
-	const said = args.findIndex((arg) => /^-[a-z]*c[a-z]*$/.test(arg));
-	const cmd = said < 0 ? undefined : args.slice(said + 1).find((arg) => !arg.startsWith("-"));
-	if (cmd === undefined) return { kind: "command", cmd: `exec bash ${cloudClaudeQuoted(args)}` };
+	const call = cloudClaudeReadBashCall(args);
+	if (!call) return { kind: "command", cmd: `exec bash ${cloudClaudeQuoted(args)}` };
+	const { cmd } = call;
 	if (cmd === CLAUDE_HOME_REVIEW_HOOK) return { kind: "hook" };
 	if (cloudClaudeAsksForEnvironment(cmd)) return { kind: "nothing" };
 	const snapshot = cloudClaudeSnapshotAsk(cmd);
 	if (snapshot) return { kind: "snapshot", ...snapshot };
-	return { kind: "command", cmd };
+	return { kind: "command", ...call };
 }
 
 function main(): void {
@@ -187,7 +198,10 @@ function main(): void {
 		process.exit(0);
 	}
 	const hook = ask.kind === "hook";
-	const cmd = ask.kind === "command" ? ask.cmd : CLAUDE_HOME_REVIEW_HOOK;
+	const call =
+		ask.kind === "command"
+			? cloudClaudeBashCall(ask.cmd, ask.options ?? [], ask.args ?? [])
+			: { cmd: CLAUDE_HOME_REVIEW_HOOK };
 	const input = hook ? hookInput() : undefined;
 	if (input === "") {
 		write(2, Buffer.from("REVIEW_UNAVAILABLE: The tool call was empty or too large to check.\n"));
@@ -212,6 +226,10 @@ function main(): void {
 	let parts: string[] = [];
 	let partLen = 0;
 	const failure = hook ? 2 : 255;
+	const unanswered = (): never => {
+		write(2, Buffer.from(hook ? HOOK_UNANSWERED : EXIT_UNKNOWN));
+		process.exit(failure);
+	};
 	socket.on("error", () => {
 		write(2, Buffer.from("HOME_UNAVAILABLE: this agent's machine could not be reached.\n"));
 		process.exit(failure);
@@ -219,7 +237,7 @@ function main(): void {
 	socket.on("connect", () =>
 		socket.write(
 			cloudClaudeShellRequestLine({
-				cmd,
+				...call,
 				cwd,
 				env,
 				...(input === undefined ? {} : { hook: input }),
@@ -233,10 +251,7 @@ function main(): void {
 		let end = chunk.indexOf("\n", start);
 		while (end >= 0) {
 			const tail = chunk.slice(start, end);
-			if (partLen + tail.length > maxLineChars) {
-				socket.destroy();
-				process.exit(failure);
-			}
+			if (partLen + tail.length > maxLineChars) unanswered();
 			const line = parts.length === 0 ? tail : `${parts.join("")}${tail}`;
 			parts = [];
 			partLen = 0;
@@ -252,20 +267,18 @@ function main(): void {
 			else if (typeof message.e === "string") write(2, Buffer.from(message.e, "base64"));
 			else if (typeof message.x === "number") {
 				if (hook) process.exit(message.x === 0 ? 0 : 2);
-				process.exit(Number.isInteger(message.x) && message.x >= 0 && message.x < 256 ? message.x : failure);
+				if (Number.isInteger(message.x) && message.x >= 0 && message.x < 256) process.exit(message.x);
+				unanswered();
 			}
 		}
 		if (start < chunk.length) {
 			const tail = start === 0 ? chunk : chunk.slice(start);
 			partLen += tail.length;
-			if (partLen > maxLineChars) {
-				socket.destroy();
-				process.exit(failure);
-			}
+			if (partLen > maxLineChars) unanswered();
 			parts.push(tail);
 		}
 	});
-	socket.on("close", () => process.exit(failure));
+	socket.on("close", unanswered);
 }
 
 if (process.argv[1] && realpathSync(resolve(process.argv[1])) === realpathSync(fileURLToPath(import.meta.url))) main();

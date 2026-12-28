@@ -5,8 +5,10 @@ import { claudeBoxHomeProgram } from "@qorpera/runtime/cloud-claude-box";
 import {
 	CLAUDE_HOME_ENVIRONMENT_MARK,
 	CLAUDE_HOME_GIT,
+	cloudClaudeBashArguments,
 	cloudClaudeGitCommand,
 	cloudClaudeGitReading,
+	cloudClaudeReadBashCall,
 } from "@qorpera/runtime/cloud-claude-home-command";
 import {
 	cloudClaudeHomeArgument,
@@ -99,6 +101,48 @@ it("tells a shell's command, a hook, a search, git and Qorpera's tools apart by 
 		`cat <<'X'\nSNAPSHOT_FILE=/slot/config/shell-snapshots/s-1.sh\nX`,
 	])
 		expect(ask("/bin/bash", ["-c", cmd])).toEqual({ kind: "command", cmd });
+});
+
+it("hands on a command Claude Code gives bash as an argument, whole (its form for pgrep and pkill)", () => {
+	const [program = "", ...args] = JSON.parse(
+		readFileSync(join(import.meta.dirname, "fixtures/claude-code-2.1.358-pgrep-arguments.json"), "utf8"),
+	) as string[];
+	expect(args).toHaveLength(5);
+	expect(args[4]).toContain("eval 'touch /company/repo/x; pgrep -f no-such-7799; echo code=$?'");
+	const asked = cloudClaudeHomeAsk(program, args);
+	expect(asked).toEqual({ kind: "command", options: ["--norc"], cmd: args[2], args: ["/bin/bash", args[4]] });
+	expect(cloudClaudeBashArguments(asked as { cmd: string })).toEqual(args);
+});
+
+it("runs on the machine what bash itself would run from the same arguments", () => {
+	const bash = (args: readonly string[]) => {
+		const { status, stdout } = spawnSync("/bin/bash", args, { encoding: "utf8", env: { PATH: "/usr/bin:/bin" } });
+		return { status, stdout };
+	};
+	for (const [args, stdout, status] of [
+		[["-c", `printf '%s|' "$0" "$@"; exit 4`, "a b", "it's", "$(id)", "", "-x"], "a b|it's|$(id)||-x|", 4],
+		[["-ec", "false; echo no"], "", 1],
+		[["-o", "pipefail", "-c", "false | true"], "", 1],
+		[["-c", "-o", "pipefail", "false | true; echo $?"], "1\n", 0],
+		[["-e", "+e", "-c", "false; echo on"], "on\n", 0],
+		[["-O", "extglob", "-c", "shopt -q extglob; echo $?"], "0\n", 0],
+		[["--norc", "--noprofile", "-c", "echo $0", "named"], "named\n", 0],
+		[["-c", "--", "echo $1", "a", "b"], "b\n", 0],
+	] as const) {
+		const call = cloudClaudeReadBashCall(args);
+		expect(call, args.join(" ")).toBeDefined();
+		expect(bash(args), args.join(" ")).toEqual({ status, stdout });
+		expect(bash(cloudClaudeBashArguments(call as { cmd: string })), args.join(" ")).toEqual({ status, stdout });
+	}
+	for (const login of [
+		["-l", "-c", "ls"],
+		["-lc", "ls"],
+		["--login", "-c", "ls"],
+	])
+		expect(cloudClaudeReadBashCall(login)).toEqual({ cmd: "ls" });
+	for (const none of [["-c"], ["file.sh"], ["--nonsense", "-c", "ls"], []])
+		expect(cloudClaudeReadBashCall(none)).toBeUndefined();
+	expect(cloudClaudeBashArguments({ cmd: "-x" })).toEqual(["-c", "--", "-x"]);
 });
 
 it("answers for Claude Code's own snapshot script alone, whole and unchanged", () => {
