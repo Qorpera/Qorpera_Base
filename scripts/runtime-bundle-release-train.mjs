@@ -8,7 +8,7 @@ import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { generateCloudRuntimeBundle, runtimeManifestText } from "./generate-cloud-runtime-bundle.mjs";
+import { generateCloudRuntimeBundle, releaseCloudRuntimeBundle, runtimeManifestText } from "./generate-cloud-runtime-bundle.mjs";
 
 const repository = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const sha = (text) => createHash("sha256").update(text).digest("hex");
@@ -51,10 +51,11 @@ export async function committedRuntimeBundle(root = repository) {
 /** Runs the generator's check. When not enforced, only its staleness refusal is
  * downgraded to a report; any other generator error still throws. */
 export async function checkRuntimeBundle({ enforced = runtimeBundleEnforced(), root = repository } = {}) {
+	if (enforced) return { fresh: true, bundle: await releaseCloudRuntimeBundle(true, root) };
 	try {
 		return { fresh: true, bundle: await generateCloudRuntimeBundle(true, root) };
 	} catch (error) {
-		if (enforced || !(error instanceof Error) || !error.message.startsWith("Runtime bundle is stale: ")) throw error;
+		if (!(error instanceof Error) || !error.message.startsWith("Runtime bundle is stale: ")) throw error;
 		return { fresh: false, stale: error.message, committed: await committedRuntimeBundle(root) };
 	}
 }

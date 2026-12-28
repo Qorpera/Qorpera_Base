@@ -1,27 +1,4 @@
 #!/usr/bin/env bash
-# The coding machine image, checked from inside a machine made from it (5f), as root. test/prove-coding-image.sh makes
-# that machine in a throwaway project on a test machine and pushes this in; never run it anywhere else. It sets up one
-# session the way the guest agent (5g) will, with a plain folder standing in for the folder program's mount, and runs
-# that session's commands as 5g's units will (its uid, its slice, ProtectProc=invisible, PrivateIPC=yes, /company
-# bound), then checks:
-# - the machine: no /dev/lxd, its root grown to the disk, its network and name without cloud-init, the self-updates
-#   masked, the pinned tools;
-# - the session: its user in the sudo group, NOPASSWD sudo, its rootless Docker daemon started on first
-#   use, compose running a two-service app (a build, a published port, /company bound into a container), stdin closed
-#   half-way through the socket, container limits, `sudo docker` reaching the system daemon (which leaves the
-#   FORWARD policy at ACCEPT), Chromium with its
-#   sandbox, tmux, the pinned git, and the toolbox and languages of the contract's 2026-10-14 amendment (items 7 and
-#   11): TypeScript (tsc, tsx, node), C and C++ (gcc, clang), Ruby, Python with uv, mise installing a language in the
-#   user's home, LibreOffice converting a document, and sqlite3, zip and unzip;
-# - a repository's checks and site (own code storage, steps 3 and 4): the executor's own clean copy, collect and drop
-#   (QORPERA_PROOF_SCRIPTS, printed by test/code-checks-scripts.mjs), run as the session's commands are, on a
-#   repository's storage in the session's /company; and step 5's: links from the root taken only while the host says
-#   QORPERA_SITE_ROOT_LINKS=allowed, and a site drill's folder said not to be there;
-# - the machine's package caches (own code storage, step 6): the guest agent itself (QORPERA_PROOF_GUEST, its source)
-#   makes them and two more sessions' users with its mount; the second user installs what the first did with npm, pnpm,
-#   pip, uv and Playwright, from the cache, and adds to it; the trim empties the least recently used tool folder;
-#   tmpfiles' age removes what was not used.
-# Prints PASS lines (and TIME lines: each tool's first and second install), then ALL PASSED.
 set -euo pipefail
 
 W32=${QORPERA_PROOF_WORKER32:-0123456789abcdef0123456789abcdef}
@@ -346,7 +323,8 @@ mkdir -p dist/css dist/.cache
 printf '<h1>Proof</h1>\n' >dist/index.html
 printf 'body { color: #333; }\n' >dist/css/app.css
 printf 'hidden\n' >dist/.cache/x.js
-printf 'not served\n' >dist/notes.md
+printf 'plain text\n' >dist/notes.md
+printf 'not served\n' >dist/data.bin
 ln -s index.html dist/link.html
 SH
 git -C "$SOURCE" init -q -b main
@@ -375,7 +353,7 @@ collect() { command_as_session collect.sh "$CHECKS/$1/src" QORPERA_CHECKS_NAME="
 drop() { command_as_session drop.sh "$CHECKS/$1/src" QORPERA_CHECKS_NAME="$1"; }
 store() { git -c safe.directory='*' --git-dir="$STORE" "$@"; }
 wrote() { as_session cat "$CHECKS/$1/site.wrote"; }
-SITE=$'files 2\nbytes 37'
+SITE=$'files 3\nbytes 48'
 
 run_copy 0000000001-0001
 [[ $(SESSION_CWD=$CHECKS/0000000001-0001/src as_session git rev-parse HEAD) == "$COMMIT" ]] ||
@@ -385,21 +363,22 @@ collect 0000000001-0001 QORPERA_SITE_SECRET_NAMES=PROOF_SECRET PROOF_SECRET=proo
 [[ $CODE == 0 && $OUT =~ ^tree\ ([0-9a-f]{40})$'\n'"$SITE"$ ]] || fail "the collect gave $CODE: $OUT"
 TREE=${BASH_REMATCH[1]}
 WROTE=$(wrote 0000000001-0001)
-[[ $(wc -l <<<"$WROTE") == 4 ]] || fail "site.wrote names other than 4 objects: $WROTE"
+[[ $(wc -l <<<"$WROTE") == 5 ]] || fail "site.wrote names other than 5 objects: $WROTE"
 for id in $WROTE; do [[ -f $STORE/objects/${id:0:2}/${id:2} ]] || fail "$id is not at its name"; done
 DIST=$CHECKS/0000000001-0001/src/dist
-EXPECTED=$(printf '100644 blob %s\tcss/app.css\n100644 blob %s\tindex.html' \
-	"$(git hash-object --no-filters "$DIST/css/app.css")" "$(git hash-object --no-filters "$DIST/index.html")")
+EXPECTED=$(printf '100644 blob %s\tcss/app.css\n100644 blob %s\tindex.html\n100644 blob %s\tnotes.md' \
+	"$(git hash-object --no-filters "$DIST/css/app.css")" "$(git hash-object --no-filters "$DIST/index.html")" \
+	"$(git hash-object --no-filters "$DIST/notes.md")")
 [[ $(store ls-tree -r "$TREE") == "$EXPECTED" ]] || fail "the tree holds $(store ls-tree -r "$TREE")"
 store fsck --no-dangling --connectivity-only >/dev/null || fail "the storage does not check after the collect"
-pass "the collect wrote the site's two web files and two trees into the storage, without its hidden file, other type and link"
+pass "the collect wrote the site's three web files and two trees into the storage, without its hidden file, other type and link"
 drop 0000000001-0001
-[[ $CODE == 0 && $OUT == "dropped 4" ]] || fail "the drop gave $CODE: $OUT"
+[[ $CODE == 0 && $OUT == "dropped 5" ]] || fail "the drop gave $CODE: $OUT"
 for id in $WROTE; do [[ ! -e $STORE/objects/${id:0:2}/${id:2} ]] || fail "$id is still there"; done
-pass "the drop removed the four objects the collect wrote"
+pass "the drop removed the five objects the collect wrote"
 run_copy 0000000002-0001
 collect 0000000002-0001
-[[ $CODE == 0 && $OUT == "tree $TREE"$'\n'"$SITE" && $(wrote 0000000002-0001 | wc -l) == 4 ]] ||
+[[ $CODE == 0 && $OUT == "tree $TREE"$'\n'"$SITE" && $(wrote 0000000002-0001 | wc -l) == 5 ]] ||
 	fail "the collect again gave $CODE: $OUT"
 run_copy 0000000003-0001
 collect 0000000003-0001
@@ -429,7 +408,7 @@ pass "the collect refuses a site whose page links from the top of the domain, by
 # Once sites have hosts of their own (own code storage, step 5), a site is served at the top of its own host, where
 # that link is its own: the host says so in QORPERA_SITE_ROOT_LINKS, and the collect then takes the site.
 collect 0000000003-0001 QORPERA_SITE_ROOT_LINKS=allowed
-[[ $CODE == 0 && $OUT =~ ^tree\ [0-9a-f]{40}$'\n'files\ 2$'\n'bytes\ [0-9]+$ ]] ||
+[[ $CODE == 0 && $OUT =~ ^tree\ [0-9a-f]{40}$'\n'files\ 3$'\n'bytes\ [0-9]+$ ]] ||
 	fail "a link from the root, allowed, gave $CODE: $OUT"
 drop 0000000003-0001
 [[ $CODE == 0 && $OUT =~ ^dropped\ [0-9]+$ ]] || fail "the drop after it gave $CODE: $OUT"
@@ -449,7 +428,7 @@ printf 'quoted\n' >"$SOURCE/web/a\"b\".html"
 git -C "$SOURCE" add 'web/a"b".html'
 git -C "$SOURCE" -c user.name=proof -c user.email=proof@example.invalid commit -q -m quoted
 COMMIT2=$(git -C "$SOURCE" rev-parse HEAD)
-git -C "$SOURCE" push -q "$STORE" HEAD:refs/heads/candidate
+git -C "$SOURCE" push -q --receive-pack="git -c safe.directory='*' receive-pack" "$STORE" HEAD:refs/heads/candidate
 chown -R "$SESSION_UID:$SESSION_UID" "$MOUNT/code"
 DIFF_OUT=$(SESSION_CWD=$HOMEDIR as_session env QORPERA_CHECKS_ROOT="$CHECKS" QORPERA_CHECKS_REPOSITORY="$REPO" \
 	QORPERA_CHECKS_NAME=0000000003-0001 QORPERA_CHECKS_BASE_BRANCH=main QORPERA_CHECKS_COMMIT="$COMMIT2" \
@@ -617,13 +596,13 @@ MOUNTED=$(guest_mount "$SECOND_W" "$SECOND_UID" v1) || fail "the guest agent's v
 [[ $(jq -cS 'keys' <<<"$MOUNTED") == '["mount","schema","viewId","workerId"]' ]] || fail "the v1 answer is $MOUNTED"
 systemctl reset-failed "qorpera-folder-$(compact "$FIRST_W").service" "qorpera-folder-$(compact "$SECOND_W").service" ||
 	true
-pass "the guest agent's first mount of the boot made $PACKAGES and its five tool folders (root, qorpera-coding, 2775, the group's rwx as access and default ACL) from its tmpfiles file, then the user, and said so in its v2 answer; the second made neither again; a v1 answer is exactly an executor from before's four keys; systemd-tmpfiles-clean.timer is active"
+pass "the guest agent's first mount of the boot made $PACKAGES and its tool folders (root, qorpera-coding, 2775, the group's rwx as access and default ACL) from its tmpfiles file, then the user, and said so in its v2 answer; the second made neither again; a v1 answer is exactly an executor from before's four keys; systemd-tmpfiles-clean.timer is active"
 
 # One command of a session, as the guest agent starts it (above).
 NETNS=1
 mapfile -t CACHES < <(node --input-type=module -e \
 	"import { CODING_PACKAGE_CACHE_ENVIRONMENT as e } from '$GUEST/contracts/src/cloud-coding-guest.ts'; for (const [k, v] of Object.entries(e)) console.log(k + '=' + v);")
-[[ ${#CACHES[@]} == 13 && ${CACHES[0]} == "npm_config_cache=$PACKAGES/npm" ]] ||
+[[ ${#CACHES[@]} == 14 && ${CACHES[0]} == "npm_config_cache=$PACKAGES/npm" ]] ||
 	fail "the package caches' variables read as ${CACHES[*]}"
 RESOLV=()
 if [[ -e /run/systemd/resolve/resolv.conf ]]; then
@@ -842,43 +821,65 @@ ROOT_OPTIONS=$(findmnt -no OPTIONS /)
 ((READ_AFTER > READ_BEFORE)) || fail "the launch did not move the browser's read time ($READ_BEFORE, $READ_AFTER)"
 pass "the root is mounted relatime ($ROOT_OPTIONS): the launch moved the browser's read time ($READ_BEFORE to $READ_AFTER)"
 
-# The tool folders' bytes on disk (each inode once), as the trim counts them.
-sizes() {
+cache_state() {
 	python3 -I - "$PACKAGES" <<'PY'
-import os, stat, sys
-seen = set()
-for folder in ("npm", "pnpm", "pip", "uv", "ms-playwright"):
-    total = 0
-    for top, dirs, files in os.walk(os.path.join(sys.argv[1], folder)):
-        for name in dirs + files:
-            st = os.lstat(os.path.join(top, name))
-            if st.st_nlink > 1 and not stat.S_ISDIR(st.st_mode):
-                if (st.st_dev, st.st_ino) in seen:
-                    continue
+import json, os, stat, sys
+root = sys.argv[1]
+seen, sizes, files = set(), {}, {}
+for folder in sorted(os.listdir(root)):
+    sizes[folder] = 0
+    for top, dirs, names in os.walk(os.path.join(root, folder)):
+        for name in dirs + names:
+            path = os.path.join(top, name)
+            st = os.lstat(path)
+            if (st.st_dev, st.st_ino) not in seen:
                 seen.add((st.st_dev, st.st_ino))
-            total += st.st_blocks * 512
-    print(folder, total)
+                sizes[folder] += st.st_blocks * 512
+            if stat.S_ISREG(st.st_mode):
+                files[os.path.relpath(path, root)] = max(st.st_atime_ns, st.st_mtime_ns, st.st_ctime_ns) // 1000
+print(json.dumps({"total": sum(sizes.values()), "sizes": sizes, "files": files}))
 PY
 }
-sizes | while read -r folder bytes; do echo "SIZE $folder $((bytes / 1024)) KiB"; done
-# The trim, with a limit the folders pass by half of npm's bytes, once npm is the least recently used: every other
-# folder's files were read since (touch -a, which changes their change time too).
 sleep 2
-for folder in pnpm pip uv ms-playwright; do find "$PACKAGES/$folder" -type f -exec touch -a {} +; done
-declare -A BYTES
-while read -r folder bytes; do BYTES[$folder]=$bytes; done < <(sizes)
-LIMIT=$((${BYTES[pnpm]} + ${BYTES[pip]} + ${BYTES[uv]} + ${BYTES[ms-playwright]} + ${BYTES[npm]} / 2))
-COUNTS=$(for folder in pnpm pip uv ms-playwright; do find "$PACKAGES/$folder" | wc -l; done)
-TRIMMED=$(node --input-type=module -e \
-	"import { trimCodingPackageCaches } from '$AGENT'; console.log(JSON.stringify(await trimCodingPackageCaches('$PACKAGES', $LIMIT)));")
-[[ $TRIMMED == '["npm"]' ]] || fail "the trim to $LIMIT bytes emptied $TRIMMED"
-[[ -z $(ls -A "$PACKAGES/npm") && $(stat -c '%u %g %a' "$PACKAGES/npm") == "0 $CODING_GID 2775" &&
-	,$(acl "$PACKAGES/npm" default), == *,group:qorpera-coding:rwx,* ]] || fail "the trim did not leave npm empty and as it was"
-[[ $(for folder in pnpm pip uv ms-playwright; do find "$PACKAGES/$folder" | wc -l; done) == "$COUNTS" ]] ||
-	fail "the trim changed another folder"
+TOUCHED=(pnpm pip uv ms-playwright)
+for folder in "${TOUCHED[@]}"; do find "$PACKAGES/$folder" -type f -exec touch -a {} +; done
+cache_state >"$GUEST/before.json"
+jq -r '.sizes | to_entries[] | select(.value > 0) | "SIZE \(.key) \(.value / 1024 | floor) KiB"' "$GUEST/before.json"
+LIMIT=$(jq '.total - (.sizes.npm / 2 | floor)' "$GUEST/before.json")
+node --input-type=module -e \
+	"import { trimCodingPackageCaches } from '$AGENT'; console.log(JSON.stringify(await trimCodingPackageCaches('$PACKAGES', $LIMIT)));" \
+	>"$GUEST/trimmed.json" || fail "the trim failed"
+cache_state >"$GUEST/after.json"
+python3 -I - "$GUEST" "$LIMIT" "${TOUCHED[@]}" <<'PY' || fail "the trim to $LIMIT bytes did not take only the oldest files (above)"
+import json, sys
+folder, limit, touched = sys.argv[1], int(sys.argv[2]), sys.argv[3:]
+before, after, trimmed = (json.load(open(f"{folder}/{name}.json")) for name in ("before", "after", "trimmed"))
+gone = before["files"].keys() - after["files"].keys()
+def npm(names):
+    return [before["files"][name] for name in names if name.startswith("npm/_cacache/")]
+named = set(trimmed)
+def covered(name):
+    parts = name.split("/")
+    return any("/".join(parts[:end]) in named for end in range(1, len(parts) + 1))
+for wrong, found in (
+    ("nothing was over the limit", before["total"] <= limit),
+    (f"{after['total']} bytes are left", after["total"] > limit),
+    ("a file went that the trim does not name", [name for name in gone if not covered(name)][:5]),
+    ("a file used since went", [name for name in gone if name.split("/")[0] in touched][:5]),
+    ("no old npm file went", not npm(gone)),
+    ("every npm file went", not npm(after["files"].keys() & before["files"].keys())),
+):
+    if found:
+        sys.exit(f"{wrong}: {found}")
+if max(npm(gone)) > min(npm(after["files"].keys() & before["files"].keys())) + 1:
+    sys.exit("a newer npm file went before an older one")
+print(f"INFO: the trim took {len(trimmed)} entries, {before['total'] - after['total']} bytes, {len(npm(gone))} of them npm's files")
+PY
+[[ $(stat -c '%u %g %a' "$PACKAGES/npm") == "0 $CODING_GID 2775" &&
+	,$(acl "$PACKAGES/npm" default), == *,group:qorpera-coding:rwx,* ]] || fail "the trim did not leave npm's folder as it was"
 step "npm ci after the trim" "$SECOND_UID" "$SECOND_W" \
 	'cd ~/proof-npm && rm -rf node_modules && npm ci --ignore-scripts --no-audit --no-fund' || fail "npm ci failed after the trim"
-pass "the trim emptied only the least recently used tool folder (npm) when the folders held more than the limit ($LIMIT bytes); it stayed root's in qorpera-coding with its ACL, and npm ci filled it again"
+pass "the trim took the oldest files across the tool folders until they held at most the limit ($LIMIT bytes): old npm files went and newer ones stayed, no file used since went, npm's folder stayed root's in qorpera-coding with its ACL, and npm ci worked again"
 # The age: the agent's own lines on a scratch folder, with an age of 2 s. A file not used for longer goes; a new one
 # stays, and so does each tool folder, old and empty.
 AGE=$(mktemp -d -p /root)

@@ -20,7 +20,7 @@ import {
 } from "@qorpera/contracts";
 import { withAbortScope, withAbortScopes, withTimeoutScope } from "./abort-scope.ts";
 import type { AgentPlug } from "./agent-plug.ts";
-import { CodingChannelProxy } from "./coding-channel-proxy.ts";
+import { CodingChannelProxy, type CodingImageCodexMismatch } from "./coding-channel-proxy.ts";
 import { CodingChecksRunner } from "./coding-checks-runner.ts";
 import {
 	type CodingCommandSecrets,
@@ -289,6 +289,7 @@ export interface LxdCodingExecutorHostOptions {
 	commandSecrets?: CodingMachineCommandSecrets;
 	autoRedeploy?: CodingExecutorHost["autoRedeploy"];
 	fetch?: typeof fetch;
+	reportNotice?(notice: CodingImageCodexMismatch): void;
 	runGit?: CodingBrokerGitRunner;
 	guestReadyTimeoutMs?: number;
 	bootSettleTimeoutMs?: number;
@@ -459,7 +460,7 @@ export class LxdCodingExecutorHost implements CodingExecutorHost {
 	readonly #releasing = new Map<string, Promise<void>>();
 	#released: CodingKeepOutcome[] = [];
 	readonly #helperBoots = new Map<string, string>();
-	readonly #channelProxy = new CodingChannelProxy();
+	readonly #channelProxy = new CodingChannelProxy((notice) => this.#options.reportNotice?.(notice));
 	readonly #settledBoots = new Map<string, string>();
 	readonly #folderStarts = new Map<string, number>();
 	readonly #folderStartOperations = new Map<string, string>();
@@ -2214,6 +2215,9 @@ export class LxdCodingExecutorHost implements CodingExecutorHost {
 		if (attachment?.turn.sequence === claim.sequence && attachment.turn.open)
 			this.#attachments.set(claim.workerId, { ...attachment, turn: { ...attachment.turn, open: false } });
 	}
+	shellRefused(claim: CodingSessionClaim): boolean {
+		return this.#channelProxy.codexRefused(claim.workerId, claim.sequence);
+	}
 	async detachSession(claim: CodingSessionClaim, signal: AbortSignal): Promise<void> {
 		const attached = this.#attached.get(claim.workerId);
 		if (!attached || attached.claim.leaseToken !== claim.leaseToken) return;
@@ -3486,6 +3490,7 @@ export class LxdCodingExecutorHost implements CodingExecutorHost {
 			{
 				ready,
 				readyFolder,
+				configuredImageFingerprint: this.#options.vmPolicy.imageFingerprint,
 				kind,
 				exec,
 				assertCurrent: () => this.#current(ready),

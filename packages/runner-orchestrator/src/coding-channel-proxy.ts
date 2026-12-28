@@ -423,6 +423,7 @@ export async function* maskCodingChannelExecLines(
 export interface CodingChannelOpenContext {
 	readonly ready: CodingHostPrepared;
 	readonly readyFolder: NonNullable<CodingHostPrepared["folder"]>;
+	readonly configuredImageFingerprint: string;
 	readonly kind: "exec" | "sftp";
 	readonly exec: NonNullable<LxdInstanceExecPipeClient["execInstancePipe"]>;
 	readonly assertCurrent: () => void;
@@ -436,7 +437,22 @@ export interface CodingChannelOpenContext {
 	) => Pick<CodingFolderControl, "boundary"> & Partial<Pick<CodingFolderControl, "releaseReads">>;
 }
 
+const CODING_IMAGE_NOTICE_MS = 3_600_000;
+
+export interface CodingImageCodexMismatch {
+	readonly event: "operator-notice";
+	readonly code: "CODING_CODEX_NOT_PINNED";
+	readonly configuredImageFingerprint: string;
+	readonly machineImageFingerprint: string;
+	readonly codexSha256: string;
+	readonly pinnedCodexSha256: string;
+	readonly text: string;
+}
+
 export class CodingChannelProxy {
+	readonly #report: ((notice: CodingImageCodexMismatch) => void) | undefined;
+	readonly #reportedCodexes = new Map<string, number>();
+	readonly #refusedTurns = new Map<string, { sequence: number; machineId: string }>();
 	readonly #channelCodexes = new Map<
 		string,
 		{ bootId: string; sha: Promise<string>; waiters: number; controller: AbortController; settled: boolean }
@@ -444,7 +460,36 @@ export class CodingChannelProxy {
 	readonly #channelSftps = new Map<string, string>();
 	readonly #codingChannels = new Map<string, Set<() => void>>();
 
+	constructor(report?: (notice: CodingImageCodexMismatch) => void) {
+		this.#report = report;
+	}
+
+	codexRefused(workerId: string, sequence: number): boolean {
+		return this.#refusedTurns.get(workerId)?.sequence === sequence;
+	}
+
+	#refuseCodex({ ready, configuredImageFingerprint }: CodingChannelOpenContext, codexSha256: string): Error {
+		const { imageFingerprint, machineId } = ready.machine;
+		this.#refusedTurns.set(ready.claim.workerId, { sequence: ready.claim.sequence, machineId });
+		const now = performance.now();
+		if (now - (this.#reportedCodexes.get(codexSha256) ?? Number.NEGATIVE_INFINITY) >= CODING_IMAGE_NOTICE_MS) {
+			this.#reportedCodexes.set(codexSha256, now);
+			this.#report?.({
+				event: "operator-notice",
+				code: "CODING_CODEX_NOT_PINNED",
+				configuredImageFingerprint,
+				machineImageFingerprint: imageFingerprint,
+				codexSha256,
+				pinnedCodexSha256: CODING_MACHINE_CHANNEL.codexSha256,
+				text: "This coding image holds another Codex than this executor's pin, so every shell command of a Claude coding turn on it is refused. Install the coding image and the executor of the same release on this node, so that both have the same Codex.",
+			});
+		}
+		return new Error("CODING_CODEX_NOT_PINNED");
+	}
+
 	clearMachine(machineId: string): void {
+		for (const [workerId, refused] of this.#refusedTurns)
+			if (refused.machineId === machineId) this.#refusedTurns.delete(workerId);
 		const codex = this.#channelCodexes.get(machineId);
 		this.#channelCodexes.delete(machineId);
 		if (codex && !codex.settled) codex.controller.abort();
@@ -469,10 +514,10 @@ export class CodingChannelProxy {
 		if (kind === "sftp") {
 			if (!(await this.#channelSftp(ready.machine, ready.bootId, exec, signal)))
 				throw new Error("CODING_SFTP_MISSING");
-		} else if (
-			(await this.#channelCodex(ready.machine, ready.bootId, exec, signal)) !== CODING_MACHINE_CHANNEL.codexSha256
-		)
-			throw new Error("CODING_CODEX_NOT_PINNED");
+		} else {
+			const codex = await this.#channelCodex(ready.machine, ready.bootId, exec, signal);
+			if (codex !== CODING_MACHINE_CHANNEL.codexSha256) throw this.#refuseCodex(context, codex);
+		}
 		context.assertCurrent();
 
 		let resolvedSecrets:

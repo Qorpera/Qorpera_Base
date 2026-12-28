@@ -61,6 +61,23 @@ regenerates everything once.
   branch, compare each such definition with the newest master migration that
   defines the same name, and run `npm run test:hosted-db` before merging.
 
+## Machine images
+
+The coding machine image and the company machine image each carry the pinned Codex, and the executor refuses to run any
+other one (`CODING_CODEX_NOT_PINNED`, `HOME_CODEX_NOT_PINNED`). A release that raises the pin therefore needs both
+images built again. v305 raised it with an old coding image, and Claude's coding turns had no shell for 16 days.
+
+`deploy/first-node/native-codex/machine-images.json` names the image each kind of machine runs on, with the
+`imageFingerprint` and `codexSha256` of its build record (`image-build.json`). `npm run generate:runtime-bundle`,
+`npm run check:runtime-bundle` and, with `QORPERA_ENFORCE_RUNTIME_BUNDLE=1`,
+`npm run check:runtime-bundle:release-train` (so `npm run check` and `release-check` too) refuse while either
+`codexSha256` differs from `linux-x64-artifact.json`. A feature PR may raise the pin before the images exist; the
+release may not be cut. Change the file only for an image that is installed, or that this release installs. The check
+reads the file, not the nodes: whether the named image is the one installed is for the cut's own checks. A coding
+machine with another Codex shows in the ops gateway's fleet overview (`operator-notice`), and the coding turn's report
+says that its command line did not work. A company machine with another Codex gives no notice: its agent is told
+`HOME_OUTDATED`.
+
 ## Release branches
 
 The coordinator session owns release branches, bundle numbers, merge order and
@@ -71,7 +88,9 @@ live cuts.
 2. Set the version lines and prerequisite guards in the generator (the previous
    version and SHA-256 are the currently active bundle's), run
    `npm run generate:runtime-bundle`, and re-pin
-   `guest-package-manifest.json` from the Linux x64 packaging. The Step 2 LXD
+   `guest-package-manifest.json` from the Linux x64 packaging. The generator
+   refuses while a machine image holds another Codex than the pin ("Machine
+   images"). The Step 2 LXD
    job's "Test deterministic packaging" step fails with the expected manifest
    when the pin is wrong.
 3. Open the PR to master. CI enforces full freshness on it.
@@ -159,8 +178,9 @@ Enforced only when `QORPERA_ENFORCE_RUNTIME_BUNDLE=1`:
   the image the containment test builds. Without enforcement that package goes
   to `.artifacts/ephemeral-runner-committed-bundle-test`, never to the install
   folder `.artifacts/ephemeral-runner`.
-- `npm run check`: the generator check. `check:runtime-bundle` itself is
-  unchanged.
+- `npm run check`: the generator check, and the two machine images' Codex
+  ("Machine images"). `check:runtime-bundle` and the generator check the images
+  with and without the switch.
 - Web `build:release` (the Cloudflare Pages command): it now runs
   `check:runtime-bundle:release-train` instead of `check:runtime-bundle`, then
   `build:release-artifact`. The web client workflow also runs the strict
@@ -194,7 +214,8 @@ plus the overlapping `home-path` subset or unconditional `C4c` nested-VM proof:
   whether `C4c` (`deploy/claude-box/test/prove-worker.sh`) is required (gated on
   `claude-box` or base-image diffs), the targeted provers
   (`scripts/prove-home-channel.mjs`, `scripts/prove-hire-team.mjs`), the
-  recommended `zstd` image compression, and the scoped watch policy (gating
+  recommended `zstd` image compression, whether the release names a new machine
+  image to install (`machineImages`), and the scoped watch policy (gating
   15-minute `codex-home` / `claude-worker` watches to releases that changed
   those subsystems).
 - Verify the release branch on the node test machines with:

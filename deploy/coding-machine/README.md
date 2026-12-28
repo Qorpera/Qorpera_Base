@@ -99,11 +99,15 @@ The coordinator runs these, with the coding project in place on the node (Q8: `c
 2. The record (`qorpera.coding-image-build/v1`) names the alias, the image's fingerprint, the bootstrap digest (this
    script, the pins and every file it installs), the projects, the pinned versions and the 16 GiB root minimum. 5g's
    machine policy takes the fingerprint.
+3. Name the image in `deploy/first-node/native-codex/machine-images.json` (`coding`: the record's `imageFingerprint` and
+   `codexSha256`). `npm run generate:runtime-bundle` refuses to cut a release while the image named there holds another
+   Codex than the pin (`deploy/first-node/RUNTIME-RELEASE-TRAIN.md`, "Machine images").
 
 ## Proof on the test machine
 
 ```
-node scripts/run-on-node.mjs --machine node02 --sudo --no-install --no-status -- \
+node scripts/run-on-node.mjs --machine node01 --sudo --no-install --no-status \
+  --env QORPERA_CODING_CODEX=/opt/qorpera-codex-fence-1ecbc937/codex -- \
   bash deploy/coding-machine/test/prove-coding-image.sh </dev/null
 ```
 
@@ -113,7 +117,8 @@ rule; a node's observer refuses such a builder), makes a coding machine from it 
 with `security.devlxd=false`, and runs `test/prove-in-coding-machine.sh` inside. The test machine's modules, sysctls,
 nft ruleset, links and LXD state are listed before, while the machine runs and after both projects are deleted; any
 difference between before and after fails the run. Other runs come and go on the same test machine, so Docker's rules
-and links, the sysctls of links that come and go, and LXD projects that come and go are left out.
+and links, the sysctls of links that come and go, LXD projects that come and go, and other projects' machines (with
+their `tap` links) are left out. LXD's `default` project is compared whole.
 
 A test machine's bridge forwards nothing: Docker's `FORWARD` chain there drops by policy, and the proof may not change
 the test machine's nft rules. So the builder and the machine reach the internet through `test/proof-proxy.py`, which
