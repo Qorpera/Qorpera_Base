@@ -7,7 +7,7 @@ begin
 	select b.* into strict v_active from public.qorpera_active_runtime_bundle a
 	join public.qorpera_runtime_bundles b on b.id = a.runtime_bundle_id where a.singleton;
 	v_manifest := case when p_claude then jsonb_set(v_active.manifest, '{modelPolicy,claudeChoice}', '"thread"')
-		else v_active.manifest #- '{modelPolicy,claudeChoice}' end;
+		else v_active.manifest #- '{modelPolicy,claudeChoice}' end #- '{modelPolicy,claudeEngine}';
 	v_manifest := case when p_thread is null then v_manifest #- '{modelPolicy,threadEfforts}'
 		else jsonb_set(v_manifest, '{modelPolicy,threadEfforts}', p_thread) end;
 	insert into public.qorpera_runtime_bundles(bundle_key, version, manifest, sha256)

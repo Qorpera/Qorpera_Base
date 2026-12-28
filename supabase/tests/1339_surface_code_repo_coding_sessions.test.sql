@@ -1,5 +1,8 @@
 -- @fixture 856_folder_company_creation.test.sql until "-- 4. No usable login"
 
+create function pg_temp.scrcs_asking_run(p_company uuid) returns uuid language sql stable security definer as $$
+	select id from public.qorpera_execution_runs where profile_id = p_company order by created_at, id limit 1
+$$;
 create function pg_temp.scrcs_assert(p_condition boolean, p_message text)
 returns void language plpgsql as $$
 begin
@@ -474,7 +477,7 @@ begin
 	perform set_config('request.jwt.claims', '{"role":"service_role"}', true);
 	set local role service_role;
 	v_session_cofounder := (public.qorpera_native_surface_start_session(
-		v_company_a, v_code_surface_id, 'Draft footer links', 'Footer pass', 'cofounder', 'Co-Founder'
+		v_company_a, v_code_surface_id, 'Draft footer links', 'Footer pass', 'cofounder', 'Co-Founder', p_parent_run_id => pg_temp.scrcs_asking_run(v_company_a)
 	) ->> 'sessionId')::uuid;
 	v_claimed := public.qorpera_surface_claim_pending_jobs_for_lane(16, 'sessions');
 	select (elem ->> 'leaseToken')::uuid into strict v_lease_cofounder

@@ -1,5 +1,11 @@
 -- @fixture 1391_coding_sessions_claude_and_defaults.test.sql until "create function pg_temp.ccd_open_claude"
 
+create function pg_temp.sga_asking_run(p_company uuid) returns uuid language sql stable security definer as $$
+	select id from public.qorpera_execution_runs where profile_id = p_company order by created_at, id limit 1
+$$;
+select pg_temp.as_service() \g /dev/null
+select set_config('qorpera.folder_wake_admission', '', true) \g /dev/null
+select public.qorpera_folder_materialize_company((current_setting('qorpera_test.claim')::jsonb ->> 'profileId')::uuid, 16) \g /dev/null
 do $$
 declare
 	v_profile uuid := (current_setting('qorpera_test.claim')::jsonb ->> 'profileId')::uuid;
@@ -86,7 +92,7 @@ begin
 	set local role service_role;
 	v_result := public.qorpera_native_mission_create(
 		v_profile, 'Launch', 'Build the site', null,
-		jsonb_build_array(jsonb_build_object('taskKey','site','title','Build','prompt','Build the site','surfaceId',v_surface))
+		jsonb_build_array(jsonb_build_object('taskKey','site','title','Build','prompt','Build the site','surfaceId',v_surface)), p_run_id => pg_temp.sga_asking_run(v_profile)
 	);
 	v_session := (v_result #>> '{tasks,0,surfaceSessionId}')::uuid;
 	v_result := public.qorpera_surface_claim_pending_jobs_for_lane(16, 'sessions');

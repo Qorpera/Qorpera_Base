@@ -97,7 +97,7 @@ begin
 	from public.qorpera_active_runtime_bundle a
 	join public.qorpera_runtime_bundles b on b.id = a.runtime_bundle_id
 	where a.singleton;
-	v_manifest := v_active.manifest;
+	v_manifest := v_active.manifest #- '{modelPolicy,claudeEngine}';
 	if p_enabled then
 		v_manifest := jsonb_set(
 			v_manifest,
