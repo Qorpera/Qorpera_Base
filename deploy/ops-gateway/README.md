@@ -76,7 +76,7 @@ node deploy/ops-gateway/qops.mjs sql db-primary "select label, enabled, runs_ena
 | `GET,DELETE /v1/auth/passkeys[/:id]` | Owner | List or remove passkeys |
 | `GET,POST,DELETE /v1/tokens[/:id]` | Owner | Manage scoped Vault API keys |
 | `GET /v1/audit` | Owner | Inspect audit log |
-| `GET /v1/fleet/overview` | `fleet:read` | Nodes, DBs, active runtime bundle, test machines |
+| `GET /v1/fleet/overview` | `fleet:read` | Nodes (with the coding executor's operator notices since its last start), DBs, active runtime bundle, test machines |
 | `GET /v1/fleet/health` | `fleet:read` | Live node load, CPU cores, workload spread (LXD & runtime nodes), and hardware temperatures |
 | `GET /v1/fleet/health/history` | `fleet:read` | Rolling 24h node-health time-series (`?minutes=1..1440`) |
 | `GET /v1/fleet/parity` | `fleet:read` | Live parity comparison across nodes |

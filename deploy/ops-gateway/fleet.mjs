@@ -5,6 +5,7 @@ import { promisify } from "node:util";
 import { ALLOWED_UNIT_PATTERN, resolveFileOrCredentialPath } from "./config.mjs";
 
 const execFileAsync = promisify(execFile);
+const NOTICE_UNIT = "qorpera-coding-executor.service";
 
 const SINCE_PATTERN =
 	/^([1-9][0-9]{0,2}[smhd]|today|yesterday|\d{4}-\d{2}-\d{2}([ T]\d{2}:\d{2}(:\d{2})?)?)$/;
@@ -660,6 +661,27 @@ export function createFleetAdapter(config, overrides = {}) {
 		};
 	}
 
+	async function getNodeNotices(nodeName) {
+		const node = requireNode(nodeName);
+		const { stdout } = await execSsh(
+			node,
+			[
+				"bash",
+				"-c",
+				`i=$(systemctl show -p InvocationID --value ${NOTICE_UNIT}) || exit 1; [ -z "$i" ] || journalctl "_SYSTEMD_INVOCATION_ID=$i" PRIORITY=3 -n 50 --no-pager -o json`,
+			],
+			{ timeoutMs: 15_000, env },
+		);
+		return parseJournalJsonLines(stdout).flatMap((entry) => {
+			try {
+				const { event, ...notice } = JSON.parse(entry.message);
+				return event === "operator-notice" ? [{ at: entry.timestamp, unit: NOTICE_UNIT, ...notice }] : [];
+			} catch {
+				return [];
+			}
+		});
+	}
+
 	function streamNodeLogs(nodeName, query, { onEntry, onError, onClose, signal }) {
 		const node = requireNode(nodeName);
 		const { unit, lines } = validateLogQuery(node, query, config.limits.maxLogLines);
@@ -831,8 +853,14 @@ export function createFleetAdapter(config, overrides = {}) {
 			Promise.all(
 				nodeNames.map(async (name) => {
 					try {
-						const status = await getNodeStatus(name);
-						return [name, { ok: true, ...status }];
+						const [status, notices] = await Promise.all([
+							getNodeStatus(name),
+							getNodeNotices(name).then(
+								(found) => ({ notices: found }),
+								(error) => ({ notices: [], noticesError: redactSensitiveOutput(error.message) }),
+							),
+						]);
+						return [name, { ok: true, ...status, ...notices }];
 					} catch (error) {
 						return [name, { ok: false, node: name, error: redactSensitiveOutput(error.message) }];
 					}

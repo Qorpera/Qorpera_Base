@@ -15,6 +15,7 @@ test("isReleaseDerivedOnly accepts strictly derived bundle files and docs", () =
 			"packages/runtime/src/cloud-runtime-bundle.generated.ts",
 			"deploy/first-node/native-codex/runtime-bundle-manifest.json",
 			"deploy/first-node/native-codex/guest-package-manifest.json",
+			"deploy/first-node/native-codex/machine-images.json",
 			"supabase/migrations/20260929027099_runtime_bundle_activation_v270.sql",
 			"packages/runtime/CHANGELOG.md",
 		]),

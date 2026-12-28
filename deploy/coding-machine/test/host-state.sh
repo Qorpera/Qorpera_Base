@@ -52,7 +52,7 @@ report("modules", ma - mb, mb - ma)
 # Sysctls: the same keys and values, but for counters, keys that changed on their own between "calibrate" and
 # "before", and the keys of links that are not there in both.
 VOLATILE = re.compile(r"^(kernel\.random\.|fs\.(dentry-state|file-nr|inode-nr|inode-state|aio-nr|quota\.)|"
-                      r"kernel\.(ns_last_pid|pty\.nr|perf_event_max_sample_rate|hung_task_detect_count)|"
+                      r"kernel\.(spl\.kmem\.|ns_last_pid|pty\.nr|perf_event_max_sample_rate|hung_task_detect_count)|"
                       r"net\.netfilter\.nf_conntrack_count)")
 LINK = re.compile(r"^net\.ipv[46]\.(conf|neigh)\.([^.]+)\.")
 def sysctls(name):
@@ -104,7 +104,7 @@ na, nb = nft(a), nft(b)
 report("nft rules", list((na - nb).elements()), list((nb - na).elements()))
 
 # Links: the same, but Docker's and the veths of containers.
-OTHERS = re.compile(r"^(veth|br-|docker)")
+OTHERS = re.compile(r"^(veth|br-|docker|tap)")
 la = {l for l in lines(a, "links") if not OTHERS.match(l)}
 lb = {l for l in lines(b, "links") if not OTHERS.match(l)}
 report("links", la - lb, lb - la)
@@ -119,7 +119,7 @@ steady = (named(xa, "project", 0) & named(xb, "project", 0)) | {"-"}
 coming = (named(xa, "pool", 2) ^ named(xb, "pool", 2)) - {pool}
 def kept(entry):
     f = entry.split("\t")
-    return f[0] in steady and not (f[1] == "pool" and f[2] in coming)
+    return f[0] in steady and not (f[1] == "pool" and f[2] in coming) and not (f[1] == "listed" and f[0] != "default")
 report("LXD state", {e for e in xa - xb if kept(e)}, {e for e in xb - xa if kept(e)})
 if passing := named(xa, "project", 0) ^ named(xb, "project", 0):
     print(f"(LXD projects in only one of {a} and {b}, left out: {', '.join(sorted(passing))})")

@@ -336,6 +336,8 @@ export function publicationUnfinished(error: unknown): string {
 }
 export const COMPLETION_REFUSED =
 	"The work this turn did is kept, but Qorpera could not save the turn's result, so it does not show as finished. The fault is on Qorpera's side, not in the work. Sending the same message again will fail the same way until it is fixed. [code=CODING_COMPLETION_REFUSED]";
+export const SHELL_REFUSED =
+	"The command line did not work in this turn: the coding machine's image is out of date, so shell commands were refused. Builds, tests and other commands the report below mentions may not have run. The fault is on Qorpera's side and stays until the image is replaced.";
 export const PUBLICATION_FOLDER_REFUSED =
 	"Handing in the work was refused by the company folder because the session has an unsaved change to a protected path outside its writable workspace. Revert or remove that change, or start a fresh session; finishing again without clearing it will fail the same way. [code=CODING_FOLDER_BOUNDARY_REFUSED]";
 /** The turn's step while the work of a session on a repository kept in Qorpera lands: its checks run, then it goes
@@ -556,6 +558,7 @@ export interface CodingExecutorHost {
 	/** The end of a turn, whatever its outcome: nothing more starts, publishes
 	 * or seeds for it. The session stays attached for the keeper. */
 	endTurn(claim: CodingSessionClaim): void;
+	shellRefused?(claim: CodingSessionClaim): boolean;
 	/** Export the submitted commit as a bundle while the session's commands keep
 	 * running, validate and push it through the broker and create or verify the
 	 * draft PR. Keeps its own effect journals across restarts. */
@@ -1035,11 +1038,13 @@ export class CloudCodingExecutor {
 					extra: Record<string, unknown> = {},
 				): Promise<boolean> => {
 					active.throwIfAborted();
+					const words =
+						outcome !== "failed" && this.#host.shellRefused?.(claimed) ? `${SHELL_REFUSED}\n\n${summary}` : summary;
 					const report = {
 						...args,
 						p_outcome: outcome,
 						// By bytes, as the kernel counts them: a longer summary is refused, and the report would never land.
-						p_summary: withinBytes(summary, SUMMARY_BYTES),
+						p_summary: withinBytes(words, SUMMARY_BYTES),
 						p_needs: null,
 						p_pull_request: null,
 						p_checks: null,

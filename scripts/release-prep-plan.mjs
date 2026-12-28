@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { RELEASE_OWNED_FILES } from "./check-release-train-derived-files.mjs";
+import { MACHINE_IMAGES } from "./machine-image-codex.mjs";
 import { isEmbeddedRuntimeAssetPath } from "./runtime-assets-plugin.mjs";
 
 const ACTIVATION_MIGRATION = /^supabase\/migrations\/\d{14}_runtime_bundle_activation(?:_v\d+)?\.sql$/;
@@ -11,6 +12,7 @@ const QUIET_PATH = /(?:^|\/)(?:CHANGELOG\.md|[^/]+\.md)$|^docs-audit\/|^LICENSE$
 
 const RELEASE_DERIVED_EXACT = new Set([
 	...RELEASE_OWNED_FILES,
+	MACHINE_IMAGES,
 	"scripts/generate-cloud-runtime-bundle.mjs",
 	"scripts/test-runtime-bundle-activation.mjs",
 ]);

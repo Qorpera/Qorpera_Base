@@ -11521,9 +11521,11 @@ describe("coding machine load reporting and horizontal overflow (step 5k)", () =
 		expect(secondSignal?.aborted).toBe(true);
 		await secondExec.close();
 
+		const reportNotice = vi.fn();
 		const g = await folderFixture();
+		const gHost = new LxdCodingExecutorHost({ ...g.options, folder: g.folder, reportNotice });
 		Object.assign(g.client, { execInstancePipe: pipe });
-		const gPrepared = await g.host.prepareWorkspace(g.claim, g.turn(), g.signal);
+		const gPrepared = await gHost.prepareWorkspace(g.claim, g.turn(), g.signal);
 		const gScope = {
 			workerId: g.claim.workerId,
 			vmId: gPrepared.vmId,
@@ -11531,18 +11533,34 @@ describe("coding machine load reporting and horizontal overflow (step 5k)", () =
 			turn: g.claim.sequence,
 		};
 		codexHash = `${"0".repeat(64)}  ${CODING_MACHINE_CHANNEL.codex}\n`;
-		await expect(g.host.openCodingChannel(gScope, "exec", g.signal)).rejects.toThrow("CODING_CODEX_NOT_PINNED");
+		expect(gHost.shellRefused(g.claim)).toBe(false);
+		await expect(gHost.openCodingChannel(gScope, "exec", g.signal)).rejects.toThrow("CODING_CODEX_NOT_PINNED");
+		await expect(gHost.openCodingChannel(gScope, "exec", g.signal)).rejects.toThrow("CODING_CODEX_NOT_PINNED");
+		expect(reportNotice).toHaveBeenCalledOnce();
+		expect(reportNotice).toHaveBeenCalledWith(
+			expect.objectContaining({
+				event: "operator-notice",
+				code: "CODING_CODEX_NOT_PINNED",
+				imageFingerprint: g.machine.imageFingerprint,
+				codexSha256: "0".repeat(64),
+				pinnedCodexSha256: CODING_MACHINE_CHANNEL.codexSha256,
+			}),
+		);
+		expect(gHost.shellRefused(g.claim)).toBe(true);
+		expect(gHost.shellRefused({ ...g.claim, sequence: g.claim.sequence + 1 })).toBe(false);
 
 		sftpExit = 98;
-		await expect(g.host.openCodingChannel(gScope, "sftp", g.signal)).rejects.toThrow("CODING_SFTP_MISSING");
+		await expect(gHost.openCodingChannel(gScope, "sftp", g.signal)).rejects.toThrow("CODING_SFTP_MISSING");
 
 		sftpExit = 0;
-		const sftpChannel = await g.host.openCodingChannel(gScope, "sftp", g.signal);
+		const sftpChannel = await gHost.openCodingChannel(gScope, "sftp", g.signal);
 		expect(sftpChecks).toBe(2);
 		await sftpChannel.close();
-		const sftpAgain = await g.host.openCodingChannel(gScope, "sftp", g.signal);
+		const sftpAgain = await gHost.openCodingChannel(gScope, "sftp", g.signal);
 		expect(sftpChecks).toBe(2);
 		await sftpAgain.close();
+		gHost.endTurn(g.claim);
+		expect(gHost.shellRefused(g.claim)).toBe(true);
 	});
 
 	it("prepares surface_folder and surface_ops workspaces on the folder model at /company without git setup, worktree, or snapshots, and refuses on the NAS model", async () => {
