@@ -113,3 +113,31 @@ the time where it is written covers every trigger kind in one place and keeps th
 
 Either order. The migration only changes the folder tick; an older runtime reads `followUp` as data. The runtime's
 spread needs no SQL. Existing routine files keep their round times until the agent saves them again.
+
+## 5. After an approval (Surface-First companies)
+
+Status: source and SQL test 1473 (migration `20261001001000_approval_wakes_cofounder.sql`). Not live.
+
+A Surface-First Co-Founder wakes at `cofounder-pulse`, "Every morning · 09:00", and when a session it started is ready. When a
+member then approved that session, nothing woke it, so the next step waited until the next morning.
+
+| Rule | Why |
+|---|---|
+| A session the company started (`cofounder`, `automation`) becomes `completed`, and a change in it was approved and landed after the last check-in began | a member's yes landed it. Closing an empty session or the chat of an old one is no approval |
+| The interface waits for an approval (not `qorpera_surface_is_direct_apply`) | dashboards, custom tools and Studios land by themselves; following those would let the company wake itself without end |
+| The check-in is on and `idle`, and its next time is later than the new one | a member's switch and a missing login keep their meaning |
+| New time: 10 minutes from now, at least 30 minutes after the last check-in began | several approvals in one sitting become one check-in |
+| A row that is being claimed is skipped, and an error only warns | an approval never waits for this or fails because of it |
+
+Cost: an ordinary check-in on its owner's login, at most one each half hour and only after a member's yes. Pause, computer
+hours and "already running" are checked as before. The claim's four-hour rule applies, so a check-in brought forward to 08:30
+replaces the one at 09:00.
+
+Each check-in gets one paragraph after its prompt: up to eight sessions approved since the last one, by id only, because titles
+are the work's own words. The member's own prompt is not changed.
+
+Not covered: if the last check-in still runs when the new time comes, that time is lost and the next scheduled one names the
+work. A session whose changes are approved one at a time counts when the last of them is settled and its chat is closed.
+
+Deploy: the migration alone, with any runtime. A runtime without `qorpera.hire-overlay/v23` tells each check-in that it is the
+first day, so release that one first. To turn this off, drop the trigger `qorpera_surface_approval_wakes_cofounder`.

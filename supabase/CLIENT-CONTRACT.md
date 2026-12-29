@@ -1579,6 +1579,13 @@ that names them is void.
   `qorpera_get_routine_payer` give the same `refusal` beside a pause reason of `provider_refused`. Missing or null:
   ChatGPT. Say a neutral text for a value you do not know.
 
+### An approval brings the check-in forward (20261001001000_approval_wakes_cofounder)
+
+When a session the company started (`originKind` `cofounder` or `automation`) becomes `completed` because a member approved
+its changes, `nextRunAt` of the automation `cofounder-pulse` moves to ten minutes later, or to 30 minutes after its
+`lastRunAt` if that is later. A sooner time stays, and one that is off or needs attention does not move. No call and no field
+is new: show `nextRunAt` as it stands, not a time worked out from `scheduleSummary`.
+
 ### Member chats (20260930715000_member_messages)
 
 Members of a company message each other (Jonas, 10 Nov 2026): one chat per pair of members per company, shown as
