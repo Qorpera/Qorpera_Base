@@ -1332,6 +1332,7 @@ export interface CloudNativeInstructionParts {
 	/** The company's vision is agreed (cloudVisionAgreed): the Co-Founder's founding work is done. */
 	visionAgreed?: boolean;
 	readonly surfaceFirst?: boolean;
+	readonly pastFirstDay?: boolean;
 	readonly claudeRuns?: boolean;
 	readonly claudePaidByKey?: boolean;
 }
@@ -1394,6 +1395,7 @@ function roleSituation(parts: CloudNativeInstructionParts | undefined): CloudRun
 		has,
 		visionAgreed: parts?.visionAgreed === true,
 		...(surfaceFirst ? { surfaceFirst: true } : {}),
+		...(parts?.pastFirstDay ? { pastFirstDay: true } : {}),
 	};
 }
 

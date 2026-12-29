@@ -282,6 +282,7 @@ import {
 	type SurfaceCompanySenses,
 	type SurfaceToolsRpcClient,
 	surfaceAskButtonRules,
+	surfaceWorkHasStarted,
 } from "./cloud-surface-tools.ts";
 import {
 	type CompanyInterfacesContext,
@@ -1409,6 +1410,9 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 						...(isClaudeRun ? { claudeRuns: true } : {}),
 						...(claudePaidByKey ? { claudePaidByKey: true } : {}),
 						...(this.#surfaceFirst ? { surfaceFirst: true } : {}),
+						...(wake.kind === "routine" || (wake.kind !== "first-run" && surfaceWorkHasStarted(senses))
+							? { pastFirstDay: true }
+							: {}),
 					};
 					const updates = offeredTools.has("record_reflection") ? platformUpdates?.context : undefined;
 					const prompt = composeCloudNativeCompanyPrompt(

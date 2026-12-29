@@ -217,6 +217,19 @@ export interface SurfaceCompanySenses {
 	readonly automations: readonly SurfaceSenseAutomation[];
 }
 
+export function surfaceWorkHasStarted(senses: JsonValue | null | undefined): boolean {
+	const surfaces =
+		senses && typeof senses === "object" && !Array.isArray(senses)
+			? (senses as unknown as Partial<SurfaceCompanySenses>).surfaces
+			: undefined;
+	return (
+		surfaces?.some(
+			({ archetype, kind, activeSessions }) =>
+				activeSessions.length > 0 || (archetype !== "ops" && kind !== "identity" && kind !== "strategy"),
+		) ?? false
+	);
+}
+
 export interface ManageSurfaceAutomationRequest {
 	readonly action: ManageSurfaceAutomationAction;
 	readonly automationId: string | null;
