@@ -155,6 +155,12 @@ begin
 	perform pg_temp.aw_as('{"role":"service_role"}');
 	perform pg_temp.aw_expect(1200, 'a no brings nothing forward');
 
+	perform pg_temp.aw_reset('20 hours', '3 hours');
+	update public.qorpera_surface_automations set status = 'needs_attention'
+	where profile_id = pg_temp.aw_company() and key = 'cofounder-pulse';
+	perform pg_temp.aw_lands_approved(v_site, 'Newsletter');
+	perform pg_temp.aw_expect(1200, 'a check-in that needs attention keeps its time');
+
 	update public.qorpera_surface_automations set enabled = false, status = 'paused', next_run_at = null
 	where profile_id = pg_temp.aw_company() and key = 'cofounder-pulse';
 	v_dropped := pg_temp.aw_offers(v_site, 'Footer', false);
