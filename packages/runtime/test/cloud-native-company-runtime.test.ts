@@ -4422,6 +4422,54 @@ describe("Gemini 4 Neon conversation runs", () => {
 		for (const absent of ["decide_routine", "send_message", "ask_member"]) expect(offered).not.toContain(absent);
 	});
 
+	it.each([
+		["a check-in before any work", "company-silent", [], false],
+		["a check-in after the first work", "company-silent", ["website"], false],
+		["a conversation before any work", "company-runtime", [], true],
+		["a conversation after the first work", "company-runtime", ["website"], false],
+		["a conversation when the surfaces cannot be read", "company-runtime", null, false],
+		["the very first run, even after the first work", "first-run", ["website"], true],
+		["the very first run when the surfaces cannot be read", "first-run", null, true],
+	])("tells %s whether this is the first day", async (_when, mode, slugs, firstDay) => {
+		const f = await claudeFixture(
+			async (claude) => {
+				await claude.init();
+				await claude.answer("All quiet.");
+				claude.result();
+			},
+			true,
+			{},
+			mode === "first-run" ? "company-runtime" : mode,
+			{ surfaceFirst: true },
+		);
+		const original = f.pathCall.getMockImplementation()!;
+		const surfaces = ["identity", ...(slugs ?? [])].map((slug) => ({
+			id: randomUUID(),
+			slug,
+			title: slug,
+			kind: slug,
+			archetype: slug === "identity" ? "studio" : "live_build",
+			status: "active",
+			isGlobal: slug === "identity",
+			sourceKind: slug === "identity" ? "folder" : "code_repo",
+			activeSessions: [],
+		}));
+		f.pathCall.mockImplementation(async (method, args, signal) => {
+			if (method === "qorpera_read_native_wake" && mode === "first-run") {
+				const wake = (await original(method, args, signal)) as { policy: Record<string, unknown> };
+				return { ...wake, kind: "first-run", policy: { ...wake.policy, kind: "first-run" } };
+			}
+			if (method !== "qorpera_native_surface_describe_senses") return original(method, args, signal);
+			if (slugs === null) throw new Error("The surfaces were not read");
+			return { surfaces, automations: [] };
+		});
+		await f.runtime.execute(f.request, f.identityRoot, new AbortController().signal).catch(() => undefined);
+		const system = f.boxes[0]?.options.system ?? "";
+		expect(system.includes("# Starting on Day 0")).toBe(firstDay);
+		expect(system.includes("# Past the first day")).toBe(!firstDay);
+		expect(system.includes("For two working days it is theirs alone")).toBe(mode === "company-silent");
+	});
+
 	it("parks an approval of a routine's run on Claude at once, with nobody there to answer", async () => {
 		const reviewId = randomUUID();
 		const f = await claudeFixture(

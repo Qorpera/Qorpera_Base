@@ -268,6 +268,7 @@ import {
 import {
 	type CloudSurfaceToolsPort,
 	type ControlPlaneSurfaceToolsPortOptions,
+	companyIsPastFirstDay,
 	createArchiveSurfaceTool,
 	createCancelSurfaceSessionTurnTool,
 	createConfigureSurfaceRuntimeTool,
@@ -1409,6 +1410,9 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 						...(isClaudeRun ? { claudeRuns: true } : {}),
 						...(claudePaidByKey ? { claudePaidByKey: true } : {}),
 						...(this.#surfaceFirst ? { surfaceFirst: true } : {}),
+						...(wake.kind === "routine" || (wake.kind !== "first-run" && companyIsPastFirstDay(senses))
+							? { pastFirstDay: true }
+							: {}),
 					};
 					const updates = offeredTools.has("record_reflection") ? platformUpdates?.context : undefined;
 					const prompt = composeCloudNativeCompanyPrompt(

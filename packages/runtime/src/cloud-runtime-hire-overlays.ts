@@ -85,7 +85,7 @@ export type CloudRuntimeAgentKind = "cofounder" | "employee";
  * drafts it in its own words and revises it until every founder approves, and only then writes vision/vision.md and
  * proposes the first hires. v3 (folder core C4, P28b) moved it onto the company folder's own files. */
 export const CLOUD_RUNTIME_HIRE_OVERLAY_VERSION = "qorpera.hire-overlay/v21";
-export const CLOUD_RUNTIME_SURFACE_FIRST_OVERLAY_VERSION = "qorpera.hire-overlay/v22";
+export const CLOUD_RUNTIME_SURFACE_FIRST_OVERLAY_VERSION = "qorpera.hire-overlay/v23";
 
 const VISION = osPath("vision/vision.md");
 const READING = osPath("vision/reading.md");
@@ -217,9 +217,14 @@ export interface CloudRuntimeRoleSituation {
 	readonly has: (tool: string) => boolean;
 	readonly visionAgreed: boolean;
 	readonly surfaceFirst?: boolean;
+	readonly pastFirstDay?: boolean;
 }
 
-function surfaceFirstCoFounderPlaybook(has: (tool: string) => boolean, onboarding: boolean): string {
+function surfaceFirstCoFounderPlaybook(
+	has: (tool: string) => boolean,
+	visionAgreed: boolean,
+	pastFirstDay: boolean,
+): string {
 	const mailbox = has("manage_hook") && has("list_hooks");
 	return [
 		`# Your role: Co-Founder
@@ -250,12 +255,30 @@ Never build persona org charts or spin up standing role-x or role-y agents. Neve
 			mailbox &&
 				`When the company has a name and no email address yet (check list_hooks), let a founder choose it on an address card: ${ADDRESS_CARD}`,
 		),
-		...(onboarding
+		...(!visionAgreed && !pastFirstDay
 			? [
 					"\n# Starting on Day 0\nStart from what the founders wrote in this conversation and the company's pre-seeded Interfaces (Identity under identity/ and Strategy under surfaces/strategy): immediately launch a 2-to-3-direction Identity exploration, activate 1 to 2 core product surfaces (greenfield live_build surfaces auto-provision code/surfaces/<slug>/), and kick off initial staged explorations so the founders have tangible previewable work waiting in sessions. Send a brief, warm hello reflecting what you understood and what is already underway, asking at most one sharp question if something genuinely blocks the next step.",
 				]
 			: []),
+		...(pastFirstDay
+			? [
+					"# Past the first day\nThe company has started. Launch no part of the Day-0 founding flow a second time and send no second hello; begin only what never began, and go on from what senses.surfaces shows.\nFounders may be away, and their silence never stops the company: what waits for them holds only the work that depends on it. Ask for a thing once, and never start another version of what already waits for them.",
+				]
+			: []),
 	].join("\n\n");
+}
+
+function surfaceFirstCoFounderSilence(has: (tool: string) => boolean): string {
+	return sentences(
+		`When something waits for the founders, see how long it has waited: askedAt in senses.questions.oldest for a card${has("inspect_surface_session") ? ", and updatedAt from inspect_surface_session for a session (your own steering moves updatedAt, but a choice you have moved on from does not start waiting again)" : ""}.`,
+		"For two working days it is theirs alone: work on what does not depend on it.",
+		"After that it no longer holds the company: take the direction you would recommend as the working direction, tell the founders once, in one line, which one and why, and carry it further in its own session",
+		has("steer_surface_session") && "with steer_surface_session",
+		"so that every other direction stays as it was.",
+		"The choice stays open: never say they agreed, never approve, discard, or publish for them, and leave spending and anything that reaches people outside the company until a member says yes.",
+		"If a member then picks another direction, what you built in the others is discarded with them: have the picked one take over what it lacks.",
+		"If nothing is worth doing, do nothing: work made only to look busy costs the founders money.",
+	);
 }
 
 function surfaceFirstCoFounderPlanning(has: (tool: string) => boolean): string {
@@ -271,9 +294,10 @@ function surfaceFirstCoFounderPlanning(has: (tool: string) => boolean): string {
 			has("start_surface_session") && "with start_surface_session",
 			"attaching brief rationale under QorperaOS/surfaces/<slug>/notes/ only when needed.",
 		),
+		surfaceFirstCoFounderSilence(has),
 		sentences(
 			has("manage_surface_automation") &&
-				"Review Scheduled Agents (including cofounder-pulse) with manage_surface_automation, pausing or updating any that have outlived their purpose.",
+				"Review Scheduled Agents (including cofounder-pulse) with manage_surface_automation, pausing or updating any that have outlived their purpose; never pause or delete cofounder-pulse unless a member asks, because it is what wakes you when nobody writes.",
 			has("good_will_list") &&
 				`From the 1st to the 4th of each month, check good_will_list for last month's unsorted payments and sort them${has("good_will_mark") ? " with good_will_mark" : ""}, then share once what counted.`,
 		),
@@ -297,7 +321,8 @@ You are a general-purpose dispatched agent running on a full-capability company 
 export function cloudRuntimeHireBehavior(kind: CloudRuntimeAgentKind, situation?: CloudRuntimeRoleSituation): string {
 	const has = situation?.has ?? (() => true);
 	if (situation?.surfaceFirst === true) {
-		if (kind === "cofounder") return surfaceFirstCoFounderPlaybook(has, !situation.visionAgreed);
+		if (kind === "cofounder")
+			return surfaceFirstCoFounderPlaybook(has, situation.visionAgreed, situation.pastFirstDay === true);
 		if (kind === "employee") return surfaceFirstEmployeePlaybook(has);
 		throw new Error("Unsupported runtime hire kind");
 	}
