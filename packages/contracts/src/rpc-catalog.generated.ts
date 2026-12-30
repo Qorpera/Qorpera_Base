@@ -9,10 +9,10 @@ export interface RpcCatalogEntry {
 }
 
 export const RPC_CATALOG_META = {
-	migrationCount: 1020,
-	lastMigration: "20261001001000_approval_wakes_cofounder.sql",
-	migrationsSha256: "6af65f86e63b47a28a8a419e4b6c59dea1be142e03712300f4e40df9ab0f37c7",
-	rpcCount: 3346,
+	migrationCount: 1021,
+	lastMigration: "20261001002000_silent_company_rests.sql",
+	migrationsSha256: "978c4d6d8c9da0a9231cfc82234e869142e556a9eb93913130ebdbe8a6bcd46d",
+	rpcCount: 3347,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -830,6 +830,7 @@ export const RPC_CATALOG = {
 	qorpera_company_state_worker_todo_file: { overloads: [{ r: ["p_folder_key"], o: [] }], roles: [] },
 	qorpera_company_state_workers_under: { overloads: [{ r: ["p_environment_id","p_key","p_active"], o: [] }], roles: [] },
 	qorpera_company_token_revocations_open: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: [] },
+	qorpera_company_unattended: { overloads: [{ r: ["p_company_id"], o: [] }], roles: [] },
 	qorpera_company_uses_path_gateway: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: ["authenticated","service_role"] },
 	qorpera_company_waiting_for_hours: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: ["authenticated"] },
 	qorpera_complete_account_model_login_sign_in: { overloads: [{ r: ["p_broker_authority_id","p_broker_capability_sha256","p_login_id","p_capability_sha256","p_model_login_id","p_key_id","p_encrypted_envelope_base64","p_envelope_sha256","p_access_issued_at","p_access_expires_at","p_provider_account_reference","p_provider_account_email"], o: [] }], roles: [] },

@@ -1586,6 +1586,12 @@ its changes, `nextRunAt` of the automation `cofounder-pulse` moves to ten minute
 `lastRunAt` if that is later. A sooner time stays, and one that is off or needs attention does not move. No call and no field
 is new: show `nextRunAt` as it stands, not a time worked out from `scheduleSummary`.
 
+### A company nobody looks after rests (20261001002000_silent_company_rests)
+
+When no member but viewers has been in the app for 14 days, nothing on the Interfaces starts by itself. An automation that is due
+keeps its `nextRunAt`, which is then in the past, and a session stays `queued`. `qorpera_mark_online` by such a member ends it.
+No call and no field is new.
+
 ### Member chats (20260930715000_member_messages)
 
 Members of a company message each other (Jonas, 10 Nov 2026): one chat per pair of members per company, shown as
