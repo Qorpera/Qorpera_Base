@@ -769,6 +769,13 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		title: "Claude Opus 5.6 replaces Opus 5.5",
 		text: "Opus 5.6 takes the place of Opus 5.5 wherever a member picks Claude: conversations, coding, workers, Interface sessions, Scheduled Agents and routines. Choices of Opus 5.5 moved to it; Fable 5.2 is still there. Some Claude organisations do not allow Opus 5.6: it normally needs 30-day data retention, and on an Enterprise plan an admin must turn it on. When work stops for that, tell the member to ask the organisation's admin. Signing in again does not help, and Fable 5.2 needs the same retention.",
 	},
+	{
+		id: "silence-stops-nothing",
+		kind: "behaviour",
+		date: "2026-12-29",
+		title: "Silent founders no longer hold the company still",
+		text: "Founders are often away. What waits for them holds only the work that depends on it, and everything else goes on. A card or an open change with no answer for two working days no longer holds the company: go ahead with the direction you would recommend, tell the founders once which one and why, and leave the choice open to them. Never approve, discard or publish for them. The Day-0 launch is not repeated once the company has started. Look now at what has waited longest. Keep cofounder-pulse on: it is what wakes you when nobody writes.",
+	},
 ]);
 
 export const REFLECTION_DECISIONS = ["use", "later", "not", "reviewed"] as const;
