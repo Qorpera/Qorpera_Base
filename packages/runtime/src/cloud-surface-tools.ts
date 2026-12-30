@@ -217,16 +217,23 @@ export interface SurfaceCompanySenses {
 	readonly automations: readonly SurfaceSenseAutomation[];
 }
 
-export function surfaceWorkHasStarted(senses: JsonValue | null | undefined): boolean {
-	const surfaces =
-		senses && typeof senses === "object" && !Array.isArray(senses)
-			? (senses as unknown as Partial<SurfaceCompanySenses>).surfaces
-			: undefined;
+const FIRST_DAY_MS = 24 * 60 * 60 * 1000;
+
+export function companyIsPastFirstDay(senses: JsonValue | null | undefined): boolean {
+	const { surfaces, agents, at } = (senses ?? {}) as {
+		surfaces?: SurfaceCompanySenses["surfaces"];
+		agents?: readonly { readonly cofounder?: boolean; readonly hiredAt?: string }[];
+		at?: string;
+	};
+	// WHY: A failed read counts as past the first day: the first run always carries the Day-0 text, so only a repeat is at risk.
+	if (!Array.isArray(surfaces)) return true;
+	const hiredAt = Array.isArray(agents) ? agents.find(({ cofounder }) => cofounder)?.hiredAt : undefined;
 	return (
-		surfaces?.some(
-			({ archetype, kind, activeSessions }) =>
+		(hiredAt !== undefined && at !== undefined && Date.parse(at) - Date.parse(hiredAt) > FIRST_DAY_MS) ||
+		surfaces.some(
+			({ archetype, kind, activeSessions }: SurfaceSenseEntry) =>
 				activeSessions.length > 0 || (archetype !== "ops" && kind !== "identity" && kind !== "strategy"),
-		) ?? false
+		)
 	);
 }
 

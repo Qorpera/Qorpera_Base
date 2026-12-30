@@ -199,7 +199,7 @@ function skillsUse(has: CloudOfferedTool, worker: boolean): string {
 
 function contextMessage(has: CloudOfferedTool, surfaceFirst = false): string {
 	const sensesLine = surfaceFirst
-		? "\n- senses: the platform's live facts about the company as this run began, including senses.surfaces (every active or proposed Surface, its source repository or folderRoot, unpublishedChangeCount, publishStatus, and activeSessions with state, openChangeCount, and hasConflict) and senses.automations (scheduled recurring Surface automations); null if unreadable."
+		? "\n- senses: the platform's live facts about the company as this run began, including senses.surfaces (every active or proposed Surface, its source repository or folderRoot, unpublishedChangeCount, publishStatus, and activeSessions with state, openChangeCount, and hasConflict), senses.automations (scheduled recurring Surface automations), and senses.questions (founders' unanswered question cards; oldest lists up to ten with askedAt); null if unreadable."
 		: has("update_reading")
 			? "\n- senses: the platform's live facts about the whole company as this run began (each agent's open work, runs, routines, and waiting wake-ups, founders' unanswered questions, and member logins); null if unreadable."
 			: "";

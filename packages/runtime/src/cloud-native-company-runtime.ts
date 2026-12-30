@@ -268,6 +268,7 @@ import {
 import {
 	type CloudSurfaceToolsPort,
 	type ControlPlaneSurfaceToolsPortOptions,
+	companyIsPastFirstDay,
 	createArchiveSurfaceTool,
 	createCancelSurfaceSessionTurnTool,
 	createConfigureSurfaceRuntimeTool,
@@ -282,7 +283,6 @@ import {
 	type SurfaceCompanySenses,
 	type SurfaceToolsRpcClient,
 	surfaceAskButtonRules,
-	surfaceWorkHasStarted,
 } from "./cloud-surface-tools.ts";
 import {
 	type CompanyInterfacesContext,
@@ -1410,7 +1410,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 						...(isClaudeRun ? { claudeRuns: true } : {}),
 						...(claudePaidByKey ? { claudePaidByKey: true } : {}),
 						...(this.#surfaceFirst ? { surfaceFirst: true } : {}),
-						...(wake.kind === "routine" || (wake.kind !== "first-run" && surfaceWorkHasStarted(senses))
+						...(wake.kind === "routine" || (wake.kind !== "first-run" && companyIsPastFirstDay(senses))
 							? { pastFirstDay: true }
 							: {}),
 					};

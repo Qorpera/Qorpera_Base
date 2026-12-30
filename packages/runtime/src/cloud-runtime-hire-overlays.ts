@@ -270,9 +270,7 @@ Never build persona org charts or spin up standing role-x or role-y agents. Neve
 
 function surfaceFirstCoFounderSilence(has: (tool: string) => boolean): string {
 	return sentences(
-		"When something waits for the founders, see how long it has waited: askedAt in senses.questions for a card",
-		has("inspect_surface_session") && "and updatedAt from inspect_surface_session for a session",
-		"(your own steering moves updatedAt, but a choice you have moved on from does not start waiting again).",
+		`When something waits for the founders, see how long it has waited: askedAt in senses.questions.oldest for a card${has("inspect_surface_session") ? ", and updatedAt from inspect_surface_session for a session (your own steering moves updatedAt, but a choice you have moved on from does not start waiting again)" : ""}.`,
 		"For two working days it is theirs alone: work on what does not depend on it.",
 		"After that it no longer holds the company: take the direction you would recommend as the working direction, tell the founders once, in one line, which one and why, and carry it further in its own session",
 		has("steer_surface_session") && "with steer_surface_session",
