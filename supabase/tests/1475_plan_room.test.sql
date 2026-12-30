@@ -383,10 +383,39 @@ begin
 	perform public.qorpera_step_plan_rooms(pg_temp.pr_login(), v_w2 + interval '5 hours');
 	perform pg_temp.base_assert((select places = 0 and why = 'plan_used' from public.qorpera_plan_rooms where share_id = v_share
 		order by hour desc limit 1), '13: and a plan used down to the tenth that is kept has no room at once');
+
+	insert into public.qorpera_plan_rooms(share_id, hour, places, target, why, resets_at, reckoned_at)
+	values (v_share, v_w2 + interval '6 days 23 hours', 64, 225, 'ready', v_w2 + interval '7 days', v_w2);
+	perform pg_temp.pr_played(v_w1, v_w2 + interval '7 days 1 hour', array[v_w1, v_w2, v_w2 + interval '7 days'], 0.05);
+	perform public.qorpera_step_plan_rooms(pg_temp.pr_login(), v_w2 + interval '7 days');
+	perform pg_temp.base_assert((select places = round(target) and places between 5 and 15 from public.qorpera_plan_rooms
+		where share_id = v_share order by hour desc limit 1), '13: the last hours'' high number ends with the plan''s week');
+
+	truncate pg_temp.pr_work;
+	insert into public.qorpera_plan_rooms(share_id, hour, places, target, why, reckoned_at)
+	values (v_share, v_w2 + interval '8 days', 6, 6, 'ready', v_w2);
+	perform public.qorpera_step_plan_rooms(pg_temp.pr_login(), v_w2 + interval '8 days 1 hour');
+	perform pg_temp.base_assert((select places = 2 and why = 'learning' from public.qorpera_plan_rooms where share_id = v_share
+		order by hour desc limit 1), '13: a speed not known is two agents, whatever it was before');
+
+	perform pg_temp.pr_agents(v_one, 3, v_w1, v_w2);
+	perform pg_temp.pr_agents(v_one, 2, v_w1, v_w2, 'claude-fable-5-2');
+	perform pg_temp.pr_played(v_w1, v_w2, array[v_w1], 0.1);
+	perform pg_temp.pr_near(public.qorpera_plan_speed(pg_temp.pr_login(), pg_temp.pr_opus(), v_w2), 0.1,
+		'13: two models always at work side by side have the speed of their mix', 0.01);
+
+	perform pg_temp.pr_share(v_one, 50);
+	perform pg_temp.pr_share(pg_temp.pr_second(), 50);
+	delete from public.qorpera_plan_room_companies where profile_id = pg_temp.pr_second();
+	perform pg_temp.pr_share(v_one, 100);
+	insert into public.qorpera_plan_room_companies(profile_id) values (pg_temp.pr_second());
+	perform pg_temp.base_assert((select sum(share_percent) = 100 from public.qorpera_plan_shares where login_id = pg_temp.pr_login()),
+		'13: a share that rested is gone once its part was given away');
 end $$;
 
 do $$
 declare v jsonb; v_request public.qorpera_native_account_refresh_requests; v_before jsonb;
+	v_past timestamptz := clock_timestamp() - interval '56 minutes';
 begin
 	delete from public.qorpera_plan_readings where login_id = pg_temp.pr_login();
 	delete from public.qorpera_plan_rooms;
@@ -400,7 +429,7 @@ begin
 	perform pg_temp.base_assert((select count(*) from public.qorpera_plan_rooms) = 1, '14: then the hour is reckoned');
 	set local session_replication_role = replica;
 	update public.qorpera_native_account_refresh_requests set status = 'completed', completed_at = clock_timestamp(),
-		created_at = clock_timestamp() - interval '56 minutes', expires_at = clock_timestamp() - interval '51 minutes'
+		created_at = v_past, expires_at = v_past + interval '5 minutes'
 	where id = v_request.id;
 	set local session_replication_role = origin;
 	select to_jsonb(login) into v_before from public.qorpera_claude_logins as login where id = pg_temp.pr_login();

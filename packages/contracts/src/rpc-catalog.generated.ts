@@ -11,8 +11,8 @@ export interface RpcCatalogEntry {
 export const RPC_CATALOG_META = {
 	migrationCount: 1022,
 	lastMigration: "20261001003000_plan_room.sql",
-	migrationsSha256: "476d1a9fc83db8d84b605432ebad99619bd4d528ddb56e024d6704d5b6615422",
-	rpcCount: 3367,
+	migrationsSha256: "b99a277e26fb3eb45621f6864aa0ea177f172a77d0cf71b33c928a6fa0ee63d3",
+	rpcCount: 3369,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -1664,7 +1664,9 @@ export const RPC_CATALOG = {
 	qorpera_issue_account_model_login: { overloads: [{ r: ["p_authority","p_lease","p_known_version","p_allow_renewal"], o: [] }], roles: [] },
 	qorpera_issue_model_login: { overloads: [{ r: ["p_broker_authority_id","p_broker_capability_sha256","p_binding","p_known_version","p_allow_renewal"], o: [] }], roles: [] },
 	qorpera_job_is_folder_v2: { overloads: [{ r: ["p_job_id"], o: [] }], roles: [] },
+	qorpera_keep_chatgpt_plan_windows: { overloads: [{ r: ["p_login_id","p_usage"], o: [] }], roles: [] },
 	qorpera_keep_claude_notice: { overloads: [{ r: ["p_profile_id","p_key","p_binding_id","p_title"], o: [] }], roles: [] },
+	qorpera_keep_claude_plan_windows: { overloads: [{ r: ["p_login_id","p_usage","p_full_reading"], o: [] }], roles: [] },
 	qorpera_keep_coding_attachments: { overloads: [{ r: ["p_machine_id","p_owner","p_binding_text","p_machine_id_sha256","p_observation"], o: [] }], roles: ["service_role"] },
 	qorpera_keep_digital_post_letter: { overloads: [{ r: ["p_broker_authority_id","p_broker_capability_sha256","p_secret_id","p_secret_version","p_lease_id","p_memo_id","p_summary","p_files"], o: [] }], roles: [] },
 	qorpera_keep_plan_reading: { overloads: [{ r: ["p_claude_login_id","p_model_login_id","p_kind","p_label","p_used","p_resets_at","p_read_at"], o: [] }], roles: [] },

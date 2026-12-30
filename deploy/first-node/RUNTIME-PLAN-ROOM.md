@@ -14,7 +14,7 @@ insert into public.qorpera_plan_room_companies(profile_id) values ('<company id>
 Readings start with the next one the login has. The owner then picks a share in Settings → AI subscriptions. Name the
 company some days before the number matters: the speed needs about 40 agent-hours.
 
-Off again: delete the row. Shares and readings stay for 60 days, and nothing uses them.
+Off again: delete the row. Readings go after 60 days. Shares stay, unused, and count again if the company is named again.
 
 The migration needs no runtime of its own, but the hourly reading and the hourly number come from the vault, so apply it
 with, or before, the runtime release that carries `beginPlanReading`. A vault released without the migration logs one
@@ -31,6 +31,14 @@ failed plan reading for each company in each pass and does everything else as be
 The reservation of a run is not the clock: it stays open while the run waits at a limit.
 
 A reading that cannot be kept warns in the database log and never stops the reading itself.
+
+The hourly reading (`plan_reading` on `qorpera_native_account_refresh_requests`) is written to `qorpera_plan_readings`
+only. An ordinary reading also updates the login's usage, which brings paused runs back and orders a member's ChatGPT
+logins; this one must not, so the bar in Settings can be older than the room below it.
+
+Look at this after the release: Claude Code is given the pass without its refresh token, which no test here proves
+against the real program. If it refuses, hourly readings of an idle plan stay away and nothing else happens. Check that
+`last_read_at` of a named, idle plan moves within about an hour of its last run.
 
 ## 3. How right it is
 

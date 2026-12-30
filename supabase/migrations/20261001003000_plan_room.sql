@@ -77,6 +77,8 @@ alter table public.qorpera_plan_rooms enable row level security;
 revoke all on public.qorpera_plan_room_companies, public.qorpera_plan_readings, public.qorpera_plan_shares,
 	public.qorpera_plan_rooms from public, anon, authenticated, service_role, qorpera_secret_broker;
 
+alter table public.qorpera_native_account_refresh_requests add column plan_reading boolean not null default false;
+
 create function public.qorpera_plan_room_member(p_profile_id uuid, p_user_id uuid)
 returns boolean language sql stable security definer set search_path = '' as $$
 	select exists (select 1 from public.qorpera_plan_room_companies as company
@@ -142,17 +144,32 @@ begin
 		p_read_at, p_read_at);
 end $$;
 
+create function public.qorpera_keep_claude_plan_windows(p_login_id uuid, p_usage jsonb, p_full_reading boolean)
+returns void language sql security definer set search_path = '' as $$
+	select public.qorpera_keep_plan_reading(p_login_id, null,
+		case item.reading ->> 'id' when 'seven_day' then 'week' when 'seven_day_model' then 'week_model' else 'five_hour' end,
+		item.reading ->> 'label', (item.reading ->> 'usedPercent')::numeric, (item.reading ->> 'resetAt')::timestamptz,
+		(p_usage ->> 'observedAt')::timestamptz)
+	from jsonb_array_elements(p_usage -> 'windows') as item(reading)
+	where p_full_reading or item.reading ->> 'id' <> 'seven_day_model'
+$$;
+
+create function public.qorpera_keep_chatgpt_plan_windows(p_login_id uuid, p_usage jsonb)
+returns void language sql security definer set search_path = '' as $$
+	select public.qorpera_keep_plan_reading(null, p_login_id,
+		case when (item.reading ->> 'windowSeconds')::numeric = 604800 then 'week' else 'five_hour' end,
+		item.reading ->> 'label', (item.reading ->> 'usedPercent')::numeric, (item.reading ->> 'resetAt')::timestamptz,
+		(p_usage ->> 'observedAt')::timestamptz)
+	from jsonb_array_elements(p_usage -> 'windows') as item(reading)
+	where (item.reading ->> 'windowSeconds')::numeric in (604800, 18000)
+$$;
+
 create function public.qorpera_plan_reading_claude()
 returns trigger language plpgsql security definer set search_path = '' as $$
 begin
 	if new.kind <> 'plan' or not exists (select 1 from public.qorpera_plan_room_companies as company
 		where public.qorpera_plan_room_member(company.profile_id, new.owner_user_id)) then return null; end if;
-	perform public.qorpera_keep_plan_reading(new.id, null,
-		case item.reading ->> 'id' when 'seven_day' then 'week' when 'seven_day_model' then 'week_model' else 'five_hour' end,
-		item.reading ->> 'label', (item.reading ->> 'usedPercent')::numeric, (item.reading ->> 'resetAt')::timestamptz,
-		(new.usage ->> 'observedAt')::timestamptz)
-	from jsonb_array_elements(new.usage -> 'windows') as item(reading)
-	where item.reading ->> 'id' <> 'seven_day_model' or new.usage_read_at is distinct from old.usage_read_at;
+	perform public.qorpera_keep_claude_plan_windows(new.id, new.usage, new.usage_read_at is distinct from old.usage_read_at);
 	return null;
 exception when others then
 	raise warning 'A Claude plan reading was not kept: %', sqlerrm;
@@ -173,12 +190,7 @@ begin
 	where version.connection_id = new.connection_id and version.version = new.connection_version;
 	if v_login.id is null or not exists (select 1 from public.qorpera_plan_room_companies as company
 		where public.qorpera_plan_room_member(company.profile_id, v_login.owner_user_id)) then return null; end if;
-	perform public.qorpera_keep_plan_reading(null, v_login.id,
-		case when (item.reading ->> 'windowSeconds')::numeric = 604800 then 'week' else 'five_hour' end,
-		item.reading ->> 'label', (item.reading ->> 'usedPercent')::numeric, (item.reading ->> 'resetAt')::timestamptz,
-		(new.provider_account_usage ->> 'observedAt')::timestamptz)
-	from jsonb_array_elements(new.provider_account_usage -> 'windows') as item(reading)
-	where (item.reading ->> 'windowSeconds')::numeric in (604800, 18000);
+	perform public.qorpera_keep_chatgpt_plan_windows(v_login.id, new.provider_account_usage);
 	return null;
 exception when others then
 	raise warning 'A ChatGPT plan reading was not kept: %', sqlerrm;
@@ -289,9 +301,14 @@ returns numeric language sql stable security definer set search_path = '' as $$
 			lead(corners.model_hours) over later - corners.model_hours as of_model
 		from corners window later as (partition by corners.window_started_at order by corners.block)
 	), ranked as (
-		select blocks.used / blocks.hours as speed, sum(blocks.hours) over () as total,
-			sum(blocks.hours) over (order by blocks.used / blocks.hours rows between unbounded preceding and current row) as reached
-		from blocks where blocks.hours > 0 and blocks.used > 0 and blocks.of_model >= blocks.hours * 0.8
+		select chosen.speed, sum(chosen.hours) over () as total,
+			sum(chosen.hours) over (order by chosen.speed rows between unbounded preceding and current row) as reached
+		from (select blocks.used / blocks.hours as speed, blocks.hours, blocks.of_model,
+				blocks.of_model >= blocks.hours * 0.8 as alone,
+				coalesce(sum(blocks.hours) filter (where blocks.of_model >= blocks.hours * 0.8) over (), 0) as hours_alone,
+				sum(blocks.of_model) over () as model_hours
+			from blocks where blocks.hours > 0 and blocks.used > 0) as chosen
+		where chosen.alone or (chosen.hours_alone < 30 and chosen.model_hours >= 30 and chosen.of_model > 0)
 	), read as (
 		select min(ranked.speed) filter (where ranked.reached >= ranked.total / 3) as low,
 			min(ranked.speed) filter (where ranked.reached >= ranked.total / 2) as middle
@@ -439,12 +456,15 @@ begin
 	select reckoned.share_id, v_hour,
 		case when reckoned.target is null then null
 			when reckoned.why in ('share_used', 'plan_used', 'model_used') then 0
-			when before.places is null or reckoned.share_id = p_afresh then round(reckoned.target)
-			else greatest(before.places - before.hours, least(before.places + before.hours, round(reckoned.target))) end,
+			when reckoned.why = 'learning' then 2
+			when before.places is null or reckoned.share_id = p_afresh then least(64, round(reckoned.target))
+			when reckoned.resets_at > before.resets_at + interval '1 hour'
+				then least(before.places + before.hours, 64, round(reckoned.target))
+			else greatest(before.places - before.hours, least(before.places + before.hours, 64, round(reckoned.target))) end,
 		reckoned.target, reckoned.why, reckoned.speed_percent, reckoned.left_percent, reckoned.company_used_percent,
 		reckoned.plan_used_percent, reckoned.resets_at, p_at
 	from public.qorpera_plan_reckon(p_login_id, p_at) as reckoned
-	left join lateral (select last.places, last.hour, (extract(epoch from v_hour - last.hour) / 3600)::integer as hours
+	left join lateral (select last.places, last.hour, last.resets_at, (extract(epoch from v_hour - last.hour) / 3600)::integer as hours
 		from public.qorpera_plan_rooms as last where last.share_id = reckoned.share_id
 		order by last.hour desc limit 1) as before on true
 	where before.hour is null or before.hour < v_hour or reckoned.share_id = p_afresh
@@ -505,6 +525,8 @@ begin
 		where profile_id = p_profile_id and login_id = p_login_id and owner_user_id = v_user;
 		return public.qorpera_read_plan_rooms(p_profile_id);
 	end if;
+	delete from public.qorpera_plan_shares as dormant where dormant.login_id = p_login_id and dormant.profile_id <> p_profile_id
+		and not exists (select 1 from public.qorpera_plan_shares_standing(p_login_id) as standing where standing.id = dormant.id);
 	select 100 - coalesce(sum(other.share_percent), 0) into v_free
 	from public.qorpera_plan_shares_standing(p_login_id) as other where other.profile_id <> p_profile_id;
 	if p_share_percent > v_free then
@@ -566,10 +588,10 @@ begin
 					else recent.compute_identity_id = v_due.identity_id and recent.claude_login_id is null end));
 		insert into public.qorpera_native_account_refresh_requests(profile_id, client_request_id, compute_identity_id,
 			requested_by_user_id, capability_sha256, compute_recovery_epoch, status, created_at, expires_at,
-			claude_login_id, claude_usage)
+			claude_login_id, claude_usage, plan_reading)
 		values (v_authority.profile_id, extensions.gen_random_uuid(), v_due.identity_id, v_due.owner_user_id,
 			p_capability_sha256, v_due.recovery_epoch, 'pending', v_now, v_now + interval '5 minutes',
-			v_due.claude_login_id, v_due.claude_login_id is not null)
+			v_due.claude_login_id, v_due.claude_login_id is not null, true)
 		returning * into v_request;
 		return jsonb_build_object('schema', 'qorpera.plan-reading/v1',
 			'request', public.qorpera_native_account_refresh_json(v_request));
@@ -577,7 +599,7 @@ begin
 	for v_login in
 		select distinct share.login_id from public.qorpera_plan_shares as share
 		where share.profile_id = v_authority.profile_id
-			and public.qorpera_plan_room_member(share.profile_id, share.owner_user_id)
+			and exists (select 1 from public.qorpera_plan_shares_standing(share.login_id) as standing where standing.id = share.id)
 			and not exists (select 1 from public.qorpera_plan_rooms as room
 				where room.share_id = share.id and room.hour >= date_trunc('hour', v_now))
 		order by share.login_id
@@ -585,6 +607,48 @@ begin
 		perform public.qorpera_step_plan_rooms(v_login, v_now);
 	end loop;
 	return jsonb_build_object('schema', 'qorpera.plan-reading/v1', 'request', null);
+end $$;
+
+do $$
+declare
+	v_patches constant text[][] := array[
+		array['public.qorpera_record_claude_login_read(uuid,text,uuid,text,jsonb,jsonb,jsonb)', '1',
+			E'\tif p_reset is not null then\n\t\tv_outcome := p_reset ->> ''outcome'';',
+			E'\tif v_request.plan_reading then\n'
+			|| E'\t\tif p_usage is not null then perform public.qorpera_keep_claude_plan_windows(v_login.id, p_usage, true); end if;\n'
+			|| E'\t\treturn jsonb_build_object(''schema'', ''qorpera.claude-login-read-recorded/v1'', ''requestId'', v_request.id);\n'
+			|| E'\tend if;\n'
+			|| E'\tif p_reset is not null then\n\t\tv_outcome := p_reset ->> ''outcome'';'],
+		array['public.qorpera_record_model_login_account_metadata(uuid,text,uuid,text,uuid,uuid,bigint,text,jsonb,text)', '1',
+			E'\tinsert into public.qorpera_native_provider_account_metadata(',
+			E'\tif v_request.plan_reading then\n'
+			|| E'\t\tif p_provider_account_usage is not null and exists (select 1 from public.qorpera_model_logins as login\n'
+			|| E'\t\t\twhere login.id = p_login_id and login.owner_user_id is not null) then\n'
+			|| E'\t\t\tperform public.qorpera_keep_chatgpt_plan_windows(p_login_id, p_provider_account_usage); end if;\n'
+			|| E'\t\treturn true;\n'
+			|| E'\tend if;\n'
+			|| E'\tinsert into public.qorpera_native_provider_account_metadata('],
+		array['public.qorpera_complete_model_login_account_refresh(uuid,text,uuid,text)', '1',
+			'perform public.qorpera_release_paused_runs_with_room(v_request.compute_identity_id);',
+			'if not v_request.plan_reading then perform public.qorpera_release_paused_runs_with_room(v_request.compute_identity_id); end if;'],
+		array['public.qorpera_begin_native_account_refresh(uuid,uuid,text)', '1',
+			'previous.claude_login_id is null', 'previous.claude_login_id is null and not previous.plan_reading'],
+		array['public.qorpera_get_native_account_refresh(uuid)', '1',
+			'r.claude_login_id is null', 'r.claude_login_id is null and not r.plan_reading'],
+		array['public.qorpera_begin_model_login_usage_recheck(uuid,text,text)', '2',
+			'recent.claude_login_id is null)', 'recent.claude_login_id is null and not recent.plan_reading)'],
+		array['public.qorpera_take_claude_login_renewal(uuid,text,uuid,text)', '1',
+			'where request.claude_login_id = login.id', 'where not request.plan_reading and request.claude_login_id = login.id']];
+	v_definition text;
+	v_count integer;
+begin
+	for v_i in 1 .. array_length(v_patches, 1) loop
+		v_definition := pg_get_functiondef(v_patches[v_i][1]::regprocedure);
+		v_count := (length(v_definition) - length(replace(v_definition, v_patches[v_i][3], ''))) / length(v_patches[v_i][3]);
+		if v_count <> v_patches[v_i][2]::integer then
+			raise exception '20261001003000 anchor found % time(s) in %', v_count, v_patches[v_i][1]; end if;
+		execute replace(v_definition, v_patches[v_i][3], v_patches[v_i][4]);
+	end loop;
 end $$;
 
 create function public.qorpera_plan_foretold(p_login_id uuid, p_span interval default interval '3 days')
@@ -623,6 +687,7 @@ $$;
 revoke all on function public.qorpera_plan_room_member(uuid, uuid), public.qorpera_plan_logins(uuid),
 	public.qorpera_plan_shares_standing(uuid),
 	public.qorpera_keep_plan_reading(uuid, uuid, text, text, numeric, timestamptz, timestamptz),
+	public.qorpera_keep_claude_plan_windows(uuid, jsonb, boolean), public.qorpera_keep_chatgpt_plan_windows(uuid, jsonb),
 	public.qorpera_plan_reading_claude(), public.qorpera_plan_reading_chatgpt(), public.qorpera_plan_follows_sign_in(),
 	public.qorpera_plan_work(uuid, timestamptz, timestamptz),
 	public.qorpera_plan_edges(uuid, text, timestamptz, timestamptz), public.qorpera_plan_speed(uuid, text, timestamptz),

@@ -278,7 +278,11 @@ describe("the vault's Claude read and reset", () => {
 		["that names no end is left alone", undefined, 0],
 	])("reads a plan by itself without ever renewing: a pass %s", async (_name, left, times) => {
 		const credentials = JSON.stringify({
-			claudeAiOauth: { accessToken: "plan", ...(left === undefined ? {} : { expiresAt: Date.now() + left }) },
+			claudeAiOauth: {
+				accessToken: "plan",
+				refreshToken: "CANARY-PLAN-REFRESH",
+				...(left === undefined ? {} : { expiresAt: Date.now() + left }),
+			},
 		});
 		const w = vaultWorld({ credentials });
 		const beginPlanReading = vi.fn(async () => ({
@@ -306,6 +310,12 @@ describe("the vault's Claude read and reset", () => {
 		expect(await usage.readPlan(AbortSignal.timeout(5_000), w.request.companyId)).toBe("read");
 		expect(renewClaude).not.toHaveBeenCalled();
 		expect(reads.readClaudeLogin).toHaveBeenCalledTimes(times);
+		for (const [given] of reads.readClaudeLogin.mock.calls as unknown as [{ credentials: string }][])
+			expect(JSON.parse(Buffer.from(given.credentials, "base64").toString("utf8")).claudeAiOauth).toEqual({
+				accessToken: "plan",
+				refreshToken: null,
+				expiresAt: expect.any(Number),
+			});
 		expect(w.authority.recordClaudeLoginRead).toHaveBeenCalledTimes(times);
 		expect(w.authority.completeModelLoginAccountRefresh).toHaveBeenCalledTimes(1);
 	});

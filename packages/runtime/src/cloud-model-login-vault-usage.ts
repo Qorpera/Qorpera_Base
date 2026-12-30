@@ -166,13 +166,14 @@ const RECHECK_SCHEMA = "qorpera.model-login-usage-recheck/v1";
 const PLAN_READING_SCHEMA = "qorpera.plan-reading/v1";
 const PASS_LEFT_MS = 15 * 60_000;
 
-function claudePassLasts(credentials: string, now: number): boolean {
-	const login = parseRecord(
-		parseRecord(JSON.parse(Buffer.from(credentials, "base64").toString("utf8")), "Claude login credentials")
-			.claudeAiOauth,
+function claudePassAlone(credentials: string, now: number): string | undefined {
+	const stored = parseRecord(
+		JSON.parse(Buffer.from(credentials, "base64").toString("utf8")),
 		"Claude login credentials",
 	);
-	return typeof login.expiresAt === "number" && login.expiresAt - now > PASS_LEFT_MS;
+	const login = parseRecord(stored.claudeAiOauth, "Claude login credentials");
+	if (typeof login.expiresAt !== "number" || login.expiresAt - now <= PASS_LEFT_MS) return undefined;
+	return Buffer.from(JSON.stringify({ claudeAiOauth: { ...login, refreshToken: null } })).toString("base64");
 }
 
 export interface ModelLoginUsageAnswer {
@@ -411,10 +412,11 @@ export class CloudModelLoginUsage {
 		const recordRead = this.#authority.recordClaudeLoginRead;
 		if (!reads || !recordRead || (!claude.usage && !claude.resets)) return;
 		try {
-			const credentials = await this.#claudeCredentials(claude);
+			const stored = await this.#claudeCredentials(claude);
 			// WHY: Claude Code renews a lapsed pass by itself, here in a folder that is thrown away, and the login kept in
-			// the vault would be dead. A reading that may not renew leaves such a pass alone.
-			if (!renews && !claudePassLasts(credentials, Date.now())) return;
+			// the vault would be dead. A reading that may not renew gets a pass that lasts, without what renews it.
+			const credentials = renews ? stored : claudePassAlone(stored, Date.now());
+			if (credentials === undefined) return;
 			const read = await withAbortScopes(
 				[signal],
 				(deadline) => reads.readClaudeLogin({ credentials, usage: claude.usage, resets: claude.resets }, deadline),
