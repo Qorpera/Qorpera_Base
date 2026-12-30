@@ -51,6 +51,7 @@ export interface ModelLoginUsageAuthority {
 		signal: AbortSignal,
 	): Promise<unknown>;
 	beginModelLoginUsageRecheck?(request: { capabilitySha256: string }, signal: AbortSignal): Promise<unknown>;
+	beginPlanReading?(request: { capabilitySha256: string }, signal: AbortSignal): Promise<unknown>;
 	describeClaudeLoginRead?(
 		request: { requestId: string; capabilitySha256: string },
 		signal: AbortSignal,
@@ -162,6 +163,17 @@ function parseClaudeRead(value: unknown): ClaudeReadDescription {
 }
 
 const RECHECK_SCHEMA = "qorpera.model-login-usage-recheck/v1";
+const PLAN_READING_SCHEMA = "qorpera.plan-reading/v1";
+const PASS_LEFT_MS = 15 * 60_000;
+
+function claudePassLasts(credentials: string, now: number): boolean {
+	const login = parseRecord(
+		parseRecord(JSON.parse(Buffer.from(credentials, "base64").toString("utf8")), "Claude login credentials")
+			.claudeAiOauth,
+		"Claude login credentials",
+	);
+	return typeof login.expiresAt === "number" && login.expiresAt - now > PASS_LEFT_MS;
+}
 
 export interface ModelLoginUsageAnswer {
 	readonly schema: typeof NATIVE_ACCOUNT_REFRESH_RESULT_SCHEMA;
@@ -393,12 +405,16 @@ export class CloudModelLoginUsage {
 		claude: Extract<ClaudeReadDescription, { state: "open" }>,
 		request: { requestId: string; capabilitySha256: string },
 		signal: AbortSignal,
+		renews: boolean,
 	): Promise<void> {
 		const reads = this.#claude;
 		const recordRead = this.#authority.recordClaudeLoginRead;
 		if (!reads || !recordRead || (!claude.usage && !claude.resets)) return;
 		try {
 			const credentials = await this.#claudeCredentials(claude);
+			// WHY: Claude Code renews a lapsed pass by itself, here in a folder that is thrown away, and the login kept in
+			// the vault would be dead. A reading that may not renew leaves such a pass alone.
+			if (!renews && !claudePassLasts(credentials, Date.now())) return;
 			const read = await withAbortScopes(
 				[signal],
 				(deadline) => reads.readClaudeLogin({ credentials, usage: claude.usage, resets: claude.resets }, deadline),
@@ -508,21 +524,43 @@ export class CloudModelLoginUsage {
 		return "preparing";
 	}
 
-	async recheck(signal: AbortSignal, companyId?: string): Promise<"read" | "none"> {
-		if (!this.#authority.beginModelLoginUsageRecheck) return "none";
+	recheck(signal: AbortSignal, companyId?: string): Promise<"read" | "none"> {
+		return this.#ownRead(
+			this.#authority.beginModelLoginUsageRecheck?.bind(this.#authority),
+			RECHECK_SCHEMA,
+			"Vault usage recheck",
+			signal,
+			companyId,
+		);
+	}
+
+	readPlan(signal: AbortSignal, companyId?: string): Promise<"read" | "none"> {
+		return this.#ownRead(
+			this.#authority.beginPlanReading?.bind(this.#authority),
+			PLAN_READING_SCHEMA,
+			"Vault plan reading",
+			signal,
+			companyId,
+		);
+	}
+
+	async #ownRead(
+		begin: ((request: { capabilitySha256: string }, signal: AbortSignal) => Promise<unknown>) | undefined,
+		schema: string,
+		label: string,
+		signal: AbortSignal,
+		companyId: string | undefined,
+	): Promise<"read" | "none"> {
+		if (!begin) return "none";
 		const capability = randomBytes(32).toString("base64url");
 		const capabilitySha256 = createHash("sha256").update(capability).digest("hex");
-		const answer = closedObject(
-			await this.#authority.beginModelLoginUsageRecheck({ capabilitySha256 }, signal),
-			["schema", "request"],
-			"Vault usage recheck",
-		);
-		if (answer.schema !== RECHECK_SCHEMA) throw new Error("Vault usage recheck is invalid");
+		const answer = closedObject(await begin({ capabilitySha256 }, signal), ["schema", "request"], label);
+		if (answer.schema !== schema) throw new Error(`${label} is invalid`);
 		if (answer.request === null) return "none";
 		const due = parseNativeAccountRefreshDescription(answer.request);
 		if ((companyId !== undefined && due.profileId !== companyId.toLowerCase()) || due.status !== "pending")
-			throw new Error("Vault usage recheck crossed its authority");
-		await this.refresh(
+			throw new Error(`${label} crossed its authority`);
+		await this.#refresh(
 			{
 				companyId: due.profileId,
 				capability,
@@ -535,13 +573,22 @@ export class CloudModelLoginUsage {
 				}),
 			},
 			signal,
+			false,
 		);
 		return "read";
 	}
 
-	async refresh(
+	refresh(
 		request: { companyId: string; capability: string; body: unknown },
 		signal: AbortSignal,
+	): Promise<ModelLoginUsageAnswer> {
+		return this.#refresh(request, signal, true);
+	}
+
+	async #refresh(
+		request: { companyId: string; capability: string; body: unknown },
+		signal: AbortSignal,
+		renews: boolean,
 	): Promise<ModelLoginUsageAnswer> {
 		if (!TOKEN.test(request.capability)) throw new Error("Vault account refresh capability is invalid");
 		const refresh = parseNativeAccountRefreshRequest(request.body);
@@ -574,13 +621,13 @@ export class CloudModelLoginUsage {
 			if (this.#resetting.has(refresh.requestId)) return answer("preparing");
 			const claudeRequest = { requestId: refresh.requestId, capabilitySha256 };
 			claude = await this.#claudeDescription(claudeRequest, signal);
-			if (claude.state === "open" && !this.#started.has(refresh.requestId))
+			if (renews && claude.state === "open" && !this.#started.has(refresh.requestId))
 				claude = await this.#renewedClaude(claude, claudeRequest, signal);
 			if (claude.state === "open" && claude.reset !== null)
 				return answer(await this.#claudeReset(claude, claudeRequest, signal));
 			await Promise.all([
 				...description.logins.map((login) => this.#read(description, refresh, capabilitySha256, login, signal)),
-				...(claude.state === "open" ? [this.#claudeRead(claude, claudeRequest, signal)] : []),
+				...(claude.state === "open" ? [this.#claudeRead(claude, claudeRequest, signal, renews)] : []),
 			]);
 		} finally {
 			for (const login of description.logins) login.envelope.fill(0);

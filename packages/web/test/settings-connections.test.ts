@@ -22,6 +22,7 @@ import {
 	type WebNativeProviderLogin,
 	type WebNativeSubscription,
 } from "../src/cloud/native-subscription.ts";
+import type { WebPlanShare } from "../src/cloud/plan-rooms.ts";
 import { fmtTime } from "../src/ui/dom.ts";
 import { setLanguagePreference } from "../src/ui/preferences.ts";
 import { deferred, id, settle, timestamp, userA } from "./fixtures.ts";
@@ -88,6 +89,8 @@ async function setup(
 		| "listClaudeLogins"
 		| "getClaudeParallelCap"
 		| "setClaudeParallelCap"
+		| "listPlanRooms"
+		| "setPlanShare"
 	> = {
 		listConnections: vi.fn(async () => structuredClone(initial)),
 		// Claude is offered while the member may sign in with it (20260930564000); these flows are the same for both.
@@ -2670,5 +2673,107 @@ describe("several Claude logins, one In use", () => {
 		await settle();
 		expect(client.setClaudeParallelCap).toHaveBeenCalledWith(32, expect.any(AbortSignal));
 		expect(view.el.querySelector<HTMLSelectElement>('[data-focus-key="claude-parallel-cap"]')?.value).toBe("32");
+	});
+
+	describe("the room a plan has for agents", () => {
+		const login: WebClaudeLogin = {
+			loginId: id(77),
+			clientConnectionId: id(177),
+			createdAt: timestamp,
+			providerAccountEmail: "room@example.com",
+			inUse: true,
+		};
+		const ready: WebPlanShare = {
+			loginId: id(77),
+			sharePercent: 50,
+			freePercent: 60,
+			early: false,
+			byDay: false,
+			room: { places: 3, why: "ready", speedPercent: 0.2, leftPercent: 44.6, resetsAt: "2026-11-05T10:00:00Z" },
+		};
+		const open = async (plans: readonly WebPlanShare[]) => {
+			const { client } = await setup(true, observed());
+			client.listClaudeLogins = vi.fn(async () => ({ signInOpen: true, readable: false, logins: [login] }));
+			client.listPlanRooms = vi.fn(async () => plans);
+			client.setPlanShare = vi.fn(async (_loginId, choice) => plans.map((plan) => ({ ...plan, ...choice })));
+			view.dispose();
+			document.body.replaceChildren();
+			view = new ConnectionsView(client, new AbortController().signal);
+			document.body.append(view.el);
+			await settle();
+			return client;
+		};
+		const room = () => view.el.querySelector<HTMLElement>("[data-plan-room]");
+		const select = (name: "share" | "pace") =>
+			view.el.querySelector<HTMLSelectElement>(`[data-focus-key="plan-${name}:${id(77)}"]`);
+
+		it("says how many agents there is room for and why, and that it is shown only", async () => {
+			await open([ready]);
+			expect(room()?.querySelector("strong")?.textContent).toBe("Room for 3 agents");
+			expect(room()?.textContent).toMatch(
+				/45% of the plan is left for this company until Thursday .+, and each agent uses about 0\.2% an hour\./,
+			);
+			expect(room()?.textContent).toContain("it starts and stops no work");
+			expect(view.el.textContent).toContain("Your other companies have 40% of it.");
+			expect([...select("share")!.options].map((option) => option.value)).toEqual([
+				"",
+				"10",
+				"20",
+				"25",
+				"30",
+				"40",
+				"50",
+				"60",
+			]);
+		});
+
+		it("saves the share and the pace the owner picks, and keeps the other as it is", async () => {
+			const client = await open([ready]);
+			select("share")!.value = "25";
+			select("share")!.dispatchEvent(new Event("change"));
+			await settle();
+			expect(client.setPlanShare).toHaveBeenLastCalledWith(
+				id(77),
+				{ sharePercent: 25, early: false, byDay: false },
+				expect.any(AbortSignal),
+			);
+			select("pace")!.value = "early-day";
+			select("pace")!.dispatchEvent(new Event("change"));
+			await settle();
+			expect(client.setPlanShare).toHaveBeenLastCalledWith(
+				id(77),
+				{ sharePercent: 25, early: true, byDay: true },
+				expect.any(AbortSignal),
+			);
+			client.setPlanShare = vi.fn(async () => {
+				throw new Error("offline");
+			});
+			select("share")!.value = "";
+			select("share")!.dispatchEvent(new Event("change"));
+			await settle();
+			expect(view.el.textContent).toContain("The plan's share could not be saved. Try again.");
+			expect(select("share")!.value).toBe("25");
+		});
+
+		it.each([
+			["learning", 2, "Room for 2 agents", "Two for now."],
+			["share_used", 0, "Room for 0 agents", "This company has used its share."],
+			["plan_used", 0, "Room for 0 agents", "The plan is down to its last 10%"],
+			["model_used", 0, "Room for 0 agents", "This company's model has reached its own limit"],
+			["no_reading", null, "Room is not known yet", "The number comes with the next reading"],
+		] as const)("tells %s in a sentence of its own", async (why, places, title, sentence) => {
+			await open([{ ...ready, room: { ...ready.room!, why, places } }]);
+			expect(room()?.textContent).toContain(title);
+			expect(room()?.textContent).toContain(sentence);
+		});
+
+		it("asks for the share first, and shows nothing where the company has none of this", async () => {
+			await open([{ ...ready, sharePercent: null, room: null }]);
+			expect(room()).toBeNull();
+			expect(select("share")!.value).toBe("");
+			expect(select("pace")).toBeNull();
+			await open([]);
+			expect(select("share")).toBeNull();
+		});
 	});
 });

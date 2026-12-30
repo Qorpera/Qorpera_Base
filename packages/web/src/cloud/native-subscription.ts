@@ -26,6 +26,7 @@ import { type Cloud, CloudRpcError } from "./client.ts";
 import { parseCloudConfig } from "./deployment-config.ts";
 import { UUID_PATTERN } from "./parse.ts";
 import { claudeCostsMoney, claudeRefused, noteClaudeLogins, parseSessionClaude, type SessionClaude } from "./payer.ts";
+import { parsePlanRooms, type WebPlanShare, type WebPlanShareChoice } from "./plan-rooms.ts";
 import { parseScopedCloudOrigin, postScopedCloudRpc } from "./scoped-rpc.ts";
 
 export interface WebNativeProviderLoginInput {
@@ -416,6 +417,8 @@ export interface WebNativeSubscription {
 	listClaudeLogins?(signal?: AbortSignal): Promise<WebClaudeLogins>;
 	getClaudeParallelCap?(signal?: AbortSignal): Promise<WebClaudeParallelCap>;
 	setClaudeParallelCap?(cap: number | null, signal?: AbortSignal): Promise<WebClaudeParallelCap>;
+	listPlanRooms?(signal?: AbortSignal): Promise<readonly WebPlanShare[]>;
+	setPlanShare?(loginId: string, choice: WebPlanShareChoice, signal?: AbortSignal): Promise<readonly WebPlanShare[]>;
 	signOutClaude?(
 		loginId: string,
 		signal?: AbortSignal,
@@ -1292,6 +1295,28 @@ export function createWebNativeSubscription(
 			parseClaudeParallelCap(await rpc("qorpera_get_my_claude_parallel_cap", {}, signal)),
 		setClaudeParallelCap: async (cap, signal) =>
 			parseClaudeParallelCap(await rpc("qorpera_set_my_claude_parallel_cap", { p_cap: cap }, signal)),
+		listPlanRooms: async (signal) => {
+			try {
+				return parsePlanRooms(await rpc("qorpera_read_plan_rooms", { p_profile_id: profileId }, signal));
+			} catch (error) {
+				if (error instanceof CloudRpcError && error.missing) return [];
+				throw error;
+			}
+		},
+		setPlanShare: async (loginId, choice, signal) =>
+			parsePlanRooms(
+				await rpc(
+					"qorpera_set_plan_share",
+					{
+						p_profile_id: profileId,
+						p_login_id: loginId,
+						p_share_percent: choice.sharePercent,
+						p_early: choice.early,
+						p_by_day: choice.byDay,
+					},
+					signal,
+				),
+			),
 		readClaude: async ({ loginId, force = false, reset }, signal) =>
 			withScopedCloudDeadline(
 				[companySignal, signal],

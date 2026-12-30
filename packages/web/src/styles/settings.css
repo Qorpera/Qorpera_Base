@@ -264,6 +264,9 @@
 .connection-usage { grid-column: 2 / -1; display: grid; gap: 14px; min-width: 0; font-size: 11.5px; }
 .connection-away { grid-column: 2 / -1; display: flex; gap: 14px; align-items: center; justify-content: space-between; min-width: 0; }
 .connection-away .settings-copy { min-width: 0; }
+.connection-plan-room { grid-column: 2 / -1; display: grid; gap: 4px; min-width: 0; padding: 12px 14px; border-radius: 12px; background: #fff; font-size: 11.5px; }
+.connection-plan-room strong { font-size: 14px; }
+.connection-plan-room small { color: #73736f; }
 .connection-usage-window { display: grid; gap: 7px; }
 .connection-usage-label { font-weight: 500; }
 .connection-usage-heading { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 4px 16px; color: #73736f; }
@@ -335,7 +338,7 @@
  .connection-actions { grid-column: 2; justify-content: start; }
  .connection-usage { grid-column: 1 / -1; }
  .connection-resets { grid-column: 1 / -1; }
- .connection-away { grid-column: 1 / -1; }
+ :is(.connection-away, .connection-plan-room) { grid-column: 1 / -1; }
  .person-meta { display: none; }
  /* Rules: each row stacks, the sentence over its behaviour and scope, the icons beside. */
  /* Headers stay for screen readers (as .visually-hidden), and the table keeps its roles. */

@@ -859,6 +859,30 @@ export const SETTINGS: Record<string, string> = {
 	"Phone number saved for call transfers.": "Telefonnummer gemt til omstilling af opkald.",
 	"Phone number removed.": "Telefonnummer fjernet.",
 	"Parallel Claude sessions": "Parallelle Claude-sessioner",
+	"Room for 1 agent": "Plads til 1 agent",
+	"Room for {count} agents": "Plads til {count} agenter",
+	"Room is not known yet": "Pladsen kendes ikke endnu",
+	"{left}% of the plan is left for this company until {when}, and each agent uses about {speed}% an hour.":
+		"Virksomheden har {left}% af abonnementet tilbage indtil {when}, og hver agent bruger ca. {speed}% i timen.",
+	"Two for now. How fast agents use this plan is known after about 40 hours of agent work.":
+		"Foreløbig to. Efter ca. 40 timers agentarbejde ved vi, hvor hurtigt agenterne bruger abonnementet.",
+	"This company has used its share. The plan starts afresh {when}.":
+		"Virksomheden har brugt sin andel. Abonnementet starter forfra {when}.",
+	"The plan is down to its last 10%, which is kept free. It starts afresh {when}.":
+		"Der er kun de sidste 10% af abonnementet tilbage, og de holdes fri. Det starter forfra {when}.",
+	"This company's model has reached its own limit on the plan.":
+		"Virksomhedens model har nået sin egen grænse på abonnementet.",
+	"The number comes with the next reading of the plan.": "Tallet kommer, næste gang abonnementets forbrug aflæses.",
+	"This company's share of the plan": "Virksomhedens andel af abonnementet",
+	"Your other companies have {percent}% of it.": "Dine andre virksomheder har {percent}% af det.",
+	"Shown for now only: it starts and stops no work.": "Vises kun indtil videre: Det starter og stopper intet arbejde.",
+	Pace: "Tempo",
+	"Even all week": "Jævnt hele ugen",
+	"Most in the first half of the week": "Mest i første halvdel af ugen",
+	"Most by day": "Mest om dagen",
+	"First half of the week and by day": "Første halvdel af ugen og om dagen",
+	"The week is the plan's own. Day is 8 to 24.": "Ugen er abonnementets egen. Dag er kl. 8 til 24.",
+	"The plan's share could not be saved. Try again.": "Andelen kunne ikke gemmes. Prøv igen.",
 	"{count} (default)": "{count} (standard)",
 	"Parallel Claude session limit could not be saved. Try again.":
 		"Grænsen for parallelle Claude-sessioner kunne ikke gemmes. Prøv igen.",

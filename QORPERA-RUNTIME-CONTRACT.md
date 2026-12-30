@@ -2869,6 +2869,38 @@ work on a key stops as it does when Claude is switched off.
    to the owner only. Colleagues see what they see for a plan. Every answer about
    a plan to the vault and to a run stays as it was.
 
+2026-12-30 amendment: the room a plan has for agents (founder, 30 December: "yes,
+write the plan"; step 1 of "Plans that add up"). Migration `20261001003000`. Off
+for every company until an operator names it in `qorpera_plan_room_companies`.
+It measures, reckons and shows. It starts, stops and moves no work, changes
+nobody's payer, and plans are still never pooled or rotated.
+
+1. **Readings.** Every reading of a member's Claude plan or ChatGPT account login
+   is kept for 60 days: the window, the share used, its reset and when it was read.
+   Readings that say the same as the one before share its row. Kept only for a
+   login whose owner works in a named company.
+2. **Once an hour** the vault reads a plan that has a share in a named company and
+   was not read in the last 55 minutes, on the path of Settings → Refresh. That
+   reading never renews a sign-in: a Claude pass with less than 15 minutes left is
+   left alone, so an idle plan can go unread until a run or its owner renews it.
+3. **Speed** is the share of the plan's week one agent uses in an hour, for each
+   login and model. It comes from the last 14 days: how far the reading moved over
+   each stretch of about 8 agent-hours. The hours are those of the runs' attempts;
+   a run that waits counts nothing. The owner's own use can only make a stretch
+   dearer, so the low third is taken, or the middle when the two are within a
+   fifth. Until about 40 agent-hours are known the room is two agents.
+4. **Share and pace.** Only the login's owner sees and sets them, for each company:
+   0 to 100 percent, together at most 100 on one login; even, two thirds in the
+   first half of the plan's own week, twice as much from 8 to 24 in the company's
+   time zone, or both. A tenth of the plan is always kept free. A new sign-in to
+   the same Claude account keeps share, pace and readings.
+5. **Room** = what is left of the company's share, never more than what is left of
+   the plan, spread over the hours until the reset by the pace, divided by the
+   speed. Whole agents, changed by at most one an hour, and none at once when the
+   share, the plan or the model's own week is used up. On the last day of the
+   plan's week a company with less than half an agent at work keeps enough for one,
+   and the rest goes to the companies at work, by their shares.
+
 2026-10-01 amendment: a usage limit stops the run (founder decision, Sign in
 with ChatGPT choice 3). When the login paying for a run reaches its usage
 limit, that run fails and the member is told; it never moves to another login.
