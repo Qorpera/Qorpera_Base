@@ -141,3 +141,23 @@ work. A session whose changes are approved one at a time counts when the last of
 
 Deploy: the migration alone, with any runtime. A runtime without `qorpera.hire-overlay/v23` tells each check-in that it is the
 first day, so release that one first. To turn this off, drop the trigger `qorpera_surface_approval_wakes_cofounder`.
+
+## 6. A company nobody looks after rests (Surface-First companies)
+
+Status: source and SQL test 1474 (migration `20261001002000_silent_company_rests.sql`). Not live.
+
+A silent founder does not stop the company (`qorpera.hire-overlay/v23`), so without a limit it would work on its owner's plan
+for as long as the owner stays away. The limit is 14 days, counted from the last time a member other than a viewer had the app
+open, signed in, or joined, whichever is latest.
+
+`qorpera_surface_company_paused` answers true for such a company. The four functions that start Interface work ask it already,
+so Scheduled Agents (`cofounder-pulse` and those a member made), sessions, previews, landings and publishes wait. Stopping only
+the check-in would not do: a session that ends wakes the Co-Founder, who can start the next one.
+
+What runs is finished. Work outside the Interfaces is not touched: a member's message, a routine, incoming mail and hooks.
+What waits keeps its place, so the check-in that is due starts as soon as such a member opens the app.
+
+Presence is kept per account, not per company: a founder who uses the app for one company keeps their other companies going.
+
+Deploy: the migration alone, with any runtime. To turn this off, let `qorpera_surface_company_paused` ask
+`qorpera_company_execution_paused` only.
