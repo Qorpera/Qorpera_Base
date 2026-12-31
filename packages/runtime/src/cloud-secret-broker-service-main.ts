@@ -389,7 +389,10 @@ export async function runCloudSecretBrokerServiceMain(
 		const modelLoginUsage = new CloudModelLoginUsage({ authority, keyring });
 		const upkeep = new CloudModelLoginUpkeep({
 			vault: modelLogins,
-			usage: { recheck: (signal) => modelLoginUsage.recheck(signal) },
+			usage: {
+				recheck: (signal) => modelLoginUsage.recheck(signal),
+				readPlan: (signal) => modelLoginUsage.readPlan(signal),
+			},
 		});
 		const revocations = new CloudConnectorTokenRevocationUpkeep({
 			revocations: new CloudConnectorTokenRevocations({
