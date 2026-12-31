@@ -2249,6 +2249,11 @@ describe("the website site panel", () => {
 			);
 			const choices = [...panel().querySelectorAll<HTMLButtonElement>('[data-key^="access:"]')];
 			expect(choices.map((choice) => choice.disabled)).toEqual([true, true, true]);
+			expect(choices.map((choice) => choice.getAttribute("aria-pressed"))).toEqual([
+				String(isPublic),
+				String(!isPublic),
+				"false",
+			]);
 			done();
 		},
 	);
@@ -2266,16 +2271,36 @@ describe("the website site panel", () => {
 			expect(panel().querySelector('[data-key="go-live"]')).toBeNull();
 			await press("address");
 			expect(panel().querySelector<HTMLButtonElement>('[data-key="access:live"]')!.disabled).toBe(true);
-			expect(panel().querySelector('[data-key="access:private"]')?.getAttribute("aria-pressed")).toBe("true");
+			const pressed = (access: string) =>
+				panel().querySelector(`[data-key="access:${access}"]`)?.getAttribute("aria-pressed");
+			expect([pressed("live"), pressed("private")]).toEqual([String(isPublic), String(!isPublic)]);
+			expect(panel().textContent?.includes("It is set to Live")).toBe(isPublic);
 			expect(
 				[...panel().querySelectorAll(".surface-site-card .surface-site-note")].map((note) => note.textContent),
 			).toContain("Sites cannot go live for everyone yet.");
-			await press("access:offline");
+			await press(isPublic ? "access:private" : "access:offline");
 			await press("access-apply");
-			expect(hosting.client.setAccess).toHaveBeenCalledOnce();
+			expect(hosting.client.setAccess).toHaveBeenCalledExactlyOnceWith(
+				HOSTED_SITE,
+				isPublic ? { access: "private" } : { access: "offline", message: expect.any(String) },
+				expect.anything(),
+			);
+			expect([pressed("live"), pressed("private")]).toEqual(["false", String(isPublic)]);
+			expect(panel().textContent).not.toContain("It is set to Live");
 			done();
 		},
 	);
+
+	it("says a website set to Live opens to everyone once websites can, when it is published before that", async () => {
+		const { press, text, done } = await sitePanel({
+			world: { publicEnabled: false, entry: { isPublic: true, domains: [], liveDeploymentId: DEPLOYMENT } },
+		});
+		await press("publish");
+		expect(text(".surface-site-publish-idle > .surface-site-note:last-child")).toBe(
+			"Click again to publish. Everyone can open it as soon as sites can go live.",
+		);
+		done();
+	});
 
 	it("says who can open a website while it is being published to the company only", async () => {
 		const { press, text, done } = await sitePanel({

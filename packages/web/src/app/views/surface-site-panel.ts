@@ -1249,6 +1249,8 @@ export class SurfaceSitePanel {
 				host: hostNameCap(surface.externalHostProvider),
 			});
 		const access = this.#loaded ? this.#access(this.#loaded.entry) : "live";
+		if (access === "private" && this.#loaded && siteAccessOf(this.#loaded.entry) === "live")
+			return t("Click again to publish. Everyone can open it as soon as sites can go live.");
 		return access === "live"
 			? t("Click again to put them live on {site}.", { site: this.#siteName() })
 			: access === "private"
@@ -1447,7 +1449,8 @@ export class SurfaceSitePanel {
 		}
 		const status = this.#access(entry);
 		const takenDown = this.#takenDown();
-		const shown = takenDown ? status : (this.#pending ?? status);
+		const stored = siteAccessOf(entry);
+		const shown = takenDown ? stored : (this.#pending ?? stored);
 		const busy = this.#accessStep === "applying";
 		const manage = this.#canManage();
 		const labels: Readonly<Record<SiteAccess, string>> = {
@@ -1511,10 +1514,21 @@ export class SurfaceSitePanel {
 			if (!manage)
 				card.append(h("span", { class: "surface-site-note" }, t("Only founders and admins can change this.")));
 			else if (this.#publicOff())
-				card.append(h("span", { class: "surface-site-note" }, t("Sites cannot go live for everyone yet.")));
+				card.append(
+					h("span", { class: "surface-site-note" }, t("Sites cannot go live for everyone yet.")),
+					...(stored === "live"
+						? [
+								h(
+									"span",
+									{ class: "surface-site-note" },
+									t("It is set to Live, so everyone can open it as soon as sites can go live."),
+								),
+							]
+						: []),
+				);
 			return card;
 		}
-		card.append(this.#pendingView(surface, status, this.#pending));
+		card.append(this.#pendingView(surface, stored, this.#pending));
 		return card;
 	}
 
@@ -1548,14 +1562,14 @@ export class SurfaceSitePanel {
 		this.#alsoPublish = false;
 		this.#accessProblem = undefined;
 		this.#accessStep = "idle";
-		this.#pending = access === this.#access(entry) ? null : access;
+		this.#pending = access === siteAccessOf(entry) ? null : access;
 		if (this.#pending === "offline") this.#messageInput.value = entry.offlineMessage ?? t(DEFAULT_OFFLINE_MESSAGE);
 		this.#paint(true);
 		this.#host.changed();
 		if (this.#pending === "offline") queueMicrotask(() => this.#messageInput.focus());
 	}
 
-	#pendingView(surface: SurfaceSummary, status: SiteAccess, pending: SiteAccess): HTMLElement {
+	#pendingView(surface: SurfaceSummary, stored: SiteAccess, pending: SiteAccess): HTMLElement {
 		const store = this.#host.store;
 		const site = this.#siteName();
 		const busy = this.#accessStep === "applying";
@@ -1572,7 +1586,7 @@ export class SurfaceSitePanel {
 			live: {
 				title: t("Put {site} live", { site }),
 				body:
-					status === "offline"
+					stored === "offline"
 						? t("It is offline now. Anyone will be able to visit, and they get what you last published.")
 						: t(
 								"Only the company can open it now. Anyone will be able to visit, and they get what you last published.",

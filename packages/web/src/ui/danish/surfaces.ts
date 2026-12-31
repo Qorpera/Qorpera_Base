@@ -1135,6 +1135,10 @@ export const SURFACES: Record<string, string> = {
 	"Check the preview before publishing.": "Tjek forhåndsvisningen, før du udgiver.",
 	"Click again to publish. Only the company can open it until you go live.":
 		"Klik igen for at udgive. Kun virksomheden kan åbne den, indtil du går live.",
+	"Click again to publish. Everyone can open it as soon as sites can go live.":
+		"Klik igen for at udgive. Alle kan åbne den, så snart hjemmesider kan gå live.",
+	"It is set to Live, so everyone can open it as soon as sites can go live.":
+		"Den er sat til Live, så alle kan åbne den, så snart hjemmesider kan gå live.",
 	"It is published, but only the company can open it.": "Den er udgivet, men kun virksomheden kan åbne den.",
 	"Needs a fix in {paths}": "Kræver en rettelse i {paths}",
 	"Review versions of {title}": "Gennemse versioner af {title}",
