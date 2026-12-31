@@ -1,6 +1,8 @@
 set local lock_timeout = '3s';
 
-alter table public.qorpera_runner_orchestrators add column control_rotated_at timestamptz;
+alter table public.qorpera_runner_orchestrators
+	add column control_rotated_at timestamptz,
+	add column control_revived_at timestamptz;
 
 create or replace function public.qorpera_rotate_runner_orchestrator_control(
 	p_orchestrator_id uuid,
@@ -36,16 +38,18 @@ begin
 		or v_renewable_until <= statement_timestamp() then
 		raise exception 'orchestrator control rotation is unavailable' using errcode = '42501';
 	end if;
-	-- WHY: A replay renews a key the dispatcher made itself, else one that lost the answer and then stood still for a
-	-- week is told it has a new key while its calls are refused. An install key cannot renew itself.
-	if p_next_token_sha256 <> p_presented_token_sha256 or v_orchestrator.control_rotated_at is not null then
-		update public.qorpera_runner_orchestrators
+	-- WHY: A replay is answered but prolongs nothing, so every renewal changes the key and a copy of one cannot be
+	-- kept alive unseen. A dispatcher that lost an answer swaps the key in its next pass.
+	if p_next_token_sha256 <> p_presented_token_sha256 then
+		update public.qorpera_runner_orchestrators as orchestrator
 		set control_token_sha256 = p_next_token_sha256,
 			control_token_expires_at = statement_timestamp() + make_interval(secs => p_control_token_seconds),
 			control_rotated_at = statement_timestamp(),
+			control_revived_at = case when orchestrator.control_token_expires_at <= statement_timestamp()
+				then statement_timestamp() else orchestrator.control_revived_at end,
 			last_heartbeat_at = statement_timestamp()
-		where id = v_orchestrator.id
-		returning * into v_orchestrator;
+		where orchestrator.id = v_orchestrator.id
+		returning orchestrator.* into v_orchestrator;
 	end if;
 	return jsonb_build_object(
 		'orchestrator_id', v_orchestrator.id,
@@ -69,5 +73,23 @@ begin
 		raise exception 'Expected one key ending in qorpera_register_runner_orchestrator';
 	end if;
 	execute replace(v_source, v_old, v_old || '
-		control_rotated_at = null,');
+		control_rotated_at = null,
+		control_revived_at = null,');
+end $$;
+
+do $$
+declare
+	v_function constant regprocedure := 'public.qorpera_runtime_bundle_roll_status()'::regprocedure;
+	v_source text := pg_get_functiondef(v_function);
+	v_old constant text := E'\t\t''undeclared'', (select';
+begin
+	if length(v_source) - length(replace(v_source, v_old, '')) <> length(v_old) then
+		raise exception 'Expected one list of undeclared orchestrators in qorpera_runtime_bundle_roll_status';
+	end if;
+	execute replace(v_source, v_old, E'\t\t''revived'', (select coalesce(jsonb_agg(jsonb_build_object(\n'
+		|| E'\t\t\t''orchestratorId'', orchestrator.id, ''providerAdapter'', orchestrator.provider_adapter,\n'
+		|| E'\t\t\t''revivedAt'', orchestrator.control_revived_at, ''lastHeartbeatAt'', orchestrator.last_heartbeat_at)\n'
+		|| E'\t\t\torder by orchestrator.control_revived_at desc, orchestrator.id), ''[]''::jsonb)\n'
+		|| E'\t\t\tfrom public.qorpera_runner_orchestrators orchestrator\n'
+		|| E'\t\t\twhere orchestrator.status <> ''revoked'' and orchestrator.control_revived_at is not null),\n' || v_old);
 end $$;
