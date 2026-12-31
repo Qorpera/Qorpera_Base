@@ -11,7 +11,7 @@ export interface RpcCatalogEntry {
 export const RPC_CATALOG_META = {
 	migrationCount: 1023,
 	lastMigration: "20261001007000_yes_is_decided_once.sql",
-	migrationsSha256: "af4727d7c253a7b6743f4bdcdde728d4481f814ea8047ea4966bbb7ccafe31f3",
+	migrationsSha256: "cada8339c05c832db548576d155a70dab358ce2061dff99af16abeb47a3e11d7",
 	rpcCount: 3371,
 } as const;
 
