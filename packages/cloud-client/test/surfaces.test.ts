@@ -497,6 +497,16 @@ describe("cloud-client surface automation owners", () => {
 		});
 	});
 
+	it("drops what an automation keeps from a chat, and reads what it runs on", async () => {
+		const claude = { own: true, state: "ok", resetsAt: null, ownerName: "Jonas" };
+		const { rpc, client } = fixture({ ...automation, claude: { ...claude, chosen: null } });
+		expect(surfaceClaude(await client.followAutomationDefaults(automationId))).toEqual({ ...claude, chosen: null });
+		expect(rpc).toHaveBeenCalledWith("qorpera_follow_automation_defaults", { p_automation_id: automationId });
+		const chosen = { model: "claude-opus-5-6", effort: "high" };
+		const kept = fixture({ ...automation, claude: { ...claude, chosen } });
+		expect(surfaceClaude(await kept.client.followAutomationDefaults(automationId))?.chosen).toEqual(chosen);
+	});
+
 	it("refuses an answer without the automation, an unknown offer status or a missing owner flag", async () => {
 		await expect(fixture({ moved: true }).client.offerAutomation(automationId, sofie)).rejects.toThrow();
 		await expect(

@@ -579,7 +579,13 @@ export class DefaultModelsView {
 						"div",
 						{ class: "settings-copy" },
 						h("strong", null, t("Conversational")),
-						h("small", null, t("Default for chats and rooms without a chosen model.")),
+						h(
+							"small",
+							null,
+							t(
+								"Default for chats and rooms without a chosen model. It also sets your scheduled agents, which run at Medium until you choose an effort.",
+							),
+						),
 					),
 					h("div", { class: "default-model-controls" }, convModelSelect, convEffortSelect),
 				),

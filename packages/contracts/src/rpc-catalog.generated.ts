@@ -9,10 +9,10 @@ export interface RpcCatalogEntry {
 }
 
 export const RPC_CATALOG_META = {
-	migrationCount: 1032,
+	migrationCount: 1033,
 	lastMigration: "20261001504000_company_senses_stops.sql",
-	migrationsSha256: "00eb7543daf263306d1ed0d20bcf7b0174b5534a727af44b51976eea58c6dad3",
-	rpcCount: 3441,
+	migrationsSha256: "76003b1c8a6a75ac7c83b90700a4929e686fc3318ee7bd7ee3d7bc8ce6d7827b",
+	rpcCount: 3443,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -1513,6 +1513,7 @@ export const RPC_CATALOG = {
 	qorpera_folder_workers_company: { overloads: [{ r: ["p_environment_id"], o: ["p_limit"] }], roles: ["service_role"] },
 	qorpera_folder_workers_due: { overloads: [{ r: [], o: ["p_after_environment","p_limit"] }], roles: ["service_role"] },
 	qorpera_folder_write_read_set: { overloads: [{ r: ["p_environment_id","p_run_id","p_upserts","p_restamps","p_deletes"], o: [] }], roles: [] },
+	qorpera_follow_automation_defaults: { overloads: [{ r: ["p_automation_id"], o: [] }], roles: ["authenticated"] },
 	qorpera_founding_invitation_guard: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_founding_member_guard: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_founding_member_left: { overloads: [{ r: [], o: [] }], roles: [] },
@@ -2711,6 +2712,7 @@ export const RPC_CATALOG = {
 	qorpera_run_autonomous_authority: { overloads: [{ r: ["p_run"], o: [] }], roles: [] },
 	qorpera_run_binding_id: { overloads: [{ r: ["p_binding","p_key"], o: [] }], roles: [] },
 	qorpera_run_chain_stopped: { overloads: [{ r: ["p_run_id"], o: [] }], roles: [] },
+	qorpera_run_chosen_claude: { overloads: [{ r: ["p_run_id","p_payer"], o: [] }], roles: [] },
 	qorpera_run_claude_login: { overloads: [{ r: ["p_run"], o: [] }], roles: [] },
 	qorpera_run_company_numbers: { overloads: [{ r: ["p_environment_id","p_actor","p_question"], o: ["p_params"] }], roles: ["service_role"] },
 	qorpera_run_company_numbers_change: { overloads: [{ r: ["p_environment_id","p_actor","p_change"], o: ["p_params"] }], roles: ["service_role"] },
