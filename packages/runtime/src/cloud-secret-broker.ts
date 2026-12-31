@@ -3282,6 +3282,14 @@ export class PostgresCloudSecretBrokerAuthority
 		);
 	}
 
+	beginPlanReading(request: { capabilitySha256: string }, signal: AbortSignal): Promise<unknown> {
+		return this.#rpc(
+			"select public.qorpera_begin_plan_reading($1::uuid,$2::text,$3::text) as result",
+			[this.#brokerAuthorityId, this.#brokerCapabilitySha256, request.capabilitySha256],
+			signal,
+		);
+	}
+
 	#rpc(text: string, values: readonly unknown[], signal: AbortSignal): Promise<unknown> {
 		return oneCloudSecretRpc(this.#database, text, values, signal);
 	}
