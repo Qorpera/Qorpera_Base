@@ -24,6 +24,7 @@ import {
 	withPrevious,
 	withUnit,
 } from "../src/app/views/surface-blocks/live.ts";
+import "../src/app/views/surface-blocks/chart-engine.ts";
 import { SurfaceLayoutView } from "../src/app/views/surface-layout-view.ts";
 import { setLanguagePreference, setTimeZonePreference } from "../src/ui/preferences.ts";
 import { fakeClient, storeWith, summary } from "./surface-fixtures.ts";

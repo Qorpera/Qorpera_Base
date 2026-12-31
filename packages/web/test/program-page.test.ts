@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readApps } from "../src/app/interface-apps.ts";
 import { downloadOffer, memberSystem } from "../src/app/program-download.ts";
 import { AppPanel, type AppPanelHost } from "../src/app/views/app-panel.ts";
+import "../src/app/views/lazy-ops.ts";
 import { ProgramPage, readProgram } from "../src/app/views/program-page.ts";
 import { openMenu } from "../src/ui/context-menu.ts";
 import { setLanguagePreference } from "../src/ui/preferences.ts";
