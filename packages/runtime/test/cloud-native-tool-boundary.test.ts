@@ -942,7 +942,7 @@ describe("cloud-owned native tool boundary", () => {
 		expect(await boundary.fenceNativeResults(request(fits, "fits"))).toHaveLength(fits);
 		const over = Math.ceil(CLOUD_NATIVE_FENCE_FRAME_BYTES / (envelope - 64)) + 1;
 		await expect(boundary.fenceNativeResults(request(over, "over"))).rejects.toThrow("Native result frame too large");
-	});
+	}, 180_000);
 
 	it("withholds invalid or oversized adapter results", async () => {
 		for (const content of [

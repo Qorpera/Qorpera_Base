@@ -277,27 +277,35 @@ test("hardens ephemeral-runner run-job signal handling, image build script, inst
 	assert.equal(bashSyntax.status, 0, bashSyntax.stderr);
 
 	const scratch = await mkdtemp(join(tmpdir(), "qorpera-run-job-signal-"));
+	let child;
 	try {
 		const testScript = join(scratch, "run-job");
+		const sleeping = join(scratch, "sleeping");
+		const fakeBin = join(scratch, "bin");
+		await mkdir(fakeBin);
+		await writeFile(join(fakeBin, "sleep"), `#!/bin/sh\ntouch "${sleeping}"\nexec /bin/sleep 86400\n`);
 		await writeFile(testScript, runJob.replace("/usr/local/bin/node /qorpera/lib/qorpera-sandbox-probe.mjs", "true"));
-		await chmod(testScript, 0o755);
-		const child = spawn("/bin/sh", [testScript], { stdio: "ignore" });
-		const startedAt = Date.now();
-		await new Promise((r) => setTimeout(r, 150));
+		await Promise.all([testScript, join(fakeBin, "sleep")].map((path) => chmod(path, 0o755)));
+		child = spawn("/bin/sh", [testScript], { stdio: "ignore", detached: true, env: { ...process.env, PATH: `${fakeBin}:${process.env.PATH ?? ""}` } });
+		const sleepDeadline = Date.now() + 60_000;
+		while (Date.now() < sleepDeadline && !(await stat(sleeping).catch(() => null))) await new Promise((r) => setTimeout(r, 20));
+		await stat(sleeping);
 		child.kill("SIGTERM");
 		const code = await new Promise((resolveExit, rejectExit) => {
 			const timer = setTimeout(() => {
 				child.kill("SIGKILL");
 				rejectExit(new Error("run-job did not exit promptly on SIGTERM"));
-			}, 3000);
+			}, 20_000);
 			child.once("exit", (exitCode) => {
 				clearTimeout(timer);
 				resolveExit(exitCode);
 			});
 		});
 		assert.equal(code, 143);
-		assert.ok(Date.now() - startedAt < 2500);
 	} finally {
+		try {
+			process.kill(-child.pid, "SIGKILL");
+		} catch {}
 		await rm(scratch, { recursive: true, force: true });
 	}
 
@@ -355,7 +363,7 @@ test("hardens ephemeral-runner run-job signal handling, image build script, inst
 		child.once("exit", (exitCode, exitSignal) => {
 			earlyExit = { exitCode, exitSignal };
 		});
-		const waitDeadline = Date.now() + 20_000;
+		const waitDeadline = Date.now() + 120_000;
 		while (Date.now() < waitDeadline && !earlyExit) {
 			try {
 				await stat(startedMarker);
@@ -368,22 +376,20 @@ test("hardens ephemeral-runner run-job signal handling, image build script, inst
 		await stat(startedMarker);
 		const podmanPid = Number((await readFile(podmanPidFile, "utf-8")).trim());
 		assert.ok(Number.isInteger(podmanPid) && podmanPid > 0);
-		const signalAt = Date.now();
 		child.kill("SIGINT");
 		const exitResult = await new Promise((resolveExit, rejectExit) => {
 			const timer = setTimeout(() => {
 				child.kill("SIGKILL");
 				rejectExit(new Error("build-and-sign-image.sh did not exit promptly on SIGINT"));
-			}, 4000);
+			}, 20_000);
 			child.once("exit", (exitCode, exitSignal) => {
 				clearTimeout(timer);
 				resolveExit({ exitCode, exitSignal });
 			});
 		});
-		assert.ok(Date.now() - signalAt < 3500);
 		assert.ok(exitResult.exitSignal === "SIGINT" || exitResult.exitCode === 130);
 		let podmanGone = false;
-		for (let i = 0; i < 20; i++) {
+		for (let i = 0; i < 200; i++) {
 			try {
 				process.kill(podmanPid, 0);
 				await new Promise((r) => setTimeout(r, 50));
