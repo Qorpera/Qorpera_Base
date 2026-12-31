@@ -366,6 +366,54 @@ describe("layers on a website", () => {
 	});
 });
 
+describe("small changes published without asking", () => {
+	setLanguagePreference("en");
+	const small = (state: "published" | "undoing", over = {}) => ({
+		...layer(SUMMIT, "Mended a typo", SUMMIT_CHANGE, "merged"),
+		smallChange: {
+			id: "55555555-5555-4555-8555-5555555555a1",
+			state,
+			canUndo: state === "published",
+			problem: null,
+			publishedAt: "2026-12-31T10:00:00Z",
+			...over,
+		},
+	});
+
+	it("names them, undoes one with one click, and says when it could not", async () => {
+		const recentHistory: SurfaceSession[] = [
+			small("published"),
+			layer(HERO, "A member said yes", HERO_CHANGE, "merged"),
+		];
+		const { client, panel, settle, done } = await sitePanel({ sessions: [], recentHistory });
+		client.undoSmallChange = vi.fn(async () => {
+			recentHistory[0] = small("undoing");
+			return recentHistory[0];
+		});
+		const rows = () => [...panel().querySelectorAll<HTMLElement>("[data-small-change]")];
+		expect(rows()).toHaveLength(1);
+		expect(rows()[0]?.textContent).toContain("Mended a typo");
+		expect(rows()[0]?.textContent).toContain("Published without asking");
+		rows()[0]?.querySelector("button")?.click();
+		await settle();
+		expect(client.undoSmallChange).toHaveBeenCalledExactlyOnceWith("55555555-5555-4555-8555-5555555555a1");
+		expect(rows()[0]?.textContent).toContain("Being undone");
+		expect(rows()[0]?.querySelector("button")).toBeNull();
+		done();
+
+		const failed = await sitePanel({
+			sessions: [],
+			recentHistory: [small("published", { problem: "Conflicts on index.html" })],
+		});
+		expect(failed.panel().querySelector("[role=alert]")?.textContent).toContain("Conflicts on index.html");
+		failed.done();
+
+		const viewer = await sitePanel({ sessions: [], recentHistory: [small("published")], canWrite: () => false });
+		expect(viewer.panel().querySelector<HTMLButtonElement>("[data-small-change] button")?.disabled).toBe(true);
+		viewer.done();
+	});
+});
+
 describe("reviewing website proposals", () => {
 	setLanguagePreference("en");
 

@@ -538,6 +538,21 @@ export class SurfaceRail {
 								multiple: true,
 								select: () => void this.#store.setAutoPublish(surface.id, !surface.autoPublish),
 							},
+							...(surface.smallChanges
+								? [
+										{
+											label: t("Small wording changes go live without asking"),
+											hint: surface.smallChanges.held
+												? t("Off here since one was undone. Everything waits for a yes.")
+												: t(
+														"For all the company's websites. Prices, terms and promises always wait. One click undoes it.",
+													),
+											checked: surface.smallChanges.on,
+											multiple: true,
+											select: () => void this.#store.setSmallChanges(surface.id, !surface.smallChanges?.on),
+										},
+									]
+								: []),
 							...(surface.sourceKind === "code_repo" && this.#codeSource?.canManage()
 								? [
 										{

@@ -137,6 +137,16 @@ export const SURFACES: Record<string, string> = {
 	"Merged “{title}” into Base": "Flettede “{title}” ind i Base",
 	"Auto-publish on Approve": "Udgiv automatisk ved godkendelse",
 	"Approved changes go live without a separate Publish.": "Godkendte ændringer går live uden en særskilt udgivelse.",
+	"Small wording changes go live without asking": "Små ændringer i teksten går live uden at spørge",
+	"For all the company's websites. Prices, terms and promises always wait. One click undoes it.":
+		"Gælder alle virksomhedens hjemmesider. Priser, vilkår og løfter venter altid. Ét klik fortryder.",
+	"Off here since one was undone. Everything waits for a yes.":
+		"Slået fra her, siden en blev fortrudt. Alt venter på et ja.",
+	"On its way out": "På vej ud",
+	"Published without asking": "Udgivet uden at spørge",
+	"Being undone": "Fortrydes",
+	Undone: "Fortrudt",
+	"It could not be undone: {problem}": "Den kunne ikke fortrydes: {problem}",
 	"Delete {name}? It is removed for everyone in the company.": "Slet {name}? Den fjernes for alle i virksomheden.",
 	"{path} and {count} more": "{path} og {count} flere",
 	"Opening preview…": "Åbner forhåndsvisning…",

@@ -32,9 +32,11 @@ import {
 	readSurfaceSiteTree,
 } from "./code-host-sites.ts";
 import {
+	type CodeHostChangeRange,
 	composePreviewTree,
 	discardSurfaceSessionWorktree,
 	type RebaseSessionChangesResult,
+	readTreeDifferences,
 } from "./code-host-surfaces.ts";
 import type { CodeHostJobs } from "./code-host-views.ts";
 import { CODE_SITE_EXTENSIONS, CODE_SITE_PATH, codeSiteManifest, codeSiteTreeProblem } from "./code-site.ts";
@@ -58,6 +60,7 @@ import {
 	parseClaimedSurfaceJobs,
 } from "./orchestrator.ts";
 import {
+	buildCanonicalSiteManifest,
 	checkMissingBlobsOnEdge,
 	computeCanonicalSiteManifest,
 	isNativeServableSitePath,
@@ -82,6 +85,7 @@ import {
 	type SurfacePreviewPlan,
 	type SurfacePreviewRecipe,
 } from "./surface-preview-runner.ts";
+import { judgeSmallChange } from "./surface-small-change.ts";
 import type {
 	ClaimedSurfaceCleanupJob,
 	ClaimedSurfaceMergeJob,
@@ -93,6 +97,7 @@ export const SURFACE_CODE_HOST_RPCS = [
 	"qorpera_surface_claim_pending_jobs_for_lane",
 	"qorpera_surface_complete_preview",
 	"qorpera_surface_complete_merge",
+	"qorpera_surface_small_change_judged",
 	"qorpera_surface_complete_publish",
 	"qorpera_surface_complete_cleanup",
 	"qorpera_surface_renew_lease",
@@ -727,6 +732,35 @@ function mergeNativeTreeWithSharedAssets(
 	const problem = nativeSiteTreeProblem(files);
 	if (problem) throw new CodeSiteTreeInvalid(problem);
 	return files;
+}
+
+function servedManifestSha256(site: PreparedSurfaceSite): string | null {
+	if (site.status !== "ready") return null;
+	const files = mergeNativeTreeWithSharedAssets(site.files, site.sharedAssets);
+	return buildCanonicalSiteManifest(files.filter((file) => file.path !== "_redirects" && file.path !== "_headers"))
+		.manifestSha256;
+}
+
+interface SmallChangeRequest {
+	readonly baseSha: string;
+	readonly liveManifestSha256: string;
+	readonly changes: readonly Pick<CodeHostChangeRange, "changeId" | "parentSha" | "headSha">[];
+}
+
+function parseSmallChangeRequest(value: unknown): SmallChangeRequest {
+	const raw = value as Partial<SmallChangeRequest> | null;
+	const changes = Array.isArray(raw?.changes) ? raw.changes : [];
+	if (
+		!GIT_SHA.test(raw?.baseSha ?? "") ||
+		!SHA256_HEX.test(raw?.liveManifestSha256 ?? "") ||
+		changes.length === 0 ||
+		changes.some(
+			(change) => !isUuid(change?.changeId) || !GIT_SHA.test(change.parentSha) || !GIT_SHA.test(change.headSha),
+		)
+	) {
+		throw new Error("Small change job is missing what it must judge");
+	}
+	return { baseSha: raw?.baseSha ?? "", liveManifestSha256: raw?.liveManifestSha256 ?? "", changes };
 }
 
 async function overlaySharedAssetsOnNativeManifest(
@@ -2969,7 +3003,96 @@ export class SurfaceCodeHostWorker {
 		);
 	}
 
+	async #readSmallChange(
+		codeHostJob: CodeHostJob,
+		merge: ClaimedSurfaceMergeJob,
+		repository: CloudCodingRepository,
+		request: SmallChangeRequest,
+		productFolderRoots: readonly string[],
+	): Promise<Record<string, unknown>> {
+		const waits = (reason: string, detail: string) => ({ small: false, reason, detail });
+		const composed = await composePreviewTree(codeHostJob, {
+			repository,
+			baseSha: request.baseSha,
+			changes: request.changes,
+		});
+		if (composed.status === "conflicted") return waits("conflict", "The change no longer fits the live website");
+		const read = async (commitSha: string, treeSha: string) =>
+			await this.#readSitePlanAndTree(codeHostJob, {
+				repository,
+				commitSha,
+				treeSha,
+				subpath: merge.repositorySubpath ?? null,
+				productFolderRoots,
+			});
+		const base = await resolveMainHeadAndTree(codeHostJob, repository, request.baseSha, { readOnly: true });
+		const before = await read(request.baseSha, base.treeSha);
+		const after = await read(composed.compositeCommitSha, composed.compositeTreeSha);
+		if (before.status !== "ready" || after.status !== "ready")
+			return waits("built_site", "The website is built by a program, so its pages cannot be compared");
+		if (servedManifestSha256(before) !== request.liveManifestSha256)
+			return waits("live_differs", "Publishing would bring out more than this change");
+		const differences = await readTreeDifferences(codeHostJob, {
+			repository,
+			fromSha: request.baseSha,
+			toSha: composed.compositeCommitSha,
+		});
+		const oldFiles = new Map(before.files.map((file) => [file.path, file]));
+		const served = after.files.filter((file) => oldFiles.get(file.path)?.sha256 !== file.sha256);
+		const pages = differences.map(
+			(difference) =>
+				served
+					.filter((file) => difference.path === file.path || difference.path.endsWith(`/${file.path}`))
+					.sort((a, b) => b.path.length - a.path.length)[0],
+		);
+		const judgement = judgeSmallChange(
+			differences.map((difference, index) => {
+				const page = pages[index];
+				return {
+					...difference,
+					before: (page && oldFiles.get(page.path)?.content) ?? null,
+					after: page?.content ?? null,
+				};
+			}),
+		);
+		if (judgement.small && (served.length !== differences.length || new Set(pages).size !== pages.length))
+			return waits("files", "The website changed in more places than the change says");
+		return judgement.small ? { ...judgement, manifestSha256: servedManifestSha256(after) } : { ...judgement };
+	}
+
+	async #judgeSmallChange(merge: ClaimedSurfaceMergeJob, signal: AbortSignal): Promise<void> {
+		const repository = parseSurfaceRepositoryKey(merge.repositoryKey);
+		let judgement: Record<string, unknown>;
+		try {
+			if (!repository || !merge.environmentId) throw new Error("Small change job is missing its repository");
+			const request = parseSmallChangeRequest(merge.payload.smallChange);
+			const productFolderRoots = await this.#resolveProductFolderRoots(merge.profileId, signal);
+			judgement = await this.#hosts.run(merge.profileId, merge.environmentId, signal, (codeHostJob) =>
+				this.#readSmallChange(codeHostJob, merge, repository, request, productFolderRoots),
+			);
+		} catch (error) {
+			if (signal.aborted) throw error;
+			judgement = {
+				small: false,
+				reason: "unreadable",
+				detail: surfaceFailureDetail(error, null, "The change could not be read"),
+			};
+		}
+		await retryCommittedCompletion(
+			(attemptSignal) =>
+				this.#control.call(
+					"qorpera_surface_small_change_judged",
+					{ p_job_id: merge.jobId, p_lease_token: merge.leaseToken ?? null, p_judgement: judgement },
+					attemptSignal,
+				),
+			signal,
+			this.#completionRetryDelaysMs,
+			{ treatNotRunningAsDoneOnRetry: true },
+		);
+	}
+
 	async #runMerge(merge: ClaimedSurfaceMergeJob, signal: AbortSignal, backgroundSignal: AbortSignal): Promise<void> {
+		if (merge.payload.smallChange !== undefined) return await this.#judgeSmallChange(merge, signal);
 		const controlPlane = createControlPlaneBridge(this.#control);
 		if (!merge.environmentId) {
 			await controlPlane.completeSurfaceMerge(
@@ -3158,6 +3281,11 @@ export class SurfaceCodeHostWorker {
 			if (signal.aborted) throw error;
 			return await failPublish(
 				surfaceFailureDetail(error, null, "Surface publish read failed", { native: Boolean(this.#nativeEdge) }),
+			);
+		}
+		if (pub.payload.manifestSha256 !== undefined && servedManifestSha256(prepared) !== pub.payload.manifestSha256) {
+			return await failPublish(
+				"More than a small change would go live. Look at the website and publish it yourself.",
 			);
 		}
 		return await this.#deliverPreparedSite(

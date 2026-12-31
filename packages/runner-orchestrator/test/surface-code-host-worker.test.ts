@@ -5,7 +5,13 @@ import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { SURFACE_IDENTITY_CSS_MOUNT_PATH } from "@qorpera/contracts";
+import {
+	compileIdentityTokensCss,
+	IDENTITY_TOKENS_CSS_PATH,
+	IDENTITY_TOKENS_JSON_PATH,
+	SURFACE_IDENTITY_CSS_MOUNT_PATH,
+	SURFACE_SHARED_DIR,
+} from "@qorpera/contracts";
 import { afterEach, describe, expect, it } from "vitest";
 import {
 	addCodeWorktree,
@@ -22,6 +28,7 @@ import {
 	readSurfaceSiteTree,
 } from "../src/code-host-sites.ts";
 import { ensureSurfaceStarterRepository } from "../src/code-host-surfaces.ts";
+import { buildCanonicalSiteManifest } from "../src/site-blob-upload.ts";
 import {
 	SURFACE_CODE_HOST_RPCS,
 	type SurfaceCodeHostRpc,
@@ -968,6 +975,7 @@ function buildHarness(f: Awaited<ReturnType<typeof createCodeHostFixture>>, buil
 				case "qorpera_surface_complete_preview":
 				case "qorpera_surface_complete_publish":
 				case "qorpera_surface_complete_cleanup":
+				case "qorpera_surface_small_change_judged":
 					return {};
 				case "qorpera_surface_renew_lease":
 					return { renewed: true };
@@ -3438,4 +3446,113 @@ describe("SurfaceCodeHostWorker discarded session worktree cleanup", () => {
 		expect(yieldableCalls).toBe(2);
 		expect(rebasedSessions).toEqual([sessionC]);
 	}, 20_000);
+});
+
+describe("small website changes", () => {
+	const page = (heading: string, extra = "") =>
+		`<!doctype html>\n<html lang="en">\n<head><title>Room</title></head>\n<body><h1>${heading}</h1>${extra}</body>\n</html>\n`;
+
+	async function manifestOf(f: Awaited<ReturnType<typeof createCodeHostFixture>>, files: Record<string, string>) {
+		const tokens = await readFile(join(f.companyRoot, IDENTITY_TOKENS_JSON_PATH), "utf8");
+		const css = compileIdentityTokensCss(tokens);
+		const served = {
+			...files,
+			[`${SURFACE_SHARED_DIR}/${IDENTITY_TOKENS_JSON_PATH}`]: tokens,
+			[`${SURFACE_SHARED_DIR}/${IDENTITY_TOKENS_CSS_PATH}`]: css,
+			[SURFACE_IDENTITY_CSS_MOUNT_PATH]: css,
+		};
+		return buildCanonicalSiteManifest(
+			Object.entries(served).map(([path, text]) => {
+				const content = Buffer.from(text);
+				return {
+					path,
+					content,
+					bytes: content.byteLength,
+					sha256: createHash("sha256").update(content).digest("hex"),
+				};
+			}),
+		).manifestSha256;
+	}
+
+	async function judged(change: Record<string, string>, live?: string) {
+		const f = await createCodeHostFixture();
+		const start = { "index.html": page("See your room again"), "style.css": "h1{color:#111}\n" };
+		const base = await commitFiles(f, start, "Start");
+		const head = await commitFiles(f, change, "Change");
+		const h = buildHarness(f, []);
+		const ids = { profileId: randomUUID(), environmentId: randomUUID(), surfaceId: randomUUID() };
+		const jobId = randomUUID();
+		const leaseToken = randomUUID();
+		h.claim({
+			merges: [
+				{
+					...ids,
+					jobId,
+					kind: "land_change",
+					sessionId: null,
+					leaseToken,
+					sourceKind: "code_repo",
+					repositoryKey: "thetaband/website",
+					folderRoot: null,
+					approvedChanges: [],
+					payload: {
+						changeIds: [],
+						smallChange: {
+							id: randomUUID(),
+							baseSha: base.commit,
+							liveManifestSha256: live ?? (await manifestOf(f, start)),
+							changes: [{ changeId: randomUUID(), parentSha: base.commit, headSha: head.commit }],
+						},
+					},
+				},
+			],
+		});
+		expect(await h.worker.pass(new AbortController().signal)).toMatchObject({ merges: 1, failed: 0 });
+		const answers = h.calls.filter((call) => call.method === "qorpera_surface_small_change_judged");
+		expect(answers).toHaveLength(1);
+		expect(answers[0]?.args).toMatchObject({ p_job_id: jobId, p_lease_token: leaseToken });
+		expect(h.calls.some((call) => call.method === "qorpera_surface_complete_merge")).toBe(false);
+		return { f, h, ids, head, start, judgement: answers[0]?.args.p_judgement as Record<string, unknown> };
+	}
+
+	it("judges the change itself, lands nothing, and names exactly what may go out", async () => {
+		const { f, h, ids, start, judgement } = await judged({ "index.html": page("See your own room again") });
+		expect(judgement).toMatchObject({
+			small: true,
+			manifestSha256: await manifestOf(f, { ...start, "index.html": page("See your own room again") }),
+			passages: [{ path: "index.html", before: "See your room again", after: "See your own room again" }],
+		});
+
+		const publish = async (manifestSha256: string) => {
+			h.calls.length = 0;
+			h.claim({
+				publishes: [
+					{
+						...ids,
+						jobId: randomUUID(),
+						leaseToken: randomUUID(),
+						sourceKind: "code_repo",
+						repositoryKey: "thetaband/website",
+						siteId: randomUUID(),
+						payload: { manifestSha256 },
+					},
+				],
+			});
+			await h.worker.pass(new AbortController().signal);
+			return h.calls.find((call) => call.method === "qorpera_surface_complete_publish")?.args.p_status;
+		};
+		expect(await publish("f".repeat(64))).toBe("failed");
+		expect(h.calls.some((call) => call.method === "qorpera_surface_site_version_begin")).toBe(false);
+		expect(await publish(String(judgement.manifestSha256))).toBe("published");
+	}, 20_000);
+
+	it("makes anything else wait: another file beside it, a file no visitor gets, and a live site that differs", async () => {
+		const small = { "index.html": page("See your own room again") };
+		expect((await judged({ ...small, "style.css": "h1{color:#fff}\n" })).judgement).toMatchObject({
+			small: false,
+			reason: "kind_of_file",
+		});
+		expect((await judged({ ...small, "notes/plan.md": "later" })).judgement).toMatchObject({ small: false });
+		expect((await judged(small, "e".repeat(64))).judgement).toMatchObject({ small: false, reason: "live_differs" });
+	}, 30_000);
 });

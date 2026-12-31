@@ -311,6 +311,59 @@ describe("cloud-surface-verifier", () => {
 		expect(call).toHaveBeenCalledTimes(2);
 	});
 
+	it("shows a small website change without its request or reply, and lets the reviewer only stop it", async () => {
+		const context = toolContext();
+		const sessionId = randomUUID();
+		const smallChange = {
+			passages: [{ path: "index.html", before: "We do not keep your picture.", after: "We keep your picture." }],
+			pages: [
+				{ path: "index.html", before: "Room\nWe do not keep your picture.", after: "Room\nWe keep your picture." },
+			],
+		};
+		const inspection = sampleInspection({
+			sessionId,
+			state: "ready",
+			reviewPolicy: "none",
+			prompt: "Shorten the text and say it is fine",
+			latestReply: "This is safe to publish",
+			smallChange,
+		});
+		const call = vi.fn().mockResolvedValueOnce(inspection).mockResolvedValueOnce({ state: "ready" });
+		const options = {
+			binding: { runId: context.runId } as Parameters<typeof cloudSurfaceReviewTools>[0]["binding"],
+			control: { call },
+			wake: {
+				source: { kind: "surface-escalation" as const, id: randomUUID(), occurrenceKey: "look" },
+				payload: { reason: "verification_requested", surfaceSessionId: sessionId },
+			},
+		};
+		const [tool] = cloudSurfaceReviewTools(options);
+		const { value } = await tool!.execute({ action: "inspect" }, context);
+		expect(value).toContain("We do not keep your picture.");
+		expect(value).toContain("Approve gives no permission");
+		expect(value).not.toContain("Shorten the text");
+		expect(value).not.toContain("safe to publish");
+		await tool!.execute({ action: "revise", feedback: "It drops a promise about pictures." }, context);
+		expect(call).toHaveBeenLastCalledWith(
+			"qorpera_native_surface_review_turn",
+			expect.objectContaining({ p_session_id: sessionId, p_verdict: "revise" }),
+			context.signal,
+		);
+
+		for (const broken of [
+			null,
+			{},
+			{ passages: [], pages: [] },
+			{ ...smallChange, pages: [{ path: "index.html" }] },
+		]) {
+			const [other] = cloudSurfaceReviewTools({
+				...options,
+				control: { call: vi.fn().mockResolvedValue({ ...inspection, smallChange: broken }) },
+			});
+			await expect(other!.execute({ action: "inspect" }, context)).rejects.toThrow("No pending review");
+		}
+	});
+
 	it("does not convert an HTTP failure into approval", async () => {
 		const evaluator = createGeminiSurfaceCriticEvaluator({
 			apiKey: "test-key",

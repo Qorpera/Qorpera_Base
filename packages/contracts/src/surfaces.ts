@@ -349,6 +349,7 @@ export interface SurfaceSummary {
 	readonly needsAttentionCount: number;
 	readonly directApply?: boolean;
 	readonly history?: SurfaceHistoryState | null;
+	readonly smallChanges?: { readonly on: boolean; readonly held: boolean };
 	readonly sortOrder: number;
 	readonly publishAsk?: SurfacePublishAsk | null;
 	readonly publishBeingFixed?: boolean;
@@ -505,6 +506,16 @@ export interface SurfaceUsageWait {
 	readonly continueWith: { readonly account: string | null } | null;
 }
 
+export const SURFACE_SMALL_CHANGE_STATES = ["publishing", "published", "undoing", "undone"] as const;
+
+export interface SurfaceSmallChange {
+	readonly id: string;
+	readonly state: (typeof SURFACE_SMALL_CHANGE_STATES)[number];
+	readonly canUndo: boolean;
+	readonly problem: string | null;
+	readonly publishedAt: string | null;
+}
+
 export interface SurfaceSession {
 	readonly id: string;
 	readonly surfaceId: string;
@@ -531,6 +542,7 @@ export interface SurfaceSession {
 	readonly reviewPolicy?: SurfaceReviewPolicy;
 	readonly missionId?: string | null;
 	readonly approvalBlock?: "mission" | "verification" | null;
+	readonly smallChange?: SurfaceSmallChange;
 	readonly pendingSteer?: boolean;
 	readonly discardCategory?: SurfaceDiscardCategory | null;
 	readonly discardReason?: string | null;
@@ -1107,6 +1119,7 @@ export function parseSurfaceSummary(value: unknown, label = "surface"): SurfaceS
 		raw.publishTarget === undefined || raw.publishTarget === null
 			? undefined
 			: parseEnum(raw.publishTarget, SURFACE_PUBLISH_TARGETS, `${label}.publishTarget`);
+	const smallChanges = raw.smallChanges == null ? undefined : parseRecord(raw.smallChanges, `${label}.smallChanges`);
 	return {
 		id: parseUuid(raw.id, `${label}.id`),
 		slug: parseSurfaceSlug(raw.slug, `${label}.slug`),
@@ -1157,6 +1170,7 @@ export function parseSurfaceSummary(value: unknown, label = "surface"): SurfaceS
 		needsAttentionCount: parseInteger(raw.needsAttentionCount ?? 0, `${label}.needsAttentionCount`, 0, 100_000),
 		...(directApply !== undefined ? { directApply } : {}),
 		...(history !== undefined ? { history } : {}),
+		...(smallChanges ? { smallChanges: { on: smallChanges.on === true, held: smallChanges.held === true } } : {}),
 		sortOrder: parseInteger(raw.sortOrder ?? 0, `${label}.sortOrder`, -10_000, 100_000),
 		...(publishAsk !== undefined ? { publishAsk } : {}),
 		...(publishBeingFixed !== undefined ? { publishBeingFixed } : {}),
@@ -1478,6 +1492,17 @@ export function parseSurfaceCombineTracksResult(value: unknown, label = "combine
 	};
 }
 
+function parseSurfaceSmallChange(value: unknown, label: string): SurfaceSmallChange {
+	const raw = parseRecord(value, label);
+	return {
+		id: parseUuid(raw.id, `${label}.id`),
+		state: parseEnum(raw.state, SURFACE_SMALL_CHANGE_STATES, `${label}.state`),
+		canUndo: raw.canUndo === true,
+		problem: parseOptionalText(raw.problem, `${label}.problem`, 1000),
+		publishedAt: parseOptionalTimestamp(raw.publishedAt, `${label}.publishedAt`),
+	};
+}
+
 export function parseSurfaceSession(value: unknown, label = "session"): SurfaceSession {
 	const raw = parseRecord(value, label);
 	if (typeof raw.hasActiveChat !== "boolean") throw new WireValueError(`${label}.hasActiveChat`);
@@ -1626,6 +1651,9 @@ export function parseSurfaceSession(value: unknown, label = "session"): SurfaceS
 		...(reviewPolicy !== undefined ? { reviewPolicy } : {}),
 		...(missionId !== undefined ? { missionId } : {}),
 		...(approvalBlock !== undefined ? { approvalBlock } : {}),
+		...(raw.smallChange == null
+			? {}
+			: { smallChange: parseSurfaceSmallChange(raw.smallChange, `${label}.smallChange`) }),
 		...(pendingSteer !== undefined ? { pendingSteer } : {}),
 		...(discardCategory !== undefined ? { discardCategory } : {}),
 		...(discardReason !== undefined ? { discardReason } : {}),
