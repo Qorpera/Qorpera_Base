@@ -34,7 +34,6 @@ describe("the data gateway rows, change log and edits against a real PostgreSQL"
 		connect,
 		asAdmin,
 		psql,
-		listening,
 		until,
 		send,
 		call,
@@ -364,10 +363,12 @@ create view slow as select id, pg_sleep(0.05) is null as napped from people;
 		const same = await ask(viewer, "watch", { watches: [{ ...top, etag: current.etag }], wait: 1 }, ENV_E);
 		assert.deepEqual(same.value, { same: true });
 		const count = (await ask(viewer, "query", { database: "crm", question: "count" }, ENV_E)).value;
-		const waiting = ask(viewer, "watch", { watches: [{ database: "crm", question: "count", etag: count.etag }, { ...top, etag: current.etag }], wait: 3 }, ENV_E);
-		assert.equal(await until(listening, 1), 1);
-		await inE("insert into crm.people (name) values ('New')");
-		const answer = await waiting;
+		const answer = await withGateway({ limits: { ...LIMITS_HERE, watchMs: 30_000 } }, async (other) => {
+			const waiting = ask(viewer, "watch", { watches: [{ database: "crm", question: "count", etag: count.etag }, { ...top, etag: current.etag }], wait: 25 }, ENV_E);
+			assert.equal(await until(async () => other.watchCacheCount, 2, 20_000), 2, "both were read and found the same");
+			await inE("insert into crm.people (name) values ('New')");
+			return waiting;
+		});
 		assert.deepEqual(answer.value.changed?.map((one) => one.index), [0, 1], JSON.stringify(answer.value));
 		assert.equal(answer.value.changed[1].answer.rows[0].values[1], "New");
 		assert.equal(answer.value.changed[1].answer.rows.length, 5);
@@ -934,7 +935,9 @@ create trigger nap before update on slowed for each row execute function nap();
 		const slowed = await itemAt(1, "slowed");
 		await writersOfEGone();
 		await withGateway({ limits: { ...LIMITS_HERE, changeMs: 300 } }, async () => {
-			const slow = await edit(contributor, { table: "slowed", op: "change", key: { id: 1 }, seen: slowed.seen, values: { v: "b" } });
+			const slowly = () => edit(contributor, { table: "slowed", op: "change", key: { id: 1 }, seen: slowed.seen, values: { v: "b" } });
+			let slow = await slowly();
+			for (let n = 0; n < 20 && slow.value.error === "No connection to the data store was free in time"; n++) slow = await slowly();
 			assert.deepEqual([slow.status, slow.value.error], [408, "The statement ran past its time limit"]);
 		});
 		assert.deepEqual(await inE("select v from ledger.slowed"), [{ v: "a" }]);

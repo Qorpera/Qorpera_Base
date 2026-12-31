@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { SurfaceFolderContents } from "@qorpera/cloud-client/surface-folder-files";
 import { describeSurfaceBlocks, starterSurfaceLayout } from "@qorpera/contracts";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import type { CloudNativeCodingDriver, CloudNativeCodingTurnContext } from "../src/cloud-native-coding-runtime.ts";
 import type { NativeCompanyExecutionRequest } from "../src/cloud-native-provider-host.ts";
 import { type CloudToolContext, CloudToolRefusal } from "../src/cloud-native-tool-boundary.ts";
@@ -710,6 +710,8 @@ describe("cloud surface session runner", () => {
 	});
 
 	it("renews the session lease throughout a turn that outlives the lease TTL and stops renewing on exit", async () => {
+		vi.useFakeTimers();
+		onTestFinished(() => void vi.useRealTimers());
 		const sessionId = randomUUID();
 		const surfaceId = randomUUID();
 		const companyId = randomUUID();
@@ -738,7 +740,7 @@ describe("cloud surface session runner", () => {
 			expect(completion.leaseToken).toBe(leaseToken);
 		});
 
-		const result = await runSurfaceSessionTurn(
+		const running = runSurfaceSessionTurn(
 			{
 				sessionId,
 				surfaceId,
@@ -764,6 +766,8 @@ describe("cloud surface session runner", () => {
 				completeSessionTurn,
 			},
 		);
+		await vi.advanceTimersByTimeAsync(130);
+		const result = await running;
 
 		expect(result.state).toBe("ready");
 		expect(expiredDuringTurn).toBe(false);
@@ -772,8 +776,9 @@ describe("cloud surface session runner", () => {
 		expect(completeSessionTurn).toHaveBeenCalledTimes(1);
 
 		const renewalsAtExit = renewalCalls.length;
-		await new Promise((resolve) => setTimeout(resolve, 50));
+		await vi.advanceTimersByTimeAsync(50);
 		expect(renewalCalls.length).toBe(renewalsAtExit);
+		vi.useRealTimers();
 
 		const rpcCalls: { method: string; args: Record<string, unknown> }[] = [];
 		const rpcClient = {

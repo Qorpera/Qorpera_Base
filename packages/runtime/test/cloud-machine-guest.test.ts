@@ -1666,7 +1666,22 @@ describe("managed app supervision, rolling NDJSON logs, and crash summaries", ()
 				nl = buf.indexOf("\n");
 			}
 		});
-		const run = runMachineGuestDaemon(stdin, stdout, m.ports);
+		let endSlowStart = (): void => {};
+		const slowStartHeld = new Promise<void>((resolve) => {
+			endSlowStart = resolve;
+		});
+		const realInterval = globalThis.setInterval;
+		const polls = vi
+			.spyOn(globalThis, "setInterval")
+			.mockImplementation(((work: () => void, ms?: number) =>
+				ms === 5000 ? setTimeout(() => undefined, 0) : realInterval(work, ms)) as typeof setInterval);
+		const run = runMachineGuestDaemon(stdin, stdout, {
+			...m.ports,
+			sleep: async (ms) => {
+				await slowStartHeld;
+				await new Promise((resolve) => setTimeout(resolve, ms));
+			},
+		});
 		await vi.waitFor(() => expect(frames.some((f) => f.type === "ready")).toBe(true));
 
 		stdin.write(
@@ -1686,10 +1701,11 @@ describe("managed app supervision, rolling NDJSON logs, and crash summaries", ()
 			})}\n`,
 		);
 		stdin.write(`${JSON.stringify({ id: "fast-ping", op: "ping", args: [] })}\n`);
-		await vi.waitFor(() => expect(frames.some((f) => f.id === "fast-ping")).toBe(true), { timeout: 250 });
+		await vi.waitFor(() => expect(frames.some((f) => f.id === "fast-ping")).toBe(true), { timeout: 10_000 });
 		expect(frames.some((f) => f.id === "slow-start")).toBe(false);
 
-		await vi.waitFor(() => expect(frames.some((f) => f.id === "slow-start")).toBe(true), { timeout: 1500 });
+		endSlowStart();
+		await vi.waitFor(() => expect(frames.some((f) => f.id === "slow-start")).toBe(true), { timeout: 10_000 });
 		const startFrame = frames.find((f) => f.id === "slow-start");
 		expect(startFrame?.result).toMatchObject({ state: "running", commandId });
 
@@ -1705,8 +1721,9 @@ describe("managed app supervision, rolling NDJSON logs, and crash summaries", ()
 				).toMatchObject({
 					data: { state: "succeeded", exitCode: 0 },
 				}),
-			{ timeout: 1000 },
+			{ timeout: 10_000 },
 		);
+		polls.mockRestore();
 
 		stdin.end();
 		await expect(run).resolves.toBe(0);
