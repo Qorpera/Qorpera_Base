@@ -114,6 +114,7 @@ describe("cloudPhoneTools", () => {
 			async call(method, args) {
 				calls.push({ method, args });
 				if (method === "qorpera_check_phone_call_terms") {
+					expect(args.p_call_id).toBe("call-1");
 					return { termsAccepted, hasTransferNumber: true, transferToDisplay: "+45 12 34 56 78" };
 				}
 				if (method === "qorpera_record_phone_call_terms_acceptance") {
@@ -221,7 +222,7 @@ describe("cloudPhoneTools", () => {
 		]);
 	});
 
-	it("says that nobody was called when the platform cannot place a call, before a card and at the call", async () => {
+	it("says before a card that no call can be placed, and that nobody was called only at the call", async () => {
 		const refuse = async (): Promise<never> => {
 			throw new CloudControlRpcRefused("0A000", "Phone calls cannot be placed here yet");
 		};
@@ -241,9 +242,12 @@ describe("cloudPhoneTools", () => {
 			purpose: "Confirm pickup",
 			instructions: "Ask when order 42 is ready",
 		});
-		const said = new CloudToolRefusal("NOT_AVAILABLE: Nobody was called. Phone calls cannot be placed here yet");
-		await expect(place.prepare!(parsed, context)).rejects.toThrow(said);
-		await expect(place.execute(parsed, context)).rejects.toThrow(said);
+		await expect(place.prepare!(parsed, context)).rejects.toThrow(
+			new CloudToolRefusal("NOT_AVAILABLE: Phone calls cannot be placed here yet"),
+		);
+		await expect(place.execute(parsed, context)).rejects.toThrow(
+			new CloudToolRefusal("NOT_AVAILABLE: Nobody was called. Phone calls cannot be placed here yet"),
+		);
 	});
 
 	it("recovers cleanly when a different approver has not yet accepted phone calling terms", async () => {

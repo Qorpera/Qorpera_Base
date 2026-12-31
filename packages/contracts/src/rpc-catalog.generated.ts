@@ -11,8 +11,8 @@ export interface RpcCatalogEntry {
 export const RPC_CATALOG_META = {
 	migrationCount: 1035,
 	lastMigration: "20261001511000_nobody_is_offered_what_cannot_work.sql",
-	migrationsSha256: "ba530ddab227302c756b16c12fd02d41bec621589305ac1890028c0491076b24",
-	rpcCount: 3465,
+	migrationsSha256: "e1a8a59fe6d9717affaa619fa1e3368dab2e575876a476b1fa26111778e03a62",
+	rpcCount: 3466,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -302,7 +302,7 @@ export const RPC_CATALOG = {
 	qorpera_check_office_package_provision_observation: { overloads: [{ r: ["p_provision_id","p_observation_id","p_original_request_sha256","p_provider_capability"], o: [] }], roles: ["service_role"] },
 	qorpera_check_office_software_install: { overloads: [{ r: ["p_update_id","p_challenge_id","p_provider_capability"], o: [] }], roles: ["service_role"] },
 	qorpera_check_office_software_invocation: { overloads: [{ r: ["p_startup","p_activation_id","p_challenge_id","p_provider_capability"], o: [] }], roles: ["service_role"] },
-	qorpera_check_phone_call_terms: { overloads: [{ r: ["p_binding"], o: ["p_user_id"] }], roles: ["service_role"] },
+	qorpera_check_phone_call_terms: { overloads: [{ r: ["p_binding"], o: ["p_user_id","p_call_id"] }], roles: ["service_role"] },
 	qorpera_check_runtime_office_adoption: { overloads: [{ r: ["p_scope","p_computer_generation","p_intent_id","p_allocation_id","p_instance_sha256","p_provider_binding_sha256","p_provider_id","p_provider_policy_sha256","p_mappings"], o: [] }], roles: ["service_role"] },
 	qorpera_check_runtime_office_boot_handoff: { overloads: [{ r: ["p_request"], o: [] }], roles: [] },
 	qorpera_check_runtime_office_boot_intent: { overloads: [{ r: ["p_request"], o: [] }], roles: ["service_role"] },
@@ -2329,11 +2329,11 @@ export const RPC_CATALOG = {
 	qorpera_phone_call_poll_control: { overloads: [{ r: ["p_call_id"], o: [] }], roles: ["service_role"] },
 	qorpera_phone_call_poll_question: { overloads: [{ r: ["p_question_id"], o: [] }], roles: ["service_role"] },
 	qorpera_phone_call_request_context: { overloads: [{ r: ["p_call_id","p_context"], o: ["p_timeout_seconds"] }], roles: ["service_role"] },
+	qorpera_phone_call_tools: { overloads: [{ r: ["p_binding"], o: [] }], roles: ["service_role"] },
 	qorpera_phone_call_update_recording: { overloads: [{ r: ["p_call_id","p_status"], o: ["p_recording_sid","p_storage_path","p_mime_type","p_peaks","p_expires_at"] }], roles: ["service_role"] },
 	qorpera_phone_call_update_status: { overloads: [{ r: ["p_call_id","p_status"], o: ["p_outcome","p_end_reason","p_conversation_id","p_duration_ms","p_summary","p_failure_message","p_live_transcript"] }], roles: ["service_role"] },
 	qorpera_phone_call_update_transfer: { overloads: [{ r: ["p_call_id","p_state"], o: ["p_target_name"] }], roles: ["service_role"] },
 	qorpera_phone_call_verify_stream_token: { overloads: [{ r: ["p_call_id","p_stream_token_hash"], o: [] }], roles: ["service_role"] },
-	qorpera_phone_calls_available: { overloads: [{ r: [], o: [] }], roles: ["service_role"] },
 	qorpera_phone_format_display: { overloads: [{ r: ["p_e164"], o: [] }], roles: [] },
 	qorpera_pin_account_refresh_recovery_epoch: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_pin_artifact_staff_owner: { overloads: [{ r: [], o: [] }], roles: [] },
@@ -2373,6 +2373,7 @@ export const RPC_CATALOG = {
 	qorpera_plan_speed: { overloads: [{ r: ["p_login_id","p_model","p_at"], o: [] }], roles: [] },
 	qorpera_plan_week: { overloads: [{ r: ["p_login_id","p_at"], o: [] }], roles: [] },
 	qorpera_plan_work: { overloads: [{ r: ["p_login_id","p_from","p_to"], o: [] }], roles: [] },
+	qorpera_platform_has_key: { overloads: [{ r: ["p_name"], o: [] }], roles: [] },
 	qorpera_post_company_room_message: { overloads: [{ r: ["p_room_id","p_client_input_id","p_body","p_sponsor_binding_id","p_sponsor_version"], o: [] }], roles: ["authenticated","service_role"] },
 	qorpera_post_mission_note: { overloads: [{ r: ["p_mission_id","p_topic","p_body"], o: [] }], roles: ["authenticated"] },
 	qorpera_prepare_company_path_approval: { overloads: [{ r: ["p_proposal_id","p_plan_sha256"], o: [] }], roles: ["service_role"] },

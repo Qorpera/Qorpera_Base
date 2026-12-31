@@ -25,14 +25,16 @@ declare
 	v_role text;
 begin
 	foreach v_role in array array['anon', 'authenticated', 'qorpera_phone_bridge', 'qorpera_secret_broker'] loop
-		perform pg_temp.pc_assert(not has_function_privilege(v_role, 'public.qorpera_phone_calls_available()', 'execute')
-			and not has_function_privilege(v_role, 'public.qorpera_end_untaken_phone_calls()', 'execute'), v_role || ' runs neither');
+		perform pg_temp.pc_assert(not has_function_privilege(v_role, 'public.qorpera_phone_call_tools(jsonb)', 'execute')
+			and not has_function_privilege(v_role, 'public.qorpera_platform_has_key(text)', 'execute')
+			and not has_function_privilege(v_role, 'public.qorpera_check_phone_call_terms(jsonb,uuid,text)', 'execute')
+			and not has_function_privilege(v_role, 'public.qorpera_end_untaken_phone_calls()', 'execute'), v_role || ' runs none of them');
 	end loop;
 	perform pg_temp.base_claims('service_role');
 	perform pg_temp.pc_key(null);
-	perform pg_temp.pc_assert(not public.qorpera_phone_calls_available(), 'without what places a call, none is offered');
+	perform pg_temp.pc_assert(public.qorpera_phone_call_tools(v_binding) @> '{"place":false,"read":false}', 'without what places a call, neither tool is offered');
 	perform pg_temp.pc_key('  ');
-	perform pg_temp.pc_assert(not public.qorpera_phone_calls_available(), 'nor with an empty one');
+	perform pg_temp.pc_assert(public.qorpera_phone_call_tools(v_binding) @> '{"place":false,"read":false}', 'nor with an empty one');
 	foreach v_sql in array array[format('select public.qorpera_check_phone_call_terms(%L)', v_binding),
 		format('select public.qorpera_place_phone_call(%L, ''untaken-1'', null, ''{}'')', v_binding)] loop
 		begin
@@ -45,8 +47,22 @@ begin
 	end loop;
 	perform pg_temp.pc_assert(not exists (select 1 from public.qorpera_phone_calls), 'and no call is left behind');
 	perform pg_temp.pc_key('made-up');
-	perform pg_temp.pc_assert(public.qorpera_phone_calls_available(), 'with it, calls are offered');
+	perform pg_temp.pc_assert(public.qorpera_phone_call_tools(v_binding) @> '{"place":true,"read":true}', 'with it, both are');
 	perform pg_temp.pc_assert(public.qorpera_check_phone_call_terms(v_binding) ? 'termsAccepted', 'and the terms are asked for as before');
+
+	insert into public.qorpera_phone_calls(call_id, profile_id, session_id, call_idempotency_key, agent_name, to_e164, to_display, purpose, instructions, status)
+	select '14320000-0000-4000-8000-000000000701', run.profile_id, run.session_id, 'placed-1', 'Co-Founder', '+14155550199', '+1 (415) 555-0199', 'Order', 'Ask', 'dialing'
+	from public.qorpera_execution_runs as run where run.id = (v_binding ->> 'runId')::uuid;
+	perform pg_temp.pc_key(null);
+	perform pg_temp.pc_assert(public.qorpera_phone_call_tools(v_binding) @> '{"place":false,"read":true}', 'a company that has a call can read it, whatever is there now');
+	perform pg_temp.pc_assert(public.qorpera_check_phone_call_terms(v_binding, null, 'placed-1') ? 'termsAccepted'
+		and public.qorpera_place_phone_call(v_binding, 'placed-1', null, '{}') #>> '{call,callId}' = '14320000-0000-4000-8000-000000000701',
+		'and asking again for a call that was placed gives that call');
+	begin
+		perform public.qorpera_check_phone_call_terms(v_binding, null, 'placed-2');
+		raise exception 'outbound phone calls: not refused: another key';
+	exception when feature_not_supported then null; end;
+	delete from public.qorpera_phone_calls;
 end $$;
 
 do $$
@@ -63,7 +79,18 @@ begin
 	perform pg_temp.pc_assert(pg_temp.pc_state(v_tried) = 'ended failed failed The provider said no', 'a reason that is there is kept');
 	perform pg_temp.pc_assert(pg_temp.pc_state(v_held) = 'queued', 'one that is being placed is left alone');
 	update public.qorpera_phone_calls set lease_expires_at = clock_timestamp() - interval '1 second' where call_id = v_held;
-	perform pg_temp.pc_assert(public.qorpera_end_untaken_phone_calls() = 1 and pg_temp.pc_state(v_held) like 'ended failed%', 'and ended once it is not');
+	perform pg_temp.pc_assert(public.qorpera_end_untaken_phone_calls() = 1 and pg_temp.pc_state(v_held) = 'ended failed failed The call could not be placed within ten minutes',
+		'and ended once it is not, without saying that nobody was called: ' || pg_temp.pc_state(v_held));
 	perform pg_temp.pc_assert(public.qorpera_end_untaken_phone_calls() = 0, 'once');
+end $$;
+do $$
+declare v_read constant text := 'public.qorpera_company_good_will(''14320000-0000-4000-8000-000000000101'')'; v_open boolean;
+begin
+	delete from vault.decrypted_secrets;
+	foreach v_open in array array[false, true] loop
+		if v_open then insert into vault.decrypted_secrets values ('qorpera_computer_billing_key', 'made-up'); end if;
+		perform pg_temp.pc_assert(pg_temp.pc_call('a', v_read) @> jsonb_build_object('canAddCard', true, 'cardsOpen', v_open), 'a founder is told whether cards can be added');
+		perform pg_temp.pc_assert(pg_temp.pc_call('b', v_read) @> jsonb_build_object('canAddCard', false, 'cardsOpen', v_open), 'who may add one is a question of its own');
+	end loop;
 end $$;
 rollback;

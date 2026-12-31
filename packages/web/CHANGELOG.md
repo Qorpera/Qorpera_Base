@@ -1,7 +1,7 @@
 # Changelog
 
 ## [Unreleased]
-- Adding a card for good will where payments are not open says that cards can't be added yet, not to try again in a moment (`cloud/good-will.ts`).
+- A founder is offered to add a card for good will only when the database says that cards can be added (`cardsOpen`, migration `20261001511000`); until then the section says that they can't be added yet (`app/views/settings-good-will.ts`, `cloud/good-will.ts`).
 - When an Interface moved to another repository while someone connected its website, the publishing guide says so and asks them to try again (`app/views/surface-site-panel.ts`, migration `20261001010000`), in English and Danish.
 - Someone who opens `#/new` without being signed in is asked to create an account, not welcomed back (`app/application.ts`), as someone with an idea from qorpera.com already was. "Already have an account?" still leads to sign-in.
 - Settings → AI subscriptions shows how many agents a plan has room for in this company and one sentence on why, and lets the login's owner set the company's share and pace (`app/views/settings-plan-room.ts`, `app/views/settings-connections.ts`, `cloud/plan-rooms.ts`, migration `20261001003000`), in English and Danish. Only in companies an operator has named; it changes no work.

@@ -371,7 +371,7 @@ export function relayControlRefusal(error: unknown, undone = ""): never {
 			.replace(/[\u2013\u2014]/g, "-")
 			.replace(/\u2026/g, "...");
 		throw new CloudToolRefusal(
-			`NOT_AVAILABLE: ${undone && `${undone} `}${plain && REFUSAL_PLAIN.test(plain) ? plain : "this is not available now"}`,
+			`NOT_AVAILABLE: ${undone && `${undone} `}${plain && REFUSAL_PLAIN.test(plain) ? plain : undone ? "This is not available now" : "this is not available now"}`,
 		);
 	}
 	throw error;

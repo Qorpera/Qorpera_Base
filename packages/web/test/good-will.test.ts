@@ -112,13 +112,8 @@ describe("good will from the cloud", () => {
 		await expect(startGoodWillCard(cloud, P)).rejects.toMatchObject({ refusal: "unavailable" });
 		fetch.mockResolvedValueOnce(Response.json({ refused: "not_a_founder" }, { status: 409 }));
 		await expect(startGoodWillCard(cloud, P)).rejects.toMatchObject({ refusal: "not_a_founder" });
-		fetch.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+		fetch.mockResolvedValueOnce(Response.json({ error: "Not found" }, { status: 404 }));
 		await expect(startGoodWillCard(cloud, P)).rejects.toMatchObject({ refusal: "not_open" });
-		fetch.mockResolvedValueOnce(Response.json({ code: "NOT_FOUND" }, { status: 404 }));
-		await expect(startGoodWillCard(cloud, P)).rejects.toMatchObject({ refusal: "not_open" });
-		fetch.mockResolvedValueOnce(Response.json({ error: "busy" }, { status: 503 }));
-		await expect(startGoodWillCard(cloud, P)).rejects.toMatchObject({ refusal: "unavailable" });
-		vi.spyOn(navigator, "onLine", "get").mockReturnValueOnce(false);
 		fetch.mockRejectedValueOnce(new TypeError("Failed to fetch"));
 		await expect(startGoodWillCard(cloud, P)).rejects.toMatchObject({ refusal: "unavailable" });
 	});
@@ -180,6 +175,23 @@ describe("the good will views", () => {
 		[...again.el.querySelectorAll("button")].find((button) => button.textContent === "Add card")!.click();
 		await flush();
 		expect(again.el.querySelector(".notice-danger")?.textContent).toBe("Only the company's founders add its card.");
+	});
+
+	it("offers no card where none can be added yet, and says so to a founder only", async () => {
+		const shown = async (overrides: Record<string, unknown>) => {
+			const view = new GoodWillView(
+				{ read: async () => parseCompanyGoodWill(company(overrides), P), cardPage: vi.fn(), open: vi.fn() },
+				new AbortController().signal,
+				() => "The shop",
+			);
+			await flush();
+			const card = view.el.querySelector(".good-will-card")!;
+			return [card.textContent!.includes("Cards can't be added yet."), card.querySelector("button")?.textContent];
+		};
+		expect(await shown({})).toEqual([false, "Add card"]);
+		expect(await shown({ cardsOpen: true })).toEqual([false, "Add card"]);
+		expect(await shown({ cardsOpen: false })).toEqual([true, undefined]);
+		expect(await shown({ cardsOpen: false, canAddCard: false })).toEqual([false, undefined]);
 	});
 
 	it("stays hidden on a cloud without good will, and offers Retry on another failure", async () => {

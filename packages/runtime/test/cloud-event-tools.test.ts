@@ -737,7 +737,7 @@ describe("agent event tools", () => {
 			[answer(400, "22023", "Mail request is invalid"), refused("Mail request is invalid")],
 			[answer(413, "54000", limit), refused(limit)],
 			[answer(400, "55000", "Run resume is not recorded"), refused("Run resume is not recorded")],
-			[answer(400, "22023", "Файл"), refused("this is not available now")],
+			[answer(400, "22023", "Файл"), refused("This is not available now")],
 			[answer(503, "57014", "canceling statement"), ["unconfirmed", "TOOL_OUTCOME_UNCONFIRMED"]],
 			[new Response("bad gateway", { status: 502 }), ["unconfirmed", "TOOL_OUTCOME_UNCONFIRMED"]],
 		] as const) {

@@ -830,7 +830,7 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		kind: "behaviour",
 		date: "2026-12-31",
 		title: "Emails carry no files, and a refusal is told as one",
-		text: "send_mail cannot attach files from the company folder, and no longer offers it. An earlier email with files was never sent, even where the answer only said that the outcome was unconfirmed. If someone waits for one, tell them, and send the text again without promising a file. When an email is refused, the answer now says why and that nothing was sent. Phone calls are offered only where Qorpera can place them: without place_phone_call among your tools, promise no call. A call that could not be placed within ten minutes ends and says so.",
+		text: "send_mail cannot attach files from the company folder, and no longer offers it. An earlier email with files was never sent, even where the answer only said that the outcome was unconfirmed. If someone waits for one, tell them, and send the text again without promising a file. When an email is refused, the answer now says why and that nothing was sent. A phone call can be placed only in a run that has place_phone_call; in one that does not, do not say that you have called or are calling. A call that could not be placed within ten minutes ends and says so.",
 	},
 ]);
 

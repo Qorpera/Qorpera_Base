@@ -33,6 +33,7 @@ import {
 	type CloudToolContext,
 	CloudToolRefusal,
 	cloudToolJsonText,
+	relayControlRefusal,
 } from "./cloud-native-tool-boundary.ts";
 import type { CloudRuntimeToolOperation } from "./cloud-runtime-observability.ts";
 
@@ -363,20 +364,19 @@ export function cloudPhoneTools(
 		async prepare(parsed, context) {
 			assertContext(context, identity);
 			const args = parsed as unknown as ParsedPlacePhoneCall;
-			const termsRaw = await refusals.call(undefined, () =>
-				cloudToolRequest(
-					(requestSignal) =>
-						control.call(
-							"qorpera_check_phone_call_terms",
-							{
-								p_binding: admitted,
-								...(pendingTermsUserId ? { p_user_id: pendingTermsUserId } : {}),
-							},
-							requestSignal,
-						),
-					context.signal,
-				),
-			);
+			const termsRaw = await cloudToolRequest(
+				(requestSignal) =>
+					control.call(
+						"qorpera_check_phone_call_terms",
+						{
+							p_binding: admitted,
+							...(pendingTermsUserId ? { p_user_id: pendingTermsUserId } : {}),
+							p_call_id: args.operationKey,
+						},
+						requestSignal,
+					),
+				context.signal,
+			).catch(relayControlRefusal);
 			const terms = isRecord(termsRaw) ? termsRaw : {};
 			const termsAccepted = terms.termsAccepted === true;
 			const hasTransferNumber = terms.hasTransferNumber === true;
