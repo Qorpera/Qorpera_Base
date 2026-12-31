@@ -262,6 +262,24 @@ begin
 	v_job := public.qorpera_get_surface_workspace(v_site) -> 'surface';
 	perform pg_temp.yo_is(v_job @> '{"autoPublish":false,"autoPublishFixed":false}', 'a website says what its switch says');
 
+	update public.qorpera_surfaces set publish_target = 'github_pr', auto_publish = false where id = v_board;
+	v_task := pg_temp.yo_starts(v_board, 'To GitHub');
+	update public.qorpera_surface_sessions set mission_id = v_mission where id = v_task;
+	perform pg_temp.yo_is((public.qorpera_get_surface_workspace(v_board) -> 'surface') @> '{"autoPublish":false,"autoPublishFixed":false}',
+		'a dashboard that publishes to GitHub promises nothing by itself');
+	insert into public.qorpera_swarm_tasks(profile_id, mission_id, task_key, surface_id, surface_session_id, title, prompt)
+	values (v_company, v_mission, 'to-github', v_board, v_task, 'To GitHub', 'To GitHub');
+	perform pg_temp.yo_is((select public.qorpera_mission_json(mission) @> '{"tasks":[{"taskKey":"to-github","autoPublish":false}]}'
+		from public.qorpera_missions as mission where id = v_mission), 'nor does a mission that works on it');
+	delete from public.qorpera_swarm_tasks where mission_id = v_mission;
+	update public.qorpera_surface_sessions set mission_id = null where id = v_task;
+	v_lease := pg_temp.yo_runs(v_task);
+	v_change := pg_temp.yo_commits(v_task, v_lease, 'To GitHub');
+	perform pg_temp.yo_ends(v_task, v_lease);
+	perform pg_temp.yo_as('authenticated');
+	perform public.qorpera_approve_surface_change(v_change, false);
+	perform pg_temp.yo_is(not pg_temp.yo_live_after_landing(v_board, v_task), 'and what is approved there waits for Publish');
+
 	perform pg_temp.yo_is((select array_agg(proname::text) from pg_proc where pronamespace = 'public'::regnamespace
 		and prosrc like '%qorpera_surface_is_direct_apply(%') = array['qorpera_surface_decide_yes'],
 		'only the moment an interface is made may ask its kind; everything else reads applies_directly');
