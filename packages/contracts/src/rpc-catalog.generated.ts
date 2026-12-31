@@ -11,8 +11,8 @@ export interface RpcCatalogEntry {
 export const RPC_CATALOG_META = {
 	migrationCount: 1023,
 	lastMigration: "20261001501000_dispatcher_key_outlives_a_long_stop.sql",
-	migrationsSha256: "8d6d72cf8aa0440dab2bcae4a83c43ca6091e433fe64a744a7f00b55400f385d",
-	rpcCount: 3369,
+	migrationsSha256: "5ad8124c3e5baaa08f785e694af67fecce073d3345c203ca71ba814d5b579084",
+	rpcCount: 3370,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -1670,6 +1670,7 @@ export const RPC_CATALOG = {
 	qorpera_keep_coding_attachments: { overloads: [{ r: ["p_machine_id","p_owner","p_binding_text","p_machine_id_sha256","p_observation"], o: [] }], roles: ["service_role"] },
 	qorpera_keep_digital_post_letter: { overloads: [{ r: ["p_broker_authority_id","p_broker_capability_sha256","p_secret_id","p_secret_version","p_lease_id","p_memo_id","p_summary","p_files"], o: [] }], roles: [] },
 	qorpera_keep_plan_reading: { overloads: [{ r: ["p_claude_login_id","p_model_login_id","p_kind","p_label","p_used","p_resets_at","p_read_at"], o: [] }], roles: [] },
+	qorpera_keep_runner_orchestrator_key: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_keep_session_event_speaker: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_leave_hosted_profile: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: ["authenticated","service_role"] },
 	qorpera_light_ask_expires_at: { overloads: [{ r: ["p_created_at"], o: [] }], roles: [] },
