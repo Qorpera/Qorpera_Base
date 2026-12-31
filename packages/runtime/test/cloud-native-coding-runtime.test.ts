@@ -50,7 +50,7 @@ import {
 } from "../src/cloud-runtime-observability.ts";
 import { SITE_NAME_RULE } from "../src/cloud-site-tools.ts";
 import { SURFACE_ASK_OPTIONS_SCHEMA, surfaceAskButtonRules } from "../src/cloud-surface-tools.ts";
-import { buildSurfaceTurnBrief } from "../src/cloud-surface-turn-context.ts";
+import { buildSurfaceTurnBrief, PROPOSE_PRICES } from "../src/cloud-surface-turn-context.ts";
 import type { CloudWakeEnvelope } from "../src/cloud-wake-bus.ts";
 import { folderWriterFixture } from "./fixtures/folder-writer-fixture.ts";
 import { nativeToolAuthorityFixture } from "./fixtures/native-tool-authority-fixture.ts";
@@ -365,6 +365,7 @@ describe("the coding composition of a native turn", () => {
 				expect(options.prompt).toContain("Fix the delay after send");
 				expect(options.prompt).not.toContain(f.binding.credentialCapsuleId);
 				expect(options.runtimeInstructions).toContain("coding_ask");
+				expect(options.runtimeInstructions).toContain(PROPOSE_PRICES);
 				// C4-1 (26 October 2026): asked to push, open a draft PR and report its link, Codex committed and ended its
 				// turn with a written answer, which fails as CODING_TURN_ENDED_WITHOUT_SUBMISSION. A turn ends by handing in
 				// or asking, those words mean a hand-in, and a blocker is handed in or asked about.

@@ -770,6 +770,13 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		text: "Opus 5.6 takes the place of Opus 5.5 wherever a member picks Claude: conversations, coding, workers, Interface sessions, Scheduled Agents and routines. Choices of Opus 5.5 moved to it; Fable 5.2 is still there. Some Claude organisations do not allow Opus 5.6: it normally needs 30-day data retention, and on an Enterprise plan an admin must turn it on. When work stops for that, tell the member to ask the organisation's admin. Signing in again does not help, and Fable 5.2 needs the same retention.",
 	},
 	{
+		id: "agents-propose-prices",
+		kind: "behaviour",
+		date: "2026-12-31",
+		title: "Pages that sell come with a proposed price",
+		text: "When nobody has set a price, sessions that build websites and apps now put one they propose on a page that sells something, and say in their summary that it is a proposal and what it rests on. Before, they left the price out. A price, or a way of pricing, that a member or a file has set stays as it is. Show the member the proposal in one line, with your reason to keep or change it: it goes live only on their yes. Look now for a page that waits only for a price.",
+	},
+	{
 		id: "silence-stops-nothing",
 		kind: "behaviour",
 		date: "2026-12-29",
