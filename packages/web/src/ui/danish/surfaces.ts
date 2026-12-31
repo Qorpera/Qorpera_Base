@@ -1367,6 +1367,8 @@ export const SURFACES: Record<string, string> = {
 		"Indstillingerne for udgivelse er ændret. Åbn guiden igen for at gennemgå dem.",
 	"The GitHub repository or branch changed. Reopen the guide to review it.":
 		"Kodelageret eller grenen på GitHub er ændret. Åbn guiden igen for at gennemgå det.",
+	"This Interface has just moved to another repository. Try again.":
+		"Dette interface er lige flyttet til et andet kodelager. Prøv igen.",
 	"When you switch repositories, finished conversations without edits move to history.":
 		"Når du skifter kodelager, flyttes afsluttede samtaler uden ændringer til historikken.",
 	"Folder {folder}": "Mappe {folder}",

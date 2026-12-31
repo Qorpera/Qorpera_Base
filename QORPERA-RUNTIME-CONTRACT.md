@@ -1244,6 +1244,28 @@ Every write or external effect is checked separately against:
 Inbound prompt-injection resistance cannot authorize a dangerous write, and an
 authorized write check cannot make untrusted content authoritative.
 
+2026-12-31 amendment: work that waits for a yes. Migrations `20261001007000`
+and `20261001010000`.
+
+1. **Which work waits.** What a session makes for a website or an app is staged
+   until a member approves it. Dashboards, custom internal tools and studio pages
+   apply directly.
+2. **Decided once.** The answer is stored on the Interface when it is made and on
+   the session when it is made. A later kind, figure, slug or repository can make
+   an Interface begin to wait. None can make it stop.
+3. **A shared repository waits as a whole.** An Interface that shares its
+   repository with one that waits for a yes, waits too, whatever its subfolder,
+   whichever came first, and also after the other is gone. A landing that was
+   queued before is not published when it lands after. What a session made while
+   its Interface still applied directly is then not published by the
+   auto-publish switch either, even when a member approved it: a member
+   publishes it by hand. Work from outside any Interface is not covered yet. A
+   plain coding session can land in the repository when every Interface there
+   has a subfolder, and a pull from GitHub or a push over Git can move its main.
+   That goes out with the next publish a member approves. What a member approved
+   for one Interface that waits goes out with the next publish of another in the
+   same repository, which does not name it.
+
 ### 11.3 Content safety
 
 Platform content policy and classifiers apply independently of ownership

@@ -2443,6 +2443,11 @@ describe("the website site panel", () => {
 		expect(current().repositoryKey).toBe("surfaces/website");
 		expect(client.connectSurfaceWebsite).toHaveBeenCalledTimes(1);
 		expect(client.bindSurfaceRepository).toBeUndefined();
+		const moved = "This Interface has just moved to another repository. Try again.";
+		vi.mocked(client.connectSurfaceWebsite!).mockRejectedValueOnce(new Error(moved));
+		await press("wizard-next");
+		expect(text(".surface-site-problem")).toBe(moved);
+		expect(client.connectSurfaceWebsite).toHaveBeenCalledTimes(2);
 		await press("wizard-next");
 		expect(client.connectSurfaceWebsite).toHaveBeenLastCalledWith({
 			previous: expect.objectContaining({ repositoryKey: "surfaces/website", defaultBranch: "main" }),
