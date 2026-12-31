@@ -3045,6 +3045,16 @@ describe("a website that is not live", () => {
 		done();
 	});
 
+	it("shows no button for the publish menu when nothing stands in it", async () => {
+		const { view, done } = await website({
+			world: { entry: { isPublic: true, domains: [] } },
+			shown: { autoPublish: true, autoPublishFixed: true, unpublishedChangeCount: 2, liveUrl: null },
+		});
+		expect(view.el.querySelector(".surface-publish-main")).not.toBeNull();
+		expect(view.el.querySelector('[data-act="publish-menu"]')).toBeNull();
+		done();
+	});
+
 	it("goes live by publishing what is approved first, then making the site public, then switching auto-publish off", async () => {
 		const { store, view, order, settle, done } = await website({
 			shown: { autoPublish: true, unpublishedChangeCount: 1 },

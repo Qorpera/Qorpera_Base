@@ -38,6 +38,7 @@ import type {
 	SurfaceSessionOpenChange,
 } from "./cloud-surface-preview-overlay.ts";
 import type { CloudSurfaceToolsPort, SurfaceOpsActionToolPort, SurfacePatchToolPort } from "./cloud-surface-tools.ts";
+import { strangerBrief, type ToProveTurn, toProveSection } from "./cloud-to-prove.ts";
 import type { CloudVoiceChannel, CloudVoiceName } from "./cloud-voice-channel.ts";
 
 export interface SurfaceIdentityContext {
@@ -271,6 +272,26 @@ export interface CompanyInterfacesContext {
 	readonly strategySummary?: string | null;
 	readonly identitySummary?: string | null;
 	readonly analyticsSummary?: { readonly folderRoot: string; readonly text: string } | null;
+	readonly mailboxes?: CompanyMailboxes | null;
+}
+
+export interface CompanyMailboxes {
+	readonly takesForms: readonly string[];
+	readonly emailOnly: readonly string[];
+}
+
+export function parseCompanyMailboxes(raw: unknown): CompanyMailboxes | null {
+	const list = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : null;
+	if (list?.schema !== "qorpera.agent-event-hooks/v1" || !Array.isArray(list.hooks)) return null;
+	const takesForms: string[] = [];
+	const emailOnly: string[] = [];
+	for (const hook of list.hooks as readonly Record<string, unknown>[]) {
+		const { status, name, email } = hook ?? {};
+		if (status !== "active" || typeof name !== "string" || typeof email !== "string") continue;
+		if (!/^[^\s@<>`"]{1,64}@[^\s@<>`"]{1,253}$/.test(email)) continue;
+		(/^mail-google-[0-9a-f]{12}$/.test(name) ? emailOnly : takesForms).push(email);
+	}
+	return { takesForms: takesForms.slice(0, 20), emailOnly: emailOnly.slice(0, 20) };
 }
 
 const MAX_ANALYTICS_NUMBERS = 16;
@@ -599,6 +620,7 @@ export interface SurfaceTurnBriefInput {
 	readonly claimedPaths?: readonly string[] | null;
 	readonly siblingSessions?: readonly SurfaceSiblingSession[] | null;
 	readonly missionId?: string | null;
+	readonly toProve?: ToProveTurn;
 	readonly appliesDirectly?: boolean;
 	readonly reviewPolicy?: SurfaceReviewPolicy;
 	readonly surfaceLessons?: readonly string[] | null;
@@ -673,13 +695,25 @@ export interface SurfaceCodingTurnBinding extends SurfaceTurnBriefInput {
 		identity: CloudNativeToolIdentity,
 	) => readonly CloudNativeTool[];
 	readonly getStagedNotePaths?: () => readonly string[];
+	readonly writeOwnSentence?: (says: string, shownWhen: string, signal: AbortSignal) => Promise<void>;
 }
+
+const SURFACE_PAGE_OPENED =
+	"## When It Is Handed In\nWhen you call coding_finish, Qorpera opens the committed website (or the folder its preview build writes) in a browser on this machine, wide and on a phone. It looks for pages that stay empty, files and links of the site that are not there, and scripts of the site that stop with an error, and tells you once what it found. It presses nothing and sends nothing, so try every button and form yourself. If the site is built, build it after your last edit.";
+
+export const surfacePageIsOpened = (
+	binding: Pick<SurfaceTurnBriefInput, "isInternalReconciliation" | "surfaceKind">,
+): boolean =>
+	!binding.isInternalReconciliation && binding.surfaceKind !== "mobile_app" && binding.surfaceKind !== "desktop_app";
 
 export const SURFACE_SESSION_REVIEW =
 	"Founders review one session at a time: Preview shows Base (the work already approved) with the open session's staged work on top, never other sessions' unapproved work unless the member combines app tracks, and they approve or discard that session as a whole.";
 
 export const SURFACE_SESSION_CLOSING =
 	"Leave the session as one coherent piece and say in your closing summary what it did as a whole: the founder judges the session by the page and that summary, not change by change.";
+
+export const PROPOSE_PRICES =
+	'Where a page sells something, its price is the one a member, the company\'s files or the shared product catalog gives, and a way of pricing that is set stays as it is. Where none is set, put a price you propose on the page, leave the catalog as it is, and say in every summary you hand in that it is a proposal and what it rests on, for example "Shows a proposed price of 49 kr. a pack": a member says yes to it before it goes live.';
 
 export const SURFACE_STAGED_CODING_INSTRUCTIONS =
 	"IMPORTANT — Surface Staged Mode: " +
@@ -697,8 +731,35 @@ export const SURFACE_STAGED_CODING_INSTRUCTIONS =
 	"When all requested deliverables are committed and verified, call coding_finish with the final headSha to stage the session as ready for review. " +
 	SURFACE_SESSION_CLOSING;
 
+const WEBSITE_LETTER_URL = "https://api.qorpera.com/functions/v1/website-letter/";
+const VISITOR_KINDS: ReadonlySet<string> = new Set(["website", "web_app", "mobile_app"]);
+
+export function surfaceVisitorsWriteSection(mailboxes: CompanyMailboxes | null | undefined): string {
+	const lines = [
+		"## When A Visitor Writes",
+		"A form that says thank you and sends nothing loses a customer nobody ever hears of. Build no contact, order, booking or sign-up form unless what a visitor sends reaches the company, and never show success before the answer says so. Press every button and send every form yourself in the browser before you finish, and name in your closing summary what you tried and what does not work yet.",
+	];
+	const [address, ...more] = mailboxes?.takesForms ?? [];
+	if (address) {
+		lines.push(
+			`This company's own mailbox takes forms, and what arrives stands in its Inbox like an email, for an agent or a member to answer. POST to \`${WEBSITE_LETTER_URL}${encodeURIComponent(address)}\` from the page, no key needed: \`fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ name, email, message }) })\`. \`email\` (required) is the visitor's address, \`subject\` is optional, and every other field, such as size or date, is added to the letter under its own name. HTTP 202 with \`{"received": true}\` means it arrived: only then say so. On anything else keep what the visitor wrote, say it was not sent, and show \`${address}\` as a mailto link. Files cannot be sent this way. To try the form without writing to the company, add \`qorpera_test: true\`: HTTP 200 with \`{"received": false, "test": true}\` means this mailbox takes letters now; 404 means it takes none, and 429 only that you tried too often: wait a minute.${more.length ? ` Other mailboxes that take forms the same way: ${more.join(", ")}.` : ""}`,
+		);
+		return lines.join("\n");
+	}
+	const [written] = mailboxes?.emailOnly ?? [];
+	lines.push(
+		written
+			? `This company's mailbox \`${written}\` gets email but takes no forms: show it as a mailto link instead of a form.`
+			: mailboxes
+				? "This company has no email address on Qorpera yet, so there is nowhere for a form to go: leave the form out, use only contact details the company has given, and say in your closing summary that an owner or admin can add a mailbox in Inbox, after which a form can be built."
+				: "Whether this company has a mailbox could not be read now: use only contact details the company has given, and say in your closing summary that a form still needs its address.",
+	);
+	return lines.join("\n");
+}
+
 // WHY: Injects global company Identity assets, Surface domain taste (brief.md), Point-to-Change DOM context, and conflict paths directly into scoped coding turns.
 export function buildSurfaceTurnBrief(binding: SurfaceTurnBriefInput): string {
+	if (binding.toProve?.kind === "stranger") return strangerBrief(binding.toProve, binding.surfaceTitle);
 	const headerLines = [`# Surface Context: ${binding.surfaceTitle} (${binding.surfaceSlug})`];
 	const repositoryKey = binding.repositoryKey?.trim();
 	const repositorySubpath = binding.repositorySubpath?.trim().replace(/^\/+|\/+$/g, "");
@@ -761,6 +822,8 @@ export function buildSurfaceTurnBrief(binding: SurfaceTurnBriefInput): string {
 					: ""),
 		);
 	}
+	if (effectiveSourceKind === "code_repo" && !binding.isInternalReconciliation && binding.appliesDirectly === false)
+		sections.push(`## Prices\n${PROPOSE_PRICES}`);
 	const isAppWorkbenchTrack =
 		!isFolderOnly &&
 		!binding.isInternalReconciliation &&
@@ -858,6 +921,13 @@ export function buildSurfaceTurnBrief(binding: SurfaceTurnBriefInput): string {
 			? `${sharedLines.join("\n")}\n\n${sharedExcerpts.join("\n\n")}`
 			: sharedLines.join("\n"),
 	);
+
+	if (
+		effectiveSourceKind === "code_repo" &&
+		!binding.isInternalReconciliation &&
+		VISITOR_KINDS.has(binding.surfaceKind ?? "")
+	)
+		sections.push(surfaceVisitorsWriteSection(binding.companyInterfaces?.mailboxes));
 
 	const brief = binding.briefMarkdown?.trim();
 	if (brief) {
@@ -1122,6 +1192,10 @@ export function buildSurfaceTurnBrief(binding: SurfaceTurnBriefInput): string {
 			}
 		}
 		sections.push(lines.join("\n"));
+	}
+
+	if (!binding.isInternalReconciliation && binding.toProve) {
+		sections.push(toProveSection(binding.toProve, effectiveSourceKind === "code_repo"));
 	}
 
 	if (!binding.isInternalReconciliation && binding.missionId) {
@@ -1452,6 +1526,7 @@ export function buildSurfaceTurnBrief(binding: SurfaceTurnBriefInput): string {
 		binding.viewAttachment ? "coding_view_attachment" : "company_read",
 	);
 	if (images) sections.push(images);
+	if (effectiveSourceKind === "code_repo" && surfacePageIsOpened(binding)) sections.push(SURFACE_PAGE_OPENED);
 
 	sections.push(`Session ID: ${binding.sessionId}`);
 

@@ -2931,6 +2931,57 @@ nobody's payer, and plans are still never pooled or rotated.
    the end, also when it uses none of it: "they get and own what they are assigned"
    (founder, 31 December).
 
+2026-12-31 amendment: the free places of a plan are filled (step 2 of "Plans that add
+up"). Migration `20261001004000`. Off for every company until an operator names it in
+`qorpera_fill_places_companies`. Plans are still never pooled or rotated.
+
+1. **The plan** is the Claude plan the owner put `cofounder-pulse` on, when that owner
+   gave the company a share of it. No other login is looked at, and what the check-in
+   starts is paid by the same login, as before. A ChatGPT plan is not filled.
+2. **The check-in** comes when a place is free, no work waits for one, the company is
+   not paused, not at rest and has computer hours, and the login can pay. It is told the
+   free places and what goes on in the company, and asked what must be true for the
+   company to win and is not proven yet. It may leave a place empty.
+3. **Interface work waits for a place.** Interface sessions the company starts itself,
+   mission tasks and Scheduled Agents included, begin only when a place is free, and so
+   does a company-wide check-in. What a member starts or asks for in a chat, also as a
+   mission, is never held back. Routines, todo workers, chats, and the runs in which an
+   agent answers a report or a conversation take places but do not wait for one. So the
+   number at work can be above the places.
+4. **It slows down** after looks that start nothing and after work that fails, up to
+   four hours. Without room it is quiet.
+5. **An interface where five finished things wait for a member** gets no new session from
+   the company. A member can still start one there, and work already begun goes on. A
+   mission counts as one thing, once it is ready to approve or has failed. The number is
+   `finished_limit`, and the founder has not decided it.
+
+2026-12-31 amendment, what must be true (step 3 of "Plans that add up", first version).
+Migration `20261001005000`. Off for every company until an operator sets
+`sentences_by` on its row in `qorpera_fill_places_companies`.
+
+1. **One list.** The company's aim and at most eight sentences that must be true for it
+   to win and that nobody has shown yet, each with what somebody does and sees when it
+   is. Only the Co-Founder's own company run writes it. Other faults go in a drawer.
+2. **One taker.** Work nobody asked for takes an entry, and one session at a time holds
+   it. What a member asks for takes none.
+3. **Three ends.** Proven, false, or with the owner; at most five wait for the owner. Only
+   a stranger proves, never an agent, also not on a member's word. The owner has no way to
+   say yes to an entry yet: until they do, it stays with them.
+4. **The stranger** is an internal session on the same Interface, paid by the login of
+   the session it tries. It is told the sentence and the commit and nothing of how it was
+   made. It can read the company folder, the maker's commits and notes included: only its
+   words forbid it. It has a machine of its own, gets no secret, reaches no company
+   database, writes in the company folder only under `code/`, and stages nothing. After a second no the
+   entry is free again, after two such rounds it is locked. A stranger nobody waits for is
+   usually stopped, and its answer never counts.
+5. **An entry is proven for the commit a stranger passed; the platform's clean move onto
+   newer work keeps it, untried.** The entry's note then says so. When a change of that
+   session otherwise comes, goes or gets another commit, the entry opens again. A stranger tries one version, never several to choose from. An agent cannot
+   go on with a session whose entry is locked, taken or off the list, and a turn stopped
+   halfway does not offer untried work as ready. A member may go on with any session.
+6. With `sentences_by` = `session` there is no common list, and each session writes its
+   own sentence once, before it hands in any work. Taking and strangers are the same.
+
 2026-10-01 amendment: a usage limit stops the run (founder decision, Sign in
 with ChatGPT choice 3). When the login paying for a run reaches its usage
 limit, that run fails and the member is told; it never moves to another login.
@@ -5377,7 +5428,7 @@ complete section 16.3's listener triggers and section 11.5's broker. Design:
    pass). Duplicates are decided after verification. Limits: per hook, a body
    of at most 256 KiB and at most 120 deliveries a minute; per company, 50
    live hooks and an hourly budget of stored deliveries and bytes (bodies and
-   headers) that operators set; and a platform switch, built off and turned on
+   headers) that operators set, counted apart for hooks and for mail; and a platform switch, built off and turned on
    at acceptance. A refused request writes nothing, and a receive never
    waits for the company row; it waits for its hook only while the hook is
    deleted.

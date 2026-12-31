@@ -1,7 +1,7 @@
 # The room a plan has for agents
 
-Status: source and tests. Step 1 of "Plans that add up": it measures, reckons and shows. Nothing reads the number to
-start or stop work. The rules are in `QORPERA-RUNTIME-CONTRACT.md` section 17, 2026-12-30 amendment.
+Status: source and tests. Step 1 of "Plans that add up": it measures, reckons and shows. What reads the
+number to start work is step 2, off by default: `RUNTIME-COMPANY-PACE.md` §7. The rules are in `QORPERA-RUNTIME-CONTRACT.md` section 17, 2026-12-30 amendment.
 
 ## 1. Switch it on for a company
 

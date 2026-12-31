@@ -246,6 +246,12 @@ DOM=$(as_session timeout 90 chromium --headless --disable-gpu --dump-dom "data:t
 	fail "chromium does not start with its sandbox as the session"
 [[ $DOM == *qorpera-session* ]] || fail "chromium does not render as the session"
 pass "headless Chromium renders as the session with its sandbox on"
+install -m 0644 "$GUEST/runtime/src/cloud-coding-page-check-script.ts" "$HOMEDIR/page-check-script.ts"
+install -m 0644 "$GUEST/page-check-proof.mjs" "$HOMEDIR/page-check-proof.mjs"
+as_session node "$HOMEDIR/page-check-proof.mjs" ||
+	fail "the page check does not hold in this Chromium"
+rm "$HOMEDIR/page-check-script.ts" "$HOMEDIR/page-check-proof.mjs"
+pass "the check that opens a website when it is handed in holds in this Chromium"
 TMUX_LIST=$(as_session bash -c 'tmux new-session -d -s proof "sleep 300" && tmux has-session -t proof && tmux list-sessions -F "#{session_name}" && tmux kill-server')
 [[ $TMUX_LIST == proof ]] || fail "tmux gave '$TMUX_LIST'"
 pass "tmux runs a session"

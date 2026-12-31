@@ -47,6 +47,7 @@ import {
 import type { CloudChatGptPlanAuth, CloudCodexSubagentChannel } from "./cloud-codex-tool-session.ts";
 import { type CloudCodingCommandGateway, cloudCodingCommandTools } from "./cloud-coding-command-tools.ts";
 import { CODING_INSPECT_IMAGE_SCHEMA } from "./cloud-coding-image-inspect.ts";
+import { createFinishPageGate, runCodingPageCheck } from "./cloud-coding-page-check.ts";
 import { CODING_MAKE_PICTURE_SCHEMA, createCodingPictureTool } from "./cloud-coding-picture-tool.ts";
 import {
 	CODING_FINISH_CONFLICT_SCHEMA,
@@ -161,7 +162,15 @@ import {
 	SURFACE_SESSION_REVIEW,
 	SURFACE_STAGED_CODING_INSTRUCTIONS,
 	type SurfaceCodingTurnBinding,
+	surfacePageIsOpened,
 } from "./cloud-surface-turn-context.ts";
+import {
+	SENTENCE_FIRST,
+	STRANGER_INSTRUCTIONS,
+	STRANGER_NOT_REPORTED,
+	strangerReported,
+	withOwnSentence,
+} from "./cloud-to-prove.ts";
 import type { CloudVoiceChannel } from "./cloud-voice-channel.ts";
 import type { CloudWakeEnvelope } from "./cloud-wake-bus.ts";
 
@@ -906,6 +915,9 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 			throw new Error("CODING_TURN_SCOPE_DIFFERS");
 		const isSurfaceWorkspace = isSurfaceWorkspaceKind(initial.workspaceKind);
 		const surfaceSession = context.surfaceSession;
+		const stranger = surfaceSession?.toProve?.kind === "stranger";
+		let strangerAnswered = false;
+		let owesSentence = surfaceSession?.toProve?.kind === "write";
 		if (isSurfaceWorkspace && !surfaceSession) throw new Error("CODING_SURFACE_SESSION_REQUIRED");
 		if (!isSurfaceWorkspace && surfaceSession && !surfaceSession.recordChange)
 			throw new Error("CODING_SURFACE_RECORD_CHANGE_REQUIRED");
@@ -1264,10 +1276,13 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 							cloudToolJsonText(toolContext.identity) !== cloudToolJsonText(initial.identity)
 						)
 							throw new Error("CODING_SUBMISSION_IDENTITY_DIFFERS");
+						if (stranger && !strangerAnswered) throw new CloudToolRefusal(STRANGER_NOT_REPORTED);
+						if (owesSentence && initial.coding.baseSha && input.headSha !== initial.coding.baseSha)
+							throw new CloudToolRefusal(SENTENCE_FIRST);
 						if (finishPreflight) {
-							const conflictFeedback = await finishPreflight(input, toolContext);
-							if (conflictFeedback !== null) {
-								return { kind: "text", value: conflictFeedback };
+							const feedback = await finishPreflight(input, toolContext);
+							if (feedback !== null) {
+								return { kind: "text", value: feedback };
 							}
 						}
 						return {
@@ -1329,18 +1344,20 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 		};
 		const instructionParts = preparedSurface
 			? [preparedSurface.instructions]
-			: surfaceSession
-				? [
-						SURFACE_BASE_INSTRUCTIONS,
-						...(turn.machine.newDisk ? [NEW_DISK] : []),
-						...(pictures ? [CODING_PICTURE_INSTRUCTIONS] : []),
-						SURFACE_STAGED_CODING_INSTRUCTIONS,
-					]
-				: [
-						INSTRUCTIONS,
-						...(turn.machine.newDisk ? [NEW_DISK] : []),
-						...(pictures ? [CODING_PICTURE_INSTRUCTIONS] : []),
-					];
+			: stranger
+				? [STRANGER_INSTRUCTIONS, ...(turn.machine.newDisk ? [NEW_DISK] : [])]
+				: surfaceSession
+					? [
+							SURFACE_BASE_INSTRUCTIONS,
+							...(turn.machine.newDisk ? [NEW_DISK] : []),
+							...(pictures ? [CODING_PICTURE_INSTRUCTIONS] : []),
+							SURFACE_STAGED_CODING_INSTRUCTIONS,
+						]
+					: [
+							INSTRUCTIONS,
+							...(turn.machine.newDisk ? [NEW_DISK] : []),
+							...(pictures ? [CODING_PICTURE_INSTRUCTIONS] : []),
+						];
 		const runtimeInstructions = instructionParts.join(" ");
 		const gateway = this.#gateway(binding);
 		const completeFolderToolOperation = this.#control.completeFolderToolOperation;
@@ -1438,6 +1455,27 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 					searchTool: [] as CloudNativeTool[],
 				};
 			}
+			if (stranger) {
+				return {
+					surfaceTools: [] as CloudNativeTool[],
+					subworktreeTools: [] as readonly CloudNativeTool[],
+					recordChangeTool: [] as CloudNativeTool[],
+					workbenchTools: surfaceSession.reportProgress
+						? [
+								createCodingReportProgressTool(surfaceSession.sessionId, {
+									reportProgress: async (sessionId, request, toolContext) => {
+										const result = await surfaceSession.reportProgress!(sessionId, request, toolContext);
+										strangerAnswered ||= strangerReported(request.checksSummary);
+										return result;
+									},
+								}),
+							]
+						: [],
+					viewAttachmentTool: [] as CloudNativeTool[],
+					pictureTool: [] as CloudNativeTool[],
+					searchTool: [] as CloudNativeTool[],
+				};
+			}
 			const repository = initial.repository!;
 			// WHY: Dry-run merge-tree in coding_finish on direct Qorpera-hosted repos so merge conflicts return to the warm coding agent instead of tearing down the turn.
 			finishPreflight =
@@ -1459,7 +1497,35 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 							return checked.conflicted ? formatCodingFinishConflictFeedback(checked) : null;
 						}
 					: undefined;
+			if (surfaceSession && surfacePageIsOpened(surfaceSession)) {
+				const pageGate = createFinishPageGate({
+					look: (headSha, operationKey, toolContext) =>
+						runCodingPageCheck({
+							machine: { scope, identity: initial.identity, operations, gateway: guarded },
+							headSha,
+							subpath: surfaceSession.repositorySubpath ?? null,
+							repositoryName: repository.name,
+							operationKey,
+							context: toolContext,
+						}),
+					checks: async (request, toolContext) =>
+						(await surfaceSession.reportProgress?.(surfaceSession.sessionId, request, toolContext))
+							?.checksSummary ?? null,
+				});
+				finishPreflight = async (input, toolContext) =>
+					typeof input.headSha === "string" && input.headSha !== initial.coding.baseSha
+						? pageGate(input.headSha, String(input.operationKey), toolContext)
+						: null;
+			}
 			let lastRecordedHeadSha: string | null = null;
+			const ownSentence = (tool: CloudNativeTool): CloudNativeTool => {
+				const write = surfaceSession?.writeOwnSentence;
+				if (!write) return tool;
+				return withOwnSentence(tool, async (says, shownWhen, writeSignal) => {
+					await write(says, shownWhen, writeSignal);
+					owesSentence = false;
+				});
+			};
 			const recordChangeTool = surfaceSession?.recordChange
 				? [
 						createCodingRecordChangeTool(
@@ -1507,6 +1573,7 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 											}
 										}
 									}
+									if (owesSentence) throw new CloudToolRefusal(SENTENCE_FIRST);
 									const result = await surfaceSession.recordChange!(targetSessionId, enriched, toolContext);
 									if (!request.optionGroup) {
 										lastRecordedHeadSha = request.commitSha;
@@ -1532,9 +1599,11 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 					: []),
 				...(surfaceSession && !surfaceSession.isInternalReconciliation && surfaceSession.reportProgress
 					? [
-							createCodingReportProgressTool(surfaceSession.sessionId, {
-								reportProgress: surfaceSession.reportProgress,
-							}),
+							ownSentence(
+								createCodingReportProgressTool(surfaceSession.sessionId, {
+									reportProgress: surfaceSession.reportProgress,
+								}),
+							),
 						]
 					: []),
 				...missionBoard,
@@ -1614,6 +1683,9 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 					/\s*This is the last turn of this run\.?$/,
 					" Do not repeat completed work.",
 				);
+			}
+			if (stranger) {
+				return `Your turn ended without coding_finish. ${STRANGER_NOT_REPORTED}${isFinalAttempt ? " This is the last turn of this run." : ""}`;
 			}
 			if (surfaceSession?.isInternalReconciliation) {
 				return `Your automatic reconciliation turn ended without coding_finish. Commit the clean combined resolution on this branch, call coding_record_change with the resolved range, and call coding_finish with the final headSha and a brief summary.${isFinalAttempt ? " This is the last turn of this run." : " Do not repeat completed work."}`;
@@ -1792,7 +1864,7 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 			surfaceTools: readonly CloudNativeTool[],
 			searchTools: readonly CloudNativeTool[],
 		) => {
-			if (isClaudeTurn && !context.subagentExecutor) return [];
+			if (stranger || (isClaudeTurn && !context.subagentExecutor)) return [];
 			const readOnly = [
 				...searchTools,
 				...surfaceTools.filter((tool) =>
@@ -1883,7 +1955,7 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 							? [
 									...surfaceTools,
 									finish,
-									...(surfaceSession?.isInternalReconciliation ? [] : [ask]),
+									...(surfaceSession?.isInternalReconciliation || stranger ? [] : [ask]),
 									...subagentTools,
 								]
 							: [
@@ -1893,7 +1965,7 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 									...pictureTool,
 									...searchTool,
 									finish,
-									...(surfaceSession?.isInternalReconciliation ? [] : [ask]),
+									...(surfaceSession?.isInternalReconciliation || stranger ? [] : [ask]),
 									...subworktreeTools,
 									...subagentTools,
 								];
@@ -2058,7 +2130,11 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 							const rawSystemNote = preparedSurface
 								? preparedSurface.claudeSystemNote
 								: [
-										surfaceSession ? CLAUDE_SURFACE_CODING_SYSTEM_NOTE : CLAUDE_CODING_SYSTEM_NOTE,
+										stranger
+											? STRANGER_INSTRUCTIONS
+											: surfaceSession
+												? CLAUDE_SURFACE_CODING_SYSTEM_NOTE
+												: CLAUDE_CODING_SYSTEM_NOTE,
 										...(turn.machine.newDisk ? [NEW_DISK] : []),
 										...(pictureTool.length > 0 ? [CODING_PICTURE_INSTRUCTIONS] : []),
 									].join("\n");
@@ -2446,7 +2522,7 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 								...commandTools,
 								...surfaceTools,
 								finish,
-								...(surfaceSession?.isInternalReconciliation ? [] : [ask]),
+								...(surfaceSession?.isInternalReconciliation || stranger ? [] : [ask]),
 								...subagentTools,
 							]
 						: [
@@ -2457,7 +2533,7 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 								...pictureTool,
 								...searchTool,
 								finish,
-								...(surfaceSession?.isInternalReconciliation ? [] : [ask]),
+								...(surfaceSession?.isInternalReconciliation || stranger ? [] : [ask]),
 								...subworktreeTools,
 								...subagentTools,
 							];

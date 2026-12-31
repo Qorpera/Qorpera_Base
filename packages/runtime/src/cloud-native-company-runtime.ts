@@ -287,6 +287,7 @@ import {
 import {
 	type CompanyInterfacesContext,
 	loadCompanyInterfacesContext,
+	parseCompanyMailboxes,
 	parseSurfaceConflictDetails,
 	parseSurfaceSiblingSessions,
 	parseSurfaceTurnOpenChanges,
@@ -302,6 +303,7 @@ import {
 	cloudInteractionEventId,
 	parseCloudAskMemberInput,
 } from "./cloud-thread-interactions.ts";
+import { type CompanyToProve, createToProveTool, parseToProveTurn } from "./cloud-to-prove.ts";
 import { CloudVoiceChannel } from "./cloud-voice-channel.ts";
 import {
 	type CloudWakeControl,
@@ -535,6 +537,7 @@ function mergeSurfaceSenses(
 	const surfaceFields = {
 		surfaces: surfaceSenses.surfaces,
 		automations: surfaceSenses.automations,
+		...(surfaceSenses.toProve ? { toProve: surfaceSenses.toProve } : {}),
 	} as unknown as Record<string, JsonValue>;
 	if (baseSenses && typeof baseSenses === "object" && !Array.isArray(baseSenses)) {
 		return { ...baseSenses, ...surfaceFields };
@@ -1367,6 +1370,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 				await connectorTools();
 				throw error;
 			});
+			const toProve = (senses as { readonly toProve?: CompanyToProve } | null | undefined)?.toProve;
 			const connectorDescriptors = await connectorTools();
 			signal.throwIfAborted();
 			const promptCacheRole = cloudWorkerToolFilter(wake).isWorker ? "worker" : context.agentKind;
@@ -2021,24 +2025,30 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 																	}),
 																]
 															: []),
-														createStartSurfaceSessionTool({
-															startSurfaceSession: (sessionRequest, toolContext) =>
-																this.#surfaceTools!.startSurfaceSession(
-																	{
-																		...sessionRequest,
-																		ownerLabel:
-																			sessionRequest.ownerLabel ??
-																			(context.agentKind === "cofounder"
-																				? "Co-Founder"
-																				: context.agent.name),
-																		...(context.agentKind !== "cofounder"
-																			? { callbackAgentId: identity.staffAgentId }
-																			: {}),
-																		parentRunId: binding.runId,
-																	},
-																	toolContext,
-																),
-														}),
+														createStartSurfaceSessionTool(
+															{
+																startSurfaceSession: (sessionRequest, toolContext) =>
+																	this.#surfaceTools!.startSurfaceSession(
+																		{
+																			...sessionRequest,
+																			ownerLabel:
+																				sessionRequest.ownerLabel ??
+																				(context.agentKind === "cofounder"
+																					? "Co-Founder"
+																					: context.agent.name),
+																			...(context.agentKind !== "cofounder"
+																				? { callbackAgentId: identity.staffAgentId }
+																				: {}),
+																			parentRunId: binding.runId,
+																		},
+																		toolContext,
+																	),
+															},
+															{ takesEntries: toProve?.by === "cofounder" },
+														),
+														...(toProve && context.agentKind === "cofounder"
+															? [createToProveTool({ binding, control: this.#paths })]
+															: []),
 														...(this.#surfaceTools.steerSurfaceSession
 															? [
 																	createSteerSurfaceSessionTool({
@@ -2509,14 +2519,21 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 		getFolder: () => CloudCompanyFolderClient,
 		signal: AbortSignal,
 	): Promise<CompanyInterfacesContext | null> {
-		let raw: unknown;
-		try {
-			raw = await this.#paths.call("qorpera_native_list_company_interfaces", { p_binding: binding }, signal);
-		} catch (error) {
-			if (signal.aborted) throw error;
-			return null;
-		}
-		return loadCompanyInterfacesContext(raw, getFolder, signal);
+		const read = async (method: "qorpera_native_list_company_interfaces" | "qorpera_list_agent_event_hooks") => {
+			try {
+				return await this.#paths.call(method, { p_binding: binding }, signal);
+			} catch (error) {
+				if (signal.aborted) throw error;
+				return null;
+			}
+		};
+		const [context, hooks] = await Promise.all([
+			read("qorpera_native_list_company_interfaces").then((raw) =>
+				loadCompanyInterfacesContext(raw, getFolder, signal),
+			),
+			read("qorpera_list_agent_event_hooks"),
+		]);
+		return context && { ...context, mailboxes: parseCompanyMailboxes(hooks) };
 	}
 
 	async #loadSurfaceCodingBinding(
@@ -2547,6 +2564,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 			throw new Error("Surface coding turn payload could not be loaded");
 		}
 		const parsedTurn = parseSurfaceSessionTurnPayload(sessionTurnRaw, surfaceSlug);
+		const toProveTurn = parseToProveTurn(sessionTurnRaw.toProve);
 		const {
 			surfaceTitle,
 			conflictPaths,
@@ -2681,7 +2699,27 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 			...(claimedPaths.length > 0 ? { claimedPaths } : {}),
 			...(siblingSessions.length > 0 ? { siblingSessions } : {}),
 			...(missionId ? { missionId } : {}),
-			appliesDirectly: sessionTurnRaw.appliesDirectly === true,
+			...(toProveTurn ? { toProve: toProveTurn } : {}),
+			...(toProveTurn?.kind === "write"
+				? {
+						writeOwnSentence: async (says: string, shownWhen: string, writeSignal: AbortSignal) => {
+							await this.#paths.call(
+								"qorpera_native_to_prove_own",
+								{
+									p_profile_id: identity.companyId,
+									p_session_id: sessionId,
+									p_lease_token: leaseToken,
+									p_says: says,
+									p_shown_when: shownWhen,
+								},
+								writeSignal,
+							);
+						},
+					}
+				: {}),
+			...(typeof sessionTurnRaw.appliesDirectly === "boolean"
+				? { appliesDirectly: sessionTurnRaw.appliesDirectly }
+				: {}),
 			...(surfaceLessons.length > 0 ? { surfaceLessons } : {}),
 			...(institutionalMemory.playbookMarkdown
 				? { surfacePlaybookMarkdown: institutionalMemory.playbookMarkdown }
@@ -2852,7 +2890,9 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 			...(claimedPaths.length > 0 ? { claimedPaths } : {}),
 			...(siblingSessions.length > 0 ? { siblingSessions } : {}),
 			...(missionId ? { missionId } : {}),
-			appliesDirectly: sessionTurnRaw.appliesDirectly === true,
+			...(typeof sessionTurnRaw.appliesDirectly === "boolean"
+				? { appliesDirectly: sessionTurnRaw.appliesDirectly }
+				: {}),
 			...(surfaceLessons.length > 0 ? { surfaceLessons } : {}),
 			...(institutionalMemory.playbookMarkdown
 				? { surfacePlaybookMarkdown: institutionalMemory.playbookMarkdown }
