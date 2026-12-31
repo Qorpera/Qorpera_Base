@@ -1519,7 +1519,7 @@ describe("hub round 3: pick a company, or start one from an idea", () => {
 		expect(terms().hidden).toBe(true);
 		hub.store.set({ loading: false, loaded: true, profiles: [] });
 		expect(terms().hidden).toBe(false);
-		expect(terms().textContent).toContain("You need your own ChatGPT subscription");
+		expect(terms().textContent).toContain("To start a company you need your own ChatGPT subscription");
 		expect(terms().textContent).toContain("10% of the first 100,000 kr of sales");
 		hub.store.set({ profiles: [profileA] });
 		expect(terms().hidden).toBe(true);

@@ -783,8 +783,8 @@ details > summary { cursor: default; font-weight: 600; margin: 8px 0; }
 	position: relative; z-index: 2; width: 100%; max-width: 680px; margin: auto; display: flex; flex-direction: column;
 	align-items: center; text-align: center; padding: 28px 0 18vh;
 }
-.hero-name-field, .hero-box, .hero-starter-hints { transition: opacity 0.35s ease, transform 0.5s cubic-bezier(0.65, 0, 0.35, 1); }
-.hero.is-leaving .hero-name-field, .hero.is-leaving .hero-box, .hero.is-leaving .hero-starter-hints {
+.hero-name-field, .hero-box, .hero-starter-hints, .hero-terms { transition: opacity 0.35s ease, transform 0.5s cubic-bezier(0.65, 0, 0.35, 1); }
+.hero.is-leaving .hero-name-field, .hero.is-leaving .hero-box, .hero.is-leaving .hero-starter-hints, .hero.is-leaving .hero-terms {
 	opacity: 0; transform: translateY(-22px) scale(0.97); pointer-events: none;
 }
 .hero-name-field { display: flex; flex-direction: column; align-items: center; gap: 10px; width: 100%; max-width: 480px; }
@@ -833,7 +833,7 @@ textarea.hero-idea:focus-visible { outline: none; }
 .start-arriving .main { animation: start-main-in 0.6s cubic-bezier(0.3, 1.25, 0.5, 1) 0.45s both; }
 @media (prefers-reduced-motion: reduce) {
 	.start-arriving .rail, .start-arriving .main { animation: none; }
-	.hero-name-field, .hero-box, .hero-starter-hints { transition: none; }
+	.hero-name-field, .hero-box, .hero-starter-hints, .hero-terms { transition: none; }
 }
 .hero-row { display: flex; align-items: center; gap: 10px; }
 .hero-invite {

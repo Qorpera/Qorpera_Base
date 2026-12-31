@@ -273,7 +273,7 @@ class NewCompanyView {
 		}
 		this.#terms.hidden = !state.loaded || state.profiles.length > 0;
 		this.#terms.textContent = t(
-			"You need your own ChatGPT subscription; it pays for the agents' work. Qorpera is free until the company sells. Then Qorpera gets 10% of the first 100,000 kr of sales each month, and less of the rest.",
+			"To start a company you need your own ChatGPT subscription; it pays for the agents' work. Qorpera is free until the company sells. Then Qorpera gets 10% of the first 100,000 kr of sales each month, and less of the rest.",
 		);
 		this.#go.disabled = busy || paused;
 		this.#invite.disabled = busy || paused;

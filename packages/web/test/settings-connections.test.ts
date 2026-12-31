@@ -1529,8 +1529,8 @@ describe("Continue with ChatGPT (offered only while the company may use plan log
 		expect(view.el.querySelector(".connection-provider-picker")?.textContent).toContain(OPENAI);
 		expect(choice()).toBeUndefined();
 	});
-	it("lets the founding table's one button go straight to ChatGPT, or ask when there are two ways in", async () => {
-		const straight = await signInSetup(false, { offered: ["openai"], items: [] });
+	it("goes straight to ChatGPT where that is the one way in, and asks where there may be two", async () => {
+		const straight = await signInSetup(false, { plan: null, offered: ["openai"], items: [] });
 		const button = view.el.querySelector<HTMLButtonElement>(".connection-add")!;
 		expect(button.textContent).toBe("Add ChatGPT subscription");
 		expect(button.hasAttribute("aria-expanded")).toBe(false);
@@ -1539,6 +1539,7 @@ describe("Continue with ChatGPT (offered only while the company may use plan log
 		expect(vi.mocked(straight.client.beginProviderLogin).mock.calls[0]![0].provider).toBe("openai");
 		view.dispose();
 		const both = await signInSetup(true, { offered: ["openai"], items: [] });
+		expect(view.el.querySelector(".connection-add")?.textContent).toBe("Add account");
 		await openAdd();
 		expect(both.client.beginProviderLogin).not.toHaveBeenCalled();
 		expect(choice()).toBeDefined();

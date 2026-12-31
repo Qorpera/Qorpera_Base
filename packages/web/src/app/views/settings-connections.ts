@@ -812,22 +812,6 @@ export class ConnectionsView {
 			}
 		}
 	}
-	#toggleProviders(): void {
-		this.#adding = !this.#adding;
-		if (this.#adding) void this.#checkPlan();
-		this.#draw();
-		this.el
-			.querySelector<HTMLButtonElement>(
-				this.#adding ? ".connection-provider-picker button:not(:disabled)" : ".connection-add",
-			)
-			?.focus();
-	}
-	async #connectOnlyProvider(): Promise<void> {
-		await this.#checkPlan();
-		if (this.#lifetime.signal.aborted) return;
-		if (this.#planAvailable) this.#toggleProviders();
-		else await this.#connect("openai");
-	}
 	async #connect(provider: Provider): Promise<void> {
 		const begin = this.#begin;
 		const attempts = this.#attempts,
@@ -2300,7 +2284,7 @@ export class ConnectionsView {
 		refresh.dataset.focusKey = "refresh";
 		const openai = this.#attempts.get("openai");
 		const straightToChatGpt =
-			!keyOffered && !this.#planAvailable && this.#offered.length === 1 && this.#offered[0]?.id === "openai";
+			!keyOffered && !this.#plan && this.#offered.length === 1 && this.#offered[0]?.id === "openai";
 		const add = accountWide
 			? button(t("Add ChatGPT subscription"), () => void this.#connect("openai"), {
 					disabled: this.#loading || !canConnect || Boolean(openai?.starting || openai?.login),
@@ -2309,10 +2293,17 @@ export class ConnectionsView {
 					straightToChatGpt ? t("Add ChatGPT subscription") : t("Add account"),
 					() => {
 						if (straightToChatGpt) {
-							void this.#connectOnlyProvider();
+							void this.#connect("openai");
 							return;
 						}
-						this.#toggleProviders();
+						this.#adding = !this.#adding;
+						if (this.#adding) void this.#checkPlan();
+						this.#draw();
+						this.el
+							.querySelector<HTMLButtonElement>(
+								this.#adding ? ".connection-provider-picker button:not(:disabled)" : ".connection-add",
+							)
+							?.focus();
 					},
 					{
 						disabled:

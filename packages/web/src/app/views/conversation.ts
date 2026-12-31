@@ -202,6 +202,7 @@ function cachedTranscriptItemJson(item: TranscriptItem): string {
 /* How often the thread re-reads its coding sessions while one is still going: the
  * pill's figures follow them. Nothing is read once they all settled. */
 const FIRST_WORDS_WAIT_MS = 5_000;
+const GETTING_STARTED_MS = 10 * 60_000;
 
 // Popup dismissal lasts for this company controller, including conversation navigation.
 // It does not settle or discard work whose outcome still needs review.
@@ -3052,12 +3053,15 @@ export class ConversationView {
 			!room && this.#working && !conversation.loading
 				? this.#company.activityFor(session?.staffAgentId)?.runId
 				: undefined;
-		const gettingStarted = conversation.pending.some(
-			(input) => input.kind === "kickoff" && input.status !== "failed",
-		);
 		const computerShown = this.#panel !== undefined && this.#computerSlot.contains(this.#panel.el);
 		const clock = this.#clock();
 		const nowMs = Date.now();
+		const gettingStarted = conversation.pending.some(
+			(input) =>
+				input.kind === "kickoff" &&
+				input.status !== "failed" &&
+				nowMs - Date.parse(input.createdAt) < GETTING_STARTED_MS,
+		);
 		const prevSnap = this.#messagesSnap;
 		if (
 			prevSnap !== undefined &&
