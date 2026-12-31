@@ -1,17 +1,18 @@
 set local lock_timeout = '3s';
 
 create table public.qorpera_login_outcomes (
-	login uuid primary key,
+	id bigint generated always as identity primary key,
+	login uuid not null,
 	owner_user_id uuid not null references auth.users(id) on delete cascade,
-	refused_at timestamptz,
 	refusal text,
-	worked_at timestamptz,
-	check ((refused_at is null) = (refusal is null))
+	at timestamptz not null
 );
+create index qorpera_login_outcomes_last on public.qorpera_login_outcomes(login, (refusal is null), at desc);
 alter table public.qorpera_login_outcomes enable row level security;
 revoke all on public.qorpera_login_outcomes from public, anon, authenticated, service_role;
 comment on table public.qorpera_login_outcomes is
-	'20261001506000: when the provider last refused a run because of the login that paid, and when a run on it last ended well. '
+	'20261001506000: how the last runs on a login ended: refused by the provider because of the login that paid, or well '
+	'(no refusal). Only the latest of each counts. Rows are added, never changed, so that no run waits for another to end. '
 	'A refusal of a model says nothing about the login and is not kept here.';
 
 create function public.qorpera_connection_login(p_connection_id uuid)
@@ -28,27 +29,28 @@ returns text language sql stable security definer set search_path = '' as $$
 	where refused.name not in ('model_not_allowed', 'key_no_access')
 $$;
 
+create function public.qorpera_login_last(p_login uuid, p_well boolean)
+returns timestamptz language sql stable security definer set search_path = '' as $$
+	select max(told.at) from public.qorpera_login_outcomes as told where told.login = p_login and (told.refusal is null) = p_well
+$$;
+
 create function public.qorpera_fill_login_outcomes(p_from timestamptz)
 returns void language sql security definer set search_path = '' as $$
-	with paid as materialized (
-		select connection.id, connection.owner_user_id, public.qorpera_connection_login(connection.id) as login
-		from public.qorpera_provider_connections as connection where connection.owner_user_id is not null
-	), ended as (
-		select paid.login, paid.owner_user_id, job.status, job.finished_at,
-			case when job.status = 'failed' then public.qorpera_login_refusal(run.id) end as refusal
+	with ended as materialized (
+		select sponsor.provider_connection_id, job.finished_at, case when job.status = 'failed' then public.qorpera_login_refusal(run.id) end as refusal,
+			job.status = 'completed' as well
 		from public.qorpera_runner_jobs as job
 		join public.qorpera_execution_runs as run on run.id = job.run_id
 		join public.qorpera_execution_sponsor_versions as sponsor on sponsor.binding_id = run.sponsor_binding_id and sponsor.version = run.sponsor_version
-		join paid on paid.id = sponsor.provider_connection_id
 		where job.status in ('completed', 'failed') and job.finished_at >= p_from
+	), last as materialized (
+		select distinct on (ended.provider_connection_id, ended.well) ended.* from ended where ended.well or ended.refusal is not null
+		order by ended.provider_connection_id, ended.well, ended.finished_at desc
 	)
-	insert into public.qorpera_login_outcomes as told (login, owner_user_id, refused_at, refusal, worked_at)
-	select ended.login, (array_agg(ended.owner_user_id))[1], max(ended.finished_at) filter (where ended.refusal is not null),
-		(array_agg(ended.refusal order by ended.finished_at desc) filter (where ended.refusal is not null))[1],
-		max(ended.finished_at) filter (where ended.status = 'completed')
-	from ended where ended.status = 'completed' or ended.refusal is not null group by ended.login
-	on conflict (login) do update set refused_at = greatest(told.refused_at, excluded.refused_at),
-		refusal = coalesce(excluded.refusal, told.refusal), worked_at = greatest(told.worked_at, excluded.worked_at)
+	insert into public.qorpera_login_outcomes(login, owner_user_id, refusal, at)
+	select public.qorpera_connection_login(connection.id), connection.owner_user_id, last.refusal, last.finished_at
+	from last join public.qorpera_provider_connections as connection on connection.id = last.provider_connection_id
+		and connection.owner_user_id is not null
 $$;
 -- WHY: filled before the check-ins are locked below, since reading every run takes a while; the runs that end meanwhile are read last.
 select public.qorpera_fill_login_outcomes('-infinity');
@@ -81,20 +83,25 @@ create trigger qorpera_surface_automation_turned_off before update of enabled on
 	for each row execute function public.qorpera_surface_automation_turned_off();
 
 create function public.qorpera_note_login_outcome(p_run_id uuid, p_status text)
-returns void language plpgsql security definer set search_path = '' set lock_timeout = '1s' as $$
-declare v_refusal text := case when p_status <> 'completed' then public.qorpera_login_refusal(p_run_id) end;
+returns void language plpgsql security definer set search_path = '' as $$
+declare
+	v_refusal text;
+	v_told public.qorpera_login_outcomes%rowtype;
 begin
-	if p_status <> 'completed' and v_refusal is null then return; end if;
-	insert into public.qorpera_login_outcomes as told (login, owner_user_id, refused_at, refusal, worked_at)
-	select public.qorpera_connection_login(connection.id), connection.owner_user_id, case when v_refusal is not null then ended.at end, v_refusal,
-		case when v_refusal is null then ended.at end
+	if p_status <> 'completed' then
+		v_refusal := public.qorpera_login_refusal(p_run_id);
+		if v_refusal is null then return; end if;
+	end if;
+	insert into public.qorpera_login_outcomes(login, owner_user_id, refusal, at)
+	select public.qorpera_connection_login(connection.id), connection.owner_user_id, v_refusal, coalesce(job.finished_at, clock_timestamp())
 	from public.qorpera_execution_runs as run
 	join public.qorpera_runner_jobs as job on job.id = run.job_id
 	join public.qorpera_execution_sponsor_versions as sponsor on sponsor.binding_id = run.sponsor_binding_id and sponsor.version = run.sponsor_version
 	join public.qorpera_provider_connections as connection on connection.id = sponsor.provider_connection_id and connection.owner_user_id is not null
-	cross join lateral (select coalesce(job.finished_at, clock_timestamp()) as at) as ended where run.id = p_run_id
-	on conflict (login) do update set refused_at = greatest(told.refused_at, excluded.refused_at),
-		refusal = coalesce(excluded.refusal, told.refusal), worked_at = greatest(told.worked_at, excluded.worked_at);
+	where run.id = p_run_id returning * into v_told;
+	delete from public.qorpera_login_outcomes where id in (select older.id from public.qorpera_login_outcomes as older
+		where older.login = v_told.login and (older.refusal is null) = (v_told.refusal is null) and older.at <= v_told.at and older.id <> v_told.id
+		for update skip locked);
 exception when others then
 	-- WHY: a run must always be able to end, even when what it says about its login cannot be written.
 	raise warning '20261001506000: what run % says about its login was not kept: % (%)', p_run_id, sqlerrm, sqlstate;
@@ -109,13 +116,12 @@ $$;
 create function public.qorpera_login_proved_at(p_login uuid)
 returns timestamptz language sql stable security definer set search_path = '' as $$
 	select greatest(public.qorpera_login_signed_in_at(p_login),
-		(select told.worked_at from public.qorpera_login_outcomes as told where told.login = p_login))
+		public.qorpera_login_last(p_login, true))
 $$;
 
 create function public.qorpera_login_refused(p_login uuid)
 returns boolean language sql stable security definer set search_path = '' as $$
-	select coalesce((select told.refused_at > coalesce(public.qorpera_login_proved_at(p_login), '-infinity')
-		from public.qorpera_login_outcomes as told where told.login = p_login), false)
+	select coalesce(public.qorpera_login_last(p_login, false) > coalesce(public.qorpera_login_proved_at(p_login), '-infinity'), false)
 $$;
 
 create function public.qorpera_login_accepted(p_login uuid, p_connection_id uuid)
@@ -189,14 +195,15 @@ begin
 	if coalesce(v_routine.provider_refusals, 0) = 0 or p_login is null
 		or public.qorpera_connection_login(v_routine.provider_refused_connection_id) is distinct from p_login then stands := false; return; end if;
 	refusal := v_routine.provider_refusal;
-	select run.* into v_run from public.qorpera_wake_occurrences as wake
-	join public.qorpera_execution_runs as run on run.id = wake.run_id
-	join public.qorpera_runner_jobs as job on job.id = run.job_id and job.status = 'failed'
-	where wake.routine_id = v_routine.id and public.qorpera_run_provider_refusal(run.id) is not null order by job.finished_at desc limit 1;
+	select failed.* into v_run from (select run.* from public.qorpera_wake_occurrences as wake
+		join public.qorpera_execution_runs as run on run.id = wake.run_id
+		join public.qorpera_runner_jobs as job on job.id = run.job_id and job.status = 'failed'
+		where wake.routine_id = v_routine.id order by job.finished_at desc nulls last offset 0) as failed
+	where public.qorpera_run_provider_refusal(failed.id) is not null limit 1;
 	select job.finished_at into v_at from public.qorpera_runner_jobs as job where job.id = v_run.job_id;
 	v_at := coalesce(v_at, v_routine.provider_refused_since);
 	if refusal not in ('model_not_allowed', 'key_no_access') then
-		stands := greatest(v_at, (select told.refused_at from public.qorpera_login_outcomes as told where told.login = p_login))
+		stands := greatest(v_at, public.qorpera_login_last(p_login, false))
 			> coalesce(public.qorpera_login_proved_at(p_login), '-infinity');
 		return;
 	end if;
@@ -321,11 +328,10 @@ begin
 		cross join lateral public.qorpera_member_working_logins(companies.profile_id, v_user) as offer
 	), logins as (
 		select rows.login, (array_agg(rows.connection_id order by rows.stopped desc, rows.automation_id))[1] as connection_id,
-			case when bool_or(rows.trouble = 'no_login') then 'no_login' when bool_or(rows.trouble = 'signed_out') then 'signed_out'
-				when bool_or(rows.trouble = 'used_up') then 'used_up' when bool_or(rows.trouble = 'refused') then 'refused' else 'works_again' end as trouble,
+			rows.trouble,
 			(array_agg(rows.refusal order by rows.times desc nulls last))[1] as refusal, max(rows.times) as times, max(rows.until) as until,
 			rows.model, bool_or(rows.stopped) as stopped, min(rows.mark) filter (where not rows.stopped) as mark
-		from rows group by rows.login, rows.model
+		from rows group by rows.login, rows.model, rows.trouble
 	)
 	select jsonb_build_object('schema', 'qorpera.login-troubles/v1', 'logins', coalesce(jsonb_agg(
 		public.qorpera_login_json(logins.login, logins.connection_id) || jsonb_build_object('trouble', logins.trouble, 'refusal', logins.refusal, 'model', logins.model,
@@ -337,8 +343,8 @@ begin
 							and (offers.login is distinct from rows.login or rows.trouble = 'works_again')), '[]'::jsonb))
 					order by rows.stopped desc, rows.company, rows.title, rows.automation_id)
 				from rows join public.qorpera_surface_automations as automation on automation.id = rows.automation_id
-				where rows.login is not distinct from logins.login and rows.model is not distinct from logins.model))
-		order by logins.stopped desc, logins.login, logins.model), '[]'::jsonb))
+				where rows.login is not distinct from logins.login and rows.model is not distinct from logins.model
+					and rows.trouble = logins.trouble)) order by logins.stopped desc, logins.login, logins.trouble, logins.model), '[]'::jsonb))
 	from logins where logins.stopped or not exists (select 1 from public.qorpera_login_troubles_left as answered
 		where answered.user_id = v_user and answered.login = logins.login and answered.mark = logins.mark));
 end $$;
@@ -417,7 +423,7 @@ begin
 		where rows.login is not distinct from p_login and rows.stopped and rows.automation_id = any(p_automation_ids));
 	insert into public.qorpera_login_troubles_left(user_id, login, mark)
 	select v_user, p_login, min(rows.mark) from public.qorpera_login_troubles(v_user) as rows where rows.login = p_login and not rows.stopped
-	group by rows.model having bool_or(rows.automation_id = any(p_automation_ids)) on conflict do nothing;
+	group by rows.model, rows.trouble having bool_or(rows.automation_id = any(p_automation_ids)) on conflict do nothing;
 	update public.qorpera_surface_automations set enabled = false, status = 'paused', next_run_at = null, turned_off_by = v_user,
 		updated_at = clock_timestamp() where id = any(v_stopped);
 	update public.qorpera_cloud_routines set status = 'paused', pause_reason = 'member', updated_at = clock_timestamp()
@@ -459,7 +465,7 @@ begin
 		execute replace(v_definition, v_patches[v_i][2], v_patches[v_i][3]);
 	end loop;
 	foreach v_function in array array['public.qorpera_surface_automation_turned_off()', 'public.qorpera_connection_login(uuid)',
-		'public.qorpera_note_login_outcome(uuid,text)', 'public.qorpera_login_proved_at(uuid)', 'public.qorpera_login_refusal(uuid)',
+		'public.qorpera_note_login_outcome(uuid,text)', 'public.qorpera_login_proved_at(uuid)', 'public.qorpera_login_refusal(uuid)', 'public.qorpera_login_last(uuid,boolean)',
 		'public.qorpera_fill_login_outcomes(timestamptz)', 'public.qorpera_login_signed_in_at(uuid)',
 		'public.qorpera_check_in_refusal(public.qorpera_surface_automations,uuid)', 'public.qorpera_login_refused(uuid)',
 		'public.qorpera_login_accepted(uuid,uuid)', 'public.qorpera_login_json(uuid,uuid)',

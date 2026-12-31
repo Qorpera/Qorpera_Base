@@ -1588,7 +1588,7 @@ that names them is void.
     `key_no_access` speak of a model, not of the login: they are judged for the check-in alone, `model` names the one
     refused, and they stand until that check-in runs well, has another model, or its login is signed in afresh. Its own
     login is no offer meanwhile. `works_again` with a `model` means that another one is chosen now. One login can have
-    several entries, one for each refused model.
+    several entries, one for each trouble and refused model, so that what an entry says is true of all its automations.
   - `qorpera_continue_check_ins(p_automation_ids, p_login, p_paid_by_the_use default false)`: puts at most 100 of those on
     that offer and switches them on, due at once where they had stopped. It answers the list as it is then, with
     `continued`: the ids that moved. Without `p_paid_by_the_use` an API key is 22023: say that Anthropic bills for it. One

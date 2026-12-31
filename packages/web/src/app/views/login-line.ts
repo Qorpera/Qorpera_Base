@@ -8,7 +8,7 @@ import { t } from "../../ui/preferences.ts";
 const REFRESH_MS = 60_000;
 const NAMES_SHOWN = 3;
 
-const keyOf = (trouble: LoginTrouble): string => `${trouble.login ?? "none"}:${trouble.model ?? ""}`;
+const keyOf = (trouble: LoginTrouble): string => `${trouble.login ?? "none"}:${trouble.trouble}:${trouble.model ?? ""}`;
 const providerName = (login: NamedLogin): string => (login.provider === "chatgpt" ? "ChatGPT" : "Claude");
 
 function companies(checkIns: readonly HeldCheckIn[]): readonly string[] {
@@ -288,7 +288,7 @@ export class LoginLine {
 						? t("Continue all on {name}", { name })
 						: t("Continue {count} on {name}", { count, name });
 		const el = button(label, () => this.#continueOn(trouble, choice), { small: true, primary });
-		el.dataset.action = `${all ? "all" : choice.automationIds[0]}:${login.login}`;
+		el.dataset.action = `${keyOf(trouble)}/${all ? "all" : choice.automationIds[0]}:${login.login}`;
 		return el;
 	}
 
@@ -299,9 +299,13 @@ export class LoginLine {
 		const others = offered.filter((choice) => choice !== plan);
 		const stopped = trouble.checkIns.some((item) => item.stopped);
 		const settings = button(t("Settings"), () => this.#openSubscriptions(), { small: true, primary: !plan });
-		settings.dataset.action = "settings";
+		settings.dataset.action = `${keyOf(trouble)}/settings`;
 		const plain = (label: string, action: string, onclick: () => void) =>
-			h("button", { type: "button", class: "login-line-plain", "data-action": action, onclick }, label);
+			h(
+				"button",
+				{ type: "button", class: "login-line-plain", "data-action": `${keyOf(trouble)}/${action}`, onclick },
+				label,
+			);
 		const each = plain(open ? t("Show less") : t("Show each"), "each", () => {
 			if (open) this.#open.delete(keyOf(trouble));
 			else this.#open.add(keyOf(trouble));

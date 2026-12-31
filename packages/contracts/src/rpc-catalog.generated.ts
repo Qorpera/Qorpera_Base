@@ -11,8 +11,8 @@ export interface RpcCatalogEntry {
 export const RPC_CATALOG_META = {
 	migrationCount: 1033,
 	lastMigration: "20261001506000_a_refused_login_says_so.sql",
-	migrationsSha256: "56715ce63e1e9499c7af537abfe97534fc13728baa41244bc9e5e957810f0f29",
-	rpcCount: 3452,
+	migrationsSha256: "6d256f955e2f5629d0d5939acebc4c6f664b30f6070c36d835716dfff206a81e",
+	rpcCount: 3453,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -1807,6 +1807,7 @@ export const RPC_CATALOG = {
 	qorpera_login_accepted: { overloads: [{ r: ["p_login","p_connection_id"], o: [] }], roles: [] },
 	qorpera_login_identity_releasing: { overloads: [{ r: ["p_profile_id","p_compute_identity_id","p_allocation_id"], o: [] }], roles: ["service_role"] },
 	qorpera_login_json: { overloads: [{ r: ["p_login","p_connection_id"], o: [] }], roles: [] },
+	qorpera_login_last: { overloads: [{ r: ["p_login","p_well"], o: [] }], roles: [] },
 	qorpera_login_proved_at: { overloads: [{ r: ["p_login"], o: [] }], roles: [] },
 	qorpera_login_refusal: { overloads: [{ r: ["p_run_id"], o: [] }], roles: [] },
 	qorpera_login_refused: { overloads: [{ r: ["p_login"], o: [] }], roles: [] },

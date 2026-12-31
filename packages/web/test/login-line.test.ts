@@ -267,6 +267,37 @@ describe("the line about a login", () => {
 		expect(early.client.leaveOff).toHaveBeenCalledExactlyOnceWith([id(11)], id(1), expect.anything());
 	});
 
+	it("keeps the keyboard on the line that was pressed, and on none when that line is gone", async () => {
+		const first = refused();
+		const second = refused({
+			refusal: "model_not_allowed",
+			model: "claude-opus-5-6",
+			checkIns: [held(21, "Delta", true), held(22, "Epsilon", true)],
+		});
+		const { client, view, press } = setup([first, second]);
+		await vi.advanceTimersByTimeAsync(0);
+		await press("Show each");
+		await press("Show each");
+		const line = () => view.el.querySelectorAll<HTMLElement>(".login-line")[1]!;
+		const paid = () =>
+			[...line().querySelectorAll("button")].find((item) => item.textContent === "Continue all on your API key")!;
+		client.continueOn.mockResolvedValueOnce({ troubles: [first, second], continued: [id(21)] });
+		paid().focus();
+		paid().click();
+		expect(document.activeElement).toBe(paid());
+		await vi.advanceTimersByTimeAsync(0);
+		expect(document.activeElement).toBe(paid());
+		client.continueOn.mockResolvedValueOnce({ troubles: [first], continued: [id(21), id(22)] });
+		(document.activeElement as HTMLButtonElement).click();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(client.continueOn.mock.calls.map(([ids, login]) => [ids, login])).toEqual([
+			[[id(21), id(22)], key],
+			[[id(21), id(22)], key],
+		]);
+		expect(view.el.querySelectorAll(".login-line")).toHaveLength(1);
+		expect(document.activeElement).toBe(document.body);
+	});
+
 	it("says when a press did not work, and lets the member try again", async () => {
 		const { client, view, press } = setup([refused()]);
 		await vi.advanceTimersByTimeAsync(0);
