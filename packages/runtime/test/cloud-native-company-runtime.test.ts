@@ -5048,7 +5048,7 @@ describe("Gemini 4 Neon conversation runs", () => {
 	);
 
 	it.each([
-		["hej.holm@mail.example.test", "/functions/v1/event-intake/letter/hej.holm%40mail.example.test"],
+		["hej.holm@mail.example.test", "/functions/v1/website-letter/hej.holm%40mail.example.test"],
 		["unread", "Whether this company has a mailbox could not be read now"],
 	])("tells a session that builds a website where a form can write (%s)", async (mailbox, told) => {
 		websiteMailbox = mailbox;
