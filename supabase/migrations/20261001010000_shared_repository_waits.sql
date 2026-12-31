@@ -25,6 +25,37 @@ comment on function public.qorpera_surface_lock_repositories(uuid, text[]) is
 	'20261001010000: the lock of a company''s repositories, the one a coding session''s start takes too. Whoever makes an Interface '
 	'wait or binds it takes it before any row of an Interface, its sessions or its jobs.';
 
+create function public.qorpera_surface_lock_its_repositories(p_profile_id uuid, p_surface_id uuid, variadic p_keys text[] default '{}') returns void
+language plpgsql set search_path = '' as $$
+declare v_key text;
+begin
+	for v_try in 1 .. 2 loop
+		select repository_key into v_key from public.qorpera_surfaces where id = p_surface_id;
+		begin
+			perform public.qorpera_surface_lock_repositories(p_profile_id, variadic p_keys || v_key);
+			if v_key is not distinct from (select repository_key from public.qorpera_surfaces where id = p_surface_id) then return; end if;
+			raise exception 'This Interface has just moved to another repository. Try again.' using errcode = '40001';
+		exception when serialization_failure then
+			if v_try = 2 then raise; end if;
+		end;
+	end loop;
+end $$;
+comment on function public.qorpera_surface_lock_its_repositories(uuid, uuid, text[]) is
+	'20261001010000: the locks of the given repositories and of the one an Interface uses now. When it moved while this waited, the '
+	'locks are let go and taken once more.';
+
+create function public.qorpera_surface_lock_siblings(p_profile_id uuid, p_surface_id uuid, p_key text) returns void
+language plpgsql set search_path = '' as $$
+begin
+	perform 1 from public.qorpera_surfaces as other
+	where other.profile_id = p_profile_id and other.id <> p_surface_id and other.source_kind = 'code_repo'
+		and public.qorpera_surface_repository_of(other.repository_key) = public.qorpera_surface_repository_of(p_key)
+		and other.status <> 'archived' and other.applies_directly
+	order by other.id for no key update;
+end $$;
+comment on function public.qorpera_surface_lock_siblings(uuid, uuid, text) is
+	'20261001010000: the rows that begin to wait with an Interface, taken before the row of the repository, as a landing takes its own.';
+
 create or replace function public.qorpera_surface_decide_yes() returns trigger
 language plpgsql security definer set search_path = '' as $$
 declare
@@ -42,6 +73,8 @@ begin
 			where other.profile_id = new.profile_id and other.id <> new.id and other.source_kind = 'code_repo'
 				and public.qorpera_surface_repository_of(other.repository_key) = v_repository
 				and other.status <> 'archived' and not other.applies_directly);
+		if not new.applies_directly then
+			perform public.qorpera_surface_lock_siblings(new.profile_id, new.id, v_repository); end if;
 	end if;
 	return new;
 end $$;
@@ -74,6 +107,7 @@ where surface.applies_directly and surface.source_kind = 'code_repo' and surface
 		and other.status <> 'archived' and not other.applies_directly);
 
 revoke all on function public.qorpera_surface_repository_of(text), public.qorpera_surface_lock_repositories(uuid, text[]),
+	public.qorpera_surface_lock_its_repositories(uuid, uuid, text[]), public.qorpera_surface_lock_siblings(uuid, uuid, text),
 	public.qorpera_surface_share_yes()
 	from public, anon, authenticated, service_role, qorpera_secret_broker;
 
@@ -89,28 +123,38 @@ $new$			if ((coalesce((v_job.payload ->> 'autoPublish')::boolean, false)
 							join public.qorpera_surface_sessions as author on author.id = change.session_id
 							where change.id = any(v_change_ids) and author.applies_directly)))
 $new$],
+		array['public.qorpera_surface_complete_merge(uuid,text,text,text,uuid,text[],text,jsonb,uuid)',
+$old$				if v_rec.id is not null and v_rec.status in ('queued', 'running')
+					and v_direct_apply_job and v_surface.source_kind = 'code_repo' then
+					update public.qorpera_surface_reconciliations
+					set auto_publish_after = true, updated_at = clock_timestamp()
+					where id = v_rec.id;
+				end if;
+$old$, ''],
 		array['public.qorpera_bind_surface_repository(uuid,text,text,text)',
 			E'\tperform 1\n\tfrom public.qorpera_surface_jobs j\n',
-			E'\tperform public.qorpera_surface_lock_repositories(v_profile_id, v_repo_key,\n'
-			'\t\t(select repository_key from public.qorpera_surfaces where id = p_surface_id));\n'
+			E'\tperform public.qorpera_surface_lock_its_repositories(v_profile_id, p_surface_id, v_repo_key);\n'
 			'\n\tperform 1\n\tfrom public.qorpera_surface_jobs j\n'],
 		array['public.qorpera_connect_surface_website(uuid,jsonb,text,text,text,text,text,text,text)',
 			E'\tperform 1 from public.qorpera_surface_jobs\n',
-			E'\tperform public.qorpera_surface_lock_repositories(v_profile, p_repository_key,\n'
-			'\t\t(select repository_key from public.qorpera_surfaces where id = p_surface_id));\n'
+			E'\tperform public.qorpera_surface_lock_its_repositories(v_profile, p_surface_id, p_repository_key);\n'
 			'\tperform 1 from public.qorpera_surface_jobs\n'],
+		array['public.qorpera_connect_surface_website(uuid,jsonb,text,text,text,text,text,text,text)',
+			E'\tselect * into v_repository from public.qorpera_code_repositories r\n',
+			E'\tperform public.qorpera_surface_lock_siblings(v_profile, p_surface_id, p_repository_key);\n'
+			'\tselect * into v_repository from public.qorpera_code_repositories r\n'],
 		array['public.qorpera_set_surface_figure(uuid,text)',
 			E'\tselect * into v_surface from public.qorpera_surfaces where id = p_surface_id for update;\n',
 			E'\tselect * into v_surface from public.qorpera_surfaces where id = p_surface_id;\n'
 			'\tif v_surface.id is not null then\n'
 			'\t\tperform public.qorpera_assert_surface_member(v_surface.profile_id, true);\n'
-			'\t\tperform public.qorpera_surface_lock_repositories(v_surface.profile_id, v_surface.repository_key);\n'
+			'\t\tperform public.qorpera_surface_lock_its_repositories(v_surface.profile_id, v_surface.id);\n'
 			'\tend if;\n'
 			'\tselect * into v_surface from public.qorpera_surfaces where id = p_surface_id for update;\n'],
 		array['public.qorpera_propose_surface(uuid,text,text,text,text,text,text,text,text,text,text,text,text,boolean,boolean,text,text)',
 			E'\tif p_source_kind = ''code_repo'' or p_archetype = ''live_build'' then\n',
-			E'\tperform public.qorpera_surface_lock_repositories(p_company_id, v_repo_key,\n'
-			'\t\t(select repository_key from public.qorpera_surfaces where profile_id = p_company_id and slug = v_slug));\n'
+			E'\tperform public.qorpera_surface_lock_its_repositories(p_company_id,\n'
+			'\t\t(select id from public.qorpera_surfaces where profile_id = p_company_id and slug = v_slug), v_repo_key);\n'
 			'\tif p_source_kind = ''code_repo'' or p_archetype = ''live_build'' then\n']];
 	v_before jsonb;
 	v_definition text;

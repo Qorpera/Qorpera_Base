@@ -60,12 +60,29 @@ begin
 	v_change := pg_temp.yo_commits(v_open, v_lease, 'Clashes');
 	perform pg_temp.yo_ends(v_open, v_lease);
 	v_other := pg_temp.yo_conflicts(v_tool, v_open, v_change);
-	perform pg_temp.sr_binds('sr-meanwhile', 'website', 'page', 'acme/seven');
+	perform pg_temp.yo_is((select not auto_publish_after from public.qorpera_surface_reconciliations where id = v_other),
+		'a reconciliation keeps no promise to publish a dashboard');
 	perform public.qorpera_record_surface_change((select session_id from public.qorpera_surface_reconciliations where id = v_other),
 		'Reconciled', 'Reconciled', 'git_range', repeat('0', 40), repeat('7', 40), '{}'::uuid[], array['index.html'], null, null, true);
 	perform pg_temp.yo_is(exists (select 1 from public.qorpera_surface_jobs where session_id = v_open and status = 'queued'
-		and payload ? 'reconciliationId' and payload @> '{"autoPublish":true}'), 'a reconciliation begun before carries the old answer');
+		and payload ? 'reconciliationId' and payload @> '{"autoPublish":true}'), 'a reconciled landing queued before carries the old answer');
+	perform pg_temp.sr_binds('sr-meanwhile', 'website', 'page', 'acme/seven');
 	perform pg_temp.yo_is(not pg_temp.yo_live_after_landing(v_tool, v_open), 'nor after a silent reconciliation');
+
+	v_tool := pg_temp.sr_binds('sr-again', 'dashboard', 'chart', 'acme/ten');
+	v_open := pg_temp.yo_starts(v_tool, 'Again');
+	v_lease := pg_temp.yo_runs(v_open);
+	v_change := pg_temp.yo_commits(v_open, v_lease, 'Again');
+	perform pg_temp.yo_ends(v_open, v_lease);
+	perform pg_temp.yo_reconciles(v_tool, v_open, v_change);
+	update public.qorpera_surface_jobs set payload = payload - 'reconciliationId', created_at = now() - interval '1 hour'
+	where session_id = v_open and status = 'queued' and payload @> '{"directApply":true}';
+	perform pg_temp.yo_conflicts(v_tool, v_open, v_change);
+	perform pg_temp.yo_is(exists (select 1 from public.qorpera_surface_jobs where session_id = v_open and status = 'queued'
+		and payload @> '{"autoPublish":true}' and payload ? 'reconciliationId' and not payload ? 'directApply'),
+		'a landing that finds its reconciliation ready is queued again');
+	perform pg_temp.sr_binds('sr-too-late', 'website', 'page', 'acme/ten');
+	perform pg_temp.yo_is(not pg_temp.yo_live_after_landing(v_tool, v_open), 'and is not published once a website has joined');
 
 	v_tool := pg_temp.sr_binds('sr-alone', 'dashboard', 'chart', 'acme/eight');
 	v_open := pg_temp.yo_starts(v_tool, 'Alone');
@@ -74,6 +91,12 @@ begin
 	perform pg_temp.yo_ends(v_open, v_lease);
 	perform pg_temp.yo_reconciles(v_tool, v_open, v_change);
 	perform pg_temp.yo_is(pg_temp.yo_live_after_landing(v_tool, v_open), 'one alone in its repository is still published after both');
+	update public.qorpera_surfaces set publish_target = 'github_pr' where id = v_tool;
+	v_open := pg_temp.yo_starts(v_tool, 'To GitHub');
+	v_lease := pg_temp.yo_runs(v_open);
+	perform pg_temp.yo_commits(v_open, v_lease, 'To GitHub');
+	perform pg_temp.yo_ends(v_open, v_lease);
+	perform pg_temp.yo_is(not pg_temp.yo_live_after_landing(v_tool, v_open), 'and one that publishes to GitHub waits for a publish');
 	v_site := pg_temp.sr_binds('sr-switch', 'website', 'page', 'acme/nine');
 	perform pg_temp.yo_as('authenticated');
 	perform public.qorpera_set_surface_auto_publish(v_site, true);

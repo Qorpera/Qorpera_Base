@@ -1260,7 +1260,9 @@ and `20261001010000`.
    Interface is not covered yet. A plain coding session can land in the
    repository when every Interface there has a subfolder, and a pull from GitHub
    or a push over Git can move its main. That goes out with the next publish a
-   member approves.
+   member approves. What a member approved for one Interface that waits goes out
+   with the next publish of another in the same repository, which does not name
+   it.
 
 ### 11.3 Content safety
 
