@@ -163,4 +163,25 @@ describe("silent coding sessions in conversations", () => {
 		expect(f.view.el.querySelector(".coding-line")).toBeNull();
 		expect(f.view.el.querySelector(".empty")?.textContent).toBe("No messages yet.");
 	});
+
+	it("says an agent is getting started while its first run waits, and not once that failed", async () => {
+		const kickoff = (status: "queued" | "failed") => ({
+			inputId: id(903),
+			position: 1,
+			kind: "kickoff" as const,
+			authorUserId: userA.id,
+			authorDisplayName: "Anna",
+			body: { text: "Meet the founders." },
+			createdAt: "2026-09-22T10:00:00Z",
+			status,
+		});
+		const f = mount((store) => {
+			store.set({ projection: { items: [], hiddenCount: 0, lastSequence: 0 }, pending: [kickoff("queued")] });
+		});
+		await settle();
+		expect(f.view.el.querySelector(".empty")?.textContent).toBe(`${staff.displayName} is getting started.`);
+		f.store.set({ pending: [kickoff("failed")] });
+		await settle();
+		expect(f.view.el.querySelector(".empty")?.textContent).toBe("No messages yet.");
+	});
 });

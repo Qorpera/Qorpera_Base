@@ -890,7 +890,7 @@ textarea.hero-idea:focus-visible { outline: none; }
 .hero-starter-pills { display: inline-flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 6px; }
 .hero-starter-pill {
 	height: 30px; padding: 0 11px; border: 1px solid var(--border); border-radius: var(--radius-pill);
-	background: transparent; color: var(--text-muted); font: 560 12.5px var(--font-sans); cursor: default;
+	background: var(--bg); color: var(--text-muted); font: 560 12.5px var(--font-sans); cursor: default;
 	transition: background-color var(--motion-fast) ease, color var(--motion-fast) ease, border-color var(--motion-fast) ease;
 }
 .hero-starter-pill:hover:not(:disabled) { background: var(--hover); color: var(--text); border-color: var(--border-strong); }
@@ -914,6 +914,7 @@ input.hero-starter-url {
 input.hero-starter-url::placeholder { color: var(--text-soft); }
 input.hero-starter-url:focus-visible { outline: none; }
 input.hero-starter-url:disabled { opacity: 0.5; }
+.hero-terms { max-width: 370px; margin: 14px 0 0; padding: 8px 0; border-radius: 16px; background: var(--bg); color: var(--text-muted); font: 13px / 1.5 var(--font-sans); text-wrap: balance; }
 .hero-status { display: flex; flex-direction: column; align-items: center; gap: 10px; width: min(560px, 100%); margin-top: 22px; }
 .hero-status:empty { display: none; }
 .hero-status .notice { width: 100%; text-align: left; }
@@ -930,6 +931,12 @@ a.hero-invitation:hover { text-decoration: none; background: color-mix(in srgb, 
 .hero-invitation .hero-invitation-logo { width: 38px; height: 38px; }
 
 @media (max-width: 760px) {
+	.topbar.topbar-plain { padding: 0 12px; }
+	.topbar-home { flex: none; white-space: nowrap; }
+	.topbar-plain .account-trigger-name { max-width: 15vw; }
+	input.hero-name { padding: 16px 34px; }
+	input.hero-name::placeholder { font-size: 15px; }
+	.hero-name-box .icon { right: 14px; }
 	.hub { padding: 4px 16px 40px; }
 	.company-grid { gap: 20px 14px; }
 	.company-card { width: 136px; }

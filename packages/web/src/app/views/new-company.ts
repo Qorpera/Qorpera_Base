@@ -100,6 +100,7 @@ class NewCompanyView {
 	#guests = new Map<string, Guest>();
 	#friends: HostedFriend[] | undefined;
 	#friendsFailed = false;
+	readonly #terms = h("p", { class: "hero-terms", hidden: true });
 	readonly #status = h("div", { class: "hero-status" });
 	readonly #invitations = h("div", { class: "hero-invitations" });
 	/** qorpera.com's idea, while the box still holds it. */
@@ -211,6 +212,7 @@ class NewCompanyView {
 				this.#sheet,
 			),
 			this.#starterHints,
+			this.#terms,
 			this.#status,
 			this.#invitations,
 		);
@@ -269,6 +271,10 @@ class NewCompanyView {
 				this.#idea.setSelectionRange(this.#idea.value.length, this.#idea.value.length);
 			}
 		}
+		this.#terms.hidden = !state.loaded || state.profiles.length > 0;
+		this.#terms.textContent = t(
+			"You need your own ChatGPT subscription; it pays for the agents' work. Qorpera is free until the company sells. Then Qorpera gets 10% of the first 100,000 kr of sales each month, and less of the rest.",
+		);
 		this.#go.disabled = busy || paused;
 		this.#invite.disabled = busy || paused;
 		const leaving = state.creating?.intent === "start";

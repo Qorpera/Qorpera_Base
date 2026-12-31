@@ -812,6 +812,22 @@ export class ConnectionsView {
 			}
 		}
 	}
+	#toggleProviders(): void {
+		this.#adding = !this.#adding;
+		if (this.#adding) void this.#checkPlan();
+		this.#draw();
+		this.el
+			.querySelector<HTMLButtonElement>(
+				this.#adding ? ".connection-provider-picker button:not(:disabled)" : ".connection-add",
+			)
+			?.focus();
+	}
+	async #connectOnlyProvider(): Promise<void> {
+		await this.#checkPlan();
+		if (this.#lifetime.signal.aborted) return;
+		if (this.#planAvailable) this.#toggleProviders();
+		else await this.#connect("openai");
+	}
 	async #connect(provider: Provider): Promise<void> {
 		const begin = this.#begin;
 		const attempts = this.#attempts,
@@ -2283,27 +2299,31 @@ export class ConnectionsView {
 		if (busy) refresh.setAttribute("aria-disabled", "true");
 		refresh.dataset.focusKey = "refresh";
 		const openai = this.#attempts.get("openai");
+		const straightToChatGpt =
+			!keyOffered && !this.#planAvailable && this.#offered.length === 1 && this.#offered[0]?.id === "openai";
 		const add = accountWide
 			? button(t("Add ChatGPT subscription"), () => void this.#connect("openai"), {
 					disabled: this.#loading || !canConnect || Boolean(openai?.starting || openai?.login),
 				})
 			: button(
-					t("Add account"),
+					straightToChatGpt ? t("Add ChatGPT subscription") : t("Add account"),
 					() => {
-						this.#adding = !this.#adding;
-						if (this.#adding) void this.#checkPlan();
-						this.#draw();
-						this.el
-							.querySelector<HTMLButtonElement>(
-								this.#adding ? ".connection-provider-picker button:not(:disabled)" : ".connection-add",
-							)
-							?.focus();
+						if (straightToChatGpt) {
+							void this.#connectOnlyProvider();
+							return;
+						}
+						this.#toggleProviders();
 					},
-					{ disabled: this.#loading || !(canConnect || keyOffered) },
+					{
+						disabled:
+							this.#loading ||
+							!(canConnect || keyOffered) ||
+							(straightToChatGpt && Boolean(openai?.starting || openai?.login)),
+					},
 				);
 		add.classList.add("connection-add");
 		add.dataset.focusKey = "add";
-		if (!accountWide) {
+		if (!accountWide && !straightToChatGpt) {
 			add.setAttribute("aria-expanded", String(this.#adding));
 			add.setAttribute("aria-controls", "connection-provider-picker");
 		}

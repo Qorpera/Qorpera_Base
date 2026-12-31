@@ -64,6 +64,10 @@ export const FOUNDING: Record<string, string> = {
 	"{name} has started": "{name} er startet",
 	"{name} invited you to start {company} together.": "{name} har inviteret dig til at starte {company} sammen.",
 	"{name} owns it now.": "{name} ejer den nu.",
+	"No ChatGPT subscription yet? Get one from OpenAI first; {name} waits here.":
+		"Har du ikke et ChatGPT-abonnement endnu? Køb et hos OpenAI først; {name} venter her.",
+	"You need your own ChatGPT subscription; it pays for the agents' work. Qorpera is free until the company sells. Then Qorpera gets 10% of the first 100,000 kr of sales each month, and less of the rest.":
+		"Du skal bruge dit eget ChatGPT-abonnement; det betaler for agenternes arbejde. Qorpera er gratis, indtil virksomheden sælger. Derefter får Qorpera 10 % af de første 100.000 kr. i salg hver måned og mindre af resten.",
 	"Describe your idea": "Beskriv din idé",
 	"Your Co-Founder is getting ready": "Din Co-Founder gør sig klar",
 	"Your idea from qorpera.com": "Din idé fra qorpera.com",

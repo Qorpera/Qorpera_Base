@@ -544,6 +544,7 @@ export class ConversationView {
 				readonly agentState: string;
 				readonly working: boolean;
 				readonly waitingRun: boolean;
+				readonly gettingStarted: boolean;
 				readonly runAtWork: string | undefined;
 				readonly computerShown: boolean;
 				readonly decisionsWaiting: unknown;
@@ -3051,6 +3052,9 @@ export class ConversationView {
 			!room && this.#working && !conversation.loading
 				? this.#company.activityFor(session?.staffAgentId)?.runId
 				: undefined;
+		const gettingStarted = conversation.pending.some(
+			(input) => input.kind === "kickoff" && input.status !== "failed",
+		);
 		const computerShown = this.#panel !== undefined && this.#computerSlot.contains(this.#panel.el);
 		const clock = this.#clock();
 		const nowMs = Date.now();
@@ -3085,6 +3089,7 @@ export class ConversationView {
 			prevSnap.agentState === this.#agentState &&
 			prevSnap.working === this.#working &&
 			prevSnap.waitingRun === this.#waitingRun &&
+			prevSnap.gettingStarted === gettingStarted &&
 			prevSnap.runAtWork === runAtWork &&
 			prevSnap.computerShown === computerShown &&
 			prevSnap.decisionsWaiting === this.#decisions?.waiting &&
@@ -3208,6 +3213,7 @@ export class ConversationView {
 			[...folds].map(([first, group]) => [first, group.items, this.#openFolds.has(first)]),
 			computerShown,
 			this.#waitingRun,
+			gettingStarted,
 			this.#decisions?.waiting,
 			this.#decisions?.decidedKey,
 			agent?.id,
@@ -3249,6 +3255,7 @@ export class ConversationView {
 			agentState: this.#agentState,
 			working: this.#working,
 			waitingRun: this.#waitingRun,
+			gettingStarted,
 			runAtWork,
 			computerShown,
 			decisionsWaiting: this.#decisions?.waiting,
@@ -3970,7 +3977,7 @@ export class ConversationView {
 			!this.#working &&
 			!conversation.hasEarlier
 		) {
-			const empty = t("No messages yet.");
+			const empty = gettingStarted ? t("{name} is getting started.", { name: agentName }) : t("No messages yet.");
 			if (this.#emptyRow?.textContent !== empty) this.#emptyRow = h("div", { class: "empty" }, empty);
 			nodes.push(this.#emptyRow);
 		}

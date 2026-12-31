@@ -560,6 +560,22 @@ describe("founding table", () => {
 		expect(body.childElementCount).toBe(0);
 	});
 
+	it("tells a founder without ChatGPT that the company waits, with one button that starts the sign-in", async () => {
+		mount((name) =>
+			name === "qorpera_read_company_founding"
+				? mine({ modelLoginReady: false })
+				: name === "qorpera_list_member_native_execution_connections"
+					? { compute_identity: null, connections: [] }
+					: wire(),
+		);
+		await settle();
+		buttonNamed("Connect ChatGPT")!.click();
+		await settle();
+		const panel = container.querySelector<HTMLElement>(".founding-connect")!;
+		expect(panel.textContent).toContain("Get one from OpenAI first; Nordlys Kaffe waits here.");
+		expect(panel.querySelector(".connection-add")?.textContent).toBe("Add ChatGPT subscription");
+	});
+
 	it("shows an invitation with Join and Decline, and no Start", async () => {
 		const { seatChanges } = mount((name) => {
 			if (name === "qorpera_respond_company_founding") return { state: "declined", profileId: table };
@@ -1490,6 +1506,23 @@ describe("hub round 3: pick a company, or start one from an idea", () => {
 		box.value = "A bakery";
 		box.dispatchEvent(new Event("input"));
 		expect(container.querySelector<HTMLElement>(".hero-from")?.hidden).toBe(true);
+		hub.dispose();
+	});
+
+	it("says what a first company needs and costs before Start, and not to a member who has a company", () => {
+		const { api } = fixture();
+		const hub = new HubController(api, me);
+		const terms = () => {
+			renderNewCompany(hub, container, { userId: me, name: "Anna" });
+			return container.querySelector<HTMLElement>(".hero-terms")!;
+		};
+		expect(terms().hidden).toBe(true);
+		hub.store.set({ loading: false, loaded: true, profiles: [] });
+		expect(terms().hidden).toBe(false);
+		expect(terms().textContent).toContain("You need your own ChatGPT subscription");
+		expect(terms().textContent).toContain("10% of the first 100,000 kr of sales");
+		hub.store.set({ profiles: [profileA] });
+		expect(terms().hidden).toBe(true);
 		hub.dispose();
 	});
 

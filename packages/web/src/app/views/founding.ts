@@ -1057,14 +1057,14 @@ export class FoundingView {
 		if (open && !this.#opened.connect) this.#connect.scrollIntoView?.({ block: "nearest", behavior: "smooth" });
 		this.#opened.connect = open;
 		if (!open) return;
-		this.#connectText.textContent = this.#founding.store.get().autoStart
-			? t("Your own account, connected to {name}. It pays for the work you start there.", {
-					name: companyInSentence(table.companyName),
-				})
+		const name = companyInSentence(table.companyName);
+		const text = this.#founding.store.get().autoStart
+			? t("Your own account, connected to {name}. It pays for the work you start there.", { name })
 			: t(
 					"Your own account, connected to {name}. It pays for the work you start there. You can be Ready once it is connected.",
-					{ name: companyInSentence(table.companyName) },
+					{ name },
 				);
+		this.#connectText.textContent = `${text} ${t("No ChatGPT subscription yet? Get one from OpenAI first; {name} waits here.", { name })}`;
 		const panel = this.#founding.connections().el;
 		if (panel.parentElement !== this.#connectBody) this.#connectBody.replaceChildren(panel);
 	}
