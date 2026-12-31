@@ -88,6 +88,14 @@ afterEach(() => {
 	vi.restoreAllMocks();
 });
 
+it("names what goes out without coming from an approved session", async () => {
+	const { store } = await setUp(JONAS, site({ outsideChanges: { count: 1, titles: ["Plain fix"] } }));
+	openPublishSheet(store, site());
+	expect(sheetText()).toContain(
+		"This version also carries 1 change that did not come from an approved session: Plain fix",
+	);
+});
+
 describe("asking a teammate to publish", () => {
 	it("offers the one teammate who may publish, asks, and lets the asker take it back", async () => {
 		const { store, calls } = await setUp(JONAS, site());

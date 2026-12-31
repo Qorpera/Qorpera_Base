@@ -948,6 +948,12 @@ describe("reviewing website proposals", () => {
 		await press(`open:${SUMMIT}`);
 		await press("publish");
 		expect(text('[data-key="publish"]')).toBe("Confirm publish");
+		expect(document.querySelector(".surface-outside-changes")).toBeNull();
+		store.store.set((state) => ({
+			surfaces: state.surfaces.map((item) => ({ ...item, outsideChanges: { count: 1, titles: ["Plain fix"] } })),
+		}));
+		await settle();
+		expect(text(".surface-outside-changes")).toContain("Plain fix");
 		sessions.reverse();
 		await store.refreshWorkspace(SURFACE);
 		await settle();

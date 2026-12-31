@@ -108,6 +108,8 @@ begin
 	return exists (select 1 from public.qorpera_surface_jobs where surface_id = p_surface and kind = 'publish_surface');
 end $$;
 
+create temp table yo_seeds(name text, id uuid, direct boolean);
+
 do $$
 declare
 	v_company uuid := pg_temp.yo_company();
@@ -267,7 +269,6 @@ begin
 		'only the moment an interface is made may ask its kind; everything else reads applies_directly');
 end $$;
 
-create temp table yo_seeds(name text, id uuid, direct boolean);
 do $$
 declare
 	v_board uuid := pg_temp.yo_surface('seeded-board', 'dashboard', 'chart');

@@ -1379,6 +1379,7 @@ describe("surfaces contracts", () => {
 			previewMode: "static_site",
 			autoPublish: true,
 			autoPublishFixed: true,
+			outsideChanges: { count: 7, titles: ["Plain fix"] },
 			directApply: true,
 			history: {
 				totalCount: 3,
@@ -1398,6 +1399,7 @@ describe("surfaces contracts", () => {
 		});
 		expect(summary.directApply).toBe(true);
 		expect(summary.autoPublishFixed).toBe(true);
+		expect(summary.outsideChanges).toEqual({ count: 7, titles: ["Plain fix"] });
 		expect(summary.history).toEqual({
 			totalCount: 3,
 			cursorSeq: 2,

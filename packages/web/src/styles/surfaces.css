@@ -1288,6 +1288,9 @@ a.surface-address-row:hover { text-decoration: none; }
 }
 .surface-btn-reconcile:hover:not(:disabled) { background: var(--danger); color: #fff; }
 .surface-drawer-actions { display: flex; gap: 8px; padding: 8px 4px 2px; }
+.surface-outside-changes { margin: 8px 0 0; color: var(--text-muted); font-size: 12px; line-height: 17px; overflow-wrap: anywhere; }
+.workbench-sheet-head:has(> .surface-outside-changes) { flex-wrap: wrap; }
+.workbench-sheet-head > .surface-outside-changes { flex: 1 0 100%; margin: 0; }
 .surface-session-acts { display: flex; align-items: center; gap: 4px; margin-top: 12px; padding: 2px 6px 2px; }
 .surface-session-approve {
 	flex: none; height: 30px; padding: 0 12px; border: 0; border-radius: 999px; background: var(--primary);

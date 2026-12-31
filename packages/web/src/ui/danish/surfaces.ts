@@ -136,6 +136,10 @@ export const SURFACES: Record<string, string> = {
 		"Saml {agents} specialistagenter og {boards} tavler i Surfaces og automatiseringer.",
 	"Merged “{title}” into Base": "Flettede “{title}” ind i Base",
 	"Auto-publish on Approve": "Udgiv automatisk ved godkendelse",
+	"This version also carries 1 change that did not come from an approved session: {titles}":
+		"Denne version har også 1 ændring med, som ikke kommer fra en godkendt session: {titles}",
+	"This version also carries {count} changes that did not come from an approved session: {titles}":
+		"Denne version har også {count} ændringer med, som ikke kommer fra en godkendt session: {titles}",
 	"Approved changes go live without a separate Publish.": "Godkendte ændringer går live uden en særskilt udgivelse.",
 	"Delete {name}? It is removed for everyone in the company.": "Slet {name}? Den fjernes for alle i virksomheden.",
 	"{path} and {count} more": "{path} og {count} flere",

@@ -41,6 +41,7 @@ import {
 import { toClipboard } from "./site-shared.ts";
 import { addressRefusal, type SurfaceSiteHosting } from "./surface-address-sheet.ts";
 import { LayerProposalPicker } from "./surface-layer-proposals.ts";
+import { outsideChangesNote } from "./surface-outside-changes.ts";
 import { publishReviewControls } from "./surface-publish-sheet.ts";
 import { sessionMark } from "./surface-session-drawer.ts";
 
@@ -1189,6 +1190,7 @@ export class SurfaceSitePanel {
 			"div",
 			{ class: "surface-site-publish-idle" },
 			review,
+			on > 0 || pending ? outsideChangesNote(surface) : null,
 			surface.autoPublish && on > 0
 				? h("span", { class: "surface-site-note" }, t("Publishing turns off auto-publish on approval."))
 				: null,

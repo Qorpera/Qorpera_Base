@@ -406,6 +406,23 @@ describe("AppWorkbenchView", () => {
 		expect(panel(view).hidden).toBe(true);
 
 		const approve = () => q<HTMLButtonElement>(view, '[data-act="approve-session"]');
+		store.store.set((state) => ({
+			surfaces: state.surfaces.map((item) => ({
+				...item,
+				outsideChanges: { count: 7, titles: ["Plain fix", "Pull from GitHub"] },
+			})),
+			workspaces: Object.fromEntries(
+				Object.entries(state.workspaces).map(([id, item]) => [
+					id,
+					{
+						...item,
+						surface: { ...item.surface, outsideChanges: { count: 7, titles: ["Plain fix", "Pull from GitHub"] } },
+					},
+				]),
+			),
+		}));
+		view.update();
+		expect(q(view, ".workbench-sheet-head > .surface-outside-changes").textContent).toContain("7 changes");
 		approve().dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 2 }));
 		await flush();
 		view.update();

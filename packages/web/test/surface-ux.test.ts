@@ -2155,6 +2155,26 @@ describe("unified agents, the retired Members surface, and Thetaband orchestrati
 		const approve = () => view.el.querySelector<HTMLButtonElement>('.surface-session-acts [data-act="approve-all"]');
 		expect(approve()?.textContent).toBe("Approve");
 		expect(approve()?.getAttribute("aria-label")).toBe("Approve");
+		expect(view.el.querySelector(".surface-outside-changes")).toBeNull();
+		store.store.set((state) => ({
+			surfaces: state.surfaces.map((item) => ({
+				...item,
+				outsideChanges: { count: 7, titles: ["Plain fix", "Pull from GitHub"] },
+			})),
+			workspaces: Object.fromEntries(
+				Object.entries(state.workspaces).map(([id, item]) => [
+					id,
+					{
+						...item,
+						surface: { ...item.surface, outsideChanges: { count: 7, titles: ["Plain fix", "Pull from GitHub"] } },
+					},
+				]),
+			),
+		}));
+		view.update();
+		expect(view.el.querySelector(".surface-outside-changes")?.textContent).toBe(
+			"This version also carries 7 changes that did not come from an approved session: Plain fix, Pull from GitHub, …",
+		);
 		approve()!.click();
 		expect(approveSessionAll).not.toHaveBeenCalled();
 		expect(approve()?.getAttribute("aria-label")).toBe("Confirm");

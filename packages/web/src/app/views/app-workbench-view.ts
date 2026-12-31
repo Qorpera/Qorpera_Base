@@ -33,6 +33,7 @@ import {
 import { SurfaceAddress, surfaceAddressBindings } from "./surface-address-sheet.ts";
 import { SurfaceComposerImages } from "./surface-composer-images.ts";
 import { buildFailureCode, publishFailureDetail, publishFailureText, SurfaceDoorStage } from "./surface-door.ts";
+import { outsideChangesNote } from "./surface-outside-changes.ts";
 import { openPublishSheet } from "./surface-publish-sheet.ts";
 import { APPROVE_ARM_MS, approveLabel } from "./surface-session-drawer.ts";
 import {
@@ -1257,6 +1258,7 @@ export class AppWorkbenchView {
 			this.#browserScope,
 			approveArmed,
 			surface.autoPublish,
+			surface.outsideChanges,
 		]);
 		if (headKey === this.#headKey) return;
 		this.#headKey = headKey;
@@ -1376,6 +1378,7 @@ export class AppWorkbenchView {
 						approveLabel(t("Approve"), approveArmed),
 					)
 				: null,
+			approvable ? outsideChangesNote(surface) : null,
 		);
 		if (focusKey) this.#sheetHead.querySelector<HTMLElement>(focusKey)?.focus({ preventScroll: true });
 	}

@@ -6,10 +6,14 @@ import { fileURLToPath } from "node:url";
 
 const supabase = join(resolve(dirname(fileURLToPath(import.meta.url)), ".."), "supabase");
 
-test("SQL test 1484 runs the very statements migration 20261001007000 answers existing rows with", () => {
-	const migration = readFileSync(join(supabase, "migrations", "20261001007000_yes_is_decided_once.sql"), "utf8");
-	const statements = migration.match(/^update public\.[\s\S]*?;$/gm);
-	assert.equal(statements.length, 2);
-	const sql = readFileSync(join(supabase, "tests", "1484_yes_is_decided_once.test.sql"), "utf8");
-	for (const statement of statements) assert.ok(sql.includes(statement));
-});
+for (const [name, sqlTest, count] of [
+	["20261001007000_yes_is_decided_once.sql", "1484_yes_is_decided_once.test.sql", 2],
+	["20261001010000_shared_repository_waits.sql", "1488_shared_repository_waits.test.sql", 1],
+])
+	test(`${sqlTest} runs the very statements ${name} answers existing rows with`, () => {
+		const migration = readFileSync(join(supabase, "migrations", name), "utf8");
+		const statements = migration.match(/^update public\.[\s\S]*?;$/gm);
+		assert.equal(statements.length, count);
+		const sql = readFileSync(join(supabase, "tests", sqlTest), "utf8");
+		for (const statement of statements) assert.ok(sql.includes(statement));
+	});
