@@ -354,7 +354,8 @@ export const SETTINGS: Record<string, string> = {
 	Conversational: "Samtale",
 	"Conversational model": "Samtalemodel",
 	"Conversational effort": "Indsats til samtale",
-	"Default for chats and rooms without a chosen model.": "Standard til chats og rum uden en valgt model.",
+	"Default for chats and rooms without a chosen model. It also sets your scheduled agents, which run at Medium until you choose an effort.":
+		"Standard til chats og rum uden en valgt model. Den gælder også dine planlagte agenter, som kører på Mellem, indtil du vælger en indsats.",
 	"Coding & working": "Kodning og arbejde",
 	"Coding and working model": "Model til kodning og arbejde",
 	"Coding and working effort": "Indsats til kodning og arbejde",

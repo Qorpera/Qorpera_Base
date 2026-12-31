@@ -347,6 +347,7 @@ export const HOSTED_DB_SCRIPTS = [
 	"scripts/test-folder-core-acceptance.mjs",
 	"scripts/test-folder-key.mjs",
 	"scripts/test-rpc-contracts-live.mjs",
+	"scripts/test-self-building-report.mjs",
 ];
 
 const OWN_SERVER_SCRIPTS = new Set([

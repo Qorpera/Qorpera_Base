@@ -1937,6 +1937,14 @@ company-visible and answerable:
   message, the send and its receipt are unchanged, and there is no cap on
   chain depth or message count. A held note is shown up to 1600 bytes and is
   marked when cut.
+- Amendment 2026-12-31 (the company sees what stopped it; built, not live; migration `20261001504000`). The
+  Co-Founder's senses hold `stops`: refused actions, failed runs, waiting approvals and dropped work, with last
+  week's count beside this week's, in words from closed lists. Dropped is what wakes an agent only once and whose run
+  failed (a coworker's message, a worker's result, a machine's report, a person's finished task). The platform does not
+  start it again, for the run may have acted. A failed first run counts as failed only: a member can start it again. A planning run changes the cause of the one that
+  costs most, and sees from the count a week later whether that worked. A refusal stands: `stops` never grants an
+  action or a way round one. A member's private conversation, the platform's own sessions and what a member stopped,
+  a worker included, are left out.
 - **One Stop ends the chain** (2026-10-22 amendment, item 4). A member's Stop
   of a run in a conversation (7.3) ends that run's whole chain: every live run
   with the same causal root (the other agent's, the agents' workers'), every
@@ -2350,6 +2358,16 @@ the routine version stores it. The bundle's model policy declares
 `overrides: routine` with the allowed set; the kernel resolves a routine wake's
 effort from its routine version when the run is created and pins it as before.
 Attended threads keep the bundle default.
+
+2026-12-31 amendment: a company-wide automation follows its owner's effort. Its
+routine version's effort is nobody's choice, so a run takes the effort its owner
+has for conversations when the run is created (Default models), on a Claude
+login and on ChatGPT alike, and medium when that owner chose none: the
+conversations' own default is for a quick chat, not for work nobody watches. On
+ChatGPT `xhigh` becomes high, as `threadEfforts` are for a member's turns only.
+An automation with an effort of its own keeps it, and a routine file keeps the
+effort it names. An automation aimed at an Interface makes coding work,
+which follows its owner's coding effort (migration `20261001011000`).
 
 2026-09-24 amendment: thread model and effort. A member picks the model
 (GPT-6 Astra, Sol or Luna) and the effort (low, medium or high) for one
@@ -2784,10 +2802,15 @@ Migrations `20260930993000` and `20260930995000`. Off until a release declares
    todo or human task. Never a file, an event, code, an app or data. Only work
    its owner or their agents did on a todo brings a chosen time forward.
 5. **Its runs** are the owner's. They use the owner's Claude model for
-   conversations, else Opus 5.6, at the routine's effort. An automation keeps the
-   model and effort of the run that made it. What the run starts follows the
-   rules for a conversation on Claude: helpers, coworkers, coding, Interface
-   sessions, hires and Claude Code workers.
+   conversations, else Opus 5.6. A routine file runs at the effort it names. An
+   automation runs at its own effort, else at the one its owner chose for
+   conversations when the run is created, else at medium. It keeps the model and
+   effort its owner had chosen in the conversation it was made or first changed
+   in, and a later edit does not replace them. A run nobody waits for, or a
+   conversation without a choice when its turn began, stores none. Its owner sees
+   the stored choice and may drop it, which never changes the login that pays.
+   What the run starts follows the rules for a conversation on Claude: helpers,
+   coworkers, coding, Interface sessions, hires and Claude Code workers.
 6. **When it cannot pay.** At a limit, without a free slot or without a sign-in
    its run waits, and at most one new run is queued. A run that paused midway may
    have that one behind it. When a check before the run changes, the run queued on
