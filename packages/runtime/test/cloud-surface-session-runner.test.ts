@@ -766,8 +766,7 @@ describe("cloud surface session runner", () => {
 				completeSessionTurn,
 			},
 		);
-		await vi.advanceTimersByTimeAsync(130);
-		const result = await running;
+		const [result] = await Promise.all([running, vi.advanceTimersByTimeAsync(10_000)]);
 
 		expect(result.state).toBe("ready");
 		expect(expiredDuringTurn).toBe(false);
