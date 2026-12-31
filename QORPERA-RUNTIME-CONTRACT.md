@@ -2773,7 +2773,9 @@ Migrations `20260930993000` and `20260930995000`. Off until a release declares
    its owner or their agents did on a todo brings a chosen time forward.
 5. **Its runs** are the owner's. They use the owner's Claude model for
    conversations, else Opus 5.6, at the routine's effort. An automation keeps the
-   model and effort of the run that made it, and one without follows its owner's. What the run starts follows the
+   model and effort its owner had chosen in the conversation it was made or first
+   changed in, and a later edit does not replace them. A run nobody waits for, or
+   a conversation without a choice, stores none, and it follows its owner's. What the run starts follows the
    rules for a conversation on Claude: helpers, coworkers, coding, Interface
    sessions, hires and Claude Code workers.
 6. **When it cannot pay.** At a limit, without a free slot or without a sign-in

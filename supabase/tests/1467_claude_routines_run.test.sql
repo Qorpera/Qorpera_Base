@@ -647,6 +647,9 @@ begin
 	set local session_replication_role = replica;
 	update public.qorpera_execution_runs set model_id = 'claude-opus-5-6', claude_model = 'claude-opus-5-6', claude_effort = 'max'
 	where id = (v_run ->> 'runId')::uuid;
+	insert into public.qorpera_session_models(session_id, model_id, reasoning_effort, version, updated_by_user_id)
+	values ((pg_temp.cwf_run(v_run)).session_id, 'claude-opus-5-6', 'max', 1, v_dana)
+	on conflict (session_id) do update set model_id = excluded.model_id, reasoning_effort = excluded.reasoning_effort;
 	set local session_replication_role = origin;
 	v_id := (pg_temp.cis_host(v_run, 'qorpera_native_surface_manage_automation', jsonb_build_object('p_action', 'create', 'p_title', 'Wide',
 		'p_prompt', 'Check it', 'p_schedule_summary', 'Every day · 09:00')) ->> 'id')::uuid;
@@ -656,7 +659,7 @@ begin
 		'19: a run on Claude saves one on its own login');
 	perform pg_temp.crr_expect(v_id, 'started');
 	perform pg_temp.base_assert(pg_temp.cwf_on_claude(pg_temp.cwf_go(pg_temp.crr_waiting(v_id)), 'claude-opus-5-6', 'max', pg_temp.cis('login')::uuid),
-		'19: which runs on that run''s model and effort');
+		'19: which runs on the model and effort chosen in that conversation');
 end $$;
 rollback to savepoint crr_clock;
 do $$

@@ -11,8 +11,8 @@ export interface RpcCatalogEntry {
 export const RPC_CATALOG_META = {
 	migrationCount: 1029,
 	lastMigration: "20261001501000_dispatcher_key_outlives_a_long_stop.sql",
-	migrationsSha256: "6ebbc1c6340d1a73056ac5168b48c69b354af552e751ec6f0befd9df3beccbd0",
-	rpcCount: 3418,
+	migrationsSha256: "8a0cdfc7d625c62344247e6cb53ef8b5dc80dafee7ba80f9c24b580adf952bd8",
+	rpcCount: 3419,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -2703,6 +2703,7 @@ export const RPC_CATALOG = {
 	qorpera_run_autonomous_authority: { overloads: [{ r: ["p_run"], o: [] }], roles: [] },
 	qorpera_run_binding_id: { overloads: [{ r: ["p_binding","p_key"], o: [] }], roles: [] },
 	qorpera_run_chain_stopped: { overloads: [{ r: ["p_run_id"], o: [] }], roles: [] },
+	qorpera_run_chosen_claude: { overloads: [{ r: ["p_run_id","p_payer"], o: [] }], roles: [] },
 	qorpera_run_claude_login: { overloads: [{ r: ["p_run"], o: [] }], roles: [] },
 	qorpera_run_company_numbers: { overloads: [{ r: ["p_environment_id","p_actor","p_question"], o: ["p_params"] }], roles: ["service_role"] },
 	qorpera_run_company_numbers_change: { overloads: [{ r: ["p_environment_id","p_actor","p_change"], o: ["p_params"] }], roles: ["service_role"] },
