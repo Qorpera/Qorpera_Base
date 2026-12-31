@@ -27,6 +27,7 @@ import {
 	parseCloudNativeToolBinding,
 } from "./cloud-native-tool-authority.ts";
 import {
+	CloudControlRefusalRelay,
 	type CloudNativeTool,
 	CloudToolArgumentRefusal,
 	type CloudToolContext,
@@ -172,6 +173,7 @@ export function cloudPhoneTools(
 	const pollIntervalMs = Math.max(50, options.pollIntervalMs ?? DEFAULT_POLL_MS);
 	const allowlist = options.allowlist ?? process.env.QORPERA_PHONE_ALLOWLIST ?? "*";
 	const defaultProvider = defaultVoiceProviderFromEnv(options.defaultVoiceProvider);
+	const refusals = new CloudControlRefusalRelay("Nobody was called.");
 	let pendingTermsUserId: string | undefined;
 
 	async function pollUntilEnded(
@@ -361,17 +363,19 @@ export function cloudPhoneTools(
 		async prepare(parsed, context) {
 			assertContext(context, identity);
 			const args = parsed as unknown as ParsedPlacePhoneCall;
-			const termsRaw = await cloudToolRequest(
-				(requestSignal) =>
-					control.call(
-						"qorpera_check_phone_call_terms",
-						{
-							p_binding: admitted,
-							...(pendingTermsUserId ? { p_user_id: pendingTermsUserId } : {}),
-						},
-						requestSignal,
-					),
-				context.signal,
+			const termsRaw = await refusals.call(undefined, () =>
+				cloudToolRequest(
+					(requestSignal) =>
+						control.call(
+							"qorpera_check_phone_call_terms",
+							{
+								p_binding: admitted,
+								...(pendingTermsUserId ? { p_user_id: pendingTermsUserId } : {}),
+							},
+							requestSignal,
+						),
+					context.signal,
+				),
 			);
 			const terms = isRecord(termsRaw) ? termsRaw : {};
 			const termsAccepted = terms.termsAccepted === true;
@@ -427,30 +431,32 @@ export function cloudPhoneTools(
 				context.argumentSha256,
 				placePhoneCall.reviewIdentity?.(value),
 			);
-			const placedRaw = await cloudToolRequest(
-				(requestSignal) =>
-					control.call(
-						"qorpera_place_phone_call",
-						{
-							p_binding: admitted,
-							p_call_id: args.operationKey,
-							p_review_id: context.actionReviewId,
-							p_request: {
-								argumentSha256: reviewArgumentSha256,
-								toE164: args.toE164,
-								toDisplay: args.toDisplay,
-								...(args.calleeName ? { calleeName: args.calleeName } : {}),
-								calleeKind: args.calleeKind,
-								purpose: args.purpose,
-								instructions: args.instructions,
-								voiceProvider: args.voiceProvider,
-								...(args.voice ? { voice: args.voice } : {}),
-								...(args.language ? { language: args.language } : {}),
+			const placedRaw = await refusals.call(args.operationKey, () =>
+				cloudToolRequest(
+					(requestSignal) =>
+						control.call(
+							"qorpera_place_phone_call",
+							{
+								p_binding: admitted,
+								p_call_id: args.operationKey,
+								p_review_id: context.actionReviewId,
+								p_request: {
+									argumentSha256: reviewArgumentSha256,
+									toE164: args.toE164,
+									toDisplay: args.toDisplay,
+									...(args.calleeName ? { calleeName: args.calleeName } : {}),
+									calleeKind: args.calleeKind,
+									purpose: args.purpose,
+									instructions: args.instructions,
+									voiceProvider: args.voiceProvider,
+									...(args.voice ? { voice: args.voice } : {}),
+									...(args.language ? { language: args.language } : {}),
+								},
 							},
-						},
-						requestSignal,
-					),
-				context.signal,
+							requestSignal,
+						),
+					context.signal,
+				),
 			);
 			const placed = isRecord(placedRaw) ? placedRaw : {};
 			if (placed.status === "terms_required") {

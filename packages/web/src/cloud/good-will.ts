@@ -207,7 +207,8 @@ export async function startGoodWillCard(cloud: Cloud, profileId: string, signal?
 					credentials: "omit",
 				});
 			} catch {
-				throw new GoodWillCardError("unavailable");
+				// WHY: a function that is not there answers no browser at all, which looks like a lost connection to it alone.
+				throw new GoodWillCardError(scoped.aborted || !navigator.onLine ? "unavailable" : "not_open");
 			}
 			cloud.noticeResponse?.(address, token, fetched);
 			try {
@@ -225,6 +226,7 @@ export async function startGoodWillCard(cloud: Cloud, profileId: string, signal?
 		throw new GoodWillCardError(
 			fields.refused === "not_a_founder" || fields.refused === "not_open" ? fields.refused : "unavailable",
 		);
+	if (response.status === 404) throw new GoodWillCardError("not_open");
 	if (!response.ok || typeof fields.url !== "string") throw new GoodWillCardError("unavailable");
 	const url = new URL(fields.url);
 	if (url.origin !== "https://checkout.stripe.com") throw new GoodWillCardError("unavailable");

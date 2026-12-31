@@ -647,7 +647,8 @@ and receive files by mail, and a received attachment is fetched when an agent sa
   again later. A claim takes due emails in order while their attachments come to 28 MiB, one email's worth, and the
   sender turns each file into base64 as it reads it, so one call stays within an Edge Function's memory (256 MB) and
   time.
-- **folder-v2.** Refused both ways (`0A000`) until the folder-v2 core adds mail attachments as a GC root (C1d). No
+- **folder-v2.** Refused both ways (`0A000`) until the folder-v2 core adds mail attachments as a GC root (C1d); since
+  20261001511000 `send_mail` no longer offers them. No
   production company uses folder-v2 today.
 - **Saving went with snapshot-v1.** C-P4 removed `save_attachment` from the runtime. Legacy sweep D4
   (`20260930333000`) dropped its request (`qorpera_native_mail_attachment`, with its row in the native host's call

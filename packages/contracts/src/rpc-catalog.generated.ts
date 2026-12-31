@@ -9,10 +9,10 @@ export interface RpcCatalogEntry {
 }
 
 export const RPC_CATALOG_META = {
-	migrationCount: 1034,
-	lastMigration: "20261001507000_a_refused_login_sends_a_mail.sql",
-	migrationsSha256: "7fb93d14c7fa38e50a3adafa3136fe3d1de4d85d3f35310e447c48dd3cf9671b",
-	rpcCount: 3463,
+	migrationCount: 1035,
+	lastMigration: "20261001511000_nobody_is_offered_what_cannot_work.sql",
+	migrationsSha256: "ba530ddab227302c756b16c12fd02d41bec621589305ac1890028c0491076b24",
+	rpcCount: 3465,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -1040,6 +1040,7 @@ export const RPC_CATALOG = {
 	qorpera_end_left_runs: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_end_passed_by_runs: { overloads: [{ r: ["p_session_id","p_staff_agent_id","p_in_person","p_binding_id"], o: [] }], roles: [] },
 	qorpera_end_unrenewed_claude_logins: { overloads: [{ r: [], o: [] }], roles: [] },
+	qorpera_end_untaken_phone_calls: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_enforce_agent_send_event: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_enforce_company_context_send: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_enforce_company_path_computer_interlock: { overloads: [{ r: [], o: [] }], roles: [] },
@@ -2332,6 +2333,7 @@ export const RPC_CATALOG = {
 	qorpera_phone_call_update_status: { overloads: [{ r: ["p_call_id","p_status"], o: ["p_outcome","p_end_reason","p_conversation_id","p_duration_ms","p_summary","p_failure_message","p_live_transcript"] }], roles: ["service_role"] },
 	qorpera_phone_call_update_transfer: { overloads: [{ r: ["p_call_id","p_state"], o: ["p_target_name"] }], roles: ["service_role"] },
 	qorpera_phone_call_verify_stream_token: { overloads: [{ r: ["p_call_id","p_stream_token_hash"], o: [] }], roles: ["service_role"] },
+	qorpera_phone_calls_available: { overloads: [{ r: [], o: [] }], roles: ["service_role"] },
 	qorpera_phone_format_display: { overloads: [{ r: ["p_e164"], o: [] }], roles: [] },
 	qorpera_pin_account_refresh_recovery_epoch: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_pin_artifact_staff_owner: { overloads: [{ r: [], o: [] }], roles: [] },

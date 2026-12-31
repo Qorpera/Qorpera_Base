@@ -694,38 +694,87 @@ describe("agent event tools", () => {
 		}
 	});
 
-	it("attaches company files by their paths, each once, and refuses more than 10", async () => {
-		const f = await fixture((_method, args, runId) => ({
-			schema: "qorpera.agent-mail/v1",
-			runId,
-			mailId: "73300000-0000-4000-8000-0000000000a1",
-			status: "queued",
-			...(args.p_request as object),
-		}));
-		const email = { from: "support@mail.example.test", to: ["bob@acme.test"], subject: "Invoice", text: "Attached." };
+	it("sends no files, and says so without asking the cloud", async () => {
+		const f = await fixture();
 		try {
-			const sent = await f.boundary.invoke("m3", "qorpera", "send_mail", {
-				...email,
-				attachments: ["finance/invoice-42.pdf", "finance/totals.csv"],
+			const refused = await f.boundary.invoke("m3", "qorpera", "send_mail", {
+				from: "support@mail.example.test",
+				to: ["bob@acme.test"],
+				subject: "Invoice",
+				text: "Attached.",
+				attachments: ["finance/invoice-42.pdf"],
 			});
-			expect(sent.success, JSON.stringify(sent)).toBe(true);
-			expect((f.call.mock.calls[0][1] as { p_request: unknown }).p_request).toEqual({
-				...email,
-				attachments: ["finance/invoice-42.pdf", "finance/totals.csv"],
+			const envelope = JSON.parse(refused.contentItems[0]!.text) as CloudToolResult;
+			expect(envelope.status).toBe("denied");
+			expect(envelope.content).toMatchObject({
+				text: expect.stringContaining("INVALID_ARGUMENTS: An email carries no files, so nothing was sent."),
 			});
-			for (const [callId, attachments] of [
-				["mail_a1", ["finance/a.pdf", "finance/a.pdf"]],
-				["mail_a2", Array.from({ length: 11 }, (_, n) => `f${n}.pdf`)],
-				["mail_a3", ["../secrets.txt"]],
-				["mail_a4", "finance/a.pdf"],
-				["mail_a5", [42]],
-			] as const) {
-				const refused = await f.boundary.invoke(callId, "qorpera", "send_mail", { ...email, attachments });
-				expect(refused.success, callId).toBe(false);
-			}
-			expect(f.call).toHaveBeenCalledOnce();
+			expect(f.call).not.toHaveBeenCalled();
+			const sendMail = cloudEventTools(f.binding, f.run.identity, { call: f.call }).find(
+				(tool) => tool.name === "send_mail",
+			)!;
+			expect(sendMail.inputSchema.properties).not.toHaveProperty("attachments");
+			expect(sendMail.description).toContain("An email carries no files");
 		} finally {
 			f.run.close();
+		}
+	});
+
+	it("tells every refusal of an email as one, with its reason, and only a lost answer as unconfirmed", async () => {
+		const answer = (status: number, code: string, message: string) =>
+			Response.json({ code, message, details: null, hint: null }, { status });
+		const refused = (reason: string) => ["denied", `REFUSED: NOT_AVAILABLE: Nothing was sent. ${reason}`];
+		const limit = "The company has emailed the 50 recipients an hour and 200 a day its limits allow";
+		for (const [response, expected] of [
+			[
+				answer(501, "0A000", "Sending company mail is switched off"),
+				refused("Sending company mail is switched off"),
+			],
+			[
+				answer(403, "42501", "No mailbox of this company has that address"),
+				refused("No mailbox of this company has that address"),
+			],
+			[answer(400, "22023", "Mail request is invalid"), refused("Mail request is invalid")],
+			[answer(413, "54000", limit), refused(limit)],
+			[answer(400, "55000", "Run resume is not recorded"), refused("Run resume is not recorded")],
+			[answer(400, "22023", "Файл"), refused("this is not available now")],
+			[answer(503, "57014", "canceling statement"), ["unconfirmed", "TOOL_OUTCOME_UNCONFIRMED"]],
+			[new Response("bad gateway", { status: 502 }), ["unconfirmed", "TOOL_OUTCOME_UNCONFIRMED"]],
+		] as const) {
+			const { binding, authority } = nativeToolAuthorityFixture();
+			const run = await CloudNativeToolRun.open(
+				binding,
+				{ describeToolAuthority: async () => authority },
+				new AbortController().signal,
+			);
+			const boundary = new CloudNativeToolBoundary({
+				companyId: run.identity.companyId,
+				runId: run.identity.runId,
+				identity: run.identity,
+				tools: cloudEventTools(
+					binding,
+					run.identity,
+					new HttpCloudCompanyPathControl({
+						supabaseUrl: "https://example.supabase.test/",
+						serviceRoleKey: "sb_secret_test",
+						fetch: async () => response,
+					}),
+				),
+				assertActive: (signal) => run.assertActive(signal),
+				signal: run.signal,
+			});
+			try {
+				const reply = await boundary.invoke("m4", "qorpera", "send_mail", {
+					from: "support@mail.example.test",
+					to: ["bob@acme.test"],
+					subject: "Hi",
+					text: "Hello",
+				});
+				const envelope = JSON.parse(reply.contentItems[0]!.text) as CloudToolResult;
+				expect([envelope.status, (envelope.content as { text: string }).text]).toEqual(expected);
+			} finally {
+				run.close();
+			}
 		}
 	});
 

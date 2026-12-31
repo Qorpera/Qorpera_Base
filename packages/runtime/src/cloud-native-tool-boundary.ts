@@ -362,7 +362,7 @@ export class CloudToolOutcomeUnknown extends Error {
 }
 const REFUSAL_PLAIN = /^[\u0020-\u007e\u00c0-\u00ff]*$/;
 
-export function relayControlRefusal(error: unknown): never {
+export function relayControlRefusal(error: unknown, undone = ""): never {
 	if (error instanceof CloudControlRpcRefused || error instanceof CloudCompanyPathRpcRefusal) {
 		const plain = error.detail
 			.replace(/\u2192/g, "->")
@@ -371,7 +371,7 @@ export function relayControlRefusal(error: unknown): never {
 			.replace(/[\u2013\u2014]/g, "-")
 			.replace(/\u2026/g, "...");
 		throw new CloudToolRefusal(
-			plain && REFUSAL_PLAIN.test(plain) ? `NOT_AVAILABLE: ${plain}` : "NOT_AVAILABLE: this is not available now",
+			`NOT_AVAILABLE: ${undone && `${undone} `}${plain && REFUSAL_PLAIN.test(plain) ? plain : "this is not available now"}`,
 		);
 	}
 	throw error;
@@ -379,13 +379,19 @@ export function relayControlRefusal(error: unknown): never {
 
 export class CloudControlRefusalRelay {
 	readonly #uncertain = new Set<string>();
+	readonly #undone: string;
+
+	constructor(undone = "") {
+		this.#undone = undone;
+	}
 
 	async call<T>(operationKey: string | undefined, send: () => Promise<T>): Promise<T> {
 		try {
 			return await send();
 		} catch (error) {
 			const refused = error instanceof CloudControlRpcRefused || error instanceof CloudCompanyPathRpcRefusal;
-			if (refused && (operationKey === undefined || !this.#uncertain.has(operationKey))) relayControlRefusal(error);
+			if (refused && (operationKey === undefined || !this.#uncertain.has(operationKey)))
+				relayControlRefusal(error, this.#undone);
 			if (!refused && operationKey !== undefined) this.#uncertain.add(operationKey);
 			throw error;
 		}

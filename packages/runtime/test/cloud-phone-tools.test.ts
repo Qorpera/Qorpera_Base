@@ -6,6 +6,7 @@ import {
 	phoneCallCheck,
 } from "../src/cloud-action-review.ts";
 import type { CloudCompanyPathControl, CloudCompanyPathRpc } from "../src/cloud-company-path-gateway.ts";
+import { CloudControlRpcRefused } from "../src/cloud-control-errors.ts";
 import { CloudToolArgumentRefusal, CloudToolRefusal } from "../src/cloud-native-tool-boundary.ts";
 import { cloudPhoneTools } from "../src/cloud-phone-tools.ts";
 import { nativeToolAuthorityFixture } from "./fixtures/native-tool-authority-fixture.ts";
@@ -218,6 +219,31 @@ describe("cloudPhoneTools", () => {
 			"qorpera_get_phone_call",
 			"qorpera_get_phone_call",
 		]);
+	});
+
+	it("says that nobody was called when the platform cannot place a call, before a card and at the call", async () => {
+		const refuse = async (): Promise<never> => {
+			throw new CloudControlRpcRefused("0A000", "Phone calls cannot be placed here yet");
+		};
+		const [place] = cloudPhoneTools(BINDING, IDENTITY, { call: refuse });
+		const context = {
+			companyId: COMPANY_ID,
+			runId: RUN_ID,
+			callId: "tool-call-none",
+			argumentSha256: "c".repeat(64),
+			signal: new AbortController().signal,
+			identity: IDENTITY,
+			actionReviewId: REVIEW_ID,
+		};
+		const parsed = place.parseArguments({
+			operationKey: "call-none",
+			to: "+14155550199",
+			purpose: "Confirm pickup",
+			instructions: "Ask when order 42 is ready",
+		});
+		const said = new CloudToolRefusal("NOT_AVAILABLE: Nobody was called. Phone calls cannot be placed here yet");
+		await expect(place.prepare!(parsed, context)).rejects.toThrow(said);
+		await expect(place.execute(parsed, context)).rejects.toThrow(said);
 	});
 
 	it("recovers cleanly when a different approver has not yet accepted phone calling terms", async () => {

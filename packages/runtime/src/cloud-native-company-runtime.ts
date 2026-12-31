@@ -693,6 +693,16 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 		);
 	}
 
+	#queryPhoneCallsAvailable(signal: AbortSignal): Promise<boolean> {
+		return cloudToolRequest(
+			(requestSignal) => this.#paths.call("qorpera_phone_calls_available", {}, requestSignal),
+			signal,
+		).then(
+			(value) => value === true,
+			() => false,
+		);
+	}
+
 	#queryCompanyHome(binding: CloudNativeToolBinding, signal: AbortSignal): Promise<CloudCompanyHome | undefined> {
 		if (!this.#homeChannel) return Promise.resolve(undefined);
 		const request = cloudToolRequest(
@@ -1151,6 +1161,10 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 				wake.source.kind === "surface-escalation" && wake.payload.reason === "verification_requested";
 			let reviewSettled = false;
 			const machinesRequest = reviewing ? Promise.resolve(false) : this.#queryMachinesAvailable(signal);
+			const phoneCallsRequest =
+				reviewing || cloudWorkerToolFilter(wake).isWorker
+					? Promise.resolve(false)
+					: this.#queryPhoneCallsAvailable(signal);
 			const homeRequest =
 				isGeminiRun || isClaudeRun || reviewing
 					? Promise.resolve(undefined)
@@ -1349,6 +1363,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 			});
 			prefetchedLog.catch(() => undefined);
 			const machinesAvailable = await machinesRequest;
+			const phoneCallsAvailable = await phoneCallsRequest;
 			let home: CloudCompanyHome | undefined;
 			if (!isGeminiRun && !isClaudeRun) {
 				stage = "codex-home";
@@ -1931,7 +1946,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 													]
 												: []),
 											...cloudEventTools(binding, identity, this.#paths, folder.client),
-											...cloudPhoneTools(binding, identity, this.#paths),
+											...(phoneCallsAvailable ? cloudPhoneTools(binding, identity, this.#paths) : []),
 											...cloudSiteTools({
 												binding,
 												identity,

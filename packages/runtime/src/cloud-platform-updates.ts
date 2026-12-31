@@ -825,6 +825,13 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		title: "You see what stopped the company's work",
 		text: "Your senses can now hold stops: what was refused, what failed, which approvals wait, and which work was dropped, in the last 7 days and the 7 before. Until now each agent met these alone, and the same stop could come back every day. In a planning run, change the cause of the one that costs most, and a week later see from its count whether that worked. A coworker's message, a worker's result or a person's finished task wakes an agent only once. When that run fails, nothing starts it again: it is listed as dropped, and you look at what is already there and hand over the rest once.",
 	},
+	{
+		id: "only-what-works-is-offered",
+		kind: "behaviour",
+		date: "2026-12-31",
+		title: "Emails carry no files, and a refusal is told as one",
+		text: "send_mail cannot attach files from the company folder, and no longer offers it. An earlier email with files was never sent, even where the answer only said that the outcome was unconfirmed. If someone waits for one, tell them, and send the text again without promising a file. When an email is refused, the answer now says why and that nothing was sent. Phone calls are offered only where Qorpera can place them: without place_phone_call among your tools, promise no call. A call that could not be placed within ten minutes ends and says so.",
+	},
 ]);
 
 export const REFLECTION_DECISIONS = ["use", "later", "not", "reviewed"] as const;

@@ -350,6 +350,7 @@ async function fixture(
 	const reviewedTools: string[] = [];
 	/** The kernel's answer to whether any node can serve machines (an Error: the call fails). */
 	let machinesAnswer: unknown = true;
+	let phoneCallsAnswer: unknown = true;
 	/** SQL's answer to whether the run has a home (an Error: the call fails); none: SQL's own "no home". */
 	let homeAnswer: unknown = { schema: "qorpera.company-home/v1", available: false };
 	const folderReads: string[] = [];
@@ -396,6 +397,10 @@ async function fixture(
 			if (method === "qorpera_company_machines_available") {
 				if (machinesAnswer instanceof Error) throw machinesAnswer;
 				return machinesAnswer;
+			}
+			if (method === "qorpera_phone_calls_available") {
+				if (phoneCallsAnswer instanceof Error) throw phoneCallsAnswer;
+				return phoneCallsAnswer;
 			}
 			if (method === "qorpera_company_home_available") {
 				expect(args).toEqual({ p_binding: f.binding });
@@ -840,6 +845,9 @@ async function fixture(
 		},
 		homeAnswer: (value: unknown) => {
 			homeAnswer = value;
+		},
+		phoneCalls: (value: unknown) => {
+			phoneCallsAnswer = value;
 		},
 		/** What reached the native host's entry points, in order (with `wiring.dispatch`). */
 		entryCalls,
@@ -3713,6 +3721,22 @@ it("lists a company run's tool catalog, and the tools more_tools opens, in their
 		"end_role",
 		"manage_code",
 	]);
+});
+
+it("offers phone calls only when the platform can place one", async () => {
+	for (const answer of [false, null, new Error("lost")]) {
+		const f = await fixture("company-runtime");
+		f.phoneCalls(answer);
+		await f.runtime.execute(f.request, f.identityRoot, new AbortController().signal);
+		const evidence = await readFile(f.evidence, "utf8");
+		const names = offeredNames(JSON.parse(evidence));
+		expect(names).toContain("send_mail");
+		expect(names).not.toContain("place_phone_call");
+		expect(names).not.toContain("read_phone_call");
+		expect(evidence).not.toContain("# Phone calls");
+		await rm(f.identityRoot, { recursive: true, force: true });
+		await rm(f.companyRoot, { recursive: true, force: true });
+	}
 });
 
 it("offers make_picture to both Codex login and ChatGPT plan runs with a token", async () => {

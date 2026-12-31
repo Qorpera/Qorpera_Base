@@ -112,6 +112,15 @@ describe("good will from the cloud", () => {
 		await expect(startGoodWillCard(cloud, P)).rejects.toMatchObject({ refusal: "unavailable" });
 		fetch.mockResolvedValueOnce(Response.json({ refused: "not_a_founder" }, { status: 409 }));
 		await expect(startGoodWillCard(cloud, P)).rejects.toMatchObject({ refusal: "not_a_founder" });
+		fetch.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+		await expect(startGoodWillCard(cloud, P)).rejects.toMatchObject({ refusal: "not_open" });
+		fetch.mockResolvedValueOnce(Response.json({ code: "NOT_FOUND" }, { status: 404 }));
+		await expect(startGoodWillCard(cloud, P)).rejects.toMatchObject({ refusal: "not_open" });
+		fetch.mockResolvedValueOnce(Response.json({ error: "busy" }, { status: 503 }));
+		await expect(startGoodWillCard(cloud, P)).rejects.toMatchObject({ refusal: "unavailable" });
+		vi.spyOn(navigator, "onLine", "get").mockReturnValueOnce(false);
+		fetch.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+		await expect(startGoodWillCard(cloud, P)).rejects.toMatchObject({ refusal: "unavailable" });
 	});
 
 	it("takes Stripe's return from the address once", () => {
