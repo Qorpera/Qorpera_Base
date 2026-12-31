@@ -16,32 +16,45 @@ The invitation UUID is not an authorization credential. Acceptance still require
 
 Supabase automatically exposes the project URL and secret-key dictionary to the function. No database, Supabase, or Resend secret belongs in the desktop bundle.
 
+## What to set, in this order
+
+Until all of it is there no mail goes out, and the platform and the person who invites are told (below).
+
+1. The function's settings: `RESEND_API_KEY`, `QORPERA_INVITE_FROM` and `QORPERA_INVITE_URL`. On the platform's own servers a
+   setting is accepted only when its name is on the host's list of function settings.
+2. The function `profile-invitation-email`. On the platform's own servers it is added to the list of functions the host
+   serves, and the host's check no longer expects it to be missing.
+3. The Vault entry `qorpera_project_url`: the project's `https://` address, or on the platform's own servers the stack's
+   gateway inside the machine, the entry the job of `mail-outbox` already reads. Plain `http://` is taken only for that
+   gateway (`qorpera_mail_function_address`), since the key goes with the call; any other plain address is refused.
+4. The Vault entry `qorpera_invitation_worker_key`: a secret key of the stack. This one last: from here on mails go out.
+
+Creating or rotating the worker key and entering it into Vault are production credential operations. Do not place those
+values in migrations, source control, logs, or desktop configuration.
+
 ## Schedule
 
-Invoke the function every minute from Supabase Cron. Store the project URL and a Supabase secret key in Vault, then use `pg_cron` with `pg_net`:
+A new invitation calls the function at once. The job `qorpera-invitation-mails` (20261001510000, `pg_cron`, every five
+minutes) calls it again while a mail is due. It replaces the job `qorpera-profile-invitation-email` that operators made by
+hand, which the migration removes.
+
+## When a mail cannot be handed over
+
+- `qorpera_platform_mails` has one row for the invitation mail and one for the mail about a login (`LOGIN-MAIL.md`).
+  `trouble` says what is in the way and `since` from when: `no_address`, `address_outside` (plain http to elsewhere),
+  `no_key`, or `not_taken` (the function was called and took nothing for three minutes: it is not there, not set up, or
+  refuses the key). It is empty again when the function takes a mail. Each new trouble is one warning in the database's
+  log, where the platform's other faults are.
+- The invitation's delivery is marked `failed`, at once when an address or a key is missing and within ten minutes when the
+  function does not answer. The app shows whoever manages members that the email did not go out, with **Copy link**, which
+  gives the app's address: the invitation waits there for the invited email.
+- When the function takes a mail again, what was held goes out by itself if the invitation is open and younger than seven
+  days. An older one stays unsent until someone presses **Retry email**. The migration marks every mail that was waiting
+  before it the same way, so nothing older than that goes out when sending first works.
 
 ```sql
-select vault.create_secret('https://PROJECT_REF.supabase.co', 'qorpera_project_url');
-select vault.create_secret('sb_secret_REPLACE_ME', 'qorpera_invitation_worker_key');
-
-select cron.schedule(
-	'qorpera-profile-invitation-email',
-	'* * * * *',
-	$$
-	select net.http_post(
-		url := (select decrypted_secret from vault.decrypted_secrets where name = 'qorpera_project_url')
-			|| '/functions/v1/profile-invitation-email',
-		headers := jsonb_build_object(
-			'content-type', 'application/json',
-			'apikey', (select decrypted_secret from vault.decrypted_secrets where name = 'qorpera_invitation_worker_key')
-		),
-		body := '{}'::jsonb
-	);
-	$$
-);
+select mail, trouble, since from public.qorpera_platform_mails;
 ```
-
-Creating or rotating the worker key and entering it into Vault are production credential operations. Do not place those values in migrations, source control, logs, or desktop configuration.
 
 ## Delivery behavior
 

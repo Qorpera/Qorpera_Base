@@ -3,6 +3,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CompanyController } from "../src/app/company.ts";
 import { type InviteCalls, openInviteSheet } from "../src/app/views/invite-sheet.ts";
+import { renderTeam, type TeamFeedback } from "../src/app/views/team.ts";
+import { CloudApi } from "../src/cloud/api.ts";
+import type { Cloud } from "../src/cloud/client.ts";
 import type { HostedFriend, HostedProfileInvitation } from "../src/cloud/types.ts";
 import { h } from "../src/ui/dom.ts";
 import { fixture, id, profileA, settle, team, timestamp, userA } from "./fixtures.ts";
@@ -111,6 +114,78 @@ describe("the company's invite sheet", () => {
 		await settle();
 		expect(calls.inviteMember).toHaveBeenLastCalledWith(profileA.profileId, anna.email, "viewer");
 		expect(calls.cancelInvitation).not.toHaveBeenCalled();
+	});
+
+	it("says when the email did not go out, and gives the link to send instead", async () => {
+		const failed = (email: string, status: string) => ({
+			...invitation(email, "viewer"),
+			delivery: { status, attemptCount: 0, nextAttemptAt: timestamp },
+		});
+		const writeText = vi.fn<(text: string) => Promise<void>>(async () => {});
+		Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+		cleanup.push(() => Reflect.deleteProperty(navigator, "clipboard"));
+		sheet([failed("out@example.invalid", "failed"), failed("in@example.invalid", "pending")]);
+		await settle();
+		expect(people().slice(-2)).toEqual([
+			["out@example.invalid", "The email did not go out.", []],
+			["in@example.invalid", "Follows the chats. No subscription.", []],
+		]);
+		const copy = [...root()!.querySelectorAll("button")].filter((button) => button.textContent === "Copy link");
+		expect(copy).toHaveLength(1);
+		copy[0]!.click();
+		await settle();
+		const link = `${location.origin}${location.pathname}`;
+		const what = "Send them the link: they sign in as out@example.invalid and find the invitation.";
+		expect(writeText).toHaveBeenCalledWith(link);
+		expect(root()?.querySelector("[role=alert]")?.textContent).toBe(`The link is copied. ${what}`);
+		writeText.mockRejectedValueOnce(new Error("refused"));
+		[...root()!.querySelectorAll("button")].find((button) => button.textContent === "Copy link")!.click();
+		await settle();
+		expect(root()?.querySelector("[role=alert]")?.textContent).toBe(`${what} ${link}`);
+	});
+
+	it("asks the cloud whether a retried email is on its way", async () => {
+		const answer = (status: string) => ({ status, attempt_count: 0, next_attempt_at: timestamp, last_error: null });
+		const rpc = vi.fn().mockResolvedValueOnce(answer("pending")).mockResolvedValueOnce(answer("failed"));
+		const api = new CloudApi({ rpc } as unknown as Cloud);
+		const { id } = invitation("out@example.invalid", "viewer");
+		expect(await api.retryInvitationDelivery(profileA.profileId, id)).toBe(true);
+		expect(await api.retryInvitationDelivery(profileA.profileId, id)).toBe(false);
+	});
+
+	it("the team page offers the same link beside Retry email", async () => {
+		const f = fixture();
+		const company = new CompanyController(f.api, profileA, userA.id);
+		cleanup.push(() => company.stop());
+		const failed = invitation("out@example.invalid", "viewer");
+		company.store.set({
+			loading: false,
+			team: {
+				...team,
+				invitations: [{ ...failed, delivery: { status: "failed", attemptCount: 0, nextAttemptAt: timestamp } }],
+			},
+		});
+		const writeText = vi.fn<(text: string) => Promise<void>>(async () => {});
+		Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+		cleanup.push(() => Reflect.deleteProperty(navigator, "clipboard"));
+		const container = h("div");
+		document.body.append(container);
+		const feedback = vi.fn<(next: TeamFeedback) => void>();
+		renderTeam(f.api, company, container, {}, feedback, { onCompanyRemoved: vi.fn(), addFriend: vi.fn() });
+		const buttons = [...container.querySelectorAll("button")];
+		expect(buttons.map((button) => button.textContent)).toEqual(expect.arrayContaining(["Copy link", "Retry email"]));
+		buttons.find((button) => button.textContent === "Copy link")!.click();
+		await settle();
+		expect(writeText).toHaveBeenCalledWith(`${location.origin}${location.pathname}`);
+		expect(feedback.mock.calls.at(-1)?.[0].message).toContain("they sign in as out@example.invalid");
+		const retry = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+		f.api.retryInvitationDelivery = retry;
+		vi.spyOn(company, "refreshTeam").mockResolvedValue();
+		for (const said of ["The email did not go out.", "Delivery retry queued."]) {
+			buttons.find((button) => button.textContent === "Retry email")!.click();
+			await settle();
+			expect(feedback.mock.calls.at(-1)?.[0].message).toBe(said);
+		}
 	});
 
 	it("shows an invited friend's role, takes it back on a second press and changes it on the other", async () => {

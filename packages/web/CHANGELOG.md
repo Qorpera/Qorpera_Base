@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- Whoever invites someone sees when the email did not go out, in the invite sheet too, and can copy the link to send instead (`app/views/invite-sheet.ts`, `app/views/team.ts`, migration `20261001510000`), in English and Danish.
 - When an Interface moved to another repository while someone connected its website, the publishing guide says so and asks them to try again (`app/views/surface-site-panel.ts`, migration `20261001010000`), in English and Danish.
 - Someone who opens `#/new` without being signed in is asked to create an account, not welcomed back (`app/application.ts`), as someone with an idea from qorpera.com already was. "Already have an account?" still leads to sign-in.
 - Settings → AI subscriptions shows how many agents a plan has room for in this company and one sentence on why, and lets the login's owner set the company's share and pace (`app/views/settings-plan-room.ts`, `app/views/settings-connections.ts`, `cloud/plan-rooms.ts`, migration `20261001003000`), in English and Danish. Only in companies an operator has named; it changes no work.

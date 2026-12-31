@@ -102,7 +102,25 @@ export function inviteFriendRow(
 	);
 }
 
-export function inviteEmailRow(email: string, remove: () => void, busy = false): HTMLElement {
+export const mailFailed = (invitation: HostedProfileInvitation): boolean => invitation.delivery?.status === "failed";
+
+export async function copyInviteLink(email: string): Promise<string> {
+	const link = `${location.origin}${location.pathname}`;
+	const what = t("Send them the link: they sign in as {email} and find the invitation.", { email });
+	try {
+		await navigator.clipboard.writeText(link);
+		return `${t("The link is copied.")} ${what}`;
+	} catch {
+		return `${what} ${link}`;
+	}
+}
+
+export function inviteEmailRow(
+	email: string,
+	remove: () => void,
+	busy = false,
+	copyLink?: (() => void) | undefined,
+): HTMLElement {
 	return h(
 		"div",
 		{ class: "hero-invite-person" },
@@ -111,8 +129,9 @@ export function inviteEmailRow(email: string, remove: () => void, busy = false):
 			"div",
 			{ class: "hero-invite-who" },
 			h("strong", null, email),
-			h("small", null, t("Follows the chats. No subscription.")),
+			h("small", null, copyLink ? t("The email did not go out.") : t("Follows the chats. No subscription.")),
 		),
+		copyLink ? button(t("Copy link"), copyLink, { small: true, disabled: busy }) : null,
 		button(t("Remove"), remove, { small: true, disabled: busy }),
 	);
 }
@@ -200,6 +219,13 @@ export function openInviteSheet(company: CompanyController, calls: InviteCalls, 
 							invitation.email,
 							() => void run(() => calls.cancelInvitation(profileId, invitation.id)),
 							busy,
+							mailFailed(invitation)
+								? () =>
+										void copyInviteLink(invitation.email).then((said) => {
+											note = said;
+											draw();
+										})
+								: undefined,
 						),
 					),
 				note,
