@@ -63,6 +63,8 @@ select pg_temp.acct_assert(not exists (
 		'qorpera_company_machine_screen_watches',
 		'qorpera_founding_presence_devices', 'qorpera_friendships',
 		'qorpera_gemini_key_tickets', 'qorpera_gemini_keys',
+		-- WHY: both hold only what a member's own login did and what they answered to it (20261001506000), nothing of a company.
+		'qorpera_login_outcomes', 'qorpera_login_troubles_left',
 		'qorpera_mail_thread_reads', 'qorpera_member_default_models', 'qorpera_member_email_actions', 'qorpera_member_email_drafts',
 		-- The pages a member hid from their own rail (20260930697000).
 		'qorpera_member_hidden_interface_pages', 'qorpera_member_notifications', 'qorpera_member_phone_settings',

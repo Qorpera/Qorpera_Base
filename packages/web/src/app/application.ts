@@ -24,6 +24,7 @@ import { createWebDefaultModels } from "../cloud/default-models.ts";
 import { createDigitalPostKeys, readDigitalPost } from "../cloud/digital-post.ts";
 import { createWebEventHooks } from "../cloud/event-hooks.ts";
 import { interfacePageCalls } from "../cloud/interface-pages.ts";
+import { createWebLoginTroubles } from "../cloud/login-troubles.ts";
 import { connectExistingGoogleMailbox, pauseGoogleMailbox, reusableGoogleMailAccounts } from "../cloud/mail.ts";
 import { createWebMemberNotifications } from "../cloud/member-notifications.ts";
 import { createWebMissions } from "../cloud/missions.ts";
@@ -126,6 +127,7 @@ import { takeGoodWillReturn } from "./views/good-will-format.ts";
 import type { GroupDetails } from "./views/group-details.ts";
 import { HubController, renderHub } from "./views/hub.ts";
 import { _bootHub } from "./views/lazy-boot-hub.ts";
+import { LoginLine } from "./views/login-line.ts";
 import type { MemberChatView } from "./views/member-chat.ts";
 import {
 	hasWebsiteIdea,
@@ -388,6 +390,8 @@ export function mountApplication(
 	const rail = h("aside", { id: "company-navigation", class: "rail", "aria-label": t("Company navigation") });
 	const main = h("main", { class: "main", tabindex: "-1" });
 	const executionNotices = h("div", { class: "company-notices" });
+	const loginLines = h("div", { class: "login-lines-slot" });
+	let loginLine: LoginLine | undefined;
 	const backdrop = h("button", {
 		type: "button",
 		class: "navigation-backdrop",
@@ -414,6 +418,7 @@ export function mountApplication(
 		"div",
 		{ class: "frame" },
 		topbar,
+		loginLines,
 		h("div", { class: "body" }, backdrop, rail, reopenRailBtn, main),
 		versionLine,
 	);
@@ -1051,6 +1056,21 @@ export function mountApplication(
 		});
 	}
 	observeAccount();
+	function watchLogins(userId: string | undefined): void {
+		loginLine?.dispose();
+		loginLine = undefined;
+		if (!userId) return;
+		const client = createWebLoginTroubles(cloud, userId, accountAbort.signal, () => {
+			if (disposed || auth.userId !== userId) throw new Error("The account changed.");
+		});
+		loginLine = new LoginLine(
+			client,
+			accountAbort.signal,
+			() => openSettings("ai-subscriptions"),
+			() => void notices?.refresh(),
+		);
+		loginLines.replaceChildren(loginLine.el);
+	}
 	auth.store.subscribe(() => {
 		const userId = auth.userId;
 		if (userId !== accountUserId) {
@@ -1093,6 +1113,7 @@ export function mountApplication(
 			hub = new HubController(api, userId);
 			observeAccount();
 			if (userId) void hub.refresh();
+			watchLogins(userId);
 		}
 		render();
 	});
@@ -2782,6 +2803,7 @@ export function mountApplication(
 				},
 				() => openSettings("ai-subscriptions"),
 				() => controller.store.get().team?.capabilities.write === true,
+				(item) => loginLine?.covers(item) === true,
 			);
 			notices = createdNotices;
 			executionNotices.append(createdNotices.el);
