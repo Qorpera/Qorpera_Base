@@ -50,7 +50,7 @@ import {
 } from "../src/cloud-runtime-observability.ts";
 import { SITE_NAME_RULE } from "../src/cloud-site-tools.ts";
 import { SURFACE_ASK_OPTIONS_SCHEMA, surfaceAskButtonRules } from "../src/cloud-surface-tools.ts";
-import { buildSurfaceTurnBrief, PROPOSE_PRICES } from "../src/cloud-surface-turn-context.ts";
+import { buildSurfaceTurnBrief } from "../src/cloud-surface-turn-context.ts";
 import type { CloudWakeEnvelope } from "../src/cloud-wake-bus.ts";
 import { folderWriterFixture } from "./fixtures/folder-writer-fixture.ts";
 import { nativeToolAuthorityFixture } from "./fixtures/native-tool-authority-fixture.ts";
@@ -365,7 +365,6 @@ describe("the coding composition of a native turn", () => {
 				expect(options.prompt).toContain("Fix the delay after send");
 				expect(options.prompt).not.toContain(f.binding.credentialCapsuleId);
 				expect(options.runtimeInstructions).toContain("coding_ask");
-				expect(options.runtimeInstructions).toContain(`${PROPOSE_PRICES} Say it in notice too`);
 				// C4-1 (26 October 2026): asked to push, open a draft PR and report its link, Codex committed and ended its
 				// turn with a written answer, which fails as CODING_TURN_ENDED_WITHOUT_SUBMISSION. A turn ends by handing in
 				// or asking, those words mean a hand-in, and a blocker is handed in or asked about.
@@ -4891,6 +4890,7 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 			expect(offeredNames).not.toContain("data_describe");
 			expect(offeredNames).not.toContain("data_query");
 			expect(capturedPrompt).toContain("## Company Interfaces");
+			expect(capturedPrompt).toContain("## Prices\nWhere a page sells something");
 			expect(capturedPrompt).toContain("/company/surfaces/strategy");
 			expect(capturedPrompt).toContain("/company/code/surfaces/website");
 			expect(capturedPrompt).toContain("Sell direct to European installers.");
