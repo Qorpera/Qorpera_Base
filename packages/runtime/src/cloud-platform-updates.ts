@@ -774,7 +774,7 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		kind: "behaviour",
 		date: "2026-12-31",
 		title: "Pages customers see say only what is true",
-		text: "Sessions that build websites and apps no longer make up reviews, customers, numbers, certifications, prices, delivery terms or photos of the company's own product. They leave the gap and name it in their summary; the wording stays theirs. Work from before this had no such rule: read every live website once as a customer would and look for such facts that no member and no file gave. Ask the founders once, in one message, which are true and for the real facts and photos that are missing: they may have written some themselves. Have a session take out the rest, and tell an owner or admin the same day to put it live.",
+		text: "Sessions that build websites and apps are told not to make up reviews, customers, certifications, results or the company's people, also when asked to. Prices and terms you may still propose; they go live only on a member's yes. Pages from before this had no such rule: read every live website once as a customer would. Ask the founders once, in one message, about such claims that no member and no file gave. Have a session take out what they say is not true. What they have not answered about stays, since they may have written it themselves.",
 	},
 	{
 		id: "silence-stops-nothing",

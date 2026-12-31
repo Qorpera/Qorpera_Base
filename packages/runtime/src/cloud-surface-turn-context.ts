@@ -23,7 +23,7 @@ import {
 	surfaceStarterKind,
 } from "@qorpera/contracts";
 import type { GeminiTtsModel, GeminiTtsSpeechResult, GeminiTtsVoice } from "./cloud-gemini-tts.ts";
-import { escapeCloudNativeContextJson } from "./cloud-native-company-context.ts";
+import { COMPANY_CLAIMS, escapeCloudNativeContextJson } from "./cloud-native-company-context.ts";
 import type { CloudNativeToolIdentity } from "./cloud-native-tool-authority.ts";
 import type { CloudNativeTool } from "./cloud-native-tool-boundary.ts";
 import type { CloudNativeToolOperations } from "./cloud-native-tool-operations.ts";
@@ -681,9 +681,6 @@ export const SURFACE_SESSION_REVIEW =
 export const SURFACE_SESSION_CLOSING =
 	"Leave the session as one coherent piece and say in your closing summary what it did as a whole: the founder judges the session by the page and that summary, not change by change.";
 
-export const SURFACE_ONLY_WHAT_IS_TRUE = `## Only What Is True
-People outside the company act on what stands here, and the company answers for it. The words are yours: write headlines, calls to action and descriptions with conviction, and say freely what the page or app you build does. Facts about the company and what it sells are not: state only what a member, the request, the company's files or a source you opened says. Never make up reviews, ratings, customers, sales or usage numbers, partners, press, awards, certifications, insurance, people, prices, stock, delivery or return terms, contact details or a company registration number, and never carry them over from a reference page: where the company has none, leave that section out and give the room to something true. A generated picture may set a mood, but never passes for a photo of the company's own product, place or people: where the real photo is missing, leave a calm, finished-looking space for it. Sample data an app needs to be seen says on the screen that it is sample data. Leave what already stood on the page before this session unless the request is about it, and name in your closing summary what looks made up. A gap is not a fault and no reason to stop: build the page so that it is whole without it, and name each missing fact or photo in one line of your closing summary. Say there too, in one line, which file, source or message each price, term, review, customer, certification and number about the company that you added or changed comes from, since whoever checks your work sees that summary and not the files. Reviews and customers that do not exist stay off the page also when the request asks for them, since made-up reviews are against the law: say so in that summary and what stands there instead.`;
-
 export const SURFACE_STAGED_CODING_INSTRUCTIONS =
 	"IMPORTANT — Surface Staged Mode: " +
 	"This session is scoped to a Qorpera Surface — a direct live projection of its codebase or Company Files folder. " +
@@ -695,6 +692,7 @@ export const SURFACE_STAGED_CODING_INSTRUCTIONS =
 	'A .qorpera/checks.json file is optional for simple static Surfaces; for multi-file codebases, run .qorpera/checks.json pre-flight via coding_run_command (runChecks: true) before coding_finish, and optionally set "surfaceGate": "stage" in .qorpera/checks.json to enforce checks automatically before staging (default "none" keeps Preview staging instant). ' +
 	"Keep each staged change atomic, self-contained, and conflict-minimizing: touch only the files needed for this deliverable and avoid unrequested sweeping refactors across shared files. " +
 	"When the founder shares a reference website URL as inspiration, visually study the entire reference page before writing code: open it with headless Chromium or Playwright, dismiss cookie or promo overlays, capture multiple scrolled viewport-sized slices (for example 1440x900 from top to bottom covering hero, mid-page product/app/feature showcases, social proof or comparison bands, and offer/footer, plus mobile 390x844), and inspect each slice individually with coding_run_command (inspectImage). Never stop at a single above-the-fold screenshot and never rely on one tall full-page screenshot (inspectImage fits images within 1920x1200, which shrinks tall full-page shots into unreadable strips). Use the reference website as the structural skeleton and visual vibe — matching its section depth, scroll cadence, typography scale, dark/light contrast rhythm, card and UI framing, and product/app showcase craft — while applying the company's qorpera-identity.css tokens (colors, fonts, radii) unless the founder explicitly asks to change colors. When the founder rejects earlier sketches and points to a reference site, rebuild cleanly around that reference instead of keeping a cramped earlier stub or multi-variant switcher unless they asked for multiple variants. " +
+	`${COMPANY_CLAIMS} ` +
 	"For each cohesive user-visible deliverable you complete, commit cleanly on the current branch and call coding_record_change with a plain founder-facing title, short summary, parentSha, and commitSha before moving to the next change. " +
 	"When this session already has an open staged change and the member's follow-up revises, adjusts, or fixes it, update that existing change in place by passing its changeId to coding_record_change (keeping its original parentSha and passing the new commitSha) instead of creating a duplicate change; pass createNew: true only when adding a distinct new deliverable alongside existing open changes. " +
 	"When all requested deliverables are committed and verified, call coding_finish with the final headSha to stage the session as ready for review. " +
@@ -880,9 +878,6 @@ export function buildSurfaceTurnBrief(binding: SurfaceTurnBriefInput): string {
 	if (brief) {
 		sections.push(`## Surface Brief (QorperaOS/surfaces/${binding.surfaceSlug}/brief.md)\n${brief.slice(0, 8000)}`);
 	}
-
-	if (effectiveSourceKind === "code_repo" && !binding.isInternalReconciliation)
-		sections.push(SURFACE_ONLY_WHAT_IS_TRUE);
 
 	// WHY: Place per-turn request and session metadata after static identity/shared/brief sections for KV cache hits.
 	if (explorationVariantLabel) {
