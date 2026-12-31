@@ -199,13 +199,13 @@ begin
 		if v_rank is null then raise exception 'Give rank, the lowest first' using errcode = '22023'; end if;
 		update public.qorpera_to_prove set rank = v_rank, updated_at = v_now where id = v_entry.id;
 	elsif v_action = 'drawer' then
-		update public.qorpera_to_prove set place = 'drawer', ended_as = null, ended_note = null, ended_at = null,
+		update public.qorpera_to_prove set place = 'drawer', last_seen = null, ended_as = null, ended_note = null, ended_at = null,
 			ended_by_session_id = null, updated_at = v_now
 		where id = v_entry.id;
 	else
 		if v_note is null then
 			raise exception 'Say in note what was seen, or what the owner is asked' using errcode = '22023'; end if;
-		update public.qorpera_to_prove set place = 'ended', ended_as = v_action, ended_note = v_note, ended_at = v_now,
+		update public.qorpera_to_prove set place = 'ended', last_seen = null, ended_as = v_action, ended_note = v_note, ended_at = v_now,
 			ended_by_session_id = null, updated_at = v_now
 		where id = v_entry.id;
 	end if;

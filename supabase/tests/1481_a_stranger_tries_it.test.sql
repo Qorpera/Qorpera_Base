@@ -403,7 +403,7 @@ end $$;
 rollback to savepoint st_ready;
 
 do $$
-declare v_session uuid := pg_temp.cis('built')::uuid; v_run jsonb;
+declare v_session uuid := pg_temp.cis('built')::uuid; v_run jsonb; v_action text;
 begin
 	perform pg_temp.st_builds(v_session, '2');
 	perform pg_temp.st_tries(v_session, 'passed', 'Fine.');
@@ -417,6 +417,16 @@ begin
 		'34: a list of eight takes no ninth: ' || to_jsonb(pg_temp.tp_entry(1))::text);
 	perform pg_temp.base_assert(public.qorpera_to_prove_text(pg_temp.clp_company(), true) like E'%\nBack in the drawer lately: 1',
 		'34: and the list says which one fell back: ' || public.qorpera_to_prove_text(pg_temp.clp_company(), true));
+	update public.qorpera_to_prove set updated_at = clock_timestamp() - interval '8 days' where id = (pg_temp.tp_entry(1)).id;
+	perform pg_temp.base_assert(public.qorpera_to_prove_text(pg_temp.clp_company(), true) not like '%Back in the drawer%', '34: for seven days');
+	foreach v_action in array array['drawer', 'false', 'owner'] loop
+		update public.qorpera_to_prove set place = 'drawer', ended_as = null, ended_note = null, ended_at = null, updated_at = clock_timestamp(),
+			last_seen = 'It worked. The list was full, so it went to the drawer.' where id = (pg_temp.tp_entry(1)).id;
+		perform public.qorpera_to_prove_change(pg_temp.clp_company(), jsonb_build_object('action', v_action, 'number', 1, 'note', 'No.'));
+		perform public.qorpera_to_prove_change(pg_temp.clp_company(), '{"action":"drawer","number":1}');
+		perform pg_temp.base_assert((pg_temp.tp_entry(1)).last_seen is null and (pg_temp.tp_entry(1)).place = 'drawer'
+			and public.qorpera_to_prove_text(pg_temp.clp_company(), true) not like '%Back in the drawer%', '34: not one put there on purpose, after ' || v_action);
+	end loop;
 end $$;
 rollback to savepoint st_ready;
 
