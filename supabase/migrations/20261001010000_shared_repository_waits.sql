@@ -34,9 +34,9 @@ begin
 		begin
 			perform public.qorpera_surface_lock_repositories(p_profile_id, variadic p_keys || v_key);
 			if v_key is not distinct from (select repository_key from public.qorpera_surfaces where id = p_surface_id) then return; end if;
-			raise exception 'This Interface has just moved to another repository. Try again.' using errcode = '40001';
-		exception when serialization_failure then
-			if v_try = 2 then raise; end if;
+			raise exception using errcode = 'QSM01';
+		exception when sqlstate 'QSM01' then
+			if v_try = 2 then raise exception 'This Interface has just moved to another repository. Try again.' using errcode = '55000'; end if;
 		end;
 	end loop;
 end $$;

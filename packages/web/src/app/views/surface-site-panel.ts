@@ -148,6 +148,7 @@ const CONNECTION_PROBLEMS = new Set([
 	phrase("Wait for website jobs to finish before switching repositories."),
 	phrase("Publishing settings changed. Reopen the guide to review them."),
 	phrase("The GitHub repository or branch changed. Reopen the guide to review it."),
+	phrase("This Interface has just moved to another repository. Try again."),
 ]);
 
 function liveDomain(entry: SiteHostingEntry | undefined): SiteCustomDomain | undefined {

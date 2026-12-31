@@ -23,10 +23,10 @@ where slug like 'race-lands-%' and profile_id = '14890000-0000-4000-8000-0000000
 update public.qorpera_surface_settings set enabled = true;
 select dblink_connect(name, 'dbname=' || current_database()) from unnest(array['race_hold', 'race_act', 'race_look']) name \g /dev/null
 select set_config('qorpera_test.' || name || '_pid', (select pid::text from dblink(name, 'select pg_backend_pid()') as b(pid integer)), false)
-from unnest(array['race_hold', 'race_act']) name \g /dev/null
-select dblink_exec(name, 'set lock_timeout = ''20s''') from unnest(array['race_hold', 'race_act']) name \g /dev/null
+from unnest(array['race_hold', 'race_act', 'race_look']) name \g /dev/null
+select dblink_exec(name, 'set lock_timeout = ''20s''') from unnest(array['race_hold', 'race_act', 'race_look']) name \g /dev/null
 select dblink_exec(name, 'set request.jwt.claims = ''{"role":"authenticated","sub":"14890000-0000-4000-8000-00000000000a"}''')
-from unnest(array['race_hold', 'race_act']) name \g /dev/null
+from unnest(array['race_hold', 'race_act', 'race_look']) name \g /dev/null
 
 create function pg_temp.race_bind(p_surface uuid, p_repository text) returns text language sql as $$
 	select format('select public.qorpera_bind_surface_repository(%L, %L, null, %L)::text', p_surface, p_repository, 'main')
@@ -80,11 +80,11 @@ do $$ declare v_waits boolean := false; v_answer text; begin
 	perform * from dblink_get_result('race_act') as call(answer text);
 end $$;
 
-create function pg_temp.race_waits() returns boolean language plpgsql as $$ begin
+create function pg_temp.race_waits(p_conn text default 'race_act', p_by text default 'race_hold') returns boolean language plpgsql as $$ begin
 	for attempt in 1..400 loop
-		if current_setting('qorpera_test.race_hold_pid')::integer
-			= any(pg_blocking_pids(current_setting('qorpera_test.race_act_pid')::integer)) then return true; end if;
-		exit when dblink_is_busy('race_act') = 0;
+		if current_setting('qorpera_test.' || p_by || '_pid')::integer
+			= any(pg_blocking_pids(current_setting('qorpera_test.' || p_conn || '_pid')::integer)) then return true; end if;
+		exit when dblink_is_busy(p_conn) = 0;
 		perform pg_sleep(0.025);
 	end loop;
 	return false;
@@ -129,6 +129,32 @@ do $$ declare v_answer text; v_free boolean[]; begin
 	perform dblink_exec('race_act', 'commit');
 	if v_free is distinct from array[false, true] then
 		raise exception 'shared_repository_races: a figure holds the lock of the repository its Interface left: %', v_free; end if;
+end $$;
+
+do $$ declare v_state text; v_message text; begin
+	perform dblink_exec('race_hold', 'begin');
+	perform * from dblink('race_hold', pg_temp.race_bind('14890000-0000-4000-8000-000000000022', 'race/farther')) as bound(answer text);
+	perform dblink_exec('race_look', 'begin');
+	perform dblink_send_query('race_look', format('select pg_advisory_xact_lock(hashtextextended(%L, 0))::text',
+		'14890000-0000-4000-8000-000000000001:surface-repo:race/farther'));
+	perform dblink_send_query('race_act', format('select public.qorpera_set_surface_figure(%L, %L)::text', '14890000-0000-4000-8000-000000000022', 'compass'));
+	if not pg_temp.race_waits('race_look') or not pg_temp.race_waits() then
+		raise exception 'shared_repository_races: the figure or the next move did not wait'; end if;
+	perform dblink_exec('race_hold', 'commit');
+	perform * from dblink_get_result('race_look') as call(answer text);
+	perform * from dblink_get_result('race_look') as call(answer text);
+	if not pg_temp.race_waits('race_act', 'race_look') then
+		raise exception 'shared_repository_races: the figure did not follow its Interface'; end if;
+	perform * from dblink('race_look', pg_temp.race_bind('14890000-0000-4000-8000-000000000022', 'race/last')) as bound(answer text);
+	perform dblink_exec('race_look', 'commit');
+	begin
+		perform * from dblink_get_result('race_act') as call(answer text);
+	exception when others then
+		get stacked diagnostics v_state = returned_sqlstate, v_message = message_text;
+	end;
+	perform * from dblink_get_result('race_act') as call(answer text);
+	if v_state is distinct from '55000' or v_message is distinct from 'This Interface has just moved to another repository. Try again.' then
+		raise exception 'shared_repository_races: an Interface that moves twice answers % %', v_state, v_message; end if;
 end $$;
 
 select dblink_disconnect(name) from unnest(array['race_hold', 'race_act', 'race_look']) name \g /dev/null
