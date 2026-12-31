@@ -449,6 +449,8 @@ begin
 	update public.qorpera_runner_jobs set last_error = 'The output in "Shop [code=ZEBRAQUINCE:CUSTOMER]" was refused (422) [code=NATIVE_CODEX_TURN_COMPLETION:PROVIDER_FAILED]'
 	where run_id = (current_setting('qorpera_test.sb_bob')::jsonb ->> 'runId')::uuid;
 	perform pg_temp.sb_is('{stops,failed}', '[{"count":1,"reason":"NATIVE_CODEX_TURN_COMPLETION:PROVIDER_FAILED"}]', 'a known code is told, a word before it is not');
+	perform pg_temp.base_assert(public.qorpera_self_building_word('error', '[code=TIMEOUT] refused [code=RUN_COMPLETION_REFUSED] in Shop [code=ZEBRAQUINCE]')
+		= 'RUN_COMPLETION_REFUSED', 'a word after a known code hides it');
 	perform pg_temp.base_assert(not exists (select 1 from unnest(array['tool', 'rule', 'error', 'not_started']) as list(name),
 		unnest(array['ZEBRAQUINCE', 'zebraquince', '[code=ZEBRAQUINCE]', 'NATIVE_ZEBRAQUINCE:TIMEOUT', 'send_mail zebraquince', 'Brought forward: zebraquince',
 			'The run could not start: zebraquince', 'A member stopped zebraquince', '', null]) as given(word)
