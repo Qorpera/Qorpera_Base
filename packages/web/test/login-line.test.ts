@@ -49,6 +49,7 @@ const refused = (changes: Partial<LoginTroubleOwn> = {}): LoginTroubleOwn => ({
 	account: "anna@x.test",
 	trouble: "refused",
 	refusal: "chatgpt",
+	model: null,
 	times: 3,
 	until: null,
 	checkIns: [held(11, "Alfa", true), held(12, "Beta", true), held(13, "Gamma", false)],
@@ -95,7 +96,7 @@ describe("the line about a login", () => {
 				refused({ trouble: "signed_out", checkIns: next }),
 				refused({ trouble: "works_again" }),
 				refused({ trouble: "used_up", until, checkIns: many }),
-				refused({ provider: "claude", refusal: "model_not_allowed", checkIns: next }),
+				refused({ provider: "claude", refusal: "model_not_allowed", model: "claude-opus-5-6", checkIns: next }),
 			].map((trouble) => [
 				loginTroubleText(trouble).replace(/(until|op til) .*\.$/, "$1 …."),
 				loginTroubleMore(trouble),
@@ -118,7 +119,7 @@ describe("the line about a login", () => {
 				"Login: anna@x.test. The work goes on by itself then. Stopped: C1, C2, C3 and 2 more.",
 			],
 			[
-				"Your Claude organisation does not allow the model. Next to stop: Gamma.",
+				"Your Claude organisation does not allow Opus 5.6. Next to stop: Gamma.",
 				"Login: anna@x.test. Refused 3 times. Ask the organisation's admin to allow it.",
 			],
 		]);
@@ -155,6 +156,7 @@ describe("the line about a login", () => {
 			login: null,
 			trouble: "no_login",
 			refusal: null,
+			model: null,
 			times: 0,
 			until: null,
 			checkIns: [held(11, "Alfa", true)],
@@ -163,7 +165,9 @@ describe("the line about a login", () => {
 			[
 				refused({ ...own, trouble: "signed_out" }),
 				refused({ ...own, trouble: "used_up", until }),
+				refused({ ...own, refusal: "key_no_access", model: "claude-opus-5-6" }),
 				refused({ ...own, refusal: "key_no_access" }),
+				refused({ ...own, trouble: "works_again", refusal: "key_no_access", model: "claude-opus-5-6" }),
 				nobody,
 			].map((trouble) => [
 				loginTroubleText(trouble).replace(/(until|tilbage til) .*\.$/, "$1 …."),
@@ -173,16 +177,23 @@ describe("the line about a login", () => {
 			["Alfa has stopped: your Claude API key no longer works.", "Add a new one in Settings."],
 			["Alfa has stopped: your Claude API key is held back until ….", "See why in Settings."],
 			[
+				"Alfa has stopped: your Claude API key can't use Opus 5.6.",
+				"Refused 3 times. Check at Anthropic what the key may use.",
+			],
+			[
 				"Alfa has stopped: your Claude API key can't use the model.",
 				"Refused 3 times. Check at Anthropic what the key may use.",
 			],
+			["Alfa is still off: another model is chosen now.", ""],
 			["Alfa has stopped: no login of yours pays for it yet.", ""],
 		]);
 		setLanguagePreference("da");
 		expect(said().map(([first]) => first)).toEqual([
 			"Alfa står stille: din Claude API-nøgle virker ikke længere.",
 			"Alfa står stille: din Claude API-nøgle er holdt tilbage til ….",
+			"Alfa står stille: din Claude API-nøgle kan ikke bruge Opus 5.6.",
 			"Alfa står stille: din Claude API-nøgle kan ikke bruge modellen.",
+			"Alfa er stadig slået fra: der er valgt en anden model nu.",
 			"Alfa står stille: ingen af dine logins betaler for det endnu.",
 		]);
 	});
@@ -248,12 +259,12 @@ describe("the line about a login", () => {
 		const { client, view, press } = setup([refused()]);
 		await vi.advanceTimersByTimeAsync(0);
 		await press("Leave them off");
-		expect(client.leaveOff).toHaveBeenCalledExactlyOnceWith([id(11), id(12)], id(1), expect.anything());
+		expect(client.leaveOff).toHaveBeenCalledExactlyOnceWith([id(11), id(12), id(13)], id(1), expect.anything());
 		expect(view.el.hidden).toBe(true);
 		const early = setup([refused({ times: 1, checkIns: [held(11, "Alfa", false)] })]);
 		await vi.advanceTimersByTimeAsync(0);
 		await early.press("Hide until one stops");
-		expect(early.client.leaveOff).toHaveBeenCalledExactlyOnceWith([], id(1), expect.anything());
+		expect(early.client.leaveOff).toHaveBeenCalledExactlyOnceWith([id(11)], id(1), expect.anything());
 	});
 
 	it("says when a press did not work, and lets the member try again", async () => {
@@ -376,6 +387,7 @@ describe("what the database says", () => {
 			login: null,
 			trouble: "no_login",
 			refusal: null,
+			model: null,
 			times: 0,
 			until: null,
 			checkIns: refused().checkIns,

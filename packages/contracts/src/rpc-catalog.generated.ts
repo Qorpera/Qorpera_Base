@@ -11,8 +11,8 @@ export interface RpcCatalogEntry {
 export const RPC_CATALOG_META = {
 	migrationCount: 1033,
 	lastMigration: "20261001506000_a_refused_login_says_so.sql",
-	migrationsSha256: "8be37be0e843827abd0fea3f08787f20ce7428065327f376967cbec2f58328fd",
-	rpcCount: 3448,
+	migrationsSha256: "56715ce63e1e9499c7af537abfe97534fc13728baa41244bc9e5e957810f0f29",
+	rpcCount: 3452,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -293,6 +293,7 @@ export const RPC_CATALOG = {
 	qorpera_chatgpt_plan_routine_offer_shown: { overloads: [{ r: ["p_profile_id","p_user_id"], o: [] }], roles: [] },
 	qorpera_check_company_path_mutation: { overloads: [{ r: ["p_environment_id","p_binding","p_plan"], o: [] }], roles: ["service_role"] },
 	qorpera_check_company_site_slug: { overloads: [{ r: ["p_site_id","p_slug"], o: [] }], roles: ["authenticated"] },
+	qorpera_check_in_refusal: { overloads: [{ r: ["p_automation","p_login"], o: [] }], roles: [] },
 	qorpera_check_member_quotes: { overloads: [{ r: ["p_profile_id","p_environment_id","p_body"], o: [] }], roles: [] },
 	qorpera_check_native_run: { overloads: [{ r: ["p_environment_id","p_binding"], o: [] }], roles: ["service_role"] },
 	qorpera_check_node_update: { overloads: [{ r: ["p_node_id","p_capability_revision","p_capability","p_release_sha256","p_intent_sha256"], o: [] }], roles: ["anon","authenticated","service_role"] },
@@ -1125,6 +1126,7 @@ export const RPC_CATALOG = {
 	qorpera_fill_company_account: { overloads: [{ r: ["p_broker_authority_id","p_broker_capability_sha256","p_binding","p_receipt_id","p_envelope","p_downstream_idempotency_sha256"], o: [] }], roles: [] },
 	qorpera_fill_company_account_on_machine: { overloads: [{ r: ["p_broker_authority_id","p_broker_capability_sha256","p_binding","p_receipt_id","p_envelope","p_downstream_idempotency_sha256","p_executor_owner","p_placement_id","p_boot_id","p_fill_public_key"], o: [] }], roles: [] },
 	qorpera_fill_event_hook_secret: { overloads: [{ r: ["p_broker_authority_id","p_broker_capability_sha256","p_binding","p_receipt_id","p_envelope","p_downstream_idempotency_sha256"], o: [] }], roles: [] },
+	qorpera_fill_login_outcomes: { overloads: [{ r: ["p_from"], o: [] }], roles: [] },
 	qorpera_fill_places: { overloads: [{ r: ["p_at"], o: [] }], roles: [] },
 	qorpera_fill_places_lock: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: [] },
 	qorpera_fill_places_pace: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: [] },
@@ -1806,7 +1808,9 @@ export const RPC_CATALOG = {
 	qorpera_login_identity_releasing: { overloads: [{ r: ["p_profile_id","p_compute_identity_id","p_allocation_id"], o: [] }], roles: ["service_role"] },
 	qorpera_login_json: { overloads: [{ r: ["p_login","p_connection_id"], o: [] }], roles: [] },
 	qorpera_login_proved_at: { overloads: [{ r: ["p_login"], o: [] }], roles: [] },
+	qorpera_login_refusal: { overloads: [{ r: ["p_run_id"], o: [] }], roles: [] },
 	qorpera_login_refused: { overloads: [{ r: ["p_login"], o: [] }], roles: [] },
+	qorpera_login_signed_in_at: { overloads: [{ r: ["p_login"], o: [] }], roles: [] },
 	qorpera_login_troubles: { overloads: [{ r: ["p_user_id"], o: [] }], roles: [] },
 	qorpera_look_waits_for_place: { overloads: [{ r: ["p_automation","p_at"], o: [] }], roles: [] },
 	qorpera_machine_account_fill_operation: { overloads: [{ r: ["p_envelope"], o: [] }], roles: [] },

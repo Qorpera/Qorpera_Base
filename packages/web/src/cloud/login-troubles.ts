@@ -21,6 +21,7 @@ export interface HeldCheckIn {
 }
 interface Trouble {
 	readonly refusal: string | null;
+	readonly model: string | null;
 	readonly times: number;
 	readonly until: string | null;
 	readonly checkIns: readonly HeldCheckIn[];
@@ -78,6 +79,7 @@ function trouble(value: unknown): LoginTrouble[] {
 		{
 			...(kind ? { ...named(raw), trouble: kind } : { login: null, trouble: "no_login" as const }),
 			refusal: typeof raw.refusal === "string" ? raw.refusal : null,
+			model: typeof raw.model === "string" && raw.model && raw.model.length <= 80 ? raw.model : null,
 			times,
 			until,
 			checkIns: rows(raw.checkIns).map((item) => {

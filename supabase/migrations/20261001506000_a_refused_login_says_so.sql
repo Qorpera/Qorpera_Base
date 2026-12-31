@@ -1,9 +1,5 @@
 set local lock_timeout = '3s';
 
-alter table public.qorpera_surface_automations
-	add column chatgpt_connection_id uuid references public.qorpera_provider_connections(id) on delete set null,
-	add column turned_off_by uuid references auth.users(id) on delete set null;
-
 create table public.qorpera_login_outcomes (
 	login uuid primary key,
 	owner_user_id uuid not null references auth.users(id) on delete cascade,
@@ -15,20 +11,64 @@ create table public.qorpera_login_outcomes (
 alter table public.qorpera_login_outcomes enable row level security;
 revoke all on public.qorpera_login_outcomes from public, anon, authenticated, service_role;
 comment on table public.qorpera_login_outcomes is
-	'20261001506000: when the provider last refused a run on a login, and when a run on it last ended well (to the hour).';
+	'20261001506000: when the provider last refused a run because of the login that paid, and when a run on it last ended well. '
+	'A refusal of a model says nothing about the login and is not kept here.';
+
+create function public.qorpera_connection_login(p_connection_id uuid)
+returns uuid language sql stable security definer set search_path = '' as $$
+	select coalesce(public.qorpera_claude_login_now(public.qorpera_connection_claude_login(connection.id)),
+		(select (public.qorpera_capsule_model_login(version.credential_capsule_id)).id from public.qorpera_provider_connection_versions as version
+			where version.connection_id = connection.id order by version.version desc limit 1), connection.id)
+	from public.qorpera_provider_connections as connection where connection.id = p_connection_id
+$$;
+
+create function public.qorpera_login_refusal(p_run_id uuid)
+returns text language sql stable security definer set search_path = '' as $$
+	select refused.name from public.qorpera_run_provider_refusal(p_run_id) as refused(name)
+	where refused.name not in ('model_not_allowed', 'key_no_access')
+$$;
+
+create function public.qorpera_fill_login_outcomes(p_from timestamptz)
+returns void language sql security definer set search_path = '' as $$
+	with paid as materialized (
+		select connection.id, connection.owner_user_id, public.qorpera_connection_login(connection.id) as login
+		from public.qorpera_provider_connections as connection where connection.owner_user_id is not null
+	), ended as (
+		select paid.login, paid.owner_user_id, job.status, job.finished_at,
+			case when job.status = 'failed' then public.qorpera_login_refusal(run.id) end as refusal
+		from public.qorpera_runner_jobs as job
+		join public.qorpera_execution_runs as run on run.id = job.run_id
+		join public.qorpera_execution_sponsor_versions as sponsor on sponsor.binding_id = run.sponsor_binding_id and sponsor.version = run.sponsor_version
+		join paid on paid.id = sponsor.provider_connection_id
+		where job.status in ('completed', 'failed') and job.finished_at >= p_from
+	)
+	insert into public.qorpera_login_outcomes as told (login, owner_user_id, refused_at, refusal, worked_at)
+	select ended.login, (array_agg(ended.owner_user_id))[1], max(ended.finished_at) filter (where ended.refusal is not null),
+		(array_agg(ended.refusal order by ended.finished_at desc) filter (where ended.refusal is not null))[1],
+		max(ended.finished_at) filter (where ended.status = 'completed')
+	from ended where ended.status = 'completed' or ended.refusal is not null group by ended.login
+	on conflict (login) do update set refused_at = greatest(told.refused_at, excluded.refused_at),
+		refusal = coalesce(excluded.refusal, told.refusal), worked_at = greatest(told.worked_at, excluded.worked_at)
+$$;
+-- WHY: filled before the check-ins are locked below, since reading every run takes a while; the runs that end meanwhile are read last.
+select public.qorpera_fill_login_outcomes('-infinity');
 
 create table public.qorpera_login_troubles_left (
 	user_id uuid not null references auth.users(id) on delete cascade,
 	login uuid not null,
 	mark text not null check (char_length(mark) between 1 and 200),
 	left_at timestamptz not null default clock_timestamp(),
-	primary key (user_id, login)
+	primary key (user_id, login, mark)
 );
 alter table public.qorpera_login_troubles_left enable row level security;
 revoke all on public.qorpera_login_troubles_left from public, anon, authenticated, service_role;
 comment on table public.qorpera_login_troubles_left is
 	'20261001506000: the trouble of a login its owner has answered with "Leave them off" while a check-in had yet to stop: '
 	'not told again until one stops.';
+
+alter table public.qorpera_surface_automations
+	add column chatgpt_connection_id uuid references public.qorpera_provider_connections(id) on delete set null,
+	add column turned_off_by uuid references auth.users(id) on delete set null;
 
 create function public.qorpera_surface_automation_turned_off()
 returns trigger language plpgsql security definer set search_path = '' as $$
@@ -40,32 +80,19 @@ end $$;
 create trigger qorpera_surface_automation_turned_off before update of enabled on public.qorpera_surface_automations
 	for each row execute function public.qorpera_surface_automation_turned_off();
 
-create function public.qorpera_connection_login(p_connection_id uuid)
-returns uuid language sql stable security definer set search_path = '' as $$
-	select coalesce(public.qorpera_claude_login_now(public.qorpera_connection_claude_login(connection.id)),
-		(select (public.qorpera_capsule_model_login(version.credential_capsule_id)).id from public.qorpera_provider_connection_versions as version
-			where version.connection_id = connection.id order by version.version desc limit 1), connection.id)
-	from public.qorpera_provider_connections as connection where connection.id = p_connection_id
-$$;
-
 create function public.qorpera_note_login_outcome(p_run_id uuid, p_status text)
 returns void language plpgsql security definer set search_path = '' set lock_timeout = '1s' as $$
-declare v_refusal text; v_login uuid; v_owner uuid; v_at timestamptz;
+declare v_refusal text := case when p_status <> 'completed' then public.qorpera_login_refusal(p_run_id) end;
 begin
-	if p_run_id is null or p_status not in ('completed', 'failed', 'requires_review') then return; end if;
-	if p_status <> 'completed' then
-		v_refusal := public.qorpera_run_provider_refusal(p_run_id);
-		if v_refusal is null then return; end if;
-	end if;
-	select public.qorpera_connection_login(connection.id), connection.owner_user_id, coalesce(job.finished_at, clock_timestamp())
-	into v_login, v_owner, v_at from public.qorpera_execution_runs as run
+	if p_status <> 'completed' and v_refusal is null then return; end if;
+	insert into public.qorpera_login_outcomes as told (login, owner_user_id, refused_at, refusal, worked_at)
+	select public.qorpera_connection_login(connection.id), connection.owner_user_id, case when v_refusal is not null then ended.at end, v_refusal,
+		case when v_refusal is null then ended.at end
+	from public.qorpera_execution_runs as run
 	join public.qorpera_runner_jobs as job on job.id = run.job_id
 	join public.qorpera_execution_sponsor_versions as sponsor on sponsor.binding_id = run.sponsor_binding_id and sponsor.version = run.sponsor_version
-	join public.qorpera_provider_connections as connection on connection.id = sponsor.provider_connection_id where run.id = p_run_id;
-	if v_login is null or v_owner is null or (v_refusal is null and exists (select 1 from public.qorpera_login_outcomes as told
-		where told.login = v_login and told.worked_at > v_at - interval '1 hour' and told.refused_at > told.worked_at is not true)) then return; end if;
-	insert into public.qorpera_login_outcomes as told (login, owner_user_id, refused_at, refusal, worked_at)
-	values (v_login, v_owner, case when v_refusal is not null then v_at end, v_refusal, case when v_refusal is null then v_at end)
+	join public.qorpera_provider_connections as connection on connection.id = sponsor.provider_connection_id and connection.owner_user_id is not null
+	cross join lateral (select coalesce(job.finished_at, clock_timestamp()) as at) as ended where run.id = p_run_id
 	on conflict (login) do update set refused_at = greatest(told.refused_at, excluded.refused_at),
 		refusal = coalesce(excluded.refusal, told.refusal), worked_at = greatest(told.worked_at, excluded.worked_at);
 exception when others then
@@ -73,11 +100,16 @@ exception when others then
 	raise warning '20261001506000: what run % says about its login was not kept: % (%)', p_run_id, sqlerrm, sqlstate;
 end $$;
 
+create function public.qorpera_login_signed_in_at(p_login uuid)
+returns timestamptz language sql stable security definer set search_path = '' as $$
+	select greatest((select login.created_at from public.qorpera_claude_logins as login where login.id = p_login),
+		(select max(version.created_at) from public.qorpera_model_login_versions as version where version.login_id = p_login and version.origin = 'sign_in'))
+$$;
+
 create function public.qorpera_login_proved_at(p_login uuid)
 returns timestamptz language sql stable security definer set search_path = '' as $$
-	select greatest((select told.worked_at from public.qorpera_login_outcomes as told where told.login = p_login),
-		(select login.created_at from public.qorpera_claude_logins as login where login.id = p_login),
-		(select max(version.created_at) from public.qorpera_model_login_versions as version where version.login_id = p_login and version.origin = 'sign_in'))
+	select greatest(public.qorpera_login_signed_in_at(p_login),
+		(select told.worked_at from public.qorpera_login_outcomes as told where told.login = p_login))
 $$;
 
 create function public.qorpera_login_refused(p_login uuid)
@@ -145,9 +177,38 @@ returns table (login uuid, connection_id uuid, kind text) language sql stable se
 	where public.qorpera_login_accepted(working.login, working.connection_id)
 $$;
 
+create function public.qorpera_check_in_refusal(p_automation public.qorpera_surface_automations, p_login uuid,
+	out refusal text, out model text, out stands boolean)
+language plpgsql stable security definer set search_path = '' as $$
+declare
+	v_routine public.qorpera_cloud_routines%rowtype;
+	v_run public.qorpera_execution_runs%rowtype;
+	v_at timestamptz;
+begin
+	select * into v_routine from public.qorpera_cloud_routines where id = p_automation.routine_id;
+	if coalesce(v_routine.provider_refusals, 0) = 0 or p_login is null
+		or public.qorpera_connection_login(v_routine.provider_refused_connection_id) is distinct from p_login then stands := false; return; end if;
+	refusal := v_routine.provider_refusal;
+	select run.* into v_run from public.qorpera_wake_occurrences as wake
+	join public.qorpera_execution_runs as run on run.id = wake.run_id
+	join public.qorpera_runner_jobs as job on job.id = run.job_id and job.status = 'failed'
+	where wake.routine_id = v_routine.id and public.qorpera_run_provider_refusal(run.id) is not null order by job.finished_at desc limit 1;
+	select job.finished_at into v_at from public.qorpera_runner_jobs as job where job.id = v_run.job_id;
+	v_at := coalesce(v_at, v_routine.provider_refused_since);
+	if refusal not in ('model_not_allowed', 'key_no_access') then
+		stands := greatest(v_at, (select told.refused_at from public.qorpera_login_outcomes as told where told.login = p_login))
+			> coalesce(public.qorpera_login_proved_at(p_login), '-infinity');
+		return;
+	end if;
+	if public.qorpera_login_signed_in_at(p_login) > v_at then refusal := null; stands := false; return; end if;
+	model := v_run.model_id;
+	-- WHY: asked of the refused run itself, this answers with the model the check-in would take now.
+	stands := model is null or public.qorpera_claude_run_choice(v_run) ->> 'model' is not distinct from model;
+end $$;
+
 create function public.qorpera_login_troubles(p_user_id uuid)
 returns table (automation_id uuid, profile_id uuid, company text, title text, login uuid, connection_id uuid, trouble text,
-	refusal text, times integer, until timestamptz, mark text, stopped boolean)
+	refusal text, model text, times integer, until timestamptz, mark text, stopped boolean)
 language plpgsql stable security definer set search_path = '' as $$
 #variable_conflict use_column
 declare
@@ -157,6 +218,7 @@ declare
 	v_read_for uuid;
 	v_unpinned uuid;
 	v_room boolean;
+	v_refusal record;
 begin
 	for v_row in select automation.id, automation.profile_id, company.name as company, automation.title, automation.enabled,
 			automation.status, automation.target_surface_slug, automation.claude_binding_id, automation.chatgpt_connection_id,
@@ -173,16 +235,16 @@ begin
 		order by automation.profile_id, automation.id
 	loop
 		automation_id := v_row.id; profile_id := v_row.profile_id; company := v_row.company; title := v_row.title;
-		login := null; connection_id := null; trouble := null; refusal := null; times := null; until := null; mark := null; stopped := false;
+		login := null; connection_id := null; trouble := null; refusal := null; model := null; times := null; until := null; mark := null; stopped := false;
 		if not v_row.enabled then
 			stopped := true; mark := 'refused:' || extract(epoch from v_row.provider_refused_since);
 			select connection.id into connection_id from public.qorpera_provider_connections as connection
 			where connection.id = v_row.provider_refused_connection_id and connection.owner_user_id = p_user_id;
 			if connection_id is null then trouble := 'no_login'; mark := 'no_login'; return next; continue; end if;
 			login := public.qorpera_connection_login(connection_id);
-			trouble := case when public.qorpera_login_proved_at(login) > coalesce((select told.refused_at from public.qorpera_login_outcomes as told
-				where told.login = qorpera_login_troubles.login), v_row.provider_refused_since) then 'works_again' else 'refused' end;
-			refusal := v_row.provider_refusal; times := v_row.provider_refusals;
+			select * into v_refusal from public.qorpera_check_in_refusal(v_row.itself, login);
+			trouble := case when v_refusal.stands then 'refused' else 'works_again' end;
+			refusal := v_refusal.refusal; model := v_refusal.model; times := v_row.provider_refusals;
 			return next;
 			continue;
 		end if;
@@ -231,10 +293,12 @@ begin
 				if trouble = 'signed_out' then login := public.qorpera_connection_login(connection_id); else connection_id := null; end if;
 			end if;
 		end if;
-		if trouble is null and v_row.provider_refusals > 0 and public.qorpera_login_refused(login)
-			and public.qorpera_connection_login(v_row.provider_refused_connection_id) = login then
-			trouble := 'refused'; refusal := v_row.provider_refusal; times := v_row.provider_refusals;
-			mark := 'refused:' || extract(epoch from v_row.provider_refused_since);
+		if trouble is null and v_row.provider_refusals > 0 then
+			select * into v_refusal from public.qorpera_check_in_refusal(v_row.itself, login);
+			if v_refusal.stands then
+				trouble := 'refused'; refusal := v_refusal.refusal; model := v_refusal.model; times := v_row.provider_refusals;
+				mark := 'refused:' || extract(epoch from v_row.provider_refused_since);
+			end if;
 		elsif trouble = 'used_up' then
 			mark := 'used_up:' || coalesce(date_trunc('hour', until)::text, 'open');
 			continue when not v_waits and (until is null or v_row.next_run_at is null or v_row.next_run_at >= until);
@@ -260,11 +324,11 @@ begin
 			case when bool_or(rows.trouble = 'no_login') then 'no_login' when bool_or(rows.trouble = 'signed_out') then 'signed_out'
 				when bool_or(rows.trouble = 'used_up') then 'used_up' when bool_or(rows.trouble = 'refused') then 'refused' else 'works_again' end as trouble,
 			(array_agg(rows.refusal order by rows.times desc nulls last))[1] as refusal, max(rows.times) as times, max(rows.until) as until,
-			bool_or(rows.stopped) as stopped, min(rows.mark) filter (where not rows.stopped) as mark
-		from rows group by rows.login
+			rows.model, bool_or(rows.stopped) as stopped, min(rows.mark) filter (where not rows.stopped) as mark
+		from rows group by rows.login, rows.model
 	)
 	select jsonb_build_object('schema', 'qorpera.login-troubles/v1', 'logins', coalesce(jsonb_agg(
-		public.qorpera_login_json(logins.login, logins.connection_id) || jsonb_build_object('trouble', logins.trouble, 'refusal', logins.refusal,
+		public.qorpera_login_json(logins.login, logins.connection_id) || jsonb_build_object('trouble', logins.trouble, 'refusal', logins.refusal, 'model', logins.model,
 			'times', logins.times, 'until', logins.until, 'checkIns', (
 				select jsonb_agg(jsonb_build_object('automationId', rows.automation_id, 'companyId', rows.profile_id, 'company', rows.company,
 					'title', rows.title, 'routineId', automation.routine_id, 'stopped', rows.stopped, 'offers', coalesce((
@@ -273,7 +337,8 @@ begin
 							and (offers.login is distinct from rows.login or rows.trouble = 'works_again')), '[]'::jsonb))
 					order by rows.stopped desc, rows.company, rows.title, rows.automation_id)
 				from rows join public.qorpera_surface_automations as automation on automation.id = rows.automation_id
-				where rows.login is not distinct from logins.login)) order by logins.stopped desc, logins.login), '[]'::jsonb))
+				where rows.login is not distinct from logins.login and rows.model is not distinct from logins.model))
+		order by logins.stopped desc, logins.login, logins.model), '[]'::jsonb))
 	from logins where logins.stopped or not exists (select 1 from public.qorpera_login_troubles_left as answered
 		where answered.user_id = v_user and answered.login = logins.login and answered.mark = logins.mark));
 end $$;
@@ -299,7 +364,8 @@ begin
 		and automation.owner_user_id = v_user and automation.target_surface_slug is null order by automation.id for update;
 	for v_row in select rows.automation_id, rows.profile_id, rows.stopped, automation.routine_id from public.qorpera_login_troubles(v_user) as rows
 		join public.qorpera_surface_automations as automation on automation.id = rows.automation_id and automation.target_surface_slug is null
-		where rows.automation_id = any(p_automation_ids) order by rows.profile_id, rows.automation_id
+		where rows.automation_id = any(p_automation_ids) and (rows.login is distinct from p_login or rows.trouble = 'works_again')
+		order by rows.profile_id, rows.automation_id
 	loop
 		if v_company is distinct from v_row.profile_id then
 			v_company := v_row.profile_id; v_binding := null;
@@ -339,7 +405,6 @@ create function public.qorpera_leave_check_ins_off(p_automation_ids uuid[], p_lo
 returns jsonb language plpgsql security definer set search_path = '' as $$
 declare
 	v_user uuid := auth.uid();
-	v_mark text;
 	v_stopped uuid[];
 begin
 	if auth.role() is distinct from 'authenticated' or v_user is null then
@@ -348,13 +413,11 @@ begin
 		raise exception 'The check-ins of one login are required' using errcode = '22023'; end if;
 	perform 1 from public.qorpera_surface_automations as automation where automation.id = any(p_automation_ids)
 		and automation.owner_user_id = v_user order by automation.id for update;
-	select min(rows.mark) filter (where not rows.stopped), coalesce(array_agg(rows.automation_id) filter (where rows.stopped
-		and rows.automation_id = any(p_automation_ids)), '{}') into v_mark, v_stopped
-	from public.qorpera_login_troubles(v_user) as rows where rows.login is not distinct from p_login;
-	if v_mark is not null and p_login is not null then
-		insert into public.qorpera_login_troubles_left(user_id, login, mark) values (v_user, p_login, v_mark)
-		on conflict (user_id, login) do update set mark = excluded.mark, left_at = clock_timestamp();
-	end if;
+	v_stopped := array(select rows.automation_id from public.qorpera_login_troubles(v_user) as rows
+		where rows.login is not distinct from p_login and rows.stopped and rows.automation_id = any(p_automation_ids));
+	insert into public.qorpera_login_troubles_left(user_id, login, mark)
+	select v_user, p_login, min(rows.mark) from public.qorpera_login_troubles(v_user) as rows where rows.login = p_login and not rows.stopped
+	group by rows.model having bool_or(rows.automation_id = any(p_automation_ids)) on conflict do nothing;
 	update public.qorpera_surface_automations set enabled = false, status = 'paused', next_run_at = null, turned_off_by = v_user,
 		updated_at = clock_timestamp() where id = any(v_stopped);
 	update public.qorpera_cloud_routines set status = 'paused', pause_reason = 'member', updated_at = clock_timestamp()
@@ -384,7 +447,7 @@ declare
 			'v_sponsor := public.qorpera_surface_automation_chatgpt_sponsor(v_auto);'],
 		array['public.qorpera_routine_provider_refusal()',
 			E'begin\n\tif new.wake_kind <> ''routine''',
-			E'begin\n\tif new.status <> old.status then perform public.qorpera_note_login_outcome(new.run_id, new.status); end if;\n\tif new.wake_kind <> ''routine''']];
+			E'begin\n\tif new.status <> old.status and new.run_id is not null and new.status in (''completed'', ''failed'', ''requires_review'') then\n\t\tperform public.qorpera_note_login_outcome(new.run_id, new.status);\n\tend if;\n\tif new.wake_kind <> ''routine''']];
 	v_definition text;
 	v_i integer;
 	v_function regprocedure;
@@ -396,7 +459,9 @@ begin
 		execute replace(v_definition, v_patches[v_i][2], v_patches[v_i][3]);
 	end loop;
 	foreach v_function in array array['public.qorpera_surface_automation_turned_off()', 'public.qorpera_connection_login(uuid)',
-		'public.qorpera_note_login_outcome(uuid,text)', 'public.qorpera_login_proved_at(uuid)', 'public.qorpera_login_refused(uuid)',
+		'public.qorpera_note_login_outcome(uuid,text)', 'public.qorpera_login_proved_at(uuid)', 'public.qorpera_login_refusal(uuid)',
+		'public.qorpera_fill_login_outcomes(timestamptz)', 'public.qorpera_login_signed_in_at(uuid)',
+		'public.qorpera_check_in_refusal(public.qorpera_surface_automations,uuid)', 'public.qorpera_login_refused(uuid)',
 		'public.qorpera_login_accepted(uuid,uuid)', 'public.qorpera_login_json(uuid,uuid)',
 		'public.qorpera_surface_automation_chatgpt_sponsor(public.qorpera_surface_automations)',
 		'public.qorpera_member_working_logins(uuid,uuid)', 'public.qorpera_login_troubles(uuid)',
@@ -408,16 +473,4 @@ begin
 		public.qorpera_leave_check_ins_off(uuid[], uuid) to authenticated;
 end $$;
 
-insert into public.qorpera_login_outcomes(login, owner_user_id, refused_at, refusal, worked_at)
-select ended.login, (array_agg(ended.owner_user_id))[1], max(ended.finished_at) filter (where ended.refusal is not null),
-	(array_agg(ended.refusal order by ended.finished_at desc) filter (where ended.refusal is not null))[1],
-	max(ended.finished_at) filter (where ended.status = 'completed')
-from (select public.qorpera_connection_login(connection.id) as login, connection.owner_user_id, job.status, job.finished_at,
-		case when job.status = 'failed' then public.qorpera_run_provider_refusal(run.id) end as refusal
-	from public.qorpera_runner_jobs as job
-	join public.qorpera_execution_runs as run on run.job_id = job.id
-	join public.qorpera_execution_sponsor_versions as sponsor on sponsor.binding_id = run.sponsor_binding_id and sponsor.version = run.sponsor_version
-	join public.qorpera_provider_connections as connection on connection.id = sponsor.provider_connection_id and connection.owner_user_id is not null
-	where job.status in ('completed', 'failed') and job.finished_at is not null) as ended
-where ended.login is not null and (ended.status = 'completed' or ended.refusal is not null)
-group by ended.login;
+select public.qorpera_fill_login_outcomes(statement_timestamp() - interval '1 hour');

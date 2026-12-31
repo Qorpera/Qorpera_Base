@@ -10,7 +10,7 @@ create function pg_temp.say_off(p_user uuid default pg_temp.clp_owner()) returns
 	select item -> 'off' from jsonb_array_elements(pg_temp.cis_member(p_user, format('select public.qorpera_list_automations(%L)',
 		pg_temp.clp_company()))) as item where item ->> 'id' = pg_temp.cis('pulse')
 $$;
-create function pg_temp.say_run(p_refused boolean) returns jsonb language plpgsql as $$
+create function pg_temp.say_run(p_refused boolean, p_code text default 'NATIVE_CODEX_TURN_COMPLETION:PROVIDER_FAILED') returns jsonb language plpgsql as $$
 declare v_binding jsonb; v_answer text;
 begin
 	v_answer := pg_temp.crr_due((pg_temp.say_pulse()).id);
@@ -18,7 +18,7 @@ begin
 	v_binding := pg_temp.cwf_go(pg_temp.crr_waiting((pg_temp.say_pulse()).id));
 	if not p_refused then perform pg_temp.cwf_end(v_binding); return v_binding; end if;
 	update public.qorpera_runner_jobs set status = 'failed', finished_at = clock_timestamp(), lease_token_sha256 = null, lease_expires_at = null,
-		last_error = 'Native provider bridge request failed (422) [code=NATIVE_CODEX_TURN_COMPLETION:PROVIDER_FAILED]'
+		last_error = format('Native provider bridge request failed (422) [code=%s]', p_code)
 	where run_id = (v_binding ->> 'runId')::uuid;
 	return v_binding;
 end $$;
@@ -34,6 +34,9 @@ create function pg_temp.say_read(p_login uuid, p_at timestamptz) returns void la
 	delete from public.qorpera_login_outcomes where login = p_login;
 $$;
 create function pg_temp.say_later(p_age interval) returns void language sql as $$
+	set local session_replication_role = replica;
+	update public.qorpera_runner_jobs set finished_at = finished_at - p_age where finished_at is not null;
+	set local session_replication_role = origin;
 	update public.qorpera_login_outcomes set refused_at = refused_at - p_age, worked_at = worked_at - p_age;
 	update public.qorpera_cloud_routines set provider_refused_since = provider_refused_since - p_age where provider_refused_since is not null;
 	update public.qorpera_native_provider_connection_leases set created_at = created_at - p_age where status <> 'active';
@@ -63,11 +66,11 @@ begin
 	set local session_replication_role = origin;
 	return v_login;
 end $$;
-create function pg_temp.say_three() returns uuid language plpgsql as $$
+create function pg_temp.say_three(p_code text default 'NATIVE_CODEX_TURN_COMPLETION:PROVIDER_FAILED') returns uuid language plpgsql as $$
 begin
-	perform pg_temp.say_run(true); perform pg_temp.say_run(true);
+	perform pg_temp.say_run(true, p_code); perform pg_temp.say_run(true, p_code);
 	update public.qorpera_cloud_routines set provider_refused_since = clock_timestamp() - interval '25 hours' where id = (pg_temp.say_pulse()).routine_id;
-	perform pg_temp.say_run(true);
+	perform pg_temp.say_run(true, p_code);
 	return (pg_temp.say() #>> '{0,login}')::uuid;
 end $$;
 
@@ -223,6 +226,90 @@ begin
 		'one that healed elsewhere stays healed for a check-in that runs once a month: ' || pg_temp.say()::text);
 end $$;
 rollback to savepoint a_week;
+
+savepoint a_model;
+do $$
+declare v jsonb; v_code text; v_one uuid := pg_temp.cwf_one(); v_owner uuid := pg_temp.clp_owner(); v_binding jsonb;
+begin
+	perform pg_temp.crr_set((pg_temp.say_pulse()).id, true);
+	update public.qorpera_wake_occurrences set status = 'cancelled', finished_at = clock_timestamp() where status = 'queued';
+	update public.qorpera_surface_automations set claude_model = 'claude-opus-5-6' where id = (pg_temp.say_pulse()).id;
+	perform pg_temp.say_run(true, 'CLAUDE_MODEL_NOT_ALLOWED');
+	perform pg_temp.base_assert(not exists (select 1 from public.qorpera_login_outcomes where login = v_one and refused_at is not null),
+		'a refusal of a model says nothing about the login');
+	v_binding := pg_temp.cis_post(v_owner, pg_temp.clp_bob(), 'Does it work?');
+	perform pg_temp.cwf_end(v_binding);
+	perform pg_temp.base_assert((select worked_at is not null from public.qorpera_login_outcomes where login = v_one), 'the login works');
+	v := pg_temp.say();
+	perform pg_temp.base_assert(v @> jsonb_build_array(jsonb_build_object('login', v_one, 'trouble', 'refused', 'refusal', 'model_not_allowed',
+		'model', 'claude-opus-5-6', 'times', 1)), 'and its check-in goes on towards its stop: ' || v::text);
+	perform pg_temp.say_three('CLAUDE_MODEL_NOT_ALLOWED');
+	perform pg_temp.cwf_end(pg_temp.cis_post(v_owner, pg_temp.clp_bob(), 'And now?'));
+	v := pg_temp.say();
+	perform pg_temp.base_assert(v @> '[{"trouble":"refused","refusal":"model_not_allowed","model":"claude-opus-5-6"}]'
+		and not v #> '{0,checkIns,0,offers}' @> jsonb_build_array(jsonb_build_object('login', v_one)),
+		'a good run on another model does not heal it, and its own login is not offered: ' || v::text);
+	perform pg_temp.say_continue(v_one);
+	perform pg_temp.base_assert(not (pg_temp.say_pulse()).enabled, 'nor taken');
+	update public.qorpera_surface_automations set claude_model = 'claude-fable-5-2' where id = (pg_temp.say_pulse()).id;
+	v := pg_temp.say();
+	perform pg_temp.base_assert(v @> '[{"trouble":"works_again","refusal":"model_not_allowed","model":"claude-opus-5-6"}]'
+		and v #> '{0,checkIns,0,offers}' @> jsonb_build_array(jsonb_build_object('login', v_one)), 'with another model it may go on where it was: ' || v::text);
+	update public.qorpera_surface_automations set claude_model = 'claude-opus-5-6' where id = (pg_temp.say_pulse()).id;
+	perform pg_temp.base_assert(pg_temp.say() @> '[{"trouble":"refused"}]', 'and with the old one not');
+	update public.qorpera_claude_logins set created_at = clock_timestamp() where id = v_one;
+	v := pg_temp.say();
+	perform pg_temp.base_assert(v @> '[{"trouble":"works_again","refusal":null,"model":null}]', 'a login signed in afresh may be of another organisation: ' || v::text);
+	perform pg_temp.base_assert(pg_temp.say_continue(v_one) = 'ok' and (pg_temp.say_pulse()).enabled, 'and takes it on');
+end $$;
+rollback to savepoint a_model;
+
+savepoint any_order;
+do $$
+declare v_good uuid; v_bad uuid; v_login uuid; v jsonb;
+begin
+	v_good := (pg_temp.say_run(false) ->> 'runId')::uuid;
+	v_bad := (pg_temp.say_run(true) ->> 'runId')::uuid;
+	v_login := (pg_temp.say() #>> '{0,login}')::uuid;
+	set local session_replication_role = replica;
+	update public.qorpera_runner_jobs set finished_at = clock_timestamp() + interval '1 second' where run_id = v_good;
+	set local session_replication_role = origin;
+	delete from public.qorpera_login_outcomes;
+	insert into public.qorpera_login_outcomes(login, owner_user_id, worked_at) values (v_login, pg_temp.clp_owner(), clock_timestamp() - interval '10 minutes');
+	perform public.qorpera_note_login_outcome(v_good, 'completed');
+	perform public.qorpera_note_login_outcome(v_bad, 'failed');
+	perform pg_temp.base_assert(pg_temp.say() = '[]', 'a good run that ended later counts, though it was written first: ' || pg_temp.say()::text);
+	create temp table as_written as select * from public.qorpera_login_outcomes;
+	delete from public.qorpera_login_outcomes;
+	perform public.qorpera_note_login_outcome(v_bad, 'failed');
+	perform public.qorpera_note_login_outcome(v_good, 'completed');
+	perform pg_temp.base_assert(not exists (select * from as_written except select * from public.qorpera_login_outcomes), 'and the other way round it is the same');
+end $$;
+rollback to savepoint any_order;
+do $$
+declare v_login uuid := pg_temp.say_three();
+begin
+	update public.qorpera_login_outcomes set refused_at = refused_at - interval '30 days', worked_at = clock_timestamp() - interval '1 day' where login = v_login;
+	perform pg_temp.base_assert(pg_temp.say() @> '[{"trouble":"refused"}]', 'a refusal that was not written down never reads as works again: ' || pg_temp.say()::text);
+end $$;
+rollback to savepoint any_order;
+
+savepoint the_filling;
+do $$
+declare v text;
+begin
+	perform pg_temp.say_run(false); perform pg_temp.say_run(true); perform pg_temp.say_run(false); perform pg_temp.say_run(true);
+	create temp table as_told as select * from public.qorpera_login_outcomes;
+	delete from public.qorpera_login_outcomes;
+	perform public.qorpera_fill_login_outcomes('-infinity');
+	select string_agg(to_jsonb(odd)::text, ' ') into v from ((select * from as_told except select * from public.qorpera_login_outcomes)
+		union all (select * from public.qorpera_login_outcomes except select * from as_told)) as odd;
+	perform pg_temp.base_assert(exists (select 1 from as_told where refused_at is not null and worked_at is not null) and v is null,
+		'the filling says what the runs said as they ended: ' || coalesce(v, ''));
+	perform public.qorpera_fill_login_outcomes(clock_timestamp());
+	perform pg_temp.base_assert(not exists (select * from as_told except select * from public.qorpera_login_outcomes), 'and filling the last hour again changes nothing');
+end $$;
+rollback to savepoint the_filling;
 
 savepoint handed_over;
 do $$

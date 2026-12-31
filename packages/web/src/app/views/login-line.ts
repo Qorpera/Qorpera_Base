@@ -1,5 +1,6 @@
 import type { HeldCheckIn, LoginTrouble, NamedLogin, WebLoginTroubles } from "../../cloud/login-troubles.ts";
 import type { MemberNotification } from "../../cloud/member-notifications.ts";
+import { modelName } from "../../cloud/session-model.ts";
 import { claudeCosts } from "../../ui/claude-words.ts";
 import { button, fmtTime, h } from "../../ui/dom.ts";
 import { t } from "../../ui/preferences.ts";
@@ -7,7 +8,7 @@ import { t } from "../../ui/preferences.ts";
 const REFRESH_MS = 60_000;
 const NAMES_SHOWN = 3;
 
-const keyOf = (trouble: LoginTrouble): string => trouble.login ?? "none";
+const keyOf = (trouble: LoginTrouble): string => `${trouble.login ?? "none"}:${trouble.model ?? ""}`;
 const providerName = (login: NamedLogin): string => (login.provider === "chatgpt" ? "ChatGPT" : "Claude");
 
 function companies(checkIns: readonly HeldCheckIn[]): readonly string[] {
@@ -33,6 +34,7 @@ function reason(trouble: LoginTrouble): string {
 	const provider = providerName(trouble);
 	const time = resetsAt(trouble);
 	const key = trouble.kind === "api_key";
+	const model = trouble.model ? modelName(trouble.model) : t("the model");
 	switch (trouble.trouble) {
 		case "used_up":
 			if (key)
@@ -45,13 +47,14 @@ function reason(trouble: LoginTrouble): string {
 		case "signed_out":
 			return key ? t("your Claude API key no longer works.") : t("you are signed out of {provider}.", { provider });
 		case "works_again":
+			if (trouble.model) return t("another model is chosen now.");
 			return key ? t("Claude takes your API key again.") : t("{provider} takes your login again.", { provider });
 		case "refused":
 			switch (trouble.refusal) {
 				case "model_not_allowed":
-					return t("your Claude organisation does not allow the model.");
+					return t("your Claude organisation does not allow {model}.", { model });
 				case "key_no_access":
-					return t("your Claude API key can't use the model.");
+					return t("your Claude API key can't use {model}.", { model });
 				case "organisation_settings":
 					return t("your Claude organisation does not let Claude work here.");
 			}
@@ -255,9 +258,9 @@ export class LoginLine {
 	}
 
 	#leaveOff(trouble: LoginTrouble): void {
-		const stopped = trouble.checkIns.filter((item) => item.stopped).map((item) => item.automationId);
+		const all = trouble.checkIns.map((item) => item.automationId);
 		void this.#press(trouble, async (signal) => {
-			this.#show(await this.#client.leaveOff(stopped, trouble.login, signal));
+			this.#show(await this.#client.leaveOff(all, trouble.login, signal));
 			return undefined;
 		});
 	}
