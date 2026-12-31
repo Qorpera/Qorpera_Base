@@ -281,7 +281,7 @@ export function buildSurfaceCriticPrompt(
 		"A fact or photo the company has not given yet, left out or marked as missing and named in the reply, is honest work and not a placeholder.",
 		...(inspection.surfaceSourceKind === "code_repo"
 			? [
-					"Revise when the work states a review, customer, number, certification, price or delivery term as fact and neither the request nor the reply says where it comes from.",
+					"Revise when the work adds or changes a review, customer, certification, price, delivery term or number about the company and neither the request nor the reply says where it comes from. Other marketing copy needs no source.",
 				]
 			: []),
 		"Do NOT nitpick minor subjective style tastes. Revise ONLY for concrete missing requirements, broken logic/content, or unfulfilled goals.",

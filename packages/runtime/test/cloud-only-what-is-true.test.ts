@@ -41,6 +41,12 @@ describe("pages customers see say only what is true", () => {
 		expect(SURFACE_ONLY_WHAT_IS_TRUE).toContain("also when the request asks for them");
 	});
 
+	it("leaves the wording to the session, and what others wrote on the page alone", () => {
+		expect(SURFACE_ONLY_WHAT_IS_TRUE).toContain("write headlines, calls to action and descriptions with conviction");
+		expect(SURFACE_ONLY_WHAT_IS_TRUE).toContain("Leave what already stood on the page before this session");
+		expect(SURFACE_ONLY_WHAT_IS_TRUE).toContain("that you added or changed comes from");
+	});
+
 	it("leaves it out where sessions join earlier work, act on mail or follow a page skill of their own", () => {
 		for (const other of [
 			{ ...website, isInternalReconciliation: true },
@@ -68,6 +74,7 @@ describe("pages customers see say only what is true", () => {
 			const prompt = buildSurfaceCriticPrompt("Build the shop", inspection, withTool);
 			expect(prompt).toContain("is honest work and not a placeholder");
 			expect(prompt).toContain(claim);
+			expect(prompt).toContain("Other marketing copy needs no source.");
 		}
 	});
 
