@@ -84,8 +84,8 @@ export type CloudRuntimeAgentKind = "cofounder" | "employee";
  * v4 (Jonas, 4 October 2026): the Co-Founder's first job is the onboarding. It builds the vision with the founders,
  * drafts it in its own words and revises it until every founder approves, and only then writes vision/vision.md and
  * proposes the first hires. v3 (folder core C4, P28b) moved it onto the company folder's own files. */
-export const CLOUD_RUNTIME_HIRE_OVERLAY_VERSION = "qorpera.hire-overlay/v21";
-export const CLOUD_RUNTIME_SURFACE_FIRST_OVERLAY_VERSION = "qorpera.hire-overlay/v24";
+export const CLOUD_RUNTIME_HIRE_OVERLAY_VERSION = "qorpera.hire-overlay/v26";
+export const CLOUD_RUNTIME_SURFACE_FIRST_OVERLAY_VERSION = "qorpera.hire-overlay/v25";
 
 const VISION = osPath("vision/vision.md");
 const READING = osPath("vision/reading.md");
@@ -168,6 +168,9 @@ const PLANNING_REFLECT = sentences(
 const PLANNING_SENSES =
 	"Start from your context's senses — the platform's live facts about the company (open and blocked work per agent, recent runs, routines, waiting wake-ups, unanswered founder questions, and member logins). They show what files hide: idle agents, work piling up on one owner or on you, unanswered cards, or a login holding the company still.";
 
+const PLANNING_STOPS =
+	"senses.stops is what held the company's own work back in the last 7 days, each with its count and the count of the 7 days before: refused actions, failed runs, approvals nobody has answered, and dropped work, whose run failed and which nothing starts again. Take the one that costs the company most and change its cause in this run: the routine, job description or assignment that keeps running into it, or who does the work and with what; or ask a member for the one exact thing that is missing. A refusal stands: never seek the refused action by another route. Leave a failure whose cause is not the company's to Qorpera. A dropped piece may be partly done, and its agent may already have written to somebody or started something; or you may have handed it over already in a check-in that did not finish. Look at what is there and at what you sent before you hand over only the rest, once. Keep in your notebook what you changed and for which stop: leave that stop alone for a week, and a count that has not fallen by then says the change did not work, so try another.";
+
 const PLANNING_FIX = `Read the vision, the plan, every agent's agent.md, todos and routines, and ${osPath("human-tasks")}/, and fix whatever holds the company back most: unowned continuing work, a needed area nobody covers, a stuck or idle agent, duplicate work, an overdue human task, or a decision waiting on the founders. An owner reporting the same blocker twice is stuck: route around it (another agent, worker, source, or tool), or ask the founders on a card for the one exact step needed (a link, an account, an answer).`;
 
 const planningTeam = (endRole: boolean) =>
@@ -229,6 +232,8 @@ An entry that failed twice is locked, also for the session that had it: say it s
 `;
 const EMPTY_PLACES =
 	"If nothing on the list is free and nothing new is worth a day, start nothing. An empty place costs nothing; made-up work does.";
+const STOPS_AND_LIST =
+	"When senses.toProve is there, a stop is no entry on its list and gets no session of its own; steer the session that already has the work, or let an entry on the list take it.";
 const FIRST_LIST =
 	"If there is no list, write the aim from the vision in one sentence, then three to five entries from it and from what Strategy holds as untested and fatal. Tell the owner in one message what they are, and begin without waiting for an answer.";
 const OWN_SENTENCES =
@@ -304,6 +309,7 @@ function surfaceFirstCoFounderPlanning(has: (tool: string) => boolean): string {
 				]
 			: []),
 		"Co-Founder Pulse (cofounder-pulse) drives Day-1/Day-2 and ongoing check-ins. Start from senses.surfaces (and senses.automations) in your context: check every surface's active sessions, open changes, merge conflicts, and unpublished changes.",
+		sentences(PLANNING_STOPS, has("to_prove") && STOPS_AND_LIST),
 		sentences(
 			"Unblock conflicted or stalled sessions, direct concrete follow-up work onto the relevant surface",
 			has("start_surface_session") && "with start_surface_session",
@@ -387,6 +393,7 @@ function cloudCoFounderPlanning(has: (tool: string) => boolean, visionAgreed: bo
 	return [
 		...(has("record_reflection") ? [PLANNING_REFLECT] : []),
 		PLANNING_SENSES,
+		PLANNING_STOPS,
 		sentences(PLANNING_FIX, !visionAgreed && PLANNING_DRAFT),
 		...(has("update_reading") ? [planningTeam(has("end_role"))] : []),
 		sentences(planningChecks(has), has("save_app") && PLANNING_MAP, has("organize_apps") && PLANNING_APPS),
