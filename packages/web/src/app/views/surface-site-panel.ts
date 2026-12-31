@@ -62,7 +62,7 @@ export interface SurfaceSitePanelHost {
 }
 
 export type SitePanelGate =
-	| { readonly kind: "password"; readonly name: string; readonly pending: boolean }
+	| { readonly kind: "private"; readonly name: string; readonly pending: boolean }
 	| { readonly kind: "offline"; readonly name: string; readonly message: string; readonly pending: boolean };
 
 type AddStep = "idle" | "enter" | "where" | "cf" | "cfrun" | "dns";
@@ -177,8 +177,6 @@ function recordName(record: SiteDnsRecord): string {
 
 function accessProblemText(problem: string): string {
 	if (problem === "Keep the message to one short paragraph.") return t("Keep the message to one short paragraph.");
-	if (problem === "Use at least 10 characters for the password.")
-		return t("Use at least 10 characters for the password.");
 	return t("Write a short message for visitors.");
 }
 
@@ -196,6 +194,7 @@ export class SurfaceSitePanel {
 	readonly #picker: LayerProposalPicker;
 	readonly #top = h("div", { class: "surface-site-top" });
 	readonly #count = h("span", { class: "surface-site-count" });
+	readonly #liveLabel = h("span", null, t("Published"));
 	readonly #live = h(
 		"button",
 		{
@@ -210,7 +209,7 @@ export class SurfaceSitePanel {
 			},
 		},
 		h("span", { class: "surface-site-live-dot", "aria-hidden": "true" }),
-		t("Live now"),
+		this.#liveLabel,
 	);
 	readonly #preview = h(
 		"button",
@@ -238,14 +237,6 @@ export class SurfaceSitePanel {
 	readonly #content = h("div", { class: "surface-site-content" }, this.#body, this.#foot);
 	readonly #askSlot = h("div", { class: "surface-site-ask" });
 	readonly #publishSlot = h("div", { class: "surface-site-publish-slot" });
-	readonly #passwordInput = h("input", {
-		class: "surface-site-input",
-		type: "password",
-		autocomplete: "new-password",
-		maxlength: 128,
-		spellcheck: "false",
-		placeholder: t("Choose a password"),
-	});
 	readonly #messageInput = h("textarea", { class: "surface-site-input", rows: 2, maxlength: 280 });
 	readonly #domainInput = h("input", {
 		class: "surface-site-input",
@@ -282,8 +273,6 @@ export class SurfaceSitePanel {
 	#readFailed = false;
 	#reading: AbortController | undefined;
 	#pollTimer: ReturnType<typeof setTimeout> | undefined;
-	#password: string | undefined;
-	#passwordRead: AbortController | undefined;
 	#siteOpen = false;
 	#folded = false;
 	#conversationId?: string;
@@ -421,8 +410,8 @@ export class SurfaceSitePanel {
 		if (!surface || !entry || this.#served()) return undefined;
 		const name = this.#siteName();
 		if (this.#siteOpen && this.#pending && this.#pending !== "live") {
-			return this.#pending === "password"
-				? { kind: "password", name, pending: true }
+			return this.#pending === "private"
+				? { kind: "private", name, pending: true }
 				: {
 						kind: "offline",
 						name,
@@ -433,7 +422,6 @@ export class SurfaceSitePanel {
 		if (this.#siteOpen && this.#pending === "live") return undefined;
 		if (this.#host.store.state.mode !== "live") return undefined;
 		const access = siteAccessOf(entry);
-		if (access === "password") return { kind: "password", name, pending: false };
 		if (access === "offline")
 			return { kind: "offline", name, message: entry.offlineMessage ?? t(DEFAULT_OFFLINE_MESSAGE), pending: false };
 		return undefined;
@@ -501,12 +489,8 @@ export class SurfaceSitePanel {
 	}
 
 	#clearSecrets(): void {
-		this.#passwordRead?.abort();
-		this.#passwordRead = undefined;
-		this.#password = undefined;
 		this.#tokenInput.value = "";
 		this.#agentConsent.checked = false;
-		this.#passwordInput.value = "";
 	}
 
 	#reset(): void {
@@ -609,22 +593,6 @@ export class SurfaceSitePanel {
 		}, SITE_PANEL_POLL_MS);
 	}
 
-	async #loadPassword(): Promise<void> {
-		const target = this.#target;
-		if (!target || this.#passwordRead) return;
-		const read = new AbortController();
-		this.#passwordRead = read;
-		const signal = AbortSignal.any([read.signal, this.#host.signal]);
-		try {
-			const password = await target.client.password(target.siteId, signal);
-			if (signal.aborted || !this.#siteOpen || !this.#canManage() || this.#served()) return;
-			this.#password = password;
-			this.#paint(true);
-		} catch {
-			if (this.#passwordRead === read) this.#passwordRead = undefined;
-		}
-	}
-
 	#paintKey(): string {
 		const surface = this.#surface;
 		const store = this.#host.store;
@@ -655,7 +623,6 @@ export class SurfaceSitePanel {
 			this.#loaded?.entry ?? null,
 			this.#loaded?.state.edgeCnameTarget ?? null,
 			this.#readFailed,
-			Boolean(this.#password),
 			this.#siteOpen,
 			this.#pending,
 			this.#accessStep,
@@ -689,7 +656,7 @@ export class SurfaceSitePanel {
 	#paint(force: boolean): void {
 		const surface = this.#surface;
 		if (!surface) return;
-		if (!this.#canManage() || (this.#passwordRead && this.#served())) this.#clearSecrets();
+		if (!this.#canManage()) this.#clearSecrets();
 		const store = this.#host.store;
 		this.#picker.sync(surface.id);
 		const picking = store.state.layerTrial?.surfaceId === surface.id;
@@ -807,7 +774,7 @@ export class SurfaceSitePanel {
 		const entry = this.#loaded?.entry;
 		if (!entry) return { tone: "is-unknown", short: this.#readFailed || !this.#target ? t("Site") : t("Checking…") };
 		const access = siteAccessOf(entry);
-		if (access === "password") return { tone: "is-password", short: t("Password protected") };
+		if (access === "private") return { tone: "is-private", short: t("Not live yet") };
 		if (access === "offline") return { tone: "is-offline", short: t("Offline") };
 		return { tone: "is-live", short: t("Live for everyone") };
 	}
@@ -864,6 +831,9 @@ export class SurfaceSitePanel {
 		}
 		const preview = store.state.mode !== "live";
 		const ready = store.layers(surface.id).filter((layer) => layer.ready).length;
+		const open = status.tone === "is-live";
+		this.#liveLabel.textContent = open ? t("Live now") : t("Published");
+		this.#live.classList.toggle("is-open", open);
 		this.#live.setAttribute("aria-pressed", String(!preview));
 		this.#preview.setAttribute("aria-pressed", String(preview));
 		this.#count.textContent = String(ready);
@@ -1171,6 +1141,36 @@ export class SurfaceSitePanel {
 					: armed
 						? t("Confirm publish")
 						: t("Publish");
+		const entry = this.#loaded?.entry;
+		if (
+			word === "edge" &&
+			!on &&
+			!pending &&
+			run?.step !== "failed" &&
+			surface.publishStatus !== "publishing" &&
+			this.#canManage() &&
+			entry?.liveDeploymentId &&
+			siteAccessOf(entry) === "private"
+		) {
+			return h(
+				"div",
+				{ class: "surface-site-publish-idle" },
+				h(
+					"button",
+					{
+						type: "button",
+						class: "surface-site-publish",
+						"data-key": "go-live",
+						onClick: () => {
+							this.#toggleSite();
+							this.#pickAccess("live");
+						},
+					},
+					t("Go live"),
+				),
+				h("span", { class: "surface-site-note" }, t("It is published, but only the company can open it.")),
+			);
+		}
 		const note =
 			run?.step === "failed"
 				? (run.error ?? t("Publishing stopped. Check the site before retrying."))
@@ -1232,8 +1232,8 @@ export class SurfaceSitePanel {
 		const access = this.#loaded ? siteAccessOf(this.#loaded.entry) : "live";
 		return access === "live"
 			? t("Click again to put them live on {site}.", { site: this.#siteName() })
-			: access === "password"
-				? t("Click again to publish behind the password.")
+			: access === "private"
+				? t("Click again to publish. Only the company can open it until you go live.")
 				: t("Click again. Visitors see them once the site is live again.");
 	}
 
@@ -1329,8 +1329,8 @@ export class SurfaceSitePanel {
 					? t("Pushed to {branch}", { branch: surface.defaultBranch ?? "main" })
 					: access === "live"
 						? t("Live on {site}", { site: this.#siteName() })
-						: access === "password"
-							? t("Published behind the password")
+						: access === "private"
+							? t("Published, not live yet")
 							: t("Published, site still offline");
 		const note =
 			word === "pr"
@@ -1432,13 +1432,13 @@ export class SurfaceSitePanel {
 		const manage = this.#canManage();
 		const labels: Readonly<Record<SiteAccess, string>> = {
 			live: t("Live"),
-			password: t("Password"),
+			private: t("Company only"),
 			offline: t("Offline"),
 		};
 		const segment = h(
 			"div",
 			{ class: "surface-site-seg is-wide", role: "group", "aria-label": t("Site status") },
-			...(["live", "password", "offline"] as const).map((access) =>
+			...(["live", "private", "offline"] as const).map((access) =>
 				h(
 					"button",
 					{
@@ -1466,8 +1466,8 @@ export class SurfaceSitePanel {
 						icon("check"),
 						status === "live"
 							? t("{site} is live for everyone", { site: this.#siteName() })
-							: status === "password"
-								? t("{site} is behind a password", { site: this.#siteName() })
+							: status === "private"
+								? t("Only the company can open {site}", { site: this.#siteName() })
 								: t("{site} is offline", { site: this.#siteName() }),
 					),
 				);
@@ -1477,33 +1477,17 @@ export class SurfaceSitePanel {
 					{ class: "surface-site-note" },
 					status === "live"
 						? t("Anyone can visit. Publishing puts layers here right away.")
-						: status === "password"
-							? t(
-									"Only people with the password can visit. Search engines skip it. Publishing still works behind the password.",
-								)
+						: status === "private"
+							? t("It is not live yet. Visitors see a page that says so, and members open the site from here.")
 							: t("Visitors get your back-soon message. Domains, HTTPS and your layers are untouched."),
 				),
 			);
-			if (manage && status === "password") {
-				if (this.#password) card.append(this.#passwordRow(this.#password));
-				else void this.#loadPassword();
-			}
 			if (!manage)
 				card.append(h("span", { class: "surface-site-note" }, t("Only founders and admins can change this.")));
 			return card;
 		}
 		card.append(this.#pendingView(surface, status, this.#pending));
 		return card;
-	}
-
-	#passwordRow(password: string): HTMLElement {
-		return h(
-			"div",
-			{ class: "surface-site-secret" },
-			h("span", null, t("Password")),
-			h("b", null, "••••••••"),
-			this.#copyButton("password", password),
-		);
 	}
 
 	#copyButton(key: string, text: string): HTMLButtonElement {
@@ -1537,11 +1521,9 @@ export class SurfaceSitePanel {
 		this.#accessProblem = undefined;
 		this.#accessStep = "idle";
 		this.#pending = access === siteAccessOf(entry) ? null : access;
-		this.#passwordInput.value = "";
 		if (this.#pending === "offline") this.#messageInput.value = entry.offlineMessage ?? t(DEFAULT_OFFLINE_MESSAGE);
 		this.#paint(true);
 		this.#host.changed();
-		if (this.#pending === "password") queueMicrotask(() => this.#passwordInput.focus());
 		if (this.#pending === "offline") queueMicrotask(() => this.#messageInput.focus());
 	}
 
@@ -1565,18 +1547,18 @@ export class SurfaceSitePanel {
 					status === "offline"
 						? t("It is offline now. Anyone will be able to visit, and they get what you last published.")
 						: t(
-								"It is behind a password now. Anyone will be able to visit, and they get what you last published.",
+								"Only the company can open it now. Anyone will be able to visit, and they get what you last published.",
 							),
 				action: t("Put site live"),
 				busy: t("Going live…"),
 			},
-			password: {
-				title: t("Put {site} behind a password", { site }),
+			private: {
+				title: t("Make {site} not live", { site }),
 				body: t(
-					"Visitors see a password screen and search engines stop indexing it. Domains and layers stay as they are.",
+					"Visitors see a page that says it is not live yet, and search engines stop indexing it. The company can still open it.",
 				),
-				action: t("Turn on password"),
-				busy: t("Locking…"),
+				action: t("Make it not live"),
+				busy: t("Closing the site…"),
 			},
 			offline: {
 				title: t("Take {site} offline", { site }),
@@ -1586,20 +1568,11 @@ export class SurfaceSitePanel {
 			},
 		};
 		const chosen = copy[pending];
-		this.#passwordInput.disabled = busy;
 		this.#messageInput.disabled = busy;
 		return h(
 			"div",
 			{ class: "surface-site-pending" },
 			h("span", { class: "surface-site-card-copy" }, h("b", null, chosen.title), h("span", null, chosen.body)),
-			pending === "password"
-				? h(
-						"label",
-						{ class: "surface-site-field" },
-						h("span", null, t("Password for visitors")),
-						this.#passwordInput,
-					)
-				: null,
 			pending === "offline"
 				? h(
 						"label",
@@ -1652,7 +1625,6 @@ export class SurfaceSitePanel {
 						"data-key": "access-cancel",
 						onClick: () => {
 							this.#pending = null;
-							this.#passwordInput.value = "";
 							this.#alsoPublish = false;
 							this.#accessProblem = undefined;
 							this.#paint(true);
@@ -1682,18 +1654,11 @@ export class SurfaceSitePanel {
 		const pending = this.#pending;
 		const loaded = this.#loaded;
 		if (!this.#canManage() || !target || !pending || !loaded || this.#accessStep === "applying") return;
-		const typed = this.#passwordInput.value;
-		if (pending === "password" && !typed.trim()) {
-			this.#accessProblem = t("Use at least 10 characters for the password.");
-			this.#paint(true);
-			this.#passwordInput.focus();
-			return;
-		}
 		const change: SiteAccessChange =
 			pending === "live"
 				? { access: "live" }
-				: pending === "password"
-					? { access: "password", password: typed }
+				: pending === "private"
+					? { access: "private" }
 					: { access: "offline", message: this.#messageInput.value.trim() };
 		const problem = validateSiteAccessChange(change);
 		if (problem) {

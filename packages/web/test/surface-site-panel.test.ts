@@ -118,7 +118,10 @@ function optionsSession() {
 	return session([], { id, title: "Catalog", changes, openChangeCount: changes.length });
 }
 
+const DEPLOYMENT = "44444444-4444-4444-8444-444444444444";
+
 interface Setup {
+	readonly managesSites?: boolean;
 	readonly sessions?: SurfaceSession[];
 	readonly recentHistory?: SurfaceSession[];
 	readonly teammates?: boolean;
@@ -296,7 +299,7 @@ async function sitePanel(setup: Setup = {}) {
 			openMigration: () => undefined,
 			isSiteLive: () => true,
 			siteHosting: () => ({ siteId: HOSTED_SITE, client: hosting.client }),
-			managesSites: () => true,
+			managesSites: () => setup.managesSites ?? true,
 			canWrite: setup.canWrite ?? (() => true),
 			sitePanel: true,
 			...(setup.cloudflare ? { cloudflare: () => setup.cloudflare } : {}),
@@ -1795,7 +1798,7 @@ describe("the website site panel", () => {
 	it.each(["github_pr", "github_push"] as const)(
 		"uses the %s public address when no build source is available, with a separate link under Domains",
 		async (publishTarget) => {
-			const { press, panel, store, view, client, hosting, done } = await sitePanel({
+			const { press, panel, store, view, client, done } = await sitePanel({
 				shown: { externalHostUrl: "https://thetaband.dk/SummerSale", publishTarget, liveHeadSha: null },
 				sessions: [],
 				world: { entry: { isPublic: false, domains: [] } },
@@ -1815,7 +1818,6 @@ describe("the website site panel", () => {
 			expect(link.href).toBe("https://thetaband.dk/SummerSale");
 			expect(link.target).toBe("_blank");
 			expect(link.rel).toBe("noopener noreferrer");
-			expect(hosting.client.password).not.toHaveBeenCalled();
 			expect(view.el.querySelector<HTMLElement>(".surface-site-gate")?.hidden).toBe(true);
 			await press("site-done");
 			expect(store.state.mode).toBe("live");
@@ -1827,31 +1829,6 @@ describe("the website site panel", () => {
 			done();
 		},
 	);
-
-	it("reads the private password only for Edge and cancels that read on switching back", async () => {
-		const { press, panel, hosting, done } = await sitePanel({
-			shown: { externalHostUrl: "https://thetaband.dk", publishTarget: "github_pr" },
-			world: { entry: { isPublic: false, domains: [] } },
-			sessions: [],
-		});
-		const pending = deferred<string>();
-		hosting.client.password.mockReturnValueOnce(pending.promise);
-		await press("address");
-		expect(hosting.client.password).not.toHaveBeenCalled();
-		await press("target:qorpera_edge");
-		expect(hosting.client.password).toHaveBeenCalledOnce();
-		const read = hosting.client.password.mock.calls[0]![1]!;
-		expect(read.aborted).toBe(false);
-		await press("target:github_pr");
-		expect(read.aborted).toBe(true);
-		pending.resolve("previous password");
-		await press("target:qorpera_edge");
-		expect(hosting.client.password).toHaveBeenCalledTimes(2);
-		expect(panel().querySelector(".surface-site-secret")).not.toBeNull();
-		await press("target:github_push");
-		expect(panel().querySelector(".surface-site-secret")).toBeNull();
-		done();
-	});
 
 	it("keeps a dismissed version out of Preview while its replacement is still loading", async () => {
 		const { press, view, store, client, settle, done } = await sitePanel({
@@ -2170,51 +2147,94 @@ describe("the website site panel", () => {
 		done();
 	});
 
-	it("stages a password, shows visitors' gate on the page, and applies it", async () => {
-		const answer = deferred<unknown>();
-		const { view, panel, press, text, hosting, store, settle, field, type, done } = await sitePanel({
-			setAccess: async (siteId, change) => {
-				await answer.promise;
-				return { siteId, access: change.access, isPublic: change.access === "live", offlineMessage: null };
-			},
+	it("calls a website live only when everyone can open it, and offers no password", async () => {
+		const { view, panel, press, text, hosting, store, settle, done } = await sitePanel({
+			setAccess: async (siteId, change) => ({
+				siteId,
+				access: change.access,
+				isPublic: change.access === "live",
+				offlineMessage: null,
+			}),
 		});
-		await press("address");
-		expect(panel().querySelector('[data-key="access:live"]')?.getAttribute("aria-pressed")).toBe("true");
-		await press("access:password");
-		expect(text(".surface-site-pending b")).toBe("Put thetaband.dk behind a password");
+		const live = () => panel().querySelector<HTMLElement>('[data-key="show-live"]')!;
 		const gate = view.el.querySelector<HTMLElement>(".surface-site-gate")!;
-		expect(gate.hidden).toBe(false);
-		expect(gate.querySelector("h2")?.textContent).toBe("This site is password protected");
-		expect(gate.querySelector(".surface-site-gate-foot")?.textContent).toBe(
-			"Preview: what visitors get once you confirm",
-		);
+		expect([live().textContent, live().classList.contains("is-open")]).toEqual(["Live now", true]);
+		await press("address");
+		expect(panel().querySelector('[data-key="access:password"]')).toBeNull();
+		await press("access:private");
+		expect(text(".surface-site-pending b")).toBe("Make thetaband.dk not live");
+		expect(panel().querySelector(".surface-site-pending input")).toBeNull();
+		expect(gate.querySelector("h2")?.textContent).toBe("Not live yet");
+		expect(gate.querySelector("p")?.textContent).toBe("This website isn't live yet.");
 		await press("access-apply");
-		expect(hosting.client.setAccess).not.toHaveBeenCalled();
-		const password = field("Password for visitors")!;
-		expect(password.type).toBe("password");
-		await type(password, "different-password");
-		await press("access-apply");
-		expect(text(".surface-site-status")).toBe("Updating…");
-		expect(hosting.client.setAccess).toHaveBeenCalledWith(
-			HOSTED_SITE,
-			{ access: "password", password: "different-password" },
-			expect.anything(),
-		);
-		answer.resolve(undefined);
-		await settle();
-		expect(text(".surface-site-status")).toBe("Password protected");
-		expect(text(".surface-site-ok")).toBe("thetaband.dk is behind a password");
-		expect(password.value).toBe("");
-		expect(text(".surface-site-secret b")).toBe("••••••••");
-		expect(panel().textContent).not.toContain("different-password");
-		expect(gate.hidden).toBe(true);
+		expect(hosting.client.setAccess).toHaveBeenCalledWith(HOSTED_SITE, { access: "private" }, expect.anything());
+		expect(text(".surface-site-status")).toBe("Not live yet");
+		expect(text(".surface-site-ok")).toBe("Only the company can open thetaband.dk");
 		await press("site-done");
+		expect([live().textContent, live().classList.contains("is-open")]).toEqual(["Published", false]);
 		store.setMode("live");
 		await settle();
-		expect(gate.hidden).toBe(false);
-		expect(gate.querySelector(".surface-site-gate-foot")?.textContent).toBe(
-			"What visitors see while the site is password protected",
+		expect(gate.hidden).toBe(true);
+		expect(panel().textContent).not.toMatch(/password/i);
+		done();
+	});
+
+	it("shows Go live once a website is published and only the company can open it", async () => {
+		const { panel, press, text, hosting, done } = await sitePanel({
+			sessions: [],
+			world: { entry: { isPublic: false, domains: [], liveDeploymentId: DEPLOYMENT } },
+		});
+		expect(panel().querySelector('[data-key="publish"]')).toBeNull();
+		expect(text(".surface-site-publish-idle .surface-site-note")).toBe(
+			"It is published, but only the company can open it.",
 		);
+		await press("go-live");
+		expect(text(".surface-site-pending b")).toMatch(/^Put .+ live$/);
+		expect(hosting.client.setAccess).not.toHaveBeenCalled();
+		await press("access-apply");
+		expect(hosting.client.setAccess).toHaveBeenCalledWith(HOSTED_SITE, { access: "live" }, expect.anything());
+		done();
+	});
+
+	it.each([
+		["nothing is published", { world: { entry: { isPublic: false, domains: [], liveDeploymentId: null } } }],
+		["everyone can open it", { world: { entry: { isPublic: true, domains: [], liveDeploymentId: DEPLOYMENT } } }],
+		[
+			"it is offline",
+			{
+				world: {
+					entry: { isPublic: false, offlineMessage: "Back soon.", domains: [], liveDeploymentId: DEPLOYMENT },
+				},
+			},
+		],
+		[
+			"the member may not open it",
+			{ managesSites: false, world: { entry: { isPublic: false, domains: [], liveDeploymentId: DEPLOYMENT } } },
+		],
+		[
+			"a host of its own serves it",
+			{
+				shown: { externalHostUrl: "https://thetaband.dk", publishTarget: "github_pr" as const },
+				world: { entry: { isPublic: false, domains: [], liveDeploymentId: DEPLOYMENT } },
+			},
+		],
+	])("keeps Publish and shows no Go live when %s", async (_when, setup) => {
+		const { panel, done } = await sitePanel({ sessions: [], ...setup });
+		expect(panel().querySelector('[data-key="go-live"]')).toBeNull();
+		expect(panel().querySelector('[data-key="publish"]')).not.toBeNull();
+		done();
+	});
+
+	it("says who can open a website while it is being published to the company only", async () => {
+		const { press, text, done } = await sitePanel({
+			world: { entry: { isPublic: false, domains: [], liveDeploymentId: DEPLOYMENT } },
+		});
+		await press("publish");
+		expect(text(".surface-site-publish-idle > .surface-site-note:last-child")).toBe(
+			"Click again to publish. Only the company can open it until you go live.",
+		);
+		await press("publish");
+		expect(text(".surface-site-done-card b")).toBe("Published, not live yet");
 		done();
 	});
 
