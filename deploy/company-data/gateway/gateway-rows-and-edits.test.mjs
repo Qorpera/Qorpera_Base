@@ -866,17 +866,29 @@ create trigger nap before update on slowed for each row execute function nap();
 	});
 
 	it("removes a rolled-back write's line at the watcher's next look, and keeps a running write's", async () => {
-		const running = ask(contributor, "change", { database: "ledger", change: "slow-write", params: { id: 6 } }, ENV_E);
 		const inProgress = async () => (await actorLines()).filter((line) => line.via === "slow-write" && line.status === "in progress").length;
-		assert.equal(await until(inProgress, 1, 5_000), 1);
-		await h.gateway.watchOnce();
-		assert.equal(await inProgress(), 1, "a running write keeps its actor");
-		assert.equal((await running).status, 200);
-		await h.gateway.watchOnce();
-		assert.deepEqual(
-			(await actorLines()).filter((line) => line.via === "slow-write").map((line) => line.status),
-			["committed"],
-		);
+		await writersOfEGone();
+		const holder = connect(E);
+		await holder.connect();
+		try {
+			await holder.query("begin");
+			await holder.query("select id from ledger.items where id = 6 for update");
+			await withGateway({ limits: { ...LIMITS_HERE, changeMs: 30_000 } }, async (other) => {
+				const running = ask(contributor, "change", { database: "ledger", change: "slow-write", params: { id: 6 } }, ENV_E);
+				assert.equal(await until(inProgress, 1, 20_000), 1);
+				await other.watchOnce();
+				assert.equal(await inProgress(), 1, "a running write keeps its actor");
+				await holder.query("rollback");
+				assert.equal((await running).status, 200);
+				await other.watchOnce();
+				assert.deepEqual(
+					(await actorLines()).filter((line) => line.via === "slow-write").map((line) => line.status),
+					["committed"],
+				);
+			});
+		} finally {
+			await holder.end();
+		}
 		const before = new Set((await actorLines()).map((line) => line.txid));
 		const failed = await edit(contributor, { op: "add", values: { name: "" } });
 		assert.deepEqual([failed.status, /violates check constraint/.test(failed.value.error)], [400, true], JSON.stringify(failed.value));
