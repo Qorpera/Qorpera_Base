@@ -3,12 +3,11 @@ import { execFile, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join } from "node:path";
 import { it } from "node:test";
-import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import { PAGE_CHECK_OUTPUT_PREFIX, PAGE_CHECK_SCRIPT } from "./page-check-script.ts";
 
-const { PAGE_CHECK_SCRIPT, PAGE_CHECK_OUTPUT_PREFIX } = await import(pathToFileURL(resolve(process.env.QORPERA_PAGE_CHECK_SCRIPT)).href);
 const run = promisify(execFile);
 const VIEWPORT = '<meta name="viewport" content="width=device-width">';
 const page = (body, head = "") =>

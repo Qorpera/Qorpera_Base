@@ -67,11 +67,13 @@ const builtFiles = (folder) => new Map(
 		return entry.isFile() && servable(name) ? [[name, { disk }]] : [];
 	}),
 );
-function isStale(files) {
-	if (gitText(["diff", "--quiet", headSha]) === null) return true;
+function isStale(files, folder) {
+	const sources = ["--", subpath || ".", ":(exclude)" + folder];
+	if (!files.has("index.html") || gitText(["diff", "--quiet", headSha, ...sources]) === null) return true;
+	if (gitText(["ls-files", "--others", "--exclude-standard", ...sources]) !== "") return true;
 	const newest = (paths) => paths.reduce((latest, name) => Math.max(latest, fs.lstatSync(name).mtimeMs), 0);
-	const sources = gitText(["ls-tree", "-r", "-z", "--name-only", headSha]).split("\0").filter((name) => name && !name.endsWith(".md"));
-	return newest(sources) > newest([...files.values()].map((file) => file.disk)) + 1000;
+	const committed = gitText(["ls-files", "-z", ...sources]).split("\0").filter((name) => name && !name.endsWith(".md"));
+	return newest(committed) > newest([...files.values()].map((file) => file.disk)) + 1000;
 }
 function findSite(top) {
 	const scope = subpath && readChecks(subpath) ? subpath : "";
@@ -84,8 +86,9 @@ function findSite(top) {
 	if (typeof preview.run === "string" && preview.run.trim() !== "true") {
 		const named = typeof preview.folder === "string" ? preview.folder : configured;
 		if (!named) return null;
-		const files = builtFiles(path.join(top, inFolder(scope, named)));
-		return { files, fallback, stale: files.has("index.html") && isStale(files) };
+		const folder = inFolder(scope, named);
+		const files = builtFiles(path.join(top, folder));
+		return { files, fallback, stale: isStale(files, folder) };
 	}
 	const base = scope || subpath || "";
 	if (configured) return { files: committedFiles(inFolder(base, configured)), fallback };
@@ -352,8 +355,8 @@ async function look({ files, fallback }, profile, alarm) {
 	if (top === null) return emit({ state: "no_page" });
 	process.chdir(top.trim());
 	const site = findSite(top.trim());
+	if (site && site.stale) return emit({ state: "stale" });
 	if (!site || !site.files.has("index.html")) return emit({ state: "no_page" });
-	if (site.stale) return emit({ state: "stale" });
 	const profile = fs.mkdtempSync(path.join(os.tmpdir(), "qorpera-page-check-"));
 	process.on("exit", () => fs.rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
 	emit(await look(site, profile, AbortSignal.timeout(budget + 5000)));

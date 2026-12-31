@@ -1,5 +1,4 @@
 import { execFile } from "node:child_process";
-import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -38,6 +37,7 @@ async function look(
 	files: Record<string, string>,
 	chromium = "/nowhere",
 	touch: (root: string) => Promise<void> = async () => undefined,
+	subpath: string | null = null,
 ): Promise<PageCheckReport | null> {
 	const root = await mkdtemp(join(tmpdir(), "page-check-"));
 	roots.push(root);
@@ -50,7 +50,11 @@ async function look(
 	await git("init", "-q", "-b", "main");
 	await git("add", "-A");
 	await git("commit", "-q", "--allow-empty", "-m", "work");
-	const command = buildPageCheckCommand({ headSha: await git("rev-parse", "HEAD"), repositoryName: "website" });
+	const command = buildPageCheckCommand({
+		headSha: await git("rev-parse", "HEAD"),
+		subpath,
+		repositoryName: "website",
+	});
 	await touch(root);
 	return decodePageCheckOutput((await exec("bash", ["-c", command], { cwd: root, env })).stdout);
 }
@@ -91,23 +95,77 @@ describe("a website that is handed in, without a browser", () => {
 			".qorpera/checks.json": JSON.stringify({ preview: { run: "npm run build", folder: "dist" } }),
 			"src/page.js": "1",
 			"README.md": "words",
-			"dist/index.html": page,
+			"exits.sh": "#!/bin/sh\n",
 		};
-		const aged = async (root: string, built: number, source: number, words = 0) => {
-			await utimes(join(root, "dist/index.html"), built, built);
-			for (const name of [".gitignore", ".qorpera/checks.json", "src/page.js"])
-				await utimes(join(root, name), source, source);
-			await utimes(join(root, "README.md"), words, words);
+		const built = async (root: string, at: number, folder = "dist") => {
+			await mkdir(join(root, folder), { recursive: true });
+			await writeFile(join(root, folder, "index.html"), page);
+			await utimes(join(root, folder, "index.html"), at, at);
 		};
-		expect(await look(files, undefined, (root) => aged(root, 1_000, 2_000))).toEqual({ state: "stale" });
-		expect(
-			await look(files, undefined, async (root) => {
-				await writeFile(join(root, "src/page.js"), "2");
-				await aged(root, 3_000, 2_000);
-			}),
-		).toEqual({ state: "stale" });
-		if (!existsSync("/usr/bin/chromium") && !existsSync("/usr/local/bin/chromium"))
-			expect(await look(files, undefined, (root) => aged(root, 2_000, 1_000, 3_000))).toEqual({ state: "unopened" });
+		const aged = async (root: string, at: number) => {
+			for (const name of [".gitignore", ".qorpera/checks.json", "src/page.js", "exits.sh"])
+				await utimes(join(root, name), at, at);
+		};
+		const cases: readonly [string, string, (root: string) => Promise<void>][] = [
+			["no build", "stale", async () => undefined],
+			[
+				"an edit after the build",
+				"stale",
+				async (root) => {
+					await built(root, 1_000);
+					await aged(root, 2_000);
+				},
+			],
+			[
+				"an edit that is not committed",
+				"stale",
+				async (root) => {
+					await writeFile(join(root, "src/page.js"), "2");
+					await built(root, 3_000);
+					await aged(root, 2_000);
+				},
+			],
+			[
+				"a picture that was never added",
+				"stale",
+				async (root) => {
+					await writeFile(join(root, "src/hero.png"), "x");
+					await utimes(join(root, "src/hero.png"), 1_000, 1_000);
+					await built(root, 3_000);
+					await aged(root, 2_000);
+				},
+			],
+			[
+				"a build of what was handed in",
+				"unopened",
+				async (root) => {
+					await built(root, 3_000);
+					await aged(root, 2_000);
+				},
+			],
+		];
+		for (const [name, state, touch] of cases) expect(await look(files, "./exits.sh", touch), name).toEqual({ state });
+	});
+
+	it("asks only about the site's own folder where one is set", async () => {
+		const files = {
+			".gitignore": "out\n",
+			"sites/shop/.qorpera/checks.json": JSON.stringify({ preview: { run: "npm run build", folder: "out" } }),
+			"api/server.ts": "1",
+			"exits.sh": "#!/bin/sh\n",
+		};
+		const touch = (later: string) => async (root: string) => {
+			await mkdir(join(root, "sites/shop/out"), { recursive: true });
+			await writeFile(join(root, "sites/shop/out/index.html"), page);
+			await utimes(join(root, "sites/shop/out/index.html"), 2_000, 2_000);
+			await utimes(join(root, "sites/shop/.qorpera/checks.json"), 1_000, 1_000);
+			await writeFile(join(root, "api/new.ts"), "1");
+			await utimes(join(root, later), 3_000, 3_000);
+		};
+		expect(await look(files, "./exits.sh", touch("api/server.ts"), "sites/shop")).toEqual({ state: "unopened" });
+		expect(await look(files, "./exits.sh", touch("sites/shop/.qorpera/checks.json"), "sites/shop")).toEqual({
+			state: "stale",
+		});
 	});
 
 	it("takes nothing from output that is not the check's own", () => {

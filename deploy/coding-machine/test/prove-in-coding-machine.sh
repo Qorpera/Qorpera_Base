@@ -248,7 +248,7 @@ DOM=$(as_session timeout 90 chromium --headless --disable-gpu --dump-dom "data:t
 pass "headless Chromium renders as the session with its sandbox on"
 install -m 0644 "$GUEST/runtime/src/cloud-coding-page-check-script.ts" "$HOMEDIR/page-check-script.ts"
 install -m 0644 "$GUEST/page-check-proof.mjs" "$HOMEDIR/page-check-proof.mjs"
-as_session env QORPERA_PAGE_CHECK_SCRIPT="$HOMEDIR/page-check-script.ts" node "$HOMEDIR/page-check-proof.mjs" ||
+as_session node "$HOMEDIR/page-check-proof.mjs" ||
 	fail "the page check does not hold in this Chromium"
 rm "$HOMEDIR/page-check-script.ts" "$HOMEDIR/page-check-proof.mjs"
 pass "the check that opens a website when it is handed in holds in this Chromium"
