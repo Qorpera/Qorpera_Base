@@ -24,7 +24,7 @@ begin
 		join pg_catalog.pg_attribute as attribute on attribute.attrelid = held.adrelid and attribute.attnum = held.adnum
 		where class.relnamespace = 'public'::regnamespace and class.relkind = 'r'
 			and pg_get_expr(held.adbin, held.adrelid) ~* v_clock
-			and class.relname ~ '^qorpera_(surface|wake|execution|runner|coding|runtime_worker|plan|fill|cloud_routine|folder|native|claude)'
+			and class.relname ~ '^qorpera_(mission|swarm|surface|wake|execution|runner|coding|runtime_worker|plan|fill|cloud_routine|folder|native|claude)'
 		group by class.oid loop
 		execute format('alter table %s %s', v.name, v.changes);
 	end loop;
@@ -68,12 +68,20 @@ create function pg_temp.fp_reads(p_used numeric, p_reset timestamptz) returns vo
 	select public.qorpera_keep_plan_reading(pg_temp.cis('login')::uuid, null, 'week', 'Weekly', floor(least(100, p_used)), p_reset, pg_temp.played())
 $$;
 
+create function pg_temp.fp_mission_of_six(p_number integer) returns void language sql as $$
+	select public.qorpera_native_mission_create(pg_temp.clp_company(), 'Mission ' || p_number, 'Mission', null,
+		(select jsonb_agg(jsonb_build_object('taskKey', 't' || n, 'surfaceId', pg_temp.cis(case when p_number % 2 = 0 then 'shop' else 'portal' end),
+			'title', 'Task ' || n, 'prompt', 'Task ' || n, 'reviewPolicy', 'none',
+			'dependsOn', case when n > 3 then jsonb_build_array('t' || n - 3) else '[]' end)) from generate_series(1, 6) as n),
+		pg_temp.cis('pattern')::uuid)::text::void
+$$;
+
 create function pg_temp.fp_play(p_from timestamptz, p_cofounder text, p_owner_percent numeric default 0, p_paused tstzrange default 'empty')
 returns void language plpgsql as $$
 declare
 	v_t timestamptz := p_from; v_to constant timestamptz := p_from + interval '7 days'; v_hour timestamptz := '-infinity';
 	v_going pg_temp.fp_going; v_claimed jsonb; v_id uuid; v_company record; v_before integer; v_used numeric; v_said text;
-	v_minutes constant integer[] := array[100, 200, 300, 150, 250]; v_n integer := 0;
+	v_minutes constant integer[] := array[100, 200, 300, 150, 250]; v_n integer := 0; v_looks integer := 0;
 begin
 	perform pg_temp.play(p_from - interval '72 hours');
 	perform pg_temp.fp_works(p_from - interval '72 hours', p_from) from generate_series(1, 2);
@@ -93,7 +101,9 @@ begin
 			if v_going.ending = 'looked' then
 				select version.prompt into v_said from public.qorpera_cloud_routine_versions as version
 				where version.routine_id = (pg_temp.fp_pulse()).routine_id order by version.version desc limit 1;
-				for v_i in 1 .. case when p_cofounder = 'silent' then 0 else (regexp_match(v_said, '([0-9]+) places? (is|are) free'))[1]::integer end loop
+				v_looks := v_looks + 1;
+				if p_cofounder = 'works' and v_looks % 3 = 0 then perform pg_temp.fp_mission_of_six(v_looks / 3); end if;
+				for v_i in 1 .. case when p_cofounder = 'silent' or (p_cofounder = 'works' and v_looks % 3 = 0) then 0 else (regexp_match(v_said, '([0-9]+) places? (is|are) free'))[1]::integer end loop
 					v_n := v_n + 1;
 					perform pg_temp.fp_company((array['shop', 'portal', 'strategy'])[1 + v_n % 3], 'Piece ' || v_n);
 				end loop;
@@ -123,8 +133,11 @@ begin
 			perform pg_temp.fp_reads(v_used, v_to);
 			perform public.qorpera_step_plan_rooms(pg_temp.cis('login')::uuid, v_t);
 			if extract(hour from v_t) in (9, 18) then
-				update public.qorpera_surface_changes set status = 'merged' where status = 'staged';
-				update public.qorpera_surface_sessions set state = 'completed' where state = 'ready';
+				update public.qorpera_missions set status = 'completed', completed_at = v_t where status = 'ready';
+				update public.qorpera_surface_changes set status = 'merged' where status = 'staged'
+					and public.qorpera_surface_approval_block(pg_temp.cis_session(session_id), null) is null;
+				update public.qorpera_surface_sessions as session set state = 'completed' where state = 'ready'
+					and public.qorpera_surface_approval_block(session, null) is null;
 			end if;
 		end if;
 		select company.used into v_before from public.qorpera_filled_company(pg_temp.clp_company(), v_t) as company;
@@ -181,11 +194,14 @@ do $$
 begin
 	perform pg_temp.fp_play(pg_temp.fp_day(0), 'works');
 	perform pg_temp.fp_holds((select bool_and(percent >= 80) from pg_temp.fp_days('2 days')), 'works: four fifths of the places are in use over any two days');
-	perform pg_temp.fp_holds((select bool_and(places = 3) from pg_temp.fp_seen where at < pg_temp.fp_day(6)), 'works: three places');
+	perform pg_temp.fp_holds((select bool_and(places = 3) from pg_temp.fp_seen where at < pg_temp.fp_day(4)), 'works: three places');
 	perform pg_temp.fp_holds(pg_temp.fp_used() between 95 and 99, 'works: the plan is used, and lasts until it starts afresh');
 	perform pg_temp.fp_holds((select max(used) >= 7 from pg_temp.fp_seen where at > pg_temp.fp_day(6.5)),
 		'works: in the last twelve hours more agents work');
 	perform pg_temp.fp_holds(pg_temp.fp_count('look') < 200, 'works: about one look for each piece of work');
+	perform pg_temp.fp_holds((select count(*) >= 10 and bool_and(status = 'completed' or created_at > pg_temp.fp_day(5.5))
+		from public.qorpera_missions), 'works: every mission comes to its end: '
+		|| (select string_agg(status || to_char(created_at, ' DD HH24:MI'), ', ' order by created_at) from public.qorpera_missions));
 end $$;
 rollback to savepoint fp_begin;
 

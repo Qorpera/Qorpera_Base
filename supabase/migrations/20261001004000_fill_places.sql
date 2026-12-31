@@ -3,7 +3,8 @@ set local lock_timeout = '3s';
 do $$ begin
 	if to_regclass('public.qorpera_plan_rooms') is null
 		or to_regprocedure('public.qorpera_company_unattended(uuid)') is null
-		or to_regprocedure('public.qorpera_surface_approved_note(uuid,timestamptz)') is null then
+		or to_regprocedure('public.qorpera_surface_approved_note(uuid,timestamptz)') is null
+		or to_regprocedure('public.qorpera_run_asked_by(uuid)') is null then
 		raise exception '20261001004000 needs 20261001001000, 20261001002000 and 20261001003000'; end if;
 end $$;
 
@@ -25,6 +26,8 @@ alter table public.qorpera_fill_places_companies enable row level security;
 alter table public.qorpera_fill_places_log enable row level security;
 revoke all on public.qorpera_fill_places_companies, public.qorpera_fill_places_log
 	from public, anon, authenticated, service_role, qorpera_secret_broker;
+
+alter table public.qorpera_swarm_tasks add column asked_by_run_id uuid references public.qorpera_execution_runs(id) on delete set null;
 
 create function public.qorpera_binding_plan(p_binding_id uuid)
 returns uuid language sql stable security definer set search_path = '' as $$
@@ -90,13 +93,18 @@ returns boolean language sql stable security definer set search_path = '' as $$
 	select not p_session.is_internal and p_session.turn_member_initiated is distinct from true
 		and (public.qorpera_surface_turn_asked_by(p_session) is null
 			or (p_session.turn_member_initiated is null and coalesce(p_session.origin_ref ? 'automationId', false)))
+		and not exists (select 1 from public.qorpera_swarm_tasks as task where task.surface_session_id = p_session.id
+			and public.qorpera_run_asked_by(task.asked_by_run_id) is not null)
 $$;
 
 create function public.qorpera_surface_finished_waiting(p_surface_id uuid)
 returns integer language sql stable security definer set search_path = '' as $$
-	select count(distinct coalesce(session.exploration_id, session.id))::integer
+	select count(distinct coalesce(mission.id, session.exploration_id, session.id))::integer
 	from public.qorpera_surface_sessions as session
+	left join public.qorpera_swarm_tasks as task on task.surface_session_id = session.id
+	left join public.qorpera_missions as mission on mission.id = task.mission_id and mission.status not in ('completed', 'cancelled')
 	where session.surface_id = p_surface_id and session.state = 'ready' and not session.is_internal
+		and (mission.id is null or mission.status = 'ready')
 		and exists (select 1 from public.qorpera_surface_changes as change
 			where change.session_id = session.id and change.status in ('staged', 'conflicted'))
 $$;
@@ -213,20 +221,35 @@ begin
 	return v_held;
 end $$;
 
+create function public.qorpera_run_waits_for_place(p_run_id uuid, p_at timestamptz)
+returns boolean language plpgsql security definer set search_path = '' as $$
+declare
+	v_run public.qorpera_execution_runs%rowtype;
+	v_mine boolean;
+	v_company record;
+begin
+	select run.* into v_run from public.qorpera_execution_runs as run
+	join public.qorpera_fill_places_companies as named on named.profile_id = run.profile_id where run.id = p_run_id;
+	if v_run.id is null or public.qorpera_run_asked_by(v_run.id) is not null then return false; end if;
+	v_mine := public.qorpera_fill_places_lock(v_run.profile_id);
+	select company.* into v_company from public.qorpera_filled_company(v_run.profile_id, p_at) as company;
+	if v_company.login_id is distinct from public.qorpera_binding_plan(v_run.sponsor_binding_id) then return false; end if;
+	return not v_mine or v_company.places - v_company.used - v_company.looking < 1;
+end $$;
+
 create function public.qorpera_fill_places_watch()
 returns trigger language plpgsql security definer set search_path = '' as $$
 declare v_kind text := case when new.state = 'failed' then 'failed' when new.state = 'running' and old.state = 'queued' then 'started'
 	when old.state = 'running' and new.state in ('ready', 'needs_input', 'completed') then 'done' end;
 begin
-	if v_kind is null or not exists (select 1 from public.qorpera_fill_places_companies as named
-		where named.profile_id = new.profile_id) or not public.qorpera_company_started_turn(new) then return null; end if;
+	if v_kind is null then return null; end if;
 	insert into public.qorpera_fill_places_log(profile_id, at, kind)
-	select new.profile_id, clock_timestamp(), v_kind
-	from public.qorpera_filled_company(new.profile_id, clock_timestamp()) as company
-	where company.login_id = public.qorpera_binding_plan(new.claude_binding_id);
-	return null;
-exception when others then
-	raise warning 'qorpera_fill_places_watch: % (%)', sqlerrm, sqlstate;
+	select named.profile_id, clock_timestamp(), v_kind
+	from public.qorpera_fill_places_companies as named
+	join public.qorpera_surface_automations as pulse on pulse.profile_id = named.profile_id and pulse.key = 'cofounder-pulse'
+	where named.profile_id = new.profile_id
+		and public.qorpera_binding_plan(pulse.claude_binding_id) = public.qorpera_binding_plan(new.claude_binding_id)
+		and public.qorpera_company_started_turn(new);
 	return null;
 end $$;
 create trigger qorpera_fill_places_watch after update of state on public.qorpera_surface_sessions
@@ -313,13 +336,24 @@ revoke all on function public.qorpera_binding_plan(uuid), public.qorpera_fill_pl
 	public.qorpera_work_waiting_for_place(uuid, uuid, integer, timestamptz), public.qorpera_fill_places_pace(uuid),
 	public.qorpera_fill_places(timestamptz),
 	public.qorpera_look_waits_for_place(public.qorpera_surface_automations, timestamptz),
-	public.qorpera_sessions_without_place(timestamptz), public.qorpera_fill_places_watch(), public.qorpera_places_note(uuid),
+	public.qorpera_sessions_without_place(timestamptz), public.qorpera_run_waits_for_place(uuid, timestamptz),
+	public.qorpera_fill_places_watch(), public.qorpera_places_note(uuid),
 	public.qorpera_places_in_use(uuid, timestamptz, timestamptz, interval)
 	from public, anon, authenticated, service_role, qorpera_secret_broker;
 
 do $$
 declare
 	v_patches constant text[][] := array[
+		array['public.qorpera_native_mission_create(uuid,text,text,uuid,jsonb,uuid)',
+			E'\tperform public.qorpera_mission_insert_tasks(p_profile_id, v_mission.id, p_tasks);\n',
+			E'\tperform public.qorpera_mission_insert_tasks(p_profile_id, v_mission.id, p_tasks);\n'
+			|| E'\tupdate public.qorpera_swarm_tasks set asked_by_run_id = p_run_id\n'
+			|| E'\twhere mission_id = v_mission.id and asked_by_run_id is null and surface_session_id is null;\n'],
+		array['public.qorpera_native_mission_add_tasks(uuid,uuid,jsonb,uuid)',
+			E'\tperform public.qorpera_mission_insert_tasks(p_profile_id, v_mission.id, p_tasks);\n',
+			E'\tperform public.qorpera_mission_insert_tasks(p_profile_id, v_mission.id, p_tasks);\n'
+			|| E'\tupdate public.qorpera_swarm_tasks set asked_by_run_id = p_run_id\n'
+			|| E'\twhere mission_id = v_mission.id and asked_by_run_id is null and surface_session_id is null;\n'],
 		array['public.qorpera_surface_claim_due_automations(integer)',
 			E'\tfor v_auto in\n\t\twith picked as (\n',
 			E'\tperform public.qorpera_fill_places(v_now);\n\n\tfor v_auto in\n\t\twith picked as (\n'],

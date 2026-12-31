@@ -2922,13 +2922,18 @@ up"). Migration `20261001004000`. Off for every company until an operator names 
    not paused, not at rest and has computer hours, and the login can pay. It is told the
    free places and what goes on in the company, and asked what must be true for the
    company to win and is not proven yet. It may leave a place empty.
-3. **Never more than the places.** Work the company starts itself waits until a place is
-   free. What a member starts or asks for in a chat is never held back, and may bring
-   the number above the places.
+3. **Interface work waits for a place.** Interface sessions the company starts itself,
+   mission tasks and Scheduled Agents included, begin only when a place is free, and so
+   does a company-wide check-in. What a member starts or asks for in a chat, also as a
+   mission, is never held back. Routines, todo workers, chats, and the runs in which an
+   agent answers a report or a conversation take places but do not wait for one. So the
+   number at work can be above the places.
 4. **It slows down** after looks that start nothing and after work that fails, up to
    four hours. Without room it is quiet.
-5. **An interface where five finished sessions wait for a member** gets no new one. The
-   number is `finished_limit`, and the founder has not decided it.
+5. **An interface where five finished things wait for a member** gets no new session from
+   the company. A member can still start one there, and work already begun goes on. A
+   mission counts as one thing, once it is ready to approve. The number is
+   `finished_limit`, and the founder has not decided it.
 
 2026-12-31 amendment, what must be true (step 3 of "Plans that add up", first version).
 Migration `20261001005000`. Off for every company until an operator sets
