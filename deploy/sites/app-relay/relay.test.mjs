@@ -979,7 +979,7 @@ describe("app relay: end to end with the link program", () => {
 		socket.pause();
 		await sleep(100);
 		assert.equal((await visit("/hello", { headers: withSession() })).text, "hello");
-		await sleep(600);
+		await until(() => app.aborted.includes("/huge"), "the huge answer to be cut off", 30_000);
 		socket.resume();
 		await closed;
 		assert.ok(received < 64 * 1024 * 1024, `the paused answer was cut off (${received} bytes)`);
