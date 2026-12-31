@@ -67,6 +67,12 @@ const builtFiles = (folder) => new Map(
 		return entry.isFile() && servable(name) ? [[name, { disk }]] : [];
 	}),
 );
+function isStale(files) {
+	if (gitText(["diff", "--quiet", headSha]) === null) return true;
+	const newest = (paths) => paths.reduce((latest, name) => Math.max(latest, fs.lstatSync(name).mtimeMs), 0);
+	const sources = gitText(["ls-tree", "-r", "-z", "--name-only", headSha]).split("\0").filter((name) => name && !name.endsWith(".md"));
+	return newest(sources) > newest([...files.values()].map((file) => file.disk)) + 1000;
+}
 function findSite(top) {
 	const scope = subpath && readChecks(subpath) ? subpath : "";
 	const checks = readChecks(scope) || {};
@@ -77,7 +83,9 @@ function findSite(top) {
 	const fallback = typeof site.spaFallback === "string" ? site.spaFallback.replace(/^\/+/, "") : null;
 	if (typeof preview.run === "string" && preview.run.trim() !== "true") {
 		const named = typeof preview.folder === "string" ? preview.folder : configured;
-		return named ? { files: builtFiles(path.join(top, inFolder(scope, named))), fallback } : null;
+		if (!named) return null;
+		const files = builtFiles(path.join(top, inFolder(scope, named)));
+		return { files, fallback, stale: files.has("index.html") && isStale(files) };
 	}
 	const base = scope || subpath || "";
 	if (configured) return { files: committedFiles(inFolder(base, configured)), fallback };
@@ -95,21 +103,24 @@ function findSite(top) {
 const bytesOf = (file) => (file.disk ? fs.readFileSync(file.disk) : git(["cat-file", "blob", file.blob]).stdout);
 function router(files, fallback) {
 	const rules = (files.has("_redirects") ? bytesOf(files.get("_redirects")).toString("utf8") : "").split("\n").flatMap((line) => {
-		const [from, to, status] = line.replace(/#.*$/, "").trim().split(/\s+/);
-		if (!from || !to || !from.startsWith("/")) return [];
-		const pattern = from.replace(/[.+?^$()|[\]{}\\]/g, "\\$&").replace(/\\?:[A-Za-z]\w*/g, "[^/]+").replace(/\/\*$/, "(?:/.*)?").replace(/\*/g, ".*");
-		return [{ pattern: new RegExp("^" + pattern + "/?$"), to, status: Number.parseInt(status || "301", 10) }];
-	});
+		const [from, to, written] = line.trim().split(/\s+/);
+		if (from.startsWith("#") || !from.startsWith("/") || !/^(\/(?!\/)|https:\/\/)/.test(to || "")) return [];
+		const status = Number.parseInt(written || "301", 10);
+		return [{ from, to, status: [200, 301, 302, 303, 307, 308].includes(status) ? status : 301 }];
+	}).slice(0, 200);
+	const redirected = ({ from, to }, asked) => {
+		if (!from.endsWith("*")) return from === asked ? to : null;
+		return asked.startsWith(from.slice(0, -1)) ? to.replaceAll(":splat", () => asked.slice(from.length - 1)) : null;
+	};
 	return (raw) => {
 		const name = decoded(raw).replace(/^\/+/, "");
 		if (/(^|\/)qorpera-identity\.css$/.test(name)) return { status: 200, empty: "text/css" };
 		if (/^(__qorpera|\.qorpera)(\/|$)/.test(name)) return { status: 200, empty: "text/plain" };
 		for (const rule of rules) {
-			if (!rule.pattern.test("/" + name)) continue;
-			if (rule.status !== 200) return { status: rule.status, location: rule.to };
-			const target = rule.to.replace(/^\/+/, "");
-			if (files.has(target)) return { status: 200, name: target };
-			if (/^https?:/.test(rule.to)) return { status: 200, empty: "text/plain" };
+			const to = redirected(rule, "/" + name);
+			if (to === null) continue;
+			if (rule.status !== 200) return { status: rule.status, location: to };
+			if (files.has(to.replace(/^\/+/, ""))) return { status: 200, name: to.replace(/^\/+/, "") };
 		}
 		if (name === "" || name.endsWith("/")) {
 			if (files.has(name + "index.html")) return { status: 200, name: name + "index.html" };
@@ -160,7 +171,10 @@ async function openBrowser(profile, alarm) {
 		} catch {}
 	};
 	process.on("exit", close);
+	const starting = AbortSignal.any([alarm, AbortSignal.timeout(10000)]);
+	let started = false;
 	alarm.addEventListener("abort", close);
+	starting.addEventListener("abort", () => started || close());
 	const address = await new Promise((done) => {
 		let said = "";
 		child.stderr.setEncoding("utf8");
@@ -175,8 +189,8 @@ async function openBrowser(profile, alarm) {
 	if (!address) return null;
 	const base = address.replace(/^ws:/, "http:").replace(/\/devtools\/.*/, "");
 	let target;
-	while (!target && !alarm.aborted) {
-		const list = await fetch(base + "/json/list", { signal: alarm }).then((answer) => answer.json()).catch(() => []);
+	while (!target && !starting.aborted) {
+		const list = await fetch(base + "/json/list", { signal: starting }).then((answer) => answer.json()).catch(() => []);
 		target = list.find((item) => item.type === "page");
 		if (!target) await sleep(50);
 	}
@@ -200,6 +214,7 @@ async function openBrowser(profile, alarm) {
 		waiting.delete(message.id);
 	};
 	await opened;
+	started = true;
 	return {
 		on: (name, listen) => heard.set(name, listen),
 		send: (method, params) => new Promise((done, failed) => {
@@ -314,7 +329,7 @@ async function look({ files, fallback }, profile, alarm) {
 				for (const link of seen.links) {
 					if (!link.href.startsWith(origin + "/")) continue;
 					let found = resolveAt(new URL(link.href).pathname);
-					if (found.location && found.location.startsWith("/")) found = resolveAt(found.location.split(/[?#]/)[0]);
+					for (let hop = 0; hop < 5 && found.location && found.location.startsWith("/"); hop++) found = resolveAt(found.location.split(/[?#]/)[0]);
 					const target = new URL(link.href).pathname;
 					if (found.status === 404) add("link", page, 'The link "' + clean(link.words, 60) + '" goes to ' + clean(link.written, 120) + ", which is not on the website.");
 					else if (found.name && /\.html?$/.test(found.name) && !queue.includes(target) && queue.length < 40) queue.push(target);
@@ -338,6 +353,7 @@ async function look({ files, fallback }, profile, alarm) {
 	process.chdir(top.trim());
 	const site = findSite(top.trim());
 	if (!site || !site.files.has("index.html")) return emit({ state: "no_page" });
+	if (site.stale) return emit({ state: "stale" });
 	const profile = fs.mkdtempSync(path.join(os.tmpdir(), "qorpera-page-check-"));
 	process.on("exit", () => fs.rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
 	emit(await look(site, profile, AbortSignal.timeout(budget + 5000)));

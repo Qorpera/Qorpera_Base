@@ -12,6 +12,7 @@ export const CODING_FINISH_PAGE_SCHEMA = "qorpera.coding-finish-page/v1";
 const BUDGET_MS = 40_000;
 const REMARK = "Opened by Qorpera:";
 const UNOPENED = `${REMARK} no. The browser on the coding machine did not show the website, so only the session has seen it.`;
+const STALE = `${REMARK} no. The built folder does not hold what was handed in, so it was not judged. Build it after the last edit.`;
 const PLAIN = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g;
 
 export interface PageFault {
@@ -20,7 +21,7 @@ export interface PageFault {
 }
 
 export type PageCheckReport =
-	| { readonly state: "unopened" }
+	| { readonly state: "unopened" | "stale" }
 	| {
 			readonly state: "opened";
 			readonly short: boolean;
@@ -44,6 +45,7 @@ export function decodePageCheckOutput(output: string): PageCheckReport | null {
 		const line = output.split("\n").find((entry) => entry.startsWith(PAGE_CHECK_OUTPUT_PREFIX)) ?? "";
 		const raw = JSON.parse(line.slice(PAGE_CHECK_OUTPUT_PREFIX.length)) as Record<string, unknown>;
 		if (raw.state === "no_page") return null;
+		if (raw.state === "stale") return { state: "stale" };
 		if (raw.state !== "opened") return { state: "unopened" };
 		const faults = (raw.faults as Record<string, unknown>[]).slice(0, 16).map((fault) => ({
 			text: String(fault.text).replace(PLAIN, " ").slice(0, 400),
@@ -113,8 +115,10 @@ export function pageCheckRemark(
 ): SurfaceSessionChecksSummary | null {
 	const own = current?.summary?.split(REMARK)[0]?.trim() ?? "";
 	const remark =
-		report.state === "unopened"
-			? UNOPENED
+		report.state !== "opened"
+			? report.state === "stale"
+				? STALE
+				: UNOPENED
 			: report.faults.length > 0
 				? `${REMARK} this remained. ${report.faults.map((fault) => fault.text).join(" ")}`
 				: "";
