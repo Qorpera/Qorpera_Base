@@ -1,5 +1,6 @@
+import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, rm, stat } from "node:fs/promises";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
@@ -2961,6 +2962,208 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 		}
 	});
 
+	const websiteTurn = async (options: {
+		answers?: string[];
+		root?: string;
+		baseSha?: string;
+		surface?: Record<string, unknown>;
+		act: (
+			finish: (operationKey: string, headSha: string) => Promise<string>,
+			report: (checksSummary: Record<string, JsonValue>) => Promise<unknown>,
+			f: ReturnType<typeof fixture>,
+		) => Promise<void>;
+	}) => {
+		const f = fixture();
+		f.coding.repository = { host: "qorpera", owner: "surfaces", name: "website", baseBranch: "main" };
+		f.coding.baseSha = options.baseSha ?? f.coding.baseSha;
+		const ledger = new Map<string, { receiptId: string; result: unknown }>();
+		f.control.beginToolOperation.mockImplementation(async (b, input) => {
+			const row = ledger.get(input.logicalOperationKey) ?? { receiptId: input.receiptId, result: null };
+			ledger.set(input.logicalOperationKey, row);
+			return {
+				run_id: b.runId,
+				receipt_id: row.receiptId,
+				state: row.result === null ? "executing" : "completed",
+				result: row.result,
+				output_snapshot_id: null,
+				proposal_id: null,
+				folder_commit_id: null,
+			};
+		});
+		f.control.completeToolOperation.mockImplementation(async (b, input) => {
+			const row = [...ledger.values()].find((item) => item.receiptId === input.receiptId);
+			if (row) row.result = structuredClone(input.result);
+			return { run_id: b.runId, receipt_id: input.receiptId, state: "completed", result: input.result };
+		});
+		const commands: string[] = [];
+		vi.mocked(f.gateway.start).mockImplementation(async (scope, req) => {
+			commands.push(req.command);
+			const output = options.root
+				? spawnSync("bash", ["-c", req.command], { cwd: options.root, encoding: "utf8" }).stdout
+				: `${options.answers?.shift() ?? ""}\n`;
+			const bytes = Buffer.byteLength(output);
+			return {
+				schema: "qorpera.coding-command-result/v2",
+				workerId: scope.workerId,
+				commandId: req.commandId,
+				inputSha256: req.inputSha256,
+				state: "succeeded",
+				exitCode: 0,
+				output,
+				truncated: false,
+				log: { offset: 0, nextOffset: bytes, totalBytes: bytes, limitBytes: 67108864, limitReached: false },
+			};
+		});
+		let stored: unknown = null;
+		const reportProgress = vi.fn(async (sessionId: string, request: { checksSummary?: unknown }) => {
+			stored = request.checksSummary ?? stored;
+			return {
+				sessionId,
+				currentActivity: null,
+				progressSteps: [],
+				checksSummary: stored,
+				updatedAt: new Date().toISOString(),
+			};
+		});
+		const identityRoot = await mkdtemp(join(tmpdir(), "coding-page-gate-"));
+		try {
+			vi.mocked(runCloudNativeRunToolSession).mockImplementationOnce(async (session) => {
+				const run = await CloudNativeToolRun.open(f.binding, session.controlPlane, session.signal);
+				try {
+					const { tools } = await session.tools(
+						f.authority.identity,
+						new CloudNativeToolOperations(run, session.controlPlane),
+						run,
+					);
+					const finishTool = tools.find((tool) => tool.name === "coding_finish")!;
+					await options.act(
+						async (operationKey, headSha) => {
+							const answer = await finishTool.execute(
+								finishTool.parseArguments({ operationKey, summary: "The shop is ready.", headSha }),
+								f.context,
+							);
+							const text = answer.kind === "text" ? answer.value : "";
+							expect(finishTool.refused?.(answer)).toBe(undefined);
+							return text;
+						},
+						(checksSummary) => {
+							const progress = tools.find((tool) => tool.name === "coding_report_progress")!;
+							return progress.execute(progress.parseArguments({ checksSummary }), f.context);
+						},
+						f,
+					);
+					return { providerSessionId: "page-gate", toolCalls: 1, codexVersion: "pinned", fencedRequests: 1 };
+				} finally {
+					run.close();
+				}
+			});
+			await f.runtime.execute(f.request, identityRoot, f.context.signal, {
+				...f.turn,
+				surfaceSession: {
+					sessionId: randomUUID(),
+					surfaceSlug: "website",
+					surfaceTitle: "Hjemmeside",
+					repositoryKey: "surfaces/website",
+					folderRoot: null,
+					briefMarkdown: null,
+					explorationVariantLabel: null,
+					pointToChangeTarget: null,
+					conflictPaths: [],
+					recordChange: vi.fn(),
+					reportProgress,
+					...options.surface,
+				} as unknown as NonNullable<CloudNativeCodingTurnContext["surfaceSession"]>,
+			});
+		} finally {
+			await rm(identityRoot, { recursive: true, force: true });
+		}
+		return { f, commands, reportProgress };
+	};
+	const look = (...faults: string[]) =>
+		`QORPERA_PAGE_CHECK:${JSON.stringify({ state: "opened", pages: ["/"], short: false, faults: faults.map((text) => ({ kind: "file", text, pages: ["/"] })) })}`;
+
+	it("tells a session once what its website lacks, and hands in the next commit with what remains as a remark", async () => {
+		const { f, commands, reportProgress } = await websiteTurn({
+			answers: [look("The picture is gone."), look("The link is gone.")],
+			surface: { reviewPolicy: "checks_only" },
+			act: async (finish, report, { coding }) => {
+				await report({ status: "passed", summary: "Built.", commands: [{ name: "build", status: "passed" }] });
+				expect(await finish("one", "b".repeat(40))).toContain("The picture is gone.");
+				expect(coding.submission).toBeNull();
+				expect(await finish("two", "c".repeat(40))).toContain("submitted");
+			},
+		});
+		expect(f.coding.submission).toMatchObject({ headSha: "c".repeat(40) });
+		expect(commands).toHaveLength(2);
+		expect(commands[0]).toContain(`'${"b".repeat(40)}' '' 'website'`);
+		expect(reportProgress.mock.calls.at(-1)![1]).toEqual({
+			checksSummary: {
+				status: "passed",
+				summary: "Built. Opened by Qorpera: this remained. The link is gone.",
+				commands: [{ name: "build", status: "passed" }],
+			},
+		});
+	});
+
+	it("runs the look on the session's own repository, and hands in a commit the agent leaves as it is", async () => {
+		const root = await mkdtemp(join(tmpdir(), "coding-page-repository-"));
+		const git = (...args: string[]) =>
+			spawnSync("git", ["-c", "user.name=T", "-c", "user.email=t@example.invalid", ...args], {
+				cwd: root,
+				encoding: "utf8",
+			}).stdout.trim();
+		try {
+			git("init", "-q", "-b", "main");
+			writeFileSync(join(root, "README.md"), "cups");
+			git("add", "README.md");
+			git("commit", "-q", "-m", "work");
+			const { f, reportProgress } = await websiteTurn({
+				root,
+				act: async (finish) => {
+					expect(await finish("one", git("rev-parse", "HEAD"))).toContain("submitted");
+				},
+			});
+			expect(f.coding.submission).not.toBeNull();
+			expect(reportProgress).not.toHaveBeenCalled();
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("opens nothing for a turn without a commit, a phone app or a merge of parallel work, and an unread look holds nothing back", async () => {
+		for (const surface of [
+			{ surfaceKind: "mobile_app" },
+			{ surfaceKind: "desktop_app" },
+			{ isInternalReconciliation: true },
+		]) {
+			const { f, commands } = await websiteTurn({
+				answers: [look("Gone.")],
+				surface,
+				act: async (finish) => {
+					expect(await finish("one", "b".repeat(40))).toContain("submitted");
+				},
+			});
+			expect(f.coding.submission).not.toBeNull();
+			expect(commands).toHaveLength(0);
+		}
+		const same = await websiteTurn({
+			answers: [look("Gone.")],
+			act: async (finish) => {
+				expect(await finish("one", "a".repeat(40))).toContain("submitted");
+			},
+		});
+		expect(same.commands).toHaveLength(0);
+		const unread = await websiteTurn({
+			answers: ["no answer"],
+			act: async (finish) => {
+				expect(await finish("one", "b".repeat(40))).toContain("submitted");
+			},
+		});
+		expect(unread.reportProgress.mock.calls.at(-1)![1]).toEqual({
+			checksSummary: { status: "skipped", summary: expect.stringContaining("Opened by Qorpera: no.") },
+		});
+	});
+
 	it("fails open on preflight transport error and skips preflight for unchanged headSha and GitHub repos", async () => {
 		const identityRoot = await mkdtemp(join(tmpdir(), "coding-preflight-skip-"));
 		try {
@@ -5057,7 +5260,7 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 				[`${commit1} ${commit2}`, "7\t3\tsrc/footer.ts\0"],
 			]);
 			vi.mocked(f.gateway.start).mockImplementation(async (_scope, input) => {
-				diffCommands.push(input.command);
+				if (input.command.includes("git diff")) diffCommands.push(input.command);
 				const match = input.command.match(/git diff --numstat --no-renames -z ([0-9a-f]{40}) ([0-9a-f]{40})/);
 				const raw = match ? (diffByPair.get(`${match[1]} ${match[2]}`) ?? "") : "";
 				const encoded = Buffer.from(raw, "utf8").toString("base64");

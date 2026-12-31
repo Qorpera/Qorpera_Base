@@ -47,6 +47,7 @@ import {
 import type { CloudChatGptPlanAuth, CloudCodexSubagentChannel } from "./cloud-codex-tool-session.ts";
 import { type CloudCodingCommandGateway, cloudCodingCommandTools } from "./cloud-coding-command-tools.ts";
 import { CODING_INSPECT_IMAGE_SCHEMA } from "./cloud-coding-image-inspect.ts";
+import { createFinishPageGate, runCodingPageCheck } from "./cloud-coding-page-check.ts";
 import { CODING_MAKE_PICTURE_SCHEMA, createCodingPictureTool } from "./cloud-coding-picture-tool.ts";
 import {
 	CODING_FINISH_CONFLICT_SCHEMA,
@@ -161,6 +162,7 @@ import {
 	SURFACE_SESSION_REVIEW,
 	SURFACE_STAGED_CODING_INSTRUCTIONS,
 	type SurfaceCodingTurnBinding,
+	surfacePageIsOpened,
 } from "./cloud-surface-turn-context.ts";
 import {
 	SENTENCE_FIRST,
@@ -1278,9 +1280,9 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 						if (owesSentence && initial.coding.baseSha && input.headSha !== initial.coding.baseSha)
 							throw new CloudToolRefusal(SENTENCE_FIRST);
 						if (finishPreflight) {
-							const conflictFeedback = await finishPreflight(input, toolContext);
-							if (conflictFeedback !== null) {
-								return { kind: "text", value: conflictFeedback };
+							const feedback = await finishPreflight(input, toolContext);
+							if (feedback !== null) {
+								return { kind: "text", value: feedback };
 							}
 						}
 						return {
@@ -1495,6 +1497,26 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 							return checked.conflicted ? formatCodingFinishConflictFeedback(checked) : null;
 						}
 					: undefined;
+			if (surfaceSession && surfacePageIsOpened(surfaceSession)) {
+				const pageGate = createFinishPageGate({
+					look: (headSha, operationKey, toolContext) =>
+						runCodingPageCheck({
+							machine: { scope, identity: initial.identity, operations, gateway: guarded },
+							headSha,
+							subpath: surfaceSession.repositorySubpath ?? null,
+							repositoryName: repository.name,
+							operationKey,
+							context: toolContext,
+						}),
+					checks: async (request, toolContext) =>
+						(await surfaceSession.reportProgress?.(surfaceSession.sessionId, request, toolContext))
+							?.checksSummary ?? null,
+				});
+				finishPreflight = async (input, toolContext) =>
+					typeof input.headSha === "string" && input.headSha !== initial.coding.baseSha
+						? pageGate(input.headSha, String(input.operationKey), toolContext)
+						: null;
+			}
 			let lastRecordedHeadSha: string | null = null;
 			const ownSentence = (tool: CloudNativeTool): CloudNativeTool => {
 				const write = surfaceSession?.writeOwnSentence;

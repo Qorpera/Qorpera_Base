@@ -698,6 +698,14 @@ export interface SurfaceCodingTurnBinding extends SurfaceTurnBriefInput {
 	readonly writeOwnSentence?: (says: string, shownWhen: string, signal: AbortSignal) => Promise<void>;
 }
 
+const SURFACE_PAGE_OPENED =
+	"## When It Is Handed In\nWhen you call coding_finish, Qorpera opens the committed website (or the folder its preview build writes) in a browser on this machine, wide and on a phone. It looks for pages that stay empty, files and links of the site that are not there, and scripts of the site that stop with an error, and tells you once what it found. It presses nothing and sends nothing, so try every button and form yourself. If the site is built, build it after your last edit.";
+
+export const surfacePageIsOpened = (
+	binding: Pick<SurfaceTurnBriefInput, "isInternalReconciliation" | "surfaceKind">,
+): boolean =>
+	!binding.isInternalReconciliation && binding.surfaceKind !== "mobile_app" && binding.surfaceKind !== "desktop_app";
+
 export const SURFACE_SESSION_REVIEW =
 	"Founders review one session at a time: Preview shows Base (the work already approved) with the open session's staged work on top, never other sessions' unapproved work unless the member combines app tracks, and they approve or discard that session as a whole.";
 
@@ -1527,6 +1535,7 @@ export function buildSurfaceTurnBrief(binding: SurfaceTurnBriefInput): string {
 		binding.viewAttachment ? "coding_view_attachment" : "company_read",
 	);
 	if (images) sections.push(images);
+	if (effectiveSourceKind === "code_repo" && surfacePageIsOpened(binding)) sections.push(SURFACE_PAGE_OPENED);
 
 	sections.push(`Session ID: ${binding.sessionId}`);
 

@@ -749,6 +749,13 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		text: "Give each website change a short name in the member’s language. Keep the same subject when revising a proposal and give alternatives distinct names. Preview builds the connected repository with the selected edits. Live now opens the public site and can show a rebuilt copy of a production revision that GitHub reported for that address. A pull request or push alone does not confirm deployment. Check the public site before saying a change is live.",
 	},
 	{
+		id: "pages-opened-before-done",
+		kind: "behaviour",
+		date: "2026-12-31",
+		title: "A website is opened in a browser when it is handed in",
+		text: "When a session hands in a website made of static files, Qorpera opens its pages in a browser, wide and on a phone. It looks for pages that stay empty, files and links that are not there, and scripts that stop with an error, and tells the session once. What remains stands as a remark in checksSummary in inspect_surface_session, also when no browser started; it fails nothing. It presses no button and sends no form, so ask the session to try those itself, and tell the member plainly what is still broken. A site with its own server is not opened.",
+	},
+	{
 		id: "background-agent-coordination",
 		kind: "behaviour",
 		date: "2026-12-12",
