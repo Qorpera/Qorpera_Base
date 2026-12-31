@@ -189,6 +189,7 @@ async function setup() {
 				// are no longer read (Jonas, 14 Nov 2026), and with them went the state folders' read at open.
 				!String(url).endsWith("/qorpera_list_cloud_routines") &&
 				!String(url).endsWith("/qorpera_list_member_notifications") &&
+				!String(url).endsWith("/qorpera_list_login_troubles") &&
 				!String(url).endsWith("/qorpera_list_session_turn_requests") &&
 				!String(url).endsWith("/qorpera_select_member_session_account") &&
 				!String(url).endsWith("/qorpera_get_native_account_refresh") &&
