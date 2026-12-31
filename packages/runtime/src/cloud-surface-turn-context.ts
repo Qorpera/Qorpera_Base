@@ -925,7 +925,7 @@ export function buildSurfaceTurnBrief(binding: SurfaceTurnBriefInput): string {
 	if (
 		effectiveSourceKind === "code_repo" &&
 		!binding.isInternalReconciliation &&
-		VISITOR_KINDS.has(resolvedKind ?? "")
+		VISITOR_KINDS.has(binding.surfaceKind ?? "")
 	)
 		sections.push(surfaceVisitorsWriteSection(binding.companyInterfaces?.mailboxes));
 
