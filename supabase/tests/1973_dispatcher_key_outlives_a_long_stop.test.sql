@@ -98,11 +98,14 @@ select pg_temp.dk_stand_still('31 days');
 select pg_temp.dk_assert(not pg_temp.dk_rotate('4', '5') and not pg_temp.dk_rotate('4', '4'), 'a key is renewed for ever');
 
 select pg_temp.dk_stand_still('1 day');
+update public.qorpera_runner_orchestrators set control_revived_at = statement_timestamp() where id = pg_temp.dk_id();
+select pg_temp.dk_assert(pg_temp.dk_revived() = 1, 'a recent revival is not listed');
 update public.qorpera_runner_orchestrators set status = 'revoked' where id = pg_temp.dk_id();
 select pg_temp.dk_assert(not pg_temp.dk_rotate('4', '5'), 'a revoked dispatcher is let back in');
 select pg_temp.dk_assert(pg_temp.dk_revived() = 0, 'a revoked dispatcher is still shown as one to look at');
 
 update public.qorpera_runner_orchestrators set status = 'active' where id = pg_temp.dk_id();
+select pg_temp.dk_assert(pg_temp.dk_revived() = 1, 'the revival is gone before the dispatcher is registered again');
 select public.qorpera_register_runner_orchestrator(pg_temp.dk_id(), 'Key fixture', 'managed', repeat('e', 64), 300);
 select pg_temp.dk_stand_still('1 second');
 select pg_temp.dk_assert(not pg_temp.dk_rotate('e', 'f'), 'a new install key keeps the 30 days of the old one');
