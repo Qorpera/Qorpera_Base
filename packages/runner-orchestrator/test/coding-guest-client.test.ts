@@ -630,17 +630,20 @@ describe("LxdCodingGuestClient", () => {
 				finishMount = resolve;
 			});
 			const asked: string[] = [];
-			const execInstanceStream = vi.fn<LxdInstanceExecStreamClient["execInstanceStream"]>(async () => ({
-				exitCode: 0,
-				stdout: line({ ...page, offset: 10, bytes: 0, gap: 0 }),
-				stderr: Buffer.alloc(0),
-			}));
+			const execInstanceStream = vi.fn<LxdInstanceExecStreamClient["execInstanceStream"]>(
+				async (_project, _name, request) => ({
+					exitCode: 0,
+					stdout: line(request.command[2] === "status" ? status : { ...page, offset: 10, bytes: 0, gap: 0 }),
+					stderr: Buffer.alloc(0),
+				}),
+			);
 			class Client extends GuestDaemonClient implements LxdInstanceExecStreamClient {
 				execInstanceStream = execInstanceStream;
 			}
 			const client = new Client({
 				schema: CODING_GUEST_DAEMON_SCHEMA,
 				reply: async (frame, session) => {
+					if (frame.verb === "ping") return { line: { ok: true } };
 					asked.push(`${session}:${String(frame.verb)}`);
 					if (frame.verb === "output") return undefined;
 					if (frame.verb === "mount") await mounting;
@@ -655,13 +658,13 @@ describe("LxdCodingGuestClient", () => {
 			await vi.advanceTimersByTimeAsync(35_000);
 			await expect(output).resolves.toMatchObject({ answer: { state: "running", bytes: 0 } });
 			await expect(guest.status(at.session, signal)).resolves.toEqual(status);
-			expect(client.open).toEqual([1, 2]);
+			expect(client.open).toEqual([1]);
 			finishMount();
 			await expect(mount).resolves.toEqual(mounted);
-			expect(asked).toEqual(["1:mount", "1:output", "2:status"]);
-			expect(execInstanceStream.mock.calls.map(([, , request]) => request.command[2])).toEqual(["output"]);
+			expect(asked).toEqual(["1:mount", "1:output"]);
+			expect(execInstanceStream.mock.calls.map(([, , request]) => request.command[2])).toEqual(["output", "status"]);
 			await vi.advanceTimersByTimeAsync(5000);
-			expect(client.open).toEqual([2]);
+			expect(client.open).toEqual([]);
 			guest.close();
 		} finally {
 			vi.useRealTimers();

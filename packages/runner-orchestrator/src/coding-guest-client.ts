@@ -18,7 +18,7 @@ import {
 import { type LxdCodingMachineBinding, lxdCodingMachineName, lxdCodingMachinePlan } from "./coding-machine.ts";
 import type { LxdInstanceExecPipeClient, LxdInstanceExecStreamClient } from "./lxd-client.ts";
 import { LINE_PIPE_BYTES } from "./machine-exec-server.ts";
-import { GuestDaemonSession } from "./machine-guest-daemon.ts";
+import { GUEST_DAEMON_REST_MS, GuestDaemonSession } from "./machine-guest-daemon.ts";
 
 export const CODING_GUEST_DAEMON_SCHEMA = "qorpera.coding-guest-daemon/v1";
 const INVALID = "CODING_GUEST_ANSWER_INVALID";
@@ -58,6 +58,7 @@ export class LxdCodingGuestClient {
 	readonly #client: LxdInstanceExecStreamClient & Partial<LxdInstanceExecPipeClient>;
 	#daemon: GuestDaemonSession | undefined;
 	#daemonUnsupported = false;
+	#daemonRestsUntil = 0;
 
 	constructor(options: {
 		machine: LxdCodingMachineBinding;
@@ -76,6 +77,7 @@ export class LxdCodingGuestClient {
 
 	resetDaemonSupport(): void {
 		this.#daemonUnsupported = false;
+		this.#daemonRestsUntil = 0;
 		this.close();
 	}
 
@@ -129,7 +131,11 @@ export class LxdCodingGuestClient {
 		const page = verb === "output" ? (asked as CodingGuestRequests["output"]) : undefined;
 		const lineLimit = verb === "status-all" ? STATUS_ALL_LINE_BYTES : LINE_BYTES;
 		const timeoutMs = CALL_MS[verb] + (page?.waitMs ?? 0);
-		if (!this.#daemonUnsupported && typeof this.#client.execInstancePipe === "function") {
+		if (
+			!this.#daemonUnsupported &&
+			this.#daemonRestsUntil <= Date.now() &&
+			typeof this.#client.execInstancePipe === "function"
+		) {
 			let session = this.#daemon;
 			if (!session?.usable) {
 				session = new GuestDaemonSession({
@@ -141,6 +147,9 @@ export class LxdCodingGuestClient {
 					errorPrefix: "CODING_GUEST_DAEMON",
 					connectTimeoutMs: DAEMON_CONNECT_TIMEOUT_MS,
 					maxFrameBytes: LINE_PIPE_BYTES,
+					onGivenUp: () => {
+						this.#daemonRestsUntil = Date.now() + GUEST_DAEMON_REST_MS;
+					},
 				});
 				this.#daemon = session;
 			}
@@ -152,8 +161,7 @@ export class LxdCodingGuestClient {
 				if (error instanceof CodingGuestRefused || (error instanceof Error && error.message === INVALID))
 					throw error;
 				if (signal.aborted) throw error;
-				void session.retire();
-				if (this.#daemon === session) this.#daemon = undefined;
+				if (this.#daemon === session && !session.usable) this.#daemon = undefined;
 				if (
 					!session.wasReady &&
 					error instanceof Error &&
