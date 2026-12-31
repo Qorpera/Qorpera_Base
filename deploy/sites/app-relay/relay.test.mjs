@@ -977,9 +977,10 @@ describe("app relay: end to end with the link program", () => {
 			`GET /huge HTTP/1.1\r\nHost: x\r\nX-Forwarded-Host: ${HOST}\r\nCookie: ${GATE_COOKIE}=${token}\r\n\r\n`,
 		);
 		socket.pause();
+		const pausedAt = Date.now();
 		await sleep(100);
 		assert.equal((await visit("/hello", { headers: withSession() })).text, "hello");
-		await until(() => app.aborted.includes("/huge"), "the huge answer to be cut off", 30_000);
+		await until(() => app.aborted.includes("/huge"), "the huge answer to be cut off", pausedAt + 3000 - Date.now());
 		socket.resume();
 		await closed;
 		assert.ok(received < 64 * 1024 * 1024, `the paused answer was cut off (${received} bytes)`);

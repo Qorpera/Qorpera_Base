@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { STREAM_SIZE } from "../src/company-machine-stream.ts";
 import {
 	DESKTOP_STREAM_MEMBERS,
@@ -317,7 +317,7 @@ describe("a desktop watched in a process of its own (the lead's decision after r
 	it("keeps the stream instance warm during idleGraceMs for a quick reopen and ends once the grace elapses", async () => {
 		const src = await tcpDesktop();
 		const { watched, started } = await instances(fixture(""));
-		const { desktop, endings } = watched(`tcp:${src.port}`, { idleGraceMs: 250 });
+		const { desktop, endings } = watched(`tcp:${src.port}`, { idleGraceMs: 10_000 });
 		const firstStop = new AbortController();
 		const firstSink = sinkOf();
 		const firstWatch = desktop.watch(async () => "ok", firstSink, firstStop.signal);
@@ -339,10 +339,15 @@ describe("a desktop watched in a process of its own (the lead's decision after r
 		await arrives(() => expect(secondSink.areas()).toEqual([["0,0 64x40 #00ff00"]]));
 		expect(secondSink.types()).toContain(STREAM_SIZE);
 		expect(started).toHaveLength(1);
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		onTestFinished(() => void vi.useRealTimers());
 		secondStop.abort();
 		expect(await secondWatch).toBe("closed");
 		expect(desktop.idle).toBe(true);
-		await arrives(() => expect(desktop.ended).toBe("idle"));
+		vi.advanceTimersByTime(9999);
+		expect(desktop.ended).toBeNull();
+		vi.advanceTimersByTime(1);
+		expect(desktop.ended).toBe("idle");
 		expect(endings()).toBe(1);
 	});
 });

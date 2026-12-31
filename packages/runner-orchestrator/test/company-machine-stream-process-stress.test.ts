@@ -284,6 +284,7 @@ describe("a desktop watched in a process of its own — seeded and stress guards
 		expect(desktop.ended).toBeNull();
 		const gaps = asked.slice(1).map((at, n) => at - (asked[n] as number));
 		expect(Math.min(...gaps)).toBeGreaterThanOrEqual(24);
+		expect(Math.min(...gaps)).toBeLessThan(60);
 	});
 
 	it("keeps the executor's loop free while a desktop sends a whole 3840 x 2160 screen one byte at a time (the reviewer's scenario)", async () => {

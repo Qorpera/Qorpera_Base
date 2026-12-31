@@ -6667,16 +6667,18 @@ describe("a run of a repository's checks in the session's machine (own code stor
 	});
 
 	describe("a run whose command does not stop (release review r1, F1)", () => {
-		const BUDGET_UNTIL_OUTPUT_IS_READ_MS = 3_600_001;
-		const STOP_UNTIL_FOURTH_CANCEL_MS = 3_600_002;
+		const BUDGET_UNTIL_OUTPUT_IS_READ_MS = 301;
+		const STOP_UNTIL_FOURTH_CANCEL_MS = 303;
 		const boundedFixture = async (options: { budgetMs?: number } = {}) => {
 			const real = AbortSignal.timeout.bind(AbortSignal);
 			let over = false;
+			let stopPassedAt = Number.NEGATIVE_INFINITY;
 			let runsOn = (_commandId: string): boolean => false;
-			const passesOnce = (seen: () => boolean): AbortSignal => {
+			const passesOnce = (seen: () => boolean, passed = (): void => {}): AbortSignal => {
 				const bound = new AbortController();
 				void (async () => {
 					while (!over && !seen()) await new Promise((resolve) => setTimeout(resolve, 1));
+					passed();
 					bound.abort(new DOMException("The operation was aborted due to timeout", "TimeoutError"));
 				})();
 				return bound.signal;
@@ -6691,7 +6693,12 @@ describe("a run of a repository's checks in the session's machine (own code stor
 							.some(([request]) => runsOn((request as { commandId: string }).commandId)),
 					);
 				if (ms === STOP_UNTIL_FOURTH_CANCEL_MS)
-					return passesOnce(() => mocked.guestCancel.mock.calls.length - cancelled >= 4);
+					return passesOnce(
+						() => mocked.guestCancel.mock.calls.length - cancelled >= 4,
+						() => {
+							stopPassedAt = performance.now();
+						},
+					);
 				return real(ms);
 			});
 			onTestFinished(() => {
@@ -6703,7 +6710,7 @@ describe("a run of a repository's checks in the session's machine (own code stor
 				const command = f.commands.get(commandId);
 				return command !== undefined && checkOf(command.run) !== undefined && command.ending.state === "running";
 			};
-			return f;
+			return { ...f, sinceStopPassed: () => performance.now() - stopPassedAt };
 		};
 		const stuck = async () => {
 			const f = await boundedFixture({ budgetMs: BUDGET_UNTIL_OUTPUT_IS_READ_MS });
@@ -6803,11 +6810,13 @@ describe("a run of a repository's checks in the session's machine (own code stor
 			expect(f.logged).toContainEqual(expect.objectContaining({ step: "ended", index: 1, stopped: false }));
 			// The retry: the earlier check is cancelled and read again within the bound, still runs, and no copy starts.
 			const asked = cancels().length;
+			expect(f.sinceStopPassed()).toBeLessThan(5_000);
 			expect(await f.run(CHECKS.slice(0, 1), 2)).toEqual({
 				state: "not_run",
 				why: "machine",
 				code: "CODE_CHECKS_EARLIER_RUN_NOT_STOPPED",
 			});
+			expect(f.sinceStopPassed()).toBeLessThan(5_000);
 			expect(f.ran()).toHaveLength(2);
 			expect(cancels().length).toBeGreaterThan(asked);
 			expect(new Set(cancels())).toEqual(new Set([check]));

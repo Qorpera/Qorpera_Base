@@ -24,18 +24,13 @@ function median(samples) {
 	return sorted[Math.floor(sorted.length / 2)];
 }
 
-function cpuMs() {
-	const { user, system } = process.cpuUsage();
-	return (user + system) / 1000;
-}
-
 function measure(fn, runs = 5) {
 	fn();
 	const samples = [];
 	for (let i = 0; i < runs; i++) {
-		const start = cpuMs();
+		const start = performance.now();
 		fn();
-		samples.push(Math.round((cpuMs() - start) * 100) / 100);
+		samples.push(Math.round((performance.now() - start) * 100) / 100);
 	}
 	return {
 		medianMs: median(samples),
