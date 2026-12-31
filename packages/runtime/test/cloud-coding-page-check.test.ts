@@ -80,14 +80,14 @@ describe("a website that is handed in, without a browser", () => {
 			expect(await look({ ".qorpera/checks.json": JSON.stringify({ site }), "index.html": page })).toBeNull();
 	});
 
-	it("gives a browser that never starts ten seconds", async () => {
+	it("gives a browser that never starts twenty seconds", async () => {
 		const started = Date.now();
 		expect(await look({ "index.html": page, "never.sh": "#!/bin/sh\nexec sleep 60\n" }, "./never.sh")).toEqual({
 			state: "unopened",
 		});
-		expect(Date.now() - started).toBeGreaterThan(9_000);
-		expect(Date.now() - started).toBeLessThan(20_000);
-	}, 30_000);
+		expect(Date.now() - started).toBeGreaterThan(19_000);
+		expect(Date.now() - started).toBeLessThan(30_000);
+	}, 40_000);
 
 	it("does not judge a built folder that does not hold what was handed in", async () => {
 		const files = {

@@ -175,7 +175,7 @@ async function openBrowser(profile, alarm) {
 		} catch {}
 	};
 	process.on("exit", close);
-	const starting = AbortSignal.any([alarm, AbortSignal.timeout(10000)]);
+	const starting = AbortSignal.any([alarm, AbortSignal.timeout(20000)]);
 	let started = false;
 	alarm.addEventListener("abort", close);
 	starting.addEventListener("abort", () => started || close());
