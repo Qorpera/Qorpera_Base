@@ -2340,7 +2340,15 @@ it("interrupts a turn the voice starts, ends the call, and the agent's turn stan
 	const signal = new AbortController().signal;
 	const call = await f.voice.open({ offerSdp: VOICE_OFFER }, signal);
 	await expect(call.speak('"One."', signal)).rejects.toThrow("Native voice tried to act");
-	await vi.waitFor(async () => expect((await f.recorded()).delegatedFence).not.toBeNull(), { timeout: 10_000 });
+	await vi.waitFor(
+		async () => {
+			const seen = await f.recorded();
+			expect(seen.delegatedFence).not.toBeNull();
+			expect(seen.stops).toHaveLength(1);
+			expect(seen.interrupts).toHaveLength(1);
+		},
+		{ timeout: 10_000 },
+	);
 	await f.endTurn();
 	await expect(f.result).resolves.toMatchObject({ providerSessionId: "thread_fixture", fencedRequests: 1 });
 	const recorded = await f.recorded();
@@ -2372,6 +2380,7 @@ it("ends the call on a realtime error without the provider's words, and the run 
 	const call = await f.voice.open({ offerSdp: VOICE_OFFER }, signal);
 	const failure = await call.speak('"One."', signal).catch((error: unknown) => error);
 	expect((failure as Error).message).toBe("Native voice call failed");
+	await vi.waitFor(async () => expect((await f.recorded()).stops).toHaveLength(1), { timeout: 10_000 });
 	await f.endTurn();
 	await expect(f.result).resolves.toMatchObject({ providerSessionId: "thread_fixture" });
 	expect((await f.recorded()).stops).toEqual([{ threadId: "thread_voice" }]);
@@ -2391,6 +2400,7 @@ it("reads the login's usage, and ends a call the usage limit cuts with the limit
 	const failure = await call.speak('"One."', signal).catch((error: unknown) => error);
 	expect(failure).toBeInstanceOf(CloudVoiceLimitReached);
 	await expect(call.speak('"Two."', signal)).rejects.toBeInstanceOf(CloudVoiceLimitReached);
+	await vi.waitFor(async () => expect((await f.recorded()).stops).toHaveLength(1), { timeout: 10_000 });
 	await f.endTurn();
 	await expect(f.result).resolves.toMatchObject({ providerSessionId: "thread_fixture" });
 	expect((await f.recorded()).stops).toEqual([{ threadId: "thread_voice" }]);

@@ -6,12 +6,14 @@ import {
 	parseRecoveryDirectoryMount,
 	type RecoveryDirectoryMount,
 } from "@qorpera/runtime/cloud-identity-recovery-filesystems";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 const roots: string[] = [];
 afterEach(async () => {
 	await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
 });
+
+const unhurried = () => new AbortController().signal;
 
 async function fixture() {
 	const root = await mkdtemp(join(tmpdir(), "qorpera-recovery-mounts-"));
@@ -79,9 +81,9 @@ describe("independent recovery filesystem startup", () => {
 		expect(inspect).toHaveBeenCalledTimes(1);
 		const address = "a".repeat(64);
 		const bytes = Buffer.from("synthetic private journal");
-		expect(await journal.put(address, bytes, AbortSignal.timeout(1000))).toEqual(bytes);
-		await expect(nas.get(address, AbortSignal.timeout(1000))).rejects.toThrow();
-		expect(await journal.get(address, AbortSignal.timeout(1000))).toEqual(bytes);
+		expect(await journal.put(address, bytes, unhurried())).toEqual(bytes);
+		await expect(nas.get(address, unhurried())).rejects.toThrow();
+		expect(await journal.get(address, unhurried())).toEqual(bytes);
 		// Failed NAS lookup did not even acquire a descriptor for inspection.
 		expect(inspect).toHaveBeenCalledTimes(3);
 	});
@@ -91,9 +93,7 @@ describe("independent recovery filesystem startup", () => {
 		await mkdir(config.nasRoot, { recursive: true, mode: 0o700 });
 		const { nas } = await openRecoveryFilesystems(config, async () => journalMount);
 		const address = "b".repeat(64);
-		await expect(nas.put(address, Buffer.from("must not be published"), AbortSignal.timeout(1000))).rejects.toThrow(
-			"pinned mount",
-		);
+		await expect(nas.put(address, Buffer.from("must not be published"), unhurried())).rejects.toThrow("pinned mount");
 		await expect(readFile(join(config.nasRoot, address))).rejects.toMatchObject({ code: "ENOENT" });
 	});
 
@@ -105,7 +105,7 @@ describe("independent recovery filesystem startup", () => {
 		current = nasMount;
 		const address = "c".repeat(64);
 		const bytes = Buffer.from("synthetic encrypted replica");
-		expect(await nas.put(address, bytes, AbortSignal.timeout(1000))).toEqual(bytes);
+		expect(await nas.put(address, bytes, unhurried())).toEqual(bytes);
 		for (const change of [
 			{ source: "192.0.2.91:/recovery-test" },
 			{ filesystem: "ext4" },
@@ -113,10 +113,10 @@ describe("independent recovery filesystem startup", () => {
 			{ root: "/different-subtree" },
 		]) {
 			current = { ...nasMount, ...change };
-			await expect(nas.get(address, AbortSignal.timeout(1000))).rejects.toThrow("pinned mount");
+			await expect(nas.get(address, unhurried())).rejects.toThrow("pinned mount");
 		}
 		current = nasMount;
-		expect(await nas.get(address, AbortSignal.timeout(1000))).toEqual(bytes);
+		expect(await nas.get(address, unhurried())).toEqual(bytes);
 	});
 
 	it("keeps a stalled NAS operation bounded and does not block journal work", async () => {
@@ -126,16 +126,33 @@ describe("independent recovery filesystem startup", () => {
 		const stalled = new Promise<RecoveryDirectoryMount>((resolveMount) => {
 			finishNas = resolveMount;
 		});
+		let stallNas: (() => void) | undefined;
+		const nasStalled = new Promise<void>((resolveStall) => {
+			stallNas = resolveStall;
+		});
 		const inspect = vi
 			.fn(async () => journalMount)
 			.mockImplementationOnce(async () => journalMount)
-			.mockImplementationOnce(() => stalled);
-		const { journal, nas } = await openRecoveryFilesystems(config, inspect, 30);
+			.mockImplementationOnce(() => {
+				stallNas?.();
+				return stalled;
+			});
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		onTestFinished(() => void vi.useRealTimers());
+		const { journal, nas } = await openRecoveryFilesystems(config, inspect, 60_000);
 		const address = "d".repeat(64);
 		try {
-			await expect(nas.get(address, AbortSignal.timeout(1000))).rejects.toThrow();
-			await expect(nas.get(address, AbortSignal.timeout(1000))).rejects.toThrow("outstanding");
-			expect(await journal.get(address, AbortSignal.timeout(1000))).toBeUndefined();
+			const settled = vi.fn();
+			const bounded = nas.get(address, unhurried());
+			void bounded.then(settled, settled);
+			await nasStalled;
+			await vi.advanceTimersByTimeAsync(59_999);
+			expect(settled).not.toHaveBeenCalled();
+			await vi.advanceTimersByTimeAsync(1);
+			expect(settled).toHaveBeenCalled();
+			await expect(bounded).rejects.toThrow("Cloud service did not respond");
+			await expect(nas.get(address, unhurried())).rejects.toThrow("outstanding");
+			expect(await journal.get(address, unhurried())).toBeUndefined();
 			expect(inspect).toHaveBeenCalledTimes(3);
 		} finally {
 			finishNas?.(nasMount);

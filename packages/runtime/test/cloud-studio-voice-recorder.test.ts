@@ -900,12 +900,12 @@ describe("recordStudioChatGptVoiceClips", () => {
 				}
 				return { output: "", nextOffset: offset, totalBytes: offset, ended: true };
 			},
-			now: Date.now,
+			now: () => 0,
 			pollMs: 1,
 			lookMs: 5000,
 			signal: new AbortController().signal,
 		});
-		const found = await logWatcher.until((line) => line.done === true, Date.now() + 5000);
+		const found = await logWatcher.until((line) => line.done === true, 5000);
 		expect(found).toEqual({ done: true });
 		expect(logWatcher.rawText()).toBe("");
 
@@ -922,14 +922,14 @@ describe("recordStudioChatGptVoiceClips", () => {
 					ended: rawIndex >= rawParts.length,
 				};
 			},
-			now: Date.now,
+			now: () => 0,
 			pollMs: 1,
 			lookMs: 5000,
 			signal: new AbortController().signal,
 			captureRaw: true,
 			maxRawBytes: 64,
 		});
-		await rawWatcher.finish(Date.now() + 5000);
+		await rawWatcher.finish(5000);
 		expect(rawWatcher.rawText()).toBe("QORPERA_CLIP:4:abc:\nAAAABB==");
 		expect(rawWatcher.state.partial).toBe("");
 		expect(rawWatcher.state.rawOverflow).toBe(false);
@@ -937,7 +937,7 @@ describe("recordStudioChatGptVoiceClips", () => {
 		const overflowWatcher = createNarrationCommandWatcher({
 			initialPage: { output: "x".repeat(128), nextOffset: 128, totalBytes: 128, ended: true },
 			readPage: async () => undefined,
-			now: Date.now,
+			now: () => 0,
 			pollMs: 1,
 			lookMs: 5000,
 			signal: new AbortController().signal,

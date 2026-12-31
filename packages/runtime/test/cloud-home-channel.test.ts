@@ -296,7 +296,7 @@ describe("the file channel's kind (Claude Code on the home, slice C1)", () => {
 		))
 			lines.push(line);
 		expect(lines.map((line) => cloudHomeSftpBytes(line).byteLength)).toEqual([4, 786432, 786432, 3]);
-		expect(Buffer.concat(lines.map(cloudHomeSftpBytes))).toEqual(Buffer.concat([small, large]));
+		expect(Buffer.concat(lines.map(cloudHomeSftpBytes)).equals(Buffer.concat([small, large]))).toBe(true);
 		expect(lines.every((line) => !line.includes("\n") && line !== CLOUD_HOME_CHANNEL_KEEPALIVE)).toBe(true);
 		for (const bad of [
 			"",
