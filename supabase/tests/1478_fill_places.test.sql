@@ -109,7 +109,7 @@ begin
 			and p.proname in ('qorpera_binding_plan', 'qorpera_fill_places_lock', 'qorpera_places_used', 'qorpera_filled_company',
 				'qorpera_company_started_turn', 'qorpera_surface_finished_waiting', 'qorpera_work_waiting_for_place',
 				'qorpera_fill_places_pace', 'qorpera_fill_places', 'qorpera_look_waits_for_place', 'qorpera_sessions_without_place',
-				'qorpera_fill_places_watch', 'qorpera_run_waits_for_place', 'qorpera_places_note', 'qorpera_places_in_use') loop
+				'qorpera_fill_places_watch', 'qorpera_places_note', 'qorpera_places_in_use') loop
 			perform pg_temp.base_assert(not has_function_privilege(v_role, v_name, 'execute'), v_role || ' calls ' || v_name);
 		end loop;
 		perform pg_temp.base_assert(not has_table_privilege(v_role, 'public.qorpera_fill_places_companies', 'select')
@@ -419,48 +419,6 @@ begin
 	perform pg_temp.fp_expect('queued', '13: but what the Co-Founder adds to it by itself waits', v_own);
 
 	perform pg_temp.cwf_end(v_run);
-end $$;
-rollback to savepoint fp_named;
-
-create function pg_temp.fp_again(p_run jsonb, p_waits boolean, p_step text) returns void language plpgsql as $$
-declare v_locks bigint := (select count(*) from pg_catalog.pg_locks where pid = pg_backend_pid() and locktype = 'advisory');
-begin
-	perform pg_temp.base_assert(public.qorpera_run_waits_for_place((p_run ->> 'runId')::uuid, clock_timestamp()) = p_waits, '14: ' || p_step);
-	perform pg_temp.base_assert((select count(*) from pg_catalog.pg_locks where pid = pg_backend_pid() and locktype = 'advisory') = v_locks,
-		'14: and no lock is taken');
-end $$;
-do $$
-declare v_run jsonb := pg_temp.cwf_go(pg_temp.fp_check_in()); v_own uuid; v_turn jsonb; v_talk jsonb; v_mission uuid; v_asked jsonb; v_report jsonb;
-begin
-	v_own := pg_temp.fp_starts(v_run, 'shop', 'Own');
-	perform pg_temp.cwf_end(v_run);
-	perform pg_temp.fp_last_look('2 minutes');
-	v_turn := pg_temp.cis_turn(v_own);
-	perform pg_temp.fp_again(v_turn, false, 'with a free place the company''s work starts again');
-	perform pg_temp.fp_places(2);
-	perform pg_temp.fp_again(v_turn, false, 'also with one');
-	perform pg_temp.fp_company('portal', 'In line');
-	perform pg_temp.fp_again(v_turn, true, 'but not before what already waits in line');
-	perform pg_temp.fp_places(0);
-	perform pg_temp.fp_again(v_turn, true, 'and not without a place');
-	perform pg_temp.fp_again(v_run, false, 'a routine run never waits');
-
-	v_talk := pg_temp.cis_post(pg_temp.cis_dana(), pg_temp.cwf_alice(), 'Do this as a mission');
-	v_mission := pg_temp.fp_mission(v_talk, 'Asked', 1);
-	perform pg_temp.cwf_end(v_talk);
-	v_asked := pg_temp.cis_turn((select id from public.qorpera_surface_sessions where mission_id = v_mission));
-	perform pg_temp.fp_again(v_asked, false, 'a track of a mission a member asked for never waits');
-	perform pg_temp.fp_again(v_talk, false, 'nor a chat');
-
-	perform public.qorpera_surface_complete_session_turn(v_own, 'needs_input', 'Which one?', '{"text":"Which one?"}', null, null,
-		(pg_temp.cis_session(v_own)).lease_token);
-	perform pg_temp.c4_end_job((v_turn ->> 'runId')::uuid, 'completed');
-	v_report := pg_temp.cwf_go(pg_temp.cis_escalation(v_own));
-	perform pg_temp.fp_again(v_report, false, 'nor the run that answers a report');
-	perform pg_temp.cwf_end(v_report);
-
-	delete from public.qorpera_fill_places_companies;
-	perform pg_temp.fp_again(v_turn, false, 'nor anything in a company nobody named');
 end $$;
 rollback to savepoint fp_named;
 

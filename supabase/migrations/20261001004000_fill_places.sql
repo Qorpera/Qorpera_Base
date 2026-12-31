@@ -222,26 +222,6 @@ begin
 	return v_held;
 end $$;
 
-create function public.qorpera_run_waits_for_place(p_run_id uuid, p_at timestamptz)
-returns boolean language plpgsql stable security definer set search_path = '' as $$
-declare
-	v_session public.qorpera_surface_sessions%rowtype;
-	v_company record;
-begin
-	select session.* into v_session from public.qorpera_wake_occurrences as wake
-	join public.qorpera_fill_places_companies as named on named.profile_id = wake.profile_id
-	join public.qorpera_runtime_workers as worker on worker.id = wake.source_id
-	join public.qorpera_surface_sessions as session on session.id = worker.surface_session_id
-	where wake.run_id = p_run_id and wake.source_kind = 'worker-dispatch';
-	if v_session.id is null or not public.qorpera_company_started_turn(v_session) then return false; end if;
-	select company.* into v_company from public.qorpera_filled_company(v_session.profile_id, p_at) as company;
-	if v_company.login_id is distinct from public.qorpera_binding_plan(v_session.claude_binding_id) then return false; end if;
-	return p_at < (select pace.retry_from from public.qorpera_fill_places_pace(v_session.profile_id) as pace)
-		or v_company.places - v_company.used - v_company.looking <= (select count(*)
-			from public.qorpera_work_waiting_for_place(v_session.profile_id, v_company.login_id, v_company.finished_limit, p_at) as waiting
-			where not waiting.area_full and waiting.session_id <> v_session.id);
-end $$;
-
 create function public.qorpera_fill_places_watch()
 returns trigger language plpgsql security definer set search_path = '' as $$
 declare v_kind text := case when new.state = 'failed' and old.state in ('queued', 'running', 'reconciling', 'reconciling_running') then 'failed'
@@ -341,8 +321,7 @@ revoke all on function public.qorpera_binding_plan(uuid), public.qorpera_fill_pl
 	public.qorpera_work_waiting_for_place(uuid, uuid, integer, timestamptz), public.qorpera_fill_places_pace(uuid),
 	public.qorpera_fill_places(timestamptz),
 	public.qorpera_look_waits_for_place(public.qorpera_surface_automations, timestamptz),
-	public.qorpera_sessions_without_place(timestamptz), public.qorpera_run_waits_for_place(uuid, timestamptz),
-	public.qorpera_fill_places_watch(), public.qorpera_places_note(uuid),
+	public.qorpera_sessions_without_place(timestamptz), public.qorpera_fill_places_watch(), public.qorpera_places_note(uuid),
 	public.qorpera_places_in_use(uuid, timestamptz, timestamptz, interval)
 	from public, anon, authenticated, service_role, qorpera_secret_broker;
 
