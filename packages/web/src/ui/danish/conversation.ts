@@ -19,8 +19,7 @@ export const CONVERSATION: Record<string, string> = {
 	"No skills yet. Agents save skills as they learn how the company works.":
 		"Ingen færdigheder endnu. Agenter gemmer færdigheder, efterhånden som de lærer, hvordan virksomheden arbejder.",
 	"Chat settings and more": "Chatindstillinger og mere",
-	"Images are not supported in group chats. Use Company File.":
-		"Billeder understøttes ikke i gruppechats. Brug Virksomhedsfilen.",
+	"Images are not supported in group chats.": "Billeder understøttes ikke i gruppechats.",
 	"Open agent details": "Åbn agentdetaljer",
 	"Open group details": "Åbn gruppedetaljer",
 	Stop: "Stop",

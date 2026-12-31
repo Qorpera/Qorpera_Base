@@ -881,7 +881,7 @@ export class ConversationView {
 		this.#attachNote = h(
 			"p",
 			{ class: "composer-menu-note", hidden: true },
-			t("Images are not supported in group chats. Use Company File."),
+			t("Images are not supported in group chats."),
 		);
 		this.#menuMain = h(
 			"div",
@@ -2301,7 +2301,7 @@ export class ConversationView {
 				conversation.attachments,
 				!this.#lastCanWrite || conversation.sending,
 				noImages
-					? t("Images are not supported in group chats. Use Company File.")
+					? t("Images are not supported in group chats.")
 					: this.#actions.sendMessage
 						? this.#lastAttachmentIssue
 							? t("Attachments stay on this device. {issue}", { issue: this.#lastAttachmentIssue })
@@ -2742,7 +2742,7 @@ export class ConversationView {
 		const problem = sessionAttachmentProblem(conversation.attachments ?? []);
 		const attachmentIssue =
 			noImages && conversation.attachments?.length
-				? t("Images are not supported in group chats. Use Company File.")
+				? t("Images are not supported in group chats.")
 				: problem && attachmentProblemText(problem);
 		const isRoomScope = typeof session?.executionScope?.roomId === "string";
 		const needsText = isRoomScope && Boolean(conversation.attachments?.length) && !conversation.draft?.trim();
@@ -2754,7 +2754,7 @@ export class ConversationView {
 			conversation.attachments ?? [],
 			!canWrite || conversation.sending,
 			noImages
-				? t("Images are not supported in group chats. Use Company File.")
+				? t("Images are not supported in group chats.")
 				: this.#actions.sendMessage
 					? attachmentIssue
 						? t("Attachments stay on this device. {issue}", { issue: attachmentIssue })
