@@ -268,10 +268,11 @@ describe("a founding table's live presence", () => {
 		const hub = new Hub();
 		const annaTab = open(hub, anna);
 		const boTab = open(hub, bo);
-		await settle();
+		await until(() => [annaTab, boTab].every((tab) => last(tab.tabs)?.length === 1), "both to see each other");
 		boTab.handle.sendLive("vision", "A", 1, true, true);
 		boTab.handle.sendLive("vision", "AB", 2, true, true);
 		boTab.handle.sendLive("role", "x".repeat(6000), 9000, false, false);
+		await until(() => annaTab.lives.length >= 3, "the three messages");
 		await settle();
 		expect(annaTab.lives.map((live) => [live.field, live.text.length, live.caret, live.own])).toEqual([
 			["vision", 1, 1, true],
