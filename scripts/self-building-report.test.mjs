@@ -12,9 +12,12 @@ const COMPANY = "92400000-0000-4000-8000-000000000010";
 const week = (changes = {}) => ({
 	companyId: COMPANY,
 	to: "2026-12-29T10:00:00+00:00",
-	results: { self: 3, selfUnhelped: 2, event: 6, answered: 1, asked: 4, selfShare: 0.214 },
-	kinds: { files: { self: 1, answered: 1, asked: 4 }, email: { self: 2, answered: 0, asked: 0 } },
-	runs: { self: { completed: 3, failed: 0, other: 0 } },
+	results: { nobodyInvolved: 3, nobodyInvolvedShare: 0.176, aPersonSaidYes: 2, outside: 6, answered: 1, asked: 5 },
+	kinds: {
+		files: { nobodyInvolved: 1, aPersonSaidYes: 2, outside: 6, answered: 1, asked: 5 },
+		email: { nobodyInvolved: 2, aPersonSaidYes: 0, outside: 0, answered: 0, asked: 0 },
+	},
+	runs: { nobodyInvolved: { completed: 3, failed: 0, other: 0 } },
 	people: { messages: 5, answers: 1 },
 	longestAlone: { from: "2026-12-28T10:00:00+00:00", atLeast: false, lastResultAt: "2026-12-28T16:30:00+00:00", results: 2, hours: 6.5 },
 	stops: { refused: [], cards: { asked: 0, unanswered: 0, medianHoursToAnswer: null }, failed: [], neverRan: [] },
@@ -58,20 +61,22 @@ test("a week is told in one line, with its own work and what stopped it", () => 
 				neverRan: [],
 			},
 		}),
-		week({ to: "2026-12-22T10:00:00+00:00", results: { self: 0, selfUnhelped: 0, event: 0, answered: 0, asked: 0, selfShare: null } }),
+		week({ to: "2026-12-22T10:00:00+00:00", results: { nobodyInvolved: 0, nobodyInvolvedShare: null, aPersonSaidYes: 0, outside: 0, answered: 0, asked: 0 } }),
 	]);
 	assert.match(text, /^92400000-0000-4000-8000-000000000010\n/);
-	assert.match(text, /2026-12-29 +3 +6 +1 +4 +21% +2 +5 +1 +0\n/);
-	assert.match(text, /2026-12-22 +0 +0 +0 +0 +- /);
-	assert.match(text, /own work this week: emails sent 2, file changes 1\./);
+	assert.match(text, /week to +nobody involved +of all +a person said yes +outside +answered +asked /);
+	assert.match(text, /2026-12-29 +3 +18% +2 +6 +1 +5 +5 +1 +0\n/);
+	assert.match(text, /2026-12-22 +0 +- +0 +0 +0 +0 /);
+	assert.match(text, /Began by itself this week, nobody involved: emails sent 2, file changes 1\./);
+	assert.match(text, /Began by itself, a person said yes on the way: file changes 2\./);
 	assert.match(text, /Kept going 6\.5 hours after a person last wrote \(results: 2\)/);
 	assert.match(text, /refused send_mail 2 times \(not_requested\)$/m);
 	assert.match(text, /1 of 3 approval cards have no answer yet/);
-	assert.match(text, /4 of its own runs failed: NATIVE_TURN:PROVIDER_FAILED/);
+	assert.match(text, /4 runs that began by themselves failed: NATIVE_TURN:PROVIDER_FAILED/);
 });
 
 test("a company that never woke by itself is told so", () => {
-	assert.match(companyReport([week({ runs: { asked: { completed: 1, failed: 0, other: 0 } }, kinds: {} })]), /nothing of its own even started/);
+	assert.match(companyReport([week({ runs: { asked: { completed: 1, failed: 0, other: 0 } }, kinds: {} })]), /nothing began by itself/);
 });
 
 test("a spell whose first word nobody found is said as at least", () => {

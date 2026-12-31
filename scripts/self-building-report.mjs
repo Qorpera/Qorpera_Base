@@ -11,7 +11,7 @@ const MIGRATION = join(
 	"20261001502000_company_self_building.sql",
 );
 const OWN =
-	/\bpublic\.(qorpera_set_off|qorpera_self_building_seq|qorpera_self_building_category|qorpera_surface_session_set_off_by|qorpera_agent_hired_by_run|qorpera_run_set_off_by|qorpera_company_self_building)\b/g;
+	/\bpublic\.(qorpera_set_off|qorpera_self_building_seq|qorpera_self_building_word|qorpera_surface_session_set_off_by|qorpera_agent_hired_by_run|qorpera_run_set_off_by|qorpera_company_self_building)\b/g;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const USAGE = `Usage: node scripts/self-building-report.mjs [--weeks 1..12] [--company <id>] [--json]
 
@@ -83,9 +83,9 @@ function stopLines({ stops, runs }) {
 		lines.push(`${stops.cards.unanswered} of ${stops.cards.asked} approval cards have no answer yet`);
 	else if (stops.cards.asked && stops.cards.medianHoursToAnswer >= 1)
 		lines.push(`${stops.cards.asked} approval cards waited ${stops.cards.medianHoursToAnswer} hours each at the middle`);
-	for (const { reason, count } of stops.failed) lines.push(`${count} of its own runs failed: ${reason}`);
+	for (const { reason, count } of stops.failed) lines.push(`${count} runs that began by themselves failed: ${reason}`);
 	for (const { reason, count } of stops.neverRan) lines.push(`${count} routine runs never started: ${reason}`);
-	if (!lines.length && !runs.self) lines.push("nothing of its own even started: no routine, event or hire woke an agent");
+	if (!lines.length && !runs.nobodyInvolved && !runs.aPersonSaidYes) lines.push("nothing began by itself: no schedule woke an agent");
 	return lines;
 }
 
@@ -93,28 +93,33 @@ export function companyReport(weeks) {
 	const [newest] = weeks;
 	const lines = [
 		newest.companyId,
-		"  week to      own  outside  answered  asked  own share  no help  messages  answers  live orders",
+		"  week to      nobody involved  of all  a person said yes  outside  answered  asked  messages  answers  live orders",
 	];
 	for (const { to, results, people, liveOrders } of weeks)
 		lines.push(
 			[
 				`  ${day(to)}`,
-				String(results.self).padStart(5),
-				String(results.event).padStart(9),
+				String(results.nobodyInvolved).padStart(17),
+				percent(results.nobodyInvolvedShare).padStart(8),
+				String(results.aPersonSaidYes).padStart(19),
+				String(results.outside).padStart(9),
 				String(results.answered).padStart(10),
 				String(results.asked).padStart(7),
-				percent(results.selfShare).padStart(11),
-				String(results.selfUnhelped).padStart(9),
 				String(people.messages).padStart(10),
 				String(people.answers).padStart(9),
 				String(liveOrders).padStart(13),
 			].join(""),
 		);
-	const own = Object.entries(newest.kinds)
-		.filter(([, counts]) => counts.self > 0)
-		.sort(([, a], [, b]) => b.self - a.self)
-		.map(([kind, counts]) => `${KINDS[kind] ?? kind} ${counts.self}`);
-	lines.push(`  Its own work this week: ${own.join(", ") || "none"}.`);
+	const told = (figure) =>
+		Object.entries(newest.kinds)
+			.filter(([, counts]) => counts[figure] > 0)
+			.sort(([, a], [, b]) => b[figure] - a[figure])
+			.map(([kind, counts]) => `${KINDS[kind] ?? "other work"} ${counts[figure]}`)
+			.join(", ") || "none";
+	lines.push(
+		`  Began by itself this week, nobody involved: ${told("nobodyInvolved")}.`,
+		`  Began by itself, a person said yes on the way: ${told("aPersonSaidYes")}.`,
+	);
 	if (newest.longestAlone)
 		lines.push(
 			`  Kept going ${newest.longestAlone.atLeast ? "more than " : ""}${newest.longestAlone.hours} hours after a person last wrote (results: ${newest.longestAlone.results}).`,

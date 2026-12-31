@@ -1,6 +1,6 @@
 set local lock_timeout = '3s';
 
-create type public.qorpera_set_off as (cause text, parent_run_id uuid, helped boolean);
+create type public.qorpera_set_off as (cause text, parent_run_id uuid, said_yes boolean);
 
 create function public.qorpera_self_building_seq(p_environment_id uuid, p_at timestamptz)
 returns bigint language plpgsql stable security definer set search_path = '' as $$
@@ -37,7 +37,7 @@ as $$
 $$;
 
 create function public.qorpera_agent_hired_by_run(p_environment_id uuid, p_staff_agent_id uuid)
-returns table(commit_id uuid, hired_at timestamptz, run_id uuid, by_agent boolean)
+returns table(commit_id uuid, hired_at timestamptz, run_id uuid, by_agent boolean, said_yes boolean)
 language sql stable security definer set search_path = ''
 as $$
 	with hired as materialized (
@@ -57,7 +57,8 @@ as $$
 			where unit.u ->> 'path' in (hired.folder_path, hired.folder_path || '/agent.md'))
 		order by commit.seq limit 1)
 	)
-	select made.id, made.created_at, coalesce(made.run_id, made.turn_run_id), made.actor_kind = 'staff_agent' from made limit 1
+	select made.id, made.created_at, coalesce(made.run_id, made.turn_run_id), made.actor_kind = 'staff_agent',
+		made.approver_user_id is not null from made limit 1
 $$;
 
 create function public.qorpera_run_set_off_by(p_run_id uuid)
@@ -67,7 +68,7 @@ as $$
 declare
 	v_run public.qorpera_execution_runs%rowtype;
 	v_wake public.qorpera_wake_occurrences%rowtype;
-	v_message boolean; v_answer boolean; v_kickoff boolean;
+	v_message boolean; v_yes boolean; v_answer boolean; v_kickoff boolean;
 	v_parent uuid; v_who text;
 	v_asked constant public.qorpera_set_off := row('asked', null, false)::public.qorpera_set_off;
 begin
@@ -75,21 +76,31 @@ begin
 	if not found then return v_asked; end if;
 	select * into v_wake from public.qorpera_wake_occurrences where run_id = p_run_id;
 	select bool_or(input.kind = 'user_message' and input.body ->> 'schema' is distinct from 'qorpera.interaction-answer/v1'),
-		bool_or(input.kind = 'user_message' and input.body ->> 'schema' = 'qorpera.interaction-answer/v1'),
+		bool_or(input.kind = 'user_message' and input.body ->> 'schema' = 'qorpera.interaction-answer/v1'
+			and (input.body ->> 'surface' = 'approval' and input.body ->> 'outcome' = 'approved') is true),
+		bool_or(input.kind = 'user_message' and input.body ->> 'schema' = 'qorpera.interaction-answer/v1'
+			and (input.body ->> 'surface' = 'approval' and input.body ->> 'outcome' = 'approved') is not true),
 		bool_or(input.kind = 'kickoff')
-	into v_message, v_answer, v_kickoff
+	into v_message, v_yes, v_answer, v_kickoff
 	from (select id from unnest(v_run.input_ids) as given(id)
 		union select v_wake.source_id where v_wake.source_kind in ('input', 'room')
 		union select id from public.qorpera_session_inputs where execution_run_id = p_run_id) as own
 	join public.qorpera_session_inputs as input on input.id = own.id;
 	if v_message then return v_asked; end if;
+	select coalesce(v_yes, false) or coalesce(bool_or(review.answer <> 'deny' and review.consumed_run_id = p_run_id), false),
+		coalesce(v_answer, false) or coalesce(bool_or(review.answer = 'deny' and review.answered_at <= coalesce(job.finished_at, clock_timestamp())), false)
+	into v_yes, v_answer
+	from public.qorpera_runner_jobs as job left join public.qorpera_action_reviews as review on review.run_id = p_run_id and review.answer is not null
+	where job.id = v_run.job_id;
+	if v_answer then return row('answered', null, false)::public.qorpera_set_off; end if;
 	if v_wake.source_kind = 'surface-session' then
 		return public.qorpera_surface_session_set_off_by(v_wake.source_id);
 	end if;
 	if (v_wake.source_kind = 'worker-dispatch' and exists (select 1 from public.qorpera_coding_session_turns as turn
 			where turn.worker_id = v_wake.source_id and turn.occurrence_id = v_wake.id and turn.input_from = 'member'))
 		or (v_wake.source_kind = 'code-change' and exists (select 1 from public.qorpera_coding_session_turns as turn
-			where turn.worker_id::text = v_wake.payload ->> 'workerId' and turn.input_from = 'member'))
+			where turn.worker_id = case when v_wake.payload ->> 'workerId' ~ '^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+				then (v_wake.payload ->> 'workerId')::uuid end and turn.input_from = 'member'))
 		or (v_wake.source_kind = 'company-file' and exists (select 1 from public.qorpera_folder_commits as saved
 			where saved.id = any (public.qorpera_folder_file_wake_commits(v_wake)) and saved.actor_kind is distinct from 'staff_agent')) then
 		return v_asked;
@@ -101,23 +112,21 @@ begin
 		from public.qorpera_folder_human_task_wakes as mark
 		left join public.qorpera_folder_commits as saved on saved.id = mark.commit_id
 		where mark.environment_id = v_wake.environment_id and mark.task_id = v_wake.source_id and mark.wake_id = v_wake.id;
-		return case when v_who is not null then row(v_who, null, v_who = 'answered')::public.qorpera_set_off
-			when v_parent <> p_run_id then row(null, v_parent, false)::public.qorpera_set_off else v_asked end;
+		return case when v_who is not null then row(v_who, null, v_yes)::public.qorpera_set_off
+			when v_parent <> p_run_id then row(null, v_parent, v_yes)::public.qorpera_set_off else v_asked end;
 	end if;
 	if v_wake.parent_run_id is not null and v_wake.parent_run_id <> p_run_id then
-		return row(null, v_wake.parent_run_id, coalesce(v_answer, false))::public.qorpera_set_off;
+		return row(null, v_wake.parent_run_id, v_yes)::public.qorpera_set_off;
 	end if;
-	if v_answer then
-		return case when v_wake.origin_run_id is not null and v_wake.origin_run_id <> p_run_id
-			then row(null, v_wake.origin_run_id, true)::public.qorpera_set_off
-			else row('answered', null, true)::public.qorpera_set_off end;
+	if v_wake.origin_run_id is not null and v_wake.origin_run_id <> p_run_id then
+		return row(null, v_wake.origin_run_id, v_yes)::public.qorpera_set_off;
 	end if;
 	if v_kickoff then
-		select hire.run_id into v_parent from public.qorpera_agent_hired_by_run(v_run.environment_id, v_run.staff_agent_id) as hire;
+		select hire.run_id, v_yes or hire.said_yes into v_parent, v_yes from public.qorpera_agent_hired_by_run(v_run.environment_id, v_run.staff_agent_id) as hire;
 		return case when v_parent is not null and v_parent <> p_run_id
-			then row(null, v_parent, false)::public.qorpera_set_off else v_asked end;
+			then row(null, v_parent, v_yes)::public.qorpera_set_off else v_asked end;
 	end if;
-	if v_wake.source_kind in ('event', 'app-unhealthy') then return row('event', null, false)::public.qorpera_set_off; end if;
+	if v_wake.source_kind in ('event', 'app-unhealthy') then return row('event', null, v_yes)::public.qorpera_set_off; end if;
 	if v_wake.wake_kind is distinct from 'routine' or v_wake.source_kind <> 'schedule' then return v_asked; end if;
 	select case when strpos(version.prompt, 'members approved work you started') > 0 then 'answered'
 		when exists (select 1 from jsonb_array_elements(version.triggers) as each(trigger) where trigger ->> 'kind' = 'schedule')
@@ -125,23 +134,74 @@ begin
 			then 'self' end
 	into v_who from public.qorpera_cloud_routine_versions as version
 	where version.routine_id = v_wake.routine_id and version.version = v_wake.routine_version;
-	return case when v_who is null then v_asked else row(v_who, null, v_who = 'answered')::public.qorpera_set_off end;
+	return case when v_who is null then v_asked else row(v_who, null, v_yes)::public.qorpera_set_off end;
 end
 $$;
 
-create function public.qorpera_self_building_category(p_text text)
+create function public.qorpera_self_building_word(p_list text, p_text text)
 returns text language sql immutable set search_path = '' as $$
-	select case
-		when p_text = 'Company execution is paused' then 'paused'
-		when p_text like 'A member stopped%' or p_text = 'Stopped by member' then 'stopped_by_a_member'
-		when p_text in ('Superseded by a newer version', 'A newer check of this routine came first', 'Routine was concluded',
-			'Routine expired while paused', 'Scheduled agent was deleted')
-			or p_text like 'Brought forward:%' then 'replaced'
-		when p_text in ('Wake recipient or source authority is unavailable', 'Wake execution authority is unavailable',
-			'Wake compute authority is unavailable') then 'no_right_or_login'
-		when p_text in ('Compute identity is unavailable or recovering', 'Pinned computer is unavailable') then 'no_computer'
-		when p_text like 'The run could not start:%' then 'could_not_start'
-		else 'other' end
+	-- WHY: every word the report takes from a row passes here and comes back from a list below, never as it was given.
+	select case p_list
+		when 'tool' then coalesce((select known.word from unnest(array[
+			'add_review_rule', 'apply_proposal', 'archive_surface', 'ask_member', 'cancel_surface_session_turn', 'coding_ask',
+			'coding_cancel_command', 'coding_finish', 'coding_publish_artifact', 'coding_read_command', 'coding_record_change',
+			'coding_report_progress', 'coding_run_command', 'coding_subworktree_cleanup', 'coding_subworktree_create',
+			'coding_subworktree_diff', 'coding_subworktree_merge', 'coding_view_attachment', 'coding_workspace', 'company_account',
+			'company_delete', 'company_edit', 'company_mkdir', 'company_move', 'company_write', 'compose_surface_layout', 'computer_browser',
+			'computer_desktop', 'computer_screen', 'computer_screenshot', 'computer_shell', 'computer_start', 'configure_surface_runtime',
+			'create_group_chat', 'create_surface', 'data_apply', 'data_change', 'data_describe', 'data_query', 'decide_routine',
+			'discard_proposal', 'end_role', 'fill_company_account', 'good_will_list', 'good_will_mark', 'hire_agent', 'hire_team',
+			'home_change', 'home_command', 'inspect_surface', 'inspect_surface_session', 'list_hooks', 'machine_cancel', 'machine_delete',
+			'machine_list', 'machine_read', 'machine_run', 'machine_screen', 'machine_start', 'machine_stop', 'make_picture', 'manage_code',
+			'manage_hook', 'manage_mail', 'manage_mission', 'manage_routine', 'manage_site', 'manage_surface_automation', 'manage_todo',
+			'manage_worker', 'narrate_app', 'narrate_explainer', 'offer_agents_to_member', 'organize_apps', 'organize_sidebar',
+			'place_phone_call', 'post_app', 'propose_surface', 'publish_site', 'record_reflection', 'report_work', 'save_app',
+			'save_coding_value', 'send_coworker_message', 'send_mail', 'send_message', 'share_app', 'spawn_cross_surface_session',
+			'stage_surface_artifact', 'stage_surface_ops_action', 'stage_surface_patch', 'start_surface_session', 'steer_surface_session',
+			'subagent_cancel', 'subagent_spawn', 'subagent_status', 'subagent_wait', 'swarm_post_note', 'swarm_read_board', 'table_write',
+			'unpublish_site', 'update_memory', 'update_reading', 'update_skill', 'update_wall', 'verify_surface_session'
+			]) as known(word) where known.word = p_text), 'own tool')
+		when 'rule' then coalesce((select known.word from unnest(array['none', 'money', 'legal_terms', 'delete_outside', 'access_change',
+			'not_requested', 'unavailable']) as known(word) where known.word = p_text), 'other')
+		when 'error' then coalesce((
+			select known.word
+			from regexp_matches(left(p_text, 20000), '\[code=([A-Z0-9_:]{1,90})\]', 'g') with ordinality as given(code, place)
+			join (select unnest(array[
+				'AGENT_TURN_ENDED_WITHOUT_FINAL_SEND', 'RUN_COMPLETION_REFUSED', 'COMPUTER_HOURS_EXHAUSTED', 'ROUTINE_LOGIN_CHANGED',
+				'CLAUDE_SIGN_IN_PASSED_BY', 'CLAUDE_KEY_NO_ACCESS', 'CLAUDE_MODEL_NOT_ALLOWED', 'CLAUDE_ORGANISATION_SETTINGS',
+				'CLAUDE_PARALLEL_LIMIT_REACHED', 'GEMINI_API:BILLING_REQUIRED', 'GEMINI_API:CAP_REACHED', 'GEMINI_API:KEY_REJECTED',
+				'GEMINI_API:MODEL_UNAVAILABLE', 'GEMINI_API:PROVIDER_OUTAGE', 'GEMINI_API:QUOTA_EXHAUSTED', 'GEMINI_API:REQUEST_REJECTED',
+				'GEMINI_API:TRANSPORT_UNAVAILABLE', 'CODING_CHECKS_FAILED', 'CODING_CHECKS_REFUSED', 'CODING_CHECKS_DID_NOT_RUN',
+				'CODING_CLAUDE_BUSY', 'CODING_CLAUDE_KEY_NO_ACCESS', 'CODING_CLAUDE_LOGIN_UNAVAILABLE', 'CODING_CLAUDE_MODEL_NOT_ALLOWED',
+				'CODING_CLAUDE_ORGANISATION_SETTINGS', 'CODING_CLAUDE_OUTPUT_LIMIT', 'CODING_CLAUDE_RATE_LIMITED', 'CODING_CLAUDE_SIGNED_OUT',
+				'CODING_CLAUDE_UNAVAILABLE', 'CODING_LAND_CONFLICT', 'CODING_PREPARE_UNFINISHED', 'CODING_PUBLICATION_UNFINISHED',
+				'CODING_SETUP_DEPENDENCY_FAILED', 'CODING_TURN_ENDED_WITHOUT_SUBMISSION', 'CODING_TURN_START_UNFINISHED', 'CODING_TURN_TIMED_OUT',
+				'NATIVE_CREDENTIAL_DOWNLOAD', 'NATIVE_HOST_BUSY', 'HARNESS_OUTPUT_LIMIT', 'UNCLASSIFIED'
+				]) as word
+				union all select 'NATIVE_' || stage || ':' || category from unnest(array[
+				'COMPANY_CONTEXT', 'WAKE_ENVELOPE', 'CONNECTOR_TOOLS', 'PROMPT_COMPOSITION', 'CREDENTIAL_DOWNLOAD', 'INITIAL_AUTHORITY_VALIDATION',
+				'CREDENTIAL_OPENING', 'CREDENTIAL_SEALING', 'EXECUTION_ADMISSION', 'CODEX_ARTIFACT', 'CODEX_IDENTITY', 'CODEX_RESULT_FENCE',
+				'CODEX_PROCESS_START', 'CODEX_INITIALIZE', 'CODEX_CONFIGURATION', 'CODEX_SKILLS', 'CODEX_THREAD_START', 'CODEX_TURN_START',
+				'CODEX_TURN_COMPLETION', 'CLAUDE_ENGINE', 'PUBLIC_COMPLETION', 'BRIDGE_CONNECTION'
+				]) as stage cross join unnest(array[
+				'INVALID_ARGUMENTS', 'UNAVAILABLE_TOOL', 'CALL_ID_REUSED', 'BUDGET_EXHAUSTED', 'AUTHORITY_UNAVAILABLE', 'STALE_VERSION',
+				'PROTECTED_PATH', 'AMBIGUOUS_EFFECT', 'CANCELLED', 'TIMEOUT', 'PROVIDER_FAILED', 'TRANSPORT_UNAVAILABLE', 'INVALID_RESPONSE',
+				'UNKNOWN', 'EXPORT_UNAVAILABLE', 'APPROVAL_PENDING', 'APPROVAL_DECLINED', 'REVIEW_DENIED', 'REVIEW_UNAVAILABLE', 'PARENT_MISSING',
+				'STORAGE_BUDGET'
+				]) as category) as known on known.word = given.code[1]
+			order by given.place desc limit 1), 'other')
+		when 'not_started' then case
+			when p_text = 'Company execution is paused' then 'paused'
+			when p_text like 'A member stopped%' or p_text = 'Stopped by member' then 'stopped_by_a_member'
+			when p_text in ('Superseded by a newer version', 'A newer check of this routine came first', 'Routine was concluded',
+				'Routine expired while paused', 'Scheduled agent was deleted')
+				or p_text like 'Brought forward:%' then 'replaced'
+			when p_text in ('Wake recipient or source authority is unavailable', 'Wake execution authority is unavailable',
+				'Wake compute authority is unavailable') then 'no_right_or_login'
+			when p_text in ('Compute identity is unavailable or recovering', 'Pinned computer is unavailable') then 'no_computer'
+			when p_text like 'The run could not start:%' then 'could_not_start'
+			else 'other' end
+		end
 $$;
 
 create function public.qorpera_company_self_building(p_profile_id uuid, p_from timestamptz, p_to timestamptz)
@@ -149,23 +209,6 @@ returns jsonb
 language plpgsql stable security definer set search_path = ''
 as $$
 declare v_environment uuid; v_first bigint; v_last bigint; v_word timestamptz; v jsonb;
-	v_built_in constant text[] := array['add_review_rule', 'apply_proposal', 'archive_surface', 'ask_member',
-		'cancel_surface_session_turn', 'coding_ask', 'coding_cancel_command', 'coding_finish', 'coding_publish_artifact',
-		'coding_read_command', 'coding_record_change', 'coding_report_progress', 'coding_run_command', 'coding_subworktree_cleanup',
-		'coding_subworktree_create', 'coding_subworktree_diff', 'coding_subworktree_merge', 'coding_view_attachment', 'coding_workspace',
-		'company_account', 'company_delete', 'company_edit', 'company_mkdir', 'company_move', 'company_write', 'compose_surface_layout',
-		'computer_browser', 'computer_desktop', 'computer_screen', 'computer_screenshot', 'computer_shell', 'computer_start',
-		'configure_surface_runtime', 'create_group_chat', 'create_surface', 'data_apply', 'data_change', 'data_describe', 'data_query',
-		'decide_routine', 'discard_proposal', 'end_role', 'fill_company_account', 'good_will_list', 'good_will_mark', 'hire_agent',
-		'hire_team', 'home_change', 'home_command', 'inspect_surface', 'inspect_surface_session', 'list_hooks', 'machine_cancel',
-		'machine_delete', 'machine_list', 'machine_read', 'machine_run', 'machine_screen', 'machine_start', 'machine_stop', 'make_picture',
-		'manage_code', 'manage_hook', 'manage_mail', 'manage_mission', 'manage_routine', 'manage_site', 'manage_surface_automation',
-		'manage_todo', 'manage_worker', 'narrate_app', 'narrate_explainer', 'offer_agents_to_member', 'organize_apps', 'organize_sidebar',
-		'place_phone_call', 'post_app', 'propose_surface', 'publish_site', 'record_reflection', 'report_work', 'save_app',
-		'save_coding_value', 'send_coworker_message', 'send_mail', 'send_message', 'share_app', 'spawn_cross_surface_session',
-		'stage_surface_artifact', 'stage_surface_ops_action', 'stage_surface_patch', 'start_surface_session', 'steer_surface_session',
-		'subagent_cancel', 'subagent_spawn', 'subagent_status', 'subagent_wait', 'swarm_post_note', 'swarm_read_board', 'table_write',
-		'unpublish_site', 'update_memory', 'update_reading', 'update_skill', 'update_wall', 'verify_surface_session'];
 begin
 	if auth.role() is distinct from 'service_role' then
 		raise exception 'Self-building is the control plane''s question' using errcode = '42501';
@@ -198,10 +241,15 @@ begin
 		left join public.qorpera_wake_occurrences as wake on wake.run_id = run.id
 		where run.profile_id = p_profile_id and run.created_at >= p_from and run.created_at < p_to
 			and wake.source_kind is distinct from 'light-ask'
-	), item(kind, id, at, cause, parent_run_id, helped) as materialized (
+	), applied(change_id) as materialized (
+		select distinct change.id::uuid from public.qorpera_surfaces as surface
+		join public.qorpera_surface_jobs as job on job.surface_id = surface.id and job.kind = 'land_change' and job.payload ->> 'directApply' = 'true'
+		cross join lateral jsonb_array_elements_text(job.payload -> 'changeIds') as change(id)
+		where surface.profile_id = p_profile_id
+	), item(kind, id, at, cause, parent_run_id, said_yes) as materialized (
 		select 'run', work.id, work.created_at, null::text, work.id, false from work
 		union all
-		select 'files', commit.id, commit.created_at, null, coalesce(commit.run_id, commit.turn_run_id), false
+		select 'files', commit.id, commit.created_at, null, coalesce(commit.run_id, commit.turn_run_id), commit.approver_user_id is not null
 		from public.qorpera_folder_commits as commit
 		where commit.environment_id = v_environment and commit.seq > v_first and commit.seq <= v_last
 			and commit.created_at >= p_from and commit.created_at < p_to
@@ -209,7 +257,7 @@ begin
 			and exists (select 1 from jsonb_array_elements(commit.units) as unit(u)
 				where split_part(coalesce(unit.u ->> 'path', unit.u ->> 'to'), '/', 1) not in ('', 'QorperaOS'))
 		union all
-		select 'hired', staff.staff_agent_id, hire.hired_at, case when hire.run_id is null then 'asked' end, hire.run_id, false
+		select 'hired', staff.staff_agent_id, hire.hired_at, case when hire.run_id is null then 'asked' end, hire.run_id, hire.said_yes
 		from public.qorpera_profile_staff as staff
 		cross join lateral public.qorpera_agent_hired_by_run(v_environment, staff.staff_agent_id) as hire
 		where staff.profile_id = p_profile_id and staff.folder_environment_id = v_environment
@@ -233,7 +281,8 @@ begin
 			and code.created_at >= p_from and code.created_at < p_to and worker.surface_session_id is null
 		union all
 		select 'interface', change.id, coalesce(change.published_at, change.resolved_at), (origin.o).cause,
-			(origin.o).parent_run_id, (origin.o).helped or change.approved_by_user_id is not null
+			(origin.o).parent_run_id, (origin.o).said_yes or (change.approved_by_user_id is not null
+				and not exists (select 1 from applied where applied.change_id = change.id))
 		from public.qorpera_surfaces as surface
 		join public.qorpera_surface_changes as change on change.surface_id = surface.id and change.status = 'merged'
 		cross join lateral (select public.qorpera_surface_session_set_off_by(change.session_id) as o offset 0) as origin
@@ -245,16 +294,26 @@ begin
 		from public.qorpera_company_mail_outbox as mail
 		where mail.profile_id = p_profile_id and mail.status = 'sent' and mail.run_id is not null
 			and mail.member_user_id is null and mail.settled_at >= p_from and mail.settled_at < p_to
-	), walk as (
-		select item.*, 0 as step from item
+	), reached as (
+		select first.run_id, (next.o).cause, (next.o).parent_run_id, (next.o).said_yes
+		from (select distinct parent_run_id as run_id from item where cause is null and parent_run_id is not null) as first
+		cross join lateral (select public.qorpera_run_set_off_by(first.run_id) as o offset 0) as next
+		union
+		select before.run_id, (next.o).cause, (next.o).parent_run_id, (next.o).said_yes
+		from (select distinct parent_run_id as run_id from reached where cause is null and parent_run_id is not null) as before
+		cross join lateral (select public.qorpera_run_set_off_by(before.run_id) as o offset 0) as next
+	), begun as (
+		select run_id, cause, said_yes from reached where cause is not null
 		union all
-		select walk.kind, walk.id, walk.at, (next.o).cause, (next.o).parent_run_id, walk.helped or (next.o).helped, walk.step + 1
-		from walk
-		cross join lateral (select public.qorpera_run_set_off_by(walk.parent_run_id) as o offset 0) as next
-		where walk.cause is null and walk.parent_run_id is not null and walk.step < 200
+		select reached.run_id, begun.cause, reached.said_yes or begun.said_yes
+		from begun join reached on reached.parent_run_id = begun.run_id and reached.cause is null
 	), traced as (
-		select distinct on (walk.kind, walk.id) walk.kind, walk.id, walk.at, coalesce(walk.cause, 'asked') as cause, walk.helped
-		from walk order by walk.kind, walk.id, walk.step desc
+		select item.kind, item.id, item.at, case coalesce(item.cause, begun.cause, 'asked')
+			when 'self' then case when item.said_yes or coalesce(begun.said_yes, false) then 'yes' else 'alone' end
+			else coalesce(item.cause, begun.cause, 'asked') end as cause
+		from item left join begun on item.cause is null and begun.run_id = item.parent_run_id
+	), ran as materialized (
+		select work.status, work.last_error, traced.cause from traced join work on traced.kind = 'run' and work.id = traced.id
 	), result as (
 		select * from traced where kind <> 'run'
 	), person as (
@@ -270,11 +329,11 @@ begin
 		where surface.profile_id = p_profile_id and message.author_kind = 'member'
 			and message.created_at >= p_from and message.created_at < p_to
 	), quiet as (
-		select spell.began, max(result.at) as last_result, count(*) as results
-		from (select at as began, lead(at, 1, p_to) over (order by at) as ended
-			from (select coalesce(v_word, p_from - interval '14 days') as at union select at from person) as word) as spell
-		join result on result.at > spell.began and result.at <= spell.ended
-		group by spell.began
+		select began, max(at) as last_result, count(*) as results from (
+			select at, spoken, max(at) filter (where spoken) over (order by at, spoken rows unbounded preceding) as began from (
+				select coalesce(v_word, p_from - interval '14 days') as at, true as spoken
+				union all select at, true from person union all select at, false from result) as moment) as each
+		where not spoken group by began
 	), review as (
 		select review.*, traced.cause from public.qorpera_action_reviews as review
 		join traced on traced.kind = 'run' and traced.id = review.run_id
@@ -285,20 +344,22 @@ begin
 		'companyId', p_profile_id,
 		'from', p_from, 'to', p_to,
 		'results', (select jsonb_build_object(
-			'self', count(*) filter (where cause = 'self'),
-			'selfUnhelped', count(*) filter (where cause = 'self' and not helped),
-			'event', count(*) filter (where cause = 'event'),
+			'nobodyInvolved', count(*) filter (where cause = 'alone'),
+			'nobodyInvolvedShare', round(count(*) filter (where cause = 'alone')::numeric / nullif(count(*), 0), 3),
+			'aPersonSaidYes', count(*) filter (where cause = 'yes'),
+			'outside', count(*) filter (where cause = 'event'),
 			'answered', count(*) filter (where cause = 'answered'),
-			'asked', count(*) filter (where cause = 'asked'),
-			'selfShare', round(count(*) filter (where cause = 'self')::numeric / nullif(count(*), 0), 3)) from result),
+			'asked', count(*) filter (where cause = 'asked')) from result),
 		'kinds', coalesce((select jsonb_object_agg(kind, counts) from (select kind, jsonb_build_object(
-			'self', count(*) filter (where cause = 'self'), 'event', count(*) filter (where cause = 'event'), 'answered', count(*) filter (where cause = 'answered'),
+			'nobodyInvolved', count(*) filter (where cause = 'alone'), 'aPersonSaidYes', count(*) filter (where cause = 'yes'),
+			'outside', count(*) filter (where cause = 'event'), 'answered', count(*) filter (where cause = 'answered'),
 			'asked', count(*) filter (where cause = 'asked')) as counts from result group by kind) as each), '{}'),
-		'runs', coalesce((select jsonb_object_agg(cause, counts) from (select traced.cause, jsonb_build_object(
-			'completed', count(*) filter (where work.status = 'completed'),
-			'failed', count(*) filter (where work.status = 'failed'),
-			'other', count(*) filter (where work.status not in ('completed', 'failed'))) as counts
-			from traced join work on work.id = traced.id where traced.kind = 'run' group by traced.cause) as each), '{}'),
+		'runs', coalesce((select jsonb_object_agg(case cause when 'alone' then 'nobodyInvolved' when 'yes' then 'aPersonSaidYes'
+			when 'event' then 'outside' else cause end, counts) from (select ran.cause, jsonb_build_object(
+			'completed', count(*) filter (where ran.status = 'completed'),
+			'failed', count(*) filter (where ran.status = 'failed'),
+			'other', count(*) filter (where ran.status not in ('completed', 'failed'))) as counts
+			from ran group by ran.cause) as each), '{}'),
 		'people', (select jsonb_build_object('messages', count(*) filter (where not answer),
 			'answers', count(*) filter (where answer)) from person),
 		'longestAlone', (select jsonb_build_object('from', began,
@@ -306,23 +367,21 @@ begin
 			'hours', round(extract(epoch from last_result - began)::numeric / 3600, 1))
 			from quiet order by last_result - began desc, began limit 1),
 		'stops', jsonb_build_object(
-			'refused', coalesce((select jsonb_agg(jsonb_build_object('tool', tool, 'rule', built_in, 'count', count)
-				order by count desc, tool, built_in) from (select tool, built_in, count(*) from (
-					select case when tool_name = any (v_built_in) then tool_name else 'own tool' end as tool, built_in
-					from review where decision = 'deny' and cause = 'self') as each group by tool, built_in
-				order by count(*) desc, tool, built_in limit 5) as each), '[]'),
+			'refused', coalesce((select jsonb_agg(jsonb_build_object('tool', tool, 'rule', rule, 'count', count)
+				order by count desc, tool, rule) from (select tool, rule, count(*) from (
+					select public.qorpera_self_building_word('tool', tool_name) as tool, public.qorpera_self_building_word('rule', built_in) as rule
+					from review where decision = 'deny' and cause in ('alone', 'yes')) as each group by tool, rule
+				order by count(*) desc, tool, rule limit 5) as each), '[]'),
 			'cards', (select jsonb_build_object('asked', count(*), 'unanswered', count(*) filter (where answer is null),
 				'medianHoursToAnswer', round((percentile_cont(0.5) within group (order by
 					extract(epoch from answered_at - created_at)) filter (where answer is not null))::numeric / 3600, 1))
-				from review where decision = 'ask' and cause = 'self'),
+				from review where decision = 'ask' and cause in ('alone', 'yes')),
 			'failed', coalesce((select jsonb_agg(jsonb_build_object('reason', reason, 'count', count) order by count desc, reason)
-				from (select coalesce(substring(
-						work.last_error from '\[code=([A-Z][A-Z0-9_]{0,63}(?::[A-Z][A-Z0-9_]{0,63}){0,2})\]'), 'other') as reason, count(*)
-					from traced join work on work.id = traced.id
-					where traced.kind = 'run' and traced.cause = 'self' and work.status = 'failed'
+				from (select public.qorpera_self_building_word('error', ran.last_error) as reason, count(*)
+					from ran where ran.cause in ('alone', 'yes') and ran.status = 'failed'
 					group by 1 order by count(*) desc, 1 limit 5) as each), '[]'),
 			'neverRan', coalesce((select jsonb_agg(jsonb_build_object('reason', reason, 'count', count) order by count desc, reason)
-				from (select public.qorpera_self_building_category(wake.blocked_reason) as reason, count(*)
+				from (select public.qorpera_self_building_word('not_started', wake.blocked_reason) as reason, count(*)
 					from public.qorpera_cloud_routines as routine join public.qorpera_wake_occurrences as wake on wake.routine_id = routine.id
 					where routine.profile_id = p_profile_id and wake.wake_kind = 'routine' and wake.run_id is null
 						and wake.status = 'cancelled' and wake.created_at >= p_from and wake.created_at < p_to
@@ -340,7 +399,7 @@ declare v_function regprocedure;
 begin
 	foreach v_function in array array['public.qorpera_surface_session_set_off_by(uuid)',
 		'public.qorpera_agent_hired_by_run(uuid,uuid)', 'public.qorpera_self_building_seq(uuid,timestamptz)',
-		'public.qorpera_self_building_category(text)', 'public.qorpera_run_set_off_by(uuid)',
+		'public.qorpera_self_building_word(text,text)', 'public.qorpera_run_set_off_by(uuid)',
 		'public.qorpera_company_self_building(uuid,timestamptz,timestamptz)']::regprocedure[] loop
 		execute format('revoke all on function %s from public, anon, authenticated, service_role', v_function);
 	end loop;
