@@ -11,8 +11,8 @@ export interface RpcCatalogEntry {
 export const RPC_CATALOG_META = {
 	migrationCount: 1030,
 	lastMigration: "20261001501000_dispatcher_key_outlives_a_long_stop.sql",
-	migrationsSha256: "c0dbbe709449d119c1a587703f73e2874eea8babaf9197d38f21c547853e1c7e",
-	rpcCount: 3424,
+	migrationsSha256: "95d0d6d5c01e03fb3999da6637429caaa34623be9755c5351615c49301f72b53",
+	rpcCount: 3425,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -1510,6 +1510,7 @@ export const RPC_CATALOG = {
 	qorpera_folder_workers_company: { overloads: [{ r: ["p_environment_id"], o: ["p_limit"] }], roles: ["service_role"] },
 	qorpera_folder_workers_due: { overloads: [{ r: [], o: ["p_after_environment","p_limit"] }], roles: ["service_role"] },
 	qorpera_folder_write_read_set: { overloads: [{ r: ["p_environment_id","p_run_id","p_upserts","p_restamps","p_deletes"], o: [] }], roles: [] },
+	qorpera_follow_automation_defaults: { overloads: [{ r: ["p_automation_id"], o: [] }], roles: ["authenticated"] },
 	qorpera_founding_invitation_guard: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_founding_member_guard: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_founding_member_left: { overloads: [{ r: [], o: [] }], roles: [] },

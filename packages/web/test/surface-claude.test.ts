@@ -644,11 +644,16 @@ describe("a scheduled agent on a Claude login", () => {
 			able: boolean | readonly AutomationLogin[] = true,
 			userId = id(1),
 			set = vi.fn(),
+			followAutomationDefaults = vi.fn(),
 		) {
 			const logins = typeof able === "boolean" ? (able ? (["claude", "chatgpt"] as const) : []) : able;
 			const automationLogins = vi.fn(async () => logins);
 			const store = storeWith(
-				fakeClient({ listAutomations: vi.fn(async () => [automation]), setAutomationLogin: set }),
+				fakeClient({
+					listAutomations: vi.fn(async () => [automation]),
+					setAutomationLogin: set,
+					followAutomationDefaults,
+				}),
 				{ automationLogins, userId },
 			);
 			cleanups.push(() => store.dispose());
@@ -673,15 +678,22 @@ describe("a scheduled agent on a Claude login", () => {
 
 		it("says what it runs on, and drops a choice made in a chat with one press", async () => {
 			const runs = (el: HTMLElement) => el.querySelector<HTMLElement>(".surface-schedule-runs")!;
-			const set = vi.fn(async () => freeOn({ chosen: null }));
-			const f = await open(freeOn({ chosen: { model: "claude-opus-5-6", effort: "high" } }), ["claude"], id(1), set);
+			const follow = vi.fn(async () => freeOn({ chosen: null }));
+			const f = await open(
+				freeOn({ chosen: { model: "claude-opus-5-6", effort: "high" } }),
+				[],
+				id(1),
+				vi.fn(),
+				follow,
+			);
 			expect(runs(f.el).hidden).toBe(false);
 			expect(runs(f.el).querySelector("p")!.textContent).toBe("Opus 5.6, High, chosen in a chat");
 			const button = runs(f.el).querySelector("button")!;
 			expect(button.textContent).toBe("Follow my settings");
 			button.click();
 			await settle();
-			expect(set).toHaveBeenCalledWith(free.id, true);
+			expect(follow).toHaveBeenCalledWith(free.id);
+			expect(f.set).not.toHaveBeenCalled();
 			expect(runs(f.el).textContent).toBe("Follows your Default models");
 			expect(runs(f.el).querySelector("button")).toBeNull();
 			for (const more of [{}, { own: false, chosen: null }] satisfies Partial<SurfaceClaude>[]) {

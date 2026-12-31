@@ -733,7 +733,7 @@ export function openScheduleAgentSheet(
 			if (follow.disabled) return;
 			follow.disabled = true;
 			status.textContent = "";
-			if (await store.setAutomationLogin(existing.id, claude.kind === "api_key" ? "claude_key" : "claude")) {
+			if (await store.followAutomationDefaults(existing.id)) {
 				showRuns();
 				return;
 			}
@@ -748,7 +748,7 @@ export function openScheduleAgentSheet(
 						effort: effortName(chosen.effort),
 					})
 				: t("{model}, chosen in a chat", { model: modelName(chosen.model) });
-		runs.replaceChildren(h("p", { role: "status" }, line), ...(chosen && claude.state !== "ended" ? [follow] : []));
+		runs.replaceChildren(h("p", { role: "status" }, line), ...(chosen ? [follow] : []));
 	};
 	targetSelect.addEventListener("change", showRuns);
 	showRuns();

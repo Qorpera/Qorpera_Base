@@ -1135,6 +1135,12 @@ export class CloudSurfacesClient {
 		return summaryOf(data);
 	}
 
+	async followAutomationDefaults(automationId: string, signal?: AbortSignal): Promise<SurfaceAutomationSummary> {
+		return summaryOf(
+			await this.#rpc("qorpera_follow_automation_defaults", { p_automation_id: automationId }, signal),
+		);
+	}
+
 	async deleteAutomation(automationId: string, signal?: AbortSignal): Promise<boolean> {
 		const data = await this.#rpc("qorpera_delete_surface_automation", { p_automation_id: automationId }, signal);
 		return data === true;

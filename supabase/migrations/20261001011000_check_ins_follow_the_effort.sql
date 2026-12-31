@@ -10,6 +10,22 @@ returns jsonb language sql stable security definer set search_path = '' as $$
 $$;
 revoke all on function public.qorpera_run_chosen_claude(uuid, jsonb) from public, anon, authenticated, service_role, qorpera_secret_broker;
 
+create function public.qorpera_follow_automation_defaults(p_automation_id uuid)
+returns jsonb language plpgsql security definer set search_path = '' as $$
+declare v_row public.qorpera_surface_automations%rowtype;
+begin
+	select * into v_row from public.qorpera_surface_automations where id = p_automation_id for update;
+	if v_row.id is null then raise exception 'Automation not found' using errcode = 'P0002'; end if;
+	if public.qorpera_assert_surface_member(v_row.profile_id, true) is distinct from v_row.owner_user_id then
+		raise exception 'Only its owner can choose what this automation runs on' using errcode = '42501'; end if;
+	if v_row.target_surface_slug is not null then
+		raise exception 'The coding model decides what this automation runs on' using errcode = '22023'; end if;
+	update public.qorpera_surface_automations set claude_model = null, claude_effort = null where id = v_row.id returning * into v_row;
+	return public.qorpera_surface_automation_json(v_row);
+end $$;
+revoke all on function public.qorpera_follow_automation_defaults(uuid) from public, anon, authenticated, service_role, qorpera_secret_broker;
+grant execute on function public.qorpera_follow_automation_defaults(uuid) to authenticated;
+
 do $$
 declare
 	-- WHY: qorpera_surface_trigger_automation writes 'medium' into each routine version because the column needs a word; it is nobody's choice, so it counts only for an owner who chose no effort either.
@@ -35,15 +51,6 @@ declare
 			|| E'\t\t\t\tthen public.qorpera_run_chosen_claude(p_run_id, v_payer) ->> ''model'' else claude_model end,\n'
 			|| E'\t\t\tclaude_effort = case when claude_model is null and claude_effort is null\n'
 			|| E'\t\t\t\tthen public.qorpera_run_chosen_claude(p_run_id, v_payer) ->> ''effort'' else claude_effort end'],
-		-- WHY: dropping the stored choice must not move the automation to the login In use now, which may be a paid key.
-		array['public.qorpera_set_automation_login(uuid,boolean)',
-			E'\tif p_claude then\n',
-			E'\tif p_claude and (v_row.claude_model is not null or v_row.claude_effort is not null)\n'
-			|| E'\t\tand public.qorpera_claude_binding_state(v_row.profile_id, v_row.claude_binding_id) ->> ''state'' <> ''ended'' then\n'
-			|| E'\t\tv_binding := v_row.claude_binding_id;\n\telsif p_claude then\n'],
-		array['public.qorpera_set_automation_login(uuid,boolean)',
-			E'claude_model = case when v_binding is not null then claude_model end,\n\t\tclaude_effort = case when v_binding is not null then claude_effort end,\n',
-			E'claude_model = null, claude_effort = null,\n'],
 		array['public.qorpera_surface_automation_json(public.qorpera_surface_automations)',
 			'public.qorpera_claude_binding_json(p_row.profile_id, p_row.claude_binding_id)) end',
 			E'public.qorpera_claude_binding_json(p_row.profile_id, p_row.claude_binding_id)\n'
@@ -60,21 +67,6 @@ begin
 	end loop;
 end $$;
 
-do $$
-declare v_cleared integer;
-begin
-	-- WHY: each write copied the pair of a run of its owner; a pair none of the owner's own turns ever ran on came from a routine run.
-	update public.qorpera_surface_automations as automation set claude_model = null, claude_effort = null
-	where (automation.claude_model is not null or automation.claude_effort is not null)
-		and exists (select 1 from public.qorpera_execution_runs as run where run.profile_id = automation.profile_id
-			and run.requested_by_user_id = automation.owner_user_id and run.source_kind = 'wake'
-			and public.qorpera_claude_model_now(run.model_id) = automation.claude_model
-			and run.claude_effort is not distinct from automation.claude_effort)
-		and not exists (select 1 from public.qorpera_execution_runs as run where run.profile_id = automation.profile_id
-			and run.requested_by_user_id = automation.owner_user_id and run.source_kind in ('session_turn', 'room_delivery')
-			and public.qorpera_claude_model_now(run.model_id) = automation.claude_model
-			and run.claude_effort is not distinct from automation.claude_effort);
-	get diagnostics v_cleared = row_count;
-	raise notice '20261001011000: % automation(s) follow their owner again, % keep a stored choice', v_cleared,
-		(select count(*) from public.qorpera_surface_automations where claude_model is not null or claude_effort is not null);
-end $$;
+-- WHY: until now every run on Claude stored its own pair, so no stored pair says that anybody chose it.
+update public.qorpera_surface_automations set claude_model = null, claude_effort = null
+where claude_model is not null or claude_effort is not null;
