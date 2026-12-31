@@ -8259,7 +8259,7 @@ describe("the agent's home in the company folder (slice 3, 20260930754000)", () 
 		while (pieces.reduce((sum, line) => sum + Buffer.from(line, "base64").byteLength, 0) < large.byteLength)
 			pieces.push((await lines.next()).value as string);
 		expect(pieces.map((line) => Buffer.from(line, "base64").byteLength)).toEqual([786432, 786432, 524295]);
-		expect(Buffer.concat(pieces.map((line) => Buffer.from(line, "base64")))).toEqual(large);
+		expect(Buffer.concat(pieces.map((line) => Buffer.from(line, "base64"))).equals(large)).toBe(true);
 		// A line that is not the stream reaches nothing and ends the channel.
 		channel.write("not base64!");
 		expect(exec.signal?.aborted).toBe(true);

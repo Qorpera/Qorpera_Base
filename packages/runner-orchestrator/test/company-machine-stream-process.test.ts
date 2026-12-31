@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { STREAM_SIZE } from "../src/company-machine-stream.ts";
 import {
 	DESKTOP_STREAM_MEMBERS,
@@ -8,6 +8,7 @@ import {
 } from "../src/company-machine-stream-process.ts";
 import { message } from "./fixtures/desktop-stream-plan.ts";
 import {
+	arrives,
 	type CleanupList,
 	fixture,
 	frameOf,
@@ -49,19 +50,19 @@ describe("a desktop watched in a process of its own (the lead's decision after r
 		const { release, asked } = gate();
 		const stop = new AbortController();
 		const ending = watching.watch(release, sink, stop.signal);
-		await vi.waitFor(() => expect(asked).toHaveLength(1));
+		await arrives(() => expect(asked).toHaveLength(1));
 		asked[0]!.resolve("ok");
-		await vi.waitFor(() => expect(sink.types()).toEqual([STREAM_SIZE]));
+		await arrives(() => expect(sink.types()).toEqual([STREAM_SIZE]));
 		await desktop.send(update(rawRect(0, 0, 64, 40, [255, 0, 0])));
-		await vi.waitFor(() => expect(asked).toHaveLength(2));
+		await arrives(() => expect(asked).toHaveLength(2));
 		// While that cycle runs, an area turns green: it changed after the cycle began, and is not let go with it.
 		await desktop.send(update(rawRect(4, 4, 8, 8, [0, 255, 0])));
 		await sleep(50);
 		asked[1]!.resolve("ok");
-		await vi.waitFor(() => expect(sink.areas()).toEqual([["0,0 64x40 #ff0000"]]));
-		await vi.waitFor(() => expect(asked).toHaveLength(3));
+		await arrives(() => expect(sink.areas()).toEqual([["0,0 64x40 #ff0000"]]));
+		await arrives(() => expect(asked).toHaveLength(3));
 		asked[2]!.resolve("ok");
-		await vi.waitFor(() => expect(sink.areas()).toEqual([["0,0 64x40 #ff0000"], ["4,4 8x8 #00ff00"]]));
+		await arrives(() => expect(sink.areas()).toEqual([["0,0 64x40 #ff0000"], ["4,4 8x8 #00ff00"]]));
 		// The member closes it: closed at once, and the last member takes the instance with it, its process gone.
 		const closedAt = performance.now();
 		stop.abort();
@@ -80,11 +81,11 @@ describe("a desktop watched in a process of its own (the lead's decision after r
 		const kept = gate();
 		const one = watching.watch(refused.release, sinkOf(), new AbortController().signal);
 		const two = watching.watch(kept.release, sinkOf(), new AbortController().signal);
-		await vi.waitFor(() => expect(refused.asked).toHaveLength(1));
+		await arrives(() => expect(refused.asked).toHaveLength(1));
 		refused.asked[0]!.resolve({ end: "DESKTOP_HELD_SINCE" });
 		expect(await one).toBe("DESKTOP_HELD_SINCE");
 		expect(watching.ended).toBeNull();
-		await vi.waitFor(() => expect(kept.asked).toHaveLength(1));
+		await arrives(() => expect(kept.asked).toHaveLength(1));
 		kept.asked[0]!.resolve("ok");
 		await desktop.end();
 		expect(await two).toBe("DESKTOP_ENDED");
@@ -140,7 +141,7 @@ describe("a desktop watched in a process of its own (the lead's decision after r
 
 	it("ends an instance that sends pongs nobody asked for: no frame is free", async () => {
 		const { watched } = await instances(fixture("-hostile"));
-		const { desktop } = watched("chatter", { pingEveryMs: 100, pongWithinMs: 1500 });
+		const { desktop } = watched("chatter", { pingEveryMs: 100, pongWithinMs: 20_000 });
 		const result = await mainLoopWhile(async () => {
 			expect(await desktop.watch(async () => "ok", sinkOf(), new AbortController().signal)).toBe(
 				"STREAM_UNAVAILABLE",
@@ -179,11 +180,11 @@ describe("a desktop watched in a process of its own (the lead's decision after r
 		void watching.watch(async () => "ok", stays, new AbortController().signal);
 		// The leaving member's cycle is under way when it leaves: its verdict never comes, its DONE does.
 		const left = watching.watch(kept.release, sinkOf(), leaving.signal);
-		await vi.waitFor(() => expect(kept.asked).toHaveLength(1));
+		await arrives(() => expect(kept.asked).toHaveLength(1));
 		leaving.abort();
 		expect(await left).toBe("closed");
 		await desktop.send(update(rawRect(0, 0, 64, 40, [1, 2, 3])));
-		await vi.waitFor(() => expect(stays.areas().length).toBeGreaterThan(0));
+		await arrives(() => expect(stays.areas().length).toBeGreaterThan(0));
 		expect(watching.ended).toBeNull();
 	});
 
@@ -198,7 +199,7 @@ describe("a desktop watched in a process of its own (the lead's decision after r
 			const leaving = new AbortController();
 			const asked = gate();
 			const left = desktop.watch(asked.release, sinkOf(), leaving.signal);
-			await vi.waitFor(() => expect(asked.asked).toHaveLength(1));
+			await arrives(() => expect(asked.asked).toHaveLength(1));
 			leaving.abort();
 			expect(await left).toBe("closed");
 			expect(await stays).toBe("STREAM_UNAVAILABLE");
@@ -316,13 +317,13 @@ describe("a desktop watched in a process of its own (the lead's decision after r
 	it("keeps the stream instance warm during idleGraceMs for a quick reopen and ends once the grace elapses", async () => {
 		const src = await tcpDesktop();
 		const { watched, started } = await instances(fixture(""));
-		const { desktop, endings } = watched(`tcp:${src.port}`, { idleGraceMs: 250 });
+		const { desktop, endings } = watched(`tcp:${src.port}`, { idleGraceMs: 10_000 });
 		const firstStop = new AbortController();
 		const firstSink = sinkOf();
 		const firstWatch = desktop.watch(async () => "ok", firstSink, firstStop.signal);
-		await vi.waitFor(() => expect(firstSink.types()).toEqual([STREAM_SIZE]));
+		await arrives(() => expect(firstSink.types()).toEqual([STREAM_SIZE]));
 		await src.send(update(rawRect(0, 0, 64, 40, [255, 0, 0])));
-		await vi.waitFor(() => expect(firstSink.areas()).toEqual([["0,0 64x40 #ff0000"]]));
+		await arrives(() => expect(firstSink.areas()).toEqual([["0,0 64x40 #ff0000"]]));
 		firstStop.abort();
 		expect(await firstWatch).toBe("closed");
 		expect(desktop.ended).toBeNull();
@@ -335,13 +336,18 @@ describe("a desktop watched in a process of its own (the lead's decision after r
 		expect(desktop.idle).toBe(false);
 		await sleep(50);
 		await src.send(update(rawRect(0, 0, 64, 40, [0, 255, 0])));
-		await vi.waitFor(() => expect(secondSink.areas()).toEqual([["0,0 64x40 #00ff00"]]));
+		await arrives(() => expect(secondSink.areas()).toEqual([["0,0 64x40 #00ff00"]]));
 		expect(secondSink.types()).toContain(STREAM_SIZE);
 		expect(started).toHaveLength(1);
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		onTestFinished(() => void vi.useRealTimers());
 		secondStop.abort();
 		expect(await secondWatch).toBe("closed");
 		expect(desktop.idle).toBe(true);
-		await vi.waitFor(() => expect(desktop.ended).toBe("idle"), { timeout: 2000 });
+		vi.advanceTimersByTime(9999);
+		expect(desktop.ended).toBeNull();
+		vi.advanceTimersByTime(1);
+		expect(desktop.ended).toBe("idle");
 		expect(endings()).toBe(1);
 	});
 });
