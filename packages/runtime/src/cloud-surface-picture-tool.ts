@@ -210,7 +210,7 @@ export function createStudioPictureTool(options: StudioPictureToolOptions): Clou
 		description: [
 			"Generate one bespoke PNG image using the member's configured image model and stage it as a Preview file inside this interface folder at relative path (for example pictures/hero.png).",
 			"The tool returns the generated image inline so you can inspect it immediately. When attaching a picture to an existing staged change or option, pass its changeId and omit title and summary so the change keeps its existing title and summary.",
-			`path must end in .png under this interface folder (max ${MAX_CLOUD_PICTURE_BYTES / MIB} MiB). Never pass a generated picture off as a photo of a real person, real place, or competitor's real product.`,
+			`path must end in .png under this interface folder (max ${MAX_CLOUD_PICTURE_BYTES / MIB} MiB). Never pass a generated picture off as a photo of a real person, real place, the company's own product, or competitor's real product.`,
 		].join("\n"),
 		inputSchema: {
 			type: "object",

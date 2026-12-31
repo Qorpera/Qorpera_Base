@@ -50,7 +50,7 @@ const PATH_REFUSAL =
 
 export const CODING_MAKE_PICTURE_DESCRIPTION = [
 	"Generate one bespoke PNG image (a product concept, hero scene, lifestyle shot, illustration, diagram, or UI artwork) and save it directly into the repository worktree at relative path; missing parent directories under the worktree are created automatically.",
-	"Never pass a generated image off as a photo of a real person, real place, or competitor's real product; where an interface displays a generated concept image, label it honestly when appropriate.",
+	"Never pass a generated image off as a photo of a real person, real place, the company's own product, or competitor's real product; where an interface displays a generated concept image, label it honestly when appropriate.",
 	"The tool returns the generated PNG inline so you can inspect it immediately. If it does not match the layout, lighting, or composition you need, call make_picture again with a refined prompt, a new operationKey, and the previous result's version as expectedVersion to replace it.",
 	`path must be a relative workspace path ending in .png (for example assets/hero.png). Maximum size is ${MAX_CLOUD_PICTURE_BYTES / MIB} MiB. Each generation uses the member's ChatGPT plan allowance, so generate the purposeful visuals the design needs.`,
 ].join("\n");

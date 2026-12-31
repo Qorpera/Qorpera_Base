@@ -681,6 +681,9 @@ export const SURFACE_SESSION_REVIEW =
 export const SURFACE_SESSION_CLOSING =
 	"Leave the session as one coherent piece and say in your closing summary what it did as a whole: the founder judges the session by the page and that summary, not change by change.";
 
+export const SURFACE_ONLY_WHAT_IS_TRUE = `## Only What Is True
+People outside the company act on what stands here, and the company answers for it. State as fact only what the request, the company's files or a source you opened says. Never make up reviews, ratings, customers, sales or usage numbers, partners, press, awards, certifications, insurance, people, prices, stock, delivery or return terms, contact details or a company registration number, and never carry them over from a reference page: where the company has none, leave that section out and give the room to something true. A generated picture may set a mood, but never passes for a photo of the company's own product, place or people: where the real photo is missing, leave a calm, finished-looking space for it. Sample data an app needs to be seen says on the screen that it is sample data. A gap is not a fault and no reason to stop: build the page so that it is whole without it, and name each missing fact or photo in one line of your closing summary. Say there too, in one line, which file, source or message each price, number, term, review, customer and certification on the page comes from, since whoever checks your work sees that summary and not the files. Reviews and customers that do not exist stay off the page also when the request asks for them, since made-up reviews are against the law: say so in that summary and what stands there instead.`;
+
 export const SURFACE_STAGED_CODING_INSTRUCTIONS =
 	"IMPORTANT — Surface Staged Mode: " +
 	"This session is scoped to a Qorpera Surface — a direct live projection of its codebase or Company Files folder. " +
@@ -877,6 +880,9 @@ export function buildSurfaceTurnBrief(binding: SurfaceTurnBriefInput): string {
 	if (brief) {
 		sections.push(`## Surface Brief (QorperaOS/surfaces/${binding.surfaceSlug}/brief.md)\n${brief.slice(0, 8000)}`);
 	}
+
+	if (effectiveSourceKind === "code_repo" && !binding.isInternalReconciliation)
+		sections.push(SURFACE_ONLY_WHAT_IS_TRUE);
 
 	// WHY: Place per-turn request and session metadata after static identity/shared/brief sections for KV cache hits.
 	if (explorationVariantLabel) {

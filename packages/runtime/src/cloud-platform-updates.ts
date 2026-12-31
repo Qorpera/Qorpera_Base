@@ -770,6 +770,13 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		text: "Opus 5.6 takes the place of Opus 5.5 wherever a member picks Claude: conversations, coding, workers, Interface sessions, Scheduled Agents and routines. Choices of Opus 5.5 moved to it; Fable 5.2 is still there. Some Claude organisations do not allow Opus 5.6: it normally needs 30-day data retention, and on an Enterprise plan an admin must turn it on. When work stops for that, tell the member to ask the organisation's admin. Signing in again does not help, and Fable 5.2 needs the same retention.",
 	},
 	{
+		id: "only-what-is-true",
+		kind: "behaviour",
+		date: "2026-12-30",
+		title: "Pages customers see say only what is true",
+		text: "Sessions that build websites and apps no longer make up reviews, customers, numbers, certifications, prices, delivery terms or photos of the company's own product. They leave the gap and name it in their summary. Work from before this had no such rule: read every live website once as a customer would and look for claims that no member and no file gave. Have a session take each one out, and tell an owner or admin the same day to put it live. Then ask the founders once, in one message, for the real facts and photos that are missing.",
+	},
+	{
 		id: "silence-stops-nothing",
 		kind: "behaviour",
 		date: "2026-12-29",
