@@ -175,6 +175,7 @@ describe("a desktop watched in a process of its own — seeded and stress guards
 		const collect = runInNewContext("gc") as () => void;
 		const memory = () => {
 			collect();
+			collect();
 			const usage = process.memoryUsage();
 			return usage.heapUsed + usage.external;
 		};
@@ -186,14 +187,14 @@ describe("a desktop watched in a process of its own — seeded and stress guards
 				taken++;
 			},
 		};
+		const before = memory();
 		void desktop.watch(async () => "ok", stalled, new AbortController().signal);
 		void desktop.watch(async () => "ok", fast, new AbortController().signal);
-		await sleep(1000);
-		const before = memory();
+		await vi.waitFor(() => expect(kept).toHaveLength(17), { timeout: 20_000 });
+		await vi.waitFor(() => expect(taken).toBeGreaterThan(50), { timeout: 20_000 });
 		await sleep(4_000);
 		const after = memory();
-		expect(taken).toBeGreaterThan(50);
-		expect(kept.length).toBeLessThanOrEqual(17);
+		expect(kept).toHaveLength(17);
 		expect(after - before).toBeLessThan(32 * 1024 * 1024);
 		expect(desktop.ended).toBeNull();
 	}, 60_000);
