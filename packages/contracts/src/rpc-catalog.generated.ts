@@ -9,10 +9,10 @@ export interface RpcCatalogEntry {
 }
 
 export const RPC_CATALOG_META = {
-	migrationCount: 1029,
+	migrationCount: 1030,
 	lastMigration: "20261001502000_company_self_building.sql",
-	migrationsSha256: "fd147ae7f42f42d732190d42247bd97e5b6cdc75d85412dcb89f6fe50baf2509",
-	rpcCount: 3425,
+	migrationsSha256: "8a876b7d2d5515de7ef25a3665e53b0c1a9e17f66a24f033d5ef99086248f7e0",
+	rpcCount: 3430,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -3200,6 +3200,9 @@ export const RPC_CATALOG = {
 	qorpera_surface_link_track_pr_internal: { overloads: [{ r: ["p_profile_id","p_session_id","p_external_pr"], o: ["p_track_branch"] }], roles: [] },
 	qorpera_surface_load_folder_snapshot: { overloads: [{ r: ["p_profile_id","p_surface_id"], o: ["p_change_id","p_snapshot_id"] }], roles: ["service_role"] },
 	qorpera_surface_lock_coding_workers_for_sessions: { overloads: [{ r: ["p_session_ids"], o: [] }], roles: [] },
+	qorpera_surface_lock_its_repositories: { overloads: [{ r: ["p_profile_id","p_surface_id"], o: ["p_keys"] }], roles: [] },
+	qorpera_surface_lock_repositories: { overloads: [{ r: ["p_profile_id","p_keys"], o: [] }], roles: [] },
+	qorpera_surface_lock_siblings: { overloads: [{ r: ["p_profile_id","p_surface_id","p_key"], o: [] }], roles: [] },
 	qorpera_surface_machine_placement_hint: { overloads: [{ r: ["p_profile_id"], o: ["p_target_density"] }], roles: [] },
 	qorpera_surface_may_spend_claude_key: { overloads: [{ r: ["p_session","p_user_id"], o: [] }], roles: [] },
 	qorpera_surface_member_can_pay: { overloads: [{ r: ["p_surface","p_user_id"], o: [] }], roles: [] },
@@ -3245,6 +3248,7 @@ export const RPC_CATALOG = {
 	qorpera_surface_repair_payer: { overloads: [{ r: ["p_profile_id","p_change_ids","p_member_user_id","p_in_person"], o: [] }], roles: [] },
 	qorpera_surface_reply_target_change_id: { overloads: [{ r: ["p_session_id"], o: [] }], roles: [] },
 	qorpera_surface_repository_key_valid: { overloads: [{ r: ["p_key"], o: [] }], roles: [] },
+	qorpera_surface_repository_of: { overloads: [{ r: ["p_key"], o: [] }], roles: [] },
 	qorpera_surface_repository_subpath_valid: { overloads: [{ r: ["p_subpath"], o: [] }], roles: [] },
 	qorpera_surface_request_build: { overloads: [{ r: ["p_kind","p_id","p_lease_token","p_commit_sha","p_tree_sha","p_recipe"], o: ["p_stale_built_tree","p_defer_settle"] }], roles: ["service_role"] },
 	qorpera_surface_reset_verification: { overloads: [{ r: [], o: [] }], roles: [] },
@@ -3263,6 +3267,7 @@ export const RPC_CATALOG = {
 	qorpera_surface_session_note: { overloads: [{ r: ["p_session_id","p_message","p_to"], o: [] }], roles: ["authenticated"] },
 	qorpera_surface_session_open_changes_json: { overloads: [{ r: ["p_surface","p_session_id"], o: [] }], roles: [] },
 	qorpera_surface_session_set_off_by: { overloads: [{ r: ["p_session_id"], o: [] }], roles: [] },
+	qorpera_surface_share_yes: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_surface_shared_product_folder_roots: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: ["service_role"] },
 	qorpera_surface_site_close: { overloads: [{ r: ["p_site_id"], o: [] }], roles: [] },
 	qorpera_surface_site_deployment_register: { overloads: [{ r: ["p_surface_id","p_tree_sha","p_manifest_sha256","p_manifest_json","p_file_count","p_total_bytes"], o: ["p_has_credential_inputs","p_promote_live","p_main_sha","p_title","p_kind","p_oci_image_ref","p_app_port","p_health_path","p_idle_timeout_sec","p_memory_mb","p_vcpu_limit","p_upstream_addr","p_env_spec","p_check_public_promote"] }], roles: ["service_role"] },

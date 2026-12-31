@@ -811,6 +811,13 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		title: "One list of what must be true",
 		text: "When senses.toProve is there, the company has one short list: at most eight sentences that must be true for it to win and that nobody has shown yet. Keep it with to_prove. Work you start by yourself takes an entry (toProve in start_surface_session), and one session at a time holds it. When the session is done, a stranger who knows nothing of the work tries the thing itself, and only that proves an entry. You can also end one as false, or put it with the owner as one question. You never write proven. Other faults go in a drawer. Without senses.toProve nothing changes.",
 	},
+	{
+		id: "shared-repository-waits",
+		kind: "behaviour",
+		date: "2026-12-31",
+		title: "Tools beside a website wait for a yes",
+		text: "A dashboard or custom tool usually goes live as soon as its session finishes. One that shares a repository with a website or app now waits for a member's approval, as the website does, because both are published from the same main. It begins to wait when the website joins the repository, and it does not stop again. A new dashboard or tool that should go live by itself needs a repository of its own: leave the repository out when you create it. Do not tell a member that a tool that waits is live before they have approved it.",
+	},
 ]);
 
 export const REFLECTION_DECISIONS = ["use", "later", "not", "reviewed"] as const;

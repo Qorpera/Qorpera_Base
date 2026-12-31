@@ -1735,7 +1735,7 @@ export function createCreateSurfaceTool(port: Pick<CloudSurfaceToolsPort, "creat
 					type: "string",
 					maxLength: 200,
 					description:
-						"Qorpera repository owner/name to bind for code_repo surfaces (omit to create surfaces/<slug>, or pass an imported/existing repository key such as org/repo).",
+						"Qorpera repository owner/name to bind for code_repo surfaces (omit to create surfaces/<slug>, or pass an imported/existing repository key such as org/repo). A dashboard or custom tool that shares a repository with a website or app waits for a member's approval like it.",
 				},
 				repositorySubpath: {
 					type: "string",
