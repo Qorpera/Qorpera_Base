@@ -53,6 +53,7 @@ export interface SurfaceSitePanelHost {
 	readonly store: SurfacesStore;
 	readonly previewReady: (surfaceId: string) => boolean;
 	readonly siteHosting?: (surface: SurfaceSummary) => SurfaceSiteHosting | undefined;
+	readonly siteTakenDown?: (surface: SurfaceSummary) => boolean;
 	readonly managesSites?: () => boolean;
 	readonly canWrite?: () => boolean;
 	readonly cloudflare?: () => SurfaceCloudflareAccess | undefined;
@@ -407,7 +408,7 @@ export class SurfaceSitePanel {
 	gate(): SitePanelGate | undefined {
 		const surface = this.#surface;
 		const entry = this.#loaded?.entry;
-		if (!surface || !entry || this.#served()) return undefined;
+		if (!surface || !entry || this.#served() || this.#takenDown()) return undefined;
 		const name = this.#siteName();
 		if (this.#siteOpen && this.#pending && this.#pending !== "live") {
 			return this.#pending === "private"
@@ -536,6 +537,20 @@ export class SurfaceSitePanel {
 		clearTimeout(this.#copiedTimer);
 	}
 
+	#takenDown(): boolean {
+		return this.#surface !== undefined && this.#host.siteTakenDown?.(this.#surface) === true;
+	}
+
+	#publicOff(): boolean {
+		return this.#loaded?.state.publicEnabled === false;
+	}
+
+	#access(entry: SiteHostingEntry): SiteAccess {
+		if (this.#takenDown()) return "offline";
+		const access = siteAccessOf(entry);
+		return access === "live" && this.#publicOff() ? "private" : access;
+	}
+
 	#served(): boolean {
 		return Boolean(this.#surface && isExternallyHostedWebsite(this.#surface));
 	}
@@ -622,6 +637,8 @@ export class SurfaceSitePanel {
 			workspace?.explorations ?? null,
 			this.#loaded?.entry ?? null,
 			this.#loaded?.state.edgeCnameTarget ?? null,
+			this.#takenDown(),
+			this.#publicOff(),
 			this.#readFailed,
 			this.#siteOpen,
 			this.#pending,
@@ -771,9 +788,10 @@ export class SurfaceSitePanel {
 		if (this.#served())
 			return { tone: "is-live", short: t("Live on {host}", { host: hostNameCap(surface?.externalHostProvider) }) };
 		if (this.#accessStep === "applying") return { tone: "is-updating", short: t("Updating…") };
+		if (this.#takenDown()) return { tone: "is-offline", short: t("Taken down") };
 		const entry = this.#loaded?.entry;
 		if (!entry) return { tone: "is-unknown", short: this.#readFailed || !this.#target ? t("Site") : t("Checking…") };
-		const access = siteAccessOf(entry);
+		const access = this.#access(entry);
 		if (access === "private") return { tone: "is-private", short: t("Not live yet") };
 		if (access === "offline") return { tone: "is-offline", short: t("Offline") };
 		return { tone: "is-live", short: t("Live for everyone") };
@@ -1150,7 +1168,8 @@ export class SurfaceSitePanel {
 			surface.publishStatus !== "publishing" &&
 			this.#canManage() &&
 			entry?.liveDeploymentId &&
-			siteAccessOf(entry) === "private"
+			!this.#publicOff() &&
+			this.#access(entry) === "private"
 		) {
 			return h(
 				"div",
@@ -1229,7 +1248,7 @@ export class SurfaceSitePanel {
 				branch: surface.defaultBranch ?? "main",
 				host: hostNameCap(surface.externalHostProvider),
 			});
-		const access = this.#loaded ? siteAccessOf(this.#loaded.entry) : "live";
+		const access = this.#loaded ? this.#access(this.#loaded.entry) : "live";
 		return access === "live"
 			? t("Click again to put them live on {site}.", { site: this.#siteName() })
 			: access === "private"
@@ -1319,7 +1338,7 @@ export class SurfaceSitePanel {
 		const word = wordOf(run.target);
 		const host = hostNameCap(surface.externalHostProvider);
 		const repo = this.#sourceLabel(surface);
-		const access = this.#loaded ? siteAccessOf(this.#loaded.entry) : "live";
+		const access = this.#loaded ? this.#access(this.#loaded.entry) : "live";
 		const title =
 			word === "pr"
 				? run.prNumber
@@ -1426,8 +1445,9 @@ export class SurfaceSitePanel {
 				),
 			);
 		}
-		const status = siteAccessOf(entry);
-		const shown = this.#pending ?? status;
+		const status = this.#access(entry);
+		const takenDown = this.#takenDown();
+		const shown = takenDown ? status : (this.#pending ?? status);
 		const busy = this.#accessStep === "applying";
 		const manage = this.#canManage();
 		const labels: Readonly<Record<SiteAccess, string>> = {
@@ -1445,7 +1465,7 @@ export class SurfaceSitePanel {
 						type: "button",
 						class: `surface-site-seg-btn is-${access}`,
 						"aria-pressed": String(shown === access),
-						disabled: busy || !manage,
+						disabled: busy || !manage || takenDown || (access === "live" && this.#publicOff()),
 						"data-key": `access:${access}`,
 						onClick: () => this.#pickAccess(access),
 					},
@@ -1455,6 +1475,12 @@ export class SurfaceSitePanel {
 			),
 		);
 		const card = h("div", { class: "surface-site-card" }, segment);
+		if (takenDown) {
+			card.append(
+				h("span", { class: "surface-site-note" }, t("Qorpera took this site down, so this cannot change now.")),
+			);
+			return card;
+		}
 		if (!this.#pending) {
 			if (this.#accessProblem)
 				card.append(h("span", { class: "surface-site-problem", role: "alert" }, this.#accessProblem));
@@ -1484,6 +1510,8 @@ export class SurfaceSitePanel {
 			);
 			if (!manage)
 				card.append(h("span", { class: "surface-site-note" }, t("Only founders and admins can change this.")));
+			else if (this.#publicOff())
+				card.append(h("span", { class: "surface-site-note" }, t("Sites cannot go live for everyone yet.")));
 			return card;
 		}
 		card.append(this.#pendingView(surface, status, this.#pending));
@@ -1520,7 +1548,7 @@ export class SurfaceSitePanel {
 		this.#alsoPublish = false;
 		this.#accessProblem = undefined;
 		this.#accessStep = "idle";
-		this.#pending = access === siteAccessOf(entry) ? null : access;
+		this.#pending = access === this.#access(entry) ? null : access;
 		if (this.#pending === "offline") this.#messageInput.value = entry.offlineMessage ?? t(DEFAULT_OFFLINE_MESSAGE);
 		this.#paint(true);
 		this.#host.changed();

@@ -122,6 +122,7 @@ const DEPLOYMENT = "44444444-4444-4444-8444-444444444444";
 
 interface Setup {
 	readonly managesSites?: boolean;
+	readonly takenDown?: () => boolean;
 	readonly sessions?: SurfaceSession[];
 	readonly recentHistory?: SurfaceSession[];
 	readonly teammates?: boolean;
@@ -300,6 +301,7 @@ async function sitePanel(setup: Setup = {}) {
 			isSiteLive: () => true,
 			siteHosting: () => ({ siteId: HOSTED_SITE, client: hosting.client }),
 			managesSites: () => setup.managesSites ?? true,
+			...(setup.takenDown ? { siteTakenDown: setup.takenDown } : {}),
 			canWrite: setup.canWrite ?? (() => true),
 			sitePanel: true,
 			...(setup.cloudflare ? { cloudflare: () => setup.cloudflare } : {}),
@@ -2224,6 +2226,56 @@ describe("the website site panel", () => {
 		expect(panel().querySelector('[data-key="publish"]')).not.toBeNull();
 		done();
 	});
+
+	it.each([true, false])(
+		"says a website Qorpera took down is taken down and cannot go live, public: %s",
+		async (isPublic) => {
+			let down = false;
+			const { panel, press, text, settle, done } = await sitePanel({
+				takenDown: () => down,
+				sessions: [],
+				world: { entry: { isPublic, domains: [], liveDeploymentId: DEPLOYMENT } },
+			});
+			const live = () => panel().querySelector<HTMLElement>('[data-key="show-live"]')!;
+			expect(live().textContent).toBe(isPublic ? "Live now" : "Published");
+			down = true;
+			await settle();
+			expect([live().textContent, live().classList.contains("is-open")]).toEqual(["Published", false]);
+			expect(text(".surface-site-status")).toBe("Taken down");
+			expect(panel().querySelector('[data-key="go-live"]')).toBeNull();
+			await press("address");
+			expect(text(".surface-site-card .surface-site-note")).toBe(
+				"Qorpera took this site down, so this cannot change now.",
+			);
+			const choices = [...panel().querySelectorAll<HTMLButtonElement>('[data-key^="access:"]')];
+			expect(choices.map((choice) => choice.disabled)).toEqual([true, true, true]);
+			done();
+		},
+	);
+
+	it.each([true, false])(
+		"offers no Go live while websites cannot go live for everyone, public: %s",
+		async (isPublic) => {
+			const { panel, press, text, hosting, done } = await sitePanel({
+				sessions: [],
+				world: { publicEnabled: false, entry: { isPublic, domains: [], liveDeploymentId: DEPLOYMENT } },
+			});
+			const live = panel().querySelector<HTMLElement>('[data-key="show-live"]')!;
+			expect([live.textContent, live.classList.contains("is-open")]).toEqual(["Published", false]);
+			expect(text(".surface-site-status")).toBe("Not live yet");
+			expect(panel().querySelector('[data-key="go-live"]')).toBeNull();
+			await press("address");
+			expect(panel().querySelector<HTMLButtonElement>('[data-key="access:live"]')!.disabled).toBe(true);
+			expect(panel().querySelector('[data-key="access:private"]')?.getAttribute("aria-pressed")).toBe("true");
+			expect(
+				[...panel().querySelectorAll(".surface-site-card .surface-site-note")].map((note) => note.textContent),
+			).toContain("Sites cannot go live for everyone yet.");
+			await press("access:offline");
+			await press("access-apply");
+			expect(hosting.client.setAccess).toHaveBeenCalledOnce();
+			done();
+		},
+	);
 
 	it("says who can open a website while it is being published to the company only", async () => {
 		const { press, text, done } = await sitePanel({

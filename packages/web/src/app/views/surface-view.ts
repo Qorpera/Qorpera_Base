@@ -94,6 +94,7 @@ export interface SurfaceViewHost {
 		signal: AbortSignal,
 	) => Promise<Readonly<Record<string, string>>>;
 	readonly siteHosting?: (surface: SurfaceSummary) => SurfaceSiteHosting | undefined;
+	readonly siteTakenDown?: (surface: SurfaceSummary) => boolean;
 	readonly managesSites?: () => boolean;
 	readonly githubAutosync?: () => GitHubAutosyncCardWatch;
 	readonly createCompanySecret?: (
@@ -630,6 +631,7 @@ export class SurfaceView {
 			store: host.store,
 			previewReady: (id) => this.#layerPreviewReady(id),
 			...(host.siteHosting ? { siteHosting: host.siteHosting } : {}),
+			...(host.siteTakenDown ? { siteTakenDown: host.siteTakenDown } : {}),
 			...(host.managesSites ? { managesSites: host.managesSites } : {}),
 			...(host.canWrite ? { canWrite: host.canWrite } : {}),
 			...(host.cloudflare ? { cloudflare: host.cloudflare } : {}),
