@@ -88,29 +88,36 @@ export function desktopStreamsLogged(
 	log: (end: DesktopStreamEnd) => void,
 	now: () => number = () => performance.now(),
 ): (spec: DesktopRelaySpec, ended: () => void) => WatchedDesktop {
-	const logged = new Map<string, { at: number; unlogged: number }>();
+	const logged = new Map<string, { at: number; left: DesktopStreamEnd | null }>();
 	return (spec, ended) => {
 		const began = now();
 		const desktop: WatchedDesktop = make(spec, () => {
 			ended();
-			const reason = desktop.ended ?? "STREAM_UNAVAILABLE";
-			if (reason === "idle" || reason === "stopping") return;
 			const at = now();
-			const last = logged.get(spec.name);
-			if (last && at - last.at < END_LOGGED_EVERY_MS) {
-				last.unlogged++;
-				return;
+			const reason = desktop.ended ?? "STREAM_UNAVAILABLE";
+			const counts = reason !== "idle" && reason !== "stopping";
+			for (const [name, { at: writtenAt, left }] of logged) {
+				if (at - writtenAt < END_LOGGED_EVERY_MS || (counts && name === spec.name)) continue;
+				if (left) {
+					logged.set(name, { at, left: null });
+					log(left);
+				} else logged.delete(name);
 			}
-			for (const [name, one] of logged)
-				if (at - one.at >= END_LOGGED_EVERY_MS && one.unlogged === 0) logged.delete(name);
-			logged.set(spec.name, { at, unlogged: 0 });
-			log({
+			if (!counts) return;
+			const last = logged.get(spec.name);
+			const end: DesktopStreamEnd = {
 				event: "desktop-stream-ended",
 				reason,
 				cause: (desktop.cause ?? "").replace(/^(its relay ended \w+).*$/s, "$1"),
 				livedMs: Math.round(at - began),
-				unlogged: last?.unlogged ?? 0,
-			});
+				unlogged: last?.left ? last.left.unlogged + 1 : 0,
+			};
+			if (last && at - last.at < END_LOGGED_EVERY_MS) {
+				last.left = end;
+				return;
+			}
+			logged.set(spec.name, { at, left: null });
+			log(end);
 		});
 		return desktop;
 	};

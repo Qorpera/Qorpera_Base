@@ -85,6 +85,22 @@ it("writes one line a minute for a desktop, with the number it left out, and hol
 	expect(p.lines.at(-1)).toMatchObject({ livedMs: 9_000, unlogged: 3 });
 });
 
+it("writes what it left out of a desktop that ends no more, with the next end of any desktop", () => {
+	const p = played();
+	for (let n = 0; n < 4; n++) p.ends("desktop-a", 10_000 + n, "STREAM_UNAVAILABLE", "no answer to its pings");
+	expect(p.lines).toHaveLength(1);
+	p.later(60_000);
+	p.ends("desktop-b", 5, "idle", "its last member left");
+	expect(p.lines).toHaveLength(2);
+	expect(p.lines[1]).toMatchObject({ cause: "no answer to its pings", livedMs: 10_003, unlogged: 2 });
+	p.ends("desktop-a", 5, "STREAM_UNAVAILABLE", "no answer to its pings");
+	expect(p.lines).toHaveLength(2);
+	p.later(60_000);
+	p.ends("desktop-a", 5, "STREAM_UNAVAILABLE", "its process ended");
+	expect(p.lines).toHaveLength(3);
+	expect(p.lines[2]).toMatchObject({ cause: "its process ended", unlogged: 1 });
+});
+
 it("writes the cause a real instance was ended with", async () => {
 	const cleanups: CleanupList = [];
 	try {
