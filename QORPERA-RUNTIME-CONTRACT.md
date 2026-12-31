@@ -5357,7 +5357,7 @@ complete section 16.3's listener triggers and section 11.5's broker. Design:
    pass). Duplicates are decided after verification. Limits: per hook, a body
    of at most 256 KiB and at most 120 deliveries a minute; per company, 50
    live hooks and an hourly budget of stored deliveries and bytes (bodies and
-   headers) that operators set; and a platform switch, built off and turned on
+   headers) that operators set, counted apart for hooks and for mail; and a platform switch, built off and turned on
    at acceptance. A refused request writes nothing, and a receive never
    waits for the company row; it waits for its hook only while the hook is
    deleted.
