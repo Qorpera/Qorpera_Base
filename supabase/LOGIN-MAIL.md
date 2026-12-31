@@ -8,9 +8,9 @@ When a login is refused, signed out or used up, check-ins stop. Its owner sees o
 
 - Only to the login's owner, at their account's confirmed address, in the language their app last had (English until
   the app has told it).
-- Refused: from the second time in a row on the login, whichever of its check-ins met it: refusals of
-  several check-ins are added up when they are 30 minutes apart or more and the login has not worked since the first of
-  each. Signed out: at once. Used up: only when the reset is more than a day away.
+- Refused: from the second time in a row on the login, whichever of its check-ins met it. Only
+  refusals since it last worked count, and those of several check-ins are added up only when they are 30 minutes apart
+  or more. Signed out: at once. Used up: only when the reset is more than a day away.
 - At most one for each login a day. At most two for one trouble of a login (its kind, and the model when one is
   refused) since that login last worked or was signed in afresh, and never less than three days apart, also when it
   worked in between. Both the day and the three days run from a mail's last try.

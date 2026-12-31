@@ -63,47 +63,43 @@ begin
 end $$;
 
 create function public.qorpera_login_worked_since(p_user_id uuid, p_login uuid, p_model text, p_companies uuid[], p_since timestamptz)
-returns boolean language sql stable security definer set search_path = '' as $$
+returns timestamptz language sql stable security definer set search_path = '' as $$
 	-- WHY: a run of any kind has a wake (20260928249000:836 lets none act without), and its end leaves the login's time
 	-- (20261001506000), so the runs are read only for a login that has had a good one since.
-	select case when public.qorpera_login_signed_in_at(p_login) > p_since then true
-		when coalesce(public.qorpera_login_last(p_login, true) > p_since, false) then exists (
-			select 1 from public.qorpera_provider_connections as connection
+	select nullif(greatest(p_since, public.qorpera_login_signed_in_at(p_login),
+		case when public.qorpera_login_last(p_login, true) > p_since then (
+			select max(job.finished_at) from public.qorpera_provider_connections as connection
 			join public.qorpera_execution_sponsor_versions as sponsor on sponsor.provider_connection_id = connection.id
 			join public.qorpera_execution_runs as run on run.profile_id = connection.profile_id and run.sponsor_binding_id = sponsor.binding_id
 				and run.sponsor_version = sponsor.version and (p_model is null or run.model_id = p_model)
 			join public.qorpera_runner_jobs as job on job.id = run.job_id and job.status = 'completed' and job.finished_at > p_since
 			where connection.owner_user_id = p_user_id and public.qorpera_connection_login(connection.id) = p_login
-				and (p_companies is null or connection.profile_id = any(p_companies)))
-		else false end
+				and (p_companies is null or connection.profile_id = any(p_companies))) end), p_since)
 $$;
 
 create function public.qorpera_login_mail_news(p_user_id uuid)
 returns table (login uuid, trouble text, model text, refusal text, companies uuid[], news jsonb)
 language sql stable security definer set search_path = '' as $$
 	with rows as materialized (
-		select told.*, streak.last_at, case when streak.last_at is null then false
-				when told.model is not null then not public.qorpera_login_worked_since(p_user_id, told.login, told.model, null, streak.first_at)
-				else streak.first_at > coalesce(public.qorpera_login_proved_at(told.login), '-infinity') end as adds, streak.first_at
-		from public.qorpera_login_troubles(p_user_id) as told
-		left join lateral (select ended.first_at, ended.finished_at as last_at from (
-				select run.id, job.finished_at, routine.provider_refused_since as first_at from public.qorpera_surface_automations as automation
-				join public.qorpera_cloud_routines as routine on routine.id = automation.routine_id
-				join public.qorpera_wake_occurrences as wake on wake.routine_id = routine.id
-				join public.qorpera_execution_runs as run on run.id = wake.run_id
-				join public.qorpera_runner_jobs as job on job.id = run.job_id and job.status = 'failed'
-				where automation.id = told.automation_id order by job.finished_at desc offset 0) as ended
-			where public.qorpera_run_provider_refusal(ended.id) is not null limit 1) as streak on told.trouble = 'refused'
+		select told.*, refused.count, refused.first_at, refused.last_at from public.qorpera_login_troubles(p_user_id) as told
+		left join lateral (select routine.id, case when told.model is null then public.qorpera_login_proved_at(told.login)
+				else public.qorpera_login_worked_since(p_user_id, told.login, told.model, null, routine.provider_refused_since) end as worked_at
+			from public.qorpera_surface_automations as automation join public.qorpera_cloud_routines as routine on routine.id = automation.routine_id
+			where automation.id = told.automation_id) as routine on told.trouble = 'refused'
+		left join lateral (select count(*), min(latest.finished_at) as first_at, max(latest.finished_at) as last_at from (
+				select ended.finished_at from (select run.id, job.finished_at from public.qorpera_wake_occurrences as wake
+					join public.qorpera_execution_runs as run on run.id = wake.run_id
+					join public.qorpera_runner_jobs as job on job.id = run.job_id and job.status = 'failed'
+					where wake.routine_id = routine.id order by job.finished_at desc offset 0) as ended
+				where public.qorpera_run_provider_refusal(ended.id) is not null limit told.times) as latest
+			where latest.finished_at > coalesce(routine.worked_at, '-infinity')) as refused on told.trouble = 'refused'
 		where told.trouble in ('signed_out', 'used_up', 'refused')
-			and (told.model is null or streak.last_at is null
-				or not public.qorpera_login_worked_since(p_user_id, told.login, told.model, null, streak.last_at))
 	), logins as (
 		select rows.login, (array_agg(rows.connection_id order by rows.stopped desc, rows.automation_id))[1] as connection_id,
 			rows.trouble, rows.model, array_agg(distinct rows.profile_id) as companies,
 			(array_agg(rows.refusal order by rows.times desc nulls last))[1] as refusal, max(rows.until) as until,
 			-- WHY: check-ins of one login start together, so what one short fault did to several of them is one refusal, not two.
-			greatest(max(rows.times), case when max(rows.last_at) filter (where rows.adds) - min(rows.first_at) filter (where rows.adds)
-				>= interval '30 minutes' then sum(rows.times) filter (where rows.adds) end) as times,
+			greatest(max(rows.count), case when max(rows.last_at) - min(rows.first_at) >= interval '30 minutes' then sum(rows.count) end) as times,
 			bool_or(rows.stopped) as stopped, min(rows.mark) filter (where not rows.stopped) as next_mark,
 			(select company.time_zone from public.qorpera_profiles as company where company.id = (array_agg(rows.profile_id
 				order by rows.stopped desc, rows.automation_id))[1]) as time_zone
@@ -162,8 +158,8 @@ returns table (login uuid, trouble text, model text, news jsonb) language sql st
 		-- WHY: a login can work in one company and be shut out of another, and with one model while another is refused, so
 		-- only the work this trouble would have stopped shows that it was over.
 		and case when second.at is null then true
-			when due.trouble = 'signed_out' then public.qorpera_login_worked_since(p_user_id, due.login, null, due.companies, second.at)
-			when due.model is not null then public.qorpera_login_worked_since(p_user_id, due.login, due.model, null, second.at)
+			when due.trouble = 'signed_out' then public.qorpera_login_worked_since(p_user_id, due.login, null, due.companies, second.at) is not null
+			when due.model is not null then public.qorpera_login_worked_since(p_user_id, due.login, due.model, null, second.at) is not null
 			when due.refusal in ('model_not_allowed', 'key_no_access') then public.qorpera_login_signed_in_at(due.login) > second.at
 			else public.qorpera_login_proved_at(due.login) > second.at end
 	order by due.login, jsonb_array_length(due.news -> 'stopped') desc, due.trouble, due.model

@@ -90,6 +90,14 @@ begin
 	perform pg_temp.base_assert(public.qorpera_login_last(pg_temp.cwf_one(), true) > coalesce(v_before, '-infinity'),
 		'and when it ends well the login has worked: ' || p_kind);
 end $$;
+create function pg_temp.mail_talk_gpt() returns void language plpgsql as $$
+declare v_login uuid := public.qorpera_connection_login(public.qorpera_sponsor_binding_connection(pg_temp.cwf_gpt()));
+	v_before timestamptz := public.qorpera_login_last(v_login, true);
+begin
+	perform pg_temp.clp_pick(pg_temp.clp_bob(), 'gpt-6.2-sol');
+	perform pg_temp.cwf_end(pg_temp.cwf_post(pg_temp.clp_bob(), 'Hello'));
+	perform pg_temp.base_assert(public.qorpera_login_last(v_login, true) > coalesce(v_before, '-infinity'), 'a good conversation on the ChatGPT login');
+end $$;
 create function pg_temp.mail_ended(p_ended boolean) returns void language plpgsql as $$
 begin
 	set local session_replication_role = replica;
@@ -341,6 +349,34 @@ begin
 	perform pg_temp.mail_later('40 minutes');
 	perform pg_temp.mail_run(v_pulse, v_code);
 	perform pg_temp.base_assert(pg_temp.mail_one('0', 'the next one is the second') @> '{"times":2}', 'and what was before the login worked is not in the sum');
+end $$;
+rollback to savepoint in_a_row;
+
+do $$
+declare v jsonb;
+begin
+	perform pg_temp.say_run(false); perform pg_temp.say_run(true);
+	perform pg_temp.mail_later('12 hours');
+	perform pg_temp.mail_talk_gpt();
+	perform pg_temp.mail_later('12 hours');
+	perform pg_temp.say_run(true);
+	perform pg_temp.base_assert(pg_temp.say() @> '[{"trouble":"refused","times":2}]', 'the check-in was refused twice: ' || pg_temp.say()::text);
+	perform pg_temp.mail_none('0', 'but the login worked in a conversation between them');
+	perform pg_temp.say_run(true);
+	v := pg_temp.mail_one('0', 'the third time is the second in a row');
+	perform pg_temp.base_assert(v @> '{"times":2}', 'and that is the number it says: ' || v::text);
+end $$;
+rollback to savepoint in_a_row;
+do $$
+declare v_pulse uuid := (pg_temp.say_pulse()).id; v_other uuid; v_code text := 'NATIVE_CODEX_TURN_COMPLETION:PROVIDER_FAILED';
+begin
+	perform pg_temp.say_run(false);
+	v_other := pg_temp.mail_other(true);
+	perform pg_temp.mail_run(v_pulse, v_code); perform pg_temp.mail_run(v_other, v_code);
+	perform pg_temp.mail_none('0', 'two check-ins at the same minute each day on a dead login: none the first day');
+	perform pg_temp.mail_later('24 hours');
+	perform pg_temp.mail_run(v_pulse, v_code); perform pg_temp.mail_run(v_other, v_code);
+	perform pg_temp.base_assert(pg_temp.mail_one('0', 'one the second') @> '{"times":4}', 'with all four');
 end $$;
 rollback to savepoint in_a_row;
 
