@@ -4476,6 +4476,63 @@ describe("a machine's screen helper (machine_screen, 20260930708000)", () => {
 		await expect(looking).rejects.toThrow("the gateway's request ended");
 	});
 
+	it("looks another way when the screen daemon gives no answer, but never does an action it was given twice", async () => {
+		const f = await fixture({ screenTimeoutMs: 100 });
+		await f.host.pass(f.signal);
+		f.running();
+		const commandId = randomUUID();
+		const guest = new GuestDaemonClient({
+			schema: "qorpera.machine-guest-daemon/v1",
+			ready: { bootId: f.boot, screenDaemon: true },
+			reply: () => ({
+				result: {
+					schema: "qorpera.machine-command-result/v1",
+					machineId: id(2),
+					commandId,
+					inputSha256: "e".repeat(64),
+					state: "succeeded",
+					exitCode: 0,
+					truncated: false,
+					log: { offset: 0, nextOffset: 0, totalBytes: 0, limitBytes: 67108864, limitReached: false },
+					output: "",
+				},
+			}),
+		});
+		const asked: unknown[] = [];
+		const screens = new GuestDaemonClient({
+			schema: "qorpera.machine-screen-daemon/v1",
+			ready: { bootId: f.boot },
+			reply: (frame) => {
+				if (frame.op === "screen") asked.push(JSON.parse(String(frame.stdin)));
+				return undefined;
+			},
+		});
+		const once: unknown[] = [];
+		const shot = header(null, { action: null });
+		const pipe = async (...given: Parameters<GuestDaemonClient["execInstancePipe"]>) => {
+			const { command, stdin } = given[2];
+			if (command.at(-1) === "daemon")
+				return (command.includes(COMPANY_MACHINE_SCREEN_HELPER) ? screens : guest).execInstancePipe(...given);
+			once.push(JSON.parse(Buffer.from(stdin as Uint8Array).toString("utf8")).action);
+			return { exitCode: 0, stdout: output(shot), stderrTail: Buffer.alloc(0) };
+		};
+		Object.assign(f.client, { execInstancePipe: pipe });
+		await f.host.command(
+			{ machineId: id(2), placementId: id(6), commandId, inputSha256: "e".repeat(64) },
+			{ action: "read", read: { commandId } },
+			f.signal,
+		);
+		once.length = 0;
+		await expect(f.host.screen(run(f.boot), f.signal)).rejects.toThrow("COMPANY_MACHINE_SCREEN_FAILED");
+		expect(asked).toEqual([request]);
+		expect(once).toEqual([]);
+		const looks = { ...run(f.boot), request: { ...request, action: null } };
+		await expect(f.host.screen(looks, f.signal)).resolves.toEqual({ header: shot, png: null });
+		expect(asked).toHaveLength(2);
+		expect(once).toEqual([null]);
+		await f.host.close();
+	});
+
 	/** A machine with /company, its boot's folder settled (mounted) and running, and the helper answering a screen. */
 	async function mounted(options: Parameters<typeof fixture>[0] = {}) {
 		const picture = png();

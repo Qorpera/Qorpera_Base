@@ -196,6 +196,7 @@ const SCREEN_PNG_BYTES = 8 * 1024 * 1024;
 const SCREEN_OUTPUT_BYTES = SCREEN_PNG_BYTES + SCREEN_HEADER_BYTES;
 const GUEST_DAEMON_CONNECT_MS = 30000;
 const GUEST_START_WAIT_MS = 250;
+const SCREEN_PING_ANSWER_MS = 14000;
 const SCREEN_DAEMON_SCHEMA = "qorpera.machine-screen-daemon/v1";
 const SCREEN_DAEMON_MAX_FRAME_BYTES = 12 * 1024 * 1024;
 const SCREEN_REFUSAL_SCHEMA = "qorpera.machine-screen-refusal/v1";
@@ -1146,6 +1147,7 @@ export class LxdCompanyMachineHost {
 			connectTimeoutMs: GUEST_DAEMON_CONNECT_MS,
 			schema: SCREEN_DAEMON_SCHEMA,
 			maxFrameBytes: SCREEN_DAEMON_MAX_FRAME_BYTES,
+			pingAnswerMs: SCREEN_PING_ANSWER_MS,
 		});
 		this.#options = Object.freeze({ ...options });
 		this.#appSupervisor = new CompanyMachineAppSupervisor({
@@ -2813,6 +2815,8 @@ export class LxdCompanyMachineHost {
 		const timeoutMs = this.#options.screenTimeoutMs ?? SCREEN_MS;
 		const instanceName = lxdCompanyMachineName(placementId);
 		if (this.#screenDaemon.supported && this.#daemon.hasScreenDaemon(this.#policy.project, instanceName)) {
+			const acts = request.action !== null && request.action !== undefined;
+			let sent = false;
 			try {
 				const reply = await withTimeoutScope(signal, timeoutMs, (checked) =>
 					this.#screenDaemon.request(
@@ -2821,6 +2825,9 @@ export class LxdCompanyMachineHost {
 						{ op: "screen", expectedBootId: bootId, stdin: JSON.stringify(request) },
 						checked,
 						timeoutMs,
+						() => {
+							sent = true;
+						},
 					),
 				);
 				if (isRecord(reply)) {
@@ -2865,6 +2872,8 @@ export class LxdCompanyMachineHost {
 				}
 				this.#screenDaemon.evict(this.#policy.project, instanceName);
 			}
+			// WHY: A click or a text the daemon was given may have been done, so it never goes a second way.
+			if (acts && sent) throw new Error("COMPANY_MACHINE_SCREEN_FAILED");
 		}
 		return withTimeoutScope(signal, timeoutMs, (checked) =>
 			pipe(

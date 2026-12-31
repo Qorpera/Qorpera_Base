@@ -107,7 +107,7 @@ describe("MachineGuestDaemonPool", () => {
 		void PassThrough;
 	});
 
-	it("refuses a start whose expectedBootId mismatches the reconnected daemon boot and retries on ready timeout", async () => {
+	it("refuses a start whose expectedBootId mismatches the reconnected daemon boot and opens it again when the machine starts", async () => {
 		const bootA = "11111111-1111-4111-8111-111111111111";
 		const bootB = "22222222-2222-4222-8222-222222222222";
 		let attempt = 0;
@@ -161,6 +161,7 @@ describe("MachineGuestDaemonPool", () => {
 		await expect(pool.request("machines", "vm-boot", { op: "ping" }, signal)).rejects.toThrow(
 			"MACHINE_GUEST_DAEMON_READY_TIMEOUT",
 		);
+		pool.reset("machines", "vm-boot");
 		await expect(
 			pool.request("machines", "vm-boot", { op: "start", args: ["cmd-1"], expectedBootId: bootA }, signal),
 		).rejects.toThrow("MACHINE_GUEST_BOOT_CHANGED");
@@ -264,7 +265,7 @@ describe("MachineGuestDaemonPool", () => {
 		expect(client.open).toEqual([]);
 	});
 
-	it("lets the other calls of a session finish when one of them gets no answer, and opens the next beside it", async () => {
+	it("lets the other calls of a session finish when one of them gets no answer, and opens no other beside it", async () => {
 		const client = new GuestDaemonClient({
 			schema: MACHINE_GUEST_DAEMON_SCHEMA,
 			reply: async (frame, session) => {
@@ -279,9 +280,11 @@ describe("MachineGuestDaemonPool", () => {
 		await expect(pool.request("machines", "vm", { op: "stuck" }, signal, 20)).rejects.toThrow(
 			"MACHINE_GUEST_DAEMON_TIMEOUT",
 		);
-		await expect(pool.request("machines", "vm", { op: "read" }, signal)).resolves.toEqual({ op: "read", session: 2 });
+		await expect(pool.request("machines", "vm", { op: "read" }, signal)).rejects.toThrow(
+			"MACHINE_GUEST_DAEMON_RESTS",
+		);
 		await expect(start).resolves.toEqual({ op: "start", session: 1 });
-		await expect.poll(() => client.open).toEqual([2]);
+		await expect.poll(() => client.open).toEqual([]);
 		await pool.closeAll();
 		expect(client.open).toEqual([]);
 	});
