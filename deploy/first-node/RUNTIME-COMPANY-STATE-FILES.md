@@ -1141,6 +1141,21 @@ The answer is at most 8,192 bytes. While it would pass that, it leaves out the l
 agents from the end (`agentsTruncated`), never the Co-Founder's row, which comes first. What no cut reaches
 (that row, at most 20 members, the views and the fixed keys) stays near 5 KiB at most.
 
+**What stopped the company (20261001504000; built, not live).** The answer also has `stops`, outside the 8,192
+bytes and at most 3,072 of its own (`truncated` when cut), or null when it could not be read. It covers runs of
+company conversations only, never the platform's own sessions, such as a stranger who tries finished work. `count` is the last 7 days, `before` the 7 days before those.
+- `refused` (at most 5): actions the review denied, by `agent`, `tool` and `rule`.
+- `failed` (at most 5): runs that ended as failed, by `agent` and `why` (the error's code).
+- `dropped` (at most 8): what wakes an agent only once and whose run failed since the Co-Founder's last completed
+  routine run began: `agent`, `kind` (`coworker`, `worker-completion`, `machine-event`, `human-task`),
+  `from` (a coworker's message), `at` and `why` (the error's code). Nothing starts it again. What a member stopped,
+  retried or discarded is left out, and so is a worker's result when a member stopped every worker behind it. A first
+  run is not listed, for a member can start it again; it counts in `failed`.
+- `approvals`: `count` of approval cards nobody has answered in the agents' own threads, and the `oldest` three.
+
+Tools, rules, codes and reasons are words from the lists of `qorpera_self_building_word` (20261001502000), else
+"own tool" or "other". No words of a run, a review or an error are shown.
+
 **Built (F2-1b, migration 20260928269440):**
 - Part A. `qorpera_company_state_run_folder(env, agent, coworkers)` gives the folder names of a
   `folder-v2` run's agent and of the coworkers its context lists (null for a `snapshot-v1` company

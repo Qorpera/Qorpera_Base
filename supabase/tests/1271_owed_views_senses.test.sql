@@ -178,12 +178,12 @@ set local session_replication_role = origin;
 do $$
 declare v jsonb := pg_temp.rd_senses();
 begin
-	perform pg_temp.base_assert(octet_length(v::text) <= 8192 and v #>> '{agents,0,handle}' = 'alice'
+	perform pg_temp.base_assert(octet_length((v - 'stops')::text) <= 8192 and octet_length(v::text) <= 16384 and v #>> '{agents,0,handle}' = 'alice'
 		and v #> '{agents,0,cofounder}' = 'true' and jsonb_array_length(v -> 'members') = 20
 		and v #> '{questions,truncated}' = 'true' and v #> '{team,truncated}' = 'true' and v -> 'agentsTruncated' = 'true'
 		and v #>> '{reading,attention}' = 'sales'
 		and v -> 'views' = jsonb_build_array(pg_temp.ov_view('products', true), pg_temp.ov_view('money', true)),
-		'the largest fixture stays within 8,192 bytes with both views: ' || octet_length(v::text) || ' bytes: ' || v::text);
+		'the largest fixture stays within 8,192 bytes with both views: ' || octet_length((v - 'stops')::text) || ' bytes: ' || v::text);
 end $$;
 rollback to savepoint ov_churn;
 

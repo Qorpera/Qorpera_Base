@@ -175,7 +175,7 @@ declare v jsonb := pg_temp.rd_senses(); v_bob jsonb := pg_temp.rd_agent(v, 'bob'
 begin
 	perform pg_temp.base_assert(v ->> 'schema' = 'qorpera.company-senses/v1' and v ->> 'runId' = current_setting('qorpera_test.base_binding')::jsonb ->> 'runId'
 		and v -> 'agentsTruncated' = 'false' and v -> 'membersTruncated' = 'false', 'the senses'' shape: ' || v::text);
-	perform pg_temp.base_assert(octet_length(v::text) <= 8192, 'the senses are at most 8,192 bytes: ' || octet_length(v::text));
+	perform pg_temp.base_assert(octet_length((v - 'stops')::text) <= 8192 and octet_length(v::text) <= 16384 and octet_length((v -> 'stops')::text) <= 3072, 'the senses are at most 8,192 bytes: ' || octet_length(v::text));
 	-- The agents, the Co-Founder first.
 	perform pg_temp.base_assert(v #>> '{agents,0,handle}' = 'alice' and v #> '{agents,0,cofounder}' = 'true'
 		and jsonb_array_length(v -> 'agents') = 5 and v_alice ->> 'id' = '92400000-0000-4000-8000-000000000030'
@@ -218,7 +218,7 @@ begin
 		('12630000-0000-4000-8000-' || lpad(to_hex(256 + n), 12, '0'))::uuid, rpad('Agent ' || n || ' ', 150, 'x')))
 		from generate_series(1, 14) as n));
 	v := pg_temp.rd_senses();
-	perform pg_temp.base_assert(octet_length(v::text) <= 8192 and v -> 'agentsTruncated' = 'true'
+	perform pg_temp.base_assert(octet_length((v - 'stops')::text) <= 8192 and octet_length(v::text) <= 16384 and octet_length((v -> 'stops')::text) <= 3072 and v -> 'agentsTruncated' = 'true'
 		and jsonb_array_length(v -> 'agents') between 5 and 18 and v #>> '{agents,0,handle}' = 'alice'
 		and v #> '{questions,oldest}' = '[]' and v #> '{questions,truncated}' = 'true' and v #> '{questions,count}' = '1'
 		and v #> '{team,hired}' = '[]' and v #> '{team,truncated}' = 'true' and jsonb_array_length(v -> 'members') = 4,
@@ -258,7 +258,7 @@ set local session_replication_role = origin;
 do $$
 declare v jsonb := pg_temp.rd_senses();
 begin
-	perform pg_temp.base_assert(octet_length(v::text) <= 8192 and v #>> '{agents,0,handle}' = 'alice'
+	perform pg_temp.base_assert(octet_length((v - 'stops')::text) <= 8192 and octet_length(v::text) <= 16384 and octet_length((v -> 'stops')::text) <= 3072 and v #>> '{agents,0,handle}' = 'alice'
 		and v #> '{agents,0,cofounder}' = 'true' and jsonb_array_length(v -> 'members') = 20
 		and v -> 'membersTruncated' = 'false' and v #> '{questions,count}' = '10' and v #> '{questions,truncated}' = 'true'
 		and v #> '{team,truncated}' = 'true' and v -> 'agentsTruncated' = 'true'
