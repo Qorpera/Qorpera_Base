@@ -44,7 +44,6 @@ export interface CompanyGoodWill {
 	companyName: string;
 	/** Founders save the company's card. */
 	canAddCard: boolean;
-	/** Whether a card can be added at all yet. */
 	cardsOpen: boolean;
 	card: GoodWillCard | null;
 	/** Newest first: this month so far, then the last twelve. */
