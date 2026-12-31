@@ -776,6 +776,13 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		title: "Silent founders no longer hold the company still",
 		text: "Founders are often away. What waits for them holds only the work that depends on it, and everything else goes on. A card or an open change with no answer for two working days no longer holds the company: go ahead with the direction you would recommend, tell the founders once which one and why, and leave the choice open to them. Never approve, discard or publish for them. The Day-0 launch is not repeated once the company has started. Look now at what has waited longest. Keep cofounder-pulse on: it is what wakes you when nobody writes.",
 	},
+	{
+		id: "what-must-be-true",
+		kind: "capability",
+		date: "2026-12-31",
+		title: "One list of what must be true",
+		text: "When senses.toProve is there, the company has one short list: at most eight sentences that must be true for it to win and that nobody has shown yet. Keep it with to_prove. Work you start by yourself takes an entry (toProve in start_surface_session), and one session at a time holds it. When the session is done, a stranger who knows nothing of the work tries the thing itself, and only that proves an entry. You can also end one as false, or put it with the owner as one question. Other faults go in a drawer. Without senses.toProve nothing changes.",
+	},
 ]);
 
 export const REFLECTION_DECISIONS = ["use", "later", "not", "reviewed"] as const;

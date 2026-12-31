@@ -2911,6 +2911,24 @@ nobody's payer, and plans are still never pooled or rotated.
    the end, also when it uses none of it: "they get and own what they are assigned"
    (founder, 31 December).
 
+2026-12-31 amendment, what must be true (step 3 of "Plans that add up", first version).
+Migration `20261001005000`. Off for every company until an operator sets
+`sentences_by` on its row in `qorpera_fill_places_companies`.
+
+1. **One list.** The company's aim and at most eight sentences that must be true for it
+   to win and that nobody has shown yet, each with what somebody does and sees when it
+   is. Only the Co-Founder's own company run writes it. Other faults go in a drawer.
+2. **One taker.** Work nobody asked for takes an entry, and one session at a time holds
+   it. What a member asks for takes none.
+3. **Three ends.** Proven, false, or with the owner; at most five wait for the owner. The
+   Co-Founder never writes "proven" by itself: a stranger does, or the owner's own word.
+4. **The stranger** is an internal session on the same Interface, paid by the login of
+   the session it tries. It is told the sentence and the commit and nothing of how it was
+   made, and it stages nothing. After a second no the entry is free again.
+5. **The owner's yes** is as before. If they turn down proven work, the entry opens again.
+6. With `sentences_by` = `session` there is no common list, and each session writes its
+   own sentence before it begins. Taking and strangers are the same.
+
 2026-10-01 amendment: a usage limit stops the run (founder decision, Sign in
 with ChatGPT choice 3). When the login paying for a run reaches its usage
 limit, that run fails and the member is told; it never moves to another login.
