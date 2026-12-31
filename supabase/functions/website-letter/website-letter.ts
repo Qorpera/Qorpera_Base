@@ -1,30 +1,42 @@
 import { createHash } from "node:crypto";
 import { clientAddress, readBoundedRequestBody } from "../_shared/http-guards.ts";
-import { clean, type MailStore, MailStoreError, normalizeMessage } from "../mail-intake/mail-intake.ts";
+import { clean, normalizeMessage } from "../mail-intake/mail-intake.ts";
 
 export const MAX_LETTER_BYTES = 32 * 1024;
-export const LETTERS_PER_MINUTE = 12;
-export const LETTERS_PER_VISITOR = 4;
 const MAX_FIELDS = 40;
 const MAX_NAME = 120;
 const MAX_SUBJECT = 200;
-const ROUTE = /\/event-intake\/letter\/([^/]+)\/?$/;
+const ROUTE = /\/website-letter\/([^/]+)\/?$/;
 const MAILBOX = /^[a-z0-9][a-z0-9._-]{0,63}@[a-z0-9.-]{3,253}$/;
 const SENDER = /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}@[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i;
 const MAX_SENDER = 254;
-const UNSEEN = /[^\P{Cc}\n\t]|[\u00ad\u200b\u200e\u200f\u202a-\u202e\u2060-\u206f\ufeff\u{e0000}-\u{e007f}\u{e0100}-\u{e01ef}]/gu;
+const UNSEEN =
+	/[^\P{Cc}\n\t]|[\p{Cf}\p{Cs}\p{Co}\p{Cn}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\u2800]/gu;
 const TRIAL = "qorpera_test";
 const OWN_FIELDS = new Set(["name", "email", "subject", "message"]);
 
 type Fields = ReadonlyMap<string, string>;
 
-export interface WebsiteLetterDoor {
-	readonly store: MailStore;
-	readonly now?: () => number;
-	readonly recent?: Map<string, number[]>;
+export interface WebsiteLetter {
+	readonly id: string;
+	readonly mailbox: string;
+	readonly network: string;
+	readonly message: string | null;
+	readonly trial: boolean;
 }
 
-const RECENT = new Map<string, number[]>();
+export interface LetterStore {
+	receive(letter: WebsiteLetter, signal?: AbortSignal): Promise<unknown>;
+}
+
+export class LetterStoreError extends Error {
+	readonly code: string | undefined;
+	constructor(code: string | undefined) {
+		super(`The letter was not stored (${code ?? "no code"})`);
+		this.name = "LetterStoreError";
+		this.code = code;
+	}
+}
 
 const SAID = {
 	received: ["Tak. Din besked er modtaget.", "Thank you. Your message has arrived."],
@@ -105,38 +117,40 @@ function pageOf(request: Request): string | null {
 
 function network(request: Request): string {
 	const address = clientAddress(request.headers.get("cf-connecting-ip"));
-	if (!address.includes(":")) return address;
+	if (!address.includes(":")) return address || "unknown";
 	const [head, tail] = address.split("::");
 	const first = head ? head.split(":") : [];
 	const last = tail ? tail.split(":") : [];
 	const groups = tail === undefined ? first : [...first, ...Array(8 - first.length - last.length).fill("0"), ...last];
-	return groups.slice(0, 4).join(":");
+	return `${groups.slice(0, 3).join(":")}::/48`;
 }
 
-function overLimit(recent: Map<string, number[]>, mailbox: string, visitor: string, now: number): boolean {
-	for (const [key, times] of recent) if (now - (times.at(-1) ?? 0) >= 60_000) recent.delete(key);
-	const limits: [string, number][] = [[mailbox, LETTERS_PER_MINUTE]];
-	if (visitor) limits.push([`${mailbox} ${visitor}`, LETTERS_PER_VISITOR]);
-	const counted = limits.map(([key, limit]) => {
-		const times = (recent.get(key) ?? []).filter((time) => now - time < 60_000);
-		return { key, times, full: times.length >= limit };
-	});
-	if (counted.some(({ full }) => full)) return true;
-	for (const { key, times } of counted) recent.set(key, [...times, now]);
-	return false;
-}
-
-export function websiteLetterMailbox(url: string): string | null {
-	const part = ROUTE.exec(new URL(url).pathname)?.[1];
-	if (part === undefined) return null;
+function mailboxOf(url: string): string {
 	try {
-		return decodeURIComponent(part).toLowerCase();
+		return decodeURIComponent(ROUTE.exec(new URL(url).pathname)?.[1] ?? "").toLowerCase();
 	} catch {
 		return "";
 	}
 }
 
-export async function handleWebsiteLetter(request: Request, mailbox: string, door: WebsiteLetterDoor): Promise<Response> {
+function letterId(parts: readonly string[]): string {
+	const digest = createHash("sha256").update(JSON.stringify(parts)).digest("hex");
+	return [0, 8, 12, 16, 20].map((from, index) => digest.slice(from, from + [8, 4, 4, 4, 12][index])).join("-");
+}
+
+const ANSWERS: ReadonlyMap<unknown, readonly [number, Record<string, unknown>, Record<string, string>?]> = new Map([
+	["accepted", [202, { received: true }]],
+	["duplicate", [202, { received: true }]],
+	["open", [200, { received: false, test: true }]],
+	["unknown", [404, { received: false, error: "No mailbox takes letters at this address" }]],
+	["limited", [429, { received: false, error: "Too many messages right now" }, { "retry-after": "60" }]],
+]);
+
+export async function handleWebsiteLetter(
+	request: Request,
+	store: LetterStore,
+	now: () => number = Date.now,
+): Promise<Response> {
 	if (request.method === "OPTIONS")
 		return new Response(null, {
 			status: 204,
@@ -151,7 +165,8 @@ export async function handleWebsiteLetter(request: Request, mailbox: string, doo
 		return answer(request, 405, { received: false, error: "Method not allowed" }, { allow: "POST, OPTIONS" });
 	const no = (status: number, error: string, more?: Record<string, string>) =>
 		answer(request, status, { received: false, error }, more);
-	if (!MAILBOX.test(mailbox)) return no(404, "No mailbox has this address");
+	const mailbox = mailboxOf(request.url);
+	if (!MAILBOX.test(mailbox)) return no(404, "No mailbox takes letters at this address");
 	const read = await readBoundedRequestBody(request, MAX_LETTER_BYTES);
 	if (!read.ok)
 		return no(read.status, read.status === 413 ? "The message is too long" : "The message could not be read");
@@ -160,29 +175,16 @@ export async function handleWebsiteLetter(request: Request, mailbox: string, doo
 	if (!fields) return no(400, "Send the fields as a form or as one flat JSON object");
 	const sender = fields.get("email") ?? "";
 	if (sender.length > MAX_SENDER || !SENDER.test(sender)) return no(400, "email must hold the visitor's email address");
-	if (fields.has(TRIAL)) return answer(request, 200, { received: false, test: true });
 
-	const now = (door.now ?? Date.now)();
+	const trial = fields.has(TRIAL);
+	const at = new Date(now()).toISOString();
 	const page = pageOf(request);
+	const origin = `Sent with a form on a website${page ? ` (the sender's browser gave ${page})` : ""}, not by email. Somebody typed the address in From; nobody has checked that it is theirs.`;
 	const name = oneLine((fields.get("name") ?? "").replace(/[<>"@,;:\\]/g, " "), MAX_NAME);
 	const others = [...fields].filter(([key]) => !OWN_FIELDS.has(key)).map(([key, value]) => `${key}: ${value}`);
-	const origin = `Sent with the form on ${page ?? "the website"}. The visitor typed the email address; nobody has checked it.`;
-	const text = [
-		fields.get("message"),
-		others.join("\n"),
-		`--\n${origin}`,
-	]
-		.filter(Boolean)
-		.join("\n\n");
-	const subject = oneLine(fields.get("subject") ?? "", MAX_SUBJECT) || `Message from ${page ?? "the website"}`;
-	const at = new Date(now).toISOString();
-	const digest = createHash("sha256")
-		.update(JSON.stringify([mailbox, sender.toLowerCase(), subject, text, at.slice(0, 10)]))
-		.digest("hex");
-	const id = [8, 4, 4, 4, 12].map((size, index) => digest.slice([0, 8, 12, 16, 20][index], [0, 8, 12, 16, 20][index] + size)).join("-");
-	const recent = door.recent ?? RECENT;
-	const visitor = network(request);
-	if (overLimit(recent, mailbox, visitor, now)) return no(429, "Too many messages right now", { "retry-after": "60" });
+	const text = [fields.get("message"), others.join("\n"), `--\n${origin}`].filter(Boolean).join("\n\n");
+	const subject = oneLine(fields.get("subject") ?? "", MAX_SUBJECT) || "Message from a form on the website";
+	const id = letterId([mailbox, sender.toLowerCase(), subject, text, at.slice(0, 10)]);
 	const email = normalizeMessage(id, {
 		subject,
 		from: name ? `${name} <${sender}>` : sender,
@@ -190,25 +192,20 @@ export async function handleWebsiteLetter(request: Request, mailbox: string, doo
 		created_at: at,
 		message_id: `<${id}@${mailbox.slice(mailbox.indexOf("@") + 1)}>`,
 		text,
+		authentication: { spf: "unchecked", dkim: "unchecked", dmarc: "unchecked" },
 	});
 	const message = { schema: email.schema, websiteForm: origin, ...email };
 	let outcome: unknown;
 	try {
-		const result = await door.store.receive(id, [mailbox], JSON.stringify(message), request.signal);
-		outcome = Array.isArray(result.results) ? (result.results[0]?.outcome ?? "unknown") : result.outcome;
+		outcome = await store.receive(
+			{ id, mailbox, network: network(request), message: trial ? null : JSON.stringify(message), trial },
+			request.signal,
+		);
 	} catch (error) {
-		console.error(`website-letter: ${(error instanceof MailStoreError && error.code) || "the mail door did not answer"}`);
-		return error instanceof MailStoreError && error.code === "22023"
-			? no(400, "The message could not be read")
-			: no(503, "Mail is unavailable right now", { "retry-after": "60" });
+		const code = error instanceof LetterStoreError ? error.code : undefined;
+		console.error(`website-letter: ${code ?? "the mail door did not answer"}`);
+		if (code === "22023") return no(400, "The message could not be read");
 	}
-	if (outcome === "accepted" || outcome === "duplicate") return answer(request, 202, { received: true });
-	if (outcome === "unknown") {
-		recent.delete(mailbox);
-		recent.delete(`${mailbox} ${visitor}`);
-		return no(404, "No mailbox has this address");
-	}
-	if (outcome === "paused") return no(409, "This mailbox is paused");
-	if (outcome === "limited") return no(429, "Too many messages right now", { "retry-after": "60" });
-	return no(503, "Mail is unavailable right now", { "retry-after": "300" });
+	const said = ANSWERS.get(outcome);
+	return said ? answer(request, ...said) : no(503, "Mail is unavailable right now", { "retry-after": "60" });
 }

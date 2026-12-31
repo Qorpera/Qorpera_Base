@@ -2953,20 +2953,24 @@ machine.
   (paused or not ready), 413 (over the hook's size limit or 256 KiB), 429
   (over the hook's minute or the company's hourly budget, with `Retry-After`),
   431 (headers too large) or 503 (switched off, or retry).
-  `POST /functions/v1/event-intake/letter/<mailbox address>` is for forms on
-  a company's website, from any origin and without a key: a form body or one
-  flat JSON object with `email` (required), `name`, `subject`, `message` and
-  any other text fields, at most 32 KiB and no files. It becomes an email in
-  that mailbox through `qorpera_receive_mail`, with no SPF, DKIM or DMARC
-  result. Answers 202 `{"received": true}` only when the letter is stored, or
-  was already that day; otherwise `{"received": false, "error"}` with 400,
-  404, 409, 413, 415, 429 or 503. With `qorpera_test` it answers 200
-  `{"received": false, "test": true}` and stores nothing. Mailboxes brought in
-  from Google and addresses with a +tag answer 404. A mailbox takes 12 letters
-  a minute this way, 4 of them from one visitor's network, counted in each
-  running copy of the function. The stored message begins with `websiteForm`,
-  which says that nobody has checked the sender's address, and characters
-  nobody can see are taken out of what the visitor wrote.
+- `website-letter` (20261001006000) — for forms on a company's website, from any
+  origin and without a key: `POST /functions/v1/website-letter/<mailbox address>`
+  with a form body or one flat JSON object with `email` (required), `name`,
+  `subject`, `message` and any other text fields, at most 32 KiB and no files.
+  It becomes an email in that mailbox through `qorpera_receive_website_letter`.
+  Answers 202 `{"received": true}` only when the letter is stored, or was
+  already that day; otherwise `{"received": false, "error"}` with 400, 404 (no
+  mailbox takes letters there: none, a paused one, one brought in from Google,
+  or an address with a +tag), 405, 408 (a slow body), 413, 415, 429 or 503. With
+  `qorpera_test` it asks the same questions, stores nothing and answers 200
+  `{"received": false, "test": true}` when the mailbox takes letters now. The
+  database limits letters by network, mailbox and company, apart from what
+  hooks and email may use. Nobody has checked the sender: the stored message
+  begins with `websiteForm`, its SPF, DKIM and DMARC read `unchecked`, the first
+  email an agent sends to that address waits for a member, and only a member
+  can block it. Characters nobody can see are taken out. A member sees every
+  letter at once; agents are woken by the first of an hour and get the others
+  together later.
 - `mail-intake` (20260928299650) — the mail provider's (Resend's) webhook for
   received email, not for clients: `POST /functions/v1/mail-intake`, signed
   with the platform's signing secret (Standard Webhooks). Answers 200 (every

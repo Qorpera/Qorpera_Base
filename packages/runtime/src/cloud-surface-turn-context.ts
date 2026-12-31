@@ -717,7 +717,7 @@ export const SURFACE_STAGED_CODING_INSTRUCTIONS =
 	"When all requested deliverables are committed and verified, call coding_finish with the final headSha to stage the session as ready for review. " +
 	SURFACE_SESSION_CLOSING;
 
-const WEBSITE_LETTER_URL = "https://api.qorpera.com/functions/v1/event-intake/letter/";
+const WEBSITE_LETTER_URL = "https://api.qorpera.com/functions/v1/website-letter/";
 const VISITOR_KINDS: ReadonlySet<string> = new Set(["website", "web_app", "mobile_app"]);
 
 export function surfaceVisitorsWriteSection(mailboxes: CompanyMailboxes | null | undefined): string {
@@ -728,7 +728,7 @@ export function surfaceVisitorsWriteSection(mailboxes: CompanyMailboxes | null |
 	const [address, ...more] = mailboxes?.takesForms ?? [];
 	if (address) {
 		lines.push(
-			`This company's own mailbox takes forms, and what arrives stands in its Inbox like an email, for an agent or a member to answer. POST to \`${WEBSITE_LETTER_URL}${encodeURIComponent(address)}\` from the page, no key needed: \`fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ name, email, message }) })\`. \`email\` (required) is the visitor's address, \`subject\` is optional, and every other field, such as size or date, is added to the letter under its own name. HTTP 202 with \`{"received": true}\` means it arrived: only then say so. On anything else keep what the visitor wrote, say it was not sent, and show \`${address}\` as a mailto link. Files cannot be sent this way. To try the form without writing to the company, add \`qorpera_test: true\`: HTTP 200 with \`{"received": false, "test": true}\` means the way is open.${more.length ? ` Other mailboxes that take forms the same way: ${more.join(", ")}.` : ""}`,
+			`This company's own mailbox takes forms, and what arrives stands in its Inbox like an email, for an agent or a member to answer. POST to \`${WEBSITE_LETTER_URL}${encodeURIComponent(address)}\` from the page, no key needed: \`fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ name, email, message }) })\`. \`email\` (required) is the visitor's address, \`subject\` is optional, and every other field, such as size or date, is added to the letter under its own name. HTTP 202 with \`{"received": true}\` means it arrived: only then say so. On anything else keep what the visitor wrote, say it was not sent, and show \`${address}\` as a mailto link. Files cannot be sent this way. To try the form without writing to the company, add \`qorpera_test: true\`: HTTP 200 with \`{"received": false, "test": true}\` means this mailbox takes letters now.${more.length ? ` Other mailboxes that take forms the same way: ${more.join(", ")}.` : ""}`,
 		);
 		return lines.join("\n");
 	}

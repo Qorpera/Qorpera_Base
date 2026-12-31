@@ -57,10 +57,10 @@ describe("what a visitor writes on a company's website reaches the company", () 
 		for (const surfaceKind of ["website", "web_app", "mobile_app"]) {
 			const text = brief(list(OWN, GOOGLE), { surfaceKind });
 			expect(text.split("## When A Visitor Writes")).toHaveLength(2);
-			expect(text).toContain("/functions/v1/event-intake/letter/hej.holm%40mail.example.test`");
+			expect(text).toContain("/functions/v1/website-letter/hej.holm%40mail.example.test`");
 			expect(text).toContain("show `hej.holm@mail.example.test` as a mailto link");
 			expect(text).not.toContain("mette@holms.example");
-			expect(claudeCodingBrief(text)).toContain("event-intake/letter/hej.holm%40");
+			expect(claudeCodingBrief(text)).toContain("website-letter/hej.holm%40");
 		}
 	});
 
@@ -74,7 +74,7 @@ describe("what a visitor writes on a company's website reaches the company", () 
 		expect(brief(null)).toContain("could not be read now");
 		for (const text of [none, google, brief(null)]) {
 			expect(text).toContain("sends nothing loses a customer");
-			expect(text).not.toContain("event-intake");
+			expect(text).not.toContain("website-letter");
 		}
 	});
 

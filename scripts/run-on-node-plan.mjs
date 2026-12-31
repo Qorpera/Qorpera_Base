@@ -9,7 +9,7 @@ const FUNCTION_TESTS = [
 	"supabase/functions/chatgpt-plan-callback/chatgpt-plan-callback.test.ts",
 	"supabase/functions/runner-orchestrator/runner-orchestrator.test.ts",
 	"supabase/functions/event-intake/event-intake.test.ts",
-	"supabase/functions/event-intake/website-letter.test.ts",
+	"supabase/functions/website-letter/website-letter.test.ts",
 	"supabase/functions/mail-intake/mail-intake.test.ts",
 	"supabase/functions/mail-outbox/mail-outbox.test.ts",
 	"supabase/functions/runner-control/runner-control.test.ts",
