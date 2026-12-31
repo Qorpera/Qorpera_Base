@@ -1207,7 +1207,7 @@ export const SURFACES: Record<string, string> = {
 	"Only the company can open it now. Anyone will be able to visit, and they get what you last published.":
 		"Kun virksomheden kan åbne den nu. Alle vil kunne besøge den og får det, du sidst udgav.",
 	"Put site live": "Sæt siden live",
-	"Make {site} not live": "Gør {site} ikke live",
+	"Make {site} not live": "Slå live fra for {site}",
 	"Visitors see a page that says it is not live yet, and search engines stop indexing it. The company can still open it.":
 		"Besøgende ser en side, der siger, at den ikke er live endnu, og søgemaskiner holder op med at indeksere den. Virksomheden kan stadig åbne den.",
 	"Closing the site…": "Lukker siden…",

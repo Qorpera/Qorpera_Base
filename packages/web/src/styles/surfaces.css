@@ -4405,12 +4405,12 @@ button.workbench-repo-chip:hover { background: var(--hover); border-color: var(-
 .surface-site-card-copy b { font-weight: 650; }
 .surface-site-ok { display: inline-flex; align-items: center; gap: 6px; color: var(--site-go); font-size: 12px; font-weight: 600; }
 .surface-site-ok .icon { width: 13px; height: 13px; stroke-width: 3; }
-.surface-site-secret, .surface-site-record {
+.surface-site-record {
 	display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 6px 10px; padding: 10px 12px;
 	border-radius: 12px; background: var(--site-fill); font-size: 12px;
 }
-.surface-site-secret > span, .surface-site-record > span { color: var(--text-muted); }
-.surface-site-secret b, .surface-site-record b { font-family: var(--mono); font-weight: 600; overflow-wrap: anywhere; }
+.surface-site-record > span { color: var(--text-muted); }
+.surface-site-record b { font-family: var(--mono); font-weight: 600; overflow-wrap: anywhere; }
 .surface-site-proxy { font-size: 11px; font-weight: 650; }
 .surface-site-proxy.is-on { color: var(--site-cf); }
 .surface-site-pending { display: grid; gap: 10px; }
