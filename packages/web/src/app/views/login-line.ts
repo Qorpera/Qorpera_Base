@@ -1,5 +1,6 @@
 import type { HeldCheckIn, LoginTrouble, NamedLogin, WebLoginTroubles } from "../../cloud/login-troubles.ts";
 import type { MemberNotification } from "../../cloud/member-notifications.ts";
+import { modelName } from "../../cloud/session-model.ts";
 import { claudeCosts } from "../../ui/claude-words.ts";
 import { button, fmtTime, h } from "../../ui/dom.ts";
 import { presentationLocale, t } from "../../ui/preferences.ts";
@@ -7,6 +8,7 @@ import { presentationLocale, t } from "../../ui/preferences.ts";
 const REFRESH_MS = 60_000;
 const NAMES_SHOWN = 3;
 
+const keyOf = (trouble: LoginTrouble): string => `${trouble.login ?? "none"}:${trouble.trouble}:${trouble.model ?? ""}`;
 const providerName = (login: NamedLogin): string => (login.provider === "chatgpt" ? "ChatGPT" : "Claude");
 
 function companies(checkIns: readonly HeldCheckIn[]): readonly string[] {
@@ -28,27 +30,35 @@ function resetsAt(trouble: LoginTrouble): string | undefined {
 }
 
 function reason(trouble: LoginTrouble): string {
+	if (trouble.trouble === "no_login") return t("no login of yours pays for it yet.");
 	const provider = providerName(trouble);
 	const time = resetsAt(trouble);
+	const key = trouble.kind === "api_key";
+	const model = trouble.model ? modelName(trouble.model) : t("the model");
 	switch (trouble.trouble) {
 		case "used_up":
+			if (key)
+				return time
+					? t("your Claude API key is held back until {time}.", { time })
+					: t("your Claude API key is held back.");
 			return time
 				? t("your {provider} login is used up until {time}.", { provider, time })
 				: t("your {provider} login is used up.", { provider });
 		case "signed_out":
-			return t("you are signed out of {provider}.", { provider });
+			return key ? t("your Claude API key no longer works.") : t("you are signed out of {provider}.", { provider });
 		case "works_again":
-			return t("{provider} takes your login again.", { provider });
+			if (trouble.model) return t("another model is chosen now.");
+			return key ? t("Claude takes your API key again.") : t("{provider} takes your login again.", { provider });
 		case "refused":
 			switch (trouble.refusal) {
 				case "model_not_allowed":
-					return t("your Claude organisation does not allow the model.");
+					return t("your Claude organisation does not allow {model}.", { model });
 				case "key_no_access":
-					return t("your Claude API key can't use the model.");
+					return t("your Claude API key can't use {model}.", { model });
 				case "organisation_settings":
 					return t("your Claude organisation does not let Claude work here.");
 			}
-			return t("{provider} refuses your login.", { provider });
+			return key ? t("Claude refuses your API key.") : t("{provider} refuses your login.", { provider });
 	}
 }
 
@@ -57,7 +67,7 @@ export function loginTroubleText(trouble: LoginTrouble): string {
 	const stopped = stoppedOf(trouble);
 	if (stopped.length === 0) {
 		const first =
-			trouble.trouble === "refused" && trouble.refusal === "chatgpt"
+			trouble.trouble === "refused" && trouble.kind === "plan" && trouble.refusal === "chatgpt"
 				? t("{provider} refused your login.", { provider: providerName(trouble) })
 				: why.charAt(0).toLocaleUpperCase() + why.slice(1);
 		return `${first} ${t("Next to stop: {names}.", { names: listed(nextOf(trouble)) })}`;
@@ -73,13 +83,17 @@ export function loginTroubleText(trouble: LoginTrouble): string {
 }
 
 function advice(trouble: LoginTrouble): string | false {
+	const key = trouble.trouble !== "no_login" && trouble.kind === "api_key";
 	switch (trouble.trouble) {
+		case "no_login":
+			return false;
 		case "used_up":
+			if (key) return t("See why in Settings.");
 			return resetsAt(trouble)
 				? t("The work goes on by itself then.")
 				: t("The work goes on by itself when it resets.");
 		case "signed_out":
-			return t("Sign in again in Settings.");
+			return key ? t("Add a new one in Settings.") : t("Sign in again in Settings.");
 		case "works_again":
 			return false;
 		case "refused":
@@ -90,7 +104,7 @@ function advice(trouble: LoginTrouble): string | false {
 				case "key_no_access":
 					return t("Check at Anthropic what the key may use.");
 			}
-			return t("Your subscription may have ended.");
+			return !key && t("Your subscription may have ended.");
 	}
 }
 
@@ -98,7 +112,10 @@ export function loginTroubleMore(trouble: LoginTrouble): string {
 	const stopped = stoppedOf(trouble);
 	const next = nextOf(trouble);
 	return [
-		trouble.account && t("Login: {account}.", { account: trouble.account }),
+		trouble.trouble !== "no_login" &&
+			trouble.kind === "plan" &&
+			trouble.account &&
+			t("Login: {account}.", { account: trouble.account }),
 		trouble.trouble === "refused" && trouble.times > 1 && t("Refused {count} times.", { count: trouble.times }),
 		advice(trouble),
 		stopped.length > 1 && t("Stopped: {names}.", { names: listed(stopped) }),
@@ -132,6 +149,7 @@ export class LoginLine {
 	readonly #lifetime = new AbortController();
 	#troubles: readonly LoginTrouble[] = [];
 	#told = false;
+	#missing = false;
 	#open = new Set<string>();
 	#problem: { login: string; text: string } | undefined;
 	#busy = false;
@@ -161,7 +179,10 @@ export class LoginLine {
 	covers(item: MemberNotification): boolean {
 		const { subject } = item;
 		if (!this.#told) return false;
-		if (subject.schema === "claude-routine-waits") return subject.automation && subject.claude !== "off";
+		if (subject.schema === "claude-routine-waits")
+			return this.#troubles.some((trouble) =>
+				trouble.checkIns.some((row) => row.automationId === subject.automationId),
+			);
 		return (
 			subject.schema === "routine-needs-model-account" &&
 			subject.refused === true &&
@@ -170,12 +191,20 @@ export class LoginLine {
 	}
 
 	async refresh(): Promise<void> {
-		if (this.#lifetime.signal.aborted || this.#busy || this.#reading || document.visibilityState === "hidden") return;
+		if (
+			this.#missing ||
+			this.#lifetime.signal.aborted ||
+			this.#busy ||
+			this.#reading ||
+			document.visibilityState === "hidden"
+		)
+			return;
 		this.#reading = true;
 		try {
 			const troubles = await this.#client.list(this.#lifetime.signal);
 			if (this.#lifetime.signal.aborted || this.#busy) return;
 			if (!troubles) {
+				this.#missing = true;
 				if (this.#timer !== undefined) clearInterval(this.#timer);
 				this.#timer = undefined;
 				return;
@@ -196,10 +225,11 @@ export class LoginLine {
 	}
 
 	#show(troubles: readonly LoginTrouble[]): void {
+		const changed = !this.#told || JSON.stringify(troubles) !== JSON.stringify(this.#troubles);
 		this.#told = true;
 		this.#troubles = troubles;
 		this.#draw();
-		this.#onChange?.();
+		if (changed) this.#onChange?.();
 	}
 
 	async #press(trouble: LoginTrouble, act: (signal: AbortSignal) => Promise<string | undefined>): Promise<void> {
@@ -216,7 +246,7 @@ export class LoginLine {
 			this.#busy = false;
 		}
 		if (this.#lifetime.signal.aborted) return;
-		this.#problem = text ? { login: trouble.login, text } : undefined;
+		this.#problem = text ? { login: keyOf(trouble), text } : undefined;
 		this.#draw();
 	}
 
@@ -231,9 +261,9 @@ export class LoginLine {
 	}
 
 	#leaveOff(trouble: LoginTrouble): void {
-		const stopped = trouble.checkIns.filter((item) => item.stopped).map((item) => item.automationId);
+		const all = trouble.checkIns.map((item) => item.automationId);
 		void this.#press(trouble, async (signal) => {
-			this.#show(await this.#client.leaveOff(stopped, trouble.login, signal));
+			this.#show(await this.#client.leaveOff(all, trouble.login, signal));
 			return undefined;
 		});
 	}
@@ -261,23 +291,27 @@ export class LoginLine {
 						? t("Continue all on {name}", { name })
 						: t("Continue {count} on {name}", { count, name });
 		const el = button(label, () => this.#continueOn(trouble, choice), { small: true, primary });
-		el.dataset.action = `${all ? "all" : choice.automationIds[0]}:${login.login}`;
+		el.dataset.action = `${keyOf(trouble)}/${all ? "all" : choice.automationIds[0]}:${login.login}`;
 		return el;
 	}
 
 	#line(trouble: LoginTrouble): HTMLElement {
-		const open = this.#open.has(trouble.login);
+		const open = this.#open.has(keyOf(trouble));
 		const offered = choices(trouble);
 		const plan = offered.find((choice) => choice.login.kind === "plan");
 		const others = offered.filter((choice) => choice !== plan);
 		const stopped = trouble.checkIns.some((item) => item.stopped);
 		const settings = button(t("Settings"), () => this.#openSubscriptions(), { small: true, primary: !plan });
-		settings.dataset.action = "settings";
+		settings.dataset.action = `${keyOf(trouble)}/settings`;
 		const plain = (label: string, action: string, onclick: () => void) =>
-			h("button", { type: "button", class: "login-line-plain", "data-action": action, onclick }, label);
+			h(
+				"button",
+				{ type: "button", class: "login-line-plain", "data-action": `${keyOf(trouble)}/${action}`, onclick },
+				label,
+			);
 		const each = plain(open ? t("Show less") : t("Show each"), "each", () => {
-			if (open) this.#open.delete(trouble.login);
-			else this.#open.add(trouble.login);
+			if (open) this.#open.delete(keyOf(trouble));
+			else this.#open.add(keyOf(trouble));
 			this.#draw();
 		});
 		each.setAttribute("aria-expanded", String(open));
@@ -285,10 +319,10 @@ export class LoginLine {
 			this.#leaveOff(trouble),
 		);
 		leave.classList.add("login-line-leave");
-		const problem = this.#problem?.login === trouble.login ? this.#problem.text : undefined;
+		const problem = this.#problem?.login === keyOf(trouble) ? this.#problem.text : undefined;
 		return h(
 			"div",
-			{ class: `login-line${open ? " is-open" : ""}`, role: "status", "data-login": trouble.login },
+			{ class: `login-line${open ? " is-open" : ""}`, role: "status", "data-login": keyOf(trouble) },
 			h("p", { class: "login-line-what" }, loginTroubleText(trouble)),
 			h("p", { class: "login-line-held" }, loginTroubleMore(trouble)),
 			h(

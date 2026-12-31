@@ -8,6 +8,7 @@ import {
 	createWebLoginTroubles,
 	type HeldCheckIn,
 	type LoginTrouble,
+	type LoginTroubleOwn,
 	type NamedLogin,
 	type WebLoginTroubles,
 } from "../src/cloud/login-troubles.ts";
@@ -41,13 +42,14 @@ const held = (n: number, company: string, stopped: boolean, offers = [claude, ke
 	stopped,
 	offers,
 });
-const refused = (changes: Partial<LoginTrouble> = {}): LoginTrouble => ({
+const refused = (changes: Partial<LoginTroubleOwn> = {}): LoginTroubleOwn => ({
 	login: id(1),
 	provider: "chatgpt",
 	kind: "plan",
 	account: "anna@x.test",
 	trouble: "refused",
 	refusal: "chatgpt",
+	model: null,
 	times: 3,
 	until: null,
 	checkIns: [held(11, "Alfa", true), held(12, "Beta", true), held(13, "Gamma", false)],
@@ -95,7 +97,7 @@ describe("the line about a login", () => {
 				refused({ trouble: "signed_out", checkIns: next }),
 				refused({ trouble: "works_again" }),
 				refused({ trouble: "used_up", until, checkIns: many }),
-				refused({ provider: "claude", refusal: "model_not_allowed", checkIns: next }),
+				refused({ provider: "claude", refusal: "model_not_allowed", model: "claude-opus-5-6", checkIns: next }),
 			].map((trouble) => [
 				loginTroubleText(trouble).replace(/(until|op til) .*\.$/, "$1 …."),
 				loginTroubleMore(trouble),
@@ -118,7 +120,7 @@ describe("the line about a login", () => {
 				"Login: anna@x.test. The work goes on by itself then. Stopped: C1, C2, C3 and 2 more.",
 			],
 			[
-				"Your Claude organisation does not allow the model. Next to stop: Gamma.",
+				"Your Claude organisation does not allow Opus 5.6. Next to stop: Gamma.",
 				"Login: anna@x.test. Refused 3 times. Ask the organisation's admin to allow it.",
 			],
 		]);
@@ -140,6 +142,60 @@ describe("the line about a login", () => {
 				"5 virksomheder står stille: dit ChatGPT-login er brugt op til ….",
 				"Login: anna@x.test. Arbejdet fortsætter af sig selv derefter. Står stille: C1, C2, C3 og 2 mere.",
 			],
+		]);
+	});
+
+	it("speaks of a key as a key, and of no login where none of the reader's pays", () => {
+		const until = new Date(Date.now() + 3_600_000).toISOString();
+		const own = {
+			provider: "claude",
+			kind: "api_key",
+			account: "…abcd",
+			checkIns: [held(11, "Alfa", true)],
+		} as const;
+		const nobody: LoginTrouble = {
+			login: null,
+			trouble: "no_login",
+			refusal: null,
+			model: null,
+			times: 0,
+			until: null,
+			checkIns: [held(11, "Alfa", true)],
+		};
+		const said = () =>
+			[
+				refused({ ...own, trouble: "signed_out" }),
+				refused({ ...own, trouble: "used_up", until }),
+				refused({ ...own, refusal: "key_no_access", model: "claude-opus-5-6" }),
+				refused({ ...own, refusal: "key_no_access" }),
+				refused({ ...own, trouble: "works_again", refusal: "key_no_access", model: "claude-opus-5-6" }),
+				nobody,
+			].map((trouble) => [
+				loginTroubleText(trouble).replace(/(until|tilbage til) .*\.$/, "$1 …."),
+				loginTroubleMore(trouble),
+			]);
+		expect(said()).toEqual([
+			["Alfa has stopped: your Claude API key no longer works.", "Add a new one in Settings."],
+			["Alfa has stopped: your Claude API key is held back until ….", "See why in Settings."],
+			[
+				"Alfa has stopped: your Claude API key can't use Opus 5.6.",
+				"Refused 3 times. Check at Anthropic what the key may use.",
+			],
+			[
+				"Alfa has stopped: your Claude API key can't use the model.",
+				"Refused 3 times. Check at Anthropic what the key may use.",
+			],
+			["Alfa is still off: another model is chosen now.", ""],
+			["Alfa has stopped: no login of yours pays for it yet.", ""],
+		]);
+		setLanguagePreference("da");
+		expect(said().map(([first]) => first)).toEqual([
+			"Alfa står stille: din Claude API-nøgle virker ikke længere.",
+			"Alfa står stille: din Claude API-nøgle er holdt tilbage til ….",
+			"Alfa står stille: din Claude API-nøgle kan ikke bruge Opus 5.6.",
+			"Alfa står stille: din Claude API-nøgle kan ikke bruge modellen.",
+			"Alfa er stadig slået fra: der er valgt en anden model nu.",
+			"Alfa står stille: ingen af dine logins betaler for det endnu.",
 		]);
 	});
 
@@ -204,12 +260,43 @@ describe("the line about a login", () => {
 		const { client, view, press } = setup([refused()]);
 		await vi.advanceTimersByTimeAsync(0);
 		await press("Leave them off");
-		expect(client.leaveOff).toHaveBeenCalledExactlyOnceWith([id(11), id(12)], id(1), expect.anything());
+		expect(client.leaveOff).toHaveBeenCalledExactlyOnceWith([id(11), id(12), id(13)], id(1), expect.anything());
 		expect(view.el.hidden).toBe(true);
 		const early = setup([refused({ times: 1, checkIns: [held(11, "Alfa", false)] })]);
 		await vi.advanceTimersByTimeAsync(0);
 		await early.press("Hide until one stops");
-		expect(early.client.leaveOff).toHaveBeenCalledExactlyOnceWith([], id(1), expect.anything());
+		expect(early.client.leaveOff).toHaveBeenCalledExactlyOnceWith([id(11)], id(1), expect.anything());
+	});
+
+	it("keeps the keyboard on the line that was pressed, and on none when that line is gone", async () => {
+		const first = refused();
+		const second = refused({
+			refusal: "model_not_allowed",
+			model: "claude-opus-5-6",
+			checkIns: [held(21, "Delta", true), held(22, "Epsilon", true)],
+		});
+		const { client, view, press } = setup([first, second]);
+		await vi.advanceTimersByTimeAsync(0);
+		await press("Show each");
+		await press("Show each");
+		const line = () => view.el.querySelectorAll<HTMLElement>(".login-line")[1]!;
+		const paid = () =>
+			[...line().querySelectorAll("button")].find((item) => item.textContent === "Continue all on your API key")!;
+		client.continueOn.mockResolvedValueOnce({ troubles: [first, second], continued: [id(21)] });
+		paid().focus();
+		paid().click();
+		expect(document.activeElement).toBe(paid());
+		await vi.advanceTimersByTimeAsync(0);
+		expect(document.activeElement).toBe(paid());
+		client.continueOn.mockResolvedValueOnce({ troubles: [first], continued: [id(21), id(22)] });
+		(document.activeElement as HTMLButtonElement).click();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(client.continueOn.mock.calls.map(([ids, login]) => [ids, login])).toEqual([
+			[[id(21), id(22)], key],
+			[[id(21), id(22)], key],
+		]);
+		expect(view.el.querySelectorAll(".login-line")).toHaveLength(1);
+		expect(document.activeElement).toBe(document.body);
 	});
 
 	it("says when a press did not work, and lets the member try again", async () => {
@@ -239,8 +326,28 @@ describe("the line about a login", () => {
 		expect(view.el.hidden).toBe(false);
 		const without = setup(undefined);
 		await vi.advanceTimersByTimeAsync(300_000);
+		window.dispatchEvent(new Event("focus"));
+		await vi.advanceTimersByTimeAsync(0);
 		expect(without.client.list).toHaveBeenCalledTimes(1);
 		expect(without.view.el.hidden).toBe(true);
+	});
+
+	it("reads the older notices again only when something changed", async () => {
+		const list = vi.fn<WebLoginTroubles["list"]>(async () => [refused()]);
+		const changed = vi.fn();
+		const view = new LoginLine(
+			{ list, continueOn: vi.fn(), leaveOff: vi.fn() },
+			new AbortController().signal,
+			vi.fn(),
+			changed,
+		);
+		cleanup.push(() => view.dispose());
+		await vi.advanceTimersByTimeAsync(180_000);
+		expect(list.mock.calls.length).toBeGreaterThan(2);
+		expect(changed).toHaveBeenCalledTimes(1);
+		list.mockResolvedValue([]);
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(changed).toHaveBeenCalledTimes(2);
 	});
 
 	it("takes over the older notice of the same check-in, and only that", async () => {
@@ -262,6 +369,11 @@ describe("the line about a login", () => {
 		expect(view.covers(notice(id(61)))).toBe(false);
 		await vi.advanceTimersByTimeAsync(0);
 		expect([view.covers(notice(id(61))), view.covers(notice(id(99)))]).toEqual([true, false]);
+		const waits = (automationId: string): MemberNotification => ({
+			...notice(id(61)),
+			subject: { schema: "claude-routine-waits", claude: "sign_in", title: "Pulse", automation: true, automationId },
+		});
+		expect([view.covers(waits(id(11))), view.covers(waits(id(99)))]).toEqual([true, false]);
 		const none = undefined;
 		const old = new ExecutionNotices(
 			{ listNotifications: async () => [notice(id(61))], acknowledgeNotification: vi.fn() },
@@ -307,6 +419,32 @@ describe("what the database says", () => {
 	it("is nothing where the function is not there yet", async () => {
 		const { client } = connect(() => Response.json({ code: "PGRST202", message: "not found" }, { status: 404 }));
 		expect(await client.list()).toBeUndefined();
+	});
+	it("names no login where none of the reader's pays", async () => {
+		const own = {
+			login: null,
+			trouble: "no_login",
+			refusal: null,
+			model: null,
+			times: 0,
+			until: null,
+			checkIns: refused().checkIns,
+		};
+		const { client } = connect(() =>
+			Response.json(
+				wire([{ ...own, provider: null, kind: "plan", account: null, times: null } as unknown as LoginTrouble]),
+			),
+		);
+		expect(await client.list()).toEqual([own]);
+	});
+	it("asks for more than a hundred in turns", async () => {
+		const ids = Array.from({ length: 230 }, (_, n) => id(1000 + n));
+		const { client, transport } = connect(() => Response.json(wire([], { continued: [id(11)] })));
+		expect((await client.continueOn(ids, claude)).continued).toHaveLength(3);
+		await client.leaveOff(ids, id(1));
+		await client.leaveOff([], id(1));
+		const sizes = transport.mock.calls.map(([, init]) => JSON.parse(String(init?.body)).p_automation_ids.length);
+		expect(sizes).toEqual([100, 100, 30, 100, 100, 30, 0]);
 	});
 	it("is asked for a key only as a key", async () => {
 		const { client, transport } = connect(() => Response.json(wire([], { continued: [id(11)] })));

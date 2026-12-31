@@ -62,6 +62,8 @@ begin
 	v := pg_temp.two_say();
 	perform pg_temp.base_assert(v #> '{0,checkIns,0,offers}' @> jsonb_build_array(jsonb_build_object('login', v_key, 'provider', 'claude', 'kind', 'api_key')),
 		'the key is offered as a key: ' || v::text);
+	perform pg_temp.base_assert((select jsonb_object_agg(item ->> 'title', item -> 'offers' @> '[{"provider":"chatgpt"}]')
+		from jsonb_array_elements(v #> '{0,checkIns}') as item) = '{"Morning":true,"Evening":false}', 'and a login only where it can pay: ' || v::text);
 	v_text := pg_temp.two_go(array[v_one, v_two], v_key);
 	perform pg_temp.base_assert(v_text like '22023 An API key costs money%' and (select bool_and(claude_binding_id is not null
 		and public.qorpera_binding_claude_login(claude_binding_id) = pg_temp.cwf_one()) from public.qorpera_surface_automations where id in (v_one, v_two)),

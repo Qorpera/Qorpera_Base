@@ -13,6 +13,7 @@ export type MemberNotificationSubject =
 			claude: (typeof CLAUDE_STOPS)[number];
 			title: string;
 			automation: boolean;
+			automationId?: string;
 			over?: true;
 			key?: true;
 	  }
@@ -201,6 +202,7 @@ function notification(value: unknown, profileId: string): MemberNotification {
 			claude,
 			title: s.title,
 			automation: typeof s.automationId === "string",
+			...(typeof s.automationId === "string" ? { automationId: s.automationId } : {}),
 			...(s.over === true ? { over: true as const } : {}),
 			...(s.kind === "api_key" ? { key: true as const } : {}),
 		};
