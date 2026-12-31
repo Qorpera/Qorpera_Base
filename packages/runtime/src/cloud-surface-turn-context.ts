@@ -4,7 +4,6 @@ import {
 	IDENTITY_LOGO_PATH,
 	IDENTITY_TOKENS_CSS_PATH,
 	IDENTITY_TOKENS_JSON_PATH,
-	isDirectApplySurface,
 	type PointToChangeTarget,
 	PRODUCT_CATALOG_PATH,
 	PRODUCT_SPECS_PATH,
@@ -622,6 +621,7 @@ export interface SurfaceTurnBriefInput {
 	readonly siblingSessions?: readonly SurfaceSiblingSession[] | null;
 	readonly missionId?: string | null;
 	readonly toProve?: ToProveTurn;
+	readonly appliesDirectly?: boolean;
 	readonly reviewPolicy?: SurfaceReviewPolicy;
 	readonly surfaceLessons?: readonly string[] | null;
 	readonly surfacePlaybookMarkdown?: string | null;
@@ -712,6 +712,9 @@ export const SURFACE_SESSION_REVIEW =
 export const SURFACE_SESSION_CLOSING =
 	"Leave the session as one coherent piece and say in your closing summary what it did as a whole: the founder judges the session by the page and that summary, not change by change.";
 
+export const PROPOSE_PRICES =
+	'Where a page sells something, its price is the one a member, the company\'s files or the shared product catalog gives, and a way of pricing that is set stays as it is. Where none is set, put a price you propose on the page, leave the catalog as it is, and say in every summary you hand in that it is a proposal and what it rests on, for example "Shows a proposed price of 49 kr. a pack": a member says yes to it before it goes live.';
+
 export const SURFACE_STAGED_CODING_INSTRUCTIONS =
 	"IMPORTANT — Surface Staged Mode: " +
 	"This session is scoped to a Qorpera Surface — a direct live projection of its codebase or Company Files folder. " +
@@ -775,28 +778,12 @@ export function buildSurfaceTurnBrief(binding: SurfaceTurnBriefInput): string {
 	if (folderRoot) headerLines.push(`Folder root: ${folderRoot}`);
 
 	const isFolderOnly = Boolean(folderRoot && !repositoryKey);
-	const effectiveArchetype: SurfaceArchetype =
-		binding.surfaceArchetype ??
-		(isFolderOnly ? "studio" : binding.sourceKind === "native_ops" ? "ops" : "live_build");
 	const effectiveSourceKind: SurfaceSourceKind =
 		binding.sourceKind ?? (isFolderOnly ? "folder" : repositoryKey ? "code_repo" : "native_ops");
-	const resolvedKind =
-		binding.surfaceKind && (SURFACE_KINDS as readonly string[]).includes(binding.surfaceKind)
-			? (binding.surfaceKind as SurfaceKind)
-			: undefined;
-	const isDirectApply =
-		!binding.missionId &&
-		isDirectApplySurface({
-			archetype: effectiveArchetype,
-			sourceKind: effectiveSourceKind,
-			kind: resolvedKind,
-			slug: binding.surfaceSlug,
-			icon: binding.surfaceIcon ?? (resolvedKind === "custom" ? "star" : ""),
-		});
 	const sections: string[] = [
 		headerLines.join("\n"),
 		isFolderOnly
-			? (binding.missionId
+			? (!binding.appliesDirectly
 					? "## Surface Projection & Review\nStage changes to Company Files with `stage_surface_patch` for the member to review together with the related changes. "
 					: "## Surface Projection & Direct Apply\n" +
 						"This Surface projects its Company Files folder directly into the live interface. " +
@@ -804,13 +791,15 @@ export function buildSurfaceTurnBrief(binding: SurfaceTurnBriefInput): string {
 				(binding.isInternalReconciliation
 					? "This is an internal reconciliation turn: submit one `stage_surface_patch` call covering every overlapping file listed below."
 					: "Keep each staged change atomic, self-contained, and conflict-minimizing: stage one `stage_surface_patch` call per independent deliverable (for example, one change per report, article, blog post, or layout/section update) rather than bundling unrelated deliverables into a single change, and avoid option groups unless the member explicitly asks to compare choices.")
-			: (isDirectApply ? "## Surface Projection & Direct Apply\n" : "## Surface Projection & Session Review\n") +
+			: (binding.appliesDirectly
+					? "## Surface Projection & Direct Apply\n"
+					: "## Surface Projection & Session Review\n") +
 				'This Surface projects its underlying codebase or Company Files folder directly into the live hosted interface (up to 10,000 files / 512 MiB). For bundled static apps, configure `"preview": { "run": "...", "folder": "dist" }` in `.qorpera/checks.json` instead of committing `dist/` into git (Qorpera runs warm incremental builds with lockfile-cached dependencies). For full-stack server or hybrid apps, set `"site": { "kind": "server" | "hybrid", "folder": "dist", "port": 3000, "healthPath": "/health", "dockerfile": "Dockerfile" }` (valid `site` keys are strictly `kind`, `folder`, `port`, `healthPath`, `dockerfile`, `idleTimeoutSec`, `memoryMb`, `vcpuLimit`, `spaFallback`, `name`, `title`; listen on `process.env.PORT`; granted secrets and linked company `DATABASE_URL` are injected at runtime, where `DATABASE_URL` is read-only in Preview and read-write once published). Simple static sites without a bundler resolve `site.folder`, root `index.html`, `dist`/`build`/`out`/`public`, or `apps/<repo>*/index.html`. ' +
 				(binding.sourceKind === "native_ops"
 					? ""
 					: binding.missionId
 						? "Leave your work staged for the member to review together with the related changes. "
-						: isDirectApply
+						: binding.appliesDirectly
 							? "Changes you commit and record apply automatically to the live interface when your turn finishes (rebuilding and health-checking before promoting live, with no manual approval ceremony; members can step Back and Forward across versions at any time). Avoid option groups unless the member explicitly asks to compare choices. "
 							: `${SURFACE_SESSION_REVIEW} `) +
 				'Whenever you create or edit `.qorpera/checks.json` (and for multi-file codebases), run `coding_run_command` (`runChecks: true`) before `coding_finish` so schema and build checks are verified pre-flight (opt into `"surfaceGate": "stage"` to enforce checks automatically on `coding_finish`, or leave default `"none"` for instant staging). ' +
@@ -833,6 +822,8 @@ export function buildSurfaceTurnBrief(binding: SurfaceTurnBriefInput): string {
 					: ""),
 		);
 	}
+	if (effectiveSourceKind === "code_repo" && !binding.isInternalReconciliation && binding.appliesDirectly === false)
+		sections.push(`## Prices\n${PROPOSE_PRICES}`);
 	const isAppWorkbenchTrack =
 		!isFolderOnly &&
 		!binding.isInternalReconciliation &&

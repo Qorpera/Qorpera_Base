@@ -2717,6 +2717,9 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 						},
 					}
 				: {}),
+			...(typeof sessionTurnRaw.appliesDirectly === "boolean"
+				? { appliesDirectly: sessionTurnRaw.appliesDirectly }
+				: {}),
 			...(surfaceLessons.length > 0 ? { surfaceLessons } : {}),
 			...(institutionalMemory.playbookMarkdown
 				? { surfacePlaybookMarkdown: institutionalMemory.playbookMarkdown }
@@ -2887,6 +2890,9 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 			...(claimedPaths.length > 0 ? { claimedPaths } : {}),
 			...(siblingSessions.length > 0 ? { siblingSessions } : {}),
 			...(missionId ? { missionId } : {}),
+			...(typeof sessionTurnRaw.appliesDirectly === "boolean"
+				? { appliesDirectly: sessionTurnRaw.appliesDirectly }
+				: {}),
 			...(surfaceLessons.length > 0 ? { surfaceLessons } : {}),
 			...(institutionalMemory.playbookMarkdown
 				? { surfacePlaybookMarkdown: institutionalMemory.playbookMarkdown }

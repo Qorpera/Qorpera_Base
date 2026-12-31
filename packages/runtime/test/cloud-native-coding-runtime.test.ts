@@ -5224,6 +5224,7 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 			expect(offeredNames).not.toContain("data_describe");
 			expect(offeredNames).not.toContain("data_query");
 			expect(capturedPrompt).toContain("## Company Interfaces");
+			expect(capturedPrompt).not.toContain("## Prices");
 			expect(capturedPrompt).toContain("/company/surfaces/strategy");
 			expect(capturedPrompt).toContain("/company/code/surfaces/website");
 			expect(capturedPrompt).toContain("Sell direct to European installers.");
