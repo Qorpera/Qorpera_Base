@@ -72,7 +72,7 @@ it("names the day it is where the member is, and no run that is not to come", ()
 	expect([nextRunWords(null), nextRunWords(undefined), nextRunWords("no")]).toEqual(["", "", ""]);
 });
 
-it("says that times are UTC where the member's clock differs now, and not where the time is ignored", () => {
+it("says that times are UTC where the member's clock differs in any season, and not where the time is ignored", () => {
 	const winter = new Date("2027-01-11T12:00:00Z");
 	const summer = new Date("2027-07-11T12:00:00Z");
 	const english = "Times in the schedule are UTC. Without a time, it runs at 09:00 UTC.";
@@ -81,6 +81,7 @@ it("says that times are UTC where the member's clock differs now, and not where 
 	setLanguagePreference("en");
 	expect(utcNote("Every Monday · 09:00", winter)).toBe(english);
 	expect(utcNote("Every weekday", winter)).toBe(english);
+	expect(utcNote("Weekly on Monday · 09:00", winter)).toBe(english);
 	for (const ignored of ["Every hour", "hourly", "Every 2 hours · 09:00", "Weekly · 09:00"])
 		expect(utcNote(ignored, winter)).toBe("");
 	setLanguagePreference("da");
@@ -88,7 +89,9 @@ it("says that times are UTC where the member's clock differs now, and not where 
 	expect(utcNote("", winter)).toBe(danish);
 	expect(utcNote("Hver time", winter)).toBe("");
 	setTimeZonePreference("Europe/London");
-	expect([utcNote("Every day", winter), utcNote("Every day", summer)]).toEqual(["", danish]);
+	expect([utcNote("Every day", winter), utcNote("Every day", summer)]).toEqual([danish, danish]);
+	setTimeZonePreference("Atlantic/Reykjavik");
+	expect([utcNote("Every day", winter), utcNote("Every day", summer)]).toEqual(["", ""]);
 	setTimeZonePreference("UTC");
 	expect(utcNote("Every day", summer)).toBe("");
 });

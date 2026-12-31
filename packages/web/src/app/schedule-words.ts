@@ -31,8 +31,19 @@ export function nextRunWords(iso: string | null | undefined, now = new Date()): 
 	});
 }
 
+function followsUtcAllYear(now: Date): boolean {
+	return [0, 6].every((month) => {
+		const date = new Date(Date.UTC(now.getUTCFullYear(), month, 1));
+		return formatPresentationDate(date, "time", "en") === formatPresentationDate(date, "time", "en", "UTC");
+	});
+}
+
+function ignoresTime(stored: string): boolean {
+	if (/every\s+(?:\d{1,2}\s+)?hour|hourly/i.test(stored)) return true;
+	return /weekly/i.test(stored) && !/\b(?:sun|mon|tues|wednes|thurs|fri|satur)day\b/i.test(stored);
+}
+
 export function utcNote(typed: string, now = new Date()): string {
-	const sameClock = formatPresentationDate(now, "time", "en") === formatPresentationDate(now, "time", "en", "UTC");
-	if (sameClock || /every\s+(?:\d{1,2}\s+)?hour|hourly|weekly/i.test(scheduleStored(typed))) return "";
+	if (followsUtcAllYear(now) || ignoresTime(scheduleStored(typed))) return "";
 	return t("Times in the schedule are UTC. Without a time, it runs at 09:00 UTC.");
 }
