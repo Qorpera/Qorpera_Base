@@ -4135,7 +4135,7 @@ export function mountApplication(
 			render();
 		});
 	}
-	if (hasWebsiteIdea()) auth.showStep("create");
+	if (hasWebsiteIdea() || currentRoute().name === "new") auth.showStep("create");
 	void auth.start().then(
 		() => render(),
 		(error) => {
