@@ -483,6 +483,15 @@ the function answers 405 for non-POST requests, 413 when the webhook body exceed
 reading the body times out or is aborted, 400 when the body stream fails, is not JSON, or lacks a
 valid message id, and 401 when the signature is missing, invalid, or stale.
 
+**The website door.** `event-intake/letter/<mailbox>` makes a form on a company's website an email in its
+mailbox through the same `qorpera_receive_mail`. Anyone can post to it, as anyone can send an email, and there
+is no SPF, DKIM or DMARC result: the stored message begins with `websiteForm`, before the subject and the
+text, so an agent whose first look cuts the body still reads that nobody checked the sender. The function
+allows a mailbox 12 letters a minute, 4 of them from one network (an IPv4 address or an IPv6 /64, from
+`cf-connecting-ip`), so a flooded form leaves room for email under the hook's minute. The counts live in the
+function's memory: each running copy has its own, and the hook's minute and the company's hourly budget are
+what holds across copies.
+
 **Agents.** A routine on a mailbox is an event routine on its hook: `{kind:"event", hookId}`, optionally
 `only: ["mail.received"]`. An agent makes one with `manage_routine`; an owner or admin gives a mailbox to an agent
 in the Mailbox's Addresses (Jonas, 12 November 2026: giving an agent an email "should be more intuitive"), which

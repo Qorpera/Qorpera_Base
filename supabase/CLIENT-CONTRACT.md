@@ -2944,7 +2944,12 @@ machine.
   result. Answers 202 `{"received": true}` only when the letter is stored, or
   was already that day; otherwise `{"received": false, "error"}` with 400,
   404, 409, 413, 415, 429 or 503. With `qorpera_test` it answers 200
-  `{"received": false, "test": true}` and stores nothing. Mailboxes brought in from Google answer 404.
+  `{"received": false, "test": true}` and stores nothing. Mailboxes brought in
+  from Google and addresses with a +tag answer 404. A mailbox takes 12 letters
+  a minute this way, 4 of them from one visitor's network, counted in each
+  running copy of the function. The stored message begins with `websiteForm`,
+  which says that nobody has checked the sender's address, and characters
+  nobody can see are taken out of what the visitor wrote.
 - `mail-intake` (20260928299650) — the mail provider's (Resend's) webhook for
   received email, not for clients: `POST /functions/v1/mail-intake`, signed
   with the platform's signing secret (Standard Webhooks). Answers 200 (every

@@ -765,7 +765,7 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 	{
 		id: "website-forms-arrive",
 		kind: "capability",
-		date: "2026-12-30",
+		date: "2026-12-31",
 		title: "Forms on the company's website can write to its mailbox",
 		text: "A form on the company's website can now send what a visitor writes straight to the company's mailbox, where it is answered like an email. Until now nothing told a session that builds a website where a form should send, so a form from before this may say thank you and send nothing. Look once at every website that is live: have a session send each contact, order or sign-up form, and rebuild those that reach nobody. The company needs a mailbox first and somebody who answers it: if it has none, tell an owner or admin once that they can add one in Inbox. Sessions are given the mailbox's address themselves.",
 	},
