@@ -15,7 +15,7 @@ begin
 	update public.qorpera_claude_logins set created_at = created_at - p_age, needs_sign_in_at = needs_sign_in_at - p_age;
 	update public.qorpera_model_login_versions set created_at = created_at - p_age;
 	set local session_replication_role = origin;
-	update public.qorpera_login_mails set handed_at = handed_at - p_age, next_try_at = next_try_at - p_age, sent_at = sent_at - p_age;
+	update public.qorpera_login_mails set handed_at = handed_at - p_age, tried_at = tried_at - p_age, next_try_at = next_try_at - p_age, sent_at = sent_at - p_age;
 end $$;
 create function pg_temp.mail_round() returns jsonb language plpgsql as $$
 declare v jsonb; v_called boolean := public.qorpera_login_mail_tick();
@@ -67,14 +67,14 @@ do $$
 declare v_name text; v_role text;
 begin
 	foreach v_role in array array['anon', 'authenticated', 'service_role', 'qorpera_secret_broker'] loop
-		foreach v_name in array array['qorpera_login_mail_news(uuid)', 'qorpera_login_mail_owners()', 'qorpera_login_mails_due()',
-			'qorpera_login_mail_job(uuid,text,jsonb)', 'qorpera_login_worked_at(uuid,uuid,text,uuid[])', 'qorpera_login_mail_tick()'] loop
+		foreach v_name in array array['qorpera_login_mail_news(uuid)', 'qorpera_login_mail_owners()', 'qorpera_login_mails_due(uuid)',
+			'qorpera_login_mail_job(uuid,jsonb)', 'qorpera_login_worked_since(uuid,uuid,text,uuid[],timestamptz)', 'qorpera_login_mail_tick()'] loop
 			perform pg_temp.base_assert(not has_function_privilege(v_role, 'public.' || v_name, 'execute'), v_role || ' runs no ' || v_name);
 		end loop;
 		perform pg_temp.base_assert(not has_table_privilege(v_role, 'public.qorpera_login_mails', 'select')
 			and not has_table_privilege(v_role, 'public.qorpera_login_mail_settings', 'update'), v_role || ' reads no mail and turns nothing on');
 	end loop;
-	perform pg_temp.base_assert(not has_function_privilege('authenticated', 'public.qorpera_claim_login_mails(integer,uuid)', 'execute')
+	perform pg_temp.base_assert(not has_function_privilege('authenticated', 'public.qorpera_claim_login_mails(integer,uuid,interval)', 'execute')
 		and not has_function_privilege('authenticated', 'public.qorpera_finish_login_mail(uuid,uuid,text,text,boolean,boolean)', 'execute'), 'no member claims a mail');
 	update auth.users set email = 'owner@example.test', email_confirmed_at = clock_timestamp() where id = pg_temp.clp_owner();
 	perform pg_temp.say_run(true); perform pg_temp.say_run(true);
@@ -177,7 +177,7 @@ begin
 		end loop;
 		perform pg_temp.mail_none('10 minutes', 'for an hour at most');
 		perform pg_temp.mail_none('22 hours', 'and no other mail that day');
-		perform pg_temp.mail_later('1 hour');
+		perform pg_temp.mail_later('2 hours');
 	end loop;
 	perform pg_temp.base_assert(pg_temp.mail_rows() = 4, 'one a day');
 	perform pg_temp.mail_one('0', 'what the sender refused for days is not one of the two');
@@ -215,11 +215,80 @@ begin
 	perform pg_temp.base_assert(jsonb_array_length(pg_temp.mail_claim()) = 1, 'the function stops after sending');
 	perform pg_temp.mail_later('61 minutes');
 	perform pg_temp.mail_none('0', 'an hour later it is not tried again');
+	perform pg_temp.base_assert(not exists (select 1 from public.qorpera_login_mails where next_try_at is not null), 'nor looked at');
 	perform pg_temp.mail_none('70 hours', 'and it counts as sent');
 	perform pg_temp.mail_one('2 hours', 'so that the next is the second');
 	perform pg_temp.mail_none('30 days', 'and the last');
 end $$;
 rollback to savepoint unclear;
+
+savepoint cut_off;
+do $$
+declare v jsonb;
+begin
+	perform pg_temp.mail_other(true);
+	update public.qorpera_surface_automations set claude_binding_id = pg_temp.crr_owner_binding(pg_temp.clp_owner()) where key = 'say-other';
+	perform pg_temp.cis_refuse(pg_temp.cwf_one());
+	perform pg_temp.base_assert(pg_temp.cis_service(format('select public.qorpera_claim_login_mails(10, %L, ''0'')', extensions.gen_random_uuid())) = '[]'
+		and pg_temp.mail_rows() = 0, 'a claim that is out of time takes nothing and leaves nothing behind');
+	v := pg_temp.cis_service(format('select public.qorpera_claim_login_mails(1, %L)', extensions.gen_random_uuid()));
+	perform pg_temp.base_assert(jsonb_array_length(v) = 1 and pg_temp.mail_rows() = 1, 'one asked for, one taken: ' || v::text);
+	perform pg_temp.base_assert(jsonb_array_length(pg_temp.mail_claim()) = 1, 'the other login the next time');
+	perform pg_temp.mail_later('6 minutes');
+	perform pg_temp.base_assert(pg_temp.cis_service(format('select public.qorpera_claim_login_mails(10, %L, ''0'')', extensions.gen_random_uuid())) = '[]'
+		and (select bool_and(tries = 1 and next_try_at is not null) from public.qorpera_login_mails), 'nor does it use up a try');
+end $$;
+rollback to savepoint cut_off;
+do $$
+declare v jsonb;
+begin
+	v := pg_temp.mail_claim() -> 0;
+	perform pg_temp.mail_finish(v, 'Resend returned HTTP 503', true, true);
+	perform pg_temp.mail_later('50 minutes');
+	perform pg_temp.mail_finish(pg_temp.mail_claim() -> 0, 'Resend returned HTTP 503', false, true);
+	perform pg_temp.mail_none('23 hours 30 minutes', 'the day is counted from the last try');
+	perform pg_temp.mail_one('31 minutes', 'not from the first');
+end $$;
+rollback to savepoint cut_off;
+
+savepoint in_a_row;
+do $$
+declare v jsonb; v_login uuid := (pg_temp.say() #>> '{0,login}')::uuid;
+begin
+	perform pg_temp.say_run(false); perform pg_temp.say_run(true);
+	perform pg_temp.mail_none('0', 'one refusal is not mailed');
+	perform pg_temp.mail_other(false);
+	perform pg_temp.base_assert(pg_temp.say() @> '[{"times":1}]', 'the line says what one check-in met');
+	insert into public.qorpera_login_outcomes(login, owner_user_id, refusal, at) values (v_login, pg_temp.clp_owner(), null, clock_timestamp());
+	insert into public.qorpera_login_outcomes(login, owner_user_id, refusal, at) values (v_login, pg_temp.clp_owner(), 'chatgpt', clock_timestamp());
+	perform pg_temp.base_assert(jsonb_array_length(pg_temp.say() #> '{0,checkIns}') = 2, 'two check-ins are refused');
+	perform pg_temp.mail_none('0', 'but the login worked in between');
+	delete from public.qorpera_login_outcomes where login = v_login and refusal is null and at = (select max(at) from public.qorpera_login_outcomes where login = v_login and refusal is null);
+	v := pg_temp.mail_one('0', 'two check-ins refused once each are two in a row on the login');
+	perform pg_temp.base_assert(v @> '{"times":2}', v::text);
+end $$;
+rollback to savepoint in_a_row;
+
+savepoint same_name;
+do $$
+declare v jsonb; v_other uuid := extensions.gen_random_uuid(); v_routine uuid := extensions.gen_random_uuid();
+begin
+	update public.qorpera_cloud_routines set provider_refused_since = provider_refused_since - interval '25 hours' where id = (pg_temp.say_pulse()).routine_id;
+	perform pg_temp.say_run(true);
+	set local session_replication_role = replica;
+	insert into public.qorpera_profiles select (jsonb_populate_record(company, jsonb_build_object('id', v_other))).* from public.qorpera_profiles as company
+	where company.id = pg_temp.clp_company();
+	insert into public.qorpera_profile_members select (jsonb_populate_record(member, jsonb_build_object('profile_id', v_other))).*
+	from public.qorpera_profile_members as member where member.profile_id = pg_temp.clp_company() and member.user_id = pg_temp.clp_owner();
+	insert into public.qorpera_cloud_routines select (jsonb_populate_record(routine, jsonb_build_object('id', v_routine, 'profile_id', v_other))).*
+	from public.qorpera_cloud_routines as routine where routine.id = (pg_temp.say_pulse()).routine_id;
+	insert into public.qorpera_surface_automations select (jsonb_populate_record(pg_temp.say_pulse(), jsonb_build_object('id', extensions.gen_random_uuid(),
+		'profile_id', v_other, 'routine_id', v_routine))).*;
+	set local session_replication_role = origin;
+	v := pg_temp.mail_one('0', 'one mail');
+	perform pg_temp.base_assert(v -> 'stopped' = '["Folder runtime base", "Folder runtime base"]', 'two companies of one name are two: ' || v::text);
+end $$;
+rollback to savepoint same_name;
 
 savepoint settled;
 do $$
@@ -302,6 +371,7 @@ begin
 	delete from public.qorpera_wake_occurrences where run_id = v_run;
 	update public.qorpera_runner_jobs set finished_at = clock_timestamp() where run_id = v_run;
 	set local session_replication_role = origin;
+	insert into public.qorpera_login_outcomes(login, owner_user_id, refusal, at) values (pg_temp.cwf_one(), pg_temp.clp_owner(), null, clock_timestamp());
 	perform pg_temp.base_assert(pg_temp.say() @> '[{"trouble":"refused","model":"claude-opus-5-6"}]', 'the check-in is still stopped: ' || pg_temp.say()::text);
 	perform pg_temp.mail_none('0', 'but the model has answered elsewhere on the login since, so the mail would not be true');
 	set local session_replication_role = replica;

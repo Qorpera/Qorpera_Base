@@ -41,7 +41,7 @@ export interface WebLoginTroubles {
 		login: NamedLogin,
 		signal?: AbortSignal,
 	): Promise<{ readonly troubles: readonly LoginTrouble[]; readonly continued: readonly string[] }>;
-	tellLanguage(language: "en" | "da"): Promise<void>;
+	tellLanguage(language: "en" | "da"): Promise<boolean>;
 	leaveOff(
 		automationIds: readonly string[],
 		login: string | null,
@@ -157,8 +157,13 @@ export function createWebLoginTroubles(
 				);
 			return left;
 		},
-		tellLanguage: async (language) => {
-			await rpc("qorpera_tell_app_language", { p_language: language });
-		},
+		tellLanguage: (language) =>
+			rpc("qorpera_tell_app_language", { p_language: language }).then(
+				() => true,
+				(error: unknown) => {
+					if (error instanceof CloudRpcError && error.missing) return false;
+					throw error;
+				},
+			),
 	};
 }

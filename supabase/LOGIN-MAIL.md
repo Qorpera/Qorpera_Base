@@ -8,17 +8,19 @@ When a login is refused, signed out or used up, check-ins stop. Its owner sees o
 
 - Only to the login's owner, at their account's confirmed address, in the language their app last had (English until
   the app has told it).
-- Refused: from the second time in a row. Signed out: at once. Used up: only when the reset is more than a day away.
+- Refused: from the second time in a row on the login, whichever of its check-ins met it. Signed out: at
+  once. Used up: only when the reset is more than a day away.
 - At most one for each login a day. At most two for one trouble of a login (its kind, and the model when one is
   refused) since that login last worked or was signed in afresh, and never less than three days apart, also when it
-  worked in between.
+  worked in between. Both the day and the three days run from a mail's last try.
 - "Worked" is a good run of the login. For a sign-out it is one in a company where it is signed out now, for a refused
   model one with that model: a login that works elsewhere all day does not begin the count again.
 - Nothing after "Leave them off" (or "Hide until one stops", until one stops), nothing once the login works again,
   nothing about a refused model that has answered on the login after the check-in's last run, and nothing for a login no
   check-in needs. This is as it stands when the mail is handed to `login-mail`, seconds before it is sent.
 
-The mail has the words of the line, the companies' names in the body only, and one link to the app. It changes nothing, and holds no key, token or id.
+The mail has the words of the line, the companies' names in the body only, and one link to the app. It changes
+nothing, and holds no key, token or id.
 
 ## Switch
 
@@ -28,8 +30,8 @@ Off by default. An operator turns it on:
 update public.qorpera_login_mail_settings set enabled = true, updated_at = clock_timestamp();
 ```
 
-What stands still at that moment is mailed within ten minutes. The same line with `false` stops it, also for a mail
-that was to be tried again.
+What stands still at that moment is mailed from the next tick on, ten mails every ten minutes. The same
+line with `false` stops it, also for a mail that was to be tried again.
 
 ## Sending
 
@@ -38,6 +40,8 @@ that was to be tried again.
   row is made when `login-mail` takes the mail, so a function that is down leaves none.
 - The function needs `RESEND_API_KEY`, `QORPERA_INVITE_FROM` and `QORPERA_APP_URL`. Deploy it with JWT verification
   disabled, as `config.toml` says. It takes only the platform's secret key.
+- `login-mail` takes ten mails at most and looks for eight seconds at most, at the owners in a new order each time, so
+  that a long list is reached over several ticks. A mail it had no time to send is tried again as one that was refused.
 - A mail is tried again under the same idempotency key every ten minutes for an hour at most, while its trouble stands.
 - A mail counts as one of the two unless the sender clearly said no every time (HTTP 4xx except 408 and 409, or 503).
   No answer, a timeout or any other 5xx counts, since the mail may have gone out. One that was refused counts for that

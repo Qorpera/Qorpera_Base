@@ -201,7 +201,9 @@ export function parseLoginMails(value: unknown): {
 function sentences(job: LoginMailJob): { readonly first: string; readonly rest: string } {
 	const say = WORDS[job.language];
 	const listed = (all: readonly string[], words: (names: string) => string): string | false => {
-		const shown = all.filter((name) => !LOOKS_LIKE_AN_ADDRESS.test(name.normalize("NFKC"))).slice(0, NAMES_SHOWN);
+		const shown = all
+			.filter((name) => !LOOKS_LIKE_AN_ADDRESS.test(name.normalize("NFKC").replace(/[\p{Cf}\p{DI}]/gu, "")))
+			.slice(0, NAMES_SHOWN);
 		if (shown.length === 0) return false;
 		const joined = shown.join(", ");
 		return words(all.length > shown.length ? say.more(joined, all.length - shown.length) : joined);
@@ -291,8 +293,10 @@ export async function sendLoginMails(
 	for (const lease of claimed.unusable) await finish(lease, { error: "The mail could not be read", retryable: false, refused: true });
 	for (const [index, job] of claimed.jobs.entries()) {
 		if (now() >= deadline) {
-			result.deferred = claimed.jobs.length - index;
-			break;
+			result.deferred += 1;
+			const later: ResendAnswer = { error: "There was no time to send it", retryable: true, refused: true };
+			await store.finish(job, later).catch(() => undefined);
+			continue;
 		}
 		if (index > 0 && options.paceMs > 0) await new Promise<void>((resolve) => setTimeout(resolve, options.paceMs));
 		let answer: ResendAnswer;

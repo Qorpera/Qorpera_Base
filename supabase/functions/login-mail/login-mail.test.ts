@@ -85,12 +85,16 @@ describe("the names in it", () => {
 		}
 	});
 	it("are left out when they look like an address, and still counted", () => {
-		for (const name of ["Go to example.com", "x@y.test", "https://x", "WWW.x", "example\uff0ecom", "example\u3002com", "10.0.0.1"]) {
+		for (const name of ["Go to example.com", "x@y.test", "https://x", "WWW.x", "evil\u200b.com", "evil.c\u00adom", "evil\u034f.com", "\u202emoc.live", "example\uff0ecom", "example\u3002com", "10.0.0.1"]) {
 			const { subject, text } = mail({ stopped: [name, "Alfa"], next: [name] });
 			assert.equal(subject, "2 companies have stopped: ChatGPT refuses your login");
 			assert.ok(text.includes("Stopped: Alfa and 1 more.") && !text.includes("Next to stop") && !text.includes(name), name);
 		}
 		assert.match(mail({ stopped: ["Dekk A/S", "J. Holm & Co.", "No. 5"] }).text, /Stopped: Dekk A\/S, J\. Holm & Co\., No\. 5\./);
+	});
+	it("carry nothing that is not seen, and are each counted when two are alike", () => {
+		const { text } = mail({ stopped: ["Ho\u200blm\u202e", "Holm", "Kr\u00adea 👨\u200d👩\u200d👧"], next: [] });
+		assert.ok(text.startsWith("3 companies have stopped") && text.includes("Stopped: Holm, Holm, Krea 👨\u200d👩\u200d👧."), text);
 	});
 	it("come after the tense the app uses", () => {
 		assert.equal(mail({ stopped: [] }).subject, "ChatGPT refused your login");
@@ -164,7 +168,11 @@ describe("sending them", () => {
 		let clock = 0;
 		const slow = made([{ messageId: "m1" }]);
 		const result = await slow.run([row(), row({ mail_id: id(3) })], { now: () => (clock += 600) });
-		assert.deepEqual([result.sent, result.deferred], [1, 1]);
+		assert.deepEqual([result.sent, result.deferred, slow.sent.length], [1, 1, 1]);
+		assert.deepEqual(slow.finished[1], {
+			lease: id(3),
+			answer: { error: "There was no time to send it", retryable: true, refused: true },
+		});
 		const lost = await made([{ messageId: "m1" }]).run([row()], { lost: true });
 		assert.deepEqual([lost.sent, lost.unrecorded], [0, 1]);
 	});
