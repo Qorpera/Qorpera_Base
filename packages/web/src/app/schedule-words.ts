@@ -1,3 +1,4 @@
+import { formatPresentationDate } from "../ui/dom.ts";
 import { phrase, presentationLocale, t, timeZoneOption } from "../ui/preferences.ts";
 
 export const SCHEDULE_PRESETS: readonly string[] = [
@@ -27,5 +28,17 @@ export function nextRunWords(iso: string | null | undefined, now = new Date()): 
 			minute: "2-digit",
 			...timeZoneOption(),
 		}),
+	});
+}
+
+export function utcTimeNote(schedule: string, now = new Date()): string {
+	const time = /([01]?\d|2[0-3]):([0-5]\d)/.exec(schedule);
+	if (!time) return "";
+	const at = new Date(now);
+	at.setUTCHours(Number(time[1]), Number(time[2]), 0, 0);
+	if (formatPresentationDate(at, "time", "en") === formatPresentationDate(at, "time", "en", "UTC")) return "";
+	return t("The time in the schedule is UTC: today {time} is {here} where you are.", {
+		time: time[0],
+		here: formatPresentationDate(at, "time"),
 	});
 }

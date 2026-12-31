@@ -1,7 +1,13 @@
 // @vitest-environment jsdom
 import type { SurfaceAutomationSummary } from "@qorpera/contracts";
 import { afterEach, expect, it, vi } from "vitest";
-import { nextRunWords, SCHEDULE_PRESETS, scheduleStored, scheduleWords } from "../src/app/schedule-words.ts";
+import {
+	nextRunWords,
+	SCHEDULE_PRESETS,
+	scheduleStored,
+	scheduleWords,
+	utcTimeNote,
+} from "../src/app/schedule-words.ts";
 import { openScheduleAgentSheet } from "../src/app/views/surface-migration-sheet.ts";
 import { setLanguagePreference, setTimeZonePreference, t } from "../src/ui/preferences.ts";
 import { id, settle } from "./fixtures.ts";
@@ -70,6 +76,74 @@ it("names the day it is where the member is, and no run that is not to come", ()
 	expect(nextRunWords("2027-01-11T02:00:00Z", now)).toContain("søndag 10. januar");
 	expect(nextRunWords("2027-01-11T02:00:00Z", new Date("2027-01-11T02:00:00Z"))).toBe("");
 	expect([nextRunWords(null), nextRunWords(undefined), nextRunWords("no")]).toEqual(["", "", ""]);
+});
+
+it("says what a time in UTC is for the member today, and nothing where it is the same", () => {
+	setTimeZonePreference("Europe/Copenhagen");
+	setLanguagePreference("en");
+	const winter = new Date("2027-01-11T12:00:00Z");
+	const summer = new Date("2027-07-11T12:00:00Z");
+	expect(utcTimeNote("Every Monday · 09:00", winter).replaceAll("\u202f", " ")).toBe(
+		"The time in the schedule is UTC: today 09:00 is 10:00 AM where you are.",
+	);
+	setLanguagePreference("da");
+	expect(utcTimeNote("Hver mandag · 09:00", winter)).toBe(
+		"Tiden i tidsplanen er UTC: i dag svarer 09:00 til 10.00 hos dig.",
+	);
+	expect(utcTimeNote("Hver dag · 23:30", summer)).toContain("23:30 til 01.30");
+	expect(utcTimeNote("Every hour", winter)).toBe("");
+	setTimeZonePreference("Europe/London");
+	expect(utcTimeNote("Every day · 09:00", winter)).toBe("");
+	expect(utcTimeNote("Every day · 09:00", summer)).toContain("09:00 til 10.00");
+	setTimeZonePreference("UTC");
+	expect(utcTimeNote("Every day · 09:00", summer)).toBe("");
+});
+
+it("hides the next run once the schedule is another, also when the words look the same", async () => {
+	setLanguagePreference("da");
+	setTimeZonePreference("Europe/Copenhagen");
+	HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) {
+		this.open = true;
+	};
+	const store = storeWith(fakeClient());
+	const open = (existing?: SurfaceAutomationSummary) => {
+		document.body.replaceChildren();
+		openScheduleAgentSheet(store, existing);
+		const sheet = document.querySelector<HTMLElement>(".surface-schedule-sheet")!;
+		const [next, note] = sheet.querySelectorAll<HTMLElement>(".surface-schedule-next");
+		const field = sheet.querySelectorAll<HTMLInputElement>("input.surface-create-input")[1]!;
+		return {
+			next: next!,
+			note: note!,
+			type: (words: string) => {
+				field.value = words;
+				field.dispatchEvent(new Event("input"));
+			},
+			press: (words: string) =>
+				[...sheet.querySelectorAll<HTMLButtonElement>(".surface-schedule-pill")]
+					.find((pill) => pill.textContent === words)!
+					.click(),
+		};
+	};
+	const english = open(automation);
+	expect(english.next.hidden).toBe(false);
+	expect(english.note.textContent).toContain("svarer 09:00 til");
+	english.type("Hver morgen · 08:00");
+	expect(english.next.hidden).toBe(true);
+	expect(english.note.textContent).toContain("svarer 08:00 til");
+	english.type("Hver morgen · 09:00");
+	expect(english.next.hidden).toBe(false);
+	english.press("Hver time");
+	expect(english.next.hidden).toBe(true);
+	expect(english.note.textContent).toBe("");
+	const danish = open({ ...automation, scheduleSummary: "Hver time" });
+	expect(danish.next.hidden).toBe(false);
+	danish.press("Hver time");
+	expect(danish.next.hidden).toBe(true);
+	const made = open();
+	expect(made.next.textContent).toBe("");
+	expect(made.note.textContent).toContain("svarer 09:00 til");
+	store.dispose();
 });
 
 it("changes a schedule from a Danish button, and shows when it runs next", async () => {

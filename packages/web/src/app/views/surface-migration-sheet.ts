@@ -11,7 +11,7 @@ import {
 	surfaceFigureChoices,
 	surfaceFigureIcon,
 } from "../../ui/surface-figure.ts";
-import { nextRunWords, SCHEDULE_PRESETS, scheduleStored, scheduleWords } from "../schedule-words.ts";
+import { nextRunWords, SCHEDULE_PRESETS, scheduleStored, scheduleWords, utcTimeNote } from "../schedule-words.ts";
 import { automationClosedByClaude, automationOffForKey, automationOffOnKey, offKeyNote } from "../surface-claude.ts";
 import { type SurfaceKind, surfaceKindFigure, surfaceKindSubtitle } from "../surface-kinds.ts";
 import { type AutomationLogin, migrationPending, type SurfacesStore } from "../surfaces-store.ts";
@@ -669,14 +669,22 @@ export function openScheduleAgentSheet(
 					type: "button",
 					class: "surface-schedule-pill",
 					onclick: () => {
-						if (!scheduleInput.disabled) scheduleInput.value = label;
+						if (scheduleInput.disabled) return;
+						scheduleInput.value = label;
+						showSchedule();
 					},
 				},
 				label,
 			);
 		}),
 	);
-	const next = existing?.enabled ? nextRunWords(existing.nextRunAt) : "";
+	const nextRun = h("span", { class: "surface-schedule-next" }, existing?.enabled && nextRunWords(existing.nextRunAt));
+	const utcNote = h("span", { class: "surface-schedule-next" }, utcTimeNote(scheduleInput.value));
+	const showSchedule = () => {
+		nextRun.hidden = scheduleStored(scheduleInput.value) !== existing?.scheduleSummary;
+		utcNote.textContent = utcTimeNote(scheduleInput.value);
+	};
+	scheduleInput.addEventListener("input", showSchedule);
 	const surfaces = store.state.surfaces.filter((surface) => surface.status === "active");
 	const targetSelect = h(
 		"select",
@@ -780,7 +788,8 @@ export function openScheduleAgentSheet(
 			{ class: "surface-create-field" },
 			h("span", null, t("Schedule")),
 			scheduleInput,
-			next ? h("span", { class: "surface-schedule-next" }, next) : null,
+			nextRun,
+			utcNote,
 			presets,
 		),
 		h("label", { class: "surface-create-field" }, h("span", null, t("Where results go")), targetSelect),
