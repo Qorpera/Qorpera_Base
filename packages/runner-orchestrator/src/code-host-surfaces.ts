@@ -333,6 +333,46 @@ async function diffPathsBetween(run: Run, fromSha: string, toSha: string, errorC
 	return out.toString("utf8").split("\0").filter(Boolean);
 }
 
+export interface TreeDifference {
+	readonly path: string;
+	readonly status: string;
+	readonly oldMode: string;
+	readonly newMode: string;
+}
+
+export async function readTreeDifferences(
+	job: CodeHostJob,
+	input: { readonly repository: CloudCodingRepository; readonly fromSha: string; readonly toSha: string },
+): Promise<readonly TreeDifference[]> {
+	const repository = keptRepositoryOf(input.repository);
+	const range = [assertSha(input.fromSha), assertSha(input.toSha)];
+	return withJob(job, repository, async (run) => {
+		await prepareKeptBaseSha(run, { readOnly: true, skipMainRef: true });
+		const fields = (
+			await run.gitOk(
+				run.repo,
+				["diff-tree", "-r", "--raw", "--no-renames", "--no-commit-id", "-z", ...range],
+				"CODE_HOST_PREVIEW_FAILED",
+				{ maximumOutputBytes: MAX_READ },
+			)
+		)
+			.toString("utf8")
+			.split("\0");
+		const differences: TreeDifference[] = [];
+		for (let index = 0; index + 1 < fields.length; index += 2) {
+			const found = /^:(\d{6}) (\d{6}) [0-9a-f]+ [0-9a-f]+ ([A-Z])/.exec(fields[index] ?? "");
+			if (!found) throw new CodeHostJobFailure("CODE_HOST_PREVIEW_FAILED", "unreadable tree difference");
+			differences.push({
+				path: fields[index + 1] ?? "",
+				status: found[3] ?? "",
+				oldMode: found[1] ?? "",
+				newMode: found[2] ?? "",
+			});
+		}
+		return differences;
+	});
+}
+
 export interface RestoreSurfaceHistoryCommitInput {
 	readonly repository: CloudCodingRepository;
 	readonly fromSha?: string;

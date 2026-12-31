@@ -161,3 +161,29 @@ Presence is kept per account, not per company: a founder who uses the app for on
 
 Deploy: the migration alone, with any runtime. To turn this off, let `qorpera_surface_company_paused` ask
 `qorpera_company_execution_paused` only.
+
+## 7. A few words on a live website go out without a yes (off by default)
+
+Status: source and SQL tests 1485 and 1486 (migration `20261001008000_small_website_changes.sql`). Not live.
+
+An operator names a company: `insert into public.qorpera_small_change_companies(profile_id) values (...)`. `per_day` is 3 for
+each site, 5 at most. What a session stores about waiting for a yes (`applies_directly`) is never changed: the decision is made
+at the end, from the change itself, and kept in `qorpera_small_changes` and as a line in the session.
+
+1. A session the company started by itself ends on a website that is live, up to date and served by Qorpera. A job in the
+   code-host worker reads the change from git and judges it (`surface-small-change.ts`): only words in ordinary text on at most
+   two existing pages, at most 40 words in 3 places. Everything else waits, with a reason.
+2. The run that reviews finished sessions looks at the words and the whole page before and after. It can only stop the change.
+3. The database checks everything again, lands the change on the commit that was judged, and publishes. The worker publishes only
+   the exact site that was judged, so nothing else comes out with it.
+
+A member sees each one in the website panel with Undo beside it. Undo takes the change out of the code and publishes again; if
+approved work waits unpublished, the page before is published instead, so that work stays where it is. One undo puts the site back
+to asking until a member switches it on again. Switching off counts for all the company's websites, and only an owner switches it
+back on after that.
+
+`auto_publish` is another question: whether a change goes live at once after a yes. With it off, approved work waits for Publish,
+and no small change goes out while such work waits.
+
+Deploy: the migration, then the code-host worker, the runtime and the web app; name a company last. A worker or a runtime without
+this lets nothing out. To stop it, set `off_at` or delete the company's row.

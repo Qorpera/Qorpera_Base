@@ -184,6 +184,8 @@ export type SurfacesClient = Pick<
 			| "cancelSurfaceSessionTurn"
 			| "getSurfaceSessionArtifact"
 			| "stepSurfaceHistory"
+			| "setSmallChanges"
+			| "undoSmallChange"
 		>
 	>;
 
@@ -7772,6 +7774,29 @@ export class SurfacesStore {
 		);
 		if (!surface) return false;
 		this.#putSurface(surface);
+		return true;
+	}
+
+	async setSmallChanges(surfaceId: string, on: boolean): Promise<boolean> {
+		const surface = await this.#run(`small:${surfaceId}`, async (client) => {
+			if (!client.setSmallChanges) throw new Error(this.#options.unavailableMessage);
+			return await client.setSmallChanges(surfaceId, on);
+		});
+		if (!surface) return false;
+		this.#putSurface(surface);
+		return true;
+	}
+
+	async undoSmallChange(session: SurfaceSession): Promise<boolean> {
+		const id = session.smallChange?.id;
+		if (!id) return false;
+		const undone = await this.#run(`undo:${id}`, async (client) => {
+			if (!client.undoSmallChange) throw new Error(this.#options.unavailableMessage);
+			return await client.undoSmallChange(id);
+		});
+		if (!undone) return false;
+		await this.refreshWorkspace(session.surfaceId);
+		void this.refreshSurfaces();
 		return true;
 	}
 

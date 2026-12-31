@@ -1236,6 +1236,17 @@ Off for every company until an operator names it. It shows a number and changes 
   answers the same, reckoned at once; a null share takes it away. Refusals: 42501 (not the caller's login, not an editor,
   or not open here), 22023 (not 0 to 100), 23514 (more than `freePercent`, which is in the error's detail).
 
+### Small website changes (20261001008000)
+
+- A surface has `smallChanges: {on, held} | null`; null where the company is not named or the surface is not a website served by
+  Qorpera. `held`: one was undone here, so everything waits until a member switches it on.
+- A session has `smallChange: {id, state, canUndo, problem, publishedAt, undoneAt} | null`. `state` is `publishing`,
+  `published`, `undoing` or `undone`. `problem` says why an undo failed.
+- `qorpera_undo_small_change(p_small_change_id)` answers the session; a second call changes nothing. Refusals: 42501, 55000 (not
+  live, another update runs, or approved work that is not live stands on top).
+- `qorpera_set_small_changes(p_surface_id, p_on)` answers the surface. Off counts for all the company's websites. Refusals: 42501
+  (a viewer, or not an owner once it is off), 55000 (not set up).
+
 ### A member's own Anthropic API key (20260930996000)
 
 Off until a release declares `claudeKeys` beside `claudeEngine`. A key is a Claude login of `kind: 'api_key'`.

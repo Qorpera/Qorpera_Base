@@ -312,6 +312,41 @@ describe("a surface's figure in the rail", () => {
 		store.dispose();
 	});
 
+	it("switches small wording changes off beside Auto-publish, only where an operator has named the company", async () => {
+		const words = "Small wording changes go live without asking";
+		const setSmallChanges = vi.fn(async () => summary({ smallChanges: { on: false, held: false } }));
+		const menuOf = async (shown: Parameters<typeof summary>[0]) => {
+			const store = storeWith(fakeClient({ listSurfaces: vi.fn(async () => [summary(shown)]), setSmallChanges }));
+			await store.load();
+			const rail = new SurfaceRail(store, COMPANY, new AbortController().signal);
+			document.body.append(rail.el);
+			rail.update("website");
+			rail.el
+				.querySelector<HTMLElement>('.rail-surface[data-surface-slug="website"]')!
+				.dispatchEvent(
+					new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 20, clientY: 20 }),
+				);
+			const items = [...document.querySelectorAll<HTMLElement>(".context-menu-item")];
+			return { store, item: items.find((item) => item.textContent?.includes(words)) };
+		};
+		const clear = () => {
+			for (const node of document.body.querySelectorAll(".context-menu")) node.remove();
+		};
+		const unnamed = await menuOf({});
+		expect(unnamed.item).toBeUndefined();
+		clear();
+		unnamed.store.dispose();
+
+		const { store, item } = await menuOf({ smallChanges: { on: true, held: false } });
+		expect(item?.getAttribute("aria-checked")).toBe("true");
+		item?.click();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		expect(setSmallChanges).toHaveBeenCalledExactlyOnceWith(SURFACE, false);
+		expect(store.state.surfaces[0]?.smallChanges?.on).toBe(false);
+		clear();
+		store.dispose();
+	});
+
 	it("opens the same menu from a long press, under the row from the keyboard, and leaves Shift+right-click to the browser", async () => {
 		const store = storeWith(fakeClient());
 		await store.load();

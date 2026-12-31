@@ -433,6 +433,16 @@ export class CloudSurfacesClient {
 		return parseSurfaceSummary(data, "surface");
 	}
 
+	async setSmallChanges(surfaceId: string, on: boolean, signal?: AbortSignal): Promise<SurfaceSummary> {
+		const data = await this.#rpc("qorpera_set_small_changes", { p_surface_id: surfaceId, p_on: on }, signal);
+		return parseSurfaceSummary(data, "surface");
+	}
+
+	async undoSmallChange(smallChangeId: string, signal?: AbortSignal): Promise<SurfaceSession> {
+		const data = await this.#rpc("qorpera_undo_small_change", { p_small_change_id: smallChangeId }, signal);
+		return sessionOf(data);
+	}
+
 	async setSurfaceFigure(surfaceId: string, figure: string, signal?: AbortSignal): Promise<SurfaceSummary> {
 		const data = await this.#rpc("qorpera_set_surface_figure", { p_surface_id: surfaceId, p_figure: figure }, signal);
 		return parseSurfaceSummary(data, "surface");

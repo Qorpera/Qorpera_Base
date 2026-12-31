@@ -5,6 +5,7 @@ import {
 	normalizeSurfaceRepositorySubpath,
 	type SurfaceExternalHostProvider,
 	type SurfacePublishTarget,
+	type SurfaceSession,
 	type SurfaceSummary,
 } from "@qorpera/contracts";
 import {
@@ -651,6 +652,10 @@ export class SurfaceSitePanel {
 					]
 				: null,
 			workspace?.activeSessions ?? null,
+			this.#aloneSessions(surface).map(({ smallChange }) => [
+				smallChange,
+				state.busy[`undo:${smallChange?.id}`] ?? false,
+			]),
 			workspace?.explorations ?? null,
 			this.#loaded?.entry ?? null,
 			this.#loaded?.state.edgeCnameTarget ?? null,
@@ -918,12 +923,79 @@ export class SurfaceSitePanel {
 			"div",
 			{ class: "surface-site-layers" },
 			this.#picker.notice(),
+			this.#publishedAlone(surface),
 			this.#includedChanges(surface, busy),
 			rows.length + proposalRows.length > 0
 				? h("div", { class: "surface-site-layer-list" }, ...rows, ...proposalRows)
 				: store.hasPendingWebsiteChanges(surface)
 					? null
 					: h("p", { class: "surface-site-empty" }, t("Ask for a change to preview it here.")),
+		);
+	}
+
+	#aloneSessions(surface: SurfaceSummary): SurfaceSession[] {
+		return (this.#host.store.workspace(surface.id)?.recentHistory ?? [])
+			.filter((session) => session.smallChange)
+			.slice(0, 5);
+	}
+
+	#publishedAlone(surface: SurfaceSummary): HTMLElement | null {
+		const store = this.#host.store;
+		const sessions = this.#aloneSessions(surface);
+		if (sessions.length === 0) return null;
+		const words = {
+			publishing: t("On its way out"),
+			published: t("Published without asking"),
+			undoing: t("Being undone"),
+			undone: t("Undone"),
+		};
+		return h(
+			"div",
+			{ class: "surface-site-review" },
+			h(
+				"div",
+				{ class: "surface-site-review-body" },
+				h(
+					"ul",
+					{ class: "surface-publish-changes" },
+					...sessions.map((session) => {
+						const small = session.smallChange!;
+						return h(
+							"li",
+							{ class: "surface-publish-change", "data-small-change": small.id },
+							h(
+								"div",
+								{ class: "surface-publish-change-top" },
+								h("strong", null, session.title),
+								small.state === "published"
+									? h(
+											"button",
+											{
+												type: "button",
+												class: "surface-publish-undo",
+												disabled:
+													!small.canUndo ||
+													Boolean(store.state.busy[`undo:${small.id}`]) ||
+													this.#host.canWrite?.() === false,
+												onClick: () => void store.undoSmallChange(session),
+											},
+											icon("reset"),
+											h("span", null, t("Undo")),
+										)
+									: null,
+							),
+							h("p", { class: "surface-publish-change-by" }, words[small.state]),
+							small.state === "published" && small.problem
+								? h(
+										"span",
+										{ class: "surface-site-problem", role: "alert" },
+										t("It could not be undone: {problem}", { problem: small.problem }),
+									)
+								: null,
+						);
+					}),
+				),
+			),
 		);
 	}
 
