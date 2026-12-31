@@ -2201,6 +2201,7 @@ export async function runMachineGuestDaemon(
 	let tail: Promise<unknown> = Promise.resolve();
 	const ws = new Map<string, Set<() => void>>();
 	const wd = new Set<string>();
+	const unwatched = new Set<string>();
 	let off = 0;
 	let fsw: FSWatcher | undefined;
 	let tm: NodeJS.Timeout | undefined;
@@ -2237,6 +2238,7 @@ export async function runMachineGuestDaemon(
 		again = rd;
 		if (rd || closed) return;
 		rd = true;
+		let more = false;
 		try {
 			const raw = await missing(async () => {
 				const fh = await open(roots(p).relaysEnded, constants.O_RDONLY | constants.O_NOFOLLOW);
@@ -2245,6 +2247,7 @@ export async function runMachineGuestDaemon(
 					if (st.size < off) off = 0;
 					if (st.size <= off) return "";
 					const b = Buffer.alloc(Math.min(st.size - off, 262144));
+					more = st.size - off > b.length;
 					const { bytesRead } = await fh.read(b, 0, b.length, off);
 					return b.subarray(0, bytesRead).toString("utf8");
 				} finally {
@@ -2256,6 +2259,7 @@ export async function runMachineGuestDaemon(
 			if (nl < 0) return;
 			const done = raw.slice(0, nl + 1);
 			off += Buffer.byteLength(done);
+			if (more) again = true;
 			for (const l of done.split("\n")) {
 				const [lb, cid] = l.split(" ");
 				if (!cid || !UUID.test(cid) || (boot && lb !== boot)) continue;
@@ -2265,6 +2269,10 @@ export async function runMachineGuestDaemon(
 					for (const fn of s) fn();
 				}
 				if (wd.delete(cid)) void checkEnd(cid, 4);
+				else {
+					unwatched.add(cid);
+					if (unwatched.size > 256) unwatched.delete(unwatched.values().next().value!);
+				}
 				if (hasCmdExec(p) && existsSync(commandPaths(p, cid).completion))
 					void ctl(p, ["stop", commandPaths(p, cid).unit]).catch(() => undefined);
 			}
@@ -2290,11 +2298,6 @@ export async function runMachineGuestDaemon(
 		}
 	};
 
-	const look = async (cid: string): Promise<void> => {
-		const r = await readMachineCommand(cid, {}, p);
-		if (TERMINAL.has(r.state) && wd.delete(cid)) emitEnd(cid, r.state, r.exitCode);
-	};
-
 	const arm = (): void => {
 		if (tm || closed || !wd.size) return;
 		tm = setInterval(() => {
@@ -2304,10 +2307,15 @@ export async function runMachineGuestDaemon(
 				return;
 			}
 			void readEnded();
-			for (const cid of [...wd])
-				void look(cid).catch(() => {
-					wd.delete(cid);
-				});
+			for (const cid of [...wd]) {
+				void readMachineCommand(cid, {}, p)
+					.then((r) => {
+						if (TERMINAL.has(r.state) && wd.delete(cid)) emitEnd(cid, r.state, r.exitCode);
+					})
+					.catch(() => {
+						wd.delete(cid);
+					});
+			}
 		}, 5000);
 		tm.unref();
 	};
@@ -2345,10 +2353,10 @@ export async function runMachineGuestDaemon(
 		},
 		watch: (id: string): void => {
 			if (closed || wd.size >= 64) return;
-			wd.add(id);
 			watchDir();
+			if (unwatched.delete(id)) void checkEnd(id, 4);
+			else wd.add(id);
 			void readEnded();
-			void look(id).catch(() => undefined);
 			arm();
 		},
 	};

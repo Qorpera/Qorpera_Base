@@ -1608,8 +1608,11 @@ describe("managed app supervision, rolling NDJSON logs, and crash summaries", ()
 		await prepareMachineGuest(m.machineId, 1, m.ports);
 		await refreshMachineLease(900_000, m.ports);
 		const bootId = await m.ports.bootId!();
-		const line = (commandId: string) =>
-			appendFile(join(m.root, "run", "relays-ended.log"), `${bootId} ${commandId} 1234\n`);
+		const line = async (commandId: string, times = 1) => {
+			const text = `${bootId} ${commandId} 1234\n`.repeat(times);
+			await appendFile(join(m.root, "run", "relays-ended.log"), text);
+			return text.length;
+		};
 		const stdin = new PassThrough();
 		const stdout = new PassThrough();
 		let said = "";
@@ -1701,40 +1704,61 @@ describe("managed app supervision, rolling NDJSON logs, and crash summaries", ()
 		}
 	});
 
-	it("says a command's end at once that is read before the command is watched", async () => {
-		const d = await listening();
-		const [first] = await d.start(1);
-		await d.seen(() => expect(d.frames("reply")).toHaveLength(1));
-		const later = randomUUID();
-		let readBy = (_commandId: string): void => {};
-		d.onRead(async (text) => {
-			for (const commandId of [quick, later]) if (commandId && text.includes(commandId)) readBy(commandId);
-		});
-		const isRead = (commandId: string) =>
-			new Promise<void>((resolve) => {
-				readBy = (seen) => {
-					if (seen === commandId) resolve();
-				};
+	for (const order of ["before", "after"] as const)
+		it(`says a command's end at once that is read before the command is watched, its unit gone ${order} the daemon asks`, async () => {
+			const d = await listening();
+			const [first] = await d.start(1);
+			await d.seen(() => expect(d.frames("reply")).toHaveLength(1));
+			const later = randomUUID();
+			let quick = "";
+			let readBy = (_commandId: string): void => {};
+			d.onRead(async (text) => {
+				for (const commandId of [quick, later]) if (commandId && text.includes(commandId)) readBy(commandId);
 			});
-		const ask = d.m.system.getMockImplementation()!;
-		let quick = "";
-		d.m.system.mockImplementation(async (executable, args) => {
-			const answer = await ask(executable, args);
-			const unit = args.find((arg) => arg.startsWith("qorpera-machine-command-"));
-			if (args[0] !== "show" || quick || !unit || unit.includes(first)) return answer;
-			quick = unit.slice("qorpera-machine-command-".length, -".service".length);
-			for (const commandId of [quick, later]) {
-				const read = isRead(commandId);
-				await (commandId === quick ? d.end(commandId) : d.line(commandId));
+			const lineRead = async (commandId: string) => {
+				const read = new Promise<void>((resolve) => {
+					readBy = (seen) => {
+						if (seen === commandId) resolve();
+					};
+				});
+				await d.line(commandId);
 				await read;
+			};
+			const ask = d.m.system.getMockImplementation()!;
+			let asked = 0;
+			d.m.system.mockImplementation(async (executable, args) => {
+				const answer = await ask(executable, args);
+				const unit = args.find((arg) => arg.startsWith("qorpera-machine-command-"));
+				if (args[0] !== "show" || !unit || unit.includes(first)) return answer;
+				asked++;
+				if (asked === 1) {
+					quick = unit.slice("qorpera-machine-command-".length, -".service".length);
+					if (order === "before") d.m.exit(quick, 0);
+					await lineRead(quick);
+					await lineRead(later);
+				}
+				if (order === "after" && asked === 2) d.m.exit(quick, 0);
+				return answer;
+			});
+			try {
+				const [command] = await d.start(1);
+				await d.seen(() => expect(d.frames("event")).toMatchObject([succeeded(command)]));
+				expect(quick).toBe(command);
+				expect(d.frames("reply").at(-1)).toMatchObject({ id: command, result: { state: "running" } });
+			} finally {
+				await d.stop();
 			}
-			return answer;
 		});
+
+	it("says a command's end at once behind more ended commands than one read holds", async () => {
+		const d = await listening();
+		const old = await d.line(randomUUID(), 40_000);
+		expect(old).toBeGreaterThan(12 * 262_144);
+		const [command] = await d.start(1);
+		await d.seen(() => expect(d.frames("reply")).toHaveLength(1));
 		try {
-			const [command] = await d.start(1);
+			await d.end(command);
 			await d.seen(() => expect(d.frames("event")).toMatchObject([succeeded(command)]));
-			expect(quick).toBe(command);
-			expect(d.frames("reply").at(-1)).toMatchObject({ id: command, result: { state: "running" } });
 		} finally {
 			await d.stop();
 		}
