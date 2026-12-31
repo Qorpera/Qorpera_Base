@@ -514,9 +514,7 @@ declare
 		array['public.qorpera_places_used(uuid,uuid,timestamptz)',
 			E'session.state in (''running'', ''reconciling_running'')\n',
 			E'(session.state in (''running'', ''reconciling_running'')\n'
-			|| E'\t\t\t\tor session.state = ''queued'' and session.tries_session_id is not null)\n'],
-		array['public.qorpera_record_runtime_observation(uuid,jsonb)',
-			$old$'manage_mission',$old$, $new$'manage_mission','to_prove',$new$]];
+			|| E'\t\t\t\tor session.state = ''queued'' and session.tries_session_id is not null)\n']];
 	v_definition text;
 	v_count integer;
 begin
@@ -528,3 +526,16 @@ begin
 		execute replace(v_definition, v_patches[v_i][2], v_patches[v_i][3]);
 	end loop;
 end $$;
+
+create function pg_temp.wmt_patch(p_function regprocedure, p_pair text[]) returns void language plpgsql as $$
+declare v_definition text := pg_get_functiondef(p_function);
+begin
+	if (length(v_definition) - length(replace(v_definition, p_pair[1], ''))) / length(p_pair[1]) <> 1 then
+		raise exception '20261001005000 anchor differs in %', p_function; end if;
+	execute replace(v_definition, p_pair[1], p_pair[2]);
+end $$;
+
+select pg_temp.wmt_patch(
+	'public.qorpera_record_runtime_observation(uuid,jsonb)'::regprocedure,
+	array[$old$'manage_mission',$old$, $new$'manage_mission','to_prove',$new$]
+);
