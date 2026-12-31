@@ -173,7 +173,7 @@ company: its places. In a named company the pass that starts Interface work also
 |---|---|
 | Look | A place is free and no work waits for it: `cofounder-pulse` comes now. Its message says how many places are free, what goes on in the whole company and where finished work waits |
 | Gate | Work the company starts itself waits as `queued` until a place is free, oldest first: single sessions, mission tasks, Scheduled Agents, an agent's own follow-up. A company-wide check-in that is due waits too |
-| Never held back | A member's sessions and replies, what a member asks for in a chat, chats, and the reconciling of approved work |
+| Never held back | A member's sessions and replies, what a member asks for in a chat, also as a mission and also its tasks that begin later, chats, and the reconciling of approved work |
 | In use | Interface sessions at work and every other run on that login in the company, chats and the check-in included. So members' work takes places from the company's own, and can bring the number above the room |
 
 The report a session sends when it ends wakes the Co-Founder as before. It takes the place the session left.
@@ -214,7 +214,9 @@ failed. One session that ends well sets the failures back, one that starts sets 
 ### 7.3 Finished work that waits
 
 An interface where `finished_limit` sessions (5) are ready with changes that wait for a member gets no new session. The
-directions of one exploration count as one. A session already begun there may be revised. New work for it stays queued and
+directions of one exploration count as one. So do the tracks of a mission, and only when the mission is ready to approve:
+until then nobody can approve them, and holding its last task would hold the mission for good. A session already begun
+there may be revised. New work for it stays queued and
 starts when a member has answered. The founder has not decided the number:
 
 ```sql
@@ -242,5 +244,9 @@ Step 2 works when `percent` is at least 80 over two days, or the rest is `left_e
 
 * A ChatGPT plan is not filled. Work the company starts there is paid by the login of the member who founded it, which can
   be another than the check-in's owner.
-* Routines and todo workers take places and are not held back by this.
+* Routines, todo workers, and the runs in which an agent answers a report or a conversation take places and are not held
+  back by this.
+* `qorpera_run_waits_for_place(run, at)` answers whether a run that is started again after a failure has to wait: true for
+  the company's own work on the filled plan while no place is free. Nothing here asks it; it is for what starts lost work
+  again.
 * The five-hour window of a plan is not part of the room. When it is full, work waits at the limit as before.

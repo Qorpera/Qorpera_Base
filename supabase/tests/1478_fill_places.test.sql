@@ -74,6 +74,33 @@ create function pg_temp.fp_count(p_kind text) returns bigint language sql as $$
 	select count(*) from public.qorpera_fill_places_log where profile_id = pg_temp.clp_company() and kind = p_kind
 $$;
 
+create function pg_temp.fp_mission(p_run jsonb, p_title text, p_tasks integer, p_extra jsonb default '[]') returns uuid language sql as $$
+	select (pg_temp.cis_host(p_run, 'qorpera_native_mission_create', jsonb_build_object('p_title', p_title, 'p_goal', p_title,
+		'p_tasks', (select jsonb_agg(jsonb_build_object('taskKey', 't' || n, 'surfaceId', pg_temp.cis('shop'), 'title', p_title || n,
+			'prompt', p_title || n, 'reviewPolicy', 'none')) from generate_series(1, p_tasks) as n) || p_extra)) ->> 'id')::uuid
+$$;
+create function pg_temp.fp_mission_state(p_mission uuid) returns text language sql as $$
+	select status from public.qorpera_missions where id = p_mission
+$$;
+create function pg_temp.fp_track_over(p_session uuid) returns void language plpgsql as $$
+begin
+	insert into public.qorpera_surface_changes(profile_id, surface_id, session_id, seq, title, kind, status, head_sha)
+	select profile_id, surface_id, id, 1, title, 'git_range', 'staged', encode(extensions.digest(id::text, 'sha1'), 'hex')
+	from public.qorpera_surface_sessions where id = p_session;
+	perform pg_temp.fp_ends(p_session, 'ready');
+end $$;
+create function pg_temp.fp_tracks_run_out() returns void language plpgsql as $$
+declare v_session uuid;
+begin
+	for v_round in 1 .. 20 loop
+		perform pg_temp.fp_last_look('2 minutes');
+		perform pg_temp.fp_pass();
+		select id into v_session from public.qorpera_surface_sessions where mission_id is not null and state = 'running' order by created_at, id limit 1;
+		exit when v_session is null;
+		perform pg_temp.fp_track_over(v_session);
+	end loop;
+end $$;
+
 do $$
 declare v_role text; v_name text;
 begin
@@ -82,7 +109,7 @@ begin
 			and p.proname in ('qorpera_binding_plan', 'qorpera_fill_places_lock', 'qorpera_places_used', 'qorpera_filled_company',
 				'qorpera_company_started_turn', 'qorpera_surface_finished_waiting', 'qorpera_work_waiting_for_place',
 				'qorpera_fill_places_pace', 'qorpera_fill_places', 'qorpera_look_waits_for_place', 'qorpera_sessions_without_place',
-				'qorpera_fill_places_watch', 'qorpera_places_note', 'qorpera_places_in_use') loop
+				'qorpera_fill_places_watch', 'qorpera_run_waits_for_place', 'qorpera_places_note', 'qorpera_places_in_use') loop
 			perform pg_temp.base_assert(not has_function_privilege(v_role, v_name, 'execute'), v_role || ' calls ' || v_name);
 		end loop;
 		perform pg_temp.base_assert(not has_table_privilege(v_role, 'public.qorpera_fill_places_companies', 'select')
@@ -323,6 +350,83 @@ begin
 	update public.qorpera_surface_automations set next_run_at = clock_timestamp() - interval '1 minute' where key = 'cofounder-pulse';
 	perform pg_temp.base_assert(not pg_temp.fp_looks(), '11: a pass beside another one that decides leaves the look to it');
 	perform pg_temp.fp_expect('queued running', '11: and the company''s work, but no member''s', v, v_mine);
+end $$;
+rollback to savepoint fp_named;
+
+do $$
+declare v_run jsonb; v_one uuid; v_two uuid; v_job public.qorpera_surface_jobs%rowtype; v_new uuid;
+begin
+	perform pg_temp.fp_last_look('11 minutes');
+	perform pg_temp.fp_pass();
+	v_run := pg_temp.cwf_go(pg_temp.fp_check_in());
+	v_one := pg_temp.fp_mission(v_run, 'Six', 6);
+	perform pg_temp.cwf_end(v_run);
+	perform pg_temp.fp_tracks_run_out();
+	perform pg_temp.base_assert(pg_temp.fp_mission_state(v_one) = 'ready', '12: a mission larger than the limit runs to its end: '
+		|| pg_temp.fp_mission_state(v_one));
+	perform pg_temp.base_assert(public.qorpera_surface_finished_waiting(pg_temp.cis('shop')::uuid) = 1, '12: and is one thing that waits');
+	perform pg_temp.cis_member(pg_temp.cis_dana(), format('select public.qorpera_ship_mission(%L, %L)', v_one,
+		pg_temp.cis_member(pg_temp.cis_dana(), format('select public.qorpera_get_mission(%L)', v_one)) ->> 'reviewToken'));
+	perform pg_temp.base_assert(public.qorpera_surface_finished_waiting(pg_temp.cis('shop')::uuid) = 0, '12: approved, it waits no more');
+	for v_i in 1 .. 6 loop
+		update public.qorpera_surface_jobs set status = 'running' where kind = 'land_change' and status = 'queued' returning * into strict v_job;
+		perform public.qorpera_surface_complete_merge(v_job.id, 'landed', repeat('1', 40),
+			encode(extensions.digest(v_job.id::text, 'sha1'), 'hex'), null, null, null, null, v_job.lease_token);
+	end loop;
+	perform pg_temp.base_assert(pg_temp.fp_mission_state(v_one) = 'completed', '12: and it lands: ' || pg_temp.fp_mission_state(v_one));
+	perform pg_temp.fp_settle();
+
+	perform pg_temp.fp_places(5);
+	perform pg_temp.fp_last_look('11 minutes');
+	perform pg_temp.fp_pass();
+	v_run := pg_temp.cwf_go(pg_temp.fp_check_in());
+	v_one := pg_temp.fp_mission(v_run, 'Four', 4);
+	v_two := pg_temp.fp_mission(v_run, 'Three', 3);
+	perform pg_temp.cwf_end(v_run);
+	perform pg_temp.fp_tracks_run_out();
+	perform pg_temp.base_assert(pg_temp.fp_mission_state(v_one) = 'ready' and pg_temp.fp_mission_state(v_two) = 'ready',
+		'12: two missions in one interface do not lock each other');
+	update public.qorpera_fill_places_companies set finished_limit = 2;
+	v_new := pg_temp.fp_company('shop', 'New');
+	perform pg_temp.fp_last_look('2 minutes');
+	perform pg_temp.fp_pass();
+	perform pg_temp.fp_expect('queued', '12: missions that are ready to approve count towards the limit', v_new);
+end $$;
+rollback to savepoint fp_named;
+
+do $$
+declare v_talk jsonb; v_run jsonb; v_mission uuid; v_ids uuid[]; v_late uuid; v_own uuid;
+begin
+	perform pg_temp.fp_places(0, 'plan_used');
+	v_talk := pg_temp.cis_post(pg_temp.cis_dana(), pg_temp.cwf_alice(), 'Do this as a mission');
+	v_mission := pg_temp.fp_mission(v_talk, 'Asked', 2, jsonb_build_array(jsonb_build_object('taskKey', 'late', 'surfaceId', pg_temp.cis('shop'),
+		'title', 'Late', 'prompt', 'Late', 'reviewPolicy', 'none', 'dependsOn', '["t1", "t2"]'::jsonb)));
+	perform pg_temp.cwf_end(v_talk);
+	perform pg_temp.fp_pass();
+	select array_agg(id order by title) into v_ids from public.qorpera_surface_sessions where mission_id = v_mission;
+	perform pg_temp.fp_expect('running running', '13: the tasks of a mission a member asks for in a chat are never held back', variadic v_ids);
+	perform pg_temp.fp_track_over(v_ids[1]);
+	perform pg_temp.fp_track_over(v_ids[2]);
+	perform pg_temp.fp_pass();
+	select id into strict v_late from public.qorpera_surface_sessions where mission_id = v_mission and title = 'Late';
+	perform pg_temp.fp_expect('running', '13: nor one that begins later', v_late);
+
+	v_run := pg_temp.cwf_go(pg_temp.fp_check_in());
+	perform pg_temp.cis_host(v_run, 'qorpera_native_mission_add_tasks', jsonb_build_object('p_mission_id', v_mission, 'p_tasks', jsonb_build_array(
+		jsonb_build_object('taskKey', 'own', 'surfaceId', pg_temp.cis('shop'), 'title', 'Own', 'prompt', 'Own', 'reviewPolicy', 'none'))));
+	perform pg_temp.fp_pass();
+	select id into strict v_own from public.qorpera_surface_sessions where mission_id = v_mission and title = 'Own';
+	perform pg_temp.fp_expect('queued', '13: but what the Co-Founder adds to it by itself waits', v_own);
+
+	perform pg_temp.base_assert(public.qorpera_run_waits_for_place((v_run ->> 'runId')::uuid, clock_timestamp())
+		and not public.qorpera_run_waits_for_place((v_talk ->> 'runId')::uuid, clock_timestamp()),
+		'14: work of the company that is started again waits for a place, a member''s does not');
+	perform pg_temp.cwf_end(v_run);
+	perform pg_temp.fp_places(3);
+	perform pg_temp.base_assert(not public.qorpera_run_waits_for_place((v_run ->> 'runId')::uuid, clock_timestamp()), '14: with a free place it goes on');
+	perform pg_temp.fp_places(0);
+	delete from public.qorpera_fill_places_companies;
+	perform pg_temp.base_assert(not public.qorpera_run_waits_for_place((v_run ->> 'runId')::uuid, clock_timestamp()), '14: nor in a company nobody named');
 end $$;
 rollback to savepoint fp_named;
 

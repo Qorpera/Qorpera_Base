@@ -11,8 +11,8 @@ export interface RpcCatalogEntry {
 export const RPC_CATALOG_META = {
 	migrationCount: 1023,
 	lastMigration: "20261001004000_fill_places.sql",
-	migrationsSha256: "f268e4f5c551fa542325e87828f676e47b25998b37f9686db231b4d11130ff58",
-	rpcCount: 3383,
+	migrationsSha256: "3d569f3fd73d91ea0934d847d075e7be28fc558ef5f5cb6c0b7a80babb9c51ce",
+	rpcCount: 3384,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -2734,6 +2734,7 @@ export const RPC_CATALOG = {
 	qorpera_run_usage_pause_json: { overloads: [{ r: ["p_run_id"], o: [] }], roles: [] },
 	qorpera_run_voice_gemini_key: { overloads: [{ r: ["p_run"], o: [] }], roles: [] },
 	qorpera_run_wait_paused_for: { overloads: [{ r: ["p_run_id"], o: [] }], roles: [] },
+	qorpera_run_waits_for_place: { overloads: [{ r: ["p_run_id","p_at"], o: [] }], roles: [] },
 	qorpera_run_waits_for_sign_in: { overloads: [{ r: ["p_run"], o: [] }], roles: [] },
 	qorpera_run_wake_authorized: { overloads: [{ r: ["p_run_id"], o: [] }], roles: [] },
 	qorpera_run_worker: { overloads: [{ r: ["p_run_id"], o: [] }], roles: [] },
