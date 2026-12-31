@@ -58,24 +58,43 @@ begin
 	perform pg_temp.yo_as('authenticated');
 	return (public.qorpera_get_surface_workspace(p_surface) #>> '{surface,directApply}')::boolean;
 end $$;
-create function pg_temp.yo_reconciles(p_surface uuid, p_session uuid, p_change uuid) returns jsonb language plpgsql as $$
-declare
-	v_job public.qorpera_surface_jobs%rowtype;
-	v_hidden uuid;
+create function pg_temp.yo_conflicts(p_surface uuid, p_session uuid, p_change uuid) returns uuid language plpgsql as $$
+declare v_job public.qorpera_surface_jobs%rowtype;
 begin
+	delete from public.qorpera_surface_jobs where surface_id = p_surface and kind = 'publish_surface';
 	update public.qorpera_surface_jobs set status = 'running' where session_id = p_session and kind = 'land_change' and status = 'queued'
 	returning * into strict v_job;
 	perform pg_temp.yo_as('service_role');
 	perform public.qorpera_surface_complete_merge(v_job.id, 'conflicted', repeat('0', 40), null, p_change, array['index.html'],
 		'Merge conflict', null, v_job.lease_token);
-	select session_id into strict v_hidden from public.qorpera_surface_reconciliations
-	where surface_id = p_surface and p_change = any(selected_change_ids);
+	if exists (select 1 from public.qorpera_surface_jobs where surface_id = p_surface and kind = 'publish_surface') then
+		raise exception 'yes_is_decided_once: a landing that conflicts publishes nothing'; end if;
+	return (select id from public.qorpera_surface_reconciliations where surface_id = p_surface and p_change = any(selected_change_ids));
+end $$;
+create function pg_temp.yo_reconciles(p_surface uuid, p_session uuid, p_change uuid) returns jsonb language plpgsql as $$
+declare v_reconciliation uuid := pg_temp.yo_conflicts(p_surface, p_session, p_change); v_hidden uuid;
+begin
+	select session_id into strict v_hidden from public.qorpera_surface_reconciliations where id = v_reconciliation;
 	perform public.qorpera_record_surface_change(v_hidden, 'Reconciled', 'Reconciled', 'git_range', repeat('0', 40),
 		encode(extensions.digest(p_session::text, 'sha1'), 'hex'), '{}'::uuid[], array['index.html'], null, null, true);
 	return (select payload from public.qorpera_surface_jobs where surface_id = p_surface and kind = 'land_change'
 		and status = 'queued' and payload ? 'reconciliationId' order by created_at desc limit 1);
 end $$;
 
+create function pg_temp.yo_expires(p_surface uuid, p_session uuid) returns text language plpgsql as $$
+begin
+	delete from public.qorpera_surface_jobs where surface_id = p_surface and kind = 'publish_surface';
+	update public.qorpera_surface_jobs set status = 'running', attempts = 3, lease_token = extensions.gen_random_uuid(),
+		lease_expires_at = clock_timestamp() - interval '1 minute'
+	where session_id = p_session and kind = 'land_change' and status = 'queued';
+	perform pg_temp.yo_as('service_role');
+	perform public.qorpera_surface_claim_pending_jobs_for_lane(8, 'code_repo');
+	if exists (select 1 from public.qorpera_surface_jobs where surface_id = p_surface and kind = 'publish_surface') then
+		raise exception 'yes_is_decided_once: a landing that expires publishes nothing'; end if;
+	return (select session.state || ' ' || string_agg(change.status, ',') from public.qorpera_surface_sessions as session
+		join public.qorpera_surface_changes as change on change.session_id = session.id
+		where session.id = p_session group by session.state);
+end $$;
 create function pg_temp.yo_live_after_landing(p_surface uuid, p_session uuid) returns boolean language plpgsql as $$
 declare v_job public.qorpera_surface_jobs%rowtype;
 begin
@@ -93,7 +112,7 @@ do $$
 declare
 	v_company uuid := pg_temp.yo_company();
 	v_site uuid; v_shop uuid; v_board uuid; v_tool uuid;
-	v_open uuid; v_later uuid; v_task uuid; v_change uuid; v_lease uuid; v_mission uuid; v_job jsonb;
+	v_open uuid; v_later uuid; v_task uuid; v_change uuid; v_lease uuid; v_mission uuid; v_page uuid; v_job jsonb; v_ended text;
 begin
 	update public.qorpera_surface_settings set enabled = true where singleton;
 
@@ -208,6 +227,40 @@ begin
 	perform pg_temp.yo_live_after_landing(v_tool, v_open);
 	perform pg_temp.yo_is(exists (select 1 from public.qorpera_surface_approved_sessions(v_company, null) where session_id = v_open),
 		'approved work on a tool that became a website does, though its session began as one that applies directly');
+
+	foreach v_page in array array[v_board, v_site] loop
+		v_open := pg_temp.yo_starts(v_page, 'Expires');
+		v_lease := pg_temp.yo_runs(v_open);
+		v_change := pg_temp.yo_commits(v_open, v_lease, 'Expires ' || v_page);
+		perform pg_temp.yo_ends(v_open, v_lease);
+		if v_page = v_site then
+			perform pg_temp.yo_as('authenticated');
+			perform public.qorpera_approve_surface_change(v_change, false);
+		end if;
+		v_ended := pg_temp.yo_expires(v_page, v_open);
+		perform pg_temp.yo_is(v_ended = case when v_page = v_board then 'failed staged' else 'ready staged' end,
+			'a landing that expires asks for a reply where work applies directly, and can be approved again elsewhere: ' || v_ended);
+
+		v_open := pg_temp.yo_starts(v_page, 'Overlaps');
+		v_lease := pg_temp.yo_runs(v_open);
+		v_change := pg_temp.yo_commits(v_open, v_lease, 'Overlaps ' || v_page);
+		perform pg_temp.yo_ends(v_open, v_lease);
+		if v_page = v_site then
+			perform pg_temp.yo_as('authenticated');
+			perform public.qorpera_approve_surface_change(v_change, false);
+		end if;
+		perform public.qorpera_surface_fail_reconciliation(pg_temp.yo_conflicts(v_page, v_open, v_change), 'It failed');
+		v_ended := (select state from public.qorpera_surface_sessions where id = v_open);
+		perform pg_temp.yo_is(v_ended = case when v_page = v_board then 'failed' else 'ready' end,
+			'a reconciliation that fails does the same: ' || v_ended);
+	end loop;
+
+	perform pg_temp.yo_as('authenticated');
+	perform public.qorpera_set_surface_auto_publish(v_board, false);
+	v_job := public.qorpera_get_surface_workspace(v_board) -> 'surface';
+	perform pg_temp.yo_is(v_job @> '{"autoPublish":true,"autoPublishFixed":true}', 'a dashboard says that approved work is published, whatever the switch');
+	v_job := public.qorpera_get_surface_workspace(v_site) -> 'surface';
+	perform pg_temp.yo_is(v_job @> '{"autoPublish":false,"autoPublishFixed":false}', 'a website says what its switch says');
 
 	perform pg_temp.yo_is((select array_agg(proname::text) from pg_proc where pronamespace = 'public'::regnamespace
 		and prosrc like '%qorpera_surface_is_direct_apply(%') = array['qorpera_surface_decide_yes'],

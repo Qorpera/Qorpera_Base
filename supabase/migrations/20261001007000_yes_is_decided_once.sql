@@ -89,6 +89,10 @@ $new$p_surface.applies_directly and not exists (
 			join public.qorpera_surface_changes as change on change.session_id = session.id and change.status in ('staged', 'conflicted')
 			where session.surface_id = p_surface.id and not session.applies_directly and session.mission_id is null
 				and not session.is_internal)$new$],
+		array['public.qorpera_surface_summary_json(public.qorpera_surfaces)', '1',
+			'''autoPublish'', p_surface.auto_publish,',
+			'''autoPublish'', p_surface.auto_publish or (p_surface.applies_directly and p_surface.source_kind = ''code_repo''),'
+			' ''autoPublishFixed'', p_surface.applies_directly and p_surface.source_kind = ''code_repo'','],
 		array['public.qorpera_surface_approved_sessions(uuid,timestamptz)', '1',
 $old$not public.qorpera_surface_is_direct_apply(surface.archetype, surface.source_kind, surface.surface_kind,
 			surface.slug, surface.icon)$old$, 'not (session.applies_directly and surface.applies_directly)'],
