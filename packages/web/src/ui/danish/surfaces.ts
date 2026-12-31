@@ -240,8 +240,8 @@ export const SURFACES: Record<string, string> = {
 	"Every hour": "Hver time",
 	"Every morning · 09:00": "Hver morgen · 09:00",
 	"Next run: {when}": "Kører næste gang {when}",
-	"The time in the schedule is UTC: today {time} is {here} where you are.":
-		"Tiden i tidsplanen er UTC: i dag svarer {time} til {here} hos dig.",
+	"Times in the schedule are UTC. Without a time, it runs at 09:00 UTC.":
+		"Tider i tidsplanen er UTC. Uden en tid kører den kl. 09.00 UTC.",
 	"Close panel": "Luk panel",
 	"Preview panel": "Forhåndsvisningspanel",
 	"Hide panels": "Skjul paneler",

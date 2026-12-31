@@ -31,14 +31,8 @@ export function nextRunWords(iso: string | null | undefined, now = new Date()): 
 	});
 }
 
-export function utcTimeNote(schedule: string, now = new Date()): string {
-	const time = /([01]?\d|2[0-3]):([0-5]\d)/.exec(schedule);
-	if (!time) return "";
-	const at = new Date(now);
-	at.setUTCHours(Number(time[1]), Number(time[2]), 0, 0);
-	if (formatPresentationDate(at, "time", "en") === formatPresentationDate(at, "time", "en", "UTC")) return "";
-	return t("The time in the schedule is UTC: today {time} is {here} where you are.", {
-		time: time[0],
-		here: formatPresentationDate(at, "time"),
-	});
+export function utcNote(typed: string, now = new Date()): string {
+	const sameClock = formatPresentationDate(now, "time", "en") === formatPresentationDate(now, "time", "en", "UTC");
+	if (sameClock || /every\s+(?:\d{1,2}\s+)?hour|hourly|weekly/i.test(scheduleStored(typed))) return "";
+	return t("Times in the schedule are UTC. Without a time, it runs at 09:00 UTC.");
 }

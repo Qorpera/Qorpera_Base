@@ -1,13 +1,7 @@
 // @vitest-environment jsdom
 import type { SurfaceAutomationSummary } from "@qorpera/contracts";
 import { afterEach, expect, it, vi } from "vitest";
-import {
-	nextRunWords,
-	SCHEDULE_PRESETS,
-	scheduleStored,
-	scheduleWords,
-	utcTimeNote,
-} from "../src/app/schedule-words.ts";
+import { nextRunWords, SCHEDULE_PRESETS, scheduleStored, scheduleWords, utcNote } from "../src/app/schedule-words.ts";
 import { openScheduleAgentSheet } from "../src/app/views/surface-migration-sheet.ts";
 import { setLanguagePreference, setTimeZonePreference, t } from "../src/ui/preferences.ts";
 import { id, settle } from "./fixtures.ts";
@@ -78,25 +72,25 @@ it("names the day it is where the member is, and no run that is not to come", ()
 	expect([nextRunWords(null), nextRunWords(undefined), nextRunWords("no")]).toEqual(["", "", ""]);
 });
 
-it("says what a time in UTC is for the member today, and nothing where it is the same", () => {
-	setTimeZonePreference("Europe/Copenhagen");
-	setLanguagePreference("en");
+it("says that times are UTC where the member's clock differs now, and not where the time is ignored", () => {
 	const winter = new Date("2027-01-11T12:00:00Z");
 	const summer = new Date("2027-07-11T12:00:00Z");
-	expect(utcTimeNote("Every Monday · 09:00", winter).replaceAll("\u202f", " ")).toBe(
-		"The time in the schedule is UTC: today 09:00 is 10:00 AM where you are.",
-	);
+	const english = "Times in the schedule are UTC. Without a time, it runs at 09:00 UTC.";
+	const danish = "Tider i tidsplanen er UTC. Uden en tid kører den kl. 09.00 UTC.";
+	setTimeZonePreference("Europe/Copenhagen");
+	setLanguagePreference("en");
+	expect(utcNote("Every Monday · 09:00", winter)).toBe(english);
+	expect(utcNote("Every weekday", winter)).toBe(english);
+	for (const ignored of ["Every hour", "hourly", "Every 2 hours · 09:00", "Weekly · 09:00"])
+		expect(utcNote(ignored, winter)).toBe("");
 	setLanguagePreference("da");
-	expect(utcTimeNote("Hver mandag · 09:00", winter)).toBe(
-		"Tiden i tidsplanen er UTC: i dag svarer 09:00 til 10.00 hos dig.",
-	);
-	expect(utcTimeNote("Hver dag · 23:30", summer)).toContain("23:30 til 01.30");
-	expect(utcTimeNote("Every hour", winter)).toBe("");
+	expect(utcNote("Hver mandag · 09:00", summer)).toBe(danish);
+	expect(utcNote("", winter)).toBe(danish);
+	expect(utcNote("Hver time", winter)).toBe("");
 	setTimeZonePreference("Europe/London");
-	expect(utcTimeNote("Every day · 09:00", winter)).toBe("");
-	expect(utcTimeNote("Every day · 09:00", summer)).toContain("09:00 til 10.00");
+	expect([utcNote("Every day", winter), utcNote("Every day", summer)]).toEqual(["", danish]);
 	setTimeZonePreference("UTC");
-	expect(utcTimeNote("Every day · 09:00", summer)).toBe("");
+	expect(utcNote("Every day", summer)).toBe("");
 });
 
 it("hides the next run once the schedule is another, also when the words look the same", async () => {
@@ -127,10 +121,10 @@ it("hides the next run once the schedule is another, also when the words look th
 	};
 	const english = open(automation);
 	expect(english.next.hidden).toBe(false);
-	expect(english.note.textContent).toContain("svarer 09:00 til");
+	expect(english.note.textContent).toContain("er UTC");
 	english.type("Hver morgen · 08:00");
 	expect(english.next.hidden).toBe(true);
-	expect(english.note.textContent).toContain("svarer 08:00 til");
+	expect(english.note.textContent).toContain("er UTC");
 	english.type("Hver morgen · 09:00");
 	expect(english.next.hidden).toBe(false);
 	english.press("Hver time");
@@ -142,7 +136,7 @@ it("hides the next run once the schedule is another, also when the words look th
 	expect(danish.next.hidden).toBe(true);
 	const made = open();
 	expect(made.next.textContent).toBe("");
-	expect(made.note.textContent).toContain("svarer 09:00 til");
+	expect(made.note.textContent).toContain("er UTC");
 	store.dispose();
 });
 
