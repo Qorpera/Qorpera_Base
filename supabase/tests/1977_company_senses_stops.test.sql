@@ -145,6 +145,38 @@ begin
 		perform pg_temp.st_is('{dropped,0,kind}', case when v_kind not in ('worker-dispatch', 'light-ask') then to_jsonb(v_kind) end,
 			'only what wakes an agent once is dropped');
 	end loop;
+	update public.qorpera_wake_occurrences set source_kind = 'coworker', wake_kind = 'first-run'
+	where run_id = current_setting('qorpera_test.st_lost')::uuid;
+	perform pg_temp.st_is('{dropped}', '[]', 'a first run is not dropped: a member can start it again');
+	perform pg_temp.st_is('{failed,0,count}', '1', 'but its failure counts');
+	set local session_replication_role = origin;
+end $$;
+rollback to savepoint settled;
+do $$
+declare v_wake uuid; v_ended uuid[];
+begin
+	select id into v_wake from public.qorpera_wake_occurrences where run_id = current_setting('qorpera_test.st_lost')::uuid;
+	select array_agg(id) into v_ended from (select wake.id from public.qorpera_wake_occurrences as wake
+		join public.qorpera_runner_jobs as job on job.run_id = wake.run_id where wake.id <> v_wake and wake.profile_id = pg_temp.st_company()
+		order by wake.id limit 2) as each;
+	perform pg_temp.base_assert(cardinality(v_ended) = 2, 'two other runs stand for two workers');
+	set local session_replication_role = replica;
+	update public.qorpera_wake_occurrences set source_kind = 'worker-completion' where id = v_wake;
+	insert into public.qorpera_runtime_workers(id, profile_id, environment_id, staff_agent_id, todo_id, worker_key, species, title, access,
+		revival, dispatch, requested_by_user_id, steering_run_id, occurrence_id, completion_occurrence_id,
+		completion_state, state, result)
+	select extensions.gen_random_uuid(), pg_temp.st_company(), '92400000-0000-4000-8000-000000000020', '92400000-0000-4000-8000-000000000032',
+		extensions.gen_random_uuid(), 'st-worker-' || n, 'in-house', 'Scan', 'read', 'each', '{}', '92400000-0000-4000-8000-000000000001',
+		extensions.gen_random_uuid(), v_ended[n], v_wake, 'delivered', 'cancelled', '{}' from generate_series(1, 2) as n;
+	perform pg_temp.st_is('{dropped,0,kind}', '"worker-completion"', 'a worker''s result nobody goes on with');
+	for v_n in 1 .. 2 loop
+		update public.qorpera_runner_jobs set status = 'cancelled', cancelled_by_user_id = '92400000-0000-4000-8000-000000000001',
+			cancelled_at = clock_timestamp(), lease_token_sha256 = null, lease_expires_at = null, finished_at = null, result = null,
+			terminal_lease_token_sha256 = null
+		where run_id = (select run_id from public.qorpera_wake_occurrences where id = v_ended[v_n]);
+		perform pg_temp.st_is('{dropped,0,kind}', case when v_n = 1 then '"worker-completion"'::jsonb end,
+			'dropped as long as one of its workers was not stopped by a member');
+	end loop;
 	set local session_replication_role = origin;
 end $$;
 rollback to savepoint settled;
@@ -161,6 +193,20 @@ begin
 	perform pg_temp.base_assert(jsonb_array_length(pg_temp.st_stops() -> 'dropped') = 1, 'the planning run is told');
 	perform pg_temp.st_end(v_plan, 'Runner session expired after the final lease attempt');
 	perform pg_temp.base_assert(jsonb_array_length(pg_temp.st_stops() -> 'dropped') = 1, 'a planning run that failed told nobody');
+	begin
+		update public.qorpera_shared_sessions set audience_kind = 'member_private', audience_user_id = '92400000-0000-4000-8000-000000000001'
+		where id = pg_temp.wb_session('92400000-0000-4000-8000-000000000030');
+		v_wake := pg_temp.wb_slot('14770000-0000-4000-8000-0000000000e1', 'private');
+		perform pg_temp.base_materialize();
+		v_plan := pg_temp.wb_wake_run(v_wake);
+		perform pg_temp.base_start(v_plan);
+		perform pg_temp.st_end(v_plan);
+		perform pg_temp.base_assert((select audience_kind from public.qorpera_execution_runs where id = v_plan) = 'member_private',
+			'a routine runs in the private thread its agent has');
+		perform pg_temp.base_assert(jsonb_array_length(pg_temp.st_stops() -> 'dropped') = 1, 'where it is not shown the stops, so it was told nothing');
+		raise exception 'st-undo';
+	exception when raise_exception then if sqlerrm <> 'st-undo' then raise; end if;
+	end;
 	v_wake := pg_temp.wb_slot('14770000-0000-4000-8000-0000000000e1', 'two');
 	perform pg_temp.base_materialize();
 	v_plan := pg_temp.wb_wake_run(v_wake);

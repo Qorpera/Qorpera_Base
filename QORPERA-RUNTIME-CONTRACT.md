@@ -1940,11 +1940,11 @@ company-visible and answerable:
 - Amendment 2026-12-31 (the company sees what stopped it; built, not live; migration `20261001504000`). The
   Co-Founder's senses hold `stops`: refused actions, failed runs, waiting approvals and dropped work, with last
   week's count beside this week's, in words from closed lists. Dropped is what wakes an agent only once and whose run
-  failed (a coworker's message, a worker's result, a machine's report, a first run, a person's finished task). The
-  platform does not start it again, for the run may have acted. A planning run changes the cause of the one that
+  failed (a coworker's message, a worker's result, a machine's report, a person's finished task). The platform does not
+  start it again, for the run may have acted. A failed first run counts as failed only: a member can start it again. A planning run changes the cause of the one that
   costs most, and sees from the count a week later whether that worked. A refusal stands: `stops` never grants an
-  action or a way round one. A member's private conversation, the platform's own sessions and what a member stopped
-  are left out.
+  action or a way round one. A member's private conversation, the platform's own sessions and what a member stopped,
+  a worker included, are left out.
 - **One Stop ends the chain** (2026-10-22 amendment, item 4). A member's Stop
   of a run in a conversation (7.3) ends that run's whole chain: every live run
   with the same causal root (the other agent's, the agents' workers'), every

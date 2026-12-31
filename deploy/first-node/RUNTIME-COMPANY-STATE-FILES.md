@@ -1147,9 +1147,10 @@ company conversations only, never the platform's own sessions, such as a strange
 - `refused` (at most 5): actions the review denied, by `agent`, `tool` and `rule`.
 - `failed` (at most 5): runs that ended as failed, by `agent` and `why` (the error's code).
 - `dropped` (at most 8): what wakes an agent only once and whose run failed since the Co-Founder's last completed
-  routine run began: `agent`, `kind` (`coworker`, `worker-completion`, `machine-event`, `human-task`, `first-run`),
+  routine run began: `agent`, `kind` (`coworker`, `worker-completion`, `machine-event`, `human-task`),
   `from` (a coworker's message), `at` and `why` (the error's code). Nothing starts it again. What a member stopped,
-  retried or discarded is left out.
+  retried or discarded is left out, and so is a worker's result when a member stopped every worker behind it. A first
+  run is not listed, for a member can start it again; it counts in `failed`.
 - `approvals`: `count` of approval cards nobody has answered in the agents' own threads, and the `oldest` three.
 
 Tools, rules, codes and reasons are words from the lists of `qorpera_self_building_word` (20261001502000), else

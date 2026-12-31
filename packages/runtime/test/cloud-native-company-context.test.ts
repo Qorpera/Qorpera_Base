@@ -884,6 +884,8 @@ it("says only what fits the run's tools, and leaves the founding work once the v
 	expect(planning(without("update_reading"))).toContain("Start from your context's senses");
 	expect(planning(without("update_reading"))).toContain("senses.stops is what held the company's own work back");
 	expect(planning(all)).toContain("A refusal stands: never seek the refused action by another route.");
+	expect(planning(all)).toContain("you may have handed it over already in a check-in that did not finish");
+	expect(planning(all)).toContain("leave that stop alone for a week");
 	expect(planning(all).indexOf("senses.stops is what")).toBeGreaterThan(
 		planning(all).indexOf("# Your planning run\n"),
 	);

@@ -20,7 +20,7 @@ begin
 	from public.qorpera_execution_runs as run
 	join public.qorpera_runner_jobs as job on job.id = run.job_id and job.status = 'completed'
 	join public.qorpera_wake_occurrences as wake on wake.run_id = run.id and wake.wake_kind = 'routine'
-	where run.profile_id = p_profile_id and run.staff_agent_id = p_cofounder_staff_id and run.created_at > v_week
+	where run.profile_id = p_profile_id and run.staff_agent_id = p_cofounder_staff_id and run.audience_kind = 'company' and run.created_at > v_week
 		and not exists (select 1 from public.qorpera_wake_occurrences as work where work.run_id = run.id
 			and work.source_kind = 'worker-dispatch')
 	order by run.created_at desc limit 1;
@@ -46,7 +46,7 @@ begin
 		from work where work.status = 'failed' and not public.qorpera_run_is_internal(work.id)
 		group by 1, 2
 	), dropped as (
-		select work.agent, case wake.wake_kind when 'first-run' then 'first-run' else wake.source_kind end as kind, work.finished_at as at,
+		select work.agent, wake.source_kind as kind, work.finished_at as at,
 			work.id as run_id, public.qorpera_self_building_word('error', work.last_error) as why,
 			case when wake.source_kind = 'coworker' then (
 				select coalesce(nullif(split_part(sender.folder_path, '/', 3), ''), left(sender.display_name, 60))
@@ -56,8 +56,10 @@ begin
 				where asked.id = wake.parent_run_id) end as sender
 		from work join public.qorpera_wake_occurrences as wake on wake.run_id = work.id
 		where work.status = 'failed' and work.finished_at > coalesce(v_seen, v_week)
-			and (wake.wake_kind = 'first-run' or wake.source_kind in ('coworker', 'worker-completion', 'machine-event', 'human-task'))
+			and wake.wake_kind <> 'first-run' and wake.source_kind in ('coworker', 'worker-completion', 'machine-event', 'human-task')
 			and not public.qorpera_run_chain_stopped(work.id)
+			and coalesce((select not bool_and(public.qorpera_worker_run_member_stopped(worker.occurrence_id))
+				from public.qorpera_runtime_workers as worker where worker.completion_occurrence_id = wake.id), true)
 			and not exists (select 1 from public.qorpera_execution_run_events as settled where settled.run_id = work.id
 				and settled.event_type in ('recovery_released', 'recovery_discarded'))
 	), approval as (
@@ -104,7 +106,7 @@ revoke all on function public.qorpera_company_stops(uuid, uuid) from public, ano
 comment on function public.qorpera_company_stops(uuid, uuid) is
 	'20261001504000: what stopped a company''s work in the last 7 days, each with its count in the 7 days before: refused '
 	'actions, failed runs, dropped work (what wakes an agent only once and whose run failed since the Co-Founder''s last '
-	'completed routine run) and approval cards nobody answered. Company conversations only, never the platform''s own sessions, such as a stranger''s. '
+	'completed routine run; not a first run, which a member can start again) and approval cards nobody answered. Company conversations only, never the platform''s own sessions, such as a stranger''s. '
 	'Tools, rules, errors and reasons are words of qorpera_self_building_word''s lists. At most 3,072 bytes.';
 
 do $patch$
