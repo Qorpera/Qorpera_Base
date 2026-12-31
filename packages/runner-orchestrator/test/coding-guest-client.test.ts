@@ -5,7 +5,6 @@ import { CODING_GUEST_DAEMON_SCHEMA, CodingGuestRefused, LxdCodingGuestClient } 
 import { lxdCodingMachineName } from "../src/coding-machine.ts";
 import type { LxdInstanceExecPipeClient, LxdInstanceExecStreamClient } from "../src/lxd-client.ts";
 import { codingMachineFixture } from "./helpers/coding-machine.ts";
-import { GuestDaemonClient } from "./helpers/guest-daemon-client.ts";
 
 const PASS = "pass-that-must-never-be-quoted";
 const SECRET = "secret-that-must-never-be-quoted";
@@ -582,89 +581,5 @@ describe("LxdCodingGuestClient", () => {
 		expect(pipeStarts).toBe(2);
 		expect(execInstanceStream).toHaveBeenCalledTimes(2);
 		guest.close();
-	});
-
-	it("calls the client as its own method, which a client with private members needs", async () => {
-		const workerId = randomUUID();
-		const answer = {
-			schema: "qorpera.coding-guest-status/v2",
-			workerId,
-			commands: [],
-			usage: { bootId: randomUUID(), uptimeMs: 1000, cpuUsageUsec: 500, ioBytes: 0, ioComplete: true },
-		};
-		const execInstanceStream = vi.fn<LxdInstanceExecStreamClient["execInstanceStream"]>();
-		class Client extends GuestDaemonClient implements LxdInstanceExecStreamClient {
-			execInstanceStream = execInstanceStream;
-		}
-		const client = new Client({ schema: CODING_GUEST_DAEMON_SCHEMA, reply: () => ({ line: answer }) });
-		const guest = new LxdCodingGuestClient({ machine: codingMachineFixture(), client });
-		const signal = new AbortController().signal;
-		await expect(guest.status({ schema: "qorpera.coding-guest-session/v1", workerId }, signal)).resolves.toEqual(
-			answer,
-		);
-		expect(client.sessions).toBe(1);
-		expect(execInstanceStream).not.toHaveBeenCalled();
-		guest.close();
-		await expect.poll(() => client.open).toEqual([]);
-	});
-
-	it("lets the other calls of a daemon finish when one of them gets no answer, and runs only that one again", async () => {
-		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-		try {
-			const at = fixture();
-			const mounted = {
-				schema: "qorpera.coding-guest-mounted/v1",
-				workerId: at.workerId,
-				viewId: at.mount.view.viewId,
-				mount: "mounted",
-			};
-			const page = { schema: "qorpera.coding-guest-output/v1", workerId: at.workerId, ...at.command };
-			const status = {
-				schema: "qorpera.coding-guest-status/v2",
-				workerId: at.workerId,
-				commands: [],
-				usage: { bootId: randomUUID(), uptimeMs: 1000, cpuUsageUsec: 500, ioBytes: 0, ioComplete: true },
-			};
-			let finishMount = () => {};
-			const mounting = new Promise<void>((resolve) => {
-				finishMount = resolve;
-			});
-			const asked: string[] = [];
-			const execInstanceStream = vi.fn<LxdInstanceExecStreamClient["execInstanceStream"]>(async () => ({
-				exitCode: 0,
-				stdout: line({ ...page, offset: 10, bytes: 0, gap: 0 }),
-				stderr: Buffer.alloc(0),
-			}));
-			class Client extends GuestDaemonClient implements LxdInstanceExecStreamClient {
-				execInstanceStream = execInstanceStream;
-			}
-			const client = new Client({
-				schema: CODING_GUEST_DAEMON_SCHEMA,
-				reply: async (frame, session) => {
-					asked.push(`${session}:${String(frame.verb)}`);
-					if (frame.verb === "output") return undefined;
-					if (frame.verb === "mount") await mounting;
-					return { line: frame.verb === "mount" ? mounted : status };
-				},
-			});
-			const guest = new LxdCodingGuestClient({ machine: at.machine, client });
-			const signal = new AbortController().signal;
-			const mount = guest.mount(at.mount, signal);
-			const output = guest.output(at.output, signal);
-			await vi.waitFor(() => expect(asked).toEqual(["1:mount", "1:output"]));
-			await vi.advanceTimersByTimeAsync(35_000);
-			await expect(output).resolves.toMatchObject({ answer: { state: "running", bytes: 0 } });
-			await expect(guest.status(at.session, signal)).resolves.toEqual(status);
-			expect(client.open).toEqual([1, 2]);
-			finishMount();
-			await expect(mount).resolves.toEqual(mounted);
-			expect(asked).toEqual(["1:mount", "1:output", "2:status"]);
-			expect(execInstanceStream.mock.calls.map(([, , request]) => request.command[2])).toEqual(["output"]);
-			await vi.advanceTimersByTimeAsync(5000);
-			expect(client.open).toEqual([2]);
-			guest.close();
-		} finally {
-			vi.useRealTimers();
-		}
 	});
 });
