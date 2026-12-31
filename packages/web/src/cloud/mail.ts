@@ -148,6 +148,7 @@ export interface MailThreadSummary {
 	readonly sentBy?: MailMember;
 	readonly unread: boolean;
 	readonly messages: number;
+	readonly senderUnchecked?: true;
 	readonly starred?: boolean;
 	readonly archivedAt?: string;
 	readonly trashedAt?: string;
@@ -222,6 +223,7 @@ export type MailMessage =
 			readonly html?: string;
 			readonly htmlTruncated: boolean;
 			readonly automated: boolean;
+			readonly senderUnchecked?: true;
 			readonly handledBy?: MailAgent;
 			readonly account?: MailAccount;
 	  })
@@ -516,6 +518,7 @@ function parseSummary(value: unknown): MailThreadSummary {
 		...(sentBy ? { sentBy } : {}),
 		unread: flag(item.unread, "mail thread unread"),
 		messages: absent(item.messages) ? 0 : boundedInteger(item.messages, "mail count", 0, Number.MAX_SAFE_INTEGER),
+		...(item.senderUnchecked === true ? { senderUnchecked: true } : {}),
 		...(item.starred === true ? { starred: true } : {}),
 		...(archivedAt ? { archivedAt } : {}),
 		...(trashedAt ? { trashedAt } : {}),
@@ -550,6 +553,7 @@ function parseMessage(value: unknown): MailMessage {
 			...(found ? {} : optional("html", shownText(item.html, 262_144))),
 			htmlTruncated: !found && flag(item.htmlTruncated, "mail html truncated"),
 			automated: flag(item.automated, "mail automated"),
+			...(item.senderUnchecked === true ? { senderUnchecked: true } : {}),
 			at: timestamp(item.receivedAt, "mail message time"),
 			...(handledBy ? { handledBy } : {}),
 			...(found ? { account: found } : {}),

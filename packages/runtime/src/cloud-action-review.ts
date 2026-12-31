@@ -552,6 +552,7 @@ export function cloudActionEffect(
 		case "coding_workspace":
 			return args.action === "read" ? "read" : "internal";
 		case "manage_mission":
+		case "to_prove":
 			return args.action === "list" || args.action === "inspect" ? "read" : "internal";
 		case "verify_surface_session":
 		case "configure_surface_runtime":

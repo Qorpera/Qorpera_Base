@@ -98,6 +98,7 @@ import {
 } from "./cloud-native-tool-boundary.ts";
 import { mergeFolderPatchOps, type SurfaceSessionOpenChange } from "./cloud-surface-preview-overlay.ts";
 import { applyStudioJsonMerge } from "./cloud-surface-shared.ts";
+import { type CompanyToProve, parseCompanyToProve } from "./cloud-to-prove.ts";
 
 const RESERVED_SURFACE_FOLDER_ROOTS = new Set(["qorperaos", "hooks", "digital-post", "bank", "members", "code"]);
 
@@ -215,6 +216,7 @@ export interface SurfaceSenseAutomation {
 export interface SurfaceCompanySenses {
 	readonly surfaces: readonly SurfaceSenseEntry[];
 	readonly automations: readonly SurfaceSenseAutomation[];
+	readonly toProve?: CompanyToProve;
 }
 
 const FIRST_DAY_MS = 24 * 60 * 60 * 1000;
@@ -316,7 +318,7 @@ export interface CreateSurfaceRequest {
 	readonly title: string;
 	readonly group: SurfaceGroup;
 	readonly archetype: SurfaceArchetype;
-	readonly kind?: SurfaceKind;
+	readonly kind?: SurfaceKind | null;
 	readonly isGlobal?: boolean;
 	readonly sourceKind: SurfaceSourceKind;
 	readonly icon: string;
@@ -345,6 +347,7 @@ export interface StartSurfaceSessionToolRequest {
 	readonly notifyOnReady?: boolean;
 	readonly callbackAgentId?: string | null;
 	readonly missionId?: string | null;
+	readonly toProve?: number;
 	readonly parentRunId?: string | null;
 	readonly reviewPolicy?: SurfaceReviewPolicy;
 	readonly claimedPaths?: readonly string[];
@@ -845,7 +848,8 @@ function parseSurfaceCompanySenses(value: unknown, label = "surfaceSenses"): Sur
 			status: parseWireEnum(row.status, SURFACE_AUTOMATION_STATUSES, `${label}.automations[${index}].status`),
 		};
 	});
-	return { surfaces, automations };
+	const toProve = parseCompanyToProve(raw.toProve);
+	return { surfaces, automations, ...(toProve ? { toProve } : {}) };
 }
 
 function parseManageSurfaceAutomationResult(value: unknown, label: string): ManageSurfaceAutomationResult {
@@ -1067,7 +1071,7 @@ export function createControlPlaneSurfaceToolsPort(
 					p_folder_root: request.folderRoot,
 					p_preview_mode: request.previewMode,
 					p_brief_summary: request.briefSummary,
-					p_kind: request.kind ?? "custom",
+					p_kind: request.kind ?? null,
 					p_accent_hex: null,
 					p_is_global: request.isGlobal ?? false,
 					p_activate_immediately: true,
@@ -1136,6 +1140,7 @@ export function createControlPlaneSurfaceToolsPort(
 						? { p_parent_run_id: request.parentRunId }
 						: {}),
 					...(request.reviewPolicy !== undefined ? { p_review_policy: request.reviewPolicy } : {}),
+					...(request.toProve !== undefined ? { p_to_prove: request.toProve } : {}),
 					...(request.claimedPaths && request.claimedPaths.length > 0
 						? { p_claimed_paths: [...request.claimedPaths] }
 						: {}),
@@ -1713,7 +1718,7 @@ export function createCreateSurfaceTool(port: Pick<CloudSurfaceToolsPort, "creat
 					type: "string",
 					enum: [...SURFACE_KINDS],
 					description:
-						"Semantic kind of surface (identity, strategy, dashboard, custom, website, web_app, mobile_app, desktop_app, product, report, etc.). Analytics: studio, kind dashboard. Use dashboard or custom for live internal dashboards/analytics tools; reserve web_app/mobile_app/desktop_app for multi-track product apps.",
+						"Semantic kind of surface (identity, strategy, dashboard, custom, website, web_app, mobile_app, desktop_app, product, report, etc.). Analytics: studio, kind dashboard. Use dashboard or custom for live internal dashboards/analytics tools; reserve web_app/mobile_app/desktop_app for multi-track product apps. Pass it for every new surface: without it a code-backed one waits for a member's approval like a website, and that cannot be changed later. Omit it when you update an existing surface, which then keeps its kind.",
 				},
 				figure: {
 					type: "string",
@@ -1788,13 +1793,14 @@ export function createCreateSurfaceTool(port: Pick<CloudSurfaceToolsPort, "creat
 			const archetype = parseEnumArg(raw.archetype, SURFACE_ARCHETYPES, "archetype");
 			const sourceKind = parseEnumArg(raw.sourceKind, SURFACE_SOURCE_KINDS, "sourceKind");
 			const kind =
-				raw.kind === undefined || raw.kind === null ? "custom" : parseEnumArg(raw.kind, SURFACE_KINDS, "kind");
+				raw.kind === undefined || raw.kind === null ? null : parseEnumArg(raw.kind, SURFACE_KINDS, "kind");
 			const figure =
 				raw.figure === undefined || raw.figure === null
 					? null
 					: parseEnumArg(raw.figure, SURFACE_FIGURES, "figure");
 			const isGlobal = parseBooleanArg(raw.isGlobal, "isGlobal", false);
-			const icon = figure ? `figure:${figure}` : "page";
+			const kindIcon = kind === "custom" ? "star" : kind === "dashboard" ? "chart" : "page";
+			const icon = figure ? `figure:${figure}` : archetype === "live_build" ? kindIcon : "page";
 			const repositoryKey = parseOptionalBounded(raw.repositoryKey, "repositoryKey", 200);
 			if (repositoryKey !== null && !isSurfaceRepositoryKey(repositoryKey)) {
 				throw new CloudToolArgumentRefusal("repositoryKey must be a valid owner/name repository key");
@@ -1961,6 +1967,7 @@ export function createArchiveSurfaceTool(
 
 export function createStartSurfaceSessionTool(
 	port: Pick<CloudSurfaceToolsPort, "startSurfaceSession">,
+	options: { readonly takesEntries?: boolean } = {},
 ): CloudNativeTool {
 	return {
 		name: "start_surface_session",
@@ -2020,6 +2027,16 @@ export function createStartSurfaceSessionTool(
 					type: "string",
 					description: "Optional Mission UUID grouping related sessions across Surfaces.",
 				},
+				...(options.takesEntries
+					? {
+							toProve: {
+								type: "integer",
+								minimum: 1,
+								description:
+									"The number of the entry in senses.toProve this session takes. Needed for work nobody asked you for.",
+							},
+						}
+					: {}),
 				claimedPaths: {
 					type: "array",
 					maxItems: 32,
@@ -2047,6 +2064,7 @@ export function createStartSurfaceSessionTool(
 						"reviewPolicy",
 						"missionId",
 						"claimedPaths",
+						...(options.takesEntries ? ["toProve"] : []),
 					],
 				);
 			} catch (error) {
@@ -2076,6 +2094,9 @@ export function createStartSurfaceSessionTool(
 				if (!isUuid(raw.missionId)) throw new CloudToolArgumentRefusal("missionId must be a valid UUID");
 				missionId = raw.missionId;
 			}
+			const toProve = raw.toProve === undefined || raw.toProve === null ? undefined : raw.toProve;
+			if (toProve !== undefined && !(Number.isSafeInteger(toProve) && (toProve as number) > 0))
+				throw new CloudToolArgumentRefusal("toProve must be the number of an entry in senses.toProve");
 			let explorationCount: 2 | 3 | null = null;
 			if (raw.explorationCount !== undefined && raw.explorationCount !== null) {
 				if (raw.explorationCount !== 2 && raw.explorationCount !== 3) {
@@ -2147,6 +2168,7 @@ export function createStartSurfaceSessionTool(
 				...(notifyOnReady !== undefined ? { notifyOnReady } : {}),
 				...(reviewPolicy !== undefined ? { reviewPolicy } : {}),
 				...(missionId !== undefined ? { missionId } : {}),
+				...(toProve !== undefined ? { toProve: toProve as number } : {}),
 				...(claimedPaths && claimedPaths.length > 0 ? { claimedPaths } : {}),
 			};
 		},
