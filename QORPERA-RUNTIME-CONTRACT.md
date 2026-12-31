@@ -2939,14 +2939,19 @@ Migration `20261001005000`. Off for every company until an operator sets
    is. Only the Co-Founder's own company run writes it. Other faults go in a drawer.
 2. **One taker.** Work nobody asked for takes an entry, and one session at a time holds
    it. What a member asks for takes none.
-3. **Three ends.** Proven, false, or with the owner; at most five wait for the owner. The
-   Co-Founder never writes "proven" by itself: a stranger does, or the owner's own word.
+3. **Three ends.** Proven, false, or with the owner; at most five wait for the owner. Only
+   a stranger proves, never an agent, also not on a member's word. The owner has no way to
+   say yes to an entry yet: until they do, it stays with them.
 4. **The stranger** is an internal session on the same Interface, paid by the login of
    the session it tries. It is told the sentence and the commit and nothing of how it was
-   made, and it stages nothing. After a second no the entry is free again.
-5. **The owner's yes** is as before. If they turn down proven work, the entry opens again.
+   made, it gets no secret, and it stages nothing. After a second no the entry is free
+   again, after two such rounds it is locked. A stranger nobody waits for is stopped.
+5. **A proof is of one version.** When a session goes on after it, or the owner turns the
+   work down, the entry opens again. An agent cannot go on with a session whose entry is
+   locked, taken or off the list, and stopping a turn brings no untried work to the owner.
+   A member may go on with any session.
 6. With `sentences_by` = `session` there is no common list, and each session writes its
-   own sentence before it begins. Taking and strangers are the same.
+   own sentence once, before it hands in any work. Taking and strangers are the same.
 
 2026-10-01 amendment: a usage limit stops the run (founder decision, Sign in
 with ChatGPT choice 3). When the login paying for a run reaches its usage

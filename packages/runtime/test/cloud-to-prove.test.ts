@@ -84,6 +84,7 @@ describe("what must be true", () => {
 		);
 		const wrongs: JsonValue[] = [
 			{ action: "win" },
+			{ action: "proven", number: 1, note: "The owner said so" },
 			{ action: "add", says: "x".repeat(161) },
 			{ action: "read", other: 1 },
 		];
@@ -129,6 +130,9 @@ describe("what must be true", () => {
 		});
 		expect(brief).toContain("A visitor sees the price.");
 		expect(brief).toContain(`git archive ${"c".repeat(40)}`);
+		expect(brief).toContain("mktemp -d");
+		expect(brief).toContain("Do not open its README.");
+		expect(brief).not.toContain("checks.json");
 		for (const hidden of ["secret", "Build the price", "Staged Mode", "Company Interfaces"])
 			expect(brief).not.toContain(hidden);
 	});

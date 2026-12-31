@@ -15,10 +15,10 @@ update public.qorpera_fill_places_companies set sentences_by = 'cofounder' where
 |---|---|
 | null | Nothing. No list, no stranger |
 | `cofounder` | The Co-Founder keeps one list of at most eight entries. Work it starts without being asked takes one |
-| `session` | No common list. Each such session writes its own sentence and "shown when" before it begins |
+| `session` | No common list. Each such session writes its own sentence and "shown when" once, before it hands in any work |
 
 In both, one session holds an entry at a time and a stranger tries it. So the two can be compared: one week each, judged
-as in §3. The list is kept when the setting changes.
+as in §3. The list is kept when the setting changes; what sessions wrote and nobody proved goes to the drawer.
 
 It needs a runtime with `cloud-to-prove.ts`. With an older one, sessions the Co-Founder starts by itself are refused in
 `cofounder`, because it cannot name an entry. Apply the migration in any order, and switch on only after the release.
@@ -26,8 +26,11 @@ It needs a runtime with `cloud-to-prove.ts`. With an older one, sessions the Co-
 ## 2. What a stranger is
 
 A session of its own on the same Interface, internal, paid by the login of the session it tries. It starts on the
-published version and unpacks the finished commit into `/tmp`. It gets the sentence, "shown when" and the commit, and
-none of the request, summary, list, lessons or earlier sessions. It can still read the company's files: only its words
+published version and unpacks the finished commit into a new folder of its own. It gets the sentence, "shown when" and
+the commit, and none of the request, summary, list, lessons or earlier sessions, and no secret or sign-in. It starts the
+thing only by the `build`, `start`, `preview` or `dev` script of `package.json`, or as plain files, and is told not to open
+the README: what it is told about starting comes from the platform and cannot carry a word from the maker. So work that
+needs a secret, Python or Docker cannot be proven in this version. It can still read the company's files: only its words
 forbid it. It has no tool to stage, ask or publish, and whatever it commits is staged nowhere.
 
 | It says | Then |
@@ -36,6 +39,10 @@ forbid it. It has no tool to stage, ask or publish, and whatever it commits is s
 | `failed`, first time | The work goes back with the one thing that stopped it, and a new stranger tries |
 | `failed`, second time | The session fails and the entry is free. After two such sessions it is locked until it is said smaller |
 | Nothing | The session fails, and the entry loses nothing |
+
+When the session it tries goes on or is discarded meanwhile, the stranger is stopped. A proof is of one version: when the
+session goes on, its entry opens again. An agent cannot go on with a session whose entry is locked, taken or off the list;
+a member can.
 
 Only Interfaces with a repository get one. Finished work elsewhere ends with the owner. A stranger goes before all other
 work the company starts: it takes the next place at once, counts as one in use from then on, and is not held by
@@ -76,4 +83,6 @@ Both are one sentence of their own in `cloud-runtime-hire-overlays.ts`:
 ## 5. What gets past it
 
 `manage_mission` and `spawn_cross_surface_session` start work without an entry, and Scheduled Agents on an Interface do
-too. A stranger is the same model as the maker. It shows that a thing works, never that somebody wants it.
+too. So does going on with a session a member once asked for. Of several options in one session a stranger tries the last.
+It can reach the company's databases with the `data` command: only its words keep it from changing them. The owner cannot
+yet say yes to an entry that waits for them: it stays there, and takes one of the five places, until it is put away. A stranger is the same model as the maker. It shows that a thing works, never that somebody wants it.

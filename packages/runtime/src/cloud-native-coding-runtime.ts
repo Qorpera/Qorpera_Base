@@ -162,7 +162,13 @@ import {
 	SURFACE_STAGED_CODING_INSTRUCTIONS,
 	type SurfaceCodingTurnBinding,
 } from "./cloud-surface-turn-context.ts";
-import { STRANGER_INSTRUCTIONS, STRANGER_NOT_REPORTED, strangerReported, withOwnSentence } from "./cloud-to-prove.ts";
+import {
+	SENTENCE_FIRST,
+	STRANGER_INSTRUCTIONS,
+	STRANGER_NOT_REPORTED,
+	strangerReported,
+	withOwnSentence,
+} from "./cloud-to-prove.ts";
 import type { CloudVoiceChannel } from "./cloud-voice-channel.ts";
 import type { CloudWakeEnvelope } from "./cloud-wake-bus.ts";
 
@@ -909,6 +915,7 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 		const surfaceSession = context.surfaceSession;
 		const stranger = surfaceSession?.toProve?.kind === "stranger";
 		let strangerAnswered = false;
+		let owesSentence = surfaceSession?.toProve?.kind === "write";
 		if (isSurfaceWorkspace && !surfaceSession) throw new Error("CODING_SURFACE_SESSION_REQUIRED");
 		if (!isSurfaceWorkspace && surfaceSession && !surfaceSession.recordChange)
 			throw new Error("CODING_SURFACE_RECORD_CHANGE_REQUIRED");
@@ -1268,6 +1275,8 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 						)
 							throw new Error("CODING_SUBMISSION_IDENTITY_DIFFERS");
 						if (stranger && !strangerAnswered) throw new CloudToolRefusal(STRANGER_NOT_REPORTED);
+						if (owesSentence && initial.coding.baseSha && input.headSha !== initial.coding.baseSha)
+							throw new CloudToolRefusal(SENTENCE_FIRST);
 						if (finishPreflight) {
 							const conflictFeedback = await finishPreflight(input, toolContext);
 							if (conflictFeedback !== null) {
@@ -1487,8 +1496,14 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 						}
 					: undefined;
 			let lastRecordedHeadSha: string | null = null;
-			const ownSentence = (tool: CloudNativeTool): CloudNativeTool =>
-				surfaceSession?.writeOwnSentence ? withOwnSentence(tool, surfaceSession.writeOwnSentence) : tool;
+			const ownSentence = (tool: CloudNativeTool): CloudNativeTool => {
+				const write = surfaceSession?.writeOwnSentence;
+				if (!write) return tool;
+				return withOwnSentence(tool, async (says, shownWhen, writeSignal) => {
+					await write(says, shownWhen, writeSignal);
+					owesSentence = false;
+				});
+			};
 			const recordChangeTool = surfaceSession?.recordChange
 				? [
 						createCodingRecordChangeTool(
@@ -1536,6 +1551,7 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 											}
 										}
 									}
+									if (owesSentence) throw new CloudToolRefusal(SENTENCE_FIRST);
 									const result = await surfaceSession.recordChange!(targetSessionId, enriched, toolContext);
 									if (!request.optionGroup) {
 										lastRecordedHeadSha = request.commitSha;

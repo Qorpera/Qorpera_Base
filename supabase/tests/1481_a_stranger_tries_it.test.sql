@@ -48,6 +48,46 @@ begin
 	return coalesce(v, '');
 end $$;
 
+create function pg_temp.st_steer(p_run jsonb, p_session uuid) returns text language plpgsql as $$
+begin
+	perform pg_temp.cis_host(p_run, 'qorpera_native_surface_steer_session', jsonb_build_object('p_session_id', p_session, 'p_message', 'Go on',
+		'p_run_id', p_run ->> 'runId'));
+	return 'ok';
+exception when others then return sqlerrm;
+end $$;
+create function pg_temp.st_own(p_session uuid, p_says text) returns text language plpgsql as $$
+begin
+	perform public.qorpera_native_to_prove_own(pg_temp.clp_company(), p_session, (pg_temp.cis_session(p_session)).lease_token, p_says, 'Put two in: both are there.');
+	return 'ok';
+exception when others then return sqlerrm;
+end $$;
+create function pg_temp.st_secret() returns void language plpgsql as $$
+declare v_authority uuid; v_secret constant uuid := '14810000-0000-4000-8000-000000000071'; v_envelope constant bytea := 'sealed';
+begin
+	set local session_replication_role = replica;
+	insert into public.qorpera_cloud_secret_broker_authorities(profile_id, service_origin, key_id, capability_sha256)
+	values (pg_temp.clp_company(), 'https://broker.example.test', 'kek-1481', repeat('7', 64))
+	on conflict (profile_id) do update set capability_sha256 = excluded.capability_sha256, key_id = excluded.key_id returning id into v_authority;
+	insert into public.qorpera_cloud_secrets(id, profile_id, environment_id, broker_authority_id, owner_kind, owner_user_id, connector_id,
+		secret_name, purpose, current_version, created_by_user_id)
+	values (v_secret, pg_temp.clp_company(), pg_temp.cwf_environment(), v_authority, 'member', pg_temp.cis_dana(), 'environment', 'pay_key', 'Pays', 1,
+		pg_temp.cis_dana());
+	insert into public.qorpera_cloud_secret_versions(secret_id, version, broker_authority_id, key_id, encrypted_envelope, envelope_sha256,
+		created_by_user_id)
+	values (v_secret, 1, v_authority, 'kek-1481', v_envelope, encode(extensions.digest(v_envelope, 'sha256'), 'hex'), pg_temp.cis_dana());
+	set local session_replication_role = origin;
+end $$;
+create function pg_temp.st_secrets(p_turn jsonb) returns text language plpgsql as $$
+declare v_names jsonb := public.qorpera_read_coding_turn_context(p_turn - array['worker', 'surfaceLease']) -> 'secretNames'; v_self text := session_user;
+	v_authority uuid := (select id from public.qorpera_cloud_secret_broker_authorities where profile_id = pg_temp.clp_company());
+	v_lease uuid := (select lease_token from public.qorpera_coding_sessions where worker_id = (p_turn ->> 'worker')::uuid); v_served jsonb;
+begin
+	perform set_config('session_authorization', 'qorpera_secret_broker', true);
+	v_served := public.qorpera_authorize_coding_environment(v_authority, repeat('7', 64), (p_turn ->> 'worker')::uuid, v_lease, 'exec-1461');
+	perform set_config('session_authorization', v_self, true);
+	return v_names::text || ' ' || jsonb_array_length(v_served -> 'secrets');
+end $$;
+
 select pg_temp.cis_service(format('select public.qorpera_service_bootstrap_company_surfaces(%L, %L)', pg_temp.clp_company(), pg_temp.cis_dana())) \g /dev/null
 select pg_temp.cis_member(pg_temp.cis_dana(), format('select public.qorpera_set_automation_login(%L, true)', (pg_temp.tp_pulse()).id)) \g /dev/null
 insert into public.qorpera_fill_places_companies(profile_id, sentences_by) values (pg_temp.clp_company(), 'cofounder');
@@ -151,7 +191,7 @@ begin
 	perform pg_temp.tp_start_refused(v_run, 1, 'failed twice');
 	perform pg_temp.cwf_end(v_run);
 	perform pg_temp.base_assert(public.qorpera_to_prove_text(pg_temp.clp_company(), true) like '%LOCKED%', '5: locked after two sessions');
-	perform public.qorpera_to_prove_change(pg_temp.clp_company(), '{"action":"reword","number":1,"says":"A visitor sees one price."}', false);
+	perform public.qorpera_to_prove_change(pg_temp.clp_company(), '{"action":"reword","number":1,"says":"A visitor sees one price."}');
 	perform pg_temp.base_assert((pg_temp.tp_entry(1)).fails = 0, '5: said smaller, it is open');
 end $$;
 rollback to savepoint st_ready;
@@ -175,10 +215,6 @@ begin
 	perform pg_temp.st_breaks(v_turn);
 	perform pg_temp.base_assert((pg_temp.cis_session(v_stranger)).state = 'queued' and (pg_temp.cis_session(v_session)).state = 'needs_input',
 		'7: a stranger whose turn breaks tries once more');
-	perform pg_temp.base_assert(pg_temp.st_reply(v_session, 'Make it larger') = 'ok', '7: the owner may reply meanwhile');
-	perform pg_temp.st_tries(v_session, 'passed', 'Fine.');
-	perform pg_temp.base_assert((pg_temp.cis_session(v_session)).state = 'running' and (pg_temp.tp_entry(1)).place = 'list'
-		and (pg_temp.cis_session(v_stranger)).state = 'discarded', '7: then an answer about the old version proves nothing');
 end $$;
 rollback to savepoint st_ready;
 
@@ -233,14 +269,11 @@ begin
 	v_read := pg_temp.st_read(v_session) -> 'toProve';
 	perform pg_temp.base_assert(v_read = jsonb_build_object('kind', 'write', 'list', E'Aim: People buy without help.\n1. A visitor sees what it costs.'
 		|| ' Taken by "Show the price".'), '9: the session is asked for its own sentence and sees the others'': ' || v_read::text);
-	perform pg_temp.cis_change(v_session, 'Basket', '4', 'basket.html');
-	perform pg_temp.cis_done(v_turn, '4');
-	perform pg_temp.base_assert((pg_temp.cis_session(v_session)).state = 'queued' and (pg_temp.st_stranger(v_session)).id is null, '9: without one it goes back');
-	v_turn := pg_temp.cis_turn(v_session);
 	perform pg_temp.cis_service(format('select to_jsonb(public.qorpera_native_to_prove_own(%L, %L, %L, %L, %L)::text)', pg_temp.clp_company(), v_session,
 		v_turn ->> 'surfaceLease', 'A visitor can keep two things.', 'Put two in the basket: both are there.'));
 	v_read := pg_temp.st_read(v_session) -> 'toProve';
 	perform pg_temp.base_assert(v_read ->> 'kind' = 'take' and v_read ->> 'number' = '2', '9: then it has its own: ' || v_read::text);
+	perform pg_temp.cis_change(v_session, 'Basket', '4', 'basket.html');
 	perform pg_temp.cis_done(v_turn, '4');
 	perform pg_temp.base_assert((pg_temp.st_stranger(v_session)).prompt = E'A visitor can keep two things.\nPut two in the basket: both are there.',
 		'9: and a stranger tries that');
@@ -255,5 +288,175 @@ begin
 	perform pg_temp.cis_change(v_asked, 'Thing', '5', 'thing.html');
 	perform pg_temp.cis_done(v_turn, '5');
 	perform pg_temp.base_assert((pg_temp.cis_session(v_asked)).state = 'ready' and (pg_temp.st_stranger(v_asked)).id is null, '9: and meets no stranger');
+end $$;
+rollback to savepoint st_ready;
+
+do $$
+declare v_talk jsonb := pg_temp.cis_post(pg_temp.cis_dana(), (select staff_agent_id from public.qorpera_company_cofounders
+	where profile_id = pg_temp.clp_company()), 'Thanks');
+begin
+	update public.qorpera_surface_sessions set state = 'discarded' where id = pg_temp.cis('built')::uuid;
+	perform pg_temp.tp_refuses(v_talk, '{"action":"proven","number":1,"note":"The owner confirmed"}', 'Unknown action');
+	perform pg_temp.base_assert((pg_temp.tp_entry(1)).place = 'list', '11: a member''s thanks proves nothing');
+end $$;
+rollback to savepoint st_ready;
+
+do $$
+declare v_session uuid := pg_temp.cis('built')::uuid; v_run jsonb;
+begin
+	perform pg_temp.st_builds(v_session, '2');
+	perform pg_temp.st_tries(v_session, 'passed', 'Fine.');
+	perform pg_temp.st_hears();
+	v_run := pg_temp.tp_check_in();
+	perform pg_temp.base_assert(pg_temp.st_steer(v_run, v_session) = 'ok', '12: the Co-Founder may go on with proven work');
+	perform pg_temp.cwf_end(v_run);
+	perform pg_temp.base_assert((pg_temp.tp_entry(1)).place = 'list' and (pg_temp.tp_entry(1)).ended_by_session_id is null
+		and (pg_temp.cis_session(v_session)).to_prove_id is not null, '12: and what it proved is open again');
+	perform pg_temp.st_builds(v_session, '3');
+	perform pg_temp.base_assert((pg_temp.cis_session(v_session)).state = 'needs_input'
+		and (pg_temp.st_stranger(v_session)).origin_ref ->> 'triesCommit' = repeat('3', 40), '12: so a stranger tries the new version');
+end $$;
+rollback to savepoint st_ready;
+
+do $$
+declare v_session uuid := pg_temp.cis('built')::uuid; v_run jsonb; v text;
+begin
+	for v_round in 1 .. 2 loop
+		perform pg_temp.st_builds(v_session, (v_round * 2)::text);
+		perform pg_temp.st_tries(v_session, 'failed', 'No.');
+		perform pg_temp.st_builds(v_session, (v_round * 2 + 1)::text);
+		perform pg_temp.st_tries(v_session, 'failed', 'No.');
+		perform pg_temp.st_hears();
+		v_run := pg_temp.tp_check_in();
+		v := pg_temp.st_steer(v_run, v_session);
+		perform pg_temp.cwf_end(v_run);
+		perform pg_temp.base_assert((pg_temp.tp_entry(1)).fails = v_round and (v = 'ok') = (v_round = 1), '13: the lock holds for the session that has the entry: '
+			|| v_round || ' ' || v);
+	end loop;
+	perform pg_temp.base_assert(v like '%entry%' and (pg_temp.cis_session(v_session)).state = 'failed', '13: and says why: ' || v);
+	perform pg_temp.base_assert(pg_temp.st_reply(v_session, 'Go on anyway') = 'ok' and (pg_temp.cis_session(v_session)).state = 'queued',
+		'13: a member may always go on');
+end $$;
+rollback to savepoint st_ready;
+
+do $$
+declare v_session uuid := pg_temp.cis('built')::uuid; v_run jsonb; v text;
+begin
+	perform pg_temp.st_builds(v_session, '2');
+	perform pg_temp.st_tries(v_session, null, null);
+	perform pg_temp.st_hears();
+	v_run := pg_temp.tp_check_in();
+	perform pg_temp.tp_says(v_run, '{"action":"drawer","number":1}');
+	v := pg_temp.st_steer(v_run, v_session);
+	perform pg_temp.base_assert(v like '%entry%' and (pg_temp.cis_session(v_session)).state = 'failed', '14: work whose entry is gone goes no further: ' || v);
+end $$;
+rollback to savepoint st_ready;
+
+do $$
+declare v_session uuid := pg_temp.cis('built')::uuid; v_turn jsonb;
+begin
+	v_turn := pg_temp.cis_turn(v_session);
+	perform pg_temp.cis_change(v_session, 'Price', '2', 'index.html');
+	perform pg_temp.c4_end_job((v_turn ->> 'runId')::uuid, 'completed');
+	perform pg_temp.cis_service(format('select public.qorpera_native_surface_cancel_session_turn(%L, %L)', pg_temp.clp_company(), v_session));
+	perform pg_temp.base_assert((pg_temp.cis_session(v_session)).state = 'failed', '15: stopping a turn halfway brings no untried work to the owner, it is '
+		|| (pg_temp.cis_session(v_session)).state);
+end $$;
+rollback to savepoint st_ready;
+
+do $$
+declare v_session uuid := pg_temp.cis('built')::uuid; v_stranger uuid; v_turn jsonb; v_worker uuid;
+begin
+	perform pg_temp.st_builds(v_session, '2');
+	v_stranger := (pg_temp.st_stranger(v_session)).id;
+	v_turn := pg_temp.cis_turn(v_stranger);
+	v_worker := (v_turn ->> 'worker')::uuid;
+	perform pg_temp.base_assert(pg_temp.st_reply(v_session, 'Make it larger') = 'ok', '16: the owner replies');
+	perform pg_temp.base_assert((pg_temp.cis_session(v_stranger)).state = 'discarded'
+		and (select state = 'cancelled' from public.qorpera_runtime_workers where id = v_worker)
+		and (select phase = 'cancelled' and archived_at is not null from public.qorpera_coding_sessions where worker_id = v_worker)
+		and (pg_temp.tp_entry(1)).place = 'list' and (pg_temp.cis_session(v_session)).state = 'queued', '16: a stranger nobody waits for is stopped');
+end $$;
+rollback to savepoint st_ready;
+
+do $$
+declare v_session uuid := pg_temp.cis('built')::uuid;
+begin
+	perform pg_temp.st_builds(v_session, '2');
+	perform pg_temp.cis_member(pg_temp.cis_dana(), format('select public.qorpera_discard_surface_session(%L)', v_session));
+	perform pg_temp.base_assert((pg_temp.st_stranger(v_session)).state = 'discarded', '17: also when the work is discarded');
+end $$;
+rollback to savepoint st_ready;
+
+do $$
+declare v_session uuid := pg_temp.cis('built')::uuid; v_stranger uuid;
+begin
+	perform pg_temp.st_builds(v_session, '2');
+	v_stranger := pg_temp.st_tries(v_session, 'passed', 'Fine.');
+	perform pg_temp.base_assert((select worker.state <> 'active' and coding.archived_at is not null
+		from public.qorpera_runtime_workers as worker join public.qorpera_coding_sessions as coding on coding.worker_id = worker.id
+		where worker.surface_session_id = v_stranger), '18: a stranger who is done leaves the machine');
+end $$;
+rollback to savepoint st_ready;
+
+do $$
+declare v_session uuid := pg_temp.cis('built')::uuid; v_turn jsonb;
+begin
+	perform pg_temp.st_secret();
+	v_turn := pg_temp.cis_turn(v_session);
+	perform pg_temp.base_assert(pg_temp.st_secrets(v_turn) = '["PAY_KEY"] 1', '19: who builds has the secret: ' || pg_temp.st_secrets(v_turn));
+	perform pg_temp.cis_change(v_session, 'Price', '2', 'index.html');
+	perform pg_temp.cis_done(v_turn, '2');
+	v_turn := pg_temp.cis_turn((pg_temp.st_stranger(v_session)).id);
+	perform pg_temp.base_assert(pg_temp.st_secrets(v_turn) = '[] 0', '19: who tries has none: ' || pg_temp.st_secrets(v_turn));
+end $$;
+rollback to savepoint st_ready;
+
+do $$
+declare v_run jsonb := pg_temp.tp_check_in();
+begin
+	update public.qorpera_surface_sessions set state = 'discarded' where id = pg_temp.cis('built')::uuid;
+	update public.qorpera_to_prove set fails = 2 where id = (pg_temp.tp_entry(1)).id;
+	perform pg_temp.tp_refuses(v_run, '{"action":"reword","number":1}', 'say it smaller');
+	perform pg_temp.tp_refuses(v_run, '{"action":"reword","number":1,"says":"a visitor sees what it costs"}', 'say it smaller');
+	perform pg_temp.tp_says(v_run, '{"action":"false","number":1,"note":"No."}');
+	perform pg_temp.tp_refuses(v_run, '{"action":"add","number":1}', 'say it smaller');
+	perform pg_temp.tp_refuses(v_run, '{"action":"add","says":"A visitor sees what it costs","shownWhen":"Look.","ifFalse":"Lost."}', 'says that already');
+	perform pg_temp.tp_says(v_run, '{"action":"add","number":1,"says":"A visitor sees one price."}');
+	perform pg_temp.base_assert((pg_temp.tp_entry(1)).fails = 0 and (pg_temp.tp_entry(1)).place = 'list', '20: only new words open the lock');
+end $$;
+rollback to savepoint st_ready;
+
+update public.qorpera_fill_places_companies set sentences_by = 'session';
+do $$
+declare v_run jsonb := pg_temp.tp_check_in(); v_session uuid; v_turn jsonb; v_first text; v_again text;
+begin
+	perform pg_temp.tp_refuses(v_run, '{"action":"add","says":"B","shownWhen":"C","ifFalse":"D"}', 'Each session writes its own');
+	v_session := pg_temp.tp_starts(v_run, 'Add a basket', null);
+	perform pg_temp.cwf_end(v_run);
+	v_turn := pg_temp.cis_turn(v_session);
+	v_first := pg_temp.st_own(v_session, 'A visitor can keep two things.');
+	v_again := pg_temp.st_own(v_session, 'A visitor sees a basket.');
+	perform pg_temp.base_assert(v_first = 'ok' and v_again <> 'ok' and (pg_temp.tp_entry(2)).says = 'A visitor can keep two things.',
+		'21: a sentence is written once: ' || v_again);
+	perform pg_temp.cis_done(v_turn, '1');
+	update public.qorpera_fill_places_companies set sentences_by = 'cofounder';
+	perform pg_temp.base_assert((pg_temp.tp_entry(2)).place = 'drawer' and (pg_temp.tp_entry(1)).place = 'list',
+		'21: what sessions wrote and nobody showed does not land on the common list');
+end $$;
+rollback to savepoint st_ready;
+
+update public.qorpera_fill_places_companies set sentences_by = 'session';
+do $$
+declare v_run jsonb := pg_temp.tp_check_in(); v_session uuid; v_turn jsonb;
+begin
+	v_session := pg_temp.tp_starts(v_run, 'Add a basket', null);
+	perform pg_temp.cwf_end(v_run);
+	v_turn := pg_temp.cis_turn(v_session);
+	perform pg_temp.cis_change(v_session, 'Basket', '4', 'basket.html');
+	perform pg_temp.base_assert(pg_temp.st_own(v_session, 'A visitor sees a basket.') <> 'ok', '22: no sentence is fitted to what is made already');
+	perform pg_temp.cis_done(v_turn, '4');
+	perform pg_temp.base_assert((pg_temp.cis_session(v_session)).state = 'failed' and (pg_temp.st_stranger(v_session)).id is null,
+		'22: work without one ends there');
 end $$;
 rollback;

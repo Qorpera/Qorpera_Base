@@ -99,7 +99,6 @@ begin
 		and (pg_temp.cis_session(v_second)).to_prove_id is not null, '3: one that comes back later has lost it to the next');
 	update public.qorpera_surface_sessions set state = 'discarded' where id in (v_first, v_second);
 
-	perform pg_temp.tp_refuses(v_run, '{"action":"proven","number":1,"note":"I saw it."}', 'Only a stranger or the owner');
 	perform pg_temp.tp_refuses(v_run, '{"action":"false","number":1}', 'Say in note');
 	v_list := pg_temp.tp_says(v_run, '{"action":"false","number":1,"note":"Nobody looks for a price."}');
 	perform pg_temp.base_assert(v_list like E'%Ended lately:\n1. A visitor sees what it costs. FALSE: Nobody looks for a price.%', '4: ended: ' || v_list);
@@ -112,7 +111,7 @@ begin
 	perform pg_temp.tp_refuses(v_run, '{"action":"add","number":3}', 'needs shownWhen');
 
 	for v_i in 1 .. 7 loop perform pg_temp.tp_says(v_run, v_new || jsonb_build_object('says', 'Entry ' || v_i)); end loop;
-	perform pg_temp.tp_refuses(v_run, v_new, 'holds eight');
+	perform pg_temp.tp_refuses(v_run, v_new || '{"says":"One too many"}', 'holds eight');
 	perform pg_temp.base_assert((select count(*) = 8 from public.qorpera_to_prove where place = 'list'), '5: eight, and the ninth is not kept');
 	for v_i in 4 .. 8 loop perform pg_temp.tp_says(v_run, jsonb_build_object('action', 'owner', 'number', v_i, 'note', 'May we?')); end loop;
 	perform pg_temp.tp_refuses(v_run, '{"action":"owner","number":9,"note":"May we?"}', 'Five already wait');
@@ -120,8 +119,6 @@ begin
 
 	v_talk := pg_temp.cis_post(pg_temp.cis_dana(), pg_temp.cwf_alice(), 'Yes, and build a thing');
 	perform pg_temp.base_assert(pg_temp.tp_starts(v_talk, 'Asked for', null) is not null, '6: what a member asks for takes no entry');
-	v_list := public.qorpera_to_prove_change(pg_temp.clp_company(), '{"action":"proven","number":4,"note":"They paid."}', true);
-	perform pg_temp.base_assert((pg_temp.tp_entry(4)).ended_as = 'proven', '6: the owner''s word proves: ' || v_list);
 	perform pg_temp.cwf_end(v_talk);
 
 	update public.qorpera_fill_places_companies set sentences_by = null where profile_id = pg_temp.clp_company();
