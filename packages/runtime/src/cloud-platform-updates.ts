@@ -728,6 +728,13 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		text: "Your agents, conversations and coding sessions now use GPT-6.3 Astra (gpt-6.3-astra) by default on OpenAI. Earlier Astra choices move to this model. Members can still choose GPT-6.2 Sol (gpt-6.2-sol) in a conversation or in Settings. Existing Sol choices stay in effect.",
 	},
 	{
+		id: "website-forms-arrive",
+		kind: "capability",
+		date: "2026-12-31",
+		title: "Forms on the company's website can write to its mailbox",
+		text: "A form on the company's website can now send what a visitor writes straight to the company's mailbox, where it is answered like an email. Until now nothing told a session that builds a website where a form should send, so a form from before this may say thank you and send nothing. Look once at every website that is live: have a session send each contact, order or sign-up form, and rebuild those that reach nobody. The company needs a mailbox first and somebody who answers it: if it has none, tell an owner or admin once that they can add one in Inbox. Sessions are given the mailbox's address themselves.",
+	},
+	{
 		id: "missions-dag-and-cross-surface-swarms",
 		kind: "capability",
 		date: "2026-12-12",
@@ -761,13 +768,6 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		date: "2026-12-26",
 		title: "A member's own Anthropic API key can pay for Claude",
 		text: "A member can save their own Anthropic API key in Settings. Work on Claude it pays for is billed to them by Anthropic, up to the monthly limit they chose. A Claude worker or coding session uses such a key only for a member who chose Claude for coding. When the limit is reached, the credit is gone or the key no longer works, that work waits and the member is told: tell them what waits and why, and never ask for a key in chat; it is typed only in Settings.",
-	},
-	{
-		id: "website-forms-arrive",
-		kind: "capability",
-		date: "2026-12-31",
-		title: "Forms on the company's website can write to its mailbox",
-		text: "A form on the company's website can now send what a visitor writes straight to the company's mailbox, where it is answered like an email. Until now nothing told a session that builds a website where a form should send, so a form from before this may say thank you and send nothing. Look once at every website that is live: have a session send each contact, order or sign-up form, and rebuild those that reach nobody. The company needs a mailbox first and somebody who answers it: if it has none, tell an owner or admin once that they can add one in Inbox. Sessions are given the mailbox's address themselves.",
 	},
 	{
 		id: "claude-opus-5-6",
