@@ -9,10 +9,10 @@ export interface RpcCatalogEntry {
 }
 
 export const RPC_CATALOG_META = {
-	migrationCount: 1031,
-	lastMigration: "20261001502000_company_self_building.sql",
-	migrationsSha256: "b01fa24ff9c4147d345e03bd98934a666642250f50910cd246b3485889cbfbd1",
-	rpcCount: 3432,
+	migrationCount: 1032,
+	lastMigration: "20261001504000_company_senses_stops.sql",
+	migrationsSha256: "2f2e4255229eb3fea67fd293c4514555ec4c84d68699227c3ef85e8c9b089c58",
+	rpcCount: 3434,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -835,6 +835,7 @@ export const RPC_CATALOG = {
 	qorpera_company_state_worker_targets: { overloads: [{ r: ["p_environment_id","p_unit"], o: [] }], roles: [] },
 	qorpera_company_state_worker_todo_file: { overloads: [{ r: ["p_folder_key"], o: [] }], roles: [] },
 	qorpera_company_state_workers_under: { overloads: [{ r: ["p_environment_id","p_key","p_active"], o: [] }], roles: [] },
+	qorpera_company_stops: { overloads: [{ r: ["p_profile_id","p_cofounder_staff_id"], o: [] }], roles: [] },
 	qorpera_company_token_revocations_open: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: [] },
 	qorpera_company_unattended: { overloads: [{ r: ["p_company_id"], o: [] }], roles: [] },
 	qorpera_company_uses_path_gateway: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: ["authenticated","service_role"] },
@@ -2722,6 +2723,7 @@ export const RPC_CATALOG = {
 	qorpera_run_image_gemini_key: { overloads: [{ r: ["p_run"], o: [] }], roles: [] },
 	qorpera_run_is_gemini_coding: { overloads: [{ r: ["p_run"], o: [] }], roles: [] },
 	qorpera_run_is_gemini_conversation: { overloads: [{ r: ["p_run"], o: [] }], roles: [] },
+	qorpera_run_is_internal: { overloads: [{ r: ["p_run_id"], o: [] }], roles: [] },
 	qorpera_run_keeps_queue_day: { overloads: [{ r: ["p_run"], o: [] }], roles: [] },
 	qorpera_run_last_progress_at: { overloads: [{ r: ["p_run_id","p_started_at"], o: [] }], roles: [] },
 	qorpera_run_last_signal: { overloads: [{ r: ["p_run_id","p_signal_kind"], o: [] }], roles: [] },
