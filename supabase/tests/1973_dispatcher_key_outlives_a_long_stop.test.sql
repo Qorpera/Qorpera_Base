@@ -56,7 +56,8 @@ select pg_temp.dk_assert(pg_temp.dk_rotate('b', 'c') and pg_temp.dk_valid('c') a
 select pg_temp.dk_assert(pg_temp.dk_revived() = 1, 'a key exchanged after its end is not shown to the operator');
 
 select pg_temp.dk_stand_still('-1 day');
-select pg_temp.dk_assert(pg_temp.dk_rotate('c', 'c') and pg_temp.dk_valid('c') and exists (
+select pg_temp.dk_assert(pg_temp.dk_rotate('c', 'c') and pg_temp.dk_valid('c'), 'a replay is refused');
+select pg_temp.dk_assert(exists (
 	select 1 from public.qorpera_runner_orchestrators where id = pg_temp.dk_id()
 		and control_token_expires_at < statement_timestamp() + interval '2 days'), 'a replay prolongs a key in place');
 
