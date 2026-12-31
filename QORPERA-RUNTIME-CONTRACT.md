@@ -2332,10 +2332,11 @@ Attended threads keep the bundle default.
 2026-12-31 amendment: a company-wide automation follows its owner's effort. Its
 routine version's effort is nobody's choice, so a run takes the effort its owner
 has for conversations when the run is created (Default models), on a Claude
-login and on ChatGPT alike; an owner who chose none has the conversations'
-default. On ChatGPT `xhigh` becomes high, as `threadEfforts` are for a member's
-turns only. An automation with an effort of its own keeps it, and a routine file
-keeps the effort it names. An automation aimed at an Interface makes coding work,
+login and on ChatGPT alike, and medium when that owner chose none: the
+conversations' own default is for a quick chat, not for work nobody watches. On
+ChatGPT `xhigh` becomes high, as `threadEfforts` are for a member's turns only.
+An automation with an effort of its own keeps it, and a routine file keeps the
+effort it names. An automation aimed at an Interface makes coding work,
 which follows its owner's coding effort (migration `20261001011000`).
 
 2026-09-24 amendment: thread model and effort. A member picks the model

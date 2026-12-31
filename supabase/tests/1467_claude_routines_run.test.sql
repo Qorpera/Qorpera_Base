@@ -129,7 +129,7 @@ declare v_pulse uuid := pg_temp.cis('pulse')::uuid; v_wake public.qorpera_wake_o
 	v_before timestamptz;
 begin
 	v_binding := pg_temp.cwf_go(v_wake);
-	perform pg_temp.base_assert(pg_temp.cwf_on_claude(v_binding, 'claude-fable-5-2', 'low'), '2: it runs on its owner''s Claude login: '
+	perform pg_temp.base_assert(pg_temp.cwf_on_claude(v_binding, 'claude-fable-5-2', 'medium'), '2: it runs on its owner''s Claude login: '
 		|| to_jsonb(pg_temp.cwf_run(v_binding))::text);
 	perform pg_temp.base_assert(pg_temp.crr_due(v_pulse) = 'held', '2: a run at work holds the next');
 	v_before := (pg_temp.crr_automation(v_pulse)).last_run_at;
@@ -169,7 +169,7 @@ begin
 	perform pg_temp.base_assert(pg_temp.crr_due(v_pulse) = 'started', '4: the old owner''s waiting run gives way');
 	v_wake := pg_temp.crr_waiting(v_pulse);
 	perform pg_temp.base_assert(v_wake.requested_by_user_id = v_dana and pg_temp.cwf_on_claude(pg_temp.cwf_go(v_wake), 'claude-fable-5-2',
-		'low', pg_temp.cis('login')::uuid), '4: and it runs on hers');
+		'medium', pg_temp.cis('login')::uuid), '4: and it runs on hers');
 	perform pg_temp.base_assert(pg_temp.crr_set(v_pulse, false, v_dana) like '22023%', '4: a member without ChatGPT keeps it there');
 end $$;
 rollback to savepoint crr_pulse;

@@ -62,7 +62,26 @@ begin
 	end loop;
 	delete from public.qorpera_member_default_models where user_id = pg_temp.clp_owner();
 	v_run := pg_temp.fe_run(v_pulse);
-	perform pg_temp.base_assert((pg_temp.cwf_run(v_run)).reasoning_effort = 'low', '3: an owner who chose nothing has it at the effort of their conversations');
+	perform pg_temp.base_assert((pg_temp.cwf_run(v_run)).reasoning_effort = 'medium', '3: medium for an owner who chose nothing');
+	perform pg_temp.cwf_end(v_run);
+	perform pg_temp.fe_effort(null);
+	v_run := pg_temp.fe_run(v_pulse);
+	perform pg_temp.base_assert((pg_temp.cwf_run(v_run)).reasoning_effort = 'medium', '3: also for one who chose only a model');
+end $$;
+rollback to savepoint fe_ready;
+
+do $$
+declare v_pulse uuid := pg_temp.cis('pulse')::uuid; v_chose boolean; v_run jsonb;
+begin
+	foreach v_chose in array array[true, false] loop
+		if v_chose then perform pg_temp.fe_effort(null);
+		else delete from public.qorpera_member_default_models where user_id = pg_temp.clp_owner(); end if;
+		v_run := pg_temp.fe_run(v_pulse);
+		perform pg_temp.base_assert(pg_temp.cwf_on_claude(v_run, 'claude-opus-5-6', 'medium')
+			and public.qorpera_interface_run_payer(pg_temp.clp_company(), (v_run ->> 'runId')::uuid, false) ->> 'effort' = 'medium',
+			'6: medium on Claude too, and for what it starts, when its owner chose no effort: ' || to_jsonb(pg_temp.cwf_run(v_run))::text);
+		perform pg_temp.cwf_end(v_run);
+	end loop;
 end $$;
 rollback to savepoint fe_ready;
 
@@ -84,6 +103,7 @@ rollback to savepoint fe_ready;
 do $$
 declare v_claude boolean; v_id uuid; v_run jsonb; v jsonb;
 begin
+	perform pg_temp.cwf_end(pg_temp.fe_run(pg_temp.cis('pulse')::uuid));
 	foreach v_claude in array array[true, false] loop
 		perform pg_temp.fe_effort('high');
 		if not v_claude then perform pg_temp.crt_conversation(pg_temp.clp_owner(), 'gpt-6.2-sol'); end if;
