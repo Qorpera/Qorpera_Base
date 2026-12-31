@@ -46,11 +46,15 @@ begin
 	perform pg_temp.cis_keep('pattern', v_run ->> 'runId');
 end $$;
 
+set constraints all immediate;
+alter table public.qorpera_execution_runs disable trigger all;
+alter table public.qorpera_execution_sponsor_reservations disable trigger all;
+alter table public.qorpera_runner_assignments disable trigger all;
+set constraints all deferred;
 create function pg_temp.fp_works(p_from timestamptz, p_to timestamptz default null) returns uuid language plpgsql as $$
 declare v_run uuid := extensions.gen_random_uuid(); v_job uuid := extensions.gen_random_uuid(); v_pattern uuid := pg_temp.cis('pattern')::uuid;
 	v_new jsonb := jsonb_build_object('run_id', v_run, 'job_id', v_job, 'created_at', p_from);
 begin
-	set local session_replication_role = replica;
 	insert into public.qorpera_execution_runs select (jsonb_populate_record(run, v_new || jsonb_build_object('id', v_run, 'source_id', v_run))).*
 	from public.qorpera_execution_runs as run where run.id = v_pattern;
 	insert into public.qorpera_execution_sponsor_reservations select (jsonb_populate_record(paid, v_new || '{"status":"reserved","settled_at":null,"actual_microusd":null}')).*
@@ -58,7 +62,6 @@ begin
 	insert into public.qorpera_runner_assignments select (jsonb_populate_record(attempt, v_new || jsonb_build_object('id', v_run,
 		'claim_id', v_run, 'accepted_at', p_from, 'finished_at', p_to, 'status', case when p_to is null then 'accepted' else 'completed' end))).*
 	from public.qorpera_runner_assignments as attempt where attempt.run_id = v_pattern;
-	set local session_replication_role = origin;
 	return v_run;
 end $$;
 create function pg_temp.fp_reads(p_used numeric, p_reset timestamptz) returns void language sql as $$
@@ -84,11 +87,9 @@ begin
 		perform pg_temp.base_claims('service_role');
 		for v_going in select * from pg_temp.fp_going where ends_at <= v_t order by ends_at, run loop
 			delete from pg_temp.fp_going where run = v_going.run;
-			set local session_replication_role = replica;
 			update public.qorpera_runner_assignments set status = 'completed', finished_at = v_t where run_id = v_going.run;
 			update public.qorpera_wake_occurrences set status = 'cancelled', finished_at = v_t
 			where status = 'queued' and (source_kind <> 'schedule' or v_going.ending = 'looked');
-			set local session_replication_role = origin;
 			if v_going.ending = 'looked' then
 				select version.prompt into v_said from public.qorpera_cloud_routine_versions as version
 				where version.routine_id = (pg_temp.fp_pulse()).routine_id order by version.version desc limit 1;
@@ -127,9 +128,10 @@ begin
 			end if;
 		end if;
 		select company.used into v_before from public.qorpera_filled_company(pg_temp.clp_company(), v_t) as company;
+		perform pg_temp.base_claims('service_role');
 		v_claimed := public.qorpera_surface_claim_pending_jobs_for_lane(16, 'sessions');
 		if jsonb_path_exists(v_claimed, '$.automations[*] ? (@.key == "cofounder-pulse")') then
-			perform pg_temp.fp_check_in();
+			perform public.qorpera_surface_trigger_automation((pg_temp.fp_pulse()).id);
 			insert into pg_temp.fp_going values (pg_temp.fp_works(v_t), null, v_t + interval '4 minutes', 'looked');
 		end if;
 		for v_id in select (item ->> 'sessionId')::uuid from jsonb_array_elements(v_claimed -> 'sessions') as item loop
