@@ -2911,6 +2911,30 @@ nobody's payer, and plans are still never pooled or rotated.
    the end, also when it uses none of it: "they get and own what they are assigned"
    (founder, 31 December).
 
+2026-12-31 amendment: the free places of a plan are filled (step 2 of "Plans that add
+up"). Migration `20261001004000`. Off for every company until an operator names it in
+`qorpera_fill_places_companies`. Plans are still never pooled or rotated.
+
+1. **The plan** is the Claude plan the owner put `cofounder-pulse` on, when that owner
+   gave the company a share of it. No other login is looked at, and what the check-in
+   starts is paid by the same login, as before. A ChatGPT plan is not filled.
+2. **The check-in** comes when a place is free, no work waits for one, the company is
+   not paused, not at rest and has computer hours, and the login can pay. It is told the
+   free places and what goes on in the company, and asked what must be true for the
+   company to win and is not proven yet. It may leave a place empty.
+3. **Interface work waits for a place.** Interface sessions the company starts itself,
+   mission tasks and Scheduled Agents included, begin only when a place is free, and so
+   does a company-wide check-in. What a member starts or asks for in a chat, also as a
+   mission, is never held back. Routines, todo workers, chats, and the runs in which an
+   agent answers a report or a conversation take places but do not wait for one. So the
+   number at work can be above the places.
+4. **It slows down** after looks that start nothing and after work that fails, up to
+   four hours. Without room it is quiet.
+5. **An interface where five finished things wait for a member** gets no new session from
+   the company. A member can still start one there, and work already begun goes on. A
+   mission counts as one thing, once it is ready to approve or has failed. The number is
+   `finished_limit`, and the founder has not decided it.
+
 2026-10-01 amendment: a usage limit stops the run (founder decision, Sign in
 with ChatGPT choice 3). When the login paying for a run reaches its usage
 limit, that run fails and the member is told; it never moves to another login.
