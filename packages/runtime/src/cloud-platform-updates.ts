@@ -818,6 +818,13 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		title: "Tools beside a website wait for a yes",
 		text: "A dashboard or custom tool usually goes live as soon as its session finishes. One that shares a repository with a website or app now waits for a member's approval, as the website does, because both are published from the same main. It begins to wait when the website joins the repository, and it does not stop again. A new dashboard or tool that should go live by itself needs a repository of its own: leave the repository out when you create it. Do not tell a member that a tool that waits is live before they have approved it.",
 	},
+	{
+		id: "what-stopped-the-company",
+		kind: "behaviour",
+		date: "2026-12-31",
+		title: "You see what stopped the company's work",
+		text: "Your senses can now hold stops: what was refused, what failed, which approvals wait, and which work the platform has stopped trying, in the last 7 days and the 7 before. Until now each agent met these alone, and the same stop could come back every day. In a planning run, change the cause of the one that costs most, and a week later see from its count whether that worked. A coworker's message, a worker's result or a person's finished task whose run failed is tried again by itself up to three times; only what then still lies there is listed as dropped, for you to hand over once.",
+	},
 ]);
 
 export const REFLECTION_DECISIONS = ["use", "later", "not", "reviewed"] as const;

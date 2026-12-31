@@ -882,6 +882,13 @@ it("says only what fits the run's tools, and leaves the founding work once the v
 	expect(planning(without("end_role"))).not.toContain("end_role");
 	expect(planning(without("update_reading"))).not.toContain("decide the team for where the company stands now");
 	expect(planning(without("update_reading"))).toContain("Start from your context's senses");
+	expect(planning(without("update_reading"))).toContain("senses.stops is what held the company's own work back");
+	expect(planning(all)).toContain("A refusal stands: never seek the refused action by another route.");
+	expect(planning(all).indexOf("senses.stops is what")).toBeGreaterThan(
+		planning(all).indexOf("# Your planning run\n"),
+	);
+	expect(full).not.toContain("senses.stops is what");
+	expect(full).toContain("and in stops what was refused, failed or dropped in the last 7 days");
 	expect(planning(all)).toContain("Keep the company's map as your own posted app named company");
 	expect(planning(without("save_app"))).not.toContain("Keep the company's map");
 	expect(planning(without("save_app"))).toContain(

@@ -319,6 +319,11 @@ it("reads the senses as the Co-Founder's run answer them, and the company's memb
 		runId: binding.runId,
 		agents: [{ handle: "research", todos: { open: 2, blocked: 1, doneLast7d: 3 } }],
 		members: [{ userId: MEMBER, role: "owner", login: { state: "ready" } }],
+		facts: "f".repeat(8000),
+		stops: {
+			days: 7,
+			refused: [{ agent: "research", tool: "send_email", count: 2, before: 5, why: "w".repeat(3000) }],
+		},
 	};
 	const call = vi.fn<CloudCompanyPathControl["call"]>(async (method) =>
 		method === "qorpera_describe_company_senses"

@@ -1344,9 +1344,9 @@ describe("cloud surface runtime tools", () => {
 		});
 	});
 
-	it("builds a high-signal Surface-First Co-Founder overlay (v23) with zero legacy hiring or doc-sprawl while preserving v21", () => {
-		expect(CLOUD_RUNTIME_HIRE_OVERLAY_VERSION).toBe("qorpera.hire-overlay/v21");
-		expect(CLOUD_RUNTIME_SURFACE_FIRST_OVERLAY_VERSION).toBe("qorpera.hire-overlay/v24");
+	it("builds a high-signal Surface-First Co-Founder overlay with zero legacy hiring or doc-sprawl", () => {
+		expect(CLOUD_RUNTIME_HIRE_OVERLAY_VERSION).toBe("qorpera.hire-overlay/v26");
+		expect(CLOUD_RUNTIME_SURFACE_FIRST_OVERLAY_VERSION).toBe("qorpera.hire-overlay/v25");
 
 		const surfaceHas = (tool: string) =>
 			new Set([
@@ -1392,6 +1392,17 @@ describe("cloud surface runtime tools", () => {
 		expect(combined).toContain("cofounder-pulse");
 		expect(combined).toContain("stay silent");
 		expect(combined).toContain("senses.surfaces");
+		expect(surfacePlanning).toContain("senses.stops is what held the company's own work back");
+		expect(surfacePlanning).toContain("A refusal stands: never seek the refused action by another route.");
+		expect(surfacePlaybook).not.toContain("senses.stops");
+		expect(surfacePlanning).not.toContain("a stop is no entry on its list");
+		expect(
+			cloudCoFounderPlanningRun({
+				has: (tool) => tool === "to_prove" || surfaceHas(tool),
+				visionAgreed: false,
+				surfaceFirst: true,
+			}),
+		).toContain("a stop is no entry on its list and gets no session of its own");
 		expect(combined).toContain("QorperaOS/surfaces/<slug>/notes/");
 		expect(combined).toContain("static mock");
 		expect(combined).toContain("Settings → Company connections");

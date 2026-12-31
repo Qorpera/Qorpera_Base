@@ -1141,6 +1141,18 @@ The answer is at most 8,192 bytes. While it would pass that, it leaves out the l
 agents from the end (`agentsTruncated`), never the Co-Founder's row, which comes first. What no cut reaches
 (that row, at most 20 members, the views and the fixed keys) stays near 5 KiB at most.
 
+**What stopped the company (20261001504000; built, not live).** The answer also has `stops`, outside the 8,192
+bytes and at most 3,072 of its own (`truncated` when cut), or null when it could not be read. It covers runs of
+company conversations only, never the platform's own sessions, such as a stranger who tries finished work. `count` is the last 7 days, `before` the 7 days before those.
+- `refused` (at most 5): actions the review denied, by `agent`, `tool` and `rule`, with the last reason as `why`.
+- `failed` (at most 5): runs that ended as failed, by `agent` and `why` (the error's `[code=...]`, else its text).
+- `dropped` (at most 8): work closed in `qorpera_lost_handoffs` that somebody should see to, since the
+  Co-Founder's last completed routine run began: `agent`, `kind`, `from` (a coworker's message), `at`, and `why`:
+  `tries_used`, `work_saved`, `outcome_unknown`, `too_old` or `could_not_start`.
+- `approvals`: `count` of approval cards nobody has answered in the agents' own threads, and the `oldest` three.
+
+A run that read files only some agents may read (`qorpera_run_log_narrow`) is counted, but its `why` is left out.
+
 **Built (F2-1b, migration 20260928269440):**
 - Part A. `qorpera_company_state_run_folder(env, agent, coworkers)` gives the folder names of a
   `folder-v2` run's agent and of the coworkers its context lists (null for a `snapshot-v1` company
