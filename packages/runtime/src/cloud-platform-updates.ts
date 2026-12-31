@@ -745,8 +745,8 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		id: "pages-opened-before-done",
 		kind: "behaviour",
 		date: "2026-12-31",
-		title: "A website is opened in a browser before it is handed in",
-		text: "Before a session hands in a website or web app made of static files, Qorpera now opens its pages in a browser: links, buttons, forms (nothing is really sent) and the page on a phone. What does not work goes back to the session once; what is left stands in checksSummary in inspect_surface_session, also when no browser started. Read it before you call a website done, and tell the member plainly what is still broken. Until now only the session itself looked, so an older website may have dead links, buttons or forms: when you next have one changed, ask that session to mend those too. A site with its own server is not opened: ask for a try of it.",
+		title: "A website is opened in a browser when it is handed in",
+		text: "When a session hands in a website made of static files, Qorpera opens its pages in a browser, wide and on a phone. It looks for pages that stay empty, files and links that are not there, and scripts that stop with an error, and tells the session once. What remains stands as a remark in checksSummary in inspect_surface_session, also when no browser started; it fails nothing. It presses no button and sends no form, so ask the session to try those itself, and tell the member plainly what is still broken. A site with its own server is not opened.",
 	},
 	{
 		id: "background-agent-coordination",

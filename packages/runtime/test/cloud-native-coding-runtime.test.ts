@@ -1,10 +1,10 @@
 import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, rm, stat } from "node:fs/promises";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 import type { JsonValue } from "@qorpera/contracts";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -2884,13 +2884,17 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 				log: { offset: 0, nextOffset: bytes, totalBytes: bytes, limitBytes: 67108864, limitReached: false },
 			};
 		});
-		const reportProgress = vi.fn(async (sessionId: string, request: { checksSummary?: unknown }) => ({
-			sessionId,
-			currentActivity: null,
-			progressSteps: [],
-			checksSummary: request.checksSummary ?? null,
-			updatedAt: new Date().toISOString(),
-		}));
+		let stored: unknown = null;
+		const reportProgress = vi.fn(async (sessionId: string, request: { checksSummary?: unknown }) => {
+			stored = request.checksSummary ?? stored;
+			return {
+				sessionId,
+				currentActivity: null,
+				progressSteps: [],
+				checksSummary: stored,
+				updatedAt: new Date().toISOString(),
+			};
+		});
 		const identityRoot = await mkdtemp(join(tmpdir(), "coding-page-gate-"));
 		try {
 			vi.mocked(runCloudNativeRunToolSession).mockImplementationOnce(async (session) => {
@@ -2909,9 +2913,7 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 								f.context,
 							);
 							const text = answer.kind === "text" ? answer.value : "";
-							expect(finishTool.refused?.(answer)).toBe(
-								text.includes("look_again") ? "invalid_response" : undefined,
-							);
+							expect(finishTool.refused?.(answer)).toBe(undefined);
 							return text;
 						},
 						(checksSummary) => {
@@ -2947,126 +2949,65 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 		}
 		return { f, commands, reportProgress };
 	};
-	const look = (faults: unknown[]) =>
-		`QORPERA_PAGE_CHECK:${JSON.stringify({ state: "opened", pages: ["/"], pressed: 2, forms: 1, short: false, committed: false, faults })}`;
-	const silentForm = { kind: "form", text: "The form sends nothing.", pages: ["/"], more: 0 };
+	const look = (...faults: string[]) =>
+		`QORPERA_PAGE_CHECK:${JSON.stringify({ state: "opened", pages: ["/"], short: false, faults: faults.map((text) => ({ kind: "file", text, pages: ["/"] })) })}`;
 
-	it("opens a website before it is handed in, returns what does not work, and hands in the mended commit", async () => {
+	it("tells a session once what its website lacks, and hands in the next commit with what remains as a remark", async () => {
 		const { f, commands, reportProgress } = await websiteTurn({
-			answers: [look([silentForm]), look([])],
+			answers: [look("The picture is gone."), look("The link is gone.")],
+			surface: { reviewPolicy: "checks_only" },
 			act: async (finish, report, { coding }) => {
 				await report({ status: "passed", summary: "Built.", commands: [{ name: "build", status: "passed" }] });
-				const returned = await finish("one", "b".repeat(40));
-				expect(returned).toContain("The form sends nothing.");
+				expect(await finish("one", "b".repeat(40))).toContain("The picture is gone.");
 				expect(coding.submission).toBeNull();
 				expect(await finish("two", "c".repeat(40))).toContain("submitted");
 			},
 		});
 		expect(f.coding.submission).toMatchObject({ headSha: "c".repeat(40) });
 		expect(commands).toHaveLength(2);
-		expect(commands[0]).toContain(`'${"b".repeat(40)}' '${"a".repeat(40)}' '' 'website'`);
-		expect(reportProgress).toHaveBeenCalledTimes(2);
-		expect(reportProgress.mock.calls[1]![1]).toEqual({
+		expect(commands[0]).toContain(`'${"b".repeat(40)}' '' 'website'`);
+		expect(reportProgress.mock.calls.at(-1)![1]).toEqual({
 			checksSummary: {
 				status: "passed",
-				summary: "Built. Opened in a browser: 1 pages, 2 buttons pressed, 1 forms tried.",
-				commands: [
-					{ name: "build", status: "passed" },
-					{ name: "Open the page in a browser", status: "passed" },
-				],
+				summary: "Built. Opened by Qorpera: this remained. The link is gone.",
+				commands: [{ name: "build", status: "passed" }],
 			},
 		});
 	});
 
-	it("runs the look on the session's own repository: a page left out of the commit comes back, the same page committed goes in", async () => {
+	it("runs the look on the session's own repository, and hands in a commit the agent leaves as it is", async () => {
 		const root = await mkdtemp(join(tmpdir(), "coding-page-repository-"));
 		const git = (...args: string[]) =>
 			spawnSync("git", ["-c", "user.name=T", "-c", "user.email=t@example.invalid", ...args], {
 				cwd: root,
 				encoding: "utf8",
 			}).stdout.trim();
-		const commit = (files: Record<string, string>, ...add: string[]) => {
-			for (const [path, text] of Object.entries(files)) {
-				mkdirSync(join(root, dirname(path)), { recursive: true });
-				writeFileSync(join(root, path), text);
-			}
-			git("add", ...add);
-			git("commit", "-q", "-m", "work");
-			return git("rev-parse", "HEAD");
-		};
 		try {
 			git("init", "-q", "-b", "main");
-			const baseSha = commit({ "README.md": "cups" }, "README.md");
-			const page = '<!doctype html><meta name="viewport" content="width=device-width"><h1>Cups</h1>';
-			const checks = JSON.stringify({ site: { folder: "public" } });
-			const forgotten = commit(
-				{ ".qorpera/checks.json": checks, "public/index.html": page },
-				".qorpera/checks.json",
-			);
-			let mended = "";
-			const { f } = await websiteTurn({
+			writeFileSync(join(root, "README.md"), "cups");
+			git("add", "README.md");
+			git("commit", "-q", "-m", "work");
+			const { f, reportProgress } = await websiteTurn({
 				root,
-				baseSha,
-				act: async (finish, _report, { coding }) => {
-					expect(await finish("one", forgotten)).toContain("your commit has no index.html there");
-					expect(coding.submission).toBeNull();
-					mended = commit({}, "public");
-					expect(await finish("two", mended)).toContain("submitted");
+				act: async (finish) => {
+					expect(await finish("one", git("rev-parse", "HEAD"))).toContain("submitted");
 				},
 			});
-			expect(f.coding.submission).toMatchObject({ headSha: mended });
+			expect(f.coding.submission).not.toBeNull();
+			expect(reportProgress).not.toHaveBeenCalled();
 		} finally {
 			await rm(root, { recursive: true, force: true });
 		}
-	}, 60_000);
-
-	it("tells a fault of this change from one that was there before, and keeps no work back for the old one", async () => {
-		const committed = (faults: unknown[]) => look(faults).replace('"committed":false', '"committed":true');
-		const oldPicture = { kind: "file", text: "The old picture is gone.", pages: ["/"], more: 0 };
-		const both = await websiteTurn({
-			answers: [
-				committed([silentForm, oldPicture]),
-				committed([oldPicture]),
-				committed([oldPicture]),
-				committed([oldPicture]),
-			],
-			act: async (finish) => {
-				expect(await finish("one", "b".repeat(40))).toMatch(
-					/sends nothing[\s\S]*before your change[\s\S]*old picture/,
-				);
-				expect(await finish("two", "c".repeat(40))).toContain("submitted");
-			},
-		});
-		expect(both.commands.map((command) => command.match(/-- '([0-9a-f])/)?.[1])).toEqual(["b", "a", "c", "a"]);
-		expect(both.reportProgress.mock.calls.at(-1)![1]).toMatchObject({
-			checksSummary: {
-				status: "passed",
-				summary: expect.stringContaining("Broken before this change: The old picture is gone."),
-			},
-		});
 	});
 
-	it("hands in a commit the agent stands by, with the fault on the session's checks", async () => {
-		const { f, commands, reportProgress } = await websiteTurn({
-			answers: [look([silentForm])],
-			act: async (finish) => {
-				await finish("one", "b".repeat(40));
-				expect(await finish("two", "b".repeat(40))).toContain("submitted");
-			},
-		});
-		expect(f.coding.submission).toMatchObject({ headSha: "b".repeat(40), summary: "The shop is ready." });
-		expect(commands).toHaveLength(1);
-		expect(reportProgress.mock.calls.at(-1)![1]).toMatchObject({ checksSummary: { status: "failed" } });
-	});
-
-	it("opens nothing for a turn without a commit, a phone app or a merge of parallel work, and nothing it cannot read holds work back", async () => {
+	it("opens nothing for a turn without a commit, a phone app or a merge of parallel work, and an unread look holds nothing back", async () => {
 		for (const surface of [
 			{ surfaceKind: "mobile_app" },
 			{ surfaceKind: "desktop_app" },
 			{ isInternalReconciliation: true },
 		]) {
 			const { f, commands } = await websiteTurn({
-				answers: [look([silentForm])],
+				answers: [look("Gone.")],
 				surface,
 				act: async (finish) => {
 					expect(await finish("one", "b".repeat(40))).toContain("submitted");
@@ -3076,7 +3017,7 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 			expect(commands).toHaveLength(0);
 		}
 		const same = await websiteTurn({
-			answers: [look([silentForm])],
+			answers: [look("Gone.")],
 			act: async (finish) => {
 				expect(await finish("one", "a".repeat(40))).toContain("submitted");
 			},
@@ -3088,8 +3029,9 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 				expect(await finish("one", "b".repeat(40))).toContain("submitted");
 			},
 		});
-		expect(unread.commands).toHaveLength(1);
-		expect(unread.reportProgress).not.toHaveBeenCalled();
+		expect(unread.reportProgress.mock.calls.at(-1)![1]).toEqual({
+			checksSummary: { status: "skipped", summary: expect.stringContaining("Opened by Qorpera: no.") },
+		});
 	});
 
 	it("fails open on preflight transport error and skips preflight for unchanged headSha and GitHub repos", async () => {

@@ -12,7 +12,6 @@ import {
 	type JsonValue,
 	parseCloudCodingPullRequest,
 	parseCloudCodingRepository,
-	type SurfaceSessionChecksSummary,
 	UUID_PATTERN as UUID,
 } from "@qorpera/contracts";
 import { withAbortScopes } from "./abort-scope.ts";
@@ -48,12 +47,7 @@ import {
 import type { CloudChatGptPlanAuth, CloudCodexSubagentChannel } from "./cloud-codex-tool-session.ts";
 import { type CloudCodingCommandGateway, cloudCodingCommandTools } from "./cloud-coding-command-tools.ts";
 import { CODING_INSPECT_IMAGE_SCHEMA } from "./cloud-coding-image-inspect.ts";
-import {
-	CODING_FINISH_PAGE_SCHEMA,
-	createFinishPageGate,
-	pageCheckSummary,
-	runCodingPageCheck,
-} from "./cloud-coding-page-check.ts";
+import { createFinishPageGate, runCodingPageCheck } from "./cloud-coding-page-check.ts";
 import { CODING_MAKE_PICTURE_SCHEMA, createCodingPictureTool } from "./cloud-coding-picture-tool.ts";
 import {
 	CODING_FINISH_CONFLICT_SCHEMA,
@@ -164,11 +158,11 @@ import {
 	buildCompanyInterfacesSection,
 	buildSurfaceTurnBrief,
 	type CompanyInterfacesContext,
-	SURFACE_PAGE_OPENED,
 	SURFACE_SESSION_CLOSING,
 	SURFACE_SESSION_REVIEW,
 	SURFACE_STAGED_CODING_INSTRUCTIONS,
 	type SurfaceCodingTurnBinding,
+	surfacePageIsOpened,
 } from "./cloud-surface-turn-context.ts";
 import type { CloudVoiceChannel } from "./cloud-voice-channel.ts";
 import type { CloudWakeEnvelope } from "./cloud-wake-bus.ts";
@@ -342,7 +336,6 @@ export const CLAUDE_SURFACE_CODING_SYSTEM_NOTE = [
 	"For UI/web changes, start a local dev or preview server, capture desktop (1280x800) and mobile (390x844) screenshots with headless Chromium or Playwright, inspect them directly with Read, fix issues, and stop temporary servers and remove temporary screenshots before committing. When given a reference website URL, capture multiple scrolled viewport slices (e.g. 1440x900 down the page plus 390x844 mobile), inspect each with Read, and adapt its structural skeleton and visual rhythm to the company's qorpera-identity.css tokens.",
 	"For each cohesive user-visible deliverable, commit cleanly and call mcp__qorpera__coding_record_change with title, summary, parentSha, and commitSha (passing an existing changeId when revising an open change in place; pass createNew: true only for a distinct new deliverable). Keep each change atomic and conflict-minimizing. " +
 		SURFACE_SESSION_CLOSING,
-	SURFACE_PAGE_OPENED,
 	"Never pause with mcp__qorpera__coding_ask for taste or layout preferences — stage a clean visual Preview (or optionGroup variants) instead. Only when genuinely hard-blocked on a decision you cannot resolve from company files or context should you call mcp__qorpera__coding_ask in plain words without internal harness jargon (it escalates to the Co-Founder). For a read-only or no-change turn where HEAD still equals baseSha, call mcp__qorpera__coding_finish with that headSha and your factual summary.",
 	"For non-trivial tasks, use parallel Task subagents for read-only codebase/company inspection, multi-file audits, visual/test verification, and independent review before staging. For parallel disjoint file edits, isolate each contributor in a sibling worktree via mcp__qorpera__coding_subworktree_create, inspect with coding_subworktree_diff, squash-merge back with coding_subworktree_merge, and remove with coding_subworktree_cleanup; only the main session may call mcp__qorpera__coding_finish or mcp__qorpera__coding_ask.",
 	"Every turn MUST end with mcp__qorpera__coding_finish or mcp__qorpera__coding_ask; ending with plain text alone fails the turn and stages nothing. Stop modifying the repository after submitting.",
@@ -1261,7 +1254,6 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 						if (content.kind !== "text") return undefined;
 						try {
 							const parsed = JSON.parse(content.value) as { schema?: unknown };
-							if (parsed?.schema === CODING_FINISH_PAGE_SCHEMA) return "invalid_response";
 							return parsed?.schema === CODING_FINISH_CONFLICT_SCHEMA ? "stale_version" : undefined;
 						} catch {
 							return undefined;
@@ -1469,48 +1461,25 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 							return checked.conflicted ? formatCodingFinishConflictFeedback(checked) : null;
 						}
 					: undefined;
-			let reportedChecks: SurfaceSessionChecksSummary | null = null;
-			const reportProgress: SurfaceCodingTurnBinding["reportProgress"] =
-				surfaceSession?.reportProgress &&
-				(async (targetSessionId, request, toolContext) => {
-					const result = await surfaceSession.reportProgress!(targetSessionId, request, toolContext);
-					if (request.checksSummary !== undefined) reportedChecks = request.checksSummary;
-					return result;
-				});
-			if (
-				surfaceSession &&
-				!surfaceSession.isInternalReconciliation &&
-				surfaceSession.surfaceKind !== "mobile_app" &&
-				surfaceSession.surfaceKind !== "desktop_app"
-			) {
-				const baseSha = typeof initial.coding.baseSha === "string" ? initial.coding.baseSha : null;
+			if (surfaceSession && surfacePageIsOpened(surfaceSession)) {
 				const pageGate = createFinishPageGate({
 					look: (headSha, operationKey, toolContext) =>
 						runCodingPageCheck({
 							machine: { scope, identity: initial.identity, operations, gateway: guarded },
 							headSha,
-							baseSha: baseSha ?? headSha,
 							subpath: surfaceSession.repositorySubpath ?? null,
 							repositoryName: repository.name,
 							operationKey,
 							context: toolContext,
 						}),
-					record: async (report, toolContext) => {
-						const checksSummary = pageCheckSummary(report, reportedChecks, surfaceSession.reviewPolicy ?? "none");
-						if (!checksSummary || !surfaceSession.reportProgress) return;
-						try {
-							await surfaceSession.reportProgress(surfaceSession.sessionId, { checksSummary }, toolContext);
-						} catch {
-							toolContext.signal.throwIfAborted();
-						}
-					},
+					checks: async (request, toolContext) =>
+						(await surfaceSession.reportProgress?.(surfaceSession.sessionId, request, toolContext))
+							?.checksSummary ?? null,
 				});
-				finishPreflight = async (input, toolContext) => {
-					const headSha = typeof input.headSha === "string" ? input.headSha : "";
-					return headSha && headSha !== baseSha
-						? pageGate(headSha, String(input.operationKey), toolContext)
+				finishPreflight = async (input, toolContext) =>
+					typeof input.headSha === "string" && input.headSha !== initial.coding.baseSha
+						? pageGate(input.headSha, String(input.operationKey), toolContext)
 						: null;
-				};
 			}
 			let lastRecordedHeadSha: string | null = null;
 			const recordChangeTool = surfaceSession?.recordChange
@@ -1583,10 +1552,10 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 							}),
 						]
 					: []),
-				...(surfaceSession && !surfaceSession.isInternalReconciliation && reportProgress
+				...(surfaceSession && !surfaceSession.isInternalReconciliation && surfaceSession.reportProgress
 					? [
 							createCodingReportProgressTool(surfaceSession.sessionId, {
-								reportProgress,
+								reportProgress: surfaceSession.reportProgress,
 							}),
 						]
 					: []),
