@@ -1608,8 +1608,8 @@ describe("managed app supervision, rolling NDJSON logs, and crash summaries", ()
 		await prepareMachineGuest(m.machineId, 1, m.ports);
 		await refreshMachineLease(900_000, m.ports);
 		const bootId = await m.ports.bootId!();
-		const line = async (commandId: string, times = 1) => {
-			const text = `${bootId} ${commandId} 1234\n`.repeat(times);
+		const line = async (commandId: string, times = 1, usage = "1234") => {
+			const text = `${bootId} ${commandId} ${usage}\n`.repeat(times);
 			await appendFile(join(m.root, "run", "relays-ended.log"), text);
 			return text.length;
 		};
@@ -1798,9 +1798,52 @@ describe("managed app supervision, rolling NDJSON logs, and crash summaries", ()
 		}
 	});
 
+	it("stops the units of a long log's commands one call at a time, and tells a new end meanwhile", async () => {
+		const d = await listening();
+		const ended = Array.from({ length: 450 }, () => randomUUID());
+		for (const commandId of ended) {
+			await mkdir(join(d.m.root, "var", "commands", commandId), { recursive: true });
+			await writeFile(join(d.m.root, "var", "commands", commandId, "completion.json"), "{}");
+		}
+		const ask = d.m.system.getMockImplementation()!;
+		const stopped: string[][] = [];
+		let running = 0;
+		let most = 0;
+		let letGo = (): void => {};
+		const held = new Promise<void>((resolve) => {
+			letGo = resolve;
+		});
+		d.m.system.mockImplementation(async (executable, args) => {
+			if (args[0] !== "stop" || !ended.some((commandId) => args[1]?.includes(commandId)))
+				return ask(executable, args);
+			stopped.push(args.slice(1));
+			most = Math.max(most, ++running);
+			await held;
+			running--;
+			return "";
+		});
+		await d.line(randomUUID(), 8000);
+		for (const commandId of ended) await d.line(commandId);
+		try {
+			const [command] = await d.start(1);
+			await d.seen(() => expect(d.frames("reply")).toHaveLength(1));
+			await d.seen(() => expect(running).toBe(1));
+			await d.end(command);
+			await d.seen(() => expect(d.frames("event")).toMatchObject([succeeded(command)]));
+			letGo();
+			await d.seen(() => expect(stopped.flat()).toHaveLength(ended.length));
+			expect(stopped.flat()).toEqual(ended.map((commandId) => `qorpera-machine-command-${commandId}.service`));
+			expect(most).toBe(1);
+			expect(stopped.length).toBeLessThanOrEqual(5);
+		} finally {
+			letGo();
+			await d.stop();
+		}
+	});
+
 	it("says a command's end at once behind more ended commands than one read holds", async () => {
 		const d = await listening();
-		const old = await d.line(randomUUID(), 40_000);
+		const old = await d.line(randomUUID(), 4000, "1".repeat(1000));
 		expect(old).toBeGreaterThan(12 * 262_144);
 		const [command] = await d.start(1);
 		await d.seen(() => expect(d.frames("reply")).toHaveLength(1));
