@@ -868,8 +868,9 @@ export const SETTINGS: Record<string, string> = {
 		"Foreløbig to. Efter ca. 40 timers agentarbejde ved vi, hvor hurtigt agenterne bruger abonnementet.",
 	"This company has used its share. The plan starts afresh {when}.":
 		"Virksomheden har brugt sin andel. Abonnementet starter forfra {when}.",
-	"The plan is down to its last 10%, which is kept free. It starts afresh {when}.":
-		"Der er kun de sidste 10% af abonnementet tilbage, og de holdes fri. Det starter forfra {when}.",
+	"The plan is used up. It starts afresh {when}.": "Abonnementet er brugt op. Det starter forfra {when}.",
+	"The last 10% is kept free until 12 hours before the plan starts afresh {when}.":
+		"De sidste 10% holdes fri indtil 12 timer før, abonnementet starter forfra {when}.",
 	"This company's model has reached its own limit on the plan.":
 		"Virksomhedens model har nået sin egen grænse på abonnementet.",
 	"The number comes with the next reading of the plan.": "Tallet kommer, næste gang abonnementets forbrug aflæses.",

@@ -2758,13 +2758,21 @@ describe("several Claude logins, one In use", () => {
 		it.each([
 			["learning", 2, "Room for 2 agents", "Two for now."],
 			["share_used", 0, "Room for 0 agents", "This company has used its share."],
-			["plan_used", 0, "Room for 0 agents", "The plan is down to its last 10%"],
+			["plan_used", 0, "Room for 0 agents", "The plan is used up."],
 			["model_used", 0, "Room for 0 agents", "This company's model has reached its own limit"],
 			["no_reading", null, "Room is not known yet", "The number comes with the next reading"],
 		] as const)("tells %s in a sentence of its own", async (why, places, title, sentence) => {
 			await open([{ ...ready, room: { ...ready.room!, why, places } }]);
 			expect(room()?.textContent).toContain(title);
 			expect(room()?.textContent).toContain(sentence);
+		});
+
+		it("says that the last tenth is kept while the plan's end is more than 12 hours away", async () => {
+			const resetsAt = new Date(Date.now() + 13 * 3_600_000).toISOString();
+			await open([{ ...ready, room: { ...ready.room!, why: "plan_used", places: 0, resetsAt } }]);
+			expect(room()?.textContent).toContain(
+				"The last 10% is kept free until 12 hours before the plan starts afresh",
+			);
 		});
 
 		it("asks for the share first, and shows nothing where the company has none of this", async () => {

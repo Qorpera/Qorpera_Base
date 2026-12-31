@@ -3,6 +3,7 @@ import { h } from "../../ui/dom.ts";
 import { presentationLocale, t, timeZoneOption } from "../../ui/preferences.ts";
 
 const SHARES = [10, 20, 25, 30, 40, 50, 60, 70, 75, 80, 90, 100] as const;
+const LAST_HOURS_MS = 12 * 3_600_000;
 const PACES = [
 	{ id: "even", early: false, byDay: false },
 	{ id: "early", early: true, byDay: false },
@@ -49,7 +50,9 @@ function reason(room: WebPlanRoom): string {
 		case "share_used":
 			return t("This company has used its share. The plan starts afresh {when}.", { when });
 		case "plan_used":
-			return t("The plan is down to its last 10%, which is kept free. It starts afresh {when}.", { when });
+			return room.resetsAt && Date.parse(room.resetsAt) - Date.now() <= LAST_HOURS_MS
+				? t("The plan is used up. It starts afresh {when}.", { when })
+				: t("The last 10% is kept free until 12 hours before the plan starts afresh {when}.", { when });
 		case "model_used":
 			return t("This company's model has reached its own limit on the plan.");
 		case "no_reading":

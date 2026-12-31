@@ -65,6 +65,10 @@ A speed read too high gives too few places. One read a little low gives a place 
 hours take back, because what is left is measured again each hour. `real_percent` holds the owner's use too, so the check says little
 about a plan that is also used outside Qorpera.
 
+In the last 12 hours the kept tenth is released, and the number climbs by one an hour. Played through in test 1475, the
+week ends within about 1.5 points of full. Readings come in whole percents, so a plan can also run out shortly before the
+reset; its work then waits for it. An owner who gave away 100 percent has nothing left for themselves in those hours.
+
 What it cannot know:
 
 - Use outside Qorpera is only seen as readings that moved more than agents' work explains.

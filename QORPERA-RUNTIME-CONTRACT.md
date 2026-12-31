@@ -2897,17 +2897,18 @@ nobody's payer, and plans are still never pooled or rotated.
 4. **Share and pace.** Only the login's owner sees and sets them, for each company:
    0 to 100 percent, together at most 100 on one login; even, two thirds in the
    first half of the plan's own week, twice as much from 8 to 24 in the company's
-   time zone, or both. A tenth of the plan is always kept free. A new sign-in to
-   the same Claude account keeps share, pace and readings. The share of a company
-   that is no longer named, or that the owner left, ends when the owner next sets
-   a share on that login.
+   time zone, or both. A tenth of the plan is kept free until 12 hours
+   before its reset; then agents may use it to the end, but for 0.1 percent
+   (founder, 31 December). A new sign-in to the same Claude account keeps share,
+   pace and readings. The share of a company that is no longer named, or that the
+   owner left, ends when the owner next sets a share on that login.
 5. **Room** = what is left of the company's share, never more than what is left of
    the plan, spread over the hours until the reset by the pace, divided by the
    speed. Whole agents, at most 64, changed by at most one an hour, and none at
    once when the share, the plan or the model's own week is used up. A new week of
-   the plan brings a higher number down at once. On the last day of the
-   plan's week a company with less than half an agent at work keeps enough for one,
-   and the rest goes to the companies at work, by their shares.
+   the plan brings a higher number down at once. A company keeps its whole share to
+   the end, also when it uses none of it: "they get and own what they are assigned"
+   (founder, 31 December).
 
 2026-10-01 amendment: a usage limit stops the run (founder decision, Sign in
 with ChatGPT choice 3). When the login paying for a run reaches its usage

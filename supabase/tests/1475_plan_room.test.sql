@@ -333,10 +333,10 @@ begin
 	perform pg_temp.pr_played(v_w1, v_w2 + interval '156 hours', array[v_w1, v_w2]);
 	v := pg_temp.pr_room(v_one, v_w2 + interval '156 hours');
 	v_other := pg_temp.pr_room(v_two, v_w2 + interval '156 hours');
-	perform pg_temp.pr_near((v ->> 'left_percent')::numeric, 0.2 * 12, '11: on the last day an idle company keeps one agent''s worth', 0.1);
-	perform pg_temp.pr_near((v_other ->> 'left_percent')::numeric, 90 - 0.2 * 156 - 0.2 * 12, '11: and the other gets the rest', 1.2);
+	perform pg_temp.pr_near((v ->> 'left_percent')::numeric, 49.95, '11: an idle company keeps its whole share to the end', 0.1);
+	perform pg_temp.pr_near((v_other ->> 'left_percent')::numeric, 49.95 - 0.2 * 156, '11: and the other gets nothing of it', 1.2);
 	perform pg_temp.pr_near((pg_temp.pr_room(v_one, v_w2 + interval '140 hours') ->> 'left_percent')::numeric, 45,
-		'11: the day before, each keeps its own', 0.1);
+		'11: before the last twelve hours a tenth of it is kept free', 0.1);
 
 	truncate pg_temp.pr_work;
 	perform pg_temp.pr_agents(v_one, 2, v_w1, v_w2);
@@ -356,7 +356,7 @@ begin
 end $$;
 
 do $$
-declare v_one uuid := pg_temp.clp_company(); v_share uuid; v_places integer; v_hour integer; v_target integer; v_before integer;
+declare v_one uuid := pg_temp.clp_company(); v_share uuid; v_places integer; v_hour integer; v_target integer; v_before integer; v_used numeric;
 	v_w1 constant timestamptz := '2026-10-26 00:00:00Z'; v_w2 constant timestamptz := '2026-11-02 00:00:00Z';
 begin
 	select id into strict v_share from public.qorpera_plan_shares where profile_id = v_one;
@@ -390,6 +390,27 @@ begin
 	perform public.qorpera_step_plan_rooms(pg_temp.pr_login(), v_w2 + interval '7 days');
 	perform pg_temp.base_assert((select places = round(target) and places between 5 and 15 from public.qorpera_plan_rooms
 		where share_id = v_share order by hour desc limit 1), '13: the last hours'' high number ends with the plan''s week');
+
+	truncate pg_temp.pr_work;
+	delete from public.qorpera_plan_rooms where share_id = v_share;
+	perform pg_temp.pr_agents(v_one, 2, v_w1, v_w2);
+	perform pg_temp.pr_agents(v_one, 3, v_w2, v_w2 + interval '140 hours');
+	perform pg_temp.pr_played(v_w1, v_w2 + interval '155 hours', array[v_w1, v_w2]);
+	insert into public.qorpera_plan_rooms(share_id, hour, places, target, why, resets_at, reckoned_at)
+	values (v_share, v_w2 + interval '154 hours', 3, 3, 'ready', v_w2 + interval '7 days', v_w2);
+	perform public.qorpera_step_plan_rooms(pg_temp.pr_login(), v_w2 + interval '155 hours');
+	perform pg_temp.pr_near((select left_percent from public.qorpera_plan_rooms where share_id = v_share order by hour desc limit 1), 6,
+		'13: thirteen hours before the reset the tenth is still kept', 0.1);
+	v_used := 84;
+	for v_hour in 156..167 loop
+		perform public.qorpera_step_plan_rooms(pg_temp.pr_login(), v_w2 + v_hour * interval '1 hour');
+		select places into v_places from public.qorpera_plan_rooms where share_id = v_share order by hour desc limit 1;
+		perform pg_temp.pr_agents(v_one, v_places, v_w2 + v_hour * interval '1 hour', v_w2 + (v_hour + 1) * interval '1 hour');
+		v_used := v_used + v_places * 0.2;
+		perform public.qorpera_keep_plan_reading(pg_temp.pr_login(), null, 'week', 'Weekly', least(100, floor(v_used)),
+			v_w2 + interval '7 days', v_w2 + (v_hour + 1) * interval '1 hour' - interval '1 minute');
+	end loop;
+	perform pg_temp.base_assert(v_used between 98.5 and 100.5, '13: the last twelve hours use the tenth as well, down to the end: ' || v_used);
 
 	truncate pg_temp.pr_work;
 	insert into public.qorpera_plan_rooms(share_id, hour, places, target, why, reckoned_at)

@@ -370,9 +370,8 @@ returns table (share_id uuid, profile_id uuid, target numeric, why text, speed_p
 	company_used_percent numeric, plan_used_percent numeric, resets_at timestamptz)
 language plpgsql stable security definer set search_path = '' as $$
 declare
-	v_kept constant numeric := 10;
+	v_kept numeric;
 	v_week record;
-	v_hours_left numeric;
 begin
 	select week.* into v_week from public.qorpera_plan_week(p_login_id, p_at) as week;
 	if v_week.resets_at is null then
@@ -380,12 +379,11 @@ begin
 			null::numeric, null::numeric, null::timestamptz from public.qorpera_plan_shares_standing(p_login_id) as share;
 		return;
 	end if;
-	v_hours_left := extract(epoch from v_week.resets_at - p_at) / 3600;
+	v_kept := case when v_week.resets_at - p_at <= interval '12 hours' then 0.1 else 10 end;
 	return query
 	with work as materialized (
 		select item.*, extract(epoch from item.ended_at - greatest(item.started_at, v_week.started_at)) / 3600 as week_hours,
 			extract(epoch from item.ended_at - greatest(item.started_at, p_at - interval '3 days')) / 3600 as recent_hours,
-			extract(epoch from item.ended_at - greatest(item.started_at, p_at - interval '1 day')) / 3600 as day_hours,
 			extract(epoch from item.ended_at - item.started_at) / 3600 as all_hours
 		from public.qorpera_plan_work(p_login_id, p_at - interval '14 days', p_at) as item
 	), speeds as materialized (
@@ -403,8 +401,7 @@ begin
 		select share.*, main.model,
 			(select speeds.speed from speeds where speeds.name is not distinct from main.model and main.model is not null) as speed,
 			coalesce((select spent.cost from spent where spent.profile_id = share.profile_id), 0)
-				* coalesce((select scale.factor from scale), 0) as company_used,
-			coalesce((select sum(greatest(work.day_hours, 0)) / 24 from work where work.profile_id = share.profile_id), 0) as agents
+				* coalesce((select scale.factor from scale), 0) as company_used
 		from public.qorpera_plan_shares_standing(p_login_id) as share
 		left join lateral (select coalesce(
 			(select work.model from work where work.profile_id = share.profile_id and work.recent_hours > 0
@@ -412,23 +409,11 @@ begin
 			(select work.model from work group by work.model order by sum(work.all_hours) desc, work.model limit 1)
 		) as model) as main on true
 	), own as (
-		select shares.*, greatest(0, shares.share_percent * (100 - v_kept) / 100 - shares.company_used) as rest,
-			shares.speed * v_hours_left as one_agent
-		from shares
-	), last_day as (
-		select own.*, coalesce(v_hours_left <= 24 and own.agents < 0.5 and own.one_agent < own.rest, false) as gives from own
-	), shared as (
-		select last_day.*, case
-			when last_day.gives and bool_or(not last_day.gives and last_day.share_percent > 0) over () then last_day.one_agent
-			when not last_day.gives then last_day.rest + coalesce(sum(last_day.rest - last_day.one_agent)
-				filter (where last_day.gives) over (), 0) * last_day.share_percent
-				/ nullif(sum(last_day.share_percent) filter (where not last_day.gives) over (), 0)
-			else last_day.rest end as wanted
-		from last_day
+		select shares.*, greatest(0, shares.share_percent * (100 - v_kept) / 100 - shares.company_used) as rest from shares
 	), granted as (
-		select shared.*, coalesce(shared.wanted, shared.rest) * least(1, greatest(0, 100 - v_kept - v_week.used_percent)
-			/ nullif(sum(coalesce(shared.wanted, shared.rest)) over (), 0)) as granted
-		from shared
+		select own.*, own.rest * least(1, greatest(0, 100 - v_kept - v_week.used_percent)
+			/ nullif(sum(own.rest) over (), 0)) as granted
+		from own
 	), said as (
 		select granted.*, case
 			when v_week.used_percent >= 100 - v_kept then 'plan_used'
