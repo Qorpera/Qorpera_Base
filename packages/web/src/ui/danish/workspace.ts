@@ -186,6 +186,7 @@ export const WORKSPACE: Record<string, string> = {
 	"Make one, and pick the agent who answers what comes in.":
 		"Lav en, og vælg den agent, der svarer på det, der kommer ind.",
 	"An owner or admin makes the company's addresses.": "En ejer eller administrator laver virksomhedens adresser.",
+	"See files": "Se filer",
 	// Digital Post in the Mailbox (app/views/mailbox.ts)
 	"Letters from public authorities come here too, once Digital Post is connected.":
 		"Breve fra offentlige myndigheder kommer også her, når Digital Post er forbundet.",

@@ -44,6 +44,7 @@ import {
 	replace,
 	spinner,
 } from "../../ui/dom.ts";
+import { mailFileList } from "../../ui/mail-files.ts";
 import { MailFrame, mailHtmlToText, type SanitizedMailHtml, sanitizeMailHtml } from "../../ui/mail-frame.ts";
 import { presentationDay, presentationLocale, presentationTimeZone, t, timeZoneOption } from "../../ui/preferences.ts";
 import { uiScale } from "../../ui/scale.ts";
@@ -1514,7 +1515,8 @@ function answerButtons(
 	thread: string | undefined,
 	reviewId: string,
 	sessionId: string | undefined,
-): HTMLElement[] {
+	seeFiles?: HTMLElement | null,
+): (HTMLElement | null)[] {
 	const mail = page.company.store.get().mail;
 	const given = mail?.answers[reviewId];
 	if (!sessionId || !canWrite(page)) return [];
@@ -1533,17 +1535,19 @@ function answerButtons(
 			},
 			t("Don't send"),
 		),
-		h(
-			"button",
-			{
-				type: "button",
-				class: "mailbox-text is-send",
-				disabled: pending,
-				"data-focus-key": `send:${reviewId}`,
-				onclick: answer("allow_once"),
-			},
-			t("Send"),
-		),
+		seeFiles === undefined
+			? h(
+					"button",
+					{
+						type: "button",
+						class: "mailbox-text is-send",
+						disabled: pending,
+						"data-focus-key": `send:${reviewId}`,
+						onclick: answer("allow_once"),
+					},
+					t("Send"),
+				)
+			: seeFiles,
 	];
 }
 
@@ -1597,12 +1601,39 @@ function waitingLine(
 			"span",
 			{ class: "mailbox-line" },
 			h("span", { class: "mailbox-state is-waiting" }, t("Waiting for you")),
+			item.files
+				? h(
+						"span",
+						{ class: "mailbox-state is-files" },
+						t(item.files === 1 ? "{count} file" : "{count} files", { count: String(item.files) }),
+					)
+				: null,
 			recipients ? h("span", { class: "mailbox-recipients", title: recipients }, recipients) : null,
 			h("span", { class: "mailbox-subject" }, item.subject || summary?.subject || t("(no subject)")),
 			item.snippet ? h("span", { class: "mailbox-snippet" }, dash(), `${agent}: ${item.snippet}`) : null,
 		),
 	];
 	const thread = item.thread;
+	const seeFiles = !item.files
+		? undefined
+		: thread
+			? h(
+					"button",
+					{
+						type: "button",
+						class: "mailbox-text is-send",
+						"data-focus-key": `files:${item.reviewId}`,
+						onclick: () => openThread(page, thread),
+					},
+					t("See files"),
+				)
+			: href
+				? h(
+						"a",
+						{ class: "mailbox-text is-send", href, "data-focus-key": `files:${item.reviewId}` },
+						t("See files"),
+					)
+				: null;
 	return h(
 		"li",
 		{
@@ -1632,7 +1663,7 @@ function waitingLine(
 						...content,
 					)
 				: h("span", { class: "mailbox-open" }, ...content),
-		h("span", { class: "mailbox-actions" }, ...answerButtons(page, thread, item.reviewId, item.sessionId)),
+		h("span", { class: "mailbox-actions" }, ...answerButtons(page, thread, item.reviewId, item.sessionId, seeFiles)),
 		h(
 			"span",
 			{ class: "mailbox-handler", title: t("{name} wants to send this", { name: agent }) },
@@ -2537,7 +2568,6 @@ function draftItem(page: Page, thread: string, send: MailWaitingSend): HTMLEleme
 	const agent = agentName(page, agentId, send.staffAgent?.name);
 	const given = page.company.store.get().mail?.answers[send.reviewId];
 	const buttons = given?.answered ? [] : answerButtons(page, thread, send.reviewId, send.sessionId);
-	const files = send.attachments.map((attachment) => attachment.filename).join(", ");
 	return h(
 		"div",
 		{ class: `mailbox-draft${given?.answered ? " is-leaving" : ""}`, "data-review-id": send.reviewId },
@@ -2553,8 +2583,8 @@ function draftItem(page: Page, thread: string, send: MailWaitingSend): HTMLEleme
 			),
 			send.cc.length ? h("p", { class: "mailbox-draft-field" }, t("cc {who}", { who: send.cc.join(", ") })) : null,
 			h("p", { class: "mailbox-draft-field is-subject" }, send.subject || t("(no subject)")),
+			send.attachments.length ? mailFileList(send.attachments) : null,
 			send.text ? h("p", { class: "mailbox-text-body" }, send.text) : null,
-			files ? h("p", { class: "mailbox-files" }, icon("attach"), h("span", null, files)) : null,
 			buttons.length
 				? h("div", { class: "mailbox-draft-actions" }, ...buttons.reverse())
 				: given?.answered

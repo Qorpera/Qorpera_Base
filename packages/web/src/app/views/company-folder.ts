@@ -7,6 +7,7 @@ import {
 	type CloudMemberFolderEntry,
 	type CloudMemberFolderFeedPosition,
 	type CloudMemberFolderFile,
+	type CloudMemberFolderPathHistory,
 	type CloudMemberFolderUnit,
 	type CloudMemberFolderVersion,
 } from "@qorpera/cloud-client/cloud-member-folder";
@@ -96,6 +97,7 @@ function fileKind(item: Pick<CloudMemberFolderEntry, "kind" | "path">): string {
  * and is never followed; at the latest version or an older one. */
 interface Opened {
 	readonly path: string;
+	readonly inEmail?: true;
 	/** A file's content; null for a link. */
 	readonly file: CloudMemberFolderFile | null;
 	/** A link's target; null for a file. */
@@ -276,7 +278,7 @@ export class CompanyFolderBrowser {
 	#ready = false;
 	#pendingSection: "documents" | "recents" | null = null;
 	/** A folder link's path, opened once the folder is open and no other action runs (reveal). */
-	#pendingPath: string | null = null;
+	#pending: { readonly path: string; readonly emailed?: string } | null = null;
 	/** Places under code/ whose import came, moved a step or ended (code-import.ts): the open folder is read again once
 	 * no other action runs, when it is one of them or below one. */
 	readonly #changed = new Set<string>();
@@ -614,8 +616,8 @@ export class CompanyFolderBrowser {
 
 	/** A folder link (ui/folder-links.ts): opens what it names, a folder in the list or a file or a link in the
 	 * preview (a page as a page), once the folder is open and no other action runs. */
-	reveal(path: string): void {
-		this.#pendingPath = path;
+	reveal(path: string, emailed?: string): void {
+		this.#pending = { path, ...(emailed === undefined ? {} : { emailed }) };
 		this.#pendingSection = null;
 		this.#navigate();
 	}
@@ -623,13 +625,12 @@ export class CompanyFolderBrowser {
 	/** Keep the last navigation request while opening or another folder action is still in flight. */
 	#navigate(): void {
 		if (!this.#ready || this.#busy || this.#disposed) return;
-		const path = this.#pendingPath;
-		if (path !== null) {
-			this.#pendingPath = null;
-			void this.#run(
-				() => this.#reveal(path),
-				() => this.#reveal(path),
-			);
+		const pending = this.#pending;
+		if (pending !== null) {
+			this.#pending = null;
+			const { path, emailed } = pending;
+			const reveal = () => (emailed === undefined ? this.#reveal(path) : this.#revealEmailed(path, emailed));
+			void this.#run(reveal, reveal);
 			return;
 		}
 		if (!this.#pendingSection) {
@@ -1430,7 +1431,7 @@ export class CompanyFolderBrowser {
 		if (opened.version) {
 			const path = opened.path;
 			actions.unshift(
-				button(t("Show the latest"), () => void this.#run(() => this.#reopen(path)), { primary: true }),
+				button(t("Show the latest"), () => void this.#run(() => this.#reopen(path)), { primary: !opened.inEmail }),
 			);
 		}
 		this.#panel(
@@ -1440,7 +1441,9 @@ export class CompanyFolderBrowser {
 					? h(
 							"p",
 							{ class: "files-note" },
-							t("An earlier version, from {when}.", { when: this.#format(opened.version.at) }),
+							opened.inEmail
+								? t("The version in the email, from {when}.", { when: this.#format(opened.version.at) })
+								: t("An earlier version, from {when}.", { when: this.#format(opened.version.at) }),
 						)
 					: null,
 				h("div", { class: "files-preview-body" }, body),
@@ -1453,6 +1456,7 @@ export class CompanyFolderBrowser {
 								this.#activePage?.path === opened.path ? this.#activePage.live : live,
 								name,
 								opened.path,
+								opened.version === undefined,
 							),
 						),
 					]
@@ -1497,7 +1501,14 @@ export class CompanyFolderBrowser {
 			this.#pageView = view;
 			const current = slot ? slot.frame?.frame : frame;
 			if (view === "page" && !current) {
-				const made = this.#frame(path, slot?.live ?? live, t("Page: {name}", { name }), "files-page-frame", slot);
+				const made = this.#frame(
+					path,
+					slot?.live ?? live,
+					t("Page: {name}", { name }),
+					"files-page-frame",
+					trackActive,
+					slot,
+				);
 				frame = made;
 				stage.prepend(made);
 			}
@@ -1525,7 +1536,7 @@ export class CompanyFolderBrowser {
 
 	/** The page across the window, run afresh, in the dialog the attachment preview uses. `live`: what framePage handed
 	 * over. */
-	#showLarge(live: string, name: string, path: string): void {
+	#showLarge(live: string, name: string, path: string, latest: boolean): void {
 		this.#large?.close(false);
 		const dialog = new SurfaceDialog(name, "file-preview-dialog page-preview-dialog", () => {
 			if (this.#large === dialog) this.#large = undefined;
@@ -1534,7 +1545,7 @@ export class CompanyFolderBrowser {
 		this.#large = dialog;
 		dialog.content.append(
 			h("h2", null, name),
-			this.#frame(path, live, t("Page: {name}", { name }), "page-preview-frame"),
+			this.#frame(path, live, t("Page: {name}", { name }), "page-preview-frame", latest),
 		);
 		dialog.open();
 	}
@@ -1590,20 +1601,30 @@ export class CompanyFolderBrowser {
 			const wasHidden = oldEl.hidden;
 			slot.frame.dispose();
 			this.#frames.delete(slot.frame);
-			const nextEl = this.#frame(slot.path, live, t("Page: {name}", { name }), "files-page-frame", slot);
+			const nextEl = this.#frame(slot.path, live, t("Page: {name}", { name }), "files-page-frame", true, slot);
 			nextEl.hidden = wasHidden;
 			oldEl.replaceWith(nextEl);
 			this.#preview.dataset.projectionMode = "mount";
 		}
 	}
 
-	#frame(path: string, live: string, title: string, className: string, slot?: ActivePageSlot): HTMLIFrameElement {
+	#frame(
+		path: string,
+		live: string,
+		title: string,
+		className: string,
+		latest: boolean,
+		slot?: ActivePageSlot,
+	): HTMLIFrameElement {
 		this.#disposeDisconnectedFrames(slot);
 		const signal = this.#signal();
 		const root = path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
 		const folder = this.#client!;
 		const files = new PageFiles(folder, root, signal);
-		const page = assembleApp(folder, { path: root, entry: baseName(path) }, signal).then(
+		const reading = latest
+			? assembleApp(folder, { path: root, entry: baseName(path) }, signal)
+			: Promise.resolve({ ok: false as const });
+		const page = reading.then(
 			(assembled) => {
 				if (assembled.ok) {
 					if (slot) {
@@ -2029,6 +2050,30 @@ export class CompanyFolderBrowser {
 		if (parentOf(path) !== this.#dir) await this.#load(parentOf(path));
 		else this.#drawList(false);
 		await this.#show({ path, file: entry.file, target: entry.target }, true);
+	}
+
+	async #revealEmailed(path: string, emailed: string): Promise<void> {
+		this.#close();
+		let version: CloudMemberFolderVersion | undefined;
+		for (let before: string | null = null; ; ) {
+			const page: CloudMemberFolderPathHistory = await this.#client!.pathHistory(
+				path,
+				before,
+				HISTORY_PAGE,
+				this.#signal(),
+			);
+			this.#live();
+			version = page.items.find((item) => item.version === emailed);
+			before = page.next;
+			if (version || before === null) break;
+		}
+		if (!version?.file) {
+			this.#say(
+				t("The version of {name} in the email is no longer in the company folder.", { name: baseName(path) }),
+			);
+			return;
+		}
+		await this.#show({ path, file: version.file, target: null, version, inEmail: true });
 	}
 
 	/** Opens a file's or a link's folder and the file or link, when it is still there. */

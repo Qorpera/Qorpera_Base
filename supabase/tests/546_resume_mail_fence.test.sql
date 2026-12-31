@@ -23,7 +23,6 @@
 --   address; list_hooks shows them' (:210, :217), 0A000 'The mailbox is paused; a member resumes it' (:220), 42501
 --   'Email to your own company''s mailboxes is refused; reach coworkers with send_coworker_message' (:225) and 42501
 --   'The email this answers is not one the company received' (:234).
--- - 0A000 'Attaching files from this company''s folder is not built yet': 20260928429984:368.
 -- The replay with no write: 20260928309740:168-171. The writes: the outbox row (20260928309740:315, as
 -- 20260928439980:437 patches it) and its thread (qorpera_mail_thread_note, 20260928439980:217).
 
@@ -164,7 +163,7 @@ declare v_next jsonb := pg_temp.a3_binding('a3_next'); v text[] := '{}';
 begin
 	v := v || array['03 the unrecorded next attempt''s new email', pg_temp.a3_mail(v_next, 'a3-m2'), pg_temp.a3_refused()];
 	v := v || array['04 its new email with an attachment', pg_temp.a3_mail(v_next, 'a3-m2',
-		'{"attachments":["notes/a.txt"]}'), '0A000 Attaching files from this company''s folder is not built yet|none|none'];
+		'{"attachments":["notes/a.txt"]}'), '0A000 An email cannot carry files here right now|none|none'];
 	v := v || array['05 its replay of the first attempt''s email', pg_temp.a3_mail(v_next, 'a3-m1'), 'ok:queued|none|none'];
 	v := v || array['06 the replay answers the stored email', pg_temp.a3_try(format('select (reply ->> ''mailId'' = (select '
 		|| 'id::text from public.qorpera_company_mail_outbox where run_id = %L::uuid and call_id = ''a3-m1'') and (select '

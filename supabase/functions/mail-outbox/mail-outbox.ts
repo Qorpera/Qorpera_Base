@@ -32,7 +32,7 @@ const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
 export const MAX_ATTACHMENT_BYTES = 28 * 1024 * 1024;
 const CHUNK_BYTES = 4 * 1024 * 1024;
 const OBJECT_BUCKET = "qorpera-profile-objects";
-const FILE_SCHEMA = "qorpera.cloud-file-manifest/v1";
+const FILE_SCHEMA = "qorpera.cloud-file-manifest/v2";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const SHA = /^[0-9a-f]{64}$/;
 
@@ -134,6 +134,7 @@ export interface MailOutboxStore {
 	completeUnsubscribe?(unsubscribeId: string, leaseId: string): Promise<void>;
 	failUnsubscribe?(unsubscribeId: string, leaseId: string, message: string, retryable: boolean): Promise<void>;
 	releaseUnsubscribe?(unsubscribeId: string, leaseId: string): Promise<void>;
+	filesReadable?(): Promise<void>;
 }
 
 export interface MailSender {
@@ -143,6 +144,7 @@ export interface MailSender {
 
 export interface ObjectReader {
 	get(companyId: string, sha256: string, signal?: AbortSignal): Promise<Uint8Array | null>;
+	readsFiles?(signal?: AbortSignal): Promise<boolean>;
 }
 
 export interface MailOutbox {
@@ -290,15 +292,14 @@ async function verifiedManifestChunks(
 		!Array.isArray(chunks) ||
 		chunks.length > 64 ||
 		chunks.some(
-			(chunk, index) =>
+			(chunk) =>
 				!chunk ||
 				typeof chunk !== "object" ||
 				typeof (chunk as Record<string, unknown>).sha256 !== "string" ||
 				!SHA.test((chunk as Record<string, unknown>).sha256 as string) ||
 				!Number.isSafeInteger((chunk as Record<string, unknown>).bytes) ||
 				((chunk as Record<string, unknown>).bytes as number) < 1 ||
-				((chunk as Record<string, unknown>).bytes as number) > CHUNK_BYTES ||
-				(index < chunks.length - 1 && (chunk as Record<string, unknown>).bytes !== CHUNK_BYTES),
+				((chunk as Record<string, unknown>).bytes as number) > CHUNK_BYTES,
 		) ||
 		chunks.reduce((sum, chunk) => sum + ((chunk as Record<string, unknown>).bytes as number), 0) !== file.bytes
 	)
@@ -442,6 +443,8 @@ export class StorageObjectReader implements ObjectReader {
 }
 
 const MAX_GATEWAY_OBJECT_BYTES = 8 * 1024 * 1024;
+const SAID_ONLY_TO_AN_ACCEPTED_TOKEN = "Object not found";
+const NO_COMPANY = "00000000-0000-4000-8000-000000000000";
 const INTERNAL_GATEWAY_TOKEN = /^[A-Za-z0-9_-]{43}$/;
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 
@@ -486,6 +489,24 @@ export class ObjectGatewayReader implements ObjectReader {
 		this.#gatewayUrl = parsed.origin;
 		this.#internalToken = trimmedToken;
 		this.#fetch = fetcher;
+	}
+
+	async readsFiles(parentSignal?: AbortSignal): Promise<boolean> {
+		return withTimeoutScope(
+			5_000,
+			async (signal) => {
+				const response = await this.#fetch(
+					`${this.#gatewayUrl}/v1/internal-objects/${NO_COMPANY}/${"0".repeat(64)}`,
+					{ headers: { authorization: `Bearer ${this.#internalToken}` }, redirect: "error", signal },
+				);
+				const answer = await readBoundedJson(response, 1024, {
+					signal,
+					ignoreContentLength: response.headers.has("content-encoding"),
+				});
+				return response.status === 404 && (answer as { error?: unknown } | null)?.error === SAID_ONLY_TO_AN_ACCEPTED_TOKEN;
+			},
+			parentSignal,
+		).catch(() => false);
 	}
 
 	async get(companyId: string, sha256: string, parentSignal?: AbortSignal): Promise<Uint8Array | null> {
@@ -949,6 +970,16 @@ export async function handleMailOutbox(request: Request, outbox: MailOutbox): Pr
 					}
 				}),
 			);
+		}
+	}
+	if (now() < deadline && store.filesReadable) {
+		try {
+			objects ??= outbox.objects?.(presented);
+			if (await objects?.readsFiles?.(request.signal)) await store.filesReadable();
+		} catch (error) {
+			console.error("mail-outbox: failed saying that files can be read", {
+				error: error instanceof Error ? error.name : typeof error,
+			});
 		}
 	}
 	return jsonResponse(counts);

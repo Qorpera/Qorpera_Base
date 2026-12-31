@@ -368,6 +368,49 @@ describe("the Inbox", () => {
 		expect(lines(main)[0]!.classList.contains("is-waiting")).toBe(false);
 	});
 
+	it("sends no email with files from its line, where nobody sees them", async () => {
+		const { main } = await mailbox((mail) => {
+			mail.threads = [summary(1, { state: "waiting" })];
+			mail.waiting = [
+				waitingItem(id(901), { files: 2 }),
+				waitingItem(id(902), { files: 1, thread: null, to: ["new@outside.example"], subject: "Hello" }),
+				waitingItem(id(903), { files: 1, thread: null, staffAgent: null }),
+			];
+			mail.reads[thread(1)] = {
+				thread: thread(1),
+				address: ADDRESS.address,
+				messages: [received(3)],
+				more: false,
+				waiting: [
+					waitingSend(id(901), {
+						attachments: [
+							{ filename: "offer.pdf", path: "sales/offer.pdf", size: 2048, version: id(5) },
+							{ filename: "prices.pdf.exe", path: "sales/prices.pdf.exe", size: 9, version: id(6) },
+						],
+					}),
+				],
+			};
+		});
+		await vi.waitFor(() => expect(lines(main).length).toBeGreaterThan(2));
+		const [inThread, fresh, nobody] = lines(main);
+		expect(texts(inThread!, ".mailbox-state.is-files")).toEqual(["2 files"]);
+		expect(texts(fresh!, ".mailbox-state.is-files")).toEqual(["1 file"]);
+		expect(texts(inThread!, ".mailbox-actions > *")).toEqual(["Don't send", "See files"]);
+		expect(texts(fresh!, ".mailbox-actions > *")).toEqual(["Don't send", "See files"]);
+		expect(fresh!.querySelector(".mailbox-actions a")?.getAttribute("data-href")).toMatch(
+			new RegExp(`/staff/${ada.id}$`),
+		);
+		expect(texts(nobody!, ".mailbox-actions > *")).toEqual(["Don't send"]);
+		inThread!.querySelector<HTMLButtonElement>(".mailbox-actions .is-send")!.click();
+		await vi.waitFor(() => expect(main.querySelector(".mailbox-draft")).not.toBeNull());
+		const draft = main.querySelector<HTMLElement>(".mailbox-draft")!;
+		expect(texts(draft, ".mail-file-name")).toEqual(["offer.pdf", "prices.pdf.exe"]);
+		expect(texts(draft, ".mail-file-facts")).toEqual(["PDF · 2.0 KiB", "EXE · 9 B"]);
+		expect(texts(draft, ".mail-file-warning")).toHaveLength(1);
+		expect(draft.querySelector<HTMLElement>("[data-folder-path]")?.dataset.folderVersion).toBe(id(5));
+		expect(texts(draft, ".mailbox-draft-actions button")).toEqual(["Send", "Don't send"]);
+	});
+
 	it("says which address nobody answers, and gives it to an agent there", async () => {
 		const { main, manage } = await mailbox((mail) => {
 			mail.addresses = [{ ...ADDRESS, hookId: id(950), status: "active", handledBy: [], routines: [] }];

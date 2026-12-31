@@ -220,8 +220,18 @@ describe("object gateway", () => {
 	it("serves verified content-addressed bytes to internal platform callers without touching Supabase Storage", async () => {
 		const internalToken = "A".repeat(43);
 		const readLegacySpy = vi.spyOn(FakeAuthority.prototype, "readLegacyObject");
+		const probe = async (baseUrl: string, token: string) => {
+			const answer = await fetch(
+				`${baseUrl}/v1/internal-objects/00000000-0000-4000-8000-000000000000/${"0".repeat(64)}`,
+				{
+					headers: { authorization: `Bearer ${token}` },
+				},
+			);
+			return [answer.status, await answer.json()];
+		};
 		const unconfigured = await gateway();
 		try {
+			expect(await probe(unconfigured.baseUrl, internalToken)).toEqual([404, { error: "Not found" }]);
 			const sha256 = await seed(unconfigured, Buffer.from("off", "utf-8"));
 			expect(
 				(
@@ -251,6 +261,8 @@ describe("object gateway", () => {
 		).toThrow("distinct private credential");
 		const service = await gateway({ internalObjectToken: internalToken });
 		try {
+			expect(await probe(service.baseUrl, internalToken)).toEqual([404, { error: "Object not found" }]);
+			expect(await probe(service.baseUrl, "B".repeat(43))).toEqual([401, { error: "Unauthorized" }]);
 			const payload = Buffer.from("mail attachment chunk", "utf-8");
 			const sha256 = await seed(service, payload);
 			const url = `${service.baseUrl}/v1/internal-objects/${profileId}/${sha256}`;

@@ -1008,8 +1008,12 @@ Contract: the 2026-10-02 amendment "quoted outside content in a member's message
   reads as Qorpera. Since 20260930796000 an agent's email goes out from "<agent> at <company's short name>" (as a
   member's, below), or "<agent>" while the company has no name yet, and its AI line names the company's whole name,
   or "a new company" while it has none.
-- Attachments (20260928429984_runtime_company_mail_attachments, step M2c-1): agents attach company files to
-  `send_mail`; there is no client surface. Saving a received email's attachment (the runtime tool `save_attachment`)
+- Attachments: an agent's email may carry files from the company folder on a member's yes
+  (20261001512000_an_email_can_carry_files). The approval card then has `files`: `[{filename, path, size, version}]`, the
+  stored versions that leave, never what the agent wrote. Show each name and size, make hidden and direction characters
+  in a name visible, and open that very `version` through `qorpera_member_folder_path_history`. A client that cannot show
+  them offers no answer. `alwaysAllow` is false. A waiting send of the mail reads has them as `attachments`, a row of
+  `qorpera_member_mail_waiting` their number as `files`. Saving a received email's attachment (the runtime tool `save_attachment`)
   served only snapshot-v1 companies: C-P4 removed the tool, and legacy sweep D4 (20260930333000) dropped its request.
   Legacy sweep D7 (20260930336000) dropped the fetch lane behind it: the fetch table, the worker's functions and the
   `mail-attachments` Edge Function.

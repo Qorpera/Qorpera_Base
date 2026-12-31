@@ -785,6 +785,12 @@ export const CONVERSATION: Record<string, string> = {
 	"Always allow when an agent wants to": "Tillad altid, når en agent vil",
 	"Save rule and allow": "Gem regel og tillad",
 	"Don't send": "Send ikke",
+	"A reply to an email the company received": "Et svar på en mail, virksomheden har modtaget",
+	"Files that leave with this email": "Filer, der sendes med denne mail",
+	"This file ends in .{last}, though its name makes it look like a .{seen} file.":
+		"Filen ender på .{last}, selv om navnet får den til at ligne en .{seen}-fil.",
+	"The name has hidden characters, shown here in brackets.":
+		"Navnet har skjulte tegn, som er vist her i kantede parenteser.",
 	Bcc: "Bcc",
 	"Delete “{name}”": "Slet “{name}”",
 	Deny: "Afvis",

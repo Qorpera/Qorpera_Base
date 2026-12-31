@@ -126,6 +126,7 @@ it("lists exactly the calls the host makes inside a job, with the long budget fo
 			"_swarm_phase3_missions_dag_and_subworkers.sql",
 			"_what_must_be_true.sql",
 			"_nobody_is_offered_what_cannot_work.sql",
+			"_an_email_can_carry_files.sql",
 		].flatMap((suffix) =>
 			rowsOf(
 				read(
@@ -155,7 +156,7 @@ it("lists exactly the calls the host makes inside a job, with the long budget fo
 			.filter(([, name, scope]) => scope !== "identity" && !removed.has(name))
 			.map(([, name]) => [name, long.has(name) ? "long" : "standard"]),
 	);
-	expect(rows).toHaveLength(197);
+	expect(rows).toHaveLength(199);
 	expect(rows.filter(([, name]) => name === "qorpera_native_surface_review_turn").map(([, , scope]) => scope)).toEqual(
 		["binding"],
 	);

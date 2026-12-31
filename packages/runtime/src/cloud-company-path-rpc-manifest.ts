@@ -160,6 +160,8 @@ export const CLOUD_COMPANY_PATH_RPC_MANIFEST = {
 	qorpera_native_mission_cancel: { hostBudget: "standard", maxResponseBytes: MIB },
 	qorpera_native_spawn_cross_surface_session: { hostBudget: "standard", maxResponseBytes: MIB },
 	qorpera_phone_call_tools: STANDARD,
+	qorpera_mail_file_offer: STANDARD,
+	qorpera_prepare_mail_files: STANDARD,
 	qorpera_check_phone_call_terms: STANDARD,
 	qorpera_record_phone_call_terms_acceptance: STANDARD,
 	qorpera_place_phone_call: STANDARD,

@@ -756,6 +756,29 @@ export function phoneCallCheck(
 	};
 }
 
+export const CLOUD_MAIL_FILES_REASON = "An email with files leaves only on a member's yes.";
+
+export function mailFilesCheck(
+	call: Pick<CloudActionCall, "tool" | "parsed">,
+	verdict: CloudActionVerdict,
+	askFirst: ReadonlySet<string>,
+): CloudActionVerdict {
+	if (
+		call.tool.name !== "send_mail" ||
+		call.tool.source !== "runtime" ||
+		verdict.decision === "deny" ||
+		jsonObject(call.parsed).attachments === undefined
+	)
+		return verdict;
+	return {
+		...verdict,
+		decision: "ask",
+		ruleIds: verdict.ruleIds.filter((id) => askFirst.has(id.toLowerCase())),
+		proposedRule: null,
+		reason: bounded(`${CLOUD_MAIL_FILES_REASON} ${verdict.reason}`, 500),
+	};
+}
+
 export function dataDestroyCheck(
 	call: Pick<CloudActionCall, "tool" | "parsed">,
 	verdict: CloudActionVerdict,
@@ -1150,8 +1173,6 @@ export function describeCloudAction(
 		add("subject", args.subject);
 		quote("text", args.text, CONTENT_BYTES);
 		if (typeof args.inReplyTo === "string") add("thread", "A reply to an email the company received");
-		// The company files that leave with it.
-		add("attachments", addresses(args.attachments));
 	} else if (tool.name === "place_phone_call") {
 		if (args.termsAccepted === false) {
 			title = "Accept phone calling terms";
@@ -2358,18 +2379,22 @@ export class CloudActionReviewGate {
 		);
 		verdict = phoneCallCheck(
 			call,
-			dataDestroyCheck(
+			mailFilesCheck(
 				call,
-				repositoryAccessCheck(
+				dataDestroyCheck(
 					call,
-					siteAccessCheck(
+					repositoryAccessCheck(
 						call,
-						workerWorkCheck(
+						siteAccessCheck(
 							call,
-							machineWorkCheck(call, verdict, askFirst, cloudScriptContentsIncomplete(contents)),
-							askFirst,
+							workerWorkCheck(
+								call,
+								machineWorkCheck(call, verdict, askFirst, cloudScriptContentsIncomplete(contents)),
+								askFirst,
+							),
 						),
 					),
+					askFirst,
 				),
 				askFirst,
 			),

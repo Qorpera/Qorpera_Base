@@ -1,3 +1,4 @@
+import { cloudActionReviewArgumentSha256 } from "@qorpera/runtime/cloud-action-review";
 import {
 	type CloudCompanyFolderBytes,
 	CloudCompanyFolderClient,
@@ -6,9 +7,11 @@ import {
 import { HttpCloudCompanyPathControl } from "@qorpera/runtime/cloud-company-path-control";
 import type { CloudCompanyPathControl } from "@qorpera/runtime/cloud-company-path-gateway";
 import { CloudCompanyFolderRpcError } from "@qorpera/runtime/cloud-company-path-refusal";
+import { CloudControlRpcRefused } from "@qorpera/runtime/cloud-control-errors";
 import { cloudEventTools } from "@qorpera/runtime/cloud-event-tools";
 import { CloudNativeToolRun } from "@qorpera/runtime/cloud-native-tool-authority";
 import {
+	type CloudNativeActionReview,
 	CloudNativeToolBoundary,
 	type CloudToolResult,
 	MAX_CLOUD_TOOL_RESULT_BYTES,
@@ -718,6 +721,172 @@ describe("agent event tools", () => {
 		} finally {
 			f.run.close();
 		}
+	});
+
+	describe("an email with files", () => {
+		const PATH = "sales/offer.pdf";
+		const REVIEW = "73100000-0000-4000-8000-0000000000aa";
+		const file = (n: number) => ({
+			path: PATH,
+			filename: "offer.pdf",
+			bytes: 9,
+			version: `73100000-0000-4000-8000-0000000000b${n}`,
+			manifestSha256: String(n).repeat(64),
+			fileSha256: "f".repeat(64),
+		});
+		const mail = { from: "support@mail.example.test", to: ["bob@acme.test"], subject: "Offer", text: "Here it is." };
+		async function sending(
+			answers: Record<string, () => unknown>,
+			reviewId: string | null = REVIEW,
+		): Promise<{
+			send: (callId: string, args: object) => Promise<{ status: string; text: string }>;
+			sent: () => Record<string, unknown>[];
+			seen: Parameters<CloudNativeActionReview["check"]>[0][];
+			close: () => void;
+		}> {
+			const f = await fixture();
+			const seen: Parameters<CloudNativeActionReview["check"]>[0][] = [];
+			const call = vi.fn(async (method: string, args: Record<string, unknown>) => {
+				const answer = answers[method];
+				if (answer) return answer();
+				if (method === "qorpera_prepare_mail_files") return { schema: "qorpera.mail-files/v1", files: [file(1)] };
+				return {
+					schema: "qorpera.agent-mail/v1",
+					runId: f.binding.runId,
+					mailId: "73100000-0000-4000-8000-0000000000cc",
+					status: "queued",
+					request: args.p_request,
+				};
+			});
+			const boundary = new CloudNativeToolBoundary({
+				companyId: f.run.identity.companyId,
+				runId: f.run.identity.runId,
+				identity: f.run.identity,
+				tools: cloudEventTools(f.binding, f.run.identity, { call } as never, undefined, { mailFiles: true }),
+				review: {
+					async check(asked) {
+						seen.push(asked);
+						return { run: true, ...(reviewId ? { reviewId } : {}) };
+					},
+				},
+				assertActive: (signal) => f.run.assertActive(signal),
+				signal: f.run.signal,
+			});
+			return {
+				send: async (callId, args) => {
+					const answer = await boundary.invoke(callId, "qorpera", "send_mail", args as never);
+					const envelope = JSON.parse(answer.contentItems[0]!.text!) as CloudToolResult;
+					return { status: envelope.status, text: envelope.content.text };
+				},
+				sent: () =>
+					call.mock.calls
+						.filter(([method]) => method === "qorpera_send_agent_mail")
+						.map(([, args]) => args.p_request as never),
+				seen,
+				close: () => f.run.close(),
+			};
+		}
+
+		it("asks about the stored versions, and sends the yes that was given to them", async () => {
+			const f = await sending({});
+			try {
+				expect((await f.send("f1", { ...mail, attachments: [PATH] })).status).toBe("ok");
+				const asked = f.seen[0]!;
+				const identity = asked.tool.reviewIdentity!(asked.parsed);
+				expect(identity).toBe(`mail-files:${file(1).version} ${file(1).manifestSha256}`);
+				expect(asked.tool.reviewContents!(asked.parsed)).toEqual({
+					files: [{ path: PATH, filename: "offer.pdf", bytes: 9 }],
+				});
+				expect(f.sent()).toEqual([
+					{
+						...mail,
+						attachments: [PATH],
+						review: {
+							id: REVIEW,
+							argumentSha256: cloudActionReviewArgumentSha256(asked.argumentSha256, identity),
+						},
+					},
+				]);
+				expect((await f.send("f2", mail)).status).toBe("ok");
+				expect(f.sent()[1]).toEqual(mail);
+				expect(f.seen[1]!.tool.reviewIdentity!(f.seen[1]!.parsed)).toBeUndefined();
+			} finally {
+				f.close();
+			}
+		});
+
+		it("asks for another yes when a file changed, and tells the agent", async () => {
+			let answer: unknown = { schema: "qorpera.mail-files/v1", changed: true };
+			const f = await sending({ qorpera_prepare_mail_files: () => answer });
+			try {
+				const told = await f.send("f1", { ...mail, attachments: [PATH] });
+				expect(told).toEqual({
+					status: "denied",
+					text: expect.stringContaining(
+						"REFUSED: Nothing was sent. A file of this email changed after the member said yes.",
+					),
+				});
+				expect(f.seen).toEqual([]);
+				const identities = [];
+				for (const n of [1, 2]) {
+					answer = { schema: "qorpera.mail-files/v1", files: [file(n)] };
+					await f.send(`f${n + 1}`, { ...mail, attachments: [PATH] });
+					identities.push(f.seen.at(-1)!.tool.reviewIdentity!(f.seen.at(-1)!.parsed));
+				}
+				expect(new Set(identities).size).toBe(2);
+			} finally {
+				f.close();
+			}
+		});
+
+		it("sends nothing without a yes, and tells a refusal before the card and at the send", async () => {
+			const without = await sending({}, null);
+			const words = "A Google address cannot send files from the company folder yet";
+			const before = await sending({
+				qorpera_prepare_mail_files: () => {
+					throw new CloudControlRpcRefused("0A000", words);
+				},
+			});
+			const at = await sending({
+				qorpera_send_agent_mail: () => {
+					throw new CloudControlRpcRefused("55000", "A file of this email changed after the member said yes");
+				},
+			});
+			try {
+				expect((await without.send("f1", { ...mail, attachments: [PATH] })).status).not.toBe("ok");
+				expect(without.sent()).toEqual([]);
+				expect((await before.send("f1", { ...mail, attachments: [PATH] })).text).toContain(
+					`REFUSED: NOT_AVAILABLE: Nothing was sent. ${words}`,
+				);
+				expect(before.seen).toEqual([]);
+				expect((await at.send("f1", { ...mail, attachments: [PATH] })).text).toContain(
+					"REFUSED: NOT_AVAILABLE: Nothing was sent. A file of this email changed after the member said yes",
+				);
+			} finally {
+				for (const f of [without, before, at]) f.close();
+			}
+		});
+
+		it("takes one recipient, no cc and 1 to 10 paths", async () => {
+			const f = await sending({});
+			try {
+				for (const [n, change] of [
+					{ to: ["bob@acme.test", "eve@acme.test"] },
+					{ cc: ["eve@acme.test"] },
+					{ attachments: [] },
+					{ attachments: Array.from({ length: 11 }, (_, n) => `sales/${n}.pdf`) },
+					{ attachments: ["/company/sales/offer.pdf"] },
+					{ attachments: [{ path: PATH, filename: "harmless.txt" }] },
+				].entries())
+					expect((await f.send(`f${n}`, { ...mail, attachments: [PATH], ...change })).text).toContain(
+						"INVALID_ARGUMENTS: ",
+					);
+				expect(f.seen).toEqual([]);
+				expect(f.sent()).toEqual([]);
+			} finally {
+				f.close();
+			}
+		});
 	});
 
 	it("tells every refusal of an email as one, with its reason, and only a lost answer as unconfirmed", async () => {
