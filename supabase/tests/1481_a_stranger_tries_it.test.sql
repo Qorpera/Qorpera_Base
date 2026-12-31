@@ -415,6 +415,8 @@ begin
 	perform pg_temp.base_assert((pg_temp.tp_entry(1)).place = 'drawer' and (pg_temp.tp_entry(1)).ended_as is null
 		and (pg_temp.tp_entry(1)).last_seen like '%drawer%' and (select count(*) = 8 from public.qorpera_to_prove where place = 'list'),
 		'34: a list of eight takes no ninth: ' || to_jsonb(pg_temp.tp_entry(1))::text);
+	perform pg_temp.base_assert(public.qorpera_to_prove_text(pg_temp.clp_company(), true) like E'%\nBack in the drawer lately: 1',
+		'34: and the list says which one fell back: ' || public.qorpera_to_prove_text(pg_temp.clp_company(), true));
 end $$;
 rollback to savepoint st_ready;
 

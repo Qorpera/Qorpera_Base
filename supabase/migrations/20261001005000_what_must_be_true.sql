@@ -90,7 +90,10 @@ returns text language sql stable security definer set search_path = '' as $$
 			select * from line where line.place = 'ended' order by line.ended_at desc limit 5) as late),
 		case when p_whole then 'With the owner: ' || (select string_agg(entry.number::text, ', ' order by entry.number) from entry
 			where entry.ended_as = 'owner') end,
-		case when p_whole then 'In the drawer: ' || (select count(*) from entry where entry.place = 'drawer') end)
+		case when p_whole then 'In the drawer: ' || (select count(*) from entry where entry.place = 'drawer') end,
+		case when p_whole then 'Back in the drawer lately: ' || (select string_agg(entry.number::text, ', ' order by entry.number) from entry
+			where entry.place = 'drawer' and entry.last_seen like '% The list was full, so it went to the drawer.'
+				and entry.updated_at > clock_timestamp() - interval '7 days') end)
 $$;
 
 create function public.qorpera_to_prove_add(p_profile_id uuid, p_place text, p_says text, p_shown_when text default null,
