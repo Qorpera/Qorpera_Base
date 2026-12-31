@@ -29,9 +29,9 @@ begin
 	if p_model is null then return v_run; end if;
 	perform pg_temp.cwf_end(v_run);
 	set local session_replication_role = replica;
-	insert into public.qorpera_session_models(session_id, model_id, reasoning_effort, version, updated_by_user_id, claude_engine)
-	values (v_session, p_model, p_effort, 1, pg_temp.clp_owner(), true)
-	on conflict (session_id) do update set model_id = excluded.model_id, reasoning_effort = excluded.reasoning_effort;
+	insert into public.qorpera_session_models(session_id, model_id, reasoning_effort, version, updated_by_user_id, claude_engine, updated_at)
+	values (v_session, p_model, p_effort, 1, pg_temp.clp_owner(), true, now() - interval '1 minute')
+	on conflict (session_id) do update set model_id = excluded.model_id, reasoning_effort = excluded.reasoning_effort, updated_at = excluded.updated_at;
 	set local session_replication_role = origin;
 	return pg_temp.cis_post(pg_temp.clp_owner(), pg_temp.cwf_alice(), 'And now');
 end $$;
@@ -169,6 +169,55 @@ begin
 	perform pg_temp.fe_edits(v_run, v_pulse, 'And at the bank.');
 	perform pg_temp.base_assert((pg_temp.crr_automation(v_pulse)).claude_effort = 'xhigh', '8: not its own either');
 	perform pg_temp.cwf_end(v_run);
+end $$;
+rollback to savepoint fe_ready;
+
+do $$
+declare v_run jsonb; v_made public.qorpera_surface_automations;
+begin
+	perform pg_temp.cwf_end(pg_temp.fe_run(pg_temp.cis('pulse')::uuid));
+	perform pg_temp.fe_effort('high');
+	v_run := pg_temp.fe_talk('claude-opus-5-6', 'high');
+	update public.qorpera_session_models set reasoning_effort = 'low', updated_at = clock_timestamp() where session_id = (pg_temp.cwf_run(v_run)).session_id;
+	v_made := pg_temp.fe_makes(v_run, 'Changed under way');
+	perform pg_temp.base_assert(v_made.claude_binding_id is not null and v_made.claude_model is null and v_made.claude_effort is null,
+		'10: what is chosen while the turn runs is not what it ran on: ' || to_jsonb(v_made)::text);
+end $$;
+rollback to savepoint fe_ready;
+
+do $$
+declare v_pulse uuid := pg_temp.cis('pulse')::uuid; v_owner uuid := pg_temp.clp_owner(); v jsonb; v_before public.qorpera_surface_automations; v_run jsonb;
+	v_set text := format('select public.qorpera_set_automation_login(%L, true)', pg_temp.cis('pulse'));
+begin
+	perform pg_temp.fe_effort('low');
+	perform pg_temp.cwf_end(pg_temp.fe_run(v_pulse));
+	update public.qorpera_surface_automations set claude_model = 'claude-fable-5-2', claude_effort = 'xhigh' where id = v_pulse;
+	v_before := pg_temp.crr_automation(v_pulse);
+	perform pg_temp.base_claims('authenticated', v_owner);
+	v := public.qorpera_surface_automation_json(v_before);
+	perform pg_temp.base_assert(v #> '{claude,chosen}' = '{"model":"claude-fable-5-2","effort":"xhigh"}', '11: its owner sees what it runs on: ' || v::text);
+	perform pg_temp.base_claims('authenticated', pg_temp.cis_dana());
+	v := public.qorpera_surface_automation_json(v_before);
+	perform pg_temp.base_assert(v ? 'claude' and not (v -> 'claude') ? 'chosen', '11: nobody else does: ' || v::text);
+	perform pg_temp.base_claims('service_role');
+	v_before.target_surface_slug := 'shop';
+	perform pg_temp.base_claims('authenticated', v_owner);
+	perform pg_temp.base_assert(not (public.qorpera_surface_automation_json(v_before) -> 'claude') ? 'chosen', '11: one aimed at an Interface follows coding');
+	perform pg_temp.base_claims('service_role');
+
+	v := pg_temp.cis_member(v_owner, v_set);
+	perform pg_temp.base_assert(v -> 'claude' ? 'chosen' and v #> '{claude,chosen}' = 'null', '12: its owner drops the choice, also without a ChatGPT login: ' || v::text);
+	perform pg_temp.base_assert((pg_temp.crr_automation(v_pulse)).claude_binding_id = v_before.claude_binding_id
+		and (pg_temp.crr_automation(v_pulse)).claude_model is null and (pg_temp.crr_automation(v_pulse)).claude_effort is null, '12: and the same login pays');
+	v_run := pg_temp.fe_run(v_pulse);
+	perform pg_temp.base_assert(pg_temp.cwf_on_claude(v_run, 'claude-opus-5-6', 'low'), '12: it follows Default models from the next run');
+	perform pg_temp.cwf_end(v_run);
+
+	update public.qorpera_surface_automations set claude_model = 'claude-fable-5-2', claude_effort = 'xhigh' where id = v_pulse;
+	perform pg_temp.cwf_use(pg_temp.cwf_two());
+	perform pg_temp.cis_member(v_owner, v_set);
+	perform pg_temp.base_assert((pg_temp.crr_automation(v_pulse)).claude_binding_id = v_before.claude_binding_id
+		and (pg_temp.crr_automation(v_pulse)).claude_effort is null, '12: also when another login is In use by now');
 end $$;
 rollback to savepoint fe_ready;
 

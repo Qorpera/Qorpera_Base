@@ -2,10 +2,10 @@ set local lock_timeout = '3s';
 
 create function public.qorpera_run_chosen_claude(p_run_id uuid, p_payer jsonb)
 returns jsonb language sql stable security definer set search_path = '' as $$
-	select jsonb_build_object('model', choice.model_id,
-		'effort', case when choice.reasoning_effort = p_payer ->> 'effort' then choice.reasoning_effort end)
+	select jsonb_build_object('model', choice.model_id, 'effort', choice.reasoning_effort)
 	from public.qorpera_execution_runs as run
 	join public.qorpera_session_models as choice on choice.session_id = run.session_id and choice.model_id = p_payer ->> 'model'
+		and choice.updated_at <= run.created_at
 	where run.id = p_run_id and run.source_kind in ('session_turn', 'room_delivery')
 $$;
 revoke all on function public.qorpera_run_chosen_claude(uuid, jsonb) from public, anon, authenticated, service_role, qorpera_secret_broker;
@@ -34,7 +34,22 @@ declare
 			E'\n\t\t\tclaude_model = case when claude_model is null and claude_effort is null\n'
 			|| E'\t\t\t\tthen public.qorpera_run_chosen_claude(p_run_id, v_payer) ->> ''model'' else claude_model end,\n'
 			|| E'\t\t\tclaude_effort = case when claude_model is null and claude_effort is null\n'
-			|| E'\t\t\t\tthen public.qorpera_run_chosen_claude(p_run_id, v_payer) ->> ''effort'' else claude_effort end']];
+			|| E'\t\t\t\tthen public.qorpera_run_chosen_claude(p_run_id, v_payer) ->> ''effort'' else claude_effort end'],
+		-- WHY: dropping the stored choice must not move the automation to the login In use now, which may be a paid key.
+		array['public.qorpera_set_automation_login(uuid,boolean)',
+			E'\tif p_claude then\n',
+			E'\tif p_claude and (v_row.claude_model is not null or v_row.claude_effort is not null)\n'
+			|| E'\t\tand public.qorpera_claude_binding_state(v_row.profile_id, v_row.claude_binding_id) ->> ''state'' <> ''ended'' then\n'
+			|| E'\t\tv_binding := v_row.claude_binding_id;\n\telsif p_claude then\n'],
+		array['public.qorpera_set_automation_login(uuid,boolean)',
+			E'claude_model = case when v_binding is not null then claude_model end,\n\t\tclaude_effort = case when v_binding is not null then claude_effort end,\n',
+			E'claude_model = null, claude_effort = null,\n'],
+		array['public.qorpera_surface_automation_json(public.qorpera_surface_automations)',
+			'public.qorpera_claude_binding_json(p_row.profile_id, p_row.claude_binding_id)) end',
+			E'public.qorpera_claude_binding_json(p_row.profile_id, p_row.claude_binding_id)\n'
+			|| E'\t\t|| case when p_row.target_surface_slug is null and p_row.owner_user_id = auth.uid() then jsonb_build_object(''chosen'',\n'
+			|| E'\t\t\tcase when p_row.claude_model is not null or p_row.claude_effort is not null then\n'
+			|| E'\t\t\t\tjsonb_build_object(''model'', p_row.claude_model, ''effort'', p_row.claude_effort) end) else ''{}''::jsonb end) end']];
 	v_definition text;
 begin
 	for v_i in 1 .. array_length(v_patches, 1) loop

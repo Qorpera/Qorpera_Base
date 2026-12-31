@@ -41,8 +41,8 @@ create function pg_temp.opm_automation(p_run jsonb, p_title text) returns uuid l
 declare v_payer jsonb := public.qorpera_interface_run_payer(pg_temp.clp_company(), (p_run ->> 'runId')::uuid, false); v_id uuid;
 	v_session uuid := (pg_temp.cwf_run(p_run)).session_id;
 begin
-	insert into public.qorpera_session_models(session_id, model_id, reasoning_effort, version, updated_by_user_id)
-	values (v_session, v_payer ->> 'model', v_payer ->> 'effort', 1, (v_payer ->> 'owner')::uuid);
+	insert into public.qorpera_session_models(session_id, model_id, reasoning_effort, version, updated_by_user_id, updated_at)
+	values (v_session, v_payer ->> 'model', v_payer ->> 'effort', 1, (v_payer ->> 'owner')::uuid, now() - interval '1 minute');
 	v_id := (pg_temp.cis_host(p_run, 'qorpera_native_surface_manage_automation', jsonb_build_object('p_action', 'create', 'p_title', p_title,
 		'p_prompt', 'Check it', 'p_schedule_summary', 'Every day · 09:00')) ->> 'id')::uuid;
 	delete from public.qorpera_session_models where session_id = v_session;

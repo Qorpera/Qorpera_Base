@@ -647,9 +647,9 @@ begin
 	set local session_replication_role = replica;
 	update public.qorpera_execution_runs set model_id = 'claude-opus-5-6', claude_model = 'claude-opus-5-6', claude_effort = 'max'
 	where id = (v_run ->> 'runId')::uuid;
-	insert into public.qorpera_session_models(session_id, model_id, reasoning_effort, version, updated_by_user_id)
-	values ((pg_temp.cwf_run(v_run)).session_id, 'claude-opus-5-6', 'max', 1, v_dana)
-	on conflict (session_id) do update set model_id = excluded.model_id, reasoning_effort = excluded.reasoning_effort;
+	insert into public.qorpera_session_models(session_id, model_id, reasoning_effort, version, updated_by_user_id, updated_at)
+	values ((pg_temp.cwf_run(v_run)).session_id, 'claude-opus-5-6', 'max', 1, v_dana, now() - interval '1 minute')
+	on conflict (session_id) do update set model_id = excluded.model_id, reasoning_effort = excluded.reasoning_effort, updated_at = excluded.updated_at;
 	set local session_replication_role = origin;
 	v_id := (pg_temp.cis_host(v_run, 'qorpera_native_surface_manage_automation', jsonb_build_object('p_action', 'create', 'p_title', 'Wide',
 		'p_prompt', 'Check it', 'p_schedule_summary', 'Every day · 09:00')) ->> 'id')::uuid;

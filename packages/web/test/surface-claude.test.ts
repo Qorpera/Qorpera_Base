@@ -671,6 +671,34 @@ describe("a scheduled agent on a Claude login", () => {
 			expect(surfaceClaude(f.store.state.automations[0]!)?.own).toBe(true);
 		});
 
+		it("says what it runs on, and drops a choice made in a chat with one press", async () => {
+			const runs = (el: HTMLElement) => el.querySelector<HTMLElement>(".surface-schedule-runs")!;
+			const set = vi.fn(async () => freeOn({ chosen: null }));
+			const f = await open(
+				freeOn({ chosen: { model: "claude-opus-5-6", effort: "high" } }),
+				["claude"],
+				id(1),
+				set,
+			);
+			expect(runs(f.el).hidden).toBe(false);
+			expect(runs(f.el).querySelector("p")!.textContent).toBe("Opus 5.6, High, chosen in a chat");
+			const button = runs(f.el).querySelector("button")!;
+			expect(button.textContent).toBe("Follow my settings");
+			button.click();
+			await settle();
+			expect(set).toHaveBeenCalledWith(free.id, true);
+			expect(runs(f.el).textContent).toBe("Follows your Default models");
+			expect(runs(f.el).querySelector("button")).toBeNull();
+			for (const more of [{}, { own: false, chosen: null }] satisfies Partial<SurfaceClaude>[]) {
+				document.body.replaceChildren();
+				expect(runs((await open(freeOn(more))).el).hidden).toBe(true);
+			}
+			document.body.replaceChildren();
+			setLanguagePreference("da");
+			const da = await open(freeOn({ chosen: { model: "claude-fable-5-2", effort: null } }));
+			expect(runs(da.el).textContent).toBe("Fable 5.2, valgt i en chatFølg mine indstillinger");
+		});
+
 		it("shows the choice to a member who just took over an automation nobody owned", async () => {
 			const nobody = { ...free, ownerUserId: null };
 			const offerAutomation = vi.fn(async () => ({ ...free, ownerUserId: id(2) }));

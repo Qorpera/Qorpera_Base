@@ -213,6 +213,19 @@ export interface SurfaceClaude extends ClaudeKeyPayer {
 	readonly state: (typeof SURFACE_CLAUDE_STATES)[number];
 	readonly resetsAt: string | null;
 	readonly ownerName: string | null;
+	readonly chosen?: AutomationChosen | null;
+}
+
+export interface AutomationChosen {
+	readonly model: string;
+	readonly effort: string | null;
+}
+
+function chosenOf(value: unknown): Pick<SurfaceClaude, "chosen"> {
+	if (value === null) return { chosen: null };
+	const { model, effort } = (value ?? {}) as Record<string, unknown>;
+	if (typeof model !== "string" || !model || model.length > 80) return {};
+	return { chosen: { model, effort: typeof effort === "string" && effort.length <= 16 ? effort : null } };
 }
 
 function parseSurfaceClaude(value: unknown, label: string): SurfaceClaude | undefined {
@@ -230,7 +243,13 @@ function parseSurfaceClaude(value: unknown, label: string): SurfaceClaude | unde
 		(ownerName !== null && (typeof ownerName !== "string" || ownerName.length > 256))
 	)
 		throw new CloudSurfacesError(`Invalid ${label}.claude`);
-	return { own, state, resetsAt, ownerName: ownerName?.trim() || null, ...(own ? claudeKeyPayer(raw) : {}) };
+	return {
+		own,
+		state,
+		resetsAt,
+		ownerName: ownerName?.trim() || null,
+		...(own ? { ...claudeKeyPayer(raw), ...chosenOf(raw.chosen) } : {}),
+	};
 }
 
 const claudePayers = (item: object): { claude?: unknown } => item as { claude?: unknown };
