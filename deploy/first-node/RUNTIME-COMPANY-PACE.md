@@ -208,15 +208,15 @@ The migration can go in with any runtime. The migrations `20261001001000`, `2026
 
 The first empty look is followed soon, because something may just have been about to finish. It stops at four hours because
 mail and answers come without telling this loop; an approval brings a check-in by itself (§5). A failure counts after the
-session's own retry. After the wait one piece of work goes first, and the next follows ten minutes later if that one has not
+session's own retry, and only when the work was queued or running: a mission a member cancels is none. After the wait one piece of work goes first, and the next follows ten minutes later if that one has not
 failed. One session that ends well sets the failures back, one that starts sets the empty looks back.
 
 ### 7.3 Finished work that waits
 
 An interface where `finished_limit` sessions (5) are ready with changes that wait for a member gets no new session. The
-directions of one exploration count as one. So do the tracks of a mission, and only when the mission is ready to approve:
-until then nobody can approve them, and holding its last task would hold the mission for good. A session already begun
-there may be revised. New work for it stays queued and
+directions of one exploration count as one. So do the tracks of a mission, once the mission is ready to approve, or has
+failed or lost a track and needs a member to retry or cancel it. While it runs nobody can approve its tracks, and holding
+its last task would hold the mission for good. A session already begun there may be revised. New work for it stays queued and
 starts when a member has answered. The founder has not decided the number:
 
 ```sql
@@ -246,7 +246,7 @@ Step 2 works when `percent` is at least 80 over two days, or the rest is `left_e
   be another than the check-in's owner.
 * Routines, todo workers, and the runs in which an agent answers a report or a conversation take places and are not held
   back by this.
-* `qorpera_run_waits_for_place(run, at)` answers whether a run that is started again after a failure has to wait: true for
-  the company's own work on the filled plan while no place is free. Nothing here asks it; it is for what starts lost work
-  again.
+* `qorpera_run_waits_for_place(run, at)` answers as the gate does whether a run that is started again after a failure has to
+  wait: true only for a turn of an Interface session the company started, on the filled plan, while no place is free for
+  it. It takes no lock. Nothing here asks it; it is for what starts lost work again.
 * The five-hour window of a plan is not part of the room. When it is full, work waits at the limit as before.
