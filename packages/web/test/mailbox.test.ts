@@ -368,6 +368,73 @@ describe("the Inbox", () => {
 		expect(lines(main)[0]!.classList.contains("is-waiting")).toBe(false);
 	});
 
+	it("says which address nobody answers, and gives it to an agent there", async () => {
+		const { main, manage } = await mailbox((mail) => {
+			mail.addresses = [{ ...ADDRESS, hookId: id(950), status: "active", handledBy: [], routines: [] }];
+			mail.threads = [summary(1)];
+		});
+		const line = () => main.querySelector<HTMLElement>(".mailbox-nobody-answers");
+		await vi.waitFor(() => expect(line()?.textContent).toContain("No agent answers hello@acme.example."));
+		line()!.querySelector<HTMLButtonElement>(".mailbox-answerer")!.click();
+		menuRow("Bo").click();
+		await vi.waitFor(() => expect(manage.routines!.save).toHaveBeenCalledTimes(1));
+		expect(vi.mocked(manage.routines!.save).mock.calls[0]?.[0]).toMatchObject({
+			staffAgentId: bo.id,
+			trigger: { kind: "listener", source: "event", hookId: id(950) },
+		});
+		await vi.waitFor(() => expect(line()).toBeNull());
+	});
+
+	it("keeps the focus on the choice when it is refused in the inbox", async () => {
+		const { main, manage } = await mailbox((mail) => {
+			mail.addresses = [{ ...ADDRESS, hookId: id(950), status: "active", handledBy: [], routines: [] }];
+			mail.threads = [summary(1)];
+		});
+		vi.mocked(manage.routines!.save).mockRejectedValueOnce(new Error("The company is paused."));
+		const chip = () => main.querySelector<HTMLButtonElement>(".mailbox-nobody-answers .mailbox-answerer")!;
+		await vi.waitFor(() => expect(chip()).not.toBeNull());
+		chip().focus();
+		chip().click();
+		menuRow("Bo").click();
+		await vi.waitFor(() =>
+			expect(main.querySelector(".mailbox-nobody-answers .mailbox-error")?.textContent).toBe(
+				"The company is paused.",
+			),
+		);
+		expect(chip().disabled).toBe(false);
+		expect(document.activeElement).toBe(chip());
+	});
+
+	it("says nothing of an address that is paused, brought in from Google or answered", async () => {
+		const { main } = await mailbox((mail) => {
+			const free = { ...ADDRESS, status: "active", handledBy: [], routines: [] };
+			mail.addresses = [
+				{ ...ADDRESS, hookId: id(950), status: "active" },
+				{ ...free, address: "old@acme.example", hookId: id(951), status: "paused" },
+				{
+					...free,
+					address: "ada@gmail.example",
+					hookId: id(952),
+					kind: "google",
+					google: { state: "live", broughtIn: 3, total: 3, capped: false, lastWeek: 1 },
+				},
+			];
+			mail.threads = [summary(1)];
+		});
+		await vi.waitFor(() => expect(lines(main)).toHaveLength(1));
+		expect(main.querySelector(".mailbox-nobody-answers")).toBeNull();
+	});
+
+	it("tells a member who cannot choose, without the choice", async () => {
+		const { main, manage } = await mailbox((mail) => {
+			mail.addresses = [{ ...ADDRESS, hookId: id(950), status: "active", handledBy: [], routines: [] }];
+		}, "viewer");
+		await vi.waitFor(() => expect(main.querySelector(".mailbox-nobody-answers")).not.toBeNull());
+		expect(main.querySelector(".mailbox-nobody-answers button")).toBeNull();
+		expect(manage.hooks.list).not.toHaveBeenCalled();
+		expect(main.querySelector(".mailbox-empty h1")?.textContent).toBe("No mail yet");
+	});
+
 	it("narrows the lines to what the search finds, and says when nothing does", async () => {
 		const { main } = await mailbox((mail) => {
 			mail.threads = [summary(1, { snippet: "About the cake" }), summary(2), summary(3, { fromName: "Mette Holm" })];
