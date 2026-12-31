@@ -16,7 +16,7 @@ create index qorpera_mail_received_unchecked on public.qorpera_mail_received (pr
 	where sender_unchecked;
 
 create table public.qorpera_website_letter_counts (
-	scope text not null check (scope in ('miss-day', 'trial-minute', 'visitor-minute', 'visitor-day', 'carrier-day',
+	scope text not null check (scope in ('trial-minute', 'visitor-minute', 'visitor-day', 'carrier-day',
 		'mailbox-minute', 'mailbox-day', 'company-hour', 'wake-now', 'wake-later', 'wake-company')),
 	key text not null check (char_length(key) between 1 and 200),
 	starts_at timestamptz not null,
@@ -94,7 +94,6 @@ set search_path = ''
 set lock_timeout = '2s'
 as $$
 declare
-	c_misses constant integer := 40;
 	c_trials constant integer := 20;
 	c_visitor_minute constant integer := 4;
 	c_visitor_day constant integer := 20;
@@ -129,9 +128,7 @@ begin
 	select hook.* into v_hook from public.qorpera_event_hooks as hook where hook.id = v_mailbox.hook_id;
 	if v_hook.id is null or v_hook.status <> 'active' or v_hook.proof <> 'mail'
 		or public.qorpera_company_deleting(v_hook.profile_id) then
-		return jsonb_build_object('outcome', case when public.qorpera_count_website_letter('miss-day', p_carrier, v_day, c_misses)
-			then 'unknown' else 'limited' end);
-	end if;
+		return jsonb_build_object('outcome', 'unknown'); end if;
 	v_box := v_hook.id::text;
 	if p_trial then
 		return jsonb_build_object('outcome', case when public.qorpera_count_website_letter('trial-minute', p_visitor || '|' || v_box,
@@ -266,9 +263,28 @@ $$;
 revoke all on function public.qorpera_mail_unchecked_recipients(uuid, text[])
 	from public, anon, authenticated, service_role;
 
+create function public.qorpera_mail_sender_typed(p_profile_id uuid, p_sender text)
+returns boolean
+language plpgsql
+stable
+security definer
+set search_path = ''
+as $$
+begin
+	return exists (select 1 from public.qorpera_mail_received as letter,
+			public.qorpera_normalize_mail_block_sender(p_sender) as asked
+		where letter.profile_id = p_profile_id and letter.sender_unchecked
+			and case asked.match_kind when 'address' then lower(letter.from_address) = asked.sender
+				else '@' || split_part(lower(letter.from_address), '@', 2) = asked.sender end);
+exception when invalid_parameter_value then
+	return false;
+end
+$$;
+revoke all on function public.qorpera_mail_sender_typed(uuid, text) from public, anon, authenticated, service_role;
+
 select pg_temp.website_letter_patch('public.qorpera_record_action_review(jsonb,jsonb)'::regprocedure,
 	$old$	v_retry boolean; v_company_before boolean;$old$,
-	$new$	v_retry boolean; v_company_before boolean; v_unchecked text[] := '{}';$new$);
+	$new$	v_retry boolean; v_company_before boolean; v_unchecked text[] := '{}'; v_block jsonb;$new$);
 select pg_temp.website_letter_patch('public.qorpera_record_action_review(jsonb,jsonb)'::regprocedure,
 	$old$	if v_retry then v_decision := 'ask'; end if;$old$,
 	$new$	if v_retry then v_decision := 'ask'; end if;
@@ -285,6 +301,18 @@ select pg_temp.website_letter_patch('public.qorpera_record_action_review(jsonb,j
 			then p_review #> '{action,details}' else '{}'::jsonb end
 			|| jsonb_build_object('uncheckedAddress', array_to_string(v_unchecked, ', ')));
 		p_review := jsonb_set(p_review, '{proposedRule}', 'null'::jsonb);
+	end if;
+	if p_review ->> 'tool' = 'gmail_block_sender' and v_decision <> 'deny' then
+		v_block := (p_review #>> '{action,arguments}')::jsonb;
+		v_block := coalesce(v_block -> 'input', v_block);
+		if v_block -> 'unblock' is distinct from 'true'::jsonb
+			and public.qorpera_mail_sender_typed(v_run.profile_id, v_block ->> 'sender') then
+			v_decision := 'ask';
+			p_review := jsonb_set(p_review, '{reason}', to_jsonb(left(
+				'Somebody typed this address into a form on a website, so it may belong to somebody else. A block would send that person''s own email to Trash, so a member decides. '
+				|| btrim(p_review ->> 'reason'), 500)));
+			p_review := jsonb_set(p_review, '{proposedRule}', 'null'::jsonb);
+		end if;
 	end if;$new$);
 
 select pg_temp.website_letter_patch('public.qorpera_send_agent_mail(jsonb,text,jsonb)'::regprocedure,
@@ -299,11 +327,7 @@ select pg_temp.website_letter_patch('public.qorpera_manage_agent_mail(jsonb,text
 		end if;$old$,
 	$new$			raise exception 'Block sender request is invalid' using errcode = '22023';
 		end if;
-		if exists (select 1 from public.qorpera_mail_received as letter,
-				public.qorpera_normalize_mail_block_sender(p_request ->> 'sender') as asked
-			where letter.profile_id = v_run.profile_id and letter.sender_unchecked
-				and case asked.match_kind when 'address' then lower(letter.from_address) = asked.sender
-					else '@' || split_part(lower(letter.from_address), '@', 2) = asked.sender end) then
+		if public.qorpera_mail_sender_typed(v_run.profile_id, p_request ->> 'sender') then
 			raise exception 'Somebody typed that address into a form on a website, so it may belong to somebody else; only a member can block it, in Inbox'
 				using errcode = '42501';
 		end if;$new$);

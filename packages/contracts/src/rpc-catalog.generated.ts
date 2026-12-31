@@ -11,8 +11,8 @@ export interface RpcCatalogEntry {
 export const RPC_CATALOG_META = {
 	migrationCount: 1023,
 	lastMigration: "20261001006000_website_letters.sql",
-	migrationsSha256: "d3c19bca8808505f4471ece2cbcc46db255d9830b62a96823eaf6d96f2a39cac",
-	rpcCount: 3375,
+	migrationsSha256: "5feaf306be5812ea052e62dea2ca3f1ef81dbecf39f62d4fb0ba3bd26183f891",
+	rpcCount: 3376,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -1833,6 +1833,7 @@ export const RPC_CATALOG = {
 	qorpera_mail_received_note: { overloads: [{ r: ["p_delivery_id","p_mailbox","p_received_at","p_message","p_delivered_to","p_from","p_subject"], o: [] }], roles: [] },
 	qorpera_mail_reply_references: { overloads: [{ r: ["p_stored","p_in_reply_to"], o: [] }], roles: [] },
 	qorpera_mail_sender_is_blocked: { overloads: [{ r: ["p_profile_id","p_environment_id","p_from_address"], o: [] }], roles: [] },
+	qorpera_mail_sender_typed: { overloads: [{ r: ["p_profile_id","p_sender"], o: [] }], roles: [] },
 	qorpera_mail_snippet: { overloads: [{ r: ["p_text"], o: [] }], roles: [] },
 	qorpera_mail_thread_account: { overloads: [{ r: ["p_thread"], o: [] }], roles: [] },
 	qorpera_mail_thread_id: { overloads: [{ r: ["p_mailbox_id","p_key"], o: [] }], roles: [] },

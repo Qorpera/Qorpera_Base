@@ -2967,13 +2967,13 @@ machine.
   database limits letters by visitor, mailbox and company, apart from what
   hooks and email may use; a letter that is refused counts nowhere. A mailbox
   that has had its day's letters takes no more until midnight UTC, and the form
-  then has to show the email address. Tries of an address without a mailbox
-  stop only further such tries. Nobody has checked the sender: the stored
+  then has to show the email address. Nobody has checked the sender: the stored
   message and its text begin with that, its SPF, DKIM and DMARC read
   `unchecked`, and `qorpera_member_mail_threads` and `qorpera_member_mail_thread`
   mark it `senderUnchecked: true`. The first email an agent sends to that
   address, from a company mailbox or a connected Gmail, waits for a member, and
-  only a member can block it. Characters nobody can see are taken out. A member
+  an agent's block of it is refused, or through Gmail asked of a member.
+  Characters nobody can see are taken out. A member
   sees every letter at once; agents are woken by the first of an hour and get
   the others together later.
 - `mail-intake` (20260928299650) — the mail provider's (Resend's) webhook for

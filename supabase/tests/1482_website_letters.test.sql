@@ -37,6 +37,10 @@ create function pg_temp.wl_is(p_got text, p_want text, p_what text) returns void
 begin
 	if p_got is distinct from p_want then raise exception '%: got %, want %', p_what, p_got, p_want; end if;
 end $$;
+create function pg_temp.wl_usage() returns text language sql as $$
+	select coalesce(string_agg((to_jsonb(used) - 'hour')::text, ',' order by used.profile_id, used.hour), '')
+	from public.qorpera_event_intake_usage as used
+$$;
 create function pg_temp.wl_fresh() returns void language plpgsql as $$
 begin
 	if extract(second from clock_timestamp()) > 45 then perform pg_sleep(61 - extract(second from clock_timestamp())); end if;
@@ -47,7 +51,7 @@ create function pg_temp.wl_delivery(p_n integer) returns public.qorpera_event_de
 $$;
 
 do $$
-declare v_hook uuid := (select hook_id from public.qorpera_company_mailboxes where local_part = 'hej.base'); v_usage bigint;
+declare v_hook uuid := (select hook_id from public.qorpera_company_mailboxes where local_part = 'hej.base'); v_usage text;
 begin
 	perform pg_temp.wl_fresh();
 	perform pg_temp.wl_is(pg_temp.wl_send(1, '203.0.113.1'), 'accepted', 'a letter');
@@ -68,12 +72,12 @@ begin
 	perform pg_temp.wl_is(pg_temp.wl_send(16, '203.0.113.2'), 'accepted', 'another network');
 
 	perform pg_temp.wl_fresh();
-	select coalesce(sum(deliveries), 0) into v_usage from public.qorpera_event_intake_usage;
+	v_usage := pg_temp.wl_usage();
+	if v_usage = '' then raise exception 'The email before this counted nowhere'; end if;
 	for i in 21..32 loop perform pg_temp.wl_is(pg_temp.wl_send(i, '198.51.100.' || i), 'accepted', 'letter ' || i); end loop;
 	perform pg_temp.wl_is(pg_temp.wl_send(33, '198.51.100.33'), 'limited', 'a mailbox''s minute');
 	perform pg_temp.wl_is(pg_temp.wl_send(34, '198.51.100.34', 'salg.base@mail.example.test'), 'accepted', 'the other mailbox');
-	perform pg_temp.wl_is((select coalesce(sum(deliveries), 0) from public.qorpera_event_intake_usage)::text, v_usage::text,
-		'letters use nothing of the budget that hooks and email share');
+	perform pg_temp.wl_is(pg_temp.wl_usage(), v_usage, 'letters use nothing of what hooks or email may use');
 	update public.qorpera_event_hooks set per_minute = 1 where id = v_hook;
 	delete from public.qorpera_event_deliveries where hook_id = v_hook and not website_letter;
 	perform pg_temp.wl_is(pg_temp.wl_email(35), 'accepted', 'an email after a flood in the same minute');
@@ -127,11 +131,11 @@ do $$
 begin
 	perform pg_temp.wl_fresh();
 	perform pg_temp.wl_is(pg_temp.wl_try('hej.base@mail.example.test', 'a'), 'open', 'a mailbox that takes letters');
-	for i in 1..40 loop
+	for i in 1..50 loop
 		perform pg_temp.wl_is(pg_temp.wl_try('nobody' || i || '@mail.example.test', 'a'), 'unknown', 'no such mailbox'); end loop;
-	perform pg_temp.wl_is(pg_temp.wl_try('nobody41@mail.example.test', 'a'), 'limited', 'a network that guesses on');
-	perform pg_temp.wl_is(pg_temp.wl_try('hej.base@other.example.test', 'b'), 'unknown', 'another domain, from another network');
-	perform pg_temp.wl_is(pg_temp.wl_try('hej.base@mail.example.test', 'a'), 'open', 'misses stop no trial of a mailbox');
+	perform pg_temp.wl_is(pg_temp.wl_try('hej.base@other.example.test', 'a'), 'unknown', 'another domain');
+	perform pg_temp.wl_is(pg_temp.wl_send(60, 'a', 'nobody@mail.example.test'), 'unknown', 'a letter to no mailbox');
+	perform pg_temp.wl_is(pg_temp.wl_try('hej.base@mail.example.test', 'a'), 'open', 'wrong addresses stop no trial of a mailbox');
 	perform pg_temp.wl_is(pg_temp.wl_send(61, 'a'), 'accepted', 'and no letter to one');
 	for i in 1..18 loop perform pg_temp.wl_try('hej.base@mail.example.test', 'a'); end loop;
 	perform pg_temp.wl_is(pg_temp.wl_try('hej.base@mail.example.test', 'a'), 'limited', 'a session that tries without end');
@@ -174,12 +178,24 @@ begin
 	select * into strict v_review from public.qorpera_action_reviews where id = (v ->> 'reviewId')::uuid;
 	return v_review;
 end $$;
+create function pg_temp.wl_block(p_arguments jsonb, p_decision text default 'allow') returns public.qorpera_action_reviews language plpgsql as $$
+declare v jsonb; v_review public.qorpera_action_reviews; v_call text := extensions.gen_random_uuid()::text;
+begin
+	v := public.qorpera_record_action_review(current_setting('qorpera_test.base_binding')::jsonb, jsonb_build_object(
+		'callId', v_call, 'tool', 'gmail_block_sender', 'effect', 'external',
+		'argumentSha256', encode(extensions.digest(v_call, 'sha256'), 'hex'),
+		'action', jsonb_build_object('title', 'Block a Gmail sender', 'arguments', p_arguments::text),
+		'decision', p_decision, 'ruleIds', '[]'::jsonb, 'builtIn', 'none', 'reason', 'Noise.', 'proposedRule', 'block noise',
+		'reviewerModel', 'reviewer-fixture'));
+	select * into strict v_review from public.qorpera_action_reviews where id = (v ->> 'reviewId')::uuid;
+	return v_review;
+end $$;
 create function pg_temp.wl_mail(p_to text) returns jsonb language sql as $$
 	select jsonb_build_object('from', 'hej.base@mail.example.test', 'to', jsonb_build_array(p_to), 'subject', 'Cups', 'text', 'Four it is.')
 $$;
 
 do $$
-declare v_binding jsonb := current_setting('qorpera_test.base_binding')::jsonb; v_review public.qorpera_action_reviews; v jsonb; v_tool text; v_thread text;
+declare v_binding jsonb := current_setting('qorpera_test.base_binding')::jsonb; v_review public.qorpera_action_reviews; v jsonb; v_tool text; v_thread text; v_block jsonb;
 begin
 	perform pg_temp.wl_fresh();
 	perform pg_temp.wl_is(pg_temp.wl_send(71, 'c', p_from => 'Vera <Vera@Example.org>'), 'accepted', 'a letter to answer');
@@ -214,6 +230,17 @@ begin
 	perform pg_temp.base_error(format('select public.qorpera_manage_agent_mail(%L, %L, %L)', v_binding, 'wl-block-domain',
 		'{"action":"block_sender","sender":"@example.org"}'), '42501');
 	perform public.qorpera_manage_agent_mail(v_binding, 'wl-block-other', '{"action":"block_sender","sender":"noise@ads.example"}');
+	foreach v_block in array array['{"input":{"sender":"vera@example.org"}}', '{"input":{"sender":"@example.org","trash_existing":false}}',
+		'{"sender":"Vera <VERA@example.org>","unblock":false}']::jsonb[] loop
+		v_review := pg_temp.wl_block(v_block);
+		if v_review.decision <> 'ask' or v_review.reason not like 'Somebody typed this address into a form on a website,% Noise.'
+			or v_review.proposed_rule is not null then raise exception 'A block through Gmail: %', to_jsonb(v_review); end if;
+	end loop;
+	foreach v_block in array array['{"input":{"sender":"vera@example.org","unblock":true}}', '{"input":{"sender":"noise@ads.example"}}',
+		'{"input":{"sender":"not an address"}}']::jsonb[] loop
+		perform pg_temp.wl_is((pg_temp.wl_block(v_block)).decision, 'allow', 'Gmail: ' || v_block::text);
+	end loop;
+	perform pg_temp.wl_is((pg_temp.wl_block('{"input":{"sender":"vera@example.org"}}', 'deny')).decision, 'deny', 'a denied block stays one');
 	perform pg_temp.base_claims('authenticated', '92400000-0000-4000-8000-000000000001');
 	select thread_id into v_thread from public.qorpera_mail_received where delivery_id = (pg_temp.wl_delivery(71)).id;
 	select item into v from jsonb_array_elements(public.qorpera_member_mail_threads('92400000-0000-4000-8000-000000000020', '{}') -> 'threads') as item
