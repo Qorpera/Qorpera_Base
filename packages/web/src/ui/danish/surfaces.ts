@@ -1082,7 +1082,6 @@ export const SURFACES: Record<string, string> = {
 	"Your host": "Din host",
 	"Token with Zone, DNS, Edit": "Token med Zone, DNS, Edit",
 	"Live on {host}": "Live på {host}",
-	"Password protected": "Beskyttet med adgangskode",
 	Offline: "Offline",
 	"Live for everyone": "Live for alle",
 	"Domain and hosting for {site}": "Domæne og hosting for {site}",
@@ -1134,7 +1133,13 @@ export const SURFACES: Record<string, string> = {
 	"Trying {letter} · with {title}": "Prøver {letter} · med {title}",
 	"Trying {letter} · with {count} layers": "Prøver {letter} · med {count} lag",
 	"Check the preview before publishing.": "Tjek forhåndsvisningen, før du udgiver.",
-	"Click again to publish behind the password.": "Klik igen for at udgive med adgangskode.",
+	"Click again to publish. Only the company can open it until you go live.":
+		"Klik igen for at udgive. Kun virksomheden kan åbne den, indtil du går live.",
+	"Click again to publish. Everyone can open it as soon as sites can go live.":
+		"Klik igen for at udgive. Alle kan åbne den, så snart hjemmesider kan gå live.",
+	"It is set to Live, so everyone can open it as soon as sites can go live.":
+		"Den er sat til Live, så alle kan åbne den, så snart hjemmesider kan gå live.",
+	"It is published, but only the company can open it.": "Den er udgivet, men kun virksomheden kan åbne den.",
 	"Needs a fix in {paths}": "Kræver en rettelse i {paths}",
 	"Review versions of {title}": "Gennemse versioner af {title}",
 	"The versions changed. Check the preview and try again.":
@@ -1179,7 +1184,8 @@ export const SURFACES: Record<string, string> = {
 	"Pull request opened": "Pull request åbnet",
 	"Pushed to {branch}": "Pushet til {branch}",
 	"Live on {site}": "Live på {site}",
-	"Published behind the password": "Udgivet bag adgangskoden",
+	"Published, not live yet": "Udgivet, ikke live endnu",
+	"Company only": "Kun virksomheden",
 	"Published, site still offline": "Udgivet, siden er stadig offline",
 	"Who can see the site": "Hvem kan se siden",
 	Domains: "Domæner",
@@ -1191,31 +1197,29 @@ export const SURFACES: Record<string, string> = {
 		"Sidens indstillinger kunne ikke læses. Prøv igen om lidt.",
 	"Site status": "Sidens status",
 	"{site} is live for everyone": "{site} er live for alle",
-	"{site} is behind a password": "{site} er bag en adgangskode",
+	"Only the company can open {site}": "Kun virksomheden kan åbne {site}",
 	"{site} is offline": "{site} er offline",
 	"Anyone can visit. Publishing puts layers here right away.":
 		"Alle kan besøge den. Når du udgiver, kommer lagene herud med det samme.",
-	"Only people with the password can visit. Search engines skip it. Publishing still works behind the password.":
-		"Kun folk med adgangskoden kan besøge den. Søgemaskiner springer den over. Du kan stadig udgive bag adgangskoden.",
+	"It is not live yet. Visitors see a page that says so, and members open the site from here.":
+		"Den er ikke live endnu. Besøgende ser en side, der siger det, og medlemmer åbner siden herfra.",
 	"Visitors get your back-soon message. Domains, HTTPS and your layers are untouched.":
 		"Besøgende får din tilbage-snart-besked. Domæner, HTTPS og dine lag er uberørte.",
 	"Put {site} live": "Sæt {site} live",
 	"It is offline now. Anyone will be able to visit, and they get what you last published.":
 		"Den er offline nu. Alle vil kunne besøge den og får det, du sidst udgav.",
-	"It is behind a password now. Anyone will be able to visit, and they get what you last published.":
-		"Den er bag en adgangskode nu. Alle vil kunne besøge den og får det, du sidst udgav.",
+	"Only the company can open it now. Anyone will be able to visit, and they get what you last published.":
+		"Kun virksomheden kan åbne den nu. Alle vil kunne besøge den og får det, du sidst udgav.",
 	"Put site live": "Sæt siden live",
-	"Put {site} behind a password": "Sæt {site} bag en adgangskode",
-	"Visitors see a password screen and search engines stop indexing it. Domains and layers stay as they are.":
-		"Besøgende ser en adgangskodeskærm, og søgemaskiner holder op med at indeksere den. Domæner og lag forbliver, som de er.",
-	"Turn on password": "Slå adgangskode til",
-	"Locking…": "Låser…",
+	"Make {site} not live": "Slå live fra for {site}",
+	"Visitors see a page that says it is not live yet, and search engines stop indexing it. The company can still open it.":
+		"Besøgende ser en side, der siger, at den ikke er live endnu, og søgemaskiner holder op med at indeksere den. Virksomheden kan stadig åbne den.",
+	"Closing the site…": "Lukker siden…",
 	"Take {site} offline": "Tag {site} offline",
 	"Visitors see a short page with your message. Bring it back any time; nothing is deleted.":
 		"Besøgende ser en kort side med din besked. Tag den tilbage når som helst; intet bliver slettet.",
 	"Take site offline": "Tag siden offline",
 	"Taking offline…": "Tager offline…",
-	"Password for visitors": "Adgangskode til besøgende",
 	"Message for visitors": "Besked til besøgende",
 	"The page shows what visitors will get.": "Siden viser, hvad besøgende vil få.",
 	"Publish goes to Qorpera Edge": "Udgiv går til Qorpera Edge",
@@ -1318,12 +1322,8 @@ export const SURFACES: Record<string, string> = {
 	"Could not connect Cloudflare. Check Company connections and the token’s DNS edit permission.":
 		"Kunne ikke forbinde Cloudflare. Tjek Virksomhedens forbindelser, og om tokenet kan redigere DNS.",
 	"Cloudflare DNS for {domain}": "Cloudflare-DNS for {domain}",
-	"This site is password protected": "Denne side er beskyttet med adgangskode",
 	"Back soon": "Tilbage snart",
-	"Enter the password you were given to see it.": "Skriv den adgangskode, du har fået, for at se den.",
 	"Preview: what visitors get once you confirm": "Forhåndsvisning: hvad besøgende får, når du bekræfter",
-	"What visitors see while the site is password protected":
-		"Hvad besøgende ser, mens siden er beskyttet med adgangskode",
 	"What visitors see while the site is offline": "Hvad besøgende ser, mens siden er offline",
 	"Ask for a change": "Bed om en ændring",
 	"Building took too long. Try Publish again.": "Bygningen tog for lang tid. Prøv Udgiv igen.",
@@ -1332,7 +1332,6 @@ export const SURFACES: Record<string, string> = {
 	"Publishing took too long. Check back in a moment.": "Udgivelsen tog for lang tid. Kig forbi igen om lidt.",
 	"Write a short message for visitors.": "Skriv en kort besked til besøgende.",
 	"Keep the message to one short paragraph.": "Hold beskeden til ét kort afsnit.",
-	"Use at least 10 characters for the password.": "Brug mindst 10 tegn til adgangskoden.",
 	"IP addresses cannot be added as custom domains.": "IP-adresser kan ikke tilføjes som egne domæner.",
 	"Platform domains cannot be added as custom domains.": "Platformdomæner kan ikke tilføjes som egne domæner.",
 	"Enter a valid domain name such as example.dk or www.example.dk.":

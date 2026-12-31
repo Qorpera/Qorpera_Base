@@ -346,7 +346,7 @@ describe("site-hosting", () => {
 		).toThrow();
 	});
 
-	it("sets live, password and offline access, keeps proxied domains, and reads the visitor password", async () => {
+	it("sets live, private and offline access without a password, and keeps proxied domains", async () => {
 		const calls: [string, unknown][] = [];
 		const rpc = vi.fn(async (name: string, args: unknown) => {
 			calls.push([name, args]);
@@ -396,13 +396,6 @@ describe("site-hosting", () => {
 					isPublic: input.p_access === "live",
 					offlineMessage: input.p_access === "offline" ? input.p_offline_message : null,
 				};
-			if (name === "qorpera_company_site_password")
-				return {
-					schema: "qorpera.company-site-password/v1",
-					siteId: SITE_ID,
-					password: "trail-gate-2026",
-					changedAt: "2026-12-11T09:00:00Z",
-				};
 			return {
 				schema: "qorpera.company-site-domain/v1",
 				id: DOMAIN_ID,
@@ -428,7 +421,7 @@ describe("site-hosting", () => {
 		expect(entry.offlineMessage).toBe("Closed for the winter.");
 		expect(entry.domains[0]?.proxied).toBe(true);
 		expect(siteAccessOf(entry)).toBe("offline");
-		expect(siteAccessOf({ isPublic: false, offlineMessage: null })).toBe("password");
+		expect(siteAccessOf({ isPublic: false, offlineMessage: null })).toBe("private");
 		expect(siteAccessOf({ isPublic: true, offlineMessage: null })).toBe("live");
 
 		expect(await client.setAccess(SITE_ID, { access: "offline", message: "  Back in March.  " })).toEqual({
@@ -441,14 +434,14 @@ describe("site-hosting", () => {
 			"qorpera_set_company_site_access",
 			{ p_site_id: SITE_ID, p_access: "offline", p_offline_message: "Back in March." },
 		]);
-		await client.setAccess(SITE_ID, { access: "password", password: "a-new-secret-1" });
-		expect(calls.at(-1)?.[1]).toEqual({ p_site_id: SITE_ID, p_access: "password", p_password: "a-new-secret-1" });
-		await client.setAccess(SITE_ID, { access: "password" });
+		expect(await client.setAccess(SITE_ID, { access: "private" })).toEqual({
+			siteId: SITE_ID,
+			access: "private",
+			isPublic: false,
+			offlineMessage: null,
+		});
 		expect(calls.at(-1)?.[1]).toEqual({ p_site_id: SITE_ID, p_access: "password" });
 		expect((await client.setAccess(SITE_ID, { access: "live" })).isPublic).toBe(true);
-		await expect(client.setAccess(SITE_ID, { access: "password", password: "short" })).rejects.toThrow(
-			"Use at least 10 characters for the password.",
-		);
 		await expect(client.setAccess(SITE_ID, { access: "offline", message: "   " })).rejects.toThrow(
 			"Write a short message for visitors.",
 		);
@@ -458,8 +451,6 @@ describe("site-hosting", () => {
 		expect(validateSiteAccessChange({ access: "offline", message: "Back\u0007soon" })).toBe(
 			"Keep the message to one short paragraph.",
 		);
-
-		expect(await client.password(SITE_ID)).toBe("trail-gate-2026");
 
 		const added = await client.addDomain(SITE_ID, "shop.minbutik.dk", false, undefined, { proxied: true });
 		expect(added.proxied).toBe(true);
