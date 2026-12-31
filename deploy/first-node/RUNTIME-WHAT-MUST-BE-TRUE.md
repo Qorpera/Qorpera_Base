@@ -63,6 +63,9 @@ Each stranger gets a machine of its own, which is removed when it is done. A cod
 member's sessions on a repository, so a server the maker or an earlier stranger left running could have answered for the
 commit. It costs the start of a machine each time, and waits when the node is full.
 
+It never sends a form to the company or to anybody else. So a sentence about a page with such a form stops at what a
+visitor sees before sending. That letters arrive is shown by the company's own test of the form, not by a stranger.
+
 | It says | Then |
 |---|---|
 | `passed` | The entry is proven, and the work waits for a member's yes, or is applied, as before |

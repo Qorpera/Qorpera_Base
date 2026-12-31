@@ -9,6 +9,7 @@ import {
 	createToProveTool,
 	parseCompanyToProve,
 	parseToProveTurn,
+	strangerBrief,
 	strangerReported,
 	withOwnSentence,
 } from "../src/cloud-to-prove.ts";
@@ -116,6 +117,37 @@ describe("what must be true", () => {
 		};
 		expect(buildSurfaceTurnBrief({ ...folder, toProve })).toContain("No stranger can try work on this Interface");
 		expect(buildSurfaceTurnBrief(session)).not.toContain("What this session must show");
+	});
+
+	it("lets no sentence hang on a form that is sent", () => {
+		const brief = buildSurfaceTurnBrief({ ...session, toProve: { kind: "write", list: "" } });
+		expect(brief).toContain("A stranger never sends a form that writes to the company or to anybody else.");
+		expect(brief).toContain("stops at what a visitor sees before sending, or is about something else");
+		expect(brief).toContain("shown by your own test of the form, never by a stranger");
+		const stranger = strangerBrief(
+			{ kind: "stranger", says: "A", shownWhen: "B", commitSha: "c".repeat(40) },
+			"Website",
+		);
+		expect(stranger).toContain("stop before you send it. That you may not send it is no reason for a no");
+		const tool = createToProveTool({ binding, control: { call: vi.fn() } });
+		expect(JSON.stringify(tool.inputSchema)).toContain("stop at what is seen before sending");
+	});
+
+	it("asks a website with a mailbox for a form that sends, and for a sentence that stops before it", () => {
+		const brief = buildSurfaceTurnBrief({
+			...session,
+			surfaceKind: "website",
+			companyInterfaces: { interfaces: [], mailboxes: { takesForms: ["hello@mail.example.test"], emailOnly: [] } },
+			toProve: { kind: "take", number: 2, list: "2. A visitor sees which days are free. (yours)" },
+		});
+		const [writes, shows] = ["## When A Visitor Writes", "## What this session must show"].map((heading) => {
+			expect(brief.split(heading)).toHaveLength(2);
+			return brief.split(heading)[1]?.split("\n## ")[0];
+		});
+		expect(writes).toContain("send every form yourself in the browser before you finish");
+		expect(writes).toContain("add `qorpera_test: true`");
+		expect(shows).toContain("That what a visitor sends arrives is shown by your own test of the form");
+		expect(shows).not.toMatch(/build no form|leave the form out/i);
 	});
 
 	it("gives a stranger the sentence and the version, and nothing of how it was made", () => {
