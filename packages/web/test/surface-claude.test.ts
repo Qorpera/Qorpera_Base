@@ -674,12 +674,7 @@ describe("a scheduled agent on a Claude login", () => {
 		it("says what it runs on, and drops a choice made in a chat with one press", async () => {
 			const runs = (el: HTMLElement) => el.querySelector<HTMLElement>(".surface-schedule-runs")!;
 			const set = vi.fn(async () => freeOn({ chosen: null }));
-			const f = await open(
-				freeOn({ chosen: { model: "claude-opus-5-6", effort: "high" } }),
-				["claude"],
-				id(1),
-				set,
-			);
+			const f = await open(freeOn({ chosen: { model: "claude-opus-5-6", effort: "high" } }), ["claude"], id(1), set);
 			expect(runs(f.el).hidden).toBe(false);
 			expect(runs(f.el).querySelector("p")!.textContent).toBe("Opus 5.6, High, chosen in a chat");
 			const button = runs(f.el).querySelector("button")!;
