@@ -314,7 +314,11 @@ describe("the line about a login", () => {
 
 	it("tells the platform the language of the app, for the mail, and again when it changes", async () => {
 		const { client } = setup([]);
+		expect(client.tellLanguage).not.toHaveBeenCalled();
+		client.tellLanguage.mockRejectedValueOnce(new Error("missing"));
+		await vi.advanceTimersByTimeAsync(120_000);
 		setLanguagePreference("da");
+		await vi.advanceTimersByTimeAsync(60_000);
 		expect(client.tellLanguage.mock.calls).toEqual([["en"], ["da"]]);
 	});
 
@@ -328,7 +332,9 @@ describe("the line about a login", () => {
 		await vi.advanceTimersByTimeAsync(300_000);
 		window.dispatchEvent(new Event("focus"));
 		await vi.advanceTimersByTimeAsync(0);
+		setLanguagePreference("da");
 		expect(without.client.list).toHaveBeenCalledTimes(1);
+		expect(without.client.tellLanguage).not.toHaveBeenCalled();
 		expect(without.view.el.hidden).toBe(true);
 	});
 

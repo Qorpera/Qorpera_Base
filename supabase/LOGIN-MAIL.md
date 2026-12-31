@@ -9,11 +9,16 @@ When a login is refused, signed out or used up, check-ins stop. Its owner sees o
 - Only to the login's owner, at their account's confirmed address, in the language their app last had (English until
   the app has told it).
 - Refused: from the second time in a row. Signed out: at once. Used up: only when the reset is more than a day away.
-- At most one for each login a day, and two for one standstill, the second after three days at the earliest.
-- Nothing after "Leave them off" (or "Hide until one stops", until one stops), nothing once the login works again, and
-  nothing for a login no check-in needs. This is checked again when the mail is sent.
+- At most one for each login a day. At most two for one trouble of a login (its kind, and the model when one is
+  refused) since that login last worked or was signed in afresh, and never less than three days apart, also when it
+  worked in between.
+- "Worked" is a good run of the login. For a sign-out it is one in a company where it is signed out now, for a refused
+  model one with that model: a login that works elsewhere all day does not begin the count again.
+- Nothing after "Leave them off" (or "Hide until one stops", until one stops), nothing once the login works again,
+  nothing about a refused model that has answered on the login after the check-in's last run, and nothing for a login no
+  check-in needs. This is as it stands when the mail is handed to `login-mail`, seconds before it is sent.
 
-The mail has the words of the line and one link to the app. It changes nothing, and holds no key, token or id.
+The mail has the words of the line, the companies' names in the body only, and one link to the app. It changes nothing, and holds no key, token or id.
 
 ## Switch
 
@@ -23,20 +28,25 @@ Off by default. An operator turns it on:
 update public.qorpera_login_mail_settings set enabled = true, updated_at = clock_timestamp();
 ```
 
-What stands still at that moment is mailed within ten minutes. The same line with `false` stops it, also for mails
-already queued.
+What stands still at that moment is mailed within ten minutes. The same line with `false` stops it, also for a mail
+that was to be tried again.
 
 ## Sending
 
-- `qorpera-login-mails` (pg_cron, every ten minutes) queues mails and calls `login-mail` when one is due, with the Vault
-  secrets the invitation mail uses (`qorpera_project_url`, `qorpera_invitation_worker_key`).
+- `qorpera-login-mails` (pg_cron, every ten minutes) calls `login-mail` when a mail is due at that moment, with the
+  Vault secrets the invitation mail uses (`qorpera_project_url`, `qorpera_invitation_worker_key`). Nothing is queued: a
+  row is made when `login-mail` takes the mail, so a function that is down leaves none.
 - The function needs `RESEND_API_KEY`, `QORPERA_INVITE_FROM` and `QORPERA_APP_URL`. Deploy it with JWT verification
   disabled, as `config.toml` says. It takes only the platform's secret key.
-- A mail is tried three times at most, ten and twenty minutes apart, under one idempotency key. A failed mail counts
-  as one of the two.
+- A mail is tried again under the same idempotency key every ten minutes for an hour at most, while its trouble stands.
+- A mail counts as one of the two unless the sender clearly said no every time (HTTP 4xx except 408 and 409, or 503).
+  No answer, a timeout or any other 5xx counts, since the mail may have gone out. One that was refused counts for that
+  day only, so the next day's is then the first. A refusal of the address is not told apart from other refusals: the
+  sender's status does not say.
 
 ```sql
-select status, count(*) from public.qorpera_login_mails group by status order by status;
+select date(handed_at), count(*) as mails, count(sent_at) as sent, count(*) filter (where noes = tries) as refused,
+	max(last_error) from public.qorpera_login_mails group by 1 order by 1;
 ```
 
-`dropped` means that it was settled before it was sent. The table keeps no address and no words of the mail.
+The table keeps no address and no words of the mail.

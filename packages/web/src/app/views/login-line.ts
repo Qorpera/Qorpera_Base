@@ -150,6 +150,7 @@ export class LoginLine {
 	#troubles: readonly LoginTrouble[] = [];
 	#told = false;
 	#missing = false;
+	#language: "en" | "da" | undefined;
 	#open = new Set<string>();
 	#problem: { login: string; text: string } | undefined;
 	#busy = false;
@@ -169,9 +170,7 @@ export class LoginLine {
 		signal.addEventListener("abort", () => this.dispose(), { once: true, ...listens });
 		window.addEventListener("focus", () => void this.refresh(), listens);
 		window.addEventListener("online", () => void this.refresh(), listens);
-		const tellLanguage = () => void client.tellLanguage(presentationLocale()).catch(() => undefined);
-		window.addEventListener("qorpera-language-change", tellLanguage, listens);
-		tellLanguage();
+		window.addEventListener("qorpera-language-change", () => this.#tellLanguage(), listens);
 		this.#timer = setInterval(() => void this.refresh(), REFRESH_MS);
 		void this.refresh();
 	}
@@ -224,9 +223,17 @@ export class LoginLine {
 		this.el.remove();
 	}
 
+	#tellLanguage(): void {
+		const language = presentationLocale();
+		if (!this.#told || this.#language === language) return;
+		this.#language = language;
+		void this.#client.tellLanguage(language).catch(() => undefined);
+	}
+
 	#show(troubles: readonly LoginTrouble[]): void {
 		const changed = !this.#told || JSON.stringify(troubles) !== JSON.stringify(this.#troubles);
 		this.#told = true;
+		this.#tellLanguage();
 		this.#troubles = troubles;
 		this.#draw();
 		if (changed) this.#onChange?.();

@@ -5,6 +5,7 @@ const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const TROUBLES = ["refused", "used_up", "signed_out"] as const;
 const NAMES_SHOWN = 10;
+const LOOKS_LIKE_AN_ADDRESS = /[@\u3002]|:\/\/|www\.|[\p{L}\p{N}]\.[\p{L}\p{N}]{2,}|\d+(?:\.\d+){3}/iu;
 
 export type MailLanguage = "en" | "da";
 export interface LoginMailLease {
@@ -46,7 +47,7 @@ export interface LoginMailResult {
 const WORDS = {
 	en: {
 		companiesStopped: (count: number, why: string) => `${count} companies have stopped: ${why}`,
-		oneStopped: (name: string, why: string) => `${name} has stopped: ${why}`,
+		oneStopped: (why: string) => `One of your companies has stopped: ${why}`,
 		refuses: (provider: string) => `${provider} refuses your login.`,
 		refused: (provider: string) => `${provider} refused your login.`,
 		usedUp: (provider: string, time: string | undefined) =>
@@ -77,7 +78,7 @@ const WORDS = {
 	},
 	da: {
 		companiesStopped: (count: number, why: string) => `${count} virksomheder står stille: ${why}`,
-		oneStopped: (name: string, why: string) => `${name} står stille: ${why}`,
+		oneStopped: (why: string) => `En af dine virksomheder står stille: ${why}`,
 		refuses: (provider: string) => `${provider} afviser dit login.`,
 		refused: (provider: string) => `${provider} afviste dit login.`,
 		usedUp: (provider: string, time: string | undefined) =>
@@ -199,9 +200,11 @@ export function parseLoginMails(value: unknown): {
 
 function sentences(job: LoginMailJob): { readonly first: string; readonly rest: string } {
 	const say = WORDS[job.language];
-	const listed = (all: readonly string[]) => {
-		const shown = all.slice(0, NAMES_SHOWN).join(", ");
-		return all.length > NAMES_SHOWN ? say.more(shown, all.length - NAMES_SHOWN) : shown;
+	const listed = (all: readonly string[], words: (names: string) => string): string | false => {
+		const shown = all.filter((name) => !LOOKS_LIKE_AN_ADDRESS.test(name.normalize("NFKC"))).slice(0, NAMES_SHOWN);
+		if (shown.length === 0) return false;
+		const joined = shown.join(", ");
+		return words(all.length > shown.length ? say.more(joined, all.length - shown.length) : joined);
 	};
 	const time = job.until
 		? new Intl.DateTimeFormat(job.language === "da" ? "da-DK" : "en-GB", {
@@ -226,19 +229,22 @@ function sentences(job: LoginMailJob): { readonly first: string; readonly rest: 
 		if (refusal) return refusal === "key_no_access" ? say.checkKey : say.askAdmin;
 		return !job.key && say.mayHaveEnded;
 	};
-	const [only] = job.stopped;
+	const alone = (): string =>
+		job.trouble === "refused" && job.refusal === "chatgpt" && !job.key
+			? say.refused(job.provider)
+			: why().charAt(0).toUpperCase() + why().slice(1);
 	const first =
 		job.stopped.length > 1
 			? say.companiesStopped(job.stopped.length, why())
-			: only
-				? say.oneStopped(only, why())
-				: `${job.trouble === "refused" && !refusal && !job.key ? say.refused(job.provider) : why().charAt(0).toUpperCase() + why().slice(1)} ${say.next(listed(job.next))}`;
+			: job.stopped.length === 1
+				? say.oneStopped(why())
+				: alone();
 	const rest = [
 		!job.key && job.account && say.login(job.account),
 		job.trouble === "refused" && job.times > 1 && say.times(job.times),
 		advice(),
-		job.stopped.length > 1 && say.stopped(listed(job.stopped)),
-		job.stopped.length > 0 && job.next.length > 0 && say.next(listed(job.next)),
+		listed(job.stopped, say.stopped),
+		listed(job.next, say.next),
 	]
 		.filter(Boolean)
 		.join(" ");
@@ -278,11 +284,11 @@ export async function sendLoginMails(
 			if ("messageId" in answer) result.sent += 1;
 			else result.failed += 1;
 		} catch {
-			// WHY: the lease runs out and the same key asks the sender again, so a mail that went is not sent twice.
+			// WHY: the same key asks the sender again within the hour, so a mail that went is not sent twice.
 			result.unrecorded += 1;
 		}
 	};
-	for (const lease of claimed.unusable) await finish(lease, { error: "The mail could not be read", retryable: false });
+	for (const lease of claimed.unusable) await finish(lease, { error: "The mail could not be read", retryable: false, refused: true });
 	for (const [index, job] of claimed.jobs.entries()) {
 		if (now() >= deadline) {
 			result.deferred = claimed.jobs.length - index;
@@ -293,7 +299,7 @@ export async function sendLoginMails(
 		try {
 			answer = await send(buildLoginMail(job, appUrl), `qorpera-login-mail/${job.mailId}`);
 		} catch (error) {
-			answer = { error: error instanceof Error ? error.message : "The mail failed", retryable: true };
+			answer = { error: error instanceof Error ? error.message : "The mail failed", retryable: true, refused: false };
 		}
 		await finish(job, answer);
 	}

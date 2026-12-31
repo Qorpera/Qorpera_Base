@@ -49,6 +49,7 @@ Deno.serve(async (request) => {
 					p_provider_message_id: "messageId" in answer ? answer.messageId : null,
 					p_error: "error" in answer ? answer.error : null,
 					p_retryable: "error" in answer && answer.retryable,
+					p_refused: "error" in answer && answer.refused,
 				});
 				if (refused) throw new Error("The login mail was not recorded");
 			},

@@ -12,7 +12,12 @@ export interface ResendEmail {
 }
 export type ResendAnswer =
 	| { readonly messageId: string }
-	| { readonly error: string; readonly retryable: boolean };
+	| { readonly error: string; readonly retryable: boolean; readonly refused: boolean };
+
+function clearlyRefused(status: number): boolean {
+	// WHY: 408 and 409 are about a request that may still go through, and any other 5xx may come after it did.
+	return status === 503 || (status >= 400 && status < 500 && status !== 408 && status !== 409);
+}
 
 export async function sendResendEmail(
 	apiKey: string,
@@ -34,11 +39,11 @@ export async function sendResendEmail(
 				signal,
 			});
 		} catch (error) {
-			return { error: error instanceof Error ? error.message : "Resend request failed", retryable: true };
+			return { error: error instanceof Error ? error.message : "Resend request failed", retryable: true, refused: false };
 		}
 		if (!response.ok) {
 			const parsed = await parseResendError(response, signal);
-			return { error: parsed.message, retryable: parsed.retryable };
+			return { error: parsed.message, retryable: parsed.retryable, refused: clearlyRefused(response.status) };
 		}
 		let body: unknown;
 		try {
@@ -47,13 +52,13 @@ export async function sendResendEmail(
 				ignoreContentLength: response.headers.has("content-encoding"),
 			});
 		} catch {
-			return { error: "Resend returned an invalid response", retryable: true };
+			return { error: "Resend returned an invalid response", retryable: true, refused: false };
 		}
 		if (!body || typeof body !== "object" || Array.isArray(body))
-			return { error: "Resend returned an invalid response", retryable: true };
+			return { error: "Resend returned an invalid response", retryable: true, refused: false };
 		const messageId = (body as Record<string, unknown>).id;
 		if (typeof messageId !== "string" || !messageId.trim() || messageId.length > 256)
-			return { error: "Resend returned an invalid message id", retryable: true };
+			return { error: "Resend returned an invalid message id", retryable: true, refused: false };
 		return { messageId };
 	});
 }
