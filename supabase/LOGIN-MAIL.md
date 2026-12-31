@@ -42,10 +42,10 @@ line with `false` stops it, also for a mail that was to be tried again.
 - Before the switch, in this order: the function's settings `RESEND_API_KEY`, `QORPERA_INVITE_FROM` and `QORPERA_APP_URL`,
   on the platform's own servers after their names are on the host's list; the function `login-mail`, with JWT verification
   disabled, as `config.toml` says; the Vault entry `qorpera_project_url`; the look at the database's container that
-  `INVITATION-EMAIL.md` describes (no `search` line in its `/etc/resolv.conf`, the gateway's name leads to the gateway's
-  container); and last the Vault entry `qorpera_invitation_worker_key`. The address and the key are the invitation mail's,
-  and `INVITATION-EMAIL.md` says which addresses are taken. The key also starts the invitation mails. `login-mail` takes
-  only the platform's secret key.
+  `INVITATION-EMAIL.md` describes (its `/etc/resolv.conf` has no `search` or `domain` line, its hostname has no dot, and the
+  gateway's name leads to the gateway's container); and last the Vault entry `qorpera_invitation_worker_key`. The address
+  and the key are the invitation mail's, and `INVITATION-EMAIL.md` says which addresses are taken. The key also starts the
+  invitation mails. `login-mail` takes only the platform's secret key.
 - When a mail is due and cannot be handed over, `qorpera_platform_mails` says why (`INVITATION-EMAIL.md`), with one warning
   in the database's log for each new trouble.
 - `login-mail` takes ten mails at most and looks for eight seconds at most, at the owners in a new order each time, so

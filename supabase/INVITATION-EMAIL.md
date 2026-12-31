@@ -25,11 +25,12 @@ Until all of it is there no mail goes out, and the platform and the person who i
 2. The function `profile-invitation-email`. On the platform's own servers it is added to the list of functions the host
    serves, and the host's check no longer expects it to be missing.
 3. The Vault entry `qorpera_project_url`: the project's `https://` address, or on the platform's own servers the stack's
-   gateway inside the machine. One value serves every caller: the jobs of the runbooks, this mail, the mail about a login,
-   and the immediate calls of `mail-outbox` and `phone-call-dispatch`. Plain `http://` is taken only for that gateway
-   (`qorpera_function_address`), since a key goes with the call; any other plain address is refused.
-4. A look at the database's container, before the key: its `/etc/resolv.conf` has no `search` line, and from it the gateway's
-   name leads to the gateway's container.
+   gateway inside the machine. One value serves every caller. This mail, the mail about a login, and the immediate calls of
+   `mail-outbox` and `phone-call-dispatch` go through `qorpera_function_address`: it takes plain `http://` only for that
+   gateway, since a key goes with the call, and refuses any other plain address. The other callers of the entry, such as
+   the jobs of the runbooks, are not covered by it.
+4. A look at the database's container, before the key: its `/etc/resolv.conf` has no `search` or `domain` line, its hostname
+   has no dot, and from it the gateway's name leads to the gateway's container.
 5. The Vault entry `qorpera_invitation_worker_key`: a secret key of the stack. This one last: from here on mails go out.
 
 Creating or rotating the worker key and entering it into Vault are production credential operations. Do not place those
