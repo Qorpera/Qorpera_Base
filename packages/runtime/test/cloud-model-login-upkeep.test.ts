@@ -168,6 +168,26 @@ it("reads due usage rechecks in a pass until none is due, and stops on a failure
 	log.mockRestore();
 });
 
+it("reads due plans after the rechecks, also when a recheck failed, and logs a failure by its class only", async () => {
+	const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+	const usage = {
+		recheck: vi.fn(async (): Promise<"read" | "none"> => {
+			throw new Error("login 6f0c private detail");
+		}),
+		readPlan: vi.fn<() => Promise<"read" | "none">>().mockResolvedValueOnce("read").mockResolvedValue("none"),
+	};
+	await new CloudModelLoginUpkeep({ vault: vault(["none"]), usage }).pass();
+	expect(usage.readPlan).toHaveBeenCalledTimes(2);
+	usage.recheck.mockResolvedValue("none");
+	usage.readPlan.mockRejectedValue(new Error("login 6f0c private detail"));
+	log.mockClear();
+	await new CloudModelLoginUpkeep({ vault: vault(["none"]), usage }).pass();
+	expect(log).toHaveBeenCalledExactlyOnceWith(
+		"Model login upkeep: a plan reading failed (class: other); the next pass tries again.",
+	);
+	log.mockRestore();
+});
+
 it("aborts an in-flight upkeep call promptly when close() is called", async () => {
 	const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
 	try {
