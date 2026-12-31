@@ -930,10 +930,12 @@ a.hero-invitation:hover { text-decoration: none; background: color-mix(in srgb, 
 .hero-invitation .company-inviter { position: relative; inset: auto; width: 38px; height: 38px; font-size: 13px; box-shadow: none; }
 .hero-invitation .hero-invitation-logo { width: 38px; height: 38px; }
 
+@media (max-width: 480px) {
+	.topbar-home ~ .account-menu .account-trigger-name { display: none; }
+}
 @media (max-width: 760px) {
 	.topbar.topbar-plain { padding: 0 12px; }
 	.topbar-home { flex: none; white-space: nowrap; }
-	.topbar-plain .account-trigger-name { max-width: 15vw; }
 	input.hero-name { padding: 16px 34px; }
 	input.hero-name::placeholder { font-size: 15px; }
 	.hero-name-box .icon { right: 14px; }
