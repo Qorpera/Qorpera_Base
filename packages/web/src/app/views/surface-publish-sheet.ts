@@ -9,7 +9,6 @@ import {
 	unpublishedChanges,
 } from "../surfaces-store.ts";
 import { publishFailureDetail, publishFailureText } from "./surface-door.ts";
-import { outsideChangesNote } from "./surface-outside-changes.ts";
 import { surfaceTile } from "./surface-rail.ts";
 
 export function firstName(name: string): string {
@@ -310,7 +309,6 @@ export function openPublishSheet(store: SurfacesStore, initialSurface: SurfaceSu
 			me ?? "",
 			teammates,
 			surface.autoPublish,
-			surface.outsideChanges,
 			askBusy,
 			choosing,
 			entries.map(({ change }) => [
@@ -386,7 +384,6 @@ export function openPublishSheet(store: SurfacesStore, initialSurface: SurfaceSu
 				? [h("p", { class: "surface-sheet-lead", role: "status" }, t("Waiting for changes to finish merging…"))]
 				: []),
 			...(list ? [list] : []),
-			outsideChangesNote(surface) ?? "",
 			...(askNote ? [askNote] : []),
 			...(picker ? [picker] : []),
 			h("div", { class: "surface-sheet-actions" }, status, declineBtn, askBtn, lastBtn),

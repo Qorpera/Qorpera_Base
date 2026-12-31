@@ -39,7 +39,6 @@ import {
 import { SurfaceComposerImages } from "./surface-composer-images.ts";
 import { CrewFigures } from "./surface-crew.ts";
 import { decorateSurfaceFigures } from "./surface-figure-row.ts";
-import { outsideChangesNote } from "./surface-outside-changes.ts";
 import { openPublishSheet } from "./surface-publish-sheet.ts";
 import { isActionChange } from "./surface-rail.ts";
 import {
@@ -2063,8 +2062,6 @@ export class SurfaceSessionDrawer {
 				);
 				const armedApprove = this.#armedApprove === `approve-all:${session.id}`;
 				const armedDiscard = this.#armedApprove === `discard-session:${session.id}`;
-				const outside = outsideChangesNote(store.workspace(session.surfaceId)?.surface);
-				if (outside) parts.push(outside);
 				parts.push(
 					h(
 						"div",

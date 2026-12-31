@@ -776,6 +776,13 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		title: "Silent founders no longer hold the company still",
 		text: "Founders are often away. What waits for them holds only the work that depends on it, and everything else goes on. A card or an open change with no answer for two working days no longer holds the company: go ahead with the direction you would recommend, tell the founders once which one and why, and leave the choice open to them. Never approve, discard or publish for them. The Day-0 launch is not repeated once the company has started. Look now at what has waited longest. Keep cofounder-pulse on: it is what wakes you when nobody writes.",
 	},
+	{
+		id: "shared-repository-waits",
+		kind: "behaviour",
+		date: "2026-12-31",
+		title: "Tools beside a website wait for a yes",
+		text: "A dashboard or custom tool usually goes live as soon as its session finishes. One that shares a repository with a website or app now waits for a member's approval, as the website does, because both are published from the same main. It begins to wait when the website joins the repository, and it does not stop again. A new dashboard or tool that should go live by itself needs a repository of its own: leave the repository out when you create it. Do not tell a member that a tool that waits is live before they have approved it.",
+	},
 ]);
 
 export const REFLECTION_DECISIONS = ["use", "later", "not", "reviewed"] as const;

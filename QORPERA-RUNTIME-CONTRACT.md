@@ -1253,14 +1253,14 @@ and `20261001010000`.
 2. **Decided once.** The answer is stored on the Interface when it is made and on
    the session when it is made. A later kind, figure, slug or repository can make
    an Interface begin to wait. None can make it stop.
-3. **No way round by a shared repository.** Work never reaches a page that waits
-   for a yes by way of another Interface's repository. An Interface that shares
-   its repository with one that waits, waits too, whatever its subfolder, whichever
-   came first, and also after the other is gone.
-4. **What still lands without a yes is named.** A coding session outside an
-   Interface, a pull from GitHub or a push over Git may move the same main. Where
-   a member approves a website's or an app's work, the app says how many such
-   changes the version carries since the published one, and names the newest five.
+3. **A shared repository waits as a whole.** An Interface that shares its
+   repository with one that waits for a yes, waits too, whatever its subfolder,
+   whichever came first, and also after the other is gone. A landing that was
+   queued before is not published when it lands after. Work from outside any
+   Interface is not covered yet. A plain coding session can land in the
+   repository when every Interface there has a subfolder, and a pull from GitHub
+   or a push over Git can move its main. That goes out with the next publish a
+   member approves.
 
 ### 11.3 Content safety
 

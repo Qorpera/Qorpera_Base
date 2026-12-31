@@ -15,7 +15,7 @@ $$;
 
 do $$
 declare
-	v_tool uuid; v_other uuid; v_site uuid; v_open uuid; v_lease uuid;
+	v_tool uuid; v_other uuid; v_site uuid; v_open uuid; v_lease uuid; v_change uuid;
 begin
 	update public.qorpera_surface_settings set enabled = true where singleton;
 
@@ -45,6 +45,47 @@ begin
 	perform public.qorpera_archive_surface(v_site);
 	perform pg_temp.yo_is(not pg_temp.sr_direct(v_tool), 'and they go on waiting when it is gone');
 
+	v_tool := pg_temp.sr_binds('sr-lands', 'dashboard', 'chart', 'acme/six');
+	v_open := pg_temp.yo_starts(v_tool, 'Lands');
+	v_lease := pg_temp.yo_runs(v_open);
+	perform pg_temp.yo_commits(v_open, v_lease, 'Lands');
+	perform pg_temp.yo_ends(v_open, v_lease);
+	perform pg_temp.yo_is(pg_temp.yo_publishes(v_open), 'a dashboard''s landing is queued to be published');
+	perform pg_temp.sr_binds('sr-while', 'website', 'page', 'acme/six');
+	perform pg_temp.yo_is(not pg_temp.yo_live_after_landing(v_tool, v_open), 'and is not, once a website has joined its repository');
+
+	v_tool := pg_temp.sr_binds('sr-overlaps', 'dashboard', 'chart', 'acme/seven');
+	v_open := pg_temp.yo_starts(v_tool, 'Clashes');
+	v_lease := pg_temp.yo_runs(v_open);
+	v_change := pg_temp.yo_commits(v_open, v_lease, 'Clashes');
+	perform pg_temp.yo_ends(v_open, v_lease);
+	v_other := pg_temp.yo_conflicts(v_tool, v_open, v_change);
+	perform pg_temp.sr_binds('sr-meanwhile', 'website', 'page', 'acme/seven');
+	perform public.qorpera_record_surface_change((select session_id from public.qorpera_surface_reconciliations where id = v_other),
+		'Reconciled', 'Reconciled', 'git_range', repeat('0', 40), repeat('7', 40), '{}'::uuid[], array['index.html'], null, null, true);
+	perform pg_temp.yo_is(exists (select 1 from public.qorpera_surface_jobs where session_id = v_open and status = 'queued'
+		and payload ? 'reconciliationId' and payload @> '{"autoPublish":true}'), 'a reconciliation begun before carries the old answer');
+	perform pg_temp.yo_is(not pg_temp.yo_live_after_landing(v_tool, v_open), 'nor after a silent reconciliation');
+
+	v_tool := pg_temp.sr_binds('sr-alone', 'dashboard', 'chart', 'acme/eight');
+	v_open := pg_temp.yo_starts(v_tool, 'Alone');
+	v_lease := pg_temp.yo_runs(v_open);
+	v_change := pg_temp.yo_commits(v_open, v_lease, 'Alone');
+	perform pg_temp.yo_ends(v_open, v_lease);
+	perform pg_temp.yo_reconciles(v_tool, v_open, v_change);
+	perform pg_temp.yo_is(pg_temp.yo_live_after_landing(v_tool, v_open), 'one alone in its repository is still published after both');
+	v_site := pg_temp.sr_binds('sr-switch', 'website', 'page', 'acme/nine');
+	perform pg_temp.yo_as('authenticated');
+	perform public.qorpera_set_surface_auto_publish(v_site, true);
+	v_open := pg_temp.yo_starts(v_site, 'Switched');
+	v_lease := pg_temp.yo_runs(v_open);
+	v_change := pg_temp.yo_commits(v_open, v_lease, 'Switched');
+	perform pg_temp.yo_ends(v_open, v_lease);
+	perform pg_temp.yo_as('authenticated');
+	perform public.qorpera_approve_surface_change(v_change, false);
+	perform pg_temp.yo_reconciles(v_site, v_open, v_change);
+	perform pg_temp.yo_is(pg_temp.yo_live_after_landing(v_site, v_open), 'and so is what was approved on a website with auto-publish on');
+
 	v_tool := pg_temp.sr_binds('sr-kind', 'custom', 'star', 'acme/three');
 	v_other := pg_temp.sr_binds('sr-turns', 'dashboard', 'chart', 'acme/three');
 	perform pg_temp.sr_binds('sr-turns', 'website', 'page', 'acme/three');
@@ -61,6 +102,9 @@ begin
 	perform public.qorpera_bind_surface_repository(v_site, 'acme/four', 'site', 'main');
 	perform pg_temp.yo_is(not pg_temp.sr_direct(v_tool), 'a website bound to its repository makes it wait');
 	perform public.qorpera_archive_surface(v_site);
+	update public.qorpera_surfaces set repository_key = 'Acme/Mono/' where slug = 'sr-alone';
+	perform pg_temp.yo_is((select not applies_directly from public.qorpera_surfaces where slug = 'sr-alone'),
+		'the same repository is known however its name is written');
 	perform pg_temp.yo_is(pg_temp.sr_direct(pg_temp.sr_binds('sr-after', 'custom', 'star', 'acme/five')), 'a repository of its own is never touched');
 
 	update public.qorpera_surfaces set applies_directly = true where slug in ('sr-tool', 'sr-first', 'sr-second');
@@ -70,7 +114,8 @@ update public.qorpera_surfaces as surface set applies_directly = false
 where surface.applies_directly and surface.source_kind = 'code_repo' and surface.status <> 'archived' and exists (
 	select 1 from public.qorpera_surfaces as other
 	where other.profile_id = surface.profile_id and other.id <> surface.id and other.source_kind = 'code_repo'
-		and lower(other.repository_key) = lower(surface.repository_key) and other.status <> 'archived' and not other.applies_directly);
+		and public.qorpera_surface_repository_of(other.repository_key) = public.qorpera_surface_repository_of(surface.repository_key)
+		and other.status <> 'archived' and not other.applies_directly);
 
 do $$ begin
 	perform pg_temp.yo_is((select not applies_directly from public.qorpera_surfaces where slug = 'sr-tool'),

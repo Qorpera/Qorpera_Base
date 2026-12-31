@@ -313,11 +313,6 @@ export interface SurfacePublishAsk {
 	readonly answeredAt: string | null;
 }
 
-export interface SurfaceOutsideChanges {
-	readonly count: number;
-	readonly titles: readonly string[];
-}
-
 export interface SurfaceSummary {
 	readonly id: string;
 	readonly slug: string;
@@ -354,7 +349,6 @@ export interface SurfaceSummary {
 	readonly needsAttentionCount: number;
 	readonly directApply?: boolean;
 	readonly autoPublishFixed?: boolean;
-	readonly outsideChanges?: SurfaceOutsideChanges;
 	readonly history?: SurfaceHistoryState | null;
 	readonly sortOrder: number;
 	readonly publishAsk?: SurfacePublishAsk | null;
@@ -1013,15 +1007,6 @@ export function parseStepSurfaceHistoryResult(value: unknown, label = "stepHisto
 	};
 }
 
-function parseSurfaceOutsideChanges(value: unknown, label: string): SurfaceOutsideChanges {
-	const raw = parseRecord(value, label);
-	if (!Array.isArray(raw.titles) || raw.titles.length > 5) throw new WireValueError(`${label}.titles`);
-	return {
-		count: parseInteger(raw.count, `${label}.count`, 1, 1_000_000),
-		titles: raw.titles.map((title, index) => parseBoundedText(title, `${label}.titles[${index}]`, 400)),
-	};
-}
-
 function parseSurfacePublishAsk(value: unknown, label: string): SurfacePublishAsk {
 	const raw = parseRecord(value, label);
 	return {
@@ -1174,9 +1159,6 @@ export function parseSurfaceSummary(value: unknown, label = "surface"): SurfaceS
 		needsAttentionCount: parseInteger(raw.needsAttentionCount ?? 0, `${label}.needsAttentionCount`, 0, 100_000),
 		...(directApply !== undefined ? { directApply } : {}),
 		...(autoPublishFixed !== undefined ? { autoPublishFixed } : {}),
-		...(raw.outsideChanges === undefined || raw.outsideChanges === null
-			? {}
-			: { outsideChanges: parseSurfaceOutsideChanges(raw.outsideChanges, `${label}.outsideChanges`) }),
 		...(history !== undefined ? { history } : {}),
 		sortOrder: parseInteger(raw.sortOrder ?? 0, `${label}.sortOrder`, -10_000, 100_000),
 		...(publishAsk !== undefined ? { publishAsk } : {}),
