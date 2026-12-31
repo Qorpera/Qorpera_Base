@@ -9,10 +9,10 @@ export interface RpcCatalogEntry {
 }
 
 export const RPC_CATALOG_META = {
-	migrationCount: 1023,
-	lastMigration: "20261001007000_yes_is_decided_once.sql",
-	migrationsSha256: "1edb25bafddddc028ebecd8b19c8b58580c61773dc0f5076a7192c3886903555",
-	rpcCount: 3371,
+	migrationCount: 1024,
+	lastMigration: "20261001501000_dispatcher_key_outlives_a_long_stop.sql",
+	migrationsSha256: "ab473eb0fbaa4d70350d3b10d98ff1335814906417b50505cf742432e0634193",
+	rpcCount: 3372,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -1670,6 +1670,7 @@ export const RPC_CATALOG = {
 	qorpera_keep_coding_attachments: { overloads: [{ r: ["p_machine_id","p_owner","p_binding_text","p_machine_id_sha256","p_observation"], o: [] }], roles: ["service_role"] },
 	qorpera_keep_digital_post_letter: { overloads: [{ r: ["p_broker_authority_id","p_broker_capability_sha256","p_secret_id","p_secret_version","p_lease_id","p_memo_id","p_summary","p_files"], o: [] }], roles: [] },
 	qorpera_keep_plan_reading: { overloads: [{ r: ["p_claude_login_id","p_model_login_id","p_kind","p_label","p_used","p_resets_at","p_read_at"], o: [] }], roles: [] },
+	qorpera_keep_runner_orchestrator_key: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_keep_session_event_speaker: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_leave_hosted_profile: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: ["authenticated","service_role"] },
 	qorpera_light_ask_expires_at: { overloads: [{ r: ["p_created_at"], o: [] }], roles: [] },
@@ -2641,7 +2642,7 @@ export const RPC_CATALOG = {
 	qorpera_room_input_image_paths: { overloads: [{ r: ["p_session_id","p_client_input_id","p_body"], o: [] }], roles: [] },
 	qorpera_room_post_images_valid: { overloads: [{ r: ["p_body","p_agent_thread"], o: [] }], roles: [] },
 	qorpera_room_text_mentions: { overloads: [{ r: ["p_room_id","p_text"], o: [] }], roles: [] },
-	qorpera_rotate_runner_orchestrator_control: { overloads: [{ r: ["p_orchestrator_id","p_presented_token_sha256","p_next_token_sha256"], o: ["p_control_token_seconds"] }], roles: ["anon","authenticated","service_role"] },
+	qorpera_rotate_runner_orchestrator_control: { overloads: [{ r: ["p_orchestrator_id","p_presented_token_sha256","p_next_token_sha256"], o: ["p_control_token_seconds"] }], roles: ["service_role"] },
 	qorpera_route_coding_command: { overloads: [{ r: ["p_binding","p_scope","p_action","p_command_id","p_input_sha256"], o: [] }], roles: ["service_role"] },
 	qorpera_routine_agent_offset_minutes: { overloads: [{ r: ["p_staff_agent_id"], o: [] }], roles: [] },
 	qorpera_routine_authorization_outcome: { overloads: [{ r: [], o: [] }], roles: ["service_role"] },

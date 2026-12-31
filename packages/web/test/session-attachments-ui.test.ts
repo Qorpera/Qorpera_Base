@@ -307,7 +307,7 @@ describe("actual product conversation attachments", () => {
 		const f = await setup();
 		select(f.root, [new File(["document"], "brief.pdf", { type: "application/pdf" })]);
 		expect(button(f.root, "Send message").disabled).toBe(true);
-		expect(f.root.textContent).toContain("Upload other files through Company File");
+		expect(f.root.textContent).toContain("Other files can't be attached.");
 		button(f.root, "Remove brief.pdf").click();
 		select(
 			f.root,

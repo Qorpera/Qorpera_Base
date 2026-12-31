@@ -3072,7 +3072,7 @@ export class SurfacesStore {
 	async createScheduledAgent(input: CreateScheduledAgentInput): Promise<SurfaceAutomationSummary | undefined> {
 		const title = input.title.trim();
 		const prompt = input.prompt.trim();
-		const schedule = input.scheduleSummary.trim() || t("Every day · 09:00");
+		const schedule = input.scheduleSummary.trim() || "Every day · 09:00";
 		if (!title || !prompt) return undefined;
 		if (this.state.source === "cloud" && this.#options.client?.createAutomation) {
 			const created = await this.#run("automation:create", (client) =>

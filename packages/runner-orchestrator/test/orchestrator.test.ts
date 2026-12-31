@@ -1955,6 +1955,17 @@ describe("cloud runner orchestrator", () => {
 			nextControlTokenSha256: expect.stringMatching(/^[0-9a-f]{64}$/),
 		});
 		expect(JSON.stringify(calls[0]?.body)).not.toContain(next);
+
+		await control.renewControl();
+		const fresh = persisted[2]?.pending;
+		expect(fresh).toMatch(/^[A-Za-z0-9_-]{43}$/);
+		expect(fresh).not.toBe(next);
+		expect(persisted.slice(2)).toEqual([{ current: next, pending: fresh }, { current: fresh }]);
+		expect(calls.map((call) => call.authorization).slice(2)).toEqual([`Bearer ${next}`]);
+		expect(calls[2]?.body.nextControlTokenSha256).not.toBe(calls[0]?.body.nextControlTokenSha256);
+
+		await control.renewControl();
+		expect(calls).toHaveLength(3);
 	});
 
 	it("reconciles, claims, assigns, and delivers one job-scoped capability", async () => {
