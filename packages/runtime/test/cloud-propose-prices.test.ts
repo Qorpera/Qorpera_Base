@@ -1,15 +1,10 @@
 import { randomUUID } from "node:crypto";
 import type { SurfaceKind } from "@qorpera/contracts";
 import { expect, it } from "vitest";
-import {
-	CLAUDE_CODING_SYSTEM_NOTE,
-	CLAUDE_SURFACE_CODING_SYSTEM_NOTE,
-	repositoryPricesSection,
-} from "../src/cloud-native-coding-runtime.ts";
+import { CLAUDE_CODING_SYSTEM_NOTE, CLAUDE_SURFACE_CODING_SYSTEM_NOTE } from "../src/cloud-native-coding-runtime.ts";
 import { PLATFORM_SKILL_FILES } from "../src/cloud-platform-skills.ts";
 import {
 	buildSurfaceTurnBrief,
-	type CompanyInterfacesContext,
 	PROPOSE_PRICES,
 	SURFACE_STAGED_CODING_INSTRUCTIONS,
 	type SurfaceTurnBriefInput,
@@ -64,17 +59,4 @@ it("a Product session may not, and is still told never to invent a price", () =>
 	expect(times("product", { ...product, appliesDirectly: true })).toBe(0);
 	expect(times("product", { ...product, missionId: randomUUID() })).toBe(0);
 	expect(PLATFORM_SKILL_FILES["product-studio"]).toContain("Never invent a price");
-});
-
-it("a repository website says it in the notice, unless an Interface uses a part of the repository", () => {
-	const interfaces = (repositoryKey: string | null) =>
-		({
-			interfaces: [{ slug: "shop", repositoryKey, repositorySubpath: "apps/shop" }],
-		}) as unknown as CompanyInterfacesContext;
-	const site = { owner: "acme", name: "site" };
-	expect(repositoryPricesSection(site, interfaces("acme/other"))).toContain(`${PROPOSE_PRICES} Say it in notice too`);
-	expect(repositoryPricesSection(site, interfaces(null))).toContain(PROPOSE_PRICES);
-	expect(repositoryPricesSection(site, interfaces("Acme/Site"))).toBeNull();
-	expect(repositoryPricesSection(site, undefined)).toBeNull();
-	expect(repositoryPricesSection(null, interfaces(null))).toBeNull();
 });

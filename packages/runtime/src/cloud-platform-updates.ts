@@ -774,7 +774,7 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		kind: "behaviour",
 		date: "2026-12-31",
 		title: "Pages that sell come with a proposed price",
-		text: "When nobody has set a price, sessions on websites and apps that wait for a member's approval now put one they propose on a page that sells something, and say in their summary that it is a proposal and what it rests on. A price, or a way of pricing, that a member, a file or the product catalog gives stays as it is. Work that applies directly, and the Product page, still leave a missing price open. Show the member the proposal in one line, with your reason to keep or change it. After their yes, have the Product page take the price over, so that every page shows the same one.",
+		text: "When nobody has set a price, an Interface session on a website or app whose work waits for a member's yes now puts one it proposes on a page that sells something, and says in its summary that it is a proposal and what it rests on. A price, or a way of pricing, that a member, a file or the product catalog gives stays as it is. Everywhere else a missing price stays open: coding sessions outside an Interface, work that applies directly and the Product page. Show the member the proposal in one line, with your reason to keep or change it. After their yes, have the Product page take the price over, so that every page shows the same one.",
 	},
 	{
 		id: "silence-stops-nothing",

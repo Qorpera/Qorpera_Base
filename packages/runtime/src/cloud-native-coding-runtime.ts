@@ -157,7 +157,6 @@ import {
 	buildCompanyInterfacesSection,
 	buildSurfaceTurnBrief,
 	type CompanyInterfacesContext,
-	PROPOSE_PRICES,
 	SURFACE_SESSION_CLOSING,
 	SURFACE_SESSION_REVIEW,
 	SURFACE_STAGED_CODING_INSTRUCTIONS,
@@ -339,16 +338,6 @@ export const CLAUDE_SURFACE_CODING_SYSTEM_NOTE = [
 	"For non-trivial tasks, use parallel Task subagents for read-only codebase/company inspection, multi-file audits, visual/test verification, and independent review before staging. For parallel disjoint file edits, isolate each contributor in a sibling worktree via mcp__qorpera__coding_subworktree_create, inspect with coding_subworktree_diff, squash-merge back with coding_subworktree_merge, and remove with coding_subworktree_cleanup; only the main session may call mcp__qorpera__coding_finish or mcp__qorpera__coding_ask.",
 	"Every turn MUST end with mcp__qorpera__coding_finish or mcp__qorpera__coding_ask; ending with plain text alone fails the turn and stages nothing. Stop modifying the repository after submitting.",
 ].join("\n");
-
-export function repositoryPricesSection(
-	repository: Pick<CloudCodingRepository, "owner" | "name"> | null,
-	interfaces: CompanyInterfacesContext | undefined,
-): string | null {
-	const key = repository && `${repository.owner}/${repository.name}`.toLowerCase();
-	if (!key || !interfaces || interfaces.interfaces.some((item) => item.repositoryKey?.toLowerCase() === key))
-		return null;
-	return `## Prices\n${PROPOSE_PRICES} Say it in notice too: that is what the member reads before Go live.`;
-}
 
 export function claudeCodingBrief(brief: string): string {
 	return brief
@@ -1019,12 +1008,7 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 							? { companyInterfaces: context.companyInterfaces }
 							: {}),
 					})
-				: [
-						buildCompanyInterfacesSection(context.companyInterfaces, { hasCompanySearch }),
-						repositoryPricesSection(initial.repository, context.companyInterfaces),
-					]
-						.filter(Boolean)
-						.join("\n\n") || null;
+				: buildCompanyInterfacesSection(context.companyInterfaces, { hasCompanySearch });
 		const surfaceBrief = claudePays && sharedBrief ? claudeCodingBrief(sharedBrief) : sharedBrief;
 		const assemblePrompt = (kept: CloudCodingEarlierTurn[], brief: string | null) =>
 			brief ? `${compose(kept)}\n\n${brief}` : compose(kept);
