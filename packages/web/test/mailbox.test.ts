@@ -385,6 +385,26 @@ describe("the Inbox", () => {
 		await vi.waitFor(() => expect(line()).toBeNull());
 	});
 
+	it("keeps the focus on the choice when it is refused in the inbox", async () => {
+		const { main, manage } = await mailbox((mail) => {
+			mail.addresses = [{ ...ADDRESS, hookId: id(950), status: "active", handledBy: [], routines: [] }];
+			mail.threads = [summary(1)];
+		});
+		vi.mocked(manage.routines!.save).mockRejectedValueOnce(new Error("The company is paused."));
+		const chip = () => main.querySelector<HTMLButtonElement>(".mailbox-nobody-answers .mailbox-answerer")!;
+		await vi.waitFor(() => expect(chip()).not.toBeNull());
+		chip().focus();
+		chip().click();
+		menuRow("Bo").click();
+		await vi.waitFor(() =>
+			expect(main.querySelector(".mailbox-nobody-answers .mailbox-error")?.textContent).toBe(
+				"The company is paused.",
+			),
+		);
+		expect(chip().disabled).toBe(false);
+		expect(document.activeElement).toBe(chip());
+	});
+
 	it("says nothing of an address that is paused, brought in from Google or answered", async () => {
 		const { main } = await mailbox((mail) => {
 			const free = { ...ADDRESS, status: "active", handledBy: [], routines: [] };
@@ -406,11 +426,12 @@ describe("the Inbox", () => {
 	});
 
 	it("tells a member who cannot choose, without the choice", async () => {
-		const { main } = await mailbox((mail) => {
+		const { main, manage } = await mailbox((mail) => {
 			mail.addresses = [{ ...ADDRESS, hookId: id(950), status: "active", handledBy: [], routines: [] }];
 		}, "viewer");
 		await vi.waitFor(() => expect(main.querySelector(".mailbox-nobody-answers")).not.toBeNull());
 		expect(main.querySelector(".mailbox-nobody-answers button")).toBeNull();
+		expect(manage.hooks.list).not.toHaveBeenCalled();
 		expect(main.querySelector(".mailbox-empty h1")?.textContent).toBe("No mail yet");
 	});
 

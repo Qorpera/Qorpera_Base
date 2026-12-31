@@ -3261,13 +3261,14 @@ function nobodyAnswersLine(page: Page): HTMLElement | null {
 		hookId && status === "active" && !google && !handlersOf(page, address).length ? [{ address, hookId }] : [],
 	);
 	if (!free.length) return null;
-	const calls = manageOf(page)?.calls;
+	const calls = company.store.get().team?.capabilities.authorize === true ? manageOf(page)?.calls : undefined;
 	return h(
 		"div",
 		{ class: "mailbox-nobody-answers", role: "status" },
 		...free.map((target) => {
 			const setting = ui.answering?.address === target.address ? ui.answering : null;
 			const said = ui.answerErrors[target.address];
+			const chip = `inbox-answerer:${target.hookId}`;
 			return h(
 				"div",
 				{ class: "mailbox-answer-line" },
@@ -3275,14 +3276,14 @@ function nobodyAnswersLine(page: Page): HTMLElement | null {
 				calls && assigns(page, calls)
 					? agentChip(
 							page,
-							`inbox-answerer:${target.hookId}`,
+							chip,
 							setting?.agent ?? null,
 							setting ? t("Setting it up") : t("Choose who answers"),
 							() =>
 								agentsAtWork(page).map((agent) => ({
 									label: agent.displayName,
 									lead: figure(page, agent.id, undefined, 22),
-									select: () => void answerWith(page, calls, target, agent.id, true),
+									select: () => void answerWith(page, calls, target, agent.id, true, undefined, chip),
 								})),
 							setting !== null,
 						)
@@ -3625,10 +3626,11 @@ function answerWith(
 	agentId: string,
 	on: boolean,
 	given?: string,
+	focus = `answerer:${target.hookId}`,
 ): Promise<void> {
 	const how = given ?? (on ? page.ui.pendingHow[target.address] : undefined);
 	const before = page.ui.answering ? answerings.get(page.ui) : undefined;
-	const next = () => giveAddress(page, calls, target, agentId, on, how);
+	const next = () => giveAddress(page, calls, target, agentId, on, focus, how);
 	const turn = before ? before.then(next, next) : next();
 	answerings.set(page.ui, turn);
 	return turn;
@@ -3656,6 +3658,7 @@ async function giveAddress(
 	target: { readonly address: string; readonly hookId: string },
 	agentId: string,
 	on: boolean,
+	focus: string,
 	how?: string,
 ): Promise<void> {
 	const { company, ui } = page;
@@ -3663,7 +3666,6 @@ async function giveAddress(
 	const agent = activeAgent(page, agentId);
 	if (!routines || !accounts || (on && !agent) || company.signal.aborted) return;
 	const name = agentName(page, agentId);
-	const focus = `answerer:${target.hookId}`;
 	ui.answering = { address: target.address, agent: agentId, on };
 	const { [target.address]: _said, ...rest } = ui.answerErrors;
 	ui.answerErrors = rest;
