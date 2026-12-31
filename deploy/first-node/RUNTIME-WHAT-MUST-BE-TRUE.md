@@ -5,12 +5,17 @@ section 17, 2026-12-31 amendment "what must be true". Off for every company.
 
 ## The one rule
 
-**An entry is proven only while the exact commit a stranger passed is what the owner gets.** What the owner gets is the
+**An entry is proven for the commit a stranger passed. The platform's clean move onto newer work keeps it, untried.** The
+session may add nothing to that commit and the owner may take nothing away. What the owner gets is the
 session's changes that are staged, in conflict, on their way in or in. One trigger on `qorpera_surface_changes`,
 `qorpera_to_prove_work_moves`, holds it for every writer: when one of them comes, goes or gets another commit, the entry
-opens again. Before a pass counts, the same changes must still be there as when the stranger set out. One exception: when
-other work lands first, the platform moves waiting work onto it. Without a conflict that is the same work, and it stays
-proven, though the commit has a new name and nobody tried the two together. New code that writes changes needs nothing.
+opens again. Before a pass counts, the same changes must still be there as when the stranger set out. An entry that opens
+again when the list is full goes to the drawer, unless its session is still at work on it.
+
+When other work lands first, the platform moves waiting work onto it, and on a busy Interface that happens to most work
+before the owner says yes. Nobody has tried the two together, and the other work can break what the stranger saw also when
+there is no conflict. The entry stays proven, and its note then ends with "(moved onto newer work, untried)". When the work
+lands it may be joined with newer work once more, and the note does not say that. New code that writes changes needs nothing.
 
 | What changes a session's commits, state or options | The entry |
 |---|---|
@@ -19,7 +24,7 @@ proven, though the commit has a new name and nobody tried the two together. New 
 | `undo_surface_change`: a discarded change comes back. One that was in goes back to waiting | Opens. Stays |
 | `approve_surface_change`, `approve_session_all`, `apply_surface_track`, `combine_surface_tracks`, `publish_surface`, `claim_pending_jobs_for_lane`, `finalize_publish`, `finish_verified_session`, `mission_check_claim`: the same work on its way in or out | Stays |
 | `surface_complete_merge`: it is in. After an agent mended a conflict in it | Stays. Opens |
-| `surface_update_rebased_changes`: moved without a conflict | Stays, the exception |
+| `surface_update_rebased_changes`: moved without a conflict | Stays, and its note says so |
 | Reply, steer, handback, cancel, retry, expiry: only the session's state | Stays until the work itself changes, and then a stranger tries again |
 
 ## 1. Switch it on for a company
@@ -51,7 +56,7 @@ thing only by the `build`, `start`, `preview` or `dev` script of `package.json`,
 the README: what it is told about starting comes from the platform and cannot carry a word from the maker. So work that
 needs a secret, Python, Docker or the company's database cannot be proven in this version. The database refuses it, and so
 does the company folder when it writes outside `code/`: then its turn cannot end, and nobody has tried the work. It can
-still read the company's files: only its words forbid it. It has no tool to stage, ask or publish, and whatever it commits
+still read the whole company folder, the maker's commits and notes included: only its words forbid it. It has no tool to stage, ask or publish, and whatever it commits
 is staged nowhere.
 
 Each stranger gets a machine of its own, which is removed when it is done. A coding machine is otherwise shared by one

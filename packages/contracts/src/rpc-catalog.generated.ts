@@ -11,8 +11,8 @@ export interface RpcCatalogEntry {
 export const RPC_CATALOG_META = {
 	migrationCount: 1024,
 	lastMigration: "20261001005000_what_must_be_true.sql",
-	migrationsSha256: "f686a13cad2283d62b9a030c05805d46cedf13735e106a9c1e65ee8d09e48571",
-	rpcCount: 3407,
+	migrationsSha256: "28e1c0e8c8fcfc62814d8dd1685499d84c79f32d85d328b869c19c6de20bc215",
+	rpcCount: 3408,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -3323,6 +3323,7 @@ export const RPC_CATALOG = {
 	qorpera_to_prove_taker: { overloads: [{ r: ["p_entry_id"], o: [] }], roles: [] },
 	qorpera_to_prove_text: { overloads: [{ r: ["p_profile_id","p_whole"], o: ["p_mine"] }], roles: [] },
 	qorpera_to_prove_turn: { overloads: [{ r: ["p_session"], o: [] }], roles: [] },
+	qorpera_to_prove_untried: { overloads: [{ r: ["p_note"], o: [] }], roles: [] },
 	qorpera_to_prove_week: { overloads: [{ r: ["p_profile_id"], o: ["p_from"] }], roles: [] },
 	qorpera_to_prove_work: { overloads: [{ r: ["p_session_id"], o: [] }], roles: [] },
 	qorpera_to_prove_work_moves: { overloads: [{ r: [], o: [] }], roles: [] },

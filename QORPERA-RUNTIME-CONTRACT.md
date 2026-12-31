@@ -2949,14 +2949,14 @@ Migration `20261001005000`. Off for every company until an operator sets
    say yes to an entry yet: until they do, it stays with them.
 4. **The stranger** is an internal session on the same Interface, paid by the login of
    the session it tries. It is told the sentence and the commit and nothing of how it was
-   made. It has a machine of its own, gets no secret, reaches no company database, writes
-   in the company folder only under `code/`, and stages nothing. After a second no the
+   made. It can read the company folder, the maker's commits and notes included: only its
+   words forbid it. It has a machine of its own, gets no secret, reaches no company
+   database, writes in the company folder only under `code/`, and stages nothing. After a second no the
    entry is free again, after two such rounds it is locked. A stranger nobody waits for is
    usually stopped, and its answer never counts.
-5. **An entry is proven only while the exact commit a stranger passed is what the owner
-   gets.** When a change of that session comes, goes or gets another commit, the entry
-   opens again. Only the platform's own move onto a newer version, without a conflict,
-   keeps it. A stranger tries one version, never several to choose from. An agent cannot
+5. **An entry is proven for the commit a stranger passed; the platform's clean move onto
+   newer work keeps it, untried.** The entry's note then says so. When a change of that
+   session otherwise comes, goes or gets another commit, the entry opens again. A stranger tries one version, never several to choose from. An agent cannot
    go on with a session whose entry is locked, taken or off the list, and a turn stopped
    halfway does not offer untried work as ready. A member may go on with any session.
 6. With `sentences_by` = `session` there is no common list, and each session writes its

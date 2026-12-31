@@ -75,7 +75,9 @@ returns text language sql stable security definer set search_path = '' as $$
 			when 'ended' then entry.number || '. ' || entry.says
 				|| case when entry.id = p_mine then ' Shown when: ' || entry.shown_when || ' (yours)' else '' end
 				|| case entry.ended_as when 'proven' then ' PROVEN' when 'false' then ' FALSE' else ' WITH THE OWNER' end
-				|| case when p_whole then ': ' || left(entry.ended_note, 80) else '' end
+				|| case when p_whole then ': ' || left(replace(entry.ended_note, ' (moved onto newer work, untried)', ''), 80)
+					|| case when entry.ended_note like '% (moved onto newer work, untried)' then ' (moved onto newer work, untried)' else '' end
+					else '' end
 			end as says
 		from entry
 		where entry.place <> 'drawer' and (entry.place <> 'list' or entry.taker is not null or entry.id = p_mine
@@ -297,6 +299,11 @@ begin
 	perform public.qorpera_surface_emit_cofounder_escalation(p_session.id, 'verification_failed', p_why, null);
 end $$;
 
+create function public.qorpera_to_prove_untried(p_note text)
+returns text language sql immutable set search_path = '' as $$
+	select left(replace(p_note, ' (moved onto newer work, untried)', ''), 460) || ' (moved onto newer work, untried)'
+$$;
+
 create function public.qorpera_to_prove_mended(p_change public.qorpera_surface_changes)
 returns boolean language sql stable security definer set search_path = '' as $$
 	select p_change.status = 'merged' and exists (select 1 from public.qorpera_surface_reconciliations as mending
@@ -313,16 +320,33 @@ $$;
 
 create function public.qorpera_to_prove_work_moves()
 returns trigger language plpgsql security definer set search_path = '' as $$
-declare v_live constant text[] := array['staged', 'conflicted', 'merging', 'merged'];
+declare
+	v_live constant text[] := array['staged', 'conflicted', 'merging', 'merged'];
+	v_entry public.qorpera_to_prove%rowtype;
+	v_full boolean;
 begin
 	if tg_op = 'UPDATE' and (new.status = any(v_live)) = (old.status = any(v_live))
-		and (new.head_sha is not distinct from old.head_sha or current_setting('qorpera.clean_rebase', true) = 'on')
-		and not (old.status <> 'merged' and public.qorpera_to_prove_mended(new)) then return null; end if;
-	update public.qorpera_to_prove set place = 'list', ended_as = null, ended_note = null, ended_at = null, ended_by_session_id = null,
+		and not (old.status <> 'merged' and public.qorpera_to_prove_mended(new)) then
+		if new.head_sha is not distinct from old.head_sha then return null; end if;
+		if current_setting('qorpera.clean_rebase', true) = 'on' then
+			update public.qorpera_to_prove set ended_note = public.qorpera_to_prove_untried(ended_note), updated_at = clock_timestamp()
+			where ended_by_session_id = new.session_id and ended_as = 'proven';
+			return null;
+		end if;
+	end if;
+	select entry.* into v_entry from public.qorpera_to_prove as entry
+	where entry.ended_by_session_id = new.session_id and entry.ended_as = 'proven' for update;
+	if not found then return null; end if;
+	-- WHY: an entry whose session is still at work stays on a full list, or no stranger would try what that session hands in.
+	v_full := (public.qorpera_to_prove_taker(v_entry.id)).id is null and (select count(*) from public.qorpera_to_prove as item
+		where item.profile_id = v_entry.profile_id and item.place = 'list') >= 8;
+	update public.qorpera_to_prove set place = case when v_full then 'drawer' else 'list' end, ended_as = null, ended_note = null, ended_at = null,
+		ended_by_session_id = null, updated_at = clock_timestamp(),
 		last_seen = left(case when new.status = 'discarded' and new.discard_reason is not null
 			then 'It worked, but the owner said no: ' || new.discard_reason
-			else 'It worked, but what the owner gets is no longer what was tried.' end, 500), updated_at = clock_timestamp()
-	where ended_by_session_id = new.session_id and ended_as = 'proven';
+			else 'It worked, but what the owner gets is no longer what was tried.' end, 440)
+			|| case when v_full then ' The list was full, so it went to the drawer.' else '' end
+	where id = v_entry.id;
 	return null;
 end $$;
 create trigger qorpera_to_prove_work_moves after insert or update of status, head_sha on public.qorpera_surface_changes
@@ -332,17 +356,15 @@ create function public.qorpera_to_prove_finish(p_session public.qorpera_surface_
 returns boolean language plpgsql security definer set search_path = '' as $$
 declare
 	v_entry public.qorpera_to_prove%rowtype;
-	v_commit text;
+	v_change public.qorpera_surface_changes%rowtype;
 	v_stranger uuid;
 begin
 	if public.qorpera_sentences_by(p_session.profile_id) is null then return false; end if;
 	perform public.qorpera_to_prove_file(p_session.profile_id, p_summary);
 	if not exists (select 1 from public.qorpera_surfaces as surface
 		where surface.id = p_session.surface_id and surface.source_kind = 'code_repo') then return false; end if;
-	select change.head_sha into v_commit from public.qorpera_surface_changes as change
-	where change.session_id = p_session.id and change.status = 'staged' and change.head_sha is not null
-	order by change.seq desc limit 1;
-	if v_commit is null then return false; end if;
+	if not exists (select 1 from public.qorpera_surface_changes as change where change.session_id = p_session.id
+		and change.status = 'staged' and change.head_sha is not null) then return false; end if;
 	if public.qorpera_to_prove_owed(p_session) then
 		perform public.qorpera_to_prove_stop(p_session, 'It did not say what it would show before it built this, so nobody can try it. Start a new session.');
 		return true;
@@ -355,11 +377,18 @@ begin
 		perform public.qorpera_to_prove_stop(p_session, 'It hands in several versions to choose from, and a stranger tries one. Start a new session that makes one version.');
 		return true;
 	end if;
+	select change.* into v_change from public.qorpera_surface_changes as change
+	where change.session_id = p_session.id and change.status in ('staged', 'conflicted', 'merging', 'merged') and change.head_sha is not null
+	order by change.seq desc limit 1;
+	if v_change.status <> 'staged' then
+		perform public.qorpera_to_prove_stop(p_session, 'Its newest change is approved already or in conflict, so a stranger cannot try what the owner gets. Start a new session.');
+		return true;
+	end if;
 	insert into public.qorpera_surface_sessions(profile_id, surface_id, machine_id, title, prompt, origin_kind, origin_label,
 		origin_ref, created_by_user_id, turn_member_initiated, steered_for_user_id, parent_run_id, state, base_sha, is_internal,
 		claude_binding_id, claude_model, claude_effort, to_prove_id, tries_session_id)
 	select p_session.profile_id, p_session.surface_id, p_session.machine_id, 'A stranger tries it',
-		v_entry.says || E'\n' || v_entry.shown_when, 'automation', 'A stranger', jsonb_build_object('triesCommit', v_commit,
+		v_entry.says || E'\n' || v_entry.shown_when, 'automation', 'A stranger', jsonb_build_object('triesCommit', v_change.head_sha,
 			'triesWork', public.qorpera_to_prove_work(p_session.id)),
 		p_session.created_by_user_id, false, public.qorpera_surface_turn_asked_by(p_session), p_session.parent_run_id, 'queued',
 		surface.live_head_sha, true, p_session.claude_binding_id, p_session.claude_model, p_session.claude_effort,
@@ -405,7 +434,9 @@ begin
 	if v_answer = 'passed' and new.origin_ref -> 'triesWork' <> public.qorpera_to_prove_work(v_session.id) then
 		perform public.qorpera_to_prove_stop(v_session, 'The work changed while a stranger tried it, so nobody has tried what is there now. Retry the turn before shipping.');
 	elsif v_answer = 'passed' then
-		update public.qorpera_to_prove set place = 'ended', ended_as = 'proven', ended_note = v_saw, ended_at = clock_timestamp(),
+		update public.qorpera_to_prove set place = 'ended', ended_as = 'proven', ended_note = case when exists (
+				select 1 from public.qorpera_surface_changes as change where change.session_id = v_session.id
+					and change.head_sha = new.origin_ref ->> 'triesCommit') then v_saw else public.qorpera_to_prove_untried(v_saw) end, ended_at = clock_timestamp(),
 			ended_by_session_id = v_session.id, updated_at = clock_timestamp()
 		where id = new.to_prove_id and place = 'list';
 		update public.qorpera_surface_sessions set state = 'ready', updated_at = clock_timestamp()
@@ -586,7 +617,7 @@ revoke all on function public.qorpera_sentences_by(uuid), public.qorpera_to_prov
 	public.qorpera_to_prove_take(uuid, integer, uuid), public.qorpera_to_prove_owed(public.qorpera_surface_sessions),
 	public.qorpera_to_prove_turn(public.qorpera_surface_sessions),
 	public.qorpera_to_prove_stop(public.qorpera_surface_sessions, text),
-	public.qorpera_to_prove_mended(public.qorpera_surface_changes), public.qorpera_to_prove_work(uuid),
+	public.qorpera_to_prove_untried(text), public.qorpera_to_prove_mended(public.qorpera_surface_changes), public.qorpera_to_prove_work(uuid),
 	public.qorpera_to_prove_work_moves(),
 	public.qorpera_to_prove_finish(public.qorpera_surface_sessions, text), public.qorpera_stranger_ended(),
 	public.qorpera_stranger_unneeded(), public.qorpera_to_prove_may_steer(public.qorpera_surface_sessions),

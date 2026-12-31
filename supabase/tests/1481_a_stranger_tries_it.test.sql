@@ -367,9 +367,70 @@ begin
 	perform public.qorpera_surface_update_rebased_changes(v_shop, v_session, repeat('6', 40),
 		jsonb_build_array(jsonb_build_object('changeId', v_change, 'parentSha', repeat('5', 40), 'headSha', repeat('6', 40))));
 	perform pg_temp.base_assert((select head_sha = repeat('6', 40) from public.qorpera_surface_changes where id = v_change)
-		and (pg_temp.tp_entry(1)).ended_as = 'proven', '26: the same work moved unchanged onto a newer version stays proven');
+		and (pg_temp.tp_entry(1)).ended_as = 'proven' and (pg_temp.tp_entry(1)).ended_note = 'Fine. (moved onto newer work, untried)'
+		and public.qorpera_to_prove_text(pg_temp.clp_company(), true) like '%PROVEN: Fine. (moved onto newer work, untried)%',
+		'26: work moved without a conflict onto a newer version stays proven, and says so: ' || to_jsonb(pg_temp.tp_entry(1))::text);
+	perform public.qorpera_surface_update_rebased_changes(v_shop, v_session, repeat('9', 40),
+		jsonb_build_array(jsonb_build_object('changeId', v_change, 'parentSha', repeat('8', 40), 'headSha', repeat('9', 40))));
+	perform pg_temp.base_assert((pg_temp.tp_entry(1)).ended_note = 'Fine. (moved onto newer work, untried)', '26: and says it once');
 	update public.qorpera_surface_changes set head_sha = repeat('7', 40) where id = v_change;
 	perform pg_temp.base_assert((pg_temp.tp_entry(1)).place = 'list', '26: any other new commit does not');
+end $$;
+rollback to savepoint st_ready;
+
+do $$
+declare v_session uuid := pg_temp.cis('built')::uuid;
+begin
+	perform pg_temp.st_builds(v_session, '2');
+	perform public.qorpera_surface_update_rebased_changes(pg_temp.cis('shop')::uuid, v_session, repeat('6', 40), jsonb_build_array(jsonb_build_object(
+		'changeId', (select id from public.qorpera_surface_changes where session_id = v_session), 'parentSha', repeat('5', 40), 'headSha', repeat('6', 40))));
+	perform pg_temp.st_tries(v_session, 'passed', repeat('x', 500));
+	perform pg_temp.base_assert((pg_temp.tp_entry(1)).ended_as = 'proven' and (pg_temp.tp_entry(1)).ended_note like '%x (moved onto newer work, untried)',
+		'32: also when it was moved while the stranger tried: ' || to_jsonb(pg_temp.tp_entry(1))::text);
+end $$;
+rollback to savepoint st_ready;
+
+do $$
+declare v_session uuid := pg_temp.cis('built')::uuid; v_turn jsonb := pg_temp.cis_turn(v_session); v_second uuid;
+begin
+	perform pg_temp.st_change(v_session, 'Price', '2');
+	v_second := pg_temp.st_change(v_session, 'Basket', '3');
+	update public.qorpera_surface_changes set status = 'merging' where id = v_second;
+	perform pg_temp.cis_done(v_turn, '2');
+	perform pg_temp.base_assert((pg_temp.st_stranger(v_session)).id is null and (pg_temp.cis_session(v_session)).state = 'failed'
+		and (pg_temp.tp_entry(1)).place = 'list', '33: no stranger tries an older change when a newer one is on its way in');
+end $$;
+rollback to savepoint st_ready;
+
+do $$
+declare v_session uuid := pg_temp.cis('built')::uuid; v_run jsonb;
+begin
+	perform pg_temp.st_builds(v_session, '2');
+	perform pg_temp.st_tries(v_session, 'passed', 'Fine.');
+	perform pg_temp.st_hears();
+	v_run := pg_temp.tp_check_in();
+	for v_i in 1 .. 8 loop perform pg_temp.tp_says(v_run, jsonb_build_object('action', 'add', 'says', 'Entry ' || v_i, 'shownWhen', 'Look.', 'ifFalse', 'Lost.')); end loop;
+	perform pg_temp.cwf_end(v_run);
+	perform pg_temp.st_drops((select id from public.qorpera_surface_changes where session_id = v_session));
+	perform pg_temp.base_assert((pg_temp.tp_entry(1)).place = 'drawer' and (pg_temp.tp_entry(1)).ended_as is null
+		and (pg_temp.tp_entry(1)).last_seen like '%drawer%' and (select count(*) = 8 from public.qorpera_to_prove where place = 'list'),
+		'34: a list of eight takes no ninth: ' || to_jsonb(pg_temp.tp_entry(1))::text);
+end $$;
+rollback to savepoint st_ready;
+
+do $$
+declare v_session uuid := pg_temp.cis('built')::uuid; v_run jsonb;
+begin
+	perform pg_temp.st_builds(v_session, '2');
+	perform pg_temp.st_tries(v_session, 'passed', 'Fine.');
+	perform pg_temp.st_hears();
+	v_run := pg_temp.tp_check_in();
+	for v_i in 1 .. 8 loop perform pg_temp.tp_says(v_run, jsonb_build_object('action', 'add', 'says', 'Entry ' || v_i, 'shownWhen', 'Look.', 'ifFalse', 'Lost.')); end loop;
+	perform pg_temp.base_assert(pg_temp.st_steer(v_run, v_session) = 'ok', '35: it goes on');
+	perform pg_temp.cwf_end(v_run);
+	perform pg_temp.st_builds(v_session, '3');
+	perform pg_temp.base_assert((pg_temp.cis_session(v_session)).state = 'needs_input'
+		and (pg_temp.st_stranger(v_session)).origin_ref ->> 'triesCommit' = repeat('3', 40), '35: while its session is at work it stays, so a stranger tries it');
 end $$;
 rollback to savepoint st_ready;
 
@@ -401,8 +462,9 @@ begin
 	v_view := pg_temp.st_view(v_turn);
 	v_data := pg_temp.st_data(v_view);
 	v_note := pg_temp.st_writes(v_view, 'st-note');
+	perform public.qorpera_folder_commit(pg_temp.cwf_environment(), '{"kind":"platform"}', 'st-code-area-1481', '[{"op":"mkdir","path":"code"}]', null, null);
 	v_code := pg_temp.st_writes(v_view, 'code/st-note');
-	perform pg_temp.base_assert(v_data = 'Folder view has ended' and v_note = 'denied', '28: who tries does not, and writes nothing in the company folder: '
+	perform pg_temp.base_assert(v_data = 'Folder view has ended' and v_note = 'denied' and v_code is null, '28: who tries does not, and writes nothing in the company folder: '
 		|| concat_ws(', ', v_data, v_note, v_code));
 	v_pass := repeat('B', 43);
 	insert into public.qorpera_data_passes(pass_sha256, kind, environment_id, view_id, machine_id, staff_agent_id, requester_user_id, files, expires_at)
