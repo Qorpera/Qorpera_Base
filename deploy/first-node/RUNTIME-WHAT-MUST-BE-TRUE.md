@@ -3,6 +3,25 @@
 Status: source and tests. Step 3 of "Plans that add up", first version. The rules are in `QORPERA-RUNTIME-CONTRACT.md`
 section 17, 2026-12-31 amendment "what must be true". Off for every company.
 
+## The one rule
+
+**An entry is proven only while the exact commit a stranger passed is what the owner gets.** What the owner gets is the
+session's changes that are staged, in conflict, on their way in or in. One trigger on `qorpera_surface_changes`,
+`qorpera_to_prove_work_moves`, holds it for every writer: when one of them comes, goes or gets another commit, the entry
+opens again. Before a pass counts, the same changes must still be there as when the stranger set out. One exception: when
+other work lands first, the platform moves waiting work onto it. Without a conflict that is the same work, and it stays
+proven, though the commit has a new name and nobody tried the two together. New code that writes changes needs nothing.
+
+| What changes a session's commits, state or options | The entry |
+|---|---|
+| `record_surface_change`: a new change, a new commit in one, one replaced by a newer session's | Opens |
+| `discard_surface_change`, `discard_surface_session`, `discard_surface_option_group`, `choose_surface_change_option`, `discard_exploration`, `choose_exploration`, `surface_remove`: a change goes | Opens |
+| `undo_surface_change`: a discarded change comes back. One that was in goes back to waiting | Opens. Stays |
+| `approve_surface_change`, `approve_session_all`, `apply_surface_track`, `combine_surface_tracks`, `publish_surface`, `claim_pending_jobs_for_lane`, `finalize_publish`, `finish_verified_session`, `mission_check_claim`: the same work on its way in or out | Stays |
+| `surface_complete_merge`: it is in. After an agent mended a conflict in it | Stays. Opens |
+| `surface_update_rebased_changes`: moved without a conflict | Stays, the exception |
+| Reply, steer, handback, cancel, retry, expiry: only the session's state | Stays until the work itself changes, and then a stranger tries again |
+
 ## 1. Switch it on for a company
 
 The company is named for step 2 first (`RUNTIME-COMPANY-PACE.md` §7). Then, on the primary:
@@ -13,7 +32,7 @@ update public.qorpera_fill_places_companies set sentences_by = 'cofounder' where
 
 | `sentences_by` | What happens |
 |---|---|
-| null | Nothing. No list, no stranger |
+| null | Nothing. No list, no stranger, and no entry holds a session back. A stranger already at work ends as usual |
 | `cofounder` | The Co-Founder keeps one list of at most eight entries. Work it starts without being asked takes one |
 | `session` | No common list. Each such session writes its own sentence and "shown when" once, before it hands in any work |
 
@@ -30,8 +49,14 @@ published version and unpacks the finished commit into a new folder of its own. 
 the commit, and none of the request, summary, list, lessons or earlier sessions, and no secret or sign-in. It starts the
 thing only by the `build`, `start`, `preview` or `dev` script of `package.json`, or as plain files, and is told not to open
 the README: what it is told about starting comes from the platform and cannot carry a word from the maker. So work that
-needs a secret, Python or Docker cannot be proven in this version. It can still read the company's files: only its words
-forbid it. It has no tool to stage, ask or publish, and whatever it commits is staged nowhere.
+needs a secret, Python, Docker or the company's database cannot be proven in this version. The database refuses it, and so
+does the company folder when it writes outside `code/`: then its turn cannot end, and nobody has tried the work. It can
+still read the company's files: only its words forbid it. It has no tool to stage, ask or publish, and whatever it commits
+is staged nowhere.
+
+Each stranger gets a machine of its own, which is removed when it is done. A coding machine is otherwise shared by one
+member's sessions on a repository, so a server the maker or an earlier stranger left running could have answered for the
+commit. It costs the start of a machine each time, and waits when the node is full.
 
 | It says | Then |
 |---|---|
@@ -40,8 +65,9 @@ forbid it. It has no tool to stage, ask or publish, and whatever it commits is s
 | `failed`, second time | The session fails and the entry is free. After two such sessions it is locked until it is said smaller |
 | Nothing | The session fails, and the entry loses nothing |
 
-When the session it tries goes on or is discarded meanwhile, the stranger is stopped. A proof is of one version: when the
-session goes on, its entry opens again. An agent cannot go on with a session whose entry is locked, taken or off the list;
+When the session it tries goes on or is discarded meanwhile, the stranger is usually stopped. If it was busy at that very
+moment it runs to its end, and its answer counts for nothing. A session that hands in several versions to choose from is
+stopped, because a stranger tries one. An agent cannot go on with a session whose entry is locked, taken or off the list;
 a member can.
 
 Only Interfaces with a repository get one. Finished work elsewhere ends with the owner. A stranger goes before all other
@@ -83,6 +109,6 @@ Both are one sentence of their own in `cloud-runtime-hire-overlays.ts`:
 ## 5. What gets past it
 
 `manage_mission` and `spawn_cross_surface_session` start work without an entry, and Scheduled Agents on an Interface do
-too. So does going on with a session a member once asked for. Of several options in one session a stranger tries the last.
-It can reach the company's databases with the `data` command: only its words keep it from changing them. The owner cannot
+too. So does going on with a session a member once asked for. The changes of a session that failed can still be approved: they
+are only not offered as ready. The owner cannot
 yet say yes to an entry that waits for them: it stays there, and takes one of the five places, until it is put away. A stranger is the same model as the maker. It shows that a thing works, never that somebody wants it.

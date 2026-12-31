@@ -115,6 +115,8 @@ begin
 	perform pg_temp.base_assert((select count(*) = 8 from public.qorpera_to_prove where place = 'list'), '5: eight, and the ninth is not kept');
 	for v_i in 4 .. 8 loop perform pg_temp.tp_says(v_run, jsonb_build_object('action', 'owner', 'number', v_i, 'note', 'May we?')); end loop;
 	perform pg_temp.tp_refuses(v_run, '{"action":"owner","number":9,"note":"May we?"}', 'Five already wait');
+	perform pg_temp.base_assert(position('With the owner: 4, 5, 6, 7, 8' in pg_temp.tp_says(v_run, '{"action":"read"}')) > 0,
+		'the list names all that wait for the owner');
 	perform pg_temp.cwf_end(v_run);
 
 	v_talk := pg_temp.cis_post(pg_temp.cis_dana(), pg_temp.cwf_alice(), 'Yes, and build a thing');

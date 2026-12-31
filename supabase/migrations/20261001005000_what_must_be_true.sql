@@ -72,8 +72,9 @@ returns text language sql stable security definer set search_path = '' as $$
 				|| case when entry.id = p_mine then ' (yours)' else coalesce(' Taken by "' || left(entry.taker, 60) || '".', ' Free.') end
 				|| case when p_whole or entry.id = p_mine then coalesce(' Not yet, somebody saw: ' || left(entry.last_seen, 140), '') else '' end
 				|| case when p_whole and entry.fails >= 2 then ' LOCKED: say it smaller, or end it as false.' else '' end
-			when 'ended' then entry.number || '. ' || entry.says || case entry.ended_as when 'proven' then ' PROVEN'
-					when 'false' then ' FALSE' else ' WITH THE OWNER' end
+			when 'ended' then entry.number || '. ' || entry.says
+				|| case when entry.id = p_mine then ' Shown when: ' || entry.shown_when || ' (yours)' else '' end
+				|| case entry.ended_as when 'proven' then ' PROVEN' when 'false' then ' FALSE' else ' WITH THE OWNER' end
 				|| case when p_whole then ': ' || left(entry.ended_note, 80) else '' end
 			end as says
 		from entry
@@ -85,6 +86,8 @@ returns text language sql stable security definer set search_path = '' as $$
 		(select string_agg(line.says, E'\n' order by line.rank, line.number) from line where line.place = 'list'),
 		'Ended lately:' || E'\n' || (select string_agg(late.says, E'\n' order by late.ended_at desc) from (
 			select * from line where line.place = 'ended' order by line.ended_at desc limit 5) as late),
+		case when p_whole then 'With the owner: ' || (select string_agg(entry.number::text, ', ' order by entry.number) from entry
+			where entry.ended_as = 'owner') end,
 		case when p_whole then 'In the drawer: ' || (select count(*) from entry where entry.place = 'drawer') end)
 $$;
 
@@ -275,11 +278,13 @@ returns jsonb language sql stable security definer set search_path = '' as $$
 			'shownWhen', entry.shown_when, 'commitSha', p_session.origin_ref ->> 'triesCommit')
 			from public.qorpera_to_prove as entry where entry.id = p_session.to_prove_id)
 		when public.qorpera_sentences_by(p_session.profile_id) is null then null
-		when public.qorpera_to_prove_owed(p_session) then jsonb_build_object('kind', 'write',
-			'list', public.qorpera_to_prove_text(p_session.profile_id, false))
+		when public.qorpera_to_prove_owed(p_session) then (select jsonb_build_object('kind', 'write',
+				'list', public.qorpera_to_prove_text(p_session.profile_id, false))
+			where not exists (select 1 from public.qorpera_surface_changes as change where change.session_id = p_session.id))
 		else (select jsonb_build_object('kind', 'take', 'number', entry.number,
 				'list', public.qorpera_to_prove_text(p_session.profile_id, false, entry.id))
-			from public.qorpera_to_prove as entry where entry.id = p_session.to_prove_id and entry.place = 'list')
+			from public.qorpera_to_prove as entry where entry.id = p_session.to_prove_id
+				and (entry.place = 'list' or entry.ended_by_session_id = p_session.id))
 	end
 $$;
 
@@ -291,6 +296,37 @@ begin
 	values (p_session.profile_id, p_session.id, 'system', p_why);
 	perform public.qorpera_surface_emit_cofounder_escalation(p_session.id, 'verification_failed', p_why, null);
 end $$;
+
+create function public.qorpera_to_prove_mended(p_change public.qorpera_surface_changes)
+returns boolean language sql stable security definer set search_path = '' as $$
+	select p_change.status = 'merged' and exists (select 1 from public.qorpera_surface_reconciliations as mending
+		where mending.surface_id = p_change.surface_id and p_change.id = any(mending.selected_change_ids)
+			and mending.reconciled_commit_sha is not null)
+$$;
+
+create function public.qorpera_to_prove_work(p_session_id uuid)
+returns jsonb language sql stable security definer set search_path = '' as $$
+	select coalesce(jsonb_agg(jsonb_build_array(change.id, public.qorpera_to_prove_mended(change)) order by change.seq), '[]')
+	from public.qorpera_surface_changes as change
+	where change.session_id = p_session_id and change.status in ('staged', 'conflicted', 'merging', 'merged')
+$$;
+
+create function public.qorpera_to_prove_work_moves()
+returns trigger language plpgsql security definer set search_path = '' as $$
+declare v_live constant text[] := array['staged', 'conflicted', 'merging', 'merged'];
+begin
+	if tg_op = 'UPDATE' and (new.status = any(v_live)) = (old.status = any(v_live))
+		and (new.head_sha is not distinct from old.head_sha or current_setting('qorpera.clean_rebase', true) = 'on')
+		and not (old.status <> 'merged' and public.qorpera_to_prove_mended(new)) then return null; end if;
+	update public.qorpera_to_prove set place = 'list', ended_as = null, ended_note = null, ended_at = null, ended_by_session_id = null,
+		last_seen = left(case when new.status = 'discarded' and new.discard_reason is not null
+			then 'It worked, but the owner said no: ' || new.discard_reason
+			else 'It worked, but what the owner gets is no longer what was tried.' end, 500), updated_at = clock_timestamp()
+	where ended_by_session_id = new.session_id and ended_as = 'proven';
+	return null;
+end $$;
+create trigger qorpera_to_prove_work_moves after insert or update of status, head_sha on public.qorpera_surface_changes
+	for each row execute function public.qorpera_to_prove_work_moves();
 
 create function public.qorpera_to_prove_finish(p_session public.qorpera_surface_sessions, p_summary text)
 returns boolean language plpgsql security definer set search_path = '' as $$
@@ -313,11 +349,18 @@ begin
 	end if;
 	select entry.* into v_entry from public.qorpera_to_prove as entry where entry.id = p_session.to_prove_id and entry.place = 'list';
 	if not found then return false; end if;
+	if exists (select 1 from public.qorpera_surface_changes as change where change.session_id = p_session.id
+		and change.status in ('staged', 'conflicted') and change.option_group_key is not null
+		group by change.option_group_key having count(*) > 1) then
+		perform public.qorpera_to_prove_stop(p_session, 'It hands in several versions to choose from, and a stranger tries one. Start a new session that makes one version.');
+		return true;
+	end if;
 	insert into public.qorpera_surface_sessions(profile_id, surface_id, machine_id, title, prompt, origin_kind, origin_label,
 		origin_ref, created_by_user_id, turn_member_initiated, steered_for_user_id, parent_run_id, state, base_sha, is_internal,
 		claude_binding_id, claude_model, claude_effort, to_prove_id, tries_session_id)
 	select p_session.profile_id, p_session.surface_id, p_session.machine_id, 'A stranger tries it',
-		v_entry.says || E'\n' || v_entry.shown_when, 'automation', 'A stranger', jsonb_build_object('triesCommit', v_commit),
+		v_entry.says || E'\n' || v_entry.shown_when, 'automation', 'A stranger', jsonb_build_object('triesCommit', v_commit,
+			'triesWork', public.qorpera_to_prove_work(p_session.id)),
 		p_session.created_by_user_id, false, public.qorpera_surface_turn_asked_by(p_session), p_session.parent_run_id, 'queued',
 		surface.live_head_sha, true, p_session.claude_binding_id, p_session.claude_model, p_session.claude_effort,
 		v_entry.id, p_session.id
@@ -345,6 +388,9 @@ begin
 	if new.worker_id is not null then
 		perform public.qorpera_surface_archive_locked_coding_workers(array[new.worker_id], 'surface_discarded');
 		perform public.qorpera_surface_enqueue_session_cleanup(new.id, null);
+		update public.qorpera_coding_machines as machine set retire_requested_at = clock_timestamp()
+		from public.qorpera_coding_sessions as coding
+		where coding.worker_id = new.worker_id and machine.id = coding.vm_allocation_id and machine.retire_requested_at is null;
 	end if;
 	select session.* into v_session from public.qorpera_surface_sessions as session
 	where session.id = new.tries_session_id and session.verification_request_id = new.id for update;
@@ -356,7 +402,9 @@ begin
 		and stranger.created_at > (select coalesce(max(message.created_at), '-infinity') from public.qorpera_surface_session_messages as message
 			where message.session_id = v_session.id and message.author_kind in ('member', 'agent'));
 
-	if v_answer = 'passed' then
+	if v_answer = 'passed' and new.origin_ref -> 'triesWork' <> public.qorpera_to_prove_work(v_session.id) then
+		perform public.qorpera_to_prove_stop(v_session, 'The work changed while a stranger tried it, so nobody has tried what is there now. Retry the turn before shipping.');
+	elsif v_answer = 'passed' then
 		update public.qorpera_to_prove set place = 'ended', ended_as = 'proven', ended_note = v_saw, ended_at = clock_timestamp(),
 			ended_by_session_id = v_session.id, updated_at = clock_timestamp()
 		where id = new.to_prove_id and place = 'list';
@@ -412,29 +460,22 @@ create trigger qorpera_stranger_unneeded after update of state on public.qorpera
 
 create function public.qorpera_to_prove_session_moves()
 returns trigger language plpgsql security definer set search_path = '' as $$
-declare v_entry public.qorpera_to_prove%rowtype;
 begin
-	select entry.* into v_entry from public.qorpera_to_prove as entry where entry.id = new.to_prove_id for update;
-	if v_entry.ended_as = 'proven' and v_entry.ended_by_session_id = new.id then
-		update public.qorpera_to_prove set place = 'list', ended_as = null, ended_note = null, ended_at = null, ended_by_session_id = null,
-			last_seen = left(case when new.state = 'discarded' then 'It worked, but the owner said no: ' || coalesce(new.discard_reason, 'no reason given')
-				else 'It worked, and then the session went on with it.' end, 500), updated_at = clock_timestamp()
-		where id = v_entry.id;
-	elsif new.state = 'queued' and coalesce((public.qorpera_to_prove_taker(v_entry.id)).id, new.id) <> new.id then
-		new.to_prove_id := null;
-	end if;
+	perform 1 from public.qorpera_to_prove as entry where entry.id = new.to_prove_id for update;
+	if coalesce((public.qorpera_to_prove_taker(new.to_prove_id)).id, new.id) <> new.id then new.to_prove_id := null; end if;
 	return new;
 end $$;
 create trigger qorpera_to_prove_session_moves before update of state on public.qorpera_surface_sessions
-	for each row when (new.to_prove_id is not null and new.tries_session_id is null and new.state is distinct from old.state
-		and (new.state = 'discarded' or (new.state = 'queued' and old.state in ('ready', 'completed', 'failed'))))
+	for each row when (new.to_prove_id is not null and new.tries_session_id is null and new.state = 'queued'
+		and old.state in ('ready', 'completed', 'failed'))
 	execute function public.qorpera_to_prove_session_moves();
 
 create function public.qorpera_to_prove_may_steer(p_session public.qorpera_surface_sessions)
 returns void language plpgsql security definer set search_path = '' as $$
 declare v_entry public.qorpera_to_prove%rowtype;
 begin
-	if p_session.to_prove_id is null or p_session.state not in ('ready', 'completed', 'failed') then return; end if;
+	if p_session.to_prove_id is null or p_session.state not in ('ready', 'completed', 'failed')
+		or public.qorpera_sentences_by(p_session.profile_id) is null then return; end if;
 	select entry.* into v_entry from public.qorpera_to_prove as entry where entry.id = p_session.to_prove_id for update;
 	if v_entry.ended_by_session_id = p_session.id
 		or v_entry.place = 'list' and v_entry.fails < 2 and (public.qorpera_to_prove_taker(v_entry.id)).id is null then return; end if;
@@ -545,6 +586,8 @@ revoke all on function public.qorpera_sentences_by(uuid), public.qorpera_to_prov
 	public.qorpera_to_prove_take(uuid, integer, uuid), public.qorpera_to_prove_owed(public.qorpera_surface_sessions),
 	public.qorpera_to_prove_turn(public.qorpera_surface_sessions),
 	public.qorpera_to_prove_stop(public.qorpera_surface_sessions, text),
+	public.qorpera_to_prove_mended(public.qorpera_surface_changes), public.qorpera_to_prove_work(uuid),
+	public.qorpera_to_prove_work_moves(),
 	public.qorpera_to_prove_finish(public.qorpera_surface_sessions, text), public.qorpera_stranger_ended(),
 	public.qorpera_stranger_unneeded(), public.qorpera_to_prove_may_steer(public.qorpera_surface_sessions),
 	public.qorpera_sentences_change_hands(), public.qorpera_coding_stranger(uuid),
@@ -591,7 +634,8 @@ declare
 			E'\tperform public.qorpera_to_prove_may_steer(v_session);\n\tif p_change_id is not null and not exists (\n'],
 		array['public.qorpera_native_surface_cancel_session_turn(uuid,uuid,text)',
 			E'\t\tstate = ''ready'',\n',
-			E'\t\tstate = case when exists (select 1 from public.qorpera_to_prove as entry where entry.id = to_prove_id and entry.place = ''list'')\n'
+			E'\t\tstate = case when public.qorpera_sentences_by(p_profile_id) is not null\n'
+			|| E'\t\t\tand exists (select 1 from public.qorpera_to_prove as entry where entry.id = to_prove_id and entry.place = ''list'')\n'
 			|| E'\t\t\tand exists (select 1 from public.qorpera_surface_changes as change where change.session_id = p_session_id and change.status = ''staged'')\n'
 			|| E'\t\t\tthen ''failed'' else ''ready'' end,\n'],
 		array['public.qorpera_read_coding_turn_context(jsonb)',
@@ -606,6 +650,28 @@ declare
 			E'\t\t\tand secret.connector_id = ''mcp'' and secret.status = ''active''\n',
 			E'\t\t\tand secret.connector_id = ''mcp'' and secret.status = ''active''\n'
 			|| E'\t\t\tand not public.qorpera_coding_stranger(v_session.surface_session_id)\n'],
+		array['public.qorpera_machine_data_pass(uuid,jsonb,text)',
+			E'\t\t\t\tand cs.workspace_kind = ''git_repo''\n',
+			E'\t\t\t\tand cs.workspace_kind = ''git_repo'' and not public.qorpera_coding_stranger(cs.surface_session_id)\n'],
+		array['public.qorpera_data_pass_redeem(text)',
+			E'\t\t\t\t\t\tand cs.workspace_kind = ''git_repo''\n',
+			E'\t\t\t\t\t\tand cs.workspace_kind = ''git_repo'' and not public.qorpera_coding_stranger(cs.surface_session_id)\n'],
+		array['public.qorpera_folder_commit(uuid,jsonb,text,jsonb,uuid,uuid)',
+			E'where cs.worker_id = v_view.worker_id and cs.workspace_kind <> ''git_repo''\n',
+			E'where cs.worker_id = v_view.worker_id and (cs.workspace_kind <> ''git_repo''\n'
+			-- WHY: git itself writes in the code area on a plain checkout, and a save refused there would end every stranger's turn.
+			|| E'\t\t\t\t\tor public.qorpera_coding_stranger(cs.surface_session_id)\n'
+			|| E'\t\t\t\t\t\tand (split_part(v_key, ''/'', 1) <> ''code'' or split_part(coalesce(v_to_key, v_key), ''/'', 1) <> ''code''))\n'],
+		array['public.qorpera_plan_coding_machine(uuid,uuid,text,text)',
+			E'\t\tv_snapshot_build_needed := true;\n\tend if;\n',
+			E'\t\tv_snapshot_build_needed := true;\n\tend if;\n'
+			|| E'\tif public.qorpera_coding_stranger(v_session.surface_session_id) then\n'
+			|| E'\t\tv_setup_digest := encode(extensions.digest(''stranger:'' || v_session.surface_session_id || '':'' || v_setup_digest, ''sha256''), ''hex'');\n'
+			|| E'\tend if;\n'],
+		array['public.qorpera_surface_update_rebased_changes(uuid,uuid,text,jsonb,uuid,text[])',
+			E'\tfor v_item in\n', E'\tperform set_config(''qorpera.clean_rebase'', ''on'', true);\n\tfor v_item in\n'],
+		array['public.qorpera_surface_update_rebased_changes(uuid,uuid,text,jsonb,uuid,text[])',
+			E'\tend loop;\n', E'\tend loop;\n\tperform set_config(''qorpera.clean_rebase'', ''off'', true);\n'],
 		array['public.qorpera_places_used(uuid,uuid,timestamptz)',
 			E'session.state in (''running'', ''reconciling_running'')\n',
 			E'(session.state in (''running'', ''reconciling_running'')\n'
