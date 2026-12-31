@@ -2329,6 +2329,15 @@ the routine version stores it. The bundle's model policy declares
 effort from its routine version when the run is created and pins it as before.
 Attended threads keep the bundle default.
 
+2026-12-31 amendment: a company-wide automation follows its owner's effort. Its
+routine version's effort is nobody's choice, so a run takes the effort its owner
+has for conversations when the run is created (Default models), on a Claude
+login and on ChatGPT alike; an owner who chose none has the conversations'
+default. On ChatGPT `xhigh` becomes high, as `threadEfforts` are for a member's
+turns only. An automation with an effort of its own keeps it, and a routine file
+keeps the effort it names. An automation aimed at an Interface makes coding work,
+which follows its owner's coding effort (migration `20261001011000`).
+
 2026-09-24 amendment: thread model and effort. A member picks the model
 (GPT-6 Astra, Sol or Luna) and the effort (low, medium or high) for one
 conversation in its Model menu; the choice is stored per conversation, not in
@@ -2763,7 +2772,7 @@ Migrations `20260930993000` and `20260930995000`. Off until a release declares
    its owner or their agents did on a todo brings a chosen time forward.
 5. **Its runs** are the owner's. They use the owner's Claude model for
    conversations, else Opus 5.6, at the routine's effort. An automation keeps the
-   model and effort of the run that made it. What the run starts follows the
+   model and effort of the run that made it, and one without follows its owner's. What the run starts follows the
    rules for a conversation on Claude: helpers, coworkers, coding, Interface
    sessions, hires and Claude Code workers.
 6. **When it cannot pay.** At a limit, without a free slot or without a sign-in
