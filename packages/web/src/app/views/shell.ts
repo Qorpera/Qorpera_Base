@@ -2641,10 +2641,7 @@ function syncAgentsHub(company: CompanyController, input: AgentsHubInput): HTMLE
 									? () => void deleteAutomation(company, automation.id)
 									: undefined;
 								withSurfaceMigrationSheet(company, (mod) =>
-									mod.openScheduleAgentSheet(store, automation, {
-										onDelete,
-										timeZone: company.store.get().team?.timeZone,
-									}),
+									mod.openScheduleAgentSheet(store, automation, onDelete ? { onDelete } : undefined),
 								);
 							},
 						},

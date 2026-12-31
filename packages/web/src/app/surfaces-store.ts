@@ -58,7 +58,6 @@ import { claudeKeyInText } from "../cloud/client.ts";
 import { phrase, t } from "../ui/preferences.ts";
 import { type SurfaceFigureId, surfaceFigureIcon } from "../ui/surface-figure.ts";
 import { deepEqual } from "./deep-equal.ts";
-import { scheduleRefusal } from "./schedule-words.ts";
 import { Store } from "./state.ts";
 import {
 	automationClosedByClaude,
@@ -2011,7 +2010,7 @@ export function localWorkspace(surface: SurfaceSummary): SurfaceWorkspace {
 
 function describe(error: unknown): string {
 	if (error instanceof CloudSurfacesError && error.code === "QRC04") return claudeCannotStart();
-	return error instanceof Error && error.message ? (scheduleRefusal(error.message) ?? error.message) : String(error);
+	return error instanceof Error && error.message ? error.message : String(error);
 }
 
 export interface QuietCall {

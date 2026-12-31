@@ -626,7 +626,7 @@ const runsOn = (login: AutomationLogin) =>
 export function openScheduleAgentSheet(
 	store: SurfacesStore,
 	opened?: SurfaceAutomationSummary,
-	options?: { readonly onDelete?: (() => void) | undefined; readonly timeZone?: string | null | undefined },
+	options?: { readonly onDelete?: () => void },
 ): void {
 	const existing = opened && (store.state.automations.find((item) => item.id === opened.id) ?? opened);
 	const editing = Boolean(existing);
@@ -676,7 +676,7 @@ export function openScheduleAgentSheet(
 			);
 		}),
 	);
-	const next = existing?.enabled ? nextRunWords(existing.nextRunAt, options?.timeZone) : "";
+	const next = existing?.enabled ? nextRunWords(existing.nextRunAt) : "";
 	const surfaces = store.state.surfaces.filter((surface) => surface.status === "active");
 	const targetSelect = h(
 		"select",

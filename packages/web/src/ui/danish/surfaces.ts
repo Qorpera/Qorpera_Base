@@ -240,8 +240,6 @@ export const SURFACES: Record<string, string> = {
 	"Every hour": "Hver time",
 	"Every morning · 09:00": "Hver morgen · 09:00",
 	"Next run: {when}": "Kører næste gang {when}",
-	"Qorpera could not read when this should run. Write it like “Every Monday · 09:00”, “Every weekday · 08:30”, “The 1st of every month · 09:00” or “Every 3 hours”.":
-		"Qorpera kunne ikke læse, hvornår den skal køre. Skriv fx “Hver mandag · 09:00”, “Hver hverdag · 08:30”, “Den 1. i hver måned · 09:00” eller “Hver 3. time”.",
 	"Close panel": "Luk panel",
 	"Preview panel": "Forhåndsvisningspanel",
 	"Hide panels": "Skjul paneler",
