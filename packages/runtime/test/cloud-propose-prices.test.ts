@@ -1,17 +1,60 @@
+import { randomUUID } from "node:crypto";
+import type { SurfaceKind } from "@qorpera/contracts";
 import { expect, it } from "vitest";
 import { CLAUDE_CODING_SYSTEM_NOTE, CLAUDE_SURFACE_CODING_SYSTEM_NOTE } from "../src/cloud-native-coding-runtime.ts";
-import { PROPOSE_PRICES, SURFACE_STAGED_CODING_INSTRUCTIONS } from "../src/cloud-surface-turn-context.ts";
+import { PLATFORM_SKILL_FILES } from "../src/cloud-platform-skills.ts";
+import {
+	buildSurfaceTurnBrief,
+	PROPOSE_PRICES,
+	SURFACE_STAGED_CODING_INSTRUCTIONS,
+	type SurfaceTurnBriefInput,
+} from "../src/cloud-surface-turn-context.ts";
 
-it.each([
-	["a coding session on Claude", CLAUDE_CODING_SYSTEM_NOTE],
-	["an Interface session on Claude", CLAUDE_SURFACE_CODING_SYSTEM_NOTE],
-	["an Interface session on ChatGPT", SURFACE_STAGED_CODING_INSTRUCTIONS],
-])("tells %s once to propose a price where none is set", (_session, text) => {
-	expect(text.split(PROPOSE_PRICES)).toHaveLength(2);
+const times = (surfaceKind: SurfaceKind, extra: Partial<SurfaceTurnBriefInput> = {}) =>
+	buildSurfaceTurnBrief({
+		sessionId: randomUUID(),
+		surfaceSlug: "page",
+		surfaceTitle: "Page",
+		sourceKind: "code_repo",
+		surfaceArchetype: "live_build",
+		surfaceKind,
+		repositoryKey: "surfaces/page",
+		briefMarkdown: null,
+		...extra,
+	}).split(PROPOSE_PRICES).length - 1;
+
+it.each(["website", "web_app", "mobile_app", "desktop_app"] as const)(
+	"a staged %s may show a proposed price",
+	(kind) => {
+		expect(times(kind)).toBe(1);
+	},
+);
+
+it("an internal reconciliation may not, since nobody looks at it again", () => {
+	expect(times("website", { isInternalReconciliation: true })).toBe(0);
+	expect(times("web_app", { isInternalReconciliation: true })).toBe(0);
+	for (const everyTurn of [SURFACE_STAGED_CODING_INSTRUCTIONS, CLAUDE_SURFACE_CODING_SYSTEM_NOTE])
+		expect(everyTurn).not.toContain(PROPOSE_PRICES);
 });
 
-it("keeps a price that is set, and a member's yes before any goes live", () => {
-	expect(PROPOSE_PRICES).toContain("neither a member nor the company's files");
-	expect(PROPOSE_PRICES).toContain("that is set stays as it is");
-	expect(PROPOSE_PRICES).toContain("only on a member's yes");
+it("a surface that applies directly may not, unless a mission holds its work for review", () => {
+	expect(times("dashboard")).toBe(0);
+	expect(times("custom")).toBe(0);
+	expect(times("custom", { missionId: randomUUID() })).toBe(1);
+});
+
+it("a Product session may not, and is still told never to invent a price", () => {
+	const product = {
+		sourceKind: "folder",
+		surfaceArchetype: "studio",
+		repositoryKey: null,
+		folderRoot: "product",
+	} as const;
+	expect(times("product", product)).toBe(0);
+	expect(times("product", { ...product, missionId: randomUUID() })).toBe(0);
+	expect(PLATFORM_SKILL_FILES["product-studio"]).toContain("Never invent a price");
+});
+
+it("a repository website says it in the notice the member reads before Go live", () => {
+	expect(CLAUDE_CODING_SYSTEM_NOTE).toContain(`${PROPOSE_PRICES} Say it in notice too`);
 });

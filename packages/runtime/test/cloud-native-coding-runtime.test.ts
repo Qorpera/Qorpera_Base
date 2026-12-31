@@ -365,7 +365,7 @@ describe("the coding composition of a native turn", () => {
 				expect(options.prompt).toContain("Fix the delay after send");
 				expect(options.prompt).not.toContain(f.binding.credentialCapsuleId);
 				expect(options.runtimeInstructions).toContain("coding_ask");
-				expect(options.runtimeInstructions).toContain(PROPOSE_PRICES);
+				expect(options.runtimeInstructions).toContain(`${PROPOSE_PRICES} Say it in notice too`);
 				// C4-1 (26 October 2026): asked to push, open a draft PR and report its link, Codex committed and ended its
 				// turn with a written answer, which fails as CODING_TURN_ENDED_WITHOUT_SUBMISSION. A turn ends by handing in
 				// or asking, those words mean a hand-in, and a blocker is handed in or asked about.

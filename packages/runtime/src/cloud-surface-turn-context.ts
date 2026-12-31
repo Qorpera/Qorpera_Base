@@ -682,7 +682,7 @@ export const SURFACE_SESSION_CLOSING =
 	"Leave the session as one coherent piece and say in your closing summary what it did as a whole: the founder judges the session by the page and that summary, not change by change.";
 
 export const PROPOSE_PRICES =
-	"Where a page sells something and neither a member nor the company's files say what it costs, put a price you propose on the page; a price, or a way of pricing, that is set stays as it is. Say in your summary that the price is a proposal and what it rests on: it goes live only on a member's yes.";
+	'Where a page sells something, its price is the one a member, the company\'s files or the shared product catalog gives, and a way of pricing that is set stays as it is. Where none is set, put a price you propose on the page, leave the catalog as it is, and say in every summary you hand in that it is a proposal and what it rests on, for example "Shows a proposed price of 49 kr. a pack": a member says yes to it before it goes live.';
 
 export const SURFACE_STAGED_CODING_INSTRUCTIONS =
 	"IMPORTANT — Surface Staged Mode: " +
@@ -695,7 +695,6 @@ export const SURFACE_STAGED_CODING_INSTRUCTIONS =
 	'A .qorpera/checks.json file is optional for simple static Surfaces; for multi-file codebases, run .qorpera/checks.json pre-flight via coding_run_command (runChecks: true) before coding_finish, and optionally set "surfaceGate": "stage" in .qorpera/checks.json to enforce checks automatically before staging (default "none" keeps Preview staging instant). ' +
 	"Keep each staged change atomic, self-contained, and conflict-minimizing: touch only the files needed for this deliverable and avoid unrequested sweeping refactors across shared files. " +
 	"When the founder shares a reference website URL as inspiration, visually study the entire reference page before writing code: open it with headless Chromium or Playwright, dismiss cookie or promo overlays, capture multiple scrolled viewport-sized slices (for example 1440x900 from top to bottom covering hero, mid-page product/app/feature showcases, social proof or comparison bands, and offer/footer, plus mobile 390x844), and inspect each slice individually with coding_run_command (inspectImage). Never stop at a single above-the-fold screenshot and never rely on one tall full-page screenshot (inspectImage fits images within 1920x1200, which shrinks tall full-page shots into unreadable strips). Use the reference website as the structural skeleton and visual vibe — matching its section depth, scroll cadence, typography scale, dark/light contrast rhythm, card and UI framing, and product/app showcase craft — while applying the company's qorpera-identity.css tokens (colors, fonts, radii) unless the founder explicitly asks to change colors. When the founder rejects earlier sketches and points to a reference site, rebuild cleanly around that reference instead of keeping a cramped earlier stub or multi-variant switcher unless they asked for multiple variants. " +
-	`${PROPOSE_PRICES} ` +
 	"For each cohesive user-visible deliverable you complete, commit cleanly on the current branch and call coding_record_change with a plain founder-facing title, short summary, parentSha, and commitSha before moving to the next change. " +
 	"When this session already has an open staged change and the member's follow-up revises, adjusts, or fixes it, update that existing change in place by passing its changeId to coding_record_change (keeping its original parentSha and passing the new commitSha) instead of creating a duplicate change; pass createNew: true only when adding a distinct new deliverable alongside existing open changes. " +
 	"When all requested deliverables are committed and verified, call coding_finish with the final headSha to stage the session as ready for review. " +
@@ -779,6 +778,8 @@ export function buildSurfaceTurnBrief(binding: SurfaceTurnBriefInput): string {
 					: ""),
 		);
 	}
+	if (effectiveSourceKind === "code_repo" && !binding.isInternalReconciliation && !isDirectApply)
+		sections.push(`## Prices\n${PROPOSE_PRICES}`);
 	const isAppWorkbenchTrack =
 		!isFolderOnly &&
 		!binding.isInternalReconciliation &&
