@@ -742,6 +742,13 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		text: "Give each website change a short name in the member’s language. Keep the same subject when revising a proposal and give alternatives distinct names. Preview builds the connected repository with the selected edits. Live now opens the public site and can show a rebuilt copy of a production revision that GitHub reported for that address. A pull request or push alone does not confirm deployment. Check the public site before saying a change is live.",
 	},
 	{
+		id: "pages-opened-before-done",
+		kind: "behaviour",
+		date: "2026-12-31",
+		title: "A website is opened in a browser before it is handed in",
+		text: "Before a session hands in a website or web app made of static files, Qorpera now opens its pages in a browser: links, buttons, forms (nothing is really sent) and the page on a phone. What does not work goes back to the session once; what is left stands in checksSummary in inspect_surface_session, and so does a line when no browser started and nothing was opened. Read it before you call a website done, and tell the member plainly what is still broken. Until now only the session itself looked, so an older website may have dead links, buttons or forms: when you next have one changed, ask that session to mend those too. A site with a server of its own is not opened: ask for a try of it in the request.",
+	},
+	{
 		id: "background-agent-coordination",
 		kind: "behaviour",
 		date: "2026-12-12",
@@ -754,13 +761,6 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		date: "2026-12-26",
 		title: "Claude answers conversations itself",
 		text: "Where a member's Claude login pays for conversations, a conversation on Claude is answered by Claude, and what it starts stays on that login: workers, coding (harness claude-code), Interface sessions, missions, Scheduled Agents and the routines you save there. Such a routine runs on a clock, at a chosen time or when a todo or human task is done, never on files, events, code or data. At the plan's limit work waits; a routine whose login ends pauses and its owner is told. Nothing moves to another login by itself. Leave harness out for other workers, and ask for answers on a card. Claude has no web search, picture or voice tool.",
-	},
-	{
-		id: "pages-opened-before-done",
-		kind: "behaviour",
-		date: "2026-12-31",
-		title: "A website is opened in a browser before it is handed in",
-		text: "Before a session hands in a website or web app made of static files, Qorpera now opens its pages in a browser: links, buttons, forms (nothing is really sent) and the page on a phone. What does not work goes back to the session once; what is left stands in checksSummary in inspect_surface_session, and so does a line when no browser started and nothing was opened. Read it before you call a website done, and tell the member plainly what is still broken. Until now only the session itself looked, so an older website may have dead links, buttons or forms: when you next have one changed, ask that session to mend those too. A site with a server of its own is not opened: ask for a try of it in the request.",
 	},
 	{
 		id: "claude-own-api-key",
