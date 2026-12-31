@@ -36,11 +36,13 @@ import {
 	type WebProviderCredits,
 } from "../../cloud/native-subscription.ts";
 import { claudeCostsMoney, paysWithClaudeKey } from "../../cloud/payer.ts";
+import type { WebPlanShare, WebPlanShareChoice } from "../../cloud/plan-rooms.ts";
 import { claudeCosts, claudeHoldText, claudeName } from "../../ui/claude-words.ts";
 import { companyInSentence } from "../../ui/company-name.ts";
 import { button, fmtTime, h, replace } from "../../ui/dom.ts";
 import { presentationLocale, t } from "../../ui/preferences.ts";
 import { ClaudeKeyForm, limitNeeded, MonthlyLimit, useClaudeByDefault } from "./settings-claude-key.ts";
+import { planRoomRows } from "./settings-plan-room.ts";
 
 export type ConnectionsClient = Pick<
 	WebNativeSubscription,
@@ -61,6 +63,8 @@ export type ConnectionsClient = Pick<
 			| "listClaudeLogins"
 			| "getClaudeParallelCap"
 			| "setClaudeParallelCap"
+			| "listPlanRooms"
+			| "setPlanShare"
 			| "signOutClaude"
 			| "readClaude"
 			| "useClaude"
@@ -323,6 +327,8 @@ export class ConnectionsView {
 	#claude: WebClaudeLogins | undefined;
 	#claudeParallelCap: WebClaudeParallelCap | undefined;
 	#claudeCapSaving = false;
+	#planShares: readonly WebPlanShare[] = [];
+	#planShareSaving = false;
 	#claudeLeaving: string | undefined;
 	#claudeAsking: string | undefined;
 	readonly #claudeCostly = new Set<string>();
@@ -632,12 +638,17 @@ export class ConnectionsView {
 							() => ({ ok: false as const }),
 						)
 					: undefined;
+			const planSharesPromise =
+				this.#client.listPlanRooms && !this.#accountWide
+					? this.#client.listPlanRooms(signal).catch(() => undefined)
+					: undefined;
 			const observed = await connectionsPromise;
 			if (signal.aborted) return;
-			const [accountResult, claudeResult, claudeCapResult] = await Promise.all([
+			const [accountResult, claudeResult, claudeCapResult, planShares] = await Promise.all([
 				accountPromise,
 				claudePromise,
 				claudeCapPromise,
+				planSharesPromise,
 			]);
 			if (signal.aborted) return;
 			const latest = new Map<string, WebMemberConnection>();
@@ -673,6 +684,7 @@ export class ConnectionsView {
 			if (claudeCapResult?.ok) {
 				this.#claudeParallelCap = claudeCapResult.value;
 			}
+			if (planShares) this.#planShares = planShares;
 			this.#connections = connections;
 			this.#error = undefined;
 			for (const [provider, attempt] of this.#attempts) {
@@ -1252,6 +1264,30 @@ export class ConnectionsView {
 			if (!this.#lifetime.signal.aborted) this.#draw();
 		}
 	}
+	async #setPlanShare(loginId: string, choice: WebPlanShareChoice): Promise<void> {
+		if (!this.#client.setPlanShare || this.#planShareSaving || this.#lifetime.signal.aborted) return;
+		this.#planShareSaving = true;
+		this.#error = undefined;
+		this.#draw();
+		try {
+			this.#planShares = await this.#client.setPlanShare(loginId, choice, this.#lifetime.signal);
+		} catch {
+			if (!this.#lifetime.signal.aborted) this.#error = t("The plan's share could not be saved. Try again.");
+		} finally {
+			this.#planShareSaving = false;
+			if (!this.#lifetime.signal.aborted) this.#draw();
+		}
+	}
+	#planRoom(loginId: string | undefined): HTMLElement[] {
+		const plan = this.#planShares.find((each) => each.loginId === loginId);
+		return plan && this.#client.setPlanShare
+			? planRoomRows(
+					plan,
+					this.#planShareSaving || Boolean(this.#working),
+					(choice) => void this.#setPlanShare(plan.loginId, choice),
+				)
+			: [];
+	}
 	#claudeParallelCapControl(login: WebClaudeLogin, logins: readonly WebClaudeLogin[]): HTMLElement | null {
 		const cap = this.#claudeParallelCap;
 		if (!cap || !this.#client.setClaudeParallelCap) return null;
@@ -1637,6 +1673,7 @@ export class ConnectionsView {
 			),
 			h("div", { class: "connection-actions" }, login.needsSignIn ? this.#signInAgain("anthropic") : use, signOut),
 			...(!login.needsSignIn && (this.#claudeReadable() || login.usage) ? this.#claudeUsage(login, using) : []),
+			...(login.needsSignIn ? [] : this.#planRoom(login.loginId)),
 			this.#claudeParallelCapControl(login, logins),
 			this.#costQuestion(login),
 			leave,
@@ -1829,6 +1866,7 @@ export class ConnectionsView {
 			),
 			h("div", { class: "connection-actions" }, refused ? this.#signInAgain() : null, signOut, everywhere),
 			refused ? null : this.#usage(connection),
+			...(refused || !live(connection) ? [] : this.#planRoom(account?.loginId)),
 			this.#away(connection),
 		);
 	}

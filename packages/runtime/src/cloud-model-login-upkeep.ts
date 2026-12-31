@@ -31,6 +31,7 @@ const RECHECK_DEADLINE_MS = 30_000;
 /** The daily usage check's one step (CloudModelLoginUsage.recheck, bound to the company). */
 export interface CloudModelLoginRecheck {
 	recheck(signal: AbortSignal): Promise<"read" | "none">;
+	readPlan?(signal: AbortSignal): Promise<"read" | "none">;
 }
 
 export class CloudModelLoginUpkeep {
@@ -90,7 +91,8 @@ export class CloudModelLoginUpkeep {
 	 * (cloudVaultFailureClass): an error's text may name a login. */
 	async pass(): Promise<void> {
 		await this.#renewals();
-		await this.#rechecks();
+		await this.#readings("usage recheck", this.#usage?.recheck.bind(this.#usage));
+		await this.#readings("plan reading", this.#usage?.readPlan?.bind(this.#usage));
 		for (let ended = 0; ended < REVOCATIONS_PER_PASS && !this.#closed; ended += 1) {
 			try {
 				if (
@@ -110,23 +112,17 @@ export class CloudModelLoginUpkeep {
 		}
 	}
 
-	/** Due usage rechecks, one at a time, until none is due, one fails, or the pass has done enough. */
-	async #rechecks(): Promise<void> {
-		if (!this.#usage) return;
-		const usage = this.#usage;
-		for (let read = 0; read < RECHECKS_PER_PASS && !this.#closed; read += 1) {
+	async #readings(name: string, read: ((signal: AbortSignal) => Promise<"read" | "none">) | undefined): Promise<void> {
+		if (!read) return;
+		for (let done = 0; done < RECHECKS_PER_PASS && !this.#closed; done += 1) {
 			try {
 				if (
-					(await withAbortScopes(
-						[this.#closing.signal],
-						(signal) => usage.recheck(signal),
-						RECHECK_DEADLINE_MS,
-					)) === "none"
+					(await withAbortScopes([this.#closing.signal], (signal) => read(signal), RECHECK_DEADLINE_MS)) === "none"
 				)
 					return;
 			} catch (error) {
 				console.error(
-					`Model login upkeep: a usage recheck failed (class: ${cloudVaultFailureClass(error)}); the next pass tries again.`,
+					`Model login upkeep: a ${name} failed (class: ${cloudVaultFailureClass(error)}); the next pass tries again.`,
 				);
 				return;
 			}

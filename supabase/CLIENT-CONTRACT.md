@@ -1219,6 +1219,23 @@ Built switched off with plan logins. Show none of it while plan logins are switc
     A Claude login is never named by its connection (22023).
   - A save by anyone but the login's owner may only pause, end or remove the routine; the refusal says so.
 
+### The room a plan has for agents (20261001003000)
+
+Off for every company until an operator names it. It shows a number and changes no work.
+
+- `qorpera_read_plan_rooms(p_profile_id)` answers `{schema: 'qorpera.plan-rooms/v1', open, plans}`. `open` is false, and
+  `plans` empty, in a company that is not named and for a viewer. A plan is one of the caller's own logins, never a
+  colleague's: `{loginId, sharePercent, freePercent, early, byDay, room}`. `loginId` is the one of
+  `qorpera_list_claude_logins` or `qorpera_list_account_model_logins`. `sharePercent` is null until the owner sets one;
+  `freePercent` is the most this company can have beside the owner's other companies.
+- `room` is null without a share, or `{places, why, speedPercent, leftPercent, resetsAt, reckonedAt}`: percent of the
+  plan's week, the speed for one agent in an hour, and when the room was reckoned, up to 6 hours ago. `why` is `ready`, `learning` (the speed is not known: two agents), `share_used`,
+  `plan_used` (down to the tenth that is kept free; used up when `reckonedAt` is within 12 hours of `resetsAt`),
+  `model_used`, or `no_reading`, where `places` is null. Treat an unknown `why` as `no_reading`.
+- `qorpera_set_plan_share(p_profile_id, p_login_id, p_share_percent, p_early default false, p_by_day default false)`
+  answers the same, reckoned at once; a null share takes it away. Refusals: 42501 (not the caller's login, not an editor,
+  or not open here), 22023 (not 0 to 100), 23514 (more than `freePercent`, which is in the error's detail).
+
 ### A member's own Anthropic API key (20260930996000)
 
 Off until a release declares `claudeKeys` beside `claudeEngine`. A key is a Claude login of `kind: 'api_key'`.
