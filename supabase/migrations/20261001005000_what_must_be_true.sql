@@ -511,6 +511,10 @@ declare
 		array['public.qorpera_native_surface_read_session_turn(uuid,uuid,uuid)',
 			E'\t\t''missionId'', v_session.mission_id,\n',
 			E'\t\t''missionId'', v_session.mission_id,\n\t\t''toProve'', public.qorpera_to_prove_turn(v_session),\n'],
+		array['public.qorpera_places_used(uuid,uuid,timestamptz)',
+			E'session.state in (''running'', ''reconciling_running'')\n',
+			E'(session.state in (''running'', ''reconciling_running'')\n'
+			|| E'\t\t\t\tor session.state = ''queued'' and session.tries_session_id is not null)\n'],
 		array['public.qorpera_record_runtime_observation(uuid,jsonb)',
 			$old$'manage_mission',$old$, $new$'manage_mission','to_prove',$new$]];
 	v_definition text;

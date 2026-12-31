@@ -192,6 +192,36 @@ begin
 end $$;
 rollback to savepoint st_ready;
 
+do $$
+declare v_session uuid := pg_temp.cis('built')::uuid; v_done uuid; v_next uuid; v_stranger uuid;
+begin
+	insert into public.qorpera_plan_room_companies(profile_id) values (pg_temp.clp_company());
+	perform pg_temp.cis_member(pg_temp.cis_dana(), format('select public.qorpera_set_plan_share(%L, %L, 100)', pg_temp.clp_company(), pg_temp.cis('login')));
+	insert into public.qorpera_plan_rooms(share_id, hour, places, target, why, resets_at, reckoned_at)
+	select id, date_trunc('hour', clock_timestamp()), 1, 1, 'ready', clock_timestamp() + interval '3 days', clock_timestamp()
+	from public.qorpera_plan_shares where login_id = pg_temp.cis('login')::uuid
+	on conflict do nothing;
+	update public.qorpera_plan_rooms set places = 1;
+	update public.qorpera_fill_places_companies set finished_limit = 1;
+	perform pg_temp.st_builds(v_session, '2');
+	v_stranger := (pg_temp.st_stranger(v_session)).id;
+	select (public.qorpera_service_start_surface_session(pg_temp.clp_company(), pg_temp.cis('shop')::uuid, 'Done', 'Done',
+		p_claude_binding_id => (pg_temp.tp_pulse()).claude_binding_id, p_claude_model => 'claude-opus-5-6', p_claude_effort => 'high')
+		->> 'sessionId')::uuid into v_done;
+	insert into public.qorpera_surface_changes(profile_id, surface_id, session_id, seq, title, kind, status, head_sha)
+	values (pg_temp.clp_company(), pg_temp.cis('shop')::uuid, v_done, 1, 'Done', 'git_range', 'staged', repeat('9', 40));
+	update public.qorpera_surface_sessions set state = 'ready' where id = v_done;
+	select (public.qorpera_service_start_surface_session(pg_temp.clp_company(), pg_temp.cis('portal')::uuid, 'Next', 'Next',
+		p_claude_binding_id => (pg_temp.tp_pulse()).claude_binding_id, p_claude_model => 'claude-opus-5-6', p_claude_effort => 'high')
+		->> 'sessionId')::uuid into v_next;
+	update public.qorpera_surface_sessions set created_at = created_at - interval '1 hour' where id = v_next;
+	perform pg_temp.cis_claim('sessions');
+	perform pg_temp.base_assert((pg_temp.cis_session(v_stranger)).state = 'running' and (pg_temp.cis_session(v_next)).state = 'queued',
+		'10: the one place goes to the stranger, though its interface is full and other work came first: '
+		|| (pg_temp.cis_session(v_stranger)).state || ', ' || (pg_temp.cis_session(v_next)).state);
+end $$;
+rollback to savepoint st_ready;
+
 update public.qorpera_fill_places_companies set sentences_by = 'session';
 do $$
 declare v_run jsonb := pg_temp.tp_check_in(); v_session uuid; v_asked uuid; v_turn jsonb; v_read jsonb; v_talk jsonb; v text;

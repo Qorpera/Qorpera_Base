@@ -37,8 +37,9 @@ forbid it. It has no tool to stage, ask or publish, and whatever it commits is s
 | `failed`, second time | The session fails and the entry is free. After two such sessions it is locked until it is said smaller |
 | Nothing | The session fails, and the entry loses nothing |
 
-Only Interfaces with a repository get one. Finished work elsewhere ends with the owner. It does not wait for a place on
-the plan and does not count towards `finished_limit`, but it counts as one in use while it works.
+Only Interfaces with a repository get one. Finished work elsewhere ends with the owner. A stranger goes before all other
+work the company starts: it takes the next place at once, counts as one in use from then on, and is not held by
+`finished_limit`.
 
 ## 3. The week
 

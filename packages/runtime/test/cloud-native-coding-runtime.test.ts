@@ -5,6 +5,7 @@ import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
+import type { JsonValue } from "@qorpera/contracts";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
 	CLAUDE_BOX_CODING_FOLDERS,
@@ -1955,6 +1956,85 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 		expect(capturedPrompt).toContain("END_MARKER");
 		expect(Buffer.byteLength(capturedPrompt)).toBeLessThanOrEqual(64 * 1024);
 		expect(recordChange).toHaveBeenCalledTimes(1);
+	});
+
+	it("gives a stranger nothing to build with, and ends their turn only with an answer", async () => {
+		const f = fixture();
+		f.coding.repository = { host: "qorpera", owner: "surfaces", name: "website", baseBranch: "main" };
+		const reportProgress = vi.fn().mockResolvedValue({
+			sessionId: randomUUID(),
+			currentActivity: null,
+			progressSteps: [],
+			checksSummary: { status: "failed", summary: "No price on a phone." },
+			updatedAt: "2026-12-31T00:00:00Z",
+		});
+		let offered: string[] = [];
+		let instructions = "";
+		let prompt = "";
+		vi.mocked(runCloudNativeRunToolSession).mockImplementationOnce(async (options) => {
+			instructions = options.runtimeInstructions ?? "";
+			prompt = options.prompt ?? "";
+			const run = await CloudNativeToolRun.open(f.binding, f.control, options.signal);
+			try {
+				const { tools } = await options.tools(
+					f.authority.identity,
+					new CloudNativeToolOperations(run, f.control),
+					run,
+				);
+				offered = tools.map((tool) => tool.name);
+				const call = async (name: string, value: Record<string, JsonValue>) => {
+					const tool = tools.find((item) => item.name === name)!;
+					return await tool.execute(tool.parseArguments(value), f.context);
+				};
+				const finish = { operationKey: "stranger-1", summary: "Tried it.", headSha: "b".repeat(40) };
+				await expect(call("coding_finish", finish)).rejects.toThrow("Report first");
+				await call("coding_report_progress", { currentActivity: "Looking" });
+				await expect(call("coding_finish", finish)).rejects.toThrow("Report first");
+				await call("coding_report_progress", {
+					checksSummary: { status: "failed", summary: "No price on a phone." },
+				});
+				await call("coding_finish", finish);
+				return { providerSessionId: "stranger", toolCalls: 5, codexVersion: "pinned", fencedRequests: 2 };
+			} finally {
+				run.close();
+			}
+		});
+		const unused = vi.fn();
+		await f.runtime.execute(f.request, "/private", f.context.signal, {
+			...f.turn,
+			surfaceSession: {
+				sessionId: randomUUID(),
+				surfaceSlug: "website",
+				surfaceTitle: "Website",
+				repositoryKey: "surfaces/website",
+				folderRoot: null,
+				briefMarkdown: "Public landing page.",
+				explorationVariantLabel: null,
+				pointToChangeTarget: null,
+				conflictPaths: [],
+				recordChange: unused,
+				publishArtifact: unused,
+				configureSurfaceRuntime: unused,
+				reportProgress,
+				toProve: {
+					kind: "stranger",
+					says: "A visitor sees the price.",
+					shownWhen: "Open the front page.",
+					commitSha: "c".repeat(40),
+				},
+			},
+		});
+		expect(offered).toEqual([
+			"coding_run_command",
+			"coding_read_command",
+			"coding_cancel_command",
+			"coding_report_progress",
+			"coding_finish",
+		]);
+		expect(instructions).toContain("You are a stranger");
+		expect(instructions).not.toContain("Surface Staged Mode");
+		expect(prompt).toContain("A visitor sees the price.");
+		expect(prompt).not.toContain("Public landing page.");
 	});
 
 	it("enforces the 64 KiB prompt byte cap after appending a large Surface turn brief", async () => {

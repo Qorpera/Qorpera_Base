@@ -82,8 +82,12 @@ describe("what must be true", () => {
 			{ p_binding: binding, p_request: { action: "add", says: "A", shownWhen: "B", ifFalse: "C", rank: 2 } },
 			context.signal,
 		);
-		for (const wrong of [{ action: "win" }, { action: "add", says: "x".repeat(161) }, { action: "read", other: 1 }])
-			expect(() => tool.parseArguments(wrong)).toThrow();
+		const wrongs: JsonValue[] = [
+			{ action: "win" },
+			{ action: "add", says: "x".repeat(161) },
+			{ action: "read", other: 1 },
+		];
+		for (const wrong of wrongs) expect(() => tool.parseArguments(wrong)).toThrow();
 	});
 
 	it("starts a session on an entry only where there is a list to take from", async () => {

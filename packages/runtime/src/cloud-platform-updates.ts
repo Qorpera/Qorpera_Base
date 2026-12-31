@@ -777,6 +777,13 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		text: "Founders are often away. What waits for them holds only the work that depends on it, and everything else goes on. A card or an open change with no answer for two working days no longer holds the company: go ahead with the direction you would recommend, tell the founders once which one and why, and leave the choice open to them. Never approve, discard or publish for them. The Day-0 launch is not repeated once the company has started. Look now at what has waited longest. Keep cofounder-pulse on: it is what wakes you when nobody writes.",
 	},
 	{
+		id: "free-places-are-filled",
+		kind: "behaviour",
+		date: "2026-12-31",
+		title: "Check-ins that say how much room the plan has",
+		text: "For some companies Qorpera now keeps the places of the owner's Claude plan filled. There cofounder-pulse also comes when a place is free, day and night, and says how many are free, what goes on and where finished work waits. Pick what must be true for the company to win and is not proven yet, one piece of work for each free place. Work you start beyond that waits in the queue. Leave a place empty when the next step waits for someone or the work would only look busy: you are asked again, later each time you start nothing. A check-in without that message works as before.",
+	},
+	{
 		id: "what-must-be-true",
 		kind: "capability",
 		date: "2026-12-31",
