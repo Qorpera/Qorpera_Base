@@ -191,9 +191,8 @@ const BEFORE_PAGE = "(" + (() => {
 	mark(window.HTMLAnchorElement && HTMLAnchorElement.prototype, "click");
 	mark(window.speechSynthesis, "speak", () => undefined);
 	for (const name of ["setItem", "removeItem", "clear"]) mark(window.Storage && Storage.prototype, name);
-	for (const name of ["scroll", "scrollTo", "scrollBy", "scrollIntoView", "animate", "requestFullscreen"]) mark(Element.prototype, name, name === "requestFullscreen" && (() => Promise.resolve()));
+	for (const name of ["scroll", "scrollTo", "scrollBy", "scrollIntoView", "animate", "requestFullscreen"]) mark(Element.prototype, name);
 	for (const name of ["scroll", "scrollTo", "scrollBy"]) mark(window, name);
-	for (const name of ["back", "forward", "go", "replaceState"]) mark(history, name);
 	for (const name of ["click", "showPicker"]) mark(HTMLInputElement.prototype, name);
 	const cookie = Object.getOwnPropertyDescriptor(Document.prototype, "cookie");
 	Object.defineProperty(document, "cookie", { get: () => cookie.get.call(document), set: (value) => { seen.count++; cookie.set.call(document, value); } });
@@ -628,7 +627,6 @@ async function look(files, fallback, profile) {
 				if (!/too long/.test(error.message)) throw error;
 				result.pages.push(page);
 				add("busy", page, "The page stops answering: a script on it kept the browser busy for more than ten seconds.");
-				await send("Runtime.terminateExecution").catch(() => {});
 				await send("Page.navigate", { url: "about:blank" });
 				continue;
 			}
