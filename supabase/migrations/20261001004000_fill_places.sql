@@ -171,14 +171,17 @@ end $$;
 
 create function public.qorpera_look_waits_for_place(p_automation public.qorpera_surface_automations, p_at timestamptz)
 returns boolean language plpgsql security definer set search_path = '' as $$
-declare v_company record;
+declare
+	v_mine boolean;
+	v_company record;
 begin
 	if p_automation.target_surface_slug is not null or p_automation.claude_binding_id is null or not exists (
 		select 1 from public.qorpera_fill_places_companies as named where named.profile_id = p_automation.profile_id) then
 		return false; end if;
+	v_mine := public.qorpera_fill_places_lock(p_automation.profile_id);
 	select company.* into v_company from public.qorpera_filled_company(p_automation.profile_id, p_at) as company;
 	if v_company.login_id is distinct from public.qorpera_binding_plan(p_automation.claude_binding_id) then return false; end if;
-	return not public.qorpera_fill_places_lock(p_automation.profile_id)
+	return not v_mine
 		or v_company.places - v_company.used - v_company.looking <= (select count(*)
 			from public.qorpera_surface_automations as earlier
 			where earlier.profile_id = p_automation.profile_id and earlier.target_surface_slug is null and earlier.enabled

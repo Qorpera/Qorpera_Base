@@ -316,6 +316,16 @@ begin
 end $$;
 rollback to savepoint fp_named;
 
+create or replace function public.qorpera_fill_places_lock(p_profile_id uuid) returns boolean language sql volatile as 'select false';
+do $$
+declare v uuid := pg_temp.fp_company('shop', 'One'); v_mine uuid := pg_temp.fp_own('shop', 'Mine');
+begin
+	update public.qorpera_surface_automations set next_run_at = clock_timestamp() - interval '1 minute' where key = 'cofounder-pulse';
+	perform pg_temp.base_assert(not pg_temp.fp_looks(), '11: a pass beside another one that decides leaves the look to it');
+	perform pg_temp.fp_expect('queued running', '11: and the company''s work, but no member''s', v, v_mine);
+end $$;
+rollback to savepoint fp_named;
+
 do $$
 declare v_run jsonb; v_mission uuid; v_states text;
 begin
