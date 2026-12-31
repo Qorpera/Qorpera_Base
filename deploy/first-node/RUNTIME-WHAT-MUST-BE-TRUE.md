@@ -47,6 +47,14 @@ as in §3. The list is kept when the setting changes; what sessions wrote and no
 It needs a runtime with `cloud-to-prove.ts`. With an older one, sessions the Co-Founder starts by itself are refused in
 `cofounder`, because it cannot name an entry. Apply the migration in any order, and switch on only after the release.
 
+Before you go back to a runtime without it, set `sentences_by = null` for every company and let the strangers that are
+queued or running end, or discard the sessions they try. An older runtime runs a stranger as an ordinary session, and its
+word would still prove the entry. None are left when this is empty:
+
+```sql
+select id, state from public.qorpera_surface_sessions where tries_session_id is not null and state in ('queued', 'running');
+```
+
 ## 2. What a stranger is
 
 A session of its own on the same Interface, internal, paid by the login of the session it tries. It starts on the
