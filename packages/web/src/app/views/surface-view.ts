@@ -2238,17 +2238,19 @@ export class SurfaceView {
 									)
 								: null,
 						),
-						h(
-							"button",
-							{
-								type: "button",
-								class: "surface-publish-menu",
-								"aria-label": t("Publish options"),
-								"aria-haspopup": "menu",
-								"data-act": "publish-menu",
-							},
-							icon("chevron-down"),
-						),
+						surface.liveUrl || !surface.autoPublishFixed
+							? h(
+									"button",
+									{
+										type: "button",
+										class: "surface-publish-menu",
+										"aria-label": t("Publish options"),
+										"aria-haspopup": "menu",
+										"data-act": "publish-menu",
+									},
+									icon("chevron-down"),
+								)
+							: null,
 					),
 				);
 			}
