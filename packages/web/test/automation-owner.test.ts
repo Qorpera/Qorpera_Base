@@ -56,6 +56,21 @@ describe("automation owner", () => {
 		expect(automationChoices(automation, vic, "viewer", members)).toEqual([]);
 	});
 
+	it("says why it is off: what refused it, or that the reader left it off", () => {
+		const note = (off: unknown, enabled = false) =>
+			automationOwnerView(
+				Object.assign({ off }, automation, { enabled, status: "paused" as const }) as SurfaceAutomationSummary,
+				jonas,
+				"owner",
+				members,
+			).note;
+		expect(note({ by: "refusal", refusal: "chatgpt", times: 3 })).toBe("Off: ChatGPT refused it 3 times");
+		expect(note({ by: "refusal", refusal: "model_not_allowed", times: 3 })).toBe("Off: Claude refused it 3 times");
+		expect(note({ by: "you" })).toBe("Off, by you");
+		expect(note(undefined)).toBeUndefined();
+		expect(note({ by: "refusal", refusal: "chatgpt", times: 3 }, true)).toBeUndefined();
+	});
+
 	it("shows an open offer to the teammate with the offerer's face, and lets the offerer take it back", () => {
 		const open = offered("open");
 		expect(offerWaitsOn(open, sofie)).toBe(true);

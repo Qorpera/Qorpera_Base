@@ -1575,6 +1575,28 @@ that names them is void.
   too when it then stops at that login's limit. One that
   ends midway has `[code=ROUTINE_LOGIN_CHANGED]` in its `last_error`. The same holds when a routine's login is picked. Refusals: 42501 (not its owner), `QRC04`
   (Claude cannot pay), 22023 (it has an Interface, or no ChatGPT login of theirs can pay).
+- A summary of one that is off adds `off` (20261001506000): `{by: "refusal", refusal, times}` when the login that paid was
+  refused until the platform switched it off, `{by: "you"}` when the caller switched it off, and nothing otherwise.
+- What the caller's logins hold up (20261001506000), for `authenticated` only:
+  - `qorpera_list_login_troubles()`: `{schema: "qorpera.login-troubles/v1", logins: [{login, provider: "chatgpt" | "claude",
+    kind: "plan" | "api_key", account, trouble: "refused" | "used_up" | "signed_out" | "works_again" | "no_login", refusal,
+    model, times, until, checkIns: [{automationId, routineId, companyId, company, title, stopped, offers}]}]}`. Only automations the
+    caller owns, in companies they are a member of who is not a viewer, and only logins of their own: with `no_login`, for
+    one whose payer was somebody else's, `login`, `provider` and `account` are null. `offers` are the caller's logins that can
+    pay there and were accepted lately. A login is refused while its last refusal is later than its last run that ended
+    well and its last sign-in, however long ago; a reading of its use never changes that. `model_not_allowed` and
+    `key_no_access` speak of a model, not of the login: they are judged for the check-in alone, `model` names the one
+    refused, and they stand until that check-in runs well, has another model, or its login is signed in afresh. Its own
+    login is no offer meanwhile. `works_again` with a `model` means that another one is chosen now. One login can have
+    several entries, one for each trouble and refused model, so that what an entry says is true of all its automations.
+  - `qorpera_continue_check_ins(p_automation_ids, p_login, p_paid_by_the_use default false)`: puts at most 100 of those on
+    that offer and switches them on, due at once where they had stopped. It answers the list as it is then, with
+    `continued`: the ids that moved. Without `p_paid_by_the_use` an API key is 22023: say that Anthropic bills for it. One
+    that is not in trouble, or whose offer has gone, is left as it is.
+  - `qorpera_leave_check_ins_off(p_automation_ids, p_login)`: the automations of one entry. It switches off those that
+    have stopped, by the caller's choice, and hides the entry until another stops. `p_login` null is for `no_login`.
+  - One put on a ChatGPT login this way keeps to that login while it has room, also after
+    `qorpera_set_automation_login(…, false)`; without room the one with the most is taken, as before.
 - A new automation without an Interface goes to its maker's Claude login by the rule for a new routine. Taking its
   Interface away keeps it on Claude. A yes to an offer moves one on Claude without an Interface to the new owner's
   Claude login when it can pay; otherwise it leaves Claude and runs on the login that pays for their other work, or needs
