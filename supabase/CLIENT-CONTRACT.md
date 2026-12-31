@@ -2936,6 +2936,15 @@ machine.
   (paused or not ready), 413 (over the hook's size limit or 256 KiB), 429
   (over the hook's minute or the company's hourly budget, with `Retry-After`),
   431 (headers too large) or 503 (switched off, or retry).
+  `POST /functions/v1/event-intake/letter/<mailbox address>` is for forms on
+  a company's website, from any origin and without a key: a form body or one
+  flat JSON object with `email` (required), `name`, `subject`, `message` and
+  any other text fields, at most 32 KiB and no files. It becomes an email in
+  that mailbox through `qorpera_receive_mail`, with no SPF, DKIM or DMARC
+  result. Answers 202 `{"received": true}` only when the letter is stored, or
+  was already that day; otherwise `{"received": false, "error"}` with 400,
+  404, 409, 413, 415, 429 or 503. With `qorpera_test` it answers 200
+  `{"received": false, "test": true}` and stores nothing. Mailboxes brought in from Google answer 404.
 - `mail-intake` (20260928299650) — the mail provider's (Resend's) webhook for
   received email, not for clients: `POST /functions/v1/mail-intake`, signed
   with the platform's signing secret (Standard Webhooks). Answers 200 (every

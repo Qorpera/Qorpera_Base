@@ -272,6 +272,26 @@ export interface CompanyInterfacesContext {
 	readonly strategySummary?: string | null;
 	readonly identitySummary?: string | null;
 	readonly analyticsSummary?: { readonly folderRoot: string; readonly text: string } | null;
+	readonly mailboxes?: CompanyMailboxes | null;
+}
+
+export interface CompanyMailboxes {
+	readonly takesForms: readonly string[];
+	readonly emailOnly: readonly string[];
+}
+
+export function parseCompanyMailboxes(raw: unknown): CompanyMailboxes | null {
+	const list = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : null;
+	if (list?.schema !== "qorpera.agent-event-hooks/v1" || !Array.isArray(list.hooks)) return null;
+	const takesForms: string[] = [];
+	const emailOnly: string[] = [];
+	for (const hook of list.hooks as readonly Record<string, unknown>[]) {
+		const { status, name, email } = hook ?? {};
+		if (status !== "active" || typeof name !== "string" || typeof email !== "string") continue;
+		if (!/^[^\s@<>`"]{1,64}@[^\s@<>`"]{1,253}$/.test(email)) continue;
+		(/^mail-google-[0-9a-f]{12}$/.test(name) ? emailOnly : takesForms).push(email);
+	}
+	return { takesForms: takesForms.slice(0, 20), emailOnly: emailOnly.slice(0, 20) };
 }
 
 const MAX_ANALYTICS_NUMBERS = 16;
@@ -697,6 +717,32 @@ export const SURFACE_STAGED_CODING_INSTRUCTIONS =
 	"When all requested deliverables are committed and verified, call coding_finish with the final headSha to stage the session as ready for review. " +
 	SURFACE_SESSION_CLOSING;
 
+const WEBSITE_LETTER_URL = "https://api.qorpera.com/functions/v1/event-intake/letter/";
+const VISITOR_KINDS: ReadonlySet<string> = new Set(["website", "web_app", "mobile_app"]);
+
+export function surfaceVisitorsWriteSection(mailboxes: CompanyMailboxes | null | undefined): string {
+	const lines = [
+		"## When A Visitor Writes",
+		"A form that says thank you and sends nothing loses a customer nobody ever hears of. Build no contact, order, booking or sign-up form unless what a visitor sends reaches the company, and never show success before the answer says so. Press every button and send every form yourself in the browser before you finish, and name in your closing summary what you tried and what does not work yet.",
+	];
+	const [address, ...more] = mailboxes?.takesForms ?? [];
+	if (address) {
+		lines.push(
+			`This company's own mailbox takes forms, and what arrives stands in its Inbox like an email, for an agent or a member to answer. POST to \`${WEBSITE_LETTER_URL}${encodeURIComponent(address)}\` from the page, no key needed: \`fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ name, email, message }) })\`. \`email\` (required) is the visitor's address, \`subject\` is optional, and every other field, such as size or date, is added to the letter under its own name. HTTP 202 with \`{"received": true}\` means it arrived: only then say so. On anything else keep what the visitor wrote, say it was not sent, and show \`${address}\` as a mailto link. Files cannot be sent this way. To try the form without writing to the company, add \`qorpera_test: true\`: HTTP 200 with \`{"received": false, "test": true}\` means the way is open.${more.length ? ` Other mailboxes that take forms the same way: ${more.join(", ")}.` : ""}`,
+		);
+		return lines.join("\n");
+	}
+	const [written] = mailboxes?.emailOnly ?? [];
+	lines.push(
+		written
+			? `This company's mailbox \`${written}\` gets email but takes no forms: show it as a mailto link instead of a form.`
+			: mailboxes
+				? "This company has no email address on Qorpera yet, so there is nowhere for a form to go: leave the form out, use only contact details the company has given, and say in your closing summary that an owner or admin can add a mailbox in Inbox, after which a form can be built."
+				: "Whether this company has a mailbox could not be read now: use only contact details the company has given, and say in your closing summary that a form still needs its address.",
+	);
+	return lines.join("\n");
+}
+
 // WHY: Injects global company Identity assets, Surface domain taste (brief.md), Point-to-Change DOM context, and conflict paths directly into scoped coding turns.
 export function buildSurfaceTurnBrief(binding: SurfaceTurnBriefInput): string {
 	const headerLines = [`# Surface Context: ${binding.surfaceTitle} (${binding.surfaceSlug})`];
@@ -872,6 +918,13 @@ export function buildSurfaceTurnBrief(binding: SurfaceTurnBriefInput): string {
 			? `${sharedLines.join("\n")}\n\n${sharedExcerpts.join("\n\n")}`
 			: sharedLines.join("\n"),
 	);
+
+	if (
+		effectiveSourceKind === "code_repo" &&
+		!binding.isInternalReconciliation &&
+		VISITOR_KINDS.has(resolvedKind ?? "")
+	)
+		sections.push(surfaceVisitorsWriteSection(binding.companyInterfaces?.mailboxes));
 
 	const brief = binding.briefMarkdown?.trim();
 	if (brief) {
