@@ -474,7 +474,9 @@ headers, and `automated`, true for an Auto-Submitted other than `no`, a bulk, li
 or a mailing list), the SPF, DKIM and DMARC results, the attachments' descriptions, then the text
 and HTML bodies, cut to 256 KiB (HTML first, `truncated`). Text the database cannot hold (NUL, half a
 surrogate pair) is cleaned first, and the recipient lists are bounded. The hook's minute and the company's
-hourly budget apply as to any delivery. Mail for an address with no live mailbox, for a paused mailbox, or
+hourly budget apply as to any delivery. Mail and hooks are counted
+apart in `qorpera_event_intake_usage` (20261001009000), each with its own room of that budget's size, and one
+sender's address and one sender's domain each have a share of the mail's room (`qorpera_mail_sender_usage`). Mail for an address with no live mailbox, for a paused mailbox, or
 that the provider no longer has is dropped. The door answers the provider 200 when every recipient is
 settled, 429 with the longest `Retry-After` when a mailbox is over its limits, and 503 when mail is
 switched off or something failed, so the provider retries; a message the database calls malformed is
