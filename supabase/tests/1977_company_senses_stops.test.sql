@@ -32,7 +32,6 @@ end $$;
 
 select pg_temp.wb_end_runs(staff) from unnest(array['92400000-0000-4000-8000-000000000030', '92400000-0000-4000-8000-000000000031',
 	'92400000-0000-4000-8000-000000000032']::uuid[]) as staff \g /dev/null
-delete from public.qorpera_lost_handoffs;
 set local session_replication_role = replica;
 update public.qorpera_execution_runs set created_at = created_at - interval '30 days' where profile_id = pg_temp.st_company();
 set local session_replication_role = origin;
@@ -116,24 +115,39 @@ begin
 	perform pg_temp.base_materialize();
 	v_run := pg_temp.wb_wake_run((v_sent ->> 'occurrenceId')::uuid);
 	perform pg_temp.base_start(v_run);
+	perform pg_temp.st_is('{dropped}', '[]', 'work under way is not dropped');
 	perform pg_temp.st_end(v_run, 'Runner session expired after the final lease attempt');
-	perform pg_temp.st_is('{dropped}', '[]', 'work the platform will start again is not dropped');
 	perform pg_temp.st_is('{failed,0,why}', '"other"', 'a reason without a code has no words');
-	update public.qorpera_lost_handoffs set state = 'closed', reason = 'stopped_by_a_member', settled_at = clock_timestamp() where run_id = v_run;
-	perform pg_temp.st_is('{dropped}', '[]', 'work a member stopped is not dropped');
-	update public.qorpera_lost_handoffs set reason = 'had_begun' where run_id = v_run;
-	insert into public.qorpera_stopped_chains(profile_id, causal_root_id, stopped_run_id, stopped_by_user_id)
-	select profile_id, causal_root_id, run_id, '92400000-0000-4000-8000-000000000001' from public.qorpera_wake_occurrences where run_id = v_run;
-	perform pg_temp.st_is('{dropped}', '[]', 'nor when the member stops it afterwards');
-	set local session_replication_role = replica;
-	delete from public.qorpera_stopped_chains where stopped_run_id = v_run;
-	set local session_replication_role = origin;
 	v := pg_temp.st_stops();
 	perform pg_temp.base_assert(jsonb_array_length(v -> 'dropped') = 1 and (v #> '{dropped,0}') - 'at'
-		= '{"agent":"carol","kind":"coworker","from":"bob","why":"had_begun"}', 'the message nobody goes on with: ' || v::text);
+		= '{"agent":"carol","kind":"coworker","from":"bob","why":"other"}', 'the message nobody goes on with: ' || v::text);
+	perform set_config('qorpera_test.st_lost', v_run::text, true);
 	perform pg_temp.base_public_send(v_from, 'final', 'st-final');
 	perform pg_temp.st_end((v_from ->> 'runId')::uuid);
 end $$;
+
+savepoint settled;
+insert into public.qorpera_stopped_chains(profile_id, causal_root_id, stopped_run_id, stopped_by_user_id)
+select profile_id, causal_root_id, run_id, '92400000-0000-4000-8000-000000000001' from public.qorpera_wake_occurrences
+where run_id = current_setting('qorpera_test.st_lost')::uuid;
+select pg_temp.st_is('{dropped}', '[]', 'work a member stopped is not dropped');
+rollback to savepoint settled;
+insert into public.qorpera_execution_run_events(run_id, event_type, payload)
+values (current_setting('qorpera_test.st_lost')::uuid, 'recovery_discarded', '{}');
+select pg_temp.st_is('{dropped}', '[]', 'nor what a member discarded');
+rollback to savepoint settled;
+do $$
+declare v_kind text;
+begin
+	set local session_replication_role = replica;
+	foreach v_kind in array array['worker-completion', 'machine-event', 'human-task', 'worker-dispatch', 'light-ask'] loop
+		update public.qorpera_wake_occurrences set source_kind = v_kind where run_id = current_setting('qorpera_test.st_lost')::uuid;
+		perform pg_temp.st_is('{dropped,0,kind}', case when v_kind not in ('worker-dispatch', 'light-ask') then to_jsonb(v_kind) end,
+			'only what wakes an agent once is dropped');
+	end loop;
+	set local session_replication_role = origin;
+end $$;
+rollback to savepoint settled;
 
 select pg_temp.base_commit(pg_temp.base_owner(), 'st-routine', jsonb_build_array(pg_temp.wb_routine('QorperaOS/agents/alice/routines/plan.md',
 	pg_temp.wb_rparse('14770000-0000-4000-8000-0000000000e1', 'Plan', pg_temp.wb_every())))) \g /dev/null
@@ -185,7 +199,7 @@ begin
 	v := public.qorpera_describe_company_senses(v_run);
 	perform pg_temp.base_assert(v ->> 'schema' = 'qorpera.company-senses/v1' and v -> 'stops' = pg_temp.st_stops()
 		and jsonb_array_length(v -> 'agents') >= 3, 'the Co-Founder''s senses hold the stops: ' || v::text);
-	alter table public.qorpera_lost_handoffs rename to qorpera_lost_handoffs_away;
+	alter function public.qorpera_run_is_internal(uuid) rename to qorpera_run_is_internal_away;
 	v := public.qorpera_describe_company_senses(v_run);
 	perform pg_temp.base_assert(v -> 'stops' = 'null' and jsonb_array_length(v -> 'agents') >= 3,
 		'stops that cannot be read leave the other facts: ' || v::text);

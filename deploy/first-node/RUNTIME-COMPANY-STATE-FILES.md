@@ -1146,9 +1146,9 @@ bytes and at most 3,072 of its own (`truncated` when cut), or null when it could
 company conversations only, never the platform's own sessions, such as a stranger who tries finished work. `count` is the last 7 days, `before` the 7 days before those.
 - `refused` (at most 5): actions the review denied, by `agent`, `tool` and `rule`.
 - `failed` (at most 5): runs that ended as failed, by `agent` and `why` (the error's code).
-- `dropped` (at most 8): work closed in `qorpera_lost_handoffs` that somebody should see to, since the
-  Co-Founder's last completed routine run began: `agent`, `kind`, `from` (a coworker's message), `at`, and `why`:
-  `had_begun`, `tries_used`, `too_old`, `could_not_start`, or why the new start was refused. What a member stopped,
+- `dropped` (at most 8): what wakes an agent only once and whose run failed since the Co-Founder's last completed
+  routine run began: `agent`, `kind` (`coworker`, `worker-completion`, `machine-event`, `human-task`, `first-run`),
+  `from` (a coworker's message), `at` and `why` (the error's code). Nothing starts it again. What a member stopped,
   retried or discarded is left out.
 - `approvals`: `count` of approval cards nobody has answered in the agents' own threads, and the `oldest` three.
 

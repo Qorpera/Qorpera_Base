@@ -1937,19 +1937,11 @@ company-visible and answerable:
   message, the send and its receipt are unchanged, and there is no cap on
   chain depth or message count. A held note is shown up to 1600 bytes and is
   marked when cut.
-- Amendment 2026-12-31 (work whose run never began starts again; built, not live; migration `20261001503000`). A
-  coworker's message, a worker's result, a machine's report, an agent's first run and a person's finished task wake
-  an agent once. When that run fails for good before it began, the platform starts it again after 2 minutes, then 15
-  minutes, then 2 hours, on the same payer. A run has begun when the runtime has told the database that it is about to
-  ask the model (`runner_started` with a schema); it waits for the answer before it asks. What has begun, or cannot be
-  told, is never started again: the Co-Founder is told, looks at what is there and hands over the rest. When six of a
-  company's new starts in a row have not worked, one an hour is tried until one does. A member's Stop holds, also of
-  an earlier try, a paused company waits, a person's task starts again only while it stands as the change left it, and
-  nothing starts after seven days. Routines, events and workers keep their own rules. A check-in, a light ask and an
-  interface's question are not covered.
 - Amendment 2026-12-31 (the company sees what stopped it; built, not live; migration `20261001504000`). The
-  Co-Founder's senses hold `stops`: refused actions, failed runs, waiting approvals and work whose run was lost, with
-  last week's count beside this week's, in words from closed lists. A planning run changes the cause of the one that
+  Co-Founder's senses hold `stops`: refused actions, failed runs, waiting approvals and dropped work, with last
+  week's count beside this week's, in words from closed lists. Dropped is what wakes an agent only once and whose run
+  failed (a coworker's message, a worker's result, a machine's report, a first run, a person's finished task). The
+  platform does not start it again, for the run may have acted. A planning run changes the cause of the one that
   costs most, and sees from the count a week later whether that worked. A refusal stands: `stops` never grants an
   action or a way round one. A member's private conversation, the platform's own sessions and what a member stopped
   are left out.
