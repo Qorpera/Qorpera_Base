@@ -237,8 +237,13 @@ begin
 			or v_review.proposed_rule is not null then raise exception 'A block through Gmail: %', to_jsonb(v_review); end if;
 	end loop;
 	foreach v_block in array array['{"input":{"sender":"vera@example.org","unblock":true}}', '{"input":{"sender":"noise@ads.example"}}',
-		'{"input":{"sender":"not an address"}}']::jsonb[] loop
+		'{"input":{"sender":"not an address","unblock":true}}']::jsonb[] loop
 		perform pg_temp.wl_is((pg_temp.wl_block(v_block)).decision, 'allow', 'Gmail: ' || v_block::text);
+	end loop;
+	foreach v_block in array array['{"input":{"sender":"not an address"}}', '{"input":{"sender":"vera@example.org\n"}}', '{"input":{}}']::jsonb[] loop
+		v_review := pg_temp.wl_block(v_block);
+		if v_review.decision <> 'ask' or v_review.reason <> 'It could not be read whom this blocks, so a member decides. Noise.'
+			or v_review.proposed_rule is not null then raise exception 'A block nobody can read: %', to_jsonb(v_review); end if;
 	end loop;
 	perform pg_temp.wl_is((pg_temp.wl_block('{"input":{"sender":"vera@example.org"}}', 'deny')).decision, 'deny', 'a denied block stays one');
 	perform pg_temp.base_claims('authenticated', '92400000-0000-4000-8000-000000000001');

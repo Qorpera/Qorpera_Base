@@ -277,14 +277,14 @@ begin
 			and case asked.match_kind when 'address' then lower(letter.from_address) = asked.sender
 				else '@' || split_part(lower(letter.from_address), '@', 2) = asked.sender end);
 exception when invalid_parameter_value then
-	return false;
+	return null;
 end
 $$;
 revoke all on function public.qorpera_mail_sender_typed(uuid, text) from public, anon, authenticated, service_role;
 
 select pg_temp.website_letter_patch('public.qorpera_record_action_review(jsonb,jsonb)'::regprocedure,
 	$old$	v_retry boolean; v_company_before boolean;$old$,
-	$new$	v_retry boolean; v_company_before boolean; v_unchecked text[] := '{}'; v_block jsonb;$new$);
+	$new$	v_retry boolean; v_company_before boolean; v_unchecked text[] := '{}'; v_block jsonb; v_typed boolean;$new$);
 select pg_temp.website_letter_patch('public.qorpera_record_action_review(jsonb,jsonb)'::regprocedure,
 	$old$	if v_retry then v_decision := 'ask'; end if;$old$,
 	$new$	if v_retry then v_decision := 'ask'; end if;
@@ -305,11 +305,12 @@ select pg_temp.website_letter_patch('public.qorpera_record_action_review(jsonb,j
 	if p_review ->> 'tool' = 'gmail_block_sender' and v_decision <> 'deny' then
 		v_block := (p_review #>> '{action,arguments}')::jsonb;
 		v_block := coalesce(v_block -> 'input', v_block);
-		if v_block -> 'unblock' is distinct from 'true'::jsonb
-			and public.qorpera_mail_sender_typed(v_run.profile_id, v_block ->> 'sender') then
+		v_typed := public.qorpera_mail_sender_typed(v_run.profile_id, v_block ->> 'sender');
+		if v_block -> 'unblock' is distinct from 'true'::jsonb and v_typed is not false then
 			v_decision := 'ask';
-			p_review := jsonb_set(p_review, '{reason}', to_jsonb(left(
-				'Somebody typed this address into a form on a website, so it may belong to somebody else. A block would send that person''s own email to Trash, so a member decides. '
+			p_review := jsonb_set(p_review, '{reason}', to_jsonb(left(case when v_typed
+				then 'Somebody typed this address into a form on a website, so it may belong to somebody else. A block would send that person''s own email to Trash, so a member decides. '
+				else 'It could not be read whom this blocks, so a member decides. ' end
 				|| btrim(p_review ->> 'reason'), 500)));
 			p_review := jsonb_set(p_review, '{proposedRule}', 'null'::jsonb);
 		end if;
