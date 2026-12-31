@@ -122,6 +122,7 @@ export function joinFoundingPresence(
 	const lookups = new Map<string, Promise<Identity | undefined>>();
 	const lastState = new Map<string, number>();
 	const lastLive = new Map<string, number>();
+	const inbound = new Map<string, Promise<void>>();
 	const lifetime = new AbortController();
 	let reported = "";
 
@@ -350,9 +351,9 @@ export function joinFoundingPresence(
 			typeof signature !== "string"
 		)
 			return;
-		resolve([remote])
-			.then(async (who) => {
-				const person = who.get(remote);
+		const turn = (inbound.get(remote) ?? Promise.resolve())
+			.then(async () => {
+				const person = (await resolve([remote])).get(remote);
 				if (!person || number <= (lastLive.get(remote) ?? 0)) return;
 				const bytes = signedBytes(profileId, remote, number, "live", [at, text, caret, typing, own]);
 				if (!(await PresenceSignatures.verify(person.publicKey, bytes, signature))) return;
@@ -361,7 +362,11 @@ export function joinFoundingPresence(
 				capMap(lastLive, MAX_REPLAY_GUARD_CLIENTS);
 				listener.live({ clientId: remote, userId: person.userId, field: at, text, caret, typing, own });
 			})
-			.catch(() => undefined);
+			.catch(() => undefined)
+			.finally(() => {
+				if (inbound.get(remote) === turn) inbound.delete(remote);
+			});
+		inbound.set(remote, turn);
 	};
 
 	const retry = (failed: RealtimeChannel | undefined): void => {

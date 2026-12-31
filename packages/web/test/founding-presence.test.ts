@@ -280,6 +280,45 @@ describe("a founding table's live presence", () => {
 		]);
 	});
 
+	it("tells every box's words in the order they were sent, whichever is checked first, and holds nobody else back", async () => {
+		const hub = new Hub();
+		const annaTab = open(hub, anna);
+		const boTab = open(hub, bo);
+		const otherTab = open(hub, bo);
+		await until(() => last(annaTab.tabs)?.length === 2, "Anna to see both tabs");
+		const verify = PresenceSignatures.verify.bind(PresenceSignatures);
+		let letGo = (): void => {};
+		const held = new Promise<void>((resolve) => {
+			letGo = resolve;
+		});
+		const checks = vi.spyOn(PresenceSignatures, "verify").mockImplementation(async (key, bytes, signature) => {
+			const valid = await verify(key, bytes, signature);
+			if (new TextDecoder().decode(bytes).includes('"AB"')) await held;
+			return valid;
+		});
+		try {
+			boTab.handle.sendLive("vision", "A", 1, true, true);
+			boTab.handle.sendLive("vision", "AB", 2, true, true);
+			boTab.handle.sendLive("role", "Design", 6, true, true);
+			await until(() => checks.mock.calls.length >= 2, "the second words to be checked");
+			otherTab.handle.sendLive("name", "Bakery", 6, true, true);
+			await until(() => annaTab.lives.some((live) => live.text === "Bakery"), "the other tab's words");
+			await settle();
+			expect(annaTab.lives.map((live) => live.text)).toEqual(["A", "Bakery"]);
+			letGo();
+			await until(() => annaTab.lives.length === 4, "every box's words");
+			expect(annaTab.lives.map((live) => [live.field, live.text])).toEqual([
+				["vision", "A"],
+				["name", "Bakery"],
+				["vision", "AB"],
+				["role", "Design"],
+			]);
+		} finally {
+			letGo();
+			checks.mockRestore();
+		}
+	});
+
 	it("says a cloud without table presence is unavailable, and does not try again", async () => {
 		vi.useFakeTimers();
 		const hub = new Hub();
