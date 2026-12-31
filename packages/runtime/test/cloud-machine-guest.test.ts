@@ -1603,7 +1603,7 @@ describe("managed app supervision, rolling NDJSON logs, and crash summaries", ()
 		expect(frames.find((f) => f.id === "3")?.result).toEqual({ ok: true });
 	});
 
-	const listening = async () => {
+	const listening = async (ports: Partial<MachineGuestPorts> = {}) => {
 		const m = await machine();
 		await prepareMachineGuest(m.machineId, 1, m.ports);
 		await refreshMachineLease(900_000, m.ports);
@@ -1640,7 +1640,7 @@ describe("managed app supervision, rolling NDJSON logs, and crash summaries", ()
 			await whenRead(got.buffer);
 			return got;
 		});
-		const run = runMachineGuestDaemon(stdin, stdout, m.ports);
+		const run = runMachineGuestDaemon(stdin, stdout, { ...m.ports, ...ports });
 		return {
 			m,
 			line,
@@ -1749,6 +1749,54 @@ describe("managed app supervision, rolling NDJSON logs, and crash summaries", ()
 				await d.stop();
 			}
 		});
+
+	const questions = (d: Awaited<ReturnType<typeof listening>>, commandId: string) =>
+		d.m.system.mock.calls.filter(([, args]) => args[0] === "show" && args.some((arg) => arg.includes(commandId)))
+			.length;
+
+	it("says a command's end whose relay lives on after its line, without waiting for the poll", async () => {
+		const d = await listening();
+		const [command] = await d.start(1);
+		await d.seen(() => expect(d.frames("reply")).toHaveLength(1));
+		const before = questions(d, command);
+		const ask = d.m.system.getMockImplementation()!;
+		d.m.system.mockImplementation(async (executable, args) => {
+			if (questions(d, command) - before === 6) d.m.exit(command, 0);
+			return ask(executable, args);
+		});
+		try {
+			await d.line(command);
+			await d.seen(() => expect(d.frames("event")).toMatchObject([succeeded(command)]));
+			expect(questions(d, command) - before).toBe(6);
+		} finally {
+			await d.stop();
+		}
+	});
+
+	it("asks at most eight times, within about two seconds, after a line whose relay never ends", async () => {
+		const pauses: number[] = [];
+		const d = await listening({
+			sleep: async (ms) => {
+				pauses.push(ms);
+			},
+		});
+		const [command] = await d.start(1);
+		await d.seen(() => expect(d.frames("reply")).toHaveLength(1));
+		const before = questions(d, command);
+		try {
+			await d.line(command);
+			await d.seen(() => expect(questions(d, command) - before).toBe(8));
+			const [other] = await d.start(1);
+			await d.seen(() => expect(d.frames("reply")).toHaveLength(2));
+			await d.end(other);
+			await d.seen(() => expect(d.frames("event")).toMatchObject([succeeded(other)]));
+			expect(questions(d, command) - before).toBe(8);
+			expect(pauses).toEqual([...pauses].sort((a, b) => a - b));
+			expect(pauses.reduce((sum, ms) => sum + ms, 0)).toBeLessThanOrEqual(2100);
+		} finally {
+			await d.stop();
+		}
+	});
 
 	it("says a command's end at once behind more ended commands than one read holds", async () => {
 		const d = await listening();

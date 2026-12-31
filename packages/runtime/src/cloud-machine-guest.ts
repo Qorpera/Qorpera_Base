@@ -2098,6 +2098,7 @@ interface DaemonCtl {
 }
 
 const WAIT_STEPS = [20, 40, 80, 150, 250] as const;
+const END_CHECK_PAUSES = [25, 50, 100, 200, 350, 550, 750] as const;
 
 async function runOp(
 	op: string,
@@ -2218,15 +2219,16 @@ export async function runMachineGuestDaemon(
 			data: { state, exitCode },
 		});
 
-	const checkEnd = async (id: string, n: number): Promise<void> => {
-		for (let i = 0; i <= n && !closed; i++) {
+	const checkEnd = async (id: string): Promise<void> => {
+		for (let i = 0; i <= END_CHECK_PAUSES.length && !closed; i++) {
 			const r = await readMachineCommand(id, {}, p).catch(() => undefined);
 			if (!r) return;
 			if (TERMINAL.has(r.state)) {
 				emitEnd(id, r.state, r.exitCode);
 				return;
 			}
-			if (i < n) await sl(25);
+			const pause = END_CHECK_PAUSES[i];
+			if (pause !== undefined) await sl(pause);
 		}
 		if (!closed && wd.size < 64) {
 			wd.add(id);
@@ -2268,7 +2270,7 @@ export async function runMachineGuestDaemon(
 					ws.delete(cid);
 					for (const fn of s) fn();
 				}
-				if (wd.delete(cid)) void checkEnd(cid, 4);
+				if (wd.delete(cid)) void checkEnd(cid);
 				else {
 					unwatched.add(cid);
 					if (unwatched.size > 256) unwatched.delete(unwatched.values().next().value!);
@@ -2354,7 +2356,7 @@ export async function runMachineGuestDaemon(
 		watch: (id: string): void => {
 			if (closed || wd.size >= 64) return;
 			watchDir();
-			if (unwatched.delete(id)) void checkEnd(id, 4);
+			if (unwatched.delete(id)) void checkEnd(id);
 			else wd.add(id);
 			void readEnded();
 			arm();
