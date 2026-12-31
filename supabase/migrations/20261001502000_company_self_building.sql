@@ -1,5 +1,11 @@
 set local lock_timeout = '3s';
 
+do $$ begin
+	if (select count(*) from pg_attribute where (attrelid, attname) in (('public.qorpera_surfaces'::regclass, 'applies_directly'),
+		('public.qorpera_surface_sessions'::regclass, 'applies_directly'))) <> 2 then
+		raise exception '20261001502000 needs 20261001007000'; end if;
+end $$;
+
 create type public.qorpera_set_off as (cause text, parent_run_id uuid, said_yes boolean);
 
 create function public.qorpera_self_building_seq(p_environment_id uuid, p_at timestamptz)
@@ -69,7 +75,7 @@ declare
 	v_run public.qorpera_execution_runs%rowtype;
 	v_wake public.qorpera_wake_occurrences%rowtype;
 	v_message boolean; v_yes boolean; v_answer boolean; v_kickoff boolean;
-	v_parent uuid; v_who text;
+	v_parent uuid; v_who text; v_session public.qorpera_surface_sessions; v_set_off public.qorpera_set_off;
 	v_asked constant public.qorpera_set_off := row('asked', null, false)::public.qorpera_set_off;
 begin
 	select * into v_run from public.qorpera_execution_runs where id = p_run_id;
@@ -93,9 +99,6 @@ begin
 	from public.qorpera_runner_jobs as job left join public.qorpera_action_reviews as review on review.run_id = p_run_id and review.answer is not null
 	where job.id = v_run.job_id;
 	if v_answer then return row('answered', null, false)::public.qorpera_set_off; end if;
-	if v_wake.source_kind = 'surface-session' then
-		return public.qorpera_surface_session_set_off_by(v_wake.source_id);
-	end if;
 	if (v_wake.source_kind = 'worker-dispatch' and exists (select 1 from public.qorpera_coding_session_turns as turn
 			where turn.worker_id = v_wake.source_id and turn.occurrence_id = v_wake.id and turn.input_from = 'member'))
 		or (v_wake.source_kind = 'code-change' and exists (select 1 from public.qorpera_coding_session_turns as turn
@@ -104,6 +107,12 @@ begin
 		or (v_wake.source_kind = 'company-file' and exists (select 1 from public.qorpera_folder_commits as saved
 			where saved.id = any (public.qorpera_folder_file_wake_commits(v_wake)) and saved.actor_kind is distinct from 'staff_agent')) then
 		return v_asked;
+	end if;
+	v_session := public.qorpera_run_surface_session(p_run_id);
+	if v_session.is_internal and v_wake.source_kind <> 'surface-escalation' then return row('internal', null, false)::public.qorpera_set_off; end if;
+	if v_session.id is not null then
+		v_set_off := public.qorpera_surface_session_set_off_by(v_session.id);
+		return row(v_set_off.cause, v_set_off.parent_run_id, v_set_off.said_yes or v_yes)::public.qorpera_set_off;
 	end if;
 	if v_wake.source_kind = 'human-task' then
 		select case when mark.reason = 'overdue' then 'event' when saved.actor_kind = 'member' then 'answered' end,
@@ -159,7 +168,7 @@ returns text language sql immutable set search_path = '' as $$
 			'save_coding_value', 'send_coworker_message', 'send_mail', 'send_message', 'share_app', 'spawn_cross_surface_session',
 			'stage_surface_artifact', 'stage_surface_ops_action', 'stage_surface_patch', 'start_surface_session', 'steer_surface_session',
 			'subagent_cancel', 'subagent_spawn', 'subagent_status', 'subagent_wait', 'swarm_post_note', 'swarm_read_board', 'table_write',
-			'unpublish_site', 'update_memory', 'update_reading', 'update_skill', 'update_wall', 'verify_surface_session'
+			'unpublish_site', 'update_memory', 'update_reading', 'update_skill', 'update_wall', 'verify_surface_session', 'to_prove'
 			]) as known(word) where known.word = p_text), 'own tool')
 		when 'rule' then coalesce((select known.word from unnest(array['none', 'money', 'legal_terms', 'delete_outside', 'access_change',
 			'not_requested', 'unavailable']) as known(word) where known.word = p_text), 'other')
@@ -229,7 +238,7 @@ begin
 			and input.created_at >= p_from - interval '14 days' and input.created_at < p_from
 		union all
 		select message.created_at from public.qorpera_surfaces as surface
-		join public.qorpera_surface_sessions as session on session.surface_id = surface.id
+		join public.qorpera_surface_sessions as session on session.surface_id = surface.id and not session.is_internal
 		join public.qorpera_surface_session_messages as message on message.session_id = session.id
 		where surface.profile_id = p_profile_id and message.author_kind = 'member'
 			and message.created_at >= p_from - interval '14 days' and message.created_at < p_from) as spoken;
@@ -281,10 +290,13 @@ begin
 			and code.created_at >= p_from and code.created_at < p_to and worker.surface_session_id is null
 		union all
 		select 'interface', change.id, coalesce(change.published_at, change.resolved_at), (origin.o).cause,
-			(origin.o).parent_run_id, (origin.o).said_yes or (change.approved_by_user_id is not null
-				and not exists (select 1 from applied where applied.change_id = change.id))
+			(origin.o).parent_run_id, (origin.o).said_yes or exists (select 1 from public.qorpera_surface_explorations as choice
+				where choice.id = author.exploration_id and choice.chosen_session_id = author.id)
+				or (change.approved_by_user_id is not null and not (author.applies_directly and surface.applies_directly)
+					and not exists (select 1 from applied where applied.change_id = change.id))
 		from public.qorpera_surfaces as surface
 		join public.qorpera_surface_changes as change on change.surface_id = surface.id and change.status = 'merged'
+		join public.qorpera_surface_sessions as author on author.id = change.session_id and not author.is_internal
 		cross join lateral (select public.qorpera_surface_session_set_off_by(change.session_id) as o offset 0) as origin
 		where surface.profile_id = p_profile_id
 			and coalesce(change.published_at, change.resolved_at) >= p_from
@@ -310,8 +322,9 @@ begin
 	), traced as (
 		select item.kind, item.id, item.at, case coalesce(item.cause, begun.cause, 'asked')
 			when 'self' then case when item.said_yes or coalesce(begun.said_yes, false) then 'yes' else 'alone' end
-			else coalesce(item.cause, begun.cause, 'asked') end as cause
+			when 'internal' then 'asked' else coalesce(item.cause, begun.cause, 'asked') end as cause
 		from item left join begun on item.cause is null and begun.run_id = item.parent_run_id
+		where not exists (select 1 from reached where reached.cause = 'internal' and reached.run_id = item.parent_run_id)
 	), ran as materialized (
 		select work.status, work.last_error, traced.cause from traced join work on traced.kind = 'run' and work.id = traced.id
 	), result as (
@@ -324,7 +337,7 @@ begin
 			and input.created_at >= p_from and input.created_at < p_to
 		union all
 		select message.created_at, false from public.qorpera_surfaces as surface
-		join public.qorpera_surface_sessions as session on session.surface_id = surface.id
+		join public.qorpera_surface_sessions as session on session.surface_id = surface.id and not session.is_internal
 		join public.qorpera_surface_session_messages as message on message.session_id = session.id
 		where surface.profile_id = p_profile_id and message.author_kind = 'member'
 			and message.created_at >= p_from and message.created_at < p_to

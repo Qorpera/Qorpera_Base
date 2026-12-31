@@ -125,7 +125,9 @@ set +e
 	SRC=$(cd "$HERE/../../packages" && pwd)
 	install -d "$WORK/guest/contracts/src" "$WORK/guest/runtime/src"
 	cp "$SRC"/contracts/src/*.ts "$WORK/guest/contracts/src/"
-	cp "$SRC"/runtime/src/{cloud-coding-guest-agent,cloud-coding-error-code,cloud-folder-cache-dir}.ts "$WORK/guest/runtime/src/"
+	cp "$SRC"/runtime/src/{cloud-coding-guest-agent,cloud-coding-error-code,cloud-folder-cache-dir,cloud-coding-page-check-script}.ts \
+		"$WORK/guest/runtime/src/"
+	cp "$HERE/test/page-check-proof.mjs" "$WORK/guest/"
 	printf '{"name":"@qorpera/contracts","type":"module","exports":"./src/index.ts"}\n' >"$WORK/guest/contracts/package.json"
 	printf '{"type":"module"}\n' >"$WORK/guest/runtime/package.json"
 	lx file push -r "$WORK/guest" "$VM/root/" >/dev/null

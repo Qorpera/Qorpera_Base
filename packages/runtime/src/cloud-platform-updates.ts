@@ -728,6 +728,13 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		text: "Your agents, conversations and coding sessions now use GPT-6.3 Astra (gpt-6.3-astra) by default on OpenAI. Earlier Astra choices move to this model. Members can still choose GPT-6.2 Sol (gpt-6.2-sol) in a conversation or in Settings. Existing Sol choices stay in effect.",
 	},
 	{
+		id: "website-forms-arrive",
+		kind: "capability",
+		date: "2026-12-31",
+		title: "Forms on the company's website can write to its mailbox",
+		text: "A form on the company's website can now send what a visitor writes straight to the company's mailbox, where it is answered like an email. Until now nothing told a session that builds a website where a form should send, so a form from before this may say thank you and send nothing. Look once at every website that is live: have a session try each form, and rebuild those that reach nobody. The company needs a mailbox first and somebody who answers it: if it has none, tell an owner or admin once that they can add one in Inbox. Sessions are given the mailbox's address themselves. Nobody has checked who wrote such a letter, so your first email to its address waits for a member's yes.",
+	},
+	{
 		id: "missions-dag-and-cross-surface-swarms",
 		kind: "capability",
 		date: "2026-12-12",
@@ -740,6 +747,13 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		date: "2026-12-12",
 		title: "Website previews and production deployments",
 		text: "Give each website change a short name in the member’s language. Keep the same subject when revising a proposal and give alternatives distinct names. Preview builds the connected repository with the selected edits. Live now opens the public site and can show a rebuilt copy of a production revision that GitHub reported for that address. A pull request or push alone does not confirm deployment. Check the public site before saying a change is live.",
+	},
+	{
+		id: "pages-opened-before-done",
+		kind: "behaviour",
+		date: "2026-12-31",
+		title: "A website is opened in a browser when it is handed in",
+		text: "When a session hands in a website made of static files, Qorpera opens its pages in a browser, wide and on a phone. It looks for pages that stay empty, files and links that are not there, and scripts that stop with an error, and tells the session once. What remains stands as a remark in checksSummary in inspect_surface_session, also when no browser started; it fails nothing. It presses no button and sends no form, so ask the session to try those itself, and tell the member plainly what is still broken. A site with its own server is not opened.",
 	},
 	{
 		id: "background-agent-coordination",
@@ -770,11 +784,32 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		text: "Opus 5.6 takes the place of Opus 5.5 wherever a member picks Claude: conversations, coding, workers, Interface sessions, Scheduled Agents and routines. Choices of Opus 5.5 moved to it; Fable 5.2 is still there. Some Claude organisations do not allow Opus 5.6: it normally needs 30-day data retention, and on an Enterprise plan an admin must turn it on. When work stops for that, tell the member to ask the organisation's admin. Signing in again does not help, and Fable 5.2 needs the same retention.",
 	},
 	{
+		id: "agents-propose-prices",
+		kind: "behaviour",
+		date: "2026-12-31",
+		title: "Pages that sell come with a proposed price",
+		text: "When nobody has set a price, an Interface session on a website or app whose work waits for a member's yes now puts one it proposes on a page that sells something, and says in its summary that it is a proposal and what it rests on. A price, or a way of pricing, that a member, a file or the product catalog gives stays as it is. Everywhere else a missing price stays open: coding sessions outside an Interface, work that applies directly and the Product page. Show the member the proposal in one line, with your reason to keep or change it. After their yes, have the Product page take the price over, so that every page shows the same one.",
+	},
+	{
 		id: "silence-stops-nothing",
 		kind: "behaviour",
 		date: "2026-12-29",
 		title: "Silent founders no longer hold the company still",
 		text: "Founders are often away. What waits for them holds only the work that depends on it, and everything else goes on. A card or an open change with no answer for two working days no longer holds the company: go ahead with the direction you would recommend, tell the founders once which one and why, and leave the choice open to them. Never approve, discard or publish for them. The Day-0 launch is not repeated once the company has started. Look now at what has waited longest. Keep cofounder-pulse on: it is what wakes you when nobody writes.",
+	},
+	{
+		id: "free-places-are-filled",
+		kind: "behaviour",
+		date: "2026-12-31",
+		title: "Check-ins that say how much room the plan has",
+		text: "For some companies Qorpera now keeps the places of the owner's Claude plan filled. There cofounder-pulse also comes when a place is free, day and night, and says how many are free, what goes on and where finished work waits. Pick what must be true for the company to win and is not proven yet, one piece of work for each free place. Work you start beyond that waits in the queue. Leave a place empty when the next step waits for someone or the work would only look busy: you are asked again, later each time you start nothing. A check-in without that message works as before.",
+	},
+	{
+		id: "what-must-be-true",
+		kind: "capability",
+		date: "2026-12-31",
+		title: "One list of what must be true",
+		text: "When senses.toProve is there, the company has one short list: at most eight sentences that must be true for it to win and that nobody has shown yet. Keep it with to_prove. Work you start by yourself takes an entry (toProve in start_surface_session), and one session at a time holds it. When the session is done, a stranger who knows nothing of the work tries the thing itself, and only that proves an entry. You can also end one as false, or put it with the owner as one question. You never write proven. Other faults go in a drawer. Without senses.toProve nothing changes.",
 	},
 ]);
 

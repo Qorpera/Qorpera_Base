@@ -245,8 +245,8 @@ begin
 end $$;
 rollback to savepoint sb_member_save;
 
+create function pg_temp.sb_kind_of(p_kind text) returns jsonb language sql as $$ select pg_temp.sb_read() #> array['kinds', p_kind] $$;
 savepoint sb_people;
-create function pg_temp.sb_kind(p_kind text) returns jsonb language sql as $$ select pg_temp.sb_read() #> array['kinds', p_kind] $$;
 do $$
 declare
 	v_run constant uuid := (current_setting('qorpera_test.sb_bob')::jsonb ->> 'runId')::uuid;
@@ -255,38 +255,38 @@ declare
 	v_owner constant uuid := '92400000-0000-4000-8000-000000000001';
 	v_review uuid;
 begin
-	perform pg_temp.base_assert(pg_temp.sb_kind('interface') @> '{"nobodyInvolved":1,"aPersonSaidYes":0}', 'a scheduled change nobody approved: ' || pg_temp.sb_kind('interface')::text);
+	perform pg_temp.base_assert(pg_temp.sb_kind_of('interface') @> '{"nobodyInvolved":1,"aPersonSaidYes":0}', 'a scheduled change nobody approved: ' || pg_temp.sb_kind_of('interface')::text);
 	set local session_replication_role = replica;
 	update public.qorpera_surface_changes set approved_by_user_id = v_owner where id = v_change;
 	set local session_replication_role = origin;
-	perform pg_temp.base_assert(pg_temp.sb_kind('interface') @> '{"nobodyInvolved":0,"aPersonSaidYes":1}', 'a scheduled change a member approved: ' || pg_temp.sb_kind('interface')::text);
+	perform pg_temp.base_assert(pg_temp.sb_kind_of('interface') @> '{"nobodyInvolved":0,"aPersonSaidYes":1}', 'a scheduled change a member approved: ' || pg_temp.sb_kind_of('interface')::text);
 	set local session_replication_role = replica;
 	insert into public.qorpera_surface_jobs(profile_id, surface_id, session_id, kind, payload, requested_by_user_id)
 	select profile_id, surface_id, session_id, 'land_change', jsonb_build_object('changeIds', jsonb_build_array(id), 'directApply', true), v_owner
 	from public.qorpera_surface_changes where id = v_change;
 	set local session_replication_role = origin;
-	perform pg_temp.base_assert(pg_temp.sb_kind('interface') @> '{"nobodyInvolved":1,"aPersonSaidYes":0}', 'a change that went live by itself: ' || pg_temp.sb_kind('interface')::text);
+	perform pg_temp.base_assert(pg_temp.sb_kind_of('interface') @> '{"nobodyInvolved":1,"aPersonSaidYes":0}', 'a change that went live by itself: ' || pg_temp.sb_kind_of('interface')::text);
 
-	perform pg_temp.base_assert(pg_temp.sb_kind('files') @> '{"nobodyInvolved":2,"aPersonSaidYes":1,"answered":0}', 'files before: ' || pg_temp.sb_kind('files')::text);
+	perform pg_temp.base_assert(pg_temp.sb_kind_of('files') @> '{"nobodyInvolved":2,"aPersonSaidYes":1,"answered":0}', 'files before: ' || pg_temp.sb_kind_of('files')::text);
 	set local session_replication_role = replica;
 	update public.qorpera_action_reviews set consumed_run_id = v_run where run_id = v_run and answer = 'allow_once' returning id into v_review;
 	set local session_replication_role = origin;
-	perform pg_temp.base_assert(v_review is not null and pg_temp.sb_kind('files') @> '{"nobodyInvolved":0,"aPersonSaidYes":3}',
-		'a yes the run itself waited for, and what it handed on: ' || pg_temp.sb_kind('files')::text);
+	perform pg_temp.base_assert(v_review is not null and pg_temp.sb_kind_of('files') @> '{"nobodyInvolved":0,"aPersonSaidYes":3}',
+		'a yes the run itself waited for, and what it handed on: ' || pg_temp.sb_kind_of('files')::text);
 	set local session_replication_role = replica;
 	update public.qorpera_action_reviews set answer = 'deny', consumed_run_id = null, consumed_at = null, answered_at = created_at where id = v_review;
 	set local session_replication_role = origin;
-	perform pg_temp.base_assert(pg_temp.sb_kind('files') @> '{"nobodyInvolved":0,"aPersonSaidYes":0}', 'a member''s no counts as neither: ' || pg_temp.sb_kind('files')::text);
+	perform pg_temp.base_assert(pg_temp.sb_kind_of('files') @> '{"nobodyInvolved":0,"aPersonSaidYes":0}', 'a member''s no counts as neither: ' || pg_temp.sb_kind_of('files')::text);
 	set local session_replication_role = replica;
 	update public.qorpera_action_reviews set decision = 'deny', answer = null, answered_at = null, approver_scope = null, approver_user_id = null where id = v_review;
 	update public.qorpera_folder_commits set approver_user_id = v_owner where operation_key = 'sb-file-' || md5('Shop/plan.md');
 	set local session_replication_role = origin;
-	perform pg_temp.base_assert(pg_temp.sb_kind('files') @> '{"nobodyInvolved":1,"aPersonSaidYes":2}', 'a protected file a member approved: ' || pg_temp.sb_kind('files')::text);
+	perform pg_temp.base_assert(pg_temp.sb_kind_of('files') @> '{"nobodyInvolved":1,"aPersonSaidYes":2}', 'a protected file a member approved: ' || pg_temp.sb_kind_of('files')::text);
 	set local session_replication_role = replica;
 	update public.qorpera_session_inputs set body = body || '{"surface":"question","outcome":"answered"}'
 	where body ->> 'schema' = 'qorpera.interaction-answer/v1' and body ->> 'interactionId' = v_review::text;
 	set local session_replication_role = origin;
-	perform pg_temp.base_assert(pg_temp.sb_kind('files') @> '{"nobodyInvolved":1,"aPersonSaidYes":1,"answered":1}', 'work an answered question set off: ' || pg_temp.sb_kind('files')::text);
+	perform pg_temp.base_assert(pg_temp.sb_kind_of('files') @> '{"nobodyInvolved":1,"aPersonSaidYes":1,"answered":1}', 'work an answered question set off: ' || pg_temp.sb_kind_of('files')::text);
 end $$;
 do $$
 declare
@@ -299,10 +299,92 @@ begin
 		(select id from public.qorpera_folder_commits where operation_key = 'sb-member-save'), 'sb-finished', 'woken', id from public.qorpera_wake_occurrences where run_id = v_run;
 	update public.qorpera_wake_occurrences set source_kind = 'human-task', source_id = v_task, wake_kind = 'agent', routine_id = null, routine_version = null where run_id = v_run;
 	set local session_replication_role = origin;
-	perform pg_temp.base_assert(pg_temp.sb_kind('files') @> '{"nobodyInvolved":0,"aPersonSaidYes":0}' and (pg_temp.sb_kind('files') ->> 'answered')::integer >= 2,
-		'work a finished task set off counts as neither: ' || pg_temp.sb_kind('files')::text);
+	perform pg_temp.base_assert(pg_temp.sb_kind_of('files') @> '{"nobodyInvolved":0,"aPersonSaidYes":0}' and (pg_temp.sb_kind_of('files') ->> 'answered')::integer >= 2,
+		'work a finished task set off counts as neither: ' || pg_temp.sb_kind_of('files')::text);
 end $$;
 rollback to savepoint sb_people;
+
+savepoint sb_strangers;
+do $$
+declare
+	v_run constant uuid := (current_setting('qorpera_test.sb_bob')::jsonb ->> 'runId')::uuid;
+	v_tried constant uuid := '14740000-0000-4000-8000-000000000052';
+	v_stranger constant uuid := '19740000-0000-4000-8000-0000000000d1';
+	v_before jsonb := pg_temp.sb_read(); v jsonb;
+begin
+	set local session_replication_role = replica;
+	insert into public.qorpera_surface_sessions(id, profile_id, surface_id, title, prompt, origin_kind, origin_ref, state, is_internal, tries_session_id)
+	select v_stranger, profile_id, surface_id, 'A stranger tries it', 'Try it.', 'automation', '{}', 'completed', true, id from public.qorpera_surface_sessions where id = v_tried;
+	insert into public.qorpera_surface_changes(profile_id, surface_id, session_id, seq, title, status, resolved_at)
+	select profile_id, surface_id, v_stranger, 1, title, 'merged', clock_timestamp() from public.qorpera_surface_sessions where id = v_tried;
+	insert into public.qorpera_surface_session_messages(profile_id, session_id, author_kind, author_user_id, body)
+	values ('92400000-0000-4000-8000-000000000010', v_stranger, 'member', '92400000-0000-4000-8000-000000000001', 'It does not open.');
+	set local session_replication_role = origin;
+	v := pg_temp.sb_read();
+	perform pg_temp.base_assert(v -> 'results' = v_before -> 'results' and v -> 'people' = v_before -> 'people',
+		'what a stranger made or said counts: ' || (v -> 'results')::text || (v -> 'people')::text);
+	set local session_replication_role = replica;
+	update public.qorpera_wake_occurrences set source_kind = 'surface-session', source_id = v_stranger, wake_kind = 'agent', routine_id = null, routine_version = null
+	where run_id = v_run;
+	set local session_replication_role = origin;
+	perform pg_temp.base_assert((public.qorpera_run_set_off_by(v_run)).cause = 'internal', 'a stranger''s run is not known as one');
+	v := pg_temp.sb_read();
+	perform pg_temp.base_assert((v #>> '{results,nobodyInvolved}')::integer = (v_before #>> '{results,nobodyInvolved}')::integer - 3
+		and not (v -> 'runs') ? 'internal' and (v #> '{kinds,files}') ? 'nobodyInvolved'
+		and (select sum(value::integer) from jsonb_each_text(v #> '{kinds,files}')) = (select sum(value::integer) from jsonb_each_text(v_before #> '{kinds,files}')) - 1,
+		'what a stranger''s run saved or hired is a result, or what follows from one is the company''s own: ' || v::text);
+	set local session_replication_role = replica;
+	update public.qorpera_wake_occurrences set source_id = v_tried where run_id = v_run;
+	set local session_replication_role = origin;
+	perform pg_temp.base_assert((public.qorpera_run_set_off_by(v_run)).cause = 'self', 'the session it tried is no longer followed to its schedule');
+end $$;
+rollback to savepoint sb_strangers;
+
+savepoint sb_letters;
+do $$
+declare
+	v_run constant uuid := (current_setting('qorpera_test.sb_bob')::jsonb ->> 'runId')::uuid;
+	v_before constant jsonb := pg_temp.sb_read() -> 'kinds' -> 'files'; v jsonb;
+begin
+	set local session_replication_role = replica;
+	update public.qorpera_wake_occurrences set source_kind = 'event', payload = jsonb_build_object('hookId', extensions.gen_random_uuid(),
+		'firstDeliveryId', extensions.gen_random_uuid()) where run_id = v_run;
+	set local session_replication_role = origin;
+	v := pg_temp.sb_read() -> 'kinds' -> 'files';
+	perform pg_temp.base_assert((v_before ->> 'nobodyInvolved')::integer = 2 and v @> '{"nobodyInvolved":0,"aPersonSaidYes":0,"outside":3}'
+		and v -> 'asked' = v_before -> 'asked', 'what follows from a visitor''s letter is the company''s own: ' || v::text);
+end $$;
+rollback to savepoint sb_letters;
+
+savepoint sb_waits_for_a_yes;
+do $$
+declare
+	v_tried constant uuid := '14740000-0000-4000-8000-000000000052'; v_exploration uuid;
+	v_shop constant uuid := '14740000-0000-4000-8000-000000000040';
+begin
+	set local session_replication_role = replica;
+	update public.qorpera_surface_changes set approved_by_user_id = '92400000-0000-4000-8000-000000000001' where session_id = v_tried;
+	update public.qorpera_surfaces set applies_directly = true where id = v_shop;
+	update public.qorpera_surface_sessions set applies_directly = true where id = v_tried;
+	set local session_replication_role = origin;
+	perform pg_temp.base_assert(pg_temp.sb_kind_of('interface') @> '{"nobodyInvolved":1,"aPersonSaidYes":0}', 'work that waits for nobody: ' || pg_temp.sb_kind_of('interface')::text);
+	set local session_replication_role = replica;
+	update public.qorpera_surfaces set applies_directly = false where id = v_shop;
+	set local session_replication_role = origin;
+	perform pg_temp.base_assert(pg_temp.sb_kind_of('interface') @> '{"nobodyInvolved":0,"aPersonSaidYes":1}', 'an Interface that waits: ' || pg_temp.sb_kind_of('interface')::text);
+	set local session_replication_role = replica;
+	update public.qorpera_surfaces set applies_directly = true where id = v_shop;
+	update public.qorpera_surface_sessions set applies_directly = false where id = v_tried;
+	set local session_replication_role = origin;
+	perform pg_temp.base_assert(pg_temp.sb_kind_of('interface') @> '{"nobodyInvolved":0,"aPersonSaidYes":1}', 'a session that waits: ' || pg_temp.sb_kind_of('interface')::text);
+	set local session_replication_role = replica;
+	insert into public.qorpera_surface_explorations(profile_id, surface_id, title, owner_label, created_by_kind, status, chosen_session_id, resolved_at)
+	select profile_id, surface_id, title, 'Co-Founder', 'cofounder', 'chosen', id, clock_timestamp() from public.qorpera_surface_sessions where id = v_tried returning id into v_exploration;
+	update public.qorpera_surface_sessions set applies_directly = true, exploration_id = v_exploration where id = v_tried;
+	set local session_replication_role = origin;
+	perform pg_temp.base_assert(pg_temp.sb_kind_of('interface') @> '{"nobodyInvolved":0,"aPersonSaidYes":1}', 'a direction a member chose: ' || pg_temp.sb_kind_of('interface')::text);
+end $$;
+rollback to savepoint sb_waits_for_a_yes;
 
 
 savepoint sb_quiet;

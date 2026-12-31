@@ -90,8 +90,7 @@ export const COMPANY: Record<string, string> = {
 	"Add a message to send with the images.": "Skriv en besked, der kan sendes med billederne.",
 	"Could not check whether this group chat takes images. Try again.":
 		"Det kunne ikke tjekkes, om denne gruppechat tager imod billeder. Prøv igen.",
-	"Images are not supported in team rooms. Use Company File.":
-		"Billeder understøttes ikke i teamrum. Brug Virksomhedsfilen.",
+	"Images are not supported in team rooms.": "Billeder understøttes ikke i teamrum.",
 	"Select an active model account before sending.": "Vælg en aktiv modelkonto, før du sender.",
 	"Agents are paused for a moment while Qorpera updates. Try again shortly.":
 		"Agenterne holder en kort pause, mens Qorpera opdateres. Prøv igen om lidt.",

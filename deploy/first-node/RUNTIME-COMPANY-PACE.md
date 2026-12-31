@@ -124,7 +124,7 @@ member then approved that session, nothing woke it, so the next step waited unti
 | Rule | Why |
 |---|---|
 | A session the company started (`cofounder`, `automation`) becomes `completed`, and a change in it was approved and landed after the last check-in began | a member's yes landed it. Closing an empty session or the chat of an old one is no approval |
-| The interface waits for an approval (not `qorpera_surface_is_direct_apply`) | dashboards, custom tools and Studios land by themselves; following those would let the company wake itself without end |
+| The session's work waited for an approval, its own or its Interface's (`applies_directly` is false on one of them) | dashboards, custom tools and Studios land by themselves; following those would let the company wake itself without end |
 | The check-in is on and `idle`, and its next time is later than the new one | a member's switch and a missing login keep their meaning |
 | New time: 10 minutes from now, at least 30 minutes after the last check-in began | several approvals in one sitting become one check-in |
 | A row that is being claimed is skipped, and an error only warns | an approval never waits for this or fails because of it |
@@ -161,3 +161,89 @@ Presence is kept per account, not per company: a founder who uses the app for on
 
 Deploy: the migration alone, with any runtime. To turn this off, let `qorpera_surface_company_paused` ask
 `qorpera_company_execution_paused` only.
+
+## 7. The free places of a plan are filled (Surface-First companies)
+
+Status: source and SQL tests 1478 and 1479 (migration `20261001004000_fill_places.sql`). Not live. Off for every company.
+
+Step 2 of "Plans that add up". Step 1 (`RUNTIME-PLAN-ROOM.md`) reckons how many agents the owner's plan carries in the
+company: its places. In a named company the pass that starts Interface work also does this:
+
+| Part | Rule |
+|---|---|
+| Look | A place is free and no work waits for it: `cofounder-pulse` comes now. Its message says how many places are free, what goes on in the whole company and where finished work waits |
+| Gate | Work the company starts itself waits as `queued` until a place is free, oldest first: single sessions, mission tasks, Scheduled Agents, an agent's own follow-up. A company-wide check-in that is due waits too |
+| Never held back | A member's sessions and replies, what a member asks for in a chat, also as a mission and also its tasks that begin later, chats, and the reconciling of approved work |
+| In use | Interface sessions at work and every other run on that login in the company, chats and the check-in included. So members' work takes places from the company's own, and can bring the number above the room |
+
+The report a session sends when it ends wakes the Co-Founder as before. It takes the place the session left.
+
+### 7.1 Switch it on
+
+Needs step 1 for the company, with a share on a Claude plan, and some days of readings. The plan must be the one its owner
+put `cofounder-pulse` on (Scheduled Agents, "Claude"). Then, on the primary:
+
+```sql
+insert into public.qorpera_fill_places_companies(profile_id) values ('<company id>');
+select * from public.qorpera_filled_company('<company id>', now());
+```
+
+One row means it is on, with its places and how many are in use. No row means one of: the check-in is off or not on Claude;
+its owner has no share for this company on that login; the newest reckoning is older than six hours or knows no number.
+Without a row nothing is filled and nothing held back.
+
+Off again: delete the row. Held work starts at the next pass.
+
+The migration can go in with any runtime. The migrations `20261001001000`, `20261001002000` and `20261001003000` come first.
+
+### 7.2 What slows it down
+
+| Cause | Wait |
+|---|---|
+| The last look started something | 10 minutes after that look |
+| 1, 2, 3, 4 or more looks in a row that started nothing | 30 minutes, 1 hour, 2 hours, 4 hours |
+| 2, 3, 4, 5 or more failures in a row | 30 minutes, 1 hour, 2 hours, 4 hours after the last one, for looks and for held work |
+| Room 0: share, plan or model used up | until the plan has room, also for the check-in at 09:00 |
+| Paused, at rest (§6), no computer hours, login used up or signed out | no look |
+
+The first empty look is followed soon, because something may just have been about to finish. It stops at four hours because
+mail and answers come without telling this loop; an approval brings a check-in by itself (§5). A failure counts after the
+session's own retry, and only when the work was queued or running: a mission a member cancels is none. After the wait one piece of work goes first, and the next follows ten minutes later if that one has not
+failed. One session that ends well sets the failures back, one that starts sets the empty looks back.
+
+### 7.3 Finished work that waits
+
+An interface where `finished_limit` sessions (5) are ready with changes that wait for a member gets no new session. The
+directions of one exploration count as one. So do the tracks of a mission, once the mission is ready to approve, or has
+failed or lost a track and needs a member to retry or cancel it. While it runs nobody can approve its tracks, and holding
+its last task would hold the mission for good. A session already begun there may be revised. New work for it stays queued and
+starts when a member has answered. The founder has not decided the number:
+
+```sql
+update public.qorpera_fill_places_companies set finished_limit = 8 where profile_id = '<company id>';
+```
+
+### 7.4 Is it working?
+
+```sql
+select * from public.qorpera_places_in_use('<company id>', now() - interval '2 days', now(), interval '2 days');
+select resets_at, max(plan_used_percent) from public.qorpera_plan_rooms as room
+join public.qorpera_plan_shares as share on share.id = room.share_id
+where share.profile_id = '<company id>' group by resets_at order by resets_at;
+```
+
+The first only reads. `places` and `in_use` are averages over the stretch, `percent` is the part of the places in use. The
+last argument is the length of each row: one hour gives a row for each hour. `left_empty` is how many places stood empty
+because the last look started nothing within 15 minutes. So a low `percent` with a high `left_empty` means there was nothing
+worth doing, and with a low one that the loop is too slow, work fails or an area is full. `qorpera_fill_places_log` has every
+look, start, end and failure for 60 days.
+
+Step 2 works when `percent` is at least 80 over two days, or the rest is `left_empty`, and the plan lasts until its reset.
+
+### 7.5 Not covered
+
+* A ChatGPT plan is not filled. Work the company starts there is paid by the login of the member who founded it, which can
+  be another than the check-in's owner.
+* Routines, todo workers, and the runs in which an agent answers a report or a conversation take places and are not held
+  back by this.
+* The five-hour window of a plan is not part of the room. When it is full, work waits at the limit as before.

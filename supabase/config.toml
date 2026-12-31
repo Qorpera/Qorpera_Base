@@ -59,6 +59,9 @@ verify_jwt = false
 [functions.event-intake]
 verify_jwt = false
 
+[functions.website-letter]
+verify_jwt = false
+
 # Mail intake: public, for the mail provider's webhook (Resend), which it checks with the platform's signing
 # secret (Standard Webhooks). There is no JWT to check.
 [functions.mail-intake]

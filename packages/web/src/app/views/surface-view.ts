@@ -611,7 +611,7 @@ export class SurfaceView {
 			beforePublic: () => this.#publishBeforeLive(),
 			publicChanged: (isPublic) => {
 				const surface = this.surface;
-				if (!surface || this.#isLayered(surface)) return;
+				if (!surface || surface.autoPublishFixed || this.#isLayered(surface)) return;
 				if (isPublic) {
 					this.#autoPublishOffOwed.set(surface.id, { tries: 0, at: undefined });
 					return;
@@ -2238,17 +2238,19 @@ export class SurfaceView {
 									)
 								: null,
 						),
-						h(
-							"button",
-							{
-								type: "button",
-								class: "surface-publish-menu",
-								"aria-label": t("Publish options"),
-								"aria-haspopup": "menu",
-								"data-act": "publish-menu",
-							},
-							icon("chevron-down"),
-						),
+						surface.liveUrl || !surface.autoPublishFixed
+							? h(
+									"button",
+									{
+										type: "button",
+										class: "surface-publish-menu",
+										"aria-label": t("Publish options"),
+										"aria-haspopup": "menu",
+										"data-act": "publish-menu",
+									},
+									icon("chevron-down"),
+								)
+							: null,
 					),
 				);
 			}
@@ -3290,13 +3292,15 @@ export class SurfaceView {
 						select: () => window.open(url, "_blank", "noopener"),
 					});
 				}
-				items.push({
-					label: t("Auto-publish on Approve"),
-					hint: t("Approved changes go live without a separate Publish."),
-					checked: surface.autoPublish,
-					multiple: true,
-					select: () => void store.setAutoPublish(surface.id, !surface.autoPublish),
-				});
+				if (!surface.autoPublishFixed)
+					items.push({
+						label: t("Auto-publish on Approve"),
+						hint: t("Approved changes go live without a separate Publish."),
+						checked: surface.autoPublish,
+						multiple: true,
+						select: () => void store.setAutoPublish(surface.id, !surface.autoPublish),
+					});
+				if (!items.length) return;
 				openContextMenu({
 					label: t("Publish options"),
 					x: box.left,

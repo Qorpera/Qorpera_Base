@@ -16,7 +16,7 @@ export function sessionAttachmentProblem(files: readonly File[]): SessionAttachm
 }
 
 const PROBLEM_SENTENCES: Record<SessionAttachmentProblem, string> = {
-	type: "Messages support PNG, JPEG, GIF and WebP images. Upload other files through Company File.",
+	type: "Messages take PNG, JPEG, GIF and WebP images. Other files can't be attached.",
 	size: "Choose up to 5 images totaling no more than 8 MiB.",
 	empty: "Choose nonempty image files.",
 };

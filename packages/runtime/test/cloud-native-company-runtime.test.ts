@@ -4714,6 +4714,11 @@ describe("Gemini 4 Neon conversation runs", () => {
 		expect(completed[0]?.p_reply_text).not.toContain("Claude");
 	});
 
+	let websiteMailbox: string | undefined;
+	afterEach(() => {
+		websiteMailbox = undefined;
+	});
+
 	const INTERFACES = {
 		website: {
 			sourceKind: "code_repo",
@@ -4955,12 +4960,25 @@ describe("Gemini 4 Neon conversation runs", () => {
 						},
 					},
 				};
+			if (method === "qorpera_native_list_company_interfaces" && websiteMailbox)
+				return {
+					schema: "qorpera.company-interfaces/v1",
+					interfaces: [{ slug: surface.slug, title: "The page", kind: "website", sourceKind: surface.sourceKind }],
+				};
+			if (method === "qorpera_list_agent_event_hooks" && websiteMailbox) {
+				if (websiteMailbox === "unread") throw new Error("not now");
+				return {
+					schema: "qorpera.agent-event-hooks/v1",
+					hooks: [{ name: "mail-hej-holm", proof: "mail", status: "active", email: websiteMailbox }],
+				};
+			}
 			if (method === "qorpera_native_surface_read_session_turn")
 				return {
 					...ids,
 					surfaceSlug: surface.slug,
 					surfaceTitle: `The ${surface.slug} page`,
 					sourceKind: surface.sourceKind,
+					...(websiteMailbox ? { surfaceKind: "website" } : {}),
 					prompt: "Make it calmer.",
 					state: "running",
 					repositoryKey: repository ? `surfaces/${surface.slug}` : null,
@@ -5028,6 +5046,19 @@ describe("Gemini 4 Neon conversation runs", () => {
 			await expect(readFile(turn.f.evidence, "utf8")).rejects.toThrow();
 		},
 	);
+
+	it.each([
+		["hej.holm@mail.example.test", "/functions/v1/website-letter/hej.holm%40mail.example.test"],
+		["unread", "Whether this company has a mailbox could not be read now"],
+	])("tells a session that builds a website where a form can write (%s)", async (mailbox, told) => {
+		websiteMailbox = mailbox;
+		const turn = await interfaceTurn("website");
+		expect(turn.error).toBeUndefined();
+		expect(rpcCalls(turn.f, "qorpera_list_agent_event_hooks").map(([, args]) => args)).toEqual([
+			{ p_binding: turn.f.binding },
+		]);
+		expect(`${turn.boxes[0]?.options.systemNote}\n${turn.boxes[0]?.options.prompt}`).toContain(told);
+	});
 
 	it("corrects an Interface turn that ends without handing in, and fails it when it still does", async () => {
 		const turn = await interfaceTurn("a Studio", false);

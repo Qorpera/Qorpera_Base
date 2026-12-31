@@ -2953,6 +2953,29 @@ machine.
   (paused or not ready), 413 (over the hook's size limit or 256 KiB), 429
   (over the hook's minute or the company's hourly budget, with `Retry-After`),
   431 (headers too large) or 503 (switched off, or retry).
+- `website-letter` (20261001006000) — for forms on a company's website, from any
+  origin and without a key: `POST /functions/v1/website-letter/<mailbox address>`
+  with a form body or one flat JSON object with `email` (required), `name`,
+  `subject`, `message` and any other text fields, at most 32 KiB and no files.
+  It becomes an email in that mailbox through `qorpera_receive_website_letter`.
+  Answers 202 `{"received": true}` only when the letter is stored, or was
+  already that day; otherwise `{"received": false, "error"}` with 400, 404 (no
+  mailbox takes letters there: none, a paused one, one brought in from Google,
+  or an address with a +tag), 405, 408 (a slow body), 413, 415, 429 or 503. With
+  `qorpera_test` it asks the same questions, stores nothing and answers 200
+  `{"received": false, "test": true}` when the mailbox takes letters now. The
+  database limits letters by visitor, mailbox and company, apart from what
+  hooks and email may use; a letter that is refused counts nowhere. A mailbox
+  that has had its day's letters takes no more until midnight UTC, and the form
+  then has to show the email address. Nobody has checked the sender: the stored
+  message and its text begin with that, its SPF, DKIM and DMARC read
+  `unchecked`, and `qorpera_member_mail_threads` and `qorpera_member_mail_thread`
+  mark it `senderUnchecked: true`. The first email an agent sends to that
+  address, from a company mailbox or a connected Gmail, waits for a member, and
+  an agent's block of it is refused, or through Gmail asked of a member.
+  Characters nobody can see are taken out. A member
+  sees every letter at once; agents are woken by the first of an hour and get
+  the others together later.
 - `mail-intake` (20260928299650) — the mail provider's (Resend's) webhook for
   received email, not for clients: `POST /functions/v1/mail-intake`, signed
   with the platform's signing secret (Standard Webhooks). Answers 200 (every

@@ -348,6 +348,7 @@ export interface SurfaceSummary {
 	readonly pendingChangeCount: number;
 	readonly needsAttentionCount: number;
 	readonly directApply?: boolean;
+	readonly autoPublishFixed?: boolean;
 	readonly history?: SurfaceHistoryState | null;
 	readonly sortOrder: number;
 	readonly publishAsk?: SurfacePublishAsk | null;
@@ -1063,6 +1064,7 @@ export function parseSurfaceSummary(value: unknown, label = "surface"): SurfaceS
 			: parseSurfacePublishAsk(raw.publishAsk, `${label}.publishAsk`);
 	const publishBeingFixed = parseOptionalFlag(raw.publishBeingFixed, `${label}.publishBeingFixed`);
 	const directApply = parseOptionalFlag(raw.directApply, `${label}.directApply`);
+	const autoPublishFixed = parseOptionalFlag(raw.autoPublishFixed, `${label}.autoPublishFixed`);
 	const history =
 		raw.history === undefined
 			? undefined
@@ -1156,6 +1158,7 @@ export function parseSurfaceSummary(value: unknown, label = "surface"): SurfaceS
 		pendingChangeCount: parseInteger(raw.pendingChangeCount ?? 0, `${label}.pendingChangeCount`, 0, 100_000),
 		needsAttentionCount: parseInteger(raw.needsAttentionCount ?? 0, `${label}.needsAttentionCount`, 0, 100_000),
 		...(directApply !== undefined ? { directApply } : {}),
+		...(autoPublishFixed !== undefined ? { autoPublishFixed } : {}),
 		...(history !== undefined ? { history } : {}),
 		sortOrder: parseInteger(raw.sortOrder ?? 0, `${label}.sortOrder`, -10_000, 100_000),
 		...(publishAsk !== undefined ? { publishAsk } : {}),

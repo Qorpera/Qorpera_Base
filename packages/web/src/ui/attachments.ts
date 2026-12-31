@@ -139,7 +139,7 @@ export class AttachmentTray {
 /** Why the chosen files cannot go with a message, in the member's language. */
 export function attachmentProblemText(problem: SessionAttachmentProblem): string {
 	return problem === "type"
-		? t("Messages support PNG, JPEG, GIF and WebP images. Upload other files through Company File.")
+		? t("Messages take PNG, JPEG, GIF and WebP images. Other files can't be attached.")
 		: problem === "size"
 			? t("Choose up to 5 images totaling no more than 8 MiB.")
 			: t("Choose nonempty image files.");

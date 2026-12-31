@@ -174,6 +174,7 @@ export interface SurfaceSessionTurnInput {
 	readonly claimedPaths?: readonly string[] | null;
 	readonly siblingSessions?: readonly SurfaceSiblingSession[] | null;
 	readonly missionId?: string | null;
+	readonly appliesDirectly?: boolean;
 	readonly surfaceLessons?: readonly string[] | null;
 	readonly surfacePlaybookMarkdown?: string | null;
 	readonly companySkills?:
@@ -1555,6 +1556,7 @@ export async function runSurfaceSessionTurn(
 			claimedPaths: input.claimedPaths ?? null,
 			siblingSessions: input.siblingSessions ?? null,
 			missionId: input.missionId ?? null,
+			...(input.appliesDirectly === undefined ? {} : { appliesDirectly: input.appliesDirectly }),
 			surfaceLessons: input.surfaceLessons ?? null,
 			surfacePlaybookMarkdown: input.surfacePlaybookMarkdown ?? null,
 			companySkills: input.companySkills ?? null,
@@ -1817,6 +1819,7 @@ export async function runSurfaceSessionTurn(
 				claimedPaths: input.claimedPaths ?? null,
 				siblingSessions: input.siblingSessions ?? null,
 				missionId: input.missionId ?? null,
+				...(input.appliesDirectly === undefined ? {} : { appliesDirectly: input.appliesDirectly }),
 				surfaceLessons: input.surfaceLessons ?? null,
 				surfacePlaybookMarkdown: input.surfacePlaybookMarkdown ?? null,
 				companySkills: input.companySkills ?? null,

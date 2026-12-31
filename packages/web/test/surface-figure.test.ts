@@ -312,6 +312,25 @@ describe("a surface's figure in the rail", () => {
 		store.dispose();
 	});
 
+	it("offers no Auto-publish switch where approved work is always published", async () => {
+		const store = storeWith(
+			fakeClient({ listSurfaces: vi.fn(async () => [summary({ autoPublish: true, autoPublishFixed: true })]) }),
+		);
+		await store.load();
+		expect(store.state.surfaces[0]?.autoPublishFixed).toBe(true);
+		const rail = new SurfaceRail(store, COMPANY, new AbortController().signal);
+		document.body.append(rail.el);
+		rail.update("website");
+		rail.el
+			.querySelector('.rail-surface[data-surface-slug="website"]')!
+			.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 20, clientY: 20 }));
+		const menu = [...document.querySelectorAll(".context-menu-item")].map((item) => item.textContent ?? "");
+		expect(menu.length).toBeGreaterThan(0);
+		expect(menu.some((label) => label.includes("Auto-publish on Approve"))).toBe(false);
+		for (const node of document.body.querySelectorAll(".context-menu")) node.remove();
+		store.dispose();
+	});
+
 	it("opens the same menu from a long press, under the row from the keyboard, and leaves Shift+right-click to the browser", async () => {
 		const store = storeWith(fakeClient());
 		await store.load();

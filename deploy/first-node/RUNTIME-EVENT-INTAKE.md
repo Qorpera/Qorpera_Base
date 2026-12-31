@@ -139,7 +139,8 @@ writes nothing: no delivery, no counter.
 - **Per company:** `qorpera_event_intake_usage` counts stored deliveries (accepted or duplicate) and
   their stored bytes, body and headers, per UTC clock hour. A delivery is refused when the current
   and previous hour together would pass the budget in `qorpera_event_intake_settings` (default 2,000
-  deliveries and 64 MiB). The usage row is the only row a receive locks for update, briefly, and the
+  deliveries and 64 MiB). Hooks and mail are counted apart on that row (`deliveries` and `bytes`,
+  `mail_deliveries` and `mail_bytes`; 20261001009000), and each has the whole budget. The usage row is the only row a receive locks for update, briefly, and the
   public door waits at most 2 seconds for any lock. Deliveries and usage carry the company id without a foreign key,
   so a receive never waits for the company row (whose gc fence a company purge holds): deliveries go
   with the company through the hook, and usage rows, which hold only counts, expire within a day.
@@ -474,7 +475,7 @@ headers, and `automated`, true for an Auto-Submitted other than `no`, a bulk, li
 or a mailing list), the SPF, DKIM and DMARC results, the attachments' descriptions, then the text
 and HTML bodies, cut to 256 KiB (HTML first, `truncated`). Text the database cannot hold (NUL, half a
 surrogate pair) is cleaned first, and the recipient lists are bounded. The hook's minute and the company's
-hourly budget apply as to any delivery. Mail for an address with no live mailbox, for a paused mailbox, or
+hourly budget for mail apply. Mail for an address with no live mailbox, for a paused mailbox, or
 that the provider no longer has is dropped. The door answers the provider 200 when every recipient is
 settled, 429 with the longest `Retry-After` when a mailbox is over its limits, and 503 when mail is
 switched off or something failed, so the provider retries; a message the database calls malformed is
@@ -482,6 +483,22 @@ logged and settled with 200, since a retry would send the same message. Before r
 the function answers 405 for non-POST requests, 413 when the webhook body exceeds 64 KiB, 408 when
 reading the body times out or is aborted, 400 when the body stream fails, is not JSON, or lacks a
 valid message id, and 401 when the signature is missing, invalid, or stale.
+
+**The website door.** The Edge Function `website-letter` makes a form on a company's website an email in its
+mailbox. It is a function of its own, so a flooded form does not hold the workers that hooks need. Anyone can
+post to it, so `qorpera_receive_website_letter` counts letters in the database (`qorpera_website_letter_counts`,
+purged with the deliveries) by visitor, by mailbox and by company, and caps a company's letters at a small share
+of its hourly budget. A letter counts only when it is stored. Letters use nothing of that budget or of the
+mailbox's minute, so they never limit hooks or email. A visitor is an IPv4 address or an IPv6 /64 from
+`cf-connecting-ip`, with a higher cap for the /48; the database gets only a keyed hash of them that changes every
+day (HMAC-SHA-256 with the function's service key). The first few letters of an hour wake a listener, within a number for the whole company; the others get a
+later `verified_at`, at most one run's fill an hour, and `qorpera_event_listener_waiting` shows them from then on.
+Members see every letter at once, marked `senderUnchecked`. The delivery is marked `website_letter` and the
+received record `sender_unchecked`. `qorpera_record_action_review` turns an allowed `send_mail`,
+`gmail_send_message` or `gmail_send_draft` to such an address into a member's question, and
+`qorpera_send_agent_mail` refuses it without that yes, until the company has written to the address or a member
+has said yes to it before. An agent's block of the address
+is refused by `manage_mail`, and `gmail_block_sender` becomes a member's question too.
 
 **Agents.** A routine on a mailbox is an event routine on its hook: `{kind:"event", hookId}`, optionally
 `only: ["mail.received"]`. An agent makes one with `manage_routine`; an owner or admin gives a mailbox to an agent
@@ -562,7 +579,7 @@ October, for accounts the company owns).
   - `from` and `subject`: control characters become spaces, at most 998 characters, cut further to 2048 bytes of JSON;
   - `authentication-results`: the mail door's verdicts, `spf=… dkim=… dmarc=…`.
 
-  So the headers always fit their 8 KiB check. They count toward the company's hourly byte budget with the body
+  So the headers always fit their 8 KiB check. They count toward the company's hourly byte budget for mail with the body
   (contract item 3), and are cleared with the body after 7 days. Mail received before the migration keeps none.
 - **`find_mail`.** An agent searches its company's received mail (`qorpera_find_agent_mail`, through the run
   binding like `read_event`), with these filters:
@@ -955,8 +972,8 @@ anchor with master again (RUNTIME-RELEASE-TRAIN.md). After it is live:
   signed hook's sender id is always covered by the signature (W1b), so a replay cannot take a coming
   event's id either.
 - Limits bound storage: at most `per_minute × max_body_bytes` a minute per hook (30 MiB at the
-  maximums), the company's hourly budget across all its hooks (64 MiB by default), and the platform
-  switch. Refused requests write nothing.
+  maximums), the company's hourly budget across all its hooks and the same again across its mailboxes
+  (64 MiB each by default), and the platform switch. Refused requests write nothing.
 - A company being deleted stops receiving at once (`unknown`). The company purge removes its hooks and
   deliveries with the company (foreign keys cascade; test 730 runs the purge). Its usage rows hold
   only counts and expire within a day.
