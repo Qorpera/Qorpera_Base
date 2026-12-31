@@ -15,7 +15,7 @@ $$;
 
 do $$
 declare
-	v_tool uuid; v_other uuid; v_site uuid; v_open uuid; v_lease uuid; v_change uuid;
+	v_tool uuid; v_other uuid; v_site uuid; v_open uuid; v_lease uuid; v_change uuid; v_first uuid; v_base uuid; v_repair uuid;
 begin
 	update public.qorpera_surface_settings set enabled = true where singleton;
 
@@ -83,6 +83,32 @@ begin
 		'a landing that finds its reconciliation ready is queued again');
 	perform pg_temp.sr_binds('sr-too-late', 'website', 'page', 'acme/ten');
 	perform pg_temp.yo_is(not pg_temp.yo_live_after_landing(v_tool, v_open), 'and is not published once a website has joined');
+
+	v_tool := pg_temp.sr_binds('sr-omits', 'dashboard', 'chart', 'acme/eleven');
+	v_first := pg_temp.yo_starts(v_tool, 'Base');
+	v_lease := pg_temp.yo_runs(v_first);
+	v_base := pg_temp.yo_commits(v_first, v_lease, 'Base');
+	perform pg_temp.yo_ends(v_first, v_lease);
+	v_repair := pg_temp.yo_conflicts(v_tool, v_first, v_base);
+	v_open := pg_temp.yo_starts(v_tool, 'Omits');
+	update public.qorpera_surface_sessions set preview_base_change_ids = array[v_base] where id = v_open;
+	v_lease := pg_temp.yo_runs(v_open);
+	v_change := pg_temp.yo_commits(v_open, v_lease, 'Omits');
+	perform pg_temp.yo_ends(v_open, v_lease);
+	v_other := pg_temp.yo_conflicts(v_tool, v_open, v_change);
+	perform public.qorpera_record_surface_change((select session_id from public.qorpera_surface_reconciliations where id = v_repair),
+		'Base again', 'Base again', 'git_range', repeat('0', 40), repeat('6', 40), '{}'::uuid[], array['index.html'], null, null, true);
+	perform pg_temp.yo_is(pg_temp.yo_live_after_landing(v_tool, v_first), 'the base of a change lands by itself');
+	perform pg_temp.sr_binds('sr-joins', 'website', 'page', 'acme/eleven');
+	perform pg_temp.yo_as('authenticated');
+	perform public.qorpera_set_surface_auto_publish(v_tool, true);
+	perform pg_temp.yo_as('service_role');
+	perform public.qorpera_record_surface_change((select session_id from public.qorpera_surface_reconciliations where id = v_other),
+		'Without its base', 'Without its base', 'git_range', repeat('0', 40), repeat('8', 40), '{}'::uuid[], array['index.html'], null, null, true);
+	perform pg_temp.yo_is(exists (select 1 from public.qorpera_surface_jobs where session_id = v_open and status = 'queued'
+		and payload @> '{"autoPublish":true}' and not payload ? 'reconciliationId' and not payload ? 'directApply'),
+		'a landing without its omitted base carries the switch and says nothing of where it came from');
+	perform pg_temp.yo_is(not pg_temp.yo_live_after_landing(v_tool, v_open), 'and is not published, for nobody said yes to it');
 
 	v_tool := pg_temp.sr_binds('sr-alone', 'dashboard', 'chart', 'acme/eight');
 	v_open := pg_temp.yo_starts(v_tool, 'Alone');

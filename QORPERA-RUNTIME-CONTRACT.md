@@ -1256,13 +1256,15 @@ and `20261001010000`.
 3. **A shared repository waits as a whole.** An Interface that shares its
    repository with one that waits for a yes, waits too, whatever its subfolder,
    whichever came first, and also after the other is gone. A landing that was
-   queued before is not published when it lands after. Work from outside any
-   Interface is not covered yet. A plain coding session can land in the
-   repository when every Interface there has a subfolder, and a pull from GitHub
-   or a push over Git can move its main. That goes out with the next publish a
-   member approves. What a member approved for one Interface that waits goes out
-   with the next publish of another in the same repository, which does not name
-   it.
+   queued before is not published when it lands after. What a session made while
+   its Interface still applied directly is then not published by the
+   auto-publish switch either, even when a member approved it: a member
+   publishes it by hand. Work from outside any Interface is not covered yet. A
+   plain coding session can land in the repository when every Interface there
+   has a subfolder, and a pull from GitHub or a push over Git can move its main.
+   That goes out with the next publish a member approves. What a member approved
+   for one Interface that waits goes out with the next publish of another in the
+   same repository, which does not name it.
 
 ### 11.3 Content safety
 

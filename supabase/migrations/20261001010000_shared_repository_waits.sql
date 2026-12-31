@@ -118,10 +118,10 @@ declare
 			E'\t\t\tif (coalesce((v_job.payload ->> ''autoPublish'')::boolean, false)\n',
 $new$			if ((coalesce((v_job.payload ->> 'autoPublish')::boolean, false)
 						and not coalesce((v_job.payload ->> 'directApply')::boolean, false)
-						and not (v_job.payload ? 'reconciliationId' and exists (
+						and not exists (
 							select 1 from public.qorpera_surface_changes as change
 							join public.qorpera_surface_sessions as author on author.id = change.session_id
-							where change.id = any(v_change_ids) and author.applies_directly)))
+							where change.id = any(v_change_ids) and author.applies_directly))
 $new$],
 		array['public.qorpera_surface_complete_merge(uuid,text,text,text,uuid,text[],text,jsonb,uuid)',
 $old$				if v_rec.id is not null and v_rec.status in ('queued', 'running')
