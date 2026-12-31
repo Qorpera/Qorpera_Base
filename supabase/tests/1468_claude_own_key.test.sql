@@ -974,6 +974,7 @@ begin
 	perform pg_temp.base_assert(v_wake.run_id is distinct from (v_failed ->> 'runId')::uuid and v_wake.sponsor_binding_id = v_binding,
 		'M: a failed answer tried again stays on the plan: ' || to_jsonb(v_wake)::text);
 
+	update public.qorpera_session_models set updated_at = now() - interval '1 minute' where session_id = (pg_temp.cwf_run(v_talk)).session_id;
 	v := pg_temp.cis_host(v_talk, 'qorpera_native_surface_manage_automation', '{"p_action":"create","p_title":"Mondays","p_prompt":"Look at the numbers",
 		"p_schedule_summary":"Every hour"}');
 	v_row := pg_temp.cis_automation((v ->> 'id')::uuid);

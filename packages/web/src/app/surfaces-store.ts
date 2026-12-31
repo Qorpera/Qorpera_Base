@@ -168,6 +168,7 @@ export type SurfacesClient = Pick<
 			| "offerAutomation"
 			| "answerAutomationOffer"
 			| "setAutomationLogin"
+			| "followAutomationDefaults"
 			| "setSurfaceFigure"
 			| "surfaceSessionImages"
 			| "noteSurfaceSession"
@@ -7923,6 +7924,10 @@ export class SurfacesStore {
 					: error;
 			}),
 		);
+	}
+
+	async followAutomationDefaults(automationId: string): Promise<boolean> {
+		return this.#ownAutomation(automationId, (client) => client.followAutomationDefaults?.(automationId));
 	}
 
 	async #ownAutomation(

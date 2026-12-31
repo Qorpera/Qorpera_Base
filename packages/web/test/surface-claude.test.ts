@@ -644,11 +644,16 @@ describe("a scheduled agent on a Claude login", () => {
 			able: boolean | readonly AutomationLogin[] = true,
 			userId = id(1),
 			set = vi.fn(),
+			followAutomationDefaults = vi.fn(),
 		) {
 			const logins = typeof able === "boolean" ? (able ? (["claude", "chatgpt"] as const) : []) : able;
 			const automationLogins = vi.fn(async () => logins);
 			const store = storeWith(
-				fakeClient({ listAutomations: vi.fn(async () => [automation]), setAutomationLogin: set }),
+				fakeClient({
+					listAutomations: vi.fn(async () => [automation]),
+					setAutomationLogin: set,
+					followAutomationDefaults,
+				}),
 				{ automationLogins, userId },
 			);
 			cleanups.push(() => store.dispose());
@@ -669,6 +674,36 @@ describe("a scheduled agent on a Claude login", () => {
 			expect(set).toHaveBeenCalledWith(free.id, true);
 			expect(choice(f.el).textContent).toBe("Runs on your Claude login.");
 			expect(surfaceClaude(f.store.state.automations[0]!)?.own).toBe(true);
+		});
+
+		it("says what it runs on, and drops a choice made in a chat with one press", async () => {
+			const runs = (el: HTMLElement) => el.querySelector<HTMLElement>(".surface-schedule-runs")!;
+			const follow = vi.fn(async () => freeOn({ chosen: null }));
+			const f = await open(
+				freeOn({ chosen: { model: "claude-opus-5-6", effort: "high" } }),
+				[],
+				id(1),
+				vi.fn(),
+				follow,
+			);
+			expect(runs(f.el).hidden).toBe(false);
+			expect(runs(f.el).querySelector("p")!.textContent).toBe("Opus 5.6, High, chosen in a chat");
+			const button = runs(f.el).querySelector("button")!;
+			expect(button.textContent).toBe("Follow my settings");
+			button.click();
+			await settle();
+			expect(follow).toHaveBeenCalledWith(free.id);
+			expect(f.set).not.toHaveBeenCalled();
+			expect(runs(f.el).textContent).toBe("Follows your Default models");
+			expect(runs(f.el).querySelector("button")).toBeNull();
+			for (const more of [{}, { own: false, chosen: null }] satisfies Partial<SurfaceClaude>[]) {
+				document.body.replaceChildren();
+				expect(runs((await open(freeOn(more))).el).hidden).toBe(true);
+			}
+			document.body.replaceChildren();
+			setLanguagePreference("da");
+			const da = await open(freeOn({ chosen: { model: "claude-fable-5-2", effort: null } }));
+			expect(runs(da.el).textContent).toBe("Fable 5.2, valgt i en chatFølg mine indstillinger");
 		});
 
 		it("shows the choice to a member who just took over an automation nobody owned", async () => {

@@ -1,5 +1,6 @@
-import type { ApplySurfaceMigrationInput } from "@qorpera/cloud-client/surfaces";
+import { type ApplySurfaceMigrationInput, surfaceClaude } from "@qorpera/cloud-client/surfaces";
 import type { SurfaceAutomationSummary, SurfaceMigrationChecklist, SurfaceSummary } from "@qorpera/contracts";
+import { modelName } from "../../cloud/session-model.ts";
 import { claudeCosts } from "../../ui/claude-words.ts";
 import { SurfaceDialog } from "../../ui/dialog.ts";
 import { h, icon } from "../../ui/dom.ts";
@@ -15,6 +16,7 @@ import { nextRunWords, SCHEDULE_PRESETS, scheduleStored, scheduleWords, utcNote 
 import { automationClosedByClaude, automationOffForKey, automationOffOnKey, offKeyNote } from "../surface-claude.ts";
 import { type SurfaceKind, surfaceKindFigure, surfaceKindSubtitle } from "../surface-kinds.ts";
 import { type AutomationLogin, migrationPending, type SurfacesStore } from "../surfaces-store.ts";
+import { effortName } from "./composer-models.ts";
 import { createCodeSourceFields } from "./surface-repo-picker.ts";
 
 type AgentAction = ApplySurfaceMigrationInput["agentDecisions"][number]["action"];
@@ -719,6 +721,37 @@ export function openScheduleAgentSheet(
 		codesOnKey = value === true;
 		showKeyNote();
 	});
+	const runs = h("div", { class: "surface-schedule-runs", hidden: true });
+	const showRuns = () => {
+		const now = store.state.automations.find((item) => item.id === existing?.id) ?? existing;
+		const claude = now && surfaceClaude(now);
+		runs.hidden = !claude?.own || claude.chosen === undefined || targetSelect.value !== "";
+		if (runs.hidden || !existing || !claude) return;
+		const { chosen } = claude;
+		const follow = h("button", { type: "button", class: "btn btn-small" }, t("Follow my settings"));
+		follow.addEventListener("click", async () => {
+			if (follow.disabled) return;
+			follow.disabled = true;
+			status.textContent = "";
+			if (await store.followAutomationDefaults(existing.id)) {
+				showRuns();
+				return;
+			}
+			follow.disabled = false;
+			status.textContent = store.state.error ?? t("That didn't work. Try again.");
+		});
+		const line = !chosen
+			? t("Follows your Default models")
+			: chosen.effort
+				? t("{model}, {effort}, chosen in a chat", {
+						model: modelName(chosen.model),
+						effort: effortName(chosen.effort),
+					})
+				: t("{model}, chosen in a chat", { model: modelName(chosen.model) });
+		runs.replaceChildren(h("p", { role: "status" }, line), ...(chosen ? [follow] : []));
+	};
+	targetSelect.addEventListener("change", showRuns);
+	showRuns();
 	let canMove = false;
 	const showLogin = () => {
 		login.hidden = !canMove || targetSelect.value !== "";
@@ -735,6 +768,7 @@ export function openScheduleAgentSheet(
 					status.textContent = "";
 					if (await store.setAutomationLogin(existing.id, other)) {
 						login.replaceChildren(h("p", { role: "status" }, runsOn(other)));
+						showRuns();
 						return;
 					}
 					for (const item of buttons) item.disabled = false;
@@ -794,6 +828,7 @@ export function openScheduleAgentSheet(
 		),
 		h("label", { class: "surface-create-field" }, h("span", null, t("Where results go")), targetSelect),
 		login,
+		runs,
 		keyNote,
 		store.isLocalInteractive
 			? h(

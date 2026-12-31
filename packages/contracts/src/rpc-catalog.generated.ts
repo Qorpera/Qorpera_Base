@@ -9,10 +9,10 @@ export interface RpcCatalogEntry {
 }
 
 export const RPC_CATALOG_META = {
-	migrationCount: 1030,
+	migrationCount: 1031,
 	lastMigration: "20261001502000_company_self_building.sql",
-	migrationsSha256: "8a876b7d2d5515de7ef25a3665e53b0c1a9e17f66a24f033d5ef99086248f7e0",
-	rpcCount: 3430,
+	migrationsSha256: "b01fa24ff9c4147d345e03bd98934a666642250f50910cd246b3485889cbfbd1",
+	rpcCount: 3432,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -1512,6 +1512,7 @@ export const RPC_CATALOG = {
 	qorpera_folder_workers_company: { overloads: [{ r: ["p_environment_id"], o: ["p_limit"] }], roles: ["service_role"] },
 	qorpera_folder_workers_due: { overloads: [{ r: [], o: ["p_after_environment","p_limit"] }], roles: ["service_role"] },
 	qorpera_folder_write_read_set: { overloads: [{ r: ["p_environment_id","p_run_id","p_upserts","p_restamps","p_deletes"], o: [] }], roles: [] },
+	qorpera_follow_automation_defaults: { overloads: [{ r: ["p_automation_id"], o: [] }], roles: ["authenticated"] },
 	qorpera_founding_invitation_guard: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_founding_member_guard: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_founding_member_left: { overloads: [{ r: [], o: [] }], roles: [] },
@@ -2706,6 +2707,7 @@ export const RPC_CATALOG = {
 	qorpera_run_autonomous_authority: { overloads: [{ r: ["p_run"], o: [] }], roles: [] },
 	qorpera_run_binding_id: { overloads: [{ r: ["p_binding","p_key"], o: [] }], roles: [] },
 	qorpera_run_chain_stopped: { overloads: [{ r: ["p_run_id"], o: [] }], roles: [] },
+	qorpera_run_chosen_claude: { overloads: [{ r: ["p_run_id","p_payer"], o: [] }], roles: [] },
 	qorpera_run_claude_login: { overloads: [{ r: ["p_run"], o: [] }], roles: [] },
 	qorpera_run_company_numbers: { overloads: [{ r: ["p_environment_id","p_actor","p_question"], o: ["p_params"] }], roles: ["service_role"] },
 	qorpera_run_company_numbers_change: { overloads: [{ r: ["p_environment_id","p_actor","p_change"], o: ["p_params"] }], roles: ["service_role"] },
