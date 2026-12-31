@@ -1,5 +1,5 @@
 import { PresenceSignatures } from "@qorpera/cloud-client/presence-signatures";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { type Cloud, CloudRpcError } from "../src/cloud/client.ts";
 import {
 	type FoundingLive,
@@ -66,6 +66,7 @@ class Hub {
 	readonly sent: { event: string; payload: unknown }[] = [];
 	readonly calls: { name: string; args: Record<string, unknown> }[] = [];
 	refuseJoin = false;
+	lookup: Promise<void> | undefined;
 	/** A cloud without the calls answers every one as missing. */
 	missing = false;
 	syncAll() {
@@ -85,13 +86,15 @@ class Hub {
 				this.devices.set(client, { userId, publicKey: String(args.p_public_key) });
 				return { client_id: client, user_id: userId, public_key: args.p_public_key };
 			}
-			if (name === "qorpera_list_founding_presence")
+			if (name === "qorpera_list_founding_presence") {
+				await this.lookup;
 				return (args.p_client_ids as string[]).flatMap((client) => {
 					const device = this.devices.get(client);
 					return device && this.seats.has(device.userId)
 						? [{ client_id: client, user_id: device.userId, public_key: device.publicKey }]
 						: [];
 				});
+			}
 			if (name === "qorpera_unregister_founding_presence") {
 				if (this.devices.get(String(args.p_client_id))?.userId === userId)
 					this.devices.delete(String(args.p_client_id));
@@ -156,6 +159,28 @@ async function until(check: () => boolean, what: string): Promise<void> {
 }
 
 const last = <T>(list: T[]) => list[list.length - 1];
+
+function holdChecksOf(words: string) {
+	const verify = PresenceSignatures.verify.bind(PresenceSignatures);
+	let reached = false;
+	let letGo = (): void => {};
+	const held = new Promise<void>((resolve) => {
+		letGo = resolve;
+	});
+	const checks = vi.spyOn(PresenceSignatures, "verify").mockImplementation(async (key, bytes, signature) => {
+		const valid = await verify(key, bytes, signature);
+		if (new TextDecoder().decode(bytes).includes(JSON.stringify(words))) {
+			reached = true;
+			await held;
+		}
+		return valid;
+	});
+	onTestFinished(() => {
+		letGo();
+		checks.mockRestore();
+	});
+	return { reached: () => reached, letGo };
+}
 
 afterEach(async () => {
 	await Promise.all(handles.splice(0).map((handle) => handle.stop()));
@@ -279,6 +304,145 @@ describe("a founding table's live presence", () => {
 			["vision", 2, 2, true],
 			["role", 5000, 5000, false],
 		]);
+	});
+
+	it("tells every box's words in the order they were sent, whichever is checked first, and holds nobody else back", async () => {
+		const hub = new Hub();
+		const annaTab = open(hub, anna);
+		const boTab = open(hub, bo);
+		const otherTab = open(hub, bo);
+		await until(() => last(annaTab.tabs)?.length === 2, "Anna to see both tabs");
+		const second = holdChecksOf("AB");
+		boTab.handle.sendLive("vision", "A", 1, true, true);
+		boTab.handle.sendLive("vision", "AB", 2, true, true);
+		boTab.handle.sendLive("role", "Design", 6, true, true);
+		await until(() => second.reached() && annaTab.lives.length > 0, "the second words to be checked");
+		otherTab.handle.sendLive("name", "Bakery", 6, true, true);
+		await until(() => annaTab.lives.some((live) => live.text === "Bakery"), "the other tab's words");
+		await settle();
+		expect(annaTab.lives.map((live) => live.text)).toEqual(["A", "Bakery"]);
+		second.letGo();
+		await until(() => annaTab.lives.length === 4, "every box's words");
+		expect(annaTab.lives.map((live) => [live.field, live.text])).toEqual([
+			["vision", "A"],
+			["name", "Bakery"],
+			["vision", "AB"],
+			["role", "Design"],
+		]);
+	});
+
+	async function boIsLookedUpAgain() {
+		const hub = new Hub();
+		const annaTab = open(hub, anna);
+		const boTab = open(hub, bo);
+		await until(() => last(annaTab.tabs)?.length === 1 && last(boTab.tabs)?.length === 1, "both tabs");
+		await settle();
+		const boClient = last(annaTab.tabs)![0]!.clientId;
+		const asked = () =>
+			hub.calls.filter(
+				({ name, args }) =>
+					name === "qorpera_list_founding_presence" && (args.p_client_ids as string[]).includes(boClient),
+			).length;
+		const before = asked();
+		vi.setSystemTime(Date.now() + 61_000);
+		const send = async (messages: readonly [FoundingLive["field"], string][]) => {
+			const total = hub.sent.length + messages.length;
+			for (const [field, text] of messages) boTab.handle.sendLive(field, text, null, true, true);
+			await until(() => hub.sent.length === total, "Bo's words to be sent");
+		};
+		return { hub, annaTab, send, lookups: () => asked() - before };
+	}
+	const drafts = Array.from({ length: 60 }, (_, at): ["vision", string] => ["vision", `v${at + 1}`]);
+
+	it("asks a slow cloud once for all that waits, then tells only each box's newest words", async () => {
+		const { hub, annaTab, send, lookups } = await boIsLookedUpAgain();
+		let answer = (): void => {};
+		hub.lookup = new Promise((resolve) => {
+			answer = resolve;
+		});
+		await send([["name", "Bakery"], ...drafts, ["role", "Design"]]);
+		const genuine = hub.sent.find(({ payload }) => (payload as FoundingLive).text === "v60")!.payload;
+		const forged = { ...(genuine as Record<string, unknown>), sequence: 9_000, text: "forged" };
+		for (const channel of hub.channels) channel.live?.({ payload: forged });
+		await settle();
+		expect(annaTab.lives).toEqual([]);
+		answer();
+		await until(() => annaTab.lives.length >= 3, "every box's newest words");
+		await settle();
+		expect(annaTab.lives.map((live) => [live.field, live.text])).toEqual([
+			["name", "Bakery"],
+			["vision", "v60"],
+			["role", "Design"],
+		]);
+		expect(lookups()).toBe(1);
+	});
+
+	async function boFillsTheQueue(first: readonly [FoundingLive["field"], string][]) {
+		const { hub, annaTab, send } = await boIsLookedUpAgain();
+		let answer = (): void => {};
+		hub.lookup = new Promise((resolve) => {
+			answer = resolve;
+		});
+		await send([...first, ...drafts.slice(0, 31)]);
+		await settle();
+		const deliverAgain = (text: string, changes: Record<string, unknown> = {}) => {
+			const sent = hub.sent.find(({ payload }) => (payload as FoundingLive).text === text)!.payload;
+			const payload = { ...(sent as Record<string, unknown>), ...changes };
+			for (const channel of hub.channels) channel.live?.({ payload });
+		};
+		const told = async () => {
+			await settle();
+			expect(annaTab.lives).toEqual([]);
+			answer();
+			await until(() => annaTab.lives.length >= 2, "both boxes' newest words");
+			await settle();
+			return annaTab.lives.map((live) => [live.field, live.text]);
+		};
+		return { send, deliverAgain, told };
+	}
+
+	it("lets no forged message take the place of another box's real words when the queue is full", async () => {
+		const { send, deliverAgain, told } = await boFillsTheQueue([["name", "Bakery"]]);
+		const forged = holdChecksOf("forged");
+		deliverAgain("v31", { sequence: 9_000, field: "name", text: "forged" });
+		await until(forged.reached, "the forged words to be checked");
+		await send([["vision", "v32"]]);
+		await settle();
+		forged.letGo();
+		expect(await told()).toEqual([
+			["name", "Bakery"],
+			["vision", "v32"],
+		]);
+	});
+
+	it("keeps a box's newest words when an older real message of that box comes again and the queue is full", async () => {
+		const { deliverAgain, told } = await boFillsTheQueue([
+			["name", "Bak"],
+			["name", "Bakery"],
+		]);
+		deliverAgain("Bak");
+		expect(await told()).toEqual([
+			["name", "Bakery"],
+			["vision", "v31"],
+		]);
+	});
+
+	it("drops what waited for a lookup that failed, and asks again only for the next words", async () => {
+		const { hub, annaTab, send, lookups } = await boIsLookedUpAgain();
+		let fail = (): void => {};
+		hub.lookup = new Promise((_, reject) => {
+			fail = () => reject(new Error("The database did not answer"));
+		});
+		await send([["name", "Bakery"], ...drafts]);
+		fail();
+		await settle();
+		expect(lookups()).toBe(1);
+		hub.lookup = undefined;
+		await send([["vision", "after"]]);
+		await until(() => annaTab.lives.length > 0, "the next words");
+		await settle();
+		expect(annaTab.lives.map((live) => live.text)).toEqual(["after"]);
+		expect(lookups()).toBe(2);
 	});
 
 	it("says a cloud without table presence is unavailable, and does not try again", async () => {
