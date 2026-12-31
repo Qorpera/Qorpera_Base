@@ -2290,6 +2290,11 @@ export async function runMachineGuestDaemon(
 		}
 	};
 
+	const look = async (cid: string): Promise<void> => {
+		const r = await readMachineCommand(cid, {}, p);
+		if (TERMINAL.has(r.state) && wd.delete(cid)) emitEnd(cid, r.state, r.exitCode);
+	};
+
 	const arm = (): void => {
 		if (tm || closed || !wd.size) return;
 		tm = setInterval(() => {
@@ -2299,15 +2304,10 @@ export async function runMachineGuestDaemon(
 				return;
 			}
 			void readEnded();
-			for (const cid of [...wd]) {
-				void readMachineCommand(cid, {}, p)
-					.then((r) => {
-						if (TERMINAL.has(r.state) && wd.delete(cid)) emitEnd(cid, r.state, r.exitCode);
-					})
-					.catch(() => {
-						wd.delete(cid);
-					});
-			}
+			for (const cid of [...wd])
+				void look(cid).catch(() => {
+					wd.delete(cid);
+				});
 		}, 5000);
 		tm.unref();
 	};
@@ -2348,6 +2348,7 @@ export async function runMachineGuestDaemon(
 			wd.add(id);
 			watchDir();
 			void readEnded();
+			void look(id).catch(() => undefined);
 			arm();
 		},
 	};

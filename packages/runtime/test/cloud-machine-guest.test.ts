@@ -1603,77 +1603,141 @@ describe("managed app supervision, rolling NDJSON logs, and crash summaries", ()
 		expect(frames.find((f) => f.id === "3")?.result).toEqual({ ok: true });
 	});
 
-	it("says a command's end at once that is written while the ends before it are read", async () => {
+	const listening = async () => {
 		const m = await machine();
 		await prepareMachineGuest(m.machineId, 1, m.ports);
 		await refreshMachineLease(900_000, m.ports);
 		const bootId = await m.ports.bootId!();
-		const [first, second] = [await m.request("sleep 1"), await m.request("sleep 1")];
-		const ends = join(m.root, "run", "relays-ended.log");
-		const end = async (commandId: string) => {
-			m.exit(commandId, 0);
-			await appendFile(ends, `${bootId} ${commandId} 1234\n`);
-		};
+		const line = (commandId: string) =>
+			appendFile(join(m.root, "run", "relays-ended.log"), `${bootId} ${commandId} 1234\n`);
 		const stdin = new PassThrough();
 		const stdout = new PassThrough();
 		let said = "";
 		stdout.on("data", (chunk: Buffer) => {
 			said += chunk.toString("utf8");
 		});
-		const frames = () =>
+		const frames = (type: string) =>
 			said
 				.split("\n")
 				.slice(0, -1)
-				.map((line) => JSON.parse(line) as Record<string, unknown>);
+				.map((text) => JSON.parse(text) as Record<string, unknown>)
+				.filter((frame) => frame.type === type);
 		const realInterval = globalThis.setInterval;
 		const polls = vi
 			.spyOn(globalThis, "setInterval")
 			.mockImplementation(((work: () => void, ms?: number) =>
 				ms === 5000 ? setTimeout(() => undefined, 0) : realInterval(work, ms)) as typeof setInterval);
-		const run = runMachineGuestDaemon(stdin, stdout, m.ports);
-		for (const id of [first, second]) stdin.write(`${JSON.stringify({ id, op: "start", args: [id] })}\n`);
-		await vi.waitFor(() => expect(frames().filter((f) => f.type === "reply")).toHaveLength(2), { timeout: 10_000 });
-
-		let told = (): void => {};
-		const secondTold = new Promise<void>((resolve) => {
-			told = resolve;
-		});
-		const watcher = watch(join(m.root, "run"), (_event, name) => {
-			if (name === "after-second") told();
-		});
 		const probe = await open(join(m.root, "probe"), "a");
 		const handles = Object.getPrototypeOf(probe) as { read: (...args: unknown[]) => Promise<{ buffer: Buffer }> };
 		await probe.close();
 		const read = handles.read;
-		let held = false;
+		let whenRead = async (_text: Buffer): Promise<void> => undefined;
 		const reads = vi.spyOn(handles, "read").mockImplementation(async function (this: unknown, ...args) {
 			const got = await read.apply(this, args);
-			if (!held && got.buffer.includes(first)) {
-				held = true;
-				await end(second);
-				await writeFile(join(m.root, "run", "after-second"), "");
-				await secondTold;
-				await new Promise((resolve) => setImmediate(resolve));
-			}
+			await whenRead(got.buffer);
 			return got;
 		});
+		const run = runMachineGuestDaemon(stdin, stdout, m.ports);
+		return {
+			m,
+			line,
+			frames,
+			onRead: (work: (text: Buffer) => Promise<void>) => {
+				whenRead = work;
+			},
+			end: async (commandId: string) => {
+				m.exit(commandId, 0);
+				await line(commandId);
+			},
+			start: async (count: number) => {
+				const ids: string[] = [];
+				for (let n = 0; n < count; n++) ids.push(await m.request("sleep 1"));
+				for (const id of ids) stdin.write(`${JSON.stringify({ id, op: "start", args: [id] })}\n`);
+				return ids as [string, ...string[]];
+			},
+			seen: (check: () => void) => vi.waitFor(check, { timeout: 10_000 }),
+			stop: async () => {
+				reads.mockRestore();
+				polls.mockRestore();
+				stdin.end();
+				await expect(run).resolves.toBe(0);
+			},
+		};
+	};
+	const succeeded = (commandId: string) => ({
+		event: "command-ended",
+		commandId,
+		data: { state: "succeeded", exitCode: 0 },
+	});
+
+	it("says a command's end at once that is written while the ends before it are read", async () => {
+		const d = await listening();
+		const [first, second = ""] = await d.start(2);
+		await d.seen(() => expect(d.frames("reply")).toHaveLength(2));
+		let told = (): void => {};
+		const secondTold = new Promise<void>((resolve) => {
+			told = resolve;
+		});
+		const watcher = watch(join(d.m.root, "run"), (_event, name) => {
+			if (name === "after-second") told();
+		});
+		let held = false;
+		d.onRead(async (text) => {
+			if (held || !text.includes(first)) return;
+			held = true;
+			await d.end(second);
+			await writeFile(join(d.m.root, "run", "after-second"), "");
+			await secondTold;
+			await new Promise((resolve) => setImmediate(resolve));
+		});
 		try {
-			await end(first);
-			await vi.waitFor(
-				() =>
-					expect(frames().filter((f) => f.type === "event")).toMatchObject([
-						{ event: "command-ended", commandId: first, data: { state: "succeeded", exitCode: 0 } },
-						{ event: "command-ended", commandId: second, data: { state: "succeeded", exitCode: 0 } },
-					]),
-				{ timeout: 10_000 },
-			);
+			await d.end(first);
+			await d.seen(() => expect(d.frames("event")).toHaveLength(2));
+			for (const commandId of [first, second])
+				expect(d.frames("event")).toContainEqual(expect.objectContaining(succeeded(commandId)));
 		} finally {
-			reads.mockRestore();
-			polls.mockRestore();
 			watcher.close();
-			stdin.end();
+			await d.stop();
 		}
-		await expect(run).resolves.toBe(0);
+	});
+
+	it("says a command's end at once that is read before the command is watched", async () => {
+		const d = await listening();
+		const [first] = await d.start(1);
+		await d.seen(() => expect(d.frames("reply")).toHaveLength(1));
+		const later = randomUUID();
+		let readBy = (_commandId: string): void => {};
+		d.onRead(async (text) => {
+			for (const commandId of [quick, later]) if (commandId && text.includes(commandId)) readBy(commandId);
+		});
+		const isRead = (commandId: string) =>
+			new Promise<void>((resolve) => {
+				readBy = (seen) => {
+					if (seen === commandId) resolve();
+				};
+			});
+		const ask = d.m.system.getMockImplementation()!;
+		let quick = "";
+		d.m.system.mockImplementation(async (executable, args) => {
+			const answer = await ask(executable, args);
+			const unit = args.find((arg) => arg.startsWith("qorpera-machine-command-"));
+			if (args[0] !== "show" || quick || !unit || unit.includes(first)) return answer;
+			quick = unit.slice("qorpera-machine-command-".length, -".service".length);
+			for (const commandId of [quick, later]) {
+				const read = isRead(commandId);
+				await (commandId === quick ? d.end(commandId) : d.line(commandId));
+				await read;
+			}
+			return answer;
+		});
+		try {
+			const [command] = await d.start(1);
+			await d.seen(() => expect(d.frames("event")).toMatchObject([succeeded(command)]));
+			expect(quick).toBe(command);
+			expect(d.frames("reply").at(-1)).toMatchObject({ id: command, result: { state: "running" } });
+		} finally {
+			await d.stop();
+		}
 	});
 
 	it("refuses start in daemon mode when expectedBootId mismatches guest boot_id without writing inbox", async () => {
