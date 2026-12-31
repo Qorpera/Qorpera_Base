@@ -9,10 +9,10 @@ export interface RpcCatalogEntry {
 }
 
 export const RPC_CATALOG_META = {
-	migrationCount: 1022,
-	lastMigration: "20261001003000_plan_room.sql",
-	migrationsSha256: "8eb03c7ff6078b1187603fb0448ee8dcc54891dd9de758541e763b71f68cc0e1",
-	rpcCount: 3369,
+	migrationCount: 1023,
+	lastMigration: "20261001007000_yes_is_decided_once.sql",
+	migrationsSha256: "af4727d7c253a7b6743f4bdcdde728d4481f814ea8047ea4966bbb7ccafe31f3",
+	rpcCount: 3371,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -3128,6 +3128,7 @@ export const RPC_CATALOG = {
 	qorpera_surface_complete_session_turn: { overloads: [{ r: ["p_session_id","p_state"], o: ["p_reply_text","p_question","p_note_paths","p_branch_head_sha","p_lease_token"] }], roles: ["service_role"] },
 	qorpera_surface_completion_wake_ready: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_surface_continue_login: { overloads: [{ r: ["p_session","p_user_id"], o: [] }], roles: [] },
+	qorpera_surface_decide_yes: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_surface_deep_merge_jsonb: { overloads: [{ r: ["p_base","p_patch"], o: ["p_depth"] }], roles: [] },
 	qorpera_surface_default_branch_valid: { overloads: [{ r: ["p_branch"], o: [] }], roles: [] },
 	qorpera_surface_dependent_chain: { overloads: [{ r: ["p_surface_id","p_seed_change_ids"], o: [] }], roles: [] },
@@ -3222,6 +3223,7 @@ export const RPC_CATALOG = {
 	qorpera_surface_save_folder_snapshot: { overloads: [{ r: ["p_profile_id","p_surface_id","p_snapshot_id","p_folder_root","p_change_ids","p_files_before"], o: ["p_versions_after","p_after_content_sha256","p_files_after"] }], roles: ["service_role"] },
 	qorpera_surface_session_claude_payer_guard: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_surface_session_continue: { overloads: [{ r: ["p_session_id"], o: [] }], roles: ["authenticated"] },
+	qorpera_surface_session_decide_yes: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_surface_session_images: { overloads: [{ r: ["p_session_id"], o: [] }], roles: ["authenticated"] },
 	qorpera_surface_session_json: { overloads: [{ r: ["p_session"], o: [] }], roles: [] },
 	qorpera_surface_session_model_now: { overloads: [{ r: [], o: [] }], roles: [] },

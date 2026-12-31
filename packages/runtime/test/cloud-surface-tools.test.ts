@@ -3533,6 +3533,7 @@ describe("cloud surface runtime tools", () => {
 					sessionId,
 					surfaceSlug: "meditation-app",
 					surfaceTitle: "Meditationsapp",
+					appliesDirectly: true,
 					fullPrompt,
 					wholeTurnInput: turnInput,
 					memberImages: [
@@ -3621,6 +3622,7 @@ describe("cloud surface runtime tools", () => {
 								prompt: fullPrompt,
 								turnInput,
 								state: "running",
+								appliesDirectly: true,
 								repositoryKey: "surfaces/meditation-app",
 								folderRoot: null,
 								briefSummary: "Mobile meditation app.",
@@ -5189,7 +5191,20 @@ describe("cloud surface runtime tools", () => {
 			surfaceIcon: "figure:bars",
 			repositoryKey: "surfaces/server-analytics",
 			briefMarkdown: null,
+			appliesDirectly: true,
 		});
+		expect(
+			buildSurfaceTurnBrief({
+				sessionId,
+				surfaceSlug: "server-analytics",
+				surfaceTitle: "Server Analytics",
+				sourceKind: "code_repo",
+				surfaceKind: "dashboard",
+				repositoryKey: "surfaces/server-analytics",
+				briefMarkdown: null,
+				appliesDirectly: false,
+			}),
+		).toContain("## Surface Projection & Session Review");
 		expect(dashboardBrief).toContain("## Surface Projection & Direct Apply");
 		expect(dashboardBrief).toContain("apply automatically to the live interface");
 		expect(dashboardBrief).toContain("Back and Forward across versions");
