@@ -502,7 +502,10 @@ export class SharedCloudSecretBrokerCompanies implements CloudSecretBrokerCompan
 			},
 			upkeep: new CloudModelLoginUpkeep({
 				vault: modelLogins,
-				usage: { recheck: (signal) => usage.recheck(signal, entry.companyId) },
+				usage: {
+					recheck: (signal) => usage.recheck(signal, entry.companyId),
+					readPlan: (signal) => usage.readPlan(signal, entry.companyId),
+				},
 			}),
 			revocations: new CloudConnectorTokenRevocations({ authority, keyring: this.#keyring, revoker: this.#revoker }),
 			verifications: new CloudEventVerifications({ authority, keyring: this.#keyring }),
