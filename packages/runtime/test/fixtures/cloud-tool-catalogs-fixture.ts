@@ -42,6 +42,7 @@ import {
 	createStartSurfaceSessionTool,
 	createSteerSurfaceSessionTool,
 } from "../../src/cloud-surface-tools.ts";
+import { createToProveTool } from "../../src/cloud-to-prove.ts";
 import { nativeCompanyContextFixture } from "./native-company-context-fixture.ts";
 import { nativeToolAuthorityFixture } from "./native-tool-authority-fixture.ts";
 
@@ -156,6 +157,7 @@ export async function catalogs() {
 		createCancelSurfaceSessionTurnTool(standIn()),
 		createConfigureSurfaceRuntimeTool({ port: standIn() }),
 		createManageSurfaceAutomationTool(identity.companyId, standIn()),
+		createToProveTool({ binding, control: { call: async () => "" } }),
 		...cloudMissionTools({
 			binding,
 			companyId: identity.companyId,

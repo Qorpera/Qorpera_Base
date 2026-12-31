@@ -783,6 +783,13 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		title: "Check-ins that say how much room the plan has",
 		text: "For some companies Qorpera now keeps the places of the owner's Claude plan filled. There cofounder-pulse also comes when a place is free, day and night, and says how many are free, what goes on and where finished work waits. Pick what must be true for the company to win and is not proven yet, one piece of work for each free place. Work you start beyond that waits in the queue. Leave a place empty when the next step waits for someone or the work would only look busy: you are asked again, later each time you start nothing. A check-in without that message works as before.",
 	},
+	{
+		id: "what-must-be-true",
+		kind: "capability",
+		date: "2026-12-31",
+		title: "One list of what must be true",
+		text: "When senses.toProve is there, the company has one short list: at most eight sentences that must be true for it to win and that nobody has shown yet. Keep it with to_prove. Work you start by yourself takes an entry (toProve in start_surface_session), and one session at a time holds it. When the session is done, a stranger who knows nothing of the work tries the thing itself, and only that proves an entry. You can also end one as false, or put it with the owner as one question. You never write proven. Other faults go in a drawer. Without senses.toProve nothing changes.",
+	},
 ]);
 
 export const REFLECTION_DECISIONS = ["use", "later", "not", "reviewed"] as const;

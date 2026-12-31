@@ -2935,6 +2935,33 @@ up"). Migration `20261001004000`. Off for every company until an operator names 
    mission counts as one thing, once it is ready to approve or has failed. The number is
    `finished_limit`, and the founder has not decided it.
 
+2026-12-31 amendment, what must be true (step 3 of "Plans that add up", first version).
+Migration `20261001005000`. Off for every company until an operator sets
+`sentences_by` on its row in `qorpera_fill_places_companies`.
+
+1. **One list.** The company's aim and at most eight sentences that must be true for it
+   to win and that nobody has shown yet, each with what somebody does and sees when it
+   is. Only the Co-Founder's own company run writes it. Other faults go in a drawer.
+2. **One taker.** Work nobody asked for takes an entry, and one session at a time holds
+   it. What a member asks for takes none.
+3. **Three ends.** Proven, false, or with the owner; at most five wait for the owner. Only
+   a stranger proves, never an agent, also not on a member's word. The owner has no way to
+   say yes to an entry yet: until they do, it stays with them.
+4. **The stranger** is an internal session on the same Interface, paid by the login of
+   the session it tries. It is told the sentence and the commit and nothing of how it was
+   made. It can read the company folder, the maker's commits and notes included: only its
+   words forbid it. It has a machine of its own, gets no secret, reaches no company
+   database, writes in the company folder only under `code/`, and stages nothing. After a second no the
+   entry is free again, after two such rounds it is locked. A stranger nobody waits for is
+   usually stopped, and its answer never counts.
+5. **An entry is proven for the commit a stranger passed; the platform's clean move onto
+   newer work keeps it, untried.** The entry's note then says so. When a change of that
+   session otherwise comes, goes or gets another commit, the entry opens again. A stranger tries one version, never several to choose from. An agent cannot
+   go on with a session whose entry is locked, taken or off the list, and a turn stopped
+   halfway does not offer untried work as ready. A member may go on with any session.
+6. With `sentences_by` = `session` there is no common list, and each session writes its
+   own sentence once, before it hands in any work. Taking and strangers are the same.
+
 2026-10-01 amendment: a usage limit stops the run (founder decision, Sign in
 with ChatGPT choice 3). When the login paying for a run reaches its usage
 limit, that run fails and the member is told; it never moves to another login.

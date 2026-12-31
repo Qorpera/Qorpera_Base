@@ -39,6 +39,7 @@ import type {
 	SurfaceSessionOpenChange,
 } from "./cloud-surface-preview-overlay.ts";
 import type { CloudSurfaceToolsPort, SurfaceOpsActionToolPort, SurfacePatchToolPort } from "./cloud-surface-tools.ts";
+import { strangerBrief, type ToProveTurn, toProveSection } from "./cloud-to-prove.ts";
 import type { CloudVoiceChannel, CloudVoiceName } from "./cloud-voice-channel.ts";
 
 export interface SurfaceIdentityContext {
@@ -600,6 +601,7 @@ export interface SurfaceTurnBriefInput {
 	readonly claimedPaths?: readonly string[] | null;
 	readonly siblingSessions?: readonly SurfaceSiblingSession[] | null;
 	readonly missionId?: string | null;
+	readonly toProve?: ToProveTurn;
 	readonly reviewPolicy?: SurfaceReviewPolicy;
 	readonly surfaceLessons?: readonly string[] | null;
 	readonly surfacePlaybookMarkdown?: string | null;
@@ -673,6 +675,7 @@ export interface SurfaceCodingTurnBinding extends SurfaceTurnBriefInput {
 		identity: CloudNativeToolIdentity,
 	) => readonly CloudNativeTool[];
 	readonly getStagedNotePaths?: () => readonly string[];
+	readonly writeOwnSentence?: (says: string, shownWhen: string, signal: AbortSignal) => Promise<void>;
 }
 
 export const SURFACE_SESSION_REVIEW =
@@ -699,6 +702,7 @@ export const SURFACE_STAGED_CODING_INSTRUCTIONS =
 
 // WHY: Injects global company Identity assets, Surface domain taste (brief.md), Point-to-Change DOM context, and conflict paths directly into scoped coding turns.
 export function buildSurfaceTurnBrief(binding: SurfaceTurnBriefInput): string {
+	if (binding.toProve?.kind === "stranger") return strangerBrief(binding.toProve, binding.surfaceTitle);
 	const headerLines = [`# Surface Context: ${binding.surfaceTitle} (${binding.surfaceSlug})`];
 	const repositoryKey = binding.repositoryKey?.trim();
 	const repositorySubpath = binding.repositorySubpath?.trim().replace(/^\/+|\/+$/g, "");
@@ -1136,6 +1140,10 @@ export function buildSurfaceTurnBrief(binding: SurfaceTurnBriefInput): string {
 			}
 		}
 		sections.push(lines.join("\n"));
+	}
+
+	if (!binding.isInternalReconciliation && binding.toProve) {
+		sections.push(toProveSection(binding.toProve, effectiveSourceKind === "code_repo"));
 	}
 
 	if (!binding.isInternalReconciliation && binding.missionId) {

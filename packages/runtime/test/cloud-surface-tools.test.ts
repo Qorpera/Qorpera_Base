@@ -1322,7 +1322,7 @@ describe("cloud surface runtime tools", () => {
 
 	it("builds a high-signal Surface-First Co-Founder overlay (v23) with zero legacy hiring or doc-sprawl while preserving v21", () => {
 		expect(CLOUD_RUNTIME_HIRE_OVERLAY_VERSION).toBe("qorpera.hire-overlay/v21");
-		expect(CLOUD_RUNTIME_SURFACE_FIRST_OVERLAY_VERSION).toBe("qorpera.hire-overlay/v23");
+		expect(CLOUD_RUNTIME_SURFACE_FIRST_OVERLAY_VERSION).toBe("qorpera.hire-overlay/v24");
 
 		const surfaceHas = (tool: string) =>
 			new Set([

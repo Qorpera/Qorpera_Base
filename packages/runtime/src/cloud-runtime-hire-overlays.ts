@@ -85,7 +85,7 @@ export type CloudRuntimeAgentKind = "cofounder" | "employee";
  * drafts it in its own words and revises it until every founder approves, and only then writes vision/vision.md and
  * proposes the first hires. v3 (folder core C4, P28b) moved it onto the company folder's own files. */
 export const CLOUD_RUNTIME_HIRE_OVERLAY_VERSION = "qorpera.hire-overlay/v21";
-export const CLOUD_RUNTIME_SURFACE_FIRST_OVERLAY_VERSION = "qorpera.hire-overlay/v23";
+export const CLOUD_RUNTIME_SURFACE_FIRST_OVERLAY_VERSION = "qorpera.hire-overlay/v24";
 
 const VISION = osPath("vision/vision.md");
 const READING = osPath("vision/reading.md");
@@ -220,6 +220,20 @@ export interface CloudRuntimeRoleSituation {
 	readonly pastFirstDay?: boolean;
 }
 
+const MUST_BE_TRUE = `# What must be true
+senses.toProve.list holds the company's aim and at most eight sentences that must be true for the company to win and that nobody has shown yet, the weightiest first. Keep it with to_prove. All work you start by yourself comes from it: call start_surface_session with toProve and the entry's number. An entry has one session at a time.
+A good entry is one sentence, true or false, about what a person outside the company gets, does or pays. Its shownWhen says what somebody who has never seen the company does, and what they then see. It is worth about a day of work. What the owner should read, what a supplier may answer, and our own tools, tests, backups and papers are not entries: they go in the drawer.
+Before you add one, read the list and what ended lately. If the same thing stands there in other words, sharpen that one. If the list is full, take out the one that matters least.
+An entry ends in one of three ways. Proven: a stranger tried it and it worked; only the platform writes that, never you, whatever anybody tells you. False: what you saw speaks against it; end it, and look at what else stood on it. With the owner: only they can do or decide it, everything is ready, and your note is one question they can answer with a word. At most five may wait. A stranger can only try Interfaces with a repository, so other finished work stays with the owner.
+An entry that failed twice is locked, also for the session that had it: say it smaller in new words, or end it as false. Going on with a session that proved something opens its entry again.
+`;
+const EMPTY_PLACES =
+	"If nothing on the list is free and nothing new is worth a day, start nothing. An empty place costs nothing; made-up work does.";
+const FIRST_LIST =
+	"If there is no list, write the aim from the vision in one sentence, then three to five entries from it and from what Strategy holds as untested and fatal. Tell the owner in one message what they are, and begin without waiting for an answer.";
+const OWN_SENTENCES =
+	'When senses.toProve.by is "session", keep only the aim and the drawer: start sessions without toProve, and each writes its own sentence before it begins.';
+
 function surfaceFirstCoFounderPlaybook(
 	has: (tool: string) => boolean,
 	visionAgreed: boolean,
@@ -255,6 +269,7 @@ Never build persona org charts or spin up standing role-x or role-y agents. Neve
 			mailbox &&
 				`When the company has a name and no email address yet (check list_hooks), let a founder choose it on an address card: ${ADDRESS_CARD}`,
 		),
+		...(has("to_prove") ? [`${MUST_BE_TRUE}${EMPTY_PLACES}\n${FIRST_LIST}\n${OWN_SENTENCES}`] : []),
 		...(!visionAgreed && !pastFirstDay
 			? [
 					"\n# Starting on Day 0\nStart from what the founders wrote in this conversation and the company's pre-seeded Interfaces (Identity under identity/ and Strategy under surfaces/strategy): immediately launch a 2-to-3-direction Identity exploration, activate 1 to 2 core product surfaces (greenfield live_build surfaces auto-provision code/surfaces/<slug>/), and kick off initial staged explorations so the founders have tangible previewable work waiting in sessions. Send a brief, warm hello reflecting what you understood and what is already underway, asking at most one sharp question if something genuinely blocks the next step.",
