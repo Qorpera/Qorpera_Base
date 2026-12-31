@@ -25,9 +25,12 @@ Until all of it is there no mail goes out, and the platform and the person who i
 2. The function `profile-invitation-email`. On the platform's own servers it is added to the list of functions the host
    serves, and the host's check no longer expects it to be missing.
 3. The Vault entry `qorpera_project_url`: the project's `https://` address, or on the platform's own servers the stack's
-   gateway inside the machine, the entry the job of `mail-outbox` already reads. Plain `http://` is taken only for that
-   gateway (`qorpera_mail_function_address`), since the key goes with the call; any other plain address is refused.
-4. The Vault entry `qorpera_invitation_worker_key`: a secret key of the stack. This one last: from here on mails go out.
+   gateway inside the machine. One value serves every caller: the jobs of the runbooks, this mail, the mail about a login,
+   and the immediate calls of `mail-outbox` and `phone-call-dispatch`. Plain `http://` is taken only for that gateway
+   (`qorpera_function_address`), since a key goes with the call; any other plain address is refused.
+4. A look at the database's container, before the key: its `/etc/resolv.conf` has no `search` line, and from it the gateway's
+   name leads to the gateway's container.
+5. The Vault entry `qorpera_invitation_worker_key`: a secret key of the stack. This one last: from here on mails go out.
 
 Creating or rotating the worker key and entering it into Vault are production credential operations. Do not place those
 values in migrations, source control, logs, or desktop configuration.
@@ -42,10 +45,10 @@ hand, which the migration removes.
 
 - `qorpera_platform_mails` has one row for the invitation mail and one for the mail about a login (`LOGIN-MAIL.md`).
   `trouble` says what is in the way and `since` from when: `no_address`, `address_outside` (plain http to elsewhere),
-  `no_key`, or `not_taken` (the function was called and took nothing for three minutes: it is not there, not set up, or
+  `no_key`, `not_called` (the call itself failed with an error), or `not_taken` (the function was called and took nothing for three minutes: it is not there, not set up, or
   refuses the key). It is empty again when the function takes a mail. Each new trouble is one warning in the database's
   log, where the platform's other faults are.
-- The invitation's delivery is marked `failed`, at once when an address or a key is missing and within ten minutes when the
+- The invitation's delivery is marked `failed`, at once when an address or a key is missing or the call fails, and within ten minutes when the
   function does not answer. The app shows whoever manages members that the email did not go out, with **Copy link**, which
   gives the app's address: the invitation waits there for the invited email.
 - When the function takes a mail again, what was held goes out by itself if the invitation is open and younger than seven

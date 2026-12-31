@@ -11,7 +11,7 @@ export interface RpcCatalogEntry {
 export const RPC_CATALOG_META = {
 	migrationCount: 1035,
 	lastMigration: "20261001510000_mails_that_cannot_go_out_say_so.sql",
-	migrationsSha256: "57ee96558618c7fc52a69f5a8c3c3fa4ed1c67870b1b6fc0df1feb18c993c921",
+	migrationsSha256: "f04f56a6bd5e79a98e8c78b389b96e91dce09fe8227a792b571eb5671abd493d",
 	rpcCount: 3471,
 } as const;
 
@@ -1526,6 +1526,7 @@ export const RPC_CATALOG = {
 	qorpera_founding_member_left: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_founding_topic_profile: { overloads: [{ r: ["p_topic"], o: [] }], roles: ["authenticated","service_role"] },
 	qorpera_friend_pair: { overloads: [{ r: ["p_a","p_b"], o: [] }], roles: ["service_role"] },
+	qorpera_function_address: { overloads: [{ r: ["p_project_url","p_function"], o: [] }], roles: [] },
 	qorpera_gate_runtime_office_reset_phase: { overloads: [{ r: ["p_reset","p_phase"], o: [] }], roles: [] },
 	qorpera_gemini_coding_available: { overloads: [{ r: ["p_profile_id","p_user_id"], o: [] }], roles: [] },
 	qorpera_gemini_coding_selected: { overloads: [{ r: ["p_profile_id","p_user_id"], o: [] }], roles: [] },
@@ -1859,7 +1860,6 @@ export const RPC_CATALOG = {
 	qorpera_mail_delivery_headers: { overloads: [{ r: ["p_recipients","p_domain","p_local_part","p_message"], o: [] }], roles: [] },
 	qorpera_mail_display_name: { overloads: [{ r: ["p_name","p_fallback"], o: [] }], roles: [] },
 	qorpera_mail_domains_match: { overloads: [{ r: ["p_sender_address","p_target_address"], o: [] }], roles: [] },
-	qorpera_mail_function_address: { overloads: [{ r: ["p_project_url","p_function"], o: [] }], roles: [] },
 	qorpera_mail_function_took: { overloads: [{ r: ["p_mail"], o: [] }], roles: [] },
 	qorpera_mail_handle_reserved: { overloads: [{ r: ["p_handle"], o: [] }], roles: [] },
 	qorpera_mail_handle_state: { overloads: [{ r: ["p_profile_id","p_handle"], o: [] }], roles: [] },

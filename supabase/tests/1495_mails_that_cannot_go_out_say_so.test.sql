@@ -48,7 +48,7 @@ begin
 		('http://project.example.test', null), ('http://api-gw.example.test:8000', null), ('http://api-gw:8000@example.test', null), ('http://api-gw:8000/x', null),
 		('http://127.0.0.1.example.test', null), ('http://10.0.0.5:8000', null), ('http://gateway:8000', null), (E'http://api-gw:8000\nx', null), ('api-gw:8000', null), (null, null)
 	) as address(given, taken) loop
-		perform pg_temp.base_assert(public.qorpera_mail_function_address(v.given, 'x') is not distinct from v.taken, 'the key goes over plain http only inside the machine: ' || coalesce(v.given, 'nothing'));
+		perform pg_temp.base_assert(public.qorpera_function_address(v.given, 'x') is not distinct from v.taken, 'the key goes over plain http only inside the machine: ' || coalesce(v.given, 'nothing'));
 	end loop;
 	foreach v_role in array array['anon', 'authenticated', 'service_role', 'qorpera_secret_broker'] loop
 		foreach v_name in array array['qorpera_call_mail_function(text)', 'qorpera_hand_over_mails(text)', 'qorpera_note_mail_trouble(text,text)', 'qorpera_mail_function_took(text)',
@@ -120,9 +120,52 @@ end $$;
 rollback to savepoint nothing_set;
 
 do $$
+declare v_since timestamptz; v jsonb; v_call text := pg_get_functiondef('net.http_post(text,jsonb,jsonb,jsonb,integer)'::regprocedure);
 begin
+	perform pg_temp.out_secret('qorpera_project_url', 'http://api-gw:8000'); perform pg_temp.out_secret('qorpera_invitation_worker_key', 'made-up-key');
+	create or replace function net.http_post(url text, body jsonb default '{}', params jsonb default '{}', headers jsonb default '{}', timeout_milliseconds integer default 5000)
+	returns bigint language plpgsql as $f$ begin raise exception 'broken'; end $f$;
+	perform pg_temp.out_invite('first@example.test');
+	select since into v_since from public.qorpera_platform_mails where mail = 'invitation';
+	perform public.qorpera_invitation_mail_tick();
+	perform pg_temp.base_assert(pg_temp.out_trouble('invitation') = 'not_called' and pg_temp.out_state('first@example.test') like 'failed: Qorpera cannot%'
+		and v_since = (select since from public.qorpera_platform_mails where mail = 'invitation'), 'a call that fails with an error is told, once, and nobody waits for that mail');
+	perform set_config('qorpera.invitation_email_kicked', '', true);
+	v := pg_temp.cis_member(pg_temp.clp_owner(), format('select public.qorpera_retry_profile_invitation_delivery(%L, %L)', pg_temp.clp_company(),
+		(select id from public.qorpera_profile_invitations where email = 'first@example.test')));
+	perform pg_temp.base_assert(v ->> 'status' = 'failed', 'whoever asks for it again while the trouble stands is told so: ' || v::text);
+	execute v_call;
+	perform public.qorpera_invitation_mail_tick();
+	perform pg_temp.base_assert(cardinality(pg_temp.out_calls()) = 1 and pg_temp.out_claim() = '{first@example.test}' and pg_temp.out_trouble('invitation') is null, 'afterwards it goes out');
+end $$;
+rollback to savepoint nothing_set;
+
+do $$
+declare v_given text;
+begin
+	create temporary table mail_made(id integer);
+	create trigger mail_made after insert on pg_temp.mail_made for each row execute function public.qorpera_mail_outbox_kick();
+	create temporary table call_made(id integer);
+	create trigger call_made after insert on pg_temp.call_made for each row execute function public.qorpera_phone_call_dispatch_kick();
+	perform pg_temp.out_secret('qorpera_mail_outbox_key', 'mail-key'); perform pg_temp.out_secret('qorpera_phone_call_dispatch_key', 'phone-key');
+	foreach v_given in array array['http://api-gw:8000', 'https://project.example.test/', 'http://project.example.test'] loop
+		perform pg_temp.out_secret('qorpera_project_url', v_given);
+		perform set_config('qorpera.mail_outbox_kicked', '', true); perform set_config('qorpera.phone_call_dispatch_kicked', '', true);
+		insert into pg_temp.mail_made values (1); insert into pg_temp.call_made values (1);
+		perform pg_temp.base_assert(pg_temp.out_calls() = case when v_given = 'http://project.example.test' then '{}'::text[]
+			else array[rtrim(v_given, '/') || '/functions/v1/mail-outbox mail-key', rtrim(v_given, '/') || '/functions/v1/phone-call-dispatch phone-key'] end,
+			'the other two callers take the same addresses: ' || v_given);
+	end loop;
+end $$;
+rollback to savepoint nothing_set;
+
+do $$
+begin
+	perform pg_temp.out_secret('qorpera_project_url', 'http://api-gw:8000'); perform pg_temp.out_secret('qorpera_invitation_worker_key', 'made-up-key');
+	perform pg_temp.base_assert(not public.qorpera_login_mail_tick() and pg_temp.out_calls() = '{}' and pg_temp.out_trouble('login') is null,
+		'while its switch is off the mail about a login calls nobody, whatever is set');
+	perform pg_temp.out_secret('qorpera_invitation_worker_key', null);
 	update public.qorpera_login_mail_settings set enabled = true;
-	perform pg_temp.out_secret('qorpera_project_url', 'http://api-gw:8000');
 	perform pg_temp.base_assert(public.qorpera_login_mail_tick() and pg_temp.out_trouble('login') = 'no_key' and pg_temp.out_trouble('invitation') is null, 'the mail about a login says what it lacks too');
 	perform pg_temp.out_secret('qorpera_invitation_worker_key', 'made-up-key');
 	perform public.qorpera_login_mail_tick();

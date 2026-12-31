@@ -3,7 +3,7 @@ set local lock_timeout = '3s';
 create table public.qorpera_platform_mails (
 	mail text primary key check (mail in ('invitation', 'login')),
 	called_at timestamptz,
-	trouble text check (trouble in ('no_address', 'address_outside', 'no_key', 'not_taken')),
+	trouble text check (trouble in ('no_address', 'address_outside', 'no_key', 'not_called', 'not_taken')),
 	since timestamptz,
 	check ((trouble is null) = (since is null))
 );
@@ -14,9 +14,9 @@ comment on table public.qorpera_platform_mails is
 	'20261001510000: whether the platform''s own mails can be handed to their Edge Function. trouble is what stands in the way '
 	'since then, until the function takes a mail again. called_at is the first call that the function has not answered.';
 
-create function public.qorpera_mail_function_address(p_project_url text, p_function text)
+create function public.qorpera_function_address(p_project_url text, p_function text)
 returns text language sql immutable set search_path = '' as $$
-	-- WHY: the key goes with the call, so plain http is only for the stack's own gateway, whose name leads nowhere outside it.
+	-- WHY: a key goes with the call, so plain http is only for the stack's own gateway; INVITATION-EMAIL.md says what to look at first.
 	select rtrim(p_project_url, '/') || '/functions/v1/' || p_function
 	where p_project_url ~ '^(https://[^[:space:]]+|http://(api-gw|localhost|127\.0\.0\.1)(:[0-9]{1,5})?/*)$'
 $$;
@@ -36,15 +36,14 @@ begin
 	execute 'select (select decrypted_secret from vault.decrypted_secrets where name = ''qorpera_project_url'' limit 1),
 		(select decrypted_secret from vault.decrypted_secrets where name = ''qorpera_invitation_worker_key'' limit 1)' into v_url, v_key;
 	if nullif(btrim(v_url), '') is null then return 'no_address'; end if;
-	v_address := public.qorpera_mail_function_address(v_url, case p_mail when 'login' then 'login-mail' else 'profile-invitation-email' end);
+	v_address := public.qorpera_function_address(v_url, case p_mail when 'login' then 'login-mail' else 'profile-invitation-email' end);
 	if v_address is null then return 'address_outside'; end if;
 	if nullif(btrim(v_key), '') is null then return 'no_key'; end if;
 	execute 'select net.http_post(url := $1, body := ''{}''::jsonb, headers := $2, timeout_milliseconds := 60000)'
 	using v_address, jsonb_build_object('content-type', 'application/json', 'apikey', v_key);
 	return null;
 exception when others then
-	raise warning '20261001510000: the function for % mails was not called: %', p_mail, sqlstate;
-	return 'no_sender';
+	return 'not_called';
 end $$;
 
 create function public.qorpera_note_mail_trouble(p_mail text, p_trouble text)
@@ -159,6 +158,14 @@ begin
 			raise exception '20261001510000 anchor differs in %', v_edit.function; end if;
 		execute replace(v_definition, v_edit.old, v_edit.new);
 	end loop;
+	for v_edit in select * from (values ('public.qorpera_mail_outbox_kick()'::regprocedure, 'mail-outbox'),
+		('public.qorpera_phone_call_dispatch_kick()'::regprocedure, 'phone-call-dispatch')) as edit(function, name) loop
+		v_definition := pg_get_functiondef(v_edit.function);
+		if strpos(v_definition, 'v_url like ''https://%'' then') = 0 or strpos(v_definition, 'rtrim(v_url, ''/'') || ''/functions/v1/' || v_edit.name || '''') = 0 then
+			raise exception '20261001510000 anchor differs in %', v_edit.function; end if;
+		execute replace(replace(v_definition, 'v_url like ''https://%'' then', format('public.qorpera_function_address(v_url, %L) is not null then', v_edit.name)),
+			'rtrim(v_url, ''/'') || ''/functions/v1/' || v_edit.name || '''', format('public.qorpera_function_address(v_url, %L)', v_edit.name));
+	end loop;
 	v_definition := pg_get_functiondef('public.qorpera_login_mail_tick()'::regprocedure);
 	if v_definition !~ '\n\tif to_regprocedure\(''net\.http_post.*\n\treturn true;\nend ' then
 		raise exception '20261001510000 qorpera_login_mail_tick changed'; end if;
@@ -170,7 +177,7 @@ end $patch$;
 do $$
 declare v_function regprocedure;
 begin
-	foreach v_function in array array['public.qorpera_mail_function_address(text,text)', 'public.qorpera_mail_not_handed_over()',
+	foreach v_function in array array['public.qorpera_function_address(text,text)', 'public.qorpera_mail_not_handed_over()',
 		'public.qorpera_call_mail_function(text)', 'public.qorpera_note_mail_trouble(text,text)', 'public.qorpera_mail_function_took(text)',
 		'public.qorpera_hand_over_mails(text)', 'public.qorpera_invitation_mail_tick()', 'public.qorpera_requeue_held_invitation_mails()']::regprocedure[] loop
 		execute format('revoke all on function %s from public, anon, authenticated, service_role', v_function);

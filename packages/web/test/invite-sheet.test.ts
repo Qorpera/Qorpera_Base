@@ -124,22 +124,27 @@ describe("the company's invite sheet", () => {
 		const writeText = vi.fn<(text: string) => Promise<void>>(async () => {});
 		Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
 		cleanup.push(() => Reflect.deleteProperty(navigator, "clipboard"));
-		sheet([failed("out@example.invalid", "failed"), failed("in@example.invalid", "pending")]);
+		sheet([
+			failed("out@example.invalid", "failed"),
+			failed("in@example.invalid", "pending"),
+			failed(mads.email, "failed"),
+		]);
 		await settle();
+		expect(people()[0]).toEqual(["Mads", "The email did not go out.", ["Spectator"]]);
 		expect(people().slice(-2)).toEqual([
 			["out@example.invalid", "The email did not go out.", []],
 			["in@example.invalid", "Follows the chats. No subscription.", []],
 		]);
 		const copy = [...root()!.querySelectorAll("button")].filter((button) => button.textContent === "Copy link");
-		expect(copy).toHaveLength(1);
-		copy[0]!.click();
+		expect(copy).toHaveLength(2);
+		copy[1]!.click();
 		await settle();
 		const link = `${location.origin}${location.pathname}`;
 		const what = "Send them the link: they sign in as out@example.invalid and find the invitation.";
 		expect(writeText).toHaveBeenCalledWith(link);
 		expect(root()?.querySelector("[role=alert]")?.textContent).toBe(`The link is copied. ${what}`);
 		writeText.mockRejectedValueOnce(new Error("refused"));
-		[...root()!.querySelectorAll("button")].find((button) => button.textContent === "Copy link")!.click();
+		[...root()!.querySelectorAll("button")].filter((button) => button.textContent === "Copy link")[1]!.click();
 		await settle();
 		expect(root()?.querySelector("[role=alert]")?.textContent).toBe(`${what} ${link}`);
 	});
