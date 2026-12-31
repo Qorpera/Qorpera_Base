@@ -11,8 +11,8 @@ export interface RpcCatalogEntry {
 export const RPC_CATALOG_META = {
 	migrationCount: 1023,
 	lastMigration: "20261001006000_website_letters.sql",
-	migrationsSha256: "40b8b269aad644f44ec2a5daec8321340936fec9bc82549473eba6aae65fbd99",
-	rpcCount: 3374,
+	migrationsSha256: "d3c19bca8808505f4471ece2cbcc46db255d9830b62a96823eaf6d96f2a39cac",
+	rpcCount: 3375,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -2419,7 +2419,7 @@ export const RPC_CATALOG = {
 	qorpera_read_works_for: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: ["authenticated","service_role"] },
 	qorpera_receive_event: { overloads: [{ r: ["p_address","p_content_type","p_headers","p_body_base64"], o: [] }], roles: ["service_role"] },
 	qorpera_receive_mail: { overloads: [{ r: ["p_email_id","p_recipients","p_message"], o: [] }], roles: ["service_role"] },
-	qorpera_receive_website_letter: { overloads: [{ r: ["p_letter_id","p_mailbox","p_network","p_message"], o: ["p_trial"] }], roles: ["service_role"] },
+	qorpera_receive_website_letter: { overloads: [{ r: ["p_letter_id","p_mailbox","p_visitor","p_carrier","p_message"], o: ["p_trial"] }], roles: ["service_role"] },
 	qorpera_recheck_company_site_domain: { overloads: [{ r: ["p_domain_id"], o: [] }], roles: ["authenticated"] },
 	qorpera_reconcile_runner_orchestrator: { overloads: [{ r: ["p_orchestrator_id"], o: [] }], roles: ["anon","authenticated","service_role"] },
 	qorpera_reconcile_runner_orchestrator_without_sponsored_turns: { overloads: [{ r: ["p_orchestrator_id"], o: [] }], roles: ["anon","authenticated","service_role"] },
@@ -3366,6 +3366,7 @@ export const RPC_CATALOG = {
 	qorpera_website_deployed: { overloads: [{ r: ["s"], o: [] }], roles: [] },
 	qorpera_website_forget_deployment: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_website_letter_door: { overloads: [{ r: [], o: [] }], roles: [] },
+	qorpera_website_letter_shown_at: { overloads: [{ r: ["p_profile_id","p_hook_id"], o: [] }], roles: [] },
 	qorpera_website_preview_head: { overloads: [{ r: ["s"], o: [] }], roles: [] },
 	qorpera_website_preview_json: { overloads: [{ r: ["s","p_head"], o: [] }], roles: [] },
 	qorpera_website_record_deployment: { overloads: [{ r: [], o: [] }], roles: [] },

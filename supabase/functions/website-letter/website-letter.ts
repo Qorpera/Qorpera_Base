@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { clientAddress, readBoundedRequestBody } from "../_shared/http-guards.ts";
 import { clean, normalizeMessage } from "../mail-intake/mail-intake.ts";
 
@@ -20,7 +20,8 @@ type Fields = ReadonlyMap<string, string>;
 export interface WebsiteLetter {
 	readonly id: string;
 	readonly mailbox: string;
-	readonly network: string;
+	readonly visitor: string;
+	readonly carrier: string;
 	readonly message: string | null;
 	readonly trial: boolean;
 }
@@ -115,14 +116,14 @@ function pageOf(request: Request): string | null {
 	}
 }
 
-function network(request: Request): string {
-	const address = clientAddress(request.headers.get("cf-connecting-ip"));
-	if (!address.includes(":")) return address || "unknown";
+function networks(request: Request): readonly [visitor: string, carrier: string] {
+	const address = clientAddress(request.headers.get("cf-connecting-ip")) || "unknown";
+	if (!address.includes(":")) return [address, address];
 	const [head, tail] = address.split("::");
 	const first = head ? head.split(":") : [];
 	const last = tail ? tail.split(":") : [];
 	const groups = tail === undefined ? first : [...first, ...Array(8 - first.length - last.length).fill("0"), ...last];
-	return `${groups.slice(0, 3).join(":")}::/48`;
+	return [`${groups.slice(0, 4).join(":")}::/64`, `${groups.slice(0, 3).join(":")}::/48`];
 }
 
 function mailboxOf(url: string): string {
@@ -148,8 +149,7 @@ const ANSWERS: ReadonlyMap<unknown, readonly [number, Record<string, unknown>, R
 
 export async function handleWebsiteLetter(
 	request: Request,
-	store: LetterStore,
-	now: () => number = Date.now,
+	door: { readonly store: LetterStore; readonly secret: string; readonly now?: () => number },
 ): Promise<Response> {
 	if (request.method === "OPTIONS")
 		return new Response(null, {
@@ -177,12 +177,12 @@ export async function handleWebsiteLetter(
 	if (sender.length > MAX_SENDER || !SENDER.test(sender)) return no(400, "email must hold the visitor's email address");
 
 	const trial = fields.has(TRIAL);
-	const at = new Date(now()).toISOString();
+	const at = new Date((door.now ?? Date.now)()).toISOString();
 	const page = pageOf(request);
-	const origin = `Sent with a form on a website${page ? ` (the sender's browser gave ${page})` : ""}, not by email. Somebody typed the address in From; nobody has checked that it is theirs.`;
+	const origin = `Sent with a form on a website${page ? ` (the request named ${page})` : ""}, not by email. Somebody typed the address in From; nobody has checked that it is theirs.`;
 	const name = oneLine((fields.get("name") ?? "").replace(/[<>"@,;:\\]/g, " "), MAX_NAME);
 	const others = [...fields].filter(([key]) => !OWN_FIELDS.has(key)).map(([key, value]) => `${key}: ${value}`);
-	const text = [fields.get("message"), others.join("\n"), `--\n${origin}`].filter(Boolean).join("\n\n");
+	const text = [origin, fields.get("message"), others.join("\n")].filter(Boolean).join("\n\n");
 	const subject = oneLine(fields.get("subject") ?? "", MAX_SUBJECT) || "Message from a form on the website";
 	const id = letterId([mailbox, sender.toLowerCase(), subject, text, at.slice(0, 10)]);
 	const email = normalizeMessage(id, {
@@ -197,8 +197,11 @@ export async function handleWebsiteLetter(
 	const message = { schema: email.schema, websiteForm: origin, ...email };
 	let outcome: unknown;
 	try {
-		outcome = await store.receive(
-			{ id, mailbox, network: network(request), message: trial ? null : JSON.stringify(message), trial },
+		const [visitor, carrier] = networks(request).map((network) =>
+			createHmac("sha256", door.secret).update(`website-letter|${at.slice(0, 10)}|${network}`).digest("hex"),
+		);
+		outcome = await door.store.receive(
+			{ id, mailbox, visitor, carrier, message: trial ? null : JSON.stringify(message), trial },
 			request.signal,
 		);
 	} catch (error) {

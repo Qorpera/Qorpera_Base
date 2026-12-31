@@ -10,22 +10,28 @@ select public.qorpera_create_company_mailbox('92400000-0000-4000-8000-0000000000
 select pg_temp.base_claims('service_role');
 
 create function pg_temp.wl_message(p_n integer, p_from text, p_checked text) returns text language sql as $$
-	select jsonb_build_object('schema', 'qorpera.mail/v1', 'emailId', '14820000-0000-4000-8000-' || lpad(p_n::text, 12, '0'),
+	select (jsonb_build_object('schema', 'qorpera.mail/v1', 'emailId', '14820000-0000-4000-8000-' || lpad(p_n::text, 12, '0'),
 		'subject', 'Cups', 'from', p_from, 'to', jsonb_build_array('hej.base@mail.example.test'), 'automated', false,
-		'messageId', '<' || p_n || '@mail.example.test>', 'text', 'Letter ' || p_n,
-		'authentication', jsonb_build_object('spf', p_checked, 'dkim', p_checked, 'dmarc', p_checked))::text
+		'messageId', '<' || p_n || '@mail.example.test>',
+		'text', case when p_checked = 'unchecked' then E'Nobody checked.\n\n' else '' end || 'Letter ' || p_n,
+		'authentication', jsonb_build_object('spf', p_checked, 'dkim', p_checked, 'dmarc', p_checked))
+		|| case when p_checked = 'unchecked' then '{"websiteForm":"Nobody checked."}'::jsonb else '{}'::jsonb end)::text
+$$;
+create function pg_temp.wl_hash(p_value text) returns text language sql as $$
+	select encode(extensions.digest(p_value, 'sha256'), 'hex')
 $$;
 create function pg_temp.wl_send(p_n integer, p_network text, p_box text default 'hej.base@mail.example.test',
-	p_from text default 'Anna <anna@example.org>') returns text language sql as $$
-	select public.qorpera_receive_website_letter('14820000-0000-4000-8000-' || lpad(p_n::text, 12, '0'), p_box, p_network,
-		pg_temp.wl_message(p_n, p_from, 'unchecked')) ->> 'outcome'
+	p_from text default 'Anna <anna@example.org>', p_carrier text default null) returns text language sql as $$
+	select public.qorpera_receive_website_letter('14820000-0000-4000-8000-' || lpad(p_n::text, 12, '0'), p_box,
+		pg_temp.wl_hash(p_network), pg_temp.wl_hash(coalesce(p_carrier, p_network)), pg_temp.wl_message(p_n, p_from, 'unchecked')) ->> 'outcome'
 $$;
 create function pg_temp.wl_email(p_n integer, p_from text default 'Bo <bo@example.org>') returns text language sql as $$
 	select public.qorpera_receive_mail('14820000-0000-4000-8000-' || lpad(p_n::text, 12, '0'),
 		array['hej.base@mail.example.test'], pg_temp.wl_message(p_n, p_from, 'pass')) #>> '{results,0,outcome}'
 $$;
 create function pg_temp.wl_try(p_box text, p_network text) returns text language sql as $$
-	select public.qorpera_receive_website_letter('14820000-0000-4000-8000-000000000000', p_box, p_network, null, true) ->> 'outcome'
+	select public.qorpera_receive_website_letter('14820000-0000-4000-8000-000000000000', p_box, pg_temp.wl_hash(p_network),
+		pg_temp.wl_hash(p_network), null, true) ->> 'outcome'
 $$;
 create function pg_temp.wl_is(p_got text, p_want text, p_what text) returns void language plpgsql as $$
 begin
@@ -83,51 +89,86 @@ begin
 	update public.qorpera_event_intake_settings set company_hourly_deliveries = 2000;
 
 	perform pg_temp.wl_fresh();
-	perform pg_temp.wl_send(51, '198.51.100.51');
-	update public.qorpera_website_letter_counts set letters = 200 where scope = 'mailbox-day';
-	perform pg_temp.wl_is(pg_temp.wl_send(52, '198.51.100.52'), 'limited', 'a mailbox''s day');
+	for i in 1..4 loop
+		for n in 1..10 loop perform pg_temp.wl_is(pg_temp.wl_send(1000 + i * 10 + n, 'v' || i || '-' || (n % 3), p_carrier => 'one carrier'),
+			'accepted', 'letter ' || n || ' of round ' || i); end loop;
+		delete from public.qorpera_website_letter_counts where scope like '%-minute' or scope = 'company-hour';
+	end loop;
+	perform pg_temp.wl_is(pg_temp.wl_send(1100, 'v9', p_carrier => 'one carrier'), 'limited', 'a carrier''s day at one mailbox');
+	perform pg_temp.wl_is(pg_temp.wl_send(1101, 'v9', p_carrier => 'another'), 'accepted', 'another carrier');
+	perform pg_temp.wl_is(pg_temp.wl_send(1102, 'v9', 'salg.base@mail.example.test', p_carrier => 'one carrier'), 'accepted', 'another mailbox');
+end $$;
+
+create function pg_temp.wl_counts() returns text language sql as $$
+	select string_agg(scope || starts_at || key || letters || '/' || bytes, ',' order by scope, key, starts_at)
+	from public.qorpera_website_letter_counts
+$$;
+do $$
+declare v_scope text; v_before text; v_most integer;
+begin
+	for v_scope, v_most in select * from (values ('visitor-minute', 4), ('visitor-day', 20), ('carrier-day', 40),
+			('mailbox-minute', 12), ('mailbox-day', 200), ('company-hour', 100)) as limits(scope, most) loop
+		perform pg_temp.wl_fresh();
+		perform pg_temp.wl_send(1200 + v_most, '198.51.100.51');
+		update public.qorpera_website_letter_counts set letters = v_most where scope = v_scope;
+		v_before := pg_temp.wl_counts();
+		for i in 1..3 loop perform pg_temp.wl_is(pg_temp.wl_send(1500 + v_most * 4 + i, '198.51.100.51'), 'limited', v_scope); end loop;
+		perform pg_temp.wl_is(pg_temp.wl_counts(), v_before, 'a letter refused by ' || v_scope || ' counts nowhere');
+	end loop;
 	perform pg_temp.wl_fresh();
-	perform pg_temp.wl_send(53, '198.51.100.53');
-	update public.qorpera_website_letter_counts set letters = 20 where scope = 'visitor-day';
-	perform pg_temp.wl_is(pg_temp.wl_send(54, '198.51.100.53'), 'limited', 'a network''s day at one mailbox');
-	perform pg_temp.wl_is(pg_temp.wl_send(55, '198.51.100.55'), 'accepted', 'another network that day');
+	perform pg_temp.wl_send(1901, '198.51.100.51');
+	update public.qorpera_website_letter_counts set letters = 200 where scope = 'mailbox-day';
+	for i in 1..150 loop perform pg_temp.wl_send(2000 + i, 'flood ' || i); end loop;
+	perform pg_temp.wl_is(pg_temp.wl_send(1902, '198.51.100.52', 'salg.base@mail.example.test'), 'accepted',
+		'the company''s other mailbox beside a full one');
 end $$;
 
 do $$
 begin
 	perform pg_temp.wl_fresh();
 	perform pg_temp.wl_is(pg_temp.wl_try('hej.base@mail.example.test', 'a'), 'open', 'a mailbox that takes letters');
-	for i in 1..19 loop
+	for i in 1..40 loop
 		perform pg_temp.wl_is(pg_temp.wl_try('nobody' || i || '@mail.example.test', 'a'), 'unknown', 'no such mailbox'); end loop;
-	perform pg_temp.wl_is(pg_temp.wl_try('hej.base@mail.example.test', 'a'), 'limited', 'one network asks too often');
-	delete from public.qorpera_website_letter_counts where scope = 'network-minute';
-	perform pg_temp.wl_is(pg_temp.wl_try('hej.base@other.example.test', 'a'), 'unknown', 'another domain');
-	delete from public.qorpera_website_letter_counts where scope = 'network-minute';
-	perform pg_temp.wl_is(pg_temp.wl_try('hej.base@mail.example.test', 'a'), 'limited', 'a network that guessed twenty times');
-	perform pg_temp.wl_is(pg_temp.wl_send(61, 'a'), 'limited', 'and its letters');
-	perform pg_temp.wl_is(pg_temp.wl_try('hej.base@mail.example.test', 'b'), 'open', 'another network');
-	update public.qorpera_event_hooks set status = 'paused' where id = (select hook_id from public.qorpera_company_mailboxes where local_part = 'hej.base');
+	perform pg_temp.wl_is(pg_temp.wl_try('nobody41@mail.example.test', 'a'), 'limited', 'a network that guesses on');
+	perform pg_temp.wl_is(pg_temp.wl_try('hej.base@other.example.test', 'b'), 'unknown', 'another domain, from another network');
+	perform pg_temp.wl_is(pg_temp.wl_try('hej.base@mail.example.test', 'a'), 'open', 'misses stop no trial of a mailbox');
+	perform pg_temp.wl_is(pg_temp.wl_send(61, 'a'), 'accepted', 'and no letter to one');
+	for i in 1..18 loop perform pg_temp.wl_try('hej.base@mail.example.test', 'a'); end loop;
+	perform pg_temp.wl_is(pg_temp.wl_try('hej.base@mail.example.test', 'a'), 'limited', 'a session that tries without end');
+	perform pg_temp.wl_is(pg_temp.wl_try('salg.base@mail.example.test', 'a'), 'open', 'stops nobody else on its network');
+	perform pg_temp.wl_is(pg_temp.wl_send(62, 'a'), 'accepted', 'and no letter');
+	update public.qorpera_event_hooks set status = 'paused'
+	where id = (select hook_id from public.qorpera_company_mailboxes where local_part = 'hej.base');
 	perform pg_temp.wl_is(pg_temp.wl_try('hej.base@mail.example.test', 'b'), 'unknown', 'a paused mailbox answers like none');
-	update public.qorpera_event_hooks set status = 'active' where id = (select hook_id from public.qorpera_company_mailboxes where local_part = 'hej.base');
+	update public.qorpera_event_hooks set status = 'active'
+	where id = (select hook_id from public.qorpera_company_mailboxes where local_part = 'hej.base');
 	update public.qorpera_mail_settings set enabled = false;
 	perform pg_temp.wl_is(pg_temp.wl_try('hej.base@mail.example.test', 'b'), 'unavailable', 'company mail switched off');
 	update public.qorpera_mail_settings set enabled = true;
 	if exists (select 1 from public.qorpera_event_deliveries where delivery_key = 'mail:14820000-0000-4000-8000-000000000000') then
 		raise exception 'A trial stored a letter'; end if;
-	insert into public.qorpera_website_letter_counts values ('mailbox-day', 'old', clock_timestamp() - interval '3 days', 1, 0);
+
+	delete from public.qorpera_website_letter_counts;
+	insert into public.qorpera_website_letter_counts(scope, key, starts_at)
+	select scope, 'k' || n, at from (values ('mailbox-day', clock_timestamp() - interval '3 days'),
+		('mailbox-minute', clock_timestamp() - interval '11 minutes'), ('mailbox-minute', clock_timestamp() - interval '1 minute'),
+		('mailbox-day', clock_timestamp() - interval '11 minutes')) as rows(scope, at), generate_series(1, 5) as n;
+	perform public.qorpera_purge_event_deliveries(4);
+	perform pg_temp.wl_is((select count(*) from public.qorpera_website_letter_counts)::text, '16', 'a purge takes no more than it may');
 	perform public.qorpera_purge_event_deliveries();
-	if exists (select 1 from public.qorpera_website_letter_counts where key = 'old')
-		or not exists (select 1 from public.qorpera_website_letter_counts) then raise exception 'Old counts are not purged alone'; end if;
+	perform pg_temp.wl_is((select count(*) from public.qorpera_website_letter_counts)::text, '10', 'old days and old minutes go');
 end $$;
 
-create function pg_temp.wl_review(p_call text, p_to text, p_decision text) returns public.qorpera_action_reviews language plpgsql as $$
-declare v jsonb; v_review public.qorpera_action_reviews;
+create function pg_temp.wl_review(p_call text, p_to text, p_decision text, p_tool text default 'send_mail') returns public.qorpera_action_reviews language plpgsql as $$
+declare v jsonb; v_review public.qorpera_action_reviews; v_gmail boolean := p_tool like 'gmail%';
 begin
 	v := public.qorpera_record_action_review(current_setting('qorpera_test.base_binding')::jsonb, jsonb_build_object(
-		'callId', p_call, 'tool', 'send_mail', 'effect', 'external',
+		'callId', p_call, 'tool', p_tool, 'effect', 'external',
 		'argumentSha256', encode(extensions.digest(p_call, 'sha256'), 'hex'),
 		'action', jsonb_build_object('title', 'Send an email', 'target', p_to, 'details', jsonb_build_object('subject', 'Cups'),
-			'arguments', pg_temp.wl_mail(p_to)::text),
+			'arguments', case when v_gmail then jsonb_build_object('idempotencyKey', p_call, 'input', jsonb_build_object(
+				'to', jsonb_build_array('bo@example.org'), 'bcc', jsonb_build_array(p_to), 'subject', 'Cups', 'body', 'Four.'))::text
+				else pg_temp.wl_mail(p_to)::text end),
 		'decision', p_decision, 'ruleIds', '[]'::jsonb, 'builtIn', 'none', 'reason', 'An ordinary answer.', 'proposedRule', null,
 		'reviewerModel', 'reviewer-fixture'));
 	select * into strict v_review from public.qorpera_action_reviews where id = (v ->> 'reviewId')::uuid;
@@ -138,7 +179,7 @@ create function pg_temp.wl_mail(p_to text) returns jsonb language sql as $$
 $$;
 
 do $$
-declare v_binding jsonb := current_setting('qorpera_test.base_binding')::jsonb; v_review public.qorpera_action_reviews; v jsonb;
+declare v_binding jsonb := current_setting('qorpera_test.base_binding')::jsonb; v_review public.qorpera_action_reviews; v jsonb; v_tool text; v_thread text;
 begin
 	perform pg_temp.wl_fresh();
 	perform pg_temp.wl_is(pg_temp.wl_send(71, 'c', p_from => 'Vera <Vera@Example.org>'), 'accepted', 'a letter to answer');
@@ -148,6 +189,12 @@ begin
 		or v_review.action #>> '{details,uncheckedAddress}' <> 'vera@example.org' or v_review.action #>> '{details,subject}' <> 'Cups'
 		or v_review.proposed_rule is not null then
 		raise exception 'The answer to an unchecked address: %', to_jsonb(v_review); end if;
+	foreach v_tool in array array['gmail_send_message', 'gmail_send_draft'] loop
+		if (pg_temp.wl_review(v_tool || '-1', 'Vera <vera@example.org>', 'allow', v_tool)).decision <> 'ask' then
+			raise exception '% does not ask', v_tool; end if;
+	end loop;
+	perform pg_temp.wl_is((pg_temp.wl_review('gmail-bo', 'bo@example.org', 'allow', 'gmail_send_message')).decision, 'allow', 'gmail to an ordinary address');
+	perform pg_temp.wl_is((pg_temp.wl_review('gmail-draft', 'vera@example.org', 'allow', 'gmail_create_draft')).decision, 'allow', 'a draft sends nothing');
 	perform pg_temp.wl_is((pg_temp.wl_review('wl-denied', 'vera@example.org', 'deny')).decision, 'deny', 'a denial stays one');
 	perform pg_temp.wl_is((pg_temp.wl_review('wl-known', 'bo@example.org', 'allow')).decision, 'allow', 'an ordinary address');
 	perform pg_temp.base_error(format('select public.qorpera_send_agent_mail(%L, %L, %L)', v_binding, 'wl-unchecked',
@@ -168,6 +215,16 @@ begin
 		'{"action":"block_sender","sender":"@example.org"}'), '42501');
 	perform public.qorpera_manage_agent_mail(v_binding, 'wl-block-other', '{"action":"block_sender","sender":"noise@ads.example"}');
 	perform pg_temp.base_claims('authenticated', '92400000-0000-4000-8000-000000000001');
+	select thread_id into v_thread from public.qorpera_mail_received where delivery_id = (pg_temp.wl_delivery(71)).id;
+	select item into v from jsonb_array_elements(public.qorpera_member_mail_threads('92400000-0000-4000-8000-000000000020', '{}') -> 'threads') as item
+	where item ->> 'thread' = v_thread;
+	if v -> 'senderUnchecked' is distinct from 'true'::jsonb or v ->> 'snippet' <> 'Letter 71' then raise exception 'The list: %', v; end if;
+	v := public.qorpera_member_mail_thread('92400000-0000-4000-8000-000000000020', v_thread, null) #> '{messages,0}';
+	if v -> 'senderUnchecked' is distinct from 'true'::jsonb or v ->> 'text' <> E'Nobody checked.\n\nLetter 71' then
+		raise exception 'The thread: %', v; end if;
+	select item into v from jsonb_array_elements(public.qorpera_member_mail_threads('92400000-0000-4000-8000-000000000020', '{}') -> 'threads') as item
+	where item ->> 'thread' = (select thread_id from public.qorpera_mail_received where delivery_id = (pg_temp.wl_delivery(72)).id);
+	if v ? 'senderUnchecked' or v ->> 'snippet' <> 'Letter 72' then raise exception 'An ordinary email in the list: %', v; end if;
 	v := public.qorpera_member_mail_block_sender('92400000-0000-4000-8000-000000000020', 'vera@example.org', false);
 	perform pg_temp.wl_is(v ->> 'blocked', 'true', 'a member may block it');
 	perform pg_temp.base_claims('service_role');
@@ -177,6 +234,6 @@ select pg_temp.base_claims('authenticated', '92400000-0000-4000-8000-00000000000
 select pg_temp.base_error($q$select pg_temp.wl_send(91, 'd')$q$, '42501');
 select pg_temp.base_assert(not has_function_privilege(role, 'public.' || name, 'EXECUTE'), role || ' may call ' || name)
 from (values ('anon'), ('authenticated')) as roles(role), (values
-	('qorpera_receive_website_letter(text,text,text,text,boolean)'),
+	('qorpera_receive_website_letter(text,text,text,text,text,boolean)'),
 	('qorpera_count_website_letter(text,text,timestamptz,integer,bigint,bigint)'),
 	('qorpera_mail_unchecked_recipients(uuid,text[])')) as functions(name);

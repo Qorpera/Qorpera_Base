@@ -8,7 +8,7 @@ const URL_BASE = "https://project.example.test/functions/v1/website-letter";
 const ANNA = { name: "Anna Lund", email: "anna@example.org", message: "Fire kopper?" };
 const NOW = Date.parse("2026-12-30T12:00:00Z");
 const ORIGIN =
-	"Sent with a form on a website (the sender's browser gave holms.example), not by email. Somebody typed the address in From; nobody has checked that it is theirs.";
+	"Sent with a form on a website (the request named holms.example), not by email. Somebody typed the address in From; nobody has checked that it is theirs.";
 
 type Json = Record<string, unknown>;
 
@@ -16,7 +16,7 @@ function post(body: BodyInit, headers: Record<string, string> = {}, mailbox = BO
 	return new Request(`${URL_BASE}/${mailbox}`, { method: "POST", body, headers: { origin: "https://holms.example", ...headers } });
 }
 
-async function send(body: BodyInit, headers: Record<string, string> = {}, outcome: unknown = "accepted", options: { mailbox?: string; now?: number } = {}) {
+async function send(body: BodyInit, headers: Record<string, string> = {}, outcome: unknown = "accepted", options: { mailbox?: string; now?: number; secret?: string } = {}) {
 	const letters: WebsiteLetter[] = [];
 	const store: LetterStore = {
 		async receive(letter) {
@@ -25,7 +25,11 @@ async function send(body: BodyInit, headers: Record<string, string> = {}, outcom
 			return outcome;
 		},
 	};
-	const response = await handleWebsiteLetter(post(body, headers, options.mailbox), store, () => options.now ?? NOW);
+	const response = await handleWebsiteLetter(post(body, headers, options.mailbox), {
+		store,
+		secret: options.secret ?? "a secret",
+		now: () => options.now ?? NOW,
+	});
 	const message = (letters[0]?.message ? JSON.parse(letters[0].message) : {}) as Json;
 	return { response, status: response.status, body: await response.text(), letters, message };
 }
@@ -48,7 +52,7 @@ describe("a letter from a form on a company's website", () => {
 		assert.equal(message.subject, "Message from a form on the website");
 		assert.equal(message.automated, false);
 		assert.equal(message.messageId, `<${id}@mail.example.test>`);
-		assert.equal(message.text, `Fire kopper?\n\nsize: large\ncolours: blue, sand\ncount: 4\n\n--\n${ORIGIN}`);
+		assert.equal(message.text, `${ORIGIN}\n\nFire kopper?\n\nsize: large\ncolours: blue, sand\ncount: 4`);
 	});
 
 	it("says before anything the visitor wrote that nobody checked the address, and never reads as an email without checks", async () => {
@@ -56,7 +60,7 @@ describe("a letter from a form on a company's website", () => {
 		const { letters, message } = await send(JSON.stringify({ ...ANNA, message: forged }));
 		assert.equal(message.websiteForm, ORIGIN);
 		assert.ok(String(letters[0].message).indexOf(ORIGIN) < 300);
-		assert.ok(String(message.text).endsWith(`--\n${ORIGIN}`));
+		assert.ok(String(message.text).startsWith(`${ORIGIN}\n\nxxx`));
 		assert.deepEqual(message.authentication, { spf: "unchecked", dkim: "unchecked", dmarc: "unchecked" });
 	});
 
@@ -94,11 +98,11 @@ describe("a letter from a form on a company's website", () => {
 
 	it("answers a browser that asks first whether it may", async () => {
 		const store: LetterStore = { receive: async () => assert.fail("nothing is stored") };
-		const response = await handleWebsiteLetter(new Request(`${URL_BASE}/${BOX}`, { method: "OPTIONS" }), store);
+		const response = await handleWebsiteLetter(new Request(`${URL_BASE}/${BOX}`, { method: "OPTIONS" }), { store, secret: "s" });
 		assert.equal(response.status, 204);
 		assert.equal(response.headers.get("access-control-allow-origin"), "*");
 		assert.equal(response.headers.get("access-control-allow-headers"), "content-type");
-		assert.equal((await handleWebsiteLetter(new Request(`${URL_BASE}/${BOX}`), store)).status, 405);
+		assert.equal((await handleWebsiteLetter(new Request(`${URL_BASE}/${BOX}`), { store, secret: "s" })).status, 405);
 	});
 
 	it("gives the same words on one day one id, and another id on another day or from another person", async () => {
@@ -172,7 +176,7 @@ describe("a letter from a form on a company's website", () => {
 		assert.equal(message.from, "Boss boss holms.example Bcc x <anna@example.org>");
 		assert.equal(message.subject, "A B");
 		assert.equal(message.html, null);
-		assert.match(String(message.text), /^<img src=x>/);
+		assert.match(String(message.text), /\n\n<img src=x>/);
 	});
 
 	it("takes out every character that a member cannot see", async () => {
@@ -188,18 +192,28 @@ describe("a letter from a form on a company's website", () => {
 		);
 		assert.equal(message.from, "Anna <anna@example.org>");
 		assert.equal(message.subject, "Hej");
-		assert.ok(String(message.text).startsWith("En\ntø 東京 👩\n\nsize: s\n\n--"));
+		assert.ok(String(message.text).endsWith("\n\nEn\ntø 東京 👩\n\nsize: s"));
 	});
 
-	it("counts an IPv4 address and an IPv6 /48 as one network", async () => {
-		const network = async (address?: string) =>
-			(await send(JSON.stringify(ANNA), address ? { "cf-connecting-ip": address } : {})).letters[0].network;
-		assert.equal(await network("203.0.113.7"), "203.0.113.7");
-		assert.equal(await network("2001:db8:7:1::1"), "2001:db8:7::/48");
-		assert.equal(await network("2001:db8:7:ffff:1:2:3:4"), "2001:db8:7::/48");
-		assert.equal(await network("2001:db8::9"), "2001:db8:0::/48");
-		assert.equal(await network("made up"), "unknown");
-		assert.equal(await network(), "unknown");
+	it("names a visitor and their carrier only by a keyed hash of the day", async () => {
+		const from = async (address: string, options = {}) => {
+			const { visitor, carrier } = (await send(JSON.stringify(ANNA), { "cf-connecting-ip": address }, "accepted", options)).letters[0];
+			for (const hash of [visitor, carrier]) assert.match(hash, /^[0-9a-f]{64}$/);
+			return { visitor, carrier };
+		};
+		const four = await from("203.0.113.7");
+		assert.equal(four.visitor, four.carrier);
+		assert.deepEqual(await from("203.0.113.7"), four);
+		assert.notEqual((await from("203.0.113.8")).visitor, four.visitor);
+		assert.notEqual((await from("203.0.113.7", { now: NOW + 86_400_000 })).visitor, four.visitor);
+		assert.notEqual((await from("203.0.113.7", { secret: "another" })).visitor, four.visitor);
+		const six = await from("2001:db8:7:1::1");
+		assert.deepEqual(await from("2001:db8:7:1:9:9:9:9"), six);
+		const neighbour = await from("2001:db8:7:2::1");
+		assert.notEqual(neighbour.visitor, six.visitor);
+		assert.equal(neighbour.carrier, six.carrier);
+		assert.notEqual((await from("2001:db8::1")).carrier, six.carrier);
+		assert.deepEqual(await from("made up"), await from(""));
 	});
 
 	it("writes nothing about the visitor in the log", async (test) => {

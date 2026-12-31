@@ -14,15 +14,17 @@ function serviceKey(): string {
 	return key;
 }
 
-const supabase = getCachedPostgrestClient(required("SUPABASE_URL"), serviceKey(), { timeoutMs: 15_000 });
+const secret = serviceKey();
+const supabase = getCachedPostgrestClient(required("SUPABASE_URL"), secret, { timeoutMs: 15_000 });
 
 const store: LetterStore = {
-	async receive({ id, mailbox, network, message, trial }, signal) {
+	async receive({ id, mailbox, visitor, carrier, message, trial }, signal) {
 		const { data, error } = await withAbortSignal(
 			supabase.rpc("qorpera_receive_website_letter", {
 				p_letter_id: id,
 				p_mailbox: mailbox,
-				p_network: network,
+				p_visitor: visitor,
+				p_carrier: carrier,
 				p_message: message,
 				p_trial: trial,
 			}),
@@ -33,4 +35,4 @@ const store: LetterStore = {
 	},
 };
 
-Deno.serve((request) => handleWebsiteLetter(request, store));
+Deno.serve((request) => handleWebsiteLetter(request, { store, secret }));

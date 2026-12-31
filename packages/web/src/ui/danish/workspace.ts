@@ -164,6 +164,9 @@ export const WORKSPACE: Record<string, string> = {
 	"Older messages can't be read.": "Ældre beskeder kan ikke læses.",
 	"Not sent": "Ikke sendt",
 	"Automated email": "Automatisk e-mail",
+	"Sender not checked": "Afsender ikke tjekket",
+	"Sent with a form on a website. Nobody has checked that the address belongs to the sender.":
+		"Sendt med en formular på en hjemmeside. Ingen har tjekket, at adressen tilhører afsenderen.",
 	"This email is longer; only its start is shown.": "Denne e-mail er længere; kun starten vises.",
 	"This email's text is no longer kept.": "Denne e-mails tekst gemmes ikke længere.",
 	"Open link": "Åbn link",
