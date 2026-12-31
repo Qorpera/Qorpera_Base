@@ -45,7 +45,7 @@ begin
 	perform pg_temp.base_assert(not has_table_privilege('service_role', 'public.qorpera_lost_handoffs', 'select')
 		and not has_table_privilege('authenticated', 'public.qorpera_lost_handoffs', 'select')
 		and not has_function_privilege('service_role', 'public.qorpera_start_lost_handoffs(integer)', 'execute')
-		and not has_function_privilege('authenticated', 'public.qorpera_start_wake_again(uuid,boolean)', 'execute'),
+		and not has_function_privilege('authenticated', 'public.qorpera_start_wake_again(uuid)', 'execute'),
 		'only the schedule starts lost work again');
 end $$;
 
@@ -92,86 +92,48 @@ begin
 end $$;
 rollback to savepoint message_again;
 
-savepoint message_answered;
+savepoint message_begun;
 do $$
-declare v_run uuid := pg_temp.lh_message('lost-handoff-answered'); v_binding jsonb := pg_temp.base_start(v_run);
+declare v_run uuid := pg_temp.lh_message('lost-handoff-begun'); v_binding jsonb; v_identity jsonb;
 begin
-	perform pg_temp.base_public_send(v_binding, 'final', 'lost-handoff-final');
+	v_binding := pg_temp.base_start(v_run);
+	perform pg_temp.base_assert(public.qorpera_run_never_began(v_run), 'a run whose host has it, but that has asked no model, never began');
+	v_identity := public.qorpera_describe_native_tool_authority(v_binding) -> 'identity';
+	perform public.qorpera_begin_native_company_execution_v3(v_binding,
+		(select bundle.manifest ->> 'nativeBinarySha256' from public.qorpera_active_runtime_bundle as active
+			join public.qorpera_runtime_bundles as bundle on bundle.id = active.runtime_bundle_id),
+		v_identity ->> 'runtimeBundleSha256', v_identity ->> 'reasoningPolicySha256',
+		'{"type":"namespace","name":"qorpera","description":"Synthetic","tools":[{"type":"function","name":"read_document","description":"Read","inputSchema":{"type":"object","additionalProperties":false}}]}');
+	perform pg_temp.base_assert(public.qorpera_run_never_began(v_run), 'nor one that was only admitted');
+	perform public.qorpera_bind_native_company_context(v_binding, repeat('c', 64), 10);
+	perform pg_temp.base_assert(not public.qorpera_run_never_began(v_run), 'the runtime''s own call before the first turn says that it began');
 	perform pg_temp.lh_fail(v_run);
-	perform pg_temp.lh_tick(v_run);
-	perform pg_temp.base_assert((pg_temp.lh_row(v_run)).state = 'closed' and (pg_temp.lh_row(v_run)).reason = 'answered', 'an answered message is not answered again');
+	perform pg_temp.base_assert((pg_temp.lh_row(v_run)).state = 'closed' and (pg_temp.lh_row(v_run)).reason = 'had_begun'
+		and pg_temp.lh_tick(v_run) ->> 'started' = '0', 'what has begun is never started again: ' || to_jsonb(pg_temp.lh_row(v_run))::text);
 end $$;
-rollback to savepoint message_answered;
+rollback to savepoint message_begun;
 
-savepoint message_worked;
+savepoint message_cut_off;
 do $$
-declare v_run uuid := pg_temp.lh_message('lost-handoff-worked'); v_binding jsonb := pg_temp.base_start(v_run);
+declare v_run uuid := pg_temp.lh_message('lost-handoff-cut-off');
 begin
-	perform pg_temp.base_commit(pg_temp.wb_actor(v_binding), 'lost-handoff-file', jsonb_build_array(jsonb_build_object('op', 'mkdir', 'path', 'Suppliers')));
+	insert into public.qorpera_execution_run_events(run_id, event_type, payload) values
+		(v_run, 'runner_started', '{"schema":"qorpera.native-company-execution-start/v2"}'), (v_run, 'run_cut_off', '{}');
+	perform pg_temp.base_assert(not public.qorpera_run_never_began(v_run), 'a start stays a start when a later attempt never began');
+	perform pg_temp.base_assert(not public.qorpera_run_never_began(extensions.gen_random_uuid()), 'a run that is not there never counts as unbegun');
+end $$;
+rollback to savepoint message_cut_off;
+
+savepoint message_retried;
+do $$
+declare v_run uuid := pg_temp.lh_message('lost-handoff-retried');
+begin
 	perform pg_temp.lh_fail(v_run);
+	insert into public.qorpera_execution_run_events(run_id, event_type, payload) values (v_run, 'recovery_discarded', '{}');
 	perform pg_temp.lh_tick(v_run);
-	perform pg_temp.base_assert((pg_temp.lh_row(v_run)).state = 'closed' and (pg_temp.lh_row(v_run)).reason = 'work_saved', 'a message whose run saved work is left to a person');
+	perform pg_temp.base_assert((pg_temp.lh_row(v_run)).reason = 'resolved', 'what a member has settled is left alone: ' || to_jsonb(pg_temp.lh_row(v_run))::text);
 end $$;
-rollback to savepoint message_worked;
-
-insert into public.qorpera_surfaces(id, profile_id, slug, title, surface_group, archetype, source_kind) values
-	('19750000-0000-4000-8000-000000000040', pg_temp.lh_company(), 'lh-shop', 'Shop', 'products', 'live_build', 'folder');
-savepoint message_interface;
-do $$
-declare v_run uuid := pg_temp.lh_message('lost-handoff-interface'); v_binding jsonb := pg_temp.base_start(v_run);
-begin
-	perform public.qorpera_native_surface_start_session(pg_temp.lh_company(), '19750000-0000-4000-8000-000000000040',
-		'Build the shop.', p_parent_run_id => v_run);
-	perform pg_temp.lh_fail(v_run);
-	perform pg_temp.lh_tick(v_run);
-	perform pg_temp.base_assert((pg_temp.lh_row(v_run)).state = 'closed' and (pg_temp.lh_row(v_run)).reason = 'outcome_unknown',
-		'an Interface session is not started a second time: ' || to_jsonb(pg_temp.lh_row(v_run))::text);
-end $$;
-rollback to savepoint message_interface;
-
-savepoint message_mission;
-do $$
-declare v_run uuid := pg_temp.lh_message('lost-handoff-mission'); v_binding jsonb := pg_temp.base_start(v_run);
-begin
-	perform public.qorpera_native_mission_create(pg_temp.lh_company(), 'Open the shop', 'A shop that sells.',
-		'92400000-0000-4000-8000-000000000032', '[]'::jsonb, v_run);
-	perform pg_temp.lh_fail(v_run);
-	perform pg_temp.lh_tick(v_run);
-	perform pg_temp.base_assert((pg_temp.lh_row(v_run)).reason = 'outcome_unknown', 'a mission is not made a second time: '
-		|| to_jsonb(pg_temp.lh_row(v_run))::text);
-end $$;
-rollback to savepoint message_mission;
-
-savepoint message_mission_tasks;
-do $$
-declare v_run uuid := pg_temp.lh_message('lost-handoff-tasks'); v_mission uuid;
-	v_other uuid := (pg_temp.wb_posted('92400000-0000-4000-8000-000000000030', 'Open a shop.') ->> 'runId')::uuid;
-begin
-	v_mission := (public.qorpera_native_mission_create(pg_temp.lh_company(), 'Open the shop', 'A shop that sells.',
-		'92400000-0000-4000-8000-000000000030', '[]'::jsonb, v_other) ->> 'id')::uuid;
-	perform pg_temp.base_assert(not public.qorpera_run_started_interface_work(v_run), 'another agent''s mission is not this run''s');
-	perform public.qorpera_native_mission_add_tasks(pg_temp.lh_company(), v_mission, jsonb_build_array(jsonb_build_object(
-		'taskKey', 'shop', 'title', 'Build the shop', 'prompt', 'Build the shop.', 'surfaceId', '19750000-0000-4000-8000-000000000040')), v_run);
-	perform pg_temp.lh_fail(v_run);
-	perform pg_temp.lh_tick(v_run);
-	perform pg_temp.base_assert((pg_temp.lh_row(v_run)).reason = 'outcome_unknown', 'a task given to another''s mission is not given a second time: '
-		|| to_jsonb(pg_temp.lh_row(v_run))::text);
-end $$;
-rollback to savepoint message_mission_tasks;
-
-savepoint message_list;
-do $$
-declare v_run uuid := pg_temp.lh_message('lost-handoff-list');
-begin
-	set local session_replication_role = replica;
-	insert into public.qorpera_memory_run_steps(environment_id, run_id, j, tool, call_id, narrow, erased, finished, line_sha256, fixed_sha256,
-		block_path, block_key, block_path_version, commit_id)
-	select environment_id, id, 0, 'to_prove', 'lh-call', false, false, true, repeat('a', 64), repeat('b', 64), 'QorperaOS/lh.jsonl', 'qorperaos/lh.jsonl',
-		extensions.gen_random_uuid(), extensions.gen_random_uuid() from public.qorpera_execution_runs where id = v_run;
-	set local session_replication_role = origin;
-	perform pg_temp.base_assert(public.qorpera_run_started_interface_work(v_run), 'a change of the list of what must be true is not made twice');
-end $$;
-rollback to savepoint message_list;
+rollback to savepoint message_retried;
 
 savepoint nothing_works;
 do $$
@@ -210,7 +172,7 @@ begin
 	values (pg_temp.lh_company(), v_root, v_run, '92400000-0000-4000-8000-000000000001');
 	perform pg_temp.lh_tick(v_run);
 	perform pg_temp.base_assert((pg_temp.lh_row(v_run)).state = 'closed'
-		and (pg_temp.lh_row(v_run)).reason = 'A member stopped this chain of agent work', 'work a member stopped stays stopped: ' || to_jsonb(pg_temp.lh_row(v_run))::text);
+		and (pg_temp.lh_row(v_run)).reason = 'stopped_by_a_member', 'work a member stopped stays stopped: ' || to_jsonb(pg_temp.lh_row(v_run))::text);
 end $$;
 rollback to savepoint message_stopped;
 
@@ -231,7 +193,7 @@ begin
 	perform pg_temp.lh_fail(v_run);
 	update public.qorpera_provider_connections set status = 'revoked' where profile_id = pg_temp.lh_company();
 	perform pg_temp.lh_tick(v_run);
-	perform pg_temp.base_assert((pg_temp.lh_row(v_run)).state = 'waiting' and (pg_temp.lh_row(v_run)).reason is not null
+	perform pg_temp.base_assert((pg_temp.lh_row(v_run)).state = 'waiting' and (pg_temp.lh_row(v_run)).reason ~ '^[a-z_]+$'
 		and (pg_temp.lh_row(v_run)).due_at > clock_timestamp() + interval '50 minutes', 'without a payer it waits: ' || to_jsonb(pg_temp.lh_row(v_run))::text);
 	update public.qorpera_lost_handoffs set created_at = clock_timestamp() - interval '8 days' where run_id = v_run;
 	perform pg_temp.lh_tick(v_run);
@@ -265,6 +227,10 @@ begin
 	perform pg_temp.base_assert(v_read ->> 'kind' = 'first-run', 'it is still a first run: ' || v_read::text);
 	perform pg_temp.lh_fail(v_second);
 	perform pg_temp.base_assert((pg_temp.lh_row(v_second)).attempt = 2, 'its tries are counted');
+	insert into public.qorpera_stopped_chains(profile_id, causal_root_id, stopped_run_id, stopped_by_user_id)
+	select profile_id, causal_root_id, run_id, '92400000-0000-4000-8000-000000000001' from public.qorpera_wake_occurrences where run_id = v_first;
+	perform pg_temp.base_assert(pg_temp.lh_tick(v_second) ->> 'started' = '0' and (pg_temp.lh_row(v_second)).reason = 'stopped_by_a_member',
+		'a Stop of the first try holds for the next: ' || to_jsonb(pg_temp.lh_row(v_second))::text);
 end $$;
 rollback to savepoint first_run;
 

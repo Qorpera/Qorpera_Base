@@ -1937,27 +1937,22 @@ company-visible and answerable:
   message, the send and its receipt are unchanged, and there is no cap on
   chain depth or message count. A held note is shown up to 1600 bytes and is
   marked when cut.
-- Amendment 2026-12-29 (a hand-over survives a failed run; built, not live; migration `20261001503000`). A
-  coworker's message, a worker's result, a machine's report and an agent's first run wake an agent once. When that
-  run fails for good, the platform starts it again after 2 minutes, then 15 minutes, then 2 hours, on the same payer
-  and in the same chain. It never does what may already be done: a run that answered, asked a person, started or
-  steered work in an Interface or a mission, changed the list of what must be true, or left an action of unknown
-  outcome is not started again. When six of a company's new starts in a row have not worked, one an hour is tried
-  until one does. A run that saved work is
-  followed only for a worker's result, by a run that is shown what the failed one finished, twice at most. Any other
-  failed run that saved work stays for a person. A member's Stop holds, a paused company waits, and nothing is
-  started after seven days. Routines, events and workers keep their own rules. A check-in,
-  a light ask and an interface's question are not covered.
-- Amendment 2026-12-29 (a person's finished task survives a failed run too; built, not live; migration
-  `20261001505000`). A human task's wake follows the same rule as a coworker's message. It starts again only while the
-  task still stands as the change left it. The stored wake has a key of its own (`<the mark's key>:again:<failed run>`);
-  the envelope keeps the mark's key, so the run is shown exactly what the failed one was shown.
-- Amendment 2026-12-29 (the company sees what stopped it; built, not live; migration `20261001504000`). The
-  Co-Founder's senses hold `stops`: refused actions, failed runs, waiting approvals and work the platform has stopped
-  trying, with last week's count beside this week's. A planning run changes the cause of the one that costs most, and
-  sees from the count a week later whether that worked. A refusal stands: `stops` never grants an action or a way
-  round one. A member's private conversation and the platform's own sessions are
-  left out, and a run that read restricted files shows no reason.
+- Amendment 2026-12-31 (work whose run never began starts again; built, not live; migration `20261001503000`). A
+  coworker's message, a worker's result, a machine's report, an agent's first run and a person's finished task wake
+  an agent once. When that run fails for good before it began, the platform starts it again after 2 minutes, then 15
+  minutes, then 2 hours, on the same payer. A run has begun when the runtime has told the database that it is about to
+  ask the model (`runner_started` with a schema); it waits for the answer before it asks. What has begun, or cannot be
+  told, is never started again: the Co-Founder is told, looks at what is there and hands over the rest. When six of a
+  company's new starts in a row have not worked, one an hour is tried until one does. A member's Stop holds, also of
+  an earlier try, a paused company waits, a person's task starts again only while it stands as the change left it, and
+  nothing starts after seven days. Routines, events and workers keep their own rules. A check-in, a light ask and an
+  interface's question are not covered.
+- Amendment 2026-12-31 (the company sees what stopped it; built, not live; migration `20261001504000`). The
+  Co-Founder's senses hold `stops`: refused actions, failed runs, waiting approvals and work whose run was lost, with
+  last week's count beside this week's, in words from closed lists. A planning run changes the cause of the one that
+  costs most, and sees from the count a week later whether that worked. A refusal stands: `stops` never grants an
+  action or a way round one. A member's private conversation, the platform's own sessions and what a member stopped
+  are left out.
 - **One Stop ends the chain** (2026-10-22 amendment, item 4). A member's Stop
   of a run in a conversation (7.3) ends that run's whole chain: every live run
   with the same causal root (the other agent's, the agents' workers'), every

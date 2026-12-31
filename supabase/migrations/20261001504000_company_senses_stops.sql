@@ -33,24 +33,18 @@ begin
 		join public.qorpera_profile_staff as staff on staff.profile_id = run.profile_id and staff.staff_agent_id = run.staff_agent_id
 		where run.profile_id = p_profile_id and run.audience_kind = 'company' and run.created_at > v_now - interval '14 days'
 	), refused as (
-		select work.agent, review.tool_name as tool, review.built_in as rule,
-			count(*) filter (where work.recent) as count, count(*) filter (where not work.recent) as before,
-			max(review.created_at) as last_at,
-			(array_agg(review.id order by review.created_at desc, review.id))[1] as last_review
+		select work.agent, public.qorpera_self_building_word('tool', review.tool_name) as tool,
+			public.qorpera_self_building_word('rule', review.built_in) as rule,
+			count(*) filter (where work.recent) as count, count(*) filter (where not work.recent) as before, max(review.created_at) as last_at
 		from work
 		join public.qorpera_action_reviews as review on review.run_id = work.id and review.decision = 'deny'
 		where not public.qorpera_run_is_internal(work.id)
-		group by work.agent, review.tool_name, review.built_in
-	), failure as (
-		select work.agent, work.recent, work.created_at, coalesce(
-			substring(work.last_error from '\[code=([A-Z0-9_:]{1,120})\]'),
-			case when not public.qorpera_run_log_narrow(work.id) then left(nullif(btrim(work.last_error), ''), 120) end,
-			'no reason given') as why
-		from work where work.status = 'failed' and not public.qorpera_run_is_internal(work.id)
+		group by 1, 2, 3
 	), failed as (
-		select failure.agent, failure.why, count(*) filter (where failure.recent) as count,
-			count(*) filter (where not failure.recent) as before, max(failure.created_at) as last_at
-		from failure group by failure.agent, failure.why
+		select work.agent, public.qorpera_self_building_word('error', work.last_error) as why, count(*) filter (where work.recent) as count,
+			count(*) filter (where not work.recent) as before, max(work.created_at) as last_at
+		from work where work.status = 'failed' and not public.qorpera_run_is_internal(work.id)
+		group by 1, 2
 	), dropped as (
 		select work.agent, lost.kind, lost.settled_at as at, lost.run_id,
 			case when lost.kind = 'coworker' then (
@@ -59,16 +53,15 @@ begin
 				join public.qorpera_execution_runs as asked on asked.id = wake.parent_run_id
 				join public.qorpera_profile_staff as sender on sender.profile_id = asked.profile_id
 					and sender.staff_agent_id = asked.staff_agent_id
-				where wake.run_id = lost.run_id) end as sender,
-			case when lost.reason in ('tries_used', 'work_saved', 'outcome_unknown', 'too_old') then lost.reason
-				else 'could_not_start' end as why
+				where wake.run_id = lost.run_id) end as sender, lost.reason as why
 		from public.qorpera_lost_handoffs as lost
 		join work on work.id = lost.run_id
 		where lost.profile_id = p_profile_id and lost.state = 'closed'
-			and lost.reason not in ('answered', 'resolved', 'a_person_decides', 'task_changed', 'task_gone')
+			and lost.reason not in ('stopped_by_a_member', 'resolved', 'task_changed', 'task_gone')
+			and public.qorpera_lost_handoff_settled(lost.run_id) is null
 			and lost.settled_at > coalesce(v_seen, v_week)
 	), approval as (
-		select review.id, review.created_at, review.tool_name,
+		select review.id, review.created_at, public.qorpera_self_building_word('tool', review.tool_name) as tool,
 			coalesce(nullif(split_part(staff.folder_path, '/', 3), ''), left(staff.display_name, 60)) as agent
 		from public.qorpera_action_reviews as review
 		join public.qorpera_shared_sessions as session on session.id = review.card_session_id and session.status = 'open'
@@ -82,11 +75,9 @@ begin
 	)
 	select jsonb_build_object('days', 7,
 		'refused', coalesce((select jsonb_agg(jsonb_build_object('agent', each.agent, 'tool', each.tool, 'rule', each.rule,
-				'count', each.count, 'before', each.before, 'lastAt', each.last_at,
-				'why', case when not public.qorpera_run_log_narrow(review.run_id) then left(review.reason, 240) end)
+				'count', each.count, 'before', each.before, 'lastAt', each.last_at)
 				order by each.count desc, each.before desc, each.agent, each.tool, each.rule)
-			from (select * from refused order by count desc, before desc, agent, tool, rule limit 5) as each
-			join public.qorpera_action_reviews as review on review.id = each.last_review), '[]'::jsonb),
+			from (select * from refused order by count desc, before desc, agent, tool, rule limit 5) as each), '[]'::jsonb),
 		'failed', coalesce((select jsonb_agg(jsonb_build_object('agent', each.agent, 'why', each.why, 'count', each.count,
 				'before', each.before, 'lastAt', each.last_at) order by each.count desc, each.before desc, each.agent, each.why)
 			from (select * from failed order by count desc, before desc, agent, why limit 5) as each), '[]'::jsonb),
@@ -94,7 +85,7 @@ begin
 				'from', each.sender, 'why', each.why, 'at', each.at)) order by each.at desc, each.run_id)
 			from (select * from dropped order by at desc, run_id limit 8) as each), '[]'::jsonb),
 		'approvals', jsonb_build_object('count', (select count(*) from approval),
-			'oldest', coalesce((select jsonb_agg(jsonb_build_object('agent', each.agent, 'tool', each.tool_name,
+			'oldest', coalesce((select jsonb_agg(jsonb_build_object('agent', each.agent, 'tool', each.tool,
 					'askedAt', each.created_at) order by each.created_at, each.id)
 				from (select * from approval order by created_at, id limit 3) as each), '[]'::jsonb)),
 		'truncated', (select count(*) > 5 from refused) or (select count(*) > 5 from failed) or (select count(*) > 8 from dropped))
@@ -113,8 +104,8 @@ revoke all on function public.qorpera_company_stops(uuid, uuid) from public, ano
 comment on function public.qorpera_company_stops(uuid, uuid) is
 	'20261001504000: what stopped a company''s work in the last 7 days, each with its count in the 7 days before: refused '
 	'actions, failed runs, dropped work (closed in qorpera_lost_handoffs since the Co-Founder''s last completed routine run) '
-	'and approval cards nobody answered. Company conversations only, never the platform''s own sessions, such as a stranger''s; a run that read files only some agents may read shows '
-	'no words of its own. At most 3,072 bytes.';
+	'and approval cards nobody answered. Company conversations only, never the platform''s own sessions, such as a stranger''s. '
+	'Tools, rules, errors and reasons are words of qorpera_self_building_word''s lists. At most 3,072 bytes.';
 
 do $patch$
 declare

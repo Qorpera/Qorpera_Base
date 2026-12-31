@@ -9,9 +9,9 @@ export interface RpcCatalogEntry {
 }
 
 export const RPC_CATALOG_META = {
-	migrationCount: 1033,
-	lastMigration: "20261001505000_human_task_wakes_run_again.sql",
-	migrationsSha256: "923a986ebada758d173d22f0600ed5acf2d07ddbb8e3ccf66cd623f31fd208b6",
+	migrationCount: 1032,
+	lastMigration: "20261001504000_company_senses_stops.sql",
+	migrationsSha256: "00eb7543daf263306d1ed0d20bcf7b0174b5534a727af44b51976eea58c6dad3",
 	rpcCount: 3441,
 } as const;
 
@@ -1800,7 +1800,7 @@ export const RPC_CATALOG = {
 	qorpera_lock_runtime_office_stop: { overloads: [{ r: ["p_request"], o: [] }], roles: [] },
 	qorpera_login_identity_releasing: { overloads: [{ r: ["p_profile_id","p_compute_identity_id","p_allocation_id"], o: [] }], roles: ["service_role"] },
 	qorpera_look_waits_for_place: { overloads: [{ r: ["p_automation","p_at"], o: [] }], roles: [] },
-	qorpera_lost_handoff_work: { overloads: [{ r: ["p_run_id"], o: [] }], roles: [] },
+	qorpera_lost_handoff_settled: { overloads: [{ r: ["p_run_id"], o: [] }], roles: [] },
 	qorpera_lost_handoffs_company: { overloads: [{ r: ["p_profile_id"], o: ["p_limit"] }], roles: [] },
 	qorpera_machine_account_fill_operation: { overloads: [{ r: ["p_envelope"], o: [] }], roles: [] },
 	qorpera_machine_checkin_ancestry: { overloads: [{ r: ["p_wake"], o: [] }], roles: [] },
@@ -2733,6 +2733,7 @@ export const RPC_CATALOG = {
 	qorpera_run_member_waits: { overloads: [{ r: ["p_run"], o: [] }], roles: [] },
 	qorpera_run_model_request_in_flight: { overloads: [{ r: ["p_run_id"], o: [] }], roles: [] },
 	qorpera_run_native_start_superseded: { overloads: [{ r: ["p_run_id"], o: [] }], roles: [] },
+	qorpera_run_never_began: { overloads: [{ r: ["p_run_id"], o: [] }], roles: [] },
 	qorpera_run_no_progress_since: { overloads: [{ r: ["p_run_id","p_started_at"], o: [] }], roles: [] },
 	qorpera_run_provider_json: { overloads: [{ r: ["p_run"], o: [] }], roles: [] },
 	qorpera_run_provider_refusal: { overloads: [{ r: ["p_run_id"], o: [] }], roles: [] },
@@ -2748,7 +2749,6 @@ export const RPC_CATALOG = {
 	qorpera_run_sign_in_interrupted: { overloads: [{ r: ["p_run"], o: [] }], roles: [] },
 	qorpera_run_sign_in_refused: { overloads: [{ r: ["p_run_id"], o: [] }], roles: [] },
 	qorpera_run_stall_minutes: { overloads: [{ r: [], o: [] }], roles: [] },
-	qorpera_run_started_interface_work: { overloads: [{ r: ["p_run_id"], o: [] }], roles: [] },
 	qorpera_run_surface_session: { overloads: [{ r: ["p_run_id"], o: [] }], roles: [] },
 	qorpera_run_usage_pause: { overloads: [{ r: ["p_run_id"], o: [] }], roles: [] },
 	qorpera_run_usage_pause_json: { overloads: [{ r: ["p_run_id"], o: [] }], roles: [] },
@@ -3107,7 +3107,7 @@ export const RPC_CATALOG = {
 	qorpera_start_runner_assignment: { overloads: [{ r: ["p_runner_id","p_session_token_sha256","p_assignment_id","p_job_id","p_assignment_capability_sha256"], o: ["p_native_lease_seconds"] }], roles: ["service_role"] },
 	qorpera_start_surface_session: { overloads: [{ r: ["p_surface_id","p_prompt"], o: ["p_title","p_origin_kind","p_origin_label","p_origin_ref","p_exploration_count","p_exploration_title","p_variant_labels","p_supersede_key"] }], roles: ["authenticated","service_role"] },
 	qorpera_start_surface_session_with_images: { overloads: [{ r: ["p_surface_id","p_prompt"], o: ["p_title","p_origin_kind","p_origin_label","p_origin_ref","p_exploration_count","p_exploration_title","p_variant_labels","p_client_input_id","p_images"] }], roles: ["authenticated"] },
-	qorpera_start_wake_again: { overloads: [{ r: ["p_run_id","p_continue"], o: [] }], roles: [] },
+	qorpera_start_wake_again: { overloads: [{ r: ["p_run_id"], o: [] }], roles: [] },
 	qorpera_starter_sponsor: { overloads: [{ r: ["p_profile_id","p_requester","p_staff_agent_id","p_prefer_binding_id"], o: [] }], roles: ["service_role"] },
 	qorpera_step_plan_rooms: { overloads: [{ r: ["p_login_id","p_at"], o: ["p_afresh"] }], roles: [] },
 	qorpera_step_surface_history: { overloads: [{ r: ["p_surface_id","p_direction"], o: [] }], roles: ["authenticated"] },

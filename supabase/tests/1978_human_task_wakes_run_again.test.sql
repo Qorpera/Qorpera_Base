@@ -90,6 +90,19 @@ begin
 end $$;
 rollback to savepoint moved_on;
 
+savepoint stopped;
+do $$
+declare
+	v_a jsonb := pg_temp.task_run((pg_temp.mark('91500000-0000-4000-8000-0000000000e1', 'declined')).wake_id); v_run uuid := (v_a ->> 'runId')::uuid;
+begin
+	perform pg_temp.ht_fail(v_run);
+	insert into public.qorpera_stopped_chains(profile_id, causal_root_id, stopped_run_id, stopped_by_user_id)
+	select profile_id, causal_root_id, run_id, '70700000-0000-4000-8000-000000000001' from public.qorpera_wake_occurrences where run_id = v_run;
+	perform pg_temp.ht_ok(pg_temp.ht_tick(v_run) ->> 'started' = '0' and (pg_temp.ht_row(v_run)).reason = 'stopped_by_a_member',
+		'a member''s Stop holds: ' || to_jsonb(pg_temp.ht_row(v_run))::text);
+end $$;
+rollback to savepoint stopped;
+
 savepoint payer_left;
 do $$
 declare

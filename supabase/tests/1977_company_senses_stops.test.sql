@@ -58,13 +58,13 @@ end $$;
 do $$
 declare v jsonb := pg_temp.st_stops();
 begin
-	perform pg_temp.base_assert(jsonb_array_length(v -> 'refused') = 1 and (v #> '{refused,0}') - 'lastAt' = '{"agent":"bob","tool":"send_email",
-		"rule":"not_requested","count":1,"before":2,"why":"The routine is about prices, not about writing to people."}'
+	perform pg_temp.base_assert(jsonb_array_length(v -> 'refused') = 1 and (v #> '{refused,0}') - 'lastAt' = '{"agent":"bob","tool":"own tool",
+		"rule":"not_requested","count":1,"before":2}'
 		and (v #>> '{refused,0,lastAt}')::timestamptz > now() - interval '1 hour', 'one refusal this week, two the week before: ' || v::text);
 	perform pg_temp.base_assert(jsonb_array_length(v -> 'failed') = 1 and (v #> '{failed,0}') - 'lastAt' = '{"agent":"bob",
 		"why":"NATIVE_CODEX_TURN_COMPLETION:PROVIDER_FAILED","count":0,"before":1}', 'a failure that did not come back: ' || v::text);
 	perform pg_temp.base_assert(v #> '{approvals,count}' = '1' and (v #> '{approvals,oldest,0}') - 'askedAt'
-		= '{"agent":"bob","tool":"send_email"}', 'a card waits: ' || v::text);
+		= '{"agent":"bob","tool":"own tool"}', 'a card waits: ' || v::text);
 end $$;
 
 savepoint a_stranger;
@@ -102,15 +102,11 @@ select pg_temp.base_assert(position('prices' in pg_temp.st_stops()::text) = 0, '
 select pg_temp.st_is('{approvals,count}', '0', 'nor its card');
 rollback to savepoint private_words;
 
-savepoint narrow_words;
-insert into public.qorpera_memory_run_logs(environment_id, run_id, session_id, narrow, run_path, run_key, toml_path_version, commit_id)
-select environment_id, id, session_id, true, 'QorperaOS/st/run.toml', 'qorperaos/st/run.toml', extensions.gen_random_uuid(), extensions.gen_random_uuid()
-from public.qorpera_execution_runs where id = (current_setting('qorpera_test.st_new')::jsonb ->> 'runId')::uuid;
-select pg_temp.st_is('{refused,0,why}', 'null', 'a run that read files only some may read keeps its words');
-select pg_temp.st_is('{refused,0,count}', '1', 'and is counted');
-select pg_temp.st_end((current_setting('qorpera_test.st_new')::jsonb ->> 'runId')::uuid, 'Words of the run');
-select pg_temp.st_is('{failed,0,why}', '"no reason given"', 'its failure keeps its words too');
-rollback to savepoint narrow_words;
+savepoint own_words;
+select pg_temp.st_end((current_setting('qorpera_test.st_new')::jsonb ->> 'runId')::uuid, 'Words of the run about prices [code=PRICES_OF_ANNA]');
+select pg_temp.st_is('{failed,0,why}', '"other"', 'an error is told by a known code only');
+select pg_temp.base_assert(pg_temp.st_stops()::text !~* 'prices|anna|send_email', 'no word of a run, a review or an error is shown: ' || pg_temp.st_stops()::text);
+rollback to savepoint own_words;
 
 do $$
 declare v_from jsonb := current_setting('qorpera_test.st_new')::jsonb; v_sent jsonb; v_run uuid; v jsonb;
@@ -122,15 +118,19 @@ begin
 	perform pg_temp.base_start(v_run);
 	perform pg_temp.st_end(v_run, 'Runner session expired after the final lease attempt');
 	perform pg_temp.st_is('{dropped}', '[]', 'work the platform will start again is not dropped');
-	perform pg_temp.st_is('{failed,0,why}', '"Runner session expired after the final lease attempt"', 'a reason without a code is told as it is');
-	update public.qorpera_lost_handoffs set state = 'closed', reason = 'answered', settled_at = clock_timestamp() where run_id = v_run;
-	perform pg_temp.st_is('{dropped}', '[]', 'work that was answered is not dropped');
-	update public.qorpera_lost_handoffs set reason = '23505: secret words of an error' where run_id = v_run;
-	perform pg_temp.st_is('{dropped,0,why}', '"could_not_start"', 'an error''s own words stay inside');
-	update public.qorpera_lost_handoffs set reason = 'work_saved' where run_id = v_run;
+	perform pg_temp.st_is('{failed,0,why}', '"other"', 'a reason without a code has no words');
+	update public.qorpera_lost_handoffs set state = 'closed', reason = 'stopped_by_a_member', settled_at = clock_timestamp() where run_id = v_run;
+	perform pg_temp.st_is('{dropped}', '[]', 'work a member stopped is not dropped');
+	update public.qorpera_lost_handoffs set reason = 'had_begun' where run_id = v_run;
+	insert into public.qorpera_stopped_chains(profile_id, causal_root_id, stopped_run_id, stopped_by_user_id)
+	select profile_id, causal_root_id, run_id, '92400000-0000-4000-8000-000000000001' from public.qorpera_wake_occurrences where run_id = v_run;
+	perform pg_temp.st_is('{dropped}', '[]', 'nor when the member stops it afterwards');
+	set local session_replication_role = replica;
+	delete from public.qorpera_stopped_chains where stopped_run_id = v_run;
+	set local session_replication_role = origin;
 	v := pg_temp.st_stops();
 	perform pg_temp.base_assert(jsonb_array_length(v -> 'dropped') = 1 and (v #> '{dropped,0}') - 'at'
-		= '{"agent":"carol","kind":"coworker","from":"bob","why":"work_saved"}', 'the message nobody goes on with: ' || v::text);
+		= '{"agent":"carol","kind":"coworker","from":"bob","why":"had_begun"}', 'the message nobody goes on with: ' || v::text);
 	perform pg_temp.base_public_send(v_from, 'final', 'st-final');
 	perform pg_temp.st_end((v_from ->> 'runId')::uuid);
 end $$;
@@ -161,8 +161,10 @@ set local session_replication_role = replica;
 insert into public.qorpera_action_reviews(profile_id, run_id, call_id, staff_agent_id, tool_name, effect, argument_sha256, action, decision,
 	built_in, reason, reviewer_model)
 select pg_temp.st_company(), (current_setting('qorpera_test.st_new')::jsonb ->> 'runId')::uuid, 'st-many-' || n,
-	'92400000-0000-4000-8000-000000000031', 'tool_' || n || repeat('x', 50), 'external', repeat('1a', 32), '{}', 'deny', 'none', repeat('ø', 500), 'gpt-6-luna'
-from generate_series(1, 12) as n;
+	'92400000-0000-4000-8000-000000000031', tool, 'external', repeat('1a', 32), '{}', 'deny', 'none', repeat('ø', 500), 'gpt-6-luna'
+from unnest(array['send_mail', 'machine_run', 'data_apply', 'publish_site', 'hire_agent', 'manage_code', 'place_phone_call'])
+	with ordinality as given(tool, n);
+update public.qorpera_profile_staff set folder_path = 'QorperaOS/agents/' || repeat('b', 500) where staff_agent_id = '92400000-0000-4000-8000-000000000031';
 set local session_replication_role = origin;
 do $$
 declare v jsonb := pg_temp.st_stops();

@@ -823,7 +823,7 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		kind: "behaviour",
 		date: "2026-12-31",
 		title: "You see what stopped the company's work",
-		text: "Your senses can now hold stops: what was refused, what failed, which approvals wait, and which work the platform has stopped trying, in the last 7 days and the 7 before. Until now each agent met these alone, and the same stop could come back every day. In a planning run, change the cause of the one that costs most, and a week later see from its count whether that worked. A coworker's message, a worker's result or a person's finished task whose run failed is tried again by itself up to three times; only what then still lies there is listed as dropped, for you to hand over once.",
+		text: "Your senses can now hold stops: what was refused, what failed, which approvals wait, and which work the platform has stopped trying, in the last 7 days and the 7 before. Until now each agent met these alone, and the same stop could come back every day. In a planning run, change the cause of the one that costs most, and a week later see from its count whether that worked. Work that woke an agent once, such as a coworker's message, a worker's result or a person's finished task, starts again by itself up to three times when its run never began. When the run had begun, nothing is started again: it is listed as dropped, and you look at what is already there and hand over the rest once.",
 	},
 ]);
 
