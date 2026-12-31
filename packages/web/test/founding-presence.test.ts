@@ -1,5 +1,5 @@
 import { PresenceSignatures } from "@qorpera/cloud-client/presence-signatures";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { type Cloud, CloudRpcError } from "../src/cloud/client.ts";
 import {
 	type FoundingLive,
@@ -160,6 +160,28 @@ async function until(check: () => boolean, what: string): Promise<void> {
 
 const last = <T>(list: T[]) => list[list.length - 1];
 
+function holdChecksOf(words: string) {
+	const verify = PresenceSignatures.verify.bind(PresenceSignatures);
+	let reached = false;
+	let letGo = (): void => {};
+	const held = new Promise<void>((resolve) => {
+		letGo = resolve;
+	});
+	const checks = vi.spyOn(PresenceSignatures, "verify").mockImplementation(async (key, bytes, signature) => {
+		const valid = await verify(key, bytes, signature);
+		if (new TextDecoder().decode(bytes).includes(JSON.stringify(words))) {
+			reached = true;
+			await held;
+		}
+		return valid;
+	});
+	onTestFinished(() => {
+		letGo();
+		checks.mockRestore();
+	});
+	return { reached: () => reached, letGo };
+}
+
 afterEach(async () => {
 	await Promise.all(handles.splice(0).map((handle) => handle.stop()));
 	vi.useRealTimers();
@@ -290,37 +312,23 @@ describe("a founding table's live presence", () => {
 		const boTab = open(hub, bo);
 		const otherTab = open(hub, bo);
 		await until(() => last(annaTab.tabs)?.length === 2, "Anna to see both tabs");
-		const verify = PresenceSignatures.verify.bind(PresenceSignatures);
-		let letGo = (): void => {};
-		const held = new Promise<void>((resolve) => {
-			letGo = resolve;
-		});
-		const checks = vi.spyOn(PresenceSignatures, "verify").mockImplementation(async (key, bytes, signature) => {
-			const valid = await verify(key, bytes, signature);
-			if (new TextDecoder().decode(bytes).includes('"AB"')) await held;
-			return valid;
-		});
-		try {
-			boTab.handle.sendLive("vision", "A", 1, true, true);
-			boTab.handle.sendLive("vision", "AB", 2, true, true);
-			boTab.handle.sendLive("role", "Design", 6, true, true);
-			await until(() => checks.mock.calls.length >= 2, "the second words to be checked");
-			otherTab.handle.sendLive("name", "Bakery", 6, true, true);
-			await until(() => annaTab.lives.some((live) => live.text === "Bakery"), "the other tab's words");
-			await settle();
-			expect(annaTab.lives.map((live) => live.text)).toEqual(["A", "Bakery"]);
-			letGo();
-			await until(() => annaTab.lives.length === 4, "every box's words");
-			expect(annaTab.lives.map((live) => [live.field, live.text])).toEqual([
-				["vision", "A"],
-				["name", "Bakery"],
-				["vision", "AB"],
-				["role", "Design"],
-			]);
-		} finally {
-			letGo();
-			checks.mockRestore();
-		}
+		const second = holdChecksOf("AB");
+		boTab.handle.sendLive("vision", "A", 1, true, true);
+		boTab.handle.sendLive("vision", "AB", 2, true, true);
+		boTab.handle.sendLive("role", "Design", 6, true, true);
+		await until(() => second.reached() && annaTab.lives.length > 0, "the second words to be checked");
+		otherTab.handle.sendLive("name", "Bakery", 6, true, true);
+		await until(() => annaTab.lives.some((live) => live.text === "Bakery"), "the other tab's words");
+		await settle();
+		expect(annaTab.lives.map((live) => live.text)).toEqual(["A", "Bakery"]);
+		second.letGo();
+		await until(() => annaTab.lives.length === 4, "every box's words");
+		expect(annaTab.lives.map((live) => [live.field, live.text])).toEqual([
+			["vision", "A"],
+			["name", "Bakery"],
+			["vision", "AB"],
+			["role", "Design"],
+		]);
 	});
 
 	async function boIsLookedUpAgain() {
@@ -367,6 +375,56 @@ describe("a founding table's live presence", () => {
 			["role", "Design"],
 		]);
 		expect(lookups()).toBe(1);
+	});
+
+	async function boFillsTheQueue(first: readonly [FoundingLive["field"], string][]) {
+		const { hub, annaTab, send } = await boIsLookedUpAgain();
+		let answer = (): void => {};
+		hub.lookup = new Promise((resolve) => {
+			answer = resolve;
+		});
+		await send([...first, ...drafts.slice(0, 31)]);
+		await settle();
+		const deliverAgain = (text: string, changes: Record<string, unknown> = {}) => {
+			const sent = hub.sent.find(({ payload }) => (payload as FoundingLive).text === text)!.payload;
+			const payload = { ...(sent as Record<string, unknown>), ...changes };
+			for (const channel of hub.channels) channel.live?.({ payload });
+		};
+		const told = async () => {
+			await settle();
+			expect(annaTab.lives).toEqual([]);
+			answer();
+			await until(() => annaTab.lives.length >= 2, "both boxes' newest words");
+			await settle();
+			return annaTab.lives.map((live) => [live.field, live.text]);
+		};
+		return { send, deliverAgain, told };
+	}
+
+	it("lets no forged message take the place of another box's real words when the queue is full", async () => {
+		const { send, deliverAgain, told } = await boFillsTheQueue([["name", "Bakery"]]);
+		const forged = holdChecksOf("forged");
+		deliverAgain("v31", { sequence: 9_000, field: "name", text: "forged" });
+		await until(forged.reached, "the forged words to be checked");
+		await send([["vision", "v32"]]);
+		await settle();
+		forged.letGo();
+		expect(await told()).toEqual([
+			["name", "Bakery"],
+			["vision", "v32"],
+		]);
+	});
+
+	it("keeps a box's newest words when an older real message of that box comes again and the queue is full", async () => {
+		const { deliverAgain, told } = await boFillsTheQueue([
+			["name", "Bak"],
+			["name", "Bakery"],
+		]);
+		deliverAgain("Bak");
+		expect(await told()).toEqual([
+			["name", "Bakery"],
+			["vision", "v31"],
+		]);
 	});
 
 	it("drops what waited for a lookup that failed, and asks again only for the next words", async () => {

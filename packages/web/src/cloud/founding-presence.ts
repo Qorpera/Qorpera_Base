@@ -89,6 +89,7 @@ interface LiveFrame {
 	typing: boolean;
 	own: boolean;
 	signature: string;
+	checked: boolean;
 }
 
 interface Identity {
@@ -197,7 +198,7 @@ export function joinFoundingPresence(
 		const unknown: string[] = [];
 		const now = Date.now();
 		for (const [id, entry] of identities) {
-			if (now - entry.at >= (entry.identity ? IDENTITY_TTL_MS : UNKNOWN_TTL_MS)) identities.delete(id);
+			if (!entry.identity && now - entry.at >= UNKNOWN_TTL_MS) identities.delete(id);
 		}
 		for (const remote of new Set(remotes)) {
 			const known = identities.get(remote);
@@ -226,6 +227,7 @@ export function joinFoundingPresence(
 					const at = Date.now();
 					for (const remote of unknown) {
 						const knownIdentity = found.get(remote);
+						identities.delete(remote);
 						identities.set(remote, { identity: knownIdentity, at });
 						if (!knownIdentity) {
 							lastState.delete(remote);
@@ -338,14 +340,24 @@ export function joinFoundingPresence(
 	const fresh = (remote: string, frame: LiveFrame): boolean =>
 		frame.source === channel && !stopped && frame.number > (lastLive.get(remote) ?? 0);
 
+	const genuine = (remote: string, publicKey: string, frame: LiveFrame): Promise<boolean> => {
+		const { number, field: at, text, caret, typing, own, signature } = frame;
+		const bytes = signedBytes(profileId, remote, number, "live", [at, text, caret, typing, own]);
+		return PresenceSignatures.verify(publicKey, bytes, signature).catch(() => false);
+	};
+
+	const makeRoom = (queued: LiveFrame[]): void => {
+		const checked = queued.filter((frame) => frame.checked).sort((a, b) => a.number - b.number);
+		if (checked.length <= MAX_WAITING_FRAMES) return;
+		const old = checked.find((frame, at) => checked.slice(at + 1).some((later) => later.field === frame.field));
+		if (old) queued.splice(queued.indexOf(old), 1);
+	};
+
 	const tellNewest = async (remote: string, person: Identity, frames: readonly LiveFrame[]): Promise<void> => {
 		const newest = new Map<FoundingField, LiveFrame>();
 		for (const frame of [...frames].sort((a, b) => b.number - a.number)) {
 			if (newest.has(frame.field) || !fresh(remote, frame)) continue;
-			const { number, field: at, text, caret, typing, own, signature } = frame;
-			const bytes = signedBytes(profileId, remote, number, "live", [at, text, caret, typing, own]);
-			if (await PresenceSignatures.verify(person.publicKey, bytes, signature).catch(() => false))
-				newest.set(at, frame);
+			if (await genuine(remote, person.publicKey, frame)) newest.set(frame.field, frame);
 		}
 		for (const frame of [...newest.values()].reverse()) {
 			if (!fresh(remote, frame)) continue;
@@ -397,19 +409,23 @@ export function joinFoundingPresence(
 			typeof signature !== "string"
 		)
 			return;
-		const frame = { source, number, field: at, text, caret, typing, own, signature };
-		const queued = waiting.get(remote);
-		if (!queued) {
-			waiting.set(remote, [frame]);
+		const key = identities.get(remote)?.identity?.publicKey;
+		const frame = { source, number, field: at, text, caret, typing, own, signature, checked: !key };
+		const queued = waiting.get(remote) ?? [];
+		queued.push(frame);
+		if (!waiting.has(remote)) {
+			waiting.set(remote, queued);
 			void takeWaiting(remote);
+		}
+		if (!key) {
+			makeRoom(queued);
 			return;
 		}
-		queued.push(frame);
-		if (queued.length > MAX_WAITING_FRAMES)
-			queued.splice(
-				queued.findIndex((old, index) => queued.slice(index + 1).some((later) => later.field === old.field)),
-				1,
-			);
+		void genuine(remote, key, frame).then((valid) => {
+			frame.checked = valid;
+			if (!valid && queued.includes(frame)) queued.splice(queued.indexOf(frame), 1);
+			makeRoom(queued);
+		});
 	};
 
 	const retry = (failed: RealtimeChannel | undefined): void => {
