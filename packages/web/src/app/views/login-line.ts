@@ -8,71 +8,101 @@ const REFRESH_MS = 60_000;
 const NAMES_SHOWN = 3;
 
 const providerName = (login: NamedLogin): string => (login.provider === "chatgpt" ? "ChatGPT" : "Claude");
-const loginName = (login: NamedLogin): string =>
-	login.account ? `${providerName(login)} (${login.account})` : providerName(login);
 
-export function loginTroubleText(trouble: LoginTrouble): string {
-	const provider = providerName(trouble);
-	const { account } = trouble;
-	switch (trouble.trouble) {
-		case "used_up": {
-			const time = trouble.until && Date.parse(trouble.until) > Date.now() ? fmtTime(trouble.until) : undefined;
-			const what = account
-				? time
-					? t("Your login {account} is used up until {time}.", { account, time })
-					: t("Your login {account} is used up.", { account })
-				: time
-					? t("Your {provider} login is used up until {time}.", { provider, time })
-					: t("Your {provider} login is used up.", { provider });
-			return `${what} ${time ? t("The work goes on by itself then.") : t("The work goes on by itself when it resets.")}`;
-		}
-		case "signed_out":
-			return `${account ? t("You are signed out of {provider} ({account}).", { provider, account }) : t("You are signed out of {provider}.", { provider })} ${t("Sign in again in Settings.")}`;
-		case "works_again":
-			return account
-				? t("Your login {account} works again.", { account })
-				: t("Your {provider} login works again.", { provider });
-		case "refused":
-			return refusedText(trouble);
-	}
+function companies(checkIns: readonly HeldCheckIn[]): readonly string[] {
+	return [...new Set(checkIns.map((item) => item.company))];
 }
 
-function refusedText(trouble: LoginTrouble): string {
-	const provider = providerName(trouble);
-	const { account, times } = trouble;
-	switch (trouble.refusal) {
-		case "model_not_allowed":
-			return t("Your Claude organisation does not allow the model your check-ins use. Ask its admin to allow it.");
-		case "key_no_access":
-			return t("Your Claude API key can't use the model your check-ins use. Check at Anthropic what it may use.");
-		case "organisation_settings":
-			return t("Your Claude organisation's settings do not allow Claude to work here. Ask its admin.");
-	}
-	const what =
-		times > 1
-			? account
-				? t("{provider} refused your login {account} {count} times.", { provider, account, count: times })
-				: t("{provider} refused your login {count} times.", { provider, count: times })
-			: account
-				? t("{provider} refused your login {account}.", { provider, account })
-				: t("{provider} refused your login.", { provider });
-	return `${what} ${t("Your subscription may have ended.")}`;
-}
-
-function companies(checkIns: readonly HeldCheckIn[]): string {
-	const names = [...new Set(checkIns.map((item) => item.company))];
+function listed(names: readonly string[]): string {
 	const shown = names.slice(0, NAMES_SHOWN).join(", ");
 	return names.length > NAMES_SHOWN
 		? t("{names} and {count} more", { names: shown, count: names.length - NAMES_SHOWN })
 		: shown;
 }
 
-export function heldText(checkIns: readonly HeldCheckIn[]): string {
-	const stopped = checkIns.filter((item) => item.stopped);
-	const next = checkIns.filter((item) => !item.stopped);
+const stoppedOf = (trouble: LoginTrouble) => companies(trouble.checkIns.filter((item) => item.stopped));
+const nextOf = (trouble: LoginTrouble) => companies(trouble.checkIns.filter((item) => !item.stopped));
+
+function resetsAt(trouble: LoginTrouble): string | undefined {
+	return trouble.until && Date.parse(trouble.until) > Date.now() ? fmtTime(trouble.until) : undefined;
+}
+
+function reason(trouble: LoginTrouble): string {
+	const provider = providerName(trouble);
+	const time = resetsAt(trouble);
+	switch (trouble.trouble) {
+		case "used_up":
+			return time
+				? t("your {provider} login is used up until {time}.", { provider, time })
+				: t("your {provider} login is used up.", { provider });
+		case "signed_out":
+			return t("you are signed out of {provider}.", { provider });
+		case "works_again":
+			return t("{provider} takes your login again.", { provider });
+		case "refused":
+			switch (trouble.refusal) {
+				case "model_not_allowed":
+					return t("your Claude organisation does not allow the model.");
+				case "key_no_access":
+					return t("your Claude API key can't use the model.");
+				case "organisation_settings":
+					return t("your Claude organisation does not let Claude work here.");
+			}
+			return t("{provider} refuses your login.", { provider });
+	}
+}
+
+export function loginTroubleText(trouble: LoginTrouble): string {
+	const why = reason(trouble);
+	const stopped = stoppedOf(trouble);
+	if (stopped.length === 0) {
+		const first =
+			trouble.trouble === "refused" && trouble.refusal === "chatgpt"
+				? t("{provider} refused your login.", { provider: providerName(trouble) })
+				: why.charAt(0).toLocaleUpperCase() + why.slice(1);
+		return `${first} ${t("Next to stop: {names}.", { names: listed(nextOf(trouble)) })}`;
+	}
+	const [name] = stopped;
+	if (trouble.trouble === "works_again")
+		return stopped.length === 1
+			? t("{name} is still off: {why}", { name: name!, why })
+			: t("{count} companies are still off: {why}", { count: stopped.length, why });
+	return stopped.length === 1
+		? t("{name} has stopped: {why}", { name: name!, why })
+		: t("{count} companies have stopped: {why}", { count: stopped.length, why });
+}
+
+function advice(trouble: LoginTrouble): string | false {
+	switch (trouble.trouble) {
+		case "used_up":
+			return resetsAt(trouble)
+				? t("The work goes on by itself then.")
+				: t("The work goes on by itself when it resets.");
+		case "signed_out":
+			return t("Sign in again in Settings.");
+		case "works_again":
+			return false;
+		case "refused":
+			switch (trouble.refusal) {
+				case "model_not_allowed":
+				case "organisation_settings":
+					return t("Ask the organisation's admin to allow it.");
+				case "key_no_access":
+					return t("Check at Anthropic what the key may use.");
+			}
+			return t("Your subscription may have ended.");
+	}
+}
+
+export function loginTroubleMore(trouble: LoginTrouble): string {
+	const stopped = stoppedOf(trouble);
+	const next = nextOf(trouble);
 	return [
-		stopped.length > 0 && t("Stopped: {names}.", { names: companies(stopped) }),
-		next.length > 0 && t("Next to stop: {names}.", { names: companies(next) }),
+		trouble.account && t("Login: {account}.", { account: trouble.account }),
+		trouble.trouble === "refused" && trouble.times > 1 && t("Refused {count} times.", { count: trouble.times }),
+		advice(trouble),
+		stopped.length > 1 && t("Stopped: {names}.", { names: listed(stopped) }),
+		stopped.length > 0 && next.length > 0 && t("Next to stop: {names}.", { names: listed(next) }),
 	]
 		.filter(Boolean)
 		.join(" ");
@@ -205,96 +235,98 @@ export class LoginLine {
 		});
 	}
 
-	#choiceButton(trouble: LoginTrouble, choice: Choice, all: boolean): HTMLElement {
+	#choiceButton(trouble: LoginTrouble, choice: Choice, all: boolean, primary = false): HTMLElement {
 		const count = choice.automationIds.length;
-		const name = loginName(choice.login);
-		const key = choice.login.kind === "api_key";
-		const label = !all
-			? key
-				? t("Continue on your API key")
-				: t("Continue on {name}", { name })
-			: count < trouble.checkIns.length
-				? key
-					? t("Continue {count} on your API key", { count })
-					: t("Continue {count} on {name}", { count, name })
-				: key
-					? t("Continue all on your API key")
-					: t("Continue all on {name}", { name });
-		const el = button(label, () => this.#continueOn(trouble, choice), { small: true });
-		el.dataset.action = `${all ? "all" : choice.automationIds[0]}:${choice.login.login}`;
+		const several = all && trouble.checkIns.length > 1;
+		const every = count === trouble.checkIns.length;
+		const { login } = choice;
+		const rivals = choices(trouble).filter(
+			(other) => other.login.kind === "plan" && other.login.provider === login.provider,
+		);
+		const name =
+			rivals.length > 1 && login.account ? `${providerName(login)} (${login.account})` : providerName(login);
+		const label =
+			login.kind === "api_key"
+				? !several
+					? t("Continue on your API key")
+					: every
+						? t("Continue all on your API key")
+						: t("Continue {count} on your API key", { count })
+				: !several
+					? t("Continue on {name}", { name })
+					: every
+						? t("Continue all on {name}", { name })
+						: t("Continue {count} on {name}", { count, name });
+		const el = button(label, () => this.#continueOn(trouble, choice), { small: true, primary });
+		el.dataset.action = `${all ? "all" : choice.automationIds[0]}:${login.login}`;
 		return el;
 	}
 
 	#line(trouble: LoginTrouble): HTMLElement {
 		const open = this.#open.has(trouble.login);
 		const offered = choices(trouble);
-		const several = trouble.checkIns.length > 1;
 		const plan = offered.find((choice) => choice.login.kind === "plan");
+		const others = offered.filter((choice) => choice !== plan);
 		const stopped = trouble.checkIns.some((item) => item.stopped);
-		const settings = button(t("Settings"), () => this.#openSubscriptions(), { small: true });
+		const settings = button(t("Settings"), () => this.#openSubscriptions(), { small: true, primary: !plan });
 		settings.dataset.action = "settings";
-		const each = h(
-			"button",
-			{
-				type: "button",
-				class: "login-line-each",
-				"aria-expanded": String(open),
-				"data-action": "each",
-				onclick: () => {
-					if (open) this.#open.delete(trouble.login);
-					else this.#open.add(trouble.login);
-					this.#draw();
-				},
-			},
-			open ? t("Show less") : t("Show each"),
-		);
-		const leave = button(stopped ? t("Leave them off") : t("Hide until one stops"), () => this.#leaveOff(trouble), {
-			small: true,
+		const plain = (label: string, action: string, onclick: () => void) =>
+			h("button", { type: "button", class: "login-line-plain", "data-action": action, onclick }, label);
+		const each = plain(open ? t("Show less") : t("Show each"), "each", () => {
+			if (open) this.#open.delete(trouble.login);
+			else this.#open.add(trouble.login);
+			this.#draw();
 		});
-		leave.dataset.action = "leave";
-		const main = plan ? this.#choiceButton(trouble, plan, several) : settings;
-		const text = loginTroubleText(trouble);
+		each.setAttribute("aria-expanded", String(open));
+		const leave = plain(stopped ? t("Leave them off") : t("Hide until one stops"), "leave", () =>
+			this.#leaveOff(trouble),
+		);
+		leave.classList.add("login-line-leave");
 		const problem = this.#problem?.login === trouble.login ? this.#problem.text : undefined;
 		return h(
 			"div",
 			{ class: `login-line${open ? " is-open" : ""}`, role: "status", "data-login": trouble.login },
-			h("p", { class: "login-line-what", title: text }, text),
-			h("p", { class: "login-line-held" }, heldText(trouble.checkIns)),
+			h("p", { class: "login-line-what" }, loginTroubleText(trouble)),
+			h("p", { class: "login-line-held" }, loginTroubleMore(trouble)),
 			h(
 				"div",
 				{ class: "login-line-acts" },
-				main,
+				plan ? this.#choiceButton(trouble, plan, true, true) : settings,
 				each,
-				h("span", { class: "login-line-more" }, plan ? settings : null, leave),
+				leave,
 			),
 			problem ? h("p", { class: "login-line-problem", role: "alert" }, problem) : null,
 			open
 				? h(
 						"div",
 						{ class: "login-line-list" },
-						offered.some((choice) => choice.login.kind === "api_key")
-							? h("p", { class: "login-line-cost" }, `${t("Continue on your API key")}: ${claudeCosts()}`)
-							: null,
 						h(
 							"ul",
 							null,
-							trouble.checkIns.map((item) =>
-								h(
+							trouble.checkIns.map((item) => {
+								const login =
+									item.offers.find((offer) => offer.login === plan?.login.login) ??
+									item.offers.find((offer) => offer.kind === "plan");
+								return h(
 									"li",
 									null,
 									h("span", { class: "login-line-name" }, `${item.company} · ${item.title}`),
 									h("span", { class: "login-line-state" }, item.stopped ? t("Stopped") : t("Next to stop")),
-									item.offers.map((login) =>
-										this.#choiceButton(trouble, { login, automationIds: [item.automationId] }, false),
-									),
-								),
+									login
+										? this.#choiceButton(trouble, { login, automationIds: [item.automationId] }, false)
+										: null,
+								);
+							}),
+						),
+						others.map((choice) =>
+							h(
+								"div",
+								{ class: "login-line-other" },
+								this.#choiceButton(trouble, choice, true),
+								choice.login.kind === "api_key" ? h("span", null, claudeCosts()) : null,
 							),
 						),
-						several
-							? offered
-									.filter((choice) => choice !== plan && choice.automationIds.length > 1)
-									.map((choice) => this.#choiceButton(trouble, choice, true))
-							: null,
+						plan ? h("div", { class: "login-line-other" }, settings) : null,
 					)
 				: null,
 		);

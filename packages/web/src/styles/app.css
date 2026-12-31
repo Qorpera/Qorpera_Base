@@ -111,21 +111,24 @@ label > input, label > select { font-weight: 400; }
 .login-line p { margin: 0; min-width: 0; overflow-wrap: anywhere; }
 .login-line-what { font-weight: 600; }
 .login-line-held { flex: 1 1 240px; color: var(--text-muted); }
-.login-line-acts, .login-line-more { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.login-line-acts { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
 .login-line .btn { border-radius: 999px; }
-.login-line .btn[aria-disabled="true"] { opacity: .6; cursor: default; }
-.login-line-each { padding: 4px; border: 0; background: none; color: inherit; font: inherit; text-decoration: underline; cursor: pointer; }
+.login-line button[aria-disabled="true"] { opacity: .6; cursor: default; }
+.login-line-plain { padding: 4px 0; border: 0; background: none; color: var(--text-muted); font: inherit; cursor: pointer; }
+.login-line-plain:hover { color: var(--text); text-decoration: underline; }
 .login-line-problem, .login-line-list { flex-basis: 100%; }
 .login-line-list ul { list-style: none; margin: 4px 0; padding: 0; }
-.login-line-list li { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; padding: 6px 0; border-top: 1px solid var(--border); }
+.login-line-list li, .login-line-other { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; padding: 6px 0; border-top: 1px solid var(--border); }
 .login-line-name { flex: 1 1 200px; min-width: 0; overflow-wrap: anywhere; }
-.login-line-state, .login-line-cost { color: var(--text-muted); }
+.login-line-state, .login-line-other { color: var(--text-muted); }
 @media (max-width: 760px) {
-	.login-line:not(.is-open) .login-line-what { flex-basis: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-	.login-line:not(.is-open) :is(.login-line-held, .login-line-more) { display: none; }
+	.login-line { padding-inline: 12px; }
+	.login-line-what { flex-basis: 100%; font-size: 12px; }
+	.login-line:not(.is-open) .login-line-what { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+	.login-line:not(.is-open) :is(.login-line-held, .login-line-leave) { display: none; }
 	.login-line:not(.is-open) .login-line-acts { flex-wrap: nowrap; min-width: 0; max-width: 100%; }
 	.login-line:not(.is-open) .login-line-acts .btn { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-	.login-line-each { flex: none; }
+	.login-line-plain { flex: none; }
 }
 .app-version-notice { position: fixed; z-index: 650; left: 50%; bottom: 16px; transform: translateX(-50%); max-width: calc(100% - 32px); }
 .app-version-notice[hidden] { display: none; }

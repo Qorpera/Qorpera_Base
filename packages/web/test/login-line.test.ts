@@ -3,7 +3,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mountApplication } from "../src/app/application.ts";
 import { ExecutionNotices } from "../src/app/views/execution-notices.ts";
-import { heldText, LoginLine, loginTroubleText } from "../src/app/views/login-line.ts";
+import { LoginLine, loginTroubleMore, loginTroubleText } from "../src/app/views/login-line.ts";
 import {
 	createWebLoginTroubles,
 	type HeldCheckIn,
@@ -80,38 +80,65 @@ function setup(first: readonly LoginTrouble[] | undefined) {
 }
 
 describe("the line about a login", () => {
-	it("says what is wrong in plain words, in English and in Danish", () => {
+	it("says first what stopped and why, then the rest, in English and in Danish", () => {
 		const until = new Date(Date.now() + 3_600_000).toISOString();
-		const said = () => [
-			loginTroubleText(refused()),
-			loginTroubleText(refused({ times: 1 })),
-			loginTroubleText(refused({ account: null, times: 2 })),
-			loginTroubleText(refused({ trouble: "signed_out" })),
-			loginTroubleText(refused({ trouble: "works_again" })),
-			loginTroubleText(refused({ trouble: "used_up", until })).replace(/(until|op til) .*?\. (?=[TA])/, "$1 …. "),
-			heldText(refused().checkIns),
-			heldText([1, 2, 3, 4, 5].map((n) => held(n, `C${n}`, true))),
-		];
+		const one = [held(11, "Alfa", true)];
+		const next = [held(13, "Gamma", false)];
+		const many = [1, 2, 3, 4, 5].map((n) => held(n, `C${n}`, true));
+		const said = () =>
+			[
+				refused(),
+				refused({ times: 1, checkIns: next }),
+				refused({ account: null, checkIns: one }),
+				refused({ trouble: "signed_out", checkIns: one }),
+				refused({ trouble: "signed_out", checkIns: next }),
+				refused({ trouble: "works_again" }),
+				refused({ trouble: "used_up", until, checkIns: many }),
+				refused({ provider: "claude", refusal: "model_not_allowed", checkIns: next }),
+			].map((trouble) => [
+				loginTroubleText(trouble).replace(/(until|op til) .*\.$/, "$1 …."),
+				loginTroubleMore(trouble),
+			]);
 		expect(said()).toEqual([
-			"ChatGPT refused your login anna@x.test 3 times. Your subscription may have ended.",
-			"ChatGPT refused your login anna@x.test. Your subscription may have ended.",
-			"ChatGPT refused your login 2 times. Your subscription may have ended.",
-			"You are signed out of ChatGPT (anna@x.test). Sign in again in Settings.",
-			"Your login anna@x.test works again.",
-			"Your login anna@x.test is used up until …. The work goes on by itself then.",
-			"Stopped: Alfa, Beta. Next to stop: Gamma.",
-			"Stopped: C1, C2, C3 and 2 more.",
+			[
+				"2 companies have stopped: ChatGPT refuses your login.",
+				"Login: anna@x.test. Refused 3 times. Your subscription may have ended. Stopped: Alfa, Beta. Next to stop: Gamma.",
+			],
+			["ChatGPT refused your login. Next to stop: Gamma.", "Login: anna@x.test. Your subscription may have ended."],
+			["Alfa has stopped: ChatGPT refuses your login.", "Refused 3 times. Your subscription may have ended."],
+			["Alfa has stopped: you are signed out of ChatGPT.", "Login: anna@x.test. Sign in again in Settings."],
+			["You are signed out of ChatGPT. Next to stop: Gamma.", "Login: anna@x.test. Sign in again in Settings."],
+			[
+				"2 companies are still off: ChatGPT takes your login again.",
+				"Login: anna@x.test. Stopped: Alfa, Beta. Next to stop: Gamma.",
+			],
+			[
+				"5 companies have stopped: your ChatGPT login is used up until ….",
+				"Login: anna@x.test. The work goes on by itself then. Stopped: C1, C2, C3 and 2 more.",
+			],
+			[
+				"Your Claude organisation does not allow the model. Next to stop: Gamma.",
+				"Login: anna@x.test. Refused 3 times. Ask the organisation's admin to allow it.",
+			],
 		]);
 		setLanguagePreference("da");
-		expect(said()).toEqual([
-			"ChatGPT afviste dit login anna@x.test 3 gange. Dit abonnement kan være udløbet.",
-			"ChatGPT afviste dit login anna@x.test. Dit abonnement kan være udløbet.",
-			"ChatGPT afviste dit login 2 gange. Dit abonnement kan være udløbet.",
-			"Du er logget ud af ChatGPT (anna@x.test). Log ind igen i Indstillinger.",
-			"Dit login anna@x.test virker igen.",
-			"Dit login anna@x.test er brugt op til …. Arbejdet fortsætter af sig selv derefter.",
-			"Står stille: Alfa, Beta. Stopper også: Gamma.",
-			"Står stille: C1, C2, C3 og 2 mere.",
+		expect(said().slice(0, 7)).toEqual([
+			[
+				"2 virksomheder står stille: ChatGPT afviser dit login.",
+				"Login: anna@x.test. Afvist 3 gange. Dit abonnement kan være udløbet. Står stille: Alfa, Beta. Næste: Gamma.",
+			],
+			["ChatGPT afviste dit login. Næste: Gamma.", "Login: anna@x.test. Dit abonnement kan være udløbet."],
+			["Alfa står stille: ChatGPT afviser dit login.", "Afvist 3 gange. Dit abonnement kan være udløbet."],
+			["Alfa står stille: du er logget ud af ChatGPT.", "Login: anna@x.test. Log ind igen i Indstillinger."],
+			["Du er logget ud af ChatGPT. Næste: Gamma.", "Login: anna@x.test. Log ind igen i Indstillinger."],
+			[
+				"2 virksomheder er stadig slået fra: ChatGPT tager imod dit login igen.",
+				"Login: anna@x.test. Står stille: Alfa, Beta. Næste: Gamma.",
+			],
+			[
+				"5 virksomheder står stille: dit ChatGPT-login er brugt op til ….",
+				"Login: anna@x.test. Arbejdet fortsætter af sig selv derefter. Står stille: C1, C2, C3 og 2 mere.",
+			],
 		]);
 	});
 
@@ -119,34 +146,48 @@ describe("the line about a login", () => {
 		const { client, view, press, buttons } = setup([refused()]);
 		await vi.advanceTimersByTimeAsync(0);
 		expect(view.el.hidden).toBe(false);
-		expect(buttons()).toEqual([
-			"Continue all on Claude (anna@claude.test)",
-			"Show each",
-			"Settings",
-			"Leave them off",
+		expect(buttons()).toEqual(["Continue all on Claude", "Show each", "Leave them off"]);
+		expect([...view.el.querySelectorAll(".btn-primary")].map((item) => item.textContent)).toEqual([
+			"Continue all on Claude",
 		]);
-		await press("Continue all on Claude (anna@claude.test)");
+		await press("Continue all on Claude");
 		expect(client.continueOn).toHaveBeenCalledExactlyOnceWith([id(11), id(12), id(13)], claude, expect.anything());
 		expect(view.el.hidden).toBe(true);
 	});
 
-	it("moves a single one, and offers a key only where it says what a key costs", async () => {
+	it("moves a single one, and offers the key once, for all, beside what it costs", async () => {
 		const { client, view, press, buttons } = setup([refused()]);
 		await vi.advanceTimersByTimeAsync(0);
 		expect(view.el.textContent).not.toContain("API key");
 		await press("Show each");
-		expect(view.el.textContent).toContain("Anthropic bills you for what Claude uses.");
 		expect([...view.el.querySelectorAll("li")].map((row) => row.textContent)).toEqual([
-			"Alfa · Co-Founder PulseStoppedContinue on Claude (anna@claude.test)Continue on your API key",
-			"Beta · Co-Founder PulseStoppedContinue on Claude (anna@claude.test)Continue on your API key",
-			"Gamma · Co-Founder PulseNext to stopContinue on Claude (anna@claude.test)Continue on your API key",
+			"Alfa · Co-Founder PulseStoppedContinue on Claude",
+			"Beta · Co-Founder PulseStoppedContinue on Claude",
+			"Gamma · Co-Founder PulseNext to stopContinue on Claude",
 		]);
-		expect(buttons()).toContain("Continue all on your API key");
-		await press("Continue on your API key", 1);
-		expect(client.continueOn).toHaveBeenCalledExactlyOnceWith([id(12)], key, expect.anything());
+		expect(view.el.querySelector(".login-line-other")?.textContent).toBe(
+			"Continue all on your API keyAnthropic bills you for what Claude uses.",
+		);
+		expect(buttons().at(-1)).toBe("Settings");
+		await press("Continue on Claude", 1);
+		expect(client.continueOn).toHaveBeenLastCalledWith([id(12)], claude, expect.anything());
+		const again = setup([refused()]);
+		await vi.advanceTimersByTimeAsync(0);
+		await again.press("Show each");
+		await again.press("Continue all on your API key");
+		expect(again.client.continueOn).toHaveBeenCalledExactlyOnceWith([id(11), id(12), id(13)], key, expect.anything());
 	});
 
-	it("never puts a key or a login that fits only some on the button for all", async () => {
+	it("names the address only where two logins of a provider can pay", async () => {
+		const second: NamedLogin = { ...claude, login: id(4), account: "bo@claude.test" };
+		const { press, buttons } = setup([refused({ checkIns: [held(11, "Alfa", true, [claude, second])] })]);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(buttons()[0]).toBe("Continue on Claude (anna@claude.test)");
+		await press("Show each");
+		expect(buttons()).toContain("Continue on Claude (bo@claude.test)");
+	});
+
+	it("never puts a key first, and says when a login fits only some", async () => {
 		const some = refused({ checkIns: [held(11, "Alfa", true, [key]), held(12, "Beta", true, [key])] });
 		const only = setup([some]);
 		await vi.advanceTimersByTimeAsync(0);
@@ -155,7 +196,7 @@ describe("the line about a login", () => {
 			refused({ checkIns: [held(11, "Alfa", true, [claude]), held(12, "Beta", true, [])] }),
 		]);
 		await vi.advanceTimersByTimeAsync(0);
-		expect(buttons()[0]).toBe("Continue 1 on Claude (anna@claude.test)");
+		expect(buttons()[0]).toBe("Continue 1 on Claude");
 	});
 
 	it("leaves off those that stopped, and says otherwise when none has", async () => {
@@ -174,10 +215,10 @@ describe("the line about a login", () => {
 		const { client, view, press } = setup([refused()]);
 		await vi.advanceTimersByTimeAsync(0);
 		client.continueOn.mockRejectedValueOnce(new Error("gone"));
-		await press("Continue all on Claude (anna@claude.test)");
+		await press("Continue all on Claude");
 		expect(view.el.querySelector('[role="alert"]')?.textContent).toBe("That didn't work. Try again.");
 		client.continueOn.mockResolvedValueOnce({ troubles: [refused()], continued: [id(11)] });
-		await press("Continue all on Claude (anna@claude.test)");
+		await press("Continue all on Claude");
 		expect(view.el.querySelector('[role="alert"]')?.textContent).toBe(
 			"Not every check-in could go on with that login. Try again.",
 		);
@@ -283,11 +324,11 @@ it("stands on the page with all companies and inside one, and goes with the acco
 	cleanup.push(mountApplication(root, f.cloud, f.api));
 	await vi.advanceTimersByTimeAsync(100);
 	const text = () => root.querySelector(".login-line-what")?.textContent;
-	expect(text()).toBe("ChatGPT refused your login anna@x.test 3 times. Your subscription may have ended.");
+	expect(text()).toBe("2 companies have stopped: ChatGPT refuses your login.");
 	location.hash = `#/c/${profileA.profileId}/new`;
 	window.dispatchEvent(new HashChangeEvent("hashchange"));
 	await vi.advanceTimersByTimeAsync(100);
-	expect(text()).toContain("ChatGPT refused your login");
+	expect(text()).toContain("ChatGPT refuses your login");
 	vi.stubGlobal(
 		"fetch",
 		vi.fn(async () => Response.json(wire([]))),
