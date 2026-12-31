@@ -484,6 +484,22 @@ the function answers 405 for non-POST requests, 413 when the webhook body exceed
 reading the body times out or is aborted, 400 when the body stream fails, is not JSON, or lacks a
 valid message id, and 401 when the signature is missing, invalid, or stale.
 
+**The website door.** The Edge Function `website-letter` makes a form on a company's website an email in its
+mailbox. It is a function of its own, so a flooded form does not hold the workers that hooks need. Anyone can
+post to it, so `qorpera_receive_website_letter` counts letters in the database (`qorpera_website_letter_counts`,
+purged with the deliveries) by visitor, by mailbox and by company, and caps a company's letters at a small share
+of its hourly budget. A letter counts only when it is stored. Letters use nothing of that budget or of the
+mailbox's minute, so they never limit hooks or email. A visitor is an IPv4 address or an IPv6 /64 from
+`cf-connecting-ip`, with a higher cap for the /48; the database gets only a keyed hash of them that changes every
+day (HMAC-SHA-256 with the function's service key). The first few letters of an hour wake a listener, within a number for the whole company; the others get a
+later `verified_at`, at most one run's fill an hour, and `qorpera_event_listener_waiting` shows them from then on.
+Members see every letter at once, marked `senderUnchecked`. The delivery is marked `website_letter` and the
+received record `sender_unchecked`. `qorpera_record_action_review` turns an allowed `send_mail`,
+`gmail_send_message` or `gmail_send_draft` to such an address into a member's question, and
+`qorpera_send_agent_mail` refuses it without that yes, until the company has written to the address or a member
+has said yes to it before. An agent's block of the address
+is refused by `manage_mail`, and `gmail_block_sender` becomes a member's question too.
+
 **Agents.** A routine on a mailbox is an event routine on its hook: `{kind:"event", hookId}`, optionally
 `only: ["mail.received"]`. An agent makes one with `manage_routine`; an owner or admin gives a mailbox to an agent
 in the Mailbox's Addresses (Jonas, 12 November 2026: giving an agent an email "should be more intuitive"), which

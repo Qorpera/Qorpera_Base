@@ -1388,6 +1388,7 @@ function threadLine(page: Page, summary: MailThreadSummary, ctx: ListRenderConte
 					? h("span", { class: "mailbox-by" }, `, ${sender}`)
 					: null,
 				summary.messages > 1 ? h("span", { class: "mailbox-n" }, String(summary.messages)) : null,
+				summary.senderUnchecked ? uncheckedMark() : null,
 			);
 	const line = summary.account
 		? h(
@@ -2447,6 +2448,7 @@ function messageItem(
 				},
 				avatar,
 				received ? outside(name, "strong") : h("strong", null, name),
+				received && message.senderUnchecked ? uncheckedMark() : null,
 				received ? outside(flat, "span", "mailbox-snippet") : h("span", { class: "mailbox-snippet" }, flat),
 				h("time", { class: "mailbox-time", datetime: message.at }, when(message.at)),
 			),
@@ -2467,6 +2469,9 @@ function messageItem(
 	const showHtml = htmlEntry !== null;
 	const truncated = showHtml ? received && message.htmlTruncated : received && message.textTruncated;
 	const notes = [
+		received && message.senderUnchecked
+			? t("Sent with a form on a website. Nobody has checked that the address belongs to the sender.")
+			: null,
 		received && message.automated ? t("Automated email") : null,
 		truncated ? t("This email is longer; only its start is shown.") : null,
 		message.textCleared ? t("This email's text is no longer kept.") : null,
@@ -2499,6 +2504,7 @@ function messageItem(
 					received && message.fromAddress && message.fromName
 						? outside(`<${message.fromAddress}>`, "span", "mailbox-muted")
 						: null,
+					received && message.senderUnchecked ? uncheckedMark() : null,
 					received
 						? h("span", { class: "mailbox-muted", title: t("From outside the company") }, `· ${t("outside")}`)
 						: null,
@@ -2523,6 +2529,8 @@ function messageItem(
 	messageStates.set(item, { ...state, hasHtmlFrame: showHtml });
 	return item;
 }
+
+const uncheckedMark = () => h("span", { class: "mailbox-state is-unchecked" }, t("Sender not checked"));
 
 function draftItem(page: Page, thread: string, send: MailWaitingSend): HTMLElement {
 	const agentId = send.staffAgent?.staffAgentId;

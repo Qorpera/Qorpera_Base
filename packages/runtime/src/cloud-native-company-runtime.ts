@@ -287,6 +287,7 @@ import {
 import {
 	type CompanyInterfacesContext,
 	loadCompanyInterfacesContext,
+	parseCompanyMailboxes,
 	parseSurfaceConflictDetails,
 	parseSurfaceSiblingSessions,
 	parseSurfaceTurnOpenChanges,
@@ -2518,14 +2519,21 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 		getFolder: () => CloudCompanyFolderClient,
 		signal: AbortSignal,
 	): Promise<CompanyInterfacesContext | null> {
-		let raw: unknown;
-		try {
-			raw = await this.#paths.call("qorpera_native_list_company_interfaces", { p_binding: binding }, signal);
-		} catch (error) {
-			if (signal.aborted) throw error;
-			return null;
-		}
-		return loadCompanyInterfacesContext(raw, getFolder, signal);
+		const read = async (method: "qorpera_native_list_company_interfaces" | "qorpera_list_agent_event_hooks") => {
+			try {
+				return await this.#paths.call(method, { p_binding: binding }, signal);
+			} catch (error) {
+				if (signal.aborted) throw error;
+				return null;
+			}
+		};
+		const [context, hooks] = await Promise.all([
+			read("qorpera_native_list_company_interfaces").then((raw) =>
+				loadCompanyInterfacesContext(raw, getFolder, signal),
+			),
+			read("qorpera_list_agent_event_hooks"),
+		]);
+		return context && { ...context, mailboxes: parseCompanyMailboxes(hooks) };
 	}
 
 	async #loadSurfaceCodingBinding(

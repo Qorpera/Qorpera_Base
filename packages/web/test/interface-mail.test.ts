@@ -336,6 +336,31 @@ describe("the views", () => {
 });
 
 describe("an open thread", () => {
+	it("marks a letter whose sender nobody checked, in the list and in the thread, and no other", async () => {
+		const { main } = await mailbox((mail) => {
+			mail.threads = [summary(1, { senderUnchecked: true, unread: true }), summary(2)];
+			mail.reads[thread(1)] = {
+				thread: thread(1),
+				address: ADDRESS.address,
+				messages: [received(1), received(2, { senderUnchecked: true })],
+				waiting: [],
+			};
+		});
+		await vi.waitFor(() => expect(rows(main)).toHaveLength(2));
+		expect(rows(main).map((row) => row.querySelector(".mailbox-state.is-unchecked")?.textContent)).toEqual([
+			"Sender not checked",
+			undefined,
+		]);
+		openRow(main, 0);
+		await vi.waitFor(() => expect(opened()?.querySelectorAll(".mailbox-message")).toHaveLength(2));
+		const [ordinary, letter] = opened()!.querySelectorAll<HTMLElement>(".mailbox-message");
+		expect(ordinary!.querySelector(".is-unchecked")).toBeNull();
+		expect(letter!.querySelector(".mailbox-from .is-unchecked")?.textContent).toBe("Sender not checked");
+		expect(letter!.querySelector(".mailbox-note")?.textContent).toBe(
+			"Sent with a form on a website. Nobody has checked that the address belongs to the sender.",
+		);
+	});
+
 	it("draws its messages as plain text with outside marks, and marks the thread read", async () => {
 		const { main, fake, controller } = await mailbox((mail) => {
 			mail.threads = [summary(1, { unread: true, messages: 2 })];

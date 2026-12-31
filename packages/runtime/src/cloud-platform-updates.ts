@@ -728,6 +728,13 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		text: "Your agents, conversations and coding sessions now use GPT-6.3 Astra (gpt-6.3-astra) by default on OpenAI. Earlier Astra choices move to this model. Members can still choose GPT-6.2 Sol (gpt-6.2-sol) in a conversation or in Settings. Existing Sol choices stay in effect.",
 	},
 	{
+		id: "website-forms-arrive",
+		kind: "capability",
+		date: "2026-12-31",
+		title: "Forms on the company's website can write to its mailbox",
+		text: "A form on the company's website can now send what a visitor writes straight to the company's mailbox, where it is answered like an email. Until now nothing told a session that builds a website where a form should send, so a form from before this may say thank you and send nothing. Look once at every website that is live: have a session try each form, and rebuild those that reach nobody. The company needs a mailbox first and somebody who answers it: if it has none, tell an owner or admin once that they can add one in Inbox. Sessions are given the mailbox's address themselves. Nobody has checked who wrote such a letter, so your first email to its address waits for a member's yes.",
+	},
+	{
 		id: "missions-dag-and-cross-surface-swarms",
 		kind: "capability",
 		date: "2026-12-12",
