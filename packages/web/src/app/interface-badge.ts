@@ -6,7 +6,8 @@ import { interfaceSource } from "./interfaces.ts";
 
 /** The company's waiting mail sends as `waiting` rows, their times to the second as every row's are. */
 function mailWaitingRows(company: CompanyController): TableRow[] {
-	return (company.store.get().mail?.waiting ?? []).map((item) => ({
+	const waiting = (company.store.get().mail?.waiting ?? []).filter((item) => !item.approvedAt);
+	return waiting.map((item) => ({
 		id: item.reviewId,
 		kind: "mail",
 		title: item.subject ?? null,

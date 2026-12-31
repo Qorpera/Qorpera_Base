@@ -368,6 +368,113 @@ describe("the Inbox", () => {
 		expect(lines(main)[0]!.classList.contains("is-waiting")).toBe(false);
 	});
 
+	it("keeps an approved send in sight until it is sent, and nobody can approve it twice", async () => {
+		const approved = { approvedAt: at(1) };
+		const { main, f, fake } = await mailbox((mail) => {
+			mail.threads = [summary(1, { state: "waiting" }), summary(2)];
+			mail.waiting = [waitingItem(id(901))];
+			mail.reads[thread(1)] = {
+				thread: thread(1),
+				address: ADDRESS.address,
+				messages: [received(3, { text: "We would like lunch for 40." })],
+				more: false,
+				waiting: [waitingSend(id(901), approved)],
+			};
+		});
+		vi.spyOn(f.api, "answerActionReview").mockImplementation(async (reviewId, _input, given) => {
+			fake.waiting = [waitingItem(id(901), approved)];
+			return { reviewId, answer: given, inputId: id(950), savedRuleId: null, woke: true };
+		});
+		await vi.waitFor(() => expect(button(main, "Send")).toBeDefined());
+		button(main, "Send")!.click();
+		await vi.waitFor(() =>
+			expect(texts(main, ".mailbox-section")).toEqual(["Approved, not sent yet", "Everything else"]),
+		);
+		const [line] = lines(main);
+		expect(texts(line!, ".mailbox-state")).toEqual(["Approved"]);
+		expect(line!.classList.contains("is-waiting")).toBe(false);
+		expect(line!.classList.contains("is-leaving")).toBe(false);
+		expect(texts(line!, ".mailbox-actions button")).toEqual([]);
+		expect(main.querySelector(".mailbox-tab .mailbox-count")).toBeNull();
+		line!.querySelector<HTMLButtonElement>(".mailbox-open")!.click();
+		await vi.waitFor(() => expect(main.querySelector(".mailbox-draft")).not.toBeNull());
+		const draft = main.querySelector<HTMLElement>(".mailbox-draft")!;
+		expect(draft.querySelector("strong")?.textContent).toBe("Approved. Ada sends it.");
+		expect(draft.querySelector(".mailbox-note")?.textContent).toContain(
+			"Not sent yet. If it takes long, write to Ada.",
+		);
+		expect(draft.classList.contains("is-leaving")).toBe(false);
+		expect(draft.querySelector(".mailbox-draft-actions")).toBeNull();
+	});
+
+	it("shows a send another member approved without asking again", async () => {
+		const approved = { approvedAt: at(1) };
+		const { main } = await mailbox((mail) => {
+			mail.threads = [summary(1), summary(2)];
+			mail.waiting = [waitingItem(id(901), approved), waitingItem(id(902), { thread: thread(2) })];
+			mail.reads[thread(1)] = {
+				thread: thread(1),
+				address: ADDRESS.address,
+				messages: [received(3, { text: "We would like lunch for 40." })],
+				more: false,
+				waiting: [waitingSend(id(901), approved)],
+			};
+		});
+		await vi.waitFor(() => expect(lines(main)).toHaveLength(2));
+		expect(texts(main, ".mailbox-tab .mailbox-count")).toEqual(["1"]);
+		const line = lines(main).find((each) => texts(each, ".mailbox-state").includes("Approved"))!;
+		line.querySelector<HTMLButtonElement>(".mailbox-open")!.click();
+		await vi.waitFor(() => expect(main.querySelector(".mailbox-draft")).not.toBeNull());
+		const draft = main.querySelector<HTMLElement>(".mailbox-draft")!;
+		expect(texts(draft, "button")).not.toContain("Send");
+		expect(draft.classList.contains("is-leaving")).toBe(false);
+	});
+
+	it("says which address nobody answers, and gives it to an agent there", async () => {
+		const { main, manage } = await mailbox((mail) => {
+			mail.addresses = [{ ...ADDRESS, hookId: id(950), status: "active", handledBy: [], routines: [] }];
+			mail.threads = [summary(1)];
+		});
+		const line = () => main.querySelector<HTMLElement>(".mailbox-nobody-answers");
+		await vi.waitFor(() => expect(line()?.textContent).toContain("No agent answers hello@acme.example."));
+		line()!.querySelector<HTMLButtonElement>(".mailbox-answerer")!.click();
+		menuRow("Bo").click();
+		await vi.waitFor(() => expect(manage.routines!.save).toHaveBeenCalledTimes(1));
+		expect(vi.mocked(manage.routines!.save).mock.calls[0]?.[0]).toMatchObject({
+			staffAgentId: bo.id,
+			trigger: { kind: "listener", source: "event", hookId: id(950) },
+		});
+		await vi.waitFor(() => expect(line()).toBeNull());
+	});
+
+	it("says nothing of an address that is paused, brought in from Google or answered", async () => {
+		const { main } = await mailbox((mail) => {
+			const free = { ...ADDRESS, status: "active", handledBy: [], routines: [] };
+			mail.addresses = [
+				{ ...ADDRESS, hookId: id(950), status: "active" },
+				{ ...free, address: "old@acme.example", hookId: id(951), status: "paused" },
+				{
+					...free,
+					address: "ada@gmail.example",
+					hookId: id(952),
+					kind: "google",
+					google: { state: "live", broughtIn: 3, total: 3, capped: false, lastWeek: 1 },
+				},
+			];
+			mail.threads = [summary(1)];
+		});
+		await vi.waitFor(() => expect(lines(main)).toHaveLength(1));
+		expect(main.querySelector(".mailbox-nobody-answers")).toBeNull();
+	});
+
+	it("tells a member who cannot choose, without the choice", async () => {
+		const { main } = await mailbox((mail) => {
+			mail.addresses = [{ ...ADDRESS, hookId: id(950), status: "active", handledBy: [], routines: [] }];
+		}, "viewer");
+		await vi.waitFor(() => expect(main.querySelector(".mailbox-nobody-answers")).not.toBeNull());
+		expect(main.querySelector(".mailbox-nobody-answers button")).toBeNull();
+	});
+
 	it("narrows the lines to what the search finds, and says when nothing does", async () => {
 		const { main } = await mailbox((mail) => {
 			mail.threads = [summary(1, { snippet: "About the cake" }), summary(2), summary(3, { fromName: "Mette Holm" })];

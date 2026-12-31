@@ -273,6 +273,7 @@ export interface MailWaitingSend {
 	readonly text?: string;
 	readonly attachments: readonly MailAttachment[];
 	readonly createdAt: string;
+	readonly approvedAt?: string;
 }
 
 export interface MailThread {
@@ -307,6 +308,7 @@ export interface MailWaitingItem {
 	/** The start of the text the agent wants to send, on one line. Absent before migration 20260930522000. */
 	readonly snippet?: string;
 	readonly createdAt: string;
+	readonly approvedAt?: string;
 }
 
 const absent = (value: unknown) => value === null || value === undefined;
@@ -581,6 +583,7 @@ function parseWaitingSend(value: unknown): MailWaitingSend {
 		...optional("text", shownText(item.text, 64_000)),
 		attachments: attachments(item.attachments),
 		createdAt: timestamp(item.createdAt, "mail waiting time"),
+		...(absent(item.approvedAt) ? {} : { approvedAt: timestamp(item.approvedAt, "mail approval time") }),
 	};
 }
 
@@ -598,6 +601,7 @@ function parseWaitingItem(value: unknown): MailWaitingItem {
 		...optional("subject", shownText(item.subject, 2048)),
 		...optional("snippet", shownText(item.snippet, 200)),
 		createdAt: timestamp(item.createdAt, "mail waiting time"),
+		...(absent(item.approvedAt) ? {} : { approvedAt: timestamp(item.approvedAt, "mail approval time") }),
 	};
 }
 
