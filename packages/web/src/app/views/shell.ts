@@ -90,6 +90,7 @@ import { type CompanyInterface, companyInterfaces, hiddenInterfaces } from "../i
 import { type PersonWhere, personWhere } from "../person-place.ts";
 import { contactPlaces, MEMBERS_ZONE, type RailContact, railContacts, weave } from "../rail-contacts.ts";
 import { appHash, conceptsHash, type Route, siteHash, surfaceHash } from "../router.ts";
+import { scheduleWords } from "../schedule-words.ts";
 import { automationClosedByClaude, automationOffForKey, automationOffOnKey } from "../surface-claude.ts";
 import { surfaceLookOf, surfaceSubtitleOf } from "../surface-kinds.ts";
 import { waitsToRun } from "../surface-usage.ts";
@@ -2555,7 +2556,8 @@ function syncAgentsHub(company: CompanyController, input: AgentsHubInput): HTMLE
 			state.busy[`automation:${automation.id}`] || state.busy[`automation:delete:${automation.id}`],
 		);
 		const owned = automationOwnerView(automation, viewer, role, members, state.codesOnKey);
-		const when = targetTitle ? `${targetTitle} · ${automation.scheduleSummary}` : automation.scheduleSummary;
+		const schedule = scheduleWords(automation.scheduleSummary);
+		const when = targetTitle ? `${targetTitle} · ${schedule}` : schedule;
 		const line = owned.note ? `${owned.note} · ${when}` : when;
 		const offered = owned.offeredToYou;
 		const closed = !automation.enabled && automationClosedByClaude(automation) !== undefined;
@@ -2639,7 +2641,10 @@ function syncAgentsHub(company: CompanyController, input: AgentsHubInput): HTMLE
 									? () => void deleteAutomation(company, automation.id)
 									: undefined;
 								withSurfaceMigrationSheet(company, (mod) =>
-									mod.openScheduleAgentSheet(store, automation, onDelete ? { onDelete } : undefined),
+									mod.openScheduleAgentSheet(store, automation, {
+										onDelete,
+										timeZone: company.store.get().team?.timeZone,
+									}),
 								);
 							},
 						},

@@ -11,6 +11,7 @@ import {
 	surfaceFigureChoices,
 	surfaceFigureIcon,
 } from "../../ui/surface-figure.ts";
+import { nextRunWords, SCHEDULE_PRESETS, scheduleStored, scheduleWords } from "../schedule-words.ts";
 import { automationClosedByClaude, automationOffForKey, automationOffOnKey, offKeyNote } from "../surface-claude.ts";
 import { type SurfaceKind, surfaceKindFigure, surfaceKindSubtitle } from "../surface-kinds.ts";
 import { type AutomationLogin, migrationPending, type SurfacesStore } from "../surfaces-store.ts";
@@ -609,13 +610,6 @@ export function openCreateSurfaceSheet(
 	nameInput.select();
 }
 
-const SCHEDULE_PRESETS: readonly string[] = [
-	phrase("Every day · 09:00"),
-	phrase("Every evening · 21:45"),
-	phrase("Every Monday · 09:00"),
-	phrase("Every hour"),
-];
-
 const runOn = (login: AutomationLogin) =>
 	login === "claude"
 		? t("Run on my Claude login")
@@ -632,7 +626,7 @@ const runsOn = (login: AutomationLogin) =>
 export function openScheduleAgentSheet(
 	store: SurfacesStore,
 	opened?: SurfaceAutomationSummary,
-	options?: { readonly onDelete?: () => void },
+	options?: { readonly onDelete?: (() => void) | undefined; readonly timeZone?: string | null | undefined },
 ): void {
 	const existing = opened && (store.state.automations.find((item) => item.id === opened.id) ?? opened);
 	const editing = Boolean(existing);
@@ -660,7 +654,7 @@ export function openScheduleAgentSheet(
 	const scheduleInput = h("input", {
 		type: "text",
 		class: "surface-create-input",
-		value: existing?.scheduleSummary ?? t(SCHEDULE_PRESETS[0]!),
+		value: scheduleWords(existing?.scheduleSummary ?? SCHEDULE_PRESETS[0]!),
 		placeholder: t("Every day · 09:00"),
 		autocomplete: "off",
 	});
@@ -682,6 +676,7 @@ export function openScheduleAgentSheet(
 			);
 		}),
 	);
+	const next = existing?.enabled ? nextRunWords(existing.nextRunAt, options?.timeZone) : "";
 	const surfaces = store.state.surfaces.filter((surface) => surface.status === "active");
 	const targetSelect = h(
 		"select",
@@ -780,7 +775,14 @@ export function openScheduleAgentSheet(
 		),
 		h("label", { class: "surface-create-field" }, h("span", null, t("Name")), nameInput),
 		h("label", { class: "surface-create-field" }, h("span", null, t("Prompt")), promptInput),
-		h("label", { class: "surface-create-field" }, h("span", null, t("Schedule")), scheduleInput, presets),
+		h(
+			"label",
+			{ class: "surface-create-field" },
+			h("span", null, t("Schedule")),
+			scheduleInput,
+			next ? h("span", { class: "surface-schedule-next" }, next) : null,
+			presets,
+		),
 		h("label", { class: "surface-create-field" }, h("span", null, t("Where results go")), targetSelect),
 		login,
 		keyNote,
@@ -809,7 +811,7 @@ export function openScheduleAgentSheet(
 		const payload = {
 			title,
 			prompt,
-			scheduleSummary: scheduleInput.value.trim() || t(SCHEDULE_PRESETS[0]!),
+			scheduleSummary: scheduleStored(scheduleInput.value) || SCHEDULE_PRESETS[0]!,
 			targetSurfaceSlug: targetSelect.value || null,
 		};
 		const done =

@@ -58,6 +58,7 @@ import { claudeKeyInText } from "../cloud/client.ts";
 import { phrase, t } from "../ui/preferences.ts";
 import { type SurfaceFigureId, surfaceFigureIcon } from "../ui/surface-figure.ts";
 import { deepEqual } from "./deep-equal.ts";
+import { scheduleRefusal } from "./schedule-words.ts";
 import { Store } from "./state.ts";
 import {
 	automationClosedByClaude,
@@ -2010,7 +2011,7 @@ export function localWorkspace(surface: SurfaceSummary): SurfaceWorkspace {
 
 function describe(error: unknown): string {
 	if (error instanceof CloudSurfacesError && error.code === "QRC04") return claudeCannotStart();
-	return error instanceof Error && error.message ? error.message : String(error);
+	return error instanceof Error && error.message ? (scheduleRefusal(error.message) ?? error.message) : String(error);
 }
 
 export interface QuietCall {
@@ -3072,7 +3073,7 @@ export class SurfacesStore {
 	async createScheduledAgent(input: CreateScheduledAgentInput): Promise<SurfaceAutomationSummary | undefined> {
 		const title = input.title.trim();
 		const prompt = input.prompt.trim();
-		const schedule = input.scheduleSummary.trim() || t("Every day · 09:00");
+		const schedule = input.scheduleSummary.trim() || "Every day · 09:00";
 		if (!title || !prompt) return undefined;
 		if (this.state.source === "cloud" && this.#options.client?.createAutomation) {
 			const created = await this.#run("automation:create", (client) =>
