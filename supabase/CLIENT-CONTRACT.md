@@ -3035,7 +3035,8 @@ machine.
   file's path and the session token only; no address, user agent, referrer, query or other header is stored, and no
   cookie is added. The count never changes the answer and delays it by at most 200 ms (none where the edge runtime
   has `EdgeRuntime.waitUntil`).
-- `profile-invitation-email`, `artifact-gc-worker`, `runner-control`,
+- `profile-invitation-email`, `login-mail` (20261001507000, the owner of a login that
+  holds check-ins up), `artifact-gc-worker`, `runner-control`,
   `runner-broker`, `runner-orchestrator`,
   `computer-hour-notices` (20260928249160, founders' hour emails),
   `mail-outbox` (20260928309740, email agents send from company mailboxes) —

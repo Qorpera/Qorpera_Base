@@ -66,6 +66,7 @@ function setup(first: readonly LoginTrouble[] | undefined) {
 		list: vi.fn<WebLoginTroubles["list"]>(async () => first),
 		continueOn: vi.fn<WebLoginTroubles["continueOn"]>(async (ids) => ({ troubles: [], continued: ids })),
 		leaveOff: vi.fn<WebLoginTroubles["leaveOff"]>(async () => []),
+		tellLanguage: vi.fn<WebLoginTroubles["tellLanguage"]>(async () => true),
 	};
 	const settings = vi.fn();
 	const view = new LoginLine(client, new AbortController().signal, settings);
@@ -311,6 +312,20 @@ describe("the line about a login", () => {
 		);
 	});
 
+	it("tells the platform the language of the app, for the mail, and again when it changes", async () => {
+		const { client } = setup([]);
+		expect(client.tellLanguage).not.toHaveBeenCalled();
+		client.tellLanguage.mockRejectedValueOnce(new Error("offline"));
+		await vi.advanceTimersByTimeAsync(180_000);
+		expect(client.tellLanguage.mock.calls).toEqual([["en"], ["en"]]);
+		client.tellLanguage.mockResolvedValueOnce(false);
+		setLanguagePreference("da");
+		await vi.advanceTimersByTimeAsync(120_000);
+		setLanguagePreference("en");
+		await vi.advanceTimersByTimeAsync(120_000);
+		expect(client.tellLanguage.mock.calls).toEqual([["en"], ["en"], ["da"]]);
+	});
+
 	it("keeps what it knew when a read fails, and stops asking a database without it", async () => {
 		const { client, view } = setup([refused()]);
 		await vi.advanceTimersByTimeAsync(0);
@@ -321,7 +336,9 @@ describe("the line about a login", () => {
 		await vi.advanceTimersByTimeAsync(300_000);
 		window.dispatchEvent(new Event("focus"));
 		await vi.advanceTimersByTimeAsync(0);
+		setLanguagePreference("da");
 		expect(without.client.list).toHaveBeenCalledTimes(1);
+		expect(without.client.tellLanguage).not.toHaveBeenCalled();
 		expect(without.view.el.hidden).toBe(true);
 	});
 
@@ -329,7 +346,7 @@ describe("the line about a login", () => {
 		const list = vi.fn<WebLoginTroubles["list"]>(async () => [refused()]);
 		const changed = vi.fn();
 		const view = new LoginLine(
-			{ list, continueOn: vi.fn(), leaveOff: vi.fn() },
+			{ list, continueOn: vi.fn(), leaveOff: vi.fn(), tellLanguage: async () => true },
 			new AbortController().signal,
 			vi.fn(),
 			changed,

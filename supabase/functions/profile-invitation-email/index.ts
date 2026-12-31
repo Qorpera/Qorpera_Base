@@ -1,14 +1,12 @@
-import { withTimeoutScope } from "../_shared/abort-timeout.ts";
 import {
 	configuredSecretKeys,
 	constantTimeIncludes,
 	jsonResponse,
-	parseResendError,
 	preferredServiceKey,
-	readBoundedJson,
 	withAbortSignal,
 } from "../_shared/http-guards.ts";
 import { getCachedPostgrestClient } from "../_shared/postgrest-rpc.ts";
+import { sendResendEmail } from "../_shared/resend-email.ts";
 import {
 	type ClaimedInvitationDeliveries,
 	deliverProfileInvitationBatch,
@@ -21,7 +19,6 @@ import {
 } from "../_shared/profile-invitation-email.ts";
 
 const BATCH = 10;
-const RESEND_RESPONSE_MAX_BYTES = 64 * 1024;
 
 interface FunctionConfiguration {
 	supabaseUrl: string;
@@ -71,54 +68,14 @@ class ResendInvitationEmailProvider implements InvitationEmailProvider {
 		email: ProfileInvitationEmail,
 		idempotencyKey: string,
 	): Promise<{ messageId: string }> {
-		return withTimeoutScope(15_000, async (signal) => {
-			let response: Response;
-			try {
-				response = await fetch("https://api.resend.com/emails", {
-					method: "POST",
-					headers: {
-						Authorization: `Bearer ${this.apiKey}`,
-						"Content-Type": "application/json",
-						"Idempotency-Key": idempotencyKey,
-					},
-					body: JSON.stringify({
-						from: this.from,
-						to: [job.recipientEmail],
-						subject: email.subject,
-						text: email.text,
-						html: email.html,
-					}),
-					redirect: "error",
-					signal,
-				});
-			} catch (error) {
-				throw new InvitationEmailSendError(
-					error instanceof Error ? error.message : "Resend request failed",
-					true,
-				);
-			}
-			if (!response.ok) {
-				const parsed = await parseResendError(response, signal);
-				throw new InvitationEmailSendError(parsed.message, parsed.retryable);
-			}
-			let body: unknown;
-			try {
-				body = await readBoundedJson(response, RESEND_RESPONSE_MAX_BYTES, {
-					signal,
-					ignoreContentLength: response.headers.has("content-encoding"),
-				});
-			} catch {
-				throw new InvitationEmailSendError("Resend returned an invalid response", true);
-			}
-			if (!body || typeof body !== "object" || Array.isArray(body)) {
-				throw new InvitationEmailSendError("Resend returned an invalid response", true);
-			}
-			const messageId = (body as Record<string, unknown>).id;
-			if (typeof messageId !== "string" || !messageId.trim() || messageId.length > 256) {
-				throw new InvitationEmailSendError("Resend returned an invalid message id", true);
-			}
-			return { messageId };
-		});
+		const { subject, text, html } = email;
+		const answer = await sendResendEmail(
+			this.apiKey,
+			{ from: this.from, to: job.recipientEmail, subject, text, html },
+			idempotencyKey,
+		);
+		if ("error" in answer) throw new InvitationEmailSendError(answer.error, answer.retryable);
+		return answer;
 	}
 }
 

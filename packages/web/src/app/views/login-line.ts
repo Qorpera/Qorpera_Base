@@ -3,7 +3,7 @@ import type { MemberNotification } from "../../cloud/member-notifications.ts";
 import { modelName } from "../../cloud/session-model.ts";
 import { claudeCosts } from "../../ui/claude-words.ts";
 import { button, fmtTime, h } from "../../ui/dom.ts";
-import { t } from "../../ui/preferences.ts";
+import { presentationLocale, t } from "../../ui/preferences.ts";
 
 const REFRESH_MS = 60_000;
 const NAMES_SHOWN = 3;
@@ -150,6 +150,8 @@ export class LoginLine {
 	#troubles: readonly LoginTrouble[] = [];
 	#told = false;
 	#missing = false;
+	#language: "en" | "da" | "missing" | undefined;
+	#telling = false;
 	#open = new Set<string>();
 	#problem: { login: string; text: string } | undefined;
 	#busy = false;
@@ -169,6 +171,7 @@ export class LoginLine {
 		signal.addEventListener("abort", () => this.dispose(), { once: true, ...listens });
 		window.addEventListener("focus", () => void this.refresh(), listens);
 		window.addEventListener("online", () => void this.refresh(), listens);
+		window.addEventListener("qorpera-language-change", () => void this.#tellLanguage(), listens);
 		this.#timer = setInterval(() => void this.refresh(), REFRESH_MS);
 		void this.refresh();
 	}
@@ -221,9 +224,23 @@ export class LoginLine {
 		this.el.remove();
 	}
 
+	async #tellLanguage(): Promise<void> {
+		const language = presentationLocale();
+		if (!this.#told || this.#telling || this.#language === "missing" || this.#language === language) return;
+		this.#telling = true;
+		try {
+			this.#language = (await this.#client.tellLanguage(language)) ? language : "missing";
+		} catch {
+			// WHY: it is told again with the next read of the logins.
+		} finally {
+			this.#telling = false;
+		}
+	}
+
 	#show(troubles: readonly LoginTrouble[]): void {
 		const changed = !this.#told || JSON.stringify(troubles) !== JSON.stringify(this.#troubles);
 		this.#told = true;
+		void this.#tellLanguage();
 		this.#troubles = troubles;
 		this.#draw();
 		if (changed) this.#onChange?.();

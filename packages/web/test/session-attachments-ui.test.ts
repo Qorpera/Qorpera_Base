@@ -190,6 +190,7 @@ async function setup() {
 				!String(url).endsWith("/qorpera_list_cloud_routines") &&
 				!String(url).endsWith("/qorpera_list_member_notifications") &&
 				!String(url).endsWith("/qorpera_list_login_troubles") &&
+				!String(url).endsWith("/qorpera_tell_app_language") &&
 				!String(url).endsWith("/qorpera_list_session_turn_requests") &&
 				!String(url).endsWith("/qorpera_select_member_session_account") &&
 				!String(url).endsWith("/qorpera_get_native_account_refresh") &&

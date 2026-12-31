@@ -20,6 +20,9 @@ verify_enabled = true
 [functions.profile-invitation-email]
 verify_jwt = false
 
+[functions.login-mail]
+verify_jwt = false
+
 # The cleanup worker accepts a modern non-JWT Supabase secret key through its
 # own exact-key boundary. The platform JWT gate cannot
 # parse sb_secret keys, so it is disabled here and the handler remains the
