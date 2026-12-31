@@ -798,13 +798,6 @@ describe("the Mailbox's badge (§3 badge)", () => {
 				to: [],
 				createdAt: at(2),
 			},
-			{
-				reviewId: id(903),
-				staffAgent: { staffAgentId: bo.id },
-				to: [],
-				createdAt: at(2),
-				approvedAt: at(3),
-			},
 		];
 		await readMail(controller, f);
 		const file = companyInterfaces(controller).find((entry) => entry.name === "mailbox")?.file;

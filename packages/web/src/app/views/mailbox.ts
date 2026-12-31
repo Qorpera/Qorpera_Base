@@ -1053,7 +1053,7 @@ function manageOf(page: Page): ManageViews | null {
 
 function waitingItems(page: Page): readonly MailWaitingItem[] {
 	const mail = page.company.store.get().mail;
-	return (mail?.waiting ?? []).filter((item) => !item.approvedAt && !mail?.answers[item.reviewId]?.answered);
+	return (mail?.waiting ?? []).filter((item) => !mail?.answers[item.reviewId]?.answered);
 }
 
 function matches(ctx: ListRenderContext, ...words: (string | undefined)[]): boolean {
@@ -1071,18 +1071,12 @@ function listView(page: Page): HTMLElement {
 	const waiting = ui.tab === "inbox" ? (mail?.waiting ?? []) : [];
 	const waitingThreads = new Set(waiting.flatMap((item) => (item.thread ? [item.thread] : [])));
 	const summaries = new Map(list.threads.map((item) => [item.thread, item]));
-	const waitingLines = (approved: boolean) =>
-		waiting
-			.filter((item) => {
-				const summary = item.thread ? summaries.get(item.thread) : undefined;
-				return (
-					(item.approvedAt !== undefined) === approved &&
-					matches(ctx, item.subject, item.snippet, ...item.to, summary?.fromName, summary?.fromAddress)
-				);
-			})
-			.map((item) => waitingLine(page, item, item.thread ? summaries.get(item.thread) : undefined, ctx));
-	const waitingRows = waitingLines(false);
-	const approvedRows = waitingLines(true);
+	const waitingRows = waiting
+		.filter((item) => {
+			const summary = item.thread ? summaries.get(item.thread) : undefined;
+			return matches(ctx, item.subject, item.snippet, ...item.to, summary?.fromName, summary?.fromAddress);
+		})
+		.map((item) => waitingLine(page, item, item.thread ? summaries.get(item.thread) : undefined, ctx));
 	const rest = list.threads.filter(
 		(item) =>
 			!waitingThreads.has(item.thread) &&
@@ -1106,7 +1100,7 @@ function listView(page: Page): HTMLElement {
 		.map((entry) => entry.row);
 	const google = ui.tab === "inbox" ? googleLine(page) : null;
 	const nobody = ui.tab === "inbox" ? nobodyAnswersLine(page) : null;
-	if (list.status === "ready" && !rows.length && !waitingRows.length && !approvedRows.length && !list.next) {
+	if (list.status === "ready" && !rows.length && !waitingRows.length && !list.next) {
 		if (ui.search.trim()) return h("p", { class: "mailbox-none" }, t("No mail matches."));
 		if (ui.tab === "sent") return h("p", { class: "mailbox-none" }, t("Nothing has been sent yet."));
 		if (ui.tab === "starred") return h("p", { class: "mailbox-none" }, t("No starred emails."));
@@ -1138,20 +1132,10 @@ function listView(page: Page): HTMLElement {
 					h("ul", { class: "mailbox-lines" }, ...waitingRows),
 				)
 			: null,
-		approvedRows.length
-			? h(
-					"section",
-					{ "aria-labelledby": "mailbox-approved" },
-					h("h2", { id: "mailbox-approved", class: "mailbox-section" }, t("Approved, not sent yet")),
-					h("ul", { class: "mailbox-lines" }, ...approvedRows),
-				)
-			: null,
 		h(
 			"section",
 			{ "aria-label": sectionLabel },
-			(waitingRows.length || approvedRows.length) && rows.length
-				? h("h2", { class: "mailbox-section" }, t("Everything else"))
-				: null,
+			waitingRows.length && rows.length ? h("h2", { class: "mailbox-section" }, t("Everything else")) : null,
 			list.status === "error" && !list.threads.length
 				? notice(
 						"danger",
@@ -1182,12 +1166,12 @@ function fresh(page: Page, addresses: readonly MailAddress[]): HTMLElement {
 			h("h1", null, t("No Digital Post yet")),
 			h("p", null, t("Letters from public authorities come here as Digital Post delivers them.")),
 		);
-	const agent = first?.handledBy[0];
+	const [agent] = handlersOf(page, first.address);
 	return h(
 		"div",
 		{ class: "mailbox-empty" },
 		agent ? figure(page, agent.staffAgentId, agent.name, 84) : null,
-		h("h1", null, first ? t("{address} is ready", { address: first.address }) : t("No mail yet")),
+		h("h1", null, agent || first.google ? t("{address} is ready", { address: first.address }) : t("No mail yet")),
 		h(
 			"p",
 			null,
@@ -1611,9 +1595,7 @@ function waitingLine(
 		h(
 			"span",
 			{ class: "mailbox-line" },
-			item.approvedAt
-				? h("span", { class: "mailbox-state" }, t("Approved"))
-				: h("span", { class: "mailbox-state is-waiting" }, t("Waiting for you")),
+			h("span", { class: "mailbox-state is-waiting" }, t("Waiting for you")),
 			recipients ? h("span", { class: "mailbox-recipients", title: recipients }, recipients) : null,
 			h("span", { class: "mailbox-subject" }, item.subject || summary?.subject || t("(no subject)")),
 			item.snippet ? h("span", { class: "mailbox-snippet" }, dash(), `${agent}: ${item.snippet}`) : null,
@@ -1623,7 +1605,7 @@ function waitingLine(
 	return h(
 		"li",
 		{
-			class: `mailbox-row${item.approvedAt ? "" : " is-waiting"}${answered && !item.approvedAt ? " is-leaving" : ""}`,
+			class: `mailbox-row is-waiting${answered ? " is-leaving" : ""}`,
 			onclick: thread ? wholeLine(() => openThread(page, thread)) : null,
 		},
 		thread
@@ -1649,19 +1631,10 @@ function waitingLine(
 						...content,
 					)
 				: h("span", { class: "mailbox-open" }, ...content),
+		h("span", { class: "mailbox-actions" }, ...answerButtons(page, thread, item.reviewId, item.sessionId)),
 		h(
 			"span",
-			{ class: "mailbox-actions" },
-			...(item.approvedAt ? [] : answerButtons(page, thread, item.reviewId, item.sessionId)),
-		),
-		h(
-			"span",
-			{
-				class: "mailbox-handler",
-				title: item.approvedAt
-					? t("Approved. {name} sends it.", { name: agent })
-					: t("{name} wants to send this", { name: agent }),
-			},
+			{ class: "mailbox-handler", title: t("{name} wants to send this", { name: agent }) },
 			figure(page, agentId, item.staffAgent?.name, 26),
 		),
 		h("time", { class: "mailbox-time", datetime: item.createdAt }, when(item.createdAt, ctx)),
@@ -2555,27 +2528,19 @@ function draftItem(page: Page, thread: string, send: MailWaitingSend): HTMLEleme
 	const agentId = send.staffAgent?.staffAgentId;
 	const agent = agentName(page, agentId, send.staffAgent?.name);
 	const given = page.company.store.get().mail?.answers[send.reviewId];
-	const approved = send.approvedAt !== undefined;
-	const buttons = given?.answered || approved ? [] : answerButtons(page, thread, send.reviewId, send.sessionId);
-	const href = agentHref(page, agentId);
+	const buttons = given?.answered ? [] : answerButtons(page, thread, send.reviewId, send.sessionId);
 	const files = send.attachments.map((attachment) => attachment.filename).join(", ");
 	return h(
 		"div",
-		{ class: `mailbox-draft${given?.answered && !approved ? " is-leaving" : ""}`, "data-review-id": send.reviewId },
+		{ class: `mailbox-draft${given?.answered ? " is-leaving" : ""}`, "data-review-id": send.reviewId },
 		figure(page, agentId, send.staffAgent?.name, 40),
 		h(
 			"div",
 			{ class: "mailbox-message-body" },
 			h(
 				"div",
-				{ class: `mailbox-draft-head${approved ? " is-approved" : ""}` },
-				h(
-					"strong",
-					null,
-					approved
-						? t("Approved. {name} sends it.", { name: agent })
-						: t("{name} wants to send this", { name: agent }),
-				),
+				{ class: "mailbox-draft-head" },
+				h("strong", null, t("{name} wants to send this", { name: agent })),
 				send.to.length ? h("span", { class: "mailbox-muted" }, t("to {who}", { who: send.to.join(", ") })) : null,
 			),
 			send.cc.length ? h("p", { class: "mailbox-draft-field" }, t("cc {who}", { who: send.cc.join(", ") })) : null,
@@ -2584,16 +2549,9 @@ function draftItem(page: Page, thread: string, send: MailWaitingSend): HTMLEleme
 			files ? h("p", { class: "mailbox-files" }, icon("attach"), h("span", null, files)) : null,
 			buttons.length
 				? h("div", { class: "mailbox-draft-actions" }, ...buttons.reverse())
-				: approved
-					? h(
-							"p",
-							{ class: "mailbox-note" },
-							t("Not sent yet. If it takes long, write to {name}.", { name: agent }),
-							href ? h("a", { href }, ` ${t("Open {name}'s thread", { name: agent })}`) : null,
-						)
-					: given?.answered
-						? null
-						: h("p", { class: "mailbox-note" }, t("This send waits for someone who can answer it.")),
+				: given?.answered
+					? null
+					: h("p", { class: "mailbox-note" }, t("This send waits for someone who can answer it.")),
 			answerError(page, send.reviewId, agentId, send.staffAgent?.name),
 		),
 	);
@@ -3300,12 +3258,7 @@ function googleList(page: Page): HTMLElement | null {
 function nobodyAnswersLine(page: Page): HTMLElement | null {
 	const { ui, company } = page;
 	const free = (company.store.get().mail?.addresses ?? []).flatMap(({ address, hookId, status, google }) =>
-		hookId &&
-		status === "active" &&
-		!google &&
-		(!handlersOf(page, address).length || ui.answering?.address === address)
-			? [{ address, hookId }]
-			: [],
+		hookId && status === "active" && !google && !handlersOf(page, address).length ? [{ address, hookId }] : [],
 	);
 	if (!free.length) return null;
 	const calls = manageOf(page)?.calls;
