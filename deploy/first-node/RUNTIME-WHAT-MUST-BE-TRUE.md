@@ -71,8 +71,9 @@ Each stranger gets a machine of its own, which is removed when it is done. A cod
 member's sessions on a repository, so a server the maker or an earlier stranger left running could have answered for the
 commit. It costs the start of a machine each time, and waits when the node is full.
 
-It never sends a form to the company or to anybody else. So a sentence about a page with such a form stops at what a
-visitor sees before sending. That letters arrive is shown by the company's own test of the form, not by a stranger.
+It never sends a form that sends something outside the machine, to the company or to anybody else. So a sentence about a
+page with such a form stops at what a visitor sees before sending: what "shown when" describes after that was not seen, and
+is a `failed`. A web app's own form that writes only to its server on the machine is sent and judged like anything else. That letters arrive is shown by the company's own test of the form, not by a stranger.
 
 | It says | Then |
 |---|---|

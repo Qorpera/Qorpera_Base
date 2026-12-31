@@ -71,6 +71,7 @@ describe("what must be true", () => {
 		const text = words(["start_surface_session", "to_prove"]);
 		expect(text).toContain("An empty place costs nothing; made-up work does.");
 		expect(text).toContain("begin without waiting for an answer");
+		expect(text).toContain("so shownWhen stops at what is seen before a form is sent");
 	});
 
 	it("keeps the list through one call and answers with the whole of it", async () => {
@@ -121,16 +122,26 @@ describe("what must be true", () => {
 
 	it("lets no sentence hang on a form that is sent", () => {
 		const brief = buildSurfaceTurnBrief({ ...session, toProve: { kind: "write", list: "" } });
-		expect(brief).toContain("A stranger never sends a form that writes to the company or to anybody else.");
+		expect(brief).toContain("A stranger never sends a form that sends something outside the machine");
 		expect(brief).toContain("stops at what a visitor sees before sending, or is about something else");
 		expect(brief).toContain("shown by your own test of the form, never by a stranger");
-		const stranger = strangerBrief(
-			{ kind: "stranger", says: "A", shownWhen: "B", commitSha: "c".repeat(40) },
-			"Website",
-		);
-		expect(stranger).toContain("stop before you send it. That you may not send it is no reason for a no");
 		const tool = createToProveTool({ binding, control: { call: vi.fn() } });
 		expect(JSON.stringify(tool.inputSchema)).toContain("stop at what is seen before sending");
+	});
+
+	it("has a stranger say no to a booking whose confirmation it could not see", () => {
+		const shownWhen = "Pick Friday and press Book: it says Booked for Friday.";
+		const stranger = strangerBrief(
+			{ kind: "stranger", says: "A visitor books a free day.", shownWhen, commitSha: "c".repeat(40) },
+			"Website",
+		);
+		expect(stranger).toContain(`You would see it like this: ${JSON.stringify(shownWhen)}`);
+		expect(stranger).toContain("A form that sends something outside the machine");
+		expect(stranger).toContain("That you may not send it is no reason for a no: judge what you saw until then.");
+		expect(stranger).toContain(
+			'whatever "You would see it like this" describes after the sending you have not seen, and then it is `failed`',
+		);
+		expect(stranger).toContain("A form that writes only to the thing's own server on this machine you do send");
 	});
 
 	it("asks a website with a mailbox for a form that sends, and for a sentence that stops before it", () => {
