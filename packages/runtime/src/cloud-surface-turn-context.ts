@@ -675,6 +675,9 @@ export interface SurfaceCodingTurnBinding extends SurfaceTurnBriefInput {
 	readonly getStagedNotePaths?: () => readonly string[];
 }
 
+export const SURFACE_PAGE_OPENED =
+	"Before a website or web app is handed in, Qorpera opens the committed pages in a browser on this machine, as a visitor gets them: every link, button and form, and the page on a phone; what a form sends never leaves the machine. When something does not work, nothing is handed in and you are told what: fix it and finish again. When the site is built, build it once more after your last edit, since the built folder is what is opened.";
+
 export const SURFACE_SESSION_REVIEW =
 	"Founders review one session at a time: Preview shows Base (the work already approved) with the open session's staged work on top, never other sessions' unapproved work unless the member combines app tracks, and they approve or discard that session as a whole.";
 
@@ -695,6 +698,7 @@ export const SURFACE_STAGED_CODING_INSTRUCTIONS =
 	"For each cohesive user-visible deliverable you complete, commit cleanly on the current branch and call coding_record_change with a plain founder-facing title, short summary, parentSha, and commitSha before moving to the next change. " +
 	"When this session already has an open staged change and the member's follow-up revises, adjusts, or fixes it, update that existing change in place by passing its changeId to coding_record_change (keeping its original parentSha and passing the new commitSha) instead of creating a duplicate change; pass createNew: true only when adding a distinct new deliverable alongside existing open changes. " +
 	"When all requested deliverables are committed and verified, call coding_finish with the final headSha to stage the session as ready for review. " +
+	`${SURFACE_PAGE_OPENED} ` +
 	SURFACE_SESSION_CLOSING;
 
 // WHY: Injects global company Identity assets, Surface domain taste (brief.md), Point-to-Change DOM context, and conflict paths directly into scoped coding turns.

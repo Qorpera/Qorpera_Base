@@ -528,7 +528,7 @@ export function formatCodingFinishConflictFeedback(
 	);
 }
 
-const FINISH_PREFLIGHT_FATAL_ERRORS = new Set([
+export const FINISH_PREFLIGHT_FATAL_ERRORS = new Set([
 	"CODING_TURN_AUTHORITY_CHANGED",
 	"CODING_COMMAND_AFTER_SUBMISSION",
 	"CODING_COMMAND_SCOPE_DIFFERS",
