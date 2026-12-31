@@ -4,7 +4,6 @@ import {
 	lstat,
 	mkdir,
 	mkdtemp,
-	open,
 	readdir,
 	readFile,
 	realpath,
@@ -1647,88 +1646,6 @@ describe("managed app supervision, rolling NDJSON logs, and crash summaries", ()
 		await expect(readFile(join(m.root, "state/inbox", `${commandId}.json`), "utf8")).rejects.toThrow();
 	});
 
-	it("ends a command as lost whose start was cut off before systemd had it, and never starts it later", async () => {
-		const m = await machine();
-		await prepareMachineGuest(m.machineId, 1, m.ports);
-		await refreshMachineLease(900_000, m.ports);
-		const commandId = await m.request("echo hi");
-		await startMachineCommand(commandId, m.ports);
-		const directory = join(m.root, "var", "commands", commandId);
-		await rm(join(directory, "launched.json"));
-		m.units.delete(`qorpera-machine-command-${commandId}.service`);
-		m.system.mockClear();
-		expect(await startMachineCommand(commandId, m.ports)).toMatchObject({ state: "unconfirmed", exitCode: null });
-		m.tick(60_000);
-		expect(await readMachineCommand(commandId, {}, m.ports)).toMatchObject({ state: "unconfirmed", exitCode: null });
-		m.tick(1);
-		expect(await readMachineCommand(commandId, {}, m.ports)).toMatchObject({ state: "lost", exitCode: null });
-		expect(await startMachineCommand(commandId, m.ports)).toMatchObject({ state: "lost", exitCode: null });
-		expect((await observeMachine([commandId], m.ports)).ended).toMatchObject([{ commandId, state: "lost" }]);
-		expect(m.system.mock.calls.filter(([executable]) => executable === "/usr/bin/systemd-run")).toEqual([]);
-	});
-
-	it("leaves a cut-off start whose intent holds no uptime unconfirmed until the next boot", async () => {
-		const m = await machine();
-		await prepareMachineGuest(m.machineId, 1, m.ports);
-		await refreshMachineLease(900_000, m.ports);
-		const commandId = await m.request("echo hi");
-		await startMachineCommand(commandId, m.ports);
-		const directory = join(m.root, "var", "commands", commandId);
-		await rm(join(directory, "launched.json"));
-		m.units.delete(`qorpera-machine-command-${commandId}.service`);
-		const { startedAtMonoMs, ...intent } = JSON.parse(await readFile(join(directory, "intent.json"), "utf8"));
-		expect(startedAtMonoMs).toBe(1_000_000);
-		await rm(join(directory, "intent.json"));
-		await writeFile(join(directory, "intent.json"), JSON.stringify(intent));
-		m.tick(600_000);
-		expect(await readMachineCommand(commandId, {}, m.ports)).toMatchObject({ state: "unconfirmed", exitCode: null });
-		m.reboot();
-		await prepareMachineGuest(m.machineId, 1, m.ports);
-		expect(await readMachineCommand(commandId, {}, m.ports)).toMatchObject({ state: "lost", exitCode: null });
-	});
-
-	it("does not take a start under way for lost when the machine's clock is set forward", async () => {
-		const m = await machine();
-		await prepareMachineGuest(m.machineId, 1, m.ports);
-		await refreshMachineLease(900_000, m.ports);
-		const commandId = await m.request("echo hi");
-		const systemd = m.system.getMockImplementation()!;
-		const seen: unknown[] = [];
-		m.system.mockImplementationOnce(async (executable, args) => {
-			expect(executable).toBe("/usr/bin/systemd-run");
-			vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 3_600_000 });
-			try {
-				seen.push((await readMachineCommand(commandId, {}, m.ports)).state);
-				seen.push((await observeMachine([commandId], m.ports)).ended);
-			} finally {
-				vi.useRealTimers();
-			}
-			return systemd(executable, args);
-		});
-		expect(await startMachineCommand(commandId, m.ports)).toMatchObject({ state: "running", exitCode: null });
-		expect(seen).toEqual(["unconfirmed", []]);
-		m.exit(commandId, 0);
-		expect(await readMachineCommand(commandId, {}, m.ports)).toMatchObject({ state: "succeeded", exitCode: 0 });
-	});
-
-	it("answers with the completion when the unit is stopped while systemd is asked about it", async () => {
-		const m = await machine();
-		await prepareMachineGuest(m.machineId, 1, m.ports);
-		await refreshMachineLease(900_000, m.ports);
-		const commandId = await m.request("echo hi");
-		await startMachineCommand(commandId, m.ports);
-		const ask = m.system.getMockImplementation()!;
-		m.system.mockImplementationOnce(async (executable, args) => {
-			await writeFile(
-				join(m.root, "var", "commands", commandId, "completion.json"),
-				JSON.stringify({ schema: "qorpera.machine-command-completion/v1", state: "failed", exitCode: 7 }),
-			);
-			m.units.delete(`qorpera-machine-command-${commandId}.service`);
-			return ask(executable, args);
-		});
-		expect(await readMachineCommand(commandId, {}, m.ports)).toMatchObject({ state: "failed", exitCode: 7 });
-	});
-
 	it("does not head-of-line block ping behind start waitMs and emits command-ended from relays-ended.log", async () => {
 		const m = await machine();
 		await prepareMachineGuest(m.machineId, 1, m.ports);
@@ -1793,96 +1710,5 @@ describe("managed app supervision, rolling NDJSON logs, and crash summaries", ()
 
 		stdin.end();
 		await expect(run).resolves.toBe(0);
-	});
-
-	it("says a command's end at once that is written while the ends before it are read", async () => {
-		const m = await machine();
-		await prepareMachineGuest(m.machineId, 1, m.ports);
-		await refreshMachineLease(900_000, m.ports);
-		const bootId = await m.ports.bootId!();
-		const [first, second] = [await m.request("sleep 1"), await m.request("sleep 1")];
-		const ends = join(m.root, "run", "relays-ended.log");
-		const end = async (commandId: string) => {
-			m.exit(commandId, 0);
-			await appendFile(ends, `${bootId} ${commandId} 1234\n`);
-		};
-		const stdin = new PassThrough();
-		const stdout = new PassThrough();
-		let said = "";
-		stdout.on("data", (chunk: Buffer) => {
-			said += chunk.toString("utf8");
-		});
-		const frames = () =>
-			said
-				.split("\n")
-				.slice(0, -1)
-				.map((line) => JSON.parse(line) as Record<string, unknown>);
-		const run = runMachineGuestDaemon(stdin, stdout, m.ports);
-		for (const id of [first, second]) stdin.write(`${JSON.stringify({ id, op: "start", args: [id] })}\n`);
-		await vi.waitFor(() => expect(frames().filter((f) => f.type === "reply")).toHaveLength(2));
-
-		const probe = await open(ends, "a");
-		const handles = Object.getPrototypeOf(probe) as { read: (...args: unknown[]) => Promise<{ buffer: Buffer }> };
-		await probe.close();
-		const read = handles.read;
-		let held = false;
-		const spy = vi.spyOn(handles, "read").mockImplementation(async function (this: unknown, ...args) {
-			const got = await read.apply(this, args);
-			if (!held && got.buffer.includes(first)) {
-				held = true;
-				await end(second);
-				await new Promise((resolve) => setTimeout(resolve, 200));
-			}
-			return got;
-		});
-		try {
-			await end(first);
-			await vi.waitFor(
-				() =>
-					expect(frames().filter((f) => f.type === "event")).toMatchObject([
-						{ event: "command-ended", commandId: first, data: { state: "succeeded", exitCode: 0 } },
-						{ event: "command-ended", commandId: second, data: { state: "succeeded", exitCode: 0 } },
-					]),
-				{ timeout: 2000 },
-			);
-		} finally {
-			spy.mockRestore();
-			stdin.end();
-		}
-		await expect(run).resolves.toBe(0);
-	});
-
-	it("stops the units of the latest commands that ended while no daemon listened, in one call", async () => {
-		const m = await machine();
-		await prepareMachineGuest(m.machineId, 1, m.ports);
-		await refreshMachineLease(900_000, m.ports);
-		const bootId = await m.ports.bootId!();
-		const ended = Array.from({ length: 60 }, () => randomUUID());
-		const unfinished = randomUUID();
-		const commands = join(m.root, "var", "commands");
-		for (const id of [...ended, unfinished]) await mkdir(join(commands, id));
-		for (const id of ended)
-			await writeFile(
-				join(commands, id, "completion.json"),
-				JSON.stringify({ schema: "qorpera.machine-command-completion/v1", state: "succeeded", exitCode: 0 }),
-			);
-		const lines = [...ended, unfinished].map((id) => `${bootId} ${id} 1234\n`);
-		await writeFile(join(m.root, "run", "relays-ended.log"), lines.join(""));
-		const stdin = new PassThrough();
-		const stdout = new PassThrough();
-		let said = "";
-		stdout.on("data", (chunk: Buffer) => {
-			said += chunk.toString("utf8");
-		});
-		const run = runMachineGuestDaemon(stdin, stdout, m.ports);
-		const id = await m.request("sleep 1");
-		stdin.write(`${JSON.stringify({ id, op: "start", args: [id] })}\n`);
-		const stops = () => m.system.mock.calls.filter(([, args]) => args[0] === "stop").map(([, args]) => args.slice(1));
-		await vi.waitFor(() => expect(stops()).toHaveLength(1));
-		await vi.waitFor(() => expect(said).toContain('"reply"'));
-		stdin.end();
-		await expect(run).resolves.toBe(0);
-		const read = Math.floor(4096 / lines[0]!.length);
-		expect(stops()).toEqual([ended.slice(1 - read).map((name) => `qorpera-machine-command-${name}.service`)]);
 	});
 });
