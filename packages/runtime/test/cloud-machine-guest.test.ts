@@ -17,7 +17,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
 import { idleRuleBusy, parseCloudMachineCommandReceipt } from "@qorpera/contracts";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
 	cancelMachineCommand,
 	executeMachineApp,
@@ -1675,6 +1675,7 @@ describe("managed app supervision, rolling NDJSON logs, and crash summaries", ()
 			.spyOn(globalThis, "setInterval")
 			.mockImplementation(((work: () => void, ms?: number) =>
 				ms === 5000 ? setTimeout(() => undefined, 0) : realInterval(work, ms)) as typeof setInterval);
+		onTestFinished(() => polls.mockRestore());
 		const run = runMachineGuestDaemon(stdin, stdout, {
 			...m.ports,
 			sleep: async (ms) => {
@@ -1723,7 +1724,6 @@ describe("managed app supervision, rolling NDJSON logs, and crash summaries", ()
 				}),
 			{ timeout: 10_000 },
 		);
-		polls.mockRestore();
 
 		stdin.end();
 		await expect(run).resolves.toBe(0);

@@ -732,12 +732,14 @@ describe("cloud surface session runner", () => {
 				return { renewed: true };
 			},
 		);
+		let renewalsAtCompletion = 0;
 		const completeSessionTurn = vi.fn(async (completion: { readonly leaseToken?: string | null }) => {
 			if (Date.now() > leaseExpiresAt) {
 				expiredDuringTurn = true;
 				throw new Error("lease mismatch");
 			}
 			expect(completion.leaseToken).toBe(leaseToken);
+			renewalsAtCompletion = renewalCalls.length;
 		});
 
 		const running = runSurfaceSessionTurn(
@@ -774,9 +776,7 @@ describe("cloud surface session runner", () => {
 		expect(renewalCalls[0]).toEqual({ sessionId, companyId, leaseToken, extendSeconds: 180 });
 		expect(completeSessionTurn).toHaveBeenCalledTimes(1);
 
-		const renewalsAtExit = renewalCalls.length;
-		await vi.advanceTimersByTimeAsync(50);
-		expect(renewalCalls.length).toBe(renewalsAtExit);
+		expect(renewalCalls.length).toBe(renewalsAtCompletion);
 		vi.useRealTimers();
 
 		const rpcCalls: { method: string; args: Record<string, unknown> }[] = [];

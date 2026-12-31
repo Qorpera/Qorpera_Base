@@ -6,7 +6,7 @@ import {
 	parseRecoveryDirectoryMount,
 	type RecoveryDirectoryMount,
 } from "@qorpera/runtime/cloud-identity-recovery-filesystems";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 const roots: string[] = [];
 afterEach(async () => {
@@ -138,6 +138,7 @@ describe("independent recovery filesystem startup", () => {
 				return stalled;
 			});
 		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		onTestFinished(() => void vi.useRealTimers());
 		const { journal, nas } = await openRecoveryFilesystems(config, inspect, 60_000);
 		const address = "d".repeat(64);
 		try {
@@ -148,6 +149,7 @@ describe("independent recovery filesystem startup", () => {
 			await vi.advanceTimersByTimeAsync(59_999);
 			expect(settled).not.toHaveBeenCalled();
 			await vi.advanceTimersByTimeAsync(1);
+			expect(settled).toHaveBeenCalled();
 			await expect(bounded).rejects.toThrow("Cloud service did not respond");
 			await expect(nas.get(address, unhurried())).rejects.toThrow("outstanding");
 			expect(await journal.get(address, unhurried())).toBeUndefined();
@@ -155,7 +157,6 @@ describe("independent recovery filesystem startup", () => {
 		} finally {
 			finishNas?.(nasMount);
 			await stalled;
-			vi.useRealTimers();
 		}
 	});
 

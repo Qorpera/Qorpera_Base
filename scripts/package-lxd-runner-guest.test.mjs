@@ -277,15 +277,19 @@ test("hardens ephemeral-runner run-job signal handling, image build script, inst
 	assert.equal(bashSyntax.status, 0, bashSyntax.stderr);
 
 	const scratch = await mkdtemp(join(tmpdir(), "qorpera-run-job-signal-"));
+	let child;
 	try {
 		const testScript = join(scratch, "run-job");
-		const probed = join(scratch, "probed");
-		await writeFile(testScript, runJob.replace("/usr/local/bin/node /qorpera/lib/qorpera-sandbox-probe.mjs", `touch "${probed}"`));
-		await chmod(testScript, 0o755);
-		const child = spawn("/bin/sh", [testScript], { stdio: "ignore" });
-		const probeDeadline = Date.now() + 60_000;
-		while (Date.now() < probeDeadline && !(await stat(probed).catch(() => null))) await new Promise((r) => setTimeout(r, 20));
-		await new Promise((r) => setTimeout(r, 150));
+		const sleeping = join(scratch, "sleeping");
+		const fakeBin = join(scratch, "bin");
+		await mkdir(fakeBin);
+		await writeFile(join(fakeBin, "sleep"), `#!/bin/sh\ntouch "${sleeping}"\nexec /bin/sleep 86400\n`);
+		await writeFile(testScript, runJob.replace("/usr/local/bin/node /qorpera/lib/qorpera-sandbox-probe.mjs", "true"));
+		await Promise.all([testScript, join(fakeBin, "sleep")].map((path) => chmod(path, 0o755)));
+		child = spawn("/bin/sh", [testScript], { stdio: "ignore", detached: true, env: { ...process.env, PATH: `${fakeBin}:${process.env.PATH ?? ""}` } });
+		const sleepDeadline = Date.now() + 60_000;
+		while (Date.now() < sleepDeadline && !(await stat(sleeping).catch(() => null))) await new Promise((r) => setTimeout(r, 20));
+		await stat(sleeping);
 		child.kill("SIGTERM");
 		const code = await new Promise((resolveExit, rejectExit) => {
 			const timer = setTimeout(() => {
@@ -299,6 +303,9 @@ test("hardens ephemeral-runner run-job signal handling, image build script, inst
 		});
 		assert.equal(code, 143);
 	} finally {
+		try {
+			process.kill(-child.pid, "SIGKILL");
+		} catch {}
 		await rm(scratch, { recursive: true, force: true });
 	}
 
