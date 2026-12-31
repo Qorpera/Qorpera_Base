@@ -11,8 +11,8 @@ export interface RpcCatalogEntry {
 export const RPC_CATALOG_META = {
 	migrationCount: 1024,
 	lastMigration: "20261001502000_company_self_building.sql",
-	migrationsSha256: "77c6943a56654b1d802ebe3e5ddc2b3b163b9c63418dffeab4013162b3d86139",
-	rpcCount: 3374,
+	migrationsSha256: "832d66b30157e4b232702549feadb6d25329c137aaa3aec2ff8c148837e0f19c",
+	rpcCount: 3376,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -2895,6 +2895,8 @@ export const RPC_CATALOG = {
 	qorpera_select_member_session_account: { overloads: [{ r: ["p_profile_id","p_session_id"], o: [] }], roles: ["authenticated"] },
 	qorpera_select_surface_track_preview: { overloads: [{ r: ["p_surface_id"], o: ["p_session_id","p_combine_session_ids","p_active_route"] }], roles: ["authenticated"] },
 	qorpera_self_approve_organization_proposal: { overloads: [{ r: ["p_binding","p_proposal_id"], o: [] }], roles: ["service_role"] },
+	qorpera_self_building_category: { overloads: [{ r: ["p_text"], o: [] }], roles: [] },
+	qorpera_self_building_seq: { overloads: [{ r: ["p_environment_id","p_at"], o: [] }], roles: [] },
 	qorpera_send_agent_mail: { overloads: [{ r: ["p_binding","p_call_id","p_request"], o: [] }], roles: ["service_role"] },
 	qorpera_send_coworker_message: { overloads: [{ r: ["p_binding","p_recipient_staff_id","p_operation_key","p_text"], o: ["p_priority"] }], roles: ["service_role"] },
 	qorpera_send_friend_request: { overloads: [{ r: ["p_email"], o: [] }], roles: ["authenticated","service_role"] },

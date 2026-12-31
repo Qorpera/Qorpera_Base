@@ -37,7 +37,7 @@ begin
 	perform pg_temp.sb_file(v, 'QorperaOS/agents/alice/memory/notes.md');
 	perform pg_temp.sb_done(v);
 end $$;
-select pg_temp.sb_is('{kinds}', '{"files":{"self":0,"answered":0,"asked":2}}', 'work on a message is asked');
+select pg_temp.sb_is('{kinds}', '{"files":{"self":0,"event":0,"answered":0,"asked":2}}', 'work on a message is asked');
 select pg_temp.sb_is('{results,selfShare}', '0.000', 'only asked work is no self-building');
 
 select pg_temp.base_commit(pg_temp.base_owner(), 'sb-routine-plan', jsonb_build_array(pg_temp.wb_routine('QorperaOS/agents/bob/routines/plan.md',
@@ -54,7 +54,7 @@ begin
 	perform pg_temp.sb_done(v_carol);
 	perform set_config('qorpera_test.sb_bob', v::text, true);
 end $$;
-select pg_temp.sb_is('{kinds,files}', '{"self":2,"answered":0,"asked":2}', 'a routine and what it hands on are the company''s own');
+select pg_temp.sb_is('{kinds,files}', '{"self":2,"event":0,"answered":0,"asked":2}', 'a routine and what it hands on are the company''s own');
 select pg_temp.sb_is('{results,selfUnhelped}', '2', 'nobody helped');
 
 do $$
@@ -69,11 +69,11 @@ begin
 	perform pg_temp.sb_file(v_carol, 'Shop/logo.md');
 	perform pg_temp.sb_done(v_carol);
 end $$;
-select pg_temp.sb_is('{kinds,files}', '{"self":2,"answered":0,"asked":3}', 'work passed on from a message is asked');
+select pg_temp.sb_is('{kinds,files}', '{"self":2,"event":0,"answered":0,"asked":3}', 'work passed on from a message is asked');
 
 do $$
 declare v jsonb := current_setting('qorpera_test.sb_bob')::jsonb; v_ask jsonb; v_wake public.qorpera_wake_occurrences; v_run jsonb;
-	v_request constant jsonb := '{"tool":"send_email","effect":"external","action":{"title":"Send an email","target":"a@b.test"},
+	v_request constant jsonb := '{"tool":"send_mail","effect":"external","action":{"title":"Send an email","target":"a@b.test"},
 		"ruleIds":[],"proposedRule":null,"reviewerModel":"gpt-6-luna"}';
 begin
 	perform public.qorpera_record_action_review(v, v_request || jsonb_build_object('callId', 'sb-no', 'argumentSha256', repeat('1a', 32),
@@ -93,9 +93,9 @@ begin
 	perform pg_temp.sb_file(v_run, 'Shop/sent.md');
 	perform pg_temp.sb_done(v_run);
 end $$;
-select pg_temp.sb_is('{results}', '{"self":3,"asked":3,"answered":0,"selfShare":0.500,"selfUnhelped":2}', 'an approval helps, it does not begin');
+select pg_temp.sb_is('{results}', '{"self":3,"event":0,"asked":3,"answered":0,"selfShare":0.500,"selfUnhelped":2}', 'an approval helps, it does not begin');
 select pg_temp.sb_is('{stops,cards}', '{"asked":1,"unanswered":0,"medianHoursToAnswer":0.0}', 'the card was answered');
-select pg_temp.sb_is('{stops,refused}', '[{"tool":"send_email","rule":"not_requested","count":1,"example":"The routine did not ask for this."}]',
+select pg_temp.sb_is('{stops,refused}', '[{"tool":"send_mail","rule":"not_requested","count":1}]',
 	'what the review refused');
 select pg_temp.sb_is('{people,answers}', '1', 'an approval is an answer');
 select pg_temp.sb_is('{people,messages}', '4', 'the messages members wrote');
@@ -111,8 +111,8 @@ begin
 	from public.qorpera_wake_occurrences as wake
 	where wake.run_id = v_run and version.routine_id = wake.routine_id and version.version = wake.routine_version;
 	set local session_replication_role = origin;
-	perform pg_temp.base_assert((public.qorpera_run_set_off_by(v_run)).cause = 'self' and (public.qorpera_run_set_off_by(v_run)).helped,
-		'a check-in told of a member''s approval was helped');
+	perform pg_temp.base_assert((public.qorpera_run_set_off_by(v_run)).cause = 'answered' and (public.qorpera_run_set_off_by(v_run)).helped,
+		'a check-in told of a member''s approval was not the company''s own');
 	raise exception using errcode = 'TUNDO';
 exception when sqlstate 'TUNDO' then null;
 end $$;
@@ -125,7 +125,7 @@ update public.qorpera_folder_commits set actor_kind = 'staff_agent', actor_id = 
 	run_id = (current_setting('qorpera_test.sb_bob')::jsonb ->> 'runId')::uuid, session_kind = 'in_house'
 where operation_key = 'sb-hire-dana';
 set local session_replication_role = origin;
-select pg_temp.sb_is('{kinds,hired}', '{"self":1,"answered":0,"asked":0}', 'a hire from a routine is the company''s own');
+select pg_temp.sb_is('{kinds,hired}', '{"self":1,"event":0,"answered":0,"asked":0}', 'a hire from a routine is the company''s own');
 do $$
 declare v_run uuid; v_pass jsonb := pg_temp.base_materialize();
 begin
@@ -137,9 +137,9 @@ end $$;
 
 insert into public.qorpera_surfaces(id, profile_id, slug, title, surface_group, archetype, source_kind) values
 	('14740000-0000-4000-8000-000000000040', '92400000-0000-4000-8000-000000000010', 'sb-shop', 'Shop', 'products', 'live_build', 'folder');
-insert into public.qorpera_surface_sessions(id, profile_id, surface_id, title, prompt, origin_kind, state)
+insert into public.qorpera_surface_sessions(id, profile_id, surface_id, title, prompt, origin_kind, origin_ref, state)
 select ('14740000-0000-4000-8000-00000000005' || n)::uuid, '92400000-0000-4000-8000-000000000010', '14740000-0000-4000-8000-000000000040',
-	'Session ' || n, 'Improve the shop.', kind, 'completed'
+	'Session ' || n, 'Improve the shop.', kind, case kind when 'automation' then '{"automationId":"19740000-0000-4000-8000-0000000000c1"}'::jsonb end, 'completed'
 from (values (1, 'member'), (2, 'automation'), (3, 'automation'), (4, 'cofounder')) as each(n, kind);
 insert into public.qorpera_surface_session_messages(profile_id, session_id, author_kind, author_user_id, body)
 values ('92400000-0000-4000-8000-000000000010', '14740000-0000-4000-8000-000000000053', 'member',
@@ -147,10 +147,165 @@ values ('92400000-0000-4000-8000-000000000010', '14740000-0000-4000-8000-0000000
 insert into public.qorpera_surface_changes(profile_id, surface_id, session_id, seq, title, status, resolved_at)
 select profile_id, surface_id, id, 1, title, 'merged', clock_timestamp() from public.qorpera_surface_sessions
 where surface_id = '14740000-0000-4000-8000-000000000040';
-select pg_temp.sb_is('{kinds,interface}', '{"self":1,"answered":0,"asked":3}', 'interface changes follow their session, the unknown to a person');
+select pg_temp.sb_is('{kinds,interface}', '{"self":1,"event":0,"answered":0,"asked":3}', 'interface changes follow their session, the unknown to a person');
 
 select pg_temp.base_assert((pg_temp.sb_read() #>> '{longestAlone,results}')::integer > 0, 'a spell with nobody writing is found');
 select pg_temp.base_assert((pg_temp.sb_read() #>> '{runs,self,completed}')::integer = 3, 'the runs behind it: ' || (pg_temp.sb_read() -> 'runs')::text);
+
+create function pg_temp.sb_trail(p_wake jsonb, p_triggers jsonb default null) returns text language plpgsql as $$
+declare v_run constant uuid := (current_setting('qorpera_test.sb_bob')::jsonb ->> 'runId')::uuid; v public.qorpera_set_off;
+begin
+	set local session_replication_role = replica;
+	update public.qorpera_wake_occurrences as wake set source_kind = coalesce(p_wake ->> 'source', wake.source_kind),
+		wake_kind = coalesce(p_wake ->> 'kind', wake.wake_kind), source_id = (p_wake ->> 'id')::uuid,
+		routine_id = case when p_wake ? 'kind' then null else wake.routine_id end,
+		routine_version = case when p_wake ? 'kind' then null else wake.routine_version end,
+		parent_run_id = (p_wake ->> 'parent')::uuid, payload = coalesce(p_wake -> 'payload', '{}')
+	where wake.run_id = v_run;
+	if p_triggers is not null then
+		update public.qorpera_cloud_routine_versions as version set triggers = p_triggers from public.qorpera_wake_occurrences as wake
+		where wake.run_id = v_run and version.routine_id = wake.routine_id and version.version = wake.routine_version; end if;
+	set local session_replication_role = origin;
+	v := public.qorpera_run_set_off_by(v_run);
+	raise exception using errcode = 'TTRAI', message = coalesce(v.cause, 'follows') || case when v.helped then ' helped' else '' end;
+exception when sqlstate 'TTRAI' then return sqlerrm;
+end $$;
+create function pg_temp.sb_trail_is(p_wake jsonb, p_wanted text, p_what text, p_triggers jsonb default null) returns void language plpgsql as $$
+declare v text := pg_temp.sb_trail(p_wake, p_triggers);
+begin
+	perform pg_temp.base_assert(v = p_wanted, format('%s: %s, not %s', p_what, v, p_wanted));
+end $$;
+
+select pg_temp.base_commit(pg_temp.base_owner(), 'sb-member-save', jsonb_build_array(jsonb_build_object('op', 'write', 'path', 'Shop/mine.md',
+	'file', pg_temp.base_stage('Mine')))) \g /dev/null
+do $$
+declare
+	v_member constant uuid := (select id from public.qorpera_folder_commits where operation_key = 'sb-member-save');
+	v_agent constant uuid := (select id from public.qorpera_folder_commits where operation_key = 'sb-file-' || md5('Shop/suppliers.md'));
+	v_other constant uuid := (select run_id from public.qorpera_folder_commits where id = v_agent);
+	v_worker constant uuid := '19740000-0000-4000-8000-0000000000a1';
+	v_task constant uuid := '19740000-0000-4000-8000-0000000000b1';
+	v_run constant uuid := (current_setting('qorpera_test.sb_bob')::jsonb ->> 'runId')::uuid;
+	v_reason text; v_commit uuid; v_wanted text;
+begin
+	perform pg_temp.sb_trail_is('{}', 'self', 'a schedule');
+	perform pg_temp.sb_trail_is('{}', 'asked', 'a single later time, whose asker nobody kept', '[{"id":"once","kind":"once","at":"2026-12-31T09:00:00Z","timeZone":"UTC"}]');
+	perform pg_temp.sb_trail_is(jsonb_build_object('source', 'company-file', 'id', v_member), 'asked', 'a member''s own save');
+	perform pg_temp.sb_trail_is(jsonb_build_object('source', 'company-file', 'id', v_agent, 'parent', v_other), 'follows', 'an agent''s save');
+	perform pg_temp.sb_trail_is(jsonb_build_object('source', 'company-file', 'id', v_agent, 'parent', v_other, 'payload',
+		jsonb_build_object('folded', jsonb_build_array(jsonb_build_object('commitId', v_member)))), 'asked', 'an agent''s save and a member''s in one wake');
+	perform pg_temp.sb_trail_is('{"source":"code-change"}', 'asked', 'a code change nobody kept the origin of');
+	perform pg_temp.sb_trail_is(jsonb_build_object('source', 'code-change', 'parent', v_other, 'payload', jsonb_build_object('workerId', v_worker)),
+		'follows', 'an agent''s code change');
+	set local session_replication_role = replica;
+	insert into public.qorpera_coding_session_turns(worker_id, sequence, input_from, input_text, input_user_id)
+	values (v_worker, 2, 'member', 'Make it blue.', '92400000-0000-4000-8000-000000000001');
+	set local session_replication_role = origin;
+	perform pg_temp.sb_trail_is(jsonb_build_object('source', 'code-change', 'parent', v_other, 'payload', jsonb_build_object('workerId', v_worker)),
+		'asked', 'a code change a member had a word in');
+	perform pg_temp.sb_trail_is('{"source":"data-change"}', 'asked', 'a data change nobody kept the origin of');
+	perform pg_temp.sb_trail_is(jsonb_build_object('source', 'data-change', 'parent', v_other), 'follows', 'an agent''s data change');
+	perform pg_temp.sb_trail_is('{"source":"event"}', 'event', 'a letter or a hook');
+	perform pg_temp.sb_trail_is('{"source":"app-unhealthy"}', 'event', 'a site that went down');
+	perform pg_temp.sb_trail_is('{"source":"surface-escalation","kind":"agent"}', 'asked', 'an escalation with no run behind it');
+	for v_reason, v_commit, v_wanted in values ('done', v_member, 'answered helped'), ('handoff', v_agent, 'follows'), ('overdue', null, 'event') loop
+		set local session_replication_role = replica;
+		delete from public.qorpera_folder_human_task_wakes where task_id = v_task;
+		insert into public.qorpera_folder_human_task_wakes(environment_id, profile_id, task_id, reason, commit_id, due_at, occurrence_key, state, wake_id)
+		select '92400000-0000-4000-8000-000000000020', '92400000-0000-4000-8000-000000000010', v_task, v_reason, v_commit,
+			case when v_reason = 'overdue' then now() end, 'sb-' || v_reason, 'woken', id from public.qorpera_wake_occurrences where run_id = v_run;
+		set local session_replication_role = origin;
+		perform pg_temp.sb_trail_is(jsonb_build_object('source', 'human-task', 'kind', 'agent', 'id', v_task), v_wanted, 'a task that is ' || v_reason);
+	end loop;
+end $$;
+
+savepoint sb_member_save;
+select pg_temp.wb_end_runs('14740000-0000-4000-8000-000000000034') \g /dev/null
+update public.qorpera_folder_file_wake_settings set settle_seconds = 0;
+select pg_temp.base_commit(pg_temp.base_owner(), 'sb-watch', jsonb_build_array(pg_temp.wb_routine('QorperaOS/agents/bob/routines/watch.md',
+	pg_temp.wb_rparse('19740000-0000-4000-8000-0000000000e2', 'Watch', '{"when":"file-change","watch":"Shop","match":"subtree"}')))) \g /dev/null
+do $$
+declare v_before jsonb := pg_temp.sb_read() #> '{kinds,files}'; v_run uuid; v jsonb;
+begin
+	perform pg_temp.base_commit(pg_temp.base_owner(), 'sb-member-save-2', jsonb_build_array(jsonb_build_object('op', 'write', 'path', 'Shop/order.md',
+		'file', pg_temp.base_stage('Order this'))));
+	perform pg_temp.base_claims('service_role');
+	perform set_config('qorpera.folder_wake_admission', '', true);
+	v := public.qorpera_folder_listen_company('92400000-0000-4000-8000-000000000020');
+	perform pg_temp.base_materialize();
+	select run_id into v_run from public.qorpera_wake_occurrences where routine_id = '19740000-0000-4000-8000-0000000000e2' and source_kind = 'company-file';
+	perform pg_temp.base_assert(v_run is not null, 'the save wakes the routine: ' || v::text);
+	v := pg_temp.base_start(v_run);
+	perform pg_temp.sb_file(v, 'Shop/ordered.md');
+	perform pg_temp.base_assert(pg_temp.sb_read() #> '{kinds,files}' = v_before || jsonb_build_object('asked', (v_before ->> 'asked')::integer + 1),
+		'work a member''s own save set off is asked: ' || (pg_temp.sb_read() -> 'kinds')::text || ' after ' || v_before::text);
+end $$;
+rollback to savepoint sb_member_save;
+
+savepoint sb_quiet;
+do $$
+declare v jsonb; v_result constant timestamptz := date_trunc('second', now());
+begin
+	set local session_replication_role = replica;
+	update public.qorpera_session_inputs set created_at = v_result - interval '3 days' where kind = 'user_message';
+	update public.qorpera_surface_session_messages set created_at = v_result - interval '3 days';
+	set local session_replication_role = origin;
+	v := pg_temp.sb_read() -> 'longestAlone';
+	perform pg_temp.base_assert((v ->> 'hours')::numeric between 72 and 73 and v ->> 'atLeast' = 'false', 'a spell starts at the last word before the week: ' || v::text);
+	set local session_replication_role = replica;
+	update public.qorpera_session_inputs set created_at = v_result - interval '40 days' where kind = 'user_message';
+	update public.qorpera_surface_session_messages set created_at = v_result - interval '40 days';
+	set local session_replication_role = origin;
+	v := pg_temp.sb_read() -> 'longestAlone';
+	perform pg_temp.base_assert((v ->> 'hours')::numeric between 360 and 361 and v ->> 'atLeast' = 'true', 'no word in 14 days is said as at least: ' || v::text);
+end $$;
+rollback to savepoint sb_quiet;
+
+savepoint sb_words;
+do $$
+declare v_table regclass; v_sets text; v text; v_marked integer := 0;
+	v_company constant uuid := '92400000-0000-4000-8000-000000000010'; v_environment constant uuid := '92400000-0000-4000-8000-000000000020';
+begin
+	set local session_replication_role = replica;
+	update public.qorpera_runner_jobs set status = 'failed', result = null, last_error = 'Zebraquince wrote to anna@zebraquince.test [code=zebraquince] [code=Zebraquince SAID]'
+	where run_id = (current_setting('qorpera_test.sb_bob')::jsonb ->> 'runId')::uuid;
+	insert into public.qorpera_wake_occurrences(id, profile_id, environment_id, routine_id, routine_version, wake_schema, wake_kind, source_kind,
+		staff_agent_id, trigger_id, occurrence_key, scheduled_for, not_before, payload, status, finished_at, blocked_reason)
+	select extensions.gen_random_uuid(), profile_id, environment_id, routine_id, routine_version, wake_schema, wake_kind, source_kind, staff_agent_id,
+		trigger_id, 'sb-words-' || n, scheduled_for, not_before, '{}', 'cancelled', clock_timestamp(), reason
+	from public.qorpera_wake_occurrences cross join (values (1, 'Zebraquince is not a member'), (2, 'Company execution is paused'),
+		(3, 'The run could not start: Zebraquince')) as each(n, reason) where run_id = (current_setting('qorpera_test.sb_bob')::jsonb ->> 'runId')::uuid;
+	update public.qorpera_action_reviews set tool_name = 'zebraquince_mail' where profile_id = v_company and decision = 'deny';
+	for v_table, v_sets in values
+		('public.qorpera_profiles'::regclass, 'name = %1$L where id = %2$L'),
+		('public.qorpera_profile_staff', 'display_name = %1$L where profile_id = %2$L'),
+		('public.qorpera_action_reviews', 'reason = %1$L, action = jsonb_build_object(''title'', %1$L::text, ''arguments'', %1$L::text) where profile_id = %2$L'),
+		('public.qorpera_cloud_routine_versions', 'title = %1$L, prompt = %1$L where profile_id = %2$L'),
+		('public.qorpera_session_inputs', 'body = body || jsonb_build_object(''text'', %1$L::text) where session_id in (select id from public.qorpera_shared_sessions where profile_id = %2$L)'),
+		('public.qorpera_surfaces', 'title = %1$L where profile_id = %2$L'),
+		('public.qorpera_surface_sessions', 'title = %1$L, prompt = %1$L where profile_id = %2$L'),
+		('public.qorpera_surface_session_messages', 'body = %1$L where profile_id = %2$L'),
+		('public.qorpera_surface_changes', 'title = %1$L where profile_id = %2$L'),
+		('public.qorpera_folder_commits', 'units = replace(units::text, ''Shop/'', ''Zebraquince/'')::jsonb where environment_id = %3$L') loop
+		execute format('update %s set %s', v_table, format(v_sets, 'Zebraquince asked for this', v_company, v_environment));
+		get diagnostics v_marked = row_count;
+		perform pg_temp.base_assert(v_marked > 0, v_table || ' has no words to look for');
+	end loop;
+	set local session_replication_role = origin;
+	v := pg_temp.sb_read()::text;
+	perform pg_temp.base_assert(v !~* 'zebraquince', 'the company''s own words are in the answer: ' || v);
+	perform pg_temp.base_assert(v::jsonb #> '{stops,failed}' = '[{"count":1,"reason":"other"}]' and v::jsonb #> '{stops,refused}' =
+		'[{"tool":"own tool","rule":"not_requested","count":1}]' and (select jsonb_object_agg(each ->> 'reason', each -> 'count')
+			from jsonb_array_elements(v::jsonb #> '{stops,neverRan}') as each) = '{"other":1,"paused":1,"could_not_start":1}',
+		'what stopped it is told in kinds: ' || (v::jsonb -> 'stops')::text);
+	perform pg_temp.base_assert((select array_agg(key order by key) from jsonb_each(v::jsonb))
+		= array['companyId', 'from', 'kinds', 'liveOrders', 'longestAlone', 'people', 'results', 'runs', 'schema', 'stops', 'to'], 'the answer has another part: ' || v);
+	update public.qorpera_runner_jobs set last_error = 'Refused (422) [code=NATIVE_TURN:PROVIDER_FAILED]'
+	where run_id = (current_setting('qorpera_test.sb_bob')::jsonb ->> 'runId')::uuid;
+	perform pg_temp.sb_is('{stops,failed}', '[{"count":1,"reason":"NATIVE_TURN:PROVIDER_FAILED"}]', 'a code is told');
+end $$;
+rollback to savepoint sb_words;
+
 select pg_temp.base_error($$select public.qorpera_company_self_building('92400000-0000-4000-8000-000000000010', now(), now() - interval '1 day')$$, '22023');
 select pg_temp.base_assert(public.qorpera_company_self_building(extensions.gen_random_uuid(), now() - interval '1 day', now()) is null,
 	'no company, no answer');

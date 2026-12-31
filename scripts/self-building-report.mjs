@@ -11,13 +11,14 @@ const MIGRATION = join(
 	"20261001502000_company_self_building.sql",
 );
 const OWN =
-	/\bpublic\.(qorpera_set_off|qorpera_surface_session_set_off_by|qorpera_agent_hired_by_run|qorpera_run_set_off_by|qorpera_company_self_building)\b/g;
+	/\bpublic\.(qorpera_set_off|qorpera_self_building_seq|qorpera_self_building_category|qorpera_surface_session_set_off_by|qorpera_agent_hired_by_run|qorpera_run_set_off_by|qorpera_company_self_building)\b/g;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const USAGE = `Usage: node scripts/self-building-report.mjs [--weeks 1..12] [--company <id>] [--json]
 
 How much of what each company got done began with the company itself, week by week, newest first.
 Connects as psql does: set PGHOST, PGUSER, PGDATABASE and PGPASSWORD (or PGSERVICE) to the platform database.
-It only reads. Where the migration is not applied yet it brings its own functions and leaves nothing behind.`;
+It only reads, one company at a time, and stops a company's week after 60 seconds. It prints numbers and kinds, never a
+company's words. Where the migration is not applied yet it brings its own functions and leaves nothing behind.`;
 
 export function parseArguments(args) {
 	const options = { weeks: 4, company: null, json: false };
@@ -37,20 +38,28 @@ export function ownFunctions(migration) {
 	return migration.slice(start, end).replace(OWN, "pg_temp.$1");
 }
 
-export function reportSql(options, installed, migration) {
-	const read = installed ? "public" : "pg_temp";
+export function companyListSql(company) {
 	return `\\set ON_ERROR_STOP on
+set default_transaction_read_only = on;
+select profile_id from public.qorpera_company_files
+where core = 'folder-v2'${company ? ` and profile_id = '${company}'` : ""} order by profile_id;
+`;
+}
+
+export function companySql(company, weeks, installed, migration) {
+	if (!UUID.test(company)) throw new Error("A company is named by its id");
+	const read = installed ? "public" : "pg_temp";
+	const week = (n) => `select ${read}.qorpera_company_self_building('${company}',
+	now() - make_interval(days => ${7 * (n + 1)}), now() - make_interval(days => ${7 * n}));`;
+	return `\\set ON_ERROR_STOP on
+\\set VERBOSITY sqlstate
 begin;
-set local statement_timeout = '120s';
+set local statement_timeout = '60s';
 set local lock_timeout = '2s';
 ${installed ? "" : ownFunctions(migration)}
 set transaction read only;
 select from set_config('request.jwt.claims', '{"role":"service_role"}', true);
-select ${read}.qorpera_company_self_building(company.profile_id,
-	now() - make_interval(days => 7 * (week + 1)), now() - make_interval(days => 7 * week))
-from public.qorpera_company_files as company cross join generate_series(0, ${options.weeks - 1}) as week
-where company.core = 'folder-v2'${options.company ? ` and company.profile_id = '${options.company}'` : ""}
-order by company.profile_id, week;
+${Array.from({ length: weeks }, (_, n) => week(n)).join("\n")}
 rollback;
 `;
 }
@@ -68,8 +77,8 @@ const KINDS = {
 
 function stopLines({ stops, runs }) {
 	const lines = [];
-	for (const { tool, rule, count, example } of stops.refused)
-		lines.push(`the review refused ${tool} ${count} time${count === 1 ? "" : "s"} (${rule}): ${example}`);
+	for (const { tool, rule, count } of stops.refused)
+		lines.push(`the review refused ${tool} ${count} time${count === 1 ? "" : "s"} (${rule})`);
 	if (stops.cards.unanswered)
 		lines.push(`${stops.cards.unanswered} of ${stops.cards.asked} approval cards have no answer yet`);
 	else if (stops.cards.asked && stops.cards.medianHoursToAnswer >= 1)
@@ -83,14 +92,15 @@ function stopLines({ stops, runs }) {
 export function companyReport(weeks) {
 	const [newest] = weeks;
 	const lines = [
-		`${newest.company} (${newest.companyId})`,
-		"  week to      own  answered  asked  own share  no help  messages  answers  live orders",
+		newest.companyId,
+		"  week to      own  outside  answered  asked  own share  no help  messages  answers  live orders",
 	];
 	for (const { to, results, people, liveOrders } of weeks)
 		lines.push(
 			[
 				`  ${day(to)}`,
 				String(results.self).padStart(5),
+				String(results.event).padStart(9),
 				String(results.answered).padStart(10),
 				String(results.asked).padStart(7),
 				percent(results.selfShare).padStart(11),
@@ -107,17 +117,27 @@ export function companyReport(weeks) {
 	lines.push(`  Its own work this week: ${own.join(", ") || "none"}.`);
 	if (newest.longestAlone)
 		lines.push(
-			`  Kept going ${newest.longestAlone.hours} hours after a person last wrote (results: ${newest.longestAlone.results}).`,
+			`  Kept going ${newest.longestAlone.atLeast ? "more than " : ""}${newest.longestAlone.hours} hours after a person last wrote (results: ${newest.longestAlone.results}).`,
 		);
 	const stops = stopLines(newest);
 	if (stops.length) lines.push("  What stopped it:", ...stops.map((line) => `    - ${line}`));
 	return lines.join("\n");
 }
 
-export function groupByCompany(rows) {
-	const companies = new Map();
-	for (const row of rows) companies.set(row.companyId, [...(companies.get(row.companyId) ?? []), row]);
-	return [...companies.values()];
+export function readReport(options, migration, psql) {
+	const installed = psql(
+		"\\set ON_ERROR_STOP on\nselect to_regprocedure('public.qorpera_company_self_building(uuid,timestamptz,timestamptz)') is not null;\n",
+	).includes("t");
+	const read = [];
+	const unread = [];
+	for (const company of psql(companyListSql(options.company))) {
+		try {
+			read.push(psql(companySql(company, options.weeks, installed, migration)).map((line) => JSON.parse(line)));
+		} catch (error) {
+			unread.push({ companyId: company, sqlstate: /\b(?:ERROR|FATAL): +([0-9A-Z]{5})\b/.exec(error.message)?.[1] ?? "unknown" });
+		}
+	}
+	return { read, unread };
 }
 
 function psql(sql) {
@@ -133,17 +153,13 @@ function psql(sql) {
 
 function main() {
 	const options = parseArguments(process.argv.slice(2));
-	const [installed] = psql(
-		"\\set ON_ERROR_STOP on\nselect to_regprocedure('public.qorpera_company_self_building(uuid,timestamptz,timestamptz)') is not null;\n",
-	);
-	const rows = psql(reportSql(options, installed === "t", readFileSync(MIGRATION, "utf8"))).map((line) =>
-		JSON.parse(line),
-	);
-	if (options.json) console.log(JSON.stringify(rows, null, "\t"));
-	else
-		console.log(
-			groupByCompany(rows).map(companyReport).join("\n\n") || "No company was found.",
-		);
+	const { read, unread } = readReport(options, readFileSync(MIGRATION, "utf8"), psql);
+	if (options.json) console.log(JSON.stringify({ companies: read, unread }, null, "\t"));
+	else {
+		console.log(read.map(companyReport).join("\n\n") || "No company was read.");
+		for (const { companyId, sqlstate } of unread) console.log(`\n${companyId}: not read (${sqlstate})`);
+	}
+	if (unread.length) process.exitCode = 1;
 }
 
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
