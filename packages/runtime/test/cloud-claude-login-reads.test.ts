@@ -147,7 +147,9 @@ describe("the login helper's Claude routes", () => {
 	});
 });
 
-function vaultWorld(options: { reset?: "full" | null; resetState?: string | null; status?: string } = {}) {
+function vaultWorld(
+	options: { reset?: "full" | null; resetState?: string | null; status?: string; credentials?: string } = {},
+) {
 	const keyring = new CloudSecretKeyring({}, { "vault-root-1": randomBytes(32) });
 	cleanups.push(async () => keyring.close());
 	const companyId = randomUUID();
@@ -162,7 +164,7 @@ function vaultWorld(options: { reset?: "full" | null; resetState?: string | null
 		{
 			[CLAUDE_LOGIN_FIELD]: JSON.stringify({
 				schema: CLAUDE_LOGIN_FILES_SCHEMA,
-				files: { ".credentials.json": b64(CREDENTIALS), ".claude.json": b64(SETTINGS) },
+				files: { ".credentials.json": b64(options.credentials ?? CREDENTIALS), ".claude.json": b64(SETTINGS) },
 			}),
 		},
 		{ memberId, loginId: claudeLoginId, version: 2, keyId: "vault-root-1" },
@@ -267,6 +269,55 @@ describe("the vault's Claude read and reset", () => {
 		);
 		expect(w.authority.completeModelLoginAccountRefresh).toHaveBeenCalledTimes(1);
 		expect(reads.useClaudeReset).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		["with hours left is read", 3 * 60 * 60_000, 1],
+		["about to lapse is left alone", 10 * 60_000, 0],
+		["that has lapsed is left alone", -60_000, 0],
+		["that names no end is left alone", undefined, 0],
+	])("reads a plan by itself without ever renewing: a pass %s", async (_name, left, times) => {
+		const credentials = JSON.stringify({
+			claudeAiOauth: {
+				accessToken: "plan",
+				refreshToken: "CANARY-PLAN-REFRESH",
+				...(left === undefined ? {} : { expiresAt: Date.now() + left }),
+			},
+		});
+		const w = vaultWorld({ credentials });
+		const beginPlanReading = vi.fn(async () => ({
+			schema: "qorpera.plan-reading/v1",
+			request: {
+				request_id: w.requestId,
+				profile_id: w.request.companyId,
+				compute_identity_id: w.request.body.compute_identity_id,
+				requested_by_user_id: w.request.body.requested_by_user_id,
+				expires_at: w.request.body.expires_at,
+				status: "pending",
+			},
+		}));
+		const renewClaude = vi.fn(async () => "reopen" as const);
+		const reads = {
+			readClaudeLogin: vi.fn(async () => ({ usage: USAGE, resets: RESETS })),
+			useClaudeReset: vi.fn(),
+		};
+		const usage = new CloudModelLoginUsage({
+			authority: { ...w.authority, beginPlanReading },
+			keyring: w.keyring,
+			claude: reads,
+			renewClaude,
+		});
+		expect(await usage.readPlan(AbortSignal.timeout(5_000), w.request.companyId)).toBe("read");
+		expect(renewClaude).not.toHaveBeenCalled();
+		expect(reads.readClaudeLogin).toHaveBeenCalledTimes(times);
+		for (const [given] of reads.readClaudeLogin.mock.calls as unknown as [{ credentials: string }][])
+			expect(JSON.parse(Buffer.from(given.credentials, "base64").toString("utf8")).claudeAiOauth).toEqual({
+				accessToken: "plan",
+				refreshToken: null,
+				expiresAt: expect.any(Number),
+			});
+		expect(w.authority.recordClaudeLoginRead).toHaveBeenCalledTimes(times);
+		expect(w.authority.completeModelLoginAccountRefresh).toHaveBeenCalledTimes(1);
 	});
 
 	it("has the vault renew the login before the read, and reads the renewed sign-in when it was renewed", async () => {

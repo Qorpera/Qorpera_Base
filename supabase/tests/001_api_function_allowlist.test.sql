@@ -334,6 +334,8 @@ insert into api_function_allowlist(signature, anon, authenticated, reason) value
 	('public.qorpera_read_node_update(uuid,bigint,text,text)', true, true, 'internal: node capability secret (sha256 match)'),
 	('public.qorpera_read_session_events(uuid,bigint,integer)', false, true, 'member: self-scoped or pure helper'),
 	('public.qorpera_read_session_events_tail(uuid,bigint,integer)', false, true, 'member: CLIENT-CONTRACT; authorizes through qorpera_read_session_events, which returns only what the caller may read'),
+	('public.qorpera_read_plan_rooms(uuid)', false, true, 'member: auth.role() = authenticated + auth.uid() + membership; the caller''s own logins, shares and rooms only (20261001003000)'),
+	('public.qorpera_set_plan_share(uuid,uuid,integer,boolean,boolean)', false, true, 'member: auth.role() = authenticated + auth.uid() + editor of a named company; share and pace of the caller''s own login only (20261001003000)'),
 	('public.qorpera_read_works_for(uuid)', false, true, 'member: auth.uid() + membership; login state without emails or accounts (20260930700000)'),
 	('public.qorpera_recheck_company_site_domain(uuid)', false, true, 'member: auth.uid() + owner or admin of the domain''s company; triggers immediate DNS verification check (20260930833000)'),
 	('public.qorpera_reconcile_runner_orchestrator(uuid)', true, true, 'internal: via callee reconcile_runner_orchestrator_without_sponsored_turns: auth.role() = service_role; anon only through the platform default, authenticated only through the platform default'),
