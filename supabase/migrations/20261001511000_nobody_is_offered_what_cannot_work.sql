@@ -64,7 +64,8 @@ begin
 		('public.qorpera_company_good_will(uuid)'::regprocedure,
 			$old$		'canAddCard', v_role = 'owner',$old$,
 			$new$		'canAddCard', v_role = 'owner',
-		'cardsOpen', public.qorpera_platform_has_key('qorpera_computer_billing_key'),$new$)) as edit(function, old, new) loop
+		'cardsOpen', exists (select 1 from public.qorpera_computer_hour_billing_keys as billing_key where billing_key.revoked_at is null)
+			and (public.qorpera_computer_billing_open(auth.uid(), true) or public.qorpera_computer_billing_open(auth.uid(), false)),$new$)) as edit(function, old, new) loop
 		v_definition := pg_get_functiondef(v_edit.function);
 		if (length(v_definition) - length(replace(v_definition, v_edit.old, ''))) / length(v_edit.old) <> 1 then
 			raise exception '20261001511000 anchor differs in %', v_edit.function; end if;

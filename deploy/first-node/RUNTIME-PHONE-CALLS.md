@@ -83,7 +83,8 @@ Operations and deployment runbook for Qorpera outbound phone calls (`place_phone
   order by created_at desc
   limit 20;
   ```
-- Pause automatic dispatch:
+- Pause automatic dispatch. Do not pause until the runtime that sends `p_call_id` is live: an older one that asks again
+  for a call that was placed is told that it did not happen while the key is gone.
   ```sql
   select cron.unschedule('qorpera-phone-call-dispatch');
   delete from vault.secrets where name = 'qorpera_phone_call_dispatch_key';

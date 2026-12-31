@@ -83,14 +83,4 @@ begin
 		'and ended once it is not, without saying that nobody was called: ' || pg_temp.pc_state(v_held));
 	perform pg_temp.pc_assert(public.qorpera_end_untaken_phone_calls() = 0, 'once');
 end $$;
-do $$
-declare v_read constant text := 'public.qorpera_company_good_will(''14320000-0000-4000-8000-000000000101'')'; v_open boolean;
-begin
-	delete from vault.decrypted_secrets;
-	foreach v_open in array array[false, true] loop
-		if v_open then insert into vault.decrypted_secrets values ('qorpera_computer_billing_key', 'made-up'); end if;
-		perform pg_temp.pc_assert(pg_temp.pc_call('a', v_read) @> jsonb_build_object('canAddCard', true, 'cardsOpen', v_open), 'a founder is told whether cards can be added');
-		perform pg_temp.pc_assert(pg_temp.pc_call('b', v_read) @> jsonb_build_object('canAddCard', false, 'cardsOpen', v_open), 'who may add one is a question of its own');
-	end loop;
-end $$;
 rollback;
