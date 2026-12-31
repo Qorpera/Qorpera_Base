@@ -16,6 +16,7 @@ const row = (changes: Record<string, unknown> = {}) => ({
 	account: "anna@login.test",
 	trouble: "refused",
 	refusal: "chatgpt",
+	model: null,
 	times: 3,
 	until: null,
 	stopped: ["Alfa", "Beta"],
@@ -49,6 +50,14 @@ describe("the mail about a login", () => {
 		assert.equal(first({ trouble: "signed_out", stopped: ["Alfa"], provider: "claude" }), "Alfa står stille: du er logget ud af Claude");
 		assert.match(first({ trouble: "used_up", stopped: ["Alfa"], until: "2027-01-04T07:00:00Z" }), /^Alfa står stille: dit ChatGPT-login er brugt op til 4\. januar 2027.*08[.:]00$/);
 		assert.equal(first({ refusal: "model_not_allowed", stopped: [], provider: "claude" }), "Din Claude-organisation tillader ikke modellen. Næste: Gamma");
+		const refusedModel = { refusal: "model_not_allowed", model: "claude-opus-5-6", provider: "claude", stopped: ["Alfa"] };
+		assert.equal(first(refusedModel), "Alfa står stille: din Claude-organisation tillader ikke Opus 5.6");
+		assert.equal(first({ ...refusedModel, model: "<b>x</b>" }), "Alfa står stille: din Claude-organisation tillader ikke modellen");
+		const key = { kind: "api_key", provider: "claude", account: "…abcd", stopped: ["Alfa"], next: [] };
+		assert.equal(first({ ...key, trouble: "signed_out" }), "Alfa står stille: din Claude API-nøgle virker ikke længere");
+		const held = mail({ ...key, trouble: "used_up", until: "2027-01-04T07:00:00Z" });
+		assert.match(held.subject, /^Alfa has stopped: your Claude API key is held back until 4 January 2027/);
+		assert.ok(held.text.includes("See why in Settings.") && !held.text.includes("abcd") && !held.text.includes("goes on by itself"));
 		assert.match(mail({ language: "da" }).text, /Afvist 3 gange\. Dit abonnement kan være udløbet\. Står stille: Alfa, Beta\. Næste: Gamma\./);
 	});
 	it("has one link, to the app, and nothing that acts or identifies", () => {

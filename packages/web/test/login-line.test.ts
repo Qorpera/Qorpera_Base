@@ -336,7 +336,7 @@ describe("the line about a login", () => {
 		const list = vi.fn<WebLoginTroubles["list"]>(async () => [refused()]);
 		const changed = vi.fn();
 		const view = new LoginLine(
-			{ list, continueOn: vi.fn(), leaveOff: vi.fn() },
+			{ list, continueOn: vi.fn(), leaveOff: vi.fn(), tellLanguage: async () => undefined },
 			new AbortController().signal,
 			vi.fn(),
 			changed,

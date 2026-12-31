@@ -65,19 +65,18 @@ create function public.qorpera_login_mail_news(p_user_id uuid)
 returns table (login uuid, standstill text, news jsonb) language sql stable security definer set search_path = '' as $$
 	with rows as materialized (select * from public.qorpera_login_troubles(p_user_id)), logins as (
 		select rows.login, (array_agg(rows.connection_id order by rows.stopped desc, rows.automation_id))[1] as connection_id,
-			case when bool_or(rows.trouble = 'signed_out') then 'signed_out' when bool_or(rows.trouble = 'used_up') then 'used_up'
-				when bool_or(rows.trouble = 'refused') then 'refused' else 'works_again' end as trouble,
+			rows.trouble, rows.model,
 			(array_agg(rows.refusal order by rows.times desc nulls last))[1] as refusal, max(rows.times) as times, max(rows.until) as until,
 			bool_or(rows.stopped) as stopped, min(rows.mark) as mark, min(rows.mark) filter (where not rows.stopped) as next_mark,
 			(array_agg(distinct rows.company) filter (where rows.stopped)) as stopped_names,
 			(array_agg(distinct rows.company) filter (where not rows.stopped)) as next_names,
 			(select company.time_zone from public.qorpera_profiles as company where company.id = (array_agg(rows.profile_id
 				order by rows.stopped desc, rows.automation_id))[1]) as time_zone
-		from rows group by rows.login
+		from rows where rows.trouble in ('refused', 'signed_out', 'used_up') group by rows.login, rows.trouble, rows.model
 	)
 	select logins.login, case when logins.trouble = 'used_up' then 'used_up:' || logins.until::date else logins.mark end,
 		public.qorpera_login_json(logins.login, logins.connection_id) - 'login' || jsonb_build_object('trouble', logins.trouble,
-			'refusal', logins.refusal, 'times', coalesce(logins.times, 0), 'until', logins.until, 'time_zone', logins.time_zone,
+			'refusal', logins.refusal, 'model', logins.model, 'times', coalesce(logins.times, 0), 'until', logins.until, 'time_zone', logins.time_zone,
 			'stopped', coalesce(to_jsonb(logins.stopped_names), '[]'::jsonb), 'next', coalesce(to_jsonb(logins.next_names), '[]'::jsonb))
 	from logins
 	where (logins.trouble = 'signed_out' or (logins.trouble = 'refused' and logins.times >= 2)
@@ -102,13 +101,14 @@ begin
 	loop
 		begin
 			insert into public.qorpera_login_mails(user_id, login, standstill)
-			select v_user, due.login, due.standstill from public.qorpera_login_mail_news(v_user) as due
+			select distinct on (due.login) v_user, due.login, due.standstill from public.qorpera_login_mail_news(v_user) as due
 			where not exists (select 1 from public.qorpera_login_mails as mail where mail.user_id = v_user and mail.login = due.login
 					and (mail.status in ('pending', 'sending')
 						or (mail.status <> 'dropped' and mail.created_at > clock_timestamp() - interval '1 day')))
 				and not exists (select 1 from public.qorpera_login_mails as mail where mail.user_id = v_user and mail.login = due.login
 					and mail.standstill = due.standstill and mail.status <> 'dropped'
-					having count(*) >= 2 or max(mail.created_at) > clock_timestamp() - interval '3 days');
+					having count(*) >= 2 or max(mail.created_at) > clock_timestamp() - interval '3 days')
+			order by due.login, jsonb_array_length(due.news -> 'stopped') desc, due.standstill;
 			get diagnostics v_count = row_count;
 			v_queued := v_queued + v_count;
 		exception when others then
@@ -142,7 +142,8 @@ begin
 			continue;
 		end if;
 		-- WHY: what was true when the mail was queued may be settled by now, so its words are made when it is sent.
-		select due.news into v_news from public.qorpera_login_mail_news(v_mail.user_id) as due where due.login = v_mail.login;
+		select due.news into v_news from public.qorpera_login_mail_news(v_mail.user_id) as due
+		where due.login = v_mail.login and due.standstill = v_mail.standstill;
 		select account.email into v_email from auth.users as account where account.id = v_mail.user_id
 			and account.email_confirmed_at is not null;
 		if v_news is null or v_email is null then

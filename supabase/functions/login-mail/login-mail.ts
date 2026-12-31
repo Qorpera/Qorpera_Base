@@ -16,9 +16,11 @@ export interface LoginMailJob extends LoginMailLease {
 	readonly language: MailLanguage;
 	readonly timeZone: string;
 	readonly provider: "ChatGPT" | "Claude";
+	readonly key: boolean;
 	readonly account: string | null;
 	readonly trouble: (typeof TROUBLES)[number];
 	readonly refusal: string | null;
+	readonly model: string | null;
 	readonly times: number;
 	readonly until: string | null;
 	readonly stopped: readonly string[];
@@ -50,9 +52,15 @@ const WORDS = {
 		usedUp: (provider: string, time: string | undefined) =>
 			time ? `your ${provider} login is used up until ${time}.` : `your ${provider} login is used up.`,
 		signedOut: (provider: string) => `you are signed out of ${provider}.`,
-		model_not_allowed: "your Claude organisation does not allow the model.",
-		key_no_access: "your Claude API key can't use the model.",
-		organisation_settings: "your Claude organisation does not let Claude work here.",
+		model_not_allowed: (model: string | null) => `your Claude organisation does not allow ${model ?? "the model"}.`,
+		key_no_access: (model: string | null) => `your Claude API key can't use ${model ?? "the model"}.`,
+		organisation_settings: () => "your Claude organisation does not let Claude work here.",
+		keyRefused: "Claude refuses your API key.",
+		keyHeld: (time: string | undefined) =>
+			time ? `your Claude API key is held back until ${time}.` : "your Claude API key is held back.",
+		keyDead: "your Claude API key no longer works.",
+		newKey: "Add a new one in Settings.",
+		seeWhy: "See why in Settings.",
 		login: (account: string) => `Login: ${account}.`,
 		times: (count: number) => `Refused ${count} times.`,
 		mayHaveEnded: "Your subscription may have ended.",
@@ -75,9 +83,15 @@ const WORDS = {
 		usedUp: (provider: string, time: string | undefined) =>
 			time ? `dit ${provider}-login er brugt op til ${time}.` : `dit ${provider}-login er brugt op.`,
 		signedOut: (provider: string) => `du er logget ud af ${provider}.`,
-		model_not_allowed: "din Claude-organisation tillader ikke modellen.",
-		key_no_access: "din Claude API-nøgle kan ikke bruge modellen.",
-		organisation_settings: "din Claude-organisation lader ikke Claude arbejde her.",
+		model_not_allowed: (model: string | null) => `din Claude-organisation tillader ikke ${model ?? "modellen"}.`,
+		key_no_access: (model: string | null) => `din Claude API-nøgle kan ikke bruge ${model ?? "modellen"}.`,
+		organisation_settings: () => "din Claude-organisation lader ikke Claude arbejde her.",
+		keyRefused: "Claude afviser din API-nøgle.",
+		keyHeld: (time: string | undefined) =>
+			time ? `din Claude API-nøgle er holdt tilbage til ${time}.` : "din Claude API-nøgle er holdt tilbage.",
+		keyDead: "din Claude API-nøgle virker ikke længere.",
+		newKey: "Tilføj en ny i Indstillinger.",
+		seeWhy: "Se hvorfor i Indstillinger.",
 		login: (account: string) => `Login: ${account}.`,
 		times: (count: number) => `Afvist ${count} gange.`,
 		mayHaveEnded: "Dit abonnement kan være udløbet.",
@@ -119,6 +133,11 @@ function timeZone(value: unknown): string {
 	}
 }
 
+function modelName(id: string): string | null {
+	const parts = /^claude-([a-z]{1,20})-(\d{1,3})-(\d{1,3})$/.exec(id);
+	return parts ? `${parts[1]!.charAt(0).toUpperCase()}${parts[1]!.slice(1)} ${parts[2]}.${parts[3]}` : null;
+}
+
 function loginMailJob(value: unknown): LoginMailJob {
 	const raw = record(value);
 	const trouble = TROUBLES.find((item) => item === raw.trouble);
@@ -142,9 +161,11 @@ function loginMailJob(value: unknown): LoginMailJob {
 		language: raw.language === "da" ? "da" : "en",
 		timeZone: timeZone(raw.time_zone),
 		provider: raw.provider === "chatgpt" ? "ChatGPT" : "Claude",
+		key: raw.kind === "api_key",
 		account: typeof raw.account === "string" && raw.account.trim() ? shownName(raw.account, 320) : null,
 		trouble,
 		refusal: typeof raw.refusal === "string" ? raw.refusal : null,
+		model: typeof raw.model === "string" ? modelName(raw.model) : null,
 		times: Number.isSafeInteger(raw.times) ? (raw.times as number) : 0,
 		until,
 		stopped,
@@ -193,35 +214,29 @@ function sentences(job: LoginMailJob): { readonly first: string; readonly rest: 
 		job.refusal === "model_not_allowed" || job.refusal === "key_no_access" || job.refusal === "organisation_settings"
 			? job.refusal
 			: undefined;
-	const why =
-		job.trouble === "signed_out"
-			? say.signedOut(job.provider)
-			: job.trouble === "used_up"
-				? say.usedUp(job.provider, time)
-				: refusal
-					? say[refusal]
-					: say.refuses(job.provider);
-	const advice =
-		job.trouble === "signed_out"
-			? say.signIn
-			: job.trouble === "used_up"
-				? say.goesOn
-				: refusal
-					? refusal === "key_no_access"
-						? say.checkKey
-						: say.askAdmin
-					: say.mayHaveEnded;
+	const why = (): string => {
+		if (job.trouble === "signed_out") return job.key ? say.keyDead : say.signedOut(job.provider);
+		if (job.trouble === "used_up") return job.key ? say.keyHeld(time) : say.usedUp(job.provider, time);
+		if (refusal) return say[refusal](job.model);
+		return job.key ? say.keyRefused : say.refuses(job.provider);
+	};
+	const advice = (): string | false => {
+		if (job.trouble === "signed_out") return job.key ? say.newKey : say.signIn;
+		if (job.trouble === "used_up") return job.key ? say.seeWhy : say.goesOn;
+		if (refusal) return refusal === "key_no_access" ? say.checkKey : say.askAdmin;
+		return !job.key && say.mayHaveEnded;
+	};
 	const [only] = job.stopped;
 	const first =
 		job.stopped.length > 1
-			? say.companiesStopped(job.stopped.length, why)
+			? say.companiesStopped(job.stopped.length, why())
 			: only
-				? say.oneStopped(only, why)
-				: `${job.trouble === "refused" && !refusal ? say.refused(job.provider) : why.charAt(0).toUpperCase() + why.slice(1)} ${say.next(listed(job.next))}`;
+				? say.oneStopped(only, why())
+				: `${job.trouble === "refused" && !refusal && !job.key ? say.refused(job.provider) : why().charAt(0).toUpperCase() + why().slice(1)} ${say.next(listed(job.next))}`;
 	const rest = [
-		job.account && say.login(job.account),
+		!job.key && job.account && say.login(job.account),
 		job.trouble === "refused" && job.times > 1 && say.times(job.times),
-		advice,
+		advice(),
 		job.stopped.length > 1 && say.stopped(listed(job.stopped)),
 		job.stopped.length > 0 && job.next.length > 0 && say.next(listed(job.next)),
 	]

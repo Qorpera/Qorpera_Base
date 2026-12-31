@@ -65,6 +65,34 @@ begin
 end $$;
 rollback to savepoint the_mail;
 
+savepoint two_troubles;
+do $$
+declare v jsonb; v_one uuid := pg_temp.cwf_one(); v_other uuid := extensions.gen_random_uuid(); v_owner uuid := pg_temp.clp_owner();
+begin
+	perform pg_temp.say_run(false);
+	perform pg_temp.crr_set((pg_temp.say_pulse()).id, true);
+	update public.qorpera_surface_automations set claude_model = 'claude-opus-5-6' where id = (pg_temp.say_pulse()).id;
+	perform pg_temp.say_three('CLAUDE_MODEL_NOT_ALLOWED');
+	insert into public.qorpera_surface_automations(id, profile_id, key, title, prompt, schedule_summary, output_mode, enabled, status, next_run_at, owner_user_id,
+		claude_binding_id) select v_other, profile_id, 'say-other', 'Other', 'Look.', schedule_summary, output_mode, true, 'idle',
+		clock_timestamp() + interval '1 hour', owner_user_id, claude_binding_id from public.qorpera_surface_automations where id = (pg_temp.say_pulse()).id;
+	perform pg_temp.cis_refuse(v_one);
+	perform pg_temp.base_assert(jsonb_array_length(pg_temp.say()) = 2, 'one login, two troubles');
+	v := pg_temp.mail_round();
+	perform pg_temp.base_assert(jsonb_array_length(v) = 1 and v @> '[{"trouble":"refused","refusal":"model_not_allowed","model":"claude-opus-5-6","next":[]}]'
+		and jsonb_array_length(v #> '{0,stopped}') = 1, 'what has stopped is mailed first, by itself: ' || v::text);
+	perform pg_temp.base_assert(pg_temp.mail_round() = '[]', 'one mail for a login that day');
+	perform pg_temp.mail_later('25 hours');
+	v := pg_temp.mail_round();
+	perform pg_temp.base_assert(v @> '[{"trouble":"signed_out","model":null,"stopped":[]}]' and jsonb_array_length(v) = 1, 'the other the next: ' || v::text);
+	perform public.qorpera_queue_login_mails();
+	perform pg_temp.mail_later('4 days');
+	perform public.qorpera_queue_login_mails();
+	perform pg_temp.say_leave(v_one);
+	perform pg_temp.base_assert(pg_temp.mail_claim() = '[]', 'one that is answered before it is sent is not sent as the other');
+end $$;
+rollback to savepoint two_troubles;
+
 savepoint left_alone;
 do $$
 declare v_login uuid := (pg_temp.say() #>> '{0,login}')::uuid; v jsonb;
