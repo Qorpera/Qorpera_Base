@@ -725,7 +725,7 @@ export function buildSurfaceTurnBrief(binding: SurfaceTurnBriefInput): string {
 	const sections: string[] = [
 		headerLines.join("\n"),
 		isFolderOnly
-			? (binding.missionId
+			? (!binding.appliesDirectly
 					? "## Surface Projection & Review\nStage changes to Company Files with `stage_surface_patch` for the member to review together with the related changes. "
 					: "## Surface Projection & Direct Apply\n" +
 						"This Surface projects its Company Files folder directly into the live interface. " +

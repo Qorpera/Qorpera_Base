@@ -316,7 +316,7 @@ export interface CreateSurfaceRequest {
 	readonly title: string;
 	readonly group: SurfaceGroup;
 	readonly archetype: SurfaceArchetype;
-	readonly kind?: SurfaceKind;
+	readonly kind?: SurfaceKind | null;
 	readonly isGlobal?: boolean;
 	readonly sourceKind: SurfaceSourceKind;
 	readonly icon: string;
@@ -1067,7 +1067,7 @@ export function createControlPlaneSurfaceToolsPort(
 					p_folder_root: request.folderRoot,
 					p_preview_mode: request.previewMode,
 					p_brief_summary: request.briefSummary,
-					p_kind: request.kind ?? "custom",
+					p_kind: request.kind ?? null,
 					p_accent_hex: null,
 					p_is_global: request.isGlobal ?? false,
 					p_activate_immediately: true,
@@ -1713,7 +1713,7 @@ export function createCreateSurfaceTool(port: Pick<CloudSurfaceToolsPort, "creat
 					type: "string",
 					enum: [...SURFACE_KINDS],
 					description:
-						"Semantic kind of surface (identity, strategy, dashboard, custom, website, web_app, mobile_app, desktop_app, product, report, etc.). Analytics: studio, kind dashboard. Use dashboard or custom for live internal dashboards/analytics tools; reserve web_app/mobile_app/desktop_app for multi-track product apps.",
+						"Semantic kind of surface (identity, strategy, dashboard, custom, website, web_app, mobile_app, desktop_app, product, report, etc.). Analytics: studio, kind dashboard. Use dashboard or custom for live internal dashboards/analytics tools; reserve web_app/mobile_app/desktop_app for multi-track product apps. Pass it for every new surface: without it a code-backed one waits for a member's approval like a website, and that cannot be changed later. Omit it when you update an existing surface, which then keeps its kind.",
 				},
 				figure: {
 					type: "string",
@@ -1788,13 +1788,14 @@ export function createCreateSurfaceTool(port: Pick<CloudSurfaceToolsPort, "creat
 			const archetype = parseEnumArg(raw.archetype, SURFACE_ARCHETYPES, "archetype");
 			const sourceKind = parseEnumArg(raw.sourceKind, SURFACE_SOURCE_KINDS, "sourceKind");
 			const kind =
-				raw.kind === undefined || raw.kind === null ? "custom" : parseEnumArg(raw.kind, SURFACE_KINDS, "kind");
+				raw.kind === undefined || raw.kind === null ? null : parseEnumArg(raw.kind, SURFACE_KINDS, "kind");
 			const figure =
 				raw.figure === undefined || raw.figure === null
 					? null
 					: parseEnumArg(raw.figure, SURFACE_FIGURES, "figure");
 			const isGlobal = parseBooleanArg(raw.isGlobal, "isGlobal", false);
-			const icon = figure ? `figure:${figure}` : "page";
+			const kindIcon = kind === "custom" ? "star" : kind === "dashboard" ? "chart" : "page";
+			const icon = figure ? `figure:${figure}` : archetype === "live_build" ? kindIcon : "page";
 			const repositoryKey = parseOptionalBounded(raw.repositoryKey, "repositoryKey", 200);
 			if (repositoryKey !== null && !isSurfaceRepositoryKey(repositoryKey)) {
 				throw new CloudToolArgumentRefusal("repositoryKey must be a valid owner/name repository key");

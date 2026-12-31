@@ -76,6 +76,19 @@ begin
 		and status = 'queued' and payload ? 'reconciliationId' order by created_at desc limit 1);
 end $$;
 
+create function pg_temp.yo_live_after_landing(p_surface uuid, p_session uuid) returns boolean language plpgsql as $$
+declare v_job public.qorpera_surface_jobs%rowtype;
+begin
+	delete from public.qorpera_surface_jobs where surface_id = p_surface and kind = 'publish_surface';
+	update public.qorpera_surface_jobs set status = 'running' where id = (select id from public.qorpera_surface_jobs
+		where session_id = p_session and kind = 'land_change' and status = 'queued' order by created_at desc limit 1)
+	returning * into strict v_job;
+	perform pg_temp.yo_as('service_role');
+	perform public.qorpera_surface_complete_merge(v_job.id, 'landed', repeat('0', 40),
+		encode(extensions.digest(v_job.id::text, 'sha1'), 'hex'), null, null, null, null, v_job.lease_token);
+	return exists (select 1 from public.qorpera_surface_jobs where surface_id = p_surface and kind = 'publish_surface');
+end $$;
+
 do $$
 declare
 	v_company uuid := pg_temp.yo_company();
@@ -126,7 +139,15 @@ begin
 	perform public.qorpera_approve_surface_change(v_change, false);
 	v_job := pg_temp.yo_reconciles(v_shop, v_open, v_change);
 	perform pg_temp.yo_is(v_job @> '{"directApply":false,"autoPublish":false}',
-		'a silent reconciliation lands what was approved and does not publish it: ' || coalesce(v_job::text, 'no job'));
+		'a silent reconciliation does not make a website publish: ' || coalesce(v_job::text, 'no job'));
+	perform pg_temp.yo_is(not pg_temp.yo_live_after_landing(v_shop, v_open), 'what a member approved on a website lands and is not published');
+	perform pg_temp.yo_as('authenticated');
+	begin
+		perform public.qorpera_step_surface_history(v_shop, 'back');
+		perform pg_temp.yo_is(false, 'a website that waits has no Back and Forward');
+	exception when sqlstate '22023' then null;
+	end;
+	perform pg_temp.yo_as('service_role');
 
 	v_board := pg_temp.yo_surface('board', 'dashboard', 'chart');
 	v_open := pg_temp.yo_starts(v_board, 'Board');
@@ -153,10 +174,23 @@ begin
 	perform public.qorpera_approve_surface_change(v_change, false);
 	v_job := pg_temp.yo_reconciles(v_board, v_task, v_change);
 	perform pg_temp.yo_is(v_job @> '{"directApply":false,"autoPublish":false}',
-		'its reconciliation publishes no more than the member said: ' || coalesce(v_job::text, 'no job'));
+		'its reconciliation carries the member''s yes and none of its own: ' || coalesce(v_job::text, 'no job'));
+	perform pg_temp.yo_is(pg_temp.yo_live_after_landing(v_board, v_task), 'what a member approved on a dashboard goes live');
+	perform pg_temp.yo_is(pg_temp.yo_direct(v_board), 'and the dashboard is its simple self again');
+
+	perform pg_temp.yo_as('service_role');
+	perform public.qorpera_native_surface_propose(v_company, 'board', 'New title', 'products', 'live_build', 'code_repo',
+		p_icon => 'page', p_kind => null, p_activate_immediately => true);
+	perform pg_temp.yo_is((select title = 'New title' and surface_kind = 'dashboard' and applies_directly
+		from public.qorpera_surfaces where id = v_board), 'a new title given without a kind leaves the kind and the answer alone');
+	perform public.qorpera_native_surface_propose(v_company, 'plain', 'Plain', 'products', 'live_build', 'code_repo',
+		p_icon => 'page', p_kind => null, p_activate_immediately => true);
+	perform pg_temp.yo_is((select surface_kind = 'custom' and not is_global and not applies_directly
+		from public.qorpera_surfaces where profile_id = v_company and slug = 'plain'), 'one made without a kind waits');
 
 	v_tool := pg_temp.yo_surface('tool', 'custom', 'star');
 	v_open := pg_temp.yo_starts(v_tool, 'Tool');
+	update public.qorpera_surface_sessions set origin_kind = 'cofounder' where id = v_open;
 	v_lease := pg_temp.yo_runs(v_open);
 	perform pg_temp.yo_is(pg_temp.yo_told(v_open, v_lease), 'a custom tool applies directly');
 	perform pg_temp.yo_commits(v_open, v_lease, 'Tool');
@@ -167,7 +201,75 @@ begin
 	update public.qorpera_surfaces set surface_kind = 'custom' where id = v_tool;
 	perform pg_temp.yo_is((select not applies_directly from public.qorpera_surfaces where id = v_tool), 'and never stops waiting again');
 
+	perform pg_temp.yo_is(not exists (select 1 from public.qorpera_surface_approved_sessions(v_company, null)),
+		'nothing nobody approved wakes the Co-Founder');
+	perform pg_temp.yo_as('authenticated');
+	perform public.qorpera_approve_session_all(v_open);
+	perform pg_temp.yo_live_after_landing(v_tool, v_open);
+	perform pg_temp.yo_is(exists (select 1 from public.qorpera_surface_approved_sessions(v_company, null) where session_id = v_open),
+		'approved work on a tool that became a website does, though its session began as one that applies directly');
+
 	perform pg_temp.yo_is((select array_agg(proname::text) from pg_proc where pronamespace = 'public'::regnamespace
 		and prosrc like '%qorpera_surface_is_direct_apply(%') = array['qorpera_surface_decide_yes'],
 		'only the moment an interface is made may ask its kind; everything else reads applies_directly');
+end $$;
+
+create temp table yo_seeds(name text, id uuid, direct boolean);
+do $$
+declare
+	v_board uuid := pg_temp.yo_surface('seeded-board', 'dashboard', 'chart');
+	v_site uuid := pg_temp.yo_surface('seeded-site', 'website', 'globe');
+	v_page uuid; v_mission uuid; v_id uuid; v_change uuid; v_lease uuid; v_state text;
+begin
+	perform pg_temp.yo_as('authenticated');
+	v_page := (public.qorpera_create_surface(pg_temp.yo_company(), 'Seeded page', 'seeded-page', 'studio', 'identity', 'sparkle',
+		'#111111', null, 'identity', false) ->> 'id')::uuid;
+	foreach v_state in array array['ready', 'needs_input', 'failed', 'completed', 'discarded',
+		'queued', 'running', 'reconciling', 'reconciling_running'] loop
+		v_id := pg_temp.yo_starts(v_board, 'board ' || v_state);
+		update public.qorpera_surface_sessions set state = v_state where id = v_id;
+		insert into yo_seeds values ('board ' || v_state, v_id, v_state in ('ready', 'needs_input', 'failed', 'completed', 'discarded'));
+		v_id := pg_temp.yo_starts(v_site, 'site ' || v_state);
+		update public.qorpera_surface_sessions set state = v_state where id = v_id;
+		insert into yo_seeds values ('site ' || v_state, v_id, false);
+	end loop;
+	foreach v_state in array array['staged', 'conflicted', 'merging', 'merged', 'discarded'] loop
+		v_id := pg_temp.yo_starts(v_board, 'change ' || v_state);
+		v_lease := pg_temp.yo_runs(v_id);
+		v_change := pg_temp.yo_commits(v_id, v_lease, 'change ' || v_state);
+		update public.qorpera_surface_changes set status = v_state where id = v_change;
+		update public.qorpera_surface_sessions set state = 'failed' where id = v_id;
+		insert into yo_seeds values ('change ' || v_state, v_id, v_state in ('merged', 'discarded'));
+	end loop;
+	insert into public.qorpera_missions(profile_id, title, goal, contracts_path)
+	values (pg_temp.yo_company(), 'Seeded', 'Seeded', 'missions/seeded.md') returning id into v_mission;
+	v_id := pg_temp.yo_starts(v_board, 'mission');
+	update public.qorpera_surface_sessions set state = 'ready', mission_id = v_mission where id = v_id;
+	insert into yo_seeds values ('mission', v_id, false);
+	v_id := pg_temp.yo_starts(v_page, 'page running');
+	update public.qorpera_surface_sessions set state = 'running' where id = v_id;
+	insert into yo_seeds values ('page running', v_id, true), ('board', v_board, true), ('site', v_site, false), ('page', v_page, true);
+	update public.qorpera_surfaces set applies_directly = false;
+	update public.qorpera_surface_sessions set applies_directly = false;
+end $$;
+
+update public.qorpera_surfaces set applies_directly = true
+where public.qorpera_surface_is_direct_apply(archetype, source_kind, surface_kind, slug, icon);
+
+update public.qorpera_surface_sessions as session set applies_directly = true
+from public.qorpera_surfaces as surface
+where surface.id = session.surface_id and surface.applies_directly and session.mission_id is null
+	and (surface.source_kind = 'folder' or (
+		session.state not in ('queued', 'running', 'reconciling', 'reconciling_running') and not exists (
+			select 1 from public.qorpera_surface_changes as change
+			where change.session_id = session.id and change.status in ('staged', 'conflicted', 'merging'))));
+
+do $$
+declare v_wrong text;
+begin
+	select string_agg(seed.name, ', ' order by seed.name) into v_wrong from yo_seeds as seed
+	left join public.qorpera_surfaces as surface on surface.id = seed.id
+	left join public.qorpera_surface_sessions as session on session.id = seed.id
+	where coalesce(surface.applies_directly, session.applies_directly) is distinct from seed.direct;
+	if v_wrong is not null then raise exception 'yes_is_decided_once: the migration answers wrongly for %', v_wrong; end if;
 end $$;

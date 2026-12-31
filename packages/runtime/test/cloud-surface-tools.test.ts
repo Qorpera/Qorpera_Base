@@ -137,7 +137,7 @@ describe("cloud surface runtime tools", () => {
 			expect.any(String),
 			expect.objectContaining({
 				slug: "headband",
-				kind: "custom",
+				kind: null,
 				icon: "page",
 				isGlobal: false,
 			}),
@@ -182,6 +182,29 @@ describe("cloud surface runtime tools", () => {
 		}) as Record<string, unknown>;
 		expect(globalReport.folderRoot).toBe("surfaces/company-research");
 	});
+
+	it.each<{ given: Record<string, string>; kind: string | null; icon: string }>([
+		{ given: { kind: "custom" }, kind: "custom", icon: "star" },
+		{ given: { kind: "dashboard" }, kind: "dashboard", icon: "chart" },
+		{ given: { kind: "website" }, kind: "website", icon: "page" },
+		{ given: { kind: "custom", figure: "gem" }, kind: "custom", icon: "figure:gem" },
+		{ given: {}, kind: null, icon: "page" },
+	])(
+		"gives a code-backed surface made with $given the icon of its kind, and keeps a missing kind missing",
+		({ given, kind, icon }) => {
+			const tool = createCreateSurfaceTool({ createSurface: vi.fn() });
+			expect(
+				tool.parseArguments({
+					slug: "tool",
+					title: "Tool",
+					group: "products",
+					archetype: "live_build",
+					sourceKind: "code_repo",
+					...given,
+				}),
+			).toMatchObject({ kind, icon });
+		},
+	);
 
 	it("accepts kind, figure, and isGlobal on create_surface and rejects activateImmediately, colours, and unknown figures", async () => {
 		const surfaceId = randomUUID();
@@ -5235,7 +5258,19 @@ describe("cloud surface runtime tools", () => {
 			surfaceKind: "identity",
 			folderRoot: "identity",
 			briefMarkdown: null,
+			appliesDirectly: true,
 		});
+		expect(
+			buildSurfaceTurnBrief({
+				sessionId,
+				surfaceSlug: "identity",
+				surfaceTitle: "Identity",
+				sourceKind: "folder",
+				folderRoot: "identity",
+				briefMarkdown: null,
+				appliesDirectly: false,
+			}),
+		).toContain("## Surface Projection & Review");
 		expect(studioBrief).toContain("## Surface Projection & Direct Apply");
 		expect(studioBrief).toContain("apply automatically when your turn finishes");
 		expect(studioBrief).not.toContain(SURFACE_SESSION_REVIEW);

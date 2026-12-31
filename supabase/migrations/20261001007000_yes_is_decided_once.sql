@@ -19,9 +19,10 @@ where public.qorpera_surface_is_direct_apply(archetype, source_kind, surface_kin
 update public.qorpera_surface_sessions as session set applies_directly = true
 from public.qorpera_surfaces as surface
 where surface.id = session.surface_id and surface.applies_directly and session.mission_id is null
-	and (surface.source_kind = 'folder' or (session.state = 'completed' and not exists (
-		select 1 from public.qorpera_surface_changes as change
-		where change.session_id = session.id and change.status in ('staged', 'conflicted', 'merging'))));
+	and (surface.source_kind = 'folder' or (
+		session.state not in ('queued', 'running', 'reconciling', 'reconciling_running') and not exists (
+			select 1 from public.qorpera_surface_changes as change
+			where change.session_id = session.id and change.status in ('staged', 'conflicted', 'merging'))));
 
 create function public.qorpera_surface_decide_yes() returns trigger
 language plpgsql security definer set search_path = '' as $$
@@ -59,6 +60,9 @@ declare
 			v_asks, 'v_session.applies_directly and v_surface.applies_directly'],
 		array['public.qorpera_surface_complete_merge(uuid,text,text,text,uuid,text[],text,jsonb,uuid)', '1',
 			v_asks, 'v_surface.applies_directly'],
+		array['public.qorpera_surface_complete_merge(uuid,text,text,text,uuid,text[],text,jsonb,uuid)', '1',
+			E'\t\t\t\t\tor (v_direct_apply_job and v_surface.source_kind = ''code_repo''))\n',
+			E'\t\t\t\t\tor (v_direct_apply and v_surface.source_kind = ''code_repo''))\n'],
 		array['public.qorpera_step_surface_history(uuid,text)', '1', v_asks, 'v_surface.applies_directly'],
 		array['public.qorpera_record_surface_change(uuid,text,text,text,text,text,uuid[],text[],jsonb,jsonb,boolean,text,text,uuid,text)', '2',
 			v_asks, v_work],
@@ -87,7 +91,14 @@ $new$p_surface.applies_directly and not exists (
 				and not session.is_internal)$new$],
 		array['public.qorpera_surface_approved_sessions(uuid,timestamptz)', '1',
 $old$not public.qorpera_surface_is_direct_apply(surface.archetype, surface.source_kind, surface.surface_kind,
-			surface.slug, surface.icon)$old$, 'not session.applies_directly'],
+			surface.slug, surface.icon)$old$, 'not (session.applies_directly and surface.applies_directly)'],
+		array['public.qorpera_propose_surface(uuid,text,text,text,text,text,text,text,text,text,text,text,text,boolean,boolean,text,text)', '1',
+			'surface_kind = coalesce(excluded.surface_kind, public.qorpera_surfaces.surface_kind)',
+			'surface_kind = case when btrim(coalesce(p_kind, '''')) = '''' then public.qorpera_surfaces.surface_kind else excluded.surface_kind end'],
+		array['public.qorpera_propose_surface(uuid,text,text,text,text,text,text,text,text,text,text,text,text,boolean,boolean,text,text)', '1',
+			'or p_kind = ''identity''', 'or coalesce(p_kind, '''') = ''identity'''],
+		array['public.qorpera_mission_json(public.qorpera_missions,text)', '1',
+			'''autoPublish'', sf.auto_publish,', '''autoPublish'', sf.auto_publish or (sf.applies_directly and sf.source_kind = ''code_repo''),'],
 		array['public.qorpera_native_surface_read_session_turn(uuid,uuid,uuid)', '1',
 			E'\t\t''missionId'', v_session.mission_id,\n',
 			E'\t\t''missionId'', v_session.mission_id,\n'
