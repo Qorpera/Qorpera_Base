@@ -1,4 +1,4 @@
-import { fmtBytes, h, icon } from "./dom.ts";
+import { h, icon } from "./dom.ts";
 import { t } from "./preferences.ts";
 
 const HIDDEN = /[\p{Cc}\p{Zl}\p{Zp}\u115f\u1160\u2800\u3164\uffa0]|(?![\u200c\u200d])\p{Cf}/gu;
@@ -30,7 +30,13 @@ function endings(filename: string): { last: string; kind: string; posesAs?: stri
 	};
 }
 
-function shownName(filename: string): (string | HTMLElement)[] {
+function size(bytes: number): string {
+	if (bytes < 1024) return `${bytes} B`;
+	const large = bytes >= 1024 * 1024;
+	return `${(bytes / (large ? 1024 * 1024 : 1024)).toFixed(1)} ${large ? "MB" : "KB"}`;
+}
+
+function visibly(filename: string): (string | HTMLElement)[] {
 	const parts: (string | HTMLElement)[] = [];
 	let from = 0;
 	for (const match of filename.matchAll(HIDDEN)) {
@@ -47,14 +53,17 @@ export function mailFileList(files: readonly ShownMailFile[]): HTMLElement {
 		{ class: "mail-files", "aria-label": t("Files that leave with this email") },
 		...files.map((file) => {
 			const { last, kind, posesAs } = endings(file.filename);
-			const name = shownName(file.filename);
+			const name = visibly(file.filename);
+			const folder = file.path?.includes("/") ? visibly(file.path.slice(0, file.path.lastIndexOf("/"))) : [];
+			const measured = file.size === undefined ? kind : `${kind} · ${size(file.size)}`;
 			const facts = [
 				icon("file"),
 				h("span", { class: "mail-file-name", dir: "ltr" }, ...name),
 				h(
 					"span",
 					{ class: "mail-file-facts" },
-					file.size === undefined ? kind : `${kind} · ${fmtBytes(file.size)}`,
+					file.path ? `${measured} · ` : measured,
+					...(folder.length ? folder : [file.path ? t("top folder") : null]),
 				),
 			];
 			return h(
@@ -83,8 +92,12 @@ export function mailFileList(files: readonly ShownMailFile[]): HTMLElement {
 							}),
 						)
 					: null,
-				name.length > 1
-					? h("p", { class: "mail-file-warning" }, t("The name has hidden characters, shown here in brackets."))
+				name.length > 1 || folder.length > 1
+					? h(
+							"p",
+							{ class: "mail-file-warning" },
+							t("Hidden characters in the name or folder are shown in brackets."),
+						)
 					: null,
 			);
 		}),

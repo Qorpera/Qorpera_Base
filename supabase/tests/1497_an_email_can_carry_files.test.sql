@@ -39,13 +39,18 @@ begin
 	select * into strict v_review from public.qorpera_action_reviews where id = (v ->> 'reviewId')::uuid;
 	return v_review;
 end $$;
+create function pg_temp.mf_shown(p_review uuid) returns uuid[] language sql as $$
+	select array_agg((file.value ->> 'version')::uuid order by file.n) from public.qorpera_action_reviews as review
+	cross join lateral jsonb_array_elements(public.qorpera_action_review_card(review) -> 'files') with ordinality as file(value, n)
+	where review.id = p_review
+$$;
 create function pg_temp.mf_answer(p_review uuid, p_answer text default 'allow_once', p_use boolean default true) returns void language plpgsql as $$
-declare v_run public.qorpera_execution_runs%rowtype; v jsonb;
+declare v_run public.qorpera_execution_runs%rowtype; v jsonb; v_shown uuid[] := pg_temp.mf_shown(p_review);
 begin
 	select * into strict v_run from public.qorpera_execution_runs where id = (pg_temp.mf_binding() ->> 'runId')::uuid;
 	perform pg_temp.base_claims('authenticated', '92400000-0000-4000-8000-000000000001');
 	perform public.qorpera_answer_action_review(p_review, extensions.gen_random_uuid(), p_answer, null,
-		v_run.sponsor_binding_id, v_run.sponsor_version);
+		v_run.sponsor_binding_id, v_run.sponsor_version, v_shown);
 	perform pg_temp.base_claims('service_role');
 	if not p_use then return; end if;
 	v := public.qorpera_await_action_review(pg_temp.mf_binding(), p_review, false);
@@ -184,6 +189,11 @@ begin
 	perform pg_temp.base_assert(v_card -> 'files' = jsonb_build_array(jsonb_build_object('filename', 'offer.pdf', 'path', 'sales/offer.pdf',
 			'size', 9, 'version', pg_temp.base_version('sales/offer.pdf'))) and v_card -> 'alwaysAllow' = 'false',
 		'the card says what is stored, not what it was told: ' || v_card::text);
+	perform pg_temp.base_assert(v_card #>> '{details,files}' = 'offer.pdf (9 B)' and v_card #>> '{details,subject}' = 'Your offer',
+		'the plain facts name the files too: ' || v_card::text);
+	perform pg_temp.base_assert(public.qorpera_mail_files_named(jsonb_build_array(jsonb_build_object('filename', E'a\u202Eb.pdf', 'bytes', 1258291),
+		jsonb_build_object('filename', 'c.csv', 'bytes', 8412), jsonb_build_object('filename', 'd.txt', 'bytes', 10485760)))
+		= 'a?b.pdf (1.2 MB), c.csv (8.2 KB), d.txt (10.0 MB)', 'names and sizes as people know them');
 	perform pg_temp.base_error(format('select pg_temp.mf_answer(%L, ''always_allow'')', v_review.id), '22023', 'Always allow is not offered for this approval');
 	perform pg_temp.base_claims('service_role');
 	perform pg_temp.mf_refused('before the answer', '42501', 'An email with files goes out only on a member''s yes', format(
@@ -242,6 +252,64 @@ begin
 		and v_claim #> '{attachments,0,bytes}' = '9' and v_claim ->> 'companyId' = '92400000-0000-4000-8000-000000000010',
 		'what leaves is the version the member saw: ' || v_claim::text);
 	delete from public.qorpera_company_mail_outbox;
+end $$;
+
+do $$
+declare v_request jsonb := pg_temp.mf_mail('{"subject":"Shown","attachments":["sales/offer.pdf","sales/prices.csv"]}');
+	v_review public.qorpera_action_reviews := pg_temp.mf_review('mf-shown', v_request); v_run public.qorpera_execution_runs%rowtype;
+	v_versions uuid[] := pg_temp.mf_shown(v_review.id); v_answer text := 'select public.qorpera_answer_action_review(%L, %L, %L, null, %L, %L%s)';
+	v_seen text; v_words constant text := 'This email has files that this page did not show you, so nothing was sent. Reload the page';
+begin
+	select * into strict v_run from public.qorpera_execution_runs where id = (pg_temp.mf_binding() ->> 'runId')::uuid;
+	foreach v_seen in array array['', ', null', ', ''{}''', format(', %L', v_versions[1:1]), format(', %L', array[v_versions[2], v_versions[1]]),
+		format(', %L', v_versions || v_versions[1]), format(', %L', array[v_versions[1], extensions.gen_random_uuid()])] loop
+		perform pg_temp.base_claims('authenticated', '92400000-0000-4000-8000-000000000001');
+		perform pg_temp.mf_refused('a page that showed ' || coalesce(nullif(v_seen, ''), 'no files'), '55000', v_words, format(v_answer, v_review.id,
+			extensions.gen_random_uuid(), 'allow_once', v_run.sponsor_binding_id, v_run.sponsor_version, v_seen));
+		perform pg_temp.base_claims('service_role');
+		perform pg_temp.base_assert((select review.answer is null and review.consumed_at is null from public.qorpera_action_reviews as review
+			where review.id = v_review.id), 'the card stays open');
+	end loop;
+	perform pg_temp.mf_answer(v_review.id);
+	perform pg_temp.base_assert(pg_temp.mf_send('mf-shown', v_request, v_review) ->> 'status' = 'queued', 'the yes of a page that showed them counts');
+
+	v_review := pg_temp.mf_review('mf-shown-no', pg_temp.mf_mail('{"subject":"Refused by an older page"}'));
+	perform pg_temp.base_claims('authenticated', '92400000-0000-4000-8000-000000000001');
+	execute format(v_answer, v_review.id, extensions.gen_random_uuid(), 'deny', v_run.sponsor_binding_id, v_run.sponsor_version, '');
+	perform pg_temp.base_claims('service_role');
+	perform pg_temp.base_assert((select review.answer = 'deny' from public.qorpera_action_reviews as review where review.id = v_review.id),
+		'an older page can still say no');
+	delete from public.qorpera_company_mail_outbox;
+end $$;
+
+do $$
+declare v_request jsonb := pg_temp.mf_mail('{"subject":"On its way"}'); v_review public.qorpera_action_reviews := pg_temp.mf_review('mf-way', v_request);
+	v_company constant uuid := '92400000-0000-4000-8000-000000000010'; v_manifest text := v_review.action #>> '{files,0,manifestSha256}';
+	v_piece text; v_other text; v_role text;
+begin
+	select piece.chunk_sha256 into strict v_piece from public.qorpera_folder_file_chunks as piece
+	where piece.profile_id = v_company and piece.manifest_sha256 = v_manifest;
+	select entry.manifest_sha256 into strict v_other from public.qorpera_folder_entries as entry where entry.key_text = 'sales/prices.csv';
+	perform pg_temp.mf_answer(v_review.id);
+	perform pg_temp.mf_send('mf-way', v_request, v_review);
+	perform pg_temp.base_assert(not public.qorpera_mail_delivers_object(v_company, v_manifest), 'a queued email gives nothing out yet');
+	perform public.qorpera_claim_company_mail(10, extensions.gen_random_uuid());
+	perform pg_temp.base_assert(public.qorpera_mail_delivers_object(v_company, v_manifest) and public.qorpera_mail_delivers_object(v_company, v_piece),
+		'the file and its pieces while the email is delivered');
+	perform pg_temp.base_assert(not public.qorpera_mail_delivers_object(v_company, v_other)
+		and not public.qorpera_mail_delivers_object(extensions.gen_random_uuid(), v_manifest)
+		and not public.qorpera_mail_delivers_object('00000000-0000-4000-8000-000000000000', repeat('0', 64)), 'no other file, no other company');
+	update public.qorpera_company_mail_outbox set lease_expires_at = clock_timestamp() - interval '1 second';
+	perform pg_temp.base_assert(not public.qorpera_mail_delivers_object(v_company, v_manifest), 'nothing once the time to deliver is over');
+	update public.qorpera_company_mail_outbox set lease_expires_at = clock_timestamp() + interval '1 minute', status = 'sent';
+	perform pg_temp.base_assert(not public.qorpera_mail_delivers_object(v_company, v_piece), 'nothing once it is sent');
+	delete from public.qorpera_company_mail_outbox;
+	foreach v_role in array array['anon', 'authenticated', 'service_role'] loop
+		perform pg_temp.base_assert(has_function_privilege(v_role, 'public.qorpera_mail_delivers_object(uuid,text)', 'execute') = (v_role = 'service_role')
+			and has_function_privilege(v_role, 'public.qorpera_answer_action_review(uuid,uuid,text,text,uuid,bigint,uuid[])', 'execute')
+				= (v_role = 'authenticated'), v_role || ' asks what is its to ask');
+	end loop;
+	perform pg_temp.base_assert((select count(*) from pg_proc where proname = 'qorpera_answer_action_review') = 1, 'one way to answer');
 end $$;
 
 do $$

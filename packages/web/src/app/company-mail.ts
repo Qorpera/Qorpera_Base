@@ -906,6 +906,7 @@ export class CompanyMail {
 		sessionId: string,
 		reviewId: string,
 		answer: ActionReviewAnswer,
+		filesShown?: readonly string[],
 	): Promise<void> {
 		if (this.#state?.answers[reviewId]?.pending) return;
 		const set = (given: MailAnswer) =>
@@ -913,7 +914,7 @@ export class CompanyMail {
 		set({ pending: true });
 		await chooseThreadAccount(this.#company, this.#accounts, sessionId);
 		try {
-			await this.#company.answerActionReview(sessionId, reviewId, answer);
+			await this.#company.answerActionReview(sessionId, reviewId, answer, undefined, filesShown);
 		} catch (error) {
 			const said = this.#company.conversation(sessionId, false).get().interactionError;
 			set({

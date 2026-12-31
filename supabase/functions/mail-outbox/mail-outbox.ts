@@ -496,7 +496,7 @@ export class ObjectGatewayReader implements ObjectReader {
 			5_000,
 			async (signal) => {
 				const response = await this.#fetch(
-					`${this.#gatewayUrl}/v1/internal-objects/${NO_COMPANY}/${"0".repeat(64)}`,
+					`${this.#gatewayUrl}/v1/mail-objects/${NO_COMPANY}/${"0".repeat(64)}`,
 					{ headers: { authorization: `Bearer ${this.#internalToken}` }, redirect: "error", signal },
 				);
 				const answer = await readBoundedJson(response, 1024, {
@@ -516,7 +516,7 @@ export class ObjectGatewayReader implements ObjectReader {
 			async (signal) => {
 				let response: Response;
 				try {
-					response = await this.#fetch(`${this.#gatewayUrl}/v1/internal-objects/${companyId}/${sha256}`, {
+					response = await this.#fetch(`${this.#gatewayUrl}/v1/mail-objects/${companyId}/${sha256}`, {
 						headers: { authorization: `Bearer ${this.#internalToken}` },
 						redirect: "error",
 						signal,

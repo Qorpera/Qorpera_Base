@@ -49,7 +49,7 @@ describe("the card of an email with files", () => {
 			"SubjectYour offer",
 		]);
 		expect(text(el, ".mail-file-name")).toEqual(["offer.pdf", "prices.csv"]);
-		expect(text(el, ".mail-file-facts")).toEqual(["PDF · 1.2 MiB", "CSV · 812 B"]);
+		expect(text(el, ".mail-file-facts")).toEqual(["PDF · 1.2 MB · sales", "CSV · 812 B · sales"]);
 		expect(el.textContent).not.toContain("harmless.txt");
 		expect(el.querySelector(".review-email-body")?.textContent).toBe("Here is the offer.\nIt holds for 30 days.");
 		expect(el.querySelector(".review-email-reply")?.textContent).toBe("A reply to an email the company received");
@@ -80,7 +80,9 @@ describe("the card of an email with files", () => {
 		const el = drawn(read()!, answer);
 		expect(text(el, ".email-draft-actions button")).toEqual(["Send email", "Don't send"]);
 		el.querySelector<HTMLButtonElement>(".email-draft-send")!.click();
-		expect(answer).toHaveBeenCalledExactlyOnceWith("allow_once");
+		expect(answer).toHaveBeenCalledExactlyOnceWith("allow_once", undefined, [id(1), id(2)]);
+		el.querySelectorAll<HTMLButtonElement>(".email-draft-actions button")[1]!.click();
+		expect(answer).toHaveBeenLastCalledWith("deny");
 	});
 
 	it("offers nothing on a card whose files it cannot read in full", () => {
@@ -114,7 +116,7 @@ describe("a file's name", () => {
 			["README", "File", undefined],
 		] as const) {
 			const el = named(filename);
-			expect(text(el, ".mail-file-facts"), filename).toEqual([`${kind} · 9 B`]);
+			expect(text(el, ".mail-file-facts"), filename).toEqual([`${kind} · 9 B · sales`]);
 			expect(text(el, ".mail-file-warning"), filename).toEqual(warning ? [warning] : []);
 		}
 	});
@@ -123,8 +125,8 @@ describe("a file's name", () => {
 		const turned = named("faktura\u202Efdp.exe");
 		expect(turned.querySelector(".mail-file-name")?.textContent).toBe("faktura[U+202E]fdp.exe");
 		expect(turned.textContent).not.toContain("\u202E");
-		expect(text(turned, ".mail-file-facts")).toEqual(["EXE · 9 B"]);
-		const warning = ["The name has hidden characters, shown here in brackets."];
+		expect(text(turned, ".mail-file-facts")).toEqual(["EXE · 9 B · sales"]);
+		const warning = ["Hidden characters in the name or folder are shown in brackets."];
 		expect(text(turned, ".mail-file-warning")).toEqual(warning);
 		for (const hidden of ["\u200B", "\u2066", "\u00AD", "\uFEFF", "\u3164", "\u{E0041}"]) {
 			const el = named(`offer.pdf${hidden}.exe`);
@@ -133,6 +135,23 @@ describe("a file's name", () => {
 		}
 		for (const plain of ["Tilbud på æbler – udkast.pdf", "見積書.pdf", "عرض.pdf", "👩\u200D💻 plan.pdf"])
 			expect(text(named(plain), ".mail-file-warning"), plain).toEqual([]);
+	});
+
+	it("tells two files of one name apart by their folder, and marks what a folder's name hides", () => {
+		const paths = ["contract.pdf", "drafts/contract.pdf", "legal/signed/contract.pdf", "le\u202Egal/contract.pdf"];
+		const el = mailFileList(
+			paths.map((path) => ({ filename: "contract.pdf", size: 10_485_760, path, version: id(5) })),
+		);
+		expect(text(el, ".mail-file-facts")).toEqual([
+			"PDF · 10.0 MB · top folder",
+			"PDF · 10.0 MB · drafts",
+			"PDF · 10.0 MB · legal/signed",
+			"PDF · 10.0 MB · le[U+202E]gal",
+		]);
+		expect(text(el, ".mail-file-warning")).toEqual([
+			"Hidden characters in the name or folder are shown in brackets.",
+		]);
+		expect(text(mailFileList([{ filename: "old.pdf" }]), ".mail-file-facts")).toEqual(["PDF"]);
 	});
 
 	it("is text, whatever it says, and is said in Danish", () => {

@@ -970,6 +970,7 @@ export class CloudApi {
 		answer: ActionReviewAnswer,
 		ruleText: string | undefined,
 		payer?: PayerChoice,
+		filesShown?: readonly string[],
 	): Promise<ActionReviewReceipt> {
 		return this.cloud
 			.rpc("qorpera_answer_action_review", {
@@ -978,6 +979,7 @@ export class CloudApi {
 				p_answer: answer,
 				...(ruleText === undefined ? {} : { p_rule_text: ruleText }),
 				...payerArgs(payer),
+				...(filesShown === undefined ? {} : { p_files_shown: filesShown }),
 			})
 			.then(parseActionReviewReceipt);
 	}

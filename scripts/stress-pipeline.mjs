@@ -82,7 +82,7 @@ async function stressObjectGateway() {
 	await store.put(profileId, sha256, payload);
 
 	const controlToken = "control-token-stress-test-1234567890abcdefg";
-	const internalObjectToken = "internal-token-stress-test-0987654321abcdef";
+	const mailObjectToken = "internal-token-stress-test-0987654321abcdef";
 	const traces = new TraceRecorder(200);
 
 	const expectedTraceByLease = new Map();
@@ -111,7 +111,7 @@ async function stressObjectGateway() {
 			store,
 			authority,
 			controlToken,
-			internalObjectToken,
+			mailObjects: { token: mailObjectToken, authority: { mailDeliversObject: async () => true } },
 			traces,
 		}),
 	);
@@ -181,9 +181,9 @@ async function stressObjectGateway() {
 			expectedTraceByLease.delete(leaseId);
 			if (res.status !== 204) statusErrors++;
 		} else if (i % 3 === 1) {
-			res = await fetch(`${baseUrl}/v1/internal-objects/${profileId}/${sha256}`, {
+			res = await fetch(`${baseUrl}/v1/mail-objects/${profileId}/${sha256}`, {
 				headers: {
-					authorization: `Bearer ${internalObjectToken}`,
+					authorization: `Bearer ${mailObjectToken}`,
 					[TRACEPARENT_HEADER]: formatTraceparent(ctx),
 				},
 			});

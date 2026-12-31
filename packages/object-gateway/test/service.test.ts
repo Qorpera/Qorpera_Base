@@ -4,6 +4,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ObjectDependencyError } from "../src/dependency.ts";
 import { FileSystemObjectStore } from "../src/object-store.ts";
 import type { ObjectGatewayReplication } from "../src/replication.ts";
 import { createObjectGatewayHandler, type ObjectGatewayServiceOptions } from "../src/service.ts";
@@ -217,12 +218,20 @@ describe("object gateway", () => {
 		}
 	});
 
-	it("serves verified content-addressed bytes to internal platform callers without touching Supabase Storage", async () => {
+	it("serves the mail sender the verified bytes of what the database says is being delivered, and nothing else", async () => {
 		const internalToken = "A".repeat(43);
+		const delivered = new Set<string>();
+		let database = async (companyId: string, sha256: string) => delivered.has(`${companyId}/${sha256}`);
+		const mail = (token: string) => ({
+			mailObjects: {
+				token,
+				authority: { mailDeliversObject: (companyId: string, sha256: string) => database(companyId, sha256) },
+			},
+		});
 		const readLegacySpy = vi.spyOn(FakeAuthority.prototype, "readLegacyObject");
 		const probe = async (baseUrl: string, token: string) => {
 			const answer = await fetch(
-				`${baseUrl}/v1/internal-objects/00000000-0000-4000-8000-000000000000/${"0".repeat(64)}`,
+				`${baseUrl}/v1/mail-objects/00000000-0000-4000-8000-000000000000/${"0".repeat(64)}`,
 				{
 					headers: { authorization: `Bearer ${token}` },
 				},
@@ -235,7 +244,7 @@ describe("object gateway", () => {
 			const sha256 = await seed(unconfigured, Buffer.from("off", "utf-8"));
 			expect(
 				(
-					await fetch(`${unconfigured.baseUrl}/v1/internal-objects/${profileId}/${sha256}`, {
+					await fetch(`${unconfigured.baseUrl}/v1/mail-objects/${profileId}/${sha256}`, {
 						headers: { authorization: `Bearer ${internalToken}` },
 					})
 				).status,
@@ -248,7 +257,7 @@ describe("object gateway", () => {
 				store: new FileSystemObjectStore(tmpdir()),
 				authority: new FakeAuthority(),
 				controlToken: internalToken,
-				internalObjectToken: internalToken,
+				...mail(internalToken),
 			}),
 		).toThrow("distinct private credential");
 		expect(() =>
@@ -256,31 +265,41 @@ describe("object gateway", () => {
 				store: new FileSystemObjectStore(tmpdir()),
 				authority: new FakeAuthority(),
 				controlToken,
-				internalObjectToken: "short-token",
+				...mail("short-token"),
 			}),
 		).toThrow("distinct private credential");
-		const service = await gateway({ internalObjectToken: internalToken });
+		const service = await gateway(mail(internalToken));
 		try {
 			expect(await probe(service.baseUrl, internalToken)).toEqual([404, { error: "Object not found" }]);
 			expect(await probe(service.baseUrl, "B".repeat(43))).toEqual([401, { error: "Unauthorized" }]);
 			const payload = Buffer.from("mail attachment chunk", "utf-8");
 			const sha256 = await seed(service, payload);
-			const url = `${service.baseUrl}/v1/internal-objects/${profileId}/${sha256}`;
+			const url = `${service.baseUrl}/v1/mail-objects/${profileId}/${sha256}`;
 			expect((await fetch(url)).status).toBe(401);
 			expect((await fetch(url, { headers: { authorization: `Bearer ${controlToken}` } })).status).toBe(401);
 			expect(
 				(await fetch(url, { method: "DELETE", headers: { authorization: `Bearer ${internalToken}` } })).status,
 			).toBe(405);
+			const held = await fetch(url, { headers: { authorization: `Bearer ${internalToken}` } });
+			expect([held.status, await held.json()]).toEqual([404, { error: "Object not found" }]);
+			delivered.add(`${profileId}/${sha256}`);
 			const ok = await fetch(url, { headers: { authorization: `Bearer ${internalToken}` } });
 			expect(ok.status).toBe(200);
 			expect(ok.headers.get("content-type")).toBe("application/octet-stream");
 			expect(ok.headers.get("etag")).toBe(`"sha256-${sha256}"`);
 			expect(Buffer.from(await ok.arrayBuffer())).toEqual(payload);
-			const missing = await fetch(`${service.baseUrl}/v1/internal-objects/${profileId}/${"f".repeat(64)}`, {
+			const asked = database;
+			database = async () => {
+				throw new ObjectDependencyError(503);
+			};
+			expect((await fetch(url, { headers: { authorization: `Bearer ${internalToken}` } })).status).toBe(503);
+			database = asked;
+			delivered.add(`${profileId}/${"f".repeat(64)}`);
+			const missing = await fetch(`${service.baseUrl}/v1/mail-objects/${profileId}/${"f".repeat(64)}`, {
 				headers: { authorization: `Bearer ${internalToken}` },
 			});
 			expect(missing.status).toBe(404);
-			const badPath = await fetch(`${service.baseUrl}/v1/internal-objects/not-a-uuid/${sha256}`, {
+			const badPath = await fetch(`${service.baseUrl}/v1/mail-objects/not-a-uuid/${sha256}`, {
 				headers: { authorization: `Bearer ${internalToken}` },
 			});
 			expect(badPath.status).toBe(404);
@@ -289,7 +308,8 @@ describe("object gateway", () => {
 			});
 			expect(withQuery.status).toBe(404);
 			const emptySha = await seed(service, Buffer.alloc(0));
-			const emptyRes = await fetch(`${service.baseUrl}/v1/internal-objects/${profileId}/${emptySha}`, {
+			delivered.add(`${profileId}/${emptySha}`);
+			const emptyRes = await fetch(`${service.baseUrl}/v1/mail-objects/${profileId}/${emptySha}`, {
 				headers: { authorization: `Bearer ${internalToken}` },
 			});
 			expect(emptyRes.status).toBe(200);
@@ -299,8 +319,9 @@ describe("object gateway", () => {
 			const linkTarget = join(rootDir, "outside-secret");
 			await writeFile(linkTarget, payload);
 			const linkSha = "e".repeat(64);
+			delivered.add(`${profileId}/${linkSha}`);
 			await symlink(linkTarget, join(rootDir, profileId, linkSha));
-			const symlinkRes = await fetch(`${service.baseUrl}/v1/internal-objects/${profileId}/${linkSha}`, {
+			const symlinkRes = await fetch(`${service.baseUrl}/v1/mail-objects/${profileId}/${linkSha}`, {
 				headers: { authorization: `Bearer ${internalToken}` },
 			});
 			expect(symlinkRes.status).toBe(503);

@@ -144,8 +144,39 @@ returns jsonb language sql immutable set search_path = '' as $$
 $$;
 revoke all on function public.qorpera_mail_files_shown(jsonb) from public, anon, authenticated, service_role;
 
+create function public.qorpera_mail_files_named(p_files jsonb)
+returns text language sql immutable set search_path = '' as $$
+	select string_agg(regexp_replace(file.value ->> 'filename',
+			'[\u00AD\u061C\u180E\u200B\u200E\u200F\u2028-\u202E\u2060-\u2069\uFEFF]', '?', 'g') || ' ('
+		|| case when size.bytes >= 1048576 then round(size.bytes / 1048576, 1) || ' MB'
+			when size.bytes >= 1024 then round(size.bytes / 1024, 1) || ' KB' else size.bytes || ' B' end || ')', ', ' order by file.n)
+	from jsonb_array_elements(p_files) with ordinality as file(value, n)
+	cross join lateral (select (file.value ->> 'bytes')::numeric as bytes) as size
+$$;
+revoke all on function public.qorpera_mail_files_named(jsonb) from public, anon, authenticated, service_role;
+
+create function public.qorpera_mail_delivers_object(p_profile_id uuid, p_sha256 text)
+returns boolean language plpgsql stable security definer set search_path = '' as $$
+begin
+	if auth.role() is distinct from 'service_role' then
+		raise exception 'Which files an email takes along is the object gateway''s to ask' using errcode = '42501'; end if;
+	return exists (select 1 from public.qorpera_company_mail_outbox as mail
+		cross join lateral jsonb_array_elements(mail.attachments) as file(value)
+		where mail.profile_id = p_profile_id and mail.created_at > clock_timestamp() - interval '2 days'
+			and mail.status = 'delivering' and mail.lease_expires_at > clock_timestamp()
+			and (file.value ->> 'manifestSha256' = p_sha256 or exists (select 1 from public.qorpera_folder_file_chunks as piece
+				where piece.profile_id = p_profile_id and piece.chunk_sha256 = p_sha256
+					and piece.manifest_sha256 = file.value ->> 'manifestSha256')));
+end $$;
+revoke all on function public.qorpera_mail_delivers_object(uuid, text) from public, anon, authenticated, service_role;
+grant execute on function public.qorpera_mail_delivers_object(uuid, text) to service_role;
+
 alter table public.qorpera_company_mail_outbox add column review_id uuid;
 create unique index qorpera_company_mail_outbox_review on public.qorpera_company_mail_outbox (review_id) where review_id is not null;
+update public.qorpera_company_mail_outbox set status = 'failed', settled_at = clock_timestamp(), lease_id = null, lease_expires_at = null,
+	last_error = case when attempt_count > 0 then 'This email could not be sent with its files; an earlier attempt may have gone out'
+		else 'This email could not be sent with its files, so nothing was sent' end
+where attachments <> '[]' and status in ('pending', 'retrying', 'delivering');
 update public.qorpera_company_mail_outbox set attachments = '[]', attachment_bytes = 0 where attachments <> '[]';
 alter table public.qorpera_company_mail_outbox add constraint qorpera_company_mail_outbox_files_on_a_yes check (
 	attachments = '[]'::jsonb or (review_id is not null and staff_agent_id is not null and route = 'platform'
@@ -228,6 +259,9 @@ $old$,
 		v_decision := 'ask';
 		p_review := jsonb_set(jsonb_set(p_review, '{proposedRule}', 'null'::jsonb), '{action,files}',
 			public.qorpera_resolve_mail_files(v_run, public.qorpera_action_review_call(p_review #>> '{action,arguments}')));
+		p_review := jsonb_set(p_review, '{action,details}', case when jsonb_typeof(p_review #> '{action,details}') = 'object'
+			then p_review #> '{action,details}' else '{}'::jsonb end
+			|| jsonb_build_object('files', public.qorpera_mail_files_named(p_review #> '{action,files}')));
 	end if;
 	if p_review ->> 'tool' = 'gmail_block_sender' and v_decision <> 'deny' then
 $new$),
@@ -284,3 +318,31 @@ $new$),
 		execute replace(v_definition, v_edit.old, v_edit.new);
 	end loop;
 end $patch$;
+
+do $answer$
+declare
+	v_old constant regprocedure := 'public.qorpera_answer_action_review(uuid,uuid,text,text,uuid,bigint)'::regprocedure;
+	v_definition text := pg_get_functiondef(v_old);
+	v_edit record;
+begin
+	for v_edit in select * from (values
+		($old$p_sponsor_version bigint DEFAULT NULL::bigint)$old$,
+			$new$p_sponsor_version bigint DEFAULT NULL::bigint, p_files_shown uuid[] DEFAULT NULL::uuid[])$new$),
+		($old$	if p_answer = 'always_allow' then
+$old$,
+			$new$	if p_answer <> 'deny' and v_review.action ? 'files' and p_files_shown is distinct from array(
+		select (file.value ->> 'version')::uuid
+		from jsonb_array_elements(v_review.action -> 'files') with ordinality as file(value, n) order by file.n) then
+		raise exception 'This email has files that this page did not show you, so nothing was sent. Reload the page, look at the files and answer again'
+			using errcode = '55000'; end if;
+	if p_answer = 'always_allow' then
+$new$)) as edit(old, new) loop
+		if (length(v_definition) - length(replace(v_definition, v_edit.old, ''))) / length(v_edit.old) <> 1 then
+			raise exception '20261001512000 anchor differs in %', v_old; end if;
+		v_definition := replace(v_definition, v_edit.old, v_edit.new);
+	end loop;
+	execute format('drop function %s', v_old);
+	execute v_definition;
+end $answer$;
+revoke all on function public.qorpera_answer_action_review(uuid, uuid, text, text, uuid, bigint, uuid[]) from public, anon, authenticated, service_role;
+grant execute on function public.qorpera_answer_action_review(uuid, uuid, text, text, uuid, bigint, uuid[]) to authenticated;

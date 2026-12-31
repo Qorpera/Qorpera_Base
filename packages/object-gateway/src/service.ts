@@ -34,7 +34,7 @@ import type { ObjectGatewayReplication } from "./replication.ts";
 import type { ObjectGatewayAuthority } from "./supabase-authority.ts";
 
 const OBJECT_PATH_PATTERN = /^\/v1\/profile-objects\/([^/]+)\/([^/]+)$/;
-const INTERNAL_OBJECT_PATH_PATTERN = /^\/v1\/internal-objects\/([^/]+)\/([^/]+)$/;
+const MAIL_OBJECT_PATH_PATTERN = /^\/v1\/mail-objects\/([^/]+)\/([^/]+)$/;
 const FOLDER_GC_PATH_PATTERN = /^\/v1\/folder-gc\/([^/]+)\/([^/]+)$/;
 const MAX_OBJECT_BYTES = 8 * 1024 * 1024;
 const PROGRAM_FINISH_PATH_PATTERN = /^\/v1\/member-program-uploads\/[0-9a-f-]{36}\/[0-9a-f-]{36}$/;
@@ -61,7 +61,12 @@ export interface ObjectGatewayServiceOptions {
 	memberObservations?: MemberCompanyObservations;
 	traces?: TraceRecorder;
 	memberClientOrigins?: readonly string[];
-	internalObjectToken?: string;
+	mailObjects?: MailObjectOptions;
+}
+
+export interface MailObjectOptions {
+	token: string;
+	authority: { mailDeliversObject(companyId: string, sha256: string): Promise<boolean> };
 }
 
 const OBJECT_GATEWAY_TRACES_PATH = "/v1/traces";
@@ -77,7 +82,7 @@ function traceRouteLabel(method: string | undefined, url: string | undefined): s
 	if (raw.startsWith("/v1/member-program-uploads/")) return `${verb} /v1/member-program-uploads`;
 	if (raw.startsWith("/v1/folder-service-objects/")) return `${verb} /v1/folder-service-objects`;
 	if (raw.startsWith("/v1/folder-objects/")) return `${verb} /v1/folder-objects`;
-	if (raw.startsWith("/v1/internal-objects/")) return `${verb} /v1/internal-objects`;
+	if (raw.startsWith("/v1/mail-objects/")) return `${verb} /v1/mail-objects`;
 	if (raw.startsWith("/v1/folder-gc/")) return `${verb} /v1/folder-gc`;
 	if (raw.startsWith("/v1/profile-objects/")) return `${verb} /v1/profile-objects`;
 	return `${verb} ${raw}`;
@@ -169,13 +174,13 @@ export function createObjectGatewayHandler(options: ObjectGatewayServiceOptions)
 		throw new Error("The folder service's staging requires replication and a distinct private credential");
 	}
 	if (
-		options.internalObjectToken !== undefined &&
-		(!/^[A-Za-z0-9_-]{43}$/.test(options.internalObjectToken) ||
+		options.mailObjects !== undefined &&
+		(!/^[A-Za-z0-9_-]{43}$/.test(options.mailObjects.token) ||
 			[options.controlToken, options.nativeObjects?.token, options.folderServiceObjects?.token].some(
-				(token) => token !== undefined && secureEqual(token, options.internalObjectToken!),
+				(token) => token !== undefined && secureEqual(token, options.mailObjects!.token),
 			))
 	) {
-		throw new Error("Internal object reads require a distinct private credential");
+		throw new Error("The mail sender's reads require a distinct private credential");
 	}
 	return (request, response) => {
 		if (memberCors(request, response)) return;
@@ -405,14 +410,16 @@ export function createObjectGatewayHandler(options: ObjectGatewayServiceOptions)
 						);
 						return;
 					}
-					if (request.url?.startsWith("/v1/internal-objects/")) {
-						if (!options.internalObjectToken) throw new HttpError(404, "Not found");
-						if (!secureEqual(bearer(request), options.internalObjectToken))
+					if (request.url?.startsWith("/v1/mail-objects/")) {
+						if (!options.mailObjects) throw new HttpError(404, "Not found");
+						if (!secureEqual(bearer(request), options.mailObjects.token))
 							throw new HttpError(401, "Unauthorized");
 						if (request.method !== "GET") throw new HttpError(405, "Method not allowed");
-						const match = INTERNAL_OBJECT_PATH_PATTERN.exec(request.url);
+						const match = MAIL_OBJECT_PATH_PATTERN.exec(request.url);
 						if (!match || !UUID_PATTERN.test(match[1] ?? "") || !SHA256_PATTERN.test(match[2] ?? ""))
 							throw new HttpError(404, "Not found");
+						if (!(await options.mailObjects.authority.mailDeliversObject(match[1]!, match[2]!)))
+							throw new HttpError(404, "Object not found");
 						let bytes: Uint8Array;
 						try {
 							bytes = await options.store.getVerified(match[1]!, match[2]!, MAX_OBJECT_BYTES);

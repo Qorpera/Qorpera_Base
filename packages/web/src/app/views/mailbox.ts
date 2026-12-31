@@ -1515,14 +1515,20 @@ function answerButtons(
 	thread: string | undefined,
 	reviewId: string,
 	sessionId: string | undefined,
-	seeFiles?: HTMLElement | null,
+	files: { readonly see?: HTMLElement | null; readonly shown?: readonly string[] } = {},
 ): (HTMLElement | null)[] {
 	const mail = page.company.store.get().mail;
 	const given = mail?.answers[reviewId];
 	if (!sessionId || !canWrite(page)) return [];
 	const pending = given?.pending === true;
 	const answer = (choice: "allow_once" | "deny") => () =>
-		void CompanyMail.of(page.company)?.answer(thread, sessionId, reviewId, choice);
+		void CompanyMail.of(page.company)?.answer(
+			thread,
+			sessionId,
+			reviewId,
+			choice,
+			choice === "allow_once" ? files.shown : undefined,
+		);
 	return [
 		h(
 			"button",
@@ -1535,7 +1541,7 @@ function answerButtons(
 			},
 			t("Don't send"),
 		),
-		seeFiles === undefined
+		files.see === undefined
 			? h(
 					"button",
 					{
@@ -1547,7 +1553,7 @@ function answerButtons(
 					},
 					t("Send"),
 				)
-			: seeFiles,
+			: files.see,
 	];
 }
 
@@ -1663,7 +1669,11 @@ function waitingLine(
 						...content,
 					)
 				: h("span", { class: "mailbox-open" }, ...content),
-		h("span", { class: "mailbox-actions" }, ...answerButtons(page, thread, item.reviewId, item.sessionId, seeFiles)),
+		h(
+			"span",
+			{ class: "mailbox-actions" },
+			...answerButtons(page, thread, item.reviewId, item.sessionId, { see: seeFiles }),
+		),
 		h(
 			"span",
 			{ class: "mailbox-handler", title: t("{name} wants to send this", { name: agent }) },
@@ -2567,7 +2577,10 @@ function draftItem(page: Page, thread: string, send: MailWaitingSend): HTMLEleme
 	const agentId = send.staffAgent?.staffAgentId;
 	const agent = agentName(page, agentId, send.staffAgent?.name);
 	const given = page.company.store.get().mail?.answers[send.reviewId];
-	const buttons = given?.answered ? [] : answerButtons(page, thread, send.reviewId, send.sessionId);
+	const shown = send.attachments.flatMap((file) => (file.version ? [file.version] : []));
+	const buttons = given?.answered
+		? []
+		: answerButtons(page, thread, send.reviewId, send.sessionId, shown.length ? { shown } : {});
 	return h(
 		"div",
 		{ class: `mailbox-draft${given?.answered ? " is-leaving" : ""}`, "data-review-id": send.reviewId },

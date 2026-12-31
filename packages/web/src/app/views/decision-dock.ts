@@ -92,6 +92,7 @@ interface DecidedApproval extends DecidedState {
 	readonly decision: OpenApproval;
 	readonly answer: ActionReviewAnswer;
 	readonly ruleText?: string;
+	readonly filesShown?: readonly string[];
 }
 
 interface DecidedDraft extends DecidedState {
@@ -668,11 +669,12 @@ export class DecisionDock {
 							...(others
 								? {}
 								: {
-										answer: (answer: ActionReviewAnswer, ruleText?: string) =>
+										answer: (answer: ActionReviewAnswer, ruleText?: string, filesShown?: readonly string[]) =>
 											this.#hold({
 												decision: current,
 												answer,
 												...(ruleText === undefined ? {} : { ruleText }),
+												...(filesShown === undefined ? {} : { filesShown }),
 												at: Date.now(),
 												state: "held",
 											}),
@@ -1145,8 +1147,8 @@ export class DecisionDock {
 		this.#everyDock();
 		try {
 			if (entry.decision.kind === "approval") {
-				const { answer, ruleText } = entry as DecidedApproval;
-				await this.#host.questions.answerApproval(entry.decision, answer, ruleText);
+				const { answer, ruleText, filesShown } = entry as DecidedApproval;
+				await this.#host.questions.answerApproval(entry.decision, answer, ruleText, filesShown);
 			} else {
 				const { outcome, value } = entry as DecidedCard;
 				await this.#host.questions.answer(entry.decision, outcome, value);

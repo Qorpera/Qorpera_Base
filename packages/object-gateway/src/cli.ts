@@ -167,7 +167,9 @@ const handler = createObjectGatewayHandler({
 			}
 		: {}),
 	...(process.env.QORPERA_OBJECT_GATEWAY_INTERNAL_TOKEN
-		? { internalObjectToken: required(process.env, "QORPERA_OBJECT_GATEWAY_INTERNAL_TOKEN") }
+		? {
+				mailObjects: { token: required(process.env, "QORPERA_OBJECT_GATEWAY_INTERNAL_TOKEN"), authority },
+			}
 		: {}),
 });
 

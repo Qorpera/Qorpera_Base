@@ -789,8 +789,9 @@ export const CONVERSATION: Record<string, string> = {
 	"Files that leave with this email": "Filer, der sendes med denne mail",
 	"This file ends in .{last}, though its name makes it look like a .{seen} file.":
 		"Filen ender på .{last}, selv om navnet får den til at ligne en .{seen}-fil.",
-	"The name has hidden characters, shown here in brackets.":
-		"Navnet har skjulte tegn, som er vist her i kantede parenteser.",
+	"Hidden characters in the name or folder are shown in brackets.":
+		"Skjulte tegn i navnet eller mappen er vist i kantede parenteser.",
+	"top folder": "øverste mappe",
 	Bcc: "Bcc",
 	"Delete “{name}”": "Slet “{name}”",
 	Deny: "Afvis",

@@ -638,7 +638,7 @@ begin
 	perform pg_temp.base_assert(not has_function_privilege('authenticated',
 		'public.qorpera_record_action_review(jsonb,jsonb)', 'execute')
 		and not has_function_privilege('authenticated', 'public.qorpera_begin_action_review(jsonb,jsonb)', 'execute')
-		and not has_function_privilege('anon', 'public.qorpera_answer_action_review(uuid,uuid,text,text,uuid,bigint)',
+		and not has_function_privilege('anon', 'public.qorpera_answer_action_review(uuid,uuid,text,text,uuid,bigint,uuid[])',
 			'execute')
 		and has_function_privilege('service_role', 'public.qorpera_await_action_review(jsonb,uuid,boolean,boolean)', 'execute')
 		and has_function_privilege('service_role', 'public.qorpera_add_agent_review_rule(jsonb,jsonb)', 'execute')

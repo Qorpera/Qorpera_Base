@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "vite
 import { CompanyController } from "../src/app/company.ts";
 import { CompanyMail } from "../src/app/company-mail.ts";
 import { disposeMailbox, isMailDraftEmpty, type MailboxManage, renderMailbox } from "../src/app/views/mailbox.ts";
+import { CloudRpcError } from "../src/cloud/client.ts";
 import type { EventHook } from "../src/cloud/event-hooks.ts";
 import {
 	type WebRoutine,
@@ -369,7 +370,7 @@ describe("the Inbox", () => {
 	});
 
 	it("sends no email with files from its line, where nobody sees them", async () => {
-		const { main } = await mailbox((mail) => {
+		const { main, f } = await mailbox((mail) => {
 			mail.threads = [summary(1, { state: "waiting" })];
 			mail.waiting = [
 				waitingItem(id(901), { files: 2 }),
@@ -405,10 +406,25 @@ describe("the Inbox", () => {
 		await vi.waitFor(() => expect(main.querySelector(".mailbox-draft")).not.toBeNull());
 		const draft = main.querySelector<HTMLElement>(".mailbox-draft")!;
 		expect(texts(draft, ".mail-file-name")).toEqual(["offer.pdf", "prices.pdf.exe"]);
-		expect(texts(draft, ".mail-file-facts")).toEqual(["PDF · 2.0 KiB", "EXE · 9 B"]);
+		expect(texts(draft, ".mail-file-facts")).toEqual(["PDF · 2.0 KB · sales", "EXE · 9 B · sales"]);
 		expect(texts(draft, ".mail-file-warning")).toHaveLength(1);
 		expect(draft.querySelector<HTMLElement>("[data-folder-path]")?.dataset.folderVersion).toBe(id(5));
 		expect(texts(draft, ".mailbox-draft-actions button")).toEqual(["Send", "Don't send"]);
+		const answer = vi
+			.spyOn(f.api, "answerActionReview")
+			.mockRejectedValue(
+				new CloudRpcError("qorpera_answer_action_review", { code: "55000", message: "Look again." }, 400),
+			);
+		button(draft, "Send")!.click();
+		await vi.waitFor(() =>
+			expect(main.querySelector(".mailbox-draft .mailbox-error")?.textContent).toBe("Look again."),
+		);
+		expect(answer.mock.calls[0]!.slice(2)).toEqual([
+			"allow_once",
+			undefined,
+			{ sponsorBindingId: id(881), sponsorVersion: 1 },
+			[id(5), id(6)],
+		]);
 	});
 
 	it("says which address nobody answers, and gives it to an agent there", async () => {

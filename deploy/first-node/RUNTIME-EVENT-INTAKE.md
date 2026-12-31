@@ -644,9 +644,14 @@ and receive files by mail, and a received attachment is fetched when an agent sa
     vault or an agent's own instructions. Name and size are the stored version's, never the agent's words.
   - The yes: `qorpera_prepare_mail_files` looks the versions up before a card is made, `qorpera_record_action_review`
     looks them up again and stores them on the card, and always asks, whatever a rule or the reviewer says. No Always
-    allow is offered. `qorpera_send_agent_mail` queues the email only with the id of that review, once, for the same
+    allow is offered. `qorpera_answer_action_review` takes the yes only with `p_files_shown`, the versions the page drew,
+    in the card's order and equal to the stored ones; from a page that did not show them it is refused (55000), the
+    card stays open and the member is told to reload. The card's plain `details` name the files too. `qorpera_send_agent_mail` queues the email only with the id of that review, once, for the same
     email and the same versions (42501, or 55000 when a file changed). A check on the outbox holds the same rule.
-  - The sender: `mail-outbox` reads each file by its version from the object gateway and checks every piece. A file
+  - The sender: `mail-outbox` reads each file by its version from the object gateway and checks every piece. Its token
+    opens `/v1/mail-objects/<company>/<sha256>` alone, and the gateway asks the database for each object
+    (`qorpera_mail_delivers_object`): only a file, or a piece of one, of an email that is being delivered at that moment
+    is given out. A file
     erased before the email leaves fails the email with that reason (`qorpera_claim_company_mail`).
   - Offered only while it can work: `mail-outbox` asks the gateway each minute whether it accepts its token and records
     that (`qorpera_mail_file_sender`). When it has not for ten minutes, or sending is off, `send_mail` has no
@@ -828,11 +833,11 @@ the job is gone.
 
 By name and in this order. Until the last step nothing changes for anybody: no agent is offered `attachments`.
 
-1. The web app that draws the files on the card is live. An older page shows the card without them, so a member must not
-   meet such a card there.
+1. The web app that draws the files on the card is live. A page opened before that can say no to such an email, never yes.
 2. Apply `20261001512000_an_email_can_carry_files`. The live runtime and the live `mail-outbox` work with it unchanged.
 3. Release the runtime that asks `qorpera_mail_file_offer`.
-4. Deploy the Edge Function `mail-outbox` (`verify_jwt = false`, as before).
+4. Deploy the Edge Function `mail-outbox` (`verify_jwt = false`, as before) and release the object gateway with
+   `/v1/mail-objects`. The sender takes no other gateway for one that gives files.
 5. Make one new token of 43 base64url characters, shared by the gateway and the sender and used nowhere else. The object
    gateway takes it as `QORPERA_OBJECT_GATEWAY_INTERNAL_TOKEN` and refuses to start when it equals another of its
    tokens. Restart the gateway.
@@ -840,9 +845,9 @@ By name and in this order. Until the last step nothing changes for anybody: no a
    loopback only), and then `QORPERA_OBJECT_GATEWAY_INTERNAL_TOKEN`, the same token. Both or neither: with a token and
    no address, or with a token of another shape, `mail-outbox` does not start and no email leaves.
 7. Within two minutes `select seen_at from public.qorpera_mail_file_sender` is recent. When it stays empty, the sender
-   does not reach the gateway or the tokens differ; email without files is not touched by that.
-8. Acceptance: an agent in a test company sends a file to an address outside. The card shows its name and size and opens
-   it; after the yes it arrives with the same digest. Then change the file between the yes and the send, and erase a
+   does not reach the gateway, the tokens differ, or the gateway does not reach the database; email without files is not touched by that.
+8. Acceptance: an agent in a test company sends a file to an address outside. The card shows its name, size and folder and
+   opens it; after the yes it arrives with the same digest. Then change the file between the yes and the send, and erase a
    file before a queued email leaves: neither email goes out, and each says why.
 
 To stop it, take `QORPERA_OBJECT_GATEWAY_INTERNAL_TOKEN` from the Edge Functions. Ten minutes later no run is offered

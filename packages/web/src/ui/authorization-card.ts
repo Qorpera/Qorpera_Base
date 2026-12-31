@@ -283,7 +283,7 @@ export function renderActionReviewCard(
 	resolution: JsonValue | undefined,
 	options: {
 		/** Present only while this member may answer the card. */
-		answer?: (answer: ActionReviewAnswer, ruleText?: string) => void;
+		answer?: (answer: ActionReviewAnswer, ruleText?: string, filesShown?: readonly string[]) => void;
 		memberName: (userId: string) => string;
 		agentName?: string;
 		/** An earlier answer never reached the agent: the card is open again. */
@@ -431,7 +431,22 @@ export function renderActionReviewCard(
 	const deny = (label: string) =>
 		h("button", { type: "button", class: "btn", onclick: () => options.answer?.("deny") }, label);
 	const allow = (label: string, className: string) =>
-		h("button", { type: "button", class: className, onclick: () => options.answer?.("allow_once") }, label);
+		h(
+			"button",
+			{
+				type: "button",
+				class: className,
+				onclick: () =>
+					card.files
+						? options.answer?.(
+								"allow_once",
+								undefined,
+								card.files.map((file) => file.version),
+							)
+						: options.answer?.("allow_once"),
+			},
+			label,
+		);
 	// An email the agent wants to send is shown as the email card the thread already has for
 	// drafts, read-only: sending it is allowing it.
 	if (EMAIL_TOOLS.has(card.tool ?? "") || card.files) {

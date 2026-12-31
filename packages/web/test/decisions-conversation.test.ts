@@ -115,7 +115,7 @@ function setup(cofounder: boolean, missions?: MissionsStore) {
 	return { view, openSurface, company, store, stopped, answered, approved, reopen, show };
 }
 
-function waitingApproval(f: ReturnType<typeof setup>, reviewId: string): TranscriptCard {
+function waitingApproval(f: ReturnType<typeof setup>, reviewId: string, more: object = {}): TranscriptCard {
 	const data = {
 		schema: "qorpera.action-review/v1",
 		reviewId,
@@ -125,6 +125,7 @@ function waitingApproval(f: ReturnType<typeof setup>, reviewId: string): Transcr
 		approverScope: "member",
 		approverUserId: userA.id,
 		alwaysAllow: false,
+		...more,
 	};
 	const request: TranscriptCard = {
 		kind: "authorization_request",
@@ -261,6 +262,33 @@ describe("open decisions in the Co-Founder's chat", () => {
 		expect(f.view.el.querySelector(".messages .decided")).toBeNull();
 		expect(f.view.el.querySelector(".messages .auth-card h3")?.textContent).toBe("Send an email");
 		expect(f.view.el.querySelector(".messages .auth-card")?.textContent).toContain("Answer again");
+	});
+
+	it("send the versions of the files that the card showed along with the yes, from above the box and from the thread", async () => {
+		const files = [5, 6].map((n) => ({ filename: `${n}.pdf`, path: `sales/${n}.pdf`, size: 9, version: id(n) }));
+		const f = setup(true);
+		waitingApproval(f, id(735), { tool: "send_mail", files });
+		await settle();
+		await new Promise((resolve) => setTimeout(resolve, SETTLE_MS + 20));
+		const send = (where: string) =>
+			[...f.view.el.querySelectorAll<HTMLButtonElement>(`${where} button`)]
+				.find((button) => button.textContent === "Send email")
+				?.click();
+		send(".decision-dock");
+		await settle();
+		window.dispatchEvent(new Event("pagehide"));
+		await settle();
+		expect((f.approved.mock.calls as unknown[][]).map((call) => call.slice(1))).toEqual([
+			["allow_once", undefined, [id(5), id(6)]],
+		]);
+
+		const answer = vi.spyOn(f.company, "answerActionReview").mockResolvedValue(undefined);
+		waitingApproval(f, id(736), { tool: "send_mail", files });
+		f.store.set({ decisions: [] });
+		await settle();
+		send(".messages");
+		await settle();
+		expect(answer.mock.calls).toEqual([[session.sessionId, id(736), "allow_once", undefined, [id(5), id(6)]]]);
 	});
 
 	it("put a refused approval back, open, with the reason in plain words", async () => {

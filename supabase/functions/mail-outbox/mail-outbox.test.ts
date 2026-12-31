@@ -602,13 +602,13 @@ describe("mail outbox attachments", () => {
 			gatewayReader.get(COMPANY, digest),
 			(error: unknown) => error instanceof MailSendError && error.retryable && /connection reset/.test(error.message),
 		);
-		assert.equal(requests[0][0], `https://objects.internal.example/v1/internal-objects/${COMPANY}/${digest}`);
+		assert.equal(requests[0][0], `https://objects.internal.example/v1/mail-objects/${COMPANY}/${digest}`);
 		assert.deepEqual(requests[0][1].headers, { authorization: `Bearer ${validToken}` });
 		assert.equal(requests[0][1].redirect, "error");
 		assert.doesNotThrow(() => new ObjectGatewayReader("http://127.0.0.1:8080", validToken, fetcher));
 		assert.throws(() => new ObjectGatewayReader("http://objects.internal.example", validToken), /clean https origin/);
 		assert.throws(
-			() => new ObjectGatewayReader("https://objects.internal.example/v1/internal-objects", validToken),
+			() => new ObjectGatewayReader("https://objects.internal.example/v1/mail-objects", validToken),
 			/clean https origin/,
 		);
 		assert.throws(() => new ObjectGatewayReader("https://user:pass@objects.internal.example", validToken), /clean https origin/);
@@ -729,7 +729,7 @@ describe("mail outbox attachments", () => {
 				"https://objects.internal.example",
 				"B".repeat(43),
 				(async (url: string, init: RequestInit) => {
-					assert.match(url, /\/v1\/internal-objects\/0{8}-0{4}-40{3}-80{3}-0{12}\/0{64}$/);
+					assert.match(url, /\/v1\/mail-objects\/0{8}-0{4}-40{3}-80{3}-0{12}\/0{64}$/);
 					assert.deepEqual(init.headers, { authorization: `Bearer ${"B".repeat(43)}` });
 					return typeof body === "string" ? new Response(body, { status }) : Response.json(body, { status });
 				}) as unknown as typeof fetch,

@@ -1010,9 +1010,10 @@ Contract: the 2026-10-02 amendment "quoted outside content in a member's message
   or "a new company" while it has none.
 - Attachments: an agent's email may carry files from the company folder on a member's yes
   (20261001512000_an_email_can_carry_files). The approval card then has `files`: `[{filename, path, size, version}]`, the
-  stored versions that leave, never what the agent wrote. Show each name and size, make hidden and direction characters
-  in a name visible, and open that very `version` through `qorpera_member_folder_path_history`. A client that cannot show
-  them offers no answer. `alwaysAllow` is false. A waiting send of the mail reads has them as `attachments`, a row of
+  stored versions that leave, never what the agent wrote. Show each name, size and folder, make hidden and direction characters
+  in a name visible, and open that very `version` through `qorpera_member_folder_path_history`. The yes
+  carries `p_files_shown`, the `version`s the client drew, in the card's order: `qorpera_answer_action_review` refuses any
+  other yes (55000) and leaves the card open. A no needs none. A client that cannot show them offers no yes. `alwaysAllow` is false. A waiting send of the mail reads has them as `attachments`, a row of
   `qorpera_member_mail_waiting` their number as `files`. Saving a received email's attachment (the runtime tool `save_attachment`)
   served only snapshot-v1 companies: C-P4 removed the tool, and legacy sweep D4 (20260930333000) dropped its request.
   Legacy sweep D7 (20260930336000) dropped the fetch lane behind it: the fetch table, the worker's functions and the

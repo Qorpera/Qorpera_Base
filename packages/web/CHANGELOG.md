@@ -1,7 +1,7 @@
 # Changelog
 
 ## [Unreleased]
-- The card of an agent's email with files shows each file's stored name, ending and size and opens that very version, in the conversation and in the Mailbox (`ui/mail-files.ts`, `ui/authorization-card.ts`, `app/views/mailbox.ts`, `app/views/company-folder.ts`, migration `20261001512000`), in English and Danish. A second ending and hidden or direction characters in a name are shown for what they are. The Mailbox's line of such an email offers "See files" in place of Send.
+- The card of an agent's email with files shows each file's stored name, ending, size and folder and opens that very version, and the yes names the versions it showed, in the conversation and in the Mailbox (`ui/mail-files.ts`, `ui/authorization-card.ts`, `app/views/mailbox.ts`, `app/views/company-folder.ts`, migration `20261001512000`), in English and Danish. A second ending and hidden or direction characters in a name are shown for what they are. The Mailbox's line of such an email offers "See files" in place of Send.
 - An earlier version of a page in the company folder shows that version; it was drawn from the folder as it is now (`app/views/company-folder.ts`).
 - A founder is offered to add a card for good will only when the database says that cards can be added (`cardsOpen`, migration `20261001511000`); until then the section says that they can't be added yet (`app/views/settings-good-will.ts`, `cloud/good-will.ts`).
 - When an Interface moved to another repository while someone connected its website, the publishing guide says so and asks them to try again (`app/views/surface-site-panel.ts`, migration `20261001010000`), in English and Danish.
