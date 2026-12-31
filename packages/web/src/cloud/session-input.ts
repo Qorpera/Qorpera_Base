@@ -128,8 +128,7 @@ export function createWebSessionInputWriter(
 					current(sessionId);
 				};
 				check();
-				if (room && !room.images && files.length)
-					throw new Error("Images are not supported in team rooms. Use Company File.");
+				if (room && !room.images && files.length) throw new Error("Images are not supported in team rooms.");
 				const images: { objectSha256: string; bytes: number; mediaType: string }[] = [];
 				if (files.length) {
 					const client = createWebSessionAttachments(cloud, memberId, deadline, check);

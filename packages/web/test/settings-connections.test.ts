@@ -1532,6 +1532,21 @@ describe("Continue with ChatGPT (offered only while the company may use plan log
 		expect(view.el.querySelector(".connection-provider-picker")?.textContent).toContain(OPENAI);
 		expect(choice()).toBeUndefined();
 	});
+	it("goes straight to ChatGPT where that is the one way in, and asks where there may be two", async () => {
+		const straight = await signInSetup(false, { plan: null, offered: ["openai"], items: [] });
+		const button = view.el.querySelector<HTMLButtonElement>(".connection-add")!;
+		expect(button.textContent).toBe("Add ChatGPT subscription");
+		expect(button.hasAttribute("aria-expanded")).toBe(false);
+		await openAdd();
+		expect(straight.client.beginProviderLogin).toHaveBeenCalledOnce();
+		expect(vi.mocked(straight.client.beginProviderLogin).mock.calls[0]![0].provider).toBe("openai");
+		view.dispose();
+		const both = await signInSetup(true, { offered: ["openai"], items: [] });
+		expect(view.el.querySelector(".connection-add")?.textContent).toBe("Add account");
+		await openAdd();
+		expect(both.client.beginProviderLogin).not.toHaveBeenCalled();
+		expect(choice()).toBeDefined();
+	});
 	it("is offered only where its return is finished: never on a page without the member's plan sign-in", async () => {
 		for (const setup of [{ plan: null }, { offered: ["anthropic" as const] }]) {
 			const { client } = await signInSetup(true, setup);

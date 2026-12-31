@@ -759,7 +759,7 @@ describe("conversation execution account", () => {
 		expect(attachItem.disabled).toBe(true);
 		expect(menu.querySelector<HTMLElement>(".composer-menu-note")!.hidden).toBe(false);
 		expect(menu.querySelector<HTMLElement>(".composer-menu-note")!.textContent).toBe(
-			"Images are not supported in group chats. Use Company File.",
+			"Images are not supported in group chats.",
 		);
 		expect(menu.querySelector<HTMLButtonElement>('[aria-haspopup="menu"]')!.hidden).toBe(true);
 		expect(document.activeElement).toBe(menu);

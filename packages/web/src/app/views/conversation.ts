@@ -202,6 +202,7 @@ function cachedTranscriptItemJson(item: TranscriptItem): string {
 /* How often the thread re-reads its coding sessions while one is still going: the
  * pill's figures follow them. Nothing is read once they all settled. */
 const FIRST_WORDS_WAIT_MS = 5_000;
+const GETTING_STARTED_MS = 10 * 60_000;
 
 // Popup dismissal lasts for this company controller, including conversation navigation.
 // It does not settle or discard work whose outcome still needs review.
@@ -544,6 +545,7 @@ export class ConversationView {
 				readonly agentState: string;
 				readonly working: boolean;
 				readonly waitingRun: boolean;
+				readonly gettingStarted: boolean;
 				readonly runAtWork: string | undefined;
 				readonly computerShown: boolean;
 				readonly decisionsWaiting: unknown;
@@ -881,7 +883,7 @@ export class ConversationView {
 		this.#attachNote = h(
 			"p",
 			{ class: "composer-menu-note", hidden: true },
-			t("Images are not supported in group chats. Use Company File."),
+			t("Images are not supported in group chats."),
 		);
 		this.#menuMain = h(
 			"div",
@@ -2301,7 +2303,7 @@ export class ConversationView {
 				conversation.attachments,
 				!this.#lastCanWrite || conversation.sending,
 				noImages
-					? t("Images are not supported in group chats. Use Company File.")
+					? t("Images are not supported in group chats.")
 					: this.#actions.sendMessage
 						? this.#lastAttachmentIssue
 							? t("Attachments stay on this device. {issue}", { issue: this.#lastAttachmentIssue })
@@ -2742,7 +2744,7 @@ export class ConversationView {
 		const problem = sessionAttachmentProblem(conversation.attachments ?? []);
 		const attachmentIssue =
 			noImages && conversation.attachments?.length
-				? t("Images are not supported in group chats. Use Company File.")
+				? t("Images are not supported in group chats.")
 				: problem && attachmentProblemText(problem);
 		const isRoomScope = typeof session?.executionScope?.roomId === "string";
 		const needsText = isRoomScope && Boolean(conversation.attachments?.length) && !conversation.draft?.trim();
@@ -2754,7 +2756,7 @@ export class ConversationView {
 			conversation.attachments ?? [],
 			!canWrite || conversation.sending,
 			noImages
-				? t("Images are not supported in group chats. Use Company File.")
+				? t("Images are not supported in group chats.")
 				: this.#actions.sendMessage
 					? attachmentIssue
 						? t("Attachments stay on this device. {issue}", { issue: attachmentIssue })
@@ -3054,6 +3056,12 @@ export class ConversationView {
 		const computerShown = this.#panel !== undefined && this.#computerSlot.contains(this.#panel.el);
 		const clock = this.#clock();
 		const nowMs = Date.now();
+		const gettingStarted = conversation.pending.some(
+			(input) =>
+				input.kind === "kickoff" &&
+				input.status !== "failed" &&
+				nowMs - Date.parse(input.createdAt) < GETTING_STARTED_MS,
+		);
 		const prevSnap = this.#messagesSnap;
 		if (
 			prevSnap !== undefined &&
@@ -3085,6 +3093,7 @@ export class ConversationView {
 			prevSnap.agentState === this.#agentState &&
 			prevSnap.working === this.#working &&
 			prevSnap.waitingRun === this.#waitingRun &&
+			prevSnap.gettingStarted === gettingStarted &&
 			prevSnap.runAtWork === runAtWork &&
 			prevSnap.computerShown === computerShown &&
 			prevSnap.decisionsWaiting === this.#decisions?.waiting &&
@@ -3208,6 +3217,7 @@ export class ConversationView {
 			[...folds].map(([first, group]) => [first, group.items, this.#openFolds.has(first)]),
 			computerShown,
 			this.#waitingRun,
+			gettingStarted,
 			this.#decisions?.waiting,
 			this.#decisions?.decidedKey,
 			agent?.id,
@@ -3249,6 +3259,7 @@ export class ConversationView {
 			agentState: this.#agentState,
 			working: this.#working,
 			waitingRun: this.#waitingRun,
+			gettingStarted,
 			runAtWork,
 			computerShown,
 			decisionsWaiting: this.#decisions?.waiting,
@@ -3970,7 +3981,7 @@ export class ConversationView {
 			!this.#working &&
 			!conversation.hasEarlier
 		) {
-			const empty = t("No messages yet.");
+			const empty = gettingStarted ? t("{name} is getting started.", { name: agentName }) : t("No messages yet.");
 			if (this.#emptyRow?.textContent !== empty) this.#emptyRow = h("div", { class: "empty" }, empty);
 			nodes.push(this.#emptyRow);
 		}

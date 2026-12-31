@@ -306,12 +306,13 @@ It sorts after change 4 because it reads its bundle declarations.
   - `servedBy` and `servedOnServingNode`: live, active orchestrators on a serving node, or with no
     node row, that declare this bundle or nothing.
 
-  It also lists `undeclared`, the active orchestrators that declare nothing whatever their
-  heartbeat (a rebuilt host left stopped claims at its first call), and `undeclaredLive`, the part
-  of those with a heartbeat. `servedBy` is an upper bound: an undeclared orchestrator's host
-  refuses bundles it does not run, the identity-home rule still applies, and a just re-registered
-  orchestrator counts as live for up to 2 minutes before it starts. During a roll `undeclared`
-  must be empty.
+  It also lists `revived`, the orchestrators whose control key was exchanged in the last 30 days
+  after it had ended (`20261001501000`; look at any whose node should be off), `undeclared`, the
+  active orchestrators that declare nothing whatever their heartbeat (a rebuilt host left stopped
+  claims at its first call), and `undeclaredLive`, the part of those with a heartbeat. `servedBy` is
+  an upper bound: an undeclared orchestrator's host refuses bundles it does not run, the
+  identity-home rule still applies, and a just re-registered orchestrator counts as live for up to 2
+  minutes before it starts. During a roll `undeclared` must be empty.
 - **Things read from the active bundle.** Old-bundle runs themselves are not affected: a run's
   model policy comes from its own bundle, and only a conversation's displayed defaults follow the
   active one. Two cases need care:

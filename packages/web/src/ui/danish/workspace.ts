@@ -311,6 +311,7 @@ export const WORKSPACE: Record<string, string> = {
 	"Send to {name}": "Send til {name}",
 	"{name} answers it": "{name} svarer på den",
 	"No agent answers it yet": "Ingen agent svarer på den endnu",
+	"No agent answers {address}.": "Ingen agent svarer på {address}.",
 	Change: "Skift",
 	"Who answers it": "Hvem svarer på den",
 	"Choose who answers": "Vælg, hvem der svarer",

@@ -19,8 +19,7 @@ export const CONVERSATION: Record<string, string> = {
 	"No skills yet. Agents save skills as they learn how the company works.":
 		"Ingen færdigheder endnu. Agenter gemmer færdigheder, efterhånden som de lærer, hvordan virksomheden arbejder.",
 	"Chat settings and more": "Chatindstillinger og mere",
-	"Images are not supported in group chats. Use Company File.":
-		"Billeder understøttes ikke i gruppechats. Brug Virksomhedsfilen.",
+	"Images are not supported in group chats.": "Billeder understøttes ikke i gruppechats.",
 	"Open agent details": "Åbn agentdetaljer",
 	"Open group details": "Åbn gruppedetaljer",
 	Stop: "Stop",
@@ -65,8 +64,8 @@ export const CONVERSATION: Record<string, string> = {
 	"Not saved yet. Trying again…": "Ikke gemt endnu. Prøver igen…",
 	"Too long to share. Shorten it to share your changes.":
 		"For lang til at blive delt. Gør den kortere for at dele dine ændringer.",
-	"Messages support PNG, JPEG, GIF and WebP images. Upload other files through Company File.":
-		"Beskeder understøtter billeder i PNG, JPEG, GIF og WebP. Upload andre filer via Virksomhedsfilen.",
+	"Messages take PNG, JPEG, GIF and WebP images. Other files can't be attached.":
+		"Beskeder tager imod billeder i PNG, JPEG, GIF og WebP. Andre filer kan ikke vedhæftes.",
 	"Choose up to 5 images totaling no more than 8 MiB.": "Vælg op til 5 billeder på højst 8 MiB i alt.",
 	"Choose nonempty image files.": "Vælg billedfiler, der ikke er tomme.",
 	"Attachments stay on this device. {issue}": "Vedhæftede filer bliver på denne enhed. {issue}",
@@ -126,6 +125,7 @@ export const CONVERSATION: Record<string, string> = {
 	"{label}. Open the conversation": "{label}. Åbn samtalen",
 	"Loading conversation": "Henter samtale",
 	"No messages yet.": "Ingen beskeder endnu.",
+	"{name} is getting started.": "{name} går i gang.",
 	"Show earlier messages": "Vis tidligere beskeder",
 	"Loading earlier messages…": "Henter tidligere beskeder…",
 	"Earlier messages could not be loaded. {reason}": "Tidligere beskeder kunne ikke hentes. {reason}",

@@ -1399,18 +1399,21 @@ export class SupabaseCloudRunnerOrchestratorControlPlane implements CloudRunnerO
 			nextControlTokenSha256: cloudRunnerAssignmentCapabilitySha256(next),
 			controlTokenSeconds: this.#controlTokenSeconds,
 		};
+		let replayed = false;
 		try {
 			await this.#request(request, signal, previous);
 		} catch (firstError) {
 			try {
 				await this.#request(request, signal, next);
+				replayed = true;
 			} catch (replayError) {
 				throw new AggregateError([firstError, replayError], "Runner orchestrator control rotation failed");
 			}
 		}
 		this.#controlToken = next;
 		this.#pendingControlToken = undefined;
-		this.#nextControlRotationAt = now + Math.floor((this.#controlTokenSeconds * 1000) / 2);
+		// WHY: a replay leaves the key's end as it was, which may have passed, so the next pass swaps the key.
+		if (!replayed) this.#nextControlRotationAt = now + Math.floor((this.#controlTokenSeconds * 1000) / 2);
 		this.#controlTokenPersistDirty = this.#persistControlTokens !== undefined;
 		try {
 			this.#onControlRotated?.();
