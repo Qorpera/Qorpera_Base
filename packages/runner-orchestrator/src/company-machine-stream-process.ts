@@ -67,9 +67,53 @@ export interface DesktopRelaySpec {
 
 export interface WatchedDesktop {
 	readonly ended: string | null;
+	readonly cause?: string | null;
 	readonly idle?: boolean;
 	watch(release: DesktopStreamRelease, sink: DesktopStreamSink, signal: AbortSignal): Promise<string>;
 	close?(): void;
+}
+
+export interface DesktopStreamEnd {
+	readonly event: "desktop-stream-ended";
+	readonly reason: string;
+	readonly cause: string;
+	readonly livedMs: number;
+	readonly unlogged: number;
+}
+
+const END_LOGGED_EVERY_MS = 60_000;
+
+export function desktopStreamsLogged(
+	make: (spec: DesktopRelaySpec, ended: () => void) => WatchedDesktop,
+	log: (end: DesktopStreamEnd) => void,
+	now: () => number = () => performance.now(),
+): (spec: DesktopRelaySpec, ended: () => void) => WatchedDesktop {
+	const logged = new Map<string, { at: number; unlogged: number }>();
+	return (spec, ended) => {
+		const began = now();
+		const desktop: WatchedDesktop = make(spec, () => {
+			ended();
+			const reason = desktop.ended ?? "STREAM_UNAVAILABLE";
+			if (reason === "idle" || reason === "stopping") return;
+			const at = now();
+			const last = logged.get(spec.name);
+			if (last && at - last.at < END_LOGGED_EVERY_MS) {
+				last.unlogged++;
+				return;
+			}
+			for (const [name, one] of logged)
+				if (at - one.at >= END_LOGGED_EVERY_MS && one.unlogged === 0) logged.delete(name);
+			logged.set(spec.name, { at, unlogged: 0 });
+			log({
+				event: "desktop-stream-ended",
+				reason,
+				cause: (desktop.cause ?? "").replace(/^(its relay ended \w+).*$/s, "$1"),
+				livedMs: Math.round(at - began),
+				unlogged: last?.unlogged ?? 0,
+			});
+		});
+		return desktop;
+	};
 }
 
 export function desktopStreamProgramVersion(path: string): string {
