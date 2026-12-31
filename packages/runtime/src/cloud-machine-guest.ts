@@ -2205,6 +2205,7 @@ export async function runMachineGuestDaemon(
 	let fsw: FSWatcher | undefined;
 	let tm: NodeJS.Timeout | undefined;
 	let rd = false;
+	let again = false;
 	let closed = false;
 
 	const emitEnd = (commandId: string, state: string, exitCode: number | null) =>
@@ -2233,6 +2234,7 @@ export async function runMachineGuestDaemon(
 	};
 
 	const readEnded = async (): Promise<void> => {
+		again = rd;
 		if (rd || closed) return;
 		rd = true;
 		try {
@@ -2268,6 +2270,7 @@ export async function runMachineGuestDaemon(
 			}
 		} finally {
 			rd = false;
+			if (again) void readEnded();
 		}
 	};
 

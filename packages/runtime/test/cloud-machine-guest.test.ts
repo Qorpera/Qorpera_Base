@@ -1,9 +1,11 @@
 import { randomUUID } from "node:crypto";
+import { watch } from "node:fs";
 import {
 	appendFile,
 	lstat,
 	mkdir,
 	mkdtemp,
+	open,
 	readdir,
 	readFile,
 	realpath,
@@ -1599,6 +1601,79 @@ describe("managed app supervision, rolling NDJSON logs, and crash summaries", ()
 		expect(frames.find((f) => f.id === "1")?.result).toMatchObject({ machineId: m.machineId });
 		expect(frames.find((f) => f.id === "2")?.result).toMatchObject({ validForMs: 900000 });
 		expect(frames.find((f) => f.id === "3")?.result).toEqual({ ok: true });
+	});
+
+	it("says a command's end at once that is written while the ends before it are read", async () => {
+		const m = await machine();
+		await prepareMachineGuest(m.machineId, 1, m.ports);
+		await refreshMachineLease(900_000, m.ports);
+		const bootId = await m.ports.bootId!();
+		const [first, second] = [await m.request("sleep 1"), await m.request("sleep 1")];
+		const ends = join(m.root, "run", "relays-ended.log");
+		const end = async (commandId: string) => {
+			m.exit(commandId, 0);
+			await appendFile(ends, `${bootId} ${commandId} 1234\n`);
+		};
+		const stdin = new PassThrough();
+		const stdout = new PassThrough();
+		let said = "";
+		stdout.on("data", (chunk: Buffer) => {
+			said += chunk.toString("utf8");
+		});
+		const frames = () =>
+			said
+				.split("\n")
+				.slice(0, -1)
+				.map((line) => JSON.parse(line) as Record<string, unknown>);
+		const realInterval = globalThis.setInterval;
+		const polls = vi
+			.spyOn(globalThis, "setInterval")
+			.mockImplementation(((work: () => void, ms?: number) =>
+				ms === 5000 ? setTimeout(() => undefined, 0) : realInterval(work, ms)) as typeof setInterval);
+		const run = runMachineGuestDaemon(stdin, stdout, m.ports);
+		for (const id of [first, second]) stdin.write(`${JSON.stringify({ id, op: "start", args: [id] })}\n`);
+		await vi.waitFor(() => expect(frames().filter((f) => f.type === "reply")).toHaveLength(2), { timeout: 10_000 });
+
+		let told = (): void => {};
+		const secondTold = new Promise<void>((resolve) => {
+			told = resolve;
+		});
+		const watcher = watch(join(m.root, "run"), (_event, name) => {
+			if (name === "after-second") told();
+		});
+		const probe = await open(join(m.root, "probe"), "a");
+		const handles = Object.getPrototypeOf(probe) as { read: (...args: unknown[]) => Promise<{ buffer: Buffer }> };
+		await probe.close();
+		const read = handles.read;
+		let held = false;
+		const reads = vi.spyOn(handles, "read").mockImplementation(async function (this: unknown, ...args) {
+			const got = await read.apply(this, args);
+			if (!held && got.buffer.includes(first)) {
+				held = true;
+				await end(second);
+				await writeFile(join(m.root, "run", "after-second"), "");
+				await secondTold;
+				await new Promise((resolve) => setImmediate(resolve));
+			}
+			return got;
+		});
+		try {
+			await end(first);
+			await vi.waitFor(
+				() =>
+					expect(frames().filter((f) => f.type === "event")).toMatchObject([
+						{ event: "command-ended", commandId: first, data: { state: "succeeded", exitCode: 0 } },
+						{ event: "command-ended", commandId: second, data: { state: "succeeded", exitCode: 0 } },
+					]),
+				{ timeout: 10_000 },
+			);
+		} finally {
+			reads.mockRestore();
+			polls.mockRestore();
+			watcher.close();
+			stdin.end();
+		}
+		await expect(run).resolves.toBe(0);
 	});
 
 	it("refuses start in daemon mode when expectedBootId mismatches guest boot_id without writing inbox", async () => {
