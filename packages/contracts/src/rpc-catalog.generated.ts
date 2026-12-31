@@ -11,8 +11,8 @@ export interface RpcCatalogEntry {
 export const RPC_CATALOG_META = {
 	migrationCount: 1029,
 	lastMigration: "20261001502000_company_self_building.sql",
-	migrationsSha256: "41f7c06c827318e4d2de9a0e6c44f1bb13bcd1ec750c5c07899f5593de0e9a35",
-	rpcCount: 3424,
+	migrationsSha256: "fd147ae7f42f42d732190d42247bd97e5b6cdc75d85412dcb89f6fe50baf2509",
+	rpcCount: 3425,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -2692,6 +2692,7 @@ export const RPC_CATALOG = {
 	qorpera_routine_resume_restarts_schedule: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_routine_run_waits: { overloads: [{ r: ["p_routine_id"], o: [] }], roles: [] },
 	qorpera_routine_schedule_timing: { overloads: [{ r: ["p_trigger"], o: [] }], roles: [] },
+	qorpera_routine_set_off_by: { overloads: [{ r: ["p_wake"], o: [] }], roles: [] },
 	qorpera_routine_stop_unseen: { overloads: [{ r: ["p_routine_id"], o: [] }], roles: [] },
 	qorpera_routine_trigger_after: { overloads: [{ r: ["p_trigger","p_position"], o: [] }], roles: [] },
 	qorpera_routine_version_claude_payer_guard: { overloads: [{ r: [], o: [] }], roles: [] },

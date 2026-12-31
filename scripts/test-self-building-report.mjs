@@ -24,6 +24,7 @@ async function main() {
 		database.cluster.script(databaseName, `${work}\ndo $$ begin
 	drop function public.qorpera_company_self_building(uuid, timestamptz, timestamptz);
 	drop function public.qorpera_run_set_off_by(uuid);
+	drop function public.qorpera_routine_set_off_by(public.qorpera_wake_occurrences);
 	drop function public.qorpera_agent_hired_by_run(uuid, uuid);
 	drop function public.qorpera_surface_session_set_off_by(uuid);
 	drop function public.qorpera_self_building_seq(uuid, timestamptz);

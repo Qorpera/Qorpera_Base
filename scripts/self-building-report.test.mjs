@@ -40,7 +40,7 @@ test("before the release the report brings its own functions and writes nothing 
 	const own = ownFunctions(migration);
 	for (const name of migration.match(/create (?:function|type) public\.\w+/g))
 		assert(own.includes(name.replace("public.", "pg_temp.")), name);
-	assert.doesNotMatch(own, /public\.qorpera_(set_off|run_set_off_by|agent_hired_by_run|surface_session_set_off_by|company_self|self_building)/);
+	assert.doesNotMatch(own, /public\.qorpera_(set_off|run_set_off_by|routine_set_off_by|agent_hired_by_run|surface_session_set_off_by|company_self|self_building)/);
 	assert.doesNotMatch(own, /\b(grant|revoke|alter|insert|update|delete|drop)\b/i);
 	const sql = companySql(COMPANY, 2, false, migration);
 	assert(sql.indexOf("create function pg_temp.qorpera_company_self_building(") < sql.indexOf("set transaction read only"));

@@ -387,6 +387,42 @@ end $$;
 rollback to savepoint sb_waits_for_a_yes;
 
 
+savepoint sb_never_ran;
+do $$
+declare
+	v_run constant uuid := (current_setting('qorpera_test.sb_bob')::jsonb ->> 'runId')::uuid;
+	v_text text; v_word text; v_list text;
+begin
+	set local session_replication_role = replica;
+	insert into public.qorpera_cloud_routine_versions select version.* from public.qorpera_wake_occurrences as wake
+	join public.qorpera_cloud_routine_versions as own on own.routine_id = wake.routine_id and own.version = wake.routine_version,
+		lateral jsonb_populate_record(own, '{"version":901,"client_version_id":"19740000-0000-4000-8000-0000000000f1",
+			"triggers":[{"id":"once","kind":"once","at":"2026-12-31T09:00:00Z","timeZone":"UTC"}]}') as version where wake.run_id = v_run;
+	insert into public.qorpera_wake_occurrences(id, profile_id, environment_id, routine_id, routine_version, wake_schema, wake_kind, source_kind,
+		staff_agent_id, trigger_id, occurrence_key, scheduled_for, not_before, payload, status, finished_at, blocked_reason)
+	select extensions.gen_random_uuid(), profile_id, environment_id, routine_id, coalesce(each.version, routine_version), wake_schema, wake_kind, each.source,
+		staff_agent_id, trigger_id, 'sb-never-' || each.n, scheduled_for, not_before, '{}', 'cancelled', clock_timestamp(), each.reason
+	from public.qorpera_wake_occurrences cross join (values
+		(1, 901, 'schedule', 'Brought forward: open todos of the agent changed and are still open'),
+		(2, null, 'company-file', 'A newer check of this routine came first'), (3, null, 'event', 'Company execution is paused'),
+		(4, null, 'schedule', 'Execution sponsor authority or quota is unavailable')) as each(n, version, source, reason) where run_id = v_run;
+	set local session_replication_role = origin;
+	perform pg_temp.sb_is('{stops,neverRan}', '[{"count":1,"reason":"no_login_or_quota"}]', 'only what began by itself is among its stops');
+	for v_list, v_text, v_word in values
+		('error', 'Failed (422) [code=HARNESS_EXITED:MODEL]', 'HARNESS_EXITED'), ('error', '[code=CODEX_TURN_INCOMPLETE:PROVIDER_NETWORK]', 'CODEX_TURN_INCOMPLETE'),
+		('error', '[code=NATIVE_HARNESS_EXECUTION:PROCESS_PIPE]', 'NATIVE_HARNESS_EXECUTION'), ('error', '[code=NATIVE_CODEX_HOME:TIMEOUT]', 'NATIVE_CODEX_HOME:TIMEOUT'),
+		('error', '[code=PREVIEW_SCAN_EXIT_137]', 'PREVIEW_SCAN_EXIT'), ('error', '[code=PREVIEW_SCAN_EXIT_ANNA]', 'other'), ('error', '[code=CODING_LAND_NAMES_REFUSED]', 'CODING_LAND_NAMES_REFUSED'),
+		('error', '[code=CODING_CHECKS_SITE_REFUSED:CODE_SITE_NONE]', 'CODING_CHECKS_SITE_REFUSED'), ('error', 'It ended.', 'other'),
+		('not_started', 'The run could not start: Waiting for computer hours: the company has none left', 'no_computer_hours'),
+		('not_started', 'The run could not start: something else', 'could_not_start'), ('not_started', 'Routine has expired', 'routine_ran_out'),
+		('not_started', 'Nobody signed in to this Claude login again within 7 days, so the work waiting for it ended', 'login_not_renewed'),
+		('not_started', 'The agent is no longer available', 'agent_gone'), ('not_started', 'Something else', 'other') loop
+		perform pg_temp.base_assert(public.qorpera_self_building_word(v_list, v_text) = v_word,
+			format('%s is told as %s', v_text, public.qorpera_self_building_word(v_list, v_text)));
+	end loop;
+end $$;
+rollback to savepoint sb_never_ran;
+
 savepoint sb_quiet;
 do $$
 declare v jsonb; v_result constant timestamptz := date_trunc('second', now());
@@ -452,7 +488,7 @@ begin
 	perform pg_temp.base_assert(public.qorpera_self_building_word('error', '[code=TIMEOUT] refused [code=RUN_COMPLETION_REFUSED] in Shop [code=ZEBRAQUINCE]')
 		= 'RUN_COMPLETION_REFUSED', 'a word after a known code hides it');
 	perform pg_temp.base_assert(not exists (select 1 from unnest(array['tool', 'rule', 'error', 'not_started']) as list(name),
-		unnest(array['ZEBRAQUINCE', 'zebraquince', '[code=ZEBRAQUINCE]', 'NATIVE_ZEBRAQUINCE:TIMEOUT', 'send_mail zebraquince', 'Brought forward: zebraquince',
+		unnest(array['ZEBRAQUINCE', 'zebraquince', '[code=ZEBRAQUINCE]', 'NATIVE_ZEBRAQUINCE:TIMEOUT', 'send_mail zebraquince', 'Brought forward: zebraquince', '[code=HARNESS_EXITED_ZEBRAQUINCE]',
 			'The run could not start: zebraquince', 'A member stopped zebraquince', '', null]) as given(word)
 		where public.qorpera_self_building_word(list.name, given.word) ~* 'zebraquince' or public.qorpera_self_building_word(list.name, given.word) is null),
 		'a word that stands in no list comes back');

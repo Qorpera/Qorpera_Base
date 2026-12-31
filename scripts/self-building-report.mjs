@@ -11,7 +11,7 @@ const MIGRATION = join(
 	"20261001502000_company_self_building.sql",
 );
 const OWN =
-	/\bpublic\.(qorpera_set_off|qorpera_self_building_seq|qorpera_self_building_word|qorpera_surface_session_set_off_by|qorpera_agent_hired_by_run|qorpera_run_set_off_by|qorpera_company_self_building)\b/g;
+	/\bpublic\.(qorpera_set_off|qorpera_self_building_seq|qorpera_self_building_word|qorpera_surface_session_set_off_by|qorpera_agent_hired_by_run|qorpera_run_set_off_by|qorpera_routine_set_off_by|qorpera_company_self_building)\b/g;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const USAGE = `Usage: node scripts/self-building-report.mjs [--weeks 1..12] [--company <id>] [--json]
 

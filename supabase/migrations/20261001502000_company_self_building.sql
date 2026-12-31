@@ -67,6 +67,19 @@ as $$
 		made.approver_user_id is not null from made limit 1
 $$;
 
+create function public.qorpera_routine_set_off_by(p_wake public.qorpera_wake_occurrences)
+returns text language sql stable security definer set search_path = '' as $$
+	select case when p_wake.wake_kind is distinct from 'routine' then null
+		when p_wake.source_kind in ('event', 'app-unhealthy') then 'event'
+		when p_wake.source_kind = 'schedule' then (
+			select case when strpos(version.prompt, 'members approved work you started') > 0 then 'answered'
+				when exists (select 1 from jsonb_array_elements(version.triggers) as each(trigger) where trigger ->> 'kind' = 'schedule')
+					or exists (select 1 from public.qorpera_surface_automations as automation where automation.routine_id = p_wake.routine_id)
+					then 'self' end
+			from public.qorpera_cloud_routine_versions as version
+			where version.routine_id = p_wake.routine_id and version.version = p_wake.routine_version) end
+$$;
+
 create function public.qorpera_run_set_off_by(p_run_id uuid)
 returns public.qorpera_set_off
 language plpgsql stable security definer set search_path = ''
@@ -135,14 +148,7 @@ begin
 		return case when v_parent is not null and v_parent <> p_run_id
 			then row(null, v_parent, v_yes)::public.qorpera_set_off else v_asked end;
 	end if;
-	if v_wake.source_kind in ('event', 'app-unhealthy') then return row('event', null, v_yes)::public.qorpera_set_off; end if;
-	if v_wake.wake_kind is distinct from 'routine' or v_wake.source_kind <> 'schedule' then return v_asked; end if;
-	select case when strpos(version.prompt, 'members approved work you started') > 0 then 'answered'
-		when exists (select 1 from jsonb_array_elements(version.triggers) as each(trigger) where trigger ->> 'kind' = 'schedule')
-			or exists (select 1 from public.qorpera_surface_automations as automation where automation.routine_id = v_wake.routine_id)
-			then 'self' end
-	into v_who from public.qorpera_cloud_routine_versions as version
-	where version.routine_id = v_wake.routine_id and version.version = v_wake.routine_version;
+	v_who := public.qorpera_routine_set_off_by(v_wake);
 	return case when v_who is null then v_asked else row(v_who, null, v_yes)::public.qorpera_set_off end;
 end
 $$;
@@ -185,30 +191,63 @@ returns text language sql immutable set search_path = '' as $$
 				'CODING_CLAUDE_ORGANISATION_SETTINGS', 'CODING_CLAUDE_OUTPUT_LIMIT', 'CODING_CLAUDE_RATE_LIMITED', 'CODING_CLAUDE_SIGNED_OUT',
 				'CODING_CLAUDE_UNAVAILABLE', 'CODING_LAND_CONFLICT', 'CODING_PREPARE_UNFINISHED', 'CODING_PUBLICATION_UNFINISHED',
 				'CODING_SETUP_DEPENDENCY_FAILED', 'CODING_TURN_ENDED_WITHOUT_SUBMISSION', 'CODING_TURN_START_UNFINISHED', 'CODING_TURN_TIMED_OUT',
-				'NATIVE_CREDENTIAL_DOWNLOAD', 'NATIVE_HOST_BUSY', 'HARNESS_OUTPUT_LIMIT', 'UNCLASSIFIED'
+				'NATIVE_HOST_BUSY', 'HARNESS_OUTPUT_LIMIT', 'UNCLASSIFIED', 'CLAUDE_SIGN_IN_EXPIRED', 'GEMINI_API', 'HARNESS_EXITED',
+				'CODEX_TURN_INCOMPLETE', 'NATIVE_HOST_CREDENTIAL', 'CODING_CLAUDE_DECLINED', 'CODING_CLAUDE_NOT_OPEN',
+				'CODING_CLAUDE_DRIVER_UNAVAILABLE', 'CODING_CLAUDE_BOX_FAILED', 'CODING_CLAUDE_TOOLS_WRONG', 'CODING_GEMINI_DRIVER_UNAVAILABLE',
+				'CODING_LAND_NAMES_REFUSED', 'CODING_LAND_FILE_TOO_LARGE', 'CODING_CHECKS_SITE_REFUSED', 'CODING_CHECKS_MAIN_MOVED',
+				'CODING_CODEX_NOT_PINNED', 'CODING_CODEX_UNREADABLE', 'CODING_CONTEXT_RESOURCES_REFUSED', 'CODING_EXECUTOR_LEASE_EXPIRED',
+				'CODING_EXECUTOR_LEASE_LOST', 'CODING_FOLDER_BOUNDARY_HELD', 'CODING_FOLDER_SAVE_REFUSED', 'CODING_FOLDER_SAVE_SLOW',
+				'CODING_FOLDER_VIEW_CLOSE_UNCONFIRMED', 'CODING_FOLDER_VIEW_UNSAVED', 'CODING_GIT_PUSH_CONFLICT', 'CODING_HOST_BOOT_UNCONFIRMED',
+				'CODING_HOST_GUEST_NOT_READY', 'CODING_HOST_MACHINE_REFUSED', 'CODING_HOST_OBSERVATION_UNCONFIRMED', 'CODING_HOST_STORAGE_TIMEOUT',
+				'CODING_HOST_VM_NOT_RUNNING', 'CODING_HOST_VM_RECOVERY_REQUIRED', 'CODING_MACHINE_START_UNCONFIRMED', 'CODING_PUSH_CARRIES_SECRET',
+				'CODING_REPOSITORY_NOT_HERE', 'CODING_SETUP_REFUSED', 'CODING_SETUP_TERMINAL_FAILED', 'CODING_SUBMISSION_UNCONFIRMED',
+				'CODING_TURN_CONTEXT_INVALID', 'CODING_TURN_CONTEXT_TOO_LARGE', 'CODING_TURN_SCOPE_DIFFERS', 'CODE_HOST_BUSY',
+				'CODE_HOST_LAND_CONFLICT', 'CODE_HOST_FILE_TOO_LARGE', 'CODE_HOST_SPACE_EXCEEDED', 'CODE_HOST_NAMES_DIFFER_BY_CASE',
+				'CODE_HOST_NAMES_FOLDER_REFUSES', 'CODE_HOST_NAMES_NOT_NFC', 'CODE_HOST_NAMES_NOT_UTF8', 'PREVIEW_BUILD_FAILED',
+				'PREVIEW_BUILD_TOO_LARGE', 'PREVIEW_BUILD_NO_MACHINE', 'PREVIEW_BUILD_NO_HOURS', 'PREVIEW_SCAN_FAILED', 'PREVIEW_SCAN_INVALID',
+				'PREVIEW_SCAN_EXIT', 'PREVIEW_EDGE_CHECK_FAILED', 'PREVIEW_EDGE_UPLOAD_FAILED', 'PREVIEW_BLOB_STREAM_EXIT',
+				'PREVIEW_BLOB_STREAM_TRUNCATED', 'PREVIEW_BLOB_STREAM_MISMATCH', 'PREVIEW_BLOB_STREAM_HEADER_INVALID',
+				'PREVIEW_BLOB_STREAM_TRAILING_BYTES'
 				]) as word
-				union all select 'NATIVE_' || stage || ':' || category from unnest(array[
-				'COMPANY_CONTEXT', 'WAKE_ENVELOPE', 'CONNECTOR_TOOLS', 'PROMPT_COMPOSITION', 'CREDENTIAL_DOWNLOAD', 'INITIAL_AUTHORITY_VALIDATION',
-				'CREDENTIAL_OPENING', 'CREDENTIAL_SEALING', 'EXECUTION_ADMISSION', 'CODEX_ARTIFACT', 'CODEX_IDENTITY', 'CODEX_RESULT_FENCE',
-				'CODEX_PROCESS_START', 'CODEX_INITIALIZE', 'CODEX_CONFIGURATION', 'CODEX_SKILLS', 'CODEX_THREAD_START', 'CODEX_TURN_START',
-				'CODEX_TURN_COMPLETION', 'CLAUDE_ENGINE', 'PUBLIC_COMPLETION', 'BRIDGE_CONNECTION'
-				]) as stage cross join unnest(array[
+				union all select 'NATIVE_' || stage || category from unnest(array[
+				'COMPANY_CONTEXT', 'BUNDLE_COMPATIBILITY', 'WAKE_ENVELOPE', 'CONNECTOR_TOOLS', 'PROMPT_COMPOSITION', 'CODING_SESSION',
+				'CLAUDE_WORKER', 'CREDENTIAL_DOWNLOAD', 'CREDENTIAL_OPENING', 'CREDENTIAL_SEALING', 'CREDENTIAL_UPLOAD', 'CLAUDE_ENGINE',
+				'NATIVE_TOOLS', 'PUBLIC_COMPLETION', 'INTERNAL_COMPLETION', 'CODEX_ARTIFACT', 'CODEX_IDENTITY', 'CODEX_RESULT_FENCE', 'CODEX_HOME',
+				'CODEX_PROCESS_START', 'CODEX_INITIALIZE', 'CODEX_CONFIGURATION', 'CODEX_SKILLS', 'EXECUTION_ADMISSION', 'CODEX_THREAD_START',
+				'CODEX_TURN_START', 'CODEX_TURN_COMPLETION', 'INITIAL_AUTHORITY_VALIDATION', 'TEMPORARY_WORKSPACE', 'HARNESS_EXECUTION',
+				'COMPLETION_AUTHORITY_VALIDATION', 'AUTHORITY_MONITOR', 'CLEANUP', 'BRIDGE_CONNECTION'
+				]) as stage cross join (select '' as category union all select ':' || unnest(array[
 				'INVALID_ARGUMENTS', 'UNAVAILABLE_TOOL', 'CALL_ID_REUSED', 'BUDGET_EXHAUSTED', 'AUTHORITY_UNAVAILABLE', 'STALE_VERSION',
 				'PROTECTED_PATH', 'AMBIGUOUS_EFFECT', 'CANCELLED', 'TIMEOUT', 'PROVIDER_FAILED', 'TRANSPORT_UNAVAILABLE', 'INVALID_RESPONSE',
 				'UNKNOWN', 'EXPORT_UNAVAILABLE', 'APPROVAL_PENDING', 'APPROVAL_DECLINED', 'REVIEW_DENIED', 'REVIEW_UNAVAILABLE', 'PARENT_MISSING',
 				'STORAGE_BUDGET'
-				]) as category) as known on known.word = given.code[1]
-			order by given.place desc limit 1), 'other')
+				])) as each) as known on known.word in (given.code[1], split_part(given.code[1], ':', 1),
+				regexp_replace(given.code[1], '_EXIT_[0-9]{1,5}$', '_EXIT'))
+			order by given.place desc, char_length(known.word) desc limit 1), 'other')
 		when 'not_started' then case
 			when p_text = 'Company execution is paused' then 'paused'
-			when p_text like 'A member stopped%' or p_text = 'Stopped by member' then 'stopped_by_a_member'
+			when p_text in ('A member stopped this run; the routine paused', 'A member stopped this chain of agent work', 'Stopped by member')
+				then 'stopped_by_a_member'
 			when p_text in ('Superseded by a newer version', 'A newer check of this routine came first', 'Routine was concluded',
-				'Routine expired while paused', 'Scheduled agent was deleted')
-				or p_text like 'Brought forward:%' then 'replaced'
+				'Scheduled agent was deleted', 'Brought forward: open todos of the agent changed and are still open') then 'replaced'
+			when p_text in ('Routine expired while paused', 'Routine has expired', 'Routine occurrence limit reached') then 'routine_ran_out'
+			when p_text in ('Execution sponsor authority or quota is unavailable', 'execution sponsor authority or quota is unavailable',
+				'The selected sponsor quota or model authority is unavailable', 'The selected native provider connection is not enabled',
+				'The selected execution sponsor or computer is no longer available', 'Claude login is unavailable to this run',
+				'The Claude login that pays for this session cannot pay right now') then 'no_login_or_quota'
+			when p_text in ('Nobody signed in to this Claude login again within 7 days, so the work waiting for it ended',
+				'This Claude API key stopped working and was not replaced within 7 days, so the work waiting for it ended')
+				then 'login_not_renewed'
+			when p_text = 'Waiting for computer hours: the company has none left' then 'no_computer_hours'
+			when p_text = 'Company wake ceiling tripped' then 'too_many_wakes'
 			when p_text in ('Wake recipient or source authority is unavailable', 'Wake execution authority is unavailable',
-				'Wake compute authority is unavailable') then 'no_right_or_login'
+				'Wake compute authority is unavailable', 'Wake recipient authority is unavailable', 'Admitted wake authority is unavailable',
+				'Wake public audience is unavailable', 'Run requester is unavailable', 'Run session is unavailable',
+				'The input author no longer has session write access') then 'no_right'
+			when p_text in ('Run agent is unavailable', 'The agent is no longer available') then 'agent_gone'
 			when p_text in ('Compute identity is unavailable or recovering', 'Pinned computer is unavailable') then 'no_computer'
-			when p_text like 'The run could not start:%' then 'could_not_start'
+			when p_text like 'The run could not start: %' then case public.qorpera_self_building_word('not_started', substr(p_text, 26))
+				when 'other' then 'could_not_start' else public.qorpera_self_building_word('not_started', substr(p_text, 26)) end
 			else 'other' end
 		end
 $$;
@@ -398,6 +437,7 @@ begin
 					from public.qorpera_cloud_routines as routine join public.qorpera_wake_occurrences as wake on wake.routine_id = routine.id
 					where routine.profile_id = p_profile_id and wake.wake_kind = 'routine' and wake.run_id is null
 						and wake.status = 'cancelled' and wake.created_at >= p_from and wake.created_at < p_to
+						and public.qorpera_routine_set_off_by(wake) = 'self'
 					group by 1 order by count(*) desc, 1 limit 5) as each), '[]')),
 		'liveOrders', (select count(*) from public.qorpera_orders as placed
 			where placed.profile_id = p_profile_id and placed.environment_id = v_environment and placed.live and placed.state not in ('failed', 'cancelled')
@@ -413,6 +453,7 @@ begin
 	foreach v_function in array array['public.qorpera_surface_session_set_off_by(uuid)',
 		'public.qorpera_agent_hired_by_run(uuid,uuid)', 'public.qorpera_self_building_seq(uuid,timestamptz)',
 		'public.qorpera_self_building_word(text,text)', 'public.qorpera_run_set_off_by(uuid)',
+		'public.qorpera_routine_set_off_by(public.qorpera_wake_occurrences)',
 		'public.qorpera_company_self_building(uuid,timestamptz,timestamptz)']::regprocedure[] loop
 		execute format('revoke all on function %s from public, anon, authenticated, service_role', v_function);
 	end loop;
