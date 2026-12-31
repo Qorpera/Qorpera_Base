@@ -28,6 +28,7 @@ revoke all on public.qorpera_fill_places_companies, public.qorpera_fill_places_l
 	from public, anon, authenticated, service_role, qorpera_secret_broker;
 
 alter table public.qorpera_swarm_tasks add column asked_by_run_id uuid references public.qorpera_execution_runs(id) on delete set null;
+create index qorpera_swarm_tasks_asked_by_run on public.qorpera_swarm_tasks(asked_by_run_id) where asked_by_run_id is not null;
 
 create function public.qorpera_binding_plan(p_binding_id uuid)
 returns uuid language sql stable security definer set search_path = '' as $$
@@ -104,7 +105,7 @@ returns integer language sql stable security definer set search_path = '' as $$
 	left join public.qorpera_swarm_tasks as task on task.surface_session_id = session.id
 	left join public.qorpera_missions as mission on mission.id = task.mission_id and mission.status not in ('completed', 'cancelled')
 	where session.surface_id = p_surface_id and session.state = 'ready' and not session.is_internal
-		and (mission.id is null or mission.status = 'ready')
+		and (mission.id is null or mission.status in ('ready', 'failed'))
 		and exists (select 1 from public.qorpera_surface_changes as change
 			where change.session_id = session.id and change.status in ('staged', 'conflicted'))
 $$;
@@ -222,32 +223,36 @@ begin
 end $$;
 
 create function public.qorpera_run_waits_for_place(p_run_id uuid, p_at timestamptz)
-returns boolean language plpgsql security definer set search_path = '' as $$
+returns boolean language plpgsql stable security definer set search_path = '' as $$
 declare
-	v_run public.qorpera_execution_runs%rowtype;
-	v_mine boolean;
+	v_session public.qorpera_surface_sessions%rowtype;
 	v_company record;
 begin
-	select run.* into v_run from public.qorpera_execution_runs as run
-	join public.qorpera_fill_places_companies as named on named.profile_id = run.profile_id where run.id = p_run_id;
-	if v_run.id is null or public.qorpera_run_asked_by(v_run.id) is not null then return false; end if;
-	v_mine := public.qorpera_fill_places_lock(v_run.profile_id);
-	select company.* into v_company from public.qorpera_filled_company(v_run.profile_id, p_at) as company;
-	if v_company.login_id is distinct from public.qorpera_binding_plan(v_run.sponsor_binding_id) then return false; end if;
-	return not v_mine or v_company.places - v_company.used - v_company.looking < 1;
+	select session.* into v_session from public.qorpera_wake_occurrences as wake
+	join public.qorpera_fill_places_companies as named on named.profile_id = wake.profile_id
+	join public.qorpera_runtime_workers as worker on worker.id = wake.source_id
+	join public.qorpera_surface_sessions as session on session.id = worker.surface_session_id
+	where wake.run_id = p_run_id and wake.source_kind = 'worker-dispatch';
+	if v_session.id is null or not public.qorpera_company_started_turn(v_session) then return false; end if;
+	select company.* into v_company from public.qorpera_filled_company(v_session.profile_id, p_at) as company;
+	if v_company.login_id is distinct from public.qorpera_binding_plan(v_session.claude_binding_id) then return false; end if;
+	return p_at < (select pace.retry_from from public.qorpera_fill_places_pace(v_session.profile_id) as pace)
+		or v_company.places - v_company.used - v_company.looking <= (select count(*)
+			from public.qorpera_work_waiting_for_place(v_session.profile_id, v_company.login_id, v_company.finished_limit, p_at) as waiting
+			where not waiting.area_full and waiting.session_id <> v_session.id);
 end $$;
 
 create function public.qorpera_fill_places_watch()
 returns trigger language plpgsql security definer set search_path = '' as $$
-declare v_kind text := case when new.state = 'failed' then 'failed' when new.state = 'running' and old.state = 'queued' then 'started'
+declare v_kind text := case when new.state = 'failed' and old.state in ('queued', 'running', 'reconciling', 'reconciling_running') then 'failed'
+	when new.state = 'running' and old.state = 'queued' then 'started'
 	when old.state = 'running' and new.state in ('ready', 'needs_input', 'completed') then 'done' end;
 begin
-	if v_kind is null then return null; end if;
+	if v_kind is null or not exists (select 1 from public.qorpera_fill_places_companies as named
+		where named.profile_id = new.profile_id) then return null; end if;
 	insert into public.qorpera_fill_places_log(profile_id, at, kind)
-	select named.profile_id, clock_timestamp(), v_kind
-	from public.qorpera_fill_places_companies as named
-	join public.qorpera_surface_automations as pulse on pulse.profile_id = named.profile_id and pulse.key = 'cofounder-pulse'
-	where named.profile_id = new.profile_id
+	select pulse.profile_id, clock_timestamp(), v_kind from public.qorpera_surface_automations as pulse
+	where pulse.profile_id = new.profile_id and pulse.key = 'cofounder-pulse'
 		and public.qorpera_binding_plan(pulse.claude_binding_id) = public.qorpera_binding_plan(new.claude_binding_id)
 		and public.qorpera_company_started_turn(new);
 	return null;

@@ -2932,7 +2932,7 @@ up"). Migration `20261001004000`. Off for every company until an operator names 
    four hours. Without room it is quiet.
 5. **An interface where five finished things wait for a member** gets no new session from
    the company. A member can still start one there, and work already begun goes on. A
-   mission counts as one thing, once it is ready to approve. The number is
+   mission counts as one thing, once it is ready to approve or has failed. The number is
    `finished_limit`, and the founder has not decided it.
 
 2026-12-31 amendment, what must be true (step 3 of "Plans that add up", first version).
