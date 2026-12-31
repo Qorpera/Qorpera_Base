@@ -246,7 +246,4 @@ Step 2 works when `percent` is at least 80 over two days, or the rest is `left_e
   be another than the check-in's owner.
 * Routines, todo workers, and the runs in which an agent answers a report or a conversation take places and are not held
   back by this.
-* `qorpera_run_waits_for_place(run, at)` answers as the gate does whether a run that is started again after a failure has to
-  wait: true only for a turn of an Interface session the company started, on the filled plan, while no place is free for
-  it. It takes no lock. Nothing here asks it; it is for what starts lost work again.
 * The five-hour window of a plan is not part of the room. When it is full, work waits at the limit as before.
