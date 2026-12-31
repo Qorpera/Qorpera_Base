@@ -126,6 +126,7 @@ export const CONVERSATION: Record<string, string> = {
 	"{label}. Open the conversation": "{label}. Åbn samtalen",
 	"Loading conversation": "Henter samtale",
 	"No messages yet.": "Ingen beskeder endnu.",
+	"{name} is getting started.": "{name} går i gang.",
 	"Show earlier messages": "Vis tidligere beskeder",
 	"Loading earlier messages…": "Henter tidligere beskeder…",
 	"Earlier messages could not be loaded. {reason}": "Tidligere beskeder kunne ikke hentes. {reason}",
