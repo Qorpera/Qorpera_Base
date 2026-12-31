@@ -1,4 +1,4 @@
-import { surfaceClaude } from "@qorpera/cloud-client/surfaces";
+import { automationOff, surfaceClaude } from "@qorpera/cloud-client/surfaces";
 import type { SurfaceAutomationSummary } from "@qorpera/contracts";
 import type { HostedProfileMember, HostedProfileRole } from "../cloud/types.ts";
 import { t } from "../ui/preferences.ts";
@@ -26,6 +26,15 @@ export const firstName = (name: string): string => name.trim().split(/\s+/)[0] |
 function person(members: readonly HostedProfileMember[], userId: string | null): AutomationPerson | undefined {
 	const member = userId ? members.find((each) => each.userId === userId) : undefined;
 	return member ? { userId: member.userId, name: member.displayName || member.email } : undefined;
+}
+
+export function automationOffNote(automation: SurfaceAutomationSummary): string | undefined {
+	const off = automation.enabled ? undefined : automationOff(automation);
+	if (!off) return undefined;
+	if (off.by === "you") return t("Off, by you");
+	return off.refusal === "chatgpt"
+		? t("Off: ChatGPT refused it {count} times", { count: off.times })
+		: t("Off: Claude refused it {count} times", { count: off.times });
 }
 
 export function offerWaitsOn(automation: SurfaceAutomationSummary, viewer: string): boolean {
@@ -59,13 +68,16 @@ export function automationOwnerView(
 				? to.userId === viewer
 					? t("You said no")
 					: t("{name} said no", { name: firstName(to.name) })
-				: automationOffOnKey(automation, viewer) || (codesOnKey && automationOffForKey(automation, viewer))
-					? offKeyNote(automation)
-					: surfaceClaude(automation)
-						? automationClaudeNote(automation)
-						: automation.status === "needs_attention"
-							? t("Paused: no model account pays for it")
-							: undefined;
+				: !automation.enabled && automationOff(automation)?.by === "refusal"
+					? automationOffNote(automation)
+					: automationOffOnKey(automation, viewer) || (codesOnKey && automationOffForKey(automation, viewer))
+						? offKeyNote(automation)
+						: (automationOffNote(automation) ??
+							(surfaceClaude(automation)
+								? automationClaudeNote(automation)
+								: automation.status === "needs_attention"
+									? t("Paused: no model account pays for it")
+									: undefined));
 	return {
 		face: owner ?? "nobody",
 		offeredToYou: undefined,

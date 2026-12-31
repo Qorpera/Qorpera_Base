@@ -305,7 +305,13 @@ describe("company notices member read", () => {
 		);
 		expect((await f.client.listNotifications()).map((item) => item.subject)).toEqual([
 			{ schema: "claude-routine-waits", claude: "sign_in", title: "Morning brief", automation: false },
-			{ schema: "claude-routine-waits", claude: "ended", title: "Morning brief", automation: true },
+			{
+				schema: "claude-routine-waits",
+				claude: "ended",
+				title: "Morning brief",
+				automation: true,
+				automationId: id(72),
+			},
 			{ schema: "claude-routine-waits", claude: "off", title: "Morning brief", automation: false, over: true },
 			{
 				schema: "routine-needs-model-account",

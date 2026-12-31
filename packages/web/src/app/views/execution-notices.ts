@@ -238,6 +238,7 @@ export class ExecutionNotices {
 	readonly #onCountChange: ((count: number) => void) | undefined;
 	readonly #openSubscriptions: (() => void) | undefined;
 	readonly #canWrite: () => boolean;
+	readonly #toldElsewhere: (item: MemberNotification) => boolean;
 	#lastCount = 0;
 	#items: readonly MemberNotification[] = [];
 	#offer: Offer | undefined;
@@ -264,6 +265,7 @@ export class ExecutionNotices {
 		onCountChange?: (count: number) => void,
 		openSubscriptions?: () => void,
 		canWrite: () => boolean = () => true,
+		toldElsewhere: (item: MemberNotification) => boolean = () => false,
 	) {
 		this.#client = client;
 		this.#restoreFocus = restoreFocus;
@@ -273,6 +275,7 @@ export class ExecutionNotices {
 		this.#onCountChange = onCountChange;
 		this.#openSubscriptions = openSubscriptions;
 		this.#canWrite = canWrite;
+		this.#toldElsewhere = toldElsewhere;
 		if (signal.aborted) {
 			this.dispose();
 			return;
@@ -324,7 +327,7 @@ export class ExecutionNotices {
 			try {
 				const items = await this.#client!.listNotifications(signal);
 				if (signal.aborted) return;
-				this.#items = told(items);
+				this.#items = told(items).filter((item) => !this.#toldElsewhere(item));
 				if (!this.#offerDone)
 					this.#offer = await this.#readOffer(items, signal).catch((error: unknown) => {
 						if (signal.aborted) throw error;

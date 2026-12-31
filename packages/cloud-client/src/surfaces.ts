@@ -258,6 +258,21 @@ export function surfaceClaude(item: SurfaceSession | SurfaceAutomationSummary): 
 	return claudePayers(item).claude as SurfaceClaude | undefined;
 }
 
+export type AutomationOff =
+	| { readonly by: "you" }
+	| { readonly by: "refusal"; readonly refusal: string; readonly times: number };
+
+function parseAutomationOff(value: unknown): AutomationOff | undefined {
+	const raw = (value ?? {}) as Record<string, unknown>;
+	if (raw.by === "you") return { by: "you" };
+	if (raw.by !== "refusal" || typeof raw.refusal !== "string" || !Number.isSafeInteger(raw.times)) return undefined;
+	return { by: "refusal", refusal: raw.refusal, times: raw.times as number };
+}
+
+export function automationOff(item: SurfaceAutomationSummary): AutomationOff | undefined {
+	return (item as { off?: AutomationOff }).off;
+}
+
 function withClaude<T extends object>(parsed: T, raw: unknown, label: string): T {
 	const claude = parseSurfaceClaude(claudePayers(raw as object).claude, label);
 	return claude ? { ...parsed, claude } : parsed;
@@ -268,7 +283,9 @@ function sessionOf(data: unknown): SurfaceSession {
 }
 
 function summaryOf(data: unknown, label = "automation"): SurfaceAutomationSummary {
-	return withClaude(parseSurfaceAutomationSummary(data, label), data, label);
+	const parsed = withClaude(parseSurfaceAutomationSummary(data, label), data, label);
+	const off = parseAutomationOff((data as { off?: unknown }).off);
+	return off ? Object.assign({ off }, parsed) : parsed;
 }
 
 function workspaceOf(data: unknown): SurfaceWorkspace {

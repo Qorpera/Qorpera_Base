@@ -1106,7 +1106,9 @@ describe("conversation UI boundaries", () => {
 		expect(send.disabled).toBe(false);
 		expect(root.querySelector("textarea")!.value).toBe("Keep this local");
 		expect(
-			vi.mocked(fetch).mock.calls.filter(([url]) => !String(url).endsWith("/qorpera_list_member_notifications")),
+			vi
+				.mocked(fetch)
+				.mock.calls.filter(([url]) => !/\/qorpera_list_(member_notifications|login_troubles)$/.test(String(url))),
 		).toHaveLength(0);
 		// Only the company's mail (with its Digital Post), offers, consents and pages are read while it is open
 		// (Interfaces steps I5c, I9c, C6a and C6d; RUNTIME-DIGITAL-POST.md).
