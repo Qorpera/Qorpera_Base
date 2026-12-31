@@ -1,0 +1,286 @@
+import { BRAND_ASSETS, escapeHtml, FONT, shownName, SUBJECT_LENGTH } from "../_shared/profile-invitation-email.ts";
+import type { ResendAnswer } from "../_shared/resend-email.ts";
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const TROUBLES = ["refused", "used_up", "signed_out"] as const;
+const NAMES_SHOWN = 10;
+
+export type MailLanguage = "en" | "da";
+export interface LoginMailLease {
+	readonly mailId: string;
+	readonly leaseId: string;
+}
+export interface LoginMailJob extends LoginMailLease {
+	readonly recipientEmail: string;
+	readonly language: MailLanguage;
+	readonly timeZone: string;
+	readonly provider: "ChatGPT" | "Claude";
+	readonly account: string | null;
+	readonly trouble: (typeof TROUBLES)[number];
+	readonly refusal: string | null;
+	readonly times: number;
+	readonly until: string | null;
+	readonly stopped: readonly string[];
+	readonly next: readonly string[];
+}
+export interface LoginMail {
+	readonly to: string;
+	readonly subject: string;
+	readonly text: string;
+	readonly html: string;
+}
+export interface LoginMailStore {
+	finish(lease: LoginMailLease, answer: ResendAnswer): Promise<void>;
+}
+export interface LoginMailResult {
+	sent: number;
+	failed: number;
+	unreadable: number;
+	unrecorded: number;
+	deferred: number;
+}
+
+const WORDS = {
+	en: {
+		companiesStopped: (count: number, why: string) => `${count} companies have stopped: ${why}`,
+		oneStopped: (name: string, why: string) => `${name} has stopped: ${why}`,
+		refuses: (provider: string) => `${provider} refuses your login.`,
+		refused: (provider: string) => `${provider} refused your login.`,
+		usedUp: (provider: string, time: string | undefined) =>
+			time ? `your ${provider} login is used up until ${time}.` : `your ${provider} login is used up.`,
+		signedOut: (provider: string) => `you are signed out of ${provider}.`,
+		model_not_allowed: "your Claude organisation does not allow the model.",
+		key_no_access: "your Claude API key can't use the model.",
+		organisation_settings: "your Claude organisation does not let Claude work here.",
+		login: (account: string) => `Login: ${account}.`,
+		times: (count: number) => `Refused ${count} times.`,
+		mayHaveEnded: "Your subscription may have ended.",
+		askAdmin: "Ask the organisation's admin to allow it.",
+		checkKey: "Check at Anthropic what the key may use.",
+		goesOn: "The work goes on by itself then.",
+		signIn: "Sign in again in Settings.",
+		stopped: (names: string) => `Stopped: ${names}.`,
+		next: (names: string) => `Next to stop: ${names}.`,
+		more: (names: string, count: number) => `${names} and ${count} more`,
+		choose: "At the top of the app you can move the check-ins to another login, or leave them off.",
+		open: "Open Qorpera",
+		why: "You get this email because the login is yours. Nothing changes until you choose it in the app.",
+	},
+	da: {
+		companiesStopped: (count: number, why: string) => `${count} virksomheder står stille: ${why}`,
+		oneStopped: (name: string, why: string) => `${name} står stille: ${why}`,
+		refuses: (provider: string) => `${provider} afviser dit login.`,
+		refused: (provider: string) => `${provider} afviste dit login.`,
+		usedUp: (provider: string, time: string | undefined) =>
+			time ? `dit ${provider}-login er brugt op til ${time}.` : `dit ${provider}-login er brugt op.`,
+		signedOut: (provider: string) => `du er logget ud af ${provider}.`,
+		model_not_allowed: "din Claude-organisation tillader ikke modellen.",
+		key_no_access: "din Claude API-nøgle kan ikke bruge modellen.",
+		organisation_settings: "din Claude-organisation lader ikke Claude arbejde her.",
+		login: (account: string) => `Login: ${account}.`,
+		times: (count: number) => `Afvist ${count} gange.`,
+		mayHaveEnded: "Dit abonnement kan være udløbet.",
+		askAdmin: "Bed organisationens administrator om at tillade det.",
+		checkKey: "Se hos Anthropic, hvad nøglen må bruge.",
+		goesOn: "Arbejdet fortsætter af sig selv derefter.",
+		signIn: "Log ind igen i Indstillinger.",
+		stopped: (names: string) => `Står stille: ${names}.`,
+		next: (names: string) => `Næste: ${names}.`,
+		more: (names: string, count: number) => `${names} og ${count} mere`,
+		choose: "Øverst i appen kan du flytte dem til et andet login eller lade dem være slået fra.",
+		open: "Åbn Qorpera",
+		why: "Du får denne mail, fordi loginnet er dit. Intet ændrer sig, før du vælger det i appen.",
+	},
+} as const;
+
+function record(value: unknown): Record<string, unknown> {
+	if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid login mail");
+	return value as Record<string, unknown>;
+}
+function uuid(value: unknown): string {
+	if (typeof value !== "string" || !UUID_PATTERN.test(value)) throw new Error("Invalid login mail id");
+	return value;
+}
+function names(value: unknown): readonly string[] {
+	if (!Array.isArray(value) || value.length > 1000) throw new Error("Invalid company names");
+	return value.map((name) => {
+		if (typeof name !== "string" || !name.trim()) throw new Error("Invalid company name");
+		return shownName(name);
+	});
+}
+function timeZone(value: unknown): string {
+	if (typeof value !== "string" || !value) return "UTC";
+	try {
+		new Intl.DateTimeFormat("en", { timeZone: value });
+		return value;
+	} catch {
+		return "UTC";
+	}
+}
+
+function loginMailJob(value: unknown): LoginMailJob {
+	const raw = record(value);
+	const trouble = TROUBLES.find((item) => item === raw.trouble);
+	const recipientEmail = typeof raw.recipient_email === "string" ? raw.recipient_email.trim() : "";
+	const until = raw.until ?? null;
+	const stopped = names(raw.stopped);
+	const next = names(raw.next);
+	if (
+		!trouble ||
+		recipientEmail.length > 320 ||
+		!EMAIL_PATTERN.test(recipientEmail) ||
+		(raw.provider !== "chatgpt" && raw.provider !== "claude") ||
+		(until !== null && (typeof until !== "string" || !Number.isFinite(Date.parse(until)))) ||
+		stopped.length + next.length === 0
+	)
+		throw new Error("Invalid login mail");
+	return {
+		mailId: uuid(raw.mail_id),
+		leaseId: uuid(raw.lease_id),
+		recipientEmail,
+		language: raw.language === "da" ? "da" : "en",
+		timeZone: timeZone(raw.time_zone),
+		provider: raw.provider === "chatgpt" ? "ChatGPT" : "Claude",
+		account: typeof raw.account === "string" && raw.account.trim() ? shownName(raw.account, 320) : null,
+		trouble,
+		refusal: typeof raw.refusal === "string" ? raw.refusal : null,
+		times: Number.isSafeInteger(raw.times) ? (raw.times as number) : 0,
+		until,
+		stopped,
+		next,
+	};
+}
+
+export function parseLoginMails(value: unknown): {
+	readonly jobs: readonly LoginMailJob[];
+	readonly unusable: readonly LoginMailLease[];
+	readonly unreadable: number;
+} {
+	if (!Array.isArray(value) || value.length > 50) throw new Error("Invalid login mail list");
+	const jobs: LoginMailJob[] = [];
+	const unusable: LoginMailLease[] = [];
+	let unreadable = 0;
+	for (const item of value) {
+		try {
+			jobs.push(loginMailJob(item));
+		} catch {
+			try {
+				const raw = record(item);
+				unusable.push({ mailId: uuid(raw.mail_id), leaseId: uuid(raw.lease_id) });
+			} catch {
+				unreadable += 1;
+			}
+		}
+	}
+	return { jobs, unusable, unreadable };
+}
+
+function sentences(job: LoginMailJob): { readonly first: string; readonly rest: string } {
+	const say = WORDS[job.language];
+	const listed = (all: readonly string[]) => {
+		const shown = all.slice(0, NAMES_SHOWN).join(", ");
+		return all.length > NAMES_SHOWN ? say.more(shown, all.length - NAMES_SHOWN) : shown;
+	};
+	const time = job.until
+		? new Intl.DateTimeFormat(job.language === "da" ? "da-DK" : "en-GB", {
+				dateStyle: "long",
+				timeStyle: "short",
+				timeZone: job.timeZone,
+			}).format(new Date(job.until))
+		: undefined;
+	const refusal =
+		job.refusal === "model_not_allowed" || job.refusal === "key_no_access" || job.refusal === "organisation_settings"
+			? job.refusal
+			: undefined;
+	const why =
+		job.trouble === "signed_out"
+			? say.signedOut(job.provider)
+			: job.trouble === "used_up"
+				? say.usedUp(job.provider, time)
+				: refusal
+					? say[refusal]
+					: say.refuses(job.provider);
+	const advice =
+		job.trouble === "signed_out"
+			? say.signIn
+			: job.trouble === "used_up"
+				? say.goesOn
+				: refusal
+					? refusal === "key_no_access"
+						? say.checkKey
+						: say.askAdmin
+					: say.mayHaveEnded;
+	const [only] = job.stopped;
+	const first =
+		job.stopped.length > 1
+			? say.companiesStopped(job.stopped.length, why)
+			: only
+				? say.oneStopped(only, why)
+				: `${job.trouble === "refused" && !refusal ? say.refused(job.provider) : why.charAt(0).toUpperCase() + why.slice(1)} ${say.next(listed(job.next))}`;
+	const rest = [
+		job.account && say.login(job.account),
+		job.trouble === "refused" && job.times > 1 && say.times(job.times),
+		advice,
+		job.stopped.length > 1 && say.stopped(listed(job.stopped)),
+		job.stopped.length > 0 && job.next.length > 0 && say.next(listed(job.next)),
+	]
+		.filter(Boolean)
+		.join(" ");
+	return { first, rest };
+}
+
+export function buildLoginMail(job: LoginMailJob, appUrl: string): LoginMail {
+	const url = new URL(appUrl);
+	if (url.protocol !== "https:") throw new Error("The app's address must use HTTPS");
+	const link = `${url.origin}/`;
+	const say = WORDS[job.language];
+	const { first, rest } = sentences(job);
+	const line = (size: number, color: string, margin: string) =>
+		`margin:${margin};font-family:${FONT};font-size:${size}px;line-height:1.55;color:${color}`;
+	const html = `<!doctype html><html lang="${job.language}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light"></head><body style="margin:0;padding:0;background:#f5f3ee"><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#f5f3ee"><tr><td align="center" style="padding:40px 16px 48px"><table role="presentation" width="520" cellspacing="0" cellpadding="0" style="max-width:520px;width:100%"><tr><td style="padding:0 6px 22px"><img src="${BRAND_ASSETS}/qorpera-lockup-light-800.png" alt="Qorpera" width="128" height="32" style="display:block;border:0"></td></tr><tr><td style="background:#ffffff;border-radius:18px;padding:30px 40px 36px;border:1px solid rgba(11,11,11,0.06)"><h1 style="margin:0 0 12px;font-family:${FONT};font-size:22px;line-height:1.3;font-weight:700;color:#161615">${escapeHtml(first)}</h1><p style="${line(15, "#5f6168", "0 0 14px")}">${escapeHtml(rest)}</p><p style="${line(15, "#5f6168", "0 0 22px")}">${escapeHtml(say.choose)}</p><table role="presentation" cellspacing="0" cellpadding="0"><tr><td style="background:#161615;border-radius:10px"><a href="${escapeHtml(link)}" style="display:inline-block;padding:14px 22px;font-family:${FONT};font-size:16px;font-weight:600;color:#ffffff;text-decoration:none">${escapeHtml(say.open)}</a></td></tr></table></td></tr><tr><td style="padding:22px 6px 0"><p style="${line(13.5, "#8b8b86", "0")}">${escapeHtml(say.why)}</p></td></tr></table></td></tr></table></body></html>`;
+	return {
+		to: job.recipientEmail,
+		subject: shownName(first.replace(/\.$/, ""), SUBJECT_LENGTH),
+		text: [first, rest, say.choose, `${say.open}: ${link}`, say.why].join("\n\n"),
+		html,
+	};
+}
+
+export async function sendLoginMails(
+	claimed: ReturnType<typeof parseLoginMails>,
+	appUrl: string,
+	send: (mail: LoginMail, idempotencyKey: string) => Promise<ResendAnswer>,
+	store: LoginMailStore,
+	options: { readonly budgetMs: number; readonly paceMs: number; readonly now?: () => number },
+): Promise<LoginMailResult> {
+	const now = options.now ?? Date.now;
+	const deadline = now() + options.budgetMs;
+	const result: LoginMailResult = { sent: 0, failed: 0, unreadable: claimed.unreadable, unrecorded: 0, deferred: 0 };
+	const finish = async (lease: LoginMailLease, answer: ResendAnswer) => {
+		try {
+			await store.finish(lease, answer);
+			if ("messageId" in answer) result.sent += 1;
+			else result.failed += 1;
+		} catch {
+			// WHY: the lease runs out and the same key asks the sender again, so a mail that went is not sent twice.
+			result.unrecorded += 1;
+		}
+	};
+	for (const lease of claimed.unusable) await finish(lease, { error: "The mail could not be read", retryable: false });
+	for (const [index, job] of claimed.jobs.entries()) {
+		if (now() >= deadline) {
+			result.deferred = claimed.jobs.length - index;
+			break;
+		}
+		if (index > 0 && options.paceMs > 0) await new Promise<void>((resolve) => setTimeout(resolve, options.paceMs));
+		let answer: ResendAnswer;
+		try {
+			answer = await send(buildLoginMail(job, appUrl), `qorpera-login-mail/${job.mailId}`);
+		} catch (error) {
+			answer = { error: error instanceof Error ? error.message : "The mail failed", retryable: true };
+		}
+		await finish(job, answer);
+	}
+	return result;
+}

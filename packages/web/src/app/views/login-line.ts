@@ -2,7 +2,7 @@ import type { HeldCheckIn, LoginTrouble, NamedLogin, WebLoginTroubles } from "..
 import type { MemberNotification } from "../../cloud/member-notifications.ts";
 import { claudeCosts } from "../../ui/claude-words.ts";
 import { button, fmtTime, h } from "../../ui/dom.ts";
-import { t } from "../../ui/preferences.ts";
+import { presentationLocale, t } from "../../ui/preferences.ts";
 
 const REFRESH_MS = 60_000;
 const NAMES_SHOWN = 3;
@@ -151,6 +151,9 @@ export class LoginLine {
 		signal.addEventListener("abort", () => this.dispose(), { once: true, ...listens });
 		window.addEventListener("focus", () => void this.refresh(), listens);
 		window.addEventListener("online", () => void this.refresh(), listens);
+		const tellLanguage = () => void client.tellLanguage(presentationLocale()).catch(() => undefined);
+		window.addEventListener("qorpera-language-change", tellLanguage, listens);
+		tellLanguage();
 		this.#timer = setInterval(() => void this.refresh(), REFRESH_MS);
 		void this.refresh();
 	}

@@ -12,6 +12,7 @@ const FUNCTION_TESTS = [
 	"supabase/functions/website-letter/website-letter.test.ts",
 	"supabase/functions/mail-intake/mail-intake.test.ts",
 	"supabase/functions/mail-outbox/mail-outbox.test.ts",
+	"supabase/functions/login-mail/login-mail.test.ts",
 	"supabase/functions/runner-control/runner-control.test.ts",
 	"supabase/functions/artifact-gc-worker/artifact-gc-worker.test.ts",
 	"supabase/functions/site-serve/site-serve.test.ts",

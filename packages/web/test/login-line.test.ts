@@ -64,6 +64,7 @@ function setup(first: readonly LoginTrouble[] | undefined) {
 		list: vi.fn<WebLoginTroubles["list"]>(async () => first),
 		continueOn: vi.fn<WebLoginTroubles["continueOn"]>(async (ids) => ({ troubles: [], continued: ids })),
 		leaveOff: vi.fn<WebLoginTroubles["leaveOff"]>(async () => []),
+		tellLanguage: vi.fn<WebLoginTroubles["tellLanguage"]>(async () => undefined),
 	};
 	const settings = vi.fn();
 	const view = new LoginLine(client, new AbortController().signal, settings);
@@ -222,6 +223,12 @@ describe("the line about a login", () => {
 		expect(view.el.querySelector('[role="alert"]')?.textContent).toBe(
 			"Not every check-in could go on with that login. Try again.",
 		);
+	});
+
+	it("tells the platform the language of the app, for the mail, and again when it changes", async () => {
+		const { client } = setup([]);
+		setLanguagePreference("da");
+		expect(client.tellLanguage.mock.calls).toEqual([["en"], ["da"]]);
 	});
 
 	it("keeps what it knew when a read fails, and stops asking a database without it", async () => {

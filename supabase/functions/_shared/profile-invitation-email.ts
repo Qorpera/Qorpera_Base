@@ -171,7 +171,7 @@ export function parseProfileInvitationDeliveryJobs(value: unknown): ClaimedInvit
 	return claimed;
 }
 
-function escapeHtml(value: string): string {
+export function escapeHtml(value: string): string {
 	return value
 		.replaceAll("&", "&amp;")
 		.replaceAll("<", "&lt;")
@@ -186,8 +186,8 @@ function roleLine(roleValue: InvitationDeliveryRole): string {
 	return "You can see the company, its agents and what they're doing.";
 }
 
-const BRAND_ASSETS = "https://app.qorpera.com/assets/brand";
-const FONT = "-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif";
+export const BRAND_ASSETS = "https://app.qorpera.com/assets/brand";
+export const FONT = "-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif";
 
 function invitationHtml(inviter: string, profile: string, recipient: string, role: string, expiry: string, href: string): string {
 	const text = (size: number, color: string, margin: string) =>

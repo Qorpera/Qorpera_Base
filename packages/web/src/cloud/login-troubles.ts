@@ -32,6 +32,7 @@ export interface WebLoginTroubles {
 		login: NamedLogin,
 		signal?: AbortSignal,
 	): Promise<{ readonly troubles: readonly LoginTrouble[]; readonly continued: readonly string[] }>;
+	tellLanguage(language: "en" | "da"): Promise<void>;
 	leaveOff(automationIds: readonly string[], login: string, signal?: AbortSignal): Promise<readonly LoginTrouble[]>;
 }
 
@@ -127,6 +128,9 @@ export function createWebLoginTroubles(
 				troubles: troubles(value),
 				continued: rows(parseRecord(value, "logins").continued).map((id) => parseUuid(id, "continued")),
 			};
+		},
+		tellLanguage: async (language) => {
+			await rpc("qorpera_tell_app_language", { p_language: language });
 		},
 		leaveOff: async (automationIds, login, signal) =>
 			troubles(
