@@ -94,6 +94,7 @@ export interface SurfaceViewHost {
 		signal: AbortSignal,
 	) => Promise<Readonly<Record<string, string>>>;
 	readonly siteHosting?: (surface: SurfaceSummary) => SurfaceSiteHosting | undefined;
+	readonly siteTakenDown?: (surface: SurfaceSummary) => boolean;
 	readonly managesSites?: () => boolean;
 	readonly githubAutosync?: () => GitHubAutosyncCardWatch;
 	readonly createCompanySecret?: (
@@ -630,6 +631,7 @@ export class SurfaceView {
 			store: host.store,
 			previewReady: (id) => this.#layerPreviewReady(id),
 			...(host.siteHosting ? { siteHosting: host.siteHosting } : {}),
+			...(host.siteTakenDown ? { siteTakenDown: host.siteTakenDown } : {}),
 			...(host.managesSites ? { managesSites: host.managesSites } : {}),
 			...(host.canWrite ? { canWrite: host.canWrite } : {}),
 			...(host.cloudflare ? { cloudflare: host.cloudflare } : {}),
@@ -1849,25 +1851,15 @@ export class SurfaceView {
 				"div",
 				{ class: "surface-site-gate-card" },
 				h("span", { class: "surface-site-gate-name" }, gate.name),
-				h("h2", null, gate.kind === "password" ? t("This site is password protected") : t("Back soon")),
-				h("p", null, gate.kind === "password" ? t("Enter the password you were given to see it.") : gate.message),
-				gate.kind === "password"
-					? h(
-							"div",
-							{ class: "surface-site-gate-field", "aria-hidden": "true" },
-							h("span", null, t("Password")),
-							h("span", { class: "surface-site-gate-enter" }, t("Enter")),
-						)
-					: null,
+				h("h2", null, gate.kind === "private" ? t("Not live yet") : t("Back soon")),
+				h("p", null, gate.kind === "private" ? t("This website isn't live yet.") : gate.message),
 			),
 			h(
 				"span",
 				{ class: "surface-site-gate-foot" },
 				gate.pending
 					? t("Preview: what visitors get once you confirm")
-					: gate.kind === "password"
-						? t("What visitors see while the site is password protected")
-						: t("What visitors see while the site is offline"),
+					: t("What visitors see while the site is offline"),
 			),
 		);
 	}

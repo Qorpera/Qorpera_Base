@@ -67,6 +67,39 @@ describe("the app's sign-in gate", () => {
 		expect(root.querySelector<HTMLInputElement>("#signinEmail")!.value).toBe("mette@lerhave.dk");
 	});
 
+	it("asks a newcomer who came to start a company to make an account, and a returning one to sign in", async () => {
+		const title = async (address: string) => {
+			history.replaceState(null, "", address);
+			const f = fixture();
+			f.auth(null);
+			dispose = mountApplication(root, f.cloud, f.api);
+			await drawn();
+			const text = root.querySelector("h1")!.textContent;
+			dispose();
+			dispose = undefined;
+			sessionStorage.clear();
+			return text;
+		};
+		expect(await title("/#/new")).toBe("Create your account");
+		expect(await title("/?idea=En+caf%C3%A9")).toBe("Create your account");
+		expect(await title("/?idea=")).toBe("Create your account");
+		expect(await title("/?kind=cafe")).toBe("Create your account");
+		expect(await title("/#/")).toBe("Welcome back");
+		expect(await title("/")).toBe("Welcome back");
+	});
+
+	it("lets a returning member who came to start a company sign in instead", async () => {
+		history.replaceState(null, "", "/#/new");
+		const f = fixture();
+		f.auth(null);
+		dispose = mountApplication(root, f.cloud, f.api);
+		await drawn();
+		[...root.querySelectorAll<HTMLButtonElement>(".auth-switch button")].at(-1)!.click();
+		await drawn();
+		expect(root.querySelector("h1")!.textContent).toBe("Welcome back");
+		expect(location.hash).toBe("#/new");
+	});
+
 	it("asks a member without a name once, then opens the app", async () => {
 		const f = fixture();
 		f.auth({ ...userA, user_metadata: {} });

@@ -3958,6 +3958,10 @@ export function mountApplication(
 								const site = liveWebsite(surface.siteSlug);
 								return site ? { siteId: site.id, client: siteHosting } : undefined;
 							},
+							siteTakenDown: (surface) => {
+								const site = surface.siteSlug ? liveWebsite(surface.siteSlug) : undefined;
+								return site !== undefined && controller.store.get().sitesTakenDown?.has(site.id) === true;
+							},
 							managesSites,
 							githubAutosync: () => controller.githubAutosync(),
 							createCompanySecret: (input, signal) =>
@@ -4135,7 +4139,7 @@ export function mountApplication(
 			render();
 		});
 	}
-	if (hasWebsiteIdea()) auth.showStep("create");
+	if (hasWebsiteIdea() || currentRoute().name === "new") auth.showStep("create");
 	void auth.start().then(
 		() => render(),
 		(error) => {

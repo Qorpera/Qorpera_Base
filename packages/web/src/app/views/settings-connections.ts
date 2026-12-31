@@ -2321,13 +2321,19 @@ export class ConnectionsView {
 		if (busy) refresh.setAttribute("aria-disabled", "true");
 		refresh.dataset.focusKey = "refresh";
 		const openai = this.#attempts.get("openai");
+		const straightToChatGpt =
+			!keyOffered && !this.#plan && this.#offered.length === 1 && this.#offered[0]?.id === "openai";
 		const add = accountWide
 			? button(t("Add ChatGPT subscription"), () => void this.#connect("openai"), {
 					disabled: this.#loading || !canConnect || Boolean(openai?.starting || openai?.login),
 				})
 			: button(
-					t("Add account"),
+					straightToChatGpt ? t("Add ChatGPT subscription") : t("Add account"),
 					() => {
+						if (straightToChatGpt) {
+							void this.#connect("openai");
+							return;
+						}
 						this.#adding = !this.#adding;
 						if (this.#adding) void this.#checkPlan();
 						this.#draw();
@@ -2337,11 +2343,16 @@ export class ConnectionsView {
 							)
 							?.focus();
 					},
-					{ disabled: this.#loading || !(canConnect || keyOffered) },
+					{
+						disabled:
+							this.#loading ||
+							!(canConnect || keyOffered) ||
+							(straightToChatGpt && Boolean(openai?.starting || openai?.login)),
+					},
 				);
 		add.classList.add("connection-add");
 		add.dataset.focusKey = "add";
-		if (!accountWide) {
+		if (!accountWide && !straightToChatGpt) {
 			add.setAttribute("aria-expanded", String(this.#adding));
 			add.setAttribute("aria-controls", "connection-provider-picker");
 		}

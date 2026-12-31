@@ -389,7 +389,6 @@ insert into api_function_allowlist(signature, anon, authenticated, reason) value
 	('public.qorpera_revoke_runner(uuid)', true, true, 'member: auth.uid() + membership/ownership; anon only through the platform default'),
 	('public.qorpera_room_image_begin(uuid,uuid,text,bigint,text)', false, true, 'member: auth.uid() + membership/ownership'),
 	('public.qorpera_room_image_download(uuid,uuid,text)', false, true, 'member: auth.uid() + membership/ownership'),
-	('public.qorpera_rotate_runner_orchestrator_control(uuid,text,text,integer)', true, true, 'internal: auth.role() = service_role + token/capability hash; anon only through the platform default, authenticated only through the platform default'),
 	('public.qorpera_runner_broker_locked_job(uuid,text,uuid,text)', true, true, 'internal: runner broker: service_role or secret-broker session + runner session token + job lease token; anon only through the platform default, authenticated only through the platform default'),
 	('public.qorpera_runner_orchestrator_control_valid(uuid,text)', true, true, 'internal: auth.role() = service_role + token/capability hash; anon only through the platform default, authenticated only through the platform default'),
 	('public.qorpera_runtime_office_access_status(jsonb,uuid)', false, true, 'member: auth.uid() + membership/ownership'),

@@ -291,7 +291,7 @@ export interface HostingWorld {
 		slug?: string;
 		isPublic: boolean;
 		offlineMessage?: string | null;
-		password?: string;
+		liveDeploymentId?: string | null;
 		domains: SiteCustomDomain[];
 	} | null;
 	hostsDomain?: string;
@@ -333,7 +333,7 @@ export function fakeSiteHosting(world: Partial<HostingWorld> = {}) {
 								offlineMessage: now.entry.offlineMessage ?? null,
 								deploymentKind: "static" as const,
 								storageMode: "db" as const,
-								liveDeploymentId: null,
+								liveDeploymentId: now.entry.liveDeploymentId ?? null,
 								domains: now.entry.domains.map((domain) => ({ ...domain })),
 							},
 						],
@@ -404,7 +404,6 @@ export function fakeSiteHosting(world: Partial<HostingWorld> = {}) {
 				if (now.entry) {
 					now.entry.isPublic = change.access === "live";
 					now.entry.offlineMessage = change.access === "offline" ? change.message.trim() : null;
-					if (change.access === "password" && change.password) now.entry.password = change.password;
 				}
 				return {
 					siteId,
@@ -414,7 +413,6 @@ export function fakeSiteHosting(world: Partial<HostingWorld> = {}) {
 				};
 			},
 		),
-		password: vi.fn(async (_siteId: string, _signal?: AbortSignal) => now.entry?.password ?? "trail-gate-2026"),
 		removeDomain: vi.fn(async (domainId: string, _signal?: AbortSignal) => {
 			if (now.entry) now.entry.domains = now.entry.domains.filter((domain) => domain.id !== domainId);
 			return true;
