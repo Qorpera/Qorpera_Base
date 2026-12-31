@@ -8,15 +8,16 @@ When a login is refused, signed out or used up, check-ins stop. Its owner sees o
 
 - Only to the login's owner, at their account's confirmed address, in the language their app last had (English until
   the app has told it).
-- Refused: from the second time in a row on the login, whichever of its check-ins met it. Signed out: at
-  once. Used up: only when the reset is more than a day away.
+- Refused: from the second time in a row on the login, whichever of its check-ins met it: refusals of
+  several check-ins are added up when they are 30 minutes apart or more and the login has not worked since the first of
+  each. Signed out: at once. Used up: only when the reset is more than a day away.
 - At most one for each login a day. At most two for one trouble of a login (its kind, and the model when one is
   refused) since that login last worked or was signed in afresh, and never less than three days apart, also when it
   worked in between. Both the day and the three days run from a mail's last try.
 - "Worked" is a good run of the login. For a sign-out it is one in a company where it is signed out now, for a refused
   model one with that model: a login that works elsewhere all day does not begin the count again.
 - Nothing after "Leave them off" (or "Hide until one stops", until one stops), nothing once the login works again,
-  nothing about a refused model that has answered on the login after the check-in's last run, and nothing for a login no
+  nothing about a refused model that has answered on the login after it was last refused, and nothing for a login no
   check-in needs. This is as it stands when the mail is handed to `login-mail`, seconds before it is sent.
 
 The mail has the words of the line, the companies' names in the body only, and one link to the app. It changes

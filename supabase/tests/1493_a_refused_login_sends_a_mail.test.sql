@@ -54,6 +54,42 @@ begin
 	set local session_replication_role = origin;
 	return v_id;
 end $$;
+create function pg_temp.mail_run(p_automation uuid, p_code text default null) returns void language plpgsql as $$
+declare v_binding jsonb; v_answer text;
+begin
+	v_answer := pg_temp.crr_due(p_automation);
+	perform pg_temp.base_assert(v_answer = 'started', 'the other check-in starts: ' || v_answer);
+	v_binding := pg_temp.cwf_go(pg_temp.crr_waiting(p_automation));
+	if p_code is null then perform pg_temp.cwf_end(v_binding); return; end if;
+	update public.qorpera_runner_jobs set status = 'failed', finished_at = clock_timestamp(), lease_token_sha256 = null, lease_expires_at = null,
+		last_error = format('Native provider bridge request failed (422) [code=%s]', p_code) where run_id = (v_binding ->> 'runId')::uuid;
+end $$;
+create function pg_temp.mail_talk(p_model text, p_kind text) returns void language plpgsql as $$
+declare v_before timestamptz := public.qorpera_login_last(pg_temp.cwf_one(), true); v_run public.qorpera_execution_runs; v_binding jsonb;
+	v_staff uuid := extensions.gen_random_uuid();
+begin
+	perform pg_temp.clp_pick(pg_temp.clp_bob(), p_model);
+	if p_kind = 'room_delivery' then
+		v_binding := pg_temp.cwf_post(pg_temp.clp_bob(), 'Hello');
+	else
+		perform pg_temp.base_assert(pg_temp.cwf_defaults(p_model) = 'ok', 'the default');
+		perform pg_temp.base_commit(pg_temp.base_owner(), 'mail-hire', jsonb_build_array(pg_temp.base_hire('emil', v_staff, 'Emil')));
+		perform pg_temp.base_materialize();
+		select run.* into v_run from public.qorpera_execution_runs as run where run.staff_agent_id = v_staff;
+		v_binding := pg_temp.clp_start(v_run.id);
+		perform public.qorpera_send_native_agent_message((v_binding ->> 'leaseId')::uuid, (v_binding ->> 'runId')::uuid,
+			(v_binding ->> 'jobId')::uuid, (v_binding ->> 'runnerId')::uuid, (v_binding ->> 'assignmentId')::uuid,
+			(v_binding ->> 'credentialCapsuleId')::uuid, (v_binding ->> 'computeIdentityId')::uuid, v_binding ->> 'provider',
+			v_binding ->> 'nativeHarness', 'mail-first', 'On it.', 'progress');
+	end if;
+	v_run := pg_temp.cwf_run(v_binding);
+	perform pg_temp.base_assert(v_run.source_kind = p_kind and v_run.model_id = p_model
+		and pg_temp.clp_login_of(v_run.sponsor_binding_id) = pg_temp.cwf_one(), 'a conversation on the login: ' || to_jsonb(v_run)::text);
+	perform pg_temp.base_assert(exists (select 1 from public.qorpera_wake_occurrences where run_id = v_run.id and wake_kind <> 'routine'), 'it has a wake of its own');
+	perform pg_temp.cwf_end(v_binding);
+	perform pg_temp.base_assert(public.qorpera_login_last(pg_temp.cwf_one(), true) > coalesce(v_before, '-infinity'),
+		'and when it ends well the login has worked: ' || p_kind);
+end $$;
 create function pg_temp.mail_ended(p_ended boolean) returns void language plpgsql as $$
 begin
 	set local session_replication_role = replica;
@@ -251,21 +287,60 @@ begin
 end $$;
 rollback to savepoint cut_off;
 
+do $$
+begin
+	perform pg_temp.mail_finish(pg_temp.mail_claim() -> 0, 'Resend returned HTTP 503', true, true);
+	perform pg_temp.mail_later('11 minutes');
+	create or replace function public.qorpera_login_mail_news(p_user_id uuid)
+	returns table (login uuid, trouble text, model text, refusal text, companies uuid[], news jsonb)
+	language plpgsql stable security definer set search_path = '' as $f$ begin raise exception 'unreadable'; end $f$;
+	perform pg_temp.base_assert(pg_temp.mail_claim() = '[]', 'a mail whose logins cannot be read stops no other');
+	perform pg_temp.base_assert(not exists (select 1 from public.qorpera_login_mails where next_try_at is not null), 'and is left');
+end $$;
+rollback to savepoint cut_off;
+
 savepoint in_a_row;
 do $$
-declare v jsonb; v_login uuid := (pg_temp.say() #>> '{0,login}')::uuid;
+declare v jsonb; v_pulse uuid := (pg_temp.say_pulse()).id; v_other uuid; v_code text := 'NATIVE_CODEX_TURN_COMPLETION:PROVIDER_FAILED';
 begin
-	perform pg_temp.say_run(false); perform pg_temp.say_run(true);
-	perform pg_temp.mail_none('0', 'one refusal is not mailed');
-	perform pg_temp.mail_other(false);
-	perform pg_temp.base_assert(pg_temp.say() @> '[{"times":1}]', 'the line says what one check-in met');
-	insert into public.qorpera_login_outcomes(login, owner_user_id, refusal, at) values (v_login, pg_temp.clp_owner(), null, clock_timestamp());
-	insert into public.qorpera_login_outcomes(login, owner_user_id, refusal, at) values (v_login, pg_temp.clp_owner(), 'chatgpt', clock_timestamp());
-	perform pg_temp.base_assert(jsonb_array_length(pg_temp.say() #> '{0,checkIns}') = 2, 'two check-ins are refused');
-	perform pg_temp.mail_none('0', 'but the login worked in between');
-	delete from public.qorpera_login_outcomes where login = v_login and refusal is null and at = (select max(at) from public.qorpera_login_outcomes where login = v_login and refusal is null);
-	v := pg_temp.mail_one('0', 'two check-ins refused once each are two in a row on the login');
-	perform pg_temp.base_assert(v @> '{"times":2}', v::text);
+	perform pg_temp.say_run(false);
+	v_other := pg_temp.mail_other(true);
+	perform pg_temp.mail_run(v_pulse, v_code); perform pg_temp.mail_run(v_other, v_code);
+	perform pg_temp.base_assert(jsonb_array_length(pg_temp.say()) = 1 and jsonb_array_length(pg_temp.say() #> '{0,checkIns}') = 2
+		and pg_temp.say() @> '[{"times":1}]', 'the line says what one check-in met: ' || pg_temp.say()::text);
+	perform pg_temp.mail_none('0', 'two check-ins refused in the same minute are one fault');
+	perform pg_temp.mail_none('2 hours', 'and stay one');
+end $$;
+rollback to savepoint in_a_row;
+do $$
+declare v jsonb; v_pulse uuid := (pg_temp.say_pulse()).id; v_other uuid; v_code text := 'NATIVE_CODEX_TURN_COMPLETION:PROVIDER_FAILED';
+begin
+	perform pg_temp.say_run(false);
+	v_other := pg_temp.mail_other(true);
+	perform pg_temp.mail_run(v_pulse, v_code);
+	perform pg_temp.mail_none('40 minutes', 'one refusal is not mailed');
+	perform pg_temp.mail_run(v_other, v_code);
+	v := pg_temp.mail_one('0', 'two of them 40 minutes apart are two in a row on the login');
+	perform pg_temp.base_assert(v @> '{"times":2}' and pg_temp.say() @> '[{"times":1}]', v::text);
+end $$;
+rollback to savepoint in_a_row;
+do $$
+declare v_pulse uuid := (pg_temp.say_pulse()).id; v_other uuid; v_code text := 'NATIVE_CODEX_TURN_COMPLETION:PROVIDER_FAILED';
+begin
+	perform pg_temp.say_run(false);
+	v_other := pg_temp.mail_other(true);
+	perform pg_temp.mail_run(v_pulse, v_code);
+	perform pg_temp.mail_later('40 minutes');
+	perform pg_temp.mail_run(v_other);
+	perform pg_temp.mail_later('40 minutes');
+	perform pg_temp.mail_run(v_pulse, 'ANOTHER_REASON');
+	perform pg_temp.mail_later('40 minutes');
+	perform pg_temp.mail_run(v_other, v_code);
+	perform pg_temp.base_assert(jsonb_array_length(pg_temp.say() #> '{0,checkIns}') = 2, 'both are refused as the line sees it: ' || pg_temp.say()::text);
+	perform pg_temp.mail_none('0', 'but the login worked between the two, so they are not in a row');
+	perform pg_temp.mail_later('40 minutes');
+	perform pg_temp.mail_run(v_pulse, v_code);
+	perform pg_temp.base_assert(pg_temp.mail_one('0', 'the next one is the second') @> '{"times":2}', 'and what was before the login worked is not in the sum');
 end $$;
 rollback to savepoint in_a_row;
 
@@ -357,32 +432,25 @@ begin
 end $$;
 rollback to savepoint on_claude;
 do $$
-declare v_run uuid;
+declare v_kind text;
 begin
 	perform pg_temp.say_run(false);
 	perform pg_temp.crr_set((pg_temp.say_pulse()).id, true);
 	update public.qorpera_surface_automations set claude_model = 'claude-opus-5-6' where id = (pg_temp.say_pulse()).id;
-	perform pg_temp.say_run(false);
 	perform pg_temp.say_three('CLAUDE_MODEL_NOT_ALLOWED');
-	select run.id into v_run from public.qorpera_execution_runs as run join public.qorpera_wake_occurrences as wake on wake.run_id = run.id
-	join public.qorpera_runner_jobs as job on job.id = run.job_id and job.status = 'completed'
-	where wake.routine_id = (pg_temp.say_pulse()).routine_id and run.model_id = 'claude-opus-5-6' order by job.finished_at desc limit 1;
-	set local session_replication_role = replica;
-	delete from public.qorpera_wake_occurrences where run_id = v_run;
-	update public.qorpera_runner_jobs set finished_at = clock_timestamp() where run_id = v_run;
-	set local session_replication_role = origin;
-	insert into public.qorpera_login_outcomes(login, owner_user_id, refusal, at) values (pg_temp.cwf_one(), pg_temp.clp_owner(), null, clock_timestamp());
-	perform pg_temp.base_assert(pg_temp.say() @> '[{"trouble":"refused","model":"claude-opus-5-6"}]', 'the check-in is still stopped: ' || pg_temp.say()::text);
-	perform pg_temp.mail_none('0', 'but the model has answered elsewhere on the login since, so the mail would not be true');
-	set local session_replication_role = replica;
-	update public.qorpera_execution_runs set model_id = 'claude-opus-5-5' where id = v_run;
-	set local session_replication_role = origin;
+	foreach v_kind in array array['room_delivery', 'session_turn'] loop
+		begin
+			perform pg_temp.mail_talk('claude-opus-5-6', v_kind);
+			perform pg_temp.base_assert(pg_temp.say() @> '[{"trouble":"refused","model":"claude-opus-5-6"}]', 'the check-in is still stopped: ' || pg_temp.say()::text);
+			perform pg_temp.mail_none('0', 'but the model has answered in a conversation since, so the mail would not be true: ' || v_kind);
+			raise exception 'mail-undo';
+		exception when raise_exception then if sqlerrm <> 'mail-undo' then raise; end if;
+		end;
+	end loop;
+	perform pg_temp.mail_talk('claude-fable-5-2', 'room_delivery');
 	perform pg_temp.mail_one('0', 'another model that answers says nothing about it');
 	perform pg_temp.mail_one('73 hours', 'the second');
-	set local session_replication_role = replica;
-	update public.qorpera_runner_jobs set finished_at = clock_timestamp() where run_id = v_run;
-	set local session_replication_role = origin;
-	insert into public.qorpera_login_outcomes(login, owner_user_id, refusal, at) values (pg_temp.cwf_one(), pg_temp.clp_owner(), null, clock_timestamp());
+	perform pg_temp.mail_talk('claude-fable-5-2', 'session_turn');
 	perform pg_temp.mail_none('4 days', 'and does not begin it afresh');
 end $$;
 rollback to savepoint on_claude;

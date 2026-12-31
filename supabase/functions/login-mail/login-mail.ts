@@ -6,6 +6,7 @@ const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const TROUBLES = ["refused", "used_up", "signed_out"] as const;
 const NAMES_SHOWN = 10;
 const LOOKS_LIKE_AN_ADDRESS = /[@\u3002]|:\/\/|www\.|[\p{L}\p{N}]\.[\p{L}\p{N}]{2,}|\d+(?:\.\d+){3}/iu;
+const TURNS_THE_TEXT = /[\u202a-\u202e\u2066-\u2069]/g;
 
 export type MailLanguage = "en" | "da";
 export interface LoginMailLease {
@@ -117,11 +118,18 @@ function uuid(value: unknown): string {
 	if (typeof value !== "string" || !UUID_PATTERN.test(value)) throw new Error("Invalid login mail id");
 	return value;
 }
+function nameShown(value: string, maximum?: number): string {
+	return shownName(value.replace(TURNS_THE_TEXT, ""), maximum);
+}
+function hasNoAddress(name: string): boolean {
+	const seen = name.normalize("NFKC").replace(/[\p{Cf}\p{DI}]/gu, "").trim();
+	return seen !== "" && !LOOKS_LIKE_AN_ADDRESS.test(seen);
+}
 function names(value: unknown): readonly string[] {
 	if (!Array.isArray(value) || value.length > 1000) throw new Error("Invalid company names");
 	return value.map((name) => {
 		if (typeof name !== "string" || !name.trim()) throw new Error("Invalid company name");
-		return shownName(name);
+		return nameShown(name);
 	});
 }
 function timeZone(value: unknown): string {
@@ -163,7 +171,7 @@ function loginMailJob(value: unknown): LoginMailJob {
 		timeZone: timeZone(raw.time_zone),
 		provider: raw.provider === "chatgpt" ? "ChatGPT" : "Claude",
 		key: raw.kind === "api_key",
-		account: typeof raw.account === "string" && raw.account.trim() ? shownName(raw.account, 320) : null,
+		account: typeof raw.account === "string" && raw.account.trim() ? nameShown(raw.account, 320) : null,
 		trouble,
 		refusal: typeof raw.refusal === "string" ? raw.refusal : null,
 		model: typeof raw.model === "string" ? modelName(raw.model) : null,
@@ -201,9 +209,7 @@ export function parseLoginMails(value: unknown): {
 function sentences(job: LoginMailJob): { readonly first: string; readonly rest: string } {
 	const say = WORDS[job.language];
 	const listed = (all: readonly string[], words: (names: string) => string): string | false => {
-		const shown = all
-			.filter((name) => !LOOKS_LIKE_AN_ADDRESS.test(name.normalize("NFKC").replace(/[\p{Cf}\p{DI}]/gu, "")))
-			.slice(0, NAMES_SHOWN);
+		const shown = all.filter(hasNoAddress).slice(0, NAMES_SHOWN);
 		if (shown.length === 0) return false;
 		const joined = shown.join(", ");
 		return words(all.length > shown.length ? say.more(joined, all.length - shown.length) : joined);

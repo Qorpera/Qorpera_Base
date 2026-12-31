@@ -92,9 +92,13 @@ describe("the names in it", () => {
 		}
 		assert.match(mail({ stopped: ["Dekk A/S", "J. Holm & Co.", "No. 5"] }).text, /Stopped: Dekk A\/S, J\. Holm & Co\., No\. 5\./);
 	});
-	it("carry nothing that is not seen, and are each counted when two are alike", () => {
-		const { text } = mail({ stopped: ["Ho\u200blm\u202e", "Holm", "Kr\u00adea 👨\u200d👩\u200d👧"], next: [] });
-		assert.ok(text.startsWith("3 companies have stopped") && text.includes("Stopped: Holm, Holm, Krea 👨\u200d👩\u200d👧."), text);
+	it("cannot turn the mail's own text around, and are each counted when two are alike", () => {
+		const { text } = mail({ stopped: ["Holm\u202e", "\u2067Holm\u2069", "\u202a\u202c"], next: [] });
+		assert.ok(text.startsWith("3 companies have stopped") && text.includes("Stopped: Holm, Holm and 1 more."), text);
+	});
+	it("are otherwise as they are written", () => {
+		const written = ["کاوش\u200cگران", "ශ්\u200dරී", "\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f} Tea", "👨\u200d👩\u200d👧 Leg", "שלום\u200f 5"];
+		assert.ok(mail({ stopped: written, next: [] }).text.includes(`Stopped: ${written.join(", ")}.`));
 	});
 	it("come after the tense the app uses", () => {
 		assert.equal(mail({ stopped: [] }).subject, "ChatGPT refused your login");

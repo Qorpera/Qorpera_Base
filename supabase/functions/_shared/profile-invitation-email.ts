@@ -114,12 +114,11 @@ const EXPIRY_DATE_FORMAT = new Intl.DateTimeFormat("en", {
 	timeZone: "UTC",
 });
 
-// WHY: a joiner between two pictures makes one emoji of them; any other format character or direction mark only hides in a name.
-const UNSEEN = /(?!(?<=[\p{Extended_Pictographic}\p{Emoji_Modifier}\ufe0f])\u200d(?=\p{Extended_Pictographic}))\p{Cf}/gu;
-
 export function shownName(value: string, maximum = SHOWN_NAME_LENGTH): string {
-	const seen = value.replace(UNSEEN, "").replace(/\s+/g, " ").trim() || "…";
-	const segments = Array.from(GRAPHEME_SEGMENTER.segment(seen), (part) => part.segment);
+	const segments = Array.from(
+		GRAPHEME_SEGMENTER.segment(value.replace(/\s+/g, " ").trim()),
+		(part) => part.segment,
+	);
 	if (segments.length <= maximum) return segments.join("");
 	const cut = segments.slice(0, maximum - 1).join("");
 	const lastSpace = cut.lastIndexOf(" ");

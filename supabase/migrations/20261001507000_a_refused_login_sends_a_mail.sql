@@ -64,7 +64,8 @@ end $$;
 
 create function public.qorpera_login_worked_since(p_user_id uuid, p_login uuid, p_model text, p_companies uuid[], p_since timestamptz)
 returns boolean language sql stable security definer set search_path = '' as $$
-	-- WHY: every good run leaves its time on its login, so the runs are read only for a login that has had one since.
+	-- WHY: a run of any kind has a wake (20260928249000:836 lets none act without), and its end leaves the login's time
+	-- (20261001506000), so the runs are read only for a login that has had a good one since.
 	select case when public.qorpera_login_signed_in_at(p_login) > p_since then true
 		when coalesce(public.qorpera_login_last(p_login, true) > p_since, false) then exists (
 			select 1 from public.qorpera_provider_connections as connection
@@ -81,22 +82,28 @@ create function public.qorpera_login_mail_news(p_user_id uuid)
 returns table (login uuid, trouble text, model text, refusal text, companies uuid[], news jsonb)
 language sql stable security definer set search_path = '' as $$
 	with rows as materialized (
-		select told.*, ended.at as refused_at from public.qorpera_login_troubles(p_user_id) as told
-		left join lateral (select max(job.finished_at) as at from public.qorpera_surface_automations as automation
-			join public.qorpera_wake_occurrences as wake on wake.routine_id = automation.routine_id
-			join public.qorpera_execution_runs as run on run.id = wake.run_id
-			join public.qorpera_runner_jobs as job on job.id = run.job_id
-			where automation.id = told.automation_id) as ended on told.trouble = 'refused'
+		select told.*, streak.last_at, case when streak.last_at is null then false
+				when told.model is not null then not public.qorpera_login_worked_since(p_user_id, told.login, told.model, null, streak.first_at)
+				else streak.first_at > coalesce(public.qorpera_login_proved_at(told.login), '-infinity') end as adds, streak.first_at
+		from public.qorpera_login_troubles(p_user_id) as told
+		left join lateral (select ended.first_at, ended.finished_at as last_at from (
+				select run.id, job.finished_at, routine.provider_refused_since as first_at from public.qorpera_surface_automations as automation
+				join public.qorpera_cloud_routines as routine on routine.id = automation.routine_id
+				join public.qorpera_wake_occurrences as wake on wake.routine_id = routine.id
+				join public.qorpera_execution_runs as run on run.id = wake.run_id
+				join public.qorpera_runner_jobs as job on job.id = run.job_id and job.status = 'failed'
+				where automation.id = told.automation_id order by job.finished_at desc offset 0) as ended
+			where public.qorpera_run_provider_refusal(ended.id) is not null limit 1) as streak on told.trouble = 'refused'
 		where told.trouble in ('signed_out', 'used_up', 'refused')
-			and (told.model is null or ended.at is null
-				or not public.qorpera_login_worked_since(p_user_id, told.login, told.model, null, ended.at))
+			and (told.model is null or streak.last_at is null
+				or not public.qorpera_login_worked_since(p_user_id, told.login, told.model, null, streak.last_at))
 	), logins as (
 		select rows.login, (array_agg(rows.connection_id order by rows.stopped desc, rows.automation_id))[1] as connection_id,
 			rows.trouble, rows.model, array_agg(distinct rows.profile_id) as companies,
 			(array_agg(rows.refusal order by rows.times desc nulls last))[1] as refusal, max(rows.until) as until,
-			-- WHY: refused in a row on the login, whichever check-in it was; one check-in alone may have been so before the login last worked.
-			greatest(max(rows.times), sum(rows.times) filter (where rows.model is not null or rows.refused_at is null
-				or rows.refused_at > coalesce(public.qorpera_login_proved_at(rows.login), '-infinity'))) as times,
+			-- WHY: check-ins of one login start together, so what one short fault did to several of them is one refusal, not two.
+			greatest(max(rows.times), case when max(rows.last_at) filter (where rows.adds) - min(rows.first_at) filter (where rows.adds)
+				>= interval '30 minutes' then sum(rows.times) filter (where rows.adds) end) as times,
 			bool_or(rows.stopped) as stopped, min(rows.mark) filter (where not rows.stopped) as next_mark,
 			(select company.time_zone from public.qorpera_profiles as company where company.id = (array_agg(rows.profile_id
 				order by rows.stopped desc, rows.automation_id))[1]) as time_zone
@@ -190,16 +197,21 @@ begin
 		order by mail.next_try_at, mail.id limit p_limit
 	loop
 		exit when clock_timestamp() >= v_until;
-		select due.news into v_own from auth.users as account
-		cross join lateral public.qorpera_login_mail_news(account.id) as due
-		where account.id = v_mail.user_id and account.email_confirmed_at is not null and btrim(account.email) <> ''
-			and due.trouble = v_mail.trouble and due.model is not distinct from v_mail.model
-			and due.login = coalesce(public.qorpera_claude_login_now(v_mail.login), v_mail.login);
-		update public.qorpera_login_mails set tries = tries + case when v_own is null then 0 else 1 end,
-			tried_at = case when v_own is null then tried_at else clock_timestamp() end,
-			lease_id = case when v_own is null then lease_id else p_lease_id end, next_try_at = case when v_own is not null then clock_timestamp() + interval '5 minutes' end
-		where id = v_mail.id;
-		if v_own is not null then v_jobs := v_jobs || jsonb_build_array(public.qorpera_login_mail_job(v_mail.id, v_own)); end if;
+		begin
+			select due.news into v_own from auth.users as account
+			cross join lateral public.qorpera_login_mail_news(account.id) as due
+			where account.id = v_mail.user_id and account.email_confirmed_at is not null and btrim(account.email) <> ''
+				and due.trouble = v_mail.trouble and due.model is not distinct from v_mail.model
+				and due.login = coalesce(public.qorpera_claude_login_now(v_mail.login), v_mail.login);
+			update public.qorpera_login_mails set tries = tries + case when v_own is null then 0 else 1 end,
+				tried_at = case when v_own is null then tried_at else clock_timestamp() end,
+				lease_id = case when v_own is null then lease_id else p_lease_id end, next_try_at = case when v_own is not null then clock_timestamp() + interval '5 minutes' end
+			where id = v_mail.id;
+			if v_own is not null then v_jobs := v_jobs || jsonb_build_array(public.qorpera_login_mail_job(v_mail.id, v_own)); end if;
+		exception when others then
+			raise warning '20261001507000: the mail % was not looked at again: % (%)', v_mail.id, sqlerrm, sqlstate;
+			update public.qorpera_login_mails set next_try_at = null where id = v_mail.id;
+		end;
 	end loop;
 	for v_owner in select * from public.qorpera_login_mail_owners() loop
 		exit when jsonb_array_length(v_jobs) >= p_limit or clock_timestamp() >= v_until;
