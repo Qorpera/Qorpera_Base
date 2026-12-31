@@ -24,7 +24,7 @@ select ('14940000-0000-4000-8000-0000000001' || lpad(n::text, 2, '0'))::uuid, '1
 	extensions.gen_random_uuid(), 'agent_turn', 'agent_turn', '{}', '14940000-0000-4000-8000-000000000001', case when n <= 2 then 'failed' else 'completed' end,
 	('14940000-0000-4000-8000-0000000002' || lpad(n::text, 2, '0'))::uuid, '2026-12-31T12:00:00Z'::timestamptz + n * interval '1 minute',
 	case when n <= 2 then 'It failed [code=NATIVE_CODEX_TURN_COMPLETION:PROVIDER_FAILED]' end, case when n > 2 then '{}'::jsonb end
-from generate_series(1, 4) as n;
+from generate_series(1, 6) as n;
 insert into public.qorpera_execution_runs(id, profile_id, environment_id, source_kind, source_id, job_id, substrate_version_id, company_snapshot_id,
 	staff_agent_id, staff_version, sponsor_binding_id, sponsor_version, required_capability, job_type, payload_sha256, transcript_start_sequence,
 	created_by_user_id, requested_by_user_id, model_provider, model_id, model_selection, audience_kind, runtime_bundle_id, runtime_bundle_sha256, input_ids)
@@ -107,6 +107,17 @@ begin
 end $$;
 select pg_temp.ao_is(public.qorpera_login_last('14940000-0000-4000-8000-000000000020', false) = '2026-12-31T12:02:00Z'
 	and public.qorpera_login_last('14940000-0000-4000-8000-000000000020', true) = '2026-12-31T12:04:00Z', 'and neither is lost');
+do $$
+begin
+	perform dblink_exec('ao_well', 'begin');
+	perform dblink_exec('ao_well', 'update public.qorpera_wake_occurrences set status = ''completed'', finished_at = clock_timestamp()
+		where run_id = ''14940000-0000-4000-8000-000000000206''');
+	perform pg_temp.ao_ends('ao_refused', 5, 'completed');
+	perform pg_temp.ao_is(pg_temp.ao_done('ao_refused'), 'a good run does not wait for another good run that has yet to commit');
+	perform dblink_exec('ao_well', 'commit');
+end $$;
+select pg_temp.ao_is(public.qorpera_login_last('14940000-0000-4000-8000-000000000020', true) = '2026-12-31T12:06:00Z',
+	'and the later one counts, though it was written last');
 
 select dblink_disconnect(name) from unnest(array['ao_press', 'ao_refused', 'ao_well']) as name;
 set session_replication_role = replica;

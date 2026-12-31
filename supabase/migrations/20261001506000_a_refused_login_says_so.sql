@@ -244,7 +244,7 @@ begin
 		automation_id := v_row.id; profile_id := v_row.profile_id; company := v_row.company; title := v_row.title;
 		login := null; connection_id := null; trouble := null; refusal := null; model := null; times := null; until := null; mark := null; stopped := false;
 		if not v_row.enabled then
-			stopped := true; mark := 'refused:' || extract(epoch from v_row.provider_refused_since);
+			stopped := true;
 			select connection.id into connection_id from public.qorpera_provider_connections as connection
 			where connection.id = v_row.provider_refused_connection_id and connection.owner_user_id = p_user_id;
 			if connection_id is null then trouble := 'no_login'; mark := 'no_login'; return next; continue; end if;
@@ -252,6 +252,7 @@ begin
 			select * into v_refusal from public.qorpera_check_in_refusal(v_row.itself, login);
 			trouble := case when v_refusal.stands then 'refused' else 'works_again' end;
 			refusal := v_refusal.refusal; model := v_refusal.model; times := v_row.provider_refusals;
+			mark := concat_ws(':', trouble, model, extract(epoch from v_row.provider_refused_since));
 			return next;
 			continue;
 		end if;
@@ -304,7 +305,7 @@ begin
 			select * into v_refusal from public.qorpera_check_in_refusal(v_row.itself, login);
 			if v_refusal.stands then
 				trouble := 'refused'; refusal := v_refusal.refusal; model := v_refusal.model; times := v_row.provider_refusals;
-				mark := 'refused:' || extract(epoch from v_row.provider_refused_since);
+				mark := concat_ws(':', trouble, model, extract(epoch from v_row.provider_refused_since));
 			end if;
 		elsif trouble = 'used_up' then
 			mark := 'used_up:' || coalesce(date_trunc('hour', until)::text, 'open');

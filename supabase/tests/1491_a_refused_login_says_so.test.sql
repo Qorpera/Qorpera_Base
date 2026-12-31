@@ -307,6 +307,21 @@ end $$;
 rollback to savepoint a_model;
 
 
+do $$
+declare v jsonb; v_one uuid := pg_temp.cwf_one();
+begin
+	perform pg_temp.crr_set((pg_temp.say_pulse()).id, true);
+	update public.qorpera_wake_occurrences set status = 'cancelled', finished_at = clock_timestamp() where status = 'queued';
+	update public.qorpera_surface_automations set claude_model = 'claude-opus-5-6' where id = (pg_temp.say_pulse()).id;
+	perform pg_temp.say_run(true, 'CLAUDE_ORGANISATION_SETTINGS');
+	perform pg_temp.say_leave(v_one);
+	perform pg_temp.base_assert(pg_temp.say() = '[]', 'the refusal of the login is hidden: ' || pg_temp.say()::text);
+	perform pg_temp.say_run(true, 'CLAUDE_MODEL_NOT_ALLOWED');
+	v := pg_temp.say();
+	perform pg_temp.base_assert(v @> '[{"trouble":"refused","model":"claude-opus-5-6"}]', 'which hides no refusal of a model: ' || v::text);
+end $$;
+rollback to savepoint a_model;
+
 savepoint any_order;
 do $$
 declare v_good uuid; v_bad uuid; v_login uuid; v jsonb;
