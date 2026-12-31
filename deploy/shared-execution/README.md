@@ -219,6 +219,9 @@ last week, parked warm hosts included. The fresh-VM path stays on every node as 
     until it is revoked. There is no function for that: the coordinator sets its `status` to `revoked` in
     `qorpera_runner_orchestrators` by hand. A revoked id can never be registered again, so the next
     attempt needs a new id.
+  - revoke the row the same way at once when a node is lost, stolen, sold or sent away: its dispatcher's
+    last control key can be renewed for 30 days after it ends (`20261001501000`), so it lets whoever holds
+    the disk in for up to 37 days;
   - the staged `QORPERA_SHARED_EXECUTION_HOST_ID` must equal `EXEC_VM`, so a staging folder
     copied from another node is refused;
 
