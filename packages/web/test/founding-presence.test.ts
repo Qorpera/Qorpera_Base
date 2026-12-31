@@ -66,6 +66,7 @@ class Hub {
 	readonly sent: { event: string; payload: unknown }[] = [];
 	readonly calls: { name: string; args: Record<string, unknown> }[] = [];
 	refuseJoin = false;
+	lookup: Promise<void> | undefined;
 	/** A cloud without the calls answers every one as missing. */
 	missing = false;
 	syncAll() {
@@ -85,13 +86,15 @@ class Hub {
 				this.devices.set(client, { userId, publicKey: String(args.p_public_key) });
 				return { client_id: client, user_id: userId, public_key: args.p_public_key };
 			}
-			if (name === "qorpera_list_founding_presence")
+			if (name === "qorpera_list_founding_presence") {
+				await this.lookup;
 				return (args.p_client_ids as string[]).flatMap((client) => {
 					const device = this.devices.get(client);
 					return device && this.seats.has(device.userId)
 						? [{ client_id: client, user_id: device.userId, public_key: device.publicKey }]
 						: [];
 				});
+			}
 			if (name === "qorpera_unregister_founding_presence") {
 				if (this.devices.get(String(args.p_client_id))?.userId === userId)
 					this.devices.delete(String(args.p_client_id));
@@ -318,6 +321,70 @@ describe("a founding table's live presence", () => {
 			letGo();
 			checks.mockRestore();
 		}
+	});
+
+	async function boIsLookedUpAgain() {
+		const hub = new Hub();
+		const annaTab = open(hub, anna);
+		const boTab = open(hub, bo);
+		await until(() => last(annaTab.tabs)?.length === 1 && last(boTab.tabs)?.length === 1, "both tabs");
+		await settle();
+		const boClient = last(annaTab.tabs)![0]!.clientId;
+		const asked = () =>
+			hub.calls.filter(
+				({ name, args }) =>
+					name === "qorpera_list_founding_presence" && (args.p_client_ids as string[]).includes(boClient),
+			).length;
+		const before = asked();
+		vi.setSystemTime(Date.now() + 61_000);
+		const send = async (messages: readonly [FoundingLive["field"], string][]) => {
+			const total = hub.sent.length + messages.length;
+			for (const [field, text] of messages) boTab.handle.sendLive(field, text, null, true, true);
+			await until(() => hub.sent.length === total, "Bo's words to be sent");
+		};
+		return { hub, annaTab, send, lookups: () => asked() - before };
+	}
+	const drafts = Array.from({ length: 60 }, (_, at): ["vision", string] => ["vision", `v${at + 1}`]);
+
+	it("asks a slow cloud once for all that waits, then tells only each box's newest words", async () => {
+		const { hub, annaTab, send, lookups } = await boIsLookedUpAgain();
+		let answer = (): void => {};
+		hub.lookup = new Promise((resolve) => {
+			answer = resolve;
+		});
+		await send([["name", "Bakery"], ...drafts, ["role", "Design"]]);
+		const genuine = hub.sent.find(({ payload }) => (payload as FoundingLive).text === "v60")!.payload;
+		const forged = { ...(genuine as Record<string, unknown>), sequence: 9_000, text: "forged" };
+		for (const channel of hub.channels) channel.live?.({ payload: forged });
+		await settle();
+		expect(annaTab.lives).toEqual([]);
+		answer();
+		await until(() => annaTab.lives.length >= 3, "every box's newest words");
+		await settle();
+		expect(annaTab.lives.map((live) => [live.field, live.text])).toEqual([
+			["name", "Bakery"],
+			["vision", "v60"],
+			["role", "Design"],
+		]);
+		expect(lookups()).toBe(1);
+	});
+
+	it("drops what waited for a lookup that failed, and asks again only for the next words", async () => {
+		const { hub, annaTab, send, lookups } = await boIsLookedUpAgain();
+		let fail = (): void => {};
+		hub.lookup = new Promise((_, reject) => {
+			fail = () => reject(new Error("The database did not answer"));
+		});
+		await send([["name", "Bakery"], ...drafts]);
+		fail();
+		await settle();
+		expect(lookups()).toBe(1);
+		hub.lookup = undefined;
+		await send([["vision", "after"]]);
+		await until(() => annaTab.lives.length > 0, "the next words");
+		await settle();
+		expect(annaTab.lives.map((live) => live.text)).toEqual(["after"]);
+		expect(lookups()).toBe(2);
 	});
 
 	it("says a cloud without table presence is unavailable, and does not try again", async () => {

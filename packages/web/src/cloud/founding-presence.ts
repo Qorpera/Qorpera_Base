@@ -42,6 +42,7 @@ export const FOUNDING_LIVE_MAX_UNITS = 5000;
 const IDENTITY_TTL_MS = 60_000;
 const MAX_TRACKED_CLIENTS = 512;
 const MAX_REPLAY_GUARD_CLIENTS = 4_096;
+const MAX_WAITING_FRAMES = 32;
 
 function capMap<K, V>(map: Map<K, V>, max: number): void {
 	while (map.size > max) {
@@ -77,6 +78,17 @@ function signedBytes(
 	return new TextEncoder().encode(
 		JSON.stringify(["qorpera.founding-presence/v1", profileId, clientId, sequence, kind, ...body]),
 	);
+}
+
+interface LiveFrame {
+	source: RealtimeChannel;
+	number: number;
+	field: FoundingField;
+	text: string;
+	caret: number | null;
+	typing: boolean;
+	own: boolean;
+	signature: string;
 }
 
 interface Identity {
@@ -122,7 +134,7 @@ export function joinFoundingPresence(
 	const lookups = new Map<string, Promise<Identity | undefined>>();
 	const lastState = new Map<string, number>();
 	const lastLive = new Map<string, number>();
-	const inbound = new Map<string, Promise<void>>();
+	const waiting = new Map<string, LiveFrame[]>();
 	const lifetime = new AbortController();
 	let reported = "";
 
@@ -153,6 +165,7 @@ export function joinFoundingPresence(
 		lookups.clear();
 		lastState.clear();
 		lastLive.clear();
+		waiting.clear();
 		report([]);
 		listener.health(health);
 	};
@@ -322,6 +335,39 @@ export function joinFoundingPresence(
 			});
 	};
 
+	const fresh = (remote: string, frame: LiveFrame): boolean =>
+		frame.source === channel && !stopped && frame.number > (lastLive.get(remote) ?? 0);
+
+	const tellNewest = async (remote: string, person: Identity, frames: readonly LiveFrame[]): Promise<void> => {
+		const newest = new Map<FoundingField, LiveFrame>();
+		for (const frame of [...frames].sort((a, b) => b.number - a.number)) {
+			if (newest.has(frame.field) || !fresh(remote, frame)) continue;
+			const { number, field: at, text, caret, typing, own, signature } = frame;
+			const bytes = signedBytes(profileId, remote, number, "live", [at, text, caret, typing, own]);
+			if (await PresenceSignatures.verify(person.publicKey, bytes, signature).catch(() => false))
+				newest.set(at, frame);
+		}
+		for (const frame of [...newest.values()].reverse()) {
+			if (!fresh(remote, frame)) continue;
+			lastLive.set(remote, frame.number);
+			capMap(lastLive, MAX_REPLAY_GUARD_CLIENTS);
+			const { field: at, text, caret, typing, own } = frame;
+			listener.live({ clientId: remote, userId: person.userId, field: at, text, caret, typing, own });
+		}
+	};
+
+	const takeWaiting = async (remote: string): Promise<void> => {
+		while (waiting.get(remote)?.some((frame) => fresh(remote, frame))) {
+			const person = await resolve([remote]).then(
+				(who) => who.get(remote),
+				() => undefined,
+			);
+			const frames = waiting.get(remote)?.splice(0) ?? [];
+			if (person) await tellNewest(remote, person, frames).catch(() => undefined);
+		}
+		waiting.delete(remote);
+	};
+
 	const received = (source: RealtimeChannel, payload: unknown): void => {
 		if (source !== channel || stopped || !payload || typeof payload !== "object" || Array.isArray(payload)) return;
 		const data = payload as Record<string, unknown>;
@@ -351,22 +397,19 @@ export function joinFoundingPresence(
 			typeof signature !== "string"
 		)
 			return;
-		const turn = (inbound.get(remote) ?? Promise.resolve())
-			.then(async () => {
-				const person = (await resolve([remote])).get(remote);
-				if (!person || number <= (lastLive.get(remote) ?? 0)) return;
-				const bytes = signedBytes(profileId, remote, number, "live", [at, text, caret, typing, own]);
-				if (!(await PresenceSignatures.verify(person.publicKey, bytes, signature))) return;
-				if (source !== channel || stopped || number <= (lastLive.get(remote) ?? 0)) return;
-				lastLive.set(remote, number);
-				capMap(lastLive, MAX_REPLAY_GUARD_CLIENTS);
-				listener.live({ clientId: remote, userId: person.userId, field: at, text, caret, typing, own });
-			})
-			.catch(() => undefined)
-			.finally(() => {
-				if (inbound.get(remote) === turn) inbound.delete(remote);
-			});
-		inbound.set(remote, turn);
+		const frame = { source, number, field: at, text, caret, typing, own, signature };
+		const queued = waiting.get(remote);
+		if (!queued) {
+			waiting.set(remote, [frame]);
+			void takeWaiting(remote);
+			return;
+		}
+		queued.push(frame);
+		if (queued.length > MAX_WAITING_FRAMES)
+			queued.splice(
+				queued.findIndex((old, index) => queued.slice(index + 1).some((later) => later.field === old.field)),
+				1,
+			);
 	};
 
 	const retry = (failed: RealtimeChannel | undefined): void => {
