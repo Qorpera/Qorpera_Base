@@ -211,6 +211,24 @@ describe("what the agent and the record are told", () => {
 		expect(pageCheckSummary({ state: "not_committed", folder: "dist" }, null, "checks_only")?.status).toBe("failed");
 	});
 
+	it("says that nobody opened the page when no browser started, and holds nothing back", async () => {
+		const report = decodePageCheckOutput('QORPERA_PAGE_CHECK:{"state":"no_browser"}')!;
+		expect(pageCheckReturn(report, headSha)).toBeNull();
+		expect(pageCheckSummary(report, null, "none")).toEqual({
+			status: "skipped",
+			summary: "No browser started here, so Qorpera has not opened the page.",
+			commands: [{ name: PAGE_CHECK_NAME, status: "skipped" }],
+		});
+		expect(pageCheckSummary(report, { status: "passed", summary: "Built." }, "critic")).toMatchObject({
+			status: "passed",
+			summary: "Built. No browser started here, so Qorpera has not opened the page.",
+		});
+		expect(pageCheckSummary(report, null, "checks_only")).toBeNull();
+		const record = vi.fn(async () => undefined);
+		expect(await createFinishPageGate({ look: async () => report, record })("1", "k", context)).toBeNull();
+		expect(record).toHaveBeenCalledWith(report, context);
+	});
+
 	it("takes nothing from output that is not the check's own", () => {
 		expect(decodePageCheckOutput("")).toBeNull();
 		expect(decodePageCheckOutput("QORPERA_PAGE_CHECK:{")).toBeNull();
@@ -255,6 +273,15 @@ describe("what the agent and the record are told", () => {
 		expect(record).toHaveBeenCalledWith(opened([]), context);
 	});
 
+	it("asks for a build once for each commit, so an agent that cannot build is not held", async () => {
+		const look = vi.fn(
+			async () => ({ state: "not_built", folder: "dist", run: "npm run build", newer: "" }) as const,
+		);
+		const gate = createFinishPageGate({ look, record: vi.fn(async () => undefined) });
+		expect(await gate("1", "k", context)).toContain("npm run build");
+		expect(await gate("1", "k2", context)).toBeNull();
+	});
+
 	it("holds nothing back when the page could not be looked at", async () => {
 		const record = vi.fn(async () => undefined);
 		expect(await createFinishPageGate({ look: async () => null, record })("1", "k", context)).toBeNull();
@@ -262,7 +289,7 @@ describe("what the agent and the record are told", () => {
 	});
 });
 
-describe.skipIf(!chromium)("the page in a real browser", { timeout: 60_000 }, () => {
+describe.skipIf(!chromium)("the page in a real browser", { timeout: 120_000 }, () => {
 	const texts = async (files: Record<string, string>, subpath?: string) => {
 		const f = await repository();
 		const report = decodePageCheckOutput(await f.look(await f.commit(files), subpath)) as OpenedPageReport;
@@ -441,5 +468,77 @@ describe.skipIf(!chromium)("the page in a real browser", { timeout: 60_000 }, ()
 				'<!doctype html><meta name="viewport" content="width=device-width"><style>body{background:linear-gradient(red,blue);height:90vh}</style>',
 		});
 		expect(picture.texts).toEqual([]);
+	});
+
+	it("tells a page that never answers, looks at the others, and ends in time", async () => {
+		const started = Date.now();
+		const { texts: found, pages } = await texts({
+			"index.html": page('<a href="/stuck">Stuck</a><a href="/about">About</a>'),
+			"stuck.html": page("<script>for(;;);</script>"),
+			"about.html": page('<a href="/gone">Gone</a>'),
+		});
+		expect(pages).toEqual(["/", "/stuck", "/about"]);
+		expect(found).toEqual([
+			expect.stringContaining("The page stops answering"),
+			'The link "Gone" goes to /gone, which is not on the website.',
+		]);
+		expect(Date.now() - started).toBeLessThan(55_000);
+	});
+
+	it("does not blame a page for a script elsewhere that never comes, or for the answers given here", async () => {
+		const silent = createServer((request, response) => {
+			if (!request.url?.startsWith("/never")) response.end("{}");
+		});
+		await new Promise<void>((done) => silent.listen(0, "127.0.0.1", done));
+		const address = `http://127.0.0.1:${(silent.address() as AddressInfo).port}`;
+		try {
+			const waiting = await texts({
+				"index.html": page(`<button>Open</button><script async src="${address}/never.js"></script>`),
+			});
+			expect(waiting.texts).toEqual([]);
+			const asks = await texts({
+				"index.html": page(
+					`<script>fetch("${address}/graphql",{method:"POST",body:"{}"}).then((r)=>r.json()).then((r)=>r.data.items.length)</script>`,
+				),
+			});
+			expect(asks.texts).toEqual([]);
+		} finally {
+			silent.closeAllConnections();
+			silent.close();
+		}
+	});
+
+	it("knows a tool, a slow answer and a next step from a form that lies", async () => {
+		const post = 'await fetch("https://api.cups.invalid/x",{method:"POST",body:"{}"})';
+		const pause = "await new Promise((done)=>setTimeout(done,1200))";
+		const only = (field: string, body: string) =>
+			page(
+				`<form id="f">${field}<button>Go</button></form><p id="note"></p><script>f.onsubmit=async(e)=>{e.preventDefault();${body}}</script>`,
+			);
+		const area = '<textarea name="words" required></textarea>';
+		const email = '<input name="email" type="email" required>';
+		for (const honest of [
+			only(area, 'note.textContent=f.words.value.split(" ").length+" words"'),
+			only(email, `const r=${post};${pause};note.textContent=r.ok?"Thank you":"Not sent"`),
+			only(email, `note.textContent="Wait";const r=${post};${pause};note.textContent=r.ok?"Thank you":"Not sent"`),
+			only(email, 'f.hidden=true;note.innerHTML="When? <input type=date>"'),
+			only(`${email}<div class="cf-turnstile"></div>`, 'note.textContent="Tick the box first"'),
+		])
+			expect((await texts({ "index.html": honest })).texts).toEqual([]);
+		expect((await texts({ "index.html": only(area, 'note.textContent="Tak for din besked"') })).texts).toEqual([
+			expect.stringContaining("sends nothing"),
+		]);
+	});
+
+	it("sees what a button does also when nothing on the page changes", async () => {
+		const { texts: found, pressed } = await texts({
+			"index.html": page(
+				`<button onclick="scrollTo(0,0)">Top</button><button onclick="history.back()">Back</button><button onclick="document.documentElement.requestFullscreen()">Large</button>
+				<button onclick="document.cookie='a=1'">Remember</button><button onclick="localStorage.removeItem('a')">Forget</button><button onclick="this.animate([{opacity:0},{opacity:1}],200)">Shake</button>
+				<button onclick="file.click()">Upload</button><input id="file" type="file" hidden><a href="#menu">Menu</a><a href="#100%">Deal</a><script>addEventListener("hashchange",()=>{document.title=location.hash})</script>`,
+			),
+		});
+		expect(found).toEqual([]);
+		expect(pressed).toBe(7);
 	});
 });

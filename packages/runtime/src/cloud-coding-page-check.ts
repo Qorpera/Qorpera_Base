@@ -16,7 +16,7 @@ const PAGE_CHECK_OUTPUT_BYTES = 64 * 1024;
 const MAX_RETURNS = 3;
 const SHA40 = /^[0-9a-f]{40}$/;
 const PLAIN = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g;
-const FAULT_KINDS = ["empty", "file", "error", "form", "button", "link", "phone", "dummy"] as const;
+const FAULT_KINDS = ["empty", "busy", "file", "error", "form", "button", "link", "phone", "dummy"] as const;
 const FAILS_THE_CHECK: ReadonlySet<PageFault["kind"]> = new Set(["empty", "file", "error", "form"]);
 
 export interface PageFault {
@@ -49,12 +49,26 @@ export interface UncommittedPageReport {
 	readonly folder: string;
 }
 
-export type PageCheckReport = OpenedPageReport | UnbuiltPageReport | UncommittedPageReport;
+export interface UnopenedPageReport {
+	readonly state: "no_browser";
+}
 
-let packed = "";
+export type PageCheckReport = OpenedPageReport | UnbuiltPageReport | UncommittedPageReport | UnopenedPageReport;
 
-function packedScript(): string {
-	packed ||= brotliCompressSync(PAGE_CHECK_SCRIPT).toString("base64");
+const DIGITS = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-:+=^!/*?&<>()[]{}@%$#";
+
+let packed: { readonly text: string; readonly bytes: number } | null = null;
+
+function packedScript(): { readonly text: string; readonly bytes: number } {
+	if (packed) return packed;
+	const small = brotliCompressSync(PAGE_CHECK_SCRIPT.replace(/^\t+/gm, ""));
+	const whole = Buffer.concat([small, Buffer.alloc((4 - (small.length % 4)) % 4)]);
+	let text = "";
+	for (let at = 0; at < whole.length; at += 4) {
+		const word = whole.readUInt32BE(at);
+		for (const power of [85 ** 4, 85 ** 3, 85 ** 2, 85, 1]) text += DIGITS[Math.floor(word / power) % 85];
+	}
+	packed = { text, bytes: small.length };
 	return packed;
 }
 
@@ -67,7 +81,9 @@ export function buildPageCheckCommand(options: {
 	if (!SHA40.test(options.headSha) || !SHA40.test(options.baseSha)) throw new Error("Invalid page check arguments");
 	const subpath = options.subpath?.trim().replace(/^\/+|\/+$/g, "") ?? "";
 	const args = [options.headSha, options.baseSha, subpath, options.repositoryName, String(PAGE_CHECK_BUDGET_MS)];
-	return `if [ -x /usr/bin/node ]; then NODE_BIN=/usr/bin/node; else NODE_BIN=node; fi; NODE_OPTIONS= "$NODE_BIN" -e 'eval(require("node:zlib").brotliDecompressSync(Buffer.from("${packedScript()}","base64")).toString("utf8"))' -- ${args.map(shellQuote).join(" ")} 2>/dev/null`;
+	const { text, bytes } = packedScript();
+	const unpack = `const d="${DIGITS}",s="${text}",o=[];for(let i=0;i<s.length;i+=5){let n=0;for(const c of s.slice(i,i+5))n=n*85+d.indexOf(c);o.push(n>>>24,n>>>16,n>>>8,n)}eval(require("node:zlib").brotliDecompressSync(Buffer.from(o).subarray(0,${bytes})).toString("utf8"))`;
+	return `if [ -x /usr/bin/node ]; then NODE_BIN=/usr/bin/node; else NODE_BIN=node; fi; NODE_OPTIONS= "$NODE_BIN" -e '${unpack}' -- ${args.map(shellQuote).join(" ")} 2>/dev/null`;
 }
 
 function plain(value: unknown, most: number): string {
@@ -91,6 +107,7 @@ export function decodePageCheckOutput(output: string): PageCheckReport | null {
 	const run = plain(raw.run, 200);
 	if ((raw.state === "not_built" || raw.state === "stale") && folder && run)
 		return { state: raw.state, folder, run, newer: plain(raw.newer, 200) };
+	if (raw.state === "no_browser") return { state: "no_browser" };
 	if (raw.state === "not_committed" && folder) return { state: "not_committed", folder };
 	if (raw.state !== "opened" || !Array.isArray(raw.pages) || !Array.isArray(raw.faults)) return null;
 	const faults = raw.faults.flatMap((item: unknown): PageFault[] => {
@@ -186,6 +203,8 @@ export function pageCheckReturn(report: PageCheckReport, headSha: string): strin
 			...(report.short ? ["The look stopped at its time limit, so there may be more."] : []),
 			`Nothing left this machine: what a form would send was answered here. Fix the faults, look for the same fault elsewhere, commit, record the commit on the same change, and ${again} and the new headSha. When a finding is wrong or meant so, leave it, say so in your summary in plain words, and ${again} and this same headSha: then it is handed in, and the finding stays with the session's checks.`,
 		].join("\n");
+	} else if (report.state === "no_browser") {
+		return null;
 	} else if (report.state === "not_committed") {
 		summary = `Not handed in yet: "site" in .qorpera/checks.json names the folder ${JSON.stringify(report.folder)}, and your commit has no index.html there, so a visitor gets nothing. Commit the page there, name the right folder, or add "preview" with the build command and its folder. Then commit and ${again} and the new headSha.`;
 	} else {
@@ -210,9 +229,9 @@ export function pageCheckSummary(
 	reported: SurfaceSessionChecksSummary | null,
 	reviewPolicy: SurfaceReviewPolicy,
 ): SurfaceSessionChecksSummary | null {
-	const joined = (status: "passed" | "failed", summary: string): SurfaceSessionChecksSummary => ({
+	const joined = (status: "passed" | "failed" | "skipped", summary: string): SurfaceSessionChecksSummary => ({
 		...reported,
-		status: status === "failed" ? "failed" : (reported?.status ?? "passed"),
+		status: status === "failed" ? "failed" : (reported?.status ?? status),
 		summary: status === "failed" ? summary : [reported?.summary, summary].filter(Boolean).join(" ").slice(0, 500),
 		commands: [...(reported?.commands ?? []).slice(0, 15), { name: PAGE_CHECK_NAME, status }],
 	});
@@ -221,6 +240,10 @@ export function pageCheckSummary(
 			"failed",
 			`The folder ${JSON.stringify(report.folder)} has no page in it, so a visitor gets nothing.`,
 		);
+	if (report.state === "no_browser")
+		return !reported && reviewPolicy !== "none"
+			? null
+			: joined("skipped", "No browser started here, so Qorpera has not opened the page.");
 	if (report.state !== "opened") return null;
 	const older = report.faults.filter((fault) => fault.older);
 	const fresh = report.faults.filter((fault) => !fault.older);
@@ -238,6 +261,7 @@ export function createFinishPageGate(options: {
 	readonly record: (report: PageCheckReport, context: CloudToolContext) => Promise<void>;
 }): (headSha: string, operationKey: string, context: CloudToolContext) => Promise<string | null> {
 	const shown = new Map<string, PageCheckReport>();
+	const asked = new Set<string>();
 	let returns = 0;
 	return async (headSha, operationKey, context) => {
 		const known = shown.get(headSha);
@@ -245,7 +269,9 @@ export function createFinishPageGate(options: {
 		if (!report) return null;
 		if (!known && returns < MAX_RETURNS) {
 			const answer = pageCheckReturn(report, headSha);
-			if (answer !== null) {
+			const question = `${headSha}:${report.state}`;
+			if (answer !== null && !asked.has(question)) {
+				asked.add(question);
 				returns += 1;
 				if (report.state === "opened" || report.state === "not_committed") shown.set(headSha, report);
 				return answer;

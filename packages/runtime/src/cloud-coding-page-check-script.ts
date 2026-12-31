@@ -35,6 +35,13 @@ const servable = (name, committed) => {
 	if (committed && parts.slice(0, -1).some((part) => SKIPPED.has(part))) return false;
 	return name === "_redirects" || Boolean(typeOf(name));
 };
+const decoded = (text) => {
+	try {
+		return decodeURIComponent(text);
+	} catch {
+		return text;
+	}
+};
 const inFolder = (base, name) => [base, name].filter((part) => part && part !== ".").join("/");
 const clean = (text, most) => {
 	const line = String(text == null ? "" : text).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ").replace(/\s+/g, " ").trim();
@@ -144,11 +151,7 @@ function router(files, fallback) {
 			})
 		: [];
 	return (raw) => {
-		let name = raw;
-		try {
-			name = decodeURIComponent(raw);
-		} catch {}
-		name = name.replace(/^\/+/, "");
+		const name = decoded(raw).replace(/^\/+/, "");
 		if (/(^|\/)qorpera-identity\.css$/.test(name)) return { status: 200, empty: "text/css" };
 		if (/^(__qorpera|\.qorpera)(\/|$)/.test(name)) return { status: 200, empty: "text/plain" };
 		for (const rule of rules) {
@@ -171,7 +174,7 @@ function router(files, fallback) {
 }
 
 const BEFORE_PAGE = "(" + (() => {
-	const seen = { count: 0 };
+	const seen = { count: 0, hashes: false };
 	Object.defineProperty(window, "__qorperaSeen", { value: seen });
 	const mark = (owner, name, result) => {
 		if (!owner || typeof owner[name] !== "function") return;
@@ -187,7 +190,18 @@ const BEFORE_PAGE = "(" + (() => {
 	mark(window.HTMLMediaElement && HTMLMediaElement.prototype, "pause");
 	mark(window.HTMLAnchorElement && HTMLAnchorElement.prototype, "click");
 	mark(window.speechSynthesis, "speak", () => undefined);
-	mark(window.Storage && Storage.prototype, "setItem");
+	for (const name of ["setItem", "removeItem", "clear"]) mark(window.Storage && Storage.prototype, name);
+	for (const name of ["scroll", "scrollTo", "scrollBy", "scrollIntoView", "animate", "requestFullscreen"]) mark(Element.prototype, name, name === "requestFullscreen" && (() => Promise.resolve()));
+	for (const name of ["scroll", "scrollTo", "scrollBy"]) mark(window, name);
+	for (const name of ["back", "forward", "go", "replaceState"]) mark(history, name);
+	for (const name of ["click", "showPicker"]) mark(HTMLInputElement.prototype, name);
+	const cookie = Object.getOwnPropertyDescriptor(Document.prototype, "cookie");
+	Object.defineProperty(document, "cookie", { get: () => cookie.get.call(document), set: (value) => { seen.count++; cookie.set.call(document, value); } });
+	const listen = window.addEventListener;
+	window.addEventListener = function (name, ...rest) {
+		if (name === "hashchange") seen.hashes = true;
+		return listen.call(this, name, ...rest);
+	};
 	mark(navigator.clipboard, "writeText", () => Promise.resolve());
 	mark(navigator, "share", () => Promise.resolve());
 	mark(history, "pushState");
@@ -200,6 +214,7 @@ const HELPERS = "(" + (() => {
 		const style = getComputedStyle(element);
 		return box.width > 1 && box.height > 1 && box.right > 0 && box.bottom + scrollY > 0 && style.visibility !== "hidden" && style.display !== "none" && Number(style.opacity) > 0.05 && !element.closest("[inert],[aria-hidden=true]");
 	};
+	const typed = "input,select,textarea";
 	const chosen = /(^|[-_\s])(active|selected|current|checked)($|[-_\s])/i;
 	const stepsBack = /^[-−–‹«<←❮]$|decrease|minus|færre|previous|forrige|\bprev\b/i;
 	const upward = /\btop\b|\bup\b|toppen|^[↑▲⌃]/i;
@@ -216,7 +231,7 @@ const HELPERS = "(" + (() => {
 			return !(element.tagName === "A" && (element === firstLink || upward.test(words)));
 		});
 	};
-	const values = () => [...document.querySelectorAll("input,select,textarea")].map((field) => (field.type === "checkbox" || field.type === "radio" ? field.checked : field.value)).join("\u0001");
+	const values = () => [...document.querySelectorAll(typed)].map((field) => (field.type === "checkbox" || field.type === "radio" ? field.checked : field.value)).join("\u0001");
 	const words = () => (document.body ? document.body.innerText : "").replace(/\s+/g, " ").trim();
 	const place = (element) => {
 		element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
@@ -243,6 +258,7 @@ const HELPERS = "(" + (() => {
 				viewport: Boolean(document.querySelector("meta[name=viewport i]")),
 				canvas: Boolean(document.querySelector("canvas")),
 				ids,
+				hashes: window.__qorperaSeen.hashes || Boolean(window.onhashchange),
 				links: [...document.querySelectorAll("a[href]")].filter((link) => !/^(#?|javascript:.*)$/i.test(link.getAttribute("href").trim())).map((link) => ({ href: link.href, written: link.getAttribute("href"), words: say(link) })),
 				buttons: buttons().map((element) => ({ words: say(element) || element.id || element.className || element.tagName.toLowerCase(), link: element.tagName === "A", key: element.tagName + "|" + say(element) + "|" + (element.getAttribute("class") || "") + "|" + (element.getAttribute("href") || "") })),
 				forms: forms().map((form) => ({ words: form.getAttribute("aria-label") || (submitOf(form) ? say(submitOf(form)) : ""), key: form.id + "|" + (form.getAttribute("action") || "") + "|" + (submitOf(form) ? say(submitOf(form)) : "") + "|" + [...form.elements].map((field) => field.name || field.id || field.type).join(","), ready: Boolean(submitOf(form)) })),
@@ -300,7 +316,7 @@ const HELPERS = "(" + (() => {
 			}
 		},
 		answerAll() {
-			this.fields([...document.querySelectorAll("input,select,textarea")]);
+			this.fields([...document.querySelectorAll(typed)]);
 		},
 		async fill(index) {
 			const form = forms()[index];
@@ -313,8 +329,11 @@ const HELPERS = "(" + (() => {
 			const spot = await place(submit);
 			window.__qorperaSubmit = submit;
 			window.__qorperaWords = document.body.innerText;
+			window.__qorperaFields = new Set([...document.querySelectorAll(typed)].filter(shown));
+			window.__qorperaTool = !this.reaches(form);
 			return { x: spot.x, y: spot.y, covered: spot.covered, words: say(submit) };
 		},
+		reaches: (form) => [...form.elements].some((field) => shown(field) && /^(email|tel)$/.test(field.type)),
 		submit() {
 			window.__qorperaSubmit.click();
 		},
@@ -325,7 +344,8 @@ const HELPERS = "(" + (() => {
 				words: document.body.innerText.replace(/\s+/g, " ").trim(),
 				fresh: document.body.innerText.split("\n").map((line) => line.trim()).filter((line) => line && !before.has(line)).join(" "),
 				same: document.body.innerText === window.__qorperaWords,
-				invalid: Boolean(document.querySelector("[aria-invalid=true],:user-invalid")),
+				unsure: Boolean(document.querySelector("[aria-invalid=true],:user-invalid,[class*=captcha i],[class*=turnstile i],[src*=captcha i]")) || [...document.querySelectorAll(typed)].some((field) => shown(field) && !window.__qorperaFields.has(field)),
+				tool: window.__qorperaTool,
 			};
 		},
 		async plain(picture) {
@@ -364,7 +384,7 @@ function findChrome() {
 }
 async function openBrowser(profile) {
 	const chrome = findChrome();
-	if (!chrome) return null;
+	if (!chrome || typeof WebSocket !== "function") return null;
 	const flags = ["--headless=new", "--disable-gpu", "--enable-unsafe-swiftshader", "--no-sandbox", "--disable-dev-shm-usage", "--hide-scrollbars", "--mute-audio", "--no-first-run", "--remote-debugging-port=0", "--user-data-dir=" + profile, "about:blank"];
 	const child = spawn(chrome, flags, { stdio: ["ignore", "ignore", "pipe"], detached: true });
 	let address = null;
@@ -376,13 +396,14 @@ async function openBrowser(profile) {
 		const found = /DevTools listening on (ws:\/\/\S+)/.exec(said);
 		if (found) address = found[1];
 	});
-	const until = Date.now() + 15000;
-	while (!address && child.exitCode === null && said !== "failed" && Date.now() < until) await sleep(50);
 	const close = () => {
 		try {
 			process.kill(-child.pid, "SIGKILL");
 		} catch {}
 	};
+	process.on("exit", close);
+	const until = Date.now() + 15000;
+	while (!address && child.exitCode === null && said !== "failed" && Date.now() < until) await sleep(50);
 	if (!address) {
 		close();
 		return null;
@@ -423,6 +444,7 @@ async function openBrowser(profile) {
 	return {
 		on: (name, listen) => heard.set(name, listen),
 		send: (method, params, most) => new Promise((done, failed) => {
+			if (socket.readyState !== 1) throw new Error("the browser closed");
 			const id = ++last;
 			const timer = setTimeout(() => {
 				waiting.delete(id);
@@ -455,13 +477,14 @@ async function look(files, fallback, profile) {
 		server.close();
 		return { state: "no_browser" };
 	}
+	const alarm = setTimeout(browser.close, Math.max(0, left()) + 5000);
 	const faults = [];
 	const add = (kind, page, text) => {
 		const known = faults.find((fault) => fault.kind === kind && fault.text === text);
 		if (known) known.pages.add(page);
 		else if (faults.length < 60) faults.push({ kind, text, pages: new Set([page]) });
 	};
-	const here = { errors: [], missing: [], unreachable: false, asked: 0, made: 0, sent: [], dialogs: [], loaded: false, answer: null };
+	const here = { errors: [], missing: [], unreachable: false, asked: 0, made: 0, guessed: false, sent: [], dialogs: [], loaded: false, answer: null };
 	const urls = new Map();
 	const { send, on } = browser;
 	const cors = [{ name: "access-control-allow-origin", value: "*" }, { name: "access-control-allow-headers", value: "*, content-type, authorization, apikey" }, { name: "access-control-allow-methods", value: "*, POST, PUT, PATCH, DELETE" }];
@@ -478,10 +501,13 @@ async function look(files, fallback, profile) {
 			const refused = here.answer === "refused";
 			const words = refused ? '{"received":false,"ok":false,"success":false,"result":"error","error":"unavailable"}' : '{"received":true,"ok":true,"success":true,"result":"success"}';
 			const call = resourceType === "Script" && /[?&](?:callback|jsonp|cb|c)=([\w.$]+)/.exec(request.url);
-			if (resourceType === "Document") fulfil(requestId, 200, "text/html", "<!doctype html><title>elsewhere</title>");
+			if (resourceType === "Document") fulfil(requestId, 200, "text/html", '<!doctype html><link rel="icon" href="data:,"><title>elsewhere</title>');
 			else if (call) fulfil(requestId, 200, "text/javascript", call[1] + "(" + words + ")");
 			else if (resourceType === "Image" && !refused) fulfil(requestId, 200, "image/svg+xml", '<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>');
-			else fulfil(requestId, refused ? 503 : reading ? 200 : 202, "application/json", words);
+			else {
+				if (resourceType !== "Ping") here.guessed = true;
+				fulfil(requestId, refused ? 503 : reading ? 200 : 202, "application/json", words);
+			}
 			return;
 		}
 		send("Fetch.continueRequest", { requestId }).catch(() => {});
@@ -489,14 +515,18 @@ async function look(files, fallback, profile) {
 	on("Network.requestWillBeSent", ({ requestId, request, type }) => {
 		here.asked++;
 		urls.set(requestId, { url: request.url, type });
+		if (type === "Script" && !request.url.startsWith(origin)) pending.add(requestId);
 	});
 	on("Network.responseReceived", ({ response, type }) => {
 		const asked = type === "Fetch" || type === "XHR";
 		const gone = response.status === 404 || response.status === 410;
 		if (gone && type !== "Document" && !here.answer && (response.url.startsWith(origin) || !asked) && !/\/favicon\.ico$/.test(response.url)) here.missing.push({ url: response.url, status: response.status, asked });
 	});
+	const pending = new Set();
+	on("Network.loadingFinished", ({ requestId }) => pending.delete(requestId));
 	on("Network.loadingFailed", ({ requestId, canceled, errorText }) => {
 		const request = urls.get(requestId);
+		pending.delete(requestId);
 		if (request && !canceled && request.type === "Script" && !request.url.startsWith(origin) && /ERR_/.test(errorText)) here.unreachable = true;
 	});
 	on("Runtime.exceptionThrown", ({ exceptionDetails }) => {
@@ -522,18 +552,22 @@ async function look(files, fallback, profile) {
 		return result && result.result ? result.result.value : undefined;
 	};
 	const inPage = (name, ...args) => ask("window.__qorperaPage&&window.__qorperaPage." + name + "(" + args.map((value) => JSON.stringify(value)).join(",") + ")");
+	let patience = 8000;
 	const open = async (page) => {
-		Object.assign(here, { errors: [], missing: [], unreachable: false, sent: [], dialogs: [], loaded: false, answer: null });
+		pending.clear();
+		Object.assign(here, { errors: [], missing: [], unreachable: false, guessed: false, sent: [], dialogs: [], loaded: false, answer: null });
 		await send("Page.navigate", { url: origin + page });
-		const until = Date.now() + 8000;
+		const until = Date.now() + patience;
 		while (!here.loaded && Date.now() < until) await sleep(25);
-		await ask("document.fonts?document.fonts.ready.then(()=>1):1").catch(() => {});
+		if (!here.loaded) patience = 2500;
+		if (here.loaded) await ask("document.fonts?document.fonts.ready.then(()=>1):1").catch(() => {});
 		let quiet = here.asked;
 		for (let at = 0; at < 10; at++) {
 			await sleep(150);
 			if (quiet === here.asked && at > 0) break;
 			quiet = here.asked;
 		}
+		if (pending.size) here.unreachable = true;
 		await ask(HELPERS);
 	};
 	const looksPlain = async () => {
@@ -586,8 +620,18 @@ async function look(files, fallback, profile) {
 				break;
 			}
 			const page = queue.shift();
-			await open(page);
-			const seen = await inPage("facts");
+			let seen = null;
+			try {
+				await open(page);
+				seen = await inPage("facts");
+			} catch (error) {
+				if (!/too long/.test(error.message)) throw error;
+				result.pages.push(page);
+				add("busy", page, "The page stops answering: a script on it kept the browser busy for more than ten seconds.");
+				await send("Runtime.terminateExecution").catch(() => {});
+				await send("Page.navigate", { url: "about:blank" });
+				continue;
+			}
 			if (!seen) continue;
 			facts.set(page, { ...seen, limited: here.unreachable, broken: here.errors.length > 0 });
 			result.pages.push(page);
@@ -595,7 +639,7 @@ async function look(files, fallback, profile) {
 				const own = file.url.startsWith(origin);
 				add("file", page, own && file.asked ? "The page asks this website for " + clean(file.url.slice(origin.length), 160) + " and gets " + file.status + ": the website only serves files, and that one is not there." : own ? "The file " + clean(file.url.slice(origin.length), 160) + " is not on the website (" + file.status + "). Is it committed, in the folder that is served, and written in the same upper and lower case?" : "The file " + clean(file.url, 160) + " answers " + file.status + ".");
 			}
-			if (!here.unreachable) for (const error of here.errors.slice(0, 3)) add("error", page, "A script on the page stops with an error: " + error);
+			if (!here.unreachable) for (const error of here.errors.filter((text) => !(here.guessed && /^TypeError/.test(text))).slice(0, 3)) add("error", page, "A script on the page stops with an error: " + error);
 			if (seen.empty && !here.unreachable && (await looksPlain())) add("empty", page, "The page is empty: a visitor sees nothing.");
 			if (seen.dummy) add("dummy", page, 'Filler text is still on the page: "' + clean(seen.dummy, 60) + '".');
 			for (const link of seen.links) {
@@ -614,14 +658,14 @@ async function look(files, fallback, profile) {
 					add("link", page, 'The link "' + clean(link.words, 60) + '" goes to ' + clean(link.written, 120) + ", which is not on the website.");
 					continue;
 				}
-				if (address.hash.length > 1 && address.hash !== "#top") anchors.push({ page, to: address.pathname, hash: decodeURIComponent(address.hash.slice(1)), words: link.words, written: link.written });
+				if (address.hash.length > 1 && address.hash !== "#top") anchors.push({ page, to: address.pathname, hash: decoded(address.hash.slice(1)), words: link.words, written: link.written });
 				if (found.name && /\.html?$/.test(found.name) && !queue.includes(address.pathname) && !facts.has(address.pathname) && queue.length < 40) queue.push(address.pathname);
 			}
 		}
 		if (queue.length) result.short = true;
 		for (const anchor of anchors) {
 			const target = facts.get(anchor.to);
-			if (target && !target.limited && !/^[!/]/.test(anchor.hash) && !target.ids.includes(anchor.hash)) add("link", anchor.page, 'The link "' + clean(anchor.words, 60) + '" goes to ' + clean(anchor.written, 120) + ", and nothing on that page has that name.");
+			if (target && !target.limited && !target.hashes && !/^[!/]/.test(anchor.hash) && !target.ids.includes(anchor.hash)) add("link", anchor.page, 'The link "' + clean(anchor.words, 60) + '" goes to ' + clean(anchor.written, 120) + ", and nothing on that page has that name.");
 		}
 
 		const triedForms = new Set();
@@ -645,7 +689,12 @@ async function look(files, fallback, profile) {
 					let waited = 0;
 					for (; waited < 2500 && !here.sent.length; waited += 100) await sleep(100);
 					await sleep(here.sent.length ? 900 : 100);
-					const after = await inPage("answer").catch(() => null);
+					let after = null;
+					for (let at = 0; at < 15; at++) {
+						after = await inPage("answer").catch(() => null);
+						if (!here.sent.length || !after || here.sent.some((request) => request.document) || (answers.length ? !answers[0].after || after.words !== answers[0].after.words : !after.same || here.dialogs.length)) break;
+						await sleep(200);
+					}
 					answers.push({ sent: here.sent.slice(), after, said: here.dialogs.join(" ") });
 					if (!here.sent.length || here.sent.some((request) => request.document)) break;
 				}
@@ -656,7 +705,8 @@ async function look(files, fallback, profile) {
 				const elsewhere = first.sent.find((request) => !request.own);
 				const own = first.sent.find((request) => request.own);
 				if (!first.sent.length) {
-					const unsure = !first.after || first.after.invalid || /invalid|error|fejl|ugyldig|required|udfyld|påkrævet|missing|mangler/i.test(first.after.fresh);
+					const told = first.after ? first.after.fresh + first.said : "";
+					const unsure = !first.after || first.after.unsure || (first.after.tool && told && !/tak\b|thank|sendt|\bsent\b|modtaget|received|vender tilbage|in touch/i.test(told)) || /captcha|robot|invalid|error|fejl|ugyldig|required|udfyld|påkrævet|missing|mangler/i.test(first.after.fresh);
 					if (!unsure) add("form", page, called + " sends nothing: it was filled in and sent, and no request left the page" + (first.after.fresh || first.said ? ', though the visitor was told "' + clean(first.after.fresh || first.said, 100) + '"' : "") + ".");
 				} else if (!elsewhere && own) {
 					add("form", page, called + (own.method === "GET" ? " only puts what the visitor wrote in the page's address and sends it to nobody." : " sends to " + clean(own.url.slice(origin.length), 120) + " on this website, which only serves files and cannot take it."));
@@ -715,10 +765,11 @@ async function look(files, fallback, profile) {
 		if (!result.pages.length) return { state: "no_browser" };
 		result.short = true;
 	} finally {
+		clearTimeout(alarm);
 		browser.close();
 		server.close();
 	}
-	const order = ["empty", "file", "error", "form", "button", "link", "phone", "dummy"];
+	const order = ["empty", "busy", "file", "error", "form", "button", "link", "phone", "dummy"];
 	faults.sort((one, other) => order.indexOf(one.kind) - order.indexOf(other.kind));
 	return { ...result, found: faults.length, faults: faults.slice(0, 16).map((fault) => ({ kind: fault.kind, text: fault.text, pages: [...fault.pages].slice(0, 4).map((page) => clean(page, 120)), more: Math.max(0, fault.pages.size - 4) })) };
 }
