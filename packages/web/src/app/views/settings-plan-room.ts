@@ -50,7 +50,7 @@ function reason(room: WebPlanRoom): string {
 		case "share_used":
 			return t("This company has used its share. The plan starts afresh {when}.", { when });
 		case "plan_used":
-			return room.resetsAt && Date.parse(room.resetsAt) - Date.now() <= LAST_HOURS_MS
+			return room.resetsAt && Date.parse(room.resetsAt) - Date.parse(room.reckonedAt) <= LAST_HOURS_MS
 				? t("The plan is used up. It starts afresh {when}.", { when })
 				: t("The last 10% is kept free until 12 hours before the plan starts afresh {when}.", { when });
 		case "model_used":

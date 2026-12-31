@@ -1295,14 +1295,8 @@ export function createWebNativeSubscription(
 			parseClaudeParallelCap(await rpc("qorpera_get_my_claude_parallel_cap", {}, signal)),
 		setClaudeParallelCap: async (cap, signal) =>
 			parseClaudeParallelCap(await rpc("qorpera_set_my_claude_parallel_cap", { p_cap: cap }, signal)),
-		listPlanRooms: async (signal) => {
-			try {
-				return parsePlanRooms(await rpc("qorpera_read_plan_rooms", { p_profile_id: profileId }, signal));
-			} catch (error) {
-				if (error instanceof CloudRpcError && error.missing) return [];
-				throw error;
-			}
-		},
+		listPlanRooms: async (signal) =>
+			parsePlanRooms(await rpc("qorpera_read_plan_rooms", { p_profile_id: profileId }, signal)),
 		setPlanShare: async (loginId, choice, signal) =>
 			parsePlanRooms(
 				await rpc(

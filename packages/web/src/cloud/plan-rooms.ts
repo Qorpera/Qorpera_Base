@@ -1,4 +1,4 @@
-import { boundedInteger, CloudShapeError, cloudRecord, cloudUuid, oneOf, timestamp } from "./parse.ts";
+import { boundedInteger, CloudShapeError, cloudRecord, cloudUuid, timestamp } from "./parse.ts";
 
 const ROOM_REASONS = ["ready", "learning", "no_reading", "share_used", "plan_used", "model_used"] as const;
 
@@ -8,6 +8,7 @@ export interface WebPlanRoom {
 	readonly speedPercent: number | null;
 	readonly leftPercent: number | null;
 	readonly resetsAt: string | null;
+	readonly reckonedAt: string;
 }
 
 export interface WebPlanShare {
@@ -36,25 +37,31 @@ function yesOrNo(value: unknown, label: string): boolean {
 	return value;
 }
 
+function parseRoom(value: unknown): WebPlanRoom {
+	const room = cloudRecord(value, "plan room");
+	const why = ROOM_REASONS.find((reason) => reason === room.why) ?? "no_reading";
+	return {
+		places: why === "no_reading" ? null : boundedInteger(room.places, "places", 0, 1_000_000),
+		why,
+		speedPercent: amount(room.speedPercent, "plan speed"),
+		leftPercent: amount(room.leftPercent, "plan left"),
+		resetsAt: room.resetsAt === null ? null : timestamp(room.resetsAt, "plan reset"),
+		reckonedAt: timestamp(room.reckonedAt, "plan room"),
+	};
+}
+
 export function parsePlanRooms(value: unknown): readonly WebPlanShare[] {
 	const input = cloudRecord(value, "plan rooms");
 	if (input.schema !== "qorpera.plan-rooms/v1" || !Array.isArray(input.plans)) throw new CloudShapeError("plan rooms");
 	return input.plans.map((entry) => {
 		const plan = cloudRecord(entry, "plan");
-		const room = plan.room === null || plan.room === undefined ? null : cloudRecord(plan.room, "plan room");
 		return {
 			loginId: cloudUuid(plan.loginId, "plan login"),
 			sharePercent: plan.sharePercent === null ? null : boundedInteger(plan.sharePercent, "plan share", 0, 100),
 			freePercent: boundedInteger(plan.freePercent, "plan share", 0, 100),
 			early: yesOrNo(plan.early, "plan pace"),
 			byDay: yesOrNo(plan.byDay, "plan pace"),
-			room: room && {
-				places: room.places === null ? null : boundedInteger(room.places, "places", 0, 1_000_000),
-				why: oneOf(room.why, ROOM_REASONS, "plan room"),
-				speedPercent: amount(room.speedPercent, "plan speed"),
-				leftPercent: amount(room.leftPercent, "plan left"),
-				resetsAt: room.resetsAt === null ? null : timestamp(room.resetsAt, "plan reset"),
-			},
+			room: plan.room === null || plan.room === undefined ? null : parseRoom(plan.room),
 		};
 	});
 }

@@ -250,6 +250,8 @@ begin
 	v := pg_temp.pr_share(v_one, 100);
 	perform pg_temp.base_assert(pg_temp.pr_plan(v) ->> 'sharePercent' = '100' and pg_temp.pr_plan(v) ->> 'freePercent' = '100',
 		'5: the owner gives the company the whole plan: ' || v::text);
+	perform pg_temp.base_assert((pg_temp.pr_plan(v) -> 'room' ->> 'reckonedAt')::timestamptz
+		between clock_timestamp() - interval '1 minute' and clock_timestamp(), '5: says when the room was reckoned: ' || v::text);
 	perform pg_temp.base_assert(pg_temp.pr_share(v_two, 1) ->> 'error' = '23514', '5: shares of one plan end at 100');
 	v := pg_temp.pr_share(v_one, 50);
 	v := pg_temp.pr_share(v_two, 50);

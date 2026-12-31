@@ -32,8 +32,10 @@ The reservation of a run is not the clock: it stays open while the run waits at 
 
 A reading that cannot be kept warns in the database log and never stops the reading itself.
 
-The hourly reading (`plan_reading` on `qorpera_native_account_refresh_requests`) is written to `qorpera_plan_readings`
-only. An ordinary reading also updates the login's usage, which brings paused runs back and orders a member's ChatGPT
+What the hourly reading (`plan_reading` on `qorpera_native_account_refresh_requests`) finds is written to
+`qorpera_plan_readings` only. Its request leaves a row in that table, one an hour for each shared login, which nothing
+deletes, and holds the login's one pending request while it runs: about 23 seconds for Claude, 5 minutes if the vault dies
+meanwhile. The owner's own Refresh waits for it and tries again. An ordinary reading also updates the login's usage, which brings paused runs back and orders a member's ChatGPT
 logins; this one must not, so the bar in Settings can be older than the room below it.
 
 Look at this after the release: Claude Code is given the pass without its refresh token, which no test here proves

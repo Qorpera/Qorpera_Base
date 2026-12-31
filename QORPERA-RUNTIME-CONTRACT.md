@@ -2880,10 +2880,11 @@ nobody's payer, and plans are still never pooled or rotated.
    Readings that say the same as the one before share its row. Kept only for a
    login whose owner works in a named company.
 2. **Once an hour** the vault reads a plan that has a share in a named company and
-   was not read in the last 55 minutes, on the path of Settings → Refresh. It
-   writes to the kept readings and nowhere else: not to the login's own usage, by
-   which waiting work goes on and a payer is chosen, so it wakes no run and moves
-   no choice. It never renews a sign-in: Claude Code gets the pass without its
+   was not read in the last 55 minutes, on the path of Settings → Refresh. What
+   it reads goes to the kept readings only: not to the login's own usage, by which
+   waiting work goes on and a payer is chosen, so it wakes no run and moves no
+   choice. Like a Refresh it leaves a row for its request and holds the login's
+   one place for a reading while it runs; a Refresh in that time waits. It never renews a sign-in: Claude Code gets the pass without its
    refresh token, and a pass with less than 15 minutes left is left alone, so an
    idle plan can go unread until a run or its owner renews it.
 3. **Speed** is the share of the plan's week one agent uses in an hour, for each

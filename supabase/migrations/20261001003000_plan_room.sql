@@ -477,7 +477,8 @@ begin
 				'early', coalesce(share.early, false), 'byDay', coalesce(share.by_day, false),
 				'room', case when room.hour is not null then jsonb_build_object('places', room.places, 'why', room.why,
 					'speedPercent', round(room.speed_percent, 3), 'leftPercent', round(room.left_percent, 1),
-					'resetsAt', to_char(room.resets_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')) end)
+					'resetsAt', to_char(room.resets_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'),
+					'reckonedAt', to_char(room.reckoned_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')) end)
 				order by login.login_id)
 			from public.qorpera_plan_logins(v_user) as login
 			left join public.qorpera_plan_shares as share on share.login_id = login.login_id

@@ -22,7 +22,7 @@ import {
 	type WebNativeProviderLogin,
 	type WebNativeSubscription,
 } from "../src/cloud/native-subscription.ts";
-import type { WebPlanShare } from "../src/cloud/plan-rooms.ts";
+import { parsePlanRooms, type WebPlanShare } from "../src/cloud/plan-rooms.ts";
 import { fmtTime } from "../src/ui/dom.ts";
 import { setLanguagePreference } from "../src/ui/preferences.ts";
 import { deferred, id, settle, timestamp, userA } from "./fixtures.ts";
@@ -2689,7 +2689,14 @@ describe("several Claude logins, one In use", () => {
 			freePercent: 60,
 			early: false,
 			byDay: false,
-			room: { places: 3, why: "ready", speedPercent: 0.2, leftPercent: 44.6, resetsAt: "2026-11-05T10:00:00Z" },
+			room: {
+				places: 3,
+				why: "ready",
+				speedPercent: 0.2,
+				leftPercent: 44.6,
+				resetsAt: "2026-11-05T10:00:00Z",
+				reckonedAt: "2026-11-05T02:00:00Z",
+			},
 		};
 		const open = async (plans: readonly WebPlanShare[]) => {
 			const { client } = await setup(true, observed());
@@ -2767,12 +2774,39 @@ describe("several Claude logins, one In use", () => {
 			expect(room()?.textContent).toContain(sentence);
 		});
 
-		it("says that the last tenth is kept while the plan's end is more than 12 hours away", async () => {
-			const resetsAt = new Date(Date.now() + 13 * 3_600_000).toISOString();
-			await open([{ ...ready, room: { ...ready.room!, why: "plan_used", places: 0, resetsAt } }]);
+		it("says that the last tenth is kept when the room was reckoned more than 12 hours before the plan's end", async () => {
+			const resetsAt = new Date(Date.now() + 11.5 * 3_600_000).toISOString();
+			const reckonedAt = new Date(Date.now() - 3_600_000).toISOString();
+			await open([{ ...ready, room: { ...ready.room!, why: "plan_used", places: 0, resetsAt, reckonedAt } }]);
 			expect(room()?.textContent).toContain(
 				"The last 10% is kept free until 12 hours before the plan starts afresh",
 			);
+		});
+
+		it("shows the page as it was, without an error, when the rooms cannot be read", async () => {
+			await open([]);
+			const without = view.el.textContent;
+			const client = await open([ready]);
+			expect(view.el.textContent).not.toBe(without);
+			client.listPlanRooms = vi.fn(async () => {
+				throw new Error("Cloud execution could not be confirmed. Refresh its status before trying again.");
+			});
+			view.dispose();
+			document.body.replaceChildren();
+			view = new ConnectionsView(client, new AbortController().signal);
+			document.body.append(view.el);
+			await settle();
+			expect(client.listPlanRooms).toHaveBeenCalled();
+			expect(room()).toBeNull();
+			expect(select("share")).toBeNull();
+			expect(view.el.textContent).toBe(without);
+		});
+
+		it("reads a reason it does not know as a room not known yet, and keeps the share", () => {
+			const plan = { ...ready, room: { ...ready.room!, why: "resting", places: 4 } };
+			expect(parsePlanRooms({ schema: "qorpera.plan-rooms/v1", open: true, plans: [plan] })).toEqual([
+				{ ...ready, room: { ...ready.room!, why: "no_reading", places: null } },
+			]);
 		});
 
 		it("asks for the share first, and shows nothing where the company has none of this", async () => {

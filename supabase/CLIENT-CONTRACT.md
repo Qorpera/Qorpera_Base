@@ -1228,10 +1228,10 @@ Off for every company until an operator names it. It shows a number and changes 
   colleague's: `{loginId, sharePercent, freePercent, early, byDay, room}`. `loginId` is the one of
   `qorpera_list_claude_logins` or `qorpera_list_account_model_logins`. `sharePercent` is null until the owner sets one;
   `freePercent` is the most this company can have beside the owner's other companies.
-- `room` is null without a share, or `{places, why, speedPercent, leftPercent, resetsAt}`: percent of the plan's week, the
-  speed for one agent in an hour. `why` is `ready`, `learning` (the speed is not known: two agents), `share_used`,
-  `plan_used` (down to the tenth that is kept free until 12 hours before `resetsAt`, then used up), `model_used`, or `no_reading`, where `places` is null. Treat an
-  unknown `why` as `no_reading`.
+- `room` is null without a share, or `{places, why, speedPercent, leftPercent, resetsAt, reckonedAt}`: percent of the
+  plan's week, the speed for one agent in an hour, and when the room was reckoned, up to 6 hours ago. `why` is `ready`, `learning` (the speed is not known: two agents), `share_used`,
+  `plan_used` (down to the tenth that is kept free; used up when `reckonedAt` is within 12 hours of `resetsAt`),
+  `model_used`, or `no_reading`, where `places` is null. Treat an unknown `why` as `no_reading`.
 - `qorpera_set_plan_share(p_profile_id, p_login_id, p_share_percent, p_early default false, p_by_day default false)`
   answers the same, reckoned at once; a null share takes it away. Refusals: 42501 (not the caller's login, not an editor,
   or not open here), 22023 (not 0 to 100), 23514 (more than `freePercent`, which is in the error's detail).
