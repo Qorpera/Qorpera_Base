@@ -2249,7 +2249,7 @@ export async function runMachineGuestDaemon(
 					const st = await fh.stat();
 					if (st.size < off) off = 0;
 					if (st.size <= off) return "";
-					const b = Buffer.alloc(Math.min(st.size - off, 262144));
+					const b = Buffer.alloc(Math.min(st.size - off, 65536));
 					more = st.size - off > b.length;
 					const { bytesRead } = await fh.read(b, 0, b.length, off);
 					return b.subarray(0, bytesRead).toString("utf8");

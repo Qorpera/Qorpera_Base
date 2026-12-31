@@ -1608,11 +1608,12 @@ describe("managed app supervision, rolling NDJSON logs, and crash summaries", ()
 		await prepareMachineGuest(m.machineId, 1, m.ports);
 		await refreshMachineLease(900_000, m.ports);
 		const bootId = await m.ports.bootId!();
-		const line = async (commandId: string, times = 1, usage = "1234") => {
-			const text = `${bootId} ${commandId} ${usage}\n`.repeat(times);
+		const lines = async (commandIds: readonly string[], usage = "1234") => {
+			const text = commandIds.map((commandId) => `${bootId} ${commandId} ${usage}\n`).join("");
 			await appendFile(join(m.root, "run", "relays-ended.log"), text);
 			return text.length;
 		};
+		const line = (commandId: string) => lines([commandId]);
 		const stdin = new PassThrough();
 		const stdout = new PassThrough();
 		let said = "";
@@ -1644,6 +1645,7 @@ describe("managed app supervision, rolling NDJSON logs, and crash summaries", ()
 		return {
 			m,
 			line,
+			lines,
 			frames,
 			onRead: (work: (text: Buffer) => Promise<void>) => {
 				whenRead = work;
@@ -1800,7 +1802,7 @@ describe("managed app supervision, rolling NDJSON logs, and crash summaries", ()
 
 	it("stops the units of a long log's commands one call at a time, and tells a new end meanwhile", async () => {
 		const d = await listening();
-		const ended = Array.from({ length: 450 }, () => randomUUID());
+		const ended = Array.from({ length: 1800 }, () => randomUUID());
 		for (const commandId of ended) {
 			await mkdir(join(d.m.root, "var", "commands", commandId), { recursive: true });
 			await writeFile(join(d.m.root, "var", "commands", commandId, "completion.json"), "{}");
@@ -1822,8 +1824,7 @@ describe("managed app supervision, rolling NDJSON logs, and crash summaries", ()
 			running--;
 			return "";
 		});
-		await d.line(randomUUID(), 8000);
-		for (const commandId of ended) await d.line(commandId);
+		await d.lines(ended);
 		try {
 			const [command] = await d.start(1);
 			await d.seen(() => expect(d.frames("reply")).toHaveLength(1));
@@ -1834,7 +1835,8 @@ describe("managed app supervision, rolling NDJSON logs, and crash summaries", ()
 			await d.seen(() => expect(stopped.flat()).toHaveLength(ended.length));
 			expect(stopped.flat()).toEqual(ended.map((commandId) => `qorpera-machine-command-${commandId}.service`));
 			expect(most).toBe(1);
-			expect(stopped.length).toBeLessThanOrEqual(5);
+			expect(stopped.length).toBeLessThanOrEqual(10);
+			expect(Math.max(...stopped.map((units) => units.length))).toBeLessThanOrEqual(1000);
 		} finally {
 			letGo();
 			await d.stop();
@@ -1843,7 +1845,7 @@ describe("managed app supervision, rolling NDJSON logs, and crash summaries", ()
 
 	it("says a command's end at once behind more ended commands than one read holds", async () => {
 		const d = await listening();
-		const old = await d.line(randomUUID(), 4000, "1".repeat(1000));
+		const old = await d.lines(Array(4000).fill(randomUUID()), "1".repeat(1000));
 		expect(old).toBeGreaterThan(12 * 262_144);
 		const [command] = await d.start(1);
 		await d.seen(() => expect(d.frames("reply")).toHaveLength(1));
