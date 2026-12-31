@@ -3,6 +3,7 @@ import { type Cloud, CloudRpcError } from "./client.ts";
 import { parseScopedCloudOrigin, postScopedCloudRpc } from "./scoped-rpc.ts";
 
 const TROUBLES = ["refused", "used_up", "signed_out", "works_again"] as const;
+const BATCH = 100;
 
 export interface NamedLogin {
 	readonly login: string;
@@ -18,13 +19,20 @@ export interface HeldCheckIn {
 	readonly stopped: boolean;
 	readonly offers: readonly NamedLogin[];
 }
-export interface LoginTrouble extends NamedLogin {
-	readonly trouble: (typeof TROUBLES)[number];
+interface Trouble {
 	readonly refusal: string | null;
 	readonly times: number;
 	readonly until: string | null;
 	readonly checkIns: readonly HeldCheckIn[];
 }
+export interface LoginTroubleOwn extends NamedLogin, Trouble {
+	readonly trouble: (typeof TROUBLES)[number];
+}
+export interface NoLogin extends Trouble {
+	readonly login: null;
+	readonly trouble: "no_login";
+}
+export type LoginTrouble = LoginTroubleOwn | NoLogin;
 export interface WebLoginTroubles {
 	list(signal?: AbortSignal): Promise<readonly LoginTrouble[] | undefined>;
 	continueOn(
@@ -32,7 +40,11 @@ export interface WebLoginTroubles {
 		login: NamedLogin,
 		signal?: AbortSignal,
 	): Promise<{ readonly troubles: readonly LoginTrouble[]; readonly continued: readonly string[] }>;
-	leaveOff(automationIds: readonly string[], login: string, signal?: AbortSignal): Promise<readonly LoginTrouble[]>;
+	leaveOff(
+		automationIds: readonly string[],
+		login: string | null,
+		signal?: AbortSignal,
+	): Promise<readonly LoginTrouble[]>;
 }
 
 const invalid = () => new Error("The logins returned an invalid response.");
@@ -57,15 +69,14 @@ function named(raw: Record<string, unknown>): NamedLogin {
 function trouble(value: unknown): LoginTrouble[] {
 	const raw = parseRecord(value, "logins");
 	const kind = TROUBLES.find((item) => item === raw.trouble);
-	if (!kind) return [];
+	if (!kind && raw.trouble !== "no_login") return [];
 	const until = raw.until ?? null;
 	if (until !== null && (typeof until !== "string" || !Number.isFinite(Date.parse(until)))) throw invalid();
 	const times = raw.times ?? 0;
 	if (typeof times !== "number" || !Number.isSafeInteger(times) || times < 0) throw invalid();
 	return [
 		{
-			...named(raw),
-			trouble: kind,
+			...(kind ? { ...named(raw), trouble: kind } : { login: null, trouble: "no_login" as const }),
 			refusal: typeof raw.refusal === "string" ? raw.refusal : null,
 			times,
 			until,
@@ -90,6 +101,10 @@ function troubles(value: unknown): readonly LoginTrouble[] {
 	return rows(raw.logins)
 		.flatMap(trouble)
 		.filter((item) => item.checkIns.length > 0);
+}
+
+function batches(ids: readonly string[]): readonly (readonly string[])[] {
+	return Array.from({ length: Math.ceil(ids.length / BATCH) }, (_, n) => ids.slice(n * BATCH, (n + 1) * BATCH));
 }
 
 export function createWebLoginTroubles(
@@ -118,19 +133,26 @@ export function createWebLoginTroubles(
 				throw error;
 			}),
 		continueOn: async (automationIds, login, signal) => {
-			const value = await rpc(
-				"qorpera_continue_check_ins",
-				{ p_automation_ids: automationIds, p_login: login.login, p_paid_by_the_use: login.kind === "api_key" },
-				signal,
-			);
-			return {
-				troubles: troubles(value),
-				continued: rows(parseRecord(value, "logins").continued).map((id) => parseUuid(id, "continued")),
-			};
+			let left: readonly LoginTrouble[] = [];
+			const continued: string[] = [];
+			for (const ids of batches(automationIds)) {
+				const value = await rpc(
+					"qorpera_continue_check_ins",
+					{ p_automation_ids: ids, p_login: login.login, p_paid_by_the_use: login.kind === "api_key" },
+					signal,
+				);
+				left = troubles(value);
+				continued.push(...rows(parseRecord(value, "logins").continued).map((id) => parseUuid(id, "continued")));
+			}
+			return { troubles: left, continued };
 		},
-		leaveOff: async (automationIds, login, signal) =>
-			troubles(
-				await rpc("qorpera_leave_check_ins_off", { p_automation_ids: automationIds, p_login: login }, signal),
-			),
+		leaveOff: async (automationIds, login, signal) => {
+			let left: readonly LoginTrouble[] = [];
+			for (const ids of automationIds.length > 0 ? batches(automationIds) : [[]])
+				left = troubles(
+					await rpc("qorpera_leave_check_ins_off", { p_automation_ids: ids, p_login: login }, signal),
+				);
+			return left;
+		},
 	};
 }

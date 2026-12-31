@@ -8,6 +8,7 @@ import {
 	createWebLoginTroubles,
 	type HeldCheckIn,
 	type LoginTrouble,
+	type LoginTroubleOwn,
 	type NamedLogin,
 	type WebLoginTroubles,
 } from "../src/cloud/login-troubles.ts";
@@ -41,7 +42,7 @@ const held = (n: number, company: string, stopped: boolean, offers = [claude, ke
 	stopped,
 	offers,
 });
-const refused = (changes: Partial<LoginTrouble> = {}): LoginTrouble => ({
+const refused = (changes: Partial<LoginTroubleOwn> = {}): LoginTroubleOwn => ({
 	login: id(1),
 	provider: "chatgpt",
 	kind: "plan",
@@ -142,6 +143,50 @@ describe("the line about a login", () => {
 		]);
 	});
 
+	it("speaks of a key as a key, and of no login where none of the reader's pays", () => {
+		const until = new Date(Date.now() + 3_600_000).toISOString();
+		const own = {
+			provider: "claude",
+			kind: "api_key",
+			account: "…abcd",
+			checkIns: [held(11, "Alfa", true)],
+		} as const;
+		const nobody: LoginTrouble = {
+			login: null,
+			trouble: "no_login",
+			refusal: null,
+			times: 0,
+			until: null,
+			checkIns: [held(11, "Alfa", true)],
+		};
+		const said = () =>
+			[
+				refused({ ...own, trouble: "signed_out" }),
+				refused({ ...own, trouble: "used_up", until }),
+				refused({ ...own, refusal: "key_no_access" }),
+				nobody,
+			].map((trouble) => [
+				loginTroubleText(trouble).replace(/(until|tilbage til) .*\.$/, "$1 …."),
+				loginTroubleMore(trouble),
+			]);
+		expect(said()).toEqual([
+			["Alfa has stopped: your Claude API key no longer works.", "Add a new one in Settings."],
+			["Alfa has stopped: your Claude API key is held back until ….", "See why in Settings."],
+			[
+				"Alfa has stopped: your Claude API key can't use the model.",
+				"Refused 3 times. Check at Anthropic what the key may use.",
+			],
+			["Alfa has stopped: no login of yours pays for it yet.", ""],
+		]);
+		setLanguagePreference("da");
+		expect(said().map(([first]) => first)).toEqual([
+			"Alfa står stille: din Claude API-nøgle virker ikke længere.",
+			"Alfa står stille: din Claude API-nøgle er holdt tilbage til ….",
+			"Alfa står stille: din Claude API-nøgle kan ikke bruge modellen.",
+			"Alfa står stille: ingen af dine logins betaler for det endnu.",
+		]);
+	});
+
 	it("moves all of them with one press, to the login it names, and goes", async () => {
 		const { client, view, press, buttons } = setup([refused()]);
 		await vi.advanceTimersByTimeAsync(0);
@@ -232,8 +277,28 @@ describe("the line about a login", () => {
 		expect(view.el.hidden).toBe(false);
 		const without = setup(undefined);
 		await vi.advanceTimersByTimeAsync(300_000);
+		window.dispatchEvent(new Event("focus"));
+		await vi.advanceTimersByTimeAsync(0);
 		expect(without.client.list).toHaveBeenCalledTimes(1);
 		expect(without.view.el.hidden).toBe(true);
+	});
+
+	it("reads the older notices again only when something changed", async () => {
+		const list = vi.fn<WebLoginTroubles["list"]>(async () => [refused()]);
+		const changed = vi.fn();
+		const view = new LoginLine(
+			{ list, continueOn: vi.fn(), leaveOff: vi.fn() },
+			new AbortController().signal,
+			vi.fn(),
+			changed,
+		);
+		cleanup.push(() => view.dispose());
+		await vi.advanceTimersByTimeAsync(180_000);
+		expect(list.mock.calls.length).toBeGreaterThan(2);
+		expect(changed).toHaveBeenCalledTimes(1);
+		list.mockResolvedValue([]);
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(changed).toHaveBeenCalledTimes(2);
 	});
 
 	it("takes over the older notice of the same check-in, and only that", async () => {
@@ -255,6 +320,11 @@ describe("the line about a login", () => {
 		expect(view.covers(notice(id(61)))).toBe(false);
 		await vi.advanceTimersByTimeAsync(0);
 		expect([view.covers(notice(id(61))), view.covers(notice(id(99)))]).toEqual([true, false]);
+		const waits = (automationId: string): MemberNotification => ({
+			...notice(id(61)),
+			subject: { schema: "claude-routine-waits", claude: "sign_in", title: "Pulse", automation: true, automationId },
+		});
+		expect([view.covers(waits(id(11))), view.covers(waits(id(99)))]).toEqual([true, false]);
 		const none = undefined;
 		const old = new ExecutionNotices(
 			{ listNotifications: async () => [notice(id(61))], acknowledgeNotification: vi.fn() },
@@ -300,6 +370,31 @@ describe("what the database says", () => {
 	it("is nothing where the function is not there yet", async () => {
 		const { client } = connect(() => Response.json({ code: "PGRST202", message: "not found" }, { status: 404 }));
 		expect(await client.list()).toBeUndefined();
+	});
+	it("names no login where none of the reader's pays", async () => {
+		const own = {
+			login: null,
+			trouble: "no_login",
+			refusal: null,
+			times: 0,
+			until: null,
+			checkIns: refused().checkIns,
+		};
+		const { client } = connect(() =>
+			Response.json(
+				wire([{ ...own, provider: null, kind: "plan", account: null, times: null } as unknown as LoginTrouble]),
+			),
+		);
+		expect(await client.list()).toEqual([own]);
+	});
+	it("asks for more than a hundred in turns", async () => {
+		const ids = Array.from({ length: 230 }, (_, n) => id(1000 + n));
+		const { client, transport } = connect(() => Response.json(wire([], { continued: [id(11)] })));
+		expect((await client.continueOn(ids, claude)).continued).toHaveLength(3);
+		await client.leaveOff(ids, id(1));
+		await client.leaveOff([], id(1));
+		const sizes = transport.mock.calls.map(([, init]) => JSON.parse(String(init?.body)).p_automation_ids.length);
+		expect(sizes).toEqual([100, 100, 30, 100, 100, 30, 0]);
 	});
 	it("is asked for a key only as a key", async () => {
 		const { client, transport } = connect(() => Response.json(wire([], { continued: [id(11)] })));

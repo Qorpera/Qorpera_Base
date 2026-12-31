@@ -11,8 +11,8 @@ export interface RpcCatalogEntry {
 export const RPC_CATALOG_META = {
 	migrationCount: 1033,
 	lastMigration: "20261001506000_a_refused_login_says_so.sql",
-	migrationsSha256: "1a529c2ed8c038142cc15565b5f6068a031bc6f58a735867db2d73d61ef01747",
-	rpcCount: 3446,
+	migrationsSha256: "8be37be0e843827abd0fea3f08787f20ce7428065327f376967cbec2f58328fd",
+	rpcCount: 3448,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -1802,10 +1802,11 @@ export const RPC_CATALOG = {
 	qorpera_lock_runtime_office_seats: { overloads: [{ r: ["p_environment_id"], o: [] }], roles: [] },
 	qorpera_lock_runtime_office_startup: { overloads: [{ r: ["p_startup"], o: [] }], roles: [] },
 	qorpera_lock_runtime_office_stop: { overloads: [{ r: ["p_request"], o: [] }], roles: [] },
-	qorpera_login_accepted: { overloads: [{ r: ["p_login"], o: [] }], roles: [] },
-	qorpera_login_connections: { overloads: [{ r: ["p_login"], o: [] }], roles: [] },
+	qorpera_login_accepted: { overloads: [{ r: ["p_login","p_connection_id"], o: [] }], roles: [] },
 	qorpera_login_identity_releasing: { overloads: [{ r: ["p_profile_id","p_compute_identity_id","p_allocation_id"], o: [] }], roles: ["service_role"] },
 	qorpera_login_json: { overloads: [{ r: ["p_login","p_connection_id"], o: [] }], roles: [] },
+	qorpera_login_proved_at: { overloads: [{ r: ["p_login"], o: [] }], roles: [] },
+	qorpera_login_refused: { overloads: [{ r: ["p_login"], o: [] }], roles: [] },
 	qorpera_login_troubles: { overloads: [{ r: ["p_user_id"], o: [] }], roles: [] },
 	qorpera_look_waits_for_place: { overloads: [{ r: ["p_automation","p_at"], o: [] }], roles: [] },
 	qorpera_machine_account_fill_operation: { overloads: [{ r: ["p_envelope"], o: [] }], roles: [] },
@@ -2218,6 +2219,7 @@ export const RPC_CATALOG = {
 	qorpera_node_update_sha: { overloads: [{ r: ["p_value"], o: [] }], roles: [] },
 	qorpera_normalize_mail_block_sender: { overloads: [{ r: ["p_raw"], o: [] }], roles: [] },
 	qorpera_note_claude_key_opened: { overloads: [{ r: ["p_binding","p_opened"], o: [] }], roles: [] },
+	qorpera_note_login_outcome: { overloads: [{ r: ["p_run_id","p_status"], o: [] }], roles: [] },
 	qorpera_note_model_login_pass_refused: { overloads: [{ r: ["p_capsule_id","p_since"], o: [] }], roles: [] },
 	qorpera_note_native_account_reading: { overloads: [{ r: ["p_connection_id","p_connection_version","p_identity","p_usage"], o: [] }], roles: [] },
 	qorpera_notify_runs_without_progress: { overloads: [{ r: [], o: [] }], roles: [] },
