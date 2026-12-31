@@ -129,7 +129,7 @@ export function surfaceAddressBindings(
 		},
 		autoPublish: () => {
 			const surface = getSurface();
-			if (!surface || surface.archetype === "ops") return undefined;
+			if (!surface || surface.archetype === "ops" || surface.autoPublishFixed) return undefined;
 			return {
 				enabled: surface.autoPublish,
 				busy: Boolean(host.store.state.busy[`auto:${surface.id}`]),

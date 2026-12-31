@@ -1378,6 +1378,7 @@ describe("surfaces contracts", () => {
 			siteSlug: "stifteren-server-analytics",
 			previewMode: "static_site",
 			autoPublish: true,
+			autoPublishFixed: true,
 			directApply: true,
 			history: {
 				totalCount: 3,
@@ -1396,6 +1397,7 @@ describe("surfaces contracts", () => {
 			sortOrder: 4,
 		});
 		expect(summary.directApply).toBe(true);
+		expect(summary.autoPublishFixed).toBe(true);
 		expect(summary.history).toEqual({
 			totalCount: 3,
 			cursorSeq: 2,

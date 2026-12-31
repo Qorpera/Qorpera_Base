@@ -3023,6 +3023,28 @@ describe("a website that is not live", () => {
 		done();
 	});
 
+	it("goes live without touching auto-publish where approved work is always published", async () => {
+		const { view, order, settle, done } = await website({
+			shown: { autoPublish: true, autoPublishFixed: true, unpublishedChangeCount: 1 },
+		});
+		await pressGoLive(view, settle);
+		expect(order).toEqual(["publish", "public:true"]);
+		done();
+	});
+
+	it("offers no Auto-publish switch in the publish menu where approved work is always published", async () => {
+		const { view, settle, done } = await website({
+			world: { entry: { isPublic: true, domains: [] } },
+			shown: { autoPublish: true, autoPublishFixed: true, unpublishedChangeCount: 2 },
+		});
+		view.el.querySelector<HTMLButtonElement>('[data-act="publish-menu"]')!.click();
+		await settle();
+		const menu = [...document.querySelectorAll(".context-menu-item")].map((item) => item.textContent ?? "");
+		expect(menu.some((label) => label.includes("Auto-publish on Approve"))).toBe(false);
+		for (const node of document.body.querySelectorAll(".context-menu")) node.remove();
+		done();
+	});
+
 	it("goes live by publishing what is approved first, then making the site public, then switching auto-publish off", async () => {
 		const { store, view, order, settle, done } = await website({
 			shown: { autoPublish: true, unpublishedChangeCount: 1 },

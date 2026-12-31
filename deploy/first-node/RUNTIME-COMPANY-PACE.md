@@ -124,7 +124,7 @@ member then approved that session, nothing woke it, so the next step waited unti
 | Rule | Why |
 |---|---|
 | A session the company started (`cofounder`, `automation`) becomes `completed`, and a change in it was approved and landed after the last check-in began | a member's yes landed it. Closing an empty session or the chat of an old one is no approval |
-| The session's work waited for an approval (not `applies_directly`, decided when it was made) | dashboards, custom tools and Studios land by themselves; following those would let the company wake itself without end |
+| The session's work waited for an approval, its own or its Interface's (`applies_directly` is false on one of them) | dashboards, custom tools and Studios land by themselves; following those would let the company wake itself without end |
 | The check-in is on and `idle`, and its next time is later than the new one | a member's switch and a missing login keep their meaning |
 | New time: 10 minutes from now, at least 30 minutes after the last check-in began | several approvals in one sitting become one check-in |
 | A row that is being claimed is skipped, and an error only warns | an approval never waits for this or fails because of it |
