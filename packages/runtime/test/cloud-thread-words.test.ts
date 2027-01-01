@@ -286,6 +286,18 @@ describe("what a thread reads", () => {
 		expect(line(many)).toContain("(and more)");
 	});
 
+	it("says on a hand-in which database its preview does not read, also beside a secret", () => {
+		const first = tenthRound.handIns.find(({ state }) => state === "waiting")!;
+		const line = (more: object) =>
+			threadPrompt({ ...tenthRound, handIns: [{ ...first, ...more }] }, true)
+				.split("\n")
+				.find((each) => each.startsWith(`- "${first.title}"`))!;
+		const says = ` Its preview does not read the company's database "till_db", which nobody has named for agents yet. What needs it does not work there, and that is no fault in your work.`;
+		expect(line({ previewWithoutDatabase: "till_db" })).toBe(`${line({})}${says}`);
+		const both = line({ previewWithout: ["MAP_KEY"], previewWithoutDatabase: "till_db" });
+		expect(both).toBe(`${line({ previewWithout: ["MAP_KEY"] })}${says}`);
+	});
+
 	it("is never empty", () => {
 		for (const reason of THREAD_ROUND_REASONS) {
 			const quiet: ThreadTurn = {

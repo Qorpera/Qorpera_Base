@@ -202,6 +202,11 @@ export function parseThreadTurn(
 								text(name, `${label}.previewWithout[${nth}]`, 64),
 							),
 						}),
+				...(handIn.previewWithoutDatabase === undefined
+					? {}
+					: {
+							previewWithoutDatabase: text(handIn.previewWithoutDatabase, `${label}.previewWithoutDatabase`, 63),
+						}),
 			};
 		}),
 		heardTo: count(turn.heardTo, "turn.heardTo"),

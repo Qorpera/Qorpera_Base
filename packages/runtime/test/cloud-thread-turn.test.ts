@@ -244,18 +244,33 @@ describe("a turn with more in it than this runtime knows", () => {
 		const [word] = exampleTurn.words;
 		const f = await threadTurnFixture({
 			turn: {
-				handIns: [{ ...handIn!, state: "waiting", previewWithout: ["MAP_KEY"], later: 1 }],
+				handIns: [
+					{
+						...handIn!,
+						state: "waiting",
+						previewWithout: ["MAP_KEY"],
+						previewWithoutDatabase: "till_db",
+						later: 1,
+					},
+				],
 				words: [{ ...word!, kind: "untried", later: 1 }],
 			} as never,
 		});
 		expect((await f.run()).error).toBeUndefined();
 		expect(f.claudes[0]?.heard[0]).toContain("not released for agents: MAP_KEY. What needs one does not work there");
+		expect(f.claudes[0]?.heard[0]).toContain('does not read the company\'s database "till_db"');
 		expect(f.claudes[0]?.heard[0]).toContain(word!.says);
 	});
 
-	it.each([["MAP_KEY"], [[1]], [[""]]])("is refused with names that are none (%#)", async (previewWithout) => {
+	it.each([
+		{ previewWithout: "MAP_KEY" },
+		{ previewWithout: [1] },
+		{ previewWithout: [""] },
+		{ previewWithoutDatabase: "" },
+		{ previewWithoutDatabase: ["till_db"] },
+	])("is refused with names that are none (%#)", async (without) => {
 		const [handIn] = exampleTurn.handIns;
-		const f = await threadTurnFixture({ turn: { handIns: [{ ...handIn!, previewWithout }] } as never });
+		const f = await threadTurnFixture({ turn: { handIns: [{ ...handIn!, ...without }] } as never });
 		expect((await f.run()).error).toBeDefined();
 		expect(f.claudes).toHaveLength(0);
 	});
