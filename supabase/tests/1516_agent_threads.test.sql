@@ -993,6 +993,9 @@ begin
 	perform pg_temp.tr_pass();
 	perform pg_temp.base_assert((pg_temp.tr_thread()).state = 'at_work' and (pg_temp.tr_thread()).rests_until = 'infinity' and (pg_temp.tr_thread()).due is null and v_now.why like '%. It has nothing else to do until then.'
 		and public.qorpera_thread_summary(pg_temp.tr_thread(), pg_temp.cis_dana()) -> 'restsUntil' = 'null', '37: after three it stands until somebody has answered, and is not taken back: ' || to_jsonb(pg_temp.tr_thread())::text || v_now.why);
+	perform public.qorpera_thread_adds((pg_temp.tr_thread()).id, jsonb_build_object('kind', 'asked', 'from_kind', 'thread', 'from_name', 'Booking', 'says', 'Which hours are right?', 'ask_id', extensions.gen_random_uuid(), 'options', '[]'::jsonb));
+	select * into v_now from public.qorpera_thread_now(pg_temp.tr_thread());
+	perform pg_temp.base_assert(v_now.now = 'needs_you' and v_now.why like 'Which hours are right? Waits for a yes: "Work 4" and 2 before it since %. It has nothing else to do until then.', '37: a question does not hide what waits: ' || v_now.why);
 end $$;
 savepoint tr_stands;
 do $$

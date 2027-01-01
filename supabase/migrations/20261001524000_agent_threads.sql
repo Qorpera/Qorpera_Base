@@ -1481,12 +1481,12 @@ begin
 		why := coalesce(public.qorpera_thread_cannot_work(p_thread, v_at), p_thread.trouble);
 	elsif p_thread.rests_until > v_at then
 		select question.says into why from public.qorpera_thread_entries as question where question.thread_id = p_thread.id and question.ask_id = public.qorpera_thread_open_question(p_thread.id);
-		if found then now := 'needs_you'; return; end if;
+		if found then now := 'needs_you'; end if;
 		if p_thread.waited > 0 then
 			now := 'needs_you';
-			why := public.qorpera_thread_waits_for(p_thread.id) || case when isfinite(p_thread.rests_until) then '' else ' It has nothing else to do until then.' end;
-			return;
+			why := coalesce(why || ' ', '') || coalesce(public.qorpera_thread_waits_for(p_thread.id), '') || case when isfinite(p_thread.rests_until) then '' else ' It has nothing else to do until then.' end;
 		end if;
+		if now = 'needs_you' then return; end if;
 		now := 'rests';
 		why := case when p_thread.empty > 1 then p_thread.empty || ' rounds in a row moved nothing.' else 'The last round moved nothing.' end;
 	else
