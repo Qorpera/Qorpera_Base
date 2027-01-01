@@ -146,6 +146,7 @@ async function playRounds(session, runtime, scratch) {
 		const asked = `select to_jsonb(public.${method}(${named.join(", ")}))`;
 		return translated(await session.json(`select pg_temp.cis_service(${quoted(asked)})::text;`), 0, 1);
 	};
+	let starts;
 	const plays = async (...turns) => {
 		const binding = await session.json("select pg_temp.tr_goes()::text;");
 		const described = await call("qorpera_describe_native_tool_authority", { p_binding: binding });
@@ -173,6 +174,7 @@ async function playRounds(session, runtime, scratch) {
 				claudes,
 				turns,
 				wordsEveryMs: 50,
+				starts,
 				onBroke: (error) => {
 					broke = error;
 				},
@@ -187,7 +189,7 @@ async function playRounds(session, runtime, scratch) {
 		if (broke) throw broke;
 		const left = await row(`select leaves, left_off, stopped, reason, number from pg_temp.tr_round()`);
 		const checked = await session.run(`select pg_temp.tr_ends(${literal(binding)});`);
-		assert(claudes[0] instanceof StandInClaude);
+		assert(starts ? claudes.length === 0 : claudes[0] instanceof StandInClaude);
 		return { claude: claudes[0], left, checked };
 	};
 	const handsIn = (claude, thing, digit, trueNow) =>
@@ -276,10 +278,18 @@ async function playRounds(session, runtime, scratch) {
 		return "Never said.";
 	});
 	assert.equal(fifth.left.stopped, true);
+	await changes({ state: "at_work" });
+	starts = async () => {
+		await changes({ state: "paused" });
+		await new Promise(() => undefined);
+	};
+	const none = await plays();
+	starts = undefined;
+	assert.deepEqual([none.left.leaves.began, none.left.leaves.saved], [false, false]);
 	await writes("And keep it short.");
 	await changes({ state: "at_work" });
 	const sixth = await plays(async () => "The field is optional and short.");
-	assert.equal(sixth.claude.options.thread.resumes, fifth.claude.conversation, "A word during a pause does not make it forget");
+	assert.equal(sixth.claude.options.thread.resumes, fifth.claude.conversation, "Neither a word during a pause nor a round that never began makes it forget");
 	assert.match(sixth.claude.heard[0], /And keep it short\./);
 	assert.match(sixth.claude.heard[0], /stop/i);
 	assert.match(sixth.claude.options.thread.memoryKey, /^[0-9a-f]{64}$/);

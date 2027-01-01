@@ -3077,11 +3077,13 @@ company until an operator sets `threads_from`. The shapes and the promises of ev
 3. **It stops by itself.** After a round that moved nothing it rests, from ten minutes up to four hours. After three in a row,
    or three that only found out what is not so, it is taken back and says why, and the second time it ends. Mending
    counts every second time, what a person asked for never does. Five rounds in a row that broke off take it back too.
-   A plan that ran out, and a round that could not begin, count as neither.
+   A plan that ran out, and a round that could not begin, count as neither. A round stopped before its agent had started is none: its
+   words, its memory and what moved meanwhile belong to the next one.
    **It builds only so far ahead of a yes**: five new things in a repository (`threads_ahead`), counted afresh after a person's
    yes, no or word. What it adds after that moves nothing. A round that moved nothing while a piece waits for a yes is not
    held against the thread: it rests, and after three it stands, says what waits and since when, and goes on by itself as soon as
-   somebody has answered. Starting its work over does not begin a new count.
+   somebody has answered. Starting its work over does not begin a new count. Only new things in that repository are at their limit:
+   the thread is told so at the end of such a round, and that other work toward its goal needs no yes.
    **A no holds for everything a hand-in held**, unless the member says what may come back. The thread is told both, with the commits
    of what may, and work that still holds a refused part is refused again.
 4. **A person comes first.** A person's words begin a round without waiting for a place, a rest or the nightly care,

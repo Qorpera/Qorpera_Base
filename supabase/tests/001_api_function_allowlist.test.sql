@@ -30,7 +30,7 @@ insert into api_function_allowlist(signature, anon, authenticated, reason) value
 	('public.qorpera_read_thread(uuid,bigint,integer)', false, true, 'member: qorpera_assert_surface_member(profile of the thread, false); one agent thread (20261001524000)'),
 	('public.qorpera_start_thread(uuid,uuid,text,text)', false, true, 'member: qorpera_assert_surface_member(profile, true) and the member whose plan pays; a new agent thread (20261001524000)'),
 	('public.qorpera_write_in_thread(uuid,uuid,text,uuid,uuid)', false, true, 'member: qorpera_assert_surface_member(profile of the thread, true) and its payer; words to an agent thread (20261001524000)'),
-	('public.qorpera_refuse_hand_in(uuid,text[],text)', false, true, 'member: qorpera_assert_surface_member(profile of the hand-in''s thread, true) (20261001524000)'),
+	('public.qorpera_refuse_hand_in(uuid,jsonb,text[],text)', false, true, 'member: qorpera_assert_surface_member(profile of the hand-in''s thread, true) (20261001524000)'),
 	('public.qorpera_change_thread(uuid,jsonb)', false, true, 'member: qorpera_assert_surface_member(profile of the thread, true) and its payer, or an owner who pauses or ends it (20261001524000)'),
 	('public.qorpera_accept_runner_assignment(uuid,text,uuid,uuid,text)', true, true, 'internal: auth.role() = service_role + token/capability hash; anon only through the platform default, authenticated only through the platform default'),
 	('public.qorpera_acknowledge_member_notification(uuid)', false, true, 'member: auth.uid() + membership/ownership'),

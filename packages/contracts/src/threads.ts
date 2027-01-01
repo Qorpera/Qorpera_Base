@@ -591,7 +591,12 @@ export interface ThreadCalls {
 	>;
 	readonly qorpera_refuse_hand_in: ThreadCall<
 		"web",
-		{ readonly p_hand_in_id: string; readonly p_may_come_back?: readonly string[]; readonly p_reason?: string },
+		{
+			readonly p_hand_in_id: string;
+			readonly p_shown: Readonly<Record<string, string>>;
+			readonly p_may_come_back?: readonly string[];
+			readonly p_reason?: string;
+		},
 		{ readonly handInId: string; readonly state: "dropped" }
 	>;
 }
@@ -646,7 +651,7 @@ export const THREAD_CALLS = {
 	qorpera_change_thread: { by: "web", args: { p_thread_id: "required", p_change: "required" } },
 	qorpera_refuse_hand_in: {
 		by: "web",
-		args: { p_hand_in_id: "required", p_may_come_back: "optional", p_reason: "optional" },
+		args: { p_hand_in_id: "required", p_shown: "required", p_may_come_back: "optional", p_reason: "optional" },
 	},
 } as const satisfies {
 	readonly [Name in ThreadCallName]: {
@@ -695,7 +700,7 @@ export const THREAD_PROMISES = {
 		"A revision may have another parent than the version before it whenever the executor has answered staged. It is recorded as a rebase and nothing is refused for that.",
 		"A stranger that is stopped because its hand-in was revised says nothing: no word, and the hand-in stays as it was asked for.",
 		"started, recorded and settled speak of the repository, so they are the same for every thing that lies in it. started is false only while it has never had a commit. recorded is true only while a recorded change there has not landed: not for a hand-in that was only asked for, and not for one that was refused without a recorded change. settled holds what this thread has had landed, undone and dropped there, the newest first. checks is the switch of the repository of that hand-in.",
-		"holds lists what a stranger has seen come true of a hand-in, the oldest first, each with the commit it ended at. A no refuses all of it, unless qorpera_refuse_hand_in names what may come back. Then settled carries both lists, parts for what is refused and back for what may come back, the oldest first in each, and the word to the thread names the commits. Without them everything up to headSha is refused.",
+		"holds lists what a stranger has seen come true of a hand-in, the oldest first, each with the commit it ended at. A no refuses all of it, unless qorpera_refuse_hand_in names what may come back. That call takes what was shown, each open change with its commit, and refuses with changed when it is not that any more. Then settled carries both lists, parts for what is refused and back for what may come back, the oldest first in each and together at most THREAD_LIMITS.settled, and the word to the thread names the commits. What is seen beyond that number joins the newest, so that the ends still cover every commit. Without them everything up to headSha is refused.",
 		"Nothing of a thread is applied directly, whatever its thing allows: every hand-in waits for a yes.",
 		"What goes wrong with a hand-in is sent back with a word: a stranger who could not do it or could not try, a build or a check that failed, a clash when it lands. It starts no reconciliation and no run of the Co-Founder, and the thread's hand-ins start no run at all except a stranger. qorpera_reconcile_surface_changes refuses the change of a hand-in. The session of a hand-in has an origin_kind of its own, thread, which brings no check-in forward.",
 		"Nothing that happens to a hand-in cancels, archives or cleans up the worker of its thread. No hand-in names that worker, and that worker names no session.",
@@ -726,7 +731,7 @@ export const THREAD_PROMISES = {
 		"The parser of qorpera_thread_turn takes memoryKey out of the answer before anything else sees the turn. It goes to the box and nowhere else, least of all into the prompt.",
 		"Every round's prompt, with the memory or without it, says what the thread cares about now, how every hand-in stands, everything in lately and which letters the thread has written, so that nothing depends on the memory being whole.",
 		"qorpera_thread_leaves carries the saved that the box says after close. When close did not come to its end in time, it is false.",
-		"began is false when the round was stopped before Claude started. Nothing of it is in any memory then, and none of its words count as heard.",
+		"began is false when the round was stopped before Claude started. Nothing of it is in any memory then. Such a round is none: it is neither broken off nor moved, none of its words count as heard, and they begin the next one. Where began is missing, it is true.",
 		"The key of a question, of words to another thread and of something found false is made of the round and what is said, not of the call, so that the same thing said again in a round gets its first answer.",
 		"p_heard_to is the highest word Claude has taken in, with every word before it.",
 		"After a stop Claude is interrupted, its memory saved, its process closed, qorpera_thread_leaves called with stopped and the turn submitted, all within stopMs. Nothing is handed in after a stop.",
