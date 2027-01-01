@@ -117,6 +117,7 @@ create table public.qorpera_thread_hand_ins (
 	session_id uuid unique references public.qorpera_surface_sessions(id) on delete set null,
 	change_id uuid references public.qorpera_surface_changes(id) on delete set null,
 	held jsonb not null default '[]' check (jsonb_typeof(held) = 'array'),
+	back text[] not null default '{}',
 	last_word text check (char_length(last_word) between 1 and 2000),
 	told_at timestamptz not null default clock_timestamp(),
 	asked_at timestamptz not null default clock_timestamp(),
@@ -447,7 +448,10 @@ $$;
 create function public.qorpera_thread_settled(p_thread_id uuid, p_repository text)
 returns jsonb language sql stable security definer set search_path = '' as $$
 	select coalesce(jsonb_agg(jsonb_build_object('state', case settled.state when 'live' then 'landed' else settled.state end, 'headSha', settled.head_sha)
-			|| case when settled.state in ('undone', 'dropped') and jsonb_array_length(settled.held) > 1 then jsonb_build_object('parts', jsonb_path_query_array(settled.held, '$[*].headSha')) else '{}' end
+			|| case when settled.state in ('undone', 'dropped') and cardinality(settled.back) > 0 then (select jsonb_build_object(
+				'parts', coalesce(jsonb_agg(part.value -> 'headSha' order by part.place) filter (where part.value ->> 'headSha' <> all (settled.back)), '[]'),
+				'back', coalesce(jsonb_agg(part.value -> 'headSha' order by part.place) filter (where part.value ->> 'headSha' = any (settled.back)), '[]'))
+				from jsonb_array_elements(settled.held) with ordinality as part(value, place)) else '{}' end
 		order by settled.changed_at desc, settled.id), '[]')
 	from (select hand_in.* from public.qorpera_thread_hand_ins as hand_in where hand_in.thread_id = p_thread_id and hand_in.repository = p_repository
 		and hand_in.state in ('landed', 'live', 'undone', 'dropped') order by hand_in.changed_at desc, hand_in.id limit 20) as settled
@@ -718,7 +722,9 @@ begin
 		return public.qorpera_thread_refuses('taken', format('Another is showing that already: %s. Show something else, or tell them what you found.', v_taker)); end if;
 	if exists (select 1 from public.qorpera_thread_rounds as round join public.qorpera_threads as other on other.id = round.thread_id
 		cross join lateral unnest(round.showed) as shown(says) where other.profile_id = v_thread.profile_id and public.qorpera_same_words(shown.says, v_says))
-		and not (v_revises and public.qorpera_same_words(v_held.says, v_says)) then
+		and not (v_revises and public.qorpera_same_words(v_held.says, v_says)) and not exists (select 1 from public.qorpera_thread_hand_ins as refused
+			cross join lateral jsonb_array_elements(refused.held) as part(value) where refused.thread_id = v_thread.id and refused.state in ('undone', 'dropped')
+				and part.value ->> 'headSha' = any (refused.back) and public.qorpera_same_words(part.value ->> 'says', v_says)) then
 		return public.qorpera_thread_refuses('shown_before', 'A stranger has seen that come true already. Say what is new in this one.'); end if;
 	if v_revises then
 		-- WHY: whoever still tries the version before this one is sent home, or their answer would speak of work that is not there any more.
@@ -749,12 +755,14 @@ begin
 		join public.qorpera_surfaces as surface on surface.id = hand_in.surface_id where thread.worker_id = v_session.worker_id));
 end $$;
 
-create function public.qorpera_thread_bundle(p_hand_in public.qorpera_thread_hand_ins)
+create function public.qorpera_thread_bundle(p_hand_in public.qorpera_thread_hand_ins, p_base text)
 returns text language sql stable security definer set search_path = '' as $$
-	select case when jsonb_array_length(p_hand_in.held) > 1 then ' It held ' || jsonb_array_length(p_hand_in.held) || ' things a stranger had seen come true: '
-		|| (select string_agg('"' || left(part.value ->> 'title', 120) || '"', ', ' order by part.place) from jsonb_array_elements(p_hand_in.held) with ordinality as part(value, place) where part.place <= 8)
-		|| case when jsonb_array_length(p_hand_in.held) > 8 then ' and ' || jsonb_array_length(p_hand_in.held) - 8 || ' more' else '' end
-		|| '. If that was about one of them, hand the others in again without it.' else '' end
+	select case when count(*) < 2 then '' else ' It held ' || count(*) || ' things a stranger had seen come true. Refused, and not to be brought back: '
+		|| coalesce(string_agg('"' || part.title || '"', ', ' order by part.place) filter (where not part.back), 'none') || '.'
+		|| coalesce(' These may come back: ' || string_agg(format('"%s" (git cherry-pick %s..%s)', part.title, left(part.before, 12), left(part.sha, 12)), ', ' order by part.place) filter (where part.back) || '.', '') end
+	from (select held.place, left(held.value ->> 'title', 100) as title, held.value ->> 'headSha' as sha, held.value ->> 'headSha' = any (p_hand_in.back) as back,
+			coalesce(lag(held.value ->> 'headSha') over (order by held.place), p_base) as before
+		from jsonb_array_elements(p_hand_in.held) with ordinality as held(value, place)) as part
 $$;
 
 create function public.qorpera_thread_hand_in_says(p_hand_in public.qorpera_thread_hand_ins, p_state text, p_kind text, p_says text, p_word boolean, p_wakes boolean, p_saw text default null)
@@ -779,12 +787,13 @@ begin
 	if not found or v_hand_in.session_id is null then return v_hand_in.state; end if;
 	select session.* into v_session from public.qorpera_surface_sessions as session where session.id = v_hand_in.session_id;
 	select change.* into v_change from public.qorpera_surface_changes as change where change.id = v_hand_in.change_id;
-	if v_hand_in.state in ('undone', 'dropped') then
+	if v_hand_in.state in ('undone', 'dropped', 'unchanged') then
 		if v_change.status is distinct from 'merged' and (v_change.status is distinct from 'staged' or v_session.state is distinct from 'ready') then return v_hand_in.state; end if;
 		if v_change.status = 'staged' and exists (select 1 from public.qorpera_thread_hand_ins as other where other.thread_id = v_hand_in.thread_id and other.repository = v_hand_in.repository
 			and other.id <> v_hand_in.id and other.state in ('asked', 'refused', 'trying', 'sent_back', 'waiting', 'landing')) then
 			raise exception 'The thread has newer work there that has not landed yet, so "%" cannot come back now', v_hand_in.title using errcode = '55000'; end if;
 		v_state := case when v_change.status = 'staged' then 'waiting' when v_change.published_at is not null then 'live' else 'landed' end;
+		update public.qorpera_thread_hand_ins set back = '{}' where id = v_hand_in.id;
 		perform public.qorpera_thread_hand_in_says(v_hand_in, v_state, case v_state when 'waiting' then 'passed' else v_state end, 'A member brought "' || v_hand_in.title || '" back'
 			|| case v_state when 'waiting' then ', and it waits for a yes again.' when 'live' then ', and it is live again.' else ', and it has landed again.' end, true, false);
 		return v_state;
@@ -826,8 +835,8 @@ begin
 			|| coalesce(' A stranger tried it, and it works: ' || v_news, '')
 		when 'landed' then '"' || v_hand_in.title || '" has landed.'
 		when 'live' then '"' || v_hand_in.title || '" is live.'
-		when 'undone' then 'A member took "' || v_hand_in.title || '" back. Do not hand the same in again without asking why.' || public.qorpera_thread_bundle(v_hand_in)
-		when 'dropped' then 'A member said no to "' || v_hand_in.title || '"' || coalesce(': ' || v_news, '.') || public.qorpera_thread_bundle(v_hand_in)
+		when 'undone' then 'A member took "' || v_hand_in.title || '" back. Do not hand the same in again without asking why.' || public.qorpera_thread_bundle(v_hand_in, v_change.parent_sha)
+		when 'dropped' then 'A member said no to "' || v_hand_in.title || '"' || coalesce(': ' || v_news, '.') || public.qorpera_thread_bundle(v_hand_in, v_change.parent_sha)
 		else '"' || v_hand_in.title || '" comes back: ' || case when v_stranger then 'Somebody tried it, and it does not work yet. ' else '' end || coalesce(v_news, 'it could not go on as it is. Bring it up to date with main and hand it in again.') end,
 		true, v_state in ('sent_back', 'undone', 'dropped'), v_news);
 	if v_state = 'undone' and v_change.status = 'staged' then
@@ -935,10 +944,14 @@ create constraint trigger qorpera_hand_in_change_moved after update of status, p
 create constraint trigger qorpera_hand_in_said after insert on public.qorpera_surface_session_messages
 	deferrable initially deferred for each row when (new.author_kind <> 'session') execute function public.qorpera_thread_hand_in_moved();
 
+-- WHY: counted over the repository and not for each hand-in, or a thread that starts its work over begins a new count with it.
 create function public.qorpera_thread_ahead(p_hand_in public.qorpera_thread_hand_ins)
 returns integer language sql stable security definer set search_path = '' as $$
-	select count(*)::integer from jsonb_array_elements(p_hand_in.held) as part(value) where (part.value ->> 'at')::timestamptz > coalesce((select max(word.at)
-		from public.qorpera_thread_entries as word where word.thread_id = p_hand_in.thread_id and word.word and word.from_kind = 'member'), '-infinity')
+	select count(*)::integer from public.qorpera_thread_hand_ins as piece cross join lateral jsonb_array_elements(piece.held) as part(value)
+	where piece.thread_id = p_hand_in.thread_id and piece.repository = p_hand_in.repository and (part.value ->> 'at')::timestamptz > coalesce((select max(word.at)
+		from public.qorpera_thread_entries as word left join public.qorpera_thread_hand_ins as answered on answered.id = word.hand_in_id
+		where word.thread_id = p_hand_in.thread_id and (word.word and word.from_kind = 'member'
+			or word.kind in ('landed', 'undone', 'dropped') and answered.repository = p_hand_in.repository)), '-infinity')
 $$;
 
 create function public.qorpera_thread_moved(p_thread public.qorpera_threads, p_from timestamptz, p_to timestamptz)
@@ -1468,12 +1481,12 @@ begin
 		why := coalesce(public.qorpera_thread_cannot_work(p_thread, v_at), p_thread.trouble);
 	elsif p_thread.rests_until > v_at then
 		select question.says into why from public.qorpera_thread_entries as question where question.thread_id = p_thread.id and question.ask_id = public.qorpera_thread_open_question(p_thread.id);
-		if found then now := 'needs_you'; return; end if;
+		if found then now := 'needs_you'; end if;
 		if p_thread.waited > 0 then
 			now := 'needs_you';
-			why := public.qorpera_thread_waits_for(p_thread.id) || case when isfinite(p_thread.rests_until) then '' else ' It has nothing else to do until then.' end;
-			return;
+			why := coalesce(why || ' ', '') || coalesce(public.qorpera_thread_waits_for(p_thread.id), '') || case when isfinite(p_thread.rests_until) then '' else ' It has nothing else to do until then.' end;
 		end if;
+		if now = 'needs_you' then return; end if;
 		now := 'rests';
 		why := case when p_thread.empty > 1 then p_thread.empty || ' rounds in a row moved nothing.' else 'The last round moved nothing.' end;
 	else
@@ -1547,6 +1560,7 @@ begin
 		'heardTo', v_thread.heard_to,
 		'handIns', (select coalesce(jsonb_agg(jsonb_build_object('handInId', hand_in.id, 'thing', jsonb_build_object('surfaceId', surface.id, 'slug', surface.slug, 'title', left(surface.title, 160)),
 				'sessionId', hand_in.session_id, 'changeId', hand_in.change_id, 'round', hand_in.round, 'state', hand_in.state, 'title', hand_in.title, 'summary', hand_in.summary, 'says', hand_in.says,
+				'holds', (select coalesce(jsonb_agg(jsonb_build_object('headSha', part.value ->> 'headSha', 'title', part.value ->> 'title') order by part.place), '[]') from jsonb_array_elements(hand_in.held) with ordinality as part(value, place)),
 				'tried', (select jsonb_build_object('worked', stranger.checks_summary ->> 'status' = 'passed', 'saw', coalesce(stranger.checks_summary ->> 'summary', ''))
 					from public.qorpera_surface_sessions as stranger where stranger.tries_session_id = hand_in.session_id and stranger.checks_summary ->> 'status' in ('passed', 'failed')
 						and stranger.to_prove_id = (select own.to_prove_id from public.qorpera_surface_sessions as own where own.id = hand_in.session_id) and not stranger.origin_ref ? 'looksAt'
@@ -1663,6 +1677,25 @@ begin
 	return public.qorpera_thread_summary(v_thread, v_user);
 end $$;
 
+create function public.qorpera_refuse_hand_in(p_hand_in_id uuid, p_may_come_back text[] default '{}', p_reason text default null)
+returns jsonb language plpgsql security definer set search_path = '' set lock_timeout = '3s' as $$
+declare v_hand_in public.qorpera_thread_hand_ins%rowtype; v_profile uuid; v_back constant text[] := coalesce(p_may_come_back, '{}');
+begin
+	select hand_in.* into v_hand_in from public.qorpera_thread_hand_ins as hand_in where hand_in.id = p_hand_in_id;
+	select thread.profile_id into v_profile from public.qorpera_threads as thread where thread.id = v_hand_in.thread_id;
+	if v_profile is null then raise exception 'There is no such hand-in' using errcode = 'P0002'; end if;
+	perform public.qorpera_assert_surface_member(v_profile, true);
+	perform public.qorpera_thread_held_with_work(v_hand_in.thread_id, v_hand_in.surface_id);
+	select hand_in.* into v_hand_in from public.qorpera_thread_hand_ins as hand_in where hand_in.id = p_hand_in_id;
+	if v_hand_in.state <> 'waiting' then raise exception 'Only what waits for a yes can be refused' using errcode = '55000'; end if;
+	if exists (select 1 from unnest(v_back) as asked(sha) where not v_hand_in.held @> jsonb_build_array(jsonb_build_object('headSha', asked.sha)))
+		or not exists (select 1 from jsonb_array_elements(v_hand_in.held) as part(value) where part.value ->> 'headSha' <> all (v_back)) then
+		raise exception 'What may come back is some of what it holds, and not all of it' using errcode = '22023'; end if;
+	update public.qorpera_thread_hand_ins set back = v_back where id = p_hand_in_id;
+	perform public.qorpera_discard_surface_session(v_hand_in.session_id, p_reason);
+	return jsonb_build_object('handInId', p_hand_in_id, 'state', 'dropped');
+end $$;
+
 create function public.qorpera_company_threads(p_binding jsonb, p_request jsonb)
 returns jsonb language plpgsql security definer set search_path = '' set lock_timeout = '5s' as $$
 declare
@@ -1772,6 +1805,10 @@ begin
 	select hand_in.id into v_hand_in from public.qorpera_thread_hand_ins as hand_in where hand_in.session_id = v_session;
 	if found then
 		perform public.qorpera_threads_held(new.profile_id, (select hand_in.thread_id from public.qorpera_thread_hand_ins as hand_in where hand_in.id = v_hand_in));
+		if tg_table_name = 'qorpera_surface_session_messages' and to_jsonb(new) ->> 'body' like 'The live site could not be built with %' then
+			perform public.qorpera_thread_platform_says(hand_in.thread_id, 'sent_back', to_jsonb(new) ->> 'body', hand_in.id, true, true, hand_in.title, substr(to_jsonb(new) ->> 'body', position(E'\n' in to_jsonb(new) ->> 'body') + 1))
+			from public.qorpera_thread_hand_ins as hand_in where hand_in.id = v_hand_in and hand_in.state in ('landed', 'live');
+		end if;
 		perform public.qorpera_thread_hand_in_syncs(v_hand_in);
 	else perform public.qorpera_thread_finding_told(v_session); end if;
 	return null;
@@ -1793,8 +1830,9 @@ begin
 	select hand_in.* into v_hand_in from public.qorpera_thread_hand_ins as hand_in where hand_in.session_id = p_session.id;
 	if not found then return; end if;
 	if p_kind = 'publish' then
-		perform public.qorpera_thread_platform_says(p_session.thread_id, 'sent_back', left('"' || p_change || '" is on main, but the live site could not be built with it, so it still shows the version before. What the build said:'
-			|| E'\n' || p_error, 4000), v_hand_in.id, true, true, v_hand_in.title, p_error);
+		-- WHY: written as a message of the session and told at the commit, so that whoever settles the build takes no thread before the next session.
+		insert into public.qorpera_surface_session_messages(profile_id, session_id, author_kind, body) values (p_session.profile_id, p_session.id, 'system',
+			left('The live site could not be built with "' || p_change || '", which is on main, so it still shows the version before. What the build said:' || E'\n' || p_error, 4000));
 	elsif v_hand_in.state in ('trying', 'waiting') then
 		insert into public.qorpera_surface_session_messages(profile_id, session_id, author_kind, body) values (p_session.profile_id, p_session.id, 'system',
 			left('Its preview could not be built, so nobody can see it. What the build said:' || E'\n' || p_error, 4000));
@@ -1893,11 +1931,11 @@ do $$
 declare v_name regprocedure;
 begin
 	for v_name in select procedure.oid::regprocedure from pg_catalog.pg_proc as procedure where procedure.pronamespace = 'public'::regnamespace
-		and procedure.proname ~ '^qorpera_(threads?_|company_threads$|read_threads?$|start_thread$|write_in_thread$|change_thread$)' loop
+		and procedure.proname ~ '^qorpera_(threads?_|company_threads$|read_threads?$|start_thread$|write_in_thread$|change_thread$|refuse_hand_in$)' loop
 		execute format('revoke all on function %s from public, anon, authenticated, service_role, qorpera_secret_broker', v_name);
 		if v_name::text ~ '^qorpera_(thread_(checked_out|hand_ins_to_check|hand_in_checked|turn|words|says|asks|tells|hands_in|found_false|leaves)|company_threads)\(' then
 			execute format('grant execute on function %s to service_role', v_name);
-		elsif v_name::text ~ '^qorpera_(read_threads?|start_thread|write_in_thread|change_thread)\(' then
+		elsif v_name::text ~ '^qorpera_(read_threads?|start_thread|write_in_thread|change_thread|refuse_hand_in)\(' then
 			execute format('grant execute on function %s to authenticated', v_name);
 		end if;
 	end loop;

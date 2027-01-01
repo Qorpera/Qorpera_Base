@@ -294,7 +294,7 @@ begin
 		where seen.used > current_setting('qorpera_test.places')::integer and not exists (select 1 from public.qorpera_thread_rounds as round where round.by_person and seen.at >= round.started_at and seen.at <= coalesce(round.ended_at, 'infinity'))),
 		'no more threads at work than places, apart from what a person asked for');
 	perform pg_temp.pd_holds((select round(100.0 * count(*) filter (where seen.used = 0) / count(*)) || ' percent' from (select at, max(used) as used from pg_temp.pd_seen where at < pg_temp.pd_at(2, '10:00') or at >= pg_temp.pd_at(2, '16:00') group by at
-		having not bool_and(why like 'Waits for a yes%' or now = 'back')) as seen
+		having not bool_and(coalesce(why, '') like '%Waits for a yes: %' or now = 'back')) as seen
 		having count(*) filter (where seen.used = 0) > count(*) / 8), 'and the places are not left empty');
 	perform pg_temp.pd_holds((select string_agg(format('thread %s from round %s', ran.number, ran.round), ', ') from (select thread.number, round.number as round, count(*) filter (where round.ended_as = 'nothing' and round.counted) over last_four as empty,
 			bool_or(round.by_person or round.ended_as = 'moved') over last_four as other from public.qorpera_thread_rounds as round join public.qorpera_threads as thread on thread.id = round.thread_id

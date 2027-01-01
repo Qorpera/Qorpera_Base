@@ -50,7 +50,7 @@ export type ThreadHandInState = (typeof THREAD_HAND_IN_STATES)[number];
 export const THREAD_HAND_IN_NEXT = {
 	asked: ["refused", "unchanged", "trying", "waiting", "dropped"],
 	refused: ["asked", "dropped"],
-	unchanged: ["asked"],
+	unchanged: ["asked", "waiting"],
 	trying: ["asked", "sent_back", "waiting", "dropped"],
 	sent_back: ["asked", "dropped"],
 	waiting: ["asked", "sent_back", "landing", "dropped"],
@@ -409,6 +409,7 @@ export interface ThreadHandIn {
 	readonly title: string;
 	readonly summary: string;
 	readonly says: string;
+	readonly holds: readonly { readonly headSha: string; readonly title: string }[];
 	readonly tried: { readonly worked: boolean; readonly saw: string } | null;
 	readonly mayDecide: boolean;
 	readonly askedAt: string;
@@ -570,6 +571,11 @@ export interface ThreadCalls {
 		{ readonly p_thread_id: string; readonly p_change: ThreadChange },
 		ThreadSummary
 	>;
+	readonly qorpera_refuse_hand_in: ThreadCall<
+		"web",
+		{ readonly p_hand_in_id: string; readonly p_may_come_back?: readonly string[]; readonly p_reason?: string },
+		{ readonly handInId: string; readonly state: "dropped" }
+	>;
 }
 export type ThreadCallName = keyof ThreadCalls;
 
@@ -620,6 +626,10 @@ export const THREAD_CALLS = {
 		},
 	},
 	qorpera_change_thread: { by: "web", args: { p_thread_id: "required", p_change: "required" } },
+	qorpera_refuse_hand_in: {
+		by: "web",
+		args: { p_hand_in_id: "required", p_may_come_back: "optional", p_reason: "optional" },
+	},
 } as const satisfies {
 	readonly [Name in ThreadCallName]: {
 		readonly by: ThreadCalls[Name]["by"];
@@ -668,7 +678,7 @@ export const THREAD_PROMISES = {
 		"A stranger that is stopped because its hand-in was revised says nothing: no word, and the hand-in stays as it was asked for.",
 		"A thread reaches the secrets of its home repository and of the repositories of its things, and no others: qorpera_authorize_coding_environment refuses every other name, in whatever spelling. In a turn of a thread qorpera_read_coding_turn_context carries threadSecrets, a ThreadSecrets with names only, and secretNames are the names that are set in the commands of that turn.",
 		"started, recorded and settled speak of the repository, so they are the same for every thing that lies in it. started is false only while it has never had a commit. recorded is true only while a recorded change there has not landed: not for a hand-in that was only asked for, and not for one that was refused without a recorded change. settled holds what this thread has had landed, undone and dropped there, the newest first. checks is the switch of the repository of that hand-in.",
-		"parts and back stand on work that was undone or dropped when it held several things: the commits where each of them ended, the oldest first. parts are those the no holds for, back those that the person lets come again. A hand-in that holds any of parts is refused; what a thread brings back of back is its own work again. Without them the no holds for all up to headSha.",
+		"holds lists what a stranger has seen come true of a hand-in, the oldest first, each with the commit it ended at. A no refuses all of it, unless qorpera_refuse_hand_in names what may come back. Then settled carries both lists, parts for what is refused and back for what may come back, the oldest first in each, and the word to the thread names the commits. Without them everything up to headSha is refused.",
 		"Nothing of a thread is applied directly, whatever its thing allows: every hand-in waits for a yes.",
 		"What goes wrong with a hand-in is sent back with a word: a stranger who could not do it or could not try, a build or a check that failed, a clash when it lands. It starts no reconciliation and no run of the Co-Founder, and the thread's hand-ins start no run at all except a stranger. qorpera_reconcile_surface_changes refuses the change of a hand-in. The session of a hand-in has an origin_kind of its own, thread, which brings no check-in forward.",
 		"Nothing that happens to a hand-in cancels, archives or cleans up the worker of its thread. No hand-in names that worker, and that worker names no session.",
