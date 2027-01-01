@@ -346,7 +346,9 @@ describe("ephemeral cloud runner worker", () => {
 		const executeJob = vi.fn(async () => {
 			await vi.waitFor(
 				() => {
-					expect(service.requests.filter((request) => request.action === "renew").length).toBeGreaterThanOrEqual(2);
+					expect(service.requests.filter((request) => request.action === "renew").length).toBeGreaterThanOrEqual(
+						2,
+					);
 					expect(renewalsOpenAtHeartbeat.length).toBeGreaterThan(0);
 				},
 				{ timeout: 5_000 },
