@@ -1,12 +1,30 @@
 import { type ChildProcess, execFile, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { constants, createReadStream } from "node:fs";
-import { chmod, copyFile, lstat, mkdir, mkdtemp, readdir, rm, rmdir, stat, writeFile } from "node:fs/promises";
+import {
+	chmod,
+	copyFile,
+	lstat,
+	mkdir,
+	mkdtemp,
+	readdir,
+	readFile,
+	rm,
+	rmdir,
+	stat,
+	writeFile,
+} from "node:fs/promises";
 import { extname, isAbsolute, join } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
-import { CLAUDE_BOX_LIBRARIES, CLAUDE_BOX_SETPRIV, claudeBoxHostProblem } from "@qorpera/contracts";
+import {
+	CLAUDE_BOX_LIBRARIES,
+	CLAUDE_BOX_SETPRIV,
+	claudeBoxHostProblem,
+	type ThreadBoxAsk,
+	type ThreadBoxTalk,
+} from "@qorpera/contracts";
 import { withAbortScopes } from "./abort-scope.ts";
 import {
 	CLOUD_ACTION_REVIEW_SPECIFICATION,
@@ -45,6 +63,8 @@ import {
 	withoutClaudeKeys,
 } from "./cloud-claude-key-use.ts";
 import type { CloudClaudePictures } from "./cloud-claude-picture-command.ts";
+import { ClaudeThreadMemory } from "./cloud-claude-thread-memory.ts";
+import { ClaudeThreadTalk, claudeLinesAtOnce, claudeTakesWords } from "./cloud-claude-thread-talk.ts";
 import type { CloudCodexHomeMachine, CloudCodexHomeReview } from "./cloud-codex-home.ts";
 import { cloudHomeSftpBytes } from "./cloud-home-channel.ts";
 import {
@@ -240,6 +260,7 @@ export function claudeBoxArguments(
 		resumeSessionId?: string;
 		partialMessages?: boolean;
 		maxBudgetUsd?: number;
+		thread?: boolean;
 	} = {},
 ): string[] {
 	if (options.model !== undefined && !/^[A-Za-z0-9._:[\]-]{1,128}$/.test(options.model))
@@ -275,6 +296,10 @@ export function claudeBoxArguments(
 		...(options.model ? ["--model", options.model] : []),
 		...(options.effort ? ["--effort", options.effort] : []),
 		...claudeBudgetArguments(options.maxBudgetUsd),
+		// WHY: a resumed conversation keeps the system note it began with, unless the snapshot of it is off.
+		...(options.thread
+			? ["--input-format", "stream-json", "--replay-user-messages", "--system-prompt-snapshot", "off"]
+			: []),
 		...(options.resumeSessionId ? ["--resume", options.resumeSessionId] : []),
 	];
 }
@@ -738,6 +763,7 @@ export function claudeBoxInvocation(options: {
 	tmpDir?: string;
 	noAccountMemory?: true;
 	resumeSessionId?: string;
+	thread?: boolean;
 	spending?: ClaudeBoxSpending;
 	nodeFolder: string;
 	libraryPrograms: readonly string[];
@@ -845,6 +871,7 @@ export function claudeBoxInvocation(options: {
 			mcpConfig: options.mcp !== undefined,
 			partialMessages: login === "key",
 			...(options.spending?.maxBudgetUsd !== undefined ? { maxBudgetUsd: options.spending.maxBudgetUsd } : {}),
+			...(options.thread ? { thread: true } : {}),
 			...(options.resumeSessionId !== undefined ? { resumeSessionId: options.resumeSessionId } : {}),
 		}),
 	);
@@ -1793,6 +1820,7 @@ export interface ClaudeCodeBox {
 	readonly shell: CloudClaudeHomeShell;
 	readonly files?: CloudClaudeFilesGate;
 	readonly reviewer?: ClaudeCodeReviewer;
+	readonly talk?: ThreadBoxTalk;
 	close(): Promise<void>;
 }
 
@@ -1824,6 +1852,8 @@ export interface ClaudeCodeBoxOptions {
 		readonly machine: CloudCodexHomeMachine;
 		readonly attach: (reviewer: CloudActionReviewer | undefined) => void;
 	};
+	attachReviewer?: (reviewer: CloudActionReviewer | undefined) => void;
+	thread?: ThreadBoxAsk;
 	pictures?: CloudClaudePictures;
 	proof?: {
 		transport?: NativeEgressTransport;
@@ -1870,10 +1900,36 @@ export async function startClaudeCodeBox(
 ): Promise<ClaudeCodeBox> {
 	const progress: { stage: ClaudeBoxStartStage } = { stage: "platform" };
 	try {
-		return await startBox(options, spawnBox, progress);
+		try {
+			return await startBox(options, spawnBox, progress);
+		} catch (error) {
+			if (!(error instanceof ClaudeMemoryRefused) || !options.thread) throw error;
+			return await startBox({ ...options, thread: { ...options.thread, resumes: null } }, spawnBox, progress);
+		}
 	} catch (error) {
 		throw claudeBoxStartFailure(error, progress.stage);
 	}
+}
+
+class ClaudeMemoryRefused extends Error {
+	constructor() {
+		super("Claude Code did not go on with its memory");
+	}
+}
+
+const MAX_WAITING_CHARS = 4 * CLAUDE_BOX_MAX_STDOUT_LINE_CHARS;
+const THREAD_BEGIN_MS = 60_000;
+
+async function claudeLoginStrings(login: ClaudeBoxLogin, folder: string): Promise<string[]> {
+	const secret = claudeBoxSecret(login);
+	const found = secret === undefined ? [] : [secret];
+	const file = await readFile(join(folder, ".credentials.json"), "utf8").catch(() => "{}");
+	const collect = (value: unknown): void => {
+		if (typeof value === "string" && value.length >= 20) found.push(value);
+		else if (value && typeof value === "object") for (const held of Object.values(value)) collect(held);
+	};
+	collect(JSON.parse(file));
+	return found;
 }
 
 async function removeMountDir(mountPath: string): Promise<void> {
@@ -1912,7 +1968,11 @@ async function startBox(
 		mcpConfig: options.mcp !== undefined,
 		...(options.resumeSessionId !== undefined ? { resumeSessionId: options.resumeSessionId } : {}),
 	});
-	const { folders } = resolveBoxFoldersAndCwd(options.homeFolders, options.cwd);
+	if (options.thread && options.resumeSessionId !== undefined)
+		throw new Error("A thread's memory says what it resumes");
+	if (options.thread && !claudeTakesWords(options.prompt)) throw new Error("Invalid thread prompt");
+	if (options.review && options.attachReviewer) throw new Error("One reviewer judges a run");
+	const { folders, cwd } = resolveBoxFoldersAndCwd(options.homeFolders, options.cwd);
 	const guardTools = normalizeSubagentGuardTools(options.subagentGuardTools);
 	const guardToolSet = new Set(guardTools);
 	if (options.mcp) {
@@ -1957,12 +2017,30 @@ async function startBox(
 	let shellOf: CloudClaudeHomeShell | undefined;
 	let gate: CloudClaudeFilesGate | undefined;
 	let reviewer: ClaudeCodeReviewer | undefined;
+	let refused = false;
+	let talk: ClaudeThreadTalk | undefined;
+	let heard: Promise<void> | undefined;
+	const configFolder = "folder" in login && login.folder !== undefined ? login.folder : s.config;
+	const memory = options.thread
+		? new ClaudeThreadMemory({
+				folder: configFolder,
+				cwd,
+				ask: options.thread,
+				secrets: () => claudeLoginStrings(login, configFolder),
+			})
+		: undefined;
 	const close = (): Promise<void> => {
 		closing ??= (async () => {
 			options.signal.removeEventListener("abort", onParentAbort);
 			controller.abort();
 			for (const cleanup of cleanups.reverse()) await cleanup().catch(() => undefined);
-			if (options.endSession && (filesOpened || (shellOf?.counts.channels ?? 0) > 0)) {
+			if (memory) {
+				await Promise.race([heard, delay(CLAUDE_BOX_CLOSE_MS, undefined, { ref: false })]);
+				await talk?.end();
+				if (!refused) await memory.end(talk?.conversationId, talk?.lastRow);
+				await memory.forget();
+			}
+			if (!refused && options.endSession && (filesOpened || (shellOf?.counts.channels ?? 0) > 0)) {
 				let endTimer: ReturnType<typeof setTimeout> | undefined;
 				await Promise.race([
 					options
@@ -2044,6 +2122,8 @@ async function startBox(
 				`${JSON.stringify({ hasCompletedOnboarding: true, bypassPermissionsModeAccepted: true })}\n`,
 				{ mode: 0o600, flag: "wx" },
 			);
+		const resumed = await memory?.put(signal);
+		signal.throwIfAborted();
 		const shell = new CloudClaudeHomeShell({
 			channel: options.channel,
 			sessionId: options.sessionId,
@@ -2086,7 +2166,8 @@ async function startBox(
 			...(options.proof?.transport ? { transport: options.proof.transport } : {}),
 		});
 		cleanups.push(() => relay.close());
-		if (review) {
+		const attach = review ? (made: CloudActionReviewer | undefined) => review.attach(made) : options.attachReviewer;
+		if (attach) {
 			const warmPool = new WarmClaudeReviewerPool({
 				configuration,
 				scratchRoot: options.scratchRoot,
@@ -2102,9 +2183,9 @@ async function startBox(
 				CLAUDE_WARM_REVIEWER_CONCURRENCY,
 			);
 			reviewer = made;
-			review.attach(made);
+			attach(made);
 			cleanups.push(async () => {
-				review.attach(undefined);
+				attach(undefined);
 				await made.dispose();
 			});
 		}
@@ -2133,7 +2214,9 @@ async function startBox(
 			...(options.mcp ? { mcp: options.mcp } : {}),
 			...(options.tmpDir !== undefined ? { tmpDir: options.tmpDir } : {}),
 			...(options.noAccountMemory ? { noAccountMemory: true as const } : {}),
+			...(options.thread ? { thread: true } : {}),
 			...(options.resumeSessionId !== undefined ? { resumeSessionId: options.resumeSessionId } : {}),
+			...(resumed !== undefined ? { resumeSessionId: resumed } : {}),
 		});
 		const child = spawnBox(invocation.command, invocation.args, {
 			cwd: options.scratchRoot,
@@ -2146,14 +2229,16 @@ async function startBox(
 			child.once("error", () => resolve(255));
 			child.once("close", (code, killed) => resolve(code ?? (killed ? 137 : 255)));
 		});
-		cleanups.push(async () => {
-			if (child.pid !== undefined && child.exitCode === null && child.signalCode === null) {
-				try {
-					process.kill(-child.pid, "SIGKILL");
-				} catch {
-					child.kill("SIGKILL");
-				}
+		const kill = (): void => {
+			if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return;
+			try {
+				process.kill(-child.pid, "SIGKILL");
+			} catch {
+				child.kill("SIGKILL");
 			}
+		};
+		cleanups.push(async () => {
+			kill();
 			let exitTimer: ReturnType<typeof setTimeout> | undefined;
 			await Promise.race([
 				exited,
@@ -2262,20 +2347,62 @@ async function startBox(
 		});
 		const stdin = child.stdin as Writable;
 		stdin.on("error", () => undefined);
-		stdin.end(options.prompt);
 		child.stdout?.setEncoding("utf8");
 		const stdout = child.stdout as Readable;
 		let stdoutOverflowed = false;
-		const lines = claudeBoxStdoutLines(
+		const overflow = (): void => {
+			stdoutOverflowed = true;
+			void close();
+		};
+		const said = claudeBoxStdoutLines(
 			stdout as AsyncIterable<string>,
-			(line) => filesGate?.notice(line),
-			() => {
-				stdoutOverflowed = true;
-				void close();
+			(line) => {
+				filesGate?.notice(line);
+				talk?.hear(line);
 			},
+			overflow,
 		);
+		let lines: AsyncIterable<string> = said;
+		let spoken: ThreadBoxTalk | undefined;
+		if (memory) {
+			const talking = new ClaudeThreadTalk({
+				stdin,
+				kill,
+				recorded: (id, row, ended) => memory.recorded(id, row, ended),
+				onTaken: () => void memory.save(talking.conversationId, signal, talking.lastRow),
+			});
+			talk = talking;
+			const atOnce = claudeLinesAtOnce(said, MAX_WAITING_CHARS, overflow);
+			lines = atOnce.lines;
+			heard = Promise.all([exited, atOnce.read]).then(() => talking.end());
+			void talking.say(options.prompt).catch(() => undefined);
+			if (resumed !== undefined) {
+				let timer: ReturnType<typeof setTimeout> | undefined;
+				const begun = await Promise.race([
+					talking.begun,
+					new Promise<boolean>((resolve) => {
+						timer = setTimeout(() => resolve(false), THREAD_BEGIN_MS);
+					}),
+				]);
+				clearTimeout(timer);
+				signal.throwIfAborted();
+				if (!begun) {
+					refused = true;
+					throw new ClaudeMemoryRefused();
+				}
+			}
+			memory.keepSaving(() => ({ id: talking.conversationId, row: talking.lastRow }));
+			spoken = {
+				resumed: resumed !== undefined,
+				say: (words) => talking.say(words),
+				interrupt: () => talking.interrupt(),
+				finish: () => talking.finish(),
+				saveMemory: (conversationId, saving) => memory.save(conversationId, saving, talking.lastRow),
+			};
+		} else stdin.end(options.prompt);
 		return {
 			lines,
+			...(spoken ? { talk: spoken } : {}),
 			exited,
 			stderr: () => stderr,
 			overflowed: () => stdoutOverflowed,
