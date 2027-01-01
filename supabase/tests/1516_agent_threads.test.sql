@@ -876,6 +876,12 @@ begin
 	perform pg_temp.base_assert((pg_temp.tr_thread()).failed = 2 and (pg_temp.tr_thread()).due is null, '33: but the same words start only one: ' || to_jsonb(pg_temp.tr_thread())::text);
 	perform pg_temp.tr_dana(format('select public.qorpera_write_in_thread(%L, %L, ''Still?'')', v_thread, extensions.gen_random_uuid()));
 	v_binding := pg_temp.tr_starts();
+	perform pg_temp.tr_hands(v_binding, 'portal', '3', 'The app shows one thing.');
+	perform pg_temp.tr_over(v_binding, 'Done.', '{"saved":false}');
+	perform pg_temp.tr_tries((pg_temp.tr_hand_in('portal')).session_id, 'failed', 'It does nothing.');
+	v_binding := pg_temp.tr_starts();
+	v := pg_temp.tr_calls(v_binding, 'qorpera_thread_turn');
+	perform pg_temp.base_assert((pg_temp.tr_round()).reason = 'sent_back' and v -> 'resumes' = 'null' and v -> 'resumesFrom' = 'null', '33: a memory whose last save did not hold is not gone back to: ' || (v -> 'resumes')::text);
 	perform pg_temp.tr_over(v_binding, 'Done.', '{"conversationId":"conversation-2"}');
 	perform pg_temp.tr_pass();
 	update public.qorpera_thread_hand_ins set state = 'dropped';

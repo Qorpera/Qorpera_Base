@@ -1043,7 +1043,7 @@ declare
 	v_sign text;
 	v_called_why text;
 	v_called constant text := nullif(p_leaves ->> 'called', '');
-	v_conversation constant text := nullif(btrim(p_leaves ->> 'conversationId'), '');
+	v_conversation constant text := case when p_leaves -> 'saved' is distinct from 'false' then nullif(btrim(p_leaves ->> 'conversationId'), '') end;
 begin
 	select round.* into v_round from public.qorpera_thread_rounds as round where round.thread_id = v_thread.id order by round.number desc limit 1;
 	if v_round.leaves is not null or v_round.ended_at is not null then return '{"recorded":true}'; end if;
