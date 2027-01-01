@@ -145,6 +145,19 @@ describe("the line about a login", () => {
 		]);
 	});
 
+	it("says where a company goes on with fewer agents, and offers Settings instead of another login", async () => {
+		const fewer = { ...held(14, "Delta", false, []), goesOn: true };
+		const gone = refused({ provider: "claude", trouble: "signed_out", times: 0, checkIns: [fewer] });
+		expect(loginTroubleText(gone)).toBe("You are signed out of Claude. Goes on with fewer agents: Delta.");
+		expect(loginTroubleMore({ ...gone, checkIns: [held(11, "Alfa", true), fewer] })).toBe(
+			"Login: anna@x.test. Sign in again in Settings. Goes on with fewer agents: Delta.",
+		);
+		const { buttons } = setup([gone]);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(buttons()[0]).toBe("Settings");
+		expect(buttons().join()).not.toContain("Continue");
+	});
+
 	it("speaks of a key as a key, and of no login where none of the reader's pays", () => {
 		const until = new Date(Date.now() + 3_600_000).toISOString();
 		const own = {

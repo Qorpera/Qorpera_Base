@@ -17,6 +17,7 @@ export interface WebPlanShare {
 	readonly freePercent: number;
 	readonly early: boolean;
 	readonly byDay: boolean;
+	readonly fills: boolean;
 	readonly room: WebPlanRoom | null;
 }
 
@@ -61,6 +62,7 @@ export function parsePlanRooms(value: unknown): readonly WebPlanShare[] {
 			freePercent: boundedInteger(plan.freePercent, "plan share", 0, 100),
 			early: yesOrNo(plan.early, "plan pace"),
 			byDay: yesOrNo(plan.byDay, "plan pace"),
+			fills: plan.fills === true,
 			room: plan.room === null || plan.room === undefined ? null : parseRoom(plan.room),
 		};
 	});
