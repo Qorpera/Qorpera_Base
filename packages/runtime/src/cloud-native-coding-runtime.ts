@@ -1566,6 +1566,7 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 										},
 									},
 									surfaceSession.toProve?.kind === "stranger" ? surfaceSession.toProve.wishes : undefined,
+									surfaceSession.toProve?.kind === "stranger" ? surfaceSession.toProve.keys : undefined,
 								),
 							]
 						: [],

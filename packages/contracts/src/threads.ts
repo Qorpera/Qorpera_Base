@@ -161,6 +161,8 @@ export const THREAD_LIMITS = {
 	wishChars: 1_000,
 	wishDidChars: 300,
 	wishSawChars: 300,
+	untriedParts: 4,
+	untriedPartChars: 80,
 	agreementsWaiting: 12,
 	agreementWhatChars: 300,
 	agreementWhereChars: 200,
@@ -232,6 +234,11 @@ export interface ThreadWishSeen {
 	readonly wish: number;
 	readonly met: ThreadWishAnswer;
 	readonly saw: string;
+}
+
+export interface ThreadPartUntried {
+	readonly part: string;
+	readonly needs: string;
 }
 
 export const THREAD_SETTLED_STATES = ["landed", "undone", "dropped"] as const satisfies readonly ThreadHandInState[];
@@ -616,6 +623,7 @@ export interface ThreadHandIn {
 	readonly holds: readonly { readonly headSha: string; readonly title: string }[];
 	readonly wishes: readonly ThreadWishOnCard[];
 	readonly tried: { readonly worked: boolean; readonly saw: string } | null;
+	readonly untried?: { readonly parts: readonly ThreadPartUntried[]; readonly saw: string };
 	readonly mayDecide: boolean;
 	readonly askedAt: string;
 	readonly changedAt: string;
@@ -962,6 +970,7 @@ export const THREAD_PROMISES = {
 		"A version is looked at for THREAD_LIMITS.wishes open wishes of a thing: those without an answer first, the oldest before the newer. The turn lists them in wishes, and wishesBehind says how many more wait for each thing. Nobody is refused a wish, and none is dropped: what waits behind is asked as soon as those before it have their answer.",
 		"wishes on a hand-in holds them all, and stands says where each is: in, it is asked of the stranger who tries this version; answered, an earlier version answered it or the thread says why it was not done; behind, it waits behind the others and nobody has looked; after, it was written after this version was handed in and is not in it yet. A yes or a no closes in and answered. What stands behind or after stays open for the next version.",
 		"The stranger gets the wishes that are in the version word for word as ThreadWishAsked, without what the thread says it did. It answers each as ThreadWishSeen in checksSummary.wishes: all of them, once. A report of passed or failed without them is refused. One that is not met sends the hand-in back with what was seen. One that cannot be seen from outside stops nothing and stands there as unseen. met is null where nobody has looked.",
+		"A stranger starts the work without any secret of the company. Only the stranger of a thread's hand-in gets keys in its turn: the names of the secrets that thing has, never a value, and no field when it has none. Where one of them alone keeps a part from being tried, and everything else was tried and works, it reports the status skipped with checksSummary.untried, a ThreadPartUntried for each such part. That is neither a try that worked nor one that failed: tried is null and untried on the hand-in holds the parts and what was seen of the rest. Such a hand-in waits for a member's yes, whatever its thing allows now or later, and its sentence does not count as seen come true. Anything that could be tried and does not work is failed, as before. Ordinary sessions have no keys in the turn and no such answer.",
 		"An agreement is what somebody here has to do for somebody outside. qorpera_thread_agrees makes one, changes one with its number and all its details anew, or calls it off with cancelled. It belongs to the company: it stands until somebody has answered it, also when its thread has ended. The call has no field for a member's yes, for names a member or is left out for whoever can, and a line in said by a member is refused.",
 		"mayPromise on an agreement says whether the thread may tell those outside that it stands. It is true only when both hold: somebody here has seen the newest version and taken it, and the platform reminds people here by mail. mails in the turn says whether it does. Otherwise a thread offers, and says that it will ask and come back. That holds for every letter it writes. When who took it can't after all or is not in the company any more, or when it is changed, it is an offer again.",
 		"qorpera_answer_agreement is a member's own press: seen takes it, cannot gives it back, done and fell_through say what became of it. It names the version that was shown, and refuses with changed when there is a newer one. The first to take it has it. cannot and fell_through start a round of the thread, and so does seen when the agreement may be promised from then on, because those outside wait to hear it. Somebody who had taken it and leaves the company starts one too, as a word of the platform. When the thread is paused, has ended or threads are off, the company's check-in comes forward instead, and is given the agreement once. When none can run, or two hours later no letter to the one outside has gone out from that run or from a member, every owner and admin is told.",

@@ -12,6 +12,7 @@ import {
 	parseToProveTurn,
 	strangerBrief,
 	strangerReported,
+	strangerUntried,
 	strangerWishes,
 	type ToProveTurn,
 	withOwnSentence,
@@ -158,6 +159,67 @@ describe("what must be true", () => {
 			'whatever "You would see it like this" describes and the missing key kept from you, you have not seen, and then it is `failed`',
 		);
 		expect(stranger).toContain('begins "Could not try without a key:"');
+	});
+
+	it("lets the stranger of a thread leave out what only a key of the thing kept from it", () => {
+		const raw = {
+			kind: "stranger",
+			says: "A visitor pays.",
+			shownWhen: "Press Pay: a receipt.",
+			commitSha: "c".repeat(40),
+			keys: ["STRIPE_KEY", "MAP_KEY"],
+		};
+		const brief = strangerBrief(parseToProveTurn(raw) as never, "Website");
+		expect(brief).toContain(
+			"so never call it `passed`. Once it is published it has these keys: STRIPE_KEY, MAP_KEY.",
+		);
+		expect(brief).toContain("anything you could try that does not work, makes it `failed`");
+		expect(brief).toContain("The one exception is `skipped`");
+		expect(brief).not.toContain("Could not try without a key:");
+		for (const keys of [undefined, []]) {
+			const ordinary = strangerBrief(parseToProveTurn({ ...raw, keys }) as never, "Website");
+			expect(ordinary).toContain('begins "Could not try without a key:"');
+			expect(ordinary).not.toContain("skipped");
+		}
+		for (const keys of ["STRIPE_KEY", ["stripe"], ["A", "A"], [1]])
+			expect(() => parseToProveTurn({ ...raw, keys })).toThrow("toProve.keys is invalid");
+	});
+
+	it("takes a part as untried only for a key of the thing, and only beside the status skipped", async () => {
+		const keys = ["STRIPE_KEY"];
+		const untried = [{ part: "the\npayment", needs: "STRIPE_KEY" }];
+		expect(strangerUntried(keys, "skipped", untried)).toEqual([{ part: "the payment", needs: "STRIPE_KEY" }]);
+		expect(strangerUntried(keys, "failed", undefined)).toBeUndefined();
+		for (const status of ["passed", "failed"])
+			expect(() => strangerUntried(keys, status, untried)).toThrow("untried goes with the status skipped alone");
+		for (const nothing of [undefined, []])
+			expect(() => strangerUntried(keys, "skipped", nothing)).toThrow("1 to 4 parts");
+		expect(() => strangerUntried(keys, "skipped", [{ part: "the map", needs: "MAP_KEY" }])).toThrow(
+			"needs is one of STRIPE_KEY. A part that asks for any other key is failed",
+		);
+
+		const summary = "The rest works.";
+		expect(strangerReported({ status: "skipped", summary, untried })).toBe(true);
+		expect(strangerReported({ status: "skipped", summary })).toBe(false);
+		expect(strangerReported({ status: "skipped", summary: "", untried })).toBe(false);
+
+		const reportProgress = vi.fn(async () => ({
+			sessionId: "s",
+			currentActivity: null,
+			progressSteps: [],
+			checksSummary: null,
+			updatedAt: "2027-01-01T00:00:00Z",
+		}));
+		const wish = { wish: 12, by: "Mette", says: "Green." };
+		const tool = createCodingReportProgressTool("s", { reportProgress }, [wish], keys);
+		const report = { status: "skipped", summary, untried: [{ part: "the payment", needs: "STRIPE_KEY" }] };
+		expect(() => tool.parseArguments({ checksSummary: report })).toThrow(/Still open: 12/);
+		const wishes = [{ wish: 12, met: "met", saw: "It is green." }];
+		await tool.execute(tool.parseArguments({ checksSummary: { ...report, wishes } }), {} as never);
+		expect(reportProgress).toHaveBeenCalledWith("s", { checksSummary: { ...report, wishes } }, {});
+		const ordinary = createCodingReportProgressTool("s", { reportProgress });
+		expect(JSON.stringify(ordinary.inputSchema)).not.toContain("untried");
+		expect(() => ordinary.parseArguments({ checksSummary: report })).toThrow();
 	});
 
 	it("asks a website with a mailbox for a form that sends, and for a sentence that stops before it", () => {
