@@ -2997,9 +2997,12 @@ describe("the coding executor over a thread's round", () => {
 		expect(r.host.prepareWorkspace).not.toHaveBeenCalled();
 	});
 
-	it("throws on a claim that names no lease to end", async () => {
+	it.each([
+		["names no lease to end", { leaseToken: "none" }],
+		["is over by this machine's clock", { leaseUntil: new Date(Date.now() - 1000).toISOString() }],
+	])("ends nothing on a claim that %s", async (_what, claim) => {
 		const r = round();
-		Object.assign(r.world.claim, { leaseToken: "none" });
+		Object.assign(r.world.claim, claim);
 		await expect(r.run()).rejects.toThrow("Invalid coding claim");
 		expect(r.order()).toEqual(["claim_coding_session"]);
 	});

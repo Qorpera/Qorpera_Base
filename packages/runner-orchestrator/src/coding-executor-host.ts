@@ -29,6 +29,7 @@ import {
 	type CodingCommandSecrets,
 	type CodingEnvironmentSource,
 	CodingMachineCommandSecrets,
+	type CodingSecretRepositories,
 } from "./coding-command-secrets.ts";
 import { LxdCodingCommandTransport } from "./coding-command-transport.ts";
 import type {
@@ -441,6 +442,14 @@ function guestStarting(error: unknown): boolean {
 
 function folderGuestStarting(error: unknown): boolean {
 	return guestStarting(error) || (error instanceof Error && error.message === "LXD operation failed");
+}
+
+const secretsName = ({ owner, name }: CloudCodingRepository) => `${owner}/${name}`.toLowerCase();
+
+function turnRepositories({ thread }: CodingSessionClaim): CodingSecretRepositories | undefined {
+	return (
+		thread && { things: [...new Set(thread.things.map((thing) => secretsName(thing.repository)))].sort(), home: true }
+	);
 }
 
 export class LxdCodingExecutorHost implements CodingExecutorHost {
@@ -1182,11 +1191,9 @@ export class LxdCodingExecutorHost implements CodingExecutorHost {
 	}
 	#sessionSecrets(ready: Prepared): CodingCommandSecrets | undefined {
 		const { machineId } = ready.machine;
-		const named = (repository: CloudCodingRepository) => `${repository.owner}/${repository.name}`.toLowerCase();
-		const things = ready.claim.thread?.things;
 		const repositories = ready.turnOf
-			? { things: [named(requireGitClaim(ready.claim).repository)], home: false }
-			: things && { things: [...new Set(things.map((thing) => named(thing.repository)))].sort(), home: true };
+			? { things: [secretsName(requireGitClaim(ready.claim).repository)], home: false }
+			: turnRepositories(ready.claim);
 		const secrets = this.#commandSecrets?.session(
 			machineId,
 			{
@@ -2025,6 +2032,7 @@ export class LxdCodingExecutorHost implements CodingExecutorHost {
 				machine.machineId,
 				{ companyId: claim.profileId, workerId: claim.workerId, leaseToken: claim.leaseToken },
 				signal,
+				turnRepositories(claim),
 			);
 			await folder.control.secrets(machine.machineId, signal);
 			const { viewId, replaced, packageCaches } = await this.#exclusive(machine.machineId, signal, () =>

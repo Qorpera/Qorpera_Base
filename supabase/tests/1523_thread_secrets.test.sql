@@ -167,6 +167,8 @@ begin
 			and not has_function_privilege(v_name, 'public.qorpera_coding_secrets_of(public.qorpera_coding_sessions,uuid,text)', 'execute')
 			and not has_function_privilege(v_name, 'public.qorpera_thread_secret_names(public.qorpera_coding_sessions,uuid)', 'execute'), '9: who may call: ' || v_name);
 	end loop;
+	perform pg_temp.ts_is('9: what a thread reaches is what it checks out, without the eight', (select prosrc from pg_proc where oid = 'public.qorpera_thread_reaches(public.qorpera_threads)'::regprocedure),
+		(select replace(prosrc, ' limit 8', '') from pg_proc where oid = 'public.qorpera_thread_surfaces(public.qorpera_threads)'::regprocedure));
 	perform pg_temp.base_assert(to_regprocedure('public.qorpera_authorize_coding_environment(uuid,text,uuid,uuid,text)') is null, '9: one function, so a call with five arguments lands on it');
 end $$;
 rollback;

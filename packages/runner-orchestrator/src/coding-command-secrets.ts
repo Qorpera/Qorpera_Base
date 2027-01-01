@@ -104,7 +104,6 @@ interface CommandRef {
 
 interface CachedEnvironment {
 	readonly version: string;
-	readonly of: string;
 	readonly envHash: string;
 	readonly environment: Environment;
 	readonly history: readonly string[];
@@ -232,7 +231,12 @@ export class CodingMachineCommandSecrets {
 		this.#answered.delete(machineId);
 	}
 
-	async attached(machineId: string, scope: CodingEnvironmentScope, signal: AbortSignal): Promise<void> {
+	async attached(
+		machineId: string,
+		scope: CodingEnvironmentScope,
+		signal: AbortSignal,
+		repositories?: CodingSecretRepositories,
+	): Promise<void> {
 		const session = this.#session(machineId, scope.workerId);
 		const asked = Object.freeze({
 			companyId: scope.companyId,
@@ -240,7 +244,7 @@ export class CodingMachineCommandSecrets {
 			leaseToken: scope.leaseToken,
 		});
 		signal.throwIfAborted();
-		const answer = await this.#source.environment(asked, signal);
+		const answer = await this.#environment(asked, session, repositories, signal);
 		signal.throwIfAborted();
 		const machine = this.#activeMachine(machineId, asked, session);
 		const kept = [...Object.values(answer.environment), ...answer.mask];
@@ -340,14 +344,15 @@ export class CodingMachineCommandSecrets {
 				return { environment, mask: () => mask.stream() };
 			}
 		}
-		const version = request.vaultEnvVersion ?? scope.vaultEnvVersion;
-		const askedOf = repositories ? JSON.stringify([repositories.home, ...repositories.things]) : "";
+		// WHY: the version is the one of the session's own repository. It says nothing of the secrets and grants of a thread's
+		// other repositories, so an answer kept under it would outlive a grant that was taken back.
+		const version = repositories ? undefined : (request.vaultEnvVersion ?? scope.vaultEnvVersion);
 		let environment: Environment;
 		let envHash: string;
 		let history: readonly string[];
 		let fromCache = false;
 		let refused: readonly CodingRepositoryRefused[] = [];
-		if (version !== undefined && session.cached?.version === version && session.cached.of === askedOf) {
+		if (version !== undefined && session.cached?.version === version) {
 			environment = session.cached.environment;
 			envHash = session.cached.envHash;
 			history = session.cached.history;
@@ -377,7 +382,7 @@ export class CodingMachineCommandSecrets {
 			}
 			session.envByHash.set(envHash, environment);
 			if (version !== undefined) {
-				session.cached = { version, of: askedOf, envHash, environment, history };
+				session.cached = { version, envHash, environment, history };
 			}
 		}
 		const raced = session.commands.get(request.commandId);

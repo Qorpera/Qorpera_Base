@@ -674,17 +674,32 @@ describe("the secrets of a thread, which works in several repositories", () => {
 			expect(masked(check.mask(), `it is ${value}.`)).not.toContain(value);
 	});
 
-	it("never takes one repository's answer for another's, though the vault has not changed", async () => {
+	it("asks for every command, whatever the version of the session's own vault says", async () => {
 		const f = thread();
 		const resolve = async (repositories: typeof all) =>
 			(await f.secrets.session("machine-1", f.scope, repositories).resolve(f.request("v7"), signal())).environment;
 		expect(await resolve(only("surfaces/shop"))).toEqual(served["surfaces/shop"]);
 		expect(await resolve(only("surfaces/portal"))).toEqual(served["surfaces/portal"]);
 		expect(await resolve(all)).toEqual({ NOTES_KEY: NOTES, PAY_KEY: PAY });
-		expect(await resolve(only("surfaces/shop"))).toEqual(served["surfaces/shop"]);
+		served["surfaces/shop"] = { ...served["surfaces/shop"], SHOP_KEY: PORTAL_ONLY };
+		expect(await resolve(all)).toEqual({ NOTES_KEY: NOTES, PAY_KEY: PAY, SHOP_KEY: PORTAL_ONLY });
+		f.refused.set("surfaces/shop", "not_granted");
+		expect(await resolve(all)).toEqual({ NOTES_KEY: NOTES, PAY_KEY: PAY });
 		f.environment.mockClear();
-		expect(await resolve(only("surfaces/shop"))).toEqual(served["surfaces/shop"]);
-		expect(f.asked()).toEqual([]);
+		await resolve(all);
+		expect(f.asked()).toEqual(["home", "surfaces/portal", "surfaces/shop"]);
+	});
+
+	it("knows from the session's start what a repository had that is refused before the first command", async () => {
+		const f = thread();
+		await f.secrets.attached("machine-1", f.scope, signal(), all);
+		expect(f.secrets.values("machine-1")).toEqual(
+			expect.arrayContaining([SHOP_DATABASE, PORTAL_DATABASE, PAY, NOTES]),
+		);
+		f.refused.set("surfaces/portal", "taken_off");
+		const first = await f.secrets.session("machine-1", f.scope, all).resolve(f.request(), signal());
+		expect(first.environment).toEqual({ NOTES_KEY: NOTES, PAY_KEY: PAY });
+		expect(first.refused?.of).toHaveLength(1);
 	});
 
 	it("leaves a name out as soon as it is two secrets, though both hold the same value", async () => {

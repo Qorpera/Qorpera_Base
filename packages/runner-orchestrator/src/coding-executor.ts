@@ -651,6 +651,8 @@ function optionalText(value: unknown, maximum = 8192): string | null {
 	return value === null || value === undefined ? null : text(value, maximum);
 }
 
+class CodingClaimLapsed extends Error {}
+
 export function parseCodingSessionClaim(value: unknown): CodingSessionClaim {
 	const item = codingRecord(value, "Invalid coding claim");
 	const dispatch = codingRecord(item.dispatch, "Invalid coding claim");
@@ -661,7 +663,6 @@ export function parseCodingSessionClaim(value: unknown): CodingSessionClaim {
 		) ||
 		typeof item.leaseUntil !== "string" ||
 		!Number.isFinite(Date.parse(item.leaseUntil)) ||
-		Date.parse(item.leaseUntil) <= Date.now() ||
 		!Number.isSafeInteger(item.sequence) ||
 		Number(item.sequence) < 1 ||
 		!isCloudCodingHarness(item.harness) ||
@@ -672,6 +673,7 @@ export function parseCodingSessionClaim(value: unknown): CodingSessionClaim {
 		!dispatch.goal.trim()
 	)
 		throw new Error("Invalid coding claim");
+	if (Date.parse(item.leaseUntil) <= Date.now()) throw new CodingClaimLapsed("Invalid coding claim");
 	const workspaceKind: CodingWorkspaceKind =
 		item.workspaceKind === undefined
 			? "git_repo"
@@ -928,6 +930,8 @@ export class CloudCodingExecutor {
 		try {
 			claim = parseCodingSessionClaim(value);
 		} catch (error) {
+			// WHY: a lease that is over by this clock says nothing about the claim. The turn is left to be claimed again.
+			if (error instanceof CodingClaimLapsed) throw error;
 			this.#reported("claim", error);
 			if (!(await this.#endsUnread(value, signal))) throw error;
 			return { state: "claimed", turn: Promise.resolve("failed") };

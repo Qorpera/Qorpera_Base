@@ -5551,6 +5551,35 @@ describe("a coding machine's secret values for the folder service's save check (
 		},
 	);
 
+	it("asks for a thread's home and each of its things before every turn's view attaches", async () => {
+		const f = await secretsFixture({ environment: {} });
+		f.environment.mockImplementation(async ({ repository }) =>
+			repository === undefined
+				? { environment: { API_KEY }, mask: [] }
+				: { environment: { THING_KEY: `key-of-${repository}` }, mask: [], secretIds: { THING_KEY: repository } },
+		);
+		const thing = (name: string) => ({
+			surfaceId: randomUUID(),
+			slug: name,
+			title: name,
+			repository: { host: "qorpera" as const, owner: "acme", name, baseBranch: "main" },
+			subpath: null,
+			started: true,
+			recorded: false,
+			settled: [],
+		});
+		f.claim.thread = { threadId: randomUUID(), number: 1, round: 1, things: [thing("site"), thing("app")] };
+		for (const turn of [1, 2]) {
+			f.environment.mockClear();
+			if (turn === 2) f.renew(f.claim);
+			await f.host.prepareWorkspace(f.claim, f.turn(), f.signal);
+			const asked = f.environment.mock.calls.map(([scope]) => [scope.leaseToken, scope.repository]);
+			expect(asked).toEqual([undefined, "acme/app", "acme/site"].map((of) => [f.claim.leaseToken, of]));
+			expect(f.given.at(-1)).toEqual([API_KEY, "key-of-acme/app", "key-of-acme/site"].sort());
+			f.host.endTurn(f.claim);
+		}
+	});
+
 	it("attaches no view when the values do not reach the service", async () => {
 		const f = await secretsFixture({ environment: { API_KEY } });
 		f.secrets.mockRejectedValueOnce(new Error("CODING_FOLDER_CONTROL_UNAVAILABLE"));
