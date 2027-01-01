@@ -5,6 +5,7 @@ import { presentationLocale, t } from "../../ui/preferences.ts";
 import type { CompanyController } from "../company.ts";
 import {
 	type CompanyNames,
+	elsewhereWords,
 	hasWaitedLong,
 	isQuiet,
 	needAge,
@@ -191,12 +192,14 @@ export class SessionList {
 					? t("1 has waited more than a week")
 					: t("{count} have waited more than a week", { count: hidden });
 		this.#more.setAttribute("aria-expanded", String(this.#allNeeds));
+		const elsewhere = view?.workingElsewhere ?? 0;
 		draw(
 			"working",
 			t("Working now"),
 			(view?.working ?? []).map((item) => work(item, "working")),
-			view ? t("Nobody right now") : undefined,
+			view ? (elsewhere ? elsewhereWords(elsewhere) : t("Nobody right now")) : undefined,
 		);
+		this.#groups.working.none.hidden = !view || (view.working.length > 0 && !elsewhere);
 		const waiting = view?.waiting ?? [];
 		draw(
 			"silent",
@@ -256,14 +259,22 @@ export class SessionList {
 			h("small", null, model.line),
 		);
 		const el = h(
-			"button",
+			href ? "a" : "div",
 			{
-				type: "button",
 				class: `session-row rail-agent-hub-row is-${model.tone}${model.quiet ? " is-quiet" : ""}`,
 				title: `${model.name}: ${model.line}`,
-				disabled: !href,
 				"data-session-row": model.key,
-				onclick: () => openTarget(this.#company, model.target),
+				...(href
+					? {
+							href,
+							draggable: "false",
+							onclick: (event: MouseEvent) => {
+								if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+								event.preventDefault();
+								openTarget(this.#company, model.target);
+							},
+						}
+					: {}),
 			},
 			h("span", { class: "session-row-figure" }, figure),
 			copy,

@@ -1,14 +1,16 @@
+import { CloudRpcError } from "../cloud/client.ts";
 import type { CompanySessionsView } from "../cloud/company-sessions.ts";
 import type { RealtimeResource } from "../cloud/realtime.ts";
-import { Store, throttle } from "./state.ts";
+import { Store } from "./state.ts";
 
-const REFRESH_MS = 20_000;
-const HINT_MS = 1_500;
+const REFRESH_MS = 60_000;
+const BETWEEN_MS = 20_000;
 const HINTS: ReadonlySet<RealtimeResource> = new Set(["surfaces", "activity", "sessions", "staff", "company-file"]);
 
 export interface CompanySessionsState {
 	readonly view?: CompanySessionsView;
 	readonly failed: boolean;
+	readonly missing?: boolean;
 }
 
 const kept = new WeakMap<object, CompanySessions>();
@@ -17,7 +19,8 @@ export class CompanySessions {
 	readonly store = new Store<CompanySessionsState>({ failed: false });
 	readonly #read: (signal: AbortSignal) => Promise<CompanySessionsView>;
 	readonly #signal: AbortSignal;
-	readonly #hint = throttle(() => void this.refresh(), HINT_MS);
+	#hinted: ReturnType<typeof setTimeout> | undefined;
+	#readAt = Number.NEGATIVE_INFINITY;
 	#timer: ReturnType<typeof setInterval> | undefined;
 	#reading = false;
 	#again = false;
@@ -42,7 +45,14 @@ export class CompanySessions {
 	}
 
 	hint(resource: RealtimeResource): void {
-		if (this.#active && HINTS.has(resource)) this.#hint();
+		if (!this.#active || !HINTS.has(resource) || this.#hinted !== undefined || this.state.missing) return;
+		this.#hinted = setTimeout(
+			() => {
+				this.#hinted = undefined;
+				if (document.visibilityState !== "hidden") void this.refresh();
+			},
+			Math.max(0, this.#readAt + BETWEEN_MS - Date.now()),
+		);
 	}
 
 	async refresh(): Promise<void> {
@@ -52,16 +62,20 @@ export class CompanySessions {
 			return;
 		}
 		this.#reading = true;
+		this.#readAt = Date.now();
 		try {
 			const view = await this.#read(this.#signal);
-			if (!this.#signal.aborted) this.store.set({ view, failed: false });
-		} catch {
-			if (!this.#signal.aborted) this.store.set({ failed: true });
+			if (!this.#signal.aborted) this.store.set({ view, failed: false, missing: false });
+		} catch (error) {
+			if (this.#signal.aborted) return;
+			const missing = error instanceof CloudRpcError && error.missing;
+			this.store.set({ failed: true, missing });
+			if (missing) this.#rest();
 		} finally {
 			this.#reading = false;
 			if (this.#again) {
 				this.#again = false;
-				this.#hint();
+				void this.refresh();
 			}
 		}
 	}
@@ -75,12 +89,13 @@ export class CompanySessions {
 
 	#rest(): void {
 		clearInterval(this.#timer);
+		clearTimeout(this.#hinted);
 		this.#timer = undefined;
+		this.#hinted = undefined;
 	}
 
 	#dispose(): void {
 		this.#rest();
-		this.#hint.cancel();
 		this.store.dispose();
 	}
 }

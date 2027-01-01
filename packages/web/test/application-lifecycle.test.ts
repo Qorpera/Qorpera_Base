@@ -488,6 +488,39 @@ describe("account and route ownership", () => {
 		expect(location.hash).toBe(`#/c/${profileA.profileId}/chat/${session.sessionId}`);
 	});
 
+	it("opens the Co-Founder, and keeps its row, where the database cannot read the company's sessions yet", async () => {
+		surfacesOn();
+		vi.spyOn(CloudSurfacesClient.prototype, "listSurfaces").mockResolvedValue([surfaceSummary({})]);
+		const f = mounted(`#/c/${profileA.profileId}`);
+		const cofounder = {
+			...staff,
+			id: id(40),
+			displayName: "Co-Founder",
+			role: "Co-Founder",
+			templateId: "co-founder",
+		};
+		vi.mocked(f.api.listStaff).mockResolvedValue([staff, cofounder]);
+		vi.mocked(f.cloud.rpc).mockImplementation(async (name: string) => {
+			throw new CloudRpcError(name, { message: "No function", code: "PGRST202" }, 404);
+		});
+		const create = vi.spyOn(f.api, "agentThread").mockResolvedValue({
+			sessionId: session.sessionId,
+			roomId: id(41),
+			staffAgentId: cofounder.id,
+			status: "active",
+		});
+		await draw();
+		await draw();
+		await draw();
+		expect(create).toHaveBeenCalledWith(profileA.environmentId, cofounder.id);
+		expect(location.hash).toBe(`#/c/${profileA.profileId}/chat/${session.sessionId}`);
+		expect(f.root.querySelector(".company-home")).toBeNull();
+		expect(f.root.querySelector(".session-rail")).toBeNull();
+		expect(f.root.querySelector(".cofounder-home")?.textContent).toContain("Co-Founder");
+		expect(f.root.querySelector(".rail-dock .rail-surfaces")).toBeNull();
+		expect(f.root.querySelector(".rail .rail-surfaces")).not.toBeNull();
+	});
+
 	it("waits for membership before the company's page, which opens no conversation by itself", async () => {
 		const home = `#/c/${profileA.profileId}`;
 		const f = mounted(home);

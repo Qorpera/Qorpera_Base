@@ -24,6 +24,7 @@ export const STILL_WHY = [
 	"nobody",
 	"off",
 	"used_up",
+	"needs_sign_in",
 	"no_sign",
 	"not_started",
 	"starting",
@@ -59,7 +60,7 @@ export interface CompanyWork {
 	readonly signAt: string | null;
 	readonly askedBy: string | null;
 	readonly waits: {
-		readonly for: "usage" | "sign" | "start";
+		readonly for: "usage" | "sign_in" | "sign" | "start";
 		readonly until: string | null;
 		readonly userId: string | null;
 	} | null;
@@ -97,6 +98,8 @@ export interface CompanyWentLive {
 	readonly title: string;
 	readonly surfaceSlug: string | null;
 	readonly siteSlug: string | null;
+	readonly ownHost: boolean;
+	readonly opened: boolean;
 	readonly at: string;
 	readonly changes: number;
 	readonly what: readonly string[];
@@ -119,7 +122,6 @@ export interface CompanyThing {
 	readonly sessionId: string | null;
 	readonly staffAgentId: string | null;
 	readonly address: string | null;
-	readonly picture: { readonly path: string; readonly at: string; readonly behind: number } | null;
 	readonly site: { readonly id: string; readonly slug: string } | null;
 }
 
@@ -128,7 +130,11 @@ export interface CompanyDay {
 	readonly atWorkSeconds: number;
 	readonly live: readonly CompanyWentLive[];
 	readonly strangerCan: readonly string[];
+	readonly closed: readonly { readonly title: string; readonly at: string }[];
 	readonly mailsSent: number;
+	readonly callsMade: number;
+	readonly serviceActs: number;
+	readonly browserRuns: number;
 }
 
 export interface CompanySessionsView {
@@ -140,6 +146,7 @@ export interface CompanySessionsView {
 		readonly from: "aim" | "reading";
 	} | null;
 	readonly working: readonly CompanyWork[];
+	readonly workingElsewhere: number;
 	readonly waiting: readonly CompanyWork[];
 	readonly needs: readonly CompanyNeed[];
 	readonly places: number | null;
@@ -174,6 +181,16 @@ function yes(value: unknown, label: string): boolean {
 const text = (value: unknown, label: string) => maybe(value, (item) => words(item, label));
 const maybeUuid = (value: unknown, label: string) => maybe(value, (item) => cloudUuid(item, label));
 const time = (value: unknown, label: string) => maybe(value, (item) => timestamp(item, label));
+function each<T>(value: unknown, label: string, read: (item: unknown) => T | readonly T[]): T[] {
+	return array(value, label).flatMap((item) => {
+		try {
+			return read(item);
+		} catch (error) {
+			if (error instanceof CloudShapeError) return [];
+			throw error;
+		}
+	});
+}
 const known = <T extends string>(value: unknown, all: readonly T[]): T | undefined =>
 	all.find((item) => item === value);
 
@@ -200,7 +217,7 @@ function parseWork(value: unknown): CompanyWork[] {
 			askedBy: maybeUuid(work.askedBy, "company work member"),
 			waits: waits
 				? {
-						for: known(waits.for, ["usage", "sign", "start"] as const) ?? "start",
+						for: known(waits.for, ["usage", "sign_in", "sign", "start"] as const) ?? "start",
 						until: time(waits.until, "company work waits"),
 						userId: maybeUuid(waits.userId, "company work waits"),
 					}
@@ -258,8 +275,10 @@ function parseWentLive(value: unknown): CompanyWentLive {
 		surfaceSlug: text(live.surfaceSlug, "company went live"),
 		siteSlug: text(live.siteSlug, "company went live"),
 		at: timestamp(live.at, "company went live"),
+		ownHost: yes(live.ownHost, "company went live"),
+		opened: yes(live.opened, "company went live"),
 		changes: boundedInteger(live.changes, "company went live", 0, MANY),
-		what: array(live.what, "company went live").map((item) => words(item, "company went live")),
+		what: each(live.what, "company went live", (item) => words(item, "company went live")),
 		yesBy: maybeUuid(live.yesBy, "company went live"),
 		withoutYes: boundedInteger(live.withoutYes, "company went live", 0, MANY),
 	};
@@ -271,7 +290,6 @@ function parseThing(value: unknown): CompanyThing[] {
 	const state = known(thing.state, MADE_STATES);
 	if (!kind || !state) return [];
 	const site = maybe(thing.site, (item) => cloudRecord(item, "company thing site"));
-	const picture = maybe(thing.picture, (item) => cloudRecord(item, "company thing picture"));
 	return [
 		{
 			kind,
@@ -288,13 +306,6 @@ function parseThing(value: unknown): CompanyThing[] {
 			sessionId: maybeUuid(thing.sessionId, "company thing session"),
 			staffAgentId: maybeUuid(thing.staffAgentId, "company thing agent"),
 			address: text(thing.address, "company thing address"),
-			picture: picture
-				? {
-						path: words(picture.path, "company thing picture"),
-						at: timestamp(picture.at, "company thing picture"),
-						behind: boundedInteger(picture.behind, "company thing picture", 0, MANY),
-					}
-				: null,
 			site: site
 				? { id: cloudUuid(site.id, "company thing site"), slug: words(site.slug, "company thing site") }
 				: null,
@@ -318,9 +329,10 @@ export function parseCompanySessions(value: unknown): CompanySessionsView {
 					from: aim.from === "aim" ? "aim" : "reading",
 				}
 			: null,
-		working: array(input.working, "company work").flatMap(parseWork),
-		waiting: array(input.waiting, "company work").flatMap(parseWork),
-		needs: array(input.needs, "company needs").flatMap(parseNeed),
+		working: each(input.working, "company work", parseWork),
+		workingElsewhere: boundedInteger(input.workingElsewhere, "company work", 0, MANY),
+		waiting: each(input.waiting, "company work", parseWork),
+		needs: each(input.needs, "company needs", parseNeed),
 		places: maybe(input.places, (item) => boundedInteger(item, "company places", 0, MANY)),
 		plans: boundedInteger(input.plans, "company plans", 0, MANY),
 		checkIn: maybe(input.checkIn, parseCheckIn),
@@ -335,11 +347,18 @@ export function parseCompanySessions(value: unknown): CompanySessionsView {
 		day: {
 			seconds: boundedInteger(day.seconds, "company day", 0, MANY),
 			atWorkSeconds: boundedInteger(day.atWorkSeconds, "company day", 0, MANY),
-			live: array(day.live, "company day").map(parseWentLive),
-			strangerCan: array(day.strangerCan, "company day").map((item) => words(item, "company day")),
+			live: each(day.live, "company day", parseWentLive),
+			strangerCan: each(day.strangerCan, "company day", (item) => words(item, "company day")),
+			closed: each(day.closed, "company day", (item) => {
+				const closed = cloudRecord(item, "company day");
+				return { title: words(closed.title, "company day"), at: timestamp(closed.at, "company day") };
+			}),
 			mailsSent: boundedInteger(day.mailsSent, "company day", 0, MANY),
+			callsMade: boundedInteger(day.callsMade, "company day", 0, MANY),
+			serviceActs: boundedInteger(day.serviceActs, "company day", 0, MANY),
+			browserRuns: boundedInteger(day.browserRuns, "company day", 0, MANY),
 		},
-		made: array(input.made, "company made").flatMap(parseThing),
+		made: each(input.made, "company made", parseThing),
 	};
 }
 

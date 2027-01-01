@@ -86,12 +86,16 @@ export function workLine(work: CompanyWork, names: CompanyNames, now: number): s
 			return work.waits.until
 				? t("Waits for a plan, free again {time}", { time: whenWords(work.waits.until, now) })
 				: t("Waits for a plan that is used up");
+		if (work.waits.for === "sign_in")
+			return work.waits.userId === names.me
+				? t("Waits until you sign in again")
+				: t("Waits until a login is signed in again");
 		return t("Waits to start");
 	}
 	if (work.signAt && isQuiet(work, now)) return t("Last sign {when}", { when: ago(work.signAt, now) });
 	const does = work.doing ?? reasonWords(work, names);
 	if (does) return does;
-	return work.startedAt ? t("At work since {time}", { time: whenWords(work.startedAt, now) }) : t("Gets ready");
+	return work.startedAt ? t("At work since {time}", { time: whenWords(work.startedAt, now) }) : t("At work");
 }
 
 export function needName(need: CompanyNeed, names: CompanyNames): string {
@@ -241,6 +245,21 @@ export function stillWords(view: CompanySessionsView, names: CompanyNames, now: 
 				next: t("It goes on by itself then."),
 			};
 		}
+		case "needs_sign_in": {
+			const held = view.waiting.filter((work) => work.waits?.for === "sign_in");
+			const mine = held.some((work) => work.waits?.userId === names.me);
+			const whose = held.find((work) => work.waits?.userId)?.waits?.userId;
+			return {
+				title,
+				why: mine
+					? t("Its work waits because your login has to be signed in again.")
+					: whose
+						? t("Its work waits because {name}'s login has to be signed in again.", { name: names.member(whose) })
+						: t("Its work waits because a login has to be signed in again."),
+				next: t("It goes on after a new sign-in, not by itself."),
+				...(mine ? { act: "logins" as const } : {}),
+			};
+		}
 		case "no_sign": {
 			const count = view.waiting.filter((work) => work.waits?.for === "sign").length;
 			return {
@@ -254,7 +273,7 @@ export function stillWords(view: CompanySessionsView, names: CompanyNames, now: 
 			};
 		}
 		case "not_started": {
-			const count = view.waiting.length;
+			const count = view.waiting.filter((work) => work.waits?.for === "start").length;
 			return {
 				title,
 				why:
@@ -315,9 +334,16 @@ export function stillWords(view: CompanySessionsView, names: CompanyNames, now: 
 	}
 }
 
+export function elsewhereWords(count: number): string {
+	return count === 1
+		? t("1 in another member's private talk")
+		: t("{count} in other members' private talks", { count });
+}
+
 export function atWorkWords(view: CompanySessionsView): string {
-	const count = view.working.length;
-	return count === 1 ? t("1 at work right now.") : t("{count} at work right now.", { count });
+	const count = view.working.length + view.workingElsewhere;
+	const all = count === 1 ? t("1 at work right now.") : t("{count} at work right now.", { count });
+	return view.workingElsewhere ? `${all} ${elsewhereWords(view.workingElsewhere)}.` : all;
 }
 
 export interface DayFact {
@@ -344,13 +370,17 @@ export function dayWords(
 			? { label: t("At work"), value: length(day.atWorkSeconds), note: t("stood still {still}", { still }) }
 			: { label: t("At work"), value: t("Nobody"), note: t("stood still {still}", { still }) },
 	];
-	if (day.live.length) {
-		const changes = day.live.reduce((sum, item) => sum + item.changes, 0);
-		const without = day.live.reduce((sum, item) => sum + item.withoutYes, 0);
-		const yesBy = day.live.every((item) => item.yesBy === names.me);
+	const live = day.live.filter((item) => !item.ownHost && !item.opened);
+	const opened = day.live.filter((item) => item.opened);
+	const sent = day.live.filter((item) => item.ownHost);
+	const titles = (items: readonly { readonly title: string }[]) => list.format(items.map((item) => item.title));
+	if (live.length) {
+		const changes = live.reduce((sum, item) => sum + item.changes, 0);
+		const without = live.reduce((sum, item) => sum + item.withoutYes, 0);
+		const yesBy = live.every((item) => item.yesBy === names.me);
 		facts.push({
 			label: t("Went live"),
-			value: list.format(day.live.map((item) => item.title)),
+			value: titles(live),
 			note: [
 				changes === 1 ? t("1 change") : t("{count} changes", { count: changes }),
 				without > 0
@@ -372,6 +402,24 @@ export function dayWords(
 			value: first,
 			...(others.length ? { note: t("and {count} more", { count: others.length }) } : {}),
 		});
+	if (opened.length) facts.push({ label: t("Opened to everybody"), value: titles(opened) });
+	if (day.closed.length) facts.push({ label: t("Closed to the public"), value: titles(day.closed) });
+	if (sent.length) facts.push({ label: t("Sent to the company's own host"), value: titles(sent) });
+	if (day.callsMade > 0)
+		facts.push({
+			label: t("Phone calls"),
+			value: day.callsMade === 1 ? t("1 was made") : t("{count} were made", { count: day.callsMade }),
+		});
+	if (day.serviceActs > 0)
+		facts.push({
+			label: t("In connected services"),
+			value: day.serviceActs === 1 ? t("1 thing done") : t("{count} things done", { count: day.serviceActs }),
+		});
+	if (day.browserRuns > 0)
+		facts.push({
+			label: t("On websites, with a browser"),
+			value: day.browserRuns === 1 ? t("1 piece of work") : t("{count} pieces of work", { count: day.browserRuns }),
+		});
 	if (day.mailsSent > 0)
 		facts.push({
 			label: t("Emails"),
@@ -386,14 +434,6 @@ export function dayWords(
 	};
 }
 
-export function pictureWords(picture: NonNullable<CompanyThing["picture"]>, now: number): string {
-	const time = whenWords(picture.at, now);
-	if (picture.behind === 0) return t("Picture from {time}", { time });
-	return picture.behind === 1
-		? t("Picture from {time}, 1 change ago", { time })
-		: t("Picture from {time}, {count} changes ago", { time, count: picture.behind });
-}
-
 export function wentLiveLine(live: CompanyWentLive, names: CompanyNames, now: number): string {
 	const yes =
 		live.withoutYes > 0
@@ -403,7 +443,8 @@ export function wentLiveLine(live: CompanyWentLive, names: CompanyNames, now: nu
 					? t("you said yes")
 					: t("{name} said yes", { name: names.member(live.yesBy) })
 				: undefined;
-	return [whenWords(live.at, now), yes].filter(Boolean).join(", ");
+	const how = live.opened ? t("opened to everybody") : live.ownHost ? t("sent to the company's own host") : "";
+	return [whenWords(live.at, now), how, yes].filter(Boolean).join(", ");
 }
 
 export function stateWords(state: MadeState): string {

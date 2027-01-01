@@ -3465,6 +3465,15 @@ export function mountApplication(
 					showThreadSkeleton(t("Opening company"));
 					return;
 				}
+				const cofounder = companySessionsOf(controller)?.state.missing ? controller.cofounderId() : undefined;
+				if (cofounder) {
+					closeCompanyHome();
+					navigate(
+						{ name: "company", profileId: controller.profile.profileId, section: "staff", id: cofounder },
+						true,
+					);
+					return;
+				}
 				if (!companyHome) {
 					const startConversation = conversationStarter();
 					const sites = createWebSites(cloud, controller.profile);
@@ -3495,13 +3504,12 @@ export function mountApplication(
 									thing.site?.slug ?? thing.slug,
 									signal,
 								),
-							image: (path, signal) => (cardImage ? cardImage(path, signal) : Promise.resolve(null)),
 							openLogins: () => openSettings("ai-subscriptions"),
 							turnCheckInOn: () => {
 								const checkIn = companySessionsOf(controller)?.state.view?.checkIn;
 								const surfaces = surfacesOf(controller);
 								if (checkIn && surfaces)
-									void toggleAutomation(controller, surfaces, checkIn.id).then(() =>
+									void toggleAutomation(controller, surfaces, checkIn.id, true).then(() =>
 										companySessionsOf(controller)?.refresh(),
 									);
 							},
