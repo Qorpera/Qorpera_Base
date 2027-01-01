@@ -1,0 +1,4 @@
+set local lock_timeout = '3s';
+alter table public.qorpera_surface_sessions validate constraint qorpera_surface_sessions_thread_id_fkey;
+alter table public.qorpera_surface_sessions validate constraint qorpera_surface_sessions_thread_check;
+alter table public.qorpera_surface_sessions validate constraint qorpera_surface_sessions_origin_kind_check;
