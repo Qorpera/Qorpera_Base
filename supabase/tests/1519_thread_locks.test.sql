@@ -48,11 +48,12 @@ select dblink_exec('tl_' || name, 'set role authenticated'), dblink_exec('tl_' |
 from unnest(array['member', 'other']) as name;
 select dblink_exec('tl_' || name, 'set role service_role'), dblink_exec('tl_' || name, 'set request.jwt.claims = ''{"role":"service_role"}''') from unnest(array['run', 'again']) as name;
 
-create function pg_temp.tl_race(p_first text, p_call text, p_second text, p_then text) returns jsonb language plpgsql as $$
+create function pg_temp.tl_race(p_first text, p_call text, p_second text, p_then text, p_held text default null) returns jsonb language plpgsql as $$
 declare v_waited boolean := false; v_first text; v_second text; v_error text;
 begin
 	perform dblink_exec('tl_' || p_first, 'begin');
 	select answer into v_first from dblink('tl_' || p_first, 'select (' || p_call || ')::text') as call(answer text);
+	if p_held is not null then perform dblink_exec('tl_' || p_first, p_held); end if;
 	perform dblink_send_query('tl_' || p_second, 'select (' || p_then || ')::text');
 	for v_try in 1 .. 100 loop
 		v_waited := current_setting('qorpera_test.tl_' || p_first || '_pid')::integer = any (pg_blocking_pids(current_setting('qorpera_test.tl_' || p_second || '_pid')::integer));
@@ -144,6 +145,52 @@ declare v jsonb := pg_temp.tl_race('member', format('public.qorpera_change_threa
 begin
 	perform pg_temp.base_assert(v -> 'waited' = 'true' and v -> 'error' = 'null' and v #>> '{first,state}' = 'ended' and v #> '{second,revises}' = 'true' and (pg_temp.tr_hand_in('shop', 2)).state = 'dropped' and (pg_temp.tr_hand_in('shop', 3)).head_sha = repeat('d', 40),
 		'4: one ends while the other revises: ' || v::text);
+end $$;
+insert into auth.users(id, email, raw_user_meta_data) values ('15190000-0000-4000-8000-000000000001', 'olga9@example.test', '{"name":"Olga"}');
+select dblink_exec('tl_' || name, 'set role authenticated'), dblink_exec('tl_' || name, 'set request.jwt.claims = ''{"role":"authenticated","sub":"15190000-0000-4000-8000-000000000001"}''') from unnest(array['other', 'again']) as name;
+create function pg_temp.tl_olga() returns void language sql as $$
+	insert into public.qorpera_profile_members(profile_id, user_id, email, role) values (pg_temp.clp_company(), '15190000-0000-4000-8000-000000000001', 'olga9@example.test', 'admin')
+$$;
+create function pg_temp.tl_leaves() returns text language sql as $$ select format('public.qorpera_leave_hosted_profile(%L)', pg_temp.clp_company()) $$;
+create function pg_temp.tl_word(p_says text) returns text language sql as $$ select format('public.qorpera_say_to_threads(%L, %L, %L)', pg_temp.clp_company(), extensions.gen_random_uuid(), p_says) $$;
+create function pg_temp.tl_fell(p_says text) returns boolean language sql as $$
+	select count(*) = 1 and bool_and(word.taken_back_at is not null and word.taken_back_by is null and exists (select 1 from public.qorpera_thread_entries as line where line.standing_word_id = word.id and line.from_kind = 'platform'))
+	from public.qorpera_thread_standing_words as word where word.says = p_says
+$$;
+select pg_temp.tl_olga();
+do $$
+declare v jsonb := pg_temp.tl_race('again', pg_temp.tl_leaves(), 'other', pg_temp.tl_word('Said while leaving.'));
+begin
+	perform pg_temp.base_assert(v -> 'waited' = 'false' and v -> 'error' = 'null' and v #> '{second,wordId}' is not null and pg_temp.tl_fell('Said while leaving.'), '5: a word said before a removal is over falls with it: ' || v::text);
+end $$;
+select pg_temp.tl_olga();
+do $$
+declare v jsonb := pg_temp.tl_race('other', pg_temp.tl_word('Said just before.'), 'again', pg_temp.tl_leaves());
+begin
+	perform pg_temp.base_assert(v -> 'waited' = 'true' and v -> 'error' = 'null' and v -> 'second' = 'true' and pg_temp.tl_fell('Said just before.'), '5: a removal waits for a word that is being said, and takes it along: ' || v::text);
+end $$;
+select pg_temp.tl_olga();
+do $$
+declare v jsonb := pg_temp.tl_race('again', pg_temp.tl_leaves(), 'other', pg_temp.tl_word('Said too late.'), 'set constraints all immediate');
+begin
+	perform pg_temp.base_assert(v -> 'waited' = 'true' and v ->> 'error' like '%speak to all of them%' and not exists (select 1 from public.qorpera_thread_standing_words where says = 'Said too late.'), '5: a word that waits for a removal is not said any more: ' || v::text);
+end $$;
+select pg_temp.tl_olga();
+insert into public.qorpera_agreements(profile_id, number, thread_id, what, day, at_time, zone, outside_name, said) select pg_temp.clp_company(), number, (pg_temp.tr_thread(3)).id, 'Visit ' || number, current_date + 5, '10:00', 'UTC', 'Kim', '[{"by":"Kim","says":"Yes."}]'
+from generate_series(1, 2) as number;
+create function pg_temp.tl_seen(p_number integer) returns text language sql as $$
+	select format('public.qorpera_answer_agreement(%L, 1, ''seen'')', known.id) from public.qorpera_agreements as known where known.profile_id = pg_temp.clp_company() and known.number = p_number
+$$;
+do $$
+declare v jsonb := pg_temp.tl_race('member', pg_temp.tl_seen(1), 'other', pg_temp.tl_seen(1));
+begin
+	perform pg_temp.base_assert(v -> 'waited' = 'true' and v #>> '{first,state}' = 'taken' and v ->> 'error' like '%has taken it already%' and (select taken_by = pg_temp.cis_dana() from public.qorpera_agreements where number = 1), '6: of two who take it at the same moment the first has it: ' || v::text);
+end $$;
+do $$
+declare v jsonb := pg_temp.tl_race('run', format('public.qorpera_thread_agrees(%L, %L)', pg_temp.tl('run 3'), jsonb_build_object('key', 'move', 'agreement', 2, 'what', 'Visit 2', 'day', to_char(current_date + 6, 'YYYY-MM-DD'), 'time', '10:00',
+	'with', '{"name":"Kim"}'::jsonb, 'said', '[{"by":"Kim","says":"A day later, please."}]'::jsonb)), 'member', pg_temp.tl_seen(2));
+begin
+	perform pg_temp.base_assert(v -> 'waited' = 'true' and v #> '{first,version}' = '2' and v ->> 'error' like '%has changed since it was shown%' and (select taken_by is null from public.qorpera_agreements where number = 2), '6: nobody takes the time it had while the agent moves it: ' || v::text);
 end $$;
 do $$
 declare v_table text; v_columns text; v_expected bigint; v_count bigint; v_wrong text[] := '{}'; v_first xid := current_setting('qorpera_test.tl_first_xid')::xid;
