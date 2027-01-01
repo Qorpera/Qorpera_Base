@@ -2819,16 +2819,21 @@ Members of the company only, signed in; everyone else gets the same refusal as f
 - `still` `{why, since, worked, until}` or null, null whenever somebody works. `why` is one of `paused`, `no_hours`, `refused`, `signed_out`, `none`,
   `nobody`, `off`, `used_up`, `no_sign`, `needs_sign_in`, `not_started`, `starting`, `unattended`, `check_in_off`, `new`, `look_failed`, `waits`,
   `nothing_found`, `between`. `worked` is false only for a company in which no run ever started.
-- `day` `{from, seconds, atWorkSeconds, live[], closed[], strangerCan[], mailsSent, callsMade, serviceActs, browserRuns}`, at most the last 24 hours and never
+- `day` `{from, seconds, atWorkSeconds, live[], closed[], strangerCan[], mailsSent, callsMade, serviceActs, browserRuns, privateActs}`, at most the last 24 hours and never
   from before the company began. Work that overlaps counts once, and a run's silence is no work, also after somebody stopped it. `live[]` also says what
   was `opened` to everybody without a new version, what went to the company's `ownHost`, and how many changes went live without a member's yes
-  (`withoutYes`). `strangerCan[]` leaves out what was tried in another version than the one that went live. `serviceActs` counts acts in connected services
-  that were allowed, `browserRuns` the runs that acted on websites. What a command on a machine sent by itself is not known and not in here.
+  (`withoutYes`). `strangerCan[]` leaves out what was tried in another version than the one that went live. `serviceActs` counts
+  acts in other services that were allowed, `browserRuns` the runs that acted on websites. What another member's private talk did counts in `privateActs`
+  alone: a number, never of what kind. An act on a machine counts only when a member approved it or its review found that it reaches out
+  (`action.ownMachine` is false). Not known, and not in here: what a command on a machine sends by itself, and what a live app's own server sends. So a
+  client never says that nothing changed outside, only that Qorpera sees nothing, and names both where the day's details are.
 - `made[].lastSummary` is the session's plain `notice` when it wrote one, else the change's summary.
 
-`qorpera_site_turns` keeps, for no client to read, when a website or an app link opened to everybody and when it closed, from this migration on.
+`qorpera_site_turns` keeps, for no client to read, when a website or an app link opened to everybody and when it closed, from this migration on, also when an app's machine is
+removed. Websites switched off for all companies at once are not noted there.
 
-A client leaves out an element it cannot read, and a row whose `kind` or `state` it does not know. Read it again when a hint comes, at most every 20 seconds.
+A client leaves out an element it cannot read, and a row whose `kind` or `state` it does not know. Read it again when a hint comes, at most every 20 seconds, save right
+after the member's own act.
 
 ## 3. Realtime
 

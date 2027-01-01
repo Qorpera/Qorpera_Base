@@ -19,7 +19,7 @@ export class CompanySessions {
 	readonly store = new Store<CompanySessionsState>({ failed: false });
 	readonly #read: (signal: AbortSignal) => Promise<CompanySessionsView>;
 	readonly #signal: AbortSignal;
-	#hinted: ReturnType<typeof setTimeout> | undefined;
+	#waiting: ReturnType<typeof setTimeout> | undefined;
 	#readAt = Number.NEGATIVE_INFINITY;
 	#timer: ReturnType<typeof setInterval> | undefined;
 	#reading = false;
@@ -45,14 +45,20 @@ export class CompanySessions {
 	}
 
 	hint(resource: RealtimeResource): void {
-		if (!this.#active || !HINTS.has(resource) || this.#hinted !== undefined || this.state.missing) return;
-		this.#hinted = setTimeout(
-			() => {
-				this.#hinted = undefined;
-				if (document.visibilityState !== "hidden") void this.refresh();
-			},
-			Math.max(0, this.#readAt + BETWEEN_MS - Date.now()),
-		);
+		if (HINTS.has(resource)) this.#soon();
+	}
+
+	#soon(): void {
+		if (!this.#active || this.#waiting !== undefined || this.state.missing) return;
+		const wait = this.#readAt + BETWEEN_MS - Date.now();
+		if (wait <= 0) {
+			void this.refresh();
+			return;
+		}
+		this.#waiting = setTimeout(() => {
+			this.#waiting = undefined;
+			if (document.visibilityState !== "hidden") this.#soon();
+		}, wait);
 	}
 
 	async refresh(): Promise<void> {
@@ -83,15 +89,16 @@ export class CompanySessions {
 	#seen(): void {
 		this.#rest();
 		if (document.visibilityState === "hidden") return;
-		void this.refresh();
-		this.#timer = setInterval(() => void this.refresh(), REFRESH_MS);
+		if (this.state.missing) return;
+		this.#soon();
+		this.#timer = setInterval(() => this.#soon(), REFRESH_MS);
 	}
 
 	#rest(): void {
 		clearInterval(this.#timer);
-		clearTimeout(this.#hinted);
+		clearTimeout(this.#waiting);
 		this.#timer = undefined;
-		this.#hinted = undefined;
+		this.#waiting = undefined;
 	}
 
 	#dispose(): void {

@@ -394,11 +394,33 @@ create trigger qorpera_company_sites_turned after insert or delete or update of 
 	live_deployment_id, app_auth_mode, published_at, machine_id, kind on public.qorpera_company_sites
 	for each row execute function public.qorpera_site_turned();
 
-create function public.qorpera_company_acts_outside(p_profile_id uuid, p_from timestamptz, p_to timestamptz)
-returns table (kind text, run_id uuid)
+create function public.qorpera_machine_sites_turned()
+returns trigger language plpgsql security definer set search_path = '' as $$
+begin
+	insert into public.qorpera_site_turns(profile_id, site_id, title, opened, by_user_id)
+	select site.profile_id, site.id, coalesce(site.title, site.slug), new.removed_at is null and new.desired_state <> 'deleted', auth.uid()
+	from public.qorpera_company_sites as site cross join public.qorpera_site_settings as settings
+	where site.machine_id = new.id and site.kind = 'app' and site.app_auth_mode = 'public' and site.published_at is not null
+		and site.taken_down_at is null and settings.enabled and settings.apps_enabled;
+	return null;
+end $$;
+revoke all on function public.qorpera_machine_sites_turned() from public, anon, authenticated, service_role, qorpera_secret_broker;
+create trigger qorpera_company_machines_sites_turned after update of removed_at, desired_state on public.qorpera_company_machines
+	for each row when ((old.removed_at is null and old.desired_state <> 'deleted') is distinct from (new.removed_at is null and new.desired_state <> 'deleted'))
+	execute function public.qorpera_machine_sites_turned();
+
+create index qorpera_member_email_drafts_talk on public.qorpera_member_email_drafts(session_id, updated_at) where status = 'sent';
+
+create function public.qorpera_company_acts_outside(p_profile_id uuid, p_user_id uuid, p_from timestamptz, p_to timestamptz)
+returns table (kind text, hidden boolean, act_id uuid)
 language sql stable security definer set search_path = '' as $$
-	select case when act.tool_name in ('computer_browser', 'computer_desktop', 'machine_screen', 'company_account', 'fill_company_account')
-		then 'browser' else 'service' end as kind, act.run_id
+	with talk as (
+		select item.id, not (item.audience_kind = 'company' or item.audience_user_id is not distinct from p_user_id) as hidden
+		from public.qorpera_shared_sessions as item where item.profile_id = p_profile_id
+	)
+	select case when act.tool_name in ('computer_browser', 'computer_desktop', 'company_account', 'fill_company_account') then 'browser'
+			else 'service' end as kind, not (run.audience_kind = 'company' or run.audience_user_id is not distinct from p_user_id) as hidden,
+		case when act.tool_name in ('computer_browser', 'computer_desktop', 'company_account', 'fill_company_account') then run.id else act.id end as act_id
 	from public.qorpera_execution_runs as run
 	join public.qorpera_action_reviews as act on act.run_id = run.id
 	where run.profile_id = p_profile_id and run.created_at > p_from - interval '14 days'
@@ -406,11 +428,19 @@ language sql stable security definer set search_path = '' as $$
 		and coalesce(act.consumed_at, act.created_at) > p_from and coalesce(act.consumed_at, act.created_at) <= p_to
 		and act.tool_name not in ('send_mail', 'place_phone_call', 'publish_site', 'share_app', 'manage_site', 'unpublish_site',
 			'save_coding_value', 'manage_hook', 'archive_surface', 'data_apply')
-		and (act.tool_name not in ('machine_run', 'home_command', 'home_change', 'computer_shell') or act.consumed_at is not null)
-		and act.reason not like 'Testing a product or driving an app on a company machine''s desktop is part of every agent''s job,%'
+		and (act.tool_name not in ('machine_run', 'home_command', 'home_change', 'computer_shell', 'machine_screen')
+			or act.consumed_at is not null or act.action -> 'ownMachine' = 'false')
+	union all
+	select 'call', talk.hidden, call.call_id from talk join public.qorpera_phone_calls as call on call.session_id = talk.id
+		and call.created_at > p_from - interval '1 day' and call.created_at <= p_to
+	where (call.connected_at is not null or call.provider_call_sid is not null)
+		and coalesce(call.connected_at, call.started_at, call.created_at) > p_from and coalesce(call.connected_at, call.started_at, call.created_at) <= p_to
+	union all
+	select 'mail', talk.hidden, draft.interaction_id from talk join public.qorpera_member_email_drafts as draft on draft.session_id = talk.id
+		and draft.status = 'sent' and draft.updated_at > p_from and draft.updated_at <= p_to
 $$;
 
-create function public.qorpera_company_day(p_profile_id uuid, p_from timestamptz, p_to timestamptz)
+create function public.qorpera_company_day(p_profile_id uuid, p_user_id uuid, p_from timestamptz, p_to timestamptz)
 returns jsonb language sql stable security definer set search_path = '' as $$
 	with turn as materialized (
 		select distinct on (item.site_id) item.site_id, item.title, item.opened, item.by_user_id, item.at
@@ -462,7 +492,7 @@ returns jsonb language sql stable security definer set search_path = '' as $$
 		from public.qorpera_company_work_spans(p_profile_id, p_from, p_to) as span
 		where span.ended_at > greatest(span.started_at, p_from)
 	), act as materialized (
-		select acted.kind, acted.run_id from public.qorpera_company_acts_outside(p_profile_id, p_from, p_to) as acted
+		select distinct acted.kind, acted.hidden, acted.act_id from public.qorpera_company_acts_outside(p_profile_id, p_user_id, p_from, p_to) as acted
 	)
 	select jsonb_build_object('from', p_from, 'seconds', floor(extract(epoch from p_to - p_from))::integer,
 		'atWorkSeconds', coalesce((select floor(sum(extract(epoch from upper(part.at) - lower(part.at))))::integer
@@ -479,15 +509,11 @@ returns jsonb language sql stable security definer set search_path = '' as $$
 		'mailsSent', (select count(*)::integer from public.qorpera_company_mail_outbox as mail
 			where mail.profile_id = p_profile_id and mail.status = 'sent' and mail.settled_at > p_from and mail.settled_at <= p_to
 				and mail.created_at > p_from - interval '7 days')
-			+ (select count(*)::integer from public.qorpera_member_email_drafts as draft
-				join public.qorpera_shared_sessions as talk on talk.id = draft.session_id
-				where talk.profile_id = p_profile_id and draft.status = 'sent' and draft.updated_at > p_from and draft.updated_at <= p_to),
-		'callsMade', (select count(*)::integer from public.qorpera_phone_calls as call
-			where call.profile_id = p_profile_id and (call.connected_at is not null or call.provider_call_sid is not null)
-				and coalesce(call.connected_at, call.started_at, call.created_at) > p_from
-				and coalesce(call.connected_at, call.started_at, call.created_at) <= p_to),
-		'serviceActs', (select count(*)::integer from act where act.kind = 'service'),
-		'browserRuns', (select count(distinct act.run_id)::integer from act where act.kind = 'browser'))
+			+ (select count(*)::integer from act where act.kind = 'mail' and not act.hidden),
+		'callsMade', (select count(*)::integer from act where act.kind = 'call' and not act.hidden),
+		'serviceActs', (select count(*)::integer from act where act.kind = 'service' and not act.hidden),
+		'browserRuns', (select count(*)::integer from act where act.kind = 'browser' and not act.hidden),
+		'privateActs', (select count(*)::integer from act where act.hidden))
 $$;
 
 create function public.qorpera_read_company_sessions(p_profile_id uuid)
@@ -541,7 +567,10 @@ begin
 		if v_ended is null then
 			select max(span.ended_at) into v_ended
 			from (select run.created_at from public.qorpera_execution_runs as run join public.qorpera_runner_jobs as job on job.id = run.job_id
-				where run.profile_id = p_profile_id and job.started_at is not null order by run.created_at desc limit 1) as newest
+				where run.profile_id = p_profile_id and job.started_at is not null
+					and exists (select 1 from public.qorpera_runner_assignments as attempt where attempt.run_id = run.id and attempt.accepted_at is not null)
+					and not exists (select 1 from public.qorpera_wake_occurrences as wake where wake.run_id = run.id and wake.source_kind = 'light-ask')
+				order by run.created_at desc limit 1) as newest
 			cross join lateral public.qorpera_company_work_spans(p_profile_id, newest.created_at, v_now) as span;
 		end if;
 		v_since := coalesce(v_ended, v_company.created_at);
@@ -573,7 +602,7 @@ begin
 		'still', case when v_why is not null then jsonb_build_object('why', v_why, 'since', v_since, 'worked', v_ended is not null,
 			'until', case v_why when 'used_up' then coalesce((v_check_in #>> '{login,until}')::timestamptz,
 				(select min((item #>> '{waits,until}')::timestamptz) from jsonb_array_elements(v_waiting) as item)) end) end,
-		'day', public.qorpera_company_day(p_profile_id, greatest(v_now - interval '24 hours', v_company.created_at), v_now),
+		'day', public.qorpera_company_day(p_profile_id, v_user, greatest(v_now - interval '24 hours', v_company.created_at), v_now),
 		'made', public.qorpera_company_made(p_profile_id, v_now));
 end $$;
 
@@ -582,8 +611,8 @@ revoke all on function public.qorpera_one_line(text, integer), public.qorpera_si
 	public.qorpera_change_handed_in(uuid, text), public.qorpera_run_waits_for(uuid),
 	public.qorpera_company_work_now(uuid, uuid, timestamptz), public.qorpera_company_work_spans(uuid, timestamptz, timestamptz),
 	public.qorpera_company_needs(uuid, uuid, timestamptz), public.qorpera_company_check_in(uuid),
-	public.qorpera_company_made(uuid, timestamptz), public.qorpera_company_acts_outside(uuid, timestamptz, timestamptz),
-	public.qorpera_company_day(uuid, timestamptz, timestamptz), public.qorpera_read_company_sessions(uuid)
+	public.qorpera_company_made(uuid, timestamptz), public.qorpera_company_acts_outside(uuid, uuid, timestamptz, timestamptz),
+	public.qorpera_company_day(uuid, uuid, timestamptz, timestamptz), public.qorpera_read_company_sessions(uuid)
 	from public, anon, authenticated, service_role, qorpera_secret_broker;
 grant execute on function public.qorpera_read_company_sessions(uuid) to authenticated;
 comment on function public.qorpera_read_company_sessions(uuid) is

@@ -110,6 +110,7 @@ div.session-row:hover { background: none; }
 .company-day-facts > p { flex: 1 1 260px; padding-left: 24px; border-left: 1px solid var(--border-strong); }
 .company-each { margin-top: -8px; color: var(--text-muted); font-size: 13px; }
 .company-each[hidden] { display: none; }
+.company-unseen { margin-top: 7px; max-width: 62ch; font-size: 12.5px; line-height: 17px; }
 .company-each summary { display: inline-block; margin: 0; font-weight: 500; cursor: default; list-style: none; }
 .company-each summary::-webkit-details-marker { display: none; }
 .company-each summary::after { content: "›"; display: inline-block; margin-left: 5px; font-weight: 620; transition: transform var(--motion-fast) ease; }
