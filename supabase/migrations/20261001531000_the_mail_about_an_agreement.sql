@@ -44,10 +44,10 @@ returns jsonb language sql stable security definer set search_path = '' as $$
 	where agreement.id = p_news.agreement_id and agreement.opened = p_news.opened and agreement.ended_at is null and public.qorpera_agreement_writer(agreement.profile_id, p_news.user_id)
 		and case told.kind
 			when 'untaken' then agreement.cancelled_at is null and not public.qorpera_agreement_is_taken(agreement) and not public.qorpera_agreement_cannot(agreement, p_news.user_id)
-				and coalesce(public.qorpera_agreement_starts(agreement) > p_at, true)
+				and coalesce(public.qorpera_agreement_over_at(agreement) > p_at, true)
 				and (p_news.occasion <> 'nobody_answers' or not exists (select 1 from public.qorpera_agreement_news as other where other.agreement_id = p_news.agreement_id and other.user_id = p_news.user_id and other.opened = p_news.opened
 					and other.occasion in ('untaken', 'untaken_soon')))
-			when 'reminder' then agreement.taken_by = p_news.user_id and public.qorpera_agreement_is_taken(agreement) and public.qorpera_agreement_starts(agreement) > p_at
+			when 'reminder' then agreement.taken_by = p_news.user_id and public.qorpera_agreement_is_taken(agreement) and public.qorpera_agreement_over_at(agreement) > p_at
 			when 'moved' then agreement.taken_by = p_news.user_id and agreement.cancelled_at is null and not public.qorpera_agreement_is_taken(agreement)
 			when 'cancelled' then agreement.taken_by = p_news.user_id and agreement.cancelled_at is not null end
 $$;

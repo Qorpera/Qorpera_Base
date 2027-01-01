@@ -96,6 +96,17 @@ end $$;
 rollback to savepoint am_ready;
 
 do $$
+declare v_binding jsonb := pg_temp.tr_starts();
+begin
+	perform pg_temp.am_on();
+	perform pg_temp.ag_makes(v_binding, 'a', jsonb_build_object('time', null));
+	insert into public.qorpera_agreement_news(agreement_id, user_id, opened, occasion) select known.id, pg_temp.ag_olga(), known.opened, 'untaken' from public.qorpera_agreements as known;
+	perform pg_temp.base_assert((select public.qorpera_agreement_mail(news, public.qorpera_agreement_starts(known) + interval '14 hours') is not null and public.qorpera_agreement_mail(news, public.qorpera_agreement_starts(known) + interval '16 hours') is null
+		from public.qorpera_agreement_news as news join public.qorpera_agreements as known on known.id = news.agreement_id), '7: for a day without a time a mail goes until its evening, and not the day after');
+end $$;
+rollback to savepoint am_ready;
+
+do $$
 declare v_binding jsonb := pg_temp.tr_starts(); v_role text; v jsonb;
 begin
 	perform pg_temp.am_on();
