@@ -1,3 +1,5 @@
+import type { PdfLimits } from "./limits.ts";
+
 export type PdfFailure = "password" | "damaged" | "heavy";
 
 export interface PdfWords {
@@ -10,9 +12,10 @@ export interface PdfWords {
 
 export interface PdfOpen {
 	readonly type: "open";
-	readonly bytes: ArrayBuffer;
+	readonly file: Blob;
 	readonly reader: ArrayBuffer;
 	readonly painter: ArrayBuffer;
+	readonly limits: PdfLimits;
 	readonly dark: boolean;
 	readonly language: string;
 	readonly words: PdfWords;
@@ -32,5 +35,6 @@ export type PdfFrameMessage =
 	| { readonly type: "opened" }
 	| { readonly type: "drawing" }
 	| { readonly type: "drawn" }
+	| { readonly type: "escape" }
 	| { readonly type: "want"; readonly kind: PdfDataKind; readonly name: string }
 	| { readonly type: "failed"; readonly why: PdfFailure };

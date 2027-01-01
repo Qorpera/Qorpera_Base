@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
+import { Blob as NodeBlob } from "node:buffer";
 import type { StudioBinaryRef, StudioPatchOp, SurfaceSummary } from "@qorpera/contracts";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { surfaceDocSlug } from "../src/app/surfaces-store.ts";
 import { setStudioExplainerEngineForTests } from "../src/app/views/studio-explainer-engine.ts";
 import { SurfaceStudioView } from "../src/app/views/surface-studio-view.ts";
@@ -1755,6 +1756,8 @@ describe("Artifacts block, hidden filepaths and fullscreen", () => {
 	});
 
 	it("renders PDF binary files in an artifacts block in a sandboxed frame, read once, and revokes its download on dispose", async () => {
+		vi.stubGlobal("Blob", NodeBlob);
+		onTestFinished(() => void vi.unstubAllGlobals());
 		const board = studio({ kind: "custom", icon: "star" });
 		const pdfRef: StudioBinaryRef = {
 			manifestSha256: "e".repeat(64),

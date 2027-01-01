@@ -10,17 +10,24 @@ export const PDFJS_INTEGRITY =
 export const PDFJS_VENDOR = resolve(dirname(fileURLToPath(import.meta.url)), "../packages/web/src/vendor/pdfjs");
 
 const SCRIPTS = { "legacy/build/pdf.mjs": "pdf.mjs", "legacy/build/pdf.worker.mjs": "pdf.worker.mjs", "legacy/build/pdf.renderer.mjs": "pdf.renderer.mjs" };
-const CHANGED = [
+const CHANGED = {
+	"pdf.worker.mjs": [
 	["const buffer2 = new Uint8Array(size);", "const buffer2 = new Uint8Array(globalThis.qorperaPdfGrow(size));"],
 	[
 		"frame.samplesPerLine = view.getUint16(offset);",
-		"frame.samplesPerLine = globalThis.qorperaPdfImage(view.getUint16(offset), frame.scanLines);",
+		"frame.samplesPerLine = globalThis.qorperaPdfImage(view.getUint16(offset), frame.scanLines, 8);",
 	],
 	[
 		'let width = dict.get("W", "Width");\n    let height = dict.get("H", "Height");\n    if (Number.isInteger(image.width)',
-		'let width = globalThis.qorperaPdfImage(dict.get("W", "Width"), dict.get("H", "Height"));\n    let height = dict.get("H", "Height");\n    if (Number.isInteger(image.width)',
+		`const bits = /^DCT/.test(filterName) ? 0 : isMask || (image.bitsPerComponent ?? dict.get("BPC", "BitsPerComponent")) === 1 ? 1 : 8;\n    globalThis.qorperaPdfImage(image.width || dict.get("W", "Width"), image.height || dict.get("H", "Height"), bits);\n    let width = dict.get("W", "Width");\n    let height = dict.get("H", "Height");\n    if (Number.isInteger(image.width)`,
 	],
-];
+	[
+		"this.buffer = data;\n    this.bufferLength = data.length;\n    this.eof = true;\n    return this.buffer;\n  }\n  get canAsyncDecodeImageFromBuffer() {\n    return this.stream.isAsync;",
+		"globalThis.qorperaPdfFree(...jpegImage.components.map(({ output }) => output));\n    this.buffer = data;\n    this.bufferLength = data.length;\n    this.eof = true;\n    return this.buffer;\n  }\n  get canAsyncDecodeImageFromBuffer() {\n    return this.stream.isAsync;",
+	],
+	],
+	"pdf.renderer.mjs": [["data?.bitmap?.close();", "data?.bitmap?.close();\n      globalThis.qorperaPdfFree(data?.data);"]],
+};
 
 export function vendoredFiles(root = PDFJS_VENDOR) {
 	return readdirSync(root, { recursive: true, withFileTypes: true })
@@ -49,17 +56,18 @@ function vendor(from) {
 	for (const file of readdirSync(join(from, "standard_fonts"))) put(`standard_fonts/${file}`, `data/fonts/${file}`);
 	for (const file of readdirSync(join(from, "wasm")))
 		if (/^(jbig2|openjpeg|qcms_bg)\.wasm$|^LICENSE_(?!.*QUICKJS)/.test(file)) put(`wasm/${file}`, `data/wasm/${file}`);
-	const worker = join(PDFJS_VENDOR, "pdf.worker.mjs");
-	let code = readFileSync(worker, "utf8");
-	for (const [was, is] of CHANGED) {
-		const parts = code.split(was);
-		if (parts.length !== 2) throw new Error(`pdf.worker.mjs must hold this once: ${was}`);
-		code = parts.join(is);
+	for (const [file, changes] of Object.entries(CHANGED)) {
+		let code = readFileSync(join(PDFJS_VENDOR, file), "utf8");
+		for (const [was, is] of changes) {
+			const parts = code.split(was);
+			if (parts.length !== 2) throw new Error(`${file} must hold this once: ${was}`);
+			code = parts.join(is);
+		}
+		writeFileSync(join(PDFJS_VENDOR, file), code);
 	}
-	writeFileSync(worker, code);
 	writeFileSync(
 		join(PDFJS_VENDOR, "SOURCE.json"),
-		`${JSON.stringify({ package: `pdfjs-dist@${PDFJS_VERSION}`, integrity: PDFJS_INTEGRITY, changed: { "pdf.worker.mjs": CHANGED }, files: checksums() }, null, "\t")}\n`,
+		`${JSON.stringify({ package: `pdfjs-dist@${PDFJS_VERSION}`, integrity: PDFJS_INTEGRITY, changed: CHANGED, files: checksums() }, null, "\t")}\n`,
 	);
 }
 

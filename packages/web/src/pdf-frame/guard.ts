@@ -1,60 +1,124 @@
-import { MAX_IMAGE_PIXELS, type PdfGuardMessage } from "./limits.ts";
+import { free } from "./free.ts";
+import type { PdfGuardMessage } from "./limits.ts";
+import { buffersOf, CONSTRUCT_PATH, joinStrokes, SHOW_TEXT, type Steps } from "./strokes.ts";
 
-const MAX_STREAM_BYTES = 256 * 1024 * 1024;
-const MAX_PAGE_BYTES = 768 * 1024 * 1024;
-const MAX_PAGE_PIXELS = 2 * MAX_IMAGE_PIXELS;
-const MAX_PAGE_STEPS = 500_000;
+const READ_BYTES = 400;
+const STEP_BYTES = 2_000;
+const PATH_BYTES = 3_000;
+const PATH_COPIES = 3;
+const GLYPH_BYTES = 300;
+const COLOUR_PIXEL_BYTES = 18;
+const BIT_PIXEL_BYTES = 4;
+const PACKED_PIECE = 4096;
 const LEFT_OUT =
 	/Image exceeded maximum|Unable to decode image|ignoring (?:the rest of the image|errors|sub-stream|XObject|Shading|shading|pattern|ColorSpace)/;
 
-interface Chunk {
-	readonly chunk?: { readonly length?: number };
+interface Sent {
+	readonly streamId?: number;
+	readonly chunk?: Partial<Steps>;
 }
 
 interface Reader {
 	qorperaPdfGrow(size: number): number;
-	qorperaPdfImage(width: number, height: number): number;
+	qorperaPdfImage(width: number, height: number, bits: number): number;
+	qorperaPdfFree(...held: readonly unknown[]): void;
 	postMessage(message: unknown, transfer?: Transferable[]): void;
 	addEventListener(type: "message", listener: (event: MessageEvent<unknown>) => void): void;
 }
 
 const worker = globalThis as unknown as Reader;
 const send = worker.postMessage.bind(worker);
-let bytes = 0;
-let pixels = 0;
-let steps = 0;
+const blended = new Set<number>();
+let limit = 0;
+let spent = 0;
 
-function stop(): never {
+function spend(bytes: number): void {
+	spent += bytes;
+	if (spent <= limit) return;
 	send({ guard: "heavy" } satisfies PdfGuardMessage);
 	throw new Error("This page is too heavy to draw");
 }
 
 worker.addEventListener("message", (event) => {
-	if ((event.data as { guard?: unknown } | null)?.guard !== "page") return;
-	bytes = pixels = steps = 0;
+	const message = event.data as { readonly guard?: unknown; readonly limit?: number } | null;
+	if (message?.guard !== "page") return;
+	limit = message.limit ?? 0;
+	spent = 0;
 });
 
+worker.qorperaPdfFree = free;
+
 worker.qorperaPdfGrow = (size) => {
-	bytes += size;
-	if (size > MAX_STREAM_BYTES || bytes > MAX_PAGE_BYTES) stop();
+	spend(size);
 	return size;
 };
 
-worker.qorperaPdfImage = (width, height) => {
-	const size = width * height || 0;
-	if (size > MAX_IMAGE_PIXELS || pixels + size > MAX_PAGE_PIXELS) throw new Error("This image is too large");
-	pixels += size;
+worker.qorperaPdfImage = (width, height, bits) => {
+	const bytes = (width * height || 0) * (bits === 1 ? BIT_PIXEL_BYTES : bits === 0 ? 0 : COLOUR_PIXEL_BYTES);
+	if (spent + bytes > limit) throw new Error("This image is too large");
+	spent += bytes;
 	return width;
 };
 
+function cost(steps: Steps): number {
+	let bytes = 0;
+	for (let index = 0; index < steps.length; index++) {
+		const args = steps.argsArray[index] as readonly unknown[] | null;
+		const isPath = steps.fnArray[index] === CONSTRUCT_PATH;
+		bytes += isPath ? PATH_BYTES : STEP_BYTES;
+		if (isPath)
+			bytes += ((args?.[1] as readonly [Float32Array | null] | undefined)?.[0]?.byteLength ?? 0) * PATH_COPIES;
+		if (steps.fnArray[index] === SHOW_TEXT)
+			bytes += ((args?.[0] as readonly unknown[] | undefined)?.length ?? 0) * GLYPH_BYTES;
+	}
+	return bytes;
+}
+
 worker.postMessage = (message, transfer) => {
-	steps += (message as Chunk | null)?.chunk?.length ?? 0;
-	if (steps > MAX_PAGE_STEPS) stop();
-	send(message, transfer);
+	const { chunk, streamId = -1 } = (message ?? {}) as Sent;
+	if (!chunk?.fnArray) {
+		send(message, transfer);
+		return;
+	}
+	const before = chunk as Steps;
+	const joined = joinStrokes(before, blended.has(streamId));
+	if (joined.blended) blended.add(streamId);
+	spend(before.length * READ_BYTES + cost(joined.steps));
+	const old = buffersOf(before);
+	const kept = (transfer ?? []).filter((each) => !old.has(each));
+	send({ ...(message as Sent), chunk: joined.steps }, [...kept, ...(buffersOf(joined.steps) as Set<ArrayBuffer>)]);
 };
+
+function inPieces(native: typeof DecompressionStream): typeof DecompressionStream {
+	return class {
+		readonly readable: ReadableStream<Uint8Array>;
+		readonly writable: WritableStream<Uint8Array>;
+		constructor(format: CompressionFormat) {
+			const packed = new TransformStream<Uint8Array, Uint8Array>({
+				transform(chunk, out) {
+					for (let at = 0; at < chunk.length; at += PACKED_PIECE) out.enqueue(chunk.slice(at, at + PACKED_PIECE));
+				},
+			});
+			const counted = new TransformStream<Uint8Array, Uint8Array>({
+				transform(chunk, out) {
+					spend(2 * chunk.byteLength);
+					out.enqueue(chunk);
+				},
+			});
+			this.writable = packed.writable;
+			this.readable = packed.readable
+				.pipeThrough(new native(format) as unknown as ReadableWritablePair<Uint8Array, Uint8Array>)
+				.pipeThrough(counted);
+		}
+	} as unknown as typeof DecompressionStream;
+}
+if (globalThis.DecompressionStream) globalThis.DecompressionStream = inPieces(globalThis.DecompressionStream);
 
 const warn = console.warn.bind(console);
 console.warn = (...parts: unknown[]) => {
 	if (LEFT_OUT.test(String(parts[0]))) send({ guard: "incomplete" } satisfies PdfGuardMessage);
 	warn(...parts);
 };
+
+// WHY: without it the reader hands over plain pixels, which take less memory than its bitmaps; the painter keeps its own.
+Reflect.deleteProperty(globalThis, "OffscreenCanvas");

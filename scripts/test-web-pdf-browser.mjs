@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readdirSync, readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { deflateSync } from "node:zlib";
@@ -28,11 +29,11 @@ const elsewhere = await listenLoopback(
 
 const SHAPE = "0 0 0 rg 60 60 400 300 re f";
 const FONT = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>";
-function pdf({ content = SHAPE, catalog = "", page = "", box = "0 0 595 842", resources = "", more = [], trailer = "", pages = 1 } = {}) {
+function pdf({ content = SHAPE, catalog = "", page = "", box = "0 0 595 842", resources = "", more = [], trailer = "", pages = 1, kids = "3 0 R ".repeat(pages) } = {}) {
 	const packed = deflateSync(Buffer.from(content, "latin1"));
 	const objects = [
 		`<< /Type /Catalog /Pages 2 0 R ${catalog} >>`,
-		`<< /Type /Pages /Kids [${"3 0 R ".repeat(pages)}] /Count ${pages} >>`,
+		`<< /Type /Pages /Kids [${kids}] /Count ${pages} >>`,
 		`<< /Type /Page /Parent 2 0 R /MediaBox [${box}] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> ${resources} >> ${page} >>`,
 		Buffer.concat([Buffer.from(`<< /Length ${packed.length} /Filter /FlateDecode >>stream\n`), packed, Buffer.from("\nendstream")]),
 		FONT,
@@ -58,20 +59,77 @@ const form = (content, resources = "") =>
 	`<< /Type /XObject /Subtype /Form /BBox [0 0 595 842] /Resources << ${resources} >> /Length ${content.length} >>stream\n${content}\nendstream`;
 const nested = Array.from({ length: 8 }, (_, depth) => form("/X Do ".repeat(20), `/XObject << /X ${7 + depth} 0 R >>`));
 
-const image = (width, height, filter, bytes) =>
+const scanned = (width, height) => {
+	const rows = Buffer.alloc(width * height * 3, 240);
+	for (let row = 200; row < height - 200; row += 60) rows.fill(30, (row * width + 200) * 3, (row * width + width - 200) * 3);
+	for (let row = 200; row < height - 200; row += 60) for (let more = 1; more < 24; more++) rows.copy(rows, (row + more) * width * 3, row * width * 3, (row + 1) * width * 3);
+	return rows;
+};
+const image = (width, height, filter, bytes, colour = "/DeviceGray") =>
 	Buffer.concat([
-		Buffer.from(`<< /Type /XObject /Subtype /Image /Width ${width} /Height ${height} /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /${filter} /Length ${bytes.length} >>stream\n`),
+		Buffer.from(`<< /Type /XObject /Subtype /Image /Width ${width} /Height ${height} /ColorSpace ${colour} /BitsPerComponent 8 /Filter /${filter} /Length ${bytes.length} >>stream\n`),
 		bytes,
 		Buffer.from("\nendstream"),
 	]);
 const claimsToBeVast = Buffer.from("ffd8ffc0000b08ffdcffdc01011100ffda0008010100003f0000ffd9", "hex");
+
+const DENSITY = 2;
+function isSharp(density) {
+	const pane = document.querySelector("[tabindex]");
+	const pages = [...document.querySelectorAll('[role="group"]')].map((page) => ({ page, at: page.getBoundingClientRect() }));
+	const seen = pages.filter(({ at }) => at.bottom > 1 && at.top < pane.clientHeight - 1);
+	return (
+		window.devicePixelRatio === density &&
+		seen.length > 0 &&
+		seen.every(({ page, at }) =>
+			[...page.querySelectorAll("canvas")].some((canvas) => {
+				const box = canvas.getBoundingClientRect();
+				return (
+					Math.abs(canvas.width / box.width - density) < 0.001 &&
+					Math.abs(canvas.height / box.height - density) < 0.001 &&
+					[canvas.style.width, canvas.style.height, canvas.style.left, canvas.style.top].every((edge) => Number.isInteger(Number.parseFloat(edge))) &&
+					box.left <= Math.max(0, at.left) + 1 &&
+					box.top <= Math.max(0, at.top) + 1 &&
+					box.right >= Math.min(pane.clientWidth, at.right) - 1 &&
+					box.bottom >= Math.min(pane.clientHeight, at.bottom) - 1
+				);
+			}),
+		)
+	);
+}
 
 const NOT_A_PDF = "This file is named like a PDF, but it isn't one.";
 const DAMAGED = "This PDF is damaged and can't be shown.";
 const HEAVY = "This PDF is too heavy to show here.";
 const cases = {
 	"plain.pdf": { bytes: pdf() },
-	"danish.pdf": { bytes: pdf({ content: "BT /F1 90 Tf 40 500 Td (\xc6r\xf8 B\xe5d) Tj ET" }), text: "Ærø Båd", ink: 0.005 },
+	"danish.pdf": {
+		bytes: pdf({ content: "BT /F1 90 Tf 40 500 Td (\\306r\\370 B\\345d) Tj ET" }),
+		ink: 0.005,
+		async uses(frame) {
+			const text = frame.locator(".text").getByText("Ærø Båd");
+			await text.selectText();
+			assert.equal(await frame.evaluate(() => getSelection().toString().trim()), "Ærø Båd");
+			assert.equal(await text.evaluate((span) => getComputedStyle(span).color), "rgba(0, 0, 0, 0)");
+			const over = await text.evaluate((span) => {
+				const canvas = document.querySelector("canvas");
+				const page = canvas.getBoundingClientRect();
+				const at = span.getBoundingClientRect();
+				const scale = canvas.width / page.width;
+				const { data } = canvas.getContext("2d").getImageData((at.left - page.left) * scale, (at.top - page.top) * scale, at.width * scale, at.height * scale);
+				let dark = 0;
+				for (let pixel = 0; pixel < data.length; pixel += 4) if (data[pixel] < 128) dark += 1;
+				return (dark * 4) / data.length;
+			});
+			assert.ok(over > 0.1, `the text does not lie over its letters (${over})`);
+			for (const density of [1, DENSITY]) {
+				await frame.evaluate((value) => {
+					Object.defineProperty(window, "devicePixelRatio", { configurable: true, value });
+				}, density);
+				await frame.waitForFunction(isSharp, density, { timeout: 10_000 });
+			}
+		},
+	},
 	"field.pdf": {
 		bytes: pdf({
 			content: "",
@@ -102,27 +160,43 @@ const cases = {
 		}),
 	},
 	"pages.pdf": {
-		bytes: pdf({ pages: 1200 }),
+		bytes: pdf({ pages: 1200, content: `${SHAPE} BT /F1 30 Tf 60 500 Td (Only once) Tj ET` }),
 		async uses(frame) {
 			await frame.getByText("1 / 1200").waitFor();
 			await frame.getByText("Only the first 1000 of 1200 pages are shown here.").waitFor({ state: "attached" });
-			const width = () => frame.evaluate(() => document.querySelector("canvas").width);
-			const small = await width();
-			await frame.getByRole("button", { name: "Larger" }).click();
-			await frame.waitForFunction((was) => document.querySelector("canvas")?.width > was * 1.4, small);
-			for (let times = 0; times < 5; times++) await frame.getByRole("button", { name: "Larger" }).click();
-			await frame.waitForFunction((was) => document.querySelector("canvas")?.width > was * 4.1, small);
-			const pixels = await frame.evaluate(() => Math.max(...[...document.querySelectorAll("canvas")].map(({ width, height }) => width * height)));
-			assert.ok(pixels <= 16_777_216, `a page is ${pixels} pixels when it is largest`);
+			const sharp = (density) => frame.waitForFunction(isSharp, density, { timeout: 10_000 });
+			const scroll = (right, down) =>
+				frame.evaluate(
+					([x, y]) => {
+						const pane = document.querySelector("[tabindex]");
+						pane.scrollLeft += pane.clientWidth * x;
+						pane.scrollTop += pane.clientHeight * y;
+					},
+					[right, down],
+				);
+			await sharp(DENSITY);
+			for (let step = 0; step < 6; step++) {
+				await frame.getByRole("button", { name: "Larger" }).click();
+				await sharp(DENSITY);
+				await scroll(0.7, 0.9);
+				await sharp(DENSITY);
+			}
 			assert.equal(await frame.getByRole("button", { name: "Larger" }).isDisabled(), true);
-			for (let times = 0; times < 6; times++) await frame.getByRole("button", { name: "Smaller" }).click();
-			for (const at of [5, 9, 13, 17]) {
+			const pixels = await frame.evaluate(() => [...document.querySelectorAll("canvas")].map(({ width, height }) => width * height));
+			assert.ok(Math.max(...pixels) <= 16_777_216, `a picture has ${Math.max(...pixels)} pixels`);
+			assert.ok(pixels.reduce((sum, each) => sum + each, 0) <= 3 * 8_500_000 + 16_777_216, `${pixels} pixels are held`);
+			for (let step = 0; step < 6; step++) await frame.getByRole("button", { name: "Smaller" }).click();
+			await sharp(DENSITY);
+			for (const at of [5, 9, 13, 17, 1]) {
 				await frame.evaluate((page) => {
 					document.querySelector("[tabindex]").scrollTop = document.querySelector(`[aria-label^="Page ${page} of"]`).offsetTop;
 				}, at);
 				await frame.waitForFunction((page) => document.querySelector(`[aria-label^="Page ${page} of"] canvas`), at);
 			}
-			assert.ok((await frame.evaluate(() => document.querySelectorAll("canvas").length)) <= 5, "too many pages are held as pictures");
+			assert.ok((await frame.evaluate(() => document.querySelectorAll('[role="group"]:has(canvas)').length)) <= 3, "too many pages are held as pictures");
+			await frame.waitForFunction(() => document.querySelector('[role="group"]').textContent.includes("Only once"));
+			assert.equal((await frame.evaluate(() => document.querySelector('[role="group"]').textContent)).split("Only once").length, 2);
+			await frame.waitForFunction(() => document.querySelector('[aria-label^="Page 150 of"]').textContent.includes("Only once"), null, { timeout: 20_000 });
 			await frame.evaluate(() => {
 				const scrolled = document.querySelector("[tabindex]");
 				scrolled.scrollTop = scrolled.scrollHeight;
@@ -131,6 +205,41 @@ const cases = {
 			await frame.waitForFunction(() => document.querySelector('[aria-label^="Page 1000 of 1200"] canvas'));
 		},
 	},
+	"second.pdf": {
+		bytes: pdf({
+			content: `${SHAPE} BT /F1 30 Tf 60 500 Td (Kept) Tj ET`,
+			pages: 2,
+			kids: "3 0 R 15 0 R",
+			more: [
+				...nested,
+				form("0 0 m 9 9 l S "),
+				"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 16 0 R /Resources << /XObject << /X 6 0 R >> >> >>",
+				form("/X Do"),
+			],
+		}),
+		incomplete: true,
+		async uses(frame) {
+			await frame.waitForFunction(isSharp, DENSITY);
+			assert.equal(await frame.evaluate(() => document.querySelectorAll('[role="group"] canvas').length), 1);
+			await frame.locator(".text").getByText("Kept").waitFor();
+		},
+	},
+	"scan.pdf": {
+		bytes: pdf({
+			content: "q 595 0 0 842 0 0 cm /I Do Q",
+			resources: "/XObject << /I 6 0 R >>",
+			more: [image(2480, 3508, "FlateDecode", deflateSync(scanned(2480, 3508)), "/DeviceRGB")],
+		}),
+		async uses(frame) {
+			for (let step = 0; step < 4; step++) {
+				await frame.waitForFunction(isSharp, DENSITY, { timeout: 10_000 });
+				await frame.getByRole("button", { name: "Larger" }).click();
+			}
+			await frame.waitForFunction(isSharp, DENSITY, { timeout: 10_000 });
+		},
+	},
+	"leaves.pdf": { bytes: pdf(), ends: (frame) => frame.evaluate(() => void setTimeout(() => location.assign("about:blank"))) },
+	"repeats.pdf": { bytes: pdf(), ends: (frame) => frame.evaluate(() => parent.postMessage({ type: "ready" }, "*")) },
 	"vast.pdf": { bytes: pdf({ box: "0 0 2000000 2000000" }), ink: 0 },
 	"lies.pdf": {
 		bytes: pdf({ content: `q 9 0 0 9 0 0 cm /I Do Q ${SHAPE}`, resources: "/XObject << /I 6 0 R >>", more: [image(100, 100, "DCTDecode", claimsToBeVast)] }),
@@ -150,6 +259,7 @@ const cases = {
 	},
 	"disguised.pdf": { bytes: Buffer.from(active), says: NOT_A_PDF },
 	"both.pdf": { bytes: Buffer.from(`%PDF-1.7\n${active}`), says: DAMAGED },
+	"unpacks.pdf": { bytes: pdf({ content: " ".repeat(500_000_000) }), says: HEAVY },
 	"flood.pdf": { bytes: pdf({ content: "0 0 m 1 1 l S\n".repeat(30_000_000) }), says: HEAVY },
 	"endless.pdf": {
 		bytes: pdf({ content: "/X Do", resources: "/XObject << /X 6 0 R >>", more: [...nested, form("0 0 m 9 9 l S ")] }),
@@ -157,6 +267,7 @@ const cases = {
 	},
 };
 const only = process.argv.slice(2);
+const ON_A_PHONE = new Set(["plain.pdf", "scan.pdf", "crowd.pdf", "flood.pdf", "unpacks.pdf", "endless.pdf"]);
 const names = Object.keys(cases).filter((name) => !only.length || only.includes(name));
 
 const { app: options } = bundleOptions({ root: WEB_ROOT, outdir: join(WEB_ROOT, "dist-pdf-test"), define: {} });
@@ -227,19 +338,40 @@ const app = await listenLoopback(
 	}),
 );
 
-const browser = await playwright[engine].launch({ executablePath, headless: process.env.QORPERA_WEB_TEST_HEADED !== "1" });
+const PEAK_MB = 600;
+const pages = () =>
+	engine === "webkit" && process.platform === "linux"
+		? readdirSync("/proc").filter((id) => {
+				try {
+					return /^\d+$/.test(id) && readFileSync(`/proc/${id}/cmdline`, "latin1").includes("WebKitWebProcess");
+				} catch {
+					return false;
+				}
+			})
+		: [];
+const peakOf = (ids) =>
+	Math.max(0, ...ids.map((id) => Number(/VmHWM:\s+(\d+)/.exec(readFileSync(`/proc/${id}/status`, "latin1"))?.[1] ?? 0) / 1024));
+
+const browser = await playwright[engine].launch({
+	executablePath,
+	headless: process.env.QORPERA_WEB_TEST_HEADED !== "1",
+	args: engine === "chromium" ? [`--force-device-scale-factor=${DENSITY}`] : [],
+	firefoxUserPrefs: engine === "firefox" ? { "layout.css.devPixelsPerPx": String(DENSITY) } : undefined,
+});
 try {
-	for (const name of names) {
-		const { says, text, uses, incomplete = false, ink = 0.05 } = cases[name];
+	for (const [name, small] of [...names.map((each) => [each, false]), ...names.filter((each) => ON_A_PHONE.has(each)).map((each) => [each, true])]) {
+		const { says, uses, ends, incomplete = false, ink = 0.05 } = cases[name];
 		visits.length = asked.length = 0;
-		const context = await browser.newContext({ viewport: { width: 900, height: 900 } });
+		const before = new Set(pages());
+		const context = await browser.newContext({ viewport: small ? { width: 390, height: 844 } : { width: 900, height: 900 }, deviceScaleFactor: DENSITY });
+		if (small) await context.addInitScript(() => Object.defineProperty(navigator, "deviceMemory", { value: 2 }));
 		const page = await context.newPage();
 		const met = { dialogs: 0, tabs: 0, refused: [] };
 		page.on("dialog", (dialog) => {
 			met.dialogs += 1;
 			void dialog.dismiss();
 		});
-		page.on("console", (message) => /content.security.policy/i.test(message.text()) && /blocked|refused|violat/i.test(message.text()) && met.refused.push(message.text()));
+		page.on("console", (message) => /content.security.policy/i.test(message.text()) && /blocked|refused|violat/i.test(message.text()) && !message.text().includes(`${elsewhere.origin}/asked`) && met.refused.push(message.text()));
 		await page.goto(app.origin);
 		await page.waitForFunction(() => window.ready === true);
 		context.on("page", () => (met.tabs += 1));
@@ -263,8 +395,8 @@ try {
 			took = Date.now() - began;
 			assert.ok(drawn.ink >= ink, `${name}: the page is blank (${drawn.ink})`);
 			assert.ok(drawn.pixels <= 16_777_216, `${name}: ${drawn.pixels} pixels`);
-			assert.equal(await frame.getByText("Parts of this PDF could not be drawn.").isVisible(), incomplete, name);
-			if (text) await frame.waitForSelector(`[aria-label*="${text}"]`);
+			if (incomplete) await frame.getByText("Parts of this PDF could not be drawn.").waitFor();
+			else assert.equal(await frame.getByText("Parts of this PDF could not be drawn.").isVisible(), false, name);
 			assert.deepEqual(
 				await frame.evaluate(async () => {
 					const may = (what) => {
@@ -288,13 +420,23 @@ try {
 			);
 			const fetched = await frame.evaluate((url) => fetch(url, { mode: "no-cors" }).then(() => true, () => false), `${elsewhere.origin}/asked`);
 			assert.equal(fetched, false, `${name}: the frame can send`);
-			await page.waitForTimeout(200);
-			if (uses) await uses(frame);
-			await page.waitForTimeout(200);
-			await page.waitForTimeout(200);
+			const probed = page.waitForEvent("console", (message) => message.text() === "probed");
+			await frame.evaluate(() => console.log("probed"));
+			await probed;
 			met.refused.length = 0;
-			await page.locator("iframe").click({ position: { x: 400, y: 400 } });
-			await page.waitForTimeout(700);
+			await page.waitForTimeout(200);
+			if (uses && !small) await uses(frame);
+			await page.waitForTimeout(200);
+			if (ends) {
+				await ends(frame);
+				await page.getByText("What shows a PDF could not be loaded just now.").waitFor();
+				assert.equal(await page.locator("iframe").count(), 0, `${name}: its frame is still there`);
+			} else {
+				await page.locator("iframe").click({ position: { x: 200, y: 300 } });
+				await page.waitForTimeout(700);
+				await page.keyboard.press("Escape");
+				await page.locator("iframe").waitFor({ state: "detached" });
+			}
 		}
 		assert.deepEqual(visits, [], `${name} reached another site`);
 		assert.deepEqual(met, { dialogs: 0, tabs: 0, refused: [] }, name);
@@ -302,8 +444,10 @@ try {
 		assert.equal(await page.evaluate(() => window.ran), false, `${name} ran as a page`);
 		const stalled = Math.round(await page.evaluate(() => window.stalled));
 		assert.ok(stalled < 3_000, `${name} stopped the app for ${stalled} ms`);
+		const peak = Math.round(peakOf(pages().filter((id) => !before.has(id))));
+		assert.ok(peak <= PEAK_MB, `${name}: the app and the PDF took ${peak} MB`);
 		const own = asked.filter(({ pathname }) => !pathname.startsWith("/file/")).map(({ pathname }) => pathname);
-		console.log(`${engine} ${name}: ${says ? "refused" : "shown"} in ${took} ms, the app waited ${stalled} ms at most, ${own.length} files of ours`);
+		console.log(`${engine} ${name}${small ? " on a small device" : ""}: ${says ? "refused" : "shown"} in ${took} ms, the app waited ${stalled} ms at most, ${own.length} files of ours${peak ? `, ${peak} MB at most` : ""}`);
 		await context.close();
 	}
 	console.log("test-web-pdf-browser: PASS");

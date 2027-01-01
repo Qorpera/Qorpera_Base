@@ -11954,6 +11954,7 @@ class PDFObjects {
       data
     } of this.#objs.values()) {
       data?.bitmap?.close();
+      globalThis.qorperaPdfFree(data?.data);
     }
     this.#objs.clear();
   }

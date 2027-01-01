@@ -9,11 +9,21 @@
 			],
 			[
 				"frame.samplesPerLine = view.getUint16(offset);",
-				"frame.samplesPerLine = globalThis.qorperaPdfImage(view.getUint16(offset), frame.scanLines);"
+				"frame.samplesPerLine = globalThis.qorperaPdfImage(view.getUint16(offset), frame.scanLines, 8);"
 			],
 			[
 				"let width = dict.get(\"W\", \"Width\");\n    let height = dict.get(\"H\", \"Height\");\n    if (Number.isInteger(image.width)",
-				"let width = globalThis.qorperaPdfImage(dict.get(\"W\", \"Width\"), dict.get(\"H\", \"Height\"));\n    let height = dict.get(\"H\", \"Height\");\n    if (Number.isInteger(image.width)"
+				"const bits = /^DCT/.test(filterName) ? 0 : isMask || (image.bitsPerComponent ?? dict.get(\"BPC\", \"BitsPerComponent\")) === 1 ? 1 : 8;\n    globalThis.qorperaPdfImage(image.width || dict.get(\"W\", \"Width\"), image.height || dict.get(\"H\", \"Height\"), bits);\n    let width = dict.get(\"W\", \"Width\");\n    let height = dict.get(\"H\", \"Height\");\n    if (Number.isInteger(image.width)"
+			],
+			[
+				"this.buffer = data;\n    this.bufferLength = data.length;\n    this.eof = true;\n    return this.buffer;\n  }\n  get canAsyncDecodeImageFromBuffer() {\n    return this.stream.isAsync;",
+				"globalThis.qorperaPdfFree(...jpegImage.components.map(({ output }) => output));\n    this.buffer = data;\n    this.bufferLength = data.length;\n    this.eof = true;\n    return this.buffer;\n  }\n  get canAsyncDecodeImageFromBuffer() {\n    return this.stream.isAsync;"
+			]
+		],
+		"pdf.renderer.mjs": [
+			[
+				"data?.bitmap?.close();",
+				"data?.bitmap?.close();\n      globalThis.qorperaPdfFree(data?.data);"
 			]
 		]
 	},
@@ -214,7 +224,7 @@
 		"data/wasm/openjpeg.wasm": "7ea4b2b04613370ad4e9c1162da750cc88b4b176eac0d0c164b3caff23fc0a46",
 		"data/wasm/qcms_bg.wasm": "663d86126d5f5fcb1c61490f94353e2a8375660b8c5498ab3ebab5a34b08800e",
 		"pdf.mjs": "2792b7c390ad6d5f4245d326b70deebbc990fa4bcac691412f6df886abb9e867",
-		"pdf.renderer.mjs": "f475bc6ae3a14f33c19142bc4320c0ead37843a49d7abd0c7d18be1fd04dc089",
-		"pdf.worker.mjs": "850e7aeb6fb415844e0d1aa1fa3bf5eb7d26466292440bcf481b9365bd16ec26"
+		"pdf.renderer.mjs": "824c78c7c7101620e562e82fb8dd9ed628cc811ef7db9d21a72be6e9b11e7200",
+		"pdf.worker.mjs": "323c5b651cffeeb15ff201640d8f2d2943e65c618bde6f60ca23ef04de52aed9"
 	}
 }

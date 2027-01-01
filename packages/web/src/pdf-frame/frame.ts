@@ -3,15 +3,38 @@ import {
 	GlobalWorkerOptions,
 	getDocument,
 	type PDFDocumentProxy,
+	type PDFPageProxy,
 	type RenderTask,
+	TextLayer,
 } from "../vendor/pdfjs/pdf.mjs";
-import { MAX_IMAGE_PIXELS, type PdfGuardMessage } from "./limits.ts";
-import type { PdfData, PdfDataKind, PdfFailure, PdfFrameMessage, PdfOpen, PdfWords } from "./messages.ts";
+import { free } from "./free.ts";
+import type { PdfGuardMessage } from "./limits.ts";
+import type { PdfData, PdfDataKind, PdfFailure, PdfFrameMessage, PdfOpen } from "./messages.ts";
 
 const MAX_PAGES = 1000;
-const MAX_CANVASES = 5;
-const MAX_CANVAS_PIXELS = 16_777_216;
+const MAX_SIDE = 16_384;
+const MARGIN = 0.25;
 const MAX_TEXT = 20_000;
+const TEXT_MS = 10_000;
+const DENSITY_MS = 1000;
+const SHEET = `
+.text, .words { position: absolute; left: 0; top: 0; z-index: 1; overflow: clip; color: transparent; }
+.words { right: 0; bottom: 0; overflow: hidden; font: 8px/1 sans-serif; white-space: pre-wrap; }
+.text {
+	line-height: 1; text-align: initial; text-size-adjust: none; -webkit-text-size-adjust: none; forced-color-adjust: none; transform-origin: 0 0;
+	--text-scale-factor: calc(var(--total-scale-factor) * var(--min-font-size)); --min-font-size-inv: calc(1 / var(--min-font-size));
+}
+.text[data-main-rotation="90"] { transform: rotate(90deg) translateY(-100%); }
+.text[data-main-rotation="180"] { transform: rotate(180deg) translate(-100%, -100%); }
+.text[data-main-rotation="270"] { transform: rotate(270deg) translateX(-100%); }
+.text :is(span, br) { position: absolute; color: transparent; white-space: pre; cursor: text; transform-origin: 0% 0%; }
+.text > span {
+	--font-height: 0; --scale-x: 1; --rotate: 0deg; font-size: calc(var(--text-scale-factor) * var(--font-height));
+	transform: rotate(var(--rotate)) scaleX(var(--scale-x)) scale(var(--min-font-size-inv));
+}
+.text ::selection, .words::selection { background: rgb(0 100 255 / 30%); color: transparent; }
+.text br::selection { background: transparent; }
+`;
 const ZOOMS = [1, 1.5, 2, 3, 4, 6, 8];
 const LARGEST_FIT = 1.6;
 const GAP = 12;
@@ -21,26 +44,70 @@ const KINDS: Readonly<Record<string, PdfDataKind>> = {
 	wasmUrl: "wasm",
 };
 
+interface Part {
+	readonly across: number;
+	readonly left: number;
+	readonly top: number;
+	readonly width: number;
+	readonly height: number;
+}
+
+interface Picture extends Part {
+	readonly canvas?: HTMLCanvasElement;
+}
+
 interface Slot {
 	readonly number: number;
 	readonly el: HTMLElement;
 	width: number;
 	height: number;
+	left: number;
 	top: number;
 	tall: number;
-	drawnAt?: number;
-	canvas?: HTMLCanvasElement;
+	whole?: Picture;
+	detail?: Picture;
+	layer?: HTMLElement;
+	plain?: HTMLElement;
+	words?: string;
+	unread?: boolean;
+}
+
+const step = () => (Number.isInteger(window.devicePixelRatio) ? window.devicePixelRatio : 1);
+const before = (pixel: number) => Math.floor(pixel / step()) * step();
+const after = (pixel: number) => Math.ceil(pixel / step()) * step();
+
+class Job {
+	readonly slot: Slot;
+	readonly kind: "whole" | "detail" | "text";
+	readonly part: Part | undefined;
+	readonly halted: Promise<never>;
+	halt!: () => void;
+	task?: RenderTask;
+
+	constructor(slot: Slot, kind: Job["kind"], part?: Part) {
+		this.slot = slot;
+		this.kind = kind;
+		this.part = part;
+		this.halted = new Promise((_, refuse) => {
+			this.halt = () => refuse(new Error("Halted"));
+		});
+		this.halted.catch(() => undefined);
+	}
+}
+
+interface Engine {
+	readonly pdf: PDFDocumentProxy;
+	readonly reader: Worker;
+	end(): void;
 }
 
 const app = window.parent;
 const say = (message: PdfFrameMessage) => app.postMessage(message, "*");
 const asked = new Map<string, Promise<ArrayBuffer | null>>();
 const wanted = new Map<string, (bytes: ArrayBuffer | null) => void>();
-const workers: Worker[] = [];
 let opened = false;
 
 function fail(why: PdfFailure): void {
-	for (const worker of workers.splice(0)) worker.terminate();
 	say({ type: "failed", why });
 }
 
@@ -64,9 +131,40 @@ class FromApp {
 
 function spawn(code: ArrayBuffer): Worker {
 	const url = URL.createObjectURL(new Blob([code], { type: "text/javascript" }));
-	const worker = new Worker(url);
-	workers.push(worker);
-	return worker;
+	return new Worker(url);
+}
+
+async function start(message: PdfOpen, heard: (message: PdfGuardMessage) => void): Promise<Engine> {
+	const reader = spawn(message.reader);
+	const painter = spawn(message.painter);
+	const end = () => {
+		reader.terminate();
+		painter.terminate();
+	};
+	reader.addEventListener("message", (event: MessageEvent<PdfGuardMessage | null>) => {
+		if (event.data?.guard) heard(event.data);
+	});
+	reader.postMessage({ guard: "page", limit: message.limits.page });
+	GlobalWorkerOptions.workerPort = reader;
+	GlobalWorkerOptions.rendererPorts = [painter];
+	try {
+		const pdf = await getDocument({
+			data: new Uint8Array(await message.file.arrayBuffer()),
+			BinaryDataFactory: FromApp,
+			useWorkerFetch: false,
+			cMapUrl: "cmaps/",
+			standardFontDataUrl: "fonts/",
+			wasmUrl: "wasm/",
+			useSystemFonts: false,
+			enableXfa: false,
+			isImageDecoderSupported: false,
+			canvasMaxAreaInBytes: message.limits.view * 4,
+		}).promise;
+		return { pdf, reader, end };
+	} catch (error) {
+		end();
+		throw error;
+	}
 }
 
 function make<K extends keyof HTMLElementTagNameMap>(tag: K, style: string, ...children: (Node | string)[]) {
@@ -77,13 +175,11 @@ function make<K extends keyof HTMLElementTagNameMap>(tag: K, style: string, ...c
 }
 
 class Pages {
-	readonly #document: PDFDocumentProxy;
-	readonly #words: PdfWords;
-	readonly #reader: Worker;
-	readonly #dark: boolean;
+	readonly #open: PdfOpen;
+	readonly #pages: number;
 	readonly #scroll = make(
 		"div",
-		"position:absolute;inset:0;overflow:auto scroll;overscroll-behavior:contain;outline:none",
+		"position:absolute;inset:0;overflow:auto scroll;overscroll-behavior:contain;outline:none;isolation:isolate",
 	);
 	readonly #sheet = make("div", "box-sizing:border-box;min-width:100%;width:max-content;padding:56px 16px 16px");
 	readonly #count = make("span", "min-width:64px;text-align:center;font-variant-numeric:tabular-nums");
@@ -93,13 +189,16 @@ class Pages {
 	#larger: HTMLButtonElement;
 	#zoom = 0;
 	#room = 0;
-	#drawing: { readonly slot: Slot; readonly width: number; task?: RenderTask } | undefined;
+	#density = 0;
+	#job: Job | undefined;
+	#engine: Engine;
+	#stopped = false;
+	#kept: PDFPageProxy | undefined;
 
-	constructor(pdf: PDFDocumentProxy, reader: Worker, open: PdfOpen, first: { width: number; height: number }) {
-		this.#document = pdf;
-		this.#reader = reader;
-		this.#words = open.words;
-		this.#dark = open.dark;
+	constructor(engine: Engine, open: PdfOpen, first: { width: number; height: number }) {
+		this.#engine = engine;
+		this.#open = open;
+		this.#pages = engine.pdf.numPages;
 		const ink = open.dark ? "#f2f2f0" : "#191918";
 		const ground = open.dark ? "#2c2c2b" : "#ffffff";
 		const key = (label: string, name: string, by: number) => {
@@ -132,25 +231,25 @@ class Pages {
 		this.#note.hidden = true;
 		this.#note.setAttribute("role", "status");
 		this.#sheet.append(this.#note);
-		const shown = Math.min(pdf.numPages, MAX_PAGES);
+		const shown = Math.min(this.#pages, MAX_PAGES);
 		for (let number = 1; number <= shown; number++) {
 			const el = make(
 				"div",
 				"position:relative;margin:0 auto;background:#fff;box-shadow:0 1px 4px rgb(0 0 0 / 30%)",
 			);
-			el.setAttribute("role", "img");
+			el.setAttribute("role", "group");
 			el.setAttribute(
 				"aria-label",
-				this.#words.page.replace("{page}", String(number)).replace("{pages}", String(pdf.numPages)),
+				open.words.page.replace("{page}", String(number)).replace("{pages}", String(this.#pages)),
 			);
-			this.#slots.push({ number, el, ...first, top: 0, tall: 0 });
+			this.#slots.push({ number, el, ...first, left: 0, top: 0, tall: 0 });
 			this.#sheet.append(el);
 		}
-		if (shown < pdf.numPages)
+		if (shown < this.#pages)
 			this.#sheet.append(
 				this.#said(
 					make("p", ""),
-					this.#words.more.replace("{shown}", String(shown)).replace("{pages}", String(pdf.numPages)),
+					open.words.more.replace("{shown}", String(shown)).replace("{pages}", String(this.#pages)),
 				),
 			);
 		this.#scroll.tabIndex = 0;
@@ -159,18 +258,40 @@ class Pages {
 		document.body.style.cssText = `margin:0;height:100%;overflow:hidden;background:${open.dark ? "#1b1b1a" : "#e7e7e4"}`;
 		document.body.replaceChildren(this.#scroll, bar);
 		window.addEventListener("resize", () => this.#lay());
+		window.addEventListener("keydown", (pressed) => {
+			if (pressed.key === "Escape" && !pressed.isComposing && !pressed.defaultPrevented) say({ type: "escape" });
+		});
+		// WHY: no event tells a sandboxed frame in every browser that its window moved to a screen of another density.
+		setInterval(() => {
+			if (window.devicePixelRatio !== this.#density) this.#lay();
+		}, DENSITY_MS);
 		this.#lay();
 	}
 
+	heard(message: PdfGuardMessage): void {
+		const job = this.#job;
+		if (message.guard === "incomplete") {
+			if (job?.kind !== "text") this.incomplete();
+		} else if (job?.kind === "text" || this.#slots.some(({ whole }) => whole?.canvas)) {
+			this.#stop(job);
+		} else fail("heavy");
+	}
+
+	#stop(job: Job | undefined): void {
+		this.#stopped = true;
+		this.#engine.end();
+		job?.halt();
+	}
+
 	incomplete(): void {
-		if (this.#note.hidden) this.#said(this.#note, this.#words.incomplete);
+		if (this.#note.hidden) this.#said(this.#note, this.#open.words.incomplete);
 		this.#note.hidden = false;
 		this.#measure();
 	}
 
 	#said(line: HTMLElement, words: string): HTMLElement {
 		line.textContent = words;
-		line.style.cssText = `box-sizing:border-box;max-width:640px;margin:0 auto ${GAP}px;padding:10px 14px;border-radius:10px;background:${this.#dark ? "#4a3a18" : "#fdf0d5"};color:${this.#dark ? "#f6ead0" : "#3d2e0a"};font:14px/1.45 system-ui,sans-serif`;
+		line.style.cssText = `box-sizing:border-box;max-width:640px;margin:0 auto ${GAP}px;padding:10px 14px;border-radius:10px;background:${this.#open.dark ? "#4a3a18" : "#fdf0d5"};color:${this.#open.dark ? "#f6ead0" : "#3d2e0a"};font:14px/1.45 system-ui,sans-serif`;
 		return line;
 	}
 
@@ -180,15 +301,21 @@ class Pages {
 
 	#lay(): void {
 		const place = this.#place();
+		this.#density = window.devicePixelRatio;
+		const middle = (this.#scroll.scrollLeft + this.#scroll.clientWidth / 2) / this.#scroll.scrollWidth;
 		this.#room = Math.max(120, this.#scroll.clientWidth - 32);
 		for (const slot of this.#slots) {
 			const width = this.#width(slot);
 			slot.el.style.width = `${width}px`;
-			slot.el.style.height = `${Math.max(1, Math.round((width * slot.height) / slot.width))}px`;
+			slot.el.style.height = `${Math.max(1, Math.ceil((width * slot.height) / slot.width))}px`;
 			slot.el.style.marginBottom = `${GAP}px`;
+			slot.el.style.setProperty("--total-scale-factor", String(width / slot.width));
+			this.#put(slot, slot.whole);
+			this.#put(slot, slot.detail);
 		}
 		this.#measure();
 		if (place) this.#scroll.scrollTop = place.slot.top + place.part * place.slot.tall;
+		this.#scroll.scrollLeft = middle * this.#scroll.scrollWidth - this.#scroll.clientWidth / 2;
 		this.#smaller.disabled = this.#zoom === 0;
 		this.#larger.disabled = this.#zoom === ZOOMS.length - 1;
 		for (const button of [this.#smaller, this.#larger]) button.style.opacity = button.disabled ? "0.35" : "1";
@@ -197,6 +324,7 @@ class Pages {
 
 	#measure(): void {
 		for (const slot of this.#slots) {
+			slot.left = slot.el.offsetLeft;
 			slot.top = slot.el.offsetTop;
 			slot.tall = slot.el.offsetHeight;
 		}
@@ -209,129 +337,267 @@ class Pages {
 	}
 
 	#resize(by: number): void {
-		const middle = (this.#scroll.scrollLeft + this.#scroll.clientWidth / 2) / this.#scroll.scrollWidth;
 		this.#zoom = Math.max(0, Math.min(ZOOMS.length - 1, this.#zoom + by));
 		this.#lay();
-		this.#scroll.scrollLeft = middle * this.#scroll.scrollWidth - this.#scroll.clientWidth / 2;
+	}
+
+	#put(slot: Slot, picture: Picture | undefined): void {
+		if (!picture?.canvas) return;
+		const size = this.#width(slot) / picture.across;
+		const { style } = picture.canvas;
+		style.left = `${picture.left * size}px`;
+		style.top = `${picture.top * size}px`;
+		style.width = `${picture.width * size}px`;
+		style.height = `${picture.height * size}px`;
+	}
+
+	#drop(slot: Slot, kind: "whole" | "detail"): void {
+		const canvas = slot[kind]?.canvas;
+		if (canvas) {
+			canvas.width = canvas.height = 0;
+			canvas.remove();
+		}
+		slot[kind] = undefined;
+	}
+
+	#whole(slot: Slot): Part {
+		const shape = slot.width / slot.height;
+		const most = Math.min(Math.sqrt(this.#open.limits.picture * shape), MAX_SIDE, MAX_SIDE * shape);
+		const across = Math.min(this.#width(slot) * window.devicePixelRatio, Math.max(1, Math.floor(most)));
+		return {
+			across,
+			left: 0,
+			top: 0,
+			width: Math.max(1, Math.floor(across)),
+			height: after(across / shape),
+		};
+	}
+
+	#detail(slot: Slot, whole: Part): Part | undefined {
+		const { scrollLeft, scrollTop, clientWidth, clientHeight } = this.#scroll;
+		const sharp = Math.min(window.devicePixelRatio, Math.sqrt(this.#open.limits.view / (clientWidth * clientHeight)));
+		const across = this.#width(slot) * sharp;
+		if (across <= whole.across) return undefined;
+		const down = (across * slot.height) / slot.width;
+		const pane = { width: clientWidth * sharp, height: clientHeight * sharp };
+		const left = (scrollLeft - slot.left) * sharp;
+		const top = (scrollTop - slot.top) * sharp;
+		const around = (margin: number) => {
+			const from = {
+				left: Math.max(0, before(left - margin * pane.width)),
+				top: Math.max(0, before(top - margin * pane.height)),
+			};
+			return {
+				across,
+				...from,
+				width: after(Math.min(across, left + (1 + margin) * pane.width)) - from.left,
+				height: after(Math.min(down, top + (1 + margin) * pane.height)) - from.top,
+			};
+		};
+		const seen = around(0);
+		if (seen.width < 1 || seen.height < 1) return undefined;
+		const held = [
+			slot.detail,
+			this.#job?.slot === slot && this.#job.kind === "detail" ? this.#job.part : undefined,
+		].find(
+			(part) =>
+				part?.across === across &&
+				part.left <= seen.left &&
+				part.top <= seen.top &&
+				part.left + part.width >= seen.left + seen.width &&
+				part.top + part.height >= seen.top + seen.height,
+		);
+		const room = (Math.sqrt(this.#open.limits.view / (pane.width * pane.height)) - 1) / 2;
+		return held ?? around(Math.min(MARGIN, room));
 	}
 
 	#look(): void {
 		const top = this.#scroll.scrollTop;
 		const bottom = top + this.#scroll.clientHeight;
 		const middle = (top + bottom) / 2;
+		const reach = (bottom - top) * this.#open.limits.ahead;
 		const away = (slot: Slot) => Math.max(0, slot.top - middle, middle - slot.top - slot.tall);
-		const near = [...this.#slots].sort((a, b) => away(a) - away(b)).slice(0, MAX_CANVASES);
+		const near = [...this.#slots].sort((a, b) => away(a) - away(b)).slice(0, this.#open.limits.held);
+		const within = (more: number) =>
+			near.filter((slot) => slot.top < bottom + more && slot.top + slot.tall > top - more);
+		const seen = within(0);
 		const current = near[0];
-		if (current) this.#count.textContent = `${current.number} / ${this.#document.numPages}`;
-		for (const slot of this.#slots)
-			if (slot.canvas && !near.includes(slot)) {
-				slot.canvas.width = slot.canvas.height = 0;
-				slot.canvas.remove();
-				slot.canvas = undefined;
-				slot.drawnAt = undefined;
-			}
-		const reach = bottom - top;
-		const next = near.find(
-			(slot) =>
-				slot.drawnAt !== this.#width(slot) && slot.top < bottom + reach && slot.top + slot.tall > top - reach,
-		);
-		const now = this.#drawing;
+		if (current) this.#count.textContent = `${current.number} / ${this.#pages}`;
+		const sharp: Job[] = [];
+		const whole: Job[] = [];
+		for (const slot of within(reach)) {
+			const part = this.#whole(slot);
+			const fits = slot.whole?.across === part.across;
+			if (!fits) whole.push(new Job(slot, "whole", part));
+			const detail = seen.includes(slot) ? this.#detail(slot, part) : undefined;
+			if (!detail) {
+				if (fits) this.#drop(slot, "detail");
+			} else if (detail !== slot.detail) sharp.push(new Job(slot, "detail", detail));
+		}
+		for (const slot of this.#slots) {
+			if (!near.includes(slot)) this.#drop(slot, "whole");
+			if (!seen.includes(slot)) this.#drop(slot, "detail");
+			if (!near.includes(slot)) this.#rest(slot);
+		}
+		const jobs = [...whole.filter(({ slot }) => seen.includes(slot) && !slot.whole), ...sharp, ...whole];
+		const next = jobs[0];
+		const now = this.#job;
 		if (now) {
-			if (
-				next &&
-				(now.slot !== next || now.width !== this.#width(next)) &&
-				(!near.includes(now.slot) || now.width !== this.#width(now.slot))
-			)
-				now.task?.cancel();
+			const wanted = jobs.some(
+				({ slot, kind, part }) =>
+					slot === now.slot &&
+					kind === now.kind &&
+					(part === now.part || (kind === "whole" && part?.across === now.part?.across)),
+			);
+			if (next && (!wanted || (seen.includes(next.slot) && !seen.includes(now.slot)))) now.task?.cancel();
 			return;
 		}
-		if (next) void this.#draw(next);
+		if (next) {
+			void this.#draw(next);
+			return;
+		}
+		const unread =
+			near.find((slot) => slot.whole && !slot.layer && !slot.unread) ??
+			this.#slots.find(
+				(slot) =>
+					slot.number <= this.#open.limits.words &&
+					slot.words === undefined &&
+					!slot.unread &&
+					!near.includes(slot),
+			);
+		if (unread) void this.#read(new Job(unread, "text"), near.includes(unread));
 	}
 
-	async #draw(slot: Slot): Promise<void> {
-		const now: { slot: Slot; width: number; task?: RenderTask } = { slot, width: this.#width(slot) };
-		this.#drawing = now;
-		this.#reader.postMessage({ guard: "page" });
+	async #page(job: Job): Promise<PDFPageProxy | undefined> {
+		if (this.#stopped) {
+			this.#stopped = false;
+			this.#kept = undefined;
+			this.#engine = await start(this.#open, (message) => this.heard(message));
+		}
+		const { pdf, reader } = this.#engine;
+		reader.postMessage({ guard: "page", limit: this.#open.limits.page });
+		const { slot } = job;
+		const page = await Promise.race([pdf.getPage(slot.number), job.halted]);
+		const size = page.getViewport({ scale: 1 });
+		if (Math.abs(size.width - slot.width) <= 0.5 && Math.abs(size.height - slot.height) <= 0.5) return page;
+		slot.width = size.width;
+		slot.height = size.height;
+		this.#job = undefined;
+		this.#lay();
+		return undefined;
+	}
+
+	async #draw(job: Job): Promise<void> {
+		const { slot, part } = job;
+		const kind = job.kind as "whole" | "detail";
+		if (!part) return;
+		this.#job = job;
 		say({ type: "drawing" });
 		try {
-			const page = await this.#document.getPage(slot.number);
-			const size = page.getViewport({ scale: 1 });
-			if (Math.abs(size.width - slot.width) > 0.5 || Math.abs(size.height - slot.height) > 0.5) {
-				slot.width = size.width;
-				slot.height = size.height;
-				this.#drawing = undefined;
-				this.#lay();
-				return;
-			}
-			const sharp = Math.min(
-				window.devicePixelRatio || 1,
-				Math.sqrt(MAX_CANVAS_PIXELS / (now.width * ((now.width * size.height) / size.width))),
-			);
-			const viewport = page.getViewport({ scale: (now.width / size.width) * sharp });
-			const canvas = make("canvas", "position:absolute;inset:0;width:100%;height:100%");
-			canvas.width = Math.max(1, Math.floor(viewport.width));
-			canvas.height = Math.max(1, Math.floor(viewport.height));
-			now.task = page.render({ canvas, viewport, annotationMode: AnnotationMode.ENABLE, background: "#ffffff" });
-			await now.task.promise;
-			slot.canvas?.remove();
-			slot.el.append(canvas);
-			const first = slot.canvas === undefined;
-			slot.canvas = canvas;
-			slot.drawnAt = now.width;
-			if (first) void this.#read(slot);
+			const page = await this.#page(job);
+			if (!page) return;
+			if (this.#kept !== page) this.#kept?.cleanup();
+			this.#kept = page;
+			const canvas = make("canvas", "position:absolute");
+			canvas.width = part.width;
+			canvas.height = part.height;
+			job.task = page.render({
+				canvas,
+				viewport: page.getViewport({ scale: part.across / slot.width, offsetX: -part.left, offsetY: -part.top }),
+				annotationMode: AnnotationMode.ENABLE,
+				background: "#ffffff",
+			});
+			await Promise.race([job.task.promise, job.halted]);
+			for (const [, held] of page.objs) free(held?.data);
+			this.#drop(slot, kind);
+			slot[kind] = { ...part, canvas };
+			this.#put(slot, slot[kind]);
+			if (kind === "whole") slot.el.prepend(canvas);
+			else slot.el.append(canvas);
 		} catch (error) {
 			if ((error as Error | null)?.name !== "RenderingCancelledException") {
-				slot.drawnAt = now.width;
+				if (kind === "detail") this.#drop(slot, kind);
+				slot[kind] = { ...part, canvas: slot[kind]?.canvas };
 				this.incomplete();
 			}
 		} finally {
 			say({ type: "drawn" });
-			if (this.#drawing === now) this.#drawing = undefined;
-			if (!this.#drawing) this.#look();
+			this.#end(job);
 		}
 	}
 
-	async #read(slot: Slot): Promise<void> {
-		const page = await this.#document.getPage(slot.number);
-		const { items } = await page.getTextContent().catch(() => ({ items: [] }));
-		const text = items.map((item) => (item.str ?? "") + (item.hasEOL ? "\n" : " ")).join("");
-		if (text.trim())
-			slot.el.setAttribute("aria-label", `${slot.el.getAttribute("aria-label")}. ${text.slice(0, MAX_TEXT)}`);
+	#end(job: Job): void {
+		if (this.#job === job) this.#job = undefined;
+		if (!this.#job) this.#look();
+	}
+
+	async #read(job: Job, near: boolean): Promise<void> {
+		const { slot } = job;
+		this.#job = job;
+		const late = setTimeout(() => {
+			this.#stop(job);
+		}, TEXT_MS);
+		try {
+			const page = await this.#page(job);
+			if (!page) return;
+			const content = await Promise.race([page.getTextContent(), job.halted]);
+			slot.words = content.items
+				.map((item) => (item.str ?? "") + (item.hasEOL ? "\n" : " "))
+				.join("")
+				.slice(0, MAX_TEXT);
+			if (near) {
+				const layer = make("div", "");
+				layer.className = "text";
+				const viewport = page.getViewport({ scale: 1 });
+				await Promise.race([
+					new TextLayer({ textContentSource: content, container: layer, viewport }).render(),
+					job.halted,
+				]);
+				const turned = viewport.rotation % 180 !== 0;
+				layer.style.width = `calc(var(--total-scale-factor) * ${turned ? slot.height : slot.width}px)`;
+				layer.style.height = `calc(var(--total-scale-factor) * ${turned ? slot.width : slot.height}px)`;
+				slot.plain?.remove();
+				slot.plain = undefined;
+				slot.layer?.remove();
+				slot.layer = layer;
+				slot.el.append(layer);
+			} else this.#rest(slot);
+		} catch {
+			slot.unread = true;
+		} finally {
+			clearTimeout(late);
+			this.#end(job);
+		}
+	}
+
+	#rest(slot: Slot): void {
+		slot.layer?.remove();
+		slot.layer = undefined;
+		if (slot.plain || !slot.words?.trim() || slot.number > this.#open.limits.words) return;
+		slot.plain = make("div", "", slot.words);
+		slot.plain.className = "words";
+		slot.el.append(slot.plain);
 	}
 }
 
 async function open(message: PdfOpen): Promise<void> {
 	document.documentElement.lang = message.language;
 	document.documentElement.style.cssText = `height:100%;color-scheme:${message.dark ? "dark" : "light"}`;
-	const reader = spawn(message.reader);
+	const sheet = new CSSStyleSheet();
+	sheet.replaceSync(SHEET);
+	document.adoptedStyleSheets = [sheet];
 	let pages: Pages | undefined;
 	let incomplete = false;
-	reader.addEventListener("message", (event: MessageEvent<PdfGuardMessage | null>) => {
-		if (event.data?.guard === "heavy") fail("heavy");
-		if (event.data?.guard === "incomplete") {
-			incomplete = true;
-			pages?.incomplete();
-		}
-	});
-	GlobalWorkerOptions.workerPort = reader;
-	GlobalWorkerOptions.rendererPorts = [spawn(message.painter)];
+	const heard = (said: PdfGuardMessage) => {
+		if (pages) pages.heard(said);
+		else if (said.guard === "heavy") fail("heavy");
+		else if (said.guard === "incomplete") incomplete = true;
+	};
 	try {
-		const pdf = await getDocument({
-			data: new Uint8Array(message.bytes),
-			BinaryDataFactory: FromApp,
-			useWorkerFetch: false,
-			cMapUrl: "cmaps/",
-			standardFontDataUrl: "fonts/",
-			wasmUrl: "wasm/",
-			useSystemFonts: false,
-			enableXfa: false,
-			isImageDecoderSupported: false,
-			maxImageSize: MAX_IMAGE_PIXELS,
-			canvasMaxAreaInBytes: MAX_CANVAS_PIXELS * 4,
-		}).promise;
-		const { width, height } = (await pdf.getPage(1)).getViewport({ scale: 1 });
+		const engine = await start(message, heard);
+		const { width, height } = (await engine.pdf.getPage(1)).getViewport({ scale: 1 });
 		say({ type: "opened" });
-		pages = new Pages(pdf, reader, message, { width, height });
+		pages = new Pages(engine, message, { width, height });
 		if (incomplete) pages.incomplete();
 	} catch (error) {
 		fail((error as Error | null)?.name === "PasswordException" ? "password" : "damaged");

@@ -1,62 +1,162 @@
 import { beforeEach, expect, it, vi } from "vitest";
+import { CONSTRUCT_PATH, SHOW_TEXT, STROKE } from "../src/pdf-frame/strokes.ts";
 
 const worker = vi.hoisted(() => {
-	const sent: unknown[] = [];
+	const sent: { message: unknown; transfer: unknown }[] = [];
 	const heard: ((event: { data: unknown }) => void)[] = [];
-	const warned = globalThis.console.warn;
 	globalThis.console.warn = () => undefined;
 	const scope = globalThis as unknown as {
-		postMessage: (message: unknown) => void;
+		postMessage: (message: unknown, transfer?: unknown[]) => void;
 		addEventListener: (type: string, listener: (event: { data: unknown }) => void) => void;
 		qorperaPdfGrow: (size: number) => number;
-		qorperaPdfImage: (width: number, height: number) => number;
+		qorperaPdfFree: (...held: unknown[]) => void;
+		qorperaPdfImage: (width: number, height: number, bits: number) => number;
+		OffscreenCanvas?: unknown;
 	};
-	scope.postMessage = (message) => void sent.push(message);
+	scope.OffscreenCanvas = class {};
+	scope.postMessage = (message, transfer) => void sent.push({ message, transfer });
 	scope.addEventListener = (_type, listener) => void heard.push(listener);
-	return { sent, heard, scope, warned };
+	return { sent, heard, scope };
 });
 
 import "../src/pdf-frame/guard.ts";
-import { MAX_IMAGE_PIXELS } from "../src/pdf-frame/limits.ts";
+import { LARGE_SCREEN, SMALL_DEVICE } from "../src/pdf-frame/limits.ts";
 
 const MB = 1024 * 1024;
 const { scope, sent } = worker;
-const nextPage = () => {
-	for (const listener of worker.heard) listener({ data: { guard: "page" } });
+const nextPage = (limit: number = LARGE_SCREEN.page) => {
+	for (const listener of worker.heard) listener({ data: { guard: "page", limit } });
 };
+const heavy = () => sent.filter(({ message }) => (message as { guard?: string }).guard === "heavy").length;
+const stroke = (x: number) => [STROKE, [new Float32Array([0, x, 0, 1, x, 1])], new Float32Array([x, 0, x, 1])];
+const batch = (fn: number, argsArray: unknown[], streamId = 1) => ({
+	streamId,
+	chunk: { fnArray: argsArray.map(() => fn), argsArray, length: argsArray.length, lastChunk: false },
+});
 beforeEach(() => {
 	nextPage();
 	sent.length = 0;
 });
 
-it("stops a page whose content unpacks to too much, in one piece or in many", () => {
-	expect(scope.qorperaPdfGrow(256 * MB)).toBe(256 * MB);
-	expect(() => scope.qorperaPdfGrow(256 * MB + 1)).toThrow("too heavy");
-	expect(sent).toEqual([{ guard: "heavy" }]);
+it("keeps one sum for a page: what unpacks, its pictures and its steps", () => {
+	scope.qorperaPdfGrow(100 * MB);
+	expect(scope.qorperaPdfImage(2480, 2000, 8)).toBe(2480);
+	expect(() => scope.qorperaPdfGrow(60 * MB)).toThrow("too heavy");
+	expect(heavy()).toBe(1);
 	nextPage();
-	for (let i = 0; i < 3; i++) scope.qorperaPdfGrow(256 * MB);
-	expect(() => scope.qorperaPdfGrow(1)).toThrow("too heavy");
-	nextPage();
-	expect(scope.qorperaPdfGrow(256 * MB)).toBe(256 * MB);
+	expect(scope.qorperaPdfGrow(200 * MB)).toBe(200 * MB);
+	nextPage(SMALL_DEVICE.page);
+	expect(() => scope.qorperaPdfGrow(215 * MB)).toThrow("too heavy");
 });
 
-it("leaves out an image that is too large, and those past what one page may hold", () => {
-	expect(scope.qorperaPdfImage(10_000, 10_000)).toBe(10_000);
-	expect(() => scope.qorperaPdfImage(65_500, 65_500)).toThrow("too large");
-	expect(scope.qorperaPdfImage(MAX_IMAGE_PIXELS, 1)).toBe(MAX_IMAGE_PIXELS);
-	expect(() => scope.qorperaPdfImage(10_000, 10_000)).toThrow("too large");
-	expect(sent).toEqual([]);
+it("shows an ordinary scan and a phone's photo, and leaves out what is larger", () => {
+	for (const limit of [LARGE_SCREEN.page, SMALL_DEVICE.page])
+		for (const [width, height, bits] of [
+			[2480, 3508, 8],
+			[3000, 4000, 8],
+			[4960, 7016, 1],
+		] as const) {
+			nextPage(limit);
+			expect(scope.qorperaPdfImage(width, height, bits), `${width}x${height}`).toBe(width);
+		}
 	nextPage();
-	expect(scope.qorperaPdfImage(10_000, 10_000)).toBe(10_000);
-	expect(scope.qorperaPdfImage(undefined as never, 5)).toBeUndefined();
+	expect(() => scope.qorperaPdfImage(4000, 6000, 8)).toThrow("too large");
+	expect(() => scope.qorperaPdfImage(65_500, 65_500, 1)).toThrow("too large");
+	expect(scope.qorperaPdfImage(3000, 4000, 8)).toBe(3000);
+	expect(() => scope.qorperaPdfImage(3000, 4000, 8)).toThrow("too large");
+	expect(scope.qorperaPdfImage(9000, 9000, 0)).toBe(9000);
+	expect(scope.qorperaPdfImage(undefined as never, 5, 8)).toBeUndefined();
+	expect(heavy()).toBe(0);
 });
 
-it("passes the steps of a page on until there are too many", () => {
-	scope.postMessage({ chunk: { length: 400_000 } });
-	scope.postMessage("plain");
-	expect(sent).toHaveLength(2);
-	expect(() => scope.postMessage({ chunk: { length: 100_001 } })).toThrow("too heavy");
-	expect(sent.at(-1)).toEqual({ guard: "heavy" });
+it("sends strokes on as one, with their memory, and everything else as it is", () => {
+	const message = { ...batch(CONSTRUCT_PATH, [stroke(1), stroke(2)]), stream: 3 };
+	const before = message.chunk.argsArray as [number, [Float32Array], Float32Array][];
+	const other = new ArrayBuffer(8);
+	scope.postMessage(message, [other, ...before.flatMap(([, [data], box]) => [data.buffer, box.buffer])]);
+	const { message: after, transfer } = sent[0] as { message: typeof message; transfer: unknown[] };
+	const [, [data], box] = after.chunk.argsArray[0] as [number, [Float32Array], Float32Array];
+	expect([after.stream, after.streamId, after.chunk.length, after.chunk.lastChunk]).toEqual([3, 1, 1, false]);
+	expect(transfer).toEqual([other, data.buffer, box.buffer]);
+	scope.postMessage("plain", [other]);
+	scope.postMessage({ chunk: { items: [] } });
+	expect(sent.slice(1).map((each) => each.message)).toEqual(["plain", { chunk: { items: [] } }]);
+});
+
+it("remembers for each page's own stream that its strokes show through", () => {
+	scope.postMessage({ streamId: 7, chunk: { fnArray: [9], argsArray: [[[["CA", 0.4]]]], length: 1 } });
+	for (const streamId of [7, 8]) scope.postMessage(batch(CONSTRUCT_PATH, [stroke(1), stroke(2)], streamId));
+	expect(sent.slice(1).map(({ message }) => (message as { chunk: { length: number } }).chunk.length)).toEqual([2, 1]);
+});
+
+it("stops a page with too many steps, read or sent, and too many letters", () => {
+	const many = (fn: number, args: (at: number) => unknown, batches: number) => {
+		nextPage();
+		sent.length = 0;
+		for (let n = 0; n < batches; n++)
+			scope.postMessage(
+				batch(
+					fn,
+					Array.from({ length: 1000 }, (_, at) => args(at)),
+					30 + n,
+				),
+			);
+	};
+	many(CONSTRUCT_PATH, stroke, 400);
+	expect(heavy()).toBe(0);
+	expect(() => many(CONSTRUCT_PATH, stroke, 620)).toThrow("too heavy");
+	many(12, () => [1], 100);
+	expect(() => many(12, () => [1], 110)).toThrow("too heavy");
+	const letters = Array.from({ length: 1000 }, () => ({}));
+	nextPage();
+	scope.postMessage(
+		batch(
+			SHOW_TEXT,
+			Array.from({ length: 100 }, () => [letters]),
+		),
+	);
+	expect(() =>
+		scope.postMessage(
+			batch(
+				SHOW_TEXT,
+				Array.from({ length: 800 }, () => [letters]),
+			),
+		),
+	).toThrow("too heavy");
+});
+
+it("counts what the browser unpacks, before all of it is there", async () => {
+	const packed = await new Response(
+		new Blob([new Uint8Array(200 * MB)]).stream().pipeThrough(new CompressionStream("deflate")),
+	).bytes();
+	expect(packed.length).toBeLessThan(MB);
+	const unpack = async () => {
+		const { readable, writable } = new DecompressionStream("deflate");
+		const writer = writable.getWriter();
+		writer.write(packed).catch(() => undefined);
+		writer.close().catch(() => undefined);
+		let bytes = 0;
+		for await (const piece of readable as unknown as AsyncIterable<Uint8Array>) bytes += piece.length;
+		return bytes;
+	};
+	nextPage(1000 * MB);
+	expect(await unpack()).toBe(200 * MB);
+	nextPage(100 * MB);
+	sent.length = 0;
+	await expect(unpack()).rejects.toThrow("too heavy");
+	expect(heavy()).toBe(1);
+});
+
+it("gives the memory of what it is handed back at once, and takes it well when that is gone already", () => {
+	const pixels = new Uint8ClampedArray(64);
+	const halves = [new Int16Array(pixels.buffer, 0, 8), new Int16Array(8)];
+	scope.qorperaPdfFree(pixels, undefined, "text", ...halves);
+	expect([pixels.length, halves[0]!.length, halves[1]!.length]).toEqual([0, 0, 0]);
+	expect(() => scope.qorperaPdfFree(pixels)).not.toThrow();
+});
+
+it("makes the reader send plain pixels", () => {
+	expect(scope.OffscreenCanvas).toBeUndefined();
 });
 
 it("tells when something was left out, and not of every warning", () => {
@@ -65,8 +165,7 @@ it("tells when something was left out, and not of every warning", () => {
 	for (const words of [
 		'Warning: Unable to decode image "img_p0_1": "Error: This image is too large".',
 		'Warning: getOperatorList - ignoring XObject: "FormatError".',
-		"Warning: Image exceeded maximum allowed size and was removed.",
 	])
 		console.warn(words);
-	expect(sent).toEqual([{ guard: "incomplete" }, { guard: "incomplete" }, { guard: "incomplete" }]);
+	expect(sent.map(({ message }) => message)).toEqual([{ guard: "incomplete" }, { guard: "incomplete" }]);
 });

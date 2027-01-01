@@ -2399,11 +2399,19 @@ The web shows a files site in a frame on its own host (company views step 4, V1)
     request, no eval. The app hands it the bytes, the two workers, and by name the fonts, character maps and decoders a
     file asks for, from a closed folder of its own assets. Pages come as canvases: no link, script, form or embedded file
     of a PDF does anything. Form fields and stamps are drawn as they look.
-  - Limits (`pdf-frame/guard.ts`, `pdf-frame/frame.ts`): 32 MB a file, 500,000 drawing steps, 768 MB unpacked and 300
-    megapixels of images a page, 150 megapixels an image, 16.7 megapixels a canvas, 5 canvases, 1,000 pages; 20 seconds
-    to open and 30 to draw a page. Past one the frame is taken away and the view says so, or says that parts are missing.
+  - Text lies over the pages, unseen, so it can be selected, copied and found with the browser's search: for the pages
+    near the screen in its place, for the first 200 pages as plain text.
+  - The app hands a frame its file once, after its first `load` and its `ready`. A frame that loads or reports a second
+    time has left its page and is taken down; one that was put back into the page has a new window and starts over.
+  - Limits (`pdf-frame/limits.ts`): 32 MB a file and 1,000 pages. What a page unpacks, its decoded pictures (18 bytes a
+    pixel, 4 when black and white) and its steps share 240 MB, 210 MB on a small device (4 GB or less, or touch): about
+    14 and 12 megapixels of colour, 62 and 55 of black and white, 500,000 strokes of one kind, 70,000 filled shapes or 100,000 other steps.
+    Pictures past it are left out, and the view says so; other content ends the page, or the view when it is the first.
+    Three pages are held as pictures, two on a small device. 60 seconds to load what shows a PDF, then 20 to open it and
+    30 to draw a page.
   - The library is `pdfjs-dist` at a pinned release, copied byte for byte by `scripts/vendor-pdfjs.mjs`, which also puts
-    the three calls to the guard in and records both in `src/vendor/pdfjs/SOURCE.json`.
+    five calls into its two workers, to ask the limits and to give memory back early, and records both in
+    `src/vendor/pdfjs/SOURCE.json`.
     `scripts/test-web-pdf-browser.mjs` proves all of this in Chromium, Firefox and WebKit
     (`QORPERA_WEB_TEST_ENGINE`) under `public/_headers`.
 - The frame: own-host answers may be framed by the web's origins (`frame-ancestors 'self' <origins>`, no

@@ -30,7 +30,7 @@ export class SurfacePdfViewer {
 	readonly #read: StudioBinaryReader;
 	readonly #signal: AbortSignal;
 	readonly #lifetime = new AbortController();
-	readonly #reads = new Map<string, Promise<Uint8Array>>();
+	readonly #reads = new Map<string, Promise<Blob>>();
 	readonly #urls = new Map<string, string>();
 	readonly #views = new Set<WeakRef<PdfView>>();
 
@@ -50,9 +50,9 @@ export class SurfacePdfViewer {
 			t("Download"),
 		);
 		this.#load(ref).then(
-			(bytes) => {
+			(file) => {
 				if (this.#lifetime.signal.aborted) return;
-				download.setAttribute("href", this.#url(ref, bytes));
+				download.setAttribute("href", this.#url(ref, file));
 				download.removeAttribute("aria-disabled");
 			},
 			() => undefined,
@@ -62,7 +62,7 @@ export class SurfacePdfViewer {
 					fullscreen.openContent(
 						title,
 						(onClose) => {
-							const view = this.#view(ref, title);
+							const view = this.#view(ref, title, false);
 							onClose(() => view.dispose());
 							return view.el;
 						},
@@ -85,30 +85,32 @@ export class SurfacePdfViewer {
 				changed ? h("span", { class: "studio-changed-pill" }, t("Updated")) : null,
 				h("div", { class: "studio-pdf-actions" }, download, expand),
 			),
-			this.#view(ref, title).el,
+			this.#view(ref, title, true).el,
 		);
 	}
 
-	#view(ref: StudioBinaryRef, title: string): PdfView {
+	#view(ref: StudioBinaryRef, title: string, asks: boolean): PdfView {
 		for (const held of this.#views) if (!held.deref()) this.#views.delete(held);
-		const view = new PdfView(title, () => this.#load(ref));
+		const view = new PdfView({ title, bytes: ref.bytes, read: () => this.#load(ref), asks });
 		this.#views.add(new WeakRef(view));
 		return view;
 	}
 
-	#url(ref: StudioBinaryRef, bytes: Uint8Array): string {
+	#url(ref: StudioBinaryRef, file: Blob): string {
 		let url = this.#urls.get(ref.fileSha256);
 		if (!url) {
-			url = URL.createObjectURL(new Blob([bytes as BlobPart], { type: "application/octet-stream" }));
+			url = URL.createObjectURL(file);
 			this.#urls.set(ref.fileSha256, url);
 		}
 		return url;
 	}
 
-	#load(ref: StudioBinaryRef): Promise<Uint8Array> {
+	#load(ref: StudioBinaryRef): Promise<Blob> {
 		let reading = this.#reads.get(ref.fileSha256);
 		if (!reading) {
-			reading = this.#read(ref, this.#signal);
+			reading = this.#read(ref, this.#signal).then(
+				(bytes) => new Blob([bytes as BlobPart], { type: "application/octet-stream" }),
+			);
 			reading.catch(() => this.#reads.delete(ref.fileSha256));
 			this.#reads.set(ref.fileSha256, reading);
 		}

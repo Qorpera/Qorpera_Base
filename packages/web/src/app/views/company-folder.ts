@@ -126,7 +126,6 @@ const HISTORY_PAGE = 50;
 /** Text larger than this only downloads. */
 const MAX_PREVIEW_TEXT_BYTES = 1024 * 1024;
 const MAX_PREVIEW_IMAGE_BYTES = 8 * 1024 * 1024;
-const MAX_PREVIEW_PDF_BYTES = 32 * 1024 * 1024;
 const POLL_MS = 60_000;
 const SYNC_DELAY_MS = 1000;
 const LISTING_CACHE_MAX = 64;
@@ -1212,20 +1211,22 @@ export class CompanyFolderBrowser {
 		if (this.#opened?.path !== opened.path) this.#pageView = "page";
 		this.#forget(this.#opened);
 		const { file } = opened;
-		if (file && file.bytes <= MAX_PREVIEW_PDF_BYTES && extension(opened.path) === "pdf")
-			opened.pdf = new PdfView(baseName(opened.path), (signal) => this.#readWhole(file, signal));
+		if (file && extension(opened.path) === "pdf")
+			opened.pdf = new PdfView({
+				title: baseName(opened.path),
+				bytes: file.bytes,
+				read: (signal) => this.#readWhole(file, signal),
+			});
 		this.#opened = opened;
 		this.#drawFile();
 	}
 
-	async #readWhole(file: CloudMemberFolderFile, signal: AbortSignal): Promise<Uint8Array> {
-		const whole = new Uint8Array(file.bytes);
-		let at = 0;
+	async #readWhole(file: CloudMemberFolderFile, signal: AbortSignal): Promise<Blob> {
+		const pieces: Uint8Array[] = [];
 		await this.#client!.readFilePieces(file, AbortSignal.any([signal, this.#signal()]), (piece) => {
-			whole.set(piece, at);
-			at += piece.length;
+			pieces.push(piece);
 		});
-		return whole;
+		return new Blob(pieces as BlobPart[]);
 	}
 
 	#close(): void {

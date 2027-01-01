@@ -10599,7 +10599,7 @@ class JpegImage {
           const sofScanLines = view.getUint16(offset);
           offset += 2;
           frame.scanLines = dnlScanLines || sofScanLines;
-          frame.samplesPerLine = globalThis.qorperaPdfImage(view.getUint16(offset), frame.scanLines);
+          frame.samplesPerLine = globalThis.qorperaPdfImage(view.getUint16(offset), frame.scanLines, 8);
           offset += 2;
           frame.components = [];
           frame.componentIds = {};
@@ -10964,6 +10964,7 @@ class JpegStream extends DecodeStream {
       forceRGBA: this.forceRGBA,
       forceRGB: this.forceRGB
     });
+    globalThis.qorperaPdfFree(...jpegImage.components.map(({ output }) => output));
     this.buffer = data;
     this.bufferLength = data.length;
     this.eof = true;
@@ -39116,7 +39117,9 @@ class PDFImage {
         image.numComps = 1;
         break;
     }
-    let width = globalThis.qorperaPdfImage(dict.get("W", "Width"), dict.get("H", "Height"));
+    const bits = /^DCT/.test(filterName) ? 0 : isMask || (image.bitsPerComponent ?? dict.get("BPC", "BitsPerComponent")) === 1 ? 1 : 8;
+    globalThis.qorperaPdfImage(image.width || dict.get("W", "Width"), image.height || dict.get("H", "Height"), bits);
+    let width = dict.get("W", "Width");
     let height = dict.get("H", "Height");
     if (Number.isInteger(image.width) && image.width > 0 && Number.isInteger(image.height) && image.height > 0 && (image.width !== width || image.height !== height)) {
       warn("PDFImage - using the Width/Height of the image data, " + "rather than the image dictionary.");

@@ -263,7 +263,8 @@ test("the PDF library is the pinned release, without its script engine, and no p
 	const [frame, reader, painter] = pdf.files;
 	assert.ok(pdf.html.includes(`<script src="../${frame.file}"></script>`));
 	assert.ok(layout.files.some((file) => file.endsWith(".js") && text[file].includes(reader.file) && text[file].includes(painter.file)));
-	assert.ok(Buffer.from(reader.bytes).includes("qorperaPdfGrow"));
+	assert.ok(["qorperaPdfGrow", "qorperaPdfImage", "qorperaPdfFree"].every((name) => Buffer.from(reader.bytes).includes(name)));
+	assert.ok(Buffer.from(painter.bytes).includes("qorperaPdfFree"));
 	for (const { bytes } of [frame, reader, painter]) assert.doesNotMatch(Buffer.from(bytes).toString("utf8"), /\beval\(|new Function\(|importScripts/);
 });
 

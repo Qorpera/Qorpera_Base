@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { Blob as NodeBlob } from "node:buffer";
 import { webcrypto } from "node:crypto";
 import type {
 	CloudMemberFolderChangesPage,
@@ -1727,6 +1728,8 @@ describe("a folder-v2 company's Company File", () => {
 	});
 
 	describe("a PDF", () => {
+		beforeEach(() => void vi.stubGlobal("Blob", NodeBlob));
+		afterEach(() => void vi.unstubAllGlobals());
 		const view = (host: HTMLElement) => host.querySelector<HTMLElement>(".files-preview-body > .pdf-view");
 		const said = (host: HTMLElement) => visibleText(view(host)?.querySelector(".pdf-view-line"));
 		const tools = (host: HTMLElement) => ["Download", "History"].map((label) => action(host, label) !== undefined);
@@ -1801,7 +1804,11 @@ describe("a folder-v2 company's Company File", () => {
 			fake.client.read.mockResolvedValue({ asOfSeq: 4, entry: { ...entry("large.pdf", "x"), file: large } });
 			browser.reveal("large.pdf");
 			await settle();
-			expect([view(host), ...tools(host)]).toEqual([null, true, true]);
+			expect([said(host), ...tools(host)]).toEqual([
+				"This PDF is too large to show here. Download it to read it.",
+				true,
+				true,
+			]);
 			expect(fake.client.readFilePieces).not.toHaveBeenCalled();
 		});
 	});

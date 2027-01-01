@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { Blob as NodeBlob } from "node:buffer";
 import {
 	SURFACE_INSPECTOR_MODE_MESSAGE,
 	SURFACE_INSPECTOR_PICK_MESSAGE,
@@ -8,7 +9,7 @@ import {
 	type SurfaceSummary,
 	type SurfaceWorkspace,
 } from "@qorpera/contracts";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { SurfacesClient } from "../src/app/surfaces-store.ts";
 import { SITE_DOOR_PASS, SITE_DOOR_READY, SITE_DOOR_SHOWN, SITE_DOOR_URL } from "../src/app/views/site-view.ts";
 import {
@@ -2770,6 +2771,8 @@ describe("the surface page", () => {
 	});
 
 	it("opens a staged PDF deliverable from its open session's PDF row and compares it against Base", async () => {
+		vi.stubGlobal("Blob", NodeBlob);
+		onTestFinished(() => void vi.unstubAllGlobals());
 		const studio = summary({
 			id: "22222222-2222-4222-8222-222222222262",
 			slug: "marketing",

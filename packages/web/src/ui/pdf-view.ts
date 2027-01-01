@@ -1,3 +1,4 @@
+import { LARGE_SCREEN, SMALL_DEVICE } from "../pdf-frame/limits.ts";
 import type { PdfData, PdfDataKind, PdfFailure, PdfFrameMessage, PdfOpen } from "../pdf-frame/messages.ts";
 import { h } from "./dom.ts";
 import { presentationLocale, t } from "./preferences.ts";
@@ -5,12 +6,27 @@ import { presentationLocale, t } from "./preferences.ts";
 declare const __QORPERA_PDF__: { readonly reader: string; readonly painter: string; readonly data: string } | undefined;
 
 export const PDF_FRAME_URL = "./pdf-preview/";
+export const PDF_LOADS_MS = 60_000;
 export const PDF_OPENS_MS = 20_000;
 export const PDF_DRAWS_MS = 30_000;
+const ASKS_FROM_BYTES = 3 * 1024 * 1024;
 const DATA_NAME = /^[\w-]+\.(?:bcmap|pfb|ttf|wasm)$/;
 const KINDS: ReadonlySet<PdfDataKind> = new Set(["cmaps", "fonts", "wasm"]);
 
-type Trouble = PdfFailure | "unread" | "not-a-pdf" | "slow" | "unavailable";
+type Trouble = PdfFailure | "unread" | "not-a-pdf" | "large" | "slow" | "unavailable";
+
+export interface PdfSource {
+	readonly title: string;
+	readonly bytes: number;
+	readonly read: (signal: AbortSignal) => Promise<Blob>;
+	readonly asks?: boolean;
+}
+
+function small(): boolean {
+	const { deviceMemory } = navigator as Navigator & { readonly deviceMemory?: number };
+	const touch = (query: string) => window.matchMedia?.(query).matches === true;
+	return deviceMemory === undefined ? touch("(any-pointer: coarse)") : deviceMemory <= 4 || touch("(pointer: coarse)");
+}
 
 const urls = () =>
 	typeof __QORPERA_PDF__ === "object"
@@ -41,16 +57,19 @@ function words(trouble: Trouble): string {
 			return t("This PDF asks for a password. Download it to read it.");
 		case "damaged":
 			return t("This PDF is damaged and can't be shown. Download it to try another reader.");
+		case "large":
+			return t("This PDF is too large to show here. Download it to read it.");
 		case "heavy":
 		case "slow":
 			return t("This PDF is too heavy to show here. Download it to read it.");
 		case "unavailable":
-			return t("The PDF can't be shown just now. Download it to read it.");
+			return t("What shows a PDF could not be loaded just now. Try again in a moment, or download the PDF.");
 	}
 }
 
-function startsAsPdf(bytes: Uint8Array): boolean {
-	return new TextDecoder("latin1").decode(bytes.subarray(0, 1024)).includes("%PDF-");
+async function startsAsPdf(file: Blob): Promise<boolean> {
+	const start = await file.slice(0, 1024).arrayBuffer();
+	return new TextDecoder("latin1").decode(start).includes("%PDF-");
 }
 
 // WHY: an element on the page keeps its view answering the frame; one that is dropped without dispose lets go of both.
@@ -59,24 +78,35 @@ const forgotten = new FinalizationRegistry<AbortController>((stop) => stop.abort
 
 export class PdfView {
 	readonly el: HTMLElement;
-	readonly #title: string;
+	readonly #source: PdfSource;
+	readonly #limits = small() ? SMALL_DEVICE : LARGE_SCREEN;
 	readonly #stop = new AbortController();
-	#bytes: Uint8Array | undefined;
+	#file: Blob | undefined;
 	#frame: HTMLIFrameElement | undefined;
+	#window: Window | null = null;
+	#loads = 0;
+	#ready = false;
+	#handed = false;
 	#waits = 0;
 	#timer: ReturnType<typeof setTimeout> | undefined;
 
-	constructor(title: string, read: (signal: AbortSignal) => Promise<Uint8Array>) {
-		this.#title = title;
-		this.el = h("div", { class: "pdf-view" }, this.#line(t("Opening the PDF…")));
+	constructor(source: PdfSource) {
+		this.#source = source;
+		this.el = h("div", { class: "pdf-view" });
 		const view = new WeakRef(this);
 		window.addEventListener("message", (event) => void view.deref()?.hear(event), { signal: this.#stop.signal });
 		viewOf.set(this.el, this);
 		forgotten.register(this, this.#stop);
-		read(this.#stop.signal).then(
-			(bytes) => this.#show(bytes),
-			() => this.#fail("unread"),
-		);
+		if (source.bytes > this.#limits.file) this.#fail("large");
+		else if (source.asks && this.#limits === SMALL_DEVICE && source.bytes > ASKS_FROM_BYTES)
+			this.el.append(
+				h(
+					"button",
+					{ type: "button", class: "btn pdf-view-show", onclick: () => void this.#begin() },
+					t("Show the PDF"),
+				),
+			);
+		else void this.#begin();
 	}
 
 	dispose(): void {
@@ -84,29 +114,38 @@ export class PdfView {
 		clearTimeout(this.#timer);
 		this.#frame?.remove();
 		this.#frame = undefined;
-		this.#bytes = undefined;
+		this.#file = undefined;
 	}
 
 	#line(text: string): HTMLElement {
 		return h("p", { class: "pdf-view-line", role: "status" }, text);
 	}
 
-	#show(bytes: Uint8Array): void {
-		if (this.#stop.signal.aborted) return;
-		if (!startsAsPdf(bytes)) {
-			this.#fail("not-a-pdf");
-			return;
+	async #begin(): Promise<void> {
+		this.el.replaceChildren(this.#line(t("Opening the PDF…")));
+		try {
+			const file = await this.#source.read(this.#stop.signal);
+			const fits = await startsAsPdf(file);
+			if (this.#stop.signal.aborted) return;
+			if (fits) this.#show(file);
+			else this.#fail("not-a-pdf");
+		} catch {
+			this.#fail("unread");
 		}
-		this.#bytes = bytes;
+	}
+
+	#show(file: Blob): void {
+		this.#file = file;
 		this.#frame = h("iframe", {
 			class: "pdf-view-frame",
 			src: PDF_FRAME_URL,
-			title: this.#title,
+			title: this.#source.title,
 			sandbox: "allow-scripts",
 			referrerpolicy: "no-referrer",
+			onload: () => this.#arrived("load"),
 		});
 		this.el.append(this.#frame);
-		this.#watch(1, PDF_OPENS_MS);
+		this.#watch(1, PDF_LOADS_MS, "unavailable");
 	}
 
 	#fail(trouble: Trouble): void {
@@ -116,34 +155,61 @@ export class PdfView {
 		this.el.replaceChildren(this.#line(words(trouble)));
 	}
 
-	#watch(change: number, ms: number): void {
+	#watch(change: number, ms: number, trouble: Trouble): void {
 		clearTimeout(this.#timer);
 		this.#waits = Math.max(0, this.#waits + change);
 		if (!this.#waits) return;
 		this.#timer = setTimeout(() => {
-			if (document.visibilityState === "hidden") this.#watch(0, ms);
-			else this.#fail("slow");
+			if (document.visibilityState === "hidden") this.#watch(0, ms, trouble);
+			else this.#fail(trouble);
 		}, ms);
 	}
 
-	#say(message: PdfOpen | PdfData, transfer: Transferable[]): void {
-		this.#frame?.contentWindow?.postMessage(message, "*", transfer);
+	#say(message: PdfOpen | PdfData): void {
+		this.#frame?.contentWindow?.postMessage(message, "*");
+	}
+
+	// WHY: a frame put back into the page has a new window and starts over; one window that loads or reports twice has
+	// left the page it was given.
+	#arrived(how: "load" | "ready"): void {
+		const current = this.#frame?.contentWindow;
+		if (!current) return;
+		if (current !== this.#window) {
+			this.#window = current;
+			this.#loads = 0;
+			this.#ready = this.#handed = false;
+			this.#waits = 0;
+			this.#watch(1, PDF_LOADS_MS, "unavailable");
+		}
+		if (how === "ready" ? this.#ready : this.#loads > 0) {
+			this.#fail("unavailable");
+			return;
+		}
+		if (how === "ready") this.#ready = true;
+		else this.#loads++;
+		if (this.#ready && this.#loads && !this.#handed) {
+			this.#handed = true;
+			void this.#open();
+		}
 	}
 
 	private async hear(event: MessageEvent<PdfFrameMessage | null>): Promise<void> {
-		if (!this.#frame || event.source !== this.#frame.contentWindow) return;
+		if (!this.#frame || event.source === null || event.source !== this.#frame.contentWindow) return;
 		const message = event.data;
 		switch (message?.type) {
 			case "ready":
-				return this.#open();
+				return this.#arrived("ready");
 			case "opened":
 				this.el.dataset.opened = "true";
 				this.el.querySelector(".pdf-view-line")?.remove();
-				return this.#watch(-1, PDF_DRAWS_MS);
+				return this.#watch(-1, PDF_DRAWS_MS, "slow");
 			case "drawing":
-				return this.#watch(1, PDF_DRAWS_MS);
+				return this.#watch(1, PDF_DRAWS_MS, "slow");
 			case "drawn":
-				return this.#watch(-1, PDF_DRAWS_MS);
+				return this.#watch(-1, PDF_DRAWS_MS, "slow");
+			case "escape":
+				this.#frame.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+				return;
 			case "want":
 				return this.#give(message.kind, message.name);
 			case "failed":
@@ -153,30 +219,28 @@ export class PdfView {
 
 	async #open(): Promise<void> {
 		const { reader, painter } = urls();
+		const to = this.#window;
 		try {
 			const scripts = await Promise.all([asset(reader), asset(painter)]);
-			const bytes = this.#bytes?.slice().buffer as ArrayBuffer | undefined;
-			if (!bytes) return;
+			if (!this.#file || to !== this.#frame?.contentWindow) return;
 			this.#waits = 0;
-			this.#watch(1, PDF_OPENS_MS);
-			this.#say(
-				{
-					type: "open",
-					bytes,
-					reader: scripts[0].slice(0),
-					painter: scripts[1].slice(0),
-					dark: document.documentElement.dataset.theme === "dark",
-					language: presentationLocale(),
-					words: {
-						page: t("Page {page} of {pages}"),
-						larger: t("Larger"),
-						smaller: t("Smaller"),
-						more: t("Only the first {shown} of {pages} pages are shown here. Download the PDF to read them all."),
-						incomplete: t("Parts of this PDF could not be drawn. Download it to see all of it."),
-					},
+			this.#watch(1, PDF_OPENS_MS, "slow");
+			this.#say({
+				type: "open",
+				file: this.#file,
+				reader: scripts[0],
+				painter: scripts[1],
+				limits: this.#limits,
+				dark: document.documentElement.dataset.theme === "dark",
+				language: presentationLocale(),
+				words: {
+					page: t("Page {page} of {pages}"),
+					larger: t("Larger"),
+					smaller: t("Smaller"),
+					more: t("Only the first {shown} of {pages} pages are shown here. Download the PDF to read them all."),
+					incomplete: t("Parts of this PDF could not be drawn. Download it to see all of it."),
 				},
-				[bytes],
-			);
+			});
 		} catch {
 			this.#fail("unavailable");
 		}
@@ -185,6 +249,6 @@ export class PdfView {
 	async #give(kind: PdfDataKind, name: string): Promise<void> {
 		const known = KINDS.has(kind) && DATA_NAME.test(name);
 		const bytes = known ? await asset(`${urls().data}${kind}/${name}`).catch(() => null) : null;
-		this.#say({ type: "data", kind, name, bytes: bytes?.slice(0) ?? null }, []);
+		this.#say({ type: "data", kind, name, bytes });
 	}
 }
