@@ -11,11 +11,20 @@ import type {
 	SurfaceWorkspace,
 } from "@qorpera/contracts";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { layerProposals, shownSessionIds, surfaceLayers } from "../src/app/surfaces-store.ts";
+import type { CompanyController } from "../src/app/company.ts";
+import {
+	attachSurfaces,
+	layerProposals,
+	type SurfacesStore,
+	shownSessionIds,
+	surfaceLayers,
+} from "../src/app/surfaces-store.ts";
+import { openTarget } from "../src/app/views/session-list.ts";
 import { SITE_DOOR_READY, SITE_DOOR_SHOWN } from "../src/app/views/site-view.ts";
 import { SurfaceDoorStage } from "../src/app/views/surface-door.ts";
 import { SITE_PANEL_ARM_MS, siteDomainRecords } from "../src/app/views/surface-site-panel.ts";
 import { SurfaceView, type SurfaceViewHost } from "../src/app/views/surface-view.ts";
+import type { CompanyNeed } from "../src/cloud/company-sessions.ts";
 import type { SiteAccessChange } from "../src/cloud/site-hosting.ts";
 import { setLanguagePreference } from "../src/ui/preferences.ts";
 import { deferred } from "./fixtures.ts";
@@ -947,17 +956,119 @@ describe("reviewing website proposals", () => {
 		},
 	);
 
+	describe("from a line of what needs the member", () => {
+		const need = (sessionId: string, kind: CompanyNeed["kind"] = "changes"): CompanyNeed => ({
+			kind,
+			title: null,
+			what: null,
+			count: 1,
+			surfaceSlug: "website",
+			surfaceTitle: null,
+			sessionId,
+			conversationId: null,
+			staffAgentId: null,
+			since: "2026-12-01T00:00:00Z",
+		});
+		const three = () => [
+			layer(HERO, "New hero", HERO_CHANGE),
+			layer(SUMMIT, "Summit plan", SUMMIT_CHANGE),
+			layer(BADGES, "Badges", "badge-change"),
+		];
+		const follow = (store: SurfacesStore, of: CompanyNeed) => {
+			const company = { profile: { profileId: "company" } } as unknown as CompanyController;
+			attachSurfaces(company, store);
+			openTarget(company, of);
+		};
+		const asked = (client: Awaited<ReturnType<typeof sitePanel>>["client"]) =>
+			vi.mocked(client.setPreviewSelection).mock.calls.at(-1)?.[1].toggledChangeIds;
+
+		it("shows only the one it is about, and publishes exactly that one", async () => {
+			const { store, client, press, settle, text, panel, done } = await sitePanel({ sessions: three() });
+			expect(asked(client)).toEqual([HERO_CHANGE, SUMMIT_CHANGE, "badge-change"]);
+			expect(text('[data-key="publish"]')).toBe("Publish 3 changes");
+			expect(text(".surface-site-together")).toBe("Shows 3 changes together: New hero, Summit plan, and Badges");
+			follow(store, need(SUMMIT));
+			await settle();
+			expect(store.state.drawer?.sessionId).toBe(SUMMIT);
+			expect(asked(client)).toEqual([SUMMIT_CHANGE]);
+			store.closeDrawer();
+			await settle();
+			const on = [...panel().querySelectorAll<HTMLElement>('[role="switch"][aria-checked="true"]')];
+			expect(on.map((item) => item.dataset.key)).toEqual([`layer:${SUMMIT}`]);
+			expect(panel().querySelector(".surface-site-together")).toBeNull();
+			expect(text('[data-key="publish"]')).toBe("Publish");
+			await press("publish");
+			await press("publish");
+			await settle();
+			expect(vi.mocked(client.approveSessionAll).mock.calls.map(([id]) => id)).toEqual([SUMMIT]);
+			done();
+		});
+
+		it("lets the others be switched on, and then says how many go", async () => {
+			const { store, client, press, settle, text, done } = await sitePanel({ sessions: three() });
+			follow(store, need(SUMMIT));
+			await settle();
+			store.closeDrawer();
+			await press(`layer:${HERO}`);
+			expect(asked(client)).toEqual([HERO_CHANGE, SUMMIT_CHANGE]);
+			expect(text('[data-key="publish"]')).toBe("Publish 2 changes");
+			expect(text(".surface-site-together")).toBe("Shows 2 changes together: New hero and Summit plan");
+			await press(`layer:${HERO}`);
+			await press(`layer:${SUMMIT}`);
+			expect(asked(client)).toEqual([]);
+			done();
+		});
+
+		it("shows the page as before once it is opened by itself, or once the one is no longer open", async () => {
+			const { store, settle, done } = await sitePanel({ sessions: three() });
+			const on = () => store.layers(SURFACE).flatMap((item) => (item.on ? [item.session.id] : []));
+			follow(store, need(SUMMIT));
+			await settle();
+			expect(on()).toEqual([SUMMIT]);
+			store.setActiveSurface(undefined);
+			store.setActiveSurface(SURFACE);
+			expect(on()).toEqual([HERO, SUMMIT, BADGES]);
+			store.showOnly(SURFACE, "gone");
+			expect(on()).toEqual([HERO, SUMMIT, BADGES]);
+			done();
+		});
+
+		it("leaves the page as it is for a line that is no change to say yes to", async () => {
+			const { store, settle, done } = await sitePanel({ sessions: three() });
+			follow(store, need(SUMMIT, "question"));
+			await settle();
+			expect(store.layers(SURFACE).every((item) => item.on)).toBe(true);
+			done();
+		});
+
+		it("names what has landed already and goes out with the press", async () => {
+			const landed = layer("landed", "New footer", "footer-change", "merged");
+			const { store, settle, text, done } = await sitePanel({
+				sessions: three(),
+				recentHistory: [landed],
+				shown: { unpublishedChangeCount: 1, hasUnpublishedChanges: true },
+			});
+			follow(store, need(SUMMIT));
+			await settle();
+			store.closeDrawer();
+			await settle();
+			expect(text('[data-key="publish"]')).toBe("Publish 2 changes");
+			expect(text(".surface-site-together")).toBe("Shows 2 changes together: Summit plan and Change 1");
+			done();
+		});
+	});
+
 	it("keeps Publish armed when chat activity only reorders the same changes", async () => {
 		const sessions = [layer(HERO, "Homepage", HERO_CHANGE), layer(SUMMIT, "Pricing", SUMMIT_CHANGE)];
 		const { store, press, settle, text, done } = await sitePanel({ sessions });
 		await press(`open:${SUMMIT}`);
 		await press(`open:${SUMMIT}`);
 		await press("publish");
-		expect(text('[data-key="publish"]')).toBe("Confirm publish");
+		expect(text('[data-key="publish"]')).toBe("Confirm: publish 2 changes");
 		sessions.reverse();
 		await store.refreshWorkspace(SURFACE);
 		await settle();
-		expect(text('[data-key="publish"]')).toBe("Confirm publish");
+		expect(text('[data-key="publish"]')).toBe("Confirm: publish 2 changes");
 		await press(`layer:${HERO}`);
 		expect(text('[data-key="publish"]')).toBe("Publish");
 		done();
@@ -1074,11 +1185,11 @@ describe("reviewing website proposals", () => {
 	it("disarms publishing when the preview fills the canvas", async () => {
 		const { client, press, text, done } = await sitePanel();
 		await press("publish");
-		expect(text('[data-key="publish"]')).toBe("Confirm publish");
+		expect(text('[data-key="publish"]')).toBe("Confirm: publish 2 changes");
 		await press("show-preview");
 		await press("show-preview");
 		await press("publish");
-		expect(text('[data-key="publish"]')).toBe("Confirm publish");
+		expect(text('[data-key="publish"]')).toBe("Confirm: publish 2 changes");
 		expect(client.approveSessionAll).not.toHaveBeenCalled();
 		expect(client.publishSurface).not.toHaveBeenCalled();
 		done();
@@ -1388,10 +1499,10 @@ describe("the website site panel", () => {
 	it("asks twice before publishing, cancels on a layer switch or after four seconds, and keeps the note's line", async () => {
 		const { panel, press, text, client, done } = await sitePanel();
 		const button = () => panel().querySelector<HTMLButtonElement>('[data-key="publish"]')!;
-		expect(button().textContent).toBe("Publish");
+		expect(button().textContent).toBe("Publish 2 changes");
 		expect(panel().querySelector(".surface-site-publish-idle > .surface-site-note")?.textContent).toBe("");
 		await press("publish");
-		expect(button().textContent).toBe("Confirm publish");
+		expect(button().textContent).toBe("Confirm: publish 2 changes");
 		expect(button().classList.contains("is-armed")).toBe(true);
 		expect(text(".surface-site-publish-idle > .surface-site-note")).toBe(
 			"Click again to put them live on thetaband.dk.",
@@ -1481,7 +1592,7 @@ describe("the website site panel", () => {
 		await press("show-live");
 		await press("show-preview");
 		await press("publish");
-		expect(panel().querySelector('[data-key="publish"]')?.textContent).toBe("Confirm publish");
+		expect(panel().querySelector('[data-key="publish"]')?.textContent).toBe("Confirm: publish 2 changes");
 		expect(client.publishSurface).not.toHaveBeenCalled();
 		done();
 	});
@@ -2059,7 +2170,7 @@ describe("the website site panel", () => {
 		await press("publish");
 		expect(client.publishSurface).not.toHaveBeenCalled();
 		expect(text(".surface-site-note.is-problem")).toContain("Review them");
-		expect(panel().querySelector('[data-key="publish"]')?.textContent).toBe("Publish");
+		expect(panel().querySelector('[data-key="publish"]')?.textContent).toBe("Publish 2 changes");
 		await press("publish");
 		await press("publish");
 		expect(client.publishSurface).toHaveBeenCalledTimes(1);

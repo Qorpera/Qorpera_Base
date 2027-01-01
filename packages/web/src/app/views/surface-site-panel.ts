@@ -25,7 +25,7 @@ import {
 } from "../../cloud/site-hosting.ts";
 import { conversationTimestampLabel } from "../../ui/conversation-timestamps.ts";
 import { h, icon } from "../../ui/dom.ts";
-import { phrase, t } from "../../ui/preferences.ts";
+import { phrase, presentationLocale, t } from "../../ui/preferences.ts";
 import { clashLine, leftOutLine } from "../surface-clashes.ts";
 import { claudeCannotStart } from "../surface-claude.ts";
 import { isExternallyHostedWebsite } from "../surface-kinds.ts";
@@ -620,6 +620,7 @@ export class SurfaceSitePanel {
 			surface,
 			state.mode,
 			state.layersOff,
+			state.layersOnly,
 			state.layerTrial,
 			state.drawer?.sessionId,
 			this.#host.previewReady(surface.id),
@@ -1110,6 +1111,7 @@ export class SurfaceSitePanel {
 		const target = surface.publishTarget ?? "qorpera_edge";
 		const word = wordOf(target);
 		const pending = store.hasPendingWebsiteChanges(surface);
+		const shown = this.#shownTogether(surface);
 		const previewReady = this.#host.previewReady(surface.id);
 		const issue = (on > 0 || pending) && !previewReady ? store.layerPreviewIssue(surface.id) : undefined;
 		const review =
@@ -1171,8 +1173,12 @@ export class SurfaceSitePanel {
 						? t("Confirm push")
 						: t("Push to {branch}", { branch: surface.defaultBranch ?? "main" })
 					: armed
-						? t("Confirm publish")
-						: t("Publish");
+						? shown.count > 1
+							? t("Confirm: publish {count} changes", { count: shown.count })
+							: t("Confirm publish")
+						: shown.count > 1
+							? t("Publish {count} changes", { count: shown.count })
+							: t("Publish");
 		const entry = this.#loaded?.entry;
 		if (
 			word === "edge" &&
@@ -1222,6 +1228,7 @@ export class SurfaceSitePanel {
 			"div",
 			{ class: "surface-site-publish-idle" },
 			review,
+			shown.says ? h("span", { class: "surface-site-together", role: "status" }, shown.says) : null,
 			surface.autoPublish && on > 0
 				? h("span", { class: "surface-site-note" }, t("Publishing turns off auto-publish on approval."))
 				: null,
@@ -1252,6 +1259,26 @@ export class SurfaceSitePanel {
 				note,
 			),
 		);
+	}
+
+	#shownTogether(surface: SurfaceSummary): { readonly count: number; readonly says: string } {
+		const store = this.#host.store;
+		const landed = unpublishedChanges(store.state, surface.id).map(({ change }) => change.title);
+		const titles = [
+			...store.layers(surface.id).flatMap(({ on, session }) => (on ? [session.title || session.prompt] : [])),
+			...landed,
+		];
+		const unnamed = Math.max(0, surface.unpublishedChangeCount - landed.length);
+		const count = titles.length + unnamed;
+		if (count < 2 || store.state.mode === "live") return { count, says: "" };
+		const named = unnamed ? [...titles, t("{count} more", { count: unnamed })] : titles;
+		return {
+			count,
+			says: t("Shows {count} changes together: {titles}", {
+				count,
+				titles: new Intl.ListFormat(presentationLocale(), { type: "conjunction" }).format(named),
+			}),
+		};
 	}
 
 	#armedNote(surface: SurfaceSummary, word: PublishWord): string {

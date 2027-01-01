@@ -43,6 +43,7 @@ export function sessionFigure(
 }
 
 interface Target {
+	readonly kind?: string;
 	readonly surfaceSlug: string | null;
 	readonly sessionId: string | null;
 	readonly conversationId: string | null;
@@ -63,8 +64,10 @@ export function openTarget(company: CompanyController, target: Target): void {
 	location.hash = href;
 	const store = surfacesOf(company);
 	const surface = store && target.surfaceSlug ? surfaceBySlug(store.state, target.surfaceSlug) : undefined;
-	if (store && surface && target.sessionId && !store.isDirectApply(surface))
+	if (store && surface && target.sessionId && !store.isDirectApply(surface)) {
+		if (target.kind === "changes") store.showOnly(surface.id, target.sessionId);
 		store.openDrawer(surface.id, target.sessionId);
+	}
 }
 
 interface Row {
