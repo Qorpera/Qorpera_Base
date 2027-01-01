@@ -9,6 +9,7 @@ import type {
 } from "@qorpera/contracts";
 import { t } from "../ui/preferences.ts";
 import { whenWords } from "./company-words.ts";
+import { takeBackState } from "./take-back.ts";
 
 export type ThreadTone = "working" | "quiet" | "needs" | "plain" | "failed";
 
@@ -134,7 +135,12 @@ export interface ThingFacts {
 	readonly seen: boolean | undefined;
 }
 
-export function resultState(handIn: Pick<ThreadHandIn, "state" | "mayDecide">, thing: ThingFacts): string {
+export function resultState(
+	handIn: Pick<ThreadHandIn, "state" | "mayDecide"> & Partial<Pick<ThreadHandIn, "takeBack">>,
+	thing: ThingFacts,
+): string {
+	const goes = handIn.state === "live" ? takeBackState(handIn.takeBack ?? null) : undefined;
+	if (goes) return goes;
 	const words: Readonly<Record<ThreadHandInState, () => string>> = {
 		asked: () => t("Is being checked"),
 		refused: () => t("Did not pass the check"),

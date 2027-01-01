@@ -118,4 +118,19 @@ export const THREADS: Readonly<Record<string, string>> = {
 	"Look it through and send it": "Se det igennem, og send det",
 	"The threads could not be read just now.": "Trådene kunne ikke læses lige nu.",
 	"Changed nothing: {title}": "Ændrede ikke noget: {title}",
+	"Is being taken back": "Er ved at blive taget tilbage",
+	"Taken out, but the page outside still has it": "Taget ud, men siden udadtil har det endnu",
+	"Take it off the page": "Tag det af siden",
+	"Something newer is built on this, so it can not be taken back alone. Nothing was changed.":
+		"Noget nyere bygger på det her, så det kan ikke tages tilbage alene. Intet er ændret.",
+	"It could not be taken back just now. Nothing was changed.":
+		"Det kunne ikke tages tilbage lige nu. Intet er ændret.",
+	"It stands on a host of the company's own, where everything is looked through before it is sent.":
+		"Det ligger på virksomhedens egen server, hvor alt ses igennem, før det sendes.",
+	"Qorpera can not take this out by itself.": "Qorpera kan ikke tage det her ud af sig selv.",
+	"It went live in one piece with other work, so it can not be taken back alone.":
+		"Det gik live i ét stykke med andet arbejde, så det kan ikke tages tilbage alene.",
+	"Something else is approved and not live yet, and it would go live with this. Settle that first.":
+		"Noget andet er godkendt og ikke live endnu, og det ville gå live sammen med det her. Afgør det først.",
+	"It is no longer live.": "Det er ikke live længere.",
 };

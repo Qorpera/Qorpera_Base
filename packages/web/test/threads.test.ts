@@ -151,6 +151,7 @@ function fakeSurfaces(open: Open = shownOnly) {
 		answerShownWork: vi.fn(async (_session: string, _shown: object, _yes: boolean) => ({}) as never),
 		publishSurface: vi.fn(async () => ({}) as never),
 		undoSurfaceChange: vi.fn(async () => ({}) as never),
+		takeBackChange: vi.fn(async (_change: string) => undefined),
 		mintPreviewPass: vi.fn(async () => ({}) as never),
 		setPreviewSelection: vi.fn(async (surfaceId: string, selection: { toggledChangeIds: readonly string[] }) => {
 			shown.set(surfaceId, selection.toggledChangeIds);
@@ -903,9 +904,70 @@ describe("what needs a person", () => {
 		expect(location.hash).toBe(surfaceHash(profileA.profileId, "website"));
 	});
 
-	it("asks the thread to take back what is live, and never over words already written", async () => {
+	it("takes back what is live with one press, and says how far it is", async () => {
+		const live = (takeBack: ThreadHandIn["takeBack"]) =>
+			page({ handIns: [{ ...SITE, state: "live", mayDecide: false, takeBack }] });
+		const at = (state: NonNullable<ThreadHandIn["takeBack"]>["state"]) =>
+			live({ state, byUserId: userA.id, at: back(0) });
+		const { surfaces, client, refresh } = await opened(live(null));
+		const buttons = () => all(".thread-thing li button").map((item) => item.textContent);
+		const row = () => text(".thread-thing li");
+		expect(buttons()).toEqual(["Take it back"]);
+		await press("Take it back");
+		expect(surfaces.takeBackChange).not.toHaveBeenCalled();
+		client.page.mockResolvedValue(at("asked"));
+		await press("Take it back for everybody?");
+		expect(surfaces.takeBackChange).toHaveBeenCalledExactlyOnceWith(SITE.changeId);
+		expect(surfaces.undoSurfaceChange).not.toHaveBeenCalled();
+		expect([row(), buttons()]).toEqual([expect.stringContaining("Is being taken back"), []]);
+		client.page.mockResolvedValue(at("not_published"));
+		await refresh();
+		expect([row(), buttons()]).toEqual([
+			expect.stringContaining("Taken out, but the page outside still has it"),
+			["Take it off the page"],
+		]);
+		await press("Take it off the page");
+		expect(surfaces.takeBackChange).toHaveBeenCalledTimes(2);
+		client.page.mockResolvedValue(at("failed"));
+		await refresh();
+		expect([row(), buttons()]).toEqual([expect.stringContaining("Nothing was changed."), ["Take it back"]]);
+		client.page.mockResolvedValue(at("built_on"));
+		await refresh();
+		expect([row(), buttons()]).toEqual([
+			expect.stringContaining(
+				"Something newer is built on this, so it can not be taken back alone. Nothing was changed.",
+			),
+			["Ask it to take this back"],
+		]);
+		expect(row()).toContain("Published");
+	});
+
+	it("says why something live can not be taken back alone, and then offers to ask for it", async () => {
 		const live = page({ handIns: [{ ...SITE, state: "live", mayDecide: false }] });
-		const { client, surfaces } = await opened(live);
+		const refusedFor = async (details: string) => {
+			const { surfaces, view } = await opened(live);
+			surfaces.takeBackChange.mockRejectedValue(
+				new CloudRpcError("qorpera_take_back_change", { message: "Refused", code: "55000", details }, 400),
+			);
+			await press("Take it back");
+			await press("Take it back for everybody?");
+			const now = [text(".thread-yes-problem"), all(".thread-thing li button").map((item) => item.textContent)];
+			view.el.remove();
+			return now;
+		};
+		expect(await refusedFor("went_together")).toEqual([
+			"It went live in one piece with other work, so it can not be taken back alone.",
+			["Ask it to take this back"],
+		]);
+		expect(await refusedFor("others_wait")).toEqual([
+			"Something else is approved and not live yet, and it would go live with this. Settle that first.",
+			["Take it back"],
+		]);
+	});
+
+	it("asks the thread to take back what only it can, and never over words already written", async () => {
+		const live = page({ handIns: [{ ...SITE, state: "live", mayDecide: false }] });
+		const { client, surfaces } = await opened(live, { website: { publishTarget: "github_pr" } });
 		const input = document.querySelector<HTMLTextAreaElement>(".thread-input")!;
 		await press("Ask it to take this back");
 		expect([text(".thread-about"), input.value]).toEqual([

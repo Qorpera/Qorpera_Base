@@ -1,12 +1,13 @@
 import type { SurfaceExplorationSet, SurfaceSession, SurfaceSummary } from "@qorpera/contracts";
-import type { SessionPageFacts } from "../cloud/session-page.ts";
+import type { SessionMade, SessionPageFacts } from "../cloud/session-page.ts";
 import { h } from "../ui/dom.ts";
 import { t } from "../ui/preferences.ts";
 import type { CompanyController } from "./company.ts";
 import { thingHash } from "./router.ts";
 import { madeState, othersShown, sentenceWords, sessionState, startedWords } from "./session-words.ts";
 import { isOpenChange, isRunningSession, openExplorations, type SurfacesStore } from "./surfaces-store.ts";
-import type { AskedYes, FoundFalse, MadeView, OpenThread, ThreadSource } from "./thread.ts";
+import { takeBackPress, takeBackRefused, takeBackWhyNot } from "./take-back.ts";
+import type { AskedYes, FoundFalse, MadeView, OpenThread, PressThing, ThreadSource } from "./thread.ts";
 import { fitPage } from "./views/fit-page.ts";
 import { companyNames } from "./views/session-list.ts";
 import { SurfaceDoorStage } from "./views/surface-door.ts";
@@ -19,6 +20,7 @@ export interface SessionThreadHost {
 	read(signal: AbortSignal): Promise<SessionPageFacts>;
 	live(surface: SurfaceSummary, shown: (shown: boolean) => void, signal: AbortSignal): HTMLElement | undefined;
 	canWrite(): boolean;
+	takeBack(changeId: string): Promise<void>;
 	moved(sessionId: string): void;
 	left(): void;
 }
@@ -40,6 +42,9 @@ export class SessionThread implements ThreadSource {
 	#keep = false;
 	#readFor = "";
 	#reading = false;
+	#taking = false;
+	#problem: string | undefined;
+	readonly #neverAlone = new Set<string>();
 	#timer: ReturnType<typeof setInterval> | undefined;
 
 	constructor(company: CompanyController, store: SurfacesStore, sessionId: string, host: SessionThreadHost) {
@@ -213,10 +218,12 @@ export class SessionThread implements ThreadSource {
 							title: page.surfaceTitle,
 							href: thingHash(this.#company.profile.profileId, page.surfaceSlug),
 							...(view ? { view } : {}),
+							...(this.#problem ? { problem: this.#problem } : {}),
 							changes: page.made.map((made) => ({
 								id: made.changeId,
 								title: made.title,
-								says: made.says,
+								says: takeBackWhyNot(made.takeBack) ?? made.says,
+								...this.#takeBack(made, page, surface),
 								state: [
 									madeState(made, page, now, this.#host.canWrite()),
 									made.yes && made.yesBy
@@ -270,6 +277,34 @@ export class SessionThread implements ThreadSource {
 				else void this.#store.discardSession(session.id, { shown });
 			},
 		};
+	}
+
+	#takeBack(
+		{ changeId, status, liveAt, takeBack }: SessionMade,
+		{ ownHost, goesLive }: SessionPageFacts,
+		surface: SurfaceSummary | undefined,
+	): { readonly act?: PressThing } {
+		const press = takeBackPress(takeBack);
+		if (!press || status !== "merged" || !liveAt || ownHost || goesLive === null) return {};
+		if (surface?.sourceKind !== "code_repo" || this.#neverAlone.has(changeId) || !this.#host.canWrite()) return {};
+		return { act: { ...press, busy: this.#taking, press: () => void this.#takeItBack(changeId) } };
+	}
+
+	async #takeItBack(changeId: string): Promise<void> {
+		if (this.#taking) return;
+		this.#taking = true;
+		this.#problem = undefined;
+		this.#changed();
+		try {
+			await this.#host.takeBack(changeId);
+		} catch (error) {
+			const { says, neverAlone } = takeBackRefused(error);
+			if (neverAlone) this.#neverAlone.add(changeId);
+			this.#problem = says;
+		}
+		this.#taking = false;
+		await this.#refresh();
+		this.#changed();
 	}
 
 	#stoppedWords(): { readonly stopped?: string | null } {

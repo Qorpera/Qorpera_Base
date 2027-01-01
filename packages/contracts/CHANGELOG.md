@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- `takeBack` on `ThreadHandIn` (`threads.ts`, migration `20261001525000`): how far taking back something live is, `THREAD_TAKE_BACK_STATES`.
 - `SURFACE_SESSION_ORIGIN_KINDS` (`surfaces.ts`) knows `thread`: the session of what an agent thread hands in. Nothing writes it yet; a page that is open already reads it once the database does.
 - `about` on `ThreadEntry` (`threads.ts`, migration `20261001524000`): the title a hand-in had at that moment, and what the stranger, the check or the member said of it, so that a page can tell why something came back in its own words. `unchanged` is a kind of entry and a word that waits, and `undone` and `dropped` lead back to `waiting`.
 - Agent threads (`threads.ts`): the names, shapes and states that the database, the runtime, the executor and the web app share for an agent that is one continuing conversation with a goal and hands in changes to several repositories. `THREAD_CALLS` lists each new call with who makes it and its arguments, and a test holds the RPC catalog to it as soon as a call is there. Types and tables only: nothing uses them yet.

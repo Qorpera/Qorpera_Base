@@ -43,6 +43,7 @@ const made = (changes: Partial<SessionMade> = {}): SessionMade => ({
 	liveAt: null,
 	yes: false,
 	yesBy: null,
+	takeBack: null,
 	...changes,
 });
 const facts = (changes: Partial<SessionPageFacts> = {}): SessionPageFacts => ({
@@ -244,6 +245,7 @@ async function opened(page: SessionPageFacts, space: SurfaceWorkspace, host: Par
 		live: vi.fn(() => document.createElement("span")),
 		moved: vi.fn(),
 		left: vi.fn(),
+		takeBack: vi.fn(async (_change: string) => undefined),
 	};
 	attachThreads(company, { on: true } as Threads);
 	const view = new ThreadPage(
@@ -345,6 +347,27 @@ describe("the session's page", () => {
 		button("Yes, put it live")!.click();
 		await vi.advanceTimersByTimeAsync(0);
 		expect(client.answerShownWork).toHaveBeenCalledExactlyOnceWith(SESSION, shownBy(good), true);
+	});
+
+	it("takes back what one of its changes put live, and nothing that can not be taken out alone", async () => {
+		const live = made({ status: "merged", liveAt: back(14) });
+		const open = facts({ made: [live], seen: true });
+		const website = { ...workspace([]).surface, sourceKind: "code_repo" } as SurfaceWorkspace["surface"];
+		const space = { ...workspace([session(["merged"], { state: "completed" })]), surface: website };
+		const { calls, to, store } = await opened(open, space);
+		store.store.set({ surfaces: [website] });
+		await vi.advanceTimersByTimeAsync(0);
+		button("Take it back")!.click();
+		expect(calls.takeBack).not.toHaveBeenCalled();
+		to(facts({ made: [{ ...live, takeBack: { state: "asked", byUserId: userA.id, at: back(0) } }], seen: true }));
+		button("Take it back for everybody?")!.click();
+		for (let turn = 0; turn < 6; turn++) await vi.advanceTimersByTimeAsync(0);
+		expect(calls.takeBack).toHaveBeenCalledExactlyOnceWith(live.changeId);
+		expect(text(".thread-thing li")).toContain("Is being taken back");
+		expect(button("Take it back")).toBeUndefined();
+		to(facts({ made: [live], seen: true, ownHost: true }));
+		await vi.advanceTimersByTimeAsync(20_000);
+		expect(button("Take it back")).toBeUndefined();
 	});
 
 	it("never calls work failed that has a result, and offers no yes the database would refuse", async () => {

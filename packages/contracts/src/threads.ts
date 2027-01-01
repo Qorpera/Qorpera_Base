@@ -392,6 +392,15 @@ export interface ThreadEntry {
 	} | null;
 }
 
+export const THREAD_TAKE_BACK_STATES = ["asked", "publishing", "not_published", "done", "built_on", "failed"] as const;
+export type ThreadTakeBackState = (typeof THREAD_TAKE_BACK_STATES)[number];
+
+export interface ThreadTakeBack {
+	readonly state: ThreadTakeBackState;
+	readonly byUserId: string | null;
+	readonly at: string;
+}
+
 export interface ThreadHandIn {
 	readonly handInId: string;
 	readonly thing: { readonly surfaceId: string; readonly slug: string; readonly title: string };
@@ -404,6 +413,7 @@ export interface ThreadHandIn {
 	readonly says: string;
 	readonly tried: { readonly worked: boolean; readonly saw: string } | null;
 	readonly mayDecide: boolean;
+	readonly takeBack: ThreadTakeBack | null;
 	readonly askedAt: string;
 	readonly changedAt: string;
 }
@@ -636,6 +646,7 @@ export const THREAD_CALLS_KEPT = {
 		"qorpera_discard_surface_session",
 		"qorpera_publish_surface",
 		"qorpera_undo_surface_change",
+		"qorpera_take_back_change",
 	],
 } as const satisfies { readonly [Side in ThreadSide]?: readonly KnownRpcName[] };
 
@@ -664,6 +675,7 @@ export const THREAD_PROMISES = {
 		"What goes wrong with a hand-in is sent back with a word: a stranger who could not do it or could not try, a build or a check that failed, a clash when it lands. It starts no reconciliation and no run of the Co-Founder, and the thread's hand-ins start no run at all except a stranger. qorpera_reconcile_surface_changes refuses the change of a hand-in. The session of a hand-in has an origin_kind of its own, thread, which brings no check-in forward.",
 		"Nothing that happens to a hand-in cancels, archives or cleans up the worker of its thread. No hand-in names that worker, and that worker names no session.",
 		"A thread that is paused is paused by a person; one that is stopped cannot work, and nowWhy says what stands in its way; one that is stopping was paused or ended while a round was open, until that round has closed. From the moment a thread is stopping, qorpera_thread_hands_in is refused with ended, and so it is while a thread is taken back, until a person changes its goal or starts it again. The round_ended of a round that was stopped is a word that waits to be heard.",
+		"What is live is taken back by qorpera_take_back_change, which takes exactly that one change out of the code and off the page outside. takeBack on the hand-in says how far it is; the hand-in is undone only once the page outside has been published without it. Where newer work is built on it, nothing is changed and takeBack says built_on. What was live and taken back cannot be brought back; it has to be made again.",
 		"What was undone or refused by a member can be brought back with the calls that exist. It waits for a yes again, with a word, and is settled no more; while newer work of the thread waits there, bringing it back is refused.",
 		"While a thread is paused its hand-ins are checked and its strangers wait until it is at work again. When it has ended, what waits for a yes can still get one, what was open is dropped with a word, and its worker is given to the nightly care, in every repository where it ever had a checkout, only when nothing of it waits any more.",
 		"resumes is set while a piece is open, after an answer and after a round that was stopped or cut off; with carries always, in every round that left a conversation. Otherwise it is null.",

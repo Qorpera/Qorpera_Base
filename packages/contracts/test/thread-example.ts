@@ -168,6 +168,7 @@ const siteOnPage: ThreadHandIn = {
 	says: "One gets from the front page to a booked time.",
 	tried: { worked: true, saw: "I booked Wednesday at ten." },
 	mayDecide: true,
+	takeBack: null,
 	askedAt: at(8),
 	changedAt: at(30),
 };

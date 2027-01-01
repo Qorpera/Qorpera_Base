@@ -14,6 +14,7 @@ import { t } from "../ui/preferences.ts";
 import { Store } from "./state.ts";
 import { SteadyRead } from "./steady-read.ts";
 import { isOpenChange } from "./surfaces-store.ts";
+import { takeBackRefused } from "./take-back.ts";
 
 const PAGE = 100;
 const CATCH_UP_PAGES = 20;
@@ -30,6 +31,7 @@ export type ThreadSurfaces = Pick<
 	| "setPreviewSelection"
 	| "mintPreviewPass"
 	| "undoSurfaceChange"
+	| "takeBackChange"
 >;
 
 export interface SentWord {
@@ -138,6 +140,7 @@ export class ThreadRoom {
 	readonly #steady: SteadyRead<ThreadPage>;
 	readonly #signal: AbortSignal;
 	readonly #changed: () => void;
+	readonly #neverAlone = new Set<string>();
 	#delivering = false;
 	#timer: ReturnType<typeof setTimeout> | undefined;
 
@@ -381,9 +384,23 @@ export class ThreadRoom {
 		}
 	}
 
-	async takeChangeBack(handIn: ThreadHandIn): Promise<string | undefined> {
-		if (!handIn.changeId) return t("This can not be taken back.");
-		return this.#press(() => this.#surfaces.undoSurfaceChange(handIn.changeId!));
+	async takeChangeBack({ changeId, state }: ThreadHandIn): Promise<string | undefined> {
+		if (!changeId) return t("This can not be taken back.");
+		if (state !== "live") return this.#press(() => this.#surfaces.undoSurfaceChange(changeId));
+		try {
+			await this.#surfaces.takeBackChange(changeId);
+			await this.refresh();
+			return undefined;
+		} catch (error) {
+			void this.refresh();
+			const { says, neverAlone } = takeBackRefused(error);
+			if (neverAlone) this.#neverAlone.add(changeId);
+			return says;
+		}
+	}
+
+	canBeAlone({ changeId, takeBack }: ThreadHandIn): boolean {
+		return changeId !== null && takeBack?.state !== "built_on" && !this.#neverAlone.has(changeId);
 	}
 
 	putLive(surfaceId: string): Promise<string | undefined> {

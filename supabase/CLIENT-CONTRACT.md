@@ -2829,7 +2829,7 @@ Members of the company only, signed in; everyone else gets the same refusal as f
   from before the company began. Work that overlaps counts once, and a run's silence is no work, also after somebody stopped it. `live[]` also says what
   was `opened` to everybody without a new version, what went to the company's `ownHost`, and how many changes went live without a member's yes
   (`withoutYes`): those that landed by themselves. A change that nobody tried waits for a member also where an Interface applies work directly: it stands in
-  `needs[]` and in `made[].waiting`, and the yes it gets is a yes. `strangerCan[]` leaves out what was tried in another version than the one that went live, and what was undone since. `undone[]` is each step back
+  `needs[]` and in `made[].waiting`, and the yes it gets is a yes. `strangerCan[]` leaves out what was tried in another version than the one that went live, and what was undone since. A change that was taken back stands in `undone[]` too, and a step back and forward that no publish came between stands nowhere. `undone[]` is each step back
   (`back`) or forward in the history of a thing that somebody outside can open, with `what` and `byUserId`, once the page outside has it; the version such a step publishes is not in `live[]`. With `ownHost`
   it was sent to a host of its own, and nobody here knows when that host shows it. `serviceActs` counts
   acts in other services that were allowed, `browserRuns` the runs that acted on websites. What another member's private talk did counts in `privateActs`
@@ -3145,6 +3145,12 @@ the workspace, as before.
 `qorpera_answer_shown_work(p_session_id uuid, p_shown jsonb, p_yes boolean) → the session` is a yes or a no to exactly what a card showed. `p_shown` is `{changeId: headSha|null}` with
 every open change of the session. Anything more, less or newer there is refused with `55000` and `details: "changed"`, and nothing is approved or discarded: read again, and show it again.
 It works where a yes publishes by itself too, which a reviewed `approve_all` refuses.
+
+`qorpera_take_back_change(p_change_id uuid) → {state, byUserId, at}` (`20261001525000_take_back_a_live_change`) takes exactly one live change out of the code and off the page outside. Later
+work stays. Asked again, or by two at once, it is one undoing. `takeBack` on `made[]` here and on `handIns[]` of a thread says how far it is: `asked`, `publishing`, `not_published` (out of the
+code, and the page outside still has it: call again to publish), `done`, `built_on` (newer work is built on it, and nothing was changed) or `failed` (nothing was changed). The change is `reverted`,
+and the hand-in `undone`, only once the page outside has been published without it. Refused with `55000` and `details`: `not_live`, `own_host` (every publishing there is looked through first),
+`not_by_itself`, `went_together` (it landed in one piece with other changes) or `others_wait` (something else is approved and not live yet, and would go live with it).
 
 `qorpera_read_thing_threads(p_surface_id uuid) → jsonb` (`20261001524200_threads_of_a_thing`) `{schema:"qorpera.thing-threads/v1", threads:[{threadId, sessionIds[]}]}`: the agent threads that
 have handed something in for one thing, the latest first.

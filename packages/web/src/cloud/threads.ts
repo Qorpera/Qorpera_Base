@@ -16,6 +16,7 @@ import {
 import type { Cloud } from "./client.ts";
 import { each, known, maybe, text, time, words, yes } from "./company-sessions.ts";
 import { boundedInteger, CloudShapeError, cloudRecord, cloudUuid, oneOf, timestamp } from "./parse.ts";
+import { parseTakeBack } from "./take-back.ts";
 
 export const THREADS_SCHEMA = "qorpera.threads/v1";
 export const THREAD_PAGE_SCHEMA = "qorpera.thread/v1";
@@ -132,6 +133,7 @@ function parseHandIn(value: unknown): ThreadHandIn {
 			return { worked: yes(tried.worked, "thread trial"), saw: spoken(tried.saw) };
 		}),
 		mayDecide: yes(input.mayDecide, "thread result"),
+		takeBack: parseTakeBack(input.takeBack),
 		askedAt: timestamp(input.askedAt, "thread result"),
 		changedAt: timestamp(input.changedAt, "thread result"),
 	};

@@ -5,6 +5,7 @@ import type { CompanyController } from "./company.ts";
 import { companySessionsOf } from "./company-sessions.ts";
 import { surfaceHash, thingHash } from "./router.ts";
 import { surfacesOf } from "./surfaces-store.ts";
+import { takeBackPress, takeBackWhyNot } from "./take-back.ts";
 import type { AskedYes, MadeThing, MadeView, ManageThread, OpenThread, PressThing, ThreadSource } from "./thread.ts";
 import { previewKey, ThreadPreview } from "./thread-preview.ts";
 import { resultState, startedBy, type ThingFacts, threadStands } from "./thread-words.ts";
@@ -229,9 +230,10 @@ export class AgentThread implements ThreadSource {
 					id: handIn.handInId,
 					title: handIn.title,
 					says:
-						handIn.state === "waiting" || (view.words && view.of === handIn.handInId)
+						(handIn.state === "live" && takeBackWhyNot(handIn.takeBack)) ||
+						(handIn.state === "waiting" || (view.words && view.of === handIn.handInId)
 							? null
-							: handIn.summary || null,
+							: handIn.summary || null),
 					state: resultState(handIn, facts),
 					...this.#takeBack(handIn, surfaceId, busy),
 				})),
@@ -253,17 +255,27 @@ export class AgentThread implements ThreadSource {
 	}
 
 	#takeBack(handIn: ThreadHandIn, surfaceId: string, busy: boolean): { readonly act?: PressThing } {
-		const alone = this.#surface(surfaceId)?.sourceKind === "code_repo";
-		if (handIn.state === "landed" && alone && handIn.changeId && this.#host.canWrite())
-			return {
-				act: {
-					label: t("Take it back"),
-					sure: t("Take it back for everybody?"),
-					busy,
-					press: () => void this.#act(surfaceId, () => this.#room.takeChangeBack(handIn)),
-				},
-			};
-		if ((handIn.state !== "live" && handIn.state !== "landed") || !this.#room.state.page?.mayWrite) return {};
+		const surface = this.#surface(surfaceId);
+		const live = handIn.state === "live";
+		if (!live && handIn.state !== "landed") return {};
+		const byItself =
+			surface?.sourceKind === "code_repo" &&
+			this.#room.canBeAlone(handIn) &&
+			!(live && this.#facts(surface).ownHost) &&
+			this.#host.canWrite();
+		if (byItself) {
+			const press = takeBackPress(live ? handIn.takeBack : null);
+			return press
+				? {
+						act: {
+							...press,
+							busy,
+							press: () => void this.#act(surfaceId, () => this.#room.takeChangeBack(handIn)),
+						},
+					}
+				: {};
+		}
+		if (!this.#room.state.page?.mayWrite) return {};
 		return {
 			act: {
 				label: t("Ask it to take this back"),

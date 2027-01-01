@@ -9,10 +9,10 @@ export interface RpcCatalogEntry {
 }
 
 export const RPC_CATALOG_META = {
-	migrationCount: 1044,
-	lastMigration: "20261001524200_threads_of_a_thing.sql",
-	migrationsSha256: "c5cb320c90827b177aced499a6e37382545c0f3269de0b28a69d0a765934bb28",
-	rpcCount: 3621,
+	migrationCount: 1045,
+	lastMigration: "20261001525000_take_back_a_live_change.sql",
+	migrationsSha256: "5b1d62508c06803393ddd12877738e2bf86b807e330ae0bcf089627663964321",
+	rpcCount: 3627,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -293,6 +293,7 @@ export const RPC_CATALOG = {
 	qorpera_change_handed_in: { overloads: [{ r: ["p_worker_id","p_head_sha"], o: [] }], roles: [] },
 	qorpera_change_has_a_yes: { overloads: [{ r: ["p_change"], o: [] }], roles: [] },
 	qorpera_change_thread: { overloads: [{ r: ["p_thread_id","p_change"], o: [] }], roles: ["authenticated"] },
+	qorpera_change_undone: { overloads: [{ r: ["p_change"], o: [] }], roles: [] },
 	qorpera_chatgpt_plan_allowed: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: [] },
 	qorpera_chatgpt_plan_available: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: ["authenticated"] },
 	qorpera_chatgpt_plan_callback_target: { overloads: [{ r: ["p_state"], o: [] }], roles: ["service_role"] },
@@ -3005,7 +3006,6 @@ export const RPC_CATALOG = {
 	qorpera_session_profile_for_write: { overloads: [{ r: ["p_session_id"], o: [] }], roles: ["service_role"] },
 	qorpera_session_profile_id: { overloads: [{ r: ["p_session_id"], o: [] }], roles: ["authenticated"] },
 	qorpera_session_wants_claude: { overloads: [{ r: ["p_session_id","p_user_id"], o: ["p_origin_run_id","p_follows_default"] }], roles: [] },
-	qorpera_session_work_undone: { overloads: [{ r: ["p_surface_id","p_session_id"], o: [] }], roles: [] },
 	qorpera_sessions_without_place: { overloads: [{ r: ["p_at"], o: [] }], roles: [] },
 	qorpera_set_account_entitlement: { overloads: [{ r: ["p_user_id","p_plan_key","p_billing_mode","p_feature_set","p_storage_allocation","p_operator_reference","p_reason"], o: [] }], roles: ["service_role"] },
 	qorpera_set_automation_login: { overloads: [{ r: ["p_automation_id","p_claude"], o: [] }], roles: ["authenticated"] },
@@ -3408,6 +3408,12 @@ export const RPC_CATALOG = {
 	qorpera_take_agent_code_imports: { overloads: [{ r: ["p_run"], o: [] }], roles: [] },
 	qorpera_take_agent_computer_stopped: { overloads: [{ r: ["p_run"], o: [] }], roles: [] },
 	qorpera_take_agent_machine_stopped: { overloads: [{ r: ["p_run"], o: [] }], roles: [] },
+	qorpera_take_back_change: { overloads: [{ r: ["p_change_id"], o: [] }], roles: ["authenticated"] },
+	qorpera_take_back_job: { overloads: [{ r: ["p_change_id"], o: [] }], roles: [] },
+	qorpera_take_back_landed: { overloads: [{ r: ["p_job_id","p_main_after"], o: [] }], roles: [] },
+	qorpera_take_back_publishes: { overloads: [{ r: ["p_surface","p_main","p_user_id"], o: [] }], roles: [] },
+	qorpera_take_back_told: { overloads: [{ r: ["p_change_id"], o: [] }], roles: [] },
+	qorpera_take_backs_out: { overloads: [{ r: ["p_publish","p_head","p_at"], o: [] }], roles: [] },
 	qorpera_take_chatgpt_plan_revocation: { overloads: [{ r: ["p_broker_authority_id","p_broker_capability_sha256"], o: [] }], roles: [] },
 	qorpera_take_claude_key_check: { overloads: [{ r: ["p_principal_id","p_capability_sha256"], o: [] }], roles: [] },
 	qorpera_take_claude_login_renewal: { overloads: [{ r: ["p_principal_id","p_capability_sha256","p_claude_login_id","p_purpose"], o: [] }], roles: [] },

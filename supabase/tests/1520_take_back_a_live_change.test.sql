@@ -141,6 +141,22 @@ end $$;
 rollback to savepoint tb_ready;
 
 do $$
+declare v_change public.qorpera_surface_changes%rowtype := pg_temp.tb_live(); v_wait uuid;
+begin
+	perform pg_temp.tb_asks(v_change.id);
+	v_wait := pg_temp.tb_beside(v_change, 'Landed just before', 'a', 'c');
+	perform pg_temp.tr_merged('landed', 'c', 'd');
+	perform pg_temp.base_assert(pg_temp.tb_told(v_change.id) = 'not_published' and pg_temp.tb_jobs('publish_surface') = 0 and (pg_temp.tr_hand_in('shop')).state = 'live',
+		'5: something else landed between the press and the undoing: that is not put live with it, and it says that the page outside still has this one');
+	perform pg_temp.base_assert(pg_temp.tb_refused(v_change.id) = '55000 others_wait', '5: nor at the next press');
+	perform pg_temp.tr_dana(format('select public.qorpera_publish_surface(%L)', pg_temp.tb_shop()));
+	perform pg_temp.tr_published('d');
+	perform pg_temp.base_assert((pg_temp.tb_change(v_change.id)).status = 'reverted' and (pg_temp.tb_change(v_wait)).published_at is not null and (pg_temp.tr_hand_in('shop')).state = 'undone',
+		'5: when a member puts the other live, this one is out');
+end $$;
+rollback to savepoint tb_ready;
+
+do $$
 declare v_change public.qorpera_surface_changes%rowtype := pg_temp.tb_live(); v_wait uuid; v_viewer uuid := extensions.gen_random_uuid();
 begin
 	v_wait := pg_temp.tb_beside(v_change, 'Approved, not live', 'a', 'c');
