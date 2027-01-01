@@ -438,7 +438,7 @@ describe("rail sections and pins", () => {
 			expect(divided(rail)).toEqual(expected);
 		}
 	});
-	it("keeps the compact-rail divider above Members when the surface rail shows the Agents hub, and omits it without an Agents hub", async () => {
+	it("keeps the compact-rail divider above Members under the interfaces, with agents and without", async () => {
 		const none: CompanySidebar = { sections: [], placements: {}, pinned: [], hidden: [] };
 		const { rail, company, draw, ready } = companyWith(none, {}, { invites: true });
 		rail.parentElement!.classList.add("rail-compact");
@@ -454,12 +454,13 @@ describe("rail sections and pins", () => {
 		await ready;
 		draw();
 		await settle();
-		expect(rail.querySelector(".rail-agents-hub")).not.toBeNull();
+		const agents = () => rail.querySelector(".rail-agents-hub:not(.rail-interfaces)");
+		expect(agents()).not.toBeNull();
 		expect(rail.querySelector(".rail-members")?.classList.contains("rail-divided")).toBe(true);
 		company.store.set({ staff: [cofounder] });
 		await settle();
-		expect(rail.querySelector(".rail-agents-hub")).toBeNull();
-		expect(rail.querySelector(".rail-members")?.classList.contains("rail-divided")).toBe(false);
+		expect(agents()).toBeNull();
+		expect(rail.querySelector(".rail-members")?.classList.contains("rail-divided")).toBe(true);
 	});
 	it("marks Unassigned empty when every agent is in a section, so its title shows only while dragging", async () => {
 		const unassigned = (rail: HTMLElement) =>

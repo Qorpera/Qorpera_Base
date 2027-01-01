@@ -12,6 +12,7 @@ export interface SiteViewHost {
 	timeZone(): string | null | undefined;
 	readonly siteAlone?: boolean;
 	readonly handshakeTimeoutMs?: number;
+	shown?(shown: boolean): void;
 }
 
 declare const __QORPERA_SITE_DOOR_URL__: string | undefined;
@@ -195,6 +196,7 @@ export class SiteView {
 					this.#shown = true;
 					this.#glass.classList.add("is-shown");
 					this.#glass.classList.remove("is-opening");
+					this.#host.shown?.(true);
 					return;
 				}
 				if (data?.type !== SITE_DOOR_READY) return;
@@ -461,6 +463,7 @@ export class SiteView {
 		this.#cover.hidden = false;
 		this.#glass.classList.add("is-covered");
 		this.#glass.classList.remove("is-opening");
+		this.#host.shown?.(false);
 	}
 
 	#asked(question: string, params: CloudMemberDataQuestion["params"] = {}): CloudMemberDataQuestion {

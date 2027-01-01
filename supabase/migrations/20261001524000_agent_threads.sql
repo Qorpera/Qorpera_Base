@@ -4,8 +4,8 @@ do $$ begin
 	if to_regclass('public.qorpera_threads') is not null then
 		raise exception '20261001524000_agent_threads is already applied'; end if;
 	if to_regprocedure('public.qorpera_to_prove_verdict_first(public.qorpera_surface_sessions,text)') is null
-		or to_regprocedure('public.qorpera_filled_plans(uuid,timestamptz,uuid)') is null then
-		raise exception '20261001524000 needs 20261001515000 and 20261001523000'; end if;
+		or to_regprocedure('public.qorpera_filled_plans(uuid,timestamptz,uuid)') is null or to_regprocedure('public.qorpera_company_work_now(uuid,uuid,timestamptz)') is null then
+		raise exception '20261001524000 needs 20261001515000, 20261001523000 and 20261001523500'; end if;
 end $$;
 
 create table public.qorpera_threads (
@@ -63,6 +63,8 @@ create table public.qorpera_thread_rounds (
 	reason text not null check (reason in ('place', 'words', 'answer', 'sent_back', 'cut_off')),
 	by_person boolean not null default false,
 	resumes text,
+	resumes_from integer,
+	conversation text,
 	started_at timestamptz not null,
 	leaves jsonb,
 	ended_at timestamptz,
@@ -77,7 +79,8 @@ create table public.qorpera_thread_rounds (
 	moved text[] not null default '{}',
 	unique (thread_id, number),
 	foreign key (worker_id, turn) references public.qorpera_coding_session_turns(worker_id, sequence) on delete cascade,
-	check ((ended_at is null) = (ended_as is null))
+	check ((ended_at is null) = (ended_as is null)),
+	check ((resumes is null) = (resumes_from is null))
 );
 create unique index qorpera_thread_rounds_one_open on public.qorpera_thread_rounds(thread_id) where ended_at is null;
 create index qorpera_thread_rounds_turn on public.qorpera_thread_rounds(worker_id, turn);
@@ -160,14 +163,21 @@ create table public.qorpera_thread_answers (
 	primary key (thread_id, asked)
 );
 
+-- WHY: a table of its own, so that no row of a thread carries the key into an answer, a message or a log; only the turn itself is told it.
+create table public.qorpera_thread_memory_keys (
+	thread_id uuid primary key references public.qorpera_threads(id) on delete cascade,
+	memory_key text not null default encode(extensions.gen_random_bytes(32), 'hex') check (memory_key ~ '^[0-9a-f]{64}$')
+);
+
 alter table public.qorpera_threads enable row level security;
+alter table public.qorpera_thread_memory_keys enable row level security;
 alter table public.qorpera_thread_rounds enable row level security;
 alter table public.qorpera_thread_things enable row level security;
 alter table public.qorpera_thread_hand_ins enable row level security;
 alter table public.qorpera_thread_entries enable row level security;
 alter table public.qorpera_thread_answers enable row level security;
 revoke all on public.qorpera_threads, public.qorpera_thread_rounds, public.qorpera_thread_things, public.qorpera_thread_hand_ins,
-	public.qorpera_thread_entries, public.qorpera_thread_answers from public, anon, authenticated, service_role, qorpera_secret_broker;
+	public.qorpera_thread_entries, public.qorpera_thread_answers, public.qorpera_thread_memory_keys from public, anon, authenticated, service_role, qorpera_secret_broker;
 
 create index qorpera_surface_sessions_thread on public.qorpera_surface_sessions(thread_id) where thread_id is not null;
 alter table public.qorpera_fill_places_companies add column threads_from timestamptz,
@@ -213,7 +223,9 @@ begin
 				perform 1 from public.qorpera_surfaces as surface where surface.id = p_surface_id or surface.id in (select session.surface_id from public.qorpera_surface_sessions as session
 					where session.id = any (v_sessions)) order by surface.id for key share;
 			end if;
-			v_thread := public.qorpera_thread_held(p_thread_id);
+			-- WHY: what moves an envelope speaks to other threads at its commit, so all of them are taken here, in order, and not one now and the rest then.
+			perform public.qorpera_threads_held((select thread.profile_id from public.qorpera_threads as thread where thread.id = p_thread_id), p_thread_id);
+			select thread.* into v_thread from public.qorpera_threads as thread where thread.id = p_thread_id;
 			if v_sessions = array(select hand_in.session_id from public.qorpera_thread_hand_ins as hand_in
 				where hand_in.thread_id = p_thread_id and hand_in.state = any (v_open) and hand_in.session_id is not null order by hand_in.session_id) then return v_thread; end if;
 			-- WHY: another hand-in came in meanwhile; what was locked is let go by leaving this block, and taken again in order.
@@ -524,6 +536,37 @@ returns jsonb language sql stable security definer set search_path = '' as $$
 		order by letter.received_at desc limit p_newest) as late
 $$;
 
+create function public.qorpera_thread_runs(p_thread public.qorpera_threads)
+returns setof uuid language sql stable security definer set search_path = '' as $$
+	select wake.run_id from public.qorpera_wake_occurrences as wake where wake.source_id = p_thread.worker_id and wake.source_kind = 'worker-dispatch' and wake.run_id is not null
+$$;
+
+create function public.qorpera_thread_letter_subject(p_arguments text)
+returns text language plpgsql immutable set search_path = '' as $$
+declare v_call constant jsonb := p_arguments::jsonb;
+begin
+	return coalesce(v_call #>> '{input,subject}', v_call ->> 'subject');
+exception when invalid_text_representation then return null;
+end $$;
+
+-- WHY: a letter whose fate nobody knows is listed like one that went out, because that is the one that would be sent twice.
+create function public.qorpera_thread_sent_letters(p_thread public.qorpera_threads, p_newest integer)
+returns jsonb language sql stable security definer set search_path = '' as $$
+	with run as (
+		select ran.run_id from public.qorpera_thread_runs(p_thread) as ran(run_id)
+	), letter as (
+		select mail.created_at as at, mail.recipients_to || mail.recipients_cc as receivers, mail.subject from run join public.qorpera_company_mail_outbox as mail on mail.run_id = run.run_id
+		where mail.status <> 'cancelled' or mail.attempt_count > 0
+		union all
+		select review.created_at, public.qorpera_mail_call_recipients(review.action ->> 'arguments'), public.qorpera_thread_letter_subject(review.action ->> 'arguments')
+		from run join public.qorpera_action_reviews as review on review.run_id = run.run_id
+		where review.tool_name = 'send_mail' and review.decision = 'ask' and review.answer is distinct from 'deny' and review.consumed_at is null
+	)
+	select coalesce(jsonb_agg(jsonb_build_object('at', public.qorpera_thread_time(late.at), 'to', to_jsonb(late.receivers),
+		'subject', left(coalesce(nullif(btrim(regexp_replace(late.subject, '[[:cntrl:][:space:]]+', ' ', 'g')), ''), 'No subject'), 200)) order by late.at desc), '[]')
+	from (select * from letter order by letter.at desc limit p_newest) as late
+$$;
+
 create function public.qorpera_thread_rounds_text(p_thread_id uuid, p_newest integer)
 returns text language sql stable security definer set search_path = '' as $$
 	select string_agg(format('- Round %s, %s%s%s%s', late.number,
@@ -565,7 +608,8 @@ begin
 	v_words := public.qorpera_thread_words_after(v_thread.id, v_heard);
 	return jsonb_build_object('schema', 'qorpera.thread-turn/v1',
 		'thread', jsonb_build_object('threadId', v_thread.id, 'number', v_thread.number, 'name', v_thread.name, 'goal', v_thread.goal, 'sign', v_thread.sign),
-		'round', jsonb_build_object('number', v_round.number, 'reason', v_round.reason), 'resumes', v_round.resumes,
+		'round', jsonb_build_object('number', v_round.number, 'reason', v_round.reason), 'resumes', v_round.resumes, 'resumesFrom', v_round.resumes_from,
+		'memoryKey', (select kept.memory_key from public.qorpera_thread_memory_keys as kept where kept.thread_id = v_thread.id),
 		'notesPath', format('/company/code/company/desk/worktrees/%s/NOTES.md', v_thread.worker_id),
 		'things', (select coalesce(jsonb_agg(jsonb_build_object('surfaceId', surface.id, 'slug', surface.slug, 'title', left(surface.title, 160), 'path', thing.path,
 				'unavailable', case when thing.path is null then coalesce(thing.unavailable, 'It was not checked out for this round.') end,
@@ -576,8 +620,10 @@ begin
 			from public.qorpera_thread_surfaces(v_thread) as surface left join public.qorpera_thread_things as thing on thing.thread_id = v_thread.id and thing.surface_id = surface.id),
 		'handIns', (select coalesce(jsonb_agg(jsonb_build_object('handInId', hand_in.id, 'thing', surface.slug, 'state', hand_in.state, 'title', hand_in.title,
 				'says', hand_in.says, 'lastWord', hand_in.last_word) order by hand_in.asked_at), '[]')
-			from public.qorpera_thread_hand_ins as hand_in join public.qorpera_surfaces as surface on surface.id = hand_in.surface_id
-			where hand_in.thread_id = v_thread.id and hand_in.state in ('asked', 'refused', 'trying', 'sent_back', 'waiting', 'landing')),
+			from (select known.*, row_number() over (partition by known.state in ('landed', 'live', 'undone', 'dropped') order by known.changed_at desc, known.id) as place
+				from public.qorpera_thread_hand_ins as known where known.thread_id = v_thread.id and known.state <> 'unchanged') as hand_in
+			join public.qorpera_surfaces as surface on surface.id = hand_in.surface_id
+			where hand_in.state not in ('landed', 'live', 'undone', 'dropped') or hand_in.place <= 10),
 		'heardTo', v_heard, 'words', v_words,
 		'lately', (select coalesce(jsonb_agg(public.qorpera_thread_word(late) order by late.seq), '[]') from (select entry.* from public.qorpera_thread_entries as entry
 			where entry.thread_id = v_thread.id and entry.seq <= v_heard and entry.kind in ('said', 'asked', 'told') order by entry.seq desc limit 12) as late),
@@ -589,7 +635,7 @@ begin
 					order by round.number desc limit 1)) order by other.number), '[]')
 			from public.qorpera_threads as other where other.profile_id = v_thread.profile_id and other.id <> v_thread.id and other.state <> 'ended'),
 		'toProve', nullif(public.qorpera_to_prove_text(v_thread.profile_id, false), ''),
-		'letters', public.qorpera_threads_letters(v_thread.profile_id, 8),
+		'letters', public.qorpera_threads_letters(v_thread.profile_id, 8), 'sentLetters', public.qorpera_thread_sent_letters(v_thread, 8),
 		'mailboxes', (select coalesce(jsonb_agg(public.qorpera_threads_mailbox(mailbox) order by mailbox.created_at), '[]')
 			from public.qorpera_company_mailboxes as mailbox where mailbox.profile_id = v_thread.profile_id and mailbox.removed_at is null),
 		'company', public.qorpera_threads_company_text(v_thread.profile_id));
@@ -665,7 +711,7 @@ begin
 	return jsonb_build_object('handIns', (select coalesce(jsonb_agg(jsonb_build_object('handInId', hand_in.id, 'surfaceId', hand_in.surface_id,
 			'repository', public.qorpera_thread_repository(surface), 'headSha', hand_in.head_sha,
 			'checks', coalesce((select repository.checks_enabled from public.qorpera_code_repositories as repository
-				where repository.environment_id = v_session.environment_id and repository.owner || '/' || repository.name = hand_in.repository), false),
+				where repository.environment_id = v_session.environment_id and repository.owner || '/' || repository.name = hand_in.repository), true),
 			'settled', public.qorpera_thread_settled(thread.id, hand_in.repository)) order by hand_in.asked_at, hand_in.id), '[]')
 		from public.qorpera_threads as thread join public.qorpera_thread_hand_ins as hand_in on hand_in.thread_id = thread.id and hand_in.state = 'asked'
 		join public.qorpera_surfaces as surface on surface.id = hand_in.surface_id where thread.worker_id = v_session.worker_id));
@@ -860,14 +906,11 @@ returns text[] language sql stable security definer set search_path = '' as $$
 			where finding.same and finding.looked_at > p_from and finding.looked_at <= p_to
 				and not exists (select 1 from public.qorpera_to_prove_findings as earlier where earlier.profile_id = p_thread.profile_id
 					and earlier.same and earlier.looked_at <= p_from and public.qorpera_same_words(earlier.says, finding.says))) then 'false' end,
-		case when exists (select 1 from public.qorpera_mail_received as letter
-			where letter.profile_id = p_thread.profile_id and letter.received_at > p_from and letter.received_at <= p_to
-				and letter.automated is not true and not public.qorpera_threads_insider(p_thread.profile_id, letter.from_address)
-				and (letter.sender_unchecked or exists (select 1 from public.qorpera_company_mail_outbox as mail
-					where mail.profile_id = p_thread.profile_id and mail.status <> 'cancelled'
-						and lower(letter.from_address) = any (mail.recipients_to || mail.recipients_cc)))) then 'letter' end,
-		case when exists (select 1 from public.qorpera_orders as sale where sale.profile_id = p_thread.profile_id and sale.live
-			and sale.amount_minor > 0 and sale.made_at > p_from and sale.made_at <= p_to) then 'payment' end
+		-- WHY: nobody can say yet whose work brought a letter nobody had asked for, or a payment, so they keep no thread going that has nothing left to do.
+		case when exists (select 1 from public.qorpera_thread_runs(p_thread) as ran(run_id) join public.qorpera_company_mail_outbox as mail on mail.run_id = ran.run_id and mail.status <> 'cancelled'
+			join public.qorpera_mail_received as letter on letter.profile_id = p_thread.profile_id and letter.received_at > p_from and letter.received_at <= p_to and letter.received_at > mail.created_at
+				and letter.automated is not true and lower(letter.from_address) = any (mail.recipients_to || mail.recipients_cc)
+			where not public.qorpera_threads_insider(p_thread.profile_id, letter.from_address)) then 'letter' end
 	], null)
 $$;
 
@@ -882,7 +925,7 @@ returns integer language sql stable security definer set search_path = '' as $$
 	select count(*)::integer from public.qorpera_thread_rounds as round where round.thread_id = p_thread_id and round.moved = '{false}'
 		and round.ended_at > coalesce((select max(other.ended_at) from public.qorpera_thread_rounds as other
 			where other.thread_id = p_thread_id and other.ended_as = 'moved' and other.moved <> '{false}'), '-infinity')
-		and round.ended_at > coalesce((select max(word.at) from public.qorpera_thread_entries as word
+		and (select turn.settled_at from public.qorpera_coding_session_turns as turn where turn.worker_id = round.worker_id and turn.sequence = round.turn) > coalesce((select max(word.at) from public.qorpera_thread_entries as word
 			where word.thread_id = p_thread_id and word.word and word.from_kind in ('member', 'agent')), '-infinity')
 $$;
 
@@ -928,6 +971,8 @@ declare
 	v_counted boolean;
 	v_empty integer;
 	v_why text;
+	v_limit boolean;
+	v_broke text;
 begin
 	select round.* into v_round from public.qorpera_thread_rounds as round where round.id = p_round_id and round.ended_at is null for update skip locked;
 	if not found then return false; end if;
@@ -944,6 +989,8 @@ begin
 		when exists (select 1 from public.qorpera_thread_entries as question where question.thread_id = v_thread.id
 			and question.ask_id = public.qorpera_thread_open_question(v_thread.id) and question.round = v_round.number) then 'passed_on'
 		else 'nothing' end;
+	v_limit := v_ended = 'failed' and public.qorpera_coding_turn_usage_limit(v_turn.occurrence_id) ? 'usageLimit';
+	v_broke := case when v_limit then 'The Claude plan that pays reached its limit in the middle of it. It goes on when there is room again.' else nullif(btrim(v_turn.outcome ->> 'summary'), '') end;
 	select round.* into v_last from public.qorpera_thread_rounds as round
 	where round.thread_id = v_thread.id and round.number < v_round.number and round.ended_as not in ('failed', 'stopped') order by round.number desc limit 1;
 	-- WHY: a round a person asked for, and one cut short for a person, say nothing about the goal; mending what came back is one piece with the round that made it.
@@ -951,7 +998,7 @@ begin
 		and not (v_round.reason = 'sent_back' and v_last.ended_as = 'nothing' and v_last.counted);
 	perform public.qorpera_thread_platform_says(v_thread.id, 'round_ended', case when v_ended = 'stopped'
 			then coalesce(v_thread.stopped_by, 'Somebody') || ' stopped you in the middle. That was a stop, not a no to what you were doing.' || coalesce(' You left: ' || v_round.left_off, '')
-		else coalesce(v_round.left_off, case v_ended when 'failed' then left('It broke off: ' || coalesce(nullif(btrim(v_turn.outcome ->> 'summary'), ''), 'nobody knows why.'), 2000)
+		else coalesce(v_round.left_off, case v_ended when 'failed' then left('It broke off: ' || coalesce(v_broke, 'nobody knows why.'), 2000)
 			else 'The round is over.' end) end, null, v_ended = 'stopped', false);
 	update public.qorpera_thread_rounds set ended_at = p_at, ended_as = v_ended, moved = v_moved, counted = v_counted,
 		showed = (select coalesce(array_agg(entry.says order by entry.ended_at), '{}') from public.qorpera_surface_sessions as own
@@ -962,11 +1009,12 @@ begin
 			where own.thread_id = v_thread.id and stranger.created_at >= v_round.started_at and stranger.checks_summary ? 'summary' order by stranger.created_at desc limit 1)
 	where id = v_round.id;
 	if v_ended = 'failed' then
-		update public.qorpera_threads set failed = failed + 1, rests_until = p_at + public.qorpera_thread_rest(failed + 1), doing = null,
-			trouble = left(coalesce(nullif(btrim(v_turn.outcome ->> 'summary'), ''), 'The last round broke off.'), 300), trouble_at = p_at where id = v_thread.id;
-		if v_thread.failed + 1 >= 5 then
+		-- WHY: a plan that runs out says nothing about the thread, and five of its limits must not take the thread back.
+		update public.qorpera_threads set failed = case when v_limit then failed else failed + 1 end, rests_until = case when not v_limit then p_at + public.qorpera_thread_rest(failed + 1) end, doing = null,
+			trouble = left(coalesce(v_broke, 'The last round broke off.'), 300), trouble_at = p_at where id = v_thread.id;
+		if not v_limit and v_thread.failed + 1 >= 5 then
 			perform public.qorpera_thread_goes_back(v_thread.id, 'Five rounds in a row broke off.' || coalesce(' The last one: '
-				|| nullif(btrim(v_turn.outcome ->> 'summary'), ''), ''), false, p_at);
+				|| v_broke, ''), false, p_at);
 		end if;
 		return true;
 	end if;
@@ -999,7 +1047,7 @@ declare
 	v_sign text;
 	v_called_why text;
 	v_called constant text := nullif(p_leaves ->> 'called', '');
-	v_conversation constant text := nullif(btrim(p_leaves ->> 'conversationId'), '');
+	v_conversation constant text := case when p_leaves -> 'saved' is distinct from 'false' then nullif(btrim(p_leaves ->> 'conversationId'), '') end;
 begin
 	select round.* into v_round from public.qorpera_thread_rounds as round where round.thread_id = v_thread.id order by round.number desc limit 1;
 	if v_round.leaves is not null or v_round.ended_at is not null then return '{"recorded":true}'; end if;
@@ -1012,7 +1060,7 @@ begin
 			from public.qorpera_runtime_workers as worker where worker.id = thread.worker_id) end,
 		heard_to = greatest(thread.heard_to, least(thread.last_seq, coalesce(p_heard_to, 0)))
 	where thread.id = v_thread.id;
-	update public.qorpera_thread_rounds set leaves = p_leaves, left_off = v_left, called = v_called, called_why = v_called_why, stopped = coalesce((p_leaves ->> 'stopped')::boolean, false)
+	update public.qorpera_thread_rounds set leaves = p_leaves, conversation = left(v_conversation, 200), left_off = v_left, called = v_called, called_why = v_called_why, stopped = coalesce((p_leaves ->> 'stopped')::boolean, false)
 	where id = v_round.id;
 	perform public.qorpera_thread_hears(v_thread.id);
 	return '{"recorded":true}';
@@ -1020,19 +1068,21 @@ end $$;
 
 create function public.qorpera_thread_reason(p_thread public.qorpera_threads, p_at timestamptz, out reason text, out by_person boolean)
 language plpgsql stable security definer set search_path = '' as $$
-declare v_last public.qorpera_thread_rounds%rowtype; v_broken boolean;
+declare v_last public.qorpera_thread_rounds%rowtype; v_broken boolean; v_offered timestamptz;
 begin
 	if p_thread.state in ('paused', 'ended') or p_thread.due is not null
 		or exists (select 1 from public.qorpera_thread_rounds as open where open.thread_id = p_thread.id and open.ended_at is null) then return; end if;
 	select round.* into v_last from public.qorpera_thread_rounds as round where round.thread_id = p_thread.id order by round.number desc limit 1;
 	v_broken := p_thread.failed + p_thread.not_begun > 0 and p_thread.rests_until > p_at;
+	-- WHY: a word starts one round. Once a round has begun after it, it was offered there, and one left unheard is offered again by the rounds that come anyway.
+	v_offered := greatest(v_last.started_at, case when p_thread.not_begun > 0 then p_thread.trouble_at end, '-infinity');
 	select case when bool_or(entry.answers is not null) then 'answer' when count(*) > 0 then 'words' end into reason
 	from public.qorpera_thread_entries as entry where entry.thread_id = p_thread.id and entry.seq > p_thread.heard_to and entry.wakes
-		and entry.from_kind = 'member' and (not v_broken or entry.at > p_thread.trouble_at);
+		and entry.from_kind = 'member' and entry.at > v_offered;
 	by_person := reason is not null;
 	if by_person or v_broken or p_thread.state <> 'at_work' then return; end if;
 	select case when bool_or(entry.from_kind = 'platform') then 'sent_back' when count(*) > 0 then 'words' end into reason
-	from public.qorpera_thread_entries as entry where entry.thread_id = p_thread.id and entry.seq > p_thread.heard_to and entry.wakes;
+	from public.qorpera_thread_entries as entry where entry.thread_id = p_thread.id and entry.seq > p_thread.heard_to and entry.wakes and entry.at > v_offered;
 	if reason is null and coalesce(p_thread.rests_until, '-infinity') <= p_at and not public.qorpera_thread_is_tried(p_thread.id, p_at) then
 		reason := case when v_last.ended_as in ('failed', 'stopped') then 'cut_off' else 'place' end; end if;
 end $$;
@@ -1128,6 +1178,7 @@ declare
 	v_now constant timestamptz := clock_timestamp();
 	v_binding uuid;
 	v_last public.qorpera_thread_rounds%rowtype;
+	v_resumes text;
 begin
 	select thread.* into v_thread from public.qorpera_threads as thread where thread.id = p_thread_id;
 	select cofounder.* into v_cofounder from public.qorpera_company_cofounders as cofounder where cofounder.profile_id = v_thread.profile_id;
@@ -1187,10 +1238,12 @@ begin
 		update public.qorpera_coding_sessions set model = v_sponsor ->> 'model' where worker_id = v_worker.id;
 		perform public.qorpera_coding_session_queue(v_worker, 'followup', null, v_followup);
 	end if;
-	insert into public.qorpera_thread_rounds(thread_id, number, worker_id, turn, reason, by_person, resumes, started_at)
-	values (v_thread.id, v_number, v_worker.id, v_worker.sequence, v_thread.due, v_thread.due_by_person, case when v_thread.conversation_login = public.qorpera_claude_login_now(v_login)
+	v_resumes := case when v_thread.conversation_login = public.qorpera_claude_login_now(v_login)
 		and (v_thread.carries = 'always' or v_thread.due in ('answer', 'cut_off') or v_last.ended_as in ('stopped', 'failed') or exists (select 1 from public.qorpera_thread_hand_ins as piece
-			where piece.thread_id = v_thread.id and piece.state in ('asked', 'refused', 'trying', 'sent_back'))) then v_thread.conversation_id end, v_now);
+			where piece.thread_id = v_thread.id and piece.state in ('asked', 'refused', 'trying', 'sent_back'))) then v_thread.conversation_id end;
+	insert into public.qorpera_thread_rounds(thread_id, number, worker_id, turn, reason, by_person, resumes, resumes_from, conversation, started_at)
+	values (v_thread.id, v_number, v_worker.id, v_worker.sequence, v_thread.due, v_thread.due_by_person, v_resumes, case when v_resumes is not null then (select max(earlier.number)
+		from public.qorpera_thread_rounds as earlier where earlier.thread_id = v_thread.id and earlier.conversation = v_resumes) end, v_resumes, v_now);
 	update public.qorpera_threads set worker_id = v_worker.id, due = null, due_at = null, due_binding = null, rests_until = null, doing = null, not_begun = 0, stopped_by = null where id = v_thread.id;
 	return true;
 end $$;
@@ -1255,6 +1308,7 @@ begin
 	insert into public.qorpera_threads(profile_id, number, client_id, payer_user_id, started_by, name, goal)
 	select p_profile_id, coalesce(max(thread.number), 0) + 1, p_client_id, p_payer, left(p_started_by, 160), v_name, v_goal
 	from public.qorpera_threads as thread where thread.profile_id = p_profile_id returning id into v_id;
+	insert into public.qorpera_thread_memory_keys(thread_id) values (v_id);
 	return v_id;
 end $$;
 
@@ -1269,6 +1323,12 @@ returns integer language sql stable security definer set search_path = '' as $$
 	select case when exists (select 1 from public.qorpera_profile_members as member where member.profile_id = p_thread.profile_id and member.user_id = p_user_id and member.role <> 'viewer')
 			then (select count(*) from public.qorpera_thread_hand_ins as hand_in where hand_in.thread_id = p_thread.id and hand_in.state = 'waiting')::integer else 0 end
 		+ case when p_thread.payer_user_id = p_user_id and p_thread.state <> 'ended' and public.qorpera_thread_open_question(p_thread.id) is not null then 1 else 0 end
+$$;
+
+create function public.qorpera_threads_wait_for_a_yes(p_profile_id uuid)
+returns boolean language sql stable security definer set search_path = '' as $$
+	select exists (select 1 from public.qorpera_thread_hand_ins as hand_in join public.qorpera_threads as thread on thread.id = hand_in.thread_id
+		where thread.profile_id = p_profile_id and hand_in.state = 'waiting')
 $$;
 
 create function public.qorpera_thread_cannot_work(p_thread public.qorpera_threads, p_at timestamptz)
@@ -1326,12 +1386,15 @@ begin
 	elsif public.qorpera_thread_is_tried(p_thread.id, v_at) then
 		now := 'being_tried';
 		why := case when not exists (select 1 from public.qorpera_surface_sessions as own join public.qorpera_surface_sessions as stranger on stranger.tries_session_id = own.id
-			where own.thread_id = p_thread.id and stranger.state = 'running') then public.qorpera_thread_cannot_work(p_thread, v_at) end;
+			join public.qorpera_coding_sessions as coding on coding.worker_id = stranger.worker_id and coding.phase in ('preparing', 'running', 'publishing')
+			where own.thread_id = p_thread.id) then public.qorpera_thread_cannot_work(p_thread, v_at) end;
 	elsif p_thread.state = 'back' then now := 'back';
 	elsif p_thread.trouble is not null then
 		now := 'stopped';
-		why := p_thread.trouble;
+		why := coalesce(public.qorpera_thread_cannot_work(p_thread, v_at), p_thread.trouble);
 	elsif p_thread.rests_until > v_at then
+		select question.says into why from public.qorpera_thread_entries as question where question.thread_id = p_thread.id and question.ask_id = public.qorpera_thread_open_question(p_thread.id);
+		if found then now := 'needs_you'; return; end if;
 		now := 'rests';
 		why := case when p_thread.empty > 1 then p_thread.empty || ' rounds in a row moved nothing.' else 'The last round moved nothing.' end;
 	else
@@ -1876,6 +1939,17 @@ declare
 			E'\t\twhere session.archived_at is null and worker.state <> ''active''\n', E'\t\twhere session.archived_at is null and worker.state <> ''active'' and not public.qorpera_thread_keeps_checkouts(worker.id)\n'],
 		array['public.qorpera_archive_quiet_coding_sessions(text)',
 			E'\t\t\tif v_worker.state <> ''active'' and exists (', E'\t\t\tif v_worker.state <> ''active'' and not public.qorpera_thread_keeps_checkouts(v_worker.id) and exists ('],
+		array['public.qorpera_company_work_now(uuid,uuid,timestamptz)',
+			E'where session.profile_id = p_profile_id and session.state in (''queued'', ''running'', ''reconciling'', ''reconciling_running'')\n',
+			E'where session.profile_id = p_profile_id and session.thread_id is null and session.state in (''queued'', ''running'', ''reconciling'', ''reconciling_running'')\n'],
+		array['public.qorpera_company_needs(uuid,uuid,timestamptz)',
+			E'and not session.is_internal and session.state in (''needs_input'', ''ready'', ''failed'')\n',
+			E'and not session.is_internal and session.thread_id is null and session.state in (''needs_input'', ''ready'', ''failed'')\n'],
+		array['public.qorpera_read_company_sessions(uuid)',
+			E'when jsonb_array_length(v_needs) > 0 then ''waits''\n', E'when jsonb_array_length(v_needs) > 0 or public.qorpera_threads_wait_for_a_yes(p_profile_id) then ''waits''\n'],
+		array['public.qorpera_company_made(uuid,timestamptz)',
+			E'where session.surface_id = item.id and not session.is_internal and session.state = ''ready'' and case\n',
+			E'where session.surface_id = item.id and not session.is_internal and session.thread_id is null and session.state = ''ready'' and case\n'],
 		array['public.qorpera_places_used(uuid,uuid,timestamptz)',
 			E'\t) as work\n',
 			E'\t\tunion all\n\t\tselect thread.id from public.qorpera_threads as thread left join public.qorpera_coding_sessions as body on body.worker_id = thread.worker_id\n'
