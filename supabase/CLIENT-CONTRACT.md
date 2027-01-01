@@ -2829,7 +2829,10 @@ Five calls for signed-in members of the company; the shapes are `ThreadsPage`, `
 - `qorpera_start_thread(p_profile_id, p_client_id, p_goal, p_name)`: only the member whose Claude plan pays for the company's own work.
 - `qorpera_write_in_thread(p_thread_id, p_client_id, p_says, p_answers, p_hand_in_id)`: only the payer. The same `p_client_id` again answers the same.
 - `qorpera_change_thread(p_thread_id, p_change)`: the payer changes `name`, `goal`, `carries` and `state`; an owner of the company may pause and end.
-- The yes, the no, publishing and taking back are the calls that exist, with the `sessionId` or `changeId` of the hand-in. A hand-in taken back or
+- `qorpera_refuse_hand_in(p_hand_in_id, p_may_come_back, p_reason)`: a no to a hand-in that waits, by whoever may say yes to it. `holds` on a hand-in lists
+  what it holds, each with its `headSha`. Everything is refused except the commits in `p_may_come_back`; that may not be all of them (`22023`). `55000`
+  when it does not wait any more. `qorpera_discard_surface_session` refuses all of it.
+- The yes, publishing and taking back are the calls that exist, with the `sessionId` or `changeId` of the hand-in. A hand-in taken back or
   refused can be brought back with `qorpera_undo_surface_change`; it waits for a yes again, and is refused (`55000`) while newer work of the thread waits there.
 - A page hears changes on the live topic `threads`. `qorpera_read_company_sessions` lists no hand-ins: a thread at work is one row, and so is a stranger.
 
@@ -3179,7 +3182,9 @@ every open change of the session. Anything more, less or newer there is refused 
 It works where a yes publishes by itself too, which a reviewed `approve_all` refuses.
 
 `qorpera_read_thing_threads(p_surface_id uuid) → jsonb` (`20261001524200_threads_of_a_thing`) `{schema:"qorpera.thing-threads/v1", threads:[{threadId, sessionIds[]}]}`: the agent threads that
-have handed something in for one thing, the latest first.
+have handed something in for one thing, the latest first. The same migration adds three facts: `holds[]` on a hand-in (`{headSha, title, saw, at}`, everything one yes covers, the oldest first;
+`headSha` and `saw` are null where nobody tried it by itself, and only what has a `headSha` may be named to `qorpera_refuse_hand_in`), `waits[]` on a thread (`{handInId, title, before, since}`)
+and `threadId` on `made[]` of the company's read.
 
 ### Thread interactions (typed cards, bundle v75)
 

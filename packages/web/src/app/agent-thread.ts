@@ -16,6 +16,7 @@ import type {
 	OpenThread,
 	PressThing,
 	Receipt,
+	SaidNo,
 	StandsCard,
 	ThreadSource,
 } from "./thread.ts";
@@ -329,6 +330,7 @@ export class AgentThread implements ThreadSource {
 				title: piece.title,
 				says: piece.title === handIn.title ? handIn.summary || null : null,
 				...(several ? { seen: triedWords(piece) } : {}),
+				...(several && piece.headSha ? { returns: piece.headSha } : {}),
 			})),
 			...(several ? {} : { tried: this.#tried(handIn) }),
 			...(picture ? { picture } : {}),
@@ -342,21 +344,21 @@ export class AgentThread implements ThreadSource {
 					}
 				: {}),
 			...(answered ? { receipt: { ...this.#receipt(handIn), answered: this.#answeredWords(handIn) } } : {}),
-			say: (yes, no) => void this.#answer(handIn, yes, no?.why),
+			say: (yes, no) => void this.#answer(handIn, yes, no),
 			...(this.#room.state.page?.mayWrite
 				? { askForChange: (says: string) => this.#room.write(says, { handInId: handIn.handInId }) }
 				: {}),
 		};
 	}
 
-	async #answer(handIn: ThreadHandIn, yes: boolean, why: string | undefined): Promise<void> {
+	async #answer(handIn: ThreadHandIn, yes: boolean, no: SaidNo | undefined): Promise<void> {
 		if (Date.now() - this.#answeredAt < BETWEEN_ANSWERS_MS) return;
 		const preview = this.#previews.get(previewKey(handIn));
 		this.#answeredAt = Date.now();
 		clearTimeout(this.#restTimer);
 		this.#restTimer = setTimeout(() => this.#changed(), BETWEEN_ANSWERS_MS);
 		this.#answered.set(handIn.handInId, { yes, at: new Date().toISOString() });
-		const done = await this.#act(handIn.handInId, () => this.#room.decide(handIn, yes, preview?.shownHead, why));
+		const done = await this.#act(handIn.handInId, () => this.#room.decide(handIn, yes, preview?.shownHead, no));
 		if (done) return;
 		this.#answered.delete(handIn.handInId);
 		preview?.again();

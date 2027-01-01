@@ -199,8 +199,8 @@ export class YesCard {
 	}
 
 	#drawRest(ask: AskedYes): void {
-		const { tried, receipt, may, yes, busy, problem, way, changes, partly, asked } = ask;
-		const several = Boolean(partly) && changes.length > 1;
+		const { tried, receipt, may, yes, busy, problem, way, changes, asked } = ask;
+		const several = changes.filter((change) => change.returns).length > 1;
 		const opens = (what: "no" | "change", label: string) =>
 			h(
 				"button",
@@ -287,52 +287,71 @@ export class YesCard {
 	#no({ changes, busy }: AskedYes, several: boolean): HTMLElement {
 		const label = t("Why not? It hears this.");
 		this.#why.setAttribute("aria-label", label);
+		const returning = changes.filter((change) => change.returns);
+		const submit = h("button", { type: "submit", class: "btn btn-danger" });
+		const hint = h("p", { class: "thread-yes-may", role: "status" });
+		const sync = () => {
+			const back = returning.filter((change) => this.#mayReturn.has(change.returns!)).length;
+			const all = several && back === returning.length;
+			submit.disabled = busy || all;
+			submit.textContent = back
+				? t("Say no to the rest")
+				: changes.length > 1
+					? t("Say no to all of it")
+					: t("Say no to it");
+			hint.textContent = all ? t("If all of it may come back, ask for a change instead.") : "";
+			hint.hidden = !all;
+		};
+		sync();
 		return h(
 			"form",
 			{
 				class: "thread-no",
 				onsubmit: (event: SubmitEvent) => {
 					event.preventDefault();
+					if (submit.disabled) return;
 					const why = this.#why.value.trim();
-					this.#ask?.say(false, { ...(why ? { why } : {}), mayReturn: several ? [...this.#mayReturn] : [] });
+					const mayReturn = returning.flatMap(({ returns }) => (this.#mayReturn.has(returns!) ? [returns!] : []));
+					this.#ask?.say(false, { ...(why ? { why } : {}), mayReturn: several ? mayReturn : [] });
 				},
 			},
 			several
 				? h(
 						"ul",
 						null,
-						changes.map(({ title }) =>
+						changes.map(({ title, returns }) =>
 							h(
 								"li",
 								null,
 								h("strong", null, title),
-								h(
-									"label",
-									null,
-									h("input", {
-										type: "checkbox",
-										checked: this.#mayReturn.has(title),
-										onchange: (event: Event) => {
-											if ((event.target as HTMLInputElement).checked) this.#mayReturn.add(title);
-											else this.#mayReturn.delete(title);
-										},
-									}),
-									t("This one may come back"),
-								),
+								returns
+									? h(
+											"label",
+											null,
+											h("input", {
+												type: "checkbox",
+												checked: this.#mayReturn.has(returns),
+												"aria-label": t("{title} may come back", { title }),
+												onchange: (event: Event) => {
+													if ((event.target as HTMLInputElement).checked) this.#mayReturn.add(returns);
+													else this.#mayReturn.delete(returns);
+													sync();
+												},
+											}),
+											t("This one may come back"),
+										)
+									: null,
 							),
 						),
 					)
 				: null,
+			hint,
 			h("span", { class: "thread-no-label" }, label),
 			this.#why,
 			h(
 				"div",
 				{ class: "thread-yes-acts" },
-				h(
-					"button",
-					{ type: "submit", class: "btn btn-danger", disabled: busy },
-					changes.length > 1 ? t("Say no to all of it") : t("Say no to it"),
-				),
+				submit,
 				button(t("Cancel"), () => this.#write(undefined), { disabled: busy }),
 			),
 		);

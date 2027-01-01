@@ -355,7 +355,7 @@ export class ThreadRoom {
 		handIn: ThreadHandIn,
 		yes: boolean,
 		shownHead?: string | null,
-		why?: string,
+		no?: { readonly why?: string; readonly mayReturn: readonly string[] },
 	): Promise<string | undefined> {
 		const { sessionId, changeId } = handIn;
 		if (!sessionId || !changeId) return t("This can not be answered yet.");
@@ -373,7 +373,8 @@ export class ThreadRoom {
 				await this.refresh();
 				return changedWords();
 			}
-			await this.#surfaces.answerShownWork(sessionId, { [changeId]: change.headSha }, yes, why);
+			if (!yes && no?.mayReturn.length) await this.#client.refuse(handIn.handInId, no.mayReturn, no.why);
+			else await this.#surfaces.answerShownWork(sessionId, { [changeId]: change.headSha }, yes, no?.why);
 			await this.refresh();
 			this.#changed();
 			return undefined;

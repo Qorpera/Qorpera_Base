@@ -182,4 +182,8 @@ export const THREADS: Readonly<Record<string, string>> = {
 	"Send the answer": "Send svaret",
 	"What should be different?": "Hvad skal være anderledes?",
 	"You asked for a change {time}. The yes is still open.": "Du bad om en ændring {time}. Du kan stadig sige ja.",
+	"Say no to the rest": "Sig nej til resten",
+	"If all of it may come back, ask for a change instead.":
+		"Må det hele gerne komme igen, så bed om en ændring i stedet.",
+	"{title} may come back": "{title} må gerne komme igen",
 };

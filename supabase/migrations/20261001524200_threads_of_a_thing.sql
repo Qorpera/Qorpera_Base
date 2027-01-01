@@ -24,15 +24,15 @@ returns jsonb language sql stable security definer set search_path = '' as $$
 		select entry.seq, entry.at, entry.kind, entry.says, entry.about, lead(entry.kind) over (order by entry.seq) as next_kind, lead(entry.says) over (order by entry.seq) as next_says
 		from public.qorpera_thread_entries as entry where entry.hand_in_id = p_hand_in.id and entry.kind in ('handed_in', 'passed', 'sent_back', 'refused', 'unchanged')
 	), tried as (
-		select part.value ->> 'title' as title, (part.value ->> 'at')::timestamptz as at, coalesce((select word.about ->> 'saw' from word
+		select part.value ->> 'headSha' as head_sha, part.value ->> 'title' as title, (part.value ->> 'at')::timestamptz as at, coalesce((select word.about ->> 'saw' from word
 			where word.kind = 'passed' and word.at >= (part.value ->> 'at')::timestamptz order by word.seq limit 1), '') as saw
 		from jsonb_array_elements(p_hand_in.held) as part(value)
 	), piece as (
-		select tried.title, tried.at, tried.saw from tried
-		union all select distinct on (word.says) word.says, word.at, null from word
+		select tried.head_sha, tried.title, tried.at, tried.saw from tried
+		union all select distinct on (word.says) null, word.says, word.at, null from word
 		where word.kind = 'handed_in' and word.next_kind = 'handed_in' and word.next_says <> word.says and word.says <> p_hand_in.title and not exists (select 1 from tried where tried.title = word.says)
 	)
-	select coalesce(jsonb_agg(jsonb_build_object('title', piece.title, 'saw', piece.saw, 'at', public.qorpera_thread_time(piece.at)) order by piece.at, piece.title), '[]') from piece
+	select coalesce(jsonb_agg(jsonb_build_object('headSha', piece.head_sha, 'title', piece.title, 'saw', piece.saw, 'at', public.qorpera_thread_time(piece.at)) order by piece.at, piece.title), '[]') from piece
 $$;
 
 create function public.qorpera_thread_waits(p_thread public.qorpera_threads)
@@ -46,7 +46,8 @@ $$;
 
 do $do$
 declare v_i integer; v_definition text; v_count integer; v_patches constant text[][] := array[
-	array['public.qorpera_read_thread(uuid,bigint,integer)', $patch$'summary', hand_in.summary, 'says', hand_in.says,$patch$, $patch$'summary', hand_in.summary, 'says', hand_in.says, 'holds', public.qorpera_thread_holds(hand_in),$patch$],
+	array['public.qorpera_read_thread(uuid,bigint,integer)', $patch$'holds', (select coalesce(jsonb_agg(jsonb_build_object('headSha', part.value ->> 'headSha', 'title', part.value ->> 'title') order by part.place), '[]') from jsonb_array_elements(hand_in.held) with ordinality as part(value, place)),$patch$,
+		$patch$'holds', public.qorpera_thread_holds(hand_in),$patch$],
 	array['public.qorpera_thread_summary(public.qorpera_threads,uuid)', $patch$'now', standing.now, 'nowWhy', standing.why,$patch$,
 		$patch$'now', standing.now, 'nowWhy', standing.why, 'waits', public.qorpera_thread_waits(p_thread),$patch$],
 	array['public.qorpera_company_made(uuid,timestamptz)', $patch$'sessionId', surface.last_session_id,$patch$,

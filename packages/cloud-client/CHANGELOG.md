@@ -1,7 +1,7 @@
 # Changelog
 
 ## [Unreleased]
-- `CloudSurfacesClient.answerShownWork(sessionId, shown, yes)` (`surfaces.ts`, migration `20261001523600`): a yes or a no to exactly the open changes that were shown, each with its commit; anything else in the session refuses it.
+- `CloudSurfacesClient.answerShownWork(sessionId, shown, yes, why?)` (`surfaces.ts`, migration `20261001523600`): a yes or a no to exactly the open changes that were shown, each with its commit; anything else in the session refuses it. A no can say why.
 - Website approvals can include the reviewed repository commit so an upstream change stops a stale merge.
 - Agent files accept `gpt-6.3-astra` and `gpt-6.2-sol`. Existing `gpt-6-astra` entries resolve to `gpt-6.3-astra`.
 - `CloudSurfacesClient.setSurfaceExternalHost(surfaceId, {externalHostUrl, externalHostProvider, publishTarget})` (`surfaces.ts`, migration `20260930965000_external_host_cloudflare_proxy_and_site_access.sql`) calling `qorpera_set_surface_external_host`. Ported from #2600.

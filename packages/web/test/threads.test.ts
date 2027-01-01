@@ -53,7 +53,7 @@ const APP: ThreadHandIn = {
 	thing: { surfaceId: id(523), slug: "app", title: "App" },
 	title: "Pick a time",
 	summary: "One picks a day and an hour.",
-	holds: [{ title: "Pick a time", saw: "I booked Wednesday at ten.", at: SITE.askedAt }],
+	holds: [{ headSha: "c".repeat(40), title: "Pick a time", saw: "I booked Wednesday at ten.", at: SITE.askedAt }],
 };
 const NOW = Date.parse("2027-01-04T10:00:00Z");
 const back = (minutes: number) => new Date(NOW - minutes * 60_000).toISOString();
@@ -123,6 +123,7 @@ function fakeThreads(shown: { list?: ThreadList; page?: Page } = {}) {
 			entry(900, { from: IDA, says, at: back(0) }),
 		),
 		change: vi.fn(async () => now.page.thread),
+		refuse: vi.fn(async (_handIn: string, _back: readonly string[], _why?: string) => undefined),
 		ofThing: vi.fn(async () => [{ threadId: THREAD, sessionIds: [SITE.sessionId!] }]),
 	} satisfies { [Name in keyof ThreadsClient]: unknown };
 	return { client: client as typeof client & ThreadsClient, now };
@@ -849,18 +850,18 @@ describe("what needs a person", () => {
 
 	it("lists everything one yes covers, the oldest first, and says no to all of it", async () => {
 		const holds = [
-			{ title: "Prices", saw: "I saw 249.", at: back(50) },
-			{ title: "A map", saw: null, at: back(40) },
-			{ title: SITE.title, saw: "Older.", at: back(20) },
+			{ headSha: "1".repeat(40), title: "Prices", saw: "I saw 249.", at: back(50) },
+			{ headSha: null, title: "A map", saw: null, at: back(40) },
+			{ headSha: "3".repeat(40), title: SITE.title, saw: "Older.", at: back(20) },
 		];
 		const several = { ...SITE, holds };
 		expect(piecesOf(several)).toEqual([
-			{ title: "Prices", saw: "I saw 249." },
+			{ headSha: "1".repeat(40), title: "Prices", saw: "I saw 249." },
 			{ title: "A map" },
-			{ title: SITE.title, saw: SITE.tried!.saw },
+			{ headSha: "3".repeat(40), title: SITE.title, saw: SITE.tried!.saw },
 		]);
 		expect(piecesOf({ ...SITE, holds: [], tried: null })).toEqual([{ title: SITE.title }]);
-		const { surfaces } = await opened(page({ handIns: [several] }));
+		const { client, surfaces } = await opened(page({ handIns: [several] }));
 		expect(text(".thread-yes-covers")).toBe("One yes covers all 3.");
 		expect(all(".thread-yes-change").map((item) => [...item.children].map((part) => part.textContent))).toEqual([
 			["Prices", "Another agent tried it: I saw 249."],
@@ -869,8 +870,21 @@ describe("what needs a person", () => {
 		]);
 		expect(text(".thread-thing li")).toContain("Together with Prices and A map");
 		await press("No");
-		await press("Say no to all of it");
-		expect(surfaces.answerShownWork).toHaveBeenCalledOnce();
+		const boxes = () => all(".thread-no input") as HTMLInputElement[];
+		const submit = () => document.querySelector<HTMLButtonElement>(".thread-no .btn-danger")!;
+		expect([boxes().length, submit().textContent]).toEqual([2, "Say no to all of it"]);
+		boxes()[0]!.click();
+		expect(submit().textContent).toBe("Say no to the rest");
+		boxes()[1]!.click();
+		expect([submit().disabled, text(".thread-no > p")]).toEqual([
+			true,
+			"If all of it may come back, ask for a change instead.",
+		]);
+		boxes()[1]!.click();
+		document.querySelector<HTMLTextAreaElement>(".thread-no-why")!.value = "No map";
+		await press("Say no to the rest");
+		expect(client.refuse).toHaveBeenCalledExactlyOnceWith(SITE.handInId, ["1".repeat(40)], "No map");
+		expect(surfaces.answerShownWork).not.toHaveBeenCalled();
 	});
 
 	it("says yes to what the card shows and nothing else, with or without a picture of it", async () => {

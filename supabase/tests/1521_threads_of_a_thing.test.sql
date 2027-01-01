@@ -57,6 +57,8 @@ begin
 	perform pg_temp.base_assert((select jsonb_agg(jsonb_build_array(piece.value -> 'title', piece.value -> 'saw') order by piece.place) from jsonb_array_elements(v_shop -> 'holds') with ordinality as piece(value, place))
 		= '[["Work 2","I saw it."],["Work 4",null],["Work 5","I found the street."]]', 'handed in again with more in it, it holds all of it, the oldest first, and says what nobody tried by itself: ' || (v_shop -> 'holds')::text);
 	perform pg_temp.base_assert(v #> '{thread,waits}' @> '[{"title":"Work 5","before":2}]', 'and the thread counts the same');
+	perform pg_temp.base_assert((select jsonb_agg(piece.value -> 'headSha' order by piece.place) from jsonb_array_elements(v_shop -> 'holds') with ordinality as piece(value, place))
+		= jsonb_build_array(repeat('2', 40), null, repeat('5', 40)), 'with the commit of each that a stranger saw: that is what may come back after a no');
 	perform pg_temp.base_assert(exists (select 1 from jsonb_array_elements(pg_temp.tr_dana(format('select public.qorpera_read_company_sessions(%L)', pg_temp.clp_company())) -> 'made') as made(value)
 		where made.value ->> 'slug' = 'shop' and made.value ->> 'threadId' = v_thread::text), 'a thing says which thread made its last version');
 end $$;

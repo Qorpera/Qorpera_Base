@@ -167,7 +167,14 @@ const siteOnPage: ThreadHandIn = {
 	title: "Book a time from the front page",
 	summary: "The front page has a button that opens the booking.",
 	says: "One gets from the front page to a booked time.",
-	holds: [{ title: "Book a time from the front page", saw: "I booked Wednesday at ten.", at: "2027-01-04T09:40:00.000Z" }],
+	holds: [
+		{
+			headSha: "b".repeat(40),
+			title: "Book a time from the front page",
+			saw: "I booked Wednesday at ten.",
+			at: "2027-01-04T09:40:00.000Z",
+		},
+	],
 	tried: { worked: true, saw: "I booked Wednesday at ten." },
 	mayDecide: true,
 	askedAt: at(8),
@@ -415,5 +422,9 @@ export const threadExample = {
 	qorpera_change_thread: {
 		args: { p_thread_id: thread, p_change: { carries: "always" } },
 		answer: { ...summary, carries: "always" },
+	},
+	qorpera_refuse_hand_in: {
+		args: { p_hand_in_id: siteHandIn, p_reason: "Too loud." },
+		answer: { handInId: siteHandIn, state: "dropped" },
 	},
 } satisfies { readonly [Name in ThreadCallName]: Pick<ThreadCalls[Name], "args" | "answer"> };

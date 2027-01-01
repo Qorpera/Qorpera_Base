@@ -306,16 +306,29 @@ function wentWords(title: string | undefined, thing: ThingFacts | undefined): st
 }
 
 export interface YesPiece {
+	readonly headSha?: string;
 	readonly title: string;
 	readonly saw?: string;
 }
 
 export function piecesOf({ title, holds, tried }: ThreadHandIn): readonly YesPiece[] {
+	const own = holds.filter((piece) => piece.title === title).at(-1);
 	const before = holds
 		.filter((piece) => piece.title !== title)
-		.map((piece) => ({ title: piece.title, ...(piece.saw === null ? {} : { saw: piece.saw }) }));
-	const saw = tried?.worked ? tried.saw : holds.filter((piece) => piece.title === title).at(-1)?.saw;
-	return [...before, { title, ...(saw === undefined || saw === null ? {} : { saw }) }];
+		.map((piece) => ({
+			title: piece.title,
+			...(piece.headSha === null ? {} : { headSha: piece.headSha }),
+			...(piece.saw === null ? {} : { saw: piece.saw }),
+		}));
+	const saw = tried?.worked ? tried.saw : own?.saw;
+	return [
+		...before,
+		{
+			title,
+			...(own?.headSha ? { headSha: own.headSha } : {}),
+			...(saw === undefined || saw === null ? {} : { saw }),
+		},
+	];
 }
 
 export function triedWords({ saw }: YesPiece): string {
