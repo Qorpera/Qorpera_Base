@@ -7,17 +7,19 @@ import { attachSurfaces } from "../src/app/surfaces-store.ts";
 import { CompanyHome, type CompanyHomeHost } from "../src/app/views/company-home.ts";
 import { SessionList } from "../src/app/views/session-list.ts";
 import { SessionRail } from "../src/app/views/session-rail.ts";
+import { CloudRpcError } from "../src/cloud/client.ts";
 import {
 	type CompanyNeed,
 	type CompanySessionsView,
 	type CompanyThing,
+	type CompanyWentLive,
 	type CompanyWork,
 	parseCompanySessions,
 	readCompanySessions,
 } from "../src/cloud/company-sessions.ts";
 import { linkHref } from "../src/ui/dom.ts";
 import { fixture, id, profileA, staff, stubFigureMotion, team, userA } from "./fixtures.ts";
-import { storeWith, summary } from "./surface-fixtures.ts";
+import { storeWith } from "./surface-fixtures.ts";
 
 const NOW = Date.parse("2027-01-04T12:00:00Z");
 const back = (minutes: number) => new Date(NOW - minutes * 60_000).toISOString();
@@ -69,14 +71,39 @@ const thing = (changes: Partial<CompanyThing> = {}): CompanyThing => ({
 	sessionId: id(200),
 	staffAgentId: null,
 	address: null,
-	picture: null,
 	site: null,
+	...changes,
+});
+const day = (changes: Partial<CompanySessionsView["day"]> = {}): CompanySessionsView["day"] => ({
+	seconds: 86_400,
+	atWorkSeconds: 0,
+	live: [],
+	closed: [],
+	strangerCan: [],
+	mailsSent: 0,
+	callsMade: 0,
+	serviceActs: 0,
+	browserRuns: 0,
+	...changes,
+});
+const wentLive = (changes: Partial<CompanyWentLive> = {}): CompanyWentLive => ({
+	title: "Website",
+	surfaceSlug: "website",
+	siteSlug: null,
+	ownHost: false,
+	opened: false,
+	at: back(20),
+	changes: 1,
+	what: ["Prices"],
+	yesBy: userA.id,
+	withoutYes: 0,
 	...changes,
 });
 const view = (changes: Partial<CompanySessionsView> = {}): CompanySessionsView => ({
 	at: back(0),
 	aim: null,
 	working: [],
+	workingElsewhere: 0,
 	waiting: [],
 	needs: [],
 	places: null,
@@ -92,7 +119,7 @@ const view = (changes: Partial<CompanySessionsView> = {}): CompanySessionsView =
 		last: { at: back(50), ended: "completed" },
 	},
 	still: null,
-	day: { seconds: 86_400, atWorkSeconds: 0, live: [], strangerCan: [], mailsSent: 0 },
+	day: day(),
 	made: [],
 	...changes,
 });
@@ -127,7 +154,7 @@ describe("what a session is doing", () => {
 		expect(workLine(work(), names, NOW)).toBe("Trying it on a phone");
 		expect(workLine(work({ signAt: back(7) }), names, NOW)).toBe("Last sign 7 minutes ago");
 		expect(workLine(work({ doing: null }), names, NOW)).toMatch(/^At work since /);
-		expect(workLine(work({ doing: null, startedAt: null, signAt: null }), names, NOW)).toBe("Gets ready");
+		expect(workLine(work({ doing: null, startedAt: null, signAt: null }), names, NOW)).toBe("At work");
 		expect(workLine(work({ kind: "agent", doing: null, reason: "message", askedBy: userA.id }), names, NOW)).toBe(
 			"Answers you",
 		);
@@ -138,6 +165,8 @@ describe("what a session is doing", () => {
 		expect(waits({ for: "sign", until: null, userId: null })).toMatch(/^No sign since /);
 		expect(waits({ for: "start", until: null, userId: null })).toBe("Waits to start");
 		expect(waits({ for: "usage", until: ahead(60), userId: null })).toMatch(/^Waits for a plan, free again /);
+		expect(waits({ for: "sign_in", until: null, userId: userA.id })).toBe("Waits until you sign in again");
+		expect(waits({ for: "sign_in", until: null, userId: id(9) })).toBe("Waits until a login is signed in again");
 	});
 
 	it("counts what waits without calling one version a choice", () => {
@@ -175,6 +204,19 @@ describe("why the company stands still", () => {
 		expect(other.act).toBeUndefined();
 	});
 
+	it("never says that work which waits for a sign-in goes on by itself", () => {
+		const waiting = [work({ waits: { for: "sign_in", until: null, userId: userA.id } })];
+		expect(stillWords(view({ still: still("needs_sign_in"), waiting }), names, NOW)).toMatchObject({
+			why: "Its work waits because your login has to be signed in again.",
+			next: "It goes on after a new sign-in, not by itself.",
+			act: "logins",
+		});
+		const theirs = [work({ waits: { for: "sign_in", until: null, userId: id(9) } })];
+		const words = stillWords(view({ still: still("needs_sign_in"), waiting: theirs }), names, NOW)!;
+		expect(words.why).toBe("Its work waits because Bo's login has to be signed in again.");
+		expect(words.act).toBeUndefined();
+	});
+
 	it("says it plainly when those at work have gone quiet", () => {
 		const words = stillWords(
 			view({
@@ -197,24 +239,12 @@ describe("the last 24 hours", () => {
 
 	it("shows three facts and keeps the rest", () => {
 		const words = dayWords(
-			{
-				seconds: 86_400,
+			day({
 				atWorkSeconds: 74_400,
-				live: [
-					{
-						title: "Website",
-						surfaceSlug: "website",
-						siteSlug: null,
-						at: back(20),
-						changes: 3,
-						what: ["Prices"],
-						yesBy: userA.id,
-						withoutYes: 0,
-					},
-				],
+				live: [wentLive({ changes: 3 })],
 				strangerCan: ["A stranger can see a price", "A stranger can book"],
 				mailsSent: 2,
-			},
+			}),
 			names,
 		);
 		expect(words.nothing).toBeUndefined();
@@ -224,6 +254,25 @@ describe("the last 24 hours", () => {
 			["A stranger tried it, and it works", "A stranger can see a price", "and 1 more"],
 		]);
 		expect(words.more.map(({ value }) => value)).toEqual(["2 went out"]);
+	});
+
+	it.each([
+		[{ callsMade: 1 }, ["Phone calls", "1 was made"]],
+		[{ serviceActs: 3 }, ["In connected services", "3 things done"]],
+		[{ browserRuns: 2 }, ["On websites, with a browser", "2 pieces of work"]],
+		[{ mailsSent: 1 }, ["Emails", "1 went out"]],
+		[{ closed: [{ title: "Website", at: back(9) }] }, ["Closed to the public", "Website"]],
+		[{ live: [wentLive({ opened: true, changes: 0 })] }, ["Opened to everybody", "Website"]],
+		[{ live: [wentLive({ ownHost: true })] }, ["Sent to the company's own host", "Website"]],
+		[{ live: [wentLive()] }, ["Went live", "Website"]],
+		[{ strangerCan: ["A stranger can pay"] }, ["A stranger tried it, and it works", "A stranger can pay"]],
+	] as const)("does not say that nothing changed outside when something did: %j", (changed, fact) => {
+		const words = dayWords(day(changed as Partial<CompanySessionsView["day"]>), names);
+		expect(words.nothing).toBeUndefined();
+		expect([...words.facts, ...words.more].map(({ label, value }) => [label, value])).toEqual([
+			["At work", "Nobody"],
+			fact,
+		]);
 	});
 });
 
@@ -245,12 +294,28 @@ describe("the read", () => {
 		]);
 	});
 
+	it("leaves out the one element it cannot read, not the whole page", () => {
+		const answer = { schema: "qorpera.company-sessions/v1", ...wire() };
+		answer.working.push({ ...answer.working[0], id: "x" });
+		answer.made.push({ ...answer.made[0], title: null });
+		answer.needs.push({ ...need(), count: -1 });
+		answer.day.live = [
+			{ ...wentLive(), what: [null, "Prices", " "] },
+			{ ...wentLive(), at: "yesterday" },
+		];
+		answer.day.strangerCan = [null, "A stranger can pay"];
+		const read = parseCompanySessions(answer);
+		expect([read.working.length, read.made.length, read.needs.length]).toEqual([1, 1, 0]);
+		expect(read.day.live).toEqual([wentLive()]);
+		expect(read.day.strangerCan).toEqual(["A stranger can pay"]);
+	});
+
 	it("refuses an answer of another shape", () => {
 		expect(() => parseCompanySessions({ ...wire(), schema: "other" })).toThrow();
 		expect(() => parseCompanySessions({ schema: "qorpera.company-sessions/v1", ...wire(), places: -1 })).toThrow();
 	});
 
-	it("reads again every 20 seconds while it is open, keeps what it knew, and says when a read failed", async () => {
+	it("reads every minute while it is open, keeps what it knew, and says when a read failed", async () => {
 		const abort = new AbortController();
 		const read = vi.fn(async () => view());
 		const sessions = new CompanySessions(read, abort.signal);
@@ -258,12 +323,45 @@ describe("the read", () => {
 		await vi.advanceTimersByTimeAsync(0);
 		expect(sessions.state).toMatchObject({ failed: false, view: view() });
 		read.mockRejectedValueOnce(new Error("down"));
-		await vi.advanceTimersByTimeAsync(20_000);
-		expect(read).toHaveBeenCalledTimes(2);
-		expect(sessions.state).toMatchObject({ failed: true, view: view() });
-		sessions.setActive(false);
 		await vi.advanceTimersByTimeAsync(60_000);
 		expect(read).toHaveBeenCalledTimes(2);
+		expect(sessions.state).toMatchObject({ failed: true, missing: false, view: view() });
+		sessions.setActive(false);
+		await vi.advanceTimersByTimeAsync(300_000);
+		expect(read).toHaveBeenCalledTimes(2);
+		abort.abort();
+	});
+
+	it("reads for hints at most every 20 seconds, however many come", async () => {
+		const abort = new AbortController();
+		const read = vi.fn(async () => view());
+		const sessions = new CompanySessions(read, abort.signal);
+		sessions.hint("activity");
+		sessions.setActive(true);
+		await vi.advanceTimersByTimeAsync(0);
+		for (let second = 0; second < 50; second++) {
+			sessions.hint("activity");
+			sessions.hint("sessions");
+			await vi.advanceTimersByTimeAsync(1_000);
+		}
+		expect(read).toHaveBeenCalledTimes(3);
+		await sessions.refresh();
+		expect(read).toHaveBeenCalledTimes(4);
+		abort.abort();
+	});
+
+	it("stops asking a database that does not have it yet", async () => {
+		const abort = new AbortController();
+		const read = vi.fn(async (): Promise<CompanySessionsView> => {
+			throw new CloudRpcError("qorpera_read_company_sessions", { message: "No function", code: "PGRST202" }, 404);
+		});
+		const sessions = new CompanySessions(read, abort.signal);
+		sessions.setActive(true);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(sessions.state).toMatchObject({ failed: true, missing: true });
+		sessions.hint("activity");
+		await vi.advanceTimersByTimeAsync(600_000);
+		expect(read).toHaveBeenCalledTimes(1);
 		abort.abort();
 	});
 });
@@ -293,7 +391,6 @@ async function opened(facts: CompanySessionsView, host: Partial<CompanyHomeHost>
 		send: vi.fn(async () => id(77)),
 		pictured: () => false,
 		picture: () => document.createElement("span"),
-		image: async () => null,
 		openLogins: vi.fn(),
 		turnCheckInOn: vi.fn(),
 		...host,
@@ -360,17 +457,49 @@ describe("the company's page", () => {
 		expect(text(".company-thing-words")).toBe("Pick a timeA visitor picks a day.");
 	});
 
-	it("shows the picture handed in with a change, and how old it is", async () => {
-		vi.stubGlobal("URL", Object.assign(URL, { createObjectURL: () => "blob:x", revokeObjectURL: vi.fn() }));
-		const image = vi.fn(async () => new Blob(["x"], { type: "image/png" }));
-		await opened(view({ made: [thing({ picture: { path: "code/a.png", at: back(90), behind: 2 } })] }), { image });
-		await vi.advanceTimersByTimeAsync(0);
-		expect(image).toHaveBeenCalledExactlyOnceWith("code/a.png", expect.any(AbortSignal));
-		expect(text(".company-thing-from")).toMatch(/^Picture from .+, 2 changes ago$/);
-		const shown = document.querySelector(".company-thing-view")!;
-		expect(shown.classList.contains("is-pictured")).toBe(false);
-		document.querySelector(".company-thing-image")!.dispatchEvent(new Event("load"));
-		expect(shown.classList.contains("is-pictured")).toBe(true);
+	it("keeps a live page's frame where it stands while the words around it change", async () => {
+		const stops: AbortSignal[] = [];
+		const picture = vi.fn((_thing: CompanyThing, _shown: (shown: boolean) => void, signal: AbortSignal) => {
+			stops.push(signal);
+			return document.createElement("span");
+		});
+		const site = thing({ id: id(101), state: "live", site: { id: id(90), slug: "shop" }, at: back(60) });
+		const other = thing({ id: id(102), at: back(10) });
+		const { to } = await opened(view({ made: [other, site] }), { pictured: (item) => item.site !== null, picture });
+		const frame = document.querySelector(`[data-thing="${id(101)}"] .company-thing-view > span:last-child`)!;
+		const moved = vi.spyOn(Element.prototype, "insertBefore");
+		await to(
+			view({
+				made: [
+					{ ...site, at: back(1), waiting: 2, lastSummary: "New words." },
+					{ ...other, at: back(10) },
+				],
+			}),
+		);
+		const first = document.querySelector(".company-thing")!;
+		expect(first.getAttribute("data-thing")).toBe(id(101));
+		expect(first.textContent).toContain("New words.");
+		expect(first.contains(frame)).toBe(true);
+		expect(picture).toHaveBeenCalledOnce();
+		expect(moved.mock.calls.some(([node]) => node === first)).toBe(false);
+		await to(view({ made: [{ ...site, site: null, state: "closed" }] }));
+		expect(stops[0]!.aborted).toBe(true);
+		expect(frame.isConnected).toBe(false);
+	});
+
+	it("offers the check-in's switch to those who may turn it on, and never turns it off", async () => {
+		const turnCheckInOn = vi.fn();
+		const off = view({ still: still("check_in_off"), checkIn: { ...view().checkIn!, on: false } });
+		const { company, home } = await opened(off, { turnCheckInOn });
+		const press = () =>
+			[...document.querySelectorAll<HTMLButtonElement>(".company-still button")].find((item) =>
+				item.textContent?.includes("check-in"),
+			);
+		press()!.click();
+		expect(turnCheckInOn).toHaveBeenCalledOnce();
+		company.store.set({ team: { ...team, role: "viewer", capabilities: { ...team.capabilities, write: false } } });
+		home.update();
+		expect(press()).toBeUndefined();
 	});
 
 	it("sends what is asked and opens the talk, and keeps the words when that fails", async () => {
@@ -391,21 +520,12 @@ describe("the company's page", () => {
 	});
 
 	it("keeps what the member opened and where the keyboard stands while the numbers change", async () => {
-		const live = {
-			title: "Website",
-			surfaceSlug: "website",
-			siteSlug: null,
-			at: back(20),
-			changes: 1,
-			what: ["Prices"],
-			yesBy: userA.id,
-			withoutYes: 0,
-		};
+		const live = wentLive();
 		const facts = (seconds: number) =>
 			view({
 				still: still("waits"),
 				needs: [need()],
-				day: { seconds: 86_400, atWorkSeconds: seconds, live: [live], strangerCan: [], mailsSent: 0 },
+				day: day({ atWorkSeconds: seconds, live: [live] }),
 			});
 		const { to } = await opened(facts(600));
 		const each = document.querySelector<HTMLDetailsElement>(".company-each")!;
@@ -422,36 +542,24 @@ describe("the company's page", () => {
 
 	it("opens what went live without a yes by itself", async () => {
 		await opened(
-			view({
-				day: {
-					seconds: 86_400,
-					atWorkSeconds: 600,
-					live: [
-						{
-							title: "Website",
-							surfaceSlug: "website",
-							siteSlug: null,
-							at: back(20),
-							changes: 2,
-							what: ["Prices"],
-							yesBy: null,
-							withoutYes: 2,
-						},
-					],
-					strangerCan: [],
-					mailsSent: 0,
-				},
-			}),
+			view({ day: day({ atWorkSeconds: 600, live: [wentLive({ changes: 2, yesBy: null, withoutYes: 2 })] }) }),
 		);
 		expect(document.querySelector<HTMLDetailsElement>(".company-each")!.open).toBe(true);
 		expect(text(".company-live-when")).toContain("without a yes");
+	});
+
+	it("counts another member's private work without a word of it", async () => {
+		await opened(view({ working: [work()], workingElsewhere: 1 }));
+		expect(text(".company-aim-line")).toBe(
+			"It has not written what it is trying to do. 2 at work right now. 1 in another member's private talk.",
+		);
 	});
 });
 
 describe("the sessions in the rail", () => {
 	it("takes an old sign out of the green, and a silent one out of what works now", async () => {
 		const { company } = await opened(view());
-		const list = new SessionList(company);
+		const list = new SessionList(company, vi.fn());
 		list.update(
 			view({
 				working: [work(), work({ id: id(201), signAt: back(7) })],
@@ -467,9 +575,13 @@ describe("the sessions in the rail", () => {
 
 	it("keeps three new things in sight and the old ones behind a line", async () => {
 		const { company } = await opened(view());
-		const list = new SessionList(company);
+		const openOld = vi.fn();
+		const list = new SessionList(company, openOld);
 		const shown = () => list.el.querySelectorAll(".is-needs .session-row").length;
-		const more = list.el.querySelector<HTMLButtonElement>(".session-list-more")!;
+		const [more, old] = [...list.el.querySelectorAll<HTMLButtonElement>(".session-list-more")] as [
+			HTMLButtonElement,
+			HTMLButtonElement,
+		];
 		const many = Array.from({ length: 6 }, (_, index) => need({ sessionId: id(310 + index) }));
 		list.update(view({ needs: many }), NOW);
 		expect([shown(), more.textContent]).toEqual([3, "3 more wait for you"]);
@@ -477,13 +589,20 @@ describe("the sessions in the rail", () => {
 		expect([shown(), more.textContent, more.getAttribute("aria-expanded")]).toEqual([6, "Show less", "true"]);
 		more.click();
 		list.update(view({ needs: [need({ since: back(60 * 24 * 30) })] }), NOW);
-		expect([shown(), more.textContent]).toEqual([0, "1 has waited more than a week"]);
+		expect([shown(), more.hidden, old.hidden, old.textContent]).toEqual([
+			0,
+			true,
+			false,
+			"1 has waited more than a week",
+		]);
+		old.click();
+		expect(openOld).toHaveBeenCalledOnce();
 		expect(list.el.querySelector<HTMLElement>(".session-list-group.is-needs")!.hidden).toBe(false);
 	});
 
 	it("keeps a session's figure while its words change", async () => {
 		const { company } = await opened(view());
-		const list = new SessionList(company);
+		const list = new SessionList(company, vi.fn());
 		list.update(view({ working: [work()] }), NOW);
 		const figure = list.el.querySelector(".figure");
 		list.update(view({ working: [work({ doing: "Reads the answers" })] }), NOW);
@@ -495,29 +614,44 @@ describe("the sessions in the rail", () => {
 		const { company, to } = await opened(view({ working: [work()] }));
 		const rail = new SessionRail(company, vi.fn());
 		const places = () => [rail.places.textContent, rail.places.querySelectorAll("i").length];
-		rail.update(true);
+		rail.update({ home: true });
 		expect(places()).toEqual(["1 at work", 0]);
 		expect(linkHref(rail.el.querySelector("a")!)).toBe(`#/c/${profileA.profileId}`);
 		await to(view({ working: [work()], places: 3, plans: 2 }));
-		rail.update(false);
+		rail.update({ home: false });
 		expect(places()).toEqual(["1 of 3 at work2 plans", 3]);
 		await to(view({ working: [work(), work({ id: id(201) })], places: 1, plans: 1 }));
-		rail.update(false);
+		rail.update({ home: false });
 		expect(places()).toEqual(["2 at workroom for 1", 1]);
+		await to(view({ working: [work()], workingElsewhere: 2, places: 3, plans: 1 }));
+		rail.update({ home: false });
+		expect(places()).toEqual(["3 of 3 at work1 plan", 3]);
+		expect(rail.el.querySelector(".session-list-group.is-working .session-list-none")?.textContent).toBe(
+			"2 in other members' private talks",
+		);
 		await to(view({ places: 0, plans: 1 }));
-		rail.update(false);
+		rail.update({ home: false });
 		expect(places()).toEqual(["0 at workno room right now", 0]);
 	});
 
-	it("opens the session it names in its interface", async () => {
-		const { company, surfaces } = await opened(view());
-		const open = vi.spyOn(surfaces, "openDrawer").mockImplementation(() => undefined);
-		const known = surfaces.state.surfaces[0] ?? summary();
-		const list = new SessionList(company);
+	it("opens the session a row names on its own page", async () => {
+		const { company } = await opened(view());
+		const list = new SessionList(company, vi.fn());
 		document.body.append(list.el);
-		list.update(view({ working: [work({ surfaceSlug: known.slug })] }), NOW);
-		list.el.querySelector<HTMLButtonElement>(".session-row")!.click();
-		expect(location.hash).toBe(`#/c/${profileA.profileId}/s/${known.slug}`);
-		expect(open).toHaveBeenCalledExactlyOnceWith(known.id, id(200));
+		list.update(view({ working: [work()], needs: [need({ kind: "publish", sessionId: null })] }), NOW);
+		const [publish, row] = [...list.el.querySelectorAll<HTMLAnchorElement>("a.session-row")];
+		expect(linkHref(publish!)).toBe(`#/c/${profileA.profileId}/s/booking`);
+		expect(linkHref(row!)).toBe(`#/c/${profileA.profileId}/session/${id(200)}`);
+		row!.click();
+		expect(location.hash).toBe(`#/c/${profileA.profileId}/session/${id(200)}`);
+	});
+
+	it("opens the list of what has waited long, from wherever the member is", async () => {
+		const { home } = await opened(view({ needs: [need({ since: back(60 * 24 * 30) })] }));
+		const old = document.querySelector<HTMLDetailsElement>(".company-old")!;
+		expect([old.hidden, old.open]).toEqual([false, false]);
+		home.openOld();
+		expect(old.open).toBe(true);
+		expect(document.activeElement).toBe(old.querySelector("summary"));
 	});
 });

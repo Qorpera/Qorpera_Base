@@ -2800,27 +2800,35 @@ member may delete it. A company whose routines stand still cannot write its own 
 
 ### The company as its sessions (20261001519000_company_as_sessions)
 
-`qorpera_read_company_sessions(p_profile_id uuid) → jsonb` `{schema:"qorpera.company-sessions/v1", at, aim, working, waiting, needs, places, plans, checkIn, still, day, made}`.
+`qorpera_read_company_sessions(p_profile_id uuid) → jsonb` `{schema:"qorpera.company-sessions/v1", at, aim, working, workingElsewhere, waiting, needs, places, plans, checkIn, still, day, made}`.
 Members of the company only, signed in; everyone else gets the same refusal as for a company that does not exist. It writes nothing.
-Work in another member's private conversation is not in the answer: it counts neither as work now, nor in the hours, nor against `still`.
 
 - `aim` `{says, line, at, from:"aim"|"reading"}` or null: what the company wrote itself. Nothing is made up when it wrote nothing.
 - `working[]` and `waiting[]`, one row per run, coding session or stranger's try: `{id, kind, title, about, doing, surfaceSlug, surfaceTitle,
-  sessionId, conversationId, staffAgentId, reason, startedAt, signAt, askedBy, waits}`. A row is in `working` only while its lease holds **and**
-  its last sign is younger than `qorpera_run_stall_minutes()`. Past that it moves to `waiting` with `waits.for = "sign"`. A client says the
-  age of `signAt` before that; it never calls an old sign "now".
-- `needs[]` `{kind, title, what, count, surfaceSlug, surfaceTitle, sessionId, conversationId, staffAgentId, since}`: what waits for **this** member.
-  The versions of one exploration are one `choice`.
+  sessionId, conversationId, staffAgentId, reason, startedAt, signAt, askedBy, waits}`. A row is in `working` only while its run has started, holds
+  its lease **and** gave its last sign less than `qorpera_run_stall_minutes()` ago. A session's own lease alone is no work. A client says the age of
+  `signAt`; it never calls an old sign "now".
+- `waits.for` is `start`; `usage` (a login is full, free again at `until`); `sign_in` (a login of `userId` has to be signed in again: no `until`, it does
+  not go on by itself); or `sign` (it was at work and says nothing any more).
+- `workingElsewhere`: how many runs are at work in other members' private talks. A number only, never whose or what. They take places, they count in
+  `day.atWorkSeconds`, and while one is at work the company does not stand still.
+- `needs[]` `{kind, title, what, count, surfaceSlug, surfaceTitle, sessionId, conversationId, staffAgentId, since}`: what the calling member may answer
+  or decide. A question to the member who asked, and work of theirs that broke, is in that member's answer alone; finished changes are in everybody's
+  who may approve them. The versions of one exploration are one `choice`. A viewer gets none.
 - `places` is null where no plan says how many agents it has room for; then no number of places is shown.
 - `still` `{why, since, worked, until}` or null, null whenever somebody works. `why` is one of `paused`, `no_hours`, `refused`, `signed_out`, `none`,
-  `nobody`, `off`, `used_up`, `no_sign`, `not_started`, `starting`, `unattended`, `check_in_off`, `new`, `look_failed`, `waits`, `nothing_found`, `between`.
-- `day` `{from, seconds, atWorkSeconds, live[], strangerCan[], mailsSent}`, at most the last 24 hours and never from before the company began.
-  Work that overlaps counts once. `live[]` says how many of its changes went live without a member's yes (`withoutYes`).
-- `made[]`: `picture` `{path, at, behind}` or null is a screenshot the session handed in with `coding_finish`, found only while a change that still
-  counts has that same head commit and the file is unchanged since; `behind` counts the newer changes it does not show. Read the file like
-  any other in the company folder. `lastSummary` is the session's plain `notice` when it wrote one, else the change's summary.
+  `nobody`, `off`, `used_up`, `no_sign`, `needs_sign_in`, `not_started`, `starting`, `unattended`, `check_in_off`, `new`, `look_failed`, `waits`,
+  `nothing_found`, `between`. `worked` is false only for a company in which no run ever started.
+- `day` `{from, seconds, atWorkSeconds, live[], closed[], strangerCan[], mailsSent, callsMade, serviceActs, browserRuns}`, at most the last 24 hours and never
+  from before the company began. Work that overlaps counts once, and a run's silence is no work, also after somebody stopped it. `live[]` also says what
+  was `opened` to everybody without a new version, what went to the company's `ownHost`, and how many changes went live without a member's yes
+  (`withoutYes`). `strangerCan[]` leaves out what was tried in another version than the one that went live. `serviceActs` counts acts in connected services
+  that were allowed, `browserRuns` the runs that acted on websites. What a command on a machine sent by itself is not known and not in here.
+- `made[].lastSummary` is the session's plain `notice` when it wrote one, else the change's summary.
 
-A client leaves out a row whose `kind` or `state` it does not know. Read it again when a hint comes, and while it is on screen at most every 20 seconds.
+`qorpera_site_turns` keeps, for no client to read, when a website or an app link opened to everybody and when it closed, from this migration on.
+
+A client leaves out an element it cannot read, and a row whose `kind` or `state` it does not know. Read it again when a hint comes, at most every 20 seconds.
 
 ## 3. Realtime
 

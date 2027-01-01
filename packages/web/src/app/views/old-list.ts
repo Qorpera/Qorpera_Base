@@ -4,7 +4,7 @@ import { presentationLocale, t } from "../../ui/preferences.ts";
 import type { CompanyController } from "../company.ts";
 import { companySessionsOf } from "../company-sessions.ts";
 import { type CompanyNames, needLine, needName } from "../company-words.ts";
-import { canDiscard, discardNeeds } from "../old-needs.ts";
+import { canDiscard, type Discard, discardAll, planDiscards } from "../old-needs.ts";
 import { surfacesOf } from "../surfaces-store.ts";
 import { companyNames, sessionFigure, targetHref } from "./session-list.ts";
 
@@ -130,26 +130,42 @@ export class OldList {
 
 	async #discard(chosen: readonly CompanyNeed[], names: CompanyNames): Promise<void> {
 		const store = surfacesOf(this.#company);
-		const only = chosen[0];
-		if (!store || !only || this.#busy) return;
+		if (!store || !chosen.length || this.#busy) return;
+		this.#work(true, []);
+		const { discards, left } = await planDiscards(store, chosen);
+		if (this.#signal.aborted) return;
+		const [only, ...others] = discards;
 		const end = t("What was made is deleted soon afterwards, and then nobody can bring it back.");
-		const agreed = await confirmDialog(
-			chosen.length === 1
-				? `${t("Discard {title}?", { title: needName(only, names) })} ${end}`
-				: `${t("Discard these {count}?", { count: chosen.length })} ${end}`,
-			chosen.length === 1 ? t("Discard") : t("Discard all"),
-			true,
-			undefined,
-			this.#signal,
-			chosen.length === 1 ? undefined : chosen.map((need) => needName(need, names)),
-		);
-		if (!agreed || this.#signal.aborted) return;
-		this.#busy = true;
-		this.#left = [];
+		const goes = ({ need, versions }: Discard) =>
+			versions.length
+				? t("{title}, all {count} versions: {names}", {
+						title: needName(need, names),
+						count: versions.length,
+						names: versions.join(", "),
+					})
+				: needName(need, names);
+		const agreed =
+			only !== undefined &&
+			(await confirmDialog(
+				others.length
+					? `${t("Discard these {count}?", { count: discards.length })} ${end}`
+					: `${t("Discard {title}?", { title: needName(only.need, names) })} ${end}`,
+				others.length ? t("Discard all") : t("Discard"),
+				true,
+				undefined,
+				this.#signal,
+				others.length || only.versions.length ? discards.map(goes) : undefined,
+			));
+		const kept = agreed ? [...left, ...(await discardAll(store, discards))] : only ? [] : left;
+		if (agreed) await companySessionsOf(this.#company)?.refresh();
+		if (this.#signal.aborted) return;
+		this.#work(false, kept);
+		if (document.activeElement === document.body) this.el.querySelector<HTMLElement>("summary")?.focus();
+	}
+
+	#work(busy: boolean, left: readonly CompanyNeed[]): void {
+		this.#busy = busy;
+		this.#left = left;
 		this.#draw();
-		this.#left = await discardNeeds(store, chosen);
-		await companySessionsOf(this.#company)?.refresh();
-		this.#busy = false;
-		if (!this.#signal.aborted) this.#draw();
 	}
 }

@@ -1,0 +1,496 @@
+// @vitest-environment jsdom
+import type { SurfaceSession, SurfaceWorkspace } from "@qorpera/contracts";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { CompanyController } from "../src/app/company.ts";
+import { attachCompanySessions, CompanySessions } from "../src/app/company-sessions.ts";
+import type { CompanyNames } from "../src/app/company-words.ts";
+import { parseRoute, routeHash } from "../src/app/router.ts";
+import { madeState, sentenceWords, sessionState, startedWords } from "../src/app/session-words.ts";
+import { attachSurfaces } from "../src/app/surfaces-store.ts";
+import { OldList } from "../src/app/views/old-list.ts";
+import { SessionList } from "../src/app/views/session-list.ts";
+import { SessionPage, type SessionPageHost } from "../src/app/views/session-page.ts";
+import type { CompanyNeed, CompanySessionsView, CompanyWork } from "../src/cloud/company-sessions.ts";
+import { parseSessionPage, type SessionMade, type SessionPageFacts } from "../src/cloud/session-page.ts";
+import { linkHref } from "../src/ui/dom.ts";
+import { fixture, id, profileA, stubFigureMotion, team, userA } from "./fixtures.ts";
+import {
+	CHANGES,
+	fakeClient,
+	previewFrame,
+	SESSION,
+	SURFACE,
+	session,
+	sessionMessage,
+	storeWith,
+	workspace,
+} from "./surface-fixtures.ts";
+
+const NOW = Date.parse("2027-01-04T12:00:00Z");
+const back = (minutes: number) => new Date(NOW - minutes * 60_000).toISOString();
+const names: CompanyNames = { me: userA.id, agent: () => "Co-Founder", member: () => "Bo" };
+const OTHER = "33333333-3333-4333-8333-333333333334";
+const CHOICE = "55555555-5555-4555-8555-555555555555";
+
+const made = (changes: Partial<SessionMade> = {}): SessionMade => ({
+	changeId: CHANGES[0],
+	title: "Parts with a price",
+	says: "A customer sees what a part costs.",
+	status: "staged",
+	at: back(40),
+	liveAt: null,
+	yes: false,
+	yesBy: null,
+	...changes,
+});
+const facts = (changes: Partial<SessionPageFacts> = {}): SessionPageFacts => ({
+	at: back(0),
+	sessionId: SESSION,
+	surfaceId: SURFACE,
+	surfaceSlug: "website",
+	surfaceTitle: "Website",
+	startedAt: back(170),
+	askedBy: null,
+	work: null,
+	seen: true,
+	ownHost: false,
+	goesLive: "after_yes",
+	made: [],
+	sentence: null,
+	tried: null,
+	...changes,
+});
+const work = (changes: Partial<CompanyWork> = {}) => ({
+	id: SESSION,
+	kind: "session" as const,
+	title: "Spare parts",
+	about: null,
+	doing: "Reads the list",
+	surfaceSlug: "website",
+	surfaceTitle: "Website",
+	sessionId: SESSION,
+	conversationId: null,
+	staffAgentId: null,
+	reason: null,
+	startedAt: back(20),
+	signAt: back(1),
+	askedBy: null,
+	waits: null,
+	alive: true,
+	...changes,
+});
+const sentence = (changes: Partial<NonNullable<SessionPageFacts["sentence"]>> = {}) => ({
+	says: "A stranger can find a price",
+	ended: null,
+	note: null,
+	at: null,
+	current: false,
+	...changes,
+});
+
+const cleanup: (() => void)[] = [];
+beforeEach(() => {
+	vi.useFakeTimers({ now: NOW, toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+	stubFigureMotion();
+	localStorage.clear();
+	localStorage.setItem("qorpera.web.time-zone", "UTC");
+	vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
+});
+afterEach(() => {
+	for (const dispose of cleanup.splice(0).reverse()) dispose();
+	document.body.replaceChildren();
+	history.replaceState(null, "", "/#/");
+	vi.useRealTimers();
+	vi.restoreAllMocks();
+	vi.unstubAllGlobals();
+});
+
+describe("a session in words", () => {
+	it("says who asked for it, and when", () => {
+		expect(startedWords(facts(), names, NOW)).toBe("The company started this today 09:10 AM");
+		expect(startedWords(facts({ askedBy: userA.id }), names, NOW)).toBe("You asked for this today 09:10 AM");
+		expect(startedWords(facts({ askedBy: id(9), startedAt: back(1_500) }), names, NOW)).toBe(
+			"Bo asked for this yesterday 11:00 AM",
+		);
+	});
+
+	it("is at work only while it gives signs", () => {
+		const state = (changes: Partial<SessionPageFacts>, of?: SurfaceSession) =>
+			sessionState(facts(changes), of, names, NOW);
+		expect(state({ work: work() })).toEqual({ tone: "working", says: "Working now", doing: "Reads the list" });
+		expect(state({ work: work({ signAt: back(7) }) })).toEqual({ tone: "quiet", says: "Last sign 7 minutes ago" });
+		expect(
+			state({ work: { ...work({ waits: { for: "start", until: null, userId: null } }), alive: false } }),
+		).toMatchObject({ tone: "quiet", says: "Waits to start" });
+		expect(state({}, session([], { state: "needs_input", question: { text: "A?", options: [] } }))).toMatchObject({
+			tone: "needs",
+			says: "Needs you",
+		});
+		expect(state({ made: [made()] }, session(["staged"]))).toMatchObject({ says: "Waits for your yes" });
+		expect(state({ made: [made()] }, session(["staged"], { approvalBlock: "verification" }))).toMatchObject({
+			tone: "plain",
+			says: "Is being checked",
+		});
+	});
+
+	it("takes a sentence found false for an answer, never for a failure", () => {
+		const answered = facts({
+			sentence: sentence({ ended: "false", note: "Two of 41 did.", at: back(14), current: true }),
+		});
+		for (const state of ["failed", "completed", "discarded"] as const)
+			expect(sessionState(answered, session([], { state }), names, NOW)).toEqual({
+				tone: "plain",
+				says: "Found to be false",
+			});
+		expect(sentenceWords(answered, NOW)).toEqual({
+			says: "A stranger can find a price",
+			result: "Found to be false, 11:46 AM",
+			found: "Two of 41 did.",
+		});
+	});
+
+	it("never lets a try of another version speak for this one", () => {
+		const result = (changes: Partial<SessionPageFacts>) =>
+			sentenceWords(facts({ sentence: sentence(), ...changes }), NOW)?.result;
+		const tried = { saw: "The cart stayed empty.", passed: false, at: back(22), current: true };
+		expect(result({})).toBe("Nobody has tried it yet");
+		expect(result({ tried })).toBe("A stranger tried it, and it does not work yet, 11:38 AM");
+		expect(result({ tried: { ...tried, current: false } })).toBe(
+			"A stranger tried an earlier version, and it did not work, 11:38 AM",
+		);
+		const proven = sentence({ ended: "proven", at: back(22), current: true });
+		expect(result({ sentence: proven })).toBe("A stranger tried it, and it works, 11:38 AM");
+		expect(result({ sentence: { ...proven, current: false } })).toBe(
+			"A stranger tried an earlier version, and it worked, 11:38 AM",
+		);
+	});
+
+	it("calls live only what somebody outside can open", () => {
+		const merged = made({ status: "merged", liveAt: back(20), yes: true });
+		expect(madeState(merged, facts(), NOW)).toBe("Live since 11:40 AM");
+		expect(madeState(merged, facts({ seen: false }), NOW)).toBe("Published, but not open to the public");
+		expect(madeState(merged, facts({ seen: false, ownHost: true }), NOW)).toBe(
+			"Sent to the company's own host 11:40 AM",
+		);
+		expect(madeState({ ...merged, liveAt: null }, facts(), NOW)).toBe("Approved, not live yet");
+		expect(madeState(merged, facts({ goesLive: null }), NOW)).toBe("In use");
+		expect(madeState(made(), facts({ work: work() }), NOW)).toBe("Not finished yet");
+	});
+
+	it("reads the answer, and leaves out a change it cannot read", () => {
+		const answer = { schema: "qorpera.session-page/v1", ...facts({ made: [made()], sentence: sentence() }) };
+		expect(parseSessionPage({ ...answer, made: [...answer.made, { ...made(), title: " " }] })).toEqual(
+			facts({ made: [made()], sentence: sentence() }),
+		);
+		expect(() => parseSessionPage({ ...answer, schema: "other" })).toThrow();
+	});
+
+	it("has an address of its own", () => {
+		const route = { name: "company", profileId: profileA.profileId, section: "session", id: SESSION } as const;
+		expect(routeHash(route)).toBe(`#/c/${profileA.profileId}/session/${SESSION}`);
+		expect(parseRoute(routeHash(route))).toEqual(route);
+	});
+});
+
+async function opened(page: SessionPageFacts, space: SurfaceWorkspace, host: Partial<SessionPageHost> = {}) {
+	const f = fixture();
+	const company = new CompanyController(f.api, profileA, userA.id);
+	company.store.set({ loading: false, team });
+	let now = page;
+	let here = space;
+	const client = fakeClient({
+		getSurfaceWorkspace: vi.fn(async () => here),
+		setPreviewSelection: vi.fn(async () => here.previewState),
+		discardSurfaceSession: vi.fn(async (sessionId: string) => ({
+			...here.activeSessions.find((item) => item.id === sessionId)!,
+			state: "discarded" as const,
+			changes: [],
+		})),
+		discardExploration: vi.fn(async () => undefined),
+	} as Partial<Parameters<typeof fakeClient>[0]>);
+	const store = storeWith(client, { signal: company.signal });
+	await store.load();
+	attachSurfaces(company, store);
+	cleanup.push(() => {
+		store.dispose();
+		company.stop();
+	});
+	const calls = {
+		read: vi.fn(async () => now),
+		live: vi.fn(() => document.createElement("span")),
+		moved: vi.fn(),
+		left: vi.fn(),
+	};
+	const view = new SessionPage(company, store, SESSION, { canWrite: () => true, ...calls, ...host });
+	cleanup.push(() => view.dispose());
+	document.body.append(view.el);
+	for (let turn = 0; turn < 6; turn++) await vi.advanceTimersByTimeAsync(0);
+	return {
+		company,
+		store,
+		client,
+		view,
+		calls,
+		to: (next: SessionPageFacts, space_?: SurfaceWorkspace) => {
+			now = next;
+			if (space_) here = space_;
+		},
+	};
+}
+const text = (selector: string) => document.querySelector(selector)?.textContent ?? null;
+const button = (words: string) =>
+	[...document.querySelectorAll<HTMLButtonElement>(".session-page button")].find((item) =>
+		item.textContent?.includes(words),
+	);
+
+describe("the session's page", () => {
+	it("holds the conversation with its question, and beside it what was made", async () => {
+		const asks = session(["staged"], {
+			title: "Spare parts",
+			state: "needs_input",
+			question: { text: "May the prices be on the page?", options: ["Yes, show them", "No prices"] },
+			messages: [sessionMessage("77777777-7777-4777-8777-777777777771", "session", "I read the list.")],
+		});
+		const { client } = await opened(facts({ made: [made()], sentence: sentence() }), workspace([asks]));
+		expect(text(".session-page-head h1")).toBe("Spare parts");
+		expect(text(".session-page-state")).toBe("Needs you");
+		expect(text(".session-page-started")).toBe("The company started this today 09:10 AM");
+		expect(text(".session-page-talk .surface-message.is-session")).toContain("I read the list.");
+		expect(text(".surface-question-text")).toContain("May the prices be on the page?");
+		expect(document.querySelector<HTMLInputElement>(".surface-drawer-input")!.placeholder).toBe(
+			"Answer, or ask for a change",
+		);
+		expect(text(".session-page-changes li")).toBe(
+			"Parts with a priceWaits for your yesA customer sees what a part costs.",
+		);
+		expect(text(".session-page-sentence")).toContain("Nobody has tried it yet");
+		vi.mocked(client.replySurfaceSession).mockResolvedValue({ ...asks, question: null, state: "running" });
+		button("Yes, show them")!.click();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(vi.mocked(client.replySurfaceSession).mock.calls[0]?.slice(0, 2)).toEqual([SESSION, "Yes, show them"]);
+	});
+
+	it("shows the page itself only when what is built holds this session's work", async () => {
+		const ready = session(["staged"]);
+		const built = (toggledChangeIds: readonly string[]) =>
+			workspace([ready], {
+				previewState: {
+					surfaceId: SURFACE,
+					mode: "single",
+					primary: previewFrame({ toggledChangeIds }),
+					compareFrames: [],
+				},
+			});
+		const first = await opened(facts({ made: [made()] }), built([CHANGES[0], CHANGES[1]]));
+		expect(document.querySelector(".session-page-view")!.classList.contains("is-door")).toBe(true);
+		expect(text(".session-page-caption")).toContain("This version, together with 1 other changes that wait");
+		first.view.dispose();
+		first.view.el.remove();
+		await opened(facts({ made: [made()] }), built([CHANGES[1]]));
+		expect(document.querySelector(".session-page-view")!.classList.contains("is-words")).toBe(true);
+		expect(text(".session-page-view")).toBe("Parts with a priceA customer sees what a part costs.");
+	});
+
+	it("says calmly what was found false, without a word of failure", async () => {
+		const ended = session([], { state: "failed", messages: [] });
+		await opened(
+			facts({ sentence: sentence({ ended: "false", note: "Two of 41 did.", at: back(14), current: true }) }),
+			workspace([ended]),
+		);
+		expect(text(".session-page-state")).toBe("Found to be false");
+		expect(text(".session-page-facts")).toBe(
+			"What it set out to showA stranger can find a priceFound to be false, 11:46 AMTwo of 41 did.",
+		);
+		expect(document.querySelector<HTMLElement>(".session-page")!.dataset.answer).toBe("false");
+	});
+
+	it("goes back to the company once the session is discarded, and lets go of it", async () => {
+		const { calls, client, store } = await opened(facts({ made: [made()] }), workspace([session(["staged"])]));
+		expect(store.state.drawer?.sessionId).toBe(SESSION);
+		const discard = () => document.querySelector<HTMLButtonElement>('[data-act="discard-session-armed"]')!.click();
+		discard();
+		expect(client.discardSurfaceSession).not.toHaveBeenCalled();
+		discard();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(client.discardSurfaceSession).toHaveBeenCalledOnce();
+		expect(calls.left).toHaveBeenCalled();
+	});
+
+	it("shows one of several options as the choice it is, and discards them together", async () => {
+		const option = (sessionId: string, label: string) => ({
+			...session(["staged"]),
+			id: sessionId,
+			title: label,
+			explorationId: CHOICE,
+			explorationVariantLabel: label,
+		});
+		const space = workspace([option(OTHER, "Calm"), option(SESSION, "Loud")], {
+			explorations: [
+				{
+					id: CHOICE,
+					surfaceId: SURFACE,
+					title: "Two front pages",
+					status: "open",
+					chosenSessionId: null,
+					variantSessionIds: [OTHER, SESSION],
+					createdAt: back(90),
+					resolvedAt: null,
+				},
+			],
+		});
+		const { calls, client } = await opened(facts({ made: [made()] }), space);
+		expect(text(".session-page-head h1")).toBe("Two front pages");
+		expect(text(".session-page-state")).toBe("Pick one of 2");
+		expect(document.querySelector('[role="radio"][aria-checked="true"]')?.textContent).toBe("Loud");
+		expect(calls.moved).not.toHaveBeenCalled();
+		button("Discard all 2")!.click();
+		expect(client.discardExploration).not.toHaveBeenCalled();
+		document.querySelector<HTMLButtonElement>('[role="radio"][aria-checked="false"]')!.click();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(calls.moved).toHaveBeenCalledWith(OTHER);
+	});
+
+	it("leads from a stranger's try to what it tries, and says when a session cannot be read", async () => {
+		const first = await opened(facts({ sessionId: OTHER }), workspace([]));
+		expect(first.calls.moved).toHaveBeenCalledWith(OTHER);
+		first.view.dispose();
+		first.view.el.remove();
+		await opened(facts(), workspace([]), { read: async () => Promise.reject(new Error("down")) });
+		expect(text(".session-page-gone")).toBe("This session could not be read. Trying again.");
+	});
+});
+
+describe("what has waited long", () => {
+	const need = (changes: Partial<CompanyNeed> = {}): CompanyNeed => ({
+		kind: "changes",
+		title: "Opening hours",
+		what: "Hours from November",
+		count: 1,
+		surfaceSlug: "website",
+		surfaceTitle: "Website",
+		sessionId: SESSION,
+		conversationId: null,
+		staffAgentId: null,
+		since: back(60 * 24 * 30),
+		...changes,
+	});
+	const choice = workspace(
+		[
+			{ ...session(["staged"]), title: "Hours" },
+			{ ...session(["staged"]), id: OTHER, explorationId: CHOICE, explorationVariantLabel: "Calm" },
+			{ ...session(["staged"]), id: id(77), explorationId: CHOICE, explorationVariantLabel: "Loud" },
+		],
+		{
+			explorations: [
+				{
+					id: CHOICE,
+					surfaceId: SURFACE,
+					title: "Two front pages",
+					status: "open",
+					chosenSessionId: null,
+					variantSessionIds: [OTHER, id(77)],
+					createdAt: back(90),
+					resolvedAt: null,
+				},
+			],
+		},
+	);
+	const pick = need({ kind: "choice", title: "Two front pages", what: null, count: 2, sessionId: OTHER });
+	async function list(needs: readonly CompanyNeed[], space: SurfaceWorkspace) {
+		const { company, client, store, view } = await opened(facts(), space);
+		view.dispose();
+		view.el.remove();
+		const sessions = new CompanySessions(async () => ({}) as CompanySessionsView, company.signal);
+		attachCompanySessions(company, sessions);
+		const old = new OldList(company, company.signal);
+		document.body.append(old.el);
+		old.update(needs, true);
+		old.open();
+		const press = async (name: string) => {
+			[...old.el.querySelectorAll<HTMLButtonElement>("button")]
+				.find((item) => item.getAttribute("aria-label") === name)!
+				.click();
+			for (let turn = 0; turn < 4; turn++) await vi.advanceTimersByTimeAsync(0);
+		};
+		const answer = async (yes: boolean) => {
+			const dialog = document.querySelector(".confirm-dialog")!;
+			const said = dialog.textContent ?? "";
+			dialog.querySelector<HTMLButtonElement>(`.modal-actions button:${yes ? "last" : "first"}-child`)!.click();
+			for (let turn = 0; turn < 6; turn++) await vi.advanceTimersByTimeAsync(0);
+			return said;
+		};
+		return { old, client, store, press, answer };
+	}
+
+	it("names each thing, what it was and since when, and leads to it", async () => {
+		const { old } = await list([need(), pick], choice);
+		expect(old.el.querySelector("summary")?.textContent).toBe("2 have waited more than a week");
+		expect([...old.el.querySelectorAll(".company-old-copy")].map((item) => item.textContent)).toEqual([
+			"Opening hoursHours from November · Website · Dec 5",
+			"Two front pagesPick one of 2 · Website · Dec 5",
+		]);
+		expect(linkHref(old.el.querySelector("a")!)).toBe(`#/c/${profileA.profileId}/session/${SESSION}`);
+	});
+
+	it("says that it is final before it discards, and what goes with it", async () => {
+		const { client, press, answer } = await list([need(), pick], choice);
+		await press("Discard Two front pages");
+		expect(client.discardExploration).not.toHaveBeenCalled();
+		const said = await answer(true);
+		expect(said).toContain(
+			"Discard Two front pages? What was made is deleted soon afterwards, and then nobody can bring it back.",
+		);
+		expect(said).toContain("Two front pages, all 2 versions: Calm, Loud");
+		expect(client.discardExploration).toHaveBeenCalledOnce();
+		expect(client.discardSurfaceSession).not.toHaveBeenCalled();
+	});
+
+	it("discards all in one step, and names what would not go", async () => {
+		const { old, client, press, answer } = await list(
+			[need(), pick, need({ title: "Gone", sessionId: id(88) })],
+			choice,
+		);
+		await press("Discard all");
+		const said = await answer(true);
+		expect(said).toContain("Discard these 2?");
+		expect(said).toContain("Opening hours");
+		expect(client.discardExploration).toHaveBeenCalledOnce();
+		expect(vi.mocked(client.discardSurfaceSession).mock.calls[0]?.[0]).toBe(SESSION);
+		expect(old.el.querySelector('[role="alert"]')?.textContent).toBe("Could not be discarded: Gone");
+	});
+
+	it("does nothing on a no, and offers nothing to somebody who may not", async () => {
+		const { old, client, press, answer } = await list([need()], choice);
+		await press("Discard Opening hours");
+		await answer(false);
+		expect(client.discardSurfaceSession).not.toHaveBeenCalled();
+		expect(document.activeElement).toBe(old.el.querySelector("summary"));
+		old.update([need()], false);
+		expect(old.el.querySelector("button")).toBeNull();
+	});
+
+	it("never offers to discard what is no work of a session", async () => {
+		const { old } = await list(
+			[need({ kind: "publish", sessionId: null }), need({ kind: "card", surfaceSlug: null, sessionId: null })],
+			choice,
+		);
+		expect(old.el.querySelector("button")).toBeNull();
+	});
+});
+
+it("marks the open session in the sidebar", async () => {
+	const { company } = await opened(facts(), workspace([session(["staged"])]));
+	const list = new SessionList(company, vi.fn());
+	const { alive: _alive, ...row } = work();
+	const view = {
+		working: [row, { ...row, id: OTHER, sessionId: OTHER }],
+		waiting: [],
+		needs: [],
+		workingElsewhere: 0,
+	};
+	list.update(view as unknown as CompanySessionsView, NOW, SESSION);
+	expect([...list.el.querySelectorAll(".session-row")].map((item) => item.getAttribute("aria-current"))).toEqual([
+		"page",
+		null,
+	]);
+});

@@ -83,6 +83,7 @@ import {
 	isPrimaryStaffSession,
 	siteAnswer,
 } from "../company.ts";
+import { companySessionsOf } from "../company-sessions.ts";
 import { CompanyWordmarkSlot } from "../company-wordmark.ts";
 import { type CompanyApp, companyConcepts } from "../interface-apps.ts";
 import { interfaceBadge } from "../interface-badge.ts";
@@ -1081,6 +1082,15 @@ function partsFor(company: CompanyController, redraw: () => void): RailParts {
 			},
 			{ signal: company.signal },
 		);
+		add.addEventListener(
+			"click",
+			(event) => {
+				if (!surfacesOf(company)) return;
+				event.preventDefault();
+				openNewInterface(company);
+			},
+			{ signal: company.signal },
+		);
 		searchToggle.addEventListener("click", () => openSearchWindow(company, created.context, searchToggle), {
 			signal: company.signal,
 		});
@@ -1463,7 +1473,10 @@ export function renderRail(container: HTMLElement, company: CompanyController, c
 	// Co-Founder duplicated them, so a surface-first rail folds it (and its grid button) away and skips drawing it.
 	const surfaces = surfacesOf(company);
 	container.classList.toggle("has-surface-rail", surfaces !== undefined);
-	const sessionRail = surfaces ? sessionRailFor(company, () => context.openSettings("ai-subscriptions")) : undefined;
+	const sessionRail =
+		surfaces && !companySessionsOf(company)?.state.missing
+			? sessionRailFor(company, () => context.openSettings("ai-subscriptions"))
+			: undefined;
 	let legacyDrawerData:
 		| {
 				readonly interfacesShown: readonly CompanyInterface[];
@@ -1557,7 +1570,7 @@ export function renderRail(container: HTMLElement, company: CompanyController, c
 	parts.sidebarToggle.hidden = !context.sidebar;
 	parts.sidebarToggle.setAttribute("aria-expanded", String(!context.sidebar?.hidden));
 	parts.sidebarToggle.onclick = context.sidebar?.toggle ?? null;
-	parts.add.hidden = surfaces !== undefined || state.team?.capabilities.write === false;
+	parts.add.hidden = sessionRail !== undefined || state.team?.capabilities.write === false;
 	if (section === "new") parts.add.setAttribute("aria-current", "page");
 	else parts.add.removeAttribute("aria-current");
 
@@ -1666,7 +1679,7 @@ export function renderRail(container: HTMLElement, company: CompanyController, c
 	const surfaceRail = surfaceRailFor(company);
 	const cofounderModel = cofounder ? agentModel(cofounder) : undefined;
 	const cofounderElement =
-		cofounder && cofounderModel && !surfaceRail
+		cofounder && cofounderModel && !sessionRail
 			? row(
 					`#/c/${profileId}`,
 					`#/c/${profileId}`,
@@ -2096,7 +2109,7 @@ export function renderRail(container: HTMLElement, company: CompanyController, c
 		home: section === "home",
 		...(route.name === "company" && route.section === "session" && route.id ? { sessionId: route.id } : {}),
 	});
-	const interfaces = surfaceRail ? interfacesFoldFor(company, surfaceRail, parts.collapsed) : undefined;
+	const interfaces = surfaceRail && sessionRail ? interfacesFoldFor(company, surfaceRail, parts.collapsed) : undefined;
 	const companyAgents = active.filter(
 		(agent) => agent.id !== cofounderId && !foldedAgents[agent.id] && !hidden.has(agent.id),
 	);
@@ -2124,7 +2137,7 @@ export function renderRail(container: HTMLElement, company: CompanyController, c
 		: null;
 	// Collapsed, where section titles hide, a short line parts each group of agents from the
 	// group above it: never under the Co-Founder, never around a section with no one in it.
-	let above = surfaceRail !== undefined || pinnedElements.length > 0;
+	let above = interfaces !== undefined || (surfaceRail ? agentsHub !== null : pinnedElements.length > 0);
 	for (const [element, count] of [
 		...sectionGroups.map(({ group, rows: sectionRows }) => [group.el, sectionRows.length] as const),
 		[parts.unassigned.el, unassignedRows.length] as const,
@@ -2139,7 +2152,9 @@ export function renderRail(container: HTMLElement, company: CompanyController, c
 		...sectionGroups.map(({ group }) => group.el),
 		unassignedRows.length || sectioned ? parts.unassigned.el : null,
 	].filter((element) => element !== null);
-	const reattachedSurfaceRail = interfaces !== undefined && interfaces.el.parentElement !== parts.dock;
+	const reattachedSurfaceRail =
+		surfaceRail !== undefined &&
+		(interfaces ? interfaces.el.parentElement !== parts.dock : surfaceRail.el.parentElement !== parts.list);
 	const reattachedAgentsHub = agentsHub !== null && agentsHub.parentElement !== parts.dock;
 	reconcile(
 		parts.list,
@@ -2147,6 +2162,7 @@ export function renderRail(container: HTMLElement, company: CompanyController, c
 			...listNotices,
 			cofounderElement ? parts.cofounderGroup : null,
 			sessionRail ? sessionRail.el : null,
+			surfaceRail && !interfaces ? surfaceRail.el : null,
 			parts.loading ?? null,
 			...(agentsHub || surfaceRail ? [] : legacyNodes),
 			hiddenCount ? hiddenGroup.el : null,
@@ -2165,7 +2181,7 @@ export function renderRail(container: HTMLElement, company: CompanyController, c
 			parts.dockHover.attached ?? null,
 		].filter((element) => element !== null),
 	);
-	if (interfaces?.shown) surfaceRail?.revealActive();
+	if (!interfaces || interfaces.shown) surfaceRail?.revealActive();
 	if (shouldMeasure) parts.selection.move(parts.list);
 	parts.hover.settle();
 	parts.dockHover.settle();
@@ -2893,6 +2909,7 @@ export async function toggleAutomation(
 	company: CompanyController,
 	store: SurfacesStore,
 	automationId: string,
+	enabled?: boolean,
 ): Promise<void> {
 	const automation = store.state.automations.find((item) => item.id === automationId);
 	if (!automation) return;
@@ -2908,7 +2925,7 @@ export async function toggleAutomation(
 		const question = `${t("Turn on {title}? It runs on your Claude API key.", { title: automation.title })} ${claudeCosts()}`;
 		if (costs && !(await confirmDialog(question, t("Turn on"), false, undefined, company.signal))) return;
 	}
-	await store.toggleAutomation(automationId, !automation.enabled);
+	await store.toggleAutomation(automationId, enabled ?? !automation.enabled);
 }
 
 function automationMenu(company: CompanyController, automationId: string): MenuEntry[] {
@@ -3996,12 +4013,11 @@ function placeContacts(company: CompanyController, changes: readonly MemberConta
 function personWhereIn(company: CompanyController, userId: string): PersonWhere | undefined {
 	const state = company.store.get();
 	const surfaces = surfacesOf(company)?.state.surfaces ?? [];
-	const cofounderId = company.cofounderId();
 	return personWhere(company.profile.profileId, state.here, userId, {
 		surface: (slug) => surfaces.find((surface) => surface.status === "active" && surface.slug.toLowerCase() === slug),
 		agent: (id) => {
 			const agent = state.staff.find((item) => item.id.toLowerCase() === id && item.employmentStatus === "active");
-			return agent ? { id: agent.id, name: agent.displayName, home: agent.id === cofounderId } : undefined;
+			return agent ? { id: agent.id, name: agent.displayName } : undefined;
 		},
 		room: (id) => {
 			const session = state.sessions.find(

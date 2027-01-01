@@ -97,6 +97,29 @@ begin
 	update public.qorpera_surface_sessions set waiting_on_usage_user_id = pg_temp.clp_owner(), waiting_on_usage_until = '2999-01-01T00:00:00Z' where title = 'Prices';
 	v := pg_temp.st_why('used_up', 'all of it waits for a login');
 	perform pg_temp.base_assert((v #>> '{still,until}')::timestamptz = '2999-01-01T00:00:00Z', 'until it is free again: ' || (v -> 'still')::text);
+	declare v_run uuid := extensions.gen_random_uuid(); v_job uuid := extensions.gen_random_uuid(); v_until timestamptz := date_trunc('second', clock_timestamp()) + interval '7 days'; begin
+		update public.qorpera_surface_sessions set state = 'completed', waiting_on_usage_user_id = null, waiting_on_usage_until = null where title = 'Prices';
+		set local session_replication_role = replica;
+		insert into public.qorpera_execution_runs select (jsonb_populate_record(run, jsonb_build_object('id', v_run, 'job_id', v_job, 'source_id', extensions.gen_random_uuid(),
+			'audience_kind', 'company', 'audience_user_id', null))).* from public.qorpera_execution_runs as run where run.profile_id = pg_temp.clp_company() order by run.created_at desc limit 1;
+		insert into public.qorpera_runner_jobs select (jsonb_populate_record(job, jsonb_build_object('id', v_job, 'run_id', v_run, 'client_job_id', extensions.gen_random_uuid(),
+			'status', 'queued', 'started_at', null, 'finished_at', null, 'result', null, 'last_error', null, 'runner_id', null, 'client_lease_id', null, 'lease_token_sha256', null,
+			'lease_expires_at', null, 'terminal_lease_token_sha256', null, 'queued_at', clock_timestamp() - interval '20 minutes', 'dispatch_deferred_until', v_until))).*
+		from public.qorpera_runner_jobs as job join public.qorpera_execution_runs as run on run.job_id = job.id where run.profile_id = pg_temp.clp_company() and job.id <> v_job
+		order by run.created_at desc limit 1;
+		insert into public.qorpera_execution_run_events(run_id, event_type, payload, created_at) values (v_run, 'run_paused',
+			jsonb_build_object('schema', 'qorpera.run-resume/v1', 'pausedFor', 'sign_in_refused', 'resetsAt', v_until), clock_timestamp());
+		set local session_replication_role = origin;
+		v := pg_temp.st_why('needs_sign_in', 'work that waits for a sign-in does not go on by itself');
+		perform pg_temp.base_assert(v #> '{waiting,0,waits}' @> '{"for":"sign_in"}' and not v #> '{waiting,0,waits}' ? 'until' and v #> '{still,until}' = 'null',
+			'so it promises no time: ' || v::text);
+		update public.qorpera_execution_run_events set payload = jsonb_set(payload, '{pausedFor}', '"rate_limited"') where run_id = v_run;
+		v := pg_temp.st_why('used_up', 'while a login that is only full does');
+		perform pg_temp.base_assert((v #>> '{still,until}')::timestamptz = v_until, 'at a time that is known: ' || v::text);
+		set local session_replication_role = replica;
+		delete from public.qorpera_runner_jobs where id = v_job;
+		set local session_replication_role = origin;
+	end;
 	update public.qorpera_surface_sessions set state = 'needs_input', question = '{"text":"Which price?","options":[]}' where title = 'Prices';
 	v := pg_temp.st_why('waits', 'it looked, and a question waits');
 	perform pg_temp.base_assert(v -> 'needs' @> '[{"kind":"question","what":"Which price?"}]', 'for the member: ' || (v -> 'needs')::text);

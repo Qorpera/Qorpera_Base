@@ -20,14 +20,12 @@ begin
 	foreach v_role in array array['anon', 'service_role', 'qorpera_secret_broker'] loop
 		perform pg_temp.base_assert(not has_function_privilege(v_role, 'public.qorpera_read_session_page(uuid)', 'execute'), v_role || ' reads no session page'); end loop;
 	perform pg_temp.base_assert(has_function_privilege('authenticated', 'public.qorpera_read_session_page(uuid)', 'execute'), 'a member does');
-	perform pg_temp.base_assert(not has_function_privilege('authenticated', 'public.qorpera_change_picture(public.qorpera_surfaces,uuid,text)', 'execute'),
-		'and not its parts');
 	perform pg_temp.cs_is(pg_temp.sp(extensions.gen_random_uuid()), '{"refused":"P0002"}', 'an unknown session is refused');
 end $$;
 
 do $$
 declare v_shop uuid := pg_temp.cs_surface('shop', 'live_build', 'code_repo'); v_site uuid := pg_temp.cs_site('wheelhouse', true, now() - interval '9 days');
-	v_mine uuid; v_build uuid; v_stranger uuid; v_first uuid; v_second uuid; v_gone uuid; v_worker uuid := extensions.gen_random_uuid();
+	v_entry uuid; v_mine uuid; v_build uuid; v_stranger uuid; v_first uuid; v_second uuid; v_gone uuid; v_worker uuid := extensions.gen_random_uuid();
 	v_one constant text := repeat('1', 40); v_two constant text := repeat('2', 40); v jsonb;
 begin
 	update public.qorpera_surfaces set repository_key = 'surfaces/shop', site_id = v_site, auto_publish = true where id = v_shop;
@@ -35,8 +33,10 @@ begin
 		'current_activity', 'Draws the parts', 'worker_id', v_worker));
 	v := pg_temp.sp(v_build);
 	perform pg_temp.cs_has(v, jsonb_build_object('schema', 'qorpera.session-page/v1', 'sessionId', v_build, 'surfaceSlug', 'shop', 'askedBy', null,
-		'made', '[]'::jsonb, 'tried', '[]'::jsonb, 'goesLive', 'after_yes', 'seen', true), 'work the company began itself');
-	perform pg_temp.cs_has(v -> 'work', '{"alive":true,"doing":"Draws the parts"}', 'it is at work, in its own words');
+		'made', '[]'::jsonb, 'tried', null, 'sentence', null, 'goesLive', 'after_yes', 'seen', true, 'ownHost', false), 'work the company began itself');
+	perform pg_temp.cs_has(v -> 'work', '{"alive":false,"waits":{"for":"start"}}', 'sent off, not at work yet');
+	perform pg_temp.cs_job(v_build, '{}');
+	perform pg_temp.cs_has(pg_temp.sp(v_build) -> 'work', '{"alive":true,"doing":"Draws the parts"}', 'then it is at work, in its own words');
 	perform pg_temp.cs_is(pg_temp.sp(v_build, 9), '{"refused":"P0002"}', 'nobody outside the company reads it');
 
 	v_mine := pg_temp.cs_session(v_shop, 'Opening hours', 'queued', jsonb_build_object('origin_kind', 'member', 'created_by_user_id', pg_temp.cs_user(1)));
@@ -53,29 +53,41 @@ begin
 	insert into public.qorpera_coding_session_turns select (jsonb_populate_record(null::public.qorpera_coding_session_turns, jsonb_build_object(
 		'worker_id', v_worker, 'sequence', 1, 'input_from', 'dispatch', 'created_at', now(), 'submitted_at', now(),
 		'submission_receipt_id', extensions.gen_random_uuid(), 'narrow', false, 'submission', jsonb_build_object('kind', 'finish', 'headSha', v_two,
-			'notice', 'Nine parts fit in one cart.', 'picture', '.qorpera/pictures/cart.png')))).*;
-	insert into public.qorpera_folder_entries(environment_id, path, kind, version, commit_id, manifest_sha256, file_sha256, bytes, media_type, executable, updated_at)
-	select entry.environment_id, 'code/surfaces/shop/worktrees/' || v_worker || '/.qorpera/pictures/cart.png', 'file', extensions.gen_random_uuid(),
-		entry.commit_id, repeat('a', 64), repeat('b', 64), 2000, 'image/png', false, now()
-	from public.qorpera_folder_entries as entry where entry.environment_id = '92400000-0000-4000-8000-000000000020' and entry.kind = 'file' limit 1;
+			'notice', 'Nine parts fit in one cart.')))).*;
 	set local session_replication_role = origin;
 	v := pg_temp.sp(v_build) -> 'made';
 	perform pg_temp.cs_is(to_jsonb(jsonb_array_length(v)), '2', 'what was thrown away is not what it made');
 	perform pg_temp.cs_has(v -> 0, jsonb_build_object('changeId', v_second, 'says', 'Nine parts fit in one cart.', 'status', 'staged', 'liveAt', null,
-		'yes', false, 'yesBy', null, 'picture', jsonb_build_object('path', 'code/surfaces/shop/worktrees/' || v_worker || '/.qorpera/pictures/cart.png')),
-		'the newest first, in plain words and with its own picture');
-	perform pg_temp.cs_has(v -> 1, jsonb_build_object('changeId', v_first, 'yes', true, 'yesBy', pg_temp.cs_user(1), 'picture', null), 'the older one has no picture of its own');
+		'yes', false, 'yesBy', null), 'the newest first, in plain words');
+	perform pg_temp.cs_has(v -> 1, jsonb_build_object('changeId', v_first, 'yes', true, 'yesBy', pg_temp.cs_user(1)), 'the older one has its yes');
 	perform pg_temp.base_assert((v #>> '{1,liveAt}')::timestamptz = now() - interval '2 hours', 'and says since when it is live: ' || v::text);
 
 	v_stranger := pg_temp.cs_session(v_shop, 'A stranger tries it', 'running', jsonb_build_object('lease_expires_at', clock_timestamp() + interval '5 minutes',
 		'is_internal', true, 'tries_session_id', v_build));
 	perform pg_temp.cs_is(pg_temp.sp(v_stranger) -> 'sessionId', to_jsonb(v_build), 'a stranger''s try leads to what it tries');
-	perform pg_temp.cs_is(pg_temp.sp(v_build) -> 'tried', '[]', 'a try that has not ended says nothing yet');
+	perform pg_temp.cs_is(pg_temp.sp(v_build) -> 'tried', 'null', 'a try that has not ended says nothing yet');
+	v_entry := public.qorpera_to_prove_add(pg_temp.cs_company(), 'list', 'A stranger can fill a cart', 'Two parts lie in it', 'The parts go');
 	set local session_replication_role = replica;
-	update public.qorpera_surface_sessions set state = 'discarded', closed_at = now(), checks_summary = '{"status":"failed","summary":"The cart stayed empty."}'
-	where id = v_stranger;
+	update public.qorpera_surface_sessions set to_prove_id = v_entry where id = v_build;
 	set local session_replication_role = origin;
-	perform pg_temp.cs_has(pg_temp.sp(v_build) -> 'tried', '[{"passed":false,"saw":"The cart stayed empty."}]', 'then it says what the stranger saw');
+	perform pg_temp.cs_is(pg_temp.sp(v_build) -> 'sentence', '{"says":"A stranger can fill a cart","ended":null,"note":null,"at":null,"current":false}', 'what it set out to show is not shown yet');
+	set local session_replication_role = replica;
+	update public.qorpera_surface_sessions set state = 'discarded', closed_at = now(), origin_ref = jsonb_build_object('triesCommit', v_two),
+		checks_summary = '{"status":"failed","summary":"The cart stayed empty.\nFor the drawer: A stranger can empty it"}' where id = v_stranger;
+	set local session_replication_role = origin;
+	perform pg_temp.cs_has(pg_temp.sp(v_build) -> 'tried', '{"passed":false,"saw":"The cart stayed empty.","current":true}', 'then it says what the stranger saw');
+	set local session_replication_role = replica;
+	update public.qorpera_surface_sessions set origin_ref = jsonb_build_object('triesCommit', repeat('9', 40)) where id = v_stranger;
+	set local session_replication_role = origin;
+	perform pg_temp.cs_has(pg_temp.sp(v_build) -> 'tried', '{"current":false}', 'and whether that was this version');
+
+	update public.qorpera_to_prove set place = 'ended', ended_as = 'proven', ended_note = public.qorpera_to_prove_untried('Two parts lay in it.'), ended_at = now(),
+		ended_by_session_id = v_build where id = v_entry;
+	perform pg_temp.cs_has(pg_temp.sp(v_build) -> 'sentence', '{"ended":"proven","note":"Two parts lay in it.","current":false}', 'shown, but in another version than the one that is there');
+	update public.qorpera_to_prove set ended_as = 'false', ended_note = 'Nobody buys two parts at once.', ended_by_session_id = null, ended_at = clock_timestamp() where id = v_entry;
+	perform pg_temp.cs_has(pg_temp.sp(v_build) -> 'sentence', '{"ended":"false","note":"Nobody buys two parts at once.","current":true}', 'what it found false is an answer too');
+	update public.qorpera_to_prove set ended_at = now() - interval '9 days' where id = v_entry;
+	perform pg_temp.cs_is(pg_temp.sp(v_build) -> 'sentence', 'null', 'an answer from before this session is not its own');
 
 	update public.qorpera_surfaces set auto_publish = false where id = v_shop;
 	perform pg_temp.cs_is(pg_temp.sp(v_build) -> 'goesLive', '"after_publish"', 'a yes alone does not publish here');

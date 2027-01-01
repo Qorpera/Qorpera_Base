@@ -1,14 +1,12 @@
-import type { SurfaceSession, SurfaceSummary } from "@qorpera/contracts";
+import type { SurfaceExplorationSet, SurfaceSession, SurfaceSummary } from "@qorpera/contracts";
 import type { SessionMade, SessionPageFacts } from "../../cloud/session-page.ts";
 import { h, icon } from "../../ui/dom.ts";
 import { t } from "../../ui/preferences.ts";
 import type { CompanyController } from "../company.ts";
-import { pictureWords, whenWords } from "../company-words.ts";
 import { surfaceHash } from "../router.ts";
-import { goesLiveWords, madeState, othersShown, sessionState, startedWords } from "../session-words.ts";
-import { isOpenChange, type SurfacesStore } from "../surfaces-store.ts";
+import { goesLiveWords, madeState, othersShown, sentenceWords, sessionState, startedWords } from "../session-words.ts";
+import { isOpenChange, openExplorations, type SurfacesStore } from "../surfaces-store.ts";
 import { fitPage } from "./fit-page.ts";
-import { handedPicture } from "./handed-picture.ts";
 import { companyNames, sessionFigure } from "./session-list.ts";
 import { SurfaceDoorStage } from "./surface-door.ts";
 import { SurfaceReportView } from "./surface-report-view.ts";
@@ -19,7 +17,6 @@ const FIGURE_SIZE = 30;
 
 export interface SessionPageHost {
 	read(signal: AbortSignal): Promise<SessionPageFacts>;
-	image(path: string, signal: AbortSignal): Promise<Blob | null>;
 	live(surface: SurfaceSummary, shown: (shown: boolean) => void, signal: AbortSignal): HTMLElement | undefined;
 	canWrite(): boolean;
 	moved(sessionId: string): void;
@@ -27,7 +24,7 @@ export interface SessionPageHost {
 	navigation?: { readonly open: () => boolean; readonly toggle: () => void };
 }
 
-type Shows = "door" | "report" | "live" | "picture" | "words" | "none";
+type Shows = "door" | "report" | "live" | "words" | "none";
 
 export class SessionPage {
 	readonly sessionId: string;
@@ -150,7 +147,14 @@ export class SessionPage {
 		if (store.state.mode === "report") store.setMode("preview");
 		await store.openSurface(page.surfaceSlug);
 		if (this.#abort.signal.aborted) return;
-		if (store.session(page.sessionId)) store.openDrawer(page.surfaceId, page.sessionId);
+		const session = store.session(page.sessionId);
+		const choice = this.#choice(session);
+		if (choice) {
+			if (store.pickedVariant(choice) !== page.sessionId)
+				await store.pickVariant(page.surfaceId, choice.id, page.sessionId);
+			if (this.#abort.signal.aborted) return;
+			store.openExplorationDrawer(page.surfaceId, choice.id);
+		} else if (session) store.openDrawer(page.surfaceId, page.sessionId);
 		this.#opened = true;
 	}
 
@@ -158,12 +162,22 @@ export class SessionPage {
 		return this.#page ? this.#store.session(this.#page.sessionId) : undefined;
 	}
 
+	#choice(session: SurfaceSession | undefined): SurfaceExplorationSet | undefined {
+		if (!session?.explorationId) return undefined;
+		return openExplorations(this.#store.workspace(session.surfaceId)).find(
+			(item) => item.id === session.explorationId,
+		);
+	}
+
 	update(): void {
 		if (this.#abort.signal.aborted) return;
 		const page = this.#page;
 		const session = this.#session();
-		if (this.#opened && page && session && this.#store.state.drawer?.sessionId !== page.sessionId) {
-			this.#host.left();
+		const drawer = this.#store.state.drawer;
+		if (this.#opened && page && session && drawer?.sessionId !== page.sessionId) {
+			if (drawer?.explorationId && drawer.explorationId === session.explorationId)
+				this.#host.moved(drawer.sessionId);
+			else this.#host.left();
 			return;
 		}
 		const surface = page && this.#store.state.surfaces.find((item) => item.id === page.surfaceId);
@@ -198,8 +212,12 @@ export class SessionPage {
 	#drawHead(page: SessionPageFacts | undefined, session: SurfaceSession | undefined): void {
 		const names = companyNames(this.#company);
 		const now = Date.now();
-		const title = session?.title ?? page?.work?.title ?? page?.surfaceTitle ?? t("A session");
-		const state = page && sessionState(page, session, names, now);
+		const choice = this.#choice(session);
+		const title = choice?.title ?? session?.title ?? page?.work?.title ?? page?.surfaceTitle ?? t("A session");
+		const state =
+			choice && !page?.work
+				? { tone: "needs" as const, says: t("Pick one of {count}", { count: choice.variantSessionIds.length }) }
+				: page && sessionState(page, session, names, now);
 		const started = page && startedWords(page, names, now);
 		const alive = state?.tone === "working";
 		this.#draw(this.#head, [title, state, started, this.#host.navigation?.open()], () => [
@@ -252,7 +270,6 @@ export class SessionPage {
 		const others = session && frame ? othersShown(session, frame.toggledChangeIds) : undefined;
 		const open = session?.changes.some(isOpenChange) ?? false;
 		const last = page.made.find((made) => made.status !== "reverted");
-		const pictured = page.made.find((made) => made.picture && made.status !== "reverted");
 		const shows: Shows =
 			surface && state.mode === "report" && state.activeReportSlug
 				? "report"
@@ -260,16 +277,10 @@ export class SessionPage {
 					? "door"
 					: !open && page.seen && last?.liveAt
 						? "live"
-						: pictured
-							? "picture"
-							: last
-								? "words"
-								: "none";
-		const key = JSON.stringify([
-			shows,
-			shows === "picture" ? pictured?.picture : null,
-			shows === "words" ? [last?.title, last?.says] : null,
-		]);
+						: last
+							? "words"
+							: "none";
+		const key = JSON.stringify([shows, shows === "words" ? [last?.title, last?.says] : null]);
 		this.#view.hidden = shows === "none";
 		if (this.#shown?.key !== key) {
 			this.#shown?.stop.abort();
@@ -277,7 +288,7 @@ export class SessionPage {
 			this.#shown = { key, stop };
 			this.#view.className = `session-page-view company-thing-view is-${shows}`;
 			this.#view.replaceChildren();
-			this.#build(shows, page, last, pictured, surface, stop.signal);
+			this.#build(shows, last, surface, stop.signal);
 		}
 		if (shows === "door" && frame) this.#door.sync(frame, page.surfaceTitle);
 		this.#shown?.report?.update();
@@ -311,14 +322,7 @@ export class SessionPage {
 		]);
 	}
 
-	#build(
-		shows: Shows,
-		page: SessionPageFacts,
-		last: SessionMade | undefined,
-		pictured: SessionMade | undefined,
-		surface: SurfaceSummary | undefined,
-		signal: AbortSignal,
-	): void {
+	#build(shows: Shows, last: SessionMade | undefined, surface: SurfaceSummary | undefined, signal: AbortSignal): void {
 		const view = this.#view;
 		const words = last
 			? h(
@@ -341,23 +345,15 @@ export class SessionPage {
 			const live = this.#host.live(surface, (shown) => view.classList.toggle("is-pictured", shown), signal);
 			if (words) view.append(words);
 			if (live) view.append(live);
-		} else {
-			if (words) view.append(words);
-			if (shows === "picture" && pictured?.picture)
-				void handedPicture(
-					view,
-					this.#host.image(pictured.picture.path, signal),
-					pictureWords({ ...pictured.picture, behind: page.made.indexOf(pictured) }, Date.now()),
-					signal,
-				);
-		}
+		} else if (words) view.append(words);
 	}
 
 	#drawFacts(page: SessionPageFacts, session: SurfaceSession | undefined): void {
 		const now = Date.now();
 		const names = companyNames(this.#company);
+		this.el.dataset.answer = page.sentence?.ended ?? "";
 		const goes = goesLiveWords(page);
-		const tried = page.tried[0];
+		const sentence = sentenceWords(page, now);
 		const checks = session?.checksSummary;
 		const row = (label: string, value: string, note?: string | null) =>
 			h("div", null, h("dt", null, label), h("dd", null, value, note ? h("small", null, note) : null));
@@ -366,57 +362,56 @@ export class SessionPage {
 			state: madeState(item, page, now),
 			by: item.yes && item.yesBy ? (item.yesBy === names.me ? t("you said yes") : names.member(item.yesBy)) : null,
 		}));
-		this.#draw(
-			this.#facts,
-			[made, goes, tried && [tried, whenWords(tried.at, now)], checks?.status, checks?.summary, page.work?.alive],
-			() => [
-				made.length
-					? h(
-							"ul",
-							{ class: "session-page-changes" },
-							made.map((item) =>
+		this.#draw(this.#facts, [made, goes, sentence, checks?.status, checks?.summary, page.work?.alive], () => [
+			sentence
+				? h(
+						"section",
+						{ class: `session-page-sentence${page.sentence?.ended ? " is-answered" : ""}` },
+						h("h3", null, t("What it set out to show")),
+						h("strong", null, sentence.says),
+						h("p", { class: "session-page-result" }, sentence.result),
+						sentence.found ? h("p", null, sentence.found) : null,
+					)
+				: null,
+			made.length
+				? h(
+						"ul",
+						{ class: "session-page-changes" },
+						made.map((item) =>
+							h(
+								"li",
+								null,
+								h("strong", null, item.title),
 								h(
-									"li",
-									null,
-									h("strong", null, item.title),
-									h(
-										"span",
-										{ class: "session-page-change-state" },
-										[item.state, item.by].filter(Boolean).join(", "),
-									),
-									item.says ? h("p", null, item.says) : null,
+									"span",
+									{ class: "session-page-change-state" },
+									[item.state, item.by].filter(Boolean).join(", "),
 								),
+								item.says ? h("p", null, item.says) : null,
 							),
-						)
+						),
+					)
+				: page.sentence?.ended
+					? null
 					: h(
 							"p",
 							{ class: "session-page-nothing" },
 							page.work ? t("Nothing yet. What it hands in shows here.") : t("It handed in nothing."),
 						),
-				goes || tried || checks?.status === "passed" || checks?.status === "failed"
-					? h(
-							"dl",
-							null,
-							goes ? row(t("Goes live"), goes) : null,
-							tried
-								? row(
-										tried.current ? t("A stranger tried it") : t("A stranger tried an earlier version"),
-										tried.passed
-											? t("It works, {time}", { time: whenWords(tried.at, now) })
-											: t("It did not work, {time}", { time: whenWords(tried.at, now) }),
-										tried.saw,
-									)
-								: null,
-							checks?.status === "passed" || checks?.status === "failed"
-								? row(
-										t("Checked by the session itself"),
-										checks.status === "passed" ? t("Passed") : t("Failed"),
-										checks.summary,
-									)
-								: null,
-						)
-					: null,
-			],
-		);
+			goes || checks?.status === "passed" || checks?.status === "failed"
+				? h(
+						"dl",
+						null,
+						goes ? row(t("Goes live"), goes) : null,
+						checks?.status === "passed" || checks?.status === "failed"
+							? row(
+									t("Checked by the session itself"),
+									checks.status === "passed" ? t("Passed") : t("Failed"),
+									checks.summary,
+								)
+							: null,
+					)
+				: null,
+		]);
 	}
 }

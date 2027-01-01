@@ -1095,6 +1095,9 @@ export class SurfaceSessionDrawer {
 				}
 			}
 		}
+		if (this.#ownPage)
+			for (const [path, { change, item }] of open)
+				if (change.kind === "git_range" && item.kind === "html") open.delete(path);
 		const value = { open: [...open.values()], claimedPaths };
 		this.#deliverables = { deps, value };
 		return value;
@@ -1491,6 +1494,7 @@ export class SurfaceSessionDrawer {
 		const ownedNotes = resolvedSurface
 			? reportsOwnedBy(state, resolvedSurface.id, { kind: "exploration", id: exploration.id })
 			: [];
+		const dropArmed = this.#armedApprove === `discard-exploration:${exploration.id}`;
 		const busy = Boolean(state.busy[`exploration:${exploration.id}`]);
 		const deps: readonly unknown[] = [
 			"focused-exploration",
@@ -1511,7 +1515,7 @@ export class SurfaceSessionDrawer {
 		this.#syncUsage(picked);
 		this.#focusedHeadDeps = undefined;
 		this.#focusedTailDeps = undefined;
-		this.#input.placeholder = closedByClaude(picked) ?? t("Steer this session…");
+		this.#input.placeholder = closedByClaude(picked) ?? this.#ownPage?.().ask ?? t("Steer this session…");
 		this.#input.setAttribute("aria-label", this.#input.placeholder);
 		this.#send.setAttribute("aria-label", t("Send"));
 
@@ -1596,9 +1600,12 @@ export class SurfaceSessionDrawer {
 												class: "surface-change-btn is-muted",
 												disabled: busy,
 												"data-act": "discard-exploration",
+												...(dropArmed ? { "data-armed": "true" } : {}),
 												"data-exploration": exploration.id,
 											},
-											t("Discard"),
+											this.#ownPage
+												? approveLabel(t("Discard all {count}", { count: variants.length }), dropArmed)
+												: t("Discard"),
 										),
 									)
 								: null,
@@ -2409,7 +2416,8 @@ export class SurfaceSessionDrawer {
 			case "discard-exploration": {
 				const workspace = store.workspace(surfaceId);
 				const set = workspace?.explorations.find((item) => item.id === exploration);
-				if (set) void store.discardExploration(set);
+				if (!set || (this.#ownPage && !this.#confirmOrArm(`discard-exploration:${set.id}`))) return;
+				void store.discardExploration(set);
 				return;
 			}
 			case "pick-option":

@@ -53,7 +53,7 @@
 	height: auto; padding: 17px 18px 18px; font-size: 13.5px; -webkit-mask-image: none; mask-image: none;
 }
 .session-page-view .company-thing-words strong { font-size: 15px; }
-.session-page-view.is-picture:not(.is-pictured), .session-page-view.is-live:not(.is-pictured) { aspect-ratio: auto; }
+.session-page-view.is-live:not(.is-pictured) { aspect-ratio: auto; }
 .session-page-view.is-door .site-picture { opacity: 1; pointer-events: auto; }
 .session-page-view.is-door .surface-door-stage { height: 100%; }
 .session-page-view.is-report { aspect-ratio: auto; height: 62vh; overflow: auto; }
@@ -68,6 +68,12 @@
 .session-page-changes strong { font-size: 13.5px; font-weight: 620; line-height: 18px; overflow-wrap: anywhere; }
 .session-page-change-state { color: var(--text-muted); font-size: 12px; line-height: 18px; text-align: right; }
 .session-page-changes p { grid-column: 1 / -1; max-width: 62ch; color: var(--text-muted); font-size: 12.5px; line-height: 17.5px; overflow-wrap: anywhere; }
+.session-page-sentence { display: grid; gap: 3px; padding: 13px 15px 14px; border: 1px solid var(--border); border-radius: 14px; background: var(--bg); }
+.session-page-sentence h3 { margin: 0; color: var(--text-muted); font-size: 12px; font-weight: 500; line-height: 16px; }
+.session-page-sentence strong { font-size: 14px; font-weight: 660; line-height: 19px; overflow-wrap: anywhere; }
+.session-page-sentence p { color: var(--text-muted); font-size: 13px; line-height: 18px; overflow-wrap: anywhere; }
+.session-page-sentence .session-page-result { margin-top: 4px; color: var(--text); font-weight: 560; }
+.session-page[data-answer="false"] .surface-failed { display: none; }
 .session-page-nothing { color: var(--text-muted); font-size: 13.5px; }
 .session-page-facts dl { display: grid; gap: 9px; padding-top: 12px; border-top: 1px solid var(--border); }
 .session-page-facts dl > div { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr); gap: 14px; font-size: 13px; line-height: 18px; }
@@ -94,7 +100,7 @@
 	.session-page .surface-answer { min-height: 42px; font-size: 15px; }
 	.session-page .surface-drawer-input { font-size: 16px; }
 	.session-page-made { padding: 16px 14px 24px; }
-	.session-page-made h2, .session-page-changes strong { font-size: 15.5px; line-height: 21px; }
-	.session-page-changes p, .session-page-facts dl > div, .session-page-caption, .session-page-change-state { font-size: 14px; line-height: 20px; }
+	.session-page-made h2, .session-page-changes strong, .session-page-sentence strong { font-size: 15.5px; line-height: 21px; }
+	.session-page-changes p, .session-page-sentence :is(h3, p), .session-page-facts dl > div, .session-page-caption, .session-page-change-state { font-size: 14px; line-height: 20px; }
 	.session-page-facts dd small { font-size: 13.5px; line-height: 19px; }
 }

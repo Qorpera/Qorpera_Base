@@ -40,6 +40,7 @@ export function sessionState(
 	if (session && isVerifyingSession(session)) return { tone: "plain", says: t("A stranger is trying it") };
 	if (session?.question || session?.state === "needs_input") return { tone: "needs", says: t("Needs you") };
 	if (work) return { tone: "quiet", says: workLine(work, names, now) };
+	if (facts.sentence?.ended === "false") return { tone: "plain", says: t("Found to be false") };
 	if (session?.state === "failed") return { tone: "failed", says: t("Failed") };
 	if (session?.state === "discarded") return { tone: "plain", says: t("Discarded") };
 	if (facts.made.some((made) => made.status === "conflicted"))
@@ -64,6 +65,7 @@ export function madeState(made: SessionMade, facts: SessionPageFacts, now: numbe
 		case "merged":
 			if (facts.goesLive === null) return t("In use");
 			if (!made.liveAt) return t("Approved, not live yet");
+			if (facts.ownHost) return t("Sent to the company's own host {time}", { time: whenWords(made.liveAt, now) });
 			return facts.seen
 				? t("Live since {time}", { time: whenWords(made.liveAt, now) })
 				: t("Published, but not open to the public");
@@ -82,6 +84,46 @@ export function goesLiveWords(facts: SessionPageFacts): string | undefined {
 		default:
 			return undefined;
 	}
+}
+
+export interface SentenceWords {
+	readonly says: string;
+	readonly result: string;
+	readonly found?: string;
+}
+
+export function sentenceWords(facts: SessionPageFacts, now: number): SentenceWords | undefined {
+	const { sentence, tried } = facts;
+	if (!sentence) return undefined;
+	const at = (iso: string | null, words: string) => (iso ? `${words}, ${whenWords(iso, now)}` : words);
+	const found = (words: string | null) => (words ? { found: words } : {});
+	if (sentence.ended === "false")
+		return { says: sentence.says, result: at(sentence.at, t("Found to be false")), ...found(sentence.note) };
+	if (sentence.ended === "owner")
+		return { says: sentence.says, result: t("Waits for the owner"), ...found(sentence.note) };
+	if (sentence.ended === "proven")
+		return {
+			says: sentence.says,
+			result: at(
+				sentence.at,
+				sentence.current
+					? t("A stranger tried it, and it works")
+					: t("A stranger tried an earlier version, and it worked"),
+			),
+			...found(sentence.note),
+		};
+	if (tried && !tried.passed)
+		return {
+			says: sentence.says,
+			result: at(
+				tried.at,
+				tried.current
+					? t("A stranger tried it, and it does not work yet")
+					: t("A stranger tried an earlier version, and it did not work"),
+			),
+			...found(tried.saw),
+		};
+	return { says: sentence.says, result: t("Nobody has tried it yet") };
 }
 
 export function othersShown(session: SurfaceSession, shownChangeIds: readonly string[]): number | undefined {

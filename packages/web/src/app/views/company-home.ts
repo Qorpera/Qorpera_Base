@@ -10,7 +10,6 @@ import {
 	dayWords,
 	hasWaitedLong,
 	loginWords,
-	pictureWords,
 	type StillWords,
 	stateWords,
 	stillWords,
@@ -23,7 +22,6 @@ import {
 import { navigate, siteHash, surfaceHash } from "../router.ts";
 import { surfaceLookOf } from "../surface-kinds.ts";
 import { surfaceBySlug, surfacesOf } from "../surfaces-store.ts";
-import { handedPicture } from "./handed-picture.ts";
 import { OldList } from "./old-list.ts";
 import { companyNames, openTarget, SessionList, sessionFigure } from "./session-list.ts";
 
@@ -38,7 +36,6 @@ export interface CompanyHomeHost {
 	send(text: string, signal: AbortSignal): Promise<string>;
 	pictured(thing: CompanyThing): boolean;
 	picture(thing: CompanyThing, shown: (shown: boolean) => void, signal: AbortSignal): HTMLElement;
-	image(path: string, signal: AbortSignal): Promise<Blob | null>;
 	openLogins(): void;
 	turnCheckInOn(): void;
 	newInterface?: () => void;
@@ -70,9 +67,28 @@ export function openOldNeeds(company: CompanyController): void {
 }
 
 interface Card {
-	readonly shown: string;
 	readonly el: HTMLElement;
-	readonly stop: AbortController;
+	readonly view: HTMLElement;
+	readonly words: HTMLElement;
+	readonly foot: HTMLElement;
+	shown: string;
+	site: string | undefined;
+	stop: AbortController;
+}
+
+function place(grid: HTMLElement, cards: readonly Card[]): void {
+	const wanted = new Set<Element>(cards.map((card) => card.el));
+	for (const child of [...grid.children]) if (!wanted.has(child)) child.remove();
+	const framed = new Set<Element>(cards.filter((card) => card.site).map((card) => card.el));
+	cards.forEach(({ el }, index) => {
+		let there = grid.children[index];
+		// WHY: moving a live frame loads its page again, so the other cards move around it.
+		while (there && there !== el && framed.has(el) && el.parentElement === grid && !framed.has(there)) {
+			grid.append(there);
+			there = grid.children[index];
+		}
+		if (there !== el) grid.insertBefore(el, there ?? null);
+	});
 }
 
 export class CompanyHome {
@@ -104,6 +120,7 @@ export class CompanyHome {
 	#sending = false;
 	#drawn = new Map<string, string>();
 	#loginStill = false;
+	#writable = false;
 
 	constructor(company: CompanyController, host: CompanyHomeHost) {
 		this.#company = company;
@@ -171,6 +188,7 @@ export class CompanyHome {
 		const sessions = companySessionsOf(company);
 		sessions?.store.subscribe(() => this.update());
 		this.#tick = setInterval(() => this.update(), TICK_MS);
+		window.addEventListener("resize", () => this.update(), { signal: this.#lifetime.signal });
 		open.set(company, this);
 		this.update();
 		if (asked.delete(company)) queueMicrotask(() => this.ask());
@@ -204,6 +222,7 @@ export class CompanyHome {
 		const now = Date.now();
 		const { view, failed } = companySessionsOf(this.#company)?.state ?? { failed: false };
 		const writable = this.#company.store.get().team?.capabilities.write !== false;
+		this.#writable = writable;
 		this.#input.disabled = !writable || this.#sending;
 		this.#redraw("stale", this.#stale, [failed, view?.at], () =>
 			failed
@@ -248,7 +267,7 @@ export class CompanyHome {
 		const line = [
 			!view ? "" : !aim ? t("It has not written what it is trying to do.") : aim.line,
 			old ? t("Written {time}.", { time: whenWords(aim.at, now) }) : "",
-			view?.working.length ? atWorkWords(view) : "",
+			view && view.working.length + view.workingElsewhere > 0 ? atWorkWords(view) : "",
 		]
 			.filter(Boolean)
 			.join(" ");
@@ -263,7 +282,7 @@ export class CompanyHome {
 		this.#loginStill = Boolean(
 			view?.still && ["refused", "signed_out", "used_up", "none"].includes(view.still.why) && view.checkIn,
 		);
-		this.#redraw("still", this.#still, [words, login, this.#loginStill], () => {
+		this.#redraw("still", this.#still, [words, login, this.#loginStill, this.#writable], () => {
 			if (words)
 				return [
 					h("h2", null, words.title),
@@ -297,7 +316,7 @@ export class CompanyHome {
 			case "logins":
 				return button(t("See your logins"), () => this.#host.openLogins());
 			case "check-in":
-				return button(t("Switch its check-in on"), () => this.#host.turnCheckInOn());
+				return this.#writable ? button(t("Switch its check-in on"), () => this.#host.turnCheckInOn()) : null;
 			case "needs":
 				return button(t("See what waits for you"), () => {
 					const first = companySessionsOf(this.#company)?.state.view?.needs[0];
@@ -492,19 +511,13 @@ export class CompanyHome {
 				.slice(0, PICTURES)
 				.map((thing) => thing.id),
 		);
-		const wanted = new Map<string, HTMLElement>();
-		for (const thing of shown) wanted.set(thing.id, this.#card(thing, pictured.has(thing.id), now));
+		const cards = shown.map((thing) => this.#card(thing, pictured.has(thing.id), now));
 		for (const [id, card] of this.#cards)
 			if (!made.some((thing) => thing.id === id)) {
 				card.stop.abort();
 				this.#cards.delete(id);
 			}
-		const elements = [...wanted.values()];
-		for (const child of [...this.#grid.children]) if (!elements.includes(child as HTMLElement)) child.remove();
-		elements.forEach((element, index) => {
-			if (this.#grid.children[index] !== element)
-				this.#grid.insertBefore(element, this.#grid.children[index] ?? null);
-		});
+		place(this.#grid, cards);
 		this.#redraw("more", this.#more, [view !== undefined, listed.length, shown.length], () =>
 			view && !listed.length
 				? [h("p", null, t("Nothing yet. What the company makes stands here once there is something to see."))]
@@ -529,7 +542,7 @@ export class CompanyHome {
 		return inbox ? surfaceHash(profileId, inbox.slug) : undefined;
 	}
 
-	#card(thing: CompanyThing, pictured: boolean, now: number): HTMLElement {
+	#card(thing: CompanyThing, pictured: boolean, now: number): Card {
 		const href = this.#hrefOf(thing);
 		const line = thingLine(thing, now);
 		const known = surfacesOf(this.#company);
@@ -537,57 +550,36 @@ export class CompanyHome {
 			thing.kind === "interface" && known
 				? (surfaceBySlug(known.state, thing.slug)?.title ?? thing.title)
 				: thing.title;
-		const fixed = JSON.stringify([presentationLocale(), thing, title, pictured, href]);
-		const kept = this.#cards.get(thing.id);
-		if (kept?.shown === fixed) {
-			const shownLine = kept.el.querySelector(".company-thing-line-words");
+		const card = this.#blankCard(thing.id, href);
+		const shown = JSON.stringify([presentationLocale(), thing, title, href]);
+		if (card.shown === shown) {
+			const shownLine = card.foot.querySelector(".company-thing-line-words");
 			if (shownLine && shownLine.textContent !== line) shownLine.textContent = line;
-			return kept.el;
-		}
-		kept?.stop.abort();
-		const stop = new AbortController();
-		const words = h(
-			"span",
-			{ class: "company-thing-words" },
-			thing.kind === "mail" || !thing.lastTitle ? null : h("strong", null, thing.lastTitle),
-			thing.lastSummary && thing.lastSummary !== thing.lastTitle ? h("span", null, thing.lastSummary) : null,
-		);
-		const view = h("span", { class: "company-thing-view" }, words);
-		if (pictured)
-			view.append(this.#host.picture(thing, (shown) => view.classList.toggle("is-pictured", shown), stop.signal));
-		else if (thing.picture)
-			void handedPicture(
-				view,
-				this.#host.image(thing.picture.path, stop.signal),
-				pictureWords(thing.picture, now),
-				stop.signal,
+		} else {
+			card.shown = shown;
+			if (href) {
+				card.el.setAttribute("href", href);
+				if (!href.startsWith("#")) {
+					card.el.setAttribute("target", "_blank");
+					card.el.setAttribute("rel", "noopener noreferrer");
+				}
+			}
+			card.words.replaceChildren(
+				...[
+					thing.kind === "mail" || !thing.lastTitle ? null : h("strong", null, thing.lastTitle),
+					thing.lastSummary && thing.lastSummary !== thing.lastTitle ? h("span", null, thing.lastSummary) : null,
+				].filter((part) => part !== null),
 			);
-		const made =
-			thing.sessionId || thing.staffAgentId
-				? sessionFigure(
-						this.#company,
-						{ id: thing.sessionId ?? thing.id, staffAgentId: thing.staffAgentId },
-						false,
-						20,
-					)
-				: null;
-		const el = h(
-			href ? "a" : "div",
-			{
-				class: "company-thing",
-				"data-thing": thing.id,
-				...(href
-					? {
-							href,
-							draggable: "false",
-							...(href.startsWith("#") ? {} : { target: "_blank", rel: "noopener noreferrer" }),
-						}
-					: {}),
-			},
-			view,
-			h(
-				"span",
-				{ class: "company-thing-foot" },
+			const made =
+				thing.sessionId || thing.staffAgentId
+					? sessionFigure(
+							this.#company,
+							{ id: thing.sessionId ?? thing.id, staffAgentId: thing.staffAgentId },
+							false,
+							20,
+						)
+					: null;
+			card.foot.replaceChildren(
 				h(
 					"span",
 					{ class: "company-thing-name" },
@@ -595,11 +587,38 @@ export class CompanyHome {
 					h("span", { class: `company-thing-state is-${thing.state}` }, stateWords(thing.state)),
 				),
 				h("span", { class: "company-thing-line" }, made, h("span", { class: "company-thing-line-words" }, line)),
-			),
+			);
+		}
+		const site = pictured ? thing.site?.id : undefined;
+		if (card.site !== site) {
+			card.stop.abort();
+			card.stop = new AbortController();
+			card.site = site;
+			card.view.classList.remove("is-pictured");
+			card.view.replaceChildren(card.words);
+			if (site)
+				card.view.append(
+					this.#host.picture(thing, (seen) => card.view.classList.toggle("is-pictured", seen), card.stop.signal),
+				);
+		}
+		return card;
+	}
+
+	#blankCard(id: string, href: string | undefined): Card {
+		const kept = this.#cards.get(id);
+		if (kept && kept.el.hasAttribute("href") === (href !== undefined)) return kept;
+		kept?.stop.abort();
+		const words = h("span", { class: "company-thing-words" });
+		const view = h("span", { class: "company-thing-view" }, words);
+		const foot = h("span", { class: "company-thing-foot" });
+		const el = h(
+			href ? "a" : "div",
+			{ class: "company-thing", "data-thing": id, ...(href ? { href, draggable: "false" } : {}) },
+			view,
+			foot,
 		);
-		const focused = kept !== undefined && document.activeElement === kept.el;
-		this.#cards.set(thing.id, { shown: fixed, el, stop });
-		if (focused) queueMicrotask(() => el.isConnected && el.focus({ preventScroll: true }));
-		return el;
+		const card = { el, view, words, foot, shown: "", site: undefined, stop: new AbortController() };
+		this.#cards.set(id, card);
+		return card;
 	}
 }

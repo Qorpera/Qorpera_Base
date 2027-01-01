@@ -81,8 +81,36 @@ begin
 	set local session_replication_role = replica;
 	update public.qorpera_runner_assignments set accepted_at = statement_timestamp() - p_from, finished_at = statement_timestamp() - p_to,
 		created_at = statement_timestamp() - p_from where run_id = p_run;
-	update public.qorpera_runner_jobs set finished_at = statement_timestamp() - p_to where run_id = p_run;
+	update public.qorpera_runner_jobs set finished_at = statement_timestamp() - p_to, started_at = statement_timestamp() - p_from where run_id = p_run;
+	update public.qorpera_execution_runs set created_at = statement_timestamp() - p_from where id = p_run;
 	set local session_replication_role = origin;
+	perform pg_temp.cs_sign(p_run, statement_timestamp() - p_to - interval '5 minutes');
+end $$;
+create function pg_temp.cs_sign(p_run uuid, p_at timestamptz) returns void language plpgsql as $$
+begin
+	set local session_replication_role = replica;
+	insert into public.qorpera_runtime_observations(run_id, attempt_id, phase, operation, observed_at, ingested_at, observation)
+	values (p_run, extensions.gen_random_uuid(), 'start', 'company_read', p_at, p_at, '{}');
+	set local session_replication_role = origin;
+end $$;
+create function pg_temp.cs_job(p_session uuid, p_job jsonb, p_sign interval default interval '1 minute') returns uuid language plpgsql as $$
+declare v_run uuid := extensions.gen_random_uuid(); v_job uuid := extensions.gen_random_uuid(); v_base uuid := (current_setting('qorpera_test.base_binding')::jsonb ->> 'runId')::uuid;
+begin
+	set local session_replication_role = replica;
+	insert into public.qorpera_execution_runs select (jsonb_populate_record(run, jsonb_build_object('id', v_run, 'job_id', v_job, 'source_kind', 'wake',
+		'source_id', extensions.gen_random_uuid(), 'session_id', null, 'audience_kind', 'company', 'audience_user_id', null, 'created_at', statement_timestamp() - interval '5 minutes'))).*
+	from public.qorpera_execution_runs as run where run.id = v_base;
+	insert into public.qorpera_runner_jobs select (jsonb_populate_record(job, jsonb_build_object('id', v_job, 'run_id', v_run, 'client_job_id', extensions.gen_random_uuid(),
+		'client_lease_id', extensions.gen_random_uuid(), 'started_at', statement_timestamp() - interval '5 minutes', 'lease_expires_at', clock_timestamp() + interval '2 minutes') || p_job)).*
+	from public.qorpera_runner_jobs as job where job.run_id = v_base;
+	insert into public.qorpera_wake_occurrences select (jsonb_populate_record(null::public.qorpera_wake_occurrences, jsonb_build_object('id', extensions.gen_random_uuid(),
+		'profile_id', pg_temp.cs_company(), 'environment_id', '92400000-0000-4000-8000-000000000020', 'trigger_id', 'cs-' || v_run, 'occurrence_key', 'cs-' || v_run,
+		'scheduled_for', now(), 'not_before', now(), 'payload', '{}'::jsonb, 'status', 'materialized', 'run_id', v_run, 'created_at', now(), 'wake_schema', 'qorpera.wake/v1',
+		'wake_kind', 'agent', 'source_kind', 'surface-session', 'source_id', p_session, 'causal_agent_ids', '[]'::jsonb, 'time_zone', 'UTC', 'admission_scan_at', now(),
+		'causal_hop_count', 0))).*;
+	set local session_replication_role = origin;
+	if p_sign is not null then perform pg_temp.cs_sign(v_run, statement_timestamp() - p_sign); end if;
+	return v_run;
 end $$;
 create function pg_temp.cs_run() returns uuid language sql as $$
 	select (current_setting('qorpera_test.base_binding')::jsonb ->> 'runId')::uuid
@@ -100,10 +128,12 @@ begin
 		perform pg_temp.base_assert(not has_function_privilege(v_role, 'public.qorpera_read_company_sessions(uuid)', 'execute'), v_role || ' reads no company');
 	end loop;
 	foreach v_function in array array['qorpera_company_work_now(uuid,uuid,timestamptz)', 'qorpera_company_needs(uuid,uuid,timestamptz)',
-		'qorpera_company_work_spans(uuid,uuid,timestamptz,timestamptz)', 'qorpera_company_check_in(uuid)', 'qorpera_company_made(uuid,timestamptz)',
-		'qorpera_company_day(uuid,uuid,timestamptz,timestamptz)', 'qorpera_site_seen_outside(uuid)'] loop
+		'qorpera_company_work_spans(uuid,timestamptz,timestamptz)', 'qorpera_company_check_in(uuid)', 'qorpera_company_made(uuid,timestamptz)',
+		'qorpera_company_day(uuid,timestamptz,timestamptz)', 'qorpera_company_acts_outside(uuid,timestamptz,timestamptz)',
+		'qorpera_site_row_seen(public.qorpera_company_sites)', 'qorpera_run_waits_for(uuid)', 'qorpera_site_seen_outside(uuid)'] loop
 		perform pg_temp.base_assert(not has_function_privilege('authenticated', 'public.' || v_function, 'execute'), 'no member calls a part: ' || v_function);
 	end loop;
+	perform pg_temp.base_assert(not has_table_privilege('authenticated', 'public.qorpera_site_turns', 'select'), 'nor reads when a site turned');
 	perform pg_temp.base_claims('authenticated', pg_temp.cs_user(5));
 	perform pg_temp.base_error(format('select public.qorpera_read_company_sessions(%L)', pg_temp.cs_company()), '42501');
 	perform pg_temp.base_claims('service_role');
@@ -129,8 +159,15 @@ set local session_replication_role = replica;
 update public.qorpera_execution_runs set audience_kind = 'member_private', audience_user_id = pg_temp.cs_user(1) where id = pg_temp.cs_run();
 set local session_replication_role = origin;
 select pg_temp.cs_is(to_jsonb(jsonb_array_length(pg_temp.cs(1) -> 'working')), '1', 'a private talk is shown to its member');
-select pg_temp.cs_is(pg_temp.cs(2) -> 'working', '[]', 'and to nobody else');
-select pg_temp.cs_is(pg_temp.cs(2) #> '{day,atWorkSeconds}', '0', 'nor is its time');
+select pg_temp.cs_has(pg_temp.cs(1), '{"workingElsewhere":0}', 'to whom it is no secret');
+do $$
+declare v jsonb := pg_temp.cs(2);
+begin
+	perform pg_temp.cs_is(v -> 'working', '[]', 'nobody else sees it');
+	perform pg_temp.cs_has(v, '{"workingElsewhere":1,"waiting":[],"still":null}', 'but is told that one is at work, so the company does not stand still');
+	perform pg_temp.base_assert(position(pg_temp.cs_run()::text in v::text) = 0 and not v::text like '%null, null, null%', 'without a word of whose or what: ' || v::text);
+	perform pg_temp.cs_is(v #> '{day,atWorkSeconds}', pg_temp.cs(1) #> '{day,atWorkSeconds}', 'and its hours count for both');
+end $$;
 rollback to savepoint private_talk;
 
 savepoint lost_lease;
@@ -156,11 +193,12 @@ begin
 	where run_id = pg_temp.cs_run();
 	update public.qorpera_runner_assignments set created_at = statement_timestamp() - p_age, accepted_at = statement_timestamp() - p_age
 	where run_id = pg_temp.cs_run();
+	update public.qorpera_execution_runs set created_at = statement_timestamp() - p_age where id = pg_temp.cs_run();
 	update public.qorpera_profiles set created_at = statement_timestamp() - interval '9 days' where id = pg_temp.cs_company();
 	set local session_replication_role = origin;
 end $$;
 do $$
-declare v jsonb;
+declare v jsonb; v_since timestamptz;
 begin
 	perform pg_temp.cs_silent('8 minutes');
 	v := pg_temp.cs();
@@ -174,12 +212,32 @@ begin
 	perform pg_temp.base_assert((v #>> '{still,since}')::timestamptz between now() - interval '41 minutes' and now() - interval '39 minutes',
 		'since its last sign: ' || v::text);
 	perform pg_temp.base_assert((v #>> '{day,atWorkSeconds}')::integer < 60, 'its silence is no work: ' || v::text);
+
+	perform pg_temp.cs_silent('6 hours');
+	perform pg_temp.cs_sign(pg_temp.cs_run(), statement_timestamp() - interval '5 hours 50 minutes');
+	v := pg_temp.cs();
+	v_since := (v #>> '{still,since}')::timestamptz;
+	perform pg_temp.cs_is(v #> '{day,atWorkSeconds}', '600', 'ten minutes of work, then it hung');
+	perform pg_temp.cs_end(pg_temp.cs_run());
+	perform pg_temp.cs_sign(pg_temp.cs_run(), clock_timestamp());
+	v := pg_temp.cs();
+	perform pg_temp.cs_is(v #> '{day,atWorkSeconds}', '600', 'somebody stopping it does not turn its silence into work');
+	perform pg_temp.base_assert(abs(extract(epoch from (v #>> '{still,since}')::timestamptz - v_since)) < 2, 'nor does the standstill begin anew: ' || v::text);
+
+	set local session_replication_role = replica;
+	update public.qorpera_profiles set created_at = now() - interval '200 days' where id = pg_temp.cs_company();
+	set local session_replication_role = origin;
+	perform pg_temp.cs_worked(pg_temp.cs_run(), interval '41 days', interval '40 days 23 hours');
+	v := pg_temp.cs();
+	perform pg_temp.cs_has(v -> 'still', '{"worked":true}', 'a company that stopped long ago has worked');
+	perform pg_temp.base_assert((v #>> '{still,since}')::timestamptz between now() - interval '40 days 23 hours 1 minute' and now() - interval '40 days 22 hours 59 minutes'
+		and v #>> '{still,why}' <> 'new', 'and has stood still since then: ' || v::text);
 end $$;
 rollback to savepoint quiet;
 
 savepoint sessions;
 do $$
-declare v_page uuid := pg_temp.cs_surface('booking', 'live_build', 'code_repo'); v_mine uuid; v_build uuid; v_dead uuid; v jsonb; v_row jsonb;
+declare v_page uuid := pg_temp.cs_surface('booking', 'live_build', 'code_repo'); v_mine uuid; v_build uuid; v_dead uuid; v_wake uuid := extensions.gen_random_uuid(); v jsonb; v_row jsonb;
 begin
 	v_build := pg_temp.cs_session(v_page, 'Booking page', 'running', jsonb_build_object('lease_expires_at', clock_timestamp() + interval '5 minutes',
 		'progress_steps', '[{"id":"a","label":"Read the page","status":"done"},{"id":"b","label":"Fix the button","status":"in_progress"}]'::jsonb));
@@ -192,6 +250,20 @@ begin
 	perform pg_temp.cs_session(v_page, 'Prices', 'queued', jsonb_build_object('waiting_on_usage_user_id', pg_temp.cs_user(1),
 		'waiting_on_usage_until', '2999-01-01T00:00:00Z'));
 	v_dead := pg_temp.cs_session(v_page, 'Map', 'running', jsonb_build_object('lease_expires_at', clock_timestamp() - interval '20 minutes'));
+	v := pg_temp.cs();
+	perform pg_temp.cs_is(to_jsonb(jsonb_array_length(v -> 'working')), '1', 'a session that was only sent off is not at work: ' || (v -> 'working')::text);
+	select item into v_row from jsonb_array_elements(v -> 'waiting') as item where item ->> 'id' = v_build::text;
+	perform pg_temp.cs_has(v_row, '{"waits":{"for":"start"},"startedAt":null,"doing":null}', 'it waits to start');
+	perform pg_temp.cs_job(v_build, '{"status":"queued","started_at":null,"lease_expires_at":null,"runner_id":null,"client_lease_id":null,"lease_token_sha256":null,"queued_at":"2026-12-31T00:00:00Z"}', null);
+	select item into v_row from jsonb_array_elements(pg_temp.cs() -> 'waiting') as item where item ->> 'id' = v_build::text;
+	perform pg_temp.cs_has(v_row, '{"waits":{"for":"start"}}', 'also while its run stands in line');
+	set local session_replication_role = replica;
+	update public.qorpera_surface_sessions set lease_expires_at = clock_timestamp() - interval '1 minute' where id = v_build;
+	set local session_replication_role = origin;
+	select item into v_row from jsonb_array_elements(pg_temp.cs() -> 'waiting') as item where item ->> 'id' = v_build::text;
+	perform pg_temp.cs_has(v_row, '{"waits":{"for":"start"}}', 'however long that takes: it never said it was at work');
+	perform pg_temp.cs_job(session.id, '{}') from public.qorpera_surface_sessions as session where session.surface_id = v_page and session.state in ('running', 'reconciling_running')
+		and session.title <> 'Map';
 	v := pg_temp.cs();
 	perform pg_temp.cs_is(to_jsonb(jsonb_array_length(v -> 'working')), '4', 'the agent, the builder, the stranger and the one who puts it together: ' || (v -> 'working')::text);
 	select item into v_row from jsonb_array_elements(v -> 'working') as item where item ->> 'id' = v_build::text;
@@ -209,6 +281,13 @@ begin
 	perform pg_temp.cs_has(v_row -> 'waits', jsonb_build_object('for', 'usage', 'userId', pg_temp.cs_user(1)), 'one waits for a login');
 	select item into v_row from jsonb_array_elements(v -> 'waiting') as item where item ->> 'id' = v_dead::text;
 	perform pg_temp.cs_is(v_row -> 'waits', '{"for":"sign"}', 'one that lost its lease is not at work');
+	set local session_replication_role = replica;
+	insert into public.qorpera_wake_occurrences select (jsonb_populate_record(wake, jsonb_build_object('id', v_wake, 'run_id', null, 'status', 'queued',
+		'occurrence_key', 'cs-queued', 'trigger_id', 'cs-queued', 'source_id', v_dead))).* from public.qorpera_wake_occurrences as wake where wake.source_kind = 'surface-session' limit 1;
+	update public.qorpera_surface_sessions set wake_id = v_wake where id = v_dead;
+	set local session_replication_role = origin;
+	select item into v_row from jsonb_array_elements(pg_temp.cs() -> 'waiting') as item where item ->> 'id' = v_dead::text;
+	perform pg_temp.cs_is(v_row -> 'waits', '{"for":"start"}', 'unless its next run is on its way');
 	perform pg_temp.cs_has(v #> '{made}', '[]', 'nothing is made yet');
 	perform pg_temp.cs_is(v -> 'made', '[]', 'an empty interface is not something it has made');
 end $$;
@@ -242,6 +321,15 @@ begin
 	perform pg_temp.cs_has(pg_temp.cs(2) -> 'needs', jsonb_build_array(jsonb_build_object('kind', 'failed', 'sessionId', v_broke)),
 		'the member who asked is told that it broke');
 	perform pg_temp.cs_is(pg_temp.cs(3) -> 'needs', '[]', 'nothing waits for a viewer');
+	set local session_replication_role = replica;
+	update public.qorpera_surface_sessions set origin_kind = 'member', turn_member_initiated = true, created_by_user_id = pg_temp.cs_user(2),
+		turn_requested_by_user_id = pg_temp.cs_user(2) where id = v_ask;
+	set local session_replication_role = origin;
+	perform pg_temp.base_assert(pg_temp.cs(2) -> 'needs' @> '[{"kind":"question"}]' and not pg_temp.cs(1) -> 'needs' @> '[{"kind":"question"}]',
+		'a question to the member who asked is no question to another');
+	set local session_replication_role = replica;
+	update public.qorpera_surface_sessions set origin_kind = 'cofounder', turn_member_initiated = false, turn_requested_by_user_id = null where id = v_ask;
+	set local session_replication_role = origin;
 	perform pg_temp.cs_has(pg_temp.cs() -> 'made', '[{"slug":"booking","waiting":1},{"slug":"notes","waiting":1}]', 'each thing says how much of it waits, as the list does');
 	declare v_choice uuid; v_one uuid; begin
 		insert into public.qorpera_surface_explorations(profile_id, surface_id, title) values (pg_temp.cs_company(), v_note, 'Three looks') returning id into v_choice;
@@ -299,68 +387,6 @@ begin
 end $$;
 rollback to savepoint made;
 
-savepoint pictures;
-create function pg_temp.cs_turn(p_session uuid, p_sequence integer, p_head text, p_more jsonb, p_age interval) returns uuid language plpgsql as $$
-declare v_worker uuid;
-begin
-	set local session_replication_role = replica;
-	select worker_id into v_worker from public.qorpera_surface_sessions where id = p_session;
-	if v_worker is null then
-		v_worker := extensions.gen_random_uuid();
-		update public.qorpera_surface_sessions set worker_id = v_worker where id = p_session;
-	end if;
-	insert into public.qorpera_coding_session_turns select (jsonb_populate_record(null::public.qorpera_coding_session_turns, jsonb_build_object(
-		'worker_id', v_worker, 'sequence', p_sequence, 'input_from', 'dispatch', 'created_at', now() - p_age,
-		'submitted_at', now() - p_age, 'submission_receipt_id', extensions.gen_random_uuid(), 'narrow', false, 'submission', jsonb_build_object('kind', 'finish', 'headSha', p_head) || p_more))).*;
-	set local session_replication_role = origin;
-	return v_worker;
-end $$;
-create function pg_temp.cs_file(p_path text, p_age interval) returns void language plpgsql as $$
-begin
-	set local session_replication_role = replica;
-	insert into public.qorpera_folder_entries(environment_id, path, kind, version, commit_id, manifest_sha256, file_sha256, bytes,
-		media_type, executable, updated_at)
-	select entry.environment_id, p_path, 'file', extensions.gen_random_uuid(), entry.commit_id, repeat('a', 64), repeat('b', 64), 2000,
-		'image/png', false, now() - p_age
-	from public.qorpera_folder_entries as entry where entry.environment_id = '92400000-0000-4000-8000-000000000020' and entry.kind = 'file' limit 1;
-	set local session_replication_role = origin;
-end $$;
-create function pg_temp.cs_thing(p_slug text) returns jsonb language sql as $$
-	select item from jsonb_array_elements(pg_temp.cs() -> 'made') as item where item ->> 'slug' = p_slug
-$$;
-do $$
-declare v_shop uuid := pg_temp.cs_surface('shop', 'live_build', 'code_repo'); v_session uuid; v_worker uuid; v_first uuid; v_next uuid;
-	v_one constant text := repeat('1', 40); v_two constant text := repeat('2', 40); v jsonb;
-begin
-	update public.qorpera_surfaces set repository_key = 'surfaces/shop' where id = v_shop;
-	v_session := pg_temp.cs_session(v_shop, 'The shop', 'ready');
-	v_first := pg_temp.cs_change(v_session, 1, 'Parts with prices', 'staged');
-	update public.qorpera_surface_changes set head_sha = v_one, created_at = now() - interval '3 hours' where id = v_first;
-	perform pg_temp.cs_is(pg_temp.cs_thing('shop') -> 'picture', 'null', 'no picture was handed in');
-	v_worker := pg_temp.cs_turn(v_session, 1, v_one, '{"notice":"Nine parts have a price each.","picture":".qorpera/pictures/Shop.png"}', '3 hours');
-	perform pg_temp.cs_has(pg_temp.cs_thing('shop'), '{"picture":null,"lastSummary":"Nine parts have a price each."}', 'the words are there, the file is not');
-	perform pg_temp.cs_file('code/surfaces/shop/worktrees/' || v_worker || '/.qorpera/pictures/Shop.png', '3 hours');
-	v := pg_temp.cs_thing('shop') -> 'picture';
-	perform pg_temp.cs_has(v, jsonb_build_object('path', 'code/surfaces/shop/worktrees/' || v_worker || '/.qorpera/pictures/Shop.png', 'behind', 0), 'the picture of this change');
-	perform pg_temp.base_assert((v ->> 'at')::timestamptz = now() - interval '3 hours', 'with its time: ' || v::text);
-
-	v_next := pg_temp.cs_change(v_session, 2, 'A cart', 'staged');
-	update public.qorpera_surface_changes set head_sha = v_two where id = v_next;
-	perform pg_temp.cs_is(pg_temp.cs_thing('shop') #> '{picture,behind}', '1', 'a newer change without one: the picture says it is one change old');
-	update public.qorpera_surface_changes set head_sha = repeat('3', 40) where id = v_first;
-	perform pg_temp.cs_is(pg_temp.cs_thing('shop') -> 'picture', 'null', 'work that was moved onto newer work is not what the picture shows');
-	update public.qorpera_surface_changes set head_sha = v_one where id = v_first;
-	set local session_replication_role = replica;
-	update public.qorpera_folder_entries set updated_at = now() where path like 'code/surfaces/shop/worktrees/%';
-	set local session_replication_role = origin;
-	perform pg_temp.cs_is(pg_temp.cs_thing('shop') -> 'picture', 'null', 'nor is a file the session changed afterwards');
-	perform pg_temp.cs_file('code/surfaces/shop/main/.qorpera/pictures/Shop.png', '1 hour');
-	perform pg_temp.cs_is(pg_temp.cs_thing('shop') #> '{picture,path}', '"code/surfaces/shop/main/.qorpera/pictures/Shop.png"', 'once it has landed, main holds it');
-	update public.qorpera_surface_changes set status = 'discarded' where id in (v_first, v_next);
-	perform pg_temp.cs_is(pg_temp.cs_thing('shop'), null, 'what was thrown away shows nothing');
-end $$;
-rollback to savepoint pictures;
-
 savepoint day;
 do $$
 declare v_site uuid := pg_temp.cs_site('wheelhouse', true, now() - interval '30 days'); v_shut uuid := pg_temp.cs_site('quiet', false, now() - interval '30 days');
@@ -398,8 +424,9 @@ begin
 
 	insert into public.qorpera_to_prove(profile_id, number, place, says, shown_when, ended_as, ended_note, ended_at, ended_by_session_id)
 	values (pg_temp.cs_company(), 1, 'ended', 'A stranger can see a price', 'A price is read', 'proven', 'Seen.', now() - interval '3 hours', v_session),
-		(pg_temp.cs_company(), 2, 'ended', 'A stranger can pay', 'Paid', 'false', 'No.', now() - interval '3 hours', v_session);
-	perform pg_temp.cs_is(pg_temp.cs() #> '{day,strangerCan}', '["A stranger can see a price"]', 'what a stranger could do and did');
+		(pg_temp.cs_company(), 2, 'ended', 'A stranger can pay', 'Paid', 'false', 'No.', now() - interval '3 hours', v_session),
+		(pg_temp.cs_company(), 3, 'ended', 'A stranger can write', 'Written', 'proven', public.qorpera_to_prove_untried('Written.'), now() - interval '3 hours', v_session);
+	perform pg_temp.cs_is(pg_temp.cs() #> '{day,strangerCan}', '["A stranger can see a price"]', 'what a stranger could do and did, in the version that is live');
 
 	v_direct := pg_temp.cs_session(v_web, 'By itself', 'completed', '{"applies_directly":true}');
 	update public.qorpera_surfaces set applies_directly = true where id = v_web;
@@ -407,6 +434,107 @@ begin
 	perform pg_temp.cs_has(pg_temp.cs() #> '{day,live,0}', '{"changes":3,"withoutYes":1,"yesBy":null}', 'what went out without a yes says so');
 end $$;
 rollback to savepoint day;
+
+savepoint outside;
+create function pg_temp.cs_outside() returns jsonb language sql as $$
+	update public.qorpera_site_turns set at = now() where at > now();
+	select jsonb_strip_nulls(jsonb_build_object('live', nullif(day.told -> 'live', '[]'), 'closed', nullif(day.told -> 'closed', '[]'), 'mails', nullif(day.told -> 'mailsSent', '0'),
+		'calls', nullif(day.told -> 'callsMade', '0'), 'service', nullif(day.told -> 'serviceActs', '0'), 'browser', nullif(day.told -> 'browserRuns', '0')))
+	from (select pg_temp.cs() -> 'day' as told) as day
+$$;
+create function pg_temp.cs_act(p_tool text, p_decision text, p_reason text default 'Reviewed.', p_consumed boolean default false) returns void language sql as $$
+	insert into public.qorpera_action_reviews(profile_id, run_id, call_id, staff_agent_id, tool_name, effect, argument_sha256, action, decision, built_in, reason,
+		reviewer_model, approver_scope, answer, answered_at, consumed_at, consumed_run_id, created_at)
+	values (pg_temp.cs_company(), pg_temp.cs_run(), 'cs-' || md5(random()::text), '92400000-0000-4000-8000-000000000030', p_tool, 'external', repeat('c', 64), '{}', p_decision,
+		'none', p_reason, 'reviewer', case when p_decision = 'ask' then 'owners_admins' end, case when p_consumed then 'allow_once' end,
+		case when p_consumed then now() end, case when p_consumed then now() end, case when p_consumed then pg_temp.cs_run() end, now())
+$$;
+do $$
+declare v_old uuid := pg_temp.cs_site('wheelhouse', true, now() - interval '30 days'); v_app uuid := pg_temp.cs_site('numbers', true, now() - interval '30 days');
+	v_web uuid := pg_temp.cs_surface('website', 'live_build', 'code_repo', 'website'); v_host uuid := pg_temp.cs_surface('elsewhere', 'live_build', 'code_repo', 'website');
+	v_shut uuid := pg_temp.cs_site('quiet', false, now() - interval '30 days'); v_session uuid; v jsonb;
+begin
+	set local session_replication_role = replica;
+	update public.qorpera_profiles set created_at = now() - interval '60 days' where id = pg_temp.cs_company();
+	set local session_replication_role = origin;
+	update public.qorpera_surfaces set site_id = v_old where id = v_web;
+	perform pg_temp.cs_is(pg_temp.cs_outside(), '{}', 'nothing changed for anybody outside');
+
+	perform pg_temp.cs_act('machine_run', 'allow');
+	perform pg_temp.cs_act('send_mail', 'deny');
+	perform pg_temp.cs_act('gmail_create_draft', 'ask');
+	perform pg_temp.cs_act('machine_screen', 'allow', 'Testing a product or driving an app on a company machine''s desktop is part of every agent''s job, and so on.');
+	perform pg_temp.cs_is(pg_temp.cs_outside(), '{}', 'work on its own machine, and what was refused or still waits, changes nothing outside');
+	perform pg_temp.cs_act('calendar_create_event', 'allow');
+	perform pg_temp.cs_act('machine_run', 'ask', 'It sends a file to a printer''s shop.', true);
+	perform pg_temp.cs_act('computer_browser', 'allow');
+	perform pg_temp.cs_act('computer_browser', 'allow');
+	perform pg_temp.cs_is(pg_temp.cs_outside(), '{"service":2,"browser":1}', 'acts in other services are counted, and the work that used a browser');
+	delete from public.qorpera_action_reviews where run_id = pg_temp.cs_run();
+
+	set local session_replication_role = replica;
+	insert into public.qorpera_phone_calls(profile_id, session_id, call_idempotency_key, agent_name, to_e164, to_display, purpose, instructions, status,
+		provider_call_sid, connected_at) values (pg_temp.cs_company(), extensions.gen_random_uuid(), 'cs-call', 'Co-Founder', '+4512345678', '12 34 56 78', 'A price',
+		'Ask what it costs.', 'ended', 'CA' || repeat('1', 32), now() - interval '2 hours');
+	set local session_replication_role = origin;
+	perform pg_temp.cs_is(pg_temp.cs_outside(), '{"calls":1}', 'a phone call reaches somebody');
+	delete from public.qorpera_phone_calls where call_idempotency_key = 'cs-call';
+
+	set local session_replication_role = replica;
+	insert into public.qorpera_member_email_drafts(interaction_id, session_id, user_id, secret_id, from_address, content, status, updated_at)
+	select extensions.gen_random_uuid(), run.session_id, pg_temp.cs_user(1), extensions.gen_random_uuid(), 'owner@example.test', '{}', 'sent', now() - interval '1 hour'
+	from public.qorpera_execution_runs as run where run.id = pg_temp.cs_run();
+	set local session_replication_role = origin;
+	perform pg_temp.cs_is(pg_temp.cs_outside(), '{"mails":1}', 'and an email a member sent from a talk');
+	set local session_replication_role = replica;
+	delete from public.qorpera_member_email_drafts where from_address = 'owner@example.test';
+	set local session_replication_role = origin;
+
+	update public.qorpera_surfaces set publish_target = 'github_push', external_host_url = 'https://example.com/' where id = v_host;
+	v_session := pg_temp.cs_session(v_host, 'Front page', 'completed');
+	perform pg_temp.cs_change(v_session, 1, 'Opening hours', 'merged', now() - interval '1 hour', 1);
+	perform pg_temp.cs_has(pg_temp.cs_outside() -> 'live', '[{"title":"Elsewhere","ownHost":true,"changes":1}]', 'so does what went to a host of its own');
+	set local session_replication_role = replica;
+	update public.qorpera_surface_sessions set worker_id = id where id = v_session;
+	update public.qorpera_surface_changes set head_sha = repeat('7', 40) where session_id = v_session;
+	insert into public.qorpera_coding_session_turns select (jsonb_populate_record(null::public.qorpera_coding_session_turns, jsonb_build_object('worker_id', v_session,
+		'sequence', 1, 'input_from', 'dispatch', 'created_at', now(), 'submitted_at', now(), 'submission_receipt_id', extensions.gen_random_uuid(), 'narrow', false,
+		'submission', jsonb_build_object('kind', 'finish', 'headSha', repeat('7', 40), 'notice', ' ')))).*;
+	set local session_replication_role = origin;
+	perform pg_temp.cs_is(pg_temp.cs_outside() #> '{live,0,what}', '["Opening hours"]', 'a notice that says nothing gives way to the change''s own title');
+	set local session_replication_role = replica;
+	update public.qorpera_coding_session_turns set submission = submission || '{"notice":"People see when we are open."}' where worker_id = v_session;
+	set local session_replication_role = origin;
+	perform pg_temp.cs_is(pg_temp.cs_outside() #> '{live,0,what}', '["People see when we are open."]', 'and one that does goes before it');
+	delete from public.qorpera_surface_changes where session_id = v_session;
+
+	set local session_replication_role = replica;
+	insert into public.qorpera_company_site_deployments select (jsonb_populate_record(null::public.qorpera_company_site_deployments, jsonb_build_object('id', extensions.gen_random_uuid(),
+		'site_id', v_app, 'profile_id', pg_temp.cs_company(), 'version_number', 1, 'kind', 'server', 'state', 'live', 'oci_image_ref', 'registry/app@sha256:' || repeat('a', 64),
+		'file_count', 1, 'total_bytes', 1, 'app_port', 3000, 'health_path', '/', 'idle_timeout_sec', 300, 'memory_mb', 512, 'vcpu_limit', 1, 'has_credential_inputs', false,
+		'env_spec', '{}'::jsonb, 'manifest_json', '{}'::jsonb, 'created_at', now(), 'updated_at', now(), 'live_at', now() - interval '3 hours'))).*;
+	set local session_replication_role = origin;
+	perform pg_temp.cs_has(pg_temp.cs_outside() -> 'live', '[{"title":"Numbers","opened":false,"changes":1}]', 'and an app that was put up');
+	delete from public.qorpera_company_site_deployments where site_id = v_app;
+
+	update public.qorpera_company_sites set is_public = true where id = v_shut;
+	perform pg_temp.cs_has(pg_temp.cs_outside() -> 'live', '[{"title":"Quiet","opened":true,"changes":0}]', 'an old page that was opened to everybody');
+	update public.qorpera_company_sites set is_public = false where id = v_shut;
+	perform pg_temp.cs_is(pg_temp.cs_outside() -> 'live', null, 'is not live once it is closed again');
+	perform pg_temp.cs_has(pg_temp.cs_outside() -> 'closed', '[{"title":"Quiet"}]', 'and that it closed is said');
+	delete from public.qorpera_site_turns;
+	perform pg_temp.cs_change(pg_temp.cs_session(v_web, 'Prices', 'completed'), 1, 'Fixed prices', 'merged', now() - interval '3 hours', 1);
+	update public.qorpera_company_sites set taken_down_at = now(), taken_down_reason = 'Reported' where id = v_old;
+	v := pg_temp.cs_outside();
+	perform pg_temp.cs_has(v, '{"live":[{"title":"Website","changes":1}],"closed":[{"title":"Wheelhouse"}]}', 'what was live this morning and is taken down now was live, and is closed');
+	delete from public.qorpera_company_sites where id = v_app;
+	perform pg_temp.cs_has(pg_temp.cs_outside() -> 'closed', '[{"title":"Numbers"}]', 'a deleted page leaves its trace');
+	set local session_replication_role = replica;
+	update public.qorpera_site_turns set at = now() - interval '25 hours';
+	set local session_replication_role = origin;
+	perform pg_temp.cs_is(pg_temp.cs_outside() -> 'closed', null, 'for a day');
+end $$;
+rollback to savepoint outside;
 
 do $$
 begin

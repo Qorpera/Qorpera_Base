@@ -59,7 +59,7 @@ export class SessionRail {
 		if (atHome) this.#home.setAttribute("aria-current", "page");
 		else this.#home.removeAttribute("aria-current");
 		this.#list.update(view, now, place.sessionId);
-		const working = view?.working.length ?? 0;
+		const working = (view?.working.length ?? 0) + (view?.workingElsewhere ?? 0);
 		const places = view?.places ?? null;
 		const plans = view?.plans ?? 0;
 		const key = JSON.stringify([view !== undefined, working, places, plans, t("The company")]);
