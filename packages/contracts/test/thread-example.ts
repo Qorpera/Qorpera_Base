@@ -46,6 +46,7 @@ export const exampleClaim: ThreadClaim = {
 			subpath: null,
 			started: true,
 			unlanded: false,
+			settled: [{ state: "landed", headSha: sha("9") }],
 		},
 		{
 			surfaceId: app,
@@ -55,6 +56,7 @@ export const exampleClaim: ThreadClaim = {
 			subpath: "web",
 			started: true,
 			unlanded: true,
+			settled: [],
 		},
 	],
 };
@@ -81,6 +83,7 @@ const turn: ThreadTurn = {
 			path: `/company/code/example/website/worktrees/${worker}`,
 			unavailable: null,
 			behindMain: 0,
+			stillHolds: null,
 			liveUrl: "https://example.invalid",
 		},
 		{
@@ -90,6 +93,7 @@ const turn: ThreadTurn = {
 			path: `/company/code/example/app/worktrees/${worker}/web`,
 			unavailable: null,
 			behindMain: 2,
+			stillHolds: null,
 			liveUrl: null,
 		},
 	],
@@ -176,6 +180,7 @@ const entry: ThreadEntry = {
 	says: "Make the button bigger.",
 	handInId: siteHandIn,
 	question: null,
+	found: null,
 };
 
 export const threadExample = {
@@ -190,6 +195,7 @@ export const threadExample = {
 					mainSha: sha("a"),
 					headSha: sha("a"),
 					behindMain: 0,
+					stillHolds: null,
 				},
 				{
 					surfaceId: app,
@@ -197,6 +203,7 @@ export const threadExample = {
 					mainSha: sha("b"),
 					headSha: sha("c"),
 					behindMain: 2,
+					stillHolds: null,
 				},
 			],
 		},
@@ -246,7 +253,9 @@ export const threadExample = {
 			p_binding: binding,
 			p_found: {
 				key: "false-1",
-				says: "People know their wheel size.",
+				says: "People know their wheel size and can pick it alone.",
+				part: "People know their wheel size.",
+				thing: "app",
 				saw: "Nothing on a wheel says it in words people use.",
 				repeat: "Look at the side of any tyre.",
 			},
@@ -256,6 +265,7 @@ export const threadExample = {
 	qorpera_thread_leaves: {
 		args: {
 			p_binding: binding,
+			p_heard_to: 13,
 			p_leaves: {
 				conversationId: conversation,
 				resumed: true,
@@ -263,6 +273,7 @@ export const threadExample = {
 				sign: null,
 				called: null,
 				calledWhy: null,
+				stopped: false,
 			},
 		},
 		answer: { recorded: true },
@@ -281,8 +292,16 @@ export const threadExample = {
 					repository: repository("website"),
 					headSha: sha("d"),
 					checks: true,
+					settled: [{ state: "landed", headSha: sha("9") }],
 				},
-				{ handInId: appHandIn, surfaceId: app, repository: repository("app"), headSha: sha("e"), checks: false },
+				{
+					handInId: appHandIn,
+					surfaceId: app,
+					repository: repository("app"),
+					headSha: sha("e"),
+					checks: false,
+					settled: [],
+				},
 			],
 		},
 	},
@@ -326,6 +345,7 @@ export const threadExample = {
 					says: "Are you open every day?",
 					handInId: null,
 					question: { askId: question, options: [], answeredBy: 13 },
+					found: null,
 				},
 				{
 					seq: 13,
@@ -336,6 +356,7 @@ export const threadExample = {
 					says: "Tuesdays we are closed.",
 					handInId: null,
 					question: null,
+					found: null,
 				},
 				{
 					seq: 14,
@@ -346,9 +367,27 @@ export const threadExample = {
 					says: siteOnPage.title,
 					handInId: siteHandIn,
 					question: null,
+					found: null,
+				},
+				{
+					seq: 15,
+					at: at(9),
+					round: 4,
+					kind: "found_false",
+					from: self,
+					says: "People cannot pick their wheel size alone.",
+					handInId: null,
+					question: null,
+					found: {
+						says: "People know their wheel size and can pick it alone.",
+						part: "People know their wheel size.",
+						saw: "Nothing on a wheel says it in words people use.",
+						looked: null,
+					},
 				},
 			],
 			before: 11,
+			heardTo: 13,
 			handIns: [siteOnPage],
 			mayWrite: true,
 			mayNotWrite: null,

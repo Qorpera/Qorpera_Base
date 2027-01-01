@@ -9,7 +9,9 @@ import {
 	THREAD_LIMITS,
 	THREAD_NOW,
 	THREAD_OPEN_PIECE_STATES,
+	THREAD_PLATFORM_WORDS,
 	THREAD_PROMISES,
+	THREAD_SETTLED_STATES,
 	THREAD_STATES,
 	THREAD_TOOLS,
 	THREAD_TOOLS_KEPT,
@@ -28,7 +30,16 @@ const argsOf = (name: ThreadCallName, kind: "required" | "optional"): string[] =
 		.sort();
 const next: Readonly<Record<ThreadHandInState, readonly ThreadHandInState[]>> = THREAD_HAND_IN_NEXT;
 
+const opened = Object.entries(catalog).filter(
+	([name, entry]) => entry.roles.length > 0 && (name in THREAD_CALLS || /^qorpera_thread_/.test(name)),
+);
+
 describe("the calls of a thread", () => {
+	it("are all in the database, and no others, as soon as one of them is", () => {
+		if (opened.length === 0) return;
+		expect(opened.map(([name]) => name).sort()).toEqual([...names].sort());
+	});
+
 	it.each(names)("%s takes in the database what it takes here, once it is there", (name) => {
 		const entry = catalog[name];
 		if (!entry) return;
@@ -48,6 +59,9 @@ describe("the calls of a thread", () => {
 	it("keeps calls that exist, and the promises name no others", () => {
 		const kept = [...Object.values(THREAD_CALLS_KEPT).flat(), "qorpera_begin_coding_turn"];
 		for (const name of kept) expect(catalog[name], name).toBeDefined();
+		for (const name of THREAD_CALLS_KEPT.web) expect(catalog[name]?.roles, name).toContain("authenticated");
+		for (const name of [...THREAD_CALLS_KEPT.turn, ...THREAD_CALLS_KEPT.executor])
+			expect(catalog[name]?.roles, name).toEqual(["service_role"]);
 		const known = new Set<string>([...names, ...kept]);
 		const named = Object.values(THREAD_PROMISES)
 			.flat()
@@ -76,6 +90,20 @@ describe("a hand-in", () => {
 		expect(cameFrom("landed")).toEqual(["landing"]);
 		expect(cameFrom("landing")).toEqual(["waiting"]);
 		expect(THREAD_HAND_IN_STATES.filter((state) => next[state].length === 0)).toEqual(["undone", "dropped"]);
+	});
+
+	it("is told to its thread, whatever becomes of it", () => {
+		const own: readonly string[] = ["asked", "unchanged", "trying", "waiting", "landing"];
+		for (const state of THREAD_HAND_IN_STATES)
+			if (!own.includes(state)) expect(Object.keys(THREAD_PLATFORM_WORDS), state).toContain(state);
+		for (const state of THREAD_SETTLED_STATES)
+			expect(THREAD_PLATFORM_WORDS[state]).toBe(state === "landed" ? "waits_to_be_heard" : "starts_a_round");
+		for (const state of [...THREAD_SETTLED_STATES, "live"] as const) expect(next[state]).not.toContain("asked");
+	});
+
+	it("can be handed in again until it lands", () => {
+		const revisable = THREAD_HAND_IN_STATES.filter((state) => next[state].includes("asked"));
+		expect(revisable).toEqual(["refused", "unchanged", "trying", "sent_back", "waiting"]);
 	});
 
 	it("is an open piece until somebody has tried it, and unlanded until it has landed", () => {
@@ -134,12 +162,14 @@ describe("a round, played through", () => {
 
 	it("has one answer and one hand-in for each repository", () => {
 		const byRepository = new Map<string, string>();
-		for (const { repository, started, unlanded } of exampleClaim.things) {
-			const answer = `${started} ${unlanded}`;
+		for (const { repository, started, unlanded, settled } of exampleClaim.things) {
+			const answer = JSON.stringify([started, unlanded, settled]);
 			expect(byRepository.get(repository.name) ?? answer).toBe(answer);
 			byRepository.set(repository.name, answer);
 		}
 		expect(new Set(toCheck.map((item) => item.repository.name)).size).toBe(toCheck.length);
+		for (const item of toCheck)
+			expect(item.settled).toEqual(exampleClaim.things.find((thing) => thing.surfaceId === item.surfaceId)?.settled);
 	});
 
 	it("hears each word once, in order", () => {
@@ -148,10 +178,16 @@ describe("a round, played through", () => {
 		expect(Math.min(...seqs)).toBeGreaterThan(turn.heardTo);
 		expect(Math.max(...turn.lately.map((word) => word.seq))).toBeLessThanOrEqual(turn.heardTo);
 		expect(threadExample.qorpera_thread_words.args.p_heard_to).toBe(Math.max(...seqs));
+		expect(threadExample.qorpera_thread_leaves.args.p_heard_to).toBe(Math.max(...seqs));
+		expect(page.heardTo).toBe(Math.max(...seqs));
 	});
 
 	it("says only what the lists know and the limits allow", () => {
-		for (const entry of page.entries) expect(THREAD_ENTRY_KINDS).toContain(entry.kind);
+		for (const entry of page.entries) {
+			expect(THREAD_ENTRY_KINDS).toContain(entry.kind);
+			expect(entry.found !== null, entry.kind).toBe(entry.kind === "found_false");
+			expect(entry.question !== null, entry.kind).toBe(entry.kind === "asked");
+		}
 		for (const thread of list.threads) {
 			expect(THREAD_STATES).toContain(thread.state);
 			expect(THREAD_NOW).toContain(thread.now);
@@ -159,6 +195,9 @@ describe("a round, played through", () => {
 		}
 		expect(handIn.says.length).toBeLessThanOrEqual(THREAD_LIMITS.saysChars);
 		expect(handIn.shownWhen.length).toBeLessThanOrEqual(THREAD_LIMITS.shownWhenChars);
+		const found = threadExample.qorpera_thread_found_false.args.p_found;
+		expect(found.part.length).toBeLessThanOrEqual(THREAD_LIMITS.partChars);
+		expect(exampleClaim.things.map((thing) => thing.slug)).toContain(found.thing);
 		const { options } = threadExample.qorpera_thread_asks.args.p_question;
 		expect(options.length).toBeLessThanOrEqual(THREAD_LIMITS.options);
 		for (const option of options) expect(option.length).toBeLessThanOrEqual(THREAD_LIMITS.optionChars);
