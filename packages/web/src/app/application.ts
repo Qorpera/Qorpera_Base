@@ -220,20 +220,7 @@ const surfaceViewModule = lazyModule(() =>
 	Promise.all([import("./views/surface-view.ts"), waitForDeferredStyles()]).then(([mod]) => mod),
 );
 const threadPageModule = lazyModule(() =>
-	Promise.all([
-		import("./views/thread-page.ts"),
-		import("./session-thread.ts"),
-		import("./agent-thread.ts"),
-		import("./views/thing-page.ts"),
-		import("./views/new-thread.ts"),
-		waitForDeferredStyles(),
-	]).then(([page, sessions, threads, thing, fresh]) => ({
-		...page,
-		...sessions,
-		...threads,
-		...thing,
-		...fresh,
-	})),
+	Promise.all([import("./views/lazy-thread.ts"), waitForDeferredStyles()]).then(([mod]) => mod),
 );
 // WHY: Splitting secondary views into four domain barrels keeps Cmd+K small without exploding boot preload chunks.
 const lazyQuickModule = lazyModule(() =>
@@ -282,11 +269,7 @@ export function registerLazyApplicationModules(modules: {
 	readonly lazyFounding?: typeof import("./views/lazy-founding.ts");
 	readonly interfaceView?: typeof import("./views/interface.ts");
 	readonly surfaceView?: typeof import("./views/surface-view.ts");
-	readonly threadPage?: typeof import("./views/thread-page.ts") &
-		typeof import("./session-thread.ts") &
-		typeof import("./agent-thread.ts") &
-		typeof import("./views/new-thread.ts") &
-		typeof import("./views/thing-page.ts");
+	readonly threadPage?: typeof import("./views/lazy-thread.ts");
 	readonly companyFolder?: typeof import("./views/company-folder.ts");
 	readonly founding?: {
 		readonly FoundingController: typeof FoundingController;
