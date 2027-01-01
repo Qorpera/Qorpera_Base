@@ -84,6 +84,7 @@ export const THREAD_ENTRY_KINDS = [
 	"unchanged",
 	"sent_back",
 	"passed",
+	"untried",
 	"moved",
 	"not_landed",
 	"landed",
@@ -104,6 +105,7 @@ export const THREAD_PLATFORM_WORDS = {
 	moved: "waits_to_be_heard",
 	not_landed: "waits_to_be_heard",
 	passed: "waits_to_be_heard",
+	untried: "waits_to_be_heard",
 	landed: "waits_to_be_heard",
 	live: "waits_to_be_heard",
 } as const satisfies { readonly [Kind in ThreadEntryKind]?: "starts_a_round" | "waits_to_be_heard" };
@@ -400,6 +402,14 @@ export interface ThreadEntry {
 	} | null;
 }
 
+export interface ThreadLiveGets {
+	readonly secrets: readonly {
+		readonly name: string;
+		readonly by: { readonly kind: "member"; readonly name: string } | { readonly kind: "agent" | "session" };
+	}[];
+	readonly sameAsLastYes: boolean;
+}
+
 export interface ThreadHandIn {
 	readonly handInId: string;
 	readonly thing: { readonly surfaceId: string; readonly slug: string; readonly title: string };
@@ -415,6 +425,8 @@ export interface ThreadHandIn {
 	readonly mayDecide: boolean;
 	readonly askedAt: string;
 	readonly changedAt: string;
+	readonly previewWithout?: readonly string[];
+	readonly liveGets?: ThreadLiveGets;
 }
 
 export interface ThreadPage {
@@ -686,7 +698,10 @@ export const THREAD_PROMISES = {
 		"started, recorded and settled speak of the repository, so they are the same for every thing that lies in it. started is false only while it has never had a commit. recorded is true only while a recorded change there has not landed: not for a hand-in that was only asked for, and not for one that was refused without a recorded change. settled holds what this thread has had landed, undone and dropped there, the newest first. checks is the switch of the repository of that hand-in.",
 		"holds lists what a stranger has seen come true of a hand-in, the oldest first, each with the commit it ended at. A no refuses all of it, unless qorpera_refuse_hand_in names what may come back. That call takes what was shown, each open change with its commit, and refuses with changed when it is not that any more. Then settled carries both lists, parts for what is refused and back for what may come back, the oldest first in each and together at most THREAD_LIMITS.settled, and the word to the thread names the commits. What is seen beyond that number joins the newest, so that the ends still cover every commit. Without them everything up to headSha is refused.",
 		"A thread is given only secrets that somebody has read and released for agents, by the secret and its version and not by its name alone: another value behind a released name is held back until it is read anew. They are read when an operator switches a company's threads on, and each later one by itself. One that is not released is in no command and in no check of a hand-in; notReleased in threadSecrets names it with the things whose secret it is, none of them when it is the home's, also when the name stands for two secrets and only one of them is not released. qorpera_authorize_coding_environment answers such a session with notReleased, names and ids without a value, and only when there are any. secretsNotReleased on the list of threads holds the names for who may see them, the company's for its owners and admins, their own for a member, and changed says that an earlier value was released. What is taken away has to be released anew when it comes back. A thread is signed in to no MCP server, uses no connector and opens no account of the company; connectionsNotReleased in threadSecrets names the servers where others are signed in. An ordinary coding session is not concerned.",
-		"The secrets of an app are granted to the app and not to a thread. A session of a thread is no proof for those it is built or tested with: qorpera_authorize_app_secrets refuses it for the scopes build and test, which no executor asks for yet. The preview of a hand-in still starts with the app's dev secrets, released or not, so no company's threads are switched on before that is closed. A change of a thread's whose app has a secret that is not released for agents never goes live by itself, whatever rule lets changes go live without a person's yes.",
+		"The secrets of an app are granted to the app and not to a thread. A session of a thread is no proof for those it is built or tested with: qorpera_authorize_app_secrets refuses it for the scopes build and test, which no executor asks for yet. The preview of a hand-in runs what the thread wrote before anybody has looked, so it starts with those of the app's dev secrets only that are released for agents. The others are left out and never refused, or nobody would see the work. A preview counts as a thread's unless it surely is not: where a thread has ever handed in, only one that shows no unlanded change of a thread, while none of theirs is on its way there, gets them all. previewWithout on an open hand-in, in the turn and on the page, names what the newest preview of it went without. A change of a thread's whose app has a secret that is not released for agents never goes live by itself, whatever rule lets changes go live without a person's yes.",
+		"liveGets on a hand-in that waits for a yes names the secrets the live app gets and who granted each: a member by name, agent for the Co-Founder or another agent, session for a coding session. Which agent it was is not kept. sameAsLastYes is true when none was granted or taken away since a person last said yes to something there. It is absent when the live app gets none and nothing has changed.",
+		"A hand-in of which a stranger could not try a part for want of a secret goes on to a person, with the word untried. It counts neither as tried nor as a failed try: its sentence has not come true and goes back to the drawer, and holds does not grow. Nothing but a person's yes ever lets it go live. Only a name among the keys the stranger was given counts, at the end as well as when it is said; a wish that is not met sends the hand-in back all the same.",
+		"qorpera_switch_threads_on also takes the names of the company databases that the apps of the company are linked to, as qorpera_threads_linked_databases lists them, and switches nothing on while one is missing or no longer there. A preview reads such a database, a thread's too: a thread reads the company's data elsewhere as well.",
 		"Nothing of a thread is applied directly, whatever its thing allows: every hand-in waits for a yes.",
 		"What goes wrong with a hand-in is sent back with a word: a stranger who could not do it or could not try, a build or a check that failed, a clash when it lands. It starts no reconciliation and no run of the Co-Founder, and the thread's hand-ins start no run at all except a stranger. qorpera_reconcile_surface_changes refuses the change of a hand-in. The session of a hand-in has an origin_kind of its own, thread, which brings no check-in forward.",
 		"Nothing that happens to a hand-in cancels, archives or cleans up the worker of its thread. No hand-in names that worker, and that worker names no session.",
