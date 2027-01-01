@@ -460,6 +460,8 @@ select pg_temp.base_claims('service_role') \\g /dev/null
 				return { exitedOk: code === 0, loggedIn: claudeStatusLoggedIn(text) };
 			},
 		};
+		// WHY: a stand-in that renews as this proof's account and may reach both hosts; the helper's own renewal, its one
+		// host and its end are what check-proof.sh proves.
 		const renewalAsNobody = {
 			renewClaudeLogin: async (root: string, signal: AbortSignal) => {
 				await asNobody(root, ["-p", "x", "--setting-sources", "user", "--strict-mcp-config", "--tools", ""], signal);

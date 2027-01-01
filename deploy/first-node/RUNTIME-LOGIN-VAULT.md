@@ -931,7 +931,8 @@ commands wait for that renewal is a matter of the version: see "A new Claude Cod
   reads when the token ends (`expiresAt`). With 5 minutes or less left it has Claude Code renew the login with a prompt
   (`claude -p x`, no tools, no retries) that reaches `platform.claude.com` alone: a prompt waits until its token is
   renewed, and its own call to the model then fails at the relay, so a renewal never spends the plan. It ends Claude
-  Code as soon as the new token is saved (25 s at most). Then it runs `claude auth status --json` (Anthropic's sign-in
+  Code as soon as the new token is saved (25 s at most: a sign-in server that takes longer has by then replaced the
+  refresh token, and the login needs a new sign-in). Then it runs `claude auth status --json` (Anthropic's sign-in
   hosts), compares the credentials' bytes and reads `loggedIn`. A token with 5 minutes or less left that comes back
   unchanged, or a login that does not say when its token ends, is `failed`, never `unchanged`: Claude Code says
   `loggedIn: true` of a token that ended long ago, and of a renewal the sign-in server answered with an error.
@@ -954,12 +955,16 @@ commands wait for that renewal is a matter of the version: see "A new Claude Cod
   | | In the helper's log | In `qorpera_claude_logins` |
   |---|---|---|
   | The access token could not be renewed just now | `a Claude login's access token has ended and could not be renewed just now; it is tried again.` (or `is about to end and …`) | `failures` above 0, `failed_at` set, `checked_at` stands still |
-  | The login itself has ended, or was ended at Anthropic | `a Claude login itself has ended; its owner has to sign in again.` | `refused_version = version` after the first refusal, `status = 'needs_sign_in'` after the second |
+  | The login itself has ended, or was ended at Anthropic | `a Claude login was refused, not just its access token; …`, twice | `status = 'needs_sign_in'` |
+
+  One refusal alone proves nothing: a host that checks a version the other host has just renewed is refused too, and the
+  login is healthy. In the database that is `refused_version = version` until the next check.
 
   Reading only, both at once; no row is the healthy answer:
   ```sql
   select id, version, renewed_at, checked_at, failures, failed_at, refused_at,
-      case when status = 'needs_sign_in' or refused_version = version then 'the login itself has ended: sign in again'
+      case when status = 'needs_sign_in' then 'the login itself has ended: sign in again'
+          when refused_version = version then 'refused once: has ended if the next check is refused too'
           else 'the access token could not be renewed just now' end as what
   from public.qorpera_claude_logins
   where status = 'needs_sign_in' or (status = 'active' and (failures > 0 or refused_version = version));
@@ -994,24 +999,26 @@ commands wait for that renewal is a matter of the version: see "A new Claude Cod
   4. `update public.qorpera_claude_parallel_runs set cap = 4;`
   Never 3 before 2: runs that cannot renew with nothing renewing for them end at their token's end.
 - **Deploy of the check that waits for the renewal (helper only: no migration, no bundle, no change to the vault's
-  broker, its key or the helper's config; before or after any release).** The two files are built once, from the merged
-  commit or the reviewed head of its pull request, and carried to each vault host. One host at a time, first the one the
-  members' vault line leads to, because step 6 goes through it. Nobody may be signing in: a helper restart ends every
-  sign-in in flight, Codex ones too.
+  broker, its key or the helper's config; before or after any release).** Only `qorpera-model-login-helper.mjs` changes;
+  the isolation child and the unit are the ones of the release before. The file is built once, from the merged commit or
+  the reviewed head of its pull request, and carried to each vault host. One host at a time, first the one the members'
+  vault line leads to, because step 6 goes through it. Nobody may be signing in: a helper restart ends every sign-in in
+  flight, Codex ones too.
   1. Build: `npm run pack:model-login-helper -- --out <new dir>`; note the sha256 of both `.mjs` files in its
      `manifest.json`.
   2. Look first, change nothing: `systemctl is-active qorpera-model-login-helper`; `sha256sum
      /opt/qorpera-model-login-helper/claude` is `claudeSha256` of the config and the pin's; `sha256sum
-     /opt/qorpera-model-login-helper/*.mjs` is written down; `systemctl show -p LoadCredential` names the vault token's
-     drop-in, which stays.
-  3. Keep the way back: `cp -p` each of the two running `.mjs` files to `<name>.before-renewal` beside it.
-  4. Install both new files root-owned 0444 as `<name>.new` beside the old ones and check their sha256 against step 1.
-     `qorpera-model-login-helper.service` is not changed.
-  5. `systemctl stop qorpera-model-login-helper`, `mv` both `.new` files over the old names, `systemctl start`. Wait for
+     /opt/qorpera-model-login-helper/*.mjs` is written down, and the isolation child's is step 1's (if not, it is
+     replaced as well, the same way); `pgrep -c -u qorpera-login-helper bwrap` is 0: no sign-in and no renewal in flight.
+  3. Keep the way back: `cp -p` the running file to `qorpera-model-login-helper.mjs.before-renewal` beside it.
+  4. Install the new file root-owned 0444 as `qorpera-model-login-helper.mjs.new` beside it and check its sha256 against
+     step 1.
+  5. `systemctl stop qorpera-model-login-helper`, `mv` the `.new` file over the old name, `systemctl start`. Wait for
      `sandbox self-check ok` and `Claude sign-ins and Claude login checks on (pinned Claude Code).` The broker stays up:
-     it opens the helper's socket anew for each request.
-  6. Renew one login without a run and without a sign-in: its owner presses refresh on the login's usage in Settings.
-     Within about 15 seconds `version` is one higher, `renewed_at` is now, `failures` 0. A login that was never renewed
+     it opens the helper's socket anew for each request. Three starts in five minutes are the unit's limit.
+  6. Renew one login without a run and without a sign-in: the owner of a login whose access token has ended (none was
+     renewed for some hours) presses refresh on that login's usage in Settings. A token with more than 5 minutes left is
+     rightly left alone and `version` stays. Within about 15 seconds `version` is one higher, `renewed_at` is now, `failures` 0. A login that was never renewed
      still has its first refresh token, unused, so it needs no new sign-in while the login itself has not ended; the
      table above tells which of the two it is.
   7. The second host, steps 2 to 5, the same day: until then its helper still calls a token that ended `unchanged`.
@@ -1019,8 +1026,8 @@ commands wait for that renewal is a matter of the version: see "A new Claude Cod
   Interrupted on that host, from stop to ready: new sign-ins, Codex renewals and Claude checks. The stop waits for
   renewals in flight (up to 70 s, mostly none), the start hashes both pinned programs and runs the self-check, a few
   seconds. Runs go on with the login they hold. A check asked for meanwhile counts as `failed` and is asked again after
-  a minute. Way back on a host: stop, `mv` both `.before-renewal` files back, start; logins renewed meanwhile are
-  ordinary versions and stay.
+  a minute. Way back on a host: stop, `mv` the `.before-renewal` file back, start; logins renewed meanwhile are ordinary
+  versions and stay.
 - **Rollback:** `update public.qorpera_claude_parallel_runs set cap = 1;` (one run per member again). The renewer
   stays right for one run as for four. A later cleanup drops the seal-back route and functions.
 - **A Settings read renews first (23 November 2026, `20260930871000`):** apply the migration and deploy the

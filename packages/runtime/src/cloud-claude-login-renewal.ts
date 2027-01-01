@@ -192,7 +192,9 @@ export async function checkClaudeLogin(
 		}
 		const emptied = after !== undefined && !after.equals(before) && !claudeLoginToken(after).held;
 		if (status?.loggedIn === false || emptied) {
-			console.error("Model login helper: a Claude login itself has ended; its owner has to sign in again.");
+			console.error(
+				"Model login helper: a Claude login was refused, not just its access token; a second refusal means that the login itself has ended and its owner has to sign in again.",
+			);
 			return { outcome: "refused" };
 		}
 		if (after && after.byteLength >= 2 && !after.equals(before))

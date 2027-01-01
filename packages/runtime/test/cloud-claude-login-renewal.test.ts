@@ -752,13 +752,13 @@ esac`);
 		]);
 	});
 
-	it("answers refused when the login itself has ended, and says so in other words than a failed renewal", async () => {
+	it("answers refused when Claude Code signed the login out, and says so in other words than a failed renewal", async () => {
 		for (const status of [LOGGED_OUT, LOGGED_IN, "exit 3"]) {
 			const said = output.length;
 			const renewal = save('{"claudeAiOauth":{"accessToken":"","refreshToken":"","expiresAt":0}}');
 			expect((await check(ending("v1", -1), { renewal, status })).outcome).toEqual({ outcome: "refused" });
 			expect(output.slice(said)).toEqual([
-				"Model login helper: a Claude login itself has ended; its owner has to sign in again.",
+				"Model login helper: a Claude login was refused, not just its access token; a second refusal means that the login itself has ended and its owner has to sign in again.",
 			]);
 		}
 	});
