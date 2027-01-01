@@ -644,6 +644,8 @@ describe("the company's page", () => {
 			threadId: null,
 			answers: [],
 			answerIn: null,
+			cut: false,
+			bcc: [],
 		};
 		const letters = vi.fn(async () => ({ letters: [letter], more: false }));
 		const facts = view({
@@ -805,7 +807,7 @@ describe("the company's page", () => {
 		const unseen = () => [text(".company-unseen > p"), text(".company-unseen details")];
 		const both = [
 			"Qorpera does not see everything an agent does on its own machine.",
-			expect.stringMatching(/^Read moreAn agent works with files and programs on a computer of its own\./),
+			expect.stringMatching(/^Read moreEverything from the company's own addresses stands here\./),
 		];
 		expect(text(".company-each summary")).toBe("What Qorpera does not see");
 		expect(unseen()).toEqual(both);

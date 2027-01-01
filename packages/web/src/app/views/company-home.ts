@@ -465,7 +465,7 @@ export class CompanyHome {
 						"p",
 						null,
 						t(
-							"An agent works with files and programs on a computer of its own. What it does there stands here only when it reaches somebody outside. What a live app's own server sends does not stand here.",
+							"Everything from the company's own addresses stands here. What went out from a connected mailbox has its text there. What an agent writes through a form on a website, or sends with a command, does not stand here.",
 						),
 					),
 				),

@@ -17,12 +17,19 @@ function stateWords({ state, at }: Letter, now: number): string {
 	}
 }
 
-function answerRow({ at, from, text }: LetterAnswer, now: number): HTMLElement {
+function answerRow({ at, from, text, cut }: LetterAnswer, now: number): HTMLElement {
 	return h(
 		"div",
 		{ class: "letter-answer" },
 		h("strong", null, t("{name} answered {time}", { name: from, time: clockWords(at, now) })),
 		h("p", { class: "letter-text" }, text ?? t("The text can not be shown here.")),
+		cut
+			? h(
+					"p",
+					{ class: "letter-none" },
+					t("The answer is longer than what stands here. All of it stands in the mailbox."),
+				)
+			: null,
 	);
 }
 
@@ -55,7 +62,7 @@ function answerPresses(letter: Letter, answer: NonNullable<LetterOptions["answer
 }
 
 function letterRow(letter: Letter, now: number, { by, answerAt, answer }: LetterOptions): HTMLElement {
-	const { to, cc, subject, text, answers, state, answerIn } = letter;
+	const { to, cc, bcc, subject, text, cut, answers, state, answerIn } = letter;
 	return h(
 		"details",
 		{ class: `letter is-${state}`, "data-letter": letter.letterId },
@@ -80,6 +87,7 @@ function letterRow(letter: Letter, now: number, { by, answerAt, answer }: Letter
 			"div",
 			{ class: "letter-body" },
 			cc.length ? h("p", { class: "letter-cc" }, t("Copy to {names}", { names: cc.join(", ") })) : null,
+			bcc.length ? h("p", { class: "letter-cc" }, t("Hidden copy to {names}", { names: bcc.join(", ") })) : null,
 			h(
 				"p",
 				{ class: "letter-text" },
@@ -88,8 +96,17 @@ function letterRow(letter: Letter, now: number, { by, answerAt, answer }: Letter
 						? t("Its text can not be read here. Look at it before you answer.")
 						: t("The text is no longer kept.")),
 			),
+			cut && text !== null
+				? h(
+						"p",
+						{ class: "letter-none" },
+						state === "waits"
+							? t("The letter is longer than what stands here. Read all of it before you answer.")
+							: t("The letter is longer than what stands here."),
+					)
+				: null,
 			state === "waits" && answerIn
-				? answer && text !== null
+				? answer && text !== null && !cut
 					? answerPresses(letter, answer, answerAt(answerIn))
 					: h("a", { class: "btn btn-small btn-primary", href: answerAt(answerIn) }, t("See it and answer"))
 				: null,

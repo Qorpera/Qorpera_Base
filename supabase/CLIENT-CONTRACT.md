@@ -3218,8 +3218,9 @@ code, and the page outside still has it: call again to publish), `done`, `built_
 and the hand-in `undone`, only once the page outside has been published without it. Refused with `55000` and `details`: `not_live`, `own_host` (every publishing there is looked through first),
 `not_by_itself`, `went_together` (it landed in one piece with other changes) or `others_wait` (something else is approved and not live yet, and would go live with it).
 
-Before the press: `takesBack` on a live hand-in (`qorpera_read_thread`) and on `made[]` of a session's page is `{answer, why, with, seconds}`, whether one press would take this change back at once, now. `yes` rests on a number:
-`seconds` is how long the last publishing took from the moment it was asked for, plus the last build where that was not part of it, and it is below 60. `tries` means that the press is taken, and why it may take longer or fail:
+Before the press: `takesBack` on a live hand-in (`qorpera_read_thread`) and on `made[]` of a session's page is `{answer, why, with, seconds, clean}`, whether one press would take this change back at once, now. `yes` rests on a number:
+`seconds` is the longest of the last five publishings of the past day, each from the moment it was asked for and with its build, and it is below 60. On a website that is built first, a `yes` also needs that nothing has landed since.
+On a plain website it needs only that nothing later touched the same files: a missing file does not stop the publishing there, so the page outside is without the change, but something later may miss it. `clean` is stricter, for a rule that decides without a person: `yes`, and nothing at all has landed since. `tries` means that the press is taken, and why it may take longer or fail:
 `later_work`, `not_published`, `not_built`, `paused`, `no_hours`, `busy`, `slow` (60 seconds or more) or `time_unknown`. `no` is exactly what the press refuses, with the same reason in the error's detail: `own_host`, `not_by_itself`,
 `not_live`, `went_together` (`with` names the others), `under_way` (answered with how far it is, not refused), `others_wait` or `built_on`. Inside the database the rule is `qorpera_one_press_takes_back(p_change_id)`.
 
@@ -3233,7 +3234,8 @@ and `threadId` on `made[]` of the company's read. `whyCode` on a thread names wh
 
 `20261001525500_the_front_page_says_who` adds `whyOwn` on a thread (the agent's own sentence beside a `back_` code), `answered` on a hand-in (`{yes, byUserId, at}`, null while it waits; `byUserId` is null for a no, whose
 sayer is not recorded), and on `day.live[]` of the company's read `yours` and `yoursAt`: how many of these changes the reader said yes to, and when the last one landed. `day.mailsWait` is how many letters
-wait for this reader's yes, and `qorpera_read_letters` lists a waiting letter of the company however long it has waited.
+this reader can say yes to, by the same condition as `answerIn`. `qorpera_read_letters` lists a waiting letter of the company however long it has waited, and with its whole text. `to`, `cc` and `bcc` stand apart.
+`cut` is true where a text is longer than what stands here; a page gives no yes to a letter with `cut`. On a session's page the title and the words of work that waits for a yes are never cut either.
 
 `qorpera_read_letters(p_profile_id uuid, p_thread_id uuid default null, p_hours integer default null)` → `{schema: "qorpera.letters/v1", letters[], more}` (`20261001524400_letters_can_be_opened`): what one
 thread sent, is sending or wants to send, or the whole company in the last 1 to 168 hours, the newest 100 first. Each letter is `{letterId, state: sent|sending|waits|failed, at, to[], cc[], subject, text, by, threadId,

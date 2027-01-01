@@ -1,8 +1,8 @@
 set local lock_timeout = '3s';
 
 do $$ begin
-	if to_regprocedure('public.qorpera_letters_wait(uuid,uuid)') is null or to_regprocedure('public.qorpera_read_standing_words(uuid)') is null then
-		raise exception '20261001531000 needs 20261001525500 and 20261001524600'; end if;
+	if to_regprocedure('public.qorpera_letters_waiting(uuid)') is null or to_regprocedure('public.qorpera_read_standing_words(uuid)') is null then
+		raise exception '20261001533000 needs 20261001525500 and 20261001524600'; end if;
 end $$;
 
 create table public.qorpera_letter_settings (
@@ -50,29 +50,11 @@ begin
 	return public.qorpera_letters_asked_first(p_profile_id);
 end $$;
 
-create function public.qorpera_letters_waiting(p_profile_id uuid, p_user_id uuid)
-returns setof public.qorpera_action_reviews language sql stable security definer set search_path = '' as $$
-	select review.* from public.qorpera_action_reviews as review
-	where review.profile_id = p_profile_id and review.tool_name = 'send_mail' and review.decision = 'ask' and review.answer is null and review.consumed_at is null
-		and (review.approver_scope = 'member' and review.approver_user_id = p_user_id or review.approver_scope = 'owners_admins' and exists (
-			select 1 from public.qorpera_profile_members as member where member.profile_id = p_profile_id and member.user_id = p_user_id and member.role in ('owner', 'admin')))
-$$;
-create or replace function public.qorpera_letters_wait(p_profile_id uuid, p_user_id uuid)
-returns integer language sql stable security definer set search_path = '' as $$
-	select count(*)::integer from public.qorpera_letters_waiting(p_profile_id, p_user_id)
-$$;
-
-create function public.qorpera_letter_call(p_review public.qorpera_action_reviews)
-returns jsonb language sql stable security definer set search_path = '' as $$
-	select case when jsonb_typeof(read.call -> 'input') = 'object' then read.call -> 'input' else coalesce(read.call, '{}') end
-	from (select public.qorpera_mail_json_object(p_review.action ->> 'arguments') as call) as read
-$$;
-
 create function public.qorpera_letter_received(p_profile_id uuid, p_delivery_id text)
 returns jsonb language sql stable security definer set search_path = '' as $$
 	select jsonb_build_object('at', public.qorpera_thread_time(received.received_at), 'from', coalesce(nullif(btrim(received.from_name), ''), received.from_address), 'subject', received.subject,
 		'text', case when coalesce(received.account, public.qorpera_mail_account(received.profile_id, received.environment_id, received.delivered_to)) is null and jsonb_typeof(body.message -> 'text') = 'string'
-			then left(body.message ->> 'text', 16000) end)
+			then left(body.message ->> 'text', 16000) end, 'cut', char_length(body.message ->> 'text') > 16000)
 	from public.qorpera_mail_received as received left join public.qorpera_event_deliveries as delivery on delivery.id = received.delivery_id
 	cross join lateral (select case when delivery.body is not null then public.qorpera_mail_json_object(convert_from(delivery.body, 'UTF8')) end as message) as body
 	where received.profile_id = p_profile_id and received.delivery_id::text = lower(p_delivery_id)
@@ -151,7 +133,7 @@ begin
 	), letter as (
 		select mail.created_at as at, jsonb_build_object('letterId', mail.id, 'state', case mail.status when 'sent' then 'sent' when 'failed' then 'failed' when 'cancelled' then 'failed' else 'sending' end,
 			'at', public.qorpera_thread_time(case when mail.status = 'sent' then coalesce(mail.settled_at, mail.created_at) else mail.created_at end), 'to', to_jsonb(mail.recipients_to), 'cc', to_jsonb(mail.recipients_cc),
-			'subject', mail.subject, 'text', left(mail.body, 16000), 'by', coalesce(writer.name, public.qorpera_company_member_name(mail.profile_id, mail.member_user_id), mail.from_name), 'threadId', writer.id,
+			'bcc', '[]'::jsonb, 'subject', mail.subject, 'text', mail.body, 'cut', false, 'by', coalesce(writer.name, public.qorpera_company_member_name(mail.profile_id, mail.member_user_id), mail.from_name), 'threadId', writer.id,
 			'why', public.qorpera_letter_why(whole.itself), 'answersTo', public.qorpera_letter_received(mail.profile_id, mail.in_reply_to_delivery_id::text), 'mayCorrect', false,
 			'answers', public.qorpera_letter_answers(whole.itself), 'answerIn', null) as told
 		from mail join lateral (select item as itself from public.qorpera_company_mail_outbox as item where item.id = mail.id) as whole on true
@@ -159,7 +141,7 @@ begin
 			where wake.source_kind = 'worker-dispatch' and wake.run_id = coalesce(mail.run_id, (select review.run_id from public.qorpera_action_reviews as review where review.id = mail.review_id)) limit 1) as writer on true
 		union all
 		select (asked.itself).created_at, jsonb_build_object('letterId', (asked.itself).id, 'state', 'waits', 'at', public.qorpera_thread_time((asked.itself).created_at),
-			'to', to_jsonb(public.qorpera_mail_call_recipients((asked.itself).action ->> 'arguments')), 'cc', '[]'::jsonb, 'subject', asked.call ->> 'subject', 'text', left(asked.call ->> 'text', 16000),
+			'to', public.qorpera_letter_addresses(asked.call, 'to'), 'cc', public.qorpera_letter_addresses(asked.call, 'cc'), 'bcc', public.qorpera_letter_addresses(asked.call, 'bcc'), 'subject', asked.call ->> 'subject', 'text', asked.call ->> 'text', 'cut', false,
 			'by', coalesce(writer.name, (select staff.display_name from public.qorpera_profile_staff as staff where staff.profile_id = p_profile_id and staff.staff_agent_id = (asked.itself).staff_agent_id), ''), 'threadId', writer.id,
 			'why', public.qorpera_letter_asks(asked.itself), 'answersTo', public.qorpera_letter_received(p_profile_id, asked.call ->> 'inReplyTo'),
 			'mayCorrect', may.answer and jsonb_typeof(asked.call -> 'text') = 'string' and jsonb_typeof(asked.call -> 'subject') = 'string' and jsonb_typeof(asked.call -> 'from') = 'string'
@@ -167,8 +149,7 @@ begin
 			'answers', '[]'::jsonb, 'answerIn', case when may.answer then (asked.itself).card_session_id end)
 		from asked left join lateral (select thread.id, thread.name from public.qorpera_wake_occurrences as wake join public.qorpera_threads as thread on thread.worker_id = wake.source_id
 			where wake.source_kind = 'worker-dispatch' and wake.run_id = (asked.itself).run_id limit 1) as writer on true
-		cross join lateral (select ((asked.itself).approver_scope = 'member' and (asked.itself).approver_user_id = auth.uid() or (asked.itself).approver_scope = 'owners_admins' and public.qorpera_can_authorize_profile(p_profile_id))
-			and (asked.itself).card_session_id is not null and public.qorpera_can_write_session((asked.itself).card_session_id) as answer) as may
+		cross join lateral (select public.qorpera_letter_may_answer(asked.itself) as answer) as may
 	)
 	select coalesce(jsonb_agg(late.told order by late.told ->> 'state' = 'waits' desc, late.at desc, late.told ->> 'letterId') filter (where late.place <= 100), '[]'), count(*) into v_letters, v_count
 	from (select letter.*, row_number() over (order by letter.told ->> 'state' = 'waits' desc, letter.at desc, letter.told ->> 'letterId') as place from letter) as late;
@@ -294,12 +275,12 @@ $patch$],
 		$patch$			(card.told ->> 'count')::integer - letters.waiting, null, null, null::uuid, (card.told ->> 'sessionId')::uuid,$patch$],
 	array['public.qorpera_company_needs(uuid,uuid,timestamptz)', $patch$		from jsonb_array_elements(public.qorpera_list_member_waiting_work(p_profile_id) -> 'agents') as card(told)
 $patch$, $patch$		from jsonb_array_elements(public.qorpera_list_member_waiting_work(p_profile_id) -> 'agents') as card(told)
-		cross join lateral (select case when card.told ->> 'kind' = 'approval' then count(*)::integer else 0 end as waiting from public.qorpera_letters_waiting(p_profile_id, p_user_id) as letter
-			where letter.card_session_id = (card.told ->> 'sessionId')::uuid) as letters
+		cross join lateral (select case when card.told ->> 'kind' = 'approval' then count(*)::integer else 0 end as waiting from public.qorpera_letters_waiting(p_profile_id) as letter
+			where p_user_id = auth.uid() and letter.card_session_id = (card.told ->> 'sessionId')::uuid) as letters
 		where (card.told ->> 'count')::integer > letters.waiting
 		union all
 		select 'letter', public.qorpera_letter_call(letter) ->> 'subject', array_to_string(public.qorpera_mail_call_recipients(letter.action ->> 'arguments'), ', '), 1, null, null, letter.id, letter.card_session_id, letter.staff_agent_id, letter.created_at
-		from public.qorpera_letters_waiting(p_profile_id, p_user_id) as letter
+		from public.qorpera_letters_waiting(p_profile_id) as letter where p_user_id = auth.uid()
 $patch$],
 	array['public.qorpera_company_made(uuid,timestamptz)', $patch$(select max(change.published_at) from public.qorpera_surface_changes as change where change.surface_id = item.id) as published_at,$patch$,
 		$patch$(select max(change.published_at) from public.qorpera_surface_changes as change where change.surface_id = item.id and change.status = 'merged' and not public.qorpera_change_undone(change)) as published_at,$patch$],
@@ -317,7 +298,7 @@ begin
 	for v_i in 1 .. array_length(v_patches, 1) loop
 		v_definition := pg_catalog.pg_get_functiondef(v_patches[v_i][1]::regprocedure);
 		v_count := (length(v_definition) - length(replace(v_definition, v_patches[v_i][2], ''))) / length(v_patches[v_i][2]);
-		if v_count <> 1 then raise exception '20261001531000: % has changed (% places): %', v_patches[v_i][1], v_count, left(v_patches[v_i][2], 90); end if;
+		if v_count <> 1 then raise exception '20261001533000: % has changed (% places): %', v_patches[v_i][1], v_count, left(v_patches[v_i][2], 90); end if;
 		execute replace(v_definition, v_patches[v_i][2], v_patches[v_i][3]);
 	end loop;
 end $do$;
@@ -326,7 +307,7 @@ do $$
 declare v_name regprocedure;
 begin
 	for v_name in select procedure.oid::regprocedure from pg_catalog.pg_proc as procedure where procedure.pronamespace = 'public'::regnamespace
-		and procedure.proname in ('qorpera_letters_ask_first', 'qorpera_company_member_name', 'qorpera_letters_asked_first', 'qorpera_set_letters_ask_first', 'qorpera_letters_waiting', 'qorpera_letter_call', 'qorpera_letter_received',
+		and procedure.proname in ('qorpera_letters_ask_first', 'qorpera_company_member_name', 'qorpera_letters_asked_first', 'qorpera_set_letters_ask_first', 'qorpera_letter_received',
 			'qorpera_letter_review', 'qorpera_letter_why', 'qorpera_letter_asks', 'qorpera_send_letter_corrected', 'qorpera_change_refused_by', 'qorpera_change_decided', 'qorpera_surface_published_at', 'qorpera_read_thing_history', 'qorpera_correct_standing_word') loop
 		execute format('revoke all on function %s from public, anon, authenticated, service_role, qorpera_secret_broker', v_name);
 		if v_name::text ~ '^(qorpera_|public\.qorpera_)(set_letters_ask_first|send_letter_corrected|read_thing_history|correct_standing_word)\(' then execute format('grant execute on function %s to authenticated', v_name); end if;

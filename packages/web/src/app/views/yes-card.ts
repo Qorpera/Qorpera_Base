@@ -1,3 +1,4 @@
+import { THREAD_LIMITS } from "@qorpera/contracts";
 import { button, h, icon } from "../../ui/dom.ts";
 import { t } from "../../ui/preferences.ts";
 import type { AskedYes, CardSide } from "../thread.ts";
@@ -26,6 +27,7 @@ export class YesCard {
 	#side: Side = "next";
 	#whole = false;
 	#writing: "no" | "change" | undefined;
+	#tooLong = 0;
 	#pressed = false;
 	#told = false;
 	#version: string | undefined;
@@ -286,6 +288,7 @@ export class YesCard {
 			problem,
 			way,
 			this.#writing,
+			this.#tooLong,
 			without,
 			asked,
 			since,
@@ -455,6 +458,11 @@ export class YesCard {
 						this.#why.focus();
 						return;
 					}
+					this.#tooLong = says.length > THREAD_LIMITS.wishChars ? says.length : 0;
+					if (this.#tooLong) {
+						this.#again();
+						return;
+					}
 					void this.#ask?.askForChange?.(says).then((went) => {
 						if (!went) return;
 						this.#why.value = "";
@@ -467,6 +475,16 @@ export class YesCard {
 			},
 			h("span", { class: "thread-no-label" }, label),
 			this.#why,
+			this.#tooLong
+				? h(
+						"p",
+						{ class: "thread-yes-problem", role: "alert" },
+						t("It can be at most {count} characters, and this is {long}.", {
+							count: THREAD_LIMITS.wishChars,
+							long: this.#tooLong,
+						}),
+					)
+				: null,
 			h(
 				"div",
 				{ class: "thread-yes-acts" },
