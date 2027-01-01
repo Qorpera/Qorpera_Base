@@ -24,7 +24,7 @@ begin
 	perform pg_temp.base_assert(pg_temp.ag_told() = 'Olga untaken' and pg_temp.am_claims() = '[]' and not public.qorpera_login_mail_tick() and pg_temp.ag_reads() -> 'mails' = 'false', '1: nothing goes out until an operator says so');
 	perform pg_temp.am_on();
 	v := pg_temp.tr_calls(v_binding, 'qorpera_thread_turn');
-	perform pg_temp.base_assert(v -> 'mayPromise' = 'true' and v #> '{agreements,0,mayPromise}' = 'true' and pg_temp.ag_reads() -> 'mails' = 'true', '1: from then on an agent may promise');
+	perform pg_temp.base_assert(v -> 'mails' = 'true' and v #> '{agreements,0,mayPromise}' = 'false' and pg_temp.ag_reads() -> 'mails' = 'true', '1: from then on the thread knows it, and still promises nothing that nobody has taken: ' || (v -> 'agreements')::text);
 	perform pg_temp.base_assert(public.qorpera_login_mail_tick(), '1: and what waits is handed over, with the login mails off');
 	v := pg_temp.am_claims();
 	v_job := v -> 0;
@@ -49,6 +49,10 @@ begin
 	perform public.qorpera_agreements_pass(clock_timestamp());
 	perform pg_temp.ag_answers(pg_temp.ag_ida(), 'seen');
 	perform pg_temp.base_assert(pg_temp.am_claims() = '[]', '4: nobody reads that it waits once somebody has taken it');
+	perform pg_temp.base_assert(public.qorpera_thread_agreements(pg_temp.tr_thread(), clock_timestamp()) #> '{0,mayPromise}' = 'true', '4: and then it may be promised');
+	perform pg_temp.am_on(false);
+	perform pg_temp.base_assert(public.qorpera_thread_agreements(pg_temp.tr_thread(), clock_timestamp()) #> '{0,mayPromise}' = 'false', '4: until an operator turns the mail off again');
+	perform pg_temp.am_on();
 	perform pg_temp.ag_makes(v_binding, 'b', jsonb_build_object('agreement', 1, 'time', '10:00'));
 	perform pg_temp.ag_makes(v_binding, 'c', jsonb_build_object('agreement', 1, 'time', '14:30'));
 	v := pg_temp.am_claims();
@@ -96,8 +100,10 @@ declare v_binding jsonb := pg_temp.tr_starts(); v_role text; v jsonb;
 begin
 	perform pg_temp.am_on();
 	update public.qorpera_platform_mails set trouble = 'no_key', since = clock_timestamp() where mail = 'login';
-	v := pg_temp.ag_makes(v_binding, 'a');
-	perform pg_temp.base_assert(v -> 'mayPromise' = 'false' and pg_temp.ag_reads() -> 'mails' = 'false', '8: a mail nobody can send lets no agent promise anything: ' || v::text);
+	perform pg_temp.ag_makes(v_binding, 'a');
+	perform pg_temp.ag_answers(pg_temp.ag_ida(), 'seen');
+	v := pg_temp.tr_calls(v_binding, 'qorpera_thread_turn');
+	perform pg_temp.base_assert(v #> '{agreements,0,mayPromise}' = 'false' and v -> 'mails' = 'false' and pg_temp.ag_reads() -> 'mails' = 'false', '8: a mail nobody can send lets no agent promise anything: ' || (v -> 'agreements')::text);
 	foreach v_role in array array['anon', 'authenticated', 'qorpera_secret_broker'] loop
 		perform pg_temp.base_assert(not has_function_privilege(v_role, 'public.qorpera_claim_agreement_mails(integer,uuid)', 'execute') and not has_function_privilege(v_role, 'public.qorpera_finish_agreement_mail(uuid,uuid,text,text,boolean)', 'execute'), '8: ' || v_role || ' takes mails'); end loop;
 	perform pg_temp.base_assert(pg_temp.cis_error(format('select pg_temp.cis_member(%L, ''select public.qorpera_claim_agreement_mails(1, gen_random_uuid())'')', pg_temp.cis_dana())) like '42501%', '8: no member takes one');

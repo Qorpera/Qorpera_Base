@@ -9,7 +9,7 @@ end $$;
 
 alter table public.qorpera_login_mail_settings add column agreements boolean not null default false;
 comment on column public.qorpera_login_mail_settings.agreements is
-	'20261001531000: whether people are told by mail what they have to do for somebody outside. Off until an operator turns it on; until then no agent may promise it.';
+	'20261001531000: whether people are told by mail what they have to do for somebody outside. Off until an operator turns it on; until then no agent may promise any of it.';
 
 alter table public.qorpera_agreement_news
 	add column mail_id uuid not null default extensions.gen_random_uuid(),

@@ -9,10 +9,10 @@ export interface RpcCatalogEntry {
 }
 
 export const RPC_CATALOG_META = {
-	migrationCount: 1047,
-	lastMigration: "20261001530000_agreements.sql",
-	migrationsSha256: "2427458d7d175012b728df012d82e88c923754df4c82e00e75f3df53b4ac4b1a",
-	rpcCount: 3703,
+	migrationCount: 1048,
+	lastMigration: "20261001531000_the_mail_about_an_agreement.sql",
+	migrationsSha256: "0e03db9853678f853e097de63e877a5073aea67806cdf622b68dbb94cb1d964a",
+	rpcCount: 3707,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -103,7 +103,9 @@ export const RPC_CATALOG = {
 	qorpera_agreement_line: { overloads: [{ r: ["p_agreement"], o: [] }], roles: [] },
 	qorpera_agreement_looked_after: { overloads: [{ r: ["p_agreement_id","p_at"], o: [] }], roles: [] },
 	qorpera_agreement_loud_at: { overloads: [{ r: ["p_agreement"], o: [] }], roles: [] },
+	qorpera_agreement_mail: { overloads: [{ r: ["p_news","p_at"], o: [] }], roles: [] },
 	qorpera_agreement_mails_on: { overloads: [{ r: [], o: [] }], roles: [] },
+	qorpera_agreement_mails_open: { overloads: [{ r: ["p_at"], o: [] }], roles: [] },
 	qorpera_agreement_may_end: { overloads: [{ r: ["p_agreement","p_user_id","p_at"], o: [] }], roles: [] },
 	qorpera_agreement_may_promise: { overloads: [{ r: ["p_agreement"], o: [] }], roles: [] },
 	qorpera_agreement_may_take: { overloads: [{ r: ["p_agreement","p_user_id","p_at"], o: [] }], roles: [] },
@@ -366,6 +368,7 @@ export const RPC_CATALOG = {
 	qorpera_choose_member_sessions_account: { overloads: [{ r: ["p_profile_id","p_from_connection_id","p_connection_id"], o: [] }], roles: ["authenticated"] },
 	qorpera_choose_routine_payer: { overloads: [{ r: ["p_profile_id","p_routine_id","p_claude"], o: [] }], roles: ["authenticated"] },
 	qorpera_choose_surface_change_option: { overloads: [{ r: ["p_change_id"], o: [] }], roles: ["authenticated","service_role"] },
+	qorpera_claim_agreement_mails: { overloads: [{ r: ["p_limit","p_lease_id"], o: [] }], roles: ["service_role"] },
 	qorpera_claim_bank_summary_file: { overloads: [{ r: ["p_worker","p_lease_seconds"], o: [] }], roles: ["service_role"] },
 	qorpera_claim_bank_sync: { overloads: [{ r: ["p_broker_authority_id","p_broker_capability_sha256"], o: [] }], roles: [] },
 	qorpera_claim_claude_login_reset: { overloads: [{ r: ["p_broker_authority_id","p_broker_capability_sha256","p_request_id","p_capability_sha256","p_claim"], o: [] }], roles: [] },
@@ -1195,6 +1198,7 @@ export const RPC_CATALOG = {
 	qorpera_find_account_by_email: { overloads: [{ r: ["p_email"], o: [] }], roles: ["authenticated","service_role"] },
 	qorpera_find_agent_mail: { overloads: [{ r: ["p_binding","p_request"], o: [] }], roles: ["service_role"] },
 	qorpera_find_company_accounts: { overloads: [{ r: ["p_binding","p_request"], o: [] }], roles: ["service_role"] },
+	qorpera_finish_agreement_mail: { overloads: [{ r: ["p_mail_id","p_lease_id","p_provider_message_id"], o: ["p_error","p_retryable"] }], roles: ["service_role"] },
 	qorpera_finish_bank_summary_file: { overloads: [{ r: ["p_worker","p_profile_id","p_generation"], o: ["p_problem"] }], roles: ["service_role"] },
 	qorpera_finish_bank_sync: { overloads: [{ r: ["p_broker_authority_id","p_broker_capability_sha256","p_secret_id","p_secret_version","p_lease_id","p_outcome","p_summary","p_consent_until","p_fetch","p_error"], o: [] }], roles: [] },
 	qorpera_finish_chatgpt_plan_revocation: { overloads: [{ r: ["p_broker_authority_id","p_broker_capability_sha256","p_login_id","p_revocation_token","p_base_version"], o: [] }], roles: [] },

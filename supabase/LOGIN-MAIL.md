@@ -95,9 +95,9 @@ Off by default, and a switch of its own:
 update public.qorpera_login_mail_settings set agreements = true, updated_at = clock_timestamp();
 ```
 
-**This switch decides more than mails.** Until it is on, and whenever `qorpera_platform_mails` says that the login mails
-cannot be handed over, every agent is told that it may only offer what needs a person here, and not promise it. Before it
-is turned on, `login-mail` has to be live from this version on, and one mail has to have arrived. The same line with
+**This switch decides more than mails.** An agent may promise a customer only what a member has taken, and only while this
+is on and `qorpera_platform_mails` names no trouble with the login mails. Until then it offers and nothing more, and a thread
+sends no letters by itself. Before it is turned on, `login-mail` has to be live from this version on, and one mail has to have arrived. The same line with
 `false` stops the mails and the promising at once.
 
 ```sql
