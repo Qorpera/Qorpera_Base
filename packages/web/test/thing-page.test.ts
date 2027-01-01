@@ -29,6 +29,27 @@ async function opened(surface = summary(), manage = true) {
 	await store.load();
 	const hosting = fakeSiteHosting();
 	const putLive = vi.fn(async () => undefined);
+	const history = vi.fn(async () => ({
+		publishedAt: "2027-01-04T11:00:00.000Z",
+		pieces: [
+			{
+				changeId: HOSTED_SITE,
+				sessionId: HOSTED_SITE,
+				title: "A booking button",
+				liveAt: "2027-01-04T10:50:00.000Z",
+				gone: { at: "2027-01-04T11:00:00.000Z", byUserId: userA.id },
+				decided: { how: "yes" as const, byUserId: userA.id, at: "2027-01-04T10:49:00.000Z" },
+			},
+			{
+				changeId: HOSTED_SITE,
+				sessionId: HOSTED_SITE,
+				title: "Prices",
+				liveAt: "2027-01-03T18:59:00.000Z",
+				gone: null,
+				decided: { how: "nobody" as const, byUserId: null, at: null },
+			},
+		],
+	}));
 	const page = new ThingPage(company, surface.slug, {
 		store,
 		mount: () => undefined,
@@ -36,6 +57,7 @@ async function opened(surface = summary(), manage = true) {
 		siteHosting: () => ({ siteId: HOSTED_SITE, client: hosting.client }),
 		managesSites: () => manage,
 		putLive,
+		history,
 	});
 	document.body.append(page.el);
 	cleanup.push(() => {
@@ -92,6 +114,19 @@ describe("the page of a thing", () => {
 		sheet().querySelector<HTMLButtonElement>(".surface-address-go")!.click();
 		for (let turn = 0; turn < 6; turn++) await settle();
 		expect(client.setPublic).not.toHaveBeenCalled();
+	});
+
+	it("says of every piece when it went live, who decided, and who took it back", async () => {
+		const { page } = await opened();
+		await settle();
+		const lines = [...page.el.querySelectorAll(".thing-page-pieces li")].map((item) =>
+			[...item.children].map((part) => part.textContent),
+		);
+		expect(lines.map(([title]) => title)).toEqual(["A booking button", "Prices"]);
+		expect(lines[0]![2]).toMatch(/^You said yes .+\.$/);
+		expect(lines[0]![3]).toMatch(/^You took it back .+\.$/);
+		expect(lines[1]![2]).toBe("Nobody said yes: it went live by itself.");
+		expect(lines[1]![1]).not.toBe(lines[0]![1]);
 	});
 
 	it("offers no address where there is none", async () => {

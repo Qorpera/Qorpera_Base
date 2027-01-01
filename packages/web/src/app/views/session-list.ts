@@ -2,7 +2,9 @@ import type { CompanyNeed, CompanySessionsView, CompanyWork } from "../../cloud/
 import { agentFigure, figureElement } from "../../ui/avatar.ts";
 import { h } from "../../ui/dom.ts";
 import { presentationLocale, t } from "../../ui/preferences.ts";
+import { agreementLine } from "../agreement-words.ts";
 import type { CompanyController } from "../company.ts";
+import { agreementsOf } from "../company-agreements.ts";
 import {
 	type CompanyNames,
 	elsewhereWords,
@@ -14,7 +16,8 @@ import {
 	workLine,
 	workName,
 } from "../company-words.ts";
-import { sessionHash, surfaceHash, thingHash } from "../router.ts";
+import { lettersHash, sessionHash, surfaceHash, thingHash } from "../router.ts";
+import { surfaceLookOf } from "../surface-kinds.ts";
 import { surfaceBySlug, surfacesOf } from "../surfaces-store.ts";
 import { threadsOn } from "../threads.ts";
 import { sessionCrew } from "./surface-crew.ts";
@@ -45,6 +48,7 @@ export function sessionFigure(
 }
 
 interface Target {
+	readonly kind?: string;
 	readonly surfaceSlug: string | null;
 	readonly sessionId: string | null;
 	readonly conversationId: string | null;
@@ -53,6 +57,9 @@ interface Target {
 
 export function targetHref(company: CompanyController, target: Target): string | undefined {
 	const profileId = company.profile.profileId;
+	if (target.kind === "letter" || target.kind === "letter_failed" || target.kind === "letter_unsure")
+		return lettersHash(profileId, target.sessionId ?? undefined);
+	if (target.kind === "agreement" && target.sessionId) return `#/c/${profileId}/agreement/${target.sessionId}`;
 	if (target.surfaceSlug && !threadsOn(company)) return surfaceHash(profileId, target.surfaceSlug);
 	if (target.surfaceSlug && target.sessionId) return sessionHash(profileId, target.sessionId);
 	if (target.surfaceSlug) return thingHash(profileId, target.surfaceSlug);
@@ -180,12 +187,14 @@ export class SessionList {
 		if (shown) this.update(shown.view, shown.now, this.#active, shown.threads);
 	}
 
+	beside: (need: CompanyNeed) => boolean = () => false;
+
 	update(view: CompanySessionsView | undefined, now: number, activeId?: string, threads?: ThreadRows): void {
 		this.#active = activeId;
 		this.#shown = { view, now, ...(threads ? { threads } : {}) };
 		this.el.classList.toggle("has-threads", threads !== undefined);
 		const names = companyNames(this.#company);
-		const needs = view?.needs ?? [];
+		const needs = openNeeds(this.#company, view).filter((need) => need.kind !== "agreement" || !this.beside(need));
 		const lately = needs.filter((need) => !hasWaitedLong(need, now));
 		const first = lately.length > NEEDS_SHOWN + 1 ? lately.slice(0, NEEDS_SHOWN) : lately;
 		const hidden = lately.length - first.length;
@@ -257,13 +266,21 @@ export class SessionList {
 
 	#need(need: CompanyNeed, names: CompanyNames, now: number): RowModel {
 		const age = needAge(need, now);
-		const id = need.sessionId ?? need.conversationId ?? need.surfaceSlug ?? need.kind;
+		const id =
+			need.sessionId ?? need.conversationId ?? need.surfaceSlug ?? `${need.kind}:${need.title}:${need.since}`;
 		return {
 			key: `needs:${need.kind}:${id}`,
 			...(need.surfaceSlug && need.sessionId ? { id: need.sessionId } : {}),
 			tone: "needs",
 			name: needName(need, names),
-			line: needLine(need),
+			line:
+				need.kind === "agreement"
+					? agreementLine(
+							agreementsOf(this.#company)?.state.view?.standing.find(
+								(item) => item.agreementId === need.sessionId,
+							),
+						)
+					: needLine(need),
 			...(age ? { tag: age } : {}),
 			mine: false,
 			quiet: false,
@@ -336,4 +353,26 @@ export class SessionList {
 		if (focused) queueMicrotask(() => el.isConnected && el.focus({ preventScroll: true }));
 		return el;
 	}
+}
+
+export function openNeeds(company: CompanyController, view: CompanySessionsView | undefined): readonly CompanyNeed[] {
+	const agreed = agreementsOf(company)?.state.view;
+	const answered = new Set(
+		[...(agreed?.standing ?? []), ...(agreed?.past ?? [])]
+			.filter((item) => !item.needsYou)
+			.map((item) => item.agreementId),
+	);
+	return (view?.needs ?? []).filter((need) => need.kind !== "agreement" || !answered.has(need.sessionId ?? ""));
+}
+
+export function hasAgreementCard(company: CompanyController, need: CompanyNeed): boolean {
+	const standing = agreementsOf(company)?.state.view?.standing ?? [];
+	return need.kind === "agreement" && standing.some((item) => item.agreementId === need.sessionId);
+}
+
+export function mailboxHref(company: CompanyController): string | undefined {
+	const inbox = surfacesOf(company)?.state.surfaces.find(
+		(surface) => surface.status === "active" && surfaceLookOf(surface).kind === "inbox",
+	);
+	return inbox ? surfaceHash(company.profile.profileId, inbox.slug) : undefined;
 }

@@ -121,6 +121,14 @@ export const THREAD_REFUSALS = [
 	"ended",
 	"not_allowed",
 	"wishes_open",
+	"no_such_agreement",
+	"agreement_over",
+	"not_outside",
+	"no_such_person",
+	"said_by_member",
+	"no_such_letter",
+	"day_is_over",
+	"too_many_agreements",
 ] as const;
 export type ThreadRefusal = (typeof THREAD_REFUSALS)[number];
 
@@ -153,6 +161,14 @@ export const THREAD_LIMITS = {
 	wishChars: 1_000,
 	wishDidChars: 300,
 	wishSawChars: 300,
+	agreementsWaiting: 12,
+	agreementWhatChars: 300,
+	agreementWhereChars: 200,
+	agreementNameChars: 160,
+	agreementReachChars: 320,
+	agreementSaid: 6,
+	agreementSaidChars: 500,
+	agreementWordChars: 300,
 	stopMs: 30_000,
 	pageEntries: 100,
 } as const;
@@ -216,6 +232,13 @@ export interface ThreadWishSeen {
 	readonly wish: number;
 	readonly met: ThreadWishAnswer;
 	readonly saw: string;
+}
+
+export interface ThreadStandingWord {
+	readonly wordId: string;
+	readonly says: string;
+	readonly by: string;
+	readonly at: string;
 }
 
 export const THREAD_SETTLED_STATES = ["landed", "undone", "dropped"] as const satisfies readonly ThreadHandInState[];
@@ -314,7 +337,113 @@ export interface ThreadOther {
 	readonly left: string | null;
 }
 
+export const AGREEMENT_STATES = ["waits", "cannot", "taken", "moved", "cancelled", "done", "fell_through"] as const;
+export type AgreementState = (typeof AGREEMENT_STATES)[number];
+export const AGREEMENT_ANSWERS = ["seen", "cannot", "done", "fell_through"] as const;
+export type AgreementAnswer = (typeof AGREEMENT_ANSWERS)[number];
+export const AGREEMENT_EVENTS = ["made", "moved", "cancelled", ...AGREEMENT_ANSWERS, "left"] as const;
+export type AgreementEventKind = (typeof AGREEMENT_EVENTS)[number];
+
+export interface AgreementDetails {
+	readonly what: string;
+	readonly where: string | null;
+	readonly day: string | null;
+	readonly time: string | null;
+	readonly zone: string;
+	readonly with: { readonly name: string; readonly reach: string | null };
+}
+
+export interface AgreementLine {
+	readonly by: string;
+	readonly says: string;
+}
+
+export type ThreadAgreementAsk = { readonly key: string } & (
+	| { readonly agreement: number; readonly cancelled: string }
+	| {
+			readonly agreement?: number;
+			readonly what: string;
+			readonly where?: string;
+			readonly day?: string;
+			readonly time?: string;
+			readonly with: { readonly name: string; readonly reach?: string };
+			readonly for?: string;
+			readonly letter?: string;
+			readonly said: readonly AgreementLine[];
+	  }
+);
+
+export interface ThreadAgreementAnswer {
+	readonly agreement: number;
+	readonly agreementId: string;
+	readonly version: number;
+	readonly mayPromise: boolean;
+	readonly says: string;
+}
+
+export interface ThreadAgreement extends AgreementDetails {
+	readonly agreement: number;
+	readonly version: number;
+	readonly state: AgreementState;
+	readonly for: string | null;
+	readonly takenBy: string | null;
+	readonly mayPromise: boolean;
+	readonly lastWord: {
+		readonly kind: AgreementEventKind;
+		readonly by: string;
+		readonly says: string | null;
+		readonly at: string;
+	} | null;
+}
+
+export interface Agreement extends AgreementDetails {
+	readonly agreementId: string;
+	readonly number: number;
+	readonly version: number;
+	readonly state: AgreementState;
+	readonly thread: {
+		readonly threadId: string;
+		readonly number: number;
+		readonly name: string;
+		readonly state: ThreadState;
+	};
+	readonly at: string | null;
+	readonly for: string | null;
+	readonly waitsFor: string | null;
+	readonly takenBy: { readonly name: string; readonly at: string; readonly you: boolean } | null;
+	readonly before: AgreementDetails | null;
+	readonly said: readonly AgreementLine[];
+	readonly cancelledWhy: string | null;
+	readonly letter: {
+		readonly letterId: string;
+		readonly mailThreadId: string;
+		readonly from: string;
+		readonly subject: string | null;
+		readonly at: string;
+	} | null;
+	readonly happened: readonly {
+		readonly kind: AgreementEventKind;
+		readonly by: string;
+		readonly says: string | null;
+		readonly at: string;
+		readonly version: number;
+	}[];
+	readonly loud: boolean;
+	readonly nobodyAnswers: boolean;
+	readonly needsYou: boolean;
+	readonly mayAnswer: readonly AgreementAnswer[];
+}
+
+export interface Agreements {
+	readonly schema: "qorpera.agreements/v1";
+	readonly mails: boolean;
+	readonly needsYou: number;
+	readonly standing: readonly Agreement[];
+	readonly past: readonly Agreement[];
+}
+
 export interface ThreadLetter {
+	readonly letterId: string;
 	readonly at: string;
 	readonly mailbox: string;
 	readonly from: string;
@@ -346,6 +475,9 @@ export interface ThreadTurn {
 	readonly mailboxes: readonly string[];
 	readonly wishes: readonly (ThreadWish & { readonly thing: string })[];
 	readonly wishesBehind: readonly { readonly thing: string; readonly more: number }[];
+	readonly agreements: readonly ThreadAgreement[];
+	readonly people: readonly string[];
+	readonly mails: boolean;
 	readonly company: string | null;
 	readonly standing: readonly ThreadStandingWord[];
 }
@@ -431,6 +563,7 @@ export interface ThreadList {
 	readonly schema: "qorpera.threads/v1";
 	readonly on: boolean;
 	readonly mayStart: boolean;
+	readonly agreementsNeedYou: number;
 	readonly places: ThreadPlaces;
 	readonly threads: readonly ThreadSummary[];
 }
@@ -446,6 +579,11 @@ export interface ThreadEntry {
 	readonly withdraws: number | null;
 	readonly about: { readonly title: string; readonly saw: string } | null;
 	readonly standing: { readonly wordId: string; readonly over: boolean } | null;
+	readonly agreement: {
+		readonly agreementId: string;
+		readonly number: number;
+		readonly kind: AgreementEventKind;
+	} | null;
 	readonly question: {
 		readonly askId: string;
 		readonly options: SurfaceSessionQuestion["options"];
@@ -545,6 +683,7 @@ export interface StandingWord extends ThreadStandingWord {
 	readonly of: number;
 	readonly takenBack: { readonly by: string; readonly at: string; readonly left: boolean } | null;
 	readonly mayTakeBack: boolean;
+	readonly threads: readonly { readonly threadId: string; readonly name: string; readonly heard: boolean }[];
 }
 
 export interface StandingWords {
@@ -639,6 +778,11 @@ export interface ThreadCalls {
 		},
 		{ readonly told: string } | ThreadRefused
 	>;
+	readonly qorpera_thread_agrees: ThreadCall<
+		"turn",
+		{ readonly p_binding: ThreadRunBinding; readonly p_agreement: ThreadAgreementAsk },
+		ThreadAgreementAnswer | ThreadRefused
+	>;
 	readonly qorpera_thread_hands_in: ThreadCall<
 		"turn",
 		{ readonly p_binding: ThreadRunBinding; readonly p_hand_in: ThreadHandInAsk },
@@ -685,6 +829,17 @@ export interface ThreadCalls {
 			readonly p_hand_in_id?: string;
 		},
 		ThreadEntry
+	>;
+	readonly qorpera_read_agreements: ThreadCall<"web", { readonly p_profile_id: string }, Agreements>;
+	readonly qorpera_answer_agreement: ThreadCall<
+		"web",
+		{
+			readonly p_agreement_id: string;
+			readonly p_version: number;
+			readonly p_answer: AgreementAnswer;
+			readonly p_says?: string;
+		},
+		Agreement
 	>;
 	readonly qorpera_withdraw_wish: ThreadCall<
 		"web",
@@ -739,6 +894,7 @@ export const THREAD_CALLS = {
 		by: "turn",
 		args: { p_binding: "required", p_key: "required", p_number: "required", p_says: "required" },
 	},
+	qorpera_thread_agrees: { by: "turn", args: { p_binding: "required", p_agreement: "required" } },
 	qorpera_thread_hands_in: { by: "turn", args: { p_binding: "required", p_hand_in: "required" } },
 	qorpera_thread_found_false: { by: "turn", args: { p_binding: "required", p_found: "required" } },
 	qorpera_thread_leaves: { by: "turn", args: { p_binding: "required", p_heard_to: "required", p_leaves: "required" } },
@@ -761,6 +917,11 @@ export const THREAD_CALLS = {
 			p_answers: "optional",
 			p_hand_in_id: "optional",
 		},
+	},
+	qorpera_read_agreements: { by: "web", args: { p_profile_id: "required" } },
+	qorpera_answer_agreement: {
+		by: "web",
+		args: { p_agreement_id: "required", p_version: "required", p_answer: "required", p_says: "optional" },
 	},
 	qorpera_withdraw_wish: { by: "web", args: { p_thread_id: "required", p_wish: "required" } },
 	qorpera_change_thread: { by: "web", args: { p_thread_id: "required", p_change: "required" } },
@@ -801,7 +962,15 @@ export const THREAD_CALLS_KEPT = {
 	],
 } as const satisfies { readonly [Side in ThreadSide]?: readonly KnownRpcName[] };
 
-export const THREAD_TOOLS = ["hand_in", "ask_member", "tell_thread", "send_mail", "found_false", "my_goal"] as const;
+export const THREAD_TOOLS = [
+	"hand_in",
+	"ask_member",
+	"tell_thread",
+	"send_mail",
+	"found_false",
+	"my_goal",
+	"agreement",
+] as const;
 export type ThreadTool = (typeof THREAD_TOOLS)[number];
 
 export const THREAD_TOOLS_KEPT = ["company_search"] as const;
@@ -827,6 +996,11 @@ export const THREAD_PROMISES = {
 		"A version is looked at for THREAD_LIMITS.wishes open wishes of a thing: those without an answer first, the oldest before the newer. The turn lists them in wishes, and wishesBehind says how many more wait for each thing. Nobody is refused a wish, and none is dropped: what waits behind is asked as soon as those before it have their answer.",
 		"wishes on a hand-in holds them all, and stands says where each is: in, it is asked of the stranger who tries this version; answered, an earlier version answered it or the thread says why it was not done; behind, it waits behind the others and nobody has looked; after, it was written after this version was handed in and is not in it yet. A yes or a no closes in and answered. What stands behind or after stays open for the next version.",
 		"The stranger gets the wishes that are in the version word for word as ThreadWishAsked, without what the thread says it did. It answers each as ThreadWishSeen in checksSummary.wishes: all of them, once. A report of passed or failed without them is refused. One that is not met sends the hand-in back with what was seen. One that cannot be seen from outside stops nothing and stands there as unseen. met is null where nobody has looked.",
+		"An agreement is what somebody here has to do for somebody outside. qorpera_thread_agrees makes one, changes one with its number and all its details anew, or calls it off with cancelled. It belongs to the company: it stands until somebody has answered it, also when its thread has ended. The call has no field for a member's yes, for names a member or is left out for whoever can, and a line in said by a member is refused.",
+		"mayPromise on an agreement says whether the thread may tell those outside that it stands. It is true only when both hold: somebody here has seen the newest version and taken it, and the platform reminds people here by mail. mails in the turn says whether it does. Otherwise a thread offers, and says that it will ask and come back. That holds for every letter it writes. When who took it can't after all or is not in the company any more, or when it is changed, it is an offer again.",
+		"qorpera_answer_agreement is a member's own press: seen takes it, cannot gives it back, done and fell_through say what became of it. It names the version that was shown, and refuses with changed when there is a newer one. The first to take it has it. cannot and fell_through start a round of the thread, and so does seen when the agreement may be promised from then on, because those outside wait to hear it. Somebody who had taken it and leaves the company starts one too, as a word of the platform. When the thread is paused, has ended or threads are off, the company's check-in comes forward instead, and is given the agreement once. When none can run, or two hours later no letter to the one outside has gone out from that run or from a member, every owner and admin is told.",
+		"An agreement whose what, where, day, time, with or for has changed is another version. Who had taken it has to see it again, with what they saw before beside it, and until then it is not taken. One that is called off stands until they have seen that.",
+		"Who took it is told the day before and two hours before. What nobody has taken a day ahead is told to every owner and admin and to the one it is for, and once more two hours before; sooner than a day, at once; for a day without a time, until the end of that day; without a day, a day after it was made. Nobody is told the same twice.",
 		"Nothing of a thread is applied directly, whatever its thing allows: every hand-in waits for a yes.",
 		"What goes wrong with a hand-in is sent back with a word: a stranger who could not do it or could not try, a build or a check that failed, a clash when it lands. It starts no reconciliation and no run of the Co-Founder, and the thread's hand-ins start no run at all except a stranger. qorpera_reconcile_surface_changes refuses the change of a hand-in. The session of a hand-in has an origin_kind of its own, thread, which brings no check-in forward.",
 		"Nothing that happens to a hand-in cancels, archives or cleans up the worker of its thread. No hand-in names that worker, and that worker names no session.",

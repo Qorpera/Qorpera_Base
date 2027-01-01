@@ -120,6 +120,7 @@
 .letter[open] summary::after { transform: rotate(90deg); }
 .letter.is-waits summary > small { color: #8a5a00; }
 .letter.is-failed summary > small { color: var(--danger); }
+:root:not([data-theme="dark"]) :is(.letter.is-failed summary > small, .letter-acts .btn-danger) { color: #b33a2f; }
 :root[data-theme="dark"] .letter.is-waits summary > small { color: #f0b93a; }
 .letter-body { display: grid; gap: 9px; justify-items: start; padding: 2px 0 14px; }
 .letter-text { max-width: 62ch; white-space: pre-wrap; font-size: 13.5px; line-height: 20px; overflow-wrap: anywhere; }
@@ -349,4 +350,40 @@
 	.thing-page-head .thing-page-address { flex: 1 1 100%; order: 3; }
 	.new-thread form { width: 100%; margin-top: 6vh; }
 	.new-thread textarea { font-size: 16px; }
+}
+
+.letters-page { overflow-y: auto; }
+.letters-body { display: grid; gap: 26px; width: 100%; max-width: 720px; margin: 0 auto; padding: 20px 22px 60px; box-sizing: border-box; }
+.letters-body h2 { margin: 0 0 4px; color: var(--text-muted); font-size: 14px; font-weight: 620; line-height: 20px; }
+.letters-note { margin: 0; color: var(--text-muted); font-size: 13px; line-height: 19px; }
+.letters-foot { display: grid; gap: 5px; }
+.letters-foot summary { cursor: pointer; }
+.letters-foot details p { margin: 5px 0 0; }
+.letters-waiting { padding: 14px 16px; border: 1px solid var(--border-strong); border-radius: 14px; }
+.letters-first { display: grid; gap: 5px; font-size: 14px; line-height: 20px; }
+.letters-first label { display: flex; flex-direction: row; align-items: center; gap: 9px; min-height: 32px; cursor: pointer; }
+.letters-first input { width: 18px; height: 18px; margin: 0; accent-color: var(--text); }
+.letters-first p { margin: 0; color: var(--text-muted); }
+.letters-first a { justify-self: start; margin-top: 4px; color: var(--text); font-weight: 560; }
+.letter-why { margin: 0; color: var(--text-muted); font-size: 13px; line-height: 19px; }
+.letter-received { padding: 9px 12px; border-radius: 11px; background: var(--hover); font-size: 13.5px; line-height: 19px; }
+.letter-received summary { cursor: pointer; font-weight: 560; }
+.letter-correct { display: grid; gap: 9px; }
+.letter-body:has(.letter-correct) > .letter-text { display: none; }
+.letter-correct :is(input, textarea), .agreement textarea, .everybody-dialog textarea { box-sizing: border-box; width: 100%; padding: 10px 12px; border: 1px solid var(--border-strong); border-radius: 11px; background: var(--bg); color: var(--text); font: inherit; font-size: 15px; line-height: 21px; resize: vertical; }
+.letter-correct p { margin: 0; color: var(--text-muted); font-size: 13px; line-height: 19px; }
+.thing-page-pieces ul { display: grid; gap: 11px; margin: 0; padding: 0 10px; list-style: none; }
+.thing-page-pieces li { display: grid; gap: 1px; }
+.thing-page-pieces li > span { color: var(--text-muted); font-size: 12.5px; line-height: 17px; }
+.thing-page-pieces li.is-gone > strong { text-decoration: line-through; text-decoration-color: var(--text-muted); }
+@media (max-width: 760px) {
+	.letters-body { padding: 16px 16px 48px; }
+	.letters-body h2 { font-size: 15.5px; line-height: 22px; }
+	.letters-first { font-size: 16px; line-height: 23px; }
+	.letters-first label { min-height: 44px; }
+	.letters-foot summary { min-height: 32px; align-content: center; }
+	:is(.letter-acts, .company-knows, .agreement) .btn { min-height: 44px; padding-inline: 16px; font-size: 15px; }
+	.letters-first p, .letter-why, .letters-note, .letter-correct p, .thing-page-pieces li > span { font-size: 14.5px; line-height: 21px; }
+	.letter-received { font-size: 15px; line-height: 21px; }
+	.letter-correct :is(input, textarea), .agreement textarea, .everybody-dialog textarea { font-size: 16px; line-height: 23px; }
 }

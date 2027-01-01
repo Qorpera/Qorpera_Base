@@ -3127,6 +3127,20 @@ describe("the review step", () => {
 		expect(await check()).toEqual({ run: false, text: expect.stringMatching(/^APPROVAL_DECLINED: Jonas declined/) });
 	});
 
+	it("hears what the member did instead of a declined call", async () => {
+		const { check } = gate({
+			holdMs: 60_000,
+			record: { decision: "ask", card: true },
+			waits: [{ state: "declined", answeredBy: "Jonas", says: 'I am sending it myself. My words: "Thursday"' }],
+		});
+		expect(await check()).toEqual({
+			run: false,
+			text: expect.stringMatching(
+				/^APPROVAL_DECLINED: Jonas declined.* The member did this instead, in their own words: "I am sending it myself\. My words: \\"Thursday\\""$/,
+			),
+		});
+	});
+
 	it("parks an unattended call at once and says who it waits for", async () => {
 		const { check, calls } = gate({
 			holdMs: 0,

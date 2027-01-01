@@ -154,6 +154,8 @@ export interface MadeLetters {
 	readonly problem?: string;
 	answerAt(sessionId: string): string;
 	answer(letter: Letter, yes: boolean): Promise<string | undefined>;
+	correct(letter: Letter, sendId: string, subject: string, text: string): Promise<string | undefined>;
+	mine(name: string): boolean;
 }
 
 export interface ResultCard {

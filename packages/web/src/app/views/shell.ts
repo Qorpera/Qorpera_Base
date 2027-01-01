@@ -2108,11 +2108,11 @@ export function renderRail(container: HTMLElement, company: CompanyController, c
 	paintMembersFold(parts);
 	surfaceRail?.update(activeSurfaceSlug);
 	sessionRail?.update({
-		home: section === "home",
+		home: section === "home" || section === "agreement",
 		...(route.name === "company" && (section === "thread" || section === "session") && route.id
 			? { id: route.id }
 			: {}),
-		...(activeSurfaceSlug ? { slug: activeSurfaceSlug } : {}),
+		...(section === "letters" ? { slug: "letters" } : activeSurfaceSlug ? { slug: activeSurfaceSlug } : {}),
 		members: {
 			people,
 			unread: memberIds.reduce((sum, userId) => sum + (memberChats?.[userId]?.unread ?? 0), 0),

@@ -43,6 +43,15 @@ function clock(date: Date): string {
 	return presentationLocale().startsWith("da") ? `kl.\u00a0${time}` : time;
 }
 
+export function plainClock(time: string): string {
+	const words = new Intl.DateTimeFormat(presentationLocale(), {
+		hour: "2-digit",
+		minute: "2-digit",
+		timeZone: "UTC",
+	}).format(new Date(`1970-01-01T${time.slice(0, 5)}:00Z`));
+	return presentationLocale().startsWith("da") ? `kl.\u00a0${words}` : words;
+}
+
 export function clockWords(iso: string, now: number): string {
 	return whenWords(iso, now);
 }
@@ -109,6 +118,10 @@ export function workLine(work: CompanyWork, names: CompanyNames, now: number): s
 }
 
 export function needName(need: CompanyNeed, names: CompanyNames): string {
+	if (need.kind === "letter") return t("A letter to {name}", { name: need.what ?? "" });
+	if (need.kind === "letter_failed") return t("Not sent: letter to {name}", { name: need.what ?? "" });
+	if (need.kind === "letter_unsure") return t("Maybe sent: letter to {name}", { name: need.what ?? "" });
+	if (need.kind === "agreement") return need.title ?? t("Something we have promised");
 	if (need.staffAgentId) return names.agent(need.staffAgentId);
 	return need.title ?? need.surfaceTitle ?? t("A session");
 }
@@ -143,6 +156,12 @@ export function needLine(need: CompanyNeed): string {
 				: t("{count} changes are ready to go live", { count: need.count });
 		case "publish_failed":
 			return t("Could not go live");
+		case "letter":
+		case "letter_failed":
+		case "letter_unsure":
+			return need.title || t("No subject");
+		case "agreement":
+			return t("Somebody outside waits for us");
 		case "failed":
 			return need.what
 				? `${t("Stopped, and this is not confirmed: {what}", { what: need.what })}${more}`
@@ -485,7 +504,7 @@ export function dayWords(
 		});
 	if (day.mailsSent > 0 || day.mailsWait > 0)
 		facts.push({
-			label: t("Emails"),
+			label: t("Letters"),
 			value: [
 				day.mailsSent === 0
 					? ""

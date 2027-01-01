@@ -1,15 +1,16 @@
 import { connectionLost, describeError } from "../../cloud/client.ts";
 import type { CompanySessionsView, CompanyThing, CompanyWentLive } from "../../cloud/company-sessions.ts";
-import type { Letter, Letters } from "../../cloud/letters.ts";
 import { button, fmtTime, h, icon, notice } from "../../ui/dom.ts";
 import { matchesKey } from "../../ui/keys.ts";
 import { isPhoneLayout } from "../../ui/layout.ts";
 import { presentationLocale, t } from "../../ui/preferences.ts";
 import type { CompanyController } from "../company.ts";
 import { needsModelAccount } from "../company.ts";
+import { agreementsOf } from "../company-agreements.ts";
 import { companySessionsOf } from "../company-sessions.ts";
 import {
 	atWorkWords,
+	clockWords,
 	dayWords,
 	hasWaitedLong,
 	loginWords,
@@ -23,16 +24,23 @@ import {
 	wentLiveLine,
 	whenWords,
 } from "../company-words.ts";
+import { decidedWords } from "../decided-words.ts";
 import { everybodyOf } from "../everybody.ts";
-import { isOwnName } from "../own-name.ts";
-import { navigate, sessionHash, siteHash, surfaceHash, thingHash } from "../router.ts";
-import { surfaceLookOf } from "../surface-kinds.ts";
+import { lettersHash, navigate, siteHash, surfaceHash, thingHash, threadHash } from "../router.ts";
 import { surfaceBySlug, surfacesOf } from "../surfaces-store.ts";
 import { threadsOf, threadsOn } from "../threads.ts";
-import { LetterList } from "./letters.ts";
+import { AgreementCards, type AgreementsHost } from "./agreements.ts";
 import { OldList } from "./old-list.ts";
-import { companyNames, openTarget, SessionList, sessionFigure } from "./session-list.ts";
-import { TellAll, tellAllPress } from "./tell-all.ts";
+import { openEverybody } from "./open-everybody.ts";
+import {
+	companyNames,
+	hasAgreementCard,
+	mailboxHref,
+	openNeeds,
+	openTarget,
+	SessionList,
+	sessionFigure,
+} from "./session-list.ts";
 import { threadRows } from "./thread-list.ts";
 
 const SHOWN_AT_FIRST = 12;
@@ -48,12 +56,10 @@ export interface CompanyHomeHost {
 	picture(thing: CompanyThing, shown: (shown: boolean) => void, signal: AbortSignal): HTMLElement;
 	openLogins(): void;
 	turnCheckInOn(): void;
-	letters(hours: number, signal: AbortSignal): Promise<Letters>;
-	answerLetter(letter: Letter, yes: boolean): Promise<string | undefined>;
+	answerAgreement: AgreementsHost["answer"];
 	newInterface?: () => void;
 }
 
-const DAY_HOURS = 24;
 const asked = new WeakSet<CompanyController>();
 const open = new Map<CompanyController, CompanyHome>();
 
@@ -114,19 +120,11 @@ export class CompanyHome {
 	readonly #line = h("p", { class: "company-aim-line" });
 	readonly #stale = h("div", { class: "company-stale", hidden: true });
 	readonly #still = h("section", { class: "company-still", hidden: true });
+	readonly #keys = h("div", { class: "company-stale", hidden: true });
 	readonly #day = h("section", { class: "company-day", hidden: true });
 	readonly #each = h("details", { class: "company-each", hidden: true });
-	readonly #mails = h("details", { class: "company-letters", ontoggle: () => void this.#readLetters() });
-	readonly #mailsLabel = h("summary");
-	readonly #mailsNote = h("p", { role: "status", hidden: true });
-	readonly #letters = new LetterList();
-	readonly #told = new TellAll(
-		(name) => isOwnName(this.#company, name),
-		async (wordId) => await everybodyOf(this.#company)?.takeBack(wordId),
-	);
-	readonly #tellAll = tellAllPress(() => void this.#tellEverybody());
-	#mailsSent = 0;
-	#lettersFor = "";
+	readonly #agreements: AgreementCards;
+	readonly #knows = h("section", { class: "company-knows", hidden: true });
 	readonly #input: HTMLTextAreaElement;
 	readonly #sendButton: HTMLButtonElement;
 	readonly #chips = h("div", { class: "company-ask-chips" });
@@ -153,8 +151,13 @@ export class CompanyHome {
 		this.#company = company;
 		this.#host = host;
 		this.#sessions = new SessionList(company, () => this.openOld());
+		this.#sessions.beside = (need) => hasAgreementCard(company, need);
 		this.#old = new OldList(company, this.#lifetime.signal);
-		this.#mails.append(this.#mailsLabel, this.#mailsNote, this.#letters.el);
+		this.#agreements = new AgreementCards({
+			answer: (agreement, answer, says) => host.answerAgreement(agreement, answer, says),
+			threadHref: (threadId) => threadHash(company.profile.profileId, threadId),
+			mailbox: () => mailboxHref(company),
+		});
 		const label = t("Ask, or start something new");
 		this.#input = h("textarea", {
 			class: "company-ask-input",
@@ -192,8 +195,6 @@ export class CompanyHome {
 					this.#sendButton,
 				),
 				this.#problem,
-				this.#tellAll,
-				this.#told.el,
 				this.#chips,
 			),
 			sessions: h("div", { class: "company-home-sessions" }, this.#sessions.el),
@@ -221,8 +222,32 @@ export class CompanyHome {
 		const { head, ask, sessions, made } = this.#parts;
 		const day = [this.#day, this.#each];
 		const order = phone
-			? [this.#stale, head, this.#still, sessions, this.#old.el, ...day, ask, made]
-			: [this.#stale, head, this.#still, ...day, this.#old.el, ask, sessions, made];
+			? [
+					this.#stale,
+					head,
+					this.#agreements.el,
+					this.#still,
+					sessions,
+					this.#old.el,
+					this.#keys,
+					...day,
+					this.#knows,
+					ask,
+					made,
+				]
+			: [
+					this.#stale,
+					head,
+					this.#agreements.el,
+					this.#still,
+					this.#keys,
+					...day,
+					this.#old.el,
+					ask,
+					this.#knows,
+					sessions,
+					made,
+				];
 		const active = document.activeElement;
 		this.#inner.replaceChildren(...order);
 		if (active instanceof HTMLElement && this.#inner.contains(active)) active.focus({ preventScroll: true });
@@ -271,14 +296,38 @@ export class CompanyHome {
 				: [],
 		);
 		this.#drawHead(view, now);
+		const keys = threadsOf(this.#company)?.state.view?.secretsNotReleased ?? [];
+		this.#redraw("keys", this.#keys, keys, () =>
+			keys.length
+				? [
+						notice(
+							"neutral",
+							...keys.map(({ name, changed }) =>
+								h(
+									"p",
+									null,
+									changed
+										? t(
+												"{name} has been changed. Your agents don't get the new one before Qorpera has looked at it.",
+												{ name },
+											)
+										: t("Your agents don't get {name} yet. Qorpera looks at each new key first.", { name }),
+								),
+							),
+						),
+					]
+				: [],
+		);
 		this.#drawStill(view, now);
 		this.#drawDay(view, now);
-		this.#old.update(view?.needs.filter((need) => hasWaitedLong(need, now)) ?? [], writable);
+		this.#old.update(
+			openNeeds(this.#company, view).filter((need) => hasWaitedLong(need, now)),
+			writable,
+		);
 		if (view && wantsOld.delete(this.#company)) queueMicrotask(() => this.openOld());
 		this.#drawChips(view, writable);
-		const everybody = everybodyOf(this.#company)?.state.view;
-		this.#tellAll.hidden = everybody?.maySay !== true || !writable;
-		this.#told.update(everybody, now);
+		this.#agreements.update(agreementsOf(this.#company)?.state.view, now);
+		this.#drawKnows();
 		this.#arrange(isPhoneLayout());
 		if (this.#phone) {
 			const threads = threadsOf(this.#company)?.state.view;
@@ -365,7 +414,7 @@ export class CompanyHome {
 				return this.#writable ? button(t("Switch its check-in on"), () => this.#host.turnCheckInOn()) : null;
 			case "needs":
 				return button(t("See what waits for you"), () => {
-					const first = companySessionsOf(this.#company)?.state.view?.needs[0];
+					const [first] = openNeeds(this.#company, companySessionsOf(this.#company)?.state.view);
 					if (first) openTarget(this.#company, first);
 				});
 			default:
@@ -373,43 +422,49 @@ export class CompanyHome {
 		}
 	}
 
-	async #readLetters(): Promise<void> {
-		const at = this.#mails.dataset.at ?? "";
-		if (!this.#mails.open || this.#lettersFor === at) return;
-		this.#lettersFor = at;
-		this.#tellMails(t("Opening the letters."));
-		try {
-			const { letters, more } = await this.#host.letters(DAY_HOURS, this.#lifetime.signal);
-			const went = letters.filter((letter) => letter.state === "sent").length;
-			this.#letters.update(letters, Date.now(), {
-				by: true,
-				answerAt: (sessionId) => sessionHash(this.#company.profile.profileId, sessionId),
-				answer: (letter, yes) => this.#host.answerLetter(letter, yes),
-			});
-			const elsewhere = Math.max(0, this.#mailsSent - went);
-			this.#tellMails(
-				more
-					? t("Only the newest 100 stand here.")
-					: elsewhere
-						? t("{count} more went out from a connected mailbox. Their text is there.", { count: elsewhere })
-						: "",
-			);
-		} catch {
-			this.#lettersFor = "";
-			this.#tellMails(t("The letters could not be read just now. Close this and open it again."));
-		}
+	showAgreement(agreementId: string | undefined): void {
+		this.#agreements.show(agreementId);
+		this.update();
 	}
 
-	#tellMails(says: string): void {
-		this.#mailsNote.hidden = !says;
-		this.#mailsNote.textContent = says;
+	// WHY: the page is there before the database that knows the letters, and a press that leads nowhere is worse than none.
+	#letterPlace(): string | undefined {
+		return companySessionsOf(this.#company)?.state.view?.day.lettersOpen
+			? lettersHash(this.#company.profile.profileId)
+			: mailboxHref(this.#company);
 	}
 
-	#openMails(): void {
-		this.#each.open = true;
-		this.#mails.open = true;
-		this.#mailsLabel.focus();
-		this.#mails.scrollIntoView({ block: "nearest" });
+	#letterLink(words: string): HTMLElement {
+		const href = this.#letterPlace();
+		return href ? h("a", { href }, words) : h("strong", null, words);
+	}
+
+	#drawKnows(): void {
+		const everybody = everybodyOf(this.#company);
+		const view = everybody?.state.view;
+		const words = view?.words ?? [];
+		this.#redraw("knows", this.#knows, [words, view?.maySay, Boolean(everybody)], () =>
+			everybody && view && (view.maySay || words.length)
+				? [
+						h("h2", null, t("What everybody knows")),
+						words.length
+							? h(
+									"ul",
+									null,
+									...[...words]
+										.reverse()
+										.slice(0, 3)
+										.map((word) => h("li", null, word.says)),
+								)
+							: h("p", null, t("Nothing stands yet.")),
+						button(
+							view.maySay ? t("Write something all of them must know") : t("See all of it"),
+							() => openEverybody(this.#company),
+							{ small: true },
+						),
+					]
+				: [],
+		);
 	}
 
 	#drawDay(view: CompanySessionsView | undefined, now: number): void {
@@ -433,9 +488,7 @@ export class CompanyHome {
 										h(
 											"dd",
 											null,
-											fact.letters
-												? h("button", { type: "button", onclick: () => this.#openMails() }, fact.value)
-												: h("strong", null, fact.value),
+											fact.letters ? this.#letterLink(fact.value) : h("strong", null, fact.value),
 											fact.note ? h("small", null, fact.note) : null,
 										),
 									),
@@ -448,9 +501,6 @@ export class CompanyHome {
 		);
 		const others = day?.strangerCan.slice(1) ?? [];
 		const mails = words?.facts.find((fact) => fact.letters);
-		this.#mailsSent = day?.mailsSent ?? 0;
-		this.#mails.dataset.at = view?.at ?? "";
-		if (mails) this.#mailsLabel.textContent = `${mails.label}: ${mails.value}`;
 		this.#redraw("each", this.#each, [day?.live, day?.undone, others, words?.more, Boolean(mails)], () => {
 			if (!day) return [];
 			const unseen = h(
@@ -498,7 +548,7 @@ export class CompanyHome {
 					words?.more.map((fact) =>
 						h("li", null, h("span", null, fact.label), h("span", { class: "company-live-when" }, fact.value)),
 					),
-					mails ? h("li", null, this.#mails) : null,
+					mails ? h("li", null, this.#letterLink(`${mails.label}: ${mails.value}`)) : null,
 				),
 				unseen,
 			];
@@ -514,12 +564,40 @@ export class CompanyHome {
 				: undefined;
 		const more = live.changes - live.what.length;
 		const what = [...live.what, ...(more > 0 && live.what.length ? [t("and {count} more", { count: more })] : [])];
+		const names = companyNames(this.#company);
 		return h(
 			"li",
 			null,
 			href ? h("a", { href }, live.title) : h("span", null, live.title),
-			h("span", { class: "company-live-when" }, wentLiveLine(live, companyNames(this.#company), now)),
-			what.length ? h("span", { class: "company-live-what" }, what.join(" · ")) : null,
+			live.pieces.length
+				? null
+				: h("span", { class: "company-live-when" }, wentLiveLine(live, companyNames(this.#company), now)),
+			live.pieces.length
+				? h(
+						"ul",
+						{ class: "company-live-pieces" },
+						...live.pieces.map((piece) =>
+							h(
+								"li",
+								null,
+								h("strong", null, piece.title),
+								h(
+									"span",
+									null,
+									[
+										t("Went live {time}", { time: clockWords(piece.at, now) }),
+										decidedWords(piece.decided, names, now),
+										piece.undone ? t("It has been taken back.") : "",
+									]
+										.filter(Boolean)
+										.join(" · "),
+								),
+							),
+						),
+					)
+				: what.length
+					? h("span", { class: "company-live-what" }, what.join(" · "))
+					: null,
 		);
 	}
 
@@ -556,33 +634,6 @@ export class CompanyHome {
 		this.#input.style.height = "auto";
 		this.#input.style.height = `${this.#input.scrollHeight}px`;
 		this.#sendButton.disabled = this.#sending || !this.#input.value.trim();
-	}
-
-	async #tellEverybody(): Promise<void> {
-		const says = this.#input.value.trim();
-		if (!says) {
-			this.#input.placeholder = t("What should everybody know?");
-			this.#input.focus();
-			return;
-		}
-		const everybody = everybodyOf(this.#company);
-		if (this.#sending || !everybody) return;
-		this.#sending = true;
-		this.#tellAll.disabled = true;
-		this.#problem.replaceChildren();
-		try {
-			const problem = await everybody.say(says);
-			if (this.#lifetime.signal.aborted) return;
-			if (problem) this.#problem.replaceChildren(notice("danger", problem));
-			else {
-				this.#input.value = "";
-				this.update();
-			}
-		} finally {
-			this.#sending = false;
-			this.#tellAll.disabled = false;
-			this.#syncAsk();
-		}
 	}
 
 	async #send(): Promise<void> {
@@ -625,7 +676,7 @@ export class CompanyHome {
 			all: t("All"),
 			pages: t("Pages"),
 			documents: t("Documents"),
-			mail: t("Mail"),
+			mail: t("Letters"),
 		};
 		const tabs =
 			groups.size > 1
@@ -697,10 +748,7 @@ export class CompanyHome {
 		if (thing.kind === "interface")
 			return threadsOn(this.#company) ? thingHash(profileId, thing.slug) : surfaceHash(profileId, thing.slug);
 		if (thing.kind === "site") return thing.site ? siteHash(profileId, thing.slug) : (thing.address ?? undefined);
-		const inbox = surfacesOf(this.#company)?.state.surfaces.find(
-			(surface) => surface.status === "active" && surfaceLookOf(surface).kind === "inbox",
-		);
-		return inbox ? surfaceHash(profileId, inbox.slug) : undefined;
+		return this.#letterPlace();
 	}
 
 	#card(thing: CompanyThing, pictured: boolean, now: number): Card {
@@ -708,6 +756,13 @@ export class CompanyHome {
 		const mayDecide = this.#company.store.get().team?.capabilities.write === true;
 		const maker = threadsOf(this.#company)?.state.view?.threads.find((item) => item.threadId === thing.threadId);
 		const line = thingLine(thing, now, mayDecide, maker?.name);
+		const decided =
+			thing.decided !== undefined &&
+			(thing.decided || ["live", "elsewhere"].includes(thing.state)) &&
+			thing.kind !== "mail" &&
+			thing.at
+				? decidedWords(thing.decided, companyNames(this.#company), now)
+				: "";
 		const known = surfacesOf(this.#company);
 		const title =
 			thing.kind === "interface" && known
@@ -716,8 +771,13 @@ export class CompanyHome {
 		const card = this.#blankCard(thing.id, href);
 		const shown = JSON.stringify([presentationLocale(), thing, title, href, mayDecide, maker?.name]);
 		if (card.shown === shown) {
-			const shownLine = card.foot.querySelector(".company-thing-line-words");
-			if (shownLine && shownLine.textContent !== line) shownLine.textContent = line;
+			for (const [part, words] of [
+				[".company-thing-line-words", line],
+				[".company-thing-decided", decided],
+			] as const) {
+				const there = card.foot.querySelector(part);
+				if (there && there.textContent !== words) there.textContent = words;
+			}
 		} else {
 			card.shown = shown;
 			if (href) {
@@ -753,6 +813,7 @@ export class CompanyHome {
 					h("span", { class: `company-thing-state is-${thing.state}` }, stateWords(thing.state, mayDecide)),
 				),
 				h("span", { class: "company-thing-line" }, made, h("span", { class: "company-thing-line-words" }, line)),
+				decided ? h("span", { class: "company-thing-decided" }, decided) : "",
 			);
 		}
 		const site = pictured ? thing.site?.id : undefined;

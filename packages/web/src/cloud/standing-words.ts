@@ -10,6 +10,7 @@ export interface StandingWordsClient {
 	read(signal?: AbortSignal): Promise<StandingWords>;
 	say(clientId: string, says: string): Promise<StandingWord>;
 	takeBack(wordId: string): Promise<StandingWord>;
+	correct(wordId: string, clientId: string, says: string): Promise<StandingWord>;
 }
 
 function parseWord(value: unknown): StandingWord {
@@ -30,6 +31,14 @@ function parseWord(value: unknown): StandingWord {
 			};
 		}),
 		mayTakeBack: word.mayTakeBack === true,
+		threads: each(word.threads ?? [], "standing word", (item) => {
+			const thread = cloudRecord(item, "standing word");
+			return {
+				threadId: cloudUuid(thread.threadId, "standing word"),
+				name: words(thread.name, "standing word"),
+				heard: yes(thread.heard, "standing word"),
+			};
+		}),
 	};
 }
 
@@ -51,6 +60,14 @@ export function createWebStandingWords(cloud: Cloud, profileId: string): Standin
 		say: async (clientId, says) =>
 			parseWord(
 				await cloud.rpc("qorpera_say_to_threads", { p_profile_id: profileId, p_client_id: clientId, p_says: says }),
+			),
+		correct: async (wordId, clientId, says) =>
+			parseWord(
+				await cloud.rpc("qorpera_correct_standing_word", {
+					p_word_id: wordId,
+					p_client_id: clientId,
+					p_says: says,
+				}),
 			),
 		takeBack: async (wordId) => parseWord(await cloud.rpc("qorpera_take_back_standing_word", { p_word_id: wordId })),
 	};

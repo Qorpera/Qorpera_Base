@@ -3,6 +3,7 @@ import { COMPANY } from "./company.ts";
 import { COMPANY_HOME } from "./company-home.ts";
 import { CONVERSATION } from "./conversation.ts";
 import { FOUNDING } from "./founding.ts";
+import { LETTERS } from "./letters.ts";
 import { SETTINGS } from "./settings.ts";
 import { SHARED } from "./shared.ts";
 import { STORAGE } from "./storage.ts";
@@ -22,6 +23,7 @@ export const DANISH_PARTS = {
 	COMPANY_HOME,
 	FOUNDING,
 	SURFACES,
+	LETTERS,
 	THREADS,
 } as const;
 

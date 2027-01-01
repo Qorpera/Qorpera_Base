@@ -44,6 +44,7 @@ const made = (changes: Partial<SessionMade> = {}): SessionMade => ({
 	liveAt: null,
 	yes: false,
 	yesBy: null,
+	decided: null,
 	takeBack: null,
 	takesBack: null,
 	...changes,
@@ -392,6 +393,41 @@ describe("the session's page", () => {
 			"It has changed since you looked. Look at it again before you answer.",
 			undefined,
 		]);
+	});
+
+	it("says of each change who decided and when, with no name where nobody knows it", async () => {
+		const at = back(20);
+		await opened(
+			facts({
+				seen: true,
+				made: [
+					made({
+						status: "merged",
+						liveAt: back(14),
+						yes: true,
+						yesBy: userA.id,
+						decided: { how: "yes", byUserId: userA.id, at },
+					}),
+					made({
+						changeId: CHANGES[1]!,
+						status: "merged",
+						liveAt: back(14),
+						decided: { how: "nobody", byUserId: null, at: null },
+					}),
+				],
+			}),
+			workspace([session(["merged"], { state: "completed" })]),
+		);
+		const notes = [...document.querySelectorAll(".thread-thing-note")].map((item) => item.textContent);
+		expect(notes).toEqual([expect.stringMatching(/^You said yes .+\.$/), "Nobody said yes: it went live by itself."]);
+	});
+
+	it("keeps the name of a yes where a database from before says no more", async () => {
+		await opened(
+			facts({ seen: true, made: [made({ status: "merged", liveAt: back(14), yes: true, yesBy: userA.id })] }),
+			workspace([session(["merged"], { state: "completed" })]),
+		);
+		expect(text(".thread-thing-note")).toBe("You said yes.");
 	});
 
 	it("takes back what one of its changes put live, and says what stands in the way", async () => {

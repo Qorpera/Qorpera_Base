@@ -4,13 +4,13 @@ import { interfaceEmblem } from "../../ui/interface-emblem.ts";
 import { t } from "../../ui/preferences.ts";
 import type { CompanyController } from "../company.ts";
 import { companySessionsOf } from "../company-sessions.ts";
-import { navigate, surfaceHash } from "../router.ts";
+import { lettersHash, navigate, surfaceHash } from "../router.ts";
 import { surfaceKindEmblem, surfaceLookOf } from "../surface-kinds.ts";
 import { surfacesOf } from "../surfaces-store.ts";
 import { nowTone } from "../thread-words.ts";
 import { threadsOf, threadsOn } from "../threads.ts";
 import { askForSession, openOldNeeds } from "./company-home.ts";
-import { SessionList } from "./session-list.ts";
+import { hasAgreementCard, SessionList } from "./session-list.ts";
 import { threadRows } from "./thread-list.ts";
 
 const SQUARES = 24;
@@ -117,6 +117,7 @@ export class SessionRail {
 		this.#home.classList.toggle("active", atHome);
 		if (atHome) this.#home.setAttribute("aria-current", "page");
 		else this.#home.removeAttribute("aria-current");
+		this.#list.beside = (need) => atHome && hasAgreementCard(this.#company, need);
 		this.#list.update(
 			view,
 			now,
@@ -182,7 +183,13 @@ export class SessionRail {
 					data: t("Databases"),
 					files: t("Files"),
 				};
-				return { slug: surface.slug, title: own[kind] ?? surface.title, emblem: surfaceKindEmblem(kind) };
+				const letters = kind === "inbox" && threadsOn(this.#company);
+				return {
+					slug: letters ? "letters" : surface.slug,
+					href: letters ? lettersHash(profileId) : surfaceHash(profileId, surface.slug),
+					title: letters ? t("Letters") : (own[kind] ?? surface.title),
+					emblem: surfaceKindEmblem(kind),
+				};
 			});
 		const people = members && members.people > 0 ? members : undefined;
 		if (!people) this.#membersOpen = false;
@@ -196,7 +203,7 @@ export class SessionRail {
 				h(
 					"a",
 					{
-						href: surfaceHash(profileId, page.slug),
+						href: page.href,
 						draggable: "false",
 						title: page.title,
 						...(page.slug === active ? { "aria-current": "page" } : {}),

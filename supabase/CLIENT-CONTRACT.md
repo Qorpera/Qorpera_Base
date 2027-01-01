@@ -2835,6 +2835,13 @@ Five calls for signed-in members of the company; the shapes are `ThreadsPage`, `
   the detail `changed` when it does not wait any more or is not what was shown. `qorpera_discard_surface_session` refuses all of it.
 - The yes, publishing and taking back are the calls that exist, with the `sessionId` or `changeId` of the hand-in. A hand-in taken back or
   refused can be brought back with `qorpera_undo_surface_change`; it waits for a yes again, and is refused (`55000`) while newer work of the thread waits there.
+- `wishes` on a hand-in (`20261001524800`): what people wrote on the cards of that thing and nobody has decided yet, each with `by`, `says`, `at`, what the agent says of it (`done`, `did`) and
+  what a stranger saw (`met` is `met`, `not_met`, `unseen` or null where nobody has looked, and `saw` in their own words). `done` false: it was not done, and `did` says why. What is `not_met` comes
+  before nobody: the hand-in is `sent_back`. `stands` says where it is beside this version: `in`, a stranger looks at it in this one; `answered`, by an earlier version or by `did`; `behind`,
+  nobody has looked, because eight at most are looked at in one version, the oldest first; `after`, written after this version and not in it yet. A yes or a no closes `in` and `answered`;
+  `behind` and `after` stay open for the next version, so a page says so beside the yes.
+- `qorpera_withdraw_wish(p_thread_id, p_wish)`: whoever wrote it takes it back, where `mayWithdraw` is true. `p_wish` is its `wish`, and the answer is the line that says so, with
+  `withdraws`. The same again answers the same. `42501` for somebody else's, `55000` when a yes or a no has answered it. The agent reads the line in its next round and is not woken for it.
 - `qorpera_say_to_threads(p_profile_id, p_client_id, p_says)` (`20261001524600`): one word of a person to every thread that lives, 1 to 600 characters. Who pays for the
   company's own work now may say it, and its owners and admins (`maySay`); anybody else is `42501`, also who still pays for an old thread. It wakes no thread and stands until
   `qorpera_take_back_standing_word(p_word_id)`, by those same and by the one who said it (`mayTakeBack` on each word). At most 12 stand at a time (`54000`), and what stands already is not
@@ -2849,6 +2856,15 @@ Five calls for signed-in members of the company; the shapes are `ThreadsPage`, `
   `behind` and `after` stay open for the next version, so a page says so beside the yes.
 - `qorpera_withdraw_wish(p_thread_id, p_wish)`: whoever wrote it takes it back, where `mayWithdraw` is true. `p_wish` is its `wish`, and the answer is the line that says so, with
   `withdraws`. The same again answers the same. `42501` for somebody else's, `55000` when a yes or a no has answered it. The agent reads the line in its next round and is not woken for it.
+- `qorpera_read_agreements(p_profile_id)` (`20261001530000`): what somebody here has to do for somebody outside, as an agent arranged it. `standing` by time, those without a day last, and the
+  last twenty `past`. Everybody who may read the company reads it; `needsYou` counts for the caller, and so do `agreementsNeedYou` on `qorpera_read_threads`, `needsYou` of a thread and the
+  kind `agreement` in `needs` of `qorpera_read_company_sessions`. `state`: `waits`, nobody has answered; `cannot`, somebody can't and nobody else has taken it; `taken`; `moved`, it changed after
+  somebody took it, `before` is what they saw and it is not taken until they have seen it again; `cancelled`, called off, until who took it has seen that; `done`, `fell_through`. `what`, `said`
+  and the rest are the agent's words; only `takenBy` says that a member has agreed. `waitsFor` is the one member it waits for, null for whoever can. `loud`: nobody has taken it and it is a day
+  away or less. `nobodyAnswers`: those outside wait for word, its thread can not write to them, and for two hours neither the check-in nor a member has. `mails`: whether people here are told by mail as well.
+- `qorpera_answer_agreement(p_agreement_id, p_version, p_answer, p_says)`: `seen`, `cannot` (with a word if they like), `done`, `fell_through`, as far as `mayAnswer` has them. `p_version` is the
+  version that was shown: `55000` with the detail `changed` when there is a newer one, `taken` when somebody was first, `over` when it has ended; `42501` when it waits for somebody else. The
+  answer is the agreement as it stands then.
 - A page hears changes on the live topic `threads`. `qorpera_read_company_sessions` lists no hand-ins: a thread at work is one row, and so is a stranger.
 
 ### The company as its sessions (20261001523500_company_as_sessions)
@@ -3226,6 +3242,31 @@ this reader can say yes to, by the same condition as `answerIn`. `qorpera_read_l
 thread sent, is sending or wants to send, or the whole company in the last 1 to 168 hours, the newest 100 first. Each letter is `{letterId, state: sent|sending|waits|failed, at, to[], cc[], subject, text, by, threadId,
 answers[], answerIn}`. Whoever may read the company's mail may read them (`42501` otherwise). An answer belongs to the newest letter sent before it. `text` is null once the mail itself has been cleared, `text` and `subject` where a letter that waits cannot be read, the text of an answer also where the company's mail hides it. `answerIn` is the
 conversation where this member can answer a letter that waits.
+
+`20261001533000_letters_and_who_decided` lets `p_hours` go to 720, puts what waits first, and adds `askFirst` (`{on, by, at, mayChange}`) and on each letter:
+
+- `why`: `{kind, by, at, says}`. Of one that went out: `yes` (by whom and when), `rule` (`says` is the rule), `answers` (they wrote first), `wrote` (they have written before), `known` (the company has written to them before), `checked`, `member` (a member
+  wrote it), `corrected`, or `unknown`, which a page says as such. Of one that waits: `every_letter`, `asks_rule`, `first_letter` or `doubt`.
+- `answersTo`: what it answers, `{at, from, subject, text, cut}`, or null. `mayCorrect`: whether this member can change it before it goes.
+- `maybeSent` on a letter that `failed`: a try ended without an answer, so nobody knows whether it arrived, and a page says no more than that. Without it nothing went out: nobody tried, or the first try got a clear no. `sentBy`: who sent it, where that
+  is not who wrote its words (`by`).
+- `retry`, on a corrected letter that did not go out and waits for this member: `new` goes as a new letter; `same` goes once more as the same one, under the key the mail service honours for 24 hours, and is offered for 20 hours after the letter was
+  made; `ask` is later than that, and a second letter goes only on a second yes; `gone`, its words are no longer kept and it can only be left. Null for everybody else.
+
+- `qorpera_set_letters_ask_first(p_profile_id, p_on)`: an owner or an admin has every letter of an agent asked about; `42501` for others. Off until somebody turns it on. What waits already is not touched.
+- `qorpera_send_letter_corrected(p_review_id, p_client_input_id, p_subject, p_text, …)` → `{mailId}`: says no to the agent's letter and sends these words as the member's own, to the same people and as the same answer, in one step. The agent is told these words and that
+  the member is sending them: in its thread, or as `answer.note` on its card. Sent again for the same letter it answers the same. `55000` once somebody has answered it, `0A000` for a letter with an attachment or a hidden copy, which a member's own letter cannot carry.
+- `qorpera_answer_failed_letter(p_mail_id, p_client_input_id, p_again, p_sure default false)` → `{mailId}`: a corrected letter that did not go out, sent once more with the same words or left. Where `retry` is `ask` it refuses with `55000` and the detail `ask`
+  until `p_sure`; `0A000` while its mailbox is paused or removed. For whoever sent it, or an owner or an admin once that member has left the
+  company; `55000` when it waits for nobody. The agent is told once what is known: that it did not go out, or that nobody knows.
+- `qorpera_correct_standing_word(p_word_id, p_client_id, p_says)`: takes one word to everybody back and says another in one step; `55000` when it no longer stands. Each word has `threads[]`, `{threadId, name, heard}`.
+- `qorpera_read_thing_history(p_surface_id)` → `{schema: "qorpera.thing-history/v1", publishedAt, pieces[]}`: the newest fifty pieces that are or were live, each `{changeId, sessionId, title, liveAt, gone: {at, byUserId}|null, decided}`. `liveAt` never moves;
+  `publishedAt` is the page's own. A thing without an address is in use from the yes on.
+- `decided` is `{how: yes|no|nobody|dropped, byUserId, at, with}`, null where nothing is decided: `nobody` went live by a rule. `no` names who refused that piece. `dropped` is what fell `with` the `agent` or the `thing` that `byUserId` ended or put
+  away; without a name nobody knows whether it was a no. `byUserId` of a yes is null where nobody knows who it was. It stands on these pieces, on `day.live[].pieces[]`, on each change of a session's page
+  and on `made[]`, where it is the newest piece that is live. `made[].at` is that piece's time and `made[].publishedAt` the page's own. Who said no, and what fell with an agent, is recorded from this migration on.
+- `day.lettersOpen` is true where these calls are there; a page leads to no letters without it.
+- `needs[]` has the kinds `letter`, `letter_failed`, `letter_unsure` (see `maybeSent`) and `agreement`, whose `sessionId` is the letter's and the agreement's own id.
 
 ### Thread interactions (typed cards, bundle v75)
 

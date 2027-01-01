@@ -238,7 +238,6 @@ export const THREADS: Readonly<Record<string, string>> = {
 	"Sent {time}": "Sendt {time}",
 	"Is being sent": "Er ved at blive sendt",
 	"Not sent. It waits for a yes": "Ikke sendt. Det venter på et ja",
-	"It could not be sent": "Det kunne ikke sendes",
 	"{name} answered {time}": "{name} svarede {time}",
 	"The text can not be shown here.": "Teksten kan ikke vises her.",
 	"To {names}": "Til {names}",
@@ -263,10 +262,6 @@ export const THREADS: Readonly<Record<string, string>> = {
 		"»{titles}« ryger med tilbage, fordi ingen har prøvet det for sig.",
 	"Send back without “{titles}”": "Send tilbage uden »{titles}«",
 	"Opening the letters.": "Åbner brevene.",
-	"{count} more went out from a connected mailbox. Their text is there.":
-		"{count} mere blev sendt fra en tilsluttet postkasse. Teksten står der.",
-	"The letters could not be read just now. Close this and open it again.":
-		"Brevene kunne ikke læses lige nu. Luk, og åbn igen.",
 	"written by {name}": "skrevet af {name}",
 	"It could not start. It tries again by itself.": "Den kunne ikke komme i gang. Den prøver igen af sig selv.",
 	"It has just changed. Look at it once more.": "Det er lige blevet ændret. Se på det en gang til.",
@@ -322,10 +317,8 @@ export const THREADS: Readonly<Record<string, string>> = {
 	"1 Claude plan": "1 Claude-abonnement",
 	"{count} Claude plans": "{count} Claude-abonnementer",
 	"Tell everybody": "Sig det til alle",
-	"What should everybody know?": "Hvad skal alle vide?",
 	"Nobody has been told. Your words still stand here. Try again shortly.":
 		"Ingen har fået det at vide. Dine ord står her stadig. Prøv igen om lidt.",
-	"You told everybody {time}: “{words}”": "Du sagde til alle {time}: »{words}«",
 	"All {count} have heard it": "Alle {count} har hørt det",
 	"Heard by {heard} of {count}": "Hørt af {heard} af {count}",
 	"Your message was not sent. It still stands here. Try again shortly.":
@@ -338,12 +331,7 @@ export const THREADS: Readonly<Record<string, string>> = {
 	"It can not be answered here just now. Open its card instead.":
 		"Det kan ikke besvares her lige nu. Åbn kortet i stedet.",
 	"The answer did not go through. Try again shortly.": "Svaret kom ikke igennem. Prøv igen om lidt.",
-	"{name} told everybody {time}: “{words}”": "{name} sagde til alle {time}: »{words}«",
 	"No agent works here now.": "Der arbejder ingen agent her nu.",
-	"It was taken back {time}. {count} have been told that.":
-		"Det blev taget tilbage {time}. {count} har fået det at vide.",
-	"It stands until somebody takes it back. Each agent hears it when it works next.":
-		"Det gælder, til nogen tager det tilbage. Hver agent hører det, næste gang den arbejder.",
 	"It no longer holds": "Det gælder ikke længere",
 	"Tell everybody that it no longer holds?": "Sig til alle, at det ikke gælder længere?",
 	"It can be at most {count} characters, and this is {long}.": "Det må højst være {count} tegn, og det her er {long}.",

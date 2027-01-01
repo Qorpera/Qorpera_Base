@@ -8,12 +8,14 @@ import { SteadyRead } from "./steady-read.ts";
 const attached = new WeakMap<object, Everybody>();
 
 export class Everybody extends SteadyRead<StandingWords> {
+	readonly agents: () => number;
 	readonly #client: StandingWordsClient;
 	#tried: { readonly says: string; readonly clientId: string } | undefined;
 
-	constructor(client: StandingWordsClient, signal: AbortSignal) {
+	constructor(client: StandingWordsClient, signal: AbortSignal, agents: () => number = () => 0) {
 		super((reading) => client.read(reading), signal, { everyMs: 60_000, betweenMs: 5_000 });
 		this.#client = client;
+		this.agents = agents;
 	}
 
 	hint(resource: RealtimeResource): void {
@@ -33,6 +35,22 @@ export class Everybody extends SteadyRead<StandingWords> {
 			this.#tried = undefined;
 		} catch (error) {
 			return refused(error) ?? t("Nobody has been told. Your words still stand here. Try again shortly.");
+		}
+		await this.refresh();
+		return undefined;
+	}
+
+	async correct(wordId: string, words: string): Promise<string | undefined> {
+		const says = words.trim();
+		if (this.#tried?.says !== `${wordId}:${says}`)
+			this.#tried = { says: `${wordId}:${says}`, clientId: crypto.randomUUID() };
+		try {
+			await this.#client.correct(wordId, this.#tried.clientId, says);
+			this.#tried = undefined;
+		} catch (error) {
+			if (error instanceof CloudRpcError && error.code === "55000")
+				return t("Somebody has taken it back or corrected it meanwhile.");
+			return refused(error) ?? t("It was not corrected, and the old one still stands. Try again shortly.");
 		}
 		await this.refresh();
 		return undefined;

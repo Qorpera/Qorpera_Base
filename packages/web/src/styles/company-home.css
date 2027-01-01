@@ -273,22 +273,53 @@ a.company-thing:focus-visible { outline: 2px solid var(--ring); outline-offset: 
 .company-each .letter summary::after { margin: 0; }
 .company-each .letter { color: var(--text); }
 .company-each .letter summary:focus-visible { outline: none; border-radius: 10px; }
-.tell-all { margin-top: 10px; }
-.tell-all details { border-top: 1px solid var(--border); font-size: 13.5px; line-height: 19px; }
-.tell-all summary { display: grid; gap: 1px; padding: 9px 0; cursor: pointer; list-style: none; font-weight: 400; }
-.tell-all summary:focus, .tell-all summary:focus-visible { outline: none; }
-.tell-all summary:focus-visible { margin: 0 -9px; padding: 9px; border-radius: 10px; box-shadow: 0 0 0 2px var(--ring); }
-.tell-all summary::-webkit-details-marker { display: none; }
-.tell-all summary strong { font-weight: 600; overflow-wrap: anywhere; }
-.tell-all small, .tell-all p { color: var(--text-muted); font-size: 13px; font-weight: 400; line-height: 18px; }
-.tell-all details > .btn { margin: 9px 0 12px; }
-.tell-all details > p { margin-top: 5px; }
-.tell-all details > p:empty { display: none; }
+.company-knows { display: grid; justify-items: start; gap: 8px; }
+.company-knows :is(h2, ul, p) { margin: 0; }
+.company-knows h2, .agreements > h2 { color: var(--text-muted); font-size: 14px; font-weight: 620; line-height: 20px; }
+.company-knows ul { display: grid; gap: 4px; padding: 0; list-style: none; font-size: 14px; line-height: 20px; }
+.company-knows li::before { content: "· "; color: var(--text-muted); }
+.company-knows p { color: var(--text-muted); font-size: 14px; line-height: 20px; }
+.agreements { display: grid; gap: 10px; }
+.agreements > h2 { margin: 0; }
+.agreements > div { display: grid; gap: 10px; }
+.agreement { display: grid; gap: 6px; padding: 14px 16px; border: 1px solid var(--border); border-radius: 14px; font-size: 14px; line-height: 20px; outline: none; }
+.agreement.is-yours { border-color: var(--border-strong); }
+.agreement:focus-visible { box-shadow: 0 0 0 2px var(--ring); }
+.agreement :is(h3, p) { margin: 0; }
+.agreement h3 { font-size: 16px; font-weight: 660; line-height: 22px; }
+.agreement-when { font-weight: 560; }
+.agreement-when::first-letter { text-transform: uppercase; }
+.company-thing-decided { color: var(--text-muted); font-size: 12.5px; line-height: 17px; }
+.agreement-stands { color: var(--text-muted); }
+.agreement-loud { color: #8a5300; font-weight: 560; }
+:root[data-theme="dark"] .agreement-loud { color: #e5a84b; }
+.agreement details { color: var(--text-muted); font-size: 13px; line-height: 19px; }
+.agreement summary { cursor: pointer; }
+.agreement form { display: grid; gap: 8px; }
+.company-live-pieces { display: grid; gap: 6px; margin: 3px 0 0; padding: 0; list-style: none; }
+.company-live-pieces li { display: grid; gap: 1px; }
+.company-live-pieces strong { font-weight: 560; }
+.company-live-pieces span { color: var(--text-muted); font-size: 13px; line-height: 18px; }
+.everybody-dialog { max-height: min(720px, calc(100dvh - 40px)); overflow-y: auto; }
+.everybody-dialog form { display: grid; justify-items: start; gap: 7px; }
+.everybody-dialog label { font-size: 15px; font-weight: 600; line-height: 21px; }
+.everybody-who { margin: 0; color: var(--text-muted); font-size: 14px; line-height: 20px; }
+.everybody-list, .everybody-knows ul { display: grid; gap: 16px; margin: 20px 0 0; padding: 0; list-style: none; }
+.everybody-list li { display: grid; gap: 5px; padding-top: 14px; border-top: 1px solid var(--border); }
+.everybody-list p { margin: 0; }
+.everybody-says { font-size: 16px; font-weight: 600; line-height: 22px; overflow-wrap: anywhere; }
+.everybody-list .is-over .everybody-says { color: var(--text-muted); text-decoration: line-through; }
+.everybody-list details { color: var(--text-muted); font-size: 14px; line-height: 20px; }
+.everybody-list summary { cursor: pointer; }
+.everybody-knows { justify-self: stretch; text-align: left; }
+.everybody-knows h2 { margin: 8px 0 0; color: var(--text-muted); font-size: 14px; font-weight: 620; line-height: 20px; }
+.everybody-knows ul { gap: 6px; margin-top: 6px; font-size: 14px; line-height: 20px; }
 @media (max-width: 760px) {
-	.tell-all details { font-size: 16px; line-height: 23px; }
-	.tell-all small, .tell-all p { font-size: 14.5px; line-height: 20px; }
+	.company-knows h2, .agreements > h2 { font-size: 15.5px; line-height: 22px; }
+	:is(.company-knows ul, .company-knows p, .agreement, .everybody-knows ul) { font-size: 16px; line-height: 23px; }
+	.agreement h3 { font-size: 18px; line-height: 25px; }
+	.agreement details, .company-live-pieces span { font-size: 14.5px; line-height: 21px; }
 }
-.company-ask > .btn { justify-self: start; }
 .topbar-name { min-width: 0; font-family: "Source Sans 3", var(--font-sans); overflow: hidden; margin-left: 4px; font-size: 16px; font-weight: 660; text-overflow: ellipsis; white-space: nowrap; }
 .feedback-dialog.plans-dialog { box-sizing: border-box; width: min(460px, calc(100vw - 32px)); padding: 20px 22px 22px; font-family: "Source Sans 3", var(--font-sans); }
 .plans-dialog > header { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }

@@ -1,4 +1,6 @@
 import type {
+	Agreement,
+	AgreementDetails,
 	StandingWord,
 	ThreadCallName,
 	ThreadCalls,
@@ -63,6 +65,15 @@ export const exampleClaim: ThreadClaim = {
 };
 
 export const exampleWake: ThreadWake = { threadId: thread, number: 1, round: 4 };
+
+const kitchen: AgreementDetails = {
+	what: "Look at the kitchen.",
+	where: "Main Street 4",
+	day: "2027-01-06",
+	time: "10:00",
+	zone: "Europe/Copenhagen",
+	with: { name: "Kim", reach: "kim@example.invalid" },
+};
 
 const turn: ThreadTurn = {
 	schema: "qorpera.thread-turn/v1",
@@ -134,7 +145,15 @@ const turn: ThreadTurn = {
 		},
 	],
 	toProve: "1. Somebody can book without calling.",
-	letters: [{ at: at(0), mailbox: "hello@example.invalid", from: "kim@example.invalid", subject: "Flat tyre" }],
+	letters: [
+		{
+			letterId: id(21),
+			at: at(0),
+			mailbox: "hello@example.invalid",
+			from: "kim@example.invalid",
+			subject: "Flat tyre",
+		},
+	],
 	mailboxes: ["hello@example.invalid"],
 	wishes: [
 		{
@@ -150,6 +169,20 @@ const turn: ThreadTurn = {
 		},
 	],
 	wishesBehind: [{ thing: "website", more: 3 }],
+	agreements: [
+		{
+			...kitchen,
+			agreement: 1,
+			version: 1,
+			state: "waits",
+			for: null,
+			takenBy: null,
+			mayPromise: false,
+			lastWord: null,
+		},
+	],
+	people: ["Dana", "Ida"],
+	mails: false,
 	company: null,
 	standing: [
 		{
@@ -235,6 +268,38 @@ const siteOnPage: ThreadHandIn = {
 	changedAt: at(30),
 };
 
+const agreement: Agreement = {
+	...kitchen,
+	agreementId: id(22),
+	number: 1,
+	version: 2,
+	state: "moved",
+	thread: { threadId: thread, number: 1, name: "Booking", state: "at_work" },
+	at: "2027-01-06T09:00:00.000Z",
+	for: null,
+	waitsFor: "Ida",
+	takenBy: { name: "Ida", at: at(20), you: true },
+	before: { ...kitchen, time: "14:30" },
+	said: [{ by: "Kim", says: "Ten is better." }],
+	cancelledWhy: null,
+	letter: {
+		letterId: id(21),
+		mailThreadId: "a".repeat(43),
+		from: "kim@example.invalid",
+		subject: "Wednesday",
+		at: at(0),
+	},
+	happened: [
+		{ kind: "made", by: "Booking", says: null, at: at(10), version: 1 },
+		{ kind: "seen", by: "Ida", says: null, at: at(20), version: 1 },
+		{ kind: "moved", by: "Booking", says: null, at: at(30), version: 2 },
+	],
+	loud: false,
+	nobodyAnswers: false,
+	needsYou: true,
+	mayAnswer: ["seen", "cannot", "done", "fell_through"],
+};
+
 const entry: ThreadEntry = {
 	seq: 16,
 	at: at(31),
@@ -246,6 +311,7 @@ const entry: ThreadEntry = {
 	withdraws: null,
 	about: null,
 	standing: null,
+	agreement: null,
 	question: null,
 	found: null,
 };
@@ -259,6 +325,7 @@ const standingWord: StandingWord = {
 	of: 8,
 	takenBack: null,
 	mayTakeBack: true,
+	threads: [{ threadId: "7a000000-0000-4000-8000-000000000001", name: "Booking", heard: true }],
 };
 
 export const threadExample = {
@@ -407,6 +474,7 @@ export const threadExample = {
 			schema: "qorpera.threads/v1",
 			on: true,
 			mayStart: true,
+			agreementsNeedYou: 1,
 			places: { places: 3, atWork: 2, waiting: 0 },
 			threads: [summary],
 		},
@@ -428,6 +496,7 @@ export const threadExample = {
 					withdraws: null,
 					about: null,
 					standing: null,
+					agreement: null,
 					question: { askId: question, options: [], answeredBy: 13 },
 					found: null,
 				},
@@ -442,6 +511,7 @@ export const threadExample = {
 					withdraws: null,
 					about: null,
 					standing: null,
+					agreement: null,
 					question: null,
 					found: null,
 				},
@@ -456,6 +526,7 @@ export const threadExample = {
 					withdraws: null,
 					about: null,
 					standing: null,
+					agreement: null,
 					question: null,
 					found: null,
 				},
@@ -470,6 +541,7 @@ export const threadExample = {
 					withdraws: null,
 					about: null,
 					standing: null,
+					agreement: null,
 					question: null,
 					found: {
 						says: "People know their wheel size and can pick it alone.",
@@ -493,6 +565,44 @@ export const threadExample = {
 	qorpera_write_in_thread: {
 		args: { p_thread_id: thread, p_client_id: id(18), p_says: entry.says, p_hand_in_id: siteHandIn },
 		answer: entry,
+	},
+	qorpera_thread_agrees: {
+		args: {
+			p_binding: binding,
+			p_agreement: {
+				key: "a1",
+				what: kitchen.what,
+				where: "Main Street 4",
+				day: "2027-01-06",
+				time: "10:00",
+				with: { name: "Kim", reach: "kim@example.invalid" },
+				letter: id(21),
+				said: [{ by: "Kim", says: "Yes, ten o'clock is fine." }],
+			},
+		},
+		answer: {
+			agreement: 1,
+			agreementId: id(22),
+			version: 1,
+			mayPromise: false,
+			says: "Promise nothing yet: nobody here has said that they do it. Write that you will ask whoever does it here and come back to them. You hear when somebody has taken it.",
+		},
+	},
+	qorpera_read_agreements: {
+		args: { p_profile_id: profile },
+		answer: { schema: "qorpera.agreements/v1", mails: false, needsYou: 1, standing: [agreement], past: [] },
+	},
+	qorpera_answer_agreement: {
+		args: { p_agreement_id: id(22), p_version: 2, p_answer: "cannot", p_says: "My car is broken." },
+		answer: {
+			...agreement,
+			state: "cannot",
+			takenBy: null,
+			waitsFor: null,
+			before: null,
+			needsYou: false,
+			mayAnswer: ["seen"],
+		},
 	},
 	qorpera_withdraw_wish: {
 		args: { p_thread_id: thread, p_wish: entry.seq },
