@@ -8,6 +8,7 @@ import { companySessionsOf } from "../company-sessions.ts";
 import {
 	atWorkWords,
 	dayWords,
+	hasWaitedLong,
 	loginWords,
 	pictureWords,
 	type StillWords,
@@ -19,10 +20,11 @@ import {
 	wentLiveLine,
 	whenWords,
 } from "../company-words.ts";
-import { forgetPictureUrl, pictureUrl } from "../folder-images.ts";
 import { navigate, siteHash, surfaceHash } from "../router.ts";
 import { surfaceLookOf } from "../surface-kinds.ts";
 import { surfaceBySlug, surfacesOf } from "../surfaces-store.ts";
+import { handedPicture } from "./handed-picture.ts";
+import { OldList } from "./old-list.ts";
 import { companyNames, openTarget, SessionList, sessionFigure } from "./session-list.ts";
 
 const SHOWN_AT_FIRST = 12;
@@ -55,6 +57,18 @@ export function askForSession(company: CompanyController): void {
 	navigate({ name: "company", profileId: company.profile.profileId, section: "home" });
 }
 
+const wantsOld = new WeakSet<CompanyController>();
+
+export function openOldNeeds(company: CompanyController): void {
+	const home = open.get(company);
+	if (home) {
+		home.openOld();
+		return;
+	}
+	wantsOld.add(company);
+	navigate({ name: "company", profileId: company.profile.profileId, section: "home" });
+}
+
 interface Card {
 	readonly shown: string;
 	readonly el: HTMLElement;
@@ -78,6 +92,7 @@ export class CompanyHome {
 	readonly #chips = h("div", { class: "company-ask-chips" });
 	readonly #problem = h("div", { class: "company-ask-problem", role: "alert" });
 	readonly #sessions: SessionList;
+	readonly #old: OldList;
 	readonly #madeTitle = h("h2");
 	readonly #tabs = h("div", { class: "company-made-tabs", role: "group" });
 	readonly #grid = h("div", { class: "company-made-grid" });
@@ -93,7 +108,8 @@ export class CompanyHome {
 	constructor(company: CompanyController, host: CompanyHomeHost) {
 		this.#company = company;
 		this.#host = host;
-		this.#sessions = new SessionList(company);
+		this.#sessions = new SessionList(company, () => this.openOld());
+		this.#old = new OldList(company, this.#lifetime.signal);
 		const label = t("Ask to see something, or start new work");
 		this.#input = h("textarea", {
 			class: "company-ask-input",
@@ -123,6 +139,7 @@ export class CompanyHome {
 				this.#still,
 				this.#day,
 				this.#each,
+				this.#old.el,
 				h(
 					"section",
 					{ class: "company-ask", "aria-label": label },
@@ -157,6 +174,10 @@ export class CompanyHome {
 		open.set(company, this);
 		this.update();
 		if (asked.delete(company)) queueMicrotask(() => this.ask());
+	}
+
+	openOld(): void {
+		this.#old.open();
 	}
 
 	ask(text?: string): void {
@@ -199,6 +220,8 @@ export class CompanyHome {
 		this.#drawHead(view, now);
 		this.#drawStill(view, now);
 		this.#drawDay(view, now);
+		this.#old.update(view?.needs.filter((need) => hasWaitedLong(need, now)) ?? [], writable);
+		if (view && wantsOld.delete(this.#company)) queueMicrotask(() => this.openOld());
 		this.#drawChips(view, writable);
 		if (isPhoneLayout()) this.#sessions.update(view, now);
 		this.#drawMade(view, now);
@@ -496,26 +519,6 @@ export class CompanyHome {
 		);
 	}
 
-	async #drawImage(
-		view: HTMLElement,
-		picture: NonNullable<CompanyThing["picture"]>,
-		now: number,
-		signal: AbortSignal,
-	): Promise<void> {
-		const blob = await this.#host.image(picture.path, signal).catch(() => null);
-		if (!blob || signal.aborted) return;
-		const url = await pictureUrl(blob);
-		if (signal.aborted) {
-			forgetPictureUrl(url);
-			return;
-		}
-		signal.addEventListener("abort", () => forgetPictureUrl(url), { once: true });
-		const image = h("img", { class: "company-thing-image", alt: "", draggable: "false" });
-		image.addEventListener("load", () => view.classList.add("is-pictured"), { once: true });
-		image.src = url;
-		view.append(image, h("span", { class: "company-thing-from" }, pictureWords(picture, now)));
-	}
-
 	#hrefOf(thing: CompanyThing): string | undefined {
 		const profileId = this.#company.profile.profileId;
 		if (thing.kind === "interface") return surfaceHash(profileId, thing.slug);
@@ -552,7 +555,13 @@ export class CompanyHome {
 		const view = h("span", { class: "company-thing-view" }, words);
 		if (pictured)
 			view.append(this.#host.picture(thing, (shown) => view.classList.toggle("is-pictured", shown), stop.signal));
-		else if (thing.picture) void this.#drawImage(view, thing.picture, now, stop.signal);
+		else if (thing.picture)
+			void handedPicture(
+				view,
+				this.#host.image(thing.picture.path, stop.signal),
+				pictureWords(thing.picture, now),
+				stop.signal,
+			);
 		const made =
 			thing.sessionId || thing.staffAgentId
 				? sessionFigure(

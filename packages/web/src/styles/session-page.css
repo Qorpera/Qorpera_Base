@@ -1,0 +1,100 @@
+.page.session-page {
+	display: flex; flex-direction: column; max-width: none; height: 100%; min-height: 0; margin: 0; padding: 0; overflow: hidden;
+	background: var(--bg); font-family: "Source Sans 3", var(--font-sans); -webkit-font-smoothing: antialiased;
+}
+.session-page :is(h1, h2, p, ul, dl, dd) { margin: 0; }
+.session-page-head { display: flex; flex: none; align-items: center; gap: 11px; min-height: 50px; padding: 6px 22px; border-bottom: 1px solid var(--border); }
+.session-page-head .mobile-navigation-toggle { display: none; }
+.session-page-figure { display: grid; flex: none; place-items: center; width: 30px; height: 30px; }
+.session-page-head h1 { flex: 0 1 auto; min-width: 0; overflow: hidden; font-size: 16px; font-weight: 680; line-height: 21px; text-overflow: ellipsis; white-space: nowrap; }
+.session-page-state { display: flex; flex: 1 1 0; gap: 8px; min-width: 0; font-size: 12.5px; white-space: nowrap; }
+.session-page-state b { flex: none; color: var(--text-muted); font-weight: 620; }
+.session-page-state > span { min-width: 0; overflow: hidden; color: var(--text-muted); text-overflow: ellipsis; }
+.session-page-state.is-working b { color: var(--success, #00795a); }
+.session-page-state.is-needs b { color: #8a5a00; }
+.session-page-state.is-failed b { color: var(--danger); }
+:root[data-theme="dark"] .session-page-state.is-needs b { color: #f0b93a; }
+.session-page-started { flex: none; margin-left: auto; color: var(--text-muted); font-size: 12.5px; }
+.session-page-tabs { display: none; }
+.session-page-body { display: grid; grid-template-columns: minmax(0, 1.04fr) minmax(0, 1fr); flex: 1; min-height: 0; }
+.session-page-talk { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.session-page-gone { padding: 22px 24px; color: var(--text-muted); font-size: 13.5px; }
+.session-page-gone[hidden] { display: none; }
+.session-page .surface-drawer.is-open { position: relative; flex: 1; width: 100%; max-width: none; height: auto; min-height: 0; box-shadow: none; transition: none; }
+.session-page .surface-drawer-inner { width: 100%; }
+.session-page :is(.surface-drawer-resizer, .surface-drawer-head) { display: none; }
+.session-page .surface-drawer-scroll { padding: 14px 22px 18px; }
+.session-page :is(.surface-drawer-body, .surface-drawer-tail) { max-width: 640px; margin: 0 auto; padding-inline: 0; }
+.session-page .surface-message { font-size: 14px; line-height: 21px; }
+.session-page .surface-message.is-system { font-size: 12.5px; line-height: 17px; }
+.session-page .surface-message-group.is-agent > .surface-message-author { display: block; margin-right: 6px; text-align: right; }
+.session-page .surface-question { margin: 16px 0 4px; padding: 15px 17px; font-size: 14px; line-height: 20px; }
+.session-page .surface-question-text .message-prose > p:first-child { font-size: 14.5px; font-weight: 660; }
+.session-page .surface-question-options { gap: 7px; }
+.session-page .surface-answer { min-height: 34px; padding: 7px 15px; border-radius: 999px; font-size: 13px; }
+.session-page .surface-answer.is-first { background: var(--primary); color: var(--on-primary); }
+.session-page .surface-answer.is-first:hover { background: var(--primary-hover); }
+.session-page .surface-drawer-foot { width: 100%; max-width: 684px; margin: 0 auto; padding: 8px 22px 18px; }
+.session-page .surface-drawer-compose { min-height: 46px; padding: 4px 5px 4px 8px; border: 1px solid var(--border-strong); border-radius: 24px; background: var(--bg); }
+.session-page .surface-drawer-compose:focus-within { border-color: var(--text-soft); box-shadow: 0 0 0 3px var(--hover); }
+.session-page .surface-drawer-input { background: none; box-shadow: none; font-size: 14px; }
+.session-page-made {
+	display: flex; flex-direction: column; gap: 11px; min-width: 0; min-height: 0; padding: 20px 22px 26px; overflow-y: auto;
+	background: color-mix(in srgb, var(--text) 4.5%, var(--bg));
+}
+.session-page-made > * { flex: none; }
+.session-page-made h2 { font-size: 13.5px; font-weight: 660; line-height: 18px; }
+.session-page-view.company-thing-view {
+	height: auto; aspect-ratio: 16 / 10; border: 1px solid var(--border); border-radius: 14px; background: var(--bg);
+}
+.session-page-view.company-thing-view[hidden] { display: none; }
+.session-page-view.company-thing-view.is-words { aspect-ratio: auto; }
+.session-page-view.is-words .company-thing-words, .session-page-view:not(.is-pictured) .company-thing-words {
+	height: auto; padding: 17px 18px 18px; font-size: 13.5px; -webkit-mask-image: none; mask-image: none;
+}
+.session-page-view .company-thing-words strong { font-size: 15px; }
+.session-page-view.is-picture:not(.is-pictured), .session-page-view.is-live:not(.is-pictured) { aspect-ratio: auto; }
+.session-page-view.is-door .site-picture { opacity: 1; pointer-events: auto; }
+.session-page-view.is-door .surface-door-stage { height: 100%; }
+.session-page-view.is-report { aspect-ratio: auto; height: 62vh; overflow: auto; }
+.session-page-caption { display: flex; align-items: baseline; justify-content: space-between; gap: 14px; margin-top: -3px; color: var(--text-muted); font-size: 12px; line-height: 17px; }
+.session-page-caption[hidden] { display: none; }
+.session-page-open { flex: none; color: var(--text); font-weight: 560; text-decoration: none; }
+.session-page-open:hover { text-decoration: underline; }
+.session-page-open:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; border-radius: 4px; }
+.session-page-facts { display: grid; gap: 16px; }
+.session-page-changes { display: grid; gap: 1px; padding: 0; list-style: none; }
+.session-page-changes li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 14px; padding: 10px 0; border-top: 1px solid var(--border); }
+.session-page-changes strong { font-size: 13.5px; font-weight: 620; line-height: 18px; overflow-wrap: anywhere; }
+.session-page-change-state { color: var(--text-muted); font-size: 12px; line-height: 18px; text-align: right; }
+.session-page-changes p { grid-column: 1 / -1; max-width: 62ch; color: var(--text-muted); font-size: 12.5px; line-height: 17.5px; overflow-wrap: anywhere; }
+.session-page-nothing { color: var(--text-muted); font-size: 13.5px; }
+.session-page-facts dl { display: grid; gap: 9px; padding-top: 12px; border-top: 1px solid var(--border); }
+.session-page-facts dl > div { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr); gap: 14px; font-size: 13px; line-height: 18px; }
+.session-page-facts dt { color: var(--text-muted); }
+.session-page-facts dd { display: grid; gap: 2px; font-weight: 620; }
+.session-page-facts dd small { color: var(--text-muted); font-size: 12px; font-weight: 400; line-height: 16.5px; }
+@media (max-width: 950px) {
+	.session-page-head { flex-wrap: wrap; gap: 4px 10px; padding: 8px 14px; }
+	.session-page-head .mobile-navigation-toggle { display: inline-grid; }
+	.session-page-head h1 { flex: 1 1 0; }
+	.session-page-state { flex: 1 1 100%; font-size: 13.5px; }
+	.session-page-started { flex: 1 1 100%; margin: 0; font-size: 13.5px; }
+	.session-page-tabs { display: flex; flex: none; gap: 4px; padding: 8px 14px; border-bottom: 1px solid var(--border); }
+	.session-page-tabs button { flex: 1; min-height: 40px; border: 0; border-radius: 999px; background: none; color: var(--text-muted); font: inherit; font-size: 14.5px; font-weight: 560; }
+	.session-page-tabs button[aria-pressed="true"] { background: color-mix(in srgb, var(--text) 7%, var(--bg)); color: var(--text); }
+	.session-page-tabs button:focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; }
+	.session-page-body { display: flex; }
+	.session-page-body > * { flex: 1; }
+	.session-page[data-tab="talk"] .session-page-made, .session-page[data-tab="made"] .session-page-talk { display: none; }
+	.session-page .surface-drawer-scroll { padding: 12px 14px 16px; }
+	.session-page .surface-drawer-foot { padding: 8px 14px 14px; }
+	.session-page .surface-message, .session-page .surface-question { font-size: 16px; line-height: 23px; }
+	.session-page .surface-question-text .message-prose > p:first-child { font-size: 16.5px; }
+	.session-page .surface-answer { min-height: 42px; font-size: 15px; }
+	.session-page .surface-drawer-input { font-size: 16px; }
+	.session-page-made { padding: 16px 14px 24px; }
+	.session-page-made h2, .session-page-changes strong { font-size: 15.5px; line-height: 21px; }
+	.session-page-changes p, .session-page-facts dl > div, .session-page-caption, .session-page-change-state { font-size: 14px; line-height: 20px; }
+	.session-page-facts dd small { font-size: 13.5px; line-height: 19px; }
+}

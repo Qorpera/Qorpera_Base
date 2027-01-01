@@ -3,7 +3,7 @@ import { h, icon } from "../../ui/dom.ts";
 import { t } from "../../ui/preferences.ts";
 import type { CompanyController } from "../company.ts";
 import { companySessionsOf } from "../company-sessions.ts";
-import { askForSession } from "./company-home.ts";
+import { askForSession, openOldNeeds } from "./company-home.ts";
 import { SessionList } from "./session-list.ts";
 
 const SQUARES = 24;
@@ -21,7 +21,7 @@ export class SessionRail {
 
 	constructor(company: CompanyController, openPlans: () => void) {
 		this.#company = company;
-		this.#list = new SessionList(company);
+		this.#list = new SessionList(company, () => openOldNeeds(company));
 		this.#fresh = h(
 			"button",
 			{ type: "button", class: "session-new", onclick: () => askForSession(company) },
@@ -46,7 +46,8 @@ export class SessionRail {
 		this.el = h("nav", { class: "session-rail" }, this.#fresh, this.#home, this.#list.el);
 	}
 
-	update(atHome: boolean, now = Date.now()): void {
+	update(place: { readonly home: boolean; readonly sessionId?: string }, now = Date.now()): void {
+		const atHome = place.home;
 		const view = companySessionsOf(this.#company)?.state.view;
 		this.el.setAttribute("aria-label", t("Sessions"));
 		this.#freshLabel.textContent = t("New session");
@@ -57,7 +58,7 @@ export class SessionRail {
 		this.#home.classList.toggle("active", atHome);
 		if (atHome) this.#home.setAttribute("aria-current", "page");
 		else this.#home.removeAttribute("aria-current");
-		this.#list.update(view, now);
+		this.#list.update(view, now, place.sessionId);
 		const working = view?.working.length ?? 0;
 		const places = view?.places ?? null;
 		const plans = view?.plans ?? 0;

@@ -13,8 +13,7 @@ import {
 	workLine,
 	workName,
 } from "../company-words.ts";
-import { surfaceHash } from "../router.ts";
-import { surfaceBySlug, surfacesOf } from "../surfaces-store.ts";
+import { sessionHash, surfaceHash } from "../router.ts";
 import { sessionCrew } from "./surface-crew.ts";
 
 const FIGURE_SIZE = 26;
@@ -50,6 +49,7 @@ interface Target {
 
 export function targetHref(company: CompanyController, target: Target): string | undefined {
 	const profileId = company.profile.profileId;
+	if (target.surfaceSlug && target.sessionId) return sessionHash(profileId, target.sessionId);
 	if (target.surfaceSlug) return surfaceHash(profileId, target.surfaceSlug);
 	if (target.conversationId) return `#/c/${profileId}/chat/${target.conversationId}`;
 	if (target.staffAgentId) return `#/c/${profileId}/staff/${target.staffAgentId}`;
@@ -58,12 +58,7 @@ export function targetHref(company: CompanyController, target: Target): string |
 
 export function openTarget(company: CompanyController, target: Target): void {
 	const href = targetHref(company, target);
-	if (!href) return;
-	location.hash = href;
-	const store = surfacesOf(company);
-	const surface = store && target.surfaceSlug ? surfaceBySlug(store.state, target.surfaceSlug) : undefined;
-	if (store && surface && target.sessionId && !store.isDirectApply(surface))
-		store.openDrawer(surface.id, target.sessionId);
+	if (href) location.hash = href;
 }
 
 interface Row {
@@ -104,11 +99,13 @@ export class SessionList {
 		Record<Tone, { el: HTMLElement; title: HTMLElement; rows: HTMLElement; none: HTMLElement }>
 	>;
 	readonly #more: HTMLButtonElement;
+	readonly #old: HTMLButtonElement;
 	#rows = new Map<string, Row>();
 	#allNeeds = false;
+	#active: string | undefined;
 	#shown: { readonly view: CompanySessionsView | undefined; readonly now: number } | undefined;
 
-	constructor(company: CompanyController) {
+	constructor(company: CompanyController, openOld: () => void) {
 		this.#company = company;
 		const id = ++lists;
 		const group = (tone: Tone) => {
@@ -140,20 +137,23 @@ export class SessionList {
 			hidden: true,
 			onclick: () => {
 				this.#allNeeds = !this.#allNeeds;
-				if (this.#shown) this.update(this.#shown.view, this.#shown.now);
+				if (this.#shown) this.update(this.#shown.view, this.#shown.now, this.#active);
 			},
 		});
-		this.#groups.needs.el.append(this.#more);
+		this.#old = h("button", { type: "button", class: "session-list-more", hidden: true, onclick: openOld });
+		this.#groups.needs.el.append(this.#more, this.#old);
 		for (const tone of ["needs", "working", "silent", "waiting"] as const) this.el.append(this.#groups[tone].el);
 	}
 
-	update(view: CompanySessionsView | undefined, now: number): void {
+	update(view: CompanySessionsView | undefined, now: number, activeSessionId?: string): void {
+		this.#active = activeSessionId;
 		this.#shown = { view, now };
 		const names = companyNames(this.#company);
 		const needs = view?.needs ?? [];
 		const lately = needs.filter((need) => !hasWaitedLong(need, now));
 		const first = lately.length > NEEDS_SHOWN + 1 ? lately.slice(0, NEEDS_SHOWN) : lately;
-		const hidden = needs.length - first.length;
+		const hidden = lately.length - first.length;
+		const old = needs.length - lately.length;
 		const work = (item: CompanyWork, tone: Tone): RowModel => ({
 			key: `${tone}:${item.id}`,
 			tone,
@@ -179,17 +179,14 @@ export class SessionList {
 		draw(
 			"needs",
 			t("Needs you"),
-			(this.#allNeeds ? needs : first).map((need) => this.#need(need, names, now)),
+			(this.#allNeeds ? lately : first).map((need) => this.#need(need, names, now)),
 		);
 		this.#groups.needs.el.hidden = needs.length === 0;
 		this.#more.hidden = hidden === 0;
-		this.#more.textContent = this.#allNeeds
-			? t("Show less")
-			: lately.length > first.length
-				? t("{count} more wait for you", { count: hidden })
-				: hidden === 1
-					? t("1 has waited more than a week")
-					: t("{count} have waited more than a week", { count: hidden });
+		this.#more.textContent = this.#allNeeds ? t("Show less") : t("{count} more wait for you", { count: hidden });
+		this.#old.hidden = old === 0;
+		this.#old.textContent =
+			old === 1 ? t("1 has waited more than a week") : t("{count} have waited more than a week", { count: old });
 		this.#more.setAttribute("aria-expanded", String(this.#allNeeds));
 		draw(
 			"working",
@@ -227,6 +224,10 @@ export class SessionList {
 		};
 	}
 
+	#isActive(model: RowModel): boolean {
+		return this.#active !== undefined && model.target.surfaceSlug !== null && model.target.sessionId === this.#active;
+	}
+
 	#row(model: RowModel, next: Map<string, Row>): HTMLElement {
 		const href = targetHref(this.#company, model.target);
 		const kept = this.#rows.get(model.key);
@@ -241,6 +242,7 @@ export class SessionList {
 			model.quiet,
 			model.target,
 			href,
+			this.#isActive(model),
 		]);
 		const broken = kept?.figure.matches("[data-figure-disposed], [data-motion-unavailable]");
 		if (kept?.shown === shown && !broken) {
@@ -259,7 +261,8 @@ export class SessionList {
 			"button",
 			{
 				type: "button",
-				class: `session-row rail-agent-hub-row is-${model.tone}${model.quiet ? " is-quiet" : ""}`,
+				class: `session-row rail-agent-hub-row is-${model.tone}${model.quiet ? " is-quiet" : ""}${this.#isActive(model) ? " active" : ""}`,
+				...(this.#isActive(model) ? { "aria-current": "page" } : {}),
 				title: `${model.name}: ${model.line}`,
 				disabled: !href,
 				"data-session-row": model.key,

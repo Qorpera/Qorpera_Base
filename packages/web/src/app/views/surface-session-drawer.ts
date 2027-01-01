@@ -448,6 +448,7 @@ export class SurfaceSessionDrawer {
 	readonly #media = new PendingImageStore();
 	readonly #store: SurfacesStore;
 	readonly #canWrite: () => boolean;
+	readonly #ownPage: (() => { readonly ask: string; readonly working: string }) | undefined;
 	readonly #drafts = new Map<string, { text: string; files: readonly File[]; quote?: QuotedChangeRef }>();
 	#draftKey?: string;
 	readonly #crew = new CrewFigures();
@@ -479,8 +480,14 @@ export class SurfaceSessionDrawer {
 	#stageWidthMeasured = false;
 	#lastWidthKey = "";
 
-	constructor(store: SurfacesStore, signal: AbortSignal, canWrite: () => boolean = () => true) {
+	constructor(
+		store: SurfacesStore,
+		signal: AbortSignal,
+		canWrite: () => boolean = () => true,
+		ownPage?: () => { readonly ask: string; readonly working: string },
+	) {
 		this.#store = store;
+		this.#ownPage = ownPage;
 		this.#canWrite = canWrite;
 		this.#signal = signal;
 		try {
@@ -1658,7 +1665,7 @@ export class SurfaceSessionDrawer {
 				? store.teammates().length
 					? t("Ask for a revision or @ a teammate…")
 					: t("Ask for a revision…")
-				: t("Steer this session…"));
+				: (this.#ownPage?.().ask ?? t("Steer this session…")));
 		this.#input.setAttribute("aria-label", this.#input.placeholder);
 		this.#send.setAttribute("aria-label", t("Send"));
 		const hasOutputs = this.#sessionOutputs(session, resolvedSurface, ownedNotes).length > 0;
@@ -1784,7 +1791,7 @@ export class SurfaceSessionDrawer {
 						null,
 						actionSession
 							? t("On it — you'll review everything here before anything goes out.")
-							: t("Working — changes appear in Preview when they are ready."),
+							: (this.#ownPage?.().working ?? t("Working — changes appear in Preview when they are ready.")),
 					),
 				),
 			);

@@ -2092,7 +2092,10 @@ export function renderRail(container: HTMLElement, company: CompanyController, c
 	membersFold.released = new Set(membersFold.holding.filter((userId) => membersFold.released.has(userId)));
 	paintMembersFold(parts);
 	surfaceRail?.update(activeSurfaceSlug);
-	sessionRail?.update(section === "home");
+	sessionRail?.update({
+		home: section === "home",
+		...(route.name === "company" && route.section === "session" && route.id ? { sessionId: route.id } : {}),
+	});
 	const interfaces = surfaceRail ? interfacesFoldFor(company, surfaceRail, parts.collapsed) : undefined;
 	const companyAgents = active.filter(
 		(agent) => agent.id !== cofounderId && !foldedAgents[agent.id] && !hidden.has(agent.id),

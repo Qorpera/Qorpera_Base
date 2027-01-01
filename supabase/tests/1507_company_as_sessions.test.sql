@@ -91,6 +91,8 @@ $$;
 insert into public.qorpera_site_settings(id, enabled, public_enabled, hosts_domain, hosts_enabled) values (true, true, true, 'qorpera.com', true)
 on conflict (id) do update set enabled = true, public_enabled = true, hosts_domain = 'qorpera.com', hosts_enabled = true;
 
+savepoint the_checks;
+
 do $$
 declare v_role text; v_function text;
 begin
@@ -335,11 +337,11 @@ begin
 	v_first := pg_temp.cs_change(v_session, 1, 'Parts with prices', 'staged');
 	update public.qorpera_surface_changes set head_sha = v_one, created_at = now() - interval '3 hours' where id = v_first;
 	perform pg_temp.cs_is(pg_temp.cs_thing('shop') -> 'picture', 'null', 'no picture was handed in');
-	v_worker := pg_temp.cs_turn(v_session, 1, v_one, '{"notice":"Nine parts have a price each.","picture":"docs/changes/Shop.png"}', '3 hours');
+	v_worker := pg_temp.cs_turn(v_session, 1, v_one, '{"notice":"Nine parts have a price each.","picture":".qorpera/pictures/Shop.png"}', '3 hours');
 	perform pg_temp.cs_has(pg_temp.cs_thing('shop'), '{"picture":null,"lastSummary":"Nine parts have a price each."}', 'the words are there, the file is not');
-	perform pg_temp.cs_file('code/surfaces/shop/worktrees/' || v_worker || '/docs/changes/Shop.png', '3 hours');
+	perform pg_temp.cs_file('code/surfaces/shop/worktrees/' || v_worker || '/.qorpera/pictures/Shop.png', '3 hours');
 	v := pg_temp.cs_thing('shop') -> 'picture';
-	perform pg_temp.cs_has(v, jsonb_build_object('path', 'code/surfaces/shop/worktrees/' || v_worker || '/docs/changes/Shop.png', 'behind', 0), 'the picture of this change');
+	perform pg_temp.cs_has(v, jsonb_build_object('path', 'code/surfaces/shop/worktrees/' || v_worker || '/.qorpera/pictures/Shop.png', 'behind', 0), 'the picture of this change');
 	perform pg_temp.base_assert((v ->> 'at')::timestamptz = now() - interval '3 hours', 'with its time: ' || v::text);
 
 	v_next := pg_temp.cs_change(v_session, 2, 'A cart', 'staged');
@@ -352,8 +354,8 @@ begin
 	update public.qorpera_folder_entries set updated_at = now() where path like 'code/surfaces/shop/worktrees/%';
 	set local session_replication_role = origin;
 	perform pg_temp.cs_is(pg_temp.cs_thing('shop') -> 'picture', 'null', 'nor is a file the session changed afterwards');
-	perform pg_temp.cs_file('code/surfaces/shop/main/docs/changes/Shop.png', '1 hour');
-	perform pg_temp.cs_is(pg_temp.cs_thing('shop') #> '{picture,path}', '"code/surfaces/shop/main/docs/changes/Shop.png"', 'once it has landed, main holds it');
+	perform pg_temp.cs_file('code/surfaces/shop/main/.qorpera/pictures/Shop.png', '1 hour');
+	perform pg_temp.cs_is(pg_temp.cs_thing('shop') #> '{picture,path}', '"code/surfaces/shop/main/.qorpera/pictures/Shop.png"', 'once it has landed, main holds it');
 	update public.qorpera_surface_changes set status = 'discarded' where id in (v_first, v_next);
 	perform pg_temp.cs_is(pg_temp.cs_thing('shop'), null, 'what was thrown away shows nothing');
 end $$;

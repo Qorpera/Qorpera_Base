@@ -36,6 +36,7 @@ import { canPayForRoutine, createWebRoutines, latestVersions } from "../cloud/ro
 import { createWebSessionAttachments } from "../cloud/session-attachments.ts";
 import { createWebSessionInputWriter } from "../cloud/session-input.ts";
 import { createWebSessionModel, modelProvider } from "../cloud/session-model.ts";
+import { readSessionPage } from "../cloud/session-page.ts";
 import { createWebSessionRunControl } from "../cloud/session-run-control.ts";
 import { type CompanySiteHostingState, createWebSiteHosting } from "../cloud/site-hosting.ts";
 import { type CompanySite, createWebSites } from "../cloud/sites.ts";
@@ -143,6 +144,7 @@ import type { NewConversationView } from "./views/new-conversation.ts";
 import type { NewProgramPage, ProgramAddHost } from "./views/program-add.ts";
 import type { QuestionDockHost } from "./views/question-dock.ts";
 import { whatsNewEntry } from "./views/release-desk.ts";
+import type { SessionPage } from "./views/session-page.ts";
 import type { SettingsView } from "./views/settings.ts";
 import type { MyGoodWillView } from "./views/settings-good-will.ts";
 import type { SettingsTab } from "./views/settings-places.ts";
@@ -207,6 +209,9 @@ void _bootHub;
 const surfaceViewModule = lazyModule(() =>
 	Promise.all([import("./views/surface-view.ts"), waitForDeferredStyles()]).then(([mod]) => mod),
 );
+const sessionPageModule = lazyModule(() =>
+	Promise.all([import("./views/session-page.ts"), waitForDeferredStyles()]).then(([mod]) => mod),
+);
 // WHY: Splitting secondary views into four domain barrels keeps Cmd+K small without exploding boot preload chunks.
 const lazyQuickModule = lazyModule(() =>
 	Promise.all([import("./views/lazy-quick.ts"), waitForDeferredStyles()]).then(([mod]) => mod),
@@ -254,6 +259,7 @@ export function registerLazyApplicationModules(modules: {
 	readonly lazyFounding?: typeof import("./views/lazy-founding.ts");
 	readonly interfaceView?: typeof import("./views/interface.ts");
 	readonly surfaceView?: typeof import("./views/surface-view.ts");
+	readonly sessionPage?: typeof import("./views/session-page.ts");
 	readonly companyFolder?: typeof import("./views/company-folder.ts");
 	readonly founding?: {
 		readonly FoundingController: typeof FoundingController;
@@ -316,6 +322,7 @@ export function registerLazyApplicationModules(modules: {
 	}
 	if (modules.interfaceView) interfaceViewModule.set(modules.interfaceView);
 	if (modules.surfaceView) surfaceViewModule.set(modules.surfaceView);
+	if (modules.sessionPage) sessionPageModule.set(modules.sessionPage);
 	if (modules.companyFolder) companyFolderModule.set(modules.companyFolder);
 	if (modules.founding) foundingModule.set(modules.founding);
 	if (modules.concepts) conceptsModule.set(modules.concepts);
@@ -913,6 +920,12 @@ export function mountApplication(
 	let sitesRead: CompanyController | undefined;
 	let sitesOncePublished: ReturnType<typeof readSitesOncePublished> | undefined;
 	let companyHome: { readonly company: CompanyController; readonly view: CompanyHome } | undefined;
+	let sessionPage: { readonly company: CompanyController; readonly view: SessionPage } | undefined;
+	function closeSessionPage(): void {
+		sessionPage?.view.dispose();
+		sessionPage?.view.el.remove();
+		sessionPage = undefined;
+	}
 	function closeCompanyHome(): void {
 		if (!companyHome) return;
 		companyHome.view.dispose();
@@ -1226,6 +1239,7 @@ export function mountApplication(
 		conceptsView?.dispose();
 		conceptsView = undefined;
 		closeCompanyHome();
+		closeSessionPage();
 		siteView?.view.dispose();
 		siteView = undefined;
 		whatsNewPage?.view.dispose();
@@ -1263,6 +1277,7 @@ export function mountApplication(
 		agentNotes = undefined;
 		sidePanel = undefined;
 		closeCompanyHome();
+		closeSessionPage();
 		appPage?.dispose();
 		for (const el of [
 			appPage?.el,
@@ -2096,7 +2111,10 @@ export function mountApplication(
 		frame.classList.toggle(
 			"has-thread",
 			route.name === "company" &&
-				(route.section === "chat" || route.section === "new" || route.section === "member"),
+				(route.section === "chat" ||
+					route.section === "new" ||
+					route.section === "member" ||
+					route.section === "session"),
 		);
 		frame.classList.toggle("has-concepts", route.name === "company" && route.section === "concepts");
 		if (route.name !== "company") {
@@ -3131,6 +3149,8 @@ export function mountApplication(
 			conceptsView = undefined;
 		}
 		if (route.section !== "home" || companyHome?.company !== controller) closeCompanyHome();
+		if (route.section !== "session" || sessionPage?.company !== controller || sessionPage.view.sessionId !== route.id)
+			closeSessionPage();
 		if (route.section !== "site" || siteView?.company !== controller || siteView.slug !== route.id) {
 			siteView?.view.dispose();
 			siteView = undefined;
@@ -3926,6 +3946,59 @@ export function mountApplication(
 				}
 				siteView.view.update();
 				if (siteView.el.parentElement !== main) replace(main, siteView.el);
+				return;
+			}
+			case "session": {
+				if (!surfaces) {
+					if (surfacesDisabledOf(controller))
+						navigate({ name: "company", profileId: controller.profile.profileId, section: "home" }, true);
+					else showThreadSkeleton(t("Opening company"));
+					return;
+				}
+				if (!sessionPage) {
+					const loaded = sessionPageModule.get();
+					if (!loaded) {
+						showThreadSkeleton(t("Opening company"));
+						void sessionPageModule.load().then(() => {
+							if (!disposed) render();
+						});
+						return;
+					}
+					const sessionId = route.id ?? "";
+					const sites = createWebSites(cloud, controller.profile);
+					const profileId = controller.profile.profileId;
+					sessionPage = {
+						company: controller,
+						view: new loaded.SessionPage(controller, surfaces, sessionId, {
+							read: (signal) => readSessionPage(cloud, sessionId, signal),
+							image: (path, signal) => (cardImage ? cardImage(path, signal) : Promise.resolve(null)),
+							live: (surface, shown, signal) => {
+								const site = () => (surface.siteSlug ? liveWebsite(surface.siteSlug) : undefined);
+								return site()
+									? sitePicture(
+											{
+												site,
+												pass: (item, opening) => sites.memberPass(item, opening),
+												load: () => siteViewModule.load(),
+												shown,
+											},
+											surface.siteSlug ?? surface.slug,
+											signal,
+										)
+									: undefined;
+							},
+							canWrite: () => controller.store.get().team?.capabilities.write === true,
+							moved: (to) => navigate({ name: "company", profileId, section: "session", id: to }, true),
+							left: () => navigate({ name: "company", profileId, section: "home" }),
+							navigation: {
+								open: () => navigationOpen,
+								toggle: () => setNavigationOpen(!navigationOpen),
+							},
+						}),
+					};
+				}
+				sessionPage.view.update();
+				if (sessionPage.view.el.parentElement !== main) replace(main, sessionPage.view.el);
 				return;
 			}
 			case "surface": {

@@ -1,0 +1,91 @@
+import type { SurfaceSession } from "@qorpera/contracts";
+import type { SessionMade, SessionPageFacts } from "../cloud/session-page.ts";
+import { formatPresentationDate } from "../ui/dom.ts";
+import { presentationDay, t } from "../ui/preferences.ts";
+import { type CompanyNames, isQuiet, whenWords, workLine } from "./company-words.ts";
+import { isOpenChange, isVerifyingSession } from "./surfaces-store.ts";
+
+export type SessionTone = "working" | "quiet" | "needs" | "plain" | "failed";
+
+function dayAndTime(iso: string, now: number): string {
+	const date = new Date(iso);
+	return presentationDay(date) === presentationDay(new Date(now))
+		? t("today {time}", { time: formatPresentationDate(date, "time") })
+		: whenWords(iso, now);
+}
+
+export function startedWords(facts: SessionPageFacts, names: CompanyNames, now: number): string {
+	const time = dayAndTime(facts.startedAt, now);
+	if (facts.askedBy === null) return t("The company started this {time}", { time });
+	return facts.askedBy === names.me
+		? t("You asked for this {time}", { time })
+		: t("{name} asked for this {time}", { name: names.member(facts.askedBy), time });
+}
+
+export function sessionState(
+	facts: SessionPageFacts,
+	session: SurfaceSession | undefined,
+	names: CompanyNames,
+	now: number,
+): { readonly tone: SessionTone; readonly says: string; readonly doing?: string } {
+	const work = facts.work;
+	if (work?.alive) {
+		const quiet = isQuiet(work, now);
+		return {
+			tone: quiet ? "quiet" : "working",
+			says: quiet ? workLine(work, names, now) : t("Working now"),
+			...(!quiet && work.doing ? { doing: work.doing } : {}),
+		};
+	}
+	if (session && isVerifyingSession(session)) return { tone: "plain", says: t("A stranger is trying it") };
+	if (session?.question || session?.state === "needs_input") return { tone: "needs", says: t("Needs you") };
+	if (work) return { tone: "quiet", says: workLine(work, names, now) };
+	if (session?.state === "failed") return { tone: "failed", says: t("Failed") };
+	if (session?.state === "discarded") return { tone: "plain", says: t("Discarded") };
+	if (facts.made.some((made) => made.status === "conflicted"))
+		return { tone: "needs", says: t("Does not fit with newer work") };
+	if (facts.made.some((made) => made.status === "staged"))
+		return session?.approvalBlock
+			? { tone: "plain", says: t("Is being checked") }
+			: { tone: "needs", says: t("Waits for your yes") };
+	return { tone: "plain", says: t("Done") };
+}
+
+export function madeState(made: SessionMade, facts: SessionPageFacts, now: number): string {
+	switch (made.status) {
+		case "staged":
+			return facts.work?.alive ? t("Not finished yet") : t("Waits for your yes");
+		case "conflicted":
+			return t("Does not fit with newer work");
+		case "merging":
+			return t("On its way in");
+		case "reverted":
+			return t("Undone");
+		case "merged":
+			if (facts.goesLive === null) return t("In use");
+			if (!made.liveAt) return t("Approved, not live yet");
+			return facts.seen
+				? t("Live since {time}", { time: whenWords(made.liveAt, now) })
+				: t("Published, but not open to the public");
+	}
+}
+
+export function goesLiveWords(facts: SessionPageFacts): string | undefined {
+	if (!facts.made.some((made) => made.status === "staged")) return undefined;
+	switch (facts.goesLive) {
+		case "by_itself":
+			return t("By itself");
+		case "after_yes":
+			return t("After your yes");
+		case "after_publish":
+			return t("After your yes and Publish");
+		default:
+			return undefined;
+	}
+}
+
+export function othersShown(session: SurfaceSession, shownChangeIds: readonly string[]): number | undefined {
+	const open = session.changes.filter(isOpenChange).map((change) => change.id);
+	if (!open.length || open.some((id) => !shownChangeIds.includes(id))) return undefined;
+	return shownChangeIds.filter((id) => !open.includes(id)).length;
+}
