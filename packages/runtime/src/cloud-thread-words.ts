@@ -87,13 +87,14 @@ function things(turn: ThreadTurnRead): string[] {
 }
 
 function handIns(turn: ThreadTurnRead): string[] {
-	return turn.handIns
-		.filter((item) => item.state !== "unchanged")
-		.map((item) => {
-			const thing = turn.things.find((candidate) => candidate.slug === item.thing)?.title ?? item.thing;
-			const last = item.lastWord ? ` ${indented(item.lastWord)}` : "";
-			return `- "${item.title}" (${thing}) ${HAND_IN_WORDS[item.state] ?? item.state}.${last}`;
-		});
+	return turn.handIns.flatMap(({ thing, title, state, lastWord }) => {
+		const words = HAND_IN_WORDS[state];
+		if (!words) return [];
+		const slug = turn.things.find((item) => item.slug === thing)?.title ?? thing;
+		const last = lastWord?.trim();
+		if (last?.startsWith(`"${title}"`)) return [`- "${title}" (${slug}) ${indented(last.slice(title.length + 2))}`];
+		return [`- "${title}" (${slug}) ${words}.${last ? ` ${indented(last)}` : ""}`];
+	});
 }
 
 function others(turn: ThreadTurnRead): string[] {

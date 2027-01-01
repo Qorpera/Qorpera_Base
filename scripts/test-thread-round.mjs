@@ -268,6 +268,23 @@ async function playRounds(session, runtime, scratch) {
 	assert.equal(fourth.left.reason, "cut_off");
 	assert.equal(fourth.claude.options.thread.resumes, third.claude.conversation);
 	assert.match(fourth.claude.heard[0], /You were stopped in the middle/);
+
+	await writes("Make the field optional.");
+	const fifth = await plays(async (claude) => {
+		await changes({ state: "paused" });
+		await claude.runs("A step that takes an hour", 3_600_000);
+		return "Never said.";
+	});
+	assert.equal(fifth.left.stopped, true);
+	await writes("And keep it short.");
+	await changes({ state: "at_work" });
+	const sixth = await plays(async () => "The field is optional and short.");
+	assert.equal(sixth.claude.options.thread.resumes, fifth.claude.conversation, "A word during a pause does not make it forget");
+	assert.match(sixth.claude.heard[0], /And keep it short\./);
+	assert.match(sixth.claude.heard[0], /stop/i);
+	assert.match(sixth.claude.options.thread.memoryKey, /^[0-9a-f]{64}$/);
+	assert.equal(sixth.claude.options.thread.memoryKey, first.claude.options.thread.memoryKey, "One key for the thread");
+	assert.match(second.claude.heard[1], /What you care about has changed/);
 }
 
 async function main() {

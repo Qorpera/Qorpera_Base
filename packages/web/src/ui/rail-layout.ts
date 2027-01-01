@@ -8,8 +8,8 @@ import { uiScale } from "./scale.ts";
  * app's scale. Exported for index.html's static rail (ui/boot.ts, styles/boot.css), which a test ties to these. */
 export const COMPACT = 80;
 export const MIN = 240;
-export const DEFAULT = 365;
-export const SMALL_DEFAULT = 452;
+export const DEFAULT = 280;
+export const SMALL_DEFAULT = 340;
 /** The rail may take at most 44% of the window: the earlier two fifths made a tenth wider with the default. */
 export const MAX_SHARE = 0.44;
 export const STORAGE_KEY = "qorpera.web.rail-width.v6";
