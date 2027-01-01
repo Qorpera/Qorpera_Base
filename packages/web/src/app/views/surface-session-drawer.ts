@@ -383,7 +383,7 @@ function sameDeps(prev: readonly unknown[] | undefined, next: readonly unknown[]
 
 export interface DrawerPage {
 	readonly cards: HTMLElement;
-	words(): { readonly ask: string; readonly working: string };
+	words(): { readonly ask: string; readonly working: string; readonly stopped?: string | null };
 }
 
 export class SurfaceSessionDrawer {
@@ -1844,8 +1844,9 @@ export class SurfaceSessionDrawer {
 					),
 				),
 			);
-		if (session.state === "failed") {
-			const detail = failedSessionDetail(session);
+		const stopped = this.#ownPage?.words().stopped;
+		if (session.state === "failed" && stopped !== null) {
+			const detail = stopped ?? failedSessionDetail(session);
 			const said = session.messages[session.messages.length - 1]?.text.trim() === detail;
 			parts.push(
 				h(

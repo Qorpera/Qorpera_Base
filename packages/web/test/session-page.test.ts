@@ -5,11 +5,13 @@ import { CompanyController } from "../src/app/company.ts";
 import { attachCompanySessions, CompanySessions } from "../src/app/company-sessions.ts";
 import type { CompanyNames } from "../src/app/company-words.ts";
 import { parseRoute, routeHash } from "../src/app/router.ts";
+import { SessionThread, type SessionThreadHost } from "../src/app/session-thread.ts";
 import { madeState, sentenceWords, sessionState, startedWords } from "../src/app/session-words.ts";
 import { attachSurfaces } from "../src/app/surfaces-store.ts";
+import { attachThreads, type Threads } from "../src/app/threads.ts";
 import { OldList } from "../src/app/views/old-list.ts";
 import { SessionList } from "../src/app/views/session-list.ts";
-import { SessionPage, type SessionPageHost } from "../src/app/views/session-page.ts";
+import { ThreadPage } from "../src/app/views/thread-page.ts";
 import type { CompanyNeed, CompanySessionsView, CompanyWork } from "../src/cloud/company-sessions.ts";
 import { parseSessionPage, type SessionMade, type SessionPageFacts } from "../src/cloud/session-page.ts";
 import { linkHref } from "../src/ui/dom.ts";
@@ -95,6 +97,13 @@ beforeEach(() => {
 	localStorage.clear();
 	localStorage.setItem("qorpera.web.time-zone", "UTC");
 	vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
+	vi.stubGlobal(
+		"ResizeObserver",
+		class {
+			observe() {}
+			disconnect() {}
+		},
+	);
 });
 afterEach(() => {
 	for (const dispose of cleanup.splice(0).reverse()) dispose();
@@ -192,7 +201,7 @@ describe("a session in words", () => {
 	});
 });
 
-async function opened(page: SessionPageFacts, space: SurfaceWorkspace, host: Partial<SessionPageHost> = {}) {
+async function opened(page: SessionPageFacts, space: SurfaceWorkspace, host: Partial<SessionThreadHost> = {}) {
 	const f = fixture();
 	const company = new CompanyController(f.api, profileA, userA.id);
 	company.store.set({ loading: false, team });
@@ -206,6 +215,7 @@ async function opened(page: SessionPageFacts, space: SurfaceWorkspace, host: Par
 			state: "discarded" as const,
 			changes: [],
 		})),
+		approveSessionAll: vi.fn(async () => ({ ...here.activeSessions[0]!, changes: [] })),
 		discardExploration: vi.fn(async () => undefined),
 	} as Partial<Parameters<typeof fakeClient>[0]>);
 	const store = storeWith(client, { signal: company.signal });
@@ -221,7 +231,11 @@ async function opened(page: SessionPageFacts, space: SurfaceWorkspace, host: Par
 		moved: vi.fn(),
 		left: vi.fn(),
 	};
-	const view = new SessionPage(company, store, SESSION, { canWrite: () => true, ...calls, ...host });
+	attachThreads(company, { on: true } as Threads);
+	const view = new ThreadPage(
+		company,
+		new SessionThread(company, store, SESSION, { canWrite: () => true, ...calls, ...host }),
+	);
 	cleanup.push(() => view.dispose());
 	document.body.append(view.el);
 	for (let turn = 0; turn < 6; turn++) await vi.advanceTimersByTimeAsync(0);
@@ -239,7 +253,7 @@ async function opened(page: SessionPageFacts, space: SurfaceWorkspace, host: Par
 }
 const text = (selector: string) => document.querySelector(selector)?.textContent ?? null;
 const button = (words: string) =>
-	[...document.querySelectorAll<HTMLButtonElement>(".session-page button")].find((item) =>
+	[...document.querySelectorAll<HTMLButtonElement>(".thread-page button")].find((item) =>
 		item.textContent?.includes(words),
 	);
 
@@ -252,18 +266,16 @@ describe("the session's page", () => {
 			messages: [sessionMessage("77777777-7777-4777-8777-777777777771", "session", "I read the list.")],
 		});
 		const { client } = await opened(facts({ made: [made()], sentence: sentence() }), workspace([asks]));
-		expect(text(".session-page-head h1")).toBe("Spare parts");
-		expect(text(".session-page-state")).toBe("Needs you");
-		expect(text(".session-page-started")).toBe("The company started this today 09:10 AM");
-		expect(text(".session-page-talk .surface-message.is-session")).toContain("I read the list.");
+		expect(text(".thread-page-line h1")).toBe("Spare parts");
+		expect(text(".thread-page-state")).toBe("Needs you");
+		expect(text(".thread-page-started")).toBe("The company started this today 09:10 AM");
+		expect(text(".thread-page-talk .surface-message.is-session")).toContain("I read the list.");
 		expect(text(".surface-question-text")).toContain("May the prices be on the page?");
 		expect(document.querySelector<HTMLInputElement>(".surface-drawer-input")!.placeholder).toBe(
 			"Answer, or ask for a change",
 		);
-		expect(text(".session-page-changes li")).toBe(
-			"Parts with a priceWaits for your yesA customer sees what a part costs.",
-		);
-		expect(text(".session-page-sentence")).toContain("Nobody has tried it yet");
+		expect(text(".thread-thing li")).toBe("Parts with a priceWaits for your yesA customer sees what a part costs.");
+		expect(text(".thread-sentence")).toContain("Nobody has tried it yet");
 		vi.mocked(client.replySurfaceSession).mockResolvedValue({ ...asks, question: null, state: "running" });
 		button("Yes, show them")!.click();
 		await vi.advanceTimersByTimeAsync(0);
@@ -282,13 +294,13 @@ describe("the session's page", () => {
 				},
 			});
 		const first = await opened(facts({ made: [made()] }), built([CHANGES[0], CHANGES[1]]));
-		expect(document.querySelector(".session-page-view")!.classList.contains("is-door")).toBe(true);
-		expect(text(".session-page-caption")).toContain("This version, together with 1 other changes that wait");
+		expect(document.querySelector(".thread-thing-view")!.classList.contains("is-door")).toBe(true);
+		expect(text(".thread-thing-line")).toContain("This version, together with 1 other changes that wait");
 		first.view.dispose();
 		first.view.el.remove();
 		await opened(facts({ made: [made()] }), built([CHANGES[1]]));
-		expect(document.querySelector(".session-page-view")!.classList.contains("is-words")).toBe(true);
-		expect(text(".session-page-view")).toBe("Parts with a priceA customer sees what a part costs.");
+		expect(document.querySelector(".thread-thing-view")!.classList.contains("is-door")).toBe(false);
+		expect(text(".thread-thing-view")).toBe("Parts with a priceA customer sees what a part costs.");
 	});
 
 	it("says calmly what was found false, without a word of failure", async () => {
@@ -297,20 +309,45 @@ describe("the session's page", () => {
 			facts({ sentence: sentence({ ended: "false", note: "Two of 41 did.", at: back(14), current: true }) }),
 			workspace([ended]),
 		);
-		expect(text(".session-page-state")).toBe("Found to be false");
-		expect(text(".session-page-facts")).toBe(
-			"What it set out to showA stranger can find a priceFound to be false, 11:46 AMTwo of 41 did.",
+		expect(text(".thread-page-state")).toBe("Found to be false");
+		expect(text(".thread-found")).toBe(
+			"It set out to show this:A stranger can find a priceThat is not so.Two of 41 did.",
 		);
-		expect(document.querySelector<HTMLElement>(".session-page")!.dataset.answer).toBe("false");
+		expect(text(".thread-page")).not.toMatch(/failed/i);
+	});
+
+	it("asks for the yes to a good change beside a sentence found false, and says both", async () => {
+		const good = session(["staged"], { state: "ready" });
+		const { client } = await opened(
+			facts({
+				made: [made()],
+				sentence: sentence({ ended: "false", note: "Two of 41 did.", at: back(14), current: true }),
+			}),
+			workspace([good]),
+		);
+		expect(text(".thread-page-state")).toBe("Waits for your yes");
+		expect(text(".thread-cards")).toMatch(/^It set out to show this:.*That is not so\..*May this go live\?/);
+		expect(text(".thread-yes-seen")).toBe("Nobody has tried it");
+		button("Yes, put it live")!.click();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(client.approveSessionAll).toHaveBeenCalledOnce();
+	});
+
+	it("never calls work failed that has a result, and offers no yes the database would refuse", async () => {
+		const stopped = session(["staged"], { state: "failed", approvalBlock: "verification" });
+		await opened(facts({ made: [made()] }), workspace([stopped]));
+		expect(text(".thread-page-state")).toBe("Finished, but not confirmed");
+		expect(text(".thread-page")).not.toMatch(/failed/i);
+		expect(text(".surface-failed")).toBe("It stopped before anybody confirmed what it made.Retry");
+		expect(document.querySelector(".thread-yes")).toBeNull();
 	});
 
 	it("goes back to the company once the session is discarded, and lets go of it", async () => {
 		const { calls, client, store } = await opened(facts({ made: [made()] }), workspace([session(["staged"])]));
 		expect(store.state.drawer?.sessionId).toBe(SESSION);
-		const discard = () => document.querySelector<HTMLButtonElement>('[data-act="discard-session-armed"]')!.click();
-		discard();
+		button("No, discard it")!.click();
 		expect(client.discardSurfaceSession).not.toHaveBeenCalled();
-		discard();
+		button("Discard it for good?")!.click();
 		await vi.advanceTimersByTimeAsync(0);
 		expect(client.discardSurfaceSession).toHaveBeenCalledOnce();
 		expect(calls.left).toHaveBeenCalled();
@@ -339,8 +376,8 @@ describe("the session's page", () => {
 			],
 		});
 		const { calls, client } = await opened(facts({ made: [made()] }), space);
-		expect(text(".session-page-head h1")).toBe("Two front pages");
-		expect(text(".session-page-state")).toBe("Pick one of 2");
+		expect(text(".thread-page-line h1")).toBe("Two front pages");
+		expect(text(".thread-page-state")).toBe("Pick one of 2");
 		expect(document.querySelector('[role="radio"][aria-checked="true"]')?.textContent).toBe("Loud");
 		expect(calls.moved).not.toHaveBeenCalled();
 		button("Discard all 2")!.click();
@@ -356,7 +393,7 @@ describe("the session's page", () => {
 		first.view.dispose();
 		first.view.el.remove();
 		await opened(facts(), workspace([]), { read: async () => Promise.reject(new Error("down")) });
-		expect(text(".session-page-gone")).toBe("This session could not be read. Trying again.");
+		expect(text(".thread-page-problem")).toBe("This conversation could not be read. Trying again.");
 	});
 });
 

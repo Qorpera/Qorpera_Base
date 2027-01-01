@@ -1,0 +1,800 @@
+// @vitest-environment jsdom
+import {
+	type ThreadPage as Page,
+	type SurfaceWorkspace,
+	THREAD_CARRIES,
+	THREAD_ENTRY_KINDS,
+	THREAD_HAND_IN_STATES,
+	THREAD_NOW,
+	type ThreadEntry,
+	type ThreadHandIn,
+	type ThreadList,
+	type ThreadSummary,
+} from "@qorpera/contracts";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { threadExample } from "../../contracts/test/thread-example.ts";
+import { AgentThread } from "../src/app/agent-thread.ts";
+import { CompanyController } from "../src/app/company.ts";
+import { attachCompanySessions, CompanySessions } from "../src/app/company-sessions.ts";
+import { parseRoute, routeHash } from "../src/app/router.ts";
+import { attachSurfaces } from "../src/app/surfaces-store.ts";
+import { carriesWords, entryLook, mayNotWriteWords, nowWords, resultState } from "../src/app/thread-words.ts";
+import { attachThreads, type ThreadSurfaces, Threads, threadsOn } from "../src/app/threads.ts";
+import { NewThread } from "../src/app/views/new-thread.ts";
+import { SessionRail } from "../src/app/views/session-rail.ts";
+import { ThreadPage } from "../src/app/views/thread-page.ts";
+import { CloudRpcError } from "../src/cloud/client.ts";
+import type { CompanySessionsView } from "../src/cloud/company-sessions.ts";
+import { parseThreadPage, parseThreads, type ThreadsClient } from "../src/cloud/threads.ts";
+import { linkHref } from "../src/ui/dom.ts";
+import { setLanguagePreference } from "../src/ui/preferences.ts";
+import { fixture, id, profileA, stubFigureMotion, team, userA } from "./fixtures.ts";
+import { fakeClient, previewFrame, storeWith, summary as surface } from "./surface-fixtures.ts";
+
+const LIST = threadExample.qorpera_read_threads.answer as ThreadList;
+const PAGE = threadExample.qorpera_read_thread.answer as unknown as Page;
+const THREAD = PAGE.thread.threadId;
+const SITE = PAGE.handIns[0]!;
+const APP: ThreadHandIn = {
+	...SITE,
+	handInId: id(520),
+	sessionId: id(521),
+	changeId: id(522),
+	thing: { surfaceId: id(523), slug: "app", title: "App" },
+	title: "Pick a time",
+	summary: "One picks a day and an hour.",
+};
+const NOW = Date.parse("2027-01-04T10:00:00Z");
+const back = (minutes: number) => new Date(NOW - minutes * 60_000).toISOString();
+const IDA = { kind: "member", name: "Ida", number: null } as const;
+const SELF = { kind: "thread", name: "Booking", number: 1 } as const;
+const PLATFORM = { kind: "platform", name: "Qorpera", number: null } as const;
+
+const thread = (changes: Partial<ThreadSummary> = {}): ThreadSummary => ({ ...PAGE.thread, ...changes });
+const entry = (seq: number, changes: Partial<ThreadEntry> = {}): ThreadEntry => ({
+	seq,
+	at: back(2_100 - seq),
+	round: null,
+	kind: "said",
+	from: SELF,
+	says: `Line ${seq}`,
+	handInId: null,
+	question: null,
+	found: null,
+	...changes,
+});
+const page = (changes: Partial<Page> = {}): Page => ({ ...PAGE, heardTo: 9_999, handIns: [], ...changes });
+const list = (changes: Partial<ThreadList> = {}): ThreadList => ({ ...LIST, ...changes });
+const offline = () => new TypeError("Failed to fetch");
+const refusal = (message: string, status = 400) => new CloudRpcError("qorpera", { message, code: "P0001" }, status);
+
+const cleanup: (() => void)[] = [];
+beforeEach(() => {
+	vi.useFakeTimers({ now: NOW, toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+	vi.stubGlobal("requestAnimationFrame", (draw: () => void) => {
+		queueMicrotask(draw);
+		return 1;
+	});
+	vi.stubGlobal(
+		"ResizeObserver",
+		class {
+			observe() {}
+			disconnect() {}
+		},
+	);
+	stubFigureMotion();
+	localStorage.clear();
+	localStorage.setItem("qorpera.web.time-zone", "UTC");
+	setLanguagePreference("en");
+	vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
+});
+afterEach(() => {
+	for (const dispose of cleanup.splice(0).reverse()) dispose();
+	document.body.replaceChildren();
+	history.replaceState(null, "", "/#/");
+	vi.useRealTimers();
+	vi.restoreAllMocks();
+	vi.unstubAllGlobals();
+});
+const settle = async () => {
+	for (let turn = 0; turn < 12; turn++) await vi.advanceTimersByTimeAsync(0);
+};
+
+function fakeThreads(shown: { list?: ThreadList; page?: Page } = {}) {
+	const now = { list: shown.list ?? list(), page: shown.page ?? page() };
+	const client = {
+		list: vi.fn(async () => now.list),
+		page: vi.fn(async () => now.page),
+		start: vi.fn(async () => now.page.thread),
+		write: vi.fn(async (_thread: string, _client: string, says: string, _to: object) =>
+			entry(900, { from: IDA, says, at: back(0) }),
+		),
+		change: vi.fn(async () => now.page.thread),
+	} satisfies { [Name in keyof ThreadsClient]: unknown };
+	return { client: client as typeof client & ThreadsClient, now };
+}
+
+function fakeSurfaces(sessions: readonly string[] = []) {
+	const space = (surfaceId: string, toggled: readonly string[]) =>
+		({
+			surface: surface({ id: surfaceId }),
+			activeSessions: sessions.map((session) => ({ id: session, changes: [] })),
+			previewState: {
+				surfaceId,
+				mode: "single",
+				primary: previewFrame({ toggledChangeIds: toggled }),
+				compareFrames: [],
+			},
+		}) as unknown as SurfaceWorkspace;
+	const shown = new Map<string, readonly string[]>();
+	return {
+		approveSessionAll: vi.fn(async () => ({}) as never),
+		discardSurfaceSession: vi.fn(async () => ({}) as never),
+		publishSurface: vi.fn(async () => ({}) as never),
+		undoSurfaceChange: vi.fn(async () => ({}) as never),
+		mintPreviewPass: vi.fn(async () => ({}) as never),
+		setPreviewSelection: vi.fn(async (surfaceId: string, selection: { toggledChangeIds: readonly string[] }) => {
+			shown.set(surfaceId, selection.toggledChangeIds);
+			return space(surfaceId, selection.toggledChangeIds).previewState;
+		}),
+		getSurfaceWorkspace: vi.fn(async (surfaceId: string) => space(surfaceId, shown.get(surfaceId) ?? [])),
+	} satisfies { [Name in keyof ThreadSurfaces]: unknown };
+}
+
+async function company() {
+	const f = fixture();
+	const controller = new CompanyController(f.api, profileA, userA.id);
+	controller.store.set({ loading: false, team });
+	const client = fakeClient({
+		listSurfaces: vi.fn(async () => [
+			surface({ id: SITE.thing.surfaceId, slug: "website", title: "Website", autoPublish: true }),
+			surface({ id: APP.thing.surfaceId, slug: "app", title: "App", autoPublish: true }),
+		]),
+	});
+	const store = storeWith(client, { signal: controller.signal });
+	await store.load();
+	attachSurfaces(controller, store);
+	cleanup.push(() => {
+		store.dispose();
+		controller.stop();
+	});
+	return controller;
+}
+
+async function opened(shown: Page, options: { owner?: boolean; sessions?: readonly string[] } = {}) {
+	const controller = await company();
+	const { client, now } = fakeThreads({ page: shown });
+	const surfaces = fakeSurfaces(options.sessions);
+	const threads = new Threads(client, surfaces as unknown as ThreadSurfaces, profileA.profileId, controller.signal);
+	attachThreads(controller, threads);
+	threads.setActive(true);
+	const gone = vi.fn();
+	const source = new AgentThread(controller, threads, THREAD, {
+		live: () => document.createElement("span"),
+		isOwner: () => options.owner === true,
+		gone,
+	});
+	const view = new ThreadPage(controller, source);
+	cleanup.push(() => view.dispose());
+	document.body.append(view.el);
+	await settle();
+	const refresh = async (next?: Page) => {
+		if (next) now.page = next;
+		await threads.room(THREAD).refresh();
+		await settle();
+	};
+	return { controller, client, surfaces, threads, view, gone, refresh, room: threads.room(THREAD) };
+}
+const all = (selector: string) => [...document.querySelectorAll<HTMLElement>(selector)];
+const text = (selector: string) => document.querySelector(selector)?.textContent ?? null;
+const press = async (words: string, within = ".thread-page") => {
+	const found = all(`${within} button`).find(
+		(item) => item.textContent === words || item.getAttribute("aria-label") === words,
+	);
+	if (!found) throw new Error(`no button: ${words}`);
+	found.click();
+	await settle();
+};
+const type = async (words: string) => {
+	const input = document.querySelector<HTMLTextAreaElement>(".thread-input")!;
+	input.value = words;
+	input.dispatchEvent(new Event("input"));
+	input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+	await settle();
+};
+
+describe("the words of a thread", () => {
+	const facts = [
+		{ hasAddress: true, goesLiveByYes: true },
+		{ hasAddress: true, goesLiveByYes: false },
+		{ hasAddress: false, goesLiveByYes: false },
+	];
+	const said = () => [
+		...THREAD_NOW.flatMap((now) => [
+			nowWords({ now, restsUntil: null }, NOW),
+			nowWords({ now, restsUntil: back(-60) }, NOW),
+		]),
+		...THREAD_HAND_IN_STATES.flatMap((state) =>
+			facts.flatMap((thing) => [true, false].map((mayDecide) => resultState({ state, mayDecide }, thing))),
+		),
+		...THREAD_CARRIES.flatMap((carries) => Object.values(carriesWords(carries))),
+		...([null, "reader", "another_pays", "ended"] as const).map((mayNotWrite) => mayNotWriteWords({ mayNotWrite })),
+	];
+	const looks = () =>
+		THREAD_ENTRY_KINDS.flatMap((kind) =>
+			THREAD_HAND_IN_STATES.flatMap((state) =>
+				[SELF, IDA, PLATFORM].map((from) => ({
+					kind,
+					state,
+					look: entryLook(
+						entry(1, { kind, from, says: "These words", handInId: SITE.handInId }),
+						{ thread: thread(), handIns: [{ ...SITE, state }] },
+						new Set(),
+					),
+				})),
+			),
+		);
+
+	it("has words for every state and every kind of entry, in both languages", () => {
+		const english = said();
+		for (const words of english) expect(words.trim()).not.toBe("");
+		for (const { kind, state, look } of looks()) {
+			if (kind === "passed" && state === "waiting") expect(look).toEqual({ as: "none" });
+			else expect(look.as === "none" ? "" : look.says, `${kind} ${state}`).toMatch(/\S/);
+		}
+		const englishEvents = looks().flatMap(({ look }) => (look.as === "event" ? [look.says] : []));
+		setLanguagePreference("da");
+		const danish = said();
+		expect(danish.flatMap((words, index) => (words === english[index] && words !== "Live" ? [words] : []))).toEqual(
+			[],
+		);
+		const danishEvents = looks().flatMap(({ look }) => (look.as === "event" ? [look.says] : []));
+		expect(danishEvents.filter((words, index) => words === englishEvents[index] && words !== "These words")).toEqual(
+			[],
+		);
+	});
+
+	it("never uses the words of the machinery", () => {
+		const shown = [...said(), ...looks().map(({ look }) => (look.as === "none" ? "" : look.says))].join(" ");
+		expect(shown).not.toMatch(/hand.?in|envelope|round|worker|surface|staged|interface|failed/i);
+	});
+
+	it("says calmly that a waiting piece no longer fits", () => {
+		const look = (state: ThreadHandIn["state"]) =>
+			entryLook(
+				entry(1, { kind: "moved", from: PLATFORM, handInId: SITE.handInId }),
+				{ thread: thread(), handIns: [{ ...SITE, state }] },
+				new Set(),
+			);
+		expect(look("sent_back")).toEqual({
+			as: "event",
+			says: "Book a time from the front page no longer fits what is live. The thread is mending it.",
+		});
+		expect(look("waiting")).toEqual({
+			as: "event",
+			says: "Something newer has come in beside it: Book a time from the front page",
+		});
+	});
+
+	it("reads the contract's example, and leaves out what it cannot read", () => {
+		expect(parseThreads(LIST)).toEqual(LIST);
+		expect(parseThreadPage(PAGE)).toEqual(PAGE);
+		const odd = { ...PAGE, entries: [...PAGE.entries, { ...PAGE.entries[0]!, kind: "sang" }] };
+		expect(parseThreadPage(odd).entries).toHaveLength(PAGE.entries.length);
+		expect(() => parseThreadPage({ ...PAGE, heardTo: undefined })).toThrow();
+		expect(() => parseThreads({ ...LIST, schema: "other" })).toThrow();
+	});
+
+	it("has an address of its own", () => {
+		const route = { name: "company", profileId: profileA.profileId, section: "thread", id: THREAD } as const;
+		expect(parseRoute(routeHash(route))).toEqual(route);
+	});
+});
+
+describe("reading a thread", () => {
+	const lines = Array.from({ length: 2_000 }, (_, index) => entry(index + 1));
+	const served =
+		(entries: () => readonly ThreadEntry[]) =>
+		async (_thread: string, before: number | undefined, limit: number): Promise<Page> => {
+			const older = entries().filter((item) => before === undefined || item.seq < before);
+			const shown = older.slice(-limit);
+			return page({ entries: shown, before: older.length > shown.length ? shown[0]!.seq : null });
+		};
+
+	it("opens at the newest of 2,000 lines, and reads back to the first without a jump", async () => {
+		const { client, room, view } = await opened(page({ entries: [] }));
+		client.page.mockImplementation(served(() => lines) as never);
+		await room.refresh();
+		await settle();
+		const seqs = () => all(".thread-log [data-seq]").map((item) => Number(item.dataset.seq));
+		expect([seqs()[0], seqs().at(-1), seqs().length]).toEqual([1_901, 2_000, 100]);
+		const scroll = view.el.querySelector<HTMLElement>(".thread-scroll")!;
+		Object.defineProperty(scroll, "scrollHeight", { get: () => seqs().length * 20 });
+		Object.defineProperty(scroll, "clientHeight", { value: 600 });
+		for (let pages = 0; pages < 19; pages++) {
+			const first = seqs()[0];
+			scroll.scrollTop = 40;
+			const fromEnd = scroll.scrollHeight - scroll.scrollTop;
+			await press("Show earlier");
+			expect(seqs()[0]).toBe(first! - 100);
+			expect(scroll.scrollHeight - scroll.scrollTop).toBe(fromEnd);
+		}
+		expect(seqs()).toEqual(lines.map((item) => item.seq));
+		expect(view.el.querySelector<HTMLElement>(".thread-lane > .btn")!.hidden).toBe(true);
+	});
+
+	it("leaves no gap after a long time away", async () => {
+		const { client, room } = await opened(page({ entries: [] }));
+		let upTo = 300;
+		client.page.mockImplementation(served(() => lines.slice(0, upTo)) as never);
+		await room.refresh();
+		upTo = 760;
+		await room.refresh();
+		await settle();
+		const seqs = room.state.entries.map((item) => item.seq);
+		expect([seqs[0], seqs.at(-1)]).toEqual([201, 760]);
+		expect(seqs).toHaveLength(560);
+		expect(room.state.before).toBe(201);
+	});
+
+	it("stands still when nothing happens", async () => {
+		const shown = page({
+			entries: [entry(1), entry(2, { from: IDA })],
+			handIns: [{ ...SITE, state: "live" }],
+			thread: thread({ now: "rests", needsYou: 0 }),
+		});
+		const { refresh, view } = await opened(shown);
+		const changed: string[] = [];
+		const watch = new MutationObserver((records) => {
+			for (const { type, attributeName, oldValue, target } of records)
+				if (type !== "attributes" || (target as HTMLElement).getAttribute(attributeName!) !== oldValue)
+					changed.push(`${type} ${attributeName ?? ""}`);
+		});
+		watch.observe(view.el, {
+			subtree: true,
+			childList: true,
+			characterData: true,
+			attributes: true,
+			attributeOldValue: true,
+		});
+		await refresh(structuredClone(shown));
+		await refresh(structuredClone(shown));
+		expect(changed).toEqual([]);
+		watch.disconnect();
+	});
+
+	it("goes back to the company when the thread is not there", async () => {
+		const { client, gone, room } = await opened(page());
+		client.page.mockRejectedValue(new CloudRpcError("qorpera_read_thread", { message: "No", code: "P0002" }, 404));
+		await room.refresh();
+		await settle();
+		expect(gone).toHaveBeenCalled();
+	});
+
+	it("keeps what it has when a read fails, and says so", async () => {
+		const { client, room } = await opened(page({ entries: [entry(1)] }));
+		client.page.mockRejectedValue(offline());
+		await room.refresh();
+		await settle();
+		expect(text(".thread-log")).toContain("Line 1");
+		expect(text(".thread-page-problem")).toBe("This thread could not be read just now. Trying again.");
+	});
+});
+
+describe("writing in a thread", () => {
+	const mine = (seq: number, says: string) => entry(seq, { from: IDA, says, at: back(0) });
+
+	it("shows at once what one writes: sending, sent, and heard when the thread has it", async () => {
+		const shown = page({ entries: [entry(1)], heardTo: 1, thread: thread({ now: "working" }) });
+		const { client, refresh } = await opened(shown);
+		let arrive = (_entry: ThreadEntry) => {};
+		client.write.mockImplementation(
+			(() =>
+				new Promise<ThreadEntry>((resolve) => {
+					arrive = resolve;
+				})) as never,
+		);
+		await type("Make the button bigger.");
+		expect(text(".thread-word")).toBe("Make the button bigger.Sending");
+		expect(document.querySelector<HTMLTextAreaElement>(".thread-input")!.value).toBe("");
+		arrive(mine(5, "Make the button bigger."));
+		await settle();
+		expect(all(".thread-word").map((item) => item.textContent)).toEqual([
+			"IdaMake the button bigger.Sent. It reads this after the step it is in.",
+		]);
+		await refresh({ ...shown, entries: [entry(1), mine(5, "Make the button bigger.")], heardTo: 5 });
+		expect(text(".thread-word")).toBe("IdaMake the button bigger.Heard");
+		await refresh({
+			...shown,
+			thread: thread({ now: "paused" }),
+			entries: [entry(1), mine(5, "Make the button bigger."), mine(6, "And blue.")],
+			heardTo: 5,
+		});
+		expect(all(".thread-word .thread-mark").map((item) => item.textContent)).toEqual([
+			"Sent. It reads this when it goes on.",
+		]);
+	});
+
+	it("shows one entry when the page is read before the answer comes", async () => {
+		const shown = page({ entries: [entry(1)], heardTo: 1 });
+		const { client, refresh } = await opened(shown);
+		let arrive = (_entry: ThreadEntry) => {};
+		client.write.mockImplementation(
+			(() =>
+				new Promise<ThreadEntry>((resolve) => {
+					arrive = resolve;
+				})) as never,
+		);
+		await type("Hello");
+		await refresh({ ...shown, entries: [entry(1), mine(5, "Hello")] });
+		expect(all(".thread-word")).toHaveLength(1);
+		arrive(mine(5, "Hello"));
+		await settle();
+		expect(all(".thread-word")).toHaveLength(1);
+	});
+
+	it("keeps words while offline, and sends them once: back online, reloaded, or from a second window", async () => {
+		const { client, controller, threads } = await opened(page({ entries: [entry(1)] }));
+		client.write.mockRejectedValue(offline());
+		await type("Close on Tuesdays");
+		await type("And on Christmas Eve");
+		expect(all(".thread-word .thread-mark").map((item) => item.textContent)).toEqual([
+			"Not sent yet. It is tried again by itself.",
+			"Sending",
+		]);
+		const second = new Threads(client, threads.surfaces, profileA.profileId, controller.signal);
+		expect(second.room(THREAD).state.sent.map((word) => word.says)).toEqual([
+			"Close on Tuesdays",
+			"And on Christmas Eve",
+		]);
+		client.write.mockClear();
+		const written = new Map<string, ThreadEntry>();
+		client.write.mockImplementation((async (_thread: string, clientId: string, says: string) => {
+			if (!written.has(clientId)) written.set(clientId, mine(10 + written.size, says));
+			return written.get(clientId)!;
+		}) as never);
+		second.room(THREAD).setActive(true);
+		window.dispatchEvent(new Event("online"));
+		await settle();
+		expect([...written.values()].map((item) => item.says)).toEqual(["Close on Tuesdays", "And on Christmas Eve"]);
+		expect(all(".thread-word")).toHaveLength(2);
+		expect(threads.room(THREAD).state.sent).toEqual([]);
+		expect(
+			new Threads(client, threads.surfaces, profileA.profileId, controller.signal).room(THREAD).state.sent,
+		).toEqual([]);
+	});
+
+	it("gives back words that are refused, with the reason", async () => {
+		const { client } = await opened(page({ entries: [entry(1)] }));
+		client.write.mockRejectedValue(refusal("This thread has ended."));
+		await type("One more thing");
+		expect(text(".thread-sent .thread-mark")).toBe("Not sent. This thread has ended.");
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(client.write).toHaveBeenCalledOnce();
+		await press("Edit it");
+		expect(document.querySelector<HTMLTextAreaElement>(".thread-input")!.value).toBe("One more thing");
+		expect(all(".thread-sent > *")).toHaveLength(0);
+	});
+
+	it("says in one sentence why somebody may not write, and still shows everything", async () => {
+		await opened(page({ entries: [entry(1)], mayWrite: false, mayNotWrite: "another_pays" }));
+		expect(document.querySelector<HTMLElement>(".thread-write")!.hidden).toBe(true);
+		expect(text(".thread-may-not")).toBe("Only the member whose plan pays for this thread can write in it.");
+		expect(text(".thread-log")).toContain("Line 1");
+		expect(all(".thread-page-more, .thread-goal button")).toHaveLength(0);
+	});
+});
+
+describe("what needs a person", () => {
+	const asked = entry(4, {
+		kind: "asked",
+		says: "May one book on a Sunday?",
+		question: { askId: id(61), options: ["Yes", "No"], answeredBy: null },
+	});
+
+	it("puts a question with its answers as buttons, and takes one answer", async () => {
+		const { client } = await opened(page({ entries: [entry(1), asked] }));
+		expect(text(".thread-ask-text")).toContain("May one book on a Sunday?");
+		client.write.mockImplementation((() => new Promise(() => {})) as never);
+		await press("Yes");
+		expect(client.write.mock.calls[0]).toEqual([THREAD, expect.any(String), "Yes", { answers: id(61) }]);
+		expect(document.querySelector(".thread-ask")).toBeNull();
+		expect(all(".thread-log > *, .thread-sent > *").map((item) => item.textContent?.trim())).toEqual([
+			"Line 1",
+			"May one book on a Sunday?",
+			"YesSending",
+		]);
+	});
+
+	it("takes what one types for the answer, and finds a question further up", async () => {
+		const { client, room } = await opened(
+			page({ entries: [entry(200)], before: 200, thread: thread({ now: "needs_you", needsYou: 1 }) }),
+		);
+		expect(document.querySelector(".thread-ask")).toBeNull();
+		client.page.mockImplementation((async (_thread: string, before?: number) =>
+			before === undefined
+				? page({ entries: [entry(200)], before: 200, thread: thread({ needsYou: 1, changedAt: back(1) }) })
+				: page({ entries: [asked], before: null })) as never);
+		await room.refresh();
+		await settle();
+		expect(text(".thread-ask-text")).toContain("May one book on a Sunday?");
+		await type("Only in summer");
+		expect(client.write.mock.calls.at(-1)?.slice(2)).toEqual(["Only in summer", { answers: id(61) }]);
+	});
+
+	it("asks for a yes to each of two things, with what the stranger saw, once", async () => {
+		const passed = entry(6, { kind: "passed", from: PLATFORM, says: SITE.title, handInId: SITE.handInId });
+		const { surfaces } = await opened(page({ entries: [entry(1), passed], handIns: [SITE, APP] }), {
+			sessions: [SITE.sessionId!, APP.sessionId!],
+		});
+		expect(all(".thread-yes").map((item) => item.getAttribute("aria-label"))).toEqual([
+			"Website: May this go live?",
+			"App: May this go live?",
+		]);
+		expect(text(".thread-log")).not.toContain("A stranger tried it");
+		expect(
+			all(".thread-page").map((item) => item.textContent!.split("I booked Wednesday at ten.").length - 1),
+		).toEqual([2]);
+		expect(all(".thread-thing-line a").map((item) => item.textContent)).toEqual(["Website", "App"]);
+		expect(all(".thread-thing-view.is-door")).toHaveLength(2);
+		await press("Yes, put it live", ".thread-yes:nth-of-type(2)");
+		expect(surfaces.approveSessionAll.mock.calls).toEqual([
+			[APP.sessionId, undefined, expect.objectContaining({ id: APP.sessionId })],
+		]);
+		expect(surfaces.discardSurfaceSession).not.toHaveBeenCalled();
+	});
+
+	it("does not say yes to what has changed since one looked", async () => {
+		const { client, surfaces } = await opened(page({ handIns: [SITE] }));
+		client.page.mockResolvedValue(page({ handIns: [{ ...SITE, state: "sent_back", changedAt: back(0) }] }));
+		await press("Yes, put it live");
+		expect(surfaces.approveSessionAll).not.toHaveBeenCalled();
+		expect(document.querySelector(".thread-yes")).toBeNull();
+		expect(text(".thread-thing li")).toContain("Is being mended");
+	});
+
+	it("shows the reason when the database refuses a yes", async () => {
+		const { surfaces } = await opened(page({ handIns: [SITE] }));
+		surfaces.approveSessionAll.mockRejectedValue(refusal("Finish verification before shipping this track"));
+		await press("Yes, put it live");
+		expect(text(".thread-yes-problem")).toContain("Finish verification before shipping this track");
+		expect(all(".thread-yes button").map((item) => (item as HTMLButtonElement).disabled)).toEqual([
+			false,
+			false,
+			false,
+		]);
+	});
+
+	it("discards only on a second press, and writes about the thing when asked for a change", async () => {
+		const { client, surfaces } = await opened(page({ handIns: [SITE] }));
+		await press("No, discard it");
+		expect(surfaces.discardSurfaceSession).not.toHaveBeenCalled();
+		await vi.advanceTimersByTimeAsync(5_000);
+		await press("No, discard it");
+		expect(surfaces.discardSurfaceSession).not.toHaveBeenCalled();
+		await press("Discard it for good?");
+		expect(surfaces.discardSurfaceSession).toHaveBeenCalledExactlyOnceWith(SITE.sessionId);
+		await press("Ask for a change");
+		expect(text(".thread-about")).toBe("About Book a time from the front page");
+		await type("Say what it costs");
+		expect(client.write.mock.calls.at(-1)?.[3]).toEqual({ handInId: SITE.handInId });
+	});
+
+	it("gives no buttons to somebody who may not say yes", async () => {
+		await opened(page({ handIns: [{ ...SITE, mayDecide: false }] }));
+		expect(all(".thread-yes button").map((item) => item.textContent)).toEqual(["Ask for a change"].slice(1));
+		expect(text(".thread-yes-may")).toBe("It waits for somebody who may say yes to this.");
+		expect(text(".thread-thing li")).toContain("Waits for a yes");
+	});
+
+	it("says what was false before it asks about the change, and who has looked", async () => {
+		const found = {
+			says: "People know their wheel size and can pick it alone.",
+			part: "People know their wheel size.",
+			saw: "Two of 41 wrote it.",
+			looked: null,
+		};
+		const shown = page({
+			entries: [entry(1), entry(2, { kind: "found_false", says: found.says, found })],
+			handIns: [{ ...SITE, tried: null }],
+		});
+		const { refresh } = await opened(shown);
+		expect(text(".thread-found")).toBe(
+			`It set out to show this:${found.says}This part is not so: ${found.part}${found.saw}Nobody else has looked yet.`,
+		);
+		const order = document
+			.querySelector(".thread-found")!
+			.compareDocumentPosition(document.querySelector(".thread-yes")!);
+		expect(order & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+		expect(text(".thread-yes")).not.toMatch(/false|not so/i);
+		expect(text(".thread-yes-seen")).toContain("Nobody has tried it");
+		await refresh({
+			...shown,
+			entries: [entry(2, { kind: "found_false", found: { ...found, looked: { same: true, saw: "Same." } } })],
+		});
+		expect(text(".thread-found-looked")).toBe("A stranger looked, and sees the same.");
+	});
+
+	it("takes back what is live, on a second press", async () => {
+		const { surfaces } = await opened(page({ handIns: [{ ...SITE, state: "live" }] }));
+		await press("Take it back");
+		expect(surfaces.undoSurfaceChange).not.toHaveBeenCalled();
+		await press("Take it back for everybody?");
+		expect(surfaces.undoSurfaceChange).toHaveBeenCalledExactlyOnceWith(SITE.changeId);
+	});
+});
+
+describe("changing a thread", () => {
+	it("changes the goal in place, and lets it be on Escape", async () => {
+		const { client } = await opened(page());
+		await press("Change the goal");
+		const input = () => document.querySelector<HTMLTextAreaElement>(".thread-goal textarea");
+		input()!.value = "Nobody waits for an answer.";
+		input()!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+		await settle();
+		expect([input(), client.change.mock.calls.length]).toEqual([null, 0]);
+		await press("Change the goal");
+		input()!.value = "Nobody waits for an answer.";
+		input()!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+		await settle();
+		expect(client.change).toHaveBeenCalledExactlyOnceWith(THREAD, { goal: "Nobody waits for an answer." });
+	});
+
+	it("pauses at once and ends on a second press", async () => {
+		const { client } = await opened(page());
+		await press("Settings of this thread");
+		expect(all(".thread-carries label")).toHaveLength(THREAD_CARRIES.length);
+		await press("Pause it");
+		expect(client.change).toHaveBeenLastCalledWith(THREAD, { state: "paused" });
+		await press("End it");
+		expect(client.change).toHaveBeenCalledOnce();
+		await press("End it for good?");
+		expect(client.change).toHaveBeenLastCalledWith(THREAD, { state: "ended" });
+	});
+
+	it("lets an owner who does not pay pause and end it, and nothing more", async () => {
+		await opened(page({ mayWrite: false, mayNotWrite: "another_pays" }), { owner: true });
+		await press("Settings of this thread");
+		expect(all(".thread-settings button").map((item) => item.textContent)).toEqual(["Pause it", "End it"]);
+		expect(all(".thread-settings input, .thread-goal button")).toHaveLength(0);
+	});
+
+	it("tells stopping from paused, and both from what cannot work", () => {
+		const words = (now: ThreadSummary["now"]) => nowWords({ now, restsUntil: null }, NOW);
+		expect([words("stopping"), words("paused"), words("stopped")]).toEqual([
+			"Is stopping",
+			"Paused",
+			"Cannot work right now",
+		]);
+	});
+});
+
+describe("starting a thread", () => {
+	it("asks one thing, and starts once however often one presses or tries again", async () => {
+		const controller = await company();
+		const { client } = fakeThreads();
+		const threads = new Threads(client, fakeSurfaces() as never, profileA.profileId, controller.signal);
+		threads.setActive(true);
+		await settle();
+		const started = vi.fn();
+		const view = new NewThread(threads, started);
+		document.body.append(view.el);
+		expect(all(".new-thread textarea, .new-thread input, .new-thread select")).toHaveLength(1);
+		expect(document.querySelector<HTMLButtonElement>(".new-thread .btn-primary")!.disabled).toBe(true);
+		const input = document.querySelector<HTMLTextAreaElement>(".new-thread textarea")!;
+		input.value = "Nobody waits for an answer.";
+		input.dispatchEvent(new Event("input"));
+		client.start.mockRejectedValueOnce(offline());
+		const enter = () =>
+			input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+		enter();
+		enter();
+		await settle();
+		expect(client.start).toHaveBeenCalledOnce();
+		expect(started).not.toHaveBeenCalled();
+		expect(text(".new-thread-problem")).not.toBe("");
+		expect(new NewThread(threads, started).el.querySelector("textarea")!.value).toBe("Nobody waits for an answer.");
+		enter();
+		await settle();
+		const ids = (client.start.mock.calls as unknown as [string, string][]).map(([clientId]) => clientId);
+		expect(ids[0]).toBe(ids[1]);
+		expect(started).toHaveBeenCalledExactlyOnceWith(THREAD);
+		expect(threads.startDraft).toBe("");
+	});
+});
+
+describe("the list", () => {
+	const other = (number: number, now: ThreadSummary["now"], changes: Partial<ThreadSummary> = {}) =>
+		thread({ threadId: id(400 + number), number, name: `T${number}`, now, needsYou: 0, doing: null, ...changes });
+	const sessions = (changes: Partial<CompanySessionsView> = {}) =>
+		({
+			working: [],
+			waiting: [],
+			needs: [],
+			workingElsewhere: 0,
+			places: 5,
+			plans: 2,
+			...changes,
+		}) as unknown as CompanySessionsView;
+
+	async function rail(shown: ThreadList | Error, view = sessions()) {
+		const controller = await company();
+		const { client } = fakeThreads();
+		if (shown instanceof Error) client.list.mockRejectedValue(shown);
+		else client.list.mockResolvedValue(shown);
+		const threads = new Threads(client, fakeSurfaces() as never, profileA.profileId, controller.signal);
+		attachThreads(controller, threads);
+		threads.setActive(true);
+		const before = new CompanySessions(async () => view, controller.signal);
+		attachCompanySessions(controller, before);
+		before.setActive(true);
+		await settle();
+		const made = new SessionRail(controller, vi.fn());
+		document.body.append(made.el, made.places, made.plain);
+		made.update({ home: false, id: id(402), members: { people: 2, unread: 3, active: false } }, NOW);
+		return { controller, made, client, threads };
+	}
+	const groups = () =>
+		all(".session-list-group:not([hidden])").map((group) => [
+			group.querySelector(".session-list-title")!.textContent,
+			...[...group.querySelectorAll(".session-row-copy")].map((row) => row.textContent),
+		]);
+
+	it("puts what needs a person first, then who is at work, and says why the rest is not", async () => {
+		const { made } = await rail(
+			list({
+				places: { places: 3, atWork: 2, waiting: 1 },
+				threads: [
+					other(1, "rests", { restsUntil: back(-60) }),
+					other(2, "working", { doing: "Reads the list", changedAt: back(1) }),
+					other(3, "being_tried", { changedAt: back(2) }),
+					other(4, "needs_you", { needsYou: 1, nowWhy: "May one book on a Sunday?" }),
+					other(5, "waits_for_place"),
+					other(6, "stopped", { nowWhy: "Your Claude login is signed out" }),
+					other(7, "ended"),
+				],
+			}),
+		);
+		expect(groups()).toEqual([
+			["Needs you", "T4May one book on a Sunday?"],
+			["Working now", "T2Reads the list", "T3A stranger is trying it"],
+			["Waiting to start", "T5Waits for a free place"],
+			["Not at work", "T1Rests until 11:00 AM", "T6Your Claude login is signed out"],
+		]);
+		expect(text(".session-places-line strong")).toBe("2 of 3 at work");
+		const active = all('.session-row[aria-current="page"]');
+		expect(active.map((row) => linkHref(row as HTMLAnchorElement))).toEqual([
+			`#/c/${profileA.profileId}/thread/${id(402)}`,
+		]);
+		await press("1 thread has ended", ".session-rail");
+		expect(groups().at(-1)).toContain("T7Ended");
+		expect(made.el.querySelector(".session-new")!.textContent).toBe("New thread");
+		made.el.querySelector<HTMLButtonElement>(".session-new")!.click();
+		expect(location.hash).toBe(`#/c/${profileA.profileId}/thread/new`);
+	});
+
+	it("shows no number of places that nobody knows", async () => {
+		await rail(list({ places: { places: null, atWork: 1, waiting: 0 }, threads: [] }));
+		expect(text(".session-places-line strong")).toBe("1 at work");
+		expect(all(".session-places-squares")).toHaveLength(0);
+	});
+
+	it("keeps mail, files and members in one quiet row", async () => {
+		const { made } = await rail(list());
+		expect([...made.plain.children].map((item) => item.textContent)).toEqual(["Members3"]);
+		made.plain.querySelector("button")!.click();
+		expect(made.membersOpen).toBe(true);
+	});
+
+	it("leaves everything as it was where threads are off, or the database has none", async () => {
+		const off = await rail(list({ on: false, threads: [] }));
+		expect(off.made.el.querySelector(".session-new")!.textContent).toBe("New session");
+		expect([threadsOn(off.controller), off.made.plain.children.length]).toEqual([false, 0]);
+		expect(text(".session-places-line strong")).toBe("0 of 5 at work");
+		document.body.replaceChildren();
+		const old = await rail(new CloudRpcError("qorpera_read_threads", { message: "No", code: "PGRST202" }, 404));
+		expect(old.made.el.querySelector(".session-new")!.textContent).toBe("New session");
+		await vi.advanceTimersByTimeAsync(10 * 60_000);
+		expect(old.client.list).toHaveBeenCalledOnce();
+	});
+});

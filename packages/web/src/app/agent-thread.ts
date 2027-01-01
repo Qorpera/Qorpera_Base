@@ -194,10 +194,16 @@ export class AgentThread implements ThreadSource {
 		const by = new Map<string, ThreadHandIn[]>();
 		for (const handIn of [...made].sort((a, b) => b.changedAt.localeCompare(a.changedAt)))
 			by.set(handIn.thing.surfaceId, [...(by.get(handIn.thing.surfaceId) ?? []), handIn]);
-		return [...by].map(([surfaceId, handIns]) => {
+		const asked = (handIns: readonly ThreadHandIn[]) =>
+			made.findIndex((item) => item.state === "waiting" && handIns.includes(item));
+		const order = [...by].sort(([, a], [, b]) =>
+			asked(a) >= 0 && asked(b) >= 0 ? asked(a) - asked(b) : Number(asked(b) >= 0) - Number(asked(a) >= 0),
+		);
+		return order.map(([surfaceId, handIns]) => {
 			const surface = this.#surface(surfaceId);
 			const facts = this.#facts(surface);
 			const { slug, title } = handIns[0]!.thing;
+			const view = this.#view(surface, handIns);
 			const problem = this.#problems.get(surfaceId);
 			const busy = this.#busy.has(surfaceId);
 			const approved = handIns.some((item) => item.state === "landed" && item.mayDecide);
@@ -206,11 +212,14 @@ export class AgentThread implements ThreadSource {
 				id: surfaceId,
 				title,
 				href: thingHash(this.#company.profile.profileId, slug),
-				view: this.#view(surface, handIns),
+				view,
 				changes: handIns.map((handIn) => ({
 					id: handIn.handInId,
 					title: handIn.title,
-					says: handIn.state === "waiting" ? null : handIn.summary || null,
+					says:
+						handIn.state === "waiting" || (view.words && view.of === handIn.handInId)
+							? null
+							: handIn.summary || null,
 					state: resultState(handIn, facts),
 					...((handIn.state === "landed" || handIn.state === "live") && handIn.mayDecide && handIn.changeId
 						? {
@@ -237,7 +246,7 @@ export class AgentThread implements ThreadSource {
 		});
 	}
 
-	#view(surface: SurfaceSummary | undefined, handIns: readonly ThreadHandIn[]): MadeView {
+	#view(surface: SurfaceSummary | undefined, handIns: readonly ThreadHandIn[]): MadeView & { readonly of: string } {
 		const waiting = handIns.find((item) => item.state === "waiting");
 		const newest = waiting ?? handIns[0]!;
 		const words = { title: newest.title, says: newest.summary || null };
@@ -245,6 +254,7 @@ export class AgentThread implements ThreadSource {
 		if (preview?.shown) {
 			const sync = () => preview.shown && preview.stage.sync(preview.shown, newest.thing.title);
 			return {
+				of: "",
 				key: `door:${preview.key}`,
 				caption: preview.others
 					? t("This version, together with {count} other changes that wait", { count: preview.others })
@@ -259,20 +269,23 @@ export class AgentThread implements ThreadSource {
 				update: sync,
 			};
 		}
-		if (!waiting && surface && newest.state === "live")
+		const live = waiting ? undefined : handIns.find((item) => item.state === "live");
+		if (live && surface)
 			return {
-				key: `live:${newest.handInId}`,
-				words,
+				of: "",
+				key: `live:${live.handInId}`,
+				words: { title: live.title, says: live.summary || null },
 				caption: t("{title}, as it is right now", { title: newest.thing.title }),
 				draw: (view, signal) => {
-					const live = this.#host.live(surface, (shown) => view.classList.toggle("is-shown", shown), signal);
-					if (live) view.append(live);
+					const site = this.#host.live(surface, (shown) => view.classList.toggle("is-shown", shown), signal);
+					if (site) view.append(site);
 				},
 			};
 		const building = preview?.building
 			? t("The page itself is being built, and shows here when it is ready.")
 			: t("The page itself could not be built.");
 		return {
+			of: newest.handInId,
 			key: `words:${newest.handInId}:${newest.title}:${newest.summary}`,
 			words,
 			...(preview ? { caption: building } : {}),

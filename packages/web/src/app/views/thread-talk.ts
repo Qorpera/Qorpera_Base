@@ -9,6 +9,7 @@ import { cachedSurfaceMarkdown } from "./surface-thread-shared.ts";
 const NEAR_END = 60;
 const AT_TOP = 120;
 const TALLEST_INPUT = 180;
+const ABOVE_CARD = 44;
 
 type Asked = ThreadEntry & { readonly question: NonNullable<ThreadEntry["question"]> };
 
@@ -18,9 +19,9 @@ interface Drawn {
 }
 
 export function openQuestion(entries: readonly ThreadEntry[], sent: readonly SentWord[]): Asked | undefined {
-	const asked = entries.findLast(
-		(entry): entry is Asked => entry.question !== null && entry.question.answeredBy === null,
-	);
+	const asked = entries
+		.filter((entry): entry is Asked => entry.question !== null && entry.question.answeredBy === null)
+		.at(-1);
 	return asked && !sent.some((word) => word.answers === asked.question.askId && word.state !== "refused")
 		? asked
 		: undefined;
@@ -69,7 +70,7 @@ export class ThreadTalk {
 		);
 		this.#form = h(
 			"form",
-			{ class: "thread-foot" },
+			{ class: "thread-write" },
 			this.#about,
 			h("div", { class: "thread-compose" }, this.#input, this.#send),
 		);
@@ -146,6 +147,14 @@ export class ThreadTalk {
 		this.#scroll.scrollTop = this.#scroll.scrollHeight;
 	}
 
+	#toWhatWaits(): void {
+		this.#toEnd();
+		const first = this.cards.firstElementChild ?? this.#question.firstElementChild;
+		if (!first) return;
+		const above = first.getBoundingClientRect().top - this.#scroll.getBoundingClientRect().top - ABOVE_CARD;
+		if (above < 0) this.#scroll.scrollTop += above;
+	}
+
 	async #readEarlier(): Promise<void> {
 		const fromEnd = this.#scroll.scrollHeight - this.#scroll.scrollTop;
 		await this.#room.readEarlier();
@@ -193,7 +202,7 @@ export class ThreadTalk {
 		if (!this.#opened && this.el.isConnected) {
 			this.#fit();
 			requestAnimationFrame(() => {
-				this.#toEnd();
+				this.#toWhatWaits();
 				this.#opened = true;
 			});
 		}

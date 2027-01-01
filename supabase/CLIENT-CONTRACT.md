@@ -3124,6 +3124,19 @@ machine.
 > this rebuild ([the scope amendment](../QORPERA-REBUILD-SCOPE-AMENDMENT-2026-10-17.md), §3). Repositories and
 > coding executors stay.
 
+### One session as a page (20261001520000_session_page)
+
+`qorpera_read_session_page(p_session_id uuid) → jsonb` `{schema:"qorpera.session-page/v1", at, sessionId, surfaceId, surfaceSlug, surfaceTitle, startedAt,
+askedBy, work, seen, ownHost, goesLive, made[], sentence, tried}`, for every member of its company; `P0002` for anybody else. The conversation itself comes from
+the workspace, as before.
+
+- Asked for a stranger's session it answers with the one that is tried: compare `sessionId`.
+- `work` is the line of `working` or `waiting` with `alive`, or null when nobody is at it. `askedBy` is null for what the company started itself.
+- `goesLive` is `by_itself`, `after_yes`, `after_publish`, or null for a thing without an address. `made[].liveAt` says when it was published; only with `seen` can
+  somebody outside open it.
+- `sentence` is what the session set out to show: `ended` is `proven`, `false`, `owner` or null, and `current` is false when it was shown with another version.
+  Found false is an answer, never a failure. `tried` is the last stranger's try, `current` in the same sense.
+
 ### Thread interactions (typed cards, bundle v75)
 
 An agent asks the member for something by appending an `interaction_request`

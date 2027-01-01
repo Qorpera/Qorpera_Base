@@ -1,4 +1,5 @@
 import { THREAD_CARRIES, THREAD_LIMITS, type ThreadChange } from "@qorpera/contracts";
+import { reviveFigures } from "../../ui/avatar.ts";
 import { button, h, icon } from "../../ui/dom.ts";
 import { t } from "../../ui/preferences.ts";
 import type { CompanyController } from "../company.ts";
@@ -107,6 +108,7 @@ export class ThreadPage {
 			thread.sentence ? sentenceCard(thread.sentence) : null,
 			thread.nothing ? h("p", { class: "thread-page-nothing" }, thread.nothing) : null,
 		]);
+		if (this.el.isConnected) reviveFigures(this.#head);
 	}
 
 	#draw(el: HTMLElement, key: unknown, build: () => readonly (Node | null)[]): void {
@@ -175,8 +177,20 @@ export class ThreadPage {
 		if (goal === undefined || this.#editing) return;
 		const change = manage?.everything ? manage.change : undefined;
 		this.#draw(this.#goal, [goal, sign, Boolean(change)], () => [
-			h("p", null, goal, sign ? h("span", null, t("It has come there when: {sign}", { sign })) : null),
-			change ? button(t("Change the goal"), () => this.#editGoal(goal, change), { small: true }) : null,
+			h("p", null, goal, sign ? h("span", null, t("Reached when: {sign}", { sign })) : null),
+			change
+				? h(
+						"button",
+						{
+							type: "button",
+							class: "icon-button",
+							"aria-label": t("Change the goal"),
+							title: t("Change the goal"),
+							onclick: () => this.#editGoal(goal, change),
+						},
+						icon("edit"),
+					)
+				: null,
 		]);
 	}
 

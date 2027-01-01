@@ -88,6 +88,11 @@ function keptWords(threadId: string): SentWord[] {
 	return found.sort((a, b) => a.at.localeCompare(b.at));
 }
 
+function refusedForGood(error: unknown): boolean {
+	const status = error instanceof CloudRpcError ? (error.status ?? 0) : 0;
+	return status >= 400 && status < 500 && status !== 401 && status !== 408 && status !== 429;
+}
+
 export function unseenWords(sent: readonly SentWord[], entries: readonly ThreadEntry[]): readonly SentWord[] {
 	const claimed = new Set<number>();
 	return sent.filter((word) => {
@@ -285,12 +290,7 @@ export class ThreadRoom {
 					this.#steady.soon();
 				} catch (error) {
 					if (this.#signal.aborted) return;
-					if (
-						error instanceof CloudRpcError &&
-						error.status >= 400 &&
-						error.status < 500 &&
-						error.status !== 401
-					) {
+					if (refusedForGood(error)) {
 						this.#forget(word.clientId);
 						this.#mark(word.clientId, { state: "refused", why: describeError(error) });
 						continue;

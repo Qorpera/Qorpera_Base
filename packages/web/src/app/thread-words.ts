@@ -120,7 +120,7 @@ export function resultState(handIn: Pick<ThreadHandIn, "state" | "mayDecide">, t
 		refused: () => t("Did not pass the check"),
 		unchanged: () => t("Changed nothing"),
 		trying: () => t("A stranger is trying it"),
-		sent_back: () => t("Did not work yet"),
+		sent_back: () => t("Is being mended"),
 		waiting: () => (handIn.mayDecide ? t("Waits for your yes") : t("Waits for a yes")),
 		landing: () => t("On its way in"),
 		landed: () => (thing.hasAddress ? t("Approved, not live yet") : t("In use")),
@@ -174,9 +174,17 @@ export function entryLook(
 		case "refused":
 			return { as: "event", says: t("Did not pass the check: {why}", { why: says }) };
 		case "sent_back":
-			return { as: "event", says: t("Did not work yet: {why}", { why: says }) };
+			return { as: "event", says: t("Sent back: {why}", { why: says }) };
 		case "moved":
-			return { as: "event", says: t("Something newer has come in: {words}", { words: says }) };
+			return {
+				as: "event",
+				says:
+					handIn?.state === "sent_back" || handIn?.state === "asked"
+						? t("{title} no longer fits what is live. The thread is mending it.", { title })
+						: t("Something newer has come in beside it: {title}", { title }),
+			};
+		case "not_landed":
+			return { as: "event", says: t("The yes could not be carried out: {why}", { why: says }) };
 		case "passed":
 			return handIn?.state === "waiting"
 				? { as: "none" }

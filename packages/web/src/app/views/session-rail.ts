@@ -193,7 +193,7 @@ export class SessionRail {
 									threadsOf(this.#company)?.store.notify();
 								},
 							},
-							icon("users"),
+							icon("person"),
 							h("span", null, t("Members")),
 							people.unread ? h("b", null, String(people.unread)) : null,
 						),

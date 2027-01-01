@@ -525,6 +525,7 @@ describe("a company's hints by push", () => {
 			["broadcast", "surfaces"],
 			["broadcast", "activity"],
 			["broadcast", "phone-calls"],
+			["broadcast", "threads"],
 		]);
 		made[0]!.status!("SUBSCRIBED");
 		expect(health).toEqual(["connecting", "connected"]);
@@ -540,6 +541,7 @@ describe("a company's hints by push", () => {
 			"surfaces",
 			"activity",
 			"phone-calls",
+			"threads",
 		])
 			fire(event);
 		expect(changes).toEqual([
@@ -552,15 +554,16 @@ describe("a company's hints by push", () => {
 			"surfaces",
 			"activity",
 			"phone-calls",
+			"threads",
 		]);
 		// The sidebar's hints count from when the sidebar was read, as its own channel did.
 		fire("sidebar");
-		expect(changes).toHaveLength(9);
+		expect(changes).toHaveLength(10);
 		const sidebar = vi.fn();
 		const following = subscription.followSidebar(sidebar);
 		fire("sidebar");
 		expect(sidebar).toHaveBeenCalledTimes(1);
-		expect(changes).toHaveLength(9);
+		expect(changes).toHaveLength(10);
 		expect(following.live()).toBe(true);
 		// No channel of its own while the company's topic carries them.
 		expect(made).toHaveLength(1);

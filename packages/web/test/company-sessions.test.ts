@@ -4,6 +4,7 @@ import { CompanyController } from "../src/app/company.ts";
 import { attachCompanySessions, CompanySessions } from "../src/app/company-sessions.ts";
 import { type CompanyNames, dayWords, loginWords, needLine, stillWords, workLine } from "../src/app/company-words.ts";
 import { attachSurfaces } from "../src/app/surfaces-store.ts";
+import { attachThreads, type Threads } from "../src/app/threads.ts";
 import { CompanyHome, type CompanyHomeHost } from "../src/app/views/company-home.ts";
 import { SessionList } from "../src/app/views/session-list.ts";
 import { SessionRail } from "../src/app/views/session-rail.ts";
@@ -705,15 +706,17 @@ describe("the sessions in the rail", () => {
 		expect(places()).toEqual(["0 at workno room right now", 0]);
 	});
 
-	it("opens the session a row names on its own page", async () => {
+	it("opens the session a row names where it lies, and on its own page once threads are on", async () => {
 		const { company } = await opened(view());
 		const list = new SessionList(company, vi.fn());
 		document.body.append(list.el);
 		list.update(view({ working: [work()], needs: [need({ kind: "publish", sessionId: null })] }), NOW);
 		const [publish, row] = [...list.el.querySelectorAll<HTMLAnchorElement>("a.session-row")];
 		expect(linkHref(publish!)).toBe(`#/c/${profileA.profileId}/s/booking`);
-		expect(linkHref(row!)).toBe(`#/c/${profileA.profileId}/session/${id(200)}`);
-		row!.click();
+		expect(linkHref(row!)).toBe(`#/c/${profileA.profileId}/s/booking`);
+		attachThreads(company, { on: true } as Threads);
+		list.update(view({ working: [work()] }), NOW);
+		list.el.querySelector<HTMLAnchorElement>("a.session-row")!.click();
 		expect(location.hash).toBe(`#/c/${profileA.profileId}/session/${id(200)}`);
 	});
 

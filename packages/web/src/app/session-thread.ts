@@ -53,6 +53,7 @@ export class SessionThread implements ThreadSource {
 			words: () => ({
 				ask: t("Answer, or ask for a change"),
 				working: t("At work. What it makes shows beside this conversation."),
+				...this.#stoppedWords(),
 			}),
 		});
 		this.talk = this.#drawer.el;
@@ -268,6 +269,12 @@ export class SessionThread implements ThreadSource {
 				else void this.#store.discardSession(session.id);
 			},
 		};
+	}
+
+	#stoppedWords(): { readonly stopped?: string | null } {
+		const page = this.#page;
+		if (page?.sentence?.ended === "false") return { stopped: null };
+		return page?.made.length ? { stopped: t("It stopped before anybody confirmed what it made.") } : {};
 	}
 
 	#found(page: SessionPageFacts): FoundFalse | undefined {

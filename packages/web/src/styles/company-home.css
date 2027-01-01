@@ -72,14 +72,22 @@ div.session-row:hover { background: none; }
 .rail-compact .session-new span { display: none; }
 .rail-compact :is(.session-row, .session-home) { justify-content: center; }
 
-.rail-plain { display: flex; flex-wrap: wrap; gap: 2px; padding: 4px 2px 2px; }
-.rail-plain a { display: inline-flex; align-items: center; gap: 6px; padding: 5px 8px; border-radius: 8px; color: var(--text-muted); font-size: 12px; font-weight: 560; text-decoration: none; cursor: default; }
-.rail-plain a .icon { width: 14px; height: 14px; }
-.rail-plain a:hover { background: var(--rail-hover, var(--hover)); color: var(--text); }
-.rail-plain a[aria-current="page"] { background: var(--bg); color: var(--text); }
-.rail-plain a:focus-visible { outline: 2px solid var(--ring); }
-.rail-compact .rail-plain { justify-content: center; }
-.rail-compact .rail-plain a span { display: none; }
+.rail-plain { display: flex; gap: 1px; padding: 4px 2px 2px; }
+.rail-plain[hidden] { display: none; }
+.rail-plain > * { display: inline-flex; flex: 0 1 auto; align-items: center; gap: 5px; min-width: 0; padding: 4px 8px; border: 0; border-radius: 8px; background: none; color: var(--text-muted); font: inherit; font-size: 12px; font-weight: 560; text-decoration: none; cursor: default; }
+.rail-plain > * > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rail-plain svg { display: none; flex: none; width: 15px; height: 15px; }
+.rail-plain b { min-width: 15px; padding: 0 4px; border-radius: 8px; background: var(--primary); color: var(--on-primary); font-size: 10.5px; line-height: 15px; text-align: center; }
+.rail-plain > :hover { background: var(--rail-hover, var(--hover)); color: var(--text); }
+.rail-plain > :is([aria-current="page"], [aria-expanded="true"], .is-active) { background: var(--bg); color: var(--text); }
+.rail-plain > :focus-visible { outline: 2px solid var(--ring); }
+.rail-compact .rail-plain { flex-direction: column; align-items: center; }
+.rail-compact .rail-plain > * > span { display: none; }
+.rail-compact .rail-plain svg { display: block; }
+.rail-members.is-opened-below > .rail-section-title { display: none; }
+.session-list.has-threads { gap: 5px; }
+.session-list.has-threads .session-row { min-height: 0; padding-block: 2px; }
+.session-list.has-threads .session-row-copy { gap: 0; }
 
 .company-home { max-width: none; padding: 26px 0 48px; }
 .company-home-inner { display: grid; grid-template-columns: minmax(0, 1fr); gap: 18px; width: min(1000px, 100%); margin: 0 auto; padding: 0 clamp(16px, 3.4vw, 40px); }

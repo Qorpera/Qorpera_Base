@@ -136,6 +136,7 @@ export const SURFACE_SESSION_ORIGIN_KINDS = [
 	"automation",
 	"point_to_change",
 	"cross_surface",
+	"thread",
 ] as const;
 export type SurfaceSessionOriginKind = (typeof SURFACE_SESSION_ORIGIN_KINDS)[number];
 
