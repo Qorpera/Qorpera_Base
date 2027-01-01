@@ -121,7 +121,11 @@ export type LaunchThreadClaudeBox = (
 
 export interface CloudThreadHost {
 	readonly launch: LaunchThreadClaudeBox;
-	readonly memory: (channel: CloudClaudeHomeChannel, workerId: string) => ThreadMemoryStore;
+	readonly memory: (place: {
+		readonly channel: CloudClaudeHomeChannel;
+		readonly sessionId: string;
+		readonly machineId: string;
+	}) => ThreadMemoryStore;
 	readonly channel: (binding: CloudNativeToolBinding) => CloudCodingChannel;
 	readonly logins: (binding: CloudNativeToolBinding) => ClaudeWorkerLogins;
 	readonly configuration?: ClaudeBoxConfiguration;
@@ -488,10 +492,13 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 			});
 			await bridge.listen(scratchRoot);
 			const opened = host.channel(context.binding);
+			const memoryChannel: CloudClaudeHomeChannel = {
+				open: async ({ kind }, checked) => await opened.open({ scope, ...(kind ? { kind } : {}) }, checked),
+			};
 			const channel: CloudClaudeHomeChannel = {
-				open: async ({ kind }, checked) => {
+				open: async (asked, checked) => {
 					if (input.isSubmitted()) throw new Error("CODING_COMMAND_AFTER_SUBMISSION");
-					return await opened.open({ scope, ...(kind ? { kind } : {}) }, checked);
+					return await memoryChannel.open(asked, checked);
 				},
 			};
 			const declared = bridge.declaredMcpToolNames;
@@ -520,7 +527,7 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 				thread: {
 					resumes: turn.resumes,
 					whenForgotten: input.whenForgotten,
-					store: host.memory(channel, scope.workerId),
+					store: host.memory({ channel: memoryChannel, sessionId: scope.requestId, machineId: scope.vmId }),
 					saveEveryMs: SAVE_EVERY_MS,
 				},
 				...(host.configuration ? { configuration: host.configuration } : {}),
@@ -548,8 +555,9 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 					usageOwed = usage;
 				},
 			});
-			const { talk: held } = box;
+			const { talk: held, exited } = box;
 			const leavingMs = host.leavingMs ?? LEAVING_MS;
+			await within(ran.stopped ? stopStepMs : leavingMs, turnSignal, () => exited);
 			if (
 				!(await within(ran.stopped ? stopStepMs * 3 : leavingMs, turnSignal, (checked) =>
 					held.saveMemory(ran.conversationId, checked).then((saved) => {

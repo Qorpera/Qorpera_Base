@@ -126,6 +126,7 @@ it("lists exactly the calls the host makes inside a job, with the long budget fo
 			"_swarm_phase3_missions_dag_and_subworkers.sql",
 			"_what_must_be_true.sql",
 			"_nobody_is_offered_what_cannot_work.sql",
+			"_found_false_ends_as_false.sql",
 		].flatMap((suffix) =>
 			rowsOf(
 				read(
@@ -136,6 +137,15 @@ it("lists exactly the calls the host makes inside a job, with the long budget fo
 			),
 		),
 	];
+	const threads = read(
+		readdirSync(new URL("../../../supabase/migrations/", import.meta.url)).find((name) =>
+			name.endsWith("1524000_agent_threads.sql"),
+		) ?? "missing_agent_threads.sql",
+	);
+	const listed = threads.slice(threads.indexOf("insert into public.qorpera_native_host_calls(name, scope) select"));
+	const threadRows = [...listed.slice(0, listed.indexOf(";\n")).matchAll(/'((?:thread|company)_[a-z_]+)'/g)];
+	expect(threadRows).toHaveLength(9);
+	for (const [text, name] of threadRows) rows.push([text, `qorpera_${name}`, "binding"] as unknown as RegExpExecArray);
 	const fenceLong = readdirSync(new URL("../../../supabase/migrations/", import.meta.url)).find((name) =>
 		name.endsWith("_runtime_fence_long_budget.sql"),
 	);
@@ -155,7 +165,7 @@ it("lists exactly the calls the host makes inside a job, with the long budget fo
 			.filter(([, name, scope]) => scope !== "identity" && !removed.has(name))
 			.map(([, name]) => [name, long.has(name) ? "long" : "standard"]),
 	);
-	expect(rows).toHaveLength(197);
+	expect(rows).toHaveLength(207);
 	expect(rows.filter(([, name]) => name === "qorpera_native_surface_review_turn").map(([, , scope]) => scope)).toEqual(
 		["binding"],
 	);

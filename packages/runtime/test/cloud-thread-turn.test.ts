@@ -5,7 +5,7 @@ import { type PageCheckReport, runCodingPageCheck } from "../src/cloud-coding-pa
 import { nativeRuntimeFailureMetadata } from "../src/cloud-native-failure.ts";
 import type { CloudNativeTool } from "../src/cloud-native-tool-boundary.ts";
 import type { CloudThreadTurnContext } from "../src/cloud-thread-runtime.ts";
-import { type StandInClaude, threadTurnFixture } from "./fixtures/thread-stand-ins.ts";
+import { type StandInClaude, threadTurnFixture, until } from "./fixtures/thread-stand-ins.ts";
 
 vi.mock("../src/cloud-coding-page-check.ts", async (original) => ({
 	...(await original<typeof import("../src/cloud-coding-page-check.ts")>()),
@@ -22,13 +22,6 @@ const siteHandIn = {
 	trueNow: "One gets from the front page to a booked time.",
 	tryIt: "Open the front page on a phone and book a time.",
 };
-const until = async (check: () => boolean): Promise<void> => {
-	for (let tries = 0; !check(); tries += 1) {
-		if (tries > 1_000) throw new Error("It never came");
-		await new Promise((resolve) => setTimeout(resolve, 2));
-	}
-};
-
 const mailTool = (sent: unknown[]): CloudNativeTool => ({
 	name: "send_mail",
 	source: "runtime",

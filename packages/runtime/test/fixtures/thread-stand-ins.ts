@@ -3,6 +3,7 @@ import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import type {
 	JsonValue,
 	ThreadBoxTalk,
@@ -21,6 +22,7 @@ import type { CloudCodingNativeControl } from "../../src/cloud-native-coding-run
 import type { CloudNativeTool } from "../../src/cloud-native-tool-boundary.ts";
 import { CLOUD_RUNTIME_NATIVE_BINARY_SHA256 } from "../../src/cloud-runtime-bundle.generated.ts";
 import {
+	type CloudThreadHost,
 	CloudThreadRuntime,
 	type CloudThreadTurnContext,
 	type ThreadClaudeBoxOptions,
@@ -29,6 +31,13 @@ import type { CloudWakeEnvelope } from "../../src/cloud-wake-bus.ts";
 import { nativeToolAuthorityFixture } from "./native-tool-authority-fixture.ts";
 
 const MODEL = "claude-opus-5-6";
+
+export const until = async (check: () => boolean): Promise<void> => {
+	for (let tries = 0; !check(); tries += 1) {
+		if (tries > 1_000) throw new Error("It never came");
+		await new Promise((resolve) => setTimeout(resolve, 2));
+	}
+};
 
 export class Interrupted extends Error {}
 
@@ -178,7 +187,7 @@ export class StandInClaude {
 
 	async runs(description: string, ms = 1): Promise<void> {
 		await this.step("Bash", { command: "true", description }, async () => {
-			await new Promise((resolve) => setTimeout(resolve, ms));
+			await delay(ms, undefined, { signal: this.#stop.signal, ref: false }).catch(() => undefined);
 			return "done";
 		});
 	}
@@ -314,6 +323,54 @@ export class StandInDatabase {
 	}
 }
 
+export function standInHost(options: {
+	readonly claudes: StandInClaude[];
+	readonly turns: readonly ((claude: StandInClaude) => Promise<string>)[];
+	readonly wordsEveryMs: number;
+	readonly failure?: object;
+	readonly remembers?: boolean;
+	readonly open?: ClaudeWorkerLogins["open"];
+	readonly leavingMs?: number;
+	readonly stopMs?: number;
+	readonly onLogin?: (text: string) => void;
+	readonly onBroke?: (error: unknown) => void;
+}): CloudThreadHost {
+	const store: ThreadMemoryStore = { load: async () => null, save: async () => undefined };
+	return {
+		launch: async (box) => {
+			const claude = new StandInClaude(box, options.remembers ?? true);
+			options.claudes.push(claude);
+			const folder = "folder" in box.login ? (box.login.folder ?? "") : "";
+			for (const name of await readdir(folder)) options.onLogin?.(await readFile(join(folder, name), "utf8"));
+			claude.play(options.turns, options.failure).catch((error: unknown) => {
+				options.onBroke?.(error);
+				claude.dies();
+			});
+			return claude.box;
+		},
+		memory: () => store,
+		channel: () => ({ open: async () => Promise.reject(new Error("No channel here")) }),
+		logins: () => ({
+			open:
+				options.open ??
+				(async () => ({
+					claudeLoginId: randomUUID(),
+					version: 1,
+					envelopeSha256: "c".repeat(64),
+					files: new Map([
+						[".credentials.json" as const, Buffer.from('{"claudeAiOauth":{"accessToken":"secret","scopes":[]}}')],
+					]),
+					fileSha256: {},
+				})),
+		}),
+		wordsEveryMs: options.wordsEveryMs,
+		refreshMs: 10_000,
+		busyRetryMs: 1,
+		leavingMs: options.leavingMs ?? 2_000,
+		...(options.stopMs ? { stopMs: options.stopMs } : {}),
+	};
+}
+
 export async function threadTurnFixture(
 	options: {
 		readonly turn?: Partial<ThreadTurn>;
@@ -399,48 +456,21 @@ export async function threadTurnFixture(
 	const tools: string[] = [];
 	let broke: unknown;
 	const loginFiles: string[] = [];
-	const store: ThreadMemoryStore = { load: async () => null, save: async () => undefined };
 	const runtime = new CloudThreadRuntime({
 		control,
 		threads: { call: (method, args) => database.call(method, args) },
 		gateway: () => gateway,
 		binarySha256: CLOUD_RUNTIME_NATIVE_BINARY_SHA256,
-		host: {
-			launch: async (box) => {
-				const claude = new StandInClaude(box, options.remembers ?? true);
-				claudes.push(claude);
-				const folder = "folder" in box.login ? (box.login.folder ?? "") : "";
-				for (const name of await readdir(folder)) loginFiles.push(await readFile(join(folder, name), "utf8"));
-				claude.play(options.claude ?? [async () => "Nothing to do."], options.failure).catch((error: unknown) => {
-					broke = error;
-					claude.dies();
-				});
-				return claude.box;
-			},
-			memory: () => store,
-			channel: () => ({ open: async () => Promise.reject(new Error("No channel here")) }),
-			logins: () => ({
-				open:
-					options.open ??
-					(async () => ({
-						claudeLoginId: randomUUID(),
-						version: 1,
-						envelopeSha256: "c".repeat(64),
-						files: new Map([
-							[
-								".credentials.json" as const,
-								Buffer.from('{"claudeAiOauth":{"accessToken":"secret","scopes":[]}}'),
-							],
-						]),
-						fileSha256: {},
-					})),
-			}),
+		host: standInHost({
+			claudes,
+			turns: options.claude ?? [async () => "Nothing to do."],
 			wordsEveryMs: 5,
-			refreshMs: 10_000,
-			busyRetryMs: 1,
-			leavingMs: options.leavingMs ?? 2_000,
-			...(options.stopMs ? { stopMs: options.stopMs } : {}),
-		},
+			onLogin: (text) => loginFiles.push(text),
+			onBroke: (error) => {
+				broke = error;
+			},
+			...options,
+		}),
 	});
 	const wake = {
 		kind: "agent",

@@ -305,5 +305,5 @@ export function createThreadTools(options: {
 		},
 	});
 
-	return [...(things.length > 0 ? [handIn] : []), ask, ...(turn.others.length > 0 ? [tell] : []), foundFalse, myGoal];
+	return [...(things.length > 0 ? [handIn] : []), ask, tell, foundFalse, myGoal];
 }
