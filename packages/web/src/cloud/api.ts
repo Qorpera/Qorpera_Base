@@ -57,6 +57,7 @@ import {
 	parseFriends,
 	parseIncomingInvitations,
 	parseInvitation,
+	parseInvitationDelivery,
 	parsePausedRunMove,
 	parsePendingSessionInputs,
 	parseProfiles,
@@ -410,11 +411,12 @@ export class CloudApi {
 		});
 	}
 
-	async retryInvitationDelivery(profileId: string, invitationId: string): Promise<void> {
-		await this.cloud.rpc("qorpera_retry_profile_invitation_delivery", {
+	async retryInvitationDelivery(profileId: string, invitationId: string): Promise<boolean> {
+		const delivery = await this.cloud.rpc("qorpera_retry_profile_invitation_delivery", {
 			p_profile_id: requiredUuid(profileId, "Profile id"),
 			p_invitation_id: requiredUuid(invitationId, "Invitation id"),
 		});
+		return parseInvitationDelivery(delivery)?.status !== "failed";
 	}
 
 	async updateMemberRole(profileId: string, memberUserId: string, memberRole: HostedProfileRole): Promise<void> {
