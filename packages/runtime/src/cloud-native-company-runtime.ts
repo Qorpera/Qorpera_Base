@@ -129,6 +129,7 @@ import {
 	geminiProviderErrorCode,
 } from "./cloud-gemini-tool-session.ts";
 import { synthesizeGeminiSpeech } from "./cloud-gemini-tts.ts";
+import { createGoalsTool, parseGoalTurn } from "./cloud-goals.ts";
 import { cloudGoodWillTools } from "./cloud-good-will-tools.ts";
 import { cloudHiringTools } from "./cloud-hiring-tools.ts";
 import { loadSurfaceInstitutionalMemory, persistSurfacePlaybookLesson } from "./cloud-lesson-distiller.ts";
@@ -538,6 +539,7 @@ function mergeSurfaceSenses(
 		surfaces: surfaceSenses.surfaces,
 		automations: surfaceSenses.automations,
 		...(surfaceSenses.toProve ? { toProve: surfaceSenses.toProve } : {}),
+		...(surfaceSenses.goals ? { goals: surfaceSenses.goals } : {}),
 	} as unknown as Record<string, JsonValue>;
 	if (baseSenses && typeof baseSenses === "object" && !Array.isArray(baseSenses)) {
 		return { ...baseSenses, ...surfaceFields };
@@ -1371,6 +1373,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 				throw error;
 			});
 			const toProve = (senses as { readonly toProve?: CompanyToProve } | null | undefined)?.toProve;
+			const goals = (senses as { readonly goals?: string } | null | undefined)?.goals;
 			const connectorDescriptors = await connectorTools();
 			signal.throwIfAborted();
 			const promptCacheRole = cloudWorkerToolFilter(wake).isWorker ? "worker" : context.agentKind;
@@ -2049,6 +2052,9 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 														...(toProve && context.agentKind === "cofounder"
 															? [createToProveTool({ binding, control: this.#paths })]
 															: []),
+														...(goals && context.agentKind === "cofounder"
+															? [createGoalsTool({ binding, control: this.#paths })]
+															: []),
 														...(this.#surfaceTools.steerSurfaceSession
 															? [
 																	createSteerSurfaceSessionTool({
@@ -2565,6 +2571,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 		}
 		const parsedTurn = parseSurfaceSessionTurnPayload(sessionTurnRaw, surfaceSlug);
 		const toProveTurn = parseToProveTurn(sessionTurnRaw.toProve);
+		const goalTurn = parseGoalTurn(sessionTurnRaw.goal);
 		const {
 			surfaceTitle,
 			conflictPaths,
@@ -2700,6 +2707,23 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 			...(siblingSessions.length > 0 ? { siblingSessions } : {}),
 			...(missionId ? { missionId } : {}),
 			...(toProveTurn ? { toProve: toProveTurn } : {}),
+			...(goalTurn
+				? {
+						goal: goalTurn,
+						writeRound: async (round: JsonValue, writeSignal: AbortSignal) => {
+							await this.#paths.call(
+								"qorpera_native_goal_round",
+								{
+									p_profile_id: identity.companyId,
+									p_session_id: sessionId,
+									p_lease_token: leaseToken,
+									p_round: round,
+								},
+								writeSignal,
+							);
+						},
+					}
+				: {}),
 			...(toProveTurn?.kind === "write"
 				? {
 						writeOwnSentence: async (says: string, shownWhen: string, writeSignal: AbortSignal) => {

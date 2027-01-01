@@ -217,6 +217,7 @@ export interface SurfaceCompanySenses {
 	readonly surfaces: readonly SurfaceSenseEntry[];
 	readonly automations: readonly SurfaceSenseAutomation[];
 	readonly toProve?: CompanyToProve;
+	readonly goals?: string;
 }
 
 const FIRST_DAY_MS = 24 * 60 * 60 * 1000;
@@ -849,7 +850,8 @@ function parseSurfaceCompanySenses(value: unknown, label = "surfaceSenses"): Sur
 		};
 	});
 	const toProve = parseCompanyToProve(raw.toProve);
-	return { surfaces, automations, ...(toProve ? { toProve } : {}) };
+	const goals = typeof raw.goals === "string" && raw.goals ? raw.goals : undefined;
+	return { surfaces, automations, ...(toProve ? { toProve } : {}), ...(goals ? { goals } : {}) };
 }
 
 function parseManageSurfaceAutomationResult(value: unknown, label: string): ManageSurfaceAutomationResult {

@@ -157,6 +157,8 @@ export const CLOUD_COMPANY_PATH_RPC_MANIFEST = {
 	qorpera_native_mission_read_board: STANDARD,
 	qorpera_native_to_prove: STANDARD,
 	qorpera_native_to_prove_own: STANDARD,
+	qorpera_native_goals: STANDARD,
+	qorpera_native_goal_round: STANDARD,
 	qorpera_native_mission_cancel: { hostBudget: "standard", maxResponseBytes: MIB },
 	qorpera_native_spawn_cross_surface_session: { hostBudget: "standard", maxResponseBytes: MIB },
 	qorpera_check_phone_call_terms: STANDARD,

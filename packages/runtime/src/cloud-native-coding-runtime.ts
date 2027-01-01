@@ -68,6 +68,7 @@ import {
 import type { CloudCompanyDataDoor } from "./cloud-data-tools.ts";
 import { type CloudFolderSearch, cloudFolderSearchTool } from "./cloud-folder-search-tool.ts";
 import type { GeminiRunMeter, GeminiToolSessionUsage, GeminiUsageReceipt } from "./cloud-gemini-tool-session.ts";
+import { type GoalRoundLine, ROUND_FIRST, withRound } from "./cloud-goals.ts";
 import type { CloudCodingChannel } from "./cloud-home-channel-client.ts";
 import { cloudMissionBoardTools } from "./cloud-mission-tools.ts";
 import {
@@ -307,6 +308,13 @@ const SURFACE_BASE_INSTRUCTIONS =
 	"The context is this session's own record: earlierTurns says what started each earlier turn, what you submitted in it (a question with its choices, or a commit) and how it ended (a turn marked shortened had its long texts cut to fit); input is what started this turn (the dispatch, the agent's follow-up or the owner's reply). " +
 	"This session stays on its machine between turns: commands keep running after the turn that started them. commands.running lists earlier turns' commands still running at the last check (read one with coding_read_command before starting it again); commands.stopped lists ones stopped since your previous turn, with the reason. Files in the repository, home and cache folders are kept, except after MACHINE_NEW_DISK: a new disk keeps only /company, which holds the repository, so home and cache folders, Docker images and anything installed outside /company start fresh. Packages you download with npm, pnpm, pip, uv and Playwright are kept on this machine for later sessions. " +
 	"When input.answers is set, it is a question you asked in an earlier turn that is still open. Its reply is input.text or, when that does not decide it, a reply in earlierTurns after that question (a turn that ended without a submission). When a reply decides the question, act on it: do not ask it again or infer a different decision from the repository. When no reply decides it, do what you can without the decision, then call coding_ask again.";
+
+const MEMBERS_SESSION = "You are the coding session an agent started for a member on a Qorpera Surface.";
+const forGoal = (words: string): string =>
+	words.replace(
+		MEMBERS_SESSION,
+		"You are the company itself, in one round of one of its own goals, at work on a Qorpera Surface. No member asked for this round: what it is about stands in your brief under Round.",
+	);
 
 const NEW_DISK =
 	"machine.newDisk is true: your machine got a new disk since your previous turn started. Only /company was kept, which holds the repository, so home and cache folders, Docker images and anything installed outside /company start fresh.";
@@ -918,6 +926,9 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 		const stranger = surfaceSession?.toProve?.kind === "stranger";
 		let strangerAnswered = false;
 		let owesSentence = surfaceSession?.toProve?.kind === "write";
+		const goal = surfaceSession?.isInternalReconciliation ? undefined : surfaceSession?.goal;
+		let owesSign = goal !== undefined && goal.sign === null;
+		let owesLeaving = goal !== undefined && !goal.left;
 		if (isSurfaceWorkspace && !surfaceSession) throw new Error("CODING_SURFACE_SESSION_REQUIRED");
 		if (!isSurfaceWorkspace && surfaceSession && !surfaceSession.recordChange)
 			throw new Error("CODING_SURFACE_RECORD_CHANGE_REQUIRED");
@@ -1279,6 +1290,7 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 						if (stranger && !strangerAnswered) throw new CloudToolRefusal(STRANGER_NOT_REPORTED);
 						if (owesSentence && initial.coding.baseSha && input.headSha !== initial.coding.baseSha)
 							throw new CloudToolRefusal(SENTENCE_FIRST);
+						if (owesSign || owesLeaving) throw new CloudToolRefusal(ROUND_FIRST);
 						if (finishPreflight) {
 							const feedback = await finishPreflight(input, toolContext);
 							if (feedback !== null) {
@@ -1348,7 +1360,7 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 				? [STRANGER_INSTRUCTIONS, ...(turn.machine.newDisk ? [NEW_DISK] : [])]
 				: surfaceSession
 					? [
-							SURFACE_BASE_INSTRUCTIONS,
+							goal ? forGoal(SURFACE_BASE_INSTRUCTIONS) : SURFACE_BASE_INSTRUCTIONS,
 							...(turn.machine.newDisk ? [NEW_DISK] : []),
 							...(pictures ? [CODING_PICTURE_INSTRUCTIONS] : []),
 							SURFACE_STAGED_CODING_INSTRUCTIONS,
@@ -1526,6 +1538,16 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 					owesSentence = false;
 				});
 			};
+			const ownRound = (tool: CloudNativeTool): CloudNativeTool => {
+				const write = surfaceSession?.writeRound;
+				if (!write) return tool;
+				return withRound(tool, async (round, writeSignal) => {
+					await write(round, writeSignal);
+					const said = round as GoalRoundLine;
+					if (said.sign) owesSign = false;
+					if (said.left) owesLeaving = false;
+				});
+			};
 			const recordChangeTool = surfaceSession?.recordChange
 				? [
 						createCodingRecordChangeTool(
@@ -1599,10 +1621,12 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 					: []),
 				...(surfaceSession && !surfaceSession.isInternalReconciliation && surfaceSession.reportProgress
 					? [
-							ownSentence(
-								createCodingReportProgressTool(surfaceSession.sessionId, {
-									reportProgress: surfaceSession.reportProgress,
-								}),
+							ownRound(
+								ownSentence(
+									createCodingReportProgressTool(surfaceSession.sessionId, {
+										reportProgress: surfaceSession.reportProgress,
+									}),
+								),
 							),
 						]
 					: []),
@@ -2133,7 +2157,9 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 										stranger
 											? STRANGER_INSTRUCTIONS
 											: surfaceSession
-												? CLAUDE_SURFACE_CODING_SYSTEM_NOTE
+												? goal
+													? forGoal(CLAUDE_SURFACE_CODING_SYSTEM_NOTE)
+													: CLAUDE_SURFACE_CODING_SYSTEM_NOTE
 												: CLAUDE_CODING_SYSTEM_NOTE,
 										...(turn.machine.newDisk ? [NEW_DISK] : []),
 										...(pictureTool.length > 0 ? [CODING_PICTURE_INSTRUCTIONS] : []),

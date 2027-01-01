@@ -7,7 +7,8 @@ export const SCHEDULE_PRESETS: readonly string[] = [
 	phrase("Every Monday · 09:00"),
 	phrase("Every hour"),
 ];
-const KNOWN = [...SCHEDULE_PRESETS, phrase("Every morning · 09:00")];
+const ALWAYS = phrase("Always at work");
+const KNOWN = [...SCHEDULE_PRESETS, phrase("Every morning · 09:00"), ALWAYS];
 
 export const scheduleWords = (stored: string): string => (KNOWN.includes(stored) ? t(stored) : stored);
 
@@ -39,7 +40,7 @@ function followsUtcAllYear(now: Date): boolean {
 }
 
 function ignoresTime(stored: string): boolean {
-	if (/every\s+(?:\d{1,2}\s+)?hour|hourly/i.test(stored)) return true;
+	if (stored === ALWAYS || /every\s+(?:\d{1,2}\s+)?hour|hourly/i.test(stored)) return true;
 	return /weekly/i.test(stored) && !/\b(?:sun|mon|tues|wednes|thurs|fri|satur)day\b/i.test(stored);
 }
 

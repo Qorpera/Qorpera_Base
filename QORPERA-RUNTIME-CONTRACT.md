@@ -3007,6 +3007,33 @@ Migration `20261001005000`. Off for every company until an operator sets
 6. With `sentences_by` = `session` there is no common list, and each session writes its
    own sentence once, before it hands in any work. Taking and strangers are the same.
 
+2027-01-01 amendment: goals that are always at work (founder, 1 January). Migration
+`20261001516000`. Off for every company until an operator sets
+`goals_from` on its row in `qorpera_fill_places_companies`.
+
+1. **A goal** is one open sentence on what the company should become for the people it is
+   for. The Co-Founder writes, changes and ends goals; a member may reword, switch off or
+   remove one. At most as many as the plan has places, and never fewer than two allowed.
+2. **Its agent** is a Scheduled Agent on an Interface with a repository, without a clock, paid
+   by the plan of the check-in. Plans are still never pooled or rotated.
+3. **A round** is one Interface session. It sees the whole company, decides itself what to do,
+   builds it, hands it in and is tried by a stranger. It writes down what it leaves, and
+   names its own sign that the goal has moved. The next round begins in the same pass, when
+   a place is free: in the version that still waits for a member's yes, else anew.
+4. **What moved** is the platform's word, never the agent's: a version live that visitors see,
+   a stranger's yes to something not shown before, a letter from outside, a payment, a sentence
+   found false (not twice in a row). A round that moved nothing is followed by a wait of 10
+   minutes, then 30. After three in a row the goal goes back to the Co-Founder, who says it in
+   other words or ends it. The second time it ends. A round that broke off counts for neither.
+5. **Nothing twice.** A session cannot set out to show what another has taken or an earlier
+   round has shown, in the same words.
+6. **The Co-Founder** comes when something changed, at least ten minutes after its last
+   check-in began, and at least every four hours. It gets the first free place.
+7. **A member's message ends a running check-in** in the same conversation, and the check-in
+   comes again ten minutes later. What a member asked for is never cut off.
+8. **Mail.** The first email to an address that has not written to the company waits for a
+   member's yes, whatever the reviewer finds.
+
 2026-10-01 amendment: a usage limit stops the run (founder decision, Sign in
 with ChatGPT choice 3). When the login paying for a run reaches its usage
 limit, that run fails and the member is told; it never moves to another login.

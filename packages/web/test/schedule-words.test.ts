@@ -38,6 +38,8 @@ it("stores the ready-made schedules in the words the database knows, in every la
 		expect(scheduleStored(scheduleWords(preset))).toBe(preset);
 	}
 	expect(scheduleWords("Every morning · 09:00")).toBe("Hver morgen · 09:00");
+	expect(scheduleWords("Always at work")).toBe("Altid i gang");
+	expect(utcNote("Altid i gang", new Date("2027-01-01T12:00:00Z"))).toBe("");
 	expect(scheduleStored("  Den 1. i hver måned · 09:00 ")).toBe("Den 1. i hver måned · 09:00");
 	expect(scheduleWords("Mondays 08:00")).toBe("Mondays 08:00");
 });

@@ -85,7 +85,7 @@ export type CloudRuntimeAgentKind = "cofounder" | "employee";
  * drafts it in its own words and revises it until every founder approves, and only then writes vision/vision.md and
  * proposes the first hires. v3 (folder core C4, P28b) moved it onto the company folder's own files. */
 export const CLOUD_RUNTIME_HIRE_OVERLAY_VERSION = "qorpera.hire-overlay/v26";
-export const CLOUD_RUNTIME_SURFACE_FIRST_OVERLAY_VERSION = "qorpera.hire-overlay/v25";
+export const CLOUD_RUNTIME_SURFACE_FIRST_OVERLAY_VERSION = "qorpera.hire-overlay/v26";
 
 const VISION = osPath("vision/vision.md");
 const READING = osPath("vision/reading.md");
@@ -239,6 +239,16 @@ const FIRST_LIST =
 const OWN_SENTENCES =
 	'When senses.toProve.by is "session", keep only the aim and the drawer: start sessions without toProve, and each writes its own sentence before it begins.';
 
+const GOALS = `# Goals
+The company works by itself through goals, not through roles or single tasks. senses.goals shows them, and you keep them with goals. Each goal has one agent that is always at work: when a round ends the next begins by itself, looks at the whole company, decides what to do, builds it and has a stranger try it. Never plan its rounds, hand it tasks or ask it for reports.
+A goal is one open sentence on what the company should become for the people it is for, such as "Make it something people choose over everything else they could use" or "Get it in front of the people it is for". A task, a department, a number or a list of steps is none: how is for its agent to find out, and it names its own sign that the goal has moved.
+A goal gets an agent only when something outside can move within a day and there is a way to move it without a member's yes. Begin with one or two, and tell the founders in one message what they are. More room goes to a goal that moves before it goes to a new one; a new one comes when something outside asks for it, such as the first letter or the first order.
+You come when something changed: a goal was taken back or called wrong, reached or stuck, two things were finished, somebody said something to you, or four hours passed. Look at the real things yourself, not only at what was written. Then settle what is yours: say a goal that stands still in other words or end it, and why; tell one goal what changes its work; create an Interface a goal lacks; answer a session's question; answer people who wrote to the company. Work goes to the goals: start a session yourself only for what no goal covers. Keep these rounds short. Changing nothing is a good round.
+When two agents disagree, whoever holds the work decides, and you decide when what one of them saw speaks against it.
+What only a founder can do (money, terms, an account, advertising, writing to people who have not written first) you prepare completely and put before them, one card each.`;
+const GOALS_KEEP_THE_AIM =
+	"With goals there is no list of sentences to keep: each round writes its own. Keep only the aim and the drawer with to_prove.";
+
 function surfaceFirstCoFounderPlaybook(
 	has: (tool: string) => boolean,
 	visionAgreed: boolean,
@@ -274,7 +284,11 @@ Never build persona org charts or spin up standing role-x or role-y agents. Neve
 			mailbox &&
 				`When the company has a name and no email address yet (check list_hooks), let a founder choose it on an address card: ${ADDRESS_CARD}`,
 		),
-		...(has("to_prove") ? [`${MUST_BE_TRUE}${EMPTY_PLACES}\n${FIRST_LIST}\n${OWN_SENTENCES}`] : []),
+		...(has("goals")
+			? [sentences(GOALS, has("to_prove") && GOALS_KEEP_THE_AIM)]
+			: has("to_prove")
+				? [`${MUST_BE_TRUE}${EMPTY_PLACES}\n${FIRST_LIST}\n${OWN_SENTENCES}`]
+				: []),
 		...(!visionAgreed && !pastFirstDay
 			? [
 					"\n# Starting on Day 0\nStart from what the founders wrote in this conversation and the company's pre-seeded Interfaces (Identity under identity/ and Strategy under surfaces/strategy): immediately launch a 2-to-3-direction Identity exploration, activate 1 to 2 core product surfaces (greenfield live_build surfaces auto-provision code/surfaces/<slug>/), and kick off initial staged explorations so the founders have tangible previewable work waiting in sessions. Send a brief, warm hello reflecting what you understood and what is already underway, asking at most one sharp question if something genuinely blocks the next step.",
@@ -309,12 +323,14 @@ function surfaceFirstCoFounderPlanning(has: (tool: string) => boolean): string {
 				]
 			: []),
 		"Co-Founder Pulse (cofounder-pulse) drives Day-1/Day-2 and ongoing check-ins. Start from senses.surfaces (and senses.automations) in your context: check every surface's active sessions, open changes, merge conflicts, and unpublished changes.",
-		sentences(PLANNING_STOPS, has("to_prove") && STOPS_AND_LIST),
-		sentences(
-			"Unblock conflicted or stalled sessions, direct concrete follow-up work onto the relevant surface",
-			has("start_surface_session") && "with start_surface_session",
-			"attaching brief rationale under QorperaOS/surfaces/<slug>/notes/ only when needed.",
-		),
+		sentences(PLANNING_STOPS, has("to_prove") && !has("goals") && STOPS_AND_LIST),
+		has("goals")
+			? "Unblock conflicted or stalled sessions. Everything else is the goals' work (see Goals): say there what they should know, and start no session for what one of them covers."
+			: sentences(
+					"Unblock conflicted or stalled sessions, direct concrete follow-up work onto the relevant surface",
+					has("start_surface_session") && "with start_surface_session",
+					"attaching brief rationale under QorperaOS/surfaces/<slug>/notes/ only when needed.",
+				),
 		surfaceFirstCoFounderSilence(has),
 		sentences(
 			has("manage_surface_automation") &&

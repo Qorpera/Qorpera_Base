@@ -158,6 +158,7 @@ export const CLOUD_RUNTIME_TOOL_OPERATIONS = [
 	"coding_subworktree_cleanup",
 	"manage_mission",
 	"to_prove",
+	"goals",
 	"swarm_post_note",
 	"swarm_read_board",
 	"spawn_cross_surface_session",

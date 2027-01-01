@@ -2089,6 +2089,79 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 		expect(recordChange).toHaveBeenCalledTimes(1);
 	});
 
+	it("ends no round of a goal before it says what it leaves, and tells it nobody asked", async () => {
+		const f = fixture();
+		f.coding.repository = { host: "qorpera", owner: "surfaces", name: "website", baseBranch: "main" };
+		f.coding.baseSha = "a".repeat(40);
+		const writeRound = vi.fn(async () => {});
+		const reportProgress = vi.fn(async () => ({
+			sessionId: randomUUID(),
+			currentActivity: null,
+			progressSteps: [],
+			checksSummary: null,
+			updatedAt: "2027-01-01T00:00:00Z",
+		}));
+		let instructions = "";
+		let prompt = "";
+		vi.mocked(runCloudNativeRunToolSession).mockImplementationOnce(async (options) => {
+			const run = await CloudNativeToolRun.open(f.binding, f.control, options.signal);
+			try {
+				const operations = new CloudNativeToolOperations(run, f.control);
+				const { tools } = await options.tools(f.authority.identity, operations, run);
+				instructions = options.runtimeInstructions ?? "";
+				prompt = options.prompt ?? "";
+				const call = async (name: string, value: Record<string, JsonValue>) => {
+					const tool = tools.find((item) => item.name === name)!;
+					return await tool.execute(tool.parseArguments(value), f.context);
+				};
+				const finish = { operationKey: "round-1", summary: "Looked.", headSha: "a".repeat(40) };
+				await expect(call("coding_finish", finish)).rejects.toThrow("round.left");
+				await call("coding_report_progress", { round: { left: "Nothing is worth doing now." } });
+				await expect(call("coding_finish", finish)).rejects.toThrow("round.sign");
+				await call("coding_report_progress", { currentActivity: "Looking", round: { sign: "Somebody writes" } });
+				await call("coding_finish", finish);
+				return { providerSessionId: "round", toolCalls: 5, codexVersion: "pinned", fencedRequests: 2 };
+			} finally {
+				run.close();
+			}
+		});
+		await f.runtime.execute(f.request, "/private", f.context.signal, {
+			...f.turn,
+			surfaceSession: {
+				sessionId: randomUUID(),
+				surfaceSlug: "website",
+				surfaceTitle: "Website",
+				repositoryKey: "surfaces/website",
+				folderRoot: null,
+				briefMarkdown: null,
+				explorationVariantLabel: null,
+				pointToChangeTarget: null,
+				conflictPaths: [],
+				recordChange: vi.fn(),
+				reportProgress,
+				writeRound,
+				goal: {
+					number: 1,
+					says: "People choose it over all else.",
+					sign: null,
+					round: 1,
+					goesOn: false,
+					empty: 0,
+					left: false,
+					own: null,
+					others: null,
+					words: null,
+					company: null,
+				},
+			},
+		});
+		expect(writeRound).toHaveBeenCalledTimes(2);
+		expect(reportProgress).toHaveBeenCalledTimes(1);
+		expect(instructions).toContain("You are the company itself, in one round of one of its own goals");
+		expect(instructions).not.toContain("an agent started for a member");
+		expect(prompt).toContain("People choose it over all else.");
+	});
+
 	it("enforces the 64 KiB prompt byte cap after appending a large Surface turn brief", async () => {
 		const f = await fixture();
 		let capturedPrompt = "";

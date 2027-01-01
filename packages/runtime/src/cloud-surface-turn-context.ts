@@ -4,6 +4,7 @@ import {
 	IDENTITY_LOGO_PATH,
 	IDENTITY_TOKENS_CSS_PATH,
 	IDENTITY_TOKENS_JSON_PATH,
+	type JsonValue,
 	type PointToChangeTarget,
 	PRODUCT_CATALOG_PATH,
 	PRODUCT_SPECS_PATH,
@@ -22,6 +23,7 @@ import {
 	surfaceStarterKind,
 } from "@qorpera/contracts";
 import type { GeminiTtsModel, GeminiTtsSpeechResult, GeminiTtsVoice } from "./cloud-gemini-tts.ts";
+import { type GoalTurn, goalSection } from "./cloud-goals.ts";
 import { escapeCloudNativeContextJson } from "./cloud-native-company-context.ts";
 import type { CloudNativeToolIdentity } from "./cloud-native-tool-authority.ts";
 import type { CloudNativeTool } from "./cloud-native-tool-boundary.ts";
@@ -621,6 +623,7 @@ export interface SurfaceTurnBriefInput {
 	readonly siblingSessions?: readonly SurfaceSiblingSession[] | null;
 	readonly missionId?: string | null;
 	readonly toProve?: ToProveTurn;
+	readonly goal?: GoalTurn;
 	readonly appliesDirectly?: boolean;
 	readonly reviewPolicy?: SurfaceReviewPolicy;
 	readonly surfaceLessons?: readonly string[] | null;
@@ -696,6 +699,7 @@ export interface SurfaceCodingTurnBinding extends SurfaceTurnBriefInput {
 	) => readonly CloudNativeTool[];
 	readonly getStagedNotePaths?: () => readonly string[];
 	readonly writeOwnSentence?: (says: string, shownWhen: string, signal: AbortSignal) => Promise<void>;
+	readonly writeRound?: (round: JsonValue, signal: AbortSignal) => Promise<void>;
 }
 
 const SURFACE_PAGE_OPENED =
@@ -1194,6 +1198,7 @@ export function buildSurfaceTurnBrief(binding: SurfaceTurnBriefInput): string {
 		sections.push(lines.join("\n"));
 	}
 
+	if (!binding.isInternalReconciliation && binding.goal) sections.splice(1, 0, goalSection(binding.goal));
 	if (!binding.isInternalReconciliation && binding.toProve) {
 		sections.push(toProveSection(binding.toProve, effectiveSourceKind === "code_repo"));
 	}
