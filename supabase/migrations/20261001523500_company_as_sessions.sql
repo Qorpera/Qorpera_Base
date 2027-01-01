@@ -2,8 +2,9 @@ set local lock_timeout = '3s';
 
 do $$ begin
 	if to_regclass('public.qorpera_to_prove') is null or to_regprocedure('public.qorpera_login_troubles(uuid)') is null
-		or to_regprocedure('public.qorpera_filled_plans(uuid,timestamptz,uuid)') is null then
-		raise exception '20261001519000 needs 20261001005000, 20261001506000 and 20261001515000'; end if;
+		or to_regprocedure('public.qorpera_filled_plans(uuid,timestamptz,uuid)') is null
+		or to_regprocedure('public.qorpera_to_prove_nobody_tried(uuid)') is null then
+		raise exception '20261001523500 needs 20261001005000, 20261001506000, 20261001515000 and 20261001523000'; end if;
 end $$;
 
 create function public.qorpera_one_line(p_text text, p_most integer)
@@ -30,12 +31,16 @@ create function public.qorpera_change_has_a_yes(p_change public.qorpera_surface_
 returns boolean language sql stable security definer set search_path = '' as $$
 	select exists (select 1 from public.qorpera_surface_explorations as choice where choice.chosen_session_id = p_change.session_id)
 		or (p_change.approved_by_user_id is not null
-			and not exists (select 1 from public.qorpera_surface_sessions as session
-				join public.qorpera_surfaces as surface on surface.id = session.surface_id
-				where session.id = p_change.session_id and session.applies_directly and surface.applies_directly)
 			and not exists (select 1 from public.qorpera_surface_jobs as job
 				where job.surface_id = p_change.surface_id and job.kind = 'land_change' and job.payload ->> 'directApply' = 'true'
-					and job.payload -> 'changeIds' ? p_change.id::text))
+					and job.payload -> 'changeIds' ? p_change.id::text)
+			and (public.qorpera_to_prove_nobody_tried(p_change.session_id)
+				or exists (select 1 from public.qorpera_surface_jobs as job
+					where job.surface_id = p_change.surface_id and job.kind = 'land_change'
+						and (job.payload -> 'changeIds' ? p_change.id::text or job.payload ->> 'changeId' = p_change.id::text))
+				or not exists (select 1 from public.qorpera_surface_sessions as session
+					join public.qorpera_surfaces as surface on surface.id = session.surface_id
+					where session.id = p_change.session_id and session.applies_directly and surface.applies_directly)))
 $$;
 
 create function public.qorpera_change_handed_in(p_worker_id uuid, p_head_sha text)
@@ -195,7 +200,7 @@ returns jsonb language sql stable security definer set search_path = '' as $$
 		select 'changes', (held.itself).title, case when held.waiting = 1 then held.newest end, held.waiting, held.slug, held.surface_title,
 			held.id, null, null, (held.itself).updated_at
 		from held where (held.itself).state = 'ready' and (held.itself).exploration_id is null and held.waiting > 0
-			and not (held.itself).applies_directly and public.qorpera_surface_approval_block(held.itself, null) is null
+			and public.qorpera_surface_approval_block(held.itself, null) is null
 		union all
 		select 'choice', choice.title, null, count(*)::integer, held.slug, held.surface_title, min(held.id::text)::uuid, null, null,
 			max((held.itself).updated_at)
@@ -223,7 +228,8 @@ returns jsonb language sql stable security definer set search_path = '' as $$
 		cross join lateral (select max(change.resolved_at) as at from public.qorpera_surface_changes as change
 			where change.surface_id = surface.id and change.status = 'merged' and change.published_at is null) as landed
 		where surface.archetype = 'live_build' and surface.source_kind = 'code_repo' and surface.unpublished_change_count > 0
-			and surface.publish_status = 'idle' and not surface.auto_publish and not surface.applies_directly
+			and surface.publish_status = 'idle' and not surface.auto_publish
+			and not (surface.applies_directly and surface.publish_target = 'qorpera_edge')
 		union all
 		select 'publish_failed', surface.title, null, 1, surface.slug, surface.title, null, null, null, surface.updated_at
 		from surface where surface.publish_status = 'failed'
@@ -305,8 +311,7 @@ returns jsonb language sql stable security definer set search_path = '' as $$
 			(select count(distinct coalesce(session.exploration_id, session.id))::integer from public.qorpera_surface_sessions as session
 				join public.qorpera_surface_changes as change on change.session_id = session.id and change.status in ('staged', 'conflicted')
 				where session.surface_id = item.id and not session.is_internal and session.state = 'ready' and case
-					when session.exploration_id is null then not session.applies_directly
-						and public.qorpera_surface_approval_block(session, null) is null
+					when session.exploration_id is null then public.qorpera_surface_approval_block(session, null) is null
 					else exists (select 1 from public.qorpera_surface_explorations as choice
 						where choice.id = session.exploration_id and choice.status = 'open') end) as waiting,
 			exists (select 1 from public.qorpera_surface_sessions as session where session.surface_id = item.id
@@ -378,7 +383,7 @@ create index qorpera_site_turns_company on public.qorpera_site_turns(profile_id,
 alter table public.qorpera_site_turns enable row level security;
 revoke all on public.qorpera_site_turns from public, anon, authenticated, service_role, qorpera_secret_broker;
 comment on table public.qorpera_site_turns is
-	'20261001519000: when a website or an app link opened to everybody and when it closed, one row per turn. A closed or deleted '
+	'20261001523500: when a website or an app link opened to everybody and when it closed, one row per turn. A closed or deleted '
 	'site leaves no other trace of the day it was open.';
 
 create function public.qorpera_site_turned()
@@ -635,6 +640,6 @@ revoke all on function public.qorpera_one_line(text, integer), public.qorpera_si
 	from public, anon, authenticated, service_role, qorpera_secret_broker;
 grant execute on function public.qorpera_read_company_sessions(uuid) to authenticated;
 comment on function public.qorpera_read_company_sessions(uuid) is
-	'20261001519000: the company as its sessions, read for one moment: what it is after in its own words, the work that is '
+	'20261001523500: the company as its sessions, read for one moment: what it is after in its own words, the work that is '
 	'alive and the work that waits to start, what waits for the calling member, why and since when it stands still, its last '
 	'24 hours and what it has made. A member''s private conversations are in the answer for that member alone.';

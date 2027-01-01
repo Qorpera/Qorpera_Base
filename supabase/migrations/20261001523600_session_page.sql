@@ -2,7 +2,7 @@ set local lock_timeout = '3s';
 
 do $$ begin
 	if to_regprocedure('public.qorpera_company_work_now(uuid,uuid,timestamptz)') is null then
-		raise exception '20261001520000 needs 20261001519000'; end if;
+		raise exception '20261001523600 needs 20261001523500'; end if;
 end $$;
 
 create function public.qorpera_read_session_page(p_session_id uuid)
@@ -67,5 +67,5 @@ revoke all on function public.qorpera_read_session_page(uuid)
 	from public, anon, authenticated, service_role, qorpera_secret_broker;
 grant execute on function public.qorpera_read_session_page(uuid) to authenticated;
 comment on function public.qorpera_read_session_page(uuid) is
-	'20261001520000: what one session''s page needs beside its conversation, read for one moment: who asked for it and when, whether '
+	'20261001523600: what one session''s page needs beside its conversation, read for one moment: who asked for it and when, whether '
 	'it is at work, every change it made that was not thrown away, when it went live, the sentence it set out to show and how that ended, and what the last stranger saw.';

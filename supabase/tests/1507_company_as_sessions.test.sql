@@ -304,7 +304,7 @@ rollback to savepoint sessions;
 savepoint needs;
 do $$
 declare v_page uuid := pg_temp.cs_surface('booking', 'live_build', 'code_repo'); v_note uuid := pg_temp.cs_surface('notes', 'studio', 'folder');
-	v_ask uuid; v_done uuid; v_two uuid; v_broke uuid; v jsonb; v_kinds jsonb;
+	v_ask uuid; v_done uuid; v_two uuid; v_held uuid; v_broke uuid; v jsonb; v_kinds jsonb;
 begin
 	v_ask := pg_temp.cs_session(v_page, 'First ad', 'needs_input', '{"question":{"text":"May I show the prices?","options":["Yes","No"]}}');
 	v_done := pg_temp.cs_session(v_page, 'Booking page', 'ready');
@@ -313,7 +313,8 @@ begin
 	perform pg_temp.cs_change(v_two, 1, 'Prices', 'staged');
 	perform pg_temp.cs_change(v_two, 2, 'Weekends', 'staged');
 	perform pg_temp.cs_change(pg_temp.cs_session(v_note, 'Told apart', 'ready', '{"review_policy":"critic"}'), 1, 'Not checked', 'staged');
-	perform pg_temp.cs_change(pg_temp.cs_session(v_note, 'Goes in by itself', 'ready', '{"applies_directly":true}'), 1, 'Direct', 'staged');
+	v_held := pg_temp.cs_session(v_note, 'Held back', 'ready', '{"applies_directly":true}');
+	perform pg_temp.cs_change(v_held, 1, 'Direct', 'staged');
 	perform pg_temp.cs_change(pg_temp.cs_session(v_note, 'Approved', 'ready'), 1, 'Merged', 'merged');
 	v_broke := pg_temp.cs_session(v_page, 'Map', 'failed', jsonb_build_object('origin_kind', 'member', 'turn_member_initiated', true,
 		'created_by_user_id', pg_temp.cs_user(2), 'turn_requested_by_user_id', pg_temp.cs_user(2)));
@@ -325,7 +326,8 @@ begin
 		'question First ad', jsonb_build_array('May I show the prices?', 1, v_ask),
 		'changes Booking page', jsonb_build_array('A calendar', 1, v_done),
 		'changes Price list', jsonb_build_array(null, 2, v_two),
-		'publish Booking', jsonb_build_array(null, 2, null)), 'a question, two finished pieces and a page to publish');
+		'changes Held back', jsonb_build_array('Direct', 1, v_held),
+		'publish Booking', jsonb_build_array(null, 2, null)), 'a question, two finished pieces, one that the platform holds although work lands directly there, and a page to publish');
 	perform pg_temp.cs_has(pg_temp.cs(2) -> 'needs', jsonb_build_array(jsonb_build_object('kind', 'failed', 'sessionId', v_broke)),
 		'the member who asked is told that it broke');
 	perform pg_temp.cs_change(v_broke, 1, 'A first page', 'staged');
@@ -333,6 +335,11 @@ begin
 	perform pg_temp.cs_has(pg_temp.cs(2) -> 'needs', jsonb_build_array(jsonb_build_object('kind', 'failed', 'sessionId', v_broke, 'what', 'Shorter page', 'count', 2)),
 		'and is told with the newest of what it made, and how many');
 	perform pg_temp.cs_is(pg_temp.cs(3) -> 'needs', '[]', 'nothing waits for a viewer');
+	update public.qorpera_surfaces set applies_directly = true where id = v_page;
+	perform pg_temp.base_assert(not pg_temp.cs() -> 'needs' @> '[{"kind":"publish"}]', 'what is applied directly goes live by itself');
+	update public.qorpera_surfaces set publish_target = 'github_push' where id = v_page;
+	perform pg_temp.cs_has(pg_temp.cs() -> 'needs', '[{"kind":"publish","surfaceSlug":"booking","count":2}]', 'but not on a host of its own, where somebody has to publish it');
+	update public.qorpera_surfaces set applies_directly = false, publish_target = 'qorpera_edge' where id = v_page;
 	set local session_replication_role = replica;
 	update public.qorpera_surface_sessions set origin_kind = 'member', turn_member_initiated = true, created_by_user_id = pg_temp.cs_user(2),
 		turn_requested_by_user_id = pg_temp.cs_user(2) where id = v_ask;
@@ -342,7 +349,7 @@ begin
 	set local session_replication_role = replica;
 	update public.qorpera_surface_sessions set origin_kind = 'cofounder', turn_member_initiated = false, turn_requested_by_user_id = null where id = v_ask;
 	set local session_replication_role = origin;
-	perform pg_temp.cs_has(pg_temp.cs() -> 'made', '[{"slug":"booking","waiting":1},{"slug":"notes","waiting":1}]', 'each thing says how much of it waits, as the list does');
+	perform pg_temp.cs_has(pg_temp.cs() -> 'made', '[{"slug":"booking","waiting":1},{"slug":"notes","waiting":2}]', 'each thing says how much of it waits, as the list does');
 	declare v_choice uuid; v_one uuid; begin
 		insert into public.qorpera_surface_explorations(profile_id, surface_id, title) values (pg_temp.cs_company(), v_note, 'Three looks') returning id into v_choice;
 		foreach v_one in array array[pg_temp.cs_session(v_note, 'Look A', 'ready', jsonb_build_object('exploration_id', v_choice, 'applies_directly', true)),
@@ -351,14 +358,14 @@ begin
 			perform pg_temp.cs_change(v_one, 1, 'A look', 'staged');
 		end loop;
 		perform pg_temp.cs_has(pg_temp.cs() -> 'needs', '[{"kind":"choice","title":"Three looks","count":3,"surfaceSlug":"notes"}]', 'three versions are one choice');
-		perform pg_temp.cs_has(pg_temp.cs() -> 'made', '[{"slug":"notes","waiting":2}]', 'and one thing that waits');
+		perform pg_temp.cs_has(pg_temp.cs() -> 'made', '[{"slug":"notes","waiting":3}]', 'and one thing that waits');
 		update public.qorpera_surface_explorations set status = 'chosen', resolved_at = now() where id = v_choice;
 		perform pg_temp.base_assert(not pg_temp.cs() -> 'needs' @> '[{"kind":"choice"}]', 'until one is chosen');
 	end;
 	update public.qorpera_surfaces set auto_publish = true where id = v_page;
 	perform pg_temp.base_assert(not pg_temp.cs() -> 'needs' @> '[{"kind":"publish"}]', 'a page that publishes by itself asks nobody');
 	update public.qorpera_surfaces set status = 'archived' where id = v_page;
-	perform pg_temp.cs_is(to_jsonb(jsonb_array_length(pg_temp.cs() -> 'needs')), '1', 'nor does a deleted one');
+	perform pg_temp.cs_is(to_jsonb(jsonb_array_length(pg_temp.cs() -> 'needs')), '2', 'nor does a deleted one');
 end $$;
 rollback to savepoint needs;
 

@@ -2801,7 +2801,7 @@ member may delete it. A company whose routines stand still cannot write its own 
 - The Co-Founder's facts for the reading are a host call of its run, never a member's:
   `qorpera_describe_company_senses(binding)`.
 
-### The company as its sessions (20261001519000_company_as_sessions)
+### The company as its sessions (20261001523500_company_as_sessions)
 
 `qorpera_read_company_sessions(p_profile_id uuid) → jsonb` `{schema:"qorpera.company-sessions/v1", at, aim, working, workingElsewhere, waiting, needs, places, plans, checkIn, still, day, made}`.
 Members of the company only, signed in; everyone else gets the same refusal as for a company that does not exist. It writes nothing.
@@ -2827,7 +2827,8 @@ Members of the company only, signed in; everyone else gets the same refusal as f
 - `day` `{from, seconds, atWorkSeconds, live[], closed[], strangerCan[], mailsSent, callsMade, serviceActs, browserRuns, privateActs}`, at most the last 24 hours and never
   from before the company began. Work that overlaps counts once, and a run's silence is no work, also after somebody stopped it. `live[]` also says what
   was `opened` to everybody without a new version, what went to the company's `ownHost`, and how many changes went live without a member's yes
-  (`withoutYes`). `strangerCan[]` leaves out what was tried in another version than the one that went live. `serviceActs` counts
+  (`withoutYes`): those that landed by themselves. A change that nobody tried waits for a member also where an Interface applies work directly: it stands in
+  `needs[]` and in `made[].waiting`, and the yes it gets is a yes. `strangerCan[]` leaves out what was tried in another version than the one that went live. `serviceActs` counts
   acts in other services that were allowed, `browserRuns` the runs that acted on websites. What another member's private talk did counts in `privateActs`
   alone: a number, never of what kind. Emails from the company's own mailbox belong to the company: they count in `mailsSent` and stand in `made[]` for every
   member, whoever's talk they were sent from. An act on a machine, a command or one on its screen, counts when a member approved it or its review found that
@@ -3124,7 +3125,7 @@ machine.
 > this rebuild ([the scope amendment](../QORPERA-REBUILD-SCOPE-AMENDMENT-2026-10-17.md), §3). Repositories and
 > coding executors stay.
 
-### One session as a page (20261001520000_session_page)
+### One session as a page (20261001523600_session_page)
 
 `qorpera_read_session_page(p_session_id uuid) → jsonb` `{schema:"qorpera.session-page/v1", at, sessionId, surfaceId, surfaceSlug, surfaceTitle, startedAt,
 askedBy, work, seen, ownHost, goesLive, made[], sentence, tried}`, for every member of its company; `P0002` for anybody else. The conversation itself comes from

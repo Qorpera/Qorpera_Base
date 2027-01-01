@@ -251,7 +251,7 @@ export class SessionThread implements ThreadSource {
 		if (isRunningSession(session) || session.state === "needs_input") return undefined;
 		const waiting = session.changes.filter(isOpenChange);
 		if (!waiting.length || waiting.some((change) => change.status === "merging")) return undefined;
-		const goesLive = page.goesLive === "after_yes";
+		const goesLive = page.goesLive === "after_yes" || page.goesLive === "by_itself";
 		const busy = this.#store.state.busy;
 		return {
 			key: waiting.map((change) => `${change.id}:${change.headSha}`).join(" "),
