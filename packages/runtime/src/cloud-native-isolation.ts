@@ -5,6 +5,7 @@ import type { Writable } from "node:stream";
 import {
 	NATIVE_CHATGPT_PLAN_EGRESS_HOSTS,
 	NATIVE_CLAUDE_CODE_EGRESS_HOSTS,
+	NATIVE_CLAUDE_RENEWAL_EGRESS_HOSTS,
 	NATIVE_CLAUDE_SIGN_IN_EGRESS_HOSTS,
 	NATIVE_CODEX_EGRESS_HOSTS,
 	startNativeCodexEgress,
@@ -29,7 +30,14 @@ export const CHATGPT_PLAN_TOKEN_ENVIRONMENT = "QORPERA_CHATGPT_PLAN_ACCESS_TOKEN
  * run reaches OpenAI's API alone. */
 export type NativeChatGptPlanAccess = { readonly directory: string } | { readonly accessToken: string };
 
-export type NativeClaudeRead = "usage" | "message" | "screen" | "setup";
+export type NativeClaudeRead = "usage" | "message" | "screen" | "setup" | "renewal";
+const CLAUDE_EGRESS_HOSTS: Readonly<Record<NativeClaudeRead, readonly string[]>> = {
+	usage: NATIVE_CLAUDE_CODE_EGRESS_HOSTS,
+	message: NATIVE_CLAUDE_CODE_EGRESS_HOSTS,
+	screen: NATIVE_CLAUDE_CODE_EGRESS_HOSTS,
+	setup: NATIVE_CLAUDE_SIGN_IN_EGRESS_HOSTS,
+	renewal: NATIVE_CLAUDE_RENEWAL_EGRESS_HOSTS,
+};
 export const NATIVE_CLAUDE_TERMINAL = Object.freeze({ rows: 40, cols: 200 });
 export const NATIVE_ISOLATION_WORKSPACE = "/workspace";
 // WHY: Fixed mount point inside bwrap lets warm Codex spares bind environments.toml before a per-run home attaches.
@@ -125,10 +133,7 @@ export function nativeIsolationEgressHosts(
 	harness?: "claude-code",
 	claudeRead?: NativeClaudeRead,
 ): readonly string[] {
-	if (harness === "claude-code")
-		return claudeRead && claudeRead !== "setup"
-			? NATIVE_CLAUDE_CODE_EGRESS_HOSTS
-			: NATIVE_CLAUDE_SIGN_IN_EGRESS_HOSTS;
+	if (harness === "claude-code") return CLAUDE_EGRESS_HOSTS[claudeRead ?? "setup"];
 	return chatGptPlan ? NATIVE_CHATGPT_PLAN_EGRESS_HOSTS : NATIVE_CODEX_EGRESS_HOSTS;
 }
 
@@ -136,6 +141,7 @@ export function claudeReadEnvironment(read: NativeClaudeRead | undefined): Recor
 	if (read === "usage") return { DISABLE_TELEMETRY: "1", DISABLE_ERROR_REPORTING: "1" };
 	return {
 		...(read === "screen" ? { CLAUDE_CODE_SANDBOXED: "1" } : { CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" }),
+		...(read === "renewal" ? { CLAUDE_CODE_MAX_RETRIES: "0" } : {}),
 		...(read === "message" ? { CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR: "3" } : {}),
 		...(read === "screen" || read === "setup"
 			? {

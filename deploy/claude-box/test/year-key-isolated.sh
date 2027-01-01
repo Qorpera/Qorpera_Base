@@ -43,9 +43,9 @@ install -m 0555 "$R/claude" /opt/claude
 install -m 0444 "$R/native-entry.mjs" "$R/reader.mjs" /opt/
 ip link set lo up
 ip addr add $ADDRESS/32 dev lo
-echo "nameserver $ADDRESS" >"$R/ns/resolv.conf"
+echo "nameserver 127.0.0.53" >"$R/ns/resolv.conf"
 mount --bind "$R/ns/resolv.conf" "$(readlink -f /etc/resolv.conf)"
-python3 "$HERE/year-key-dns.py" $ADDRESS &
+python3 "$HERE/check-dns.py" $ADDRESS &
 DNS=$!
 trap 'kill $DNS $STUB 2>/dev/null || true' EXIT
 for pass in sign-in usage; do

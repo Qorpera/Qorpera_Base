@@ -174,7 +174,7 @@ it("lets a Claude read reach Anthropic's API alone, with its own switches, and d
 		relayPath: `${scratch}/egress.sock`,
 		harness: "claude-code" as const,
 	};
-	const environment = (read?: "usage" | "screen") => {
+	const environment = (read?: "usage" | "screen" | "renewal") => {
 		const args = nativeIsolationInvocation({ ...claude, ...(read ? { claudeRead: read } : {}) }).args;
 		const set: Record<string, string> = {};
 		for (let index = args.indexOf("--setenv"); index >= 0; index = args.indexOf("--setenv", index + 3))
@@ -194,6 +194,12 @@ it("lets a Claude read reach Anthropic's API alone, with its own switches, and d
 	expect(nativeIsolationEgressHosts(undefined, "claude-code")).toEqual(["platform.claude.com", "api.anthropic.com"]);
 	for (const read of ["usage", "screen"] as const)
 		expect(nativeIsolationEgressHosts(undefined, "claude-code", read)).toEqual(["api.anthropic.com"]);
+	expect(nativeIsolationEgressHosts(undefined, "claude-code", "renewal")).toEqual(["platform.claude.com"]);
+	expect(environment("renewal")).toMatchObject({
+		CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+		CLAUDE_CODE_MAX_RETRIES: "0",
+	});
+	expect(environment()).not.toHaveProperty("CLAUDE_CODE_MAX_RETRIES");
 	expect(() => nativeIsolationInvocation({ ...base, claudeRead: "usage" })).toThrow("A Claude read runs Claude Code");
 	expect(nativeTerminalCommand("/usr/lib/cargo/bin/coreutils/stty", "/usr/bin/bwrap", ["--x", "it's"])).toEqual([
 		"-q",

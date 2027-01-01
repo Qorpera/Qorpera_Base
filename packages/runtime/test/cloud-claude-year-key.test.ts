@@ -10,6 +10,11 @@ import {
 } from "@qorpera/runtime/cloud-claude-box";
 import { withoutClaudeKeys } from "@qorpera/runtime/cloud-claude-key-use";
 import { ClaudeLoginReader } from "@qorpera/runtime/cloud-claude-login-reader";
+import {
+	type ClaudeLoginFiles,
+	CloudClaudeLoginRenewer,
+	checkClaudeLogin,
+} from "@qorpera/runtime/cloud-claude-login-renewal";
 import { CloudClaudeLoginVault } from "@qorpera/runtime/cloud-claude-login-vault";
 import {
 	CLAUDE_YEAR_KEY_FIELD,
@@ -29,7 +34,11 @@ import {
 	NATIVE_CLAUDE_CODE_EGRESS_HOSTS,
 	NATIVE_CLAUDE_SIGN_IN_EGRESS_HOSTS,
 } from "@qorpera/runtime/cloud-native-egress";
-import { nativeIsolationEgressHosts, nativeIsolationInvocation } from "@qorpera/runtime/cloud-native-isolation";
+import {
+	launchIsolatedNativeProcess,
+	nativeIsolationEgressHosts,
+	nativeIsolationInvocation,
+} from "@qorpera/runtime/cloud-native-isolation";
 import { openClaudeCredentialForRun, openClaudeLoginForRun } from "@qorpera/runtime/cloud-secret-broker-http";
 import { CloudSecretKeyring } from "@qorpera/runtime/cloud-secret-crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -476,6 +485,86 @@ describe("the vault and a year key", () => {
 		const failure = await openClaudeCredentialForRun(wrong, binding, signal()).catch((error: unknown) => error);
 		expect(String(failure)).toContain("is invalid");
 		expect(String(failure)).not.toContain("YEARCANARY");
+	});
+
+	it("never reaches the renewal: not at a run, not in the idle pass, and not if the database named it by mistake", async () => {
+		const { keys, head } = sealed();
+		const renewClaudeLogin = vi.fn();
+		const claudeLoginStatus = vi.fn();
+		const temporaryRoot = await temporary();
+		const checker = {
+			checkClaudeLogin: vi.fn((files: ClaudeLoginFiles, checked: AbortSignal) =>
+				checkClaudeLogin(
+					{ driver: { claudeLoginStatus }, renewal: { renewClaudeLogin }, temporaryRoot },
+					files,
+					checked,
+				),
+			),
+		};
+		const named = vi.fn(async (): Promise<unknown> => ({ schema: "qorpera.claude-login-renewal/v1", renewal: null }));
+		const commitClaudeLoginRenewal = vi.fn();
+		const releaseClaudeLoginRenewal = vi.fn(async () => ({
+			schema: "qorpera.claude-login-renewal-release/v1",
+			state: "released",
+		}));
+		const renewer = new CloudClaudeLoginRenewer({
+			authority: {
+				takeClaudeLoginRenewal: named,
+				takeIdleClaudeLoginRenewal: named,
+				commitClaudeLoginRenewal,
+				releaseClaudeLoginRenewal,
+			},
+			checker,
+			keyring: keys,
+		});
+		const answer = { schema: "qorpera.claude-login-for-run/v1", state: "open", ...head };
+		const vault = new CloudClaudeLoginVault({
+			authority: {
+				openClaudeLoginForRun: async () => answer,
+				openClaudeLoginForSealBack: async () => answer,
+				sealClaudeLoginBack: vi.fn(),
+			},
+			keyring: keys,
+			renewer,
+		});
+		expect(await vault.open({ binding }, signal())).toMatchObject({ yearKey: KEY });
+		expect(named).not.toHaveBeenCalled();
+		expect(await renewer.idle()).toBe(0);
+
+		const token = randomUUID();
+		named.mockResolvedValueOnce({
+			schema: "qorpera.claude-login-renewal/v1",
+			...head,
+			renewal: { token, baseVersion: 1 },
+		});
+		expect(await renewer.check(head.claudeLoginId, "poll")).toBe("failed");
+		expect(releaseClaudeLoginRenewal).toHaveBeenCalledWith(
+			{ claudeLoginId: head.claudeLoginId, token, outcome: "failed" },
+			expect.any(AbortSignal),
+		);
+		expect(checker.checkClaudeLogin).not.toHaveBeenCalled();
+		expect(renewClaudeLogin).not.toHaveBeenCalled();
+		expect(claudeLoginStatus).not.toHaveBeenCalled();
+		expect(commitClaudeLoginRenewal).not.toHaveBeenCalled();
+		expect(output.join("\n")).not.toMatch(/access token|has ended|could not be renewed/);
+	});
+
+	it.skipIf(process.platform !== "linux")("is given to no other call of Claude Code than the message", async () => {
+		const launch = (claudeRead: "renewal" | "usage" | "screen" | "setup" | "message", claudeYearKey?: string) =>
+			launchIsolatedNativeProcess({
+				configuration: { entryPoint: "/opt/qorpera/native-entry.mjs" },
+				command: "/opt/qorpera/claude",
+				args: [],
+				scratchRoot: "/run/helper/scratch",
+				codexHome: "/run/helper/sign-in/claude",
+				harness: "claude-code",
+				claudeRead,
+				...(claudeYearKey === undefined ? {} : { claudeYearKey }),
+				signal: signal(),
+			});
+		for (const read of ["renewal", "usage", "screen", "setup"] as const)
+			await expect(launch(read, KEY)).rejects.toThrow("Only a Claude message takes a year key");
+		await expect(launch("message")).rejects.toThrow("Only a Claude message takes a year key");
 	});
 
 	it("reads its plan by a message when the shares ask, never the saved resets, and presses none", async () => {

@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { withAbortScopes } from "./abort-scope.ts";
+import { type ClaudeLoginRenewalCommand, claudeLoginTokenIsDue } from "./cloud-claude-login-renewal.ts";
 import {
 	CLAUDE_RESET_ARGUMENTS,
 	type ClaudeLoginResets,
@@ -20,6 +21,7 @@ import {
 	readClaudeResetScreen,
 } from "./cloud-claude-login-usage.ts";
 import { isClaudeYearKey, readClaudeSetupScreen } from "./cloud-claude-year-key.ts";
+import { claudeLoginFile } from "./cloud-model-login-sign-in.ts";
 import {
 	claudeReadEnvironment,
 	giveNativeSecret,
@@ -54,11 +56,7 @@ export interface ClaudeYearKeySignIn {
 	cancel(): Promise<void>;
 }
 
-const MESSAGE_ARGUMENTS = [
-	"-p",
-	"--output-format",
-	"stream-json",
-	"--verbose",
+const BARE_ARGUMENTS = [
 	"--setting-sources",
 	"user",
 	"--strict-mcp-config",
@@ -66,12 +64,6 @@ const MESSAGE_ARGUMENTS = [
 	'{"syncClaudeAiSkills":false,"syncClaudeAiPlugins":false,"disableAllHooks":true}',
 	"--tools",
 	"",
-	"--max-turns",
-	"1",
-	"--model",
-	"haiku",
-	"--system-prompt",
-	"Answer with the word ok.",
 ];
 const USAGE_ARGUMENTS = [
 	"-p",
@@ -80,17 +72,26 @@ const USAGE_ARGUMENTS = [
 	"--output-format",
 	"stream-json",
 	"--verbose",
-	"--setting-sources",
-	"user",
-	"--strict-mcp-config",
-	"--settings",
-	'{"syncClaudeAiSkills":false,"syncClaudeAiPlugins":false,"disableAllHooks":true}',
-	"--tools",
-	"",
+	...BARE_ARGUMENTS,
+];
+const RENEWAL_ARGUMENTS = ["-p", "x", ...BARE_ARGUMENTS];
+const MESSAGE_ARGUMENTS = [
+	"-p",
+	"--output-format",
+	"stream-json",
+	"--verbose",
+	...BARE_ARGUMENTS,
+	"--max-turns",
+	"1",
+	"--model",
+	"haiku",
+	"--system-prompt",
+	"Answer with the word ok.",
 ];
 const MAX_OUTPUT_CHARACTERS = 4 * 1024 * 1024;
 const MAX_CREDENTIALS_BYTES = 16 * 1024;
 const USAGE_MS = 15_000;
+const RENEWAL_MS = 25_000;
 const SCREEN_MS = 20_000;
 const CLAIM_MS = 45_000;
 const POLL_MS = 200;
@@ -138,7 +139,7 @@ function pause(milliseconds: number, signal: AbortSignal): Promise<void> {
 	});
 }
 
-export class ClaudeLoginReader implements ClaudeLoginReads {
+export class ClaudeLoginReader implements ClaudeLoginReads, ClaudeLoginRenewalCommand {
 	readonly #claudePath: string;
 	readonly #temporaryRoot: string;
 	readonly #isolation: NativeIsolationConfiguration | undefined;
@@ -453,6 +454,39 @@ export class ClaudeLoginReader implements ClaudeLoginReads {
 				}
 			},
 		};
+	}
+
+	// WHY: a prompt waits for the renewal however long it takes, and its own call then fails: the isolation lets it
+	// reach the sign-in server alone, so it cannot spend the plan. A usage question stops waiting after 2 seconds.
+	async renewClaudeLogin(root: string, signal: AbortSignal): Promise<void> {
+		await withAbortScopes(
+			[signal],
+			async (deadline) => {
+				const run = await this.#launch(root, RENEWAL_ARGUMENTS, "renewal", deadline);
+				try {
+					let ended = false;
+					run.child.once("close", () => {
+						ended = true;
+					});
+					run.child.stdout.resume();
+					run.child.stderr.resume();
+					run.child.stdin.end();
+					while (!ended && (await this.#stillDue(root))) await pause(POLL_MS, deadline);
+				} finally {
+					await run.close();
+				}
+			},
+			RENEWAL_MS,
+		);
+	}
+
+	async #stillDue(root: string): Promise<boolean> {
+		const credentials = await claudeLoginFile(join(root, "claude", ".credentials.json")).catch(() => undefined);
+		try {
+			return !credentials || claudeLoginTokenIsDue(credentials);
+		} finally {
+			credentials?.fill(0);
+		}
 	}
 
 	async #usage(root: string, signal: AbortSignal): Promise<ClaudeLoginUsage | null> {

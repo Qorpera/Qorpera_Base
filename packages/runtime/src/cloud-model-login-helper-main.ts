@@ -220,7 +220,8 @@ export async function runModelLoginHelperMain(environment: NodeJS.ProcessEnv = p
 		...(claudeReads
 			? {
 					claude: {
-						checkClaudeLogin: (files, signal) => checkClaudeLogin({ driver, temporaryRoot }, files, signal),
+						checkClaudeLogin: (files, signal) =>
+							checkClaudeLogin({ driver, renewal: claudeReads, temporaryRoot }, files, signal),
 					},
 					claudeReads,
 				}
