@@ -446,10 +446,10 @@ export const threadExample = {
 	qorpera_take_back_standing_word: {
 		args: { p_word_id: id(20) },
 		answer: {
-				...standingWord,
-				takenBack: { by: "Dana", at: "2027-01-02T09:00:00.000Z", left: false },
-				mayTakeBack: false,
-			},
+			...standingWord,
+			takenBack: { by: "Dana", at: "2027-01-02T09:00:00.000Z", left: false },
+			mayTakeBack: false,
+		},
 	},
 	qorpera_read_standing_words: {
 		args: { p_profile_id: profile },
