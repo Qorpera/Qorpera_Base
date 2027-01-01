@@ -180,9 +180,9 @@ describe("shell presentation lifecycle", () => {
 		const cap = String(Math.floor(window.innerWidth * 0.44));
 		const press = (key: string) => rail.el.dispatchEvent(new KeyboardEvent("keydown", { key }));
 		expect(rail.el.getAttribute("aria-valuemax")).toBe(cap);
-		expect(rail.el.getAttribute("aria-valuenow")).toBe("365");
+		expect(rail.el.getAttribute("aria-valuenow")).toBe("280");
 		press("ArrowRight");
-		expect(rail.el.getAttribute("aria-valuenow")).toBe("381");
+		expect(rail.el.getAttribute("aria-valuenow")).toBe("296");
 		press("End");
 		press("ArrowRight");
 		expect(rail.el.getAttribute("aria-valuenow")).toBe(cap);
@@ -221,18 +221,18 @@ describe("shell presentation lifecycle", () => {
 		vi.stubGlobal("innerWidth", 800);
 		window.dispatchEvent(new Event("resize"));
 		rail.el.dispatchEvent(new MouseEvent("dblclick"));
-		expect(rail.el.getAttribute("aria-valuenow")).toBe("352");
+		expect(rail.el.getAttribute("aria-valuenow")).toBe("280");
 		expect(localStorage.getItem("qorpera.web.rail-width.v6")).toBeNull();
 		vi.stubGlobal("innerWidth", 1280);
 		window.dispatchEvent(new Event("resize"));
-		expect(rail.el.getAttribute("aria-valuenow")).toBe("365");
+		expect(rail.el.getAttribute("aria-valuenow")).toBe("280");
 		vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
 			throw new Error("Blocked");
 		});
 		rail.el.dispatchEvent(new KeyboardEvent("keydown", { key: "Home" }));
 		expect(frame.classList.contains("rail-compact")).toBe(true);
 		rail.el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter" }));
-		expect(rail.el.getAttribute("aria-valuenow")).toBe("365");
+		expect(rail.el.getAttribute("aria-valuenow")).toBe("280");
 	});
 	it("starts every member once from the new default and keeps any width chosen since", () => {
 		const shown = () => {
@@ -246,7 +246,7 @@ describe("shell presentation lifecycle", () => {
 		localStorage.setItem("qorpera.web.rail-width.v3", "410");
 		localStorage.setItem("qorpera.web.rail-width.v4", "304");
 		localStorage.setItem("qorpera.web.rail-width.v5", "304");
-		expect(shown()).toBe("365");
+		expect(shown()).toBe("280");
 		localStorage.setItem("qorpera.web.rail-width.v6", "304");
 		expect(shown()).toBe("304");
 	});
