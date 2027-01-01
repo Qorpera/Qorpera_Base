@@ -97,6 +97,7 @@ beforeEach(() => {
 	stubFigureMotion();
 	localStorage.clear();
 	localStorage.setItem("qorpera.web.time-zone", "UTC");
+	Element.prototype.scrollIntoView = vi.fn();
 	vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
 	vi.stubGlobal(
 		"ResizeObserver",

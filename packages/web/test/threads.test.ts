@@ -99,6 +99,7 @@ beforeEach(() => {
 	localStorage.clear();
 	localStorage.setItem("qorpera.web.time-zone", "UTC");
 	setLanguagePreference("en");
+	Element.prototype.scrollIntoView = vi.fn();
 	vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
 });
 afterEach(() => {
@@ -764,6 +765,27 @@ describe("what needs a person", () => {
 		]);
 	});
 
+	it("leaves the room an answered card no longer fills free below it, so the next card stays where it is", async () => {
+		let height = 620;
+		const freeWhenMeasured: string[] = [];
+		vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function (this: HTMLElement) {
+			freeWhenMeasured.push(this.style.getPropertyValue("--thread-yes-free"));
+			return height;
+		});
+		const { client, surfaces } = await opened(page({ handIns: [SITE, APP] }));
+		const free = () => all(".thread-yes").map((card) => card.style.getPropertyValue("--thread-yes-free"));
+		expect(free()).toEqual(["0px", "0px"]);
+		client.page.mockResolvedValueOnce(page({ handIns: [SITE, APP] }));
+		client.page.mockResolvedValue(page({ handIns: [APP, { ...SITE, state: "landing", mayDecide: false }] }));
+		surfaces.answerShownWork.mockImplementation(async () => {
+			height = 500;
+			return {} as never;
+		});
+		await press("Yes, put it live", ".thread-yes:nth-of-type(1)");
+		expect(free()).toEqual(["120px", "0px"]);
+		expect(freeWhenMeasured).toContain("620px");
+	});
+
 	it("opens the version in full size and closes it with Escape", async () => {
 		await opened(page({ handIns: [SITE] }));
 		await press("Open it in full size");
@@ -886,6 +908,7 @@ describe("what needs a person", () => {
 		client.page.mockResolvedValue(page({ handIns: [{ ...several, state: "dropped", mayDecide: false }] }));
 		await press("Say no to the rest");
 		expect(client.refuse).toHaveBeenCalledExactlyOnceWith(SITE.handInId, ["1".repeat(40)], "No map");
+		expect(document.querySelector(".thread-yes-covers")).toBeNull();
 		expect(text(".thread-yes-told")).toBe("You said no 10:00 AM. It has been told. This may come back: Prices.");
 		expect(surfaces.answerShownWork).not.toHaveBeenCalled();
 	});

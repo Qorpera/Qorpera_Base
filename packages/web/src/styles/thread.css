@@ -94,6 +94,7 @@
 .thread-yes-told.is-good { color: var(--success, #00795a); }
 :root[data-theme="dark"] .thread-yes-told.is-good { color: #3fcb97; }
 .thread-yes { align-content: start; }
+.thread-yes.is-receipt { margin-bottom: calc(16px + var(--thread-yes-free, 0px)); }
 .thread-yes-caption { flex: 1 1 100%; color: var(--text-muted); font-size: 12.5px; line-height: 17px; }
 .thread-yes-sides { display: inline-flex; padding: 2px; border-radius: 999px; background: var(--hover); }
 .thread-yes-sides button, .thread-yes-whole { padding: 4px 11px; border: 0; border-radius: 999px; background: none; color: var(--text-muted); font: inherit; font-size: 12.5px; font-weight: 600; line-height: 18px; }
@@ -105,7 +106,8 @@
 .thread-yes-picture.is-whole > .thread-yes-picture-bar { padding: 10px 16px calc(10px + env(safe-area-inset-bottom)); border-top: 1px solid var(--border); }
 .thread-no { display: grid; gap: 9px; }
 .thread-no ul { display: grid; gap: 7px; margin: 0; padding: 0; list-style: none; }
-.thread-no li { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 12px; }
+.thread-no li { display: grid; justify-items: start; gap: 2px; }
+.thread-page .thread-no input { flex: none; width: 18px; height: 18px; min-height: 0; margin: 0; }
 .thread-no label { display: inline-flex; flex-direction: row; align-items: center; gap: 7px; font-size: 13px; font-weight: 500; }
 .thread-no-label { font-size: 13px; font-weight: 600; }
 .thread-page .thread-no-why { padding: 9px 12px; border: 1px solid var(--border-strong); border-radius: 12px; background: var(--bg); color: var(--text); font: inherit; resize: vertical; }

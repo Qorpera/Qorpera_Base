@@ -24,6 +24,7 @@ export class YesCard {
 	#side: Side = "next";
 	#whole = false;
 	#writing: "no" | "change" | undefined;
+	#answeredAt = 0;
 
 	constructor() {
 		const pane = (): Pane => ({
@@ -47,9 +48,8 @@ export class YesCard {
 	}
 
 	update(ask: AskedYes): void {
-		// WHY: the next card must not slide under the finger, so an answered card keeps the height it was answered at.
-		if (ask.busy && !ask.receipt && this.el.offsetHeight) this.el.style.minHeight = `${this.el.offsetHeight}px`;
-		else if (!ask.busy && !ask.receipt) this.el.style.removeProperty("min-height");
+		if (!ask.receipt) this.#answeredAt = ask.busy ? this.el.offsetHeight : 0;
+		this.#leaveFree(ask.receipt ? this.#answeredAt : 0);
 		this.#ask = ask;
 		if (ask.receipt) this.#writing = undefined;
 		const label = ask.receipt?.says ?? ask.asks;
@@ -58,6 +58,12 @@ export class YesCard {
 		this.#drawHead(ask);
 		this.#drawPicture(ask);
 		this.#drawRest(ask);
+		if (ask.receipt) this.#leaveFree(Math.max(0, this.#answeredAt - this.el.offsetHeight));
+	}
+
+	// WHY: the next card must not slide under the finger, and a page that is shorter for a moment would jump.
+	#leaveFree(free: number): void {
+		this.el.style.setProperty("--thread-yes-free", `${free}px`);
 	}
 
 	#again(): void {
@@ -91,7 +97,7 @@ export class YesCard {
 					)
 				: h("h3", null, asks),
 			receipt?.note ? h("p", { class: "thread-yes-note", role: "status" }, receipt.note) : null,
-			covers ? h("p", { class: "thread-yes-covers" }, covers) : null,
+			covers && !receipt ? h("p", { class: "thread-yes-covers" }, covers) : null,
 			...changes.map((change) =>
 				h(
 					"p",
@@ -194,8 +200,10 @@ export class YesCard {
 		const before = this.#writing;
 		this.#writing = what;
 		this.#again();
-		if (what) this.#why.focus();
-		else this.#rest.querySelector<HTMLElement>(`[data-opens="${before}"]`)?.focus({ preventScroll: true });
+		if (what) {
+			this.#why.focus({ preventScroll: true });
+			this.#rest.scrollIntoView({ block: "nearest" });
+		} else this.#rest.querySelector<HTMLElement>(`[data-opens="${before}"]`)?.focus({ preventScroll: true });
 	}
 
 	#drawRest(ask: AskedYes): void {
