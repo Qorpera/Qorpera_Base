@@ -1069,7 +1069,9 @@ pinned Claude Code 2.1.358 does, against a stub) and `year-key-isolated.sh` (Qor
 - **Its end.** The card shows the day. The notice `claude_login_ends` comes 30 and 7 days before. On the day the login asks
   for a new sign-in, and its work waits seven days as for any login.
 - **Refused.** The first refusal by Claude is told at once, erases nothing, and holds new work for 30 minutes. An answer
-  from Claude takes it back. Refused again by a run that began after those 30 minutes, the login asks for a new sign-in.
+  from Claude takes it back. Refused again by a run that began after those 30 minutes and within three
+  days, the login asks for a new sign-in. A run that was at work when the key took its login's place keeps the old login, and
+  counts neither for nor against the key.
 - **Signing out** erases Qorpera's copy. Anthropic still takes the key until it ends; the member ends it there at
   `claude.ai/settings/claude-code`. The same holds for a key replaced by a new one.
 - **The test with a real key (once, by the member whose account it is).** On a computer with Claude Code: `claude

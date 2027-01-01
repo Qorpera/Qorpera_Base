@@ -67,7 +67,8 @@ begin
 	where login.id = p_login_id and login.valid_until is not null and login.status = 'active' and login.created_at <= p_began_at
 	for no key update skip locked;
 	if v_login.id is null then return; end if;
-	if v_login.refused_at is null then
+	-- WHY: a good run takes a refusal back only when it told of the plan's use, so an old refusal must not count for ever.
+	if v_login.refused_at is null or v_login.refused_at <= v_now - interval '3 days' then
 		update public.qorpera_claude_logins set refused_version = version, refused_at = v_now where id = v_login.id;
 	elsif p_began_at >= v_login.refused_at + interval '30 minutes' then
 		update public.qorpera_claude_logins set status = 'needs_sign_in', needs_sign_in_at = v_now, key_id = null,
@@ -213,7 +214,7 @@ $b$],
 			$a$v_resets := p_reset_kind is null and ($a$, $b$v_resets := p_reset_kind is null and v_login.valid_until is null and ($b$],
 		array['public.qorpera_claude_login_listed(public.qorpera_claude_logins)',
 			$a$		'status', p_login.status,$a$,
-			$b$		'status', case when p_login.valid_until is not null and p_login.refused_at is not null then 'needs_sign_in' else p_login.status end,$b$],
+			$b$		'status', case when p_login.valid_until is not null and p_login.refused_at > statement_timestamp() - interval '3 days' then 'needs_sign_in' else p_login.status end,$b$],
 		array['public.qorpera_claude_login_listed(public.qorpera_claude_logins)',
 			$a$'lastReset', p_login.last_reset, 'kind', p_login.kind)$a$,
 			$b$'lastReset', p_login.last_reset, 'kind', p_login.kind)
@@ -229,6 +230,14 @@ $b$],
 			$b$		perform public.qorpera_note_model_login_pass_refused(v_lease.credential_capsule_id, v_lease.created_at);
 		perform public.qorpera_note_claude_year_key_refused((select link.login_id from public.qorpera_claude_login_links as link
 			where link.credential_capsule_id = v_lease.credential_capsule_id), v_lease.created_at);$b$],
+		-- WHY: a run at work when its login was replaced keeps the old login, and its readings say nothing of the key.
+		array['public.qorpera_record_claude_run_usage(jsonb,jsonb)',
+			$a$		and claude.owner_user_id = v_owner
+$a$,
+			$b$		and claude.owner_user_id = v_owner
+		and (claude.valid_until is null or exists (select 1 from public.qorpera_native_provider_connection_leases as lease
+			where lease.id = public.qorpera_run_binding_id(p_binding, 'leaseId') and lease.created_at >= claude.created_at))
+$b$],
 		array['public.qorpera_claude_worker_fall_back(jsonb,text,jsonb)',
 			$a$	perform public.qorpera_assert_wake_work_allowed(v_run.id);$a$,
 			$b$	if p_reason = 'signed_out' then

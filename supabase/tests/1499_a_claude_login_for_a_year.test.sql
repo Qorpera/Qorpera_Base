@@ -45,6 +45,12 @@ create function pg_temp.yk_week(p_used numeric, p_reset timestamptz, p_at timest
 		jsonb_build_array(jsonb_build_object('id', 'seven_day', 'label', 'Weekly', 'usedPercent', p_used, 'resetAt',
 			to_char(p_reset at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'))))
 $$;
+create function pg_temp.yk_on_key(p_binding jsonb) returns void language plpgsql as $$
+begin
+	set local session_replication_role = replica;
+	update public.qorpera_native_provider_connection_leases set created_at = clock_timestamp() where id = (p_binding ->> 'leaseId')::uuid;
+	set local session_replication_role = origin;
+end $$;
 create function pg_temp.yk_taken() returns jsonb language plpgsql as $$
 declare v jsonb := '[]';
 begin
@@ -158,7 +164,14 @@ rollback to savepoint yk_year;
 do $$
 declare v_binding jsonb := pg_temp.lim('bob')::jsonb; v_login uuid := pg_temp.lim('year')::uuid;
 	v_reset timestamptz := ((pg_temp.lim_login(v_login)).usage #>> '{windows,0,resetAt}')::timestamptz; v jsonb; v_case record;
+	v_usage jsonb := (pg_temp.lim_login(v_login)).usage;
 begin
+	perform public.qorpera_note_claude_year_key_refused(v_login, clock_timestamp());
+	v := public.qorpera_record_claude_run_usage(v_binding, pg_temp.yk_week(12, v_reset + interval '2 days'));
+	perform pg_temp.base_assert(v -> 'recorded' = 'false' and (pg_temp.lim_login(v_login)).usage = v_usage
+		and (pg_temp.lim_login(v_login)).refused_at is not null and not (pg_temp.yk_listed(v_login) ->> 'otherAccount')::boolean,
+		'what a run still on the old login reads is neither the key''s first reading nor an answer to it: ' || v::text);
+	perform pg_temp.yk_on_key(v_binding);
 	for v_case in select * from (values
 		('the same week, a little more used', 43, v_reset, false),
 		('the week after', 2, v_reset + interval '7 days', false),
@@ -209,6 +222,11 @@ begin
 	perform public.qorpera_note_claude_year_key_refused(v_login, clock_timestamp());
 	perform public.qorpera_note_claude_year_key_refused(v_login, clock_timestamp() + interval '5 minutes');
 	perform pg_temp.base_assert((pg_temp.lim_login(v_login)).status = 'active', 'a second refusal within half an hour is the same one');
+	update public.qorpera_claude_logins set refused_at = clock_timestamp() - interval '73 hours' where id = v_login;
+	perform pg_temp.base_assert(pg_temp.yk_listed(v_login) ->> 'status' = 'active', 'a refusal nobody has met again for three days is not shown');
+	perform public.qorpera_note_claude_year_key_refused(v_login, clock_timestamp());
+	perform pg_temp.base_assert((pg_temp.lim_login(v_login)).status = 'active'
+		and (pg_temp.lim_login(v_login)).refused_at > clock_timestamp() - interval '1 minute', 'and the next one is a first one again');
 	perform public.qorpera_note_claude_year_key_refused(v_login, clock_timestamp() + interval '31 minutes');
 	perform pg_temp.base_assert((pg_temp.lim_login(v_login)).status = 'needs_sign_in' and (pg_temp.lim_login(v_login)).encrypted_envelope is null,
 		'refused again after that, it asks for a new sign-in');
