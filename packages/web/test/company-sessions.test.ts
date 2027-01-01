@@ -291,7 +291,7 @@ describe("the last 24 hours", () => {
 		const at = back(20);
 		expect(note([wentLive({ changes: 1, yours: 1, yoursAt: at })])).toMatch(/^1 change, you said yes \d/);
 		expect(note([wentLive({ changes: 2, yours: 1, yoursAt: at })])).toMatch(
-			/^2 changes, you said yes to 1 of them, last /,
+			/^2 changes, you said yes to 1 of them \S/,
 		);
 		expect(note([wentLive({ changes: 2, yours: 0, yesBy: names.me })])).toBe("2 changes");
 		expect(note([wentLive({ changes: 3, yours: 1, yoursAt: null, withoutYes: 1 })])).toBe(

@@ -432,7 +432,9 @@ export function dayWords(
 							? t("you said yes {time}", { time })
 							: t("you said yes")
 						: time
-							? t("you said yes to {count} of them, last {time}", { count: yours, time })
+							? yours === 1
+								? t("you said yes to 1 of them {time}", { time })
+								: t("you said yes to {count} of them, last {time}", { count: yours, time })
 							: t("you said yes to {count} of them", { count: yours }),
 			]
 				.filter(Boolean)

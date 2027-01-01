@@ -367,4 +367,5 @@ export const THREADS: Readonly<Record<string, string>> = {
 		"{name} er ikke i virksomheden længere, så det gælder ikke mere.",
 	"The version that answered it has had its yes or no already.":
 		"Den version, der svarede på det, har allerede fået sit ja eller nej.",
+	"you said yes to 1 of them {time}": "du sagde ja til 1 af dem {time}",
 };
