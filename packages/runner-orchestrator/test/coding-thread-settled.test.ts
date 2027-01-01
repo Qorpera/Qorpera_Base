@@ -107,6 +107,8 @@ describe("a no that sticks", { timeout: 120_000 }, () => {
 		await one.commit("website", "index.html", "one\nII\nthree\n");
 		await elsewhere("index.html", "one\n2\nthree\n");
 		await expect(one.git("website", "merge", "--no-edit", "main")).rejects.toThrow();
+		expect(await again(one, dropped(no))).toMatchObject({ stillHolds: expect.any(String) });
+		expect(await one.git("website", "diff", "--name-only", "--diff-filter=U")).toBe("index.html");
 		await one.write("website", "index.html", "one\n2 and II\nthree\n");
 		await one.git("website", "add", "index.html");
 		await one.git("website", "commit", "--quiet", "--no-edit");
@@ -142,12 +144,20 @@ describe("a no that sticks", { timeout: 120_000 }, () => {
 		await one.write("website", "half.txt", "half a thought\n");
 		const out = await again(one, dropped(no));
 		expect(out.headSha).toBe(no);
-		expect(out.stillHolds).toContain("Uncommitted work lies in the checkout");
+		expect(out.stillHolds).toContain(
+			"lies in the checkout, so nothing was moved: finish it, commit it or remove it first",
+		);
 		const [unsaved] = await one.checkOut([{ ...website, settled: dropped(no) }], async () => false);
 		expect(unsaved).toMatchObject({ stillHolds: expect.stringContaining("could not be moved just now") });
 		expect(await one.read("website", "half.txt")).toBe("half a thought\n");
 		await one.git("website", "add", "half.txt");
 		await one.git("website", "commit", "--quiet", "-m", "Half");
+		await elsewhere("far.txt", "far\n");
+		await one.git("website", "merge", "--quiet", "--no-commit", "--no-ff", "main");
+		expect(await again(one, dropped(no))).toMatchObject({
+			stillHolds: expect.stringContaining("a merge or rebase that isn't finished"),
+		});
+		await one.git("website", "merge", "--abort");
 		const clean = await again(one, dropped(no));
 		expect(clean.stillHolds).toBeNull();
 		expect(await beyondMain(clean.headSha)).toEqual(["half.txt"]);
@@ -380,6 +390,53 @@ describe("landed and refused work on one branch", { timeout: 120_000 }, () => {
 			const out = await again(one, settled);
 			expect(out.stillHolds, way).toBeNull();
 			expect(await beyondMain(out.headSha), way).toEqual([`${way}-kept.txt`]);
+		}
+	});
+
+	it("gives what two hand-ins share to the one that landed, whichever was made first", async () => {
+		for (const [older, newer] of [
+			["no", "yes"],
+			["yes", "no"],
+		] as const) {
+			const one = await begin();
+			const at = async (file: string, date: string) => {
+				await one.write("website", file, `${file}\n`);
+				await one.git("website", "add", file);
+				await exec("/usr/bin/git", ["commit", "--quiet", "-m", file], {
+					cwd: one.at("website"),
+					env: {
+						PATH: "/usr/bin:/bin",
+						HOME: world.root,
+						...codingFolderGitEnvironment(one.workerId),
+						GIT_AUTHOR_DATE: date,
+						GIT_COMMITTER_DATE: date,
+					},
+				});
+				return await one.git("website", "rev-parse", "HEAD");
+			};
+			const from = await one.git("website", "rev-parse", "HEAD");
+			const shared = await at(`${older}-shared.txt`, "2030-01-01T00:00:00Z");
+			const heads = { [older]: await at(`${older}-older.txt`, "2030-01-02T00:00:00Z"), [newer]: "" };
+			await one.git("website", "reset", "--quiet", "--hard", shared);
+			heads[newer] = await at(`${older}-newer.txt`, "2030-01-03T00:00:00Z");
+			const { yes, no } = heads as { yes: string; no: string };
+			await one.git("website", "reset", "--quiet", "--hard", yes);
+			await world.land("website", from, yes);
+			const head = await one.commit("website", `${older}-mine.txt`, "mine\n");
+			for (const settled of [
+				[...landed(yes), ...dropped(no)],
+				[...dropped(no), ...landed(yes)],
+			])
+				expect(await one.handIn("website", head, settled), older).toMatchObject({
+					outcome: "staged",
+					parentSha: yes,
+					affectedPaths: [`${older}-mine.txt`],
+				});
+			await one.git("website", "merge", "--quiet", "--no-edit", no);
+			const both = await one.git("website", "rev-parse", "HEAD");
+			expect(await one.handIn("website", both, [...landed(yes), ...dropped(no)]), older).toMatchObject({
+				outcome: "refused",
+			});
 		}
 	});
 

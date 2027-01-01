@@ -314,28 +314,43 @@ interface SettledOwner {
 }
 
 // WHY: a commit belongs to the innermost settled hand-in that holds it. Work that landed stays landed when something on
-// top of it is dropped, and work that was taken back stays so when something on top of it has landed.
+// top of it or beside it is dropped, and work that was taken back stays so when something on top of it has landed.
 function ownersOf(commits: readonly OwnCommit[], settled: readonly ThreadSettled[]): ReadonlyMap<string, SettledOwner> {
 	const bySha = new Map(commits.map((one) => [one.sha, one]));
+	const down = (head: string, goesOn: (sha: string) => boolean): ReadonlySet<string> => {
+		const seen = new Set<string>();
+		for (const next = [head]; next.length; ) {
+			const one = bySha.get(next.pop() as string);
+			if (!one || seen.has(one.sha)) continue;
+			seen.add(one.sha);
+			if (goesOn(one.sha)) next.push(...one.parents);
+		}
+		return seen;
+	};
 	const heads = new Map<string, SettledOwner>();
 	for (const { headSha, state } of settled)
 		if (!heads.has(headSha)) heads.set(headSha, { headSha, refused: state !== "landed", below: null });
 	const owners = new Map<string, SettledOwner>();
 	for (const { sha } of [...commits].reverse()) {
 		const head = heads.get(sha);
-		if (!head) continue;
-		for (const next = [sha]; next.length; ) {
-			const at = next.pop() as string;
-			const one = bySha.get(at);
-			if (!one) continue;
-			const owner = owners.get(at);
-			if (owner && owner !== head) head.below ??= owner.headSha;
-			if (owner) continue;
-			owners.set(at, head);
-			next.push(...one.parents);
+		if (head) for (const one of down(sha, (at) => !owners.has(at))) if (!owners.has(one)) owners.set(one, head);
+	}
+	for (const head of heads.values()) {
+		if (head.refused) continue;
+		const inside = down(head.headSha, () => true);
+		for (const sha of inside) {
+			const owner = owners.get(sha);
+			if (owner?.refused && !inside.has(owner.headSha)) owners.set(sha, head);
 		}
 	}
-	for (const head of heads.values()) if (!owners.has(head.headSha)) owners.set(head.headSha, head);
+	for (const head of heads.values()) {
+		if (!owners.has(head.headSha)) owners.set(head.headSha, head);
+		down(head.headSha, (sha) => {
+			if (owners.get(sha) === head) return true;
+			head.below ??= sha;
+			return false;
+		});
+	}
 	return owners;
 }
 
@@ -564,7 +579,7 @@ async function stand(
 	if (moved.status !== "clean")
 		return stays(
 			moved.status === "deferred" && moved.reason === "worktree_dirty"
-				? "Uncommitted work lies in the checkout, so nothing was moved: commit it or remove it first. "
+				? "Uncommitted work, or a merge or rebase that isn't finished, lies in the checkout, so nothing was moved: finish it, commit it or remove it first. "
 				: notNow,
 		);
 	if (moved.worktreeSynced === false)
