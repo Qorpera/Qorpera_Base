@@ -34,6 +34,7 @@ insert into api_function_allowlist(signature, anon, authenticated, reason) value
 	('public.qorpera_take_back_standing_word(uuid)', false, true, 'member: qorpera_assert_surface_member(profile of the word, true) and who said it, the payer of its threads, an owner or an admin (20261001524600)'),
 	('public.qorpera_read_standing_words(uuid)', false, true, 'member: qorpera_assert_surface_member(p_profile_id, false) (20261001524600)'),
 	('public.qorpera_correct_standing_word(uuid,uuid,text)', false, true, 'member: qorpera_assert_surface_member(profile of the word, true), and who may take it back (20261001533000)'),
+	('public.qorpera_read_agents_use(uuid)', false, true, 'member: qorpera_assert_surface_member(p_profile_id, false) (20261001537000)'),
 	('public.qorpera_read_thing_history(uuid)', false, true, 'member: qorpera_assert_surface_member(profile of the thing, false) (20261001533000)'),
 	('public.qorpera_send_letter_corrected(uuid,uuid,text,text,uuid,bigint)', false, true, 'member: qorpera_answer_action_review decides who may answer, qorpera_send_member_mail who may send (20261001533000)'),
 	('public.qorpera_answer_failed_letter(uuid,uuid,boolean,boolean)', false, true, 'member: qorpera_failed_letter_waits_for(the letter, auth.uid()), and qorpera_send_member_mail who may send (20261001533000)'),
