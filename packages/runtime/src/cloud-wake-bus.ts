@@ -18,6 +18,7 @@ import {
 	CLOUD_SURFACE_ESCALATION_WAKE_SCHEMA,
 	isValidSurfaceEscalationWakePayload,
 } from "./cloud-surface-escalation-wake.ts";
+import { parseThreadWake } from "./cloud-thread-calls.ts";
 
 export const CLOUD_WAKE_SCHEMA = "qorpera.wake-envelope/v1";
 export const CLOUD_WAKE_POLICY_SCHEMA = "qorpera.wake-policy/v1";
@@ -645,6 +646,7 @@ export function parseCloudWakeEnvelope(value: unknown, identity: CloudNativeTool
 		const claudeNamed = !!payloadBody && typeof payloadBody === "object" && Object.hasOwn(payloadBody, "claude");
 		const surfaceSessionNamed =
 			!!payloadBody && typeof payloadBody === "object" && Object.hasOwn(payloadBody, "surfaceSession");
+		const threadNamed = !!payloadBody && typeof payloadBody === "object" && Object.hasOwn(payloadBody, "thread");
 		const work = closed(payloadBody, [
 			"schema",
 			"workerId",
@@ -664,6 +666,7 @@ export function parseCloudWakeEnvelope(value: unknown, identity: CloudNativeTool
 				: []),
 			...(claudeNamed ? ["claude"] : []),
 			...(surfaceSessionNamed ? ["surfaceSession"] : []),
+			...(threadNamed ? ["thread"] : []),
 		]);
 		const dispatch = closed(work.dispatch, [
 			"goal",
@@ -690,10 +693,15 @@ export function parseCloudWakeEnvelope(value: unknown, identity: CloudNativeTool
 			)
 				throw new Error("Invalid worker dispatch wake");
 		}
-		const surfaceCodingRoot = coding && surfaceSessionNamed;
+		if (threadNamed) {
+			if (!coding || surfaceSessionNamed || work.harness !== "claude-code")
+				throw new Error("Invalid worker dispatch wake");
+			parseThreadWake(work.thread);
+		}
+		const rootCoding = coding && (surfaceSessionNamed || threadNamed);
 		const claudeWork =
 			harnessNamed || (coding && (work.coding as { harness?: unknown } | null)?.harness === "claude-code");
-		const validParent = surfaceCodingRoot
+		const validParent = rootCoding
 			? parentRunId === null && work.parentRunId === null
 			: parentRunId !== null &&
 				uuidKey(parentRunId) !== uuidKey(identity.runId) &&

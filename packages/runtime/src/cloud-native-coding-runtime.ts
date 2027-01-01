@@ -494,7 +494,7 @@ function codingObject(value: unknown, label = "Invalid coding turn authority"): 
 
 export const CLOUD_CODING_TURN_READ_BUDGET_MS = 30_000;
 
-async function codingTurnRead<T>(read: (signal: AbortSignal) => Promise<T>, signal: AbortSignal): Promise<T> {
+export async function codingTurnRead<T>(read: (signal: AbortSignal) => Promise<T>, signal: AbortSignal): Promise<T> {
 	const by = performance.now() + CLOUD_CODING_TURN_READ_BUDGET_MS;
 	let last: unknown;
 	for (let attempt = 0; ; attempt += 1) {
@@ -769,6 +769,49 @@ export function parseCloudCodingTurnContext(
 		machine: { newDisk: machine.newDisk },
 		secretNames,
 	};
+}
+
+export async function admitCodingExecution(options: {
+	readonly control: Pick<CloudCodingNativeControl, "call">;
+	readonly binding: CloudNativeToolBinding;
+	readonly identity: CloudNativeToolIdentity;
+	readonly binarySha256: string;
+	readonly specification: JsonValue;
+	readonly context: string;
+	readonly signal: AbortSignal;
+}): Promise<void> {
+	const { binding, identity, binarySha256 } = options;
+	const text = cloudToolJsonText(options.specification, CLOUD_NATIVE_TOOL_CATALOG_BYTES);
+	const contextSha256 = createHash("sha256").update(options.context).digest("hex");
+	const contextBytes = Buffer.byteLength(options.context);
+	const started = await options.control.call(
+		"qorpera_begin_native_coding_execution",
+		{
+			p_binding: binding,
+			p_binary_sha256: binarySha256,
+			p_runtime_bundle_sha256: identity.runtimeBundleSha256,
+			p_reasoning_policy_sha256: identity.reasoningPolicySha256,
+			p_tool_catalog_text: text,
+			p_context_sha256: contextSha256,
+			p_context_bytes: contextBytes,
+		},
+		options.signal,
+	);
+	const expected = {
+		schema: "qorpera.native-company-execution-start/v1",
+		runId: binding.runId,
+		jobId: binding.jobId,
+		leaseId: binding.leaseId,
+		binarySha256,
+		runtimeBundleSha256: identity.runtimeBundleSha256,
+		reasoningEffort: identity.reasoningEffort,
+		reasoningPolicySha256: identity.reasoningPolicySha256,
+		toolCatalogSha256: createHash("sha256").update(text).digest("hex"),
+		contextSha256,
+		contextBytes,
+	};
+	if (cloudToolJsonText(started) !== cloudToolJsonText(expected))
+		throw new Error("CODING_EXECUTION_ADMISSION_UNCONFIRMED");
 }
 
 export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
@@ -1063,7 +1106,6 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 			}
 			if (Buffer.byteLength(effectivePrompt) > promptBytes) throw new Error("CODING_TURN_CONTEXT_TOO_LARGE");
 		}
-		const effectiveContextSha256 = createHash("sha256").update(effectivePrompt).digest("hex");
 		let submitted = false;
 		let subagentManager: CloudSubagentManager | undefined;
 		const assertContext = async (checked: AbortSignal): Promise<void> => {
@@ -1417,37 +1459,16 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 					}
 				: {}),
 		};
-		const beginExecution = async (specification: JsonValue, checked: AbortSignal): Promise<void> => {
-			const text = cloudToolJsonText(specification, CLOUD_NATIVE_TOOL_CATALOG_BYTES);
-			const started = await this.#control.call(
-				"qorpera_begin_native_coding_execution",
-				{
-					p_binding: binding,
-					p_binary_sha256: this.#binarySha256,
-					p_runtime_bundle_sha256: initial.identity.runtimeBundleSha256,
-					p_reasoning_policy_sha256: initial.identity.reasoningPolicySha256,
-					p_tool_catalog_text: text,
-					p_context_sha256: effectiveContextSha256,
-					p_context_bytes: Buffer.byteLength(effectivePrompt),
-				},
-				checked,
-			);
-			const expected = {
-				schema: "qorpera.native-company-execution-start/v1",
-				runId: binding.runId,
-				jobId: binding.jobId,
-				leaseId: binding.leaseId,
+		const beginExecution = (specification: JsonValue, checked: AbortSignal): Promise<void> =>
+			admitCodingExecution({
+				control: this.#control,
+				binding,
+				identity: initial.identity,
 				binarySha256: this.#binarySha256,
-				runtimeBundleSha256: initial.identity.runtimeBundleSha256,
-				reasoningEffort: initial.identity.reasoningEffort,
-				reasoningPolicySha256: initial.identity.reasoningPolicySha256,
-				toolCatalogSha256: createHash("sha256").update(text).digest("hex"),
-				contextSha256: effectiveContextSha256,
-				contextBytes: Buffer.byteLength(effectivePrompt),
-			};
-			if (cloudToolJsonText(started) !== cloudToolJsonText(expected))
-				throw new Error("CODING_EXECUTION_ADMISSION_UNCONFIRMED");
-		};
+				specification,
+				context: effectivePrompt,
+				signal: checked,
+			});
 		const repositoryArea = initial.repository
 			? `code/${initial.repository.owner.toLowerCase()}/${initial.repository.name.toLowerCase()}`
 			: undefined;

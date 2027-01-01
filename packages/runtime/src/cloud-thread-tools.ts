@@ -1,0 +1,309 @@
+import { createHash } from "node:crypto";
+import {
+	type JsonValue,
+	parseBoundedText,
+	parseClosedRecord,
+	parseInteger,
+	THREAD_GOAL_CALLS,
+	THREAD_LIMITS,
+	type ThreadFoundFalse,
+	type ThreadGoalCall,
+	type ThreadRefused,
+	type ThreadThing,
+	type ThreadTool,
+	type ThreadTurn,
+} from "@qorpera/contracts";
+import type { PageCheckReport } from "./cloud-coding-page-check.ts";
+import {
+	type CloudNativeTool,
+	CloudToolArgumentRefusal,
+	type CloudToolContent,
+	type CloudToolContext,
+	CloudToolRefusal,
+} from "./cloud-native-tool-boundary.ts";
+import type { CloudThreadCalls } from "./cloud-thread-calls.ts";
+
+export interface ThreadGoalWords {
+	sign: string | null;
+	called: ThreadGoalCall | null;
+	calledWhy: string | null;
+}
+
+const said = (value: string): CloudToolContent => ({ kind: "text", value });
+const line = (maxLength: number, description: string) => ({ type: "string", minLength: 1, maxLength, description });
+const keyOf = (name: string, context: CloudToolContext): string =>
+	`${name}-${createHash("sha256").update(context.callId).digest("hex").slice(0, 32)}`;
+
+function taken<Answer extends object>(answer: Answer | ThreadRefused): Answer {
+	if ("refused" in answer) throw new CloudToolRefusal(answer.says);
+	return answer;
+}
+
+function threadTool(options: {
+	readonly name: ThreadTool;
+	readonly description: string;
+	readonly required: readonly string[];
+	readonly properties: Record<string, JsonValue>;
+	readonly parse: (input: Record<string, unknown>) => Record<string, JsonValue>;
+	readonly execute: (input: Record<string, JsonValue>, context: CloudToolContext) => Promise<CloudToolContent>;
+}): CloudNativeTool {
+	const { name, properties } = options;
+	const parseArguments = (value: JsonValue): JsonValue => {
+		try {
+			return options.parse(parseClosedRecord(value, name, [], Object.keys(properties)));
+		} catch (error) {
+			throw new CloudToolArgumentRefusal(error instanceof Error ? error.message : `${name} is invalid`);
+		}
+	};
+	return {
+		name,
+		source: "worker",
+		description: options.description,
+		inputSchema: { type: "object", additionalProperties: false, required: [...options.required], properties },
+		parseArguments,
+		execute: (value, context) => options.execute(parseArguments(value) as Record<string, JsonValue>, context),
+	};
+}
+
+function pageWords(report: PageCheckReport): string | null {
+	if (report.state === "uncommitted")
+		return [
+			"Not handed in yet. These files lie in its folder and were never committed, so nobody else would get them:",
+			...report.files.map((file) => `- ${file}`),
+			...(report.more > 0 ? [`- and ${report.more} more`] : []),
+			"Commit what belongs to it, leave out what does not, and hand in again.",
+		].join("\n");
+	if (report.state !== "opened" || report.faults.length === 0) return null;
+	return [
+		"Not handed in yet. It was opened in a browser, wide and on a phone, and this is wrong:",
+		...report.faults.map((fault) => `- ${fault.text} (${fault.pages.join(", ")})`),
+		"Mend what is yours to mend, commit, and hand in again. You are told this once.",
+	].join("\n");
+}
+
+function pageRemark(report: PageCheckReport): string {
+	if (report.state === "opened")
+		return report.faults.length > 0
+			? `Still seen when it was opened: ${report.faults.map((fault) => fault.text).join(" ")}`
+			: "";
+	if (report.state === "uncommitted") return "Some files in its folder were never committed.";
+	return "Qorpera could not open it on this machine, so only its maker has seen it.";
+}
+
+export const HAND_IN_DESCRIPTION = [
+	"Hand in what you have finished in one of the company's things: a commit on your own copy. Hand in each thing by itself. You can hand in several, and go on working afterwards.",
+	"Handing in says: I have seen every part of this hold, myself, on the real thing. If one part is false, all of it is false. Leave out of the sentence what you have not seen.",
+	"It is looked at when you stop. Then somebody who knows nothing of it tries what you say is true now, and after that a person can say yes. Handing in the same thing again replaces what is not in yet, also while it waits for a yes. It always holds everything your copy has beyond main.",
+	'A thing that has to be built says how in `.qorpera/checks.json`, such as {"preview":{"run":"npm ci && npm run build","folder":"dist"}}. A plain page needs nothing. Look at it yourself first, wide and on a phone.',
+].join("\n");
+
+export function createThreadTools(options: {
+	readonly turn: ThreadTurn;
+	readonly calls: CloudThreadCalls;
+	readonly goal: ThreadGoalWords;
+	readonly look: (thing: ThreadThing, headSha: string, context: CloudToolContext) => Promise<PageCheckReport | null>;
+}): CloudNativeTool[] {
+	const { turn, calls, goal } = options;
+	const things = turn.things.filter((thing) => thing.path !== null);
+	const told = new Map<string, { readonly headSha: string; readonly report: PageCheckReport }>();
+	let tells = 0;
+	const slugOf = (value: unknown): string => {
+		const thing = things.find((candidate) => candidate.slug === value);
+		if (!thing) throw new Error(`thing is one of: ${things.map((candidate) => candidate.slug).join(", ")}`);
+		return thing.slug;
+	};
+
+	const handIn = threadTool({
+		name: "hand_in",
+		description: HAND_IN_DESCRIPTION,
+		required: ["thing", "commit", "title", "summary", "trueNow", "tryIt"],
+		properties: {
+			thing: { type: "string", enum: things.map((thing) => thing.slug) },
+			commit: { type: "string", pattern: "^[0-9a-f]{40}$", description: "git rev-parse HEAD in your copy." },
+			title: line(THREAD_LIMITS.titleChars, "What it is, in a few plain words."),
+			summary: line(THREAD_LIMITS.summaryChars, "What is different now, for a person who reads no code."),
+			trueNow: line(THREAD_LIMITS.saysChars, "One sentence that was not true before and can be tried."),
+			tryIt: line(THREAD_LIMITS.shownWhenChars, "What somebody does, and sees, when it is true."),
+		},
+		parse: (input) => {
+			if (typeof input.commit !== "string" || !/^[0-9a-f]{40}$/.test(input.commit))
+				throw new Error("commit is the whole commit, 40 characters");
+			return {
+				thing: slugOf(input.thing),
+				commit: input.commit,
+				title: parseBoundedText(input.title, "title", THREAD_LIMITS.titleChars).trim(),
+				summary: parseBoundedText(input.summary, "summary", THREAD_LIMITS.summaryChars).trim(),
+				trueNow: parseBoundedText(input.trueNow, "trueNow", THREAD_LIMITS.saysChars).trim(),
+				tryIt: parseBoundedText(input.tryIt, "tryIt", THREAD_LIMITS.shownWhenChars).trim(),
+			};
+		},
+		execute: async (input, context) => {
+			const thing = things.find((candidate) => candidate.slug === input.thing)!;
+			const headSha = input.commit as string;
+			const before = told.get(thing.slug);
+			const report =
+				before?.headSha === headSha && before.report.state === "opened"
+					? before.report
+					: await options.look(thing, headSha, context);
+			const wrong = report && !before ? pageWords(report) : null;
+			if (report && wrong) {
+				told.set(thing.slug, { headSha, report });
+				return said(wrong);
+			}
+			const remark = report ? pageRemark(report) : "";
+			const room = THREAD_LIMITS.summaryChars - (remark ? remark.length + 2 : 0);
+			const summary = [(input.summary as string).slice(0, Math.max(0, room)), remark].filter(Boolean).join("\n\n");
+			const answer = taken(
+				await calls.handsIn(
+					{
+						key: keyOf("hand-in", context),
+						thing: thing.slug,
+						headSha,
+						title: input.title as string,
+						summary: summary.slice(0, THREAD_LIMITS.summaryChars),
+						says: input.trueNow as string,
+						shownWhen: input.tryIt as string,
+					},
+					context.signal,
+				),
+			);
+			told.delete(thing.slug);
+			return said(
+				answer.revises
+					? `Handed in. It replaces what you had handed in for ${thing.title} before.`
+					: `Handed in for ${thing.title}. You hear here what comes of it.`,
+			);
+		},
+	});
+
+	const ask = threadTool({
+		name: "ask_member",
+		description:
+			"Ask the people of the company one thing that only they can decide or know: money, a promise, a taste that is theirs, a fact nobody has written down. Prepare it so far that a short answer is enough. The answer comes to you here. Do not wait for it: go on with something else, or stop.",
+		required: ["question"],
+		properties: {
+			question: line(THREAD_LIMITS.questionChars, "The question, with what they need to know to answer it."),
+			answers: {
+				type: "array",
+				maxItems: THREAD_LIMITS.options,
+				items: { type: "string", minLength: 1, maxLength: THREAD_LIMITS.optionChars },
+				description: "Short answers to choose from, when there are natural ones.",
+			},
+		},
+		parse: (input) => {
+			const answers = input.answers ?? [];
+			if (!Array.isArray(answers) || answers.length > THREAD_LIMITS.options)
+				throw new Error(`answers holds at most ${THREAD_LIMITS.options}`);
+			return {
+				question: parseBoundedText(input.question, "question", THREAD_LIMITS.questionChars).trim(),
+				answers: answers.map((answer) => parseBoundedText(answer, "answers", THREAD_LIMITS.optionChars).trim()),
+			};
+		},
+		execute: async (input, context) => {
+			const question = { text: input.question as string, options: input.answers as string[] };
+			taken(await calls.asks(keyOf("ask", context), question, context.signal));
+			return said("Asked. The answer comes to you here.");
+		},
+	});
+
+	const tell = threadTool({
+		name: "tell_thread",
+		description:
+			"Write to another thread of this company when it should know something now: you take what it was about to take, you saw that it is wrong about something, or you need what it has. It reads it at its next step. Whoever holds a piece of work decides over it.",
+		required: ["number", "says"],
+		properties: {
+			number: { type: "integer", minimum: 1, description: "The number behind its name." },
+			says: line(THREAD_LIMITS.tellChars, "What it should know."),
+		},
+		parse: (input) => {
+			const number = parseInteger(input.number, "number", 1, 1_000_000);
+			if (number === turn.thread.number) throw new Error("number is your own; write to another thread");
+			return { number, says: parseBoundedText(input.says, "says", THREAD_LIMITS.tellChars).trim() };
+		},
+		execute: async (input, context) => {
+			if (tells >= THREAD_LIMITS.tellsInARound)
+				throw new CloudToolRefusal(
+					`You have written to other threads ${tells} times since you started. Leave it until next time.`,
+				);
+			const answer = taken(
+				await calls.tells(keyOf("tell", context), input.number as number, input.says as string, context.signal),
+			);
+			tells += 1;
+			return said(`"${answer.told}" reads it at its next step.`);
+		},
+	});
+
+	const foundFalse = threadTool({
+		name: "found_false",
+		description:
+			"Say that something the company, or you, wanted to show is not so. False in one part is false. That is as good an end as a finished thing. Somebody else looks at what you saw.",
+		required: ["says", "part", "saw", "repeat"],
+		properties: {
+			says: line(THREAD_LIMITS.saysChars, "The sentence, as it stands in the list or in what you handed in."),
+			part: line(THREAD_LIMITS.partChars, "Which part of it does not hold, in its own words."),
+			saw: line(THREAD_LIMITS.sawChars, "What you saw that speaks against it."),
+			repeat: line(THREAD_LIMITS.repeatChars, "How somebody else sees the same, in one or two steps."),
+			...(things.length > 0
+				? {
+						thing: {
+							type: "string",
+							enum: things.map((thing) => thing.slug),
+							description: "Where somebody can see it, when it is in one of the company's things.",
+						},
+					}
+				: {}),
+		},
+		parse: (input) => ({
+			says: parseBoundedText(input.says, "says", THREAD_LIMITS.saysChars).trim(),
+			part: parseBoundedText(input.part, "part", THREAD_LIMITS.partChars).trim(),
+			...(input.thing === undefined ? {} : { thing: slugOf(input.thing) }),
+			saw: parseBoundedText(input.saw, "saw", THREAD_LIMITS.sawChars).trim(),
+			repeat: parseBoundedText(input.repeat, "repeat", THREAD_LIMITS.repeatChars).trim(),
+		}),
+		execute: async (input, context) => {
+			const found = input as unknown as Omit<ThreadFoundFalse, "key">;
+			taken(await calls.foundFalse({ key: keyOf("false", context), ...found }, context.signal));
+			return said("Written down. Somebody else looks at it.");
+		},
+	});
+
+	const myGoal = threadTool({
+		name: "my_goal",
+		description:
+			"Say how somebody outside can see that what you care about has moved, or that it is reached, wrong or stuck. The people of the company decide what follows.",
+		required: [],
+		properties: {
+			movedWhen: line(THREAD_LIMITS.signChars, "One thing somebody outside does or sees when it has moved."),
+			is: { type: "string", enum: [...THREAD_GOAL_CALLS] },
+			why: line(THREAD_LIMITS.calledWhyChars, "With `is`: what you saw that makes it so."),
+		},
+		parse: (input) => {
+			if (input.movedWhen === undefined && input.is === undefined)
+				throw new Error("my_goal takes movedWhen, or is with why");
+			if (input.is !== undefined && !(THREAD_GOAL_CALLS as readonly unknown[]).includes(input.is))
+				throw new Error(`is is one of: ${THREAD_GOAL_CALLS.join(", ")}`);
+			if ((input.is === undefined) !== (input.why === undefined)) throw new Error("is and why go together");
+			return {
+				...(input.movedWhen === undefined
+					? {}
+					: { movedWhen: parseBoundedText(input.movedWhen, "movedWhen", THREAD_LIMITS.signChars).trim() }),
+				...(input.is === undefined
+					? {}
+					: {
+							is: input.is as ThreadGoalCall,
+							why: parseBoundedText(input.why, "why", THREAD_LIMITS.calledWhyChars).trim(),
+						}),
+			};
+		},
+		execute: async (input) => {
+			if (input.movedWhen !== undefined) goal.sign = input.movedWhen as string;
+			if (input.is !== undefined) {
+				goal.called = input.is as ThreadGoalCall;
+				goal.calledWhy = input.why as string;
+			}
+			return said("Written down. It is passed on when you stop.");
+		},
+	});
+
+	return [...(things.length > 0 ? [handIn] : []), ask, ...(turn.others.length > 0 ? [tell] : []), foundFalse, myGoal];
+}
