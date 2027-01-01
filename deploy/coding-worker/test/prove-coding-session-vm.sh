@@ -99,7 +99,12 @@ WORK=$(mktemp -d -p /var/tmp)
 PIECES=${P3_PIECES:-}
 TREE=
 if [[ -n $PIECES ]]; then
-	TREE=$(cd "$REPO" && { find crates deploy/coding-machine deploy/code-host deploy/machine deploy/folder-service deploy/coding-worker/*.slice scripts/build-folder-program.mjs scripts/folder-program-artifact.mjs -type f -print0 | sort -z | xargs -0 sha256sum; sha256sum <"$QORPERA_CODING_CODEX"; } | sha256sum | cut -c1-64)
+	TREE=$(cd "$REPO" && {
+		find crates deploy/coding-machine deploy/code-host deploy/machine deploy/folder-service deploy/coding-worker/*.slice \
+			deploy/first-node/native-codex/linux-x64-artifact.json scripts/build-folder-program.mjs scripts/folder-program-artifact.mjs \
+			scripts/run-on-node-plan.mjs -type f -print0 | sort -z | xargs -0 sha256sum
+		sha256sum <"$QORPERA_CODING_CODEX"
+	} | sha256sum | cut -c1-64)
 	mkdir -p "$PIECES"
 	[[ -e $PIECES/tree ]] || [[ -z $(ls -A "$PIECES") ]] || fail "$PIECES does not say which tree its pieces were built from"
 	[[ -e $PIECES/tree ]] || echo "$TREE" >"$PIECES/tree"
