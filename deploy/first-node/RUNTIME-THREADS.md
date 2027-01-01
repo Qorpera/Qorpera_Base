@@ -1,12 +1,17 @@
 # Agent threads
 
-Status: source and SQL tests 1516 to 1519 (migrations `20261001524000_agent_threads.sql`, `20261001524100_agent_threads_hold.sql`).
+Status: source and SQL tests 1516 to 1519, 1523, 1542 and 1543. The steps need the migrations `20261001524000_agent_threads.sql`,
+`20261001524100_agent_threads_hold.sql`, `20261001526000_thread_secrets.sql`, `20261001532000_threads_on_after_a_look.sql` and
+`20261001534000_preview_of_a_thread.sql`. Until the last of them is in (#2733), threads are switched on in no company.
 Off for every company. The rules are in `QORPERA-RUNTIME-CONTRACT.md` section 17, 2027-01-01 amendment "agent threads".
 Do not switch it on without the founder's yes.
 
 Every step below says what it answers when it worked. If it answers something else, stop there.
 
 ## 1. Is everything there?
+
+Every migration up to `20261001534000_preview_of_a_thread.sql` has to be in. Without the last one a company could be switched on before anybody
+has looked at its databases. The query here shows the first ones, and step 3 begins with the last.
 
 Run as the database's owner, on the live database.
 
@@ -42,6 +47,15 @@ Worked: one row, `sentences_by` is `session`, `plan` is `ok`, `places` is 1 or m
 plan, or the plan has no share for it. `payer` is the only member who can start threads.
 
 ## 3. On
+
+Is the switch there that also asks for the databases?
+
+```sql
+select to_regprocedure('public.qorpera_switch_threads_on(uuid,text[],text,text[])') is not null as switch;
+```
+
+Worked: `t`. If it is `f`, stop here: `20261001534000_preview_of_a_thread.sql` is missing. There may be an older switch with three arguments. It
+does not ask for the databases, so never use it.
 
 ### First: what can its threads write to people outside with?
 
@@ -100,13 +114,8 @@ the previews as well, and nobody is asked again. So look again when an app gets 
 
 ### Then
 
-Hand in exactly the names you have read, and who read them. Without any secret the list is `array[]::text[]`.
-
-```sql
-select public.qorpera_switch_threads_on('<company id>', array['FIRST_NAME', 'SECOND_NAME'], '<who read them>');
-```
-
-With databases, their names come last:
+Hand in exactly the names you have read, who read them, and the databases. Always all four: a list without anything in it is
+`array[]::text[]`.
 
 ```sql
 select public.qorpera_switch_threads_on('<company id>', array['FIRST_NAME', 'SECOND_NAME'], '<who read them>', array['first_database']);
