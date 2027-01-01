@@ -69,8 +69,10 @@ export const COMPANY_HOME: Record<string, string> = {
 	"{login} cannot be used right now.": "{login} kan ikke bruges lige nu.",
 	"The plan that pays is used up until {time}.": "Abonnementet, der betaler, er brugt op indtil {time}.",
 	"The plan that pays is used up.": "Abonnementet, der betaler, er brugt op.",
-	"No plan has room for this company's work right now.": "Ingen abonnementer har plads til virksomhedens arbejde lige nu.",
-	"There is room again {time}, and then it goes on by itself.": "Der er plads igen {time}, og så går det videre af sig selv.",
+	"No plan has room for this company's work right now.":
+		"Ingen abonnementer har plads til virksomhedens arbejde lige nu.",
+	"There is room again {time}, and then it goes on by itself.":
+		"Der er plads igen {time}, og så går det videre af sig selv.",
 
 	"Standing still since {time}, for {long}": "Har stået stille siden {time}, i {long}",
 	"Nobody has worked here yet": "Ingen har arbejdet her endnu",
