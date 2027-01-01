@@ -27,6 +27,8 @@ import { SurfaceSessionDrawer } from "./views/surface-session-drawer.ts";
 
 const REFRESH_MS = 20_000;
 
+const PICTURE_MS = 60_000;
+
 export interface SessionThreadHost {
 	read(signal: AbortSignal): Promise<SessionPageFacts>;
 	live(surface: SurfaceSummary, shown: (shown: boolean) => void, signal: AbortSignal): HTMLElement | undefined;
@@ -54,6 +56,7 @@ export class SessionThread implements ThreadSource {
 	#keep = false;
 	#readFor = "";
 	#reading = false;
+	readonly #pictureFrom = new Map<string, number>();
 	#refused: (AnswerRefused & { readonly key: string }) | undefined;
 	#taking = false;
 	#notTaken: string | undefined;
@@ -300,6 +303,9 @@ export class SessionThread implements ThreadSource {
 			may: this.#host.canWrite(),
 			tried: this.#tried(page),
 			...(picture ? { picture } : {}),
+			...(this.#pictureComes(key, picture)
+				? { hold: t("The picture is on its way. You can say yes once you have seen it.") }
+				: {}),
 			busy: Boolean(busy[`session:${session.id}`] || busy[`discard-session:${session.id}`]),
 			say: (yes, no) => void this.#answer(session, waiting, yes, no?.why),
 		};
@@ -331,6 +337,17 @@ export class SessionThread implements ThreadSource {
 		this.#changed();
 	}
 
+	#pictureComes(key: string, picture: CardPicture | undefined): boolean {
+		if (!picture || picture.next) return false;
+		const frame = this.#page && this.#store.workspace(this.#page.surfaceId)?.previewState.primary;
+		if (frame?.status === "failed") return false;
+		const from = this.#pictureFrom.get(key);
+		if (from !== undefined) return Date.now() - from < PICTURE_MS;
+		this.#pictureFrom.set(key, Date.now());
+		setTimeout(() => this.#changed(), PICTURE_MS);
+		return true;
+	}
+
 	#receipt(page: SessionPageFacts, now: number): AskedYes | undefined {
 		const answered = this.#answered;
 		if (!answered) return undefined;
@@ -354,7 +371,9 @@ export class SessionThread implements ThreadSource {
 						: !live
 							? page.goesLive === "after_publish"
 								? t("Approved, not live yet")
-								: t("Approved. It goes live now.")
+								: page.seen
+									? t("Approved. It goes live now.")
+									: t("Approved. It goes on the page now.")
 							: page.ownHost
 								? t("Sent to the company's own host {time}", { time })
 								: page.seen
@@ -399,8 +418,10 @@ export class SessionThread implements ThreadSource {
 				...now,
 				instead:
 					frame?.status === "failed" && others !== undefined
-						? t("The page itself could not be built.")
-						: t("The page itself is being built, and shows here when it is ready."),
+						? t("There is no picture of this version. The page could not be built for a look.")
+						: Date.now() - (this.#pictureFrom.get(session.id) ?? Date.now()) < PICTURE_MS
+							? t("The page is being built, and shows here when it is ready.")
+							: t("There is no picture of this version yet. It is still being built."),
 			};
 		return {
 			...now,

@@ -47,6 +47,7 @@ export function parseThread(value: unknown): ThreadSummary {
 		state: oneOf(input.state, THREAD_STATES, "thread state"),
 		now: oneOf(input.now, THREAD_NOW, "thread now"),
 		nowWhy: text(input.nowWhy, "thread now"),
+		whyCode: text(input.whyCode ?? null, "thread now"),
 		waits: each(input.waits ?? [], "thread waits", (item) => {
 			const wait = cloudRecord(item, "thread waits");
 			return {
@@ -200,7 +201,12 @@ export interface ThreadsClient {
 	): Promise<ThreadEntry>;
 	change(threadId: string, change: ThreadChange): Promise<ThreadSummary>;
 	ofThing(surfaceId: string, signal?: AbortSignal): Promise<readonly ThingThread[]>;
-	refuse(handInId: string, mayComeBack: readonly string[], why?: string): Promise<void>;
+	refuse(
+		handInId: string,
+		shown: Readonly<Record<string, string | null>>,
+		mayComeBack: readonly string[],
+		why?: string,
+	): Promise<void>;
 }
 
 export function createWebThreads(cloud: Cloud, profileId: string): ThreadsClient {
@@ -235,9 +241,10 @@ export function createWebThreads(cloud: Cloud, profileId: string): ThreadsClient
 			),
 		change: async (threadId, change) =>
 			parseThread(await cloud.rpc("qorpera_change_thread", { p_thread_id: threadId, p_change: change })),
-		refuse: async (handInId, mayComeBack, why) => {
+		refuse: async (handInId, shown, mayComeBack, why) => {
 			await cloud.rpc("qorpera_refuse_hand_in", {
 				p_hand_in_id: handInId,
+				p_shown: shown,
 				p_may_come_back: mayComeBack,
 				...(why ? { p_reason: why } : {}),
 			});

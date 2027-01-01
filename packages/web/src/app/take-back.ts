@@ -1,6 +1,7 @@
 import { CloudRpcError, describeError } from "../cloud/client.ts";
 import type { TakeBack, TakesBack } from "../cloud/take-back.ts";
 import { t } from "../ui/preferences.ts";
+import { clockWords } from "./company-words.ts";
 
 export interface TakesBackNow {
 	readonly press?: { readonly label: string; readonly sure?: string };
@@ -12,7 +13,7 @@ export function takeBackState(takeBack: TakeBack | null | undefined): string | u
 	switch (takeBack?.state) {
 		case "asked":
 		case "publishing":
-			return t("Is being taken back");
+			return t("Is being taken back, since {time}", { time: clockWords(takeBack.at, Date.now()) });
 		case "not_published":
 		case "not_built":
 			return t("Taken out, but the page outside still has it");
@@ -33,18 +34,19 @@ export function takesBackNow(
 			case "under_way":
 			case "not_live":
 				return { alone: true };
-			case "not_built":
-				return {
-					note: agentMends
-						? t("The website can not be built without it. Mending that is the agent's next piece of work.")
-						: t("The website can not be built without it. It goes off the page once somebody has mended that."),
-					alone: true,
-				};
 			case "others_wait":
 				return { note: whyNot(why), alone: true };
 			default:
 				return { ...(why === "built_on" ? { note: whyNot(why) } : {}), alone: false };
 		}
+	if (why === "not_built")
+		return {
+			press: { label: t("Try again") },
+			note: agentMends
+				? t("The website can not be built without it. Mending that is the agent's next piece of work.")
+				: t("The website can not be built without it. It goes off the page once somebody has mended that."),
+			alone: true,
+		};
 	if (why === "not_published") return { press: { label: t("Take it off the page") }, alone: true };
 	const sure: Readonly<Record<string, string>> = {
 		later_work: t("Newer work may be built on it. Try to take it back?"),
@@ -70,8 +72,6 @@ function whyNot(why: string | undefined | null): string | undefined {
 			return t("Something else is approved and not live yet, and it would go live with this. Settle that first.");
 		case "built_on":
 			return t("Something newer is built on this, so it can not be taken back alone. Nothing was changed.");
-		case "not_built":
-			return t("The website can not be built without it.");
 		case "not_live":
 			return t("It is no longer live.");
 		default:

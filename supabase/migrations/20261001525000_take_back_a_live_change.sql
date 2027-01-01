@@ -102,6 +102,8 @@ create function public.qorpera_take_back_not_built()
 returns trigger language plpgsql security definer set search_path = '' as $$
 declare v_job public.qorpera_surface_jobs%rowtype; v_hand_in public.qorpera_thread_hand_ins%rowtype; v_said text := btrim(substr(new.error_detail, strpos(new.error_detail, E'\n') + 1));
 begin
+	-- WHY: a build that was only dropped for a newer one fails its publish with the same code, and that is not the website's fault.
+	if exists (select 1 from public.qorpera_surface_preview_builds as build where build.id = new.build_id and build.state <> 'failed') then return null; end if;
 	for v_job in select job.* from public.qorpera_surface_jobs as job where job.surface_id = new.surface_id and job.kind = 'undo_change' and job.status = 'completed'
 		and job.payload ? 'undoneMain' and not job.payload ? 'takenOutAt' and not job.payload ? 'notBuilt' and job.completed_at <= coalesce((new.payload ->> 'claimedAt')::timestamptz, new.created_at)
 		order by job.completed_at, job.id for update loop
@@ -160,14 +162,13 @@ begin
 		when v_change.landed_main_before is null or v_change.landed_main_after is null or v_change.landed_main_before = v_change.landed_main_after then 'not_by_itself'
 		when v_with is not null then 'went_together'
 		when v_told in ('asked', 'publishing') then 'under_way'
-		when v_told = 'not_built' then 'not_built'
 		when not v_surface.auto_publish and exists (select 1 from public.qorpera_surface_changes as change
 			where change.surface_id = v_surface.id and change.status = 'merged' and change.published_at is null) then 'others_wait'
 		when v_told = 'built_on' and v_last.payload ->> 'builtOnHead' = v_surface.live_head_sha then 'built_on' end;
 	if v_why is not null then return jsonb_build_object('answer', 'no', 'why', v_why, 'with', left(v_with, 400)); end if;
 	v_why := case
 		when public.qorpera_surface_company_paused(v_surface.profile_id) then 'paused'
-		when v_told = 'not_published' then 'not_published'
+		when v_told in ('not_published', 'not_built') then v_told
 		when public.qorpera_nothing_built_on(v_change, v_surface.live_head_sha) is not true then 'later_work'
 		when public.qorpera_company_coding_at_zero(v_surface.profile_id, clock_timestamp()) and exists (select 1 from public.qorpera_surface_preview_builds as build where build.surface_id = v_surface.id) then 'no_hours'
 		when exists (select 1 from public.qorpera_surface_jobs as job where job.surface_id = v_surface.id and job.status in ('queued', 'running')
@@ -199,9 +200,8 @@ begin
 			when 'went_together' then 'It went live in one piece with: ' || (v_can ->> 'with')
 			when 'others_wait' then 'Something else is approved and not live yet, and it would go live with this'
 			when 'built_on' then 'Something newer is built on this'
-			when 'not_built' then 'It is out of the code, but the website cannot be built without it'
 			else 'Qorpera cannot take this one change out by itself' end using errcode = '55000', detail = v_can ->> 'why'; end if;
-	if v_told ->> 'state' = 'not_published' then
+	if v_told ->> 'state' in ('not_published', 'not_built') then
 		perform public.qorpera_take_back_publishes(v_surface, (public.qorpera_take_back_job(p_change_id)).payload ->> 'undoneMain', v_user);
 		return public.qorpera_take_back_told(p_change_id);
 	end if;

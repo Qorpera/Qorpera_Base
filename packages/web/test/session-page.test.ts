@@ -361,6 +361,7 @@ describe("the session's page", () => {
 		expect(text(".thread-page-state")).toBe("Waits for your yes");
 		expect(text(".thread-cards")).toMatch(/^It set out to show this:.*That is not so\..*May this go live\?/);
 		expect(text(".thread-yes-seen")).toBe("Nobody has tried it");
+		await vi.advanceTimersByTimeAsync(60_000);
 		button("Yes, put it live")!.click();
 		await vi.advanceTimersByTimeAsync(0);
 		expect(client.answerShownWork).toHaveBeenCalledExactlyOnceWith(SESSION, shownBy(good), true, undefined);
@@ -373,6 +374,7 @@ describe("the session's page", () => {
 			vi.mocked(client.answerShownWork).mockRejectedValue(
 				new CloudRpcError("qorpera_answer_shown_work", { message: "Opening hours", code: "55000", details }, 400),
 			);
+			await vi.advanceTimersByTimeAsync(60_000);
 			button("Yes, put it live")!.click();
 			for (let turn = 0; turn < 4; turn++) await vi.advanceTimersByTimeAsync(0);
 			const way = document.querySelector<HTMLAnchorElement>(".thread-yes-way");
@@ -407,11 +409,13 @@ describe("the session's page", () => {
 		button("Take it back for everybody?")!.click();
 		for (let turn = 0; turn < 6; turn++) await vi.advanceTimersByTimeAsync(0);
 		expect(calls.takeBack).toHaveBeenCalledExactlyOnceWith(live.changeId);
-		expect(text(".thread-thing li")).toContain("Is being taken back");
+		expect(text(".thread-thing li")).toContain("Is being taken back, since ");
 		expect(button("Take it back")).toBeUndefined();
 		to(
 			facts({
-				made: [{ ...live, takeBack: { ...under.takeBack, state: "not_built" }, takesBack: can("no", "not_built") }],
+				made: [
+					{ ...live, takeBack: { ...under.takeBack, state: "not_built" }, takesBack: can("yes", "not_built") },
+				],
 				seen: true,
 			}),
 		);
@@ -457,6 +461,7 @@ describe("the session's page", () => {
 				seen: true,
 			}),
 		);
+		await vi.advanceTimersByTimeAsync(60_000);
 		button("Yes, put it live")!.click();
 		for (let turn = 0; turn < 6; turn++) await vi.advanceTimersByTimeAsync(0);
 		expect(text(".thread-yes h3")).toMatch(/^Live since /);

@@ -83,7 +83,7 @@ export const THREADS: Readonly<Record<string, string>> = {
 	"Throw it away": "Smid det ud",
 	"Look it through and send it": "Se det igennem, og send det",
 	"Changed nothing: {title}": "Ændrede ikke noget: {title}",
-	"Is being taken back": "Er ved at blive taget tilbage",
+	"Is being taken back, since {time}": "Er ved at blive taget tilbage, siden {time}",
 	"Taken out, but the page outside still has it": "Taget ud, men siden udadtil har det endnu",
 	"Take it off the page": "Tag det af siden",
 	"Something newer is built on this, so it can not be taken back alone. Nothing was changed.":
@@ -143,8 +143,6 @@ export const THREADS: Readonly<Record<string, string>> = {
 	"It asks you something": "Den spørger dig om noget",
 	"“{title}” waits for your yes": "»{title}« venter på dit ja",
 	"“{title}” waits for a member's yes": "»{title}« venter på et medlems ja",
-	"“{title}” and {count} before it wait for your yes": "»{title}« og {count} før den venter på dit ja",
-	"“{title}” and {count} before it wait for a member's yes": "»{title}« og {count} før den venter på et medlems ja",
 	"{what}, since {time}.": "{what}, siden {time}.",
 	"{what}, the oldest since {time}.": "{what}, det ældste siden {time}.",
 	"{count} things wait for a member's yes, the oldest since {time}.":
@@ -153,7 +151,7 @@ export const THREADS: Readonly<Record<string, string>> = {
 	"It does nothing more until then.": "Den laver ikke mere før da.",
 	"Another agent tried it: {saw}": "En anden agent har prøvet det: {saw}",
 	"Tried by another agent, and it works": "Prøvet af en anden agent, og det virker",
-	"Please take “{title}” back.": "Tag “{title}” tilbage, tak.",
+	"Please take “{title}” back.": "Tag »{title}« tilbage, tak.",
 	"On the page": "På siden",
 	"On the page: {title}": "På siden: {title}",
 	"On the page, but the page is not public": "På siden, men siden er ikke offentlig",
@@ -172,13 +170,11 @@ export const THREADS: Readonly<Record<string, string>> = {
 	"Approved, and in use {time}": "Godkendt og i brug {time}",
 	"In use since {time}": "I brug siden {time}",
 	"On the page since {time}, but the page is not public": "På siden siden {time}, men siden er ikke offentlig",
-	"Taken back {time}": "Taget tilbage {time}",
 	"It no longer fitted. The agent is mending it.": "Det passede ikke længere. Agenten retter det.",
 	"See it and answer": "Se det, og svar",
 	"What to look at": "Hvad du vil se",
 	"Open it in full size": "Åbn i fuld størrelse",
 	"Why not? It hears this.": "Hvorfor ikke? Det får den at vide.",
-	"This one may come back": "Den her må gerne komme igen",
 	"Say no to all of it": "Sig nej til det hele",
 	"Say no to it": "Sig nej",
 	"It has a name, but nobody has said what it should achieve.":
@@ -194,14 +190,8 @@ export const THREADS: Readonly<Record<string, string>> = {
 	After: "Bagefter",
 	"Send the answer": "Send svaret",
 	"What should be different?": "Hvad skal være anderledes?",
-	"You asked for a change {time}. The yes is still open.": "Du bad om en ændring {time}. Du kan stadig sige ja.",
-	"Say no to the rest": "Sig nej til resten",
-	"If all of it may come back, ask for a change instead.":
-		"Må det hele gerne komme igen, så bed om en ændring i stedet.",
-	"{title} may come back": "{title} må gerne komme igen",
 	"This may come back: {titles}.": "Det her må gerne komme igen: {titles}.",
 	"It could not be taken back just now. Press again.": "Det kunne ikke tages tilbage lige nu. Tryk igen.",
-	"The website can not be built without it.": "Hjemmesiden kan ikke bygges uden det.",
 	"The website can not be built without it. Mending that is the agent's next piece of work.":
 		"Hjemmesiden kan ikke bygges uden det. Det er det næste, agenten ordner.",
 	"The website can not be built without it. It goes off the page once somebody has mended that.":
@@ -213,4 +203,71 @@ export const THREADS: Readonly<Record<string, string>> = {
 		"Virksomheden har ikke flere computertimer, så siden udadtil beholder det indtil videre. Tag det tilbage?",
 	"Taken out, but the website can not be built without it: {title}":
 		"Taget ud, men hjemmesiden kan ikke bygges uden det: {title}",
+	"Its letters could not be read just now. Trying again.": "Dens breve kunne ikke læses lige nu. Prøver igen.",
+	"There is no picture of this version. The page could not be built for a look.":
+		"Der er ikke noget billede af den her version. Siden kunne ikke bygges, så man kunne se den.",
+	"The page is being built, and shows here when it is ready.":
+		"Siden bliver bygget og kommer frem her, når den er klar.",
+	"There is no picture of this version yet. It is still being built.":
+		"Der er ikke noget billede af den her version endnu. Den bliver stadig bygget.",
+	"You asked {time}: “{words}”": "Du bad om {time}: »{words}«",
+	"Put the old one live anyway": "Sæt den gamle live alligevel",
+	"Use the old one anyway": "Brug den gamle alligevel",
+	"New version {time}, after you asked: “{words}”": "Ny version {time}, efter du bad om: »{words}«",
+	"The picture is on its way. You can say yes once you have seen it.":
+		"Billedet er på vej. Du kan sige ja, når du har set det.",
+	"Approved. It goes on the page now.": "Godkendt. Kommer på siden nu.",
+	"Approved, but it could not be put on the page": "Godkendt, men det kunne ikke komme på siden",
+	"Gone since {time}": "Væk siden {time}",
+	"Gave its goal back to {name}": "Gav målet tilbage til {name}",
+	"Agents are switched off in this company.": "Agenter er slået fra i den her virksomhed.",
+	"The company has no computer hours left.": "Virksomheden har ikke flere computertimer.",
+	"{name}'s Claude plan does not pay for the company's own work now, so it only answers.":
+		"{name}s Claude-abonnement betaler ikke for virksomhedens eget arbejde nu, så den svarer kun.",
+	"The Claude plan that pays is used up for now.": "Det Claude-abonnement, der betaler, er brugt op for nu.",
+	"The Claude login that pays is signed out.": "Det Claude-login, der betaler, er logget ud.",
+	"No Claude plan can pay for the company's own work right now.":
+		"Der er ikke noget Claude-abonnement, der kan betale for virksomhedens eget arbejde lige nu.",
+	"The company has used its share of the Claude plan for now.":
+		"Virksomheden har brugt sin del af Claude-abonnementet for nu.",
+	"Nobody knows yet how much of the Claude plan is left.":
+		"Ingen ved endnu, hvor meget der er tilbage af Claude-abonnementet.",
+	"No machine has taken its turn yet.": "Ingen maskine har taget dens tur endnu.",
+	"The nightly copy of the company's files comes first.": "Nattens kopi af virksomhedens filer kommer først.",
+	"“{title}” and {count} more wait for your yes": "»{title}« og {count} mere venter på dit ja",
+	"“{title}” and {count} more wait for a member's yes": "»{title}« og {count} mere venter på et medlems ja",
+	"Sent {time}": "Sendt {time}",
+	"Is being sent": "Er ved at blive sendt",
+	"Not sent. It waits for a yes": "Ikke sendt. Det venter på et ja",
+	"It could not be sent": "Det kunne ikke sendes",
+	"{name} answered {time}": "{name} svarede {time}",
+	"The text can not be shown here.": "Teksten kan ikke vises her.",
+	"To {names}": "Til {names}",
+	"No subject": "Uden emne",
+	answered: "besvaret",
+	"Copy to {names}": "Kopi til {names}",
+	"The text is no longer kept.": "Teksten bliver ikke gemt længere.",
+	"No answer yet": "Intet svar endnu",
+	Letters: "Breve",
+	"Only the newest 100 stand here.": "Her står kun de nyeste 100.",
+	"Goal:": "Mål:",
+	Good: "God",
+	"Not good": "Ikke god",
+	"The new version is on its way. What you see here is the old one.":
+		"Den nye version er på vej. Det, du ser her, er den gamle.",
+	"Ask for something more": "Bed om mere",
+	"The old one, without what you asked for?": "Den gamle, uden det du bad om?",
+	"What is wrong with “{titles}”? It hears this.": "Hvad er der galt med »{titles}«? Det får den at vide.",
+	"What is good comes back for your yes, without “{titles}”.": "Det gode kommer igen til dit ja, uden »{titles}«.",
+	"None of it is used.": "Intet af det bliver brugt.",
+	"“{titles}” goes back with it, because nobody has tried it by itself.":
+		"»{titles}« ryger med tilbage, fordi ingen har prøvet det for sig.",
+	"Send back without “{titles}”": "Send tilbage uden »{titles}«",
+	"Opening the letters.": "Åbner brevene.",
+	"{count} more went out from a connected mailbox. Their text is there.":
+		"{count} mere blev sendt fra en tilsluttet postkasse. Teksten står der.",
+	"The letters could not be read just now. Close this and open it again.":
+		"Brevene kunne ikke læses lige nu. Luk, og åbn igen.",
+	"written by {name}": "skrevet af {name}",
+	"It could not start. It tries again by itself.": "Den kunne ikke komme i gang. Den prøver igen af sig selv.",
 };

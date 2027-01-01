@@ -3077,7 +3077,8 @@ company until an operator sets `threads_from`. The shapes and the promises of ev
 3. **It stops by itself.** After a round that moved nothing it rests, from ten minutes up to four hours. After three in a row,
    or three that only found out what is not so, it is taken back and says why, and the second time it ends. Mending
    counts every second time, what a person asked for never does. Five rounds in a row that broke off take it back too.
-   A plan that ran out, and a round that could not begin, count as neither.
+   A plan that ran out, and a round that could not begin, count as neither. A round stopped before its agent had started is none: its
+   words, its memory and what moved meanwhile belong to the next one.
    **It builds only so far ahead of a yes**: five new things in a repository (`threads_ahead`), counted afresh after a person's
    yes, no or word. What it adds after that moves nothing. A round that moved nothing while a piece waits for a yes is not
    held against the thread: it rests, and after three it stands, says what waits and since when, and goes on by itself as soon as
@@ -3087,7 +3088,9 @@ company until an operator sets `threads_from`. The shapes and the promises of ev
    of what may, and work that still holds a refused part is refused again.
 4. **A person comes first.** A person's words begin a round without waiting for a place, a rest or the nightly care,
    also in a thread that was taken back: there it may answer, and hands nothing in until a person changes its goal or starts it again.
-   A word starts one round. One that a round left unheard is told again in the rounds that come anyway.
+   A word starts one round. One that a round left unheard is told again in the rounds that come anyway. When its round could not begin, it is
+   tried again after 10 minutes, 30 minutes, 2 hours and then every 6 hours, without end, and only the first try goes ahead of the places. A new word, a changed
+   goal, a new sign-in or a round that began starts the count again. From the third in a row the platform tells its operator, once a day for each thread.
 5. **A hand-in is a change like any other**: recorded, tried by a stranger, and live only on a member's yes, whatever the thing
    allows. What goes wrong with it, a stranger who could not do it, a build, a clash or a no, is a word in the thread, and the thread mends it.
    Nothing else is set to work on it, and the Co-Founder is not woken. What a member refused or took back stays so: work that still holds it is refused.

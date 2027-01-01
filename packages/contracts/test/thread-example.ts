@@ -147,6 +147,7 @@ const summary: ThreadSummary = {
 	state: "at_work",
 	now: "working",
 	nowWhy: null,
+	whyCode: null,
 	waits: [],
 	doing: "Trying the booking page on a phone",
 	round: 4,
@@ -426,7 +427,7 @@ export const threadExample = {
 		answer: { ...summary, carries: "always" },
 	},
 	qorpera_refuse_hand_in: {
-		args: { p_hand_in_id: siteHandIn, p_reason: "Too loud." },
+		args: { p_hand_in_id: siteHandIn, p_shown: { [id(19)]: "b".repeat(40) }, p_reason: "Too loud." },
 		answer: { handInId: siteHandIn, state: "dropped" },
 	},
 } satisfies { readonly [Name in ThreadCallName]: Pick<ThreadCalls[Name], "args" | "answer"> };

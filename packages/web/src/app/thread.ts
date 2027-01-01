@@ -1,4 +1,5 @@
 import type { ThreadCarries, ThreadChange, ThreadState } from "@qorpera/contracts";
+import type { Letter } from "../cloud/letters.ts";
 import type { SentenceWords } from "./session-words.ts";
 import type { ThreadTone } from "./thread-words.ts";
 
@@ -84,6 +85,9 @@ export interface AskedYes {
 	readonly receipt?: Receipt;
 	say(yes: boolean, no?: SaidNo): void;
 	readonly asked?: string;
+	readonly old?: string;
+	readonly since?: string;
+	readonly hold?: string;
 	askForChange?(says: string): void;
 }
 
@@ -128,7 +132,24 @@ export interface OpenThread {
 	readonly yes: readonly AskedYes[];
 	readonly things: readonly MadeThing[];
 	readonly nothing?: string;
+	readonly letters?: MadeLetters;
 	readonly problem?: string;
+}
+
+export interface MadeLetters {
+	readonly letters: readonly Letter[];
+	readonly more: boolean;
+	readonly problem?: string;
+	answerAt(sessionId: string): string;
+}
+
+export interface ResultCard {
+	readonly thing: string;
+	readonly title: string;
+	readonly says: string;
+	readonly good: boolean;
+	readonly note?: string;
+	readonly act?: PressThing;
 }
 
 export interface ThreadSource {

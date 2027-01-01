@@ -276,12 +276,11 @@ begin
 	perform pg_temp.tr_committed();
 	perform pg_temp.base_assert(pg_temp.tb_told(v_change.id) = 'not_built' and (pg_temp.tr_hand_in('shop')).state = 'live' and (pg_temp.tb_change(v_change.id)).status = 'merged',
 		'11: the website cannot be built without it: it says so, and that the page outside still has it');
-	perform pg_temp.base_assert(pg_temp.tb_refused(v_change.id) = '55000 not_built', '11: and no press pretends to help');
+	perform pg_temp.base_assert(pg_temp.tb_can(v_change.id) = 'tries not_built', '11: and no press promises to help: ' || pg_temp.tb_can(v_change.id));
 	select count(*) into v_heard from public.qorpera_thread_entries as entry where entry.thread_id = (pg_temp.tr_thread()).id and entry.seq > v_last and entry.kind = 'sent_back' and entry.word and entry.wakes
 		and entry.from_kind = 'platform' and entry.says like '%cannot be built without it%prices.ts is missing%' and entry.about ->> 'saw' = 'prices.ts is missing';
 	perform pg_temp.base_assert(v_heard = 1, '11: the thread has it as its next piece of work: ' || pg_temp.tr_talk());
-	perform pg_temp.tr_dana(format('select public.qorpera_publish_surface(%L)', pg_temp.tb_shop()));
-	perform pg_temp.base_assert(pg_temp.tb_told(v_change.id) = 'publishing', '11: somebody tries to publish again');
+	perform pg_temp.base_assert(pg_temp.tb_asks(v_change.id) = 'publishing' and pg_temp.tb_jobs('undo_change') = 0, '11: but it may be tried again');
 	v_job := pg_temp.tr_job('publishes');
 	perform public.qorpera_surface_build_waiter_fail('publish', (v_job ->> 'jobId')::uuid, E'PREVIEW_BUILD_FAILED\nprices.ts is missing');
 	perform pg_temp.tr_committed();
@@ -292,6 +291,25 @@ begin
 	perform pg_temp.tr_dana(format('select public.qorpera_publish_surface(%L)', pg_temp.tb_shop()));
 	perform pg_temp.tr_published('c');
 	perform pg_temp.base_assert((pg_temp.tb_change(v_change.id)).status = 'reverted' and pg_temp.tb_told(v_change.id) = 'done' and (pg_temp.tr_hand_in('shop')).state = 'undone', '11: once it builds again, this one is out');
+end $$;
+rollback to savepoint tb_ready;
+
+do $$
+declare v_change public.qorpera_surface_changes%rowtype := pg_temp.tb_live(); v_last bigint := pg_temp.tr_last(); v_job jsonb; v_build uuid := extensions.gen_random_uuid();
+begin
+	perform pg_temp.tb_asks(v_change.id);
+	perform pg_temp.tr_merged('landed', 'a', 'b');
+	v_job := pg_temp.tr_job('publishes');
+	set local session_replication_role = replica;
+	insert into public.qorpera_surface_preview_builds select (jsonb_populate_record(null::public.qorpera_surface_preview_builds, jsonb_build_object('id', v_build, 'profile_id', v_change.profile_id, 'surface_id', v_change.surface_id, 'builder_id', extensions.gen_random_uuid(),
+		'repository_key', (pg_temp.tb_surface()).repository_key, 'commit_sha', repeat('b', 40), 'tree_sha', repeat('b', 40), 'recipe', '{"run":"node build.mjs","cwd":null,"folder":"dist","timeoutSeconds":120}'::jsonb, 'recipe_sha256', repeat('c', 64), 'state', 'dropped', 'attempts', 0,
+		'defer_settle', false, 'has_credential_inputs', false, 'queued_at', now(), 'finished_at', now(), 'created_at', now(), 'updated_at', now()))).*;
+	update public.qorpera_surface_jobs set build_id = v_build where id = (v_job ->> 'jobId')::uuid;
+	set local session_replication_role = origin;
+	perform public.qorpera_surface_complete_publish((v_job ->> 'jobId')::uuid, 'failed', null, E'PREVIEW_BUILD_FAILED\nThe build was dropped.', (v_job ->> 'leaseToken')::uuid);
+	perform pg_temp.tr_committed();
+	perform pg_temp.base_assert(pg_temp.tb_told(v_change.id) = 'not_published' and not exists (select 1 from public.qorpera_thread_entries as entry where entry.thread_id = (pg_temp.tr_thread()).id and entry.seq > v_last and entry.kind = 'sent_back'),
+		'11: a build that was only dropped is nobody''s next piece of work: ' || pg_temp.tb_told(v_change.id));
 end $$;
 rollback to savepoint tb_ready;
 

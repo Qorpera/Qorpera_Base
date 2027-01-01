@@ -1,6 +1,8 @@
 import { button, h, icon } from "../../ui/dom.ts";
 import { t } from "../../ui/preferences.ts";
 import type { AskedYes, CardSide } from "../thread.ts";
+import { listed } from "../thread-words.ts";
+import { surePress } from "./sure-press.ts";
 
 type Side = "next" | "now";
 
@@ -19,7 +21,7 @@ export class YesCard {
 	readonly #rest = h("div", { class: "thread-yes-rest" });
 	readonly #drawn = new Map<HTMLElement, string>();
 	readonly #why = h("textarea", { class: "thread-no-why", rows: 2, maxLength: 1000 });
-	readonly #mayReturn = new Set<string>();
+	readonly #notGood = new Set<string>();
 	#ask: AskedYes | undefined;
 	#side: Side = "next";
 	#whole = false;
@@ -52,6 +54,8 @@ export class YesCard {
 		this.#leaveFree(ask.receipt ? this.#answeredAt : 0);
 		this.#ask = ask;
 		if (ask.receipt) this.#writing = undefined;
+		for (const title of this.#notGood)
+			if (!ask.changes.some((change) => change.title === title)) this.#notGood.delete(title);
 		const label = ask.receipt?.says ?? ask.asks;
 		this.el.setAttribute("aria-label", ask.thing ? `${ask.thing}: ${label}` : label);
 		this.el.classList.toggle("is-receipt", ask.receipt !== undefined);
@@ -76,8 +80,14 @@ export class YesCard {
 		this.#drawn.set(el, now);
 		const presses = () => [...el.querySelectorAll<HTMLElement>("button, a, input, textarea")];
 		const at = presses().indexOf(document.activeElement as HTMLElement);
+		const opened = at < 0 ? undefined : presses()[at]!.dataset.opens;
 		el.replaceChildren(...build().filter((child): child is Node => child !== null));
 		if (at < 0) return;
+		const same = opened && presses().find((press) => press.dataset.opens === opened);
+		if (same) {
+			same.focus({ preventScroll: true });
+			return;
+		}
 		presses()[Math.min(at, presses().length - 1)]?.focus({ preventScroll: true });
 		if (el.contains(document.activeElement)) return;
 		el.tabIndex = -1;
@@ -86,14 +96,16 @@ export class YesCard {
 
 	#drawHead(ask: AskedYes): void {
 		const { thing, asks, covers, changes, receipt } = ask;
-		this.#draw(this.#head, [thing, asks, covers, changes, receipt], () => [
+		const picks = this.#picks(ask);
+		const marks = picks && [...this.#notGood];
+		this.#draw(this.#head, [thing, asks, covers, changes, receipt, marks, ask.busy], () => [
 			thing ? h("span", { class: "thread-yes-thing" }, thing) : null,
 			receipt
 				? h(
 						"div",
 						{ class: "thread-yes-state" },
 						h("h3", { class: receipt.good ? "is-good" : "", role: "status" }, receipt.says),
-						receipt.acts.map((act) => this.#press(act)),
+						receipt.acts.map((act) => surePress(act)),
 					)
 				: h("h3", null, asks),
 			receipt?.note ? h("p", { class: "thread-yes-note", role: "status" }, receipt.note) : null,
@@ -105,9 +117,40 @@ export class YesCard {
 					h("strong", null, change.title),
 					change.says ? h("span", null, change.says) : null,
 					change.seen ? h("span", { class: "thread-yes-piece-seen" }, change.seen) : null,
+					picks ? this.#pick(change.title, ask.busy) : null,
 				),
 			),
 		]);
+	}
+
+	#picks({ changes, may, receipt, asked }: AskedYes): boolean {
+		return may && !receipt && !asked && changes.filter((change) => change.returns).length > 1;
+	}
+
+	#pick(title: string, busy: boolean): HTMLElement {
+		const good = !this.#notGood.has(title);
+		const choice = (is: boolean, label: string) =>
+			h(
+				"button",
+				{
+					type: "button",
+					"aria-pressed": String(good === is),
+					disabled: busy,
+					onclick: () => {
+						if (is) this.#notGood.delete(title);
+						else this.#notGood.add(title);
+						this.#writing = undefined;
+						this.#again();
+					},
+				},
+				label,
+			);
+		return h(
+			"span",
+			{ class: "thread-yes-sides thread-yes-pick", role: "group", "aria-label": title },
+			choice(true, t("Good")),
+			choice(false, t("Not good")),
+		);
 	}
 
 	#drawPane(side: Side, wanted: CardSide | undefined, shown: boolean): void {
@@ -207,16 +250,11 @@ export class YesCard {
 	}
 
 	#drawRest(ask: AskedYes): void {
-		const { tried, receipt, may, yes, busy, problem, way, changes, asked } = ask;
-		const several = changes.filter((change) => change.returns).length > 1;
-		const opens = (what: "no" | "change", label: string) =>
-			h(
-				"button",
-				{ type: "button", class: "btn", disabled: busy, "data-opens": what, onclick: () => this.#write(what) },
-				label,
-			);
-		const key = [tried, receipt, may, yes, busy, problem, way, this.#writing, several && changes, asked];
+		const { tried, receipt, may, busy, problem, way, changes, asked, since, hold } = ask;
+		const without = this.#picks(ask) ? changes.filter((change) => this.#notGood.has(change.title)) : [];
+		const key = [tried, receipt, may, ask.yes, busy, problem, way, this.#writing, without, asked, since, hold];
 		this.#draw(this.#rest, [...key, Boolean(ask.askForChange)], () => [
+			since && !receipt ? h("p", { class: "thread-yes-note", role: "status" }, since) : null,
 			tried
 				? h(
 						"div",
@@ -225,25 +263,110 @@ export class YesCard {
 						...tried.saw.map((saw) => h("p", null, saw)),
 					)
 				: null,
-			asked && !receipt ? h("p", { class: "thread-yes-note", role: "status" }, asked) : null,
+			asked && !receipt
+				? h(
+						"div",
+						{ class: "thread-yes-wish", role: "status" },
+						h("strong", null, asked),
+						h("p", null, t("The new version is on its way. What you see here is the old one.")),
+					)
+				: null,
 			receipt
 				? h("p", { class: `thread-yes-told${receipt.good ? " is-good" : ""}`, role: "status" }, receipt.answered)
 				: !may
 					? h("p", { class: "thread-yes-may" }, t("It waits for somebody who may say yes to this."))
 					: this.#writing === "no"
-						? this.#no(ask, several)
+						? this.#no(ask)
 						: this.#writing === "change"
 							? this.#change(ask)
-							: h(
-									"div",
-									{ class: "thread-yes-acts" },
-									button(yes, () => ask.say(true), { primary: true, disabled: busy }),
-									ask.askForChange ? opens("change", t("Ask for a change")) : null,
-									opens("no", t("No")),
-								),
+							: without.length
+								? this.#without(ask, without)
+								: this.#acts(ask),
 			problem ? h("p", { class: "thread-yes-problem", role: "alert" }, problem) : null,
 			problem && way ? h("a", { class: "thread-yes-way", href: way.href }, way.label) : null,
 		]);
+	}
+
+	#acts(ask: AskedYes): HTMLElement {
+		const { yes, busy, asked, old, hold } = ask;
+		const opens = (what: "no" | "change", label: string) =>
+			h(
+				"button",
+				{ type: "button", class: "btn", disabled: busy, "data-opens": what, onclick: () => this.#write(what) },
+				label,
+			);
+		if (asked)
+			return h(
+				"div",
+				{ class: "thread-yes-acts is-small" },
+				ask.askForChange ? opens("change", t("Ask for something more")) : null,
+				opens("no", t("No")),
+				old
+					? surePress(
+							{
+								label: old,
+								sure: t("The old one, without what you asked for?"),
+								busy,
+								press: () => ask.say(true),
+							},
+							{ small: true },
+						)
+					: null,
+			);
+		return h(
+			"div",
+			{ class: "thread-yes-acts" },
+			hold ? h("p", { class: "thread-yes-may", role: "status" }, hold) : null,
+			button(yes, () => ask.say(true), { primary: true, disabled: busy || Boolean(hold) }),
+			ask.askForChange ? opens("change", t("Ask for a change")) : null,
+			opens("no", t("No")),
+		);
+	}
+
+	#without({ changes, busy }: AskedYes, without: AskedYes["changes"]): HTMLElement {
+		const good = changes.filter((change) => !this.#notGood.has(change.title));
+		const back = good.filter((change) => change.returns);
+		const along = good.filter((change) => !change.returns).map((change) => change.title);
+		const titles = listed(without.map((change) => change.title));
+		const label = t("What is wrong with “{titles}”? It hears this.", { titles });
+		this.#why.setAttribute("aria-label", label);
+		return h(
+			"form",
+			{
+				class: "thread-no",
+				onsubmit: (event: SubmitEvent) => {
+					event.preventDefault();
+					const why = this.#why.value.trim();
+					const mayReturn = back.flatMap((change) => (change.returns ? [change.returns] : []));
+					this.#ask?.say(false, { ...(why ? { why } : {}), mayReturn });
+				},
+			},
+			h("span", { class: "thread-no-label" }, label),
+			this.#why,
+			h(
+				"p",
+				{ class: "thread-yes-may", role: "status" },
+				[
+					back.length
+						? t("What is good comes back for your yes, without “{titles}”.", { titles })
+						: t("None of it is used."),
+					along.length && back.length
+						? t("“{titles}” goes back with it, because nobody has tried it by itself.", { titles: listed(along) })
+						: "",
+				]
+					.filter(Boolean)
+					.join(" "),
+			),
+			h(
+				"div",
+				{ class: "thread-yes-acts" },
+				h(
+					"button",
+					{ type: "submit", class: "btn btn-primary", disabled: busy },
+					back.length ? t("Send back without “{titles}”", { titles }) : t("Say no to all of it"),
+				),
+			),
+		);
 	}
 
 	#change({ busy }: AskedYes): HTMLElement {
@@ -276,90 +399,29 @@ export class YesCard {
 		);
 	}
 
-	#press(act: NonNullable<AskedYes["receipt"]>["acts"][number]): HTMLElement {
-		const el = button(
-			act.label,
-			() => {
-				if (!act.sure || el.dataset.sure) {
-					act.press();
-					return;
-				}
-				el.dataset.sure = "true";
-				el.textContent = act.sure;
-			},
-			{ disabled: act.busy },
-		);
-		return el;
-	}
-
-	#no({ changes, busy }: AskedYes, several: boolean): HTMLElement {
+	#no({ changes, busy }: AskedYes): HTMLElement {
 		const label = t("Why not? It hears this.");
 		this.#why.setAttribute("aria-label", label);
-		const returning = changes.filter((change) => change.returns);
-		const submit = h("button", { type: "submit", class: "btn btn-danger" });
-		const hint = h("p", { class: "thread-yes-may", role: "status" });
-		const sync = () => {
-			const back = returning.filter((change) => this.#mayReturn.has(change.returns!)).length;
-			const all = several && back === returning.length;
-			submit.disabled = busy || all;
-			submit.textContent = back
-				? t("Say no to the rest")
-				: changes.length > 1
-					? t("Say no to all of it")
-					: t("Say no to it");
-			hint.textContent = all ? t("If all of it may come back, ask for a change instead.") : "";
-			hint.hidden = !all;
-		};
-		sync();
 		return h(
 			"form",
 			{
 				class: "thread-no",
 				onsubmit: (event: SubmitEvent) => {
 					event.preventDefault();
-					if (submit.disabled) return;
 					const why = this.#why.value.trim();
-					const mayReturn = returning.flatMap(({ returns }) => (this.#mayReturn.has(returns!) ? [returns!] : []));
-					this.#ask?.say(false, { ...(why ? { why } : {}), mayReturn: several ? mayReturn : [] });
+					this.#ask?.say(false, { ...(why ? { why } : {}), mayReturn: [] });
 				},
 			},
-			several
-				? h(
-						"ul",
-						null,
-						changes.map(({ title, returns }) =>
-							h(
-								"li",
-								null,
-								h("strong", null, title),
-								returns
-									? h(
-											"label",
-											null,
-											h("input", {
-												type: "checkbox",
-												checked: this.#mayReturn.has(returns),
-												"aria-label": t("{title} may come back", { title }),
-												onchange: (event: Event) => {
-													if ((event.target as HTMLInputElement).checked) this.#mayReturn.add(returns);
-													else this.#mayReturn.delete(returns);
-													sync();
-												},
-											}),
-											t("This one may come back"),
-										)
-									: null,
-							),
-						),
-					)
-				: null,
-			hint,
 			h("span", { class: "thread-no-label" }, label),
 			this.#why,
 			h(
 				"div",
 				{ class: "thread-yes-acts" },
-				submit,
+				h(
+					"button",
+					{ type: "submit", class: "btn btn-danger", disabled: busy },
+					changes.length > 1 ? t("Say no to all of it") : t("Say no to it"),
+				),
 				button(t("Cancel"), () => this.#write(undefined), { disabled: busy }),
 			),
 		);

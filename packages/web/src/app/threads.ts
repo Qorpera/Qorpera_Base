@@ -375,8 +375,9 @@ export class ThreadRoom {
 				await this.refresh();
 				return changedWords();
 			}
-			if (!yes && no?.mayReturn.length) await this.#client.refuse(handIn.handInId, no.mayReturn, no.why);
-			else await this.#surfaces.answerShownWork(sessionId, { [changeId]: change.headSha }, yes, no?.why);
+			const shown = { [changeId]: change.headSha };
+			if (!yes && no?.mayReturn.length) await this.#client.refuse(handIn.handInId, shown, no.mayReturn, no.why);
+			else await this.#surfaces.answerShownWork(sessionId, shown, yes, no?.why);
 			await this.refresh();
 			this.#changed();
 			return undefined;

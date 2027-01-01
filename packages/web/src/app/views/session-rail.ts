@@ -7,6 +7,7 @@ import { companySessionsOf } from "../company-sessions.ts";
 import { navigate, surfaceHash } from "../router.ts";
 import { surfaceKindEmblem, surfaceLookOf } from "../surface-kinds.ts";
 import { surfacesOf } from "../surfaces-store.ts";
+import { nowTone } from "../thread-words.ts";
 import { threadsOf, threadsOn } from "../threads.ts";
 import { askForSession, openOldNeeds } from "./company-home.ts";
 import { SessionList } from "./session-list.ts";
@@ -122,7 +123,8 @@ export class SessionRail {
 			place.id,
 			on ? threadRows(this.#company.profile.profileId, threads.threads, now) : undefined,
 		);
-		const working = on ? threads.places.atWork : (view?.working.length ?? 0) + (view?.workingElsewhere ?? 0);
+		const sessions = (view?.working.length ?? 0) + (view?.workingElsewhere ?? 0);
+		const working = sessions + (on ? threads.threads.filter(({ now }) => nowTone(now) === "working").length : 0);
 		const places = (on ? threads.places.places : view?.places) ?? null;
 		const plans = view?.plans ?? 0;
 		const key = JSON.stringify([view !== undefined, on, working, places, plans, t("The company")]);

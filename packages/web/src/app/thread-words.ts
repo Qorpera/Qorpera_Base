@@ -9,7 +9,7 @@ import type {
 	ThreadWait,
 } from "@qorpera/contracts";
 import { presentationLocale, t } from "../ui/preferences.ts";
-import { whenWords } from "./company-words.ts";
+import { clockWords, whenWords } from "./company-words.ts";
 import { takeBackState } from "./take-back.ts";
 
 export type ThreadTone = "working" | "quiet" | "needs" | "plain" | "failed";
@@ -18,7 +18,7 @@ const TONES: Readonly<Record<ThreadNow, ThreadTone>> = {
 	working: "working",
 	being_tried: "working",
 	needs_you: "needs",
-	back: "needs",
+	back: "plain",
 	stopped: "failed",
 	next: "plain",
 	waits_for_place: "plain",
@@ -32,7 +32,10 @@ export function nowTone(now: ThreadNow): ThreadTone {
 	return TONES[now];
 }
 
-export function nowWords(thread: Pick<ThreadSummary, "now" | "restsUntil">, now: number): string {
+export function nowWords(
+	thread: Pick<ThreadSummary, "now" | "restsUntil" | "needsYou" | "startedBy">,
+	now: number,
+): string {
 	switch (thread.now) {
 		case "working":
 			return t("Working now");
@@ -55,22 +58,61 @@ export function nowWords(thread: Pick<ThreadSummary, "now" | "restsUntil">, now:
 		case "paused":
 			return t("Paused");
 		case "back":
-			return t("Gives its goal back to you");
+			return thread.needsYou > 0
+				? t("Gives its goal back to you")
+				: t("Gave its goal back to {name}", { name: thread.startedBy });
 		case "ended":
 			return t("Ended");
 	}
 }
 
+export function whyWords({ whyCode, nowWhy, startedBy }: ThreadSummary): string | null {
+	switch (whyCode) {
+		case "switched_off":
+			return t("Agents are switched off in this company.");
+		case "company_paused":
+			return t("The company is paused.");
+		case "no_hours":
+			return t("The company has no computer hours left.");
+		case "not_payer":
+			return t("{name}'s Claude plan does not pay for the company's own work now, so it only answers.", {
+				name: startedBy,
+			});
+		case "used_up":
+			return t("The Claude plan that pays is used up for now.");
+		case "sign_in":
+			return t("The Claude login that pays is signed out.");
+		case "no_plan":
+			return t("No Claude plan can pay for the company's own work right now.");
+		case "share_used":
+			return t("The company has used its share of the Claude plan for now.");
+		case "room_unknown":
+			return t("Nobody knows yet how much of the Claude plan is left.");
+		case "no_machine":
+			return t("No machine has taken its turn yet.");
+		case "could_not_start":
+			return t("It could not start. It tries again by itself.");
+		case "nightly_copy":
+			return t("The nightly copy of the company's files comes first.");
+		default:
+			return nowWhy;
+	}
+}
+
+export function needsALogin({ whyCode }: ThreadSummary): boolean {
+	return whyCode === "sign_in" || whyCode === "no_plan";
+}
+
 function waitShort({ title, before }: ThreadWait, yours: boolean): string {
 	if (before > 0)
 		return yours
-			? t("“{title}” and {count} before it wait for your yes", { title, count: before })
-			: t("“{title}” and {count} before it wait for a member's yes", { title, count: before });
+			? t("“{title}” and {count} more wait for your yes", { title, count: before })
+			: t("“{title}” and {count} more wait for a member's yes", { title, count: before });
 	return yours ? t("“{title}” waits for your yes", { title }) : t("“{title}” waits for a member's yes", { title });
 }
 
 function asksSomething(thread: ThreadSummary): boolean {
-	return thread.needsYou > thread.waits.length;
+	return thread.needsYou - (thread.now === "back" ? 1 : 0) > thread.waits.length;
 }
 
 export function waitsForYou(thread: ThreadSummary): string | undefined {
@@ -78,6 +120,7 @@ export function waitsForYou(thread: ThreadSummary): string | undefined {
 	if (needsYou === 0) return undefined;
 	const [only] = waits;
 	if (needsYou === 1) {
+		if (now === "back") return t("Gives its goal back to you");
 		if (asksSomething(thread)) return now === "needs_you" && nowWhy ? nowWhy : t("It asks you something");
 		if (only) return waitShort(only, true);
 	}
@@ -108,20 +151,22 @@ export function threadStands(
 	now: number,
 ): { readonly tone: ThreadTone; readonly says: string; readonly doing?: string } {
 	const works = thread.now === "working" || thread.now === "stopping";
-	if (!works && thread.needsYou > 0)
-		return { tone: "needs", says: t("Needs you"), doing: waitsLong(thread, now) ?? "" };
+	if (thread.needsYou > 0)
+		return works
+			? { tone: "working", says: nowWords(thread, now), doing: waitsForYou(thread) ?? "" }
+			: { tone: "needs", says: t("Needs you"), doing: waitsLong(thread, now) ?? "" };
 	if (thread.now === "needs_you") {
 		const doing = waitsLong(thread, now);
 		return { tone: "plain", says: t("Waits for a member"), ...(doing ? { doing } : {}) };
 	}
-	const doing = works ? thread.doing : thread.now === "rests" ? t("The last time moved nothing.") : thread.nowWhy;
+	const doing = works ? thread.doing : thread.now === "rests" ? t("The last time moved nothing.") : whyWords(thread);
 	return { tone: nowTone(thread.now), says: nowWords(thread, now), ...(doing ? { doing } : {}) };
 }
 
 export function threadLine(thread: ThreadSummary, now: number): string {
-	const waits = waitsForYou(thread);
-	if (waits) return waits;
 	const { says, doing } = threadStands(thread, now);
+	const waits = waitsForYou(thread);
+	if (waits) return thread.now === "working" || thread.now === "stopping" ? `${says} · ${waits}` : waits;
 	return doing && thread.now !== "rests" ? doing : says;
 }
 
@@ -182,7 +227,7 @@ export interface ThingFacts {
 }
 
 export function resultState(
-	handIn: Pick<ThreadHandIn, "state" | "mayDecide"> & Partial<Pick<ThreadHandIn, "takeBack">>,
+	handIn: Pick<ThreadHandIn, "state" | "mayDecide"> & Partial<Pick<ThreadHandIn, "changedAt" | "takeBack">>,
 	thing: ThingFacts,
 ): string {
 	const goes = handIn.state === "live" ? takeBackState(handIn.takeBack) : undefined;
@@ -202,7 +247,10 @@ export function resultState(
 			if (thing.seen === undefined) return t("On the page");
 			return thing.seen ? t("Live") : t("On the page, but the page is not public");
 		},
-		undone: () => t("Taken back"),
+		undone: () =>
+			handIn.changedAt
+				? t("Gone since {time}", { time: clockWords(handIn.changedAt, Date.now()) })
+				: t("Taken back"),
 		dropped: () => t("Not used"),
 	};
 	return words[handIn.state]();
@@ -214,6 +262,23 @@ export type EntryLook =
 	| { readonly as: "event"; readonly says: string; readonly saw?: string; readonly good?: boolean }
 	| { readonly as: "found"; readonly found: ThreadEntry["found"]; readonly says: string }
 	| { readonly as: "none" };
+
+const OUTCOMES: ReadonlySet<ThreadEntry["kind"]> = new Set(["landed", "live", "undone"]);
+
+export function outcomesOf(
+	entries: readonly ThreadEntry[],
+	handIns: readonly ThreadHandIn[],
+): ReadonlyMap<number, ThreadHandIn> {
+	const last = new Map<string, number>();
+	for (const { seq, kind, handInId } of entries) if (handInId && OUTCOMES.has(kind)) last.set(handInId, seq);
+	return new Map(
+		handIns.flatMap((handIn) => {
+			const seq = last.get(handIn.handInId);
+			const told = handIn.state === "landed" || handIn.state === "live" || handIn.state === "undone";
+			return seq !== undefined && told ? [[seq, handIn] as const] : [];
+		}),
+	);
+}
 
 export function entryLook(
 	entry: ThreadEntry,
@@ -351,7 +416,7 @@ export function backWords(title: string): string {
 	return t("Please take “{title}” back.", { title });
 }
 
-const ASKS_BACK = /^(?:Please take “.+” back|Tag “.+” tilbage)/;
+const ASKS_BACK = /^(?:Please take “.+” back|Tag [“»].+[”«] tilbage)/;
 
 interface SentAbout {
 	readonly handInId?: string;
@@ -360,26 +425,46 @@ interface SentAbout {
 	readonly state: string;
 }
 
+export interface SaidAbout {
+	readonly at: string;
+	readonly says: string;
+}
+
 function lastSaidOf(
 	{ handInId, changedAt }: ThreadHandIn,
 	entries: readonly ThreadEntry[],
 	sent: readonly SentAbout[],
 	fits: (says: string) => boolean,
-): string | undefined {
+): SaidAbout | undefined {
 	const waiting = sent.find((word) => word.handInId === handInId && word.state !== "refused" && fits(word.says));
-	if (waiting) return waiting.at;
+	if (waiting) return waiting;
 	return entries
 		.filter((entry) => entry.kind === "said" && entry.handInId === handInId && entry.from.kind === "member")
 		.filter((entry) => entry.at >= changedAt && fits(entry.says))
-		.at(-1)?.at;
+		.at(-1);
 }
 
 export function askedBackAt(handIn: ThreadHandIn, entries: readonly ThreadEntry[], sent: readonly SentAbout[]) {
-	return lastSaidOf(handIn, entries, sent, (says) => ASKS_BACK.test(says));
+	return lastSaidOf(handIn, entries, sent, (says) => ASKS_BACK.test(says))?.at;
 }
 
-export function askedForChangeAt(handIn: ThreadHandIn, entries: readonly ThreadEntry[], sent: readonly SentAbout[]) {
+export function askedForChange(
+	handIn: ThreadHandIn,
+	entries: readonly ThreadEntry[],
+	sent: readonly SentAbout[],
+): SaidAbout | undefined {
 	return lastSaidOf(handIn, entries, sent, (says) => !ASKS_BACK.test(says));
+}
+
+export function madeAfter(
+	{ handInId, changedAt }: ThreadHandIn,
+	entries: readonly ThreadEntry[],
+): SaidAbout | undefined {
+	const about = entries.filter((entry) => entry.handInId === handInId && entry.at <= changedAt);
+	const ask = about
+		.filter((entry) => entry.kind === "said" && entry.from.kind === "member" && !ASKS_BACK.test(entry.says))
+		.at(-1);
+	return ask && about.some((entry) => entry.kind === "handed_in" && entry.seq > ask.seq) ? ask : undefined;
 }
 
 export function togetherWith(pieces: readonly YesPiece[]): string | undefined {

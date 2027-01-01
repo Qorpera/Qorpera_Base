@@ -264,3 +264,11 @@ a.company-thing:focus-visible { outline: 2px solid var(--ring); outline-offset: 
 @media (forced-colors: active) {
 	.session-row-dot, .session-places-squares i.is-filled { background: CanvasText; }
 }
+.company-day-facts dd button { padding: 0; border: 0; background: none; color: var(--text); font: inherit; font-weight: 660; text-align: left; text-decoration: underline; text-decoration-color: var(--border-strong); text-underline-offset: 3px; cursor: pointer; }
+.company-letters { width: 100%; }
+.company-letters > summary { cursor: pointer; }
+.company-letters > p { margin-top: 6px; color: var(--text-muted); font-size: 13px; }
+.company-letters .letters { margin-top: 4px; }
+.company-each .letter summary { display: grid; cursor: pointer; }
+.company-each .letter summary::after { margin: 0; }
+.company-each .letter { color: var(--text); }
