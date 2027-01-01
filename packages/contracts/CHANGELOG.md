@@ -1,7 +1,7 @@
 # Changelog
 
 ## [Unreleased]
-- Secrets that nobody has released for agents (`threads.ts`, migration `20261001532000`): `secretsNotReleased` on `ThreadList`. A thread gets none of them; `notReleased` in its turn and in the vault's answer names them.
+- Secrets that nobody has released for agents (`threads.ts`, migration `20261001532000`): `secretsNotReleased` on `ThreadList`. A thread gets none of them; `notReleased` in its turn and in the vault's answer names them, and `connectionsNotReleased` the MCP servers where others are signed in.
 - A turn of an agent thread can say which secrets its things have (`ThreadSecrets` in `threads.ts`): names for each thing, and the names left out of the turn because two things have different secrets under them. Never a value.
 - `SURFACE_SESSION_ORIGIN_KINDS` (`surfaces.ts`) knows `thread`: the session of what an agent thread hands in. Nothing writes it yet; a page that is open already reads it once the database does.
 - `about` on `ThreadEntry` (`threads.ts`, migration `20261001524000`): the title a hand-in had at that moment, and what the stranger, the check or the member said of it, so that a page can tell why something came back in its own words. `unchanged` is a kind of entry and a word that waits, and `undone` and `dropped` lead back to `waiting`. `holds` on `ThreadHandIn` lists what a hand-in holds, `qorpera_refuse_hand_in` refuses it and names what may come back, and `parts` and `back` on `ThreadSettled` carry both to the executor.

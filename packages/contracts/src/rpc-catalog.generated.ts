@@ -11,8 +11,8 @@ export interface RpcCatalogEntry {
 export const RPC_CATALOG_META = {
 	migrationCount: 1045,
 	lastMigration: "20261001532000_threads_on_after_a_look.sql",
-	migrationsSha256: "732810b575d6277f7e8bb98920497cd8fb8e7e7ef489220af588f38cecb7cec4",
-	rpcCount: 3655,
+	migrationsSha256: "e68f35df66b03090b56188d2a56f9638c6aaf9e72882a719936efed52481e3fe",
+	rpcCount: 3657,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -3451,6 +3451,7 @@ export const RPC_CATALOG = {
 	qorpera_thread_claim: { overloads: [{ r: ["p_worker_id"], o: [] }], roles: [] },
 	qorpera_thread_clash_noted: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_thread_clock: { overloads: [{ r: ["p_time","p_now"], o: [] }], roles: [] },
+	qorpera_thread_connections_kept_back: { overloads: [{ r: ["p_session","p_owner_user_id"], o: [] }], roles: [] },
 	qorpera_thread_drops: { overloads: [{ r: ["p_hand_in","p_why"], o: [] }], roles: [] },
 	qorpera_thread_entry: { overloads: [{ r: ["p_entry"], o: [] }], roles: [] },
 	qorpera_thread_escalates: { overloads: [{ r: ["p_session","p_reason","p_summary"], o: [] }], roles: [] },
@@ -3499,6 +3500,7 @@ export const RPC_CATALOG = {
 	qorpera_thread_round_ends: { overloads: [{ r: ["p_round_id","p_at"], o: [] }], roles: [] },
 	qorpera_thread_round_opens: { overloads: [{ r: ["p_thread_id"], o: [] }], roles: [] },
 	qorpera_thread_rounds_text: { overloads: [{ r: ["p_thread_id","p_newest"], o: [] }], roles: [] },
+	qorpera_thread_run: { overloads: [{ r: ["p_run_id"], o: [] }], roles: [] },
 	qorpera_thread_runs: { overloads: [{ r: ["p_thread"], o: [] }], roles: [] },
 	qorpera_thread_same_goal: { overloads: [{ r: ["p_profile_id","p_except","p_goal","p_at"], o: [] }], roles: [] },
 	qorpera_thread_says: { overloads: [{ r: ["p_binding","p_lines"], o: [] }], roles: ["service_role"] },

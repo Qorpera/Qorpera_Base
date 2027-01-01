@@ -9,15 +9,17 @@ do $$ begin
 		raise exception '20261001532000 does not know qorpera_thread_secret_names any more'; end if;
 end $$;
 
--- WHY: by the secret and not by its name alone. Somebody read what this one is for, and another one that comes under the same name was read by nobody.
+-- WHY: by the secret and its version, and not by its name alone. Somebody read what this one is for; another one that comes under the same name, or another value behind it, was read by nobody.
 create table public.qorpera_thread_secrets (
 	secret_id uuid primary key references public.qorpera_cloud_secrets(id) on delete cascade,
 	profile_id uuid not null references public.qorpera_profiles(id) on delete cascade,
 	name text not null check (char_length(name) between 1 and 64),
 	seen_at timestamptz not null default clock_timestamp(),
+	seen_version bigint not null check (seen_version >= 1),
+	released_version bigint check (released_version >= 1),
 	released_at timestamptz,
 	released_by text check (char_length(btrim(released_by)) between 1 and 80),
-	check ((released_at is null) = (released_by is null))
+	check (num_nulls(released_at, released_by, released_version) in (0, 3))
 );
 create index qorpera_thread_secrets_company on public.qorpera_thread_secrets(profile_id);
 alter table public.qorpera_thread_secrets enable row level security;
@@ -29,14 +31,14 @@ create constraint trigger qorpera_live_hint after insert or update or delete on 
 
 -- WHY: a thread runs commands of its own, and with a mail provider's key it writes to people outside past every check. The list may be longer than what one shell would get, and never shorter.
 create function public.qorpera_threads_secrets_seen(p_profile_id uuid)
-returns table (secret_id uuid, name text, owner_user_id uuid) language sql stable security definer set search_path = '' as $$
+returns table (secret_id uuid, name text, owner_user_id uuid, version bigint) language sql stable security definer set search_path = '' as $$
 	with company as (
 		select known.profile_id, known.environment_id from public.qorpera_company_cofounders as known where known.profile_id = p_profile_id
 	), payer as (
 		select pulse.owner_user_id as user_id from public.qorpera_surface_automations as pulse where pulse.profile_id = p_profile_id and pulse.key = 'cofounder-pulse'
 		union select thread.payer_user_id from public.qorpera_threads as thread where thread.profile_id = p_profile_id and thread.state <> 'ended'
 	)
-	select secret.id, upper(secret.secret_name), secret.owner_user_id from company join public.qorpera_cloud_secrets as secret on secret.profile_id = company.profile_id and secret.environment_id = company.environment_id
+	select secret.id, upper(secret.secret_name), secret.owner_user_id, secret.current_version from company join public.qorpera_cloud_secrets as secret on secret.profile_id = company.profile_id and secret.environment_id = company.environment_id
 	where secret.connector_id = 'environment' and secret.status = 'active' and (secret.owner_kind = 'member' and secret.owner_user_id in (select payer.user_id from payer)
 		or secret.owner_kind = 'company' and exists (select 1 from public.qorpera_coding_environment_grants as given where given.secret_id = secret.id and given.status = 'active'))
 $$;
@@ -49,13 +51,24 @@ $$;
 create function public.qorpera_threads_secrets_not_released(p_profile_id uuid)
 returns text[] language sql stable security definer set search_path = '' as $$
 	select coalesce(array_agg(distinct seen.name order by seen.name), '{}') from public.qorpera_threads_secrets_seen(p_profile_id) as seen
-	where not exists (select 1 from public.qorpera_thread_secrets as known where known.secret_id = seen.secret_id and known.released_at is not null)
+	where not exists (select 1 from public.qorpera_thread_secrets as known where known.secret_id = seen.secret_id and known.released_version = seen.version)
 $$;
 
 create function public.qorpera_coding_secret_released(p_session public.qorpera_coding_sessions, p_secret_id uuid)
 returns boolean language sql stable security definer set search_path = '' as $$
 	select not public.qorpera_thread_worker(p_session.worker_id)
-		or exists (select 1 from public.qorpera_thread_secrets as known where known.secret_id = p_secret_id and known.profile_id = p_session.profile_id and known.released_at is not null)
+		or exists (select 1 from public.qorpera_thread_secrets as known join public.qorpera_cloud_secrets as secret on secret.id = known.secret_id and secret.current_version = known.released_version
+			where known.secret_id = p_secret_id and known.profile_id = p_session.profile_id)
+$$;
+
+create function public.qorpera_thread_run(p_run_id uuid)
+returns boolean language sql stable security definer set search_path = '' as $$ select coalesce(public.qorpera_thread_worker((public.qorpera_run_worker(p_run_id)).id), false) $$;
+
+-- WHY: somebody signed in to them for their own work, and with a mail or a customer service behind one a thread would write to people outside. There is no release for them yet, so a thread has none.
+create function public.qorpera_thread_connections_kept_back(p_session public.qorpera_coding_sessions, p_owner_user_id uuid)
+returns jsonb language sql stable security definer set search_path = '' as $$
+	select jsonb_agg(distinct sign_in.origin order by sign_in.origin) from public.qorpera_coding_mcp_sign_ins as sign_in join public.qorpera_cloud_secrets as secret on secret.id = sign_in.secret_id and secret.connector_id = 'mcp' and secret.status = 'active'
+	where secret.profile_id = p_session.profile_id and secret.environment_id = p_session.environment_id and (secret.owner_kind = 'company' or secret.owner_kind = 'member' and secret.owner_user_id = p_owner_user_id)
 $$;
 
 create function public.qorpera_switch_threads_on(p_profile_id uuid, p_names_read text[], p_read_by text)
@@ -65,6 +78,7 @@ declare
 	v_read constant text[] := (select coalesce(array_agg(distinct upper(btrim(given.name)) order by upper(btrim(given.name))), '{}') from unnest(p_names_read) as given(name) where btrim(given.name) <> '');
 	v_by constant text := left(btrim(p_read_by), 80);
 	v_now constant timestamptz := clock_timestamp();
+	v_list jsonb;
 	v_seen text[];
 	v_not_read text;
 	v_not_there text;
@@ -74,14 +88,15 @@ begin
 	select company.* into v_company from public.qorpera_fill_places_companies as company where company.profile_id = p_profile_id for no key update;
 	if not found or v_company.sentences_by is distinct from 'session' then raise exception 'This company is not prepared for threads' using errcode = '55000'; end if;
 	if v_company.threads_from is not null then raise exception 'Threads are on in this company already, since %', v_company.threads_from using errcode = '55000'; end if;
-	v_seen := public.qorpera_threads_secret_names(p_profile_id);
+	-- WHY: read once. What is compared is what is released, and a secret that comes in this very moment is released by nobody.
+	select coalesce(jsonb_agg(to_jsonb(seen)), '[]'), coalesce(array_agg(distinct seen.name), '{}') into v_list, v_seen from public.qorpera_threads_secrets_seen(p_profile_id) as seen;
 	select string_agg(name, ', ' order by name) into v_not_read from (select unnest(v_seen) except select unnest(v_read)) as more(name);
 	select string_agg(name, ', ' order by name) into v_not_there from (select unnest(v_read) except select unnest(v_seen)) as gone(name);
 	if v_not_read is not null or v_not_there is not null then
 		raise exception 'Threads stay off. % Look again at what this company''s threads can see.', concat_ws(' ', 'You have not read: ' || v_not_read || '.', 'Not there, or not any more: ' || v_not_there || '.') using errcode = '55000'; end if;
 	delete from public.qorpera_thread_secrets where profile_id = p_profile_id;
-	-- WHY: only what stands on the list that was read; a secret that came in this very moment is released by nobody.
-	insert into public.qorpera_thread_secrets(secret_id, profile_id, name, seen_at, released_at, released_by) select seen.secret_id, p_profile_id, seen.name, v_now, v_now, v_by from public.qorpera_threads_secrets_seen(p_profile_id) as seen where seen.name = any (v_read);
+	insert into public.qorpera_thread_secrets(secret_id, profile_id, name, seen_at, seen_version, released_version, released_at, released_by)
+	select listed.secret_id, p_profile_id, listed.name, v_now, listed.version, listed.version, v_now, v_by from jsonb_to_recordset(v_list) as listed(secret_id uuid, name text, version bigint);
 	perform set_config('qorpera.threads_looked_at', p_profile_id::text, true);
 	update public.qorpera_fill_places_companies set threads_from = v_now where profile_id = p_profile_id;
 	perform set_config('qorpera.threads_looked_at', '', true);
@@ -98,22 +113,26 @@ begin
 	if not v_name = any (public.qorpera_threads_secret_names(p_profile_id)) then
 		raise exception 'The threads of this company see no secret called %', coalesce(v_name, 'nothing') using errcode = '55000'; end if;
 	if not v_name = any (public.qorpera_threads_secrets_not_released(p_profile_id)) then raise exception '% is released already', v_name using errcode = '55000'; end if;
-	insert into public.qorpera_thread_secrets as known(secret_id, profile_id, name, released_at, released_by) select seen.secret_id, p_profile_id, seen.name, clock_timestamp(), v_by from public.qorpera_threads_secrets_seen(p_profile_id) as seen where seen.name = v_name
-	on conflict (secret_id) do update set released_at = excluded.released_at, released_by = excluded.released_by where known.released_at is null;
+	insert into public.qorpera_thread_secrets as known(secret_id, profile_id, name, seen_version, released_version, released_at, released_by) select seen.secret_id, p_profile_id, seen.name, seen.version, seen.version, clock_timestamp(), v_by
+	from public.qorpera_threads_secrets_seen(p_profile_id) as seen where seen.name = v_name
+	on conflict (secret_id) do update set seen_version = excluded.seen_version, released_version = excluded.released_version, released_at = excluded.released_at, released_by = excluded.released_by
+	where known.released_version is distinct from excluded.released_version;
 	return public.qorpera_threads_secrets_not_released(p_profile_id);
 end $$;
 
 -- WHY: what is taken away falls out, or it would come back unread one day. What is new is told to the operator once, with the line that releases it.
 create function public.qorpera_thread_secrets_looked_at()
 returns void language plpgsql security definer set search_path = '' as $$
-declare v_company uuid; v_new text;
+declare v_company uuid; v_new record;
 begin
 	for v_company in select company.profile_id from public.qorpera_fill_places_companies as company where company.threads_from is not null order by 1 loop
 		begin
 			delete from public.qorpera_thread_secrets as known where known.profile_id = v_company and not exists (select 1 from public.qorpera_threads_secrets_seen(v_company) as seen where seen.secret_id = known.secret_id);
-			for v_new in with fresh as (insert into public.qorpera_thread_secrets(secret_id, profile_id, name) select seen.secret_id, v_company, seen.name from public.qorpera_threads_secrets_seen(v_company) as seen on conflict (secret_id) do nothing returning name)
-				select distinct fresh.name from fresh order by 1 loop
-				raise warning 'qorpera_threads: the threads of company % do not get the secret %, for nobody has released it for agents. Read what it is for, then: select public.qorpera_release_thread_secret(%, %, ''<who read it>'');', v_company, v_new, quote_literal(v_company), quote_literal(v_new);
+			for v_new in with fresh as (insert into public.qorpera_thread_secrets as known(secret_id, profile_id, name, seen_version) select seen.secret_id, v_company, seen.name, seen.version from public.qorpera_threads_secrets_seen(v_company) as seen
+					on conflict (secret_id) do update set seen_version = excluded.seen_version where known.seen_version < excluded.seen_version returning known.name, known.released_at is not null as changed)
+				select distinct fresh.name, fresh.changed from fresh order by 1, 2 loop
+				raise warning 'qorpera_threads: the threads of company % do not get the secret %, for %. Read what it is for, then: select public.qorpera_release_thread_secret(%, %, ''<who read it>'');', v_company, v_new.name,
+					case when v_new.changed then 'its value has changed since somebody released it for agents' else 'nobody has released it for agents' end, quote_literal(v_company), quote_literal(v_new.name);
 			end loop;
 		exception when others then raise warning 'The secrets of company % were not looked at: % (%)', v_company, sqlerrm, sqlstate;
 		end;
@@ -165,7 +184,8 @@ returns jsonb language sql stable security definer set search_path = '' as $$
 				order by things.sort_order, things.created_at, things.id), '[]') from things),
 			'leftOut', (select coalesce(jsonb_agg(name order by name), '[]') from names where differs and released))
 			|| (select case when count(*) > 0 then jsonb_build_object('notReleased', jsonb_agg(jsonb_build_object('name', kept.name, 'things', (select coalesce(jsonb_agg(things.id order by things.sort_order, things.created_at, things.id), '[]') from things
-				where exists (select 1 from held where held.repository = things.repository and held.name = kept.name and not held.released))) order by kept.name)) else '{}' end from kept))
+				where exists (select 1 from held where held.repository = things.repository and held.name = kept.name and not held.released))) order by kept.name)) else '{}' end from kept)
+			|| (select case when back.origins is null then '{}' else jsonb_build_object('connectionsNotReleased', back.origins) end from (select public.qorpera_thread_connections_kept_back(p_session, p_owner_user_id) as origins) as back))
 		else '{}' end
 $$;
 
@@ -179,11 +199,18 @@ declare
 			|| E'\tfrom public.qorpera_cloud_secrets as secret where secret.id = any(v_secret_ids) and not public.qorpera_coding_secret_released(v_session, secret.id);\n'
 			|| E'\tv_secret_ids := array(select known.id from unnest(v_secret_ids) as known(id) where public.qorpera_coding_secret_released(v_session, known.id));\n'],
 		array['public.qorpera_authorize_coding_environment(uuid,text,uuid,uuid,text,text)', E'''secrets'',v_secrets,''maskSecrets'',v_mask_secrets\n\t);', E'''secrets'',v_secrets,''maskSecrets'',v_mask_secrets\n\t) || case when v_kept_back is null then ''{}''::jsonb else jsonb_build_object(''notReleased'', v_kept_back) end;'],
+		array['public.qorpera_authorize_coding_mcp_sign_in(uuid,text,uuid,uuid,text,text)', E'\t\t\tand not public.qorpera_coding_stranger(v_session.surface_session_id)\n', E'\t\t\tand not public.qorpera_coding_stranger(v_session.surface_session_id) and not public.qorpera_thread_worker(v_session.worker_id)\n'],
+		-- WHY: no tool of a thread asks for these, and the next one that does must not find them open.
+		array['public.qorpera_list_native_connector_tools(jsonb)', E'and grant_row.staff_agent_id=v_run.staff_agent_id and grant_row.status=''active''\n\t\torder by', E'and grant_row.staff_agent_id=v_run.staff_agent_id and grant_row.status=''active'' and not public.qorpera_thread_run(v_run.id)\n\t\torder by'],
+		array['public.qorpera_native_connector_locked_grant(jsonb,uuid)', E'\tv_run := public.qorpera_native_tool_locked_run(p_binding);\n', E'\tv_run := public.qorpera_native_tool_locked_run(p_binding);\n\tif public.qorpera_thread_run(v_run.id) then raise exception ''The company''''s connections are not released for agents yet'' using errcode = ''42501''; end if;\n'],
+		array['public.qorpera_company_account_call(uuid,text,jsonb,uuid,text,text,text,uuid)', E'\tv_run := public.qorpera_native_tool_locked_run(p_binding);\n', E'\tv_run := public.qorpera_native_tool_locked_run(p_binding);\n\tif public.qorpera_thread_run(v_run.id) then raise exception ''The company''''s accounts are not released for agents yet'' using errcode = ''42501''; end if;\n'],
+		array['public.qorpera_fill_company_account(uuid,text,jsonb,uuid,text,text)', E'\tv_run := public.qorpera_native_tool_locked_run(p_binding);\n', E'\tv_run := public.qorpera_native_tool_locked_run(p_binding);\n\tif public.qorpera_thread_run(v_run.id) then raise exception ''The company''''s accounts are not released for agents yet'' using errcode = ''42501''; end if;\n'],
+		array['public.qorpera_run_image_gemini_key(public.qorpera_execution_runs)', E'elsif v_worker.id is not null and v_worker.species = ''coding'' then\n', E'elsif v_worker.id is not null and v_worker.species = ''coding'' and not public.qorpera_thread_worker(v_worker.id) then\n'],
 		array['public.qorpera_surface_claim_due_automations(integer)', E'\tperform public.qorpera_threads_pass(v_now);\n', E'\tperform public.qorpera_thread_secrets_looked_at();\n\tperform public.qorpera_threads_pass(v_now);\n'],
 		-- WHY: a member's own secret is theirs, so its name is shown to nobody else.
-		array['public.qorpera_read_threads(uuid)', E'''places'', jsonb_build_object(''places'', ', E'''secretsNotReleased'', case when v_on then (select coalesce(jsonb_agg(distinct seen.name order by seen.name), ''[]'') from public.qorpera_threads_secrets_seen(p_profile_id) as seen\n'
-			|| E'\t\t\twhere not exists (select 1 from public.qorpera_thread_secrets as known where known.secret_id = seen.secret_id and known.released_at is not null)\n'
-			|| E'\t\t\t\tand (seen.owner_user_id = v_user or seen.owner_user_id is null and public.qorpera_member_role(p_profile_id) in (''owner'', ''admin''))) else ''[]'' end,\n\t\t''places'', jsonb_build_object(''places'', ']];
+		array['public.qorpera_read_threads(uuid)', E'''places'', jsonb_build_object(''places'', ', E'''secretsNotReleased'', case when v_on then (select coalesce(jsonb_agg(jsonb_build_object(''name'', late.name, ''changed'', late.changed) order by late.name), ''[]'') from (\n'
+			|| E'\t\t\tselect seen.name, bool_or(known.released_at is not null) as changed from public.qorpera_threads_secrets_seen(p_profile_id) as seen left join public.qorpera_thread_secrets as known on known.secret_id = seen.secret_id\n'
+			|| E'\t\t\twhere known.released_version is distinct from seen.version and (seen.owner_user_id = v_user or seen.owner_user_id is null and public.qorpera_member_role(p_profile_id) in (''owner'', ''admin'')) group by seen.name) as late) else ''[]'' end,\n\t\t''places'', jsonb_build_object(''places'', ']];
 	v_definition text;
 	v_i integer;
 begin
@@ -197,4 +224,5 @@ end $$;
 
 revoke all on function public.qorpera_threads_secrets_seen(uuid), public.qorpera_threads_secret_names(uuid), public.qorpera_threads_secrets_not_released(uuid), public.qorpera_coding_secret_released(public.qorpera_coding_sessions,uuid),
 	public.qorpera_switch_threads_on(uuid,text[],text), public.qorpera_release_thread_secret(uuid,text,text), public.qorpera_thread_secrets_looked_at(), public.qorpera_threads_on_after_a_look(),
+	public.qorpera_thread_run(uuid), public.qorpera_thread_connections_kept_back(public.qorpera_coding_sessions,uuid),
 	public.qorpera_thread_secret_names(public.qorpera_coding_sessions,uuid) from public, anon, authenticated, service_role, qorpera_secret_broker;

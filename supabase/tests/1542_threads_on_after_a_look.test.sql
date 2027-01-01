@@ -28,6 +28,45 @@ begin
 	return case when v_answer ? 'notReleased' then (select coalesce(string_agg((entry.value ->> 'name') || '=' || right(entry.value ->> 'secretId', 2) || case when entry.value - array['name', 'secretId'] <> '{}' then ' AND MORE' else '' end, ' ' order by entry.place), 'empty')
 		from jsonb_array_elements(v_answer -> 'notReleased') with ordinality as entry(value, place)) else 'none' end;
 end $$;
+create function pg_temp.lk_page(p_user uuid) returns text language sql as $$
+	select coalesce(string_agg((late.value ->> 'name') || case when late.value -> 'changed' = 'true' then ' changed' else '' end, ', ' order by late.place), 'nothing')
+	from jsonb_array_elements(pg_temp.cis_member(p_user, format('select public.qorpera_read_threads(%L)', pg_temp.clp_company())) -> 'secretsNotReleased') with ordinality as late(value, place)
+$$;
+create function pg_temp.lk_vault(p_call text) returns text language plpgsql as $$
+declare v_self constant text := session_user; v text;
+begin
+	perform set_config('session_authorization', 'qorpera_secret_broker', true);
+	begin execute 'select (' || p_call || ')::text' into v; exception when others then v := sqlstate || ' ' || sqlerrm; end;
+	perform set_config('session_authorization', v_self, true);
+	return v;
+end $$;
+create function pg_temp.lk_connector(p_binding jsonb) returns text language sql as $$
+	select pg_temp.lk_vault(format('public.qorpera_authorize_cloud_secret_operation(%L, %L, %L, %L, %L, %L, %L, ''mail'', ''send'', 1, %L, ''https://mail.example.com'')', (select id from public.qorpera_cloud_secret_broker_authorities where profile_id = pg_temp.clp_company()),
+		repeat('7', 64), p_binding, extensions.gen_random_uuid(), repeat('a', 64), repeat('b', 64), extensions.gen_random_uuid(), repeat('c', 64)))
+$$;
+create function pg_temp.lk_account(p_binding jsonb) returns text language sql as $$
+	select pg_temp.lk_vault(format('public.qorpera_use_company_account(%L, %L, %L, %L, %L, %L, %L)', (select id from public.qorpera_cloud_secret_broker_authorities where profile_id = pg_temp.clp_company()), repeat('7', 64), p_binding, extensions.gen_random_uuid(), repeat('a', 64), repeat('b', 64), extensions.gen_random_uuid()))
+$$;
+create function pg_temp.lk_signs(p_worker uuid) returns text language sql as $$
+	select coalesce(right(said.v::jsonb #>> '{signIn,secretId}', 2), 'none') from (select pg_temp.lk_vault(format('public.qorpera_authorize_coding_mcp_sign_in(%L, %L, %L, %L, ''exec-1461'', ''https://mcp.example.com'')', (select id from public.qorpera_cloud_secret_broker_authorities where profile_id = pg_temp.clp_company()),
+		repeat('7', 64), p_worker, (select lease_token from public.qorpera_coding_sessions where worker_id = p_worker))) as v) as said
+$$;
+create function pg_temp.lk_connects(p_n text, p_owner uuid, p_origin text) returns void language plpgsql as $$
+begin
+	perform pg_temp.ts_secret(p_n, p_owner, public.qorpera_coding_mcp_secret_name(p_origin));
+	set local session_replication_role = replica;
+	update public.qorpera_cloud_secrets set connector_id = 'mcp' where right(id::text, 2) = p_n;
+	insert into public.qorpera_coding_mcp_sign_ins(secret_id, capture_ticket_id, profile_id, environment_id, origin) select id, extensions.gen_random_uuid(), profile_id, environment_id, p_origin from public.qorpera_cloud_secrets where right(id::text, 2) = p_n;
+	set local session_replication_role = origin;
+end $$;
+create function pg_temp.lk_changes(p_n text) returns void language plpgsql as $$
+begin
+	set local session_replication_role = replica;
+	insert into public.qorpera_cloud_secret_versions(secret_id, version, broker_authority_id, key_id, encrypted_envelope, envelope_sha256, created_by_user_id)
+	select secret_id, version + 1, broker_authority_id, key_id, encrypted_envelope || convert_to(' anew', 'UTF8'), encode(extensions.digest(encrypted_envelope || convert_to(' anew', 'UTF8'), 'sha256'), 'hex'), created_by_user_id from public.qorpera_cloud_secret_versions where right(secret_id::text, 2) = p_n order by version desc limit 1;
+	update public.qorpera_cloud_secrets set current_version = current_version + 1 where right(id::text, 2) = p_n;
+	set local session_replication_role = origin;
+end $$;
 create function pg_temp.lk_turn(p_binding jsonb) returns text language sql as $$
 	select (said.v -> 'secretNames')::text || ' left ' || (said.v #> '{threadSecrets,leftOut}')::text || ' kept ' || coalesce((select string_agg((kept.value ->> 'name') || '(' || coalesce((select string_agg(surface.slug, '+' order by thing.place) from jsonb_array_elements_text(kept.value -> 'things') with ordinality as thing(id, place)
 		join public.qorpera_surfaces as surface on surface.id = thing.id::uuid), '') || ')' || case when kept.value - array['name', 'things'] <> '{}' then ' AND MORE' else '' end, ' ' order by kept.place) from jsonb_array_elements(said.v #> '{threadSecrets,notReleased}') with ordinality as kept(value, place)), 'none') from (select public.qorpera_read_coding_turn_context(p_binding) as v) as said
@@ -66,6 +105,19 @@ begin
 	perform pg_temp.base_assert(v = 'ok' and public.qorpera_threads_on(pg_temp.clp_company()) and public.qorpera_threads_secrets_not_released(pg_temp.clp_company()) = '{}'
 		and (select string_agg(known.name || ' ' || known.released_by || ' ' || (known.released_at > clock_timestamp() - interval '1 minute')::text, ', ' order by known.name) from public.qorpera_thread_secrets as known) = 'DANAS_OWN Olga true, MAIL_KEY Olga true', '4: whoever has read all of them switches it on, and it is kept who and when: ' || v);
 
+	update public.qorpera_fill_places_companies set threads_from = null where profile_id = pg_temp.clp_company();
+	perform set_config('qorpera_test.lk_reads', '0', true);
+	alter function public.qorpera_threads_secrets_seen(uuid) rename to qorpera_threads_secrets_seen_once;
+	create function public.qorpera_threads_secrets_seen(p_profile_id uuid) returns table (secret_id uuid, name text, owner_user_id uuid, version bigint) language plpgsql volatile as $f$
+	begin
+		perform set_config('qorpera_test.lk_reads', (current_setting('qorpera_test.lk_reads')::integer + 1)::text, true);
+		return query select * from public.qorpera_threads_secrets_seen_once(p_profile_id);
+		if current_setting('qorpera_test.lk_reads')::integer > 1 then return query select secret.id, 'MAIL_KEY'::text, secret.owner_user_id, secret.current_version from public.qorpera_cloud_secrets as secret where secret.secret_name = 'not_given'; end if;
+	end $f$;
+	v := pg_temp.lk_switch('{danas_own,mail_key}', 'Ida');
+	perform pg_temp.base_assert(v = 'ok' and (select count(*) = 2 from public.qorpera_thread_secrets where released_at is not null), '16: what comes in the moment of switching on is released by nobody: ' || v || (select count(*) from public.qorpera_thread_secrets));
+	drop function public.qorpera_threads_secrets_seen(uuid);
+	alter function public.qorpera_threads_secrets_seen_once(uuid) rename to qorpera_threads_secrets_seen;
 	update public.qorpera_fill_places_companies set threads_from = null where profile_id = pg_temp.clp_company();
 	perform pg_temp.base_assert(pg_temp.lk_release('mail_key') like '55000%not on in this company%', '4: off, there is nothing to release');
 	v := pg_temp.cis_error(format('insert into public.qorpera_fill_places_companies(profile_id, sentences_by, threads_from) values (%L, ''session'', now())', extensions.gen_random_uuid()));
@@ -109,8 +161,8 @@ begin
 
 	perform public.qorpera_thread_secrets_looked_at(); perform public.qorpera_thread_secrets_looked_at();
 	perform pg_temp.ts_is('7: they stand there unreleased', (select string_agg(known.name || coalesce(' ' || known.released_by, ''), ', ' order by known.name) from public.qorpera_thread_secrets as known), 'DATABASE_URL, NOTES_KEY, PAY_KEY, PERSONAL_KEY');
-	perform pg_temp.ts_is('7: who pays sees their own', (pg_temp.cis_member(pg_temp.cis_dana(), format('select public.qorpera_read_threads(%L)', pg_temp.clp_company())) -> 'secretsNotReleased')::text, '["PERSONAL_KEY"]');
-	perform pg_temp.ts_is('7: an owner those of the company, and nobody else''s', (pg_temp.cis_member(v_owner, format('select public.qorpera_read_threads(%L)', pg_temp.clp_company())) -> 'secretsNotReleased')::text, '["DATABASE_URL", "NOTES_KEY", "PAY_KEY"]');
+	perform pg_temp.ts_is('7: who pays sees their own', pg_temp.lk_page(pg_temp.cis_dana()), 'PERSONAL_KEY');
+	perform pg_temp.ts_is('7: an owner those of the company, and nobody else''s', pg_temp.lk_page(v_owner), 'DATABASE_URL, NOTES_KEY, PAY_KEY');
 	perform pg_temp.base_assert(pg_temp.lk_release('no_such') like '55000%see no secret called NO\_SUCH%' and pg_temp.lk_release('pay_key', '') like '22023%who has read%', '7: only what is there is released, and by somebody');
 	perform pg_temp.ts_is('7: one is released, and it says what is left', public.qorpera_release_thread_secret(pg_temp.clp_company(), ' pay_key ', 'Olga')::text, '{DATABASE_URL,NOTES_KEY,PERSONAL_KEY}');
 	perform pg_temp.base_assert(pg_temp.lk_release('PAY_KEY') like '55000%released already%', '7: once');
@@ -126,6 +178,26 @@ begin
 	perform pg_temp.ts_is('8: both released, it is left out for the old reason', pg_temp.lk_turn(v_binding), '["PAY_KEY"] left ["DATABASE_URL"] kept NOTES_KEY() PERSONAL_KEY(shop+portal)');
 	perform public.qorpera_release_thread_secret(pg_temp.clp_company(), 'NOTES_KEY', 'Olga'); perform public.qorpera_release_thread_secret(pg_temp.clp_company(), 'PERSONAL_KEY', 'Olga');
 	perform pg_temp.ts_is('8: with nothing kept back it is as before', pg_temp.lk_turn(v_binding) || ' ' || pg_temp.lk_kept(v_worker, v_shop), '["NOTES_KEY", "PAY_KEY", "PERSONAL_KEY"] left ["DATABASE_URL"] kept none none');
+
+	perform pg_temp.lk_changes('03');
+	perform pg_temp.ts_is('13: another value behind a released name was read by nobody', pg_temp.ts_gets(v_worker, v_shop) || ' | ' || pg_temp.lk_kept(v_worker, v_shop) || ' | ' || pg_temp.lk_turn(v_binding), v_shop || ': DATABASE_URL=01 PERSONAL_KEY=04 | PAY_KEY=03 | ["NOTES_KEY", "PERSONAL_KEY"] left ["DATABASE_URL"] kept PAY_KEY(shop+portal)');
+	perform pg_temp.ts_is('13: and the page says that it was changed, to who may change it', pg_temp.lk_page(v_owner) || ' | ' || pg_temp.lk_page(pg_temp.cis_dana()), 'PAY_KEY changed | nothing');
+	perform public.qorpera_thread_secrets_looked_at();
+	perform pg_temp.ts_is('13: who read the old one still stands there', (select known.released_by || ' ' || known.released_version || ' of ' || known.seen_version from public.qorpera_thread_secrets as known where known.name = 'PAY_KEY'), 'Olga 1 of 2');
+	perform public.qorpera_release_thread_secret(pg_temp.clp_company(), 'PAY_KEY', 'Ida');
+	perform pg_temp.ts_is('13: read anew, it is given', pg_temp.lk_turn(v_binding) || ' ' || (select known.released_by || ' ' || known.released_version from public.qorpera_thread_secrets as known where known.name = 'PAY_KEY'), '["NOTES_KEY", "PAY_KEY", "PERSONAL_KEY"] left ["DATABASE_URL"] kept none Ida 2');
+
+	perform pg_temp.base_assert(not public.qorpera_read_coding_turn_context(v_binding) -> 'threadSecrets' ? 'connectionsNotReleased', '14: where nobody is signed in to anything nothing is said');
+	perform pg_temp.lk_connects('21', null, 'https://mcp.example.com'); perform pg_temp.lk_connects('22', pg_temp.cis_dana(), 'https://crm.example.com'); perform pg_temp.lk_connects('23', v_other, 'https://elsewhere.example.com');
+	perform pg_temp.ts_is('14: a thread is signed in nowhere, and reads where others are', pg_temp.lk_signs(v_worker) || ' ' || (public.qorpera_read_coding_turn_context(v_binding) #> '{threadSecrets,connectionsNotReleased}')::text, 'none ["https://crm.example.com", "https://mcp.example.com"]');
+
+	update public.qorpera_company_account_settings set enabled = true;
+	perform pg_temp.ts_is('15: no connector serves a thread', pg_temp.lk_connector(v_binding), '42501 The company''s connections are not released for agents yet');
+	perform pg_temp.ts_is('15: nor an account of the company', pg_temp.lk_account(v_binding), '42501 The company''s accounts are not released for agents yet');
+	perform pg_temp.base_assert((select bool_and(known.prosrc ~ 'qorpera_native_tool_locked_run\(p_binding\);\s+if public\.qorpera_thread_run\(v_run\.id\) then raise') from pg_proc as known where known.proname in ('qorpera_fill_company_account', 'qorpera_company_account_call', 'qorpera_native_connector_locked_grant'))
+		and (select known.prosrc ~ 'and not public\.qorpera_thread_run\(v_run\.id\)\s+order by' from pg_proc as known where known.proname = 'qorpera_list_native_connector_tools')
+		and (select known.prosrc ~ 'species = ''coding'' and not public\.qorpera_thread_worker\(v_worker\.id\) then' from pg_proc as known where known.proname = 'qorpera_run_image_gemini_key'), '15: each of the other doors asks first whose run it is');
+	perform pg_temp.base_assert(public.qorpera_thread_run((v_binding ->> 'runId')::uuid) and not public.qorpera_thread_run(extensions.gen_random_uuid()), '15: and knows a thread''s run from another');
 
 	set local session_replication_role = replica;
 	update public.qorpera_cloud_secrets set status = 'revoked', revoked_at = clock_timestamp() where right(id::text, 2) = '03';
@@ -149,6 +221,8 @@ begin
 	update public.qorpera_threads set worker_id = null where worker_id = v_worker;
 	set local session_replication_role = origin;
 	perform pg_temp.ts_is('11: an ordinary coding session has what it had', pg_temp.ts_gets(v_worker) || ' | ' || pg_temp.lk_kept(v_worker), 'company/desk: NOTES_KEY=06 OTHER_KEY=05 | none');
+	perform pg_temp.ts_is('14: and is signed in where it was', pg_temp.lk_signs(v_worker), '21');
+	perform pg_temp.base_assert(pg_temp.lk_connector(v_binding) not like '%not released for agents%' and pg_temp.lk_account(v_binding) not like '%not released for agents%', '15: and comes as far as before: ' || pg_temp.lk_connector(v_binding) || ' | ' || pg_temp.lk_account(v_binding));
 end $$;
 rollback to savepoint lk_ready;
 

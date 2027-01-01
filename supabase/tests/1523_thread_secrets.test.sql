@@ -69,7 +69,7 @@ begin
 	perform pg_temp.ts_secret('06', null, 'notes_key', array['company/desk']);
 	perform pg_temp.ts_secret('07', null, 'elsewhere_key', array['surfaces/elsewhere']);
 	perform pg_temp.ts_secret('08', null, 'ungranted_key');
-	insert into public.qorpera_thread_secrets(secret_id, profile_id, name, released_at, released_by) select secret.id, secret.profile_id, upper(secret.secret_name), clock_timestamp(), 'Dana'
+	insert into public.qorpera_thread_secrets(secret_id, profile_id, name, seen_version, released_version, released_at, released_by) select secret.id, secret.profile_id, upper(secret.secret_name), secret.current_version, secret.current_version, clock_timestamp(), 'Dana'
 	from public.qorpera_cloud_secrets as secret where secret.profile_id = pg_temp.clp_company() on conflict (secret_id) do nothing;
 	perform pg_temp.tr_checks_out(v_claim);
 
