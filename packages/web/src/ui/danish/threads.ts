@@ -270,4 +270,23 @@ export const THREADS: Readonly<Record<string, string>> = {
 		"Brevene kunne ikke læses lige nu. Luk, og åbn igen.",
 	"written by {name}": "skrevet af {name}",
 	"It could not start. It tries again by itself.": "Den kunne ikke komme i gang. Den prøver igen af sig selv.",
+	"It has just changed. Look at it once more.": "Det er lige blevet ændret. Se på det en gang til.",
+	"Something newer has come.": "Der er kommet noget nyere.",
+	"See it": "Se det",
+	"This letter can not be read here.": "Brevet kan ikke læses her.",
+	"Its text can not be read here. Look at it before you answer.":
+		"Teksten kan ikke læses her. Se på det, før du svarer.",
+	"New version {time}": "Ny version {time}",
+	"You asked: “{words}”": "Du bad om: »{words}«",
+	"{name} asked: “{words}”": "{name} bad om: »{words}«",
+	"It was not done: {why}": "Det blev ikke gjort: {why}",
+	"It was not done.": "Det blev ikke gjort.",
+	"Another agent has looked: {saw}": "En anden agent har set efter: {saw}",
+	"Another agent has looked, and it is so.": "En anden agent har set efter, og sådan er det.",
+	"Another agent has looked, and it is not so.": "En anden agent har set efter, og sådan er det ikke.",
+	"It can not be seen from outside: {saw}": "Det kan ikke ses udefra: {saw}",
+	"It can not be seen from outside.": "Det kan ikke ses udefra.",
+	"The agent says: {did} Nobody has looked whether it is so.":
+		"Agenten siger: {did} Ingen har set efter, om det passer.",
+	"Nobody has looked whether it is so.": "Ingen har set efter, om det er gjort.",
 };

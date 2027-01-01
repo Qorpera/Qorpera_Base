@@ -353,6 +353,17 @@ export class ThreadRoom {
 		return changedWords();
 	}
 
+	async wish(handIn: ThreadHandIn, says: string): Promise<string | undefined> {
+		try {
+			const changed = await this.#asShown(handIn);
+			if (changed) return changed;
+		} catch (error) {
+			return answerRefused(error).says;
+		}
+		this.write(says, { handInId: handIn.handInId });
+		return undefined;
+	}
+
 	async decide(
 		handIn: ThreadHandIn,
 		yes: boolean,

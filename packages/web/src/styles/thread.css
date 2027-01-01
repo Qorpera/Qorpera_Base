@@ -89,6 +89,13 @@
 .thread-yes-picture > .thread-thing-view { aspect-ratio: 16 / 10; }
 .thread-yes-picture-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
 .thread-yes-pick { justify-self: start; margin-top: 7px; }
+.thread-yes-wishes { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.thread-yes-wishes li { display: grid; gap: 1px; padding-left: 11px; border-left: 2px solid var(--border-strong); font-size: 13.5px; line-height: 19px; }
+.thread-yes-wishes strong { font-weight: 600; }
+.thread-yes-wishes span { color: var(--text-muted); }
+.thread-yes-wishes span.is-good { color: var(--success, #00795a); }
+:root[data-theme="dark"] .thread-yes-wishes span.is-good { color: #3fcb97; }
+.thread-yes-newer { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; padding: 10px 13px; border: 1px solid var(--border-strong); border-radius: 11px; }
 .thread-yes-wish { display: grid; gap: 2px; padding: 10px 13px; border: 1px solid var(--border-strong); border-radius: 11px; }
 .thread-yes-wish p { color: var(--text-muted); font-size: 13px; line-height: 18px; }
 .thread-page .thread-yes-acts.is-small .btn { min-height: 32px; padding: 5px 12px; font-size: 13px; }
@@ -103,8 +110,8 @@
 .letter { border-bottom: 1px solid var(--border); }
 .letter summary { display: grid; grid-template-columns: 1fr auto; gap: 1px 12px; padding: 10px 0; cursor: pointer; list-style: none; font-size: 13.5px; line-height: 19px; }
 .letter summary::-webkit-details-marker { display: none; }
-.letter summary:focus { outline: none; }
-.letter summary:focus-visible { border-radius: 10px; box-shadow: 0 0 0 2px var(--ring); }
+.letter summary, .letter summary:focus, .letter summary:focus-visible { outline: none; }
+.letter summary:focus-visible { margin: 0 -9px; padding: 10px 9px; border-radius: 10px; box-shadow: 0 0 0 2px var(--ring); }
 .letter summary > strong, .letter summary > span { min-width: 0; font-weight: 600; overflow-wrap: anywhere; }
 .letter summary > span { grid-column: 1; font-weight: 400; }
 .letter summary > small { grid-column: 1 / -1; color: var(--text-muted); font-size: 12.5px; }
@@ -325,6 +332,7 @@
 	.thread-yes-caption, .thread-no label, .thread-no-label, .thread-answers { font-size: 14.5px; line-height: 20px; }
 	.thread-yes-sides button, .thread-yes-whole { min-height: 36px; font-size: 14.5px; }
 	.thread-page .thread-no-why { font-size: 16px; }
+	.thread-yes-wishes li { font-size: 16px; line-height: 22px; }
 	.letter summary, .letter-text, .thread-outcome { font-size: 16px; line-height: 23px; }
 	.letter summary > small, .letter-cc, .letter-none, .letter-answer strong { font-size: 14.5px; }
 	.thread-says > time { font-size: 13.5px; line-height: 18px; }

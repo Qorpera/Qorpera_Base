@@ -5,6 +5,7 @@ import {
 	THREAD_LIMITS,
 	THREAD_NOW,
 	THREAD_STATES,
+	THREAD_WISH_ANSWERS,
 	type ThreadChange,
 	type ThreadEntry,
 	type ThreadHandIn,
@@ -154,6 +155,19 @@ function parseHandIn(value: unknown): ThreadHandIn {
 		mayDecide: yes(input.mayDecide, "thread result"),
 		takeBack: parseTakeBack(input.takeBack),
 		takesBack: parseTakesBack(input.takesBack),
+		wishes: each(input.wishes ?? [], "thread wish", (item) => {
+			const wish = cloudRecord(item, "thread wish");
+			return {
+				wish: count(wish.wish, "thread wish"),
+				by: words(wish.by, "thread wish"),
+				at: timestamp(wish.at, "thread wish"),
+				says: words(wish.says, "thread wish"),
+				done: maybe(wish.done, (done) => yes(done, "thread wish")),
+				did: text(wish.did, "thread wish"),
+				met: known(wish.met, THREAD_WISH_ANSWERS) ?? null,
+				saw: text(wish.saw, "thread wish"),
+			};
+		}),
 		askedAt: timestamp(input.askedAt, "thread result"),
 		changedAt: timestamp(input.changedAt, "thread result"),
 	};

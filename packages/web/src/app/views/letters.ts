@@ -35,7 +35,7 @@ function letterRow(letter: Letter, now: number, by: boolean, answerAt: (sessionI
 			"summary",
 			null,
 			h("strong", null, t("To {names}", { names: to.join(", ") })),
-			h("span", null, subject || t("No subject")),
+			h("span", null, subject === null ? t("This letter can not be read here.") : subject || t("No subject")),
 			h(
 				"small",
 				null,
@@ -52,7 +52,14 @@ function letterRow(letter: Letter, now: number, by: boolean, answerAt: (sessionI
 			"div",
 			{ class: "letter-body" },
 			cc.length ? h("p", { class: "letter-cc" }, t("Copy to {names}", { names: cc.join(", ") })) : null,
-			h("p", { class: "letter-text" }, text ?? t("The text is no longer kept.")),
+			h(
+				"p",
+				{ class: "letter-text" },
+				text ??
+					(state === "waits"
+						? t("Its text can not be read here. Look at it before you answer.")
+						: t("The text is no longer kept.")),
+			),
 			state === "waits" && answerIn
 				? h("a", { class: "btn btn-small btn-primary", href: answerAt(answerIn) }, t("See it and answer"))
 				: null,

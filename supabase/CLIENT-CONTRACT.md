@@ -3196,7 +3196,7 @@ and `threadId` on `made[]` of the company's read. `whyCode` on a thread names wh
 
 `qorpera_read_letters(p_profile_id uuid, p_thread_id uuid default null, p_hours integer default null)` → `{schema: "qorpera.letters/v1", letters[], more}` (`20261001524400_letters_can_be_opened`): what one
 thread sent, is sending or wants to send, or the whole company in the last 1 to 168 hours, the newest 100 first. Each letter is `{letterId, state: sent|sending|waits|failed, at, to[], cc[], subject, text, by, threadId,
-answers[], answerIn}`. Whoever may read the company's mail may read them (`42501` otherwise). `text` is null once the mail itself has been cleared, the text of an answer also where the company's mail hides it. `answerIn` is the
+answers[], answerIn}`. Whoever may read the company's mail may read them (`42501` otherwise). An answer belongs to the newest letter sent before it. `text` is null once the mail itself has been cleared, `text` and `subject` where a letter that waits cannot be read, the text of an answer also where the company's mail hides it. `answerIn` is the
 conversation where this member can answer a letter that waits.
 
 ### Thread interactions (typed cards, bundle v75)

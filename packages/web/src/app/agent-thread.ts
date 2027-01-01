@@ -3,6 +3,7 @@ import { CloudRpcError } from "../cloud/client.ts";
 import type { Letters } from "../cloud/letters.ts";
 import { h } from "../ui/dom.ts";
 import { t } from "../ui/preferences.ts";
+import { Answering } from "./answering.ts";
 import type { CompanyController } from "./company.ts";
 import { companySessionsOf } from "./company-sessions.ts";
 import { clockWords } from "./company-words.ts";
@@ -41,9 +42,11 @@ import {
 	togetherWith,
 	triedWords,
 	whyWords,
+	wishAnswer,
 } from "./thread-words.ts";
 import type { ThreadRoom, Threads } from "./threads.ts";
 import { fitPage } from "./views/fit-page.ts";
+import { companyNames } from "./views/session-list.ts";
 import { openQuestion, ThreadTalk } from "./views/thread-talk.ts";
 
 const LOOK_BACK_PAGES = 20;
@@ -80,6 +83,7 @@ export class AgentThread implements ThreadSource {
 	readonly #problems = new Map<string, string>();
 	readonly #answered = new Map<string, { readonly yes: boolean; readonly at: string; readonly back: string }>();
 	readonly #order: string[] = [];
+	readonly #answering = new Answering(() => this.#changed());
 	readonly #stop: () => void;
 	#answeredAt = Number.NEGATIVE_INFINITY;
 	#restTimer: ReturnType<typeof setTimeout> | undefined;
@@ -199,7 +203,7 @@ export class AgentThread implements ThreadSource {
 		);
 		const wanted = new Set(pictured.map(previewKey));
 		for (const [key, preview] of this.#previews)
-			if (!wanted.has(key) && !this.#answered.has(preview.handInId)) {
+			if (!wanted.has(key) && !this.#answered.has(preview.handInId) && !this.#answering.keeps(key)) {
 				preview.dispose();
 				this.#previews.delete(key);
 			}
@@ -227,7 +231,9 @@ export class AgentThread implements ThreadSource {
 			state: thread.state,
 			change: (change) => this.#room.change(change),
 		};
-		const yes = this.#cardsOf(page.handIns).map((handIn) => this.#yes(handIn));
+		const yes = this.#answering.shown(
+			this.#cardsOf(page.handIns).map((handIn) => ({ version: previewKey(handIn), ask: this.#yes(handIn) })),
+		);
 		const stands = this.#standsCard(thread, page.mayWrite);
 		return {
 			title: thread.name,
@@ -363,6 +369,18 @@ export class AgentThread implements ThreadSource {
 		};
 	}
 
+	#wishes({ wishes }: ThreadHandIn): AskedYes["wishes"] {
+		const { me, member } = companyNames(this.#company);
+		const mine = me && member(me);
+		return wishes.map((wish) => ({
+			wish:
+				wish.by === mine
+					? t("You asked: “{words}”", { words: wish.says })
+					: t("{name} asked: “{words}”", { name: wish.by, words: wish.says }),
+			...wishAnswer(wish),
+		}));
+	}
+
 	#pictureComes(handIn: ThreadHandIn): boolean {
 		const preview = this.#previews.get(previewKey(handIn));
 		const from = this.#pictureFrom.get(previewKey(handIn)) ?? Number.NEGATIVE_INFINITY;
@@ -412,21 +430,23 @@ export class AgentThread implements ThreadSource {
 						old: goesLiveByYes ? t("Put the old one live anyway") : t("Use the old one anyway"),
 					}
 				: {}),
-			...(after && !answered
-				? {
-						since: t("New version {time}, after you asked: “{words}”", {
-							time: clock(handIn.changedAt),
-							words: after.says,
-						}),
-					}
-				: {}),
+			...(handIn.wishes.length && !answered
+				? { since: t("New version {time}", { time: clock(handIn.changedAt) }), wishes: this.#wishes(handIn) }
+				: after && !answered
+					? {
+							since: t("New version {time}, after you asked: “{words}”", {
+								time: clock(handIn.changedAt),
+								words: after.says,
+							}),
+						}
+					: {}),
 			...(!answered && this.#pictureComes(handIn)
 				? { hold: t("The picture is on its way. You can say yes once you have seen it.") }
 				: {}),
 			...(answered ? { receipt: { ...this.#receipt(handIn), answered: this.#answeredWords(handIn) } } : {}),
 			say: (yes, no) => void this.#answer(handIn, yes, no),
 			...(this.#room.state.page?.mayWrite
-				? { askForChange: (says: string) => this.#room.write(says, { handInId: handIn.handInId }) }
+				? { askForChange: (says: string) => this.#act(key, () => this.#room.wish(handIn, says)) }
 				: {}),
 		};
 	}

@@ -14,6 +14,8 @@ returns jsonb language sql stable security definer set search_path = '' as $$
 			case when delivery.body is not null then public.qorpera_mail_json_object(convert_from(delivery.body, 'UTF8')) end as message
 		from public.qorpera_mail_received as received left join public.qorpera_event_deliveries as delivery on delivery.id = received.delivery_id
 		where received.profile_id = p_mail.profile_id and received.thread_id = p_mail.thread and received.received_at > p_mail.created_at and received.automated is not true
+			and not exists (select 1 from public.qorpera_company_mail_outbox as later where later.profile_id = p_mail.profile_id and later.thread = p_mail.thread and later.created_at > p_mail.created_at
+				and later.created_at < received.received_at and (later.status <> 'cancelled' or later.attempt_count > 0))
 		order by received.received_at limit 5) as answer
 $$;
 
@@ -54,7 +56,7 @@ begin
 		union all
 		select asked.created_at, jsonb_build_object('letterId', asked.id, 'state', 'waits', 'at', public.qorpera_thread_time(asked.created_at),
 			'to', to_jsonb(public.qorpera_mail_call_recipients(asked.action ->> 'arguments')), 'cc', '[]'::jsonb,
-			'subject', coalesce(nullif(btrim(coalesce(asked.call #>> '{input,subject}', asked.call ->> 'subject')), ''), ''), 'text', left(coalesce(asked.call #>> '{input,text}', asked.call ->> 'text'), 16000),
+			'subject', coalesce(asked.call #>> '{input,subject}', asked.call ->> 'subject'), 'text', left(coalesce(asked.call #>> '{input,text}', asked.call ->> 'text'), 16000),
 			'by', coalesce((select thread.name from public.qorpera_wake_occurrences as wake join public.qorpera_threads as thread on thread.worker_id = wake.source_id
 				where wake.run_id = asked.run_id and wake.source_kind = 'worker-dispatch' limit 1), (select staff.display_name from public.qorpera_profile_staff as staff where staff.profile_id = asked.profile_id and staff.staff_agent_id = asked.staff_agent_id), ''),
 			'threadId', (select thread.id from public.qorpera_wake_occurrences as wake join public.qorpera_threads as thread on thread.worker_id = wake.source_id
@@ -72,4 +74,4 @@ revoke all on function public.qorpera_letter_answers(public.qorpera_company_mail
 grant execute on function public.qorpera_read_letters(uuid, uuid, integer) to authenticated;
 comment on function public.qorpera_read_letters(uuid, uuid, integer) is
 	'20261001524400: every letter a thread sent, is sending or wants to send, or those of the company in the last hours: to whom, when, the whole text and the answers. Whoever may read the company''s mail may read them. '
-	'The text is null once the mail itself has been cleared; answerIn is the conversation where this member can answer one that waits.';
+	'An answer belongs to the newest letter sent before it. The text is null once the mail itself has been cleared, and the subject too where a letter that waits cannot be read; answerIn is the conversation where this member can answer one that waits.';

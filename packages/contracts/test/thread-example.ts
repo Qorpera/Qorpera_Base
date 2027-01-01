@@ -176,6 +176,7 @@ const siteOnPage: ThreadHandIn = {
 			at: "2027-01-04T09:40:00.000Z",
 		},
 	],
+	wishes: [],
 	tried: { worked: true, saw: "I booked Wednesday at ten." },
 	mayDecide: true,
 	takeBack: null,

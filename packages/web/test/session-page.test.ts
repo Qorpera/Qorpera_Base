@@ -437,6 +437,26 @@ describe("the session's page", () => {
 		expect(document.querySelector(".thread-yes")).toBeNull();
 	});
 
+	it("keeps the card one began to answer when something newer comes, and sends only what one has seen", async () => {
+		const older = session(["staged"]);
+		const newest = session(["staged", "staged"]);
+		const { client, store } = await opened(facts({ made: [made()] }), workspace([older]));
+		button("No")!.click();
+		document.querySelector<HTMLTextAreaElement>(".thread-no-why")!.value = "Too long";
+		vi.mocked(client.getSurfaceWorkspace).mockResolvedValue(workspace([newest]));
+		await store.refreshWorkspace(SURFACE);
+		await vi.advanceTimersByTimeAsync(0);
+		expect([button("Say no to it")!.disabled, text(".thread-yes-newer")]).toEqual([
+			true,
+			"Something newer has come.See it",
+		]);
+		button("See it")!.click();
+		expect(text(".thread-yes-newer")).toBeNull();
+		button("Say no to all of it")!.click();
+		for (let turn = 0; turn < 6; turn++) await vi.advanceTimersByTimeAsync(0);
+		expect(client.answerShownWork).toHaveBeenCalledExactlyOnceWith(SESSION, shownBy(newest), false, "Too long");
+	});
+
 	it("becomes the receipt once it is answered, and hears why not", async () => {
 		const no = await opened(facts({ made: [made()] }), workspace([session(["staged"])]));
 		button("No")!.click();

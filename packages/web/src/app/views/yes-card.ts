@@ -26,6 +26,9 @@ export class YesCard {
 	#side: Side = "next";
 	#whole = false;
 	#writing: "no" | "change" | undefined;
+	#pressed = false;
+	#told = false;
+	#version: string | undefined;
 	#answeredAt = 0;
 
 	constructor() {
@@ -37,6 +40,16 @@ export class YesCard {
 		this.#panes = { next: pane(), now: pane() };
 		this.#picture.append(this.#panes.next.el, this.#panes.now.el, this.#bar);
 		this.el.append(this.#head, this.#picture, this.#rest);
+		this.el.addEventListener("pointerdown", () => {
+			this.#pressed = true;
+			this.#tell();
+			const done = () =>
+				setTimeout(() => {
+					this.#pressed = false;
+					this.#tell();
+				});
+			for (const type of ["pointerup", "pointercancel"]) window.addEventListener(type, done, { once: true });
+		});
 		this.#picture.addEventListener("keydown", (event) => {
 			if (event.key !== "Escape" || !this.#whole) return;
 			event.stopPropagation();
@@ -54,14 +67,15 @@ export class YesCard {
 		this.#leaveFree(ask.receipt ? this.#answeredAt : 0);
 		this.#ask = ask;
 		if (ask.receipt) this.#writing = undefined;
-		for (const title of this.#notGood)
-			if (!ask.changes.some((change) => change.title === title)) this.#notGood.delete(title);
+		if (ask.receipt || ask.version !== this.#version) this.#notGood.clear();
+		this.#version = ask.version;
 		const label = ask.receipt?.says ?? ask.asks;
 		this.el.setAttribute("aria-label", ask.thing ? `${ask.thing}: ${label}` : label);
 		this.el.classList.toggle("is-receipt", ask.receipt !== undefined);
 		this.#drawHead(ask);
 		this.#drawPicture(ask);
 		this.#drawRest(ask);
+		this.#tell();
 		if (ask.receipt) this.#leaveFree(Math.max(0, this.#answeredAt - this.el.offsetHeight));
 	}
 
@@ -70,7 +84,15 @@ export class YesCard {
 		this.el.style.setProperty("--thread-yes-free", `${free}px`);
 	}
 
+	#tell(): void {
+		const begun = this.#pressed || this.#writing !== undefined || this.#notGood.size > 0;
+		if (begun === this.#told) return;
+		this.#told = begun;
+		this.#ask?.answering?.(begun);
+	}
+
 	#again(): void {
+		this.#tell();
 		if (this.#ask) this.update(this.#ask);
 	}
 
@@ -97,8 +119,9 @@ export class YesCard {
 	#drawHead(ask: AskedYes): void {
 		const { thing, asks, covers, changes, receipt } = ask;
 		const picks = this.#picks(ask);
-		const marks = picks && [...this.#notGood];
-		this.#draw(this.#head, [thing, asks, covers, changes, receipt, marks, ask.busy], () => [
+		const marks = picks ? [...this.#notGood] : undefined;
+		const waits = ask.busy || ask.seeNewer !== undefined;
+		this.#draw(this.#head, [thing, asks, covers, changes, receipt, marks, waits], () => [
 			thing ? h("span", { class: "thread-yes-thing" }, thing) : null,
 			receipt
 				? h(
@@ -109,7 +132,7 @@ export class YesCard {
 					)
 				: h("h3", null, asks),
 			receipt?.note ? h("p", { class: "thread-yes-note", role: "status" }, receipt.note) : null,
-			covers && !receipt ? h("p", { class: "thread-yes-covers" }, covers) : null,
+			covers && !receipt && !marks?.length ? h("p", { class: "thread-yes-covers" }, covers) : null,
 			...changes.map((change) =>
 				h(
 					"p",
@@ -117,7 +140,7 @@ export class YesCard {
 					h("strong", null, change.title),
 					change.says ? h("span", null, change.says) : null,
 					change.seen ? h("span", { class: "thread-yes-piece-seen" }, change.seen) : null,
-					picks ? this.#pick(change.title, ask.busy) : null,
+					picks ? this.#pick(change.title, waits) : null,
 				),
 			),
 		]);
@@ -250,11 +273,44 @@ export class YesCard {
 	}
 
 	#drawRest(ask: AskedYes): void {
-		const { tried, receipt, may, busy, problem, way, changes, asked, since, hold } = ask;
+		const { tried, receipt, may, problem, way, changes, asked, since, wishes, hold, seeNewer } = ask;
+		const busy = ask.busy || seeNewer !== undefined;
 		const without = this.#picks(ask) ? changes.filter((change) => this.#notGood.has(change.title)) : [];
-		const key = [tried, receipt, may, ask.yes, busy, problem, way, this.#writing, without, asked, since, hold];
-		this.#draw(this.#rest, [...key, Boolean(ask.askForChange)], () => [
+		const key = [
+			tried,
+			receipt,
+			may,
+			ask.yes,
+			busy,
+			problem,
+			way,
+			this.#writing,
+			without,
+			asked,
+			since,
+			wishes,
+			hold,
+			changes,
+		];
+		this.#draw(this.#rest, [...key, Boolean(ask.askForChange), Boolean(seeNewer)], () => [
+			seeNewer
+				? h(
+						"div",
+						{ class: "thread-yes-newer", role: "status" },
+						h("strong", null, t("Something newer has come.")),
+						button(t("See it"), seeNewer, { primary: true, small: true }),
+					)
+				: null,
 			since && !receipt ? h("p", { class: "thread-yes-note", role: "status" }, since) : null,
+			wishes?.length && !receipt
+				? h(
+						"ul",
+						{ class: "thread-yes-wishes" },
+						wishes.map(({ wish, answer, good }) =>
+							h("li", null, h("strong", null, wish), h("span", { class: good ? "is-good" : "" }, answer)),
+						),
+					)
+				: null,
 			tried
 				? h(
 						"div",
@@ -276,12 +332,12 @@ export class YesCard {
 				: !may
 					? h("p", { class: "thread-yes-may" }, t("It waits for somebody who may say yes to this."))
 					: this.#writing === "no"
-						? this.#no(ask)
+						? this.#no({ ...ask, busy })
 						: this.#writing === "change"
-							? this.#change(ask)
+							? this.#change({ ...ask, busy })
 							: without.length
-								? this.#without(ask, without)
-								: this.#acts(ask),
+								? this.#without({ ...ask, busy }, without)
+								: this.#acts({ ...ask, busy }),
 			problem ? h("p", { class: "thread-yes-problem", role: "alert" }, problem) : null,
 			problem && way ? h("a", { class: "thread-yes-way", href: way.href }, way.label) : null,
 		]);
@@ -337,7 +393,9 @@ export class YesCard {
 				onsubmit: (event: SubmitEvent) => {
 					event.preventDefault();
 					const why = this.#why.value.trim();
-					const mayReturn = back.flatMap((change) => (change.returns ? [change.returns] : []));
+					const mayReturn = (this.#ask?.changes ?? []).flatMap((change) =>
+						change.returns && !this.#notGood.has(change.title) ? [change.returns] : [],
+					);
 					this.#ask?.say(false, { ...(why ? { why } : {}), mayReturn });
 				},
 			},
@@ -383,9 +441,11 @@ export class YesCard {
 						this.#why.focus();
 						return;
 					}
-					this.#why.value = "";
-					this.#ask?.askForChange?.(says);
-					this.#write(undefined);
+					void this.#ask?.askForChange?.(says).then((went) => {
+						if (!went) return;
+						this.#why.value = "";
+						this.#write(undefined);
+					});
 				},
 			},
 			h("span", { class: "thread-no-label" }, label),
