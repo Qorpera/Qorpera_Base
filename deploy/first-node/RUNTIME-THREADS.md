@@ -27,8 +27,16 @@ select to_regprocedure('public.qorpera_read_threads(uuid)') is not null as datab
 
 Worked: `t`, `t`, `t`. `database` or `checked` false: a migration is missing. `runtime` false: the active runtime bundle does not know
 threads; release one first (`RUNTIME-RELEASE-TRAIN.md`). The coding executor tells no version to the database. It must run the
-same release, and before `20261001536000_a_linked_database_is_named.sql` is applied: an older one passes over what the database says, and its
-previews read every linked database, named or not. Step 3 shows whether it knows threads, but not whether it knows this.
+same release, and it goes out before `20261001536000_a_linked_database_is_named.sql` is applied. Step 3 shows whether it knows threads.
+
+An older one is refused the preview of a hand-in whose app has a database nobody has named. Everything else is built as before. The preview then
+has failed, with this as its error:
+
+> This preview cannot be built here yet. The program on this machine does not know which databases the preview of an agent's work may read, and
+> nobody has named ... for agents
+
+Only the preview says so. The hand-in waits for its yes as before, and its thread does not hear of it. Release the coding executor, or name the
+database (section 4).
 
 The first migration holds `qorpera_surface_sessions` while it runs, 66 ms on the test database, and gives up after waiting 3 s for it. Then
 nothing has changed, and it can be run again.
@@ -219,6 +227,13 @@ when:
 
 ```sql
 select database, named_by, named_at from public.qorpera_thread_databases where profile_id = '<company id>' order by database;
+```
+
+These previews still stand without a database that somebody has named since, each with its app and the short name in its address. No row is a good
+answer:
+
+```sql
+select * from public.qorpera_threads_previews_still_without('<company id>');
 ```
 
 ### The threads
