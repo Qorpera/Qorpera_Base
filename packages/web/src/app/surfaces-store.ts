@@ -410,12 +410,7 @@ export interface SurfacesState {
 	readonly publishedChangeIds: Readonly<Record<string, true>>;
 	readonly studioPatches: Readonly<Record<string, readonly StudioPatchOp[]>>;
 	readonly variantPick: Readonly<Record<string, string>>;
-	readonly layersOff: Readonly<Record<string, true>>;
-	readonly layersOnly?: {
-		readonly surfaceId: string;
-		readonly sessionIds: readonly string[];
-		readonly picked: boolean;
-	};
+	readonly layersOn?: { readonly surfaceId: string; readonly sessionIds: readonly string[] };
 	readonly layered: Readonly<Record<string, true>>;
 	readonly layerTrial?: {
 		readonly surfaceId: string;
@@ -928,10 +923,11 @@ export function isLayerReady(session: SurfaceSession): boolean {
 }
 
 export function surfaceLayers(
-	state: Pick<SurfacesState, "layersOff" | "layersOnly">,
+	state: Pick<SurfacesState, "layersOn">,
 	workspace: SurfaceWorkspace | undefined,
 ): SurfaceLayer[] {
 	if (!workspace) return [];
+	const on = state.layersOn?.surfaceId === workspace.surface.id ? state.layersOn.sessionIds : [];
 	const layers: SurfaceLayer[] = [];
 	for (const session of workspace.activeSessions) {
 		if (isOpenVariant(session, workspace) || hasOptions(session)) continue;
@@ -942,28 +938,20 @@ export function surfaceLayers(
 			Boolean(session.question) ||
 			session.changes.some((change) => change.status === "conflicted");
 		if (!ready && !needsYou && !isRunningSession(session)) continue;
-		layers.push({ session, ready, on: ready && !state.layersOff[session.id] });
+		layers.push({ session, ready, on: ready && on.includes(session.id) });
 	}
-	const only = state.layersOnly?.surfaceId === workspace.surface.id ? state.layersOnly : undefined;
-	if (!only) return layers;
-	const chosen = layers.some(({ ready, session }) => ready && only.sessionIds.includes(session.id));
-	// WHY: once what somebody came for has gone live or away, the page shows again what it shows by itself.
-	if (!chosen && !(only.picked && only.sessionIds.length === 0)) return layers;
-	return layers.map((layer) => ({ ...layer, on: layer.ready && only.sessionIds.includes(layer.session.id) }));
+	return layers;
 }
 
 export function shownSessionIds(
 	state: Pick<SurfacesState, "drawer" | "variantPick"> &
-		Partial<Pick<SurfacesState, "layersOff" | "layersOnly" | "layered" | "layerTrial">>,
+		Partial<Pick<SurfacesState, "layersOn" | "layered" | "layerTrial">>,
 	workspace: SurfaceWorkspace | undefined,
 ): ReadonlySet<string> {
 	if (!workspace) return new Set();
-	const layersOff = state.layersOff;
-	if (layersOff && state.layered?.[workspace.surface.id]) {
+	if (state.layered?.[workspace.surface.id]) {
 		const shown = new Set<string>();
-		const only = state.layersOnly;
-		for (const layer of surfaceLayers({ layersOff, ...(only ? { layersOnly: only } : {}) }, workspace))
-			if (layer.on) shown.add(layer.session.id);
+		for (const layer of surfaceLayers(state, workspace)) if (layer.on) shown.add(layer.session.id);
 		const trial = state.layerTrial;
 		if (trial?.surfaceId === workspace.surface.id && trial.sessionId) shown.add(trial.sessionId);
 		return shown;
@@ -2208,7 +2196,6 @@ export class SurfacesStore {
 			publishedChangeIds: {},
 			studioPatches: {},
 			variantPick: {},
-			layersOff: {},
 			layered: {},
 			layerPublish: {},
 			collapsed: {},
@@ -3405,8 +3392,7 @@ export class SurfacesStore {
 		this.#activeSurfaceId = surfaceId;
 		if (changed && this.state.layerTrial?.surfaceId !== surfaceId && this.state.layerTrial)
 			this.store.set({ layerTrial: undefined });
-		if (this.state.layersOnly && this.state.layersOnly.surfaceId !== surfaceId)
-			this.store.set({ layersOnly: undefined });
+		if (this.state.layersOn && this.state.layersOn.surfaceId !== surfaceId) this.store.set({ layersOn: undefined });
 		if (surfaceId && this.isDirectApply(surfaceId) && this.state.drawer?.surfaceId === surfaceId) {
 			this.closeDrawer();
 		}
@@ -7359,6 +7345,14 @@ export class SurfacesStore {
 		);
 	}
 
+	isShownBeingBuilt(surfaceId: string): boolean {
+		return (
+			this.shownPreviewChangeCount(surfaceId) > 0 &&
+			!this.layerFrameReady(surfaceId) &&
+			this.layerPreviewIssue(surfaceId) === undefined
+		);
+	}
+
 	layerPreviewIssue(surfaceId: string): "failed" | "conflicted" | "changed" | undefined {
 		if (this.isPreviewSyncing(surfaceId)) return undefined;
 		if (this.layerFrameReady(surfaceId)) return this.#websiteHeadChanged(surfaceId) ? "changed" : undefined;
@@ -7375,38 +7369,25 @@ export class SurfacesStore {
 	}
 
 	showOnly(surfaceId: string, sessionId: string): void {
+		void this.#showLayers(surfaceId, [sessionId]);
+	}
+
+	async setLayerOn(surfaceId: string, sessionId: string, on: boolean): Promise<void> {
+		const shown = this.state.layersOn?.surfaceId === surfaceId ? this.state.layersOn.sessionIds : [];
+		await this.#showLayers(
+			surfaceId,
+			on ? [...new Set([...shown, sessionId])] : shown.filter((id) => id !== sessionId),
+		);
+	}
+
+	async #showLayers(surfaceId: string, sessionIds: readonly string[]): Promise<void> {
 		this.store.set((state) => ({
-			layersOnly: { surfaceId, sessionIds: [sessionId], picked: false },
+			layersOn: { surfaceId, sessionIds },
 			...(state.mode === "live" || state.mode === "report"
 				? { mode: "preview" as const, activeReportSlug: undefined }
 				: {}),
 		}));
-		if (this.#activeSurfaceId === surfaceId && this.workspace(surfaceId)) void this.#syncPreview(surfaceId);
-	}
-
-	async setLayerOn(surfaceId: string, sessionId: string, on: boolean): Promise<void> {
-		const only = this.state.layersOnly?.surfaceId === surfaceId ? this.state.layersOnly : undefined;
-		this.store.set((state) => {
-			const layersOff = { ...state.layersOff };
-			if (on) delete layersOff[sessionId];
-			else layersOff[sessionId] = true;
-			const shown = this.layers(surfaceId).flatMap((layer) => (layer.on ? [layer.session.id] : []));
-			return {
-				...(only
-					? {
-							layersOnly: {
-								surfaceId,
-								sessionIds: on ? [...shown, sessionId] : shown.filter((id) => id !== sessionId),
-								picked: true,
-							},
-						}
-					: { layersOff }),
-				...(state.mode === "live" || state.mode === "report"
-					? { mode: "preview" as const, activeReportSlug: undefined }
-					: {}),
-			};
-		});
-		await this.#syncPreview(surfaceId);
+		if (this.workspace(surfaceId)) await this.#syncPreview(surfaceId);
 	}
 
 	layerPublish(surfaceId: string): LayerPublishRun | undefined {

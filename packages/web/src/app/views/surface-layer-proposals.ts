@@ -505,6 +505,7 @@ export class LayerProposalPicker {
 					source.kind === "exploration"
 						? await store.chooseVariant(source.exploration, version.session.id, version.session)
 						: await store.chooseOption(version.session.id, version.id, version.session);
+				if (success) await store.setLayerOn(surface.id, version.session.id, true);
 			} else if (action === "send" && version) {
 				const body = version.change ? `Re: [${version.title}]\n${text}` : text;
 				success = await store.reply(version.session.id, body, [], version.change?.id, false);

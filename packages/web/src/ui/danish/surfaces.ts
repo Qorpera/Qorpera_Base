@@ -1497,4 +1497,11 @@ export const SURFACES: Record<string, string> = {
 	"{count} more": "{count} mere",
 	"Confirm: publish {count} changes": "Bekræft: udgiv {count} ændringer",
 	"It builds on another change. Switch on {titles} too.": "Den bygger på en anden ændring. Slå også {titles} til.",
+	"Switch a change on to see it.": "Slå en ændring til for at se den.",
+	"Being built, it takes a few minutes. Until then you see the page as it is now.":
+		"Bygges, det tager et par minutter. Indtil da ser du siden, som den er nu.",
+	"1 waits": "1 venter",
+	"{count} wait": "{count} venter",
+	"{titles} must pass checks first, and holds back what is switched on beside it.":
+		"{titles} skal først igennem sine tjek og holder det tilbage, der er slået til ved siden af.",
 };

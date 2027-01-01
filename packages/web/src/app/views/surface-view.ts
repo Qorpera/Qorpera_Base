@@ -1724,10 +1724,12 @@ export class SurfaceView {
 		if (!external) {
 			if (primary.status === "live_baseline") return;
 			if (store.state.layered[surface.id] && !store.canShowEdgePreview(surface.id, primary)) return;
+			if (store.state.layered[surface.id] && store.isShownBeingBuilt(surface.id)) return;
 			return primary;
 		}
 		const selected = store.shownPreviewChangeCount(surface.id) > 0;
 		const syncing = store.isPreviewSyncing(surface.id);
+		if (website?.frame?.status === "ready" && store.isShownBeingBuilt(surface.id)) return website.frame;
 		if (selected && syncing) return;
 		if (selected && primary.status !== "live_baseline") {
 			if (primary.status === "failed" && primary.kept) {
@@ -3138,6 +3140,8 @@ export class SurfaceView {
 		this.#images.set([]);
 		const session = await this.#host.store.startSession(surfaceId, text, options, files);
 		if (session && instead) void this.#host.store.discardExploration(instead);
+		if (session && this.#host.store.state.layered[surfaceId])
+			void this.#host.store.setLayerOn(surfaceId, session.id, true);
 		if (this.#disposed || this.#deactivated || this.#parked || this.surface?.id !== surfaceId) return;
 		if (!session) {
 			if (!this.#input.value) {

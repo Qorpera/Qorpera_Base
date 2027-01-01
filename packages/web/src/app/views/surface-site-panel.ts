@@ -619,8 +619,7 @@ export class SurfaceSitePanel {
 		return JSON.stringify([
 			surface,
 			state.mode,
-			state.layersOff,
-			state.layersOnly,
+			state.layersOn,
 			state.layerTrial,
 			state.drawer?.sessionId,
 			this.#host.previewReady(surface.id),
@@ -911,12 +910,32 @@ export class SurfaceSitePanel {
 			"div",
 			{ class: "surface-site-layers" },
 			this.#picker.notice(),
+			this.#waitsLine(surface),
 			this.#includedChanges(surface, busy),
 			rows.length + proposalRows.length > 0
 				? h("div", { class: "surface-site-layer-list" }, ...rows, ...proposalRows)
 				: store.hasPendingWebsiteChanges(surface)
 					? null
 					: h("p", { class: "surface-site-empty" }, t("Ask for a change to preview it here.")),
+		);
+	}
+
+	#waitsLine(surface: SurfaceSummary): HTMLElement | null {
+		const store = this.#host.store;
+		const ready = store.layers(surface.id).filter((layer) => layer.ready);
+		if (!ready.length) return null;
+		const building = store.isShownBeingBuilt(surface.id);
+		const says = !ready.some(({ on }) => on)
+			? t("Switch a change on to see it.")
+			: building
+				? t("Being built, it takes a few minutes. Until then you see the page as it is now.")
+				: "";
+		return h(
+			"p",
+			{ class: "surface-site-waits", role: "status" },
+			h("strong", null, ready.length === 1 ? t("1 waits") : t("{count} wait", { count: ready.length })),
+			says ? " " : "",
+			says,
 		);
 	}
 
@@ -1104,7 +1123,7 @@ export class SurfaceSitePanel {
 					{ class: "surface-site-note", role: "status" },
 					block === "mission"
 						? t("Related changes are reviewed together in the Co-Founder chat.")
-						: t("These changes must pass checks before approval."),
+						: this.#heldBack(surface),
 				),
 			);
 		const on = store.layers(surface.id).filter((layer) => layer.on).length;
@@ -1306,6 +1325,17 @@ export class SurfaceSitePanel {
 		const titles = missing.map((session) => `“${session.title || session.prompt}”`);
 		return t("It builds on another change. Switch on {titles} too.", {
 			titles: new Intl.ListFormat(presentationLocale(), { type: "conjunction" }).format(titles),
+		});
+	}
+
+	#heldBack(surface: SurfaceSummary): string {
+		const on = this.#host.store.layers(surface.id).filter((layer) => layer.on);
+		const blocked = on.filter(({ session }) => session.approvalBlock === "verification");
+		if (on.length < 2 || blocked.length === on.length) return t("These changes must pass checks before approval.");
+		return t("{titles} must pass checks first, and holds back what is switched on beside it.", {
+			titles: new Intl.ListFormat(presentationLocale(), { type: "conjunction" }).format(
+				blocked.map(({ session }) => `“${session.title || session.prompt}”`),
+			),
 		});
 	}
 
