@@ -201,7 +201,7 @@ export class SessionThread implements ThreadSource {
 			state:
 				choice && !page.work
 					? { tone: "needs", says: t("Pick one of {count}", { count: choice.variantSessionIds.length }) }
-					: sessionState(page, session, names, now),
+					: sessionState(page, session, names, now, this.#host.canWrite()),
 			started: startedWords(page, names, now),
 			...(sentence && !yes && !found ? { sentence } : {}),
 			...(found ? { found } : {}),
@@ -218,7 +218,7 @@ export class SessionThread implements ThreadSource {
 								title: made.title,
 								says: made.says,
 								state: [
-									madeState(made, page, now),
+									madeState(made, page, now, this.#host.canWrite()),
 									made.yes && made.yesBy
 										? made.yesBy === names.me
 											? t("you said yes")

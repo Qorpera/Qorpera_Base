@@ -139,7 +139,7 @@ export function resultState(handIn: Pick<ThreadHandIn, "state" | "mayDecide">, t
 		unchanged: () => t("Changed nothing"),
 		trying: () => t("A stranger is trying it"),
 		sent_back: () => t("Is being mended"),
-		waiting: () => (handIn.mayDecide ? t("Waits for your yes") : t("Waits for a yes")),
+		waiting: () => (handIn.mayDecide ? t("Waits for your yes") : t("Waits for a member's yes")),
 		landing: () => t("On its way in"),
 		landed: () => (thing.hasAddress ? t("Approved, not live yet") : t("In use")),
 		live: () => t("Live"),
@@ -152,7 +152,7 @@ export function resultState(handIn: Pick<ThreadHandIn, "state" | "mayDecide">, t
 export type EntryLook =
 	| { readonly as: "prose"; readonly says: string }
 	| { readonly as: "bubble"; readonly who: string; readonly says: string }
-	| { readonly as: "event"; readonly says: string; readonly good?: boolean }
+	| { readonly as: "event"; readonly says: string; readonly saw?: string; readonly good?: boolean }
 	| { readonly as: "found"; readonly found: ThreadEntry["found"]; readonly says: string }
 	| { readonly as: "none" };
 
@@ -165,8 +165,9 @@ export function entryLook(
 	const { from, says } = entry;
 	const own = from.kind === "thread" && from.number === page.thread.number;
 	const handIn = page.handIns.find((item) => item.handInId === entry.handInId);
-	const title = titled ?? handIn?.title ?? t("A piece of work");
-	const event = (words: string, good = false): EntryLook => ({ as: "event", says: words, ...(good ? { good } : {}) });
+	const title = entry.about?.title ?? titled ?? handIn?.title ?? t("A piece of work");
+	const why = entry.about?.saw ? { saw: entry.about.saw } : {};
+	const event = (words: string, good = false) => ({ as: "event" as const, says: words, ...(good ? { good } : {}) });
 	const spoken = (): EntryLook =>
 		own
 			? { as: "prose", says }
@@ -191,9 +192,9 @@ export function entryLook(
 					: t("Finished: {title}", { title: says }),
 			);
 		case "refused":
-			return event(t("Did not pass the check: {title}", { title }));
+			return { ...event(t("Did not pass the check: {title}", { title })), ...why };
 		case "sent_back":
-			return event(t("Sent back to be mended: {title}", { title }));
+			return { ...event(t("Sent back to be mended: {title}", { title })), ...why };
 		case "moved":
 			return event(
 				handIn?.state === "sent_back" || handIn?.state === "asked"
@@ -213,7 +214,7 @@ export function entryLook(
 		case "undone":
 			return event(t("Taken back: {title}", { title }));
 		case "dropped":
-			return event(t("Discarded: {title}", { title }));
+			return { ...event(t("Discarded: {title}", { title })), ...why };
 		case "round_ended":
 			return says ? event(t("Where it stands: {words}", { words: says })) : { as: "none" };
 		case "goal_changed":

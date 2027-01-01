@@ -23,6 +23,7 @@ const MANY = 1_000_000_000;
 const SPEAKERS = ["member", "thread", "agent", "platform"] as const;
 const MAY_NOT = ["reader", "another_pays", "ended"] as const;
 
+const spoken = (value: unknown) => (typeof value === "string" ? value.trim() : "");
 const count = (value: unknown, label: string) => boundedInteger(value, label, 0, MANY);
 
 function parseSpeaker(value: unknown): ThreadSpeaker {
@@ -80,7 +81,7 @@ export function parseThreadEntry(value: unknown): ThreadEntry {
 		round: maybe(input.round, (item) => count(item, "thread entry")),
 		kind: oneOf(input.kind, THREAD_ENTRY_KINDS, "thread entry"),
 		from: parseSpeaker(input.from),
-		says: text(input.says, "thread entry") ?? "",
+		says: spoken(input.says),
 		handInId: maybe(input.handInId, (item) => cloudUuid(item, "thread entry")),
 		question: maybe(input.question, (item) => {
 			const question = cloudRecord(item, "thread question");
@@ -90,6 +91,10 @@ export function parseThreadEntry(value: unknown): ThreadEntry {
 				answeredBy: maybe(question.answeredBy, (seq) => count(seq, "thread question")),
 			};
 		}),
+		about: maybe(input.about ?? null, (item) => {
+			const about = cloudRecord(item, "thread entry");
+			return { title: words(about.title, "thread entry"), saw: spoken(about.saw) };
+		}),
 		found: maybe(input.found ?? null, (item) => {
 			const found = cloudRecord(item, "thread finding");
 			return {
@@ -98,7 +103,7 @@ export function parseThreadEntry(value: unknown): ThreadEntry {
 				saw: words(found.saw, "thread finding"),
 				looked: maybe(found.looked, (seen) => {
 					const looked = cloudRecord(seen, "thread finding");
-					return { same: yes(looked.same, "thread finding"), saw: text(looked.saw, "thread finding") ?? "" };
+					return { same: yes(looked.same, "thread finding"), saw: spoken(looked.saw) };
 				}),
 			};
 		}),
@@ -120,11 +125,11 @@ function parseHandIn(value: unknown): ThreadHandIn {
 		round: count(input.round, "thread result"),
 		state: oneOf(input.state, THREAD_HAND_IN_STATES, "thread result"),
 		title: words(input.title, "thread result"),
-		summary: text(input.summary, "thread result") ?? "",
-		says: text(input.says, "thread result") ?? "",
+		summary: spoken(input.summary),
+		says: spoken(input.says),
 		tried: maybe(input.tried, (item) => {
 			const tried = cloudRecord(item, "thread trial");
-			return { worked: yes(tried.worked, "thread trial"), saw: text(tried.saw, "thread trial") ?? "" };
+			return { worked: yes(tried.worked, "thread trial"), saw: spoken(tried.saw) };
 		}),
 		mayDecide: yes(input.mayDecide, "thread result"),
 		askedAt: timestamp(input.askedAt, "thread result"),

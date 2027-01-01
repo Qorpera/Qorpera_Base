@@ -125,7 +125,7 @@ describe("a session in words", () => {
 
 	it("is at work only while it gives signs", () => {
 		const state = (changes: Partial<SessionPageFacts>, of?: SurfaceSession) =>
-			sessionState(facts(changes), of, names, NOW);
+			sessionState(facts(changes), of, names, NOW, true);
 		expect(state({ work: work() })).toEqual({ tone: "working", says: "Working now", doing: "Reads the list" });
 		expect(state({ work: work({ signAt: back(7) }) })).toEqual({ tone: "quiet", says: "Last sign 7 minutes ago" });
 		expect(
@@ -147,7 +147,7 @@ describe("a session in words", () => {
 			sentence: sentence({ ended: "false", note: "Two of 41 did.", at: back(14), current: true }),
 		});
 		for (const state of ["failed", "completed", "discarded"] as const)
-			expect(sessionState(answered, session([], { state }), names, NOW)).toEqual({
+			expect(sessionState(answered, session([], { state }), names, NOW, true)).toEqual({
 				tone: "plain",
 				says: "Found to be false",
 			});
@@ -176,14 +176,22 @@ describe("a session in words", () => {
 
 	it("calls live only what somebody outside can open", () => {
 		const merged = made({ status: "merged", liveAt: back(20), yes: true });
-		expect(madeState(merged, facts(), NOW)).toBe("Live since 11:40 AM");
-		expect(madeState(merged, facts({ seen: false }), NOW)).toBe("Published, but not open to the public");
-		expect(madeState(merged, facts({ seen: false, ownHost: true }), NOW)).toBe(
+		expect(madeState(merged, facts(), NOW, true)).toBe("Live since 11:40 AM");
+		expect(madeState(merged, facts({ seen: false }), NOW, true)).toBe("Published, but not open to the public");
+		expect(madeState(merged, facts({ seen: false, ownHost: true }), NOW, true)).toBe(
 			"Sent to the company's own host 11:40 AM",
 		);
-		expect(madeState({ ...merged, liveAt: null }, facts(), NOW)).toBe("Approved, not live yet");
-		expect(madeState(merged, facts({ goesLive: null }), NOW)).toBe("In use");
-		expect(madeState(made(), facts({ work: work() }), NOW)).toBe("Not finished yet");
+		expect(madeState({ ...merged, liveAt: null }, facts(), NOW, true)).toBe("Approved, not live yet");
+		expect(madeState(merged, facts({ goesLive: null }), NOW, true)).toBe("In use");
+		expect(madeState(made(), facts({ work: work() }), NOW, true)).toBe("Not finished yet");
+		expect([madeState(made(), facts(), NOW, true), madeState(made(), facts(), NOW, false)]).toEqual([
+			"Waits for your yes",
+			"Waits for a member's yes",
+		]);
+		expect(sessionState(facts({ made: [made()] }), session(["staged"]), names, NOW, false)).toEqual({
+			tone: "plain",
+			says: "Waits for a member's yes",
+		});
 	});
 
 	it("reads the answer, and leaves out a change it cannot read", () => {

@@ -98,8 +98,13 @@ export class ThreadTalk {
 		});
 	}
 
-	askAbout(result: { readonly handInId: string; readonly title: string } | undefined): void {
+	askAbout(result: { readonly handInId: string; readonly title: string } | undefined, says?: string): void {
 		this.#aboutResult = result;
+		if (says && !this.#input.value.trim()) {
+			this.#input.value = says;
+			this.#room.draft = says;
+			this.#fit();
+		}
 		this.#about.hidden = !result;
 		this.#about.replaceChildren(
 			...(result
@@ -269,7 +274,7 @@ export class ThreadTalk {
 				return h(
 					"p",
 					{ class: `thread-event${look.good ? " is-good" : ""}`, ...seq },
-					h("span", null, look.says),
+					h("span", null, look.says, look.saw ? h("q", null, look.saw) : null),
 					h("time", { datetime: entry.at }, time),
 				);
 			case "found": {

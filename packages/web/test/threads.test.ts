@@ -67,6 +67,7 @@ const entry = (seq: number, changes: Partial<ThreadEntry> = {}): ThreadEntry => 
 	says: `Line ${seq}`,
 	handInId: null,
 	question: null,
+	about: null,
 	found: null,
 	...changes,
 });
@@ -274,7 +275,13 @@ describe("the words of a thread", () => {
 			entry(seq, { kind, from: PLATFORM, says: "Hand it in again with what does hold.", handInId: SITE.handInId });
 		await opened(
 			page({
-				entries: [handed(1, "First try"), told(2, "sent_back"), handed(3, "Second try"), told(4, "landed")],
+				entries: [
+					handed(1, "First try"),
+					told(2, "sent_back"),
+					handed(3, "Second try"),
+					{ ...told(4, "sent_back"), about: { title: "Second", saw: "The button lies under the keyboard." } },
+					told(5, "landed"),
+				],
 				handIns: [{ ...SITE, title: "Second try", state: "landed" }],
 			}),
 		);
@@ -282,6 +289,7 @@ describe("the words of a thread", () => {
 			"Finished for Website: First try",
 			"Sent back to be mended: First try",
 			"Finished for Website: Second try",
+			"Sent back to be mended: SecondThe button lies under the keyboard.",
 			"Approved: Second try",
 		]);
 	});
@@ -324,6 +332,13 @@ describe("the words of a thread", () => {
 		expect(parseThreadPage(PAGE)).toEqual(PAGE);
 		const odd = { ...PAGE, entries: [...PAGE.entries, { ...PAGE.entries[0]!, kind: "sang" }] };
 		expect(parseThreadPage(odd).entries).toHaveLength(PAGE.entries.length);
+		const quiet = { ...PAGE.entries[0]!, kind: "landed", says: "", about: { title: "Book a time", saw: "" } };
+		const silent = { ...SITE, summary: "", tried: { worked: true, saw: "" } };
+		const read = parseThreadPage({ ...PAGE, entries: [quiet], handIns: [silent] });
+		expect([read.entries[0]?.about, read.handIns[0]?.tried]).toEqual([
+			{ title: "Book a time", saw: "" },
+			{ worked: true, saw: "" },
+		]);
 		expect(() => parseThreadPage({ ...PAGE, heardTo: undefined })).toThrow();
 		expect(() => parseThreads({ ...LIST, schema: "other" })).toThrow();
 	});
@@ -628,7 +643,7 @@ describe("what needs a person", () => {
 		await opened(page({ handIns: [{ ...SITE, mayDecide: false }] }));
 		expect(all(".thread-yes button").map((item) => item.textContent)).toEqual(["Ask for a change"].slice(1));
 		expect(text(".thread-yes-may")).toBe("It waits for somebody who may say yes to this.");
-		expect(text(".thread-thing li")).toContain("Waits for a yes");
+		expect(text(".thread-thing li")).toContain("Waits for a member's yes");
 	});
 
 	it("says what was false before it asks about the change, and who has looked", async () => {
@@ -659,16 +674,33 @@ describe("what needs a person", () => {
 		expect(text(".thread-found-looked")).toBe("A stranger looked, and sees the same.");
 	});
 
-	it("takes back what is live, on a second press", async () => {
-		const live = page({ handIns: [{ ...SITE, state: "live", mayDecide: false }] });
-		const { surfaces, view } = await opened(live);
+	it("takes back what is approved and not live yet, on a second press", async () => {
+		const landed = page({ handIns: [{ ...SITE, state: "landed", mayDecide: false }] });
+		const { surfaces, view } = await opened(landed);
 		await press("Take it back");
 		expect(surfaces.undoSurfaceChange).not.toHaveBeenCalled();
 		await press("Take it back for everybody?");
 		expect(surfaces.undoSurfaceChange).toHaveBeenCalledExactlyOnceWith(SITE.changeId);
 		view.el.remove();
-		await opened(live, { reader: true });
+		await opened(landed, { reader: true });
 		expect(all(".thread-thing li button")).toHaveLength(0);
+	});
+
+	it("asks the thread to take back what is live, and never over words already written", async () => {
+		const live = page({ handIns: [{ ...SITE, state: "live", mayDecide: false }] });
+		const { client, surfaces } = await opened(live);
+		const input = document.querySelector<HTMLTextAreaElement>(".thread-input")!;
+		await press("Ask it to take this back");
+		expect([text(".thread-about"), input.value]).toEqual([
+			"About Book a time from the front page",
+			"Please take this back.",
+		]);
+		expect(surfaces.undoSurfaceChange).not.toHaveBeenCalled();
+		await type(input.value);
+		expect(client.write.mock.calls.at(-1)?.slice(2)).toEqual(["Please take this back.", { handInId: SITE.handInId }]);
+		input.value = "The price is wrong";
+		await press("Ask it to take this back");
+		expect(input.value).toBe("The price is wrong");
 	});
 });
 

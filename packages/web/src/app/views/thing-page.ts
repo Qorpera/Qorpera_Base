@@ -84,6 +84,10 @@ export class ThingPage {
 		this.update();
 	}
 
+	get #mayDecide(): boolean {
+		return this.#company.store.get().team?.capabilities.write === true;
+	}
+
 	get #store(): SurfacesStore {
 		return this.#host.store;
 	}
@@ -164,7 +168,7 @@ export class ThingPage {
 						{
 							class: `thread-page-state is-${state === "live" ? "working" : state === "waits" ? "needs" : "plain"}`,
 						},
-						h("b", null, stateWords(state)),
+						h("b", null, stateWords(state, this.#mayDecide)),
 					)
 				: null,
 			address
@@ -272,7 +276,7 @@ export class ThingPage {
 						"span",
 						null,
 						!running && session.changes.some(isOpenChange)
-							? t("Waits for your yes")
+							? stateWords("waits", this.#mayDecide)
 							: mark.label || (running ? t("Working") : ago(session.updatedAt, now)),
 					),
 				),
@@ -331,7 +335,7 @@ export class ThingPage {
 								version(
 									session.id,
 									session.changes.find(isOpenChange)?.title ?? formatTrackTitle(session),
-									t("Waits for your yes"),
+									stateWords("waits", this.#mayDecide),
 								),
 							),
 						)

@@ -27,6 +27,7 @@ export function sessionState(
 	session: SurfaceSession | undefined,
 	names: CompanyNames,
 	now: number,
+	mayDecide: boolean,
 ): { readonly tone: SessionTone; readonly says: string; readonly doing?: string } {
 	const work = facts.work;
 	if (work?.alive) {
@@ -52,14 +53,17 @@ export function sessionState(
 	if (facts.made.some((made) => made.status === "staged"))
 		return session?.approvalBlock
 			? { tone: "plain", says: t("Is being checked") }
-			: { tone: "needs", says: t("Waits for your yes") };
+			: mayDecide
+				? { tone: "needs", says: t("Waits for your yes") }
+				: { tone: "plain", says: t("Waits for a member's yes") };
 	return { tone: "plain", says: t("Done") };
 }
 
-export function madeState(made: SessionMade, facts: SessionPageFacts, now: number): string {
+export function madeState(made: SessionMade, facts: SessionPageFacts, now: number, mayDecide: boolean): string {
 	switch (made.status) {
 		case "staged":
-			return facts.work?.alive ? t("Not finished yet") : t("Waits for your yes");
+			if (facts.work?.alive) return t("Not finished yet");
+			return mayDecide ? t("Waits for your yes") : t("Waits for a member's yes");
 		case "conflicted":
 			return t("Does not fit with newer work");
 		case "merging":

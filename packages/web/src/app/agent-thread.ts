@@ -4,7 +4,7 @@ import { t } from "../ui/preferences.ts";
 import type { CompanyController } from "./company.ts";
 import { thingHash } from "./router.ts";
 import { surfacesOf } from "./surfaces-store.ts";
-import type { AskedYes, MadeThing, MadeView, ManageThread, OpenThread, ThreadSource } from "./thread.ts";
+import type { AskedYes, MadeThing, MadeView, ManageThread, OpenThread, PressThing, ThreadSource } from "./thread.ts";
 import { previewKey, ThreadPreview } from "./thread-preview.ts";
 import { resultState, startedBy, type ThingFacts, threadStands } from "./thread-words.ts";
 import type { ThreadRoom, Threads } from "./threads.ts";
@@ -221,16 +221,7 @@ export class AgentThread implements ThreadSource {
 							? null
 							: handIn.summary || null,
 					state: resultState(handIn, facts),
-					...((handIn.state === "landed" || handIn.state === "live") && handIn.changeId && this.#host.canWrite()
-						? {
-								act: {
-									label: t("Take it back"),
-									sure: t("Take it back for everybody?"),
-									busy,
-									press: () => void this.#act(surfaceId, () => this.#room.takeChangeBack(handIn)),
-								},
-							}
-						: {}),
+					...this.#takeBack(handIn, surfaceId, busy),
 				})),
 				...(approved && toPublish
 					? {
@@ -244,6 +235,27 @@ export class AgentThread implements ThreadSource {
 				...(problem ? { problem } : {}),
 			};
 		});
+	}
+
+	#takeBack(handIn: ThreadHandIn, surfaceId: string, busy: boolean): { readonly act?: PressThing } {
+		if (handIn.state === "landed" && handIn.changeId && this.#host.canWrite())
+			return {
+				act: {
+					label: t("Take it back"),
+					sure: t("Take it back for everybody?"),
+					busy,
+					press: () => void this.#act(surfaceId, () => this.#room.takeChangeBack(handIn)),
+				},
+			};
+		if (handIn.state !== "live" || !this.#room.state.page?.mayWrite) return {};
+		return {
+			act: {
+				label: t("Ask it to take this back"),
+				busy: false,
+				press: () =>
+					this.#talk.askAbout({ handInId: handIn.handInId, title: handIn.title }, t("Please take this back.")),
+			},
+		};
 	}
 
 	#view(surface: SurfaceSummary | undefined, handIns: readonly ThreadHandIn[]): MadeView & { readonly of: string } {
