@@ -34,7 +34,7 @@ returns boolean language sql stable security definer set search_path = '' as $$
 		where known.secret_id = p_secret_id)
 $$;
 
--- WHY: what a deployment runs is known by the previews it was registered for. Without them, or for a build without a deployment, it may be any work of a thread that is open in that app.
+-- WHY: what a deployment runs is known by the previews it was registered for. Without them, or for a build without a deployment, it may be any work of a thread there, also one dropped while it ran. Only what has landed has had a yes.
 create function public.qorpera_runs_a_threads_work(p_site_id uuid, p_deployment_id uuid)
 returns boolean language sql stable security definer set search_path = '' as $$
 	with threads as (
@@ -47,7 +47,8 @@ returns boolean language sql stable security definer set search_path = '' as $$
 	select exists (select 1 from threads) and case when exists (select 1 from tied)
 		then exists (select 1 from tied cross join lateral unnest(tied.selected_change_ids) as selected(id) left join public.qorpera_surface_changes as change on change.id = selected.id
 			where change.id is null or change.status <> 'merged' and change.session_id in (select threads.id from threads))
-		else exists (select 1 from threads join public.qorpera_surface_changes as change on change.session_id = threads.id where change.status in ('staged', 'merging', 'conflicted')) end
+		else exists (select 1 from threads join public.qorpera_surface_changes as change on change.session_id = threads.id where change.status <> 'merged' and (change.status <> 'discarded'
+			or change.resolved_at > coalesce((select deployment.created_at from public.qorpera_company_site_deployments as deployment where deployment.id = p_deployment_id and deployment.site_id = p_site_id), '-infinity'))) end
 $$;
 
 create function public.qorpera_threads_linked_databases(p_profile_id uuid)

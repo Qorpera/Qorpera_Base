@@ -137,7 +137,13 @@ begin
 	set local session_replication_role = replica;
 	update public.qorpera_surface_changes set status = 'reverted' where id = v_hand_in.change_id;
 	set local session_replication_role = origin;
-	perform pg_temp.ts_is('7: and what was taken back has none any more', pg_temp.pv_starts(v_first) || ' | ' || pg_temp.pv_starts(v_untied), 'none without MAIL_KEY STRIPE_KEY | MAIL_KEY STRIPE_KEY without nothing missing');
+	perform pg_temp.ts_is('7: and what was taken back has none any more', pg_temp.pv_starts(v_first) || ' | ' || pg_temp.pv_starts(v_untied), 'none without MAIL_KEY STRIPE_KEY | none without MAIL_KEY STRIPE_KEY');
+	set local session_replication_role = replica;
+	update public.qorpera_surface_changes set status = 'discarded', resolved_at = clock_timestamp() where id = v_hand_in.change_id;
+	set local session_replication_role = origin;
+	perform pg_temp.ts_is('7: nor what was dropped, also while it ran', pg_temp.pv_starts(v_first) || ' | ' || pg_temp.pv_starts(v_untied), 'none without MAIL_KEY STRIPE_KEY | none without MAIL_KEY STRIPE_KEY');
+	perform pg_temp.ts_is('7: what is made after that runs something else', pg_temp.pv_starts(pg_temp.pv_deployed('shop', 106, null, 'Nobody knows for what')), 'MAIL_KEY STRIPE_KEY without nothing missing');
+	perform pg_temp.base_assert(public.qorpera_runs_a_threads_work(pg_temp.pv_site('shop'), null) and not public.qorpera_runs_a_threads_work(pg_temp.pv_site('portal'), null), '7: and of a build without a deployment nobody knows even that');
 	perform pg_temp.ts_is('7: what goes live gets its own, as before', pg_temp.pv_starts(v_first, 'prod'), 'LIVE_KEY without MAIL_KEY STRIPE_KEY');
 	perform pg_temp.ts_is('7: and the app no thread has touched', pg_temp.pv_starts(pg_temp.pv_deployed('portal', 105)), 'MAIL_KEY without nothing missing');
 end $$;
