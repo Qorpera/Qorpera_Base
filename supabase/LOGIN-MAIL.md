@@ -67,3 +67,40 @@ select date(handed_at), count(*) as mails, count(sent_at) as sent, count(*) filt
 ```
 
 The table keeps no address and no words of the mail.
+
+# The mail about what somebody here has to do for somebody outside
+
+An agent arranges something with a customer, and a member has to turn up: an agreement (`20261001530000`). Who does not look
+at the app gets a mail (`20261001531000`), sent by the same function `login-mail`, at the same tick, with the same settings.
+
+## When
+
+- **Nobody has taken it:** to every owner and admin and to the one it is for, a day ahead and once more two hours before; sooner
+  than a day, at once; without a day, a day after it was made. Also when somebody can't and no agent can write to those outside.
+- **A reminder** to the one who took it: the day before, and two hours before when it has a time.
+- **It was changed or called off:** to the one who had taken it, with what it was before. Changed twice before the mail goes,
+  one mail goes, with the newest.
+- One mail at most for a person, an agreement and an occasion. Looked at again when it is handed over: what somebody has
+  answered since is not sent, nor what is twelve hours old.
+- Only to a confirmed address of somebody who may still write in the company.
+
+The mail has who, where and when, the company's name and a link to the card (`#/c/{company}/agreement/{agreement}`). What the
+agent wrote and what the customer said stay in the app, and what looks like an address in a name or a place is left out.
+
+## Switch
+
+Off by default, and a switch of its own:
+
+```sql
+update public.qorpera_login_mail_settings set agreements = true, updated_at = clock_timestamp();
+```
+
+**This switch decides more than mails.** Until it is on, and whenever `qorpera_platform_mails` says that the login mails
+cannot be handed over, every agent is told that it may only offer what needs a person here, and not promise it. Before it
+is turned on, `login-mail` has to be live from this version on, and one mail has to have arrived. The same line with
+`false` stops the mails and the promising at once.
+
+```sql
+select occasion, count(*) as told, count(sent_at) as mailed, count(*) filter (where over and sent_at is null) as not_sent, max(last_error)
+from public.qorpera_agreement_news group by 1 order by 1;
+```

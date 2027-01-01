@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { type ResendAnswer, sendResendEmail } from "../_shared/resend-email.ts";
-import { buildLoginMail, type LoginMail, type LoginMailLease, parseLoginMails, sendLoginMails } from "./login-mail.ts";
+import type { MailLease, PlatformMail } from "../_shared/platform-mail.ts";
+import { buildLoginMail, parseLoginMails, sendLoginMails } from "./login-mail.ts";
 
 const APP = "https://app.example.test/";
 const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
@@ -123,7 +124,7 @@ describe("the names in it", () => {
 
 describe("sending them", () => {
 	const made = (answers: readonly (ResendAnswer | Error)[]) => {
-		const sent: { mail: LoginMail; key: string }[] = [];
+		const sent: { mail: PlatformMail; key: string }[] = [];
 		const finished: { lease: string; answer: ResendAnswer }[] = [];
 		const run = (rows: readonly unknown[], options: { now?: () => number; lost?: boolean } = {}) =>
 			sendLoginMails(
@@ -136,7 +137,7 @@ describe("sending them", () => {
 					return answer;
 				},
 				{
-					finish: async (lease: LoginMailLease, answer: ResendAnswer) => {
+					finish: async (lease: MailLease, answer: ResendAnswer) => {
 						if (options.lost) throw new Error("lost");
 						finished.push({ lease: lease.mailId, answer });
 					},

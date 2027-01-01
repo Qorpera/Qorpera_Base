@@ -1,19 +1,26 @@
-import { BRAND_ASSETS, escapeHtml, FONT, shownName, SUBJECT_LENGTH } from "../_shared/profile-invitation-email.ts";
+import {
+	appOrigin,
+	type ClaimedMails,
+	hasNoAddress,
+	type MailLanguage,
+	type MailLease,
+	type MailResult,
+	type MailStore,
+	mailAddress,
+	mailHtml,
+	mailRecord,
+	mailUuid,
+	nameShown,
+	type PlatformMail,
+	readMails,
+	sendMails,
+} from "../_shared/platform-mail.ts";
+import { shownName, SUBJECT_LENGTH } from "../_shared/profile-invitation-email.ts";
 import type { ResendAnswer } from "../_shared/resend-email.ts";
 
-const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const TROUBLES = ["refused", "used_up", "signed_out"] as const;
 const NAMES_SHOWN = 10;
-const LOOKS_LIKE_AN_ADDRESS = /[@\u3002]|:\/\/|www\.|[\p{L}\p{N}]\.[\p{L}\p{N}]{2,}|\d+(?:\.\d+){3}/iu;
-const TURNS_THE_TEXT = /[\u202a-\u202e\u2066-\u2069]/g;
-
-export type MailLanguage = "en" | "da";
-export interface LoginMailLease {
-	readonly mailId: string;
-	readonly leaseId: string;
-}
-export interface LoginMailJob extends LoginMailLease {
+export interface LoginMailJob extends MailLease {
 	readonly recipientEmail: string;
 	readonly language: MailLanguage;
 	readonly timeZone: string;
@@ -29,23 +36,6 @@ export interface LoginMailJob extends LoginMailLease {
 	readonly next: readonly string[];
 	readonly fewer: readonly string[];
 }
-export interface LoginMail {
-	readonly to: string;
-	readonly subject: string;
-	readonly text: string;
-	readonly html: string;
-}
-export interface LoginMailStore {
-	finish(lease: LoginMailLease, answer: ResendAnswer): Promise<void>;
-}
-export interface LoginMailResult {
-	sent: number;
-	failed: number;
-	unreadable: number;
-	unrecorded: number;
-	deferred: number;
-}
-
 const WORDS = {
 	en: {
 		companiesStopped: (count: number, why: string) => `${count} companies have stopped: ${why}`,
@@ -113,21 +103,6 @@ const WORDS = {
 	},
 } as const;
 
-function record(value: unknown): Record<string, unknown> {
-	if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid login mail");
-	return value as Record<string, unknown>;
-}
-function uuid(value: unknown): string {
-	if (typeof value !== "string" || !UUID_PATTERN.test(value)) throw new Error("Invalid login mail id");
-	return value;
-}
-function nameShown(value: string, maximum?: number): string {
-	return shownName(value.replace(TURNS_THE_TEXT, ""), maximum);
-}
-function hasNoAddress(name: string): boolean {
-	const seen = name.normalize("NFKC").replace(/[\p{Cf}\p{DI}]/gu, "").trim();
-	return seen !== "" && !LOOKS_LIKE_AN_ADDRESS.test(seen);
-}
 function names(value: unknown): readonly string[] {
 	if (!Array.isArray(value) || value.length > 1000) throw new Error("Invalid company names");
 	return value.map((name) => {
@@ -151,25 +126,23 @@ function modelName(id: string): string | null {
 }
 
 function loginMailJob(value: unknown): LoginMailJob {
-	const raw = record(value);
+	const raw = mailRecord(value);
 	const trouble = TROUBLES.find((item) => item === raw.trouble);
-	const recipientEmail = typeof raw.recipient_email === "string" ? raw.recipient_email.trim() : "";
+	const recipientEmail = mailAddress(raw.recipient_email);
 	const until = raw.until ?? null;
 	const stopped = names(raw.stopped);
 	const next = names(raw.next);
 	const fewer = raw.fewer === undefined ? [] : names(raw.fewer);
 	if (
 		!trouble ||
-		recipientEmail.length > 320 ||
-		!EMAIL_PATTERN.test(recipientEmail) ||
 		(raw.provider !== "chatgpt" && raw.provider !== "claude") ||
 		(until !== null && (typeof until !== "string" || !Number.isFinite(Date.parse(until)))) ||
 		stopped.length + next.length + fewer.length === 0
 	)
 		throw new Error("Invalid login mail");
 	return {
-		mailId: uuid(raw.mail_id),
-		leaseId: uuid(raw.lease_id),
+		mailId: mailUuid(raw.mail_id),
+		leaseId: mailUuid(raw.lease_id),
 		recipientEmail,
 		language: raw.language === "da" ? "da" : "en",
 		timeZone: timeZone(raw.time_zone),
@@ -187,28 +160,8 @@ function loginMailJob(value: unknown): LoginMailJob {
 	};
 }
 
-export function parseLoginMails(value: unknown): {
-	readonly jobs: readonly LoginMailJob[];
-	readonly unusable: readonly LoginMailLease[];
-	readonly unreadable: number;
-} {
-	if (!Array.isArray(value) || value.length > 50) throw new Error("Invalid login mail list");
-	const jobs: LoginMailJob[] = [];
-	const unusable: LoginMailLease[] = [];
-	let unreadable = 0;
-	for (const item of value) {
-		try {
-			jobs.push(loginMailJob(item));
-		} catch {
-			try {
-				const raw = record(item);
-				unusable.push({ mailId: uuid(raw.mail_id), leaseId: uuid(raw.lease_id) });
-			} catch {
-				unreadable += 1;
-			}
-		}
-	}
-	return { jobs, unusable, unreadable };
+export function parseLoginMails(value: unknown): ClaimedMails<LoginMailJob> {
+	return readMails(value, loginMailJob);
 }
 
 function sentences(job: LoginMailJob): { readonly first: string; readonly rest: string } {
@@ -265,60 +218,25 @@ function sentences(job: LoginMailJob): { readonly first: string; readonly rest: 
 	return { first, rest };
 }
 
-export function buildLoginMail(job: LoginMailJob, appUrl: string): LoginMail {
-	const url = new URL(appUrl);
-	if (url.protocol !== "https:") throw new Error("The app's address must use HTTPS");
-	const link = `${url.origin}/`;
+export function buildLoginMail(job: LoginMailJob, appUrl: string): PlatformMail {
+	const link = `${appOrigin(appUrl)}/`;
 	const say = WORDS[job.language];
 	const { first, rest } = sentences(job);
 	const choose = job.stopped.length + job.next.length > 0 ? say.choose : undefined;
-	const line = (size: number, color: string, margin: string) =>
-		`margin:${margin};font-family:${FONT};font-size:${size}px;line-height:1.55;color:${color}`;
-	const html = `<!doctype html><html lang="${job.language}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light"></head><body style="margin:0;padding:0;background:#f5f3ee"><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#f5f3ee"><tr><td align="center" style="padding:40px 16px 48px"><table role="presentation" width="520" cellspacing="0" cellpadding="0" style="max-width:520px;width:100%"><tr><td style="padding:0 6px 22px"><img src="${BRAND_ASSETS}/qorpera-lockup-light-800.png" alt="Qorpera" width="128" height="32" style="display:block;border:0"></td></tr><tr><td style="background:#ffffff;border-radius:18px;padding:30px 40px 36px;border:1px solid rgba(11,11,11,0.06)"><h1 style="margin:0 0 12px;font-family:${FONT};font-size:22px;line-height:1.3;font-weight:700;color:#161615">${escapeHtml(first)}</h1><p style="${line(15, "#5f6168", "0 0 14px")}">${escapeHtml(rest)}</p>${choose ? `<p style="${line(15, "#5f6168", "0 0 22px")}">${escapeHtml(choose)}</p>` : ""}<table role="presentation" cellspacing="0" cellpadding="0"><tr><td style="background:#161615;border-radius:10px"><a href="${escapeHtml(link)}" style="display:inline-block;padding:14px 22px;font-family:${FONT};font-size:16px;font-weight:600;color:#ffffff;text-decoration:none">${escapeHtml(say.open)}</a></td></tr></table></td></tr><tr><td style="padding:22px 6px 0"><p style="${line(13.5, "#8b8b86", "0")}">${escapeHtml(say.why)}</p></td></tr></table></td></tr></table></body></html>`;
 	return {
 		to: job.recipientEmail,
 		subject: shownName(first.replace(/\.$/, ""), SUBJECT_LENGTH),
 		text: [first, rest, choose, `${say.open}: ${link}`, say.why].filter(Boolean).join("\n\n"),
-		html,
+		html: mailHtml({ language: job.language, first, rest, last: choose, link, open: say.open, why: say.why }),
 	};
 }
 
-export async function sendLoginMails(
-	claimed: ReturnType<typeof parseLoginMails>,
+export function sendLoginMails(
+	claimed: ClaimedMails<LoginMailJob>,
 	appUrl: string,
-	send: (mail: LoginMail, idempotencyKey: string) => Promise<ResendAnswer>,
-	store: LoginMailStore,
+	send: (mail: PlatformMail, idempotencyKey: string) => Promise<ResendAnswer>,
+	store: MailStore,
 	options: { readonly budgetMs: number; readonly paceMs: number; readonly now?: () => number },
-): Promise<LoginMailResult> {
-	const now = options.now ?? Date.now;
-	const deadline = now() + options.budgetMs;
-	const result: LoginMailResult = { sent: 0, failed: 0, unreadable: claimed.unreadable, unrecorded: 0, deferred: 0 };
-	const finish = async (lease: LoginMailLease, answer: ResendAnswer) => {
-		try {
-			await store.finish(lease, answer);
-			if ("messageId" in answer) result.sent += 1;
-			else result.failed += 1;
-		} catch {
-			// WHY: the same key asks the sender again within the hour, so a mail that went is not sent twice.
-			result.unrecorded += 1;
-		}
-	};
-	for (const lease of claimed.unusable) await finish(lease, { error: "The mail could not be read", retryable: false, refused: true });
-	for (const [index, job] of claimed.jobs.entries()) {
-		if (now() >= deadline) {
-			result.deferred += 1;
-			const later: ResendAnswer = { error: "There was no time to send it", retryable: true, refused: true };
-			await store.finish(job, later).catch(() => undefined);
-			continue;
-		}
-		if (index > 0 && options.paceMs > 0) await new Promise<void>((resolve) => setTimeout(resolve, options.paceMs));
-		let answer: ResendAnswer;
-		try {
-			answer = await send(buildLoginMail(job, appUrl), `qorpera-login-mail/${job.mailId}`);
-		} catch (error) {
-			answer = { error: error instanceof Error ? error.message : "The mail failed", retryable: true, refused: false };
-		}
-		await finish(job, answer);
-	}
-	return result;
+): Promise<MailResult> {
+	return sendMails(claimed, (job) => buildLoginMail(job, appUrl), "qorpera-login-mail", send, store, options);
 }
