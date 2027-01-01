@@ -46,15 +46,15 @@
   Content-Security-Policy: default-src 'none'; frame-src https:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'
   X-Frame-Options: SAMEORIGIN
   Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=(), display-capture=(), clipboard-read=(), clipboard-write=()
-# Inline PDF preview (src/app/views/surface-blocks/pdf.ts): keeps the app's own policy at default-src 'self'
-# with no blob: frames anywhere else. Only this page frames blob: URLs, created from bytes handed by the
-# parent app over postMessage with the Blob MIME type pinned to application/pdf.
+# The pages of a PDF, drawn as pictures (src/ui/pdf-view.ts, src/pdf-frame): sandboxed with no origin, so nothing of
+# this site is in reach, and with no request of its own. The app hands it the file, its two workers and, by name, the
+# fonts and decoders a file asks for. WebAssembly is for the decoders of scanned pages; eval stays refused.
 /pdf-preview/*
   ! Content-Security-Policy
   ! X-Frame-Options
   ! Permissions-Policy
   Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=()
-  Content-Security-Policy: default-src 'none'; script-src 'self'; frame-src blob:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'
+  Content-Security-Policy: sandbox allow-scripts; default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'
   X-Frame-Options: SAMEORIGIN
 # Sandboxed HTML email view (src/ui/mail-frame.ts): opaque origin with only the
 # frame's own hashed bootstrap script; no untrusted scripts, forms, frames, or network
