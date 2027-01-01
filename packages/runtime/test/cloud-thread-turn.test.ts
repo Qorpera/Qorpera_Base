@@ -997,11 +997,14 @@ describe("letters", () => {
 				expect(prompt.includes("You cannot write to anybody outside the company now")).toBe(!open);
 				expect(prompt.includes("is an offer: say that you will ask here")).toBe(open);
 			}
-			expect(options.systemNote!.includes("never promise for them")).toBe(open);
+			expect(options.systemNote!.includes("never promise for them")).toBe(f.tools.includes("agreement"));
 		},
 	);
 
-	it("close in the middle of a round when the mail to people here goes off", async () => {
+	it.each([
+		["the mail to people here", { mails: false }],
+		["the agreements", { agreements: undefined }],
+	])("close in the middle of a round when it loses %s", async (_, lost) => {
 		const sent: unknown[] = [];
 		const asked: Record<string, unknown>[] = [];
 		let answer = "";
@@ -1011,7 +1014,7 @@ describe("letters", () => {
 			review: awayReviewer(asked),
 			claude: [
 				async (claude) => {
-					f.database.turn = { ...f.database.turn, mails: false };
+					f.database.turn = { ...f.database.turn, ...(lost as object) };
 					answer = await claude.uses("send_mail", {
 						to: ["kim@example.invalid"],
 						subject: "Wednesday",
@@ -1133,7 +1136,10 @@ describe("what somebody here has to do for somebody outside", () => {
 		day: "2027-01-06",
 		time: "10:00",
 		with: { name: "Kim", reach: "kim@example.invalid" },
-		said: [{ by: "Kim", says: "Yes, ten o'clock is fine." }],
+		said: [
+			{ by: "outside", says: "Yes, ten o'clock is fine." },
+			{ by: "you", says: "I ask here and come back to you." },
+		],
 	};
 	const given = (f: Awaited<ReturnType<typeof threadTurnFixture>>) =>
 		((f.database.given.qorpera_thread_agrees ?? []) as { p_agreement: Record<string, unknown> }[]).map(
@@ -1161,7 +1167,11 @@ describe("what somebody here has to do for somebody outside", () => {
 		const { says } = threadExample.qorpera_thread_agrees.answer;
 		for (const answer of heard) expect(answer).toContain(`Agreement 1. ${says}`);
 		const [made, again, changed, changedAgain, off] = given(f);
-		expect(made).toEqual({ key: expect.any(String), ...kitchen });
+		const said = kitchen.said.map(({ by, says: words }) => ({
+			by: by === "you" ? exampleTurn.thread.name : "Kim",
+			says: words,
+		}));
+		expect(made).toEqual({ key: expect.any(String), ...kitchen, said });
 		expect(again!.key).toBe(made!.key);
 		expect(changedAgain!.key).not.toBe(changed!.key);
 		expect(off).toEqual({ key: expect.any(String), agreement: 1, cancelled: "Kim has found somebody else." });
@@ -1174,6 +1184,11 @@ describe("what somebody here has to do for somebody outside", () => {
 		[{ agreement: 1, cancelled: "Off.", what: "Look." }, "cancelled goes with the number of the agreement"],
 		[{ cancelled: "Off." }, "cancelled goes with the number of the agreement"],
 		[{ ...kitchen, agreed: true }, "agreement"],
+		[{ ...kitchen, said: [{ by: "Ida", says: "Yes, I come." }] }, "by is you or outside"],
+		[
+			{ ...kitchen, with: { name: "ida" }, said: [{ by: "outside", says: "Yes, I come." }] },
+			"Somebody here is called ida",
+		],
 	])("is refused before anybody is asked when it is not whole (%#)", async (input, why) => {
 		let answer = "";
 		const f = await threadTurnFixture({

@@ -418,12 +418,11 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 					identity,
 					binarySha256: this.#binarySha256,
 					specification: boundary.specification,
-					context: `${threadSystemNote(writesOutside)}\n\n${prompt}`,
+					context: `${threadSystemNote(turn.agreements !== null)}\n\n${prompt}`,
 					signal: turnSignal,
 				});
 				const ended = await this.#talk({
 					memoryKey,
-					writesOutside,
 					whenForgotten: remembers
 						? threadPrompt(turn, false, recorded.machine.newDisk, names, wasCut, writesOutside)
 						: prompt,
@@ -514,7 +513,6 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 		readonly scope: CloudCodingCommandScope;
 		readonly prompt: string;
 		readonly whenForgotten: string;
-		readonly writesOutside: boolean;
 		readonly memoryKey: string;
 		readonly memberWords: ThreadWord[];
 		readonly isSubmitted: () => boolean;
@@ -614,7 +612,7 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 				subagentGuardTools: declared.filter((name) => own.has(name)),
 				tmpDir: `/tmp/qc-${scope.workerId.replaceAll("-", "").slice(0, 12)}`,
 				prompt: input.prompt,
-				systemNote: threadSystemNote(input.writesOutside),
+				systemNote: threadSystemNote(turn.agreements !== null),
 				model: claude.model,
 				effort: claude.effort,
 				noAccountMemory: true,
@@ -1045,7 +1043,7 @@ function threadReview(
 			// WHY: whoever took an agreement may have fallen away since the round began, and then nothing may promise it.
 			if (call.tool.name === "send_mail") {
 				const { turn: now } = await calls.turn(signal);
-				if (!now.mails) return { run: false, text: LETTERS_CLOSED };
+				if (!now.mails || now.agreements === null) return { run: false, text: LETTERS_CLOSED };
 				agreements = now.agreements;
 			}
 			return await gate().check(call, signal);

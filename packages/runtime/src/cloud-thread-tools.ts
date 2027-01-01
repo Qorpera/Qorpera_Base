@@ -96,6 +96,7 @@ function pageRemark(report: PageCheckReport): string {
 }
 
 export const AGREEMENT_TOOL = "agreement";
+const SAID_BY = ["you", "outside"] as const;
 
 const AGREEMENT_DESCRIPTION = [
 	"Put before the people here what one of them has to do, bring, decide or turn up for because of somebody outside: what, where, when and with whom. Make it at once when somebody outside asks for such a thing or says yes to it. It stands until somebody here has seen it, also when you have stopped.",
@@ -435,8 +436,8 @@ export function createThreadTools(options: {
 					additionalProperties: false,
 					required: ["by", "says"],
 					properties: {
-						by: line(THREAD_LIMITS.agreementNameChars, "Who said it."),
-						says: line(THREAD_LIMITS.agreementSaidChars, "Their words."),
+						by: { type: "string", enum: [...SAID_BY], description: "Who said it: you, or the one outside." },
+						says: line(THREAD_LIMITS.agreementSaidChars, "The words."),
 					},
 				},
 			},
@@ -454,6 +455,12 @@ export function createThreadTools(options: {
 				return { ...number, cancelled: words(input.cancelled, "cancelled", THREAD_LIMITS.agreementWordChars) };
 			}
 			const outside = parseClosedRecord(input.with, "with", ["name"], ["reach"]);
+			const name = words(outside.name, "with.name", THREAD_LIMITS.agreementNameChars);
+			// WHY: a customer may share a name with somebody here, but then nobody could tell whose words stand on the agreement.
+			if (outside.reach === undefined && turn.people.some((known) => known.toLowerCase() === name.toLowerCase()))
+				throw new Error(
+					`Somebody here is called ${name}. If you mean somebody outside, say in with.reach how to get hold of them`,
+				);
 			if (!Array.isArray(input.said) || input.said.length < 1 || input.said.length > THREAD_LIMITS.agreementSaid)
 				throw new Error(`said holds 1 to ${THREAD_LIMITS.agreementSaid} lines`);
 			if (input.day !== undefined && !/^\d{4}-\d{2}-\d{2}$/.test(String(input.day)))
@@ -469,7 +476,7 @@ export function createThreadTools(options: {
 				...(input.day === undefined ? {} : { day: String(input.day) }),
 				...(input.time === undefined ? {} : { time: String(input.time) }),
 				with: {
-					name: words(outside.name, "with.name", THREAD_LIMITS.agreementNameChars),
+					name,
 					...(outside.reach === undefined
 						? {}
 						: { reach: words(outside.reach, "with.reach", THREAD_LIMITS.agreementReachChars) }),
@@ -478,8 +485,9 @@ export function createThreadTools(options: {
 				...(input.letter === undefined ? {} : { letter: parseUuid(input.letter, "letter") }),
 				said: input.said.map((item, at) => {
 					const said = parseClosedRecord(item, `said[${at}]`, ["by", "says"], []);
+					if (!SAID_BY.some((known) => known === said.by)) throw new Error("by is you or outside");
 					return {
-						by: words(said.by, "by", THREAD_LIMITS.agreementNameChars),
+						by: String(said.by),
 						says: words(said.says, "says", THREAD_LIMITS.agreementSaidChars),
 					};
 				}),
@@ -488,7 +496,13 @@ export function createThreadTools(options: {
 		execute: async (input, context) => {
 			const made = input.agreement === undefined;
 			const key = made ? keyOf("agreement", round, input) : keyOf("agreement", context.callId);
-			const answer = taken(await calls.agrees({ key, ...input } as unknown as ThreadAgreementAsk, context.signal));
+			const { with: outside, said: lines } = input as {
+				with?: { name: string };
+				said?: { by: string; says: string }[];
+			};
+			const named = lines?.map(({ by, says }) => ({ by: by === "you" ? turn.thread.name : outside!.name, says }));
+			const ask = { key, ...input, ...(named === undefined ? {} : { said: named }) };
+			const answer = taken(await calls.agrees(ask as unknown as ThreadAgreementAsk, context.signal));
 			return said(`Agreement ${answer.agreement}. ${answer.says}`);
 		},
 	});

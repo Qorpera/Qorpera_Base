@@ -361,28 +361,31 @@ async function playRounds(session, runtime, scratch) {
 		day,
 		time: "10:00",
 		with: { name: "Kim", reach: "kim@example.invalid" },
-		said: [{ by: "Kim", says: "Can somebody come at ten?" }],
+		said: [{ by: "outside", says: "Can somebody come at ten?" }],
 	};
+	const danasAddress = (await session.run("select email from auth.users where id = pg_temp.cis_dana();")).trim();
 	const agreements = async () => (await dana(`select public.qorpera_read_agreements('${company}')`)).standing;
 	const answers = ({ agreementId, version }, answer, says) =>
 		dana(`select public.qorpera_answer_agreement('${agreementId}', ${version}, ${quoted(answer)}, ${literal(says)})`);
 	await writes("Somebody with a broken bike asks whether we come to them.");
 	const ninth = await plays(async (claude) => {
-		assert.match(
-			await claude.uses("agreement", { ...visit, said: [{ by: "Dana", says: "Yes, I come." }] }),
-			/they say themselves/,
-			"Nobody here agrees through the mouth of a thread",
-		);
+		const yes = [{ by: "outside", says: "Yes, I come." }];
+		for (const [outside, why] of [
+			[{ name: "Dana" }, /Somebody here is called Dana/],
+			[{ name: "Dana", reach: danasAddress }, /with is somebody outside the company/],
+		])
+			assert.match(await claude.uses("agreement", { ...visit, with: outside, said: yes }), why, "Nobody here agrees through the mouth of a thread");
 		assert.match(await claude.uses("agreement", visit), /Agreement 1\. Promise nothing yet/);
 		assert.match(await claude.uses("agreement", visit), /Agreement 1\. Promise nothing yet/, "Said twice, it is one");
 		return "I have asked here whether somebody can come.";
 	});
 	assert.match(ninth.claude.heard[0], /You cannot write to anybody outside the company now/);
+	assert.match(ninth.claude.options.systemNote, /never promise for them/);
 	let [asked, ...more] = await agreements();
 	assert.deepEqual([asked.state, asked.version, more.length], ["waits", 1, 0]);
 	await answers(asked, "cannot", "My van is broken.");
 	const tenth = await plays(async (claude) => {
-		await claude.uses("agreement", { ...visit, agreement: 1, time: "14:30", said: [{ by: "Kim", says: "Half past two is fine." }] });
+		await claude.uses("agreement", { ...visit, agreement: 1, time: "14:30", said: [{ by: "outside", says: "Half past two is fine." }] });
 		return "I have asked for half past two.";
 	});
 	assert.match(tenth.claude.heard[0], /My van is broken\./);
