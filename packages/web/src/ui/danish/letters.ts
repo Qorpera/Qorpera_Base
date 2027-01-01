@@ -163,4 +163,6 @@ export const LETTERS: Readonly<Record<string, string>> = {
 		"Det, der er gået ud fra en tilknyttet postkasse, står i den. Det, en agent gør på en hjemmeside eller med en kommando, står her kun, når en af jer har sagt ja, eller tjekket fandt, at det når ud.",
 	"You said yes.": "Du sagde ja.",
 	"{name} said yes.": "{name} sagde ja.",
+	"If it has arrived, {name} does not get it twice.": "Er det nået frem, får {name} det ikke to gange.",
+	"If it has arrived, nobody gets it twice.": "Er det nået frem, får ingen det to gange.",
 };

@@ -90,6 +90,19 @@ function retryPresses(
 					: t("It is sent in your name. {name} wrote the words.", { name }),
 			),
 		);
+	// WHY: only here the same letter goes again, so only here a second one cannot arrive.
+	if (letter.retry === "same")
+		box.prepend(
+			h(
+				"p",
+				null,
+				letter.to.length === 1
+					? t("If it has arrived, {name} does not get it twice.", {
+							name: letter.answersTo?.from || letter.to[0]!,
+						})
+					: t("If it has arrived, nobody gets it twice."),
+			),
+		);
 	if (letter.retry === "gone")
 		box.prepend(h("p", null, t("Its words are no longer kept, so it can not be sent again.")));
 	else

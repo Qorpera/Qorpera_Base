@@ -674,6 +674,7 @@ export interface ThreadHandIn {
 	readonly askedAt: string;
 	readonly changedAt: string;
 	readonly previewWithout?: readonly string[];
+	readonly previewWithoutDatabase?: string;
 	readonly liveGets?: ThreadLiveGets;
 	readonly untried?: { readonly parts: readonly ThreadPartUntried[]; readonly saw: string };
 }

@@ -1449,7 +1449,7 @@ describe("what needs a person", () => {
 		const untried = { parts: [{ part: "the payment", needs: "STRIPE_KEY" }], saw: "I chose a time and it was kept." };
 		const { refresh } = await opened(page({ handIns: [{ ...SITE, tried: null, untried }] }));
 		const seen = text(".thread-yes-seen")!;
-		expect(seen).toContain("Another agent tried it, and it works, except for what it could not try: the payment");
+		expect(seen).toContain("Another agent tried it, except the payment. What it tried works.");
 		expect(seen).toContain("I chose a time and it was kept.");
 		expect(seen).toContain("Not tried: the payment. It needs STRIPE_KEY, and the agent that tries gets no keys.");
 		expect(seen).not.toMatch(/Nobody has tried|does not work/);
@@ -1468,7 +1468,9 @@ describe("what needs a person", () => {
 			],
 			sameAsLastYes: false,
 		};
-		const { refresh } = await opened(page({ handIns: [{ ...SITE, liveGets, previewWithout: ["STRIPE_KEY"] }] }));
+		const { refresh } = await opened(
+			page({ handIns: [{ ...SITE, liveGets, previewWithout: ["STRIPE_KEY"], previewWithoutDatabase: "orders" }] }),
+		);
 		const keys = () =>
 			[...document.querySelector(".thread-yes-keys")!.querySelectorAll("strong, li, p")].map(
 				(item) => item.textContent,
@@ -1479,7 +1481,9 @@ describe("what needs a person", () => {
 			"STRIPE_KEY, given by Dana",
 			"MAP_KEY, given by an agent that writes code",
 		]);
-		expect(text(".thread-yes")).toContain("The preview runs without STRIPE_KEY: not released for agents.");
+		expect(text(".thread-yes")).toContain(
+			"The preview runs without STRIPE_KEY: not released for agents. The preview runs without the database orders: nobody has allowed it for agents yet.",
+		);
 		await refresh(page({ handIns: [{ ...SITE, liveGets: { ...liveGets, sameAsLastYes: true } }] }));
 		expect(keys()).toEqual(["Live it gets the same keys as before: MAIL_KEY, STRIPE_KEY, and MAP_KEY"]);
 		await refresh(page({ handIns: [{ ...SITE, liveGets: { secrets: [], sameAsLastYes: false } }] }));
@@ -1492,6 +1496,7 @@ describe("what needs a person", () => {
 	it("reads the keys and what was not tried, and has neither where the database says nothing", () => {
 		const more = {
 			previewWithout: ["STRIPE_KEY"],
+			previewWithoutDatabase: "orders",
 			liveGets: { secrets: [{ name: "STRIPE_KEY", by: { kind: "member", name: "Dana" } }], sameAsLastYes: true },
 			untried: { parts: [{ part: "the payment", needs: "STRIPE_KEY" }], saw: "The rest works." },
 		};

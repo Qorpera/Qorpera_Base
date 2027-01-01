@@ -243,6 +243,18 @@ export function previewStatusText(frame: SurfacePreviewFrameState): string {
 	}
 }
 
+function startedWithoutLine({
+	startedWithout: keys,
+	startedWithoutDatabase: name,
+}: Pick<SurfacePreviewFrameState, "startedWithout" | "startedWithoutDatabase">): string {
+	return [
+		keys?.length ? t("Started without {keys}: not released for agents.", { keys: keys.join(", ") }) : "",
+		name ? t("Started without the database {name}: nobody has allowed it for agents yet.", { name }) : "",
+	]
+		.filter(Boolean)
+		.join(" ");
+}
+
 export class SurfaceDoorStage {
 	readonly el = h("div", { class: "surface-door-stage" });
 	readonly #lifetime = new AbortController();
@@ -292,7 +304,7 @@ export class SurfaceDoorStage {
 	#inspectorActive = false;
 	#identityTokens: CompiledIdentityTokens | null = null;
 	#identityTokensCss = "";
-	#mark: { readonly words: string; readonly kind: "running" | "failed" } | null = null;
+	#mark: { readonly words: string; readonly kind: "running" | "failed" | "note" } | null = null;
 
 	constructor(signal: AbortSignal, options: SurfaceDoorOptions = {}) {
 		this.#options = options;
@@ -322,13 +334,19 @@ export class SurfaceDoorStage {
 		this.#lastSync = { frame, title };
 		const kept = frame.status === "failed" ? frame.kept : null;
 		if (!kept) {
-			this.#mark = null;
+			const without = startedWithoutLine(frame);
+			this.#mark = without ? { words: without, kind: "note" } : null;
 			this.#show(frame, title);
 			return;
 		}
 		this.#mark = frame.fixing
 			? { words: t("Being fixed"), kind: "running" }
-			: { words: leftOutLine(kept.leftOut) ?? previewFailureText(frame.errorDetail), kind: "failed" };
+			: {
+					words: [leftOutLine(kept.leftOut) ?? previewFailureText(frame.errorDetail), startedWithoutLine(kept)]
+						.filter(Boolean)
+						.join(" "),
+					kind: "failed",
+				};
 		this.#show(
 			{
 				...frame,
@@ -732,8 +750,10 @@ export class SurfaceDoorStage {
 		}
 	}
 
-	#showPill(words: string, kind: "running" | "failed"): void {
+	#showPill(words: string, kind: "running" | "failed" | "note"): void {
 		this.#pillDot.className = `surface-state is-${kind}`;
+		this.#pill.classList.toggle("is-note", kind === "note");
+		this.#pill.title = words;
 		this.#pillText.textContent = words;
 		this.#pill.hidden = false;
 	}

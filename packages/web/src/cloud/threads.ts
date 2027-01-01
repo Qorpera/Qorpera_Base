@@ -227,6 +227,7 @@ function parseHandIn(value: unknown): ThreadHandIn {
 		...given("previewWithout", input.previewWithout, (item) =>
 			each(item, "thread preview", (name) => words(name, "thread preview")),
 		),
+		...given("previewWithoutDatabase", input.previewWithoutDatabase, (item) => words(item, "thread preview")),
 		...given("liveGets", input.liveGets, (item) => {
 			const gets = cloudRecord(item, "thread keys");
 			return {

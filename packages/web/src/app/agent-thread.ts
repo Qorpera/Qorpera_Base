@@ -479,11 +479,22 @@ export class AgentThread implements ThreadSource {
 				...(several && piece.headSha ? { returns: piece.headSha } : {}),
 			})),
 			...(several && !handIn.untried ? {} : { tried: this.#tried(handIn) }),
-			...(handIn.previewWithout?.length
+			...(handIn.previewWithout?.length || handIn.previewWithoutDatabase
 				? {
-						previewWithout: t("The preview runs without {keys}: not released for agents.", {
-							keys: listed(handIn.previewWithout),
-						}),
+						previewWithout: [
+							handIn.previewWithout?.length
+								? t("The preview runs without {keys}: not released for agents.", {
+										keys: listed(handIn.previewWithout),
+									})
+								: "",
+							handIn.previewWithoutDatabase
+								? t("The preview runs without the database {name}: nobody has allowed it for agents yet.", {
+										name: handIn.previewWithoutDatabase,
+									})
+								: "",
+						]
+							.filter(Boolean)
+							.join(" "),
 					}
 				: {}),
 			...(handIn.liveGets ? { keys: keysWords(handIn.liveGets, (name) => isOwnName(this.#company, name)) } : {}),

@@ -465,7 +465,7 @@ export function untriedWords({ parts, saw }: NonNullable<ThreadHandIn["untried"]
 	readonly saw: readonly string[];
 } {
 	return {
-		result: t("Another agent tried it, and it works, except for what it could not try: {parts}", {
+		result: t("Another agent tried it, except {parts}. What it tried works.", {
 			parts: listed(parts.map(({ part }) => part)),
 		}),
 		saw: [
