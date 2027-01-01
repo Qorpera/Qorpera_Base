@@ -1,6 +1,6 @@
 import { TAKES_BACK_ANSWERS, type TakesBack, THREAD_TAKE_BACK_STATES, type ThreadTakeBack } from "@qorpera/contracts";
 import { maybe, maybeUuid, text } from "./company-sessions.ts";
-import { cloudRecord, oneOf, timestamp } from "./parse.ts";
+import { boundedInteger, cloudRecord, oneOf, timestamp } from "./parse.ts";
 
 export type TakeBack = ThreadTakeBack;
 export type { TakesBack };
@@ -23,6 +23,7 @@ export function parseTakesBack(value: unknown): TakesBack | null {
 			answer: oneOf(input.answer, TAKES_BACK_ANSWERS, "takes back"),
 			why: text(input.why, "takes back"),
 			with: text(input.with, "takes back"),
+			seconds: maybe(input.seconds ?? null, (seconds) => boundedInteger(seconds, "takes back", 0, 10_000_000)),
 		};
 	});
 }

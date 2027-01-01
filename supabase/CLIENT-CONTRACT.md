@@ -3188,6 +3188,13 @@ code, and the page outside still has it: call again to publish), `done`, `built_
 and the hand-in `undone`, only once the page outside has been published without it. Refused with `55000` and `details`: `not_live`, `own_host` (every publishing there is looked through first),
 `not_by_itself`, `went_together` (it landed in one piece with other changes) or `others_wait` (something else is approved and not live yet, and would go live with it).
 
+Before the press: `takesBack` on a live hand-in (`qorpera_read_thread`) and on `made[]` of a session's page is `{answer, why, with, seconds}`, whether one press would take this change back at once, now. `yes` rests on a number:
+`seconds` is how long the last publishing took from the moment it was asked for, plus the last build where that was not part of it, and it is below 60. `tries` means that the press is taken, and why it may take longer or fail:
+`later_work`, `not_published`, `not_built`, `paused`, `no_hours`, `busy`, `slow` (60 seconds or more) or `time_unknown`. `no` is exactly what the press refuses, with the same reason in the error's detail: `own_host`, `not_by_itself`,
+`not_live`, `went_together` (`with` names the others), `under_way` (answered with how far it is, not refused), `others_wait` or `built_on`. Inside the database the rule is `qorpera_one_press_takes_back(p_change_id)`.
+
+`takeBack` says `not_built` when the website cannot be built without the change: the page outside keeps it, and the thread that made it is woken with what the build said. What was taken back leaves the history in both directions. A refresh of a page (`qorpera_surface_trigger_runtime_refresh`) shows what is live when a worker takes it, never what was live when it was asked for.
+
 `qorpera_read_thing_threads(p_surface_id uuid) → jsonb` (`20261001524200_threads_of_a_thing`) `{schema:"qorpera.thing-threads/v1", threads:[{threadId, sessionIds[]}]}`: the agent threads that
 have handed something in for one thing, the latest first. The same migration adds three facts: `holds[]` on a hand-in (`{headSha, title, saw, at}`, everything one yes covers, the oldest first;
 `headSha` and `saw` are null where nobody tried it by itself, and only what has a `headSha` may be named to `qorpera_refuse_hand_in`), `waits[]` on a thread (`{handInId, title, before, since}`)

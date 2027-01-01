@@ -1468,7 +1468,12 @@ describe("what needs a person", () => {
 		expect(location.hash).toBe(surfaceHash(profileA.profileId, "website"));
 	});
 
-	const can = (answer: "yes" | "tries" | "no", why: string | null = null) => ({ answer, why, with: null });
+	const can = (answer: "yes" | "tries" | "no", why: string | null = null, seconds: number | null = 3) => ({
+		answer,
+		why,
+		with: null,
+		seconds,
+	});
 	const going = (state: NonNullable<ThreadHandIn["takeBack"]>["state"]) => ({
 		state,
 		byUserId: userA.id,
@@ -1542,6 +1547,16 @@ describe("what needs a person", () => {
 			return shown;
 		};
 		const asks = [["Take it back"], ["Ask the agent to take it back?"]];
+		expect(await row(can("tries", "slow", 200))).toEqual([
+			null,
+			["Take it back"],
+			["It takes about 3 minutes, because the website is built first. Take it back for everybody?"],
+		]);
+		expect(await row(can("tries", "time_unknown", null))).toEqual([
+			null,
+			["Take it back"],
+			["Take it back for everybody?"],
+		]);
 		expect(await row(can("tries", "later_work"))).toEqual([
 			null,
 			["Take it back"],

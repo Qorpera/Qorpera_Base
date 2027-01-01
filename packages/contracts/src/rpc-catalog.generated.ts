@@ -11,8 +11,8 @@ export interface RpcCatalogEntry {
 export const RPC_CATALOG_META = {
 	migrationCount: 1047,
 	lastMigration: "20261001525000_take_back_a_live_change.sql",
-	migrationsSha256: "e56c46592ca7840fbf6671fec429cb6e424be580af934e398cc02ad0e132c0be",
-	rpcCount: 3660,
+	migrationsSha256: "56ebbd1e768f30f450bb23b7da9bcfd5c4fbc8b85b59c331cd35af2d96f44969",
+	rpcCount: 3661,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -2469,6 +2469,7 @@ export const RPC_CATALOG = {
 	qorpera_publish_node_update: { overloads: [{ r: ["p_release_text","p_signature","p_company_ids","p_evidence_sha256"], o: [] }], roles: [] },
 	qorpera_publish_reviewed_surface: { overloads: [{ r: ["p_surface_id","p_review"], o: [] }], roles: ["authenticated"] },
 	qorpera_publish_surface: { overloads: [{ r: ["p_surface_id"], o: [] }], roles: ["authenticated","service_role"] },
+	qorpera_publish_takes_seconds: { overloads: [{ r: ["p_surface_id"], o: [] }], roles: [] },
 	qorpera_purge_company: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: [] },
 	qorpera_purge_event_deliveries: { overloads: [{ r: [], o: ["p_limit"] }], roles: ["service_role"] },
 	qorpera_purge_runtime_node_receipts: { overloads: [{ r: [], o: ["p_limit"] }], roles: [] },

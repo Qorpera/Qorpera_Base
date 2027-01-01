@@ -138,6 +138,18 @@ returns boolean language sql stable security definer set search_path = '' as $$
 	select true from walk where walk.at = p_live_head and (not walk.touches or walk.steps = 0) limit 1
 $$;
 
+create function public.qorpera_publish_takes_seconds(p_surface_id uuid)
+returns integer language sql stable security definer set search_path = '' as $$
+	select ceil(extract(epoch from (last.completed_at - last.created_at)) + coalesce((
+		select extract(epoch from (build.finished_at - build.queued_at)) from public.qorpera_surface_preview_builds as build
+		where build.surface_id = p_surface_id and build.state = 'built' and build.finished_at >= build.queued_at
+			and not (build.finished_at > last.created_at and build.finished_at <= last.completed_at)
+		order by build.finished_at desc limit 1), 0))::integer
+	from public.qorpera_surface_jobs as last
+	where last.surface_id = p_surface_id and last.kind = 'publish_surface' and last.status = 'completed' and last.completed_at is not null and last.payload ->> 'reason' is distinct from 'runtime_config_changed'
+	order by last.completed_at desc limit 1
+$$;
+
 create function public.qorpera_one_press_takes_back(p_change_id uuid)
 returns jsonb language plpgsql stable security definer set search_path = '' as $$
 declare
@@ -147,6 +159,7 @@ declare
 	v_told text;
 	v_with text;
 	v_why text;
+	v_seconds integer;
 begin
 	select change.* into v_change from public.qorpera_surface_changes as change where change.id = p_change_id;
 	select surface.* into v_surface from public.qorpera_surfaces as surface where surface.id = v_change.surface_id;
@@ -165,15 +178,18 @@ begin
 		when not v_surface.auto_publish and exists (select 1 from public.qorpera_surface_changes as change
 			where change.surface_id = v_surface.id and change.status = 'merged' and change.published_at is null) then 'others_wait'
 		when v_told = 'built_on' and v_last.payload ->> 'builtOnHead' = v_surface.live_head_sha then 'built_on' end;
-	if v_why is not null then return jsonb_build_object('answer', 'no', 'why', v_why, 'with', left(v_with, 400)); end if;
+	if v_why is not null then return jsonb_build_object('answer', 'no', 'why', v_why, 'with', left(v_with, 400), 'seconds', null); end if;
+	v_seconds := public.qorpera_publish_takes_seconds(v_surface.id);
 	v_why := case
 		when public.qorpera_surface_company_paused(v_surface.profile_id) then 'paused'
 		when v_told in ('not_published', 'not_built') then v_told
 		when public.qorpera_nothing_built_on(v_change, v_surface.live_head_sha) is not true then 'later_work'
 		when public.qorpera_company_coding_at_zero(v_surface.profile_id, clock_timestamp()) and exists (select 1 from public.qorpera_surface_preview_builds as build where build.surface_id = v_surface.id) then 'no_hours'
 		when exists (select 1 from public.qorpera_surface_jobs as job where job.surface_id = v_surface.id and job.status in ('queued', 'running')
-			and job.kind in ('land_change', 'undo_change', 'restore_history', 'publish_surface')) then 'busy' end;
-	return jsonb_build_object('answer', case when v_why is null then 'yes' else 'tries' end, 'why', v_why, 'with', null);
+			and job.kind in ('land_change', 'undo_change', 'restore_history', 'publish_surface')) then 'busy'
+		when v_seconds is null then 'time_unknown'
+		when v_seconds >= 60 then 'slow' end;
+	return jsonb_build_object('answer', case when v_why is null then 'yes' else 'tries' end, 'why', v_why, 'with', null, 'seconds', v_seconds);
 end $$;
 
 create function public.qorpera_take_back_change(p_change_id uuid)
@@ -325,7 +341,7 @@ drop function public.qorpera_session_work_undone(uuid, uuid);
 revoke all on function public.qorpera_change_undone(public.qorpera_surface_changes), public.qorpera_take_back_job(uuid), public.qorpera_take_back_told(uuid),
 	public.qorpera_take_back_publishes(public.qorpera_surfaces, text, uuid), public.qorpera_take_back_leaves_history(public.qorpera_surfaces, uuid),
 	public.qorpera_take_back_landed(uuid, text, text), public.qorpera_take_backs_out(public.qorpera_surface_jobs, text, timestamptz), public.qorpera_take_back_not_built(),
-	public.qorpera_nothing_built_on(public.qorpera_surface_changes, text), public.qorpera_one_press_takes_back(uuid),
+	public.qorpera_nothing_built_on(public.qorpera_surface_changes, text), public.qorpera_one_press_takes_back(uuid), public.qorpera_publish_takes_seconds(uuid),
 	public.qorpera_take_back_change(uuid) from public, anon, authenticated, service_role, qorpera_secret_broker;
 grant execute on function public.qorpera_take_back_change(uuid) to authenticated;
 comment on function public.qorpera_one_press_takes_back(uuid) is

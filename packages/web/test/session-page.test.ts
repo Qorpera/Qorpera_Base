@@ -395,7 +395,7 @@ describe("the session's page", () => {
 	});
 
 	it("takes back what one of its changes put live, and says what stands in the way", async () => {
-		const can = (answer: "yes" | "no", why: string | null = null) => ({ answer, why, with: null });
+		const can = (answer: "yes" | "no", why: string | null = null) => ({ answer, why, with: null, seconds: 3 });
 		const live = made({ status: "merged", liveAt: back(14), takesBack: can("yes") });
 		const space = workspace([session(["merged"], { state: "completed" })]);
 		const { calls, to } = await opened(facts({ made: [live], seen: true }), space);
@@ -476,7 +476,13 @@ describe("the session's page", () => {
 		const yes = await opened(waits, workspace([session(["staged"])]));
 		yes.to(
 			facts({
-				made: [made({ status: "merged", liveAt: back(0), takesBack: { answer: "yes", why: null, with: null } })],
+				made: [
+					made({
+						status: "merged",
+						liveAt: back(0),
+						takesBack: { answer: "yes", why: null, with: null, seconds: 3 },
+					}),
+				],
 				goesLive: "after_yes",
 				seen: true,
 			}),

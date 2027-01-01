@@ -28,7 +28,7 @@ export function takesBackNow(
 	agentMends: boolean,
 ): TakesBackNow {
 	if (!takesBack) return { alone: false };
-	const { answer, why } = takesBack;
+	const { answer, why, seconds } = takesBack;
 	if (answer === "no")
 		switch (why) {
 			case "under_way":
@@ -51,6 +51,9 @@ export function takesBackNow(
 	const sure: Readonly<Record<string, string>> = {
 		later_work: t("Newer work may be built on it. Try to take it back?"),
 		paused: t("The company is paused. Take it back once it goes on?"),
+		slow: t("It takes about {count} minutes, because the website is built first. Take it back for everybody?", {
+			count: Math.max(2, Math.round((seconds ?? 0) / 60)),
+		}),
 		no_hours: t("The company has no computer hours left, so the page outside keeps it for now. Take it back?"),
 	};
 	return {
