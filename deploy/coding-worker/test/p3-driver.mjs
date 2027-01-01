@@ -756,7 +756,7 @@ try {
 	process.exitCode = 1;
 } finally {
 	await executor?.stop().catch(() => undefined);
-	await custody?.broker?.close().catch(() => undefined);
+	await vault?.broker?.close().catch(() => undefined);
 	postgrest?.stop();
 	await db.close();
 }
