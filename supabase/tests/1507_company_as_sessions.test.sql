@@ -326,8 +326,10 @@ begin
 		'publish Booking', jsonb_build_array(null, 2, null)), 'a question, two finished pieces and a page to publish');
 	perform pg_temp.cs_has(pg_temp.cs(2) -> 'needs', jsonb_build_array(jsonb_build_object('kind', 'failed', 'sessionId', v_broke)),
 		'the member who asked is told that it broke');
-	perform pg_temp.cs_change(v_broke, 1, 'Shorter page', 'staged');
-	perform pg_temp.cs_has(pg_temp.cs(2) -> 'needs', jsonb_build_array(jsonb_build_object('kind', 'failed', 'sessionId', v_broke, 'what', 'Shorter page')), 'and is told with what it made');
+	perform pg_temp.cs_change(v_broke, 1, 'A first page', 'staged');
+	perform pg_temp.cs_change(v_broke, 2, 'Shorter page', 'staged');
+	perform pg_temp.cs_has(pg_temp.cs(2) -> 'needs', jsonb_build_array(jsonb_build_object('kind', 'failed', 'sessionId', v_broke, 'what', 'Shorter page', 'count', 2)),
+		'and is told with the newest of what it made, and how many');
 	perform pg_temp.cs_is(pg_temp.cs(3) -> 'needs', '[]', 'nothing waits for a viewer');
 	set local session_replication_role = replica;
 	update public.qorpera_surface_sessions set origin_kind = 'member', turn_member_initiated = true, created_by_user_id = pg_temp.cs_user(2),

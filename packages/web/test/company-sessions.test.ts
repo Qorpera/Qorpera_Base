@@ -182,6 +182,9 @@ describe("what a session is doing", () => {
 		expect(needLine(need({ kind: "failed", what: "A shorter page" }))).toBe(
 			"Stopped, and this is not confirmed: A shorter page",
 		);
+		expect(needLine(need({ kind: "failed", what: "A shorter page", count: 3 }))).toBe(
+			"Stopped, and this is not confirmed: A shorter page +2",
+		);
 	});
 });
 

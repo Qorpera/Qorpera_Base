@@ -175,10 +175,10 @@ returns jsonb language sql stable security definer set search_path = '' as $$
 	with surface as materialized (
 		select item.* from public.qorpera_surfaces as item where item.profile_id = p_profile_id and item.status = 'active'
 	), held as (
-		select session.id, session as itself, surface.slug, surface.title as surface_title, open.waiting, open.first
+		select session.id, session as itself, surface.slug, surface.title as surface_title, open.waiting, open.newest
 		from surface join public.qorpera_surface_sessions as session on session.surface_id = surface.id
 			and not session.is_internal and session.state in ('needs_input', 'ready', 'failed')
-		cross join lateral (select count(*)::integer as waiting, min(change.title) as first
+		cross join lateral (select count(*)::integer as waiting, (array_agg(change.title order by change.seq desc, change.id))[1] as newest
 			from public.qorpera_surface_changes as change
 			where change.session_id = session.id and change.status in ('staged', 'conflicted')) as open
 	), need(kind, title, what, waiting, slug, surface_title, session_id, conversation_id, staff_agent_id, since) as (
@@ -192,7 +192,7 @@ returns jsonb language sql stable security definer set search_path = '' as $$
 		from held where (held.itself).state = 'needs_input' and (held.itself).question is not null
 			and coalesce(public.qorpera_surface_turn_asked_by(held.itself), p_user_id) = p_user_id
 		union all
-		select 'changes', (held.itself).title, case when held.waiting = 1 then held.first end, held.waiting, held.slug, held.surface_title,
+		select 'changes', (held.itself).title, case when held.waiting = 1 then held.newest end, held.waiting, held.slug, held.surface_title,
 			held.id, null, null, (held.itself).updated_at
 		from held where (held.itself).state = 'ready' and (held.itself).exploration_id is null and held.waiting > 0
 			and not (held.itself).applies_directly and public.qorpera_surface_approval_block(held.itself, null) is null
@@ -229,7 +229,7 @@ returns jsonb language sql stable security definer set search_path = '' as $$
 		from surface where surface.publish_status = 'failed'
 			and not coalesce((public.qorpera_surface_summary_json(surface) ->> 'publishBeingFixed')::boolean, false)
 		union all
-		select 'failed', (held.itself).title, held.first, 1, held.slug, held.surface_title, held.id, null, null, (held.itself).updated_at
+		select 'failed', (held.itself).title, held.newest, greatest(held.waiting, 1), held.slug, held.surface_title, held.id, null, null, (held.itself).updated_at
 		from held where (held.itself).state = 'failed' and (held.itself).updated_at > p_at - interval '7 days'
 			and public.qorpera_surface_turn_asked_by(held.itself) = p_user_id
 	)
@@ -561,15 +561,17 @@ begin
 	end if;
 
 	select sum(coalesce(filled.places, room.places))::integer as places, count(*)::integer as plans,
-		count(*) filter (where filled.all_plans) > 1 and sum(filled.places) = 0 as full, min(filled.again) as again into v_rooms
+		count(*) filter (where filled.all_plans) as filled, sum(filled.places) = 0 as full, min(filled.again) as again into v_rooms
 	from public.qorpera_plan_shares as share
 	cross join lateral (select last.places from public.qorpera_plan_rooms as last
 		where last.share_id = share.id and last.hour > v_now - interval '6 hours' and last.hour <= v_now
 		order by last.hour desc limit 1) as room
-	left join (select plan.login_id, plan.places, company.all_plans,
-				coalesce((public.qorpera_claude_binding_state(p_profile_id, plan.binding_id) ->> 'resetsAt')::timestamptz, plan.resets_at) as again
+	left join (select plan.login_id, company.all_plans, case when paid.told ->> 'state' = 'used_up' then 0 else plan.places end as places,
+				coalesce((paid.told ->> 'resetsAt')::timestamptz, plan.resets_at) as again
 			from public.qorpera_filled_plans(p_profile_id, v_now) as plan
-			join public.qorpera_fill_places_companies as company on company.profile_id = p_profile_id) as filled on filled.login_id = share.login_id
+			join public.qorpera_fill_places_companies as company on company.profile_id = p_profile_id
+			cross join lateral (select public.qorpera_claude_binding_state(p_profile_id, plan.binding_id) as told offset 0) as paid
+			where paid.told ->> 'state' in ('ok', 'used_up') and not public.qorpera_login_refused(plan.login_id)) as filled on filled.login_id = share.login_id
 	where share.profile_id = p_profile_id and room.places is not null
 		and exists (select 1 from public.qorpera_plan_shares_standing(share.login_id) as standing where standing.id = share.id)
 		and (filled.login_id is not null or share.claude_login_id is null or not exists (
@@ -595,7 +597,7 @@ begin
 		v_why := case
 			when v_paused is not null then 'paused'
 			when public.qorpera_company_at_zero(p_profile_id, v_now) then 'no_hours'
-			when v_rooms.full then 'plans_used_up'
+			when v_rooms.full and (v_rooms.filled > 1 or v_rooms.filled = 1 and v_login in ('refused', 'signed_out', 'none')) then 'plans_used_up'
 			when v_check_in ->> 'offBecause' = 'refused' or v_login = 'refused' then 'refused'
 			when v_login in ('signed_out', 'none', 'nobody', 'off') and (v_check_in ->> 'on')::boolean then v_login
 			when v_login = 'used_up' then 'used_up'
