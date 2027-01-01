@@ -293,9 +293,13 @@ export interface ThreadShellNames {
 	readonly set: readonly string[];
 	readonly leftOut: readonly string[];
 	readonly notReleased: readonly ThreadSecretNotReleased[];
+	readonly connectionsNotReleased: readonly string[];
 }
 
-function shellNames(turn: ThreadTurnRead, { set, leftOut, notReleased }: ThreadShellNames): string[] {
+function shellNames(
+	turn: ThreadTurnRead,
+	{ set, leftOut, notReleased, connectionsNotReleased }: ThreadShellNames,
+): string[] {
 	const ofThings = ({ name, things }: ThreadSecretNotReleased): string => {
 		const titles = things.map((id) => turn.things.find(({ surfaceId }) => surfaceId === id)?.title);
 		const whose = titles.map((title) => (title === undefined ? "another thing" : inQuotes(title))).join(", ");
@@ -316,6 +320,11 @@ function shellNames(turn: ThreadTurnRead, { set, leftOut, notReleased }: ThreadS
 					`Secrets not released for agents yet, so not in your shell. The check of a hand-in goes without them too, so one can fail for that alone. That is no fault in your work. If you need one, ask with \`ask_member\` whether somebody releases it, never for its value: ${short(notReleased.map(ofThings).join(", "), 1_000, " (and more)")}.`,
 				]
 			: []),
+		...(connectionsNotReleased.length > 0
+			? [
+					`Connections somebody here is signed in to are not released for agents yet, so you have none of them. That is no fault, and nobody can release one for now: ${short(connectionsNotReleased.map(oneLine).join(", "), 1_000, " (and more)")}.`,
+				]
+			: []),
 	];
 }
 
@@ -323,7 +332,7 @@ export function threadPrompt(
 	turn: ThreadTurnRead,
 	remembers: boolean,
 	newMachine = false,
-	names: ThreadShellNames = { set: [], leftOut: [], notReleased: [] },
+	names: ThreadShellNames = { set: [], leftOut: [], notReleased: [], connectionsNotReleased: [] },
 	wasCut = false,
 	writesOutside = true,
 ): string {

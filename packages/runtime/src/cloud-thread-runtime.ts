@@ -411,6 +411,7 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 					set: recorded.secretNames,
 					leftOut: recorded.threadSecrets?.leftOut ?? [],
 					notReleased: recorded.threadSecrets?.notReleased ?? [],
+					connectionsNotReleased: recorded.threadSecrets?.connectionsNotReleased ?? [],
 				};
 				const before = recorded.earlierTurns.at(-1);
 				// WHY: a round that left has submitted its turn; one that was cut off has not, whatever starts the next one.

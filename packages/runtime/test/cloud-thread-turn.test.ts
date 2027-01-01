@@ -184,6 +184,32 @@ describe("the secrets of its things", () => {
 		});
 		expect((await f.run()).error).toBeUndefined();
 		expect(f.claudes[0]?.heard[0]).toMatch(/Secrets not released for agents yet.*never for its value: MAIL_KEY\./);
+		expect(f.claudes[0]?.heard[0]).not.toContain("Connections somebody here");
+	});
+
+	it.each([
+		[["https://a.example/?key=x"]],
+		[["https://a.example/x"]],
+		[["https://me:x@a.example"]],
+		[["a.example"]],
+		[["https://a.example", "https://a.example"]],
+		[[1]],
+		["https://a.example"],
+	])("are refused with a connection that is no bare address (%#)", async (connectionsNotReleased) => {
+		const f = await threadTurnFixture({
+			context: { threadSecrets: { things: [], leftOut: [], connectionsNotReleased } },
+		});
+		expect(String((await f.run()).error)).toContain("CODING_TURN_CONTEXT_INVALID");
+		expect(f.claudes).toHaveLength(0);
+	});
+
+	it("come with the connections it does not get, in whatever spelling their address has", async () => {
+		const connectionsNotReleased = ["https://MCP.example.com:443", "http://localhost:8080"];
+		const f = await threadTurnFixture({
+			context: { threadSecrets: { things: [], leftOut: [], connectionsNotReleased } },
+		});
+		expect((await f.run()).error).toBeUndefined();
+		expect(f.claudes[0]?.heard[0]).toContain("for now: https://MCP.example.com:443, http://localhost:8080.");
 	});
 
 	it.each([

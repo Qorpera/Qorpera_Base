@@ -217,7 +217,7 @@ describe("what a thread reads", () => {
 	});
 
 	it("names the secrets that are set in its shell, and those that are not because two things differ", () => {
-		const names = { set: ["PAY_KEY"], leftOut: ["DATABASE_URL"], notReleased: [] };
+		const names = { set: ["PAY_KEY"], leftOut: ["DATABASE_URL"], notReleased: [], connectionsNotReleased: [] };
 		for (const remembers of [true, false]) {
 			expect(threadPrompt(tenthRound, remembers, false, names)).toContain(
 				"Set in your shell: PAY_KEY. Not set, because different things have different ones: DATABASE_URL. The check of each hand-in has its own.",
@@ -235,13 +235,37 @@ describe("what a thread reads", () => {
 		];
 		for (const remembers of [true, false])
 			for (const set of [[], many])
-				expect(threadPrompt(tenthRound, remembers, false, { set, leftOut: [], notReleased })).toContain(
+				expect(
+					threadPrompt(tenthRound, remembers, false, {
+						set,
+						leftOut: [],
+						notReleased,
+						connectionsNotReleased: [],
+					}),
+				).toContain(
 					`Secrets not released for agents yet, so not in your shell. The check of a hand-in goes without them too, so one can fail for that alone. That is no fault in your work. If you need one, ask with \`ask_member\` whether somebody releases it, never for its value: DATABASE_URL (of "${thing!.title}", another thing), MAIL_KEY.`,
 				);
-		const long = { set: [], leftOut: [], notReleased: many.map((name) => ({ name, things: [] })) };
+		const long = {
+			set: [],
+			leftOut: [],
+			notReleased: many.map((name) => ({ name, things: [] })),
+			connectionsNotReleased: [],
+		};
 		const full = threadPrompt(tenthRound, false, false, long);
 		expect(full).toContain("(and more)");
 		expect(full.length).toBeLessThan(threadPrompt(tenthRound, false).length + 1_400);
+	});
+
+	it("says which connections are not released, and sends it to nobody for them", () => {
+		const names = { set: [], leftOut: [], notReleased: [], connectionsNotReleased: ["https://mcp.example.com"] };
+		for (const remembers of [true, false]) {
+			const text = threadPrompt(tenthRound, remembers, false, names);
+			const line = text.split("\n").find((each) => each.includes("https://mcp.example.com"));
+			expect(line).toBe(
+				"Connections somebody here is signed in to are not released for agents yet, so you have none of them. That is no fault, and nobody can release one for now: https://mcp.example.com.",
+			);
+			expect(threadPrompt(tenthRound, remembers)).not.toContain("Connections somebody here");
+		}
 	});
 
 	it("is never empty", () => {

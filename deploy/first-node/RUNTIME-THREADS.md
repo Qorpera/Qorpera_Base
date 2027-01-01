@@ -82,6 +82,9 @@ This holds with agreements as without them. One name can be two secrets, the com
 each is for. If a name does not tell, ask the company. A thread keeps the payer it was started with, so their own secrets are in the list too. A
 `mailbox` does not stand in the way: its letters go out with `send_mail` alone. It says whose letters the threads will see listed.
 
+Connections that somebody is signed in to, such as a mailbox or a customer system over MCP, reach people outside just as a key does. Threads get none
+of them, neither the company's nor the payer's, and nothing releases one yet. The threads are told which there are.
+
 ### Then
 
 Hand in exactly the names you have read, and who read them. Without any secret the list is `array[]::text[]`.
@@ -153,10 +156,10 @@ select public.qorpera_release_thread_secret('<company id>', 'ONE_NAME', '<who re
 ```
 
 Worked: it answers with the names that still wait. It releases every secret of that name that the company's threads see now. Their next round
-has it. Who read what, and when:
+has it. Who read what, and when; `released_version` is the value they read, `seen_version` the one that is there now:
 
 ```sql
-select name, released_by, released_at from public.qorpera_thread_secrets where profile_id = '<company id>' order by name;
+select name, released_by, released_at, released_version, seen_version from public.qorpera_thread_secrets where profile_id = '<company id>' order by name;
 ```
 
 ### The threads

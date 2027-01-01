@@ -458,6 +458,7 @@ export interface ThreadSecrets {
 	readonly things: readonly { readonly surfaceId: string; readonly names: readonly string[] }[];
 	readonly leftOut: readonly string[];
 	readonly notReleased?: readonly ThreadSecretNotReleased[];
+	readonly connectionsNotReleased?: readonly string[];
 }
 
 export interface ThreadTurn {

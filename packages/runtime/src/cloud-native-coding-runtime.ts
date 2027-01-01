@@ -786,8 +786,19 @@ function parseNotReleased(value: unknown): readonly ThreadSecretNotReleased[] {
 	});
 }
 
+// WHY: a path, a query or a user name in an address can hold a key, and these addresses go into a prompt.
+const SERVICE_ORIGIN = /^https?:\/\/[^\s/?#@\\]{1,260}$/;
+
+function parseServiceOrigins(value: unknown): readonly string[] {
+	if (!Array.isArray(value) || value.length > 256 || new Set(value).size !== value.length)
+		throw new Error("CODING_TURN_CONTEXT_INVALID");
+	if (!value.every((origin) => typeof origin === "string" && SERVICE_ORIGIN.test(origin)))
+		throw new Error("CODING_TURN_CONTEXT_INVALID");
+	return value as string[];
+}
+
 function parseThreadSecrets(value: unknown): ThreadSecrets {
-	const secrets = closedRecord(value, ["things", "leftOut"], ["notReleased"]);
+	const secrets = closedRecord(value, ["things", "leftOut"], ["notReleased", "connectionsNotReleased"]);
 	if (!Array.isArray(secrets.things) || secrets.things.length > 256) throw new Error("CODING_TURN_CONTEXT_INVALID");
 	return {
 		things: secrets.things.map((entry) => {
@@ -798,6 +809,9 @@ function parseThreadSecrets(value: unknown): ThreadSecrets {
 		}),
 		leftOut: parseSecretNames(secrets.leftOut),
 		...(secrets.notReleased === undefined ? {} : { notReleased: parseNotReleased(secrets.notReleased) }),
+		...(secrets.connectionsNotReleased === undefined
+			? {}
+			: { connectionsNotReleased: parseServiceOrigins(secrets.connectionsNotReleased) }),
 	};
 }
 
