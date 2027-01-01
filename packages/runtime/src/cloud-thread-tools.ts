@@ -190,7 +190,7 @@ export function createThreadTools(options: {
 				type: "array",
 				maxItems: THREAD_LIMITS.options,
 				items: { type: "string", minLength: 1, maxLength: THREAD_LIMITS.optionChars },
-				description: "Short answers to choose from, when there are natural ones.",
+				description: "Short answers to choose from, when there are natural ones, in the language of the question.",
 			},
 		},
 		parse: (input) => {

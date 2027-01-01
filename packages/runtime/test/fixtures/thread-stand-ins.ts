@@ -197,6 +197,12 @@ export class StandInClaude {
 		});
 	}
 
+	async thinks(ms: number): Promise<void> {
+		await delay(ms, undefined, { signal: this.#stop.signal, ref: false }).catch(() => {
+			throw new Interrupted();
+		});
+	}
+
 	async uses(tool: string, args: JsonValue): Promise<string> {
 		return await this.step(`mcp__qorpera__${tool}`, args as object, () =>
 			callTool(this.options.mcp!.socketPath, tool, args),
@@ -338,16 +344,19 @@ export function standInHost(options: {
 	readonly leavingMs?: number;
 	readonly stopMs?: number;
 	readonly refreshMs?: number;
+	readonly starts?: () => Promise<void>;
 	readonly onLogin?: (text: string) => void;
 	readonly onBroke?: (error: unknown) => void;
 }): CloudThreadHost {
 	const store: ThreadMemoryStore = { load: async () => null, save: async () => undefined };
 	return {
 		launch: async (box) => {
+			await options.starts?.();
 			const claude = new StandInClaude(box, options.remembers ?? true);
 			options.claudes.push(claude);
 			const folder = "folder" in box.login ? (box.login.folder ?? "") : "";
-			for (const name of await readdir(folder)) options.onLogin?.(await readFile(join(folder, name), "utf8"));
+			for (const name of await readdir(folder).catch(() => []))
+				options.onLogin?.(await readFile(join(folder, name), "utf8"));
 			claude.play(options.turns, options.failure).catch((error: unknown) => {
 				options.onBroke?.(error);
 				claude.dies();
@@ -385,6 +394,7 @@ export async function threadTurnFixture(
 		readonly remembers?: boolean;
 		readonly open?: ClaudeWorkerLogins["open"];
 		readonly newDisk?: boolean;
+		readonly starts?: () => Promise<void>;
 		readonly refreshMs?: number;
 		readonly round?: number;
 		readonly context?: Record<string, unknown>;

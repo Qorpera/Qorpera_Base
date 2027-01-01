@@ -404,6 +404,102 @@ describe("a round that does not end by itself", () => {
 		expect(f.database.left).toMatchObject({ stopped: true });
 	});
 
+	it("is stopped while its login still opens, before there is any Claude", async () => {
+		let arrive = (): void => undefined;
+		const late = new Promise<void>((resolve) => {
+			arrive = resolve;
+		});
+		const bytes = Buffer.from('{"claudeAiOauth":{"accessToken":"secret","scopes":[]}}');
+		const f = await threadTurnFixture({
+			stopMs: 1_000,
+			open: async () => {
+				f.database.stop = "paused";
+				await late;
+				return {
+					claudeLoginId: "22222222-2222-4222-8222-222222222222",
+					version: 1,
+					envelopeSha256: "c".repeat(64),
+					files: new Map([[".credentials.json" as const, bytes]]),
+					fileSha256: {},
+				};
+			},
+		});
+		const from = Date.now();
+		const { error, left } = await f.run();
+		expect(error).toBeUndefined();
+		expect(Date.now() - from).toBeLessThan(1_000);
+		expect(f.claudes).toHaveLength(0);
+		expect(f.database.left).toMatchObject({
+			stopped: true,
+			saved: false,
+			resumed: false,
+			heardTo: exampleTurn.heardTo,
+		});
+		expect(f.coding.submission).toMatchObject({ kind: "finish" });
+		expect(left).toEqual([]);
+		arrive();
+		await until(() => bytes.every((byte) => byte === 0));
+	});
+
+	it("is stopped while its box still starts, and closes a box that comes later", async () => {
+		let come = (): void => undefined;
+		const late = new Promise<void>((resolve) => {
+			come = resolve;
+		});
+		const f = await threadTurnFixture({
+			stopMs: 1_000,
+			starts: async () => {
+				f.database.stop = "ended";
+				await late;
+			},
+		});
+		const { error } = await f.run();
+		expect(error).toBeUndefined();
+		expect(f.database.left).toMatchObject({ stopped: true, heardTo: exampleTurn.heardTo });
+		come();
+		await until(() => f.claudes[0]?.closed === true);
+	});
+
+	it("does not count the words of its prompt as heard when it is stopped before Claude has said anything", async () => {
+		const f = await threadTurnFixture({
+			claude: [
+				async (claude) => {
+					f.database.stop = "paused";
+					await claude.thinks(3_600_000);
+					return "Never said.";
+				},
+			],
+		});
+		const { error } = await f.run();
+		expect(error).toBeUndefined();
+		expect(f.claudes).toHaveLength(1);
+		expect(exampleTurn.words.length).toBeGreaterThan(0);
+		expect(f.database.left).toMatchObject({ stopped: true, heardTo: exampleTurn.heardTo });
+	});
+
+	it("gives up in time when the database does not answer after a stop", async () => {
+		const stopMs = 1_000;
+		const f = await threadTurnFixture({
+			stopMs,
+			claude: [
+				async (claude) => {
+					claude.says("I begin.");
+					f.database.stop = "paused";
+					await claude.thinks(3_600_000);
+					return "Never said.";
+				},
+			],
+		});
+		const call = f.database.call.bind(f.database);
+		f.database.call = async (method, args) =>
+			method === "qorpera_thread_leaves" ? await new Promise<never>(() => undefined) : await call(method, args);
+		const from = Date.now();
+		const { error } = await f.run();
+		expect(error).toBeDefined();
+		expect(Date.now() - from).toBeLessThan(stopMs * 1.5);
+		expect(f.coding.submission).toBeNull();
+	});
+
 	it("leaves in time after a stop, even when Claude and its memory hang", async () => {
 		const stopMs = 1_000;
 		let stoppedAt = 0;

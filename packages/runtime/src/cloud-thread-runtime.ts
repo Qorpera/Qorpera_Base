@@ -112,6 +112,50 @@ async function within(
 	}
 }
 
+async function before<Value>(
+	signal: AbortSignal,
+	made: Promise<Value>,
+	late: (made: Promise<Value>) => void = (held) => void held.catch(() => undefined),
+): Promise<Value> {
+	let gone = (): void => undefined;
+	try {
+		return await Promise.race([
+			made,
+			new Promise<never>((_, reject) => {
+				gone = () => {
+					late(made);
+					reject(signal.reason);
+				};
+				if (signal.aborted) gone();
+				else signal.addEventListener("abort", gone, { once: true });
+			}),
+		]);
+	} finally {
+		signal.removeEventListener("abort", gone);
+	}
+}
+
+class ThreadStop {
+	readonly #ms: number;
+	#at: number | null = null;
+
+	constructor(ms: number) {
+		this.#ms = ms;
+	}
+
+	get called(): boolean {
+		return this.#at !== null;
+	}
+
+	call(): void {
+		this.#at ??= Date.now();
+	}
+
+	left(share: number, otherwise = 0): number {
+		return this.#at === null ? otherwise : Math.max(1, this.#at + this.#ms * share - Date.now());
+	}
+}
+
 export interface ThreadClaudeBoxOptions extends ClaudeCodeBoxOptions {
 	readonly thread: ThreadBoxAsk;
 	readonly attachReviewer: (reviewer: CloudActionReviewer | undefined) => void;
@@ -375,13 +419,13 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 					prompt,
 					memberWords,
 					isSubmitted: () => submitted,
-					leave: async ({ left, conversationId, heardTo, stopped }, { resumed, saved }) => {
+					leave: async ({ left, conversationId, heardTo, stopped }, { resumed, saved }, by) => {
 						await codingTurnRead(
 							(checked) =>
 								calls.leaves(heardTo, { conversationId, resumed, left, ...goal, stopped, saved }, checked),
-							turnSignal,
+							by,
 						);
-						await submit(left, turnSignal);
+						await submit(left, by);
 						submitted = true;
 						context.observability?.telemetry.update({ outcome: "succeeded" });
 					},
@@ -443,7 +487,11 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 		readonly memoryKey: string;
 		readonly memberWords: ThreadWord[];
 		readonly isSubmitted: () => boolean;
-		readonly leave: (ran: ThreadRan, memory: { readonly resumed: boolean; readonly saved: boolean }) => Promise<void>;
+		readonly leave: (
+			ran: ThreadRan,
+			memory: { readonly resumed: boolean; readonly saved: boolean },
+			by: AbortSignal,
+		) => Promise<void>;
 	}): Promise<{ model?: string; sessionId?: string }> {
 		const { context, turn, calls, turnSignal, claude, scope } = input;
 		const host = this.#host;
@@ -456,6 +504,12 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 		let bridge: CloudClaudeMcpBridge | undefined;
 		let box: Awaited<ReturnType<LaunchThreadClaudeBox>> | undefined;
 		let ears: ThreadEars | undefined;
+		const wordsEveryMs = host.wordsEveryMs ?? WORDS_EVERY_MS;
+		const stop = new ThreadStop((host.stopMs ?? THREAD_LIMITS.stopMs) - 1.5 * wordsEveryMs);
+		const stoppedBefore = new AbortController();
+		const starting = AbortSignal.any([turnSignal, stoppedBefore.signal]);
+		const leaving = (): AbortSignal =>
+			stop.called ? AbortSignal.any([turnSignal, AbortSignal.timeout(Math.ceil(stop.left(1)))]) : turnSignal;
 		let usageOwed: ClaudeLoginUsage | null = null;
 		const sendUsage = async (): Promise<void> => {
 			const usage = usageOwed;
@@ -479,7 +533,12 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 			);
 		};
 		try {
-			const login = await this.#openLogin(logins, loginFolder, turnSignal);
+			every(wordsEveryMs, async () => {
+				if (ears || stop.called || !(await calls.words(turn.heardTo, starting)).stop || ears) return;
+				stop.call();
+				stoppedBefore.abort(new Error("THREAD_WAS_STOPPED"));
+			});
+			const login = await before(starting, this.#openLogin(logins, loginFolder, starting));
 			if ("files" in login) {
 				const refresher = new ClaudeWorkerLoginRefresher(logins, loginFolder, login, claudeConversationLoginFile);
 				every(host.refreshMs ?? 60_000, async () => {
@@ -491,11 +550,7 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 				boundary: input.boundary,
 				signal: turnSignal,
 				onBeforeToolCall: () =>
-					input.isSubmitted()
-						? "CODING_COMMAND_AFTER_SUBMISSION"
-						: ears?.stopped
-							? "THREAD_WAS_STOPPED"
-							: undefined,
+					input.isSubmitted() ? "CODING_COMMAND_AFTER_SUBMISSION" : stop.called ? "THREAD_WAS_STOPPED" : undefined,
 			});
 			await bridge.listen(scratchRoot);
 			const opened = host.channel(context.binding);
@@ -510,9 +565,12 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 			};
 			const declared = bridge.declaredMcpToolNames;
 			const own = new Set<string>(THREAD_TOOLS.map((name) => `mcp__${CLOUD_CLAUDE_MCP_SERVER_NAME}__${name}`));
+			const lifetime = new AbortController();
+			turnSignal.addEventListener("abort", () => lifetime.abort(turnSignal.reason), { once: true });
+			starting.throwIfAborted();
 			const boxRoot = join(scratchRoot, "box");
 			await mkdir(boxRoot, { mode: 0o700 });
-			box = await host.launch({
+			const launched = host.launch({
 				scratchRoot: boxRoot,
 				login: "yearKey" in login ? { token: login.yearKey, folder: loginFolder } : { folder: loginFolder },
 				channel,
@@ -529,7 +587,7 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 				model: claude.model,
 				effort: claude.effort,
 				noAccountMemory: true,
-				signal: turnSignal,
+				signal: lifetime.signal,
 				attachReviewer: (made) => input.reviewer.attach(made),
 				thread: {
 					round: turn.round.number,
@@ -543,14 +601,17 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 				...(host.configuration ? { configuration: host.configuration } : {}),
 				...(host.proof ? { proof: host.proof } : {}),
 			});
-			const stopStepMs = (host.stopMs ?? THREAD_LIMITS.stopMs) / 10;
+			box = await before(starting, launched, (late) => {
+				lifetime.abort(starting.reason);
+				void late.then((made) => made.close()).catch(() => undefined);
+			});
 			ears = new ThreadEars({
 				turn,
 				calls,
 				box,
 				signal: turnSignal,
 				memberWords: input.memberWords,
-				stopStepMs,
+				stop,
 				takenMs: host.leavingMs ?? LEAVING_MS,
 			});
 			const ran = await this.#listen({
@@ -567,22 +628,37 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 			});
 			const { talk: held, exited } = box;
 			const leavingMs = host.leavingMs ?? LEAVING_MS;
-			await within(ran.stopped ? stopStepMs : leavingMs, turnSignal, () => exited);
+			const { conversationId } = ran;
+			await within(stop.left(0.3, leavingMs), turnSignal, () => exited);
 			if (
-				!(await within(ran.stopped ? stopStepMs * 3 : leavingMs, turnSignal, (checked) =>
-					held.saveMemory(ran.conversationId, checked).then((saved) => {
+				conversationId &&
+				!(await within(stop.left(0.55, leavingMs), turnSignal, (checked) =>
+					held.saveMemory(conversationId, checked).then((saved) => {
 						if (!saved) throw new Error("THREAD_MEMORY_NOT_SAVED");
 					}),
 				))
 			)
 				console.error("A thread's memory was not saved at the end of its round");
 			for (let attempt = 0; attempt < (ran.stopped ? 1 : FINISH_TRIES); attempt += 1)
-				if (await within(ran.stopped ? stopStepMs : LAST_LINES_MS, turnSignal, (checked) => talk.flush(checked)))
-					break;
+				if (await within(stop.left(0.6, LAST_LINES_MS), turnSignal, (checked) => talk.flush(checked))) break;
 			const closing = box;
-			const closed = await within(ran.stopped ? stopStepMs : leavingMs, turnSignal, () => closing.close());
-			await input.leave(ran, { resumed: held.resumed, saved: closed && held.saved });
-			return { model: ran.model, sessionId: ran.conversationId };
+			const closed = await within(stop.left(0.7, leavingMs), turnSignal, () => closing.close());
+			await input.leave(ran, { resumed: held.resumed, saved: closed && held.saved }, leaving());
+			return { model: ran.model, ...(conversationId ? { sessionId: conversationId } : {}) };
+		} catch (error) {
+			if (!stoppedBefore.signal.aborted || ears || turnSignal.aborted) throw error;
+			await input.leave(
+				{
+					left: "It was stopped before it began.",
+					conversationId: turn.resumes,
+					model: claude.model,
+					heardTo: turn.heardTo,
+					stopped: true,
+				},
+				{ resumed: false, saved: false },
+				leaving(),
+			);
+			return { model: claude.model };
 		} finally {
 			ending.abort();
 			await Promise.all(loops);
@@ -606,6 +682,8 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 			signal.throwIfAborted();
 			throw failed("CODING_CLAUDE_LOGIN_UNAVAILABLE", "authority_unavailable");
 		}
+		if (signal.aborted && "files" in opened) for (const bytes of opened.files.values()) bytes.fill(0);
+		signal.throwIfAborted();
 		if ("refused" in opened)
 			throw opened.refused === "SIGNED_OUT"
 				? failed("CODING_CLAUDE_SIGNED_OUT", "authority_unavailable", "sign_in_refused")
@@ -649,7 +727,7 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 		let usageAt = 0;
 		const totals = { turns: 0, toolCalls: 0, subagentCalls: 0 };
 		input.every(this.#host.wordsEveryMs ?? WORDS_EVERY_MS, async () => {
-			if (stream.init && !ears.closed) await ears.listen();
+			if (!ears.closed) await ears.listen(stream.init !== null);
 			if (ears.closed && idleSince !== null && Date.now() - idleSince > leavingMs) await box.close();
 		});
 		input.every(this.#host.wordsEveryMs ?? WORDS_EVERY_MS, () => talk.flush(turnSignal));
@@ -691,7 +769,7 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 				if (!stream.result || idleSince !== null) continue;
 				const end = ears.stopped ? null : streamFailure(stream, context);
 				if (end) throw end;
-				ears.answered();
+				if (!ears.stopped) ears.answered();
 				idleSince = Date.now();
 				const stats = stream.telemetry();
 				totals.turns += stats.turns;
@@ -705,12 +783,12 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 			turnSignal.removeEventListener("abort", close);
 		}
 		turnSignal.throwIfAborted();
-		if ((idleSince === null && !ears.stopped) || !conversationId)
+		if (!ears.stopped && (idleSince === null || !conversationId))
 			throw streamFailure(stream, context) ?? new Error("THREAD_CLAUDE_ENDED_EARLY");
 		await ears.settled();
 		return {
 			left: left || threadLeft(lastSaid, THREAD_LIMITS.leftChars) || "It stopped without a word.",
-			conversationId,
+			conversationId: conversationId || turn.resumes,
 			model,
 			heardTo: ears.heardTo,
 			stopped: ears.stopped,
@@ -720,7 +798,7 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 
 interface ThreadRan {
 	readonly left: string;
-	readonly conversationId: string;
+	readonly conversationId: string | null;
 	readonly model: string;
 	readonly heardTo: number;
 	readonly stopped: boolean;
@@ -733,14 +811,13 @@ class ThreadEars {
 	readonly #signal: AbortSignal;
 	readonly #memberWords: ThreadWord[];
 	readonly #inPrompt: number;
-	readonly #stopStepMs: number;
+	readonly #stop: ThreadStop;
 	readonly #takenMs: number;
 	#given: number;
 	#taken: Promise<void> = Promise.resolve();
 	#looking: Promise<unknown> = Promise.resolve();
 	#missed = false;
 	heardTo: number;
-	stopped = false;
 	closed = false;
 
 	constructor(options: {
@@ -749,10 +826,10 @@ class ThreadEars {
 		readonly box: ClaudeCodeBox & { readonly talk: ThreadBoxTalk };
 		readonly signal: AbortSignal;
 		readonly memberWords: ThreadWord[];
-		readonly stopStepMs: number;
+		readonly stop: ThreadStop;
 		readonly takenMs: number;
 	}) {
-		this.#stopStepMs = options.stopStepMs;
+		this.#stop = options.stop;
 		this.#takenMs = options.takenMs;
 		this.#turn = options.turn;
 		this.#calls = options.calls;
@@ -764,12 +841,16 @@ class ThreadEars {
 		this.heardTo = options.turn.heardTo;
 	}
 
+	get stopped(): boolean {
+		return this.#stop.called;
+	}
+
 	answered(): void {
 		this.heardTo = Math.max(this.heardTo, this.#inPrompt);
 	}
 
-	listen(): Promise<boolean> {
-		const look = this.#looking.then(() => this.#listen());
+	listen(mayGive = true): Promise<boolean> {
+		const look = this.#looking.then(() => this.#listen(mayGive));
 		this.#looking = look.catch(() => undefined);
 		return look;
 	}
@@ -791,7 +872,7 @@ class ThreadEars {
 	}
 
 	async settled(): Promise<void> {
-		await within(this.stopped ? this.#stopStepMs : this.#takenMs, this.#signal, () => this.#taken);
+		await within(this.#stop.left(0.25, this.#takenMs), this.#signal, () => this.#taken);
 	}
 
 	async #close(): Promise<void> {
@@ -800,19 +881,19 @@ class ThreadEars {
 		await this.#box.talk.finish().catch(() => undefined);
 	}
 
-	async #listen(): Promise<boolean> {
+	async #listen(mayGive: boolean): Promise<boolean> {
 		if (this.closed) return false;
 		const { words, stop } = await this.#calls.words(this.heardTo, this.#signal);
 		if (stop) {
-			this.stopped = true;
-			await within(this.#stopStepMs, this.#signal, () => this.#box.talk.interrupt());
-			await within(this.#stopStepMs, this.#signal, () => this.#close());
-			const close = setTimeout(() => void this.#box.close().catch(() => undefined), this.#stopStepMs);
+			this.#stop.call();
+			await within(this.#stop.left(0.1), this.#signal, () => this.#box.talk.interrupt());
+			await within(this.#stop.left(0.15), this.#signal, () => this.#close());
+			const close = setTimeout(() => void this.#box.close().catch(() => undefined), this.#stop.left(0.2));
 			void this.#box.exited.catch(() => undefined).then(() => clearTimeout(close));
 			return false;
 		}
 		const fresh = words.filter((word) => word.seq > this.#given);
-		if (fresh.length === 0) return false;
+		if (!mayGive || fresh.length === 0) return false;
 		this.#give(fresh);
 		return true;
 	}
