@@ -174,6 +174,7 @@ export const THREAD_SETTLED_STATES = ["landed", "undone", "dropped"] as const sa
 export interface ThreadSettled {
 	readonly state: (typeof THREAD_SETTLED_STATES)[number];
 	readonly headSha: string;
+	readonly parts?: readonly string[];
 }
 
 export interface ThreadClaimedThing {
@@ -677,6 +678,7 @@ export const THREAD_PROMISES = {
 		"A revision may have another parent than the version before it whenever the executor has answered staged. It is recorded as a rebase and nothing is refused for that.",
 		"A stranger that is stopped because its hand-in was revised says nothing: no word, and the hand-in stays as it was asked for.",
 		"started, recorded and settled speak of the repository, so they are the same for every thing that lies in it. started is false only while it has never had a commit. recorded is true only while a recorded change there has not landed: not for a hand-in that was only asked for, and not for one that was refused without a recorded change. settled holds what this thread has had landed, undone and dropped there, the newest first. checks is the switch of the repository of that hand-in.",
+		"parts stands on work that was undone or dropped when it held several things a stranger had seen come true: the commit each of them ended at, the oldest first and headSha last. The no was to all of them together, so only a hand-in that still holds every one of them is refused.",
 		"Nothing of a thread is applied directly, whatever its thing allows: every hand-in waits for a yes.",
 		"What goes wrong with a hand-in is sent back with a word: a stranger who could not do it or could not try, a build or a check that failed, a clash when it lands. It starts no reconciliation and no run of the Co-Founder, and the thread's hand-ins start no run at all except a stranger. qorpera_reconcile_surface_changes refuses the change of a hand-in. The session of a hand-in has an origin_kind of its own, thread, which brings no check-in forward.",
 		"Nothing that happens to a hand-in cancels, archives or cleans up the worker of its thread. No hand-in names that worker, and that worker names no session.",
