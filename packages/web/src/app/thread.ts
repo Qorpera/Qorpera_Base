@@ -77,6 +77,8 @@ export interface AskedYes {
 		readonly returns?: string;
 	}[];
 	readonly tried?: { readonly result: string; readonly saw: readonly string[] };
+	readonly previewWithout?: string;
+	readonly keys?: { readonly says: string; readonly each: readonly string[] };
 	readonly covers?: string;
 	readonly picture?: CardPicture;
 	readonly busy: boolean;

@@ -158,6 +158,14 @@ export function parseThreadEntry(value: unknown): ThreadEntry {
 	};
 }
 
+function given<Name extends string, Value>(
+	name: Name,
+	value: unknown,
+	read: (value: unknown) => Value,
+): { readonly [Key in Name]?: Value } {
+	return value === undefined || value === null ? {} : ({ [name]: read(value) } as { readonly [Key in Name]: Value });
+}
+
 function parseHandIn(value: unknown): ThreadHandIn {
 	const input = cloudRecord(value, "thread result");
 	const thing = cloudRecord(input.thing, "thread thing");
@@ -216,6 +224,34 @@ function parseHandIn(value: unknown): ThreadHandIn {
 		}),
 		askedAt: timestamp(input.askedAt, "thread result"),
 		changedAt: timestamp(input.changedAt, "thread result"),
+		...given("previewWithout", input.previewWithout, (item) =>
+			each(item, "thread preview", (name) => words(name, "thread preview")),
+		),
+		...given("liveGets", input.liveGets, (item) => {
+			const gets = cloudRecord(item, "thread keys");
+			return {
+				secrets: each(gets.secrets, "thread keys", (one) => {
+					const secret = cloudRecord(one, "thread keys");
+					const by = cloudRecord(secret.by, "thread keys");
+					const kind = oneOf(by.kind, ["member", "agent", "session"] as const, "thread keys");
+					return {
+						name: words(secret.name, "thread keys"),
+						by: kind === "member" ? { kind, name: words(by.name, "thread keys") } : { kind },
+					};
+				}),
+				sameAsLastYes: yes(gets.sameAsLastYes, "thread keys"),
+			};
+		}),
+		...given("untried", input.untried, (item) => {
+			const untried = cloudRecord(item, "thread trial");
+			return {
+				parts: each(untried.parts, "thread trial", (one) => {
+					const part = cloudRecord(one, "thread trial");
+					return { part: words(part.part, "thread trial"), needs: words(part.needs, "thread trial") };
+				}),
+				saw: spoken(untried.saw),
+			};
+		}),
 	};
 }
 

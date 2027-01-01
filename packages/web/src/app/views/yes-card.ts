@@ -275,11 +275,28 @@ export class YesCard {
 	}
 
 	#drawRest(ask: AskedYes): void {
-		const { tried, receipt, may, problem, way, changes, asked, since, wishes, behind, stillOpen, hold, seeNewer } =
-			ask;
+		const {
+			previewWithout,
+			keys,
+			tried,
+			receipt,
+			may,
+			problem,
+			way,
+			changes,
+			asked,
+			since,
+			wishes,
+			behind,
+			stillOpen,
+			hold,
+			seeNewer,
+		} = ask;
 		const busy = ask.busy || seeNewer !== undefined;
 		const without = this.#picks(ask) ? changes.filter((change) => this.#notGood.has(change.title)) : [];
 		const key = [
+			previewWithout,
+			keys,
 			tried,
 			receipt,
 			may,
@@ -307,6 +324,7 @@ export class YesCard {
 						button(t("See it"), seeNewer, { primary: true, small: true }),
 					)
 				: null,
+			previewWithout && !receipt ? h("p", { class: "thread-yes-may" }, previewWithout) : null,
 			since && !receipt ? h("p", { class: "thread-yes-note", role: "status" }, since) : null,
 			wishes?.length && !receipt
 				? h(
@@ -330,6 +348,14 @@ export class YesCard {
 						{ class: "thread-yes-seen" },
 						h("strong", null, tried.result),
 						...tried.saw.map((saw) => h("p", null, saw)),
+					)
+				: null,
+			keys && !receipt
+				? h(
+						"div",
+						{ class: "thread-yes-keys" },
+						keys.each.length ? h("strong", null, keys.says) : h("p", null, keys.says),
+						keys.each.length ? h("ul", null, ...keys.each.map((one) => h("li", null, one))) : null,
 					)
 				: null,
 			asked && !receipt
