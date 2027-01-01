@@ -1074,9 +1074,10 @@ pinned Claude Code 2.1.358 does, against a stub) and `year-key-isolated.sh` (Qor
     new work. Also when the plan is used up, so that a limit Claude lifts early is seen.
   - Claude refused the key, and has not answered it since ("Refused" below says for how long it is asked).
 
-  The reading gives every company with a share of the plan its room for the current hour anew. So does a run's first reading
-  after an hour without one, when a check-in began before any message: a room from last night's reading holds for minutes, not
-  for the rest of the hour.
+  After the reading, this hour's room of every company with a share of the plan is reckoned again, by the same rules: at most
+  one place more or less than the hour before, and none at once when the share, the plan or the model is used up. The same
+  after a run's first reading that follows an hour without one, when a check-in began before any message. So a plan that was
+  used up overnight stops new work within minutes, not at the next full hour.
 
   A company at rest, paused, at zero computer hours or with nothing waiting sends none, nor does one that only shows its room,
   nor a look at Settings on a key that works. Its room is then reckoned from the last reading. Not to be had with such a key:
@@ -1090,7 +1091,7 @@ pinned Claude Code 2.1.358 does, against a stub) and `year-key-isolated.sh` (Qor
   sealed: Claude can refuse a good key for an hour. No run can open it. Any later answer puts the login back as it was, and the
   work that waited goes on.
   - **Who asks.** The hourly message, when a company has a share of the plan, and the owner's own look at Settings → AI
-    subscriptions, always. Both only while the card says that Claude no longer accepts the sign-in: three days after a single
+    subscriptions, always, but not while a message was sent for that login in the last ten minutes. Both only while the card says that Claude no longer accepts the sign-in: three days after a single
     refusal, and as long as the key lies sealed after the second.
   - **How long it lies there.** Until the member signs in again or signs out, and at most seven days from the day it asked for
     a sign-in. Then the sweep erases it and ends the work that waited, as for any login.
