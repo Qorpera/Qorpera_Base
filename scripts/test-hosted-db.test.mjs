@@ -18,8 +18,10 @@ import {
 	POSTGRES_IMAGE,
 	POSTGRES_LOCALE,
 	parseArguments,
+	parseTimes,
 	planSqlTestBatches,
 	planSqlTestUnits,
+	reservedMegabytes,
 	selectTests,
 	sortMigrationNames,
 	startInTurn,
@@ -30,8 +32,10 @@ import {
 	FAST_POSTGRES_ARGS,
 	HostedDbCluster,
 	MIGRATED,
+	machineLock,
 	newestBundleActivation,
 	plannedMigrations,
+	reservedStillToCome,
 	sessionPerFile,
 	snapshotPlan,
 	WARM_START,
@@ -517,6 +521,43 @@ test("as many databases as the free memory carries, never more than cores or uni
 	assert.equal(databaseCount(units, { cores: 10, availableMb: 2000 }), 1);
 	assert.equal(databaseCount(units.slice(0, 2), { cores: 10, availableMb: 20_000 }), 2);
 	assert.equal(databaseCount(units, { cores: 64, availableMb: 200_000 }), MOST_DATABASES);
+});
+
+test("a missing or broken times file counts as empty, and so does a time that is none", () => {
+	for (const text of ["", "{", "[]", "null", "3", '"x"']) assert.deepEqual(parseTimes(text), {}, text);
+	assert.deepEqual(parseTimes('{"1_a.test.sql": 2.5, "2_b.test.sql": "x", "3_c.test.sql": null, "4_d.test.sql": -1}'), { "1_a.test.sql": 2.5 });
+});
+
+test("a run takes off what the runs already going have reserved and not used yet", () => {
+	const reservations = `aaa ${reservedMegabytes(9, false)}\nbbb ${reservedMegabytes(4, true)}\nccc 1000\nddd`;
+	assert.equal(reservedMegabytes(9, false), 5632);
+	assert.equal(reservedMegabytes(4, true), 4608);
+	assert.equal(reservedStillToCome(reservations, "aaa 632MiB / 15GiB\nbbb 4.5GiB / 15GiB\n"), 5000 + 0 + 1000);
+	assert.equal(reservedStillToCome(reservations, "aaa 6GiB / 15GiB\nbbb 512KiB / 15GiB\nccc 1.5GiB / 15GiB"), 4607.5);
+	assert.equal(reservedStillToCome("", ""), 0);
+	const units = Array.from({ length: 40 }, () => ({ seconds: 1 }));
+	const first = databaseCount(units, { cores: 10, availableMb: 9000 });
+	const second = databaseCount(units, { cores: 10, availableMb: 9000 - reservedStillToCome(`aaa ${reservedMegabytes(first, false)}`, "") });
+	assert.deepEqual([first, second], [5, 1]);
+});
+
+test("only one run at a time counts the memory and starts", async () => {
+	const directory = mkdtempSync(join(tmpdir(), "qorpera-hosted-db-lock-"));
+	try {
+		const order = [];
+		const unlock = await machineLock(directory);
+		const second = machineLock(directory).then((unlockSecond) => {
+			order.push("second");
+			unlockSecond();
+		});
+		await new Promise((resolveDelay) => setTimeout(resolveDelay, 300));
+		order.push("first done");
+		unlock();
+		await second;
+		assert.deepEqual(order, ["first done", "second"]);
+	} finally {
+		rmSync(directory, { recursive: true, force: true });
+	}
 });
 
 test("the lock table of the test server holds a played week in every database at once", () => {

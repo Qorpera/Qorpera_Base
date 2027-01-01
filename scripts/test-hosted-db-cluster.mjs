@@ -53,6 +53,43 @@ export const FAST_POSTGRES_ARGS = [
 
 const sha256 = (data) => createHash("sha256").update(data).digest("hex");
 
+const RESERVED_LABEL = "qorpera.hosted-db.reserved-mb";
+const MEGABYTES = { B: 1 / 1024 / 1024, KiB: 1 / 1024, MiB: 1, GiB: 1024, TiB: 1024 * 1024 };
+
+export function reservedStillToCome(reservations, usage) {
+	const used = new Map(
+		usage.split("\n").flatMap((line) => {
+			const match = /^(\S+) ([\d.]+)(B|KiB|MiB|GiB|TiB) /.exec(line);
+			return match ? [[match[1], Number(match[2]) * MEGABYTES[match[3]]]] : [];
+		}),
+	);
+	return reservations
+		.split("\n")
+		.map((line) => line.split(" "))
+		.filter(([, reserved]) => /^\d+$/.test(reserved ?? ""))
+		.reduce((sum, [id, reserved]) => sum + Math.max(0, Number(reserved) - (used.get(id) ?? 0)), 0);
+}
+
+export function reservedByOtherRuns() {
+	const reservations = run("docker", ["ps", "--filter", `label=${RESERVED_LABEL}`, "--format", `{{.ID}} {{.Label "${RESERVED_LABEL}"}}`]).trim();
+	if (!reservations) return 0;
+	const ids = reservations.split("\n").map((line) => line.split(" ")[0]);
+	const usage = spawnSync("docker", ["stats", "--no-stream", "--format", "{{.ID}} {{.MemUsage}}", ...ids], { encoding: "utf8" });
+	return reservedStillToCome(reservations, usage.stdout ?? "");
+}
+
+// WHY: the lock is on the directory itself, since a lock file in /tmp cannot be opened by another user of the machine,
+// and the kernel lets it go when this process dies.
+export function machineLock(directory = "/tmp", waitSeconds = 120) {
+	return new Promise((resolveLock) => {
+		const child = spawn("flock", ["--wait", String(waitSeconds), directory, "sh", "-c", "echo locked; cat"], { stdio: ["pipe", "pipe", "ignore"] });
+		child.stdin.on("error", () => {});
+		child.stdout.once("data", () => resolveLock(() => child.stdin.end()));
+		child.on("error", () => resolveLock(() => {}));
+		child.on("close", () => resolveLock(() => {}));
+	});
+}
+
 export function migrationNames() {
 	return sortMigrationNames(readdirSync(MIGRATIONS));
 }
@@ -255,7 +292,7 @@ export class HostedDbCluster {
 		this.#admin = checkDatabase(admin);
 	}
 
-	static async start({ restartable = false, admin = "postgres", warm = null, keepIn = null } = {}) {
+	static async start({ restartable = false, admin = "postgres", warm = null, keepIn = null, reservedMb = null, started = () => {} } = {}) {
 		run("docker", ["info", "--format", "{{.ServerVersion}}"]);
 		const container = buildContainerName(process.pid, randomBytes(4).toString("hex"));
 		const postgresArgs = restartable ? ["-c", "jit=off", "-c", "work_mem=16MB"] : FAST_POSTGRES_ARGS;
@@ -269,6 +306,7 @@ export class HostedDbCluster {
 			"512m",
 			"--name",
 			container,
+			...(reservedMb === null ? [] : ["--label", `${RESERVED_LABEL}=${reservedMb}`]),
 			"--env",
 			`POSTGRES_PASSWORD=${PASSWORD}`,
 			...POSTGRES_LOCALE,
@@ -280,6 +318,7 @@ export class HostedDbCluster {
 				? ["--entrypoint", "/bin/sh", POSTGRES_IMAGE, "-c", WARM_START, "--", ...postgresArgs]
 				: [POSTGRES_IMAGE, ...postgresArgs]),
 		]);
+		started();
 		const cluster = new HostedDbCluster(container, [], true, admin);
 		try {
 			await cluster.waitForPostgres();
@@ -296,12 +335,12 @@ export class HostedDbCluster {
 		return cluster;
 	}
 
-	static async startBuilt({ snapshotBefore = [], progress = true, keep = true, restartable = false, admin = "postgres" } = {}) {
+	static async startBuilt({ snapshotBefore = [], progress = true, keep = true, restartable = false, admin = "postgres", reservedMb = null, started } = {}) {
 		const names = migrationNames();
 		const chain = warmChain(names, readFileSync, admin);
 		const warm = warmCopy(warmVolumes(), chain, Math.floor(Date.now() / 1000));
 		if (warm) {
-			const cluster = await HostedDbCluster.start({ warm: warm.volume, restartable, admin });
+			const cluster = await HostedDbCluster.start({ warm: warm.volume, restartable, admin, reservedMb, started });
 			let drop = null;
 			try {
 				const present = cluster.psql(admin, "select datname from pg_database where datname like 'qorpera\\_%';", ["-qAt"]);
@@ -319,7 +358,7 @@ export class HostedDbCluster {
 			process.stdout.write(`The warm copy ${warm.volume} does not hold the databases a build leaves; replaying every migration\n`);
 		}
 		const out = keep ? warmVolumeName(chain.at(-1)) : null;
-		const cluster = await HostedDbCluster.start({ keepIn: out, restartable, admin });
+		const cluster = await HostedDbCluster.start({ keepIn: out, restartable, admin, reservedMb, started });
 		try {
 			cluster.build({ snapshotBefore, progress });
 		} catch (error) {

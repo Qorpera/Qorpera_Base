@@ -4,7 +4,7 @@ import { availableParallelism, freemem, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { HostedDbCluster, migrationNames, queueMark, sessionPerFile } from "./test-hosted-db-cluster.mjs";
+import { HostedDbCluster, machineLock, migrationNames, queueMark, reservedByOtherRuns, sessionPerFile } from "./test-hosted-db-cluster.mjs";
 
 // WHY: Bookworm glibc image avoids musl allocator/page-fault overhead (~2x CPU) and matches production's glibc PostgreSQL.
 export const POSTGRES_IMAGE =
@@ -320,6 +320,17 @@ export function planSqlTestUnits(tests, read, secondsOf) {
 		.sort((a, b) => b.seconds - a.seconds);
 }
 
+export function parseTimes(text) {
+	let times;
+	try {
+		times = JSON.parse(text);
+	} catch {
+		return {};
+	}
+	if (times === null || typeof times !== "object" || Array.isArray(times)) return {};
+	return Object.fromEntries(Object.entries(times).filter(([, seconds]) => Number.isFinite(seconds) && seconds >= 0));
+}
+
 export function expectedSeconds(times) {
 	const known = Object.values(times).sort((a, b) => a - b);
 	const guess = known[Math.floor(known.length * 0.9)] ?? 1;
@@ -337,8 +348,10 @@ const SCRIPTS_MB = 1536;
 const LEFT_FREE_MB = 5120;
 export const MOST_DATABASES = 16;
 
+export const reservedMegabytes = (count, withScripts) => SERVER_MB + (withScripts ? SCRIPTS_MB : 0) + count * DATABASE_MB;
+
 export function databaseCount(units, { cores, availableMb, withScripts = false }) {
-	const fit = Math.floor((availableMb - LEFT_FREE_MB - SERVER_MB - (withScripts ? SCRIPTS_MB : 0)) / DATABASE_MB);
+	const fit = Math.floor((availableMb - LEFT_FREE_MB - reservedMegabytes(0, withScripts)) / DATABASE_MB);
 	return Math.max(1, Math.min(units.length, cores, fit, MOST_DATABASES));
 }
 
@@ -538,7 +551,15 @@ async function main() {
 	}
 	const tests = selectTests(all, only);
 	const started = performance.now();
-	const availableMb = availableMegabytes();
+	const times = parseTimes(existsSync(TIMES_FILE) ? readFileSync(TIMES_FILE, "utf8") : "");
+	if (Object.keys(times).length === 0) process.stdout.write(`${TIMES_FILE} holds no times: no test is known to be slow\n`);
+	const queue = planSqlTestUnits(tests, (name) => readFileSync(join(testsRoot, name), "utf-8"), expectedSeconds(times));
+	const unlock = await machineLock();
+	const count = databaseCount(queue, {
+		cores: availableParallelism(),
+		availableMb: availableMegabytes() - reservedByOtherRuns(),
+		withScripts,
+	});
 	const background = withScripts
 		? HOSTED_DB_SCRIPTS.filter((script) => OWN_SERVER_SCRIPTS.has(script)).map((script) => [script, startInBackground(script)])
 		: [];
@@ -547,7 +568,11 @@ async function main() {
 	let shared = [];
 	try {
 		const names = migrationNames();
-		const built = await HostedDbCluster.startBuilt({ snapshotBefore: scriptStartPoints(names) });
+		const built = await HostedDbCluster.startBuilt({
+			snapshotBefore: scriptStartPoints(names),
+			reservedMb: reservedMegabytes(count, withScripts),
+			started: unlock,
+		});
 		cluster = built.cluster;
 		const migrations = names.length;
 		const how =
@@ -557,10 +582,7 @@ async function main() {
 		process.stdout.write(`Started ${cluster.container} with ${how} in ${seconds(started)}\n`);
 
 		const testing = performance.now();
-		const times = JSON.parse(readFileSync(TIMES_FILE, "utf8"));
-		const queue = planSqlTestUnits(tests, (name) => readFileSync(join(testsRoot, name), "utf-8"), expectedSeconds(times));
 		const files = copyUnits(cluster, queue);
-		const count = databaseCount(queue, { cores: availableParallelism(), availableMb, withScripts });
 		const databases = Array.from({ length: count }, (_, index) => `qorpera_test_${index + 1}`);
 		if (withScripts)
 			shared = startInTurn(
@@ -585,6 +607,7 @@ async function main() {
 			);
 		}
 	} finally {
+		unlock();
 		await reportEach(failed, shared);
 		cluster?.stop();
 		await reportEach(failed, background);
