@@ -57,8 +57,8 @@ export const THREAD_HAND_IN_NEXT = {
 	landing: ["waiting", "sent_back", "landed"],
 	landed: ["live", "undone"],
 	live: ["undone"],
-	undone: [],
-	dropped: [],
+	undone: ["waiting"],
+	dropped: ["waiting"],
 } as const satisfies { readonly [State in ThreadHandInState]: readonly ThreadHandInState[] };
 
 export const THREAD_OPEN_PIECE_STATES = [
@@ -81,6 +81,7 @@ export const THREAD_ENTRY_KINDS = [
 	"found_false",
 	"handed_in",
 	"refused",
+	"unchanged",
 	"sent_back",
 	"passed",
 	"moved",
@@ -99,6 +100,7 @@ export const THREAD_PLATFORM_WORDS = {
 	sent_back: "starts_a_round",
 	dropped: "starts_a_round",
 	undone: "starts_a_round",
+	unchanged: "waits_to_be_heard",
 	moved: "waits_to_be_heard",
 	not_landed: "waits_to_be_heard",
 	passed: "waits_to_be_heard",
@@ -376,6 +378,7 @@ export interface ThreadEntry {
 	readonly from: ThreadSpeaker;
 	readonly says: string;
 	readonly handInId: string | null;
+	readonly about: { readonly title: string; readonly saw: string } | null;
 	readonly question: {
 		readonly askId: string;
 		readonly options: SurfaceSessionQuestion["options"];
@@ -650,7 +653,7 @@ export const THREAD_PROMISES = {
 		"That wake has no parent run, names claude-code as its harness with a model and an effort, and has a followUp from the second turn on.",
 		"The tools a thread may be given are THREAD_TOOLS and THREAD_TOOLS_KEPT, each at most once, and no others.",
 		"qorpera_thread_turn may be asked again by the same run and by a run that took its place in the same turn, and tells how things stand then. left is what the round has left already, otherwise null; leaving again changes nothing and is answered the same.",
-		"Words stay unheard until qorpera_thread_words, qorpera_thread_leaves or the next qorpera_thread_turn is called with a p_heard_to at or past them. Unheard words start a round as soon as the thread has none, apart from the platform's own words that wait to be heard in THREAD_PLATFORM_WORDS and the words of a run that another member pays.",
+		"Words stay unheard until qorpera_thread_words, qorpera_thread_leaves or the next qorpera_thread_turn is called with a p_heard_to at or past them. Unheard words start a round as soon as the thread has none, apart from the platform's own words that wait to be heard in THREAD_PLATFORM_WORDS and the words of a run that another member pays. To a thread that was taken back only a person's words start one.",
 		"Whatever becomes of a hand-in that the thread did not do itself is a word of the platform in that thread, with the handInId. A thing that moved under a hand-in that waits is such a word too; when the two no longer go together, the hand-in is sent back.",
 		"A hand-in that was asked for is never lost: it is offered by qorpera_thread_hand_ins_to_check until qorpera_thread_hand_in_checked has answered it, in this turn or a later one. An answer that comes again, or for a hand-in that has moved on, changes nothing and returns the state it has now.",
 		"A thread has at most one unlanded hand-in for each repository. Handing the same thing in again revises it, also while it waits for a yes; while it is being tried the stranger is stopped, and while it is landing it is refused with landing_now. Another thing in that repository is refused with shares_a_repository, in words that say to wait for the first.",
@@ -660,7 +663,8 @@ export const THREAD_PROMISES = {
 		"Nothing of a thread is applied directly, whatever its thing allows: every hand-in waits for a yes.",
 		"What goes wrong with a hand-in is sent back with a word: a stranger who could not do it or could not try, a build or a check that failed, a clash when it lands. It starts no reconciliation and no run of the Co-Founder, and the thread's hand-ins start no run at all except a stranger. qorpera_reconcile_surface_changes refuses the change of a hand-in. The session of a hand-in has an origin_kind of its own, thread, which brings no check-in forward.",
 		"Nothing that happens to a hand-in cancels, archives or cleans up the worker of its thread. No hand-in names that worker, and that worker names no session.",
-		"A thread that is paused is paused by a person; one that is stopped cannot work, and nowWhy says what stands in its way; one that is stopping was paused or ended while a round was open, until that round has closed. From the moment a thread is stopping, qorpera_thread_hands_in is refused with ended.",
+		"A thread that is paused is paused by a person; one that is stopped cannot work, and nowWhy says what stands in its way; one that is stopping was paused or ended while a round was open, until that round has closed. From the moment a thread is stopping, qorpera_thread_hands_in is refused with ended, and so it is while a thread is taken back, until a person changes its goal or starts it again. The round_ended of a round that was stopped is a word that waits to be heard.",
+		"What was undone or refused by a member can be brought back with the calls that exist. It waits for a yes again, with a word, and is settled no more; while newer work of the thread waits there, bringing it back is refused.",
 		"While a thread is paused its hand-ins are checked and its strangers wait until it is at work again. When it has ended, what waits for a yes can still get one, what was open is dropped with a word, and its worker is given to the nightly care, in every repository where it ever had a checkout, only when nothing of it waits any more.",
 		"resumes is set while a piece is open, after an answer and after a round that was stopped or cut off; with carries always, in every round that left a conversation. Otherwise it is null.",
 		"A thread belongs to the member whose plan pays for it, and only that member writes in it. Everybody who may read the company reads. Who may say yes to a hand-in is the rule of its thing, and mayDecide tells it.",
