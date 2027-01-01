@@ -174,6 +174,7 @@ export function threadPrompt(
 	remembers: boolean,
 	newMachine = false,
 	names: ThreadShellNames = { set: [], leftOut: [] },
+	wasCut = false,
 ): string {
 	const fresh = section("New", [...news(turn), ...(turn.letters.length > 0 ? [LETTERS_NOTE] : [])]);
 	const machine = newMachine
@@ -182,7 +183,7 @@ export function threadPrompt(
 			]
 		: [];
 	const cut =
-		turn.round.reason === "cut_off"
+		wasCut || turn.round.reason === "cut_off"
 			? [
 					"You were stopped in the middle. What your last step did is not certain: look before you do it again, then go on.",
 				]
@@ -191,6 +192,7 @@ export function threadPrompt(
 		const behind = turn.things.filter((thing) => !thing.path || thing.behindMain > 0 || thing.stillHolds);
 		return fitted([
 			{ text: [`What you care about: ${oneLine(turn.thread.goal)}`], keep: 9 },
+			{ text: section(STANDING_TITLE, standing(turn)), keep: 9 },
 			{ text: cut, keep: 9 },
 			{
 				text:
@@ -220,6 +222,7 @@ export function threadPrompt(
 			],
 			keep: 9,
 		},
+		{ text: section(STANDING_TITLE, standing(turn)), keep: 9 },
 		{ text: cut, keep: 9 },
 		{ text: machine, keep: 9 },
 		{ text: fresh, keep: 9 },
@@ -254,6 +257,12 @@ export function threadPrompt(
 			keep: 9,
 		},
 	]);
+}
+
+const STANDING_TITLE = "Said to you and to all the others, and it holds until it is taken back";
+
+function standing(turn: ThreadTurnRead): string[] {
+	return turn.standing.map(({ by, at, says }) => `- ${oneLine(by)}, ${threadTime(at)}: ${under(says, "| ")}`);
 }
 
 const SENT_TITLE = "Letters you have sent";

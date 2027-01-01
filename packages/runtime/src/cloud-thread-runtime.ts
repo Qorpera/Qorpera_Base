@@ -406,7 +406,10 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 				});
 				const remembers = turn.resumes !== null;
 				const names = { set: recorded.secretNames, leftOut: recorded.threadSecrets?.leftOut ?? [] };
-				const prompt = threadPrompt(turn, remembers, recorded.machine.newDisk, names);
+				const before = recorded.earlierTurns.at(-1);
+				// WHY: a round that left has submitted its turn; one that was cut off has not, whatever starts the next one.
+				const wasCut = before !== undefined && before.submitted === null;
+				const prompt = threadPrompt(turn, remembers, recorded.machine.newDisk, names, wasCut);
 				await admitCodingExecution({
 					control: this.#control,
 					binding,
@@ -418,7 +421,7 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 				});
 				const ended = await this.#talk({
 					memoryKey,
-					whenForgotten: remembers ? threadPrompt(turn, false, recorded.machine.newDisk, names) : prompt,
+					whenForgotten: remembers ? threadPrompt(turn, false, recorded.machine.newDisk, names, wasCut) : prompt,
 					identityRoot,
 					turnSignal,
 					context,
@@ -1000,6 +1003,11 @@ function threadReview(
 					: "(No member request in this run. The agent is at work by itself on what it was given to care about.)",
 			mandate: [
 				`What a member gave this agent to care about:\n${turn.thread.goal}`,
+				...(turn.standing.length > 0
+					? [
+							`What members said to every agent of the company, and it still holds, the newest last:\n${turn.standing.map(({ by, says }) => `${by}: ${says}`).join("\n\n")}`,
+						]
+					: []),
 				...(review.vision ? [`The company's vision:\n${review.vision}`] : []),
 			].join("\n\n"),
 			holdMs: 0,

@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- A word to every agent thread (`threads.ts`, migration `20261001524600`): `qorpera_say_to_threads`, `qorpera_take_back_standing_word` and `qorpera_read_standing_words`, and `standing` on `ThreadTurn`, which a turn must always put into its prompt.
 - `SURFACE_SESSION_ORIGIN_KINDS` (`surfaces.ts`) knows `thread`: the session of what an agent thread hands in. Nothing writes it yet; a page that is open already reads it once the database does.
 - `about` on `ThreadEntry` (`threads.ts`, migration `20261001524000`): the title a hand-in had at that moment, and what the stranger, the check or the member said of it, so that a page can tell why something came back in its own words. `unchanged` is a kind of entry and a word that waits, and `undone` and `dropped` lead back to `waiting`. `holds` on `ThreadHandIn` lists what a hand-in holds, `qorpera_refuse_hand_in` refuses it and names what may come back, and `parts` and `back` on `ThreadSettled` carry both to the executor.
 - A thread has a `memoryKey` (`ThreadTurn`, `ThreadBoxAsk`), which seals the memory of its Claude on the coding machine, in `THREAD_MEMORY_FOLDER` of its worker's home. The round that saved it stands inside the seal: `resumesFrom` beside `resumes` names the last round that ran, and an older memory is not gone on with. `saved` says after the box has closed whether the last save arrived, and `qorpera_thread_leaves` carries it. `sentLetters` on `ThreadTurn` holds the letters a thread wrote lately, so that every prompt can tell them again.

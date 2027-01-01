@@ -145,6 +145,8 @@ export const THREAD_LIMITS = {
 	repeatChars: 200,
 	things: 8,
 	settled: 20,
+	standing: 12,
+	standingChars: 600,
 	stopMs: 30_000,
 	pageEntries: 100,
 } as const;
@@ -167,6 +169,13 @@ export interface ThreadWord {
 	readonly says: string;
 	readonly answers: string | null;
 	readonly handInId: string | null;
+}
+
+export interface ThreadStandingWord {
+	readonly wordId: string;
+	readonly says: string;
+	readonly by: string;
+	readonly at: string;
 }
 
 export const THREAD_SETTLED_STATES = ["landed", "undone", "dropped"] as const satisfies readonly ThreadHandInState[];
@@ -310,6 +319,7 @@ export interface ThreadTurn {
 	readonly sentLetters: readonly ThreadSentLetter[];
 	readonly mailboxes: readonly string[];
 	readonly company: string | null;
+	readonly standing: readonly ThreadStandingWord[];
 }
 
 export interface ThreadWords {
@@ -443,6 +453,19 @@ export interface ThreadChange {
 	readonly goal?: string;
 	readonly carries?: ThreadCarries;
 	readonly state?: Exclude<ThreadState, "back">;
+}
+
+export interface StandingWord extends ThreadStandingWord {
+	readonly heard: number;
+	readonly of: number;
+	readonly takenBack: { readonly by: string; readonly at: string } | null;
+}
+
+export interface StandingWords {
+	readonly schema: "qorpera.standing-words/v1";
+	readonly words: readonly StandingWord[];
+	readonly takenBack: readonly StandingWord[];
+	readonly maySay: boolean;
 }
 
 export const THREAD_MEMORY_KEY = /^[0-9a-f]{64}$/;
@@ -599,6 +622,13 @@ export interface ThreadCalls {
 		},
 		{ readonly handInId: string; readonly state: "dropped" }
 	>;
+	readonly qorpera_say_to_threads: ThreadCall<
+		"web",
+		{ readonly p_profile_id: string; readonly p_client_id: string; readonly p_says: string },
+		StandingWord
+	>;
+	readonly qorpera_take_back_standing_word: ThreadCall<"web", { readonly p_word_id: string }, StandingWord>;
+	readonly qorpera_read_standing_words: ThreadCall<"web", { readonly p_profile_id: string }, StandingWords>;
 }
 export type ThreadCallName = keyof ThreadCalls;
 
@@ -653,6 +683,12 @@ export const THREAD_CALLS = {
 		by: "web",
 		args: { p_hand_in_id: "required", p_shown: "required", p_may_come_back: "optional", p_reason: "optional" },
 	},
+	qorpera_say_to_threads: {
+		by: "web",
+		args: { p_profile_id: "required", p_client_id: "required", p_says: "required" },
+	},
+	qorpera_take_back_standing_word: { by: "web", args: { p_word_id: "required" } },
+	qorpera_read_standing_words: { by: "web", args: { p_profile_id: "required" } },
 } as const satisfies {
 	readonly [Name in ThreadCallName]: {
 		readonly by: ThreadCalls[Name]["by"];
@@ -714,6 +750,7 @@ export const THREAD_PROMISES = {
 		"A thread belongs to the member whose plan pays for it, and only that member writes in it. Everybody who may read the company reads. Who may say yes to a hand-in is the rule of its thing, and mayDecide tells it.",
 		"People start, change and end threads. qorpera_change_thread serves the payer; an owner of the company may also pause and end. A run reads threads and tells them something with qorpera_company_threads, and nothing more.",
 		"A stranger who looks at what was found false hears which part was doubted. Without a thing it looks in the one the sentence was handed in for, otherwise in the one of the last hand-in of the thread.",
+		"qorpera_say_to_threads is one word of a person to every thread that lives. It is a line of that person in each and wakes none: a thread at work has it at its next step, the others with their next round. standing in a turn holds all such words that have not been taken back, the newest last, also for a thread started later. Two that go against each other both stand there as they were said. Taking one back is a line in every thread, too. heard of of says how many of the threads that live have taken it in.",
 		"Calls with a key may be made again with the same key: the first answer comes back and nothing is written twice.",
 	],
 	box: [
@@ -734,6 +771,7 @@ export const THREAD_PROMISES = {
 		"began is false when the round was stopped before Claude started. Nothing of it is in any memory then. Such a round is none: it is neither broken off nor moved, none of its words count as heard, and they begin the next one. Where began is missing, it is true.",
 		"The key of a question, of words to another thread and of something found false is made of the round and what is said, not of the call, so that the same thing said again in a round gets its first answer.",
 		"p_heard_to is the highest word Claude has taken in, with every word before it.",
+		"What stands is in the prompt of every round, with the memory or without it, with who said it and when, and is never cut to make the prompt shorter.",
 		"After a stop Claude is interrupted, its memory saved, its process closed, qorpera_thread_leaves called with stopped and the turn submitted, all within stopMs. Nothing is handed in after a stop.",
 		"When the round has left already, no model is started: the turn is only submitted.",
 		"Every hand-in names a commit that lies on the branch of this worker in the repository of that thing. The turn does not look; the executor refuses one that does not, and the thread hears why.",

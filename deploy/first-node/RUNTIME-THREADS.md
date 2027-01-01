@@ -103,7 +103,12 @@ from public.qorpera_thread_hand_ins as hand_in where hand_in.thread_id = '<threa
 | `back` | Three rounds moved nothing, or five broke off. A person changes its goal or starts it again in the app |
 | `paused`, `stopping`, `ended` | A person did that |
 
-The database log has `could not begin a round` and `could not end` with the reason when a round fails to open or to close.
+`stopped` with "Could not start since 17:10 UTC: ... Tries again at 19:40 UTC." means that rounds are due and never begin: the box, its machine or the
+login. It is shown also for a thread that was taken back and waits for the answer to a word.
+
+The database log has `could not begin a round` and `could not end` with the reason when a round fails to open or to close. From the third
+round in a row that never began it has one line for each thread and day, which is for the operator and not for the company:
+`qorpera_threads: thread <id> of company <id> could not start 3 times in a row since <time>: <reason>`.
 
 How far a thread builds ahead of a yes is `threads_ahead` (1 to 19, 5 at first), for the whole company and at once:
 

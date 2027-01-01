@@ -51,6 +51,9 @@ describe("what a thread reads", () => {
 
 			The real thing is at https://example.invalid: look at it wide and on a phone. What the company says of itself is in /company/QorperaOS/vision/vision.md.
 
+			# Said to you and to all the others, and it holds until it is taken back
+			- Dana, 1 January, 09:00 UTC: We do not repair children's bikes any more.
+
 			# What the company has made
 			- Website (\`website\`), live at https://example.invalid. Your copy: /company/code/example/website/worktrees/7a000000-0000-4000-8000-000000000003.
 			- App (\`app\`), not open to anybody yet. Your copy: /company/code/example/app/worktrees/7a000000-0000-4000-8000-000000000003/web.
@@ -72,6 +75,9 @@ describe("what a thread reads", () => {
 			It has moved when, in your own words: A stranger books a time without help.
 
 			The real thing is at https://example.invalid: look at it wide and on a phone. What the company says of itself is in /company/QorperaOS/vision/vision.md.
+
+			# Said to you and to all the others, and it holds until it is taken back
+			- Dana, 1 January, 09:00 UTC: We do not repair children's bikes any more.
 
 			# New
 			- Qorpera, about "Pay when you book", 6 January, 07:58 UTC: Ida said no: We want to see the bike first.
@@ -114,6 +120,9 @@ describe("what a thread reads", () => {
 	it("at its tenth round, when it remembers", () => {
 		expect(threadPrompt({ ...tenthRound, resumes: "conversation" }, true)).toMatchInlineSnapshot(`
 			"What you care about: Somebody with a broken bike gets a time today, alone, on a phone.
+
+			# Said to you and to all the others, and it holds until it is taken back
+			- Dana, 1 January, 09:00 UTC: We do not repair children's bikes any more.
 
 			# New
 			- Qorpera, about "Pay when you book", 6 January, 07:58 UTC: Ida said no: We want to see the bike first.
@@ -453,5 +462,41 @@ describe("what the database tells", () => {
 		expect(parseThreadWake(exampleWake)).toEqual(exampleWake);
 		for (const wrong of [null, {}, { ...exampleWake, more: 1 }, { ...exampleWake, round: 0 }])
 			expect(() => parseThreadWake(wrong)).toThrow(WireValueError);
+	});
+
+	it("says in every round what was said to all threads, both words as they were said, and never cuts it", () => {
+		const standing = [
+			{
+				wordId: "00000000-0000-4000-8000-000000000021",
+				says: "No children's bikes.",
+				by: "Dana",
+				at: "2027-01-01T09:00:00.000Z",
+			},
+			{
+				wordId: "00000000-0000-4000-8000-000000000022",
+				says: "On Saturdays, children's bikes\ntoo.",
+				by: "Kim",
+				at: "2027-01-02T10:30:00.000Z",
+			},
+		];
+		const long = "What another thread does, at length. ".repeat(40);
+		const other = { number: 2, name: "Another", goal: long, doing: null, showing: [long], left: long };
+		const full = {
+			...threadExample.qorpera_thread_turn.answer,
+			standing,
+			toProve: "x".repeat(20_000),
+			company: "y".repeat(40_000),
+			others: Array.from({ length: 60 }, () => other),
+		};
+		for (const remembers of [true, false]) {
+			const prompt = threadPrompt(full, remembers);
+			expect(prompt.length).toBeLessThanOrEqual(48_000);
+			expect(prompt).toContain(
+				"# Said to you and to all the others, and it holds until it is taken back\n- Dana, 1 January, 09:00 UTC: No children's bikes.\n- Kim, 2 January, 10:30 UTC: On Saturdays, children's bikes\n  | too.",
+			);
+			expect(threadPrompt({ ...threadExample.qorpera_thread_turn.answer, standing: [] }, remembers)).not.toContain(
+				"Said to you and to all the others",
+			);
+		}
 	});
 });

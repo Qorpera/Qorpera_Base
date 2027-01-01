@@ -335,6 +335,7 @@ const journal = async (): Promise<string> => (await exec("sudo", ["journalctl", 
 
 interface Played {
 	readonly code: string;
+	readonly message: string;
 	readonly ms: number;
 	readonly requests: readonly string[];
 	readonly binding: Fields;
@@ -374,7 +375,8 @@ async function plays(name: string, given: typeof script, during: (runner: { term
 		} as never,
 		{ jobId: binding.jobId, attemptCount: 1, leaseToken },
 	);
-	const result = (work as unknown as { result: Promise<unknown> }).result.then(() => "completed", (error: Error) => /\[code=([A-Z0-9_:]+)\]/.exec(error.message)?.[1] ?? error.message);
+	const message = (work as unknown as { result: Promise<unknown> }).result.then(() => "completed", (error: Error) => error.message);
+	const result = message.then((said) => /\[code=([A-Z0-9_:]+)\]/.exec(said)?.[1] ?? said);
 	const beside = during(work as never).catch((error: unknown) => check("what happened beside the round", false, String(error)));
 	const giveUp = setTimeout(() => void systemctl("kill", "-s", "KILL", UNIT), 120_000);
 	const code = await result;
@@ -383,7 +385,7 @@ async function plays(name: string, given: typeof script, during: (runner: { term
 	const endedAt = Date.now();
 	if (code !== "completed") await sql(`delete from public.qorpera_native_provider_connection_leases where id = '${binding.leaseId}';`);
 	await beside;
-	return { code, ms: endedAt - from, requests: requests.slice(before), binding, endedAt };
+	return { code, message: await message, ms: endedAt - from, requests: requests.slice(before), binding, endedAt };
 }
 const HEARTBEATS = (binding: Fields): string => `select pg_temp.cis_service(format('select to_jsonb(public.qorpera_heartbeat_coding_session(%L, %L, 60))', (pg_temp.tr_thread()).worker_id, pg_temp.tr_token())) is not null;
 ${[["qorpera_runner_jobs", "lease_expires_at"], ["qorpera_runner_job_claims", "lease_expires_at"], ["qorpera_runner_assignments", "expires_at"], ["qorpera_native_provider_connection_leases", "expires_at"]].map(([table, column]) => `update public.${table} as whole_row set ${column} = clock_timestamp() + interval '120 seconds' where to_jsonb(whole_row)::text ~ '${binding.jobId}|${binding.runId}' and whole_row.${column} > clock_timestamp();`).join("\n")}`;
@@ -454,7 +456,9 @@ async function everything(): Promise<void> {
 	const savedIn = channels.filter(({ at, answer }) => at >= stop.asked && !/^(?:ended|says) /.test(answer));
 	check("before the runner gave the lease back", savedIn.length > 0 && savedIn.every(({ answer }) => answer === "opened"), savedIn);
 	check("no Claude is left, and its command is gone from the machine", (await processes()) === 0 && !(await alive()), await processes());
-	await breaks(restarted.binding);
+	await sql(`select pg_temp.tr_breaks(${literal(restarted.binding)}); update public.qorpera_runner_jobs set last_error = ${quoted(restarted.message)} where id = '${restarted.binding.jobId}'; select pg_temp.tr_committed(); select pg_temp.tr_pass();`);
+	const cut = await row("select failed, rests_until, trouble, due from pg_temp.tr_thread()");
+	check("the database knows it for what it was: no failure, no rest, and the next round is due without anybody's word", cut.failed === 0 && cut.rests_until === null && cut.trouble === null && cut.due !== null, cut);
 
 	answersGetLost = true;
 	const after = await plays("the next round after the restart, in which the answer of a look at the page gets lost", async function* (prompt) {
@@ -466,7 +470,7 @@ async function everything(): Promise<void> {
 	answersGetLost = false;
 	check("the look was asked for and its answer lost", looks.includes("lost"), looks);
 	check("it completes, and remembers the step before the restart", after.code === "completed" && after.requests[0]!.includes("OSPREY") && after.requests[0]!.includes("HERON"), after.code);
-	check("it is told that it was cut off or what came in", /You were stopped in the middle|Go on, please\./.test(after.requests[0] ?? ""));
+	check("it is told that it was cut off", /You were stopped in the middle/.test(after.requests[0] ?? ""));
 	await ends(after.binding);
 
 	await onMachine("rm -f /tmp/begun");

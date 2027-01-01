@@ -252,6 +252,11 @@ async function playRounds(session, runtime, scratch) {
 	assert.equal(second.checked, "trying");
 	assert.equal(await tried("portal", "passed", "Now it works."), "waiting");
 
+	const company = await session.run("select pg_temp.clp_company();");
+	const toAll = (says) =>
+		dana(`select public.qorpera_say_to_threads('${company}', ${quoted(randomUUID())}, ${quoted(says)})`);
+	const stands = "Said to you and to all the others";
+	const bikes = await toAll("We repair no children's bikes any more.");
 	await writes("Can people also write what is wrong with the bike?");
 	const third = await plays(async (claude) => {
 		claude.says("I add a field for it.");
@@ -260,6 +265,7 @@ async function playRounds(session, runtime, scratch) {
 		return "Never said.";
 	});
 	assert.match(third.claude.heard[0], /Can people also write what is wrong/);
+	assert(third.claude.heard[0].includes(stands) && third.claude.heard[0].includes("We repair no children's bikes any more."));
 	assert.equal(third.left.stopped, true);
 	assert.equal(third.left.left_off, "I add a field for it.");
 	assert.equal((await thread()).state, "paused");
@@ -270,6 +276,9 @@ async function playRounds(session, runtime, scratch) {
 	assert.equal(fourth.left.reason, "cut_off");
 	assert.equal(fourth.claude.options.thread.resumes, third.claude.conversation);
 	assert.match(fourth.claude.heard[0], /You were stopped in the middle/);
+	assert.equal(fourth.claude.heard[0].split("We repair no children's bikes any more.").length, 2, "What stands is said once in a round");
+	assert(fourth.claude.heard[0].includes(stands));
+	await dana(`select public.qorpera_take_back_standing_word('${bikes.wordId}')`);
 
 	await writes("Make the field optional.");
 	const fifth = await plays(async (claude) => {
@@ -291,6 +300,7 @@ async function playRounds(session, runtime, scratch) {
 	const sixth = await plays(async () => "The field is optional and short.");
 	assert.equal(sixth.claude.options.thread.resumes, fifth.claude.conversation, "Neither a word during a pause nor a round that never began makes it forget");
 	assert.match(sixth.claude.heard[0], /And keep it short\./);
+	assert(!sixth.claude.heard[0].includes(stands), "What was taken back stands no more");
 	assert.match(sixth.claude.heard[0], /stop/i);
 	assert.match(sixth.claude.options.thread.memoryKey, /^[0-9a-f]{64}$/);
 	assert.equal(sixth.claude.options.thread.memoryKey, first.claude.options.thread.memoryKey, "One key for the thread");

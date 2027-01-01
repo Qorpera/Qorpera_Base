@@ -197,6 +197,19 @@ export function parseThreadTurn(
 		}),
 		mailboxes: list(turn.mailboxes, "turn.mailboxes", 50).map((box, at) => text(box, `turn.mailboxes[${at}]`, 320)),
 		company: maybe(turn.company, "turn.company"),
+		standing:
+			turn.standing === undefined
+				? []
+				: list(turn.standing, "turn.standing", THREAD_LIMITS.standing).map((item, at) => {
+						const label = `turn.standing[${at}]`;
+						const word = parseRecord(item, label);
+						return {
+							wordId: parseUuid(word.wordId, `${label}.wordId`),
+							says: text(word.says, `${label}.says`, THREAD_LIMITS.wordChars),
+							by: text(word.by, `${label}.by`, 200),
+							at: text(word.at, `${label}.at`, 40),
+						};
+					}),
 	};
 	return { turn: read, memoryKey: turn.memoryKey };
 }

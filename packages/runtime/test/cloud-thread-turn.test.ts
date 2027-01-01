@@ -406,6 +406,36 @@ describe("a round that does not end by itself", () => {
 		expect(f.database.left).toMatchObject({ stopped: true });
 	});
 
+	it.each([
+		[null, true],
+		[{ kind: "finish", summary: "It is done.", question: null, options: [], headSha: "0".repeat(40) }, false],
+	])(
+		"warns of an uncertain last step when the round before never left, whatever starts this one (%#)",
+		async (submitted, warned) => {
+			const outcome = {
+				state: "failed",
+				summary: "It ended.",
+				reason: null,
+				needs: null,
+				options: [],
+				pullRequest: null,
+			};
+			const earlier = { sequence: 3, input: { from: "agent", text: "Round 3" }, submitted, outcome };
+			const f = await threadTurnFixture({
+				context: { earlierTurns: [earlier], omittedEarlierTurns: 2 },
+				claude: [async () => "Done."],
+			});
+			expect((await f.run()).error).toBeUndefined();
+			expect(f.claudes[0]!.heard[0]!.includes("You were stopped in the middle.")).toBe(warned);
+		},
+	);
+
+	it("begins also while the database knows nothing yet of words to every thread", async () => {
+		const f = await threadTurnFixture({ turn: { standing: undefined } as never, claude: [async () => "Done."] });
+		expect((await f.run()).error).toBeUndefined();
+		expect(f.claudes[0]!.heard[0]).not.toContain("Said to you and to all the others");
+	});
+
 	it("says by name that its box did not start", async () => {
 		const f = await threadTurnFixture({
 			starts: async () => {
