@@ -3007,6 +3007,34 @@ Migration `20261001005000`. Off for every company until an operator sets
 6. With `sentences_by` = `session` there is no common list, and each session writes its
    own sentence once, before it hands in any work. Taking and strangers are the same.
 
+2027-01-01 amendment: work the company starts itself spreads over all plans its owner
+shares with it (the founder asked for it on 1 January 2027; their yes is needed before it is
+switched on anywhere). Migration `20261001515000`. Off for every company until an operator sets
+`all_plans` on its row in `qorpera_fill_places_companies`. Until now plans were never pooled or
+rotated. In a company with `all_plans` the owner's own Claude plans work side by side, by these
+rules. Everywhere else, and for ChatGPT plans, the old rule stands.
+
+1. **Which plans.** Only Claude plans of the member who owns `cofounder-pulse`, and only those on
+   which that member gave this company a share. The share is the permission. Never another person's
+   plan, never an API key. A plan meant for one company alone has a share there and none elsewhere.
+2. **Which one.** New work takes the plan that starts afresh first and has a free place for this
+   company. The plan is chosen when the work begins, not when it is put in the queue.
+3. **Each plan keeps its own rules.** Its shares, the tenth that stays free, and the last 12 hours
+   before its reset. A company's places are the sum of its places on each plan. Nothing unused goes
+   to another company. The member's own number of runs at once holds for all plans together.
+4. **Begun work stays on its plan** until it is done, also when that plan is full and another has
+   room, and also when the Co-Founder gives it a new instruction from another plan. So no plan is
+   changed to get round a limit. This keeps the 2026-10-01, 2026-10-04 and 2026-11-05 amendments for
+   work that has begun. A plan that needs a new sign-in keeps its begun work for 7 days, as before;
+   a new instruction in that time goes on with the plan of the one who gives it.
+5. **What it covers.** Interface sessions the company starts itself, mission tasks and Scheduled
+   Agents included, and company-wide check-ins on Claude. A check-in that waits on a plan that
+   cannot pay ends there, and a new one comes on another plan. Chats, routines, todo workers and
+   what a member starts still take the login the member has In use.
+6. **When a plan is refused or ends** the company goes on with the others. Its places shrink, work
+   that had not begun takes another plan, and the owner is told that the company goes on with fewer
+   agents. When no plan is left, the rules for one login hold.
+
 2027-01-01 amendment: a sentence found false ends as false. Migration `20261001523000`.
 It holds wherever `sentences_by` is set.
 

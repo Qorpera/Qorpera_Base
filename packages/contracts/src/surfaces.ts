@@ -506,6 +506,11 @@ export interface SurfaceUsageWait {
 	readonly continueWith: { readonly account: string | null } | null;
 }
 
+export interface SurfaceSessionClash {
+	readonly sessionId: string | null;
+	readonly title: string | null;
+}
+
 export interface SurfaceSession {
 	readonly id: string;
 	readonly surfaceId: string;
@@ -536,6 +541,7 @@ export interface SurfaceSession {
 	readonly discardCategory?: SurfaceDiscardCategory | null;
 	readonly discardReason?: string | null;
 	readonly claimedPaths?: readonly string[];
+	readonly clashes?: readonly SurfaceSessionClash[];
 	readonly hasActiveChat: boolean;
 	readonly question: SurfaceSessionQuestion | null;
 	readonly notePaths?: readonly string[];
@@ -583,10 +589,16 @@ export interface SurfacePreviewConflict {
 	readonly paths: readonly string[];
 }
 
+export interface SurfaceWorkLeftOut {
+	readonly sessionId: string;
+	readonly title: string;
+}
+
 export interface SurfacePreviewKeptFrame {
 	readonly previewId: string;
 	readonly doorActionUrl: string | null;
 	readonly memberPass: string | null;
+	readonly leftOut?: readonly SurfaceWorkLeftOut[];
 }
 
 export interface SurfacePreviewFrameState {
@@ -1633,6 +1645,7 @@ export function parseSurfaceSession(value: unknown, label = "session"): SurfaceS
 		...(discardCategory !== undefined ? { discardCategory } : {}),
 		...(discardReason !== undefined ? { discardReason } : {}),
 		...(claimedPaths !== undefined ? { claimedPaths } : {}),
+		...(raw.clashes === undefined ? {} : { clashes: parseSessionClashes(raw.clashes, `${label}.clashes`) }),
 		hasActiveChat: raw.hasActiveChat,
 		question,
 		...(notePaths !== undefined ? { notePaths } : {}),
@@ -1710,6 +1723,28 @@ export function parseSurfaceExplorationSet(value: unknown, label = "exploration"
 	};
 }
 
+function parseWorkLeftOut(value: unknown, label: string): SurfaceWorkLeftOut[] {
+	if (!Array.isArray(value) || value.length > 128) throw new WireValueError(label);
+	return value.map((item, index) => {
+		const raw = parseRecord(item, `${label}[${index}]`);
+		return {
+			sessionId: parseUuid(raw.sessionId, `${label}[${index}].sessionId`),
+			title: parseBoundedText(raw.title, `${label}[${index}].title`, 160),
+		};
+	});
+}
+
+function parseSessionClashes(value: unknown, label: string): SurfaceSessionClash[] {
+	if (!Array.isArray(value) || value.length > 128) throw new WireValueError(label);
+	return value.map((item, index) => {
+		const raw = parseRecord(item, `${label}[${index}]`);
+		return {
+			sessionId: parseOptionalUuid(raw.sessionId, `${label}[${index}].sessionId`),
+			title: parseOptionalText(raw.title, `${label}[${index}].title`, 160),
+		};
+	});
+}
+
 export function parseSurfacePreviewFrameState(value: unknown, label = "previewFrame"): SurfacePreviewFrameState {
 	const raw = parseRecord(value, label);
 	let conflictReport: SurfacePreviewConflict | null = null;
@@ -1728,6 +1763,7 @@ export function parseSurfacePreviewFrameState(value: unknown, label = "previewFr
 			previewId: parseUuid(frame.previewId, `${label}.kept.previewId`),
 			doorActionUrl: parseOptionalText(frame.doorActionUrl, `${label}.kept.doorActionUrl`, 512),
 			memberPass: parseOptionalText(frame.memberPass, `${label}.kept.memberPass`, 128),
+			...(frame.leftOut === undefined ? {} : { leftOut: parseWorkLeftOut(frame.leftOut, `${label}.kept.leftOut`) }),
 		};
 	}
 	const fixing = parseOptionalFlag(raw.fixing, `${label}.fixing`);

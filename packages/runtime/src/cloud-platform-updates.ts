@@ -833,6 +833,13 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		text: "send_mail cannot attach files from the company folder, and no longer offers it. An earlier email with files was never sent, even where the answer only said that the outcome was unconfirmed. If someone waits for one, tell them, and send the text again without promising a file. When an email is refused, the answer now says why and that nothing was sent. A phone call can be placed only in a run that has place_phone_call; in one that does not, do not say that you have called or are calling. A call that could not be placed within ten minutes ends and says so.",
 	},
 	{
+		id: "finished-work-is-judged-by-itself",
+		kind: "behaviour",
+		date: "2027-01-01",
+		title: "Finished interface work is judged by itself",
+		text: "A session in a code interface is checked on today's main plus its own commits. Older waiting work that it cannot be combined with no longer sends it back; the preview shows the newest work and names what it leaves out. A failed build of several sessions' work goes to none of them: the newest is built by itself first. inspect_surface_session has clashes: an entry without a session means that the change no longer fits main, one with a session names the waiting change it excludes. Neither is the newest session's fault. When an old change no longer fits, ask its session to bring it up to date, or tell the member that it can be discarded.",
+	},
+	{
 		id: "found-false-is-an-end",
 		kind: "behaviour",
 		date: "2027-01-01",
