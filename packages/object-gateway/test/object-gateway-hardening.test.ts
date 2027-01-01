@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer as createHttpServer, type Server as HttpServer } from "node:http";
 import { connect, type Server } from "node:net";
@@ -235,11 +235,14 @@ describe("NativeSearchWorker frame timeout and leader failure isolation", () => 
 		const marker = join(stateDir, "first-run");
 		const received = join(stateDir, "received");
 		const fakeBin = await writeFakeWorker(`
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync, renameSync, writeFileSync } from "node:fs";
 const marker = ${JSON.stringify(marker)};
 const received = ${JSON.stringify(received)};
 const wedge = !existsSync(marker);
-if (wedge) writeFileSync(marker, "1");
+if (wedge) {
+	writeFileSync(marker, "1");
+	setInterval(() => {}, 1 << 30);
+}
 let buf = Buffer.alloc(0);
 process.stdin.on("data", (chunk) => {
 	buf = Buffer.concat([buf, chunk]);
@@ -249,7 +252,10 @@ process.stdin.on("data", (chunk) => {
 		const frame = JSON.parse(buf.subarray(4, 4 + len).toString("utf8"));
 		buf = buf.subarray(4 + len);
 		if (frame.op === "dropTree") continue;
-		if (wedge) return writeFileSync(received, "1");
+		if (wedge) {
+			writeFileSync(received + ".new", String(process.pid));
+			return renameSync(received + ".new", received);
+		}
 		const reply = Buffer.from(JSON.stringify({ id: frame.id, synced: true }), "utf8");
 		const out = Buffer.alloc(4 + reply.length);
 		out.writeUInt32BE(reply.length, 0);
@@ -274,12 +280,22 @@ process.stdin.on("data", (chunk) => {
 		const wedged = worker.acquireSnapshot(tree).catch((error: unknown) => {
 			refusal = error;
 		});
-		while (!existsSync(received)) await new Promise<void>((resolve) => setImmediate(resolve));
+		const turn = () => new Promise<void>((resolve) => setImmediate(resolve));
+		while (!existsSync(received) && refusal === undefined) await turn();
 		await vi.advanceTimersByTimeAsync(119);
 		expect(refusal).toBeUndefined();
 		await vi.advanceTimersByTimeAsync(1);
 		await wedged;
 		expect(refusal).toBeInstanceOf(ObjectUnavailableError);
+		const wedgedPid = Number(readFileSync(received, "utf8"));
+		const lives = () => {
+			try {
+				return process.kill(wedgedPid, 0);
+			} catch {
+				return false;
+			}
+		};
+		while (lives()) await turn();
 		const recovered = await worker.acquireSnapshot(tree);
 		expect(recovered.revision).toBe(tree.revision);
 		worker.releaseSnapshot(recovered);
