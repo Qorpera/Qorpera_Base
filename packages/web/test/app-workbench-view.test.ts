@@ -1360,6 +1360,39 @@ describe("AppWorkbenchView", () => {
 		store.dispose();
 	});
 
+	it("says in the list which waiting work no longer fits the app, and leaves it ready to approve", async () => {
+		const webApp = appSummary();
+		const waiting = (id: string, title: string, clashes?: SurfaceSession["clashes"]) =>
+			session([], {
+				id,
+				surfaceId: webApp.id,
+				title,
+				changes: [change(id.replace("3333", "4444"), 1, "staged", { sessionId: id, surfaceId: webApp.id })],
+				...(clashes ? { clashes } : {}),
+			});
+		const old = waiting("33333333-3333-4333-8333-333333333341", "Old menu", [{ sessionId: null, title: null }]);
+		const blue = waiting("33333333-3333-4333-8333-333333333342", "Blue header", [
+			{ sessionId: "33333333-3333-4333-8333-333333333343", title: "Green header" },
+		]);
+		const fine = waiting("33333333-3333-4333-8333-333333333344", "Prices");
+		const store = storeWith(
+			fakeClient({
+				listSurfaces: vi.fn(async () => [webApp]),
+				getSurfaceWorkspace: vi.fn(async () => workspace([old, blue, fine], { surface: webApp })),
+			}),
+		);
+		await store.load();
+		const view = await mountApp(store);
+		const rows = [...view.el.querySelectorAll(".workbench-section.is-ready .workbench-session-row")];
+		expect(rows.map((row) => row.querySelector(".workbench-session-state")?.textContent ?? null)).toEqual([
+			"No longer fits the app as it is now",
+			"Can't be combined with Green header",
+			null,
+		]);
+		view.dispose();
+		store.dispose();
+	});
+
 	it("formats chopped session titles and approves without publishing once Auto-publish is switched off", async () => {
 		let current = appSummary({
 			autoPublish: true,

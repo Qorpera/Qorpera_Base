@@ -417,6 +417,42 @@ describe("surfaces contracts", () => {
 		);
 	});
 
+	it("parses what a waiting session does not go together with, and nothing when the server does not say", () => {
+		const at = "2026-12-06T10:00:01Z";
+		const waiting = {
+			id: randomUUID(),
+			surfaceId: randomUUID(),
+			workerId: null,
+			title: "Old menu",
+			prompt: "Change the menu",
+			state: "ready",
+			originKind: "member",
+			originLabel: null,
+			explorationId: null,
+			explorationVariantLabel: null,
+			hasActiveChat: false,
+			question: null,
+			changes: [],
+			messages: [],
+			createdAt: at,
+			updatedAt: at,
+			closedAt: null,
+		};
+		const other = randomUUID();
+		const clashes = [
+			{ sessionId: null, title: null },
+			{ sessionId: other, title: "Blue header" },
+		];
+		expect("clashes" in parseSurfaceSession(waiting)).toBe(false);
+		expect(
+			parseSurfaceSession({ ...waiting, clashes: clashes.map((clash) => ({ ...clash, paths: ["src/a.ts"] })) })
+				.clashes,
+		).toEqual(clashes);
+		expect(() => parseSurfaceSession({ ...waiting, clashes: [{ sessionId: "x" }] })).toThrow(
+			"session.clashes[0].sessionId",
+		);
+	});
+
 	it("parses the last preview that built beside a failed one, and whether a fix runs", () => {
 		const failed = {
 			previewId: randomUUID(),
@@ -442,6 +478,14 @@ describe("surfaces contracts", () => {
 		});
 		const before = parseSurfacePreviewFrameState(failed);
 		expect("kept" in before || "fixing" in before).toBe(false);
+		const leftOut = [{ sessionId: randomUUID(), title: "Old menu" }];
+		expect(parseSurfacePreviewFrameState({ ...failed, kept: { ...kept, leftOut } }).kept).toEqual({
+			...kept,
+			leftOut,
+		});
+		expect(() =>
+			parseSurfacePreviewFrameState({ ...failed, kept: { ...kept, leftOut: [{ title: "Old" }] } }),
+		).toThrow("previewFrame.kept.leftOut[0].sessionId");
 		expect(() => parseSurfacePreviewFrameState({ ...failed, kept: { previewId: "x" } })).toThrow(
 			"previewFrame.kept.previewId",
 		);
