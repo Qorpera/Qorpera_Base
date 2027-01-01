@@ -1,7 +1,7 @@
 -- @fixture 1502_work_over_all_plans_played.test.sql until "savepoint ap_tools;"
 
 do $$
-declare v_finishes text[];
+declare v_finishes text[]; v_wakes text[];
 begin
 	select array_agg(proc.proname) into v_finishes from pg_catalog.pg_proc as proc
 	where proc.pronamespace = 'public'::regnamespace and proc.prosrc ~ '(update|insert into) public\.qorpera_runner_assignments[^;]*finished_at';
@@ -10,6 +10,15 @@ begin
 	perform pg_temp.base_assert((select (regexp_match(proc.prosrc, 'update public\.qorpera_wake_occurrences[^;]*finished_at = ([a-z_.]+\(\))\s+where run_id = new\.run_id'))[1]
 			= (regexp_match(proc.prosrc, 'update public\.qorpera_runner_assignments[^;]*finished_at = ([a-z_.]+\(\))'))[1]
 		from pg_catalog.pg_proc as proc where proc.proname = 'qorpera_runner_execution_status_event'), 'and at the same time');
+	select array_agg(distinct proc.proname::text order by proc.proname::text) into v_wakes from pg_catalog.pg_proc as proc
+	cross join lateral regexp_matches(proc.prosrc, 'update public\.qorpera_wake_occurrences[^;]*;', 'g') as change(said)
+	where proc.pronamespace = 'public'::regnamespace and change.said[1] ~ 'finished_at = (?!null)' and change.said[1] !~ 'status = ''queued''';
+	perform pg_temp.base_assert(v_wakes = array['qorpera_folder_materialize_company', 'qorpera_runner_execution_status_event',
+		'qorpera_runner_proposal_wake_status', 'qorpera_terminalize_runner_attempt', 'qorpera_terminalize_runner_attempt_before_native_start'],
+		'a wake with a run ends with its attempt, and only a proposal or an open outcome moves that later: ' || v_wakes::text);
+	perform pg_temp.base_assert((select proc.prosrc ~ 'v_locked_wakes := array\(select wake\.id [^;]* and wake\.status = ''queued'' '
+			and proc.prosrc ~ 'for v_wake in select \* from public\.qorpera_wake_occurrences where id = any\(v_locked_wakes\)'
+		from pg_catalog.pg_proc as proc where proc.proname = 'qorpera_folder_materialize_company'), 'the first of them ends only wakes that have no run yet');
 end $$;
 
 create function pg_temp.pw_before(p_login_id uuid, p_from timestamptz, p_to timestamptz)
