@@ -62,7 +62,7 @@ describe("the calls of a thread", () => {
 		for (const name of THREAD_CALLS_KEPT.web) expect(catalog[name]?.roles, name).toContain("authenticated");
 		for (const name of [...THREAD_CALLS_KEPT.turn, ...THREAD_CALLS_KEPT.executor])
 			expect(catalog[name]?.roles, name).toEqual(["service_role"]);
-		const known = new Set<string>([...names, ...kept]);
+		const known = new Set<string>([...names, ...Object.keys(catalog)]);
 		const named = Object.values(THREAD_PROMISES)
 			.flat()
 			.flatMap((promise) => promise.match(/qorpera_[a-z_]+/g) ?? []);

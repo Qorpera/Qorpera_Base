@@ -84,6 +84,7 @@ export const THREAD_ENTRY_KINDS = [
 	"sent_back",
 	"passed",
 	"moved",
+	"not_landed",
 	"landed",
 	"live",
 	"undone",
@@ -98,7 +99,8 @@ export const THREAD_PLATFORM_WORDS = {
 	sent_back: "starts_a_round",
 	dropped: "starts_a_round",
 	undone: "starts_a_round",
-	moved: "starts_a_round",
+	moved: "waits_to_be_heard",
+	not_landed: "waits_to_be_heard",
 	passed: "waits_to_be_heard",
 	landed: "waits_to_be_heard",
 	live: "waits_to_be_heard",
@@ -111,7 +113,6 @@ export const THREAD_REFUSALS = [
 	"shown_before",
 	"shares_a_repository",
 	"landing_now",
-	"another_pays",
 	"one_question",
 	"too_much",
 	"ended",
@@ -277,6 +278,7 @@ export interface ThreadTurn {
 		readonly sign: string | null;
 	};
 	readonly round: { readonly number: number; readonly reason: ThreadRoundReason };
+	readonly left: ThreadLeaves | null;
 	readonly resumes: string | null;
 	readonly notesPath: string;
 	readonly things: readonly ThreadThing[];
@@ -332,10 +334,7 @@ export interface ThreadLeaves {
 
 export type ThreadCompanyRequest =
 	| { readonly action: "read" }
-	| { readonly action: "start"; readonly goal: string; readonly name?: string }
-	| { readonly action: "change"; readonly number: number; readonly goal?: string; readonly name?: string }
-	| { readonly action: "end"; readonly number: number; readonly why: string }
-	| { readonly action: "tell"; readonly number: number; readonly says: string };
+	| { readonly action: "tell"; readonly key: string; readonly number: number; readonly says: string };
 
 export interface ThreadSummary {
 	readonly threadId: string;
@@ -650,20 +649,22 @@ export const THREAD_PROMISES = {
 		"The claim of such a turn carries `thread` beside what it carries today, and the wake of its run carries `thread` in its payload. Without `thread` nothing changes for anybody.",
 		"That wake has no parent run, names claude-code as its harness with a model and an effort, and has a followUp from the second turn on.",
 		"The tools a thread may be given are THREAD_TOOLS and THREAD_TOOLS_KEPT, each at most once, and no others.",
-		"qorpera_thread_turn may be asked again by the same run and by a run that took its place in the same turn, and tells how things stand then.",
+		"qorpera_thread_turn may be asked again by the same run and by a run that took its place in the same turn, and tells how things stand then. left is what the round has left already, otherwise null; leaving again changes nothing and is answered the same.",
 		"Words stay unheard until qorpera_thread_words, qorpera_thread_leaves or the next qorpera_thread_turn is called with a p_heard_to at or past them. Unheard words start a round as soon as the thread has none, apart from the platform's own words that wait to be heard in THREAD_PLATFORM_WORDS and the words of a run that another member pays.",
-		"Whatever becomes of a hand-in that the thread did not do itself is a word of the platform in that thread, with the handInId. A thing that moved under a hand-in that waits is such a word too.",
+		"Whatever becomes of a hand-in that the thread did not do itself is a word of the platform in that thread, with the handInId. A thing that moved under a hand-in that waits is such a word too; when the two no longer go together, the hand-in is sent back.",
 		"A hand-in that was asked for is never lost: it is offered by qorpera_thread_hand_ins_to_check until qorpera_thread_hand_in_checked has answered it, in this turn or a later one. An answer that comes again, or for a hand-in that has moved on, changes nothing and returns the state it has now.",
-		"A thread has at most one unlanded hand-in for each repository. Handing the same thing in again revises it, also while it waits for a yes; while it is being tried the stranger is stopped, and while it is landing it is refused with landing_now. Another thing in that repository is refused with shares_a_repository, in words that name both ways out: hand both in as one, or wait for the first.",
-		"started, unlanded and settled speak of the repository, so they are the same for every thing that lies in it. started is false only while it has never had a commit. settled holds what this thread has had landed, undone and dropped there, the newest first. checks is the switch of the repository of that hand-in.",
+		"A thread has at most one unlanded hand-in for each repository. Handing the same thing in again revises it, also while it waits for a yes; while it is being tried the stranger is stopped, and while it is landing it is refused with landing_now. Another thing in that repository is refused with shares_a_repository, in words that say to wait for the first.",
+		"A revision may have another parent than the version before it whenever the executor has answered staged. It is recorded as a rebase and nothing is refused for that.",
+		"A stranger that is stopped because its hand-in was revised says nothing: no word, and the hand-in stays as it was asked for.",
+		"started, unlanded and settled speak of the repository, so they are the same for every thing that lies in it. started is false only while it has never had a commit. unlanded is true only while a recorded change there has not landed: not for a hand-in that was only asked for, and not for one that was refused without a recorded change. settled holds what this thread has had landed, undone and dropped there, the newest first. checks is the switch of the repository of that hand-in.",
 		"Nothing of a thread is applied directly, whatever its thing allows: every hand-in waits for a yes.",
-		"What goes wrong with a hand-in is sent back with a word: a stranger who could not do it or could not try, a build or a check that failed, a clash when it lands. It starts no reconciliation and no run of the Co-Founder, and the thread's hand-ins start no run at all except a stranger.",
+		"What goes wrong with a hand-in is sent back with a word: a stranger who could not do it or could not try, a build or a check that failed, a clash when it lands. It starts no reconciliation and no run of the Co-Founder, and the thread's hand-ins start no run at all except a stranger. qorpera_reconcile_surface_changes refuses the change of a hand-in. The session of a hand-in has an origin_kind of its own, thread, which brings no check-in forward.",
 		"Nothing that happens to a hand-in cancels, archives or cleans up the worker of its thread. No hand-in names that worker, and that worker names no session.",
-		"A thread that is paused is paused by a person; one that is stopped cannot work, and nowWhy says what stands in its way; one that is stopping was paused or ended while a round was open, until that round has closed.",
-		"While a thread is paused its hand-ins are checked and its strangers wait until it is at work again. When it has ended, what waits for a yes can still get one, what was open is dropped with a word, and its checkouts are given to the nightly care only when nothing of it waits any more.",
+		"A thread that is paused is paused by a person; one that is stopped cannot work, and nowWhy says what stands in its way; one that is stopping was paused or ended while a round was open, until that round has closed. From the moment a thread is stopping, qorpera_thread_hands_in is refused with ended.",
+		"While a thread is paused its hand-ins are checked and its strangers wait until it is at work again. When it has ended, what waits for a yes can still get one, what was open is dropped with a word, and its worker is given to the nightly care, in every repository where it ever had a checkout, only when nothing of it waits any more.",
 		"resumes is set while a piece is open, after an answer and after a round that was stopped or cut off; with carries always, in every round that left a conversation. Otherwise it is null.",
 		"A thread belongs to the member whose plan pays for it, and only that member writes in it. Everybody who may read the company reads. Who may say yes to a hand-in is the rule of its thing, and mayDecide tells it.",
-		"qorpera_company_threads serves a run of the Co-Founder, which may start, change and end threads that its own payer pays for, and nobody else's: that is refused with another_pays. A run of a thread may read and tell with it, and nothing more. qorpera_change_thread serves the payer; an owner of the company may also pause and end.",
+		"People start, change and end threads. qorpera_change_thread serves the payer; an owner of the company may also pause and end. A run reads threads and tells them something with qorpera_company_threads, and nothing more.",
 		"A stranger who looks at what was found false hears which part was doubted. Without a thing it looks in the one the sentence was handed in for, otherwise in the one of the last hand-in of the thread.",
 		"Calls with a key may be made again with the same key: the first answer comes back and nothing is written twice.",
 	],
@@ -678,7 +679,8 @@ export const THREAD_PROMISES = {
 	turn: [
 		"qorpera_thread_turn is called before the model starts, and qorpera_thread_leaves once, before the turn is submitted.",
 		"p_heard_to is the highest word Claude has taken in, with every word before it.",
-		"After a stop Claude is interrupted, its memory saved, qorpera_thread_leaves called with stopped and the turn submitted, all within stopMs. Nothing is handed in after a stop.",
+		"After a stop Claude is interrupted, its memory saved, its process closed, qorpera_thread_leaves called with stopped and the turn submitted, all within stopMs. Nothing is handed in after a stop.",
+		"When the round has left already, no model is started: the turn is only submitted.",
 		"Every hand-in names a commit that lies on the branch of this worker in the repository of that thing.",
 		"A hand-in says that its maker saw every part of its sentence hold: false in any part is false. What was found false names the part, and the thing where a stranger can look when it is known.",
 		"The thread itself brings its work up to date with main. Nobody else moves its branch while a round is open.",
@@ -687,9 +689,10 @@ export const THREAD_PROMISES = {
 	executor: [
 		"Before qorpera_begin_coding_turn every thing of the claim is checked out at path or reported as failed, and qorpera_thread_checked_out has answered. One failed thing does not stop the round.",
 		"A thing without an unlanded hand-in and without work of its own stands on main. Work that is there is never thrown away.",
-		"Before a round the branch is moved for one reason only, what is settled, and an unlanded hand-in does not stand in the way of that. Work that came later is the difference between the settled head and the branch, and is put on main as one commit.",
-		"Where that clashes, or work lies there uncommitted, nothing is moved. stillHolds then says to the agent what is still inside and how to get it out.",
-		"Refused work, dropped or undone, is found by history and also through a rebase, an amend and a squash. A hand-in that still holds it is answered refused, in the same words. What has landed is never a reason to refuse. Lines that were typed anew in another commit cannot be told from a new try, so a person sees that hand-in again.",
+		"The branch is moved between rounds only, for one reason only, what is settled, and only while nothing unlanded is in that repository. Work that came later is the difference between the settled head and the branch, and is put on main as one commit. It can be told apart only when the settled head is an ancestor of the branch or is found again in it; otherwise nothing is moved.",
+		"Where that clashes, or work lies there uncommitted, nothing is moved either. In each of these cases stillHolds says to the agent what is still inside and how to get it out.",
+		"Refused work, dropped or undone, is found by history, and found again after a rebase, a new message, a cherry-pick, an amend and an interactive squash; with new work mixed into it, it is only reported. A hand-in that still holds it is answered refused, in the same words. What has landed is never a reason to refuse.",
+		"Refused work is not found after git merge --squash, after git reset --soft with a new commit, or after an amend that changes both message and content. That counts as typed anew and cannot be told from a new try, so a person sees that hand-in again.",
 		"A first repository is made only for a thing that was never started. One that is missing though it was started is reported as failed and never replaced by an empty one.",
 		"Hand-ins left open are answered before a turn begins. After the run has ended, whatever its outcome, and while the lease holds, every hand-in to check is answered before qorpera_complete_coding_turn.",
 		"parentSha is where the branch left main as it is now, or the newest landed head when the branch stands on that, so a staged hand-in is all that the branch has beyond what is in.",
