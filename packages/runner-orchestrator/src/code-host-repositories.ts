@@ -1,5 +1,12 @@
 import { isDeepStrictEqual } from "node:util";
-import type { CloudCodingRepository } from "@qorpera/contracts";
+import type {
+	CloudCodingRepository,
+	ThreadCheckout,
+	ThreadCheckoutFailed,
+	ThreadClaimedThing,
+	ThreadHandInChecked,
+	ThreadHandInToCheck,
+} from "@qorpera/contracts";
 import { withTimeoutScope } from "./abort-scope.ts";
 import {
 	answeredBefore,
@@ -81,6 +88,15 @@ import {
 	type ParsedCodingSetup,
 	parseCodingSetup,
 } from "./coding-setup.ts";
+import {
+	type CodingThreadRepositories,
+	makeThreadWorktree,
+	standThreadWorktree,
+	type ThreadRepositoryStands,
+	threadCheckoutRefused,
+	threadHandInStands,
+	threadRepositoryAsks,
+} from "./coding-thread-repositories.ts";
 
 export const CODE_HOST_EXPORT_MAXIMUM_BYTES = 64 * 1024 ** 2;
 const CODE_COPY_FAILED =
@@ -178,7 +194,7 @@ interface LandingRecord {
 	confirm: (() => Promise<void>) | undefined;
 }
 
-export class CodeHostRepositories implements CodingFolderRepositories {
+export class CodeHostRepositories implements CodingFolderRepositories, CodingThreadRepositories {
 	readonly #jobs: Pick<CodeHostJobs, "run">;
 	readonly #records: Pick<CodeChangeRecords, "inJob"> | undefined;
 	readonly #report: (event: Record<string, unknown>) => void;
@@ -354,6 +370,97 @@ export class CodeHostRepositories implements CodingFolderRepositories {
 		);
 	}
 
+	async checkOutThings(
+		session: CodingFolderRepositorySession,
+		things: readonly ThreadClaimedThing[],
+		saved: () => Promise<boolean>,
+		signal: AbortSignal,
+	): Promise<readonly (ThreadCheckout | ThreadCheckoutFailed)[]> {
+		const { workerId } = session.claim;
+		const stands = new Map<string, ThreadRepositoryStands | { readonly says: string }>();
+		const kept = things.filter((thing) => thing.repository.host === "qorpera");
+		const asks = threadRepositoryAsks(kept, workerId, saved);
+		const failed = (area: string, error: CodeHostRefusal | CodeHostJobFailure) => {
+			this.#report({ event: "thread-checkout-failed", workerId, area, code: error.code, error });
+			stands.set(area, { says: threadCheckoutRefused(error) });
+		};
+		if (asks.size) {
+			// WHY: a job that fails throws its view and all it wrote away, so what is there is looked at together, and only
+			// a repository that needs more gets a job of its own, where its failure costs the others nothing.
+			const looks = await this.#job(session, signal, async (job) => {
+				const settled = await Promise.allSettled([...asks.values()].map((ask) => standThreadWorktree(job, ask)));
+				const broken = settled.find(
+					(one): one is PromiseRejectedResult =>
+						one.status === "rejected" && !(one.reason instanceof CodeHostRefusal),
+				);
+				if (broken) throw broken.reason;
+				return settled;
+			}).catch((error: unknown) => {
+				if (signal.aborted || !(error instanceof CodeHostJobFailure)) throw error;
+				this.#report({ event: "thread-checkout-alone", workerId, code: error.code, error });
+				return undefined;
+			});
+			[...asks.keys()].forEach((area, index) => {
+				const one = looks?.[index];
+				if (one?.status === "fulfilled" && one.value) stands.set(area, one.value);
+				else if (one?.status === "rejected") failed(area, one.reason as CodeHostRefusal);
+			});
+			let away: CodeHostJobFailure | undefined;
+			for (const [area, ask] of asks) {
+				if (stands.has(area)) continue;
+				if (away) failed(area, away);
+				else
+					try {
+						stands.set(area, await this.#job(session, signal, (job) => makeThreadWorktree(job, ask)));
+					} catch (error) {
+						if (signal.aborted || !(error instanceof CodeHostJobFailure || error instanceof CodeHostRefusal))
+							throw error;
+						failed(area, error);
+						if (error instanceof CodeHostJobFailure && /^CODE_HOST_(?:VIEW|FOLDER)_/.test(error.code))
+							away = error;
+					}
+			}
+		}
+		return things.map(({ surfaceId, repository, subpath }) => {
+			const area = codeAreaPath(repository);
+			const one =
+				repository.host === "qorpera"
+					? (stands.get(area) as ThreadRepositoryStands | { readonly says: string })
+					: { says: threadCheckoutRefused(new CodeHostRefusal("CODE_HOST_AREA_FROM_GITHUB")) };
+			if ("says" in one) return { surfaceId, says: one.says };
+			const path = `${CODING_FOLDER_COMPANY_ROOT}/${area}/worktrees/${workerId}${subpath === null ? "" : `/${subpath}`}`;
+			return { surfaceId, path, ...one };
+		});
+	}
+
+	async checkHandIn(
+		session: CodingFolderRepositorySession,
+		handIn: Pick<ThreadHandInToCheck, "headSha" | "settled">,
+		signal: AbortSignal,
+	): Promise<ThreadHandInChecked> {
+		const { repository, workerId } = session.claim;
+		const { headSha, settled } = handIn;
+		if (repository.host !== "qorpera") throw new Error("CODE_HOST_REPOSITORY_NOT_HERE");
+		let stands: Awaited<ReturnType<typeof threadHandInStands>>;
+		try {
+			stands = await this.#job(session, signal, (job) =>
+				threadHandInStands(job, { repository, workerId, headSha, settled }),
+			);
+		} catch (error) {
+			throw signal.aborted ? error : stagingRefused(repository.baseBranch, error);
+		}
+		if ("outcome" in stands) return stands;
+		const staged = await this.verifyStaged({ ...session, baseSha: stands.parentSha }, headSha, signal);
+		if (!staged.changed) return { outcome: "unchanged" };
+		return {
+			outcome: "staged",
+			parentSha: staged.baseSha,
+			headSha: staged.headSha,
+			affectedPaths: staged.affectedPaths ?? [],
+			diffStats: staged.diffStats ?? { filesChanged: staged.filesChanged, additions: 0, deletions: 0 },
+		};
+	}
+
 	async verifyStaged(
 		session: CodingFolderRepositorySession,
 		headSha: string,
@@ -372,15 +479,7 @@ export class CodeHostRepositories implements CodingFolderRepositories {
 				}),
 			);
 		} catch (error) {
-			if (signal.aborted) throw error;
-			if (error instanceof CodeHostRefusal) {
-				const summary = landRefusal(repository.baseBranch, error.code, error.paths, { staged: true });
-				if (summary) throw new CodingLandRefused(error.code, summary, { cause: error });
-			} else if (error instanceof CodeHostJobFailure && error.code === "CODE_HOST_REF_UNREADABLE") {
-				const summary = landRefusal(repository.baseBranch, error.code, [], { staged: true });
-				if (summary) throw new CodingLandRefused(error.code, summary, { cause: error });
-			}
-			throw error;
+			throw signal.aborted ? error : stagingRefused(repository.baseBranch, error);
 		}
 		if (
 			verified.changed &&
@@ -1751,6 +1850,16 @@ function named(session: CodingFolderRepositorySession): Record<string, unknown> 
 		workerId,
 		sequence,
 	};
+}
+
+function stagingRefused(baseBranch: string, error: unknown): unknown {
+	const refused =
+		error instanceof CodeHostRefusal ||
+		(error instanceof CodeHostJobFailure && error.code === "CODE_HOST_REF_UNREADABLE");
+	if (!refused) return error;
+	const paths = error instanceof CodeHostRefusal ? error.paths : [];
+	const summary = landRefusal(baseBranch, error.code, paths, { staged: true });
+	return summary ? new CodingLandRefused(error.code, summary, { cause: error }) : error;
 }
 
 function namedPaths(paths: readonly string[]): string {
