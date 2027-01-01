@@ -110,6 +110,10 @@ update public.qorpera_fill_places_companies set threads_ahead = 8 where profile_
 Two limits of that number, both meant so. It counts for each thread and each repository, so two threads on a website and an app can build
 2 x 2 x 5 things ahead. And every word the payer writes in the thread begins the count again, also a "hello".
 
+The count reads a thread's entries back to the last word of a person or the last yes or no, without an index of its own. That is reckoned at
+milliseconds after a year. If closing rounds ever shows otherwise, a partial index on `qorpera_thread_entries (thread_id, at)` for members'
+words and the kinds `landed`, `undone` and `dropped` makes it constant.
+
 `qorpera_thread_memory_keys` holds the key that seals each thread's memory. Never print it.
 
 ## 5. Off

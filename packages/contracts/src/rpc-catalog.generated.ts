@@ -11,8 +11,8 @@ export interface RpcCatalogEntry {
 export const RPC_CATALOG_META = {
 	migrationCount: 1044,
 	lastMigration: "20261001526000_thread_secrets.sql",
-	migrationsSha256: "ed42696fff368ff033431de16d49f9e91d43d232a0583a63ddaf5825eeb251df",
-	rpcCount: 3640,
+	migrationsSha256: "0737e4a0e03e21f67a59820dee362efbdff03f34b528727206e45999edf0082b",
+	rpcCount: 3641,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -3506,6 +3506,7 @@ export const RPC_CATALOG = {
 	qorpera_thread_time: { overloads: [{ r: ["p_at"], o: [] }], roles: [] },
 	qorpera_thread_turn: { overloads: [{ r: ["p_binding"], o: [] }], roles: ["service_role"] },
 	qorpera_thread_waits_for: { overloads: [{ r: ["p_thread_id"], o: [] }], roles: [] },
+	qorpera_thread_waits_word: { overloads: [{ r: ["p_thread"], o: [] }], roles: [] },
 	qorpera_thread_wake: { overloads: [{ r: ["p_worker_id"], o: [] }], roles: [] },
 	qorpera_thread_wake_by_person: { overloads: [{ r: ["p_wake_id"], o: [] }], roles: [] },
 	qorpera_thread_word: { overloads: [{ r: ["p_entry"], o: [] }], roles: [] },

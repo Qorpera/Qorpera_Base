@@ -1064,10 +1064,13 @@ begin
 	-- WHY: a round a person asked for, and one cut short for a person, say nothing about the goal; mending what came back is one piece with the round that made it.
 	v_counted := v_ended <> 'stopped' and not v_round.by_person and not v_tried
 		and not (v_round.reason = 'sent_back' and v_last.ended_as = 'nothing' and v_last.counted);
+	-- WHY: what only waits for a yes is not the thread's failing, so it stands still until somebody has answered and is not taken back for it.
+	v_waits := v_ended = 'nothing' and v_counted and exists (select 1 from public.qorpera_thread_hand_ins as piece where piece.thread_id = v_thread.id and piece.state = 'waiting');
 	perform public.qorpera_thread_platform_notes(v_thread.id, 'round_ended', case when v_ended = 'stopped'
 			then coalesce(v_thread.stopped_by, 'Somebody') || ' stopped you in the middle. That was a stop, not a no to what you were doing.' || coalesce(' You left: ' || v_round.left_off, '')
+		when v_waits then public.qorpera_thread_waits_word(v_thread) || coalesce(' You left: ' || v_round.left_off, '')
 		else coalesce(v_round.left_off, case v_ended when 'failed' then left('It broke off: ' || coalesce(v_broke, 'nobody knows why.'), 2000)
-			else 'The round is over.' end) end, null, v_ended = 'stopped', false);
+			else 'The round is over.' end) end, null, v_ended = 'stopped' or v_waits, false);
 	update public.qorpera_thread_rounds set ended_at = p_at, ended_as = v_ended, moved = v_moved, counted = v_counted,
 		showed = (select coalesce(array_agg(entry.says order by entry.ended_at), '{}') from public.qorpera_surface_sessions as own
 			join public.qorpera_to_prove as entry on entry.ended_by_session_id = own.id
@@ -1086,8 +1089,6 @@ begin
 		end if;
 		return true;
 	end if;
-	-- WHY: what only waits for a yes is not the thread's failing, so it stands still until somebody has answered and is not taken back for it.
-	v_waits := v_ended = 'nothing' and v_counted and exists (select 1 from public.qorpera_thread_hand_ins as piece where piece.thread_id = v_thread.id and piece.state = 'waiting');
 	v_waited := case when v_waits then v_thread.waited + 1 when v_round.by_person or v_ended = 'moved' and v_moved <> '{false}' then 0 else v_thread.waited end;
 	v_empty := case when v_ended = 'nothing' and v_counted and not v_waits then v_thread.empty + 1 when v_ended = 'moved' and v_moved <> '{false}' then 0 else v_thread.empty end;
 	-- WHY: what an agent asks counts for nothing by itself and against nobody: the next round that does not break off decides.
@@ -1446,6 +1447,17 @@ returns text language sql stable security definer set search_path = '' as $$
 		from public.qorpera_thread_hand_ins as hand_in where hand_in.thread_id = p_thread_id and hand_in.state = 'waiting' order by since limit 8) as piece
 $$;
 
+create function public.qorpera_thread_waits_word(p_thread public.qorpera_threads)
+returns text language sql stable security definer set search_path = '' as $$
+	select 'This round moved nothing. ' || coalesce(public.qorpera_thread_waits_for(p_thread.id), '') || coalesce(' New things in ' || (select string_agg(distinct surface.slug, ' and ')
+			from public.qorpera_thread_hand_ins as piece join public.qorpera_surfaces as surface on surface.id = piece.surface_id
+			join public.qorpera_fill_places_companies as company on company.profile_id = p_thread.profile_id
+			where piece.thread_id = p_thread.id and piece.state = 'waiting' and public.qorpera_thread_ahead(piece) >= company.threads_ahead)
+			|| ' are at their limit: more of them there move nothing until somebody has answered. Only that is at its limit.', ' You may still build new things ahead of that yes.')
+		|| ' All other work toward your goal needs no yes and is welcome: read, compare, answer letters, find out what is not so, try what others have made.'
+		|| ' After three rounds in a row that moved nothing you stand until somebody has answered.'
+$$;
+
 create function public.qorpera_thread_now(p_thread public.qorpera_threads, out now text, out why text)
 language plpgsql stable security definer set search_path = '' as $$
 declare
@@ -1484,7 +1496,7 @@ begin
 		if found then now := 'needs_you'; end if;
 		if p_thread.waited > 0 then
 			now := 'needs_you';
-			why := coalesce(why || ' ', '') || coalesce(public.qorpera_thread_waits_for(p_thread.id), '') || case when isfinite(p_thread.rests_until) then '' else ' It has nothing else to do until then.' end;
+			why := coalesce(why || ' ', '') || coalesce(public.qorpera_thread_waits_for(p_thread.id), '') || case when isfinite(p_thread.rests_until) then '' else ' It stands until somebody has answered.' end;
 		end if;
 		if now = 'needs_you' then return; end if;
 		now := 'rests';
@@ -1689,7 +1701,7 @@ begin
 	select hand_in.* into v_hand_in from public.qorpera_thread_hand_ins as hand_in where hand_in.id = p_hand_in_id;
 	if v_hand_in.state <> 'waiting' then raise exception 'Only what waits for a yes can be refused' using errcode = '55000'; end if;
 	if exists (select 1 from unnest(v_back) as asked(sha) where not v_hand_in.held @> jsonb_build_array(jsonb_build_object('headSha', asked.sha)))
-		or not exists (select 1 from jsonb_array_elements(v_hand_in.held) as part(value) where part.value ->> 'headSha' <> all (v_back)) then
+		or jsonb_array_length(v_hand_in.held) > 0 and not exists (select 1 from jsonb_array_elements(v_hand_in.held) as part(value) where part.value ->> 'headSha' <> all (v_back)) then
 		raise exception 'What may come back is some of what it holds, and not all of it' using errcode = '22023'; end if;
 	update public.qorpera_thread_hand_ins set back = v_back where id = p_hand_in_id;
 	perform public.qorpera_discard_surface_session(v_hand_in.session_id, p_reason);

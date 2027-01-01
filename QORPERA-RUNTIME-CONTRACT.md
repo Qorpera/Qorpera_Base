@@ -3081,7 +3081,8 @@ company until an operator sets `threads_from`. The shapes and the promises of ev
    **It builds only so far ahead of a yes**: five new things in a repository (`threads_ahead`), counted afresh after a person's
    yes, no or word. What it adds after that moves nothing. A round that moved nothing while a piece waits for a yes is not
    held against the thread: it rests, and after three it stands, says what waits and since when, and goes on by itself as soon as
-   somebody has answered. Starting its work over does not begin a new count.
+   somebody has answered. Starting its work over does not begin a new count. Only new things in that repository are at their limit:
+   the thread is told so at the end of such a round, and that other work toward its goal needs no yes.
    **A no holds for everything a hand-in held**, unless the member says what may come back. The thread is told both, with the commits
    of what may, and work that still holds a refused part is refused again.
 4. **A person comes first.** A person's words begin a round without waiting for a place, a rest or the nightly care,
