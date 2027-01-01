@@ -1118,15 +1118,20 @@ async function proveInterface(ids) {
 
 	const path = `/company/code/${face.REPOSITORY.owner}/${face.REPOSITORY.name}/worktrees/${workerId}`;
 	const times = [];
+	let bootId = null;
 	const begin = async (sequence, text, own = sessionId) => {
 		const from = interfaces.calls.length;
+		const asked = performance.now();
 		await face.queuesTurn(db, { workerId, sessionId: own, text });
 		const turn = await database.awaitIdentityTurn(db, ids, { workerId, sequence, timeoutMs: 20 * 60000 });
 		const calls = (name) => interfaces.calls.slice(from).filter((call) => call.name === name);
 		const claimed = calls("qorpera_claim_coding_session").find((call) => call.body !== "null");
 		const claim = JSON.parse(claimed.body);
 		if (claim.surfaceSession?.sessionId !== own) fail(`turn ${sequence}'s claim carries another Interface session: ${claimed.body}`);
-		const begins = Math.round(calls("qorpera_begin_coding_turn").find((call) => call.status === 200).at - claimed.at);
+		const begun = calls("qorpera_begin_coding_turn").find((call) => call.status === 200).at;
+		const boot = (await executor.shell(turn.scope, "cat /proc/sys/kernel/random/boot_id", "/company")).out.trim();
+		const time = { turn: sequence, waits: Math.round(begun - asked), begins: Math.round(begun - claimed.at), machine: bootId === null ? "first" : bootId === boot ? "ran on" : "restarted" };
+		bootId = boot;
 		const commit = (files, message) => threads.commits((command, cwd) => executor.shell(turn.scope, command, cwd), { path, files, message });
 		const finish = async (headSha, summary, status) => {
 			interfaces.expect = status === "failed" ? "failed" : null;
@@ -1135,10 +1140,10 @@ async function proveInterface(ids) {
 			if (settled !== status) fail(`turn ${sequence} settled ${settled}, not ${status}`);
 			const ended = calls("qorpera_describe_coding_turn").find((call) => JSON.parse(call.body)?.jobStatus === "completed");
 			const completed = calls("qorpera_complete_coding_turn").find((call) => call.status === 200);
-			times.push({ turn: sequence, begins, ends: Math.round(completed.at - ended.at) });
+			times.push({ ...time, ends: Math.round(completed.at - ended.at) });
 			return { asked: completed.asked, ...(await face.standing(db, { workerId, sessionId: own })) };
 		};
-		return { turn, commit, finish, shell: (command) => executor.shell(turn.scope, command, path) };
+		return { turn, time, commit, finish, shell: (command) => executor.shell(turn.scope, command, path) };
 	};
 	const files = (...names) => Object.fromEntries(names.map((name) => [name, `${name}\n`]));
 
@@ -1180,15 +1185,27 @@ async function proveInterface(ids) {
 	const retried = await five.finish(head5, "It is whole now.", "completed");
 	const last = retried.changes.find((one) => one.headSha === head5);
 	if (last?.status !== "staged" || !["half.txt", "kept.txt"].every((name) => last.paths.includes(name)) || retried.session !== "ready") fail(`the retry's work is not staged: ${JSON.stringify(retried)}`);
-	pass(`turn 5, the retry, found the commit and the uncommitted file of the cut turn and is staged: ${JSON.stringify(retried.changes)} (${elapsed()})`);
+	pass(`turn 5, the retry, found the commit and the uncommitted file of the cut turn and is staged: ${JSON.stringify(retried.changes)}; ${JSON.stringify(five.time)} (${elapsed()})`);
+
+	const stopAt = performance.now();
+	await executor.stop();
+	const stopped = Math.round(performance.now() - stopAt);
+	executor = startExecutor();
+	await executor.ready;
+	const back = Math.round(performance.now() - stopAt);
+	const next = await begin(6, "Say one more thing.");
+	const head6 = await next.commit(files("after.txt"), "After the executor was restarted");
+	const after = await next.finish(head6, "One more thing is said.", "completed");
+	if (after.changes.find((one) => one.headSha === head6)?.status !== "staged" || after.session !== "ready") fail(`the turn after the restart is not staged: ${JSON.stringify(after)}`);
+	pass(`the executor, asked to stop after a turn that had ended, was gone after ${stopped} ms and ready again after ${back} ms; turn 6, the next on that machine, is staged: ${JSON.stringify(next.time)} (${elapsed()})`);
 
 	const strangerId = await face.beginsStranger(db, ids, { workerId, surfaceId, sessionId });
-	const six = await begin(6, "Try it.", strangerId);
-	const read = await six.shell("git rev-parse HEAD && cat kept.txt half.txt && ls /company | head -5");
+	const seven = await begin(7, "Try it.", strangerId);
+	const read = await seven.shell("git rev-parse HEAD && cat kept.txt half.txt && ls /company | head -5");
 	if (read.code !== 0 || !read.out.includes("half.txt")) fail(`the stranger cannot read what it tries: ${JSON.stringify(read)}`);
-	const tried = await six.finish(six.turn.coding.baseSha, "I saw it.", "completed");
+	const tried = await seven.finish(seven.turn.coding.baseSha, "I saw it.", "completed");
 	if (tried.worker !== "succeeded" || tried.changes.length) fail(`the stranger's turn ended as ${JSON.stringify(tried)}`);
-	pass(`turn 6, a stranger's, read the work and stages nothing: ${JSON.stringify(tried)} (${elapsed()})`);
+	pass(`turn 7, a stranger's, read the work and stages nothing: ${JSON.stringify(tried)} (${elapsed()})`);
 	console.log(`TIMES ${JSON.stringify(times)}`);
 	console.log("INTERFACE PROVEN");
 }
