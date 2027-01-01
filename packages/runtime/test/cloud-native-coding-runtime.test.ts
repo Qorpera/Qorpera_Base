@@ -550,6 +550,7 @@ describe("the coding composition of a native turn", () => {
 					picture: "docs/changes/free returns.PNG",
 				});
 				for (const picture of [
+					".qorpera/pictures/new-price.png",
 					"shot.png",
 					"a/b/c.webp",
 					"docs/changes/x.jpeg",
@@ -1949,6 +1950,9 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 		expect(finishDescription).not.toContain("lands into");
 		expect(capturedInstructions).toContain("Surface Staged Mode");
 		expect(capturedInstructions).toContain("Surface Preview and CI contract");
+		expect(capturedInstructions).toContain("hand in one picture of the finished thing");
+		expect(capturedInstructions).toContain("give its path as picture in coding_finish.");
+		expect(capturedInstructions).not.toContain("Never commit temporary test logs or screenshots");
 		expect(capturedInstructions).toContain('"surfaceGate": "stage"');
 		expect(capturedInstructions).toContain("apps/<repo>*/index.html");
 		expect(capturedInstructions).not.toContain("qorpera.site");
@@ -3280,6 +3284,8 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 		expect(CLAUDE_SURFACE_CODING_SYSTEM_NOTE).toContain("approve or discard that session as a whole");
 		expect(CLAUDE_SURFACE_CODING_SYSTEM_NOTE).toContain("say in your closing summary what it did as a whole");
 		expect(CLAUDE_SURFACE_CODING_SYSTEM_NOTE).not.toMatch(/toggl/i);
+		expect(CLAUDE_SURFACE_CODING_SYSTEM_NOTE).toContain("give its path as picture in mcp__qorpera__coding_finish.");
+		expect(CLAUDE_SURFACE_CODING_SYSTEM_NOTE).toContain("except the one picture you hand in");
 
 		const twentyKib = `OPENING_STUDIO_CONTEXT\n${"a".repeat(20_000)}\nEvery turn MUST end with mcp__qorpera__coding_finish.`;
 		expect(boundClaudeSystemNote(twentyKib, 65_536)).toBe(twentyKib);
