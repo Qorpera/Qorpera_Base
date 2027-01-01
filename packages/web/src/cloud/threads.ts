@@ -12,6 +12,7 @@ import {
 	type ThreadEntry,
 	type ThreadHandIn,
 	type ThreadList,
+	type ThreadLiveGets,
 	type ThreadPage,
 	type ThreadSpeaker,
 	type ThreadSummary,
@@ -158,6 +159,18 @@ export function parseThreadEntry(value: unknown): ThreadEntry {
 	};
 }
 
+// WHY: a key that cannot be read whole is still a key the live page gets, so it is never left out of the list.
+function keyRead(value: unknown): ThreadLiveGets["secrets"][number] {
+	const secret = value !== null && typeof value === "object" ? (value as Record<string, unknown>) : {};
+	const by = secret.by !== null && typeof secret.by === "object" ? (secret.by as Record<string, unknown>) : {};
+	const name = typeof secret.name === "string" && secret.name.trim() ? secret.name : "?";
+	const giver = typeof by.name === "string" ? by.name : "";
+	return {
+		name,
+		by: by.kind === "agent" || by.kind === "session" ? { kind: by.kind } : { kind: "member", name: giver },
+	};
+}
+
 function given<Name extends string, Value>(
 	name: Name,
 	value: unknown,
@@ -231,15 +244,7 @@ function parseHandIn(value: unknown): ThreadHandIn {
 		...given("liveGets", input.liveGets, (item) => {
 			const gets = cloudRecord(item, "thread keys");
 			return {
-				secrets: each(gets.secrets, "thread keys", (one) => {
-					const secret = cloudRecord(one, "thread keys");
-					const by = cloudRecord(secret.by, "thread keys");
-					const kind = oneOf(by.kind, ["member", "agent", "session"] as const, "thread keys");
-					return {
-						name: words(secret.name, "thread keys"),
-						by: kind === "member" ? { kind, name: words(by.name, "thread keys") } : { kind },
-					};
-				}),
+				secrets: each(gets.secrets, "thread keys", keyRead),
 				sameAsLastYes: yes(gets.sameAsLastYes, "thread keys"),
 			};
 		}),

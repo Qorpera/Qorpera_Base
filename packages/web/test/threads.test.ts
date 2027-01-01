@@ -22,6 +22,7 @@ import { attachSurfaces } from "../src/app/surfaces-store.ts";
 import {
 	carriesWords,
 	entryLook,
+	keysWords,
 	madeAfter,
 	mayNotWriteWords,
 	nowWords,
@@ -1502,6 +1503,16 @@ describe("what needs a person", () => {
 		};
 		const [read] = parseThreadPage({ ...PAGE, handIns: [{ ...PAGE.handIns[0], tried: null, ...more }] }).handIns;
 		expect(read).toMatchObject(more);
+		const odd = [{ name: "PAY_KEY", by: { kind: "robot" } }, { name: "MAP_KEY" }, { by: { kind: "agent" } }];
+		const [kept] = parseThreadPage({
+			...PAGE,
+			handIns: [{ ...PAGE.handIns[0], liveGets: { secrets: odd, sameAsLastYes: false } }],
+		}).handIns;
+		expect(keysWords(kept!.liveGets!, () => false).each).toEqual([
+			"PAY_KEY, given by somebody",
+			"MAP_KEY, given by somebody",
+			"?, given by an agent",
+		]);
 		const [plain] = parseThreadPage({ ...PAGE, handIns: [{ ...PAGE.handIns[0] }] }).handIns;
 		expect(Object.keys(plain!)).not.toEqual(expect.arrayContaining(["untried"]));
 	});

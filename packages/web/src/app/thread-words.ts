@@ -488,6 +488,7 @@ function keyWords(
 		case "session":
 			return t("{key}, given by an agent that writes code", { key });
 		case "member":
+			if (!by.name.trim()) return t("{key}, given by somebody", { key });
 			return mine(by.name) ? t("{key}, given by you", { key }) : t("{key}, given by {name}", { key, name: by.name });
 	}
 }

@@ -390,4 +390,5 @@ export const THREADS: Readonly<Record<string, string>> = {
 		"Forhåndsvisningen kører uden databasen {name}: ingen har tilladt den for agenter endnu.",
 	"Started without the database {name}: nobody has allowed it for agents yet.":
 		"Startet uden databasen {name}: ingen har tilladt den for agenter endnu.",
+	"{key}, given by somebody": "{key}, givet af nogen",
 };

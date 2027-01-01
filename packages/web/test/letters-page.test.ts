@@ -216,6 +216,21 @@ describe("the letters", () => {
 		expect(text(".letter-answers > p")).toBe("If it has arrived, kim@example.invalid does not get it twice.");
 		await press("Send it again");
 		expect(host.retry.mock.calls.map(([, , retry]) => retry)).toEqual(["again"]);
+		const received = {
+			at: back(90),
+			from: "Sara",
+			address: "sara@example.invalid",
+			subject: null,
+			text: "When?",
+			cut: false,
+		};
+		const shown = async (to: string) => {
+			document.body.replaceChildren();
+			await opened(letters([unsure({ to: [to], answersTo: received })]));
+			return text(".letter-answers > p");
+		};
+		expect(await shown("Sara@example.invalid")).toBe("If it has arrived, Sara does not get it twice.");
+		expect(await shown("ole@example.invalid")).toBe("If it has arrived, ole@example.invalid does not get it twice.");
 	});
 
 	it("asks first where a second letter would go, and sends nothing before that yes", async () => {
