@@ -159,6 +159,9 @@ describe("a round, played through", () => {
 		}
 		expect(handIn.says.length).toBeLessThanOrEqual(THREAD_LIMITS.saysChars);
 		expect(handIn.shownWhen.length).toBeLessThanOrEqual(THREAD_LIMITS.shownWhenChars);
+		const found = threadExample.qorpera_thread_found_false.args.p_found;
+		expect(found.part.length).toBeLessThanOrEqual(THREAD_LIMITS.partChars);
+		expect(exampleClaim.things.map((thing) => thing.slug)).toContain(found.thing);
 		const { options } = threadExample.qorpera_thread_asks.args.p_question;
 		expect(options.length).toBeLessThanOrEqual(THREAD_LIMITS.options);
 		for (const option of options) expect(option.length).toBeLessThanOrEqual(THREAD_LIMITS.optionChars);

@@ -122,6 +122,7 @@ export const THREAD_LIMITS = {
 	summaryChars: 2_000,
 	saysChars: 160,
 	shownWhenChars: 200,
+	partChars: 160,
 	sawChars: 500,
 	repeatChars: 200,
 	things: 8,
@@ -285,6 +286,8 @@ export interface ThreadHandInAsk {
 export interface ThreadFoundFalse {
 	readonly key: string;
 	readonly says: string;
+	readonly part: string;
+	readonly thing?: string;
 	readonly saw: string;
 	readonly repeat: string;
 }
@@ -610,6 +613,7 @@ export const THREAD_PROMISES = {
 		"started and unlanded speak of the repository, so they are the same for every thing that lies in it. started is false only while it has never had a commit. checks is the switch of the repository of that hand-in.",
 		"What is sent back becomes a word in the thread and never a run of its own. No hand-in starts a run except a stranger.",
 		"resumes is set while a piece is open, after an answer and after a round that was cut off; with carries always, in every round that left a conversation. Otherwise it is null.",
+		"A stranger who looks at what was found false hears which part was doubted. Without a thing it looks in the one the sentence was handed in for, otherwise in the one of the last hand-in of the thread.",
 		"Calls with a key may be made again with the same key: the first answer comes back and nothing is written twice.",
 		"Only the member whose plan pays writes in a thread. Everybody who may read the company reads. Who may say yes to a hand-in is the rule of its thing, and mayDecide tells it.",
 	],
@@ -624,6 +628,7 @@ export const THREAD_PROMISES = {
 		"qorpera_thread_turn is called once, before the model starts, and qorpera_thread_leaves once, before the turn is submitted.",
 		"p_heard_to is the highest word Claude was given, never one that is still on its way.",
 		"Every hand-in names a commit that lies on the branch of this worker in the repository of that thing.",
+		"A hand-in says that its maker saw every part of its sentence hold: false in any part is false. What was found false names the part, and the thing where a stranger can look when it is known.",
 		"The turn ends with a finish whose commit is the base of the home repository, so nothing is landed from there.",
 	],
 	executor: [

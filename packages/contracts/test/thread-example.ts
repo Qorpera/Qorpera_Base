@@ -246,7 +246,9 @@ export const threadExample = {
 			p_binding: binding,
 			p_found: {
 				key: "false-1",
-				says: "People know their wheel size.",
+				says: "People know their wheel size and can pick it alone.",
+				part: "People know their wheel size.",
+				thing: "app",
 				saw: "Nothing on a wheel says it in words people use.",
 				repeat: "Look at the side of any tyre.",
 			},
