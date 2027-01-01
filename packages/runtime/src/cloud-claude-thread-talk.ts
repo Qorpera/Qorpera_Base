@@ -52,8 +52,10 @@ export class ClaudeThreadTalk {
 		readonly kill: () => void;
 		readonly recorded: (conversationId: string, row: string, ended: () => boolean) => Promise<boolean>;
 		readonly onTaken: () => void;
+		readonly resumed?: string | undefined;
 		readonly interruptMs?: number;
 	}) {
+		this.conversationId = options.resumed;
 		this.#stdin = options.stdin;
 		this.#kill = options.kill;
 		this.#recorded = options.recorded;
@@ -95,7 +97,8 @@ export class ClaudeThreadTalk {
 		const word = this.#words.get(uuid);
 		if (!word) return;
 		this.#words.delete(uuid);
-		const taking = this.#recorded(this.conversationId ?? "", uuid, () => this.#ended)
+		const id = this.conversationId;
+		const taking = (id === undefined ? Promise.resolve(false) : this.#recorded(id, uuid, () => this.#ended))
 			.catch(() => false)
 			.then((recorded) => {
 				this.#taking.delete(taking);
@@ -201,7 +204,8 @@ export class ClaudeThreadTalk {
 		this.#ended = true;
 		this.#turn = false;
 		this.#begin(false);
-		for (const uuid of [...this.#words.keys()]) this.#lose(uuid);
+		// WHY: Claude Code can die between writing a word down and saying so. Then the word is in the memory that goes on.
+		for (const uuid of [...this.#words.keys()]) this.#take(uuid);
 		for (const answer of this.#asked.values()) answer({});
 		this.#asked.clear();
 		this.#end();

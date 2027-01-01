@@ -1,11 +1,11 @@
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { mkdir, open, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { gunzip, gzip } from "node:zlib";
-import type { ThreadBoxAsk, ThreadMemoryStore } from "@qorpera/contracts";
+import { THREAD_MEMORY_FOLDER, type ThreadBoxAsk, type ThreadMemoryStore } from "@qorpera/contracts";
 import { withAbortScopes } from "./abort-scope.ts";
 import type { CloudClaudeHomeChannel, CloudClaudeHomeStream } from "./cloud-claude-home-shell.ts";
 import { cloudExecProcessOrder } from "./cloud-exec-process-order.ts";
@@ -25,13 +25,55 @@ const HEADER = "qorpera-thread-memory";
 const TASK_FILE = /^(?:\d{1,6}\.json|\.highwatermark)$/;
 const MAX_TASKS = 500;
 const MAX_TASK_CHARS = 64 * 1024;
-// WHY: the file comes back from a computer the agent controls. Rows of any other kind could change the mode, the folder
-// or the settings of the Claude Code that reads them, and a conversation goes on the same without them.
+const SEAL_BYTES = 32;
+// WHY: other rows could change the mode, the folder or the settings of the Claude Code that reads them, grant a command
+// or have a tool called. A conversation goes on the same without them.
 const KINDS = new Set(["user", "assistant", "attachment", "system"]);
+const SYSTEM_KINDS = new Set(["compact_boundary", "microcompact_boundary"]);
+const ATTACHMENT_KINDS = new Set([
+	"agent_listing_delta",
+	"auto_mode",
+	"compact_file_reference",
+	"critical_system_reminder",
+	"date",
+	"date_change",
+	"deferred_tools_delta",
+	"deferred_tools_record",
+	"edited_text_file",
+	"environment",
+	"file",
+	"instructions",
+	"invoked_skills",
+	"mcp_instructions_delta",
+	"model",
+	"queued_command",
+	"remote_session_change",
+	"session_context",
+	"silent_turn_reminder",
+	"skill_listing",
+	"task_reminder",
+	"task_status",
+]);
 
 interface Row {
 	readonly line: string;
 	readonly ids: readonly string[];
+}
+
+function seal(key: string, id: string, packed: Uint8Array): Buffer {
+	return createHmac("sha256", Buffer.from(key, "hex")).update(`${HEADER}/1\n${id}\n`).update(packed).digest();
+}
+
+export function sealClaudeMemory(key: string, id: string, packed: Uint8Array): Buffer {
+	return Buffer.concat([seal(key, id, packed), packed]);
+}
+
+export function openClaudeMemory(key: string, id: string, sealed: Uint8Array): Buffer | undefined {
+	const bytes = Buffer.from(sealed);
+	const packed = bytes.subarray(SEAL_BYTES);
+	return packed.length > 0 && timingSafeEqual(bytes.subarray(0, SEAL_BYTES), seal(key, id, packed))
+		? packed
+		: undefined;
 }
 
 function parsed(line: string): Record<string, unknown> | undefined {
@@ -65,6 +107,7 @@ export class ClaudeMemoryRows {
 	#rows: Row[] = [];
 	#speaks = false;
 	readonly #ids = new Set<string>();
+	readonly #left = new Map<string, unknown>();
 
 	get speaks(): boolean {
 		return this.#speaks;
@@ -78,6 +121,16 @@ export class ClaudeMemoryRows {
 		for (const line of lines) {
 			const row = line && parsed(line);
 			if (!row || typeof row.type !== "string" || !KINDS.has(row.type)) continue;
+			// WHY: each row names the one before it, and Claude Code goes back along those names as far as they lead.
+			const linked = typeof row.parentUuid === "string" && this.#left.has(row.parentUuid);
+			if (linked) row.parentUuid = this.#left.get(row.parentUuid as string);
+			if (
+				(row.type === "system" && !SYSTEM_KINDS.has(String(row.subtype))) ||
+				(row.type === "attachment" && !ATTACHMENT_KINDS.has(String(field(row.attachment, "type"))))
+			) {
+				if (typeof row.uuid === "string") this.#left.set(row.uuid, row.parentUuid ?? null);
+				continue;
+			}
 			const ids = [row.uuid, field(row.attachment, "source_uuid")].filter(
 				(id): id is string => typeof id === "string",
 			);
@@ -94,7 +147,7 @@ export class ClaudeMemoryRows {
 			for (const id of ids) this.#ids.add(id);
 			// WHY: this is a second copy of what a tool gave, for Claude Code's own screen. Pictures make it half of the memory.
 			const { toolUseResult, ...kept } = row;
-			this.#rows.push({ line: toolUseResult === undefined ? line : JSON.stringify(kept), ids });
+			this.#rows.push({ line: toolUseResult === undefined && !linked ? line : JSON.stringify(kept), ids });
 		}
 	}
 
@@ -164,7 +217,13 @@ export class ClaudeThreadMemory {
 		if (id === null || !CLAUDE_CONVERSATION_ID.test(id) || project.length > 200) return undefined;
 		try {
 			const packed = await within(signal, LOAD_MS, (deadline) => this.#ask.store.load(id, deadline));
-			const memory = packed && (await unpackClaudeMemory(packed));
+			if (!packed) return undefined;
+			const opened = openClaudeMemory(this.#ask.memoryKey, id, packed);
+			if (!opened) {
+				console.error("The memory of a thread was changed on its machine, so its Claude starts without it");
+				return undefined;
+			}
+			const memory = await unpackClaudeMemory(opened);
 			if (!memory) return undefined;
 			const folder = join(this.#folder, "projects", project);
 			await mkdir(folder, { recursive: true, mode: 0o700 });
@@ -275,8 +334,9 @@ export class ClaudeThreadMemory {
 				const print = createHash("sha256").update(id).update(tasks).update(text).digest("hex");
 				if (print === this.#stored) return true;
 				const packed = await packClaudeMemory(text, JSON.parse(tasks) as Record<string, string>);
-				if (packed.byteLength > CLAUDE_MEMORY_MAX_PACKED_BYTES) return false;
-				await within(signal, SAVE_MS, (deadline) => this.#ask.store.save(id, packed, deadline));
+				const sealed = sealClaudeMemory(this.#ask.memoryKey, id, packed);
+				if (sealed.byteLength > CLAUDE_MEMORY_MAX_PACKED_BYTES) return false;
+				await within(signal, SAVE_MS, (deadline) => this.#ask.store.save(id, sealed, deadline));
 				this.#stored = print;
 				return true;
 			} catch {
@@ -307,16 +367,15 @@ export class ClaudeThreadMemory {
 	}
 }
 
-const STORE_FOLDER = ".qorpera-thread";
 const PART_BYTES = 3 * 1024 * 1024;
 const COMMAND_MS = 30_000;
 const KEEP_DAYS = 30;
-const FOLDER = `umask 077; d="$HOME/${STORE_FOLDER}"; mkdir -p -- "$d" && [ -O "$d" ] && chmod 700 -- "$d" && printf %s "$d"`;
+const FOLDER = `umask 077; d="$HOME/${THREAD_MEMORY_FOLDER}"; mkdir -p -- "$d" && [ -O "$d" ] && chmod 700 -- "$d" && printf %s "$d"`;
 const JOIN =
 	'umask 077; cd -- "$1" || exit 4; new="$2.new-$3"; i=0; while [ "$i" -lt "$5" ]; do cat -- "$new.$i" || break; i=$((i + 1)); done > "$new"; ' +
 	'if [ "$(sha256sum < "$new" | cut -c1-64)" = "$4" ] && sync -- "$new" && mv -f -- "$new" "$2.gz"; then r=0; else r=6; fi; rm -f -- "$2".new-*; [ "$r" = 0 ] || exit "$r"; ' +
 	`find . -maxdepth 1 -type f ! -name "$2.gz" -mtime +${KEEP_DAYS} -delete; exit 0`;
-const LOAD = `f="$HOME/${STORE_FOLDER}/$1.gz"; [ -f "$f" ] && [ ! -L "$f" ] || exit 3; [ "$(stat -c %s -- "$f")" -le ${CLAUDE_MEMORY_MAX_PACKED_BYTES} ] || exit 4; exec base64 -w 0 -- "$f"`;
+const LOAD = `f="$HOME/${THREAD_MEMORY_FOLDER}/$1.gz"; [ -f "$f" ] && [ ! -L "$f" ] || exit 3; [ "$(stat -c %s -- "$f")" -le ${CLAUDE_MEMORY_MAX_PACKED_BYTES} ] || exit 4; exec base64 -w 0 -- "$f"`;
 
 type Message = Record<string, unknown>;
 

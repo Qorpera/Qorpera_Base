@@ -75,6 +75,7 @@ const turn: ThreadTurn = {
 	round: { number: 4, reason: "sent_back" },
 	left: null,
 	resumes: conversation,
+	memoryKey: "0123456789abcdef".repeat(4),
 	notesPath: `/company/code/example/desk/worktrees/${worker}/NOTES.md`,
 	things: [
 		{

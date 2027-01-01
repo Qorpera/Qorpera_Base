@@ -280,6 +280,7 @@ export interface ThreadTurn {
 	readonly round: { readonly number: number; readonly reason: ThreadRoundReason };
 	readonly left: ThreadLeaves | null;
 	readonly resumes: string | null;
+	readonly memoryKey: string;
 	readonly notesPath: string;
 	readonly things: readonly ThreadThing[];
 	readonly handIns: readonly ThreadHandInBrief[];
@@ -423,6 +424,9 @@ export interface ThreadChange {
 	readonly state?: Exclude<ThreadState, "back">;
 }
 
+export const THREAD_MEMORY_KEY = /^[0-9a-f]{64}$/;
+export const THREAD_MEMORY_FOLDER = ".qorpera-thread";
+
 export interface ThreadMemoryStore {
 	load(conversationId: string, signal: AbortSignal): Promise<Uint8Array | null>;
 	save(conversationId: string, memory: Uint8Array, signal: AbortSignal): Promise<void>;
@@ -431,6 +435,7 @@ export interface ThreadMemoryStore {
 export interface ThreadBoxAsk {
 	readonly resumes: string | null;
 	readonly whenForgotten: string;
+	readonly memoryKey: string;
 	readonly store: ThreadMemoryStore;
 	readonly saveEveryMs: number;
 }
@@ -663,6 +668,7 @@ export const THREAD_PROMISES = {
 		"A thread that is paused is paused by a person; one that is stopped cannot work, and nowWhy says what stands in its way; one that is stopping was paused or ended while a round was open, until that round has closed. From the moment a thread is stopping, qorpera_thread_hands_in is refused with ended.",
 		"While a thread is paused its hand-ins are checked and its strangers wait until it is at work again. When it has ended, what waits for a yes can still get one, what was open is dropped with a word, and its worker is given to the nightly care, in every repository where it ever had a checkout, only when nothing of it waits any more.",
 		"resumes is set while a piece is open, after an answer and after a round that was stopped or cut off; with carries always, in every round that left a conversation. Otherwise it is null.",
+		"memoryKey is 32 random bytes as 64 hex digits, made with the thread and the same in all its rounds. qorpera_thread_turn alone gives it out: no page, no log, no other call.",
 		"A thread belongs to the member whose plan pays for it, and only that member writes in it. Everybody who may read the company reads. Who may say yes to a hand-in is the rule of its thing, and mayDecide tells it.",
 		"People start, change and end threads. qorpera_change_thread serves the payer; an owner of the company may also pause and end. A run reads threads and tells them something with qorpera_company_threads, and nothing more.",
 		"A stranger who looks at what was found false hears which part was doubted. Without a thing it looks in the one the sentence was handed in for, otherwise in the one of the last hand-in of the thread.",
@@ -673,11 +679,13 @@ export const THREAD_PROMISES = {
 		"interrupt ends the step Claude is in, at once, and resolves when Claude has stopped. Words it had not taken in are rejected. The process stays up, and what was done so far is in the memory.",
 		"The process stays up after a result and waits for words until finish or close is called.",
 		"Memory is saved every saveEveryMs while the process lives, when saveMemory is called and before close resolves. It holds no login.",
-		"When the memory asked for is gone or unreadable, Claude starts with an empty head on whenForgotten instead of the prompt, and resumed is false. That is never an error.",
+		"Memory lies in THREAD_MEMORY_FOLDER of the worker's home on its coding machine, sealed with memoryKey, which never goes there. The nightly care removes that folder when the worker of an ended thread is given to it.",
+		"When the memory asked for is gone, unreadable or changed on its machine, Claude starts with an empty head on whenForgotten instead of the prompt, and resumed is false. That is never an error.",
 		"attachReviewer hands over the reviewer that judges mail, as the conversation box does, and the shell is not reviewed for it.",
 	],
 	turn: [
 		"qorpera_thread_turn is called before the model starts, and qorpera_thread_leaves once, before the turn is submitted.",
+		"memoryKey goes from qorpera_thread_turn to the box and nowhere else, least of all into the prompt.",
 		"p_heard_to is the highest word Claude has taken in, with every word before it.",
 		"After a stop Claude is interrupted, its memory saved, its process closed, qorpera_thread_leaves called with stopped and the turn submitted, all within stopMs. Nothing is handed in after a stop.",
 		"When the round has left already, no model is started: the turn is only submitted.",

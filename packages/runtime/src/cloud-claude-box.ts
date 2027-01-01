@@ -22,6 +22,7 @@ import {
 	CLAUDE_BOX_LIBRARIES,
 	CLAUDE_BOX_SETPRIV,
 	claudeBoxHostProblem,
+	THREAD_MEMORY_KEY,
 	type ThreadBoxAsk,
 	type ThreadBoxTalk,
 } from "@qorpera/contracts";
@@ -1982,6 +1983,8 @@ async function startBox(
 		)
 	)
 		throw new Error("Invalid thread prompt");
+	if (options.thread && !THREAD_MEMORY_KEY.test(options.thread.memoryKey))
+		throw new Error("Invalid thread memory key");
 	if (options.review && options.attachReviewer) throw new Error("One reviewer judges a run");
 	const { folders, cwd } = resolveBoxFoldersAndCwd(options.homeFolders, options.cwd);
 	const guardTools = normalizeSubagentGuardTools(options.subagentGuardTools);
@@ -2379,6 +2382,7 @@ async function startBox(
 			const talking = new ClaudeThreadTalk({
 				stdin,
 				kill,
+				resumed,
 				recorded: (id, row, ended) => memory.recorded(id, row, ended),
 				onTaken: () => void memory.save(talking.conversationId, signal, talking.lastRow),
 			});
