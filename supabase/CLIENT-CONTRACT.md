@@ -2849,6 +2849,15 @@ Five calls for signed-in members of the company; the shapes are `ThreadsPage`, `
   `behind` and `after` stay open for the next version, so a page says so beside the yes.
 - `qorpera_withdraw_wish(p_thread_id, p_wish)`: whoever wrote it takes it back, where `mayWithdraw` is true. `p_wish` is its `wish`, and the answer is the line that says so, with
   `withdraws`. The same again answers the same. `42501` for somebody else's, `55000` when a yes or a no has answered it. The agent reads the line in its next round and is not woken for it.
+- `qorpera_read_agreements(p_profile_id)` (`20261001530000`): what somebody here has to do for somebody outside, as an agent arranged it. `standing` by time, those without a day last, and the
+  last twenty `past`. Everybody who may read the company reads it; `needsYou` counts for the caller, and so do `agreementsNeedYou` on `qorpera_read_threads`, `needsYou` of a thread and the
+  kind `agreement` in `needs` of `qorpera_read_company_sessions`. `state`: `waits`, nobody has answered; `cannot`, somebody can't and nobody else has taken it; `taken`; `moved`, it changed after
+  somebody took it, `before` is what they saw and it is not taken until they have seen it again; `cancelled`, called off, until who took it has seen that; `done`, `fell_through`. `what`, `said`
+  and the rest are the agent's words; only `takenBy` says that a member has agreed. `waitsFor` is the one member it waits for, null for whoever can. `loud`: nobody has taken it and it is a day
+  away or less. `nobodyAnswers`: those outside wait for word, its thread can not write to them, and for two hours neither the check-in nor a member has. `mails`: whether people here are told by mail as well.
+- `qorpera_answer_agreement(p_agreement_id, p_version, p_answer, p_says)`: `seen`, `cannot` (with a word if they like), `done`, `fell_through`, as far as `mayAnswer` has them. `p_version` is the
+  version that was shown: `55000` with the detail `changed` when there is a newer one, `taken` when somebody was first, `over` when it has ended; `42501` when it waits for somebody else. The
+  answer is the agreement as it stands then.
 - A page hears changes on the live topic `threads`. `qorpera_read_company_sessions` lists no hand-ins: a thread at work is one row, and so is a stranger.
 
 ### The company as its sessions (20261001523500_company_as_sessions)

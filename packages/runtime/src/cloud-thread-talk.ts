@@ -48,6 +48,7 @@ const OWN_TOOLS: Readonly<Record<string, string>> = {
 	tell_thread: "Writes to another thread",
 	send_mail: "Writes a letter",
 	found_false: "Writes down what is not so",
+	agreement: "Arranges something for somebody here",
 	my_goal: "Thinks about its goal",
 	company_search: "Searches the company",
 };

@@ -175,6 +175,23 @@ declare v jsonb := pg_temp.tl_race('again', pg_temp.tl_leaves(), 'other', pg_tem
 begin
 	perform pg_temp.base_assert(v -> 'waited' = 'true' and v ->> 'error' like '%speak to all of them%' and not exists (select 1 from public.qorpera_thread_standing_words where says = 'Said too late.'), '5: a word that waits for a removal is not said any more: ' || v::text);
 end $$;
+select pg_temp.tl_olga();
+insert into public.qorpera_agreements(profile_id, number, thread_id, what, day, at_time, zone, outside_name, said) select pg_temp.clp_company(), number, (pg_temp.tr_thread(3)).id, 'Visit ' || number, current_date + 5, '10:00', 'UTC', 'Kim', '[{"by":"Kim","says":"Yes."}]'
+from generate_series(1, 2) as number;
+create function pg_temp.tl_seen(p_number integer) returns text language sql as $$
+	select format('public.qorpera_answer_agreement(%L, 1, ''seen'')', known.id) from public.qorpera_agreements as known where known.profile_id = pg_temp.clp_company() and known.number = p_number
+$$;
+do $$
+declare v jsonb := pg_temp.tl_race('member', pg_temp.tl_seen(1), 'other', pg_temp.tl_seen(1));
+begin
+	perform pg_temp.base_assert(v -> 'waited' = 'true' and v #>> '{first,state}' = 'taken' and v ->> 'error' like '%has taken it already%' and (select taken_by = pg_temp.cis_dana() from public.qorpera_agreements where number = 1), '6: of two who take it at the same moment the first has it: ' || v::text);
+end $$;
+do $$
+declare v jsonb := pg_temp.tl_race('run', format('public.qorpera_thread_agrees(%L, %L)', pg_temp.tl('run 3'), jsonb_build_object('key', 'move', 'agreement', 2, 'what', 'Visit 2', 'day', to_char(current_date + 6, 'YYYY-MM-DD'), 'time', '10:00',
+	'with', '{"name":"Kim"}'::jsonb, 'said', '[{"by":"Kim","says":"A day later, please."}]'::jsonb)), 'member', pg_temp.tl_seen(2));
+begin
+	perform pg_temp.base_assert(v -> 'waited' = 'true' and v #> '{first,version}' = '2' and v ->> 'error' like '%has changed since it was shown%' and (select taken_by is null from public.qorpera_agreements where number = 2), '6: nobody takes the time it had while the agent moves it: ' || v::text);
+end $$;
 do $$
 declare v_table text; v_columns text; v_expected bigint; v_count bigint; v_wrong text[] := '{}'; v_first xid := current_setting('qorpera_test.tl_first_xid')::xid;
 begin
