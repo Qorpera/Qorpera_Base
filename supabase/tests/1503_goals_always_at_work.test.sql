@@ -307,6 +307,7 @@ do $$
 declare v_run jsonb; v_post public.qorpera_wake_occurrences; v_state text; v_talk jsonb;
 begin
 	v_run := pg_temp.ga_check_in();
+	update public.qorpera_fill_places_companies set goals_from = null;
 	perform pg_temp.ga_pass();
 	perform pg_temp.base_assert((select status from public.qorpera_runner_jobs where id = (v_run ->> 'jobId')::uuid) = 'leased', '8: a check-in is at work');
 	v_state := pg_temp.clp_post(pg_temp.cis_agent(), 'Stop and listen', pg_temp.cis_dana());
@@ -315,7 +316,7 @@ begin
 	perform pg_temp.base_materialize();
 	perform pg_temp.base_assert((pg_temp.clp_run(v_post.id)).id is null, '8: and would wait for it');
 	perform pg_temp.ga_pass();
-	perform pg_temp.base_assert((select status from public.qorpera_runner_jobs where id = (v_run ->> 'jobId')::uuid) = 'cancelled', '8: but the check-in makes way');
+	perform pg_temp.base_assert((select status from public.qorpera_runner_jobs where id = (v_run ->> 'jobId')::uuid) = 'cancelled', '8: but the check-in makes way, also where places are filled without goals');
 	v_talk := pg_temp.cwf_go(v_post);
 	perform pg_temp.base_assert((pg_temp.cwf_run(v_talk)).session_id = (select session_id from public.qorpera_execution_runs where id = (v_run ->> 'runId')::uuid), '8: and the answer comes in the same conversation');
 	perform pg_temp.base_assert((pg_temp.ga_pulse()).next_run_at between clock_timestamp() + interval '9 minutes' and clock_timestamp() + interval '11 minutes', '8: the check-in comes again after');

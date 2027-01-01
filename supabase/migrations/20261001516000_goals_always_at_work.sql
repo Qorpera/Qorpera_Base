@@ -362,7 +362,6 @@ declare
 	v_binding uuid;
 	v_state text;
 begin
-	perform public.qorpera_goals_make_way(p_profile_id, p_at);
 	for v_goal in select goal.id, goal.says, goal.works_in, automation.id as automation_id, left(btrim(automation.prompt), 300) as prompt,
 			surface.id as surface_id
 		from public.qorpera_goals as goal left join public.qorpera_surface_automations as automation on automation.id = goal.automation_id
@@ -427,14 +426,15 @@ end $$;
 
 create function public.qorpera_goals_pass(p_at timestamptz)
 returns void language plpgsql security definer set search_path = '' as $$
-declare v_profile uuid;
+declare v_profile uuid; v_goals boolean;
 begin
-	for v_profile in select company.profile_id from public.qorpera_fill_places_companies as company
-		where company.goals_from is not null order by company.profile_id loop
+	for v_profile, v_goals in select company.profile_id, company.goals_from is not null from public.qorpera_fill_places_companies as company
+		order by company.profile_id loop
 		continue when not public.qorpera_fill_places_lock(v_profile);
 		-- WHY: this runs in the pass that starts every company's work, so one company's fault must not stop the others.
 		begin
-			perform public.qorpera_goals_company_pass(v_profile, p_at);
+			perform public.qorpera_goals_make_way(v_profile, p_at);
+			if v_goals then perform public.qorpera_goals_company_pass(v_profile, p_at); end if;
 		exception when others then
 			raise warning 'The goals of company % were not looked at: % (%)', v_profile, sqlerrm, sqlstate;
 		end;

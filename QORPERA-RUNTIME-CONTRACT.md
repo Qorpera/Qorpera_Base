@@ -3030,7 +3030,8 @@ Migration `20261001005000`. Off for every company until an operator sets
 6. **The Co-Founder** comes when something changed, at least ten minutes after its last
    check-in began, and at least every four hours. It gets the first free place.
 7. **A member's message ends a running check-in** in the same conversation, and the check-in
-   comes again ten minutes later. What a member asked for is never cut off.
+   comes again ten minutes later. What a member asked for is never cut off. This holds in every
+   company whose free places are filled, also without goals.
 8. **Mail.** The first email to an address that has not written to the company waits for a
    member's yes, whatever the reviewer finds.
 
