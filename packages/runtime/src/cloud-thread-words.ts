@@ -1,4 +1,10 @@
-import type { ThreadAgreement, ThreadHandInBrief, ThreadSecretNotReleased, ThreadWord } from "@qorpera/contracts";
+import type {
+	ThreadAgreement,
+	ThreadHandInBrief,
+	ThreadSecretNotReleased,
+	ThreadSentLetterState,
+	ThreadWord,
+} from "@qorpera/contracts";
 import { CLOUD_AGENT_VISION_PATH } from "./cloud-agent-head.ts";
 import type { ThreadTurnRead } from "./cloud-thread-calls.ts";
 
@@ -545,11 +551,25 @@ function wishLine(turn: ThreadTurnRead, wish: ThreadTurnRead["wishes"][number], 
 	return `- Wish ${wish.wish}, ${thing}, ${oneLine(wish.by)}, ${threadTime(wish.at)}: ${inQuotes(cut)}${rest} ${wishStands(wish)}`;
 }
 
-const SENT_TITLE = "Letters you have sent";
+const SENT_TITLE = "Letters that went out for you, or wait to";
+
+const LETTER_STANDS: Readonly<Record<ThreadSentLetterState, string>> = {
+	waits: "It waits for a yes here and has not gone out. Do not write it again.",
+	allowed: "It has its yes and has not gone out yet. Do not write it again.",
+	on_its_way: "It is on its way.",
+	sent: "It went out.",
+	maybe_sent:
+		"Nobody knows whether it arrived. Do not write it again: ask with `ask_member` whether somebody here can find out.",
+	not_sent: "It did not go out, so they have heard nothing of it.",
+};
 
 function sent(turn: ThreadTurnRead): string[] {
-	return turn.sentLetters.map(
-		({ at, to, subject }) => `- ${threadTime(at)}, to ${to.map(oneLine).join(", ")}: ${inQuotes(subject)}`,
+	return turn.sentLetters.map(({ at, to, subject, state, wordsBy }) =>
+		[
+			`- ${threadTime(at)}, to ${to.map(oneLine).join(", ")}: ${inQuotes(subject)}`,
+			...(wordsBy ? [`${oneLine(wordsBy)} changed its words.`] : []),
+			...(state ? [LETTER_STANDS[state]] : []),
+		].join(" "),
 	);
 }
 

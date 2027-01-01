@@ -13,6 +13,7 @@ import {
 	THREAD_MEMORY_KEY,
 	THREAD_REFUSALS,
 	THREAD_ROUND_REASONS,
+	THREAD_SENT_LETTER_STATES,
 	THREAD_WISH_ANSWERS,
 	type ThreadAgreement,
 	type ThreadAgreementAnswer,
@@ -235,6 +236,10 @@ export function parseThreadTurn(
 				at: text(letter.at, `${label}.at`, 64),
 				to: list(letter.to, `${label}.to`, 100).map((to) => text(to, `${label}.to`, 320)),
 				subject: text(letter.subject, `${label}.subject`, 1_000),
+				...(letter.state === undefined
+					? {}
+					: { state: oneOf(letter.state, THREAD_SENT_LETTER_STATES, `${label}.state`) }),
+				...(letter.wordsBy === undefined ? {} : { wordsBy: text(letter.wordsBy, `${label}.wordsBy`, 200) }),
 			};
 		}),
 		letters: list(turn.letters, "turn.letters", 50).map((item, at) => {

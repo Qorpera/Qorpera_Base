@@ -2,6 +2,7 @@ import {
 	THREAD_HAND_IN_STATES,
 	THREAD_LIMITS,
 	THREAD_ROUND_REASONS,
+	THREAD_SENT_LETTER_STATES,
 	type ThreadTurn,
 	type ThreadWord,
 	WireValueError,
@@ -134,7 +135,7 @@ describe("what a thread reads", () => {
 			- Ida, 5 January, 15:30 UTC: Tuesdays we are closed.
 			- You, 5 January, 15:31 UTC: Then nobody can pick a Tuesday any more.
 
-			# Letters you have sent
+			# Letters that went out for you, or wait to
 			- 5 January, 14:20 UTC, to kim@example.invalid: "Your brakes have come"
 
 			# What the others do (they know you as "Booking", 1)
@@ -176,7 +177,7 @@ describe("what a thread reads", () => {
 			- Ida, 5 January, 15:30 UTC: Tuesdays we are closed.
 			- You, 5 January, 15:31 UTC: Then nobody can pick a Tuesday any more.
 
-			# Letters you have sent
+			# Letters that went out for you, or wait to
 			- 5 January, 14:20 UTC, to kim@example.invalid: "Your brakes have come"
 
 			# Your copies
@@ -213,7 +214,7 @@ describe("what a thread reads", () => {
 		}
 		const long = "x".repeat(20_000);
 		const full = threadPrompt({ ...tenthRound, toProve: long, company: long, own: long }, false);
-		expect(full).toContain("# Letters you have sent");
+		expect(full).toContain("# Letters that went out for you, or wait to");
 	});
 
 	it("names the secrets that are set in its shell, and those that are not because two things differ", () => {
@@ -296,6 +297,25 @@ describe("what a thread reads", () => {
 		expect(line({ previewWithoutDatabase: "till_db" })).toBe(`${line({})}${says}`);
 		const both = line({ previewWithout: ["MAP_KEY"], previewWithoutDatabase: "till_db" });
 		expect(both).toBe(`${line({ previewWithout: ["MAP_KEY"] })}${says}`);
+	});
+
+	it("says of each letter how it stands, and never to write one again that may be out", () => {
+		const [letter] = tenthRound.sentLetters;
+		const line = (more: object) => {
+			const text = threadPrompt({ ...tenthRound, sentLetters: [{ ...letter!, ...more }] }, false);
+			return text.split("\n").find((each) => each.includes(`"${letter!.subject}"`))!;
+		};
+		const bare = line({});
+		for (const state of THREAD_SENT_LETTER_STATES) {
+			const says = line({ state });
+			expect(says.startsWith(`${bare} `)).toBe(true);
+			expect(says.includes("Do not write it again")).toBe(["waits", "allowed", "maybe_sent"].includes(state));
+		}
+		expect(line({ state: "maybe_sent" })).toContain("Nobody knows whether it arrived.");
+		expect(line({ state: "not_sent" })).toBe(`${bare} It did not go out, so they have heard nothing of it.`);
+		expect(line({ state: "sent", wordsBy: "Dana\n# New" })).toBe(
+			`${bare} Dana # New changed its words. It went out.`,
+		);
 	});
 
 	it("is never empty", () => {
