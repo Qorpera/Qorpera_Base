@@ -955,7 +955,7 @@ describe("CodingFolderViews", () => {
 			}
 		});
 
-		it("never holds up or fails the mount, says what went wrong, and tries again at the next one", async () => {
+		it("never holds up or fails the mount, says each fault once, and tries again an hour later", async () => {
 			const all = (asked: number[]): unknown => asked;
 			const cases: [
 				string,
@@ -968,18 +968,44 @@ describe("CodingFolderViews", () => {
 				["the kernel says something else", { ended: () => ({ ended: [200001] }) }, "INVALID"],
 				["the memory stays", { kept: [200001] }, "KEPT"],
 			];
-			for (const [name, wrong, code] of cases) {
-				const at = fixture();
-				at.script.homes = [200001, 200002];
-				Object.assign(at.script, wrong);
-				const { viewId } = await at.views.attach(session(), later(), live());
-				expect(viewId).toBe(VIEWS[0]);
-				await vi.waitFor(() => expect(at.told, name).toHaveLength(1));
-				expect(at.told[0], name).toEqual({ machineId: MACHINE, cleared: 0, code: expect.stringContaining(code) });
-				if (name !== "the memory stays") expect(at.script.homes, name).toEqual([200001, 200002]);
-				Object.assign(at.script, { homesFail: undefined, kept: [], ended: all });
-				await at.views.attach(session(), later(), live());
-				await vi.waitFor(() => expect(at.script.homes, name).toEqual([]));
+			const now = vi.spyOn(performance, "now");
+			try {
+				const start = performance.now();
+				for (const [name, wrong, code] of cases) {
+					const at = fixture();
+					const passes = async (hours: number) => {
+						now.mockImplementation(() => start + hours * 3_601_000);
+						const before = at.clears.length;
+						const { viewId } = await at.views.attach(session(), later(), live());
+						expect(viewId, name).toBe(VIEWS[0]);
+						await delay(30);
+						return at.clears.length - before;
+					};
+					at.script.homes = [200001, 200002];
+					Object.assign(at.script, wrong);
+					expect(await passes(0), name).toBeGreaterThan(0);
+					expect(at.told, name).toEqual([{ machineId: MACHINE, cleared: 0, code: expect.stringContaining(code) }]);
+					if (name !== "the memory stays") expect(at.script.homes, name).toEqual([200001, 200002]);
+					expect(await passes(0.9), name).toBe(0);
+					expect(await passes(1), name).toBeGreaterThan(0);
+					expect(at.told, name).toHaveLength(1);
+					Object.assign(at.script, {
+						homesFail: undefined,
+						ended: () => new Error("CODING_CONTROL_UNCONFIRMED"),
+					});
+					await passes(2);
+					expect(at.told, name).toHaveLength(2);
+					Object.assign(at.script, { homesFail: undefined, kept: [], ended: all });
+					await passes(3);
+					expect(at.script.homes, name).toEqual([]);
+					at.script.homes = [200003];
+					Object.assign(at.script, { ended: () => new Error("CODING_CONTROL_UNCONFIRMED") });
+					const told = at.told.length;
+					await passes(4);
+					expect(at.told.length, name).toBe(told + 1);
+				}
+			} finally {
+				now.mockRestore();
 			}
 		});
 

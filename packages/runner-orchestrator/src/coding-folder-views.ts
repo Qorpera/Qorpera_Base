@@ -169,6 +169,7 @@ export class CodingFolderViews {
 	readonly #assert: (signal: AbortSignal) => Promise<void>;
 	readonly #onThreadHomes: (cleared: CodingThreadHomesCleared) => void;
 	readonly #threadHomesSeen = new Map<string, { readonly bootId: string; readonly at: number }>();
+	readonly #threadHomesFault = new Map<string, string>();
 	readonly #verifiedBoots = new Map<string, string>();
 	readonly #byWorker = new Map<string, HeldView>();
 	readonly #byMachine = new Map<string, Set<string>>();
@@ -426,15 +427,17 @@ export class CodingFolderViews {
 		const { bootId } = session;
 		const seen = this.#threadHomesSeen.get(machineId);
 		if (seen?.bootId === bootId && performance.now() - seen.at < THREAD_HOMES_EVERY_MS) return;
-		const now = { bootId, at: performance.now() };
-		this.#threadHomesSeen.set(machineId, now);
+		this.#threadHomesSeen.set(machineId, { bootId, at: performance.now() });
 		void this.#forgetEndedThreads(session).then(
 			(cleared) => {
+				this.#threadHomesFault.delete(machineId);
 				if (cleared > 0) this.#onThreadHomes({ machineId, cleared });
 			},
 			(error: unknown) => {
-				if (this.#threadHomesSeen.get(machineId) === now) this.#threadHomesSeen.delete(machineId);
-				this.#onThreadHomes({ machineId, cleared: 0, code: errorCodeOf(error) });
+				const code = errorCodeOf(error);
+				if (this.#threadHomesFault.get(machineId) === code) return;
+				this.#threadHomesFault.set(machineId, code);
+				this.#onThreadHomes({ machineId, cleared: 0, code });
 			},
 		);
 	}

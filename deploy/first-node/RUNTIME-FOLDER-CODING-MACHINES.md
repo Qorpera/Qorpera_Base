@@ -252,7 +252,7 @@ ends when the machine is removed or rebuilt). A session's home stays on the mach
 exception: the memory of an agent thread (`.qorpera-thread` in the home of its worker). After a mount, at most once an
 hour and again after every start of the machine, `coding-folder-views.ts` asks the guest agent which homes hold one
 (`thread-homes`), asks the kernel which of those belong to a thread that has ended, with its last round closed and nothing
-of it waiting for a yes (`qorpera_code_care_thread_homes`), and has the agent remove that folder in exactly those homes. The mount does not wait for it, and a pass that fails is tried again at the next mount. Package
+of it waiting for a yes (`qorpera_code_care_thread_homes`), and has the agent remove that folder in exactly those homes. The mount does not wait for it, and a pass that fails is tried again an hour later; each fault of a machine is logged once. Package
 downloads remain shared across sessions via
 `/var/cache/qorpera-packages`, while caches built outside a session's own worktree are no longer shared across sibling
 sessions. Each unit of the session gets `/company` bound to that
