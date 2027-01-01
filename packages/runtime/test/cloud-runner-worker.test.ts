@@ -343,12 +343,16 @@ describe("ephemeral cloud runner worker", () => {
 			renewalsOpenAtHeartbeat.push(openRenewals);
 			return heartbeat();
 		});
-		const executeJob = vi.fn(
-			async () =>
-				new Promise<CloudRunnerExecutionResult>((resolveExecution) => {
-					setTimeout(() => resolveExecution(successfulExecution()), 60);
-				}),
-		);
+		const executeJob = vi.fn(async () => {
+			await vi.waitFor(
+				() => {
+					expect(service.requests.filter((request) => request.action === "renew").length).toBeGreaterThanOrEqual(2);
+					expect(renewalsOpenAtHeartbeat.length).toBeGreaterThan(0);
+				},
+				{ timeout: 5_000 },
+			);
+			return successfulExecution();
+		});
 
 		await worker(runner, executeJob, { leaseRenewalMs: 10, heartbeatMs: 20 }).runNext(assignment);
 
