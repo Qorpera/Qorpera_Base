@@ -756,12 +756,28 @@ begin
 		join public.qorpera_surfaces as surface on surface.id = hand_in.surface_id where thread.worker_id = v_session.worker_id));
 end $$;
 
+-- WHY: the executor reads at most twenty ends. What comes after them joins the newest and keeps the titles it takes in, so that the ends cover every commit and nobody lets
+-- something come back unnamed.
+create function public.qorpera_thread_holds(p_held jsonb, p_part jsonb)
+returns jsonb language sql immutable set search_path = '' as $$
+	select case when last.again or last.full then p_held - -1 else p_held end || (p_part || jsonb_build_object('alone', p_part -> 'title', 'with', joined.titles)
+		|| case when jsonb_array_length(joined.titles) > 0 then jsonb_build_object('title', left(left(p_part ->> 'title', 70) || ' and ' || jsonb_array_length(joined.titles) || ' more: '
+			|| (select string_agg('"' || left(title.value, 40) || '"', ', ' order by title.place) from jsonb_array_elements_text(joined.titles) with ordinality as title(value, place)), 160)) else '{}' end)
+	from (select p_held -> -1 as part, coalesce(public.qorpera_same_words(p_held -> -1 ->> 'says', p_part ->> 'says'), false) as again, jsonb_array_length(p_held) >= 20 as full) as last
+	cross join lateral (select case when last.again then last.part -> 'with' when last.full then (last.part -> 'with') || (last.part -> 'alone') else '[]' end as titles) as joined
+$$;
+
+create function public.qorpera_thread_held_count(p_held jsonb)
+returns integer language sql immutable set search_path = '' as $$
+	select coalesce(sum(1 + jsonb_array_length(part.value -> 'with')), 0)::integer from jsonb_array_elements(p_held) as part(value)
+$$;
+
 create function public.qorpera_thread_bundle(p_hand_in public.qorpera_thread_hand_ins, p_base text)
 returns text language sql stable security definer set search_path = '' as $$
-	select case when count(*) < 2 then '' else ' It held ' || count(*) || ' things a stranger had seen come true. Refused, and not to be brought back: '
+	select case when count(*) < 2 then '' else ' It held ' || public.qorpera_thread_held_count(p_hand_in.held) || ' things a stranger had seen come true. Refused, and not to be brought back: '
 		|| coalesce(string_agg('"' || part.title || '"', ', ' order by part.place) filter (where not part.back), 'none') || '.'
 		|| coalesce(' These may come back: ' || string_agg(format('"%s" (git cherry-pick %s..%s)', part.title, left(part.before, 12), left(part.sha, 12)), ', ' order by part.place) filter (where part.back) || '.', '') end
-	from (select held.place, left(held.value ->> 'title', 100) as title, held.value ->> 'headSha' as sha, held.value ->> 'headSha' = any (p_hand_in.back) as back,
+	from (select held.place, left(held.value ->> 'title', 160) as title, held.value ->> 'headSha' as sha, held.value ->> 'headSha' = any (p_hand_in.back) as back,
 			coalesce(lag(held.value ->> 'headSha') over (order by held.place), p_base) as before
 		from jsonb_array_elements(p_hand_in.held) with ordinality as held(value, place)) as part
 $$;
@@ -825,9 +841,8 @@ begin
 	elsif v_state = 'dropped' then v_news := nullif(btrim(coalesce(v_change.discard_reason, v_session.discard_reason)), '');
 	end if;
 	if v_state = 'waiting' and v_hand_in.state <> 'landing' then
-		-- WHY: the executor reads at most twenty ends. What comes after them joins the newest, so that the ends still cover every commit.
-		update public.qorpera_thread_hand_ins set held = case when public.qorpera_same_words(held -> -1 ->> 'says', v_hand_in.says) or jsonb_array_length(held) >= 20 then held - -1 else held end
-			|| jsonb_build_object('title', v_hand_in.title, 'says', v_hand_in.says, 'headSha', v_hand_in.head_sha, 'at', clock_timestamp()) where id = v_hand_in.id;
+		update public.qorpera_thread_hand_ins set held = public.qorpera_thread_holds(held, jsonb_build_object('title', v_hand_in.title, 'says', v_hand_in.says, 'headSha', v_hand_in.head_sha, 'at', clock_timestamp()))
+		where id = v_hand_in.id;
 	end if;
 	if v_state in ('trying', 'landing') then
 		update public.qorpera_thread_hand_ins set state = v_state, changed_at = clock_timestamp(), told_at = clock_timestamp() where id = v_hand_in.id;
@@ -1067,13 +1082,15 @@ begin
 	v_since := public.qorpera_thread_since(v_thread);
 	v_moved := public.qorpera_thread_moved(v_thread, v_since, p_at);
 	v_ended := case when cardinality(v_moved) > 0 then 'moved'
+		when v_round.leaves -> 'began' = 'false' then 'failed'
 		when v_round.stopped then 'stopped'
 		when v_turn.outcome ->> 'state' in ('failed', 'cancelled') then case when v_thread.state in ('paused', 'ended') then 'stopped' else 'failed' end
 		when exists (select 1 from public.qorpera_thread_entries as question where question.thread_id = v_thread.id
 			and question.ask_id = public.qorpera_thread_open_question(v_thread.id) and question.round = v_round.number) then 'passed_on'
 		else 'nothing' end;
 	v_limit := v_ended = 'failed' and public.qorpera_coding_turn_usage_limit(v_turn.occurrence_id) ? 'usageLimit';
-	v_broke := case when v_limit then 'The Claude plan that pays reached its limit in the middle of it. It goes on when there is room again.' else nullif(btrim(v_turn.outcome ->> 'summary'), '') end;
+	v_broke := case when v_limit then 'The Claude plan that pays reached its limit in the middle of it. It goes on when there is room again.'
+		when v_round.leaves -> 'began' = 'false' then 'It was given up after it had begun.' else nullif(btrim(v_turn.outcome ->> 'summary'), '') end;
 	select round.* into v_last from public.qorpera_thread_rounds as round
 	where round.thread_id = v_thread.id and round.number < v_round.number and round.ended_as not in ('failed', 'stopped') order by round.number desc limit 1;
 	-- WHY: a round a person asked for, and one cut short for a person, say nothing about the goal; mending what came back is one piece with the round that made it.
@@ -1096,7 +1113,7 @@ begin
 	where id = v_round.id;
 	if v_ended = 'failed' then
 		-- WHY: a plan that runs out says nothing about the thread, and five of its limits must not take the thread back.
-		update public.qorpera_threads set failed = case when v_limit then failed else failed + 1 end, rests_until = case when not v_limit then p_at + public.qorpera_thread_rest(failed + 1) end, doing = null,
+		update public.qorpera_threads set not_begun = 0, failed = case when v_limit then failed else failed + 1 end, rests_until = case when not v_limit then p_at + public.qorpera_thread_rest(failed + 1) end, doing = null,
 			trouble = left(coalesce(v_broke, 'The last round broke off.'), 300), trouble_at = p_at where id = v_thread.id;
 		if not v_limit and v_thread.failed + 1 >= 5 then
 			perform public.qorpera_thread_goes_back(v_thread.id, 'Five rounds in a row broke off.' || coalesce(' The last one: '
@@ -1111,7 +1128,7 @@ begin
 		update public.qorpera_thread_rounds set ended_as = 'nothing' where id = v_last.id;
 		v_empty := v_empty + 1;
 	end if;
-	update public.qorpera_threads set empty = v_empty, waited = v_waited, failed = 0, trouble = null, trouble_at = null, doing = null,
+	update public.qorpera_threads set empty = v_empty, waited = v_waited, not_begun = 0, failed = 0, trouble = null, trouble_at = null, doing = null,
 		stood_still = stood_still and not (v_ended = 'moved' and v_moved <> '{false}'),
 		rests_until = case when v_waits and v_waited >= 3 then 'infinity' when v_waits then p_at + public.qorpera_thread_rest(v_waited)
 			when v_empty > v_thread.empty then p_at + public.qorpera_thread_rest(v_empty) end
@@ -1139,6 +1156,12 @@ declare
 begin
 	select round.* into v_round from public.qorpera_thread_rounds as round where round.thread_id = v_thread.id order by round.number desc limit 1;
 	if v_round.leaves is not null or v_round.ended_at is not null then return '{"recorded":true}'; end if;
+	-- WHY: a round that has said, asked, told, handed in or sent something had begun, whatever it says of itself.
+	if p_leaves -> 'began' = 'false' and (exists (select 1 from public.qorpera_thread_entries as entry where entry.from_thread_id = v_thread.id and entry.at >= v_round.started_at)
+		or exists (select 1 from public.qorpera_company_mail_outbox as mail where mail.run_id = (p_binding ->> 'runId')::uuid)) then
+		update public.qorpera_thread_rounds set leaves = p_leaves where id = v_round.id;
+		return '{"recorded":true}';
+	end if;
 	if p_leaves -> 'began' = 'false' then
 		update public.qorpera_thread_rounds set leaves = p_leaves, began = false, stopped = coalesce((p_leaves ->> 'stopped')::boolean, false) where id = v_round.id;
 		return '{"recorded":true}';
@@ -1167,10 +1190,12 @@ begin
 	select round.* into v_last from public.qorpera_thread_rounds as round where round.thread_id = p_thread.id and round.began order by round.number desc limit 1;
 	v_broken := p_thread.failed + p_thread.not_begun > 0 and p_thread.rests_until > p_at;
 	-- WHY: a word starts one round. Once a round has begun after it, it was offered there, and one left unheard is offered again by the rounds that come anyway.
-	v_offered := greatest(v_last.started_at, case when p_thread.not_begun > 0 then p_thread.trouble_at end, '-infinity');
+	v_offered := coalesce(v_last.started_at, '-infinity');
 	select case when bool_or(entry.answers is not null) then 'answer' when count(*) > 0 then 'words' end into reason
 	from public.qorpera_thread_entries as entry where entry.thread_id = p_thread.id and entry.seq > p_thread.heard_to and entry.wakes
-		and entry.from_kind = 'member' and entry.at > v_offered;
+		and entry.from_kind = 'member' and entry.at > v_offered
+		-- WHY: words whose round could not begin start it again, but only after the rest, or they would try without end.
+		and (p_thread.not_begun = 0 or coalesce(p_thread.rests_until, '-infinity') <= p_at or entry.at > p_thread.trouble_at);
 	by_person := reason is not null;
 	if by_person or v_broken or p_thread.state <> 'at_work' then return; end if;
 	select case when bool_or(entry.from_kind = 'platform') then 'sent_back' when count(*) > 0 then 'words' end into reason
@@ -1342,7 +1367,7 @@ begin
 	insert into public.qorpera_thread_rounds(thread_id, number, worker_id, turn, reason, by_person, resumes, resumes_from, started_at)
 	values (v_thread.id, v_number, v_worker.id, v_worker.sequence, v_thread.due, v_thread.due_by_person, v_resumes, case when v_resumes is not null then (select max(earlier.number)
 		from public.qorpera_thread_rounds as earlier where earlier.thread_id = v_thread.id and earlier.began and (earlier.asked_at is not null or earlier.leaves is not null)) end, v_now);
-	update public.qorpera_threads set worker_id = v_worker.id, due = null, due_at = null, due_binding = null, rests_until = null, doing = null, not_begun = 0, stopped_by = null where id = v_thread.id;
+	update public.qorpera_threads set worker_id = v_worker.id, due = null, due_at = null, due_binding = null, rests_until = null, doing = null, stopped_by = null where id = v_thread.id;
 	return true;
 end $$;
 
@@ -1462,7 +1487,7 @@ create function public.qorpera_thread_waits_for(p_thread_id uuid)
 returns text language sql stable security definer set search_path = '' as $$
 	select 'Waits for a yes: ' || string_agg(format('"%s"%s since %s UTC', left(piece.title, 120), case when piece.parts > 1 then ' and ' || piece.parts - 1 || ' before it' else '' end,
 		to_char(piece.since at time zone 'UTC', 'FMDD Mon HH24:MI')), '; ' order by piece.since) || '.'
-	from (select hand_in.title, jsonb_array_length(hand_in.held) as parts, coalesce((hand_in.held -> 0 ->> 'at')::timestamptz, hand_in.told_at) as since
+	from (select hand_in.title, public.qorpera_thread_held_count(hand_in.held) as parts, coalesce((hand_in.held -> 0 ->> 'at')::timestamptz, hand_in.told_at) as since
 		from public.qorpera_thread_hand_ins as hand_in where hand_in.thread_id = p_thread_id and hand_in.state = 'waiting' order by since limit 8) as piece
 $$;
 

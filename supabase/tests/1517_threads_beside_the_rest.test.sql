@@ -273,8 +273,8 @@ begin
 		perform pg_temp.tr_pass();
 	end loop;
 	v_hand_in := pg_temp.tr_hand_in('shop');
-	perform pg_temp.base_assert(v_hand_in.state = 'waiting' and jsonb_array_length(v_hand_in.held) = 20 and v_hand_in.held #>> '{18,title}' = 'Piece 19' and v_hand_in.held #>> '{19,title}' = 'Piece 25' and v_hand_in.held #>> '{19,headSha}' = v_hand_in.head_sha,
-		'7: it holds twenty, and the newest covers what came after: ' || (v_hand_in.held -> -1)::text);
+	perform pg_temp.base_assert(v_hand_in.state = 'waiting' and jsonb_array_length(v_hand_in.held) = 20 and v_hand_in.held #>> '{18,title}' = 'Piece 19' and v_hand_in.held #>> '{19,title}' = 'Piece 25 and 5 more: "Piece 20", "Piece 21", "Piece 22", "Piece 23", "Piece 24"' and v_hand_in.held #>> '{19,headSha}' = v_hand_in.head_sha,
+		'7: it holds twenty, and the newest covers what came after and names it: ' || (v_hand_in.held -> -1)::text);
 	perform pg_temp.tr_dana(format('select public.qorpera_refuse_hand_in(%L, %L, %L)', v_hand_in.id, jsonb_build_object(v_hand_in.change_id, v_hand_in.head_sha), array[v_hand_in.held #>> '{2,headSha}']));
 	v := pg_temp.tr_claims();
 	select thing.value #> '{settled,0}' into v_settled from jsonb_array_elements(v #> '{thread,things}') as thing(value) where thing.value ->> 'slug' = 'shop';
@@ -282,7 +282,40 @@ begin
 		'7: and the next claim carries no more than the executor reads: ' || coalesce(v_settled::text, 'nothing'));
 	perform pg_temp.tr_checks_out(v);
 	v := pg_temp.tr_calls(pg_temp.tr_runs(), 'qorpera_thread_turn');
-	perform pg_temp.base_assert(v -> 'words' -> -1 ->> 'says' like '%These may come back: "Piece 3" (git cherry-pick %', '7: with which the thread goes on: ' || (v -> 'words' -> -1)::text);
+	perform pg_temp.base_assert(v -> 'words' -> -1 ->> 'says' like '%It held 25 things %"Piece 25 and 5 more: "Piece 20"%These may come back: "Piece 3" (git cherry-pick %', '7: with which the thread goes on: ' || (v -> 'words' -> -1)::text);
+end $$;
+rollback to savepoint tr_ready;
+
+do $$
+declare v_binding jsonb; v_thread constant uuid := (pg_temp.tr_thread()).id; v_try integer;
+begin
+	perform pg_temp.tr_over(pg_temp.tr_starts());
+	perform pg_temp.tr_pass();
+	perform public.qorpera_thread_goes_back(v_thread, 'Three rounds moved nothing.', true, clock_timestamp());
+	perform pg_temp.tr_dana(format('select public.qorpera_write_in_thread(%L, %L, ''What did you see?'')', v_thread, extensions.gen_random_uuid()));
+	for v_try in 1 .. 2 loop
+		v_binding := pg_temp.tr_starts();
+		perform pg_temp.base_assert((pg_temp.tr_round()).by_person, '8: a person''s word begins a round in a thread that was taken back');
+		perform pg_temp.tr_over(v_binding, 'The box did not start.', '{"conversationId":null,"saved":false,"began":false}');
+		perform pg_temp.tr_pass();
+		perform pg_temp.base_assert((pg_temp.tr_thread()).due is null and (pg_temp.tr_thread()).not_begun = v_try and (pg_temp.tr_thread()).state = 'back', '8: one that never began rests first: ' || to_jsonb(pg_temp.tr_thread())::text);
+		update public.qorpera_threads set rests_until = clock_timestamp() - interval '1 second';
+	end loop;
+	perform pg_temp.tr_pass();
+	perform pg_temp.base_assert((pg_temp.tr_thread()).due = 'words', '8: and the word is not lost: ' || to_jsonb(pg_temp.tr_thread())::text);
+end $$;
+rollback to savepoint tr_ready;
+
+do $$
+declare v_binding jsonb := pg_temp.tr_starts();
+begin
+	perform pg_temp.tr_calls(v_binding, 'qorpera_thread_turn');
+	perform pg_temp.tr_hands(v_binding, 'shop', '2', 'The website shows one thing.');
+	perform pg_temp.tr_calls(v_binding, 'qorpera_thread_leaves', '{"p_heard_to":0,"p_leaves":{"conversationId":null,"resumed":false,"left":"It never began.","sign":null,"called":null,"calledWhy":null,"stopped":false,"saved":false,"began":false}}');
+	perform pg_temp.tr_breaks(v_binding);
+	perform pg_temp.tr_pass();
+	perform pg_temp.base_assert((pg_temp.tr_round()).began and (pg_temp.tr_round()).ended_as = 'failed' and (pg_temp.tr_thread()).failed = 1 and (pg_temp.tr_thread()).not_begun = 0,
+		'9: a round that handed something in had begun, whatever it says: ' || to_jsonb(pg_temp.tr_round())::text);
 end $$;
 rollback to savepoint tr_ready;
 
