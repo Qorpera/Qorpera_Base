@@ -19,7 +19,8 @@ RestartSec=10
 # the main process, which stops taking new work; child processes are not killed under a renewal.
 KillMode=mixed
 TimeoutStopSec=85
-LimitCORE=0
+LimitCORE=1
+CoredumpFilter=0
 UMask=0077
 # The socket and each operation's private Codex home live here, in memory.
 # The broker reaches the socket through this group (its unit adds

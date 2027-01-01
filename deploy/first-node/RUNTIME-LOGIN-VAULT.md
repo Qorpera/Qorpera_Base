@@ -934,8 +934,7 @@ commands wait for that renewal is a matter of the version: see "A new Claude Cod
   renewed, and its own call to the model then fails at the relay, so a renewal never spends the plan. It ends Claude
   Code as soon as the new token is saved (Claude Code waits 30 s for the sign-in server, the helper 40 s for
   Claude Code: a server that takes longer may have replaced the refresh token by then, and the login then needs a new
-  sign-in). The vault is answered `failed` after 30 s; the renewal
-  goes on without it, and the login's next check, a minute later, gets what came of it. Then it runs `claude auth status --json`
+  sign-in). Then it runs `claude auth status --json`
   (Anthropic's sign-in hosts), compares the credentials' bytes and reads `loggedIn`. A token with 5 minutes or less left that comes back
   unchanged, or a login that does not say when its token ends, is `failed`, never `unchanged`: Claude Code says
   `loggedIn: true` of a token that ended long ago, and of a renewal the sign-in server answered with an error.
@@ -1122,19 +1121,25 @@ pinned Claude Code 2.1.358 does, against a stub) and `year-key-isolated.sh` (Qor
 ## Stopping the vault or the helper
 
 Anthropic takes a refresh token once: from its answer until the database has the new login, only the helper and the vault
-hold it. A renewal begins in the last five minutes of a token and takes a few seconds, at most 40.
+hold it. A renewal begins in the last five minutes of a token and takes a few seconds, at most 40; the whole check at most 55.
 
 - **The vault** takes no new Claude renewal once it is asked to stop, and waits for those on their way until they are saved,
   at most 80 s (`CLAUDE_RENEWALS_CLOSE_MS`); a database that does not answer is tried every second. systemd kills it after
   90 s (`TimeoutStopSec`). What it gave up is in its journal: "the vault stops, and ...", with the login's id
   (`public.qorpera_claude_logins.id`).
-- **The helper** takes no new work and lets what is under way end, up to 75 s (`TimeoutStopSec=85`). A renewal goes on when
-  its vault is gone or has waited long enough. The new login stays in the helper's memory, at most a day, and whoever asks again with the old files is
-  given it, until the vault comes with the new ones. It is gone with the helper: "it stops with a renewed Claude login that no
-  vault has fetched" means that its owner has to sign in again.
+- **The helper** begins nothing new once it is asked to stop, and lets what is under way end, up to 75 s
+  (`TimeoutStopSec=85`). The vault that waits is answered when the renewal ends. A renewal also goes on when its vault is
+  gone. The new login then stays in the helper's memory, at most a day, and whoever asks again with the old files is given it,
+  also while the helper stops, until the vault comes with the new ones. A helper that stops with such a login waits for the
+  vault to fetch it, inside the same 75 s. Then it is gone: "a renewed Claude login that no vault has fetched is dropped"
+  means that its owner has to sign in again.
+- **When to replace the helper:** only when no active login is within five minutes of its token's end and none is being
+  renewed, so that nothing has to be handed over at all. A token lasts eight hours from the last renewal or the sign-in:
+  `select id, coalesce(renewed_at, created_at) + interval '8 hours' as ends, renewal_until > now() as being_renewed from
+  public.qorpera_claude_logins where status = 'active' and kind = 'plan' and valid_until is null;`
 - **Order when both are replaced:** the helper first, and the vault once the helper has stopped. The helper's stop ends the
   renewals under way and hands them to a vault that still runs. This order also holds for a vault from before this change,
-  which does not wait by itself.
+  which does not wait by itself. Such a vault waits 35 s for the helper, so a slower renewal is lost to it then.
 - **After a vault was killed**, the login's lock in the database stays for two minutes; the next check on that host then gets
   the kept login. The other vault host does not have it. It takes up only logins not checked for 20 hours or never, and
   Anthropic refuses it once; a second refusal at least two minutes later ends the login. So start the killed vault again at once.

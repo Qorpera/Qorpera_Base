@@ -1,5 +1,6 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { ClaudeLoginReader } from "@qorpera/runtime/cloud-claude-login-reader";
@@ -587,6 +588,32 @@ describe("a vault that stops", () => {
 		expect(output).toEqual([]);
 	});
 
+	it("lets a check run as long as the helper lets it, and not for ever", async () => {
+		for (const [afterMs, version] of [
+			[CLAUDE_CHECK_ENDS_MS + 5000, 2],
+			[CLAUDE_CHECK_ENDS_MS + 15_000, 1],
+		] as const) {
+			const db = database();
+			const renewer = new CloudClaudeLoginRenewer({
+				authority: db.authority,
+				checker: {
+					checkClaudeLogin: (_files, signal) =>
+						new Promise((resolve, reject) => {
+							signal.addEventListener("abort", () => reject(new Error("over")));
+							setTimeout(() => resolve({ outcome: "renewed", credentials: b64(credentials("v2")) }), afterMs);
+						}),
+				},
+				keyring: db.keyring,
+			});
+			void renewer.check(db.login.id, "poll");
+			await vi.advanceTimersByTimeAsync(0);
+			const closing = renewer.close();
+			await vi.advanceTimersByTimeAsync(afterMs);
+			expect(await settled(closing)).toBe(true);
+			expect(db.login.version).toBe(version);
+		}
+	});
+
 	it("gives up a renewal that never ends after 80 s, and says whose login that is", async () => {
 		const db = database();
 		const { renewer } = slow(db);
@@ -604,14 +631,17 @@ describe("a vault that stops", () => {
 		expect(output[0]).not.toContain(db.login.owner);
 	});
 
-	it("leaves systemd and the last save time to spare", async () => {
-		const unit = await readFile(
-			new URL("../../../deploy/cloud-secret-broker/qorpera-shared-vault.service", import.meta.url),
-			"utf8",
-		);
-		const killedAfterMs = Number(/^TimeoutStopSec=(\d+)$/m.exec(unit)?.[1]) * 1000;
-		expect(CLAUDE_RENEWALS_CLOSE_MS).toBeGreaterThanOrEqual(45_000 + 2 * 15_000);
-		expect(CLAUDE_RENEWALS_CLOSE_MS).toBeLessThanOrEqual(killedAfterMs - 10_000);
+	it("ends by itself before systemd kills it, and both units keep nothing of a crash on the disk", async () => {
+		const unit = (name: string) =>
+			readFile(new URL(`../../../deploy/cloud-secret-broker/${name}.service`, import.meta.url), "utf8");
+		const vault = await unit("qorpera-shared-vault");
+		const helper = await unit("qorpera-model-login-helper");
+		const killedAfterMs = (text: string) => Number(/^TimeoutStopSec=(\d+)$/m.exec(text)?.[1]) * 1000;
+		expect(CLAUDE_RENEWALS_CLOSE_MS).toBeGreaterThanOrEqual(CLAUDE_CHECK_ENDS_MS + 10_000 + 15_000);
+		expect(CLAUDE_RENEWALS_CLOSE_MS).toBeLessThanOrEqual(killedAfterMs(vault) - 10_000);
+		expect(CLAUDE_CHECK_ENDS_MS).toBeLessThanOrEqual(killedAfterMs(helper) - 30_000);
+		for (const text of [vault, helper])
+			expect(text.match(/^(LimitCORE|CoredumpFilter)=.*$/gm)).toEqual(["LimitCORE=1", "CoredumpFilter=0"]);
 	});
 
 	it("takes no new renewal, and gives back one the database handed out just then", async () => {
@@ -777,7 +807,7 @@ describe("a helper whose vault is gone", () => {
 	});
 	async function helper(
 		check?: (files: unknown, signal: AbortSignal) => Promise<ClaudeLoginCheck>,
-		claudeAnswerMs?: number,
+		kept: { claudeChecksKept?: number; claudeChecksKeptMs?: number } = {},
 	) {
 		const root = await mkdtemp(join(tmpdir(), "claude-kept-"));
 		const socketPath = join(root, "helper.sock");
@@ -792,7 +822,7 @@ describe("a helper whose vault is gone", () => {
 			vaultToken,
 			renewer: unused,
 			claude: { checkClaudeLogin },
-			claudeAnswerMs,
+			...kept,
 		});
 		await service.start();
 		closers.push(async () => {
@@ -809,6 +839,18 @@ describe("a helper whose vault is gone", () => {
 		};
 	}
 	const soon = () => AbortSignal.timeout(5000);
+	const pause = () => new Promise((resolve) => setTimeout(resolve, 50));
+	const open = async (work: Promise<unknown>) =>
+		(await Promise.race([work.then(() => "closed"), Promise.resolve("open")])) === "open";
+	async function leftBehind(vault: ModelLoginHelperClient, answers: unknown[], files = old) {
+		const before = answers.length;
+		const killed = new AbortController();
+		const asked = vault.checkClaudeLogin(files, killed.signal);
+		await vi.waitFor(() => expect(answers).toHaveLength(before + 1));
+		killed.abort(new Error("killed"));
+		await expect(asked).rejects.toThrow();
+		await pause();
+	}
 
 	it("ends the renewal all the same, and gives the new login to the vault that asks again", async () => {
 		const { answers, checkClaudeLogin, vault } = await helper();
@@ -858,50 +900,126 @@ describe("a helper whose vault is gone", () => {
 		expect(checkClaudeLogin).toHaveBeenCalledTimes(2);
 	});
 
-	it("answers a vault that has waited long enough, and goes on with the one renewal for its next check", async () => {
-		const { answers, checkClaudeLogin, vault } = await helper(undefined, 300);
-		expect(await vault.checkClaudeLogin(old, soon())).toEqual({ outcome: "failed" });
-		expect(checkClaudeLogin.mock.calls[0]?.[1].aborted).toBe(false);
-		const next = vault.checkClaudeLogin(old, soon());
-		await new Promise((resolve) => setTimeout(resolve, 50));
-		answers[0]?.(renewed);
-		expect(await next).toEqual(renewed);
-		expect(checkClaudeLogin).toHaveBeenCalledTimes(1);
+	it("gives the waiting vault its answer whenever the renewal ends, and not before", async () => {
+		const { answers, vault } = await helper();
+		const turns = async () => {
+			for (let turn = 0; turn < 200; turn += 1) await new Promise((resolve) => setImmediate(resolve));
+		};
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		const waits = vi.spyOn(AbortSignal, "timeout");
+		try {
+			const asked = vault.checkClaudeLogin(old, new AbortController().signal);
+			while (answers.length === 0) await turns();
+			await vi.advanceTimersByTimeAsync(CLAUDE_CHECK_ENDS_MS - 1);
+			await turns();
+			expect(await open(asked)).toBe(true);
+			answers[0]?.(renewed);
+			expect(await asked).toEqual(renewed);
+			expect(waits.mock.calls).toEqual([[CLAUDE_CHECK_ENDS_MS + 5000]]);
+		} finally {
+			waits.mockRestore();
+			vi.useRealTimers();
+		}
 	});
 
-	it("waits at its stop for a renewal whose vault got its answer already, inside the time systemd leaves it", async () => {
-		const { service, answers, vault } = await helper(undefined, 20);
-		expect(await vault.checkClaudeLogin(old, soon())).toEqual({ outcome: "failed" });
-		const closing = service.close();
-		await new Promise((resolve) => setTimeout(resolve, 50));
-		expect(await Promise.race([closing.then(() => "closed"), Promise.resolve("waiting")])).toBe("waiting");
+	it("still gives a kept login while it stops, waits for that, and begins nothing new", async () => {
+		const { service, answers, checkClaudeLogin, vault, brokers } = await helper();
+		await leftBehind(vault, answers);
 		answers[0]?.(renewed);
+		await pause();
+		const closing = service.close();
+		await pause();
+		expect(await open(closing)).toBe(true);
+		const other = { ...old, ".credentials.json": b64(credentials("other")) };
+		await expect(vault.checkClaudeLogin(other, soon())).rejects.toThrow();
+		await expect(brokers.checkClaudeLogin(old, soon())).rejects.toThrow();
+		await expect(vault.renew(JSON.stringify({ tokens: {} }), soon())).rejects.toThrow();
+		expect(await open(closing)).toBe(true);
+		expect(await vault.checkClaudeLogin(old, soon())).toEqual(renewed);
 		await closing;
-		expect(output.join("\n")).toContain("no vault has fetched");
-		const unit = await readFile(
-			new URL("../../../deploy/cloud-secret-broker/qorpera-model-login-helper.service", import.meta.url),
-			"utf8",
-		);
-		expect(CLAUDE_CHECK_ENDS_MS + 10_000).toBeLessThanOrEqual(
-			Number(/^TimeoutStopSec=(\d+)$/m.exec(unit)?.[1]) * 1000,
-		);
+		expect(checkClaudeLogin).toHaveBeenCalledTimes(1);
+		expect(output).toEqual([]);
 	});
 
-	it("waits at its own stop for a renewal nobody listens to, and says so when nobody fetched it", async () => {
-		const { service, answers, vault } = await helper();
-		const killed = new AbortController();
-		const asked = vault.checkClaudeLogin(old, killed.signal);
-		await vi.waitFor(() => expect(answers).toHaveLength(1));
-		killed.abort(new Error("killed"));
-		await expect(asked).rejects.toThrow();
-		await new Promise((resolve) => setTimeout(resolve, 50));
+	it("gives a renewal that is still under way while it stops to the vault that asks again", async () => {
+		const { service, answers, checkClaudeLogin, vault } = await helper();
+		await leftBehind(vault, answers);
 		const closing = service.close();
-		await new Promise((resolve) => setTimeout(resolve, 50));
-		expect(await Promise.race([closing.then(() => "closed"), Promise.resolve("waiting")])).toBe("waiting");
+		const again = vault.checkClaudeLogin(old, soon());
+		await pause();
+		expect(await open(closing)).toBe(true);
 		answers[0]?.(renewed);
+		expect(await again).toEqual(renewed);
+		await closing;
+		expect(checkClaudeLogin).toHaveBeenCalledTimes(1);
+		expect(output).toEqual([]);
+	});
+
+	it("waits no longer than its own time for a login nobody fetches, and says so", async () => {
+		const { service, answers, vault } = await helper();
+		await leftBehind(vault, answers);
+		const closing = service.close(400);
+		await pause();
+		answers[0]?.(renewed);
+		await pause();
+		expect(await open(closing)).toBe(true);
+		expect(output).toEqual([]);
 		await closing;
 		expect(output).toHaveLength(1);
-		expect(output[0]).toContain("no vault has fetched");
+		expect(output[0]).toContain("no vault has fetched is dropped (the helper stops)");
+	});
+
+	it("counts a login as fetched only when the answer went out", async () => {
+		const { service, answers, vault } = await helper();
+		const asked = vault.checkClaudeLogin(old, soon());
+		await vi.waitFor(() => expect(answers).toHaveLength(1));
+		const end = vi.spyOn(ServerResponse.prototype, "end").mockImplementationOnce(function (this: ServerResponse) {
+			this.destroy();
+			return this;
+		});
+		answers[0]?.(renewed);
+		await expect(asked).rejects.toThrow();
+		end.mockRestore();
+		await service.close(100);
+		expect(output.join("\n")).toContain("no vault has fetched");
+	});
+
+	it("drops the fetched ones first when it keeps too many, and says when it drops another", async () => {
+		const login = (name: string) => ({ ...old, ".credentials.json": b64(credentials(name)) });
+		const given = (name: string) => ({ outcome: "renewed", credentials: b64(credentials(`${name}-new`)) }) as const;
+		const { answers, checkClaudeLogin, vault } = await helper(undefined, { claudeChecksKept: 2 });
+		const fetches = async (name: string) => {
+			const before = answers.length;
+			const asked = vault.checkClaudeLogin(login(name), soon());
+			await vi.waitFor(() => expect(answers).toHaveLength(before + 1));
+			answers.at(-1)?.(given(name));
+			await asked;
+			await pause();
+		};
+		await leftBehind(vault, answers, login("a"));
+		answers[0]?.(given("a"));
+		await fetches("b");
+		await fetches("c");
+		expect(output).toEqual([]);
+		expect(await vault.checkClaudeLogin(login("c"), soon())).toEqual(given("c"));
+		expect(checkClaudeLogin).toHaveBeenCalledTimes(3);
+		for (const name of ["d", "e"]) {
+			await leftBehind(vault, answers, login(name));
+			answers.at(-1)?.(given(name));
+			await pause();
+		}
+		expect(output).toHaveLength(1);
+		expect(output[0]).toContain("no vault has fetched is dropped (too many are kept)");
+		expect(await vault.checkClaudeLogin(login("d"), soon())).toEqual(given("d"));
+		expect(await vault.checkClaudeLogin(login("e"), soon())).toEqual(given("e"));
+		expect(checkClaudeLogin).toHaveBeenCalledTimes(5);
+	});
+
+	it("keeps a login a day at most, and says when nobody has fetched it by then", async () => {
+		const { answers, vault } = await helper(undefined, { claudeChecksKeptMs: 80 });
+		await leftBehind(vault, answers);
+		answers[0]?.(renewed);
+		await vi.waitFor(() => expect(output.join("\n")).toContain("is dropped (it was kept for a day)"));
 	});
 
 	it("ends Claude Code when its own time to stop is over", async () => {

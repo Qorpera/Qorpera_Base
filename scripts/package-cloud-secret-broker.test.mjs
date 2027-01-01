@@ -47,7 +47,8 @@ test("packages the secret broker separately from every execution host", async ()
 		assert.match(sharedUnit, /^LoadCredential=qorpera-cloud-secret-database-own-ca-sha256:\/etc\/qorpera-secret-broker\/database-own-ca\.sha256$/m);
 		assert.match(sharedUnit, /^TimeoutStopSec=90$/m);
 		assert.match(sharedUnit, /^NoNewPrivileges=yes$/m);
-		assert.match(sharedUnit, /^LimitCORE=0$/m);
+		assert.match(sharedUnit, /^LimitCORE=1$/m);
+		assert.match(sharedUnit, /^CoredumpFilter=0$/m);
 		assert.match(sharedUnit, /^MemorySwapMax=0$/m);
 		assert.doesNotMatch(sharedUnit, /qorpera-cloud-secret-control|qorpera-cloud-secret-keyring|supabase-prod-ca/);
 		for (const artifact of manifest.artifacts) {

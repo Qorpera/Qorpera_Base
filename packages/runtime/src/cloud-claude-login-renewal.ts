@@ -24,13 +24,13 @@ const MAX_CLAUDE_FILE_BYTES = 16 * 1024;
 const OPEN_WAIT_MS = 8_000;
 const FIRST_OPEN_WAIT_MS = 15_000;
 const COMMIT_RETRY_MS = 100_000;
-const CHECK_BUDGET_MS = 45_000;
+const CHECK_BUDGET_MS = 65_000;
 const SAVE_DEADLINE_MS = 15_000;
 const IDLE_PER_PASS = 4;
 const BUSY_RETRY_MS = 500;
 const CLAUDE_RENEWS_WITHIN_MS = 5 * 60_000;
 const CLOSING_RETRY_MS = 1000;
-// WHY: a check is answered or given up within 45 s, and the rest is for saving. systemd kills the vault 90 s after it
+// WHY: a check is answered or given up within 65 s, and the rest is for saving. systemd kills the vault 90 s after it
 // was asked to stop (TimeoutStopSec).
 export const CLAUDE_RENEWALS_CLOSE_MS = 80_000;
 
