@@ -45,6 +45,7 @@ import {
 } from "../src/code-site.ts";
 import {
 	type CodingCommandSecrets,
+	type CodingEnvironmentAnswer,
 	type CodingEnvironmentSource,
 	CodingMachineCommandSecrets,
 	CodingRepositoryRefused,
@@ -5553,11 +5554,10 @@ describe("a coding machine's secret values for the folder service's save check (
 
 	it("asks for a thread's home and each of its things before every turn's view attaches", async () => {
 		const f = await secretsFixture({ environment: {} });
-		f.environment.mockImplementation(async ({ repository }) =>
-			repository === undefined
-				? { environment: { API_KEY }, mask: [] }
-				: { environment: { THING_KEY: `key-of-${repository}` }, mask: [], secretIds: { THING_KEY: repository } },
-		);
+		f.environment.mockImplementation(async ({ repository }): Promise<CodingEnvironmentAnswer> => {
+			if (repository === undefined) return { environment: { API_KEY }, mask: [] };
+			return { environment: { THING_KEY: `key-of-${repository}` }, mask: [], secretIds: { THING_KEY: repository } };
+		});
 		const thing = (name: string) => ({
 			surfaceId: randomUUID(),
 			slug: name,
