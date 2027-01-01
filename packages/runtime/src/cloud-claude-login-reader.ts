@@ -2,6 +2,7 @@ import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
+import { createInterface } from "node:readline";
 import { withAbortScopes } from "./abort-scope.ts";
 import { type ClaudeLoginRenewalCommand, claudeLoginTokenIsDue } from "./cloud-claude-login-renewal.ts";
 import {
@@ -16,10 +17,14 @@ import {
 	claudeResetAnswer,
 	claudeResetEntry,
 	claudeUsageFromGetUsage,
+	claudeUsageFromRateLimitInfo,
 	readClaudeResetScreen,
 } from "./cloud-claude-login-usage.ts";
+import { isClaudeYearKey, readClaudeSetupScreen } from "./cloud-claude-year-key.ts";
 import { claudeLoginFile } from "./cloud-model-login-sign-in.ts";
 import {
+	claudeReadEnvironment,
+	giveNativeSecret,
 	launchIsolatedNativeProcess,
 	NATIVE_CLAUDE_TERMINAL,
 	type NativeClaudeRead,
@@ -32,6 +37,8 @@ export interface ClaudeLoginRead {
 	readonly resets: ClaudeLoginResets | null;
 }
 
+export type ClaudeYearKeyUsage = ClaudeLoginUsage | "refused" | null;
+
 export interface ClaudeLoginReads {
 	readClaudeLogin(
 		request: { readonly credentials: string; readonly usage: boolean; readonly resets: boolean },
@@ -41,6 +48,14 @@ export interface ClaudeLoginReads {
 		request: { readonly credentials: string; readonly kind: ClaudeResetKind },
 		signal: AbortSignal,
 	): Promise<ClaudeResetOutcome>;
+	readClaudeYearKeyUsage?(yearKey: string, signal: AbortSignal): Promise<ClaudeYearKeyUsage>;
+}
+
+export interface ClaudeYearKeySignIn {
+	readonly prompt: Promise<{ readonly interactionUrl: string }>;
+	readonly completed: Promise<{ readonly yearKey: string }>;
+	submitCode(code: string): void;
+	cancel(): Promise<void>;
 }
 
 const BARE_ARGUMENTS = [
@@ -62,6 +77,19 @@ const USAGE_ARGUMENTS = [
 	...BARE_ARGUMENTS,
 ];
 const RENEWAL_ARGUMENTS = ["-p", "x", ...BARE_ARGUMENTS];
+const MESSAGE_ARGUMENTS = [
+	"-p",
+	"--output-format",
+	"stream-json",
+	"--verbose",
+	...BARE_ARGUMENTS,
+	"--max-turns",
+	"1",
+	"--model",
+	"haiku",
+	"--system-prompt",
+	"Answer with the word ok.",
+];
 const MAX_OUTPUT_CHARACTERS = 4 * 1024 * 1024;
 const MAX_CREDENTIALS_BYTES = 16 * 1024;
 const USAGE_MS = 15_000;
@@ -71,6 +99,9 @@ const CLAIM_MS = 45_000;
 const POLL_MS = 200;
 const SETTLE_MS = 1_200;
 const SCREEN_LAUNCHES = 3;
+const SIGN_IN_PROMPT_MS = 20_000;
+const SIGN_IN_TYPED_MS = 5_000;
+const YEAR_KEY_STANDS_MS = 2_000;
 const UNCHECKED = "Couldn't check for a reset right now · try again in a moment";
 const ONBOARDED = '{"hasCompletedOnboarding":true}\n';
 
@@ -211,7 +242,126 @@ export class ClaudeLoginReader implements ClaudeLoginReads, ClaudeLoginRenewalCo
 		}
 	}
 
-	async #launch(root: string, args: string[], read: NativeClaudeRead, signal: AbortSignal): Promise<ClaudeProcess> {
+	// WHY: a year key may not read the plan's usage, only work, and every answer to work names the plan's limits. So the
+	// pinned official Claude Code says one word on the member's own plan; no API key is ever involved.
+	async readClaudeYearKeyUsage(yearKey: string, signal: AbortSignal): Promise<ClaudeYearKeyUsage> {
+		if (!isClaudeYearKey(yearKey)) throw new Error("Claude year key is invalid");
+		const root = await mkdtemp(join(this.#temporaryRoot, "qorpera-claude-read-"));
+		try {
+			await mkdir(join(root, "claude"), { mode: 0o700 });
+			await writeFile(join(root, "claude", ".claude.json"), ONBOARDED, { mode: 0o600, flag: "wx" });
+			return await withAbortScopes(
+				[signal],
+				async (deadline) => {
+					const run = await this.#launch(root, MESSAGE_ARGUMENTS, "message", deadline, yearKey);
+					try {
+						run.child.stdin.end("ok");
+						run.child.stderr.resume();
+						run.child.stdout.setEncoding("utf8");
+						let usage: ClaudeYearKeyUsage = null;
+						let total = 0;
+						for await (const line of createInterface({ input: run.child.stdout })) {
+							total += line.length;
+							if (total > MAX_OUTPUT_CHARACTERS) throw new Error("Claude Code said too much");
+							const event = tryParseJson(line) as
+								| { type?: unknown; rate_limit_info?: unknown; api_error_status?: unknown }
+								| undefined;
+							if (event?.type === "rate_limit_event")
+								usage = claudeUsageFromRateLimitInfo(event.rate_limit_info) ?? usage;
+							else if (event?.type === "result" && event.api_error_status === 401) usage = "refused";
+						}
+						deadline.throwIfAborted();
+						return usage;
+					} finally {
+						await run.close();
+					}
+				},
+				USAGE_MS,
+			);
+		} finally {
+			await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+		}
+	}
+
+	async beginYearKey(root: string, signal: AbortSignal): Promise<ClaudeYearKeySignIn> {
+		await mkdir(join(root, "claude"), { mode: 0o700 });
+		const ending = new AbortController();
+		const over = AbortSignal.any([signal, ending.signal]);
+		const run = await this.#launch(root, ["setup-token"], "setup", over);
+		const terminal = new ClaudeTerminal(NATIVE_CLAUDE_TERMINAL.rows, NATIVE_CLAUDE_TERMINAL.cols);
+		let total = 0;
+		let ended = false;
+		run.child.stdout.setEncoding("utf8");
+		run.child.stdout.on("data", (chunk: string) => {
+			total += chunk.length;
+			if (total <= MAX_OUTPUT_CHARACTERS) terminal.feed(chunk);
+		});
+		run.child.stdout.once("end", () => {
+			ended = true;
+		});
+		run.child.stderr.resume();
+		const screen = () => readClaudeSetupScreen(terminal.lines());
+		const prompt = (async () => {
+			const until = Date.now() + SIGN_IN_PROMPT_MS;
+			for (;;) {
+				const shown = screen();
+				if (shown?.kind === "sign_in") return { interactionUrl: shown.link };
+				if (ended || Date.now() >= until) throw new Error("Claude Code showed no sign-in link");
+				await pause(POLL_MS, over);
+			}
+		})();
+		const completed = (async () => {
+			try {
+				await prompt;
+				let seen = { yearKey: "", at: 0 };
+				for (;;) {
+					const last = ended;
+					const shown = screen();
+					if (shown?.kind === "key") {
+						if (shown.yearKey !== seen.yearKey) seen = { yearKey: shown.yearKey, at: Date.now() };
+						// WHY: the terminal may have shown only the first part of the key so far, and Claude prints it once.
+						if (last || Date.now() - seen.at >= YEAR_KEY_STANDS_MS) return { yearKey: shown.yearKey };
+					} else if (shown?.kind === "refused" || last) throw new Error("Claude Code ended without a year key");
+					await pause(POLL_MS, over);
+				}
+			} finally {
+				await run.close();
+			}
+		})();
+		void prompt.catch(() => undefined);
+		void completed.catch(() => undefined);
+		let submitted = false;
+		return {
+			prompt,
+			completed,
+			submitCode: (code) => {
+				if (submitted || ended) throw new Error("Provider login code is not accepted");
+				submitted = true;
+				run.child.stdin.write(code);
+				void (async () => {
+					const until = Date.now() + SIGN_IN_TYPED_MS;
+					for (let shown = screen(); shown?.kind === "sign_in" && !shown.codeTyped && Date.now() < until; ) {
+						await pause(POLL_MS, over);
+						shown = screen();
+					}
+					await pause(this.#timings.settleMs, over);
+					run.child.stdin.write("\r");
+				})().catch(() => undefined);
+			},
+			cancel: async () => {
+				ending.abort(new Error("Claude sign-in was cancelled"));
+				await run.close();
+			},
+		};
+	}
+
+	async #launch(
+		root: string,
+		args: string[],
+		read: NativeClaudeRead,
+		signal: AbortSignal,
+		yearKey?: string,
+	): Promise<ClaudeProcess> {
 		signal.throwIfAborted();
 		await this.#beforeLaunch?.();
 		const scratchRoot = await mkdtemp(join(root, "s"));
@@ -227,11 +377,13 @@ export class ClaudeLoginReader implements ClaudeLoginReads, ClaudeLoginRenewalCo
 				codexHome: configDirectory,
 				harness: "claude-code",
 				claudeRead: read,
+				...(yearKey === undefined ? {} : { claudeYearKey: yearKey }),
 				signal,
 			});
 			isolated.child.stdin.on("error", () => undefined);
 			return { child: isolated.child, close: () => isolated.close() };
 		}
+		const terminal = read === "screen" || read === "setup";
 		const environment = {
 			HOME: join(scratchRoot, "home"),
 			PATH: "/usr/bin:/bin",
@@ -240,33 +392,24 @@ export class ClaudeLoginReader implements ClaudeLoginReads, ClaudeLoginRenewalCo
 			NO_COLOR: "1",
 			CLAUDE_CONFIG_DIR: configDirectory,
 			DISABLE_AUTOUPDATER: "1",
-			...(read === "usage"
-				? { DISABLE_TELEMETRY: "1", DISABLE_ERROR_REPORTING: "1" }
-				: read === "renewal"
-					? { CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1", CLAUDE_CODE_MAX_RETRIES: "0" }
-					: {
-							CLAUDE_CODE_SANDBOXED: "1",
-							TERM: "xterm-256color",
-							COLUMNS: String(NATIVE_CLAUDE_TERMINAL.cols),
-							LINES: String(NATIVE_CLAUDE_TERMINAL.rows),
-							SHELL: "/bin/sh",
-						}),
+			...claudeReadEnvironment(read),
+			...(terminal ? { SHELL: "/bin/sh" } : {}),
 			...this.#environment,
 		};
-		const child =
-			read === "screen"
-				? spawn("/usr/bin/script", nativeTerminalCommand("/usr/bin/stty", this.#claudePath, args), {
-						cwd: join(scratchRoot, "workspace"),
-						env: environment,
-						stdio: ["pipe", "pipe", "pipe"],
-						detached: true,
-					})
-				: spawn(this.#claudePath, args, {
-						cwd: join(scratchRoot, "workspace"),
-						env: environment,
-						stdio: ["pipe", "pipe", "pipe"],
-						detached: true,
-					});
+		const child = terminal
+			? spawn("/usr/bin/script", nativeTerminalCommand("/usr/bin/stty", this.#claudePath, args), {
+					cwd: join(scratchRoot, "workspace"),
+					env: environment,
+					stdio: ["pipe", "pipe", "pipe"],
+					detached: true,
+				})
+			: (spawn(this.#claudePath, args, {
+					cwd: join(scratchRoot, "workspace"),
+					env: environment,
+					stdio: ["pipe", "pipe", "pipe", ...(yearKey === undefined ? [] : ["pipe" as const])],
+					detached: true,
+				}) as ChildProcessWithoutNullStreams);
+		if (yearKey !== undefined) giveNativeSecret(child, yearKey);
 		let closed = false;
 		const waitForClose = (ms: number): Promise<void> => {
 			if (closed) return Promise.resolve();
@@ -301,7 +444,7 @@ export class ClaudeLoginReader implements ClaudeLoginReads, ClaudeLoginRenewalCo
 			async close() {
 				signal.removeEventListener("abort", kill);
 				if (!closed && child.exitCode === null && child.signalCode === null) {
-					if (read === "screen") {
+					if (terminal) {
 						if (!child.stdin.destroyed && !child.stdin.writableEnded) child.stdin.write("\x03");
 						await waitForClose(150);
 						if (!closed && child.exitCode === null && child.signalCode === null) {

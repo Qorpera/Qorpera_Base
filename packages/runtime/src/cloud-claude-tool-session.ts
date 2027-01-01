@@ -673,7 +673,7 @@ async function openLogin(
 			opened.refused === "SIGNED_OUT" ? "sign_in_refused" : null,
 		);
 	if ("current" in opened) throw new ClaudeSessionFailure("The Claude login did not open", "authority_unavailable");
-	if ("apiKey" in opened) {
+	if ("apiKey" in opened || "yearKey" in opened) {
 		await mkdir(folder, { mode: 0o700 });
 		return opened;
 	}
@@ -801,6 +801,7 @@ async function runSession(
 					scratchRoot: root,
 					loginFolder: folder,
 					...(key && meter ? { apiKey: key.apiKey, keyMeter: meter } : {}),
+					...("yearKey" in opened ? { yearKey: opened.yearKey } : {}),
 					...(resumeSessionId ? { resumeSessionId } : {}),
 					mcpSocketPath,
 					system,

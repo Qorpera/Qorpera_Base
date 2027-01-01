@@ -9,7 +9,7 @@ import {
 } from "../../cloud/native-subscription.ts";
 import type { WebRoutine, WebRoutines } from "../../cloud/routines.ts";
 import { claudeHoldText, deadClaudeKey } from "../../ui/claude-words.ts";
-import { button, h } from "../../ui/dom.ts";
+import { button, fmtDate, h } from "../../ui/dom.ts";
 import { matchesKey } from "../../ui/keys.ts";
 import { t } from "../../ui/preferences.ts";
 import { goodWillName, kroner, monthName } from "./good-will-format.ts";
@@ -107,6 +107,18 @@ function sentence(
 					? t("It goes on by itself once you are signed in to Claude in Settings.")
 					: t("Once you are signed in to Claude in Settings, turn it on again.")
 			}`;
+		}
+		case "claude-login-ends": {
+			const date = fmtDate(subject.until);
+			return subject.account
+				? t(
+						"Your Claude login {account} works until {date}. Sign in again in Settings before then, and your chats and routines go on.",
+						{ account: subject.account, date },
+					)
+				: t(
+						"One of your Claude logins works until {date}. Sign in again in Settings before then, and your chats and routines go on.",
+						{ date },
+					);
 		}
 		case "claude-key-held":
 			return subject.reason === "refused" ? deadClaudeKey() : claudeHoldText(subject.reason, subject.until);
@@ -518,6 +530,7 @@ export class ExecutionNotices {
 				this.#openSubscriptions &&
 				this.#canWrite() &&
 				(item?.subject.schema === "claude-key-held" ||
+					item?.subject.schema === "claude-login-ends" ||
 					(item?.subject.schema === "claude-routine-waits" && item.subject.claude !== "off" && !item.subject.over))
 					? button(t("Settings"), () => this.#openSubscriptions?.(), { small: true })
 					: null;
