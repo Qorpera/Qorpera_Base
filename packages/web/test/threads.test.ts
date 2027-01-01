@@ -1237,6 +1237,8 @@ describe("what needs a person", () => {
 		await stopped("used_up", "The Claude plan that pays is used up until 4 Jan 12:00 UTC.");
 		expect(document.querySelector(".thread-ask")).toBeNull();
 		expect(text(".thread-page-state")).toBe("Cannot work right now·The Claude plan that pays is used up for now.");
+		await stopped("could_not_start", "Could not start since 9:40: busy. Tries again 10:10.");
+		expect(text(".thread-page-state")).toContain("It could not start. It tries again by itself.");
 		await stopped("other", "A round could not begin.");
 		expect(text(".thread-page-state")).toContain("A round could not begin.");
 	});

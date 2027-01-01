@@ -78,6 +78,8 @@ begin
 		from regexp_matches(pg_get_functiondef('public.qorpera_thread_cannot_work(public.qorpera_threads,timestamptz)'::regprocedure), '(?:return|then|else|\|\|) (?:p_thread\.started_by \|\| )?''((?:[^'']|'''')+)''', 'g') as found(part)) as said
 	where said.says ~ '^[A-Z''].*' and said.says !~ '^FM' and said.says <> ' until ' and public.qorpera_thread_why_code(case when starts_with(said.says, '''') then 'Dana' || said.says else said.says end) = 'other';
 	perform pg_temp.base_assert(v_unknown is null, 'every reason the database has for standing has a code of its own: ' || coalesce(v_unknown, ''));
+	perform pg_temp.base_assert(pg_get_functiondef('public.qorpera_thread_now(public.qorpera_threads)'::regprocedure) ~ 'Could not start since %s: ' and public.qorpera_thread_why_code('Could not start since 9:40: busy. Tries again 10:10.') = 'could_not_start'
+		and pg_get_functiondef('public.qorpera_thread_now(public.qorpera_threads)'::regprocedure) ~ 'No machine has taken its turn yet\.', 'and so do those a thread has of its own');
 	select count(*)::text into v_said from regexp_matches(pg_get_functiondef('public.qorpera_thread_cannot_work(public.qorpera_threads,timestamptz)'::regprocedure), '(?:return|then|else) ''[A-Z]', 'g');
 	perform pg_temp.base_assert(v_said::integer >= 9, 'the reasons were found in the function: ' || v_said);
 end $$;

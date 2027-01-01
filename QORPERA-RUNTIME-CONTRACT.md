@@ -3088,7 +3088,9 @@ company until an operator sets `threads_from`. The shapes and the promises of ev
    of what may, and work that still holds a refused part is refused again.
 4. **A person comes first.** A person's words begin a round without waiting for a place, a rest or the nightly care,
    also in a thread that was taken back: there it may answer, and hands nothing in until a person changes its goal or starts it again.
-   A word starts one round. One that a round left unheard is told again in the rounds that come anyway.
+   A word starts one round. One that a round left unheard is told again in the rounds that come anyway. When its round could not begin, it is
+   tried again after 10 minutes, 30 minutes, 2 hours and then every 6 hours, without end, and only the first try goes ahead of the places. A new word, a changed
+   goal, a new sign-in or a round that began starts the count again. From the third in a row the platform tells its operator, once a day for each thread.
 5. **A hand-in is a change like any other**: recorded, tried by a stranger, and live only on a member's yes, whatever the thing
    allows. What goes wrong with it, a stranger who could not do it, a build, a clash or a no, is a word in the thread, and the thread mends it.
    Nothing else is set to work on it, and the Co-Founder is not woken. What a member refused or took back stays so: work that still holds it is refused.

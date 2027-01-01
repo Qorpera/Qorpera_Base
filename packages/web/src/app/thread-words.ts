@@ -89,6 +89,8 @@ export function whyWords({ whyCode, nowWhy, startedBy }: ThreadSummary): string 
 			return t("Nobody knows yet how much of the Claude plan is left.");
 		case "no_machine":
 			return t("No machine has taken its turn yet.");
+		case "could_not_start":
+			return t("It could not start. It tries again by itself.");
 		case "nightly_copy":
 			return t("The nightly copy of the company's files comes first.");
 		default:

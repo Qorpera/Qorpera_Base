@@ -58,6 +58,7 @@ returns text language sql immutable set search_path = '' as $$
 		when p_why = 'The company has used its share of the Claude plan for now.' then 'share_used'
 		when p_why = 'Nobody knows yet how much of the Claude plan is left.' then 'room_unknown'
 		when p_why = 'No machine has taken its turn yet.' then 'no_machine'
+		when p_why like 'Could not start since %' then 'could_not_start'
 		when p_why = 'The nightly copy of the company''s files comes first.' then 'nightly_copy'
 		else 'other' end
 $$;

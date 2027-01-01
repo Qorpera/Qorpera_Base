@@ -244,4 +244,5 @@ export const THREADS: Readonly<Record<string, string>> = {
 	"The letters could not be read just now. Close this and open it again.":
 		"Brevene kunne ikke læses lige nu. Luk, og åbn igen.",
 	"written by {name}": "skrevet af {name}",
+	"It could not start. It tries again by itself.": "Den kunne ikke komme i gang. Den prøver igen af sig selv.",
 };
