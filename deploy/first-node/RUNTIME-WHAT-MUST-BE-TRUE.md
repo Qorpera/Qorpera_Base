@@ -84,18 +84,19 @@ is a `failed`. A web app's own form that writes only to its server on the machin
 
 ### 2.1 A sentence found false
 
-A session that finds its sentence false says so with `toProveFalse`: what it saw, and how somebody else sees the same in one or two
-steps. If it changed something worth keeping, it says in `instead` what the change does. Then (`qorpera_to_prove_findings`):
+`coding_finish` asks the maker of a change for `toProve`: `shown` or `false`. Without an answer no stranger is sent, and the change waits for
+a member. A sentence that is false in any part is false. Then the session says with `toProveFalse` which part, what it saw, and how
+somebody else sees the same in one or two steps, and in `instead` what does hold. Then (`qorpera_to_prove_findings`):
 
 | Who | What | Then |
 |---|---|---|
 | A stranger looks at the finding | Sees the same | The entry ends as false, with both their words |
-| | Does not see it | The entry is open again (in `session`: in the drawer), and its note says so |
-| | Says nothing, or cannot look, as on an Interface without a repository | The same, with "nobody else could look" |
-| Another stranger tries the change, by its own sentence | As above | As above. Only noes to this sentence count |
+| | Does not see it | The entry is open again (in `session`: in the drawer), its note says so, and the next stranger who tries the sentence hears which part was doubted |
+| | Says nothing, or cannot look, as on an Interface without a repository, or the session was stopped | The same, with "nobody else could look" |
+| Another stranger tries `instead` | As above | As above. Only noes to this sentence count |
+| Nobody, because there is a change and no `instead` | | The change waits for a member's yes, also on an Interface that applies work directly |
 
-When a stranger has tried the sentence before and said no, nobody looks again: the entry ends as false at once. So a
-refuted sentence costs one stranger, not two strangers and three turns.
+So a refuted sentence costs one stranger, not two strangers and three turns. Where the Co-Founder reviews (`critic`), they still do.
 
 ```sql
 select entry.number, entry.says, finding.saw, finding.repeat_it, finding.same, finding.stranger_saw, finding.looked_at
@@ -103,7 +104,9 @@ from public.qorpera_to_prove_findings as finding join public.qorpera_to_prove as
 where finding.profile_id = '<company id>' order by finding.found_at desc;
 ```
 
-Apply the migration before the runtime that knows `toProveFalse`. With an older runtime a session cannot say it, and all is as before.
+`qorpera_to_prove_asks_verdict()` tells whether the active runtime knows the field: its bundle holds `cloud-found-false.ts`. Apply the
+migration first. Until that runtime is active nothing changes. Turns that are running when it becomes active hand in without an answer,
+so their changes wait for a member.
 
 When the session it tries goes on or is discarded meanwhile, the stranger is usually stopped. If it was busy at that very
 moment it runs to its end, and its answer counts for nothing. A session that hands in several versions to choose from is

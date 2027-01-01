@@ -837,7 +837,7 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		kind: "behaviour",
 		date: "2027-01-01",
 		title: "A sentence found false ends as false",
-		text: "A session that finds its own sentence false now says so with what it saw and how somebody else sees the same. A stranger looks whether they see it too, and then the entry ends as false. Nobody tries a refuted sentence again, and no work is sent back for it. What the session changed on the way has a sentence of its own and is tried by that. You hear both in one message. A finding is worth as much as a finished thing: see what else stood on that sentence.",
+		text: "A session that hands in a change now says itself whether its sentence holds: shown, or false. False in any part is false. Then it says which part, what it saw and how somebody else sees the same. A stranger looks whether they see it too, and then the entry ends as false. No work is sent back for it. What does hold gets a sentence of its own, and another stranger tries that. A change nobody tried waits for a member, also where work is applied directly. You hear all of it in one message. A finding is worth as much as a finished thing: see what else stood on that sentence.",
 	},
 ]);
 

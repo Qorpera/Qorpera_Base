@@ -21,6 +21,7 @@ import {
 	surfaceLookKind,
 	surfaceStarterKind,
 } from "@qorpera/contracts";
+import { findingBrief, type SentenceVerdict } from "./cloud-found-false.ts";
 import type { GeminiTtsModel, GeminiTtsSpeechResult, GeminiTtsVoice } from "./cloud-gemini-tts.ts";
 import { escapeCloudNativeContextJson } from "./cloud-native-company-context.ts";
 import type { CloudNativeToolIdentity } from "./cloud-native-tool-authority.ts";
@@ -38,7 +39,7 @@ import type {
 	SurfaceSessionOpenChange,
 } from "./cloud-surface-preview-overlay.ts";
 import type { CloudSurfaceToolsPort, SurfaceOpsActionToolPort, SurfacePatchToolPort } from "./cloud-surface-tools.ts";
-import { type FoundFalse, findingBrief, strangerBrief, type ToProveTurn, toProveSection } from "./cloud-to-prove.ts";
+import { strangerBrief, type ToProveTurn, toProveSection } from "./cloud-to-prove.ts";
 import type { CloudVoiceChannel, CloudVoiceName } from "./cloud-voice-channel.ts";
 
 export interface SurfaceIdentityContext {
@@ -696,7 +697,7 @@ export interface SurfaceCodingTurnBinding extends SurfaceTurnBriefInput {
 	) => readonly CloudNativeTool[];
 	readonly getStagedNotePaths?: () => readonly string[];
 	readonly writeOwnSentence?: (says: string, shownWhen: string, signal: AbortSignal) => Promise<void>;
-	readonly writeFoundFalse?: (found: FoundFalse, signal: AbortSignal) => Promise<void>;
+	readonly writeVerdict?: (verdict: SentenceVerdict, signal: AbortSignal) => Promise<void>;
 }
 
 const SURFACE_PAGE_OPENED =

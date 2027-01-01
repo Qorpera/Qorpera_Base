@@ -2089,28 +2089,25 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 		expect(recordChange).toHaveBeenCalledTimes(1);
 	});
 
-	it("asks a session that found its sentence false what its change does, before it is done", async () => {
+	const handsIn = async (
+		turn: Record<string, unknown>,
+		steps: (call: (name: string, value: Record<string, JsonValue>) => Promise<unknown>) => Promise<void>,
+	) => {
 		const f = fixture();
 		f.coding.repository = { host: "qorpera", owner: "surfaces", name: "website", baseBranch: "main" };
 		f.coding.baseSha = "a".repeat(40);
-		const writeFoundFalse = vi.fn(async () => {});
+		const writeVerdict = vi.fn(async (_verdict: unknown) => {});
+		const recordChange = vi.fn();
 		vi.mocked(runCloudNativeRunToolSession).mockImplementationOnce(async (options) => {
 			const run = await CloudNativeToolRun.open(f.binding, f.control, options.signal);
 			try {
 				const operations = new CloudNativeToolOperations(run, f.control);
 				const { tools } = await options.tools(f.authority.identity, operations, run);
-				const call = async (name: string, value: Record<string, JsonValue>) => {
+				await steps(async (name, value) => {
 					const tool = tools.find((item) => item.name === name)!;
 					return await tool.execute(tool.parseArguments(value), f.context);
-				};
-				const finish = { operationKey: "false-1", summary: "It is not so.", headSha: "b".repeat(40) };
-				await call("coding_report_progress", { toProveFalse: { saw: "7 of 32.", repeat: "Run it." } });
-				await expect(call("coding_finish", finish)).rejects.toThrow("toProveFalse.instead");
-				await call("coding_report_progress", {
-					toProveFalse: { instead: { says: "The range holds it.", shownWhen: "Open it." } },
 				});
-				await call("coding_finish", finish);
-				return { providerSessionId: "false", toolCalls: 4, codexVersion: "pinned", fencedRequests: 2 };
+				return { providerSessionId: "verdict", toolCalls: 4, codexVersion: "pinned", fencedRequests: 2 };
 			} finally {
 				run.close();
 			}
@@ -2127,13 +2124,74 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 				explorationVariantLabel: null,
 				pointToChangeTarget: null,
 				conflictPaths: [],
-				recordChange: vi.fn(),
+				recordChange,
 				reportProgress: vi.fn(),
-				writeFoundFalse,
-				toProve: { kind: "take", number: 1, list: "1. A. (yours)" },
-			},
+				writeVerdict,
+				...turn,
+			} as never,
 		});
-		expect(writeFoundFalse).toHaveBeenCalledTimes(2);
+		return { writeVerdict, recordChange };
+	};
+	const handIn = (head: string, more: Record<string, JsonValue> = {}) => ({
+		operationKey: "verdict-1",
+		summary: "FALSE as a whole. Right size: yes.",
+		headSha: head.repeat(40),
+		...more,
+	});
+	const take = { kind: "take", number: 1, list: "1. A. (yours)", verdict: true };
+
+	it("hands in no change whose maker does not say whether the sentence holds", async () => {
+		const { writeVerdict } = await handsIn({ toProve: take }, async (call) => {
+			await expect(call("coding_finish", handIn("b"))).rejects.toThrow("Say whether your sentence holds");
+			await expect(call("coding_finish", handIn("b", { toProve: "mostly" }))).rejects.toThrow();
+			await expect(call("coding_finish", handIn("b", { toProve: "false" }))).rejects.toThrow("Say what is false");
+			await call("coding_finish", handIn("b", { toProve: "shown" }));
+		});
+		expect(writeVerdict.mock.calls.map(([verdict]) => verdict)).toEqual([{ shown: true }]);
+	});
+
+	it("asks a session that found its sentence false what does hold, before it is done", async () => {
+		const found = { part: "the size", saw: "7 of 32.", repeat: "Run it." };
+		const instead = { says: "The range holds it.", shownWhen: "Open it." };
+		const { writeVerdict } = await handsIn({ toProve: take }, async (call) => {
+			await call("coding_report_progress", { toProveFalse: found });
+			await expect(call("coding_finish", handIn("b", { toProve: "false" }))).rejects.toThrow("toProveFalse.instead");
+			await expect(call("coding_finish", handIn("b", { toProve: "shown" }))).rejects.toThrow("it is not shown");
+			await call("coding_report_progress", { toProveFalse: { instead } });
+			await call("coding_finish", handIn("b", { toProve: "false" }));
+		});
+		expect(writeVerdict.mock.calls.map(([verdict]) => verdict)).toEqual([found, { instead }]);
+	});
+
+	it("needs no verdict when nothing is handed in", async () => {
+		const { writeVerdict } = await handsIn({ toProve: take }, async (call) => {
+			await call("coding_finish", handIn("a"));
+		});
+		expect(writeVerdict).not.toHaveBeenCalled();
+	});
+
+	it("keeps asking in a later turn, until the sentence of what holds is written", async () => {
+		const found = { kind: "found", says: "A.", saw: "7 of 32.", list: "", verdict: true, same: null };
+		await handsIn({ toProve: { ...found, looked: false, owes: true } }, async (call) => {
+			await expect(call("coding_finish", handIn("b"))).rejects.toThrow("toProveFalse.instead");
+		}).catch(() => {});
+		await handsIn(
+			{ toProve: { ...found, looked: true, owes: true }, branchHeadSha: "b".repeat(40) },
+			async (call) => {
+				await expect(call("coding_finish", handIn("c"))).rejects.toThrow("toProveFalse.instead");
+				await expect(
+					call("coding_record_change", {
+						title: "More",
+						summary: "More",
+						commitSha: "c".repeat(40),
+					}),
+				).rejects.toThrow("toProveFalse.instead");
+				await call("coding_finish", handIn("b"));
+			},
+		);
+		await handsIn({ toProve: { ...found, looked: false, owes: false } }, async (call) => {
+			await call("coding_finish", handIn("b"));
+		});
 	});
 
 	it("enforces the 64 KiB prompt byte cap after appending a large Surface turn brief", async () => {

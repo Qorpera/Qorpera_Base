@@ -118,6 +118,7 @@ import { CloudFolderSearch, cloudFolderSearchTool } from "./cloud-folder-search-
 import { CloudFolderSidebar } from "./cloud-folder-sidebar.ts";
 import { CloudFolderTodos } from "./cloud-folder-todos.ts";
 import { CloudFolderWorkers } from "./cloud-folder-workers.ts";
+import type { SentenceVerdict } from "./cloud-found-false.ts";
 import {
 	GEMINI_ACTION_REVIEW_MODEL,
 	GeminiCapReachedError,
@@ -303,7 +304,7 @@ import {
 	cloudInteractionEventId,
 	parseCloudAskMemberInput,
 } from "./cloud-thread-interactions.ts";
-import { type CompanyToProve, createToProveTool, type FoundFalse, parseToProveTurn } from "./cloud-to-prove.ts";
+import { type CompanyToProve, createToProveTool, parseToProveTurn } from "./cloud-to-prove.ts";
 import { CloudVoiceChannel } from "./cloud-voice-channel.ts";
 import {
 	type CloudWakeControl,
@@ -2730,16 +2731,16 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 			...(siblingSessions.length > 0 ? { siblingSessions } : {}),
 			...(missionId ? { missionId } : {}),
 			...(toProveTurn ? { toProve: toProveTurn } : {}),
-			...(toProveTurn?.kind === "write" || toProveTurn?.kind === "take"
+			...(toProveTurn && "verdict" in toProveTurn && toProveTurn.verdict
 				? {
-						writeFoundFalse: async (found: FoundFalse, writeSignal: AbortSignal) => {
+						writeVerdict: async (verdict: SentenceVerdict, writeSignal: AbortSignal) => {
 							await this.#paths.call(
-								"qorpera_native_to_prove_false",
+								"qorpera_native_to_prove_verdict",
 								{
 									p_profile_id: identity.companyId,
 									p_session_id: sessionId,
 									p_lease_token: leaseToken,
-									p_finding: found as unknown as JsonValue,
+									p_verdict: verdict as unknown as JsonValue,
 								},
 								writeSignal,
 							);
