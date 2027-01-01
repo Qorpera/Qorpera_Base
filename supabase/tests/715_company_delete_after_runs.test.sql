@@ -79,6 +79,8 @@ begin
 			'public.qorpera_folder_clocks_delete_root()'::regprocedure,
 			-- WHY: AFTER DELETE trigger closes the open notice of a deleted automation on Claude (20260930995000); never refuses a delete.
 			'public.qorpera_surface_automation_claude_notice_done()'::regprocedure,
+			-- WHY: AFTER DELETE trigger notes that an open site closed (20261001523500); notes nothing in a purge and never refuses a delete.
+			'public.qorpera_site_turned()'::regprocedure,
 			'public.qorpera_capture_purged_member_chat_images()'::regprocedure);
 	if v_unexpected is not null then
 		raise exception 'Delete triggers the company purge does not know: %', v_unexpected;
