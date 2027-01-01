@@ -776,6 +776,93 @@ describe("the secrets of a thread, which works in several repositories", () => {
 		expect(await resolve()).toEqual({ NOTES_KEY: NOTES, PAY_KEY: HOME_PAY });
 	});
 
+	const later = () => {
+		let open = () => {};
+		const opened = new Promise<void>((resolve) => {
+			open = resolve;
+		});
+		return { open, opened };
+	};
+
+	it("asks once for commands that start together, and each of them hears the refusal", async () => {
+		const f = thread();
+		const turn = f.secrets.session("machine-1", f.scope, all);
+		await turn.resolve(f.request(), signal());
+		f.environment.mockClear();
+		f.refused.set("surfaces/portal", "taken_off");
+		f.pass(THREAD_SECRETS_FRESH_MS);
+		const together = await Promise.all([1, 2, 3].map(() => turn.resolve(f.request(), signal())));
+		for (const one of together) expect(one.environment).toEqual({ NOTES_KEY: NOTES, PAY_KEY: PAY });
+		expect(f.asked()).toEqual(["home", "surfaces/portal", "surfaces/shop"]);
+		expect(together.map((one) => one.refused?.tell().length ?? 0)).toEqual([1, 0, 0]);
+	});
+
+	it("counts a refusal that a check hears while a command still waits for another answer", async () => {
+		const f = thread();
+		served["surfaces/portal"] = { ...served["surfaces/portal"], PORTAL_KEY: PORTAL_ONLY };
+		const turn = f.secrets.session("machine-1", f.scope, all);
+		const before = await turn.resolve(f.request(), signal());
+		expect(before.environment).toHaveProperty("PORTAL_KEY");
+		expect(before.holds?.()).toBe(true);
+		const answers = f.environment.getMockImplementation() as CodingEnvironmentSource["environment"];
+		const slow = later();
+		f.environment.mockImplementation(async (scope, checked) => {
+			if (scope.repository === undefined) await slow.opened;
+			return await answers(scope, checked);
+		});
+		f.pass(THREAD_SECRETS_FRESH_MS);
+		const waiting = turn.resolve(f.request(), signal());
+		await vi.waitFor(() => expect(f.environment).toHaveBeenCalledTimes(6));
+		f.refused.set("surfaces/portal", "taken_off");
+		const check = f.secrets.session("machine-1", f.scope, only("surfaces/portal"));
+		await expect(check.resolve(f.request(), signal())).rejects.toBeInstanceOf(CodingRepositoryRefused);
+		expect(before.holds?.()).toBe(false);
+		slow.open();
+		expect((await waiting).environment).toEqual({ NOTES_KEY: NOTES, PAY_KEY: PAY });
+	});
+
+	it("refuses a command that still waits when a check hears that the session is over", async () => {
+		const f = thread();
+		const turn = f.secrets.session("machine-1", f.scope, all);
+		await turn.resolve(f.request(), signal());
+		const answers = f.environment.getMockImplementation() as CodingEnvironmentSource["environment"];
+		const slow = later();
+		f.environment.mockImplementation(async (scope, checked) => {
+			if (scope.repository === undefined) await slow.opened;
+			return await answers(scope, checked);
+		});
+		f.pass(THREAD_SECRETS_FRESH_MS);
+		const waiting = turn.resolve(f.request(), signal());
+		await vi.waitFor(() => expect(f.environment).toHaveBeenCalledTimes(6));
+		f.over.add("surfaces/portal");
+		const check = f.secrets.session("machine-1", f.scope, only("surfaces/portal"));
+		await expect(check.resolve(f.request(), signal())).rejects.toBeInstanceOf(CodingSessionRefused);
+		slow.open();
+		await expect(waiting).rejects.toBeInstanceOf(CodingSessionRefused);
+	});
+
+	it("keeps no answer of a question that was asked before the session was refused", async () => {
+		const f = thread();
+		const turn = f.secrets.session("machine-1", f.scope, all);
+		await turn.resolve(f.request(), signal());
+		const answers = f.environment.getMockImplementation() as CodingEnvironmentSource["environment"];
+		const slow = later();
+		f.environment.mockImplementation(async (scope, checked) => {
+			if (scope.repository === "surfaces/shop") await slow.opened;
+			return await answers(scope, checked);
+		});
+		f.over.add("surfaces/portal");
+		f.pass(THREAD_SECRETS_FRESH_MS);
+		const both = [turn.resolve(f.request(), signal()), turn.resolve(f.request(), signal())];
+		for (const one of both) await expect(one).rejects.toBeInstanceOf(CodingSessionRefused);
+		f.over.clear();
+		slow.open();
+		await new Promise((resolve) => setImmediate(resolve));
+		f.environment.mockClear();
+		await turn.resolve(f.request(), signal());
+		expect(f.asked()).toEqual(["home", "surfaces/portal", "surfaces/shop"]);
+	});
+
 	it("waits three seconds for a vault that hangs, and no longer, while the last answer counts", async () => {
 		vi.useFakeTimers();
 		try {
@@ -796,6 +883,35 @@ describe("the secrets of a thread, which works in several repositories", () => {
 			await vi.advanceTimersByTimeAsync(200);
 			expect(settled).toHaveBeenCalledOnce();
 			expect((await hanging).environment).toEqual(before.environment);
+			f.pass(3_100);
+			const calls = f.environment.mock.calls.length;
+			expect((await turn.resolve(f.request(), signal())).environment).toEqual(before.environment);
+			expect(f.environment).toHaveBeenCalledTimes(calls);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("counts an answer that comes later than a command would wait for it", async () => {
+		vi.useFakeTimers();
+		try {
+			const f = thread();
+			const turn = f.secrets.session("machine-1", f.scope, { things: ["surfaces/portal"], home: true });
+			const before = await turn.resolve(f.request(), signal());
+			expect(before.environment).toHaveProperty("DATABASE_URL", PORTAL_DATABASE);
+			const answers = f.environment.getMockImplementation() as CodingEnvironmentSource["environment"];
+			f.environment.mockImplementation(async (scope, checked) => {
+				await new Promise((resolve) => setTimeout(resolve, 5_000));
+				return await answers(scope, checked);
+			});
+			f.refused.set("surfaces/portal", "taken_off");
+			f.pass(THREAD_SECRETS_FRESH_MS);
+			const early = turn.resolve(f.request(), signal());
+			await vi.advanceTimersByTimeAsync(3_000);
+			expect((await early).environment).toEqual(before.environment);
+			await vi.advanceTimersByTimeAsync(2_000);
+			expect((await turn.resolve(f.request(), signal())).environment).toEqual({ NOTES_KEY: NOTES });
+			expect(f.environment).toHaveBeenCalledTimes(4);
 		} finally {
 			vi.useRealTimers();
 		}

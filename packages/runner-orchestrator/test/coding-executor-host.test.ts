@@ -11830,13 +11830,56 @@ describe("coding machine load reporting and horizontal overflow (step 5k)", () =
 		start("c5");
 		const stopped = await sent("c5");
 		expect(stopped.secrets).toEqual({});
-		expect(stopped.argv.join(" ")).toContain("its last answer is more than two minutes old");
+		expect(stopped.argv.join(" ")).toContain("no earlier one counts any more");
 		expect(stopped.argv).not.toContain("env");
 		away = false;
 		ahead += THREAD_SECRETS_FRESH_MS;
 		start("c6");
 		expect((await sent("c6")).secrets).toEqual(values["acme/shop"]);
 		expect(refusals()).toHaveLength(1);
+
+		taken = "";
+		ahead += THREAD_SECRETS_FRESH_MS;
+		const sends = vi.spyOn(f.folder.control, "secrets").mockClear();
+		let letGo: () => void = () => {};
+		sends.mockImplementationOnce(
+			() =>
+				new Promise((resolve) => {
+					letGo = () => resolve(null);
+				}),
+		);
+		start("c7");
+		await vi.waitFor(() => expect(sends).toHaveBeenCalledOnce());
+		line.write(JSON.stringify({ id: 10, method: "process/terminate", params: { processId: "c1" } }));
+		line.write(JSON.stringify({ id: 11, method: "process/terminate", params: { processId: "c7" } }));
+		await vi.waitFor(() => expect(lines().at(-1)).toContain('"c1"'));
+		taken = "acme/portal";
+		ahead += THREAD_SECRETS_FRESH_MS;
+		start("c8");
+		expect((await sent("c8")).secrets).toEqual(values["acme/shop"]);
+		expect(lines().some((one) => one.includes('"c7"'))).toBe(false);
+		letGo();
+		expect((await sent("c7")).secrets).toEqual(values["acme/shop"]);
+		await vi.waitFor(() => expect(JSON.parse(lines().at(-1) as string)).toMatchObject({ id: 11 }));
+
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		try {
+			sends.mockImplementationOnce(
+				(_machine, checked) =>
+					new Promise((_resolve, reject) =>
+						checked.addEventListener("abort", () => reject(checked.reason), { once: true }),
+					),
+			);
+			start("c9");
+			await vi.advanceTimersByTimeAsync(24_900);
+			expect(lines().some((one) => one.includes('"c9"'))).toBe(false);
+			await vi.advanceTimersByTimeAsync(200);
+			const late = lines().find((one) => one.includes('"c9"')) as string;
+			expect(late).toContain("the secrets of this turn could not be set");
+			expect(late).not.toContain("CANARY");
+		} finally {
+			vi.useRealTimers();
+		}
 
 		await line.close();
 		await reading;

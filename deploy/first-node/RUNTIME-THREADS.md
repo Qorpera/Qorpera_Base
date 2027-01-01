@@ -35,6 +35,8 @@ A secret that is taken away, released or changed counts for commands that start 
 While the broker does not answer, its last answer counts for two minutes at most.
 
 
+
+
 ### On a real coding machine
 
 Two things, their hand-ins and their secrets on a throwaway node inside a test machine, as root. It needs 40 GB of disk, about 9 GB
@@ -104,7 +106,7 @@ from public.qorpera_thread_hand_ins as hand_in where hand_in.thread_id = '<threa
 | `rests` | The last round moved nothing. It goes on at `rests_until` |
 | `stopped` | `why` says what: the plan, its share, a sign-in, no hours, paused, no machine, or how the last round broke |
 | `coding-secrets-refused` in the executor's log | `repository` was taken off the company (`taken_off`) or from the agent (`not_granted`). The round goes on without its secrets and was told so in its shell. `hadSecrets` true: it happened while the round ran. False: it was so before, and every round says it until the agent gets the repository back or the thing is archived |
-| A command of a thread ends with 126 and says that the vault does not answer | The company's secret broker has given no answer for two minutes. Look at the broker, not at the thread: nothing was refused, and commands start again by themselves once it answers |
+| A command of a thread ends with 126 and says that the vault gives no answer | The company's secret broker has given no usable answer, and no earlier one of the last two minutes is there. Look at the broker, not at the thread: nothing was refused, and commands start again by themselves once it answers |
 | A name stays unset in a round although one thing has it | Another thing has a secret of that name too: a different one, or one that is not released |
 | `coding-turn-error` with the stage `claim` in the executor's log | A claim could not be read. The turn has ended with a word; the cause is in the line, and it is a fault to mend |
 | `back` | Three rounds moved nothing, or five broke off. A person changes its goal or starts it again in the app |

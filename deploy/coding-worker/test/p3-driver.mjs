@@ -1374,7 +1374,7 @@ async function proveThreads(ids) {
 
 		thread.away = true;
 		const away = await until((now) => now.code !== 0, 135000, 5000);
-		if (away.now.code !== 126 || away.now.set !== "" || !/The vault with the company's secrets does not answer, and its last answer is more than two minutes old/.test(away.now.notices[0]) ||
+		if (away.now.code !== 126 || away.now.set !== "" || !/The vault with the company's secrets gives no answer, and no earlier one counts any more/.test(away.now.notices[0]) ||
 			away.seen.slice(0, -1).some((one) => one.set !== "SHOP_KEY PAY_KEY" || one.notices.length) || away.after < 80)
 			fail(`a vault that is away: ${JSON.stringify(away)}`);
 		thread.away = false;

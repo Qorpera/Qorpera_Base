@@ -71,9 +71,8 @@ const MAX_MASK_VALUES = 64;
  * 2 MiB holds them even when JSON escapes every character. */
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 
-// WHY: Fetches session env + machine mask history from the secret broker using the executor-only token;
-// CodingMachineCommandSecrets caches answers per (session, vaultEnvVersion), so environment_secret_used
-// audit rows are recorded once per session, version, and machine (or per command start without a version).
+// WHY: CodingMachineCommandSecrets keeps an answer per (session, vaultEnvVersion), or for 30 s per repository of a
+// thread, so environment_secret_used audit rows are written at each ask and not at each command.
 export class BrokerCodingEnvironment implements CodingEnvironmentSource {
 	readonly #origin: string;
 	readonly #executorToken: string;

@@ -221,7 +221,7 @@ describe("what a turn hears when a repository's secrets are gone", () => {
 			},
 		};
 		const away = commandWithoutSecretsWords(new Error("CODING_ENVIRONMENT_UNAVAILABLE"));
-		expect(away).toContain("does not answer, and its last answer is more than two minutes old");
+		expect(away).toContain("gives no answer, and no earlier one counts any more");
 		expect(away).toContain("Nothing was refused");
 		const said = JSON.parse(commandThatOnlySays(JSON.stringify(start), `${away}'$(id)'`)) as typeof start;
 		expect(said).toMatchObject({

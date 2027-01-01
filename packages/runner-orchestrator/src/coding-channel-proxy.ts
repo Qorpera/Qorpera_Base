@@ -255,7 +255,7 @@ export function commandWithoutSecretsWords(error: unknown): string {
 		return "Qorpera: this command was not started. The company's vault refuses this turn its secrets, because the turn has ended or this agent may no longer use them. Trying again does not help.\n";
 	const code = error instanceof Error && /^[A-Z][A-Z0-9_]{0,63}$/.test(error.message) ? error.message : undefined;
 	return code === "CODING_ENVIRONMENT_UNAVAILABLE"
-		? "Qorpera: this command was not started. The vault with the company's secrets does not answer, and its last answer is more than two minutes old. Nothing was refused or taken away. Try the command again in a minute.\n"
+		? "Qorpera: this command was not started. The vault with the company's secrets gives no answer, and no earlier one counts any more. Nothing was refused or taken away. Try the command again in a minute.\n"
 		: `Qorpera: this command was not started, because the secrets of this turn could not be set${code ? ` (${code})` : ""}. Nothing was refused or taken away.\n`;
 }
 
@@ -517,6 +517,7 @@ export interface CodingChannelOpenContext {
 }
 
 const CODING_IMAGE_NOTICE_MS = 3_600_000;
+const CODING_CHANNEL_SECRETS_MS = 25_000;
 
 export interface CodingImageCodexMismatch {
 	readonly event: "operator-notice";
@@ -744,10 +745,19 @@ export class CodingChannelProxy {
 			kind === "sftp" ? sftpLines(fromMachine.read()) : perCommand ? withCommandWords(masked, waitingWords) : masked;
 		const send = (line: string, env: Readonly<Record<string, string>>): void =>
 			toMachine.push(Buffer.from(`${injectCodingChannelExecEnv(line, env, readProcessById)}\n`, "utf8"));
-		const starts = async (secrets: CodingCommandSecrets, line: string): Promise<void> => {
+		const counting = async (secrets: CodingCommandSecrets, checked: AbortSignal): Promise<CodingResolvedSecrets> => {
+			for (;;) {
+				const now = await resolve(secrets, checked);
+				if (now.holds?.() !== false) return now;
+				checked.throwIfAborted();
+			}
+		};
+		const starts = async (secrets: CodingCommandSecrets, line: string, processId: string): Promise<void> => {
 			let now: CodingResolvedSecrets;
 			try {
-				now = await resolve(secrets, run.signal);
+				now = await withTimeoutScope(run.signal, CODING_CHANNEL_SECRETS_MS, (checked) =>
+					counting(secrets, checked),
+				);
 			} catch (error) {
 				if (run.signal.aborted) return;
 				context.assertCurrent();
@@ -756,25 +766,25 @@ export class CodingChannelProxy {
 			}
 			context.assertCurrent();
 			const { refused } = now;
-			const start = codingChannelRecord(line)?.params;
-			if (refused && isRecord(start))
-				waitingWords.set(String(start.processId), () => refusedSecretsWords(refused.tell()));
+			if (refused) waitingWords.set(processId, () => refusedSecretsWords(refused.tell()));
 			send(line, envWith(now.environment));
 		};
-		let behind: Promise<void> | undefined;
+		const starting = new Map<string, Promise<void>>();
 		const inTurn = (secrets: CodingCommandSecrets, line: string): void => {
-			const isStart = line.includes('"process/start"') && codingChannelRecord(line)?.method === "process/start";
-			if (!isStart && !behind) {
+			const isStart = line.includes('"process/start"');
+			const record = isStart || starting.size ? codingChannelRecord(line) : undefined;
+			const processId = isRecord(record?.params) ? String(record.params.processId) : "";
+			const before = starting.get(processId);
+			if (!before && !(isStart && record?.method === "process/start")) {
 				send(line, execEnv);
 				return;
 			}
-			const mine = (behind ?? Promise.resolve())
-				.then(() => (isStart ? starts(secrets, line) : send(line, execEnv)))
+			const mine = (before ? before.then(() => send(line, execEnv)) : starts(secrets, line, processId))
 				.catch(ended)
 				.finally(() => {
-					if (behind === mine) behind = undefined;
+					if (starting.get(processId) === mine) starting.delete(processId);
 				});
-			behind = mine;
+			starting.set(processId, mine);
 		};
 		return {
 			write:
