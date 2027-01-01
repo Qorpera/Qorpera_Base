@@ -724,9 +724,7 @@ describe("the secrets of a thread, which works in several repositories", () => {
 		expect(after.environment).toEqual({ NOTES_KEY: NOTES, PAY_KEY: PAY });
 		for (const value of [PORTAL_ONLY, PORTAL_DATABASE, SHOP_DATABASE, HOME_PORTAL])
 			expect(masked(after.mask(), `it is ${value}.`)).not.toContain(value);
-		expect(after.refused?.of.map(({ repository, why }) => [repository, why])).toEqual([
-			["surfaces/portal", "taken_off"],
-		]);
+		expect(after.refused?.of).toEqual([{ repository: "surfaces/portal", why: "taken_off", hadSecrets: true }]);
 		const unheard = await turn.resolve(f.request(), signal());
 		expect(unheard.refused?.of).toHaveLength(1);
 		unheard.refused?.told();
@@ -743,6 +741,15 @@ describe("the secrets of a thread, which works in several repositories", () => {
 			DATABASE_URL: SHOP_DATABASE,
 			PORTAL_KEY: HOME_PORTAL,
 		});
+	});
+
+	it("counts a repository that was refused before the turn began as one without secrets, and says that", async () => {
+		const f = thread();
+		f.refused.set("surfaces/portal", "not_granted");
+		await f.secrets.attached("machine-1", f.scope, signal(), all);
+		const first = await f.secrets.session("machine-1", f.scope, all).resolve(f.request(), signal());
+		expect(first.environment).toEqual({ NOTES_KEY: NOTES, PAY_KEY: PAY, DATABASE_URL: SHOP_DATABASE });
+		expect(first.refused?.of).toEqual([{ repository: "surfaces/portal", why: "not_granted", hadSecrets: false }]);
 	});
 
 	it("starts nothing when the vault does not answer for one, or refuses the one a check is for", async () => {

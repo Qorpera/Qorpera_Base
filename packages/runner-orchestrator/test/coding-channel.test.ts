@@ -2,7 +2,6 @@ import { randomUUID } from "node:crypto";
 import { CLOUD_MACHINE_HOME, CODING_GUEST } from "@qorpera/contracts";
 import { describe, expect, it, vi } from "vitest";
 import { refusedSecretsWords, withChannelWords } from "../src/coding-channel-proxy.ts";
-import { CodingRepositoryRefused } from "../src/coding-command-secrets.ts";
 import {
 	CODING_MACHINE_CHANNEL,
 	codingMachineChannelCommand,
@@ -144,7 +143,8 @@ describe("injectCodingChannelExecEnv", () => {
 });
 
 describe("what a turn hears when a repository's secrets are gone", () => {
-	const words = refusedSecretsWords([new CodingRepositoryRefused("surfaces/portal", "taken_off")]);
+	const portal = { repository: "surfaces/portal", why: "taken_off", hadSecrets: true } as const;
+	const words = refusedSecretsWords([portal]);
 	const event = (method: string, params: Record<string, unknown>) => JSON.stringify({ method, params });
 	const heard = async (lines: readonly string[]) => {
 		const said = vi.fn();
@@ -171,6 +171,11 @@ describe("what a turn hears when a repository's secrets are gone", () => {
 		expect(out).toEqual([...lines.slice(0, 3), notice("p1", "stderr"), ...lines.slice(3)]);
 		expect(said).toHaveBeenCalledOnce();
 		expect(words).toContain("surfaces/portal are gone, because it was taken off the company while this turn ran");
+		const never = refusedSecretsWords([{ ...portal, why: "not_granted", hadSecrets: false }]);
+		expect(never).toContain(
+			"surfaces/portal has no secrets in this turn, because the company's agent may no longer use it.",
+		);
+		expect(never).not.toContain("stays unset");
 	});
 
 	it("reaches a silent command before its end, a terminal on its own stream, and is not counted as said by no command", async () => {

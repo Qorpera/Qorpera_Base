@@ -256,14 +256,13 @@ function codingChannelRecord(line: string): Record<string, unknown> | undefined 
 
 export function refusedSecretsWords(refused: NonNullable<CodingResolvedSecrets["refused"]>["of"]): string {
 	return refused
-		.map(
-			({ repository, why }) =>
-				`Qorpera: the secrets of ${repository} are gone, because ${
-					why === "taken_off"
-						? "it was taken off the company while this turn ran"
-						: "the company's agent may no longer use it"
-				}. Names it had that differ elsewhere stay unset for the rest of this turn. The other repositories go on as before.\n`,
-		)
+		.map(({ repository, why, hadSecrets }) => {
+			const because =
+				why === "taken_off" ? "it was taken off the company" : "the company's agent may no longer use it";
+			return hadSecrets
+				? `Qorpera: the secrets of ${repository} are gone, because ${because} while this turn ran. What it had under a name that is another secret elsewhere stays unset until the next turn. The other repositories go on as before.\n`
+				: `Qorpera: ${repository} has no secrets in this turn, because ${because}. What is set belongs to the other repositories, so run nothing of ${repository} with it.\n`;
+		})
 		.join("");
 }
 

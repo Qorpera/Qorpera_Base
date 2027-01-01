@@ -57,11 +57,15 @@ create function public.qorpera_thread_secret_names(p_session public.qorpera_codi
 returns jsonb language sql stable security definer set search_path = '' as $$
 	with thread as (select * from public.qorpera_threads where worker_id = p_session.worker_id and profile_id = p_session.profile_id),
 	things as (
-		select surface.id, surface.sort_order, surface.created_at, public.qorpera_thread_repository_name(surface) as repository
+		select surface.id, surface.sort_order, surface.created_at, public.qorpera_thread_repository_name(surface) as repository,
+			exists (select 1 from public.qorpera_runtime_workers as worker join public.qorpera_coding_repository_grants as repository_grant
+				on repository_grant.environment_id = p_session.environment_id and repository_grant.staff_agent_id = worker.staff_agent_id
+				and repository_grant.repository = public.qorpera_thread_repository(surface) and repository_grant.enabled
+				where worker.id = p_session.worker_id) as granted
 		from thread cross join lateral public.qorpera_thread_surfaces((select one from public.qorpera_threads as one where one.id = thread.id)) as surface
 	),
 	held as (
-		select named.repository, secret.name, secret.secret_id from (select distinct repository from things) as named
+		select named.repository, secret.name, secret.secret_id from (select distinct repository from things where granted) as named
 		cross join lateral public.qorpera_coding_secrets_of(p_session, p_owner_user_id, named.repository) as secret
 	),
 	names as (select name, count(distinct secret_id) > 1 as differs from held group by name),

@@ -1297,7 +1297,7 @@ async function proveThreads(ids) {
 			const told = await round.shell(still);
 			const after = await round.shell(still);
 			const [notice, ...set] = told.out.trim().split("\n");
-			if (told.code !== 0 || !/surfaces\/portal are gone, because it was taken off the company/.test(notice) || set.join(" ") !== "SHOP_KEY PAY_KEY" || after.out.trim().split("\n").join(" ") !== "SHOP_KEY PAY_KEY")
+			if (told.code !== 0 || !/surfaces\/portal are gone, because it was taken off the company while this turn ran/.test(notice) || set.join(" ") !== "SHOP_KEY PAY_KEY" || after.out.trim().split("\n").join(" ") !== "SHOP_KEY PAY_KEY")
 				fail(`a thing that was taken off in the middle of a round: ${JSON.stringify({ told, after })}`);
 			pass(`the portal is taken off the company in the middle of round 4: the shell goes on with the shop's secrets and says it once: ${JSON.stringify(notice)} (${elapsed()})`);
 		}

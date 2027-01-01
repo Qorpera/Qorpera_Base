@@ -40,10 +40,16 @@ export interface CodingCommandSecretRequest {
 	readonly vaultEnvVersion?: string;
 }
 
+export interface CodingSecretsRefused {
+	readonly repository: string;
+	readonly why: CodingRepositoryRefused["why"];
+	readonly hadSecrets: boolean;
+}
+
 export interface CodingResolvedSecrets {
 	readonly environment: Readonly<Record<string, string>>;
 	mask(): CodingCommandSecretMask;
-	readonly refused?: { readonly of: readonly CodingRepositoryRefused[]; told(): void };
+	readonly refused?: { readonly of: readonly CodingSecretsRefused[]; told(): void };
 }
 
 export interface CodingCommandSecrets {
@@ -271,7 +277,7 @@ export class CodingMachineCommandSecrets {
 		session: Session,
 		repositories: CodingSecretRepositories | undefined,
 		signal: AbortSignal,
-	): Promise<CodingEnvironmentAnswer & { readonly refused?: readonly CodingRepositoryRefused[] }> {
+	): Promise<CodingEnvironmentAnswer & { readonly refused?: readonly CodingSecretsRefused[] }> {
 		if (!repositories) return await this.#source.environment(scope, signal);
 		if (session.turn?.leaseToken !== scope.leaseToken)
 			session.turn = { leaseToken: scope.leaseToken, had: new Map(), told: new Set() };
@@ -319,7 +325,9 @@ export class CodingMachineCommandSecrets {
 		if (Buffer.byteLength(JSON.stringify(environment)) > CODING_GUEST.maxInputBytes)
 			throw new Error("CODING_ENVIRONMENT_TOO_LARGE");
 		for (const one of Object.values(environment)) mask.delete(one);
-		const refused = things.flatMap((thing) => (thing.refused ? [thing.refused] : []));
+		const refused = things.flatMap(({ repository, refused: by }) =>
+			by ? [{ repository, why: by.why, hadSecrets: Object.keys(had.get(repository) ?? {}).length > 0 }] : [],
+		);
 		return { environment, mask: [...mask], ...(refused.length ? { refused } : {}) };
 	}
 
@@ -351,7 +359,7 @@ export class CodingMachineCommandSecrets {
 		let envHash: string;
 		let history: readonly string[];
 		let fromCache = false;
-		let refused: readonly CodingRepositoryRefused[] = [];
+		let refused: readonly CodingSecretsRefused[] = [];
 		if (version !== undefined && session.cached?.version === version) {
 			environment = session.cached.environment;
 			envHash = session.cached.envHash;

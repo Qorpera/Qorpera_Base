@@ -112,6 +112,11 @@ begin
 	begin
 		update public.qorpera_coding_repository_grants set enabled = false where repository ->> 'name' = split_part(v_portal, '/', 2);
 		perform pg_temp.ts_is('4: a repository the agent may no longer use', pg_temp.ts_gets(v_worker, v_portal), '42501 coding repository grant is unavailable');
+		v := public.qorpera_read_coding_turn_context(v_binding);
+		perform pg_temp.ts_is('4: the next turn hears no name of it, and what the others have is theirs', (v #> '{threadSecrets,leftOut}')::text || (v -> 'secretNames')::text
+			|| (select string_agg(surface.slug || (thing.value -> 'names')::text, '' order by thing.place) from jsonb_array_elements(v #> '{threadSecrets,things}') with ordinality as thing(value, place)
+				join public.qorpera_surfaces as surface on surface.id = (thing.value ->> 'surfaceId')::uuid),
+			'[]["DATABASE_URL", "NOTES_KEY", "PAY_KEY", "PERSONAL_KEY"]shop["DATABASE_URL", "PAY_KEY", "PERSONAL_KEY"]portal[]');
 		raise exception using errcode = 'QE523';
 	exception when sqlstate 'QE523' then null;
 	end;
