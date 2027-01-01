@@ -12,11 +12,17 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { CODING_GUEST, type CodingGuestRequests } from "@qorpera/contracts";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CodingControlBusy, CodingControlRefused } from "../src/coding-executor.ts";
 import type { CodingFolderBoundary } from "../src/coding-folder-control.ts";
-import { CodingFolderRestartRequired, CodingFolderViewRefused, CodingFolderViews } from "../src/coding-folder-views.ts";
+import {
+	CodingFolderRestartRequired,
+	CodingFolderViewRefused,
+	CodingFolderViews,
+	type CodingThreadHomesCleared,
+} from "../src/coding-folder-views.ts";
 import { CodingGuestRefused } from "../src/coding-guest-client.ts";
 import { lxdCodingMachineName } from "../src/coding-machine.ts";
 import type { LxdExecStreamRequest, LxdInstanceExecStreamClient, LxdInstanceProgramClient } from "../src/lxd-client.ts";
@@ -144,6 +150,9 @@ function fixture({ installed = true }: { installed?: boolean } = {}) {
 	const opens: Record<string, unknown>[] = [];
 	const closes: Record<string, unknown>[] = [];
 	const boundaries: { machine: string; final: string[] }[] = [];
+	const clears: [string, ...number[]][] = [];
+	const asks: Record<string, unknown>[] = [];
+	const told: CodingThreadHomesCleared[] = [];
 	let opened = 0;
 	const script = {
 		/** sha256sum prints a digest that matches nothing. */
@@ -164,6 +173,10 @@ function fixture({ installed = true }: { installed?: boolean } = {}) {
 		close: [] as Scripted<unknown>[],
 		closeAfter: CLOSED as Scripted<unknown>,
 		boundary: released,
+		homes: [] as number[],
+		kept: [] as number[],
+		homesFail: undefined as string | undefined,
+		ended: ((asked: number[]) => asked) as (asked: number[]) => unknown,
 		/** Whether the node's coding storage is unmounted, as each use of the records checks before and after. */
 		unmounted: (() => false) as () => boolean,
 	};
@@ -209,6 +222,13 @@ function fixture({ installed = true }: { installed?: boolean } = {}) {
 				if (typeof next === "string") return done(0, mounted(asked, next, script.caches));
 				return "refusal" in next ? done(0, refused(next.refusal)) : done(next.exitCode);
 			}
+			if (program === CODING_GUEST.node && rest.join(" ") === `${CODING_GUEST.agent} thread-homes`) {
+				const asked = JSON.parse(request.stdin.toString("utf8")) as CodingGuestRequests["thread-homes"];
+				clears.push([name, ...asked.ended]);
+				if (script.homesFail) return done(0, refused(script.homesFail));
+				script.homes = script.homes.filter((uid) => script.kept.includes(uid) || !asked.ended.includes(uid));
+				return done(0, line({ schema: asked.schema, homes: script.homes }));
+			}
 			throw new Error(`Unexpected command ${request.command.join(" ")}`);
 		},
 		async pushInstanceProgram(project, name, path, content, mode) {
@@ -223,6 +243,12 @@ function fixture({ installed = true }: { installed?: boolean } = {}) {
 	};
 	const control = {
 		async call(method: string, args: Record<string, unknown>) {
+			if (method === "qorpera_code_care_thread_homes") {
+				asks.push(structuredClone(args));
+				const answer = script.ended([...(args.p_uids as number[])]);
+				if (answer instanceof Error) throw answer;
+				return Array.isArray(answer) ? { schema: "qorpera.code-care-thread-homes/v1", ended: answer } : answer;
+			}
 			const open = method === "qorpera_folder_view_open";
 			if (!open && method !== "qorpera_folder_view_close") throw new Error(`Unexpected method ${method}`);
 			events.push(open ? "open" : "close");
@@ -248,7 +274,16 @@ function fixture({ installed = true }: { installed?: boolean } = {}) {
 			if (script.unmounted()) throw new Error("CODING_STORAGE_UNMOUNTED");
 		},
 	};
-	const options = { control, folder, client, agent: AGENT, program: PROGRAM, records, retryMs: 1 };
+	const options = {
+		control,
+		folder,
+		client,
+		agent: AGENT,
+		program: PROGRAM,
+		records,
+		retryMs: 1,
+		onThreadHomes: (cleared: CodingThreadHomesCleared) => void told.push(cleared),
+	};
 	return {
 		views: new CodingFolderViews(options),
 		options,
@@ -262,6 +297,9 @@ function fixture({ installed = true }: { installed?: boolean } = {}) {
 		opens,
 		closes,
 		boundaries,
+		clears,
+		asks,
+		told,
 	};
 }
 
@@ -388,7 +426,7 @@ describe("CodingFolderViews", () => {
 					view: { environmentId: ENVIRONMENT, viewId: VIEWS[0], pass: PASSES[0] },
 				},
 			]);
-			const mount = at.execs.at(-1)!;
+			const mount = at.execs.find(({ request }) => request.command.at(-1) === "mount")!;
 			expect([mount.project, mount.name, mount.request.command]).toEqual([
 				"coding",
 				NAME,
@@ -849,6 +887,134 @@ describe("CodingFolderViews", () => {
 				return new Error("LXD exec stream was stopped");
 			});
 			await expect(execing.views.attach(session(), later(), stopExec.signal)).rejects.toBe(reason);
+		});
+	});
+
+	describe("the memory of ended threads", () => {
+		const settled = async (at: ReturnType<typeof fixture>, clears: number) => {
+			await vi.waitFor(() => expect(at.clears).toHaveLength(clears), { timeout: 5_000, interval: 5 });
+			await delay(20);
+			expect(at.clears).toHaveLength(clears);
+		};
+
+		it("asks the machine who holds one, asks the kernel whose thread has ended, and takes it from exactly those", async () => {
+			const at = fixture();
+			at.script.homes = [200001, 200002, 200003];
+			at.script.ended = () => [200002];
+			await at.views.attach(session(), later(), live());
+			await settled(at, 2);
+			expect(at.clears).toEqual([[NAME], [NAME, 200002]]);
+			expect(at.asks).toEqual([
+				{ p_worker_id: WORKER, p_attachment_token: TOKEN, p_uids: [200001, 200002, 200003] },
+			]);
+			expect(at.script.homes).toEqual([200001, 200003]);
+			await vi.waitFor(() => expect(at.told).toEqual([{ machineId: MACHINE, cleared: 1 }]));
+		});
+
+		it("asks the kernel nothing for a machine without one, and removes nothing when none has ended", async () => {
+			const none = fixture();
+			await none.views.attach(session(), later(), live());
+			await settled(none, 1);
+			expect([none.asks, none.told]).toEqual([[], []]);
+			const living = fixture();
+			living.script.homes = [200001];
+			living.script.ended = () => [];
+			await living.views.attach(session(), later(), live());
+			await vi.waitFor(() => expect(living.asks).toHaveLength(1));
+			await settled(living, 1);
+			expect([living.script.homes, living.told]).toEqual([[200001], []]);
+		});
+
+		it("looks once an hour, at once after the machine has started again, and on each machine for itself", async () => {
+			const now = vi.spyOn(performance, "now");
+			try {
+				const at = fixture();
+				const start = performance.now();
+				now.mockImplementation(() => start);
+				await at.views.attach(session(), later(), live());
+				await settled(at, 1);
+				await at.views.attach(session(), later(), live());
+				await at.views.attach(session({ workerId: WORKER_2, attachmentToken: TOKEN_2 }), later(), live());
+				now.mockImplementation(() => start + 3_599_000);
+				await at.views.attach(session(), later(), live());
+				await settled(at, 1);
+				now.mockImplementation(() => start + 3_600_000);
+				await at.views.attach(session(), later(), live());
+				await settled(at, 2);
+				await at.views.attach(session({ bootId: BOOT_2 }), later(), live());
+				await settled(at, 3);
+				await at.views.attach(
+					session({ workerId: WORKER_3, attachmentToken: TOKEN_3, machine: OTHER_MACHINE_BINDING }),
+					later(),
+					live(),
+				);
+				await settled(at, 4);
+				expect(at.clears.at(-1)).toEqual([lxdCodingMachineName(OTHER_MACHINE)]);
+			} finally {
+				now.mockRestore();
+			}
+		});
+
+		it("never holds up or fails the mount, says each fault once, and tries again an hour later", async () => {
+			const all = (asked: number[]): unknown => asked;
+			const cases: [
+				string,
+				{ homesFail?: string; ended?: (asked: number[]) => unknown; kept?: number[] },
+				string,
+			][] = [
+				["the agent refuses", { homesFail: "CODING_GUEST_ARGUMENTS_INVALID" }, "REFUSED"],
+				["the kernel is busy", { ended: () => new Error("CODING_CONTROL_BUSY") }, "BUSY"],
+				["the kernel names a home nobody asked for", { ended: () => [200009] }, "INVALID"],
+				["the kernel says something else", { ended: () => ({ ended: [200001] }) }, "INVALID"],
+				["the memory stays", { kept: [200001] }, "KEPT"],
+			];
+			const now = vi.spyOn(performance, "now");
+			try {
+				const start = performance.now();
+				for (const [name, wrong, code] of cases) {
+					const at = fixture();
+					const passes = async (hours: number) => {
+						now.mockImplementation(() => start + hours * 3_601_000);
+						const before = at.clears.length;
+						const { viewId } = await at.views.attach(session(), later(), live());
+						expect(viewId, name).toBe(VIEWS[0]);
+						await delay(30);
+						return at.clears.length - before;
+					};
+					at.script.homes = [200001, 200002];
+					Object.assign(at.script, wrong);
+					expect(await passes(0), name).toBeGreaterThan(0);
+					expect(at.told, name).toEqual([{ machineId: MACHINE, cleared: 0, code: expect.stringContaining(code) }]);
+					if (name !== "the memory stays") expect(at.script.homes, name).toEqual([200001, 200002]);
+					expect(await passes(0.9), name).toBe(0);
+					expect(await passes(1), name).toBeGreaterThan(0);
+					expect(at.told, name).toHaveLength(1);
+					Object.assign(at.script, {
+						homesFail: undefined,
+						ended: () => new Error("CODING_CONTROL_UNCONFIRMED"),
+					});
+					await passes(2);
+					expect(at.told, name).toHaveLength(2);
+					Object.assign(at.script, { homesFail: undefined, kept: [], ended: all });
+					await passes(3);
+					expect(at.script.homes, name).toEqual([]);
+					at.script.homes = [200003];
+					Object.assign(at.script, { ended: () => new Error("CODING_CONTROL_UNCONFIRMED") });
+					const told = at.told.length;
+					await passes(4);
+					expect(at.told.length, name).toBe(told + 1);
+				}
+			} finally {
+				now.mockRestore();
+			}
+		});
+
+		it("looks only after the node has shown the session its folder", async () => {
+			const at = fixture();
+			at.script.mount = ["closed"];
+			await expect(at.views.attach(session(), later(), live())).rejects.toThrow("VIEW_CLOSED");
+			await delay(20);
+			expect(at.clears).toEqual([]);
 		});
 	});
 
@@ -1352,7 +1518,15 @@ describe("CodingFolderViews", () => {
 								const line = buf.slice(0, nl).trim();
 								buf = buf.slice(nl + 1);
 								if (line) {
-									const frame = JSON.parse(line) as { id: string; request: CodingGuestRequests["mount"] };
+									const frame = JSON.parse(line) as {
+										id: string;
+										verb: string;
+										request: CodingGuestRequests["mount"];
+									};
+									if (frame.verb !== "mount") {
+										nl = buf.indexOf("\n");
+										continue;
+									}
 									req.stdout?.(
 										Buffer.from(
 											`${JSON.stringify({

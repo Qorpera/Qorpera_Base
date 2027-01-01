@@ -22,6 +22,7 @@ import {
 	codingFolderViewSaved,
 } from "./coding-folder-control.ts";
 import { CodingGuestRefused, LxdCodingGuestClient } from "./coding-guest-client.ts";
+import { errorCodeOf } from "./coding-host-utils.ts";
 import { type LxdCodingMachineBinding, lxdCodingMachineName, lxdCodingMachinePlan } from "./coding-machine.ts";
 import type { LxdInstanceExecStreamClient, LxdInstanceProgramClient } from "./lxd-client.ts";
 import { checkDirectory, code, publish, readRecord, syncDirectory } from "./lxd-office-journal-files.ts";
@@ -59,6 +60,8 @@ const CLOSE_MS = 10_000;
 const EXEC_MS = 30_000;
 /** One use of the view records on the storage, which a hard NFS mount can hang. */
 const RECORD_MS = 5000;
+const THREAD_HOMES_EVERY_MS = 3_600_000;
+const THREAD_HOMES_MS = 120_000;
 const RECORD_SCHEMA = "qorpera.coding-folder-view-held/v1";
 const RECORD_FAILED = "CODING_FOLDER_VIEW_RECORD_FAILED";
 /** The longest a Node timer waits; past it, it fires at once. */
@@ -76,7 +79,14 @@ export interface CodingFolderViewSession {
 	readonly bootId: string;
 	/** The session's own user in the machine; its group has the same id. */
 	readonly uid: number;
-	readonly guest?: Pick<LxdCodingGuestClient, "mount"> & Partial<Pick<LxdCodingGuestClient, "resetDaemonSupport">>;
+	readonly guest?: Pick<LxdCodingGuestClient, "mount"> &
+		Partial<Pick<LxdCodingGuestClient, "resetDaemonSupport" | "threadHomes">>;
+}
+
+export interface CodingThreadHomesCleared {
+	readonly machineId: string;
+	readonly cleared: number;
+	readonly code?: string;
 }
 
 /** The attachment a session's view was opened under, by its record. */
@@ -130,6 +140,7 @@ export interface CodingFolderViewsOptions {
 	/** Between tries of an open, a mount or a close, and how long a close is tried; tests shorten them. */
 	readonly retryMs?: number;
 	readonly closeMs?: number;
+	readonly onThreadHomes?: (cleared: CodingThreadHomesCleared) => void;
 }
 
 interface HeldView extends CodingFolderViewHeld {
@@ -156,6 +167,9 @@ export class CodingFolderViews {
 	readonly #closeMs: number;
 	readonly #root: string;
 	readonly #assert: (signal: AbortSignal) => Promise<void>;
+	readonly #onThreadHomes: (cleared: CodingThreadHomesCleared) => void;
+	readonly #threadHomesSeen = new Map<string, { readonly bootId: string; readonly at: number }>();
+	readonly #threadHomesFault = new Map<string, string>();
 	readonly #verifiedBoots = new Map<string, string>();
 	readonly #byWorker = new Map<string, HeldView>();
 	readonly #byMachine = new Map<string, Set<string>>();
@@ -180,6 +194,7 @@ export class CodingFolderViews {
 		this.#client = options.client;
 		this.#retryMs = options.retryMs ?? RETRY_MS;
 		this.#closeMs = options.closeMs ?? CLOSE_MS;
+		this.#onThreadHomes = options.onThreadHomes ?? (() => undefined);
 	}
 
 	async install(machine: LxdCodingMachineBinding, signal: AbortSignal): Promise<boolean> {
@@ -381,6 +396,7 @@ export class CodingFolderViews {
 			for (;;) {
 				try {
 					const { mount, packageCaches } = await guest.mount(request, deadline);
+					if (mount === "mounted") this.#clearEndedThreads(session);
 					if (mount !== "unanswered") return { mount, packageCaches: packageCaches === true };
 				} catch (error) {
 					if (signal.aborted) throw signal.reason;
@@ -403,6 +419,58 @@ export class CodingFolderViews {
 			}
 		} finally {
 			if (owned) (guest as LxdCodingGuestClient).close();
+		}
+	}
+
+	#clearEndedThreads(session: CodingFolderViewSession): void {
+		const { machineId } = lxdCodingMachinePlan(session.machine).binding;
+		const { bootId } = session;
+		const seen = this.#threadHomesSeen.get(machineId);
+		if (seen?.bootId === bootId && performance.now() - seen.at < THREAD_HOMES_EVERY_MS) return;
+		this.#threadHomesSeen.set(machineId, { bootId, at: performance.now() });
+		void this.#forgetEndedThreads(session).then(
+			(cleared) => {
+				this.#threadHomesFault.delete(machineId);
+				if (cleared > 0) this.#onThreadHomes({ machineId, cleared });
+			},
+			(error: unknown) => {
+				const code = errorCodeOf(error);
+				if (this.#threadHomesFault.get(machineId) === code) return;
+				this.#threadHomesFault.set(machineId, code);
+				this.#onThreadHomes({ machineId, cleared: 0, code });
+			},
+		);
+	}
+
+	async #forgetEndedThreads(session: CodingFolderViewSession): Promise<number> {
+		const own = session.guest
+			? undefined
+			: new LxdCodingGuestClient({ machine: session.machine, client: this.#client });
+		const guest = session.guest ?? own;
+		try {
+			return await withTimeoutScope(new AbortController().signal, THREAD_HOMES_MS, async (deadline) => {
+				const schema = "qorpera.coding-guest-thread-homes/v1";
+				const held = await guest?.threadHomes?.({ schema, ended: [] }, deadline);
+				if (!held || held.homes.length === 0) return 0;
+				const ended = readEndedHomes(
+					await this.#control.call(
+						"qorpera_code_care_thread_homes",
+						{
+							p_worker_id: session.workerId,
+							p_attachment_token: session.attachmentToken,
+							p_uids: [...held.homes],
+						},
+						deadline,
+					),
+					held.homes,
+				);
+				if (ended.length === 0) return 0;
+				const left = await guest?.threadHomes?.({ schema, ended }, deadline);
+				if (!left || ended.some((uid) => left.homes.includes(uid))) throw new Error("CODING_THREAD_HOMES_KEPT");
+				return ended.length;
+			});
+		} finally {
+			own?.close();
 		}
 	}
 
@@ -750,6 +818,22 @@ function readView(value: unknown): { viewId: string; pass: string } {
 		// Below.
 	}
 	throw new Error("CODING_FOLDER_VIEW_ANSWER_INVALID");
+}
+
+function readEndedHomes(value: unknown, asked: readonly number[]): number[] {
+	const held = new Set<unknown>(asked);
+	try {
+		const { schema, ended } = parseClosedRecord(value, "Ended thread homes", ["schema", "ended"]);
+		if (
+			schema === "qorpera.code-care-thread-homes/v1" &&
+			Array.isArray(ended) &&
+			ended.every((uid): uid is number => held.has(uid))
+		)
+			return ended;
+	} catch {
+		// Below.
+	}
+	throw new Error("CODING_THREAD_HOMES_ANSWER_INVALID");
 }
 
 function readClosed(value: unknown): void {

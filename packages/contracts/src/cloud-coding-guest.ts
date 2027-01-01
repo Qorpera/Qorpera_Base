@@ -21,6 +21,7 @@ export const CODING_GUEST = /* @__PURE__ */ Object.freeze({
 	maxUid: 524287,
 	maxStatusCommands: 256,
 	usageProcesses: 8192,
+	maxThreadHomes: 4096,
 });
 
 export const CODING_PACKAGE_CACHES = /* @__PURE__ */ Object.freeze({
@@ -132,7 +133,8 @@ export type CodingGuestVerb =
 	| "quiesce"
 	| "stop-session"
 	| "status"
-	| "status-all";
+	| "status-all"
+	| "thread-homes";
 
 export const CODING_GUEST_VERBS: readonly CodingGuestVerb[] = /* @__PURE__ */ Object.freeze([
 	"mount",
@@ -143,6 +145,7 @@ export const CODING_GUEST_VERBS: readonly CodingGuestVerb[] = /* @__PURE__ */ Ob
 	"stop-session",
 	"status",
 	"status-all",
+	"thread-homes",
 ]);
 
 export interface CodingGuestView {
@@ -196,6 +199,11 @@ export interface CodingGuestStatusAllRequest {
 	readonly workerIds: readonly string[];
 }
 
+export interface CodingGuestThreadHomesRequest {
+	readonly schema: "qorpera.coding-guest-thread-homes/v1";
+	readonly ended: readonly number[];
+}
+
 export interface CodingGuestRequests {
 	mount: CodingGuestMountRequest;
 	run: CodingGuestRunRequest;
@@ -205,6 +213,7 @@ export interface CodingGuestRequests {
 	"stop-session": CodingGuestSessionRequest;
 	status: CodingGuestSessionRequest;
 	"status-all": CodingGuestStatusAllRequest;
+	"thread-homes": CodingGuestThreadHomesRequest;
 }
 
 export type CodingGuestCommandState = "running" | "exited" | "cancelled" | "timed_out" | "lost";
@@ -280,6 +289,11 @@ export interface CodingGuestStatusAllAnswer {
 	readonly sessions: readonly CodingGuestStatusAllSession[];
 }
 
+export interface CodingGuestThreadHomesAnswer {
+	readonly schema: "qorpera.coding-guest-thread-homes/v1";
+	readonly homes: readonly number[];
+}
+
 export interface CodingGuestAnswers {
 	mount: CodingGuestMountAnswer;
 	run: CodingGuestCommandAnswer;
@@ -289,6 +303,7 @@ export interface CodingGuestAnswers {
 	"stop-session": CodingGuestSessionStoppedAnswer;
 	status: CodingGuestStatusAnswer;
 	"status-all": CodingGuestStatusAllAnswer;
+	"thread-homes": CodingGuestThreadHomesAnswer;
 }
 
 export interface CodingGuestRefusal {
@@ -305,6 +320,7 @@ const STATUS_ALL_ANSWER_KEYS = /* @__PURE__ */ Object.freeze(["bootId", "schema"
 const STATUS_ALL_SESSION_KEYS = /* @__PURE__ */ Object.freeze(["commands", "usage", "workerId"]);
 const MOUNT_ANSWER_V1_KEYS = /* @__PURE__ */ Object.freeze(["mount", "schema", "viewId", "workerId"]);
 const MOUNT_ANSWER_V2_KEYS = /* @__PURE__ */ Object.freeze(["mount", "packageCaches", "schema", "viewId", "workerId"]);
+const THREAD_HOMES_ANSWER_KEYS = /* @__PURE__ */ Object.freeze(["homes", "schema"]);
 const COMMAND_ANSWER_KEYS = /* @__PURE__ */ Object.freeze(["commandId", "end", "exit", "schema", "state", "workerId"]);
 const OUTPUT_ANSWER_KEYS = /* @__PURE__ */ Object.freeze([
 	"bytes",
@@ -339,6 +355,7 @@ const REQUEST_KEYS: Readonly<Record<CodingGuestVerb, readonly string[]>> = /* @_
 	"stop-session": /* @__PURE__ */ Object.freeze(["schema", "workerId"]),
 	status: /* @__PURE__ */ Object.freeze(["schema", "workerId"]),
 	"status-all": /* @__PURE__ */ Object.freeze(["schema", "workerIds"]),
+	"thread-homes": /* @__PURE__ */ Object.freeze(["ended", "schema"]),
 });
 
 export const CODING_GUEST_MOUNT_V2 = "qorpera.coding-guest-mount/v2";
@@ -352,6 +369,7 @@ const REQUEST_SCHEMAS: Readonly<Record<CodingGuestVerb, string>> = /* @__PURE__ 
 	"stop-session": "qorpera.coding-guest-session/v1",
 	status: "qorpera.coding-guest-session/v1",
 	"status-all": "qorpera.coding-guest-status-all/v1",
+	"thread-homes": "qorpera.coding-guest-thread-homes/v1",
 });
 
 function object(value: unknown, keys: readonly string[], error: string): Record<string, unknown> {
@@ -373,6 +391,13 @@ function sessionUid(value: unknown, error: string): number {
 	if (!Number.isSafeInteger(value) || Number(value) < CODING_GUEST.minUid || Number(value) > CODING_GUEST.maxUid)
 		throw new Error(error);
 	return Number(value);
+}
+
+function sessionUids(value: unknown, error: string): readonly number[] {
+	if (!Array.isArray(value) || value.length > CODING_GUEST.maxThreadHomes) throw new Error(error);
+	const uids = value.map((uid) => sessionUid(uid, error));
+	if (new Set(uids).size !== uids.length) throw new Error(error);
+	return Object.freeze(uids);
 }
 
 function text(value: unknown, maxBytes: number): value is string {
@@ -421,6 +446,13 @@ export function parseCodingGuestRequest<V extends CodingGuestVerb>(verb: V, valu
 		const parsed: CodingGuestStatusAllRequest = Object.freeze({
 			schema: "qorpera.coding-guest-status-all/v1",
 			workerIds: Object.freeze(workerIds),
+		});
+		return parsed as CodingGuestRequests[V];
+	}
+	if (verb === "thread-homes") {
+		const parsed: CodingGuestThreadHomesRequest = Object.freeze({
+			schema: "qorpera.coding-guest-thread-homes/v1",
+			ended: sessionUids(input.ended, error),
 		});
 		return parsed as CodingGuestRequests[V];
 	}
@@ -573,7 +605,19 @@ export function parseCodingGuestAnswer<V extends CodingGuestVerb>(
 		});
 		return parsed as CodingGuestAnswers[V];
 	}
-	const workerId = (request as Exclude<CodingGuestRequests[V], CodingGuestStatusAllRequest>).workerId;
+	if (verb === "thread-homes") {
+		const input = object(value, THREAD_HOMES_ANSWER_KEYS, error);
+		if (input.schema !== "qorpera.coding-guest-thread-homes/v1") throw new Error(error);
+		const parsed: CodingGuestThreadHomesAnswer = Object.freeze({
+			schema: "qorpera.coding-guest-thread-homes/v1",
+			homes: sessionUids(input.homes, error),
+		});
+		return parsed as CodingGuestAnswers[V];
+	}
+	const { workerId } = request as Exclude<
+		CodingGuestRequests[V],
+		CodingGuestStatusAllRequest | CodingGuestThreadHomesRequest
+	>;
 	if (value.workerId !== workerId) throw new Error(error);
 	if (verb === "mount") {
 		const word =

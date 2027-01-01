@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- The guest agent of a coding machine has a verb `thread-homes` (`cloud-coding-guest.ts`): given the uids of ended threads, it takes the memory out of their homes and answers which homes still hold one.
 - A thread has a `memoryKey` (`ThreadTurn`, `ThreadBoxAsk`), which seals the memory of its Claude on the coding machine, in `THREAD_MEMORY_FOLDER` of its worker's home. The round that saved it stands inside the seal: `resumesFrom` beside `resumes` names the last round that ran, and an older memory is not gone on with. `saved` says after the box has closed whether the last save arrived, and `qorpera_thread_leaves` carries it. `sentLetters` on `ThreadTurn` holds the letters a thread wrote lately, so that every prompt can tell them again.
 - `SURFACE_SESSION_ORIGIN_KINDS` (`surfaces.ts`) knows `thread`: the session of what an agent thread hands in. Nothing writes it yet; a page that is open already reads it once the database does.
 - `about` on `ThreadEntry` (`threads.ts`, migration `20261001524000`): the title a hand-in had at that moment, and what the stranger, the check or the member said of it, so that a page can tell why something came back in its own words. `unchanged` is a kind of entry and a word that waits, and `undone` and `dropped` lead back to `waiting`. `parts` on `ThreadSettled` names the commits of several things that were refused together.

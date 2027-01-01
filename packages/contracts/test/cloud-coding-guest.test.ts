@@ -68,7 +68,37 @@ describe("coding guest requests", () => {
 			"stop-session",
 			"status",
 			"status-all",
+			"thread-homes",
 		]);
+	});
+	it("names the homes of ended threads, and the homes that hold a memory, by uids of sessions alone", () => {
+		const schema = "qorpera.coding-guest-thread-homes/v1" as const;
+		const request = parseCodingGuestRequest("thread-homes", { schema, ended: [200001, 200007] });
+		expect(request).toEqual({ schema, ended: [200001, 200007] });
+		expect(Object.isFrozen(request.ended)).toBe(true);
+		expect(parseCodingGuestAnswer("thread-homes", request, { schema, homes: [200002] })).toEqual({
+			schema,
+			homes: [200002],
+		});
+		const many = Array.from({ length: CODING_GUEST.maxThreadHomes }, (_, at) => CODING_GUEST.minUid + at);
+		expect(
+			Buffer.byteLength(JSON.stringify(parseCodingGuestRequest("thread-homes", { schema, ended: many }))),
+		).toBeLessThan(CODING_GUEST.maxInputBytes);
+		for (const wrong of [
+			undefined,
+			"200001",
+			[0],
+			[199_999],
+			[CODING_GUEST.maxUid + 1],
+			[200001.5],
+			["200001"],
+			[200001, 200001],
+			[...many, CODING_GUEST.maxUid],
+		]) {
+			expect(() => parseCodingGuestRequest("thread-homes", { schema, ended: wrong })).toThrow("request");
+			expect(() => parseCodingGuestAnswer("thread-homes", request, { schema, homes: wrong })).toThrow("answer");
+		}
+		expect(() => parseCodingGuestRequest("thread-homes", { schema, ended: [], path: "/home" })).toThrow("request");
 	});
 	it.each<[string, (typeof CODING_GUEST_VERBS)[number], unknown]>([
 		["an unknown verb", "exec" as never, run],

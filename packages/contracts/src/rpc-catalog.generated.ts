@@ -9,10 +9,10 @@ export interface RpcCatalogEntry {
 }
 
 export const RPC_CATALOG_META = {
-	migrationCount: 1043,
-	lastMigration: "20261001524100_agent_threads_hold.sql",
-	migrationsSha256: "3bb840c5d1ac1910e7dbd6940055f4cad91b9a1a00c5134a1804d44d08064b94",
-	rpcCount: 3635,
+	migrationCount: 1044,
+	lastMigration: "20261001524300_ended_thread_homes.sql",
+	migrationsSha256: "d63837cfce4b7f9550cd69036922f4fbbd17d2289f1be640d33db8a3ab5d1b20",
+	rpcCount: 3636,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -487,6 +487,7 @@ export const RPC_CATALOG = {
 	qorpera_code_care_outcome_valid: { overloads: [{ r: ["p_outcome"], o: [] }], roles: [] },
 	qorpera_code_care_step: { overloads: [{ r: ["p_owner","p_machine_id_sha256","p_environment_id","p_repository_owner","p_name","p_token","p_step"], o: [] }], roles: ["service_role"] },
 	qorpera_code_care_text_valid: { overloads: [{ r: ["p_value","p_pattern"], o: [] }], roles: [] },
+	qorpera_code_care_thread_homes: { overloads: [{ r: ["p_worker_id","p_attachment_token","p_uids"], o: [] }], roles: ["service_role"] },
 	qorpera_code_change_append: { overloads: [{ r: ["p_environment_id","p_owner","p_name","p_values"], o: [] }], roles: [] },
 	qorpera_code_change_archive: { overloads: [{ r: ["p_owner","p_machine_id_sha256","p_environment_id","p_repository_owner","p_name","p_from","p_to"], o: [] }], roles: ["service_role"] },
 	qorpera_code_change_checks_valid: { overloads: [{ r: ["p_change"], o: [] }], roles: [] },

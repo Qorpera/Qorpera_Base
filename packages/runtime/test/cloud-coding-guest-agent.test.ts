@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
 	appendFile,
@@ -26,6 +27,7 @@ import {
 	parseCodingGuestAnswer,
 	parseCodingGuestRequest,
 	SHA256_HEX_PATTERN,
+	THREAD_MEMORY_FOLDER,
 } from "@qorpera/contracts";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -115,6 +117,7 @@ async function machine() {
 	const runRoot = join(root, "run");
 	const folderRoot = join(root, "folder");
 	const folderCacheRoot = join(root, "lib", "qorpera-folder", "cache");
+	const homeRoot = join(root, "home");
 	const systemdRoot = join(root, "systemd");
 	// The machine's package caches and the tmpfiles file that makes them (/var/cache/qorpera-packages, /etc/tmpfiles.d).
 	const packages = join(root, "cache", "qorpera-packages");
@@ -224,6 +227,7 @@ async function machine() {
 		runtimeRoot: runRoot,
 		folderRoot,
 		folderCacheRoot,
+		homeRoot,
 		systemdRoot,
 		packageCaches: { root: packages, config: tmpfiles, limitBytes: 64 * 1024 * 1024 },
 		subidFiles: { uid: subuid, gid: subgid },
@@ -277,6 +281,7 @@ async function machine() {
 					namespaces.delete(args[2]);
 				}
 			}
+			if (tool === "rm") execFileSync("/bin/rm", [...args]);
 			if (tool === "umount" && !state.stuckMount) mounts.delete(args[args.length - 1]);
 			if (tool === "systemctl" && args[0] === "show") await state.onShow?.(args[1]);
 			if (tool === "systemctl") return systemctl(args);
@@ -326,6 +331,7 @@ async function machine() {
 		runRoot,
 		folderRoot,
 		folderCacheRoot,
+		homeRoot,
 		systemdRoot,
 		packages,
 		tmpfiles,
@@ -956,6 +962,62 @@ describe("mounting a session", () => {
 			{ timeout: 10000 },
 		);
 		expect(await readFile(join(sKept.folderCache, "marker"), "utf8")).toBe("data");
+	});
+	it("takes the memory out of the homes of ended threads, and leaves every other home and everything else in them", async () => {
+		const m = await machine();
+		const schema = "qorpera.coding-guest-thread-homes/v1";
+		const home = (uid: number | string) => join(m.homeRoot, `qorpera-${uid}`);
+		const memory = (uid: number | string) => join(home(uid), THREAD_MEMORY_FOLDER);
+		const remembers = async (uid: number | string) => {
+			await mkdir(memory(uid), { recursive: true, mode: 0o700 });
+			await writeFile(join(memory(uid), "conversation.gz"), "sealed");
+			await writeFile(join(home(uid), "notes.txt"), "own");
+		};
+		const ask = async (ended: number[]) => (await call(m, "thread-homes", { schema, ended })).line;
+		expect(await ask([200001])).toEqual({ schema, homes: [] });
+		for (const uid of [200010, 200001, 200002, 199999, 524288, "200001x"]) await remembers(uid);
+		await mkdir(home(200003), { recursive: true });
+		expect(await ask([])).toEqual({ schema, homes: [200001, 200002, 200010] });
+		expect(m.calls.filter(([tool]) => tool === "rm")).toEqual([]);
+		expect(await ask([200001, 200003, 200099])).toEqual({ schema, homes: [200002, 200010] });
+		await gone(memory(200001));
+		expect(await readFile(join(home(200001), "notes.txt"), "utf8")).toBe("own");
+		for (const uid of [200002, 200010, 199999, 524288, "200001x"])
+			expect(await readFile(join(memory(uid), "conversation.gz"), "utf8")).toBe("sealed");
+		expect(m.calls.filter(([tool]) => tool === "rm")).toEqual([
+			["rm", "-rf", "--one-file-system", "--", memory(200001)],
+		]);
+	});
+	it("follows no link out of a home, and says which memory it could not remove", async () => {
+		const m = await machine();
+		const schema = "qorpera.coding-guest-thread-homes/v1";
+		const elsewhere = join(m.root, "elsewhere");
+		for (const folder of ["whole", "inside"]) {
+			await mkdir(join(elsewhere, folder), { recursive: true });
+			await writeFile(join(elsewhere, folder, "kept"), "kept");
+		}
+		const home = (uid: number) => join(m.homeRoot, `qorpera-${uid}`);
+		for (const uid of [200001, 200002, 200004]) await mkdir(home(uid), { recursive: true });
+		await symlink(join(elsewhere, "whole"), join(home(200001), THREAD_MEMORY_FOLDER));
+		await mkdir(join(home(200002), THREAD_MEMORY_FOLDER));
+		await symlink(join(elsewhere, "inside"), join(home(200002), THREAD_MEMORY_FOLDER, "link"));
+		await mkdir(join(elsewhere, THREAD_MEMORY_FOLDER));
+		await symlink(elsewhere, home(200003));
+		await writeFile(join(m.homeRoot, "qorpera-200005"), "no folder");
+		const ended = [200001, 200002, 200003, 200005];
+		expect((await call(m, "thread-homes", { schema, ended })).line).toEqual({ schema, homes: [] });
+		await gone(join(home(200001), THREAD_MEMORY_FOLDER));
+		await gone(join(home(200002), THREAD_MEMORY_FOLDER));
+		for (const folder of ["whole", "inside"])
+			expect(await readFile(join(elsewhere, folder, "kept"), "utf8")).toBe("kept");
+		expect(await readdir(elsewhere)).toContain(THREAD_MEMORY_FOLDER);
+		await mkdir(join(home(200004), THREAD_MEMORY_FOLDER));
+		const system = m.ports.system;
+		m.ports.system = async (executable, args) => {
+			if (basename(executable) === "rm") throw failure(1);
+			return (await system?.(executable, args)) ?? "";
+		};
+		expect((await call(m, "thread-homes", { schema, ended: [200004] })).line).toEqual({ schema, homes: [200004] });
 	});
 	it("returns from mount without waiting for trash deletion and does not block sibling mounts", async () => {
 		const m = await machine();

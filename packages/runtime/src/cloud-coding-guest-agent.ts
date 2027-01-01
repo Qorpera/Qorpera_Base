@@ -47,6 +47,8 @@ import {
 	type CodingGuestStatusAllRequest,
 	type CodingGuestStatusAllSession,
 	type CodingGuestStatusAnswer,
+	type CodingGuestThreadHomesAnswer,
+	type CodingGuestThreadHomesRequest,
 	type CodingGuestUsage,
 	type CodingGuestVerb,
 	type CodingGuestView,
@@ -55,6 +57,7 @@ import {
 	parseClosedRecord,
 	parseCodingGuestRequest,
 	SHA256_HEX_PATTERN,
+	THREAD_MEMORY_FOLDER,
 } from "@qorpera/contracts";
 import { codingErrorCode } from "./cloud-coding-error-code.ts";
 import { ensureFolderCacheDir, FOLDER_CACHE } from "./cloud-folder-cache-dir.ts";
@@ -62,6 +65,7 @@ import { ensureFolderCacheDir, FOLDER_CACHE } from "./cloud-folder-cache-dir.ts"
 const executeFile = promisify(execFile);
 const COMPACT = /^[0-9a-f]{32}$/;
 const SESSION_CACHE = /^s-([0-9a-f]{32})$/;
+const SESSION_HOME = /^qorpera-([0-9]{6})$/;
 const SEGMENT = /^[0-9]{16}\.out$/;
 const SIGNAL = /^SIG[A-Z0-9]{2,12}$/;
 const ENDED = new Set<string>(["exited", "cancelled", "timed_out", "lost"]);
@@ -111,6 +115,7 @@ const TOOLS = Object.freeze({
 	getent: "/usr/bin/getent",
 	chmod: "/usr/bin/chmod",
 	umount: "/usr/bin/umount",
+	rm: "/usr/bin/rm",
 	systemdTmpfiles: "/usr/bin/systemd-tmpfiles",
 });
 
@@ -119,6 +124,7 @@ export interface CodingGuestAgentPorts {
 	runtimeRoot?: string;
 	folderRoot?: string;
 	folderCacheRoot?: string;
+	homeRoot?: string;
 	systemdRoot?: string;
 	packageCaches?: { root: string; config: string; limitBytes: number };
 	checkCaches?: { root: string; limitBytes: number };
@@ -154,6 +160,7 @@ function settle(ports: CodingGuestAgentPorts): Agent {
 		runtimeRoot: ports.runtimeRoot ?? CODING_GUEST.runtime,
 		folderRoot: ports.folderRoot ?? CODING_GUEST.folder,
 		folderCacheRoot: ports.folderCacheRoot ?? FOLDER_CACHE.root,
+		homeRoot: ports.homeRoot ?? "/home",
 		systemdRoot: ports.systemdRoot ?? "/run/systemd/system",
 		packageCaches: ports.packageCaches ?? {
 			root: CODING_PACKAGE_CACHES.root,
@@ -2403,6 +2410,32 @@ export async function stopCodingGuestSession(
 	return Object.freeze({ schema: "qorpera.coding-guest-session-stopped/v1", workerId: request.workerId });
 }
 
+export async function clearCodingGuestThreadHomes(
+	request: CodingGuestThreadHomesRequest,
+	ports: CodingGuestAgentPorts = {},
+): Promise<CodingGuestThreadHomesAnswer> {
+	const at = settle(ports);
+	const ended = new Set(request.ended);
+	const homes: number[] = [];
+	const entries = (await missing(() => readdir(at.homeRoot, { withFileTypes: true }))) ?? [];
+	for (const entry of entries) {
+		const uid = Number(SESSION_HOME.exec(entry.name)?.[1]);
+		if (!entry.isDirectory() || !(uid >= CODING_GUEST.minUid && uid <= CODING_GUEST.maxUid)) continue;
+		const memory = join(at.homeRoot, entry.name, THREAD_MEMORY_FOLDER);
+		if (!(await exists(memory))) continue;
+		if (ended.has(uid)) {
+			// WHY: the home is its session's own, and rm never follows a link that was laid in it.
+			await ignore(at.system(TOOLS.rm, ["-rf", "--one-file-system", "--", memory]));
+			if (!(await exists(memory))) continue;
+		}
+		homes.push(uid);
+	}
+	return Object.freeze({
+		schema: "qorpera.coding-guest-thread-homes/v1",
+		homes: Object.freeze(homes.sort((a, b) => a - b).slice(0, CODING_GUEST.maxThreadHomes)),
+	});
+}
+
 function ringWriter(output: string, ring: { segmentBytes: number; segments: number }, onBroken: () => void) {
 	const kept: number[] = [];
 	let fd = -1;
@@ -2570,6 +2603,11 @@ async function dispatchCodingGuestVerb(
 			line: await readCodingGuestStatusAll(parsed as CodingGuestStatusAllRequest, ports),
 			bytes: Buffer.alloc(0),
 		};
+	if (verb === "thread-homes")
+		return {
+			line: await clearCodingGuestThreadHomes(parsed as CodingGuestThreadHomesRequest, ports),
+			bytes: Buffer.alloc(0),
+		};
 	return { line: await readCodingGuestStatus(parsed as CodingGuestSessionRequest, ports), bytes: Buffer.alloc(0) };
 }
 
@@ -2681,6 +2719,8 @@ export async function runCodingGuestAgent(
 			line = await stopCodingGuestSession(await readRequest("stop-session", input), ports);
 		else if (verb === "status-all")
 			line = await readCodingGuestStatusAll(await readRequest("status-all", input), ports);
+		else if (verb === "thread-homes")
+			line = await clearCodingGuestThreadHomes(await readRequest("thread-homes", input), ports);
 		else line = await readCodingGuestStatus(await readRequest("status", input), ports);
 	} catch (error) {
 		line = { schema: "qorpera.coding-guest-refusal/v1", code: codingErrorCode(error) };
