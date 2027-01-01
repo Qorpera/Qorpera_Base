@@ -1,3 +1,5 @@
+set local lock_timeout = '3s';
+
 alter table public.qorpera_folder_erasures
 	add column failures integer not null default 0 check (failures >= 0),
 	add column failing_since timestamptz,
