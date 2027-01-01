@@ -445,6 +445,8 @@ begin
 		on conflict (thread_id, surface_id) do update set path = excluded.path, unavailable = excluded.unavailable, still_holds = excluded.still_holds,
 			main_sha = coalesce(excluded.main_sha, thing.main_sha), head_sha = coalesce(excluded.head_sha, thing.head_sha), behind_main = excluded.behind_main,
 			checked_at = clock_timestamp();
+		insert into public.qorpera_thread_checkouts(thread_id, repository) select v_thread.id, public.qorpera_thread_repository_name(surface) from public.qorpera_surfaces as surface
+		where surface.id = (v_item ->> 'surfaceId')::uuid and not v_failed on conflict do nothing;
 		update public.qorpera_surfaces set live_head_sha = v_item ->> 'mainSha', updated_at = clock_timestamp()
 		where id = (v_item ->> 'surfaceId')::uuid and live_head_sha is null and not v_failed;
 		v_recorded := v_recorded + 1;
@@ -977,6 +979,7 @@ declare
 	v_open integer[];
 	v_plan integer;
 	v_binding uuid;
+	v_care constant boolean := public.qorpera_threads_care_waits(p_profile_id, p_at);
 begin
 	for v_round in select open.id, open.thread_id from public.qorpera_thread_rounds as open join public.qorpera_threads as thread on thread.id = open.thread_id
 		where thread.profile_id = p_profile_id and open.ended_at is null order by open.id loop
@@ -991,6 +994,7 @@ begin
 	where thread.profile_id = p_profile_id and thread.state = 'at_work' and thread.rests_until > p_at and thread.empty > 0
 		and cardinality(array_remove(public.qorpera_thread_moved(thread, public.qorpera_thread_since(thread), p_at), 'false')) > 0;
 	if public.qorpera_surface_company_paused(p_profile_id) or public.qorpera_company_at_zero(p_profile_id, p_at) then return; end if;
+	if v_care then perform public.qorpera_threads_care_together(p_profile_id, p_at); end if;
 	select pulse.* into v_pulse from public.qorpera_surface_automations as pulse
 	where pulse.profile_id = p_profile_id and pulse.key = 'cofounder-pulse' and pulse.target_surface_slug is null;
 	select company.* into v_company from public.qorpera_filled_company(p_profile_id, p_at) as company;
@@ -999,7 +1003,7 @@ begin
 	for v_thread in select thread.id, thread.payer_user_id, due.reason, due.by_person, public.qorpera_claude_login_now(worker.claude_login_id) as login
 		from public.qorpera_threads as thread left join public.qorpera_runtime_workers as worker on worker.id = thread.worker_id
 		cross join lateral public.qorpera_thread_reason(thread, p_at) as due
-		where thread.profile_id = p_profile_id and due.reason is not null
+		where thread.profile_id = p_profile_id and due.reason is not null and (due.by_person or not v_care)
 		order by due.by_person desc, due.reason = 'sent_back' desc,
 			(select max(round.ended_at) from public.qorpera_thread_rounds as round where round.thread_id = thread.id) nulls first, thread.number loop
 		v_binding := null;
@@ -1211,6 +1215,11 @@ begin
 	else
 		select question.says into why from public.qorpera_thread_entries as question where question.thread_id = p_thread.id and question.ask_id = public.qorpera_thread_open_question(p_thread.id);
 		if found then now := 'needs_you'; return; end if;
+		if public.qorpera_threads_care_waits(p_thread.profile_id, clock_timestamp()) then
+			now := 'waits_for_place';
+			why := 'The nightly copy of the company''s files comes first.';
+			return;
+		end if;
 		select company.free into v_free from public.qorpera_filled_company(p_thread.profile_id, clock_timestamp()) as company;
 		now := case when v_free is null then 'stopped' when v_free > 0 then 'next' else 'waits_for_place' end;
 		if v_free is null then why := 'No Claude plan can pay for this company''s own work right now.'; end if;
@@ -1554,6 +1563,50 @@ $$;
 create constraint trigger qorpera_live_hint after insert or update on public.qorpera_threads deferrable initially deferred
 	for each row execute function public.qorpera_live_hint_internal('threads');
 
+create table public.qorpera_thread_checkouts (
+	thread_id uuid not null references public.qorpera_threads(id) on delete cascade,
+	repository text not null check (char_length(repository) between 3 and 200),
+	primary key (thread_id, repository)
+);
+alter table public.qorpera_thread_checkouts enable row level security;
+revoke all on public.qorpera_thread_checkouts from public, anon, authenticated, service_role, qorpera_secret_broker;
+
+create function public.qorpera_thread_keeps_checkouts(p_worker_id uuid)
+returns boolean language sql stable security definer set search_path = '' as $$
+	select exists (select 1 from public.qorpera_threads as thread where thread.worker_id = p_worker_id and (thread.state <> 'ended'
+		or exists (select 1 from public.qorpera_thread_hand_ins as hand_in where hand_in.thread_id = thread.id and hand_in.state in ('waiting', 'landing'))))
+$$;
+
+create function public.qorpera_thread_had_checkout(p_worker_id uuid, p_repository text)
+returns boolean language sql stable security definer set search_path = '' as $$
+	select exists (select 1 from public.qorpera_threads as thread join public.qorpera_thread_checkouts as checkout on checkout.thread_id = thread.id
+		where thread.worker_id = p_worker_id and checkout.repository = p_repository)
+$$;
+
+-- WHY: the care of repositories waits for an hour in which no session of the company is in a turn, and a company that is always at work has none unless its threads make one.
+create function public.qorpera_threads_care_waits(p_profile_id uuid, p_at timestamptz)
+returns boolean language sql stable security definer set search_path = '' as $$
+	select exists (select 1 from public.qorpera_code_repositories as repository where repository.profile_id = p_profile_id and repository.care_enabled
+		and (repository.care_until > p_at or repository.next_care_at <= p_at and extract(epoch from p_at - repository.next_care_at)::bigint % 86400 < 3600))
+$$;
+
+create function public.qorpera_threads_care_together(p_profile_id uuid, p_at timestamptz)
+returns void language sql security definer set search_path = '' as $$
+	update public.qorpera_code_repositories set next_care_at = p_at
+	where profile_id = p_profile_id and care_enabled and next_care_at > p_at and next_care_at < p_at + interval '5 hours'
+$$;
+
+create function public.qorpera_threads_note(p_profile_id uuid)
+returns text language sql stable security definer set search_path = '' as $$
+	select case when public.qorpera_threads_on(p_profile_id) then E'\n\n# The threads of the company\n'
+		|| 'This company works in threads: each is one agent with a goal of its own that is always at work, in everything the company has. Start no interface sessions and no missions here. '
+		|| 'Look at how they stand. When you know something one of them does not, tell it. What needs a member goes to the member.' || E'\n'
+		|| coalesce((select string_agg(format('%s. %s (%s%s): %s%s', thread.number, thread.name, standing.now, coalesce(', ' || standing.why, ''), thread.goal,
+			coalesce(E'\n   Last: ' || (select round.left_off from public.qorpera_thread_rounds as round where round.thread_id = thread.id and round.left_off is not null order by round.number desc limit 1), '')),
+			E'\n' order by thread.number) from public.qorpera_threads as thread cross join lateral public.qorpera_thread_now(thread) as standing
+			where thread.profile_id = p_profile_id and thread.state <> 'ended'), 'There are none yet. A member starts them.') end
+$$;
+
 do $$
 declare v_name regprocedure;
 begin
@@ -1659,6 +1712,30 @@ declare
 			|| E'\tif v_session.worker_id is null or v_session.state = ''discarded'' then\n'],
 		array['public.qorpera_surface_claim_pending_jobs_for_lane(integer,text)',
 			E'v_held := public.qorpera_sessions_without_place(v_now);', E'v_held := public.qorpera_sessions_without_place(v_now) || public.qorpera_threads_held_strangers();'],
+		array['public.qorpera_native_surface_start_session(uuid,uuid,text,text,text,text,integer,text,text[],text,boolean,uuid,uuid,uuid,text,text[],integer)',
+			E'begin\n\tperform public.qorpera_interface_mission_payer_matches(p_profile_id, p_mission_id, v_payer);\n',
+			E'begin\n\tif public.qorpera_threads_on(p_profile_id) then\n'
+			|| E'\t\traise exception ''This company works in threads, so nobody starts a session beside them. Tell the thread it belongs to, or ask the member to start a thread for it'' using errcode = ''55000''; end if;\n'
+			|| E'\tperform public.qorpera_interface_mission_payer_matches(p_profile_id, p_mission_id, v_payer);\n'],
+		array['public.qorpera_native_mission_create(uuid,text,text,uuid,jsonb,uuid)',
+			E'begin\n\tif char_length(v_title) < 1',
+			E'begin\n\tif public.qorpera_threads_on(p_profile_id) then\n'
+			|| E'\t\traise exception ''This company works in threads, so nobody starts a mission beside them. Tell the thread it belongs to, or ask the member to start a thread for it'' using errcode = ''55000''; end if;\n'
+			|| E'\tif char_length(v_title) < 1'],
+		array['public.qorpera_surface_trigger_automation(uuid)',
+			E'coalesce(public.qorpera_places_note(v_auto.profile_id), '''')', E'coalesce(public.qorpera_threads_note(v_auto.profile_id), public.qorpera_places_note(v_auto.profile_id), '''')'],
+		array['public.qorpera_fill_places_pace(uuid)',
+			E'steps.wait[1 + least(4, greatest(counted.empty_looks, counted.failures - 1))],\n',
+			E'case when public.qorpera_threads_on(p_profile_id) then interval ''1000 years''\n\t\t\telse steps.wait[1 + least(4, greatest(counted.empty_looks, counted.failures - 1))] end,\n'],
+		array['public.qorpera_code_care_step(text,text,uuid,text,text,uuid,text)',
+			E'\t\t\twhere session.environment_id = p_environment_id and session.repository ->> ''host'' = ''qorpera''\n\t\t\t\tand session.repository ->> ''owner'' = p_repository_owner and session.repository ->> ''name'' = p_name\n',
+			E'\t\t\twhere session.environment_id = p_environment_id and session.repository ->> ''host'' = ''qorpera''\n'
+			|| E'\t\t\t\tand (session.repository ->> ''owner'' = p_repository_owner and session.repository ->> ''name'' = p_name\n'
+			|| E'\t\t\t\t\tor public.qorpera_thread_had_checkout(session.worker_id, p_repository_owner || ''/'' || p_name))\n'],
+		array['public.qorpera_archive_quiet_coding_sessions(text)',
+			E'\t\twhere session.archived_at is null and worker.state <> ''active''\n', E'\t\twhere session.archived_at is null and worker.state <> ''active'' and not public.qorpera_thread_keeps_checkouts(worker.id)\n'],
+		array['public.qorpera_archive_quiet_coding_sessions(text)',
+			E'\t\t\tif v_worker.state <> ''active'' and exists (', E'\t\t\tif v_worker.state <> ''active'' and not public.qorpera_thread_keeps_checkouts(v_worker.id) and exists ('],
 		array['public.qorpera_places_used(uuid,uuid,timestamptz)',
 			E'\t) as work\n',
 			E'\t\tunion all\n\t\tselect thread.id from public.qorpera_threads as thread left join public.qorpera_coding_sessions as body on body.worker_id = thread.worker_id\n'
