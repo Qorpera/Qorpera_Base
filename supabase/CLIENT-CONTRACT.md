@@ -2840,9 +2840,13 @@ Five calls for signed-in members of the company; the shapes are `ThreadsPage`, `
   what stands already is not said again (`23505`). The same `p_client_id` answers the same.
 - `qorpera_read_standing_words(p_profile_id)`: `words` that stand, the newest last, and the last ten `takenBack`, the newest first. `heard` of `of` counts the threads that live now; for a word
   that was taken back it counts who has heard that.
-- `wishes` on a hand-in (`20261001524800`): what people wrote on its card since the last yes or no on that thing, each with `by`, `says`, `at`, what the agent says of it (`done`, `did`) and
+- `wishes` on a hand-in (`20261001524800`): what people wrote on the cards of that thing and nobody has decided yet, each with `by`, `says`, `at`, what the agent says of it (`done`, `did`) and
   what a stranger saw (`met` is `met`, `not_met`, `unseen` or null where nobody has looked, and `saw` in their own words). `done` false: it was not done, and `did` says why. What is `not_met` comes
-  before nobody: the hand-in is `sent_back`. A wish written after the hand-in was made is not in it; it is the newest line with that `handInId`.
+  before nobody: the hand-in is `sent_back`. `stands` says where it is beside this version: `in`, a stranger looks at it in this one; `answered`, by an earlier version or by `did`; `behind`,
+  nobody has looked, because eight at most are looked at in one version, the oldest first; `after`, written after this version and not in it yet. A yes or a no closes `in` and `answered`;
+  `behind` and `after` stay open for the next version, so a page says so beside the yes.
+- `qorpera_withdraw_wish(p_thread_id, p_wish)`: whoever wrote it takes it back, where `mayWithdraw` is true. `p_wish` is its `wish`, and the answer is the line that says so, with
+  `withdraws`. The same again answers the same. `42501` for somebody else's, `55000` when a yes or a no has answered it. The agent reads the line in its next round and is not woken for it.
 - A page hears changes on the live topic `threads`. `qorpera_read_company_sessions` lists no hand-ins: a thread at work is one row, and so is a stranger.
 
 ### The company as its sessions (20261001523500_company_as_sessions)

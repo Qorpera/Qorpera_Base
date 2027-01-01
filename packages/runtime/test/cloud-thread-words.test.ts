@@ -64,6 +64,7 @@ describe("what a thread reads", () => {
 			# What people asked for on the card of a thing, and it is open until their yes or no
 			- Wish 9, Website, Dana, 4 January, 09:20 UTC: "The button must be green." You have not answered it.
 			When you hand in that thing, say in \`wishes\` what you did about each that you have not answered, or that was not so. Somebody who does not know your answer then looks whether it is so.
+			More wait behind these: 3 for Website. You hear them when these have their answer.
 
 			# What must be true for the company and nobody has shown yet
 			> 1. Somebody who has never heard of us gets a time without calling.
@@ -106,6 +107,7 @@ describe("what a thread reads", () => {
 			# What people asked for on the card of a thing, and it is open until their yes or no
 			- Wish 9, Website, Dana, 4 January, 09:20 UTC: "The button must be green." You have not answered it.
 			When you hand in that thing, say in \`wishes\` what you did about each that you have not answered, or that was not so. Somebody who does not know your answer then looks whether it is so.
+			More wait behind these: 3 for Website. You hear them when these have their answer.
 
 			# What must be true for the company and nobody has shown yet
 			> 1. Somebody can book without calling.
@@ -151,6 +153,7 @@ describe("what a thread reads", () => {
 			# What people asked for on the card of a thing, and it is open until their yes or no
 			- Wish 9, Website, Dana, 4 January, 09:20 UTC: "The button must be green." You have not answered it.
 			When you hand in that thing, say in \`wishes\` what you did about each that you have not answered, or that was not so. Somebody who does not know your answer then looks whether it is so.
+			More wait behind these: 3 for Website. You hear them when these have their answer.
 
 			# Said here before
 			- Ida, 5 January, 15:30 UTC: Tuesdays we are closed.
@@ -562,6 +565,32 @@ describe("what the database tells", () => {
 		}
 	});
 
+	it("says how many wishes wait behind, and calls only an open one a wish", () => {
+		const [asked] = example.wishes;
+		const card = { ...example.words[1]!, answers: null, handInId: example.handIns[0]!.handInId };
+		const turn = {
+			...example,
+			wishes: [{ ...asked!, wish: 31 }],
+			wishesBehind: [
+				{ thing: asked!.thing, more: 3 },
+				{ thing: "portal", more: 0 },
+			],
+			words: [
+				{ ...card, seq: 31, says: "Bigger." },
+				{ ...card, seq: 32, says: 'I take back what I asked for here: "Smaller."' },
+			],
+			lately: [{ ...card, seq: 12, says: "Settled long ago." }],
+		};
+		for (const remembers of [true, false]) {
+			const prompt = threadPrompt(turn, remembers);
+			expect(prompt).toContain("More wait behind these: 3 for Website. You hear them when these have their answer.");
+			expect(prompt.match(/\(wish \d+\)/g)).toEqual(["(wish 31)"]);
+			expect(threadPrompt({ ...turn, wishesBehind: [] }, remembers)).not.toContain("More wait behind");
+		}
+		expect(threadWordLine(turn.words[0]!, example.handIns)).toContain("(wish 31)");
+		expect(threadWordLine(turn.words[1]!, example.handIns)).not.toContain("(wish");
+	});
+
 	describe("when there is more than fits", () => {
 		const at = (minute: number): string => new Date(Date.UTC(2027, 0, 1, 9, minute)).toISOString();
 		const long = (mark: string, length: number): string =>
@@ -640,6 +669,26 @@ describe("what the database tells", () => {
 			expect(prompt).toContain("- `to prove`");
 			expect(prompt).toContain("last0-ends");
 			expect(prompt).toContain("last1-ends");
+		});
+
+		it("keeps short what eight things say of themselves, and reads each whole", () => {
+			const things = Array.from({ length: 8 }, (_, n) => ({
+				...example.things[0]!,
+				slug: `thing-${n}`,
+				...(n % 2
+					? { path: null, unavailable: long(`closed${n}`, 4_000) }
+					: { stillHolds: long(`holds${n}`, 4_000) }),
+			}));
+			const turn = { ...example, things, wishes: [], lately: words("last", 3, 500) };
+			for (const remembers of [true, false]) {
+				const prompt = threadPrompt(turn, remembers);
+				expect(prompt.length).toBeLessThan(20_000);
+				expect(prompt.match(/`read: "things"`/g)).toHaveLength(8);
+				for (let n = 0; n < 3; n += 1) expect(prompt).toContain(`last${n}-ends`);
+				expect(prompt).not.toContain("# Left out here");
+			}
+			const read = threadReads(turn, "things");
+			for (let n = 0; n < 8; n += 1) expect(read).toContain(`${n % 2 ? "closed" : "holds"}${n}-ends`);
 		});
 
 		it("says nothing of it when everything fits", () => {

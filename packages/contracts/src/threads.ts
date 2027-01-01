@@ -186,6 +186,9 @@ export interface ThreadStandingWord {
 export const THREAD_WISH_ANSWERS = ["met", "not_met", "unseen"] as const;
 export type ThreadWishAnswer = (typeof THREAD_WISH_ANSWERS)[number];
 
+export const THREAD_WISH_STANDS = ["in", "answered", "behind", "after"] as const;
+export type ThreadWishStands = (typeof THREAD_WISH_STANDS)[number];
+
 export interface ThreadWish {
 	readonly wish: number;
 	readonly by: string;
@@ -195,6 +198,11 @@ export interface ThreadWish {
 	readonly did: string | null;
 	readonly met: ThreadWishAnswer | null;
 	readonly saw: string | null;
+}
+
+export interface ThreadWishOnCard extends ThreadWish {
+	readonly stands: ThreadWishStands;
+	readonly mayWithdraw: boolean;
 }
 
 export interface ThreadWishAsked {
@@ -350,6 +358,7 @@ export interface ThreadTurn {
 	readonly sentLetters: readonly ThreadSentLetter[];
 	readonly mailboxes: readonly string[];
 	readonly wishes: readonly (ThreadWish & { readonly thing: string })[];
+	readonly wishesBehind: readonly { readonly thing: string; readonly more: number }[];
 	readonly company: string | null;
 	readonly standing: readonly ThreadStandingWord[];
 }
@@ -439,6 +448,7 @@ export interface ThreadEntry {
 	readonly from: ThreadSpeaker;
 	readonly says: string;
 	readonly handInId: string | null;
+	readonly withdraws: number | null;
 	readonly about: { readonly title: string; readonly saw: string } | null;
 	readonly question: {
 		readonly askId: string;
@@ -464,7 +474,7 @@ export interface ThreadHandIn {
 	readonly summary: string;
 	readonly says: string;
 	readonly holds: readonly { readonly headSha: string; readonly title: string }[];
-	readonly wishes: readonly ThreadWish[];
+	readonly wishes: readonly ThreadWishOnCard[];
 	readonly tried: { readonly worked: boolean; readonly saw: string } | null;
 	readonly mayDecide: boolean;
 	readonly askedAt: string;
@@ -641,6 +651,11 @@ export interface ThreadCalls {
 		},
 		ThreadEntry
 	>;
+	readonly qorpera_withdraw_wish: ThreadCall<
+		"web",
+		{ readonly p_thread_id: string; readonly p_wish: number },
+		ThreadEntry
+	>;
 	readonly qorpera_change_thread: ThreadCall<
 		"web",
 		{ readonly p_thread_id: string; readonly p_change: ThreadChange },
@@ -712,6 +727,7 @@ export const THREAD_CALLS = {
 			p_hand_in_id: "optional",
 		},
 	},
+	qorpera_withdraw_wish: { by: "web", args: { p_thread_id: "required", p_wish: "required" } },
 	qorpera_change_thread: { by: "web", args: { p_thread_id: "required", p_change: "required" } },
 	qorpera_refuse_hand_in: {
 		by: "web",
@@ -771,8 +787,10 @@ export const THREAD_PROMISES = {
 		"A stranger that is stopped because its hand-in was revised says nothing: no word, and the hand-in stays as it was asked for.",
 		"started, recorded and settled speak of the repository, so they are the same for every thing that lies in it. started is false only while it has never had a commit. recorded is true only while a recorded change there has not landed: not for a hand-in that was only asked for, and not for one that was refused without a recorded change. settled holds what this thread has had landed, undone and dropped there, the newest first. checks is the switch of the repository of that hand-in.",
 		"holds lists what a stranger has seen come true of a hand-in, the oldest first, each with the commit it ended at. A no refuses all of it, unless qorpera_refuse_hand_in names what may come back. That call takes what was shown, each open change with its commit, and refuses with changed when it is not that any more. Then settled carries both lists, parts for what is refused and back for what may come back, the oldest first in each and together at most THREAD_LIMITS.settled, and the word to the thread names the commits. What is seen beyond that number joins the newest, so that the ends still cover every commit. Without them everything up to headSha is refused.",
-		"A wish is what a person wrote on the card of a hand-in (handInId, and no answer to a question). It is open until the next yes or no on that thing, and wish is its seq. qorpera_thread_hands_in takes wishes: for each, done true with one sentence on what was changed because of it, or done false and why not. When the field is there and leaves out an open wish of which nothing was said, or which was not met, it is refused with wishes_open.",
-		"The stranger who tries the hand-in gets the open wishes word for word as ThreadWishAsked, without what the thread says it did, except those it says it did not do. It answers each as ThreadWishSeen in checksSummary.wishes: all of them, once. One that is not met sends the hand-in back with what was seen. One that cannot be seen from outside stops nothing and stands there as unseen. met is null where nobody has looked.",
+		"A wish is what a person wrote on the card of a hand-in (handInId, and no answer to a question), and wish is its seq. It is open until a yes or a no to a version that answered it, or until the one who wrote it takes it back with qorpera_withdraw_wish. qorpera_thread_hands_in takes wishes: for each, done true with one sentence on what was changed because of it, or done false and why not. When the field is there and leaves out a wish from the turn's list of which nothing was said, or which was not met, it is refused with wishes_open.",
+		"A version is looked at for THREAD_LIMITS.wishes open wishes of a thing: those without an answer first, the oldest before the newer. The turn lists them in wishes, and wishesBehind says how many more wait for each thing. Nobody is refused a wish, and none is dropped: what waits behind is asked as soon as those before it have their answer.",
+		"wishes on a hand-in holds them all, and stands says where each is: in, it is asked of the stranger who tries this version; answered, an earlier version answered it or the thread says why it was not done; behind, it waits behind the others and nobody has looked; after, it was written after this version was handed in and is not in it yet. A yes or a no closes in and answered. What stands behind or after stays open for the next version.",
+		"The stranger gets the wishes that are in the version word for word as ThreadWishAsked, without what the thread says it did. It answers each as ThreadWishSeen in checksSummary.wishes: all of them, once. A report of passed or failed without them is refused. One that is not met sends the hand-in back with what was seen. One that cannot be seen from outside stops nothing and stands there as unseen. met is null where nobody has looked.",
 		"Nothing of a thread is applied directly, whatever its thing allows: every hand-in waits for a yes.",
 		"What goes wrong with a hand-in is sent back with a word: a stranger who could not do it or could not try, a build or a check that failed, a clash when it lands. It starts no reconciliation and no run of the Co-Founder, and the thread's hand-ins start no run at all except a stranger. qorpera_reconcile_surface_changes refuses the change of a hand-in. The session of a hand-in has an origin_kind of its own, thread, which brings no check-in forward.",
 		"Nothing that happens to a hand-in cancels, archives or cleans up the worker of its thread. No hand-in names that worker, and that worker names no session.",

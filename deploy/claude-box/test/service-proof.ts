@@ -11,6 +11,7 @@ import { build } from "esbuild";
 import { codingSessionChannelEnvironment, injectCodingChannelExecEnv } from "../../../packages/runner-orchestrator/src/coding-channel-proxy.ts";
 import { codingFolderGitEnvironment } from "../../../packages/runner-orchestrator/src/coding-host-utils.ts";
 import { HttpCloudCodingCommandService } from "../../../packages/runtime/src/cloud-coding-command-http.ts";
+import { cloudRunnerJobFailureIsCutOff } from "../../../packages/runtime/src/cloud-runner-worker.ts";
 import { HttpNativeProviderComputerBridge } from "../../../packages/runtime/src/cloud-native-provider.ts";
 import { CLOUD_RUNTIME_BUNDLE_SHA256, CLOUD_RUNTIME_MODEL_POLICY_SHA256, CLOUD_RUNTIME_NATIVE_BINARY_SHA256 } from "../../../packages/runtime/src/cloud-runtime-bundle.generated.ts";
 import { postgrestStatus } from "../../../scripts/lib/prove-standin.mjs";
@@ -339,6 +340,7 @@ interface Played {
 	readonly ms: number;
 	readonly requests: readonly string[];
 	readonly binding: Fields;
+	readonly leaseHash: string;
 	readonly endedAt: number;
 }
 async function plays(name: string, given: typeof script, during: (runner: { terminate(reason: string): Promise<void> }) => Promise<void> = async () => undefined, without: readonly (keyof typeof KEYS)[] = []): Promise<Played> {
@@ -347,7 +349,8 @@ async function plays(name: string, given: typeof script, during: (runner: { term
 	playing = undefined;
 	const binding = await session.json("select pg_temp.tr_goes()::text;");
 	const leaseToken = token();
-	await sql(`update public.qorpera_runner_jobs set lease_token_sha256 = '${createHash("sha256").update(leaseToken).digest("hex")}' where id = '${binding.jobId}';`);
+	const leaseHash = createHash("sha256").update(leaseToken).digest("hex");
+	await sql(`update public.qorpera_runner_jobs set lease_token_sha256 = '${leaseHash}' where id = '${binding.jobId}';`);
 	const { worker_id: worker } = await row("select * from pg_temp.tr_thread()");
 	await onMachine(`for n in shop portal; do d=/company/code/surfaces/$n/worktrees/${worker}; [ -d $d ] && continue; mkdir -p $d && cd $d && git init -q && echo '<h1>'$n'</h1>' > index.html && git add . && git -c user.name=S -c user.email=s@example.invalid commit -qm first; done; mkdir -p /company/code/company/desk/worktrees/${worker}`);
 	await starts(binding.computeIdentityId, without);
@@ -383,17 +386,35 @@ async function plays(name: string, given: typeof script, during: (runner: { term
 	clearTimeout(giveUp);
 	clearInterval(beats);
 	const endedAt = Date.now();
-	if (code !== "completed") await sql(`delete from public.qorpera_native_provider_connection_leases where id = '${binding.leaseId}';`);
+	if (code !== "completed")
+		await service(`select to_jsonb(public.qorpera_release_native_provider_connection_lease('${binding.leaseId}', '${binding.runnerId}', repeat('2', 64), '${binding.jobId}', '${leaseHash}', '${/stopped/.test(await message) ? "revoked" : "released"}'))`);
 	await beside;
-	return { code, message: await message, ms: endedAt - from, requests: requests.slice(before), binding, endedAt };
+	return { code, message: await message, ms: endedAt - from, requests: requests.slice(before), binding, leaseHash, endedAt };
 }
 const HEARTBEATS = (binding: Fields): string => `select pg_temp.cis_service(format('select to_jsonb(public.qorpera_heartbeat_coding_session(%L, %L, 60))', (pg_temp.tr_thread()).worker_id, pg_temp.tr_token())) is not null;
 ${[["qorpera_runner_jobs", "lease_expires_at"], ["qorpera_runner_job_claims", "lease_expires_at"], ["qorpera_runner_assignments", "expires_at"], ["qorpera_native_provider_connection_leases", "expires_at"]].map(([table, column]) => `update public.${table} as whole_row set ${column} = clock_timestamp() + interval '120 seconds' where to_jsonb(whole_row)::text ~ '${binding.jobId}|${binding.runId}' and whole_row.${column} > clock_timestamp();`).join("\n")}`;
 const ends = (binding: Fields) => sql(`select pg_temp.tr_ends(${literal(binding)});`);
-const breaks = async (binding: Fields): Promise<void> => {
-	await sql(`select pg_temp.tr_breaks(${literal(binding)}); select pg_temp.tr_committed();`);
+const goOn = async (): Promise<void> => {
 	const { id } = await row("select * from pg_temp.tr_thread()");
 	await session.json(`select pg_temp.cis_member(pg_temp.cis_dana(), ${quoted(`select public.qorpera_write_in_thread('${id}', '${randomUUID()}', 'Go on, please.')`)})::text;`);
+};
+// The runner is gone and reports nothing: the run ends when its lease has lapsed.
+const lapses = async ({ binding }: Played): Promise<void> => {
+	await sql(`select pg_temp.tr_breaks(${literal(binding)}); select pg_temp.tr_committed();`);
+	await goOn();
+};
+// What the runner reports, through the function it calls, and then what the coding executor makes of it.
+const reports = async ({ binding, leaseHash, message }: Played): Promise<string> => {
+	const said = message.replace(/[A-Za-z0-9_-]{43}/g, "[redacted]").slice(0, 1_000).trim();
+	const again = cloudRunnerJobFailureIsCutOff(new Error(said), 1);
+	await service(`select public.qorpera_fail_runner_job('${binding.runnerId}', repeat('2', 64), '${binding.jobId}', '${leaseHash}', ${literal(said)}, ${again})`);
+	const job = await row(`select status, last_error from public.qorpera_runner_jobs where id = '${binding.jobId}'`);
+	check("the run has ended for good and is not started again", job.status === "failed", job);
+	const { worker_id: worker } = await row("select * from pg_temp.tr_thread()");
+	const held = await sql("select pg_temp.tr_token();");
+	await service(`select to_jsonb(public.qorpera_complete_coding_turn(p_worker_id => '${worker}', p_lease_token => '${held}', p_outcome => 'failed', p_summary => ${literal(`The coding turn did not finish: ${String(job.last_error).slice(0, 500)}`)}))`);
+	await sql("select pg_temp.tr_committed(); select pg_temp.tr_pass();");
+	return String(job.last_error);
 };
 const until = async (what: string, test: () => Promise<boolean>, ms = 60_000): Promise<void> => {
 	for (const last = Date.now() + ms; Date.now() < last; await delay(150)) if (await test()) return;
@@ -436,8 +457,10 @@ async function everything(): Promise<void> {
 	await onMachine("rm -f /tmp/begun");
 	let stop = { asked: 0, done: 0 };
 	const memory = await saves();
-	const restarted = await plays("the service is restarted in the middle of a round", async function* () {
-		yield [bash("echo OSPREY", "A step before the restart")];
+	const restarted = await plays("the service is restarted in the middle of a round", async function* (prompt) {
+		const shop = /`shop`[^\n]*?Your copy: (\/company\/\S+?)\.(?:\s|$)/.exec(prompt)?.[1] ?? "/nowhere";
+		const seen = yield [bash(`cd ${shop} && echo '<p>Soon</p>' >> index.html && git add -A && git commit -qm Soon && echo HEAD=$(git rev-parse HEAD); echo OSPREY`, "A step before the restart")];
+		yield [tool("mcp__qorpera__hand_in", { thing: "shop", commit: /HEAD=([0-9a-f]{40})/.exec(seen)?.[1] ?? "", title: "Soon", summary: "It says soon.", trueNow: "One sees that it comes soon.", tryIt: "Open it." })];
 		yield [bash(HANG, "Something long")];
 		return "Never said.";
 	}, async () => {
@@ -455,7 +478,9 @@ async function everything(): Promise<void> {
 	const savedIn = channels.filter(({ at, answer }) => at >= stop.asked && !/^(?:ended|says) /.test(answer));
 	check("before the runner gave the lease back", savedIn.length > 0 && savedIn.every(({ answer }) => answer === "opened"), savedIn);
 	check("no Claude is left, and its command is gone from the machine", (await processes()) === 0 && !(await alive()), await processes());
-	await sql(`select pg_temp.tr_breaks(${literal(restarted.binding)}); update public.qorpera_runner_jobs set last_error = ${quoted(restarted.message)} where id = '${restarted.binding.jobId}'; select pg_temp.tr_committed(); select pg_temp.tr_pass();`);
+	const recorded = await reports(restarted);
+	check("the run had output, so what is recorded does not end with the name", /\[code=THREAD_CUT_OFF\]; durable attempt output requires review$/.test(recorded), recorded);
+	check("what it handed in before the cut is not lost", (await row("select * from pg_temp.tr_hand_in('shop')")).state === "asked");
 	const cut = await row("select failed, rests_until, trouble, due from pg_temp.tr_thread()");
 	check("the database knows it for what it was: no failure, no rest, and the next round is due without anybody's word", cut.failed === 0 && cut.rests_until === null && cut.trouble === null && cut.due !== null, cut);
 
@@ -486,7 +511,8 @@ async function everything(): Promise<void> {
 	check("the runner hears it at once", killed.code !== "completed" && killed.ms < 60_000, `${killed.code}, ${killed.ms} ms`);
 	check("no Claude is left", (await processes()) === 0);
 	check("its command is gone from the machine", !(await alive()));
-	await breaks(killed.binding);
+	await reports(killed);
+	await goOn();
 	const back = await plays("the next round after the kill", async function* () {
 		return "Here again.";
 	});
@@ -509,7 +535,7 @@ async function everything(): Promise<void> {
 	});
 	check("the round ends", without.code !== "completed", without.code);
 	check("no Claude is left, and its command is gone from the machine", (await processes()) === 0 && !(await alive()));
-	await breaks(without.binding);
+	await lapses(without);
 	const later = await plays("the next round after that", async function* () {
 		return "Once more.";
 	});
@@ -534,7 +560,8 @@ async function everything(): Promise<void> {
 	const newFiles = (await kept()).filter((file) => !files.includes(file));
 	check("the service runs under the unit's own limits", /^\/usr\/(?!local).* size 1 1 bytes 00000000$/.test(limits), limits);
 	check("a crash keeps nothing on the disk", newFiles.length === 0, newFiles);
-	await breaks(crashed.binding);
+	await reports(crashed);
+	await goOn();
 
 	for (const [without, named] of [["coding", "THREAD_HOST_HAS_NO_CODING"], ["box", "THREAD_HOST_HAS_NO_CLAUDE_BOX"]] as const) {
 		if (without === "box") await exec("sudo", ["rm", `${P}/sshfs`]);
@@ -546,7 +573,8 @@ async function everything(): Promise<void> {
 		check("refuses at once and by name", refused.code === named && refused.ms < 10_000, `${refused.code}, ${refused.ms} ms`);
 		check("says so when it starts", (await journal()).includes(`This host carries no threads: ${named}`));
 		check("and starts no Claude", requests.length === asked);
-		await breaks(refused.binding);
+		await reports(refused);
+		await goOn();
 		await sql("update public.qorpera_threads set rests_until = null;");
 	}
 	check("no heartbeat was lost", heartbeatsLost.length === 0, heartbeatsLost);

@@ -216,6 +216,14 @@ export function parseThreadTurn(
 							saw: maybe(wish.saw, `${label}.saw`, 2 * THREAD_LIMITS.wishSawChars),
 						};
 					}),
+		wishesBehind:
+			turn.wishesBehind === undefined
+				? []
+				: list(turn.wishesBehind, "turn.wishesBehind", 64).map((item, at) => {
+						const label = `turn.wishesBehind[${at}]`;
+						const behind = parseRecord(item, label);
+						return { thing: text(behind.thing, `${label}.thing`, 64), more: count(behind.more, `${label}.more`) };
+					}),
 		company: maybe(turn.company, "turn.company"),
 		standing:
 			turn.standing === undefined

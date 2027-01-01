@@ -57,18 +57,28 @@ function speaker(word: ThreadWord): string {
 	return word.from.kind === "member" ? name : `${name}, an agent`;
 }
 
-function about(word: ThreadWord, handIns: readonly ThreadHandInBrief[]): string {
+const TAKES_BACK = "I take back what I asked for here:";
+
+function about(word: ThreadWord, handIns: readonly ThreadHandInBrief[], open?: ReadonlySet<number>): string {
 	const handIn = handIns.find((item) => item.handInId === word.handInId);
 	if (handIn) {
-		const wish = word.from.kind === "member" && !word.answers ? ` (wish ${word.seq})` : "";
-		return `, about ${inQuotes(handIn.title)}${wish}`;
+		const asks = open
+			? open.has(word.seq)
+			: word.from.kind === "member" && !word.answers && !word.says.startsWith(TAKES_BACK);
+		return `, about ${inQuotes(handIn.title)}${asks ? ` (wish ${word.seq})` : ""}`;
 	}
 	return word.answers ? ", to your question" : "";
 }
 
-export function threadWordLine(word: ThreadWord, handIns: readonly ThreadHandInBrief[] = []): string {
-	return `${speaker(word)}${about(word, handIns)}, ${threadTime(word.at)}: ${under(word.says, word.from.kind === "member" ? "" : "| ")}`;
+export function threadWordLine(
+	word: ThreadWord,
+	handIns: readonly ThreadHandInBrief[] = [],
+	open?: ReadonlySet<number>,
+): string {
+	return `${speaker(word)}${about(word, handIns, open)}, ${threadTime(word.at)}: ${under(word.says, word.from.kind === "member" ? "" : "| ")}`;
 }
+
+const openWishes = (turn: ThreadTurnRead): ReadonlySet<number> => new Set(turn.wishes.map(({ wish }) => wish));
 
 export function threadWordsSaid(words: readonly ThreadWord[], handIns: readonly ThreadHandInBrief[] = []): string {
 	return words.map((word) => threadWordLine(word, handIns)).join("\n\n");
@@ -87,15 +97,21 @@ const HAND_IN_WORDS: Readonly<Partial<Record<ThreadHandInBrief["state"], string>
 	dropped: "was turned down",
 };
 
-function things(turn: ThreadTurnRead): string[] {
+const THING_IN_PROMPT_CHARS = 400;
+
+function things(turn: ThreadTurnRead, whole = false): string[] {
 	return turn.things.map((thing) => {
 		const title = oneLine(thing.title);
 		const live = thing.liveUrl ? `live at ${oneLine(thing.liveUrl)}` : "not open to anybody yet";
+		const told = (text: string): string =>
+			whole
+				? oneLine(text)
+				: short(oneLine(text), THING_IN_PROMPT_CHARS, ' (`my_goal` reads it whole: `read: "things"`)');
 		if (!thing.path)
-			return `- ${title}, ${live}. You have no copy this time: ${short(oneLine(thing.unavailable ?? "it could not be opened"), 600)}`;
+			return `- ${title}, ${live}. You have no copy this time: ${told(thing.unavailable ?? "it could not be opened")}`;
 		const behind =
 			thing.behindMain > 0 ? " Others have changed it since: merge main into your copy before you go on." : "";
-		const holds = thing.stillHolds ? ` ${short(oneLine(thing.stillHolds), 600)}` : "";
+		const holds = thing.stillHolds ? ` ${told(thing.stillHolds)}` : "";
 		return `- ${title} (\`${oneLine(thing.slug)}\`), ${live}. Your copy: ${oneLine(thing.path)}.${behind}${holds}`;
 	});
 }
@@ -131,7 +147,7 @@ const othersTitle = (turn: ThreadTurnRead): string =>
 	`What the others do (they know you as ${inQuotes(turn.thread.name)}, ${turn.thread.number})`;
 
 const newWords = (turn: ThreadTurnRead): string[] =>
-	turn.words.map((word) => `- ${threadWordLine(word, turn.handIns)}`);
+	turn.words.map((word) => `- ${threadWordLine(word, turn.handIns, openWishes(turn))}`);
 
 function letters(turn: ThreadTurnRead): string[] {
 	if (turn.letters.length === 0) return [];
@@ -150,6 +166,7 @@ const READABLE = [
 	"words",
 	"wishes",
 	"hand-ins",
+	"things",
 	"letters",
 	"sent letters",
 	"before",
@@ -182,6 +199,7 @@ const LEAVES_FIRST: Readonly<Record<Readable, number>> = {
 	"sent letters": 5,
 	letters: 6,
 	"hand-ins": 7,
+	things: STAYS,
 	words: 8,
 	wishes: 9,
 	new: 10,
@@ -297,7 +315,7 @@ export function threadPrompt(
 			name: "wishes",
 			wish: wish.wish,
 		})),
-		note: WISHES_NOTE,
+		note: [WISHES_NOTE, ...wishesBehind(turn)].join("\n"),
 	};
 	const before = (title: string): Part => ({ title, items: saidItems("words", turn.lately, lately(turn)) });
 	const machine = newMachine
@@ -384,6 +402,7 @@ export function threadReads(turn: ThreadTurnRead, asked: string): string {
 		words: lately(turn),
 		wishes: turn.wishes.map((item) => wishLine(turn, item, true)),
 		"hand-ins": handIns(turn, true),
+		things: things(turn, true),
 		letters: letters(turn),
 		"sent letters": sent(turn),
 		before: ownPast(turn),
@@ -416,6 +435,16 @@ function wishStands({ done, did, met, saw }: ThreadTurnRead["wishes"][number]): 
 	return done ? `${said} Nobody has looked at it yet.` : said;
 }
 
+function wishesBehind(turn: ThreadTurnRead): string[] {
+	const behind = turn.wishesBehind.filter(({ more }) => more > 0);
+	if (behind.length === 0) return [];
+	const named = behind.map(({ thing, more }) => {
+		const title = turn.things.find((item) => item.slug === thing)?.title ?? thing;
+		return `${more} for ${oneLine(title)}`;
+	});
+	return [`More wait behind these: ${named.join(", ")}. You hear them when these have their answer.`];
+}
+
 const WISH_IN_PROMPT_CHARS = 400;
 
 function wishLine(turn: ThreadTurnRead, wish: ThreadTurnRead["wishes"][number], whole = false): string {
@@ -439,7 +468,7 @@ function lately(turn: ThreadTurnRead): string[] {
 	return turn.lately.map((word) =>
 		word.from.kind === "thread" && word.from.number === turn.thread.number
 			? `- You, ${threadTime(word.at)}: ${under(word.says, "| ")}`
-			: `- ${threadWordLine(word, turn.handIns)}`,
+			: `- ${threadWordLine(word, turn.handIns, openWishes(turn))}`,
 	);
 }
 
