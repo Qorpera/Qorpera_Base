@@ -19,10 +19,7 @@
 # code host image is built and exported first (../../code-host/test/export-code-host-image.sh, which needs the
 # default storage pool and lxdbr0) and the node runs the company's code host from it, beside the coding machine, for
 # the session's repository. With P3_CUSTODY=1 as well, turns 2 to 9 prove a member's vault secret in custody in place
-# of the rest of Order 9, C2's turns and C1-V (test/p3-custody.mjs), and the run needs CUSTODY PROVEN. With P3_THREADS=1
-# the rounds of an agent thread take the place of all turns after the first (test/p3-threads.mjs), and the run needs
-# THREADS PROVEN. P3_PIECES=DIR keeps the two images and the folder program there, and a later run takes them from it: the
-# caller answers for it that they belong to the same tree.
+# of the rest of Order 9, C2's turns and C1-V (test/p3-custody.mjs), and the run needs CUSTODY PROVEN.
 # test/prove-coding-session-node.sh sets the node up; then test/p3-driver.mjs runs the test database here and the
 # executor in the node, for four turns of one coding session (ten on phase B without custody: C2's six keep a quiet turn
 # awake, kill the folder service inside the node, and narrow a folder a turn read, so its machine gets a new disk from

@@ -36,11 +36,6 @@
 // Then the tables, the node's files, the stand-in GitHub, the node's journal and the folder's git objects are searched
 // for the value's forms, and it prints CUSTODY PROVEN before SESSION PROVEN. No line it prints carries a form (withhold).
 //
-// With P3_THREADS=1 (phase B only) the session is an agent thread's worker, and its rounds take the place of all turns after
-// the first (p3-threads.mjs): two things checked out beside the home, commits in both over the shell's own channel, hand-ins
-// checked with their own repository's secrets, a hand-in that is dropped, and the time from a claim to a begun turn. It
-// prints THREADS PROVEN before SESSION PROVEN.
-//
 //   node deploy/coding-worker/test/p3-driver.mjs <project> <node VM> <coding image fingerprint> <package directory> <node facts JSON>
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";

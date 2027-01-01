@@ -9,6 +9,19 @@ Do not switch it on without the founder's yes.
 * The migrations need `20261001515000`, `20261001523000` and `20261001523500`. The first holds `qorpera_surface_sessions` while it
   runs (66 ms on the test database; it gives up after 3 s of waiting), the second checks the new constraints without stopping writes.
 * The runtime bundle, the coding executor and the web app must know threads. Deploy them first.
+* Each repository's own secrets need `20261001526000_thread_secrets.sql` (test 1523) and the company's secret broker of the same
+  release. Those two may go out in either order while no thread runs. Without one of them a thread's shell and the checks of its
+  hand-ins do not start where the company has a broker.
+
+### On a real coding machine
+
+Two things, their hand-ins and their secrets on a throwaway node inside a test machine, as root. It needs 40 GB of disk, about 9 GB
+of memory and an hour, and must end in `THREADS PROVEN`. `P3_PIECES` keeps the built images for the next run of the same tree.
+
+```sh
+QORPERA_CODING_CODEX=<the pinned Codex> P3_CODE_HOST=1 P3_THREADS=1 P3_PIECES=/var/tmp/<folder> \
+  bash deploy/coding-worker/test/prove-coding-session-vm.sh
+```
 
 ## 2. On
 
