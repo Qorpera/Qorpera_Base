@@ -4148,6 +4148,7 @@ export function mountApplication(
 							? new loaded.AgentThread(controller, threads, id, {
 									live,
 									isOwner: () => controller.store.get().team?.role === "owner",
+									canWrite: () => controller.store.get().team?.capabilities.write === true,
 									gone: left,
 								})
 							: new loaded.SessionThread(controller, surfaces, id, {

@@ -1,7 +1,7 @@
 import { THREAD_LIMITS, type ThreadEntry, type ThreadPage } from "@qorpera/contracts";
 import { button, formatPresentationDate, h, icon } from "../../ui/dom.ts";
 import { t } from "../../ui/preferences.ts";
-import { type EntryLook, entryLook, mayNotWriteWords, notHeardYet } from "../thread-words.ts";
+import { type EntryLook, entryLook, mayNotWriteWords, notHeardYet, titlesOf } from "../thread-words.ts";
 import { type SentWord, type ThreadRoom, unseenWords } from "../threads.ts";
 import { foundCard } from "./found-card.ts";
 import { cachedSurfaceMarkdown } from "./surface-thread-shared.ts";
@@ -223,10 +223,11 @@ export class ThreadTalk {
 			sent.flatMap((word) => (word.answers && word.state !== "refused" ? [word.answers] : [])),
 		);
 		const marks = this.#marks(page, entries);
+		const titles = titlesOf(entries);
 		const wanted: HTMLElement[] = [];
 		const kept = new Set<number>();
 		for (const entry of entries) {
-			const look = entryLook(entry, page, answering);
+			const look = entryLook(entry, page, answering, titles.get(entry.seq));
 			if (look.as === "none") continue;
 			const mark = marks.get(entry.seq) ?? "";
 			const key = JSON.stringify([look, mark]);

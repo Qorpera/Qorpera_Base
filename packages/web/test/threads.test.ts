@@ -18,7 +18,14 @@ import { CompanyController } from "../src/app/company.ts";
 import { attachCompanySessions, CompanySessions } from "../src/app/company-sessions.ts";
 import { parseRoute, routeHash } from "../src/app/router.ts";
 import { attachSurfaces } from "../src/app/surfaces-store.ts";
-import { carriesWords, entryLook, mayNotWriteWords, nowWords, resultState } from "../src/app/thread-words.ts";
+import {
+	carriesWords,
+	entryLook,
+	mayNotWriteWords,
+	nowWords,
+	resultState,
+	threadStands,
+} from "../src/app/thread-words.ts";
 import { attachThreads, type ThreadSurfaces, Threads, threadsOn } from "../src/app/threads.ts";
 import { NewThread } from "../src/app/views/new-thread.ts";
 import { SessionRail } from "../src/app/views/session-rail.ts";
@@ -66,7 +73,8 @@ const entry = (seq: number, changes: Partial<ThreadEntry> = {}): ThreadEntry => 
 const page = (changes: Partial<Page> = {}): Page => ({ ...PAGE, heardTo: 9_999, handIns: [], ...changes });
 const list = (changes: Partial<ThreadList> = {}): ThreadList => ({ ...LIST, ...changes });
 const offline = () => new TypeError("Failed to fetch");
-const refusal = (message: string, status = 400) => new CloudRpcError("qorpera", { message, code: "P0001" }, status);
+const refusal = (message: string, code = "P0001", status = 400) =>
+	new CloudRpcError("qorpera", { message, code }, status);
 
 const cleanup: (() => void)[] = [];
 beforeEach(() => {
@@ -161,7 +169,7 @@ async function company() {
 	return controller;
 }
 
-async function opened(shown: Page, options: { owner?: boolean; sessions?: readonly string[] } = {}) {
+async function opened(shown: Page, options: { owner?: boolean; reader?: boolean; sessions?: readonly string[] } = {}) {
 	const controller = await company();
 	const { client, now } = fakeThreads({ page: shown });
 	const surfaces = fakeSurfaces(options.sessions);
@@ -172,6 +180,7 @@ async function opened(shown: Page, options: { owner?: boolean; sessions?: readon
 	const source = new AgentThread(controller, threads, THREAD, {
 		live: () => document.createElement("span"),
 		isOwner: () => options.owner === true,
+		canWrite: () => options.reader !== true,
 		gone,
 	});
 	const view = new ThreadPage(controller, source);
@@ -257,6 +266,40 @@ describe("the words of a thread", () => {
 	it("never uses the words of the machinery", () => {
 		const shown = [...said(), ...looks().map(({ look }) => (look.as === "none" ? "" : look.says))].join(" ");
 		expect(shown).not.toMatch(/hand.?in|envelope|round|worker|surface|staged|interface|failed/i);
+	});
+
+	it("tells people in its own words what the platform writes to the agent, by the title of that moment", async () => {
+		const handed = (seq: number, says: string) => entry(seq, { kind: "handed_in", says, handInId: SITE.handInId });
+		const told = (seq: number, kind: ThreadEntry["kind"]) =>
+			entry(seq, { kind, from: PLATFORM, says: "Hand it in again with what does hold.", handInId: SITE.handInId });
+		await opened(
+			page({
+				entries: [handed(1, "First try"), told(2, "sent_back"), handed(3, "Second try"), told(4, "landed")],
+				handIns: [{ ...SITE, title: "Second try", state: "landed" }],
+			}),
+		);
+		expect(all(".thread-event > span").map((item) => item.textContent)).toEqual([
+			"Finished for Website: First try",
+			"Sent back to be mended: First try",
+			"Finished for Website: Second try",
+			"Approved: Second try",
+		]);
+	});
+
+	it("says that it needs somebody whatever else it waits for", () => {
+		const stands = (changes: Partial<ThreadSummary>) => threadStands(thread({ doing: null, ...changes }), NOW);
+		expect(stands({ now: "waits_for_place", needsYou: 1 })).toEqual({
+			tone: "needs",
+			says: "Needs you",
+			doing: "1 thing waits for you",
+		});
+		expect(stands({ now: "working", needsYou: 1, doing: "Reads" })).toMatchObject({
+			says: "Working now",
+			doing: "Reads",
+		});
+		expect(stands({ now: "rests", needsYou: 0, nowWhy: "2 rounds in a row moved nothing." }).doing).toBe(
+			"The last time moved nothing.",
+		);
 	});
 
 	it("says calmly that a waiting piece no longer fits", () => {
@@ -435,6 +478,7 @@ describe("writing in a thread", () => {
 
 	it("keeps words while offline, and sends them once: back online, reloaded, or from a second window", async () => {
 		const { client, controller, threads } = await opened(page({ entries: [entry(1)] }));
+		client.write.mockRejectedValueOnce(refusal("canceling statement due to lock timeout", "55P03", 500));
 		client.write.mockRejectedValue(offline());
 		await type("Close on Tuesdays");
 		await type("And on Christmas Eve");
@@ -466,7 +510,7 @@ describe("writing in a thread", () => {
 
 	it("gives back words that are refused, with the reason", async () => {
 		const { client } = await opened(page({ entries: [entry(1)] }));
-		client.write.mockRejectedValue(refusal("This thread has ended."));
+		client.write.mockRejectedValue(refusal("This thread has ended.", "55000", 500));
 		await type("One more thing");
 		expect(text(".thread-sent .thread-mark")).toBe("Not sent. This thread has ended.");
 		await vi.advanceTimersByTimeAsync(60_000);
@@ -616,11 +660,15 @@ describe("what needs a person", () => {
 	});
 
 	it("takes back what is live, on a second press", async () => {
-		const { surfaces } = await opened(page({ handIns: [{ ...SITE, state: "live" }] }));
+		const live = page({ handIns: [{ ...SITE, state: "live", mayDecide: false }] });
+		const { surfaces, view } = await opened(live);
 		await press("Take it back");
 		expect(surfaces.undoSurfaceChange).not.toHaveBeenCalled();
 		await press("Take it back for everybody?");
 		expect(surfaces.undoSurfaceChange).toHaveBeenCalledExactlyOnceWith(SITE.changeId);
+		view.el.remove();
+		await opened(live, { reader: true });
+		expect(all(".thread-thing li button")).toHaveLength(0);
 	});
 });
 
@@ -749,6 +797,7 @@ describe("the list", () => {
 					other(2, "working", { doing: "Reads the list", changedAt: back(1) }),
 					other(3, "being_tried", { changedAt: back(2) }),
 					other(4, "needs_you", { needsYou: 1, nowWhy: "May one book on a Sunday?" }),
+					other(8, "waits_for_place", { needsYou: 2, changedAt: back(50) }),
 					other(5, "waits_for_place"),
 					other(6, "stopped", { nowWhy: "Your Claude login is signed out" }),
 					other(7, "ended"),
@@ -756,7 +805,7 @@ describe("the list", () => {
 			}),
 		);
 		expect(groups()).toEqual([
-			["Needs you", "T4May one book on a Sunday?"],
+			["Needs you", "T82 things wait for you", "T4May one book on a Sunday?"],
 			["Working now", "T2Reads the list", "T3A stranger is trying it"],
 			["Waiting to start", "T5Waits for a free place"],
 			["Not at work", "T1Rests until 11:00 AM", "T6Your Claude login is signed out"],

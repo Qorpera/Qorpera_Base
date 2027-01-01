@@ -59,12 +59,30 @@ export function nowWords(thread: Pick<ThreadSummary, "now" | "restsUntil">, now:
 	}
 }
 
-export function threadDoing(thread: ThreadSummary): string | undefined {
-	return (thread.now === "working" ? thread.doing : thread.nowWhy) ?? undefined;
+export function waitsForYou(thread: ThreadSummary): string | undefined {
+	if (thread.needsYou === 0) return undefined;
+	if (thread.now === "needs_you" && thread.nowWhy) return thread.nowWhy;
+	return thread.needsYou === 1
+		? t("1 thing waits for you")
+		: t("{count} things wait for you", { count: thread.needsYou });
+}
+
+export function threadStands(
+	thread: ThreadSummary,
+	now: number,
+): { readonly tone: ThreadTone; readonly says: string; readonly doing?: string } {
+	const works = thread.now === "working" || thread.now === "stopping";
+	const waits = works ? undefined : waitsForYou(thread);
+	if (waits) return { tone: "needs", says: t("Needs you"), doing: waits };
+	const doing = works ? thread.doing : thread.now === "rests" ? t("The last time moved nothing.") : thread.nowWhy;
+	return { tone: nowTone(thread.now), says: nowWords(thread, now), ...(doing ? { doing } : {}) };
 }
 
 export function threadLine(thread: ThreadSummary, now: number): string {
-	return threadDoing(thread) ?? nowWords(thread, now);
+	const waits = waitsForYou(thread);
+	if (waits) return waits;
+	const { says, doing } = threadStands(thread, now);
+	return doing && thread.now !== "rests" ? doing : says;
 }
 
 export function startedBy(thread: ThreadSummary): string {
@@ -142,11 +160,13 @@ export function entryLook(
 	entry: ThreadEntry,
 	page: Pick<ThreadPage, "thread" | "handIns">,
 	answering: ReadonlySet<string>,
+	titled?: string,
 ): EntryLook {
 	const { from, says } = entry;
 	const own = from.kind === "thread" && from.number === page.thread.number;
 	const handIn = page.handIns.find((item) => item.handInId === entry.handInId);
-	const title = handIn?.title ?? says;
+	const title = titled ?? handIn?.title ?? t("A piece of work");
+	const event = (words: string, good = false): EntryLook => ({ as: "event", says: words, ...(good ? { good } : {}) });
 	const spoken = (): EntryLook =>
 		own
 			? { as: "prose", says }
@@ -161,45 +181,54 @@ export function entryLook(
 				? { as: "none" }
 				: spoken();
 		case "told":
-			return own ? { as: "event", says: t("Wrote to another thread: {words}", { words: says }) } : spoken();
+			return own ? event(t("Wrote to another thread: {words}", { words: says })) : spoken();
 		case "found_false":
 			return { as: "found", found: entry.found, says };
 		case "handed_in":
-			return {
-				as: "event",
-				says: handIn
-					? t("Finished for {thing}: {title}", { thing: handIn.thing.title, title })
-					: t("Finished: {title}", { title }),
-			};
+			return event(
+				handIn
+					? t("Finished for {thing}: {title}", { thing: handIn.thing.title, title: says })
+					: t("Finished: {title}", { title: says }),
+			);
 		case "refused":
-			return { as: "event", says: t("Did not pass the check: {why}", { why: says }) };
+			return event(t("Did not pass the check: {title}", { title }));
 		case "sent_back":
-			return { as: "event", says: t("Sent back: {why}", { why: says }) };
+			return event(t("Sent back to be mended: {title}", { title }));
 		case "moved":
-			return {
-				as: "event",
-				says:
-					handIn?.state === "sent_back" || handIn?.state === "asked"
-						? t("{title} no longer fits what is live. The thread is mending it.", { title })
-						: t("Something newer has come in beside it: {title}", { title }),
-			};
+			return event(
+				handIn?.state === "sent_back" || handIn?.state === "asked"
+					? t("{title} no longer fits what is live. The thread is mending it.", { title })
+					: t("Something newer has come in beside it: {title}", { title }),
+			);
 		case "not_landed":
-			return { as: "event", says: t("The yes could not be carried out: {why}", { why: says }) };
+			return event(t("The yes to {title} could not be carried out just now. It waits for a yes again.", { title }));
 		case "passed":
 			return handIn?.state === "waiting"
 				? { as: "none" }
-				: { as: "event", good: true, says: t("A stranger tried it, and it works: {title}", { title }) };
+				: event(t("A stranger tried it, and it works: {title}", { title }), true);
 		case "landed":
-			return { as: "event", good: true, says: t("Approved: {title}", { title }) };
+			return event(t("Approved: {title}", { title }), true);
 		case "live":
-			return { as: "event", good: true, says: t("Live now: {title}", { title }) };
+			return event(t("Live now: {title}", { title }), true);
 		case "undone":
-			return { as: "event", says: t("Taken back: {title}", { title }) };
+			return event(t("Taken back: {title}", { title }));
 		case "dropped":
-			return { as: "event", says: t("Discarded: {title}", { title }) };
+			return event(t("Discarded: {title}", { title }));
 		case "round_ended":
-			return says ? { as: "event", says: t("Where it stands: {words}", { words: says }) } : { as: "none" };
+			return says ? event(t("Where it stands: {words}", { words: says })) : { as: "none" };
 		case "goal_changed":
-			return { as: "event", says: t("{name} changed the goal: {goal}", { name: from.name, goal: says }) };
+			return event(t("{name} changed the goal: {goal}", { name: from.name, goal: says }));
 	}
+}
+
+export function titlesOf(entries: readonly ThreadEntry[]): ReadonlyMap<number, string> {
+	const now = new Map<string, string>();
+	const titles = new Map<number, string>();
+	for (const { seq, kind, handInId, says } of entries) {
+		if (!handInId) continue;
+		if (kind === "handed_in") now.set(handInId, says);
+		const title = now.get(handInId);
+		if (title) titles.set(seq, title);
+	}
+	return titles;
 }

@@ -6,7 +6,7 @@ import { thingHash } from "./router.ts";
 import { surfacesOf } from "./surfaces-store.ts";
 import type { AskedYes, MadeThing, MadeView, ManageThread, OpenThread, ThreadSource } from "./thread.ts";
 import { previewKey, ThreadPreview } from "./thread-preview.ts";
-import { nowTone, nowWords, resultState, startedBy, type ThingFacts, threadDoing } from "./thread-words.ts";
+import { resultState, startedBy, type ThingFacts, threadStands } from "./thread-words.ts";
 import type { ThreadRoom, Threads } from "./threads.ts";
 import { fitPage } from "./views/fit-page.ts";
 import { openQuestion, ThreadTalk } from "./views/thread-talk.ts";
@@ -17,6 +17,7 @@ const HIDDEN: ReadonlySet<string> = new Set(["unchanged", "dropped"]);
 export interface AgentThreadHost {
 	live(surface: SurfaceSummary, shown: (shown: boolean) => void, signal: AbortSignal): HTMLElement | undefined;
 	isOwner(): boolean;
+	canWrite(): boolean;
 	gone(): void;
 }
 
@@ -125,7 +126,6 @@ export class AgentThread implements ThreadSource {
 		const problem = failed ? { problem: t("This thread could not be read just now. Trying again.") } : {};
 		if (!page) return { title: t("Thread"), figure, yes: [], things: [], ...problem };
 		const { thread } = page;
-		const doing = threadDoing(thread);
 		const made = page.handIns.filter((item) => !HIDDEN.has(item.state));
 		const manage: ManageThread = {
 			everything: page.mayWrite,
@@ -136,7 +136,7 @@ export class AgentThread implements ThreadSource {
 		return {
 			title: thread.name,
 			figure,
-			state: { tone: nowTone(thread.now), says: nowWords(thread, now), ...(doing ? { doing } : {}) },
+			state: threadStands(thread, now),
 			started: startedBy(thread),
 			goal: thread.goal,
 			...(thread.sign ? { sign: thread.sign } : {}),
@@ -206,7 +206,7 @@ export class AgentThread implements ThreadSource {
 			const view = this.#view(surface, handIns);
 			const problem = this.#problems.get(surfaceId);
 			const busy = this.#busy.has(surfaceId);
-			const approved = handIns.some((item) => item.state === "landed" && item.mayDecide);
+			const approved = this.#host.canWrite() && handIns.some((item) => item.state === "landed");
 			const toPublish = facts.hasAddress && !facts.goesLiveByYes && (surface?.unpublishedChangeCount ?? 0) > 0;
 			return {
 				id: surfaceId,
@@ -221,7 +221,7 @@ export class AgentThread implements ThreadSource {
 							? null
 							: handIn.summary || null,
 					state: resultState(handIn, facts),
-					...((handIn.state === "landed" || handIn.state === "live") && handIn.mayDecide && handIn.changeId
+					...((handIn.state === "landed" || handIn.state === "live") && handIn.changeId && this.#host.canWrite()
 						? {
 								act: {
 									label: t("Take it back"),

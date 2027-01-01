@@ -88,9 +88,16 @@ function keptWords(threadId: string): SentWord[] {
 	return found.sort((a, b) => a.at.localeCompare(b.at));
 }
 
+const COMES_BACK = /^(?:08|40|53|57|58|XX|PG)|^55P03$/;
+
 function refusedForGood(error: unknown): boolean {
-	const status = error instanceof CloudRpcError ? (error.status ?? 0) : 0;
-	return status >= 400 && status < 500 && status !== 401 && status !== 408 && status !== 429;
+	return (
+		error instanceof CloudRpcError &&
+		error.status !== 401 &&
+		error.code !== undefined &&
+		/^[0-9A-Z]{5}$/.test(error.code) &&
+		!COMES_BACK.test(error.code)
+	);
 }
 
 export function unseenWords(sent: readonly SentWord[], entries: readonly ThreadEntry[]): readonly SentWord[] {
