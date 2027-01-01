@@ -1429,6 +1429,7 @@ describe("settings session lifecycle", () => {
 			profileId: profileA.profileId,
 			companyName: profileA.profileName,
 			canAddCard: true,
+			cardsOpen: true,
 			card: { mine: true, payerName: "Ada", brand: "visa", last4: "4242" },
 			months: [
 				{ month: "2026-12", status: "open", netOre: 0, feeOre: 0, dueOre: 0, chargedAt: null, invoiceUrl: null },

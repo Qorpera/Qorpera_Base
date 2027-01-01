@@ -138,7 +138,6 @@ it("says the bounds in a description's own words as the code holds them", async 
 	said("machine_read", `limit (4 to ${property("machine_read", "limit").maximum})`);
 	// Mail and hooks.
 	said("send_mail", `to at most ${property("send_mail", "to").maxItems} addresses`);
-	said("send_mail", `(at most ${property("send_mail", "attachments").maxItems}, together at most 28 MiB)`);
 	said("find_mail", `waitSeconds (up to ${property("find_mail", "waitSeconds").maximum})`);
 	// Worker tools.
 	expect(tool("manage_worker").description).toContain("four per continuation");

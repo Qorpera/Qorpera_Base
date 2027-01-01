@@ -58,6 +58,11 @@ Operations and deployment runbook for Qorpera outbound phone calls (`place_phone
    $$);
    ```
 
+   Store `qorpera_phone_call_dispatch_key` last, when the functions and the bridge answer: `qorpera_phone_call_tools`
+   (20261001511000) looks for it, and only then are agents offered `place_phone_call`. `read_phone_call` stays where the
+   company has a call. A call still queued after ten minutes
+   is ended with a reason (`qorpera_end_untaken_phone_calls`, every minute), so none is dialled late.
+
    If `pg_cron` >= 1.5 is installed and sub-minute fallback is desired for retries, `'10 seconds'` may be used in place of `'* * * * *'`.
 
 ## Monitoring & Kill Switch
@@ -78,7 +83,8 @@ Operations and deployment runbook for Qorpera outbound phone calls (`place_phone
   order by created_at desc
   limit 20;
   ```
-- Pause automatic dispatch:
+- Pause automatic dispatch. Do not pause until the runtime that sends `p_call_id` is live: an older one that asks again
+  for a call that was placed is told that it did not happen while the key is gone.
   ```sql
   select cron.unschedule('qorpera-phone-call-dispatch');
   delete from vault.secrets where name = 'qorpera_phone_call_dispatch_key';

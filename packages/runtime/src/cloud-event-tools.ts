@@ -1,4 +1,3 @@
-import { parseCloudCompanyPath } from "@qorpera/cloud-client/company-path-schema";
 import { type JsonValue, UUID_ANY_CASE_PATTERN as UUID } from "@qorpera/contracts";
 import type { CloudCompanyFolderClient, CloudCompanyFolderHookRequest } from "./cloud-company-folder-client.ts";
 import type { CloudCompanyPathControl } from "./cloud-company-path-gateway.ts";
@@ -12,6 +11,7 @@ import {
 } from "./cloud-native-tool-authority.ts";
 import {
 	CLOUD_TOOL_RESULT_RESERVE_BYTES,
+	CloudControlRefusalRelay,
 	type CloudNativeTool,
 	CloudToolArgumentRefusal,
 	type CloudToolContext,
@@ -23,9 +23,8 @@ import type { CloudRuntimeToolOperation } from "./cloud-runtime-observability.ts
 
 /** A plain address, lowercase, as the database checks it: no display name, a domain name with a top-level domain. */
 const ADDRESS = /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}@([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
-const MAIL_KEYS = new Set(["from", "to", "cc", "subject", "text", "inReplyTo", "attachments"]);
+const MAIL_KEYS = new Set(["from", "to", "cc", "subject", "text", "inReplyTo"]);
 /** Company files on one email, as the database checks them. */
-const MAIL_ATTACHMENTS = 10;
 const MAIL_RECIPIENTS = 10;
 const MAIL_SUBJECT_CHARACTERS = 200;
 const MAIL_TEXT_CHARACTERS = 20_000;
@@ -214,7 +213,7 @@ export const CLOUD_READ_EVENT_TOOL_DESCRIPTION = [
 
 export const CLOUD_SEND_MAIL_TOOL_DESCRIPTION = [
 	`Send an email from one of your company's mailboxes, as yourself: from is the mailbox's address as list_hooks shows it, and recipients see your name and your company's. Plain text, to at most ${MAIL_RECIPIENTS} addresses in to and cc together; the platform adds a closing line saying an AI agent wrote and sent it.`,
-	`- attachments: company files by their paths (at most ${MAIL_ATTACHMENTS}, together at most 28 MiB), sent as they are when you call; a file you made on a computer goes into the company folder first.`,
+	"- An email carries no files: never write that something is attached.",
 	"- inReplyTo: the deliveryId of an email that arrived; the reply joins its thread. Address it yourself (its replyTo, else its from) and write the subject (usually Re: and the original subject).",
 	"An email marked automated (an auto-reply, a mailing list or bulk mail) is never answered, and your company's own mailboxes are never recipients: reach coworkers with send_coworker_message. Every email is reviewed before it is sent, like any action outside the company, and goes out within about a minute, within the company's hourly and daily limits on recipients; replies arrive at the mailbox like any email.",
 	"The answer is the queued email, with mailId; the same call made again is the same email.",
@@ -463,6 +462,7 @@ export function cloudEventTools(
 			return { kind: "text", value: cloudToolJsonText(fittedEventPiece(offset === 0 ? r : rest)) };
 		},
 	};
+	const mailRefusals = new CloudControlRefusalRelay("Nothing was sent.");
 	const sendMail: CloudNativeTool = {
 		name: "send_mail" satisfies CloudRuntimeToolOperation,
 		source: "runtime",
@@ -478,17 +478,15 @@ export function cloudEventTools(
 				subject: { type: "string", minLength: 1, maxLength: MAIL_SUBJECT_CHARACTERS },
 				text: { type: "string", minLength: 1, maxLength: MAIL_TEXT_CHARACTERS },
 				inReplyTo: { type: "string", pattern: UUID.source },
-				attachments: {
-					type: "array",
-					maxItems: MAIL_ATTACHMENTS,
-					uniqueItems: true,
-					items: { type: "string", minLength: 1, maxLength: 4096 },
-				},
 			},
 		},
 		parseArguments(value) {
 			if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid mail request");
 			const a = value as Record<string, unknown>;
+			if (a.attachments !== undefined)
+				throw new CloudToolArgumentRefusal(
+					"An email carries no files, so nothing was sent. Send it without attachments and without words that promise a file",
+				);
 			const addresses = (items: unknown, most: number): string[] => {
 				if (!Array.isArray(items) || items.length > most) throw new Error("Invalid mail request");
 				return items.map((item) => {
@@ -518,14 +516,6 @@ export function cloudEventTools(
 				(address) => !to.includes(address),
 			);
 			if (to.length === 0 || to.length + cc.length > MAIL_RECIPIENTS) throw new Error("Invalid mail request");
-			// Company paths, each once.
-			const attachments =
-				a.attachments === undefined
-					? []
-					: Array.isArray(a.attachments) && a.attachments.length <= MAIL_ATTACHMENTS
-						? a.attachments.map((path) => parseCloudCompanyPath(path))
-						: null;
-			if (!attachments || new Set(attachments).size !== attachments.length) throw new Error("Invalid mail request");
 			const request: Record<string, string | string[]> = {
 				from: a.from.trim().toLowerCase(),
 				to,
@@ -534,20 +524,21 @@ export function cloudEventTools(
 			};
 			if (cc.length) request.cc = cc;
 			if (a.inReplyTo !== undefined) request.inReplyTo = (a.inReplyTo as string).toLowerCase();
-			if (attachments.length) request.attachments = attachments;
 			return request;
 		},
 		async execute(value, context) {
 			assertContext(context);
 			// The call's id makes a repeated request the same email.
-			const result = await cloudToolRequest(
-				(requestSignal) =>
-					control.call(
-						"qorpera_send_agent_mail",
-						{ p_binding: admitted, p_call_id: context.callId, p_request: value },
-						requestSignal,
-					),
-				context.signal,
+			const result = await mailRefusals.call(context.callId, () =>
+				cloudToolRequest(
+					(requestSignal) =>
+						control.call(
+							"qorpera_send_agent_mail",
+							{ p_binding: admitted, p_call_id: context.callId, p_request: value },
+							requestSignal,
+						),
+					context.signal,
+				),
 			);
 			const r = result as Record<string, unknown> | null;
 			if (
