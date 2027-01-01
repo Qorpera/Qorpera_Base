@@ -1,0 +1,135 @@
+-- @fixture 1516_agent_threads.test.sql until "savepoint tr_ready;"
+create temporary table tl_kept(name text primary key, kept text);
+do $$
+begin
+	perform pg_temp.tr_two_wait();
+	insert into pg_temp.tl_kept values ('run', pg_temp.tr_starts()::text), ('shop', (pg_temp.tr_hand_in('shop')).session_id::text), ('portal', (pg_temp.tr_hand_in('portal')).session_id::text);
+	perform pg_temp.tr_committed();
+end $$;
+create function pg_temp.tl(p_name text) returns text language sql as $$ select kept from pg_temp.tl_kept where name = p_name $$;
+
+select set_config('qorpera_test.tl_first_xid', xid(pg_current_xact_id())::text, false);
+select dblink_connect('tl_' || name, 'dbname=' || current_database()) from unnest(array['member', 'other', 'run', 'again']) as name;
+select set_config('qorpera_test.tl_' || name || '_pid', pid::text, false)
+from unnest(array['member', 'other', 'run', 'again']) as name, lateral dblink('tl_' || name, 'select pg_backend_pid()') as backend(pid integer);
+create function pg_temp.tl_alone_in_database() returns void language plpgsql as $$
+begin
+	if exists (select 1 from pg_catalog.pg_stat_activity as activity where activity.datname = current_database() and activity.backend_type = 'client backend' and activity.pid <> pg_backend_pid()
+		and activity.pid::text not in (select current_setting('qorpera_test.tl_' || name || '_pid') from unnest(array['member', 'other', 'run', 'again']) as name)) then
+		raise exception 'The thread lock test needs the database to itself: another connection is open'; end if;
+end $$;
+select pg_temp.tl_alone_in_database();
+create temporary table tl_counts as select * from dblink('tl_member', $$
+	select format('%I.%I', namespace.nspname, class.relname),
+		(xpath('/row/n/text()', query_to_xml(format('select count(*) as n from %I.%I', namespace.nspname, class.relname), false, true, '')))[1]::text::bigint
+	from pg_catalog.pg_class class join pg_catalog.pg_namespace namespace on namespace.oid = class.relnamespace
+	where class.relkind = 'r' and namespace.nspname not in ('pg_catalog','information_schema') and namespace.nspname !~ '^pg_(temp|toast)'
+$$) as counted(table_name text, row_count bigint);
+create temporary table tl_rows (table_name text, row_value jsonb);
+do $$
+declare v_table text; v_expected bigint; v_untouched bigint; v_first xid := current_setting('qorpera_test.tl_first_xid')::xid;
+begin
+	for v_table, v_expected in select table_name, row_count from pg_temp.tl_counts loop
+		execute format('select count(*) from %s where age(xmin) > age(%L::xid)', v_table, v_first) into v_untouched;
+		if v_untouched <> v_expected then
+			insert into pg_temp.tl_rows select v_table, kept.row_value
+			from dblink('tl_member', format('select to_jsonb(kept) from %s kept', v_table)) as kept(row_value jsonb);
+		end if;
+	end loop;
+end $$;
+commit;
+
+select dblink_exec('tl_' || name, 'set role authenticated'), dblink_exec('tl_' || name, format('set request.jwt.claims = %L', jsonb_build_object('role', 'authenticated', 'sub', pg_temp.cis_dana())::text))
+from unnest(array['member', 'other']) as name;
+select dblink_exec('tl_' || name, 'set role service_role'), dblink_exec('tl_' || name, 'set request.jwt.claims = ''{"role":"service_role"}''') from unnest(array['run', 'again']) as name;
+
+create function pg_temp.tl_race(p_first text, p_call text, p_second text, p_then text) returns jsonb language plpgsql as $$
+declare v_waited boolean := false; v_first text; v_second text; v_error text;
+begin
+	perform dblink_exec('tl_' || p_first, 'begin');
+	select answer into v_first from dblink('tl_' || p_first, 'select (' || p_call || ')::text') as call(answer text);
+	perform dblink_send_query('tl_' || p_second, 'select (' || p_then || ')::text');
+	for v_try in 1 .. 100 loop
+		v_waited := current_setting('qorpera_test.tl_' || p_first || '_pid')::integer = any (pg_blocking_pids(current_setting('qorpera_test.tl_' || p_second || '_pid')::integer));
+		exit when v_waited or dblink_is_busy('tl_' || p_second) = 0;
+		perform pg_sleep(0.025);
+	end loop;
+	perform dblink_exec('tl_' || p_first, 'commit');
+	select answer into v_second from dblink_get_result('tl_' || p_second, false) as call(answer text);
+	v_error := nullif(dblink_error_message('tl_' || p_second), 'OK');
+	perform * from dblink_get_result('tl_' || p_second, false) as call(answer text);
+	return jsonb_build_object('first', v_first::jsonb, 'second', v_second::jsonb, 'waited', v_waited, 'error', v_error);
+end $$;
+create function pg_temp.tl_twice(p_call text, p_args jsonb) returns jsonb language plpgsql as $$
+declare v_args text; v_call text;
+begin
+	select string_agg(format(', %s => %L', arg.key, case when jsonb_typeof(arg.value) = 'string' then arg.value #>> '{}' else arg.value::text end), '') into v_args from jsonb_each(p_args) as arg;
+	v_call := format('public.%I(p_binding => %L%s)', p_call, pg_temp.tl('run'), v_args);
+	return pg_temp.tl_race('run', v_call, 'again', v_call);
+end $$;
+
+do $$
+declare v jsonb := pg_temp.tl_twice('qorpera_thread_says', '{"p_lines":[{"key":"1","kind":"said","says":"I begin with the calendar."}]}');
+begin
+	perform pg_temp.base_assert(v -> 'waited' = 'true' and v -> 'error' = 'null' and (select count(*) = 1 from public.qorpera_thread_entries where says = 'I begin with the calendar.'), '1: said again over a slow first call, it stands there once: ' || v::text);
+end $$;
+do $$
+declare v jsonb := pg_temp.tl_twice('qorpera_thread_asks', '{"p_key":"a1","p_question":{"text":"May one book on a Sunday?","options":["Yes","No"]}}');
+begin
+	perform pg_temp.base_assert(v -> 'waited' = 'true' and v #> '{first,askId}' is not null and v -> 'second' = v -> 'first', '1: and a question asked again has the first answer: ' || v::text);
+end $$;
+do $$
+declare v jsonb := pg_temp.tl_race('member', format('public.qorpera_approve_session_all(%L)', pg_temp.tl('shop')), 'run', format('public.qorpera_thread_hands_in(%L, %L)', pg_temp.tl('run'),
+	jsonb_build_object('key', 'r1', 'thing', 'shop', 'headSha', repeat('5', 40), 'title', 'Work 5', 'summary', 'Newer.', 'says', 'The website shows another thing.', 'shownWhen', 'Open it.')));
+begin
+	perform pg_temp.base_assert(v -> 'waited' = 'true' and v #>> '{second,refused}' = 'landing_now' and (pg_temp.tr_hand_in('shop')).state = 'landing' and (pg_temp.tr_hand_in('shop')).head_sha = repeat('2', 40),
+		'2: a revision that meets a yes is told that it is landing, and nothing is lost: ' || v::text);
+end $$;
+do $$
+begin
+	perform pg_temp.tr_merged('landed', '1', 'a');
+	perform pg_temp.base_assert((pg_temp.tr_hand_in('shop')).state = 'landed', '2: it lands');
+end $$;
+do $$
+declare v jsonb := pg_temp.tl_twice('qorpera_thread_hands_in', jsonb_build_object('p_hand_in', jsonb_build_object('key', 'n1', 'thing', 'shop', 'headSha', repeat('6', 40), 'title', 'Work 6',
+	'summary', 'New.', 'says', 'The website shows a third thing.', 'shownWhen', 'Open it.')));
+begin
+	perform pg_temp.base_assert(v -> 'waited' = 'true' and v #> '{first,handInId}' is not null and v -> 'second' = v -> 'first' and (select count(*) = 1 from public.qorpera_thread_entries where kind = 'handed_in' and says = 'Work 6'),
+		'1: nor is anything handed in twice: ' || v::text);
+end $$;
+do $$
+declare v jsonb := pg_temp.tl_race('member', format('public.qorpera_approve_session_all(%L)', pg_temp.tl('portal')), 'other', format('public.qorpera_change_thread(%L, ''{"state":"ended"}'')', (pg_temp.tr_thread()).id));
+begin
+	perform pg_temp.base_assert(v -> 'waited' = 'true' and v -> 'error' = 'null' and v #>> '{second,state}' = 'ended' and (pg_temp.tr_hand_in('portal')).state = 'landing' and (pg_temp.tr_hand_in('shop')).state = 'dropped',
+		'3: who ends a thread while another says yes waits for the yes, and the two do not block each other: ' || v::text);
+end $$;
+
+do $$
+declare v_table text; v_columns text; v_expected bigint; v_count bigint; v_wrong text[] := '{}'; v_first xid := current_setting('qorpera_test.tl_first_xid')::xid;
+begin
+	perform pg_temp.tl_alone_in_database();
+	perform dblink_disconnect(name) from unnest(array['tl_member','tl_other','tl_run','tl_again']) name;
+	perform set_config('session_replication_role', 'replica', true);
+	for v_table in select format('%I.%I', namespace.nspname, class.relname)
+		from pg_catalog.pg_class class join pg_catalog.pg_namespace namespace on namespace.oid = class.relnamespace
+		where class.relkind = 'r' and namespace.nspname not in ('pg_catalog','information_schema') and namespace.nspname !~ '^pg_(temp|toast)' loop
+		execute format('delete from %s where age(xmin) <= age(%L::xid)', v_table, v_first);
+	end loop;
+	for v_table in select distinct table_name from pg_temp.tl_rows loop
+		select string_agg(quote_ident(attribute.attname), ',' order by attribute.attnum) into v_columns
+		from pg_catalog.pg_attribute attribute where attribute.attrelid = v_table::regclass and attribute.attnum > 0
+			and not attribute.attisdropped and attribute.attgenerated = '';
+		execute format('insert into %1$s (%2$s) overriding system value select %2$s from (select (jsonb_populate_record(null::%1$s, kept.row_value)).*
+			from pg_temp.tl_rows kept where kept.table_name = %3$L
+				and not exists (select 1 from %1$s present where to_jsonb(present) = kept.row_value)) restored', v_table, v_columns, v_table);
+		execute format('select count(*) from pg_temp.tl_rows kept where kept.table_name = %2$L
+			and not exists (select 1 from %1$s present where to_jsonb(present) = kept.row_value)', v_table, v_table) into v_count;
+		if v_count > 0 then v_wrong := v_wrong || format('%s: %s rows not restored as they were', v_table, v_count); end if;
+	end loop;
+	for v_table, v_expected in select table_name, row_count from pg_temp.tl_counts loop
+		execute format('select count(*) from %s', v_table) into v_count;
+		if v_count <> v_expected then
+			v_wrong := v_wrong || format('%s %s/%s', v_table, v_count, v_expected); end if;
+	end loop;
+	if cardinality(v_wrong) > 0 then raise exception 'Thread lock test cleanup left other row counts: %', v_wrong; end if;
+end $$;
