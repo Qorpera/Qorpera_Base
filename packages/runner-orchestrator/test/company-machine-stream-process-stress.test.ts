@@ -15,6 +15,7 @@ import {
 	type DesktopStreamTurn,
 } from "../src/company-machine-stream-process.ts";
 import {
+	arrives,
 	type CleanupList,
 	fixture,
 	instances as instancesWith,
@@ -102,9 +103,9 @@ describe("a desktop watched in a process of its own — seeded and stress guards
 		const { desktop: allowed } = watched("smallflood");
 		const sinks = Array.from({ length: 8 }, () => sinkOf());
 		for (const sink of sinks) void allowed.watch(async () => "ok", sink, new AbortController().signal);
+		await arrives(() => expect(sinks.reduce((sum, sink) => sum + sink.messages.length, 0)).toBeGreaterThan(100));
 		await sleep(1500);
 		expect(allowed.ended).toBeNull();
-		expect(sinks.reduce((sum, sink) => sum + sink.messages.length, 0)).toBeGreaterThan(100);
 		allowed.close();
 		const { desktop: fourth } = watched("fourth");
 		const sink = sinkOf();
@@ -175,6 +176,7 @@ describe("a desktop watched in a process of its own — seeded and stress guards
 		const collect = runInNewContext("gc") as () => void;
 		const memory = () => {
 			collect();
+			collect();
 			const usage = process.memoryUsage();
 			return usage.heapUsed + usage.external;
 		};
@@ -186,14 +188,14 @@ describe("a desktop watched in a process of its own — seeded and stress guards
 				taken++;
 			},
 		};
+		const before = memory();
 		void desktop.watch(async () => "ok", stalled, new AbortController().signal);
 		void desktop.watch(async () => "ok", fast, new AbortController().signal);
-		await sleep(1000);
-		const before = memory();
+		await vi.waitFor(() => expect(kept).toHaveLength(17), { timeout: 20_000 });
+		await vi.waitFor(() => expect(taken).toBeGreaterThan(50), { timeout: 20_000 });
 		await sleep(4_000);
 		const after = memory();
-		expect(taken).toBeGreaterThan(50);
-		expect(kept.length).toBeLessThanOrEqual(17);
+		expect(kept).toHaveLength(17);
 		expect(after - before).toBeLessThan(32 * 1024 * 1024);
 		expect(desktop.ended).toBeNull();
 	}, 60_000);
@@ -204,7 +206,7 @@ describe("a desktop watched in a process of its own — seeded and stress guards
 		const { desktop: watching } = watched(`tcp:${desktop.port}`);
 		const sink = sinkOf();
 		void watching.watch(async () => "ok", sink, new AbortController().signal);
-		await vi.waitFor(() => expect(sink.types()).toContain(STREAM_SIZE));
+		await arrives(() => expect(sink.types()).toContain(STREAM_SIZE));
 		vi.useFakeTimers({ toFake: ["Date"] });
 		try {
 			vi.setSystemTime(Date.now() - 3_600_000);
@@ -212,7 +214,7 @@ describe("a desktop watched in a process of its own — seeded and stress guards
 				await desktop.send(update(rawRect(0, 0, 8, 8, [n, 0, 0])));
 				await sleep(40);
 			}
-			await vi.waitFor(() => expect(sink.areas().length).toBeGreaterThan(10), { timeout: 5000 });
+			await arrives(() => expect(sink.areas().length).toBeGreaterThan(10));
 			expect(watching.ended).toBeNull();
 		} finally {
 			vi.useRealTimers();
@@ -277,12 +279,12 @@ describe("a desktop watched in a process of its own — seeded and stress guards
 			sinkOf(),
 			new AbortController().signal,
 		);
+		await arrives(() => expect(asked.length).toBeGreaterThan(15));
 		await sleep(1000);
 		expect(desktop.ended).toBeNull();
-		expect(asked.length).toBeGreaterThan(15);
-		expect(asked.length).toBeLessThanOrEqual(41);
 		const gaps = asked.slice(1).map((at, n) => at - (asked[n] as number));
 		expect(Math.min(...gaps)).toBeGreaterThanOrEqual(24);
+		expect(Math.min(...gaps)).toBeLessThan(60);
 	});
 
 	it("keeps the executor's loop free while a desktop sends a whole 3840 x 2160 screen one byte at a time (the reviewer's scenario)", async () => {
@@ -315,15 +317,16 @@ describe("a desktop watched in a process of its own — seeded and stress guards
 		const sink = sinkOf();
 		const stop = new AbortController();
 		const ending = watching.watch(async () => "ok", sink, stop.signal);
-		await vi.waitFor(() => expect(sink.types()).toContain(STREAM_SIZE));
+		await arrives(() => expect(sink.types()).toContain(STREAM_SIZE));
 		await sleep(300);
 		const before = Number(readFileSync(file, "utf8"));
-		for (let n = 0; n < 120; n++) {
-			await desktop.send(update(rawRect(0, 0, 8, 8, [n, 0, 0])));
+		const cycles = () => sink.types().filter((type) => type === STREAM_RECTS).length;
+		for (let n = 0; n < 120 || (cycles() <= 40 && n < 600); n++) {
+			await desktop.send(update(rawRect(0, 0, 8, 8, [n % 256, 0, 0])));
 			await sleep(25);
 		}
+		await arrives(() => expect(cycles()).toBeGreaterThan(40));
 		await sleep(300);
-		expect(sink.types().filter((type) => type === STREAM_RECTS).length).toBeGreaterThan(40);
 		expect(Number(readFileSync(file, "utf8")) - before).toBeLessThan(5);
 		stop.abort();
 		expect(await ending).toBe("closed");

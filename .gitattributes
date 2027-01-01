@@ -22,6 +22,11 @@
 *.woff binary
 *.woff2 binary
 
+# The vendored PDF library, byte for byte (scripts/vendor-pdfjs.mjs)
+packages/web/src/vendor/pdfjs/** -text -diff linguist-vendored
+packages/web/src/vendor/pdfjs/pdf.d.mts text eol=lf diff -linguist-vendored
+packages/web/src/vendor/pdfjs/SOURCE.json text eol=lf diff
+
 # Unified-diff blank context lines retain their required leading space.
 # The native artifact verifier pins this patch's exact bytes separately.
 deploy/first-node/native-codex/0001-cloud-result-fence.patch whitespace=-blank-at-eol

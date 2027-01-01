@@ -779,11 +779,13 @@ describe("quotes in the composer", () => {
 		const write = vi.fn<SessionInputWriter>().mockResolvedValue({ inputId: id(96) });
 		const s = await view({ drafts: [roomDraft(userA.id, "«A»", 2, { quotes: [quote(1, 2)] })], write });
 		expect(s.quotes()).toEqual([quote(1, 2)]);
+		vi.useFakeTimers();
 		// The quote deleted until the draft is empty, and saved.
 		s.put.mockResolvedValue({ status: "ok", draft: roomDraft(userA.id, "", 3) });
 		key(s.composer(), 3, "");
 		expect(s.composer().value).toBe("");
-		await vi.waitFor(() => expect(s.put).toHaveBeenLastCalledWith(roomId, userA.id, 2, "", []));
+		await vi.advanceTimersByTimeAsync(310);
+		expect(s.put).toHaveBeenLastCalledWith(roomId, userA.id, 2, "", []);
 		// Another tab fills the shared draft, and this tab sends it without an edit.
 		s.live(roomDraft(userA.id, "hello", 4));
 		await settle();
@@ -800,7 +802,8 @@ describe("quotes in the composer", () => {
 		expect(s.composer().value).toBe("");
 		expect(s.company.conversation(session.sessionId).get().draft).toBe("");
 		expect(await s.company.sendPrompt(session.sessionId, "")).toBe(false);
-		await vi.waitFor(() => expect(s.put).toHaveBeenLastCalledWith(roomId, userA.id, 4, "", []));
+		await vi.advanceTimersByTimeAsync(310);
+		expect(s.put).toHaveBeenLastCalledWith(roomId, userA.id, 4, "", []);
 		expect(write).toHaveBeenCalledTimes(1);
 		// No save ever carried the quote's words without its quote.
 		for (const [, , , body, quotes] of s.put.mock.calls) if (body.includes("«A»")) expect(quotes).not.toEqual([]);

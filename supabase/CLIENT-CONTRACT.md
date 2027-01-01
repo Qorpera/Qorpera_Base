@@ -2391,17 +2391,33 @@ The web shows a files site in a frame on its own host (company views step 4, V1)
     frame may navigate to a site's host; only the door frames one. Not taken: adding `frame-src https://*.qorpera.com`
     to the app's own CSP, or moving the whole app to `strict-origin-when-cross-origin` with `https://*.qorpera.com` in
     its `form-action`.
-  - `/pdf-preview/` (`packages/web/public/pdf-preview/`) follows the same door pattern for inline PDF previews in
-    Studio `artifacts` blocks and Report view (`packages/web/src/app/views/surface-blocks/pdf.ts`), so the app's own `/*` CSP
-    stays free of `frame-src` and `blob:` framing. Its `_headers` entry removes the inherited `Content-Security-Policy`,
-    `X-Frame-Options` and `Permissions-Policy`, then sets `Permissions-Policy: camera=(), microphone=(), geolocation=(),
-    payment=(), usb=()`, `X-Frame-Options: SAMEORIGIN`, and `Content-Security-Policy: default-src 'none'; script-src
-    'self'; frame-src blob:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'`. The
-    parent viewer and `preview.js` check `event.source` and `event.origin === location.origin` both ways; `preview.js`
-    accepts one `Uint8Array`/`ArrayBuffer` payload, pins the Blob MIME type to `application/pdf`, frames the resulting
-    `blob:` URL, and revokes it on `pagehide`. `scripts/test-web-pdf-preview-browser.mjs` proves in Chromium under
-    `public/_headers` that valid PDFs render in Chromium's PDF viewer with `object-src 'none'`, `Open PDF` opens in a
-    new tab, and HTML bytes disguised as a PDF never execute script.
+  - `/pdf-preview/` is the one place a PDF is shown, for the company folder and for an interface's `artifacts` blocks and
+    Report view (`packages/web/src/ui/pdf-view.ts`; the frame's own code is `packages/web/src/pdf-frame`). Nothing hands
+    a PDF to the browser's viewer. Its `_headers` entry sets `Content-Security-Policy: sandbox allow-scripts;
+    default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src blob:; base-uri 'none'; form-action 'none';
+    frame-ancestors 'self'`, and the frame has the `sandbox="allow-scripts"` attribute too: no origin, no storage, no
+    request, no eval. The app hands it the bytes, the two workers, and by name the fonts, character maps and decoders a
+    file asks for, from a closed folder of its own assets. Pages come as canvases: no link, script, form or embedded file
+    of a PDF does anything. Form fields and stamps are drawn as they look.
+  - Text lies over the pages, unseen, so it can be selected, copied and found with the browser's search: for the pages
+    near the screen in its place, for the first 200 pages as plain text.
+  - The app hands a frame its file once, after its first `load` and its `ready`. A frame that loads or reports a second
+    time has left its page and is taken down; one that was put back into the page has a new window and starts over.
+  - Limits (`pdf-frame/limits.ts`, prices in `pdf-frame/guard.ts`): 32 MB a file and 1,000 pages. What a page unpacks,
+    its decoded pictures (13 bytes a pixel, 6 when black and white) and its steps share 220 MB, 170 MB on a small device
+    (4 GB or less, or touch): about 17.7 and 13.7 megapixels of colour, 38 and 29 of black and white, 400,000 plain
+    strokes, 55,000 filled shapes or 80,000 other steps. Pictures past it are left out, and the view says so; other
+    content stops the page, which is tried once more with fresh workers and then ends, or the view when it is the first.
+    A page's sum begins when no other page is read any more, so a cancelled one is never charged to the next. Three pages are held as pictures, two on a small device. 60
+    seconds to load what shows a PDF, then 20 to open it and 30 to draw a page.
+  - Strokes are joined into one path only from a short list of cases that draw the same (`pdf-frame/strokes.ts`): whole
+    lines, one directly after the other, with no clip waiting, no dashes, and on a page with nothing but plain steps so
+    far. `scripts/test-web-pdf-strokes-browser.mjs` draws random pages with and without it and compares every pixel.
+  - The library is `pdfjs-dist` at a pinned release, copied byte for byte by `scripts/vendor-pdfjs.mjs`, which also puts
+    six changes into its two workers, to ask the limits and to spend less memory, and records both in
+    `src/vendor/pdfjs/SOURCE.json`.
+    `scripts/test-web-pdf-browser.mjs` proves all of this in Chromium, Firefox and WebKit
+    (`QORPERA_WEB_TEST_ENGINE`) under `public/_headers`.
 - The frame: own-host answers may be framed by the web's origins (`frame-ancestors 'self' <origins>`, no
   `X-Frame-Options`); a next host's may not. Views of a member's session are not counted (`site-*` questions).
 
