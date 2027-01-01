@@ -50,26 +50,29 @@ a mail provider's key that the company saved for its website is set in its shell
 company's threads can see, never a value, and its mailboxes:
 
 ```sql
-with company as (select cofounder.profile_id, cofounder.environment_id, pulse.owner_user_id as payer from public.qorpera_company_cofounders as cofounder
-	join public.qorpera_surface_automations as pulse on pulse.profile_id = cofounder.profile_id and pulse.key = 'cofounder-pulse' where cofounder.profile_id = '<company id>')
-select 'secret' as what, upper(secret.secret_name) as name, case secret.owner_kind when 'member' then 'everywhere, the payer''s own'
+with company as (select profile_id, environment_id from public.qorpera_company_cofounders where profile_id = '<company id>'),
+payers as (select pulse.owner_user_id as user_id from company join public.qorpera_surface_automations as pulse on pulse.profile_id = company.profile_id and pulse.key = 'cofounder-pulse'
+	union select thread.payer_user_id from company join public.qorpera_threads as thread on thread.profile_id = company.profile_id and thread.state <> 'ended')
+select 'secret' as what, upper(secret.secret_name) as name, case secret.owner_kind when 'member' then 'everywhere, for threads that ' || public.qorpera_threads_member_name(company.profile_id, secret.owner_user_id) || ' pays'
 	else (select string_agg(given.repository, ', ' order by given.repository) from public.qorpera_coding_environment_grants as given where given.secret_id = secret.id and given.status = 'active') end as seen_in
 from company join public.qorpera_cloud_secrets as secret on secret.profile_id = company.profile_id and secret.environment_id = company.environment_id
-where secret.connector_id = 'environment' and secret.status = 'active' and (secret.owner_kind = 'member' and secret.owner_user_id = company.payer
+where secret.connector_id = 'environment' and secret.status = 'active' and (secret.owner_kind = 'member' and secret.owner_user_id in (select user_id from payers)
 	or secret.owner_kind = 'company' and exists (select 1 from public.qorpera_coding_environment_grants as given where given.secret_id = secret.id and given.status = 'active'))
 union all
-select 'mailbox', coalesce(public.qorpera_threads_mailbox(mailbox), mailbox.local_part), null from company join public.qorpera_company_mailboxes as mailbox on mailbox.profile_id = company.profile_id and mailbox.removed_at is null
+select 'mailbox', coalesce(public.qorpera_threads_mailbox(mailbox), mailbox.local_part), null from company
+	join public.qorpera_company_mailboxes as mailbox on mailbox.profile_id = company.profile_id and mailbox.removed_at is null
 order by what desc, name, seen_in;
 ```
 
 Go through every `secret`. Can one write to people outside with it, such as a key for mail, text messages, chat, calls or a newsletter? Then do
 one of two things:
 
-- take the secret's grant away from every repository in `seen_in`, and run the query again. `everywhere, the payer's own` has no grant: the
-  payer removes that secret;
+- take the secret's grant away from every repository in `seen_in`, and run the query again. `everywhere, for threads that ... pays` is a
+  member's own secret and has no grant: that member removes it;
 - or do not switch the company on before agreements are in.
 
-If a name does not tell what it is for, ask the company. A `mailbox` does not stand in the way: its letters go out with `send_mail` alone,
+With each repository's own secrets (#2713) the shell gets those of every thing, so the list is wide on purpose. A thread keeps the payer it was
+started with, so their own secrets are in it too. If a name does not tell what it is for, ask the company. A `mailbox` does not stand in the way: its letters go out with `send_mail` alone,
 which no thread has yet. It says whose letters the threads will see listed.
 
 No row at all is a good answer. A secret that is saved or granted later is in the shell from the next round on, so this is done again with
