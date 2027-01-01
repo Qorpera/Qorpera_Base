@@ -431,6 +431,7 @@ export interface ThreadMemoryStore {
 
 export interface ThreadBoxAsk {
 	readonly resumes: string | null;
+	readonly whenForgotten: string;
 	readonly store: ThreadMemoryStore;
 	readonly saveEveryMs: number;
 }
@@ -671,7 +672,7 @@ export const THREAD_PROMISES = {
 		"interrupt ends the step Claude is in, at once, and resolves when Claude has stopped. Words it had not taken in are rejected. The process stays up, and what was done so far is in the memory.",
 		"The process stays up after a result and waits for words until finish or close is called.",
 		"Memory is saved every saveEveryMs while the process lives, when saveMemory is called and before close resolves. It holds no login.",
-		"When the memory asked for is gone or unreadable, Claude starts with an empty head and resumed is false. That is never an error.",
+		"When the memory asked for is gone or unreadable, Claude starts with an empty head on whenForgotten instead of the prompt, and resumed is false. That is never an error.",
 		"attachReviewer hands over the reviewer that judges mail, as the conversation box does, and the shell is not reviewed for it.",
 	],
 	turn: [
