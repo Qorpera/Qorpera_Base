@@ -510,6 +510,95 @@ describe("landed and refused work on one branch", { timeout: 120_000 }, () => {
 	});
 });
 
+describe("several things in one hand-in, and a no that lets one of them come back", { timeout: 120_000 }, () => {
+	const names = ["price.txt", "hours.txt", "phone.txt"] as const;
+	const bundle = async (mayComeBack: number | null = 1) => {
+		const one = await begin();
+		const ends: string[] = [];
+		for (const name of names) ends.push(await one.commit("website", name, `${name}\n`));
+		const [first, second, last] = ends as [string, string, string];
+		const settled: ThreadSettled[] = [
+			{
+				state: "dropped",
+				headSha: last,
+				parts: ends.filter((_, at) => at !== mayComeBack),
+				back: ends.filter((_, at) => at === mayComeBack),
+			},
+		];
+		return { one, ends: [first, second, last] as const, settled };
+	};
+	const files = (worker: Worker) => names.filter((file) => has(worker, file));
+	const head = (worker: Worker) => worker.git("website", "rev-parse", "HEAD");
+
+	it("lets that one pass alone, and refuses each of the others alone and the whole of them", async () => {
+		for (const mayComeBack of [0, 1, 2]) {
+			const { one, ends, settled } = await bundle(mayComeBack);
+			expect(await one.handIn("website", ends[2], settled), "the whole").toMatchObject({ outcome: "refused" });
+			expect(await again(one, settled)).toMatchObject({ stillHolds: null, behindMain: 0 });
+			expect(files(one)).toEqual(mayComeBack === 2 ? ["phone.txt"] : []);
+			for (const at of [0, 1, 2]) {
+				await one.git("website", "reset", "--quiet", "--hard", "main");
+				await one.git("website", "cherry-pick", ends[at] as string);
+				const alone = await head(one);
+				const answer = await one.handIn("website", alone, settled);
+				if (at !== mayComeBack) {
+					expect(answer, `${at} of ${mayComeBack}`).toMatchObject({
+						outcome: "refused",
+						says: expect.stringContaining(`${names[at]} changes`),
+					});
+					continue;
+				}
+				expect(answer, `${at} of ${mayComeBack}`).toMatchObject({
+					outcome: "staged",
+					parentSha: await world.main("website"),
+					affectedPaths: [names[at]],
+				});
+				expect(await again(one, settled)).toMatchObject({ headSha: alone, stillHolds: null });
+				expect(files(one)).toEqual([names[at]]);
+			}
+			await one.git("website", "reset", "--quiet", "--hard", "main");
+			await one.git("website", "cherry-pick", ...ends);
+			expect(await one.handIn("website", await head(one), settled), "the whole again").toMatchObject({
+				outcome: "refused",
+			});
+		}
+	});
+
+	it("keeps later work, and what may come back where it stands on what may not", async () => {
+		const { one, settled } = await bundle();
+		await one.commit("website", "later.txt", "later\n");
+		expect(await beyondMain((await again(one, settled)).headSha)).toEqual(["later.txt"]);
+
+		const other = await bundle();
+		await other.one.git("website", "reset", "--quiet", "--hard", other.ends[1]);
+		await other.one.commit("website", "later.txt", "later too\n");
+		const out = await again(other.one, other.settled);
+		expect(out.stillHolds).toBeNull();
+		expect(await beyondMain(out.headSha)).toEqual(["hours.txt", "later.txt"]);
+		expect(await other.one.handIn("website", out.headSha, other.settled)).toMatchObject({ outcome: "staged" });
+	});
+
+	it("refuses what came back once it got a no of its own, and all of them when nobody said otherwise", async () => {
+		const { one, ends, settled } = await bundle();
+		await again(one, settled);
+		await one.git("website", "cherry-pick", ends[1]);
+		const alone = await head(one);
+		const now = [...dropped(alone), ...settled];
+		const more = await one.commit("website", "later.txt", "later\n");
+		expect(await one.handIn("website", more, now)).toMatchObject({
+			outcome: "refused",
+			says: expect.stringContaining("hours.txt changes"),
+		});
+		expect(await beyondMain((await again(one, now)).headSha)).toEqual(["later.txt"]);
+		const none = await bundle(null);
+		await none.one.git("website", "reset", "--quiet", "--hard", "main");
+		await none.one.git("website", "cherry-pick", none.ends[1]);
+		const without = none.settled.map(({ state, headSha }) => ({ state, headSha }));
+		for (const given of [none.settled, without])
+			expect(await none.one.handIn("website", await head(none.one), given)).toMatchObject({ outcome: "refused" });
+	});
+});
+
 describe("work that was moved and is settled only then", { timeout: 120_000 }, () => {
 	it("is still known, so a no to it sticks as well", async () => {
 		const one = await begin();

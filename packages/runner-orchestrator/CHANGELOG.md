@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- A no to a hand-in that held several things can let some of them come back (`coding-thread-repositories.ts`, `parts` and `back` of `ThreadSettled`). A hand-in that holds any of the refused ones is refused in words; what the thread brings back of the others is its own work again. Without the two lists everything up to `headSha` is refused, as before.
 - An agent thread gets each repository's own secrets (`coding-command-secrets.ts`, `coding-executor-host.ts`, `deploy/coding-worker/coding-environment.ts`). The checks of a hand-in run with those of its repository and no others. The commands of a turn have those of all its things, and of its home where no thing has the name; a name with two different values is left out of the turn, and both values stay masked. A session without a thread asks as before.
 - A coding turn whose claim carries `thread` has every repository of the thread checked out before it begins, and every hand-in answered before it completes (`coding-thread-repositories.ts`, `code-host-repositories.ts`, `coding-executor-host.ts`, `coding-executor.ts`, `deploy/coding-worker/control.ts`). Nothing sends `thread` yet, and a turn without it is as before.
   - What is there already is looked at in one code host job, side by side; a repository that is missing, being restored or broken is reported in words and costs the others nothing. A branch with nothing of its own goes to `main`; anything else is left and counted in `behindMain`. A first repository is made only for a thing that was never started.

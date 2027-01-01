@@ -295,6 +295,12 @@ describe("what the database says of a thread", { timeout: 120_000 }, () => {
 		expect(parseThreadClaim(claim)).toEqual(claim);
 		expect(parseThreadHandInsToCheck({ handIns: [handIn] })).toEqual([handIn]);
 		expect(parseThreadHandInsToCheck({ handIns: [] })).toEqual([]);
+		const ends = { parts: ["b".repeat(40), "a".repeat(40)], back: ["c".repeat(40)] };
+		const bundle = {
+			...claim,
+			things: [{ ...website, settled: [{ state: "dropped", headSha: "a".repeat(40), ...ends }] }],
+		};
+		expect(parseThreadClaim(bundle)).toEqual(bundle);
 		for (const wrong of [
 			{ ...claim, things: Array.from({ length: 9 }, (_, at) => thing(`t${at}`)) },
 			{ ...claim, things: [website, website] },
@@ -305,6 +311,11 @@ describe("what the database says of a thread", { timeout: 120_000 }, () => {
 			{ ...claim, things: [{ ...website, settled: undefined }] },
 			{ ...claim, things: [{ ...website, settled: [{ state: "waiting", headSha: "a".repeat(40) }] }] },
 			{ ...claim, things: [{ ...website, settled: [{ state: "landed", headSha: "main" }] }] },
+			{
+				...claim,
+				things: [{ ...website, settled: [{ state: "dropped", headSha: "a".repeat(40), parts: ["main"] }] }],
+			},
+			{ ...claim, things: [{ ...website, settled: [{ state: "dropped", headSha: "a".repeat(40), back: "main" }] }] },
 		])
 			expect(() => parseThreadClaim(wrong)).toThrow();
 		for (const wrong of [

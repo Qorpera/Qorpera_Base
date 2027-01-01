@@ -58,7 +58,17 @@ function settledList(value: unknown, failure: string): readonly ThreadSettled[] 
 		const state = isRecord(item) ? THREAD_SETTLED_STATES.find((known) => known === item.state) : undefined;
 		if (!isRecord(item) || !state || typeof item.headSha !== "string" || !SHA.test(item.headSha))
 			throw new Error(failure);
-		return { state, headSha: item.headSha };
+		const ends = (given: unknown) => {
+			if (given === undefined) return undefined;
+			if (!Array.isArray(given) || given.length > THREAD_LIMITS.settled) throw new Error(failure);
+			return given.map((end) => {
+				if (typeof end !== "string" || !SHA.test(end)) throw new Error(failure);
+				return end;
+			});
+		};
+		const parts = ends(item.parts),
+			back = ends(item.back);
+		return { state, headSha: item.headSha, ...(parts ? { parts } : {}), ...(back ? { back } : {}) };
 	});
 }
 
@@ -310,6 +320,7 @@ async function withoutSettled(
 interface SettledOwner {
 	readonly headSha: string;
 	readonly refused: boolean;
+	readonly back: boolean;
 	below: string | null;
 }
 
@@ -328,15 +339,22 @@ function ownersOf(commits: readonly OwnCommit[], settled: readonly ThreadSettled
 		return seen;
 	};
 	const heads = new Map<string, SettledOwner>();
-	for (const { headSha, state } of settled)
-		if (!heads.has(headSha)) heads.set(headSha, { headSha, refused: state !== "landed", below: null });
+	const ends = (at: string, refused: boolean, back: boolean) => {
+		if (!heads.has(at)) heads.set(at, { headSha: at, refused, back, below: null });
+	};
+	for (const { headSha, state, parts, back } of settled) {
+		const refused = state !== "landed";
+		for (const at of parts ?? []) ends(at, refused, false);
+		for (const at of back ?? []) ends(at, false, true);
+		ends(headSha, refused, false);
+	}
 	const owners = new Map<string, SettledOwner>();
 	for (const { sha } of [...commits].reverse()) {
 		const head = heads.get(sha);
 		if (head) for (const one of down(sha, (at) => !owners.has(at))) if (!owners.has(one)) owners.set(one, head);
 	}
 	for (const head of heads.values()) {
-		if (head.refused) continue;
+		if (head.refused || head.back) continue;
 		const inside = down(head.headSha, () => true);
 		for (const sha of inside) {
 			const owner = owners.get(sha);
@@ -416,9 +434,12 @@ async function settledIn(
 	const isFrom = (sha: string, owner: SettledOwner | undefined) => {
 		if (owner?.refused) from.set(sha, (from.get(sha) ?? new Set()).add(owner));
 	};
-	for (const { sha, carried } of own) {
+	const settledBy = (sha: string) => {
 		const owner = owners.get(sha);
-		const parts = owner ? [owner] : carried.map((one) => owners.get(one));
+		return owner?.back ? undefined : owner;
+	};
+	for (const { sha, carried } of own) {
+		const parts = owners.has(sha) ? [settledBy(sha)] : carried.map(settledBy);
 		if (parts.length && parts.every(Boolean)) out.add(sha);
 		else if (parts.some((part) => part?.refused)) mixed.add(sha);
 		for (const part of parts) isFrom(sha, part);
@@ -426,7 +447,7 @@ async function settledIn(
 	for (const { one, was, owner } of rewritten) {
 		const patch = patches.get(one.sha);
 		const same = patch !== undefined && patch === patches.get(was.sha);
-		if (!same && !(owner?.refused && one.subject === was.subject)) continue;
+		if (!owner || owner.back || (!same && !(owner.refused && one.subject === was.subject))) continue;
 		(same ? out : mixed).add(one.sha);
 		isFrom(one.sha, owner);
 	}
@@ -439,6 +460,8 @@ async function settledIn(
 		const one = bySha.get(next.pop() as string);
 		if (!one || below.has(one.sha)) continue;
 		below.add(one.sha);
+		// WHY: what may come back goes off the branch with the refused work that stands on it, and comes back on its own.
+		if (owners.get(one.sha)?.back) out.add(one.sha);
 		next.push(...one.parents);
 	}
 	const whole = !mixed.size && below.size === out.size && [...out].every((sha) => below.has(sha));
