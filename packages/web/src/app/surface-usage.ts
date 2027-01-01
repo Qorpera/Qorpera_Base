@@ -1,5 +1,6 @@
 import type { SurfaceSession } from "@qorpera/contracts";
 import { t } from "../ui/preferences.ts";
+import { clashLine } from "./surface-clashes.ts";
 import { claudeLine, waitsForClaude } from "./surface-claude.ts";
 import { isRunningSession } from "./surfaces-store.ts";
 
@@ -12,5 +13,7 @@ export function waitsToRun(session: SurfaceSession): boolean {
 }
 
 export function waitLine(session: SurfaceSession): string | undefined {
-	return claudeLine(session) ?? (waitsOnUsage(session) ? t("Waiting for usage to reset") : undefined);
+	return (
+		clashLine(session) ?? claudeLine(session) ?? (waitsOnUsage(session) ? t("Waiting for usage to reset") : undefined)
+	);
 }
