@@ -1,9 +1,11 @@
 import { randomUUID } from "node:crypto";
+import { watch } from "node:fs";
 import {
 	appendFile,
 	lstat,
 	mkdir,
 	mkdtemp,
+	open,
 	readdir,
 	readFile,
 	realpath,
@@ -1599,6 +1601,260 @@ describe("managed app supervision, rolling NDJSON logs, and crash summaries", ()
 		expect(frames.find((f) => f.id === "1")?.result).toMatchObject({ machineId: m.machineId });
 		expect(frames.find((f) => f.id === "2")?.result).toMatchObject({ validForMs: 900000 });
 		expect(frames.find((f) => f.id === "3")?.result).toEqual({ ok: true });
+	});
+
+	const listening = async (ports: Partial<MachineGuestPorts> = {}) => {
+		const m = await machine();
+		await prepareMachineGuest(m.machineId, 1, m.ports);
+		await refreshMachineLease(900_000, m.ports);
+		const bootId = await m.ports.bootId!();
+		const lines = async (commandIds: readonly string[], usage = "1234") => {
+			const text = commandIds.map((commandId) => `${bootId} ${commandId} ${usage}\n`).join("");
+			await appendFile(join(m.root, "run", "relays-ended.log"), text);
+			return text.length;
+		};
+		const line = (commandId: string) => lines([commandId]);
+		const stdin = new PassThrough();
+		const stdout = new PassThrough();
+		let said = "";
+		stdout.on("data", (chunk: Buffer) => {
+			said += chunk.toString("utf8");
+		});
+		const frames = (type: string) =>
+			said
+				.split("\n")
+				.slice(0, -1)
+				.map((text) => JSON.parse(text) as Record<string, unknown>)
+				.filter((frame) => frame.type === type);
+		const realInterval = globalThis.setInterval;
+		const polls = vi
+			.spyOn(globalThis, "setInterval")
+			.mockImplementation(((work: () => void, ms?: number) =>
+				ms === 5000 ? setTimeout(() => undefined, 0) : realInterval(work, ms)) as typeof setInterval);
+		const probe = await open(join(m.root, "probe"), "a");
+		const handles = Object.getPrototypeOf(probe) as { read: (...args: unknown[]) => Promise<{ buffer: Buffer }> };
+		await probe.close();
+		const read = handles.read;
+		let whenRead = async (_text: Buffer): Promise<void> => undefined;
+		const reads = vi.spyOn(handles, "read").mockImplementation(async function (this: unknown, ...args) {
+			const got = await read.apply(this, args);
+			await whenRead(got.buffer);
+			return got;
+		});
+		const run = runMachineGuestDaemon(stdin, stdout, { ...m.ports, ...ports });
+		return {
+			m,
+			line,
+			lines,
+			frames,
+			onRead: (work: (text: Buffer) => Promise<void>) => {
+				whenRead = work;
+			},
+			end: async (commandId: string) => {
+				m.exit(commandId, 0);
+				await line(commandId);
+			},
+			start: async (count: number) => {
+				const ids: string[] = [];
+				for (let n = 0; n < count; n++) ids.push(await m.request("sleep 1"));
+				for (const id of ids) stdin.write(`${JSON.stringify({ id, op: "start", args: [id] })}\n`);
+				return ids as [string, ...string[]];
+			},
+			seen: (check: () => void) => vi.waitFor(check, { timeout: 10_000 }),
+			stop: async () => {
+				reads.mockRestore();
+				polls.mockRestore();
+				stdin.end();
+				await expect(run).resolves.toBe(0);
+			},
+		};
+	};
+	const succeeded = (commandId: string) => ({
+		event: "command-ended",
+		commandId,
+		data: { state: "succeeded", exitCode: 0 },
+	});
+
+	it("says a command's end at once that is written while the ends before it are read", async () => {
+		const d = await listening();
+		const [first, second = ""] = await d.start(2);
+		await d.seen(() => expect(d.frames("reply")).toHaveLength(2));
+		let told = (): void => {};
+		const secondTold = new Promise<void>((resolve) => {
+			told = resolve;
+		});
+		const watcher = watch(join(d.m.root, "run"), (_event, name) => {
+			if (name === "after-second") told();
+		});
+		let held = false;
+		d.onRead(async (text) => {
+			if (held || !text.includes(first)) return;
+			held = true;
+			await d.end(second);
+			await writeFile(join(d.m.root, "run", "after-second"), "");
+			await secondTold;
+			await new Promise((resolve) => setImmediate(resolve));
+		});
+		try {
+			await d.end(first);
+			await d.seen(() => expect(d.frames("event")).toHaveLength(2));
+			for (const commandId of [first, second])
+				expect(d.frames("event")).toContainEqual(expect.objectContaining(succeeded(commandId)));
+		} finally {
+			watcher.close();
+			await d.stop();
+		}
+	});
+
+	for (const order of ["before", "after"] as const)
+		it(`says a command's end at once that is read before the command is watched, its unit gone ${order} the daemon asks`, async () => {
+			const d = await listening();
+			const [first] = await d.start(1);
+			await d.seen(() => expect(d.frames("reply")).toHaveLength(1));
+			const later = randomUUID();
+			let quick = "";
+			let readBy = (_commandId: string): void => {};
+			d.onRead(async (text) => {
+				for (const commandId of [quick, later]) if (commandId && text.includes(commandId)) readBy(commandId);
+			});
+			const lineRead = async (commandId: string) => {
+				const read = new Promise<void>((resolve) => {
+					readBy = (seen) => {
+						if (seen === commandId) resolve();
+					};
+				});
+				await d.line(commandId);
+				await read;
+			};
+			const ask = d.m.system.getMockImplementation()!;
+			let asked = 0;
+			d.m.system.mockImplementation(async (executable, args) => {
+				const answer = await ask(executable, args);
+				const unit = args.find((arg) => arg.startsWith("qorpera-machine-command-"));
+				if (args[0] !== "show" || !unit || unit.includes(first)) return answer;
+				asked++;
+				if (asked === 1) {
+					quick = unit.slice("qorpera-machine-command-".length, -".service".length);
+					if (order === "before") d.m.exit(quick, 0);
+					await lineRead(quick);
+					await lineRead(later);
+				}
+				if (order === "after" && asked === 2) d.m.exit(quick, 0);
+				return answer;
+			});
+			try {
+				const [command] = await d.start(1);
+				await d.seen(() => expect(d.frames("event")).toMatchObject([succeeded(command)]));
+				expect(quick).toBe(command);
+				expect(d.frames("reply").at(-1)).toMatchObject({ id: command, result: { state: "running" } });
+			} finally {
+				await d.stop();
+			}
+		});
+
+	const questions = (d: Awaited<ReturnType<typeof listening>>, commandId: string) =>
+		d.m.system.mock.calls.filter(([, args]) => args[0] === "show" && args.some((arg) => arg.includes(commandId)))
+			.length;
+
+	it("says a command's end whose relay lives on after its line, without waiting for the poll", async () => {
+		const d = await listening();
+		const [command] = await d.start(1);
+		await d.seen(() => expect(d.frames("reply")).toHaveLength(1));
+		const before = questions(d, command);
+		const ask = d.m.system.getMockImplementation()!;
+		d.m.system.mockImplementation(async (executable, args) => {
+			if (questions(d, command) - before === 6) d.m.exit(command, 0);
+			return ask(executable, args);
+		});
+		try {
+			await d.line(command);
+			await d.seen(() => expect(d.frames("event")).toMatchObject([succeeded(command)]));
+			expect(questions(d, command) - before).toBe(6);
+		} finally {
+			await d.stop();
+		}
+	});
+
+	it("asks at most eight times, within about two seconds, after a line whose relay never ends", async () => {
+		const pauses: number[] = [];
+		const d = await listening({
+			sleep: async (ms) => {
+				pauses.push(ms);
+			},
+		});
+		const [command] = await d.start(1);
+		await d.seen(() => expect(d.frames("reply")).toHaveLength(1));
+		const before = questions(d, command);
+		try {
+			await d.line(command);
+			await d.seen(() => expect(questions(d, command) - before).toBe(8));
+			const [other] = await d.start(1);
+			await d.seen(() => expect(d.frames("reply")).toHaveLength(2));
+			await d.end(other);
+			await d.seen(() => expect(d.frames("event")).toMatchObject([succeeded(other)]));
+			expect(questions(d, command) - before).toBe(8);
+			expect(pauses).toEqual([...pauses].sort((a, b) => a - b));
+			expect(pauses.reduce((sum, ms) => sum + ms, 0)).toBeLessThanOrEqual(2100);
+		} finally {
+			await d.stop();
+		}
+	});
+
+	it("stops the units of a long log's commands one call at a time, and tells a new end meanwhile", async () => {
+		const d = await listening();
+		const ended = Array.from({ length: 1800 }, () => randomUUID());
+		for (const commandId of ended) {
+			await mkdir(join(d.m.root, "var", "commands", commandId), { recursive: true });
+			await writeFile(join(d.m.root, "var", "commands", commandId, "completion.json"), "{}");
+		}
+		const ask = d.m.system.getMockImplementation()!;
+		const stopped: string[][] = [];
+		let running = 0;
+		let most = 0;
+		let letGo = (): void => {};
+		const held = new Promise<void>((resolve) => {
+			letGo = resolve;
+		});
+		d.m.system.mockImplementation(async (executable, args) => {
+			if (args[0] !== "stop" || !ended.some((commandId) => args[1]?.includes(commandId)))
+				return ask(executable, args);
+			stopped.push(args.slice(1));
+			most = Math.max(most, ++running);
+			await held;
+			running--;
+			return "";
+		});
+		await d.lines(ended);
+		try {
+			const [command] = await d.start(1);
+			await d.seen(() => expect(d.frames("reply")).toHaveLength(1));
+			await d.seen(() => expect(running).toBe(1));
+			await d.end(command);
+			await d.seen(() => expect(d.frames("event")).toMatchObject([succeeded(command)]));
+			letGo();
+			await d.seen(() => expect(stopped.flat()).toHaveLength(ended.length));
+			expect(stopped.flat()).toEqual(ended.map((commandId) => `qorpera-machine-command-${commandId}.service`));
+			expect(most).toBe(1);
+			expect(stopped.length).toBeLessThanOrEqual(10);
+			expect(Math.max(...stopped.map((units) => units.length))).toBeLessThanOrEqual(1000);
+		} finally {
+			letGo();
+			await d.stop();
+		}
+	});
+
+	it("says a command's end at once behind more ended commands than one read holds", async () => {
+		const d = await listening();
+		const old = await d.lines(Array(4000).fill(randomUUID()), "1".repeat(1000));
+		expect(old).toBeGreaterThan(12 * 262_144);
+		const [command] = await d.start(1);
+		await d.seen(() => expect(d.frames("reply")).toHaveLength(1));
+		try {
+			await d.end(command);
+			await d.seen(() => expect(d.frames("event")).toMatchObject([succeeded(command)]));
+		} finally {
+			await d.stop();
+		}
 	});
 
 	it("refuses start in daemon mode when expectedBootId mismatches guest boot_id without writing inbox", async () => {
