@@ -30,7 +30,6 @@ import { previewKey, ThreadPreview } from "./thread-preview.ts";
 import {
 	askedBackAt,
 	askedForChange,
-	stillOpenAfter,
 	backWords,
 	listed,
 	madeAfter,
@@ -39,6 +38,7 @@ import {
 	piecesOf,
 	resultState,
 	startedBy,
+	stillOpenAfter,
 	type ThingFacts,
 	threadStands,
 	togetherWith,

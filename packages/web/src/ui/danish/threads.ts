@@ -363,6 +363,8 @@ export const THREADS: Readonly<Record<string, string>> = {
 	"{name} took a wish back": "{name} tog et ønske tilbage",
 	"{name} took this back: “{words}”": "{name} tog det her tilbage: »{words}«",
 	"It no longer holds for anybody: “{words}”": "Det gælder ikke længere for nogen: »{words}«",
-	"{name} has left the company, so it no longer holds.": "{name} er ikke i virksomheden længere, så det gælder ikke mere.",
-	"The version that answered it has had its yes or no already.": "Den version, der svarede på det, har allerede fået sit ja eller nej.",
+	"{name} has left the company, so it no longer holds.":
+		"{name} er ikke i virksomheden længere, så det gælder ikke mere.",
+	"The version that answered it has had its yes or no already.":
+		"Den version, der svarede på det, har allerede fået sit ja eller nej.",
 };

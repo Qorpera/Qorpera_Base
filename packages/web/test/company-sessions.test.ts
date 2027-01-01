@@ -680,7 +680,9 @@ describe("the company's page", () => {
 		const client = {
 			read: vi.fn(async () => now),
 			say: vi.fn(async (_clientId: string, says: string) => standing({ says })),
-			takeBack: vi.fn(async (_wordId: string) => standing({ takenBack: { by: "Somebody", at: back(0), left: false } })),
+			takeBack: vi.fn(async (_wordId: string) =>
+				standing({ takenBack: { by: "Somebody", at: back(0), left: false } }),
+			),
 		};
 		const everybody = new Everybody(client, new AbortController().signal);
 		everybody.setActive(true);
@@ -756,7 +758,11 @@ describe("the company's page", () => {
 	});
 
 	it("has no press for everybody for somebody who may not, and still shows what stands", async () => {
-		const { press } = await withEverybody({ ...WORDS, words: [standing({ heard: 2, mayTakeBack: false })], maySay: false });
+		const { press } = await withEverybody({
+			...WORDS,
+			words: [standing({ heard: 2, mayTakeBack: false })],
+			maySay: false,
+		});
 		expect([press().hidden, text(".tell-all summary small"), document.querySelector(".tell-all button")]).toEqual([
 			true,
 			"All 2 have heard it",

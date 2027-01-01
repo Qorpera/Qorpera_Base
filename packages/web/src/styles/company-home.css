@@ -282,6 +282,7 @@ a.company-thing:focus-visible { outline: 2px solid var(--ring); outline-offset: 
 .tell-all summary strong { font-weight: 600; overflow-wrap: anywhere; }
 .tell-all small, .tell-all p { color: var(--text-muted); font-size: 13px; font-weight: 400; line-height: 18px; }
 .tell-all details > .btn { margin: 9px 0 12px; }
+.tell-all details > p { margin-top: 5px; }
 .tell-all details > p:empty { display: none; }
 @media (max-width: 760px) {
 	.tell-all details { font-size: 16px; line-height: 23px; }
@@ -289,7 +290,7 @@ a.company-thing:focus-visible { outline: 2px solid var(--ring); outline-offset: 
 }
 .company-ask > .btn { justify-self: start; }
 .topbar-name { min-width: 0; font-family: "Source Sans 3", var(--font-sans); overflow: hidden; margin-left: 4px; font-size: 16px; font-weight: 660; text-overflow: ellipsis; white-space: nowrap; }
-.plans-dialog { box-sizing: border-box; width: min(460px, calc(100vw - 32px)); padding: 20px 22px 22px; font-family: "Source Sans 3", var(--font-sans); }
+.feedback-dialog.plans-dialog { box-sizing: border-box; width: min(460px, calc(100vw - 32px)); padding: 20px 22px 22px; font-family: "Source Sans 3", var(--font-sans); }
 .plans-dialog > header { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
 .plans-dialog h2 { margin: 0; font-size: 20px; font-weight: 680; line-height: 26px; }
 .plans-dialog > p { margin: 0; color: var(--text-muted); font-size: 15px; line-height: 21px; }

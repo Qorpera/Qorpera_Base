@@ -508,7 +508,7 @@ export class CompanyHome {
 	#wentLive(live: CompanyWentLive, now: number): HTMLElement {
 		const profileId = this.#company.profile.profileId;
 		const href = live.surfaceSlug
-			? surfaceHash(profileId, live.surfaceSlug)
+			? (threadsOn(this.#company) ? thingHash : surfaceHash)(profileId, live.surfaceSlug)
 			: live.siteSlug
 				? siteHash(profileId, live.siteSlug)
 				: undefined;

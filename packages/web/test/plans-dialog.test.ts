@@ -35,7 +35,8 @@ describe("the plans a company runs on", () => {
 		vi.useRealTimers();
 		document.body.replaceChildren();
 	});
-	const rows = () => [...document.querySelectorAll(".plans-list li")].map((item) => item.querySelector("p")!.textContent);
+	const rows = () =>
+		[...document.querySelectorAll(".plans-list li")].map((item) => item.querySelector("p")!.textContent);
 
 	it("says which, how much of each is used and when it starts afresh, and nothing about keys", async () => {
 		const read = vi.fn(async () => ({

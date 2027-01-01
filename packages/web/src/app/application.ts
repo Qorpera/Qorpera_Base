@@ -950,7 +950,6 @@ export function mountApplication(
 	let threadPage: { readonly company: CompanyController; readonly id: string; readonly view: ThreadPage } | undefined;
 	let newThread: { readonly company: CompanyController; readonly view: NewThread } | undefined;
 	let thingPage: { readonly company: CompanyController; readonly view: ThingPage } | undefined;
-	let settingsFor: string | undefined;
 	function closeThreadPage(): void {
 		threadPage?.view.dispose();
 		threadPage?.view.el.remove();
@@ -2735,6 +2734,14 @@ export function mountApplication(
 				},
 			},
 		});
+		const siteHostingOf = () => {
+			const client = hostingNotingPublic(controller.store, createWebSiteHosting(cloud, controller.profile));
+			return (surface: SurfaceSummary) => {
+				if (isLocalSurfaceId(surface.id) || !surface.siteSlug) return undefined;
+				const site = liveWebsite(surface.siteSlug);
+				return site ? { siteId: site.id, client } : undefined;
+			};
+		};
 		const managesSites = () => {
 			const role = controller.store.get().team?.role;
 			return role === "owner" || role === "admin";
@@ -4169,9 +4176,8 @@ export function mountApplication(
 							loadStudioFiles,
 							live: { numbers: numbersHost(), data: dataHost() },
 							address: (surface) => surface.externalHostUrl ?? surface.liveUrl ?? undefined,
-							openSettings: (surface) => {
-								settingsFor = surface.slug;
-							},
+							siteHosting: siteHostingOf(),
+							managesSites,
 							putLive: async (surface) => {
 								try {
 									await threads.surfaces.publishSurface(surface.id);
@@ -4267,10 +4273,6 @@ export function mountApplication(
 					}
 					return;
 				}
-				if (surfaceView && settingsFor === route.id) {
-					settingsFor = undefined;
-					surfaceView.view.openSettings();
-				}
 				if (!surfaceView) {
 					const slug = route.id ?? "";
 					const warmKey = `${controller.profile.profileId}:${slug}`;
@@ -4294,19 +4296,11 @@ export function mountApplication(
 						});
 						return;
 					}
-					const siteHosting = hostingNotingPublic(
-						controller.store,
-						createWebSiteHosting(cloud, controller.profile),
-					);
 					const view = new loadedSurface.SurfaceView(
 						{
 							store: surfaces,
 							mount: surfaceMount,
-							siteHosting: (surface) => {
-								if (isLocalSurfaceId(surface.id) || !surface.siteSlug) return undefined;
-								const site = liveWebsite(surface.siteSlug);
-								return site ? { siteId: site.id, client: siteHosting } : undefined;
-							},
+							siteHosting: siteHostingOf(),
 							siteTakenDown: (surface) => {
 								const site = surface.siteSlug ? liveWebsite(surface.siteSlug) : undefined;
 								return site !== undefined && controller.store.get().sitesTakenDown?.has(site.id) === true;

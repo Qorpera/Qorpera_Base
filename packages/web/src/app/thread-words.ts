@@ -464,11 +464,14 @@ const DECIDES: readonly ThreadEntry["kind"][] = ["landed", "live", "dropped", "u
 export function stillOpenAfter({ handInId, state }: ThreadHandIn, entries: readonly ThreadEntry[]): readonly string[] {
 	if (state === "waiting") return [];
 	const about = entries.filter((entry) => entry.handInId === handInId);
-	const made = about.findLast((entry) => entry.kind === "handed_in")?.seq;
+	const made = about.filter((entry) => entry.kind === "handed_in").at(-1)?.seq;
 	if (made === undefined) return [];
-	const decided = about.find((entry) => entry.seq > made && DECIDES.includes(entry.kind))?.seq ?? Number.POSITIVE_INFINITY;
+	const decided =
+		about.find((entry) => entry.seq > made && DECIDES.includes(entry.kind))?.seq ?? Number.POSITIVE_INFINITY;
 	return about
-		.filter((entry) => entry.seq > made && entry.seq < decided && entry.kind === "said" && entry.from.kind === "member")
+		.filter(
+			(entry) => entry.seq > made && entry.seq < decided && entry.kind === "said" && entry.from.kind === "member",
+		)
 		.filter((entry) => !ASKS_BACK.test(entry.says) && !isWithdrawn(entry, entries))
 		.map((entry) => entry.says);
 }

@@ -273,7 +273,8 @@ export class YesCard {
 	}
 
 	#drawRest(ask: AskedYes): void {
-		const { tried, receipt, may, problem, way, changes, asked, since, wishes, behind, stillOpen, hold, seeNewer } = ask;
+		const { tried, receipt, may, problem, way, changes, asked, since, wishes, behind, stillOpen, hold, seeNewer } =
+			ask;
 		const busy = ask.busy || seeNewer !== undefined;
 		const without = this.#picks(ask) ? changes.filter((change) => this.#notGood.has(change.title)) : [];
 		const key = [
@@ -458,6 +459,9 @@ export class YesCard {
 						if (!went) return;
 						this.#why.value = "";
 						this.#write(undefined);
+						requestAnimationFrame(() =>
+							this.#rest.querySelector(".thread-yes-wish")?.scrollIntoView({ block: "center" }),
+						);
 					});
 				},
 			},

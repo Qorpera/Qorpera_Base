@@ -10,7 +10,7 @@ import {
 	type ThreadHandIn,
 	type ThreadList,
 	type ThreadSummary,
-	ThreadWishOnCard,
+	type ThreadWishOnCard,
 } from "@qorpera/contracts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { threadExample } from "../../contracts/test/thread-example.ts";
@@ -1046,19 +1046,25 @@ describe("what needs a person", () => {
 		];
 		const wishes = [wished(3, { says: "Make it round", stands: "after" })];
 		const waiting = { ...SITE, wishes, changedAt: back(9_000) };
-		const { refresh } = await opened(page({ entries, handIns: [waiting] }), { state: "live" });
+		const { client, refresh } = await opened(page({ entries, handIns: [waiting] }), { state: "live" });
 		const log = text(".thread-log") ?? "";
-		expect([log.includes("Ida took this back: “Make it blue”"), log.includes("Taken back"), log.includes("I take back")]).toEqual([
-			true,
-			true,
-			false,
-		]);
+		expect([
+			log.includes("Ida took this back: “Make it blue”"),
+			log.includes("Taken back"),
+			log.includes("I take back"),
+		]).toEqual([true, true, false]);
 		expect(text(".thread-yes-wish")).toContain("Make it round");
 		expect(text(".thread-yes-wish")).not.toContain("Make it blue");
 		await press("Put the old one live anyway");
-		await press("The old one, without what you asked for?");
 		const landed = entry(5, { ...about, kind: "landed", from: SELF, says: SITE.title });
-		await refresh(page({ entries: [...entries, landed], handIns: [{ ...waiting, wishes: [], state: "landed", mayDecide: false }] }));
+		const after = page({
+			entries: [...entries, landed],
+			handIns: [{ ...waiting, wishes: [], state: "landed", mayDecide: false }],
+		});
+		client.page.mockResolvedValueOnce(page({ entries, handIns: [waiting] }));
+		client.page.mockResolvedValue(after);
+		await press("The old one, without what you asked for?");
+		await refresh(after);
 		expect(text(".thread-yes")).toContain("Still open, for a later version: “Make it round”");
 		expect(text(".thread-yes")).not.toContain("Make it blue");
 	});

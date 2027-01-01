@@ -15,7 +15,9 @@ function usedWords(login: WebClaudeLogin, now: number): string {
 	const again = until ? t("It starts afresh {time}.", { time: whenWords(until, now) }) : "";
 	if (login.usedUpUntil) return [t("It is used up."), again].filter(Boolean).join(" ");
 	if (!week) return t("How much is used is not known yet.");
-	return [t("{percent}% of this week is used.", { percent: Math.round(week.usedPercent) }), again].filter(Boolean).join(" ");
+	return [t("{percent}% of this week is used.", { percent: Math.round(week.usedPercent) }), again]
+		.filter(Boolean)
+		.join(" ");
 }
 
 function planRow(login: WebClaudeLogin, now: number): HTMLElement {
