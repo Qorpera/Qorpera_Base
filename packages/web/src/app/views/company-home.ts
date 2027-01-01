@@ -19,7 +19,7 @@ import {
 	wentLiveLine,
 	whenWords,
 } from "../company-words.ts";
-import { navigate, siteHash, surfaceHash } from "../router.ts";
+import { navigate, siteHash, surfaceHash, thingHash } from "../router.ts";
 import { surfaceLookOf } from "../surface-kinds.ts";
 import { surfaceBySlug, surfacesOf } from "../surfaces-store.ts";
 import { OldList } from "./old-list.ts";
@@ -38,7 +38,6 @@ export interface CompanyHomeHost {
 	picture(thing: CompanyThing, shown: (shown: boolean) => void, signal: AbortSignal): HTMLElement;
 	openLogins(): void;
 	turnCheckInOn(): void;
-	newInterface?: () => void;
 }
 
 const asked = new WeakSet<CompanyController>();
@@ -480,7 +479,7 @@ export class CompanyHome {
 			groups.size > 1
 				? (["all", "pages", "documents", "mail"] as const).filter((group) => group === "all" || groups.has(group))
 				: [];
-		this.#redraw("tabs", this.#tabs, [tabs, this.#group, Boolean(this.#host.newInterface)], () => [
+		this.#redraw("tabs", this.#tabs, [tabs, this.#group], () => [
 			...tabs.map((group) =>
 				h(
 					"button",
@@ -497,19 +496,6 @@ export class CompanyHome {
 					names[group],
 				),
 			),
-			this.#host.newInterface
-				? h(
-						"button",
-						{
-							type: "button",
-							class: "company-made-new",
-							title: t("New interface"),
-							"aria-label": t("New interface"),
-							onclick: this.#host.newInterface,
-						},
-						icon("plus"),
-					)
-				: null,
 		]);
 		const listed = made.filter((thing) => this.#group === "all" || thingGroup(thing) === this.#group);
 		const shown = this.#all ? listed : listed.slice(0, SHOWN_AT_FIRST);
@@ -542,7 +528,7 @@ export class CompanyHome {
 
 	#hrefOf(thing: CompanyThing): string | undefined {
 		const profileId = this.#company.profile.profileId;
-		if (thing.kind === "interface") return surfaceHash(profileId, thing.slug);
+		if (thing.kind === "interface") return thingHash(profileId, thing.slug);
 		if (thing.kind === "site") return thing.site ? siteHash(profileId, thing.slug) : (thing.address ?? undefined);
 		const inbox = surfacesOf(this.#company)?.state.surfaces.find(
 			(surface) => surface.status === "active" && surfaceLookOf(surface).kind === "inbox",

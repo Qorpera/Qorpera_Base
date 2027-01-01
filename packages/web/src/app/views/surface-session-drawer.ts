@@ -381,6 +381,11 @@ function sameDeps(prev: readonly unknown[] | undefined, next: readonly unknown[]
 	return true;
 }
 
+export interface DrawerPage {
+	readonly cards: HTMLElement;
+	words(): { readonly ask: string; readonly working: string };
+}
+
 export class SurfaceSessionDrawer {
 	readonly el = h("aside", { class: "surface-drawer", "aria-hidden": "true" });
 	readonly #resizer = h("div", {
@@ -448,7 +453,7 @@ export class SurfaceSessionDrawer {
 	readonly #media = new PendingImageStore();
 	readonly #store: SurfacesStore;
 	readonly #canWrite: () => boolean;
-	readonly #ownPage: (() => { readonly ask: string; readonly working: string }) | undefined;
+	readonly #ownPage: DrawerPage | undefined;
 	readonly #drafts = new Map<string, { text: string; files: readonly File[]; quote?: QuotedChangeRef }>();
 	#draftKey?: string;
 	readonly #crew = new CrewFigures();
@@ -480,14 +485,10 @@ export class SurfaceSessionDrawer {
 	#stageWidthMeasured = false;
 	#lastWidthKey = "";
 
-	constructor(
-		store: SurfacesStore,
-		signal: AbortSignal,
-		canWrite: () => boolean = () => true,
-		ownPage?: () => { readonly ask: string; readonly working: string },
-	) {
+	constructor(store: SurfacesStore, signal: AbortSignal, canWrite: () => boolean = () => true, ownPage?: DrawerPage) {
 		this.#store = store;
 		this.#ownPage = ownPage;
+		if (ownPage) this.#scroll.append(ownPage.cards);
 		this.#canWrite = canWrite;
 		this.#signal = signal;
 		try {
@@ -1515,7 +1516,7 @@ export class SurfaceSessionDrawer {
 		this.#syncUsage(picked);
 		this.#focusedHeadDeps = undefined;
 		this.#focusedTailDeps = undefined;
-		this.#input.placeholder = closedByClaude(picked) ?? this.#ownPage?.().ask ?? t("Steer this session…");
+		this.#input.placeholder = closedByClaude(picked) ?? this.#ownPage?.words().ask ?? t("Steer this session…");
 		this.#input.setAttribute("aria-label", this.#input.placeholder);
 		this.#send.setAttribute("aria-label", t("Send"));
 
@@ -1672,7 +1673,7 @@ export class SurfaceSessionDrawer {
 				? store.teammates().length
 					? t("Ask for a revision or @ a teammate…")
 					: t("Ask for a revision…")
-				: (this.#ownPage?.().ask ?? t("Steer this session…")));
+				: (this.#ownPage?.words().ask ?? t("Steer this session…")));
 		this.#input.setAttribute("aria-label", this.#input.placeholder);
 		this.#send.setAttribute("aria-label", t("Send"));
 		const hasOutputs = this.#sessionOutputs(session, resolvedSurface, ownedNotes).length > 0;
@@ -1798,7 +1799,8 @@ export class SurfaceSessionDrawer {
 						null,
 						actionSession
 							? t("On it — you'll review everything here before anything goes out.")
-							: (this.#ownPage?.().working ?? t("Working — changes appear in Preview when they are ready.")),
+							: (this.#ownPage?.words().working ??
+									t("Working — changes appear in Preview when they are ready.")),
 					),
 				),
 			);
@@ -2070,7 +2072,14 @@ export class SurfaceSessionDrawer {
 				);
 			}
 			const waiting = regularChanges.some((change) => isOpenChange(change) && !this.#isApplying(change));
-			if (waiting && !running && !hasOpenOptionGroup && !session.approvalBlock && this.#canWrite()) {
+			if (
+				!this.#ownPage &&
+				waiting &&
+				!running &&
+				!hasOpenOptionGroup &&
+				!session.approvalBlock &&
+				this.#canWrite()
+			) {
 				const busy = Boolean(
 					store.state.busy[`session:${session.id}`] || store.state.busy[`discard-session:${session.id}`],
 				);

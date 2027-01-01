@@ -14,7 +14,7 @@ import {
 	workLine,
 	workName,
 } from "../company-words.ts";
-import { sessionHash, surfaceHash } from "../router.ts";
+import { thingHash, threadHash } from "../router.ts";
 import { sessionCrew } from "./surface-crew.ts";
 
 const FIGURE_SIZE = 26;
@@ -50,8 +50,8 @@ interface Target {
 
 export function targetHref(company: CompanyController, target: Target): string | undefined {
 	const profileId = company.profile.profileId;
-	if (target.surfaceSlug && target.sessionId) return sessionHash(profileId, target.sessionId);
-	if (target.surfaceSlug) return surfaceHash(profileId, target.surfaceSlug);
+	if (target.surfaceSlug && target.sessionId) return threadHash(profileId, target.sessionId);
+	if (target.surfaceSlug) return thingHash(profileId, target.surfaceSlug);
 	if (target.conversationId) return `#/c/${profileId}/chat/${target.conversationId}`;
 	if (target.staffAgentId) return `#/c/${profileId}/staff/${target.staffAgentId}`;
 	return undefined;

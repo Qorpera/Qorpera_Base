@@ -40,8 +40,12 @@ export function sessionState(
 	if (session && isVerifyingSession(session)) return { tone: "plain", says: t("A stranger is trying it") };
 	if (session?.question || session?.state === "needs_input") return { tone: "needs", says: t("Needs you") };
 	if (work) return { tone: "quiet", says: workLine(work, names, now) };
-	if (facts.sentence?.ended === "false") return { tone: "plain", says: t("Found to be false") };
-	if (session?.state === "failed") return { tone: "failed", says: t("Failed") };
+	const open = facts.made.some((made) => made.status === "staged" || made.status === "conflicted");
+	if (facts.sentence?.ended === "false" && !open) return { tone: "plain", says: t("Found to be false") };
+	if (session?.state === "failed")
+		return facts.made.length
+			? { tone: "plain", says: open ? t("Finished, but not confirmed") : t("Stopped after what it made") }
+			: { tone: "failed", says: t("Stopped before it was done") };
 	if (session?.state === "discarded") return { tone: "plain", says: t("Discarded") };
 	if (facts.made.some((made) => made.status === "conflicted"))
 		return { tone: "needs", says: t("Does not fit with newer work") };
@@ -69,20 +73,6 @@ export function madeState(made: SessionMade, facts: SessionPageFacts, now: numbe
 			return facts.seen
 				? t("Live since {time}", { time: whenWords(made.liveAt, now) })
 				: t("Published, but not open to the public");
-	}
-}
-
-export function goesLiveWords(facts: SessionPageFacts): string | undefined {
-	if (!facts.made.some((made) => made.status === "staged")) return undefined;
-	switch (facts.goesLive) {
-		case "by_itself":
-			return t("By itself");
-		case "after_yes":
-			return t("After your yes");
-		case "after_publish":
-			return t("After your yes and Publish");
-		default:
-			return undefined;
 	}
 }
 

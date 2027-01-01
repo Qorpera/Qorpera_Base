@@ -575,7 +575,6 @@ interface HiddenParts {
 const HIDDEN_OPEN_KEY = "qorpera.web.rail-hidden-open";
 const AGENTS_OPEN_KEY = "qorpera.web.rail-agents-open";
 const MEMBERS_OPEN_KEY = "qorpera.web.rail-members-open";
-const INTERFACES_OPEN_KEY = "qorpera.web.rail-interfaces-open";
 const APPS_OPEN_KEY = "qorpera.web.rail-apps-open";
 /** The drawer's order is kept per company on this device, as whether it is open is (Jonas, 9 Nov 2026). */
 const APPS_ORDER_KEY = "qorpera.web.rail-apps-order";
@@ -2107,9 +2106,10 @@ export function renderRail(container: HTMLElement, company: CompanyController, c
 	surfaceRail?.update(activeSurfaceSlug);
 	sessionRail?.update({
 		home: section === "home",
-		...(route.name === "company" && route.section === "session" && route.id ? { sessionId: route.id } : {}),
+		...(route.name === "company" && route.section === "thread" && route.id ? { sessionId: route.id } : {}),
+		...(activeSurfaceSlug ? { slug: activeSurfaceSlug } : {}),
 	});
-	const interfaces = surfaceRail && sessionRail ? interfacesFoldFor(company, surfaceRail, parts.collapsed) : undefined;
+	const plain = sessionRail?.plain;
 	const companyAgents = active.filter(
 		(agent) => agent.id !== cofounderId && !foldedAgents[agent.id] && !hidden.has(agent.id),
 	);
@@ -2137,7 +2137,7 @@ export function renderRail(container: HTMLElement, company: CompanyController, c
 		: null;
 	// Collapsed, where section titles hide, a short line parts each group of agents from the
 	// group above it: never under the Co-Founder, never around a section with no one in it.
-	let above = interfaces !== undefined || (surfaceRail ? agentsHub !== null : pinnedElements.length > 0);
+	let above = plain !== undefined || (surfaceRail ? agentsHub !== null : pinnedElements.length > 0);
 	for (const [element, count] of [
 		...sectionGroups.map(({ group, rows: sectionRows }) => [group.el, sectionRows.length] as const),
 		[parts.unassigned.el, unassignedRows.length] as const,
@@ -2152,9 +2152,7 @@ export function renderRail(container: HTMLElement, company: CompanyController, c
 		...sectionGroups.map(({ group }) => group.el),
 		unassignedRows.length || sectioned ? parts.unassigned.el : null,
 	].filter((element) => element !== null);
-	const reattachedSurfaceRail =
-		surfaceRail !== undefined &&
-		(interfaces ? interfaces.el.parentElement !== parts.dock : surfaceRail.el.parentElement !== parts.list);
+	const reattachedSurfaceRail = surfaceRail !== undefined && !plain && surfaceRail.el.parentElement !== parts.list;
 	const reattachedAgentsHub = agentsHub !== null && agentsHub.parentElement !== parts.dock;
 	reconcile(
 		parts.list,
@@ -2162,26 +2160,23 @@ export function renderRail(container: HTMLElement, company: CompanyController, c
 			...listNotices,
 			cofounderElement ? parts.cofounderGroup : null,
 			sessionRail ? sessionRail.el : null,
-			surfaceRail && !interfaces ? surfaceRail.el : null,
+			surfaceRail && !plain ? surfaceRail.el : null,
 			parts.loading ?? null,
 			...(agentsHub || surfaceRail ? [] : legacyNodes),
 			hiddenCount ? hiddenGroup.el : null,
 			empty && !surfaceRail ? parts.empty : null,
-			agentsHub || interfaces || people || placing ? parts.dock : null,
+			agentsHub || plain || people || placing ? parts.dock : null,
 			parts.hover.attached ?? null,
 			parts.selection.moving ?? null,
 		].filter((element) => element !== null),
 	);
 	reconcile(
 		parts.dock,
-		[
-			interfaces ? interfaces.el : null,
-			agentsHub,
-			people || placing ? parts.members.el : null,
-			parts.dockHover.attached ?? null,
-		].filter((element) => element !== null),
+		[plain ?? null, agentsHub, people || placing ? parts.members.el : null, parts.dockHover.attached ?? null].filter(
+			(element) => element !== null,
+		),
 	);
-	if (!interfaces || interfaces.shown) surfaceRail?.revealActive();
+	if (!plain) surfaceRail?.revealActive();
 	if (shouldMeasure) parts.selection.move(parts.list);
 	parts.hover.settle();
 	parts.dockHover.settle();
@@ -3089,78 +3084,6 @@ function sessionRailFor(company: CompanyController, openPlans: () => void): Sess
 		sessionRails.set(company, rail);
 	}
 	return rail;
-}
-
-interface InterfacesFold {
-	readonly el: HTMLElement;
-	readonly label: HTMLElement;
-	readonly count: HTMLElement;
-	readonly toggle: HTMLButtonElement;
-	readonly body: HTMLElement;
-	open: boolean;
-	shown: boolean;
-}
-
-const interfacesFolds = new WeakMap<CompanyController, InterfacesFold>();
-function interfacesFoldFor(company: CompanyController, rail: SurfaceRail, collapsed: boolean): InterfacesFold {
-	let fold = interfacesFolds.get(company);
-	if (!fold) {
-		const label = h("span", { class: "rail-agents-label" });
-		const count = h("span", { class: "rail-agents-count" });
-		const body = h(
-			"div",
-			{ class: "rail-agents-body", id: "rail-interfaces-body" },
-			h("div", { class: "rail-agents-inner" }, rail.el),
-		);
-		const toggle = h(
-			"button",
-			{ type: "button", class: "rail-section-title rail-agents-head", "aria-controls": "rail-interfaces-body" },
-			label,
-			count,
-			h("span", { class: "rail-agents-chevron", "aria-hidden": "true" }, icon("chevron-down")),
-		);
-		let stored = false;
-		try {
-			stored = localStorage.getItem(INTERFACES_OPEN_KEY) === "1";
-		} catch {
-			// WHY: storage can be blocked; the section then starts folded.
-		}
-		const made: InterfacesFold = {
-			el: h("div", { class: "rail-agents-hub rail-interfaces", role: "group" }, toggle, body),
-			label,
-			count,
-			toggle,
-			body,
-			open: stored,
-			shown: false,
-		};
-		toggle.addEventListener("click", () => {
-			made.open = !made.open;
-			try {
-				localStorage.setItem(INTERFACES_OPEN_KEY, made.open ? "1" : "0");
-			} catch {
-				// WHY: storage can be blocked; the choice then lasts this visit.
-			}
-			paintInterfacesFold(company, made, false);
-			if (made.shown) rail.revealActive();
-		});
-		fold = made;
-		interfacesFolds.set(company, fold);
-	}
-	paintInterfacesFold(company, fold, collapsed);
-	return fold;
-}
-
-function paintInterfacesFold(company: CompanyController, fold: InterfacesFold, collapsed: boolean): void {
-	const count = surfacesOf(company)?.state.surfaces.filter((surface) => surface.status === "active").length ?? 0;
-	fold.shown = fold.open || collapsed;
-	fold.el.classList.toggle("is-open", fold.shown);
-	fold.el.setAttribute("aria-label", t("Interfaces, mail and files"));
-	fold.label.textContent = t("Interfaces, mail and files");
-	fold.count.textContent = String(count);
-	fold.count.hidden = fold.shown || count === 0;
-	fold.toggle.setAttribute("aria-expanded", String(fold.shown));
-	fold.body.toggleAttribute("inert", !fold.shown);
 }
 
 const surfaceRails = new WeakMap<CompanyController, SurfaceRail>();

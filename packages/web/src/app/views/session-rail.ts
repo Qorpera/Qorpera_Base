@@ -1,8 +1,12 @@
 import { figureElement } from "../../ui/avatar.ts";
 import { h, icon } from "../../ui/dom.ts";
+import { interfaceEmblem } from "../../ui/interface-emblem.ts";
 import { t } from "../../ui/preferences.ts";
 import type { CompanyController } from "../company.ts";
 import { companySessionsOf } from "../company-sessions.ts";
+import { surfaceHash } from "../router.ts";
+import { surfaceKindEmblem, surfaceLookOf } from "../surface-kinds.ts";
+import { surfacesOf } from "../surfaces-store.ts";
 import { askForSession, openOldNeeds } from "./company-home.ts";
 import { SessionList } from "./session-list.ts";
 
@@ -17,6 +21,8 @@ export class SessionRail {
 	readonly #home: HTMLAnchorElement;
 	readonly #homeLabel = h("strong");
 	readonly places: HTMLButtonElement;
+	readonly plain = h("nav", { class: "rail-plain" });
+	#plainShown = "";
 	#placesShown = "";
 
 	constructor(company: CompanyController, openPlans: () => void) {
@@ -46,7 +52,11 @@ export class SessionRail {
 		this.el = h("nav", { class: "session-rail" }, this.#fresh, this.#home, this.#list.el);
 	}
 
-	update(place: { readonly home: boolean; readonly sessionId?: string }, now = Date.now()): void {
+	update(
+		place: { readonly home: boolean; readonly sessionId?: string; readonly slug?: string },
+		now = Date.now(),
+	): void {
+		this.#drawPlain(place.slug);
 		const atHome = place.home;
 		const view = companySessionsOf(this.#company)?.state.view;
 		this.el.setAttribute("aria-label", t("Sessions"));
@@ -102,6 +112,37 @@ export class SessionRail {
 						),
 					]
 				: []),
+		);
+	}
+
+	#drawPlain(active: string | undefined): void {
+		const profileId = this.#company.profile.profileId;
+		const pages = (surfacesOf(this.#company)?.state.surfaces ?? [])
+			.filter((surface) => surface.status === "active" && surface.archetype === "ops")
+			.map((surface) => ({
+				slug: surface.slug,
+				title: surface.icon === "mail" || surface.slug === "inbox" ? t("Mail") : surface.title,
+				emblem: surfaceKindEmblem(surfaceLookOf(surface).kind),
+			}));
+		const key = JSON.stringify([pages, active, t("Mail")]);
+		if (key === this.#plainShown) return;
+		this.#plainShown = key;
+		this.plain.setAttribute("aria-label", t("Mail and files"));
+		this.plain.hidden = pages.length === 0;
+		this.plain.replaceChildren(
+			...pages.map((page) =>
+				h(
+					"a",
+					{
+						href: surfaceHash(profileId, page.slug),
+						draggable: "false",
+						title: page.title,
+						...(page.slug === active ? { "aria-current": "page" } : {}),
+					},
+					interfaceEmblem(page.emblem, 15),
+					h("span", null, page.title),
+				),
+			),
 		);
 	}
 }
