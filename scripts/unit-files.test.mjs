@@ -5,26 +5,33 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const KEEPS_NOTHING = ["LimitCORE=1", "CoredumpFilter=0x0"];
-const OWN_RULE = new Map([["deploy/coding-machine/qorpera-dockerd.service", ["LimitCORE=infinity"]]]);
+const KEEPS_NOTHING = "LimitCORE=1 CoredumpFilter=0x0";
+const OWN_RULE = new Map([["deploy/coding-machine/qorpera-dockerd.service", "LimitCORE=infinity"]]);
+const CHANGED_IN_ANOTHER_PULL_REQUEST = [
+	"deploy/cloud-secret-broker/qorpera-model-login-helper.service",
+	"deploy/cloud-secret-broker/qorpera-shared-vault.service",
+	"deploy/coding-worker/qorpera-coding-executor.service",
+	"deploy/shared-execution/qorpera-shared-run-host@.service",
+	"deploy/shared-execution/qorpera-shared-runner@.service",
+];
 
-const CHANGED_IN_ANOTHER_PULL_REQUEST = new Map([
-	["deploy/cloud-secret-broker/qorpera-model-login-helper.service", 2715],
-	["deploy/cloud-secret-broker/qorpera-shared-vault.service", 2715],
-	["deploy/coding-worker/qorpera-coding-executor.service", 2713],
-	["deploy/shared-execution/qorpera-shared-run-host@.service", 2714],
-	["deploy/shared-execution/qorpera-shared-runner@.service", 2714],
-]);
+function servicesOf(path) {
+	const sections = [
+		...readFileSync(join(root, path), "utf8").matchAll(/^\[Service\]\n(.*?)(?=^\[|^EOF$|$(?![\s\S]))/gms),
+	].map(([, section]) => section);
+	return path.endsWith(".sh") ? sections.filter((section) => /^ExecStart\s*=/m.test(section)) : [sections.join("")];
+}
 
-test("a crash of no unit keeps anything on the disk", () => {
-	const units = readdirSync(join(root, "deploy"), { recursive: true, withFileTypes: true })
-		.filter((entry) => entry.isFile() && /\.service(?:\.in)?$/.test(entry.name))
-		.map((entry) => relative(root, join(entry.parentPath, entry.name)).split("\\").join("/"));
-	assert.ok(units.length > 60, `${units.length} units found`);
-	const settings = (unit) => {
-		const service = readFileSync(join(root, unit), "utf8").split(/^(?=\[)/m).find((section) => section.startsWith("[Service]\n"));
-		return service?.match(/^(?:LimitCORE|CoredumpFilter)=.*$/gm) ?? [];
-	};
-	const others = units.filter((unit) => settings(unit).join() !== (OWN_RULE.get(unit) ?? KEEPS_NOTHING).join());
-	assert.deepEqual(others.filter((unit) => !CHANGED_IN_ANOTHER_PULL_REQUEST.has(unit)), []);
+test("a crash of no unit keeps anything on the disk, of none that a script writes either", () => {
+	const services = readdirSync(join(root, "deploy"), { recursive: true, withFileTypes: true })
+		.filter((entry) => entry.isFile() && /\.(?:service|service\.in|sh)$/.test(entry.name))
+		.map((entry) => relative(root, join(entry.parentPath, entry.name)).split("\\").join("/"))
+		.flatMap((path) => servicesOf(path).map((service) => ({ path, service })));
+	assert.ok(services.length > 60, `${services.length} units found`);
+	const crash = (service) =>
+		[...service.matchAll(/^\s*(LimitCORE|CoredumpFilter)\s*=\s*(.*?)\s*$/gm)].map(([, key, value]) => `${key}=${value}`).join(" ");
+	const others = services
+		.filter(({ path, service }) => crash(service) !== (OWN_RULE.get(path) ?? KEEPS_NOTHING))
+		.map(({ path }) => path);
+	assert.deepEqual(others.sort(), CHANGED_IN_ANOTHER_PULL_REQUEST);
 });

@@ -106,6 +106,8 @@ Type=oneshot
 RemainAfterExit=yes
 ExecStart=${ZRAM_HELPER}
 ExecStop=/bin/bash -c 'swapoff /dev/zram0 2>/dev/null || true; zramctl --reset /dev/zram0 2>/dev/null || true'
+LimitCORE=1
+CoredumpFilter=0x0
 
 [Install]
 WantedBy=swap.target
