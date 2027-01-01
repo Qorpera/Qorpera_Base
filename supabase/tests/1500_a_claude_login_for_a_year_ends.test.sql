@@ -102,7 +102,7 @@ end $$;
 savepoint yk_read;
 
 do $$
-declare v_login uuid := pg_temp.lim('year')::uuid; v_request uuid; v jsonb; v_session uuid;
+declare v_login uuid := pg_temp.lim('year')::uuid; v_request uuid; v jsonb; v_session uuid; v_other uuid;
 	v_reset timestamptz := ((pg_temp.lim_login(v_login)).usage #>> '{windows,0,resetAt}')::timestamptz;
 begin
 	perform pg_temp.lim_as(pg_temp.clp_owner(), format('select public.qorpera_begin_claude_login_read(%L, %L, %L, %L, true, null)',
@@ -135,6 +135,17 @@ begin
 	perform pg_temp.yk_call('qorpera_begin_plan_reading', quote_literal(repeat('5', 64)));
 	perform pg_temp.base_assert((select room.plan_used_percent = 47 and room.places is not null from public.qorpera_plan_rooms as room),
 		'its room is reckoned all the same, from the last reading');
+	perform pg_temp.yk_looked('3 hours');
+	v_other := pg_temp.lim_sign_in('second@example.test');
+	perform public.qorpera_link_member_claude_login(pg_temp.clp_company(), pg_temp.clp_owner(), v_other);
+	update public.qorpera_surface_automations set claude_binding_id = public.qorpera_claude_plan_binding(pg_temp.clp_company(), pg_temp.clp_owner(), v_other)
+	where profile_id = pg_temp.clp_company() and key = 'cofounder-pulse';
+	perform pg_temp.base_assert(public.qorpera_binding_plan((select claude_binding_id from public.qorpera_surface_automations
+		where profile_id = pg_temp.clp_company() and key = 'cofounder-pulse')) = v_other, 'the check-in is on another plan');
+	perform pg_temp.yk_asks(false, 'the company''s own work goes on another plan, so this one is only shown');
+	update public.qorpera_fill_places_companies set all_plans = true;
+	perform pg_temp.yk_asks(true, 'with all_plans its work can take this one too');
+	perform pg_temp.yk_looked('2 minutes');
 	v_session := (public.qorpera_service_start_surface_session(pg_temp.clp_company(), (select id from public.qorpera_surfaces
 		where profile_id = pg_temp.clp_company() and status = 'active' order by slug limit 1), 'Work', 'Work',
 		p_claude_binding_id => (select claude_binding_id from public.qorpera_surface_automations where profile_id = pg_temp.clp_company()
