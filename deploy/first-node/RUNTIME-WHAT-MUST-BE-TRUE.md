@@ -82,6 +82,32 @@ is a `failed`. A web app's own form that writes only to its server on the machin
 | `failed`, second time | The session fails and the entry is free. After two such sessions it is locked until it is said smaller |
 | Nothing | The session fails, and the entry loses nothing |
 
+### 2.1 A sentence found false
+
+`coding_finish` asks the maker of a change for `toProve`: `shown` or `false`. Without an answer no stranger is sent, and the change waits for
+a member. A sentence that is false in any part is false. Then the session says with `toProveFalse` which part, what it saw, and how
+somebody else sees the same in one or two steps, and in `instead` what does hold. Then (`qorpera_to_prove_findings`):
+
+| Who | What | Then |
+|---|---|---|
+| A stranger looks at the finding | Sees the same | The entry ends as false, with both their words |
+| | Does not see it | The entry is open again (in `session`: in the drawer), its note says so, and the next stranger who tries the sentence hears which part was doubted |
+| | Says nothing, or cannot look, as on an Interface without a repository, or the session was stopped | The same, with "nobody else could look" |
+| Another stranger tries `instead` | As above | As above. Only noes to this sentence count |
+| Nobody, because there is a change and no `instead` | | The change waits for a member's yes, also on an Interface that applies work directly |
+
+So a refuted sentence costs one stranger, not two strangers and three turns. Where the Co-Founder reviews (`critic`), they still do.
+
+```sql
+select entry.number, entry.says, finding.saw, finding.repeat_it, finding.same, finding.stranger_saw, finding.looked_at
+from public.qorpera_to_prove_findings as finding join public.qorpera_to_prove as entry on entry.id = finding.entry_id
+where finding.profile_id = '<company id>' order by finding.found_at desc;
+```
+
+`qorpera_to_prove_asks_verdict()` tells whether the active runtime knows the field: its bundle holds `cloud-found-false.ts`. Apply the
+migration first. Until that runtime is active nothing changes. Turns that are running when it becomes active hand in without an answer,
+so their changes wait for a member.
+
 When the session it tries goes on or is discarded meanwhile, the stranger is usually stopped. If it was busy at that very
 moment it runs to its end, and its answer counts for nothing. A session that hands in several versions to choose from is
 stopped, because a stranger tries one. An agent cannot go on with a session whose entry is locked, taken or off the list;
