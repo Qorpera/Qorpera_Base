@@ -2830,7 +2830,8 @@ Members of the company only, signed in; everyone else gets the same refusal as f
   was `opened` to everybody without a new version, what went to the company's `ownHost`, and how many changes went live without a member's yes
   (`withoutYes`): those that landed by themselves. A change that nobody tried waits for a member also where an Interface applies work directly: it stands in
   `needs[]` and in `made[].waiting`, and the yes it gets is a yes. `strangerCan[]` leaves out what was tried in another version than the one that went live, and what was undone since. `undone[]` is each step back
-  (`back`) or forward in the history of a thing that somebody outside can open, with `what` and `byUserId`; the version such a step publishes is not in `live[]`. `serviceActs` counts
+  (`back`) or forward in the history of a thing that somebody outside can open, with `what` and `byUserId`, once the page outside has it; the version such a step publishes is not in `live[]`. On a host of its own
+  a step stands in `live[]` with `ownHost` instead, once it was sent there, because nobody here knows when that host shows it. `serviceActs` counts
   acts in other services that were allowed, `browserRuns` the runs that acted on websites. What another member's private talk did counts in `privateActs`
   alone: a number, never of what kind. Emails from the company's own mailbox belong to the company: they count in `mailsSent` and stand in `made[]` for every
   member, whoever's talk they were sent from. An act on a machine, a command or one on its screen, counts when a member approved it or its review found that

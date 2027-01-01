@@ -479,7 +479,16 @@ returns jsonb language sql stable security definer set search_path = '' as $$
 		from surface join public.qorpera_surface_changes as change on change.surface_id = surface.id and change.status in ('merged', 'reverted')
 			and change.published_at > p_from and change.published_at <= p_to
 	), step as materialized (
-		select surface.site_id, surface.slug, surface.title, job.completed_at as at, job.payload ->> 'direction' = 'back' as back, job.requested_by_user_id as by_user_id,
+		select surface.id as surface_id, surface.site_id, surface.slug, surface.title, surface.own_host, job.completed_at as at, job.payload ->> 'direction' = 'back' as back,
+			job.requested_by_user_id as by_user_id, case when surface.own_host
+				then exists (select 1 from public.qorpera_surface_jobs as sent where sent.surface_id = surface.id and sent.kind = 'publish_surface'
+					and sent.status = 'completed' and sent.completed_at >= job.completed_at and sent.completed_at <= p_to)
+				else exists (select 1 from public.qorpera_company_site_versions as version where version.site_id = surface.site_id
+						and version.published_at >= job.completed_at and version.published_at <= p_to)
+					or exists (select 1 from public.qorpera_company_site_deployments as deployment where deployment.site_id = surface.site_id
+						and deployment.live_at >= job.completed_at and deployment.live_at <= p_to)
+					or exists (select 1 from public.qorpera_company_sites as app where app.id = surface.site_id and app.kind = 'app'
+						and app.published_at >= job.completed_at and app.published_at <= p_to) end as reached,
 			(select revision.title from public.qorpera_surface_revisions as revision where revision.id::text = job.payload ->> 'revisionId') as what
 		from surface join public.qorpera_surface_jobs as job on job.surface_id = surface.id and job.kind = 'restore_history' and job.status = 'completed'
 			and job.completed_at > p_from - interval '1 hour' and job.completed_at <= p_to
@@ -516,6 +525,11 @@ returns jsonb language sql stable security definer set search_path = '' as $$
 		from site
 		where (site.built_at is not null and (site.seen or site.turned_at is not null) or site.opened)
 			and not exists (select 1 from out join surface on surface.id = out.surface_id where surface.site_id = site.id)
+		union all
+		select max(step.at), jsonb_build_object('title', step.title, 'surfaceSlug', step.slug, 'siteSlug', null, 'ownHost', true, 'opened', false,
+			'at', max(step.at), 'changes', count(*), 'what', '[]'::jsonb, 'yesBy', (array_agg(step.by_user_id order by step.at desc))[1], 'withoutYes', 0)
+		from step where step.own_host and step.reached and step.at > p_from and not exists (select 1 from out where out.surface_id = step.surface_id)
+		group by step.surface_id, step.title, step.slug
 	), spans as materialized (
 		select tstzrange(greatest(span.started_at, p_from), span.ended_at) as at
 		from public.qorpera_company_work_spans(p_profile_id, p_from, p_to) as span
@@ -530,7 +544,7 @@ returns jsonb language sql stable security definer set search_path = '' as $$
 		'closed', coalesce((select jsonb_agg(jsonb_build_object('title', turn.title, 'at', turn.at) order by turn.at desc, turn.site_id)
 			from turn where not turn.opened), '[]'::jsonb),
 		'undone', coalesce((select jsonb_agg(jsonb_build_object('title', step.title, 'surfaceSlug', step.slug, 'what', public.qorpera_one_line(step.what, 120), 'back', step.back,
-			'byUserId', step.by_user_id, 'at', step.at) order by step.at desc, step.slug) from step where step.at > p_from), '[]'::jsonb),
+			'byUserId', step.by_user_id, 'at', step.at) order by step.at desc, step.slug) from step where step.at > p_from and step.reached and not step.own_host), '[]'::jsonb),
 		'strangerCan', coalesce((select jsonb_agg(entry.says order by entry.at desc, entry.number) from (
 			select item.says, item.number, max(out.published_at) as at from public.qorpera_to_prove as item
 			join out on out.session_id = item.ended_by_session_id and not public.qorpera_session_work_undone(out.surface_id, out.session_id)

@@ -490,7 +490,7 @@ begin
 	set local session_replication_role = origin;
 	v := pg_temp.cs() -> 'day';
 	perform pg_temp.cs_has(v, '{"strangerCan":["A stranger can see a price"]}', 'brought back, a stranger can again');
-	perform pg_temp.cs_is((select jsonb_agg(item.value -> 'back') from jsonb_array_elements(v -> 'undone') as item(value)), '[false,true]', 'the newest first, and a step that failed is none');
+	perform pg_temp.cs_is((select jsonb_agg(item.value -> 'back') from jsonb_array_elements(v -> 'undone') as item(value)), '[true]', 'a step that has not reached the page yet is none, nor one that failed');
 	set local session_replication_role = replica;
 	insert into public.qorpera_company_site_versions(site_id, state, run_id, call_id, staff_agent_id, first_publish, source_path, manifest_sha256, file_count, total_bytes, published_at)
 	values (v_site, 'kept', extensions.gen_random_uuid(), 'redo', '92400000-0000-4000-8000-000000000030', false, 'sites/x', repeat('a', 64), 1, 10, now() - interval '59 minutes'),
@@ -498,6 +498,18 @@ begin
 	update public.qorpera_surface_changes set published_at = now() - interval '2 days' where session_id = v_session;
 	set local session_replication_role = origin;
 	perform pg_temp.cs_has(pg_temp.cs() #> '{day,live}', '[{"title":"Website","changes":1}]', 'a version that came later by itself still counts');
+	perform pg_temp.cs_is((select jsonb_agg(item.value -> 'back') from jsonb_array_elements(pg_temp.cs() #> '{day,undone}') as item(value)), '[false,true]', 'the newest first, once the page has it');
+	set local session_replication_role = replica;
+	update public.qorpera_surfaces set publish_target = 'github_pr', external_host_url = 'https://wheelhouse.example' where id = v_web;
+	set local session_replication_role = origin;
+	v := pg_temp.cs() -> 'day';
+	perform pg_temp.base_assert(v -> 'undone' = '[]' and not v -> 'live' @> '[{"ownHost":true}]', 'on a host of its own nothing is said before it was sent there: ' || v::text);
+	set local session_replication_role = replica;
+	insert into public.qorpera_surface_jobs(profile_id, surface_id, kind, status, payload, requested_by_user_id, completed_at)
+	values (pg_temp.cs_company(), v_web, 'publish_surface', 'completed', '{}', pg_temp.cs_user(1), now() - interval '20 minutes');
+	set local session_replication_role = origin;
+	v := pg_temp.cs() -> 'day';
+	perform pg_temp.cs_has(v, '{"undone":[],"live":[{"title":"Website","ownHost":true,"withoutYes":0}]}', 'there it was sent, and whether it shows is not known here');
 end $$;
 rollback to savepoint day;
 
