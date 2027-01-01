@@ -308,7 +308,7 @@ function shellNames({ set, leftOut, notReleased }: ThreadShellNames): string[] {
 		...(said.length > 0 ? [short(said.join(" "), 2_000, " (`env` in your shell shows the rest)")] : []),
 		...(notReleased.length > 0
 			? [
-					`Secrets not released for agents yet, so not in your shell. That is no fault. If you need one, ask with \`ask_member\` whether somebody releases it, never for its value: ${short(notReleased.join(", "), 1_000, " (and more)")}.`,
+					`Secrets not released for agents yet, so not in your shell. The check of a hand-in goes without them too, so one can fail for that alone. That is no fault in your work. If you need one, ask with \`ask_member\` whether somebody releases it, never for its value: ${short(notReleased.join(", "), 1_000, " (and more)")}.`,
 				]
 			: []),
 	];

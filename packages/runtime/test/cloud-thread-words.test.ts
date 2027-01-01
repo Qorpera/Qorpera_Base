@@ -236,12 +236,12 @@ describe("what a thread reads", () => {
 					notReleased: ["MAIL_KEY", "SMS"],
 				});
 				expect(text).toContain(
-					"Secrets not released for agents yet, so not in your shell. That is no fault. If you need one, ask with `ask_member` whether somebody releases it, never for its value: MAIL_KEY, SMS.",
+					"Secrets not released for agents yet, so not in your shell. The check of a hand-in goes without them too, so one can fail for that alone. That is no fault in your work. If you need one, ask with `ask_member` whether somebody releases it, never for its value: MAIL_KEY, SMS.",
 				);
 			}
 		const full = threadPrompt(tenthRound, false, false, { set: [], leftOut: [], notReleased: many });
 		expect(full).toContain("(and more)");
-		expect(full.length).toBeLessThan(threadPrompt(tenthRound, false).length + 1_300);
+		expect(full.length).toBeLessThan(threadPrompt(tenthRound, false).length + 1_400);
 	});
 
 	it("is never empty", () => {
