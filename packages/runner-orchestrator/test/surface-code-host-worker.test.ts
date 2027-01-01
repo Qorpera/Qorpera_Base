@@ -2978,6 +2978,7 @@ describe("SurfaceCodeHostWorker discarded session worktree cleanup", () => {
 		let registerAlreadyLive = false;
 		let claimMode: "publish" | "preview" = "publish";
 		let threadDatabase: unknown;
+		let threadDatabaseRule: boolean | undefined;
 
 		const makeWorker = () =>
 			new SurfaceCodeHostWorker({
@@ -3104,6 +3105,7 @@ describe("SurfaceCodeHostWorker discarded session worktree cleanup", () => {
 								slug: "thetaband",
 								runtimeEnvConfig: { PUBLIC_API_BASE: "https://api.example.com" },
 								linkedDatabaseName: "shop",
+								...(threadDatabaseRule === undefined ? {} : { threadDatabaseRule }),
 								hasRuntimeDevSecrets: false,
 								hasRuntimeProdSecrets: true,
 							};
@@ -3214,6 +3216,15 @@ describe("SurfaceCodeHostWorker discarded session worktree cleanup", () => {
 				status: rpcCalls.find((c) => c.method === "qorpera_surface_complete_preview")?.args.p_status,
 			};
 		};
+		const knows = () =>
+			rpcCalls
+				.filter((c) => c.method === "qorpera_surface_site_deployment_register")
+				.map((c) => ("p_knows_thread_database" in c.args ? c.args.p_knows_thread_database : "absent"));
+		expect(await previewOf(undefined)).toMatchObject({ asked: ["shop"], status: "ready" });
+		expect(knows()).toEqual(["absent"]);
+		threadDatabaseRule = true;
+		expect(await previewOf(undefined)).toMatchObject({ asked: ["shop"], status: "ready" });
+		expect(knows()).toEqual([true]);
 		const notNamed = await previewOf({ reads: null, notNamed: "shop" });
 		expect(notNamed).toMatchObject({ asked: [], status: "ready" });
 		expect(notNamed.env).toMatchObject({ PUBLIC_API_BASE: "https://api.example.com" });

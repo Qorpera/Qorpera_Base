@@ -826,6 +826,7 @@ async function registerSurfaceNativeDeployment(
 		readonly title: string | null;
 		readonly promoteLive: boolean;
 		readonly checkPublicPromote?: boolean;
+		readonly knowsThreadDatabase?: boolean;
 		readonly native: SurfacePreviewBuiltManifest;
 		readonly app?: SurfaceNativeAppDeploymentInput;
 	},
@@ -852,6 +853,10 @@ async function registerSurfaceNativeDeployment(
 	};
 	if (input.checkPublicPromote === true) {
 		args.p_check_public_promote = true;
+	}
+	// WHY: a database from before the rule does not know this argument and would refuse the whole call, so it is sent only where the settings say that there is a rule.
+	if (input.knowsThreadDatabase === true) {
+		args.p_knows_thread_database = true;
 	}
 	if (input.app) {
 		args.p_kind = input.app.kind;
@@ -2188,6 +2193,7 @@ export class SurfaceCodeHostWorker {
 					title: input.title,
 					promoteLive: false,
 					checkPublicPromote: input.promoteLive,
+					knowsThreadDatabase: siteRuntimeFound && rawSiteRuntime.threadDatabaseRule === true,
 					native,
 					app: { ...appMeta, upstreamAddr: null },
 				},

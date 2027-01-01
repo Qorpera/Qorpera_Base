@@ -70,6 +70,15 @@ returns text language sql stable security definer set search_path = '' as $$
 	where preview.id = p_preview_id and preview.status = 'ready'
 $$;
 
+-- WHY: naming a database builds nothing anew, so a preview that stands goes on without it. This says which.
+create function public.qorpera_threads_previews_still_without(p_profile_id uuid)
+returns table (app text, preview text, database text) language sql stable security definer set search_path = '' as $$
+	select surface.slug, preview.short_host_id, deployment.database_not_named from public.qorpera_surfaces as surface join public.qorpera_surface_previews as preview on preview.surface_id = surface.id and preview.status = 'ready' and preview.expires_at > clock_timestamp()
+	join public.qorpera_company_site_deployments as deployment on deployment.version_id = preview.site_version_id
+	where surface.profile_id = p_profile_id and exists (select 1 from public.qorpera_thread_databases as known where known.profile_id = p_profile_id and known.database = deployment.database_not_named and known.named_at is not null)
+	order by 1, 2
+$$;
+
 create function public.qorpera_thread_preview_without_database(p_hand_in public.qorpera_thread_hand_ins)
 returns text language sql stable security definer set search_path = '' as $$
 	select public.qorpera_surface_preview_without_database(preview.id) from public.qorpera_surface_previews as preview
@@ -85,11 +94,19 @@ declare
 			|| E'\tinsert into public.qorpera_thread_databases(profile_id, database, named_at, named_by) select distinct p_profile_id, given.name, v_now, v_by from unnest(p_databases_read) as given(name);\n'
 			|| E'\tperform set_config(''qorpera.threads_looked_at'', p_profile_id::text, true);\n'],
 		array['public.qorpera_surface_claim_due_automations(integer)', E'\tperform public.qorpera_thread_secrets_looked_at();\n', E'\tperform public.qorpera_thread_secrets_looked_at();\n\tperform public.qorpera_thread_databases_looked_at();\n'],
+		-- WHY: an older program would sign in all the same, and an older database does not know the word. So the settings say that there is a rule, and only who has read that says it knows it.
+		array['public.qorpera_surface_site_runtime_config(uuid)', E'''linkedDatabaseName'', v_site.linked_database_name,', E'''linkedDatabaseName'', v_site.linked_database_name, ''threadDatabaseRule'', true,'],
+		array['public.qorpera_surface_site_deployment_register(uuid,text,text,jsonb,integer,bigint,boolean,boolean,text,text,text,text,integer,text,integer,integer,numeric,text,jsonb,boolean)', E'p_check_public_promote boolean DEFAULT false)', E'p_check_public_promote boolean DEFAULT false, p_knows_thread_database boolean DEFAULT false)'],
 		-- WHY: the answer says which database, and not only which one not. Who linked another in between would else have it read unnamed.
 		array['public.qorpera_surface_site_deployment_register(uuid,text,text,jsonb,integer,bigint,boolean,boolean,text,text,text,text,integer,text,integer,integer,numeric,text,jsonb,boolean)', E'\tv_now timestamptz := clock_timestamp();\n', E'\tv_now timestamptz := clock_timestamp();\n\tv_thread_database jsonb;\n'],
-		array['public.qorpera_surface_site_deployment_register(uuid,text,text,jsonb,integer,bigint,boolean,boolean,text,text,text,text,integer,text,integer,integer,numeric,text,jsonb,boolean)', E'\tperform public.qorpera_code_site_prune(v_site.id);\n', E'\tif not coalesce(p_promote_live, false) and not coalesce(p_check_public_promote, false) and public.qorpera_runs_a_threads_work(v_site.id, v_dep.id) then\n'
+		array['public.qorpera_surface_site_deployment_register(uuid,text,text,jsonb,integer,bigint,boolean,boolean,text,text,text,text,integer,text,integer,integer,numeric,text,jsonb,boolean)', E'\tperform public.qorpera_code_site_prune(v_site.id);\n', E'\tif v_kind <> ''static'' and not coalesce(p_promote_live, false) and not coalesce(p_check_public_promote, false) and public.qorpera_runs_a_threads_work(v_site.id, v_dep.id) then\n'
 			|| E'\t\tselect jsonb_build_object(''reads'', case when named.yes then v_site.linked_database_name end, ''notNamed'', case when not named.yes then v_site.linked_database_name end) into v_thread_database\n'
 			|| E'\t\tfrom (select exists (select 1 from public.qorpera_thread_databases as known where known.profile_id = v_site.profile_id and known.database = v_site.linked_database_name and known.named_at is not null) as yes) as named;\n'
+			|| E'\t\tif not coalesce(p_knows_thread_database, false) then\n'
+			|| E'\t\t\tif v_thread_database ->> ''notNamed'' is not null then\n'
+			|| E'\t\t\t\traise exception ''This preview cannot be built here yet. The program on this machine does not know which databases the preview of an agent''''s work may read, and nobody has named % for agents'', v_thread_database ->> ''notNamed'' using errcode = ''55000''; end if;\n'
+			|| E'\t\t\tv_thread_database := null;\n'
+			|| E'\t\tend if;\n'
 			|| E'\tend if;\n'
 			|| E'\tupdate public.qorpera_company_site_deployments set database_not_named = v_thread_database ->> ''notNamed'' where id = v_dep.id and database_not_named is distinct from v_thread_database ->> ''notNamed'';\n'
 			|| E'\tperform public.qorpera_code_site_prune(v_site.id);\n'],
@@ -101,16 +118,23 @@ declare
 		array['public.qorpera_select_surface_track_preview(uuid,uuid,uuid[],text)', E'''startedWithout'', public.qorpera_surface_preview_without(v_preview.id)', E'''startedWithout'', public.qorpera_surface_preview_without(v_preview.id), ''startedWithoutDatabase'', public.qorpera_surface_preview_without_database(v_preview.id)'],
 		array['public.qorpera_surface_preview_kept_frame(public.qorpera_surface_previews,uuid,public.qorpera_company_sites)', E'''startedWithout'', public.qorpera_surface_preview_without(kept.id),', E'''startedWithout'', public.qorpera_surface_preview_without(kept.id), ''startedWithoutDatabase'', public.qorpera_surface_preview_without_database(kept.id),'],
 		array['public.qorpera_thread_hand_in_keys(uuid)', E'''previewWithout'', public.qorpera_thread_preview_without(hand_in),', E'''previewWithout'', public.qorpera_thread_preview_without(hand_in), ''previewWithoutDatabase'', public.qorpera_thread_preview_without_database(hand_in),']];
+	v_done jsonb := '{}';
 	v_definition text;
+	v_name text;
 	v_i integer;
 begin
 	for v_i in 1 .. array_length(v_patches, 1) loop
-		v_definition := pg_get_functiondef(v_patches[v_i][1]::regprocedure);
+		v_name := v_patches[v_i][1];
+		v_definition := coalesce(v_done ->> v_name, pg_get_functiondef(v_name::regprocedure));
 		if (char_length(v_definition) - char_length(replace(v_definition, v_patches[v_i][2], ''))) / char_length(v_patches[v_i][2]) <> 1 then
-			raise exception '20261001536000 does not know % any more (%)', v_patches[v_i][1], v_i; end if;
-		execute replace(v_definition, v_patches[v_i][2], v_patches[v_i][3]);
+			raise exception '20261001536000 does not know % any more (%)', v_name, v_i; end if;
+		v_done := v_done || jsonb_build_object(v_name, replace(v_definition, v_patches[v_i][2], v_patches[v_i][3]));
 	end loop;
+	drop function public.qorpera_surface_site_deployment_register(uuid,text,text,jsonb,integer,bigint,boolean,boolean,text,text,text,text,integer,text,integer,integer,numeric,text,jsonb,boolean);
+	for v_name, v_definition in select known.key, known.value from jsonb_each_text(v_done) as known loop execute v_definition; end loop;
 end $$;
 
-revoke all on function public.qorpera_threads_databases_not_named(uuid), public.qorpera_name_thread_database(uuid,text,text), public.qorpera_thread_databases_looked_at(), public.qorpera_surface_preview_without_database(uuid),
+revoke all on function public.qorpera_surface_site_deployment_register(uuid,text,text,jsonb,integer,bigint,boolean,boolean,text,text,text,text,integer,text,integer,integer,numeric,text,jsonb,boolean,boolean) from public, anon, authenticated, service_role, qorpera_secret_broker;
+grant execute on function public.qorpera_surface_site_deployment_register(uuid,text,text,jsonb,integer,bigint,boolean,boolean,text,text,text,text,integer,text,integer,integer,numeric,text,jsonb,boolean,boolean) to service_role;
+revoke all on function public.qorpera_threads_databases_not_named(uuid), public.qorpera_name_thread_database(uuid,text,text), public.qorpera_thread_databases_looked_at(), public.qorpera_surface_preview_without_database(uuid), public.qorpera_threads_previews_still_without(uuid),
 	public.qorpera_thread_preview_without_database(public.qorpera_thread_hand_ins) from public, anon, authenticated, service_role, qorpera_secret_broker;
