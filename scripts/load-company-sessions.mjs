@@ -43,6 +43,7 @@ try {
 		);
 	for (const table of [
 		"execution_runs",
+		"shared_sessions",
 		"runtime_observations",
 		"action_reviews",
 		"surface_changes",

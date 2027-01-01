@@ -1225,9 +1225,11 @@ Off for every company until an operator names it. It shows a number and changes 
 
 - `qorpera_read_plan_rooms(p_profile_id)` answers `{schema: 'qorpera.plan-rooms/v1', open, plans}`. `open` is false, and
   `plans` empty, in a company that is not named and for a viewer. A plan is one of the caller's own logins, never a
-  colleague's: `{loginId, sharePercent, freePercent, early, byDay, room}`. `loginId` is the one of
+  colleague's: `{loginId, sharePercent, freePercent, early, byDay, fills, room}`. `loginId` is the one of
   `qorpera_list_claude_logins` or `qorpera_list_account_model_logins`. `sharePercent` is null until the owner sets one;
-  `freePercent` is the most this company can have beside the owner's other companies.
+  `freePercent` is the most this company can have beside the owner's other companies. `fills` is true when work this
+  company starts itself takes the plan's places (`RUNTIME-COMPANY-PACE.md` §7): for one plan, or for several with
+  `all_plans`. It is also true for a login that needs a new sign-in, so leave those out of a sum. Absent means false.
 - `room` is null without a share, or `{places, why, speedPercent, leftPercent, resetsAt, reckonedAt}`: percent of the
   plan's week, the speed for one agent in an hour, and when the room was reckoned, up to 6 hours ago. `why` is `ready`, `learning` (the speed is not known: two agents), `share_used`,
   `plan_used` (down to the tenth that is kept free; used up when `reckonedAt` is within 12 hours of `resetsAt`),
@@ -1580,14 +1582,15 @@ that names them is void.
 - What the caller's logins hold up (20261001506000), for `authenticated` only:
   - `qorpera_list_login_troubles()`: `{schema: "qorpera.login-troubles/v1", logins: [{login, provider: "chatgpt" | "claude",
     kind: "plan" | "api_key", account, trouble: "refused" | "used_up" | "signed_out" | "works_again" | "no_login", refusal,
-    model, times, until, checkIns: [{automationId, routineId, companyId, company, title, stopped, offers}]}]}`. Only automations the
+    model, times, until, checkIns: [{automationId, routineId, companyId, company, title, stopped, goesOn, offers}]}]}`. Only automations the
     caller owns, in companies they are a member of who is not a viewer, and only logins of their own: with `no_login`, for
     one whose payer was somebody else's, `login`, `provider` and `account` are null. `offers` are the caller's logins that can
     pay there and were accepted lately. A login is refused while its last refusal is later than its last run that ended
     well and its last sign-in, however long ago; a reading of its use never changes that. `model_not_allowed` and
     `key_no_access` speak of a model, not of the login: they are judged for the check-in alone, `model` names the one
     refused, and they stand until that check-in runs well, has another model, or its login is signed in afresh. Its own
-    login is no offer meanwhile. `works_again` with a `model` means that another one is chosen now. One login can have
+    login is no offer meanwhile. `goesOn` is true where the company works on with fewer agents, on the owner's other
+    plans: `stopped` is then false and `offers` empty. `works_again` with a `model` means that another one is chosen now. One login can have
     several entries, one for each trouble and refused model, so that what an entry says is true of all its automations.
   - `qorpera_continue_check_ins(p_automation_ids, p_login, p_paid_by_the_use default false)`: puts at most 100 of those on
     that offer and switches them on, due at once where they had stopped. It answers the list as it is then, with
@@ -2814,19 +2817,23 @@ Members of the company only, signed in; everyone else gets the same refusal as f
   `day.atWorkSeconds`, and while one is at work the company does not stand still.
 - `needs[]` `{kind, title, what, count, surfaceSlug, surfaceTitle, sessionId, conversationId, staffAgentId, since}`: what the calling member may answer
   or decide. A question to the member who asked, and work of theirs that broke, is in that member's answer alone; finished changes are in everybody's
-  who may approve them. The versions of one exploration are one `choice`. A viewer gets none.
-- `places` is null where no plan says how many agents it has room for; then no number of places is shown.
+  who may approve them. For work that stopped, `what` is the change it had handed in, if any: never call that failed. The versions of one exploration are one `choice`. A viewer gets none.
+- `places` is the sum over the `plans` that can pay for work here, as last reckoned. Of the check-in owner's own Claude plans these are the ones the company
+  fills: the one in use, or all of them with `all_plans`, where a used-up plan has none and a refused or signed-out one is left out. Null where no plan says
+  how many agents it has room for; then no number of places is shown.
 - `still` `{why, since, worked, until}` or null, null whenever somebody works. `why` is one of `paused`, `no_hours`, `refused`, `signed_out`, `none`,
-  `nobody`, `off`, `used_up`, `no_sign`, `needs_sign_in`, `not_started`, `starting`, `unattended`, `check_in_off`, `new`, `look_failed`, `waits`,
+  `nobody`, `off`, `used_up`, `plans_used_up` (several plans and room on none; `until` is the first to have room again), `no_sign`, `needs_sign_in`, `not_started`, `starting`, `unattended`, `check_in_off`, `new`, `look_failed`, `waits`,
   `nothing_found`, `between`. `worked` is false only for a company in which no run ever started.
 - `day` `{from, seconds, atWorkSeconds, live[], closed[], strangerCan[], mailsSent, callsMade, serviceActs, browserRuns, privateActs}`, at most the last 24 hours and never
   from before the company began. Work that overlaps counts once, and a run's silence is no work, also after somebody stopped it. `live[]` also says what
   was `opened` to everybody without a new version, what went to the company's `ownHost`, and how many changes went live without a member's yes
   (`withoutYes`). `strangerCan[]` leaves out what was tried in another version than the one that went live. `serviceActs` counts
   acts in other services that were allowed, `browserRuns` the runs that acted on websites. What another member's private talk did counts in `privateActs`
-  alone: a number, never of what kind. An act on a machine counts only when a member approved it or its review found that it reaches out
-  (`action.ownMachine` is false). Not known, and not in here: what a command on a machine sends by itself, and what a live app's own server sends. So a
-  client never says that nothing changed outside, only that Qorpera sees nothing, and names both where the day's details are.
+  alone: a number, never of what kind. Emails from the company's own mailbox belong to the company: they count in `mailsSent` and stand in `made[]` for every
+  member, whoever's talk they were sent from. An act on a machine, a command or one on its screen, counts when a member approved it or its review found that
+  it reaches out (`action.ownMachine` is false); a review without that finding counts for an act on the screen, unless it was the rule about testing. Not
+  known, and not in here: everything else done on a company machine, and what a live app's own server sends. So a client never says that nothing changed
+  outside, only that Qorpera sees nothing, and names both where the day's details are.
 - `made[].lastSummary` is the session's plain `notice` when it wrote one, else the change's summary.
 
 `qorpera_site_turns` keeps, for no client to read, when a website or an app link opened to everybody and when it closed, from this migration on, also when an app's machine is

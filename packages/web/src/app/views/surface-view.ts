@@ -1750,7 +1750,7 @@ export class SurfaceView {
 		if (selected && syncing) return;
 		if (selected && primary.status !== "live_baseline") {
 			if (primary.status === "failed" && primary.kept) {
-				if (store.previewMatchesLayers(surface.id, primary.kept.previewId)) return primary;
+				if (store.keptPreviewFits(surface.id, primary)) return primary;
 			} else if (primary.status !== "ready" || store.layerFrameReady(surface.id)) return primary;
 		}
 		if (!website) return;

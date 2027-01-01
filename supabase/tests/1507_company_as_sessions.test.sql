@@ -328,6 +328,8 @@ begin
 		'publish Booking', jsonb_build_array(null, 2, null)), 'a question, two finished pieces and a page to publish');
 	perform pg_temp.cs_has(pg_temp.cs(2) -> 'needs', jsonb_build_array(jsonb_build_object('kind', 'failed', 'sessionId', v_broke)),
 		'the member who asked is told that it broke');
+	perform pg_temp.cs_change(v_broke, 1, 'Shorter page', 'staged');
+	perform pg_temp.cs_has(pg_temp.cs(2) -> 'needs', jsonb_build_array(jsonb_build_object('kind', 'failed', 'sessionId', v_broke, 'what', 'Shorter page')), 'and is told with what it made');
 	perform pg_temp.cs_is(pg_temp.cs(3) -> 'needs', '[]', 'nothing waits for a viewer');
 	set local session_replication_role = replica;
 	update public.qorpera_surface_sessions set origin_kind = 'member', turn_member_initiated = true, created_by_user_id = pg_temp.cs_user(2),
@@ -450,11 +452,11 @@ create function pg_temp.cs_outside(p_user integer default 1) returns jsonb langu
 		'calls', nullif(day.told -> 'callsMade', '0'), 'service', nullif(day.told -> 'serviceActs', '0'), 'browser', nullif(day.told -> 'browserRuns', '0'), 'private', nullif(day.told -> 'privateActs', '0')))
 	from (select pg_temp.cs(p_user) -> 'day' as told) as day
 $$;
-create function pg_temp.cs_act(p_tool text, p_decision text, p_action jsonb default '{}', p_consumed boolean default false) returns void language sql as $$
+create function pg_temp.cs_act(p_tool text, p_decision text, p_action jsonb default '{}', p_consumed boolean default false, p_reason text default 'Reviewed.') returns void language sql as $$
 	insert into public.qorpera_action_reviews(profile_id, run_id, call_id, staff_agent_id, tool_name, effect, argument_sha256, action, decision, built_in, reason,
 		reviewer_model, approver_scope, answer, answered_at, consumed_at, consumed_run_id, created_at)
 	values (pg_temp.cs_company(), pg_temp.cs_run(), 'cs-' || md5(random()::text), '92400000-0000-4000-8000-000000000030', p_tool, 'external', repeat('c', 64), p_action, p_decision,
-		'none', 'Reviewed.', 'reviewer', case when p_decision = 'ask' then 'owners_admins' end, case when p_consumed then 'allow_once' end,
+		'none', p_reason, 'reviewer', case when p_decision = 'ask' then 'owners_admins' end, case when p_consumed then 'allow_once' end,
 		case when p_consumed then now() end, case when p_consumed then now() end, case when p_consumed then pg_temp.cs_run() end, now())
 $$;
 do $$
@@ -472,7 +474,7 @@ begin
 	perform pg_temp.cs_act('send_mail', 'deny');
 	perform pg_temp.cs_act('gmail_create_draft', 'ask');
 	perform pg_temp.cs_act('machine_screen', 'allow', '{"ownMachine":true}');
-	perform pg_temp.cs_act('machine_screen', 'allow');
+	perform pg_temp.cs_act('machine_screen', 'allow', '{}', false, 'Testing a product or driving an app on a company machine''s desktop is part of every agent''s job, and so on.');
 	perform pg_temp.cs_is(pg_temp.cs_outside(), '{}', 'work on its own machine, and what was refused or still waits, changes nothing outside');
 	perform pg_temp.cs_act('calendar_create_event', 'allow');
 	perform pg_temp.cs_act('machine_run', 'ask', '{}', true);
@@ -480,6 +482,8 @@ begin
 	perform pg_temp.cs_act('computer_browser', 'allow');
 	perform pg_temp.cs_act('computer_browser', 'allow');
 	perform pg_temp.cs_is(pg_temp.cs_outside(), '{"service":3,"browser":1}', 'acts in other services are counted, and the work that used a browser');
+	perform pg_temp.cs_act('machine_screen', 'allow');
+	perform pg_temp.cs_is(pg_temp.cs_outside(), '{"service":4,"browser":1}', 'an act on a screen whose review left no finding counts, unless it was the testing rule');
 	delete from public.qorpera_action_reviews where run_id = pg_temp.cs_run();
 
 	set local session_replication_role = replica;

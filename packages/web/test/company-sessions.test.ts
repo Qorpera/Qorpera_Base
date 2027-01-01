@@ -176,6 +176,13 @@ describe("what a session is doing", () => {
 		expect(needLine(need({ kind: "changes", what: null, count: 2 }))).toBe("2 changes wait for your yes");
 		expect(needLine(need({ kind: "card", what: "Which address?", count: 3 }))).toBe("Which address? +2");
 	});
+
+	it("names what stopped work has made", () => {
+		expect(needLine(need({ kind: "failed", what: null }))).toBe("Stopped before it was done");
+		expect(needLine(need({ kind: "failed", what: "A shorter page" }))).toBe(
+			"Stopped, and this is not confirmed: A shorter page",
+		);
+	});
 });
 
 describe("why the company stands still", () => {
@@ -262,8 +269,8 @@ describe("the last 24 hours", () => {
 		[{ serviceActs: 3 }, ["In other services", "3 things done"]],
 		[{ browserRuns: 2 }, ["On websites, with a browser", "2 pieces of work"]],
 		[{ mailsSent: 1 }, ["Emails", "1 went out"]],
-		[{ privateActs: 1 }, ["In members' private talks", "1 more"]],
-		[{ privateActs: 4 }, ["In members' private talks", "4 more"]],
+		[{ privateActs: 1 }, ["In members' private talks", "1 thing done there"]],
+		[{ privateActs: 4 }, ["In members' private talks", "4 things done there"]],
 		[{ closed: [{ title: "Website", at: back(9) }] }, ["Closed to the public", "Website"]],
 		[{ live: [wentLive({ opened: true, changes: 0 })] }, ["Opened to everybody", "Website"]],
 		[{ live: [wentLive({ ownHost: true })] }, ["Sent to the company's own host", "Website"]],
@@ -509,10 +516,23 @@ describe("the company's page", () => {
 		expect(frame.isConnected).toBe(false);
 	});
 
+	it("says when the first of several plans has room again", () => {
+		const still = {
+			why: "plans_used_up" as const,
+			since: back(60),
+			worked: true,
+			until: new Date(NOW + 3_600_000).toISOString(),
+		};
+		const said = stillWords(view({ still, working: [], workingElsewhere: 0 }), names, NOW)!;
+		expect(said.why).toBe("None of its plans has room for work right now.");
+		expect(said.next).toMatch(/^The first has room again .+, and then it goes on by itself\.$/);
+		expect(JSON.stringify(said)).not.toContain("login is used up");
+	});
+
 	it("says what it does not see, where the day's details are", async () => {
 		const { to } = await opened(view());
 		const unseen =
-			"Not seen here: what a command on a machine sends by itself, and what a live app's own server sends.";
+			"Not seen here: what is done on a company machine, with commands or on its screen, unless a member approved it or its review found that it reaches out, and what a live app's own server sends.";
 		expect(text(".company-each summary")).toBe("What this does not see");
 		expect(text(".company-unseen")).toBe(unseen);
 		await to(view({ day: day({ live: [wentLive()] }) }));

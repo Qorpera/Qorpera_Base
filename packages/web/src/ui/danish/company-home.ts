@@ -48,6 +48,7 @@ export const COMPANY_HOME: Record<string, string> = {
 	"{count} changes are ready to go live": "{count} ændringer er klar til at gå live",
 	"Could not go live": "Kunne ikke gå live",
 	"Stopped before it was done": "Stoppede, før den var færdig",
+	"Stopped, and this is not confirmed: {what}": "Stoppede, og dette er ikke bekræftet: {what}",
 
 	"your {provider} login": "dit {provider}-login",
 	"{name}'s {provider} login": "{name}s {provider}-login",
@@ -66,6 +67,9 @@ export const COMPANY_HOME: Record<string, string> = {
 	"{login} cannot be used right now.": "{login} kan ikke bruges lige nu.",
 	"The plan that pays is used up until {time}.": "Abonnementet, der betaler, er brugt op indtil {time}.",
 	"The plan that pays is used up.": "Abonnementet, der betaler, er brugt op.",
+	"None of its plans has room for work right now.": "Ingen af dens abonnementer har plads til arbejde lige nu.",
+	"The first has room again {time}, and then it goes on by itself.":
+		"Det første har plads igen {time}, og så fortsætter den af sig selv.",
 
 	"Standing still since {time}, for {long}": "Har stået stille siden {time}, i {long}",
 	"Nobody has worked here yet": "Ingen har arbejdet her endnu",
@@ -208,11 +212,11 @@ export const COMPANY_HOME: Record<string, string> = {
 		"Så vidt Qorpera kan se, har intet ændret sig for nogen uden for virksomheden.",
 	"Start with {agent} or pick a conversation in the rail.": "Start med {agent}, eller vælg en samtale i sidepanelet.",
 	"What this does not see": "Hvad der ikke ses her",
-	"Not seen here: what a command on a machine sends by itself, and what a live app's own server sends.":
-		"Ses ikke her: det, en kommando på en maskine selv sender, og det, en live apps egen server sender.",
+	"Not seen here: what is done on a company machine, with commands or on its screen, unless a member approved it or its review found that it reaches out, and what a live app's own server sends.":
+		"Ses ikke her: det, der gøres på en af virksomhedens maskiner, med kommandoer eller på skærmen, medmindre et medlem har godkendt det, eller gennemgangen fandt, at det når ud, og det, en live apps egen server sender.",
 	"In members' private talks": "I medlemmers private samtaler",
-	"1 more": "1 mere",
-	"{count} more": "{count} mere",
+	"1 thing done there": "1 til",
+	"{count} things done there": "{count} til",
 	"without a yes": "uden et ja",
 	"you said yes": "du sagde ja",
 	"{name} said yes": "{name} sagde ja",

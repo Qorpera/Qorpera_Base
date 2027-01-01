@@ -1519,8 +1519,8 @@ begin
 	v_row := pg_temp.cis_conflict(array[v_one, v_two], v_dana);
 	perform pg_temp.base_assert(v_row.status <> 'reconciling' and not exists (select 1 from public.qorpera_surface_sessions where is_internal)
 		and pg_temp.cis_line(v_mine) like 'These changes overlap and are paid for by different accounts%'
-		and pg_temp.cis_line(v_theirs) is distinct from pg_temp.cis_line(v_mine),
-		'15: nobody pays by itself for a repair of both: ' || to_jsonb(v_row)::text);
+		and pg_temp.cis_line(v_theirs) = pg_temp.cis_line(v_mine),
+		'15: nobody pays by itself for a repair of both, and both say so: ' || to_jsonb(v_row)::text);
 	perform pg_temp.base_assert((select status = 'failed' and session_id is null from public.qorpera_surface_reconciliations),
 		'15: the app shows it as failed, with a way to press');
 	delete from public.qorpera_surface_reconciliations;

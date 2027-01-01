@@ -69,6 +69,30 @@ function choiceRow(name: string, note: string | null, select: HTMLElement): HTML
 	);
 }
 
+export function planSumRow(plans: readonly WebPlanShare[]): HTMLElement | null {
+	const open = plans.filter((plan) => plan.fills && plan.room !== null && plan.room.places !== null);
+	if (open.length < 2) return null;
+	return h(
+		"div",
+		{ class: "connection-plan-sum", role: "status" },
+		h(
+			"strong",
+			null,
+			t("{plans} plans together: room for {count} agents", {
+				plans: open.length,
+				count: open.reduce((sum, plan) => sum + (plan.room?.places ?? 0), 0),
+			}),
+		),
+		h(
+			"small",
+			null,
+			t(
+				"New work this company starts by itself takes the plan that starts afresh first, and stays on it. The limit under Parallel Claude sessions holds for all plans together.",
+			),
+		),
+	);
+}
+
 export function planRoomRows(
 	plan: WebPlanShare,
 	busy: boolean,
@@ -129,7 +153,13 @@ export function planRoomRows(
 						{ class: "connection-plan-room", role: "status", dataset: { planRoom: room.why } },
 						h("strong", null, title),
 						h("span", null, reason(room)),
-						h("small", null, t("Shown for now only: it starts and stops no work.")),
+						h(
+							"small",
+							null,
+							plan.fills
+								? t("Work this company starts by itself takes these places, and waits when none is free.")
+								: t("Shown for now only: it starts and stops no work."),
+						),
 					),
 				]
 			: []),

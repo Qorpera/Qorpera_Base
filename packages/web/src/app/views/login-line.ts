@@ -29,7 +29,8 @@ function listed(names: readonly string[]): string {
 }
 
 const stoppedOf = (trouble: LoginTrouble) => companies(trouble.checkIns.filter((item) => item.stopped));
-const nextOf = (trouble: LoginTrouble) => companies(trouble.checkIns.filter((item) => !item.stopped));
+const nextOf = (trouble: LoginTrouble) => companies(trouble.checkIns.filter((item) => !item.stopped && !item.goesOn));
+const fewerOf = (trouble: LoginTrouble) => companies(trouble.checkIns.filter((item) => item.goesOn));
 
 function resetsAt(trouble: LoginTrouble): string | undefined {
 	return trouble.until && Date.parse(trouble.until) > Date.now() ? fmtTime(trouble.until) : undefined;
@@ -76,7 +77,15 @@ export function loginTroubleText(trouble: LoginTrouble): string {
 			trouble.trouble === "refused" && trouble.kind === "plan" && trouble.refusal === "chatgpt"
 				? t("{provider} refused your login.", { provider: providerName(trouble) })
 				: why.charAt(0).toLocaleUpperCase() + why.slice(1);
-		return `${first} ${t("Next to stop: {names}.", { names: listed(nextOf(trouble)) })}`;
+		const next = nextOf(trouble);
+		const fewer = fewerOf(trouble);
+		return [
+			first,
+			next.length > 0 && t("Next to stop: {names}.", { names: listed(next) }),
+			fewer.length > 0 && t("Goes on with fewer agents: {names}.", { names: listed(fewer) }),
+		]
+			.filter(Boolean)
+			.join(" ");
 	}
 	const [name] = stopped;
 	if (trouble.trouble === "works_again")
@@ -117,6 +126,7 @@ function advice(trouble: LoginTrouble): string | false {
 export function loginTroubleMore(trouble: LoginTrouble): string {
 	const stopped = stoppedOf(trouble);
 	const next = nextOf(trouble);
+	const fewer = fewerOf(trouble);
 	return [
 		trouble.trouble !== "no_login" &&
 			trouble.kind === "plan" &&
@@ -126,6 +136,7 @@ export function loginTroubleMore(trouble: LoginTrouble): string {
 		advice(trouble),
 		stopped.length > 1 && t("Stopped: {names}.", { names: listed(stopped) }),
 		stopped.length > 0 && next.length > 0 && t("Next to stop: {names}.", { names: listed(next) }),
+		stopped.length > 0 && fewer.length > 0 && t("Goes on with fewer agents: {names}.", { names: listed(fewer) }),
 	]
 		.filter(Boolean)
 		.join(" ");
@@ -386,7 +397,15 @@ export class LoginLine {
 									"li",
 									null,
 									h("span", { class: "login-line-name" }, `${item.company} · ${item.title}`),
-									h("span", { class: "login-line-state" }, item.stopped ? t("Stopped") : t("Next to stop")),
+									h(
+										"span",
+										{ class: "login-line-state" },
+										item.stopped
+											? t("Stopped")
+											: item.goesOn
+												? t("Goes on with fewer agents")
+												: t("Next to stop"),
+									),
 									login
 										? this.#choiceButton(trouble, { login, automationIds: [item.automationId] }, false)
 										: null,

@@ -17,6 +17,7 @@ import { gitHubAutosyncPieceLine } from "../../ui/github-autosync-card.ts";
 import { framePage, htmlScriptSignature } from "../../ui/page-frame.ts";
 import { t } from "../../ui/preferences.ts";
 import { uiScale } from "../../ui/scale.ts";
+import { clashLine } from "../surface-clashes.ts";
 import { claudeSessionText, closedByClaude } from "../surface-claude.ts";
 import { surfaceMessageLength } from "../surface-message-length.ts";
 import { waitLine, waitsToRun } from "../surface-usage.ts";
@@ -1124,7 +1125,7 @@ export class AppWorkbenchView {
 		const key = JSON.stringify([
 			surface.id,
 			this.#historyOpen,
-			active.map((s) => [s.id, formatTrackTitle(s), trackStateMeta(s).label, fmtTime(s.updatedAt)]),
+			active.map((s) => [s.id, formatTrackTitle(s), trackStateMeta(s).label, clashLine(s), fmtTime(s.updatedAt)]),
 			history.map((s) => [s.id, formatTrackTitle(s), s.state]),
 		]);
 		if (key === this.#sessionsKey) return;
@@ -1133,6 +1134,7 @@ export class AppWorkbenchView {
 		const row = (session: SurfaceSession): HTMLElement => {
 			const meta = trackStateMeta(session);
 			const closed = isClosedSession(session);
+			const clash = meta.tone === "ready" ? clashLine(session) : undefined;
 			return h(
 				"button",
 				{
@@ -1142,8 +1144,8 @@ export class AppWorkbenchView {
 					"data-session": session.id,
 				},
 				h("span", { class: "workbench-session-title" }, formatTrackTitle(session)),
-				closed || meta.tone === "danger"
-					? h("span", { class: "workbench-session-state" }, meta.label)
+				closed || meta.tone === "danger" || clash
+					? h("span", { class: "workbench-session-state", title: clash ?? null }, clash ?? meta.label)
 					: h(
 							"time",
 							{ class: "workbench-session-time", datetime: session.updatedAt },
