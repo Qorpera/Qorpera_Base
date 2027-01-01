@@ -273,7 +273,7 @@ export class YesCard {
 	}
 
 	#drawRest(ask: AskedYes): void {
-		const { tried, receipt, may, problem, way, changes, asked, since, wishes, hold, seeNewer } = ask;
+		const { tried, receipt, may, problem, way, changes, asked, since, wishes, behind, stillOpen, hold, seeNewer } = ask;
 		const busy = ask.busy || seeNewer !== undefined;
 		const without = this.#picks(ask) ? changes.filter((change) => this.#notGood.has(change.title)) : [];
 		const key = [
@@ -289,15 +289,17 @@ export class YesCard {
 			asked,
 			since,
 			wishes,
+			behind,
+			stillOpen,
 			hold,
 			changes,
 		];
-		this.#draw(this.#rest, [...key, Boolean(ask.askForChange), Boolean(seeNewer)], () => [
+		this.#draw(this.#rest, [...key, Boolean(ask.askForChange), Boolean(seeNewer), ask.newer], () => [
 			seeNewer
 				? h(
 						"div",
 						{ class: "thread-yes-newer", role: "status" },
-						h("strong", null, t("Something newer has come.")),
+						h("strong", null, ask.newer ?? t("Something newer has come.")),
 						button(t("See it"), seeNewer, { primary: true, small: true }),
 					)
 				: null,
@@ -306,11 +308,18 @@ export class YesCard {
 				? h(
 						"ul",
 						{ class: "thread-yes-wishes" },
-						wishes.map(({ wish, answer, good }) =>
-							h("li", null, h("strong", null, wish), h("span", { class: good ? "is-good" : "" }, answer)),
+						wishes.map(({ wish, answer, good, withdraw }) =>
+							h(
+								"li",
+								null,
+								h("strong", null, wish),
+								h("span", { class: good ? "is-good" : "" }, answer),
+								withdraw ? surePress({ ...withdraw, busy: withdraw.busy || busy }, { small: true }) : null,
+							),
 						),
 					)
 				: null,
+			behind && !receipt ? h("p", { class: "thread-yes-may" }, behind) : null,
 			tried
 				? h(
 						"div",
@@ -323,7 +332,10 @@ export class YesCard {
 				? h(
 						"div",
 						{ class: "thread-yes-wish", role: "status" },
-						h("strong", null, asked),
+						...asked.flatMap(({ wish, withdraw }) => [
+							h("strong", null, wish),
+							withdraw ? surePress({ ...withdraw, busy: withdraw.busy || busy }, { small: true }) : null,
+						]),
 						h("p", null, t("The new version is on its way. What you see here is the old one.")),
 					)
 				: null,
@@ -338,6 +350,7 @@ export class YesCard {
 							: without.length
 								? this.#without({ ...ask, busy }, without)
 								: this.#acts({ ...ask, busy }),
+			...(receipt ? (stillOpen ?? []) : []).map((words) => h("p", { class: "thread-yes-may" }, words)),
 			problem ? h("p", { class: "thread-yes-problem", role: "alert" }, problem) : null,
 			problem && way ? h("a", { class: "thread-yes-way", href: way.href }, way.label) : null,
 		]);

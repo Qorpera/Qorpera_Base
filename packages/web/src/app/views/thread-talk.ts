@@ -255,14 +255,18 @@ export class ThreadTalk {
 		const asked = new Map(
 			entries.flatMap(({ question, says }) => (question?.answeredBy ? [[question.answeredBy, says]] : [])),
 		);
+		const withdrawn = new Set(entries.map((entry) => entry.withdraws));
 		const wanted: HTMLElement[] = [];
 		const kept = new Set<number>();
 		for (const entry of entries) {
 			const outcome = outcomes.get(entry.seq);
 			const result = outcome && this.#resultOf(outcome);
-			const look = entryLook(entry, page, answering, titles.get(entry.seq), this.#factsOf);
+			const gone = entry.withdraws === null ? undefined : entries.find(({ seq }) => seq === entry.withdraws);
+			const look: EntryLook = gone
+				? { as: "event", says: t("{name} took this back: “{words}”", { name: entry.from.name, words: gone.says }) }
+				: entryLook(entry, page, answering, titles.get(entry.seq), this.#factsOf);
 			if (look.as === "none" && !result) continue;
-			const mark = marks.get(entry.seq) ?? "";
+			const mark = withdrawn.has(entry.seq) ? t("Taken back") : (marks.get(entry.seq) ?? "");
 			const question = asked.get(entry.seq);
 			const time = clockWords(entry.at, now);
 			const key = JSON.stringify([look, mark, question, time, result]);

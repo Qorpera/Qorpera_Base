@@ -1,5 +1,5 @@
 import type { Letter, LetterAnswer } from "../../cloud/letters.ts";
-import { h } from "../../ui/dom.ts";
+import { button, h } from "../../ui/dom.ts";
 import { t } from "../../ui/preferences.ts";
 import { clockWords } from "../company-words.ts";
 
@@ -26,7 +26,35 @@ function answerRow({ at, from, text }: LetterAnswer, now: number): HTMLElement {
 	);
 }
 
-function letterRow(letter: Letter, now: number, by: boolean, answerAt: (sessionId: string) => string): HTMLElement {
+export interface LetterOptions {
+	readonly by: boolean;
+	answerAt(sessionId: string): string;
+	answer?(letter: Letter, yes: boolean): Promise<string | undefined>;
+}
+
+function answerPresses(letter: Letter, answer: NonNullable<LetterOptions["answer"]>, elsewhere: string): HTMLElement {
+	const says = h("p", { role: "status" });
+	const acts = h("div", { class: "letter-acts" });
+	const send = async (yes: boolean) => {
+		for (const press of acts.querySelectorAll("button")) press.disabled = true;
+		says.textContent = t("Your answer is being sent.");
+		const problem = await answer(letter, yes);
+		if (!problem) {
+			acts.remove();
+			says.textContent = yes ? t("You said yes. It is sent now.") : t("You said no. It is not sent.");
+			return;
+		}
+		for (const press of acts.querySelectorAll("button")) press.disabled = false;
+		says.replaceChildren(problem, " ", h("a", { href: elsewhere }, t("Open its card")));
+	};
+	acts.append(
+		button(t("Yes, send it"), () => void send(true), { primary: true, small: true }),
+		button(t("No"), () => void send(false), { small: true }),
+	);
+	return h("div", { class: "letter-answers" }, acts, says);
+}
+
+function letterRow(letter: Letter, now: number, { by, answerAt, answer }: LetterOptions): HTMLElement {
 	const { to, cc, subject, text, answers, state, answerIn } = letter;
 	return h(
 		"details",
@@ -61,7 +89,9 @@ function letterRow(letter: Letter, now: number, by: boolean, answerAt: (sessionI
 						: t("The text is no longer kept.")),
 			),
 			state === "waits" && answerIn
-				? h("a", { class: "btn btn-small btn-primary", href: answerAt(answerIn) }, t("See it and answer"))
+				? answer && text !== null
+					? answerPresses(letter, answer, answerAt(answerIn))
+					: h("a", { class: "btn btn-small btn-primary", href: answerAt(answerIn) }, t("See it and answer"))
 				: null,
 			answers.length
 				? answers.map((answer) => answerRow(answer, now))
@@ -76,11 +106,7 @@ export class LetterList {
 	readonly el = h("div", { class: "letters" });
 	readonly #rows = new Map<string, { readonly el: HTMLElement; readonly key: string }>();
 
-	update(
-		letters: readonly Letter[],
-		now: number,
-		{ by, answerAt }: { readonly by: boolean; readonly answerAt: (sessionId: string) => string },
-	): void {
+	update(letters: readonly Letter[], now: number, options: LetterOptions): void {
 		const kept = new Set(letters.map((letter) => letter.letterId));
 		for (const [id, row] of this.#rows)
 			if (!kept.has(id)) {
@@ -91,7 +117,7 @@ export class LetterList {
 			const key = JSON.stringify([letter, clockWords(letter.at, now)]);
 			let row = this.#rows.get(letter.letterId);
 			if (row?.key !== key) {
-				const el = letterRow(letter, now, by, answerAt) as HTMLDetailsElement;
+				const el = letterRow(letter, now, options) as HTMLDetailsElement;
 				if (row) {
 					el.open = (row.el as HTMLDetailsElement).open;
 					row.el.replaceWith(el);

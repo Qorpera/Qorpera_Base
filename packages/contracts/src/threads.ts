@@ -172,6 +172,9 @@ export interface ThreadWord {
 export const THREAD_WISH_ANSWERS = ["met", "not_met", "unseen"] as const;
 export type ThreadWishAnswer = (typeof THREAD_WISH_ANSWERS)[number];
 
+export const THREAD_WISH_STANDS = ["in", "answered", "behind", "after"] as const;
+export type ThreadWishStands = (typeof THREAD_WISH_STANDS)[number];
+
 export interface ThreadWish {
 	readonly wish: number;
 	readonly by: string;
@@ -181,6 +184,18 @@ export interface ThreadWish {
 	readonly did: string | null;
 	readonly met: ThreadWishAnswer | null;
 	readonly saw: string | null;
+}
+
+export interface ThreadWishOnCard extends ThreadWish {
+	readonly stands: ThreadWishStands;
+	readonly mayWithdraw: boolean;
+}
+
+export interface ThreadStandingWord {
+	readonly wordId: string;
+	readonly says: string;
+	readonly by: string;
+	readonly at: string;
 }
 
 export const THREAD_SETTLED_STATES = ["landed", "undone", "dropped"] as const satisfies readonly ThreadHandInState[];
@@ -371,6 +386,7 @@ export interface ThreadSummary {
 	readonly now: ThreadNow;
 	readonly nowWhy: string | null;
 	readonly whyCode: string | null;
+	readonly whyOwn: string | null;
 	readonly waits: readonly ThreadWait[];
 	readonly doing: string | null;
 	readonly round: number;
@@ -403,6 +419,7 @@ export interface ThreadEntry {
 	readonly from: ThreadSpeaker;
 	readonly says: string;
 	readonly handInId: string | null;
+	readonly withdraws: number | null;
 	readonly about: { readonly title: string; readonly saw: string } | null;
 	readonly question: {
 		readonly askId: string;
@@ -434,6 +451,12 @@ export interface ThreadTakeBack {
 	readonly at: string;
 }
 
+export interface ThreadHandInAnswered {
+	readonly yes: boolean;
+	readonly byUserId: string | null;
+	readonly at: string;
+}
+
 export const TAKES_BACK_ANSWERS = ["yes", "tries", "no"] as const;
 export type TakesBackAnswer = (typeof TAKES_BACK_ANSWERS)[number];
 
@@ -461,11 +484,12 @@ export interface ThreadHandIn {
 	readonly summary: string;
 	readonly says: string;
 	readonly holds: readonly ThreadHeld[];
-	readonly wishes: readonly ThreadWish[];
+	readonly wishes: readonly ThreadWishOnCard[];
 	readonly tried: { readonly worked: boolean; readonly saw: string } | null;
 	readonly mayDecide: boolean;
 	readonly takeBack: ThreadTakeBack | null;
 	readonly takesBack: TakesBack | null;
+	readonly answered: ThreadHandInAnswered | null;
 	readonly askedAt: string;
 	readonly changedAt: string;
 }
@@ -486,6 +510,20 @@ export interface ThreadChange {
 	readonly goal?: string;
 	readonly carries?: ThreadCarries;
 	readonly state?: Exclude<ThreadState, "back">;
+}
+
+export interface StandingWord extends ThreadStandingWord {
+	readonly heard: number;
+	readonly of: number;
+	readonly takenBack: { readonly by: string; readonly at: string; readonly left: boolean } | null;
+	readonly mayTakeBack: boolean;
+}
+
+export interface StandingWords {
+	readonly schema: "qorpera.standing-words/v1";
+	readonly words: readonly StandingWord[];
+	readonly takenBack: readonly StandingWord[];
+	readonly maySay: boolean;
 }
 
 export interface ThreadMemoryStore {

@@ -42,6 +42,7 @@ import { createWebSessionRunControl } from "../cloud/session-run-control.ts";
 import { type CompanySiteHostingState, createWebSiteHosting } from "../cloud/site-hosting.ts";
 import { type CompanySite, createWebSites } from "../cloud/sites.ts";
 import { loadSkillSuggestions, SkillLists } from "../cloud/skills.ts";
+import { createWebStandingWords } from "../cloud/standing-words.ts";
 import { createWebThreads } from "../cloud/threads.ts";
 import type { HostedProfile } from "../cloud/types.ts";
 import { agentFigure, nativeColorOf } from "../ui/avatar.ts";
@@ -60,6 +61,7 @@ import { RailLayout } from "../ui/rail-layout.ts";
 import { blankSkeleton, pageSkeleton, railSkeleton, threadSkeleton } from "../ui/skeleton.ts";
 import { deferOffFrame } from "../ui/time-slice.ts";
 import { AgentNotes } from "./agent-notes.ts";
+import { answerLetter } from "./answer-letter.ts";
 import type { AppTellSource, HeldNote } from "./app-actions.ts";
 import { AuthController, accountName, displayName, needsPassword } from "./auth.ts";
 import { offersWaitingOn } from "./automation-owner.ts";
@@ -79,6 +81,7 @@ import { attachCompanySessions, CompanySessions, companySessionsOf } from "./com
 import { CompanyWordmarkCache, companyWordmarks, setCompanyWordmarks } from "./company-wordmark.ts";
 import { DATA_PAGE, wantDataList } from "./data-page.ts";
 import { deepEqual } from "./deep-equal.ts";
+import { attachEverybody, Everybody, everybodyOf } from "./everybody.ts";
 import { folderImageReader } from "./folder-images.ts";
 import type { FoundingController } from "./founding.ts";
 import {
@@ -115,7 +118,7 @@ import {
 } from "./surfaces-store.ts";
 import { showWaitingInTitle } from "./tab-title.ts";
 import { noteReceiver, type TellAccounts, tellAgent } from "./tell-agent.ts";
-import { attachThreads, Threads, threadsOf } from "./threads.ts";
+import { attachThreads, Threads, threadsOf, threadsOn } from "./threads.ts";
 import { createGroupDeleter, createGroupUpdater } from "./update-group.ts";
 import type { AccountViewState } from "./views/account.ts";
 import type { AgentDetails } from "./views/agent-details.ts";
@@ -145,6 +148,7 @@ import {
 } from "./views/new-company.ts";
 import type { NewConversationView } from "./views/new-conversation.ts";
 import type { NewThread } from "./views/new-thread.ts";
+import { PlansDialog } from "./views/plans-dialog.ts";
 import type { NewProgramPage, ProgramAddHost } from "./views/program-add.ts";
 import type { QuestionDockHost } from "./views/question-dock.ts";
 import { whatsNewEntry } from "./views/release-desk.ts";
@@ -1191,6 +1195,27 @@ export function mountApplication(
 			false,
 		).folder();
 
+	function openPlans(): void {
+		const controller = company;
+		const manage = () => openSettings("ai-subscriptions");
+		if (!controller) {
+			manage();
+			return;
+		}
+		const accounts = createWebNativeSubscription(
+			cloud,
+			controller.profile.profileId,
+			controller.userId,
+			controller.signal,
+			() => company === controller,
+		);
+		const { listClaudeLogins } = accounts;
+		if (!listClaudeLogins) {
+			manage();
+			return;
+		}
+		void new PlansDialog({ read: (signal) => listClaudeLogins(signal), manage }).open();
+	}
 	function shellContext(user: User | null, route: Route): ShellContext {
 		return {
 			profiles,
@@ -1198,6 +1223,7 @@ export function mountApplication(
 			route,
 			auth,
 			openSettings,
+			openPlans,
 			openFeedback,
 			openFriends,
 			invites: api,
@@ -1388,6 +1414,7 @@ export function mountApplication(
 			surfacesStoreOf(active)?.suspend();
 			companySessionsOf(active)?.setActive(false);
 			threadsOf(active)?.setActive(false);
+			everybodyOf(active)?.setActive(false);
 			appQuestions.get(active)?.pause();
 			appMissions.get(active)?.setAccess(false, false);
 			appData.get(active)?.pause();
@@ -1539,6 +1566,7 @@ export function mountApplication(
 				warmSurfacesStore?.resume();
 				companySessionsOf(warm)?.setActive(true);
 				threadsOf(warm)?.setActive(true);
+				everybodyOf(warm)?.setActive(threadsOn(warm));
 				appQuestions.get(warm)?.resume();
 				appData.get(warm)?.resume();
 				appNumbers.get(warm)?.resume();
@@ -1905,6 +1933,15 @@ export function mountApplication(
 				);
 				attachThreads(controller, threads);
 				threads.setActive(true);
+				const everybody = new Everybody(
+					createWebStandingWords(cloud, controller.profile.profileId),
+					controller.signal,
+				);
+				attachEverybody(controller, everybody);
+				threads.store.subscribe(() => everybody.setActive(threads.on && company === controller));
+				everybody.store.subscribe(() => {
+					if (company === controller) render();
+				});
 				threads.store.subscribe(() => {
 					if (company === controller) render();
 				});
@@ -1913,6 +1950,7 @@ export function mountApplication(
 					controller.onInvalidate((resource) => {
 						sessions.hint(resource);
 						threads.hint(resource);
+						everybody.hint(resource);
 					}),
 					{ once: true },
 				);
@@ -3639,6 +3677,7 @@ export function mountApplication(
 								? { newInterface: () => openNewInterface(controller) }
 								: {}),
 							letters: (hours, signal) => readLetters(cloud, controller.profile.profileId, { hours }, signal),
+							answerLetter: (letter, yes) => answerLetter(controller, letter, yes),
 							turnCheckInOn: () => {
 								const checkIn = companySessionsOf(controller)?.state.view?.checkIn;
 								const surfaces = surfacesOf(controller);
@@ -4194,6 +4233,7 @@ export function mountApplication(
 									hasLive,
 									openLogins: () => openSettings("ai-subscriptions"),
 									letters: (threadId, signal) => readLetters(cloud, profileId, { threadId }, signal),
+									answerLetter: (letter, yes) => answerLetter(controller, letter, yes),
 								})
 							: new loaded.SessionThread(controller, surfaces, id, {
 									read: (signal) => readSessionPage(cloud, id, signal),
@@ -4278,6 +4318,7 @@ export function mountApplication(
 									{ ownerKind: "company", name: input.name, value: input.value, purpose: input.purpose },
 									signal,
 								),
+							plain: () => threadsOf(controller)?.state.view?.on === true,
 							availableDatabases: () => linkedCompanyDatabaseNames(controller.store.get().companyData),
 							refreshDatabases: () => companyDatabases?.refresh(),
 							canWrite: () => controller.store.get().team?.capabilities.write === true,

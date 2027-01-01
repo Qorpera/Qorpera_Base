@@ -273,3 +273,31 @@ a.company-thing:focus-visible { outline: 2px solid var(--ring); outline-offset: 
 .company-each .letter summary::after { margin: 0; }
 .company-each .letter { color: var(--text); }
 .company-each .letter summary:focus-visible { outline: none; border-radius: 10px; }
+.tell-all { margin-top: 10px; }
+.tell-all details { border-top: 1px solid var(--border); font-size: 13.5px; line-height: 19px; }
+.tell-all summary { display: grid; gap: 1px; padding: 9px 0; cursor: pointer; list-style: none; font-weight: 400; }
+.tell-all summary:focus, .tell-all summary:focus-visible { outline: none; }
+.tell-all summary:focus-visible { margin: 0 -9px; padding: 9px; border-radius: 10px; box-shadow: 0 0 0 2px var(--ring); }
+.tell-all summary::-webkit-details-marker { display: none; }
+.tell-all summary strong { font-weight: 600; overflow-wrap: anywhere; }
+.tell-all small, .tell-all p { color: var(--text-muted); font-size: 13px; font-weight: 400; line-height: 18px; }
+.tell-all details > .btn { margin: 9px 0 12px; }
+.tell-all details > p:empty { display: none; }
+@media (max-width: 760px) {
+	.tell-all details { font-size: 16px; line-height: 23px; }
+	.tell-all small, .tell-all p { font-size: 14.5px; line-height: 20px; }
+}
+.company-ask > .btn { justify-self: start; }
+.topbar-name { min-width: 0; font-family: "Source Sans 3", var(--font-sans); overflow: hidden; margin-left: 4px; font-size: 16px; font-weight: 660; text-overflow: ellipsis; white-space: nowrap; }
+.plans-dialog { box-sizing: border-box; width: min(460px, calc(100vw - 32px)); padding: 20px 22px 22px; font-family: "Source Sans 3", var(--font-sans); }
+.plans-dialog > header { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
+.plans-dialog h2 { margin: 0; font-size: 20px; font-weight: 680; line-height: 26px; }
+.plans-dialog > p { margin: 0; color: var(--text-muted); font-size: 15px; line-height: 21px; }
+.plans-dialog > footer { display: flex; justify-content: flex-end; margin-top: 20px; }
+.plans-list { display: grid; gap: 18px; margin: 0; padding: 0; list-style: none; }
+.plans-list li { display: grid; gap: 4px; font-size: 16px; line-height: 22px; }
+.plans-list strong { font-weight: 620; overflow-wrap: anywhere; }
+.plans-list p { margin: 0; color: var(--text-muted); font-size: 14.5px; line-height: 20px; }
+.plans-bar { height: 6px; margin-top: 3px; overflow: hidden; border-radius: 999px; background: var(--hover); }
+.plans-bar i { display: block; height: 100%; border-radius: inherit; background: var(--success, #00795a); }
+.plans-bar.is-low i { background: #c77700; }

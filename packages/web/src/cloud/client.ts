@@ -452,7 +452,7 @@ export function describeError(error: unknown): string {
 	if (connectionLost(error)) return t("Qorpera can't be reached right now. Check your connection and try again.");
 	if (error instanceof CloudRpcError) {
 		if (error.code === "QRC04") return claudeRefusal();
-		if (error.missing) return `${error.rpc}: ${t("This is not switched on here yet.")}`;
+		if (error.missing) return t("This is not switched on here yet.");
 		if (error.denied) {
 			return error.message.trim() ? error.message : t("The cloud refused this operation for your account.");
 		}

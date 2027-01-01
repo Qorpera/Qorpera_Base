@@ -105,6 +105,8 @@ export interface CompanyWentLive {
 	readonly changes: number;
 	readonly what: readonly string[];
 	readonly yesBy: string | null;
+	readonly yours: number | null;
+	readonly yoursAt: string | null;
 	readonly withoutYes: number;
 }
 
@@ -294,6 +296,8 @@ function parseWentLive(value: unknown): CompanyWentLive {
 		changes: boundedInteger(live.changes, "company went live", 0, MANY),
 		what: each(live.what, "company went live", (item) => words(item, "company went live")),
 		yesBy: maybeUuid(live.yesBy, "company went live"),
+		yours: maybe(live.yours ?? null, (count) => boundedInteger(count, "company went live", 0, MANY)),
+		yoursAt: time(live.yoursAt ?? null, "company went live"),
 		withoutYes: boundedInteger(live.withoutYes, "company went live", 0, MANY),
 	};
 }

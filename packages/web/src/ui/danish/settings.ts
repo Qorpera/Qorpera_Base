@@ -194,7 +194,7 @@ export const SETTINGS: Record<string, string> = {
 	"AI subscriptions": "AI-abonnementer",
 	"Company connections": "Virksomhedens forbindelser",
 	"Your own AI subscriptions. They pay for the work you start, including your routines, and they leave with you.":
-		"Dine egne AI-abonnementer. De betaler for det arbejde, du starter, også for dine rutiner, og de følger med dig, når du går.",
+		"Dine egne AI-abonnementer. De betaler for det arbejde, du starter, også for dine rutiner, og du beholder dem, hvis du forlader virksomheden.",
 	"The company's own accounts. Every agent can use them, and they stay when someone leaves.":
 		"Virksomhedens egne konti. Alle agenter kan bruge dem, og de bliver, når nogen går.",
 

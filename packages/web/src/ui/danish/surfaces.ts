@@ -571,7 +571,7 @@ export const SURFACES: Record<string, string> = {
 		"Statiske sider på Qorperas standardadresse må ikke have login- eller adgangskodefelter. Tilknyt et bekræftet eget domæne eller udgiv som en server-app først.",
 	"The site is still live. Try again.": "Hjemmesiden er stadig live. Prøv igen.",
 	"Where the site lives": "Hvor hjemmesiden bor",
-	"Where the site lives could not be read just now.": "Det kunne ikke læses lige nu, hvor hjemmesiden bor.",
+	"Where the site lives could not be read just now.": "Adressen kunne ikke læses lige nu.",
 	"Edit address": "Rediger adresse",
 	"Site address": "Hjemmesideadresse",
 	Available: "Tilgængelig",
@@ -935,7 +935,7 @@ export const SURFACES: Record<string, string> = {
 		"Dette kasserer sporet og fjerner dets uflettede ændringer.",
 	"Back to workbench": "Tilbage til arbejdsbordet",
 	"{count} combined tracks": "{count} kombinerede spor",
-	"Auto-publish on ship": "Udgiv automatisk ved levering",
+	"Goes live as soon as you have said yes": "Går live, så snart du har sagt ja",
 	"Available company databases": "Tilgængelige virksomhedsdatabaser",
 	"No company databases exist yet. Ask your Co-Founder to create one before linking it here.":
 		"Der findes ingen virksomhedsdatabaser endnu. Bed din medstifter om at oprette en, før du forbinder den her.",

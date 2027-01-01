@@ -10,7 +10,7 @@ import {
 	type ThreadHandIn,
 	type ThreadList,
 	type ThreadSummary,
-	type ThreadWish,
+	ThreadWishOnCard,
 } from "@qorpera/contracts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { threadExample } from "../../contracts/test/thread-example.ts";
@@ -75,6 +75,7 @@ const entry = (seq: number, changes: Partial<ThreadEntry> = {}): ThreadEntry => 
 	from: SELF,
 	says: `Line ${seq}`,
 	handInId: null,
+	withdraws: null,
 	question: null,
 	about: null,
 	found: null,
@@ -129,6 +130,7 @@ function fakeThreads(shown: { list?: ThreadList; page?: Page } = {}) {
 			entry(900, { from: IDA, says, at: back(0) }),
 		),
 		change: vi.fn(async () => now.page.thread),
+		withdraw: vi.fn(async (_thread: string, wish: number) => entry(901, { from: IDA, withdraws: wish })),
 		refuse: vi.fn(async (_handIn: string, _back: readonly string[], _why?: string) => undefined),
 		ofThing: vi.fn(async () => [{ threadId: THREAD, sessionIds: [SITE.sessionId!] }]),
 	} satisfies { [Name in keyof ThreadsClient]: unknown };
@@ -199,6 +201,19 @@ async function company(things: Partial<ReturnType<typeof surface>> = {}) {
 	return controller;
 }
 
+function named(controller: CompanyController): void {
+	const people = [
+		{ userId: userA.id, displayName: "Ida" },
+		{ userId: id(900), displayName: "Anna" },
+	];
+	const members = people.map((person) => ({
+		...person,
+		email: `${person.displayName.toLowerCase()}@example.invalid`,
+		role: "owner" as const,
+		joinedAt: back(900),
+	}));
+	controller.store.set({ team: { ...team, members } });
+}
 async function opened(
 	shown: Page,
 	options: {
@@ -224,6 +239,7 @@ async function opened(
 	threads.setActive(true);
 	const gone = vi.fn();
 	const openLogins = vi.fn();
+	const answerLetter = vi.fn(async (_letter: Letter, _yes: boolean): Promise<string | undefined> => undefined);
 	const letters = vi.fn(
 		async (_thread: string, _signal: AbortSignal): Promise<Letters> => ({
 			letters: options.letters ?? [],
@@ -235,6 +251,7 @@ async function opened(
 		hasLive: () => true,
 		openLogins,
 		letters,
+		answerLetter,
 		isOwner: () => options.owner === true,
 		canWrite: () => options.reader !== true,
 		gone,
@@ -257,6 +274,7 @@ async function opened(
 		gone,
 		openLogins,
 		letters,
+		answerLetter,
 		refresh,
 		room: threads.room(THREAD),
 	};
@@ -900,7 +918,7 @@ describe("what needs a person", () => {
 		await press("Send", ".thread-yes");
 		expect(client.write.mock.calls[0]?.slice(2)).toEqual(["15.30 instead of 14.00", { handInId: SITE.handInId }]);
 		expect(text(".thread-yes-wish")).toBe(
-			"You asked 10:00 AM: “15.30 instead of 14.00”The new version is on its way. What you see here is the old one.",
+			"Not in this version yet: “15.30 instead of 14.00”The new version is on its way. What you see here is the old one.",
 		);
 		expect(cardButtons().slice(-3)).toEqual(["Ask for something more", "No", "Put the old one live anyway"]);
 		expect(document.activeElement?.textContent).toBe("Ask for something more");
@@ -918,7 +936,7 @@ describe("what needs a person", () => {
 	});
 
 	it("says of each wish what came of it, and never calls done what nobody has looked at", async () => {
-		const asked = (wish: number, more: Partial<ThreadWish>): ThreadWish => ({
+		const asked = (wish: number, more: Partial<ThreadWishOnCard>): ThreadWishOnCard => ({
 			wish,
 			by: "Ida",
 			at: back(9),
@@ -927,6 +945,8 @@ describe("what needs a person", () => {
 			did: "It is green now",
 			met: null,
 			saw: null,
+			stands: "in",
+			mayWithdraw: false,
 			...more,
 		});
 		const wishes = [
@@ -936,7 +956,9 @@ describe("what needs a person", () => {
 			asked(4, {}),
 			asked(5, { done: null, did: null }),
 		];
-		await opened(page({ handIns: [{ ...SITE, wishes }] }), { state: "live" });
+		const { controller, view } = await opened(page({ handIns: [{ ...SITE, wishes }] }), { state: "live" });
+		named(controller);
+		view.update();
 		expect(text(".thread-yes-note")).toMatch(/^New version /);
 		const shown = all(".thread-yes-wishes li").map((item) => [...item.children].map((part) => part.textContent));
 		expect(shown.map(([, answer]) => answer)).toEqual([
@@ -946,7 +968,10 @@ describe("what needs a person", () => {
 			"The agent says: It is green now. Nobody has looked whether it is so.",
 			"Nobody has looked whether it is so.",
 		]);
-		expect(shown.map(([wish]) => wish)[1]).toBe("Anna asked: “The button must be green”");
+		expect(shown.map(([wish]) => wish).slice(0, 2)).toEqual([
+			"You asked: “The button must be green”",
+			"Anna asked: “The button must be green”",
+		]);
 		expect(all(".thread-yes-wishes .is-good")).toHaveLength(1);
 		const parsed = parseThreadPage({ ...JSON.parse(JSON.stringify(page({ handIns: [{ ...SITE, wishes }] }))) });
 		expect(parsed.handIns[0]!.wishes).toEqual(wishes);
@@ -955,6 +980,93 @@ describe("what needs a person", () => {
 			parseThreadPage({ ...JSON.parse(JSON.stringify(page({ handIns: [older as ThreadHandIn] }))) }).handIns[0]!
 				.wishes,
 		).toEqual([]);
+	});
+
+	const wished = (wish: number, more: Partial<ThreadWishOnCard> = {}): ThreadWishOnCard => ({
+		wish,
+		by: "Ida",
+		at: back(2),
+		says: `Wish ${wish}`,
+		done: null,
+		did: null,
+		met: null,
+		saw: null,
+		stands: "in",
+		mayWithdraw: false,
+		...more,
+	});
+
+	it("keeps the yes away while a wish is not in the version, and lets one take one's own back", async () => {
+		const wishes = [
+			wished(1, { met: "met", saw: "it is so", mayWithdraw: true }),
+			wished(2, { mayWithdraw: true }),
+			...[3, 4].map((wish) => wished(wish, { stands: "behind" })),
+			wished(5, { stands: "after", mayWithdraw: true }),
+			wished(6, { stands: "after", by: "Anna" }),
+		];
+		const { client, refresh } = await opened(page({ handIns: [{ ...SITE, wishes }] }), { state: "live" });
+		expect(all(".thread-yes-wishes li > strong").map((item) => item.textContent)).toEqual([
+			"Ida asked: “Wish 1”",
+			"Ida asked: “Wish 2”",
+		]);
+		expect(text(".thread-yes .thread-yes-may")).toBe("Nobody has looked at 2 more wishes yet.");
+		expect(all(".thread-yes-wish strong").map((item) => item.textContent)).toEqual([
+			"Not in this version yet: “Wish 5”",
+			"Not in this version yet: “Wish 6”",
+		]);
+		expect(document.querySelector(".thread-yes-acts .btn-primary")).toBeNull();
+		expect(cardButtons().filter((label) => label === "Take the wish back")).toHaveLength(2);
+		await press("Take the wish back", ".thread-yes-wish");
+		expect(client.withdraw).not.toHaveBeenCalled();
+		await press("Take back what you asked for?", ".thread-yes-wish");
+		expect(client.withdraw).toHaveBeenCalledExactlyOnceWith(THREAD, 5);
+		await refresh(page({ handIns: [{ ...SITE, wishes: wishes.slice(0, 2) }] }));
+		expect([text(".thread-yes-wish"), document.querySelector(".thread-yes-acts .btn-primary")?.textContent]).toEqual([
+			null,
+			"Yes, put it live",
+		]);
+	});
+
+	it("says why a wish can not be taken back any more", async () => {
+		const wishes = [wished(5, { stands: "after", mayWithdraw: true })];
+		const { client } = await opened(page({ handIns: [{ ...SITE, wishes }] }), { state: "live" });
+		client.withdraw.mockRejectedValueOnce(refusal("no", "55000"));
+		await press("Take the wish back", ".thread-yes-wish");
+		await press("Take back what you asked for?", ".thread-yes-wish");
+		expect(text(".thread-yes-problem")).toBe("The version that answered it has had its yes or no already.");
+	});
+
+	it("shows in the talk what was taken back, and keeps what is still open on the receipt", async () => {
+		const about = { handInId: SITE.handInId };
+		const entries = [
+			entry(1, { ...about, kind: "handed_in", from: SELF, says: SITE.title }),
+			entry(2, { ...about, from: IDA, says: "Make it blue" }),
+			entry(3, { ...about, from: IDA, says: "Make it round" }),
+			entry(4, { ...about, from: IDA, says: "I take back what I asked for here", withdraws: 2 }),
+		];
+		const wishes = [wished(3, { says: "Make it round", stands: "after" })];
+		const waiting = { ...SITE, wishes, changedAt: back(9_000) };
+		const { refresh } = await opened(page({ entries, handIns: [waiting] }), { state: "live" });
+		const log = text(".thread-log") ?? "";
+		expect([log.includes("Ida took this back: “Make it blue”"), log.includes("Taken back"), log.includes("I take back")]).toEqual([
+			true,
+			true,
+			false,
+		]);
+		expect(text(".thread-yes-wish")).toContain("Make it round");
+		expect(text(".thread-yes-wish")).not.toContain("Make it blue");
+		await press("Put the old one live anyway");
+		await press("The old one, without what you asked for?");
+		const landed = entry(5, { ...about, kind: "landed", from: SELF, says: SITE.title });
+		await refresh(page({ entries: [...entries, landed], handIns: [{ ...waiting, wishes: [], state: "landed", mayDecide: false }] }));
+		expect(text(".thread-yes")).toContain("Still open, for a later version: “Make it round”");
+		expect(text(".thread-yes")).not.toContain("Make it blue");
+	});
+
+	it("says in one's own language that a word to everybody no longer holds", async () => {
+		const says = 'What I said to all of you on 1 Jan 20:36 UTC does not hold any more: "We close on Tuesdays"';
+		await opened(page({ entries: [entry(1, { from: IDA, says })] }));
+		expect(text(".thread-event")).toContain("It no longer holds for anybody: “We close on Tuesdays”");
 	});
 
 	describe("with something newer in the middle of an answer", () => {
@@ -1082,18 +1194,51 @@ describe("what needs a person", () => {
 			]);
 		});
 
-		it("keeps the card when the work is taken away meanwhile, until one has looked", async () => {
-			const { refresh } = await began(SITE, NEXT);
+		it("says who has answered meanwhile, and shows the receipt once one has looked", async () => {
+			const { controller, refresh } = await began(SITE, NEXT);
+			named(controller);
 			await press("No");
 			words().value = "Too loud";
-			await refresh(page({ handIns: [{ ...SITE, state: "sent_back", changedAt: back(0) }] }));
+			const answered = { yes: true, byUserId: id(900), at: back(0) };
+			await refresh(page({ handIns: [{ ...SITE, state: "live", mayDecide: false, answered, changedAt: back(0) }] }));
 			expect([titles(), newer(), submit().disabled]).toEqual([
 				[SITE.title],
-				"Something newer has come.See it",
+				"Anna answered meanwhile: yes, 10:00 AM.See it",
 				true,
 			]);
 			await press("See it");
+			expect([text(".thread-yes h3"), text(".thread-yes-told")]).toEqual([
+				"Live since 10:00 AM",
+				expect.stringContaining("Anna answered meanwhile: yes"),
+			]);
+		});
+
+		it("says that it no longer waits when the work is gone, and keeps no form open", async () => {
+			const { refresh } = await began(SITE, NEXT);
+			await press("No");
+			await refresh(page({ handIns: [] }));
+			expect([titles(), newer(), submit().disabled]).toEqual([[SITE.title], "It no longer waits.See it", true]);
+			await press("See it");
 			expect(document.querySelector(".thread-yes")).toBeNull();
+		});
+
+		it("keeps the rule for the version after the next, while the form is open", async () => {
+			const { refresh, arrives } = await began(SITE, NEXT);
+			await press("No");
+			await arrives();
+			await press("See it");
+			await refresh(
+				page({
+					handIns: [
+						{ ...NEXT, changeId: id(79), title: "Third version", changedAt: new Date(NOW + 1_000).toISOString() },
+					],
+				}),
+			);
+			expect([titles(), newer(), submit().disabled]).toEqual([
+				[NEXT.title],
+				"Something newer has come.See it",
+				true,
+			]);
 		});
 	});
 
@@ -1380,14 +1525,13 @@ describe("what needs a person", () => {
 			],
 			[
 				"To kim@example.invalidNo subjectNot sent. It waits for a yes",
-				"Copy to shop@example.invalidHello Kim\n\nWe come on Wednesday.See it and answer",
+				"Copy to shop@example.invalidHello Kim\n\nWe come on Wednesday.Yes, send itNo",
 			],
 			[
 				"To kim@example.invalidYour flat tyreSent 09:00 AM",
 				"Copy to shop@example.invalidThe text is no longer kept.No answer yet",
 			],
 		]);
-		expect(linkHref(document.querySelector(".letter-body a")!)).toBe(sessionHash(profileA.profileId, id(50)));
 		(all(".letter")[0] as HTMLDetailsElement).open = true;
 		letters.mockResolvedValue({ letters: [{ ...sent, answers: [] }], more: false });
 		letters.mockResolvedValue({
@@ -1416,6 +1560,35 @@ describe("what needs a person", () => {
 		expect(all(".letter")).toHaveLength(1);
 	});
 
+	it("answers a letter that waits where it stands, once, and leads to its card when that fails", async () => {
+		const waits: Letter = {
+			letterId: id(901),
+			state: "waits",
+			at: back(2),
+			to: ["kim@example.invalid"],
+			cc: [],
+			subject: "Hello",
+			text: "May I ask?",
+			by: "Booking",
+			threadId: THREAD,
+			answers: [],
+			answerIn: id(50),
+		};
+		const { answerLetter } = await opened(page({ handIns: [] }), { letters: [waits] });
+		answerLetter.mockResolvedValueOnce("The company is paused.");
+		await press("Yes, send it", ".letter");
+		expect([text(".letter-answers p"), linkHref(document.querySelector(".letter-answers a")!)]).toEqual([
+			"The company is paused. Open its card",
+			sessionHash(profileA.profileId, id(50)),
+		]);
+		await press("Yes, send it", ".letter");
+		expect(answerLetter.mock.calls.map(([letter, yes]) => [letter.letterId, yes])).toEqual([
+			[id(901), true],
+			[id(901), true],
+		]);
+		expect([text(".letter-answers"), all(".letter-answers button")]).toEqual(["You said yes. It is sent now.", []]);
+	});
+
 	it("gives a press to an agent that gives its goal back, and to one without a login", async () => {
 		const back_ = page({ thread: thread({ now: "back", needsYou: 1, nowWhy: "Ten rounds moved nothing." }) });
 		const { client, refresh, openLogins } = await opened(back_);
@@ -1435,6 +1608,17 @@ describe("what needs a person", () => {
 		expect(text(".thread-page-state")).toBe("Cannot work right now·The Claude plan that pays is used up for now.");
 		await stopped("could_not_start", "Could not start since 9:40: busy. Tries again 10:10.");
 		expect(text(".thread-page-state")).toContain("It could not start. It tries again by itself.");
+		await stopped("restarted", "Qorpera was restarted in the middle of its last 3 rounds.");
+		expect(text(".thread-page-state")).toContain("It goes on by itself.");
+		const gave = thread({
+			now: "back",
+			needsYou: 1,
+			whyCode: "back_empty",
+			whyOwn: "I do not know your hours.",
+			nowWhy: "Three rounds moved nothing. I do not know your hours.",
+		});
+		await refresh(page({ thread: gave }));
+		expect(text(".thread-ask p")).toBe("Three times in a row its work moved nothing. I do not know your hours.");
 		await stopped("other", "A round could not begin.");
 		expect(text(".thread-page-state")).toContain("A round could not begin.");
 	});

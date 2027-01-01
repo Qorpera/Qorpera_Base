@@ -111,6 +111,7 @@ export function surfaceContent(
 
 export interface SurfaceViewHost extends SurfaceContentHost {
 	openMigration(): void;
+	readonly plain?: () => boolean;
 	readonly isMountLoading?: (surface: SurfaceSummary) => boolean;
 	readonly isSiteLive?: (surface: SurfaceSummary) => boolean | undefined;
 	readonly siteHosting?: (surface: SurfaceSummary) => SurfaceSiteHosting | undefined;

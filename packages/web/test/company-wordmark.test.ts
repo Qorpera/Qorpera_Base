@@ -438,6 +438,7 @@ describe("sidepanel company selector wordmark", () => {
 				auth,
 				invitations: 0,
 				openSettings: () => {},
+				openPlans: () => undefined,
 				openFeedback: () => {},
 				openFriends: () => {},
 			});
@@ -928,6 +929,7 @@ describe("sidepanel company selector wordmark", () => {
 				auth,
 				invitations: 0,
 				openSettings: () => {},
+				openPlans: () => undefined,
 				openFeedback: () => {},
 				openFriends: () => {},
 			});
@@ -979,6 +981,7 @@ describe("sidepanel company selector wordmark", () => {
 				auth,
 				invitations: 0,
 				openSettings: () => {},
+				openPlans: () => undefined,
 				openFeedback: () => {},
 				openFriends: () => {},
 			});
@@ -1143,6 +1146,7 @@ describe("sidepanel company selector wordmark", () => {
 				auth,
 				invitations: 0,
 				openSettings: () => {},
+				openPlans: () => undefined,
 				openFeedback: () => {},
 				openFriends: () => {},
 			});

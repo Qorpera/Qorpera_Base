@@ -331,6 +331,19 @@ export class ThreadRoom {
 		keep(`${DRAFT_KEY}:${this.threadId}`, says || null);
 	}
 
+	async withdraw(wish: number): Promise<string | undefined> {
+		try {
+			await this.#client.withdraw(this.threadId, wish);
+			return undefined;
+		} catch (error) {
+			if (error instanceof CloudRpcError && error.code === "55000")
+				return t("The version that answered it has had its yes or no already.");
+			return describeError(error);
+		} finally {
+			await this.refresh();
+		}
+	}
+
 	async change(change: ThreadChange): Promise<string | undefined> {
 		try {
 			const thread = await this.#client.change(this.threadId, change);

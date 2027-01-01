@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+
+import type { StandingWord, StandingWords } from "@qorpera/contracts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CompanyController } from "../src/app/company.ts";
 import { attachCompanySessions, CompanySessions } from "../src/app/company-sessions.ts";
@@ -13,6 +15,7 @@ import {
 	undoneLine,
 	workLine,
 } from "../src/app/company-words.ts";
+import { attachEverybody, Everybody } from "../src/app/everybody.ts";
 import { attachSurfaces } from "../src/app/surfaces-store.ts";
 import { attachThreads, type Threads } from "../src/app/threads.ts";
 import { CompanyHome, type CompanyHomeHost } from "../src/app/views/company-home.ts";
@@ -111,6 +114,8 @@ const wentLive = (changes: Partial<CompanyWentLive> = {}): CompanyWentLive => ({
 	what: ["Prices"],
 	yesBy: userA.id,
 	withoutYes: 0,
+	yours: null,
+	yoursAt: null,
 	...changes,
 });
 const view = (changes: Partial<CompanySessionsView> = {}): CompanySessionsView => ({
@@ -281,6 +286,19 @@ describe("the last 24 hours", () => {
 		expect(words.more).toEqual([]);
 	});
 
+	it("counts the yeses of whoever reads, with the time of the last one", () => {
+		const note = (live: readonly CompanyWentLive[]) => dayWords(day({ live }), names, NOW).facts[1]!.note;
+		const at = back(20);
+		expect(note([wentLive({ changes: 1, yours: 1, yoursAt: at })])).toMatch(/^1 change, you said yes \d/);
+		expect(note([wentLive({ changes: 2, yours: 1, yoursAt: at })])).toMatch(
+			/^2 changes, you said yes to 1 of them, last /,
+		);
+		expect(note([wentLive({ changes: 2, yours: 0, yesBy: names.me })])).toBe("2 changes");
+		expect(note([wentLive({ changes: 3, yours: 1, yoursAt: null, withoutYes: 1 })])).toBe(
+			"3 changes, 1 without a yes, you said yes to 1 of them",
+		);
+	});
+
 	it.each([
 		[{ callsMade: 1 }, ["Phone calls", "1 was made"]],
 		[{ serviceActs: 3 }, ["In other services", "3 things done"]],
@@ -412,7 +430,11 @@ describe("the read", () => {
 	});
 });
 
-async function opened(facts: CompanySessionsView, host: Partial<CompanyHomeHost> = {}) {
+async function opened(
+	facts: CompanySessionsView,
+	host: Partial<CompanyHomeHost> = {},
+	before?: (company: CompanyController) => void,
+) {
 	const f = fixture();
 	const company = new CompanyController(f.api, profileA, userA.id);
 	company.store.set({
@@ -432,6 +454,7 @@ async function opened(facts: CompanySessionsView, host: Partial<CompanyHomeHost>
 		surfaces.dispose();
 		company.stop();
 	});
+	before?.(company);
 	const home = new CompanyHome(company, {
 		companyName: "Wheelhouse",
 		send: vi.fn(async () => id(77)),
@@ -440,6 +463,7 @@ async function opened(facts: CompanySessionsView, host: Partial<CompanyHomeHost>
 		openLogins: vi.fn(),
 		turnCheckInOn: vi.fn(),
 		letters: vi.fn(async () => ({ letters: [], more: false })),
+		answerLetter: vi.fn(async () => undefined),
 		...host,
 	});
 	cleanup.push(() => home.dispose());
@@ -640,6 +664,122 @@ describe("the company's page", () => {
 		expect(document.activeElement?.textContent).toBe("Emails: 3 went out");
 	});
 
+	const standing = (more: Partial<StandingWord> = {}): StandingWord => ({
+		wordId: id(70),
+		says: "We repair children's bikes",
+		by: "Somebody",
+		at: back(1),
+		heard: 1,
+		of: 2,
+		takenBack: null,
+		mayTakeBack: true,
+		...more,
+	});
+	async function withEverybody(words: StandingWords) {
+		let now = words;
+		const client = {
+			read: vi.fn(async () => now),
+			say: vi.fn(async (_clientId: string, says: string) => standing({ says })),
+			takeBack: vi.fn(async (_wordId: string) => standing({ takenBack: { by: "Somebody", at: back(0), left: false } })),
+		};
+		const everybody = new Everybody(client, new AbortController().signal);
+		everybody.setActive(true);
+		await vi.advanceTimersByTimeAsync(0);
+		const made = await opened(view(), {}, (controller) => attachEverybody(controller, everybody));
+		made.home.update();
+		const next = (to: StandingWords) => {
+			now = to;
+		};
+		const press = () =>
+			[...document.querySelectorAll<HTMLButtonElement>(".company-ask > .btn")].find(
+				(item) => item.textContent === "Tell everybody",
+			)!;
+		const field = document.querySelector<HTMLTextAreaElement>(".company-ask-input")!;
+		const tell = async () => {
+			press().click();
+			await vi.advanceTimersByTimeAsync(0);
+			made.home.update();
+		};
+		return { ...made, client, field, press, tell, next };
+	}
+	const WORDS: StandingWords = { schema: "qorpera.standing-words/v1", words: [], takenBack: [], maySay: true };
+
+	it("tells everybody what one wrote, and shows how many have heard it", async () => {
+		const { client, field, tell, next } = await withEverybody(WORDS);
+		await tell();
+		expect([client.say.mock.calls.length, field.placeholder, document.activeElement === field]).toEqual([
+			0,
+			"What should everybody know?",
+			true,
+		]);
+		field.value = " We repair children's bikes ";
+		next({ ...WORDS, words: [standing()] });
+		await tell();
+		expect(client.say.mock.calls.map(([, says]) => says)).toEqual(["We repair children's bikes"]);
+		expect([field.value, text(".tell-all summary small")]).toEqual(["", "Heard by 1 of 2"]);
+		expect(text(".tell-all details")).toContain("It stands until somebody takes it back.");
+	});
+
+	it("keeps the words when nobody has been told, says why, and sends the same word again", async () => {
+		const { client, field, tell } = await withEverybody(WORDS);
+		client.say.mockRejectedValueOnce(new Error("qorpera_something broke"));
+		field.value = "And cargo bikes";
+		await tell();
+		expect([field.value, text(".company-ask .notice")]).toEqual([
+			"And cargo bikes",
+			expect.stringContaining("Nobody has been told."),
+		]);
+		client.say.mockRejectedValueOnce(new CloudRpcError("qorpera_say_to_threads", { message: "no", code: "54000" }));
+		await tell();
+		expect(text(".company-ask .notice")).toContain("Twelve things stand already.");
+		await tell();
+		expect(new Set(client.say.mock.calls.map(([clientId]) => clientId)).size).toBe(1);
+		field.value = "x".repeat(601);
+		await tell();
+		expect([client.say.mock.calls.length, text(".company-ask .notice")]).toEqual([
+			3,
+			expect.stringContaining("It can be at most 600 characters, and this is 601."),
+		]);
+	});
+
+	it("takes a word to everybody back on a second press, and keeps telling that for a day", async () => {
+		const { client, home, next } = await withEverybody({ ...WORDS, words: [standing()] });
+		const acts = () => [...document.querySelectorAll<HTMLButtonElement>(".tell-all button")];
+		acts()[0]!.click();
+		expect(client.takeBack).not.toHaveBeenCalled();
+		next({ ...WORDS, takenBack: [standing({ takenBack: { by: "Somebody", at: back(1), left: false } })] });
+		acts()[0]!.click();
+		await vi.advanceTimersByTimeAsync(0);
+		home.update();
+		expect(client.takeBack).toHaveBeenCalledExactlyOnceWith(id(70));
+		expect([acts(), text(".tell-all details")]).toEqual([[], expect.stringContaining("1 have been told that.")]);
+	});
+
+	it("has no press for everybody for somebody who may not, and still shows what stands", async () => {
+		const { press } = await withEverybody({ ...WORDS, words: [standing({ heard: 2, mayTakeBack: false })], maySay: false });
+		expect([press().hidden, text(".tell-all summary small"), document.querySelector(".tell-all button")]).toEqual([
+			true,
+			"All 2 have heard it",
+			null,
+		]);
+	});
+
+	it("says in fitting words that a message did not go, and keeps it", async () => {
+		const send = vi.fn(async () => {
+			throw new Error("Account usage could not be refreshed. Try again shortly.");
+		});
+		await opened(view(), { send });
+		const field = document.querySelector<HTMLTextAreaElement>(".company-ask-input")!;
+		field.value = "Children's bikes too";
+		field.dispatchEvent(new Event("input"));
+		document.querySelector<HTMLFormElement>(".company-ask-form")!.requestSubmit();
+		await vi.advanceTimersByTimeAsync(0);
+		expect([field.value, text(".company-ask .notice")]).toEqual([
+			"Children's bikes too",
+			expect.stringContaining("Your message was not sent. It still stands here."),
+		]);
+	});
+
 	it("sends what a press under the field says", async () => {
 		const send = vi.fn(async () => id(77));
 		await opened(view({ day: day({ atWorkSeconds: 600 }) }), { send });
@@ -656,7 +796,7 @@ describe("the company's page", () => {
 		const unseen = () => [text(".company-unseen > p"), text(".company-unseen details")];
 		const both = [
 			"Qorpera does not see everything an agent does on its own machine.",
-			expect.stringMatching(/^Read moreNot seen here: /),
+			expect.stringMatching(/^Read moreAn agent works with files and programs on a computer of its own\./),
 		];
 		expect(text(".company-each summary")).toBe("What Qorpera does not see");
 		expect(unseen()).toEqual(both);
@@ -704,7 +844,7 @@ describe("the company's page", () => {
 		input.dispatchEvent(new Event("input"));
 		form.dispatchEvent(new Event("submit", { cancelable: true }));
 		await vi.advanceTimersByTimeAsync(0);
-		expect(text(".company-ask-problem")).toBe("No account");
+		expect(text(".company-ask-problem")).toBe("Your message was not sent. It still stands here. Try again shortly.");
 		expect(input.value).toBe("Show me the prices");
 		form.dispatchEvent(new Event("submit", { cancelable: true }));
 		await vi.advanceTimersByTimeAsync(0);
@@ -812,13 +952,13 @@ describe("the sessions in the rail", () => {
 		expect(linkHref(rail.el.querySelector("a")!)).toBe(`#/c/${profileA.profileId}`);
 		await to(view({ working: [work()], places: 3, plans: 2 }));
 		rail.update({ home: false });
-		expect(places()).toEqual(["1 of 3 at work2 plans", 3]);
+		expect(places()).toEqual(["1 of 3 at work2 Claude plans", 3]);
 		await to(view({ working: [work(), work({ id: id(201) })], places: 1, plans: 1 }));
 		rail.update({ home: false });
 		expect(places()).toEqual(["2 at workroom for 1", 1]);
 		await to(view({ working: [work()], workingElsewhere: 2, places: 3, plans: 1 }));
 		rail.update({ home: false });
-		expect(places()).toEqual(["3 of 3 at work1 plan", 3]);
+		expect(places()).toEqual(["3 of 3 at work1 Claude plan", 3]);
 		expect(rail.el.querySelector(".session-list-group.is-working .session-list-none")?.textContent).toBe(
 			"2 in other members' private talks",
 		);

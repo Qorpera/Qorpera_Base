@@ -353,6 +353,7 @@ describe("rail selection and grey appearance styles", () => {
 					auth,
 					invitations: 0,
 					openSettings: () => {},
+					openPlans: () => undefined,
 					openFeedback: () => {},
 					openFriends: () => {},
 					agentActions: {},

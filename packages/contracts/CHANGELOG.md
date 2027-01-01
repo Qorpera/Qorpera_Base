@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- `answered` on `ThreadHandIn` and `whyOwn` on `ThreadSummary` (`threads.ts`, migration `20261001525500`): who answered a card and when, and the agent's own sentence when it gives its goal back.
 - `takeBack` on `ThreadHandIn` (`threads.ts`, migration `20261001525000`): how far taking back something live is, `THREAD_TAKE_BACK_STATES`.
 - `wishes` on `ThreadHandIn` (`ThreadWish`, `THREAD_WISH_ANSWERS`, `threads.ts`): what people asked for on the card, each with what the agent says it did and what a stranger saw. Empty until the migration that fills it.
 - `whyCode` on `ThreadSummary` (`threads.ts`, migration `20261001524200`): the reason a thread stands for, as a code. A thread that gives its goal back counts in `needsYou` for whoever pays for it.

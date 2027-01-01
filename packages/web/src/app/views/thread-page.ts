@@ -136,7 +136,11 @@ export class ThreadPage {
 		const note = letters.problem ?? (letters.more ? t("Only the newest 100 stand here.") : "");
 		this.#letterNote.hidden = !note;
 		if (this.#letterNote.textContent !== note) this.#letterNote.textContent = note;
-		this.#letterList.update(letters.letters, Date.now(), { by: false, answerAt: letters.answerAt });
+		this.#letterList.update(letters.letters, Date.now(), {
+			by: false,
+			answerAt: letters.answerAt,
+			answer: letters.answer,
+		});
 	}
 
 	#draw(el: HTMLElement, key: unknown, build: () => readonly (Node | null)[]): void {
@@ -349,6 +353,11 @@ export class ThreadPage {
 					state === "at_work"
 						? button(t("Pause it"), () => void this.#manage(manage, { state: "paused" }), { small: true })
 						: button(t("Let it go on"), () => void this.#manage(manage, { state: "at_work" }), { small: true }),
+				),
+				h(
+					"div",
+					{ class: "thread-settings-end" },
+					h("p", null, t("When it ends, it works no more. What it has made stays.")),
 					button(
 						ending ? t("End it for good?") : t("End it"),
 						() => this.#press("end", true, () => void this.#manage(manage, { state: "ended" })),

@@ -123,6 +123,7 @@ function companyWith(
 			auth,
 			invitations: 0,
 			openSettings: () => {},
+			openPlans: () => undefined,
 			openFeedback: () => {},
 			openFriends: () => {},
 			agentActions: actions,

@@ -67,8 +67,27 @@ export function nowWords(
 	}
 }
 
-export function whyWords({ whyCode, nowWhy, startedBy }: ThreadSummary): string | null {
+export function whyWords(thread: ThreadSummary): string | null {
+	const says = whySays(thread);
+	return thread.whyOwn ? [says, thread.whyOwn].filter(Boolean).join(" ") : says;
+}
+
+function whySays({ whyCode, nowWhy, startedBy }: ThreadSummary): string | null {
 	switch (whyCode) {
+		case "back_empty":
+			return t("Three times in a row its work moved nothing.");
+		case "back_unheard":
+			return t("It only found out what is not so, and nobody took any of it up.");
+		case "back_broke":
+			return t("Its work broke off five times in a row.");
+		case "back_reached":
+			return t("It says that its goal is reached.");
+		case "back_wrong":
+			return t("It says that its goal is not the right one.");
+		case "back_stuck":
+			return t("It says that it is stuck.");
+		case "restarted":
+			return t("Qorpera was restarted in the middle of its work several times. It goes on by itself.");
 		case "switched_off":
 			return t("Agents are switched off in this company.");
 		case "company_paused":
@@ -301,8 +320,11 @@ export function entryLook(
 				? { as: "event", says }
 				: { as: "bubble", who: from.name, says };
 	switch (entry.kind) {
-		case "said":
-			return spoken();
+		case "said": {
+			if (entry.withdraws !== null) return event(t("{name} took a wish back", { name: from.name }));
+			const over = NO_LONGER_HOLDS.exec(says)?.groups?.words;
+			return over === undefined ? spoken() : event(t("It no longer holds for anybody: “{words}”", { words: over }));
+		}
 		case "asked":
 			return entry.question && entry.question.answeredBy === null && !answering.has(entry.question.askId)
 				? { as: "none" }
@@ -417,6 +439,8 @@ export function backWords(title: string): string {
 	return t("Please take “{title}” back.", { title });
 }
 
+const NO_LONGER_HOLDS = /said to all of you on .+ UTC does not hold any more: "(?<words>[\s\S]+)"$/;
+
 const ASKS_BACK = /^(?:Please take “.+” back|Tag [“»].+[”«] tilbage)/;
 
 interface SentAbout {
@@ -431,6 +455,24 @@ export interface SaidAbout {
 	readonly says: string;
 }
 
+function isWithdrawn(entry: ThreadEntry, entries: readonly ThreadEntry[]): boolean {
+	return entry.withdraws !== null || entries.some((other) => other.withdraws === entry.seq);
+}
+
+const DECIDES: readonly ThreadEntry["kind"][] = ["landed", "live", "dropped", "undone"];
+
+export function stillOpenAfter({ handInId, state }: ThreadHandIn, entries: readonly ThreadEntry[]): readonly string[] {
+	if (state === "waiting") return [];
+	const about = entries.filter((entry) => entry.handInId === handInId);
+	const made = about.findLast((entry) => entry.kind === "handed_in")?.seq;
+	if (made === undefined) return [];
+	const decided = about.find((entry) => entry.seq > made && DECIDES.includes(entry.kind))?.seq ?? Number.POSITIVE_INFINITY;
+	return about
+		.filter((entry) => entry.seq > made && entry.seq < decided && entry.kind === "said" && entry.from.kind === "member")
+		.filter((entry) => !ASKS_BACK.test(entry.says) && !isWithdrawn(entry, entries))
+		.map((entry) => entry.says);
+}
+
 function lastSaidOf(
 	{ handInId, changedAt }: ThreadHandIn,
 	entries: readonly ThreadEntry[],
@@ -441,7 +483,7 @@ function lastSaidOf(
 	if (waiting) return waiting;
 	return entries
 		.filter((entry) => entry.kind === "said" && entry.handInId === handInId && entry.from.kind === "member")
-		.filter((entry) => entry.at >= changedAt && fits(entry.says))
+		.filter((entry) => entry.at >= changedAt && fits(entry.says) && !isWithdrawn(entry, entries))
 		.at(-1);
 }
 
@@ -464,6 +506,7 @@ export function madeAfter(
 	const about = entries.filter((entry) => entry.handInId === handInId && entry.at <= changedAt);
 	const ask = about
 		.filter((entry) => entry.kind === "said" && entry.from.kind === "member" && !ASKS_BACK.test(entry.says))
+		.filter((entry) => !isWithdrawn(entry, entries))
 		.at(-1);
 	return ask && about.some((entry) => entry.kind === "handed_in" && entry.seq > ask.seq) ? ask : undefined;
 }
