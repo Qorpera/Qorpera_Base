@@ -525,11 +525,6 @@ returns jsonb language sql stable security definer set search_path = '' as $$
 		from site
 		where (site.built_at is not null and (site.seen or site.turned_at is not null) or site.opened)
 			and not exists (select 1 from out join surface on surface.id = out.surface_id where surface.site_id = site.id)
-		union all
-		select max(step.at), jsonb_build_object('title', step.title, 'surfaceSlug', step.slug, 'siteSlug', null, 'ownHost', true, 'opened', false,
-			'at', max(step.at), 'changes', count(*), 'what', '[]'::jsonb, 'yesBy', (array_agg(step.by_user_id order by step.at desc))[1], 'withoutYes', 0)
-		from step where step.own_host and step.reached and step.at > p_from
-		group by step.surface_id, step.title, step.slug
 	), spans as materialized (
 		select tstzrange(greatest(span.started_at, p_from), span.ended_at) as at
 		from public.qorpera_company_work_spans(p_profile_id, p_from, p_to) as span
@@ -543,8 +538,8 @@ returns jsonb language sql stable security definer set search_path = '' as $$
 		'live', coalesce((select jsonb_agg(live.told order by live.at desc, live.told ->> 'title') from live), '[]'::jsonb),
 		'closed', coalesce((select jsonb_agg(jsonb_build_object('title', turn.title, 'at', turn.at) order by turn.at desc, turn.site_id)
 			from turn where not turn.opened), '[]'::jsonb),
-		'undone', coalesce((select jsonb_agg(jsonb_build_object('title', step.title, 'surfaceSlug', step.slug, 'what', public.qorpera_one_line(step.what, 120), 'back', step.back,
-			'byUserId', step.by_user_id, 'at', step.at) order by step.at desc, step.slug) from step where step.at > p_from and step.reached and not step.own_host), '[]'::jsonb),
+		'undone', coalesce((select jsonb_agg(jsonb_build_object('title', step.title, 'surfaceSlug', step.slug, 'what', public.qorpera_one_line(step.what, 120), 'back', step.back, 'ownHost', step.own_host,
+			'byUserId', step.by_user_id, 'at', step.at) order by step.at desc, step.slug) from step where step.at > p_from and step.reached), '[]'::jsonb),
 		'strangerCan', coalesce((select jsonb_agg(entry.says order by entry.at desc, entry.number) from (
 			select item.says, item.number, max(out.published_at) as at from public.qorpera_to_prove as item
 			join out on out.session_id = item.ended_by_session_id and not public.qorpera_session_work_undone(out.surface_id, out.session_id)

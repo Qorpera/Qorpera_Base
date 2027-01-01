@@ -10,6 +10,7 @@ import {
 	stateWords,
 	stillWords,
 	thingLine,
+	undoneLine,
 	workLine,
 } from "../src/app/company-words.ts";
 import { attachSurfaces } from "../src/app/surfaces-store.ts";
@@ -550,6 +551,7 @@ describe("the company's page", () => {
 			back: true,
 			byUserId: userA.id,
 			at: back(60),
+			ownHost: false,
 			...changes,
 		});
 		const facts = (...steps: ReturnType<typeof undone>[]) =>
@@ -558,6 +560,14 @@ describe("the company's page", () => {
 		expect(dayWords(day({ undone: [undone()] }), names).nothing).toBeUndefined();
 		expect(facts(undone({ byUserId: id(9) }), undone()).slice(1)).toEqual([["Undone", "Website", ""]]);
 		expect(facts(undone({ back: false, byUserId: id(9) }))[1]).toEqual(["Brought back", "Website", "by Bo"]);
+		expect(
+			dayWords(day({ live: [wentLive({ ownHost: true })], undone: [undone({ ownHost: true })] }), names)
+				.facts.slice(1)
+				.map(({ label, value }) => [label, value]),
+		).toEqual([["Sent to the company's own host", "Website"]]);
+		expect(undoneLine(undone({ ownHost: true }), names, NOW)).toMatch(
+			/^Undone, sent to the company's own host, by you, /,
+		);
 		await opened(view({ day: day({ undone: [undone({ byUserId: id(9) })] }) }));
 		expect(text(".company-live li")).toMatch(/^Website: New pricesUndone, by .+, 11:00 AM$/);
 	});
