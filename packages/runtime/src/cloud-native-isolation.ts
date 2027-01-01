@@ -1,6 +1,7 @@
-import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
+import { type ChildProcess, type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import { lstat, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
+import type { Writable } from "node:stream";
 import {
 	NATIVE_CHATGPT_PLAN_EGRESS_HOSTS,
 	NATIVE_CLAUDE_CODE_EGRESS_HOSTS,
@@ -28,7 +29,7 @@ export const CHATGPT_PLAN_TOKEN_ENVIRONMENT = "QORPERA_CHATGPT_PLAN_ACCESS_TOKEN
  * run reaches OpenAI's API alone. */
 export type NativeChatGptPlanAccess = { readonly directory: string } | { readonly accessToken: string };
 
-export type NativeClaudeRead = "usage" | "screen";
+export type NativeClaudeRead = "usage" | "message" | "screen" | "setup";
 export const NATIVE_CLAUDE_TERMINAL = Object.freeze({ rows: 40, cols: 200 });
 export const NATIVE_ISOLATION_WORKSPACE = "/workspace";
 // WHY: Fixed mount point inside bwrap lets warm Codex spares bind environments.toml before a per-run home attaches.
@@ -125,20 +126,25 @@ export function nativeIsolationEgressHosts(
 	claudeRead?: NativeClaudeRead,
 ): readonly string[] {
 	if (harness === "claude-code")
-		return claudeRead ? NATIVE_CLAUDE_CODE_EGRESS_HOSTS : NATIVE_CLAUDE_SIGN_IN_EGRESS_HOSTS;
+		return claudeRead && claudeRead !== "setup"
+			? NATIVE_CLAUDE_CODE_EGRESS_HOSTS
+			: NATIVE_CLAUDE_SIGN_IN_EGRESS_HOSTS;
 	return chatGptPlan ? NATIVE_CHATGPT_PLAN_EGRESS_HOSTS : NATIVE_CODEX_EGRESS_HOSTS;
 }
 
-function claudeReadEnvironment(read: NativeClaudeRead | undefined): Record<string, string> {
+export function claudeReadEnvironment(read: NativeClaudeRead | undefined): Record<string, string> {
 	if (read === "usage") return { DISABLE_TELEMETRY: "1", DISABLE_ERROR_REPORTING: "1" };
-	if (read === "screen")
-		return {
-			CLAUDE_CODE_SANDBOXED: "1",
-			TERM: "xterm-256color",
-			COLUMNS: String(NATIVE_CLAUDE_TERMINAL.cols),
-			LINES: String(NATIVE_CLAUDE_TERMINAL.rows),
-		};
-	return { CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" };
+	return {
+		...(read === "screen" ? { CLAUDE_CODE_SANDBOXED: "1" } : { CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" }),
+		...(read === "message" ? { CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR: "3" } : {}),
+		...(read === "screen" || read === "setup"
+			? {
+					TERM: "xterm-256color",
+					COLUMNS: String(NATIVE_CLAUDE_TERMINAL.cols),
+					LINES: String(NATIVE_CLAUDE_TERMINAL.rows),
+				}
+			: {}),
+	};
 }
 
 export function nativeTerminalCommand(stty: string, program: string, args: readonly string[]): string[] {
@@ -151,6 +157,12 @@ export function nativeTerminalCommand(stty: string, program: string, args: reado
 		`${quote(stty)} rows ${rows} cols ${cols} && exec ${[program, ...args].map(quote).join(" ")}`,
 		"/dev/null",
 	];
+}
+
+export function giveNativeSecret(child: ChildProcess, secret: string): void {
+	const pipe = child.stdio[3] as Writable;
+	pipe.on("error", () => undefined);
+	pipe.end(secret);
 }
 
 /** What the namespace of one native process sees: bwrap's arguments and the environment bwrap starts with.
@@ -324,6 +336,7 @@ export async function launchIsolatedNativeProcess(options: {
 	/** A Claude sign-in: `codexHome` is Claude Code's config directory (the vault's helper only). */
 	harness?: "claude-code";
 	claudeRead?: NativeClaudeRead;
+	claudeYearKey?: string;
 	workspaceMount?: string;
 	signal: AbortSignal;
 }): Promise<{
@@ -338,6 +351,8 @@ export async function launchIsolatedNativeProcess(options: {
 	if (process.platform !== "linux" || !process.getuid?.())
 		throw new Error("Native containment requires unprivileged Linux");
 	options.signal.throwIfAborted();
+	if ((options.claudeYearKey !== undefined) !== (options.claudeRead === "message"))
+		throw new Error("Only a Claude message takes a year key");
 	const plan = options.chatGptPlan;
 	const planDirectory = plan && "directory" in plan ? plan.directory : undefined;
 	// The token command (`cat`) runs from the read-only /usr inside the namespace.
@@ -350,7 +365,7 @@ export async function launchIsolatedNativeProcess(options: {
 	])
 		await rootOwnedFile(file);
 	const terminal =
-		options.claudeRead === "screen"
+		options.claudeRead === "screen" || options.claudeRead === "setup"
 			? { script: await rootOwnedProgram("/usr/bin/script"), stty: await rootOwnedProgram("/usr/bin/stty") }
 			: undefined;
 	await privateDirectory(options.scratchRoot);
@@ -388,12 +403,13 @@ export async function launchIsolatedNativeProcess(options: {
 					stdio: ["pipe", "pipe", "pipe"],
 					detached: true,
 				})
-			: spawn("/usr/bin/bwrap", invocation.args, {
+			: (spawn("/usr/bin/bwrap", invocation.args, {
 					cwd: options.scratchRoot,
 					env: invocation.environment,
-					stdio: ["pipe", "pipe", "pipe"],
+					stdio: ["pipe", "pipe", "pipe", ...(options.claudeYearKey === undefined ? [] : ["pipe" as const])],
 					detached: true,
-				});
+				}) as ChildProcessWithoutNullStreams);
+		if (options.claudeYearKey !== undefined) giveNativeSecret(child, options.claudeYearKey);
 		const launched = child;
 		// Killing the namespace's init removes descendants, including processes
 		// that called setsid. The unit's cgroup is a second kill/resource boundary.

@@ -2194,7 +2194,11 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 								try {
 									box = await launcher({
 										scratchRoot: attemptScratchRoot,
-										login: key ? { apiKey: key.apiKey, folder: loginFolder } : { folder: loginFolder },
+										login: key
+											? { apiKey: key.apiKey, folder: loginFolder }
+											: "yearKey" in login
+												? { token: login.yearKey, folder: loginFolder }
+												: { folder: loginFolder },
 										...(meter ? { keyMeter: meter } : {}),
 										channel: boxChannel,
 										sessionId: scope.requestId,

@@ -1,0 +1,261 @@
+set local lock_timeout = '3s';
+
+create table public.qorpera_claude_year_key_settings (
+	singleton boolean primary key default true check (singleton),
+	enabled boolean not null default false,
+	updated_at timestamptz not null default clock_timestamp()
+);
+insert into public.qorpera_claude_year_key_settings default values;
+alter table public.qorpera_claude_year_key_settings enable row level security;
+revoke all on public.qorpera_claude_year_key_settings from public, anon, authenticated, service_role;
+comment on table public.qorpera_claude_year_key_settings is
+	'20261001514000: whether a new Claude sign-in makes a key that lasts a year (Claude Code''s own setup-token) instead of a '
+	'login that is renewed every few hours. Off until an operator turns it on; keys already made go on working when it is off.';
+
+alter table public.qorpera_claude_logins
+	add column valid_until timestamptz,
+	add column end_told_days smallint,
+	add column other_account_at timestamptz,
+	add constraint qorpera_claude_logins_year_key check (valid_until is null or (kind = 'plan' and renewal_token is null)),
+	add constraint qorpera_claude_logins_year_key_only check (valid_until is not null or (end_told_days is null and other_account_at is null));
+create index qorpera_claude_logins_year_keys on public.qorpera_claude_logins(valid_until)
+	where valid_until is not null and status = 'active';
+comment on column public.qorpera_claude_logins.valid_until is
+	'20261001514000: set for a plan login held as a year-long key, and the day it ends. Such a login is never checked, renewed or locked.';
+comment on column public.qorpera_claude_logins.other_account_at is
+	'20261001514000: when the first usage read on a year key did not fit the login it replaced, so it may be of another account.';
+
+alter table public.qorpera_native_provider_login_sessions
+	add column claude_year_key boolean not null default false,
+	add column follows_claude_login_id uuid,
+	add constraint qorpera_login_sessions_claude_year_key check (case when claude_year_key then model_login_kind = 'claude'
+		else follows_claude_login_id is null end);
+
+create function public.qorpera_claude_year_keys_enabled()
+returns boolean language sql stable security definer set search_path = '' as $$
+	select coalesce((select settings.enabled from public.qorpera_claude_year_key_settings as settings), false)
+$$;
+
+create function public.qorpera_ask_claude_year_key(p_profile_id uuid, p_login_id uuid, p_follows_login_id uuid default null)
+returns jsonb language plpgsql security definer set search_path = '' as $$
+begin
+	if auth.role() is distinct from 'authenticated' or auth.uid() is null
+		or not public.qorpera_claude_year_keys_enabled()
+		or not public.qorpera_claude_sign_in_open(p_profile_id, auth.uid())
+		or (p_follows_login_id is not null and not exists (select 1 from public.qorpera_claude_logins as login
+			where login.id = p_follows_login_id and login.owner_user_id = auth.uid() and login.status <> 'revoked'
+				and login.kind = 'plan' and login.principal_id = public.qorpera_company_account_vault(p_profile_id))) then
+		raise exception 'A year-long Claude key is not available here' using errcode = '42501'; end if;
+	update public.qorpera_native_provider_login_sessions as session
+	set claude_year_key = true, follows_claude_login_id = p_follows_login_id
+	where session.id = p_login_id and session.profile_id = p_profile_id and session.requested_by_user_id = auth.uid()
+		and session.model_login_kind = 'claude' and session.status = 'pending' and session.expires_at > statement_timestamp()
+		and (not session.claude_year_key or session.follows_claude_login_id is not distinct from p_follows_login_id);
+	if not found then
+		raise exception 'This Claude sign-in cannot make a year-long key' using errcode = '55000'; end if;
+	return jsonb_build_object('schema', 'qorpera.claude-year-key-asked/v1', 'loginId', p_login_id);
+end $$;
+
+create function public.qorpera_note_claude_year_key_refused(p_login_id uuid, p_began_at timestamptz)
+returns void language plpgsql security definer set search_path = '' as $$
+declare
+	v_login public.qorpera_claude_logins%rowtype;
+	v_now timestamptz := clock_timestamp();
+begin
+	-- WHY: the run's rows are locked already and others take the login first, so a busy login is left to the next refusal.
+	select login.* into v_login from public.qorpera_claude_logins as login
+	where login.id = p_login_id and login.valid_until is not null and login.status = 'active' and login.created_at <= p_began_at
+	for no key update skip locked;
+	if v_login.id is null then return; end if;
+	if v_login.refused_at is null then
+		update public.qorpera_claude_logins set refused_version = version, refused_at = v_now where id = v_login.id;
+	elsif p_began_at >= v_login.refused_at + interval '30 minutes' then
+		update public.qorpera_claude_logins set status = 'needs_sign_in', needs_sign_in_at = v_now, key_id = null,
+			encrypted_envelope = null, envelope_sha256 = null where id = v_login.id;
+	end if;
+end $$;
+
+create function public.qorpera_claude_week(p_usage jsonb)
+returns table (used numeric, resets_at timestamptz) language sql immutable set search_path = '' as $$
+	select (item.reading ->> 'usedPercent')::numeric, (item.reading ->> 'resetAt')::timestamptz
+	from jsonb_array_elements(p_usage -> 'windows') as item(reading) where item.reading ->> 'id' = 'seven_day' limit 1
+$$;
+
+create function public.qorpera_claude_year_key_heard()
+returns trigger language plpgsql security definer set search_path = '' as $$
+declare
+	v_read_at timestamptz := (new.usage ->> 'observedAt')::timestamptz;
+	v_before record;
+	v_now record;
+	v_shift numeric;
+begin
+	if v_read_at > new.refused_at then new.refused_version := null; new.refused_at := null; end if;
+	if (old.usage ->> 'observedAt')::timestamptz < old.created_at and v_read_at >= old.created_at then
+		select * into v_before from public.qorpera_claude_week(old.usage);
+		select * into v_now from public.qorpera_claude_week(new.usage);
+		v_shift := abs(extract(epoch from v_now.resets_at - v_before.resets_at));
+		if least(v_shift % 604800, 604800 - v_shift % 604800) > 3600 or (v_shift <= 3600 and v_now.used < v_before.used - 2) then
+			new.other_account_at := v_read_at; end if;
+	end if;
+	return new;
+end $$;
+create trigger qorpera_claude_logins_year_key_heard before update of usage on public.qorpera_claude_logins
+	for each row when (new.valid_until is not null and old.usage is not null and new.usage is distinct from old.usage)
+	execute function public.qorpera_claude_year_key_heard();
+
+do $$
+declare v_rule text := (select pg_get_constraintdef(oid) from pg_constraint
+	where conrelid = 'public.qorpera_member_notifications'::regclass and conname = 'qorpera_member_notifications_kind');
+begin
+	if v_rule not like '%ARRAY[%' then raise exception '20261001514000: the notice kinds are kept another way'; end if;
+	alter table public.qorpera_member_notifications drop constraint qorpera_member_notifications_kind;
+	execute 'alter table public.qorpera_member_notifications add constraint qorpera_member_notifications_kind '
+		|| replace(v_rule, 'ARRAY[', 'ARRAY[''claude_login_ends''::text, ');
+end $$;
+
+create function public.qorpera_claude_year_key_over()
+returns trigger language plpgsql security definer set search_path = '' as $$
+begin
+	update public.qorpera_member_notifications set acknowledged_at = clock_timestamp()
+	where user_id = new.owner_user_id and kind = 'claude_login_ends' and dedupe_key = 'claude-login-ends:' || new.id::text
+		and acknowledged_at is null;
+	return null;
+end $$;
+create trigger qorpera_claude_logins_year_key_over after update of status on public.qorpera_claude_logins
+	for each row when (old.valid_until is not null and old.status = 'active' and new.status <> 'active')
+	execute function public.qorpera_claude_year_key_over();
+
+create function public.qorpera_tell_claude_year_keys()
+returns void language plpgsql security definer set search_path = '' as $$
+declare
+	v_login public.qorpera_claude_logins%rowtype;
+	v_now timestamptz := statement_timestamp();
+	v_days smallint;
+begin
+	for v_login in select login.* from public.qorpera_claude_logins as login
+		where login.valid_until is not null and login.status = 'active' and (login.valid_until <= v_now
+			or (login.valid_until <= v_now + interval '7 days' and coalesce(login.end_told_days, 30) > 7)
+			or (login.valid_until <= v_now + interval '30 days' and login.end_told_days is null))
+		order by login.valid_until, login.id limit 8 for no key update skip locked
+	loop
+		if v_login.valid_until <= v_now then
+			update public.qorpera_claude_logins set status = 'needs_sign_in', needs_sign_in_at = v_now, key_id = null,
+				encrypted_envelope = null, envelope_sha256 = null where id = v_login.id;
+			continue;
+		end if;
+		v_days := case when v_login.valid_until <= v_now + interval '7 days' then 7 else 30 end;
+		insert into public.qorpera_member_notifications (profile_id, user_id, kind, subject, dedupe_key)
+		select member.profile_id, v_login.owner_user_id, 'claude_login_ends', jsonb_build_object('loginId', v_login.id,
+			'account', v_login.provider_account_email, 'until', v_login.valid_until), 'claude-login-ends:' || v_login.id::text
+		from public.qorpera_profile_members as member
+		where member.user_id = v_login.owner_user_id and member.role in ('owner', 'admin', 'contributor')
+			and public.qorpera_company_account_vault(member.profile_id) = v_login.principal_id
+		on conflict (profile_id, user_id, kind, dedupe_key) where acknowledged_at is null
+		do update set subject = excluded.subject, created_at = clock_timestamp();
+		update public.qorpera_claude_logins set end_told_days = v_days where id = v_login.id;
+	end loop;
+end $$;
+
+do $$
+declare
+	v_patches constant text[][] := array[
+		array['public.qorpera_describe_model_login_sign_in_v2(uuid,text,uuid,text)',
+			$a$	) || case when v_session.model_login_scope = 'account' then jsonb_build_object('scope', 'account')
+		else '{}'::jsonb end;$a$,
+			$b$	) || case when v_session.model_login_scope = 'account' then jsonb_build_object('scope', 'account')
+		else '{}'::jsonb end || case when v_session.claude_year_key then '{"yearKey":true}'::jsonb else '{}'::jsonb end;$b$],
+		array['public.qorpera_complete_claude_login_sign_in(uuid,text,uuid,text,uuid,text,text,text,text,text)',
+			$a$			and lower(btrim(held.provider_account_email)) = lower(nullif(btrim(p_provider_account_email), ''))
+		order by$a$,
+			$b$			and case when v_session.claude_year_key then held.id = v_session.follows_claude_login_id
+				else lower(btrim(held.provider_account_email)) = lower(nullif(btrim(p_provider_account_email), '')) end
+		order by$b$],
+		array['public.qorpera_complete_claude_login_sign_in(uuid,text,uuid,text,uuid,text,text,text,text,text)',
+			$a$		insert into public.qorpera_claude_logins (
+			id, owner_user_id, principal_id, sign_in_session_id, client_connection_id, key_id, encrypted_envelope,
+			envelope_sha256, provider_account_reference, provider_account_email
+		) values ($a$,
+			$b$		-- WHY: Claude Code never says whose account a year key is, so it takes the name of the login its member renewed.
+		if v_session.claude_year_key then
+			p_provider_account_email := (select held.provider_account_email from public.qorpera_claude_logins as held where held.id = v_same);
+		end if;
+		insert into public.qorpera_claude_logins (
+			valid_until, id, owner_user_id, principal_id, sign_in_session_id, client_connection_id, key_id, encrypted_envelope,
+			envelope_sha256, provider_account_reference, provider_account_email
+		) values (case when v_session.claude_year_key then v_session.created_at + interval '365 days' end,$b$],
+		array['public.qorpera_complete_claude_login_sign_in(uuid,text,uuid,text,uuid,text,text,text,text,text)',
+			$a$			and case status when 'active' then lower(provider_account_email)$a$,
+			$b$			and (valid_until is null or p_provider_account_email is not null or id = v_same)
+			and case when v_session.claude_year_key then id = v_same when status = 'active' then lower(provider_account_email)$b$],
+		array['public.qorpera_complete_claude_login_sign_in(uuid,text,uuid,text,uuid,text,text,text,text,text)',
+			$a$				when 'needs_sign_in' then lower(provider_account_email)$a$,
+			$b$				when status = 'needs_sign_in' then lower(provider_account_email)$b$],
+		array['public.qorpera_move_claude_login_work(uuid,uuid)',
+			$a$(old.kind = 'api_key'
+$a$, $b$(old.kind = 'api_key' or next.valid_until is not null
+$b$],
+		array['public.qorpera_move_claude_login_work(uuid,uuid)',
+			$a$resets = v_from.resets,$a$, $b$resets = case when valid_until is null then v_from.resets end,$b$],
+		array['public.qorpera_take_claude_login_renewal(uuid,text,uuid,text)',
+			$a$login.status = 'active' and login.kind = 'plan'$a$,
+			$b$login.status = 'active' and login.kind = 'plan' and login.valid_until is null$b$],
+		array['public.qorpera_take_idle_claude_login_renewal(uuid,text)',
+			$a$login.status = 'active' and login.kind = 'plan'$a$,
+			$b$login.status = 'active' and login.kind = 'plan' and login.valid_until is null$b$],
+		-- WHY: a year key reads its plan only by a small message, and that is sent for a plan's shares, never for a look at a page.
+		array['public.qorpera_begin_claude_login_read(uuid,uuid,uuid,text,boolean,text)',
+			$a$v_usage := p_reset_kind is null and ($a$, $b$v_usage := p_reset_kind is null and v_login.valid_until is null and ($b$],
+		array['public.qorpera_begin_claude_login_read(uuid,uuid,uuid,text,boolean,text)',
+			$a$v_resets := p_reset_kind is null and ($a$, $b$v_resets := p_reset_kind is null and v_login.valid_until is null and ($b$],
+		array['public.qorpera_claude_login_listed(public.qorpera_claude_logins)',
+			$a$		'status', p_login.status,$a$,
+			$b$		'status', case when p_login.valid_until is not null and p_login.refused_at is not null then 'needs_sign_in' else p_login.status end,$b$],
+		array['public.qorpera_claude_login_listed(public.qorpera_claude_logins)',
+			$a$'lastReset', p_login.last_reset, 'kind', p_login.kind)$a$,
+			$b$'lastReset', p_login.last_reset, 'kind', p_login.kind)
+		|| case when p_login.valid_until is null then '{}'::jsonb else jsonb_build_object('validUntil', p_login.valid_until,
+			'otherAccount', coalesce(p_login.other_account_at > statement_timestamp() - interval '7 days', false)) end$b$],
+		array['public.qorpera_list_claude_logins(uuid)',
+			$a$		'logins', public.qorpera_claude_logins_listed(v_user)
+	);$a$,
+			$b$		'logins', public.qorpera_claude_logins_listed(v_user)
+	) || case when public.qorpera_claude_year_keys_enabled() then '{"yearKeys":true}'::jsonb else '{}'::jsonb end;$b$],
+		array['public.qorpera_record_provider_usage_signal(jsonb,text,timestamptz)',
+			$a$		perform public.qorpera_note_model_login_pass_refused(v_lease.credential_capsule_id, v_lease.created_at);$a$,
+			$b$		perform public.qorpera_note_model_login_pass_refused(v_lease.credential_capsule_id, v_lease.created_at);
+		perform public.qorpera_note_claude_year_key_refused((select link.login_id from public.qorpera_claude_login_links as link
+			where link.credential_capsule_id = v_lease.credential_capsule_id), v_lease.created_at);$b$],
+		array['public.qorpera_claude_worker_fall_back(jsonb,text,jsonb)',
+			$a$	perform public.qorpera_assert_wake_work_allowed(v_run.id);$a$,
+			$b$	if p_reason = 'signed_out' then
+		perform public.qorpera_note_claude_year_key_refused(v_worker.claude_login_id, v_run.created_at); end if;
+	perform public.qorpera_assert_wake_work_allowed(v_run.id);$b$],
+		array['public.qorpera_end_unrenewed_claude_logins()',
+			$a$begin
+	for v_due in$a$, $b$begin
+	perform public.qorpera_tell_claude_year_keys();
+	for v_due in$b$]];
+	v_definition text;
+	v_count integer;
+begin
+	for v_i in 1 .. array_length(v_patches, 1) loop
+		v_definition := pg_get_functiondef(v_patches[v_i][1]::regprocedure);
+		v_count := (length(v_definition) - length(replace(v_definition, v_patches[v_i][2], ''))) / length(v_patches[v_i][2]);
+		if v_count <> 1 then
+			raise exception '20261001514000 anchor % found % time(s) in %', v_i, v_count, v_patches[v_i][1]; end if;
+		execute replace(v_definition, v_patches[v_i][2], v_patches[v_i][3]);
+	end loop;
+end $$;
+
+do $$
+declare v_function regprocedure;
+begin
+	foreach v_function in array array[
+		'public.qorpera_claude_year_keys_enabled()', 'public.qorpera_ask_claude_year_key(uuid,uuid,uuid)',
+		'public.qorpera_note_claude_year_key_refused(uuid,timestamptz)', 'public.qorpera_claude_week(jsonb)',
+		'public.qorpera_claude_year_key_heard()', 'public.qorpera_claude_year_key_over()',
+		'public.qorpera_tell_claude_year_keys()']::regprocedure[] loop
+		execute format('revoke all on function %s from public, anon, authenticated, service_role, qorpera_secret_broker', v_function);
+	end loop;
+end $$;
+grant execute on function public.qorpera_ask_claude_year_key(uuid, uuid, uuid) to authenticated;

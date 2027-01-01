@@ -3702,7 +3702,9 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 		const files: Record<string, string> = {};
 		const launch = vi.fn(async (options: ClaudeCodeBoxOptions) => {
 			const folder = ("folder" in options.login && options.login.folder) || "";
-			for (const name of "apiKey" in options.login ? [] : [".credentials.json", ".claude.json"])
+			for (const name of "apiKey" in options.login || "token" in options.login
+				? []
+				: [".credentials.json", ".claude.json"])
 				files[name] = await readFile(join(folder, name), "utf8");
 			const events = input.attempts?.[launch.mock.calls.length - 1] ?? input.events ?? [];
 			let closed!: () => void;
@@ -3911,6 +3913,20 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 			expect((wrong.error as Error).message).toBe("CODING_CLAUDE_TOOLS_WRONG");
 			expect(wrong.reports).toEqual([]);
 		}
+	});
+
+	it("hands coding a year key the same way, as a plan login that is asked for once", async () => {
+		const yearKey = ["sk-ant", "oat01", "y".repeat(95)].join("-");
+		const open = vi.fn(async () => ({ claudeLoginId: randomUUID(), version: 1, yearKey }));
+		const ran = await claudeTurn({ paid: true, open, events: [CLAUDE_INIT, refusedWith(401)] });
+		expect(ran.launch.mock.calls[0]?.[0].login).toEqual({
+			token: yearKey,
+			folder: expect.stringMatching(/claude-login$/),
+		});
+		expect((ran.error as Error).message).toBe("CODING_CLAUDE_SIGNED_OUT");
+		expect(nativeRuntimeFailureMetadata(ran.error)?.usageSignal).toBe("sign_in_refused");
+		expect(ran.reports).toEqual([]);
+		expect(open).toHaveBeenCalledTimes(1);
 	});
 
 	it("pauses a run the key pays for, and puts a helper's work back in its queue without a signal", async () => {

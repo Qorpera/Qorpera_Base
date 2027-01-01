@@ -1236,6 +1236,22 @@ Off for every company until an operator names it. It shows a number and changes 
   answers the same, reckoned at once; a null share takes it away. Refusals: 42501 (not the caller's login, not an editor,
   or not open here), 22023 (not 0 to 100), 23514 (more than `freePercent`, which is in the error's detail).
 
+### A Claude login that lasts a year (20261001514000)
+
+Off until an operator turns it on. A year-long key is a plan login (`kind: 'plan'`) held another way.
+
+- `qorpera_list_claude_logins(p_profile_id)` adds `yearKeys: true` while new ones can be made, and on such a login
+  `validUntil` and `otherAccount` (its first reading did not fit the login it replaced; true for seven days). `status` is
+  `needs_sign_in` from Claude's first refusal. `providerAccountEmail` is null for one that replaced no login: Claude never
+  says whose it is, so name it by `createdAt`.
+- `qorpera_ask_claude_year_key(p_profile_id, p_login_id, p_follows_login_id default null)` right after
+  `qorpera_begin_native_provider_login` and before the vault is asked for the link: the sign-in then makes a year-long key.
+  `p_follows_login_id` is the caller's login it takes the place of, with its name, chats, routines, share and In use. Ask the
+  member to sign in to the same account. Refusals: 42501 (not open, or not the caller's login), 55000 (the sign-in is over, or
+  named another login before).
+- It has no resets, no usage of a single model and no credits, and reading it brings nothing new: its usage follows its work.
+- The notice `claude_login_ends` (`{loginId, account, until}`) comes 30 and 7 days before its end.
+
 ### A member's own Anthropic API key (20260930996000)
 
 Off until a release declares `claudeKeys` beside `claudeEngine`. A key is a Claude login of `kind: 'api_key'`.

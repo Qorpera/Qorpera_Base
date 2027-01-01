@@ -36,6 +36,7 @@ import {
 	claudeUsageFromRateLimitInfo,
 } from "./cloud-claude-login-usage.ts";
 import { CLAUDE_PICTURE_NOTE } from "./cloud-claude-picture-command.ts";
+import type { OpenedClaudeYearKey } from "./cloud-claude-year-key.ts";
 import { cloudHomeRefusalWords } from "./cloud-codex-home.ts";
 import { CloudHomeChannelRefused } from "./cloud-home-channel.ts";
 import type { ModelLoginRunBinding } from "./cloud-model-login-vault.ts";
@@ -692,6 +693,7 @@ export interface ClaudeWorkerLogins {
 	): Promise<
 		| ClaudeWorkerOpenedLogin
 		| OpenedClaudeKey
+		| OpenedClaudeYearKey
 		| { readonly refused: "SIGNED_OUT" | "NOT_OPEN" }
 		| { readonly current: true; readonly version: number }
 	>;
@@ -781,7 +783,7 @@ export class ClaudeWorkerLoginRefresher {
 			this.ended = true;
 			return;
 		}
-		if ("current" in next || "apiKey" in next) return;
+		if (!("files" in next)) return;
 		try {
 			const credentials = next.files.get(".credentials.json");
 			// WHY: a run keeps the Claude login it started on; another login's files never replace its own.
@@ -966,7 +968,11 @@ export async function runClaudeWorker(options: ClaudeWorkerRunOptions): Promise<
 				try {
 					box = await options.launch({
 						scratchRoot: scratchRoot as string,
-						login: key ? { apiKey: key.apiKey, folder } : { folder },
+						login: key
+							? { apiKey: key.apiKey, folder }
+							: "yearKey" in login
+								? { token: login.yearKey, folder }
+								: { folder },
 						...(meter ? { keyMeter: meter } : {}),
 						prompt: resumeSessionId ? CLAUDE_KEY_GO_ON : claudeWorkerPrompt(options.brief),
 						...(resumeSessionId ? { resumeSessionId } : {}),

@@ -198,12 +198,16 @@ export async function runModelLoginHelperMain(environment: NodeJS.ProcessEnv = p
 		scratchParent: temporaryRoot,
 		beforeLaunch,
 	});
+	const claudeReads = claudePath
+		? new ClaudeLoginReader({ claudePath, temporaryRoot, isolation, beforeLaunch })
+		: undefined;
 	const signIns = new CodexSignIns({
 		driver,
 		temporaryRoot,
 		limit: signInLimit,
 		companyLimit: signInCompanyLimit,
 		claude: claudePath !== undefined,
+		...(claudeReads ? { yearKeys: claudeReads } : {}),
 	});
 	if (claudePath)
 		console.error("Model login helper: Claude sign-ins and Claude login checks on (pinned Claude Code).");
@@ -213,12 +217,12 @@ export async function runModelLoginHelperMain(environment: NodeJS.ProcessEnv = p
 		...(vaultToken === undefined ? {} : { vaultToken }),
 		renewer: new CodexLoginRenewer({ codexPath, temporaryRoot, isolation, beforeLaunch }),
 		signIns,
-		...(claudePath
+		...(claudeReads
 			? {
 					claude: {
 						checkClaudeLogin: (files, signal) => checkClaudeLogin({ driver, temporaryRoot }, files, signal),
 					},
-					claudeReads: new ClaudeLoginReader({ claudePath, temporaryRoot, isolation, beforeLaunch }),
+					claudeReads,
 				}
 			: {}),
 	});

@@ -20,6 +20,7 @@ import {
 	type ClaudeResetKind,
 	type ClaudeResetOutcome,
 } from "./cloud-claude-login-usage.ts";
+import { isClaudeYearKey } from "./cloud-claude-year-key.ts";
 import { bearerTokenMatches, readBoundedJsonBody, writeJsonResponse } from "./cloud-http-server-kit.ts";
 import { CODEX_RENEWAL_BUDGET_MS } from "./cloud-model-login-budget.ts";
 import type {
@@ -192,6 +193,7 @@ function signInRequest(value: unknown, schema: string, keys: readonly string[]):
 			(key === "capabilitySha256" && !SHA256.test(text)) ||
 			(key === "expiresAt" && !Number.isFinite(Date.parse(text))) ||
 			(key === "harness" && text !== "claude-code") ||
+			(key === "lasts" && text !== "year") ||
 			(key === "code" && !SIGN_IN_CODE.test(text))
 		)
 			throw new Error("Login helper request is invalid");
@@ -202,6 +204,7 @@ function signInRequest(value: unknown, schema: string, keys: readonly string[]):
 const BINDING_KEYS = ["signInId", "companyId", "computeIdentityId", "capabilitySha256", "expiresAt"] as const;
 /** A Claude sign-in's binding names its harness; a Codex one is unchanged. */
 const CLAUDE_BINDING_KEYS = [...BINDING_KEYS, "harness"] as const;
+const YEAR_KEY_BINDING_KEYS = [...CLAUDE_BINDING_KEYS, "lasts"] as const;
 const SIGN_IN_KEYS = ["signInId", "companyId"] as const;
 const SIGN_IN_CODE_KEYS = ["signInId", "companyId", "code"] as const;
 
@@ -508,6 +511,15 @@ export class ModelLoginHelperService {
 			request.headers["content-type"] === "application/json"
 		)
 			return this.#claude(request, this.#claudeReads, requestSignal);
+		const yearKeyUsage = this.#claudeReads?.readClaudeYearKeyUsage?.bind(this.#claudeReads);
+		if (
+			request.method === "POST" &&
+			request.url === "/v1/claude/year-key-usage" &&
+			yearKeyUsage &&
+			client === "vault" &&
+			request.headers["content-type"] === "application/json"
+		)
+			return this.#yearKeyUsage(request, yearKeyUsage, requestSignal);
 		if (
 			request.method !== "POST" ||
 			!(request.url === "/v1/renew" || (signIns && signInRoutes.includes(request.url ?? ""))) ||
@@ -524,9 +536,11 @@ export class ModelLoginHelperService {
 						? signInRequest(
 								body,
 								"qorpera.model-login-sign-in-request/v1",
-								body && typeof body === "object" && Object.hasOwn(body, "harness")
-									? CLAUDE_BINDING_KEYS
-									: BINDING_KEYS,
+								body && typeof body === "object" && Object.hasOwn(body, "lasts")
+									? YEAR_KEY_BINDING_KEYS
+									: body && typeof body === "object" && Object.hasOwn(body, "harness")
+										? CLAUDE_BINDING_KEYS
+										: BINDING_KEYS,
 							)
 						: request.url === "/v1/sign-in/completed"
 							? signInRequest(body, "qorpera.model-login-sign-in-list/v1", ["companyId"])
@@ -555,6 +569,7 @@ export class ModelLoginHelperService {
 								capabilitySha256: input.capabilitySha256 as string,
 								expiresAt: input.expiresAt as string,
 								...(input.harness === "claude-code" ? { harness: "claude-code" as const } : {}),
+								...(input.lasts === "year" ? { lasts: "year" as const } : {}),
 							};
 							// Another client's sign-in: refused, as a binding of another company is.
 							if (!this.#owns(binding.signInId, client)) throw new Error("Sign-in belongs to another client");
@@ -684,6 +699,44 @@ export class ModelLoginHelperService {
 		}
 	}
 
+	async #yearKeyUsage(
+		request: IncomingMessage,
+		read: NonNullable<ClaudeLoginReads["readClaudeYearKeyUsage"]>,
+		requestSignal: AbortSignal,
+	): Promise<{ status: number; body: Record<string, unknown> }> {
+		let yearKey: string;
+		try {
+			const input = (await readBody(request)) as Record<string, unknown> | null;
+			if (
+				!input ||
+				Object.keys(input).sort().join() !== "schema,yearKey" ||
+				input.schema !== "qorpera.claude-year-key-usage-request/v1" ||
+				!isClaudeYearKey(input.yearKey)
+			)
+				throw new Error("Login helper request is invalid");
+			yearKey = input.yearKey;
+		} catch {
+			return { status: 400, body: { schema: "qorpera.model-login-helper-error/v1", error: "invalid" } };
+		}
+		const answer = (usage: ClaudeLoginUsage | null) => ({
+			status: 200,
+			body: { schema: "qorpera.claude-year-key-usage/v1", usage } as Record<string, unknown>,
+		});
+		if (this.#claudeRunning >= CLAUDE_READ_LIMIT || this.#running >= this.#concurrency) return answer(null);
+		this.#claudeRunning += 1;
+		this.#running += 1;
+		try {
+			return answer(
+				await withAbortScopes([requestSignal], (signal) => read(yearKey, signal), CLAUDE_READ_ANSWER_MS),
+			);
+		} catch {
+			return answer(null);
+		} finally {
+			this.#claudeRunning -= 1;
+			this.#running -= 1;
+		}
+	}
+
 	async #claude(
 		request: IncomingMessage,
 		reads: ClaudeLoginReads,
@@ -786,6 +839,23 @@ export class ModelLoginHelperClient
 				)
 					throw new Error("Login helper answer is invalid");
 				return { usage: claudeUsage(input.usage), resets: claudeResets(input.resets) };
+			},
+			AbortSignal.any([signal, AbortSignal.timeout(CLAUDE_READ_CLIENT_WAIT_MS)]),
+		);
+	}
+
+	readClaudeYearKeyUsage(yearKey: string, signal: AbortSignal): Promise<ClaudeLoginUsage | null> {
+		return this.#post(
+			"/v1/claude/year-key-usage",
+			{ schema: "qorpera.claude-year-key-usage-request/v1", yearKey },
+			(value) => {
+				const input = value as Record<string, unknown> | null;
+				if (
+					input?.schema !== "qorpera.claude-year-key-usage/v1" ||
+					Object.keys(input).sort().join() !== "schema,usage"
+				)
+					throw new Error("Login helper answer is invalid");
+				return claudeUsage(input.usage);
 			},
 			AbortSignal.any([signal, AbortSignal.timeout(CLAUDE_READ_CLIENT_WAIT_MS)]),
 		);

@@ -9,10 +9,10 @@ export interface RpcCatalogEntry {
 }
 
 export const RPC_CATALOG_META = {
-	migrationCount: 1034,
-	lastMigration: "20261001507000_a_refused_login_sends_a_mail.sql",
-	migrationsSha256: "7fb93d14c7fa38e50a3adafa3136fe3d1de4d85d3f35310e447c48dd3cf9671b",
-	rpcCount: 3463,
+	migrationCount: 1035,
+	lastMigration: "20261001514000_a_claude_login_for_a_year.sql",
+	migrationsSha256: "2f26917f94202d512169be0fcbec06e2c1a3f57916a8706af5591ce9e9fa7d06",
+	rpcCount: 3470,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -130,6 +130,7 @@ export const RPC_CATALOG = {
 	qorpera_ask_busy_coding_sessions: { overloads: [{ r: ["p_environment_id","p_limit"], o: [] }], roles: [] },
 	qorpera_ask_busy_company_machines: { overloads: [{ r: ["p_environment_id","p_limit"], o: [] }], roles: [] },
 	qorpera_ask_busy_office_shells: { overloads: [{ r: ["p_environment_id","p_limit"], o: [] }], roles: [] },
+	qorpera_ask_claude_year_key: { overloads: [{ r: ["p_profile_id","p_login_id"], o: ["p_follows_login_id"] }], roles: ["authenticated"] },
 	qorpera_ask_surface_publish: { overloads: [{ r: ["p_surface_id","p_user_id"], o: [] }], roles: ["authenticated","service_role"] },
 	qorpera_ask_works_for: { overloads: [{ r: ["p_profile_id","p_staff_agent_id","p_to_user_id"], o: [] }], roles: ["authenticated","service_role"] },
 	qorpera_assert_agent_default_delegation: { overloads: [{ r: ["p_profile_id","p_staff_agent_id"], o: [] }], roles: [] },
@@ -424,6 +425,7 @@ export const RPC_CATALOG = {
 	qorpera_claude_sign_in_open: { overloads: [{ r: ["p_profile_id","p_user_id"], o: [] }], roles: [] },
 	qorpera_claude_turn_refused_until: { overloads: [{ r: ["p_worker"], o: [] }], roles: [] },
 	qorpera_claude_usage_valid: { overloads: [{ r: ["p_usage"], o: [] }], roles: [] },
+	qorpera_claude_week: { overloads: [{ r: ["p_usage"], o: [] }], roles: [] },
 	qorpera_claude_worker_active_count: { overloads: [{ r: ["p_owner_user_id"], o: ["p_exclude_worker_id"] }], roles: [] },
 	qorpera_claude_worker_default_login: { overloads: [{ r: ["p_profile_id","p_staff_agent_id","p_run_id","p_member_user_id"], o: [] }], roles: [] },
 	qorpera_claude_worker_fall_back: { overloads: [{ r: ["p_binding","p_reason","p_changed"], o: [] }], roles: ["service_role"] },
@@ -449,6 +451,9 @@ export const RPC_CATALOG = {
 	qorpera_claude_worker_run_facts: { overloads: [{ r: ["p_binding"], o: [] }], roles: ["service_role"] },
 	qorpera_claude_worker_shares: { overloads: [{ r: ["p_machine","p_staff_agent_id","p_member_user_id","p_run_id"], o: [] }], roles: [] },
 	qorpera_claude_worker_waits: { overloads: [{ r: ["p_worker"], o: [] }], roles: [] },
+	qorpera_claude_year_key_heard: { overloads: [{ r: [], o: [] }], roles: [] },
+	qorpera_claude_year_key_over: { overloads: [{ r: [], o: [] }], roles: [] },
+	qorpera_claude_year_keys_enabled: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_cleanup_member_chat_image_staging: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_clear_abandoned_runner_artifacts: { overloads: [{ r: [], o: [] }], roles: ["anon","authenticated","service_role"] },
 	qorpera_clear_claude_notice: { overloads: [{ r: ["p_profile_id","p_key"], o: [] }], roles: [] },
@@ -2233,6 +2238,7 @@ export const RPC_CATALOG = {
 	qorpera_node_update_sha: { overloads: [{ r: ["p_value"], o: [] }], roles: [] },
 	qorpera_normalize_mail_block_sender: { overloads: [{ r: ["p_raw"], o: [] }], roles: [] },
 	qorpera_note_claude_key_opened: { overloads: [{ r: ["p_binding","p_opened"], o: [] }], roles: [] },
+	qorpera_note_claude_year_key_refused: { overloads: [{ r: ["p_login_id","p_began_at"], o: [] }], roles: [] },
 	qorpera_note_login_outcome: { overloads: [{ r: ["p_run_id","p_status"], o: [] }], roles: [] },
 	qorpera_note_model_login_pass_refused: { overloads: [{ r: ["p_capsule_id","p_since"], o: [] }], roles: [] },
 	qorpera_note_native_account_reading: { overloads: [{ r: ["p_connection_id","p_connection_version","p_identity","p_usage"], o: [] }], roles: [] },
@@ -3359,6 +3365,7 @@ export const RPC_CATALOG = {
 	qorpera_tell_automation_owner: { overloads: [{ r: ["p_automation_id","p_stopped","p_since"], o: [] }], roles: [] },
 	qorpera_tell_claude_key_owner: { overloads: [{ r: ["p_login_id"], o: [] }], roles: [] },
 	qorpera_tell_claude_owner: { overloads: [{ r: ["p_profile_id","p_user_id","p_key","p_subject"], o: ["p_since"] }], roles: [] },
+	qorpera_tell_claude_year_keys: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_terminalize_native_provider_lease: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_terminalize_runner_attempt: { overloads: [{ r: ["p_job_id","p_terminal_status","p_reason"], o: ["p_allow_pristine_retry"] }], roles: ["service_role"] },
 	qorpera_terminalize_runner_attempt_before_native_start: { overloads: [{ r: ["p_job_id","p_terminal_status","p_reason"], o: ["p_allow_pristine_retry"] }], roles: [] },
