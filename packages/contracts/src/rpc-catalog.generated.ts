@@ -9,10 +9,10 @@ export interface RpcCatalogEntry {
 }
 
 export const RPC_CATALOG_META = {
-	migrationCount: 1043,
-	lastMigration: "20261001524100_agent_threads_hold.sql",
-	migrationsSha256: "486e9efc51ce2fd8363711060bf2a2d901884b9738678bb281d700b7c0a71ab2",
-	rpcCount: 3640,
+	migrationCount: 1044,
+	lastMigration: "20261001524600_a_word_to_every_thread.sql",
+	migrationsSha256: "d91a5da594b15b4e6b7bd7a3326c6abf279cf0f4e853f4f41b6da57f53ab7d26",
+	rpcCount: 3648,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -2504,6 +2504,7 @@ export const RPC_CATALOG = {
 	qorpera_read_session_events: { overloads: [{ r: ["p_session_id"], o: ["p_after_sequence","p_limit"] }], roles: ["authenticated"] },
 	qorpera_read_session_events_profile_scope: { overloads: [{ r: ["p_session_id"], o: ["p_after_sequence","p_limit"] }], roles: [] },
 	qorpera_read_session_events_tail: { overloads: [{ r: ["p_session_id"], o: ["p_before_sequence","p_limit"] }], roles: ["authenticated"] },
+	qorpera_read_standing_words: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: ["authenticated"] },
 	qorpera_read_swarm_diagnostics: { overloads: [{ r: ["p_company_id"], o: ["p_days"] }], roles: ["authenticated"] },
 	qorpera_read_thread: { overloads: [{ r: ["p_thread_id"], o: ["p_before","p_limit"] }], roles: ["authenticated"] },
 	qorpera_read_threads: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: ["authenticated"] },
@@ -2969,6 +2970,7 @@ export const RPC_CATALOG = {
 	qorpera_runtime_wake_policy_internal: { overloads: [{ r: ["p_run_id"], o: [] }], roles: [] },
 	qorpera_same_words: { overloads: [{ r: ["p_one","p_other"], o: [] }], roles: [] },
 	qorpera_save_review_rule: { overloads: [{ r: ["p_profile_id","p_rule_id","p_scope","p_when","p_outcome"], o: [] }], roles: ["authenticated"] },
+	qorpera_say_to_threads: { overloads: [{ r: ["p_profile_id","p_client_id","p_says"], o: [] }], roles: ["authenticated"] },
 	qorpera_schedule_code_checkout_prune: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_schedule_cron_run_log_cleanup: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_schedule_data_snapshot_prune: { overloads: [{ r: [], o: [] }], roles: [] },
@@ -3417,6 +3419,7 @@ export const RPC_CATALOG = {
 	qorpera_take_agent_code_imports: { overloads: [{ r: ["p_run"], o: [] }], roles: [] },
 	qorpera_take_agent_computer_stopped: { overloads: [{ r: ["p_run"], o: [] }], roles: [] },
 	qorpera_take_agent_machine_stopped: { overloads: [{ r: ["p_run"], o: [] }], roles: [] },
+	qorpera_take_back_standing_word: { overloads: [{ r: ["p_word_id"], o: [] }], roles: ["authenticated"] },
 	qorpera_take_chatgpt_plan_revocation: { overloads: [{ r: ["p_broker_authority_id","p_broker_capability_sha256"], o: [] }], roles: [] },
 	qorpera_take_claude_key_check: { overloads: [{ r: ["p_principal_id","p_capability_sha256"], o: [] }], roles: [] },
 	qorpera_take_claude_login_renewal: { overloads: [{ r: ["p_principal_id","p_capability_sha256","p_claude_login_id","p_purpose"], o: [] }], roles: [] },
@@ -3498,6 +3501,11 @@ export const RPC_CATALOG = {
 	qorpera_thread_since: { overloads: [{ r: ["p_thread"], o: [] }], roles: [] },
 	qorpera_thread_speaker: { overloads: [{ r: ["p_entry"], o: [] }], roles: [] },
 	qorpera_thread_speaks: { overloads: [{ r: ["p_thread","p_entry"], o: [] }], roles: [] },
+	qorpera_thread_standing: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: [] },
+	qorpera_thread_standing_heard: { overloads: [{ r: ["p_word"], o: [] }], roles: [] },
+	qorpera_thread_standing_may: { overloads: [{ r: ["p_profile_id","p_user_id"], o: [] }], roles: [] },
+	qorpera_thread_standing_row: { overloads: [{ r: ["p_word"], o: [] }], roles: [] },
+	qorpera_thread_standing_told: { overloads: [{ r: ["p_word","p_user_id","p_name","p_says"], o: [] }], roles: [] },
 	qorpera_thread_summary: { overloads: [{ r: ["p_thread","p_user_id"], o: [] }], roles: [] },
 	qorpera_thread_surfaces: { overloads: [{ r: ["p_thread"], o: [] }], roles: [] },
 	qorpera_thread_tells: { overloads: [{ r: ["p_binding","p_key","p_number","p_says"], o: [] }], roles: ["service_role"] },

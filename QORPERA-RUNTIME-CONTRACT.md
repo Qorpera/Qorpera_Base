@@ -3089,6 +3089,9 @@ company until an operator sets `threads_from`. The shapes and the promises of ev
 4. **A person comes first.** A person's words begin a round without waiting for a place, a rest or the nightly care,
    also in a thread that was taken back: there it may answer, and hands nothing in until a person changes its goal or starts it again.
    A word starts one round. One that a round left unheard is told again in the rounds that come anyway.
+   **A word to everybody** (`20261001524600`) reaches every thread that lives as a line of that person, and wakes none. It stands in the picture of every later round
+   and of every thread started after it, with who said it and when, until a person takes it back, which every thread is told as well. Words that go against each other
+   are shown as they were said, the newest last.
 5. **A hand-in is a change like any other**: recorded, tried by a stranger, and live only on a member's yes, whatever the thing
    allows. What goes wrong with it, a stranger who could not do it, a build, a clash or a no, is a word in the thread, and the thread mends it.
    Nothing else is set to work on it, and the Co-Founder is not woken. What a member refused or took back stays so: work that still holds it is refused.
