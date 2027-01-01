@@ -323,6 +323,20 @@ describe("company notices member read", () => {
 		f.fetch.mockResolvedValueOnce(Response.json([waits({ routineId: id(71), claude: "off", title: 7 }, 100)]));
 		await expect(f.client.listNotifications()).rejects.toThrow("invalid response");
 	});
+	it("reads until when a Claude login works, with or without its account", async () => {
+		const f = setup();
+		const ends = (account: string | null, n: number) => ({
+			...full,
+			notification_id: id(n),
+			kind: "claude_login_ends",
+			subject: { loginId: id(74), account, until: timestamp },
+		});
+		f.fetch.mockResolvedValueOnce(Response.json([ends("member@example.com", 100), ends(null, 101)]));
+		expect((await f.client.listNotifications()).map((item) => item.subject)).toEqual([
+			{ schema: "claude-login-ends", account: "member@example.com", until: timestamp },
+			{ schema: "claude-login-ends", account: null, until: timestamp },
+		]);
+	});
 	it("reads that a key waits, and which routine a key paid for", async () => {
 		const f = setup();
 		const held = (subject: Record<string, unknown>, n: number) => ({

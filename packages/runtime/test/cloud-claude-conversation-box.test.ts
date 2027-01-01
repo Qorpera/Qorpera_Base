@@ -89,7 +89,7 @@ it("hands a key over on a descriptor alone, with few retries and what is left as
 		relayPath: "/run/box/relay.sock",
 		mcpSocketPath: "/run/box/mcp.sock",
 		loginFolder: "/run/login",
-		keyOnDescriptor: true,
+		onDescriptor: "key",
 		spending: { maxRetries: 2, maxBudgetUsd: 1.25 },
 		model: "claude-opus-5-6",
 		effort: "high",

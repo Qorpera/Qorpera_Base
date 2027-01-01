@@ -18,6 +18,11 @@ import {
 	claudeLoginSealFiles,
 } from "./cloud-claude-login-vault.ts";
 import {
+	CLAUDE_YEAR_KEY_FOR_RUN_SCHEMA,
+	type OpenedClaudeYearKey,
+	parseClaudeYearKeyForRun,
+} from "./cloud-claude-year-key.ts";
+import {
 	CODING_VALUE_CAPTURE_REQUEST_SCHEMA,
 	CODING_VALUE_PREPARE_REQUEST_SCHEMA,
 	type CodingValueCaptureAnswer,
@@ -2066,6 +2071,7 @@ export async function openClaudeLoginForRun(
 > {
 	const opened = await openClaudeCredentialForRun(options, binding, signal, knownVersion);
 	if ("apiKey" in opened) throw new Error("Claude login is an API key, which this caller does not take");
+	if ("yearKey" in opened) throw new Error("Claude login is a year key, which this caller does not take");
 	return opened;
 }
 
@@ -2077,6 +2083,7 @@ export async function openClaudeCredentialForRun(
 ): Promise<
 	| OpenedClaudeLogin
 	| OpenedClaudeKey
+	| OpenedClaudeYearKey
 	| { readonly refused: "SIGNED_OUT" | "NOT_OPEN" }
 	| { readonly current: true; readonly claudeLoginId: string; readonly version: number }
 > {
@@ -2098,6 +2105,7 @@ export async function openClaudeCredentialForRun(
 		"Claude login",
 	);
 	if (answer.schema === CLAUDE_KEY_FOR_RUN_SCHEMA) return parseClaudeKeyForRun(answer);
+	if (answer.schema === CLAUDE_YEAR_KEY_FOR_RUN_SCHEMA) return parseClaudeYearKeyForRun(answer);
 	if (answer.schema !== "qorpera.claude-login-files-for-run/v1") throw new Error("Claude login is invalid");
 	if (answer.state === "refused") {
 		exact(answer, ["schema", "state", "reason"], "Claude login");
