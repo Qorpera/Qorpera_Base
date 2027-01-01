@@ -10,6 +10,16 @@ begin
 		raise exception '20261001538000_a_threads_letters is already applied' using errcode = '55000'; end if;
 end $$;
 
+-- WHY: the run that used up a thread's review may also write the same person by itself. Each call has a review of its own, and that one tells whose letter it is.
+create or replace function public.qorpera_letter_review(p_mail public.qorpera_company_mail_outbox)
+returns public.qorpera_action_reviews language sql stable security definer set search_path = '' as $$
+	select review from public.qorpera_action_reviews as review
+	where review.profile_id = p_mail.profile_id and review.tool_name = 'send_mail' and p_mail.run_id is not null
+		and (review.run_id = p_mail.run_id and review.call_id = p_mail.call_id or review.consumed_run_id = p_mail.run_id and review.consumed_at <= p_mail.created_at
+			and lower(btrim(public.qorpera_letter_call(review) ->> 'subject')) = lower(btrim(p_mail.subject)) and public.qorpera_mail_call_recipients(review.action ->> 'arguments') @> p_mail.recipients_to)
+	order by review.run_id = p_mail.run_id and review.call_id = p_mail.call_id desc, review.consumed_at desc nulls last, review.created_at desc limit 1
+$$;
+
 create function public.qorpera_thread_mails(p_thread public.qorpera_threads)
 returns table (mail_id uuid, words_by text) language sql stable security definer set search_path = '' as $$
 	with run as materialized (

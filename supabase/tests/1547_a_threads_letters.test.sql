@@ -12,7 +12,7 @@ create function pg_temp.tl_pressed(p_review uuid, p_run uuid, p_to text, p_subje
 declare v_mail constant uuid := extensions.gen_random_uuid(); v_environment constant uuid := (select environment_id from public.qorpera_company_cofounders where profile_id = pg_temp.clp_company());
 begin
 	set local session_replication_role = replica;
-	update public.qorpera_action_reviews set answer = 'allow_once', answered_at = clock_timestamp(), consumed_at = clock_timestamp(), consumed_run_id = p_run where id = p_review;
+	update public.qorpera_action_reviews set answer = 'allow_once', answered_at = clock_timestamp(), answered_by_user_id = pg_temp.cis_dana(), consumed_at = clock_timestamp(), consumed_run_id = p_run where id = p_review;
 	insert into public.qorpera_company_mail_outbox(id, profile_id, environment_id, mailbox_id, run_id, call_id, staff_agent_id, from_name, recipients_to, subject, body, status, created_at, thread)
 	select v_mail, pg_temp.clp_company(), v_environment, mailbox.id, p_run, 'call ' || v_mail, pg_temp.cis_agent(), 'Co-Founder at Bikes', array[p_to], p_subject, 'We come on Wednesday.', p_status, clock_timestamp(), repeat('t', 43)
 	from public.qorpera_company_mailboxes as mailbox where mailbox.profile_id = pg_temp.clp_company() and mailbox.removed_at is null order by mailbox.created_at limit 1;
@@ -59,7 +59,8 @@ begin
 	perform pg_temp.tl_is('2: also when it is out', pg_temp.tl_list(), 'ann@example.com "Your flat tyre" sent');
 	perform pg_temp.tl_is('2: and no other thread''s', pg_temp.tl_list(2), 'none');
 	perform pg_temp.base_assert(pg_temp.tr_calls(v_binding, 'qorpera_thread_turn') #> '{sentLetters,0}' @> '{"to":["ann@example.com"],"subject":"Your flat tyre","state":"sent"}', '2: the thread reads it in its turn');
-	insert into public.qorpera_company_mail_outbox select (jsonb_populate_record(mail, jsonb_build_object('id', extensions.gen_random_uuid(), 'call_id', 'its own', 'recipients_to', array['bo@example.com'], 'subject', 'Our own matter'))).* from public.qorpera_company_mail_outbox as mail where mail.id = v_mail;
+	insert into public.qorpera_company_mail_outbox select (jsonb_populate_record(mail, jsonb_build_object('id', extensions.gen_random_uuid(), 'call_id', 'its own ' || other.place, 'recipients_to', array[other.receiver], 'subject', other.subject, 'created_at', mail.created_at + other.later))).*
+	from public.qorpera_company_mail_outbox as mail, (values (1, 'bo@example.com', 'Your flat tyre', interval '1 second'), (2, 'ann@example.com', 'Our own matter', interval '1 second'), (3, 'ann@example.com', 'Your flat tyre', interval '-1 hour')) as other(place, receiver, subject, later) where mail.id = v_mail;
 	perform pg_temp.tl_is('3: what that agent writes for itself is not the thread''s', pg_temp.tl_list(), 'ann@example.com "Your flat tyre" sent');
 	perform pg_temp.tl_answered('ann@example.com');
 	perform pg_temp.tl_is('4: an answer to it moves the thread it was written for, and no other', pg_temp.tl_moved(1) || pg_temp.tl_moved(2), '{letter}{}');
@@ -80,6 +81,44 @@ begin
 	update public.qorpera_company_mail_outbox set status = 'sent' where id = v_mail;
 	perform pg_temp.tl_answered('cy@example.com');
 	perform pg_temp.tl_is('6: an answer to it moves the thread too', pg_temp.tl_moved(1) || pg_temp.tl_moved(2), '{letter}{}');
+end $$;
+rollback to savepoint tl_ready;
+
+create function pg_temp.tl_by_itself(p_run uuid, p_to text) returns uuid language plpgsql as $$
+declare v_mail constant uuid := pg_temp.tl_pressed(null, p_run, p_to);
+begin
+	perform pg_temp.lw_asks('by itself ' || v_mail, p_to, jsonb_build_object('run_id', p_run, 'call_id', 'own:' || v_mail, 'decision', 'allow', 'approver_scope', null, 'card_session_id', null, 'reason', 'They asked us to write.', 'built_in', 'none'));
+	set local session_replication_role = replica;
+	update public.qorpera_company_mail_outbox set call_id = 'own:' || v_mail where id = v_mail;
+	set local session_replication_role = origin;
+	return v_mail;
+end $$;
+create function pg_temp.tl_why(p_mail uuid) returns text language sql as $$
+	select letter.value #>> '{why,kind}' || ' ' || coalesce((select thread.number::text from public.qorpera_threads as thread where thread.id::text = letter.value ->> 'threadId'), 'nobody''s') from jsonb_array_elements(pg_temp.lw_letters() -> 'letters') as letter(value) where letter.value ->> 'letterId' = p_mail::text
+$$;
+do $$
+declare v_binding jsonb := pg_temp.tl_begins(); v_first boolean; v_run uuid; v_own uuid; v_threads uuid; v_to text;
+begin
+	foreach v_first in array array[true, false] loop
+		v_run := extensions.gen_random_uuid(); v_to := case when v_first then 'hal@example.com' else 'ida@example.com' end;
+		if v_first then v_own := pg_temp.tl_by_itself(v_run, v_to); end if;
+		v_threads := pg_temp.tl_pressed(pg_temp.lw_asks('e' || v_first, v_to), v_run, v_to);
+		if not v_first then v_own := pg_temp.tl_by_itself(v_run, v_to); end if;
+		perform pg_temp.tl_is('10: the same words to the same person from one run, ' || case when v_first then 'its own first' else 'the thread''s first' end || ': only the thread''s is the thread''s',
+			(select string_agg(case own.mail_id when v_threads then 'the thread''s' when v_own then 'its own' end, ', ') from public.qorpera_thread_mails(pg_temp.tr_thread()) as own where own.mail_id in (v_own, v_threads)), 'the thread''s');
+		perform pg_temp.tl_is('10: and the page gives each its own reason', (pg_temp.tl_why(v_threads) like 'yes %') || ' ' || (pg_temp.tl_why(v_own) like 'yes %'), 'true false');
+		perform pg_temp.tl_is('10: and stands once in the list', (select count(*)::text from jsonb_array_elements(public.qorpera_thread_sent_letters(pg_temp.tr_thread(), 8)) as letter(value) where letter.value #>> '{to,0}' = v_to), '1');
+		set local session_replication_role = replica;
+		update public.qorpera_company_mail_outbox set status = 'cancelled' where id = v_threads;
+		set local session_replication_role = origin;
+		perform pg_temp.tl_answered(v_to);
+		perform pg_temp.tl_is('10: an answer to what the other wrote for itself moves no thread', pg_temp.tl_moved(1), '{}');
+		set local session_replication_role = replica;
+		update public.qorpera_company_mail_outbox set status = 'sent' where id = v_threads;
+		set local session_replication_role = origin;
+		perform pg_temp.tl_is('10: one to the thread''s does', pg_temp.tl_moved(1), '{letter}');
+		delete from public.qorpera_mail_received where from_address = v_to;
+	end loop;
 end $$;
 rollback to savepoint tl_ready;
 
