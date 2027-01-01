@@ -148,7 +148,8 @@ declare v_surface public.qorpera_surfaces%rowtype; v_focus uuid := public.qorper
 	v_next public.qorpera_surface_previews%rowtype;
 begin
 	select * into v_surface from public.qorpera_surfaces where id = p_preview.surface_id;
-	if v_surface.status is distinct from 'active' or v_focus is null then return null; end if;
+	if v_surface.status is distinct from 'active' or v_focus is null or public.qorpera_company_deleting(v_surface.profile_id)
+		or public.qorpera_company_coding_at_zero(v_surface.profile_id, clock_timestamp()) then return null; end if;
 	select coalesce(array_agg(change.id order by change.created_at, change.seq, change.id), '{}'::uuid[]) into v_rest
 	from public.qorpera_surface_changes as change
 	where change.id = any(p_preview.selected_change_ids) and change.status in ('staged', 'conflicted')
@@ -517,7 +518,7 @@ begin
 		order by handback.created_at desc, handback.id desc limit 1;
 		select change.id into v_change from public.qorpera_surface_changes as change
 		where change.session_id = v_session.id and change.status = 'staged' order by change.seq desc, change.id desc limit 1;
-		if v_told.id is null or v_change is null or v_told.kind <> 'verify' or v_told.followup !~ 'Fix the preview before finishing\.'
+		if v_told.id is null or v_told.created_at < clock_timestamp() - interval '14 days' or v_change is null or v_told.kind <> 'verify' or v_told.followup !~ 'Fix the preview before finishing\.'
 			or v_told.followup ~ v_not_its_own or (v_session.state = 'failed') <> (v_told.state = 'capped')
 			or exists (select 1 from public.qorpera_surface_session_messages as message where message.session_id = v_session.id
 				and message.author_kind = 'member' and message.created_at > v_told.created_at)
@@ -532,15 +533,10 @@ begin
 			set state = 'stale', fix_number = least(fix_number, 3), delivered_at = null, updated_at = v_now
 			where session_id = v_session.id and kind = 'verify' and state in ('delivered', 'capped')
 				and followup ~ 'Fix the preview before finishing\.' and followup !~ v_not_its_own;
-			insert into public.qorpera_surface_build_handbacks(
-				profile_id, surface_id, session_id, kind, state, fix_number, followup, queued_at, prior_state)
-			values (v_session.profile_id, v_session.surface_id, v_session.id, 'verify', 'queued', 1,
+			insert into public.qorpera_surface_session_messages(profile_id, session_id, author_kind, author_label, body)
+			values (v_session.profile_id, v_session.id, 'agent', 'Qorpera',
 				'The preview failed because of other waiting work, not because of yours. Your work is judged by itself now. Check it once more, '
-				|| 'report that with coding_report_progress and finish with coding_finish. If you still need an answer to something else, ask again.',
-				v_now, 'failed');
-			insert into public.qorpera_surface_session_messages(profile_id, session_id, author_kind, body)
-			values (v_session.profile_id, v_session.id, 'system',
-				'The preview failed because of other waiting work. This work is judged by itself now and goes on.');
+				|| 'report that with coding_report_progress and finish with coding_finish. If you still need an answer to something else, ask again.');
 			update public.qorpera_surface_escalations set resolved_at = v_now
 			where session_id = v_session.id and resolved_at is null and reason in ('needs_input', 'failed', 'verification_failed');
 			update public.qorpera_surface_sessions

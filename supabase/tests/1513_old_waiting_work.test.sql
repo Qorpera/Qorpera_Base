@@ -235,6 +235,10 @@ begin
 	v_row := pg_temp.old_ends(pg_temp.old_building(), 'failed', E'PREVIEW_BUILD_NO_HOURS\nNo hours left.');
 	perform pg_temp.old_says(v_row.status = 'failed' and public.qorpera_surface_checks_failure(pg_temp.cis_session(v_new)) is null,
 		'9: no computer hours is nothing it can mend', v_row);
+	perform pg_temp.old_frame(v_dana, v_both);
+	v_row := pg_temp.old_ends(pg_temp.old_building(), 'failed', E'PREVIEW_BUILD_NO_HOURS\nNo hours left.');
+	perform pg_temp.old_says(v_row.stand_in_id is null and not exists (select 1 from public.qorpera_surface_previews where status = 'composing'),
+		'9: and then nothing else is built either', v_row);
 	perform pg_temp.cis_member(v_dana, format('select public.qorpera_select_surface_track_preview(%L, %L, null, ''/'')', pg_temp.cis('shop'), v_new));
 	perform pg_temp.old_ends(pg_temp.old_building(), 'failed', 'Surface preview build failed');
 	perform pg_temp.old_says(public.qorpera_surface_checks_failure(pg_temp.cis_session(v_new)) is null, '9: nor is a fault of the platform', null::text);
@@ -278,7 +282,7 @@ begin
 
 	insert into public.qorpera_surface_session_messages(profile_id, session_id, author_kind, body)
 	values (pg_temp.clp_company(), v_new, 'agent', 'Try once more.');
-	foreach v_case in array array['member', 'own', 'asks', 'discarded', 'checks'] loop
+	foreach v_case in array array['member', 'own', 'asks', 'long ago', 'discarded', 'checks'] loop
 		begin
 			if v_case = 'member' then
 				insert into public.qorpera_surface_session_messages(profile_id, session_id, author_kind, body)
@@ -287,6 +291,8 @@ begin
 				update public.qorpera_surface_build_handbacks set followup = E'Fix the preview before finishing. PREVIEW_BUILD_FAILED\nBroke.';
 			elsif v_case = 'asks' then
 				delete from public.qorpera_surface_build_handbacks;
+			elsif v_case = 'long ago' then
+				update public.qorpera_surface_build_handbacks set created_at = created_at - interval '15 days';
 			elsif v_case = 'discarded' then
 				update public.qorpera_surface_changes set status = 'discarded' where session_id = v_new;
 			else
@@ -302,6 +308,8 @@ begin
 	perform pg_temp.old_says(public.qorpera_surface_finish_again() = 1 and public.qorpera_surface_finish_again() = 0, '12: it goes on, once', null::text);
 	perform pg_temp.old_says((pg_temp.cis_session(v_new)).state = 'queued' and (pg_temp.cis_session(v_new)).question is null
 		and (select status = 'cancelled' from public.qorpera_wake_occurrences where id = v_wake), '12: and nobody is asked any more', pg_temp.cis_session(v_new));
+	perform pg_temp.old_says(not exists (select 1 from public.qorpera_surface_build_handbacks where state = 'queued'),
+		'12: with words that do not go stale while the plan that pays is used up', null::text);
 	perform pg_temp.old_says((select selected_change_ids = pg_temp.old_ids(v_old, v_new) and status = 'composing' from public.qorpera_surface_previews),
 		'12: its preview is made', (select to_jsonb(p) from public.qorpera_surface_previews as p));
 	v_turn := pg_temp.cis_turn(v_new);
