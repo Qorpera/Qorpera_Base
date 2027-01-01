@@ -70,8 +70,8 @@ create function pg_temp.yk_asks(p_expected boolean, p_step text) returns uuid la
 declare v jsonb; v_capability text := encode(extensions.gen_random_bytes(32), 'hex');
 begin
 	delete from public.qorpera_native_account_refresh_requests where plan_reading;
-	update public.qorpera_plan_readings set last_read_at = clock_timestamp() - interval '56 minutes',
-		read_at = clock_timestamp() - interval '56 minutes' where login_id = pg_temp.lim('year')::uuid;
+	update public.qorpera_plan_readings set last_read_at = last_read_at - interval '56 minutes',
+		read_at = read_at - interval '56 minutes' where login_id = pg_temp.lim('year')::uuid;
 	v := pg_temp.yk_call('qorpera_begin_plan_reading', quote_literal(v_capability));
 	perform pg_temp.base_assert((v -> 'request' <> 'null') = p_expected, p_step || ': ' || v::text);
 	perform pg_temp.lim_keep('capability', v_capability);
@@ -252,7 +252,7 @@ declare v_login uuid := pg_temp.lim('year')::uuid; v_request uuid; v_binding jso
 	v_reset timestamptz := ((pg_temp.lim_login(v_login)).usage #>> '{windows,0,resetAt}')::timestamptz;
 begin
 	insert into public.qorpera_fill_places_companies(profile_id) values (pg_temp.clp_company());
-	update public.qorpera_plan_readings set last_read_at = clock_timestamp() - interval '9 hours', read_at = clock_timestamp() - interval '9 hours'
+	update public.qorpera_plan_readings set last_read_at = last_read_at - interval '9 hours', read_at = read_at - interval '9 hours'
 	where login_id = v_login;
 	update public.qorpera_claude_logins set usage = pg_temp.yk_week(40, v_reset, clock_timestamp() - interval '9 hours') where id = v_login;
 	delete from public.qorpera_plan_rooms;
