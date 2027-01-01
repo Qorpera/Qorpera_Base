@@ -147,6 +147,19 @@ describe("what must be true", () => {
 		expect(stranger).toContain("A form that writes only to the thing's own server on this machine you do send");
 	});
 
+	it("tells a stranger that a missing key is no fault of the work, and no yes to what it hid", () => {
+		const stranger = strangerBrief(
+			{ kind: "stranger", says: "A visitor sees the way.", shownWhen: "Open it: a map.", commitSha: "c".repeat(40) },
+			"Website",
+		);
+		expect(stranger).toContain("You start it without any of the company's keys.");
+		expect(stranger).toContain("that is no fault of the work and no reason for a no: try everything else");
+		expect(stranger).toContain(
+			'whatever "You would see it like this" describes and the missing key kept from you, you have not seen, and then it is `failed`',
+		);
+		expect(stranger).toContain('begins "Could not try without a key:"');
+	});
+
 	it("asks a website with a mailbox for a form that sends, and for a sentence that stops before it", () => {
 		const brief = buildSurfaceTurnBrief({
 			...session,
