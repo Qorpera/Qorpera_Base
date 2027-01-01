@@ -9,11 +9,12 @@ end $$;
 
 alter table public.qorpera_thread_rounds add column cut_by_us boolean not null default false;
 
--- WHY: read from what the run itself recorded and not from the turn, whose words an agent can shape. Only its last code counts, for names an agent chose may stand before it.
+-- WHY: read from what the run itself recorded and not from the turn, whose words an agent can shape. Only its last code counts, for names an agent chose may stand before it,
+-- and after it stands at most the one sentence that qorpera_terminalize_runner_attempt_before_native_start adds to a run that had begun.
 create function public.qorpera_thread_cut_by_us(p_occurrence_id uuid)
 returns boolean language sql stable security definer set search_path = '' as $$
 	select exists (select 1 from public.qorpera_wake_occurrences as wake join public.qorpera_runner_jobs as job on job.run_id = wake.run_id
-		where wake.id = p_occurrence_id and job.status = 'failed' and job.last_error ~ '\[code=([A-Z0-9_]+:)?THREAD_CUT_OFF\]\s*$')
+		where wake.id = p_occurrence_id and job.status = 'failed' and job.last_error ~ '\[code=([A-Z0-9_]+:)?THREAD_CUT_OFF\](; durable attempt output requires review)?\s*$')
 $$;
 
 create function public.qorpera_thread_cut_in_a_row(p_thread_id uuid)
