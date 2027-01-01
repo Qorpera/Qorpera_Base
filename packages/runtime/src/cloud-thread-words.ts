@@ -1,4 +1,11 @@
-import type { ThreadAgreement, ThreadHandInBrief, ThreadSecretNotReleased, ThreadWord } from "@qorpera/contracts";
+import type {
+	ThreadAgreement,
+	ThreadHandInBrief,
+	ThreadSecretNotReleased,
+	ThreadSentLetter,
+	ThreadSentLetterState,
+	ThreadWord,
+} from "@qorpera/contracts";
 import { CLOUD_AGENT_VISION_PATH } from "./cloud-agent-head.ts";
 import type { ThreadTurnRead } from "./cloud-thread-calls.ts";
 
@@ -545,12 +552,46 @@ function wishLine(turn: ThreadTurnRead, wish: ThreadTurnRead["wishes"][number], 
 	return `- Wish ${wish.wish}, ${thing}, ${oneLine(wish.by)}, ${threadTime(wish.at)}: ${inQuotes(cut)}${rest} ${wishStands(wish)}`;
 }
 
-const SENT_TITLE = "Letters you have sent";
+const SENT_TITLE = "Letters that went out for you, or wait to";
+
+const LETTER_STANDS: Readonly<Record<Exclude<ThreadSentLetterState, "maybe_sent" | "not_sent">, string>> = {
+	waits: "It waits for a yes here and has not gone out. Do not write it again; a new letter about something new is fine.",
+	allowed: "It has its yes and has not gone out yet. Do not write it again; a new letter about something new is fine.",
+	on_its_way: "It is on its way.",
+	sent: "It went out.",
+};
+
+// WHY: a failed letter of a member is theirs to send again. Nobody is asked about one the thread sent itself, so nobody else would write it.
+function letterStands({ state, wordsBy, resend }: ThreadSentLetter): string | undefined {
+	if (state === "maybe_sent") {
+		const unknown = "Nobody knows whether it arrived.";
+		if (resend === "left")
+			return `${unknown} Somebody here has left it at that: do not write it again, and tell nobody that they have heard of it, or that they have not.`;
+		if (resend === "waits" || wordsBy)
+			return `${unknown} What becomes of it is for somebody here to say: do not write it again, and tell nobody that they have heard of it, or that they have not.`;
+		return `${unknown} Do not write it again: ask with \`ask_member\` whether somebody here can find out.`;
+	}
+	if (state === "not_sent") {
+		const unheard = "It did not go out, so they have heard nothing of it.";
+		if (resend === "left") return `${unheard} Somebody here has left it at that: do not write it again.`;
+		if (resend === "waits")
+			return `${unheard} It waits for somebody here to send it again or to leave it: do not write it yourself.`;
+		if (wordsBy) return `${unheard} What becomes of it is for somebody here to say: do not write it yourself.`;
+		return `${unheard} Nobody here sends it again for you.`;
+	}
+	return state && LETTER_STANDS[state];
+}
 
 function sent(turn: ThreadTurnRead): string[] {
-	return turn.sentLetters.map(
-		({ at, to, subject }) => `- ${threadTime(at)}, to ${to.map(oneLine).join(", ")}: ${inQuotes(subject)}`,
-	);
+	return turn.sentLetters.map((letter) => {
+		const { at, to, subject, wordsBy } = letter;
+		const stands = letterStands(letter);
+		return [
+			`- ${threadTime(at)}, to ${to.map(oneLine).join(", ")}: ${inQuotes(subject)}`,
+			...(wordsBy ? [`${oneLine(wordsBy)} changed its words.`] : []),
+			...(stands ? [stands] : []),
+		].join(" ");
+	});
 }
 
 function lately(turn: ThreadTurnRead): string[] {

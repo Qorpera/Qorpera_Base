@@ -239,6 +239,21 @@ describe("the secrets of its things", () => {
 });
 
 describe("a turn with more in it than this runtime knows", () => {
+	it("has its letters with how each stands, and is refused with a state nobody knows", async () => {
+		const [letter] = exampleTurn.sentLetters;
+		const turn = (more: object) => ({ turn: { sentLetters: [{ ...letter!, ...more }] } as never, remembers: false });
+		const f = await threadTurnFixture(turn({ state: "not_sent", wordsBy: "Dana", resend: "left" }));
+		expect((await f.run()).error).toBeUndefined();
+		expect(f.claudes[0]?.heard[0]).toContain(
+			"Dana changed its words. It did not go out, so they have heard nothing of it. Somebody here has left it at that",
+		);
+		for (const more of [{ state: "lost" }, { state: "not_sent", resend: "later" }]) {
+			const unknown = await threadTurnFixture(turn(more));
+			expect((await unknown.run()).error).toBeDefined();
+			expect(unknown.claudes).toHaveLength(0);
+		}
+	});
+
 	it("is read all the same, with what the preview of a hand-in runs without", async () => {
 		const [handIn] = exampleTurn.handIns;
 		const [word] = exampleTurn.words;

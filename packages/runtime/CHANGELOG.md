@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- A thread reads how each of its letters stands (`cloud-thread-words.ts`): waiting for a yes, allowed, on its way, out, perhaps out, or not out, and who changed its words. One that waits or may be out it is told not to write again.
 - A thread reads beside an open hand-in which company database its preview does not read, because nobody has named it for agents (`previewWithoutDatabase`; `cloud-thread-calls.ts`, `cloud-thread-words.ts`).
 - A thread reads beside each open hand-in which secrets its preview runs without, because nobody has released them for agents (`previewWithout`; `cloud-thread-calls.ts`, `cloud-thread-words.ts`).
 - The stranger who tries a hand-in knows that it starts the work without the company's keys, and that a missing key is no fault of the work (`cloud-to-prove.ts`). For the hand-in of a thread it may leave out a part that only a key of that thing kept from it (`untried`, status `skipped`), when everything else works. Work of ordinary sessions is `failed` in that case, as before.
