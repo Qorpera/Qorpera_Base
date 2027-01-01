@@ -169,6 +169,20 @@ export interface ThreadWord {
 	readonly handInId: string | null;
 }
 
+export const THREAD_WISH_ANSWERS = ["met", "not_met", "unseen"] as const;
+export type ThreadWishAnswer = (typeof THREAD_WISH_ANSWERS)[number];
+
+export interface ThreadWish {
+	readonly wish: number;
+	readonly by: string;
+	readonly at: string;
+	readonly says: string;
+	readonly done: boolean | null;
+	readonly did: string | null;
+	readonly met: ThreadWishAnswer | null;
+	readonly saw: string | null;
+}
+
 export const THREAD_SETTLED_STATES = ["landed", "undone", "dropped"] as const satisfies readonly ThreadHandInState[];
 
 export interface ThreadSettled {
@@ -421,6 +435,7 @@ export interface ThreadHandIn {
 	readonly summary: string;
 	readonly says: string;
 	readonly holds: readonly ThreadHeld[];
+	readonly wishes: readonly ThreadWish[];
 	readonly tried: { readonly worked: boolean; readonly saw: string } | null;
 	readonly mayDecide: boolean;
 	readonly askedAt: string;

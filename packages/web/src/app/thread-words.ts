@@ -7,6 +7,7 @@ import type {
 	ThreadPage,
 	ThreadSummary,
 	ThreadWait,
+	ThreadWish,
 } from "@qorpera/contracts";
 import { presentationLocale, t } from "../ui/preferences.ts";
 import { clockWords, whenWords } from "./company-words.ts";
@@ -457,6 +458,34 @@ export function madeAfter(
 		.filter((entry) => entry.kind === "said" && entry.from.kind === "member" && !ASKS_BACK.test(entry.says))
 		.at(-1);
 	return ask && about.some((entry) => entry.kind === "handed_in" && entry.seq > ask.seq) ? ask : undefined;
+}
+
+export function wishAnswer({ done, did, met, saw }: ThreadWish): { readonly answer: string; readonly good: boolean } {
+	const ends = (says: string) => (/[.!?]$/.test(says) ? says : `${says}.`);
+	if (done === false)
+		return { answer: did ? t("It was not done: {why}", { why: ends(did) }) : t("It was not done."), good: false };
+	if (met === "met")
+		return {
+			answer: saw
+				? t("Another agent has looked: {saw}", { saw: ends(saw) })
+				: t("Another agent has looked, and it is so."),
+			good: true,
+		};
+	if (met === "unseen")
+		return {
+			answer: saw
+				? t("It can not be seen from outside: {saw}", { saw: ends(saw) })
+				: t("It can not be seen from outside."),
+			good: false,
+		};
+	if (met === "not_met")
+		return { answer: saw ? ends(saw) : t("Another agent has looked, and it is not so."), good: false };
+	return {
+		answer: did
+			? t("The agent says: {did} Nobody has looked whether it is so.", { did: ends(did) })
+			: t("Nobody has looked whether it is so."),
+		good: false,
+	};
 }
 
 export function togetherWith(pieces: readonly YesPiece[]): string | undefined {

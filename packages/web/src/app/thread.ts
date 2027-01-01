@@ -87,8 +87,12 @@ export interface AskedYes {
 	readonly asked?: string;
 	readonly old?: string;
 	readonly since?: string;
+	readonly wishes?: readonly { readonly wish: string; readonly answer: string; readonly good: boolean }[];
 	readonly hold?: string;
-	askForChange?(says: string): void;
+	askForChange?(says: string): Promise<boolean>;
+	readonly version?: string;
+	seeNewer?(): void;
+	answering?(begun: boolean): void;
 }
 
 export interface StandsCard {

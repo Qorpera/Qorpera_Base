@@ -272,3 +272,4 @@ a.company-thing:focus-visible { outline: 2px solid var(--ring); outline-offset: 
 .company-each .letter summary { display: grid; cursor: pointer; }
 .company-each .letter summary::after { margin: 0; }
 .company-each .letter { color: var(--text); }
+.company-each .letter summary:focus-visible { outline: none; border-radius: 10px; }

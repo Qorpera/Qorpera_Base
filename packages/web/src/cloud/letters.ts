@@ -17,7 +17,7 @@ export interface Letter {
 	readonly at: string;
 	readonly to: readonly string[];
 	readonly cc: readonly string[];
-	readonly subject: string;
+	readonly subject: string | null;
 	readonly text: string | null;
 	readonly by: string;
 	readonly threadId: string | null;
@@ -44,7 +44,7 @@ export function parseLetters(value: unknown): Letters {
 				at: timestamp(letter.at, "letter"),
 				to: each(letter.to, "letter", (address) => words(address, "letter")),
 				cc: each(letter.cc, "letter", (address) => words(address, "letter")),
-				subject: spoken(letter.subject),
+				subject: letter.subject === null ? null : spoken(letter.subject),
 				text: letter.text === null ? null : spoken(letter.text),
 				by: spoken(letter.by),
 				threadId: maybeUuid(letter.threadId, "letter"),

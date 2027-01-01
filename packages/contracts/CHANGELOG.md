@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- `wishes` on `ThreadHandIn` (`ThreadWish`, `THREAD_WISH_ANSWERS`, `threads.ts`): what people asked for on the card, each with what the agent says it did and what a stranger saw. Empty until the migration that fills it.
 - `whyCode` on `ThreadSummary` (`threads.ts`, migration `20261001524200`): the reason a thread stands for, as a code. A thread that gives its goal back counts in `needsYou` for whoever pays for it.
 - `waits` on `ThreadSummary` and `saw` and `at` on each of a hand-in's `holds` (`threads.ts`, migration `20261001524200`): what waits for a yes and since when, and everything one yes covers, with what was seen of each. `headSha` and `saw` are null where nobody tried it by itself.
 - `SURFACE_SESSION_ORIGIN_KINDS` (`surfaces.ts`) knows `thread`: the session of what an agent thread hands in. Nothing writes it yet; a page that is open already reads it once the database does.

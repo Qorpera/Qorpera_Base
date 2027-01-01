@@ -45,6 +45,15 @@ begin
 	v_letter := pg_temp.lt_reads(pg_temp.cis_dana(), v_mine) #> '{letters,0}';
 	perform pg_temp.base_assert(v_letter ->> 'state' = 'sent' and jsonb_array_length(v_letter -> 'answers') = 1 and v_letter #>> '{answers,0,fromAddress}' = 'kim@example.com' and v_letter #>> '{answers,0,text}' = 'Ten is fine.',
 		'with the answer, and not the letter that came before it: ' || v_letter::text);
+	set local session_replication_role = replica;
+	insert into public.qorpera_company_mail_outbox select (jsonb_populate_record(null::public.qorpera_company_mail_outbox, to_jsonb(v_mail) || jsonb_build_object('id', extensions.gen_random_uuid(), 'call_id', 'later', 'status', 'sent',
+		'thread', repeat('a', 43), 'subject', 'One more thing', 'created_at', received.received_at - interval '1 millisecond', 'settled_at', received.received_at))).*
+	from public.qorpera_mail_received as received where received.received_at > v_mail.created_at limit 1;
+	set local session_replication_role = origin;
+	v := pg_temp.lt_reads(pg_temp.cis_dana(), v_mine) -> 'letters';
+	perform pg_temp.base_assert((select jsonb_object_agg(letter.value ->> 'subject', jsonb_array_length(letter.value -> 'answers')) from jsonb_array_elements(v) as letter(value)) = '{"One more thing":1,"A time for your bike":0}',
+		'an answer belongs to the newest letter before it, and only there: ' || v::text);
+	delete from public.qorpera_company_mail_outbox where subject = 'One more thing';
 	perform pg_temp.base_assert(pg_temp.lt_reads(pg_temp.cis_dana(), 'p_hours => 24') -> 'letters' = jsonb_build_array(v_letter), 'the last day of the company has the same letter: ' || (pg_temp.lt_reads(pg_temp.cis_dana(), 'p_hours => 24'))::text);
 	set local session_replication_role = replica;
 	update public.qorpera_mail_received set account = '{"service":"bank"}' where received_at > v_mail.created_at;
@@ -60,6 +69,9 @@ begin
 	set local session_replication_role = origin;
 	v_letter := pg_temp.lt_reads(pg_temp.cis_dana(), v_mine) #> '{letters,0}';
 	perform pg_temp.base_assert(v_letter @> '{"state":"waits","to":["new@example.com"],"subject":"Do you repair bikes?","text":"May I ask you something?"}' and v_letter -> 'answerIn' = 'null', 'what it wants to send can be read before it is sent: ' || v_letter::text);
+	update public.qorpera_action_reviews set action = jsonb_build_object('title', 'Send an email', 'arguments', '{"to":["new@example.com"],"body":"?"}') where call_id = 'm2';
+	v_letter := pg_temp.lt_reads(pg_temp.cis_dana(), v_mine) #> '{letters,0}';
+	perform pg_temp.base_assert(v_letter ->> 'state' = 'waits' and v_letter -> 'subject' = 'null' and v_letter -> 'text' = 'null', 'one that cannot be read says so, and is not an empty one: ' || v_letter::text);
 	update public.qorpera_action_reviews set answer = 'deny', answered_at = clock_timestamp(), answered_by_user_id = pg_temp.cis_dana() where call_id = 'm2';
 	perform pg_temp.base_assert(jsonb_array_length(pg_temp.lt_reads(pg_temp.cis_dana(), v_mine) -> 'letters') = 1, 'and is gone once somebody said no');
 	set local session_replication_role = replica;

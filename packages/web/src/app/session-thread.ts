@@ -3,6 +3,7 @@ import type { SessionPageFacts } from "../cloud/session-page.ts";
 import { h } from "../ui/dom.ts";
 import { t } from "../ui/preferences.ts";
 import { type AnswerRefused, answerRefused } from "./answer-refused.ts";
+import { Answering } from "./answering.ts";
 import type { CompanyController } from "./company.ts";
 import { clockWords } from "./company-words.ts";
 import { thingHash } from "./router.ts";
@@ -46,6 +47,7 @@ export class SessionThread implements ThreadSource {
 	#readFor = "";
 	#reading = false;
 	readonly #pictureFrom = new Map<string, number>();
+	readonly #answering = new Answering(() => this.#changed());
 	#refused: (AnswerRefused & { readonly key: string }) | undefined;
 	#answered: { readonly yes: boolean; readonly at: string; readonly card: AskedYes } | undefined;
 	#timer: ReturnType<typeof setInterval> | undefined;
@@ -203,7 +205,10 @@ export class SessionThread implements ThreadSource {
 				...(this.#failed ? { problem: t("This conversation could not be read. Trying again.") } : {}),
 			};
 		const sentence = sentenceWords(page, now);
-		const yes = this.#receipt(page, now) ?? this.#yes(page, session, choice);
+		const receipt = this.#receipt(page, now);
+		const asked = receipt ?? this.#yes(page, session, choice);
+		const open = (session?.changes ?? []).filter(isOpenChange).map((change) => [change.id, change.headSha]);
+		const yes = this.#answering.shown(asked ? [{ version: JSON.stringify(open), ask: asked }] : []);
 		const found = this.#found(page);
 		const surface = this.#store.state.surfaces.find((item) => item.id === page.surfaceId);
 		const view = this.#view(page, session, surface, choice !== undefined);
@@ -215,9 +220,9 @@ export class SessionThread implements ThreadSource {
 					? { tone: "needs", says: t("Pick one of {count}", { count: choice.variantSessionIds.length }) }
 					: sessionState(page, session, names, now, this.#host.canWrite()),
 			started: startedWords(page, names, now),
-			...(sentence && !yes && !found ? { sentence } : {}),
+			...(sentence && !yes.length && !found ? { sentence } : {}),
 			...(found ? { found } : {}),
-			yes: yes ? [yes] : [],
+			yes,
 			things: page.made.length
 				? [
 						{
