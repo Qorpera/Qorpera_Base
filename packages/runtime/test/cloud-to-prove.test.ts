@@ -287,7 +287,7 @@ describe("what must be true", () => {
 		const brief = (more: Record<string, unknown>) =>
 			buildSurfaceTurnBrief({ ...session, toProve: parseToProveTurn({ ...turn, ...more }) });
 		expect(brief({ doubted: "in under a minute" })).toContain(
-			'Somebody doubted this part of it: "in under a minute". Look at that part by itself',
+			'Somebody doubted this part, of it or of an earlier wording: "in under a minute". If the sentence above claims it, look at that part by itself, and say in your summary what you saw of it. If it does not, that part is no reason for a no.',
 		);
 		expect(brief({ doubted: null })).not.toContain("doubted");
 	});
