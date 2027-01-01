@@ -6,7 +6,7 @@
 .rail-surface-item { display: grid; grid-template-columns: minmax(0, 1fr); }
 .rail-dragging .rail-surface-loose.is-empty { min-height: 24px; }
 .frame:not(.rail-compact) .rail.has-surface-rail .rail-surface-loose:not(.is-empty) { padding-top: 6px; }
-.rail-compact .rail-agents-hub { display: none; }
+.rail-compact .rail-agents-hub:not(.rail-interfaces), .rail-compact .rail-interfaces > .rail-agents-head { display: none; }
 .rail-compact .rail-surfaces { justify-items: center; gap: 4px; }
 .rail-compact .rail-surface-group { justify-items: center; width: 100%; }
 .rail-compact .rail-surface-title,

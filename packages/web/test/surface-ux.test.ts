@@ -23,7 +23,7 @@ import {
 } from "../src/app/surfaces-store.ts";
 import { HubController } from "../src/app/views/hub.ts";
 import { renderNewCompany } from "../src/app/views/new-company.ts";
-import { renderRail } from "../src/app/views/shell.ts";
+import { openNewInterface, renderRail } from "../src/app/views/shell.ts";
 import { SITE_DOOR_READY, SITE_DOOR_SHOWN } from "../src/app/views/site-view.ts";
 import { CrewFigures, crewLook, sessionCrew } from "../src/app/views/surface-crew.ts";
 import { IDENTITY_TOKENS_CSS_MESSAGE, SurfaceDoorStage } from "../src/app/views/surface-door.ts";
@@ -1201,7 +1201,7 @@ describe("unified agents, the retired Members surface, and Thetaband orchestrati
 			});
 		draw("surface", "website");
 
-		const hub = container.querySelector<HTMLElement>(".rail-agents-hub");
+		const hub = container.querySelector<HTMLElement>(".rail-agents-hub:not(.rail-interfaces)");
 		expect(hub).not.toBeNull();
 		expect(hub?.querySelector(".rail-legacy-migrate")).toBeNull();
 		expect(hub?.querySelector(".rail-agents-legacy")).toBeNull();
@@ -1261,12 +1261,8 @@ describe("unified agents, the retired Members surface, and Thetaband orchestrati
 		dialog.showModal ??= function (this: HTMLDialogElement) {
 			this.open = true;
 		};
-		const add = container.querySelector<HTMLAnchorElement>(".rail-add")!;
-		expect(add.getAttribute("aria-label")).toBe("New surface");
-		const click = new MouseEvent("click", { bubbles: true, cancelable: true });
-		add.dispatchEvent(click);
-		expect(click.defaultPrevented).toBe(true);
-		expect(document.querySelector(".context-menu")).toBeNull();
+		expect(container.querySelector<HTMLAnchorElement>(".rail-add")!.hidden).toBe(true);
+		openNewInterface(company);
 		expect(document.querySelector(".surface-create-sheet")).not.toBeNull();
 
 		auth.dispose();

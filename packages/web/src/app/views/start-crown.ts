@@ -48,7 +48,7 @@ export function landStartCrown(): void {
 	const flying = figure;
 	const began = performance.now();
 	const look = () => {
-		const target = document.querySelector<HTMLElement>(".cofounder-stand .figure");
+		const target = document.querySelector<HTMLElement>(":is(.cofounder-stand, .session-home) .figure");
 		const to = target?.getBoundingClientRect();
 		if (!target || !to || to.width === 0) {
 			if (performance.now() - began < TARGET_WAIT_MS) requestAnimationFrame(look);

@@ -5,12 +5,7 @@ import type { PresenceMember } from "../src/cloud/presence.ts";
 const profileId = "20000000-0000-4000-8000-000000000001";
 const names: PlaceNames = {
 	surface: (slug) => (slug === "website" ? { slug: "website", title: "Website" } : undefined),
-	agent: (id) =>
-		id === "bo"
-			? { id: "Bo", name: "Bo", home: false }
-			: id === "kaya"
-				? { id: "kaya", name: "Kaya", home: true }
-				: undefined,
+	agent: (id) => (id === "bo" ? { id: "Bo", name: "Bo" } : id === "kaya" ? { id: "kaya", name: "Kaya" } : undefined),
 	room: (id) => (id === "r1" ? { sessionId: "s1", title: "Launch" } : undefined),
 	page: (name) => (name === "mailbox" ? "Mailbox" : undefined),
 };
@@ -31,7 +26,10 @@ describe("where a teammate is", () => {
 			label: "With Bo",
 			href: `#/c/${profileId}/staff/Bo`,
 		});
-		expect(placeTarget(profileId, "agent:kaya", names)).toEqual({ label: "With Kaya", href: `#/c/${profileId}` });
+		expect(placeTarget(profileId, "agent:kaya", names)).toEqual({
+			label: "With Kaya",
+			href: `#/c/${profileId}/staff/kaya`,
+		});
 		expect(placeTarget(profileId, "room:r1", names)).toEqual({
 			label: "In Launch",
 			href: `#/c/${profileId}/chat/s1`,
