@@ -4,6 +4,10 @@ import { cloudActionEffect } from "../src/cloud-action-review.ts";
 import type { CloudToolContext } from "../src/cloud-native-tool-boundary.ts";
 import { CloudRuntimeObservability } from "../src/cloud-runtime-observability.ts";
 import {
+	isSurfaceCompletionWakeReason,
+	SURFACE_COMPLETION_WAKE_PROTOCOL,
+} from "../src/cloud-surface-completion-wake.ts";
+import {
 	buildSurfaceCriticPrompt,
 	cloudSurfaceReviewTools,
 	createGeminiSurfaceCriticEvaluator,
@@ -357,5 +361,14 @@ describe("cloud-surface-verifier", () => {
 		});
 		expect(verdict).toEqual({ verdict: "revise", feedback: "Add CTA link" });
 		expect(mockFetch).toHaveBeenCalledTimes(1);
+	});
+
+	it("tells the agent of work nobody tried what to do with it, and never to call it tested", () => {
+		expect(isSurfaceCompletionWakeReason("untried_ready")).toBe(true);
+		const [, words] = SURFACE_COMPLETION_WAKE_PROTOCOL.split("On untried_ready:");
+		expect(words).toMatch(/^ nobody has tried the staged change/);
+		expect(words!.split("On verified_ready:")[0]).toMatch(
+			/Never present it as tested\. Steer that session .*a stranger tries it, or, .*tell the member plainly that it is untried/,
+		);
 	});
 });

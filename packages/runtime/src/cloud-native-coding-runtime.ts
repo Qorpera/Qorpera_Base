@@ -67,6 +67,7 @@ import {
 } from "./cloud-control-errors.ts";
 import type { CloudCompanyDataDoor } from "./cloud-data-tools.ts";
 import { type CloudFolderSearch, cloudFolderSearchTool } from "./cloud-folder-search-tool.ts";
+import { createMakersVerdict, FINDING_INSTRUCTIONS, VERDICT_FIELD } from "./cloud-found-false.ts";
 import type { GeminiRunMeter, GeminiToolSessionUsage, GeminiUsageReceipt } from "./cloud-gemini-tool-session.ts";
 import type { CloudCodingChannel } from "./cloud-home-channel-client.ts";
 import { cloudMissionBoardTools } from "./cloud-mission-tools.ts";
@@ -915,9 +916,17 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 			throw new Error("CODING_TURN_SCOPE_DIFFERS");
 		const isSurfaceWorkspace = isSurfaceWorkspaceKind(initial.workspaceKind);
 		const surfaceSession = context.surfaceSession;
-		const stranger = surfaceSession?.toProve?.kind === "stranger";
+		const looksAt = surfaceSession?.toProve?.kind === "finding";
+		const stranger = looksAt || surfaceSession?.toProve?.kind === "stranger";
+		const strangerInstructions = looksAt ? FINDING_INSTRUCTIONS : STRANGER_INSTRUCTIONS;
 		let strangerAnswered = false;
 		let owesSentence = surfaceSession?.toProve?.kind === "write";
+		const verdict = surfaceSession?.writeVerdict
+			? createMakersVerdict(
+					surfaceSession.toProve?.kind === "found" ? surfaceSession.toProve : undefined,
+					surfaceSession.writeVerdict,
+				)
+			: undefined;
 		if (isSurfaceWorkspace && !surfaceSession) throw new Error("CODING_SURFACE_SESSION_REQUIRED");
 		if (!isSurfaceWorkspace && surfaceSession && !surfaceSession.recordChange)
 			throw new Error("CODING_SURFACE_RECORD_CHANGE_REQUIRED");
@@ -1213,6 +1222,7 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 								maxLength: 300,
 								description: "Its path from the top of the repository, such as docs/changes/new-price.png.",
 							},
+							...((verdict ? { toProve: VERDICT_FIELD } : {}) as Record<string, JsonValue>),
 						},
 						required: ["operationKey", "summary", "headSha"],
 						additionalProperties: false,
@@ -1221,8 +1231,17 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 						const input = codingObject(value, "Invalid coding submission");
 						if (
 							Object.keys(input).some(
-								(key) => !["operationKey", "summary", "headSha", "notice", "picture"].includes(key),
+								(key) =>
+									![
+										"operationKey",
+										"summary",
+										"headSha",
+										"notice",
+										"picture",
+										...(verdict ? ["toProve"] : []),
+									].includes(key),
 							) ||
+							(input.toProve !== undefined && input.toProve !== "shown" && input.toProve !== "false") ||
 							typeof input.operationKey !== "string" ||
 							!OPERATION_KEY.test(input.operationKey) ||
 							typeof input.summary !== "string" ||
@@ -1258,6 +1277,7 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 							headSha: input.headSha,
 							...(notice === undefined ? {} : { notice }),
 							...(picture === undefined ? {} : { picture }),
+							...(input.toProve === undefined ? {} : { toProve: input.toProve }),
 						};
 					},
 					refused(content) {
@@ -1270,7 +1290,7 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 						}
 					},
 					execute: async (value, toolContext) => {
-						const input = finish.parseArguments(value) as Record<string, JsonValue>;
+						const { toProve, ...input } = finish.parseArguments(value) as Record<string, JsonValue>;
 						if (
 							!toolContext.identity ||
 							cloudToolJsonText(toolContext.identity) !== cloudToolJsonText(initial.identity)
@@ -1279,6 +1299,15 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 						if (stranger && !strangerAnswered) throw new CloudToolRefusal(STRANGER_NOT_REPORTED);
 						if (owesSentence && initial.coding.baseSha && input.headSha !== initial.coding.baseSha)
 							throw new CloudToolRefusal(SENTENCE_FIRST);
+						await verdict?.beforeFinish(
+							{
+								head: input.headSha,
+								base: typeof initial.coding.baseSha === "string" ? initial.coding.baseSha : null,
+								handedIn: surfaceSession?.branchHeadSha,
+							},
+							toProve,
+							toolContext.signal,
+						);
 						if (finishPreflight) {
 							const feedback = await finishPreflight(input, toolContext);
 							if (feedback !== null) {
@@ -1345,7 +1374,7 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 		const instructionParts = preparedSurface
 			? [preparedSurface.instructions]
 			: stranger
-				? [STRANGER_INSTRUCTIONS, ...(turn.machine.newDisk ? [NEW_DISK] : [])]
+				? [strangerInstructions, ...(turn.machine.newDisk ? [NEW_DISK] : [])]
 				: surfaceSession
 					? [
 							SURFACE_BASE_INSTRUCTIONS,
@@ -1526,6 +1555,7 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 					owesSentence = false;
 				});
 			};
+			const foundFalse = (tool: CloudNativeTool): CloudNativeTool => verdict?.reports(tool) ?? tool;
 			const recordChangeTool = surfaceSession?.recordChange
 				? [
 						createCodingRecordChangeTool(
@@ -1574,6 +1604,7 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 										}
 									}
 									if (owesSentence) throw new CloudToolRefusal(SENTENCE_FIRST);
+									verdict?.beforeChange();
 									const result = await surfaceSession.recordChange!(targetSessionId, enriched, toolContext);
 									if (!request.optionGroup) {
 										lastRecordedHeadSha = request.commitSha;
@@ -1599,10 +1630,12 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 					: []),
 				...(surfaceSession && !surfaceSession.isInternalReconciliation && surfaceSession.reportProgress
 					? [
-							ownSentence(
-								createCodingReportProgressTool(surfaceSession.sessionId, {
-									reportProgress: surfaceSession.reportProgress,
-								}),
+							foundFalse(
+								ownSentence(
+									createCodingReportProgressTool(surfaceSession.sessionId, {
+										reportProgress: surfaceSession.reportProgress,
+									}),
+								),
 							),
 						]
 					: []),
@@ -2131,7 +2164,7 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 								? preparedSurface.claudeSystemNote
 								: [
 										stranger
-											? STRANGER_INSTRUCTIONS
+											? strangerInstructions
 											: surfaceSession
 												? CLAUDE_SURFACE_CODING_SYSTEM_NOTE
 												: CLAUDE_CODING_SYSTEM_NOTE,
