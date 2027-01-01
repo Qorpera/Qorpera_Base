@@ -106,7 +106,7 @@ export function claudeConversationArguments(options: {
 
 export function claudeConversationEnvironment(
 	extraCa = false,
-	login: "folder" | "key" = "folder",
+	login: "folder" | "key" | "token" = "folder",
 	spending: ClaudeBoxSpending = {},
 ): Record<string, string> {
 	const { CLAUDE_CODE_SHELL_PREFIX: _prefix, ...environment } = claudeBoxEnvironment({
@@ -153,7 +153,7 @@ export function claudeConversationInvocation(options: {
 	readonly relayPath: string;
 	readonly mcpSocketPath: string;
 	readonly loginFolder: string;
-	readonly keyOnDescriptor?: boolean;
+	readonly onDescriptor?: "key" | "token";
 	readonly spending?: ClaudeBoxSpending;
 	readonly resumeSessionId?: string;
 	readonly model: CloudRuntimeClaudeModel;
@@ -184,11 +184,7 @@ export function claudeConversationInvocation(options: {
 		"--tmpfs",
 		"/tmp",
 		...Object.entries(
-			claudeConversationEnvironment(
-				Boolean(options.extraCa),
-				options.keyOnDescriptor ? "key" : "folder",
-				options.spending,
-			),
+			claudeConversationEnvironment(Boolean(options.extraCa), options.onDescriptor ?? "folder", options.spending),
 		).flatMap(([name, value]) => ["--setenv", name, value]),
 		"--chdir",
 		CLAUDE_BOX_PATHS.home,
@@ -214,6 +210,7 @@ export interface ClaudeConversationBoxOptions {
 	readonly scratchRoot: string;
 	readonly loginFolder: string;
 	readonly apiKey?: string;
+	readonly yearKey?: string;
 	readonly keyMeter?: ClaudeKeyMeter;
 	readonly resumeSessionId?: string;
 	readonly mcpSocketPath: string;
@@ -251,8 +248,10 @@ export async function startClaudeConversationBox(
 	options: ClaudeConversationBoxOptions & { readonly configuration: ClaudeBoxConfiguration },
 	spawnBox: typeof spawn,
 ): Promise<ClaudeConversationBox> {
-	const { configuration, scratchRoot, loginFolder, apiKey } = options;
-	const secret = apiKey === undefined ? undefined : claudeBoxSecret({ apiKey });
+	const { configuration, scratchRoot, loginFolder, apiKey, yearKey } = options;
+	if (apiKey !== undefined && yearKey !== undefined) throw new Error("One login pays for a conversation");
+	const given = apiKey !== undefined ? { apiKey } : yearKey !== undefined ? { token: yearKey } : undefined;
+	const secret = given && claudeBoxSecret(given);
 	if (!options.system || Buffer.byteLength(options.system) > CLAUDE_CONVERSATION_SYSTEM_MAX_BYTES)
 		throw new Error("Invalid Claude instructions");
 	if (!isAbsolute(loginFolder) || loginFolder.startsWith(`${scratchRoot}/`))
@@ -313,7 +312,7 @@ export async function startClaudeConversationBox(
 				configuration,
 				scratchRoot,
 				relayPath: relay.path,
-				login: apiKey === undefined ? { folder: loginFolder } : { apiKey },
+				login: given ?? { folder: loginFolder },
 				...(options.proof ? { proof: options.proof } : {}),
 				spawnBox,
 				maxRetries: REVIEWER_RETRIES,
@@ -339,7 +338,7 @@ export async function startClaudeConversationBox(
 				relayPath: relay.path,
 				mcpSocketPath: options.mcpSocketPath,
 				loginFolder,
-				keyOnDescriptor: secret !== undefined,
+				...(given ? { onDescriptor: "token" in given ? ("token" as const) : ("key" as const) } : {}),
 				...(options.keyMeter ? { spending: claudeKeySpending(options.keyMeter) } : {}),
 				...(options.resumeSessionId ? { resumeSessionId: options.resumeSessionId } : {}),
 				model: options.model,

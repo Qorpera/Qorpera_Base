@@ -293,7 +293,8 @@ begin
 	perform pg_temp.pd_holds((select string_agg(format('%s used %s', to_char(seen.at, 'DD HH24:MI'), seen.used), ', ') from (select at, count(*) filter (where now = 'working') as used from pg_temp.pd_seen group by at) as seen
 		where seen.used > current_setting('qorpera_test.places')::integer and not exists (select 1 from public.qorpera_thread_rounds as round where round.by_person and seen.at >= round.started_at and seen.at <= coalesce(round.ended_at, 'infinity'))),
 		'no more threads at work than places, apart from what a person asked for');
-	perform pg_temp.pd_holds((select round(100.0 * count(*) filter (where seen.used = 0) / count(*)) || ' percent' from (select distinct at, used from pg_temp.pd_seen where at < pg_temp.pd_at(2, '10:00') or at >= pg_temp.pd_at(2, '16:00')) as seen
+	perform pg_temp.pd_holds((select round(100.0 * count(*) filter (where seen.used = 0) / count(*)) || ' percent' from (select at, max(used) as used from pg_temp.pd_seen where at < pg_temp.pd_at(2, '10:00') or at >= pg_temp.pd_at(2, '16:00') group by at
+		having not bool_and(why like 'Waits for a yes%' or now = 'back')) as seen
 		having count(*) filter (where seen.used = 0) > count(*) / 8), 'and the places are not left empty');
 	perform pg_temp.pd_holds((select string_agg(format('thread %s from round %s', ran.number, ran.round), ', ') from (select thread.number, round.number as round, count(*) filter (where round.ended_as = 'nothing' and round.counted) over last_four as empty,
 			bool_or(round.by_person or round.ended_as = 'moved') over last_four as other from public.qorpera_thread_rounds as round join public.qorpera_threads as thread on thread.id = round.thread_id
@@ -301,6 +302,11 @@ begin
 	perform pg_temp.pd_holds((select string_agg(log.at::text, ', ') from pg_temp.pd_log as log where log.what = 'answered' and not exists (select 1 from public.qorpera_thread_rounds as round where round.started_at between log.at and log.at + interval '12 minutes'
 		and round.reason in ('answer', 'words')) and not exists (select 1 from public.qorpera_thread_rounds as round where log.at between round.started_at and round.ended_at)), 'an answer is heard at once');
 	perform pg_temp.pd_holds((select case when count(*) = 0 then 'no yes' when count(*) filter (where log.what = 'live') < count(*) filter (where log.says like 'yes ok%') then 'not all live' end from pg_temp.pd_log as log where log.what = 'live' or log.says like 'yes%'), 'what got a yes goes live');
+	perform pg_temp.pd_holds((select string_agg(format('%s in %s: %s', hand_in.title, hand_in.repository, jsonb_array_length(hand_in.held)), ', ') from public.qorpera_thread_hand_ins as hand_in join public.qorpera_fill_places_companies as company
+		on company.profile_id = pg_temp.clp_company() where jsonb_array_length(hand_in.held) > 2 * company.threads_ahead + 3), 'nobody builds on and on ahead of a yes');
+	perform pg_temp.pd_holds((select string_agg(format('%s %s', seen.thread, to_char(seen.at, 'DD HH24:MI')), ', ') from pg_temp.pd_seen as seen where seen.why like '%nothing else to do until then.' and exists (select 1 from pg_temp.pd_seen as later
+		where later.thread = seen.thread and later.now = 'working' and later.at > seen.at and not exists (select 1 from pg_temp.pd_log as log where log.at between seen.at - interval '10 minutes' and later.at
+			and (log.what in ('looked at', 'answered', 'a new goal', 'landed', 'live'))))), 'and who waits for a yes stands until somebody has answered');
 	v_night := pg_temp.pd_at(2, '00:00');
 	perform pg_temp.pd_holds((select string_agg(repository.name, ', ') from public.qorpera_code_repositories as repository where repository.profile_id = pg_temp.clp_company() and repository.care_enabled and not exists (select 1 from pg_temp.pd_log as log
 		where log.what = 'cared for' and log.says like '%/' || repository.name || ' %' and log.at between v_night + interval '1 hour' and v_night + interval '5 hours')), 'and every repository has had its care in the night');

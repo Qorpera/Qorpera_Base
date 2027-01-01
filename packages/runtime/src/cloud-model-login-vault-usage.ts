@@ -15,6 +15,7 @@ import {
 	type ClaudeResetKind,
 	type ClaudeResetOutcome,
 } from "./cloud-claude-login-usage.ts";
+import { CLAUDE_YEAR_KEY_FIELD, isClaudeYearKey } from "./cloud-claude-year-key.ts";
 import { MODEL_LOGIN_FIELD, parseCodexLogin } from "./cloud-model-login-vault.ts";
 import { CLAUDE_LOGIN_FIELD, checkClaudeLoginFiles } from "./cloud-model-login-vault-sign-in.ts";
 import type { CloudSecretKeyring } from "./cloud-secret-crypto.ts";
@@ -66,7 +67,7 @@ export interface ModelLoginUsageAuthority {
 			capabilitySha256: string;
 			usage: ClaudeLoginUsage | null;
 			resets: ClaudeLoginResets | null;
-			reset: ClaudeResetOutcome | null;
+			reset: ClaudeResetOutcome | { readonly outcome: "refused" } | null;
 		},
 		signal: AbortSignal,
 	): Promise<unknown>;
@@ -385,19 +386,23 @@ export class CloudModelLoginUsage {
 		return `${digest.slice(0, 8)}-${digest.slice(8, 12)}-4${digest.slice(13, 16)}-8${digest.slice(17, 20)}-${digest.slice(20, 32)}`;
 	}
 
-	async #claudeCredentials(claude: Extract<ClaudeReadDescription, { state: "open" }>): Promise<string> {
+	async #claudeLogin(
+		claude: Extract<ClaudeReadDescription, { state: "open" }>,
+	): Promise<{ readonly credentials: string } | { readonly yearKey: string }> {
 		if (!this.#keys.hasMemberKey(claude.keyId)) throw new Error("The vault does not keep Claude logins");
 		return await this.#keys.useMember(
 			claude.envelope,
 			{ memberId: claude.ownerUserId, loginId: claude.claudeLoginId, version: claude.version, keyId: claude.keyId },
 			async (fields) => {
+				const yearKey = fields[CLAUDE_YEAR_KEY_FIELD];
+				if (Object.keys(fields).length === 1 && isClaudeYearKey(yearKey)) return { yearKey };
 				const text = fields[CLAUDE_LOGIN_FIELD];
 				if (Object.keys(fields).length !== 1 || typeof text !== "string")
 					throw new Error("Claude login envelope is another kind of login");
 				checkClaudeLoginFiles(text);
 				const credentials = (JSON.parse(text) as { files: Record<string, unknown> }).files[".credentials.json"];
 				if (typeof credentials !== "string") throw new Error("Claude login envelope is invalid");
-				return credentials;
+				return { credentials };
 			},
 		);
 	}
@@ -412,10 +417,33 @@ export class CloudModelLoginUsage {
 		const recordRead = this.#authority.recordClaudeLoginRead;
 		if (!reads || !recordRead || (!claude.usage && !claude.resets)) return;
 		try {
-			const stored = await this.#claudeCredentials(claude);
+			const stored = await this.#claudeLogin(claude);
+			if ("yearKey" in stored) {
+				if (!claude.usage || !reads.readClaudeYearKeyUsage) return;
+				const readYearKey = reads.readClaudeYearKeyUsage.bind(reads);
+				const usage = await withAbortScopes(
+					[signal],
+					(deadline) => readYearKey(stored.yearKey, deadline),
+					CLAUDE_READ_MS,
+				);
+				if (usage)
+					await withAbortScopes(
+						[signal],
+						(deadline) =>
+							recordRead.call(
+								this.#authority,
+								usage === "refused"
+									? { ...request, usage: null, resets: null, reset: { outcome: "refused" } }
+									: { ...request, usage, resets: null, reset: null },
+								deadline,
+							),
+						SAVE_DEADLINE_MS,
+					);
+				return;
+			}
 			// WHY: Claude Code renews a lapsed pass by itself, here in a folder that is thrown away, and the login kept in
 			// the vault would be dead. A reading that may not renew gets a pass that lasts, without what renews it.
-			const credentials = renews ? stored : claudePassAlone(stored, Date.now());
+			const credentials = renews ? stored.credentials : claudePassAlone(stored.credentials, Date.now());
 			if (credentials === undefined) return;
 			const read = await withAbortScopes(
 				[signal],
@@ -486,7 +514,9 @@ export class CloudModelLoginUsage {
 		const job = (async () => {
 			let outcome: ClaudeResetOutcome = { outcome: "failed" };
 			try {
-				const credentials = await this.#claudeCredentials({ ...claude, envelope });
+				const stored = await this.#claudeLogin({ ...claude, envelope });
+				if (!("credentials" in stored)) throw new Error("A year key uses no reset");
+				const { credentials } = stored;
 				outcome = { outcome: "unconfirmed" };
 				outcome = await withAbortScopes(
 					[],

@@ -124,7 +124,7 @@ async function loaded(scratch) {
 
 async function playRounds(session, runtime, scratch) {
 	const { CloudThreadRuntime, StandInClaude, parseCloudWakeEnvelope, standInHost, until } = runtime;
-	const row = (sql) => session.json(`select to_jsonb(held)::text from (${sql}) as held;`);
+	const row = (sql) => session.json(`select to_jsonb(whole_row)::text from (${sql}) as whole_row;`);
 	const dana = (sql) => session.json(`select pg_temp.cis_member(pg_temp.cis_dana(), ${quoted(sql)})::text;`);
 	const thread = () => row("select * from pg_temp.tr_thread()");
 	const handIn = (thing) => row(`select * from pg_temp.tr_hand_in(${quoted(thing)})`);

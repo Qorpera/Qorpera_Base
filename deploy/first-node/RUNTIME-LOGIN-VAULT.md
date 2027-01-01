@@ -1038,6 +1038,85 @@ commands wait for that renewal is a matter of the version: see "A new Claude Cod
   vault that asks before the migration is refused (22023), its check answers `keep`, and the read runs as before.
   No helper or web change.
 
+## Claude logins that last a year (20261001514000, built switched off)
+
+A member's Claude login can be a key that lasts a year instead of files that are renewed every few hours. The key is the
+one Claude Code makes for machines without a browser: `claude setup-token`, read by Claude Code from
+`CLAUDE_CODE_OAUTH_TOKEN` or, as here, from a file descriptor. Proof: `deploy/claude-box/test/year-key-probe.sh` (what the
+pinned Claude Code 2.1.358 does, against a stub) and `year-key-isolated.sh` (Qorpera's sign-in and reading in its sandbox), and
+`conversation-proof.sh LABEL --year-key turn batch review refused limit stop` (whole chat turns in the real box).
+
+- **A plan login, held another way.** The row stays `kind = 'plan'`, with `valid_until` set: 365 days after the sign-in
+  began. Chats, routines, workers, shares, In use, sign-out, the allow-list and who pays are the same code. The envelope
+  holds one field, `claude_year_key`, under the member's key.
+- **Signing in.** With the switch on, the web client calls `qorpera_ask_claude_year_key` between begin and the vault. The
+  description then says `yearKey`, and the helper runs the pinned `claude setup-token` in its isolation, in a terminal
+  (on pipes it prints nothing), with Anthropic's sign-in hosts alone. The code goes the usual way. Claude Code prints the
+  key once on that terminal; the helper reads it from there, hands it to the vault over its socket, and ends. It is in no
+  file, argument, environment, log, answer or error.
+- **Whose account.** Claude Code never says which account a year key belongs to. The member starts from a login's card, and
+  the key takes that login's place, name, chats, companies, share and In use. Two sign-ins begun on one card leave one login:
+  the later key takes the place of the earlier. One started as another account stands beside the others without a name. When
+  a run's first reading on a key does not fit the login it replaced (the week ends at another time, or less of the same week
+  is used), the card says for seven days that it looks like another account, and the key loses the old login's name for good:
+  the card names it by the day it was made. The two are compared only while the week last read on the old login still runs. A
+  week that Claude starts afresh for everybody in between can still look like another account.
+- **Runs.** `/v1/claude-logins/open` answers `qorpera.claude-year-key-for-run/v1`. The box gets the key on descriptor 3,
+  which Claude Code closes, and reaches `api.anthropic.com` alone. Nothing is checked, polled, renewed or locked: both
+  take functions pass such a login by, and a constraint refuses a renewal lock on it.
+- **The plan's use.** Claude Code reads a plan's usage only with the scope `user:profile`; a year key has `user:inference`.
+  Every run still tells how much of the week is used and when it ends, and that is what the shares reckon with. Besides that,
+  the vault's hourly plan reading can have the official Claude Code say one word on Haiku, on the member's own plan, and
+  read the same line. It never uses an API key. It is the hourly reading for the company's room that asks, at most once an
+  hour for a login, when the company has a share of the plan, no run has told for 55 minutes, and one of these holds
+  (`qorpera_plan_reading_serves`):
+  - The company fills places, and work could start: a piece of its own work is queued, or the Co-Founder is due to look for
+    new work. Also when the plan is used up, so that a limit Claude lifts early is seen.
+  - Claude refused the key, and has not answered it since ("Refused" below says for how long it is asked).
+
+  After the reading, this hour's room of every company with a share of the plan is reckoned again, by the same rules: at most
+  one place more or less than the hour before, and none at once when the share, the plan or the model is used up. The same
+  after a run's first reading that follows an hour without one, when a check-in began before any message. So a plan that was
+  used up overnight stops new work within minutes, not at the next full hour.
+
+  A company at rest, paused, at zero computer hours or with nothing waiting sends none, nor does one that only shows its room,
+  nor a look at Settings on a key that works. Its room is then reckoned from the last reading. Not to be had with such a key:
+  the week of a single model, extra credits, and saved limit resets (asked for them, Claude Code says there are none, so it is
+  not asked).
+- **Its end.** The card shows the day. The notice `claude_login_ends` comes 30 and 7 days before. On the day the login asks
+  for a new sign-in, and its work waits seven days as for any login.
+- **Refused.** The first refusal by Claude is told at once, erases nothing, and holds new work for 30 minutes. A later answer
+  from Claude takes it back, to a run that told the plan's use or to the message. Refused again by a run or a message that
+  began after those 30 minutes and within three days, the login asks for a new sign-in and its work waits, but the key stays
+  sealed: Claude can refuse a good key for an hour. No run can open it. Any later answer puts the login back as it was, and the
+  work that waited goes on.
+  - **Who asks.** The hourly message, when a company has a share of the plan, and the owner's own look at Settings → AI
+    subscriptions, always, but not while a message was sent for that login in the last ten minutes. Both only while the card says that Claude no longer accepts the sign-in: three days after a single
+    refusal, and as long as the key lies sealed after the second.
+  - **How long it lies there.** Until the member signs in again or signs out, and at most seven days from the day it asked for
+    a sign-in. Then the sweep erases it and ends the work that waited, as for any login.
+  - Only status 401 on the message counts as a refusal; no answer, a busy helper and any other error count neither way. A run
+    that was at work when the key took its login's place keeps the old login, and counts neither for nor against the key.
+- **Signing out** erases Qorpera's copy. Anthropic still takes the key until it ends; the member ends it there at
+  `claude.ai/settings/claude-code`. The same holds for a key replaced by a new one.
+- **The test with a real key (once, by the member whose account it is).** On a computer with Claude Code: `claude
+  setup-token`, then `deploy/claude-box/test/year-key-real.sh`, which asks for the key without showing or saving it. It says
+  whether Claude takes the key, whether runs tell the plan's use, whether several runs go at the same time, and, started on
+  a second computer too, whether both go at once. `AT_ONCE=8` tries more runs.
+- **Deploy (in this order):**
+  1. Migration `20261001514000`. Nothing changes: the switch is off.
+  2. On both vault hosts, one at a time, when no member is signing in: the release's helper and shared vault builds
+     (`npm run pack:model-login-helper`, `npm run pack:cloud-secret-broker`). Restart the helper, then the vault. The pinned
+     Claude Code, the nginx routes and the Edge Function stay as they are.
+  3. The runtime release, on every run host: an older one refuses a year key.
+  4. The web build.
+  5. `update public.qorpera_claude_year_key_settings set enabled = true, updated_at = clock_timestamp();` (database owner).
+  6. One login first: its owner presses Sign in for a year, sends a message in a chat on Claude, and looks at the card.
+- **Way back:** the same update with `false`. New sign-ins are ordinary ones again, and keys already made go on working.
+  To leave a key, its member signs in again with the same account (a key without a name: sign out of it). Take the vault or
+  the runtime back to an older build only when `select count(*) from public.qorpera_claude_logins where valid_until is not
+  null and key_id is not null` is 0.
+
 ## Gemini 4 Neon member API keys in the vault (20260930823000)
 
 A member saves their own Gemini API key directly from the web client to the shared vault (two-hop save: the web client

@@ -17,6 +17,7 @@ export type MemberNotificationSubject =
 			over?: true;
 			key?: true;
 	  }
+	| { schema: "claude-login-ends"; account: string | null; until: string }
 	| {
 			schema: "claude-key-held";
 			reason: (typeof KEY_REASONS)[number];
@@ -100,6 +101,7 @@ export interface MemberNotification {
 		| "company_ceiling_tripped"
 		| "routine_needs_model_account"
 		| "claude_key_held"
+		| "claude_login_ends"
 		| "run_no_progress"
 		| "routine_payer_changed"
 		| "interface_supervision_ended"
@@ -205,6 +207,12 @@ function notification(value: unknown, profileId: string): MemberNotification {
 			...(typeof s.automationId === "string" ? { automationId: s.automationId } : {}),
 			...(s.over === true ? { over: true as const } : {}),
 			...(s.kind === "api_key" ? { key: true as const } : {}),
+		};
+	} else if (kind === "claude_login_ends") {
+		subject = {
+			schema: "claude-login-ends",
+			account: (s.account ?? null) === null ? null : email(s.account),
+			until: date(s.until),
 		};
 	} else if (kind === "claude_key_held") {
 		const reason = KEY_REASONS.find((item) => item === s.reason);
