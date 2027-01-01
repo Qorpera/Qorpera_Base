@@ -11,8 +11,8 @@ export interface RpcCatalogEntry {
 export const RPC_CATALOG_META = {
 	migrationCount: 1040,
 	lastMigration: "20261001523500_company_as_sessions.sql",
-	migrationsSha256: "2804cc889b46a4b24a609c528dead458db002c04e19f3e96018756be593ec899",
-	rpcCount: 3525,
+	migrationsSha256: "80bfe72c93fb80ddfb2026b3c088ac3b14e5aaa8f99b16147d7a451bcadd2ff6",
+	rpcCount: 3526,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -2998,6 +2998,7 @@ export const RPC_CATALOG = {
 	qorpera_session_profile_for_write: { overloads: [{ r: ["p_session_id"], o: [] }], roles: ["service_role"] },
 	qorpera_session_profile_id: { overloads: [{ r: ["p_session_id"], o: [] }], roles: ["authenticated"] },
 	qorpera_session_wants_claude: { overloads: [{ r: ["p_session_id","p_user_id"], o: ["p_origin_run_id","p_follows_default"] }], roles: [] },
+	qorpera_session_work_undone: { overloads: [{ r: ["p_surface_id","p_session_id"], o: [] }], roles: [] },
 	qorpera_sessions_without_place: { overloads: [{ r: ["p_at"], o: [] }], roles: [] },
 	qorpera_set_account_entitlement: { overloads: [{ r: ["p_user_id","p_plan_key","p_billing_mode","p_feature_set","p_storage_allocation","p_operator_reference","p_reason"], o: [] }], roles: ["service_role"] },
 	qorpera_set_automation_login: { overloads: [{ r: ["p_automation_id","p_claude"], o: [] }], roles: ["authenticated"] },

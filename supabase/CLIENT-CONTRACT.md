@@ -2817,18 +2817,20 @@ Members of the company only, signed in; everyone else gets the same refusal as f
   `day.atWorkSeconds`, and while one is at work the company does not stand still.
 - `needs[]` `{kind, title, what, count, surfaceSlug, surfaceTitle, sessionId, conversationId, staffAgentId, since}`: what the calling member may answer
   or decide. A question to the member who asked, and work of theirs that broke, is in that member's answer alone; finished changes are in everybody's
-  who may approve them. For work that stopped, `what` is the newest change it had handed in, if any, and `count` how many: never call that failed. The versions of one exploration are one `choice`. A viewer gets none.
+  who may approve them. For work that stopped, `what` is the newest change it had handed in, if any, and `count` how many: never call that failed. The versions of one exploration are one `choice`. A viewer gets none. `made[].waiting` is the same for everybody: to a viewer
+  say that it waits for a member's yes.
 - `places` is the sum over the `plans` that can pay for work here, as last reckoned. Of the check-in owner's own Claude plans these are the ones the company
   fills: the one in use, or all of them with `all_plans`, where a used-up plan has none and a refused or signed-out one is left out. Null where no plan says
   how many agents it has room for; then no number of places is shown.
 - `still` `{why, since, worked, until}` or null, null whenever somebody works. `why` is one of `paused`, `no_hours`, `refused`, `signed_out`, `none`,
   `nobody`, `off`, `used_up`, `plans_used_up` (no plan that pays here has room: the company's share of it is used, or there are several and room on none; `until` is the first to have room again), `no_sign`, `needs_sign_in`, `not_started`, `starting`, `unattended`, `check_in_off`, `new`, `look_failed`, `waits`,
   `nothing_found`, `between`. `worked` is false only for a company in which no run ever started.
-- `day` `{from, seconds, atWorkSeconds, live[], closed[], strangerCan[], mailsSent, callsMade, serviceActs, browserRuns, privateActs}`, at most the last 24 hours and never
+- `day` `{from, seconds, atWorkSeconds, live[], closed[], undone[], strangerCan[], mailsSent, callsMade, serviceActs, browserRuns, privateActs}`, at most the last 24 hours and never
   from before the company began. Work that overlaps counts once, and a run's silence is no work, also after somebody stopped it. `live[]` also says what
   was `opened` to everybody without a new version, what went to the company's `ownHost`, and how many changes went live without a member's yes
   (`withoutYes`): those that landed by themselves. A change that nobody tried waits for a member also where an Interface applies work directly: it stands in
-  `needs[]` and in `made[].waiting`, and the yes it gets is a yes. `strangerCan[]` leaves out what was tried in another version than the one that went live. `serviceActs` counts
+  `needs[]` and in `made[].waiting`, and the yes it gets is a yes. `strangerCan[]` leaves out what was tried in another version than the one that went live, and what was undone since. `undone[]` is each step back
+  (`back`) or forward in the history of a thing that somebody outside can open, with `what` and `byUserId`; the version such a step publishes is not in `live[]`. `serviceActs` counts
   acts in other services that were allowed, `browserRuns` the runs that acted on websites. What another member's private talk did counts in `privateActs`
   alone: a number, never of what kind. Emails from the company's own mailbox belong to the company: they count in `mailsSent` and stand in `made[]` for every
   member, whoever's talk they were sent from. An act on a machine, a command or one on its screen, counts when a member approved it or its review found that

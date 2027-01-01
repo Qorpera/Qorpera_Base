@@ -127,7 +127,7 @@ begin
 	end loop;
 	foreach v_function in array array['qorpera_company_work_now(uuid,uuid,timestamptz)', 'qorpera_company_needs(uuid,uuid,timestamptz)',
 		'qorpera_company_work_spans(uuid,timestamptz,timestamptz)', 'qorpera_company_check_in(uuid)', 'qorpera_company_made(uuid,timestamptz)',
-		'qorpera_company_day(uuid,uuid,timestamptz,timestamptz)', 'qorpera_company_acts_outside(uuid,uuid,timestamptz,timestamptz)',
+		'qorpera_session_work_undone(uuid,uuid)', 'qorpera_company_day(uuid,uuid,timestamptz,timestamptz)', 'qorpera_company_acts_outside(uuid,uuid,timestamptz,timestamptz)',
 		'qorpera_site_row_seen(public.qorpera_company_sites)', 'qorpera_run_waits_for(uuid)', 'qorpera_site_seen_outside(uuid)'] loop
 		perform pg_temp.base_assert(not has_function_privilege('authenticated', 'public.' || v_function, 'execute'), 'no member calls a part: ' || v_function);
 	end loop;
@@ -449,6 +449,55 @@ begin
 	update public.qorpera_surfaces set applies_directly = true where id = v_web;
 	perform pg_temp.cs_change(v_direct, 1, 'A word', 'merged', now() - interval '1 hour', 1);
 	perform pg_temp.cs_has(pg_temp.cs() #> '{day,live,0}', '{"changes":3,"withoutYes":1,"yesBy":null}', 'what went out without a yes says so');
+end $$;
+rollback to savepoint day;
+do $$
+declare v_site uuid := pg_temp.cs_site('wheelhouse', true, now() - interval '30 days'); v_web uuid := pg_temp.cs_surface('website', 'live_build', 'code_repo', 'website');
+	v_session uuid; v_revision uuid := extensions.gen_random_uuid(); v jsonb;
+begin
+	set local session_replication_role = replica;
+	update public.qorpera_profiles set created_at = now() - interval '60 days' where id = pg_temp.cs_company();
+	update public.qorpera_surfaces set site_id = v_site, applies_directly = true, history_cursor_seq = 1 where id = v_web;
+	v_session := pg_temp.cs_session(v_web, 'Prices', 'completed', '{"applies_directly":true}');
+	perform pg_temp.cs_change(v_session, 1, 'New prices', 'merged', now() - interval '2 days', 1);
+	insert into public.qorpera_surface_revisions(id, profile_id, surface_id, seq, title, source_kind, session_id, main_before, main_after, created_at)
+	values (v_revision, pg_temp.cs_company(), v_web, 1, 'New prices', 'code_repo', v_session, repeat('a', 40), repeat('b', 40), now() - interval '2 days');
+	set local session_replication_role = replica;
+	insert into public.qorpera_surface_jobs(profile_id, surface_id, kind, status, payload, requested_by_user_id, completed_at)
+	values (pg_temp.cs_company(), v_web, 'restore_history', 'completed', jsonb_build_object('direction', 'back', 'fromSeq', 1, 'toSeq', 0, 'revisionId', v_revision), pg_temp.cs_user(2), now() - interval '3 hours');
+	update public.qorpera_surfaces set history_cursor_seq = 0 where id = v_web;
+	insert into public.qorpera_company_site_versions(site_id, state, run_id, call_id, staff_agent_id, first_publish, source_path, manifest_sha256, file_count, total_bytes, published_at)
+	values (v_site, 'kept', extensions.gen_random_uuid(), 'undo', '92400000-0000-4000-8000-000000000030', false, 'sites/x', repeat('a', 64), 1, 10, now() - interval '179 minutes');
+	set local session_replication_role = origin;
+	v := pg_temp.cs() -> 'day';
+	perform pg_temp.cs_has(v -> 'undone', jsonb_build_array(jsonb_build_object('title', 'Website', 'surfaceSlug', 'website', 'what', 'New prices', 'back', true, 'byUserId', pg_temp.cs_user(2))),
+		'what was undone today is told, and who did it');
+	perform pg_temp.cs_is(v -> 'live', '[]', 'the page it goes back to is nothing that went live');
+	perform pg_temp.base_assert(not pg_temp.cs() -> 'made' @> '[{"slug":"website","lastTitle":"New prices"}]', 'and the thing does not show what was undone: ' || (pg_temp.cs() -> 'made')::text);
+	set local session_replication_role = replica;
+	update public.qorpera_surface_changes set published_at = now() - interval '5 hours' where session_id = v_session;
+	insert into public.qorpera_to_prove(profile_id, number, place, says, shown_when, ended_as, ended_note, ended_at, ended_by_session_id)
+	values (pg_temp.cs_company(), 1, 'ended', 'A stranger can see a price', 'A price is read', 'proven', 'Seen.', now() - interval '5 hours', v_session);
+	set local session_replication_role = origin;
+	v := pg_temp.cs() -> 'day';
+	perform pg_temp.cs_has(v, '{"live":[{"title":"Website","changes":1}],"undone":[{"title":"Website","back":true}]}', 'it went live today and was undone today: both');
+	perform pg_temp.cs_is(v -> 'strangerCan', '[]', 'and no stranger can do it any more');
+	set local session_replication_role = replica;
+	insert into public.qorpera_surface_jobs(profile_id, surface_id, kind, status, payload, requested_by_user_id, completed_at)
+	values (pg_temp.cs_company(), v_web, 'restore_history', 'completed', jsonb_build_object('direction', 'forward', 'fromSeq', 0, 'toSeq', 1, 'revisionId', v_revision), pg_temp.cs_user(1), now() - interval '1 hour'),
+		(pg_temp.cs_company(), v_web, 'restore_history', 'failed', jsonb_build_object('direction', 'back', 'revisionId', v_revision), pg_temp.cs_user(1), now() - interval '30 minutes');
+	update public.qorpera_surfaces set history_cursor_seq = 1 where id = v_web;
+	set local session_replication_role = origin;
+	v := pg_temp.cs() -> 'day';
+	perform pg_temp.cs_has(v, '{"strangerCan":["A stranger can see a price"]}', 'brought back, a stranger can again');
+	perform pg_temp.cs_is((select jsonb_agg(item.value -> 'back') from jsonb_array_elements(v -> 'undone') as item(value)), '[false,true]', 'the newest first, and a step that failed is none');
+	set local session_replication_role = replica;
+	insert into public.qorpera_company_site_versions(site_id, state, run_id, call_id, staff_agent_id, first_publish, source_path, manifest_sha256, file_count, total_bytes, published_at)
+	values (v_site, 'kept', extensions.gen_random_uuid(), 'redo', '92400000-0000-4000-8000-000000000030', false, 'sites/x', repeat('a', 64), 1, 10, now() - interval '59 minutes'),
+		(v_site, 'kept', extensions.gen_random_uuid(), 'own', '92400000-0000-4000-8000-000000000030', false, 'sites/x', repeat('a', 64), 1, 10, now() - interval '10 minutes');
+	update public.qorpera_surface_changes set published_at = now() - interval '2 days' where session_id = v_session;
+	set local session_replication_role = origin;
+	perform pg_temp.cs_has(pg_temp.cs() #> '{day,live}', '[{"title":"Website","changes":1}]', 'a version that came later by itself still counts');
 end $$;
 rollback to savepoint day;
 

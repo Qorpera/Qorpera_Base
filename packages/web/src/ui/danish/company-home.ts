@@ -167,6 +167,13 @@ export const COMPANY_HOME: Record<string, string> = {
 	"and {count} more": "og {count} til",
 
 	"On your own host": "Hos jeres egen udbyder",
+	"Waits for a member's yes": "Venter på et medlems ja",
+	"1 change waits for a member's yes": "1 ændring venter på et medlems ja",
+	"{count} changes wait for a member's yes": "{count} ændringer venter på et medlems ja",
+	Undone: "Fortrudt",
+	"Brought back": "Hentet tilbage",
+	"by you": "af dig",
+	"by {name}": "af {name}",
 	"Waits for your yes": "Venter på dit ja",
 	"Being tried": "Bliver prøvet",
 	Internal: "Intern",

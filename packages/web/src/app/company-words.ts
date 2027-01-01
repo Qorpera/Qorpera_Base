@@ -4,6 +4,7 @@ import type {
 	CompanyNeed,
 	CompanySessionsView,
 	CompanyThing,
+	CompanyUndone,
 	CompanyWentLive,
 	CompanyWork,
 	MadeState,
@@ -410,6 +411,15 @@ export function dayWords(
 				.join(", "),
 		});
 	}
+	for (const back of [true, false]) {
+		const steps = day.undone.filter((item) => item.back === back);
+		if (steps.length)
+			facts.push({
+				label: back ? t("Undone") : t("Brought back"),
+				value: list.format([...new Set(steps.map((item) => item.title))]),
+				note: undoneBy(steps, names),
+			});
+	}
 	const [first, ...others] = day.strangerCan;
 	if (first)
 		facts.push({
@@ -459,6 +469,18 @@ export function dayWords(
 	};
 }
 
+function undoneBy(steps: readonly CompanyUndone[], names: CompanyNames): string {
+	const [first] = steps;
+	if (!first?.byUserId || steps.some((item) => item.byUserId !== first.byUserId)) return "";
+	return first.byUserId === names.me ? t("by you") : t("by {name}", { name: names.member(first.byUserId) });
+}
+
+export function undoneLine(undone: CompanyUndone, names: CompanyNames, now: number): string {
+	return [undone.back ? t("Undone") : t("Brought back"), undoneBy([undone], names), whenWords(undone.at, now)]
+		.filter(Boolean)
+		.join(", ");
+}
+
 export function wentLiveLine(live: CompanyWentLive, names: CompanyNames, now: number): string {
 	const yes =
 		live.withoutYes > 0
@@ -472,14 +494,14 @@ export function wentLiveLine(live: CompanyWentLive, names: CompanyNames, now: nu
 	return [whenWords(live.at, now), how, yes].filter(Boolean).join(", ");
 }
 
-export function stateWords(state: MadeState): string {
+export function stateWords(state: MadeState, mayDecide: boolean): string {
 	switch (state) {
 		case "live":
 			return t("Live");
 		case "elsewhere":
 			return t("On your own host");
 		case "waits":
-			return t("Waits for your yes");
+			return mayDecide ? t("Waits for your yes") : t("Waits for a member's yes");
 		case "tried":
 			return t("Being tried");
 		case "inside":
@@ -493,15 +515,19 @@ export function stateWords(state: MadeState): string {
 	}
 }
 
-export function thingLine(thing: CompanyThing, now: number): string {
+export function thingLine(thing: CompanyThing, now: number, mayDecide: boolean): string {
 	if (thing.kind === "mail") {
 		const when = thing.at ? ago(thing.at, now) : "";
 		return thing.lastTitle ? t("To {name}, {when}", { name: thing.lastTitle, when }) : when;
 	}
-	if (thing.waiting > 0 && thing.state !== "waits")
-		return thing.waiting === 1
-			? t("1 change waits for your yes")
-			: t("{count} changes wait for your yes", { count: thing.waiting });
+	if (thing.waiting > 0 && thing.state !== "waits") {
+		const { waiting: count } = thing;
+		if (mayDecide)
+			return count === 1 ? t("1 change waits for your yes") : t("{count} changes wait for your yes", { count });
+		return count === 1
+			? t("1 change waits for a member's yes")
+			: t("{count} changes wait for a member's yes", { count });
+	}
 	if (thing.tried) return t("A stranger is trying it");
 	return thing.at ? t("Changed {when}", { when: ago(thing.at, now) }) : "";
 }
