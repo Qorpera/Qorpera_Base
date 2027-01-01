@@ -253,6 +253,7 @@ export const threadExample = {
 				left: "One can book from the front page and in the app, on a phone too.",
 				sign: null,
 				called: null,
+				calledWhy: null,
 			},
 		},
 		answer: { recorded: true },

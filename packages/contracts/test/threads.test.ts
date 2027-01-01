@@ -12,6 +12,7 @@ import {
 	THREAD_PROMISES,
 	THREAD_STATES,
 	THREAD_TOOLS,
+	THREAD_TOOLS_KEPT,
 	THREAD_UNLANDED_STATES,
 	type ThreadCallName,
 	type ThreadHandInState,
@@ -56,8 +57,9 @@ describe("the calls of a thread", () => {
 	});
 
 	it("names each tool once", () => {
-		expect(new Set(THREAD_TOOLS).size).toBe(THREAD_TOOLS.length);
-		for (const tool of THREAD_TOOLS) expect(tool).toMatch(/^[a-z]+(_[a-z]+)*$/);
+		const tools = [...THREAD_TOOLS, ...THREAD_TOOLS_KEPT];
+		expect(new Set(tools).size).toBe(tools.length);
+		for (const tool of tools) expect(tool).toMatch(/^[a-z]+(_[a-z]+)*$/);
 	});
 });
 

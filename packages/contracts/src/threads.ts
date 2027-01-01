@@ -107,6 +107,7 @@ export const THREAD_LIMITS = {
 	nameChars: 60,
 	goalChars: 300,
 	signChars: 200,
+	calledWhyChars: 400,
 	leftChars: 600,
 	saidChars: 16_000,
 	doingChars: 240,
@@ -291,6 +292,7 @@ export interface ThreadLeaves {
 	readonly left: string;
 	readonly sign: string | null;
 	readonly called: ThreadGoalCall | null;
+	readonly calledWhy: string | null;
 }
 
 export type ThreadCompanyRequest =
@@ -586,8 +588,10 @@ export const THREAD_CALLS_KEPT = {
 	web: ["qorpera_approve_session_all", "qorpera_discard_surface_session", "qorpera_publish_surface"],
 } as const satisfies { readonly [Side in ThreadSide]?: readonly KnownRpcName[] };
 
-export const THREAD_TOOLS = ["hand_in", "ask_member", "tell_thread", "send_mail", "found_false"] as const;
+export const THREAD_TOOLS = ["hand_in", "ask_member", "tell_thread", "send_mail", "found_false", "my_goal"] as const;
 export type ThreadTool = (typeof THREAD_TOOLS)[number];
+
+export const THREAD_TOOLS_KEPT = ["company_search"] as const;
 
 export const THREAD_LIVE_TOPIC = "threads";
 
@@ -595,6 +599,8 @@ export const THREAD_PROMISES = {
 	database: [
 		"One thread has one coding worker for life and at most one open round; a new round is a new turn of that worker.",
 		"The claim of such a turn carries `thread` beside what it carries today, and the wake of its run carries `thread` in its payload. Without `thread` nothing changes for anybody.",
+		"That wake has no parent run, names claude-code as its harness with a model and an effort, and has a followUp from the second turn on.",
+		"The tools a thread may be given are THREAD_TOOLS and THREAD_TOOLS_KEPT, each at most once, and no others.",
 		"Words stay unheard until qorpera_thread_words or the next qorpera_thread_turn is called with a p_heard_to at or past them. Unheard words start a round as soon as the thread has none.",
 		"A hand-in that was asked for is never lost: it is offered by qorpera_thread_hand_ins_to_check until qorpera_thread_hand_in_checked has answered it, in this turn or a later one.",
 		"A thread has at most one unlanded hand-in for each thing. Handing the same thing in again revises it, also while it waits for a yes.",
@@ -604,11 +610,11 @@ export const THREAD_PROMISES = {
 		"Only the member whose plan pays writes in a thread. Everybody who may read the company reads. Who may say yes to a hand-in is the rule of its thing, and mayDecide tells it.",
 	],
 	box: [
-		"say resolves when the words are on their way to Claude; Claude sees them at its next step, in the same run. After finish or the end of the process it rejects.",
+		"say resolves when the words are on their way to Claude; Claude sees them at its next step, in the same run. Words said before finish are heard before the process ends. After finish or the end of the process say rejects.",
 		"The process stays up after a result and waits for words until finish or close is called.",
 		"Memory is saved every saveEveryMs while the process lives, when saveMemory is called and before close resolves. It holds no login.",
 		"When the memory asked for is gone or unreadable, Claude starts with an empty head and resumed is false. That is never an error.",
-		"The reviewer that judges mail is attached without reviewing the shell.",
+		"attachReviewer hands over the reviewer that judges mail, as the conversation box does, and the shell is not reviewed for it.",
 	],
 	turn: [
 		"qorpera_thread_turn is called once, before the model starts, and qorpera_thread_leaves once, before the turn is submitted.",
