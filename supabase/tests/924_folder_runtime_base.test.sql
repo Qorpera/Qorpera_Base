@@ -190,6 +190,9 @@ begin
 		(v_assignment ->> 'assignment_id')::uuid, (v_claim #>> '{work,job_id}')::uuid, repeat('3', 64));
 	v_lease := public.qorpera_acquire_native_provider_connection_lease(p_run, (v_runner ->> 'runner_id')::uuid, repeat('2', 64),
 		(v_assignment ->> 'assignment_id')::uuid, repeat('3', 64), 900);
+	-- WHY: accepting gives the job two minutes of real time whatever was asked for, and one build of this fixture serves a whole group of tests.
+	update public.qorpera_runner_jobs as job set lease_expires_at = least(run.deadline_at, statement_timestamp() + interval '15 minutes')
+	from public.qorpera_execution_runs as run where run.id = p_run and job.id = run.job_id;
 	-- The binding names the model the run pinned, as the runner reads it from its job.
 	select * into strict v_run from public.qorpera_execution_runs where id = p_run;
 	return jsonb_build_object('leaseId', v_lease ->> 'lease_id', 'runId', p_run, 'jobId', v_claim #>> '{work,job_id}',

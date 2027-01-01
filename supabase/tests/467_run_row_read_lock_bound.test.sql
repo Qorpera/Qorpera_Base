@@ -196,14 +196,20 @@ end $$;
 -- (PostgREST applies a called function's statement_timeout to its request, db-hoisted-tx-settings). Its outcome, and
 -- its backend's state right after the answer.
 create function pg_temp.rr_host(p_entry text, p_name text, p_args jsonb) returns jsonb language plpgsql as $$
-declare v_outcome jsonb;
+declare v_outcome jsonb; v_after jsonb;
 begin
 	perform * from dblink('rr_caller', format($q$select set_config('request.jwt.claims', '{"role":"anon"}', false),
 		set_config('request.path', %L, false), set_config('statement_timeout', %L, false)$q$, '/rpc/' || p_entry,
 		case p_entry when 'qorpera_native_host_call_long' then '25s' else '8s' end)) as c(claims text, path text, budget text);
 	perform dblink_exec('rr_caller', 'set role anon');
 	v_outcome := pg_temp.rr_send(pg_temp.rr_host_sql(p_entry, p_name, p_args));
-	v_outcome := v_outcome || jsonb_build_object('after', pg_temp.rr_caller_state());
+	-- WHY: the answer arrives a moment before its transaction has let go; one that stays open is still seen after a second.
+	for attempt in 1..40 loop
+		v_after := pg_temp.rr_caller_state();
+		exit when v_after = '{"state": "idle", "transaction": false, "locks": 0, "blockers": 0}'::jsonb;
+		perform pg_sleep(0.025);
+	end loop;
+	v_outcome := v_outcome || jsonb_build_object('after', v_after);
 	perform dblink_exec('rr_caller', 'reset role');
 	perform dblink_exec('rr_caller', 'reset all');
 	return v_outcome;
