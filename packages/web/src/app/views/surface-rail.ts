@@ -889,11 +889,10 @@ export class SurfaceRail {
 	#revealActiveRow(): void {
 		const slug = this.#pendingRevealSlug;
 		if (!slug) return;
-		const scroll = this.el.closest<HTMLElement>(".rail-scroll");
+		const { scroll, dock } = this.#window();
 		const active = [...this.#rows.values()].find((entry) => entry.el.dataset.surfaceSlug === slug)?.el;
-		if (!scroll || !active) return;
+		if (!scroll || !active || this.el.closest("[inert]")) return;
 		this.#pendingRevealSlug = undefined;
-		const dock = scroll.querySelector<HTMLElement>(":scope > .rail-dock") ?? undefined;
 		const dockRect = dock?.getBoundingClientRect();
 		this.#lastVisibleSpan = this.#visibleSpan(scroll, dock);
 		if (scroll.scrollHeight <= scroll.clientHeight) return;
@@ -910,6 +909,13 @@ export class SurfaceRail {
 		} else if (rowRect.top - margin < visibleTop) {
 			scroll.scrollTop = Math.max(0, scroll.scrollTop - (visibleTop - (rowRect.top - margin)));
 		}
+	}
+
+	#window(): { readonly scroll: HTMLElement | undefined; readonly dock: HTMLElement | undefined } {
+		const own = this.el.closest<HTMLElement>(".rail-dock");
+		if (own) return { scroll: own, dock: undefined };
+		const scroll = this.el.closest<HTMLElement>(".rail-scroll") ?? undefined;
+		return { scroll, dock: scroll?.querySelector<HTMLElement>(":scope > .rail-dock") ?? undefined };
 	}
 
 	#visibleSpan(scroll: HTMLElement, dock: HTMLElement | undefined): number {
@@ -936,8 +942,7 @@ export class SurfaceRail {
 	}
 
 	#syncRailObserver(): void {
-		const scroll = this.el.closest<HTMLElement>(".rail-scroll") ?? undefined;
-		const dock = scroll?.querySelector<HTMLElement>(":scope > .rail-dock") ?? undefined;
+		const { scroll, dock } = this.#window();
 		if (!scroll) {
 			this.#stopRailObserver();
 			return;

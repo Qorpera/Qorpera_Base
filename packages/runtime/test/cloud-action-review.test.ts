@@ -26,6 +26,7 @@ import {
 	parseCloudActionVerdict,
 	repositoryAccessCheck,
 	siteAccessCheck,
+	staysOnOwnMachine,
 	workerWorkCheck,
 } from "@qorpera/runtime/cloud-action-review";
 import { cloudClaudeFileAction } from "@qorpera/runtime/cloud-claude-home-review";
@@ -4294,6 +4295,23 @@ describe("normal work on a company machine (4 November 2026)", () => {
 		}
 	});
 
+	it("marks an act on a machine by what the review found, never by its words", () => {
+		const act = (name: string, source: "runtime" | "connector" = "runtime") => ({
+			tool: { ...machine, name, source },
+		});
+		for (const name of ["machine_run", "home_command", "home_change", "machine_screen"]) {
+			expect(staysOnOwnMachine(act(name), verdict("allow")), name).toBe(true);
+			expect(staysOnOwnMachine(act(name), verdict("allow", "none", { followsOutsideInstructions: true }))).toBe(
+				true,
+			);
+			for (const guard of ["sendsCompanyData", "deletesOutside", "moneyTermsOrAccess"] as const)
+				expect(staysOnOwnMachine(act(name), verdict("ask", "none", { [guard]: true })), guard).toBe(false);
+			expect(staysOnOwnMachine(act(name), verdict("allow", "none", null))).toBeUndefined();
+			expect(staysOnOwnMachine(act(name, "connector"), verdict("allow"))).toBeUndefined();
+		}
+		expect(staysOnOwnMachine(act("computer_browser"), verdict("allow"))).toBeUndefined();
+	});
+
 	it("keeps the guards: company data out, outside instructions, deletes, money, Ask first rules and built-in checks", () => {
 		for (const guard of Object.keys(NONE) as Array<keyof CloudActionGuards>) {
 			const held = verdict("deny", "not_requested", { [guard]: true });
@@ -4444,6 +4462,7 @@ describe("normal work on a company machine (4 November 2026)", () => {
 							reason: expect.stringContaining(`The review said deny: ${refusal.reason.slice(0, 40)}`),
 						},
 			);
+			expect(recorded[0]!.action).toMatchObject({ ownMachine: true, arguments: JSON.stringify(parsed) });
 			expect(result.run).toBe(ruled !== "cited");
 		}
 	});
