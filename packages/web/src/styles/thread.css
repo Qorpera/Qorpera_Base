@@ -120,7 +120,7 @@
 .letter[open] summary::after { transform: rotate(90deg); }
 .letter.is-waits summary > small { color: #8a5a00; }
 .letter.is-failed summary > small { color: var(--danger); }
-:root:not([data-theme="dark"]) .letter.is-failed summary > small { color: #b33a2f; }
+:root:not([data-theme="dark"]) :is(.letter.is-failed summary > small, .letter-acts .btn-danger) { color: #b33a2f; }
 :root[data-theme="dark"] .letter.is-waits summary > small { color: #f0b93a; }
 .letter-body { display: grid; gap: 9px; justify-items: start; padding: 2px 0 14px; }
 .letter-text { max-width: 62ch; white-space: pre-wrap; font-size: 13.5px; line-height: 20px; overflow-wrap: anywhere; }
@@ -360,6 +360,9 @@
 .letters-body { display: grid; gap: 26px; width: 100%; max-width: 720px; margin: 0 auto; padding: 20px 22px 60px; box-sizing: border-box; }
 .letters-body h2 { margin: 0 0 4px; color: var(--text-muted); font-size: 14px; font-weight: 620; line-height: 20px; }
 .letters-note { margin: 0; color: var(--text-muted); font-size: 13px; line-height: 19px; }
+.letters-foot { display: grid; gap: 5px; }
+.letters-foot summary { cursor: pointer; }
+.letters-foot details p { margin: 5px 0 0; }
 .letters-waiting { padding: 14px 16px; border: 1px solid var(--border-strong); border-radius: 14px; }
 .letters-first { display: grid; gap: 5px; font-size: 14px; line-height: 20px; }
 .letters-first label { display: flex; flex-direction: row; align-items: center; gap: 9px; min-height: 32px; cursor: pointer; }
@@ -382,6 +385,7 @@
 	.letters-body h2 { font-size: 15.5px; line-height: 22px; }
 	.letters-first { font-size: 16px; line-height: 23px; }
 	.letters-first label { min-height: 44px; }
+	.letters-foot summary { min-height: 32px; align-content: center; }
 	:is(.letter-acts, .company-knows, .agreement) .btn { min-height: 44px; padding-inline: 16px; font-size: 15px; }
 	.letters-first p, .letter-why, .letters-note, .letter-correct p, .thing-page-pieces li > span { font-size: 14.5px; line-height: 21px; }
 	.letter-received { font-size: 15px; line-height: 21px; }

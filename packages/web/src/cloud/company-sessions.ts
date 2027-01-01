@@ -17,6 +17,7 @@ export const NEED_KINDS = [
 	"failed",
 	"letter",
 	"letter_failed",
+	"letter_unsure",
 	"agreement",
 ] as const;
 export const STILL_WHY = [
@@ -131,7 +132,7 @@ export interface CompanyThing {
 	readonly state: MadeState;
 	readonly at: string | null;
 	readonly publishedAt: string | null;
-	readonly decided: Decided | null;
+	readonly decided: Decided | null | undefined;
 	readonly waiting: number;
 	readonly tried: boolean;
 	readonly lastTitle: string | null;
@@ -162,6 +163,7 @@ export interface CompanyDay {
 	readonly undone: readonly CompanyUndone[];
 	readonly mailsSent: number;
 	readonly mailsWait: number;
+	readonly lettersOpen: boolean;
 	readonly callsMade: number;
 	readonly serviceActs: number;
 	readonly browserRuns: number;
@@ -342,7 +344,7 @@ function parseThing(value: unknown): CompanyThing[] {
 			state,
 			at: time(thing.at, "company thing time"),
 			publishedAt: time(thing.publishedAt ?? null, "company thing time"),
-			decided: parseDecided(thing.decided),
+			decided: thing.decided === undefined ? undefined : parseDecided(thing.decided),
 			waiting: boundedInteger(thing.waiting, "company thing", 0, MANY),
 			tried: yes(thing.tried, "company thing"),
 			lastTitle: text(thing.lastTitle, "company thing"),
@@ -412,6 +414,7 @@ export function parseCompanySessions(value: unknown): CompanySessionsView {
 			}),
 			mailsSent: boundedInteger(day.mailsSent, "company day", 0, MANY),
 			mailsWait: boundedInteger(day.mailsWait ?? 0, "company day", 0, MANY),
+			lettersOpen: day.lettersOpen === true,
 			callsMade: boundedInteger(day.callsMade, "company day", 0, MANY),
 			serviceActs: boundedInteger(day.serviceActs, "company day", 0, MANY),
 			browserRuns: boundedInteger(day.browserRuns, "company day", 0, MANY),

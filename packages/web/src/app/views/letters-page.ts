@@ -1,4 +1,4 @@
-import type { Letter, Letters, LettersAskedFirst } from "../../cloud/letters.ts";
+import type { Letter, LetterRetry, Letters, LettersAskedFirst } from "../../cloud/letters.ts";
 import type { RealtimeResource } from "../../cloud/realtime.ts";
 import { h, icon } from "../../ui/dom.ts";
 import { t } from "../../ui/preferences.ts";
@@ -12,7 +12,7 @@ export interface LettersPageHost {
 	answerAt(sessionId: string): string;
 	answer(letter: Letter, yes: boolean): Promise<string | undefined>;
 	correct(letter: Letter, sendId: string, subject: string, text: string): Promise<string | undefined>;
-	retry(letter: Letter, sendId: string, again: boolean): Promise<string | undefined>;
+	retry(letter: Letter, sendId: string, retry: LetterRetry): Promise<string | undefined>;
 	askFirst(on: boolean): Promise<LettersAskedFirst>;
 	mine(name: string): boolean;
 	mailbox(): string | undefined;
@@ -71,10 +71,24 @@ export class LettersPage {
 				this.#first,
 				this.#sent,
 				h(
-					"p",
-					{ class: "letters-note" },
-					t(
-						"Everything from the company's own addresses stands here. What went out from a connected mailbox has its text there. What an agent does on a website or with a command stands here only when one of you said yes to it or its check found that it reaches outside. What an app sends by itself does not stand here.",
+					"div",
+					{ class: "letters-foot" },
+					h(
+						"p",
+						{ class: "letters-note" },
+						t("The letters from the company's own addresses stand here. What an app sends by itself does not."),
+					),
+					h(
+						"details",
+						{ class: "letters-note" },
+						h("summary", null, t("What else does not stand here?")),
+						h(
+							"p",
+							null,
+							t(
+								"What went out from a connected mailbox has its text there. What an agent does on a website or with a command stands here only when one of you said yes to it or its check found that it reaches outside.",
+							),
+						),
 					),
 				),
 			),
@@ -118,14 +132,14 @@ export class LettersPage {
 		const { view, failed } = this.#read.state;
 		const now = Date.now();
 		const letters = view?.letters ?? [];
-		const waits = letters.filter((letter) => letter.state === "waits" || letter.mayRetry);
+		const waits = letters.filter((letter) => letter.state === "waits" || letter.retry !== null);
 		const rest = letters.filter((letter) => !waits.includes(letter));
 		const options: LetterOptions = {
 			by: true,
 			answerAt: this.#host.answerAt,
 			mine: this.#host.mine,
 			answer: (letter, yes) => this.#after(this.#host.answer(letter, yes)),
-			retry: (letter, sendId, again) => this.#after(this.#host.retry(letter, sendId, again)),
+			retry: (letter, sendId, retry) => this.#after(this.#host.retry(letter, sendId, retry)),
 			correct: (letter, sendId, subject, text) => this.#after(this.#host.correct(letter, sendId, subject, text)),
 		};
 		this.#waiting.update(waits, now, options);

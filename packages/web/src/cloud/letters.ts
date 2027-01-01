@@ -4,6 +4,7 @@ import { CloudShapeError, cloudRecord, cloudUuid, oneOf, timestamp } from "./par
 
 export const LETTERS_SCHEMA = "qorpera.letters/v1";
 const STATES = ["sent", "sending", "waits", "failed"] as const;
+const RETRY = ["new", "same", "ask", "gone"] as const;
 const WHY = [
 	"yes",
 	"member",
@@ -66,7 +67,9 @@ export interface Letter {
 	readonly why: LetterWhy | null;
 	readonly answersTo: LetterReceived | null;
 	readonly mayCorrect: boolean;
-	readonly mayRetry: boolean;
+	readonly maybeSent: boolean;
+	readonly retry: (typeof RETRY)[number] | null;
+	readonly sentBy: string | null;
 }
 
 export interface Letters {
@@ -125,7 +128,9 @@ export function parseLetters(value: unknown): Letters {
 					};
 				}),
 				mayCorrect: letter.mayCorrect === true,
-				mayRetry: letter.mayRetry === true,
+				maybeSent: letter.maybeSent === true,
+				retry: known(letter.retry, RETRY) ?? null,
+				sentBy: text(letter.sentBy ?? null, "letter"),
 			};
 		}),
 		more: yes(input.more, "letters"),
@@ -172,11 +177,18 @@ export async function sendLetterCorrected(
 	});
 }
 
+export type LetterRetry = "again" | "sure" | "leave";
+
 export async function answerFailedLetter(
 	cloud: Cloud,
 	letterId: string,
 	sendId: string,
-	again: boolean,
+	retry: LetterRetry,
 ): Promise<void> {
-	await cloud.rpc("qorpera_answer_failed_letter", { p_mail_id: letterId, p_client_input_id: sendId, p_again: again });
+	await cloud.rpc("qorpera_answer_failed_letter", {
+		p_mail_id: letterId,
+		p_client_input_id: sendId,
+		p_again: retry !== "leave",
+		p_sure: retry === "sure",
+	});
 }

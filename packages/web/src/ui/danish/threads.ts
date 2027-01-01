@@ -238,7 +238,6 @@ export const THREADS: Readonly<Record<string, string>> = {
 	"Sent {time}": "Sendt {time}",
 	"Is being sent": "Er ved at blive sendt",
 	"Not sent. It waits for a yes": "Ikke sendt. Det venter på et ja",
-	"It could not be sent": "Det kunne ikke sendes",
 	"{name} answered {time}": "{name} svarede {time}",
 	"The text can not be shown here.": "Teksten kan ikke vises her.",
 	"To {names}": "Til {names}",

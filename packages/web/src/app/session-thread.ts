@@ -442,7 +442,10 @@ export class SessionThread implements ThreadSource {
 
 	#whatCameOfIt(made: SessionMade): { readonly act?: PressThing; readonly note?: string } {
 		const { act, note } = this.#takeBack(made);
-		const who = made.decided ? decidedWords(made.decided, companyNames(this.#company), Date.now()) : "";
+		const names = companyNames(this.#company);
+		const before = made.yes && made.yesBy ? { how: "yes" as const, byUserId: made.yesBy, at: null } : null;
+		const decided = made.decided ?? before;
+		const who = decided ? decidedWords(decided, names, Date.now()) : "";
 		const said = [note, who].filter(Boolean).join(" ");
 		return { ...(act ? { act } : {}), ...(said ? { note: said } : {}) };
 	}

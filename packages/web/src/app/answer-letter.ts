@@ -1,5 +1,5 @@
 import { type Cloud, CloudRpcError, connectionLost, describeError } from "../cloud/client.ts";
-import { answerFailedLetter, type Letter, sendLetterCorrected } from "../cloud/letters.ts";
+import { answerFailedLetter, type Letter, type LetterRetry, sendLetterCorrected } from "../cloud/letters.ts";
 import { t } from "../ui/preferences.ts";
 import { type CompanyController, needsModelAccount } from "./company.ts";
 import { CompanyMail } from "./company-mail.ts";
@@ -39,13 +39,17 @@ export async function retryLetter(
 	cloud: Cloud,
 	{ letterId }: Letter,
 	sendId: string,
-	again: boolean,
+	retry: LetterRetry,
 ): Promise<string | undefined> {
 	try {
-		await answerFailedLetter(cloud, letterId, sendId, again);
+		await answerFailedLetter(cloud, letterId, sendId, retry);
 		return undefined;
 	} catch (error) {
 		if (connectionLost(error)) return describeError(error);
+		if (error instanceof CloudRpcError && error.code === "55000" && error.details === "ask")
+			return t("It may have reached them. Look at it once more before you send it.");
+		if (error instanceof CloudRpcError && error.code === "0A000")
+			return t("The mailbox is paused or removed, so nothing goes out from it.");
 		if (error instanceof CloudRpcError && error.code === "55000") return t("It no longer waits.");
 		if (error instanceof CloudRpcError && error.code === "54000")
 			return t("The company has sent as many letters as it may for now.");

@@ -10,7 +10,7 @@ import { surfacesOf } from "../surfaces-store.ts";
 import { nowTone } from "../thread-words.ts";
 import { threadsOf, threadsOn } from "../threads.ts";
 import { askForSession, openOldNeeds } from "./company-home.ts";
-import { SessionList } from "./session-list.ts";
+import { hasAgreementCard, SessionList } from "./session-list.ts";
 import { threadRows } from "./thread-list.ts";
 
 const SQUARES = 24;
@@ -117,6 +117,7 @@ export class SessionRail {
 		this.#home.classList.toggle("active", atHome);
 		if (atHome) this.#home.setAttribute("aria-current", "page");
 		else this.#home.removeAttribute("aria-current");
+		this.#list.beside = (need) => atHome && hasAgreementCard(this.#company, need);
 		this.#list.update(
 			view,
 			now,

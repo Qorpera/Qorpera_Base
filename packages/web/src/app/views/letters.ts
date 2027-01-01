@@ -1,10 +1,11 @@
-import type { Letter, LetterAnswer, LetterReceived } from "../../cloud/letters.ts";
+import type { Letter, LetterAnswer, LetterReceived, LetterRetry } from "../../cloud/letters.ts";
 import { button, h } from "../../ui/dom.ts";
 import { t } from "../../ui/preferences.ts";
 import { clockWords } from "../company-words.ts";
 import { letterWhyWords } from "../letter-words.ts";
+import { surePress } from "./sure-press.ts";
 
-function stateWords({ state, at }: Letter, now: number): string {
+function stateWords({ state, at, maybeSent }: Letter, now: number): string {
 	const time = clockWords(at, now);
 	switch (state) {
 		case "sent":
@@ -14,7 +15,7 @@ function stateWords({ state, at }: Letter, now: number): string {
 		case "waits":
 			return t("Not sent. It waits for a yes");
 		case "failed":
-			return t("It could not be sent");
+			return maybeSent ? t("Maybe sent: no answer came back when it was sent") : t("Not sent");
 	}
 }
 
@@ -38,7 +39,7 @@ export interface LetterOptions {
 	readonly by: boolean;
 	answerAt(sessionId: string): string;
 	answer?(letter: Letter, yes: boolean): Promise<string | undefined>;
-	retry?(letter: Letter, sendId: string, again: boolean): Promise<string | undefined>;
+	retry?(letter: Letter, sendId: string, retry: LetterRetry): Promise<string | undefined>;
 	correct?(letter: Letter, sendId: string, subject: string, text: string): Promise<string | undefined>;
 	mine(name: string): boolean;
 }
@@ -73,22 +74,42 @@ function settling(letter: Letter, elsewhere: string | undefined, said: (words: s
 
 function retryPresses(
 	letter: Letter,
-	retry: NonNullable<LetterOptions["retry"]>,
+	{ retry, mine }: LetterOptions & { readonly retry: NonNullable<LetterOptions["retry"]> },
 	said: (words: string) => void,
 ): HTMLElement {
 	const { box, acts, settle, sendId } = settling(letter, undefined, said);
+	const again = (way: LetterRetry) => void settle(() => retry(letter, sendId, way), t("It is being sent again."));
+	const name = letter.by && !mine(letter.by) ? letter.by : undefined;
+	if (name && letter.retry !== "gone")
+		box.prepend(
+			h(
+				"p",
+				null,
+				letter.retry === "same"
+					? t("It goes out once more as it is, under the name {name}.", { name })
+					: t("It is sent in your name. {name} wrote the words.", { name }),
+			),
+		);
+	if (letter.retry === "gone")
+		box.prepend(h("p", null, t("Its words are no longer kept, so it can not be sent again.")));
+	else
+		acts.append(
+			letter.retry === "ask"
+				? surePress(
+						{
+							label: t("Send it again"),
+							sure: t("It may have reached them. Send it anyway?"),
+							busy: false,
+							press: () => again("sure"),
+						},
+						{ small: true },
+					)
+				: button(t("Send it again"), () => again("again"), { primary: true, small: true }),
+		);
 	acts.append(
-		button(t("Send it again"), () => void settle(() => retry(letter, sendId, true), t("It is being sent again.")), {
-			primary: true,
+		button(t("Leave it"), () => void settle(() => retry(letter, sendId, "leave"), t("You left it at that.")), {
 			small: true,
 		}),
-		button(
-			t("Leave it"),
-			() => void settle(() => retry(letter, sendId, false), t("It was not sent, and you left it at that.")),
-			{
-				small: true,
-			},
-		),
 	);
 	return box;
 }
@@ -190,14 +211,18 @@ function letterRow(letter: Letter, now: number, options: LetterOptions): Row {
 		[
 			stateWords(letter, now),
 			answers.length ? t("answered") : "",
-			by && letter.by ? t("written by {name}", { name: letter.by }) : "",
+			by && letter.by
+				? letter.sentBy
+					? t("written by {name}, sent by {sender}", { name: letter.by, sender: letter.sentBy })
+					: t("written by {name}", { name: letter.by })
+				: "",
 		]
 			.filter(Boolean)
 			.join(" · "),
 	);
 	const el = h(
 		"details",
-		{ class: `letter is-${state}${letter.mayRetry ? " may-retry" : ""}`, "data-letter": letter.letterId },
+		{ class: `letter is-${state}`, "data-letter": letter.letterId },
 		h(
 			"summary",
 			null,
@@ -229,7 +254,9 @@ function letterRow(letter: Letter, now: number, options: LetterOptions): Row {
 							: t("The letter is longer than what stands here."),
 					)
 				: null,
-			letter.mayRetry && options.retry ? retryPresses(letter, options.retry, (words) => row.said(words)) : null,
+			letter.retry && options.retry
+				? retryPresses(letter, { ...options, retry: options.retry }, (words) => row.said(words))
+				: null,
 			state === "waits" && answerIn
 				? answer && text !== null && !cut
 					? answerPresses(letter, { ...options, answer }, answerAt(answerIn), (words) => row.said(words))

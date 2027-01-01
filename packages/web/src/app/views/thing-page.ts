@@ -1,4 +1,5 @@
 import type { SurfaceSession, SurfaceSummary } from "@qorpera/contracts";
+import { CloudRpcError } from "../../cloud/client.ts";
 import type { ThingHistory } from "../../cloud/thing-history.ts";
 import { button, h, icon } from "../../ui/dom.ts";
 import { t } from "../../ui/preferences.ts";
@@ -184,8 +185,11 @@ export class ThingPage {
 		try {
 			this.#history = await this.#host.history(surface.id, this.#abort.signal);
 			this.update();
-		} catch {
-			if (this.#historyAt === of) this.#historyAt = "";
+		} catch (error) {
+			if (error instanceof CloudRpcError && error.missing) return;
+			setTimeout(() => {
+				if (this.#historyAt === of) this.#historyAt = "";
+			}, 30_000);
 		}
 	}
 
