@@ -6832,51 +6832,63 @@ describe("a run of a repository's checks in the session's machine (own code stor
 		expect(f.ran()).toHaveLength(2);
 	});
 
+	const BUDGET_UNTIL_OUTPUT_IS_READ_MS = 301;
+	const STOP_UNTIL_FOURTH_CANCEL_MS = 303;
+	// WHY: a limit in real milliseconds is over at once on a busy machine. These two end at what the run does: once the output
+	// of its stuck command is read, and at the fourth time it is asked to stop.
+	const limitsByEvents = () => {
+		const real = AbortSignal.timeout.bind(AbortSignal);
+		let over = false;
+		let stopPassedAt = Number.NEGATIVE_INFINITY;
+		let runsOn = (_commandId: string): boolean => false;
+		const passesOnce = (seen: () => boolean, passed = (): void => {}): AbortSignal => {
+			const bound = new AbortController();
+			void (async () => {
+				while (!over && !seen()) await new Promise((resolve) => setTimeout(resolve, 1));
+				passed();
+				bound.abort(new DOMException("The operation was aborted due to timeout", "TimeoutError"));
+			})();
+			return bound.signal;
+		};
+		const timeouts = vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
+			const reads = mocked.guestOutput.mock.calls.length;
+			const cancelled = mocked.guestCancel.mock.calls.length;
+			if (ms === BUDGET_UNTIL_OUTPUT_IS_READ_MS)
+				return passesOnce(() =>
+					mocked.guestOutput.mock.calls
+						.slice(reads)
+						.some(([request]) => runsOn((request as { commandId: string }).commandId)),
+				);
+			if (ms === STOP_UNTIL_FOURTH_CANCEL_MS)
+				return passesOnce(
+					() => mocked.guestCancel.mock.calls.length - cancelled >= 4,
+					() => {
+						stopPassedAt = performance.now();
+					},
+				);
+			return real(ms);
+		});
+		onTestFinished(() => {
+			over = true;
+			timeouts.mockRestore();
+		});
+		return {
+			stuckIs: (given: typeof runsOn) => {
+				runsOn = given;
+			},
+			sinceStopPassed: () => performance.now() - stopPassedAt,
+		};
+	};
+
 	describe("a run whose command does not stop (release review r1, F1)", () => {
-		const BUDGET_UNTIL_OUTPUT_IS_READ_MS = 301;
-		const STOP_UNTIL_FOURTH_CANCEL_MS = 303;
 		const boundedFixture = async (options: { budgetMs?: number } = {}) => {
-			const real = AbortSignal.timeout.bind(AbortSignal);
-			let over = false;
-			let stopPassedAt = Number.NEGATIVE_INFINITY;
-			let runsOn = (_commandId: string): boolean => false;
-			const passesOnce = (seen: () => boolean, passed = (): void => {}): AbortSignal => {
-				const bound = new AbortController();
-				void (async () => {
-					while (!over && !seen()) await new Promise((resolve) => setTimeout(resolve, 1));
-					passed();
-					bound.abort(new DOMException("The operation was aborted due to timeout", "TimeoutError"));
-				})();
-				return bound.signal;
-			};
-			const timeouts = vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
-				const reads = mocked.guestOutput.mock.calls.length;
-				const cancelled = mocked.guestCancel.mock.calls.length;
-				if (ms === BUDGET_UNTIL_OUTPUT_IS_READ_MS)
-					return passesOnce(() =>
-						mocked.guestOutput.mock.calls
-							.slice(reads)
-							.some(([request]) => runsOn((request as { commandId: string }).commandId)),
-					);
-				if (ms === STOP_UNTIL_FOURTH_CANCEL_MS)
-					return passesOnce(
-						() => mocked.guestCancel.mock.calls.length - cancelled >= 4,
-						() => {
-							stopPassedAt = performance.now();
-						},
-					);
-				return real(ms);
-			});
-			onTestFinished(() => {
-				over = true;
-				timeouts.mockRestore();
-			});
+			const limits = limitsByEvents();
 			const f = await checksFixture({ ...options, stopMs: STOP_UNTIL_FOURTH_CANCEL_MS });
-			runsOn = (commandId) => {
+			limits.stuckIs((commandId) => {
 				const command = f.commands.get(commandId);
 				return command !== undefined && checkOf(command.run) !== undefined && command.ending.state === "running";
-			};
-			return { ...f, sinceStopPassed: () => performance.now() - stopPassedAt };
+			});
+			return { ...f, sinceStopPassed: limits.sinceStopPassed };
 		};
 		const stuck = async () => {
 			const f = await boundedFixture({ budgetMs: BUDGET_UNTIL_OUTPUT_IS_READ_MS });
@@ -8574,12 +8586,17 @@ describe("a run of a repository's checks in the session's machine (own code stor
 			/** ...and when its start was never answered. */
 			const unanswered = lost("UNCLASSIFIED");
 			/** A fixture whose `kind` never ends by itself, past a budget: its stop is what the test says. */
-			const stuck = async () =>
-				siteFixture({
-					budgetMs: 800,
+			const stuck = async () => {
+				const limits = limitsByEvents();
+				const f = await siteFixture({
+					budgetMs: BUDGET_UNTIL_OUTPUT_IS_READ_MS,
+					stopMs: STOP_UNTIL_FOURTH_CANCEL_MS,
 					boundaries: [CARRIES],
 					...(kind === "collect" ? { collect: { state: "running" } } : { drop: { state: "running" } }),
 				});
+				limits.stuckIs((commandId) => f.commands.get(commandId)?.ending.state === "running");
+				return f;
+			};
 			const cancels = () =>
 				mocked.guestCancel.mock.calls.map(([request]) => (request as { commandId: string }).commandId);
 			/** The guest takes every cancel of `commandId`, and it runs on. */
