@@ -468,6 +468,9 @@ export class SharedCloudSecretBrokerCompanies implements CloudSecretBrokerCompan
 						claude: {
 							readClaudeLogin: helper.readClaudeLogin.bind(helper),
 							useClaudeReset: helper.useClaudeReset.bind(helper),
+							...(helper.readClaudeYearKeyUsage
+								? { readClaudeYearKeyUsage: helper.readClaudeYearKeyUsage.bind(helper) }
+								: {}),
 						},
 					}
 				: {}),
