@@ -3078,6 +3078,10 @@ company until an operator sets `threads_from`. The shapes and the promises of ev
    or three that only found out what is not so, it is taken back and says why, and the second time it ends. Mending
    counts every second time, what a person asked for never does. Five rounds in a row that broke off take it back too.
    A plan that ran out, and a round that could not begin, count as neither.
+   **It builds only so far ahead of a yes**: five new things in a repository (`threads_ahead`), counted afresh after a person's
+   yes, no or word. What it adds after that moves nothing. A round that moved nothing while a piece waits for a yes is not
+   held against the thread: it rests, and after three it stands, says what waits and since when, and goes on by itself as soon as
+   somebody has answered. A no to several things at once names them all, and the thread may hand in the others again.
 4. **A person comes first.** A person's words begin a round without waiting for a place, a rest or the nightly care,
    also in a thread that was taken back: there it may answer, and hands nothing in until a person changes its goal or starts it again.
    A word starts one round. One that a round left unheard is told again in the rounds that come anyway.
