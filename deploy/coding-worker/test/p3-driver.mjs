@@ -1335,7 +1335,7 @@ async function proveThreads(ids) {
 		const sites = executor.siteRuns.map((run) => run.state);
 		if (checked[handIn]?.outcome !== "staged" || sites.join() !== "succeeded" || executor.checkRuns.map((run) => run.state).join() !== "passed")
 			fail(`the shop's hand-in after that: ${JSON.stringify({ checked, sites, checks: executor.checkRuns })}`);
-		pass(`the shop's hand-in is staged after its check and after its site was collected, both with its own secrets (${elapsed()})`);
+		pass(`the shop's hand-in is staged after its check, which passes only with exactly its own secrets, and after its site was collected (${elapsed()})`);
 		console.log("THREADS PROVEN");
 		return;
 	}

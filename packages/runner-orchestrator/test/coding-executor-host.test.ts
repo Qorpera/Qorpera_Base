@@ -7588,6 +7588,54 @@ describe("a run of a repository's checks in the session's machine (own code stor
 			};
 		}
 
+		it("collects the site of a thread's hand-in with the secrets and the names of its own repository only", async () => {
+			const values: Record<string, Record<string, string>> = {
+				home: { NOTES_KEY: "notes-key-CANARY-1" },
+				"acme/shop": { SHOP_KEY: "shop-key-CANARY-1", PAY_KEY: "pay-key-of-both-CANARY" },
+				"acme/portal": { PORTAL_KEY: "portal-key-CANARY-1", PAY_KEY: "pay-key-of-both-CANARY" },
+			};
+			const f = await siteFixture({ secrets: {} });
+			f.vault.mockImplementation(async ({ repository }) => {
+				const environment = values[repository ?? "home"] ?? {};
+				const secretIds = Object.fromEntries(
+					Object.entries(environment).map(([name, value]) => [name, `id of ${value}`]),
+				);
+				return { environment, mask: [], ...(repository === undefined ? {} : { secretIds }) };
+			});
+			const things = ["shop", "portal"].map((name) => ({
+				surfaceId: randomUUID(),
+				slug: name,
+				title: name,
+				repository: { host: "qorpera" as const, owner: "acme", name, baseBranch: "main" },
+				subpath: null,
+				started: true,
+				recorded: false,
+				settled: [],
+			}));
+			f.claim.thread = { threadId: randomUUID(), number: 1, round: 1, things };
+			const checkHandIn = vi.fn<CodingThreadRepositories["checkHandIn"]>(async (session, { headSha }, signal) => {
+				const input = { commit: headSha, checks: CHECKS.slice(0, 1), attempt: 1, site: RECIPE };
+				expect(await session.runChecks?.(input, signal)).toMatchObject({ state: "passed", site: MADE });
+				return { outcome: "unchanged" };
+			});
+			Object.assign(f.repositories, { checkHandIn });
+			for (const [place, one] of things.entries()) {
+				await f.host.checkHandIn(
+					f.claim,
+					{ handInId: randomUUID(), headSha: COMMIT, checks: true, ...one },
+					place,
+					f.signal,
+				);
+				const { environment } = f.command("collect");
+				const own = values[`acme/${one.slug}`] as Record<string, string>;
+				expect(environment.QORPERA_SITE_SECRET_NAMES).toBe(Object.keys(own).sort().join(" "));
+				expect(
+					Object.fromEntries(Object.entries(environment).filter(([, value]) => value.includes("CANARY"))),
+				).toEqual(own);
+			}
+			expect(f.kinds().filter((kind) => kind === "collect")).toHaveLength(2);
+		});
+
 		it("takes nothing without a recipe: no command after the checks, no boundary of its own, and no site", async () => {
 			const f = await siteFixture();
 			expect(await f.run()).toEqual({
