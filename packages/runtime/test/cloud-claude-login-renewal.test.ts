@@ -1,7 +1,8 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { chmod, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { ClaudeLoginReader } from "@qorpera/runtime/cloud-claude-login-reader";
 import {
 	type ClaudeLoginCheck,
 	type ClaudeLoginRenewalAuthority,
@@ -667,36 +668,94 @@ describe("the helper's check, with Claude Code's own status", () => {
 	}
 
 	const files = { ".credentials.json": b64(credentials("v1")), ".claude.json": b64(SETTINGS) };
+	const ending = (tag: string, minutes: number) =>
+		JSON.stringify({
+			claudeAiOauth: {
+				accessToken: `${CANARY}-${tag}`,
+				refreshToken: `${CANARY}-r-${tag}`,
+				expiresAt: Date.now() + minutes * 60_000,
+			},
+		});
+	const save = (text: string) =>
+		`printf '%s' '${text}' > "$CLAUDE_CONFIG_DIR/new" && mv "$CLAUDE_CONFIG_DIR/new" "$CLAUDE_CONFIG_DIR/.credentials.json"`;
+	const LOGGED_IN = `echo '{"loggedIn": true, "authMethod": "claude.ai"}'`;
+	const LOGGED_OUT = `echo '{"loggedIn": false, "authMethod": "none"}'; exit 1`;
 
-	it("answers renewed with the file Claude Code rewrote, unchanged, refused or failed, and leaves nothing", async () => {
-		const cases: [string, ClaudeLoginCheck["outcome"]][] = [
-			[
-				`[ "$*" = "auth status --json" ] || exit 9\nprintf '%s' '${credentials("v2")}' > "$CLAUDE_CONFIG_DIR/.credentials.json.new" && mv "$CLAUDE_CONFIG_DIR/.credentials.json.new" "$CLAUDE_CONFIG_DIR/.credentials.json"\necho '{"loggedIn": true, "authMethod": "claude.ai"}'`,
-				"renewed",
-			],
-			[`echo '{"loggedIn": true}'`, "unchanged"],
-			[`echo '{"loggedIn": false, "authMethod": "none"}'; exit 1`, "refused"],
-			[`echo 'not json'`, "failed"],
-			[`echo '{"loggedIn": true}'; exit 3`, "failed"],
-			[
-				`printf '%s' '${credentials("v2")}' > "$CLAUDE_CONFIG_DIR/.credentials.json"; echo 'cut short'; exit 3`,
-				"renewed",
-			],
-			[`rm "$CLAUDE_CONFIG_DIR/.credentials.json"; echo '{"loggedIn": true}'`, "failed"],
-		];
-		for (const [script, outcome] of cases) {
-			const fake = await fakeClaude(script);
-			const driver = new OfficialCliNativeHarnessDriver("/nonexistent/codex", fake.path, undefined);
-			const check = await checkClaudeLogin(
-				{ driver, temporaryRoot: fake.temporaryRoot },
-				files,
-				AbortSignal.timeout(10_000),
-			);
-			expect(check.outcome).toBe(outcome);
-			if (check.outcome === "renewed")
-				expect(Buffer.from(check.credentials, "base64").toString()).toBe(credentials("v2"));
-			expect(await readdir(fake.temporaryRoot)).toEqual([]);
+	async function check(login: string, commands: { renewal?: string; status: string }) {
+		const fake = await fakeClaude(`echo "$1" >> "$(dirname "$0")/calls"
+case "$*" in
+"auth status --json") ${commands.status} ;;
+"-p x "*) ${commands.renewal ?? "exit 9"}; echo ended >> "$(dirname "$0")/calls"; exit 1 ;;
+*) exit 9 ;;
+esac`);
+		const outcome = await checkClaudeLogin(
+			{
+				driver: new OfficialCliNativeHarnessDriver("/nonexistent/codex", fake.path, undefined),
+				renewal: new ClaudeLoginReader({ claudePath: fake.path, temporaryRoot: fake.temporaryRoot }),
+				temporaryRoot: fake.temporaryRoot,
+			},
+			{ ...files, ".credentials.json": b64(login) },
+			AbortSignal.timeout(20_000),
+		);
+		expect(await readdir(fake.temporaryRoot)).toEqual([]);
+		const calls = (await readFile(join(dirname(fake.path), "calls"), "utf8")).trim().split("\n");
+		return { outcome, calls };
+	}
+
+	it("asks only for Claude Code's status while the token has more than five minutes left", async () => {
+		for (const [status, outcome] of [
+			[LOGGED_IN, "unchanged"],
+			[LOGGED_OUT, "refused"],
+			["echo 'not json'", "failed"],
+			[`${LOGGED_IN}; exit 3`, "failed"],
+			[`rm "$CLAUDE_CONFIG_DIR/.credentials.json"; ${LOGGED_IN}`, "failed"],
+		] as const)
+			expect(await check(ending("v1", 6), { status })).toEqual({ outcome: { outcome }, calls: ["auth"] });
+	});
+
+	it("keeps a file Claude Code changed even when its status ends badly", async () => {
+		const next = ending("v2", 480);
+		expect(await check(ending("v1", 6), { status: `${save(next)}; echo 'cut short'; exit 3` })).toEqual({
+			outcome: { outcome: "renewed", credentials: b64(next) },
+			calls: ["auth"],
+		});
+	});
+
+	it("renews a token at its end with a command that needs it, and waits until the new one is saved", async () => {
+		for (const minutes of [4.9, 0, -900]) {
+			const next = ending("v2", 480);
+			const renewal = `${save(ending("v1b", minutes))}; sleep 0.5; ${save(next)}; sleep 30`;
+			const started = Date.now();
+			expect(await check(ending("v1", minutes), { renewal, status: LOGGED_IN })).toEqual({
+				outcome: { outcome: "renewed", credentials: b64(next) },
+				calls: ["-p", "auth"],
+			});
+			expect(Date.now() - started).toBeLessThan(15_000);
 		}
+	});
+
+	it("counts a token at its end that was not renewed as failed, and says so", async () => {
+		const said = output.length;
+		expect((await check(ending("v1", -900), { renewal: ":", status: LOGGED_IN })).outcome).toEqual({
+			outcome: "failed",
+		});
+		expect((await check(ending("v1", 4), { renewal: "exit 1", status: LOGGED_IN })).outcome).toEqual({
+			outcome: "failed",
+		});
+		expect((await check(credentials("v1"), { renewal: ":", status: LOGGED_IN })).outcome).toEqual({
+			outcome: "failed",
+		});
+		expect(output.slice(said)).toEqual([
+			"Model login helper: Claude Code did not renew a login whose token has ended; its check counts as failed.",
+			"Model login helper: Claude Code did not renew a login whose token is about to end; its check counts as failed.",
+			"Model login helper: a Claude login does not say when its token ends; its check counts as failed.",
+		]);
+	});
+
+	it("answers refused when Claude Code signed the login out as it renewed", async () => {
+		expect(
+			(await check(ending("v1", -1), { renewal: save('{"claudeAiOauth":{}}'), status: LOGGED_OUT })).outcome,
+		).toEqual({ outcome: "refused" });
 	});
 
 	it("serves the check over the helper's socket, for an authenticated client only", async () => {

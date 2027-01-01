@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """How the pinned Claude Code renews its sign-in, against renewal-stub.py behind renewal-proxy.py (no real sign-in).
+Its `.claude.json` is a bare one, with which `auth status` renews on 2.1.358 too; with the file a real sign-in leaves it
+does not. What the vault's check does is check-proof.sh's question.
 Usage (as root, renewal-probe.sh makes the folder): renewal-probe.py ROOT CLAUDE CA CERT KEY start|midrun BUFFER_S|inside|vault"""
 import json, os, shutil, signal, socket, subprocess, sys, threading, time
 

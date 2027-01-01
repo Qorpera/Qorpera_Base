@@ -28,6 +28,7 @@ const CHECK_BUDGET_MS = 45_000;
 const SAVE_DEADLINE_MS = 15_000;
 const IDLE_PER_PASS = 4;
 const BUSY_RETRY_MS = 500;
+const CLAUDE_RENEWS_WITHIN_MS = 5 * 60_000;
 
 async function zeroFile(path: string, size: number): Promise<void> {
 	const handle = await open(path, "r+");
@@ -124,14 +125,39 @@ export interface ClaudeLoginStatusDriver {
 	): Promise<{ readonly exitedOk: boolean; readonly loggedIn: boolean | undefined }>;
 }
 
+export interface ClaudeLoginRenewalCommand {
+	renewClaudeLogin(identityRoot: string, signal: AbortSignal): Promise<void>;
+}
+
+function claudeLoginTokenEndsAt(credentials: Buffer): number | undefined {
+	try {
+		const held = JSON.parse(credentials.toString("utf8")) as { claudeAiOauth?: { expiresAt?: unknown } };
+		const end = held.claudeAiOauth?.expiresAt;
+		return typeof end === "number" && Number.isFinite(end) ? end : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+export function claudeLoginTokenIsDue(credentials: Buffer): boolean {
+	const endsAt = claudeLoginTokenEndsAt(credentials);
+	return endsAt === undefined || endsAt - Date.now() <= CLAUDE_RENEWS_WITHIN_MS;
+}
+
 export async function checkClaudeLogin(
-	options: { readonly driver: ClaudeLoginStatusDriver; readonly temporaryRoot: string },
+	options: {
+		readonly driver: ClaudeLoginStatusDriver;
+		readonly renewal: ClaudeLoginRenewalCommand;
+		readonly temporaryRoot: string;
+	},
 	files: ClaudeLoginFiles,
 	signal: AbortSignal,
 ): Promise<ClaudeLoginCheck> {
 	const sent = claudeLoginCheckFiles(files);
 	const root = await mkdtemp(join(options.temporaryRoot, "qorpera-claude-check-"));
 	const before = Buffer.from(sent[".credentials.json"] as string, "base64");
+	const endsAt = claudeLoginTokenEndsAt(before);
+	const due = claudeLoginTokenIsDue(before);
 	let after: Buffer | undefined;
 	try {
 		await mkdir(join(root, "claude"), { mode: 0o700 });
@@ -145,6 +171,9 @@ export async function checkClaudeLogin(
 				bytes.fill(0);
 			}
 		}
+		// WHY: `claude auth status` starts a renewal and may exit before it is sent (always, on 2.1.358); only a command
+		// that needs the token waits for it.
+		if (due) await options.renewal.renewClaudeLogin(root, signal).catch(() => undefined);
 		let status: Awaited<ReturnType<ClaudeLoginStatusDriver["claudeLoginStatus"]>> | undefined;
 		try {
 			status = await options.driver.claudeLoginStatus(root, signal);
@@ -160,6 +189,14 @@ export async function checkClaudeLogin(
 		if (after && after.byteLength >= 2 && !after.equals(before))
 			return { outcome: "renewed", credentials: after.toString("base64") };
 		if (!status?.exitedOk || status.loggedIn !== true || !after) return { outcome: "failed" };
+		if (due) {
+			console.error(
+				endsAt === undefined
+					? "Model login helper: a Claude login does not say when its token ends; its check counts as failed."
+					: `Model login helper: Claude Code did not renew a login whose token ${endsAt <= Date.now() ? "has ended" : "is about to end"}; its check counts as failed.`,
+			);
+			return { outcome: "failed" };
+		}
 		return { outcome: "unchanged" };
 	} finally {
 		before.fill(0);

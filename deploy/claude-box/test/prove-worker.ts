@@ -425,36 +425,44 @@ select pg_temp.base_claims('service_role') \\g /dev/null
 				return [];
 			}
 		};
+		const asNobody = async (root: string, args: string[], signal: AbortSignal) => {
+			mkdirSync(join(root, "home"), { recursive: true, mode: 0o700 });
+			spawnSync("chown", ["-R", "65534:65534", root]);
+			const child = spawn("setpriv", ["--reuid=65534", "--regid=65534", "--clear-groups", `${P}/claude`, ...args], {
+				cwd: root,
+				env: {
+					HOME: join(root, "home"),
+					PATH: "/usr/bin:/bin",
+					CLAUDE_CONFIG_DIR: join(root, "claude"),
+					HTTPS_PROXY: `http://127.0.0.1:${renewalProxyPort}`,
+					NODE_EXTRA_CA_CERTS: `${P}/tls/ca.pem`,
+					DISABLE_AUTOUPDATER: "1",
+					CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+					DISABLE_TELEMETRY: "1",
+					DISABLE_ERROR_REPORTING: "1",
+					NO_COLOR: "1",
+				},
+				stdio: ["ignore", "pipe", "pipe"],
+				signal,
+			});
+			let text = "";
+			child.stdout.on("data", (chunk) => {
+				text += chunk;
+			});
+			child.stderr.on("data", (chunk) => {
+				text += chunk;
+			});
+			return { code: await new Promise<number | null>((resolve) => child.once("close", resolve)), text };
+		};
 		const statusAsNobody = {
 			claudeLoginStatus: async (root: string, signal: AbortSignal) => {
-				mkdirSync(join(root, "home"), { mode: 0o700 });
-				spawnSync("chown", ["-R", "65534:65534", root]);
-				const child = spawn("setpriv", ["--reuid=65534", "--regid=65534", "--clear-groups", `${P}/claude`, "auth", "status", "--json"], {
-					cwd: root,
-					env: {
-						HOME: join(root, "home"),
-						PATH: "/usr/bin:/bin",
-						CLAUDE_CONFIG_DIR: join(root, "claude"),
-						HTTPS_PROXY: `http://127.0.0.1:${renewalProxyPort}`,
-						NODE_EXTRA_CA_CERTS: `${P}/tls/ca.pem`,
-						DISABLE_AUTOUPDATER: "1",
-						CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
-						DISABLE_TELEMETRY: "1",
-						DISABLE_ERROR_REPORTING: "1",
-						NO_COLOR: "1",
-					},
-					stdio: ["ignore", "pipe", "pipe"],
-					signal,
-				});
-				let text = "";
-				child.stdout.on("data", (chunk) => {
-					text += chunk;
-				});
-				child.stderr.on("data", (chunk) => {
-					text += chunk;
-				});
-				const code = await new Promise<number | null>((resolve) => child.once("close", resolve));
+				const { code, text } = await asNobody(root, ["auth", "status", "--json"], signal);
 				return { exitedOk: code === 0, loggedIn: claudeStatusLoggedIn(text) };
+			},
+		};
+		const renewalAsNobody = {
+			renewClaudeLogin: async (root: string, signal: AbortSignal) => {
+				await asNobody(root, ["-p", "x", "--setting-sources", "user", "--strict-mcp-config", "--tools", ""], signal);
 			},
 		};
 		const PRINCIPAL = "12680000-0000-4000-8000-000000000050";
@@ -463,7 +471,11 @@ select pg_temp.base_claims('service_role') \\g /dev/null
 			keyring,
 			checker: {
 				checkClaudeLogin: (files, signal) =>
-					checkClaudeLogin({ driver: statusAsNobody, temporaryRoot: join(renewalDir, "checks") }, files, signal),
+					checkClaudeLogin(
+						{ driver: statusAsNobody, renewal: renewalAsNobody, temporaryRoot: join(renewalDir, "checks") },
+						files,
+						signal,
+					),
 			},
 			authority: {
 				takeClaudeLoginRenewal: async (request) =>
