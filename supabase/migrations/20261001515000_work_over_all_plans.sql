@@ -16,7 +16,8 @@ returns boolean language sql stable security definer set search_path = '' as $$
 			and pulse.target_surface_slug is null and pulse.enabled and pulse.claude_binding_id is not null
 			and pulse.owner_user_id = p_user_id
 		join public.qorpera_plan_shares_standing(p_login_id) as share on share.profile_id = company.profile_id
-			and share.owner_user_id = p_user_id and share.claude_login_id is not null and share.share_percent > 0
+			and share.owner_user_id = p_user_id and share.claude_login_id is not null
+			and (share.share_percent > 0 or not company.all_plans)
 		where company.profile_id = p_profile_id
 			and (company.all_plans or share.login_id = public.qorpera_binding_plan(pulse.claude_binding_id)))
 $$;
@@ -466,6 +467,8 @@ declare
 			E'\t\t\tif v_auto.claude_binding_id is not null then\n\t\t\t\tv_auto.claude_binding_id := public.qorpera_surface_automation_claude_binding(automation)',
 			E'\t\t\tif v_auto.claude_binding_id is not null then\n\t\t\t\tperform public.qorpera_check_in_takes_plan(v_auto.id, v_now);\n'
 			|| E'\t\t\t\tv_auto.claude_binding_id := public.qorpera_surface_automation_claude_binding(automation)'],
+		array['public.qorpera_surface_claim_pending_jobs_for_lane(integer,text)',
+			E'\t\t\torder by s.created_at asc\n\t\t\tlimit v_cap\n', E'\t\t\torder by s.created_at, s.id\n\t\t\tlimit v_cap\n'],
 		array['public.qorpera_read_plan_rooms(uuid)',
 			E'''early'', coalesce(share.early, false), ''byDay'', coalesce(share.by_day, false),\n',
 			E'''early'', coalesce(share.early, false), ''byDay'', coalesce(share.by_day, false),\n'

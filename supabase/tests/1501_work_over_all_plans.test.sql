@@ -95,6 +95,17 @@ begin
 end $$;
 rollback to savepoint ap_ready;
 
+do $$
+declare v uuid[];
+begin
+	update public.qorpera_plan_shares set share_percent = 0;
+	perform pg_temp.ap_places('login', 0, '5 days', 'share_used');
+	v := array[pg_temp.fp_company('shop', 'A'), pg_temp.fp_company('shop', 'B')];
+	perform pg_temp.fp_pass();
+	perform pg_temp.ap_expect('queued one, queued one', '1: off, a share of nothing holds the company''s work back, as before', variadic v);
+end $$;
+rollback to savepoint ap_ready;
+
 update public.qorpera_fill_places_companies set all_plans = true;
 savepoint ap_on;
 
