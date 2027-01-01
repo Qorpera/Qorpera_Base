@@ -79,6 +79,10 @@ export const FOUNDING: Record<string, string> = {
 	"Add as spectator": "Tilføj som tilskuer",
 	"Builds with you, on their own subscription.": "Bygger med dig, på sit eget abonnement.",
 	"Follows the chats. No subscription.": "Følger chattene. Intet abonnement.",
+	"The email did not go out.": "Mailen blev ikke sendt.",
+	"The link is copied.": "Linket er kopieret.",
+	"Send them the link: they sign in as {email} and find the invitation.":
+		"Send dem linket: de logger ind som {email} og finder invitationen.",
 	"Your friends could not be read.": "Dine venner kunne ikke læses.",
 	"{emails} will be invited to follow once the company starts.":
 		"{emails} bliver inviteret til at følge med, når virksomheden starter.",
