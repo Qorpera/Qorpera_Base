@@ -11,7 +11,6 @@ import {
 	type ThreadBoxTalk,
 	type ThreadMemoryStore,
 	type ThreadThing,
-	type ThreadTurn,
 	type ThreadWord,
 } from "@qorpera/contracts";
 import { withAbortScopes } from "./abort-scope.ts";
@@ -74,6 +73,7 @@ import {
 	type CloudThreadControl,
 	cloudThreadCalls,
 	parseThreadWake,
+	type ThreadTurnRead,
 } from "./cloud-thread-calls.ts";
 import { CloudThreadTalk, threadDoing, threadSaid } from "./cloud-thread-talk.ts";
 import { createThreadTools, type ThreadGoalWords } from "./cloud-thread-tools.ts";
@@ -268,7 +268,7 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 			{ workerId: scope.workerId, sequence: scope.turn },
 			initial.home,
 		);
-		const turn = await codingTurnRead((checked) => calls.turn(checked), signal);
+		const { turn, memoryKey } = await codingTurnRead((checked) => calls.turn(checked), signal);
 		context.observability?.telemetry.update({ runKind: "coding", harness: "claude-code", model: claude.model });
 
 		const submit = async (summary: string, checked: AbortSignal): Promise<void> => {
@@ -359,6 +359,7 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 					signal: turnSignal,
 				});
 				const ended = await this.#talk({
+					memoryKey,
 					whenForgotten: remembers ? threadPrompt(turn, false, recorded.machine.newDisk) : prompt,
 					identityRoot,
 					turnSignal,
@@ -393,7 +394,7 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 	}
 
 	#tools(
-		turn: ThreadTurn,
+		turn: ThreadTurnRead,
 		calls: CloudThreadCalls,
 		goal: ThreadGoalWords,
 		context: CloudThreadTurnContext,
@@ -429,13 +430,14 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 		readonly turnSignal: AbortSignal;
 		readonly context: CloudThreadTurnContext;
 		readonly claude: CloudRuntimeClaudeChoice;
-		readonly turn: ThreadTurn;
+		readonly turn: ThreadTurnRead;
 		readonly calls: CloudThreadCalls;
 		readonly boundary: CloudNativeToolBoundary;
 		readonly reviewer: CloudActionReviewChannel;
 		readonly scope: CloudCodingCommandScope;
 		readonly prompt: string;
 		readonly whenForgotten: string;
+		readonly memoryKey: string;
 		readonly memberWords: ThreadWord[];
 		readonly isSubmitted: () => boolean;
 		readonly leave: (ran: ThreadRan, resumed: boolean) => Promise<void>;
@@ -527,6 +529,7 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 				thread: {
 					resumes: turn.resumes,
 					whenForgotten: input.whenForgotten,
+					memoryKey: input.memoryKey,
 					store: host.memory({ channel: memoryChannel, sessionId: scope.requestId, machineId: scope.vmId }),
 					saveEveryMs: SAVE_EVERY_MS,
 				},
@@ -616,7 +619,7 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 		readonly turnSignal: AbortSignal;
 		readonly context: CloudThreadTurnContext;
 		readonly claude: CloudRuntimeClaudeChoice;
-		readonly turn: ThreadTurn;
+		readonly turn: ThreadTurnRead;
 		readonly box: ClaudeCodeBox & { readonly talk: ThreadBoxTalk };
 		readonly ears: ThreadEars;
 		readonly talk: CloudThreadTalk;
@@ -714,7 +717,7 @@ interface ThreadRan {
 }
 
 class ThreadEars {
-	readonly #turn: ThreadTurn;
+	readonly #turn: ThreadTurnRead;
 	readonly #calls: CloudThreadCalls;
 	readonly #box: ClaudeCodeBox & { readonly talk: ThreadBoxTalk };
 	readonly #signal: AbortSignal;
@@ -731,7 +734,7 @@ class ThreadEars {
 	closed = false;
 
 	constructor(options: {
-		readonly turn: ThreadTurn;
+		readonly turn: ThreadTurnRead;
 		readonly calls: CloudThreadCalls;
 		readonly box: ClaudeCodeBox & { readonly talk: ThreadBoxTalk };
 		readonly signal: AbortSignal;
@@ -849,7 +852,7 @@ function streamFailure(stream: ClaudeWorkerStream, context: CloudThreadTurnConte
 
 function threadReview(
 	context: CloudThreadTurnContext,
-	turn: ThreadTurn,
+	turn: ThreadTurnRead,
 	reviewer: CloudActionReviewChannel,
 	memberWords: readonly ThreadWord[],
 ): CloudNativeActionReview {

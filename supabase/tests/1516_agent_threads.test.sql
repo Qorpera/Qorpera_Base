@@ -112,7 +112,7 @@ end $$;
 create function pg_temp.tr_over(p_binding jsonb, p_left text default 'Done.', p_more jsonb default '{}', p_number integer default 1) returns text language plpgsql as $$
 declare v jsonb; v_checked text;
 begin
-	v := pg_temp.tr_calls(p_binding, 'qorpera_thread_leaves', jsonb_build_object('p_heard_to', (select max(seq) from public.qorpera_thread_entries where thread_id = (pg_temp.tr_thread(p_number)).id),
+	v := pg_temp.tr_calls(p_binding, 'qorpera_thread_leaves', jsonb_build_object('p_heard_to', (pg_temp.tr_thread(p_number)).last_seq,
 		'p_leaves', jsonb_build_object('conversationId', 'conversation-1', 'resumed', false, 'left', p_left, 'sign', null, 'called', null, 'calledWhy', null, 'stopped', false) || p_more));
 	perform pg_temp.base_assert(v = '{"recorded":true}', 'it leaves: ' || v::text);
 	v_checked := pg_temp.tr_checks(p_number);
@@ -597,7 +597,7 @@ begin
 	v := pg_temp.cis_member(v_reader, format('select public.qorpera_read_thread(%L)', v_thread));
 	perform pg_temp.base_assert(v #>> '{thread,needsYou}' = '0' and v ->> 'mayNotWrite' = 'reader' and v -> 'mayWrite' = 'false' and pg_temp.cis_member(v_other, format('select public.qorpera_read_thread(%L)', v_thread)) ->> 'mayNotWrite' = 'another_pays', '21: who only reads is told why: ' || v::text);
 	v := pg_temp.cis_member(pg_temp.cis_dana(), format('select public.qorpera_change_thread(%L, ''{"state":"at_work","goal":"Somebody with a broken bike gets a time within the hour.","name":"Time"}'')', v_thread));
-	perform pg_temp.base_assert(v ->> 'name' = 'Time' and (pg_temp.tr_thread()).goal like '%within the hour.' and pg_temp.tr_talk() like '%! goal_changed: Somebody with a broken bike gets a time within the hour.%', '21: a new goal is a word in the thread: ' || pg_temp.tr_talk());
+	perform pg_temp.base_assert(v ->> 'name' = 'Time' and (pg_temp.tr_thread()).goal like '%within the hour.' and pg_temp.tr_talk() like '%! goal_changed: What you care about has changed. It is now: Somebody with a broken bike gets a time within the hour.%', '21: a new goal is a word in the thread: ' || pg_temp.tr_talk());
 
 	v_run := pg_temp.tp_check_in();
 	v := pg_temp.tr_calls(v_run, 'qorpera_company_threads', '{"p_request":{"action":"read"}}');
@@ -612,6 +612,122 @@ begin
 			perform pg_temp.base_assert(not has_table_privilege(v_role, 'public.' || v_name, 'select'), '22: ' || v_role || ' reads ' || v_name);
 		end loop;
 	end loop;
+end $$;
+rollback to savepoint tr_ready;
+
+do $$
+declare v_run jsonb; v_binding jsonb; v jsonb; v_thread uuid := (pg_temp.tr_thread()).id;
+begin
+	perform pg_temp.tr_over(pg_temp.tr_starts(), 'Nothing came of it.');
+	perform pg_temp.tr_pass();
+	perform public.qorpera_thread_goes_back(v_thread, 'Three rounds moved nothing.', true, clock_timestamp());
+	v_run := pg_temp.tp_check_in();
+	perform pg_temp.tr_calls(v_run, 'qorpera_company_threads', '{"p_request":{"action":"tell","key":"k1","number":1,"says":"A newspaper wrote about us."}}');
+	perform pg_temp.tr_pass();
+	perform pg_temp.base_assert((pg_temp.tr_thread()).due is null and (pg_temp.tr_thread()).state = 'back' and pg_temp.tr_talk() like '%! told: A newspaper%', '23: what the Co-Founder tells a thread that was taken back starts no round: ' || pg_temp.tr_talk());
+	perform pg_temp.tr_dana(format('select public.qorpera_write_in_thread(%L, %L, ''What did you see?'')', v_thread, extensions.gen_random_uuid()));
+	v_binding := pg_temp.tr_starts();
+	v := pg_temp.tr_hands(v_binding, 'shop', '2', 'The website shows one thing.');
+	perform pg_temp.base_assert(v ->> 'refused' = 'ended' and v ->> 'says' like 'This thread was taken back%', '23: it answers a person, and hands nothing in: ' || v::text);
+	v := pg_temp.tr_calls(v_binding, 'qorpera_thread_found_false', '{"p_found":{"key":"f1","says":"People know their size.","part":"know","saw":"5 of 20 knew.","repeat":"Ask somebody."}}');
+	perform pg_temp.base_assert(v ->> 'refused' = 'ended' and not exists (select 1 from public.qorpera_surface_sessions where thread_id is not null), '23: nor sends anybody to look: ' || v::text);
+	perform pg_temp.tr_dana(format('select public.qorpera_change_thread(%L, ''{"state":"at_work"}'')', v_thread));
+	perform pg_temp.base_assert(pg_temp.tr_hands(v_binding, 'shop', '2', 'The website shows one thing.') ->> 'handInId' is not null, '23: until a person starts it again');
+end $$;
+rollback to savepoint tr_ready;
+
+create function pg_temp.tr_busy() returns trigger language plpgsql as $$ begin raise exception 'Claude cannot run here now: busy' using errcode = '55000'; end $$;
+create trigger tr_busy before insert on public.qorpera_thread_rounds for each row execute function pg_temp.tr_busy();
+do $$
+declare v jsonb; v_try integer;
+begin
+	for v_try in 1 .. 6 loop
+		update public.qorpera_threads set rests_until = clock_timestamp() - interval '1 second' where rests_until is not null;
+		perform pg_temp.tr_pass();
+		perform pg_temp.base_assert((pg_temp.tr_thread()).due is not null, '24: it tries again: ' || to_jsonb(pg_temp.tr_thread())::text);
+		v := pg_temp.cis_service('select public.qorpera_claim_coding_session(''exec-1461'', 60)');
+	end loop;
+	perform pg_temp.base_assert((pg_temp.tr_thread()).failed = 0 and (pg_temp.tr_thread()).not_begun = 6 and (pg_temp.tr_thread()).state = 'at_work' and (pg_temp.tr_thread()).rests_until < clock_timestamp() + interval '31 minutes'
+		and (public.qorpera_thread_now(pg_temp.tr_thread())).now = 'stopped' and (public.qorpera_thread_now(pg_temp.tr_thread())).why like '%busy%', '24: a round that never began is none that broke off: ' || to_jsonb(pg_temp.tr_thread())::text);
+	perform pg_temp.tr_dana(format('select public.qorpera_write_in_thread(%L, %L, ''And now?'')', (pg_temp.tr_thread()).id, extensions.gen_random_uuid()));
+	perform pg_temp.tr_pass();
+	perform pg_temp.base_assert((pg_temp.tr_thread()).due = 'words', '24: a person need not wait for the next try');
+	drop trigger tr_busy on public.qorpera_thread_rounds;
+	v := pg_temp.cis_service('select public.qorpera_claim_coding_session(''exec-1461'', 60)');
+	v := pg_temp.cis_service('select public.qorpera_claim_coding_session(''exec-1461'', 60)');
+	perform pg_temp.tr_checks_out(v);
+	perform pg_temp.base_assert((pg_temp.tr_thread()).not_begun = 0 and (pg_temp.tr_round()).number = 1, '24: then it begins');
+	v := pg_temp.tr_runs();
+	perform pg_temp.cis_service(format('select to_jsonb(public.qorpera_complete_coding_turn(p_worker_id => %L, p_lease_token => %L, p_outcome => ''failed'', p_summary => ''It broke.''))', (pg_temp.tr_thread()).worker_id, pg_temp.tr_token()));
+	perform pg_temp.c4_end_job((v ->> 'runId')::uuid, 'failed');
+	perform pg_temp.tr_pass();
+	perform pg_temp.base_assert((pg_temp.tr_thread()).failed = 1 and (pg_temp.tr_thread()).state = 'at_work', '24: and one that did break off is the first of five');
+end $$;
+rollback to savepoint tr_ready;
+
+do $$
+declare v_binding jsonb; v jsonb; v_thread uuid := (pg_temp.tr_thread()).id;
+begin
+	v_binding := pg_temp.tr_starts();
+	perform pg_temp.tr_dana(format('select public.qorpera_change_thread(%L, ''{"state":"paused"}'')', v_thread));
+	perform pg_temp.tr_over(v_binding, 'Half of it.', '{"stopped":true}');
+	perform pg_temp.tr_dana(format('select public.qorpera_change_thread(%L, ''{"state":"at_work"}'')', v_thread));
+	perform pg_temp.tr_dana(format('select public.qorpera_write_in_thread(%L, %L, ''Go on with the same.'')', v_thread, extensions.gen_random_uuid()));
+	v_binding := pg_temp.tr_starts();
+	perform pg_temp.base_assert((pg_temp.tr_round()).reason = 'words' and (pg_temp.tr_round()).resumes = 'conversation-1', '25: after a stop it keeps its conversation, whatever wakes it: ' || to_jsonb(pg_temp.tr_round())::text);
+	v := pg_temp.tr_calls(v_binding, 'qorpera_thread_turn');
+	perform pg_temp.base_assert(v #>> '{words,1,says}' = 'Dana stopped you in the middle. That was a stop, not a no to what you were doing. You left: Half of it.' and v #>> '{words,0,says}' = 'Go on with the same.', '25: and hears what the stop was: ' || (v -> 'words')::text);
+	perform pg_temp.tr_over(v_binding, 'All of it.');
+	v := pg_temp.tr_calls(v_binding, 'qorpera_thread_leaves', '{"p_heard_to":0,"p_leaves":{"left":"","called":"nonsense"}}');
+	perform pg_temp.base_assert(coalesce(v ->> 'error', 'recorded') not like 'called is%' and coalesce(v ->> 'error', 'recorded') not like 'left is%', '25: leaving again is answered before anything is looked at: ' || v::text);
+end $$;
+rollback to savepoint tr_ready;
+
+do $$
+declare v_binding jsonb; v jsonb;
+begin
+	v_binding := pg_temp.tr_starts();
+	v := '{"conversationId":"conversation-1","resumed":false,"left":"Done.","sign":null,"called":null,"calledWhy":null,"stopped":false}';
+	perform pg_temp.base_assert(pg_temp.tr_calls(v_binding, 'qorpera_thread_leaves', jsonb_build_object('p_heard_to', 0, 'p_leaves', v)) = '{"recorded":true}'
+		and pg_temp.tr_calls(v_binding, 'qorpera_thread_leaves', jsonb_build_object('p_heard_to', 0, 'p_leaves', v || '{"left":"Something else.","called":"nonsense"}')) = '{"recorded":true}'
+		and (pg_temp.tr_round()).left_off = 'Done.', '25: and changes nothing');
+	perform pg_temp.tr_hands(v_binding, 'shop', '2', 'The website shows one thing.');
+	v := pg_temp.tr_executor(1, 'qorpera_thread_hand_in_checked', format(', %L, %L', (pg_temp.tr_hand_in('shop')).id, '{"outcome":"unchanged"}'));
+	perform pg_temp.base_assert((pg_temp.tr_hand_in('shop')).state = 'unchanged' and pg_temp.tr_talk() like '%. unchanged: "Work 2" holds nothing%', '26: that there is nothing new is a word that waits: ' || pg_temp.tr_talk());
+end $$;
+rollback to savepoint tr_ready;
+
+do $$
+declare v_last bigint; v_change uuid;
+begin
+	perform pg_temp.tr_two_wait();
+	v_change := (pg_temp.tr_hand_in('shop')).change_id;
+	perform pg_temp.tr_yes(pg_temp.tr_hand_in('shop'));
+	perform pg_temp.tr_merged('landed', '1', 'a');
+	perform pg_temp.tr_dana(format('select public.qorpera_undo_surface_change(%L)', v_change));
+	perform pg_temp.tr_merged('landed', 'a', 'b');
+	v_last := pg_temp.tr_last();
+	perform pg_temp.tr_dana(format('select public.qorpera_undo_surface_change(%L)', v_change));
+	perform pg_temp.base_assert((pg_temp.tr_hand_in('shop')).state = 'waiting' and pg_temp.tr_talk() like '%. passed: A member brought "Work 2" back, and it waits for a yes again.', '27: who takes the taking back back has it waiting again: ' || pg_temp.tr_talk());
+	perform pg_temp.base_assert(public.qorpera_thread_settled((pg_temp.tr_thread()).id, (pg_temp.tr_hand_in('shop')).repository) = '[]', '27: and it is not settled any more');
+	perform pg_temp.tr_yes(pg_temp.tr_hand_in('shop'));
+	perform pg_temp.tr_merged('landed', 'b', 'c');
+	perform pg_temp.tr_dana(format('select public.qorpera_publish_surface(%L)', pg_temp.cis('shop')));
+	perform pg_temp.tr_published('c');
+	perform pg_temp.base_assert((pg_temp.tr_hand_in('shop')).state = 'live' and pg_temp.tr_words(1, v_last) = 'passed landed live' and pg_temp.tr_quiet(), '27: and live it says so: ' || pg_temp.tr_talk());
+end $$;
+rollback to savepoint tr_ready;
+
+do $$
+declare v_no public.qorpera_thread_hand_ins; v_binding jsonb; v text;
+begin
+	perform pg_temp.tr_two_wait();
+	v_no := pg_temp.tr_hand_in('shop');
+	perform pg_temp.tr_dana(format('select public.qorpera_discard_surface_session(%L, ''Too loud.'')', v_no.session_id));
+	v_binding := pg_temp.tr_starts();
+	perform pg_temp.tr_hands(v_binding, 'shop', '5', 'The website shows it quietly.');
+	v := pg_temp.cis_error(format('select pg_temp.tr_dana(%L)', format('select public.qorpera_undo_surface_change(%L)', v_no.change_id)));
+	perform pg_temp.base_assert(v like '%has newer work there that has not landed yet, so "Work 2" cannot come back now%', '27: a no is not taken back over newer work: ' || v);
 end $$;
 rollback to savepoint tr_ready;
 

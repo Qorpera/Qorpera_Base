@@ -425,6 +425,7 @@ export async function threadTurnFixture(
 			return { state: "submitted", sequence: coding.sequence };
 		}
 		if (method === "qorpera_begin_native_coding_execution") {
+			contexts.push(JSON.stringify(args));
 			const catalog = JSON.parse(String(args.p_tool_catalog_text)) as { tools: { name: string }[] };
 			tools.push(...catalog.tools.map((tool) => tool.name));
 			return {
@@ -454,6 +455,7 @@ export async function threadTurnFixture(
 	const gateway = { authorize: async () => undefined } as unknown as CloudCodingCommandGateway;
 	const claudes: StandInClaude[] = [];
 	const tools: string[] = [];
+	const contexts: string[] = [];
 	let broke: unknown;
 	const loginFiles: string[] = [];
 	const runtime = new CloudThreadRuntime({
@@ -490,6 +492,7 @@ export async function threadTurnFixture(
 		database,
 		claudes,
 		tools,
+		contexts,
 		coding,
 		limits,
 		loginFiles,

@@ -1,5 +1,6 @@
-import type { ThreadHandInBrief, ThreadTurn, ThreadWord } from "@qorpera/contracts";
+import type { ThreadHandInBrief, ThreadWord } from "@qorpera/contracts";
 import { CLOUD_AGENT_VISION_PATH } from "./cloud-agent-head.ts";
+import type { ThreadTurnRead } from "./cloud-thread-calls.ts";
 
 export const THREAD_SYSTEM_NOTE = [
 	"You are this company, at work on one thing it cares about. Nobody hands you tasks. Look at the real thing first, the way somebody outside meets it. Then see for yourself what moves it most, and do that, to the end.",
@@ -73,7 +74,7 @@ const HAND_IN_WORDS: Readonly<Partial<Record<ThreadHandInBrief["state"], string>
 const section = (title: string, lines: readonly string[]): string[] =>
 	lines.length === 0 ? [] : [`# ${title}\n${lines.join("\n")}`];
 
-function things(turn: ThreadTurn): string[] {
+function things(turn: ThreadTurnRead): string[] {
 	return turn.things.map((thing) => {
 		const live = thing.liveUrl ? `live at ${thing.liveUrl}` : "not open to anybody yet";
 		if (!thing.path)
@@ -85,7 +86,7 @@ function things(turn: ThreadTurn): string[] {
 	});
 }
 
-function handIns(turn: ThreadTurn): string[] {
+function handIns(turn: ThreadTurnRead): string[] {
 	return turn.handIns
 		.filter((item) => item.state !== "unchanged")
 		.map((item) => {
@@ -95,7 +96,7 @@ function handIns(turn: ThreadTurn): string[] {
 		});
 }
 
-function others(turn: ThreadTurn): string[] {
+function others(turn: ThreadTurnRead): string[] {
 	return turn.others.map((other) => {
 		const now = other.doing ? ` Right now: ${other.doing}.` : "";
 		const showing = other.showing.length > 0 ? ` Wants to show: ${other.showing.join(" ")}` : "";
@@ -104,10 +105,10 @@ function others(turn: ThreadTurn): string[] {
 	});
 }
 
-const othersTitle = (turn: ThreadTurn): string =>
+const othersTitle = (turn: ThreadTurnRead): string =>
 	`What the others do (they know you as "${turn.thread.name}", ${turn.thread.number})`;
 
-function news(turn: ThreadTurn): string[] {
+function news(turn: ThreadTurnRead): string[] {
 	return [
 		...turn.words.map((word) => `- ${threadWordLine(word, turn.handIns)}`),
 		...turn.letters.map(
@@ -133,7 +134,7 @@ function fitted(parts: readonly { readonly text: readonly string[]; readonly kee
 	return whole().slice(0, PROMPT_CHARS);
 }
 
-export function threadPrompt(turn: ThreadTurn, remembers: boolean, newMachine = false): string {
+export function threadPrompt(turn: ThreadTurnRead, remembers: boolean, newMachine = false): string {
 	const fresh = section("New", [...news(turn), ...(turn.letters.length > 0 ? [LETTERS_NOTE] : [])]);
 	const machine = newMachine
 		? [
@@ -149,6 +150,7 @@ export function threadPrompt(turn: ThreadTurn, remembers: boolean, newMachine = 
 	if (remembers) {
 		const behind = turn.things.filter((thing) => !thing.path || thing.behindMain > 0 || thing.stillHolds);
 		return fitted([
+			{ text: [`What you care about: ${turn.thread.goal}`], keep: 9 },
 			{ text: cut, keep: 9 },
 			{
 				text:
@@ -156,8 +158,15 @@ export function threadPrompt(turn: ThreadTurn, remembers: boolean, newMachine = 
 				keep: 9,
 			},
 			{ text: machine, keep: 9 },
-			{ text: turn.round.reason === "cut_off" ? section("Said here lately", lately(turn)) : [], keep: 2 },
 			{ text: section("Where your work stands", handIns(turn)), keep: 9 },
+			{
+				text: section(
+					"Said here before",
+					lately(turn, turn.round.reason === "cut_off" ? () => true : ({ from }) => from.kind === "member"),
+				),
+				keep: 9,
+			},
+			{ text: section(SENT_TITLE, sent(turn)), keep: 9 },
 			{ text: section("Your copies", behind.length > 0 ? things({ ...turn, things: behind }) : []), keep: 9 },
 			{ text: section(othersTitle(turn), others(turn)), keep: 1 },
 		]);
@@ -196,6 +205,7 @@ export function threadPrompt(turn: ThreadTurn, remembers: boolean, newMachine = 
 			keep: 3,
 		},
 		{ text: section("Said here lately", lately(turn)), keep: 2 },
+		{ text: section(SENT_TITLE, sent(turn)), keep: 9 },
 		{ text: section(othersTitle(turn), others(turn)), keep: 3 },
 		{ text: section("The company now", turn.company ? [turn.company.trim()] : []), keep: 1 },
 		{
@@ -205,12 +215,22 @@ export function threadPrompt(turn: ThreadTurn, remembers: boolean, newMachine = 
 	]);
 }
 
-function lately(turn: ThreadTurn): string[] {
-	return turn.lately.map((word) =>
-		word.from.kind === "thread" && word.from.number === turn.thread.number
-			? `- You, ${threadTime(word.at)}: ${indented(word.says)}`
-			: `- ${threadWordLine(word, turn.handIns)}`,
+const SENT_TITLE = "Letters you have sent";
+
+function sent(turn: ThreadTurnRead): string[] {
+	return turn.sentLetters.map(
+		({ at, to, subject }) => `- ${threadTime(at)}, to ${to.join(", ")}: ${JSON.stringify(subject)}`,
 	);
+}
+
+function lately(turn: ThreadTurnRead, which: (word: ThreadWord) => boolean = () => true): string[] {
+	return turn.lately
+		.filter(which)
+		.map((word) =>
+			word.from.kind === "thread" && word.from.number === turn.thread.number
+				? `- You, ${threadTime(word.at)}: ${indented(word.says)}`
+				: `- ${threadWordLine(word, turn.handIns)}`,
+		);
 }
 
 export function threadLeft(text: string, most: number): string {

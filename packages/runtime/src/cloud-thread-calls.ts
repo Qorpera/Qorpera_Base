@@ -7,6 +7,7 @@ import {
 	THREAD_GOAL_CALLS,
 	THREAD_HAND_IN_STATES,
 	THREAD_LIMITS,
+	THREAD_MEMORY_KEY,
 	THREAD_REFUSALS,
 	THREAD_ROUND_REASONS,
 	type ThreadCallName,
@@ -92,14 +93,21 @@ function parseLeaves(value: unknown): ThreadLeaves {
 	};
 }
 
-export function parseThreadTurn(value: unknown, wake: ThreadWake): ThreadTurn {
+export type ThreadTurnRead = Omit<ThreadTurn, "memoryKey">;
+
+export function parseThreadTurn(
+	value: unknown,
+	wake: ThreadWake,
+): { readonly turn: ThreadTurnRead; readonly memoryKey: string } {
 	const turn = parseRecord(value, "turn");
 	const thread = parseRecord(turn.thread, "turn.thread");
 	const round = parseRecord(turn.round, "turn.round");
 	if (turn.schema !== "qorpera.thread-turn/v1") throw new WireValueError("turn.schema");
 	if (thread.threadId !== wake.threadId || round.number !== wake.round)
 		throw new WireValueError("turn", "is another one's");
-	return {
+	if (typeof turn.memoryKey !== "string" || !THREAD_MEMORY_KEY.test(turn.memoryKey))
+		throw new WireValueError("turn.memoryKey");
+	const read: ThreadTurnRead = {
 		schema: turn.schema,
 		thread: {
 			threadId: wake.threadId,
@@ -157,6 +165,15 @@ export function parseThreadTurn(value: unknown, wake: ThreadWake): ThreadTurn {
 			};
 		}),
 		toProve: maybe(turn.toProve, "turn.toProve"),
+		sentLetters: list(turn.sentLetters, "turn.sentLetters", 50).map((item, at) => {
+			const label = `turn.sentLetters[${at}]`;
+			const letter = parseRecord(item, label);
+			return {
+				at: text(letter.at, `${label}.at`, 64),
+				to: list(letter.to, `${label}.to`, 100).map((to) => text(to, `${label}.to`, 320)),
+				subject: text(letter.subject, `${label}.subject`, 1_000),
+			};
+		}),
 		letters: list(turn.letters, "turn.letters", 50).map((item, at) => {
 			const label = `turn.letters[${at}]`;
 			const letter = parseRecord(item, label);
@@ -170,6 +187,7 @@ export function parseThreadTurn(value: unknown, wake: ThreadWake): ThreadTurn {
 		mailboxes: list(turn.mailboxes, "turn.mailboxes", 50).map((box, at) => text(box, `turn.mailboxes[${at}]`, 320)),
 		company: maybe(turn.company, "turn.company"),
 	};
+	return { turn: read, memoryKey: turn.memoryKey };
 }
 
 function refusedOr<Answer>(
@@ -193,7 +211,7 @@ function recorded(value: unknown, label: string): { readonly recorded: true } {
 type AnswerOf<Name extends ThreadTurnCallName> = Promise<ThreadCalls[Name]["answer"]>;
 
 export interface CloudThreadCalls {
-	turn(signal: AbortSignal): Promise<ThreadTurn>;
+	turn(signal: AbortSignal): Promise<ReturnType<typeof parseThreadTurn>>;
 	words(heardTo: number, signal: AbortSignal): Promise<ThreadWords>;
 	says(lines: readonly ThreadLine[], signal: AbortSignal): Promise<void>;
 	asks(key: string, question: SurfaceSessionQuestion, signal: AbortSignal): AnswerOf<"qorpera_thread_asks">;

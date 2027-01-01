@@ -11,7 +11,6 @@ import {
 	type ThreadRefused,
 	type ThreadThing,
 	type ThreadTool,
-	type ThreadTurn,
 } from "@qorpera/contracts";
 import type { PageCheckReport } from "./cloud-coding-page-check.ts";
 import {
@@ -21,7 +20,7 @@ import {
 	type CloudToolContext,
 	CloudToolRefusal,
 } from "./cloud-native-tool-boundary.ts";
-import type { CloudThreadCalls } from "./cloud-thread-calls.ts";
+import type { CloudThreadCalls, ThreadTurnRead } from "./cloud-thread-calls.ts";
 
 export interface ThreadGoalWords {
 	sign: string | null;
@@ -98,7 +97,7 @@ export const HAND_IN_DESCRIPTION = [
 ].join("\n");
 
 export function createThreadTools(options: {
-	readonly turn: ThreadTurn;
+	readonly turn: ThreadTurnRead;
 	readonly calls: CloudThreadCalls;
 	readonly goal: ThreadGoalWords;
 	readonly look: (thing: ThreadThing, headSha: string, context: CloudToolContext) => Promise<PageCheckReport | null>;

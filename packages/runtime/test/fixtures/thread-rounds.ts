@@ -24,6 +24,7 @@ export const firstRound: ThreadTurn = {
 	lately: [],
 	own: null,
 	letters: [],
+	sentLetters: [],
 	toProve:
 		"1. Somebody who has never heard of us gets a time without calling.\n2. People pay before the repair. (taken by Being found)",
 };
@@ -113,4 +114,5 @@ export const tenthRound: ThreadTurn = {
 			subject: "Flat tyre, can you come today?",
 		},
 	],
+	sentLetters: [{ at: "2027-01-05T14:20:00.000Z", to: ["kim@example.invalid"], subject: "Your brakes have come" }],
 };

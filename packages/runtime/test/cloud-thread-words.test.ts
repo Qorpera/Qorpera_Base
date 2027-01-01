@@ -95,6 +95,9 @@ describe("what a thread reads", () => {
 			- Ida, 5 January, 15:30 UTC: Tuesdays we are closed.
 			- You, 5 January, 15:31 UTC: Then nobody can pick a Tuesday any more.
 
+			# Letters you have sent
+			- 5 January, 14:20 UTC, to kim@example.invalid: "Your brakes have come"
+
 			# What the others do (they know you as "Booking", 1)
 			- Being found (2): People nearby who need a repair find us by themselves. Right now: Reading what others write on their front page. Wants to show: The front page says what a repair costs."
 		`);
@@ -102,7 +105,9 @@ describe("what a thread reads", () => {
 
 	it("at its tenth round, when it remembers", () => {
 		expect(threadPrompt({ ...tenthRound, resumes: "conversation" }, true)).toMatchInlineSnapshot(`
-			"# New
+			"What you care about: Somebody with a broken bike gets a time today, alone, on a phone.
+
+			# New
 			- Qorpera, about "Pay when you book", 6 January, 07:58 UTC: Ida said no: We want to see the bike first.
 			- Ida, 6 January, 08:10 UTC: Can people also write what is wrong with the bike?
 			  That would save us a lot of calls.
@@ -113,6 +118,12 @@ describe("what a thread reads", () => {
 			# Where your work stands
 			- "Book a time from the front page" (Website) waits for a person's yes. I booked Wednesday at ten.
 			- "Pay when you book" (App) was turned down. We want to see the bike first.
+
+			# Said here before
+			- Ida, 5 January, 15:30 UTC: Tuesdays we are closed.
+
+			# Letters you have sent
+			- 5 January, 14:20 UTC, to kim@example.invalid: "Your brakes have come"
 
 			# Your copies
 			- Website (\`website\`), live at https://example.invalid. Your copy: /company/code/example/website/worktrees/7a000000-0000-4000-8000-000000000003. Others have changed it since: merge main into your copy before you go on.
@@ -134,7 +145,20 @@ describe("what a thread reads", () => {
 			expect(threadPrompt(cut, remembers, true)).toMatch(
 				/You were stopped in the middle\.[\s\S]*Your machine is new\./,
 			);
-		expect(threadPrompt(cut, true)).toContain("# Said here lately");
+		expect(threadPrompt(cut, true)).toContain("# Said here before");
+	});
+
+	it("holds without the memory what must not be done twice, also where it remembers", () => {
+		for (const reason of THREAD_ROUND_REASONS) {
+			const text = threadPrompt({ ...tenthRound, round: { number: 10, reason }, words: [], resumes: "c" }, true);
+			expect(text.startsWith(`What you care about: ${tenthRound.thread.goal}`)).toBe(true);
+			for (const { title } of tenthRound.handIns) expect(text).toContain(`"${title}"`);
+			expect(text).toContain("Ida, 5 January, 15:30 UTC: Tuesdays we are closed.");
+			expect(text).toContain('- 5 January, 14:20 UTC, to kim@example.invalid: "Your brakes have come"');
+		}
+		const long = "x".repeat(20_000);
+		const full = threadPrompt({ ...tenthRound, toProve: long, company: long, own: long }, false);
+		expect(full).toContain("# Letters you have sent");
 	});
 
 	it("is never empty", () => {
@@ -148,6 +172,7 @@ describe("what a thread reads", () => {
 				lately: [],
 				others: [],
 				letters: [],
+				sentLetters: [],
 			};
 			expect(threadPrompt(quiet, true).length).toBeGreaterThan(40);
 			expect(threadPrompt(quiet, false)).toContain("Nothing of it is open to people outside yet.");
@@ -257,7 +282,8 @@ describe("what people see of a thread at work", () => {
 
 describe("what the database tells", () => {
 	it("is read whole, as the contract has it", () => {
-		expect(parseThreadTurn(example, exampleWake)).toEqual(example);
+		const { memoryKey, ...turn } = example;
+		expect(parseThreadTurn(example, exampleWake)).toEqual({ turn, memoryKey });
 	});
 
 	it.each([
@@ -267,6 +293,21 @@ describe("what the database tells", () => {
 		["without what it still holds", { things: [{ ...example.things[0], stillHolds: undefined }] }],
 	])("is refused when it is %s", (_why, change) => {
 		expect(() => parseThreadTurn({ ...example, ...change }, exampleWake)).toThrow(WireValueError);
+	});
+
+	it("gives the key of its memory out beside the turn, and never names it when it is wrong", () => {
+		const { turn, memoryKey } = parseThreadTurn(example, exampleWake);
+		expect(JSON.stringify(turn)).not.toContain(memoryKey);
+		const wrong = `${"k".repeat(63)}!`;
+		const refused = (() => {
+			try {
+				return parseThreadTurn({ ...example, memoryKey: wrong }, exampleWake);
+			} catch (error) {
+				return String(error);
+			}
+		})();
+		expect(refused).toContain("turn.memoryKey");
+		expect(refused).not.toContain(wrong);
 	});
 
 	it("names the thread in the wake, and nothing else", () => {

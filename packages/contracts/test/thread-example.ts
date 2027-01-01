@@ -75,6 +75,7 @@ const turn: ThreadTurn = {
 	round: { number: 4, reason: "sent_back" },
 	left: null,
 	resumes: conversation,
+	memoryKey: "0123456789abcdef".repeat(4),
 	notesPath: `/company/code/example/desk/worktrees/${worker}/NOTES.md`,
 	things: [
 		{
@@ -134,6 +135,7 @@ const turn: ThreadTurn = {
 	],
 	toProve: "1. Somebody can book without calling.",
 	letters: [{ at: at(0), mailbox: "hello@example.invalid", from: "kim@example.invalid", subject: "Flat tyre" }],
+	sentLetters: [{ at: at(0), to: ["kim@example.invalid"], subject: "Your brakes have come" }],
 	mailboxes: ["hello@example.invalid"],
 	company: null,
 };

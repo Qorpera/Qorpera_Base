@@ -15,6 +15,11 @@ create function pg_temp.bt_waits(p_times text) returns text language sql as $$
 	from unnest(string_to_array(p_times, ' ')) with ordinality as at(time, place)
 $$;
 
+do $$
+begin
+	perform pg_temp.base_assert((select count(*) = 3 and bool_and(convalidated) from pg_catalog.pg_constraint where conrelid = 'public.qorpera_surface_sessions'::regclass
+		and conname in ('qorpera_surface_sessions_thread_id_fkey', 'qorpera_surface_sessions_thread_check', 'qorpera_surface_sessions_origin_kind_check')), '0: what the sessions are held to is checked for those that were there before, too');
+end $$;
 savepoint tr_ready;
 
 do $$

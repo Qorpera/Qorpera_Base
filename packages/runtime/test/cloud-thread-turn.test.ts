@@ -147,6 +147,42 @@ describe("a round of a thread", () => {
 	});
 });
 
+describe("the key of its memory", () => {
+	it("goes to the box and nowhere else", async () => {
+		const heard: string[] = [];
+		const errors = vi.spyOn(console, "error").mockImplementation((...said) => void heard.push(said.join(" ")));
+		for (const die of [false, true]) {
+			const f = await threadTurnFixture({
+				claude: [
+					async (claude) => {
+						claude.says("I begin.");
+						await claude.runs("Something short");
+						if (die) claude.dies();
+						return "Done.";
+					},
+				],
+			});
+			const { error } = await f.run();
+			const [claude] = f.claudes;
+			const { thread, ...box } = claude!.options;
+			expect(thread.memoryKey).toBe(exampleTurn.memoryKey);
+			const { memoryKey: _key, ...asked } = thread;
+			const everything = JSON.stringify([
+				box,
+				asked,
+				claude!.heard,
+				f.database.given,
+				f.coding,
+				f.contexts,
+				String(error),
+				heard,
+			]);
+			expect(everything).not.toContain(exampleTurn.memoryKey);
+		}
+		errors.mockRestore();
+	});
+});
+
 describe("words while it works", () => {
 	it("are heard after an answer too, as a turn of their own, before the door is shut", async () => {
 		const f = await threadTurnFixture({
