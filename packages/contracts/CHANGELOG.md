@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- The linked database a thread's preview does not read because nobody has named it for agents (migration `20261001536000`): `startedWithoutDatabase` on a preview's frame (`surfaces.ts`) and `previewWithoutDatabase` on `ThreadHandIn` (`threads.ts`).
 - What the preview of a thread's hand-in goes without, what the live app gets and what a stranger could not try (`threads.ts`, migration `20261001534000`): `previewWithout` and `liveGets` on `ThreadHandIn`, and `untried` as a kind of entry and a word that waits. `startedWithout` on a preview's frame (`surfaces.ts`) names the secrets it started without, whoever's work it shows.
 - Secrets that nobody has released for agents (`threads.ts`, migration `20261001532000`): `secretsNotReleased` on `ThreadList`. A thread gets none of them; `notReleased` in its turn and in the vault's answer names them, and `connectionsNotReleased` the MCP servers where others are signed in.
 - A turn of an agent thread can say which secrets its things have (`ThreadSecrets` in `threads.ts`): names for each thing, and the names left out of the turn because two things have different secrets under them. Never a value.
