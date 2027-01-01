@@ -7,22 +7,21 @@ do $$ begin
 		raise exception '20261001524800 needs 20261001524000'; end if;
 end $$;
 
-alter table public.qorpera_thread_hand_ins add column wishes jsonb not null default '[]' check (jsonb_typeof(wishes) = 'array' and jsonb_array_length(wishes) <= 8);
+alter table public.qorpera_thread_hand_ins add column wishes jsonb not null default '[]' check (jsonb_typeof(wishes) = 'array');
+alter table public.qorpera_thread_entries add column withdraws bigint;
+create unique index qorpera_thread_entries_withdraws on public.qorpera_thread_entries(thread_id, withdraws) where withdraws is not null;
 
--- WHY: a yes is said before the work lands, so what somebody asks for while it lands is asked after the yes and stays open.
-create function public.qorpera_thread_decided_at(p_thread_id uuid, p_surface_id uuid)
-returns timestamptz language sql stable security definer set search_path = '' as $$
-	select coalesce(max(case when word.kind = 'landed' then coalesce((select max(job.created_at) from public.qorpera_surface_jobs as job where job.surface_id = p_surface_id and job.kind = 'land_change'
-			and (job.payload ->> 'changeId' = hand_in.change_id::text or job.payload -> 'changeIds' ? hand_in.change_id::text)), word.at) else word.at end), '-infinity')
-	from public.qorpera_thread_entries as word join public.qorpera_thread_hand_ins as hand_in on hand_in.id = word.hand_in_id and hand_in.surface_id = p_surface_id
-	where word.thread_id = p_thread_id and word.kind in ('landed', 'undone', 'dropped')
+-- WHY: a yes or a no answers what the version it was said to held. What was written after that version, or waited behind it, nobody had looked at, and it stays open.
+create function public.qorpera_thread_wish_decided(p_thread_id uuid, p_surface_id uuid, p_wish bigint)
+returns boolean language sql stable security definer set search_path = '' as $$
+	select exists (select 1 from public.qorpera_thread_hand_ins as hand_in cross join lateral jsonb_array_elements(hand_in.wishes) as held(value)
+		where hand_in.thread_id = p_thread_id and hand_in.surface_id = p_surface_id and hand_in.state in ('landed', 'live', 'undone', 'dropped')
+			and (held.value ->> 'wish')::bigint = p_wish and held.value ->> 'stands' in ('in', 'answered'))
 $$;
 
-create function public.qorpera_thread_open_wishes(p_thread_id uuid, p_surface_id uuid)
-returns setof public.qorpera_thread_entries language sql stable security definer set search_path = '' as $$
-	select entry.* from public.qorpera_thread_entries as entry join public.qorpera_thread_hand_ins as asked on asked.id = entry.hand_in_id and asked.thread_id = p_thread_id and asked.surface_id = p_surface_id
-	where entry.thread_id = p_thread_id and entry.kind = 'said' and entry.from_kind = 'member' and entry.answers is null and entry.at > public.qorpera_thread_decided_at(p_thread_id, p_surface_id)
-	order by entry.seq desc limit 8
+create function public.qorpera_thread_wish_withdrawn(p_thread_id uuid, p_wish bigint)
+returns boolean language sql stable security definer set search_path = '' as $$
+	select exists (select 1 from public.qorpera_thread_entries as entry where entry.thread_id = p_thread_id and entry.withdraws = p_wish)
 $$;
 
 create function public.qorpera_thread_wish_before(p_thread_id uuid, p_surface_id uuid, p_wish bigint)
@@ -31,28 +30,40 @@ returns jsonb language sql stable security definer set search_path = '' as $$
 	where hand_in.thread_id = p_thread_id and hand_in.surface_id = p_surface_id and (said.value ->> 'wish')::bigint = p_wish order by hand_in.changed_at desc, hand_in.id limit 1
 $$;
 
+-- WHY: a stranger looks at eight at most, so those without an answer go first, the oldest before the newer, and an answered one makes room. None ever drops out: the rest is counted.
+create function public.qorpera_thread_open_wishes(p_thread_id uuid, p_surface_id uuid)
+returns table (wish bigint, by_name text, says text, at timestamptz, before jsonb, settled boolean, place bigint) language sql stable security definer set search_path = '' as $$
+	select entry.seq, entry.from_name, left(entry.says, 1000), entry.at, known.before, known.settled, row_number() over (order by known.settled, entry.seq)
+	from public.qorpera_thread_entries as entry join public.qorpera_thread_hand_ins as asked on asked.id = entry.hand_in_id and asked.thread_id = p_thread_id and asked.surface_id = p_surface_id
+	cross join lateral (select public.qorpera_thread_wish_before(p_thread_id, p_surface_id, entry.seq) as value) as last
+	cross join lateral (select last.value as before, coalesce(last.value ->> 'met' in ('met', 'unseen'), false) or coalesce(last.value -> 'done' = 'false', false) as settled) as known
+	where entry.thread_id = p_thread_id and entry.kind = 'said' and entry.from_kind = 'member' and entry.answers is null and entry.withdraws is null
+		and not public.qorpera_thread_wish_withdrawn(p_thread_id, entry.seq) and not public.qorpera_thread_wish_decided(p_thread_id, p_surface_id, entry.seq)
+$$;
+
 create function public.qorpera_thread_wishes_named(p_thread_id uuid, p_surface_id uuid, p_named jsonb)
 returns jsonb language plpgsql stable security definer set search_path = '' as $$
-declare v_entry public.qorpera_thread_entries%rowtype; v_named jsonb; v_before jsonb; v_wishes jsonb := '[]'; v_missing text;
+declare v_wish record; v_named jsonb; v_before jsonb; v_wishes jsonb := '[]'; v_missing text; v_done jsonb; v_stands text;
 begin
 	if coalesce(jsonb_typeof(p_named), 'null') not in ('null', 'array') or exists (select 1 from jsonb_array_elements(case when jsonb_typeof(p_named) = 'array' then p_named else '[]' end) as named(value)
 		where jsonb_typeof(named.value -> 'wish') is distinct from 'number' or jsonb_typeof(named.value -> 'done') is distinct from 'boolean' or jsonb_typeof(named.value -> 'did') is distinct from 'string'
 			or char_length(btrim(named.value ->> 'did')) not between 1 and 300) then
 		raise exception 'wishes names each wish by its number, with done true or false and did, one sentence of 1 to 300 characters' using errcode = '22023'; end if;
-	for v_entry in select wish.* from public.qorpera_thread_open_wishes(p_thread_id, p_surface_id) as wish order by wish.seq loop
-		select named.value into v_named from jsonb_array_elements(case when jsonb_typeof(p_named) = 'array' then p_named else '[]' end) as named(value) where (named.value ->> 'wish')::numeric = v_entry.seq limit 1;
-		v_before := public.qorpera_thread_wish_before(p_thread_id, p_surface_id, v_entry.seq);
-		if v_before ->> 'met' = 'not_met' then v_before := null; end if;
-		if v_named is null and v_before ->> 'did' is null and jsonb_typeof(p_named) = 'array' then
-			v_missing := concat_ws('; ', v_missing, format('%s, %s: "%s"', v_entry.seq, v_entry.from_name, left(v_entry.says, 200)));
+	for v_wish in select wish.* from public.qorpera_thread_open_wishes(p_thread_id, p_surface_id) as wish order by wish.place loop
+		select named.value into v_named from jsonb_array_elements(case when jsonb_typeof(p_named) = 'array' then p_named else '[]' end) as named(value) where (named.value ->> 'wish')::numeric = v_wish.wish limit 1;
+		v_before := case when v_wish.before ->> 'met' is distinct from 'not_met' then v_wish.before end;
+		v_done := coalesce(v_named -> 'done', v_before -> 'done', 'null');
+		if v_wish.place <= 8 and v_named is null and v_before ->> 'did' is null and jsonb_typeof(p_named) = 'array' then
+			v_missing := concat_ws('; ', v_missing, format('%s, %s: "%s"', v_wish.wish, v_wish.by_name, left(v_wish.says, 200)));
 		end if;
-		v_wishes := v_wishes || jsonb_build_object('wish', v_entry.seq, 'by', v_entry.from_name, 'says', left(v_entry.says, 1000), 'at', public.qorpera_thread_time(v_entry.at),
-			'done', coalesce(v_named -> 'done', v_before -> 'done', 'null'), 'did', coalesce(btrim(v_named ->> 'did'), v_before ->> 'did'), 'met', null, 'saw', null);
+		v_stands := case when v_done = 'false' or v_wish.place > 8 and v_wish.settled then 'answered' when v_wish.place > 8 then 'behind' else 'in' end;
+		v_wishes := v_wishes || jsonb_build_object('wish', v_wish.wish, 'by', v_wish.by_name, 'says', v_wish.says, 'at', public.qorpera_thread_time(v_wish.at), 'stands', v_stands, 'done', v_done,
+			'did', coalesce(btrim(v_named ->> 'did'), v_before ->> 'did'), 'met', case when v_stands <> 'in' and v_done <> 'false' then v_wish.before -> 'met' end, 'saw', case when v_stands <> 'in' and v_done <> 'false' then v_wish.before -> 'saw' end);
 	end loop;
 	if v_missing is not null then
 		return public.qorpera_thread_refuses('wishes_open', 'Somebody asked for this on its card, and you do not say what you did about it: ' || v_missing
 			|| '. Name each in wishes by its number: done true and, in one sentence, what you changed because of it, or done false and why not.'); end if;
-	return jsonb_build_object('wishes', v_wishes);
+	return jsonb_build_object('wishes', (select coalesce(jsonb_agg(wish.value order by (wish.value ->> 'wish')::bigint), '[]') from jsonb_array_elements(v_wishes) as wish(value)));
 end $$;
 
 -- WHY: the stranger hears what a person asked for and not what the maker says of it, or it would look for the answer it was given.
@@ -60,7 +71,7 @@ create function public.qorpera_thread_wishes_asked(p_envelope_id uuid)
 returns jsonb language sql stable security definer set search_path = '' as $$
 	select coalesce((select jsonb_build_object('wishes', jsonb_agg(jsonb_build_object('wish', wish.value -> 'wish', 'by', wish.value -> 'by', 'says', wish.value -> 'says') order by wish.place))
 		from public.qorpera_thread_hand_ins as hand_in cross join lateral jsonb_array_elements(hand_in.wishes) with ordinality as wish(value, place)
-		where hand_in.session_id = p_envelope_id and wish.value -> 'done' is distinct from 'false' having count(*) > 0), '{}')
+		where hand_in.session_id = p_envelope_id and wish.value ->> 'stands' = 'in' and not public.qorpera_thread_wish_withdrawn(hand_in.thread_id, (wish.value ->> 'wish')::bigint) having count(*) > 0), '{}')
 $$;
 
 -- WHY: who reads a session counts a summary in UTF-16 units and refuses one over 500, and a picture character counts as two there.
@@ -77,10 +88,12 @@ $$;
 
 create function public.qorpera_thread_stranger_says(p_stranger public.qorpera_surface_sessions, p_checks jsonb)
 returns jsonb language plpgsql stable security definer set search_path = '' as $$
-declare v_asked jsonb; v_answers constant jsonb := p_checks -> 'wishes'; v_open text; v_not text;
+declare v_asked jsonb; v_answers jsonb; v_open text; v_not text;
 begin
-	if p_checks is null or not p_checks ? 'wishes' then return p_checks; end if;
+	if p_checks is null then return null; end if;
 	v_asked := case when p_stranger.tries_session_id is not null and not p_stranger.origin_ref ? 'looksAt' then public.qorpera_thread_wishes_asked(p_stranger.tries_session_id) -> 'wishes' end;
+	if not p_checks ? 'wishes' and (v_asked is null or coalesce(p_checks ->> 'status', '') not in ('passed', 'failed')) then return p_checks; end if;
+	v_answers := coalesce(p_checks -> 'wishes', '[]');
 	if jsonb_typeof(v_answers) is distinct from 'array' or exists (select 1 from jsonb_array_elements(case when jsonb_typeof(v_answers) = 'array' then v_answers else '[]' end) as answer(value)
 		where jsonb_typeof(answer.value) is distinct from 'object' or answer.value - array['wish', 'met', 'saw'] <> '{}' or jsonb_typeof(answer.value -> 'wish') is distinct from 'number'
 			or coalesce(answer.value ->> 'met', '') not in ('met', 'not_met', 'unseen') or jsonb_typeof(answer.value -> 'saw') is distinct from 'string' or char_length(btrim(answer.value ->> 'saw')) not between 1 and 300) then
@@ -105,21 +118,65 @@ $$;
 
 create function public.qorpera_thread_wishes(p_thread public.qorpera_threads)
 returns jsonb language sql stable security definer set search_path = '' as $$
-	select coalesce(jsonb_agg(jsonb_build_object('wish', wish.seq, 'thing', surface.slug, 'by', wish.from_name, 'at', public.qorpera_thread_time(wish.at), 'says', left(wish.says, 1000),
-		'done', coalesce(before.value -> 'done', 'null'), 'did', before.value -> 'did', 'met', before.value -> 'met', 'saw', before.value -> 'saw') order by wish.seq), '[]')
+	select coalesce(jsonb_agg(jsonb_build_object('wish', wish.wish, 'thing', surface.slug, 'by', wish.by_name, 'at', public.qorpera_thread_time(wish.at), 'says', wish.says,
+		'done', coalesce(wish.before -> 'done', 'null'), 'did', wish.before -> 'did', 'met', wish.before -> 'met', 'saw', wish.before -> 'saw') order by wish.wish), '[]')
 	from (select distinct hand_in.surface_id from public.qorpera_thread_hand_ins as hand_in where hand_in.thread_id = p_thread.id) as known
 	join public.qorpera_surfaces as surface on surface.id = known.surface_id
-	cross join lateral public.qorpera_thread_open_wishes(p_thread.id, known.surface_id) as wish
-	cross join lateral (select public.qorpera_thread_wish_before(p_thread.id, known.surface_id, wish.seq) as value) as before
+	cross join lateral public.qorpera_thread_open_wishes(p_thread.id, known.surface_id) as wish where wish.place <= 8
 $$;
+
+create function public.qorpera_thread_wishes_behind(p_thread public.qorpera_threads)
+returns jsonb language sql stable security definer set search_path = '' as $$
+	select coalesce(jsonb_agg(jsonb_build_object('thing', behind.slug, 'more', behind.more) order by behind.slug), '[]')
+	from (select surface.slug, count(*) as more from (select distinct hand_in.surface_id from public.qorpera_thread_hand_ins as hand_in where hand_in.thread_id = p_thread.id) as known
+		join public.qorpera_surfaces as surface on surface.id = known.surface_id
+		cross join lateral public.qorpera_thread_open_wishes(p_thread.id, known.surface_id) as wish where wish.place > 8 and not wish.settled group by surface.slug) as behind
+$$;
+
+-- WHY: whoever says yes has to see what this version does not answer, so what was written after it stands on its card too.
+create function public.qorpera_thread_wishes_on(p_hand_in public.qorpera_thread_hand_ins, p_user_id uuid, p_editor boolean)
+returns jsonb language sql stable security definer set search_path = '' as $$
+	with shown as (
+		select held.value as wish from jsonb_array_elements(p_hand_in.wishes) as held(value) where not public.qorpera_thread_wish_withdrawn(p_hand_in.thread_id, (held.value ->> 'wish')::bigint)
+		union all
+		select jsonb_build_object('wish', later.wish, 'by', later.by_name, 'says', later.says, 'at', public.qorpera_thread_time(later.at), 'stands', 'after', 'done', null, 'did', null, 'met', null, 'saw', null)
+		from public.qorpera_thread_open_wishes(p_hand_in.thread_id, p_hand_in.surface_id) as later where p_hand_in.state not in ('landed', 'live', 'undone', 'dropped', 'unchanged')
+			and not exists (select 1 from jsonb_array_elements(p_hand_in.wishes) as held(value) where (held.value ->> 'wish')::bigint = later.wish))
+	select coalesce(jsonb_agg(shown.wish || jsonb_build_object('mayWithdraw', p_editor and entry.from_user_id = p_user_id and not public.qorpera_thread_wish_decided(p_hand_in.thread_id, p_hand_in.surface_id, entry.seq)) order by entry.seq), '[]')
+	from shown join public.qorpera_thread_entries as entry on entry.thread_id = p_hand_in.thread_id and entry.seq = (shown.wish ->> 'wish')::bigint
+$$;
+
+create function public.qorpera_withdraw_wish(p_thread_id uuid, p_wish bigint)
+returns jsonb language plpgsql security definer set search_path = '' set lock_timeout = '3s' as $$
+declare v_thread public.qorpera_threads%rowtype; v_user uuid; v_wish public.qorpera_thread_entries%rowtype; v_entry public.qorpera_thread_entries%rowtype; v_seq bigint;
+begin
+	select thread.* into v_thread from public.qorpera_threads as thread where thread.id = p_thread_id;
+	if not found then raise exception 'There is no such thread' using errcode = 'P0002'; end if;
+	v_user := public.qorpera_assert_surface_member(v_thread.profile_id, true);
+	v_thread := public.qorpera_thread_held(p_thread_id);
+	select entry.* into v_wish from public.qorpera_thread_entries as entry where entry.thread_id = p_thread_id and entry.seq = p_wish and entry.kind = 'said' and entry.from_kind = 'member'
+		and entry.hand_in_id is not null and entry.answers is null and entry.withdraws is null;
+	if not found then raise exception 'That is not something a person asked for on a card of this thread' using errcode = '22023'; end if;
+	if v_wish.from_user_id is distinct from v_user then raise exception 'Only the one who asked for it takes it back' using errcode = '42501'; end if;
+	select entry.* into v_entry from public.qorpera_thread_entries as entry where entry.thread_id = p_thread_id and entry.withdraws = p_wish;
+	if not found then
+		if public.qorpera_thread_wish_decided(p_thread_id, (select hand_in.surface_id from public.qorpera_thread_hand_ins as hand_in where hand_in.id = v_wish.hand_in_id), p_wish) then
+			raise exception 'Somebody has said yes or no to the version that answered this' using errcode = '55000'; end if;
+		v_seq := public.qorpera_thread_adds(p_thread_id, jsonb_build_object('kind', 'said', 'from_kind', 'member', 'from_user_id', v_user, 'from_name', public.qorpera_threads_member_name(v_thread.profile_id, v_user),
+			'says', 'I take back what I asked for here: "' || left(v_wish.says, 1000) || '"', 'word', true, 'wakes', false, 'hand_in_id', v_wish.hand_in_id));
+		update public.qorpera_thread_entries set withdraws = p_wish where thread_id = p_thread_id and seq = v_seq returning * into v_entry;
+	end if;
+	return public.qorpera_thread_entry(v_entry);
+end $$;
 
 do $$
 declare v_name regprocedure;
 begin
 	for v_name in select procedure.oid::regprocedure from pg_catalog.pg_proc as procedure where procedure.pronamespace = 'public'::regnamespace
-		and procedure.proname ~ '^qorpera_thread_(decided_at|open_wishes|wish_before|wishes|wishes_named|wishes_asked|wishes_answered|wishes_not_met|cut|stranger_says)$' loop
+		and procedure.proname ~ '^qorpera_(withdraw_wish|thread_(open_wishes|wish_before|wish_decided|wish_withdrawn|wishes|wishes_on|wishes_named|wishes_asked|wishes_answered|wishes_behind|wishes_not_met|cut|stranger_says))$' loop
 		execute format('revoke all on function %s from public, anon, authenticated, service_role, qorpera_secret_broker', v_name);
 	end loop;
+	grant execute on function public.qorpera_withdraw_wish(uuid,bigint) to authenticated;
 end $$;
 
 do $$
@@ -143,8 +200,9 @@ declare
 			|| E'\t\twhere id = v_hand_in.id;\n\tend if;\n'],
 		array['public.qorpera_thread_hand_in_syncs(uuid)', E'v_tried.id is not null then v_tried.checks_summary ->> ''summary''\n',
 			E'v_tried.id is not null then coalesce(public.qorpera_thread_wishes_not_met(v_hand_in.wishes, coalesce(v_tried.checks_summary -> ''wishes'', ''[]''), 1000), v_tried.checks_summary ->> ''summary'')\n'],
-		array['public.qorpera_thread_turn(jsonb)', E'''company'', public.qorpera_threads_company_text(v_thread.profile_id)', E'''wishes'', public.qorpera_thread_wishes(v_thread),\n\t\t''company'', public.qorpera_threads_company_text(v_thread.profile_id)'],
-		array['public.qorpera_read_thread(uuid,bigint,integer)', E'''mayDecide'', ', E'''wishes'', hand_in.wishes, ''mayDecide'', ']];
+		array['public.qorpera_thread_turn(jsonb)', E'''company'', public.qorpera_threads_company_text(v_thread.profile_id)', E'''wishes'', public.qorpera_thread_wishes(v_thread), ''wishesBehind'', public.qorpera_thread_wishes_behind(v_thread),\n\t\t''company'', public.qorpera_threads_company_text(v_thread.profile_id)'],
+		array['public.qorpera_read_thread(uuid,bigint,integer)', E'''mayDecide'', ', E'''wishes'', public.qorpera_thread_wishes_on(hand_in, v_user, v_editor), ''mayDecide'', '],
+		array['public.qorpera_thread_entry(public.qorpera_thread_entries)', E'''handInId'', p_entry.hand_in_id, ', E'''handInId'', p_entry.hand_in_id, ''withdraws'', p_entry.withdraws, ']];
 	v_target regprocedure;
 	v_definition text;
 	v_i integer;
