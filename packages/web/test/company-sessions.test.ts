@@ -276,8 +276,9 @@ describe("the last 24 hours", () => {
 			["The company worked", "20 h 40 min", "stood still 3 h 20 min"],
 			["Went live", "Website", "3 changes, you said yes"],
 			["Tried by another agent, and it works", "A stranger can see a price", "and 1 more"],
+			["Emails", "2 went out", undefined],
 		]);
-		expect(words.more.map(({ value }) => value)).toEqual(["2 went out"]);
+		expect(words.more).toEqual([]);
 	});
 
 	it.each([
@@ -438,6 +439,7 @@ async function opened(facts: CompanySessionsView, host: Partial<CompanyHomeHost>
 		picture: () => document.createElement("span"),
 		openLogins: vi.fn(),
 		turnCheckInOn: vi.fn(),
+		letters: vi.fn(async () => ({ letters: [], more: false })),
 		...host,
 	});
 	cleanup.push(() => home.dispose());
@@ -600,6 +602,42 @@ describe("the company's page", () => {
 			"company-home-sessions",
 		]);
 		expect(at("company-day")).toBeLessThan(at("company-ask"));
+	});
+
+	it("opens the letters of the last day where it says that mails went out", async () => {
+		const letter = {
+			letterId: id(900),
+			state: "sent" as const,
+			at: back(60),
+			to: ["kim@example.invalid"],
+			cc: [],
+			subject: "Your flat tyre",
+			text: "Hello Kim",
+			by: "Answers",
+			threadId: null,
+			answers: [],
+			answerIn: null,
+		};
+		const letters = vi.fn(async () => ({ letters: [letter], more: false }));
+		const facts = view({
+			day: day({ atWorkSeconds: 600, mailsSent: 3, live: [wentLive()], strangerCan: ["One", "Two"], callsMade: 1 }),
+		});
+		await opened(facts, { letters });
+		const open = [...document.querySelectorAll<HTMLButtonElement>(".company-day button")].find(
+			(item) => item.textContent === "3 went out",
+		)!;
+		expect(letters).not.toHaveBeenCalled();
+		Element.prototype.scrollIntoView = vi.fn();
+		open.click();
+		document.querySelector(".company-letters")!.dispatchEvent(new Event("toggle"));
+		await vi.advanceTimersByTimeAsync(0);
+		expect(letters).toHaveBeenCalledExactlyOnceWith(24, expect.any(AbortSignal));
+		expect(text(".company-letters .letter summary")).toMatch(
+			/^To kim@example\.invalidYour flat tyreSent .* · written by Answers$/,
+		);
+		expect(text(".company-letters .letter-text")).toBe("Hello Kim");
+		expect(text(".company-letters > p")).toBe("2 more went out from a connected mailbox. Their text is there.");
+		expect(document.activeElement?.textContent).toBe("Emails: 3 went out");
 	});
 
 	it("sends what a press under the field says", async () => {

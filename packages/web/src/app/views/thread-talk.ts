@@ -1,16 +1,20 @@
-import { THREAD_LIMITS, type ThreadEntry, type ThreadPage } from "@qorpera/contracts";
-import { button, formatPresentationDate, h, icon } from "../../ui/dom.ts";
+import { THREAD_LIMITS, type ThreadEntry, type ThreadHandIn, type ThreadPage } from "@qorpera/contracts";
+import { button, h, icon } from "../../ui/dom.ts";
 import { t } from "../../ui/preferences.ts";
+import { clockWords } from "../company-words.ts";
+import type { ResultCard } from "../thread.ts";
 import {
 	type EntryLook,
 	entryLook,
 	mayNotWriteWords,
 	notHeardYet,
+	outcomesOf,
 	type ThingFacts,
 	titlesOf,
 } from "../thread-words.ts";
 import { type SentWord, type ThreadRoom, unseenWords } from "../threads.ts";
 import { foundCard } from "./found-card.ts";
+import { surePress } from "./sure-press.ts";
 import { cachedSurfaceMarkdown } from "./surface-thread-shared.ts";
 
 const NEAR_END = 60;
@@ -56,13 +60,19 @@ export class ThreadTalk {
 	readonly #drawn = new Map<number, Drawn>();
 	readonly #keys = new Map<HTMLElement, string>();
 	readonly #factsOf: (surfaceId: string) => ThingFacts;
+	readonly #resultOf: (handIn: ThreadHandIn) => ResultCard | undefined;
 	#answering = false;
 	#askShown: string | undefined;
 	readonly #answer = h("textarea", { class: "thread-no-why", rows: 2, maxLength: THREAD_LIMITS.wordChars });
 	#opened = false;
 
-	constructor(room: ThreadRoom, factsOf: (surfaceId: string) => ThingFacts) {
+	constructor(
+		room: ThreadRoom,
+		factsOf: (surfaceId: string) => ThingFacts,
+		resultOf: (handIn: ThreadHandIn) => ResultCard | undefined,
+	) {
 		this.#room = room;
+		this.#resultOf = resultOf;
 		this.#factsOf = factsOf;
 		this.#scroll = h(
 			"div",
@@ -240,20 +250,29 @@ export class ThreadTalk {
 		);
 		const marks = this.#marks(page, entries);
 		const titles = titlesOf(entries);
+		const outcomes = outcomesOf(entries, page.handIns);
+		const now = Date.now();
 		const asked = new Map(
 			entries.flatMap(({ question, says }) => (question?.answeredBy ? [[question.answeredBy, says]] : [])),
 		);
 		const wanted: HTMLElement[] = [];
 		const kept = new Set<number>();
 		for (const entry of entries) {
+			const outcome = outcomes.get(entry.seq);
+			const result = outcome && this.#resultOf(outcome);
 			const look = entryLook(entry, page, answering, titles.get(entry.seq), this.#factsOf);
-			if (look.as === "none") continue;
+			if (look.as === "none" && !result) continue;
 			const mark = marks.get(entry.seq) ?? "";
 			const question = asked.get(entry.seq);
-			const key = JSON.stringify([look, mark, question]);
+			const time = clockWords(entry.at, now);
+			const key = JSON.stringify([look, mark, question, time, result]);
 			let drawn = this.#drawn.get(entry.seq);
 			if (drawn?.key !== key) {
-				const el = this.#entry(entry, look, mark, question);
+				const el = result
+					? this.#result(entry, result)
+					: look.as === "none"
+						? h("span")
+						: this.#entry(entry, look, mark, question, time);
 				if (drawn) drawn.el.replaceWith(el);
 				drawn = { el, key };
 				this.#drawn.set(entry.seq, drawn);
@@ -276,20 +295,25 @@ export class ThreadTalk {
 		look: Exclude<EntryLook, { as: "none" }>,
 		mark: string,
 		question: string | undefined,
+		time: string,
 	): HTMLElement {
-		const time = formatPresentationDate(new Date(entry.at), "time");
 		const seq = { "data-seq": String(entry.seq) };
 		switch (look.as) {
 			case "prose":
-				return h("div", { class: "thread-says", title: time, ...seq }, cachedSurfaceMarkdown(look.says));
+				return h(
+					"div",
+					{ class: "thread-says", ...seq },
+					cachedSurfaceMarkdown(look.says),
+					h("time", { datetime: entry.at }, time),
+				);
 			case "bubble":
 				return h(
 					"div",
 					{ class: "thread-word", ...seq },
 					h("span", { class: "thread-who" }, look.who),
 					question ? this.#answerTo(question) : null,
-					h("p", { title: time }, look.says),
-					mark ? h("span", { class: "thread-mark" }, mark) : null,
+					h("p", null, look.says),
+					h("span", { class: "thread-mark" }, [time, mark].filter(Boolean).join(" · ")),
 				);
 			case "event":
 				return h(
@@ -316,6 +340,22 @@ export class ThreadTalk {
 				return card;
 			}
 		}
+	}
+
+	#result(entry: ThreadEntry, { thing, title, says, good, note, act }: ResultCard): HTMLElement {
+		return h(
+			"section",
+			{ class: "thread-outcome", "data-seq": String(entry.seq), "aria-label": `${thing}: ${title}` },
+			h("span", { class: "thread-yes-thing" }, thing),
+			h("strong", null, title),
+			h(
+				"div",
+				{ class: "thread-yes-state" },
+				h("b", { class: good ? "is-good" : "", role: "status" }, says),
+				act ? surePress(act, { small: true }) : null,
+			),
+			note ? h("p", { class: "thread-yes-note", role: "status" }, note) : null,
+		);
 	}
 
 	#answerTo(question: string): HTMLElement {

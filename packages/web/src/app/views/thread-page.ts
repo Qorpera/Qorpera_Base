@@ -4,14 +4,16 @@ import { button, h, icon } from "../../ui/dom.ts";
 import { t } from "../../ui/preferences.ts";
 import type { CompanyController } from "../company.ts";
 import type { SentenceWords } from "../session-words.ts";
-import type { MadeThing, ManageThread, OpenThread, PressThing, ThreadSource } from "../thread.ts";
+import type { MadeThing, ManageThread, OpenThread, ThreadSource } from "../thread.ts";
 import { carriesWords } from "../thread-words.ts";
 import { foundCard } from "./found-card.ts";
+import { LetterList } from "./letters.ts";
 import { sessionFigure } from "./session-list.ts";
+import { surePress } from "./sure-press.ts";
 import { YesCard } from "./yes-card.ts";
 
 const FIGURE_SIZE = 30;
-const SURE_MS = 4_500;
+const SURE_MS = 10_000;
 
 export interface ThreadPageNavigation {
 	readonly open: () => boolean;
@@ -48,6 +50,9 @@ export class ThreadPage {
 	readonly #problem = h("p", { class: "thread-page-problem", role: "status", hidden: true });
 	readonly #things = h("div", { class: "thread-page-things" });
 	readonly #extra = h("div", { class: "thread-page-extra" });
+	readonly #letters = h("section", { class: "thread-page-letters", hidden: true });
+	readonly #letterNote = h("p", { class: "thread-page-nothing", role: "status", hidden: true });
+	readonly #letterList = new LetterList();
 	readonly el: HTMLElement;
 	readonly #cards = new Map<string, ThingCard>();
 	readonly #drawn = new Map<HTMLElement, string>();
@@ -79,10 +84,12 @@ export class ThreadPage {
 					{ class: "thread-page-made", "aria-label": t("What it has made") },
 					h("h2", null, t("What it has made")),
 					this.#things,
+					this.#letters,
 					this.#extra,
 				),
 			),
 		);
+		this.#letters.append(h("h3", null, t("Letters")), this.#letterNote, this.#letterList.el);
 		this.#drawTabs("talk");
 		this.el.addEventListener("thread-show", () => this.#drawTabs("talk"));
 		this.#stop = source.subscribe(() => this.update());
@@ -115,11 +122,21 @@ export class ThreadPage {
 		this.#drawSettings(thread);
 		this.#drawCards(thread);
 		this.#drawThings(thread.things);
+		this.#drawLetters(thread.letters);
 		this.#draw(this.#extra, [thread.sentence, thread.nothing], () => [
 			thread.sentence ? sentenceCard(thread.sentence) : null,
 			thread.nothing ? h("p", { class: "thread-page-nothing" }, thread.nothing) : null,
 		]);
 		if (this.el.isConnected) reviveFigures(this.#head);
+	}
+
+	#drawLetters(letters: OpenThread["letters"]): void {
+		this.#letters.hidden = !letters;
+		if (!letters) return;
+		const note = letters.problem ?? (letters.more ? t("Only the newest 100 stand here.") : "");
+		this.#letterNote.hidden = !note;
+		if (this.#letterNote.textContent !== note) this.#letterNote.textContent = note;
+		this.#letterList.update(letters.letters, Date.now(), { by: false, answerAt: letters.answerAt });
 	}
 
 	#draw(el: HTMLElement, key: unknown, build: () => readonly (Node | null)[]): void {
@@ -165,6 +182,7 @@ export class ThreadPage {
 							"span",
 							{ class: `thread-page-state is-${state.tone}`, role: "status" },
 							h("b", null, state.says),
+							state.doing ? h("i", { "aria-hidden": "true" }, "·") : null,
 							state.doing
 								? state.go
 									? h(
@@ -212,7 +230,7 @@ export class ThreadPage {
 					? t("It has a name, but nobody has said what it should achieve.")
 					: repeats
 						? null
-						: goal,
+						: h("em", { class: "thread-goal-says" }, h("b", null, t("Goal:")), " ", goal),
 				sign ? h("span", null, t("Reached when: {sign}", { sign })) : null,
 			),
 			!change
@@ -388,7 +406,7 @@ export class ThreadPage {
 							stands.newGoal && manage?.everything
 								? button(t("Give it a new goal"), () => this.#editGoal("", manage.change), { primary: true })
 								: null,
-							stands.acts.map((act) => this.#act(`stands:${act.label}`, act)),
+							stands.acts.map((act) => surePress(act, { small: true })),
 						),
 					)
 				: null,
@@ -434,15 +452,6 @@ export class ThreadPage {
 		});
 	}
 
-	#act(key: string, act: PressThing): HTMLButtonElement {
-		const sure = this.#sure === key;
-		return button(
-			sure && act.sure ? act.sure : act.label,
-			() => this.#press(key, act.sure !== undefined, () => act.press()),
-			{ small: true, disabled: act.busy, danger: sure && act.sure !== undefined },
-		);
-	}
-
 	#drawThing(card: ThingCard, thing: MadeThing): void {
 		const { view } = thing;
 		card.view.hidden = !view;
@@ -465,15 +474,14 @@ export class ThreadPage {
 			);
 			view?.draw?.(card.view, card.stop.signal);
 		} else view?.update?.();
-		const sure = [`live:${thing.id}`, ...thing.changes.map((change) => change.id)].find((key) => key === this.#sure);
 		const { title, href, changes, act, problem } = thing;
-		this.#draw(card.rest, [title, href, view?.caption, changes, act, problem, sure], () => [
+		this.#draw(card.rest, [title, href, view?.caption, changes, act, problem], () => [
 			h(
 				"div",
 				{ class: "thread-thing-line" },
 				h("a", { href, draggable: "false" }, title),
 				view?.caption ? h("span", null, view.caption) : null,
-				act ? this.#act(`live:${thing.id}`, act) : null,
+				act ? surePress(act, { small: true }) : null,
 			),
 			problem ? h("p", { class: "thread-yes-problem", role: "alert" }, problem) : null,
 			h(
@@ -487,7 +495,7 @@ export class ThreadPage {
 						h("span", null, change.state),
 						change.says ? h("p", null, change.says) : null,
 						change.note ? h("p", { class: "thread-thing-note", role: "status" }, change.note) : null,
-						change.act ? this.#act(change.id, change.act) : null,
+						change.act ? surePress(change.act, { small: true }) : null,
 					),
 				),
 			),

@@ -44,12 +44,33 @@ returns jsonb language sql stable security definer set search_path = '' as $$
 		where hand_in.thread_id = p_thread.id and hand_in.state = 'waiting') as piece
 $$;
 
+-- WHY: the page decides and speaks by this code, never by the sentence; a sentence that is not known here fails test 1521.
+create function public.qorpera_thread_why_code(p_why text)
+returns text language sql immutable set search_path = '' as $$
+	select case when p_why is null then null
+		when p_why = 'Threads are switched off in this company.' then 'switched_off'
+		when p_why = 'The company is paused.' then 'company_paused'
+		when p_why = 'The company has no computer hours left.' then 'no_hours'
+		when p_why like '%Claude plan does not pay for the company''s own work now, so this thread only answers.' then 'not_payer'
+		when p_why like 'The Claude plan that pays is used up%' then 'used_up'
+		when p_why = 'The Claude plan that pays needs somebody to sign in again.' then 'sign_in'
+		when p_why = 'No Claude plan can pay for this company''s own work right now.' then 'no_plan'
+		when p_why = 'The company has used its share of the Claude plan for now.' then 'share_used'
+		when p_why = 'Nobody knows yet how much of the Claude plan is left.' then 'room_unknown'
+		when p_why = 'No machine has taken its turn yet.' then 'no_machine'
+		when p_why = 'The nightly copy of the company''s files comes first.' then 'nightly_copy'
+		else 'other' end
+$$;
+
 do $do$
 declare v_i integer; v_definition text; v_count integer; v_patches constant text[][] := array[
 	array['public.qorpera_read_thread(uuid,bigint,integer)', $patch$'holds', (select coalesce(jsonb_agg(jsonb_build_object('headSha', part.value ->> 'headSha', 'title', part.value ->> 'title') order by part.place), '[]') from jsonb_array_elements(hand_in.held) with ordinality as part(value, place)),$patch$,
 		$patch$'holds', public.qorpera_thread_holds(hand_in),$patch$],
 	array['public.qorpera_thread_summary(public.qorpera_threads,uuid)', $patch$'now', standing.now, 'nowWhy', standing.why,$patch$,
-		$patch$'now', standing.now, 'nowWhy', standing.why, 'waits', public.qorpera_thread_waits(p_thread),$patch$],
+		$patch$'now', standing.now, 'nowWhy', standing.why, 'whyCode', public.qorpera_thread_why_code(standing.why), 'waits', public.qorpera_thread_waits(p_thread),$patch$],
+	array['public.qorpera_thread_needs_you(public.qorpera_threads,uuid)', $patch$public.qorpera_thread_open_question(p_thread.id) is not null then 1 else 0 end$patch$,
+		$patch$public.qorpera_thread_open_question(p_thread.id) is not null then 1 else 0 end
+		+ case when p_thread.payer_user_id = p_user_id and p_thread.state = 'back' then 1 else 0 end$patch$],
 	array['public.qorpera_company_made(uuid,timestamptz)', $patch$'sessionId', surface.last_session_id,$patch$,
 		$patch$'sessionId', surface.last_session_id, 'threadId', (select session.thread_id from public.qorpera_surface_sessions as session where session.id = surface.last_session_id),$patch$]];
 begin
@@ -61,7 +82,7 @@ begin
 	end loop;
 end $do$;
 
-revoke all on function public.qorpera_read_thing_threads(uuid), public.qorpera_thread_holds(public.qorpera_thread_hand_ins), public.qorpera_thread_waits(public.qorpera_threads) from public, anon, authenticated, service_role, qorpera_secret_broker;
+revoke all on function public.qorpera_read_thing_threads(uuid), public.qorpera_thread_holds(public.qorpera_thread_hand_ins), public.qorpera_thread_waits(public.qorpera_threads), public.qorpera_thread_why_code(text) from public, anon, authenticated, service_role, qorpera_secret_broker;
 grant execute on function public.qorpera_read_thing_threads(uuid) to authenticated;
 comment on function public.qorpera_read_thing_threads(uuid) is
 	'20261001524200: which agent threads have handed something in for one thing, the latest first, with the sessions of what they handed in.';

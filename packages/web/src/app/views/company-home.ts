@@ -1,4 +1,5 @@
 import type { CompanySessionsView, CompanyThing, CompanyWentLive } from "../../cloud/company-sessions.ts";
+import type { Letters } from "../../cloud/letters.ts";
 import { button, fmtTime, h, icon, notice } from "../../ui/dom.ts";
 import { matchesKey } from "../../ui/keys.ts";
 import { isPhoneLayout } from "../../ui/layout.ts";
@@ -20,10 +21,11 @@ import {
 	wentLiveLine,
 	whenWords,
 } from "../company-words.ts";
-import { navigate, siteHash, surfaceHash, thingHash } from "../router.ts";
+import { navigate, sessionHash, siteHash, surfaceHash, thingHash } from "../router.ts";
 import { surfaceLookOf } from "../surface-kinds.ts";
 import { surfaceBySlug, surfacesOf } from "../surfaces-store.ts";
 import { threadsOf, threadsOn } from "../threads.ts";
+import { LetterList } from "./letters.ts";
 import { OldList } from "./old-list.ts";
 import { companyNames, openTarget, SessionList, sessionFigure } from "./session-list.ts";
 import { threadRows } from "./thread-list.ts";
@@ -41,9 +43,11 @@ export interface CompanyHomeHost {
 	picture(thing: CompanyThing, shown: (shown: boolean) => void, signal: AbortSignal): HTMLElement;
 	openLogins(): void;
 	turnCheckInOn(): void;
+	letters(hours: number, signal: AbortSignal): Promise<Letters>;
 	newInterface?: () => void;
 }
 
+const DAY_HOURS = 24;
 const asked = new WeakSet<CompanyController>();
 const open = new Map<CompanyController, CompanyHome>();
 
@@ -106,6 +110,12 @@ export class CompanyHome {
 	readonly #still = h("section", { class: "company-still", hidden: true });
 	readonly #day = h("section", { class: "company-day", hidden: true });
 	readonly #each = h("details", { class: "company-each", hidden: true });
+	readonly #mails = h("details", { class: "company-letters", ontoggle: () => void this.#readLetters() });
+	readonly #mailsLabel = h("summary");
+	readonly #mailsNote = h("p", { role: "status", hidden: true });
+	readonly #letters = new LetterList();
+	#mailsSent = 0;
+	#lettersFor = "";
 	readonly #input: HTMLTextAreaElement;
 	readonly #sendButton: HTMLButtonElement;
 	readonly #chips = h("div", { class: "company-ask-chips" });
@@ -133,6 +143,7 @@ export class CompanyHome {
 		this.#host = host;
 		this.#sessions = new SessionList(company, () => this.openOld());
 		this.#old = new OldList(company, this.#lifetime.signal);
+		this.#mails.append(this.#mailsLabel, this.#mailsNote, this.#letters.el);
 		const label = t("Ask, or start something new");
 		this.#input = h("textarea", {
 			class: "company-ask-input",
@@ -346,6 +357,44 @@ export class CompanyHome {
 		}
 	}
 
+	async #readLetters(): Promise<void> {
+		const at = this.#mails.dataset.at ?? "";
+		if (!this.#mails.open || this.#lettersFor === at) return;
+		this.#lettersFor = at;
+		this.#tellMails(t("Opening the letters."));
+		try {
+			const { letters, more } = await this.#host.letters(DAY_HOURS, this.#lifetime.signal);
+			const went = letters.filter((letter) => letter.state === "sent").length;
+			this.#letters.update(letters, Date.now(), {
+				by: true,
+				answerAt: (sessionId) => sessionHash(this.#company.profile.profileId, sessionId),
+			});
+			const elsewhere = Math.max(0, this.#mailsSent - went);
+			this.#tellMails(
+				more
+					? t("Only the newest 100 stand here.")
+					: elsewhere
+						? t("{count} more went out from a connected mailbox. Their text is there.", { count: elsewhere })
+						: "",
+			);
+		} catch {
+			this.#lettersFor = "";
+			this.#tellMails(t("The letters could not be read just now. Close this and open it again."));
+		}
+	}
+
+	#tellMails(says: string): void {
+		this.#mailsNote.hidden = !says;
+		this.#mailsNote.textContent = says;
+	}
+
+	#openMails(): void {
+		this.#each.open = true;
+		this.#mails.open = true;
+		this.#mailsLabel.focus();
+		this.#mails.scrollIntoView({ block: "nearest" });
+	}
+
 	#drawDay(view: CompanySessionsView | undefined, now: number): void {
 		const day = view?.day;
 		const words = day && dayWords(day, companyNames(this.#company));
@@ -367,7 +416,9 @@ export class CompanyHome {
 										h(
 											"dd",
 											null,
-											h("strong", null, fact.value),
+											fact.letters
+												? h("button", { type: "button", onclick: () => this.#openMails() }, fact.value)
+												: h("strong", null, fact.value),
 											fact.note ? h("small", null, fact.note) : null,
 										),
 									),
@@ -379,7 +430,11 @@ export class CompanyHome {
 				: [],
 		);
 		const others = day?.strangerCan.slice(1) ?? [];
-		this.#redraw("each", this.#each, [day?.live, day?.undone, others, words?.more], () => {
+		const mails = words?.facts.find((fact) => fact.letters);
+		this.#mailsSent = day?.mailsSent ?? 0;
+		this.#mails.dataset.at = view?.at ?? "";
+		if (mails) this.#mailsLabel.textContent = `${mails.label}: ${mails.value}`;
+		this.#redraw("each", this.#each, [day?.live, day?.undone, others, words?.more, Boolean(mails)], () => {
 			if (!day) return [];
 			const unseen = h(
 				"div",
@@ -398,7 +453,7 @@ export class CompanyHome {
 					),
 				),
 			);
-			if (!day.live.length && !day.undone.length && !others.length && !words?.more.length)
+			if (!day.live.length && !day.undone.length && !others.length && !words?.more.length && !mails)
 				return [h("summary", null, t("What Qorpera does not see")), unseen];
 			if (day.live.some((item) => item.withoutYes > 0)) this.#each.open = true;
 			return [
@@ -426,6 +481,7 @@ export class CompanyHome {
 					words?.more.map((fact) =>
 						h("li", null, h("span", null, fact.label), h("span", { class: "company-live-when" }, fact.value)),
 					),
+					mails ? h("li", null, this.#mails) : null,
 				),
 				unseen,
 			];

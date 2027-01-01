@@ -196,6 +196,9 @@ begin
 	insert into public.qorpera_fill_places_companies(profile_id, sentences_by, threads_from) values (pg_temp.clp_company(), 'session', clock_timestamp());
 	perform public.qorpera_thread_begins(pg_temp.clp_company(), pg_temp.cis_dana(), 'Dana', 'Somebody with a broken bike gets a time today, alone, on a phone.', 'Booking', null);
 end $$;
+create function pg_temp.tr_shown(p_hand_in public.qorpera_thread_hand_ins) returns jsonb language sql as $$
+	select jsonb_build_object(p_hand_in.change_id, p_hand_in.head_sha)
+$$;
 create function pg_temp.tr_breaks(p_binding jsonb) returns void language plpgsql as $$
 begin
 	perform pg_temp.cis_service(format('select to_jsonb(public.qorpera_complete_coding_turn(p_worker_id => %L, p_lease_token => %L, p_outcome => ''failed'', p_summary => ''It broke.''))', (pg_temp.tr_thread()).worker_id, pg_temp.tr_token()));
@@ -1020,10 +1023,14 @@ begin
 	v := pg_temp.cis_member(pg_temp.cis_dana(), format('select public.qorpera_read_thread(%L)', v_hand_in.thread_id));
 	perform pg_temp.base_assert((select jsonb_agg(jsonb_build_object('headSha', piece.value -> 'headSha', 'title', piece.value -> 'title') order by piece.place) from jsonb_array_elements(v #> '{handIns,0,holds}') with ordinality as piece(value, place)) = jsonb_build_array(jsonb_build_object('headSha', repeat('2', 40), 'title', 'Work 2'), jsonb_build_object('headSha', repeat('3', 40), 'title', 'Work 3'), jsonb_build_object('headSha', repeat('4', 40), 'title', 'Work 4')),
 		'39: the page lists what a hand-in holds: ' || (v #> '{handIns,0,holds}')::text);
-	perform pg_temp.base_assert(pg_temp.cis_error(format('select pg_temp.cis_member(%L, %L)', v_reader, format('select public.qorpera_refuse_hand_in(%L)', v_hand_in.id))) like '42501%'
-		and pg_temp.cis_error(format('select pg_temp.cis_member(%L, %L)', pg_temp.cis_dana(), format('select public.qorpera_refuse_hand_in(%L, %L)', v_hand_in.id, array[repeat('2', 40), repeat('3', 40), repeat('4', 40)]))) like '22023%'
-		and pg_temp.cis_error(format('select pg_temp.cis_member(%L, %L)', pg_temp.cis_dana(), format('select public.qorpera_refuse_hand_in(%L, %L)', v_hand_in.id, array[repeat('9', 40)]))) like '22023%', '39: a reader refuses nothing, and nobody refuses nothing of it');
-	v := pg_temp.tr_dana(format('select public.qorpera_refuse_hand_in(%L, %L, ''The hours are wrong.'')', v_hand_in.id, array[repeat('2', 40), repeat('4', 40)]));
+	perform pg_temp.base_assert(pg_temp.cis_error(format('select pg_temp.cis_member(%L, %L)', v_reader, format('select public.qorpera_refuse_hand_in(%L, %L)', v_hand_in.id, pg_temp.tr_shown(v_hand_in)))) like '42501%'
+		and pg_temp.cis_error(format('select pg_temp.cis_member(%L, %L)', pg_temp.cis_dana(), format('select public.qorpera_refuse_hand_in(%L, %L, %L)', v_hand_in.id, pg_temp.tr_shown(v_hand_in), array[repeat('2', 40), repeat('3', 40), repeat('4', 40)]))) like '22023%'
+		and pg_temp.cis_error(format('select pg_temp.cis_member(%L, %L)', pg_temp.cis_dana(), format('select public.qorpera_refuse_hand_in(%L, %L, %L)', v_hand_in.id, pg_temp.tr_shown(v_hand_in), array[repeat('9', 40)]))) like '22023%', '39: a reader refuses nothing, and nobody refuses nothing of it');
+	foreach v in array array['null'::jsonb, '{}', jsonb_build_object(v_hand_in.change_id, repeat('3', 40)), pg_temp.tr_shown(v_hand_in) || jsonb_build_object(v_hand_in.id, repeat('4', 40))] loop
+		perform pg_temp.base_assert(pg_temp.cis_error(format('select pg_temp.cis_member(%L, %L)', pg_temp.cis_dana(), format('select public.qorpera_refuse_hand_in(%L, %L)', v_hand_in.id, v))) like '55000%has changed since it was shown%'
+			and (pg_temp.tr_hand_in('shop')).state = 'waiting', '39: nobody refuses what was not shown: ' || v::text);
+	end loop;
+	v := pg_temp.tr_dana(format('select public.qorpera_refuse_hand_in(%L, %L, %L, ''The hours are wrong.'')', v_hand_in.id, pg_temp.tr_shown(v_hand_in), array[repeat('2', 40), repeat('4', 40)]));
 	perform pg_temp.base_assert(v = jsonb_build_object('handInId', v_hand_in.id, 'state', 'dropped') and (pg_temp.tr_hand_in('shop')).last_word = 'A member said no to "Work 4": The hours are wrong. It held 3 things a stranger had seen come true. '
 		|| 'Refused, and not to be brought back: "Work 3". These may come back: "Work 2" (git cherry-pick 111111111111..222222222222), "Work 4" (git cherry-pick 333333333333..444444444444).', '39: the word says what may come back, and where it lies: ' || (pg_temp.tr_hand_in('shop')).last_word);
 	perform pg_temp.base_assert(public.qorpera_thread_settled(v_hand_in.thread_id, v_hand_in.repository) = jsonb_build_array(jsonb_build_object('state', 'dropped', 'headSha', repeat('4', 40), 'parts', jsonb_build_array(repeat('3', 40)),
@@ -1107,10 +1114,10 @@ begin
 	perform pg_temp.tr_committed();
 	perform pg_temp.tr_dana(format('select public.qorpera_undo_surface_change(%L)', (pg_temp.tr_hand_in('shop')).change_id));
 	v_hand_in := pg_temp.tr_hand_in('shop');
-	perform pg_temp.base_assert(v_hand_in.state = 'waiting' and v_hand_in.held = '[]', '42: brought back before a stranger had seen it, it waits and holds nothing seen: ' || to_jsonb(v_hand_in)::text);
-	v := pg_temp.cis_error(format('select pg_temp.cis_member(%L, %L)', pg_temp.cis_dana(), format('select public.qorpera_refuse_hand_in(%L, %L)', v_hand_in.id, array[v_hand_in.head_sha])));
+	perform pg_temp.base_assert(v_hand_in.state = 'waiting' and v_hand_in.held = '[]' and v_hand_in.head_sha = repeat('2', 40) and v_hand_in.title = 'Work 2', '42: brought back before a stranger had seen it, it waits and holds nothing seen: ' || to_jsonb(v_hand_in)::text);
+	v := pg_temp.cis_error(format('select pg_temp.cis_member(%L, %L)', pg_temp.cis_dana(), format('select public.qorpera_refuse_hand_in(%L, %L, %L)', v_hand_in.id, pg_temp.tr_shown(v_hand_in), array[v_hand_in.head_sha])));
 	perform pg_temp.base_assert(v like '22023%', '42: nothing of it can be kept back: ' || v);
-	perform pg_temp.base_assert(pg_temp.tr_dana(format('select public.qorpera_refuse_hand_in(%L)', v_hand_in.id)) ->> 'state' = 'dropped' and (pg_temp.tr_hand_in('shop')).state = 'dropped'
+	perform pg_temp.base_assert(pg_temp.tr_dana(format('select public.qorpera_refuse_hand_in(%L, %L)', v_hand_in.id, pg_temp.tr_shown(v_hand_in))) ->> 'state' = 'dropped' and (pg_temp.tr_hand_in('shop')).state = 'dropped'
 		and (pg_temp.tr_hand_in('shop')).last_word like 'A member said no to "Work %".', '42: and a no refuses all of it: ' || (pg_temp.tr_hand_in('shop')).last_word);
 end $$;
 rollback to savepoint tr_ready;

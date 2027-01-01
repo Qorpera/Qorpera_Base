@@ -3077,7 +3077,8 @@ company until an operator sets `threads_from`. The shapes and the promises of ev
 3. **It stops by itself.** After a round that moved nothing it rests, from ten minutes up to four hours. After three in a row,
    or three that only found out what is not so, it is taken back and says why, and the second time it ends. Mending
    counts every second time, what a person asked for never does. Five rounds in a row that broke off take it back too.
-   A plan that ran out, and a round that could not begin, count as neither.
+   A plan that ran out, and a round that could not begin, count as neither. A round stopped before its agent had started is none: its
+   words, its memory and what moved meanwhile belong to the next one.
    **It builds only so far ahead of a yes**: five new things in a repository (`threads_ahead`), counted afresh after a person's
    yes, no or word. What it adds after that moves nothing. A round that moved nothing while a piece waits for a yes is not
    held against the thread: it rests, and after three it stands, says what waits and since when, and goes on by itself as soon as

@@ -1,10 +1,12 @@
 import type { SurfaceSummary, ThreadHandIn, ThreadSummary } from "@qorpera/contracts";
+import { CloudRpcError } from "../cloud/client.ts";
+import type { Letters } from "../cloud/letters.ts";
 import { h } from "../ui/dom.ts";
 import { t } from "../ui/preferences.ts";
 import type { CompanyController } from "./company.ts";
 import { companySessionsOf } from "./company-sessions.ts";
 import { clockWords } from "./company-words.ts";
-import { surfaceHash, thingHash } from "./router.ts";
+import { sessionHash, surfaceHash, thingHash } from "./router.ts";
 import { surfacesOf } from "./surfaces-store.ts";
 import type {
 	AskedYes,
@@ -16,6 +18,7 @@ import type {
 	OpenThread,
 	PressThing,
 	Receipt,
+	ResultCard,
 	SaidNo,
 	StandsCard,
 	ThreadSource,
@@ -23,9 +26,11 @@ import type {
 import { previewKey, ThreadPreview } from "./thread-preview.ts";
 import {
 	askedBackAt,
-	askedForChangeAt,
+	askedForChange,
 	backWords,
 	listed,
+	madeAfter,
+	needsALogin,
 	onlyName,
 	piecesOf,
 	resultState,
@@ -34,6 +39,7 @@ import {
 	threadStands,
 	togetherWith,
 	triedWords,
+	whyWords,
 } from "./thread-words.ts";
 import type { ThreadRoom, Threads } from "./threads.ts";
 import { fitPage } from "./views/fit-page.ts";
@@ -41,7 +47,13 @@ import { openQuestion, ThreadTalk } from "./views/thread-talk.ts";
 
 const LOOK_BACK_PAGES = 20;
 const BETWEEN_ANSWERS_MS = 1_000;
+const PICTURE_MS = 60_000;
+const LETTERS_AGAIN_MS = 60_000;
 const HIDDEN: ReadonlySet<string> = new Set(["unchanged", "dropped"]);
+
+function missingInDatabase(error: unknown): boolean {
+	return error instanceof CloudRpcError && error.code === "PGRST202";
+}
 
 export interface AgentThreadHost {
 	live(surface: SurfaceSummary, shown: (shown: boolean) => void, signal: AbortSignal): HTMLElement | undefined;
@@ -49,6 +61,7 @@ export interface AgentThreadHost {
 	isOwner(): boolean;
 	canWrite(): boolean;
 	openLogins(): void;
+	letters(threadId: string, signal: AbortSignal): Promise<Letters>;
 	gone(): void;
 }
 
@@ -70,6 +83,12 @@ export class AgentThread implements ThreadSource {
 	#answeredAt = Number.NEGATIVE_INFINITY;
 	#restTimer: ReturnType<typeof setTimeout> | undefined;
 	#lookedBackFor = "";
+	readonly #pictureFrom = new Map<string, number>();
+	readonly #abort = new AbortController();
+	#letters: Letters | undefined;
+	#lettersFailed = false;
+	#lettersFor = "";
+	#lettersAt = Number.NEGATIVE_INFINITY;
 	#disposed = false;
 
 	constructor(company: CompanyController, threads: Threads, threadId: string, host: AgentThreadHost) {
@@ -77,7 +96,11 @@ export class AgentThread implements ThreadSource {
 		this.#threads = threads;
 		this.#room = threads.room(threadId);
 		this.#host = host;
-		this.#talk = new ThreadTalk(this.#room, (surfaceId) => this.#facts(this.#surface(surfaceId)));
+		this.#talk = new ThreadTalk(
+			this.#room,
+			(surfaceId) => this.#facts(this.#surface(surfaceId)),
+			(handIn) => (this.#answered.has(handIn.handInId) ? undefined : this.#result(handIn)),
+		);
 		this.talk = this.#talk.el;
 		this.cards = this.#talk.cards;
 		this.#stop = this.#room.store.subscribe(() => this.#changed());
@@ -95,6 +118,7 @@ export class AgentThread implements ThreadSource {
 		if (this.#disposed) return;
 		this.#disposed = true;
 		clearTimeout(this.#restTimer);
+		this.#abort.abort();
 		this.#stop();
 		window.removeEventListener("online", this.#backOnline);
 		this.#room.setActive(false);
@@ -117,13 +141,30 @@ export class AgentThread implements ThreadSource {
 		for (const listener of this.#listeners) listener();
 		this.#talk.update();
 		void this.#findQuestion();
+		void this.#readLetters();
+	}
+
+	async #readLetters(): Promise<void> {
+		const changedAt = this.#room.state.page?.thread.changedAt;
+		if (!changedAt) return;
+		if (this.#lettersFor === changedAt && Date.now() - this.#lettersAt < LETTERS_AGAIN_MS) return;
+		this.#lettersFor = changedAt;
+		this.#lettersAt = Date.now();
+		try {
+			this.#letters = await this.#host.letters(this.#room.threadId, this.#abort.signal);
+			this.#lettersFailed = false;
+		} catch (error) {
+			this.#lettersFailed = !missingInDatabase(error);
+		}
+		if (!this.#disposed) this.#changed();
 	}
 
 	async #findQuestion(): Promise<void> {
 		const { page, entries, sent } = this.#room.state;
 		if (!page || this.#lookedBackFor === page.thread.changedAt || openQuestion(entries, sent)) return;
 		const yes = page.handIns.filter((item) => item.state === "waiting" && item.mayDecide).length;
-		if (page.thread.needsYou <= yes || sent.length) return;
+		const back = page.thread.now === "back" ? 1 : 0;
+		if (page.thread.needsYou <= yes + back || sent.length) return;
 		this.#lookedBackFor = page.thread.changedAt;
 		for (let pages = 0; pages < LOOK_BACK_PAGES && !this.#disposed; pages++) {
 			const room = this.#room.state;
@@ -161,12 +202,14 @@ export class AgentThread implements ThreadSource {
 				preview.dispose();
 				this.#previews.delete(key);
 			}
-		for (const handIn of pictured)
-			if (!this.#previews.has(previewKey(handIn)))
-				this.#previews.set(
-					previewKey(handIn),
-					new ThreadPreview(this.#threads.surfaces, handIn, () => this.#changed()),
-				);
+		for (const handIn of pictured) {
+			const key = previewKey(handIn);
+			if (this.#previews.has(key)) continue;
+			this.#previews.set(key, new ThreadPreview(this.#threads.surfaces, handIn, () => this.#changed()));
+			if (this.#pictureFrom.has(key)) continue;
+			this.#pictureFrom.set(key, Date.now());
+			setTimeout(() => this.#changed(), PICTURE_MS);
+		}
 	}
 
 	thread(): OpenThread {
@@ -190,7 +233,7 @@ export class AgentThread implements ThreadSource {
 			figure,
 			state: {
 				...threadStands(thread, now),
-				...(thread.waits.length && thread.now !== "working" && thread.now !== "stopping"
+				...(thread.needsYou > 0 || (thread.waits.length && thread.now === "needs_you")
 					? { go: () => this.#talk.toWhatWaits() }
 					: {}),
 			},
@@ -201,7 +244,21 @@ export class AgentThread implements ThreadSource {
 			...(stands ? { stands } : {}),
 			yes,
 			things: this.#things(made),
-			...(made.length ? {} : { nothing: t("Nothing yet. What it finishes shows here.") }),
+			...(this.#letters?.letters.length || this.#lettersFailed
+				? {
+						letters: {
+							letters: this.#letters?.letters ?? [],
+							more: this.#letters?.more ?? false,
+							...(this.#lettersFailed
+								? { problem: t("Its letters could not be read just now. Trying again.") }
+								: {}),
+							answerAt: (sessionId) => sessionHash(this.#company.profile.profileId, sessionId),
+						},
+					}
+				: {}),
+			...(made.length || this.#letters?.letters.length || this.#lettersFailed
+				? {}
+				: { nothing: t("Nothing yet. What it finishes shows here.") }),
 			...problem,
 		};
 	}
@@ -221,10 +278,10 @@ export class AgentThread implements ThreadSource {
 					),
 				],
 			};
-		if (thread.now === "stopped" && /\blogin\b|\bplan\b/i.test(thread.nowWhy ?? ""))
+		if (thread.now === "stopped" && needsALogin(thread))
 			return {
 				title: t("It can not work right now"),
-				says: thread.nowWhy!,
+				says: whyWords(thread) ?? "",
 				acts: [act(t("See your logins"), () => this.#host.openLogins())],
 			};
 		return undefined;
@@ -274,9 +331,11 @@ export class AgentThread implements ThreadSource {
 		if (!preview?.shown)
 			return {
 				...(now ? { now } : {}),
-				instead: preview?.building
-					? t("The page itself is being built, and shows here when it is ready.")
-					: t("The page itself could not be built."),
+				instead: !preview?.building
+					? t("There is no picture of this version. The page could not be built for a look.")
+					: this.#pictureComes(handIn)
+						? t("The page is being built, and shows here when it is ready.")
+						: t("There is no picture of this version yet. It is still being built."),
 			};
 		const sync = () => preview.shown && preview.stage.sync(preview.shown, handIn.thing.title);
 		return {
@@ -303,6 +362,12 @@ export class AgentThread implements ThreadSource {
 		};
 	}
 
+	#pictureComes(handIn: ThreadHandIn): boolean {
+		const preview = this.#previews.get(previewKey(handIn));
+		const from = this.#pictureFrom.get(previewKey(handIn)) ?? Number.NEGATIVE_INFINITY;
+		return Boolean(preview && !preview.shown && preview.building && Date.now() - from < PICTURE_MS);
+	}
+
 	#yes(handIn: ThreadHandIn): AskedYes {
 		const { goesLiveByYes, seen } = this.#facts(this.#surface(handIn.thing.surfaceId));
 		const closed = goesLiveByYes && seen === false;
@@ -312,7 +377,10 @@ export class AgentThread implements ThreadSource {
 		const several = pieces.length > 1;
 		const answered = handIn.state !== "waiting";
 		const picture = this.#picture(handIn);
-		const asked = askedForChangeAt(handIn, this.#room.state.entries, this.#room.state.sent);
+		const { entries, sent } = this.#room.state;
+		const asked = askedForChange(handIn, entries, sent);
+		const after = asked ? undefined : madeAfter(handIn, entries);
+		const clock = (at: string) => clockWords(at, Date.now());
 		return {
 			key,
 			thing: handIn.thing.title,
@@ -339,10 +407,20 @@ export class AgentThread implements ThreadSource {
 			...(problem ? { problem } : {}),
 			...(asked && !answered
 				? {
-						asked: t("You asked for a change {time}. The yes is still open.", {
-							time: clockWords(asked, Date.now()),
+						asked: t("You asked {time}: “{words}”", { time: clock(asked.at), words: asked.says }),
+						old: goesLiveByYes ? t("Put the old one live anyway") : t("Use the old one anyway"),
+					}
+				: {}),
+			...(after && !answered
+				? {
+						since: t("New version {time}, after you asked: “{words}”", {
+							time: clock(handIn.changedAt),
+							words: after.says,
 						}),
 					}
+				: {}),
+			...(!answered && this.#pictureComes(handIn)
+				? { hold: t("The picture is on its way. You can say yes once you have seen it.") }
 				: {}),
 			...(answered ? { receipt: { ...this.#receipt(handIn), answered: this.#answeredWords(handIn) } } : {}),
 			say: (yes, no) => void this.#answer(handIn, yes, no),
@@ -385,15 +463,19 @@ export class AgentThread implements ThreadSource {
 		const back = this.#takeBack(handIn, this.#busy.has(handIn.handInId), handIn.handInId);
 		const acts = back.act ? [back.act] : [];
 		const note = back.asked ? { note: back.asked } : {};
+		const goes = facts.seen === false ? t("Approved. It goes on the page now.") : t("Approved. It goes live now.");
 		switch (handIn.state) {
 			case "landing":
-				return {
-					says: facts.goesLiveByYes ? t("Approved. It goes live now.") : t("Approved. It is on its way in."),
-					good: true,
-					acts,
-				};
+				return { says: facts.goesLiveByYes ? goes : t("Approved. It is on its way in."), good: true, acts };
 			case "landed":
-				if (facts.goesLiveByYes) return { says: t("Approved. It goes live now."), good: true, acts, ...note };
+				if (surface?.publishStatus === "failed")
+					return {
+						says: t("Approved, but it could not be put on the page"),
+						good: false,
+						acts: [...this.#putLive(surface), ...acts],
+						...note,
+					};
+				if (facts.goesLiveByYes) return { says: goes, good: true, acts, ...note };
 				if (!facts.hasAddress)
 					return { says: t("Approved, and in use {time}", { time }), good: true, acts, ...note };
 				return {
@@ -416,7 +498,7 @@ export class AgentThread implements ThreadSource {
 					...note,
 				};
 			case "undone":
-				return { says: t("Taken back {time}", { time }), good: false, acts: [] };
+				return { says: t("Gone since {time}", { time }), good: false, acts: [] };
 			case "dropped":
 				return { says: t("Not used"), good: false, acts: [] };
 			case "sent_back":
@@ -424,6 +506,19 @@ export class AgentThread implements ThreadSource {
 			default:
 				return { says: resultState(handIn, facts), good: false, acts: [] };
 		}
+	}
+
+	#result(handIn: ThreadHandIn): ResultCard {
+		const { says, good, note, acts } = this.#receipt(handIn);
+		const act = acts.at(-1);
+		return {
+			thing: handIn.thing.title,
+			title: listed(piecesOf(handIn).map((piece) => piece.title)),
+			says,
+			good,
+			...(note ? { note } : {}),
+			...(act ? { act } : {}),
+		};
 	}
 
 	#tried(handIn: ThreadHandIn): NonNullable<AskedYes["tried"]> {
@@ -451,7 +546,7 @@ export class AgentThread implements ThreadSource {
 	#putLive(surface: SurfaceSummary | undefined): PressThing[] {
 		if (!surface || !this.#host.canWrite() || !(surface.unpublishedChangeCount > 0)) return [];
 		const facts = this.#facts(surface);
-		if (!facts.hasAddress || facts.goesLiveByYes) return [];
+		if (!facts.hasAddress || (facts.goesLiveByYes && surface.publishStatus !== "failed")) return [];
 		return [
 			{
 				label: facts.ownHost ? t("Look it through and send it") : t("Put it live"),

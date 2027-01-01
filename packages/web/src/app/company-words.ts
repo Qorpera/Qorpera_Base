@@ -375,6 +375,7 @@ export interface DayFact {
 	readonly label: string;
 	readonly value: string;
 	readonly note?: string;
+	readonly letters?: true;
 }
 
 const FACTS_SHOWN = 3;
@@ -471,12 +472,13 @@ export function dayWords(
 		facts.push({
 			label: t("Emails"),
 			value: day.mailsSent === 1 ? t("1 went out") : t("{count} went out", { count: day.mailsSent }),
+			letters: true,
 		});
 	return {
 		title:
 			day.seconds >= 86_000 ? t("Last 24 hours") : t("Since it began, {long} ago", { long: length(day.seconds) }),
-		facts: facts.slice(0, FACTS_SHOWN),
-		more: facts.slice(FACTS_SHOWN),
+		facts: facts.filter((fact, index) => index < FACTS_SHOWN || fact.letters),
+		more: facts.slice(FACTS_SHOWN).filter((fact) => !fact.letters),
 		...(facts.length === 1
 			? { nothing: t("As far as Qorpera can see, nothing changed for anybody outside the company.") }
 			: {}),

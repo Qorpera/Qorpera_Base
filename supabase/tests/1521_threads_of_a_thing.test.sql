@@ -63,4 +63,23 @@ begin
 		where made.value ->> 'slug' = 'shop' and made.value ->> 'threadId' = v_thread::text), 'a thing says which thread made its last version');
 end $$;
 rollback to savepoint tt_ready;
+do $$
+declare v jsonb; v_other uuid; v_said text; v_unknown text; v_read text := format('select public.qorpera_read_thread(%L)', (pg_temp.tr_thread()).id);
+begin
+	select member.user_id into v_other from public.qorpera_profile_members as member where member.profile_id = pg_temp.clp_company() and member.user_id <> pg_temp.cis_dana() and member.role <> 'viewer' limit 1;
+	update public.qorpera_threads set state = 'back', why = 'Ten rounds moved nothing.', due = null, due_at = null, due_binding = null, rests_until = null where id = (pg_temp.tr_thread()).id;
+	v := pg_temp.tr_dana(v_read) -> 'thread';
+	perform pg_temp.base_assert(v ->> 'now' = 'back' and v ->> 'needsYou' = '1' and v ->> 'whyCode' = 'other', 'a thread that gives its goal back needs whoever pays for it: ' || v::text);
+	if v_other is not null then
+		v := pg_temp.cis_member(v_other, v_read) -> 'thread';
+		perform pg_temp.base_assert(v ->> 'now' = 'back' and v ->> 'needsYou' = '0', 'and nobody else: ' || v::text);
+	end if;
+	select string_agg(said.says, ' | ') into v_unknown from (select distinct replace(found.part[1], '''''', '''') as says
+		from regexp_matches(pg_get_functiondef('public.qorpera_thread_cannot_work(public.qorpera_threads,timestamptz)'::regprocedure), '(?:return|then|else|\|\|) (?:p_thread\.started_by \|\| )?''((?:[^'']|'''')+)''', 'g') as found(part)) as said
+	where said.says ~ '^[A-Z''].*' and said.says !~ '^FM' and said.says <> ' until ' and public.qorpera_thread_why_code(case when starts_with(said.says, '''') then 'Dana' || said.says else said.says end) = 'other';
+	perform pg_temp.base_assert(v_unknown is null, 'every reason the database has for standing has a code of its own: ' || coalesce(v_unknown, ''));
+	select count(*)::text into v_said from regexp_matches(pg_get_functiondef('public.qorpera_thread_cannot_work(public.qorpera_threads,timestamptz)'::regprocedure), '(?:return|then|else) ''[A-Z]', 'g');
+	perform pg_temp.base_assert(v_said::integer >= 9, 'the reasons were found in the function: ' || v_said);
+end $$;
+rollback to savepoint tt_ready;
 rollback;

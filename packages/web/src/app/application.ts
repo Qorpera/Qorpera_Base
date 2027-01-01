@@ -25,6 +25,7 @@ import { createWebDefaultModels } from "../cloud/default-models.ts";
 import { createDigitalPostKeys, readDigitalPost } from "../cloud/digital-post.ts";
 import { createWebEventHooks } from "../cloud/event-hooks.ts";
 import { interfacePageCalls } from "../cloud/interface-pages.ts";
+import { readLetters } from "../cloud/letters.ts";
 import { createWebLoginTroubles } from "../cloud/login-troubles.ts";
 import { connectExistingGoogleMailbox, pauseGoogleMailbox, reusableGoogleMailAccounts } from "../cloud/mail.ts";
 import { createWebMemberNotifications } from "../cloud/member-notifications.ts";
@@ -3637,6 +3638,7 @@ export function mountApplication(
 							...(surfaces && state.team?.capabilities.write
 								? { newInterface: () => openNewInterface(controller) }
 								: {}),
+							letters: (hours, signal) => readLetters(cloud, controller.profile.profileId, { hours }, signal),
 							turnCheckInOn: () => {
 								const checkIn = companySessionsOf(controller)?.state.view?.checkIn;
 								const surfaces = surfacesOf(controller);
@@ -4191,6 +4193,7 @@ export function mountApplication(
 									gone: left,
 									hasLive,
 									openLogins: () => openSettings("ai-subscriptions"),
+									letters: (threadId, signal) => readLetters(cloud, profileId, { threadId }, signal),
 								})
 							: new loaded.SessionThread(controller, surfaces, id, {
 									read: (signal) => readSessionPage(cloud, id, signal),
