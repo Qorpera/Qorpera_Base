@@ -662,25 +662,31 @@ function parseRepositoryAuthorization(
 	};
 }
 
+function parseCodingSessionRequest(value: {
+	readonly workerId: unknown;
+	readonly leaseToken: unknown;
+	readonly executorOwner: unknown;
+}): Omit<CodingEnvironmentRequest, "repository"> {
+	if (typeof value.executorOwner !== "string" || !EXECUTOR_OWNER.test(value.executorOwner))
+		throw new Error("Coding environment request is invalid");
+	return {
+		workerId: brokerUuid(value.workerId, "Coding worker").toLowerCase(),
+		leaseToken: brokerUuid(value.leaseToken, "Coding lease").toLowerCase(),
+		executorOwner: value.executorOwner,
+	};
+}
+
 export function parseCodingEnvironmentRequest(value: {
 	readonly workerId: unknown;
 	readonly leaseToken: unknown;
 	readonly executorOwner: unknown;
 	readonly repository?: unknown;
 }): CodingEnvironmentRequest {
-	if (
-		typeof value.executorOwner !== "string" ||
-		!EXECUTOR_OWNER.test(value.executorOwner) ||
-		(value.repository !== undefined &&
-			(typeof value.repository !== "string" || !ENVIRONMENT_REPOSITORY.test(value.repository)))
-	)
+	const request = parseCodingSessionRequest(value);
+	if (value.repository === undefined) return request;
+	if (typeof value.repository !== "string" || !ENVIRONMENT_REPOSITORY.test(value.repository))
 		throw new Error("Coding environment request is invalid");
-	return {
-		workerId: brokerUuid(value.workerId, "Coding worker").toLowerCase(),
-		leaseToken: brokerUuid(value.leaseToken, "Coding lease").toLowerCase(),
-		executorOwner: value.executorOwner,
-		...(value.repository === undefined ? {} : { repository: value.repository }),
-	};
+	return { ...request, repository: value.repository };
 }
 
 export function parseAppSecretsRequest(value: {
@@ -905,7 +911,7 @@ export function parseCodingMcpSignInRequest(value: {
 }): CodingMcpSignInRequest {
 	if (typeof value.origin !== "string" || !MCP_ORIGIN.test(value.origin))
 		throw new Error("Coding MCP sign-in request is invalid");
-	return { ...parseCodingEnvironmentRequest(value), origin: value.origin };
+	return { ...parseCodingSessionRequest(value), origin: value.origin };
 }
 
 export function parseCodingRepositoryFetchRequest(value: {
@@ -916,7 +922,7 @@ export function parseCodingRepositoryFetchRequest(value: {
 }): CodingRepositoryFetchRequest {
 	if (typeof value.repository !== "string" || !REPOSITORY_PATH.test(value.repository))
 		throw new Error("Coding repository fetch request is invalid");
-	return { ...parseCodingEnvironmentRequest(value), repository: value.repository };
+	return { ...parseCodingSessionRequest(value), repository: value.repository };
 }
 
 function parseCodingMcpSignInAuthorization(
