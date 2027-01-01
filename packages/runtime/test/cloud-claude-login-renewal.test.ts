@@ -746,16 +746,21 @@ esac`);
 			outcome: "failed",
 		});
 		expect(output.slice(said)).toEqual([
-			"Model login helper: Claude Code did not renew a login whose token has ended; its check counts as failed.",
-			"Model login helper: Claude Code did not renew a login whose token is about to end; its check counts as failed.",
-			"Model login helper: a Claude login does not say when its token ends; its check counts as failed.",
+			"Model login helper: a Claude login's access token has ended and could not be renewed just now; it is tried again.",
+			"Model login helper: a Claude login's access token is about to end and could not be renewed just now; it is tried again.",
+			"Model login helper: a Claude login does not say when its access token ends; its check counts as failed.",
 		]);
 	});
 
-	it("answers refused when Claude Code signed the login out as it renewed", async () => {
-		expect(
-			(await check(ending("v1", -1), { renewal: save('{"claudeAiOauth":{}}'), status: LOGGED_OUT })).outcome,
-		).toEqual({ outcome: "refused" });
+	it("answers refused when the login itself has ended, and says so in other words than a failed renewal", async () => {
+		for (const status of [LOGGED_OUT, LOGGED_IN, "exit 3"]) {
+			const said = output.length;
+			const renewal = save('{"claudeAiOauth":{"accessToken":"","refreshToken":"","expiresAt":0}}');
+			expect((await check(ending("v1", -1), { renewal, status })).outcome).toEqual({ outcome: "refused" });
+			expect(output.slice(said)).toEqual([
+				"Model login helper: a Claude login itself has ended; its owner has to sign in again.",
+			]);
+		}
 	});
 
 	it("serves the check over the helper's socket, for an authenticated client only", async () => {

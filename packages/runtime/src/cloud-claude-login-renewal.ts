@@ -129,18 +129,23 @@ export interface ClaudeLoginRenewalCommand {
 	renewClaudeLogin(identityRoot: string, signal: AbortSignal): Promise<void>;
 }
 
-function claudeLoginTokenEndsAt(credentials: Buffer): number | undefined {
+function claudeLoginToken(credentials: Buffer): { readonly held: boolean; readonly endsAt?: number } {
 	try {
-		const held = JSON.parse(credentials.toString("utf8")) as { claudeAiOauth?: { expiresAt?: unknown } };
-		const end = held.claudeAiOauth?.expiresAt;
-		return typeof end === "number" && Number.isFinite(end) ? end : undefined;
+		const { claudeAiOauth: login } = JSON.parse(credentials.toString("utf8")) as {
+			claudeAiOauth?: { accessToken?: unknown; expiresAt?: unknown };
+		};
+		const end = login?.expiresAt;
+		return {
+			held: typeof login?.accessToken === "string" && login.accessToken.length > 0,
+			...(typeof end === "number" && Number.isFinite(end) ? { endsAt: end } : {}),
+		};
 	} catch {
-		return undefined;
+		return { held: false };
 	}
 }
 
 export function claudeLoginTokenIsDue(credentials: Buffer): boolean {
-	const endsAt = claudeLoginTokenEndsAt(credentials);
+	const { endsAt } = claudeLoginToken(credentials);
 	return endsAt === undefined || endsAt - Date.now() <= CLAUDE_RENEWS_WITHIN_MS;
 }
 
@@ -156,7 +161,7 @@ export async function checkClaudeLogin(
 	const sent = claudeLoginCheckFiles(files);
 	const root = await mkdtemp(join(options.temporaryRoot, "qorpera-claude-check-"));
 	const before = Buffer.from(sent[".credentials.json"] as string, "base64");
-	const endsAt = claudeLoginTokenEndsAt(before);
+	const { endsAt } = claudeLoginToken(before);
 	const due = claudeLoginTokenIsDue(before);
 	let after: Buffer | undefined;
 	try {
@@ -185,15 +190,19 @@ export async function checkClaudeLogin(
 		} catch {
 			after = undefined;
 		}
-		if (status?.loggedIn === false) return { outcome: "refused" };
+		const emptied = after !== undefined && !after.equals(before) && !claudeLoginToken(after).held;
+		if (status?.loggedIn === false || emptied) {
+			console.error("Model login helper: a Claude login itself has ended; its owner has to sign in again.");
+			return { outcome: "refused" };
+		}
 		if (after && after.byteLength >= 2 && !after.equals(before))
 			return { outcome: "renewed", credentials: after.toString("base64") };
 		if (!status?.exitedOk || status.loggedIn !== true || !after) return { outcome: "failed" };
 		if (due) {
 			console.error(
 				endsAt === undefined
-					? "Model login helper: a Claude login does not say when its token ends; its check counts as failed."
-					: `Model login helper: Claude Code did not renew a login whose token ${endsAt <= Date.now() ? "has ended" : "is about to end"}; its check counts as failed.`,
+					? "Model login helper: a Claude login does not say when its access token ends; its check counts as failed."
+					: `Model login helper: a Claude login's access token ${endsAt <= Date.now() ? "has ended" : "is about to end"} and could not be renewed just now; it is tried again.`,
 			);
 			return { outcome: "failed" };
 		}

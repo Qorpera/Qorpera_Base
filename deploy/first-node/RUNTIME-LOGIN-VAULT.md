@@ -941,17 +941,29 @@ commands wait for that renewal is a matter of the version: see "A new Claude Cod
   (`qorpera_release_claude_login_renewal`: `unchanged`, `failed`, `refused`; a `failed` check counts as no check and
   rests the login from 1 minute, doubling to an hour, so a failing login neither blocks the idle pass nor is retried at
   every poll). A changed file is kept even when Claude Code's status run ends badly (its refresh token has already
-  rotated). A renewal the database could not save is retried for 100 s, then kept in the vault process and saved before
+  rotated), but not one Claude Code emptied: that is its answer to a refusal, and counts as `refused`. A renewal the database could not save is retried for 100 s, then kept in the vault process and saved before
   that host's next check of the login or its next idle pass. It seals on the base it was taken from even after its
   2-minute lock passed to another host (only one renewal from a refresh token works at Anthropic), and that host's
   release then answers stale and records no refusal. It is lost by a restart of the vault process before it is saved,
   or by that host staying cut off from the database while the other host's checks of the old version are refused twice
   (about 5 minutes): the member then signs in again.
-- **A login that is not renewed** shows on the host as `Model login helper: Claude Code did not renew a login whose
-  token has ended; its check counts as failed.` (or `is about to end`) and in the database as `failures` above 0 with
-  `failed_at`, `checked_at` standing still. Reading only, no row is the healthy answer:
-  `select id, version, failures, failed_at, checked_at, renewed_at from public.qorpera_claude_logins where status =
-  'active' and failures > 0;`. A run on such a login is refused by the provider.
+- **Two things can end, and they are told apart.** A login's access token ends after some hours and is renewed here. The
+  login itself ends on a date set at the sign-in; using or renewing it does not move that date
+  (`code.claude.com/docs/en/authentication`, "Check when a stored login ends"), and then only its owner can sign in again.
+
+  | | In the helper's log | In `qorpera_claude_logins` |
+  |---|---|---|
+  | The access token could not be renewed just now | `a Claude login's access token has ended and could not be renewed just now; it is tried again.` (or `is about to end and …`) | `failures` above 0, `failed_at` set, `checked_at` stands still |
+  | The login itself has ended, or was ended at Anthropic | `a Claude login itself has ended; its owner has to sign in again.` | `refused_version = version` after the first refusal, `status = 'needs_sign_in'` after the second |
+
+  Reading only, both at once; no row is the healthy answer:
+  ```sql
+  select id, version, renewed_at, checked_at, failures, failed_at, refused_at,
+      case when status = 'needs_sign_in' or refused_version = version then 'the login itself has ended: sign in again'
+          else 'the access token could not be renewed just now' end as what
+  from public.qorpera_claude_logins
+  where status = 'needs_sign_in' or (status = 'active' and (failures > 0 or refused_version = version));
+  ```
 - **A new Claude Code** (every change of `deploy/first-node/native-claude/linux-x64-artifact.json`): run
   `deploy/claude-box/test/check-proof.sh` as root on a test machine before the pin is merged. It signs in with the
   pinned program and made-up tokens through the packaged helper, in a network of its own with a stub as Anthropic, and
@@ -1000,8 +1012,8 @@ commands wait for that renewal is a matter of the version: see "A new Claude Cod
      it opens the helper's socket anew for each request.
   6. Renew one login without a run and without a sign-in: its owner presses refresh on the login's usage in Settings.
      Within about 15 seconds `version` is one higher, `renewed_at` is now, `failures` 0. A login that was never renewed
-     still has its first refresh token, unused, so it needs no new sign-in unless Anthropic has ended it meanwhile; then
-     two refusals at least 2 minutes apart ask its owner to sign in again.
+     still has its first refresh token, unused, so it needs no new sign-in while the login itself has not ended; the
+     table above tells which of the two it is.
   7. The second host, steps 2 to 5, the same day: until then its helper still calls a token that ended `unchanged`.
 
   Interrupted on that host, from stop to ready: new sign-ins, Codex renewals and Claude checks. The stop waits for
