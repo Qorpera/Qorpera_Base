@@ -350,7 +350,7 @@ async function plays(name: string, given: typeof script, during: (runner: { term
 	const binding = await session.json("select pg_temp.tr_goes()::text;");
 	const leaseToken = token();
 	const leaseHash = createHash("sha256").update(leaseToken).digest("hex");
-	await sql(`update public.qorpera_runner_jobs set lease_token_sha256 = '${leaseHash}' where id = '${binding.jobId}';`);
+	await sql(`update public.qorpera_runner_jobs set lease_token_sha256 = '${leaseHash}' where id = '${binding.jobId}'; update public.qorpera_native_provider_connection_leases set lease_token_sha256 = '${leaseHash}' where id = '${binding.leaseId}';`);
 	const { worker_id: worker } = await row("select * from pg_temp.tr_thread()");
 	await onMachine(`for n in shop portal; do d=/company/code/surfaces/$n/worktrees/${worker}; [ -d $d ] && continue; mkdir -p $d && cd $d && git init -q && echo '<h1>'$n'</h1>' > index.html && git add . && git -c user.name=S -c user.email=s@example.invalid commit -qm first; done; mkdir -p /company/code/company/desk/worktrees/${worker}`);
 	await starts(binding.computeIdentityId, without);
