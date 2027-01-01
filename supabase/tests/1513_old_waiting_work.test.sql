@@ -242,6 +242,13 @@ begin
 	perform pg_temp.cis_member(v_dana, format('select public.qorpera_select_surface_track_preview(%L, %L, null, ''/'')', pg_temp.cis('shop'), v_new));
 	perform pg_temp.old_ends(pg_temp.old_building(), 'failed', 'Surface preview build failed');
 	perform pg_temp.old_says(public.qorpera_surface_checks_failure(pg_temp.cis_session(v_new)) is null, '9: nor is a fault of the platform', null::text);
+	perform pg_temp.cis_member(v_dana, format('select public.qorpera_select_surface_track_preview(%L, %L, null, ''/'')', pg_temp.cis('shop'), v_new));
+	perform pg_temp.old_ends(pg_temp.old_building(), 'failed', E'APP_HOST_NOT_AVAILABLE\nQorpera''s own machines could not start the app.');
+	perform pg_temp.old_says(public.qorpera_surface_checks_failure(pg_temp.cis_session(v_new)) is null, '9: nor is an app that no machine of ours could start', null::text);
+	perform pg_temp.cis_member(v_dana, format('select public.qorpera_select_surface_track_preview(%L, %L, null, ''/'')', pg_temp.cis('shop'), v_new));
+	perform pg_temp.old_ends(pg_temp.old_building(), 'failed', E'APP_HOST_DEPLOY_FAILED_422 APP_START_FAILED\nNothing answered on the app''s address within the time.');
+	perform pg_temp.old_says(public.qorpera_surface_checks_failure(pg_temp.cis_session(v_new)) = E'Fix the preview before finishing. APP_HOST_DEPLOY_FAILED_422 APP_START_FAILED\nNothing answered on the app''s address within the time.',
+		'9: but one from which nothing answers is its own', public.qorpera_surface_checks_failure(pg_temp.cis_session(v_new)));
 
 	perform pg_temp.cis_member(v_dana, format('select public.qorpera_select_surface_track_preview(%L, %L, null, ''/'')', pg_temp.cis('shop'), v_new));
 	v_row := pg_temp.old_conflict(pg_temp.old_building(), array[v_change], 'src/a.ts');

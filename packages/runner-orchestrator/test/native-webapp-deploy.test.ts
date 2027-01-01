@@ -15,6 +15,7 @@ import { CompanyMachineSecretsManager, maskAppLogText } from "../src/company-mac
 import {
 	APP_HOST_CONTROL_TIMEOUT_MS,
 	APP_HOST_DEPLOY_TIMEOUT_MS,
+	AppHostDeployFailed,
 	buildNativeAppEnvSpec,
 	createRepoBuildSerializer,
 	deployCodeSiteToNativeEdge,
@@ -489,7 +490,7 @@ describe("CodeSiteUploads with nativeEdge for static and full-stack webapps", ()
 					env: { PORT: "3000" },
 					fetchImpl: async () => ({ status: 503, body: "unhealthy" }),
 				}),
-			).rejects.toThrow("APP_HOST_DEPLOY_FAILED_503");
+			).rejects.toThrow("APP_HOST_NOT_AVAILABLE\n");
 
 			expect(controlCalls).toContainEqual({
 				method: "qorpera_emit_app_unhealthy_routine_wakes",
@@ -499,20 +500,16 @@ describe("CodeSiteUploads with nativeEdge for static and full-stack webapps", ()
 					p_event: {
 						status: "deploy_failed",
 						restartCount: 0,
-						error: "APP_HOST_DEPLOY_FAILED_503",
+						error: expect.stringMatching(/^APP_HOST_NOT_AVAILABLE\n.*no fault of this work/),
 					},
 				},
 			});
 
 			for (const status of [400, 401, 403, 404, 409, 422]) {
-				expect(isDefiniteAppHostDeployRefusal(new Error(`APP_HOST_DEPLOY_FAILED_${status}`)), String(status)).toBe(
-					true,
-				);
+				expect(isDefiniteAppHostDeployRefusal(new AppHostDeployFailed(status, "")), String(status)).toBe(true);
 			}
 			for (const status of [408, 429, 500, 502, 503, 504]) {
-				expect(isDefiniteAppHostDeployRefusal(new Error(`APP_HOST_DEPLOY_FAILED_${status}`)), String(status)).toBe(
-					false,
-				);
+				expect(isDefiniteAppHostDeployRefusal(new AppHostDeployFailed(status, "")), String(status)).toBe(false);
 			}
 			expect(isDefiniteAppHostDeployRefusal(new Error("TimeoutError"))).toBe(false);
 
@@ -555,6 +552,63 @@ describe("CodeSiteUploads with nativeEdge for static and full-stack webapps", ()
 		} finally {
 			await rm(rootDir, { recursive: true, force: true });
 		}
+	});
+
+	describe("whose fault it is that an app does not come up", () => {
+		const held = /^(PREVIEW_BUILD_FAILED|PREVIEW_BUILD_TOO_LARGE|APP_HOST_DEPLOY_FAILED_(400|409|422))/;
+		const failed = (reason: string, status = 422) =>
+			new AppHostDeployFailed(status, JSON.stringify({ error: reason }));
+
+		it.each([
+			[
+				"health_check_failed: status_500",
+				"The app answers its health check with the status 500, and not with success.",
+			],
+			[
+				"health_check_failed: status_404",
+				"The app answers its health check with the status 404, and not with success.",
+			],
+			...[
+				"not_ready",
+				"connect_timeout",
+				"connect: Connection refused (os error 111)",
+				"handshake_timeout",
+				"handshake: connection closed",
+				"request: connection closed before message completed",
+				"response_timeout",
+			].map((why) => [`health_check_failed: ${why}`, "Nothing answered on the app's address within the time."]),
+			["oci_image_exceeds_max_size", "The built app is too large to start."],
+			["oci_image_exceeds_max_uncompressed_size", "The built app is too large to start."],
+		])("is the app's: %s", (reason, says) => {
+			const error = failed(reason as string);
+			expect(error.message).toBe(`APP_HOST_DEPLOY_FAILED_422 APP_START_FAILED\n${says}`);
+			expect(error.isTheApps).toBe(true);
+			expect(error.message).toMatch(held);
+		});
+
+		it.each([
+			["web_app_budget_exceeded: total memory 9 exceeds limit 8", 422],
+			["port_reservation_exhausted", 422],
+			["lxd_request_timeout", 422],
+			["deploy_task_panicked", 422],
+			["something nobody has heard of", 422],
+			["health_check_failed: something nobody has heard of", 422],
+			["health_check_failed: status_500", 503],
+			["invalid_json: expected value", 400],
+		])("is ours: %s (%i)", (reason, status) => {
+			const error = failed(reason as string, status as number);
+			expect(error.message).toMatch(/^APP_HOST_NOT_AVAILABLE\n.*no fault of this work.*a session may finish\.$/);
+			expect(error.message).not.toContain(reason);
+			expect(error.message).not.toMatch(held);
+			expect(error).toMatchObject({ isTheApps: false, reason, status });
+		});
+
+		it.each(["", "unhealthy", "[]", '{"error":7}', "null"])(
+			"is ours when the host's answer is no reason: %s",
+			(body) => {
+				expect(new AppHostDeployFailed(422, body)).toMatchObject({ isTheApps: false, reason: "" });
+			},
+		);
 	});
 
 	it("allows blue-green app deploys longer than the 30s control timeout", async () => {

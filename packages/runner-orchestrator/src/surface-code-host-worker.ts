@@ -41,6 +41,7 @@ import { CODE_SITE_EXTENSIONS, CODE_SITE_PATH, codeSiteManifest, codeSiteTreePro
 import { CODE_SITE_LIST_BYTES, CODE_SITE_LIST_FILES, type CodeSiteTreeRead } from "./code-site-uploads.ts";
 import { maskAppLogText } from "./company-machine-secrets.ts";
 import {
+	AppHostDeployFailed,
 	type BuildAppImageFn,
 	buildAppImageWithScript,
 	buildNativeAppEnvSpec,
@@ -2232,6 +2233,15 @@ export class SurfaceCodeHostWorker {
 				if (directLoginGeneration === undefined || isDefiniteAppHostDeployRefusal(error)) {
 					await revokeProvisionedDbLogin(directLoginGeneration);
 				}
+				if (error instanceof AppHostDeployFailed)
+					this.#emit({
+						event: "surface-app-start-failed",
+						surfaceId: input.surfaceId,
+						deploymentId,
+						fault: error.isTheApps ? "app" : "host",
+						status: error.status,
+						reason: maskAppLogText(resolvedRuntime.mask, error.reason),
+					});
 				if (error instanceof Error) {
 					const masked = maskAppLogText(resolvedRuntime.mask, error.message);
 					if (masked !== error.message) throw new Error(masked);

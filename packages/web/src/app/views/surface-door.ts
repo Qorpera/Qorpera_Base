@@ -155,12 +155,14 @@ export interface SurfaceDoorOptions {
 }
 
 export type BuildFailureCode =
+	| "APP_HOST_NOT_AVAILABLE"
 	| "PREVIEW_BUILD_FAILED"
 	| "PREVIEW_BUILD_NO_HOURS"
 	| "PREVIEW_BUILD_NO_MACHINE"
 	| "PREVIEW_BUILD_TOO_LARGE";
 
 const BUILD_FAILURE_CODES: ReadonlySet<string> = new Set<BuildFailureCode>([
+	"APP_HOST_NOT_AVAILABLE",
 	"PREVIEW_BUILD_FAILED",
 	"PREVIEW_BUILD_NO_HOURS",
 	"PREVIEW_BUILD_NO_MACHINE",
@@ -174,6 +176,8 @@ export function buildFailureCode(detail: string | null | undefined): BuildFailur
 
 function previewFailureText(detail: string | null | undefined): string {
 	switch (buildFailureCode(detail)) {
+		case "APP_HOST_NOT_AVAILABLE":
+			return t("None of our machines could start the app for the preview. Try again in a moment.");
 		case "PREVIEW_BUILD_NO_HOURS":
 			return t("The company is out of computer hours, so the preview could not be built.");
 		case "PREVIEW_BUILD_NO_MACHINE":
@@ -187,6 +191,10 @@ function previewFailureText(detail: string | null | undefined): string {
 
 export function publishFailureText(detail: string | null | undefined): string | null {
 	switch (buildFailureCode(detail)) {
+		case "APP_HOST_NOT_AVAILABLE":
+			return t(
+				"None of our machines could start the app, so nothing was published. Try publishing again in a moment.",
+			);
 		case "PREVIEW_BUILD_FAILED":
 			return t("The site could not be built, so nothing was published.");
 		case "PREVIEW_BUILD_NO_HOURS":
