@@ -931,9 +931,9 @@ commands wait for that renewal is a matter of the version: see "A new Claude Cod
   reads when the token ends (`expiresAt`). With 5 minutes or less left it has Claude Code renew the login with a prompt
   (`claude -p x`, no tools, no retries) that reaches `platform.claude.com` alone: a prompt waits until its token is
   renewed, and its own call to the model then fails at the relay, so a renewal never spends the plan. It ends Claude
-  Code as soon as the new token is saved (25 s at most: a sign-in server that takes longer has by then replaced the
-  refresh token, and the login needs a new sign-in). Then it runs `claude auth status --json` (Anthropic's sign-in
-  hosts), compares the credentials' bytes and reads `loggedIn`. A token with 5 minutes or less left that comes back
+  Code as soon as the new token is saved (25 s at most: a sign-in server that takes longer may have replaced the
+  refresh token by then, and the login then needs a new sign-in). Then it runs `claude auth status --json`
+  (Anthropic's sign-in hosts), compares the credentials' bytes and reads `loggedIn`. A token with 5 minutes or less left that comes back
   unchanged, or a login that does not say when its token ends, is `failed`, never `unchanged`: Claude Code says
   `loggedIn: true` of a token that ended long ago, and of a renewal the sign-in server answered with an error.
   A changed file is sealed as the next version, a compare-and-swap on the version
@@ -955,16 +955,17 @@ commands wait for that renewal is a matter of the version: see "A new Claude Cod
   | | In the helper's log | In `qorpera_claude_logins` |
   |---|---|---|
   | The access token could not be renewed just now | `a Claude login's access token has ended and could not be renewed just now; it is tried again.` (or `is about to end and …`) | `failures` above 0, `failed_at` set, `checked_at` stands still |
-  | The login itself has ended, or was ended at Anthropic | `a Claude login was refused, not just its access token; …`, twice | `status = 'needs_sign_in'` |
+  | The login itself has ended, or was ended at Anthropic | `a Claude login was refused, not just its access token; …`, twice, at least 2 minutes apart, on either host | `status = 'needs_sign_in'` |
 
   One refusal alone proves nothing: a host that checks a version the other host has just renewed is refused too, and the
-  login is healthy. In the database that is `refused_version = version` until the next check.
+  login is healthy. In the database that is `refused_version = version` until a check renews the login or finds it
+  unchanged.
 
   Reading only, both at once; no row is the healthy answer:
   ```sql
   select id, version, renewed_at, checked_at, failures, failed_at, refused_at,
       case when status = 'needs_sign_in' then 'the login itself has ended: sign in again'
-          when refused_version = version then 'refused once: has ended if the next check is refused too'
+          when refused_version = version then 'refused: has ended if refused again 2 minutes or more after refused_at'
           else 'the access token could not be renewed just now' end as what
   from public.qorpera_claude_logins
   where status = 'needs_sign_in' or (status = 'active' and (failures > 0 or refused_version = version));
@@ -1008,8 +1009,9 @@ commands wait for that renewal is a matter of the version: see "A new Claude Cod
      `manifest.json`.
   2. Look first, change nothing: `systemctl is-active qorpera-model-login-helper`; `sha256sum
      /opt/qorpera-model-login-helper/claude` is `claudeSha256` of the config and the pin's; `sha256sum
-     /opt/qorpera-model-login-helper/*.mjs` is written down, and the isolation child's is step 1's (if not, it is
-     replaced as well, the same way); `pgrep -c -u qorpera-login-helper bwrap` is 0: no sign-in and no renewal in flight.
+     /opt/qorpera-model-login-helper/*.mjs` is written down, and the isolation child's is step 1's (if not, steps 3
+     to 5 and the way back are for both files); `pgrep -c -u qorpera-login-helper bwrap` is 0: no sign-in and no
+     renewal in flight.
   3. Keep the way back: `cp -p` the running file to `qorpera-model-login-helper.mjs.before-renewal` beside it.
   4. Install the new file root-owned 0444 as `qorpera-model-login-helper.mjs.new` beside it and check its sha256 against
      step 1.
