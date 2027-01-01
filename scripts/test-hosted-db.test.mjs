@@ -513,6 +513,13 @@ test("the SQL tests split into contiguous runs, and --only keeps one run on qorp
 		assert.ok(compareTestNames(SQL_TEST_DATABASES[i - 1][1], SQL_TEST_DATABASES[i][1]) < 0);
 });
 
+test("the lock table of the test server holds a played week in every database at once", () => {
+	const locksOfOnePlay = 2500;
+	const setting = FAST_POSTGRES_ARGS.find((arg) => arg.startsWith("max_locks_per_transaction="));
+	const defaultConnections = 100;
+	assert.ok(Number(setting.split("=")[1]) * defaultConnections >= 1.5 * SQL_TEST_DATABASES.length * locksOfOnePlay);
+});
+
 test("FAST_POSTGRES_ARGS keeps wal_level compatible with pg_basebackup", () => {
 	assert.ok(FAST_POSTGRES_ARGS.includes("fsync=off"));
 	assert.ok(FAST_POSTGRES_ARGS.includes("jit=off"));
