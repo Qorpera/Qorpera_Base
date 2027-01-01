@@ -137,7 +137,23 @@ begin
 	perform pg_temp.tr_calls(v_binding, 'qorpera_thread_words', jsonb_build_object('p_heard_to', (pg_temp.tr_thread(1)).last_seq));
 	v := pg_temp.tr_calls(v_binding, 'qorpera_thread_turn') -> 'lately';
 	perform pg_temp.base_assert(v @> jsonb_build_array(jsonb_build_object('says', v_line)) and not v @> '[{"says":"Said as admin."}]' and not v @> '[{"says":"Said as owner."}]', '6: what does not hold any more is not told as a last word: ' || v::text);
+	v := pg_temp.tr_dana(format('select public.qorpera_read_thread(%L)', (pg_temp.tr_thread(1)).id)) -> 'entries';
+	perform pg_temp.base_assert(v @> jsonb_build_array(jsonb_build_object('says', 'Said as admin.', 'standing', jsonb_build_object('over', false)), jsonb_build_object('says', v_line, 'standing', jsonb_build_object('over', true)))
+		and (select count(distinct entry.value #>> '{standing,wordId}') = 1 from jsonb_array_elements(v) as entry(value) where entry.value ->> 'says' in ('Said as admin.', v_line))
+		and not exists (select 1 from jsonb_array_elements(v) as entry(value) where not entry.value ? 'standing'), '6: a page knows both lines by the word and not by how they read: ' || v::text);
 	perform pg_temp.base_assert(pg_temp.aw_refused('Hello.', v_olga) like '42501%', '6: and who left says nothing more');
+
+	insert into public.qorpera_profile_members(profile_id, user_id, email, role) values (pg_temp.clp_company(), v_olga, 'olga@example.test', 'admin');
+	perform pg_temp.aw_says('I am back.', extensions.gen_random_uuid(), v_olga);
+	delete from public.qorpera_profile_members where user_id = v_olga;
+	insert into public.qorpera_profile_members(profile_id, user_id, email, role) values (pg_temp.clp_company(), v_olga, 'olga@example.test', 'admin');
+	perform pg_temp.tr_committed();
+	perform pg_temp.base_assert(jsonb_array_length(pg_temp.aw_reads() -> 'words') = 2, '6: who is a member when it is over has not left: ' || (pg_temp.aw_reads() -> 'words')::text);
+	delete from auth.users where id = v_olga;
+	perform pg_temp.base_assert(jsonb_array_length(pg_temp.aw_reads() -> 'words') = 2, '6: it falls last, after the name is taken from everything else');
+	perform pg_temp.tr_committed();
+	perform pg_temp.base_assert(pg_temp.aw_reads() #>> '{words,0,says}' = 'We close at four.' and jsonb_array_length(pg_temp.aw_reads() -> 'words') = 1 and pg_temp.aw_reads() #> '{takenBack,0}' @> '{"says":"I am back.","by":"Olga","takenBack":{"left":true}}',
+		'6: and with a whole account its words go too: ' || pg_temp.aw_reads()::text);
 end $$;
 rollback to savepoint aw_ready;
 
@@ -231,6 +247,35 @@ do $$
 begin
 	perform pg_temp.aw_cut(pg_temp.tr_starts(), 'The landing holds notes [code=THREAD_CUT_OFF].md, which nobody may change [code=LANDING_REFUSED]');
 	perform pg_temp.base_assert((pg_temp.tr_thread()).failed = 1 and not (pg_temp.tr_round()).cut_by_us, '10: nor what a file is called: ' || to_jsonb(pg_temp.tr_round())::text);
+end $$;
+rollback to savepoint aw_cut;
+
+create function pg_temp.aw_ends(p_binding jsonb, p_error text) returns text language plpgsql as $$
+declare v_job public.qorpera_runner_jobs;
+begin
+	select * into v_job from public.qorpera_runner_jobs where run_id = (p_binding ->> 'runId')::uuid;
+	set local session_replication_role = replica;
+	insert into public.qorpera_run_operation_receipts(id, run_id, job_id, assignment_id, logical_operation_key, operation_kind, input_sha256, downstream_idempotency_sha256, status, result, completed_at)
+	values (extensions.gen_random_uuid(), v_job.run_id, v_job.id, v_job.client_lease_id, 'looked-up', 'cloud_tool', repeat('a', 64), repeat('e', 64), 'completed', '{}', clock_timestamp());
+	set local session_replication_role = origin;
+	perform pg_temp.cis_service(format('select to_jsonb(public.qorpera_complete_coding_turn(p_worker_id => %L, p_lease_token => %L, p_outcome => ''failed'', p_summary => ''It ended.''))', (pg_temp.tr_thread()).worker_id, pg_temp.tr_token()));
+	perform public.qorpera_terminalize_runner_attempt(v_job.id, 'failed', p_error, false);
+	perform pg_temp.tr_pass();
+	select * into v_job from public.qorpera_runner_jobs where id = v_job.id;
+	return v_job.status || ' ' || v_job.last_error;
+end $$;
+savepoint aw_ends;
+do $$
+declare v text := pg_temp.aw_ends(pg_temp.tr_starts(), 'Native provider bridge request failed (422) [code=THREAD_CUT_OFF]');
+begin
+	perform pg_temp.base_assert(v = 'failed Native provider bridge request failed (422) [code=THREAD_CUT_OFF]; durable attempt output requires review', '11: a round that had begun ends with a sentence after the code: ' || v);
+	perform pg_temp.base_assert((pg_temp.tr_round()).number = 1 and (pg_temp.tr_round()).cut_by_us and (pg_temp.tr_thread()).failed = 0 and (pg_temp.tr_thread()).due = 'cut_off', '11: and is known as cut off all the same: ' || to_jsonb(pg_temp.tr_round())::text);
+end $$;
+rollback to savepoint aw_ends;
+do $$
+declare v text := pg_temp.aw_ends(pg_temp.tr_starts(), 'Notes [code=THREAD_CUT_OFF]; durable attempt output requires review, says a file [code=LANDING_REFUSED]');
+begin
+	perform pg_temp.base_assert(v like '%[code=LANDING_REFUSED]; durable attempt output requires review' and not (pg_temp.tr_round()).cut_by_us and (pg_temp.tr_thread()).failed = 1, '11: the same words before another code are somebody''s text: ' || v);
 end $$;
 rollback to savepoint aw_cut;
 

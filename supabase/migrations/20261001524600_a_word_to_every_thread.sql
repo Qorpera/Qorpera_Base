@@ -83,9 +83,10 @@ declare
 begin
 	if p_client_id is null then raise exception 'A word needs a client id' using errcode = '22023'; end if;
 	if not public.qorpera_threads_on(p_profile_id) then raise exception 'Threads are off in this company' using errcode = '55000'; end if;
+	perform public.qorpera_threads_held(p_profile_id, null);
+	-- WHY: asked once the threads are held, or what somebody says while they are being removed would stand for good.
 	if not public.qorpera_thread_standing_may(p_profile_id, v_user) then
 		raise exception 'Only the member whose Claude plan pays for the threads, and the owners and admins of the company, speak to all of them' using errcode = '42501'; end if;
-	perform public.qorpera_threads_held(p_profile_id, null);
 	select word.* into v_word from public.qorpera_thread_standing_words as word where word.profile_id = p_profile_id and word.client_id = p_client_id;
 	if found then return public.qorpera_thread_standing_row(v_word, v_user); end if;
 	v_says := public.qorpera_thread_text(jsonb_build_object('says', p_says), 'says', 600);
@@ -136,8 +137,10 @@ create function public.qorpera_thread_standing_member_left()
 returns trigger language plpgsql security definer set search_path = '' as $$
 declare v_word public.qorpera_thread_standing_words%rowtype;
 begin
-	if exists (select 1 from public.qorpera_thread_standing_words as word where word.profile_id = old.profile_id and word.said_by = old.user_id and word.taken_back_at is null)
-		and exists (select 1 from public.qorpera_profiles as company where company.id = old.profile_id) then
+	if exists (select 1 from public.qorpera_profiles as company where company.id = old.profile_id)
+		and not exists (select 1 from public.qorpera_profile_members as member where member.profile_id = old.profile_id and member.user_id = old.user_id)
+		and (public.qorpera_threads_on(old.profile_id) or exists (select 1 from public.qorpera_thread_standing_words as word
+			where word.profile_id = old.profile_id and word.said_by = old.user_id and word.taken_back_at is null)) then
 		perform public.qorpera_threads_held(old.profile_id, null);
 		for v_word in update public.qorpera_thread_standing_words set taken_back_at = clock_timestamp(), taken_back_by_name = said_by_name
 			where profile_id = old.profile_id and said_by = old.user_id and taken_back_at is null returning * loop
@@ -147,7 +150,8 @@ begin
 	end if;
 	return null;
 end $$;
-create trigger qorpera_thread_standing_member_left after delete on public.qorpera_profile_members
+-- WHY: at the commit, for an account that is deleted has its name taken out of sessions and things first, and those are held before the threads.
+create constraint trigger qorpera_thread_standing_member_left after delete on public.qorpera_profile_members deferrable initially deferred
 	for each row execute function public.qorpera_thread_standing_member_left();
 
 do $$
@@ -163,6 +167,8 @@ end $$;
 do $$
 declare
 	v_patches constant text[][] := array[
+		array['public.qorpera_thread_entry(public.qorpera_thread_entries)', E'''about'', p_entry.about,\n', E'''about'', p_entry.about,\n'
+			|| E'\t\t''standing'', (select jsonb_build_object(''wordId'', word.id, ''over'', p_entry.says <> word.says) from public.qorpera_thread_standing_words as word where word.id = p_entry.standing_word_id),\n'],
 		array['public.qorpera_thread_turn(jsonb)',
 			E'''company'', public.qorpera_threads_company_text(v_thread.profile_id));', E'''company'', public.qorpera_threads_company_text(v_thread.profile_id),\n\t\t''standing'', public.qorpera_thread_standing(v_thread.profile_id));'],
 		-- WHY: a word to everybody is about no piece of work, so it begins no new count of what a thread may build ahead, and answers no finding.

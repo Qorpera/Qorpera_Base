@@ -392,6 +392,7 @@ export interface ThreadEntry {
 	readonly says: string;
 	readonly handInId: string | null;
 	readonly about: { readonly title: string; readonly saw: string } | null;
+	readonly standing: { readonly wordId: string; readonly over: boolean } | null;
 	readonly question: {
 		readonly askId: string;
 		readonly options: SurfaceSessionQuestion["options"];
@@ -726,7 +727,7 @@ export const THREAD_PROMISES = {
 		"A thread belongs to the member whose plan pays for it, and only that member writes in it. Everybody who may read the company reads. Who may say yes to a hand-in is the rule of its thing, and mayDecide tells it.",
 		"People start, change and end threads. qorpera_change_thread serves the payer; an owner of the company may also pause and end. A run reads threads and tells them something with qorpera_company_threads, and nothing more.",
 		"A stranger who looks at what was found false hears which part was doubted. Without a thing it looks in the one the sentence was handed in for, otherwise in the one of the last hand-in of the thread.",
-		"qorpera_say_to_threads is one word of a person to every thread that lives. The member who pays for the threads now may say one, and the owners and admins of the company; they and the one who said it may take it back. It is a line of that person in each and wakes none: a thread at work has it at its next step, the others with their next round. standing in a turn holds all such words that have not been taken back, the newest last, also for a thread started later. Two that go against each other both stand there as they were said. Taking one back is a line in every thread, too. When the one who said it leaves the company it falls by itself: takenBack then has left true, and the line in every thread is a said of the platform. heard of of says how many of the threads that live have taken it in.",
+		"qorpera_say_to_threads is one word of a person to every thread that lives. The member who pays for the threads now may say one, and the owners and admins of the company; they and the one who said it may take it back. It is a line of that person in each and wakes none: a thread at work has it at its next step, the others with their next round. standing in a turn holds all such words that have not been taken back, the newest last, also for a thread started later. Two that go against each other both stand there as they were said. Taking one back is a line in every thread, too. When the one who said it leaves the company it falls by itself: takenBack then has left true, and the line in every thread is a said of the platform. standing on an entry names the word such a line belongs to, and over is true on the one that says it does not hold any more. heard of of says how many of the threads that live have taken it in.",
 		"Calls with a key may be made again with the same key: the first answer comes back and nothing is written twice.",
 	],
 	box: [

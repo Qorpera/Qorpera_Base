@@ -2841,6 +2841,7 @@ Five calls for signed-in members of the company; the shapes are `ThreadsPage`, `
   said again (`23505`). The same `p_client_id` answers the same.
 - `qorpera_read_standing_words(p_profile_id)`: `words` that stand, the newest last, and the last ten `takenBack`, the newest first. `heard` of `of` counts the threads that live now; for a word
   that was taken back it counts who has heard that. `takenBack` is `{by, at, left}`: with `left` true nobody took it back, but `by`, who said it, has left the company.
+  In a thread each of its lines carries `standing: {wordId, over}`; `over` is true on the line that says it does not hold any more, so a page never reads that from the words.
 - A page hears changes on the live topic `threads`. `qorpera_read_company_sessions` lists no hand-ins: a thread at work is one row, and so is a stranger.
 
 ### The company as its sessions (20261001523500_company_as_sessions)
