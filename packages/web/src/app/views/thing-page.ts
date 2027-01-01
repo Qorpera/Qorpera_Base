@@ -1,5 +1,5 @@
 import type { SurfaceSession, SurfaceSummary } from "@qorpera/contracts";
-import { h, icon } from "../../ui/dom.ts";
+import { button, h, icon } from "../../ui/dom.ts";
 import { t } from "../../ui/preferences.ts";
 import type { CompanyController } from "../company.ts";
 import { companySessionsOf } from "../company-sessions.ts";
@@ -19,6 +19,8 @@ const EARLIER = 6;
 
 export interface ThingPageHost extends SurfaceContentHost {
 	address(surface: SurfaceSummary): string | undefined;
+	openSettings(surface: SurfaceSummary): void;
+	putLive?(surface: SurfaceSummary): Promise<string | undefined>;
 	readonly navigation?: { readonly open: () => boolean; readonly toggle: () => void };
 }
 
@@ -46,6 +48,8 @@ export class ThingPage {
 	#picked: string | undefined;
 	#shown: { readonly key: string; readonly stop: AbortController; readonly mount?: SurfaceMount } | undefined;
 	#opened = false;
+	#publishing = false;
+	#problem: string | undefined;
 	#threads: Awaited<ReturnType<Threads["about"]>> = [];
 	#drawn = new Map<HTMLElement, string>();
 
@@ -129,7 +133,7 @@ export class ThingPage {
 			this.#pick(waiting[0].id);
 			return;
 		}
-		this.#drawHead(surface, thing?.state);
+		this.#drawHead(surface, this.#picked ? "waits" : thing?.state);
 		if (surface) this.#drawView(surface, waiting);
 		this.#drawSide(surface, live, thing?.at ?? null, sessions, waiting, workspace?.recentHistory ?? []);
 	}
@@ -181,7 +185,11 @@ export class ThingPage {
 			surface
 				? h(
 						"a",
-						{ class: "thing-page-more", href: surfaceHash(this.#company.profile.profileId, surface.slug) },
+						{
+							class: "thing-page-more",
+							href: surfaceHash(this.#company.profile.profileId, surface.slug),
+							onclick: () => this.#host.openSettings(surface),
+						},
 						t("Address and settings"),
 					)
 				: null,
@@ -229,14 +237,61 @@ export class ThingPage {
 		const caption = picked
 			? ready
 				? others
-					? t("This version, together with {count} other changes that wait", { count: others })
-					: t("This version, as it will be")
+					? t("How it will look, together with {count} other changes that wait", { count: others })
+					: t("How it will look")
 				: frame?.status === "failed"
 					? t("The page itself could not be built.")
 					: t("The page itself is being built, and shows here when it is ready.")
 			: "";
 		this.#caption.hidden = !caption;
 		if (this.#caption.textContent !== caption) this.#caption.textContent = caption;
+	}
+
+	#answerLink(sessionId: string): HTMLElement {
+		const profileId = this.#company.profile.profileId;
+		const maker = this.#threads.find((item) => item.sessionIds.includes(sessionId))?.thread.threadId;
+		const href = maker ? threadHash(profileId, maker) : sessionHash(profileId, sessionId);
+		return h("a", { class: "btn btn-primary thing-page-answer", href }, t("See it and answer"));
+	}
+
+	#toPublish(surface: SurfaceSummary | undefined): HTMLElement | null {
+		const count = surface?.unpublishedChangeCount ?? 0;
+		if (!surface || !count || surface.archetype !== "live_build" || surface.autoPublish) return null;
+		if (!this.#mayDecide || !this.#host.putLive) return null;
+		const own = (surface.publishTarget ?? "qorpera_edge") !== "qorpera_edge";
+		const busy = this.#publishing || surface.publishStatus === "publishing";
+		return h(
+			"section",
+			{ class: "thread-ask" },
+			h(
+				"h2",
+				null,
+				count === 1
+					? t("1 change is approved, and not live yet")
+					: t("{count} changes are approved, and not live yet", { count }),
+			),
+			own
+				? h(
+						"a",
+						{ class: "btn", href: surfaceHash(this.#company.profile.profileId, surface.slug) },
+						t("Look it through and send it"),
+					)
+				: button(busy ? t("It goes live now") : t("Put it live"), () => void this.#putLive(surface), {
+						primary: true,
+						disabled: busy,
+					}),
+			this.#problem ? h("p", { class: "thread-yes-problem", role: "alert" }, this.#problem) : null,
+		);
+	}
+
+	async #putLive(surface: SurfaceSummary): Promise<void> {
+		if (this.#publishing || !this.#host.putLive) return;
+		this.#publishing = true;
+		this.#problem = undefined;
+		this.update();
+		this.#problem = await this.#host.putLive(surface);
+		this.#publishing = false;
+		this.update();
 	}
 
 	#drawSide(
@@ -310,6 +365,10 @@ export class ThingPage {
 				website,
 				live,
 				at,
+				surface?.unpublishedChangeCount,
+				surface?.publishStatus,
+				this.#publishing,
+				this.#problem,
 				this.#picked,
 				this.#opened,
 				sessions.map((session) => [
@@ -323,6 +382,7 @@ export class ThingPage {
 				this.#threads.map(({ thread: item }) => [item.threadId, item.name, threadLine(item, now)]),
 			],
 			() => [
+				this.#toPublish(surface),
 				website && (live || waiting.length)
 					? h(
 							"section",
@@ -338,12 +398,13 @@ export class ThingPage {
 									stateWords("waits", this.#mayDecide),
 								),
 							),
+							this.#picked && this.#mayDecide ? this.#answerLink(this.#picked) : null,
 						)
 					: null,
 				h(
 					"section",
 					null,
-					h("h2", null, t("Threads that work on it")),
+					h("h2", null, t("Agents that work on it")),
 					madeIn,
 					open.map(thread),
 					earlier.map(thread),

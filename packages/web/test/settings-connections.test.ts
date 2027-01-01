@@ -17,13 +17,14 @@ import {
 	ClaudeReadNotStarted,
 	PlanSwitchBusyError,
 	type WebClaudeLogin,
+	type WebClaudeLogins,
 	type WebExecutionConnections,
 	type WebMemberConnection,
 	type WebNativeProviderLogin,
 	type WebNativeSubscription,
 } from "../src/cloud/native-subscription.ts";
 import { parsePlanRooms, type WebPlanShare } from "../src/cloud/plan-rooms.ts";
-import { fmtTime } from "../src/ui/dom.ts";
+import { fmtDate, fmtTime } from "../src/ui/dom.ts";
 import { setLanguagePreference } from "../src/ui/preferences.ts";
 import { deferred, id, settle, timestamp, userA } from "./fixtures.ts";
 
@@ -1823,7 +1824,7 @@ describe("Claude sign-in (coding only, offered while the member may sign in with
 		signInOpen: boolean,
 		submitCode = vi.fn(async (_code: string): Promise<"completed" | "saving"> => "completed"),
 	) {
-		const listed = { signInOpen, logins: [] as (typeof claudeLogin)[] };
+		const listed = { signInOpen, logins: [] as WebClaudeLogin[] } as WebClaudeLogins & { logins: WebClaudeLogin[] };
 		const client = {
 			listConnections: vi.fn(async () => structuredClone(observed(connected))),
 			revokeConnection: vi.fn(async () => ({ connectionId: id(81), status: "revoked" as const })),
@@ -1857,11 +1858,11 @@ describe("Claude sign-in (coding only, offered while the member may sign in with
 			(item) => item.textContent,
 		);
 	};
-	function paste(code: string) {
-		const input = card(CLAUDE).querySelector<HTMLInputElement>(".connection-code input")!;
+	function paste(code: string, label = CLAUDE) {
+		const input = card(label).querySelector<HTMLInputElement>(".connection-code input")!;
 		input.value = code;
 		input.dispatchEvent(new Event("input"));
-		card(CLAUDE).querySelector<HTMLFormElement>(".connection-code")!.requestSubmit();
+		card(label).querySelector<HTMLFormElement>(".connection-code")!.requestSubmit();
 	}
 
 	it("is not offered while the member may not sign in with Claude", async () => {
@@ -1951,6 +1952,100 @@ describe("Claude sign-in (coding only, offered while the member may sign in with
 		action(CLAUDE).click();
 		await settle();
 		expect(client.beginProviderLogin).toHaveBeenCalledTimes(2);
+	});
+
+	describe("with sign-ins that last a year", () => {
+		const inDays = (days: number) => new Date(Date.now() + days * 86_400_000).toISOString();
+		const buttons = () =>
+			[...claudeLoginCard()!.querySelectorAll(".connection-actions button")].map((b) => b.textContent);
+		async function year(...logins: WebClaudeLogin[]) {
+			const made = await claudeSetup(true);
+			Object.assign(made.listed, { yearKeys: true, logins });
+			view.dispose();
+			view = new ConnectionsView(made.client, new AbortController().signal);
+			document.body.append(view.el);
+			await settle();
+			return made;
+		}
+
+		it("moves a login over from its own card, and says which account to use", async () => {
+			const { client, listed } = await year({ ...claudeLogin, inUse: true });
+			expect(buttons()).toEqual(["Sign in for a year", "Sign out"]);
+			expect(claudeLoginCard()!.textContent).not.toContain("Works until");
+			claudeLoginCard()!.querySelector<HTMLButtonElement>(".connection-actions button")!.click();
+			await settle();
+			const asked = vi.mocked(client.beginProviderLogin).mock.calls[0]![0];
+			expect(asked.yearKey).toEqual({ follows: claudeLogin.loginId });
+			expect(status("New Claude sign-in")).toBe(
+				"Sign in on Claude's page as member@example.com, then paste the code here. It lasts a year, and your chats, routines and companies stay on it.",
+			);
+			const validUntil = inDays(365);
+			listed.logins = [
+				{ ...claudeLogin, loginId: id(94), clientConnectionId: asked.clientConnectionId, inUse: true, validUntil },
+			];
+			paste("anthropic-code#state", "New Claude sign-in");
+			await settle();
+			expect(view.el.textContent).toContain(
+				`Claude is connected until ${fmtDate(validUntil)}. Nobody has to sign in again before then.`,
+			);
+			expect(claudeLoginCard()!.textContent).toContain(`Works until ${fmtDate(validUntil)}.`);
+			expect(buttons()).toEqual(["Sign out"]);
+		});
+
+		it("offers a new sign-in in the last month, when Claude refuses it, and when it looks like another account", async () => {
+			await year({ ...claudeLogin, validUntil: inDays(31) });
+			expect(buttons()).toEqual(["Sign out"]);
+			await year({ ...claudeLogin, validUntil: inDays(29) });
+			expect(buttons()).toEqual(["Sign in again", "Sign out"]);
+			await year({ ...claudeLogin, validUntil: inDays(300), needsSignIn: true });
+			expect(buttons()).toEqual(["Sign in again", "Sign out"]);
+			expect(claudeLoginCard()!.textContent).toContain("Claude no longer accepts this sign-in.");
+			expect(claudeLoginCard()!.textContent).not.toContain("Works until");
+			const { client } = await year({ ...claudeLogin, validUntil: inDays(300), otherAccount: true });
+			expect(claudeLoginCard()!.textContent).toContain("This looks like another Claude account than before.");
+			claudeLoginCard()!.querySelector<HTMLButtonElement>(".connection-actions button")!.click();
+			await settle();
+			expect(vi.mocked(client.beginProviderLogin).mock.calls[0]![0].yearKey).toEqual({
+				follows: claudeLogin.loginId,
+			});
+		});
+
+		it("asks Claude once more about a refused key, and shows it working when Claude answers", async () => {
+			const validUntil = inDays(300);
+			const { client, listed } = await year({ ...claudeLogin, inUse: true, validUntil, needsSignIn: true });
+			const readClaude = vi.fn(async () => {
+				listed.logins = [{ ...claudeLogin, inUse: true, validUntil }];
+				return id(99);
+			});
+			Object.assign(client, { readClaude });
+			Object.assign(listed, { readable: true });
+			[...view.el.querySelectorAll<HTMLButtonElement>("button")]
+				.find((button) => button.textContent === "Refresh")!
+				.click();
+			await settle();
+			expect(readClaude).toHaveBeenCalledWith(
+				{ loginId: claudeLogin.loginId, force: true },
+				expect.any(AbortSignal),
+			);
+			expect(claudeLoginCard()!.textContent).toContain(`Works until ${fmtDate(validUntil)}.`);
+			expect(claudeLoginCard()!.textContent).not.toContain("no longer accepts");
+		});
+
+		it("names one without an account by its day, adds another beside it, and says what signing out leaves", async () => {
+			const { providerAccountEmail: _email, ...nameless } = claudeLogin;
+			const { client } = await year({ ...nameless, validUntil: inDays(300) });
+			expect(claudeLoginCard()!.textContent).toContain(`Signed in ${fmtDate(claudeLogin.createdAt)}`);
+			view.el.querySelector<HTMLButtonElement>(".connection-add")!.click();
+			[...view.el.querySelectorAll<HTMLButtonElement>(".connection-provider-picker button")].at(-1)!.click();
+			await settle();
+			expect(vi.mocked(client.beginProviderLogin).mock.calls[0]![0].yearKey).toEqual({});
+			expect(view.el.textContent).toContain("with an account that is not here yet");
+			claudeLoginCard()!.querySelector<HTMLButtonElement>(".connection-actions button")!.click();
+			await settle();
+			expect(view.el.textContent).toContain(
+				"Signed out, and Qorpera's copy is erased. To end it at Claude too, remove it at claude.ai/settings/claude-code.",
+			);
+		});
 	});
 
 	it("signs the member's Claude login out from its card", async () => {

@@ -39,7 +39,7 @@ import { claudeCostsMoney, paysWithClaudeKey } from "../../cloud/payer.ts";
 import type { WebPlanShare, WebPlanShareChoice } from "../../cloud/plan-rooms.ts";
 import { claudeCosts, claudeHoldText, claudeName } from "../../ui/claude-words.ts";
 import { companyInSentence } from "../../ui/company-name.ts";
-import { button, fmtTime, h, replace } from "../../ui/dom.ts";
+import { button, fmtDate, fmtTime, h, replace } from "../../ui/dom.ts";
 import { presentationLocale, t } from "../../ui/preferences.ts";
 import { ClaudeKeyForm, limitNeeded, MonthlyLimit, useClaudeByDefault } from "./settings-claude-key.ts";
 import { planRoomRows, planSumRow } from "./settings-plan-room.ts";
@@ -84,6 +84,7 @@ const PROVIDERS: ReadonlyArray<{ id: Provider; label: string; logo: string }> = 
 const WATCH_MS = 2000;
 const USAGE_FRESH_MS = 5 * 60_000;
 const UPDATED_MS = 2000;
+const YEAR_KEY_RENEW_MS = 30 * 24 * 60 * 60_000;
 const ENABLE_RETRY_DELAYS_MS = [5_000, 15_000, 45_000] as const;
 
 function reconcileChildren(parent: HTMLElement, desired: readonly HTMLElement[]): void {
@@ -177,6 +178,7 @@ function weekday(iso: string): string {
 interface Attempt {
 	login?: WebNativeProviderLogin;
 	error?: string;
+	follows?: WebClaudeLogin;
 	starting: boolean;
 	code?: string;
 	sending?: boolean;
@@ -824,7 +826,7 @@ export class ConnectionsView {
 			}
 		}
 	}
-	async #connect(provider: Provider): Promise<void> {
+	async #connect(provider: Provider, follows?: WebClaudeLogin): Promise<void> {
 		const begin = this.#begin;
 		const attempts = this.#attempts,
 			signIns = this.#signIns;
@@ -836,7 +838,7 @@ export class ConnectionsView {
 			attempts.get(provider)?.login
 		)
 			return;
-		const attempt: Attempt = { starting: true };
+		const attempt: Attempt = { starting: true, ...(follows ? { follows } : {}) };
 		this.#adding = false;
 		this.#outcome = undefined;
 		attempts.set(provider, attempt);
@@ -849,6 +851,9 @@ export class ConnectionsView {
 				clientIdentityId: crypto.randomUUID(),
 				clientLoginId: crypto.randomUUID(),
 				clientConnectionId: crypto.randomUUID(),
+				...(provider === "anthropic" && this.#claude?.yearKeys
+					? { yearKey: follows ? { follows: follows.loginId } : {} }
+					: {}),
 			});
 		} catch {
 			attempt.error = t(
@@ -907,6 +912,11 @@ export class ConnectionsView {
 		}
 	}
 	#claudeAdded(clientConnectionId: string): string {
+		const added = this.#claude?.logins.find((login) => login.clientConnectionId === clientConnectionId);
+		if (added?.validUntil && added.inUse)
+			return t("Claude is connected until {date}. Nobody has to sign in again before then.", {
+				date: fmtDate(added.validUntil),
+			});
 		const inUse = this.#claude?.logins.find((login) => login.inUse);
 		return inUse && inUse.clientConnectionId !== clientConnectionId
 			? t("Claude login added. {email} stays in use until you pick another.", {
@@ -1063,6 +1073,10 @@ export class ConnectionsView {
 				await this.#client.signOutClaude(login.loginId, signal, next.loginId, { costsMoney: true });
 			else if (none) await this.#client.signOutClaude(login.loginId, signal, undefined, { none: true });
 			else await this.#client.signOutClaude(login.loginId, signal, next?.loginId);
+			if (login.validUntil)
+				this.#outcome = t(
+					"Signed out, and Qorpera's copy is erased. To end it at Claude too, remove it at claude.ai/settings/claude-code.",
+				);
 			this.#onProvidersChanged?.();
 		} catch (error) {
 			if (next && claudeCostsMoney(error)) {
@@ -1662,7 +1676,20 @@ export class ConnectionsView {
 					t("Claude"),
 					several && login.inUse ? [" ", h("span", { class: "badge badge-ok" }, t("In use"))] : null,
 				),
-				h("small", { class: "connection-email" }, login.providerAccountEmail ?? t("Email unavailable")),
+				h(
+					"small",
+					{ class: "connection-email" },
+					login.providerAccountEmail ??
+						(login.validUntil
+							? t("Signed in {date}", { date: fmtDate(login.createdAt) })
+							: t("Email unavailable")),
+				),
+				login.validUntil && !login.needsSignIn
+					? h("small", null, t("Works until {date}.", { date: fmtDate(login.validUntil) }))
+					: null,
+				login.otherAccount
+					? h("small", { role: "status" }, t("This looks like another Claude account than before."))
+					: null,
 				h(
 					"small",
 					{ class: "connection-scope" },
@@ -1676,7 +1703,13 @@ export class ConnectionsView {
 				),
 				login.needsSignIn ? h("small", { role: "status" }, t("Claude no longer accepts this sign-in.")) : null,
 			),
-			h("div", { class: "connection-actions" }, login.needsSignIn ? this.#signInAgain("anthropic") : use, signOut),
+			h(
+				"div",
+				{ class: "connection-actions" },
+				login.needsSignIn ? this.#signInAgain("anthropic", login) : use,
+				this.#signInForYear(login),
+				signOut,
+			),
 			...(!login.needsSignIn && (this.#claudeReadable() || login.usage) ? this.#claudeUsage(login, using) : []),
 			...(login.needsSignIn ? [] : this.#planRoom(login.loginId)),
 			this.#claudeParallelCapControl(login, logins),
@@ -1912,9 +1945,17 @@ export class ConnectionsView {
 					: h("div", { class: "connection-usage muted" }, t("Usage unavailable")),
 		);
 	}
-	#signInAgain(provider: Provider = "openai"): HTMLElement {
+	#signInForYear(login: WebClaudeLogin): HTMLElement | null {
+		if (!this.#claude?.yearKeys || login.needsSignIn || login.kind !== undefined) return null;
+		const ends = login.validUntil ? Date.parse(login.validUntil) : undefined;
+		if (ends !== undefined && ends - Date.now() > YEAR_KEY_RENEW_MS && !login.otherAccount) return null;
+		const renew = this.#signInAgain("anthropic", login);
+		if (ends === undefined) renew.textContent = t("Sign in for a year");
+		return renew;
+	}
+	#signInAgain(provider: Provider = "openai", follows?: WebClaudeLogin): HTMLElement {
 		const attempt = this.#attempts.get(provider);
-		const again = button(t("Sign in again"), () => void this.#connect(provider), {
+		const again = button(t("Sign in again"), () => void this.#connect(provider, follows), {
 			disabled:
 				this.#loading ||
 				!this.#client.onboardingAvailable ||
@@ -1922,7 +1963,8 @@ export class ConnectionsView {
 				Boolean(attempt?.starting || attempt?.login),
 		});
 		again.dataset.action = "sign-in-again";
-		again.dataset.focusKey = provider === "openai" ? "sign-in-again" : `sign-in-again:${provider}`;
+		again.dataset.focusKey =
+			provider === "openai" ? "sign-in-again" : `sign-in-again:${follows?.loginId ?? provider}`;
 		return again;
 	}
 	#shown(): readonly WebMemberConnection[] {
@@ -2129,6 +2171,24 @@ export class ConnectionsView {
 			this.#credits(usage.credits, stale),
 		);
 	}
+	#yearKeyWords(attempt: Attempt): string | undefined {
+		if (!this.#claude?.yearKeys) return undefined;
+		const email = attempt.follows?.providerAccountEmail;
+		if (email)
+			return t(
+				"Sign in on Claude's page as {email}, then paste the code here. It lasts a year, and your chats, routines and companies stay on it.",
+				{ email },
+			);
+		if (attempt.follows)
+			return t(
+				"Sign in on Claude's page with the same account, then paste the code here. It lasts a year, and your chats, routines and companies stay on it.",
+			);
+		return this.#claude.logins.some((login) => login.kind === undefined)
+			? t(
+					"Sign in on Claude's page with an account that is not here yet, then paste the code here. It lasts a year.",
+				)
+			: t("Sign in on Claude's page, then paste the code here. It lasts a year.");
+	}
 	#attempt(provider: (typeof PROVIDERS)[number], attempt: Attempt): HTMLElement {
 		const canConnect = Boolean(this.#client.onboardingAvailable && this.#begin);
 		const claude = Boolean(attempt.login?.submitCode);
@@ -2139,6 +2199,7 @@ export class ConnectionsView {
 				? t("Connecting Claude…")
 				: attempt.login && claude
 					? (attempt.error ??
+						this.#yearKeyWords(attempt) ??
 						(inUse
 							? t(
 									"Sign in on Claude's page with the other account, then paste the code here. {email} stays in use until you pick the new one.",
@@ -2154,9 +2215,13 @@ export class ConnectionsView {
 					this.#signIns.changed();
 					this.el.querySelector<HTMLButtonElement>(".connection-add")?.focus();
 				})
-			: button(attempt.starting ? t("Connecting…") : t("Try again"), () => void this.#connect(provider.id), {
-					disabled: !canConnect || this.#loading || attempt.starting,
-				});
+			: button(
+					attempt.starting ? t("Connecting…") : t("Try again"),
+					() => void this.#connect(provider.id, attempt.follows),
+					{
+						disabled: !canConnect || this.#loading || attempt.starting,
+					},
+				);
 		action.dataset.focusKey = `attempt:${provider.id}`;
 		if (attempt.sending) action.setAttribute("aria-disabled", "true");
 		const login = attempt.login;
@@ -2205,7 +2270,15 @@ export class ConnectionsView {
 			h(
 				"div",
 				{ class: "settings-copy" },
-				h("strong", null, inUse && !inUse.kind ? t("Another Claude login") : provider.label),
+				h(
+					"strong",
+					null,
+					attempt.follows
+						? t("New Claude sign-in")
+						: inUse && !inUse.kind
+							? t("Another Claude login")
+							: provider.label,
+				),
 				h("small", { role: "status", tabindex: -1, dataset: { focusKey: `status:${provider.id}` } }, status),
 			),
 			action,
@@ -2269,6 +2342,8 @@ export class ConnectionsView {
 			attempt.login?.userCode ?? "",
 			attempt.login?.submitCode ? "1" : "0",
 			inUseEmail ?? "",
+			this.#claude?.yearKeys ? "1" : "0",
+			attempt.follows?.loginId ?? "",
 			canConnect ? "1" : "0",
 			this.#loading ? "1" : "0",
 		].join("\0");

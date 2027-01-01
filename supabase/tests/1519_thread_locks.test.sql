@@ -2,7 +2,12 @@
 create temporary table tl_kept(name text primary key, kept text);
 do $$
 begin
-	perform pg_temp.tr_two_wait();
+	perform public.qorpera_thread_begins(pg_temp.clp_company(), pg_temp.cis_dana(), 'Dana', 'People nearby find us by themselves.', 'Being found', null);
+	perform public.qorpera_thread_begins(pg_temp.clp_company(), pg_temp.cis_dana(), 'Dana', 'People come back a second time.', 'Coming back', null);
+	perform pg_temp.tr_two_wait(1, '23');
+	perform pg_temp.tr_two_wait(2, '45');
+	perform pg_temp.tr_two_wait(3, 'ef');
+	insert into pg_temp.tl_kept values ('run 2', pg_temp.tr_starts(2)::text), ('run 3', pg_temp.tr_starts(3)::text);
 	insert into pg_temp.tl_kept values ('run', pg_temp.tr_starts()::text), ('shop', (pg_temp.tr_hand_in('shop')).session_id::text), ('portal', (pg_temp.tr_hand_in('portal')).session_id::text);
 	perform pg_temp.tr_committed();
 end $$;
@@ -104,6 +109,42 @@ begin
 		'3: who ends a thread while another says yes waits for the yes, and the two do not block each other: ' || v::text);
 end $$;
 
+create function pg_temp.tl_hands(p_number integer, p_thing text, p_head text) returns text language sql as $$
+	select format('public.qorpera_thread_hands_in(%L, %L)', pg_temp.tl('run ' || p_number), jsonb_build_object('key', p_thing || p_head, 'thing', p_thing, 'headSha', repeat(p_head, 40), 'title', 'Work ' || p_head, 'summary', 'Newer.',
+		'says', format('Thread %s shows something newer (%s).', p_number, p_head), 'shownWhen', 'Open it.'))
+$$;
+do $$
+declare v jsonb := pg_temp.tl_race('run', pg_temp.tl_hands(2, 'shop', '8'), 'again', pg_temp.tl_hands(3, 'shop', '9'));
+begin
+	perform pg_temp.base_assert(v -> 'waited' = 'true' and v -> 'error' = 'null' and v #> '{first,revises}' = 'true' and v #> '{second,revises}' = 'true' and (pg_temp.tr_hand_in('shop', 2)).head_sha = repeat('8', 40)
+		and (pg_temp.tr_hand_in('shop', 3)).head_sha = repeat('9', 40), '4: two threads that revise at the same moment both do: ' || v::text);
+end $$;
+do $$
+declare v jsonb := pg_temp.tl_race('run', pg_temp.tl_hands(2, 'portal', 'b'), 'again', format('public.qorpera_thread_hand_in_checked(%L, %L, %L, %L)', (pg_temp.tr_thread(3)).worker_id, pg_temp.tr_token(3), (pg_temp.tr_hand_in('shop', 3)).id,
+	jsonb_build_object('outcome', 'staged', 'parentSha', repeat('1', 40), 'headSha', repeat('9', 40), 'affectedPaths', '["nine.html"]'::jsonb, 'diffStats', '{"filesChanged":1,"additions":9,"deletions":2}'::jsonb)));
+begin
+	perform pg_temp.base_assert(v -> 'waited' = 'true' and v -> 'error' = 'null' and v #>> '{second,state}' = 'trying' and (pg_temp.tr_hand_in('portal', 2)).state = 'asked', '4: one revises while the other''s work is checked: ' || v::text);
+end $$;
+do $$
+declare v jsonb := pg_temp.tl_race('run', pg_temp.tl_hands(2, 'portal', 'c'), 'member', format('public.qorpera_discard_surface_session(%L, ''Not like that.'')', (pg_temp.tr_hand_in('portal', 3)).session_id));
+begin
+	perform pg_temp.base_assert(v -> 'error' = 'null' and (pg_temp.tr_hand_in('portal', 3)).state = 'dropped' and (pg_temp.tr_hand_in('portal', 2)).head_sha = repeat('c', 40), '4: one revises while somebody says no to the other: ' || v::text);
+end $$;
+select dblink_exec('tl_other', 'reset role');
+do $$
+declare v jsonb; v_envelope constant uuid := (pg_temp.tr_hand_in('shop', 3)).session_id;
+begin
+	v := pg_temp.tl_race('other', format('select to_json(public.qorpera_thread_build_fails(own, ''publish'', ''Work 9'', ''No room.'')::text || public.qorpera_thread_build_fails(own, ''preview'', ''Work 9'', ''No room.'')::text)
+		from public.qorpera_surface_sessions as own where own.id = %L', v_envelope), 'run', pg_temp.tl_hands(2, 'portal', 'a'));
+	perform pg_temp.base_assert(v -> 'waited' = 'false' and v -> 'error' = 'null' and (pg_temp.tr_hand_in('shop', 3)).state = 'sent_back' and (pg_temp.tr_hand_in('portal', 2)).head_sha = repeat('a', 40),
+		'4: a build of the other that fails holds no thread until its commit: ' || v::text);
+end $$;
+do $$
+declare v jsonb := pg_temp.tl_race('member', format('public.qorpera_change_thread(%L, ''{"state":"ended"}'')', (pg_temp.tr_thread(2)).id), 'again', pg_temp.tl_hands(3, 'shop', 'd'));
+begin
+	perform pg_temp.base_assert(v -> 'waited' = 'true' and v -> 'error' = 'null' and v #>> '{first,state}' = 'ended' and v #> '{second,revises}' = 'true' and (pg_temp.tr_hand_in('shop', 2)).state = 'dropped' and (pg_temp.tr_hand_in('shop', 3)).head_sha = repeat('d', 40),
+		'4: one ends while the other revises: ' || v::text);
+end $$;
 do $$
 declare v_table text; v_columns text; v_expected bigint; v_count bigint; v_wrong text[] := '{}'; v_first xid := current_setting('qorpera_test.tl_first_xid')::xid;
 begin

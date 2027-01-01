@@ -687,6 +687,24 @@ describe("work that waits for the member's Claude login", () => {
 			"Morning brief is paused because Claude can't run work here right now. It goes on by itself when Claude works here again.",
 		);
 	});
+	it("says until when a Claude login works, and opens Settings", async () => {
+		for (const [account, words] of [
+			["member@example.com", "Your Claude login member@example.com works until Jan 1, 2028."],
+			[null, "One of your Claude logins works until Jan 1, 2028."],
+		] as const) {
+			const f = show({
+				...item(),
+				kind: "claude_login_ends",
+				subject: { schema: "claude-login-ends", account, until: "2028-01-01T12:00:00Z" },
+			});
+			await settle();
+			expect(f.view.el.querySelector("p")?.textContent).toBe(
+				`${words} Sign in again in Settings before then, and your chats and routines go on.`,
+			);
+			expect(f.view.el.querySelector('[data-action="open-subscriptions"]')).not.toBeNull();
+			f.view.dispose();
+		}
+	});
 	it("speaks of the API key where a key paid, in English and Danish", async () => {
 		const held = (reason: "cap" | "credit" | "refused"): MemberNotification => ({
 			...item(),

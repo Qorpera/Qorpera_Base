@@ -4,10 +4,11 @@ import { button, h, icon } from "../../ui/dom.ts";
 import { t } from "../../ui/preferences.ts";
 import type { CompanyController } from "../company.ts";
 import type { SentenceWords } from "../session-words.ts";
-import type { AskedYes, MadeThing, ManageThread, OpenThread, PressThing, ThreadSource } from "../thread.ts";
+import type { MadeThing, ManageThread, OpenThread, PressThing, ThreadSource } from "../thread.ts";
 import { carriesWords } from "../thread-words.ts";
 import { foundCard } from "./found-card.ts";
 import { sessionFigure } from "./session-list.ts";
+import { YesCard } from "./yes-card.ts";
 
 const FIGURE_SIZE = 30;
 const SURE_MS = 4_500;
@@ -57,6 +58,8 @@ export class ThreadPage {
 	#settingsOpen = false;
 	#settingsProblem: string | undefined;
 	#disposed = false;
+	readonly #ahead = h("div", { class: "thread-cards-ahead" });
+	readonly #yes = new Map<string, YesCard>();
 
 	constructor(company: CompanyController, source: ThreadSource, navigation?: ThreadPageNavigation) {
 		this.#company = company;
@@ -81,6 +84,7 @@ export class ThreadPage {
 			),
 		);
 		this.#drawTabs("talk");
+		this.el.addEventListener("thread-show", () => this.#drawTabs("talk"));
 		this.#stop = source.subscribe(() => this.update());
 		this.update();
 	}
@@ -91,6 +95,7 @@ export class ThreadPage {
 		clearTimeout(this.#sureTimer);
 		this.#stop();
 		for (const card of this.#cards.values()) card.stop.abort();
+		for (const card of this.#yes.values()) card.dispose();
 		this.#source.dispose();
 	}
 
@@ -133,74 +138,98 @@ export class ThreadPage {
 
 	#drawHead({ title, figure, state, started, manage }: OpenThread): void {
 		const open = this.#settingsOpen;
-		this.#draw(this.#head, [title, figure, state, started, Boolean(manage), open, this.#navigation?.open()], () => [
-			h(
-				"button",
-				{
-					type: "button",
-					class: "icon-button mobile-navigation-toggle",
-					"aria-label": t("Company navigation"),
-					"aria-controls": "company-navigation",
-					"aria-expanded": String(this.#navigation?.open() ?? false),
-					onclick: () => this.#navigation?.toggle(),
-				},
-				icon("navigation"),
-			),
-			h(
-				"span",
-				{ class: "thread-page-figure", "aria-hidden": "true" },
-				sessionFigure(this.#company, figure, state?.tone === "working", FIGURE_SIZE),
-			),
-			h("h1", { title }, title),
-			state
-				? h(
-						"span",
-						{ class: `thread-page-state is-${state.tone}`, role: "status" },
-						h("b", null, state.says),
-						state.doing ? h("span", { title: state.doing }, state.doing) : null,
-					)
-				: null,
-			started ? h("span", { class: "thread-page-started" }, started) : null,
-			manage
-				? h(
-						"button",
-						{
-							type: "button",
-							class: "icon-button thread-page-more",
-							"aria-label": t("Settings of this thread"),
-							title: t("Settings of this thread"),
-							"aria-expanded": String(open),
-							onclick: () => {
-								this.#settingsOpen = !open;
-								this.#settingsProblem = undefined;
-								this.update();
+		this.#draw(
+			this.#head,
+			[title, figure, state, Boolean(state?.go), started, Boolean(manage), open, this.#navigation?.open()],
+			() => [
+				h(
+					"button",
+					{
+						type: "button",
+						class: "icon-button mobile-navigation-toggle",
+						"aria-label": t("Company navigation"),
+						"aria-controls": "company-navigation",
+						"aria-expanded": String(this.#navigation?.open() ?? false),
+						onclick: () => this.#navigation?.toggle(),
+					},
+					icon("navigation"),
+				),
+				h(
+					"span",
+					{ class: "thread-page-figure", "aria-hidden": "true" },
+					sessionFigure(this.#company, figure, state?.tone === "working", FIGURE_SIZE),
+				),
+				h("h1", { title }, title),
+				state
+					? h(
+							"span",
+							{ class: `thread-page-state is-${state.tone}`, role: "status" },
+							h("b", null, state.says),
+							state.doing
+								? state.go
+									? h(
+											"button",
+											{ type: "button", title: state.doing, onclick: () => state.go?.() },
+											state.doing,
+										)
+									: h("span", { title: state.doing }, state.doing)
+								: null,
+						)
+					: null,
+				started ? h("span", { class: "thread-page-started" }, started) : null,
+				manage
+					? h(
+							"button",
+							{
+								type: "button",
+								class: "icon-button thread-page-more",
+								"aria-label": t("Settings of this agent"),
+								title: t("Settings of this agent"),
+								"aria-expanded": String(open),
+								onclick: () => {
+									this.#settingsOpen = !open;
+									this.#settingsProblem = undefined;
+									this.update();
+								},
 							},
-						},
-						icon("more"),
-					)
-				: null,
-		]);
+							icon("more"),
+						)
+					: null,
+			],
+		);
 	}
 
-	#drawGoal({ goal, sign, manage }: OpenThread): void {
-		this.#goal.hidden = goal === undefined;
-		if (goal === undefined || this.#editing) return;
+	#drawGoal({ title, goal, sign, asksGoal, manage }: OpenThread): void {
+		this.#goal.hidden = goal === undefined && asksGoal === undefined;
+		if (this.#goal.hidden || this.#editing) return;
 		const change = manage?.everything ? manage.change : undefined;
-		this.#draw(this.#goal, [goal, sign, Boolean(change)], () => [
-			h("p", null, goal, sign ? h("span", null, t("Reached when: {sign}", { sign })) : null),
-			change
-				? h(
-						"button",
-						{
-							type: "button",
-							class: "icon-button",
-							"aria-label": t("Change the goal"),
-							title: t("Change the goal"),
-							onclick: () => this.#editGoal(goal, change),
-						},
-						icon("edit"),
-					)
-				: null,
+		const repeats = goal !== undefined && goal.trim() === title.trim();
+		this.#draw(this.#goal, [goal, sign, asksGoal, repeats, Boolean(change)], () => [
+			h(
+				"p",
+				null,
+				goal === undefined
+					? t("It has a name, but nobody has said what it should achieve.")
+					: repeats
+						? null
+						: goal,
+				sign ? h("span", null, t("Reached when: {sign}", { sign })) : null,
+			),
+			!change
+				? null
+				: goal === undefined
+					? button(t("Write its goal"), () => this.#editGoal("", change), { small: true })
+					: h(
+							"button",
+							{
+								type: "button",
+								class: "icon-button",
+								"aria-label": t("Change the goal"),
+								title: t("Change the goal"),
+								onclick: () => this.#editGoal(goal, change),
+							},
+							icon("edit"),
+						),
 		]);
 	}
 
@@ -255,7 +284,7 @@ export class ThreadPage {
 		if (!shown) return;
 		const { everything, state, carries } = manage;
 		const ending = this.#sure === "end";
-		this.#settings.setAttribute("aria-label", t("Settings of this thread"));
+		this.#settings.setAttribute("aria-label", t("Settings of this agent"));
 		this.#draw(this.#settings, [title, everything, state, carries, ending, this.#settingsProblem], () => {
 			const name = h("input", { maxLength: THREAD_LIMITS.nameChars, "aria-label": t("Name"), value: title });
 			return [
@@ -342,52 +371,44 @@ export class ThreadPage {
 		this.update();
 	}
 
-	#drawCards({ yes, found }: OpenThread): void {
-		const sure = yes.find((ask) => ask.key === this.#sure)?.key;
-		const key = yes.length || found ? [yes, found, sure, yes.map((ask) => Boolean(ask.askForChange))] : undefined;
-		this.#draw(this.#source.cards, key, () => [
+	#drawCards({ yes, found, stands, manage }: OpenThread): void {
+		const { cards } = this.#source;
+		if (this.#ahead.parentElement !== cards) cards.prepend(this.#ahead);
+		this.#draw(this.#ahead, found || stands ? [found, stands] : undefined, () => [
 			found ? foundCard(found) : null,
-			...yes.map((ask) => this.#yes(ask, sure === ask.key)),
-		]);
-	}
-
-	#yes(ask: AskedYes, sure: boolean): HTMLElement {
-		return h(
-			"section",
-			{ class: "thread-yes", "aria-label": ask.thing ? `${ask.thing}: ${ask.asks}` : ask.asks },
-			ask.thing ? h("span", { class: "thread-yes-thing" }, ask.thing) : null,
-			h("h3", null, ask.asks),
-			ask.changes.map((change) =>
-				h(
-					"p",
-					{ class: "thread-yes-change" },
-					h("strong", null, change.title),
-					change.says ? h("span", null, change.says) : null,
-				),
-			),
-			h(
-				"div",
-				{ class: "thread-yes-seen" },
-				h("strong", null, ask.tried.result),
-				ask.tried.saw.map((saw) => h("p", null, saw)),
-			),
-			ask.may
+			stands
 				? h(
-						"div",
-						{ class: "thread-yes-acts" },
-						button(ask.yes, () => ask.say(true), { primary: true, disabled: ask.busy }),
-						ask.askForChange
-							? button(t("Ask for a change"), () => ask.askForChange?.(), { disabled: ask.busy })
-							: null,
-						button(
-							sure ? t("Discard it for good?") : t("No, discard it"),
-							() => this.#press(ask.key, true, () => ask.say(false)),
-							{ disabled: ask.busy, danger: sure },
+						"section",
+						{ class: "thread-ask", "data-card": "stands" },
+						h("h3", null, stands.title),
+						stands.says ? h("p", null, stands.says) : null,
+						h(
+							"div",
+							{ class: "thread-ask-options" },
+							stands.newGoal && manage?.everything
+								? button(t("Give it a new goal"), () => this.#editGoal("", manage.change), { primary: true })
+								: null,
+							stands.acts.map((act) => this.#act(`stands:${act.label}`, act)),
 						),
 					)
-				: h("p", { class: "thread-yes-may" }, t("It waits for somebody who may say yes to this.")),
-			ask.problem ? h("p", { class: "thread-yes-problem", role: "alert" }, ask.problem) : null,
-		);
+				: null,
+		]);
+		const wanted = new Set(yes.map((ask) => ask.key));
+		for (const [key, card] of this.#yes)
+			if (!wanted.has(key)) {
+				card.dispose();
+				this.#yes.delete(key);
+			}
+		yes.forEach((ask, index) => {
+			let card = this.#yes.get(ask.key);
+			if (!card) {
+				card = new YesCard();
+				card.el.dataset.card = ask.key;
+				this.#yes.set(ask.key, card);
+			}
+			if (cards.children[index + 1] !== card.el) cards.insertBefore(card.el, cards.children[index + 1] ?? null);
+			card.update(ask);
+		});
 	}
 
 	#drawThings(things: readonly MadeThing[]): void {
@@ -465,6 +486,7 @@ export class ThreadPage {
 						h("strong", null, change.title),
 						h("span", null, change.state),
 						change.says ? h("p", null, change.says) : null,
+						change.note ? h("p", { class: "thread-thing-note", role: "status" }, change.note) : null,
 						change.act ? this.#act(change.id, change.act) : null,
 					),
 				),

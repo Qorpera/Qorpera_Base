@@ -64,31 +64,44 @@ begin
 			order by stranger.closed_at desc, stranger.id limit 1));
 end $$;
 
-create function public.qorpera_answer_shown_work(p_session_id uuid, p_shown jsonb, p_yes boolean)
+create function public.qorpera_answer_shown_work(p_session_id uuid, p_shown jsonb, p_yes boolean, p_why text default null)
 returns jsonb language plpgsql security definer set search_path = '' as $$
 declare
 	v_profile uuid;
-	v_surface uuid;
+	v_surface_id uuid;
+	v_surface public.qorpera_surfaces%rowtype;
 	v_open jsonb;
 	v_moving boolean;
+	v_ids uuid[];
+	v_under text;
+	v_waits boolean;
 begin
-	select session.profile_id, session.surface_id into v_profile, v_surface from public.qorpera_surface_sessions as session where session.id = p_session_id for update;
+	select session.profile_id, session.surface_id into v_profile, v_surface_id from public.qorpera_surface_sessions as session where session.id = p_session_id for update;
 	if not found then raise exception 'There is no such session' using errcode = 'P0002'; end if;
 	perform public.qorpera_assert_surface_member(v_profile, true);
-	perform 1 from public.qorpera_surfaces as surface where surface.id = v_surface for update;
+	select surface.* into v_surface from public.qorpera_surfaces as surface where surface.id = v_surface_id for update;
 	perform 1 from public.qorpera_surface_changes as change where change.session_id = p_session_id order by change.seq, change.id for update;
 	select coalesce(jsonb_object_agg(change.id, change.head_sha), '{}'), coalesce(bool_or(change.status = 'merging'), false) into v_open, v_moving
 	from public.qorpera_surface_changes as change where change.session_id = p_session_id and change.status in ('staged', 'merging', 'conflicted');
 	if p_yes is null or v_moving or v_open = '{}' or p_shown is distinct from v_open then
 		raise exception 'This work has changed since it was shown' using errcode = '55000', detail = 'changed'; end if;
-	if p_yes then return public.qorpera_approve_session_all(p_session_id); end if;
-	return public.qorpera_discard_surface_session(p_session_id);
+	if p_yes then
+		v_ids := array(select shown.id::uuid from jsonb_object_keys(v_open) as shown(id));
+		if public.qorpera_website_preview_head(v_surface) is not null and public.qorpera_surface_needs_standalone_reconciliation(v_surface, v_ids) then
+			select string_agg(under.title, ', ' order by under.created_at, under.id), bool_or(under.status in ('staged', 'conflicted')) into v_under, v_waits
+			from public.qorpera_surface_changes as under where under.surface_id = v_surface.id and under.status not in ('merged', 'merging') and under.id <> all (v_ids)
+				and under.id in (select unnest(change.preview_base_change_ids) from public.qorpera_surface_changes as change where change.id = any (v_ids));
+			raise exception '%', left(v_under, 600) using errcode = '55000', detail = case when v_waits then 'built_on_waiting' else 'built_on_gone' end;
+		end if;
+		return public.qorpera_approve_session_all(p_session_id);
+	end if;
+	return public.qorpera_discard_surface_session(p_session_id, left(nullif(btrim(p_why), ''), 1000));
 end $$;
 
-revoke all on function public.qorpera_read_session_page(uuid), public.qorpera_answer_shown_work(uuid, jsonb, boolean)
+revoke all on function public.qorpera_read_session_page(uuid), public.qorpera_answer_shown_work(uuid, jsonb, boolean, text)
 	from public, anon, authenticated, service_role, qorpera_secret_broker;
-grant execute on function public.qorpera_read_session_page(uuid), public.qorpera_answer_shown_work(uuid, jsonb, boolean) to authenticated;
-comment on function public.qorpera_answer_shown_work(uuid, jsonb, boolean) is
+grant execute on function public.qorpera_read_session_page(uuid), public.qorpera_answer_shown_work(uuid, jsonb, boolean, text) to authenticated;
+comment on function public.qorpera_answer_shown_work(uuid, jsonb, boolean, text) is
 	'20261001523600: a yes or a no to exactly the open changes that were shown, each with its commit. Anything more, less or newer in the session refuses both.';
 comment on function public.qorpera_read_session_page(uuid) is
 	'20261001523600: what one session''s page needs beside its conversation, read for one moment: who asked for it and when, whether '

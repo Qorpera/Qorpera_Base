@@ -1,0 +1,121 @@
+# Agent threads
+
+Status: source and SQL tests 1516 to 1519 (migrations `20261001524000_agent_threads.sql`, `20261001524100_agent_threads_hold.sql`).
+Off for every company. The rules are in `QORPERA-RUNTIME-CONTRACT.md` section 17, 2027-01-01 amendment "agent threads".
+Do not switch it on without the founder's yes.
+
+Every step below says what it answers when it worked. If it answers something else, stop there.
+
+## 1. Is everything there?
+
+Run as the database's owner, on the live database.
+
+```sql
+select to_regprocedure('public.qorpera_read_threads(uuid)') is not null as database,
+	(select count(*) = 3 and bool_and(convalidated) from pg_constraint where conrelid = 'public.qorpera_surface_sessions'::regclass
+		and conname in ('qorpera_surface_sessions_thread_id_fkey', 'qorpera_surface_sessions_thread_check',
+			'qorpera_surface_sessions_origin_kind_check')) as checked,
+	(select bundle.manifest -> 'implementation' ? 'packages/runtime/src/cloud-thread-runtime.ts' from public.qorpera_active_runtime_bundle as active
+		join public.qorpera_runtime_bundles as bundle on bundle.id = active.runtime_bundle_id where active.singleton) as runtime;
+```
+
+Worked: `t`, `t`, `t`. `database` or `checked` false: a migration is missing. `runtime` false: the active runtime bundle does not know
+threads; release one first (`RUNTIME-RELEASE-TRAIN.md`). The coding executor tells no version to the database. It must run the
+same release; step 3 shows whether it does.
+
+The first migration holds `qorpera_surface_sessions` while it runs, 66 ms on the test database, and gives up after waiting 3 s for it. Then
+nothing has changed, and it can be run again.
+
+## 2. Is the company ready?
+
+```sql
+select company.profile_id, company.sentences_by, company.threads_from, company.threads_ahead,
+	pulse.owner_user_id as payer, public.qorpera_claude_binding_state(company.profile_id, pulse.claude_binding_id) ->> 'state' as plan,
+	(select filled.places from public.qorpera_filled_company(company.profile_id, now()) as filled) as places
+from public.qorpera_fill_places_companies as company
+left join public.qorpera_surface_automations as pulse on pulse.profile_id = company.profile_id and pulse.key = 'cofounder-pulse'
+where company.profile_id = '<company id>';
+```
+
+Worked: one row, `sentences_by` is `session`, `plan` is `ok`, `places` is 1 or more, `threads_from` is empty. No row, or another
+`sentences_by`: set the company up first (`RUNTIME-COMPANY-PACE.md` section 7). `plan` or `places` empty: its check-in runs on no Claude
+plan, or the plan has no share for it. `payer` is the only member who can start threads.
+
+## 3. On
+
+```sql
+update public.qorpera_fill_places_companies set threads_from = now()
+where profile_id = '<company id>' and sentences_by = 'session' and threads_from is null returning profile_id, threads_from;
+```
+
+Worked: one row comes back. No row: nothing was changed; do step 2 again. Sessions that run already end as before, and the check-in
+starts no new ones.
+
+The payer starts a thread in the app. Within a minute or two it has a round:
+
+```sql
+select thread.id as thread_id, thread.number, thread.name, thread.state, standing.now, standing.why, thread.rests_until,
+	(select count(*) from public.qorpera_thread_rounds as round where round.thread_id = thread.id) as rounds,
+	(select count(*) from public.qorpera_thread_checkouts as checkout where checkout.thread_id = thread.id) as checkouts
+from public.qorpera_threads as thread cross join lateral public.qorpera_thread_now(thread) as standing
+where thread.profile_id = '<company id>' order by thread.number;
+```
+
+Worked: `rounds` is 1, `checkouts` is the number of the company's things with a repository, `now` is `working`. `rounds` is 1 and
+`checkouts` stays 0 while it is `working`: the coding executor does not know threads. Switch off (step 5) and release it.
+
+## 4. Watching
+
+The query above, whenever one likes. `thread_id` goes into these:
+
+```sql
+select round.number, round.reason, round.started_at, round.ended_at, round.ended_as, round.moved, round.counted, round.left_off
+from public.qorpera_thread_rounds as round where round.thread_id = '<thread id>' order by round.number desc limit 20;
+select hand_in.repository, hand_in.state, hand_in.title, jsonb_array_length(hand_in.held) as things, hand_in.last_word, hand_in.changed_at
+from public.qorpera_thread_hand_ins as hand_in where hand_in.thread_id = '<thread id>' order by hand_in.changed_at desc limit 20;
+```
+
+| `now` | What it means, and what to do |
+|---|---|
+| `working`, `being_tried` | Fine. `being_tried` with a `why`: the stranger cannot work. After 12 hours the thread goes on without them |
+| `next`, `waits_for_place` | Fine. `next` turns into `stopped` after 15 minutes without a machine |
+| `needs_you` | It asks something, or its work waits for a yes; `why` names it. A member answers in the app, and it goes on by itself |
+| `rests` | The last round moved nothing. It goes on at `rests_until` |
+| `stopped` | `why` says what: the plan, its share, a sign-in, no hours, paused, no machine, or how the last round broke |
+| `back` | Three rounds moved nothing, or five broke off. A person changes its goal or starts it again in the app |
+| `paused`, `stopping`, `ended` | A person did that |
+
+The database log has `could not begin a round` and `could not end` with the reason when a round fails to open or to close.
+
+How far a thread builds ahead of a yes is `threads_ahead` (1 to 100, 5 at first), for the whole company and at once:
+
+```sql
+update public.qorpera_fill_places_companies set threads_ahead = 8 where profile_id = '<company id>' returning threads_ahead;
+```
+
+Two limits of that number, both meant so. It counts for each thread and each repository, so two threads on a website and an app can build
+2 x 2 x 5 things ahead. And every word the payer writes in the thread begins the count again, also a "hello".
+
+The count reads a thread's entries back to the last word of a person or the last yes or no, without an index of its own. That is reckoned at
+milliseconds after a year. If closing rounds ever shows otherwise, a partial index on `qorpera_thread_entries (thread_id, at)` for members'
+words and the kinds `landed`, `undone` and `dropped` makes it constant.
+
+`qorpera_thread_memory_keys` holds the key that seals each thread's memory. Never print it.
+
+## 5. Off
+
+```sql
+update public.qorpera_fill_places_companies set threads_from = null where profile_id = '<company id>' returning profile_id, threads_from;
+```
+
+Worked: one row, `threads_from` empty. From then on no round begins, and the check-in starts sessions again at its next time. A round that
+runs goes on to its own end, which can take an hour, and the same pass as always closes it. To stop it at once, the payer or an owner pauses
+or ends the thread in the app before or after this. Nothing is left open when this answers 0:
+
+```sql
+select count(*) from public.qorpera_thread_rounds as round join public.qorpera_threads as thread on thread.id = round.thread_id
+where thread.profile_id = '<company id>' and round.ended_at is null;
+```
+
+Threads, words and hand-ins stay. They can still be read, paused and ended. What waits for a yes can still get it, and a no still counts. Switched on
+again, the threads go on where they were.

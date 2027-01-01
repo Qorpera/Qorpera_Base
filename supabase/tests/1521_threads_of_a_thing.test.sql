@@ -1,4 +1,5 @@
 -- @fixture 1516_agent_threads.test.sql until "savepoint tr_ready;"
+savepoint tt_ready;
 do $$
 declare v_role text; v jsonb; v_hand_in public.qorpera_thread_hand_ins%rowtype; v_read text := format('select public.qorpera_read_thing_threads(%L)', pg_temp.cis('shop'));
 begin
@@ -31,7 +32,35 @@ begin
 		like '%changed since it was shown%', 'and a no that comes too late changes nothing');
 	v_hand_in := pg_temp.tr_hand_in('portal');
 	select change.head_sha into v_head from public.qorpera_surface_changes as change where change.id = v_hand_in.change_id;
-	perform pg_temp.tr_dana(format('select public.qorpera_answer_shown_work(%L, %L, false)', v_hand_in.session_id, jsonb_build_object(v_hand_in.change_id, v_head)));
-	perform pg_temp.base_assert((pg_temp.tr_hand_in('portal')).state = 'dropped', 'a no to what was shown drops it');
+	perform pg_temp.tr_dana(format('select public.qorpera_answer_shown_work(%L, %L, false, %L)', v_hand_in.session_id, jsonb_build_object(v_hand_in.change_id, v_head), ' Too blue. '));
+	perform pg_temp.base_assert((pg_temp.tr_hand_in('portal')).state = 'dropped' and (pg_temp.tr_hand_in('portal')).last_word like '%Too blue.%', 'a no to what was shown drops it, and the thread hears why: ' || (pg_temp.tr_hand_in('portal')).last_word);
 end $$;
+rollback to savepoint tt_ready;
+do $$
+declare v_binding jsonb; v jsonb; v_shop jsonb; v_thread uuid := (pg_temp.tr_thread()).id; v_read text := format('select public.qorpera_read_thread(%L)', (pg_temp.tr_thread()).id);
+begin
+	perform pg_temp.base_assert(pg_temp.tr_dana(v_read) #> '{thread,waits}' = '[]', 'nothing waits yet');
+	perform pg_temp.tr_two_wait();
+	v := pg_temp.tr_dana(v_read);
+	select item.value into v_shop from jsonb_array_elements(v -> 'handIns') as item(value) where item.value #>> '{thing,slug}' = 'shop';
+	perform pg_temp.base_assert(jsonb_array_length(v_shop -> 'holds') = 1 and v_shop -> 'holds' @> '[{"title":"Work 2","saw":"I saw it."}]', 'a hand-in holds what was tried, with what was seen: ' || (v_shop -> 'holds')::text);
+	perform pg_temp.base_assert(jsonb_array_length(v #> '{thread,waits}') = 2 and v #> '{thread,waits}' @> jsonb_build_array(jsonb_build_object('handInId', v_shop ->> 'handInId', 'title', 'Work 2', 'before', 0, 'since', v_shop #>> '{holds,0,at}')),
+		'and the thread says what waits, and since when: ' || (v #> '{thread,waits}')::text);
+	v_binding := pg_temp.tr_starts();
+	perform pg_temp.tr_hands(v_binding, 'shop', '4', 'The website says where we are.');
+	perform pg_temp.tr_hands(v_binding, 'shop', '5', 'The website has a map.');
+	perform pg_temp.tr_over(v_binding, 'Two more.');
+	perform pg_temp.tr_tries((pg_temp.tr_hand_in('shop')).session_id, 'passed', 'I found the street.');
+	perform pg_temp.tr_committed();
+	v := pg_temp.tr_dana(v_read);
+	select item.value into v_shop from jsonb_array_elements(v -> 'handIns') as item(value) where item.value #>> '{thing,slug}' = 'shop';
+	perform pg_temp.base_assert((select jsonb_agg(jsonb_build_array(piece.value -> 'title', piece.value -> 'saw') order by piece.place) from jsonb_array_elements(v_shop -> 'holds') with ordinality as piece(value, place))
+		= '[["Work 2","I saw it."],["Work 4",null],["Work 5","I found the street."]]', 'handed in again with more in it, it holds all of it, the oldest first, and says what nobody tried by itself: ' || (v_shop -> 'holds')::text);
+	perform pg_temp.base_assert(v #> '{thread,waits}' @> '[{"title":"Work 5","before":2}]', 'and the thread counts the same');
+	perform pg_temp.base_assert((select jsonb_agg(piece.value -> 'headSha' order by piece.place) from jsonb_array_elements(v_shop -> 'holds') with ordinality as piece(value, place))
+		= jsonb_build_array(repeat('2', 40), null, repeat('5', 40)), 'with the commit of each that a stranger saw: that is what may come back after a no');
+	perform pg_temp.base_assert(exists (select 1 from jsonb_array_elements(pg_temp.tr_dana(format('select public.qorpera_read_company_sessions(%L)', pg_temp.clp_company())) -> 'made') as made(value)
+		where made.value ->> 'slug' = 'shop' and made.value ->> 'threadId' = v_thread::text), 'a thing says which thread made its last version');
+end $$;
+rollback to savepoint tt_ready;
 rollback;

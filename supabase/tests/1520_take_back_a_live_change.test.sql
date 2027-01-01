@@ -19,6 +19,9 @@ begin
 	perform pg_temp.tr_committed();
 	return v ->> 'state';
 end $$;
+create function pg_temp.tb_can(p_change uuid) returns text language sql as $$
+	select concat_ws(' ', told ->> 'answer', told ->> 'why') from public.qorpera_one_press_takes_back(p_change) as told
+$$;
 create function pg_temp.tb_refused(p_change uuid, p_user uuid default pg_temp.cis_dana()) returns text language plpgsql as $$
 declare v_detail text;
 begin
@@ -26,6 +29,7 @@ begin
 	return 'taken';
 exception when others then
 	get stacked diagnostics v_detail = pg_exception_detail;
+	if sqlstate = '55000' then perform pg_temp.base_assert(pg_temp.tb_can(p_change) = 'no ' || v_detail, 'the press and the rule say the same: ' || v_detail || ', ' || pg_temp.tb_can(p_change)); end if;
 	return sqlstate || ' ' || coalesce(v_detail, '');
 end $$;
 create function pg_temp.tb_told(p_change uuid) returns text language sql as $$ select public.qorpera_take_back_told(p_change) ->> 'state' $$;
@@ -38,7 +42,7 @@ create function pg_temp.tb_beside(p_change public.qorpera_surface_changes, p_tit
 declare v_id uuid := extensions.gen_random_uuid();
 begin
 	set local session_replication_role = replica;
-	insert into public.qorpera_surface_changes select (jsonb_populate_record(null::public.qorpera_surface_changes, to_jsonb(p_change) || jsonb_build_object('id', v_id, 'title', p_title, 'seq', p_change.seq + 10,
+	insert into public.qorpera_surface_changes select (jsonb_populate_record(null::public.qorpera_surface_changes, to_jsonb(p_change) || jsonb_build_object('id', v_id, 'title', p_title, 'seq', (select max(beside.seq) + 1 from public.qorpera_surface_changes as beside where beside.session_id = p_change.session_id),
 		'landed_main_before', repeat(p_before, 40), 'landed_main_after', repeat(p_after, 40), 'published_at', p_published))).*;
 	set local session_replication_role = origin;
 	return v_id;
@@ -101,11 +105,9 @@ begin
 	perform pg_temp.tb_asks(v_change.id);
 	perform pg_temp.tr_merged('landed', 'a', 'b');
 	perform public.qorpera_surface_trigger_runtime_refresh(pg_temp.tb_shop(), pg_temp.cis_dana());
-	perform pg_temp.tr_published('a');
-	perform pg_temp.base_assert((pg_temp.tb_change(v_change.id)).status = 'merged' and pg_temp.tb_told(v_change.id) = 'publishing' and pg_temp.tb_jobs('publish_surface') = 1,
-		'3: a refresh that came before it put the old page out once more; it is not called taken back, and its own publish follows: ' || coalesce(pg_temp.tb_told(v_change.id), '-'));
+	perform pg_temp.base_assert(pg_temp.tb_jobs('publish_surface') = 1, '3: a refresh that comes before it waits for the same publish');
 	perform pg_temp.tr_published('b');
-	perform pg_temp.base_assert((pg_temp.tb_change(v_change.id)).status = 'reverted' and (pg_temp.tb_surface()).publish_status = 'idle', '3: and takes it out');
+	perform pg_temp.base_assert((pg_temp.tb_change(v_change.id)).status = 'reverted' and (pg_temp.tb_surface()).publish_status = 'idle' and pg_temp.tb_jobs('publish_surface') = 0, '3: which takes it out');
 end $$;
 rollback to savepoint tb_ready;
 
@@ -120,7 +122,9 @@ begin
 		and pg_temp.tb_jobs('publish_surface') = 0 and (pg_temp.tr_hand_in('shop')).state = 'live' and pg_temp.tr_words(1, v_last) = ''
 		and v_messages = (select count(*) from public.qorpera_surface_session_messages), '4: later work is built on it: nothing has changed');
 	perform pg_temp.base_assert(pg_temp.tb_told(v_change.id) = 'built_on', '4: and it says why');
-	perform pg_temp.base_assert(pg_temp.tb_asks(v_change.id) = 'asked' and pg_temp.tb_jobs('undo_change') = 1, '4: it may be asked again');
+	perform pg_temp.base_assert(pg_temp.tb_refused(v_change.id) = '55000 built_on' and pg_temp.tb_jobs('undo_change') = 0, '4: the same press again would end the same way: ' || pg_temp.tb_can(v_change.id));
+	update public.qorpera_surfaces set live_head_sha = repeat('c', 40) where id = pg_temp.tb_shop();
+	perform pg_temp.base_assert(pg_temp.tb_can(v_change.id) = 'tries later_work' and pg_temp.tb_asks(v_change.id) = 'asked' and pg_temp.tb_jobs('undo_change') = 1, '4: once the code has moved it may be asked again');
 	perform pg_temp.tr_merged('failed', 'a', null);
 	perform pg_temp.base_assert(pg_temp.tb_told(v_change.id) = 'failed' and pg_temp.tb_change(v_change.id) = v_change and v_messages = (select count(*) from public.qorpera_surface_session_messages), '4: one that failed changed nothing either');
 end $$;
@@ -193,6 +197,139 @@ begin
 		'7: where everything goes live by itself, the page follows main as ever');
 	perform pg_temp.tr_published('b');
 	perform pg_temp.base_assert((pg_temp.tb_change(v_change.id)).status = 'reverted', '7: and it is out');
+end $$;
+rollback to savepoint tb_ready;
+
+do $$
+declare v_change public.qorpera_surface_changes%rowtype := pg_temp.tb_live(); v_job jsonb;
+begin
+	perform pg_temp.tb_asks(v_change.id);
+	perform pg_temp.tr_merged('landed', 'a', 'b');
+	v_job := pg_temp.tr_job('publishes');
+	perform public.qorpera_surface_trigger_runtime_refresh(pg_temp.tb_shop(), pg_temp.cis_dana());
+	perform pg_temp.base_assert((select not job.payload ? 'pinnedHeadSha' from public.qorpera_surface_jobs as job where job.surface_id = pg_temp.tb_shop() and job.kind = 'publish_surface' and job.status = 'queued'),
+		'8: a refresh that waits names no commit yet');
+	perform public.qorpera_surface_complete_publish((v_job ->> 'jobId')::uuid, 'published', repeat('b', 40), null, (v_job ->> 'leaseToken')::uuid);
+	perform pg_temp.tr_committed();
+	perform pg_temp.base_assert(pg_temp.tb_told(v_change.id) = 'done', '8: it is out');
+	v_job := pg_temp.tr_job('publishes');
+	perform pg_temp.base_assert(v_job ->> 'liveHeadSha' = repeat('b', 40) and v_job -> 'payload' ->> 'pinnedHeadSha' = repeat('b', 40),
+		'8: and a refresh asked for while its publish ran does not bring it back: ' || v_job::text);
+	perform public.qorpera_surface_complete_publish((v_job ->> 'jobId')::uuid, 'published', repeat('b', 40), null, (v_job ->> 'leaseToken')::uuid);
+	perform pg_temp.base_assert((pg_temp.tb_surface()).published_head_sha = repeat('b', 40) and (pg_temp.tb_surface()).publish_status = 'idle' and (pg_temp.tb_change(v_change.id)).status = 'reverted', '8: nor afterwards');
+end $$;
+rollback to savepoint tb_ready;
+
+do $$
+declare v_change public.qorpera_surface_changes%rowtype := pg_temp.tb_live(); v_later uuid; v_more uuid; v_job jsonb;
+begin
+	v_later := pg_temp.tb_beside(v_change, 'Later', 'a', 'b');
+	update public.qorpera_surfaces set live_head_sha = repeat('b', 40), unpublished_change_count = 1 where id = pg_temp.tb_shop();
+	perform pg_temp.tr_dana(format('select public.qorpera_publish_surface(%L)', pg_temp.tb_shop()));
+	v_job := pg_temp.tr_job('publishes');
+	perform public.qorpera_surface_trigger_runtime_refresh(pg_temp.tb_shop(), pg_temp.cis_dana());
+	v_more := pg_temp.tb_beside(v_change, 'Approved, not live', 'b', 'c');
+	update public.qorpera_surfaces set live_head_sha = repeat('c', 40), unpublished_change_count = 2 where id = pg_temp.tb_shop();
+	perform public.qorpera_surface_complete_publish((v_job ->> 'jobId')::uuid, 'published', repeat('b', 40), null, (v_job ->> 'leaseToken')::uuid);
+	v_job := pg_temp.tr_job('publishes');
+	perform pg_temp.base_assert(v_job ->> 'liveHeadSha' = repeat('b', 40) and v_job -> 'payload' -> 'includedChangeIds' = '[]',
+		'9: after an ordinary publish a refresh shows what is live now, not what was before it, and not what nobody has put live: ' || v_job::text);
+	perform public.qorpera_surface_complete_publish((v_job ->> 'jobId')::uuid, 'published', repeat('b', 40), null, (v_job ->> 'leaseToken')::uuid);
+	perform pg_temp.base_assert((pg_temp.tb_change(v_later)).published_at is not null and (pg_temp.tb_change(v_more)).published_at is null, '9: and says nothing else is live');
+end $$;
+rollback to savepoint tb_ready;
+
+do $$
+declare v_change public.qorpera_surface_changes%rowtype := pg_temp.tb_live(); v_gone uuid := extensions.gen_random_uuid(); v_first uuid := extensions.gen_random_uuid(); v_last uuid := extensions.gen_random_uuid(); v_steps text := ''; v_way text; v_job jsonb;
+begin
+	update public.qorpera_surfaces set applies_directly = true, auto_publish = true, history_cursor_seq = 3 where id = pg_temp.tb_shop();
+	insert into public.qorpera_surface_revisions(id, profile_id, surface_id, seq, title, source_kind, change_ids, main_before, main_after)
+	select step.id, v_change.profile_id, v_change.surface_id, step.seq, step.title, 'code_repo', step.changes, repeat(step.was, 40), repeat(step.became, 40)
+	from (values (v_first, 1, 'First', '{}'::uuid[], '0', '1'), (v_gone, 2, 'This one', array[v_change.id], '1', 'a'), (v_last, 3, 'Last', '{}', 'a', 'e')) as step(id, seq, title, changes, was, became);
+	update public.qorpera_surfaces set live_head_sha = repeat('e', 40), published_head_sha = repeat('e', 40) where id = pg_temp.tb_shop();
+	perform pg_temp.base_assert(pg_temp.tb_asks(v_change.id) = 'asked', '10: asked back on a page where work applies directly: ' || pg_temp.tb_can(v_change.id));
+	perform pg_temp.tr_merged('landed', 'e', 'b');
+	perform pg_temp.base_assert((pg_temp.tb_surface()).history_cursor_seq = 2 and (select string_agg(revision.title, ', ' order by revision.seq) = 'First, Last' and max(revision.seq) = 2
+		from public.qorpera_surface_revisions as revision where revision.surface_id = pg_temp.tb_shop() and revision.superseded_at is null), '10: its revision has left the history');
+	perform pg_temp.base_assert(not public.qorpera_change_undone(pg_temp.tb_change(v_change.id)) and pg_temp.tb_told(v_change.id) = 'publishing', '10: and it is not called undone before the page outside is without it');
+	perform pg_temp.tr_published('b');
+	foreach v_way in array array['back', 'back', 'forward', 'forward'] loop
+		perform pg_temp.tr_dana(format('select public.qorpera_step_surface_history(%L, %L)', pg_temp.tb_shop(), v_way));
+		v_job := pg_temp.tr_job('merges');
+		v_steps := v_steps || v_way || ' ' || (select revision.title from public.qorpera_surface_revisions as revision where revision.id::text = v_job #>> '{payload,revisionId}') || '; ';
+		perform public.qorpera_surface_complete_merge(p_job_id => (v_job ->> 'jobId')::uuid, p_status => 'landed', p_main_before => (pg_temp.tb_surface()).live_head_sha,
+			p_main_after => encode(extensions.digest(v_steps, 'sha1'), 'hex'), p_lease_token => (v_job ->> 'leaseToken')::uuid);
+		perform pg_temp.tr_committed();
+	end loop;
+	perform pg_temp.base_assert(v_steps = 'back Last; back First; forward First; forward Last; ', '10: no step goes over it, in either direction: ' || v_steps);
+	perform pg_temp.base_assert((pg_temp.tb_change(v_change.id)).status = 'reverted' and public.qorpera_change_undone(pg_temp.tb_change(v_change.id)), '10: and it stays undone');
+end $$;
+rollback to savepoint tb_ready;
+
+do $$
+declare v_change public.qorpera_surface_changes%rowtype := pg_temp.tb_live(); v_last bigint := pg_temp.tr_last(); v_job jsonb; v_heard bigint; v_mend uuid;
+begin
+	perform pg_temp.tb_asks(v_change.id);
+	perform pg_temp.tr_merged('landed', 'a', 'b');
+	v_job := pg_temp.tr_job('publishes');
+	perform public.qorpera_surface_complete_publish((v_job ->> 'jobId')::uuid, 'failed', null, E'PREVIEW_BUILD_FAILED\nprices.ts is missing', (v_job ->> 'leaseToken')::uuid);
+	perform pg_temp.tr_committed();
+	perform pg_temp.base_assert(pg_temp.tb_told(v_change.id) = 'not_built' and (pg_temp.tr_hand_in('shop')).state = 'live' and (pg_temp.tb_change(v_change.id)).status = 'merged',
+		'11: the website cannot be built without it: it says so, and that the page outside still has it');
+	perform pg_temp.base_assert(pg_temp.tb_refused(v_change.id) = '55000 not_built', '11: and no press pretends to help');
+	select count(*) into v_heard from public.qorpera_thread_entries as entry where entry.thread_id = (pg_temp.tr_thread()).id and entry.seq > v_last and entry.kind = 'sent_back' and entry.word and entry.wakes
+		and entry.from_kind = 'platform' and entry.says like '%cannot be built without it%prices.ts is missing%' and entry.about ->> 'saw' = 'prices.ts is missing';
+	perform pg_temp.base_assert(v_heard = 1, '11: the thread has it as its next piece of work: ' || pg_temp.tr_talk());
+	perform pg_temp.tr_dana(format('select public.qorpera_publish_surface(%L)', pg_temp.tb_shop()));
+	perform pg_temp.base_assert(pg_temp.tb_told(v_change.id) = 'publishing', '11: somebody tries to publish again');
+	v_job := pg_temp.tr_job('publishes');
+	perform public.qorpera_surface_build_waiter_fail('publish', (v_job ->> 'jobId')::uuid, E'PREVIEW_BUILD_FAILED\nprices.ts is missing');
+	perform pg_temp.tr_committed();
+	perform pg_temp.base_assert(pg_temp.tb_told(v_change.id) = 'not_built' and (select count(*) = 1 from public.qorpera_thread_entries as entry where entry.thread_id = (pg_temp.tr_thread()).id and entry.seq > v_last and entry.kind = 'sent_back'),
+		'11: the thread hears it once');
+	v_mend := pg_temp.tb_beside(v_change, 'Builds without it', 'b', 'c');
+	update public.qorpera_surfaces set live_head_sha = repeat('c', 40), unpublished_change_count = 1 where id = pg_temp.tb_shop();
+	perform pg_temp.tr_dana(format('select public.qorpera_publish_surface(%L)', pg_temp.tb_shop()));
+	perform pg_temp.tr_published('c');
+	perform pg_temp.base_assert((pg_temp.tb_change(v_change.id)).status = 'reverted' and pg_temp.tb_told(v_change.id) = 'done' and (pg_temp.tr_hand_in('shop')).state = 'undone', '11: once it builds again, this one is out');
+end $$;
+rollback to savepoint tb_ready;
+
+do $$
+declare v_change public.qorpera_surface_changes%rowtype := pg_temp.tb_live(); v_beside uuid; v_over uuid; v_shop uuid := pg_temp.tb_shop();
+begin
+	update public.qorpera_surface_changes set affected_paths = array['index.html'] where id = v_change.id;
+	perform pg_temp.base_assert(pg_temp.tb_can(v_change.id) = 'yes', '12: what has just gone live can be taken back with one press: ' || pg_temp.tb_can(v_change.id));
+	v_beside := pg_temp.tb_beside(v_change, 'In another file', 'a', 'b', clock_timestamp());
+	update public.qorpera_surface_changes set affected_paths = array['prices.html'] where id = v_beside;
+	update public.qorpera_surfaces set live_head_sha = repeat('b', 40), published_head_sha = repeat('b', 40) where id = v_shop;
+	perform pg_temp.base_assert(pg_temp.tb_can(v_change.id) = 'yes' and pg_temp.tb_can(v_beside) = 'yes', '12: later work in other files is not in its way: ' || pg_temp.tb_can(v_change.id));
+	v_over := pg_temp.tb_beside(v_change, 'In the same file', 'b', 'c', clock_timestamp());
+	update public.qorpera_surface_changes set affected_paths = array['about.html', 'index.html'] where id = v_over;
+	update public.qorpera_surfaces set live_head_sha = repeat('c', 40), published_head_sha = repeat('c', 40) where id = v_shop;
+	perform pg_temp.base_assert(pg_temp.tb_can(v_change.id) = 'tries later_work' and pg_temp.tb_can(v_beside) = 'yes' and pg_temp.tb_can(v_over) = 'yes',
+		'12: later work in the same file may be, and only for this one: ' || concat_ws(', ', pg_temp.tb_can(v_change.id), pg_temp.tb_can(v_beside), pg_temp.tb_can(v_over)));
+	update public.qorpera_surface_changes set affected_paths = '{}' where id = v_over;
+	perform pg_temp.base_assert(pg_temp.tb_can(v_beside) = 'tries later_work', '12: nor is anything promised over work whose files are not known');
+	update public.qorpera_surfaces set live_head_sha = repeat('d', 40) where id = v_shop;
+	perform pg_temp.base_assert(pg_temp.tb_can(v_over) = 'tries later_work', '12: nor over commits that came another way');
+	update public.qorpera_surfaces set live_head_sha = repeat('c', 40) where id = v_shop;
+	perform pg_temp.tr_dana(format('select public.qorpera_publish_surface(%L)', v_shop));
+	perform pg_temp.base_assert(pg_temp.tb_can(v_over) = 'tries busy', '12: while something else is on its way it has to wait: ' || pg_temp.tb_can(v_over));
+	perform pg_temp.base_assert(pg_temp.tb_can(extensions.gen_random_uuid()) like 'no %', '12: and never a yes to what is not there');
+	insert into public.qorpera_company_execution_pauses select (jsonb_populate_record(null::public.qorpera_company_execution_pauses, jsonb_build_object('profile_id', v_change.profile_id, 'paused_by_user_id', pg_temp.cis_dana(), 'paused_at', now(), 'created_at', now()))).*;
+	perform pg_temp.base_assert(pg_temp.tb_can(v_over) = 'tries paused', '12: nor is it at once while the company is paused: ' || pg_temp.tb_can(v_over));
+end $$;
+rollback to savepoint tb_ready;
+
+do $$
+declare v_change public.qorpera_surface_changes%rowtype := pg_temp.tb_live(); v jsonb;
+begin
+	v := pg_temp.tr_dana(format('select public.qorpera_read_thread(%L)', (pg_temp.tr_thread()).id));
+	perform pg_temp.base_assert(exists (select 1 from jsonb_array_elements(v -> 'handIns') as item(value) where item.value ->> 'state' = 'live' and item.value -> 'takesBack' = public.qorpera_one_press_takes_back(v_change.id))
+		and exists (select 1 from jsonb_array_elements(v -> 'handIns') as item(value) where item.value ->> 'state' = 'waiting' and item.value -> 'takesBack' = 'null'), '13: the page of the thread is told the same answer: ' || (v -> 'handIns')::text);
+	v := pg_temp.tr_dana(format('select public.qorpera_read_session_page(%L)', v_change.session_id));
+	perform pg_temp.base_assert(v #> '{made,0,takesBack}' = public.qorpera_one_press_takes_back(v_change.id), '13: and the page of the session: ' || (v -> 'made')::text);
 end $$;
 rollback to savepoint tb_ready;
 

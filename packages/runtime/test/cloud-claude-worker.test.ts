@@ -512,6 +512,29 @@ describe("a Claude Code worker's run", () => {
 		await rm(runRoot, { recursive: true });
 	});
 
+	it("gives the box a year key and an empty folder of the run's own, and asks the vault for it once", async () => {
+		const yearKey = ["sk-ant", "oat01", "y".repeat(95)].join("-");
+		const open = vi.fn(async () => ({ claudeLoginId: randomUUID(), version: 1, yearKey }));
+		const box = standInBox(OK);
+		const runRoot = await root();
+		const outcome = await runClaudeWorker({
+			brief,
+			member: "Ada",
+			logins: { open },
+			launch: box.launch,
+			root: runRoot,
+			refreshMs: 1,
+			signal: new AbortController().signal,
+		});
+		expect(outcome).toMatchObject({ outcome: "succeeded", summary: "Made it. Changed: a.pdf" });
+		expect(outcome).not.toHaveProperty("login");
+		expect(box.launch.mock.calls[0]?.[0].login).toEqual({ token: yearKey, folder: join(runRoot, "claude-login") });
+		expect(box.seen.files).toEqual({});
+		expect(open).toHaveBeenCalledTimes(1);
+		expect(await readdir(runRoot)).toEqual([]);
+		await rm(runRoot, { recursive: true });
+	});
+
 	it("starts Claude Code on the member's pick when the worker carries one, and on its own default when not", async () => {
 		const launched: { model?: string; effort?: string }[] = [];
 		for (const claude of [{ model: "claude-opus-5-6", effort: "max" } as const, undefined]) {

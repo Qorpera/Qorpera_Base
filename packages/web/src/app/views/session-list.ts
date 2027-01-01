@@ -249,8 +249,8 @@ export class SessionList {
 		this.#ended.textContent = this.#allEnded
 			? t("Hide what has ended")
 			: ended.length === 1
-				? t("1 thread has ended")
-				: t("{count} threads have ended", { count: ended.length });
+				? t("1 agent has ended")
+				: t("{count} agents have ended", { count: ended.length });
 		this.#ended.setAttribute("aria-expanded", String(this.#allEnded));
 		this.#rows = next;
 	}

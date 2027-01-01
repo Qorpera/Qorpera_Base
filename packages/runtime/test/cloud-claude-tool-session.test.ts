@@ -174,6 +174,27 @@ describe("runCloudClaudeToolSession", () => {
 		expect(await ran.left()).toEqual({ run: [], beside: ["run"] });
 	});
 
+	it("gives the box a year key for its descriptor, writes none of it, and never asks the vault again", async () => {
+		const yearKey = ["sk-ant", "oat01", "y".repeat(95)].join("-");
+		const open = vi.fn(async () => ({ claudeLoginId: randomUUID(), version: 1, yearKey }));
+		const ran = await session({
+			logins: { open },
+			options: { refreshMs: 1 },
+			script: async (claude) => {
+				await claude.init();
+				await new Promise((resolve) => setTimeout(resolve, 20));
+				await claude.answer("", [{ id: "toolu_1", name: "send_message" }]);
+				claude.result();
+			},
+		});
+		expect(ran.error).toBeUndefined();
+		expect(ran.claude.options).toMatchObject({ yearKey });
+		expect(ran.claude.options).not.toHaveProperty("apiKey");
+		expect(ran.loginFiles()).toEqual([]);
+		expect(await ran.left()).toEqual({ run: [], beside: ["run"] });
+		expect(open).toHaveBeenCalledTimes(1);
+	});
+
 	it("never gives Claude Code a result whose record failed", async () => {
 		const ran = await session({
 			script: async (claude) => {

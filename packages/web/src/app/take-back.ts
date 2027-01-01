@@ -1,72 +1,84 @@
 import { CloudRpcError, describeError } from "../cloud/client.ts";
-import type { TakeBack } from "../cloud/take-back.ts";
+import type { TakeBack, TakesBack } from "../cloud/take-back.ts";
 import { t } from "../ui/preferences.ts";
 
-const ALONE_NEVER: ReadonlySet<string> = new Set(["own_host", "not_by_itself", "went_together"]);
+export interface TakesBackNow {
+	readonly press?: { readonly label: string; readonly sure?: string };
+	readonly note?: string;
+	readonly alone: boolean;
+}
 
-export function takeBackState(takeBack: TakeBack | null): string | undefined {
+export function takeBackState(takeBack: TakeBack | null | undefined): string | undefined {
 	switch (takeBack?.state) {
 		case "asked":
 		case "publishing":
 			return t("Is being taken back");
 		case "not_published":
+		case "not_built":
 			return t("Taken out, but the page outside still has it");
 		default:
 			return undefined;
 	}
 }
 
-export function takeBackWhyNot(takeBack: TakeBack | null): string | undefined {
-	switch (takeBack?.state) {
-		case "built_on":
-			return t("Something newer is built on this, so it can not be taken back alone. Nothing was changed.");
-		case "failed":
-			return t("It could not be taken back just now. Nothing was changed.");
-		default:
-			return undefined;
-	}
-}
-
-export function takeBackPress(
+export function takesBackNow(
 	takeBack: TakeBack | null,
-): { readonly label: string; readonly sure?: string } | undefined {
-	switch (takeBack?.state) {
-		case "asked":
-		case "publishing":
-		case "done":
-		case "built_on":
-			return undefined;
-		case "not_published":
-			return { label: t("Take it off the page") };
-		default:
-			return { label: t("Take it back"), sure: t("Take it back for everybody?") };
-	}
+	takesBack: TakesBack | null,
+	agentMends: boolean,
+): TakesBackNow {
+	if (!takesBack) return { alone: false };
+	const { answer, why } = takesBack;
+	if (answer === "no")
+		switch (why) {
+			case "under_way":
+			case "not_live":
+				return { alone: true };
+			case "not_built":
+				return {
+					note: agentMends
+						? t("The website can not be built without it. Mending that is the agent's next piece of work.")
+						: t("The website can not be built without it. It goes off the page once somebody has mended that."),
+					alone: true,
+				};
+			case "others_wait":
+				return { note: whyNot(why), alone: true };
+			default:
+				return { ...(why === "built_on" ? { note: whyNot(why) } : {}), alone: false };
+		}
+	if (why === "not_published") return { press: { label: t("Take it off the page") }, alone: true };
+	const sure: Readonly<Record<string, string>> = {
+		later_work: t("Newer work may be built on it. Try to take it back?"),
+		paused: t("The company is paused. Take it back once it goes on?"),
+		no_hours: t("The company has no computer hours left, so the page outside keeps it for now. Take it back?"),
+	};
+	return {
+		press: { label: t("Take it back"), sure: sure[why ?? ""] ?? t("Take it back for everybody?") },
+		...(takeBack?.state === "failed" ? { note: t("It could not be taken back just now. Press again.") } : {}),
+		alone: true,
+	};
 }
 
-export function takeBackRefused(error: unknown): { readonly says: string; readonly neverAlone: boolean } {
-	const why = error instanceof CloudRpcError ? error.details : undefined;
-	const neverAlone = why !== undefined && ALONE_NEVER.has(why);
+function whyNot(why: string | undefined | null): string | undefined {
 	switch (why) {
 		case "own_host":
-			return {
-				says: t("It stands on a host of the company's own, where everything is looked through before it is sent."),
-				neverAlone,
-			};
+			return t("It stands on a host of the company's own, where everything is looked through before it is sent.");
 		case "not_by_itself":
-			return { says: t("Qorpera can not take this out by itself."), neverAlone };
+			return t("Qorpera can not take this out by itself.");
 		case "went_together":
-			return {
-				says: t("It went live in one piece with other work, so it can not be taken back alone."),
-				neverAlone,
-			};
+			return t("It went live in one piece with other work, so it can not be taken back alone.");
 		case "others_wait":
-			return {
-				says: t("Something else is approved and not live yet, and it would go live with this. Settle that first."),
-				neverAlone,
-			};
+			return t("Something else is approved and not live yet, and it would go live with this. Settle that first.");
+		case "built_on":
+			return t("Something newer is built on this, so it can not be taken back alone. Nothing was changed.");
+		case "not_built":
+			return t("The website can not be built without it.");
 		case "not_live":
-			return { says: t("It is no longer live."), neverAlone };
+			return t("It is no longer live.");
 		default:
-			return { says: describeError(error), neverAlone };
+			return undefined;
 	}
+}
+
+export function takeBackRefused(error: unknown): string {
+	return (error instanceof CloudRpcError ? whyNot(error.details) : undefined) ?? describeError(error);
 }

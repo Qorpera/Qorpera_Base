@@ -19,6 +19,8 @@ do $$
 begin
 	perform pg_temp.base_assert((select count(*) = 3 and bool_and(convalidated) from pg_catalog.pg_constraint where conrelid = 'public.qorpera_surface_sessions'::regclass
 		and conname in ('qorpera_surface_sessions_thread_id_fkey', 'qorpera_surface_sessions_thread_check', 'qorpera_surface_sessions_origin_kind_check')), '0: what the sessions are held to is checked for those that were there before, too');
+	perform pg_temp.base_assert((select count(*) = 9 from pg_catalog.pg_proc where pronamespace = 'public'::regnamespace and proname in ('qorpera_thread_turn', 'qorpera_thread_words', 'qorpera_thread_says', 'qorpera_thread_asks', 'qorpera_thread_tells',
+		'qorpera_thread_hands_in', 'qorpera_thread_found_false', 'qorpera_thread_leaves', 'qorpera_company_threads') and 'lock_timeout=5s' = any (proconfig)), '0: no call of a turn waits for a lock without end');
 end $$;
 savepoint tr_ready;
 
@@ -157,6 +159,49 @@ begin
 	v := pg_temp.cis_member(pg_temp.cis_dana(), format('select public.qorpera_read_company_sessions(%L)', pg_temp.clp_company()));
 	perform pg_temp.base_assert(v #> '{day,strangerCan}' = '["The website shows one thing."]' and (select count(*) = 1 and bool_and(live.value @> jsonb_build_object('changes', 1, 'withoutYes', 0, 'yesBy', pg_temp.cis_dana()))
 		from jsonb_array_elements(v #> '{day,live}') as live(value)), '4: and the day counts it once, with the yes: ' || (v -> 'day')::text);
+end $$;
+rollback to savepoint tr_ready;
+
+create temporary table bt_held(step text, took interval);
+create function pg_temp.bt_times(p_step text, p_sql text) returns void language plpgsql as $$
+declare v_from timestamptz := clock_timestamp();
+begin
+	execute p_sql;
+	perform pg_temp.tr_committed();
+	insert into pg_temp.bt_held values (p_step, clock_timestamp() - v_from);
+end $$;
+do $$
+declare v_first public.qorpera_thread_hand_ins; v_thread uuid; v_session uuid; v_change uuid; v_n integer; v_job jsonb; v_told text;
+begin
+	perform pg_temp.tr_two_wait();
+	v_first := pg_temp.tr_hand_in('shop');
+	for v_n in 2 .. 30 loop
+		v_thread := public.qorpera_thread_begins(pg_temp.clp_company(), pg_temp.cis_dana(), 'Dana', 'Goal number ' || v_n || ' is reached.', 'Thread ' || v_n, null);
+		v_session := extensions.gen_random_uuid();
+		v_change := extensions.gen_random_uuid();
+		set local session_replication_role = replica;
+		insert into public.qorpera_surface_sessions select (jsonb_populate_record(own, jsonb_build_object('id', v_session, 'thread_id', v_thread, 'title', 'Piece ' || v_n))).* from public.qorpera_surface_sessions as own where own.id = v_first.session_id;
+		insert into public.qorpera_surface_changes select (jsonb_populate_record(own, jsonb_build_object('id', v_change, 'session_id', v_session, 'head_sha', md5(v_n::text) || '00000000'))).* from public.qorpera_surface_changes as own where own.id = v_first.change_id;
+		insert into public.qorpera_thread_hand_ins select (jsonb_populate_record(v_first, jsonb_build_object('id', extensions.gen_random_uuid(), 'thread_id', v_thread, 'session_id', v_session, 'change_id', v_change, 'title', 'Piece ' || v_n))).*;
+		set local session_replication_role = origin;
+	end loop;
+	for v_n in 2 .. 11 loop
+		perform pg_temp.bt_times('a yes', format('select pg_temp.cis_member(%L, %L)', pg_temp.cis_dana(), format('select public.qorpera_approve_session_all(%L)', (pg_temp.tr_hand_in('shop', v_n)).session_id)));
+		v_job := pg_temp.tr_job('merges');
+		perform pg_temp.bt_times('a landing', format('select public.qorpera_surface_complete_merge(p_job_id => %L, p_status => ''landed'', p_main_before => %L, p_main_after => %L, p_conflict_paths => null, p_lease_token => %L)', v_job ->> 'jobId',
+			md5('main' || v_n - 1) || '00000000', md5('main' || v_n) || '00000000', v_job ->> 'leaseToken'));
+		perform pg_temp.base_assert((pg_temp.tr_hand_in('shop', v_n)).state = 'landed', '5: piece ' || v_n || ' lands: ' || (pg_temp.tr_hand_in('shop', v_n)).state);
+	end loop;
+	for v_n in 2 .. 11 loop
+		perform pg_temp.bt_times('an ending', format('select pg_temp.cis_member(%L, %L)', pg_temp.cis_dana(), format('select public.qorpera_change_thread(%L, ''{"state":"ended"}'')', (pg_temp.tr_thread(v_n)).id)));
+	end loop;
+	for v_n in 12 .. 21 loop
+		perform pg_temp.bt_times('a no', format('select pg_temp.cis_member(%L, %L)', pg_temp.cis_dana(), format('select public.qorpera_discard_surface_session(%L)', (pg_temp.tr_hand_in('shop', v_n)).session_id)));
+	end loop;
+	perform pg_temp.base_assert((select count(*) = 19 from public.qorpera_thread_entries where kind = 'moved' and thread_id in (select id from public.qorpera_threads where number >= 12)), '5: each that waits hears once that the ground moved');
+	select string_agg(format('%s %s ms', step, round(extract(epoch from longest) * 1000)), ', ') into v_told from (select step, max(took) as longest from pg_temp.bt_held group by step order by step) as held;
+	raise notice 'With thirty threads the longest: %', v_told;
+	perform pg_temp.base_assert((select max(took) < interval '1 second' from pg_temp.bt_held), '5: with thirty threads no step holds them for a second: ' || v_told);
 end $$;
 rollback to savepoint tr_ready;
 

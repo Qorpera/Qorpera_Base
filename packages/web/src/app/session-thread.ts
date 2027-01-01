@@ -2,12 +2,23 @@ import type { SurfaceExplorationSet, SurfaceSession, SurfaceSummary } from "@qor
 import type { SessionMade, SessionPageFacts } from "../cloud/session-page.ts";
 import { h } from "../ui/dom.ts";
 import { t } from "../ui/preferences.ts";
+import { type AnswerRefused, answerRefused } from "./answer-refused.ts";
 import type { CompanyController } from "./company.ts";
+import { clockWords } from "./company-words.ts";
 import { thingHash } from "./router.ts";
 import { madeState, othersShown, sentenceWords, sessionState, startedWords } from "./session-words.ts";
 import { isOpenChange, isRunningSession, openExplorations, type SurfacesStore } from "./surfaces-store.ts";
-import { takeBackPress, takeBackRefused, takeBackWhyNot } from "./take-back.ts";
-import type { AskedYes, FoundFalse, MadeView, OpenThread, PressThing, ThreadSource } from "./thread.ts";
+import { takeBackRefused, takeBackState, takesBackNow } from "./take-back.ts";
+import type {
+	AskedYes,
+	CardPicture,
+	CardSide,
+	FoundFalse,
+	MadeView,
+	OpenThread,
+	PressThing,
+	ThreadSource,
+} from "./thread.ts";
 import { fitPage } from "./views/fit-page.ts";
 import { companyNames } from "./views/session-list.ts";
 import { SurfaceDoorStage } from "./views/surface-door.ts";
@@ -19,6 +30,7 @@ const REFRESH_MS = 20_000;
 export interface SessionThreadHost {
 	read(signal: AbortSignal): Promise<SessionPageFacts>;
 	live(surface: SurfaceSummary, shown: (shown: boolean) => void, signal: AbortSignal): HTMLElement | undefined;
+	hasLive(surface: SurfaceSummary): boolean;
 	canWrite(): boolean;
 	takeBack(changeId: string): Promise<void>;
 	moved(sessionId: string): void;
@@ -42,9 +54,10 @@ export class SessionThread implements ThreadSource {
 	#keep = false;
 	#readFor = "";
 	#reading = false;
+	#refused: (AnswerRefused & { readonly key: string }) | undefined;
 	#taking = false;
-	#problem: string | undefined;
-	readonly #neverAlone = new Set<string>();
+	#notTaken: string | undefined;
+	#answered: { readonly yes: boolean; readonly at: string; readonly card: AskedYes } | undefined;
 	#timer: ReturnType<typeof setInterval> | undefined;
 
 	constructor(company: CompanyController, store: SurfacesStore, sessionId: string, host: SessionThreadHost) {
@@ -158,6 +171,10 @@ export class SessionThread implements ThreadSource {
 		const session = this.#session();
 		const drawer = this.#store.state.drawer;
 		if (this.#opened && page && session && drawer?.sessionId !== page.sessionId) {
+			if (this.#answered) {
+				this.#store.openDrawer(page.surfaceId, page.sessionId);
+				return;
+			}
 			this.#keep = true;
 			if (drawer?.explorationId && drawer.explorationId === session.explorationId)
 				this.#host.moved(drawer.sessionId);
@@ -196,10 +213,10 @@ export class SessionThread implements ThreadSource {
 				...(this.#failed ? { problem: t("This conversation could not be read. Trying again.") } : {}),
 			};
 		const sentence = sentenceWords(page, now);
-		const yes = this.#yes(page, session, choice);
+		const yes = this.#receipt(page, now) ?? this.#yes(page, session, choice);
 		const found = this.#found(page);
 		const surface = this.#store.state.surfaces.find((item) => item.id === page.surfaceId);
-		const view = this.#view(page, session, surface);
+		const view = this.#view(page, session, surface, choice !== undefined);
 		return {
 			title,
 			figure,
@@ -218,12 +235,12 @@ export class SessionThread implements ThreadSource {
 							title: page.surfaceTitle,
 							href: thingHash(this.#company.profile.profileId, page.surfaceSlug),
 							...(view ? { view } : {}),
-							...(this.#problem ? { problem: this.#problem } : {}),
+							...(this.#notTaken ? { problem: this.#notTaken } : {}),
 							changes: page.made.map((made) => ({
 								id: made.changeId,
 								title: made.title,
-								says: takeBackWhyNot(made.takeBack) ?? made.says,
-								...this.#takeBack(made, page, surface),
+								says: made.says,
+								...this.#takeBack(made),
 								state: [
 									madeState(made, page, now, this.#host.canWrite()),
 									made.yes && made.yesBy
@@ -243,7 +260,7 @@ export class SessionThread implements ThreadSource {
 				: {
 						nothing: page.work ? t("Nothing yet. What it hands in shows here.") : t("It handed in nothing."),
 					}),
-			...(this.#opened && !session
+			...(this.#opened && !session && !this.#answered
 				? { problem: t("This conversation has ended, and can no longer be opened here.") }
 				: {}),
 		};
@@ -260,8 +277,20 @@ export class SessionThread implements ThreadSource {
 		if (!waiting.length || waiting.some((change) => change.status === "merging")) return undefined;
 		const goesLive = page.goesLive === "after_yes" || page.goesLive === "by_itself";
 		const busy = this.#store.state.busy;
+		const key = session.id;
+		const refusal = this.#refused?.key === key ? this.#refused : undefined;
+		const picture = this.#picture(page, session);
 		return {
-			key: waiting.map((change) => `${change.id}:${change.headSha}`).join(" "),
+			key,
+			...(refusal ? { problem: refusal.says } : {}),
+			...(refusal?.look
+				? {
+						way: {
+							label: t("See what waits for {thing}", { thing: page.surfaceTitle }),
+							href: thingHash(this.#company.profile.profileId, page.surfaceSlug),
+						},
+					}
+				: {}),
 			asks: goesLive ? t("May this go live?") : t("May this be used?"),
 			yes: goesLive ? t("Yes, put it live") : t("Yes, use it"),
 			changes: waiting.map((change) => {
@@ -270,37 +299,147 @@ export class SessionThread implements ThreadSource {
 			}),
 			may: this.#host.canWrite(),
 			tried: this.#tried(page),
+			...(picture ? { picture } : {}),
 			busy: Boolean(busy[`session:${session.id}`] || busy[`discard-session:${session.id}`]),
-			say: (yes) => {
-				const shown = Object.fromEntries(waiting.map((change) => [change.id, change.headSha]));
-				if (yes) void this.#store.approveAll(session.id, { shown });
-				else void this.#store.discardSession(session.id, { shown });
+			say: (yes, no) => void this.#answer(session, waiting, yes, no?.why),
+		};
+	}
+
+	async #answer(
+		session: SurfaceSession,
+		waiting: SurfaceSession["changes"],
+		yes: boolean,
+		why: string | undefined,
+	): Promise<void> {
+		const page = this.#page;
+		const card = page && this.#yes(page, session, undefined);
+		if (!card) return;
+		this.#refused = undefined;
+		const options = {
+			shown: Object.fromEntries(waiting.map((change) => [change.id, change.headSha])),
+			refused: (error: unknown) => {
+				this.#refused = { key: card.key, ...answerRefused(error) };
+			},
+			...(why ? { reason: why } : {}),
+		};
+		this.#answered = { yes, at: new Date().toISOString(), card };
+		const done = yes
+			? await this.#store.approveAll(session.id, options)
+			: await this.#store.discardSession(session.id, options);
+		if (!done) this.#answered = undefined;
+		await this.#refresh();
+		this.#changed();
+	}
+
+	#receipt(page: SessionPageFacts, now: number): AskedYes | undefined {
+		const answered = this.#answered;
+		if (!answered) return undefined;
+		const { card, yes, at } = answered;
+		const { picture: _picture, problem: _problem, ...rest } = card;
+		const surface = this.#store.state.surfaces.find((item) => item.id === page.surfaceId);
+		const made = page.made.filter((item) => item.status === "merged" || item.status === "merging");
+		const live = made.find((item) => item.status === "merged" && item.liveAt);
+		const back = made.length === 1 && live ? this.#takeBack(live) : {};
+		const going = made.length === 1 && live ? takeBackState(live.takeBack) : undefined;
+		const undone = yes && page.made.length > 0 && page.made.every((item) => item.status === "reverted");
+		const time = clockWords(live?.liveAt ?? at, now);
+		const says = !yes
+			? t("Not used")
+			: undone
+				? t("Taken back")
+				: going
+					? going
+					: page.goesLive === null
+						? t("Approved, and in use {time}", { time })
+						: !live
+							? page.goesLive === "after_publish"
+								? t("Approved, not live yet")
+								: t("Approved. It goes live now.")
+							: page.ownHost
+								? t("Sent to the company's own host {time}", { time })
+								: page.seen
+									? t("Live since {time}", { time })
+									: t("On the page since {time}, but the page is not public", { time });
+		return {
+			...rest,
+			...(surface && this.#host.hasLive(surface) && (live || !yes)
+				? { picture: { now: this.#liveSide(surface, `receipt:${live?.liveAt ?? ""}`) } }
+				: {}),
+			receipt: {
+				says,
+				good: yes && !undone && !going,
+				acts: back.act ? [back.act] : [],
+				...(back.note ? { note: back.note } : {}),
+				answered: yes
+					? t("You said yes {time}.", { time: clockWords(at, now) })
+					: t("You said no {time}. It has been told.", { time: clockWords(at, now) }),
 			},
 		};
 	}
 
-	#takeBack(
-		{ changeId, status, liveAt, takeBack }: SessionMade,
-		{ ownHost, goesLive }: SessionPageFacts,
-		surface: SurfaceSummary | undefined,
-	): { readonly act?: PressThing } {
-		const press = takeBackPress(takeBack);
-		if (!press || status !== "merged" || !liveAt || ownHost || goesLive === null) return {};
-		if (surface?.sourceKind !== "code_repo" || this.#neverAlone.has(changeId) || !this.#host.canWrite()) return {};
-		return { act: { ...press, busy: this.#taking, press: () => void this.#takeItBack(changeId) } };
+	#liveSide(surface: SurfaceSummary, key: string): CardSide {
+		return {
+			key,
+			caption: t("{title}, as it is right now", { title: surface.title }),
+			draw: (view, signal) => {
+				const live = this.#host.live(surface, (shown) => view.classList.toggle("is-shown", shown), signal);
+				if (live) view.append(live);
+			},
+		};
+	}
+
+	#picture(page: SessionPageFacts, session: SurfaceSession): CardPicture | undefined {
+		const surface = this.#store.state.surfaces.find((item) => item.id === page.surfaceId);
+		if (!surface || page.goesLive === null) return undefined;
+		const now = this.#host.hasLive(surface) ? { now: this.#liveSide(surface, "now") } : {};
+		const frame = this.#store.workspace(page.surfaceId)?.previewState.primary;
+		const others = frame ? othersShown(session, frame.toggledChangeIds) : undefined;
+		if (frame?.status !== "ready" || others === undefined)
+			return {
+				...now,
+				instead:
+					frame?.status === "failed" && others !== undefined
+						? t("The page itself could not be built.")
+						: t("The page itself is being built, and shows here when it is ready."),
+			};
+		return {
+			...now,
+			next: {
+				key: "next",
+				caption: t("How it will look"),
+				...(others
+					? { note: t("How it will look, together with {count} other changes that wait", { count: others }) }
+					: {}),
+				draw: (view, signal) => {
+					const fit = h("span", { class: "site-picture-page" }, this.#door.el);
+					view.classList.add("is-door", "is-shown");
+					view.append(h("span", { class: "site-picture" }, fit));
+					fitPage(view, fit, signal);
+					this.#door.sync(frame, page.surfaceTitle);
+				},
+				update: () => this.#door.sync(frame, page.surfaceTitle),
+			},
+		};
+	}
+
+	#takeBack({ changeId, takeBack, takesBack }: SessionMade): { readonly act?: PressThing; readonly note?: string } {
+		if (!this.#host.canWrite()) return {};
+		const { press, note } = takesBackNow(takeBack, takesBack, false);
+		return {
+			...(note ? { note } : {}),
+			...(press ? { act: { ...press, busy: this.#taking, press: () => void this.#takeItBack(changeId) } } : {}),
+		};
 	}
 
 	async #takeItBack(changeId: string): Promise<void> {
 		if (this.#taking) return;
 		this.#taking = true;
-		this.#problem = undefined;
+		this.#notTaken = undefined;
 		this.#changed();
 		try {
 			await this.#host.takeBack(changeId);
 		} catch (error) {
-			const { says, neverAlone } = takeBackRefused(error);
-			if (neverAlone) this.#neverAlone.add(changeId);
-			this.#problem = says;
+			this.#notTaken = takeBackRefused(error);
 		}
 		this.#taking = false;
 		await this.#refresh();
@@ -329,8 +468,8 @@ export class SessionThread implements ThreadSource {
 		if (!tried?.current) return { result: t("Nobody has tried it"), saw: [] };
 		return {
 			result: tried.passed
-				? t("A stranger tried it, and it works")
-				: t("A stranger tried it, and it does not work yet"),
+				? t("Another agent tried it as a newcomer would, and it works")
+				: t("Another agent tried it as a newcomer would, and it does not work yet"),
 			saw: saw(tried.saw),
 		};
 	}
@@ -339,6 +478,7 @@ export class SessionThread implements ThreadSource {
 		page: SessionPageFacts,
 		session: SurfaceSession | undefined,
 		surface: SurfaceSummary | undefined,
+		choosing: boolean,
 	): MadeView | undefined {
 		const state = this.#store.state;
 		const last = page.made.find((made) => made.status !== "reverted");
@@ -359,12 +499,12 @@ export class SessionThread implements ThreadSource {
 		}
 		const frame = this.#store.workspace(page.surfaceId)?.previewState.primary;
 		const others = session && frame ? othersShown(session, frame.toggledChangeIds) : undefined;
-		if (frame?.status === "ready" && others !== undefined)
+		if (choosing && frame?.status === "ready" && others !== undefined)
 			return {
 				key: "door",
 				caption: others
-					? t("This version, together with {count} other changes that wait", { count: others })
-					: t("This version, as it will be"),
+					? t("How it will look, together with {count} other changes that wait", { count: others })
+					: t("How it will look"),
 				draw: (view, signal) => {
 					const fit = h("span", { class: "site-picture-page" }, this.#door.el);
 					view.classList.add("is-door", "is-shown");
@@ -374,26 +514,11 @@ export class SessionThread implements ThreadSource {
 				},
 				update: () => this.#door.sync(frame, page.surfaceTitle),
 			};
-		const waits = session?.changes.some(isOpenChange) ?? false;
-		if (!waits && page.seen && last.liveAt)
-			return {
-				key: "live",
-				words,
-				caption: t("{title}, as it is right now", { title: page.surfaceTitle }),
-				draw: (view, signal) => {
-					const live = this.#host.live(surface, (shown) => view.classList.toggle("is-shown", shown), signal);
-					if (live) view.append(live);
-				},
-			};
-		const building = waits && frame && ["composing", "reconciling", "building"].includes(frame.status);
+		if (page.goesLive !== null && this.#host.hasLive(surface))
+			return { ...this.#liveSide(surface, `live:${page.made.find((made) => made.liveAt)?.liveAt ?? ""}`), words };
 		return {
 			key: `words:${last.changeId}:${last.title}:${last.says}`,
 			words,
-			...(building
-				? { caption: t("The page itself is being built, and shows here when it is ready.") }
-				: waits && frame?.status === "failed" && others !== undefined
-					? { caption: t("The page itself could not be built.") }
-					: {}),
 		};
 	}
 }

@@ -662,11 +662,12 @@ export class CloudSurfacesClient {
 		sessionId: string,
 		shown: Readonly<Record<string, string | null>>,
 		yes: boolean,
+		why?: string,
 		signal?: AbortSignal,
 	): Promise<SurfaceSession> {
 		const data = await this.#rpc(
 			"qorpera_answer_shown_work",
-			{ p_session_id: sessionId, p_shown: shown, p_yes: yes },
+			{ p_session_id: sessionId, p_shown: shown, p_yes: yes, ...(why ? { p_why: why } : {}) },
 			signal,
 		);
 		return sessionOf(data);

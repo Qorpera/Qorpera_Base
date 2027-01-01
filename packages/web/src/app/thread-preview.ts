@@ -32,6 +32,10 @@ export class ThreadPreview {
 		void this.#show();
 	}
 
+	get handInId(): string {
+		return this.#handIn.handInId;
+	}
+
 	get shown(): SurfacePreviewFrameState | undefined {
 		const { frame } = this;
 		return frame?.status === "ready" && frame.toggledChangeIds.includes(this.#handIn.changeId ?? "")

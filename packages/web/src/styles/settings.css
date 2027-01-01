@@ -294,10 +294,13 @@
 .connection-provider-picker p { flex-basis: 100%; margin: 0 0 4px; font-size: 12px; color: var(--text-muted); }
 .connection-provider-picker .btn { display: flex; align-items: center; gap: 10px; }
 .connection-provider-picker .connection-logo { width: 20px; height: 20px; }
-.connection-sign-in { grid-column: 2 / -1; display: grid; justify-items: start; gap: 10px; padding-top: 12px; border-top: 1px solid #dededb; }
+.connection-sign-in { grid-column: 2 / -1; display: grid; grid-template-columns: minmax(0, 1fr); justify-items: start; gap: 10px; padding-top: 12px; border-top: 1px solid #dededb; }
 .connection-sign-in p { margin: 0; }
 .connection-sign-in code { font-size: 17px; letter-spacing: .08em; font-weight: 600; user-select: all; }
 .connection-sign-in small { color: #73736f; }
+.connection-code { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; max-width: 100%; }
+.connection-code :is(label, small) { flex-basis: 100%; }
+.connection-code input { min-width: 0; max-width: 100%; }
 .settings-dialog :focus-visible:not(:where(input, textarea)) { outline: 2px solid #5b84c4; outline-offset: 2px; }
 .settings-dialog [hidden] { display: none; }
 @media (hover: none) { .company-person .person-actions { opacity: 1; } }

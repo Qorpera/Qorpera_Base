@@ -16,7 +16,7 @@ import {
 import type { Cloud } from "./client.ts";
 import { each, known, maybe, text, time, words, yes } from "./company-sessions.ts";
 import { boundedInteger, CloudShapeError, cloudRecord, cloudUuid, oneOf, timestamp } from "./parse.ts";
-import { parseTakeBack } from "./take-back.ts";
+import { parseTakeBack, parseTakesBack } from "./take-back.ts";
 
 export const THREADS_SCHEMA = "qorpera.threads/v1";
 export const THREAD_PAGE_SCHEMA = "qorpera.thread/v1";
@@ -47,6 +47,15 @@ export function parseThread(value: unknown): ThreadSummary {
 		state: oneOf(input.state, THREAD_STATES, "thread state"),
 		now: oneOf(input.now, THREAD_NOW, "thread now"),
 		nowWhy: text(input.nowWhy, "thread now"),
+		waits: each(input.waits ?? [], "thread waits", (item) => {
+			const wait = cloudRecord(item, "thread waits");
+			return {
+				handInId: cloudUuid(wait.handInId, "thread waits"),
+				title: words(wait.title, "thread waits"),
+				before: count(wait.before, "thread waits"),
+				since: timestamp(wait.since, "thread waits"),
+			};
+		}),
 		doing: text(input.doing, "thread doing"),
 		round: count(input.round, "thread round"),
 		carries: oneOf(input.carries, THREAD_CARRIES, "thread memory"),
@@ -128,12 +137,22 @@ function parseHandIn(value: unknown): ThreadHandIn {
 		title: words(input.title, "thread result"),
 		summary: spoken(input.summary),
 		says: spoken(input.says),
+		holds: each(input.holds ?? [], "thread result", (item) => {
+			const held = cloudRecord(item, "thread result");
+			return {
+				headSha: text(held.headSha, "thread result"),
+				title: words(held.title, "thread result"),
+				saw: held.saw === null ? null : spoken(held.saw),
+				at: timestamp(held.at, "thread result"),
+			};
+		}),
 		tried: maybe(input.tried, (item) => {
 			const tried = cloudRecord(item, "thread trial");
 			return { worked: yes(tried.worked, "thread trial"), saw: spoken(tried.saw) };
 		}),
 		mayDecide: yes(input.mayDecide, "thread result"),
 		takeBack: parseTakeBack(input.takeBack),
+		takesBack: parseTakesBack(input.takesBack),
 		askedAt: timestamp(input.askedAt, "thread result"),
 		changedAt: timestamp(input.changedAt, "thread result"),
 	};
@@ -181,6 +200,7 @@ export interface ThreadsClient {
 	): Promise<ThreadEntry>;
 	change(threadId: string, change: ThreadChange): Promise<ThreadSummary>;
 	ofThing(surfaceId: string, signal?: AbortSignal): Promise<readonly ThingThread[]>;
+	refuse(handInId: string, mayComeBack: readonly string[], why?: string): Promise<void>;
 }
 
 export function createWebThreads(cloud: Cloud, profileId: string): ThreadsClient {
@@ -215,6 +235,13 @@ export function createWebThreads(cloud: Cloud, profileId: string): ThreadsClient
 			),
 		change: async (threadId, change) =>
 			parseThread(await cloud.rpc("qorpera_change_thread", { p_thread_id: threadId, p_change: change })),
+		refuse: async (handInId, mayComeBack, why) => {
+			await cloud.rpc("qorpera_refuse_hand_in", {
+				p_hand_in_id: handInId,
+				p_may_come_back: mayComeBack,
+				...(why ? { p_reason: why } : {}),
+			});
+		},
 		ofThing: async (surfaceId, signal) =>
 			parseThingThreads(await cloud.rpc("qorpera_read_thing_threads", { p_surface_id: surfaceId }, signal)),
 	};

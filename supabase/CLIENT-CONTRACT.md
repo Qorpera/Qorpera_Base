@@ -1238,6 +1238,24 @@ Off for every company until an operator names it. It shows a number and changes 
   answers the same, reckoned at once; a null share takes it away. Refusals: 42501 (not the caller's login, not an editor,
   or not open here), 22023 (not 0 to 100), 23514 (more than `freePercent`, which is in the error's detail).
 
+### A Claude login that lasts a year (20261001514000)
+
+Off until an operator turns it on. A year-long key is a plan login (`kind: 'plan'`) held another way.
+
+- `qorpera_list_claude_logins(p_profile_id)` adds `yearKeys: true` while new ones can be made, and on such a login
+  `validUntil` and `otherAccount` (its first reading did not fit the login it replaced; true for seven days). `status` is
+  `needs_sign_in` from Claude's first refusal until it answers the key again. `providerAccountEmail` is null for one that
+  replaced no login, and from `otherAccount` on: Claude never says whose it is, so name it by `createdAt`.
+- `qorpera_ask_claude_year_key(p_profile_id, p_login_id, p_follows_login_id default null)` right after
+  `qorpera_begin_native_provider_login` and before the vault is asked for the link: the sign-in then makes a year-long key.
+  `p_follows_login_id` is the caller's login it takes the place of, with its name, chats, routines, share and In use. Ask the
+  member to sign in to the same account. Refusals: 42501 (not open, or not the caller's login), 55000 (the sign-in is over, or
+  named another login before).
+- It has no resets, no usage of a single model and no credits. Reading one that works brings nothing new: its usage follows its
+  work. While its `status` is `needs_sign_in`, `qorpera_begin_claude_login_read` has the vault ask Claude once more, and an
+  answer puts it back to `active`.
+- The notice `claude_login_ends` (`{loginId, account, until}`) comes 30 and 7 days before its end.
+
 ### A member's own Anthropic API key (20260930996000)
 
 Off until a release declares `claudeKeys` beside `claudeEngine`. A key is a Claude login of `kind: 'api_key'`.
@@ -2801,6 +2819,23 @@ member may delete it. A company whose routines stand still cannot write its own 
 - The Co-Founder's facts for the reading are a host call of its run, never a member's:
   `qorpera_describe_company_senses(binding)`.
 
+### Agent threads (20261001524000_agent_threads)
+
+Five calls for signed-in members of the company; the shapes are `ThreadsPage`, `ThreadPage`, `ThreadSummary` and `ThreadEntry` in
+`packages/contracts/src/threads.ts`. Off where the company has no `threads_from`: `on` is false and nothing can be started.
+
+- `qorpera_read_threads(p_profile_id)`, `qorpera_read_thread(p_thread_id, p_before, p_limit)`: everybody who may read the company. `needsYou` counts for the calling member:
+  work that waits for a yes for those who may give one, an open question only for the payer. `nowWhy` is null only when the thread is at work or next in line.
+- `qorpera_start_thread(p_profile_id, p_client_id, p_goal, p_name)`: only the member whose Claude plan pays for the company's own work.
+- `qorpera_write_in_thread(p_thread_id, p_client_id, p_says, p_answers, p_hand_in_id)`: only the payer. The same `p_client_id` again answers the same.
+- `qorpera_change_thread(p_thread_id, p_change)`: the payer changes `name`, `goal`, `carries` and `state`; an owner of the company may pause and end.
+- `qorpera_refuse_hand_in(p_hand_in_id, p_may_come_back, p_reason)`: a no to a hand-in that waits, by whoever may say yes to it. `holds` on a hand-in lists
+  what it holds, each with its `headSha`. Everything is refused except the commits in `p_may_come_back`; that may not be all of them (`22023`). `55000`
+  when it does not wait any more. `qorpera_discard_surface_session` refuses all of it.
+- The yes, publishing and taking back are the calls that exist, with the `sessionId` or `changeId` of the hand-in. A hand-in taken back or
+  refused can be brought back with `qorpera_undo_surface_change`; it waits for a yes again, and is refused (`55000`) while newer work of the thread waits there.
+- A page hears changes on the live topic `threads`. `qorpera_read_company_sessions` lists no hand-ins: a thread at work is one row, and so is a stranger.
+
 ### The company as its sessions (20261001523500_company_as_sessions)
 
 `qorpera_read_company_sessions(p_profile_id uuid) → jsonb` `{schema:"qorpera.company-sessions/v1", at, aim, working, workingElsewhere, waiting, needs, places, plans, checkIn, still, day, made}`.
@@ -3142,7 +3177,7 @@ the workspace, as before.
 - `sentence` is what the session set out to show: `ended` is `proven`, `false`, `owner` or null, and `current` is false when it was shown with another version.
   Found false is an answer, never a failure. `tried` is the last stranger's try, `current` in the same sense.
 
-`qorpera_answer_shown_work(p_session_id uuid, p_shown jsonb, p_yes boolean) → the session` is a yes or a no to exactly what a card showed. `p_shown` is `{changeId: headSha|null}` with
+`qorpera_answer_shown_work(p_session_id uuid, p_shown jsonb, p_yes boolean, p_why text default null) → the session` is a yes or a no to exactly what a card showed. `p_shown` is `{changeId: headSha|null}` with
 every open change of the session. Anything more, less or newer there is refused with `55000` and `details: "changed"`, and nothing is approved or discarded: read again, and show it again.
 It works where a yes publishes by itself too, which a reviewed `approve_all` refuses.
 
@@ -3153,7 +3188,9 @@ and the hand-in `undone`, only once the page outside has been published without 
 `not_by_itself`, `went_together` (it landed in one piece with other changes) or `others_wait` (something else is approved and not live yet, and would go live with it).
 
 `qorpera_read_thing_threads(p_surface_id uuid) → jsonb` (`20261001524200_threads_of_a_thing`) `{schema:"qorpera.thing-threads/v1", threads:[{threadId, sessionIds[]}]}`: the agent threads that
-have handed something in for one thing, the latest first.
+have handed something in for one thing, the latest first. The same migration adds three facts: `holds[]` on a hand-in (`{headSha, title, saw, at}`, everything one yes covers, the oldest first;
+`headSha` and `saw` are null where nobody tried it by itself, and only what has a `headSha` may be named to `qorpera_refuse_hand_in`), `waits[]` on a thread (`{handInId, title, before, since}`)
+and `threadId` on `made[]` of the company's read.
 
 ### Thread interactions (typed cards, bundle v75)
 

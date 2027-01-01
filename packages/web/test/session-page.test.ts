@@ -12,6 +12,7 @@ import { attachThreads, type Threads } from "../src/app/threads.ts";
 import { OldList } from "../src/app/views/old-list.ts";
 import { SessionList } from "../src/app/views/session-list.ts";
 import { ThreadPage } from "../src/app/views/thread-page.ts";
+import { CloudRpcError } from "../src/cloud/client.ts";
 import type { CompanyNeed, CompanySessionsView, CompanyWork } from "../src/cloud/company-sessions.ts";
 import { parseSessionPage, type SessionMade, type SessionPageFacts } from "../src/cloud/session-page.ts";
 import { linkHref } from "../src/ui/dom.ts";
@@ -44,6 +45,7 @@ const made = (changes: Partial<SessionMade> = {}): SessionMade => ({
 	yes: false,
 	yesBy: null,
 	takeBack: null,
+	takesBack: null,
 	...changes,
 });
 const facts = (changes: Partial<SessionPageFacts> = {}): SessionPageFacts => ({
@@ -97,6 +99,7 @@ beforeEach(() => {
 	stubFigureMotion();
 	localStorage.clear();
 	localStorage.setItem("qorpera.web.time-zone", "UTC");
+	Element.prototype.scrollIntoView = vi.fn();
 	vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
 	vi.stubGlobal(
 		"ResizeObserver",
@@ -164,21 +167,21 @@ describe("a session in words", () => {
 			sentenceWords(facts({ sentence: sentence(), ...changes }), NOW)?.result;
 		const tried = { saw: "The cart stayed empty.", passed: false, at: back(22), current: true };
 		expect(result({})).toBe("Nobody has tried it yet");
-		expect(result({ tried })).toBe("A stranger tried it, and it does not work yet, 11:38 AM");
+		expect(result({ tried })).toBe("Another agent tried it as a newcomer would, and it does not work yet, 11:38 AM");
 		expect(result({ tried: { ...tried, current: false } })).toBe(
-			"A stranger tried an earlier version, and it did not work, 11:38 AM",
+			"Another agent tried an earlier version, and it did not work, 11:38 AM",
 		);
 		const proven = sentence({ ended: "proven", at: back(22), current: true });
-		expect(result({ sentence: proven })).toBe("A stranger tried it, and it works, 11:38 AM");
+		expect(result({ sentence: proven })).toBe("Another agent tried it as a newcomer would, and it works, 11:38 AM");
 		expect(result({ sentence: { ...proven, current: false } })).toBe(
-			"A stranger tried an earlier version, and it worked, 11:38 AM",
+			"Another agent tried an earlier version, and it worked, 11:38 AM",
 		);
 	});
 
 	it("calls live only what somebody outside can open", () => {
 		const merged = made({ status: "merged", liveAt: back(20), yes: true });
 		expect(madeState(merged, facts(), NOW, true)).toBe("Live since 11:40 AM");
-		expect(madeState(merged, facts({ seen: false }), NOW, true)).toBe("Published, but not open to the public");
+		expect(madeState(merged, facts({ seen: false }), NOW, true)).toBe("On the page, but the page is not public");
 		expect(madeState(merged, facts({ seen: false, ownHost: true }), NOW, true)).toBe(
 			"Sent to the company's own host 11:40 AM",
 		);
@@ -243,6 +246,7 @@ async function opened(page: SessionPageFacts, space: SurfaceWorkspace, host: Par
 	const calls = {
 		read: vi.fn(async () => now),
 		live: vi.fn(() => document.createElement("span")),
+		hasLive: vi.fn(() => true),
 		moved: vi.fn(),
 		left: vi.fn(),
 		takeBack: vi.fn(async (_change: string) => undefined),
@@ -309,14 +313,27 @@ describe("the session's page", () => {
 					compareFrames: [],
 				},
 			});
-		const first = await opened(facts({ made: [made()] }), built([CHANGES[0], CHANGES[1]]));
-		expect(document.querySelector(".thread-thing-view")!.classList.contains("is-door")).toBe(true);
-		expect(text(".thread-thing-line")).toContain("This version, together with 1 other changes that wait");
-		first.view.dispose();
-		first.view.el.remove();
-		await opened(facts({ made: [made()] }), built([CHANGES[1]]));
-		expect(document.querySelector(".thread-thing-view")!.classList.contains("is-door")).toBe(false);
-		expect(text(".thread-thing-view")).toBe("Parts with a priceA customer sees what a part costs.");
+		const live = { ...workspace([]).surface, siteSlug: "wheelhouse" } as SurfaceWorkspace["surface"];
+		const show = async (toggled: readonly string[]) => {
+			const space = { ...built(toggled), surface: live };
+			const page = facts({ made: [made()], goesLive: "after_yes", seen: true });
+			const { view } = await opened(page, space);
+			const shown = [
+				document.querySelector(".thread-yes .thread-thing-view.is-door") !== null,
+				text(".thread-yes-caption"),
+				document.querySelector(".thread-page-made .is-door"),
+			];
+			view.dispose();
+			view.el.remove();
+			return shown;
+		};
+		expect(await show([CHANGES[0], CHANGES[1]])).toEqual([
+			true,
+			"How it will look, together with 1 other changes that wait",
+			null,
+		]);
+		expect(await show([CHANGES[0]])).toEqual([true, null, null]);
+		expect((await show([CHANGES[1]]))[0]).toBe(false);
 	});
 
 	it("says calmly what was found false, without a word of failure", async () => {
@@ -346,28 +363,65 @@ describe("the session's page", () => {
 		expect(text(".thread-yes-seen")).toBe("Nobody has tried it");
 		button("Yes, put it live")!.click();
 		await vi.advanceTimersByTimeAsync(0);
-		expect(client.answerShownWork).toHaveBeenCalledExactlyOnceWith(SESSION, shownBy(good), true);
+		expect(client.answerShownWork).toHaveBeenCalledExactlyOnceWith(SESSION, shownBy(good), true, undefined);
 	});
 
-	it("takes back what one of its changes put live, and nothing that can not be taken out alone", async () => {
-		const live = made({ status: "merged", liveAt: back(14) });
-		const open = facts({ made: [live], seen: true });
-		const website = { ...workspace([]).surface, sourceKind: "code_repo" } as SurfaceWorkspace["surface"];
-		const space = { ...workspace([session(["merged"], { state: "completed" })]), surface: website };
-		const { calls, to, store } = await opened(open, space);
-		store.store.set({ surfaces: [website] });
-		await vi.advanceTimersByTimeAsync(0);
+	it("says in its own words what a change is built on, and shows the way there", async () => {
+		const good = session(["staged"], { state: "ready" });
+		const { client } = await opened(facts({ made: [made()] }), workspace([good]));
+		const refuse = async (details: string) => {
+			vi.mocked(client.answerShownWork).mockRejectedValue(
+				new CloudRpcError("qorpera_answer_shown_work", { message: "Opening hours", code: "55000", details }, 400),
+			);
+			button("Yes, put it live")!.click();
+			for (let turn = 0; turn < 4; turn++) await vi.advanceTimersByTimeAsync(0);
+			const way = document.querySelector<HTMLAnchorElement>(".thread-yes-way");
+			return [text(".thread-yes-problem"), way ? linkHref(way) : undefined];
+		};
+		expect(await refuse("built_on_waiting")).toEqual([
+			"It is built on something else that still waits: Opening hours. Say yes to that first, and then to this.",
+			`#/c/${profileA.profileId}/thing/${facts().surfaceSlug}`,
+		]);
+		expect(await refuse("built_on_gone")).toEqual([
+			"It is built on something that was not kept: Opening hours. Ask for it to be made again without that.",
+			undefined,
+		]);
+		expect(await refuse("changed")).toEqual([
+			"It has changed since you looked. Look at it again before you answer.",
+			undefined,
+		]);
+	});
+
+	it("takes back what one of its changes put live, and says what stands in the way", async () => {
+		const can = (answer: "yes" | "no", why: string | null = null) => ({ answer, why, with: null });
+		const live = made({ status: "merged", liveAt: back(14), takesBack: can("yes") });
+		const space = workspace([session(["merged"], { state: "completed" })]);
+		const { calls, to } = await opened(facts({ made: [live], seen: true }), space);
 		button("Take it back")!.click();
 		expect(calls.takeBack).not.toHaveBeenCalled();
-		to(facts({ made: [{ ...live, takeBack: { state: "asked", byUserId: userA.id, at: back(0) } }], seen: true }));
+		const under = {
+			takeBack: { state: "asked" as const, byUserId: userA.id, at: back(0) },
+			takesBack: can("no", "under_way"),
+		};
+		to(facts({ made: [{ ...live, ...under }], seen: true }));
 		button("Take it back for everybody?")!.click();
 		for (let turn = 0; turn < 6; turn++) await vi.advanceTimersByTimeAsync(0);
 		expect(calls.takeBack).toHaveBeenCalledExactlyOnceWith(live.changeId);
 		expect(text(".thread-thing li")).toContain("Is being taken back");
 		expect(button("Take it back")).toBeUndefined();
-		to(facts({ made: [live], seen: true, ownHost: true }));
+		to(
+			facts({
+				made: [{ ...live, takeBack: { ...under.takeBack, state: "not_built" }, takesBack: can("no", "not_built") }],
+				seen: true,
+			}),
+		);
 		await vi.advanceTimersByTimeAsync(20_000);
-		expect(button("Take it back")).toBeUndefined();
+		expect(text(".thread-thing-note")).toBe(
+			"The website can not be built without it. It goes off the page once somebody has mended that.",
+		);
+		to(facts({ made: [{ ...live, takesBack: can("no", "own_host") }], seen: true, ownHost: true }));
+		await vi.advanceTimersByTimeAsync(20_000);
+		expect([button("Take it back"), text(".thread-thing-note")]).toEqual([undefined, null]);
 	});
 
 	it("never calls work failed that has a result, and offers no yes the database would refuse", async () => {
@@ -379,15 +433,36 @@ describe("the session's page", () => {
 		expect(document.querySelector(".thread-yes")).toBeNull();
 	});
 
-	it("goes back to the company once the session is discarded, and lets go of it", async () => {
-		const { calls, client, store } = await opened(facts({ made: [made()] }), workspace([session(["staged"])]));
-		expect(store.state.drawer?.sessionId).toBe(SESSION);
-		button("No, discard it")!.click();
-		expect(client.answerShownWork).not.toHaveBeenCalled();
-		button("Discard it for good?")!.click();
-		await vi.advanceTimersByTimeAsync(0);
-		expect(client.answerShownWork).toHaveBeenCalledExactlyOnceWith(SESSION, expect.any(Object), false);
-		expect(calls.left).toHaveBeenCalled();
+	it("becomes the receipt once it is answered, and hears why not", async () => {
+		const no = await opened(facts({ made: [made()] }), workspace([session(["staged"])]));
+		button("No")!.click();
+		expect(no.client.answerShownWork).not.toHaveBeenCalled();
+		document.querySelector<HTMLTextAreaElement>(".thread-no-why")!.value = "Too long";
+		button("Say no to it")!.click();
+		for (let turn = 0; turn < 6; turn++) await vi.advanceTimersByTimeAsync(0);
+		expect(no.client.answerShownWork).toHaveBeenCalledExactlyOnceWith(SESSION, expect.any(Object), false, "Too long");
+		expect(no.calls.left).not.toHaveBeenCalled();
+		expect([text(".thread-yes h3"), text(".thread-yes-told")]).toEqual([
+			"Not used",
+			expect.stringContaining("It has been told."),
+		]);
+		no.view.dispose();
+		no.view.el.remove();
+		const waits = facts({ made: [made()], goesLive: "after_yes", seen: true });
+		const yes = await opened(waits, workspace([session(["staged"])]));
+		yes.to(
+			facts({
+				made: [made({ status: "merged", liveAt: back(0), takesBack: { answer: "yes", why: null, with: null } })],
+				goesLive: "after_yes",
+				seen: true,
+			}),
+		);
+		button("Yes, put it live")!.click();
+		for (let turn = 0; turn < 6; turn++) await vi.advanceTimersByTimeAsync(0);
+		expect(text(".thread-yes h3")).toMatch(/^Live since /);
+		expect(document.querySelector(".thread-yes-state button")?.textContent).toBe("Take it back");
+		expect(text(".thread-yes-told")).toMatch(/^You said yes /);
+		expect(yes.calls.left).not.toHaveBeenCalled();
 	});
 
 	it("shows one of several options as the choice it is, and discards them together", async () => {

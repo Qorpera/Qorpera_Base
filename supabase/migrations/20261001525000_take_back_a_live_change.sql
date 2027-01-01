@@ -6,13 +6,6 @@ do $$ begin
 		raise exception '20261001525000 needs 20261001523500, 20261001523600 and 20261001524000'; end if;
 end $$;
 
-create function public.qorpera_change_undone(p_change public.qorpera_surface_changes)
-returns boolean language sql stable security definer set search_path = '' as $$
-	select p_change.status = 'reverted' or coalesce((select revision.superseded_at is not null or revision.seq > surface.history_cursor_seq
-		from public.qorpera_surface_revisions as revision join public.qorpera_surfaces as surface on surface.id = revision.surface_id
-		where revision.surface_id = p_change.surface_id and p_change.id = any (revision.change_ids) order by revision.created_at desc, revision.seq desc limit 1), false)
-$$;
-
 create function public.qorpera_take_back_job(p_change_id uuid)
 returns public.qorpera_surface_jobs language sql stable security definer set search_path = '' as $$
 	select job from public.qorpera_surface_changes as change join public.qorpera_surface_jobs as job on job.surface_id = change.surface_id and job.kind = 'undo_change'
@@ -20,11 +13,19 @@ returns public.qorpera_surface_jobs language sql stable security definer set sea
 	where change.id = p_change_id order by job.created_at desc, job.id limit 1
 $$;
 
+create function public.qorpera_change_undone(p_change public.qorpera_surface_changes)
+returns boolean language sql stable security definer set search_path = '' as $$
+	select p_change.status = 'reverted' or not exists (select 1 from public.qorpera_take_back_job(p_change.id) as job where job.payload ? 'undoneMain')
+		and coalesce((select revision.superseded_at is not null or revision.seq > surface.history_cursor_seq
+		from public.qorpera_surface_revisions as revision join public.qorpera_surfaces as surface on surface.id = revision.surface_id
+		where revision.surface_id = p_change.surface_id and p_change.id = any (revision.change_ids) order by revision.created_at desc, revision.seq desc limit 1), false)
+$$;
+
 create function public.qorpera_take_back_told(p_change_id uuid)
 returns jsonb language sql stable security definer set search_path = '' as $$
 	select jsonb_build_object('state', case when job.status in ('queued', 'running') then 'asked'
 			when job.payload ? 'takenOutAt' then 'done'
-			when job.payload ? 'undoneMain' then case when surface.publish_status = 'publishing' then 'publishing' else 'not_published' end
+			when job.payload ? 'undoneMain' then case when surface.publish_status = 'publishing' then 'publishing' when job.payload ? 'notBuilt' then 'not_built' else 'not_published' end
 			when job.payload ? 'builtOn' then 'built_on' else 'failed' end,
 		'byUserId', job.requested_by_user_id, 'at', job.created_at)
 	from public.qorpera_take_back_job(p_change_id) as job join public.qorpera_surfaces as surface on surface.id = job.surface_id
@@ -39,7 +40,7 @@ begin
 	select job.* into v_queued from public.qorpera_surface_jobs as job where job.surface_id = p_surface.id and job.kind = 'publish_surface' and job.status = 'queued'
 		and not job.payload ? 'review' order by job.created_at, job.id limit 1 for update;
 	-- WHY: what lands between this and the publish was not asked for here, so a page that waits for a yes is published at exactly this commit.
-	if not p_surface.auto_publish and (v_queued.id is null or v_queued.payload ? 'pinnedHeadSha') and p_main <> '' then
+	if not p_surface.auto_publish and (v_queued.id is null or v_queued.payload ? 'pinnedHeadSha' or v_queued.payload ->> 'reason' = 'runtime_config_changed') and p_main <> '' then
 		v_payload := v_payload || jsonb_build_object('pinnedHeadSha', p_main);
 	end if;
 	if v_queued.id is not null then
@@ -51,12 +52,29 @@ begin
 	return true;
 end $$;
 
-create function public.qorpera_take_back_landed(p_job_id uuid, p_main_after text)
+create function public.qorpera_take_back_leaves_history(p_surface public.qorpera_surfaces, p_change_id uuid)
+returns void language plpgsql security definer set search_path = '' as $$
+declare v_gone public.qorpera_surface_revisions%rowtype; v_later uuid;
+begin
+	select revision.* into v_gone from public.qorpera_surface_revisions as revision where revision.surface_id = p_surface.id and revision.superseded_at is null
+		and p_change_id = any (revision.change_ids) order by revision.seq desc limit 1;
+	if not found then return; end if;
+	-- WHY: a step applies a revision's own change, so one step forward over this one would put it live again while everything says it is taken back.
+	update public.qorpera_surface_revisions set superseded_at = clock_timestamp() where id = v_gone.id;
+	for v_later in select revision.id from public.qorpera_surface_revisions as revision where revision.surface_id = p_surface.id and revision.superseded_at is null
+		and revision.seq > v_gone.seq order by revision.seq loop
+		update public.qorpera_surface_revisions set seq = seq - 1 where id = v_later;
+	end loop;
+	update public.qorpera_surfaces set history_cursor_seq = history_cursor_seq - 1 where id = p_surface.id and history_cursor_seq >= v_gone.seq;
+end $$;
+
+create function public.qorpera_take_back_landed(p_job_id uuid, p_main_before text, p_main_after text)
 returns void language plpgsql security definer set search_path = '' as $$
 declare v_job public.qorpera_surface_jobs%rowtype; v_surface public.qorpera_surfaces%rowtype;
 begin
-	update public.qorpera_surface_jobs set payload = payload || jsonb_build_object('undoneMain', coalesce(p_main_after, '')) where id = p_job_id returning * into v_job;
+	update public.qorpera_surface_jobs set payload = payload || jsonb_build_object('undoneFrom', coalesce(p_main_before, ''), 'undoneMain', coalesce(p_main_after, '')) where id = p_job_id returning * into v_job;
 	select surface.* into v_surface from public.qorpera_surfaces as surface where surface.id = v_job.surface_id for update;
+	perform public.qorpera_take_back_leaves_history(v_surface, (v_job.payload ->> 'changeId')::uuid);
 	perform public.qorpera_take_back_publishes(v_surface, coalesce(p_main_after, ''), v_job.requested_by_user_id);
 end $$;
 
@@ -65,8 +83,6 @@ returns void language plpgsql security definer set search_path = '' as $$
 declare
 	v_pinned constant boolean := nullif(p_publish.payload ->> 'pinnedHeadSha', '') is not null;
 	v_job public.qorpera_surface_jobs%rowtype;
-	v_left public.qorpera_surface_jobs%rowtype;
-	v_surface public.qorpera_surfaces%rowtype;
 	v_until timestamptz;
 begin
 	select max(job.completed_at) into v_until from public.qorpera_surface_jobs as job where job.surface_id = p_publish.surface_id and job.kind = 'undo_change' and job.status = 'completed'
@@ -74,18 +90,89 @@ begin
 	if not v_pinned then v_until := greatest(v_until, coalesce((p_publish.payload ->> 'claimedAt')::timestamptz, p_publish.created_at)); end if;
 	for v_job in select job.* from public.qorpera_surface_jobs as job where job.surface_id = p_publish.surface_id and job.kind = 'undo_change' and job.status = 'completed'
 		and job.payload ? 'undoneMain' and not job.payload ? 'takenOutAt' order by job.completed_at, job.id for update loop
-		if v_job.completed_at > v_until or v_until is null then v_left := v_job; continue; end if;
+		if v_job.completed_at > v_until or v_until is null then continue; end if;
 		update public.qorpera_surface_jobs set payload = payload || jsonb_build_object('takenOutAt', p_at) where id = v_job.id;
 		update public.qorpera_surface_changes set status = 'reverted', resolved_at = p_at where id = (v_job.payload ->> 'changeId')::uuid and status = 'merged';
 		-- WHY: a refresh of the page publishes published_head_sha again, and with the old one it would bring back what was taken out.
 		if v_pinned then update public.qorpera_surfaces set published_head_sha = p_head where id = p_publish.surface_id; end if;
 	end loop;
-	-- WHY: such a refresh may have taken the place of the publish that was queued for this undoing.
-	if v_left.id is not null and p_publish.payload ->> 'reason' = 'runtime_config_changed' and not exists (select 1 from public.qorpera_surface_jobs as job
-		where job.surface_id = p_publish.surface_id and job.kind = 'publish_surface' and job.status = 'queued') then
-		select surface.* into v_surface from public.qorpera_surfaces as surface where surface.id = p_publish.surface_id;
-		perform public.qorpera_take_back_publishes(v_surface, v_left.payload ->> 'undoneMain', v_left.requested_by_user_id);
-	end if;
+end $$;
+
+create function public.qorpera_take_back_not_built()
+returns trigger language plpgsql security definer set search_path = '' as $$
+declare v_job public.qorpera_surface_jobs%rowtype; v_hand_in public.qorpera_thread_hand_ins%rowtype; v_said text := btrim(substr(new.error_detail, strpos(new.error_detail, E'\n') + 1));
+begin
+	for v_job in select job.* from public.qorpera_surface_jobs as job where job.surface_id = new.surface_id and job.kind = 'undo_change' and job.status = 'completed'
+		and job.payload ? 'undoneMain' and not job.payload ? 'takenOutAt' and not job.payload ? 'notBuilt' and job.completed_at <= coalesce((new.payload ->> 'claimedAt')::timestamptz, new.created_at)
+		order by job.completed_at, job.id for update loop
+		update public.qorpera_surface_jobs set payload = payload || jsonb_build_object('notBuilt', left(v_said, 1000)) where id = v_job.id;
+		select hand_in.* into v_hand_in from public.qorpera_thread_hand_ins as hand_in where hand_in.change_id = (v_job.payload ->> 'changeId')::uuid order by hand_in.changed_at desc limit 1;
+		if found then
+			perform public.qorpera_thread_platform_says(v_hand_in.thread_id, 'sent_back', 'A member took "' || v_hand_in.title || '" back. It is out of the code, but the website cannot be built without it, '
+				|| 'so the page outside still has it. Make the website build without it, and hand that in. The build said: ' || left(v_said, 1000), v_hand_in.id, true, true, v_hand_in.title, v_said);
+		end if;
+	end loop;
+	return null;
+end $$;
+create trigger qorpera_surface_jobs_take_back_not_built after update of status on public.qorpera_surface_jobs for each row
+	when (new.kind = 'publish_surface' and new.status = 'failed' and old.status is distinct from 'failed' and new.error_detail ~ '^PREVIEW_BUILD_(FAILED|TOO_LARGE)\M')
+	execute function public.qorpera_take_back_not_built();
+
+-- WHY: null when newer work might be built on the change: it touched the same files, or the way from the change to what is live is not known in full.
+create function public.qorpera_nothing_built_on(p_change public.qorpera_surface_changes, p_live_head text)
+returns boolean language sql stable security definer set search_path = '' as $$
+	with recursive link as materialized (
+		select piece.was, piece.became, bool_or(cardinality(piece.paths) not between 1 and 499 or piece.paths && p_change.affected_paths) as touches
+		from (select change.landed_main_before as was, change.landed_main_after as became, coalesce(change.affected_paths, '{}') as paths
+				from public.qorpera_surface_changes as change where change.surface_id = p_change.surface_id and change.landed_main_before <> change.landed_main_after
+			union all select job.payload ->> 'undoneFrom', job.payload ->> 'undoneMain', coalesce(change.affected_paths, '{}')
+				from public.qorpera_surface_jobs as job join public.qorpera_surface_changes as change on change.id::text = job.payload ->> 'changeId'
+				where job.surface_id = p_change.surface_id and job.kind = 'undo_change' and job.status = 'completed' and job.payload ->> 'undoneFrom' <> job.payload ->> 'undoneMain') as piece
+		group by piece.was, piece.became
+	), walk as (
+		select p_change.landed_main_after as at, coalesce(cardinality(p_change.affected_paths), 0) not between 1 and 499 as touches, 0 as steps
+		union all select link.became, walk.touches or link.touches, walk.steps + 1 from walk join link on link.was = walk.at where walk.at <> p_live_head and not walk.touches and walk.steps < 500
+	)
+	select true from walk where walk.at = p_live_head and (not walk.touches or walk.steps = 0) limit 1
+$$;
+
+create function public.qorpera_one_press_takes_back(p_change_id uuid)
+returns jsonb language plpgsql stable security definer set search_path = '' as $$
+declare
+	v_change public.qorpera_surface_changes%rowtype;
+	v_surface public.qorpera_surfaces%rowtype;
+	v_last public.qorpera_surface_jobs%rowtype;
+	v_told text;
+	v_with text;
+	v_why text;
+begin
+	select change.* into v_change from public.qorpera_surface_changes as change where change.id = p_change_id;
+	select surface.* into v_surface from public.qorpera_surfaces as surface where surface.id = v_change.surface_id;
+	v_last := public.qorpera_take_back_job(p_change_id);
+	v_told := public.qorpera_take_back_told(p_change_id) ->> 'state';
+	select string_agg(change.title, ', ' order by change.seq) into v_with from public.qorpera_surface_changes as change
+	where change.surface_id = v_surface.id and change.id <> v_change.id and change.status = 'merged'
+		and change.landed_main_before = v_change.landed_main_before and change.landed_main_after = v_change.landed_main_after;
+	v_why := case
+		when v_surface.publish_target is distinct from 'qorpera_edge' then 'own_host'
+		when v_surface.status <> 'active' or v_surface.source_kind <> 'code_repo' or v_surface.repository_key is null or v_change.kind <> 'git_range' then 'not_by_itself'
+		when v_change.status <> 'merged' or v_change.published_at is null or v_told = 'done' or public.qorpera_change_undone(v_change) then 'not_live'
+		when v_change.landed_main_before is null or v_change.landed_main_after is null or v_change.landed_main_before = v_change.landed_main_after then 'not_by_itself'
+		when v_with is not null then 'went_together'
+		when v_told in ('asked', 'publishing') then 'under_way'
+		when v_told = 'not_built' then 'not_built'
+		when not v_surface.auto_publish and exists (select 1 from public.qorpera_surface_changes as change
+			where change.surface_id = v_surface.id and change.status = 'merged' and change.published_at is null) then 'others_wait'
+		when v_told = 'built_on' and v_last.payload ->> 'builtOnHead' = v_surface.live_head_sha then 'built_on' end;
+	if v_why is not null then return jsonb_build_object('answer', 'no', 'why', v_why, 'with', left(v_with, 400)); end if;
+	v_why := case
+		when public.qorpera_surface_company_paused(v_surface.profile_id) then 'paused'
+		when v_told = 'not_published' then 'not_published'
+		when public.qorpera_nothing_built_on(v_change, v_surface.live_head_sha) is not true then 'later_work'
+		when public.qorpera_company_coding_at_zero(v_surface.profile_id, clock_timestamp()) and exists (select 1 from public.qorpera_surface_preview_builds as build where build.surface_id = v_surface.id) then 'no_hours'
+		when exists (select 1 from public.qorpera_surface_jobs as job where job.surface_id = v_surface.id and job.status in ('queued', 'running')
+			and job.kind in ('land_change', 'undo_change', 'restore_history', 'publish_surface')) then 'busy' end;
+	return jsonb_build_object('answer', case when v_why is null then 'yes' else 'tries' end, 'why', v_why, 'with', null);
 end $$;
 
 create function public.qorpera_take_back_change(p_change_id uuid)
@@ -93,11 +180,9 @@ returns jsonb language plpgsql security definer set search_path = '' as $$
 declare
 	v_change public.qorpera_surface_changes%rowtype;
 	v_surface public.qorpera_surfaces%rowtype;
-	v_before public.qorpera_surface_jobs%rowtype;
 	v_user uuid;
 	v_told jsonb;
-	v_other text;
-	v_others_wait boolean;
+	v_can jsonb;
 begin
 	select change.* into v_change from public.qorpera_surface_changes as change where change.id = p_change_id;
 	if not found then raise exception 'There is no such change' using errcode = 'P0002'; end if;
@@ -106,27 +191,20 @@ begin
 	select change.* into v_change from public.qorpera_surface_changes as change where change.id = p_change_id;
 	v_told := public.qorpera_take_back_told(p_change_id);
 	if v_told ->> 'state' in ('asked', 'publishing', 'done') then return v_told; end if;
-	v_others_wait := not v_surface.auto_publish and exists (select 1 from public.qorpera_surface_changes as change
-		where change.surface_id = v_surface.id and change.status = 'merged' and change.published_at is null);
-	if v_change.status <> 'merged' or v_change.published_at is null then
-		raise exception 'Only what is live can be taken back this way' using errcode = '55000', detail = 'not_live'; end if;
-	if v_surface.publish_target <> 'qorpera_edge' then
-		raise exception 'This website stands on a host of its own, where every publishing is looked through first' using errcode = '55000', detail = 'own_host'; end if;
-	if v_surface.status <> 'active' or v_surface.source_kind <> 'code_repo' or v_surface.repository_key is null or v_change.kind <> 'git_range'
-		or v_change.landed_main_before is null or v_change.landed_main_after is null or v_change.landed_main_before = v_change.landed_main_after then
-		raise exception 'Qorpera cannot take this one change out by itself' using errcode = '55000', detail = 'not_by_itself'; end if;
-	if v_others_wait then
-		raise exception 'Something else is approved and not live yet, and it would go live with this' using errcode = '55000', detail = 'others_wait'; end if;
+	v_can := public.qorpera_one_press_takes_back(p_change_id);
+	if v_can ->> 'answer' = 'no' then
+		raise exception '%', case v_can ->> 'why'
+			when 'own_host' then 'This website stands on a host of its own, where every publishing is looked through first'
+			when 'not_live' then 'Only what is live can be taken back this way'
+			when 'went_together' then 'It went live in one piece with: ' || (v_can ->> 'with')
+			when 'others_wait' then 'Something else is approved and not live yet, and it would go live with this'
+			when 'built_on' then 'Something newer is built on this'
+			when 'not_built' then 'It is out of the code, but the website cannot be built without it'
+			else 'Qorpera cannot take this one change out by itself' end using errcode = '55000', detail = v_can ->> 'why'; end if;
 	if v_told ->> 'state' = 'not_published' then
-		v_before := public.qorpera_take_back_job(p_change_id);
-		perform public.qorpera_take_back_publishes(v_surface, v_before.payload ->> 'undoneMain', v_user);
+		perform public.qorpera_take_back_publishes(v_surface, (public.qorpera_take_back_job(p_change_id)).payload ->> 'undoneMain', v_user);
 		return public.qorpera_take_back_told(p_change_id);
 	end if;
-	select string_agg(change.title, ', ' order by change.seq) into v_other from public.qorpera_surface_changes as change
-	where change.surface_id = v_surface.id and change.id <> v_change.id and change.status = 'merged'
-		and change.landed_main_before = v_change.landed_main_before and change.landed_main_after = v_change.landed_main_after;
-	if v_other is not null then
-		raise exception 'It went live in one piece with: %', left(v_other, 400) using errcode = '55000', detail = 'went_together'; end if;
 	insert into public.qorpera_surface_jobs(profile_id, surface_id, kind, payload, requested_by_user_id)
 	values (v_change.profile_id, v_surface.id, 'undo_change', jsonb_build_object('takeBack', true, 'changeId', v_change.id,
 		'landedMainBefore', v_change.landed_main_before, 'landedMainAfter', v_change.landed_main_after), v_user);
@@ -183,7 +261,7 @@ $patch$],
 				and surface_id = v_job.surface_id;
 		elsif p_status in ('conflicted', 'failed') then
 $patch$, $patch$			if v_job.payload ? 'takeBack' then
-				perform public.qorpera_take_back_landed(v_job.id, p_main_after);
+				perform public.qorpera_take_back_landed(v_job.id, coalesce(p_main_before, v_surface.live_head_sha), p_main_after);
 			else
 				update public.qorpera_surface_changes
 				set landed_main_before = null, landed_main_after = null
@@ -192,7 +270,7 @@ $patch$, $patch$			if v_job.payload ? 'takeBack' then
 			end if;
 		elsif v_job.payload ? 'takeBack' then
 			if p_status = 'conflicted' then
-				update public.qorpera_surface_jobs set payload = payload || jsonb_build_object('builtOn', to_jsonb(coalesce(p_conflict_paths, '{}'))) where id = v_job.id;
+				update public.qorpera_surface_jobs set payload = payload || jsonb_build_object('builtOn', to_jsonb(coalesce(p_conflict_paths, '{}')), 'builtOnHead', v_surface.live_head_sha) where id = v_job.id;
 			end if;
 		elsif p_status in ('conflicted', 'failed') then
 $patch$],
@@ -201,8 +279,39 @@ $patch$, $patch$	perform public.qorpera_take_backs_out(p_job, coalesce(nullif(bt
 
 	if nullif(p_job.payload ->> 'pinnedHeadSha', '') is not null then
 $patch$],
-	array[$patch$public.qorpera_read_thread(uuid,bigint,integer)$patch$, $patch$'mayDecide', hand_in.state = 'waiting' and v_editor,$patch$, $patch$'mayDecide', hand_in.state = 'waiting' and v_editor, 'takeBack', public.qorpera_take_back_told(hand_in.change_id),$patch$],
-	array[$patch$public.qorpera_read_session_page(uuid)$patch$, $patch$'yesBy', case when public.qorpera_change_has_a_yes(change) then change.approved_by_user_id end)$patch$, $patch$'yesBy', case when public.qorpera_change_has_a_yes(change) then change.approved_by_user_id end, 'takeBack', public.qorpera_take_back_told(change.id))$patch$]];
+	array[$patch$public.qorpera_read_thread(uuid,bigint,integer)$patch$, $patch$'mayDecide', hand_in.state = 'waiting' and v_editor,$patch$, $patch$'mayDecide', hand_in.state = 'waiting' and v_editor, 'takeBack', public.qorpera_take_back_told(hand_in.change_id),
+				'takesBack', case when hand_in.state = 'live' and v_editor then public.qorpera_one_press_takes_back(hand_in.change_id) end,$patch$],
+	array[$patch$public.qorpera_read_session_page(uuid)$patch$, $patch$'yesBy', case when public.qorpera_change_has_a_yes(change) then change.approved_by_user_id end)$patch$, $patch$'yesBy', case when public.qorpera_change_has_a_yes(change) then change.approved_by_user_id end, 'takeBack', public.qorpera_take_back_told(change.id),
+				'takesBack', case when change.status = 'merged' and change.published_at is not null then public.qorpera_one_press_takes_back(change.id) end)$patch$],
+	array[$patch$public.qorpera_surface_claim_pending_jobs_for_lane(integer,text)$patch$, $patch$		select j.id, surf.live_head_sha,
+			case when j.payload ? 'review' then$patch$, $patch$		select j.id, surf.live_head_sha,
+			case when j.payload ->> 'reason' = 'runtime_config_changed' then coalesce(surf.published_head_sha, '') else nullif(j.payload ->> 'pinnedHeadSha', '') end as shown_head_sha,
+			case when j.payload ->> 'reason' = 'runtime_config_changed' then surf.publish_target = 'qorpera_edge' and nullif(btrim(coalesce(surf.published_head_sha, '')), '') is not null
+			when j.payload ? 'review' then$patch$],
+	array[$patch$public.qorpera_surface_claim_pending_jobs_for_lane(integer,text)$patch$, $patch$					'liveHeadSha', coalesce(nullif(j.payload ->> 'pinnedHeadSha', ''), picked.live_head_sha, nullif(j.payload ->> 'liveHeadSha', ''))$patch$,
+		$patch$					'pinnedHeadSha', picked.shown_head_sha,
+					'liveHeadSha', coalesce(picked.shown_head_sha, picked.live_head_sha, nullif(j.payload ->> 'liveHeadSha', ''))$patch$],
+	array[$patch$public.qorpera_surface_claim_pending_jobs_for_lane(integer,text)$patch$, $patch$						when nullif(j.payload ->> 'pinnedHeadSha', '') is not null then '[]'::jsonb$patch$, $patch$						when picked.shown_head_sha is not null then '[]'::jsonb$patch$],
+	array[$patch$public.qorpera_surface_trigger_runtime_refresh(uuid,uuid)$patch$, $patch$			if nullif(v_queued_job.payload ->> 'pinnedHeadSha', '') is not null then
+				update public.qorpera_surface_jobs
+				set
+					payload = jsonb_build_object(
+						'repositoryKey', v_surface.repository_key,
+						'pinnedHeadSha', v_surface.published_head_sha,
+						'reason', 'runtime_config_changed'
+					),
+					requested_by_user_id = coalesce(p_requested_by_user_id, requested_by_user_id),
+					updated_at = v_now
+				where id = v_queued_job.id;
+			else
+				update public.qorpera_surface_jobs
+				set updated_at = v_now
+				where id = v_queued_job.id;
+			end if;
+$patch$, $patch$			update public.qorpera_surface_jobs set updated_at = v_now where id = v_queued_job.id;
+$patch$],
+	array[$patch$public.qorpera_surface_trigger_runtime_refresh(uuid,uuid)$patch$, $patch$					'pinnedHeadSha', v_surface.published_head_sha,
+$patch$, $patch$$patch$]];
 begin
 	for v_i in 1 .. array_length(v_patches, 1) loop
 		v_definition := pg_catalog.pg_get_functiondef(v_patches[v_i][1]::regprocedure);
@@ -214,10 +323,14 @@ end $do$;
 drop function public.qorpera_session_work_undone(uuid, uuid);
 
 revoke all on function public.qorpera_change_undone(public.qorpera_surface_changes), public.qorpera_take_back_job(uuid), public.qorpera_take_back_told(uuid),
-	public.qorpera_take_back_publishes(public.qorpera_surfaces, text, uuid), public.qorpera_take_back_landed(uuid, text),
-	public.qorpera_take_backs_out(public.qorpera_surface_jobs, text, timestamptz),
+	public.qorpera_take_back_publishes(public.qorpera_surfaces, text, uuid), public.qorpera_take_back_leaves_history(public.qorpera_surfaces, uuid),
+	public.qorpera_take_back_landed(uuid, text, text), public.qorpera_take_backs_out(public.qorpera_surface_jobs, text, timestamptz), public.qorpera_take_back_not_built(),
+	public.qorpera_nothing_built_on(public.qorpera_surface_changes, text), public.qorpera_one_press_takes_back(uuid),
 	public.qorpera_take_back_change(uuid) from public, anon, authenticated, service_role, qorpera_secret_broker;
 grant execute on function public.qorpera_take_back_change(uuid) to authenticated;
+comment on function public.qorpera_one_press_takes_back(uuid) is
+	'20261001525000: would one press take this change back at once, now? answer yes; tries, when a press is taken but why says what may stand in its way; or no, with why. '
+	'The reasons of its kind come before not_live, so not_live says that only its being live is missing. The press itself asks this and refuses only on no.';
 comment on function public.qorpera_take_back_change(uuid) is
 	'20261001525000: takes exactly one live change out of the code and off the page outside. Later work stays; where it was built on this change nothing is '
 	'written. Asked again, or by two at once, it is one undoing. The change is reverted only when the page outside has been published without it.';

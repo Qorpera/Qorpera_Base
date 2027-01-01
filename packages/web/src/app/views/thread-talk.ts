@@ -44,7 +44,6 @@ export class ThreadTalk {
 	readonly #question = h("div", { class: "thread-question" });
 	readonly #doing = h("p", { class: "thread-doing", role: "status", hidden: true });
 	readonly #scroll: HTMLElement;
-	readonly #about = h("div", { class: "thread-about", hidden: true });
 	readonly #input = h("textarea", {
 		class: "thread-input",
 		rows: 1,
@@ -57,16 +56,14 @@ export class ThreadTalk {
 	readonly #drawn = new Map<number, Drawn>();
 	readonly #keys = new Map<HTMLElement, string>();
 	readonly #factsOf: (surfaceId: string) => ThingFacts;
-	#aboutResult: { readonly handInId: string; readonly title: string } | undefined;
-	#answers: string | undefined;
-	#seenAsk: string | undefined;
+	#answering = false;
+	#askShown: string | undefined;
+	readonly #answer = h("textarea", { class: "thread-no-why", rows: 2, maxLength: THREAD_LIMITS.wordChars });
 	#opened = false;
 
 	constructor(room: ThreadRoom, factsOf: (surfaceId: string) => ThingFacts) {
 		this.#room = room;
 		this.#factsOf = factsOf;
-		this.#about.id = `thread-about-${room.threadId}`;
-		this.#input.setAttribute("aria-describedby", this.#about.id);
 		this.#scroll = h(
 			"div",
 			{ class: "thread-scroll", tabIndex: -1 },
@@ -81,12 +78,7 @@ export class ThreadTalk {
 				this.#doing,
 			),
 		);
-		this.#form = h(
-			"form",
-			{ class: "thread-write" },
-			this.#about,
-			h("div", { class: "thread-compose" }, this.#input, this.#send),
-		);
+		this.#form = h("form", { class: "thread-write" }, h("div", { class: "thread-compose" }, this.#input, this.#send));
 		this.el = h("div", { class: "thread-talk" }, this.#scroll, this.#form, this.#mayNot);
 		this.#earlier.hidden = true;
 		this.#form.hidden = true;
@@ -104,83 +96,11 @@ export class ThreadTalk {
 			if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
 				event.preventDefault();
 				this.#write();
-			} else if (event.key === "Escape" && !this.#about.hidden) this.#writePlain();
+			}
 		});
 		this.#scroll.addEventListener("scroll", () => {
 			if (this.#opened && this.#scroll.scrollTop < AT_TOP && room.state.earlier === "idle") void this.#readEarlier();
 		});
-	}
-
-	askAbout(result: { readonly handInId: string; readonly title: string }, says?: string): void {
-		this.#aboutResult = result;
-		this.#answers = undefined;
-		if (says && !this.#input.value.trim()) {
-			this.#input.value = says;
-			this.#room.draft = says;
-			this.#fit();
-		}
-		this.update();
-		this.#input.focus();
-	}
-
-	#answer(askId: string): void {
-		this.#aboutResult = undefined;
-		this.#answers = askId;
-		this.update();
-		this.#input.focus();
-	}
-
-	#writePlain(): void {
-		this.#aboutResult = undefined;
-		this.#answers = undefined;
-		this.update();
-		this.#input.focus();
-	}
-
-	// WHY: a question that comes while somebody writes must not turn those words into its answer.
-	#meet(asked: Asked | undefined): void {
-		const askId = asked?.question.askId;
-		if (askId !== this.#seenAsk) {
-			this.#seenAsk = askId;
-			this.#answers = this.#aboutResult || this.#input.value.trim() ? undefined : askId;
-		}
-		const answers = asked && this.#answers === askId ? asked : undefined;
-		const about = this.#aboutResult;
-		this.#about.hidden = !about && !answers;
-		this.#redraw(this.#about, [about, answers?.seq], () => {
-			const words = about
-				? t("About {title}", { title: about.title })
-				: answers
-					? t("Answers: {question}", { question: answers.says.trim().split("\n")[0]! })
-					: undefined;
-			if (!words) return [];
-			return [
-				h("span", { title: words }, words),
-				h(
-					"button",
-					{
-						type: "button",
-						class: "icon-button",
-						"aria-label": about
-							? t("Write about something else")
-							: t("Write something else, and leave the question open"),
-						onclick: () => this.#writePlain(),
-					},
-					icon("close"),
-				),
-			];
-		});
-		const working = this.#room.state.page?.thread.now === "working";
-		this.#input.placeholder = answers
-			? t("Your answer")
-			: about
-				? t("What about it?")
-				: asked
-					? t("Say something. The question stays open.")
-					: working
-						? t("Say something while it works")
-						: t("Say something");
-		this.#input.setAttribute("aria-label", this.#input.placeholder);
 	}
 
 	#fit(): void {
@@ -191,20 +111,28 @@ export class ThreadTalk {
 	#write(): void {
 		const says = this.#input.value.trim();
 		if (!says || !this.#room.state.page?.mayWrite) return;
-		const about = this.#aboutResult;
-		const open = openQuestion(this.#room.state.entries, this.#room.state.sent)?.question.askId;
-		const answers = !about && open !== undefined && this.#answers === open ? open : undefined;
 		this.#input.value = "";
 		this.#room.draft = "";
 		this.#fit();
-		this.#aboutResult = undefined;
-		this.#answers = undefined;
-		this.#room.write(says, {
-			...(about ? { handInId: about.handInId } : {}),
-			...(answers ? { answers } : {}),
-		});
+		this.#room.write(says);
 		this.update();
 		this.#toWhatWasSaid();
+	}
+
+	#says(asked: Asked, says: string): void {
+		this.#answering = false;
+		this.#answer.value = "";
+		this.#room.write(says, { answers: asked.question.askId });
+		this.update();
+		this.#toWhatWasSaid();
+		this.#scroll.focus({ preventScroll: true });
+	}
+
+	#answerHere(answering: boolean): void {
+		this.#answering = answering;
+		this.update();
+		if (answering) this.#answer.focus();
+		else this.#question.querySelector<HTMLElement>("button:last-of-type")?.focus({ preventScroll: true });
 	}
 
 	#toEnd(): void {
@@ -212,7 +140,19 @@ export class ThreadTalk {
 	}
 
 	#toWhatWaits(): void {
-		this.#to(this.#question.firstElementChild ?? this.cards.firstElementChild);
+		this.#to(this.#question.firstElementChild ?? this.cards.querySelector("[data-card]"));
+	}
+
+	toWhatWaits(key?: string): void {
+		this.el.dispatchEvent(new CustomEvent("thread-show", { bubbles: true }));
+		const card = key
+			? [...this.cards.querySelectorAll<HTMLElement>("[data-card]")].find((item) => item.dataset.card === key)
+			: (this.#question.querySelector<HTMLElement>(".thread-ask") ??
+				this.cards.querySelector<HTMLElement>("[data-card]:not(.is-receipt)"));
+		if (!card) return;
+		this.#to(card);
+		card.tabIndex = -1;
+		card.focus({ preventScroll: true });
 	}
 
 	#toWhatWasSaid(): void {
@@ -256,7 +196,17 @@ export class ThreadTalk {
 		this.#drawLog(page, entries, waiting);
 		this.#drawSent(waiting);
 		const asked = openQuestion(entries, sent);
-		this.#meet(asked);
+		const askId = asked?.question.askId;
+		if (askId !== this.#askShown) {
+			this.#askShown = askId;
+			this.#answering = false;
+		}
+		this.#input.placeholder = asked
+			? t("Say something. The question stays open.")
+			: page.thread.now === "working"
+				? t("Say something while it works")
+				: t("Say something");
+		this.#input.setAttribute("aria-label", this.#input.placeholder);
 		this.#drawQuestion(asked, page.mayWrite);
 		const doing = page.thread.now === "working" ? (page.thread.doing ?? t("At work.")) : "";
 		this.#doing.hidden = !doing;
@@ -290,16 +240,20 @@ export class ThreadTalk {
 		);
 		const marks = this.#marks(page, entries);
 		const titles = titlesOf(entries);
+		const asked = new Map(
+			entries.flatMap(({ question, says }) => (question?.answeredBy ? [[question.answeredBy, says]] : [])),
+		);
 		const wanted: HTMLElement[] = [];
 		const kept = new Set<number>();
 		for (const entry of entries) {
 			const look = entryLook(entry, page, answering, titles.get(entry.seq), this.#factsOf);
 			if (look.as === "none") continue;
 			const mark = marks.get(entry.seq) ?? "";
-			const key = JSON.stringify([look, mark]);
+			const question = asked.get(entry.seq);
+			const key = JSON.stringify([look, mark, question]);
 			let drawn = this.#drawn.get(entry.seq);
 			if (drawn?.key !== key) {
-				const el = this.#entry(entry, look, mark);
+				const el = this.#entry(entry, look, mark, question);
 				if (drawn) drawn.el.replaceWith(el);
 				drawn = { el, key };
 				this.#drawn.set(entry.seq, drawn);
@@ -317,7 +271,12 @@ export class ThreadTalk {
 		});
 	}
 
-	#entry(entry: ThreadEntry, look: Exclude<EntryLook, { as: "none" }>, mark: string): HTMLElement {
+	#entry(
+		entry: ThreadEntry,
+		look: Exclude<EntryLook, { as: "none" }>,
+		mark: string,
+		question: string | undefined,
+	): HTMLElement {
 		const time = formatPresentationDate(new Date(entry.at), "time");
 		const seq = { "data-seq": String(entry.seq) };
 		switch (look.as) {
@@ -328,6 +287,7 @@ export class ThreadTalk {
 					"div",
 					{ class: "thread-word", ...seq },
 					h("span", { class: "thread-who" }, look.who),
+					question ? this.#answerTo(question) : null,
 					h("p", { title: time }, look.says),
 					mark ? h("span", { class: "thread-mark" }, mark) : null,
 				);
@@ -347,8 +307,8 @@ export class ThreadTalk {
 							saw: found.saw,
 							looked: found.looked
 								? found.looked.same
-									? t("A stranger looked, and sees the same.")
-									: t("A stranger looked, and does not see it: {saw}", { saw: found.looked.saw })
+									? t("Another agent looked, and sees the same.")
+									: t("Another agent looked, and does not see it: {saw}", { saw: found.looked.saw })
 								: t("Nobody else has looked yet."),
 						})
 					: foundCard({ says: look.says });
@@ -358,12 +318,22 @@ export class ThreadTalk {
 		}
 	}
 
+	#answerTo(question: string): HTMLElement {
+		const first = question.trim().split("\n")[0]!;
+		return h("span", { class: "thread-answers" }, t("Answer to: {question}", { question: first }));
+	}
+
 	#drawSent(sent: readonly SentWord[]): void {
-		this.#redraw(this.#sent, sent, () =>
+		const { page } = this.#room.state;
+		const questions = new Map(
+			this.#room.state.entries.flatMap(({ question, says }) => (question ? [[question.askId, says]] : [])),
+		);
+		this.#redraw(this.#sent, [sent, page?.mayWrite], () =>
 			sent.map((word) =>
 				h(
 					"div",
 					{ class: `thread-word is-${word.state}` },
+					word.answers && questions.has(word.answers) ? this.#answerTo(questions.get(word.answers)!) : null,
 					h("p", null, word.says),
 					h(
 						"span",
@@ -372,7 +342,9 @@ export class ThreadTalk {
 							? t("Sending")
 							: word.state === "waiting"
 								? t("Not sent yet. It is tried again by itself.")
-								: t("Not sent. {why}", { why: word.why ?? "" }),
+								: t("Not sent. {why}", {
+										why: page && !page.mayWrite ? mayNotWriteWords(page) : (word.why ?? ""),
+									}),
 					),
 					word.state === "refused"
 						? h(
@@ -393,14 +365,11 @@ export class ThreadTalk {
 		this.#input.value = [back.says, this.#input.value].filter(Boolean).join("\n\n");
 		this.#room.draft = this.#input.value;
 		this.#fit();
-		const about = this.#room.state.page?.handIns.find((item) => item.handInId === back.handInId);
-		if (about) this.askAbout({ handInId: about.handInId, title: about.title });
-		else if (back.answers && back.answers === this.#seenAsk) this.#answer(back.answers);
-		else this.#writePlain();
+		this.#input.focus();
 	}
 
 	#drawQuestion(asked: Asked | undefined, mayWrite: boolean): void {
-		const answering = asked !== undefined && this.#answers === asked.question.askId;
+		const answering = this.#answering && mayWrite;
 		this.#redraw(this.#question, asked && [asked.seq, asked.says, asked.question.options, mayWrite, answering], () =>
 			asked
 				? [
@@ -408,28 +377,59 @@ export class ThreadTalk {
 							"section",
 							{ class: "thread-ask", "aria-label": t("It asks") },
 							h("div", { class: "thread-ask-text" }, cachedSurfaceMarkdown(asked.says)),
-							asked.question.options.length || (mayWrite && !answering)
-								? h(
+							answering
+								? this.#answerForm(asked)
+								: h(
 										"div",
 										{ class: "thread-ask-options" },
 										asked.question.options.map((option, index) =>
-											button(
-												option,
-												() => {
-													this.#room.write(option, { answers: asked.question.askId });
-													this.#toWhatWasSaid();
-												},
-												{ primary: index === 0, disabled: !mayWrite },
-											),
+											button(option, () => this.#says(asked, option), {
+												primary: index === 0,
+												disabled: !mayWrite,
+											}),
 										),
-										mayWrite && !answering
-											? button(t("Answer in your own words"), () => this.#answer(asked.question.askId))
+										mayWrite
+											? button(t("Answer in your own words"), () => this.#answerHere(true), {
+													primary: asked.question.options.length === 0,
+												})
 											: null,
-									)
-								: null,
+									),
 						),
 					]
 				: [],
+		);
+	}
+
+	#answerForm(asked: Asked): HTMLElement {
+		this.#answer.setAttribute("aria-label", t("Your answer"));
+		const send = () => {
+			const says = this.#answer.value.trim();
+			if (says) this.#says(asked, says);
+			else this.#answer.focus();
+		};
+		this.#answer.onkeydown = (event) => {
+			if (event.key === "Escape") this.#answerHere(false);
+			else if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+				event.preventDefault();
+				send();
+			}
+		};
+		return h(
+			"form",
+			{
+				class: "thread-no",
+				onsubmit: (event: SubmitEvent) => {
+					event.preventDefault();
+					send();
+				},
+			},
+			this.#answer,
+			h(
+				"div",
+				{ class: "thread-ask-options" },
+				h("button", { type: "submit", class: "btn btn-primary" }, t("Send the answer")),
+				button(t("Cancel"), () => this.#answerHere(false)),
+			),
 		);
 	}
 }

@@ -131,6 +131,8 @@ div.session-row:hover { background: none; }
 .company-day-facts > p { flex: 1 1 260px; padding-left: 24px; border-left: 1px solid var(--border-strong); }
 .company-each { margin-top: -8px; color: var(--text-muted); font-size: 13px; }
 .company-each[hidden] { display: none; }
+.company-home a.session-row:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; border-radius: 10px; }
+.company-unseen details > summary { cursor: pointer; }
 .company-unseen { margin-top: 7px; max-width: 62ch; font-size: 12.5px; line-height: 17px; }
 .company-old { color: var(--text-muted); font-size: 13px; }
 .company-old[hidden] { display: none; }

@@ -3062,6 +3062,43 @@ It holds wherever `sentences_by` is set.
 6. The Co-Founder hears the finding and the change in one message, also when the change
    fails.
 
+2027-01-01 amendment: agent threads. Migrations `20261001524000` and `20261001524100`. Off for every
+company until an operator sets `threads_from`. The shapes and the promises of every side are in
+`packages/contracts/src/threads.ts`; where the two differ, that file holds.
+
+1. **A thread is one agent that goes on**: one continuing conversation with a goal, and every thing of the
+   company that has a repository in its hands. It has one coding worker for life. A round is the next turn of
+   that worker. People start a thread, change its goal, pause it and end it. Agents only read and tell.
+2. **It works without a clock.** A round that moved the goal is followed by the next as soon as there is a place.
+   Moved means: something went live, a stranger saw a new sentence come true, a stranger saw that one is false, or
+   somebody outside answered a letter this thread had sent. What an agent says of its own work never counts. Nor does a
+   payment, or a letter nobody had asked for: nobody can say yet whose work brought them, and they would keep every thread
+   going that has nothing left to do. A better sign comes when the company's visitors are counted.
+3. **It stops by itself.** After a round that moved nothing it rests, from ten minutes up to four hours. After three in a row,
+   or three that only found out what is not so, it is taken back and says why, and the second time it ends. Mending
+   counts every second time, what a person asked for never does. Five rounds in a row that broke off take it back too.
+   A plan that ran out, and a round that could not begin, count as neither.
+   **It builds only so far ahead of a yes**: five new things in a repository (`threads_ahead`), counted afresh after a person's
+   yes, no or word. What it adds after that moves nothing. A round that moved nothing while a piece waits for a yes is not
+   held against the thread: it rests, and after three it stands, says what waits and since when, and goes on by itself as soon as
+   somebody has answered. Starting its work over does not begin a new count. Only new things in that repository are at their limit:
+   the thread is told so at the end of such a round, and that other work toward its goal needs no yes.
+   **A no holds for everything a hand-in held**, unless the member says what may come back. The thread is told both, with the commits
+   of what may, and work that still holds a refused part is refused again.
+4. **A person comes first.** A person's words begin a round without waiting for a place, a rest or the nightly care,
+   also in a thread that was taken back: there it may answer, and hands nothing in until a person changes its goal or starts it again.
+   A word starts one round. One that a round left unheard is told again in the rounds that come anyway.
+5. **A hand-in is a change like any other**: recorded, tried by a stranger, and live only on a member's yes, whatever the thing
+   allows. What goes wrong with it, a stranger who could not do it, a build, a clash or a no, is a word in the thread, and the thread mends it.
+   Nothing else is set to work on it, and the Co-Founder is not woken. What a member refused or took back stays so: work that still holds it is refused.
+6. **Its places and its plan** are those of the company's own work. Where threads are on, the check-in and the
+   Co-Founder start no sessions and no missions beside them, and nobody is woken to look for work.
+7. **A first letter** to somebody who has never written to the company needs a member's yes. Each round is told the last eight
+   letters its thread has sent, copies included, also those whose fate nobody knows. Of an older one it knows only what it remembers.
+8. **The night.** Between 01:00 and 05:00 UTC no new round begins for an hour from when the care of a repository is due, or
+   until it is done, because a company that is always at work has no quiet hour otherwise.
+9. **A thread always says what stands in its way** when it does not work. One that only waits, and says nothing, is a fault.
+
 2026-10-01 amendment: a usage limit stops the run (founder decision, Sign in
 with ChatGPT choice 3). When the login paying for a run reaches its usage
 limit, that run fails and the member is told; it never moves to another login.

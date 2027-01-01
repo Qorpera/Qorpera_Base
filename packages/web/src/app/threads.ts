@@ -11,6 +11,7 @@ import { CloudRpcError, describeError } from "../cloud/client.ts";
 import type { RealtimeResource } from "../cloud/realtime.ts";
 import type { ThreadsClient } from "../cloud/threads.ts";
 import { t } from "../ui/preferences.ts";
+import { answerRefused, changedWords } from "./answer-refused.ts";
 import { Store } from "./state.ts";
 import { SteadyRead } from "./steady-read.ts";
 import { isOpenChange } from "./surfaces-store.ts";
@@ -105,10 +106,6 @@ function refusedForGood(error: unknown): boolean {
 	);
 }
 
-function changedWords(): string {
-	return t("It has changed since you looked. Look at it again before you answer.");
-}
-
 export function unseenWords(sent: readonly SentWord[], entries: readonly ThreadEntry[]): readonly SentWord[] {
 	const claimed = new Set<number>();
 	return sent.filter((word) => {
@@ -140,7 +137,6 @@ export class ThreadRoom {
 	readonly #steady: SteadyRead<ThreadPage>;
 	readonly #signal: AbortSignal;
 	readonly #changed: () => void;
-	readonly #neverAlone = new Set<string>();
 	#delivering = false;
 	#timer: ReturnType<typeof setTimeout> | undefined;
 
@@ -357,7 +353,12 @@ export class ThreadRoom {
 		return changedWords();
 	}
 
-	async decide(handIn: ThreadHandIn, yes: boolean, shownHead?: string | null): Promise<string | undefined> {
+	async decide(
+		handIn: ThreadHandIn,
+		yes: boolean,
+		shownHead?: string | null,
+		no?: { readonly why?: string; readonly mayReturn: readonly string[] },
+	): Promise<string | undefined> {
 		const { sessionId, changeId } = handIn;
 		if (!sessionId || !changeId) return t("This can not be answered yet.");
 		try {
@@ -374,13 +375,14 @@ export class ThreadRoom {
 				await this.refresh();
 				return changedWords();
 			}
-			await this.#surfaces.answerShownWork(sessionId, { [changeId]: change.headSha }, yes);
+			if (!yes && no?.mayReturn.length) await this.#client.refuse(handIn.handInId, no.mayReturn, no.why);
+			else await this.#surfaces.answerShownWork(sessionId, { [changeId]: change.headSha }, yes, no?.why);
 			await this.refresh();
 			this.#changed();
 			return undefined;
 		} catch (error) {
 			void this.refresh();
-			return error instanceof CloudRpcError && error.details === "changed" ? changedWords() : describeError(error);
+			return answerRefused(error).says;
 		}
 	}
 
@@ -393,14 +395,8 @@ export class ThreadRoom {
 			return undefined;
 		} catch (error) {
 			void this.refresh();
-			const { says, neverAlone } = takeBackRefused(error);
-			if (neverAlone) this.#neverAlone.add(changeId);
-			return says;
+			return takeBackRefused(error);
 		}
-	}
-
-	canBeAlone({ changeId, takeBack }: ThreadHandIn): boolean {
-		return changeId !== null && takeBack?.state !== "built_on" && !this.#neverAlone.has(changeId);
 	}
 
 	putLive(surfaceId: string): Promise<string | undefined> {
