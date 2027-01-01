@@ -1734,6 +1734,7 @@ describe("what needs a person", () => {
 		with: null,
 		seconds,
 		clean: answer === "yes",
+		saved: false,
 	});
 	const going = (state: NonNullable<ThreadHandIn["takeBack"]>["state"]) => ({
 		state,
@@ -1812,6 +1813,11 @@ describe("what needs a person", () => {
 			null,
 			["Take it back"],
 			["It takes about 3 minutes, because the website is built first. Take it back for everybody?"],
+		]);
+		expect(await row({ ...can("yes"), saved: true })).toEqual([
+			null,
+			["Take it back"],
+			["What has been saved meanwhile does not come back. Take it back for everybody?"],
 		]);
 		expect(await row(can("tries", "time_unknown", null))).toEqual([
 			null,

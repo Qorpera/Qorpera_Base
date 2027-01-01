@@ -28,7 +28,7 @@ export function takesBackNow(
 	agentMends: boolean,
 ): TakesBackNow {
 	if (!takesBack) return { alone: false };
-	const { answer, why, seconds } = takesBack;
+	const { answer, why, seconds, saved } = takesBack;
 	if (answer === "no")
 		switch (why) {
 			case "under_way":
@@ -56,8 +56,12 @@ export function takesBackNow(
 		}),
 		no_hours: t("The company has no computer hours left, so the page outside keeps it for now. Take it back?"),
 	};
+	const asks = sure[why ?? ""] ?? t("Take it back for everybody?");
 	return {
-		press: { label: t("Take it back"), sure: sure[why ?? ""] ?? t("Take it back for everybody?") },
+		press: {
+			label: t("Take it back"),
+			sure: saved ? t("What has been saved meanwhile does not come back. {asks}", { asks }) : asks,
+		},
 		...(takeBack?.state === "failed" ? { note: t("It could not be taken back just now. Press again.") } : {}),
 		alone: true,
 	};
