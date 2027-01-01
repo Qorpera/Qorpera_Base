@@ -137,7 +137,9 @@ all the same, it ends at once. The names, in the run's error and in `journalctl 
 ### A secret that came later
 
 A secret that is saved or granted after the switch is in no thread's shell and in no check of its work until somebody releases it, also when one
-of the same name was released before. The threads are told its name and that this is no fault. A new value of a released secret stays released. These wait, `{}` when there are none:
+of the same name was released before. A new value waits again, and so does a new purpose: until somebody has read it anew, the threads go on
+without that secret, also after a routine change of a key. They are told its name and that this is no fault. These wait, `{}` when there are
+none:
 
 ```sql
 select public.qorpera_threads_secrets_not_released('<company id>');
