@@ -156,6 +156,18 @@ describe("a service that is stopped", () => {
 		expect(JSON.parse(heard)).toEqual({ error: "request rejected", code: "THREAD_CUT_OFF" });
 	});
 
+	it(
+		"says what happened also when the memory takes too long, before the unit is killed",
+		{ timeout: 15_000 },
+		async () => {
+			const { order, heard, closedAfter } = await stopped(true, 12_000);
+			expect(JSON.parse(heard)).toEqual({ error: "request rejected", code: "THREAD_CUT_OFF" });
+			expect(order).toEqual(["the runner hears"]);
+			expect(closedAfter).toBeGreaterThan(8_900);
+			expect(closedAfter).toBeLessThan(9_700);
+		},
+	);
+
 	it("lets go of every other run at once, as it always did", async () => {
 		const { order, heard, closedAfter } = await stopped(false, 150);
 		expect(closedAfter).toBeLessThan(1_000);

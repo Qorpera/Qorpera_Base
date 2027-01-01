@@ -409,7 +409,6 @@ const processes = async (): Promise<number> => Number((await exec("bash", ["-c",
 const KEPT = ["/var/crash", "/var/lib/apport", "/var/lib/systemd/coredump"];
 const kept = async (): Promise<string[]> =>
 	(await exec("sudo", ["bash", "-c", `find ${KEPT.join(" ")} -type f -printf '%p %s %T@\\n' 2>/dev/null; find ${B}/host -name 'core*' -type f 2>/dev/null; true`])).stdout.split("\n").filter(Boolean).sort();
-const crashLog = async (): Promise<string[]> => (await exec("sudo", ["bash", "-c", "cat /var/log/apport.log 2>/dev/null; true"], { maxBuffer: 67_108_864 })).stdout.split("\n").filter(Boolean);
 
 async function everything(): Promise<void> {
 	const first = await plays("a round on the service as built", async function* (prompt) {
@@ -517,7 +516,6 @@ async function everything(): Promise<void> {
 	await onMachine("rm -f /tmp/begun");
 	await session.json(`select pg_temp.cis_member(pg_temp.cis_dana(), ${quoted(`select public.qorpera_write_in_thread('${(await row("select * from pg_temp.tr_thread()")).id}', '${randomUUID()}', 'And the hours.')`)})::text;`);
 	const files = await kept();
-	const logged = (await crashLog()).length;
 	let limits = "";
 	const crashed = await plays("everything in the slot crashes at once, the service, Claude and the mount", async function* () {
 		yield [bash(HANG, "Something long")];
@@ -530,9 +528,8 @@ async function everything(): Promise<void> {
 	});
 	await delay(6_000);
 	const newFiles = (await kept()).filter((file) => !files.includes(file));
-	check("the service runs from where packages lie, and the kernel dumps nothing of it", /^\/usr\/(?!local).* size 1 1 bytes 00000000$/.test(limits), limits);
-	check("nothing of its memory is kept on the disk", newFiles.length === 0, newFiles);
-	for (const line of (await crashLog()).slice(logged)) console.log(`          apport: ${line.slice(0, 200)}`);
+	check("the service runs under the unit's own limits", /^\/usr\/(?!local).* size 1 1 bytes 00000000$/.test(limits), limits);
+	check("a crash keeps nothing on the disk", newFiles.length === 0, newFiles);
 	await breaks(crashed.binding);
 
 	for (const [without, named] of [["coding", "THREAD_HOST_HAS_NO_CODING"], ["box", "THREAD_HOST_HAS_NO_CLAUDE_BOX"]] as const) {
