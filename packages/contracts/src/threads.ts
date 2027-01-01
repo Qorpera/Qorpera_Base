@@ -731,7 +731,7 @@ export const THREAD_PROMISES = {
 		"The parser of qorpera_thread_turn takes memoryKey out of the answer before anything else sees the turn. It goes to the box and nowhere else, least of all into the prompt.",
 		"Every round's prompt, with the memory or without it, says what the thread cares about now, how every hand-in stands, everything in lately and which letters the thread has written, so that nothing depends on the memory being whole.",
 		"qorpera_thread_leaves carries the saved that the box says after close. When close did not come to its end in time, it is false.",
-		"began is false when the round was stopped before Claude started. Nothing of it is in any memory then, and none of its words count as heard.",
+		"began is false when the round was stopped before Claude started. Nothing of it is in any memory then. Such a round is none: it is neither broken off nor moved, none of its words count as heard, and they begin the next one. Where began is missing, it is true.",
 		"The key of a question, of words to another thread and of something found false is made of the round and what is said, not of the call, so that the same thing said again in a round gets its first answer.",
 		"p_heard_to is the highest word Claude has taken in, with every word before it.",
 		"After a stop Claude is interrupted, its memory saved, its process closed, qorpera_thread_leaves called with stopped and the turn submitted, all within stopMs. Nothing is handed in after a stop.",
