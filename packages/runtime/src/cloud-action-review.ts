@@ -2551,7 +2551,7 @@ export class CloudActionReviewGate {
 			if (state.state === "approved") return approved(reviewId);
 			if (state.state === "declined")
 				return denied(
-					`APPROVAL_DECLINED: ${name(state.answeredBy, "The member")} declined this action, so it did not happen. Do not retry it, reword it or reach it another way. Only if the member later asks for it again in a new message here (a card answer does not count), do it once more: repeat the identical call, which will then wait for approval on a card, or, only when you no longer have its exact arguments, make the same action once with what you have now, which is reviewed again.`,
+					`APPROVAL_DECLINED: ${name(state.answeredBy, "The member")} declined this action, so it did not happen. Do not retry it, reword it or reach it another way. Only if the member later asks for it again in a new message here (a card answer does not count), do it once more: repeat the identical call, which will then wait for approval on a card, or, only when you no longer have its exact arguments, make the same action once with what you have now, which is reviewed again.${typeof state.says === "string" ? ` The member did this instead, in their own words: ${JSON.stringify(state.says)}` : ""}`,
 					reviewId,
 				);
 			if (state.state === "used")

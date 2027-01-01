@@ -13,9 +13,12 @@ create table public.qorpera_letter_settings (
 );
 create table public.qorpera_letter_corrections (
 	review_id uuid primary key references public.qorpera_action_reviews(id) on delete cascade,
-	mail_id uuid not null references public.qorpera_company_mail_outbox(id) on delete cascade,
+	mail_id uuid references public.qorpera_company_mail_outbox(id) on delete cascade,
 	by_user_id uuid not null,
-	at timestamptz not null default clock_timestamp()
+	says text not null check (char_length(says) <= 4000),
+	at timestamptz not null default clock_timestamp(),
+	failure_told_at timestamptz,
+	left_at timestamptz
 );
 create index qorpera_letter_corrections_mail on public.qorpera_letter_corrections(mail_id);
 alter table public.qorpera_letter_settings enable row level security;
@@ -68,6 +71,14 @@ returns public.qorpera_action_reviews language sql stable security definer set s
 		and (review.run_id = p_mail.run_id and review.call_id = p_mail.call_id or review.consumed_run_id = p_mail.run_id and review.consumed_at <= p_mail.created_at
 			and lower(btrim(public.qorpera_letter_call(review) ->> 'subject')) = lower(btrim(p_mail.subject)) and public.qorpera_mail_call_recipients(review.action ->> 'arguments') @> p_mail.recipients_to)
 	order by review.consumed_at desc nulls last, review.created_at desc limit 1
+$$;
+
+-- WHY: whoever sent it solves it, and once they have left the company an owner or an admin does, so that no customer waits for a letter nobody sees.
+create function public.qorpera_failed_letter_waits_for(p_correction public.qorpera_letter_corrections, p_user_id uuid)
+returns boolean language sql stable security definer set search_path = '' as $$
+	select p_correction.left_at is null and exists (select 1 from public.qorpera_company_mail_outbox as mail join public.qorpera_profile_members as reader on reader.profile_id = mail.profile_id and reader.user_id = p_user_id
+		where mail.id = p_correction.mail_id and mail.status = 'failed' and mail.body is not null and (reader.user_id = p_correction.by_user_id or reader.role in ('owner', 'admin')
+			and not exists (select 1 from public.qorpera_profile_members as sender where sender.profile_id = mail.profile_id and sender.user_id = p_correction.by_user_id)))
 $$;
 
 create function public.qorpera_letter_why(p_mail public.qorpera_company_mail_outbox)
@@ -126,7 +137,7 @@ begin
 	with run as materialized (
 		select ran.run_id from public.qorpera_thread_runs(v_thread) as ran(run_id) where p_thread_id is not null
 	), mail as materialized (
-		select sent.*, correction.review_id from public.qorpera_company_mail_outbox as sent left join public.qorpera_letter_corrections as correction on correction.mail_id = sent.id
+		select sent.*, correction.review_id, public.qorpera_failed_letter_waits_for(correction, auth.uid()) as retry from public.qorpera_company_mail_outbox as sent left join public.qorpera_letter_corrections as correction on correction.mail_id = sent.id
 		where sent.profile_id = p_profile_id and (sent.status <> 'cancelled' or sent.attempt_count > 0)
 			and case when p_thread_id is not null then sent.run_id in (select run.run_id from run)
 					or exists (select 1 from public.qorpera_action_reviews as review where review.id = correction.review_id and review.run_id in (select run.run_id from run))
@@ -141,7 +152,8 @@ begin
 		select mail.created_at as at, jsonb_build_object('letterId', mail.id, 'state', case mail.status when 'sent' then 'sent' when 'failed' then 'failed' when 'cancelled' then 'failed' else 'sending' end,
 			'at', public.qorpera_thread_time(case when mail.status = 'sent' then coalesce(mail.settled_at, mail.created_at) else mail.created_at end), 'to', to_jsonb(mail.recipients_to), 'cc', to_jsonb(mail.recipients_cc),
 			'bcc', '[]'::jsonb, 'subject', mail.subject, 'text', mail.body, 'cut', false, 'by', coalesce(writer.name, public.qorpera_company_member_name(mail.profile_id, mail.member_user_id), mail.from_name), 'threadId', writer.id,
-			'why', public.qorpera_letter_why(whole.itself), 'answersTo', public.qorpera_letter_received(mail.profile_id, mail.in_reply_to_delivery_id::text), 'mayCorrect', false,
+			'why', public.qorpera_letter_why(whole.itself), 'answersTo', public.qorpera_letter_received(mail.profile_id, coalesce(mail.in_reply_to_delivery_id::text, (select public.qorpera_letter_call(review) ->> 'inReplyTo' from public.qorpera_action_reviews as review where review.id = mail.review_id))),
+			'mayCorrect', false, 'mayRetry', coalesce(mail.retry, false),
 			'answers', public.qorpera_letter_answers(whole.itself), 'answerIn', null) as told
 		from mail join lateral (select item as itself from public.qorpera_company_mail_outbox as item where item.id = mail.id) as whole on true
 		left join lateral (select thread.id, thread.name from public.qorpera_wake_occurrences as wake join public.qorpera_threads as thread on thread.worker_id = wake.source_id
@@ -151,7 +163,7 @@ begin
 			'to', public.qorpera_letter_addresses(asked.call, 'to'), 'cc', public.qorpera_letter_addresses(asked.call, 'cc'), 'bcc', public.qorpera_letter_addresses(asked.call, 'bcc'), 'subject', asked.call ->> 'subject', 'text', asked.call ->> 'text', 'cut', false,
 			'by', coalesce(writer.name, (select staff.display_name from public.qorpera_profile_staff as staff where staff.profile_id = p_profile_id and staff.staff_agent_id = (asked.itself).staff_agent_id), ''), 'threadId', writer.id,
 			'why', public.qorpera_letter_asks(asked.itself), 'answersTo', public.qorpera_letter_received(p_profile_id, asked.call ->> 'inReplyTo'),
-			'mayCorrect', may.answer and public.qorpera_letter_may_be_corrected(asked.call),
+			'mayCorrect', may.answer and public.qorpera_letter_may_be_corrected(asked.call), 'mayRetry', false,
 			'answers', '[]'::jsonb, 'answerIn', case when may.answer then (asked.itself).card_session_id end)
 		from asked left join lateral (select thread.id, thread.name from public.qorpera_wake_occurrences as wake join public.qorpera_threads as thread on thread.worker_id = wake.source_id
 			where wake.source_kind = 'worker-dispatch' and wake.run_id = (asked.itself).run_id limit 1) as writer on true
@@ -162,49 +174,99 @@ begin
 	return jsonb_build_object('schema', 'qorpera.letters/v1', 'letters', v_letters, 'more', v_count > 100, 'askFirst', public.qorpera_letters_asked_first(p_profile_id));
 end $$;
 
+create function public.qorpera_letter_mail(p_review public.qorpera_action_reviews, p_send_id uuid, p_subject text, p_text text)
+returns uuid language sql security definer set search_path = '' as $$
+	select (public.qorpera_send_member_mail(run.environment_id, jsonb_strip_nulls(jsonb_build_object('sendId', p_send_id, 'from', letter.call -> 'from', 'to', letter.call -> 'to', 'cc', letter.call -> 'cc', 'subject', p_subject, 'text', p_text,
+		'replyTo', case when letter.call ->> 'inReplyTo' is not null then jsonb_build_object('kind', 'received', 'id', letter.call ->> 'inReplyTo') end))) ->> 'mailId')::uuid
+	from public.qorpera_execution_runs as run cross join lateral (select public.qorpera_letter_call(p_review) as call) as letter where run.id = p_review.run_id
+$$;
+
+-- WHY: an agent without a thread reads the conversation its card stood in, so the line stands there and starts nothing.
+create function public.qorpera_letter_tells(p_review public.qorpera_action_reviews, p_user_id uuid, p_says text, p_wakes boolean)
+returns void language plpgsql security definer set search_path = '' as $$
+declare v_thread uuid; v_input uuid;
+begin
+	select thread.id into v_thread from public.qorpera_wake_occurrences as wake join public.qorpera_threads as thread on thread.worker_id = wake.source_id
+	where wake.source_kind = 'worker-dispatch' and wake.run_id = p_review.run_id and thread.state <> 'ended' limit 1;
+	if v_thread is not null then
+		perform public.qorpera_threads_held(p_review.profile_id, v_thread);
+		perform public.qorpera_thread_adds(v_thread, jsonb_build_object('kind', 'said', 'from_kind', 'member', 'from_user_id', p_user_id,
+			'from_name', left(coalesce(public.qorpera_company_member_name(p_review.profile_id, p_user_id), 'A member'), 160), 'word', true, 'wakes', p_wakes, 'says', p_says));
+	elsif p_review.card_session_id is not null then
+		insert into public.qorpera_session_inputs(session_id, client_input_id, kind, author_user_id, body, completed_at)
+		select session.id, extensions.gen_random_uuid(), 'user_message', p_user_id, jsonb_build_object('text', p_says), clock_timestamp() from public.qorpera_shared_sessions as session where session.id = p_review.card_session_id and session.status = 'open'
+		returning id into v_input;
+		if v_input is not null then perform public.qorpera_append_admitted_input_events(p_review.card_session_id, array[v_input]); end if;
+	end if;
+end $$;
+
 create function public.qorpera_send_letter_corrected(p_review_id uuid, p_client_input_id uuid, p_subject text, p_text text, p_sponsor_binding_id uuid default null, p_sponsor_version bigint default null)
 returns jsonb language plpgsql security definer set search_path = '' set lock_timeout = '3s' as $$
-declare v_review public.qorpera_action_reviews%rowtype; v_call jsonb; v_environment uuid; v_sent jsonb; v_done public.qorpera_letter_corrections%rowtype; v_thread uuid; v_name text;
+declare v_review public.qorpera_action_reviews%rowtype; v_call jsonb; v_done public.qorpera_letter_corrections%rowtype; v_says text;
 begin
 	select review.* into v_review from public.qorpera_action_reviews as review where review.id = p_review_id and review.tool_name = 'send_mail' and review.decision = 'ask';
 	if auth.uid() is null or not found or public.qorpera_member_role(v_review.profile_id) is null then raise exception 'There is no such letter' using errcode = 'P0002'; end if;
-	select correction.* into v_done from public.qorpera_letter_corrections as correction where correction.review_id = p_review_id;
-	if found then
+	v_call := public.qorpera_letter_call(v_review);
+	if not public.qorpera_letter_may_be_corrected(v_call) then raise exception 'This letter holds something a letter of your own cannot carry' using errcode = '0A000'; end if;
+	v_says := 'I changed your letter to ' || array_to_string(array(select jsonb_array_elements_text(v_call -> 'to')), ', ') || ' and am sending it myself. Do not send yours. These are my words: ' || btrim(p_subject) || E'\n\n' || p_text;
+	if char_length(v_says) > 4000 then v_says := left(v_says, 3900) || E'\n\n[It goes on. All of it stands in the mailbox.]'; end if;
+	insert into public.qorpera_letter_corrections(review_id, by_user_id, says) values (p_review_id, auth.uid(), v_says) on conflict (review_id) do nothing;
+	if not found then
+		select correction.* into v_done from public.qorpera_letter_corrections as correction where correction.review_id = p_review_id;
 		if v_done.by_user_id <> auth.uid() then raise exception 'Somebody else has corrected this letter and sent it' using errcode = '55000'; end if;
 		return jsonb_build_object('mailId', v_done.mail_id);
 	end if;
-	v_call := public.qorpera_letter_call(v_review);
-	select run.environment_id into v_environment from public.qorpera_execution_runs as run where run.id = v_review.run_id;
-	if not public.qorpera_letter_may_be_corrected(v_call) then raise exception 'This letter holds something a letter of your own cannot carry' using errcode = '0A000'; end if;
 	perform public.qorpera_answer_action_review(p_review_id, p_client_input_id, 'deny', null, p_sponsor_binding_id, p_sponsor_version);
-	v_sent := public.qorpera_send_member_mail(v_environment, jsonb_strip_nulls(jsonb_build_object('sendId', p_client_input_id, 'from', v_call -> 'from', 'to', v_call -> 'to', 'cc', v_call -> 'cc', 'subject', p_subject, 'text', p_text,
-		'replyTo', case when v_call ->> 'inReplyTo' is not null then jsonb_build_object('kind', 'received', 'id', v_call ->> 'inReplyTo') end)));
-	insert into public.qorpera_letter_corrections(review_id, mail_id, by_user_id) values (p_review_id, (v_sent ->> 'mailId')::uuid, auth.uid());
-	select thread.id into v_thread from public.qorpera_wake_occurrences as wake join public.qorpera_threads as thread on thread.worker_id = wake.source_id
-	where wake.source_kind = 'worker-dispatch' and wake.run_id = v_review.run_id and thread.state <> 'ended' limit 1;
-	if v_thread is not null then
-		v_name := coalesce(public.qorpera_company_member_name(v_review.profile_id, auth.uid()), 'A member');
-		perform public.qorpera_threads_held(v_review.profile_id, v_thread);
-		perform public.qorpera_thread_adds(v_thread, jsonb_build_object('kind', 'said', 'from_kind', 'member', 'from_user_id', auth.uid(), 'from_name', left(v_name, 160), 'word', true, 'wakes', true,
-			'says', left('I changed your letter to ' || array_to_string(array(select jsonb_array_elements_text(v_call -> 'to')), ', ') || ' and sent it myself. Do not send yours. This is what went out: ' || btrim(p_subject) || E'\n\n' || p_text, 4000)));
-	end if;
-	return jsonb_build_object('mailId', v_sent ->> 'mailId');
+	update public.qorpera_letter_corrections set mail_id = public.qorpera_letter_mail(v_review, p_client_input_id, p_subject, p_text) where review_id = p_review_id returning * into v_done;
+	if exists (select 1 from public.qorpera_wake_occurrences as wake join public.qorpera_threads as thread on thread.worker_id = wake.source_id where wake.source_kind = 'worker-dispatch' and wake.run_id = v_review.run_id) then
+		perform public.qorpera_letter_tells(v_review, auth.uid(), v_says, true); end if;
+	return jsonb_build_object('mailId', v_done.mail_id);
 end $$;
 
-alter table public.qorpera_surface_changes add column refused_by_user_id uuid;
-create function public.qorpera_change_refused_by()
-returns trigger language plpgsql security definer set search_path = '' as $$
+create function public.qorpera_answer_failed_letter(p_mail_id uuid, p_client_input_id uuid, p_again boolean)
+returns jsonb language plpgsql security definer set search_path = '' set lock_timeout = '3s' as $$
+declare v_correction public.qorpera_letter_corrections%rowtype; v_mail public.qorpera_company_mail_outbox%rowtype; v_review public.qorpera_action_reviews%rowtype;
 begin
-	new.refused_by_user_id := case when new.status = 'discarded' then coalesce(new.refused_by_user_id, auth.uid()) end;
-	return new;
+	select mail.* into v_mail from public.qorpera_company_mail_outbox as mail where mail.id = p_mail_id;
+	if auth.uid() is null or not found or p_again is null or p_client_input_id is null or public.qorpera_member_role(v_mail.profile_id) is null then raise exception 'There is no such letter' using errcode = 'P0002'; end if;
+	select sent.* into v_mail from public.qorpera_company_mail_outbox as sent where sent.profile_id = v_mail.profile_id and sent.member_user_id = auth.uid() and sent.member_send_id = p_client_input_id;
+	if found then return jsonb_build_object('mailId', v_mail.id); end if;
+	select correction.* into v_correction from public.qorpera_letter_corrections as correction where correction.mail_id = p_mail_id for update;
+	if not found or not public.qorpera_failed_letter_waits_for(v_correction, auth.uid()) then raise exception 'This letter does not wait for you' using errcode = '55000'; end if;
+	select review.* into strict v_review from public.qorpera_action_reviews as review where review.id = v_correction.review_id;
+	select mail.* into strict v_mail from public.qorpera_company_mail_outbox as mail where mail.id = p_mail_id;
+	if not p_again then
+		update public.qorpera_letter_corrections set left_at = clock_timestamp() where review_id = v_correction.review_id;
+		perform public.qorpera_letter_tells(v_review, auth.uid(), 'My letter to ' || array_to_string(v_mail.recipients_to, ', ') || ' did not reach them, and I leave it at that. They have heard nothing from us.', true);
+		return jsonb_build_object('mailId', p_mail_id);
+	end if;
+	update public.qorpera_letter_corrections set mail_id = public.qorpera_letter_mail(v_review, p_client_input_id, v_mail.subject, v_mail.body), by_user_id = auth.uid(), failure_told_at = null
+	where review_id = v_correction.review_id returning * into v_correction;
+	perform public.qorpera_letter_tells(v_review, auth.uid(), 'I am sending my letter to ' || array_to_string(v_mail.recipients_to, ', ') || ' once more. Do not send yours.', false);
+	return jsonb_build_object('mailId', v_correction.mail_id);
 end $$;
-create trigger qorpera_surface_changes_refused_by before update of status on public.qorpera_surface_changes for each row
-	when (new.status is distinct from old.status) execute function public.qorpera_change_refused_by();
+
+create function public.qorpera_letters_pass(p_at timestamptz)
+returns void language plpgsql security definer set search_path = '' as $$
+declare v_failed record;
+begin
+	for v_failed in select correction.review_id, correction.by_user_id, review as itself, mail.recipients_to from public.qorpera_letter_corrections as correction join public.qorpera_company_mail_outbox as mail on mail.id = correction.mail_id
+		join public.qorpera_action_reviews as review on review.id = correction.review_id where mail.status = 'failed' and correction.failure_told_at is null and correction.left_at is null and mail.settled_at > p_at - interval '7 days' order by mail.settled_at limit 20 loop
+		begin
+			update public.qorpera_letter_corrections set failure_told_at = p_at where review_id = v_failed.review_id;
+			perform public.qorpera_letter_tells(v_failed.itself, v_failed.by_user_id, 'My letter to ' || array_to_string(v_failed.recipients_to, ', ') || ' did not go out, so they have heard nothing from us. Do not write to them yourself: it waits for a member to send it again or to leave it.', true);
+		exception when others then raise warning 'Nobody was told that letter % failed: % (%)', v_failed.review_id, sqlerrm, sqlstate;
+		end;
+	end loop;
+end $$;
+
+alter table public.qorpera_surface_changes add column refused_by_user_id uuid, add column dropped_by_user_id uuid, add column dropped_with text check (dropped_with in ('agent', 'thing'));
 
 create function public.qorpera_change_decided(p_change public.qorpera_surface_changes)
 returns jsonb language sql stable security definer set search_path = '' as $$
 	select case when p_change.status in ('staged', 'conflicted') then null
-		when p_change.status = 'discarded' then jsonb_build_object('how', 'no', 'byUserId', p_change.refused_by_user_id, 'at', public.qorpera_thread_time(p_change.resolved_at))
+		when p_change.status = 'discarded' then jsonb_build_object('how', case when p_change.refused_by_user_id is null then 'dropped' else 'no' end, 'byUserId', coalesce(p_change.refused_by_user_id, p_change.dropped_by_user_id),
+			'at', public.qorpera_thread_time(p_change.resolved_at), 'with', p_change.dropped_with)
 		when public.qorpera_change_has_a_yes(p_change) then jsonb_build_object('how', 'yes', 'byUserId', coalesce(p_change.approved_by_user_id, chosen.by_user_id), 'at', public.qorpera_thread_time(coalesce(pressed.at, p_change.resolved_at)))
 		else jsonb_build_object('how', 'nobody', 'byUserId', null, 'at', null) end
 	from (select) as one
@@ -289,7 +351,28 @@ $patch$, $patch$			(card.told ->> 'count')::integer - letters.waiting, null, nul
 		union all
 		select 'letter', public.qorpera_letter_call(letter) ->> 'subject', array_to_string(public.qorpera_mail_call_recipients(letter.action ->> 'arguments'), ', '), 1, null, null, letter.id, letter.card_session_id, letter.staff_agent_id, letter.created_at
 		from public.qorpera_letters_waiting(p_profile_id) as letter where p_user_id = auth.uid()
+		union all
+		select 'letter_failed', mail.subject, array_to_string(mail.recipients_to, ', '), 1, null, null, mail.id, null, null, mail.settled_at
+		from public.qorpera_letter_corrections as correction join public.qorpera_company_mail_outbox as mail on mail.id = correction.mail_id
+		where mail.profile_id = p_profile_id and mail.status = 'failed' and public.qorpera_failed_letter_waits_for(correction, p_user_id)
 $patch$],
+	array['public.qorpera_answer_action_review(uuid,uuid,text,text,uuid,bigint)', $patch$'answer', jsonb_build_object('answer', p_answer));$patch$,
+		$patch$'answer', jsonb_build_object('answer', p_answer) || coalesce((select jsonb_build_object('note', correction.says) from public.qorpera_letter_corrections as correction where correction.review_id = p_review_id and p_answer = 'deny'), '{}'));$patch$],
+	array['public.qorpera_await_action_review(jsonb,uuid,boolean,boolean)', $patch$'reviewId', v_review.id, 'state', v_state,$patch$,
+		$patch$'reviewId', v_review.id, 'state', v_state, 'says', (select correction.says from public.qorpera_letter_corrections as correction where correction.review_id = v_review.id),$patch$],
+	array['public.qorpera_surface_claim_due_automations(integer)', E'\tperform public.qorpera_threads_pass(v_now);\n', E'\tperform public.qorpera_letters_pass(v_now);\n\tperform public.qorpera_threads_pass(v_now);\n'],
+	array['public.qorpera_thread_drops(public.qorpera_thread_hand_ins,text)', $patch$set status = 'discarded', resolved_at$patch$, $patch$set status = 'discarded', dropped_by_user_id = auth.uid(), dropped_with = 'agent', resolved_at$patch$],
+	array['public.qorpera_surface_remove(uuid,boolean)', E'update public.qorpera_surface_changes\n\tset status = ''discarded'',',
+		E'update public.qorpera_surface_changes\n\tset status = ''discarded'', dropped_by_user_id = auth.uid(), dropped_with = ''thing'','],
+	array['public.qorpera_discard_surface_session(uuid,text,text)', E'update public.qorpera_surface_changes\n\t\tset status = ''discarded'',',
+		E'update public.qorpera_surface_changes\n\t\tset status = ''discarded'', refused_by_user_id = auth.uid(),'],
+	array['public.qorpera_discard_surface_change(uuid,text,text)', E'update public.qorpera_surface_changes\n\tset status = ''discarded'',',
+		E'update public.qorpera_surface_changes\n\tset status = ''discarded'', refused_by_user_id = auth.uid(),'],
+	array['public.qorpera_discard_exploration(uuid,text,text)', E'update public.qorpera_surface_changes\n\t\tset status = ''discarded'',',
+		E'update public.qorpera_surface_changes\n\t\tset status = ''discarded'', refused_by_user_id = auth.uid(),'],
+	array['public.qorpera_discard_surface_option_group(uuid,text,text,text)', E'update public.qorpera_surface_changes ch\n\t\tset status = ''discarded'',',
+		E'update public.qorpera_surface_changes ch\n\t\tset status = ''discarded'', refused_by_user_id = auth.uid(),'],
+	array['public.qorpera_choose_exploration(uuid,uuid)', $patch$discarded_by_exploration = true,$patch$, $patch$discarded_by_exploration = true, refused_by_user_id = auth.uid(),$patch$],
 	array['public.qorpera_company_needs(uuid,uuid,timestamptz)', 'agreement.outside_name, 1, null, null, null, null, null, agreement.opened_at', 'agreement.outside_name, 1, null, null, agreement.id, null, null, agreement.opened_at'],
 	array['public.qorpera_company_made(uuid,timestamptz)', $patch$(select max(change.published_at) from public.qorpera_surface_changes as change where change.surface_id = item.id) as published_at,$patch$,
 		$patch$(select max(change.published_at) from public.qorpera_surface_changes as change where change.surface_id = item.id and change.status = 'merged' and not public.qorpera_change_undone(change)) as published_at,
@@ -319,8 +402,8 @@ declare v_name regprocedure;
 begin
 	for v_name in select procedure.oid::regprocedure from pg_catalog.pg_proc as procedure where procedure.pronamespace = 'public'::regnamespace
 		and procedure.proname in ('qorpera_letters_ask_first', 'qorpera_company_member_name', 'qorpera_letters_asked_first', 'qorpera_set_letters_ask_first', 'qorpera_letter_received', 'qorpera_letter_may_be_corrected',
-			'qorpera_letter_review', 'qorpera_letter_why', 'qorpera_letter_asks', 'qorpera_send_letter_corrected', 'qorpera_change_refused_by', 'qorpera_change_decided', 'qorpera_surface_published_at', 'qorpera_read_thing_history', 'qorpera_correct_standing_word') loop
+			'qorpera_letter_review', 'qorpera_letter_why', 'qorpera_letter_asks', 'qorpera_send_letter_corrected', 'qorpera_failed_letter_waits_for', 'qorpera_letter_mail', 'qorpera_letter_tells', 'qorpera_answer_failed_letter', 'qorpera_letters_pass', 'qorpera_change_decided', 'qorpera_surface_published_at', 'qorpera_read_thing_history', 'qorpera_correct_standing_word') loop
 		execute format('revoke all on function %s from public, anon, authenticated, service_role, qorpera_secret_broker', v_name);
-		if v_name::text ~ '^(qorpera_|public\.qorpera_)(set_letters_ask_first|send_letter_corrected|read_thing_history|correct_standing_word)\(' then execute format('grant execute on function %s to authenticated', v_name); end if;
+		if v_name::text ~ '^(qorpera_|public\.qorpera_)(set_letters_ask_first|send_letter_corrected|answer_failed_letter|read_thing_history|correct_standing_word)\(' then execute format('grant execute on function %s to authenticated', v_name); end if;
 	end loop;
 end $$;

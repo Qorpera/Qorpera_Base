@@ -6,6 +6,7 @@ import { type AnswerRefused, answerRefused } from "./answer-refused.ts";
 import { Answering } from "./answering.ts";
 import type { CompanyController } from "./company.ts";
 import { clockWords } from "./company-words.ts";
+import { decidedWords } from "./decided-words.ts";
 import { thingHash } from "./router.ts";
 import { madeState, othersShown, sentenceWords, sessionState, startedWords } from "./session-words.ts";
 import { isOpenChange, isRunningSession, openExplorations, type SurfacesStore } from "./surfaces-store.ts";
@@ -248,17 +249,8 @@ export class SessionThread implements ThreadSource {
 								id: made.changeId,
 								title: made.title,
 								says: made.says,
-								...this.#takeBack(made),
-								state: [
-									madeState(made, page, now, this.#host.canWrite()),
-									made.yes && made.yesBy
-										? made.yesBy === names.me
-											? t("you said yes")
-											: t("{name} said yes", { name: names.member(made.yesBy) })
-										: "",
-								]
-									.filter(Boolean)
-									.join(", "),
+								...this.#whatCameOfIt(made),
+								state: madeState(made, page, now, this.#host.canWrite()),
 							})),
 						},
 					]
@@ -446,6 +438,13 @@ export class SessionThread implements ThreadSource {
 				update: () => this.#door.sync(frame, page.surfaceTitle),
 			},
 		};
+	}
+
+	#whatCameOfIt(made: SessionMade): { readonly act?: PressThing; readonly note?: string } {
+		const { act, note } = this.#takeBack(made);
+		const who = made.decided ? decidedWords(made.decided, companyNames(this.#company), Date.now()) : "";
+		const said = [note, who].filter(Boolean).join(" ");
+		return { ...(act ? { act } : {}), ...(said ? { note: said } : {}) };
 	}
 
 	#takeBack({ changeId, takeBack, takesBack }: SessionMade): { readonly act?: PressThing; readonly note?: string } {

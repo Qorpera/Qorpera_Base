@@ -1529,6 +1529,7 @@ describe("what needs a person", () => {
 			why: null,
 			answersTo: null,
 			mayCorrect: false,
+			mayRetry: false,
 			cut: false,
 			bcc: [],
 		};
@@ -1541,6 +1542,7 @@ describe("what needs a person", () => {
 			why: null,
 			answersTo: null,
 			mayCorrect: false,
+			mayRetry: false,
 			cut: false,
 			subject: "",
 		};
@@ -1616,6 +1618,7 @@ describe("what needs a person", () => {
 			why: null,
 			answersTo: null,
 			mayCorrect: false,
+			mayRetry: false,
 		};
 		await opened(page({ handIns: [] }), { letters: [waits] });
 		expect(all(".letter-body button")).toEqual([]);
@@ -1670,6 +1673,7 @@ describe("what needs a person", () => {
 			why: null,
 			answersTo: null,
 			mayCorrect: false,
+			mayRetry: false,
 			cut: false,
 			bcc: [],
 		};

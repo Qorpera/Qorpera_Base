@@ -12,6 +12,7 @@ export interface LettersPageHost {
 	answerAt(sessionId: string): string;
 	answer(letter: Letter, yes: boolean): Promise<string | undefined>;
 	correct(letter: Letter, sendId: string, subject: string, text: string): Promise<string | undefined>;
+	retry(letter: Letter, sendId: string, again: boolean): Promise<string | undefined>;
 	askFirst(on: boolean): Promise<LettersAskedFirst>;
 	mine(name: string): boolean;
 	mailbox(): string | undefined;
@@ -117,19 +118,20 @@ export class LettersPage {
 		const { view, failed } = this.#read.state;
 		const now = Date.now();
 		const letters = view?.letters ?? [];
-		const waits = letters.filter((letter) => letter.state === "waits");
-		const rest = letters.filter((letter) => letter.state !== "waits");
+		const waits = letters.filter((letter) => letter.state === "waits" || letter.mayRetry);
+		const rest = letters.filter((letter) => !waits.includes(letter));
 		const options: LetterOptions = {
 			by: true,
 			answerAt: this.#host.answerAt,
 			mine: this.#host.mine,
 			answer: (letter, yes) => this.#after(this.#host.answer(letter, yes)),
+			retry: (letter, sendId, again) => this.#after(this.#host.retry(letter, sendId, again)),
 			correct: (letter, sendId, subject, text) => this.#after(this.#host.correct(letter, sendId, subject, text)),
 		};
 		this.#waiting.update(waits, now, options);
 		this.#rest.update(rest, now, options);
 		this.#waits.hidden = waits.length === 0 && this.#waiting.el.childElementCount === 0;
-		this.#waitsTitle.textContent = t("Waits for a yes");
+		this.#waitsTitle.textContent = t("Needs you");
 		const went = rest.filter((letter) => letter.state === "sent").length;
 		this.#sentTitle.textContent =
 			went === 1 ? t("1 went out in the last 30 days") : t("{count} went out in the last 30 days", { count: went });
@@ -184,7 +186,9 @@ export class LettersPage {
 							"p",
 							null,
 							first.on
-								? t("Every letter of an agent waits for an owner or an admin.")
+								? t(
+										"Every letter of an agent waits for an owner or an admin. Letters that are on their way already still go out. So does unsubscribing from a mailing list.",
+									)
 								: t(
 										"An agent answers by itself those who wrote first, and asks before it writes to somebody new.",
 									),

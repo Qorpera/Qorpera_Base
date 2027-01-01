@@ -1,5 +1,5 @@
 import { type Cloud, CloudRpcError, connectionLost, describeError } from "../cloud/client.ts";
-import { type Letter, sendLetterCorrected } from "../cloud/letters.ts";
+import { answerFailedLetter, type Letter, sendLetterCorrected } from "../cloud/letters.ts";
 import { t } from "../ui/preferences.ts";
 import { type CompanyController, needsModelAccount } from "./company.ts";
 import { CompanyMail } from "./company-mail.ts";
@@ -32,5 +32,23 @@ export async function correctLetter(
 		if (error instanceof CloudRpcError && error.code === "54000")
 			return t("The company has sent as many letters as it may for now. Your words still stand here.");
 		return t("It was not sent. Your words still stand here. Try again shortly.");
+	}
+}
+
+export async function retryLetter(
+	cloud: Cloud,
+	{ letterId }: Letter,
+	sendId: string,
+	again: boolean,
+): Promise<string | undefined> {
+	try {
+		await answerFailedLetter(cloud, letterId, sendId, again);
+		return undefined;
+	} catch (error) {
+		if (connectionLost(error)) return describeError(error);
+		if (error instanceof CloudRpcError && error.code === "55000") return t("It no longer waits.");
+		if (error instanceof CloudRpcError && error.code === "54000")
+			return t("The company has sent as many letters as it may for now.");
+		return t("It did not work. Try again shortly.");
 	}
 }

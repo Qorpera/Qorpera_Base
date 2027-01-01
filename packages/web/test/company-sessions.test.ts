@@ -2,6 +2,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CompanyController } from "../src/app/company.ts";
+import { attachAgreements, type CompanyAgreements } from "../src/app/company-agreements.ts";
 import { attachCompanySessions, CompanySessions } from "../src/app/company-sessions.ts";
 import {
 	type CompanyNames,
@@ -15,6 +16,7 @@ import {
 	undoneLine,
 	workLine,
 } from "../src/app/company-words.ts";
+import { decidedWords } from "../src/app/decided-words.ts";
 import { lettersHash } from "../src/app/router.ts";
 import { attachSurfaces } from "../src/app/surfaces-store.ts";
 import { attachThreads, type Threads } from "../src/app/threads.ts";
@@ -31,6 +33,7 @@ import {
 	parseCompanySessions,
 	readCompanySessions,
 } from "../src/cloud/company-sessions.ts";
+import type { Decided } from "../src/cloud/decided.ts";
 import { linkHref } from "../src/ui/dom.ts";
 import { fixture, id, profileA, staff, stubFigureMotion, team, userA } from "./fixtures.ts";
 import { storeWith } from "./surface-fixtures.ts";
@@ -675,6 +678,51 @@ describe("the company's page", () => {
 		);
 		const words = [...document.querySelectorAll(".company-thing-decided")].map((item) => item.textContent);
 		expect(words).toEqual([expect.stringMatching(/^You said yes .+\.$/), "Who decided, we do not know."]);
+	});
+
+	it("names a letter of one's own that did not arrive", () => {
+		const names = { me: userA.id, agent: () => "An agent", member: () => "Anna" };
+		const failed = need({
+			kind: "letter_failed",
+			title: "Your bike",
+			what: "ole@example.invalid",
+			sessionId: id(903),
+		});
+		expect([needName(failed, names), needLine(failed)]).toEqual([
+			"Your letter to ole@example.invalid did not arrive",
+			"Your bike",
+		]);
+	});
+
+	it("says what fell because somebody ended the agent, and never calls that a no", () => {
+		const names = { me: userA.id, agent: () => "An agent", member: () => "Kim" };
+		const at = back(5);
+		const said = (decided: Decided) => decidedWords(decided, names, NOW);
+		expect(said({ how: "dropped", byUserId: id(70), at, with: "agent" })).toMatch(
+			/^Dropped .+, when Kim ended the agent\.$/,
+		);
+		expect(said({ how: "dropped", byUserId: userA.id, at, with: "thing" })).toMatch(
+			/, when you put the whole thing away\.$/,
+		);
+		expect(said({ how: "dropped", byUserId: null, at, with: undefined })).toMatch(
+			/Whether somebody said no, we do not know\.$/,
+		);
+		expect(said({ how: "no", byUserId: id(70), at })).toMatch(/^Kim said no .+\.$/);
+	});
+
+	it("drops an agreement from what waits as soon as it is answered", async () => {
+		const { company } = await opened(view());
+		const agreement = { agreementId: id(990), needsYou: false };
+		attachAgreements(company, {
+			state: { view: { standing: [agreement], past: [] } },
+		} as unknown as CompanyAgreements);
+		const list = new SessionList(company, vi.fn());
+		const waits = (sessionId: string) =>
+			need({ kind: "agreement", title: "Look at the kitchen", sessionId, surfaceSlug: null });
+		list.update(view({ needs: [waits(id(990))] }), NOW);
+		expect(list.el.textContent).not.toContain("Look at the kitchen");
+		list.update(view({ needs: [waits(id(991))] }), NOW);
+		expect(list.el.textContent).toContain("Look at the kitchen");
 	});
 
 	it("leads from a letter that waits to that letter, and names whom it is for", () => {

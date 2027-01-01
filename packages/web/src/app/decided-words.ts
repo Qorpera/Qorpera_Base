@@ -8,6 +8,14 @@ export function decidedWords(decided: Decided | null, names: CompanyNames, now: 
 	const time = at ? clockWords(at, now) : "";
 	if (how === "nobody") return t("Nobody said yes: it went live by itself.");
 	const you = byUserId !== null && byUserId === names.me;
+	if (how === "dropped") {
+		if (!byUserId || !decided.with)
+			return t("It was dropped {time}. Whether somebody said no, we do not know.", { time });
+		const name = you ? t("you") : names.member(byUserId);
+		return decided.with === "agent"
+			? t("Dropped {time}, when {name} ended the agent.", { time, name })
+			: t("Dropped {time}, when {name} put the whole thing away.", { time, name });
+	}
 	if (how === "yes") {
 		if (!byUserId)
 			return time

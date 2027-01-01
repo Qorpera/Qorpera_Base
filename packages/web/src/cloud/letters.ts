@@ -66,6 +66,7 @@ export interface Letter {
 	readonly why: LetterWhy | null;
 	readonly answersTo: LetterReceived | null;
 	readonly mayCorrect: boolean;
+	readonly mayRetry: boolean;
 }
 
 export interface Letters {
@@ -124,6 +125,7 @@ export function parseLetters(value: unknown): Letters {
 					};
 				}),
 				mayCorrect: letter.mayCorrect === true,
+				mayRetry: letter.mayRetry === true,
 			};
 		}),
 		more: yes(input.more, "letters"),
@@ -168,4 +170,13 @@ export async function sendLetterCorrected(
 		p_subject: subject,
 		p_text: body,
 	});
+}
+
+export async function answerFailedLetter(
+	cloud: Cloud,
+	letterId: string,
+	sendId: string,
+	again: boolean,
+): Promise<void> {
+	await cloud.rpc("qorpera_answer_failed_letter", { p_mail_id: letterId, p_client_input_id: sendId, p_again: again });
 }

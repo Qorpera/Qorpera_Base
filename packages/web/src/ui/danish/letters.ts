@@ -1,10 +1,7 @@
 export const LETTERS: Readonly<Record<string, string>> = {
-	"Waits for a yes": "Venter på et ja",
 	"1 went out in the last 30 days": "1 sendt de sidste 30 dage",
 	"{count} went out in the last 30 days": "{count} sendt de sidste 30 dage",
 	"Ask me before every letter": "Spørg mig før hvert brev",
-	"Every letter of an agent waits for an owner or an admin.":
-		"Hvert brev fra en agent venter på en ejer eller en administrator.",
 	"An agent answers by itself those who wrote first, and asks before it writes to somebody new.":
 		"En agent svarer selv dem, der skrev først, og spørger, før den skriver til nogen nye.",
 	"{name} switched it on {time}.": "{name} slog det til {time}.",
@@ -36,9 +33,6 @@ export const LETTERS: Readonly<Record<string, string>> = {
 	"Somebody said yes {time}. Who, we do not know.": "Nogen sagde ja {time}. Hvem, ved vi ikke.",
 	"Somebody said no {time}. Who, we do not know.": "Nogen sagde nej {time}. Hvem, ved vi ikke.",
 	"The letter": "Brevet",
-	"You changed it and sent it yourself.": "Du rettede det og sendte det selv.",
-	"It goes out in your own name, and without the line that an AI agent wrote it. The agent is told what went out instead.":
-		"Det går ud i dit eget navn og uden linjen om, at en AI-agent har skrevet det. Agenten får at vide, hvad der gik ud i stedet.",
 	"Send it as mine": "Send det som mit",
 	"Change it first": "Ret det først",
 	"It answers what {name} wrote {time}": "Det svarer på det, {name} skrev {time}",
@@ -131,6 +125,23 @@ export const LETTERS: Readonly<Record<string, string>> = {
 		"{name} er ændret. Jeres agenter får ikke den nye, før Qorpera har set på den.",
 	"Your agents don't get {name} yet. Qorpera looks at each new key first.":
 		"Jeres agenter får ikke {name} endnu. Qorpera ser på hver ny nøgle først.",
-	"It goes out in your own name, and without the line that an AI agent wrote it. The agent is only told that its own was not sent.":
-		"Det går ud i dit eget navn og uden linjen om, at en AI-agent har skrevet det. Agenten får kun at vide, at dens eget ikke blev sendt.",
+	"It goes out in your own name, and without the line that an AI agent wrote it. The agent is told what you send instead.":
+		"Det går ud i dit eget navn og uden linjen om, at en AI-agent har skrevet det. Agenten får at vide, hvad du sender i stedet.",
+	"You changed it. It is being sent in your name.": "Du har rettet det. Det bliver sendt i dit navn nu.",
+	"Every letter of an agent waits for an owner or an admin. Letters that are on their way already still go out. So does unsubscribing from a mailing list.":
+		"Hvert brev fra en agent venter på en ejer eller en administrator. Breve, der allerede er på vej, går stadig ud. Det samme gør en afmelding fra en mailliste.",
+	"You changed the agent's letter.": "Du rettede agentens brev.",
+	"{name} changed the agent's letter.": "{name} rettede agentens brev.",
+	"Send it again": "Send det igen",
+	"Leave it": "Lad det ligge",
+	"It is being sent again.": "Det bliver sendt igen nu.",
+	"It was not sent, and you left it at that.": "Det blev ikke sendt, og du lod det ligge.",
+	"The company has sent as many letters as it may for now.":
+		"Virksomheden har sendt så mange breve, som den må lige nu.",
+	"It did not work. Try again shortly.": "Det lykkedes ikke. Prøv igen om lidt.",
+	"Your letter to {name} did not arrive": "Dit brev til {name} kom ikke frem",
+	"It was dropped {time}. Whether somebody said no, we do not know.":
+		"Det faldt bort {time}. Om nogen sagde nej, ved vi ikke.",
+	"Dropped {time}, when {name} ended the agent.": "Faldt bort {time}, da {name} afsluttede agenten.",
+	"Dropped {time}, when {name} put the whole thing away.": "Faldt bort {time}, da {name} lagde det hele væk.",
 };

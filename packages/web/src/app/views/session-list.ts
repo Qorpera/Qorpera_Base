@@ -57,7 +57,8 @@ interface Target {
 
 export function targetHref(company: CompanyController, target: Target): string | undefined {
 	const profileId = company.profile.profileId;
-	if (target.kind === "letter") return lettersHash(profileId, target.sessionId ?? undefined);
+	if (target.kind === "letter" || target.kind === "letter_failed")
+		return lettersHash(profileId, target.sessionId ?? undefined);
 	if (target.kind === "agreement" && target.sessionId) return `#/c/${profileId}/agreement/${target.sessionId}`;
 	if (target.surfaceSlug && !threadsOn(company)) return surfaceHash(profileId, target.surfaceSlug);
 	if (target.surfaceSlug && target.sessionId) return sessionHash(profileId, target.sessionId);
@@ -191,7 +192,15 @@ export class SessionList {
 		this.#shown = { view, now, ...(threads ? { threads } : {}) };
 		this.el.classList.toggle("has-threads", threads !== undefined);
 		const names = companyNames(this.#company);
-		const needs = view?.needs ?? [];
+		const agreed = agreementsOf(this.#company)?.state.view;
+		const answered = new Set(
+			[...(agreed?.standing ?? []), ...(agreed?.past ?? [])]
+				.filter((item) => !item.needsYou)
+				.map((item) => item.agreementId),
+		);
+		const needs = (view?.needs ?? []).filter(
+			(need) => need.kind !== "agreement" || !answered.has(need.sessionId ?? ""),
+		);
 		const lately = needs.filter((need) => !hasWaitedLong(need, now));
 		const first = lately.length > NEEDS_SHOWN + 1 ? lately.slice(0, NEEDS_SHOWN) : lately;
 		const hidden = lately.length - first.length;

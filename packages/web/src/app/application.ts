@@ -63,7 +63,7 @@ import { RailLayout } from "../ui/rail-layout.ts";
 import { blankSkeleton, pageSkeleton, railSkeleton, threadSkeleton } from "../ui/skeleton.ts";
 import { deferOffFrame } from "../ui/time-slice.ts";
 import { AgentNotes } from "./agent-notes.ts";
-import { answerLetter, correctLetter } from "./answer-letter.ts";
+import { answerLetter, correctLetter, retryLetter } from "./answer-letter.ts";
 import type { AppTellSource, HeldNote } from "./app-actions.ts";
 import { AuthController, accountName, displayName, needsPassword } from "./auth.ts";
 import { offersWaitingOn } from "./automation-owner.ts";
@@ -3682,6 +3682,7 @@ export function mountApplication(
 						answerAt: (sessionId) => sessionHash(profileId, sessionId),
 						answer: (letter, yes) => answerLetter(controller, letter, yes),
 						correct: (letter, sendId, subject, text) => correctLetter(cloud, letter, sendId, subject, text),
+						retry: (letter, sendId, again) => retryLetter(cloud, letter, sendId, again),
 						askFirst: (on) => askBeforeLetters(cloud, profileId, on),
 						mine: (name) => isOwnName(controller, name),
 						mailbox: () => mailboxHref(controller),
@@ -3741,7 +3742,9 @@ export function mountApplication(
 								? { newInterface: () => openNewInterface(controller) }
 								: {}),
 							answerAgreement: async (agreement, answer, says) =>
-								agreementsOf(controller)?.answer(agreement.agreementId, agreement.version, answer, says),
+								agreementsOf(controller)
+									?.answer(agreement.agreementId, agreement.version, answer, says)
+									.finally(() => void companySessionsOf(controller)?.refresh()),
 							turnCheckInOn: () => {
 								const checkIn = companySessionsOf(controller)?.state.view?.checkIn;
 								const surfaces = surfacesOf(controller);

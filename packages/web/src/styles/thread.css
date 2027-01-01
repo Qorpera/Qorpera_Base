@@ -368,7 +368,7 @@
 .letter-body:has(.letter-correct) > .letter-text { display: none; }
 .letter-correct :is(input, textarea), .agreement textarea, .everybody-dialog textarea { box-sizing: border-box; width: 100%; padding: 10px 12px; border: 1px solid var(--border-strong); border-radius: 11px; background: var(--bg); color: var(--text); font: inherit; font-size: 15px; line-height: 21px; resize: vertical; }
 .letter-correct p { margin: 0; color: var(--text-muted); font-size: 13px; line-height: 19px; }
-.thing-page-pieces ul { display: grid; gap: 11px; margin: 0; padding: 0; list-style: none; }
+.thing-page-pieces ul { display: grid; gap: 11px; margin: 0; padding: 0 10px; list-style: none; }
 .thing-page-pieces li { display: grid; gap: 1px; }
 .thing-page-pieces li > span { color: var(--text-muted); font-size: 12.5px; line-height: 17px; }
 .thing-page-pieces li.is-gone > strong { text-decoration: line-through; text-decoration-color: var(--text-muted); }

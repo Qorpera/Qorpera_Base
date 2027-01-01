@@ -33,6 +33,7 @@ const letter = (more: Partial<Letter> = {}): Letter => ({
 	why: why("unknown"),
 	answersTo: null,
 	mayCorrect: false,
+	mayRetry: false,
 	...more,
 });
 const waits = (more: Partial<Letter> = {}): Letter =>
@@ -72,6 +73,7 @@ async function opened(first: Letters) {
 			async (_letter: Letter, _id: string, _subject: string, _text: string): Promise<string | undefined> =>
 				undefined,
 		),
+		retry: vi.fn(async (_letter: Letter, _id: string, _again: boolean): Promise<string | undefined> => undefined),
 		askFirst: vi.fn(async (on: boolean) => ({ on, by: "Ida", at: back(0), mayChange: true })),
 		mine: (name: string) => name === "Ida",
 		mailbox: () => "#/mailbox",
@@ -108,7 +110,7 @@ describe("the letters", () => {
 		expect(text(".letters-waiting .letter-why")).toBe("It asks, because nobody here has written with Ole before.");
 		expect(text(".letters-waiting .letter-received")).toContain("Can you fetch it?");
 		expect(all(".letters-body > section h2").map((item) => item.textContent)).toEqual([
-			"Waits for a yes",
+			"Needs you",
 			"1 went out in the last 30 days",
 		]);
 	});
@@ -144,7 +146,7 @@ describe("the letters", () => {
 		const words = document.querySelector<HTMLTextAreaElement>(".letter-correct textarea")!;
 		expect([words.value, text(".letter-correct p")]).toEqual([
 			"We come on Wednesday.",
-			"It goes out in your own name, and without the line that an AI agent wrote it. The agent is told what went out instead.",
+			"It goes out in your own name, and without the line that an AI agent wrote it. The agent is told what you send instead.",
 		]);
 		words.value = "We come on Thursday.";
 		await to(letters([waits({ why: why("doubt", { says: "Hm" }) })]));
@@ -161,15 +163,7 @@ describe("the letters", () => {
 		expect(new Set(host.correct.mock.calls.map(([, sendId]) => sendId)).size).toBe(1);
 		expect(host.correct.mock.calls.at(-1)?.slice(2)).toEqual(["Your flat tyre", "We come on Thursday."]);
 		expect(host.answer).not.toHaveBeenCalled();
-		expect(text(".letters-waiting summary small")).toBe("You changed it and sent it yourself.");
-	});
-
-	it("promises no word to an agent that has no thread to hear it in", async () => {
-		await opened(letters([waits({ threadId: null })]));
-		await press("Change it first");
-		expect(text(".letter-correct p")).toBe(
-			"It goes out in your own name, and without the line that an AI agent wrote it. The agent is only told that its own was not sent.",
-		);
+		expect(text(".letters-waiting summary small")).toBe("You changed it. It is being sent in your name.");
 	});
 
 	it("keeps what one wrote when somebody else has answered meanwhile", async () => {
@@ -182,6 +176,29 @@ describe("the letters", () => {
 			"Somebody has answered it meanwhile. Your words still stand here.",
 		);
 		expect(all(".letter-correct button").every((item) => (item as HTMLButtonElement).disabled)).toBe(true);
+	});
+
+	it("puts a letter of one's own that did not go out on top, to send again or to leave", async () => {
+		const failed = letter({
+			letterId: id(903),
+			state: "failed",
+			to: ["ole@example.invalid"],
+			mayRetry: true,
+			why: why("corrected", { by: "Ida", at: back(5) }),
+		});
+		const { host } = await opened(letters([failed, letter()]));
+		expect(text(".letters-waiting summary small")).toContain("It could not be sent");
+		expect(text(".letters-waiting .letter-why")).toBe("You changed the agent's letter.");
+		await press("Send it again");
+		expect(host.retry.mock.calls.map(([, , again]) => again)).toEqual([true]);
+		expect(text(".letters-waiting summary small")).toBe("It is being sent again.");
+		expect(host.changed).toHaveBeenCalledOnce();
+	});
+
+	it("offers neither where the failed letter is somebody else's to solve", async () => {
+		await opened(letters([letter({ state: "failed" })]));
+		expect(all(".letter-acts button")).toEqual([]);
+		expect(document.querySelector<HTMLElement>(".letters-waiting")!.hidden).toBe(true);
 	});
 
 	it("has no correcting where the letter may not be corrected", async () => {

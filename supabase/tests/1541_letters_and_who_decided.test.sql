@@ -83,7 +83,28 @@ end $$;
 rollback to savepoint lw_ready;
 
 do $$
-declare v_mail uuid := extensions.gen_random_uuid(); v jsonb; v_waits uuid; v_box public.qorpera_company_mailboxes%rowtype; v_day jsonb; v_rule uuid := extensions.gen_random_uuid(); v_sent jsonb; v_send uuid := extensions.gen_random_uuid(); v_talk text;
+declare v_shop public.qorpera_surface_changes%rowtype; v_other public.qorpera_surface_changes%rowtype; v jsonb;
+begin
+	perform pg_temp.tr_two_wait();
+	select change.* into v_shop from public.qorpera_surface_changes as change where change.id = (pg_temp.tr_hand_in('shop')).change_id;
+	set local session_replication_role = replica;
+	update public.qorpera_thread_hand_ins set state = 'sent_back' where change_id = v_shop.id;
+	set local session_replication_role = origin;
+	perform pg_temp.tr_dana(format('select public.qorpera_change_thread(%L, ''{"state":"ended"}'')', (pg_temp.tr_thread()).id));
+	select change.* into v_shop from public.qorpera_surface_changes as change where change.id = v_shop.id;
+	v := public.qorpera_change_decided(v_shop);
+	perform pg_temp.base_assert(v_shop.status = 'discarded' and v ->> 'how' = 'dropped' and v ->> 'with' = 'agent' and v ->> 'byUserId' = pg_temp.cis_dana()::text and public.qorpera_hand_in_answered(v_shop.id) is null,
+		'3: what fell because she ended the agent is no no of hers: ' || v::text);
+	set local session_replication_role = replica;
+	update public.qorpera_surface_changes set dropped_with = null, dropped_by_user_id = null where id = v_shop.id returning * into v_shop;
+	set local session_replication_role = origin;
+	v := public.qorpera_change_decided(v_shop);
+	perform pg_temp.base_assert(v ->> 'how' = 'dropped' and v -> 'byUserId' = 'null' and v -> 'with' = 'null', '3: and of an older one nobody is named: ' || v::text);
+end $$;
+rollback to savepoint lw_ready;
+
+do $$
+declare v_mail uuid := extensions.gen_random_uuid(); v jsonb; v_waits uuid; v_box public.qorpera_company_mailboxes%rowtype; v_day jsonb; v_rule uuid := extensions.gen_random_uuid(); v_sent jsonb; v_send uuid := extensions.gen_random_uuid(); v_talk text; v_again jsonb; v_retry uuid := extensions.gen_random_uuid(); v_review public.qorpera_action_reviews%rowtype;
 begin
 	perform pg_temp.lw_as(pg_temp.cis_dana());
 	update public.qorpera_profile_members set role = 'admin' where profile_id = pg_temp.clp_company() and user_id = pg_temp.cis_dana();
@@ -133,10 +154,47 @@ begin
 		'7: it went out as her own, with her words and nothing added');
 	perform pg_temp.base_assert((select review.answer = 'deny' from public.qorpera_action_reviews as review where review.id = v_waits) and (select count(*) = 1 from public.qorpera_company_mail_outbox as mail where mail.recipients_to = array['new@example.com']), '7: and the agent''s own stays here');
 	select string_agg(entry.says, '|') into v_talk from public.qorpera_thread_entries as entry where entry.thread_id = (pg_temp.tr_thread()).id and entry.from_kind = 'member' and entry.wakes;
-	perform pg_temp.base_assert(v_talk like '%Do not send yours%We come on Thursday.%', '7: the agent is told what went out instead: ' || coalesce(v_talk, 'nothing'));
+	perform pg_temp.base_assert(v_talk like 'I changed your letter to new@example.com and am sending it myself. Do not send yours.%We come on Thursday.%' and v_talk not like '%went out%', '7: the agent is told what went out instead: ' || coalesce(v_talk, 'nothing'));
 	v := pg_temp.lw_letters(format('p_thread_id => %L', (pg_temp.tr_thread()).id));
 	perform pg_temp.base_assert(exists (select 1 from jsonb_array_elements(v -> 'letters') as letter(value) where letter.value ->> 'letterId' = v_sent ->> 'mailId' and letter.value #>> '{why,kind}' = 'corrected' and letter.value #>> '{why,by}' is not null and letter.value ->> 'threadId' = (pg_temp.tr_thread()).id::text),
 		'7: and it stands among the letters of that agent, as corrected by her: ' || v::text);
+	perform pg_temp.base_assert((select input.body #>> '{answer,note}' like 'I changed your letter to new@example.com and am sending it myself. Do not send yours.%We come on Thursday.%' and input.body #>> '{answer,answer}' = 'deny' from public.qorpera_session_inputs as input where input.client_input_id = v_send),
+		'7: the answer on the card carries the same words, for an agent that has no thread');
+
+	set local session_replication_role = replica;
+	update public.qorpera_company_mail_outbox set status = 'failed', settled_at = clock_timestamp() where id = (v_sent ->> 'mailId')::uuid;
+	set local session_replication_role = origin;
+	perform pg_temp.tr_committed();
+	perform public.qorpera_letters_pass(clock_timestamp());
+	perform public.qorpera_letters_pass(clock_timestamp());
+	select string_agg(entry.says, '|') into v_talk from public.qorpera_thread_entries as entry where entry.thread_id = (pg_temp.tr_thread()).id and entry.says like 'My letter to new@example.com did not go out%';
+	perform pg_temp.base_assert(v_talk is not null and v_talk not like '%|%', '8: when it does not go out the agent is told that, once: ' || coalesce(v_talk, 'nothing'));
+	v_day := pg_temp.tr_dana(format('select public.qorpera_read_company_sessions(%L)', pg_temp.clp_company()));
+	perform pg_temp.base_assert((select need.value ->> 'sessionId' = v_sent ->> 'mailId' and need.value ->> 'what' = 'new@example.com' from jsonb_array_elements(v_day -> 'needs') as need(value) where need.value ->> 'kind' = 'letter_failed'), '8: and she has it to solve: ' || (v_day ->> 'needs'));
+	perform pg_temp.base_assert((select letter.value -> 'mayRetry' = 'true' and letter.value ->> 'state' = 'failed' from jsonb_array_elements(pg_temp.lw_letters() -> 'letters') as letter(value) where letter.value ->> 'letterId' = v_sent ->> 'mailId'), '8: where the letter stands');
+	insert into auth.users(id, email, raw_user_meta_data) values ('15410000-0000-4000-8000-000000000001', 'ida41@example.test', '{"name":"Ida"}');
+	insert into public.qorpera_profile_members(profile_id, user_id, email, role) values (pg_temp.clp_company(), '15410000-0000-4000-8000-000000000001', 'ida41@example.test', 'owner');
+	perform pg_temp.base_assert(pg_temp.cis_error(format('select pg_temp.cis_member(%L, %L)', '15410000-0000-4000-8000-000000000001', format('select public.qorpera_answer_failed_letter(%L, %L, true)', v_sent ->> 'mailId', extensions.gen_random_uuid()))) <> 'ok',
+		'8: an owner leaves it to her, as long as she is here');
+	v_again := pg_temp.tr_dana(format('select public.qorpera_answer_failed_letter(%L, %L, true)', v_sent ->> 'mailId', v_retry));
+	perform pg_temp.base_assert(pg_temp.tr_dana(format('select public.qorpera_answer_failed_letter(%L, %L, true)', v_sent ->> 'mailId', v_retry)) = v_again and v_again ->> 'mailId' <> v_sent ->> 'mailId'
+		and (select mail.body = E'Dear you,\nWe come on Thursday.' and mail.status = 'pending' and mail.recipients_to = array['new@example.com'] from public.qorpera_company_mail_outbox as mail where mail.id = (v_again ->> 'mailId')::uuid)
+		and (select count(*) = 2 from public.qorpera_company_mail_outbox as mail where mail.recipients_to = array['new@example.com']), '8: sent again it is one new letter with the same words, however often she presses');
+	perform pg_temp.base_assert(pg_temp.cis_error(format('select pg_temp.tr_dana(%L)', format('select public.qorpera_answer_failed_letter(%L, %L, false)', v_again ->> 'mailId', extensions.gen_random_uuid()))) <> 'ok', '8: one that is on its way waits for nobody');
+	set local session_replication_role = replica;
+	update public.qorpera_company_mail_outbox set status = 'failed', settled_at = clock_timestamp() where id = (v_again ->> 'mailId')::uuid;
+	set local session_replication_role = origin;
+	perform pg_temp.tr_dana(format('select public.qorpera_answer_failed_letter(%L, %L, false)', v_again ->> 'mailId', extensions.gen_random_uuid()));
+	v_day := pg_temp.tr_dana(format('select public.qorpera_read_company_sessions(%L)', pg_temp.clp_company()));
+	perform pg_temp.base_assert(not v_day -> 'needs' @> '[{"kind":"letter_failed"}]' and (select count(*) = 1 from public.qorpera_thread_entries as entry where entry.thread_id = (pg_temp.tr_thread()).id and entry.says like '%I leave it at that%'), '8: left alone it waits no longer, and the agent knows');
+
+	select review.* into v_review from public.qorpera_action_reviews as review where review.id = v_waits;
+	v_review.run_id := extensions.gen_random_uuid();
+	perform public.qorpera_letter_tells(v_review, pg_temp.cis_dana(), 'My letter did not go out.', true);
+	perform pg_temp.base_assert((select count(*) = 1 and bool_and(input.completed_at is not null) from public.qorpera_session_inputs as input where input.session_id = v_review.card_session_id and input.body ->> 'text' = 'My letter did not go out.')
+		and exists (select 1 from public.qorpera_session_events as event where event.session_id = v_review.card_session_id and event.body::text like '%My letter did not go out.%')
+		and not exists (select 1 from public.qorpera_session_turn_requests as asked join public.qorpera_session_inputs as input on input.id = asked.input_id where input.body ->> 'text' = 'My letter did not go out.'),
+		'8: an agent without a thread has the line in the conversation of its card, and nothing is started by it');
 end $$;
 rollback to savepoint lw_ready;
 

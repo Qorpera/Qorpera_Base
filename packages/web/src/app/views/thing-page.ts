@@ -213,7 +213,7 @@ export class ThingPage {
 									null,
 									gone.byUserId
 										? t("{name} took it back {time}.", {
-												name: gone.byUserId === names.me ? t("You") : names.member(gone.byUserId),
+												name: names.member(gone.byUserId),
 												time: gone.at ? clockWords(gone.at, now) : "",
 											})
 										: gone.at

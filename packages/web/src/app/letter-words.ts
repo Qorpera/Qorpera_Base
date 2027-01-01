@@ -17,6 +17,10 @@ export function letterWhyWords(letter: Letter, mine: (name: string) => boolean, 
 		case "member":
 			return you ? t("You wrote it yourself.") : t("{name} wrote it.", { name: why.by ?? t("A member") });
 		case "corrected":
+			if (letter.state !== "sent")
+				return you
+					? t("You changed the agent's letter.")
+					: t("{name} changed the agent's letter.", { name: why.by ?? t("A member") });
 			return you
 				? t("You changed the agent's letter and sent it yourself.")
 				: t("{name} changed the agent's letter and sent it.", { name: why.by ?? t("A member") });

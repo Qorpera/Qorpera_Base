@@ -16,6 +16,7 @@ export const NEED_KINDS = [
 	"publish_failed",
 	"failed",
 	"letter",
+	"letter_failed",
 	"agreement",
 ] as const;
 export const STILL_WHY = [

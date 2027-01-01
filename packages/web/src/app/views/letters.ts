@@ -38,6 +38,7 @@ export interface LetterOptions {
 	readonly by: boolean;
 	answerAt(sessionId: string): string;
 	answer?(letter: Letter, yes: boolean): Promise<string | undefined>;
+	retry?(letter: Letter, sendId: string, again: boolean): Promise<string | undefined>;
 	correct?(letter: Letter, sendId: string, subject: string, text: string): Promise<string | undefined>;
 	mine(name: string): boolean;
 }
@@ -47,21 +48,14 @@ interface Row {
 	said(words: string): void;
 }
 
-function answerPresses(
-	letter: Letter,
-	{ answer, correct }: LetterOptions & { readonly answer: NonNullable<LetterOptions["answer"]> },
-	elsewhere: string,
-	said: (words: string) => void,
-): HTMLElement {
+function settling(letter: Letter, elsewhere: string | undefined, said: (words: string) => void) {
 	const says = h("p", { role: "status" });
 	const acts = h("div", { class: "letter-acts" });
 	const box = h("div", { class: "letter-answers" }, acts, says);
-	const sendId = crypto.randomUUID();
+	const fields = () =>
+		box.querySelectorAll<HTMLButtonElement | HTMLInputElement | HTMLTextAreaElement>("button, input, textarea");
 	const settle = async (act: () => Promise<string | undefined>, done: string) => {
-		for (const press of box.querySelectorAll<HTMLButtonElement | HTMLInputElement | HTMLTextAreaElement>(
-			"button, input, textarea",
-		))
-			press.disabled = true;
+		for (const field of fields()) field.disabled = true;
 		says.textContent = t("Your answer is being sent.");
 		const problem = await act();
 		if (!problem) {
@@ -71,12 +65,41 @@ function answerPresses(
 			box.closest("details")?.querySelector<HTMLElement>("summary")?.focus({ preventScroll: true });
 			return;
 		}
-		for (const press of box.querySelectorAll<HTMLButtonElement | HTMLInputElement | HTMLTextAreaElement>(
-			"button, input, textarea",
-		))
-			press.disabled = false;
-		says.replaceChildren(problem, " ", h("a", { href: elsewhere }, t("Open its card")));
+		for (const field of fields()) field.disabled = false;
+		says.replaceChildren(problem, ...(elsewhere ? [" ", h("a", { href: elsewhere }, t("Open its card"))] : []));
 	};
+	return { letter, box, acts, settle, sendId: crypto.randomUUID() };
+}
+
+function retryPresses(
+	letter: Letter,
+	retry: NonNullable<LetterOptions["retry"]>,
+	said: (words: string) => void,
+): HTMLElement {
+	const { box, acts, settle, sendId } = settling(letter, undefined, said);
+	acts.append(
+		button(t("Send it again"), () => void settle(() => retry(letter, sendId, true), t("It is being sent again.")), {
+			primary: true,
+			small: true,
+		}),
+		button(
+			t("Leave it"),
+			() => void settle(() => retry(letter, sendId, false), t("It was not sent, and you left it at that.")),
+			{
+				small: true,
+			},
+		),
+	);
+	return box;
+}
+
+function answerPresses(
+	letter: Letter,
+	{ answer, correct }: LetterOptions & { readonly answer: NonNullable<LetterOptions["answer"]> },
+	elsewhere: string,
+	said: (words: string) => void,
+): HTMLElement {
+	const { box, acts, settle, sendId } = settling(letter, elsewhere, said);
 	const form = () => {
 		const subject = h("input", {
 			type: "text",
@@ -95,7 +118,7 @@ function answerPresses(
 					if (!correct || !subject.value.trim() || !words.value.trim()) return;
 					void settle(
 						() => correct(letter, sendId, subject.value.trim(), words.value.trim()),
-						t("You changed it and sent it yourself."),
+						t("You changed it. It is being sent in your name."),
 					);
 				},
 			},
@@ -104,13 +127,9 @@ function answerPresses(
 			h(
 				"p",
 				null,
-				letter.threadId
-					? t(
-							"It goes out in your own name, and without the line that an AI agent wrote it. The agent is told what went out instead.",
-						)
-					: t(
-							"It goes out in your own name, and without the line that an AI agent wrote it. The agent is only told that its own was not sent.",
-						),
+				t(
+					"It goes out in your own name, and without the line that an AI agent wrote it. The agent is told what you send instead.",
+				),
 			),
 			h(
 				"div",
@@ -178,7 +197,7 @@ function letterRow(letter: Letter, now: number, options: LetterOptions): Row {
 	);
 	const el = h(
 		"details",
-		{ class: `letter is-${state}`, "data-letter": letter.letterId },
+		{ class: `letter is-${state}${letter.mayRetry ? " may-retry" : ""}`, "data-letter": letter.letterId },
 		h(
 			"summary",
 			null,
@@ -210,6 +229,7 @@ function letterRow(letter: Letter, now: number, options: LetterOptions): Row {
 							: t("The letter is longer than what stands here."),
 					)
 				: null,
+			letter.mayRetry && options.retry ? retryPresses(letter, options.retry, (words) => row.said(words)) : null,
 			state === "waits" && answerIn
 				? answer && text !== null && !cut
 					? answerPresses(letter, { ...options, answer }, answerAt(answerIn), (words) => row.said(words))
