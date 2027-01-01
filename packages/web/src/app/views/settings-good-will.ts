@@ -229,8 +229,11 @@ export class GoodWillView {
 								: t("A founder's card")
 						: t("No card needed until there are sales"),
 				),
+				goodWill.canAddCard && !goodWill.cardsOpen && !card
+					? h("small", null, t("Cards can't be added yet. Nothing is charged until then."))
+					: null,
 			),
-			goodWill.canAddCard
+			goodWill.canAddCard && goodWill.cardsOpen
 				? button(
 						this.#opening ? t("Opening…") : card ? t("Change card") : t("Add card"),
 						() => void this.#addCard(),

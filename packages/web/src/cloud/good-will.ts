@@ -44,6 +44,7 @@ export interface CompanyGoodWill {
 	companyName: string;
 	/** Founders save the company's card. */
 	canAddCard: boolean;
+	cardsOpen: boolean;
 	card: GoodWillCard | null;
 	/** Newest first: this month so far, then the last twelve. */
 	months: GoodWillMonth[];
@@ -120,6 +121,7 @@ export function parseCompanyGoodWill(value: unknown, profileId: string): Company
 		profileId: company,
 		companyName: text(input.companyName, "good will company name") ?? "",
 		canAddCard: flag(input.canAddCard, "good will card founder"),
+		cardsOpen: input.cardsOpen === undefined || flag(input.cardsOpen, "good will cards open"),
 		card: card
 			? {
 					mine: flag(card.mine, "good will card owner"),
@@ -221,6 +223,7 @@ export async function startGoodWillCard(cloud: Cloud, profileId: string, signal?
 	);
 	const fields =
 		answer && typeof answer === "object" && !Array.isArray(answer) ? (answer as Record<string, unknown>) : {};
+	if (response.status === 404) throw new GoodWillCardError("not_open");
 	if (response.status === 409)
 		throw new GoodWillCardError(
 			fields.refused === "not_a_founder" || fields.refused === "not_open" ? fields.refused : "unavailable",

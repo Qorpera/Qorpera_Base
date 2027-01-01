@@ -1,0 +1,68 @@
+{
+	"schema": "qorpera.claude-login-renewal-proof/v1",
+	"version": "2.1.358",
+	"sha256": "b4867406bbf4053e627d466a46dde08b509962e4f0cd240deefc08ed440617d5",
+	"provenOn": "2027-01-01",
+	"cases": [
+		{
+			"name": "ended 15 hours ago",
+			"outcome": "renewed",
+			"rounds": 5
+		},
+		{
+			"name": "ended a minute ago",
+			"outcome": "renewed",
+			"rounds": 5
+		},
+		{
+			"name": "4 minutes left",
+			"outcome": "renewed",
+			"rounds": 5
+		},
+		{
+			"name": "6 minutes left",
+			"outcome": "unchanged",
+			"rounds": 5
+		},
+		{
+			"name": "3 hours left",
+			"outcome": "unchanged",
+			"rounds": 5
+		},
+		{
+			"name": "ended, the sign-in server answers 500",
+			"outcome": "failed",
+			"rounds": 5
+		},
+		{
+			"name": "ended, the sign-in server answers 429",
+			"outcome": "failed",
+			"rounds": 5
+		},
+		{
+			"name": "ended, the sign-in server answers 403",
+			"outcome": "failed",
+			"rounds": 5
+		},
+		{
+			"name": "ended, the sign-in server takes 3 seconds",
+			"outcome": "renewed",
+			"rounds": 5
+		},
+		{
+			"name": "ended, the sign-in server takes 6 seconds",
+			"outcome": "renewed",
+			"rounds": 5
+		},
+		{
+			"name": "ended, the sign-in server takes 10 seconds",
+			"outcome": "renewed",
+			"rounds": 5
+		},
+		{
+			"name": "ended, the sign-in was revoked",
+			"outcome": "refused",
+			"rounds": 5
+		}
+	]
+}

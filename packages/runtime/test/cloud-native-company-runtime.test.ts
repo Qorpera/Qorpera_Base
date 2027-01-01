@@ -56,6 +56,7 @@ import * as runtimeBundle from "@qorpera/runtime/cloud-runtime-bundle";
 import { CLOUD_RUNTIME_NATIVE_BINARY_SHA256 } from "@qorpera/runtime/cloud-runtime-bundle.generated";
 import { cloudRuntimeConstitution } from "@qorpera/runtime/cloud-runtime-constitution";
 import {
+	CloudRuntimeDiagnosticError,
 	type CloudRuntimeObservation,
 	parseCloudRuntimeObservation,
 } from "@qorpera/runtime/cloud-runtime-observability";
@@ -350,6 +351,7 @@ async function fixture(
 	const reviewedTools: string[] = [];
 	/** The kernel's answer to whether any node can serve machines (an Error: the call fails). */
 	let machinesAnswer: unknown = true;
+	const phoneAnswers: unknown[] = [];
 	/** SQL's answer to whether the run has a home (an Error: the call fails); none: SQL's own "no home". */
 	let homeAnswer: unknown = { schema: "qorpera.company-home/v1", available: false };
 	const folderReads: string[] = [];
@@ -396,6 +398,12 @@ async function fixture(
 			if (method === "qorpera_company_machines_available") {
 				if (machinesAnswer instanceof Error) throw machinesAnswer;
 				return machinesAnswer;
+			}
+			if (method === "qorpera_phone_call_tools") {
+				expect(args).toEqual({ p_binding: f.binding });
+				const answer = phoneAnswers.shift() ?? { place: true, read: true };
+				if (answer instanceof Error) throw answer;
+				return { schema: "qorpera.phone-call-tools/v1", ...answer };
 			}
 			if (method === "qorpera_company_home_available") {
 				expect(args).toEqual({ p_binding: f.binding });
@@ -841,6 +849,7 @@ async function fixture(
 		homeAnswer: (value: unknown) => {
 			homeAnswer = value;
 		},
+		phoneAnswers,
 		/** What reached the native host's entry points, in order (with `wiring.dispatch`). */
 		entryCalls,
 		/** A test's own answer for a call at the entry point, as PostgREST would give it. */
@@ -3713,6 +3722,29 @@ it("lists a company run's tool catalog, and the tools more_tools opens, in their
 		"end_role",
 		"manage_code",
 	]);
+});
+
+it("offers placing a call only when one can be placed, and reading one where the company has one", async () => {
+	const lost = () => new CloudRuntimeDiagnosticError("transport_unavailable", "lost");
+	for (const [answers, place, read, asked] of [
+		[[{ place: true, read: true }], true, true, 1],
+		[[{ place: false, read: false }], false, false, 1],
+		[[{ place: false, read: true }], false, true, 1],
+		[[lost(), { place: true, read: true }], true, true, 2],
+		[[lost(), lost()], false, true, 2],
+		[[new CloudControlRpcRefused("55000", "no")], false, true, 1],
+	] as const) {
+		const f = await fixture("company-runtime");
+		f.phoneAnswers.push(...answers);
+		await f.runtime.execute(f.request, f.identityRoot, new AbortController().signal);
+		const evidence = await readFile(f.evidence, "utf8");
+		const names = offeredNames(JSON.parse(evidence));
+		expect([names.includes("place_phone_call"), names.includes("read_phone_call")]).toEqual([place, read]);
+		expect(evidence.includes("# Phone calls")).toBe(place);
+		expect(f.pathCall.mock.calls.filter(([method]) => method === "qorpera_phone_call_tools")).toHaveLength(asked);
+		await rm(f.identityRoot, { recursive: true, force: true });
+		await rm(f.companyRoot, { recursive: true, force: true });
+	}
 });
 
 it("offers make_picture to both Codex login and ChatGPT plan runs with a token", async () => {

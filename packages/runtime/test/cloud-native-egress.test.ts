@@ -7,6 +7,7 @@ import {
 	NATIVE_CHATGPT_PLAN_EGRESS_HOSTS,
 	NATIVE_CLAUDE_CODE_CONNECTIONS,
 	NATIVE_CLAUDE_CODE_EGRESS_HOSTS,
+	NATIVE_CLAUDE_RENEWAL_EGRESS_HOSTS,
 	NATIVE_CLAUDE_SIGN_IN_EGRESS_HOSTS,
 	NATIVE_CODEX_REALTIME_EGRESS_HOSTS,
 	NATIVE_EGRESS_LONG_IDLE_MS,
@@ -251,6 +252,7 @@ describe("private native egress relay", () => {
 		for (const [hosts, limit] of [
 			[NATIVE_CLAUDE_CODE_EGRESS_HOSTS, NATIVE_CLAUDE_CODE_CONNECTIONS],
 			[NATIVE_CLAUDE_SIGN_IN_EGRESS_HOSTS, NATIVE_CLAUDE_CODE_CONNECTIONS],
+			[NATIVE_CLAUDE_RENEWAL_EGRESS_HOSTS, NATIVE_CLAUDE_CODE_CONNECTIONS],
 			[NATIVE_CHATGPT_PLAN_EGRESS_HOSTS, 8],
 		] as const) {
 			const server = await startNativeCodexEgress({ root, signal: new AbortController().signal, hosts });
@@ -502,6 +504,7 @@ describe("private native egress relay", () => {
 		it.each([
 			["a ChatGPT plan", NATIVE_CHATGPT_PLAN_EGRESS_HOSTS],
 			["a Claude sign-in", NATIVE_CLAUDE_SIGN_IN_EGRESS_HOSTS],
+			["a Claude login's renewal", NATIVE_CLAUDE_RENEWAL_EGRESS_HOSTS],
 		])("cannot widen the relay of %s", async (_name, hosts) => {
 			const transport = await target();
 			const { server } = await relay(transport, hosts);

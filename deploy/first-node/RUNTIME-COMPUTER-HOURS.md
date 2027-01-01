@@ -440,10 +440,10 @@ Jonas (secrets):
    `QORPERA_HOURS_FROM` (for example `Qorpera <hours@mail.qorpera.com>`, on the verified domain) and
    `QORPERA_APP_URL` (`https://app.qorpera.com/`).
 2. In the database's Vault, the project URL and a Supabase secret key for the worker, as the
-   invitation email needs (`supabase/INVITATION-EMAIL.md`, "Schedule"). The project URL may already
-   be there for invitations; skip it if so:
-   `select vault.create_secret('https://api.qorpera.com', 'qorpera_project_url');` and
-   `select vault.create_secret('<sb_secret_…>', 'qorpera_computer_hour_notice_key');`.
+   invitation email needs. The project URL is one value for every caller, and
+   `supabase/INVITATION-EMAIL.md` ("What to set, in this order") says which: on the platform's own
+   servers the stack's gateway inside the machine, which the host's installer writes. Do not replace
+   it. The key: `select vault.create_secret('<sb_secret_…>', 'qorpera_computer_hour_notice_key');`.
    The key is created in the Supabase dashboard and never passes through a session.
 
 Coordinator (nothing secret):

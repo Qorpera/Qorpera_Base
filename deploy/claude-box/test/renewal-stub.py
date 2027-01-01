@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """A stub of Anthropic's two hosts with rotating refresh tokens, logging canary tags only. A second login's tokens
 (tags SECOND, then S1, S2, ...) rotate on a chain of their own.
-Usage: renewal-stub.py PORT STATEFILE LOGFILE CERT KEY"""
+An authorization code is answered with the tokens L1.
+Usage: renewal-stub.py PORT STATEFILE LOGFILE CERT KEY [ADDRESS]"""
 import json, re, secrets, ssl, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT, STATE, LOG, CERT, KEY = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
+ADDRESS = sys.argv[6] if len(sys.argv) > 6 else "127.0.0.1"
 TAG_RE = re.compile("C2CAN" + r"ARY-([A-Z0-9]+)-")
 lock = threading.Lock()
 T0 = time.time()
@@ -57,6 +59,12 @@ class H(BaseHTTPRequestHandler):
     def do_GET(self):
         rec = self.base("GET")
         log(rec)
+        kind = state().get("profile")
+        if kind and rec["path"] == "/api/oauth/profile":
+            return self._send(200, json.dumps({
+                "account": {"uuid": "00000000-0000-4000-8000-0000000000c2", "email": "probe@example.invalid"},
+                "organization": {"uuid": "00000000-0000-4000-8000-0000000000c3", "organization_type": kind,
+                                 "rate_limit_tier": "default_claude_max_20x"}}))
         self._send(200, "{}")
 
     def do_POST(self):
@@ -79,19 +87,26 @@ class H(BaseHTTPRequestHandler):
             rec["fields"] = sorted(req.keys())
             with lock:
                 st = state()
+                if st.get("fail"):
+                    rec["answer"] = st["fail"][0]
+                    log(rec)
+                    return self._send(*st["fail"])
+                code = rec["grant"] == "authorization_code"
                 chain = "S" if (rec["sent"] or "").startswith("S") else ""
-                if st.get("refuse") or rec["sent"] is None or rec["sent"] != st.get("valid" + chain):
+                if not code and (st.get("refuse") or rec["sent"] is None or rec["sent"] != st.get("valid" + chain)):
                     rec["answer"] = "invalid_grant"
                     log(rec)
                     return self._send(400, json.dumps({"error": "invalid_grant",
                                                        "error_description": "Invalid refresh token"}))
-                st["n" + chain] = st.get("n" + chain, 0) + 1
-                new = f"{chain or 'R'}{st['n' + chain]}"
+                if not code:
+                    st["n" + chain] = st.get("n" + chain, 0) + 1
+                new = "L1" if code else f"{chain or 'R'}{st['n' + chain]}"
                 st["valid" + chain] = new
                 st.setdefault("exp", {})[new] = time.time() + int(st.get("expiresIn", 28800))
                 save(st)
             rec["answer"] = new
             log(rec)
+            time.sleep(st.get("delay", 0))
             access = "sk-ant-oat01-C2CAN" + f"ARY-{new}-" + secrets.token_hex(8)
             refresh = "sk-ant-ort01-C2CAN" + f"ARY-{new}-" + secrets.token_hex(8)
             return self._send(200, json.dumps({
@@ -149,7 +164,7 @@ class H(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    srv = ThreadingHTTPServer(("127.0.0.1", PORT), H)
+    srv = ThreadingHTTPServer((ADDRESS, PORT), H)
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.load_cert_chain(CERT, KEY)
     srv.socket = ctx.wrap_socket(srv.socket, server_side=True)

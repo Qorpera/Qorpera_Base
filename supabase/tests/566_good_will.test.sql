@@ -419,6 +419,30 @@ begin
 end
 $$;
 
+do $$
+declare v_step text; v_user uuid; v_open boolean; v_begun boolean;
+begin
+	foreach v_step in array array['trial', 'live', 'rolled back', 'no key'] loop
+		update public.qorpera_computer_hour_billing set live_since = case when v_step = 'live' then clock_timestamp() end;
+		if v_step = 'no key' then
+			update public.qorpera_computer_hour_billing_keys set revoked_at = clock_timestamp() where revoked_at is null;
+		end if;
+		foreach v_user in array array['92400000-0000-4000-8000-000000000001', '92400000-0000-4000-8000-000000000003']::uuid[] loop
+			v_open := (pg_temp.gw_call(v_user, 'select public.qorpera_company_good_will(''92400000-0000-4000-8000-000000000010'')') ->> 'cardsOpen')::boolean;
+			begin
+				select bool_or(pg_temp.gw_bill('card_begin', jsonb_build_object('userId', v_user,
+					'profileId', '92400000-0000-4000-8000-000000000010', 'livemode', mode.live)) ->> 'refused' is distinct from 'not_open')
+				into v_begun from (values (true), (false)) as mode(live);
+			exception when insufficient_privilege then v_begun := false; end;
+			perform pg_temp.base_assert(v_open = v_begun, format('%s: cardsOpen says %s, card_begin %s', v_step, v_open, v_begun));
+			perform pg_temp.base_assert(v_open = (v_step = 'live' or (v_step <> 'no key' and v_user = '92400000-0000-4000-8000-000000000001')),
+				format('%s: %s reads %s', v_step, v_user, v_open));
+		end loop;
+	end loop;
+	update public.qorpera_computer_hour_billing_keys set revoked_at = null;
+end
+$$;
+
 -- 10. Once payments are live, a month that closed during the dry run (the late bank's November, no card) is never
 --     charged: it is waived.
 do $$

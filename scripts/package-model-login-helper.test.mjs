@@ -66,6 +66,22 @@ test("packages the model login helper apart from the broker and every execution 
 	}
 });
 
+test("the pinned Claude Code was seen to renew a login in the helper", async () => {
+	const read = async (file) => JSON.parse(await readFile(join(repositoryRoot, "deploy/first-node/native-claude", file), "utf8"));
+	const [pin, proof] = [await read("linux-x64-artifact.json"), await read("login-renewal-proof.json")];
+	const again = "run deploy/claude-box/test/check-proof.sh as root on a test machine and commit what it records";
+	assert.equal(proof.schema, "qorpera.claude-login-renewal-proof/v1");
+	assert.equal(proof.version, pin.source.version, again);
+	assert.equal(proof.sha256, pin.artifact.sha256, again);
+	const outcomes = Object.fromEntries(proof.cases.map(({ name, outcome }) => [name, outcome]));
+	assert.equal(outcomes["ended 15 hours ago"], "renewed");
+	assert.equal(outcomes["4 minutes left"], "renewed");
+	assert.equal(outcomes["6 minutes left"], "unchanged");
+	assert.equal(outcomes["ended, the sign-in server answers 500"], "failed");
+	assert.equal(outcomes["ended, the sign-in was revoked"], "refused");
+	assert.ok(proof.cases.every(({ rounds }) => rounds >= 5));
+});
+
 test("the vault's Claude sign-in installs the Claude Code the box runs", async () => {
 	const pin = JSON.parse(await readFile(join(repositoryRoot, "deploy/first-node/native-claude/linux-x64-artifact.json"), "utf8"));
 	const vault = await readFile(join(repositoryRoot, "deploy/first-node/RUNTIME-LOGIN-VAULT.md"), "utf8");
