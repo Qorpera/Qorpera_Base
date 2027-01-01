@@ -63,6 +63,18 @@ returns jsonb language sql stable security definer set search_path = '' as $$
 		where hand_in.session_id = p_envelope_id and wish.value -> 'done' is distinct from 'false' having count(*) > 0), '{}')
 $$;
 
+-- WHY: who reads a session counts a summary in UTF-16 units and refuses one over 500, and a picture character counts as two there.
+create function public.qorpera_thread_cut(p_text text, p_units integer)
+returns text language sql immutable set search_path = '' as $$
+	select left(p_text, p_units - (select count(*) from regexp_split_to_table(left(p_text, p_units), '') as letter(value) where octet_length(letter.value) = 4)::integer)
+$$;
+
+create function public.qorpera_thread_wishes_not_met(p_wishes jsonb, p_answers jsonb, p_chars integer)
+returns text language sql immutable set search_path = '' as $$
+	select string_agg(format('%s asked for: "%s" It is not so: %s', wish.value ->> 'by', left(wish.value ->> 'says', p_chars), btrim(answer.value ->> 'saw')), ' ' order by wish.place)
+	from jsonb_array_elements(p_wishes) with ordinality as wish(value, place) join jsonb_array_elements(p_answers) as answer(value) on answer.value -> 'wish' = wish.value -> 'wish' and answer.value ->> 'met' = 'not_met'
+$$;
+
 create function public.qorpera_thread_stranger_says(p_stranger public.qorpera_surface_sessions, p_checks jsonb)
 returns jsonb language plpgsql stable security definer set search_path = '' as $$
 declare v_asked jsonb; v_answers constant jsonb := p_checks -> 'wishes'; v_open text; v_not text;
@@ -78,11 +90,10 @@ begin
 	if v_open is not null then raise exception 'Say once for each wish what you saw of it. Still open: %', v_open using errcode = '22023'; end if;
 	p_checks := p_checks || jsonb_build_object('wishes', (select coalesce(jsonb_agg(answer.value order by answer.place), '[]') from jsonb_array_elements(v_answers) with ordinality as answer(value, place)
 		where exists (select 1 from jsonb_array_elements(v_asked) as asked(value) where asked.value -> 'wish' = answer.value -> 'wish')));
-	select string_agg(format('%s asked for: "%s" It is not so: %s', asked.value ->> 'by', left(asked.value ->> 'says', 200), btrim(answer.value ->> 'saw')), ' ' order by asked.place) into v_not
-	from jsonb_array_elements(coalesce(v_asked, '[]')) with ordinality as asked(value, place) join jsonb_array_elements(v_answers) as answer(value) on answer.value -> 'wish' = asked.value -> 'wish' and answer.value ->> 'met' = 'not_met';
+	v_not := public.qorpera_thread_wishes_not_met(coalesce(v_asked, '[]'), v_answers, 80);
 	-- WHY: a wish that is not met sends the work back like a sentence that did not come true, so the version goes to no person as if it were.
 	if v_not is not null and p_checks ->> 'status' in ('passed', 'failed') then
-		p_checks := p_checks || jsonb_build_object('status', 'failed', 'summary', left(concat_ws(' ', v_not, nullif(btrim(p_checks ->> 'summary'), '')), 2000)); end if;
+		p_checks := p_checks || jsonb_build_object('status', 'failed', 'summary', public.qorpera_thread_cut(concat_ws(' ', v_not, nullif(btrim(p_checks ->> 'summary'), '')), 500)); end if;
 	return p_checks;
 end $$;
 
@@ -106,7 +117,7 @@ do $$
 declare v_name regprocedure;
 begin
 	for v_name in select procedure.oid::regprocedure from pg_catalog.pg_proc as procedure where procedure.pronamespace = 'public'::regnamespace
-		and procedure.proname ~ '^qorpera_thread_(decided_at|open_wishes|wish_before|wishes|wishes_named|wishes_asked|wishes_answered|stranger_says)$' loop
+		and procedure.proname ~ '^qorpera_thread_(decided_at|open_wishes|wish_before|wishes|wishes_named|wishes_asked|wishes_answered|wishes_not_met|cut|stranger_says)$' loop
 		execute format('revoke all on function %s from public, anon, authenticated, service_role, qorpera_secret_broker', v_name);
 	end loop;
 end $$;
@@ -130,6 +141,8 @@ declare
 			|| E'\t\tupdate public.qorpera_thread_hand_ins set wishes = public.qorpera_thread_wishes_answered(wishes, coalesce((select stranger.checks_summary -> ''wishes'' from public.qorpera_surface_sessions as stranger\n'
 			|| E'\t\t\twhere stranger.tries_session_id = v_session.id and stranger.origin_ref ->> ''triesCommit'' = v_hand_in.head_sha and stranger.checks_summary ? ''wishes'' order by stranger.created_at desc limit 1), ''[]''))\n'
 			|| E'\t\twhere id = v_hand_in.id;\n\tend if;\n'],
+		array['public.qorpera_thread_hand_in_syncs(uuid)', E'v_tried.id is not null then v_tried.checks_summary ->> ''summary''\n',
+			E'v_tried.id is not null then coalesce(public.qorpera_thread_wishes_not_met(v_hand_in.wishes, coalesce(v_tried.checks_summary -> ''wishes'', ''[]''), 1000), v_tried.checks_summary ->> ''summary'')\n'],
 		array['public.qorpera_thread_turn(jsonb)', E'''company'', public.qorpera_threads_company_text(v_thread.profile_id)', E'''wishes'', public.qorpera_thread_wishes(v_thread),\n\t\t''company'', public.qorpera_threads_company_text(v_thread.profile_id)'],
 		array['public.qorpera_read_thread(uuid,bigint,integer)', E'''mayDecide'', ', E'''wishes'', hand_in.wishes, ''mayDecide'', ']];
 	v_target regprocedure;

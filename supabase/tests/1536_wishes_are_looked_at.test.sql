@@ -142,4 +142,18 @@ begin
 end $$;
 rollback to savepoint wl_ready;
 
+do $$
+declare v_one bigint := pg_temp.wl_asks('The button must be green. ' || repeat('a', 300)); v_two bigint := pg_temp.wl_asks('The price must be in euros.'); v_binding jsonb := pg_temp.tr_starts(); v_checks jsonb; v_word text;
+begin
+	perform pg_temp.wl_hands(v_binding, '5', 'The website shows a button.', jsonb_build_array(jsonb_build_object('wish', v_one, 'done', true, 'did', 'It is green.'), jsonb_build_object('wish', v_two, 'done', true, 'did', 'It is in euros.')));
+	perform pg_temp.tr_over(v_binding);
+	perform pg_temp.base_assert(pg_temp.wl_tries('passed', 'There is a button.', jsonb_build_array(jsonb_build_object('wish', v_one, 'met', 'not_met', 'saw', repeat('🚲', 280) || ' blue'), jsonb_build_object('wish', v_two, 'met', 'not_met', 'saw', 'It is in kroner.'))) = 'ok', '11: two long answers');
+	select checks_summary into v_checks from public.qorpera_surface_sessions where tries_session_id = (pg_temp.tr_hand_in('shop')).session_id and checks_summary ? 'wishes' order by created_at desc limit 1;
+	perform pg_temp.base_assert((select sum(case when octet_length(letter.value) = 4 then 2 else 1 end) from regexp_split_to_table(v_checks ->> 'summary', '') as letter(value)) <= 500 and v_checks ->> 'status' = 'failed',
+		'11: the summary stays as short as every reader wants it: ' || char_length(v_checks ->> 'summary'));
+	select says into v_word from public.qorpera_thread_entries where kind = 'sent_back' order by at desc limit 1;
+	perform pg_temp.base_assert(v_word like '%' || repeat('a', 300) || '%' and v_word like '% blue %' and v_word like '%The price must be in euros.%It is in kroner.%', '11: and the thread hears all of it: ' || v_word);
+end $$;
+rollback to savepoint wl_ready;
+
 rollback;
