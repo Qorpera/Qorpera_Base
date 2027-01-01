@@ -56,7 +56,18 @@ const sha256 = (data) => createHash("sha256").update(data).digest("hex");
 const RESERVED_LABEL = "qorpera.hosted-db.reserved-mb";
 const MEGABYTES = { B: 1 / 1024 / 1024, KiB: 1 / 1024, MiB: 1, GiB: 1024, TiB: 1024 * 1024 };
 
-export function reservedStillToCome(reservations, usage) {
+export function runGoesOn(container) {
+	const pid = Number(/^qorpera-hosted-db-(\d+)-/.exec(container)?.[1]);
+	if (!Number.isSafeInteger(pid) || pid < 1) return false;
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (error) {
+		return error.code === "EPERM";
+	}
+}
+
+export function reservedStillToCome(reservations, usage, goesOn = runGoesOn) {
 	const used = new Map(
 		usage.split("\n").flatMap((line) => {
 			const match = /^(\S+) ([\d.]+)(B|KiB|MiB|GiB|TiB) /.exec(line);
@@ -66,15 +77,15 @@ export function reservedStillToCome(reservations, usage) {
 	return reservations
 		.split("\n")
 		.map((line) => line.split(" "))
-		.filter(([, reserved]) => /^\d+$/.test(reserved ?? ""))
-		.reduce((sum, [id, reserved]) => sum + Math.max(0, Number(reserved) - (used.get(id) ?? 0)), 0);
+		.filter(([container, reserved]) => /^\d+$/.test(reserved ?? "") && goesOn(container))
+		.reduce((sum, [container, reserved]) => sum + Math.max(0, Number(reserved) - (used.get(container) ?? 0)), 0);
 }
 
 export function reservedByOtherRuns() {
-	const reservations = run("docker", ["ps", "--filter", `label=${RESERVED_LABEL}`, "--format", `{{.ID}} {{.Label "${RESERVED_LABEL}"}}`]).trim();
+	const reservations = run("docker", ["ps", "--filter", `label=${RESERVED_LABEL}`, "--format", `{{.Names}} {{.Label "${RESERVED_LABEL}"}}`]).trim();
 	if (!reservations) return 0;
-	const ids = reservations.split("\n").map((line) => line.split(" ")[0]);
-	const usage = spawnSync("docker", ["stats", "--no-stream", "--format", "{{.ID}} {{.MemUsage}}", ...ids], { encoding: "utf8" });
+	const containers = reservations.split("\n").map((line) => line.split(" ")[0]);
+	const usage = spawnSync("docker", ["stats", "--no-stream", "--format", "{{.Name}} {{.MemUsage}}", ...containers], { encoding: "utf8" });
 	return reservedStillToCome(reservations, usage.stdout ?? "");
 }
 

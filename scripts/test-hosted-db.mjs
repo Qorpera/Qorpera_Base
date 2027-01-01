@@ -555,11 +555,12 @@ async function main() {
 	if (Object.keys(times).length === 0) process.stdout.write(`${TIMES_FILE} holds no times: no test is known to be slow\n`);
 	const queue = planSqlTestUnits(tests, (name) => readFileSync(join(testsRoot, name), "utf-8"), expectedSeconds(times));
 	const unlock = await machineLock();
-	const count = databaseCount(queue, {
-		cores: availableParallelism(),
-		availableMb: availableMegabytes() - reservedByOtherRuns(),
-		withScripts,
-	});
+	const freeMb = availableMegabytes();
+	const othersMb = reservedByOtherRuns();
+	const count = databaseCount(queue, { cores: availableParallelism(), availableMb: freeMb - othersMb, withScripts });
+	process.stdout.write(
+		`${count} database${count === 1 ? "" : "s"}: ${Math.round(freeMb)} MB are free, and other runs will still take ${Math.round(othersMb)} MB of them\n`,
+	);
 	const background = withScripts
 		? HOSTED_DB_SCRIPTS.filter((script) => OWN_SERVER_SCRIPTS.has(script)).map((script) => [script, startInBackground(script)])
 		: [];

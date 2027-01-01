@@ -36,6 +36,7 @@ import {
 	newestBundleActivation,
 	plannedMigrations,
 	reservedStillToCome,
+	runGoesOn,
 	sessionPerFile,
 	snapshotPlan,
 	WARM_START,
@@ -529,16 +530,31 @@ test("a missing or broken times file counts as empty, and so does a time that is
 });
 
 test("a run takes off what the runs already going have reserved and not used yet", () => {
-	const reservations = `aaa ${reservedMegabytes(9, false)}\nbbb ${reservedMegabytes(4, true)}\nccc 1000\nddd`;
+	const container = (pid) => `qorpera-hosted-db-${pid}-0123abcd`;
+	const reservations = `${container(11)} ${reservedMegabytes(9, false)}\n${container(12)} ${reservedMegabytes(4, true)}\n${container(13)} 1000\n${container(14)}`;
+	const allGoOn = () => true;
 	assert.equal(reservedMegabytes(9, false), 5632);
 	assert.equal(reservedMegabytes(4, true), 4608);
-	assert.equal(reservedStillToCome(reservations, "aaa 632MiB / 15GiB\nbbb 4.5GiB / 15GiB\n"), 5000 + 0 + 1000);
-	assert.equal(reservedStillToCome(reservations, "aaa 6GiB / 15GiB\nbbb 512KiB / 15GiB\nccc 1.5GiB / 15GiB"), 4607.5);
-	assert.equal(reservedStillToCome("", ""), 0);
+	assert.equal(reservedStillToCome(reservations, `${container(11)} 632MiB / 15GiB\n${container(12)} 4.5GiB / 15GiB\n`, allGoOn), 5000 + 0 + 1000);
+	assert.equal(
+		reservedStillToCome(reservations, `${container(11)} 6GiB / 15GiB\n${container(12)} 512KiB / 15GiB\n${container(13)} 1.5GiB / 15GiB`, allGoOn),
+		4607.5,
+	);
+	assert.equal(reservedStillToCome("", "", allGoOn), 0);
+	assert.equal(reservedStillToCome(reservations, "", (name) => name !== container(11)), 4608 + 1000);
 	const units = Array.from({ length: 40 }, () => ({ seconds: 1 }));
 	const first = databaseCount(units, { cores: 10, availableMb: 9000 });
-	const second = databaseCount(units, { cores: 10, availableMb: 9000 - reservedStillToCome(`aaa ${reservedMegabytes(first, false)}`, "") });
+	const second = databaseCount(units, { cores: 10, availableMb: 9000 - reservedStillToCome(`${container(11)} ${reservedMegabytes(first, false)}`, "", allGoOn) });
 	assert.deepEqual([first, second], [5, 1]);
+});
+
+test("the container a killed run left behind reserves nothing", () => {
+	const ended = spawnSync(process.execPath, ["-e", ""]);
+	assert.equal(runGoesOn(buildContainerName(process.pid, "0123abcd")), true);
+	assert.equal(runGoesOn(buildContainerName(1, "0123abcd")), true);
+	assert.equal(runGoesOn(buildContainerName(ended.pid, "0123abcd")), false);
+	assert.equal(runGoesOn("another-container"), false);
+	assert.equal(reservedStillToCome(`${buildContainerName(ended.pid, "0123abcd")} 3000\n${buildContainerName(process.pid, "0123abcd")} 2000`, ""), 2000);
 });
 
 test("only one run at a time counts the memory and starts", async () => {
