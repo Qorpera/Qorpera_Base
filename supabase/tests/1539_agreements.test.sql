@@ -127,7 +127,7 @@ begin
 	perform pg_temp.ag_makes(v_binding, 'a');
 	perform pg_temp.ag_answers(pg_temp.ag_ida(), 'seen');
 	v := pg_temp.ag_makes(v_binding, 'b', '{"agreement":1,"time":"10:00","said":[{"by":"Kim","says":"Yes."},{"by":"Booking","says":"See you."}]}');
-	perform pg_temp.base_assert(v @> '{"version":1,"mayPromise":false,"says":"Ida has seen it and means to do it, but nobody here is reminded by mail yet. Promise nothing."}' and pg_temp.ag_sees(pg_temp.ag_ida()) ->> 'state' = 'taken', '7: another line under it is no other agreement: ' || v::text);
+	perform pg_temp.base_assert(v @> '{"version":1,"mayPromise":false,"says":"Ida has seen it and means to do it, but no mail reminds them. Promise nothing."}' and pg_temp.ag_sees(pg_temp.ag_ida()) ->> 'state' = 'taken', '7: another line under it is no other agreement: ' || v::text);
 	v := pg_temp.ag_makes(v_binding, 'c', '{"agreement":1,"time":"14:30"}');
 	v_shown := pg_temp.ag_sees(pg_temp.ag_ida());
 	perform pg_temp.base_assert(v @> '{"version":2,"mayPromise":false}' and v_shown @> '{"state":"moved","time":"14:30","before":{"time":"10:00","where":"Main Street 4"},"needsYou":true,"waitsFor":"Ida","mayAnswer":["seen","cannot","done","fell_through"]}', '7: moved, whoever took it sees old and new and is asked again: ' || v_shown::text);
