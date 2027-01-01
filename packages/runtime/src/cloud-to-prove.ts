@@ -152,7 +152,7 @@ function keptByAKey(keys: readonly string[] = []): string {
 		'But whatever "You would see it like this" describes and the missing key kept from you, you have not seen';
 	if (keys.length === 0)
 		return `${unseen}, and then it is \`failed\`. Your summary then begins "Could not try without a key:" and names the key, if the thing does.`;
-	return `${unseen}, so never call it \`passed\`. Once it is published it has these keys: ${keys.join(", ")}. If one of them, and nothing else, kept a part from you, and everything else you could try works, then \`status\` is \`skipped\` and \`untried\` in \`checksSummary\` names each such part: \`part\` in a few words and in the language of the sentence above, like "the payment", and \`needs\`, the key. A part that asks for any other key, and anything you could try that does not work, makes it \`failed\`.`;
+	return `${unseen}, so never call it \`passed\`. It has these keys, and you have none of them: ${keys.join(", ")}. If one of them, and nothing else, kept a part from you, and everything else you could try works, then \`status\` is \`skipped\` and \`untried\` in \`checksSummary\` names each such part: \`part\` in a few words and in the language of the sentence above, like "the payment", and \`needs\`, the key. A part that asks for any other key, and anything you could try that does not work, makes it \`failed\`.`;
 }
 
 export function strangerBrief(turn: Extract<ToProveTurn, { kind: "stranger" }>, place: string): string {

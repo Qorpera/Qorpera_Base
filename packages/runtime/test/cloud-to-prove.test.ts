@@ -172,7 +172,7 @@ describe("what must be true", () => {
 		};
 		const brief = strangerBrief(parseToProveTurn(raw) as never, "Website");
 		expect(brief).toContain(
-			"so never call it `passed`. Once it is published it has these keys: STRIPE_KEY, MAP_KEY.",
+			"so never call it `passed`. It has these keys, and you have none of them: STRIPE_KEY, MAP_KEY.",
 		);
 		expect(brief).toContain("anything you could try that does not work, makes it `failed`");
 		expect(brief).toContain("The one exception is `skipped`");
