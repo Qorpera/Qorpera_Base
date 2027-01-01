@@ -21,6 +21,7 @@ export function decidedWords(decided: Decided | null, names: CompanyNames, now: 
 			return time
 				? t("Somebody said yes {time}. Who, we do not know.", { time })
 				: t("Who decided, we do not know.");
+		if (!time) return you ? t("You said yes.") : t("{name} said yes.", { name: names.member(byUserId) });
 		if (you) return t("You said yes {time}.", { time });
 		return t("{name} said yes {time}.", { name: names.member(byUserId), time });
 	}

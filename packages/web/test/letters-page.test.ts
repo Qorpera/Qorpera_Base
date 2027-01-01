@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { letterWhyWords } from "../src/app/letter-words.ts";
 import { LettersPage } from "../src/app/views/letters-page.ts";
-import type { Letter, Letters, LetterWhy } from "../src/cloud/letters.ts";
+import type { Letter, LetterRetry, Letters, LetterWhy } from "../src/cloud/letters.ts";
 import { parseLetters } from "../src/cloud/letters.ts";
 import { linkHref } from "../src/ui/dom.ts";
 import { id } from "./fixtures.ts";
@@ -33,7 +33,9 @@ const letter = (more: Partial<Letter> = {}): Letter => ({
 	why: why("unknown"),
 	answersTo: null,
 	mayCorrect: false,
-	mayRetry: false,
+	maybeSent: false,
+	retry: null,
+	sentBy: null,
 	...more,
 });
 const waits = (more: Partial<Letter> = {}): Letter =>
@@ -73,7 +75,7 @@ async function opened(first: Letters) {
 			async (_letter: Letter, _id: string, _subject: string, _text: string): Promise<string | undefined> =>
 				undefined,
 		),
-		retry: vi.fn(async (_letter: Letter, _id: string, _again: boolean): Promise<string | undefined> => undefined),
+		retry: vi.fn(async (_letter: Letter, _id: string, _retry: LetterRetry): Promise<string | undefined> => undefined),
 		askFirst: vi.fn(async (on: boolean) => ({ on, by: "Ida", at: back(0), mayChange: true })),
 		mine: (name: string) => name === "Ida",
 		mailbox: () => "#/mailbox",
@@ -183,16 +185,61 @@ describe("the letters", () => {
 			letterId: id(903),
 			state: "failed",
 			to: ["ole@example.invalid"],
-			mayRetry: true,
+			retry: "new",
+			by: "Ida",
 			why: why("corrected", { by: "Ida", at: back(5) }),
 		});
 		const { host } = await opened(letters([failed, letter()]));
-		expect(text(".letters-waiting summary small")).toContain("It could not be sent");
+		expect(text(".letters-waiting summary small")).toContain("Not sent");
 		expect(text(".letters-waiting .letter-why")).toBe("You changed the agent's letter.");
 		await press("Send it again");
-		expect(host.retry.mock.calls.map(([, , again]) => again)).toEqual([true]);
+		expect(host.retry.mock.calls.map(([, , retry]) => retry)).toEqual(["again"]);
 		expect(text(".letters-waiting summary small")).toBe("It is being sent again.");
 		expect(host.changed).toHaveBeenCalledOnce();
+	});
+
+	const unsure = (more: Partial<Letter> = {}) =>
+		letter({
+			letterId: id(904),
+			state: "failed",
+			by: "Ida",
+			maybeSent: true,
+			retry: "same",
+			why: why("corrected", { by: "Ida", at: back(5) }),
+			...more,
+		});
+
+	it("says that it may have been sent where nobody knows, and sends the same letter again", async () => {
+		const { host } = await opened(letters([unsure()]));
+		expect(text(".letters-waiting summary small")).toContain("Maybe sent: no answer came back when it was sent");
+		expect(text(".letters-waiting")).not.toContain("Not sent");
+		await press("Send it again");
+		expect(host.retry.mock.calls.map(([, , retry]) => retry)).toEqual(["again"]);
+	});
+
+	it("asks first where a second letter would go, and sends nothing before that yes", async () => {
+		const { host } = await opened(letters([unsure({ retry: "ask" })]));
+		await press("Send it again");
+		expect(host.retry).not.toHaveBeenCalled();
+		await press("It may have reached them. Send it anyway?");
+		expect(host.retry.mock.calls.map(([, , retry]) => retry)).toEqual(["sure"]);
+	});
+
+	it("can only be left once its words are gone", async () => {
+		const { host } = await opened(letters([unsure({ retry: "gone", text: null })]));
+		expect(all(".letter-acts button").map((item) => item.textContent)).toEqual(["Leave it"]);
+		await press("Leave it");
+		expect(host.retry.mock.calls.map(([, , retry]) => retry)).toEqual(["leave"]);
+		expect(text(".letters-waiting summary small")).toBe("You left it at that.");
+	});
+
+	it("says before the press in whose name it goes, and keeps the writer beside the sender", async () => {
+		const { to } = await opened(letters([unsure({ retry: "ask", by: "Kim" })]));
+		expect(text(".letter-answers")).toContain("It is sent in your name. Kim wrote the words.");
+		await to(letters([unsure({ by: "Kim" })]));
+		expect(text(".letter-answers")).toContain("It goes out once more as it is, under the name Kim.");
+		await to(letters([letter({ by: "Kim", sentBy: "Ida" })]));
+		expect(text(".letter summary small")).toContain("written by Kim, sent by Ida");
 	});
 
 	it("offers neither where the failed letter is somebody else's to solve", async () => {
@@ -220,6 +267,15 @@ describe("the letters", () => {
 		await to(letters([], { askFirst: { on: true, by: "Anna", at: back(3), mayChange: false } }));
 		expect([box().checked, box().disabled]).toEqual([true, true]);
 		expect(text(".letters-first p")).toMatch(/Anna switched it on .+\.$/);
+	});
+
+	it("says in two sentences what stands here, and the rest behind a press", async () => {
+		await opened(letters([]));
+		expect(text(".letters-foot > p")).toBe(
+			"The letters from the company's own addresses stand here. What an app sends by itself does not.",
+		);
+		expect(document.querySelector<HTMLDetailsElement>(".letters-foot details")!.open).toBe(false);
+		expect(text(".letters-foot details")).toContain("What went out from a connected mailbox has its text there.");
 	});
 
 	it("opens the one letter it was asked for, and leads to the whole mailbox", async () => {

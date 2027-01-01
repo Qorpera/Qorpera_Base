@@ -176,7 +176,7 @@ export class AgreementCards {
 			),
 			acts,
 			says,
-			mails ? null : h("p", { class: "letters-note" }, t("Nobody is told about this by mail yet.")),
+			mails ? null : h("p", { class: "letters-note" }, t("We do not remind you of it by mail yet.")),
 		);
 		return el;
 	}

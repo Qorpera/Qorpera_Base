@@ -21,7 +21,7 @@ import { lettersHash } from "../src/app/router.ts";
 import { attachSurfaces } from "../src/app/surfaces-store.ts";
 import { attachThreads, type Threads } from "../src/app/threads.ts";
 import { CompanyHome, type CompanyHomeHost } from "../src/app/views/company-home.ts";
-import { SessionList } from "../src/app/views/session-list.ts";
+import { hasAgreementCard, SessionList } from "../src/app/views/session-list.ts";
 import { SessionRail } from "../src/app/views/session-rail.ts";
 import { CloudRpcError } from "../src/cloud/client.ts";
 import {
@@ -102,6 +102,7 @@ const day = (changes: Partial<CompanySessionsView["day"]> = {}): CompanySessions
 	undone: [],
 	strangerCan: [],
 	mailsSent: 0,
+	lettersOpen: true,
 	mailsWait: 0,
 	callsMade: 0,
 	serviceActs: 0,
@@ -690,7 +691,7 @@ describe("the company's page", () => {
 			sessionId: id(903),
 		});
 		expect([needName(failed, names), needLine(failed)]).toEqual([
-			"Your letter to ole@example.invalid did not arrive",
+			"Not sent: letter to ole@example.invalid",
 			"Your bike",
 		]);
 	});
@@ -709,6 +710,52 @@ describe("the company's page", () => {
 			/Whether somebody said no, we do not know\.$/,
 		);
 		expect(said({ how: "no", byUserId: id(70), at })).toMatch(/^Kim said no .+\.$/);
+	});
+
+	it("says of a letter nobody knows about that it may have been sent", () => {
+		const names = { me: userA.id, agent: () => "An agent", member: () => "Anna" };
+		expect(needName(need({ kind: "letter_unsure", title: "Your bike", what: "Ole" }), names)).toBe(
+			"Maybe sent: letter to Ole",
+		);
+	});
+
+	it("shows an agreement once: as its card where that stands, and as a line elsewhere", async () => {
+		const { company } = await opened(view());
+		const standing = [{ agreementId: id(990), needsYou: true, day: "2027-01-06", time: null, with: { name: "Kim" } }];
+		attachAgreements(company, { state: { view: { standing, past: [] } } } as unknown as CompanyAgreements);
+		const waits = (sessionId: string) =>
+			need({ kind: "agreement", title: "Look at the kitchen", sessionId, surfaceSlug: null });
+		const list = new SessionList(company, vi.fn());
+		list.update(view({ needs: [waits(id(990))] }), NOW);
+		expect(list.el.textContent).toContain("Look at the kitchen");
+		list.beside = (item) => hasAgreementCard(company, item);
+		list.update(view({ needs: [waits(id(990))] }), NOW);
+		expect(list.el.textContent).not.toContain("Look at the kitchen");
+		list.update(view({ needs: [waits(id(991))] }), NOW);
+		expect(list.el.textContent).toContain("Look at the kitchen");
+	});
+
+	it("promises nothing a database from before does not answer", async () => {
+		const now = view({
+			made: [thing({ state: "live", at: back(20) })],
+			day: day({ atWorkSeconds: 600, mailsSent: 2 }),
+		});
+		const before = { ...JSON.parse(JSON.stringify(now)), schema: "qorpera.company-sessions/v1" };
+		delete before.day.lettersOpen;
+		for (const item of before.made) {
+			delete item.decided;
+			delete item.publishedAt;
+		}
+		const read = parseCompanySessions(before);
+		expect([read.day.lettersOpen, read.made[0]!.decided]).toEqual([false, undefined]);
+		await opened(read);
+		expect(document.querySelector(".company-home")!.textContent).toContain("2 went out");
+		const links = [...document.querySelectorAll<HTMLAnchorElement>(".company-home a")].map((item) => linkHref(item));
+		expect(links.filter((href) => href?.includes("/letters"))).toEqual([]);
+		expect(document.querySelector(".company-home")!.textContent).not.toMatch(/we do not know/);
+		expect(document.querySelectorAll(".company-thing-decided, .company-home [role=alert]:not(:empty)")).toHaveLength(
+			0,
+		);
 	});
 
 	it("drops an agreement from what waits as soon as it is answered", async () => {

@@ -57,7 +57,7 @@ interface Target {
 
 export function targetHref(company: CompanyController, target: Target): string | undefined {
 	const profileId = company.profile.profileId;
-	if (target.kind === "letter" || target.kind === "letter_failed")
+	if (target.kind === "letter" || target.kind === "letter_failed" || target.kind === "letter_unsure")
 		return lettersHash(profileId, target.sessionId ?? undefined);
 	if (target.kind === "agreement" && target.sessionId) return `#/c/${profileId}/agreement/${target.sessionId}`;
 	if (target.surfaceSlug && !threadsOn(company)) return surfaceHash(profileId, target.surfaceSlug);
@@ -187,20 +187,14 @@ export class SessionList {
 		if (shown) this.update(shown.view, shown.now, this.#active, shown.threads);
 	}
 
+	beside: (need: CompanyNeed) => boolean = () => false;
+
 	update(view: CompanySessionsView | undefined, now: number, activeId?: string, threads?: ThreadRows): void {
 		this.#active = activeId;
 		this.#shown = { view, now, ...(threads ? { threads } : {}) };
 		this.el.classList.toggle("has-threads", threads !== undefined);
 		const names = companyNames(this.#company);
-		const agreed = agreementsOf(this.#company)?.state.view;
-		const answered = new Set(
-			[...(agreed?.standing ?? []), ...(agreed?.past ?? [])]
-				.filter((item) => !item.needsYou)
-				.map((item) => item.agreementId),
-		);
-		const needs = (view?.needs ?? []).filter(
-			(need) => need.kind !== "agreement" || !answered.has(need.sessionId ?? ""),
-		);
+		const needs = openNeeds(this.#company, view).filter((need) => need.kind !== "agreement" || !this.beside(need));
 		const lately = needs.filter((need) => !hasWaitedLong(need, now));
 		const first = lately.length > NEEDS_SHOWN + 1 ? lately.slice(0, NEEDS_SHOWN) : lately;
 		const hidden = lately.length - first.length;
@@ -359,6 +353,21 @@ export class SessionList {
 		if (focused) queueMicrotask(() => el.isConnected && el.focus({ preventScroll: true }));
 		return el;
 	}
+}
+
+export function openNeeds(company: CompanyController, view: CompanySessionsView | undefined): readonly CompanyNeed[] {
+	const agreed = agreementsOf(company)?.state.view;
+	const answered = new Set(
+		[...(agreed?.standing ?? []), ...(agreed?.past ?? [])]
+			.filter((item) => !item.needsYou)
+			.map((item) => item.agreementId),
+	);
+	return (view?.needs ?? []).filter((need) => need.kind !== "agreement" || !answered.has(need.sessionId ?? ""));
+}
+
+export function hasAgreementCard(company: CompanyController, need: CompanyNeed): boolean {
+	const standing = agreementsOf(company)?.state.view?.standing ?? [];
+	return need.kind === "agreement" && standing.some((item) => item.agreementId === need.sessionId);
 }
 
 export function mailboxHref(company: CompanyController): string | undefined {

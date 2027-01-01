@@ -95,7 +95,6 @@ export const LETTERS: Readonly<Record<string, string>> = {
 	"The letter it names: {from}, “{subject}”, {time}.": "Brevet, den henviser til: {from}, »{subject}«, {time}.",
 	"No letter stands behind this.": "Der står intet brev bag.",
 	"Open the agent": "Åbn agenten",
-	"Nobody is told about this by mail yet.": "Ingen får besked om det på mail endnu.",
 	"It has changed since you looked. Look once more.": "Det er ændret, siden du så det. Se en gang til.",
 	"Somebody else has taken it meanwhile.": "En anden har taget det imens.",
 	"It is over already.": "Det er allerede overstået.",
@@ -135,13 +134,33 @@ export const LETTERS: Readonly<Record<string, string>> = {
 	"Send it again": "Send det igen",
 	"Leave it": "Lad det ligge",
 	"It is being sent again.": "Det bliver sendt igen nu.",
-	"It was not sent, and you left it at that.": "Det blev ikke sendt, og du lod det ligge.",
 	"The company has sent as many letters as it may for now.":
 		"Virksomheden har sendt så mange breve, som den må lige nu.",
 	"It did not work. Try again shortly.": "Det lykkedes ikke. Prøv igen om lidt.",
-	"Your letter to {name} did not arrive": "Dit brev til {name} kom ikke frem",
 	"It was dropped {time}. Whether somebody said no, we do not know.":
 		"Det faldt bort {time}. Om nogen sagde nej, ved vi ikke.",
 	"Dropped {time}, when {name} ended the agent.": "Faldt bort {time}, da {name} afsluttede agenten.",
 	"Dropped {time}, when {name} put the whole thing away.": "Faldt bort {time}, da {name} lagde det hele væk.",
+	"We do not remind you of it by mail yet.": "Vi minder dig ikke om det på mail endnu.",
+	"Not sent: letter to {name}": "Ikke sendt: brev til {name}",
+	"Maybe sent: letter to {name}": "Måske sendt: brev til {name}",
+	"Maybe sent: no answer came back when it was sent": "Måske sendt: vi fik intet svar fra posthuset",
+	"It may have reached them. Look at it once more before you send it.":
+		"Det kan være nået frem. Se på det en gang til, før du sender det.",
+	"The mailbox is paused or removed, so nothing goes out from it.":
+		"Postkassen er sat på pause eller fjernet, så der går ikke noget ud fra den.",
+	"It goes out once more as it is, under the name {name}.": "Det går ud igen, som det er, i navnet {name}.",
+	"It is sent in your name. {name} wrote the words.": "Det sendes i dit navn. Ordene er skrevet af {name}.",
+	"Its words are no longer kept, so it can not be sent again.":
+		"Ordene bliver ikke gemt længere, så det kan ikke sendes igen.",
+	"It may have reached them. Send it anyway?": "Det kan være nået frem. Send det alligevel?",
+	"You left it at that.": "Du lod det ligge.",
+	"written by {name}, sent by {sender}": "skrevet af {name}, sendt af {sender}",
+	"The letters from the company's own addresses stand here. What an app sends by itself does not.":
+		"Her står brevene fra virksomhedens egne adresser. Det, en app selv sender, står ikke her.",
+	"What else does not stand here?": "Hvad står ellers ikke her?",
+	"What went out from a connected mailbox has its text there. What an agent does on a website or with a command stands here only when one of you said yes to it or its check found that it reaches outside.":
+		"Det, der er gået ud fra en tilknyttet postkasse, står i den. Det, en agent gør på en hjemmeside eller med en kommando, står her kun, når en af jer har sagt ja, eller tjekket fandt, at det når ud.",
+	"You said yes.": "Du sagde ja.",
+	"{name} said yes.": "{name} sagde ja.",
 };

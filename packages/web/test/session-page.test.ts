@@ -422,6 +422,14 @@ describe("the session's page", () => {
 		expect(notes).toEqual([expect.stringMatching(/^You said yes .+\.$/), "Nobody said yes: it went live by itself."]);
 	});
 
+	it("keeps the name of a yes where a database from before says no more", async () => {
+		await opened(
+			facts({ seen: true, made: [made({ status: "merged", liveAt: back(14), yes: true, yesBy: userA.id })] }),
+			workspace([session(["merged"], { state: "completed" })]),
+		);
+		expect(text(".thread-thing-note")).toBe("You said yes.");
+	});
+
 	it("takes back what one of its changes put live, and says what stands in the way", async () => {
 		const can = (answer: "yes" | "no", why: string | null = null) => ({
 			answer,

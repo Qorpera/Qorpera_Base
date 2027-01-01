@@ -134,6 +134,6 @@ describe("what we have promised somebody outside", () => {
 			"It is a day away or less, and nobody has taken it.",
 			`${ONE.with.name} waits for an answer, and no agent can write to them. Somebody here has to.`,
 		]);
-		expect(text(".agreement .letters-note")).toBe("Nobody is told about this by mail yet.");
+		expect(text(".agreement .letters-note")).toBe("We do not remind you of it by mail yet.");
 	});
 });

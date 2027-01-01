@@ -3675,6 +3675,10 @@ export function mountApplication(
 			}
 			case "letters": {
 				const { profileId } = controller.profile;
+				if (companySessionsOf(controller)?.state.view?.day.lettersOpen === false) {
+					navigate({ name: "company", profileId, section: "home" }, true);
+					return;
+				}
 				lettersPage ??= {
 					company: controller,
 					view: new LettersPage({
@@ -3682,7 +3686,7 @@ export function mountApplication(
 						answerAt: (sessionId) => sessionHash(profileId, sessionId),
 						answer: (letter, yes) => answerLetter(controller, letter, yes),
 						correct: (letter, sendId, subject, text) => correctLetter(cloud, letter, sendId, subject, text),
-						retry: (letter, sendId, again) => retryLetter(cloud, letter, sendId, again),
+						retry: (letter, sendId, retry) => retryLetter(cloud, letter, sendId, retry),
 						askFirst: (on) => askBeforeLetters(cloud, profileId, on),
 						mine: (name) => isOwnName(controller, name),
 						mailbox: () => mailboxHref(controller),

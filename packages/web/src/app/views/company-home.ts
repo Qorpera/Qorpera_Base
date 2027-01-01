@@ -32,7 +32,15 @@ import { threadsOf, threadsOn } from "../threads.ts";
 import { AgreementCards, type AgreementsHost } from "./agreements.ts";
 import { OldList } from "./old-list.ts";
 import { openEverybody } from "./open-everybody.ts";
-import { companyNames, mailboxHref, openTarget, SessionList, sessionFigure } from "./session-list.ts";
+import {
+	companyNames,
+	hasAgreementCard,
+	mailboxHref,
+	openNeeds,
+	openTarget,
+	SessionList,
+	sessionFigure,
+} from "./session-list.ts";
 import { threadRows } from "./thread-list.ts";
 
 const SHOWN_AT_FIRST = 12;
@@ -143,6 +151,7 @@ export class CompanyHome {
 		this.#company = company;
 		this.#host = host;
 		this.#sessions = new SessionList(company, () => this.openOld());
+		this.#sessions.beside = (need) => hasAgreementCard(company, need);
 		this.#old = new OldList(company, this.#lifetime.signal);
 		this.#agreements = new AgreementCards({
 			answer: (agreement, answer, says) => host.answerAgreement(agreement, answer, says),
@@ -311,7 +320,10 @@ export class CompanyHome {
 		);
 		this.#drawStill(view, now);
 		this.#drawDay(view, now);
-		this.#old.update(view?.needs.filter((need) => hasWaitedLong(need, now)) ?? [], writable);
+		this.#old.update(
+			openNeeds(this.#company, view).filter((need) => hasWaitedLong(need, now)),
+			writable,
+		);
 		if (view && wantsOld.delete(this.#company)) queueMicrotask(() => this.openOld());
 		this.#drawChips(view, writable);
 		this.#agreements.update(agreementsOf(this.#company)?.state.view, now);
@@ -402,7 +414,7 @@ export class CompanyHome {
 				return this.#writable ? button(t("Switch its check-in on"), () => this.#host.turnCheckInOn()) : null;
 			case "needs":
 				return button(t("See what waits for you"), () => {
-					const first = companySessionsOf(this.#company)?.state.view?.needs[0];
+					const [first] = openNeeds(this.#company, companySessionsOf(this.#company)?.state.view);
 					if (first) openTarget(this.#company, first);
 				});
 			default:
@@ -413,6 +425,18 @@ export class CompanyHome {
 	showAgreement(agreementId: string | undefined): void {
 		this.#agreements.show(agreementId);
 		this.update();
+	}
+
+	// WHY: the page is there before the database that knows the letters, and a press that leads nowhere is worse than none.
+	#letterPlace(): string | undefined {
+		return companySessionsOf(this.#company)?.state.view?.day.lettersOpen
+			? lettersHash(this.#company.profile.profileId)
+			: mailboxHref(this.#company);
+	}
+
+	#letterLink(words: string): HTMLElement {
+		const href = this.#letterPlace();
+		return href ? h("a", { href }, words) : h("strong", null, words);
 	}
 
 	#drawKnows(): void {
@@ -464,9 +488,7 @@ export class CompanyHome {
 										h(
 											"dd",
 											null,
-											fact.letters
-												? h("a", { href: lettersHash(this.#company.profile.profileId) }, fact.value)
-												: h("strong", null, fact.value),
+											fact.letters ? this.#letterLink(fact.value) : h("strong", null, fact.value),
 											fact.note ? h("small", null, fact.note) : null,
 										),
 									),
@@ -526,17 +548,7 @@ export class CompanyHome {
 					words?.more.map((fact) =>
 						h("li", null, h("span", null, fact.label), h("span", { class: "company-live-when" }, fact.value)),
 					),
-					mails
-						? h(
-								"li",
-								null,
-								h(
-									"a",
-									{ href: lettersHash(this.#company.profile.profileId) },
-									`${mails.label}: ${mails.value}`,
-								),
-							)
-						: null,
+					mails ? h("li", null, this.#letterLink(`${mails.label}: ${mails.value}`)) : null,
 				),
 				unseen,
 			];
@@ -736,7 +748,7 @@ export class CompanyHome {
 		if (thing.kind === "interface")
 			return threadsOn(this.#company) ? thingHash(profileId, thing.slug) : surfaceHash(profileId, thing.slug);
 		if (thing.kind === "site") return thing.site ? siteHash(profileId, thing.slug) : (thing.address ?? undefined);
-		return lettersHash(profileId);
+		return this.#letterPlace();
 	}
 
 	#card(thing: CompanyThing, pictured: boolean, now: number): Card {
@@ -745,7 +757,10 @@ export class CompanyHome {
 		const maker = threadsOf(this.#company)?.state.view?.threads.find((item) => item.threadId === thing.threadId);
 		const line = thingLine(thing, now, mayDecide, maker?.name);
 		const decided =
-			(thing.decided || ["live", "elsewhere"].includes(thing.state)) && thing.kind !== "mail" && thing.at
+			thing.decided !== undefined &&
+			(thing.decided || ["live", "elsewhere"].includes(thing.state)) &&
+			thing.kind !== "mail" &&
+			thing.at
 				? decidedWords(thing.decided, companyNames(this.#company), now)
 				: "";
 		const known = surfacesOf(this.#company);

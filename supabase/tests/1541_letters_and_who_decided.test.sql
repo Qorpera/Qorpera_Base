@@ -179,8 +179,8 @@ begin
 	select string_agg(entry.says, '|') into v_talk from public.qorpera_thread_entries as entry where entry.thread_id = (pg_temp.tr_thread()).id and entry.says like 'My letter to new@example.com did not go out%';
 	perform pg_temp.base_assert(v_talk is not null and v_talk not like '%|%', '8: when it does not go out the agent is told that, once: ' || coalesce(v_talk, 'nothing'));
 	v_day := pg_temp.tr_dana(format('select public.qorpera_read_company_sessions(%L)', pg_temp.clp_company()));
-	perform pg_temp.base_assert((select need.value ->> 'sessionId' = v_sent ->> 'mailId' and need.value ->> 'what' = 'new@example.com' from jsonb_array_elements(v_day -> 'needs') as need(value) where need.value ->> 'kind' = 'letter_failed'), '8: and she has it to solve: ' || (v_day ->> 'needs'));
-	perform pg_temp.base_assert((select letter.value -> 'mayRetry' = 'true' and letter.value ->> 'state' = 'failed' from jsonb_array_elements(pg_temp.lw_letters() -> 'letters') as letter(value) where letter.value ->> 'letterId' = v_sent ->> 'mailId'), '8: where the letter stands');
+	perform pg_temp.base_assert((select need.value ->> 'sessionId' = v_sent ->> 'mailId' and need.value ->> 'what' = 'new@example.com' and v_day #> '{day,lettersOpen}' = 'true' from jsonb_array_elements(v_day -> 'needs') as need(value) where need.value ->> 'kind' = 'letter_failed'), '8: and she has it to solve: ' || (v_day ->> 'needs'));
+	perform pg_temp.base_assert((select letter.value ->> 'retry' = 'new' and letter.value -> 'maybeSent' = 'false' and letter.value ->> 'state' = 'failed' from jsonb_array_elements(pg_temp.lw_letters() -> 'letters') as letter(value) where letter.value ->> 'letterId' = v_sent ->> 'mailId'), '8: where the letter stands');
 	insert into auth.users(id, email, raw_user_meta_data) values ('15410000-0000-4000-8000-000000000001', 'ida41@example.test', '{"name":"Ida"}');
 	insert into public.qorpera_profile_members(profile_id, user_id, email, role) values (pg_temp.clp_company(), '15410000-0000-4000-8000-000000000001', 'ida41@example.test', 'owner');
 	perform pg_temp.base_assert(pg_temp.cis_error(format('select pg_temp.cis_member(%L, %L)', '15410000-0000-4000-8000-000000000001', format('select public.qorpera_answer_failed_letter(%L, %L, true)', v_sent ->> 'mailId', extensions.gen_random_uuid()))) <> 'ok',
@@ -204,6 +204,100 @@ begin
 		and exists (select 1 from public.qorpera_session_events as event where event.session_id = v_review.card_session_id and event.body::text like '%My letter did not go out.%')
 		and not exists (select 1 from public.qorpera_session_turn_requests as asked join public.qorpera_session_inputs as input on input.id = asked.input_id where input.body ->> 'text' = 'My letter did not go out.'),
 		'8: an agent without a thread has the line in the conversation of its card, and nothing is started by it');
+end $$;
+rollback to savepoint lw_ready;
+
+create function pg_temp.lw_corrected(p_call text, p_to text) returns uuid language plpgsql as $$
+declare v_waits uuid; v jsonb;
+begin
+	perform pg_temp.lw_as(pg_temp.cis_dana());
+	v_waits := pg_temp.lw_asks(p_call, p_to);
+	v := pg_temp.tr_dana(format('select public.qorpera_send_letter_corrected(%L, %L, %L, %L)', v_waits, extensions.gen_random_uuid(), 'Your bike', 'We come on Thursday.'));
+	perform pg_temp.tr_committed();
+	return (v ->> 'mailId')::uuid;
+end $$;
+create function pg_temp.lw_tried(p_mail uuid, p_error text, p_retryable boolean) returns jsonb language plpgsql as $$
+declare v_lease uuid := extensions.gen_random_uuid(); v jsonb;
+begin
+	update public.qorpera_company_mail_outbox set next_attempt_at = clock_timestamp() - interval '1 second' where id = p_mail and status in ('pending', 'retrying');
+	v := (select item.value from jsonb_array_elements(public.qorpera_claim_company_mail(50, v_lease)) as item(value) where item.value ->> 'mailId' = p_mail::text);
+	if p_error is not null then perform public.qorpera_fail_company_mail(p_mail, v_lease, p_error, p_retryable); end if;
+	return v;
+end $$;
+create function pg_temp.lw_letter(p_mail uuid) returns jsonb language sql as $$
+	select letter.value from jsonb_array_elements(pg_temp.lw_letters() -> 'letters') as letter(value) where letter.value ->> 'letterId' = p_mail::text
+$$;
+create function pg_temp.lw_need(p_mail uuid) returns text language sql as $$
+	select coalesce((select need.value ->> 'kind' || ' ' || (need.value ->> 'what') from jsonb_array_elements(pg_temp.tr_dana(format('select public.qorpera_read_company_sessions(%L)', pg_temp.clp_company())) -> 'needs') as need(value) where need.value ->> 'sessionId' = p_mail::text), 'nothing')
+$$;
+create function pg_temp.lw_answers(p_mail uuid, p_again boolean, p_sure boolean default false, p_press uuid default extensions.gen_random_uuid()) returns text language sql as $$
+	select pg_temp.cis_error(format('select pg_temp.tr_dana(%L)', format('select public.qorpera_answer_failed_letter(%L, %L, %L, %L)', p_mail, p_press, p_again, p_sure)))
+$$;
+create function pg_temp.lw_last_word() returns text language sql as $$ select entry.says from public.qorpera_thread_entries as entry where entry.thread_id = (pg_temp.tr_thread()).id and entry.from_kind = 'member' order by entry.seq desc limit 1 $$;
+create function pg_temp.lw_rows(p_to text) returns integer language sql as $$ select count(*)::integer from public.qorpera_company_mail_outbox as mail where mail.recipients_to = array[p_to] $$;
+
+do $$
+declare v_mail uuid; v jsonb; v_press uuid := extensions.gen_random_uuid(); v_new uuid;
+begin
+	perform pg_temp.lw_as(pg_temp.cis_dana());
+	update public.qorpera_profile_members set role = 'admin' where profile_id = pg_temp.clp_company() and user_id = pg_temp.cis_dana();
+	perform pg_temp.lw_mailbox();
+	perform pg_temp.tr_starts();
+
+	v_mail := pg_temp.lw_corrected('a1', 'refused@example.com');
+	v := pg_temp.lw_tried(v_mail, 'Invalid `to` field (422/validation_error)', false);
+	perform pg_temp.base_assert(v is not null and (pg_temp.lw_letter(v_mail) @> '{"state":"failed","maybeSent":false,"retry":"new"}') and pg_temp.lw_need(v_mail) = 'letter_failed refused@example.com', '11: an address that was refused at once has heard nothing: ' || pg_temp.lw_letter(v_mail)::text);
+	perform public.qorpera_letters_pass(clock_timestamp());
+	perform pg_temp.base_assert(pg_temp.lw_last_word() like 'My letter to refused@example.com did not go out, so they have heard nothing from us.%', '11: and the agent is told that: ' || pg_temp.lw_last_word());
+	perform pg_temp.base_assert(pg_temp.lw_answers(v_mail, true) = 'ok' and pg_temp.lw_rows('refused@example.com') = 2, '11: sent again it is a new letter');
+
+	v_mail := pg_temp.lw_corrected('b1', 'quiet@example.com');
+	perform pg_temp.lw_tried(v_mail, 'The request timed out', true);
+	perform pg_temp.base_assert(pg_temp.lw_letter(v_mail) @> '{"state":"sending","maybeSent":false,"retry":null}' and pg_temp.lw_need(v_mail) = 'nothing', '12: as long as it is tried again nobody has to do anything');
+	update public.qorpera_company_mail_outbox set attempt_count = 7 where id = v_mail;
+	perform pg_temp.lw_tried(v_mail, 'The request timed out', true);
+	perform pg_temp.base_assert(pg_temp.lw_letter(v_mail) @> '{"state":"failed","maybeSent":true,"retry":"same"}' and pg_temp.lw_need(v_mail) = 'letter_unsure quiet@example.com', '12: after tries without an answer nobody knows: ' || pg_temp.lw_letter(v_mail)::text);
+	perform public.qorpera_letters_pass(clock_timestamp());
+	perform pg_temp.base_assert(pg_temp.lw_last_word() like 'My letter to quiet@example.com may have reached them or not:%' and pg_temp.lw_last_word() not like '%heard nothing%', '12: and the agent is told no more than that: ' || pg_temp.lw_last_word());
+	perform pg_temp.base_assert(pg_temp.lw_answers(v_mail, true, false, v_press) = 'ok' and pg_temp.lw_answers(v_mail, true, false, v_press) = 'ok' and pg_temp.lw_rows('quiet@example.com') = 1, '12: sent again it is the same letter, so that its key holds');
+	v := pg_temp.lw_tried(v_mail, 'The address is refused now (422/validation_error)', false);
+	perform pg_temp.base_assert(v ->> 'mailId' = v_mail::text and v ->> 'attemptCount' = '2' and v ->> 'text' = 'We come on Thursday.' and pg_temp.lw_letter(v_mail) @> '{"maybeSent":true,"retry":"same"}', '12: a later no says nothing of the try without an answer: ' || v::text);
+
+	update public.qorpera_company_mail_outbox set created_at = clock_timestamp() - interval '19 hours 59 minutes' where id = v_mail;
+	perform pg_temp.base_assert(pg_temp.lw_letter(v_mail) ->> 'retry' = 'same', '13: so long the key is safe');
+	update public.qorpera_company_mail_outbox set created_at = clock_timestamp() - interval '20 hours 1 minute' where id = v_mail;
+	perform pg_temp.base_assert(pg_temp.lw_letter(v_mail) ->> 'retry' = 'ask' and pg_temp.lw_answers(v_mail, true) like '55000%' and pg_temp.lw_rows('quiet@example.com') = 1, '13: later the press asks first, and nothing goes without that yes: ' || pg_temp.lw_answers(v_mail, true));
+	perform pg_temp.base_assert(pg_temp.lw_answers(v_mail, true, true) = 'ok' and pg_temp.lw_rows('quiet@example.com') = 2, '13: with it a new letter goes');
+
+	v_mail := pg_temp.lw_corrected('d1', 'left@example.com');
+	update public.qorpera_company_mail_outbox set status = 'failed', attempt_count = 8, settled_at = clock_timestamp() where id = v_mail;
+	perform pg_temp.base_assert(pg_temp.lw_answers(v_mail, false) = 'ok' and pg_temp.lw_need(v_mail) = 'nothing' and pg_temp.lw_last_word() like 'Nobody knows whether my letter to left@example.com reached them, and I leave it at that.%', '14: left alone the agent is not told that they heard nothing: ' || pg_temp.lw_last_word());
+
+	v_mail := pg_temp.lw_corrected('e1', 'paused@example.com');
+	update public.qorpera_event_hooks set status = 'paused' where purpose = 'mail' and profile_id = pg_temp.clp_company();
+	perform pg_temp.lw_tried(v_mail, null, null);
+	perform pg_temp.base_assert((select mail.status = 'cancelled' from public.qorpera_company_mail_outbox as mail where mail.id = v_mail) and pg_temp.lw_letter(v_mail) @> '{"state":"failed","maybeSent":false,"retry":"new"}' and pg_temp.lw_need(v_mail) = 'letter_failed paused@example.com', '15: one that fell with its paused mailbox is not lost without a word: ' || pg_temp.lw_need(v_mail));
+	perform pg_temp.base_assert(pg_temp.lw_answers(v_mail, true) like '0A000%', '15: and goes nowhere before the mailbox is back');
+	update public.qorpera_company_mail_outbox set attempt_count = 2 where id = v_mail;
+	perform pg_temp.base_assert(pg_temp.lw_letter(v_mail) ->> 'retry' = 'same' and pg_temp.lw_answers(v_mail, true) like '0A000%', '15: nor does the same letter');
+	update public.qorpera_company_mail_outbox set body = null where id = v_mail;
+	perform pg_temp.base_assert(pg_temp.lw_letter(v_mail) ->> 'retry' = 'gone' and pg_temp.lw_need(v_mail) like 'letter_unsure %' and pg_temp.lw_answers(v_mail, true) like '55000%' and pg_temp.lw_answers(v_mail, false) = 'ok', '15: one whose words are gone still waits for a word');
+	update public.qorpera_event_hooks set status = 'active' where purpose = 'mail' and profile_id = pg_temp.clp_company();
+
+	v_mail := pg_temp.lw_corrected('f1', 'heir@example.com');
+	set local session_replication_role = replica;
+	insert into public.qorpera_mail_received select (jsonb_populate_record(null::public.qorpera_mail_received, jsonb_build_object('delivery_id', extensions.gen_random_uuid(), 'thread_id', repeat('h', 43), 'profile_id', mail.profile_id, 'environment_id', mail.environment_id, 'mailbox_id', mail.mailbox_id,
+		'received_at', clock_timestamp() - interval '1 hour', 'from_address', 'heir@example.com', 'from_name', 'Henry', 'subject', 'Hello', 'delivered_to', '{}', 'recipients_to', '[]'::jsonb, 'recipients_cc', '[]'::jsonb, 'authentication', '{}'::jsonb, 'automated', false, 'attachments', '[]'::jsonb, 'sender_unchecked', false))).*
+	from public.qorpera_company_mail_outbox as mail where mail.id = v_mail;
+	update public.qorpera_company_mail_outbox set status = 'failed', settled_at = clock_timestamp() where id = v_mail;
+	update public.qorpera_letter_corrections set by_user_id = extensions.gen_random_uuid(), words_by = 'Kim' where mail_id = v_mail;
+	set local session_replication_role = origin;
+	perform pg_temp.base_assert(pg_temp.lw_need(v_mail) = 'letter_failed Henry', '16: once who wrote it has left, it waits for an admin, and by the name they signed with: ' || pg_temp.lw_need(v_mail));
+	perform pg_temp.base_assert(pg_temp.lw_answers(v_mail, true) = 'ok', '16: who sends it again');
+	select correction.mail_id into v_new from public.qorpera_letter_corrections as correction where correction.words_by = 'Kim';
+	v := pg_temp.lw_letter(v_new);
+	perform pg_temp.base_assert(v_new <> v_mail and v ->> 'by' = 'Kim' and v #>> '{why,by}' = 'Kim' and v ->> 'sentBy' = (select member.display_name from public.qorpera_profile_members as member where member.profile_id = pg_temp.clp_company() and member.user_id = pg_temp.cis_dana()),
+		'16: the words stay Kim''s, and who sent them stands beside: ' || v::text);
 end $$;
 rollback to savepoint lw_ready;
 
