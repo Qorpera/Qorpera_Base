@@ -104,6 +104,7 @@ interface Opened {
 	readonly version?: CloudMemberFolderVersion;
 	text?: string;
 	image?: string;
+	pdf?: string | null;
 }
 
 interface ActivePageSlot {
@@ -124,6 +125,8 @@ const HISTORY_PAGE = 50;
 /** Text larger than this only downloads. */
 const MAX_PREVIEW_TEXT_BYTES = 1024 * 1024;
 const MAX_PREVIEW_IMAGE_BYTES = 8 * 1024 * 1024;
+const MAX_PREVIEW_PDF_BYTES = 32 * 1024 * 1024;
+const PDF_TAB_LOADS_MS = 60_000;
 const POLL_MS = 60_000;
 const SYNC_DELAY_MS = 1000;
 const LISTING_CACHE_MAX = 64;
@@ -137,6 +140,10 @@ const BINARY = new Set(
 		" ",
 	),
 );
+
+function startsAsPdf(bytes: Uint8Array | undefined): boolean {
+	return new TextDecoder("latin1").decode(bytes?.subarray(0, 1024)).includes("%PDF-");
+}
 
 function parentOf(path: string): string {
 	return path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
@@ -1206,6 +1213,19 @@ export class CompanyFolderBrowser {
 			if (type) opened.image = URL.createObjectURL(new Blob([bytes.slice()], { type }));
 			else opened.text = decodeText(bytes);
 		}
+		if (
+			opened.file &&
+			opened.file.bytes <= MAX_PREVIEW_PDF_BYTES &&
+			extension(opened.path) === "pdf" &&
+			navigator.pdfViewerEnabled !== false
+		) {
+			const pieces: Uint8Array[] = [];
+			await this.#client!.readFilePieces(opened.file, this.#signal(), (piece) => pieces.push(piece));
+			this.#live();
+			opened.pdf = startsAsPdf(pieces[0])
+				? URL.createObjectURL(new Blob(pieces as BlobPart[], { type: "application/pdf" }))
+				: null;
+		}
 		if (this.#opened?.path !== opened.path) this.#pageView = "page";
 		this.#forget(this.#opened);
 		this.#opened = opened;
@@ -1296,6 +1316,8 @@ export class CompanyFolderBrowser {
 
 	#forget(opened: Opened | null): void {
 		if (opened?.image) URL.revokeObjectURL(opened.image);
+		const pdf = opened?.pdf;
+		if (pdf) setTimeout(() => URL.revokeObjectURL(pdf), PDF_TAB_LOADS_MS);
 	}
 
 	#iconButton(name: string, label: string, action: () => void): HTMLButtonElement {
@@ -1408,7 +1430,15 @@ export class CompanyFolderBrowser {
 				"div",
 				{ class: "files-blank" },
 				icon("file"),
-				h("span", null, t("There's no preview for this file.")),
+				h(
+					"span",
+					null,
+					opened.pdf === null
+						? t("This file is named like a PDF, but it isn't one.")
+						: opened.pdf
+							? t("The PDF opens in a tab of its own.")
+							: t("There's no preview for this file."),
+				),
 				h("small", null, fmtBytes(file.bytes)),
 			);
 		const actions: HTMLElement[] = [
@@ -1427,10 +1457,18 @@ export class CompanyFolderBrowser {
 							t("{size}: too large to download here.", { size: fmtBytes(file.bytes) }),
 						),
 			);
+		if (opened.pdf)
+			actions.unshift(
+				h(
+					"a",
+					{ class: "btn btn-primary", href: opened.pdf, target: "_blank", rel: "noopener noreferrer" },
+					t("Open PDF"),
+				),
+			);
 		if (opened.version) {
 			const path = opened.path;
 			actions.unshift(
-				button(t("Show the latest"), () => void this.#run(() => this.#reopen(path)), { primary: true }),
+				button(t("Show the latest"), () => void this.#run(() => this.#reopen(path)), { primary: !opened.pdf }),
 			);
 		}
 		this.#panel(

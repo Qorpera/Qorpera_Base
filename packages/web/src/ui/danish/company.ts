@@ -31,6 +31,8 @@ export const COMPANY: Record<string, string> = {
 	"Show the latest": "Vis den nyeste",
 	"The Company File could not be read just now.": "Virksomhedsfilen kunne ikke læses lige nu.",
 	"There's no preview for this file.": "Der er ingen forhåndsvisning af denne fil.",
+	"The PDF opens in a tab of its own.": "PDF'en åbner i sin egen fane.",
+	"This file is named like a PDF, but it isn't one.": "Filen hedder noget med PDF, men det er den ikke.",
 	"This folder is empty.": "Mappen er tom.",
 	View: "Vis",
 	"and more": "og flere",

@@ -1126,6 +1126,103 @@ describe("a folder-v2 company's Company File", () => {
 		expect(host.querySelector(".storage-title")?.textContent).toBe("Documents");
 	});
 
+	describe("a PDF", () => {
+		const link = (host: HTMLElement) => host.querySelector<HTMLAnchorElement>(".files-preview-actions a");
+		const said = (host: HTMLElement) => visibleText(host.querySelector(".files-blank > span"));
+		const handed = async () => {
+			const blob = vi.mocked(URL.createObjectURL).mock.calls.at(-1)?.[0] as Blob | undefined;
+			const reader = new FileReader();
+			const read = new Promise((done) => {
+				reader.onload = done;
+			});
+			if (blob) reader.readAsText(blob);
+			await read;
+			return [blob?.type, reader.result];
+		};
+		async function shown(path: string, text: string) {
+			const made = vi.mocked(URL.createObjectURL);
+			made.mockImplementation(() => `blob:pdf-${made.mock.calls.length}`);
+			const all = await opened();
+			all.fake.contents.set(path, text);
+			all.browser.reveal(path);
+			await settle();
+			return all;
+		}
+
+		it("opens in a tab of its own, and nothing of it is drawn in the app", async () => {
+			const { host } = await shown("Offer.PDF", "%PDF-1.7 latest");
+			expect(said(host)).toBe("The PDF opens in a tab of its own.");
+			expect(link(host)?.textContent).toBe("Open PDF");
+			expect([link(host)?.getAttribute("href"), link(host)?.target, link(host)?.rel]).toEqual([
+				"blob:pdf-1",
+				"_blank",
+				"noopener noreferrer",
+			]);
+			expect(await handed()).toEqual(["application/pdf", "%PDF-1.7 latest"]);
+			expect(host.querySelector(".files-preview :is(iframe, embed, object)")).toBeNull();
+			expect(action(host, "Download")).toBeDefined();
+		});
+
+		it("is the version on screen", async () => {
+			const { fake, host } = await shown("offer.pdf", "%PDF-1.7 latest");
+			const { items } = await fake.client.pathHistory("offer.pdf");
+			fake.client.pathHistory.mockResolvedValue({
+				asOfSeq: 4,
+				items: [{ ...items[0]!, file: file("%PDF-1.7 older") }],
+				next: null,
+			});
+			await click(action(host, "History"));
+			await click(host.querySelector(".folder-history-row button"));
+			expect(visibleText(host.querySelector(".files-note"))).toContain("An earlier version");
+			expect(link(host)?.getAttribute("href")).toBe("blob:pdf-2");
+			expect(await handed()).toEqual(["application/pdf", "%PDF-1.7 older"]);
+			expect(host.querySelectorAll(".files-preview-actions .btn-primary")).toHaveLength(1);
+		});
+
+		it("is not opened when it only calls itself one", async () => {
+			for (const text of ["<!doctype html><script>1</script>", "", `${" ".repeat(1024)}%PDF-1.7`]) {
+				const { host } = await shown("letter.pdf", text);
+				expect(said(host), text).toBe("This file is named like a PDF, but it isn't one.");
+				expect(link(host), text).toBeNull();
+				expect(action(host, "Download"), text).toBeDefined();
+			}
+			expect(URL.createObjectURL).not.toHaveBeenCalled();
+			const { host } = await shown("late.pdf", `${" ".repeat(1019)}%PDF-1.7`);
+			expect(link(host)).not.toBeNull();
+		});
+
+		it("only downloads where the browser shows none, and when it is large", async () => {
+			Object.defineProperty(navigator, "pdfViewerEnabled", { configurable: true, value: false });
+			try {
+				const { fake, host } = await shown("offer.pdf", "%PDF-1.7");
+				expect(said(host)).toBe("There's no preview for this file.");
+				expect(link(host)).toBeNull();
+				expect(fake.client.readFilePieces).not.toHaveBeenCalled();
+			} finally {
+				Reflect.deleteProperty(navigator, "pdfViewerEnabled");
+			}
+			const { fake, host, browser } = await opened();
+			const large = { ...file("%PDF-1.7"), bytes: 32 * 1024 * 1024 + 1 };
+			fake.client.read.mockResolvedValue({ asOfSeq: 4, entry: { ...entry("large.pdf", "x"), file: large } });
+			browser.reveal("large.pdf");
+			await settle();
+			expect(said(host)).toBe("There's no preview for this file.");
+			expect(action(host, "Download")).toBeDefined();
+			expect(fake.client.readFilePieces).not.toHaveBeenCalled();
+		});
+
+		it("keeps its address for a minute after its window closes, so the tab can load", async () => {
+			const { host } = await shown("offer.pdf", "%PDF-1.7");
+			vi.useFakeTimers();
+			host.querySelector<HTMLElement>('.files-preview-head [aria-label="Close offer.pdf"]')!.click();
+			await settle();
+			await vi.advanceTimersByTimeAsync(59_000);
+			expect(URL.revokeObjectURL).not.toHaveBeenCalled();
+			await vi.advanceTimersByTimeAsync(1_000);
+			expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:pdf-1");
+		});
+	});
+
 	it("opens a folder link in a document it shows, here", async () => {
 		const { fake, host } = await opened();
 		fake.contents.set(
