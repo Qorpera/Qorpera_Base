@@ -23,7 +23,7 @@ import {
 	HttpIdentityRecoveryGuestTransport,
 } from "./cloud-identity-recovery-guest.ts";
 import { createHttpCloudMachineCommandGateway } from "./cloud-machine-command-http.ts";
-import { CloudNativeCodingRuntime } from "./cloud-native-coding-runtime.ts";
+import { type CloudCodingNativeControl, CloudNativeCodingRuntime } from "./cloud-native-coding-runtime.ts";
 import { CloudNativeCompanyRuntime } from "./cloud-native-company-runtime.ts";
 import { NativeHostDispatch, nativeHostRealtimeTransport } from "./cloud-native-host-dispatch.ts";
 import { parseNativeIdentityCredential, parseNativeIdentityState } from "./cloud-native-identity-credential.ts";
@@ -41,6 +41,8 @@ import {
 } from "./cloud-native-provider-service.ts";
 import type { CloudNativeToolBinding } from "./cloud-native-tool-authority.ts";
 import { HttpCloudSecretBrokerClient, issueModelLogin } from "./cloud-secret-broker-http.ts";
+import { cloudThreadHost, THREAD_HOST_MISSING, threadHostMissing } from "./cloud-thread-host.ts";
+import { CloudThreadRuntime } from "./cloud-thread-runtime.ts";
 import {
 	systemdCredentialMetadataIsSafe as credentialMetadataIsSafe,
 	type SystemdCredentialMetadata,
@@ -415,9 +417,9 @@ export async function runNativeProviderHostServiceMain(environment: NodeJS.Proce
 		const claudeProblem = secretBrokerOrigin ? await claudeBoxProblemHere() : null;
 		if (claudeProblem) console.error(`This host offers no Claude runs: ${claudeProblem}`);
 		const claudeRuns = claudeProblem === null;
-		const coding =
+		const codingHost =
 			codingConfiguration && codingToken && codingControl
-				? new CloudNativeCodingRuntime({
+				? {
 						control: {
 							call: (method, args, checked) => codingControl.call(method, args, checked),
 							describeToolAuthority: (value, checked) => controlPlane.describeToolAuthority(value, checked),
@@ -427,8 +429,8 @@ export async function runNativeProviderHostServiceMain(environment: NodeJS.Proce
 								controlPlane.completeToolOperation(value, input, checked),
 							completeFolderToolOperation: (value, input, checked) =>
 								controlPlane.completeFolderToolOperation(value, input, checked),
-						},
-						gateway: (binding) =>
+						} satisfies CloudCodingNativeControl,
+						gateway: (binding: CloudNativeToolBinding) =>
 							createHttpCloudCodingCommandGateway({
 								url: codingConfiguration.url,
 								token: codingToken,
@@ -437,6 +439,37 @@ export async function runNativeProviderHostServiceMain(environment: NodeJS.Proce
 								authorize: async () => {},
 								pages: commandPages,
 							}),
+					}
+				: undefined;
+		const missing = threadHostMissing({
+			coding: codingHost !== undefined,
+			vault: Boolean(secretBrokerOrigin && secretBrokerToken),
+			box: claudeRuns,
+		});
+		if (missing) console.error(`This host carries no threads: ${missing}`);
+		const threads =
+			codingHost && codingConfiguration && codingToken && secretBrokerOrigin && secretBrokerToken && claudeRuns
+				? new CloudThreadRuntime({
+						...codingHost,
+						threads: pathControl,
+						binarySha256: runtimeConfiguration.binarySha256,
+						host: cloudThreadHost({
+							coding: { url: codingConfiguration.url, token: codingToken },
+							holder,
+							logins: {
+								origin: secretBrokerOrigin,
+								runtimeToken: secretBrokerToken,
+								companyId: state.companyId,
+								holder,
+							},
+							paths: pathControl,
+						}),
+					})
+				: undefined;
+		const coding =
+			codingHost && codingConfiguration && codingToken
+				? new CloudNativeCodingRuntime({
+						...codingHost,
 						command: runtimeConfiguration.command,
 						binarySha256: runtimeConfiguration.binarySha256,
 						isolation: runtimeConfiguration.isolation,
@@ -511,6 +544,7 @@ export async function runNativeProviderHostServiceMain(environment: NodeJS.Proce
 			chatGptPlanAuth: runtimeConfiguration.chatGptPlanAuth,
 			surfaceFirst: process.env.QORPERA_SURFACE_FIRST === "1",
 			...(coding ? { coding } : {}),
+			threads: threads ?? { missing: missing ?? THREAD_HOST_MISSING.coding },
 			...(codingConfiguration && codingToken
 				? {
 						machines: (binding: CloudNativeToolBinding) =>

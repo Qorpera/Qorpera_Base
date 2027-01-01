@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { isIP } from "node:net";
+import { setTimeout as delay } from "node:timers/promises";
 import {
 	readBoundedCloudResponse,
 	supabaseServiceHeaders,
@@ -72,6 +73,10 @@ import {
 const LOGIN_SCHEMA = "qorpera.native-provider-login/v1";
 const EXECUTION_SCHEMA = "qorpera.native-company-execution/v1";
 const CANCEL_SCHEMA = "qorpera.native-provider-cancel/v1";
+const STOP_HOLD_MS = 7_000;
+const STOP_LINGER_MS = 2_000;
+// WHY: the unit is killed ten seconds after it was asked to stop, and the runner has to have heard and written down why by then.
+const STOP_WITHIN_MS = 9_500;
 const EXECUTE_KEEPALIVE_MS = 60_000;
 const RESULT_SCHEMA = "qorpera.native-provider-result/v1";
 const TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/;
@@ -158,7 +163,7 @@ export function nativeProviderFailureCode(error: unknown): string {
 	let current = error;
 	for (let depth = 0; depth < 8 && current instanceof Error; depth++) {
 		const own = codingErrorCode(current);
-		if (own.startsWith("CODING_") && fits(own)) return own;
+		if (/^(?:CODING|THREAD)_/.test(own) && fits(own)) return own;
 		if (current instanceof CloudAgentNoFinalSend) return CLOUD_AGENT_NO_FINAL_SEND_CODE;
 		current = current.cause;
 	}
@@ -802,6 +807,7 @@ export class HttpNativeProviderHostService {
 	readonly #trustedSource?: string;
 	readonly #executions = new Map<string, { controller: AbortController; runId: string; assignmentId: string }>();
 	readonly #inFlight = new Set<Promise<void>>();
+	readonly #letGo = new AbortController();
 	readonly #dispatch?: NativeHostDispatch;
 	#server?: Server;
 
@@ -851,6 +857,17 @@ export class HttpNativeProviderHostService {
 		for (const { controller } of this.#executions.values())
 			controller.abort(new Error("Native provider host stopped"));
 		this.#executions.clear();
+		// WHY: the runner gives the run's lease back as soon as its connection ends, and a thread's memory is saved under that lease.
+		const held = this.#inFlight.size > 0 && this.#host.holdsAtStop();
+		const began = performance.now();
+		const left = (most: number): number => Math.max(0, Math.min(most, STOP_WITHIN_MS - (performance.now() - began)));
+		const settled = (within: number): Promise<unknown> =>
+			Promise.race([Promise.allSettled([...this.#inFlight]), delay(within, undefined, { ref: false })]);
+		if (held) {
+			await settled(STOP_HOLD_MS);
+			this.#letGo.abort();
+			await settled(left(STOP_LINGER_MS));
+		}
 		if (server) {
 			const closed = new Promise<void>((resolve, reject) =>
 				server.close((error) => (error ? reject(error) : resolve())),
@@ -858,9 +875,19 @@ export class HttpNativeProviderHostService {
 			server.closeAllConnections();
 			await closed;
 		}
+		// WHY: systemd stops the runner with this host, and a runner that is stopped no longer reports why its run ended.
+		if (held) return await delay(left(STOP_LINGER_MS));
 		while (this.#inFlight.size > 0) {
 			await Promise.allSettled([...this.#inFlight]);
 		}
+	}
+
+	#lettingGo(): Promise<never> {
+		const letGo = new Promise<never>((_resolve, reject) => {
+			this.#letGo.signal.addEventListener("abort", () => reject(new Error("THREAD_CUT_OFF")), { once: true });
+		});
+		letGo.catch(() => undefined);
+		return letGo;
 	}
 
 	async #readBody(request: IncomingMessage): Promise<unknown> {
@@ -946,7 +973,7 @@ export class HttpNativeProviderHostService {
 							executeValue = {
 								schema: RESULT_SCHEMA,
 								lease_id: parsed.authority.leaseId,
-								result: await this.#host.execute(parsed, controller.signal),
+								result: await Promise.race([this.#host.execute(parsed, controller.signal), this.#lettingGo()]),
 							};
 						} finally {
 							clearInterval(keepalive);

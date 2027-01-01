@@ -12,8 +12,8 @@ import { hostedDatabase } from "./test-hosted-db-cluster.mjs";
 
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const databaseName = "qorpera_thread_round";
-const READY = "savepoint tr_ready;";
-const STEPS = `create function pg_temp.tr_goes() returns jsonb language plpgsql as $$
+export const READY = "savepoint tr_ready;";
+export const STEPS = `create function pg_temp.tr_goes() returns jsonb language plpgsql as $$
 begin
 	perform pg_temp.tr_checks_out(pg_temp.tr_claims());
 	perform pg_temp.tr_executor(1, 'qorpera_record_coding_progress', format(', p_base_sha => %L', repeat('1', 40)));
@@ -29,11 +29,11 @@ begin
 	return v_checked;
 end $$;`;
 
-const quoted = (value) => `'${String(value).replaceAll("'", "''")}'`;
-const literal = (value) =>
+export const quoted = (value) => `'${String(value).replaceAll("'", "''")}'`;
+export const literal = (value) =>
 	value === null || value === undefined ? "null" : quoted(typeof value === "object" ? JSON.stringify(value) : value);
 
-class Session {
+export class Session {
 	#child;
 	#text = "";
 	#errors = "";

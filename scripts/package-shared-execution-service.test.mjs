@@ -102,6 +102,9 @@ test("packages and pins the shared execution service", async () => {
 			assert.match(serviceUnit, /^ExecStart=\/usr\/bin\/node --jitless /m, "Node dies there when it compiles");
 		assert.doesNotMatch(runnerUnit, /\/dev\/fuse/);
 		assert.match(runnerUnit, /^User=qorpera-shared-runner-%i$/m);
+		// A crash keeps nothing on the disk.
+		for (const unit of [hostUnit, runnerUnit])
+			assert.deepEqual(unit.match(/^(?:LimitCORE|CoredumpFilter)=.*$/gm), ["LimitCORE=1", "CoredumpFilter=0x0"]);
 		assert.match(runnerUnit, /^BindsTo=qorpera-shared-run-host@%i\.service$/m);
 		assert.match(
 			runnerUnit,

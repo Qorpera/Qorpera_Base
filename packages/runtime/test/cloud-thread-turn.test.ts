@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { threadExample } from "../../contracts/test/thread-example.ts";
 import { type PageCheckReport, runCodingPageCheck } from "../src/cloud-coding-page-check.ts";
 import { nativeRuntimeFailureMetadata } from "../src/cloud-native-failure.ts";
+import { nativeProviderFailureCode } from "../src/cloud-native-provider-service.ts";
 import type { CloudNativeTool } from "../src/cloud-native-tool-boundary.ts";
 import type { CloudThreadTurnContext } from "../src/cloud-thread-runtime.ts";
 import { type StandInClaude, threadTurnFixture, until } from "./fixtures/thread-stand-ins.ts";
@@ -403,6 +404,31 @@ describe("a round that does not end by itself", () => {
 		expect(answer).not.toBe("");
 		expect(f.database.given.qorpera_thread_hands_in).toBeUndefined();
 		expect(f.database.left).toMatchObject({ stopped: true });
+	});
+
+	it("says by name that its box did not start", async () => {
+		const f = await threadTurnFixture({
+			starts: async () => {
+				throw Object.assign(new Error("It did not mount"), { code: "EIO" });
+			},
+		});
+		const { error } = await f.run();
+		expect(nativeProviderFailureCode(error)).toMatch(/^CODING_CLAUDE_BOX_FAILED:[A-Z_]*EIO$/);
+		expect(f.database.left).toBeUndefined();
+	});
+
+	it("says by name that nobody renewed its lease, and ends", { timeout: 40_000 }, async () => {
+		const f = await threadTurnFixture({
+			claude: [
+				async (claude) => {
+					f.database.leaseIsLost = true;
+					await claude.thinks(3_600_000);
+					return "Never said.";
+				},
+			],
+		});
+		const { error } = await f.run();
+		expect(nativeProviderFailureCode(error)).toBe("THREAD_LOST_ITS_LEASE");
 	});
 
 	it("is stopped while its login still opens, before there is any Claude", async () => {

@@ -429,7 +429,7 @@ export function boundClaudeSystemNote(text: string, maxBytes: number): string {
 }
 
 // WHY: codingErrorCode and nativeProviderFailureCode accept only uppercase/underscore suffixes up to 41 chars.
-function codingClaudeBoxFailureCode(error: unknown): string {
+export function codingClaudeBoxFailureCode(error: unknown): string {
 	const suffix = claudeBoxFailureCode(error)
 		.toUpperCase()
 		.replace(/[^A-Z0-9]+/g, "_")

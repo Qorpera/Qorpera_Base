@@ -41,11 +41,13 @@ import {
 	wipeClaudeLoginFolder,
 } from "./cloud-claude-worker.ts";
 import type { CloudCodingCommandGateway } from "./cloud-coding-command-tools.ts";
+import { codingErrorCode } from "./cloud-coding-error-code.ts";
 import { type PageCheckReport, runCodingPageCheck } from "./cloud-coding-page-check.ts";
 import type { CloudCodingChannel } from "./cloud-home-channel-client.ts";
 import {
 	admitCodingExecution,
 	type CloudCodingNativeControl,
+	codingClaudeBoxFailureCode,
 	codingTurnRead,
 	parseCloudCodingTurnContext,
 } from "./cloud-native-coding-runtime.ts";
@@ -134,6 +136,15 @@ async function before<Value>(
 	} finally {
 		signal.removeEventListener("abort", gone);
 	}
+}
+
+function boxFailed(error: unknown): never {
+	if (/^(?:CODING|THREAD)_/.test(codingErrorCode(error))) throw error;
+	throw tagNativeRuntimeFailure(
+		new Error(codingClaudeBoxFailureCode(error), { cause: error }),
+		"coding-session",
+		"provider_failed",
+	);
 }
 
 class ThreadStop {
@@ -440,6 +451,9 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 					delivery: { messageCount: 0, finalMessageId: null },
 				};
 			});
+		} catch (error) {
+			if (run.signal.aborted && !signal.aborted) throw new Error("THREAD_LOST_ITS_LEASE", { cause: error });
+			throw error;
 		} finally {
 			run.close();
 		}
@@ -468,6 +482,7 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 				...checkoutOf(thing),
 				repositoryName: checkoutOf(thing).folder.split("/")[4] ?? thing.slug,
 				operationKey: `${thing.slug}:${toolContext.callId}`,
+				inPassing: true,
 				context: toolContext,
 			});
 		return [
@@ -606,7 +621,7 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 				...(host.configuration ? { configuration: host.configuration } : {}),
 				...(host.proof ? { proof: host.proof } : {}),
 			});
-			box = await before(starting, launched, (late) => {
+			box = await before(starting, launched.catch(boxFailed), (late) => {
 				lifetime.abort(starting.reason);
 				void late.then((made) => made.close()).catch(() => undefined);
 			});
@@ -668,9 +683,12 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 			return { model: claude.model };
 		} finally {
 			ending.abort();
-			await Promise.all(loops);
-			await withAbortScopes([], (checked) => talk.flush(checked), LAST_LINES_MS).catch(() => undefined);
-			await box?.close().catch(() => undefined);
+			await Promise.all([
+				box?.close().catch(() => undefined),
+				Promise.all(loops).then(() =>
+					withAbortScopes([], (checked) => talk.flush(checked), LAST_LINES_MS).catch(() => undefined),
+				),
+			]);
 			await sendUsage();
 			await bridge?.close().catch(() => undefined);
 			await wipeClaudeLoginFolder(loginFolder).catch(() => undefined);
