@@ -466,6 +466,13 @@ test("the SQL tests split into contiguous runs, and --only keeps one run on qorp
 		"1211_first.test.sql",
 		"1250_last.test.sql",
 		"1251_first.test.sql",
+		"1523_last.test.sql",
+		"1524_first.test.sql",
+		"1525_first.test.sql",
+		"1526_first.test.sql",
+		"1527_last.test.sql",
+		"1528_first.test.sql",
+		"1529_first.test.sql",
 		"company_end.test.sql",
 	];
 	const split = splitTests(tests, null);
@@ -477,7 +484,12 @@ test("the SQL tests split into contiguous runs, and --only keeps one run on qorp
 		["qorpera_test_5", tests.slice(10, 12)],
 		["qorpera_test_6", tests.slice(12, 15)],
 		["qorpera_test_7", tests.slice(15, 17)],
-		["qorpera_test_8", tests.slice(17)],
+		["qorpera_test_8", tests.slice(17, 19)],
+		["qorpera_test_9", tests.slice(19, 20)],
+		["qorpera_test_10", tests.slice(20, 21)],
+		["qorpera_test_11", tests.slice(21, 23)],
+		["qorpera_test_12", tests.slice(23, 24)],
+		["qorpera_test_13", tests.slice(24)],
 	]);
 	// Every test runs once, in its usual order.
 	assert.deepEqual(split.flatMap(([, part]) => part), tests);
