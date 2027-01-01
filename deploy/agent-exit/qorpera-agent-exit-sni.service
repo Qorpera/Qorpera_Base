@@ -32,6 +32,8 @@ ProtectKernelModules=yes
 ProtectControlGroups=yes
 RestrictAddressFamilies=AF_NETLINK
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_DAC_READ_SEARCH
+LimitCORE=1
+CoredumpFilter=0x0
 
 [Install]
 WantedBy=qorpera-agent-exit.service

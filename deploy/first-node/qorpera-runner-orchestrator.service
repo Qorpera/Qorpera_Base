@@ -41,6 +41,8 @@ MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 ReadWritePaths=/var/lib/qorpera-orchestrator
+LimitCORE=1
+CoredumpFilter=0x0
 
 [Install]
 WantedBy=multi-user.target

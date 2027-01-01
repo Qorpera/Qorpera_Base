@@ -31,6 +31,8 @@ RestrictRealtime=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
+LimitCORE=1
+CoredumpFilter=0x0
 
 [Install]
 WantedBy=multi-user.target

@@ -11,6 +11,8 @@ StartLimitIntervalSec=0
 ExecStart=/usr/local/libexec/qorpera-agent-exit/qorpera-agent-exit.sh log
 Restart=always
 RestartSec=2
+LimitCORE=1
+CoredumpFilter=0x0
 
 [Install]
 WantedBy=qorpera-agent-exit.service

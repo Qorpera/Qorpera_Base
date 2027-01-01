@@ -18,3 +18,5 @@ UMask=0077
 ProtectSystem=full
 ProtectHome=yes
 PrivateTmp=no
+LimitCORE=1
+CoredumpFilter=0x0

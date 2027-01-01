@@ -69,6 +69,8 @@ CPUQuota=200%
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 LockPersonality=yes
 RestrictSUIDSGID=yes
+LimitCORE=1
+CoredumpFilter=0x0
 
 [Install]
 WantedBy=multi-user.target

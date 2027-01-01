@@ -12,3 +12,5 @@ After=qorpera-docker.socket qorpera-dockerd.service
 
 [Service]
 ExecStart=/usr/bin/socat -t 2000000 ACCEPT-FD:3,fork UNIX-CONNECT:%t/docker-rootless/docker.sock
+LimitCORE=1
+CoredumpFilter=0x0

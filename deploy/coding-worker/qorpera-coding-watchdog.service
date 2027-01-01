@@ -16,3 +16,5 @@ ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 ReadOnlyPaths=-/run/qorpera-coding
+LimitCORE=1
+CoredumpFilter=0x0

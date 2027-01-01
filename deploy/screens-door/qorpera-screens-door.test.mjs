@@ -52,7 +52,7 @@ test("the unit runs the connector with the sealed token as its own credential, o
 		"PrivateDevices=yes",
 		"IPAddressDeny=any",
 		"UMask=0077",
-		"LimitCORE=0",
+		"LimitCORE=1",
 		"MemoryMax=512M",
 		"MemorySwapMax=0",
 		"TasksMax=128",

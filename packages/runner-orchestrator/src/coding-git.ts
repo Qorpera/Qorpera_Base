@@ -96,7 +96,6 @@ export function createCodingBrokerGitRunner(options: CodingGitSandboxOptions = {
 						long ? "--cpu=240" : "--cpu=30",
 						"--fsize=268435456",
 						"--nofile=64",
-						"--core=0",
 						"--",
 						sandbox.executable,
 						...sandbox.args,

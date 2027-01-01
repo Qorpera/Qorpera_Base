@@ -17,6 +17,8 @@ ExecStart=/usr/local/libexec/qorpera-guest-guard/qorpera-guest-guard.sh boot
 ExecReload=/usr/local/libexec/qorpera-guest-guard/qorpera-guest-guard.sh boot
 # Stopping the unit is the undo: the table is deleted.
 ExecStop=/usr/local/libexec/qorpera-guest-guard/qorpera-guest-guard.sh remove
+LimitCORE=1
+CoredumpFilter=0x0
 
 [Install]
 WantedBy=multi-user.target

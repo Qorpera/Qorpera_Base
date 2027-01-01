@@ -19,3 +19,5 @@ ExecStart=/opt/qorpera-machine/desktop-dock-open
 # `desktop` waits for the desktop's lock, which a command of an agent may hold for a moment.
 TimeoutStartSec=30
 SyslogIdentifier=qorpera-machine-desktop-dock
+LimitCORE=1
+CoredumpFilter=0x0

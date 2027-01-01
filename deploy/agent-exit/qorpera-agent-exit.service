@@ -22,6 +22,8 @@ ExecReload=/usr/local/libexec/qorpera-agent-exit/qorpera-agent-exit.sh up
 # Stop removes the exit only when no machine is plugged in. With a machine plugged in it fails and changes nothing:
 # the exit, its name, log and plug services keep running (they are not bound to this unit), and `verify` stays healthy.
 ExecStop=/usr/local/libexec/qorpera-agent-exit/qorpera-agent-exit.sh down
+LimitCORE=1
+CoredumpFilter=0x0
 
 [Install]
 WantedBy=multi-user.target

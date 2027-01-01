@@ -22,3 +22,5 @@ SystemCallArchitectures=native
 RestrictAddressFamilies=AF_UNIX
 TimeoutStartSec=10s
 # Reuses the protected, boot-bound namespace record shared by host providers.
+LimitCORE=1
+CoredumpFilter=0x0
