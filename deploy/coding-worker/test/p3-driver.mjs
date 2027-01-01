@@ -177,7 +177,7 @@ if (thread) {
 	withhold(process.stdout, threads.formsOf(thread.secrets), thread.withheld);
 	withhold(process.stderr, threads.formsOf(thread.secrets), thread.withheld);
 }
-const interfaces = process.env.P3_INTERFACE === "1" ? { calls: [], expect: null } : null;
+const interfaces = ["1", "moved"].includes(process.env.P3_INTERFACE) ? { calls: [], expect: null } : null;
 if (interfaces && !node.codeHost) throw new Error("the Interface turns need phase B (P3_CODE_HOST=1)");
 const vault = custody ?? thread;
 const watched = thread ? { calls: thread.calls, names: threads.WATCHED } : interfaces ? { calls: interfaces.calls, names: face.WATCHED } : null;
@@ -1107,6 +1107,51 @@ async function proveCustody({ ids, workerId, turn2, gateway2, head }) {
 	console.log("CUSTODY PROVEN");
 }
 
+async function proveMoved({ ids, workerId, surfaceId, sessionId, main, begin, files }) {
+	const status = process.env.P3_RECORD_ONLY === "1" ? "any" : "completed";
+	const range = (parentSha, headSha, title) => ({ changeId: randomUUID(), parentSha, headSha, title });
+	const lands = async (approved, remaining) => {
+		const landed = await executor.lands(ids.profileId, ids.environmentId, {
+			surfaceId, sessionId, workerId, repository: face.REPOSITORY, autoPublish: false, sessionState: "ready", sessionHasActiveChat: false,
+			sessionBranchHeadSha: remaining.at(-1).headSha, allSessionChangeStatuses: [], approvedChanges: [approved], siblingRemainingChanges: remaining, peerSessions: [],
+		});
+		if (landed.status !== "landed" || landed.siblingRebase?.status !== "clean" || landed.siblingRebase.worktreeSynced !== true) fail(`the branch was not moved: ${JSON.stringify(landed)}`);
+		return { main: landed.mainAfter, head: landed.siblingRebase.branchHeadSha };
+	};
+	const sleeps = async () => {
+		const machine = await order9.machineOf(db, workerId);
+		await order9.awaitIdle(db, workerId, machine);
+		await order9.idleTenMinutes(db, machine);
+		await order9.awaitDetached(db, workerId, machine, "SLEEP", 5 * 60000);
+	};
+	const seen = [];
+	const plays = async (sequence, what, name) => {
+		const turn = await begin(sequence, what);
+		const at = (await turn.shell("git rev-parse HEAD && git status --porcelain")).out.trim();
+		const head = await turn.commit(files(name), what);
+		const ended = await turn.finish(head, what, status);
+		seen.push({ turn: sequence, what, began: at.slice(0, 120), machine: turn.time.machine, begins: turn.time.begins, worker: ended.worker, summary: ended.worker === "succeeded" ? null : ended.summary });
+		note(`MOVED ${JSON.stringify(seen.at(-1))}`);
+		return head;
+	};
+
+	const two = await begin(2, "Two things.");
+	const one = await two.commit(files("one.txt"), "One thing");
+	const other = await two.commit(files("two.txt"), "Another thing");
+	await two.finish(other, "Two things.", "completed");
+	const first = await lands(range(main, one, "One thing"), [range(one, other, "Another thing")]);
+	pass(`the first of turn 2's two things landed and the session's branch was moved from ${other} to ${first.head} (${elapsed()})`);
+	await plays(3, "A commit right after the branch was moved.", "three.txt");
+	await sleeps();
+	const four = await plays(4, "A commit after the machine has slept.", "four.txt");
+	const second = await lands(range(first.main, first.head, "Another thing"), [range(first.head, four, "What came later")]);
+	await sleeps();
+	pass(`the second landed, the branch was moved to ${second.head}, and the machine slept (${elapsed()})`);
+	await plays(5, "A commit after the branch was moved and the machine has slept.", "five.txt");
+	console.log(`MOVED ${JSON.stringify(seen)}`);
+	console.log("INTERFACE PROVEN");
+}
+
 async function proveInterface(ids) {
 	const { workerId } = await database.dispatchCodingTask(db, ids, { instructions: "P3 proof: a worker for an Interface." });
 	const first = await database.awaitIdentityTurn(db, ids, { workerId, sequence: 1, timeoutMs: 20 * 60000 });
@@ -1134,10 +1179,11 @@ async function proveInterface(ids) {
 		bootId = boot;
 		const commit = (files, message) => threads.commits((command, cwd) => executor.shell(turn.scope, command, cwd), { path, files, message });
 		const finish = async (headSha, summary, status) => {
-			interfaces.expect = status === "failed" ? "failed" : null;
+			interfaces.expect = status === "completed" ? null : "failed";
 			await database.finishTurn(db, turn, { operationKey: `p3-turn-${sequence}`, summary, headSha });
 			const settled = await executor.turnSettled();
-			if (settled !== status) fail(`turn ${sequence} settled ${settled}, not ${status}`);
+			interfaces.expect = null;
+			if (status !== "any" && settled !== status) fail(`turn ${sequence} settled ${settled}, not ${status}`);
 			const ended = calls("qorpera_describe_coding_turn").find((call) => JSON.parse(call.body)?.jobStatus === "completed");
 			const completed = calls("qorpera_complete_coding_turn").find((call) => call.status === 200);
 			times.push({ ...time, ends: Math.round(completed.at - ended.at) });
@@ -1146,6 +1192,7 @@ async function proveInterface(ids) {
 		return { turn, time, commit, finish, shell: (command) => executor.shell(turn.scope, command, path) };
 	};
 	const files = (...names) => Object.fromEntries(names.map((name) => [name, `${name}\n`]));
+	if (process.env.P3_INTERFACE === "moved") return await proveMoved({ ids, workerId, surfaceId, sessionId, main, begin, files });
 
 	const two = await begin(2, "Say something new.");
 	const head2 = await two.commit(files("new.txt", "web/page.txt"), "The shop says something new");
@@ -1599,6 +1646,11 @@ function startExecutor() {
 			inspectPending.delete(message.id);
 			if (message.ok) pending?.resolve(message.state);
 			else pending?.reject(new Error(`the code host job failed: ${message.error?.join(" <- ")}`));
+		} else if (message.t === "lands") {
+			const pending = shellPending.get(message.id);
+			shellPending.delete(message.id);
+			if (message.ok) pending?.resolve(message.state);
+			else pending?.reject(new Error(`the landing failed: ${message.error?.join(" <- ")}`));
 		} else if (message.t === "shell") {
 			const pending = shellPending.get(message.id);
 			shellPending.delete(message.id);
@@ -1642,6 +1694,13 @@ function startExecutor() {
 			return new Promise((resolveInspect, rejectInspect) => {
 				inspectPending.set(id, { resolve: resolveInspect, reject: rejectInspect });
 				send({ t: "inspect", id, companyId, environmentId, repository, commit });
+			});
+		},
+		lands(companyId, environmentId, request) {
+			const id = ++nextHttp;
+			return new Promise((resolveLanding, rejectLanding) => {
+				shellPending.set(id, { resolve: resolveLanding, reject: rejectLanding });
+				send({ t: "lands", id, companyId, environmentId, request });
 			});
 		},
 		shell(scope, command, cwd = "/company") {

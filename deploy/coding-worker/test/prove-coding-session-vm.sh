@@ -51,8 +51,8 @@ lx() { lxc --project "$PROJECT" "$@" </dev/null; }
 [[ ${P3_CUSTODY:-0} == 1 && ${P3_CODE_HOST:-0} != 1 ]] && fail "P3_CUSTODY=1 needs P3_CODE_HOST=1"
 [[ ${P3_THREADS:-0} == 1 && ${P3_CODE_HOST:-0} != 1 ]] && fail "P3_THREADS=1 needs P3_CODE_HOST=1"
 [[ ${P3_THREADS:-0} == 1 && ${P3_CUSTODY:-0}${P3_C1V:-0}${P3_UNTIL_ARCHIVE:-0} != 000 ]] && fail "P3_THREADS=1 runs in place of the other turns: leave P3_CUSTODY, P3_C1V and P3_UNTIL_ARCHIVE unset"
-[[ ${P3_INTERFACE:-0} == 1 && ${P3_CODE_HOST:-0} != 1 ]] && fail "P3_INTERFACE=1 needs P3_CODE_HOST=1"
-[[ ${P3_INTERFACE:-0} == 1 && ${P3_THREADS:-0}${P3_CUSTODY:-0}${P3_C1V:-0}${P3_UNTIL_ARCHIVE:-0} != 0000 ]] && fail "P3_INTERFACE=1 runs in place of the other turns: leave P3_THREADS, P3_CUSTODY, P3_C1V and P3_UNTIL_ARCHIVE unset"
+[[ ${P3_INTERFACE:-0} != 0 && ${P3_CODE_HOST:-0} != 1 ]] && fail "P3_INTERFACE=1 needs P3_CODE_HOST=1"
+[[ ${P3_INTERFACE:-0} != 0 && ${P3_THREADS:-0}${P3_CUSTODY:-0}${P3_C1V:-0}${P3_UNTIL_ARCHIVE:-0} != 0000 ]] && fail "P3_INTERFACE=1 runs in place of the other turns: leave P3_THREADS, P3_CUSTODY, P3_C1V and P3_UNTIL_ARCHIVE unset"
 [[ ${P3_CUSTODY:-0} == 1 && ${P3_C1V:-0} == 1 ]] && fail "P3_CUSTODY=1 runs in place of C1-V: leave P3_C1V unset"
 [[ ${P3_CUSTODY:-0} == 1 && ${P3_UNTIL_ARCHIVE:-0} == 1 ]] && fail "P3_CUSTODY=1 runs in place of the archive: leave P3_UNTIL_ARCHIVE unset"
 export PATH=$PATH:/snap/bin
@@ -356,7 +356,7 @@ else
 	if [[ ${P3_THREADS:-0} == 1 ]]; then
 		grep -qx "THREADS PROVEN" "$WORK/driver.out" || fail "the threads' proof did not finish"
 	fi
-	if [[ ${P3_INTERFACE:-0} == 1 ]]; then
+	if [[ ${P3_INTERFACE:-0} != 0 ]]; then
 		grep -qx "INTERFACE PROVEN" "$WORK/driver.out" || fail "the Interface turns did not finish"
 	fi
 fi

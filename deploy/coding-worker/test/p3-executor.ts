@@ -26,6 +26,7 @@ import { createInterface } from "node:readline";
 import { setTimeout } from "node:timers/promises";
 import { LxdCodeHosts } from "../../../packages/runner-orchestrator/src/code-host.ts";
 import { inspectCodeArea } from "../../../packages/runner-orchestrator/src/code-host-jobs.ts";
+import { approveAndSyncSurfaceChanges } from "../../../packages/runner-orchestrator/src/surface-change-dispatcher.ts";
 import { CodeHostRepositories } from "../../../packages/runner-orchestrator/src/code-host-repositories.ts";
 import { CodeHostJobs } from "../../../packages/runner-orchestrator/src/code-host-views.ts";
 import { CodingMachineCommandSecrets } from "../../../packages/runner-orchestrator/src/coding-command-secrets.ts";
@@ -322,6 +323,18 @@ async function main(): Promise<void> {
 					send({ t: "inspect", id: message.id, ok: true, state });
 				} catch (error) {
 					send({ t: "inspect", id: message.id, ok: false, error: causes(error) });
+				}
+			})();
+		else if (message.t === "lands")
+			void (async () => {
+				try {
+					if (!codeHostJobs) throw new Error("P3_NO_CODE_HOST");
+					const request = message.request as Parameters<typeof approveAndSyncSurfaceChanges>[1];
+					const state = await codeHostJobs.run(String(message.companyId), String(message.environmentId), stop.signal,
+						(job) => approveAndSyncSurfaceChanges(job, request));
+					send({ t: "lands", id: message.id, ok: true, state });
+				} catch (error) {
+					send({ t: "lands", id: message.id, ok: false, error: causes(error) });
 				}
 			})();
 		else if (message.t === "shell")
