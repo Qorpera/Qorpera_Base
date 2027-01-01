@@ -91,6 +91,7 @@ function sdkRpcs(f: { cloud: Cloud }): string[] {
 			// The apps drawer's Sites and What's new entries: the company's sites and its projects' releases are read once
 			// it opens.
 			name !== "qorpera_list_company_sites" &&
+			name !== "qorpera_read_company_sessions" &&
 			name !== "qorpera_list_code_releases" &&
 			// The rail's line under each agent's name reads the next planned runs (app/agent-notes.ts).
 			name !== "qorpera_list_cloud_routines" &&
@@ -852,7 +853,7 @@ describe("settings session lifecycle", () => {
 		history.replaceState(null, "", `/#/c/${profileA.profileId}?connector=github&connection=failed&reason=declined`);
 		const f = await setup(fixtureState);
 		await draw();
-		expect(location.hash).toBe(`#/c/${profileA.profileId}/chat/${session.sessionId}`);
+		expect(location.hash).toBe(`#/c/${profileA.profileId}`);
 		expect(f.root.querySelector(".settings-overlay")).not.toBeNull();
 		expect(selectedTab(f.root)).toBe("company-connections");
 		expect(f.root.querySelector("#settings-content h1")?.textContent).toBe("Company connections");

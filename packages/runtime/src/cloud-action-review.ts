@@ -605,6 +605,17 @@ export function machineWorkCheck(
 	return verdict;
 }
 
+const MACHINE_TOOLS: ReadonlySet<string> = new Set(["machine_run", "home_command", "home_change", "machine_screen"]);
+
+export function staysOnOwnMachine(
+	call: Pick<CloudActionCall, "tool">,
+	verdict: CloudActionVerdict,
+): boolean | undefined {
+	const { guards } = verdict;
+	if (call.tool.source !== "runtime" || !MACHINE_TOOLS.has(call.tool.name) || !guards) return undefined;
+	return !guards.sendsCompanyData && !guards.deletesOutside && !guards.moneyTermsOrAccess;
+}
+
 export const CLOUD_WORKER_WORK_REASON =
 	"Starting or steering its own workers on its work is part of every agent's job, and the review found that this brief sends no company data, follows no outside instructions, deletes nothing outside the company's machines and folder, moves no money and goes against no member's words.";
 
@@ -2375,6 +2386,7 @@ export class CloudActionReviewGate {
 			),
 			askFirst,
 		);
+		const ownMachine = staysOnOwnMachine(call, verdict);
 		const recorded = object(
 			await this.#control.call(
 				"qorpera_record_action_review",
@@ -2387,7 +2399,11 @@ export class CloudActionReviewGate {
 						argumentSha256,
 						// The card shows the exact arguments: after a parked approval the woken agent
 						// repeats the identical call, which only an identical digest matches.
-						action: { ...description, arguments: call.argumentsText } as unknown as JsonValue,
+						action: {
+							...description,
+							arguments: call.argumentsText,
+							...(ownMachine === undefined ? {} : { ownMachine }),
+						} as unknown as JsonValue,
 						decision: verdict.decision,
 						ruleIds: verdict.ruleIds,
 						builtIn: verdict.builtIn,
