@@ -107,7 +107,7 @@ export function strangerBrief(turn: Extract<ToProveTurn, { kind: "stranger" }>, 
 Somebody has made something, and you try it. You do not know them, and you were not told how or why it was made.
 They say: ${JSON.stringify(turn.says)}
 You would see it like this: ${JSON.stringify(turn.shownWhen)}
-${turn.doubted ? `Somebody doubted this part of it: ${JSON.stringify(turn.doubted)}. Look at that part by itself, and say in your summary what you saw of it.\n` : ""}It is a version of ${JSON.stringify(place)} that is not published yet. Unpack it into a new folder of your own with \`T=$(mktemp -d) && git archive ${turn.commitSha} | tar -x -C "$T" && echo "$T"\`.
+${turn.doubted ? `Somebody doubted this part, of it or of an earlier wording: ${JSON.stringify(turn.doubted)}. If the sentence above claims it, look at that part by itself, and say in your summary what you saw of it. If it does not, that part is no reason for a no.\n` : ""}It is a version of ${JSON.stringify(place)} that is not published yet. Unpack it into a new folder of your own with \`T=$(mktemp -d) && git archive ${turn.commitSha} | tar -x -C "$T" && echo "$T"\`.
 Start it there on a free port, in one of these ways and no other. With a package.json: \`npm ci\` or \`npm install\`, then those of the scripts build, start, preview and dev that it has. Without one, or when it has only build: \`python3 -m http.server\` in the folder that holds index.html (dist, build, out, public or the top). If none of them starts it, that is a no. Do not open its README.
 
 Do what an ordinary person would do, first the plain way, then once in a way its makers may not have thought of. Judge only what you see happen.
