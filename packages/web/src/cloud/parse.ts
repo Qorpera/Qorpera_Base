@@ -148,7 +148,7 @@ function parseAccountEntitlement(value: unknown): HostedAccountEntitlement {
 	};
 }
 
-function parseInvitationDelivery(value: unknown): HostedProfileInvitation["delivery"] {
+export function parseInvitationDelivery(value: unknown): HostedProfileInvitation["delivery"] {
 	const input = cloudRecord(value, "invitation delivery");
 	return {
 		status: nonEmptyString(input.status, "invitation delivery status", 64),

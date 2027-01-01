@@ -61,6 +61,7 @@ export function inviteFriendRow(
 	choose: (role: GuestRole) => void,
 	labels: Readonly<Record<GuestRole, string>>,
 	busy = false,
+	copyLink?: (() => void) | undefined,
 ): HTMLElement {
 	const name = friend.displayName || friend.email;
 	const choice = (option: GuestRole) =>
@@ -86,13 +87,16 @@ export function inviteFriendRow(
 			h(
 				"small",
 				null,
-				role === "founder"
-					? t("Builds with you, on their own subscription.")
-					: role === "spectator"
-						? t("Follows the chats. No subscription.")
-						: friend.email,
+				copyLink
+					? t("The email did not go out.")
+					: role === "founder"
+						? t("Builds with you, on their own subscription.")
+						: role === "spectator"
+							? t("Follows the chats. No subscription.")
+							: friend.email,
 			),
 		),
+		copyLink ? button(t("Copy link"), copyLink, { small: true, disabled: busy }) : null,
 		h(
 			"div",
 			{ class: "hero-invite-roles", role: "group", "aria-label": t("Role for {name}", { name }) },
@@ -102,7 +106,25 @@ export function inviteFriendRow(
 	);
 }
 
-export function inviteEmailRow(email: string, remove: () => void, busy = false): HTMLElement {
+export const mailFailed = (invitation: HostedProfileInvitation): boolean => invitation.delivery?.status === "failed";
+
+export async function copyInviteLink(email: string): Promise<string> {
+	const link = `${location.origin}${location.pathname}`;
+	const what = t("Send them the link: they sign in as {email} and find the invitation.", { email });
+	try {
+		await navigator.clipboard.writeText(link);
+		return `${t("The link is copied.")} ${what}`;
+	} catch {
+		return `${what} ${link}`;
+	}
+}
+
+export function inviteEmailRow(
+	email: string,
+	remove: () => void,
+	busy = false,
+	copyLink?: (() => void) | undefined,
+): HTMLElement {
 	return h(
 		"div",
 		{ class: "hero-invite-person" },
@@ -111,8 +133,9 @@ export function inviteEmailRow(email: string, remove: () => void, busy = false):
 			"div",
 			{ class: "hero-invite-who" },
 			h("strong", null, email),
-			h("small", null, t("Follows the chats. No subscription.")),
+			h("small", null, copyLink ? t("The email did not go out.") : t("Follows the chats. No subscription.")),
 		),
+		copyLink ? button(t("Copy link"), copyLink, { small: true, disabled: busy }) : null,
 		button(t("Remove"), remove, { small: true, disabled: busy }),
 	);
 }
@@ -169,6 +192,14 @@ export function openInviteSheet(company: CompanyController, calls: InviteCalls, 
 		const known = new Set(listed?.map((friend) => friend.email.toLowerCase()) ?? []);
 		const typed = sheet.querySelector<HTMLInputElement>(".hero-invite-email");
 		const typing = typed !== null && typed === document.activeElement;
+		const copyLink = (invited: HostedProfileInvitation) =>
+			mailFailed(invited)
+				? () =>
+						void copyInviteLink(invited.email).then((said) => {
+							note = said;
+							draw();
+						})
+				: undefined;
 		const choose = (friend: HostedFriend) => (role: GuestRole) => {
 			const invited = invitationOf(friend.email);
 			// WHY: The cloud never invites a founder, so a builder joins as a contributor.
@@ -191,7 +222,14 @@ export function openInviteSheet(company: CompanyController, calls: InviteCalls, 
 			...inviteSheetBody({
 				friends: listed?.map((friend) => {
 					const invited = invitationOf(friend.email);
-					return inviteFriendRow(friend, invited ? roleOf(invited) : undefined, choose(friend), labels, busy);
+					return inviteFriendRow(
+						friend,
+						invited ? roleOf(invited) : undefined,
+						choose(friend),
+						labels,
+						busy,
+						invited && copyLink(invited),
+					);
 				}),
 				emailed: invitations
 					.filter((invitation) => !known.has(invitation.email.toLowerCase()))
@@ -200,6 +238,7 @@ export function openInviteSheet(company: CompanyController, calls: InviteCalls, 
 							invitation.email,
 							() => void run(() => calls.cancelInvitation(profileId, invitation.id)),
 							busy,
+							copyLink(invitation),
 						),
 					),
 				note,
