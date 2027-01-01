@@ -322,8 +322,8 @@ export function entryLook(
 	switch (entry.kind) {
 		case "said": {
 			if (entry.withdraws !== null) return event(t("{name} took a wish back", { name: from.name }));
-			const over = NO_LONGER_HOLDS.exec(says)?.groups?.words;
-			return over === undefined ? spoken() : event(t("It no longer holds for anybody: “{words}”", { words: over }));
+			if (entry.standing?.over) return event(t("A word to everybody no longer holds"));
+			return spoken();
 		}
 		case "asked":
 			return entry.question && entry.question.answeredBy === null && !answering.has(entry.question.askId)
@@ -438,8 +438,6 @@ export function triedWords({ saw }: YesPiece): string {
 export function backWords(title: string): string {
 	return t("Please take “{title}” back.", { title });
 }
-
-const NO_LONGER_HOLDS = /said to all of you on .+ UTC does not hold any more: "(?<words>[\s\S]+)"$/;
 
 const ASKS_BACK = /^(?:Please take “.+” back|Tag [“»].+[”«] tilbage)/;
 

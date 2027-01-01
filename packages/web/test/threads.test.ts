@@ -76,6 +76,7 @@ const entry = (seq: number, changes: Partial<ThreadEntry> = {}): ThreadEntry => 
 	says: `Line ${seq}`,
 	handInId: null,
 	withdraws: null,
+	standing: null,
 	question: null,
 	about: null,
 	found: null,
@@ -1070,9 +1071,18 @@ describe("what needs a person", () => {
 	});
 
 	it("says in one's own language that a word to everybody no longer holds", async () => {
+		const word = { wordId: id(70) };
 		const says = 'What I said to all of you on 1 Jan 20:36 UTC does not hold any more: "We close on Tuesdays"';
-		await opened(page({ entries: [entry(1, { from: IDA, says })] }));
-		expect(text(".thread-event")).toContain("It no longer holds for anybody: “We close on Tuesdays”");
+		const over = entry(2, { from: IDA, says, standing: { ...word, over: true } });
+		const first = entry(1, { from: IDA, says: "We close on Tuesdays", standing: { ...word, over: false } });
+		const { view } = await opened(page({ entries: [first, over] }));
+		expect([text(".thread-word p"), text(".thread-event span")]).toEqual([
+			"We close on Tuesdays",
+			"It no longer holds for anybody: “We close on Tuesdays”",
+		]);
+		view.el.remove();
+		await opened(page({ entries: [over] }));
+		expect(text(".thread-event span")).toBe("A word to everybody no longer holds");
 	});
 
 	describe("with something newer in the middle of an answer", () => {

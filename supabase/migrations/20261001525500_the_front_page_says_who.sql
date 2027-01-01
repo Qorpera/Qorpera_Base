@@ -43,12 +43,23 @@ returns jsonb language sql stable security definer set search_path = '' as $$
 	from public.qorpera_surface_changes as change where change.id = p_change_id
 $$;
 
+create function public.qorpera_letters_wait(p_profile_id uuid, p_user_id uuid)
+returns integer language sql stable security definer set search_path = '' as $$
+	select count(*)::integer from public.qorpera_action_reviews as review
+	where review.profile_id = p_profile_id and review.tool_name = 'send_mail' and review.decision = 'ask' and review.answer is null and review.consumed_at is null
+		and (review.approver_scope = 'member' and review.approver_user_id = p_user_id or review.approver_scope = 'owners_admins' and exists (
+			select 1 from public.qorpera_profile_members as member where member.profile_id = p_profile_id and member.user_id = p_user_id and member.role in ('owner', 'admin')))
+$$;
+
 do $do$
 declare v_i integer; v_definition text; v_count integer; v_patches constant text[][] := array[
 	array['public.qorpera_thread_summary(public.qorpera_threads,uuid)', $patch$'whyCode', public.qorpera_thread_why_code(standing.why),$patch$,
 		$patch$'whyCode', public.qorpera_thread_why_code(standing.why), 'whyOwn', public.qorpera_thread_why_own(standing.why),$patch$],
 	array['public.qorpera_read_thread(uuid,bigint,integer)', $patch$'takeBack', public.qorpera_take_back_told(hand_in.change_id),$patch$,
 		$patch$'takeBack', public.qorpera_take_back_told(hand_in.change_id), 'answered', public.qorpera_hand_in_answered(hand_in.change_id),$patch$],
+	array['public.qorpera_company_day(uuid,uuid,timestamptz,timestamptz)', $patch$		'mailsSent', (select count(*)::integer$patch$, $patch$		'mailsWait', public.qorpera_letters_wait(p_profile_id, p_user_id),
+		'mailsSent', (select count(*)::integer$patch$],
+	array['public.qorpera_read_letters(uuid,uuid,integer)', $patch$in (select run.run_id from run) else review.created_at > v_since end$patch$, $patch$in (select run.run_id from run) else true end$patch$],
 	array['public.qorpera_company_day(uuid,uuid,timestamptz,timestamptz)', $patch$public.qorpera_change_undone(change) as undone$patch$,
 		$patch$public.qorpera_change_undone(change) as undone, change.resolved_at as yes_at$patch$],
 	array['public.qorpera_company_day(uuid,uuid,timestamptz,timestamptz)', $patch$			'withoutYes', count(*) filter (where not out.said_yes)) as told$patch$,
@@ -63,4 +74,4 @@ begin
 	end loop;
 end $do$;
 
-revoke all on function public.qorpera_thread_why_code(text), public.qorpera_thread_why_own(text), public.qorpera_hand_in_answered(uuid) from public, anon, authenticated, service_role, qorpera_secret_broker;
+revoke all on function public.qorpera_thread_why_code(text), public.qorpera_thread_why_own(text), public.qorpera_hand_in_answered(uuid), public.qorpera_letters_wait(uuid, uuid) from public, anon, authenticated, service_role, qorpera_secret_broker;

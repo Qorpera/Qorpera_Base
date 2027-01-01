@@ -11,8 +11,8 @@ export interface RpcCatalogEntry {
 export const RPC_CATALOG_META = {
 	migrationCount: 1048,
 	lastMigration: "20261001525500_the_front_page_says_who.sql",
-	migrationsSha256: "5c6a2a29b2c82fc503108c9c60d1665b88b75d1afdac190f055ca2198f9a46c7",
-	rpcCount: 3662,
+	migrationsSha256: "930ad08846af76c31d4685ca88af06bbbc9667ee84300819a613d55dbdbfec45",
+	rpcCount: 3663,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -1727,6 +1727,7 @@ export const RPC_CATALOG = {
 	qorpera_leave_check_ins_off: { overloads: [{ r: ["p_automation_ids","p_login"], o: [] }], roles: ["authenticated"] },
 	qorpera_leave_hosted_profile: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: ["authenticated","service_role"] },
 	qorpera_letter_answers: { overloads: [{ r: ["p_mail"], o: [] }], roles: [] },
+	qorpera_letters_wait: { overloads: [{ r: ["p_profile_id","p_user_id"], o: [] }], roles: [] },
 	qorpera_light_ask_expires_at: { overloads: [{ r: ["p_created_at"], o: [] }], roles: [] },
 	qorpera_light_ask_input_valid: { overloads: [{ r: ["p_kind","p_input"], o: [] }], roles: [] },
 	qorpera_light_ask_json: { overloads: [{ r: ["p_ask"], o: [] }], roles: [] },

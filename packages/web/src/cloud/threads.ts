@@ -98,6 +98,10 @@ export function parseThreadEntry(value: unknown): ThreadEntry {
 		says: spoken(input.says),
 		handInId: maybe(input.handInId, (item) => cloudUuid(item, "thread entry")),
 		withdraws: maybe(input.withdraws ?? null, (item) => count(item, "thread entry")),
+		standing: maybe(input.standing ?? null, (item) => {
+			const standing = cloudRecord(item, "thread entry");
+			return { wordId: cloudUuid(standing.wordId, "thread entry"), over: yes(standing.over, "thread entry") };
+		}),
 		question: maybe(input.question, (item) => {
 			const question = cloudRecord(item, "thread question");
 			return {

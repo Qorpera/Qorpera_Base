@@ -368,4 +368,7 @@ export const THREADS: Readonly<Record<string, string>> = {
 	"The version that answered it has had its yes or no already.":
 		"Den version, der svarede på det, har allerede fået sit ja eller nej.",
 	"you said yes to 1 of them {time}": "du sagde ja til 1 af dem {time}",
+	"1 waits for your yes": "1 venter på dit ja",
+	"{count} wait for your yes": "{count} venter på dit ja",
+	"A word to everybody no longer holds": "Noget, der blev sagt til alle, gælder ikke længere",
 };

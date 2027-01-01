@@ -483,10 +483,23 @@ export function dayWords(
 					? t("1 thing done there")
 					: t("{count} things done there", { count: day.privateActs }),
 		});
-	if (day.mailsSent > 0)
+	if (day.mailsSent > 0 || day.mailsWait > 0)
 		facts.push({
 			label: t("Emails"),
-			value: day.mailsSent === 1 ? t("1 went out") : t("{count} went out", { count: day.mailsSent }),
+			value: [
+				day.mailsSent === 0
+					? ""
+					: day.mailsSent === 1
+						? t("1 went out")
+						: t("{count} went out", { count: day.mailsSent }),
+				day.mailsWait === 0
+					? ""
+					: day.mailsWait === 1
+						? t("1 waits for your yes")
+						: t("{count} wait for your yes", { count: day.mailsWait }),
+			]
+				.filter(Boolean)
+				.join(" · "),
 			letters: true,
 		});
 	return {

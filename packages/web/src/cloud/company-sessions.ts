@@ -147,6 +147,7 @@ export interface CompanyDay {
 	readonly closed: readonly { readonly title: string; readonly at: string }[];
 	readonly undone: readonly CompanyUndone[];
 	readonly mailsSent: number;
+	readonly mailsWait: number;
 	readonly callsMade: number;
 	readonly serviceActs: number;
 	readonly browserRuns: number;
@@ -385,6 +386,7 @@ export function parseCompanySessions(value: unknown): CompanySessionsView {
 				return { title: words(closed.title, "company day"), at: timestamp(closed.at, "company day") };
 			}),
 			mailsSent: boundedInteger(day.mailsSent, "company day", 0, MANY),
+			mailsWait: boundedInteger(day.mailsWait ?? 0, "company day", 0, MANY),
 			callsMade: boundedInteger(day.callsMade, "company day", 0, MANY),
 			serviceActs: boundedInteger(day.serviceActs, "company day", 0, MANY),
 			browserRuns: boundedInteger(day.browserRuns, "company day", 0, MANY),

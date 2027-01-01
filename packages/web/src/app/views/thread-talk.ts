@@ -256,15 +256,21 @@ export class ThreadTalk {
 			entries.flatMap(({ question, says }) => (question?.answeredBy ? [[question.answeredBy, says]] : [])),
 		);
 		const withdrawn = new Set(entries.map((entry) => entry.withdraws));
+		const toldAll = new Map(
+			entries.flatMap(({ standing, says }) => (standing && !standing.over ? [[standing.wordId, says]] : [])),
+		);
 		const wanted: HTMLElement[] = [];
 		const kept = new Set<number>();
 		for (const entry of entries) {
 			const outcome = outcomes.get(entry.seq);
 			const result = outcome && this.#resultOf(outcome);
 			const gone = entry.withdraws === null ? undefined : entries.find(({ seq }) => seq === entry.withdraws);
+			const over = entry.standing?.over ? toldAll.get(entry.standing.wordId) : undefined;
 			const look: EntryLook = gone
 				? { as: "event", says: t("{name} took this back: “{words}”", { name: entry.from.name, words: gone.says }) }
-				: entryLook(entry, page, answering, titles.get(entry.seq), this.#factsOf);
+				: over
+					? { as: "event", says: t("It no longer holds for anybody: “{words}”", { words: over }) }
+					: entryLook(entry, page, answering, titles.get(entry.seq), this.#factsOf);
 			if (look.as === "none" && !result) continue;
 			const mark = withdrawn.has(entry.seq) ? t("Taken back") : (marks.get(entry.seq) ?? "");
 			const question = asked.get(entry.seq);

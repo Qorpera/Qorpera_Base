@@ -421,6 +421,7 @@ export interface ThreadEntry {
 	readonly handInId: string | null;
 	readonly withdraws: number | null;
 	readonly about: { readonly title: string; readonly saw: string } | null;
+	readonly standing: { readonly wordId: string; readonly over: boolean } | null;
 	readonly question: {
 		readonly askId: string;
 		readonly options: SurfaceSessionQuestion["options"];

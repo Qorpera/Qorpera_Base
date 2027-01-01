@@ -1,4 +1,5 @@
 import { isRecord, isUuidAnyCase } from "@qorpera/contracts";
+import { t } from "../ui/preferences.ts";
 import { withScopedCloudDeadline } from "./abort-scope.ts";
 import { type Cloud, CloudRpcError } from "./client.ts";
 import { CLAUDE_PAYER, claudeRefused, type PayerChoice, payerArgs } from "./payer.ts";
@@ -210,7 +211,7 @@ export function createWebRoomMessages(
 				})
 				.catch((error: unknown) => {
 					if (error instanceof CloudRpcError && (error.denied || claudeRefused(error))) throw error;
-					throw new Error("Room message could not be confirmed. Refresh the conversation before trying again.");
+					throw new Error(t("The message could not be confirmed. Try again."));
 				});
 		},
 	};
