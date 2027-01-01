@@ -664,8 +664,54 @@ function maskDeployErrorText(
 	return masked;
 }
 
+export const APP_START_FAILED = "APP_START_FAILED";
+export const APP_HOST_NOT_AVAILABLE = "APP_HOST_NOT_AVAILABLE";
+
+const NOT_ITS_FAULT =
+	"Qorpera's own machines could not start the app. That is no fault of this work: nothing in it has to change for it, and a session may finish.";
+
+// WHY: 422 is every failed start, the app's and the host's. Only what the app host is known to say of an app is the app's.
+function appStartFault(reason: string): string | null {
+	const health = /^health_check_failed: (.+)$/s.exec(reason)?.[1];
+	const status = health === undefined ? undefined : /^status_(\d{3})$/.exec(health)?.[1];
+	if (status) return `The app answers its health check with the status ${status}, and not with success.`;
+	if (health !== undefined && /^(?:not_ready$|response_timeout$|connect|handshake|request: )/.test(health))
+		return "Nothing answered on the app's address within the time.";
+	if (/^oci_image_exceeds_max_(?:uncompressed_)?size$/.test(reason)) return "The built app is too large to start.";
+	return null;
+}
+
+export class AppHostDeployFailed extends Error {
+	readonly status: number;
+	readonly reason: string;
+
+	constructor(status: number, body: string) {
+		let reason = "";
+		try {
+			const answer = JSON.parse(body) as unknown;
+			if (isRecord(answer) && typeof answer.error === "string") reason = answer.error.trim();
+		} catch {
+			reason = "";
+		}
+		const fault = status === 422 ? appStartFault(reason) : null;
+		// WHY: the database holds a session back on this beginning alone, so what is ours has to begin otherwise.
+		super(
+			fault === null
+				? `${APP_HOST_NOT_AVAILABLE}\n${NOT_ITS_FAULT}`
+				: `APP_HOST_DEPLOY_FAILED_${status} ${APP_START_FAILED}\n${fault}`,
+		);
+		this.name = "AppHostDeployFailed";
+		this.status = status;
+		this.reason = reason.slice(0, 500);
+	}
+
+	get isTheApps(): boolean {
+		return this.message.startsWith("APP_HOST_DEPLOY_FAILED_");
+	}
+}
+
 export function isDefiniteAppHostDeployRefusal(error: unknown): boolean {
-	return error instanceof Error && /^APP_HOST_DEPLOY_FAILED_(?:400|401|403|404|409|422)$/.test(error.message);
+	return error instanceof AppHostDeployFailed && [400, 401, 403, 404, 409, 422].includes(error.status);
 }
 
 export async function triggerBlueGreenAppDeploy(options: {
@@ -710,7 +756,7 @@ export async function triggerBlueGreenAppDeploy(options: {
 			signal: options.signal,
 		});
 		if (res.status < 200 || res.status >= 300) {
-			throw new Error(`APP_HOST_DEPLOY_FAILED_${res.status}`);
+			throw new AppHostDeployFailed(res.status, res.body);
 		}
 		const parsed = JSON.parse(res.body) as unknown;
 		if (!isRecord(parsed) || typeof parsed.upstream_addr !== "string" || !parsed.upstream_addr) {

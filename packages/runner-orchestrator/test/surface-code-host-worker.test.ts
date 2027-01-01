@@ -2973,6 +2973,7 @@ describe("SurfaceCodeHostWorker discarded session worktree cleanup", () => {
 		const appHostPayloads: Array<Record<string, unknown>> = [];
 		const directLoginCalls: Array<{ method: string; url: string; body?: Record<string, unknown> }> = [];
 		let failMode: "none" | "secret_throw" | "http_refusal" | "timeout_abort" = "none";
+		const logged: Record<string, unknown>[] = [];
 		let registerAlreadyLive = false;
 		let claimMode: "publish" | "preview" = "publish";
 
@@ -2980,6 +2981,7 @@ describe("SurfaceCodeHostWorker discarded session worktree cleanup", () => {
 			new SurfaceCodeHostWorker({
 				exportSource: async (_job, input) => ({ sourceDir: input.tree }),
 				staleSweepIntervalMs: 0,
+				report: (event) => void logged.push(event),
 				nativeEdge: {
 					routerInternalUrl: "http://127.0.0.1:8088",
 					controlToken: "router-secret",
@@ -3036,7 +3038,7 @@ describe("SurfaceCodeHostWorker discarded session worktree cleanup", () => {
 							throw new Error(`container failed with ${stripeSecret} and ${dbUrl}`);
 						}
 						if (failMode === "http_refusal") {
-							return { status: 422, body: "health check failed" };
+							return { status: 422, body: JSON.stringify({ error: `lxd_operation_failed: ${stripeSecret}` }) };
 						}
 						if (failMode === "timeout_abort") {
 							throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
@@ -3217,7 +3219,19 @@ describe("SurfaceCodeHostWorker discarded session worktree cleanup", () => {
 		directLoginCalls.length = 0;
 		rpcCalls.length = 0;
 		const workerRefused = makeWorker();
+		logged.length = 0;
 		await workerRefused.pass(new AbortController().signal);
+		const refusal = rpcCalls.find((c) => c.method === "qorpera_surface_complete_publish");
+		expect(String(refusal?.args.p_error_detail)).toMatch(/^APP_HOST_NOT_AVAILABLE\n.*no fault of this work/);
+		expect(logged).toContainEqual({
+			event: "surface-app-start-failed",
+			surfaceId,
+			deploymentId: depId,
+			fault: "host",
+			status: 422,
+			reason: expect.stringMatching(/^lxd_operation_failed: /),
+		});
+		expect(JSON.stringify(logged)).not.toContain(stripeSecret);
 		expect(
 			directLoginCalls.some(
 				(c) =>

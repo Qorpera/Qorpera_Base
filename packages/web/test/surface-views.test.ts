@@ -1542,6 +1542,15 @@ describe("the surface page", () => {
 			"The built preview does not fit within the limits of a site.",
 		);
 		expect(failed("CODE_HOST_SITE_READ_FAILED: x")).toBe("The preview could not be built.");
+		expect(failed("APP_HOST_NOT_AVAILABLE\nNot its fault.")).toBe(
+			"None of our machines could start the app for the preview. Try again in a moment.",
+		);
+		expect(publishFailureText("APP_HOST_NOT_AVAILABLE\nNot its fault.")).toBe(
+			"None of our machines could start the app, so nothing was published. Try publishing again in a moment.",
+		);
+		expect(publishFailureText("APP_HOST_DEPLOY_FAILED_422 APP_START_FAILED\nNothing answered.")).toBe(
+			"The app server could not start cleanly, so nothing was published.",
+		);
 		expect(failed(null)).toBe("The preview could not be built.");
 		expect(publishFailureText("PREVIEW_BUILD_FAILED\nlog")).toBe(
 			"The site could not be built, so nothing was published.",

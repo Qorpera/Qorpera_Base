@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- An app that does not come up says whose fault it is (`AppHostDeployFailed`, `native-webapp-deploy.ts`): `APP_HOST_DEPLOY_FAILED_422 APP_START_FAILED` for the app, `APP_HOST_NOT_AVAILABLE` for the host and for every reason nobody knows, which is written to the log as it is. A session is held back only for the first.
 - A coding turn whose claim carries `thread` has every repository of the thread checked out before it begins, and every hand-in answered before it completes (`coding-thread-repositories.ts`, `code-host-repositories.ts`, `coding-executor-host.ts`, `coding-executor.ts`, `deploy/coding-worker/control.ts`). Nothing sends `thread` yet, and a turn without it is as before.
   - What is there already is looked at in one code host job, side by side; a repository that is missing, being restored or broken is reported in words and costs the others nothing. A branch with nothing of its own goes to `main`; anything else is left and counted in `behindMain`. A first repository is made only for a thing that was never started.
   - Work that was dropped or taken back (`settled`) is taken out of the branch between rounds: what came later is put on `main` as one commit, which names the commits it carries (`Qorpera-Carried`), and a merge settled by hand is kept. Nothing is moved while a recorded hand-in waits, while one is open, over uncommitted work, or where the two can't be told apart; `stillHolds` then says what is inside and the way out. A hand-in that still holds such work is refused in the same words.

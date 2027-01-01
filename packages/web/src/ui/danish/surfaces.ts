@@ -71,6 +71,10 @@ export const SURFACES: Record<string, string> = {
 	"The built preview does not fit within the limits of a site.":
 		"Den byggede forhåndsvisning er større end det, en hjemmeside kan rumme.",
 	"The site could not be built, so nothing was published.": "Hjemmesiden kunne ikke bygges, så intet blev udgivet.",
+	"None of our machines could start the app for the preview. Try again in a moment.":
+		"Ingen af vores maskiner kunne starte appen til forhåndsvisningen. Prøv igen om lidt.",
+	"None of our machines could start the app, so nothing was published. Try publishing again in a moment.":
+		"Ingen af vores maskiner kunne starte appen, så intet blev udgivet. Prøv at udgive igen om lidt.",
 	"The company is out of computer hours, so nothing was published.":
 		"Virksomheden har ikke flere computertimer, så intet blev udgivet.",
 	"No machine was free to build the site. Try publishing again in a moment.":
