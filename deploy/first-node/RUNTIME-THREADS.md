@@ -45,8 +45,9 @@ plan, or the plan has no share for it. `payer` is the only member who can start 
 
 ### First: what can its threads write to people outside with?
 
-A thread runs its own commands on its machine. It gets no `send_mail` while there are no agreements, but
-a mail provider's key that the company saved for its website is set in its shell. So look first. This lists the names of the secrets the
+A thread writes to people outside with `send_mail` alone: every letter is reviewed first, and what it may promise is held to the agreements. But
+it also runs its own commands on its machine, and a mail provider's key that the company saved for its website is set in its shell. A letter
+sent with that key would go past all of it. So look first. This lists the names of the secrets the
 company's threads can see, never a value, and its mailboxes:
 
 ```sql
@@ -69,11 +70,13 @@ one of two things:
 
 - take the secret's grant away from every repository in `seen_in`, and run the query again. `everywhere, for threads that ... pays` is a
   member's own secret and has no grant: that member removes it;
-- or do not switch the company on before agreements are in.
+- or do not switch the company on.
+
+This holds with agreements as without them.
 
 With each repository's own secrets (#2713) the shell gets those of every thing, so the list is wide on purpose. A thread keeps the payer it was
-started with, so their own secrets are in it too. If a name does not tell what it is for, ask the company. A `mailbox` does not stand in the way: its letters go out with `send_mail` alone,
-which no thread has yet. It says whose letters the threads will see listed.
+started with, so their own secrets are in it too. If a name does not tell what it is for, ask the company. A `mailbox` does not stand in the way: its letters go out with `send_mail` alone.
+It says whose letters the threads will see listed.
 
 No row at all is a good answer. A secret that is saved or granted later is in the shell from the next round on, so this is done again with
 every new secret, and it is part of watching (section 4).

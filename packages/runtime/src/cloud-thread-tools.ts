@@ -34,12 +34,6 @@ export interface ThreadGoalWords {
 	calledWhy: string | null;
 }
 
-export interface ThreadAgreed {
-	readonly agreement: number;
-	readonly line: string;
-	readonly mayPromise: boolean;
-}
-
 const said = (value: string): CloudToolContent => ({ kind: "text", value });
 const line = (maxLength: number, description: string) => ({ type: "string", minLength: 1, maxLength, description });
 const keyOf = (name: string, ...of: readonly JsonValue[]): string =>
@@ -144,7 +138,6 @@ export function createThreadTools(options: {
 	readonly turn: ThreadTurnRead;
 	readonly calls: CloudThreadCalls;
 	readonly goal: ThreadGoalWords;
-	readonly agreed?: Map<number, ThreadAgreed>;
 	readonly look: (thing: ThreadThing, headSha: string, context: CloudToolContext) => Promise<PageCheckReport | null>;
 }): CloudNativeTool[] {
 	const { turn, calls, goal } = options;
@@ -492,15 +485,6 @@ export function createThreadTools(options: {
 			const made = input.agreement === undefined;
 			const key = made ? keyOf("agreement", round, input) : keyOf("agreement", context.callId);
 			const answer = taken(await calls.agrees({ key, ...input } as unknown as ThreadAgreementAsk, context.signal));
-			const stands =
-				input.cancelled === undefined
-					? `${input.what as string} With ${(input.with as { name: string }).name}.`
-					: "It is off.";
-			options.agreed?.set(answer.agreement, {
-				agreement: answer.agreement,
-				line: stands,
-				mayPromise: answer.mayPromise,
-			});
 			return said(`Agreement ${answer.agreement}. ${answer.says}`);
 		},
 	});

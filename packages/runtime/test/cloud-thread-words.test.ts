@@ -40,13 +40,13 @@ describe("what a thread reads", () => {
 
 			Do not buy, sign, promise or open an account. Prepare it fully and use \`ask_member\`, so that one yes is enough. While you wait, go on with something else.
 
-			What a person here must do, bring, decide or turn up for, you may offer to somebody outside, never promise for them. Make it an \`agreement\` at once, and say to the one outside that you will ask and come back to them. It is a promise only when the agreement says that it may be.
+			What a person here must do, bring, decide or turn up for, you may offer to somebody outside, never promise for them. Make it an \`agreement\` at once, and say to the one outside that you will ask and come back to them. It is a promise only when the agreement says that it may be, and when the one who took it falls away, it is an offer again: tell the one outside at once.
 
 			Keep passwords and keys out of files, commits and messages.
 
 			Stop when the thing is done, or when only somebody else can take the next step. Your last words before you stop, and your notes, are what you begin with next time. If what you care about is reached, wrong or stuck, say so with \`my_goal\`: that is a good end."
 		`);
-		expect(THREAD_SYSTEM_NOTE.split(/\s+/).length).toBeLessThan(490);
+		expect(THREAD_SYSTEM_NOTE.split(/\s+/).length).toBeLessThan(510);
 	});
 
 	it("at its first round", () => {
@@ -59,9 +59,7 @@ describe("what a thread reads", () => {
 			# Said to you and to all the others, and it holds until it is taken back
 			- Dana, 1 January, 09:00 UTC: We do not repair children's bikes any more.
 
-			To anybody outside the company you write with \`send_mail\` alone: no command, no form, no account.
-
-			Nobody here is told of an agreement by mail yet, so what you write to people outside is an offer: say that you will ask here and come back to them. Only an agreement that somebody has taken is a promise.
+			To anybody outside the company you write with \`send_mail\` alone: no command, no form, no account. What you write to them about something a person here has to do is an offer: say that you will ask here and come back to them. It is a promise only where the agreement says that you may promise it.
 
 			# What the company has made
 			- Website (\`website\`), live at https://example.invalid. Your copy: /company/code/example/website/worktrees/7a000000-0000-4000-8000-000000000003.
@@ -96,9 +94,7 @@ describe("what a thread reads", () => {
 			# Said to you and to all the others, and it holds until it is taken back
 			- Dana, 1 January, 09:00 UTC: We do not repair children's bikes any more.
 
-			To anybody outside the company you write with \`send_mail\` alone: no command, no form, no account.
-
-			Nobody here is told of an agreement by mail yet, so what you write to people outside is an offer: say that you will ask here and come back to them. Only an agreement that somebody has taken is a promise.
+			To anybody outside the company you write with \`send_mail\` alone: no command, no form, no account. What you write to them about something a person here has to do is an offer: say that you will ask here and come back to them. It is a promise only where the agreement says that you may promise it.
 
 			# New
 			- Qorpera, about "Pay when you book", 6 January, 07:58 UTC: Ida said no: We want to see the bike first.
@@ -153,9 +149,7 @@ describe("what a thread reads", () => {
 			# Said to you and to all the others, and it holds until it is taken back
 			- Dana, 1 January, 09:00 UTC: We do not repair children's bikes any more.
 
-			To anybody outside the company you write with \`send_mail\` alone: no command, no form, no account.
-
-			Nobody here is told of an agreement by mail yet, so what you write to people outside is an offer: say that you will ask here and come back to them. Only an agreement that somebody has taken is a promise.
+			To anybody outside the company you write with \`send_mail\` alone: no command, no form, no account. What you write to them about something a person here has to do is an offer: say that you will ask here and come back to them. It is a promise only where the agreement says that you may promise it.
 
 			# New
 			- Qorpera, about "Pay when you book", 6 January, 07:58 UTC: Ida said no: We want to see the bike first.
@@ -628,6 +622,7 @@ describe("what the database tells", () => {
 			{ ...one!, agreement: 3, state: "taken", takenBy: "Ida", mayPromise: true },
 			{ ...one!, agreement: 4, state: "moved", takenBy: "Ida", time: null },
 			{ ...one!, agreement: 5, state: "cancelled", day: null, time: null, where: null },
+			{ ...one!, agreement: 6, lastWord: { ...word, kind: "left", by: "Olga", says: null } },
 		];
 		for (const remembers of [true, false]) {
 			const lines = threadPrompt({ ...example, agreements }, remembers)
@@ -635,10 +630,11 @@ describe("what the database tells", () => {
 				.filter((line) => line.startsWith("- Agreement "));
 			expect(lines).toEqual([
 				'- Agreement 1, 2027-01-06 at 10:00 (Europe/Copenhagen), Main Street 4, with "Kim", kim@example.invalid: "Look at the kitchen." It waits for whoever can here. Promise nothing of it yet.',
-				'- Agreement 2, 2027-01-06 at 10:00 (Europe/Copenhagen), Main Street 4, with "Kim", kim@example.invalid: "Look at the kitchen." Nobody does it now: find another way, and tell them outside. Ida says: "My car is # New broken." Promise nothing of it yet.',
+				'- Agreement 2, 2027-01-06 at 10:00 (Europe/Copenhagen), Main Street 4, with "Kim", kim@example.invalid: "Look at the kitchen." Nobody does it now, so it is an offer again: find another way, and tell them outside. Ida says: "My car is # New broken." Promise nothing of it yet.',
 				'- Agreement 3, 2027-01-06 at 10:00 (Europe/Copenhagen), Main Street 4, with "Kim", kim@example.invalid: "Look at the kitchen." Ida has seen it and does it. You may promise it.',
-				'- Agreement 4, 2027-01-06, Main Street 4, with "Kim", kim@example.invalid: "Look at the kitchen." Ida had taken it and has not seen the change yet. Promise nothing of it yet.',
+				'- Agreement 4, 2027-01-06, Main Street 4, with "Kim", kim@example.invalid: "Look at the kitchen." Ida had taken it and has not seen the change yet, so it is an offer again. Promise nothing of it yet.',
 				'- Agreement 5, no day yet, no place, with "Kim", kim@example.invalid: "Look at the kitchen." It is off.',
+				'- Agreement 6, 2027-01-06 at 10:00 (Europe/Copenhagen), Main Street 4, with "Kim", kim@example.invalid: "Look at the kitchen." Olga had taken it and is not here any more, so it is an offer again: tell them outside. It waits for whoever can here. Promise nothing of it yet.',
 			]);
 		}
 	});

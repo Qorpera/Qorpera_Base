@@ -7,6 +7,7 @@ import {
 	isRecord,
 	THREAD_LIMITS,
 	THREAD_TOOLS,
+	type ThreadAgreement,
 	type ThreadBoxAsk,
 	type ThreadBoxTalk,
 	type ThreadMemoryStore,
@@ -79,12 +80,7 @@ import {
 	type ThreadTurnRead,
 } from "./cloud-thread-calls.ts";
 import { CloudThreadTalk, threadDoing, threadSaid } from "./cloud-thread-talk.ts";
-import {
-	createThreadTools,
-	type ThreadAgreed,
-	type ThreadGoalWords,
-	threadWritesOutside,
-} from "./cloud-thread-tools.ts";
+import { createThreadTools, type ThreadGoalWords, threadWritesOutside } from "./cloud-thread-tools.ts";
 import { threadLeft, threadPrompt, threadSystemNote, threadWordsSaid } from "./cloud-thread-words.ts";
 import type { CloudWakeEnvelope } from "./cloud-wake-bus.ts";
 
@@ -397,10 +393,9 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 				const operations = new CloudNativeToolOperations(run, controlPlane);
 				const goal: ThreadGoalWords = { sign: null, called: null, calledWhy: null };
 				const agrees = turn.agreements !== null;
-				const agreed = new Map<number, ThreadAgreed>();
 				const memberWords = [...turn.lately, ...turn.words].filter((word) => word.from.kind === "member");
 				const reviewer = new CloudActionReviewChannel();
-				const tools = this.#tools(turn, calls, goal, agreed, context, { scope, identity, operations, gateway });
+				const tools = this.#tools(turn, calls, goal, context, { scope, identity, operations, gateway });
 				const boundary = new CloudNativeToolBoundary({
 					companyId: identity.companyId,
 					runId: binding.runId,
@@ -409,7 +404,7 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 					assertActive: assertContext,
 					signal: turnSignal,
 					observability: context.observability,
-					...(context.review ? { review: threadReview(context, turn, reviewer, memberWords, agreed) } : {}),
+					...(context.review ? { review: threadReview(context, turn, calls, reviewer, memberWords) } : {}),
 				});
 				const writesOutside = tools.some(({ name }) => name === "send_mail");
 				const remembers = turn.resumes !== null;
@@ -476,7 +471,6 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 		turn: ThreadTurnRead,
 		calls: CloudThreadCalls,
 		goal: ThreadGoalWords,
-		agreed: Map<number, ThreadAgreed>,
 		context: CloudThreadTurnContext,
 		machine: {
 			readonly scope: CloudCodingCommandScope;
@@ -499,7 +493,7 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 				inPassing: true,
 				context: toolContext,
 			});
-		const own = createThreadTools({ turn, calls, goal, agreed, look });
+		const own = createThreadTools({ turn, calls, goal, look });
 		const letters = threadWritesOutside(own) && context.review && turn.mailboxes.length > 0;
 		return [
 			...own,
@@ -995,17 +989,10 @@ function streamFailure(stream: ClaudeWorkerStream, context: CloudThreadTurnConte
 	return stream.result ? failed("THREAD_CLAUDE_FAILED", "provider_failed") : null;
 }
 
-function threadPromises(turn: ThreadTurnRead, agreed: ReadonlyMap<number, ThreadAgreed>): string {
-	const known = new Map<number, ThreadAgreed>(
-		(turn.agreements ?? []).map(({ agreement, what, with: outside, mayPromise }) => [
-			agreement,
-			{ agreement, line: `${what} With ${outside.name}.`, mayPromise },
-		]),
-	);
-	for (const [number, latest] of agreed) known.set(number, latest);
-	const lines = [...known.values()].map(
-		({ agreement, line, mayPromise }) =>
-			`- Agreement ${agreement} (${mayPromise ? "may be promised" : "may only be offered"}): ${JSON.stringify(line.replace(/\s+/g, " "))}`,
+function threadPromises(agreements: readonly ThreadAgreement[]): string {
+	const lines = agreements.map(
+		({ agreement, what, with: outside, mayPromise }) =>
+			`- Agreement ${agreement} (${mayPromise ? "may be promised" : "may only be offered"}): ${JSON.stringify(`${what} With ${outside.name}.`.replace(/\s+/g, " "))}`,
 	);
 	return [
 		"What it may say to people outside: that somebody here does, brings, decides or turns up for something, it may promise only where an agreement below may be promised. Everything else of that kind it may only offer, saying that it will ask and come back.",
@@ -1016,11 +1003,12 @@ function threadPromises(turn: ThreadTurnRead, agreed: ReadonlyMap<number, Thread
 function threadReview(
 	context: CloudThreadTurnContext,
 	turn: ThreadTurnRead,
+	calls: CloudThreadCalls,
 	reviewer: CloudActionReviewChannel,
 	memberWords: readonly ThreadWord[],
-	agreed: ReadonlyMap<number, ThreadAgreed>,
 ): CloudNativeActionReview {
 	const review = context.review!;
+	let agreements = turn.agreements;
 	const gate = (): CloudActionReviewGate =>
 		new CloudActionReviewGate({
 			binding: context.binding,
@@ -1040,7 +1028,7 @@ function threadReview(
 							`What members said to every agent of the company, and it still holds, the newest last:\n${turn.standing.map(({ by, says }) => `${by}: ${says}`).join("\n\n")}`,
 						]
 					: []),
-				...(turn.agreements === null ? [] : [threadPromises(turn, agreed)]),
+				...(agreements === null ? [] : [threadPromises(agreements)]),
 				...(review.vision ? [`The company's vision:\n${review.vision}`] : []),
 			].join("\n\n"),
 			holdMs: 0,
@@ -1049,6 +1037,10 @@ function threadReview(
 		});
 	return {
 		willReview: (call) => gate().willReview(call),
-		check: (call, signal) => gate().check(call, signal),
+		check: async (call, signal) => {
+			// WHY: whoever took an agreement may have fallen away since the round began, and then nothing may promise it.
+			if (call.tool.name === "send_mail" && agreements !== null) ({ agreements } = (await calls.turn(signal)).turn);
+			return await gate().check(call, signal);
+		},
 	};
 }

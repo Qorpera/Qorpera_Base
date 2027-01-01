@@ -986,7 +986,7 @@ describe("letters", () => {
 			const { options, heard } = f.claudes[0]!;
 			for (const prompt of [heard[0]!, options.thread!.whenForgotten]) {
 				expect(prompt.includes(unable)).toBe(!known);
-				expect(prompt.includes("what you write to people outside is an offer")).toBe(known);
+				expect(prompt.includes("is an offer: say that you will ask here")).toBe(known);
 			}
 			expect(options.systemNote!.includes("never promise for them")).toBe(known);
 		}
@@ -1000,7 +1000,7 @@ describe("letters", () => {
 		expect(f.claudes[0]!.heard[0]).toContain("no other way is allowed either: no command, no form, no account");
 	});
 
-	it("are judged by what may be promised, also by an agreement made a moment ago", async () => {
+	it("are judged by what may be promised at that moment, also when somebody falls away in the middle", async () => {
 		const judged: string[] = [];
 		const begun = {
 			state: "review",
@@ -1009,35 +1009,44 @@ describe("letters", () => {
 			requester: null,
 			rules: [],
 		};
+		const letter = { to: ["kim@example.invalid"], subject: "Wednesday", text: "We come." };
+		const [one] = exampleTurn.agreements;
+		const taken = { ...one!, state: "taken", takenBy: "Ida", mayPromise: true } as const;
 		const f = await threadTurnFixture({
+			turn: { agreements: [taken] },
 			mailTool: mailTool([]),
 			review: { ...awayReviewer([])!, control: { call: async () => begun } },
 			claude: [
 				async (claude) => {
 					claude.options.attachReviewer?.({
 						review: async ({ prompt }) => {
-							judged.push(prompt);
+							judged.push(prompt.replaceAll('\\"', '"'));
 							throw new Error("It has read enough");
 						},
 					});
-					f.database.answers.qorpera_thread_agrees = [
-						{ ...threadExample.qorpera_thread_agrees.answer, agreement: 2, mayPromise: true },
-					];
-					await claude.uses("agreement", {
-						what: "Bring a wheel.",
-						with: { name: "Kim" },
-						said: [{ by: "Kim", says: "Bring one." }],
-					});
-					await claude.uses("send_mail", { to: ["kim@example.invalid"], subject: "Wednesday", text: "We come." });
+					await claude.uses("send_mail", letter);
+					const fallen = { ...one!, state: "cannot", mayPromise: false } as const;
+					f.database.turn = {
+						...f.database.turn,
+						agreements: [fallen, { ...one!, agreement: 2, what: "Bring a wheel." }],
+					};
+					await claude.uses("send_mail", { ...letter, subject: "Wednesday again" });
+					f.database.broken = (method) => method === "qorpera_thread_turn";
+					expect(
+						JSON.parse(await claude.uses("send_mail", { ...letter, subject: "Once more" })),
+					).not.toMatchObject({ status: "ok" });
+					f.database.broken = undefined;
 					return "Done.";
 				},
 			],
 		});
 		expect((await f.run()).error).toBeUndefined();
-		const read = judged.join("\n").replaceAll('\\"', '"');
-		expect(read).toContain("it may promise only where an agreement below may be promised");
-		expect(read).toContain("Agreement 1 (may only be offered)");
-		expect(read).toMatch(/Agreement 2 \(may be promised\).{0,8}Bring a wheel\. With Kim\./);
+		const [first = "", second = ""] = [judged.find((text) => text.includes("Agreement 1 (may be")), judged.at(-1)];
+		expect(first).toContain("it may promise only where an agreement below may be promised");
+		expect(first).toContain("Agreement 1 (may be promised)");
+		expect(second).toContain("Agreement 1 (may only be offered)");
+		expect(second).toMatch(/Agreement 2 \(may only be offered\).{0,8}Bring a wheel\. With Kim\./);
+		expect(judged.some((text) => text.includes("Once more"))).toBe(false);
 	});
 
 	it("cannot be sent at all where nobody reviews them", async () => {

@@ -386,7 +386,7 @@ async function playRounds(session, runtime, scratch) {
 		return "I have asked for half past two.";
 	});
 	assert.match(tenth.claude.heard[0], /My van is broken\./);
-	assert.match(tenth.claude.heard[0], /- Agreement 1, .* Nobody does it now: find another way/);
+	assert.match(tenth.claude.heard[0], /- Agreement 1, .* Nobody does it now, so it is an offer again/);
 	[asked] = await agreements();
 	assert.deepEqual([asked.version, asked.time], [2, "14:30"]);
 	await answers(asked, "seen", null);

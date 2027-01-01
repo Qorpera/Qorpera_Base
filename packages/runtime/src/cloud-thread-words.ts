@@ -3,7 +3,7 @@ import { CLOUD_AGENT_VISION_PATH } from "./cloud-agent-head.ts";
 import type { ThreadTurnRead } from "./cloud-thread-calls.ts";
 
 const AGREEMENT_RULE =
-	"What a person here must do, bring, decide or turn up for, you may offer to somebody outside, never promise for them. Make it an `agreement` at once, and say to the one outside that you will ask and come back to them. It is a promise only when the agreement says that it may be.";
+	"What a person here must do, bring, decide or turn up for, you may offer to somebody outside, never promise for them. Make it an `agreement` at once, and say to the one outside that you will ask and come back to them. It is a promise only when the agreement says that it may be, and when the one who took it falls away, it is an offer again: tell the one outside at once.";
 
 export const THREAD_SYSTEM_NOTE = [
 	"You are this company, at work on one thing it cares about. Nobody hands you tasks. Look at the real thing first, the way somebody outside meets it. Then see for yourself what moves it most, and do that, to the end.",
@@ -129,7 +129,7 @@ const NO_LETTERS =
 	"You cannot write to anybody outside the company now, and no other way is allowed either: no command, no form, no account. Write the whole letter out here, to whom and every word, and ask with `ask_member` whether somebody sends it.";
 const ONLY_MAIL = "To anybody outside the company you write with `send_mail` alone: no command, no form, no account.";
 const ONLY_OFFERS =
-	"Nobody here is told of an agreement by mail yet, so what you write to people outside is an offer: say that you will ask here and come back to them. Only an agreement that somebody has taken is a promise.";
+	"What you write to them about something a person here has to do is an offer: say that you will ask here and come back to them. It is a promise only where the agreement says that you may promise it.";
 
 const LAST_WORD_CHARS = 1_000;
 
@@ -333,7 +333,7 @@ export function threadPrompt(
 		})),
 		note: [WISHES_NOTE, ...wishesBehind(turn)].join("\n"),
 	};
-	const letterless = stays(!writesOutside ? [NO_LETTERS] : turn.mayPromise ? [ONLY_MAIL] : [ONLY_MAIL, ONLY_OFFERS]);
+	const letterless = stays(writesOutside ? [`${ONLY_MAIL} ${ONLY_OFFERS}`] : [NO_LETTERS]);
 	const agreed: Part = {
 		title: AGREEMENTS_TITLE,
 		items: (turn.agreements ?? []).map((item) => ({
@@ -454,10 +454,16 @@ function standing(turn: ThreadTurnRead): string[] {
 const AGREEMENTS_TITLE = "What somebody here does for people outside, because you arranged it";
 
 const AGREEMENT_STANDS: Readonly<Record<ThreadAgreement["state"], (agreement: ThreadAgreement) => string>> = {
-	waits: (agreement) => `It waits for ${agreement.for === null ? "whoever can here" : oneLine(agreement.for)}.`,
-	cannot: () => "Nobody does it now: find another way, and tell them outside.",
+	waits: (agreement) => {
+		const whom = agreement.for === null ? "whoever can here" : oneLine(agreement.for);
+		return agreement.lastWord?.kind === "left"
+			? `${oneLine(agreement.lastWord.by)} had taken it and is not here any more, so it is an offer again: tell them outside. It waits for ${whom}.`
+			: `It waits for ${whom}.`;
+	},
+	cannot: () => "Nobody does it now, so it is an offer again: find another way, and tell them outside.",
 	taken: (agreement) => `${oneLine(agreement.takenBy ?? "Somebody")} has seen it and does it.`,
-	moved: (agreement) => `${oneLine(agreement.takenBy ?? "Somebody")} had taken it and has not seen the change yet.`,
+	moved: (agreement) =>
+		`${oneLine(agreement.takenBy ?? "Somebody")} had taken it and has not seen the change yet, so it is an offer again.`,
 	cancelled: () => "It is off.",
 	done: () => "It is done.",
 	fell_through: () => "It fell through.",
