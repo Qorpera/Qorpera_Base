@@ -176,6 +176,13 @@ describe("what a session is doing", () => {
 		expect(needLine(need({ kind: "changes", what: null, count: 2 }))).toBe("2 changes wait for your yes");
 		expect(needLine(need({ kind: "card", what: "Which address?", count: 3 }))).toBe("Which address? +2");
 	});
+
+	it("names what stopped work has made", () => {
+		expect(needLine(need({ kind: "failed", what: null }))).toBe("Stopped before it was done");
+		expect(needLine(need({ kind: "failed", what: "A shorter page" }))).toBe(
+			"Stopped, and this is not confirmed: A shorter page",
+		);
+	});
 });
 
 describe("why the company stands still", () => {
@@ -507,6 +514,19 @@ describe("the company's page", () => {
 		await to(view({ made: [{ ...site, site: null, state: "closed" }] }));
 		expect(stops[0]!.aborted).toBe(true);
 		expect(frame.isConnected).toBe(false);
+	});
+
+	it("says when the first of several plans has room again", () => {
+		const still = {
+			why: "plans_used_up" as const,
+			since: back(60),
+			worked: true,
+			until: new Date(NOW + 3_600_000).toISOString(),
+		};
+		const said = stillWords(view({ still, working: [], workingElsewhere: 0 }), names, NOW)!;
+		expect(said.why).toBe("None of its plans has room for work right now.");
+		expect(said.next).toMatch(/^The first has room again .+, and then it goes on by itself\.$/);
+		expect(JSON.stringify(said)).not.toContain("login is used up");
 	});
 
 	it("says what it does not see, where the day's details are", async () => {

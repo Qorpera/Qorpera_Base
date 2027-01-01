@@ -50,6 +50,7 @@ export const COMPANY_HOME: Record<string, string> = {
 	"{count} changes are ready to go live": "{count} ændringer er klar til at gå live",
 	"Could not go live": "Kunne ikke gå live",
 	"Stopped before it was done": "Stoppede, før den var færdig",
+	"Stopped, and this is not confirmed: {what}": "Stoppede, og dette er ikke bekræftet: {what}",
 
 	"your {provider} login": "dit {provider}-login",
 	"{name}'s {provider} login": "{name}s {provider}-login",
@@ -68,6 +69,9 @@ export const COMPANY_HOME: Record<string, string> = {
 	"{login} cannot be used right now.": "{login} kan ikke bruges lige nu.",
 	"The plan that pays is used up until {time}.": "Abonnementet, der betaler, er brugt op indtil {time}.",
 	"The plan that pays is used up.": "Abonnementet, der betaler, er brugt op.",
+	"None of its plans has room for work right now.": "Ingen af dens abonnementer har plads til arbejde lige nu.",
+	"The first has room again {time}, and then it goes on by itself.":
+		"Det første har plads igen {time}, og så fortsætter den af sig selv.",
 
 	"Standing still since {time}, for {long}": "Har stået stille siden {time}, i {long}",
 	"Nobody has worked here yet": "Ingen har arbejdet her endnu",

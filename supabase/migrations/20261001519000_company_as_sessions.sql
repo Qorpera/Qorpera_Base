@@ -1,8 +1,9 @@
 set local lock_timeout = '3s';
 
 do $$ begin
-	if to_regclass('public.qorpera_to_prove') is null or to_regprocedure('public.qorpera_login_troubles(uuid)') is null then
-		raise exception '20261001519000 needs 20261001005000 and 20261001506000'; end if;
+	if to_regclass('public.qorpera_to_prove') is null or to_regprocedure('public.qorpera_login_troubles(uuid)') is null
+		or to_regprocedure('public.qorpera_filled_plans(uuid,timestamptz,uuid)') is null then
+		raise exception '20261001519000 needs 20261001005000, 20261001506000 and 20261001515000'; end if;
 end $$;
 
 create function public.qorpera_one_line(p_text text, p_most integer)
@@ -228,7 +229,7 @@ returns jsonb language sql stable security definer set search_path = '' as $$
 		from surface where surface.publish_status = 'failed'
 			and not coalesce((public.qorpera_surface_summary_json(surface) ->> 'publishBeingFixed')::boolean, false)
 		union all
-		select 'failed', (held.itself).title, null, 1, held.slug, held.surface_title, held.id, null, null, (held.itself).updated_at
+		select 'failed', (held.itself).title, held.first, 1, held.slug, held.surface_title, held.id, null, null, (held.itself).updated_at
 		from held where (held.itself).state = 'failed' and (held.itself).updated_at > p_at - interval '7 days'
 			and public.qorpera_surface_turn_asked_by(held.itself) = p_user_id
 	)
@@ -270,6 +271,10 @@ begin
 			else public.qorpera_connection_login(v_routine.provider_refused_connection_id) end);
 		if v_refusal.stands then v_state := 'refused'; end if;
 	end if;
+	if v_state in ('used_up', 'signed_out', 'refused', 'none') and exists (
+		select 1 from public.qorpera_filled_plans(p_profile_id, statement_timestamp()) as plan
+		join public.qorpera_fill_places_companies as company on company.profile_id = p_profile_id and company.all_plans
+		where plan.places > 0) then v_state := 'ready'; end if;
 	select job.status, coalesce(job.finished_at, job.started_at) as at into v_last
 	from public.qorpera_execution_runs as run
 	join public.qorpera_wake_occurrences as wake on wake.run_id = run.id and wake.routine_id = v_pulse.routine_id
@@ -555,13 +560,22 @@ begin
 		where file.profile_id = p_profile_id and version.structured #>> '{parse,sentence}' is not null;
 	end if;
 
-	select sum(room.places)::integer as places, count(*)::integer as plans into v_rooms
+	select sum(coalesce(filled.places, room.places))::integer as places, count(*)::integer as plans,
+		count(*) filter (where filled.all_plans) > 1 and sum(filled.places) = 0 as full, min(filled.again) as again into v_rooms
 	from public.qorpera_plan_shares as share
 	cross join lateral (select last.places from public.qorpera_plan_rooms as last
 		where last.share_id = share.id and last.hour > v_now - interval '6 hours' and last.hour <= v_now
 		order by last.hour desc limit 1) as room
+	left join (select plan.login_id, plan.places, company.all_plans,
+				coalesce((public.qorpera_claude_binding_state(p_profile_id, plan.binding_id) ->> 'resetsAt')::timestamptz, plan.resets_at) as again
+			from public.qorpera_filled_plans(p_profile_id, v_now) as plan
+			join public.qorpera_fill_places_companies as company on company.profile_id = p_profile_id) as filled on filled.login_id = share.login_id
 	where share.profile_id = p_profile_id and room.places is not null
-		and exists (select 1 from public.qorpera_plan_shares_standing(share.login_id) as standing where standing.id = share.id);
+		and exists (select 1 from public.qorpera_plan_shares_standing(share.login_id) as standing where standing.id = share.id)
+		and (filled.login_id is not null or share.claude_login_id is null or not exists (
+			select 1 from public.qorpera_fill_places_companies as company
+			join public.qorpera_surface_automations as pulse on pulse.profile_id = company.profile_id and pulse.key = 'cofounder-pulse' and pulse.enabled
+			where company.profile_id = p_profile_id and pulse.owner_user_id = share.owner_user_id));
 
 	if v_alive = 0 then
 		select max(span.ended_at) into v_ended
@@ -581,6 +595,7 @@ begin
 		v_why := case
 			when v_paused is not null then 'paused'
 			when public.qorpera_company_at_zero(p_profile_id, v_now) then 'no_hours'
+			when v_rooms.full then 'plans_used_up'
 			when v_check_in ->> 'offBecause' = 'refused' or v_login = 'refused' then 'refused'
 			when v_login in ('signed_out', 'none', 'nobody', 'off') and (v_check_in ->> 'on')::boolean then v_login
 			when v_login = 'used_up' then 'used_up'
@@ -602,7 +617,7 @@ begin
 		'working', v_working, 'workingElsewhere', v_elsewhere, 'waiting', v_waiting, 'needs', v_needs,
 		'places', v_rooms.places, 'plans', v_rooms.plans, 'checkIn', v_check_in,
 		'still', case when v_why is not null then jsonb_build_object('why', v_why, 'since', v_since, 'worked', v_ended is not null,
-			'until', case v_why when 'used_up' then coalesce((v_check_in #>> '{login,until}')::timestamptz,
+			'until', case v_why when 'plans_used_up' then v_rooms.again when 'used_up' then coalesce((v_check_in #>> '{login,until}')::timestamptz,
 				(select min((item #>> '{waits,until}')::timestamptz) from jsonb_array_elements(v_waiting) as item)) end) end,
 		'day', public.qorpera_company_day(p_profile_id, v_user, greatest(v_now - interval '24 hours', v_company.created_at), v_now),
 		'made', public.qorpera_company_made(p_profile_id, v_now));

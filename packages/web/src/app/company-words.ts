@@ -134,7 +134,9 @@ export function needLine(need: CompanyNeed): string {
 		case "publish_failed":
 			return t("Could not go live");
 		case "failed":
-			return t("Stopped before it was done");
+			return need.what
+				? t("Stopped, and this is not confirmed: {what}", { what: need.what })
+				: t("Stopped before it was done");
 	}
 }
 
@@ -245,6 +247,19 @@ export function stillWords(view: CompanySessionsView, names: CompanyNames, now: 
 				next: t("It goes on by itself then."),
 			};
 		}
+		case "plans_used_up":
+			return {
+				title,
+				why: t("None of its plans has room for work right now."),
+				...(still.until
+					? {
+							next: t("The first has room again {time}, and then it goes on by itself.", {
+								time: whenWords(still.until, now),
+							}),
+						}
+					: {}),
+				...(checkIn?.ownerUserId === names.me ? { act: "logins" as const } : {}),
+			};
 		case "needs_sign_in": {
 			const held = view.waiting.filter((work) => work.waits?.for === "sign_in");
 			const mine = held.some((work) => work.waits?.userId === names.me);

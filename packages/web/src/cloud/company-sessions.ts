@@ -24,6 +24,7 @@ export const STILL_WHY = [
 	"nobody",
 	"off",
 	"used_up",
+	"plans_used_up",
 	"needs_sign_in",
 	"no_sign",
 	"not_started",

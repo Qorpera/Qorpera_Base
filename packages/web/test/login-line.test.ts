@@ -145,7 +145,7 @@ describe("the line about a login", () => {
 		]);
 	});
 
-	it("says where a company goes on with fewer agents, and offers Settings instead of another login", async () => {
+	it("says where a company goes on with fewer agents, and offers to sign in again instead of another login", async () => {
 		const fewer = { ...held(14, "Delta", false, []), goesOn: true };
 		const gone = refused({ provider: "claude", trouble: "signed_out", times: 0, checkIns: [fewer] });
 		expect(loginTroubleText(gone)).toBe("You are signed out of Claude. Goes on with fewer agents: Delta.");
@@ -154,7 +154,7 @@ describe("the line about a login", () => {
 		);
 		const { buttons } = setup([gone]);
 		await vi.advanceTimersByTimeAsync(0);
-		expect(buttons()[0]).toBe("Settings");
+		expect(buttons()[0]).toBe("Sign in again");
 		expect(buttons().join()).not.toContain("Continue");
 	});
 
