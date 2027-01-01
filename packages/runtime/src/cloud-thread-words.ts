@@ -119,6 +119,9 @@ function things(turn: ThreadTurnRead, whole = false): string[] {
 
 const WAITS_NOTE = "What waits for a yes is done. Go on with something else toward your goal.";
 
+const NO_LETTERS =
+	"You cannot write to anybody outside the company yet, and no other way is allowed either: no command, no form, no account. Write the whole letter out here, to whom and every word, and ask with `ask_member` whether somebody sends it.";
+
 const LAST_WORD_CHARS = 1_000;
 
 function handIns(turn: ThreadTurnRead, whole = false): string[] {
@@ -298,6 +301,7 @@ export function threadPrompt(
 	newMachine = false,
 	names: ThreadShellNames = { set: [], leftOut: [] },
 	wasCut = false,
+	writesOutside = true,
 ): string {
 	const arrived: Part = {
 		title: "New",
@@ -318,6 +322,7 @@ export function threadPrompt(
 		})),
 		note: [WISHES_NOTE, ...wishesBehind(turn)].join("\n"),
 	};
+	const letterless = stays(writesOutside ? [] : [NO_LETTERS]);
 	const before = (title: string): Part => ({ title, items: saidItems("words", turn.lately, lately(turn)) });
 	const machine = newMachine
 		? [
@@ -336,6 +341,7 @@ export function threadPrompt(
 		return fitted([
 			stays([`What you care about: ${oneLine(turn.thread.goal)}`]),
 			stays(standing(turn), STANDING_TITLE),
+			letterless,
 			stays(cut),
 			quiet ? stays(["Nothing new has come in. Go on with what moves it most."]) : arrived,
 			stays(machine),
@@ -360,6 +366,7 @@ export function threadPrompt(
 			`${open.length > 0 ? `The real thing is at ${open.join(" and ")}: look at it wide and on a phone.` : "Nothing of it is open to people outside yet."} What the company says of itself is in /company/${CLOUD_AGENT_VISION_PATH}.`,
 		]),
 		stays(standing(turn), STANDING_TITLE),
+		letterless,
 		stays(cut),
 		stays(machine),
 		arrived,

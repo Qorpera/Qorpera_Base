@@ -79,7 +79,7 @@ import {
 	type ThreadTurnRead,
 } from "./cloud-thread-calls.ts";
 import { CloudThreadTalk, threadDoing, threadSaid } from "./cloud-thread-talk.ts";
-import { createThreadTools, type ThreadGoalWords } from "./cloud-thread-tools.ts";
+import { createThreadTools, type ThreadGoalWords, threadWritesOutside } from "./cloud-thread-tools.ts";
 import { THREAD_SYSTEM_NOTE, threadLeft, threadPrompt, threadWordsSaid } from "./cloud-thread-words.ts";
 import type { CloudWakeEnvelope } from "./cloud-wake-bus.ts";
 
@@ -409,7 +409,14 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 				const before = recorded.earlierTurns.at(-1);
 				// WHY: a round that left has submitted its turn; one that was cut off has not, whatever starts the next one.
 				const wasCut = before !== undefined && before.submitted === null;
-				const prompt = threadPrompt(turn, remembers, recorded.machine.newDisk, names, wasCut);
+				const prompt = threadPrompt(
+					turn,
+					remembers,
+					recorded.machine.newDisk,
+					names,
+					wasCut,
+					threadWritesOutside(tools),
+				);
 				await admitCodingExecution({
 					control: this.#control,
 					binding,
@@ -421,7 +428,9 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 				});
 				const ended = await this.#talk({
 					memoryKey,
-					whenForgotten: remembers ? threadPrompt(turn, false, recorded.machine.newDisk, names, wasCut) : prompt,
+					whenForgotten: remembers
+						? threadPrompt(turn, false, recorded.machine.newDisk, names, wasCut, threadWritesOutside(tools))
+						: prompt,
 					identityRoot,
 					turnSignal,
 					context,
@@ -488,9 +497,11 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 				inPassing: true,
 				context: toolContext,
 			});
+		const own = createThreadTools({ turn, calls, goal, look });
+		const letters = threadWritesOutside(own) && context.review && turn.mailboxes.length > 0;
 		return [
-			...createThreadTools({ turn, calls, goal, look }),
-			...(context.mailTool && context.review && turn.mailboxes.length > 0 ? [context.mailTool] : []),
+			...own,
+			...(letters && context.mailTool ? [context.mailTool] : []),
 			...(context.searchTool ? [context.searchTool] : []),
 		];
 	}

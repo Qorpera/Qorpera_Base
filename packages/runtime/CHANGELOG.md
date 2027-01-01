@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- A thread writes no letters until it can tell a person what it agreed for them (`cloud-thread-tools.ts`, `threadWritesOutside`). It hears so in its prompt, and writes the letter out for a person to send. Both end by themselves with the tool for agreements.
 - A thread's prompt is never cut in the middle (`cloud-thread-words.ts`). When there is more than fits, whole parts go in a fixed order, what people said last, and the prompt names what was left out. `my_goal` with `read` reads any of it whole. A wish stands there with at most 400 characters and the way to read the rest; the stranger has each wish whole.
 - What people ask for on the card of a hand-in is answered one by one (`wishes`; `cloud-thread-words.ts`, `cloud-thread-tools.ts`, `cloud-to-prove.ts`). A thread has every open wish in each round, with how it stands, and says with `hand_in` what it did about it or why not. The stranger who tries the hand-in gets each wish as a person said it, without the thread's answer, and cannot end before it has said of each whether it is so, not so, or not to be seen from outside. Other sessions hear nothing of it.
 - A thread hears in every round what a person said to all threads and has not taken back (`standing` in its turn, `cloud-thread-words.ts`), with who said it and when, and never cut to make the prompt shorter. The review of what it does hears it, too. A round that was cut off warns the next one of its uncertain last step whatever starts that one.

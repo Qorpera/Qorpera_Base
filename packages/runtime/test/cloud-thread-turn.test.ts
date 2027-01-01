@@ -14,6 +14,29 @@ vi.mock("../src/cloud-coding-page-check.ts", async (original) => ({
 }));
 afterEach(() => vi.mocked(runCodingPageCheck).mockReset().mockResolvedValue(null));
 
+const agreements = vi.hoisted(() => ({ areThere: false }));
+vi.mock("../src/cloud-thread-tools.ts", async (original) => {
+	const tools = await original<typeof import("../src/cloud-thread-tools.ts")>();
+	const agreement: CloudNativeTool = {
+		name: tools.AGREEMENT_TOOL,
+		source: "worker",
+		description: "Tell a person what was agreed for them.",
+		inputSchema: { type: "object", properties: {}, additionalProperties: false },
+		parseArguments: (value) => value,
+		execute: async () => ({ kind: "text", value: "told" }),
+	};
+	return {
+		...tools,
+		createThreadTools: (options: Parameters<typeof tools.createThreadTools>[0]) => [
+			...tools.createThreadTools(options),
+			...(agreements.areThere ? [agreement] : []),
+		],
+	};
+});
+afterEach(() => {
+	agreements.areThere = false;
+});
+
 const exampleTurn: ThreadTurn = threadExample.qorpera_thread_turn.answer;
 const siteHandIn = {
 	thing: "website",
@@ -149,7 +172,7 @@ describe("a round of a thread", () => {
 		const f = await threadTurnFixture({ mailTool: mailTool([]), review: awayReviewer([]) });
 		await f.run();
 		const allowed: readonly string[] = [...THREAD_TOOLS, ...THREAD_TOOLS_KEPT];
-		expect([...f.tools].sort()).toEqual([...THREAD_TOOLS].sort());
+		expect([...f.tools].sort()).toEqual(THREAD_TOOLS.filter((name) => name !== "send_mail").sort());
 		for (const name of f.tools) expect(allowed).toContain(name);
 	});
 });
@@ -940,6 +963,7 @@ describe("what goes out to others", () => {
 describe("letters", () => {
 	it("go out only past the reviewer, who hears what members wrote and not what a letter says", async () => {
 		const sent: unknown[] = [];
+		agreements.areThere = true;
 		const asked: Record<string, unknown>[] = [];
 		const f = await threadTurnFixture({
 			turn: {
@@ -974,7 +998,20 @@ describe("letters", () => {
 		expect(prompt).toContain("Of letters you see only who wrote and the subject.");
 	});
 
+	it("cannot be sent before a thread can tell a person what it agreed for them, and then can by itself", async () => {
+		const unable = "You cannot write to anybody outside the company yet";
+		for (const areThere of [false, true]) {
+			agreements.areThere = areThere;
+			const f = await threadTurnFixture({ mailTool: mailTool([]), review: awayReviewer([]) });
+			expect((await f.run()).error).toBeUndefined();
+			expect(f.tools.includes("send_mail")).toBe(areThere);
+			expect(f.claudes[0]!.heard[0]!.includes(unable)).toBe(!areThere);
+			expect(f.claudes[0]!.options.thread!.whenForgotten.includes(unable)).toBe(!areThere);
+		}
+	});
+
 	it("cannot be sent at all where nobody reviews them", async () => {
+		agreements.areThere = true;
 		const sent: unknown[] = [];
 		let answer = "";
 		const f = await threadTurnFixture({

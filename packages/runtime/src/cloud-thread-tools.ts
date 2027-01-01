@@ -93,6 +93,13 @@ function pageRemark(report: PageCheckReport): string {
 	return "Qorpera could not open it on this machine, so only its maker has seen it.";
 }
 
+export const AGREEMENT_TOOL = "agreement";
+
+// WHY: what a letter agrees on binds a person here, so letters go out only from a thread that can tell that person.
+export function threadWritesOutside(own: readonly Pick<CloudNativeTool, "name">[]): boolean {
+	return own.some(({ name }) => name === AGREEMENT_TOOL);
+}
+
 export const HAND_IN_DESCRIPTION = [
 	"Hand in what you have finished in one of the company's things: a commit on your own copy. Hand in each thing by itself. You can hand in several, and go on working afterwards.",
 	"Handing in says: I have seen every part of this hold, myself, on the real thing. If one part is false, all of it is false. Leave out of the sentence what you have not seen.",
