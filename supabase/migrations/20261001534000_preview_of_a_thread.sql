@@ -6,11 +6,13 @@ do $$
 begin
 	if to_regprocedure('public.qorpera_release_thread_secret(uuid,text,text)') is null then
 		raise exception '20261001534000 stands on 20261001532000_threads_on_after_a_look' using errcode = '55000'; end if;
-	if to_regprocedure('public.qorpera_deployment_is_a_threads(uuid)') is not null then
+	if to_regprocedure('public.qorpera_runs_a_threads_work(uuid,uuid)') is not null then
 		raise exception '20261001534000_preview_of_a_thread is already applied' using errcode = '55000'; end if;
 end $$;
 
-alter table public.qorpera_company_site_deployments add column secrets_not_released text[] check (cardinality(secrets_not_released) between 1 and 512);
+alter table public.qorpera_company_site_deployments add column secrets_not_released text[] check (cardinality(secrets_not_released) between 1 and 512), add column preview_ids uuid[];
+comment on column public.qorpera_company_site_deployments.preview_ids is
+	'The previews it was registered for, as long as they exist. Null when nobody knows for which.';
 comment on column public.qorpera_company_site_deployments.secrets_not_released is
 	'The names its last start went without, because nobody has released them for agents. Null when nothing was kept back.';
 alter table public.qorpera_thread_hand_ins add column untried jsonb check (jsonb_typeof(untried -> 'parts') = 'array' and jsonb_typeof(untried -> 'saw') = 'string');
@@ -32,21 +34,20 @@ returns boolean language sql stable security definer set search_path = '' as $$
 		where known.secret_id = p_secret_id)
 $$;
 
--- WHY: a deployment does not say whose code it runs, and its preview is tied to it only when it is done. So whatever is not surely somebody else's, where a thread has ever handed in, counts as a thread's.
-create function public.qorpera_deployment_is_a_threads(p_deployment_id uuid)
+-- WHY: what a deployment runs is known by the previews it was registered for. Without them, or for a build without a deployment, it may be any work of a thread that is open in that app.
+create function public.qorpera_runs_a_threads_work(p_site_id uuid, p_deployment_id uuid)
 returns boolean language sql stable security definer set search_path = '' as $$
-	with shown as (
-		select surface.id, deployment.version_id from public.qorpera_company_site_deployments as deployment join public.qorpera_surfaces as surface on surface.site_id = deployment.site_id
-		where deployment.id = p_deployment_id and exists (select 1 from public.qorpera_surface_sessions as session
-			where session.surface_id = surface.id and (session.thread_id is not null or session.origin_kind = 'thread'))
-	), previews as (
-		select exists (select 1 from unnest(preview.selected_change_ids) as selected(id) left join public.qorpera_surface_changes as change on change.id = selected.id
-				left join public.qorpera_surface_sessions as session on session.id = change.session_id
-				where change.id is null or change.status <> 'merged' and (session.thread_id is not null or session.origin_kind = 'thread')) as a_threads
-		from shown join public.qorpera_surface_previews as preview on preview.surface_id = shown.id
-			and (preview.site_version_id = shown.version_id or preview.status in ('composing', 'reconciling', 'building'))
+	with threads as (
+		select session.id, session.surface_id from public.qorpera_surfaces as surface join public.qorpera_surface_sessions as session on session.surface_id = surface.id
+		where surface.site_id = p_site_id and (session.thread_id is not null or session.origin_kind = 'thread')
+	), tied as (
+		select preview.id, preview.selected_change_ids from public.qorpera_company_site_deployments as deployment join public.qorpera_surface_previews as preview on preview.id = any (deployment.preview_ids)
+		where deployment.id = p_deployment_id and deployment.site_id = p_site_id
 	)
-	select exists (select 1 from shown) and coalesce((select bool_or(previews.a_threads) from previews), true)
+	select exists (select 1 from threads) and case when exists (select 1 from tied)
+		then exists (select 1 from tied cross join lateral unnest(tied.selected_change_ids) as selected(id) left join public.qorpera_surface_changes as change on change.id = selected.id
+			where change.id is null or change.status <> 'merged' and change.session_id in (select threads.id from threads))
+		else exists (select 1 from threads join public.qorpera_surface_changes as change on change.session_id = threads.id where change.status in ('staged', 'merging', 'conflicted')) end
 $$;
 
 create function public.qorpera_threads_linked_databases(p_profile_id uuid)
@@ -89,10 +90,16 @@ returns text language sql immutable set search_path = '' as $$
 	select string_agg((untried.value ->> 'part') || ' (needs ' || (untried.value ->> 'needs') || ')', ', ' order by untried.place) from jsonb_array_elements(p_parts) with ordinality as untried(value, place)
 $$;
 
+create function public.qorpera_surface_preview_without(p_preview_id uuid)
+returns jsonb language sql stable security definer set search_path = '' as $$
+	select to_jsonb(deployment.secrets_not_released) from public.qorpera_surface_previews as preview join public.qorpera_company_site_deployments as deployment on deployment.version_id = preview.site_version_id
+	where preview.id = p_preview_id and preview.status = 'ready'
+$$;
+
 create function public.qorpera_thread_preview_without(p_hand_in public.qorpera_thread_hand_ins)
-returns text[] language sql stable security definer set search_path = '' as $$
-	select deployment.secrets_not_released from public.qorpera_surface_previews as preview join public.qorpera_company_site_deployments as deployment on deployment.version_id = preview.site_version_id
-	where preview.surface_id = p_hand_in.surface_id and p_hand_in.change_id = any (preview.selected_change_ids) and preview.created_at > p_hand_in.asked_at
+returns jsonb language sql stable security definer set search_path = '' as $$
+	select public.qorpera_surface_preview_without(preview.id) from public.qorpera_surface_previews as preview
+	where preview.surface_id = p_hand_in.surface_id and p_hand_in.change_id = any (preview.selected_change_ids) and preview.status = 'ready' and preview.created_at > p_hand_in.asked_at
 		and p_hand_in.state in ('trying', 'sent_back', 'waiting', 'landing')
 	order by preview.updated_at desc limit 1
 $$;
@@ -100,7 +107,8 @@ $$;
 create function public.qorpera_surface_live_gets(p_surface public.qorpera_surfaces)
 returns jsonb language sql stable security definer set search_path = '' as $$
 	with given as (
-		select upper(secret.secret_name) as name, known.id, known.created_at, known.issued_by_agent, known.issued_by_user_id, known.status = 'active' and secret.status = 'active' as counts, greatest(known.created_at, known.revoked_at, secret.revoked_at) as moved_at
+		select upper(secret.secret_name) as name, known.id, known.created_at, known.issued_by_agent, known.issued_by_user_id, known.status = 'active' and secret.status = 'active' as counts, greatest(known.created_at, known.revoked_at, secret.revoked_at,
+				(select version.created_at from public.qorpera_cloud_secret_versions as version where version.secret_id = secret.id and version.version = secret.current_version)) as moved_at
 		from public.qorpera_app_secret_grants as known join public.qorpera_cloud_secrets as secret on secret.id = known.secret_id
 		where known.profile_id = p_surface.profile_id and known.site_id = p_surface.site_id and known.scope = 'runtime' and known.target_env = 'prod' and secret.owner_kind = 'company' and secret.connector_id = 'environment'
 	), yes as (
@@ -128,17 +136,28 @@ declare
 		-- WHY: left out and not refused. A refusal makes the whole preview fail, and then nobody sees the work.
 		array['public.qorpera_authorize_app_secrets(uuid,text,uuid,text,text,text,text,uuid)', E'\tv_grant_id uuid;\n', E'\tv_grant_id uuid;\n\tv_kept_back text[];\n'],
 		array['public.qorpera_authorize_app_secrets(uuid,text,uuid,text,text,text,text,uuid)', E'\t\tfor share of secret\n\t) as chosen;\n', E'\t\tfor share of secret\n\t) as chosen;\n'
-			|| E'\tif p_scope = ''runtime'' and p_target_env = ''dev'' then\n'
-			|| E'\t\tif public.qorpera_deployment_is_a_threads(p_deployment_id) then\n'
+			|| E'\tif p_target_env = ''dev'' then\n'
+			|| E'\t\tif public.qorpera_runs_a_threads_work(v_site.id, p_deployment_id) then\n'
 			|| E'\t\t\tselect array_agg(distinct upper(secret.secret_name) order by upper(secret.secret_name)) into v_kept_back from public.qorpera_cloud_secrets as secret\n'
 			|| E'\t\t\twhere secret.id = any(v_secret_ids) and not public.qorpera_secret_released_for_agents(secret.id);\n'
 			|| E'\t\t\tv_secret_ids := array(select known.id from unnest(v_secret_ids) as known(id) where public.qorpera_secret_released_for_agents(known.id));\n'
 			|| E'\t\tend if;\n'
-			|| E'\t\tupdate public.qorpera_company_site_deployments set secrets_not_released = v_kept_back where id = p_deployment_id and secrets_not_released is distinct from v_kept_back;\n'
+			|| E'\t\tupdate public.qorpera_company_site_deployments set secrets_not_released = v_kept_back where id = p_deployment_id and p_scope = ''runtime'' and secrets_not_released is distinct from v_kept_back;\n'
 			|| E'\tend if;\n'],
+		-- WHY: the executor names the preview in the title it gives, and that short name exists once in an app. What goes live has a title somebody wrote.
+		array['public.qorpera_surface_site_deployment_register(uuid,text,text,jsonb,integer,bigint,boolean,boolean,text,text,text,text,integer,text,integer,integer,numeric,text,jsonb,boolean)', E'\tif v_surface.preview_mode in (''static_site'', ''app_proxy'') then\n', E'\tif not coalesce(p_promote_live, false) and not coalesce(p_check_public_promote, false) then\n'
+			|| E'\t\tupdate public.qorpera_company_site_deployments set preview_ids = case when exists (select 1 from public.qorpera_surface_previews as preview where preview.surface_id = p_surface_id and ''Preview '' || preview.short_host_id = p_title)\n'
+			|| E'\t\t\tthen array(select preview.id from public.qorpera_surface_previews as preview where preview.surface_id = p_surface_id and (preview.id = any (v_dep.preview_ids) or ''Preview '' || preview.short_host_id = p_title)) end where id = v_dep.id;\n'
+			|| E'\tend if;\n\tif v_surface.preview_mode in (''static_site'', ''app_proxy'') then\n'],
+		array['public.qorpera_get_surface_workspace(uuid)', E'''errorDetail'', v_cmp_preview.error_detail', E'''errorDetail'', v_cmp_preview.error_detail, ''startedWithout'', public.qorpera_surface_preview_without(v_cmp_preview.id)'],
+		array['public.qorpera_get_surface_workspace(uuid)', E'''errorDetail'', v_preview.error_detail', E'''errorDetail'', v_preview.error_detail, ''startedWithout'', public.qorpera_surface_preview_without(v_preview.id)'],
+		array['public.qorpera_set_preview_selection(uuid,uuid[],uuid,uuid[],text)', E'''errorDetail'', v_cmp_preview.error_detail', E'''errorDetail'', v_cmp_preview.error_detail, ''startedWithout'', public.qorpera_surface_preview_without(v_cmp_preview.id)'],
+		array['public.qorpera_set_preview_selection(uuid,uuid[],uuid,uuid[],text)', E'''errorDetail'', v_preview.error_detail', E'''errorDetail'', v_preview.error_detail, ''startedWithout'', public.qorpera_surface_preview_without(v_preview.id)'],
+		array['public.qorpera_select_surface_track_preview(uuid,uuid,uuid[],text)', E'''errorDetail'', v_preview.error_detail', E'''errorDetail'', v_preview.error_detail, ''startedWithout'', public.qorpera_surface_preview_without(v_preview.id)'],
+		array['public.qorpera_surface_preview_kept_frame(public.qorpera_surface_previews,uuid,public.qorpera_company_sites)', E'''previewId'', kept.id,', E'''previewId'', kept.id, ''startedWithout'', public.qorpera_surface_preview_without(kept.id),'],
 		array['public.qorpera_threads_secrets_seen(uuid)', E'where given.secret_id = secret.id and given.status = ''active''))', E'where given.secret_id = secret.id and given.status = ''active'')\n'
 			|| E'\t\tor secret.owner_kind = ''company'' and exists (select 1 from public.qorpera_app_secret_grants as given join public.qorpera_surfaces as surface on surface.site_id = given.site_id and surface.status = ''active'' and surface.source_kind = ''code_repo''\n'
-			|| E'\t\t\twhere given.secret_id = secret.id and given.status = ''active'' and given.scope = ''runtime'' and given.target_env = ''dev''))'],
+			|| E'\t\t\twhere given.secret_id = secret.id and given.status = ''active'' and given.target_env = ''dev''))'],
 		array['public.qorpera_native_surface_report_progress(uuid,uuid,uuid,text,jsonb,jsonb)', E'(p_checks_summary - array[''status'', ', E'(p_checks_summary - array[''untried'', ''status'', '],
 		array['public.qorpera_native_surface_report_progress(uuid,uuid,uuid,text,jsonb,jsonb)', E'\tupdate public.qorpera_surface_sessions\n\tset\n\t\tcurrent_activity =', E'\tif p_checks_summary ? ''untried'' then\n'
 			|| E'\t\tselect told.parts, told.wrong into v_untried, v_wrong from public.qorpera_stranger_could_not_try(v_session, p_checks_summary) as told;\n'
@@ -195,6 +214,6 @@ begin
 	for v_name, v_definition in select known.key, known.value from jsonb_each_text(v_done) as known loop execute v_definition; end loop;
 end $$;
 
-revoke all on function public.qorpera_secret_released_for_agents(uuid), public.qorpera_deployment_is_a_threads(uuid), public.qorpera_threads_linked_databases(uuid), public.qorpera_surface_secret_names(uuid),
+revoke all on function public.qorpera_secret_released_for_agents(uuid), public.qorpera_runs_a_threads_work(uuid,uuid), public.qorpera_surface_preview_without(uuid), public.qorpera_threads_linked_databases(uuid), public.qorpera_surface_secret_names(uuid),
 	public.qorpera_stranger_keys(public.qorpera_surface_sessions), public.qorpera_stranger_could_not_try(public.qorpera_surface_sessions,jsonb), public.qorpera_untried_parts(jsonb), public.qorpera_thread_preview_without(public.qorpera_thread_hand_ins), public.qorpera_surface_live_gets(public.qorpera_surfaces),
 	public.qorpera_thread_hand_in_keys(uuid), public.qorpera_switch_threads_on(uuid,text[],text,text[]) from public, anon, authenticated, service_role, qorpera_secret_broker;
