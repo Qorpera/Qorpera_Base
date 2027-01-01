@@ -528,7 +528,7 @@ returns jsonb language sql stable security definer set search_path = '' as $$
 		union all
 		select max(step.at), jsonb_build_object('title', step.title, 'surfaceSlug', step.slug, 'siteSlug', null, 'ownHost', true, 'opened', false,
 			'at', max(step.at), 'changes', count(*), 'what', '[]'::jsonb, 'yesBy', (array_agg(step.by_user_id order by step.at desc))[1], 'withoutYes', 0)
-		from step where step.own_host and step.reached and step.at > p_from and not exists (select 1 from out where out.surface_id = step.surface_id)
+		from step where step.own_host and step.reached and step.at > p_from
 		group by step.surface_id, step.title, step.slug
 	), spans as materialized (
 		select tstzrange(greatest(span.started_at, p_from), span.ended_at) as at

@@ -510,6 +510,11 @@ begin
 	set local session_replication_role = origin;
 	v := pg_temp.cs() -> 'day';
 	perform pg_temp.cs_has(v, '{"undone":[],"live":[{"title":"Website","ownHost":true,"withoutYes":0}]}', 'there it was sent, and whether it shows is not known here');
+	set local session_replication_role = replica;
+	update public.qorpera_surface_changes set published_at = now() - interval '2 hours' where session_id = v_session;
+	set local session_replication_role = origin;
+	perform pg_temp.cs_is((select to_jsonb(count(*)) from jsonb_array_elements(pg_temp.cs() #> '{day,live}') as item(value) where (item.value ->> 'ownHost')::boolean), '2',
+		'a change that was sent there the same day does not hide the step');
 end $$;
 rollback to savepoint day;
 
