@@ -971,7 +971,8 @@ refused it goes on with the token it holds; it reads a replaced `.credentials.js
 A member's Claude login can be a key that lasts a year instead of files that are renewed every few hours. The key is the
 one Claude Code makes for machines without a browser: `claude setup-token`, read by Claude Code from
 `CLAUDE_CODE_OAUTH_TOKEN` or, as here, from a file descriptor. Proof: `deploy/claude-box/test/year-key-probe.sh` (what the
-pinned Claude Code 2.1.358 does, against a stub) and `year-key-isolated.sh` (Qorpera's sign-in and reading in its sandbox).
+pinned Claude Code 2.1.358 does, against a stub) and `year-key-isolated.sh` (Qorpera's sign-in and reading in its sandbox), and
+`conversation-proof.sh LABEL --year-key turn batch review refused limit stop` (whole chat turns in the real box).
 
 - **A plan login, held another way.** The row stays `kind = 'plan'`, with `valid_until` set: 365 days after the sign-in
   began. Chats, routines, workers, shares, In use, sign-out, the allow-list and who pays are the same code. The envelope
