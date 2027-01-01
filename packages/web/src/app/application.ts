@@ -4197,6 +4197,7 @@ export function mountApplication(
 								})
 							: new loaded.SessionThread(controller, surfaces, id, {
 									read: (signal) => readSessionPage(cloud, id, signal),
+									takeBack: (changeId) => new CloudSurfacesClient(cloud.supabase).takeBackChange(changeId),
 									live,
 									hasLive,
 									canWrite: () => controller.store.get().team?.capabilities.write === true,

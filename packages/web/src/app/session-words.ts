@@ -3,6 +3,7 @@ import type { SessionMade, SessionPageFacts } from "../cloud/session-page.ts";
 import { presentationDay, t } from "../ui/preferences.ts";
 import { type CompanyNames, isQuiet, whenWords, workLine } from "./company-words.ts";
 import { isOpenChange, isVerifyingSession } from "./surfaces-store.ts";
+import { takeBackState } from "./take-back.ts";
 
 export type SessionTone = "working" | "quiet" | "needs" | "plain" | "failed";
 
@@ -71,6 +72,7 @@ export function madeState(made: SessionMade, facts: SessionPageFacts, now: numbe
 			return t("Undone");
 		case "merged":
 			if (facts.goesLive === null) return t("In use");
+			if (takeBackState(made.takeBack)) return takeBackState(made.takeBack)!;
 			if (!made.liveAt) return t("Approved, not live yet");
 			if (facts.ownHost) return t("Sent to the company's own host {time}", { time: whenWords(made.liveAt, now) });
 			return facts.seen

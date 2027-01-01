@@ -1,6 +1,8 @@
 # Changelog
 
 ## [Unreleased]
+- The press that takes a live change back is drawn from the database's own answer (`takesBack`), says beforehand when it takes minutes, and can be tried again when the website could not be built without the change.
+- "Take it back" works on what is live (`app/take-back.ts`, migration `20261001525000`), in a thread and in a session from before. It says how far it is, and what stands in the way: newer work built on it, work that went live with it, or a host of the company's own. Where it cannot be done alone, the thread can be asked.
 - An answer on a yes card belongs to the version one began to answer (`app/answering.ts`): when something newer comes meanwhile, the card stays as it was, says so, and waits until one has looked. The words one typed stay, the marks start again. Each wish a person wrote on a card stands there with what came of it, and nothing nobody has looked at is called done.
 - Every letter an agent sent or wants to send can be opened (`app/views/letters.ts`, `cloud/letters.ts`, migration `20261001524400`): to whom, when, the whole text and the answer, under what the agent made and from the last day on the company's page. An agent that has written to somebody never shows "Nothing yet".
 - A wish stays on the yes card until the new version is there, and the yes is away meanwhile. Each of several things is good or not by itself, and the good ones come back. A yes waits up to a minute for the picture of that version. What was answered stays in the conversation with its state now, messages have their times, and a question before a big step rests again after ten seconds or when one scrolls (`app/views/sure-press.ts`).

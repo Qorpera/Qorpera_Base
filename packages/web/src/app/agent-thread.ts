@@ -9,6 +9,7 @@ import { companySessionsOf } from "./company-sessions.ts";
 import { clockWords } from "./company-words.ts";
 import { sessionHash, surfaceHash, thingHash } from "./router.ts";
 import { surfacesOf } from "./surfaces-store.ts";
+import { takeBackState, takesBackNow } from "./take-back.ts";
 import type {
 	AskedYes,
 	CardPicture,
@@ -506,14 +507,16 @@ export class AgentThread implements ThreadSource {
 				};
 			case "live":
 				return {
-					says: !facts.hasAddress
-						? t("In use since {time}", { time })
-						: facts.ownHost
-							? t("Sent to the company's own host {time}", { time })
-							: facts.seen === false
-								? t("On the page since {time}, but the page is not public", { time })
-								: t("Live since {time}", { time }),
-					good: true,
+					says: takeBackState(handIn.takeBack)
+						? takeBackState(handIn.takeBack)!
+						: !facts.hasAddress
+							? t("In use since {time}", { time })
+							: facts.ownHost
+								? t("Sent to the company's own host {time}", { time })
+								: facts.seen === false
+									? t("On the page since {time}, but the page is not public", { time })
+									: t("Live since {time}", { time }),
+					good: !takeBackState(handIn.takeBack),
 					acts,
 					...note,
 				};
@@ -642,11 +645,23 @@ export class AgentThread implements ThreadSource {
 					press: () => void this.#act(key, () => this.#room.takeChangeBack(handIn)),
 				},
 			};
+		const now =
+			handIn.state === "live" && this.#host.canWrite()
+				? takesBackNow(handIn.takeBack, handIn.takesBack, this.#room.state.page?.thread.state !== "ended")
+				: { alone: false };
+		const noted = now.note ? { asked: now.note } : {};
+		if (now.press)
+			return {
+				...noted,
+				act: { ...now.press, busy, press: () => void this.#act(key, () => this.#room.takeChangeBack(handIn)) },
+			};
+		if (now.alone) return noted;
 		const { entries, sent, page } = this.#room.state;
 		const at = askedBackAt(handIn, entries, sent);
 		if (at) return { asked: t("Asked to take this back {time}.", { time: clockWords(at, Date.now()) }) };
-		if (!page?.mayWrite) return {};
+		if (!page?.mayWrite) return noted;
 		return {
+			...noted,
 			act: {
 				label: t("Take it back"),
 				sure: t("Ask the agent to take it back?"),

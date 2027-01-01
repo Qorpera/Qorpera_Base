@@ -12,6 +12,7 @@ import {
 	yes,
 } from "./company-sessions.ts";
 import { CloudShapeError, cloudRecord, cloudUuid, timestamp } from "./parse.ts";
+import { parseTakeBack, parseTakesBack, type TakeBack, type TakesBack } from "./take-back.ts";
 
 export const SESSION_PAGE_SCHEMA = "qorpera.session-page/v1";
 
@@ -28,6 +29,8 @@ export interface SessionMade {
 	readonly liveAt: string | null;
 	readonly yes: boolean;
 	readonly yesBy: string | null;
+	readonly takeBack: TakeBack | null;
+	readonly takesBack: TakesBack | null;
 }
 
 export interface SessionSentence {
@@ -93,6 +96,8 @@ export function parseSessionPage(value: unknown): SessionPageFacts {
 							liveAt: time(made.liveAt, "session page made"),
 							yes: yes(made.yes, "session page made"),
 							yesBy: maybeUuid(made.yesBy, "session page made"),
+							takeBack: parseTakeBack(made.takeBack),
+							takesBack: parseTakesBack(made.takesBack),
 						},
 					]
 				: [];

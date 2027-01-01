@@ -15,6 +15,7 @@ import { answerRefused, changedWords } from "./answer-refused.ts";
 import { Store } from "./state.ts";
 import { SteadyRead } from "./steady-read.ts";
 import { isOpenChange } from "./surfaces-store.ts";
+import { takeBackRefused } from "./take-back.ts";
 
 const PAGE = 100;
 const CATCH_UP_PAGES = 20;
@@ -31,6 +32,7 @@ export type ThreadSurfaces = Pick<
 	| "setPreviewSelection"
 	| "mintPreviewPass"
 	| "undoSurfaceChange"
+	| "takeBackChange"
 >;
 
 export interface SentWord {
@@ -396,9 +398,17 @@ export class ThreadRoom {
 		}
 	}
 
-	async takeChangeBack(handIn: ThreadHandIn): Promise<string | undefined> {
-		if (!handIn.changeId) return t("This can not be taken back.");
-		return this.#press(() => this.#surfaces.undoSurfaceChange(handIn.changeId!));
+	async takeChangeBack({ changeId, state }: ThreadHandIn): Promise<string | undefined> {
+		if (!changeId) return t("This can not be taken back.");
+		if (state !== "live") return this.#press(() => this.#surfaces.undoSurfaceChange(changeId));
+		try {
+			await this.#surfaces.takeBackChange(changeId);
+			await this.refresh();
+			return undefined;
+		} catch (error) {
+			void this.refresh();
+			return takeBackRefused(error);
+		}
 	}
 
 	putLive(surfaceId: string): Promise<string | undefined> {

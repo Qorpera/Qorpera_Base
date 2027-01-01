@@ -1,5 +1,5 @@
 import type { SurfaceExplorationSet, SurfaceSession, SurfaceSummary } from "@qorpera/contracts";
-import type { SessionPageFacts } from "../cloud/session-page.ts";
+import type { SessionMade, SessionPageFacts } from "../cloud/session-page.ts";
 import { h } from "../ui/dom.ts";
 import { t } from "../ui/preferences.ts";
 import { type AnswerRefused, answerRefused } from "./answer-refused.ts";
@@ -9,7 +9,17 @@ import { clockWords } from "./company-words.ts";
 import { thingHash } from "./router.ts";
 import { madeState, othersShown, sentenceWords, sessionState, startedWords } from "./session-words.ts";
 import { isOpenChange, isRunningSession, openExplorations, type SurfacesStore } from "./surfaces-store.ts";
-import type { AskedYes, CardPicture, CardSide, FoundFalse, MadeView, OpenThread, ThreadSource } from "./thread.ts";
+import { takeBackRefused, takeBackState, takesBackNow } from "./take-back.ts";
+import type {
+	AskedYes,
+	CardPicture,
+	CardSide,
+	FoundFalse,
+	MadeView,
+	OpenThread,
+	PressThing,
+	ThreadSource,
+} from "./thread.ts";
 import { fitPage } from "./views/fit-page.ts";
 import { companyNames } from "./views/session-list.ts";
 import { SurfaceDoorStage } from "./views/surface-door.ts";
@@ -25,6 +35,7 @@ export interface SessionThreadHost {
 	live(surface: SurfaceSummary, shown: (shown: boolean) => void, signal: AbortSignal): HTMLElement | undefined;
 	hasLive(surface: SurfaceSummary): boolean;
 	canWrite(): boolean;
+	takeBack(changeId: string): Promise<void>;
 	moved(sessionId: string): void;
 	left(): void;
 }
@@ -49,6 +60,8 @@ export class SessionThread implements ThreadSource {
 	readonly #pictureFrom = new Map<string, number>();
 	readonly #answering = new Answering(() => this.#changed());
 	#refused: (AnswerRefused & { readonly key: string }) | undefined;
+	#taking = false;
+	#notTaken: string | undefined;
 	#answered: { readonly yes: boolean; readonly at: string; readonly card: AskedYes } | undefined;
 	#timer: ReturnType<typeof setInterval> | undefined;
 
@@ -230,10 +243,12 @@ export class SessionThread implements ThreadSource {
 							title: page.surfaceTitle,
 							href: thingHash(this.#company.profile.profileId, page.surfaceSlug),
 							...(view ? { view } : {}),
+							...(this.#notTaken ? { problem: this.#notTaken } : {}),
 							changes: page.made.map((made) => ({
 								id: made.changeId,
 								title: made.title,
 								says: made.says,
+								...this.#takeBack(made),
 								state: [
 									madeState(made, page, now, this.#host.canWrite()),
 									made.yes && made.yesBy
@@ -346,22 +361,29 @@ export class SessionThread implements ThreadSource {
 		const surface = this.#store.state.surfaces.find((item) => item.id === page.surfaceId);
 		const made = page.made.filter((item) => item.status === "merged" || item.status === "merging");
 		const live = made.find((item) => item.status === "merged" && item.liveAt);
+		const back = made.length === 1 && live ? this.#takeBack(live) : {};
+		const going = made.length === 1 && live ? takeBackState(live.takeBack) : undefined;
+		const undone = yes && page.made.length > 0 && page.made.every((item) => item.status === "reverted");
 		const time = clockWords(live?.liveAt ?? at, now);
 		const says = !yes
 			? t("Not used")
-			: page.goesLive === null
-				? t("Approved, and in use {time}", { time })
-				: !live
-					? page.goesLive === "after_publish"
-						? t("Approved, not live yet")
-						: page.seen
-							? t("Approved. It goes live now.")
-							: t("Approved. It goes on the page now.")
-					: page.ownHost
-						? t("Sent to the company's own host {time}", { time })
-						: page.seen
-							? t("Live since {time}", { time })
-							: t("On the page since {time}, but the page is not public", { time });
+			: undone
+				? t("Taken back")
+				: going
+					? going
+					: page.goesLive === null
+						? t("Approved, and in use {time}", { time })
+						: !live
+							? page.goesLive === "after_publish"
+								? t("Approved, not live yet")
+								: page.seen
+									? t("Approved. It goes live now.")
+									: t("Approved. It goes on the page now.")
+							: page.ownHost
+								? t("Sent to the company's own host {time}", { time })
+								: page.seen
+									? t("Live since {time}", { time })
+									: t("On the page since {time}, but the page is not public", { time });
 		return {
 			...rest,
 			...(surface && this.#host.hasLive(surface) && (live || !yes)
@@ -369,8 +391,9 @@ export class SessionThread implements ThreadSource {
 				: {}),
 			receipt: {
 				says,
-				good: yes,
-				acts: [],
+				good: yes && !undone && !going,
+				acts: back.act ? [back.act] : [],
+				...(back.note ? { note: back.note } : {}),
 				answered: yes
 					? t("You said yes {time}.", { time: clockWords(at, now) })
 					: t("You said no {time}. It has been told.", { time: clockWords(at, now) }),
@@ -423,6 +446,30 @@ export class SessionThread implements ThreadSource {
 				update: () => this.#door.sync(frame, page.surfaceTitle),
 			},
 		};
+	}
+
+	#takeBack({ changeId, takeBack, takesBack }: SessionMade): { readonly act?: PressThing; readonly note?: string } {
+		if (!this.#host.canWrite()) return {};
+		const { press, note } = takesBackNow(takeBack, takesBack, false);
+		return {
+			...(note ? { note } : {}),
+			...(press ? { act: { ...press, busy: this.#taking, press: () => void this.#takeItBack(changeId) } } : {}),
+		};
+	}
+
+	async #takeItBack(changeId: string): Promise<void> {
+		if (this.#taking) return;
+		this.#taking = true;
+		this.#notTaken = undefined;
+		this.#changed();
+		try {
+			await this.#host.takeBack(changeId);
+		} catch (error) {
+			this.#notTaken = takeBackRefused(error);
+		}
+		this.#taking = false;
+		await this.#refresh();
+		this.#changed();
 	}
 
 	#stoppedWords(): { readonly stopped?: string | null } {

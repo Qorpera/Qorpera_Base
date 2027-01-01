@@ -83,6 +83,19 @@ export const THREADS: Readonly<Record<string, string>> = {
 	"Throw it away": "Smid det ud",
 	"Look it through and send it": "Se det igennem, og send det",
 	"Changed nothing: {title}": "Ændrede ikke noget: {title}",
+	"Is being taken back, since {time}": "Er ved at blive taget tilbage, siden {time}",
+	"Taken out, but the page outside still has it": "Taget ud, men siden udadtil har det endnu",
+	"Take it off the page": "Tag det af siden",
+	"Something newer is built on this, so it can not be taken back alone. Nothing was changed.":
+		"Noget nyere bygger på det her, så det kan ikke tages tilbage alene. Intet er ændret.",
+	"It stands on a host of the company's own, where everything is looked through before it is sent.":
+		"Det ligger på virksomhedens egen server, hvor alt ses igennem, før det sendes.",
+	"Qorpera can not take this out by itself.": "Qorpera kan ikke tage det her ud af sig selv.",
+	"It went live in one piece with other work, so it can not be taken back alone.":
+		"Det gik live i ét stykke med andet arbejde, så det kan ikke tages tilbage alene.",
+	"Something else is approved and not live yet, and it would go live with this. Settle that first.":
+		"Noget andet er godkendt og ikke live endnu, og det ville gå live sammen med det her. Afgør det først.",
+	"It is no longer live.": "Det er ikke live længere.",
 	"Together with {titles}": "Sammen med {titles}",
 	"Nobody has tried this one by itself.": "Ingen har prøvet den her for sig.",
 	"It is built on something else that still waits: {titles}. Say yes to that first, and then to this.":
@@ -178,6 +191,18 @@ export const THREADS: Readonly<Record<string, string>> = {
 	"Send the answer": "Send svaret",
 	"What should be different?": "Hvad skal være anderledes?",
 	"This may come back: {titles}.": "Det her må gerne komme igen: {titles}.",
+	"It could not be taken back just now. Press again.": "Det kunne ikke tages tilbage lige nu. Tryk igen.",
+	"The website can not be built without it. Mending that is the agent's next piece of work.":
+		"Hjemmesiden kan ikke bygges uden det. Det er det næste, agenten ordner.",
+	"The website can not be built without it. It goes off the page once somebody has mended that.":
+		"Hjemmesiden kan ikke bygges uden det. Det ryger af siden, når nogen har ordnet det.",
+	"Newer work may be built on it. Try to take it back?": "Noget nyere kan bygge på det. Prøv at tage det tilbage?",
+	"The company is paused. Take it back once it goes on?":
+		"Virksomheden er på pause. Tag det tilbage, når den går i gang igen?",
+	"The company has no computer hours left, so the page outside keeps it for now. Take it back?":
+		"Virksomheden har ikke flere computertimer, så siden udadtil beholder det indtil videre. Tag det tilbage?",
+	"Taken out, but the website can not be built without it: {title}":
+		"Taget ud, men hjemmesiden kan ikke bygges uden det: {title}",
 	"Its letters could not be read just now. Trying again.": "Dens breve kunne ikke læses lige nu. Prøver igen.",
 	"There is no picture of this version. The page could not be built for a look.":
 		"Der er ikke noget billede af den her version. Siden kunne ikke bygges, så man kunne se den.",
@@ -264,4 +289,7 @@ export const THREADS: Readonly<Record<string, string>> = {
 	"The agent says: {did} Nobody has looked whether it is so.":
 		"Agenten siger: {did} Ingen har set efter, om det passer.",
 	"Nobody has looked whether it is so.": "Ingen har set efter, om det er gjort.",
+	"It takes about {count} minutes, because the website is built first. Take it back for everybody?":
+		"Det tager cirka {count} minutter, fordi siden skal bygges først. Tag det tilbage for alle?",
+	"What has been saved meanwhile does not come back. {asks}": "Det, der er gemt imens, kommer ikke tilbage. {asks}",
 };

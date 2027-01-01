@@ -535,6 +535,7 @@ insert into api_function_allowlist(signature, anon, authenticated, reason) value
 	('public.qorpera_surface_migration_checklist(uuid)', false, true, 'member: qorpera_assert_surface_member(company, false); reads surface migration checklist for the company (20260930840000)'),
 	('public.qorpera_surfaces_enabled()', false, true, 'member: reads platform-wide qorpera_surface_settings.enabled switch (20260930843000)'),
 	('public.qorpera_toggle_automation(uuid,boolean)', false, true, 'member: qorpera_assert_surface_member(profile, true); pauses or resumes a surface automation (20260930843000)'),
+	('public.qorpera_take_back_change(uuid)', false, true, 'member: qorpera_assert_surface_member(profile of the change, true); takes exactly one live change back (20261001525000)'),
 	('public.qorpera_undo_surface_change(uuid)', false, true, 'member: qorpera_assert_surface_member(profile, true); reverses a merged surface change unit (20260930843000)'),
 	('public.qorpera_withdraw_surface_publish_ask(uuid)', false, true, 'member: qorpera_assert_surface_member(profile, false); only the asker takes their ask back (20260930867000)'),
 	('public.qorpera_update_surface_automation(uuid,text,text,text,text,boolean)', false, true, 'member: qorpera_assert_surface_member(profile, true); updates schedule, prompt, or target surface of a surface automation (20260930843000)'),

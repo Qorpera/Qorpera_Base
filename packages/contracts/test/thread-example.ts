@@ -179,6 +179,8 @@ const siteOnPage: ThreadHandIn = {
 	wishes: [],
 	tried: { worked: true, saw: "I booked Wednesday at ten." },
 	mayDecide: true,
+	takeBack: null,
+	takesBack: null,
 	askedAt: at(8),
 	changedAt: at(30),
 };

@@ -11,6 +11,7 @@ import type {
 } from "@qorpera/contracts";
 import { presentationLocale, t } from "../ui/preferences.ts";
 import { clockWords, whenWords } from "./company-words.ts";
+import { takeBackState } from "./take-back.ts";
 
 export type ThreadTone = "working" | "quiet" | "needs" | "plain" | "failed";
 
@@ -227,9 +228,11 @@ export interface ThingFacts {
 }
 
 export function resultState(
-	handIn: Pick<ThreadHandIn, "state" | "mayDecide"> & Partial<Pick<ThreadHandIn, "changedAt">>,
+	handIn: Pick<ThreadHandIn, "state" | "mayDecide"> & Partial<Pick<ThreadHandIn, "changedAt" | "takeBack">>,
 	thing: ThingFacts,
 ): string {
+	const goes = handIn.state === "live" ? takeBackState(handIn.takeBack) : undefined;
+	if (goes) return goes;
 	const words: Readonly<Record<ThreadHandInState, () => string>> = {
 		asked: () => t("Is being checked"),
 		refused: () => t("Did not pass the check"),
@@ -322,6 +325,11 @@ export function entryLook(
 		case "unchanged":
 			return event(title ? t("Changed nothing: {title}", { title }) : t("Changed nothing"));
 		case "sent_back":
+			if (title && handIn?.takeBack && entry.at >= handIn.takeBack.at)
+				return {
+					...event(t("Taken out, but the website can not be built without it: {title}", { title })),
+					...why,
+				};
 			return {
 				...event(title ? t("Sent back to be mended: {title}", { title }) : t("Sent back to be mended")),
 				...why,

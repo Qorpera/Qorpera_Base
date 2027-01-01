@@ -2865,7 +2865,7 @@ Members of the company only, signed in; everyone else gets the same refusal as f
   from before the company began. Work that overlaps counts once, and a run's silence is no work, also after somebody stopped it. `live[]` also says what
   was `opened` to everybody without a new version, what went to the company's `ownHost`, and how many changes went live without a member's yes
   (`withoutYes`): those that landed by themselves. A change that nobody tried waits for a member also where an Interface applies work directly: it stands in
-  `needs[]` and in `made[].waiting`, and the yes it gets is a yes. `strangerCan[]` leaves out what was tried in another version than the one that went live, and what was undone since. `undone[]` is each step back
+  `needs[]` and in `made[].waiting`, and the yes it gets is a yes. `strangerCan[]` leaves out what was tried in another version than the one that went live, and what was undone since. A change that was taken back stands in `undone[]` too, and a step back and forward that no publish came between stands nowhere. `undone[]` is each step back
   (`back`) or forward in the history of a thing that somebody outside can open, with `what` and `byUserId`, once the page outside has it; the version such a step publishes is not in `live[]`. With `ownHost`
   it was sent to a host of its own, and nobody here knows when that host shows it. `serviceActs` counts
   acts in other services that were allowed, `browserRuns` the runs that acted on websites. What another member's private talk did counts in `privateActs`
@@ -3181,6 +3181,21 @@ the workspace, as before.
 `qorpera_answer_shown_work(p_session_id uuid, p_shown jsonb, p_yes boolean, p_why text default null) → the session` is a yes or a no to exactly what a card showed. `p_shown` is `{changeId: headSha|null}` with
 every open change of the session. Anything more, less or newer there is refused with `55000` and `details: "changed"`, and nothing is approved or discarded: read again, and show it again.
 It works where a yes publishes by itself too, which a reviewed `approve_all` refuses.
+
+`qorpera_take_back_change(p_change_id uuid) → {state, byUserId, at}` (`20261001525000_take_back_a_live_change`) takes exactly one live change out of the code and off the page outside. Later
+work stays. Asked again, or by two at once, it is one undoing. `takeBack` on `made[]` here and on `handIns[]` of a thread says how far it is: `asked`, `publishing`, `not_published` (out of the
+code, and the page outside still has it: call again to publish), `done`, `built_on` (newer work is built on it, and nothing was changed) or `failed` (nothing was changed). The change is `reverted`,
+and the hand-in `undone`, only once the page outside has been published without it. Refused with `55000` and `details`: `not_live`, `own_host` (every publishing there is looked through first),
+`not_by_itself`, `went_together` (it landed in one piece with other changes) or `others_wait` (something else is approved and not live yet, and would go live with it).
+
+Before the press: `takesBack` on a live hand-in (`qorpera_read_thread`) and on `made[]` of a session's page is `{answer, why, with, seconds, clean, saved}`, whether one press would take this change back at once, now. `yes` rests on a number:
+`seconds` is the longest of the last five publishings of the past day, each from the moment it was asked for and with its build, and it is below 60. On a website that is built first, a `yes` also needs that nothing has landed since.
+On a plain website it needs only that nothing later touched the same files: a missing file does not stop the publishing there, so the page outside is without the change, but something later may miss it. `clean` is stricter, for a rule that decides without a person: `yes`, and nothing at all has landed since, and never on a website with a server of its own: what a change has saved there does not come back with the code.
+`saved` is true where this change touches such data (migrations, a data folder, a database file); a page says so before the press. `tries` means that the press is taken, and why it may take longer or fail:
+`later_work`, `not_published`, `not_built`, `paused`, `no_hours`, `busy`, `slow` (60 seconds or more) or `time_unknown`. `no` is exactly what the press refuses, with the same reason in the error's detail: `own_host`, `not_by_itself`,
+`not_live`, `went_together` (`with` names the others), `under_way` (answered with how far it is, not refused), `others_wait` or `built_on`. Inside the database the rule is `qorpera_one_press_takes_back(p_change_id)`.
+
+`takeBack` says `not_built` when the website cannot be built without the change: the page outside keeps it, and the thread that made it is woken with what the build said. What was taken back leaves the history in both directions. A refresh of a page (`qorpera_surface_trigger_runtime_refresh`) shows what is live when a worker takes it, never what was live when it was asked for.
 
 `qorpera_read_thing_threads(p_surface_id uuid) → jsonb` (`20261001524200_threads_of_a_thing`) `{schema:"qorpera.thing-threads/v1", threads:[{threadId, sessionIds[]}]}`: the agent threads that
 have handed something in for one thing, the latest first. The same migration adds three facts: `holds[]` on a hand-in (`{headSha, title, saw, at}`, everything one yes covers, the oldest first;

@@ -44,6 +44,8 @@ const made = (changes: Partial<SessionMade> = {}): SessionMade => ({
 	liveAt: null,
 	yes: false,
 	yesBy: null,
+	takeBack: null,
+	takesBack: null,
 	...changes,
 });
 const facts = (changes: Partial<SessionPageFacts> = {}): SessionPageFacts => ({
@@ -247,6 +249,7 @@ async function opened(page: SessionPageFacts, space: SurfaceWorkspace, host: Par
 		hasLive: vi.fn(() => true),
 		moved: vi.fn(),
 		left: vi.fn(),
+		takeBack: vi.fn(async (_change: string) => undefined),
 	};
 	attachThreads(company, { on: true } as Threads);
 	const view = new ThreadPage(
@@ -391,6 +394,47 @@ describe("the session's page", () => {
 		]);
 	});
 
+	it("takes back what one of its changes put live, and says what stands in the way", async () => {
+		const can = (answer: "yes" | "no", why: string | null = null) => ({
+			answer,
+			why,
+			with: null,
+			seconds: 3,
+			clean: true,
+			saved: false,
+		});
+		const live = made({ status: "merged", liveAt: back(14), takesBack: can("yes") });
+		const space = workspace([session(["merged"], { state: "completed" })]);
+		const { calls, to } = await opened(facts({ made: [live], seen: true }), space);
+		button("Take it back")!.click();
+		expect(calls.takeBack).not.toHaveBeenCalled();
+		const under = {
+			takeBack: { state: "asked" as const, byUserId: userA.id, at: back(0) },
+			takesBack: can("no", "under_way"),
+		};
+		to(facts({ made: [{ ...live, ...under }], seen: true }));
+		button("Take it back for everybody?")!.click();
+		for (let turn = 0; turn < 6; turn++) await vi.advanceTimersByTimeAsync(0);
+		expect(calls.takeBack).toHaveBeenCalledExactlyOnceWith(live.changeId);
+		expect(text(".thread-thing li")).toContain("Is being taken back, since ");
+		expect(button("Take it back")).toBeUndefined();
+		to(
+			facts({
+				made: [
+					{ ...live, takeBack: { ...under.takeBack, state: "not_built" }, takesBack: can("yes", "not_built") },
+				],
+				seen: true,
+			}),
+		);
+		await vi.advanceTimersByTimeAsync(20_000);
+		expect(text(".thread-thing-note")).toBe(
+			"The website can not be built without it. It goes off the page once somebody has mended that.",
+		);
+		to(facts({ made: [{ ...live, takesBack: can("no", "own_host") }], seen: true, ownHost: true }));
+		await vi.advanceTimersByTimeAsync(20_000);
+		expect([button("Take it back"), text(".thread-thing-note")]).toEqual([undefined, null]);
+	});
+
 	it("never calls work failed that has a result, and offers no yes the database would refuse", async () => {
 		const stopped = session(["staged"], { state: "failed", approvalBlock: "verification" });
 		await opened(facts({ made: [made()] }), workspace([stopped]));
@@ -437,11 +481,24 @@ describe("the session's page", () => {
 		no.view.el.remove();
 		const waits = facts({ made: [made()], goesLive: "after_yes", seen: true });
 		const yes = await opened(waits, workspace([session(["staged"])]));
-		yes.to(facts({ made: [made({ status: "merged", liveAt: back(0) })], goesLive: "after_yes", seen: true }));
+		yes.to(
+			facts({
+				made: [
+					made({
+						status: "merged",
+						liveAt: back(0),
+						takesBack: { answer: "yes", why: null, with: null, seconds: 3, clean: true, saved: false },
+					}),
+				],
+				goesLive: "after_yes",
+				seen: true,
+			}),
+		);
 		await vi.advanceTimersByTimeAsync(60_000);
 		button("Yes, put it live")!.click();
 		for (let turn = 0; turn < 6; turn++) await vi.advanceTimersByTimeAsync(0);
 		expect(text(".thread-yes h3")).toMatch(/^Live since /);
+		expect(document.querySelector(".thread-yes-state button")?.textContent).toBe("Take it back");
 		expect(text(".thread-yes-told")).toMatch(/^You said yes /);
 		expect(yes.calls.left).not.toHaveBeenCalled();
 	});

@@ -162,6 +162,7 @@ function fakeSurfaces(open: Open = shownOnly) {
 		answerShownWork: vi.fn(async (_session: string, _shown: object, _yes: boolean, _why?: string) => ({}) as never),
 		publishSurface: vi.fn(async () => ({}) as never),
 		undoSurfaceChange: vi.fn(async () => ({}) as never),
+		takeBackChange: vi.fn(async (_change: string) => undefined),
 		mintPreviewPass: vi.fn(async () => ({}) as never),
 		setPreviewSelection: vi.fn(async (surfaceId: string, selection: { toggledChangeIds: readonly string[] }) => {
 			shown.set(surfaceId, selection.toggledChangeIds);
@@ -1465,6 +1466,157 @@ describe("what needs a person", () => {
 		expect(cardButtons()).toContain("Yes, use it");
 		await press("Look it through and send it");
 		expect(location.hash).toBe(surfaceHash(profileA.profileId, "website"));
+	});
+
+	const can = (answer: "yes" | "tries" | "no", why: string | null = null, seconds: number | null = 3) => ({
+		answer,
+		why,
+		with: null,
+		seconds,
+		clean: answer === "yes",
+		saved: false,
+	});
+	const going = (state: NonNullable<ThreadHandIn["takeBack"]>["state"]) => ({
+		state,
+		byUserId: userA.id,
+		at: back(0),
+	});
+	const isLive = (more: Partial<ThreadHandIn>): ThreadHandIn => ({
+		...SITE,
+		state: "live",
+		mayDecide: false,
+		changedAt: back(0),
+		...more,
+	});
+
+	it("takes back what is live with one press, where the receipt stands, and says how far it is", async () => {
+		const { client, surfaces, refresh } = await opened(page({ handIns: [SITE] }));
+		const now = async (more: Partial<ThreadHandIn>) => {
+			client.page.mockResolvedValue(page({ handIns: [isLive(more)] }));
+			await refresh();
+			return [
+				text(".thread-yes h3"),
+				all(".thread-yes-state button").map((item) => item.textContent),
+				text(".thread-yes-note"),
+				document.querySelector(".thread-yes h3.is-good") !== null,
+			];
+		};
+		client.page.mockResolvedValueOnce(page({ handIns: [SITE] }));
+		client.page.mockResolvedValue(page({ handIns: [isLive({ takesBack: can("yes") })] }));
+		await press("Yes, put it live");
+		await vi.advanceTimersByTimeAsync(1_000);
+		expect(await now({ takesBack: can("yes") })).toEqual(["Live since 10:00 AM", ["Take it back"], null, true]);
+		await press("Take it back", ".thread-yes-state");
+		expect(surfaces.takeBackChange).not.toHaveBeenCalled();
+		await press("Take it back for everybody?", ".thread-yes-state");
+		expect(surfaces.takeBackChange).toHaveBeenCalledExactlyOnceWith(SITE.changeId);
+		expect([surfaces.undoSurfaceChange.mock.calls, client.write.mock.calls]).toEqual([[], []]);
+		const under = { takeBack: going("asked"), takesBack: can("no", "under_way") };
+		expect(await now(under)).toEqual(["Is being taken back, since 10:00 AM", [], null, false]);
+		expect(text(".thread-thing li")).toContain("Is being taken back, since 10:00 AM");
+		const stays = "Taken out, but the page outside still has it";
+		expect(await now({ takeBack: going("not_published"), takesBack: can("tries", "not_published") })).toEqual([
+			stays,
+			["Take it off the page"],
+			null,
+			false,
+		]);
+		await press("Take it off the page", ".thread-yes-state");
+		expect(surfaces.takeBackChange).toHaveBeenCalledTimes(2);
+		expect(await now({ takeBack: going("not_built"), takesBack: can("tries", "not_built") })).toEqual([
+			stays,
+			["Try again"],
+			"The website can not be built without it. Mending that is the agent's next piece of work.",
+			false,
+		]);
+		expect(await now({ takeBack: going("failed"), takesBack: can("yes") })).toEqual([
+			"Live since 10:00 AM",
+			["Take it back"],
+			"It could not be taken back just now. Press again.",
+			true,
+		]);
+		expect((await now({ state: "undone" }))[0]).toBe("Gone since 10:00 AM");
+	});
+
+	it("says beforehand what stands in the way of taking something back, and asks the agent where only it can", async () => {
+		const row = async (takesBack: ThreadHandIn["takesBack"], reader = false) => {
+			const { view } = await opened(page({ handIns: [isLive({ takesBack })] }), { reader });
+			const act = () => all(".thread-thing li button").map((item) => item.textContent);
+			const before = act();
+			if (before.length) await press("Take it back", ".thread-thing li");
+			const shown = [text(".thread-thing-note"), before, act()];
+			view.el.remove();
+			return shown;
+		};
+		const asks = [["Take it back"], ["Ask the agent to take it back?"]];
+		expect(await row(can("tries", "slow", 200))).toEqual([
+			null,
+			["Take it back"],
+			["It takes about 3 minutes, because the website is built first. Take it back for everybody?"],
+		]);
+		expect(await row({ ...can("yes"), saved: true })).toEqual([
+			null,
+			["Take it back"],
+			["What has been saved meanwhile does not come back. Take it back for everybody?"],
+		]);
+		expect(await row(can("tries", "time_unknown", null))).toEqual([
+			null,
+			["Take it back"],
+			["Take it back for everybody?"],
+		]);
+		expect(await row(can("tries", "later_work"))).toEqual([
+			null,
+			["Take it back"],
+			["Newer work may be built on it. Try to take it back?"],
+		]);
+		expect((await row(can("tries", "paused")))[2]).toEqual(["The company is paused. Take it back once it goes on?"]);
+		expect((await row(can("tries", "no_hours")))[2]).toEqual([
+			"The company has no computer hours left, so the page outside keeps it for now. Take it back?",
+		]);
+		expect((await row(can("tries", "busy")))[2]).toEqual(["Take it back for everybody?"]);
+		expect(await row(can("no", "others_wait"))).toEqual([
+			"Something else is approved and not live yet, and it would go live with this. Settle that first.",
+			[],
+			[],
+		]);
+		expect(await row(can("no", "built_on"))).toEqual([
+			"Something newer is built on this, so it can not be taken back alone. Nothing was changed.",
+			...asks,
+		]);
+		for (const why of ["own_host", "went_together", "not_by_itself"])
+			expect(await row(can("no", why))).toEqual([null, ...asks]);
+	});
+
+	it("says why a press was refused after all, and never that nothing was changed when nobody knows", async () => {
+		const { surfaces, client } = await opened(page({ handIns: [isLive({ takesBack: can("yes") })] }));
+		surfaces.takeBackChange.mockRejectedValue(
+			new CloudRpcError("qorpera_take_back_change", { message: "No", code: "55000", details: "went_together" }, 400),
+		);
+		client.page.mockResolvedValue(page({ handIns: [isLive({ takesBack: can("no", "went_together") })] }));
+		await press("Take it back", ".thread-thing li");
+		await press("Take it back for everybody?", ".thread-thing li");
+		expect(text(".thread-thing .thread-yes-problem")).toBe(
+			"It went live in one piece with other work, so it can not be taken back alone.",
+		);
+		await press("Take it back", ".thread-thing li");
+		await press("Ask the agent to take it back?", ".thread-thing li");
+		expect(client.write).toHaveBeenCalledOnce();
+	});
+
+	it("tells a website that can not be built without a thing from work that is sent back", () => {
+		const told = entry(9, {
+			kind: "sent_back",
+			from: PLATFORM,
+			handInId: SITE.handInId,
+			at: back(0),
+			about: { title: "Prices", saw: "No prices.ts" },
+		});
+		const says = (handIn: ThreadHandIn) => entryLook(told, page({ handIns: [handIn] }), new Set());
+		expect(says(isLive({ takeBack: { ...going("not_built"), at: back(5) } }))).toMatchObject({
+			says: "Taken out, but the website can not be built without it: Prices",
+			saw: "No prices.ts",
+		});
+		expect(says(SITE)).toMatchObject({ says: "Sent back to be mended: Prices" });
 	});
 
 	it("asks the agent at once to take back what is live, after one confirmation, and says when", async () => {

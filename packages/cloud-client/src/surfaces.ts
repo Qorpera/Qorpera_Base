@@ -654,6 +654,10 @@ export class CloudSurfacesClient {
 		return sessionOf(data);
 	}
 
+	async takeBackChange(changeId: string, signal?: AbortSignal): Promise<void> {
+		await this.#rpc("qorpera_take_back_change", { p_change_id: changeId }, signal);
+	}
+
 	async answerShownWork(
 		sessionId: string,
 		shown: Readonly<Record<string, string | null>>,
