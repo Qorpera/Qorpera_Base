@@ -1183,10 +1183,12 @@ export class HttpCloudSecretBrokerService {
 				deadlineMs: 10_000,
 				handle: async (raw, signal) => {
 					const environment = await scope.broker.codingEnvironment(parseCodingEnvironmentHttpRequest(raw), signal);
+					if (environment.schema === "qorpera.coding-environment-refused/v1") return { ...environment };
 					return {
 						schema: environment.schema,
 						environment: { ...environment.environment },
 						mask: [...environment.mask],
+						...(environment.secretIds ? { secretIds: { ...environment.secretIds } } : {}),
 					};
 				},
 			},

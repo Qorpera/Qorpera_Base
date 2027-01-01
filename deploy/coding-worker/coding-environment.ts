@@ -1,10 +1,11 @@
 import { readBoundedCloudResponse } from "../../packages/cloud-client/src/cloud-request.ts";
 import { withTimeoutSignal } from "./timeout-signal.ts";
 import { CODING_GUEST } from "../../packages/contracts/src/cloud-coding-guest.ts";
-import type {
-	CodingEnvironmentAnswer,
-	CodingEnvironmentScope,
-	CodingEnvironmentSource,
+import {
+	CodingRepositoryRefused,
+	type CodingEnvironmentAnswer,
+	type CodingEnvironmentScope,
+	type CodingEnvironmentSource,
 } from "../../packages/runner-orchestrator/src/coding-command-secrets.ts";
 import { CODING_SECRET_MASK_MINIMUM_BYTES } from "../../packages/runner-orchestrator/src/coding-secret-mask.ts";
 
@@ -136,15 +137,27 @@ export class BrokerCodingEnvironment implements CodingEnvironmentSource {
 				}
 				bytes = await readBoundedCloudResponse(response, MAX_RESPONSE_BYTES, checked);
 				const value = JSON.parse(new TextDecoder("utf8", { fatal: true }).decode(bytes)) as unknown;
+				const refused = value as { schema?: unknown; repository?: unknown; why?: unknown } | null;
+				if (
+					scope.repository !== undefined &&
+					refused?.schema === "qorpera.coding-environment-refused/v1" &&
+					refused.repository === scope.repository &&
+					(refused.why === "taken_off" || refused.why === "not_granted")
+				)
+					throw new CodingRepositoryRefused(scope.repository, refused.why);
 				// A broker before 5j-4 answers no mask: then there is none.
 				if (
 					!value ||
 					typeof value !== "object" ||
 					Array.isArray(value) ||
-					!["environment,schema", "environment,mask,schema"].includes(Object.keys(value).sort().join())
+					!(
+						scope.repository === undefined
+							? ["environment,schema", "environment,mask,schema"]
+							: ["environment,mask,schema,secretIds"]
+					).includes(Object.keys(value).sort().join())
 				)
 					throw new Error("invalid");
-				const answer = value as { schema: unknown; environment: unknown; mask?: unknown };
+				const answer = value as { schema: unknown; environment: unknown; mask?: unknown; secretIds?: unknown };
 				const environment = answer.environment;
 				const mask = Object.hasOwn(answer, "mask") ? answer.mask : [];
 				if (
@@ -165,12 +178,23 @@ export class BrokerCodingEnvironment implements CodingEnvironmentSource {
 				!mask.every(vaultValue)
 			)
 				throw new Error("invalid");
+				const secretIds = answer.secretIds as Record<string, unknown> | null | undefined;
+				if (
+					secretIds !== undefined &&
+					(!secretIds ||
+						typeof secretIds !== "object" ||
+						Object.keys(secretIds).sort().join() !== Object.keys(environment).sort().join() ||
+						!Object.values(secretIds).every((id) => typeof id === "string" && UUID.test(id)))
+				)
+					throw new Error("invalid");
 				return Object.freeze({
 					environment: Object.freeze({ ...(environment as Record<string, string>) }),
 					mask: Object.freeze([...(mask as string[])]),
+					...(secretIds ? { secretIds: Object.freeze({ ...(secretIds as Record<string, string>) }) } : {}),
 				});
 			});
-		} catch {
+		} catch (error) {
+			if (error instanceof CodingRepositoryRefused) throw error;
 			throw new Error("CODING_ENVIRONMENT_UNAVAILABLE");
 		} finally {
 			bytes?.fill(0);

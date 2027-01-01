@@ -206,6 +206,17 @@ const SAVE_UNCHECKED = `The save was refused: a file this session wrote in the c
 /** The kernel takes a turn's summary of at most this many UTF-8 bytes (qorpera_complete_coding_turn), and refuses a
  * longer one: the report then never lands, and the turn's lease lapses. */
 const SUMMARY_BYTES = 4000;
+const NO_RESULTS = {
+	p_needs: null,
+	p_pull_request: null,
+	p_checks: null,
+	p_artifacts: null,
+	p_harness_session_ref: null,
+	p_files_changed: null,
+	p_options: null,
+} as const;
+const CLAIM_UNREAD =
+	"Nothing of this turn was started: what Qorpera sent for it could not be read by the coding machine's service. The work is kept as it was. This is a fault of Qorpera's, and its operators have a line about it in their log.";
 /** `text` cut to at most `bytes` UTF-8 bytes, whole characters only. */
 export function withinBytes(text: string, bytes: number): string {
 	if (Buffer.byteLength(text) <= bytes) return text;
@@ -851,7 +862,7 @@ function answerBefore<T>(call: () => Promise<T>, signal: AbortSignal): Promise<T
  * lease is another's): the kernel wrote what happened, and nothing is left for the executor to report. */
 export type CodingTurnOutcome = "completed" | "blocked" | "failed" | "deferred" | "released" | "recovery-required";
 /** Where a reported error happened. `watch`: a read of the running turn that stayed lost, which the turn outlives. */
-export type CodingReportStage = "turn" | "stop" | "defer" | "publish" | "watch" | "redeploy" | "complete";
+export type CodingReportStage = "claim" | "turn" | "stop" | "defer" | "publish" | "watch" | "redeploy" | "complete";
 
 /** Claims coding session turns and runs each to its end, many at once: every
  * member's sessions share that member's machine, and the node's capacity is
@@ -913,11 +924,43 @@ export class CloudCodingExecutor {
 			),
 		);
 		if (value === null) return { state: "idle" };
-		const claim = parseCodingSessionClaim(value);
+		let claim: CodingSessionClaim;
+		try {
+			claim = parseCodingSessionClaim(value);
+		} catch (error) {
+			this.#reported("claim", error);
+			if (!(await this.#endsUnread(value, signal))) throw error;
+			return { state: "claimed", turn: Promise.resolve("failed") };
+		}
 		const turn = withAbortScope(signal, (scoped) => this.#turn(claim, sent, scoped));
 		this.#turns.add(turn);
 		void turn.finally(() => this.#turns.delete(turn)).catch(() => undefined);
 		return { state: "claimed", turn };
+	}
+	// WHY: the session is leased already. Left alone it would be claimed again when the lease lapses, and fail again the
+	// same way, and nobody would be told.
+	async #endsUnread(value: unknown, signal: AbortSignal): Promise<boolean> {
+		const { workerId, leaseToken } = (value ?? {}) as { workerId?: unknown; leaseToken?: unknown };
+		if (![workerId, leaseToken].every((id) => typeof id === "string" && UUID_PATTERN.test(id))) return false;
+		try {
+			await withTimeoutScope(signal, 10000, (asking) =>
+				this.#control.call(
+					"qorpera_complete_coding_turn",
+					{
+						p_worker_id: workerId,
+						p_lease_token: leaseToken,
+						p_outcome: "failed",
+						p_summary: CLAIM_UNREAD,
+						...NO_RESULTS,
+					},
+					asking,
+				),
+			);
+			return true;
+		} catch (error) {
+			this.#reported("complete", error);
+			return false;
+		}
 	}
 	/** Every running turn has ended (after a shutdown, each has ended its turn;
 	 * attached sessions stay for the next process to keep, within their deadline). */
@@ -1086,13 +1129,7 @@ export class CloudCodingExecutor {
 						p_outcome: outcome,
 						// By bytes, as the kernel counts them: a longer summary is refused, and the report would never land.
 						p_summary: withinBytes(words, SUMMARY_BYTES),
-						p_needs: null,
-						p_pull_request: null,
-						p_checks: null,
-						p_artifacts: null,
-						p_harness_session_ref: null,
-						p_files_changed: null,
-						p_options: null,
+						...NO_RESULTS,
 						...extra,
 					};
 					for (let attempt = 1; ; attempt++) {

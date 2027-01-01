@@ -2980,6 +2980,30 @@ describe("the coding executor over a thread's round", () => {
 		};
 	}
 
+	it("ends a turn whose claim it cannot read with a word to the thread, and logs it once", async () => {
+		const r = round();
+		const things = [{ ...thread().things[0], settled: [{ state: "dropped", headSha: "main" }] }];
+		Object.assign(r.world.claim, { thread: { ...thread(), things } });
+		expect(await r.run()).toBe("failed");
+		expect(r.order()).toEqual(["claim_coding_session", "complete_coding_turn"]);
+		const [completed] = r.calls("qorpera_complete_coding_turn");
+		expect(completed).toMatchObject({
+			p_worker_id: r.world.claim.workerId,
+			p_lease_token: r.world.claim.leaseToken,
+			p_outcome: "failed",
+			p_summary: expect.stringContaining("could not be read"),
+		});
+		expect(r.reported.map(([stage]) => stage)).toEqual(["claim"]);
+		expect(r.host.prepareWorkspace).not.toHaveBeenCalled();
+	});
+
+	it("throws on a claim that names no lease to end", async () => {
+		const r = round();
+		Object.assign(r.world.claim, { leaseToken: "none" });
+		await expect(r.run()).rejects.toThrow("Invalid coding claim");
+		expect(r.order()).toEqual(["claim_coding_session"]);
+	});
+
 	it("says where the things are before the turn begins, and answers every hand-in before it completes", async () => {
 		const [open, one, two] = [handIn(), handIn(), handIn("app")];
 		const r = round({ before: [open], after: [one, two] });

@@ -47,6 +47,7 @@ import {
 	type CodingCommandSecrets,
 	type CodingEnvironmentSource,
 	CodingMachineCommandSecrets,
+	CodingRepositoryRefused,
 } from "../src/coding-command-secrets.ts";
 import {
 	CodingControlRefused,
@@ -6228,12 +6229,19 @@ describe("a run of a repository's checks in the session's machine (own code stor
 			home: { NOTES_KEY: "notes-key-CANARY-1" },
 			"acme/site": { DATABASE_URL: "database-of-the-site-CANARY", PAY_KEY: "pay-key-of-both-CANARY" },
 			"acme/app": { DATABASE_URL: "database-of-the-app-CANARY", PAY_KEY: "pay-key-of-both-CANARY" },
+			"acme/shop": { SHOP_KEY: "shop-key-CANARY-1" },
 		};
 		const f = await checksFixture({ secrets: {} });
-		f.vault.mockImplementation(async ({ repository }) => ({
-			environment: values[repository ?? "home"] ?? {},
-			mask: [],
-		}));
+		let taken = "";
+		f.vault.mockImplementation(async ({ repository }) => {
+			if (repository !== undefined && repository === taken)
+				throw new CodingRepositoryRefused(repository, "taken_off");
+			const environment = values[repository ?? "home"] ?? {};
+			const secretIds = Object.fromEntries(
+				Object.entries(environment).map(([name, value]) => [name, `id of ${value}`]),
+			);
+			return { environment, mask: [], ...(repository === undefined ? {} : { secretIds }) };
+		});
 		const thing = (name: string) => ({
 			surfaceId: randomUUID(),
 			slug: name,
@@ -6244,7 +6252,13 @@ describe("a run of a repository's checks in the session's machine (own code stor
 			recorded: false,
 			settled: [],
 		});
-		f.claim.thread = { threadId: randomUUID(), number: 1, round: 1, things: [thing("site"), thing("app")] };
+		f.claim.thread = {
+			threadId: randomUUID(),
+			number: 1,
+			round: 1,
+			things: [thing("site"), thing("app"), thing("shop")],
+		};
+		expect(f.claim.repository).toEqual(f.claim.thread.things.at(-1)?.repository);
 		f.ending((run) => (checkOf(run) ? { printed: Object.values(run.environment).join(" ") } : {}));
 		const checkHandIn = vi.fn<CodingThreadRepositories["checkHandIn"]>(async (session, { headSha }, signal) => {
 			const input = { commit: headSha, checks: CHECKS.slice(0, 1), attempt: 1, site: null };
@@ -6271,7 +6285,22 @@ describe("a run of a repository's checks in the session's machine (own code stor
 			{ companyId, workerId, machineId: f.machine.machineId, commandId: randomUUID(), kind: "command" },
 			f.signal,
 		);
-		expect(resolved?.environment).toEqual({ ...values.home, PAY_KEY: "pay-key-of-both-CANARY" });
+		expect(resolved?.environment).toEqual({
+			...values.home,
+			...values["acme/shop"],
+			PAY_KEY: "pay-key-of-both-CANARY",
+		});
+		taken = "acme/shop";
+		const command = { companyId, workerId, machineId: f.machine.machineId, kind: "command" as const };
+		const without = await turn.secrets?.resolve({ ...command, commandId: randomUUID() }, f.signal);
+		expect(without?.environment).toEqual({ ...values.home, PAY_KEY: "pay-key-of-both-CANARY" });
+		const refusals = () => f.logged.filter((event) => event.event === "coding-secrets-refused");
+		expect(refusals()).toEqual([]);
+		without?.refused?.told();
+		expect((await turn.secrets?.resolve({ ...command, commandId: randomUUID() }, f.signal))?.refused).toBeUndefined();
+		expect(refusals()).toEqual([
+			{ event: "coding-secrets-refused", workerId, repository: "acme/shop", why: "taken_off" },
+		]);
 		const logged = JSON.stringify(f.logged);
 		for (const value of Object.values(values).flatMap((one) => Object.values(one)))
 			expect(logged).not.toContain(value);

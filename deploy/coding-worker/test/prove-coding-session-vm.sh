@@ -97,8 +97,16 @@ modules() { awk '{print $1}' /proc/modules | sort; }
 
 WORK=$(mktemp -d -p /var/tmp)
 PIECES=${P3_PIECES:-}
+TREE=
+if [[ -n $PIECES ]]; then
+	TREE=$(cd "$REPO" && { find crates deploy/coding-machine deploy/code-host scripts/build-folder-program.mjs -type f -print0 | sort -z | xargs -0 sha256sum; sha256sum <"$QORPERA_CODING_CODEX"; } | sha256sum | cut -c1-64)
+	mkdir -p "$PIECES"
+	[[ -e $PIECES/tree ]] || [[ -z $(ls -A "$PIECES") ]] || fail "$PIECES does not say which tree its pieces were built from"
+	[[ -e $PIECES/tree ]] || echo "$TREE" >"$PIECES/tree"
+	[[ $(cat "$PIECES/tree") == "$TREE" ]] || fail "the pieces in $PIECES were built from another tree: take another folder"
+fi
 kept() { [[ -n $PIECES && -e $PIECES/$1 ]]; }
-keep() { [[ -z $PIECES ]] || { mkdir -p "$PIECES"; rm -rf "${PIECES:?}/$2"; cp -r "$1" "$PIECES/$2"; }; }
+keep() { [[ -z $PIECES ]] || { rm -rf "${PIECES:?}/$2.part" "${PIECES:?}/$2"; cp -r "$1" "$PIECES/$2.part" && mv "$PIECES/$2.part" "$PIECES/$2"; }; }
 made_pool=0
 made_build=0
 PROXY_PID=
@@ -160,8 +168,8 @@ if [[ ${P3_CODE_HOST:-0} == 1 ]]; then
 	else
 		bash "$REPO/deploy/code-host/test/export-code-host-image.sh" "$WORK/push/code-host" >"$WORK/code-host.log" 2>&1 </dev/null ||
 			{ tail -n 80 "$WORK/code-host.log"; fail "the code host image did not build and export"; }
-		keep "$WORK/push/code-host" code-host
 		keep "$WORK/code-host.log" code-host.log
+		keep "$WORK/push/code-host" code-host
 	fi
 	CODE_HOST=$(jq -er '.imageFingerprint | select(test("^[0-9a-f]{64}$"))' "$WORK/push/code-host/code-host-image-export.json") ||
 		fail "the code host image's export has no record"
@@ -257,8 +265,8 @@ fi
 [[ -n $(ls -A "$WORK/push/coding-image") ]] || fail "the coding image did not export"
 if ! kept coding-image; then
 	lx image delete "$CODING_IMAGE"
-	keep "$WORK/push/coding-image" coding-image
 	keep "$WORK/image-build.json" image-build.json
+	keep "$WORK/push/coding-image" coding-image
 fi
 pass "built 5f's coding image $CODING_IMAGE (git $(jq -r .git "$WORK/image-build.json"), Node" \
 	"$(jq -r .node "$WORK/image-build.json"), $(du -sm "$WORK/push/coding-image" | cut -f1) MiB exported)" \

@@ -131,9 +131,33 @@ describe("a coding session's environment through the company's secret broker", (
 			environment: { API_KEY, DATABASE_URL },
 			mask: [],
 		});
-		expect(Object.keys(answer.environment)).toEqual(["API_KEY", "DATABASE_URL"]);
+		expect("environment" in answer && Object.keys(answer.environment)).toEqual(["API_KEY", "DATABASE_URL"]);
 		// The kernel is asked for exactly the request's worker, lease and executor, lower-cased.
 		expect(f.authorizeCodingEnvironment).toHaveBeenCalledExactlyOnceWith(f.request, expect.any(AbortSignal));
+	});
+
+	it("says so when the kernel refuses that repository, and is silent about every other failure", async () => {
+		const says = (message: string, code: string) => () => {
+			throw Object.assign(new Error(message), { code });
+		};
+		const taken = "coding repository is unavailable to this session";
+		const ask = (edit: () => unknown, named = true) => {
+			const f = fixture([], edit);
+			return f.broker.codingEnvironment(
+				{ ...f.request, ...(named ? { repository: "surfaces/shop" } : {}) },
+				signal(),
+			);
+		};
+		const refused = { schema: "qorpera.coding-environment-refused/v1", repository: "surfaces/shop" };
+		await expect(ask(says(taken, "42501"))).resolves.toEqual({ ...refused, why: "taken_off" });
+		await expect(ask(says("coding repository grant is unavailable", "42501"))).resolves.toEqual({
+			...refused,
+			why: "not_granted",
+		});
+		await expectRefusal(ask(says(taken, "42501"), false));
+		await expectRefusal(ask(says(taken, "57014")));
+		await expectRefusal(ask(says("coding session is unavailable to this broker", "42501")));
+		await expectRefusal(ask(says("the database is away", "08006")));
 	});
 
 	it("asks for one repository of a thread, and takes only the answer for that one", async () => {
@@ -144,7 +168,14 @@ describe("a coding session's environment through the company's secret broker", (
 		const entries: Entry[] = [{ name: "API_KEY", fields: { value: API_KEY } }];
 		const f = fixture(entries, served("surfaces", "shop"));
 		const request = { ...f.request, repository: "surfaces/shop" };
-		await expect(f.broker.codingEnvironment(request, signal())).resolves.toMatchObject({ environment: { API_KEY } });
+		const authorized = (await f.authorizeCodingEnvironment(f.request)) as { secrets: { secretId: string }[] };
+		f.authorizeCodingEnvironment.mockClear();
+		await expect(f.broker.codingEnvironment(request, signal())).resolves.toEqual({
+			schema: "qorpera.coding-environment/v1",
+			environment: { API_KEY },
+			mask: [],
+			secretIds: { API_KEY: authorized.secrets[0]?.secretId },
+		});
 		expect(f.authorizeCodingEnvironment).toHaveBeenCalledExactlyOnceWith(request, expect.any(AbortSignal));
 		const other = fixture(entries, served("surfaces", "portal"));
 		await expectRefusal(other.broker.codingEnvironment({ ...other.request, repository: "surfaces/shop" }, signal()));

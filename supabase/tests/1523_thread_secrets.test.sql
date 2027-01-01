@@ -99,6 +99,17 @@ begin
 	exception when sqlstate 'QE523' then null;
 	end;
 	begin
+		set local session_replication_role = replica;
+		insert into public.qorpera_surfaces(profile_id, slug, title, surface_group, archetype, source_kind, repository_key, created_by_user_id, sort_order)
+		select pg_temp.clp_company(), 'more-' || n, 'More ' || n, 'products', 'live_build', 'code_repo', 'surfaces/more-' || n, pg_temp.cis_dana(), -n from generate_series(1, 8) as n;
+		set local session_replication_role = origin;
+		perform pg_temp.base_assert((select count(*) = 8 and not bool_or(surface.slug in ('shop', 'portal')) from public.qorpera_threads as thread
+			cross join lateral public.qorpera_thread_surfaces(thread) as surface where thread.worker_id = v_worker), '4: eight other things stand before them');
+		perform pg_temp.ts_is('4: a thing that left the eight while the round runs', pg_temp.ts_gets(v_worker, v_shop), v_shop || ': DATABASE_URL=01 PAY_KEY=03 PERSONAL_KEY=04');
+		raise exception using errcode = 'QE523';
+	exception when sqlstate 'QE523' then null;
+	end;
+	begin
 		update public.qorpera_coding_repository_grants set enabled = false where repository ->> 'name' = split_part(v_portal, '/', 2);
 		perform pg_temp.ts_is('4: a repository the agent may no longer use', pg_temp.ts_gets(v_worker, v_portal), '42501 coding repository grant is unavailable');
 		raise exception using errcode = 'QE523';
@@ -133,6 +144,7 @@ begin
 		update public.qorpera_threads set worker_id = null where worker_id = v_worker;
 		set local session_replication_role = origin;
 		perform pg_temp.ts_is('7: a worker of no thread', pg_temp.ts_gets(v_worker, v_shop), pg_temp.ts_refused());
+		perform pg_temp.base_assert(not public.qorpera_read_coding_turn_context(v_binding) ? 'threadSecrets', '7: a turn of no thread has no such field');
 		perform pg_temp.ts_is('7: its own repository still', pg_temp.ts_gets(v_worker), 'company/desk: DATABASE_URL=02 NOTES_KEY=06 PERSONAL_KEY=04');
 		raise exception using errcode = 'QE523';
 	exception when sqlstate 'QE523' then null;

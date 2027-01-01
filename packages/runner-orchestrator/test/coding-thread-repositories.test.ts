@@ -295,7 +295,8 @@ describe("what the database says of a thread", { timeout: 120_000 }, () => {
 		expect(parseThreadClaim(claim)).toEqual(claim);
 		expect(parseThreadHandInsToCheck({ handIns: [handIn] })).toEqual([handIn]);
 		expect(parseThreadHandInsToCheck({ handIns: [] })).toEqual([]);
-		const ends = { parts: ["b".repeat(40), "a".repeat(40)], back: ["c".repeat(40)] };
+		const parts = Array.from({ length: 200 }, (_, at) => at.toString(16).padStart(40, "0"));
+		const ends = { parts, back: ["c".repeat(40)] };
 		const bundle = {
 			...claim,
 			things: [{ ...website, settled: [{ state: "dropped", headSha: "a".repeat(40), ...ends }] }],

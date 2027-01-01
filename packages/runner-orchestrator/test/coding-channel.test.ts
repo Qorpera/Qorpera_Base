@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { CLOUD_MACHINE_HOME, CODING_GUEST } from "@qorpera/contracts";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { refusedSecretsWords, withChannelWords } from "../src/coding-channel-proxy.ts";
+import { CodingRepositoryRefused } from "../src/coding-command-secrets.ts";
 import {
 	CODING_MACHINE_CHANNEL,
 	codingMachineChannelCommand,
@@ -138,6 +140,46 @@ describe("injectCodingChannelExecEnv", () => {
 
 		const initLine = '{"id":0,"method":"initialize","params":{}}';
 		expect(injectCodingChannelExecEnv(initLine, authoritative, readMap)).toBe(initLine);
+	});
+});
+
+describe("what a turn hears when a repository's secrets are gone", () => {
+	const words = refusedSecretsWords([new CodingRepositoryRefused("surfaces/portal", "taken_off")]);
+	const event = (method: string, params: Record<string, unknown>) => JSON.stringify({ method, params });
+	const heard = async (lines: readonly string[]) => {
+		const said = vi.fn();
+		const out: string[] = [];
+		const given = (async function* () {
+			yield* lines;
+		})();
+		for await (const line of withChannelWords(given, words, said)) out.push(line);
+		return { out, said };
+	};
+	const notice = (processId: string, stream: string) =>
+		event("process/output", { processId, stream, chunk: Buffer.from(words).toString("base64") });
+
+	it("stands once in the error output of the first command, before anything it says", async () => {
+		const lines = [
+			JSON.stringify({ id: 1, result: {} }),
+			'not json but "process/output"',
+			JSON.stringify({ id: 2, result: { processId: "p1" } }),
+			event("process/output", { processId: "p1", stream: "stdout", chunk: "aGk=" }),
+			event("process/exited", { processId: "p1", exitCode: 0 }),
+			event("process/output", { processId: "p2", stream: "stdout", chunk: "aGk=" }),
+		];
+		const { out, said } = await heard(lines);
+		expect(out).toEqual([...lines.slice(0, 3), notice("p1", "stderr"), ...lines.slice(3)]);
+		expect(said).toHaveBeenCalledOnce();
+		expect(words).toContain("surfaces/portal are gone, because it was taken off the company while this turn ran");
+	});
+
+	it("reaches a silent command before its end, a terminal on its own stream, and is not counted as said by no command", async () => {
+		const silent = event("process/exited", { processId: "p1", exitCode: 0 });
+		expect((await heard([silent])).out).toEqual([notice("p1", "stderr"), silent]);
+		const terminal = event("process/output", { processId: "p1", stream: "pty", chunk: "aGk=" });
+		expect((await heard([terminal])).out).toEqual([notice("p1", "pty"), terminal]);
+		const none = await heard([JSON.stringify({ id: 1, result: {} })]);
+		expect(none.said).not.toHaveBeenCalled();
 	});
 });
 

@@ -60,7 +60,7 @@ function settledList(value: unknown, failure: string): readonly ThreadSettled[] 
 			throw new Error(failure);
 		const ends = (given: unknown) => {
 			if (given === undefined) return undefined;
-			if (!Array.isArray(given) || given.length > THREAD_LIMITS.settled) throw new Error(failure);
+			if (!Array.isArray(given)) throw new Error(failure);
 			return given.map((end) => {
 				if (typeof end !== "string" || !SHA.test(end)) throw new Error(failure);
 				return end;

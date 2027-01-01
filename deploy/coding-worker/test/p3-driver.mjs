@@ -1291,6 +1291,16 @@ async function proveThreads(ids) {
 		await threads.nextRound(db, { threadId, workerId, number, turn: number + 1 });
 		const round = await begin(number + 1, `Round ${number}.`);
 		times.push(round.ms);
+		if (number === 4) {
+			await threads.takesOff(db, ids, "portal");
+			const still = `for name in ${threads.NAMES.join(" ")}; do [ -n "$(printenv $name)" ] && echo $name; done; true`;
+			const told = await round.shell(still);
+			const after = await round.shell(still);
+			const [notice, ...set] = told.out.trim().split("\n");
+			if (told.code !== 0 || !/surfaces\/portal are gone, because it was taken off the company/.test(notice) || set.join(" ") !== "SHOP_KEY PAY_KEY" || after.out.trim().split("\n").join(" ") !== "SHOP_KEY PAY_KEY")
+				fail(`a thing that was taken off in the middle of a round: ${JSON.stringify({ told, after })}`);
+			pass(`the portal is taken off the company in the middle of round 4: the shell goes on with the shop's secrets and says it once: ${JSON.stringify(notice)} (${elapsed()})`);
+		}
 		await end(round, "Nothing to do.");
 	}
 	pass(`rounds that follow at once, with both things there, began ${times.join(" and ")} ms after their claims (${elapsed()})`);

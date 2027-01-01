@@ -94,6 +94,9 @@ export async function nextRound(db, { threadId, workerId, number, turn, drops = 
 	]));
 }
 
+export const takesOff = (db, ids, slug) =>
+	db.psql(`begin;\nset local session_replication_role = replica;\nupdate public.qorpera_surfaces set status = 'archived' where profile_id = ${database.quote(ids.profileId)} and slug = ${database.quote(slug)};\ncommit;`);
+
 export const handIns = (db, threadId) => database.one(db, `select coalesce(jsonb_object_agg(hand_in.repository, jsonb_build_object('id', hand_in.id, 'state', hand_in.state,
 	'headSha', hand_in.head_sha, 'lastWord', hand_in.last_word, 'recorded', hand_in.change_id is not null)), '{}') from (select distinct on (repository) * from public.qorpera_thread_hand_ins
 	where thread_id = ${quote(threadId)} order by repository, asked_at desc) as hand_in`);

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
 	buildAppSecretMask,
 	type CodingCommandSecretRequest,
@@ -8,6 +8,7 @@ import {
 	type CodingEnvironmentScope,
 	type CodingEnvironmentSource,
 	CodingMachineCommandSecrets,
+	CodingRepositoryRefused,
 	filterScopedSecrets,
 } from "../src/coding-command-secrets.ts";
 
@@ -608,19 +609,33 @@ describe("the secrets of a thread, which works in several repositories", () => {
 	const PAY = "pay-key-of-both-CANARY";
 	const HOME_PAY = "pay-key-of-the-member-CANARY";
 	const NOTES = "notes-key-of-the-home-CANARY";
-	const served: Record<string, Readonly<Record<string, string>>> = {
+	const PORTAL_ONLY = "portal-key-of-its-own-CANARY";
+	const HOME_PORTAL = "portal-key-of-the-member-CANARY";
+	const allServed = (): Record<string, Readonly<Record<string, string>>> => ({
 		home: { NOTES_KEY: NOTES, PAY_KEY: HOME_PAY },
 		"surfaces/shop": { DATABASE_URL: SHOP_DATABASE, PAY_KEY: PAY },
 		"surfaces/portal": { DATABASE_URL: PORTAL_DATABASE, PAY_KEY: PAY },
-	};
+	});
+	let served = allServed();
+	beforeEach(() => {
+		served = allServed();
+	});
 	const all = { things: ["surfaces/portal", "surfaces/shop"], home: true };
 	const only = (repository: string) => ({ things: [repository], home: false });
 
 	function thread() {
+		const refused = new Map<string, "taken_off" | "not_granted">();
+		const ids = new Map<string, string>();
 		const environment = vi.fn<CodingEnvironmentSource["environment"]>(async ({ repository }) => {
 			const found = served[repository ?? "home"];
 			if (!found) throw new Error("CODING_ENVIRONMENT_UNAVAILABLE");
-			return answer({ ...found }, repository === "surfaces/shop" ? [OLDER_KEY] : []);
+			const why = repository === undefined ? undefined : refused.get(repository);
+			if (repository && why) throw new CodingRepositoryRefused(repository, why);
+			const secretIds = Object.fromEntries(
+				Object.entries(found).map(([name, value]) => [name, ids.get(`${repository} ${name}`) ?? `id of ${value}`]),
+			);
+			const given = answer({ ...found }, repository === "surfaces/shop" ? [OLDER_KEY] : []);
+			return repository === undefined ? given : { ...given, secretIds };
 		});
 		const secrets = new CodingMachineCommandSecrets({ environment });
 		const scope = { companyId: randomUUID(), workerId: randomUUID(), leaseToken: randomUUID() };
@@ -633,7 +648,7 @@ describe("the secrets of a thread, which works in several repositories", () => {
 			...(vaultEnvVersion ? { vaultEnvVersion } : {}),
 		});
 		const asked = () => environment.mock.calls.map(([{ repository }]) => repository ?? "home").sort();
-		return { environment, secrets, scope, request, asked };
+		return { environment, secrets, scope, request, asked, refused, ids };
 	}
 
 	it("gives a turn those of all its things, and leaves out a name that differs between two", async () => {
@@ -672,10 +687,60 @@ describe("the secrets of a thread, which works in several repositories", () => {
 		expect(f.asked()).toEqual([]);
 	});
 
-	it("starts nothing when one repository is refused, and asks a session without a thread once, as before", async () => {
+	it("leaves a name out as soon as it is two secrets, though both hold the same value", async () => {
+		const f = thread();
+		f.ids.set("surfaces/shop PAY_KEY", "another secret");
+		const resolved = await f.secrets.session("machine-1", f.scope, all).resolve(f.request(), signal());
+		expect(resolved.environment).toEqual({ NOTES_KEY: NOTES });
+		expect(masked(resolved.mask(), `it is ${PAY}.`)).not.toContain(PAY);
+	});
+
+	it("takes the secrets of a repository that is refused out of the turn, goes on with the others, and says it once", async () => {
+		const f = thread();
+		served["surfaces/portal"] = { ...served["surfaces/portal"], PORTAL_KEY: PORTAL_ONLY };
+		served.home = { ...served.home, PORTAL_KEY: HOME_PORTAL };
+		const turn = f.secrets.session("machine-1", f.scope, all);
+		const before = await turn.resolve(f.request(), signal());
+		expect(before.environment).toEqual({ NOTES_KEY: NOTES, PAY_KEY: PAY, PORTAL_KEY: PORTAL_ONLY });
+		expect(before.refused).toBeUndefined();
+
+		f.refused.set("surfaces/portal", "taken_off");
+		const after = await turn.resolve(f.request(), signal());
+		expect(after.environment).toEqual({ NOTES_KEY: NOTES, PAY_KEY: PAY });
+		for (const value of [PORTAL_ONLY, PORTAL_DATABASE, SHOP_DATABASE, HOME_PORTAL])
+			expect(masked(after.mask(), `it is ${value}.`)).not.toContain(value);
+		expect(after.refused?.of.map(({ repository, why }) => [repository, why])).toEqual([
+			["surfaces/portal", "taken_off"],
+		]);
+		const unheard = await turn.resolve(f.request(), signal());
+		expect(unheard.refused?.of).toHaveLength(1);
+		unheard.refused?.told();
+		expect((await turn.resolve(f.request(), signal())).refused).toBeUndefined();
+
+		const next = f.secrets.session(
+			"machine-1",
+			{ ...f.scope, leaseToken: randomUUID() },
+			{ ...all, things: ["surfaces/shop"] },
+		);
+		expect((await next.resolve(f.request(), signal())).environment).toEqual({
+			NOTES_KEY: NOTES,
+			PAY_KEY: PAY,
+			DATABASE_URL: SHOP_DATABASE,
+			PORTAL_KEY: HOME_PORTAL,
+		});
+	});
+
+	it("starts nothing when the vault does not answer for one, or refuses the one a check is for", async () => {
 		const f = thread();
 		const gone = f.secrets.session("machine-1", f.scope, { things: ["surfaces/shop", "surfaces/gone"], home: true });
 		await expect(gone.resolve(f.request(), signal())).rejects.toThrow("CODING_ENVIRONMENT_UNAVAILABLE");
+		f.refused.set("surfaces/shop", "not_granted");
+		const check = f.secrets.session("machine-1", f.scope, only("surfaces/shop"));
+		await expect(check.resolve(f.request(), signal())).rejects.toBeInstanceOf(CodingRepositoryRefused);
+	});
+
+	it("asks a session without a thread once, as before", async () => {
+		const f = thread();
 		f.environment.mockClear();
 		const plain = await f.secrets.session("machine-1", f.scope).resolve(f.request(), signal());
 		expect(plain.environment).toEqual(served.home);

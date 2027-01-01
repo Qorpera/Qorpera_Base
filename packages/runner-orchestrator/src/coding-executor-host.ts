@@ -1203,7 +1203,14 @@ export class LxdCodingExecutorHost implements CodingExecutorHost {
 			resolve: async (request, signal) => {
 				const resolved = await secrets.resolve(request, signal);
 				await control.secrets(machineId, signal);
-				return resolved;
+				const { refused } = resolved;
+				if (!refused) return resolved;
+				const told = () => {
+					refused.told();
+					for (const { repository, why } of refused.of)
+						this.#checksReport({ event: "coding-secrets-refused", workerId: request.workerId, repository, why });
+				};
+				return { ...resolved, refused: { of: refused.of, told } };
 			},
 		};
 	}
@@ -1219,8 +1226,7 @@ export class LxdCodingExecutorHost implements CodingExecutorHost {
 	}
 	#checked(claim: CodingSessionClaim): Prepared {
 		const ready = this.#active(claim);
-		if (!ready.claim.thread || isDeepStrictEqual(claim.repository, ready.claim.repository)) return ready;
-		return { ...ready, claim, turnOf: ready };
+		return ready.claim.thread ? { ...ready, claim, turnOf: ready } : ready;
 	}
 	#transfer(ready: Prepared, seeding = false): LxdCodingGitTransfer {
 		const gitClaim = requireGitClaim(ready.claim);

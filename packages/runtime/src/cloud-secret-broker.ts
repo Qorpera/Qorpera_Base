@@ -258,7 +258,21 @@ export interface CodingEnvironment {
 	readonly schema: "qorpera.coding-environment/v1";
 	readonly environment: Readonly<Record<string, string>>;
 	readonly mask: readonly string[];
+	readonly secretIds?: Readonly<Record<string, string>>;
 }
+
+export type CodingRepositoryRefusal = "taken_off" | "not_granted";
+export interface CodingEnvironmentRefused {
+	readonly schema: "qorpera.coding-environment-refused/v1";
+	readonly repository: string;
+	readonly why: CodingRepositoryRefusal;
+}
+// WHY: the words of qorpera_authorize_coding_environment, which SQL test 1523 holds. Every other refusal is about the
+// session or the service, and a repository whose secrets merely could not be read must not look like one taken off.
+const REPOSITORY_REFUSALS: ReadonlyMap<string, CodingRepositoryRefusal> = new Map([
+	["coding repository is unavailable to this session", "taken_off"],
+	["coding repository grant is unavailable", "not_granted"],
+]);
 
 export interface CodingEnvironmentSecret {
 	readonly name: string;
@@ -1633,10 +1647,17 @@ export class CloudSecretBroker {
 		}
 	}
 
-	async codingEnvironment(request: CodingEnvironmentRequest, signal: AbortSignal): Promise<CodingEnvironment> {
+	async codingEnvironment(
+		request: CodingEnvironmentRequest,
+		signal: AbortSignal,
+	): Promise<CodingEnvironment | CodingEnvironmentRefused> {
 		try {
 			return await this.#codingEnvironment(request, signal);
 		} catch (error) {
+			const { code, message } = error as { code?: unknown; message?: unknown };
+			const why = code === "42501" ? REPOSITORY_REFUSALS.get(String(message)) : undefined;
+			if (why && request.repository !== undefined)
+				return { schema: "qorpera.coding-environment-refused/v1", repository: request.repository, why };
 			throw opaqueBrokerError("Coding environment is unavailable", error);
 		}
 	}
@@ -1671,7 +1692,13 @@ export class CloudSecretBroker {
 		for (const secret of authorization.maskSecrets) mask.add(await open(secret));
 		for (const value of Object.values(environment)) mask.delete(value);
 		signal.throwIfAborted();
-		return { schema: "qorpera.coding-environment/v1", environment, mask: [...mask] };
+		const secretIds = Object.fromEntries(authorization.secrets.map(({ name, secretId }) => [name, secretId]));
+		return {
+			schema: "qorpera.coding-environment/v1",
+			environment,
+			mask: [...mask],
+			...(request.repository === undefined ? {} : { secretIds }),
+		};
 	}
 
 	async appSecrets(request: AppSecretsRequest, signal: AbortSignal): Promise<AppSecrets> {

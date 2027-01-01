@@ -1,7 +1,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { CLOUD_MACHINE_HOME, CODING_GUEST, isRecord, UUID_PATTERN } from "@qorpera/contracts";
 import { withTimeoutScope } from "./abort-scope.ts";
-import type { CodingCommandSecretMask, CodingCommandSecrets } from "./coding-command-secrets.ts";
+import type { CodingCommandSecretMask, CodingCommandSecrets, CodingResolvedSecrets } from "./coding-command-secrets.ts";
 import type { CodingFolderControl } from "./coding-folder-control.ts";
 import { type CodingHostPrepared, codingFolderGitEnvironment, validGuestUid } from "./coding-host-utils.ts";
 import { type LxdCodingMachineBinding, lxdCodingMachineName } from "./coding-machine.ts";
@@ -214,6 +214,57 @@ function maskJsonRecordExcluding(
 		next[key] = maskJsonValue(entry, maskString);
 	}
 	return next;
+}
+
+const PROCESS_EVENTS = new Set(["process/output", "process/exited", "process/closed"]);
+
+export async function* withChannelWords(
+	lines: AsyncIterable<string>,
+	words: string,
+	said: () => void,
+): AsyncGenerator<string> {
+	let waiting = true;
+	for await (const line of lines) {
+		if (waiting && line.includes('"process/')) {
+			const event = codingChannelRecord(line);
+			const params = event && isRecord(event.params) ? event.params : undefined;
+			if (params?.processId !== undefined && PROCESS_EVENTS.has(String(event?.method))) {
+				waiting = false;
+				yield JSON.stringify({
+					method: "process/output",
+					params: {
+						processId: params.processId,
+						stream: params.stream === "pty" ? "pty" : "stderr",
+						chunk: Buffer.from(words).toString("base64"),
+					},
+				});
+				said();
+			}
+		}
+		yield line;
+	}
+}
+
+function codingChannelRecord(line: string): Record<string, unknown> | undefined {
+	try {
+		const parsed: unknown = JSON.parse(line);
+		return isRecord(parsed) ? parsed : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+export function refusedSecretsWords(refused: NonNullable<CodingResolvedSecrets["refused"]>["of"]): string {
+	return refused
+		.map(
+			({ repository, why }) =>
+				`Qorpera: the secrets of ${repository} are gone, because ${
+					why === "taken_off"
+						? "it was taken off the company while this turn ran"
+						: "the company's agent may no longer use it"
+				}. Names it had that differ elsewhere stay unset for the rest of this turn. The other repositories go on as before.\n`,
+		)
+		.join("");
 }
 
 export async function* maskCodingChannelExecLines(
@@ -520,9 +571,7 @@ export class CodingChannelProxy {
 		}
 		context.assertCurrent();
 
-		let resolvedSecrets:
-			| { environment: Readonly<Record<string, string>>; mask(): CodingCommandSecretMask }
-			| undefined;
+		let resolvedSecrets: CodingResolvedSecrets | undefined;
 		if (kind === "exec" && context.sessionSecrets) {
 			resolvedSecrets = await context.sessionSecrets.resolve(
 				{
@@ -658,12 +707,16 @@ export class CodingChannelProxy {
 		};
 		const maskFactory = resolvedSecrets?.mask;
 		const readProcessById = new Map<string, string>();
+		const refused = resolvedSecrets?.refused;
+		const masked = maskFactory
+			? maskCodingChannelExecLines(fromMachine.lines(), maskFactory, readProcessById)
+			: fromMachine.lines();
 		const lines =
 			kind === "sftp"
 				? sftpLines(fromMachine.read())
-				: maskFactory
-					? maskCodingChannelExecLines(fromMachine.lines(), maskFactory, readProcessById)
-					: fromMachine.lines();
+				: refused
+					? withChannelWords(masked, refusedSecretsWords(refused.of), refused.told)
+					: masked;
 		return {
 			write:
 				kind === "sftp"

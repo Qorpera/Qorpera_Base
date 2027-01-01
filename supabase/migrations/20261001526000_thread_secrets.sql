@@ -7,13 +7,25 @@ do $$ begin
 		raise exception '20261001526000 needs 20261001524000'; end if;
 end $$;
 
+-- WHY: a round checks out eight things at most, and which eight can change while it runs: a yes to one of them may put
+-- another in its place. What a thread may reach does not change with that, or every command of the round would fail.
+do $$
+declare v_definition text := pg_get_functiondef('public.qorpera_thread_surfaces(public.qorpera_threads)'::regprocedure); v_anchor text;
+begin
+	foreach v_anchor in array array['FUNCTION public.qorpera_thread_surfaces(', ' limit 8'] loop
+		if length(v_definition) - length(replace(v_definition, v_anchor, '')) <> length(v_anchor) then
+			raise exception '20261001526000 anchor is not found once: %', v_anchor; end if;
+	end loop;
+	execute replace(replace(v_definition, 'FUNCTION public.qorpera_thread_surfaces(', 'FUNCTION public.qorpera_thread_reaches('), ' limit 8', '');
+end $$;
+
 create function public.qorpera_coding_repository_served(p_session public.qorpera_coding_sessions, p_repository text)
 returns jsonb language sql stable security definer set search_path = '' as $$
 	select served.repository from (
 		select p_session.repository as repository where p_session.workspace_kind = 'git_repo'
 		union all
 		select public.qorpera_thread_repository(surface) from public.qorpera_threads as thread
-		cross join lateral public.qorpera_thread_surfaces(thread) as surface
+		cross join lateral public.qorpera_thread_reaches(thread) as surface
 		where thread.worker_id = p_session.worker_id and thread.profile_id = p_session.profile_id
 	) as served
 	where lower((served.repository ->> 'owner') || '/' || (served.repository ->> 'name')) = p_repository limit 1
@@ -106,5 +118,5 @@ end $$;
 
 revoke all on function public.qorpera_authorize_coding_environment(uuid,text,uuid,uuid,text,text),
 	public.qorpera_coding_repository_served(public.qorpera_coding_sessions,text), public.qorpera_coding_secrets_of(public.qorpera_coding_sessions,uuid,text),
-	public.qorpera_thread_secret_names(public.qorpera_coding_sessions,uuid) from public, anon, authenticated, service_role, qorpera_secret_broker;
+	public.qorpera_thread_secret_names(public.qorpera_coding_sessions,uuid), public.qorpera_thread_reaches(public.qorpera_threads) from public, anon, authenticated, service_role, qorpera_secret_broker;
 grant execute on function public.qorpera_authorize_coding_environment(uuid,text,uuid,uuid,text,text) to qorpera_secret_broker;
