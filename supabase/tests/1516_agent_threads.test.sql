@@ -713,12 +713,12 @@ begin
 	v := pg_temp.cis_service('select public.qorpera_claim_coding_session(''exec-1461'', 60)');
 	v := pg_temp.cis_service('select public.qorpera_claim_coding_session(''exec-1461'', 60)');
 	perform pg_temp.tr_checks_out(v);
-	perform pg_temp.base_assert((pg_temp.tr_thread()).not_begun = 0 and (pg_temp.tr_round()).number = 1, '24: then it begins');
+	perform pg_temp.base_assert((pg_temp.tr_round()).number = 1, '24: then it begins');
 	v := pg_temp.tr_runs();
 	perform pg_temp.cis_service(format('select to_jsonb(public.qorpera_complete_coding_turn(p_worker_id => %L, p_lease_token => %L, p_outcome => ''failed'', p_summary => ''It broke.''))', (pg_temp.tr_thread()).worker_id, pg_temp.tr_token()));
 	perform pg_temp.c4_end_job((v ->> 'runId')::uuid, 'failed');
 	perform pg_temp.tr_pass();
-	perform pg_temp.base_assert((pg_temp.tr_thread()).failed = 1 and (pg_temp.tr_thread()).state = 'at_work', '24: and one that did break off is the first of five');
+	perform pg_temp.base_assert((pg_temp.tr_thread()).failed = 1 and (pg_temp.tr_thread()).not_begun = 0 and (pg_temp.tr_thread()).state = 'at_work', '24: and one that did break off is the first of five');
 end $$;
 rollback to savepoint tr_ready;
 
