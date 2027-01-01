@@ -131,6 +131,7 @@ export interface CompanyUndone {
 	readonly surfaceSlug: string;
 	readonly what: string | null;
 	readonly back: boolean;
+	readonly ownHost: boolean;
 	readonly byUserId: string | null;
 	readonly at: string;
 }
@@ -368,6 +369,7 @@ export function parseCompanySessions(value: unknown): CompanySessionsView {
 					surfaceSlug: words(undone.surfaceSlug, "company day"),
 					what: text(undone.what, "company day"),
 					back: yes(undone.back, "company day"),
+					ownHost: yes(undone.ownHost, "company day"),
 					byUserId: maybeUuid(undone.byUserId, "company day"),
 					at: timestamp(undone.at, "company day"),
 				};
