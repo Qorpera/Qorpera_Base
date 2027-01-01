@@ -126,12 +126,22 @@ export interface CompanyThing {
 	readonly site: { readonly id: string; readonly slug: string } | null;
 }
 
+export interface CompanyUndone {
+	readonly title: string;
+	readonly surfaceSlug: string;
+	readonly what: string | null;
+	readonly back: boolean;
+	readonly byUserId: string | null;
+	readonly at: string;
+}
+
 export interface CompanyDay {
 	readonly seconds: number;
 	readonly atWorkSeconds: number;
 	readonly live: readonly CompanyWentLive[];
 	readonly strangerCan: readonly string[];
 	readonly closed: readonly { readonly title: string; readonly at: string }[];
+	readonly undone: readonly CompanyUndone[];
 	readonly mailsSent: number;
 	readonly callsMade: number;
 	readonly serviceActs: number;
@@ -351,6 +361,17 @@ export function parseCompanySessions(value: unknown): CompanySessionsView {
 			atWorkSeconds: boundedInteger(day.atWorkSeconds, "company day", 0, MANY),
 			live: each(day.live, "company day", parseWentLive),
 			strangerCan: each(day.strangerCan, "company day", (item) => words(item, "company day")),
+			undone: each(day.undone, "company day", (item) => {
+				const undone = cloudRecord(item, "company day");
+				return {
+					title: words(undone.title, "company day"),
+					surfaceSlug: words(undone.surfaceSlug, "company day"),
+					what: text(undone.what, "company day"),
+					back: yes(undone.back, "company day"),
+					byUserId: maybeUuid(undone.byUserId, "company day"),
+					at: timestamp(undone.at, "company day"),
+				};
+			}),
 			closed: each(day.closed, "company day", (item) => {
 				const closed = cloudRecord(item, "company day");
 				return { title: words(closed.title, "company day"), at: timestamp(closed.at, "company day") };

@@ -300,6 +300,13 @@ begin
 		'last', case when v_last.at is not null then jsonb_build_object('at', v_last.at, 'ended', v_last.status) end);
 end $$;
 
+create function public.qorpera_session_work_undone(p_surface_id uuid, p_session_id uuid)
+returns boolean language sql stable security definer set search_path = '' as $$
+	select coalesce((select revision.superseded_at is not null or revision.seq > surface.history_cursor_seq
+		from public.qorpera_surface_revisions as revision join public.qorpera_surfaces as surface on surface.id = revision.surface_id
+		where revision.surface_id = p_surface_id and revision.session_id = p_session_id order by revision.created_at desc, revision.seq desc limit 1), false)
+$$;
+
 create function public.qorpera_company_made(p_profile_id uuid, p_at timestamptz)
 returns jsonb language sql stable security definer set search_path = '' as $$
 	with surface as (
@@ -322,6 +329,7 @@ returns jsonb language sql stable security definer set search_path = '' as $$
 				from public.qorpera_surface_changes as change
 				join public.qorpera_surface_sessions as session on session.id = change.session_id and not session.is_internal
 				where change.surface_id = item.id and change.status not in ('discarded', 'reverted')
+					and not public.qorpera_session_work_undone(item.id, change.session_id)
 				order by change.created_at desc, change.id limit 1) as newest) as last on true
 		where item.profile_id = p_profile_id and item.status = 'active' and item.source_kind <> 'native_ops'
 	), thing as (
@@ -470,13 +478,22 @@ returns jsonb language sql stable security definer set search_path = '' as $$
 			surface.title as surface_title, surface.own_host, change.approved_by_user_id, public.qorpera_change_has_a_yes(change) as said_yes
 		from surface join public.qorpera_surface_changes as change on change.surface_id = surface.id and change.status in ('merged', 'reverted')
 			and change.published_at > p_from and change.published_at <= p_to
+	), step as materialized (
+		select surface.site_id, surface.slug, surface.title, job.completed_at as at, job.payload ->> 'direction' = 'back' as back, job.requested_by_user_id as by_user_id,
+			(select revision.title from public.qorpera_surface_revisions as revision where revision.id::text = job.payload ->> 'revisionId') as what
+		from surface join public.qorpera_surface_jobs as job on job.surface_id = surface.id and job.kind = 'restore_history' and job.status = 'completed'
+			and job.completed_at > p_from - interval '1 hour' and job.completed_at <= p_to
 	), site as materialized (
 		select site.id, site.slug, coalesce(site.title, site.slug) as title, site.published_by_user_id, bound.slug as surface_slug,
 			bound.title as surface_title, greatest(
 				(select max(version.published_at) from public.qorpera_company_site_versions as version
-					where version.site_id = site.id and version.published_at > p_from and version.published_at <= p_to),
+					where version.site_id = site.id and version.published_at > p_from and version.published_at <= p_to
+						and not exists (select 1 from step where step.site_id = site.id and step.at <= version.published_at and not exists (
+							select 1 from public.qorpera_company_site_versions as sooner where sooner.site_id = site.id and sooner.published_at >= step.at and sooner.published_at < version.published_at))),
 				(select max(deployment.live_at) from public.qorpera_company_site_deployments as deployment
-					where deployment.site_id = site.id and deployment.live_at > p_from and deployment.live_at <= p_to),
+					where deployment.site_id = site.id and deployment.live_at > p_from and deployment.live_at <= p_to
+						and not exists (select 1 from step where step.site_id = site.id and step.at <= deployment.live_at and not exists (
+							select 1 from public.qorpera_company_site_deployments as sooner where sooner.site_id = site.id and sooner.live_at >= step.at and sooner.live_at < deployment.live_at))),
 				case when site.kind = 'app' and site.published_at > p_from and site.published_at <= p_to then site.published_at end) as built_at,
 			turn.at as turned_at, turn.opened, turn.by_user_id, public.qorpera_site_seen_outside(site.id) as seen
 		from public.qorpera_company_sites as site
@@ -512,9 +529,11 @@ returns jsonb language sql stable security definer set search_path = '' as $$
 		'live', coalesce((select jsonb_agg(live.told order by live.at desc, live.told ->> 'title') from live), '[]'::jsonb),
 		'closed', coalesce((select jsonb_agg(jsonb_build_object('title', turn.title, 'at', turn.at) order by turn.at desc, turn.site_id)
 			from turn where not turn.opened), '[]'::jsonb),
+		'undone', coalesce((select jsonb_agg(jsonb_build_object('title', step.title, 'surfaceSlug', step.slug, 'what', public.qorpera_one_line(step.what, 120), 'back', step.back,
+			'byUserId', step.by_user_id, 'at', step.at) order by step.at desc, step.slug) from step where step.at > p_from), '[]'::jsonb),
 		'strangerCan', coalesce((select jsonb_agg(entry.says order by entry.at desc, entry.number) from (
 			select item.says, item.number, max(out.published_at) as at from public.qorpera_to_prove as item
-			join out on out.session_id = item.ended_by_session_id
+			join out on out.session_id = item.ended_by_session_id and not public.qorpera_session_work_undone(out.surface_id, out.session_id)
 			where item.profile_id = p_profile_id and item.ended_as = 'proven' and btrim(item.says) <> ''
 				and coalesce(item.ended_note, '') <> public.qorpera_to_prove_untried(coalesce(item.ended_note, ''))
 			group by item.id, item.says, item.number) as entry), '[]'::jsonb),
@@ -631,7 +650,7 @@ begin
 end $$;
 
 revoke all on function public.qorpera_one_line(text, integer), public.qorpera_site_row_seen(public.qorpera_company_sites),
-	public.qorpera_site_seen_outside(uuid), public.qorpera_change_has_a_yes(public.qorpera_surface_changes),
+	public.qorpera_site_seen_outside(uuid), public.qorpera_change_has_a_yes(public.qorpera_surface_changes), public.qorpera_session_work_undone(uuid, uuid),
 	public.qorpera_change_handed_in(uuid, text), public.qorpera_run_waits_for(uuid),
 	public.qorpera_company_work_now(uuid, uuid, timestamptz), public.qorpera_company_work_spans(uuid, timestamptz, timestamptz),
 	public.qorpera_company_needs(uuid, uuid, timestamptz), public.qorpera_company_check_in(uuid),

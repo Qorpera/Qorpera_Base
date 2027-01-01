@@ -2,7 +2,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CompanyController } from "../src/app/company.ts";
 import { attachCompanySessions, CompanySessions } from "../src/app/company-sessions.ts";
-import { type CompanyNames, dayWords, loginWords, needLine, stillWords, workLine } from "../src/app/company-words.ts";
+import {
+	type CompanyNames,
+	dayWords,
+	loginWords,
+	needLine,
+	stateWords,
+	stillWords,
+	thingLine,
+	workLine,
+} from "../src/app/company-words.ts";
 import { attachSurfaces } from "../src/app/surfaces-store.ts";
 import { attachThreads, type Threads } from "../src/app/threads.ts";
 import { CompanyHome, type CompanyHomeHost } from "../src/app/views/company-home.ts";
@@ -80,6 +89,7 @@ const day = (changes: Partial<CompanySessionsView["day"]> = {}): CompanySessions
 	atWorkSeconds: 0,
 	live: [],
 	closed: [],
+	undone: [],
 	strangerCan: [],
 	mailsSent: 0,
 	callsMade: 0,
@@ -531,6 +541,39 @@ describe("the company's page", () => {
 		expect(said.why).toBe("No plan has room for this company's work right now.");
 		expect(said.next).toMatch(/^There is room again .+, and then it goes on by itself\.$/);
 		expect(JSON.stringify(said)).not.toContain("login is used up");
+	});
+
+	it("tells an undo as an undo, with who did it, and never that nothing changed", async () => {
+		const undone = (changes: Partial<CompanySessionsView["day"]["undone"][number]> = {}) => ({
+			title: "Website",
+			surfaceSlug: "website",
+			what: "New prices",
+			back: true,
+			byUserId: userA.id,
+			at: back(60),
+			...changes,
+		});
+		const facts = (...steps: ReturnType<typeof undone>[]) =>
+			dayWords(day({ undone: steps }), names).facts.map(({ label, value, note }) => [label, value, note]);
+		expect(facts(undone())[1]).toEqual(["Undone", "Website", "by you"]);
+		expect(dayWords(day({ undone: [undone()] }), names).nothing).toBeUndefined();
+		expect(facts(undone({ byUserId: id(9) }), undone()).slice(1)).toEqual([["Undone", "Website", ""]]);
+		expect(facts(undone({ back: false, byUserId: id(9) }))[1]).toEqual(["Brought back", "Website", "by Bo"]);
+		await opened(view({ day: day({ undone: [undone({ byUserId: id(9) })] }) }));
+		expect(text(".company-live li")).toMatch(/^Website: New pricesUndone, by .+, 11:00 AM$/);
+	});
+
+	it("tells a viewer that a change waits for a member's yes, never for theirs", () => {
+		const waits = thing({ state: "live", waiting: 2 });
+		expect([thingLine(waits, NOW, true), thingLine(waits, NOW, false)]).toEqual([
+			"2 changes wait for your yes",
+			"2 changes wait for a member's yes",
+		]);
+		expect(thingLine({ ...waits, waiting: 1 }, NOW, false)).toBe("1 change waits for a member's yes");
+		expect([stateWords("waits", true), stateWords("waits", false)]).toEqual([
+			"Waits for your yes",
+			"Waits for a member's yes",
+		]);
 	});
 
 	it("says what it does not see, where the day's details are", async () => {

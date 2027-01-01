@@ -16,6 +16,7 @@ import {
 	type ThingGroup,
 	thingGroup,
 	thingLine,
+	undoneLine,
 	wentLiveLine,
 	whenWords,
 } from "../company-words.ts";
@@ -370,7 +371,7 @@ export class CompanyHome {
 				: [],
 		);
 		const others = day?.strangerCan.slice(1) ?? [];
-		this.#redraw("each", this.#each, [day?.live, others, words?.more], () => {
+		this.#redraw("each", this.#each, [day?.live, day?.undone, others, words?.more], () => {
 			if (!day) return [];
 			const unseen = h(
 				"p",
@@ -379,7 +380,7 @@ export class CompanyHome {
 					"Not seen here: what is done on a company machine, with commands or on its screen, unless a member approved it or its review found that it reaches out, and what a live app's own server sends.",
 				),
 			);
-			if (!day.live.length && !others.length && !words?.more.length)
+			if (!day.live.length && !day.undone.length && !others.length && !words?.more.length)
 				return [h("summary", null, t("What this does not see")), unseen];
 			if (day.live.some((item) => item.withoutYes > 0)) this.#each.open = true;
 			return [
@@ -388,6 +389,14 @@ export class CompanyHome {
 					"ul",
 					{ class: "company-live" },
 					day.live.map((item) => this.#wentLive(item, now)),
+					day.undone.map((item) =>
+						h(
+							"li",
+							null,
+							h("span", null, [item.title, item.what].filter(Boolean).join(": ")),
+							h("span", { class: "company-live-when" }, undoneLine(item, companyNames(this.#company), now)),
+						),
+					),
 					others.map((says) =>
 						h(
 							"li",
@@ -566,14 +575,15 @@ export class CompanyHome {
 
 	#card(thing: CompanyThing, pictured: boolean, now: number): Card {
 		const href = this.#hrefOf(thing);
-		const line = thingLine(thing, now);
+		const mayDecide = this.#company.store.get().team?.capabilities.write === true;
+		const line = thingLine(thing, now, mayDecide);
 		const known = surfacesOf(this.#company);
 		const title =
 			thing.kind === "interface" && known
 				? (surfaceBySlug(known.state, thing.slug)?.title ?? thing.title)
 				: thing.title;
 		const card = this.#blankCard(thing.id, href);
-		const shown = JSON.stringify([presentationLocale(), thing, title, href]);
+		const shown = JSON.stringify([presentationLocale(), thing, title, href, mayDecide]);
 		if (card.shown === shown) {
 			const shownLine = card.foot.querySelector(".company-thing-line-words");
 			if (shownLine && shownLine.textContent !== line) shownLine.textContent = line;
@@ -609,7 +619,7 @@ export class CompanyHome {
 					"span",
 					{ class: "company-thing-name" },
 					h("strong", null, title),
-					h("span", { class: `company-thing-state is-${thing.state}` }, stateWords(thing.state)),
+					h("span", { class: `company-thing-state is-${thing.state}` }, stateWords(thing.state, mayDecide)),
 				),
 				h("span", { class: "company-thing-line" }, made, h("span", { class: "company-thing-line-words" }, line)),
 			);
