@@ -13,10 +13,12 @@ import type { PdfData, PdfDataKind, PdfFailure, PdfFrameMessage, PdfOpen } from 
 
 const MAX_PAGES = 1000;
 const MAX_SIDE = 16_384;
-const MARGIN = 0.25;
+const ROUGH_PIXELS = 2_000_000;
+const MARGIN = 0.15;
 const MAX_TEXT = 20_000;
 const TEXT_MS = 10_000;
 const DENSITY_MS = 1000;
+const LEAVING_MS = 300;
 const SHEET = `
 .text, .words { position: absolute; left: 0; top: 0; z-index: 1; overflow: clip; color: transparent; }
 .words { right: 0; bottom: 0; overflow: hidden; font: 8px/1 sans-serif; white-space: pre-wrap; }
@@ -129,14 +131,34 @@ class FromApp {
 	}
 }
 
+class TakesOver {
+	getNoAlphaContext(canvas: HTMLCanvasElement) {
+		const context = canvas.getContext("bitmaprenderer")!;
+		return { drawImage: (drawing: ImageBitmap) => context.transferFromImageBitmap(drawing) };
+	}
+}
+
 function spawn(code: ArrayBuffer): Worker {
 	const url = URL.createObjectURL(new Blob([code], { type: "text/javascript" }));
 	return new Worker(url);
 }
 
+// WHY: the library posts each decoded picture to the painter as a copy and keeps its own, which nothing reads again.
+function movePictures(painter: Worker): void {
+	const post = painter.postMessage.bind(painter) as (message: unknown, transfer: Transferable[]) => void;
+	painter.postMessage = (message: unknown, options?: Transferable[] | StructuredSerializeOptions) => {
+		const { action, data } = (message ?? {}) as { readonly action?: unknown; readonly data?: unknown };
+		const transfer = Array.isArray(options) ? options : [];
+		const pixels =
+			action === "obj" ? ((data as unknown[])[3] as { readonly data?: unknown } | null)?.data : undefined;
+		post(message, ArrayBuffer.isView(pixels) ? [...transfer, pixels.buffer as ArrayBuffer] : transfer);
+	};
+}
+
 async function start(message: PdfOpen, heard: (message: PdfGuardMessage) => void): Promise<Engine> {
 	const reader = spawn(message.reader);
 	const painter = spawn(message.painter);
+	movePictures(painter);
 	const end = () => {
 		reader.terminate();
 		painter.terminate();
@@ -151,6 +173,7 @@ async function start(message: PdfOpen, heard: (message: PdfGuardMessage) => void
 		const pdf = await getDocument({
 			data: new Uint8Array(await message.file.arrayBuffer()),
 			BinaryDataFactory: FromApp,
+			CanvasFactory: TakesOver,
 			useWorkerFetch: false,
 			cMapUrl: "cmaps/",
 			standardFontDataUrl: "fonts/",
@@ -362,8 +385,12 @@ class Pages {
 
 	#whole(slot: Slot): Part {
 		const shape = slot.width / slot.height;
-		const most = Math.min(Math.sqrt(this.#open.limits.picture * shape), MAX_SIDE, MAX_SIDE * shape);
-		const across = Math.min(this.#width(slot) * window.devicePixelRatio, Math.max(1, Math.floor(most)));
+		const full = this.#width(slot) * window.devicePixelRatio;
+		const within = (pixels: number) => Math.min(Math.sqrt(pixels * shape), MAX_SIDE, MAX_SIDE * shape);
+		const across =
+			full <= within(this.#open.limits.picture)
+				? full
+				: Math.min(full, Math.max(1, Math.floor(within(ROUGH_PIXELS))));
 		return {
 			across,
 			left: 0,
@@ -433,6 +460,8 @@ class Pages {
 			if (!detail) {
 				if (fits) this.#drop(slot, "detail");
 			} else if (detail !== slot.detail) sharp.push(new Job(slot, "detail", detail));
+			// WHY: stretched under the sharp part it is not seen, and browsers keep tiles of it for several screens.
+			if (slot.whole?.canvas) slot.whole.canvas.hidden = detail !== undefined && detail === slot.detail;
 		}
 		for (const slot of this.#slots) {
 			if (!near.includes(slot)) this.#drop(slot, "whole");
@@ -471,6 +500,7 @@ class Pages {
 	async #page(job: Job): Promise<PDFPageProxy | undefined> {
 		if (this.#stopped) {
 			this.#stopped = false;
+			await new Promise((done) => setTimeout(done, LEAVING_MS));
 			this.#kept = undefined;
 			this.#engine = await start(this.#open, (message) => this.heard(message));
 		}

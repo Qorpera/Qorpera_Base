@@ -2403,14 +2403,17 @@ The web shows a files site in a frame on its own host (company views step 4, V1)
     near the screen in its place, for the first 200 pages as plain text.
   - The app hands a frame its file once, after its first `load` and its `ready`. A frame that loads or reports a second
     time has left its page and is taken down; one that was put back into the page has a new window and starts over.
-  - Limits (`pdf-frame/limits.ts`): 32 MB a file and 1,000 pages. What a page unpacks, its decoded pictures (18 bytes a
-    pixel, 4 when black and white) and its steps share 240 MB, 210 MB on a small device (4 GB or less, or touch): about
-    14 and 12 megapixels of colour, 62 and 55 of black and white, 500,000 strokes of one kind, 70,000 filled shapes or 100,000 other steps.
-    Pictures past it are left out, and the view says so; other content ends the page, or the view when it is the first.
-    Three pages are held as pictures, two on a small device. 60 seconds to load what shows a PDF, then 20 to open it and
-    30 to draw a page.
+  - Limits (`pdf-frame/limits.ts`, prices in `pdf-frame/guard.ts`): 32 MB a file and 1,000 pages. What a page unpacks,
+    its decoded pictures (13 bytes a pixel, 6 when black and white) and its steps share 220 MB, 170 MB on a small device
+    (4 GB or less, or touch): about 17.7 and 13.7 megapixels of colour, 38 and 29 of black and white, 400,000 plain
+    strokes, 55,000 filled shapes or 80,000 other steps. Pictures past it are left out, and the view says so; other
+    content ends the page, or the view when it is the first. Three pages are held as pictures, two on a small device. 60
+    seconds to load what shows a PDF, then 20 to open it and 30 to draw a page.
+  - Strokes are joined into one path only from a short list of cases that draw the same (`pdf-frame/strokes.ts`): whole
+    lines, one directly after the other, with no clip waiting, no dashes, and on a page with nothing but plain steps so
+    far. `scripts/test-web-pdf-strokes-browser.mjs` draws random pages with and without it and compares every pixel.
   - The library is `pdfjs-dist` at a pinned release, copied byte for byte by `scripts/vendor-pdfjs.mjs`, which also puts
-    five calls into its two workers, to ask the limits and to give memory back early, and records both in
+    six changes into its two workers, to ask the limits and to spend less memory, and records both in
     `src/vendor/pdfjs/SOURCE.json`.
     `scripts/test-web-pdf-browser.mjs` proves all of this in Chromium, Firefox and WebKit
     (`QORPERA_WEB_TEST_ENGINE`) under `public/_headers`.

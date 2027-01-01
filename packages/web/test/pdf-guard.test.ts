@@ -1,5 +1,5 @@
 import { beforeEach, expect, it, vi } from "vitest";
-import { CONSTRUCT_PATH, SHOW_TEXT, STROKE } from "../src/pdf-frame/strokes.ts";
+import { STEP } from "../src/pdf-frame/strokes.ts";
 
 const worker = vi.hoisted(() => {
 	const sent: { message: unknown; transfer: unknown }[] = [];
@@ -28,7 +28,7 @@ const nextPage = (limit: number = LARGE_SCREEN.page) => {
 	for (const listener of worker.heard) listener({ data: { guard: "page", limit } });
 };
 const heavy = () => sent.filter(({ message }) => (message as { guard?: string }).guard === "heavy").length;
-const stroke = (x: number) => [STROKE, [new Float32Array([0, x, 0, 1, x, 1])], new Float32Array([x, 0, x, 1])];
+const stroke = (x: number) => [STEP.stroke, [new Float32Array([0, x, 0, 1, x, 1])], new Float32Array([x, 0, x, 1])];
 const batch = (fn: number, argsArray: unknown[], streamId = 1) => ({
 	streamId,
 	chunk: { fnArray: argsArray.map(() => fn), argsArray, length: argsArray.length, lastChunk: false },
@@ -41,36 +41,47 @@ beforeEach(() => {
 it("keeps one sum for a page: what unpacks, its pictures and its steps", () => {
 	scope.qorperaPdfGrow(100 * MB);
 	expect(scope.qorperaPdfImage(2480, 2000, 8)).toBe(2480);
-	expect(() => scope.qorperaPdfGrow(60 * MB)).toThrow("too heavy");
+	expect(() => scope.qorperaPdfGrow(70 * MB)).toThrow("too heavy");
 	expect(heavy()).toBe(1);
 	nextPage();
 	expect(scope.qorperaPdfGrow(200 * MB)).toBe(200 * MB);
 	nextPage(SMALL_DEVICE.page);
-	expect(() => scope.qorperaPdfGrow(215 * MB)).toThrow("too heavy");
+	expect(() => scope.qorperaPdfGrow(175 * MB)).toThrow("too heavy");
 });
 
-it("shows an ordinary scan and a phone's photo, and leaves out what is larger", () => {
-	for (const limit of [LARGE_SCREEN.page, SMALL_DEVICE.page])
-		for (const [width, height, bits] of [
-			[2480, 3508, 8],
-			[3000, 4000, 8],
-			[4960, 7016, 1],
-		] as const) {
-			nextPage(limit);
-			expect(scope.qorperaPdfImage(width, height, bits), `${width}x${height}`).toBe(width);
+it("shows ordinary scans and a phone's photo, and leaves out what is larger", () => {
+	const shows = (limit: number, width: number, height: number, bits: number) => {
+		nextPage(limit);
+		try {
+			return scope.qorperaPdfImage(width, height, bits) === width;
+		} catch {
+			return false;
 		}
+	};
+	for (const [what, width, height, bits, large, small] of [
+		["A4 in colour at 300 dpi", 2480, 3508, 8, true, true],
+		["a photo of 12 megapixels", 3000, 4000, 8, true, true],
+		["A4 in colour at 400 dpi", 3307, 4677, 8, true, false],
+		["A3 in colour at 300 dpi", 3508, 4961, 8, true, false],
+		["a photo of 24 megapixels", 4000, 6000, 8, false, false],
+		["A4 in black and white at 600 dpi", 4961, 7016, 1, true, false],
+		["A1 in black and white at 200 dpi", 4677, 6622, 1, true, false],
+		["A1 in black and white at 300 dpi", 7016, 9933, 1, false, false],
+	] as const)
+		expect(
+			[shows(LARGE_SCREEN.page, width, height, bits), shows(SMALL_DEVICE.page, width, height, bits)],
+			what,
+		).toEqual([large, small]);
+	expect(heavy()).toBe(0);
 	nextPage();
-	expect(() => scope.qorperaPdfImage(4000, 6000, 8)).toThrow("too large");
-	expect(() => scope.qorperaPdfImage(65_500, 65_500, 1)).toThrow("too large");
-	expect(scope.qorperaPdfImage(3000, 4000, 8)).toBe(3000);
-	expect(() => scope.qorperaPdfImage(3000, 4000, 8)).toThrow("too large");
 	expect(scope.qorperaPdfImage(9000, 9000, 0)).toBe(9000);
 	expect(scope.qorperaPdfImage(undefined as never, 5, 8)).toBeUndefined();
-	expect(heavy()).toBe(0);
+	expect(scope.qorperaPdfImage(3000, 4000, 8)).toBe(3000);
+	expect(() => scope.qorperaPdfImage(3000, 4000, 8)).toThrow("too large");
 });
 
 it("sends strokes on as one, with their memory, and everything else as it is", () => {
-	const message = { ...batch(CONSTRUCT_PATH, [stroke(1), stroke(2)]), stream: 3 };
+	const message = { ...batch(STEP.constructPath, [stroke(1), stroke(2)]), stream: 3 };
 	const before = message.chunk.argsArray as [number, [Float32Array], Float32Array][];
 	const other = new ArrayBuffer(8);
 	scope.postMessage(message, [other, ...before.flatMap(([, [data], box]) => [data.buffer, box.buffer])]);
@@ -85,7 +96,7 @@ it("sends strokes on as one, with their memory, and everything else as it is", (
 
 it("remembers for each page's own stream that its strokes show through", () => {
 	scope.postMessage({ streamId: 7, chunk: { fnArray: [9], argsArray: [[[["CA", 0.4]]]], length: 1 } });
-	for (const streamId of [7, 8]) scope.postMessage(batch(CONSTRUCT_PATH, [stroke(1), stroke(2)], streamId));
+	for (const streamId of [7, 8]) scope.postMessage(batch(STEP.constructPath, [stroke(1), stroke(2)], streamId));
 	expect(sent.slice(1).map(({ message }) => (message as { chunk: { length: number } }).chunk.length)).toEqual([2, 1]);
 });
 
@@ -102,23 +113,23 @@ it("stops a page with too many steps, read or sent, and too many letters", () =>
 				),
 			);
 	};
-	many(CONSTRUCT_PATH, stroke, 400);
+	many(STEP.constructPath, stroke, 400);
 	expect(heavy()).toBe(0);
-	expect(() => many(CONSTRUCT_PATH, stroke, 620)).toThrow("too heavy");
-	many(12, () => [1], 100);
-	expect(() => many(12, () => [1], 110)).toThrow("too heavy");
+	expect(() => many(STEP.constructPath, stroke, 560)).toThrow("too heavy");
+	many(12, () => [1], 80);
+	expect(() => many(12, () => [1], 90)).toThrow("too heavy");
 	const letters = Array.from({ length: 1000 }, () => ({}));
 	nextPage();
 	scope.postMessage(
 		batch(
-			SHOW_TEXT,
+			STEP.showText,
 			Array.from({ length: 100 }, () => [letters]),
 		),
 	);
 	expect(() =>
 		scope.postMessage(
 			batch(
-				SHOW_TEXT,
+				STEP.showText,
 				Array.from({ length: 800 }, () => [letters]),
 			),
 		),

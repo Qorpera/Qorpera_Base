@@ -74,6 +74,22 @@ const image = (width, height, filter, bytes, colour = "/DeviceGray") =>
 const claimsToBeVast = Buffer.from("ffd8ffc0000b08ffdcffdc01011100ffda0008010100003f0000ffd9", "hex");
 
 const DENSITY = 2;
+const READS = `window.pixelsOf = (canvas, ...area) => {
+	const copy = document.createElement("canvas");
+	const [left, top, width, height] = area.length ? area.map(Math.round) : [0, 0, canvas.width, canvas.height];
+	copy.width = width;
+	copy.height = height;
+	const context = copy.getContext("2d");
+	context.drawImage(canvas, -left, -top);
+	return context.getImageData(0, 0, width, height).data;
+};`;
+async function darkAt(frame, x, y) {
+	return frame.evaluate(([x, y]) => {
+		const canvas = document.querySelector("canvas");
+		const scale = canvas.width / 595;
+		return window.pixelsOf(canvas, x * scale, (842 - y) * scale, 1, 1)[0] < 128;
+	}, [x, y]);
+}
 function isSharp(density) {
 	const pane = document.querySelector("[tabindex]");
 	const pages = [...document.querySelectorAll('[role="group"]')].map((page) => ({ page, at: page.getBoundingClientRect() }));
@@ -116,7 +132,7 @@ const cases = {
 				const page = canvas.getBoundingClientRect();
 				const at = span.getBoundingClientRect();
 				const scale = canvas.width / page.width;
-				const { data } = canvas.getContext("2d").getImageData((at.left - page.left) * scale, (at.top - page.top) * scale, at.width * scale, at.height * scale);
+				const data = window.pixelsOf(canvas, (at.left - page.left) * scale, (at.top - page.top) * scale, at.width * scale, at.height * scale);
 				let dark = 0;
 				for (let pixel = 0; pixel < data.length; pixel += 4) if (data[pixel] < 128) dark += 1;
 				return (dark * 4) / data.length;
@@ -151,6 +167,27 @@ const cases = {
 				FONT.replace("Helvetica", name),
 			]),
 		}),
+	},
+	"clipped.pdf": {
+		bytes: pdf({ content: "20 w 100 300 200 200 re W S 0 0 m 595 842 l S" }),
+		ink: 0.02,
+		async uses(frame) {
+			assert.deepEqual([await darkAt(frame, 150, 212), await darkAt(frame, 250, 354), await darkAt(frame, 500, 708)], [false, true, false]);
+		},
+	},
+	"unstarted.pdf": {
+		bytes: pdf({ content: "20 w 100 100 m 300 300 l S 400 600 l S" }),
+		ink: 0.005,
+		async uses(frame) {
+			assert.deepEqual([await darkAt(frame, 200, 200), await darkAt(frame, 350, 450)], [true, false]);
+		},
+	},
+	"closes.pdf": {
+		bytes: pdf({ content: "20 w 100 100 m 300 300 l 500 100 l S h S" }),
+		ink: 0.005,
+		async uses(frame) {
+			assert.deepEqual([await darkAt(frame, 400, 200), await darkAt(frame, 300, 100)], [true, false]);
+		},
 	},
 	"script.pdf": { bytes: pdf({ catalog: `/OpenAction ${act("JavaScript", `/JS (${script.replace(/[()\\]/g, "\\$&")})`)}` }) },
 	"address.pdf": { bytes: pdf({ catalog: `/OpenAction ${act("URI", `/URI (${elsewhere.origin}/opened)`)}` }) },
@@ -338,12 +375,45 @@ const app = await listenLoopback(
 	}),
 );
 
-const PEAK_MB = 600;
+const MOST_MB = {
+	"plain.pdf": [339, 550],
+	"danish.pdf": [367, 612],
+	"field.pdf": [339, 583],
+	"fields.pdf": [356, 605],
+	"clipped.pdf": [339, 582],
+	"unstarted.pdf": [334, 582],
+	"closes.pdf": [340, 583],
+	"script.pdf": [338, 582],
+	"address.pdf": [339, 584],
+	"link.pdf": [338, 583],
+	"pages.pdf": [525, 974],
+	"second.pdf": [507, 762],
+	"scan.pdf": [428, 744],
+	"leaves.pdf": [338, 582],
+	"repeats.pdf": [337, 583],
+	"vast.pdf": [322, 555],
+	"lies.pdf": [340, 581],
+	"crowd.pdf": [356, 611],
+	"locked.pdf": [277, 445],
+	"disguised.pdf": [248, 388],
+	"both.pdf": [278, 446],
+	"unpacks.pdf": [401, 598],
+	"flood.pdf": [398, 584],
+	"endless.pdf": [438, 641],
+	"plain.pdf small": [260, 456],
+	"scan.pdf small": [349, 523],
+	"crowd.pdf small": [289, 483],
+	"unpacks.pdf small": [343, 525],
+	"flood.pdf small": [340, 518],
+	"endless.pdf small": [372, 549],
+};
+const HEADED = process.env.QORPERA_WEB_TEST_HEADED === "1";
+const MEASURED = engine === "webkit" && process.platform === "linux";
 const pages = () =>
-	engine === "webkit" && process.platform === "linux"
+	MEASURED
 		? readdirSync("/proc").filter((id) => {
 				try {
-					return /^\d+$/.test(id) && readFileSync(`/proc/${id}/cmdline`, "latin1").includes("WebKitWebProcess");
+					return /^\d+$/.test(id) && /(?:WebKit|WPE)WebProcess/.test(readFileSync(`/proc/${id}/cmdline`, "latin1"));
 				} catch {
 					return false;
 				}
@@ -375,6 +445,8 @@ try {
 		await page.goto(app.origin);
 		await page.waitForFunction(() => window.ready === true);
 		context.on("page", () => (met.tabs += 1));
+		const mine = () => pages().filter((id) => !before.has(id));
+		const alone = Math.round(peakOf(mine()));
 		const began = Date.now();
 		await page.evaluate((path) => window.browser.reveal(path), name);
 		await page.getByText("Download", { exact: true }).waitFor();
@@ -386,8 +458,9 @@ try {
 		} else {
 			await page.waitForFunction(() => document.querySelector(".pdf-view")?.dataset.opened === "true");
 			const frame = page.frames().find((each) => each.url() === `${app.origin}/pdf-preview/`);
+			await frame.evaluate(READS);
 			const drawn = await (await frame.waitForSelector("canvas", { timeout: 45_000 })).evaluate((canvas) => {
-				const { data } = canvas.getContext("2d").getImageData(0, 0, canvas.width, canvas.height);
+				const data = window.pixelsOf(canvas);
 				let dark = 0;
 				for (let at = 0; at < data.length; at += 4) if (data[at] < 128) dark += 1;
 				return { pixels: canvas.width * canvas.height, ink: (dark * 4) / data.length };
@@ -444,10 +517,15 @@ try {
 		assert.equal(await page.evaluate(() => window.ran), false, `${name} ran as a page`);
 		const stalled = Math.round(await page.evaluate(() => window.stalled));
 		assert.ok(stalled < 3_000, `${name} stopped the app for ${stalled} ms`);
-		const peak = Math.round(peakOf(pages().filter((id) => !before.has(id))));
-		assert.ok(peak <= PEAK_MB, `${name}: the app and the PDF took ${peak} MB`);
+		const peak = Math.round(peakOf(mine()));
+		if (MEASURED) {
+			assert.ok(alone > 0, "no web process of this page was found, so its memory was not measured");
+			const most = MOST_MB[small ? `${name} small` : name]?.[HEADED ? 0 : 1];
+			if (process.env.QORPERA_WEB_TEST_PEAKS !== "print")
+				assert.ok(peak <= 1.2 * most, `${name}: the app and the PDF took ${peak} MB, measured before: ${most}`);
+		}
 		const own = asked.filter(({ pathname }) => !pathname.startsWith("/file/")).map(({ pathname }) => pathname);
-		console.log(`${engine} ${name}${small ? " on a small device" : ""}: ${says ? "refused" : "shown"} in ${took} ms, the app waited ${stalled} ms at most, ${own.length} files of ours${peak ? `, ${peak} MB at most` : ""}`);
+		console.log(`${engine} ${name}${small ? " on a small device" : ""}: ${says ? "refused" : "shown"} in ${took} ms, the app waited ${stalled} ms at most, ${own.length} files of ours${peak ? `, ${alone} MB before, ${peak} MB at most` : ""}`);
 		await context.close();
 	}
 	console.log("test-web-pdf-browser: PASS");

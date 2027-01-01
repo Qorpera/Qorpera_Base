@@ -1,14 +1,14 @@
 import { free } from "./free.ts";
 import type { PdfGuardMessage } from "./limits.ts";
-import { buffersOf, CONSTRUCT_PATH, joinStrokes, SHOW_TEXT, type Steps } from "./strokes.ts";
+import { buffersOf, type Drawn, joinStrokes, nothingDrawn, STEP, type Steps } from "./strokes.ts";
 
-const READ_BYTES = 400;
-const STEP_BYTES = 2_000;
-const PATH_BYTES = 3_000;
-const PATH_COPIES = 3;
+const READ_BYTES = 330;
+const STEP_BYTES = 2_400;
+const PATH_BYTES = 3_600;
+const PATH_COPIES = 4;
 const GLYPH_BYTES = 300;
-const COLOUR_PIXEL_BYTES = 18;
-const BIT_PIXEL_BYTES = 4;
+const COLOUR_PIXEL_BYTES = 13;
+const BIT_PIXEL_BYTES = 6;
 const PACKED_PIECE = 4096;
 const LEFT_OUT =
 	/Image exceeded maximum|Unable to decode image|ignoring (?:the rest of the image|errors|sub-stream|XObject|Shading|shading|pattern|ColorSpace)/;
@@ -28,7 +28,7 @@ interface Reader {
 
 const worker = globalThis as unknown as Reader;
 const send = worker.postMessage.bind(worker);
-const blended = new Set<number>();
+const streams = new Map<number, Drawn>();
 let limit = 0;
 let spent = 0;
 
@@ -64,11 +64,11 @@ function cost(steps: Steps): number {
 	let bytes = 0;
 	for (let index = 0; index < steps.length; index++) {
 		const args = steps.argsArray[index] as readonly unknown[] | null;
-		const isPath = steps.fnArray[index] === CONSTRUCT_PATH;
+		const isPath = steps.fnArray[index] === STEP.constructPath;
 		bytes += isPath ? PATH_BYTES : STEP_BYTES;
 		if (isPath)
 			bytes += ((args?.[1] as readonly [Float32Array | null] | undefined)?.[0]?.byteLength ?? 0) * PATH_COPIES;
-		if (steps.fnArray[index] === SHOW_TEXT)
+		if (steps.fnArray[index] === STEP.showText)
 			bytes += ((args?.[0] as readonly unknown[] | undefined)?.length ?? 0) * GLYPH_BYTES;
 	}
 	return bytes;
@@ -81,12 +81,13 @@ worker.postMessage = (message, transfer) => {
 		return;
 	}
 	const before = chunk as Steps;
-	const joined = joinStrokes(before, blended.has(streamId));
-	if (joined.blended) blended.add(streamId);
-	spend(before.length * READ_BYTES + cost(joined.steps));
+	const drawn = streams.get(streamId) ?? nothingDrawn();
+	streams.set(streamId, drawn);
+	const joined = joinStrokes(before, drawn);
+	spend(before.length * READ_BYTES + cost(joined));
 	const old = buffersOf(before);
 	const kept = (transfer ?? []).filter((each) => !old.has(each));
-	send({ ...(message as Sent), chunk: joined.steps }, [...kept, ...(buffersOf(joined.steps) as Set<ArrayBuffer>)]);
+	send({ ...(message as Sent), chunk: joined }, [...kept, ...(buffersOf(joined) as Set<ArrayBuffer>)]);
 };
 
 function inPieces(native: typeof DecompressionStream): typeof DecompressionStream {

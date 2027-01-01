@@ -10,7 +10,11 @@ export const PDFJS_INTEGRITY =
 export const PDFJS_VENDOR = resolve(dirname(fileURLToPath(import.meta.url)), "../packages/web/src/vendor/pdfjs");
 
 const SCRIPTS = { "legacy/build/pdf.mjs": "pdf.mjs", "legacy/build/pdf.worker.mjs": "pdf.worker.mjs", "legacy/build/pdf.renderer.mjs": "pdf.renderer.mjs" };
-const CHANGED = {
+export const PUBLISHED = {
+	"pdf.worker.mjs": "8336aabf764cb08c818555a2fd2545e4fed10837146de927564875c93b3c4f83",
+	"pdf.renderer.mjs": "f475bc6ae3a14f33c19142bc4320c0ead37843a49d7abd0c7d18be1fd04dc089",
+};
+export const CHANGED = {
 	"pdf.worker.mjs": [
 	["const buffer2 = new Uint8Array(size);", "const buffer2 = new Uint8Array(globalThis.qorperaPdfGrow(size));"],
 	[
@@ -20,6 +24,10 @@ const CHANGED = {
 	[
 		'let width = dict.get("W", "Width");\n    let height = dict.get("H", "Height");\n    if (Number.isInteger(image.width)',
 		`const bits = /^DCT/.test(filterName) ? 0 : isMask || (image.bitsPerComponent ?? dict.get("BPC", "BitsPerComponent")) === 1 ? 1 : 8;\n    globalThis.qorperaPdfImage(image.width || dict.get("W", "Width"), image.height || dict.get("H", "Height"), bits);\n    let width = dict.get("W", "Width");\n    let height = dict.get("H", "Height");\n    if (Number.isInteger(image.width)`,
+	],
+	[
+		"for (const grayColor of data) {\n          rgbaData[offset++] = grayColor;",
+		"for (let at = 0; at < data.length; at++) {\n          const grayColor = data[at];\n          rgbaData[offset++] = grayColor;",
 	],
 	[
 		"this.buffer = data;\n    this.bufferLength = data.length;\n    this.eof = true;\n    return this.buffer;\n  }\n  get canAsyncDecodeImageFromBuffer() {\n    return this.stream.isAsync;",
@@ -58,6 +66,7 @@ function vendor(from) {
 		if (/^(jbig2|openjpeg|qcms_bg)\.wasm$|^LICENSE_(?!.*QUICKJS)/.test(file)) put(`wasm/${file}`, `data/wasm/${file}`);
 	for (const [file, changes] of Object.entries(CHANGED)) {
 		let code = readFileSync(join(PDFJS_VENDOR, file), "utf8");
+		if (createHash("sha256").update(code).digest("hex") !== PUBLISHED[file]) throw new Error(`${file} is not the published one`);
 		for (const [was, is] of changes) {
 			const parts = code.split(was);
 			if (parts.length !== 2) throw new Error(`${file} must hold this once: ${was}`);

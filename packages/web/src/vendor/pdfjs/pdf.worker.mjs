@@ -10869,7 +10869,8 @@ class JpegImage {
         grayToRGBA(data, new Uint32Array(rgbaData.buffer));
       } else {
         let offset = 0;
-        for (const grayColor of data) {
+        for (let at = 0; at < data.length; at++) {
+          const grayColor = data[at];
           rgbaData[offset++] = grayColor;
           rgbaData[offset++] = grayColor;
           rgbaData[offset++] = grayColor;

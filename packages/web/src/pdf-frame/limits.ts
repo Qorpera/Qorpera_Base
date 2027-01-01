@@ -12,16 +12,16 @@ export interface PdfLimits {
 
 export const LARGE_SCREEN: PdfLimits = {
 	file: 32 * MB,
-	page: 240 * MB,
+	page: 220 * MB,
 	ahead: 1,
-	picture: 8_388_608,
+	picture: 5_600_000,
 	view: 16_777_216,
 	held: 3,
 	words: 200,
 };
 export const SMALL_DEVICE: PdfLimits = {
 	file: 32 * MB,
-	page: 210 * MB,
+	page: 170 * MB,
 	ahead: 0,
 	picture: 4_194_304,
 	view: 4_194_304,
