@@ -115,4 +115,49 @@ begin
 end $$;
 rollback to savepoint tr_ready;
 
+do $$
+declare v jsonb; v_shop constant uuid := pg_temp.cis('shop')::uuid; v_binding jsonb; v_hand_in public.qorpera_thread_hand_ins; v_ready uuid;
+begin
+	set local session_replication_role = replica;
+	insert into public.qorpera_surface_sessions(profile_id, surface_id, title, prompt, origin_kind, state) values (pg_temp.clp_company(), v_shop, 'From before', 'Do it.', 'member', 'ready') returning id into v_ready;
+	insert into public.qorpera_surface_changes(profile_id, surface_id, session_id, seq, title, kind, status, head_sha) values (pg_temp.clp_company(), v_shop, v_ready, 1, 'From before', 'git_range', 'staged', repeat('e', 40));
+	set local session_replication_role = origin;
+	v_binding := pg_temp.tr_starts();
+	v := pg_temp.cis_member(pg_temp.cis_dana(), format('select public.qorpera_read_company_sessions(%L)', pg_temp.clp_company()));
+	perform pg_temp.base_assert(jsonb_array_length((v -> 'working') || (v -> 'waiting')) = 1 and ((v -> 'working') || (v -> 'waiting')) #>> '{0,about}' = 'Booking', '4: a round at work is one line: ' || (v -> 'working')::text || (v -> 'waiting')::text);
+	perform pg_temp.tr_hands(v_binding, 'shop', '2', 'The website shows one thing.');
+	perform pg_temp.tr_over(v_binding);
+	perform pg_temp.tr_pass();
+	v := pg_temp.cis_member(pg_temp.cis_dana(), format('select public.qorpera_read_company_sessions(%L)', pg_temp.clp_company()));
+	perform pg_temp.base_assert(jsonb_array_length((v -> 'working') || (v -> 'waiting')) = 1 and ((v -> 'working') || (v -> 'waiting')) #>> '{0,kind}' = 'stranger', '4: and so is the stranger who tries what it handed in: '
+		|| (v -> 'working')::text || (v -> 'waiting')::text);
+	perform pg_temp.tr_tries((pg_temp.tr_hand_in('shop')).session_id, 'passed', 'I saw it.');
+	perform pg_temp.tr_committed();
+	v_hand_in := pg_temp.tr_hand_in('shop');
+	v := pg_temp.cis_member(pg_temp.cis_dana(), format('select public.qorpera_read_company_sessions(%L)', pg_temp.clp_company()));
+	perform pg_temp.base_assert(v_hand_in.state = 'waiting' and not v -> 'needs' @> jsonb_build_array(jsonb_build_object('sessionId', v_hand_in.session_id)) and v -> 'needs' @> jsonb_build_array(jsonb_build_object('sessionId', v_ready)),
+		'4: what a thread handed in is not listed among the sessions, and one from before still is: ' || (v -> 'needs')::text);
+	perform pg_temp.base_assert(v -> 'made' @> jsonb_build_array(jsonb_build_object('id', v_shop, 'waiting', 1)), '4: nor counted with them: ' || (v -> 'made')::text);
+	update public.qorpera_surface_sessions set state = 'discarded' where id = v_ready;
+	update public.qorpera_surface_changes set status = 'discarded' where session_id = v_ready;
+	v := pg_temp.cis_member(pg_temp.cis_dana(), format('select public.qorpera_read_company_sessions(%L)', pg_temp.clp_company()));
+	perform pg_temp.base_assert(v #>> '{still,why}' = 'waits', '4: with nobody at work it is said that something waits for a yes: ' || (v -> 'still')::text);
+	perform pg_temp.tr_yes(v_hand_in);
+	perform pg_temp.tr_merged('landed', '1', 'a');
+	perform pg_temp.tr_dana(format('select public.qorpera_publish_surface(%L)', v_shop));
+	perform pg_temp.tr_published('a');
+	set local session_replication_role = replica;
+	update public.qorpera_profiles set created_at = clock_timestamp() - interval '2 days' where id = pg_temp.clp_company();
+	update public.qorpera_surfaces set publish_target = 'github_push', external_host_url = 'https://shop.example' where id = v_shop;
+	set local session_replication_role = origin;
+end $$;
+do $$
+declare v jsonb;
+begin
+	v := pg_temp.cis_member(pg_temp.cis_dana(), format('select public.qorpera_read_company_sessions(%L)', pg_temp.clp_company()));
+	perform pg_temp.base_assert(v #> '{day,strangerCan}' = '["The website shows one thing."]' and (select count(*) = 1 and bool_and(live.value @> jsonb_build_object('changes', 1, 'withoutYes', 0, 'yesBy', pg_temp.cis_dana()))
+		from jsonb_array_elements(v #> '{day,live}') as live(value)), '4: and the day counts it once, with the yes: ' || (v -> 'day')::text);
+end $$;
+rollback to savepoint tr_ready;
+
 rollback;

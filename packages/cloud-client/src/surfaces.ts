@@ -654,6 +654,20 @@ export class CloudSurfacesClient {
 		return sessionOf(data);
 	}
 
+	async answerShownWork(
+		sessionId: string,
+		shown: Readonly<Record<string, string | null>>,
+		yes: boolean,
+		signal?: AbortSignal,
+	): Promise<SurfaceSession> {
+		const data = await this.#rpc(
+			"qorpera_answer_shown_work",
+			{ p_session_id: sessionId, p_shown: shown, p_yes: yes },
+			signal,
+		);
+		return sessionOf(data);
+	}
+
 	async discardSurfaceChange(
 		changeId: string,
 		signal?: AbortSignal,

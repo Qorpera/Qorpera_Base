@@ -94,9 +94,15 @@ export class ThreadPage {
 		this.#source.dispose();
 	}
 
+	focus(): void {
+		this.el.tabIndex = -1;
+		this.el.focus({ preventScroll: true });
+	}
+
 	update(): void {
 		if (this.#disposed) return;
 		const thread = this.#source.thread();
+		if (this.el.getAttribute("aria-label") !== thread.title) this.el.setAttribute("aria-label", thread.title);
 		this.#problem.hidden = !thread.problem;
 		if (this.#problem.textContent !== (thread.problem ?? "")) this.#problem.textContent = thread.problem ?? "";
 		this.#drawHead(thread);
@@ -118,7 +124,11 @@ export class ThreadPage {
 		const presses = () => [...el.querySelectorAll<HTMLElement>("button, a")];
 		const at = presses().indexOf(document.activeElement as HTMLElement);
 		el.replaceChildren(...build().filter((child): child is Node => child !== null));
-		if (at >= 0) presses()[Math.min(at, presses().length - 1)]?.focus({ preventScroll: true });
+		if (at < 0) return;
+		presses()[Math.min(at, presses().length - 1)]?.focus({ preventScroll: true });
+		if (el.contains(document.activeElement)) return;
+		el.tabIndex = -1;
+		el.focus({ preventScroll: true });
 	}
 
 	#drawHead({ title, figure, state, started, manage }: OpenThread): void {

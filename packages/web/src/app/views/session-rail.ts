@@ -1,5 +1,5 @@
 import { figureElement } from "../../ui/avatar.ts";
-import { h, icon } from "../../ui/dom.ts";
+import { button, h, icon } from "../../ui/dom.ts";
 import { interfaceEmblem } from "../../ui/interface-emblem.ts";
 import { t } from "../../ui/preferences.ts";
 import type { CompanyController } from "../company.ts";
@@ -20,6 +20,27 @@ export interface RailMembers {
 	readonly active: boolean;
 }
 
+export function threadsFailed(company: CompanyController): boolean {
+	const state = threadsOf(company)?.state;
+	return state?.failed === true && !state.missing && state.view?.on !== false;
+}
+
+export function threadsUnread(company: CompanyController): HTMLElement {
+	const again = button(
+		t("Try again"),
+		() => {
+			again.disabled = true;
+			void threadsOf(company)
+				?.refresh()
+				.finally(() => {
+					again.disabled = false;
+				});
+		},
+		{ small: true },
+	);
+	return h("p", { class: "threads-unread", role: "status" }, t("The threads could not be read just now."), " ", again);
+}
+
 export class SessionRail {
 	readonly el: HTMLElement;
 	readonly #company: CompanyController;
@@ -30,6 +51,7 @@ export class SessionRail {
 	readonly #homeLabel = h("strong");
 	readonly places: HTMLButtonElement;
 	readonly plain = h("nav", { class: "rail-plain" });
+	readonly #unread: HTMLElement;
 	#membersOpen = false;
 	#plainShown = "";
 	#placesShown = "";
@@ -58,7 +80,8 @@ export class SessionRail {
 			h("span", { class: "session-row-copy" }, this.#homeLabel),
 		);
 		this.places = h("button", { type: "button", class: "session-places", hidden: true, onclick: openPlans });
-		this.el = h("nav", { class: "session-rail" }, this.#fresh, this.#home, this.#list.el);
+		this.#unread = threadsUnread(company);
+		this.el = h("nav", { class: "session-rail" }, this.#fresh, this.#home, this.#unread, this.#list.el);
 	}
 
 	get membersOpen(): boolean {
@@ -79,6 +102,7 @@ export class SessionRail {
 	): void {
 		const threads = threadsOf(this.#company)?.state.view;
 		const on = threads?.on === true;
+		this.#unread.hidden = !threadsFailed(this.#company);
 		if (on) this.#drawPlain(place.slug, place.members);
 		const atHome = place.home;
 		const view = companySessionsOf(this.#company)?.state.view;

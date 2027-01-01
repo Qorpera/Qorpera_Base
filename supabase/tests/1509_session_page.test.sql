@@ -92,7 +92,16 @@ begin
 	update public.qorpera_surfaces set auto_publish = false where id = v_shop;
 	perform pg_temp.cs_is(pg_temp.sp(v_build) -> 'goesLive', '"after_publish"', 'a yes alone does not publish here');
 	update public.qorpera_surfaces set site_id = null where id = v_shop;
-	perform pg_temp.cs_has(pg_temp.sp(v_build), '{"goesLive":null,"seen":false}', 'what nobody outside can open goes nowhere');
+	perform pg_temp.cs_has(pg_temp.sp(v_build), '{"goesLive":"after_publish","seen":false}', 'a page that has no address yet goes live all the same, once somebody publishes it');
+	update public.qorpera_surfaces set auto_publish = true, applies_directly = true where id = v_shop;
+	set local session_replication_role = replica;
+	update public.qorpera_surface_sessions set applies_directly = true where id = v_build;
+	set local session_replication_role = origin;
+	perform pg_temp.cs_is(pg_temp.sp(v_build) -> 'goesLive', '"by_itself"', 'what applies directly goes live by itself');
+	update public.qorpera_surfaces set publish_target = 'github_pr', external_host_url = 'https://shop.example', auto_publish = false where id = v_shop;
+	perform pg_temp.cs_has(pg_temp.sp(v_build), '{"goesLive":"after_publish","ownHost":true}', 'but never on a host of the company''s own');
+	update public.qorpera_surfaces set archetype = 'studio' where id = v_shop;
+	perform pg_temp.cs_is(pg_temp.sp(v_build) -> 'goesLive', 'null', 'and what is no page goes nowhere');
 end $$;
 
 rollback;

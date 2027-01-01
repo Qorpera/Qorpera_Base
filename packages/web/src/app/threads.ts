@@ -13,6 +13,7 @@ import type { ThreadsClient } from "../cloud/threads.ts";
 import { t } from "../ui/preferences.ts";
 import { Store } from "./state.ts";
 import { SteadyRead } from "./steady-read.ts";
+import { isOpenChange } from "./surfaces-store.ts";
 
 const PAGE = 100;
 const CATCH_UP_PAGES = 20;
@@ -23,15 +24,13 @@ const START_KEY = "qorpera.web.thread-start.v1";
 
 export type ThreadSurfaces = Pick<
 	CloudSurfacesClient,
-	| "approveSessionAll"
-	| "discardSurfaceSession"
+	| "answerShownWork"
 	| "publishSurface"
 	| "getSurfaceWorkspace"
 	| "setPreviewSelection"
 	| "mintPreviewPass"
 	| "undoSurfaceChange"
 >;
-export type ReviewedSession = NonNullable<Parameters<CloudSurfacesClient["approveSessionAll"]>[2]>;
 
 export interface SentWord {
 	readonly clientId: string;
@@ -80,7 +79,11 @@ function keptWords(threadId: string): SentWord[] {
 			if (!key?.startsWith(start)) continue;
 			const word = JSON.parse(localStorage.getItem(key) ?? "null") as Partial<SentWord> | null;
 			if (typeof word?.says === "string" && typeof word.clientId === "string" && typeof word.at === "string")
-				found.push({ ...(word as SentWord), after: word.after ?? 0, state: "waiting" });
+				found.push({
+					...(word as SentWord),
+					after: word.after ?? 0,
+					state: word.state === "refused" ? "refused" : "waiting",
+				});
 		}
 	} catch {
 		return found;
@@ -98,6 +101,10 @@ function refusedForGood(error: unknown): boolean {
 		/^[0-9A-Z]{5}$/.test(error.code) &&
 		!COMES_BACK.test(error.code)
 	);
+}
+
+function changedWords(): string {
+	return t("It has changed since you looked. Look at it again before you answer.");
 }
 
 export function unseenWords(sent: readonly SentWord[], entries: readonly ThreadEntry[]): readonly SentWord[] {
@@ -249,7 +256,7 @@ export class ThreadRoom {
 			state: "sending",
 		};
 		if (!word.says) return;
-		keep(`${WORDS_KEY}:${this.threadId}:${word.clientId}`, JSON.stringify(word));
+		this.#keep(word);
 		this.store.set({ sent: [...this.state.sent, word] });
 		void this.#deliver();
 	}
@@ -260,6 +267,10 @@ export class ThreadRoom {
 		this.#forget(clientId);
 		this.store.set({ sent: this.state.sent.filter((item) => item !== word) });
 		return word;
+	}
+
+	#keep(word: SentWord): void {
+		keep(`${WORDS_KEY}:${this.threadId}:${word.clientId}`, JSON.stringify(word));
 	}
 
 	#forget(clientId: string): void {
@@ -298,8 +309,9 @@ export class ThreadRoom {
 				} catch (error) {
 					if (this.#signal.aborted) return;
 					if (refusedForGood(error)) {
-						this.#forget(word.clientId);
-						this.#mark(word.clientId, { state: "refused", why: describeError(error) });
+						const refused = { state: "refused", why: describeError(error) } as const;
+						this.#keep({ ...word, ...refused });
+						this.#mark(word.clientId, refused);
 						continue;
 					}
 					this.#mark(word.clientId, { state: "waiting" });
@@ -339,23 +351,33 @@ export class ThreadRoom {
 		if (now?.state === "waiting" && now.changeId === shown.changeId && now.changedAt === shown.changedAt)
 			return undefined;
 		await this.refresh();
-		return t("It has changed since you looked. Look at it again before you answer.");
+		return changedWords();
 	}
 
-	async decide(handIn: ThreadHandIn, approved: boolean, review?: ReviewedSession): Promise<string | undefined> {
-		if (!handIn.sessionId) return t("This can not be answered yet.");
+	async decide(handIn: ThreadHandIn, yes: boolean, shownHead?: string | null): Promise<string | undefined> {
+		const { sessionId, changeId } = handIn;
+		if (!sessionId || !changeId) return t("This can not be answered yet.");
 		try {
+			const { activeSessions } = await this.#surfaces.getSurfaceWorkspace(handIn.thing.surfaceId, this.#signal);
+			const open = activeSessions.find((session) => session.id === sessionId)?.changes.filter(isOpenChange) ?? [];
+			const [change] = open;
 			const changed = await this.#asShown(handIn);
 			if (changed) return changed;
-			if (!approved) await this.#surfaces.discardSurfaceSession(handIn.sessionId);
-			else if (review) await this.#surfaces.approveSessionAll(handIn.sessionId, undefined, review);
-			else await this.#surfaces.approveSessionAll(handIn.sessionId);
+			if (
+				open.length !== 1 ||
+				change?.id !== changeId ||
+				(shownHead !== undefined && change.headSha !== shownHead)
+			) {
+				await this.refresh();
+				return changedWords();
+			}
+			await this.#surfaces.answerShownWork(sessionId, { [changeId]: change.headSha }, yes);
 			await this.refresh();
 			this.#changed();
 			return undefined;
 		} catch (error) {
 			void this.refresh();
-			return describeError(error);
+			return error instanceof CloudRpcError && error.details === "changed" ? changedWords() : describeError(error);
 		}
 	}
 
@@ -434,15 +456,11 @@ export class Threads extends SteadyRead<ThreadList> {
 	async about(
 		surfaceId: string,
 		signal: AbortSignal,
-	): Promise<readonly { readonly thread: ThreadSummary; readonly sessionIds: readonly (string | null)[] }[]> {
-		const pages = await Promise.all(
-			(this.state.view?.threads ?? []).map((thread) =>
-				this.#client.page(thread.threadId, undefined, 1, signal).catch(() => undefined),
-			),
-		);
-		return pages.flatMap((page) => {
-			const made = page?.handIns.filter((item) => item.thing.surfaceId === surfaceId) ?? [];
-			return page && made.length ? [{ thread: page.thread, sessionIds: made.map((item) => item.sessionId) }] : [];
+	): Promise<readonly { readonly thread: ThreadSummary; readonly sessionIds: readonly string[] }[]> {
+		const made = await this.#client.ofThing(surfaceId, signal);
+		return made.flatMap(({ threadId, sessionIds }) => {
+			const thread = this.state.view?.threads.find((item) => item.threadId === threadId);
+			return thread ? [{ thread, sessionIds }] : [];
 		});
 	}
 }

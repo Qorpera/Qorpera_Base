@@ -72,7 +72,11 @@ div.session-row:hover { background: none; }
 .rail-compact .session-new span { display: none; }
 .rail-compact :is(.session-row, .session-home) { justify-content: center; }
 
-.rail-plain { display: flex; gap: 1px; padding: 4px 2px 2px; }
+.rail-plain { display: flex; gap: 1px; margin-top: 8px; padding: 8px 2px 2px; border-top: 1px solid var(--border); }
+.threads-unread { margin: 6px 10px; color: var(--text-muted); font-size: 12.5px; line-height: 18px; }
+.threads-unread[hidden] { display: none; }
+.threads-unread-page { display: grid; grid-template-rows: auto 1fr; justify-items: start; height: 100%; padding: 8px 12px; }
+.threads-unread-page > .threads-unread { place-self: center; }
 .rail-plain[hidden] { display: none; }
 .rail-plain > * { display: inline-flex; flex: 0 1 auto; align-items: center; gap: 5px; min-width: 0; padding: 4px 8px; border: 0; border-radius: 8px; background: none; color: var(--text-muted); font: inherit; font-size: 12px; font-weight: 560; text-decoration: none; cursor: default; }
 .rail-plain > * > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

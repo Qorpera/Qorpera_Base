@@ -209,6 +209,8 @@ describe("a session in words", () => {
 	});
 });
 
+const shownBy = (of: SurfaceSession) => Object.fromEntries(of.changes.map((change) => [change.id, change.headSha]));
+
 async function opened(page: SessionPageFacts, space: SurfaceWorkspace, host: Partial<SessionThreadHost> = {}) {
 	const f = fixture();
 	const company = new CompanyController(f.api, profileA, userA.id);
@@ -223,7 +225,11 @@ async function opened(page: SessionPageFacts, space: SurfaceWorkspace, host: Par
 			state: "discarded" as const,
 			changes: [],
 		})),
-		approveSessionAll: vi.fn(async () => ({ ...here.activeSessions[0]!, changes: [] })),
+		answerShownWork: vi.fn(async (sessionId: string, _shown: object, yes: boolean) => ({
+			...here.activeSessions.find((item) => item.id === sessionId)!,
+			...(yes ? {} : { state: "discarded" as const }),
+			changes: [],
+		})),
 		discardExploration: vi.fn(async () => undefined),
 	} as Partial<Parameters<typeof fakeClient>[0]>);
 	const store = storeWith(client, { signal: company.signal });
@@ -338,7 +344,7 @@ describe("the session's page", () => {
 		expect(text(".thread-yes-seen")).toBe("Nobody has tried it");
 		button("Yes, put it live")!.click();
 		await vi.advanceTimersByTimeAsync(0);
-		expect(client.approveSessionAll).toHaveBeenCalledOnce();
+		expect(client.answerShownWork).toHaveBeenCalledExactlyOnceWith(SESSION, shownBy(good), true);
 	});
 
 	it("never calls work failed that has a result, and offers no yes the database would refuse", async () => {
@@ -354,10 +360,10 @@ describe("the session's page", () => {
 		const { calls, client, store } = await opened(facts({ made: [made()] }), workspace([session(["staged"])]));
 		expect(store.state.drawer?.sessionId).toBe(SESSION);
 		button("No, discard it")!.click();
-		expect(client.discardSurfaceSession).not.toHaveBeenCalled();
+		expect(client.answerShownWork).not.toHaveBeenCalled();
 		button("Discard it for good?")!.click();
 		await vi.advanceTimersByTimeAsync(0);
-		expect(client.discardSurfaceSession).toHaveBeenCalledOnce();
+		expect(client.answerShownWork).toHaveBeenCalledExactlyOnceWith(SESSION, expect.any(Object), false);
 		expect(calls.left).toHaveBeenCalled();
 	});
 

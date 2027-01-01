@@ -265,8 +265,9 @@ export class SessionThread implements ThreadSource {
 			tried: this.#tried(page),
 			busy: Boolean(busy[`session:${session.id}`] || busy[`discard-session:${session.id}`]),
 			say: (yes) => {
-				if (yes) void this.#store.approveAll(session.id);
-				else void this.#store.discardSession(session.id);
+				const shown = Object.fromEntries(waiting.map((change) => [change.id, change.headSha]));
+				if (yes) void this.#store.approveAll(session.id, { shown });
+				else void this.#store.discardSession(session.id, { shown });
 			},
 		};
 	}

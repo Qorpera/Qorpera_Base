@@ -132,6 +132,7 @@ export type SurfacesClient = Pick<
 	| "setSessionChatOpen"
 	| "approveSurfaceChange"
 	| "approveSessionAll"
+	| "answerShownWork"
 	| "discardSurfaceChange"
 	| "chooseSurfaceChangeOption"
 	| "discardSurfaceOptionGroup"
@@ -5496,6 +5497,7 @@ export class SurfacesStore {
 		options: {
 			readonly offerUndo?: boolean;
 			readonly review?: Parameters<CloudSurfacesClient["approveSessionAll"]>[2];
+			readonly shown?: Readonly<Record<string, string | null>>;
 		} = {},
 	): Promise<boolean> {
 		if (this.#approvalBlocked(sessionId)) return false;
@@ -5526,9 +5528,11 @@ export class SurfacesStore {
 			return true;
 		}
 		const updated = await this.#run(`session:${sessionId}`, (client) =>
-			options.review
-				? client.approveSessionAll(sessionId, undefined, options.review)
-				: client.approveSessionAll(sessionId),
+			options.shown
+				? client.answerShownWork(sessionId, options.shown, true)
+				: options.review
+					? client.approveSessionAll(sessionId, undefined, options.review)
+					: client.approveSessionAll(sessionId),
 		);
 		if (!updated) return false;
 		const merged = updated.changes
@@ -5723,7 +5727,11 @@ export class SurfacesStore {
 
 	async discardSession(
 		sessionId: string,
-		options?: { readonly reason?: string | null; readonly category?: SurfaceDiscardCategory | null },
+		options?: {
+			readonly reason?: string | null;
+			readonly category?: SurfaceDiscardCategory | null;
+			readonly shown?: Readonly<Record<string, string | null>>;
+		},
 	): Promise<boolean> {
 		const session = this.session(sessionId);
 		if (!session) return false;
@@ -5746,9 +5754,11 @@ export class SurfacesStore {
 			return true;
 		}
 		const closed = await this.#run(`discard-session:${sessionId}`, (client) =>
-			options?.reason || options?.category
-				? client.discardSurfaceSession(sessionId, undefined, options)
-				: client.discardSurfaceSession(sessionId),
+			options?.shown
+				? client.answerShownWork(sessionId, options.shown, false)
+				: options?.reason || options?.category
+					? client.discardSurfaceSession(sessionId, undefined, options)
+					: client.discardSurfaceSession(sessionId),
 		);
 		if (!closed) return false;
 		if (this.drawerOpenOn(sessionId)) this.store.set({ drawer: undefined });

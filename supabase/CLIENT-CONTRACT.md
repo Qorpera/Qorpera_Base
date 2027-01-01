@@ -3136,10 +3136,18 @@ the workspace, as before.
 
 - Asked for a stranger's session it answers with the one that is tried: compare `sessionId`.
 - `work` is the line of `working` or `waiting` with `alive`, or null when nobody is at it. `askedBy` is null for what the company started itself.
-- `goesLive` is `by_itself`, `after_yes`, `after_publish`, or null for a thing without an address. `made[].liveAt` says when it was published; only with `seen` can
+- `goesLive` is `by_itself`, `after_yes`, `after_publish` (always so on a host of the company's own), or null for a thing that is no page. It does not say whether the page has an
+  address yet. `made[].liveAt` says when it was published; only with `seen` can
   somebody outside open it.
 - `sentence` is what the session set out to show: `ended` is `proven`, `false`, `owner` or null, and `current` is false when it was shown with another version.
   Found false is an answer, never a failure. `tried` is the last stranger's try, `current` in the same sense.
+
+`qorpera_answer_shown_work(p_session_id uuid, p_shown jsonb, p_yes boolean) → the session` is a yes or a no to exactly what a card showed. `p_shown` is `{changeId: headSha|null}` with
+every open change of the session. Anything more, less or newer there is refused with `55000` and `details: "changed"`, and nothing is approved or discarded: read again, and show it again.
+It works where a yes publishes by itself too, which a reviewed `approve_all` refuses.
+
+`qorpera_read_thing_threads(p_surface_id uuid) → jsonb` (`20261001524200_threads_of_a_thing`) `{schema:"qorpera.thing-threads/v1", threads:[{threadId, sessionIds[]}]}`: the agent threads that
+have handed something in for one thing, the latest first.
 
 ### Thread interactions (typed cards, bundle v75)
 

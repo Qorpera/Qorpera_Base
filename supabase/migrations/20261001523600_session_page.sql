@@ -34,7 +34,8 @@ begin
 			where (work.line ->> 'id')::uuid = v_session.id),
 		'seen', public.qorpera_site_seen_outside(v_surface.site_id),
 		'ownHost', v_surface.publish_target in ('github_pr', 'github_push') and v_surface.external_host_url is not null,
-		'goesLive', case when v_surface.site_id is null and v_surface.external_host_url is null then null
+		'goesLive', case when v_surface.archetype <> 'live_build' then null
+			when v_surface.publish_target <> 'qorpera_edge' then 'after_publish'
 			when v_session.applies_directly and v_surface.applies_directly then 'by_itself'
 			when v_surface.auto_publish then 'after_yes' else 'after_publish' end,
 		'made', coalesce((select jsonb_agg(jsonb_build_object('changeId', change.id, 'title', public.qorpera_one_line(change.title, 160),
@@ -63,9 +64,32 @@ begin
 			order by stranger.closed_at desc, stranger.id limit 1));
 end $$;
 
-revoke all on function public.qorpera_read_session_page(uuid)
+create function public.qorpera_answer_shown_work(p_session_id uuid, p_shown jsonb, p_yes boolean)
+returns jsonb language plpgsql security definer set search_path = '' as $$
+declare
+	v_profile uuid;
+	v_surface uuid;
+	v_open jsonb;
+	v_moving boolean;
+begin
+	select session.profile_id, session.surface_id into v_profile, v_surface from public.qorpera_surface_sessions as session where session.id = p_session_id for update;
+	if not found then raise exception 'There is no such session' using errcode = 'P0002'; end if;
+	perform public.qorpera_assert_surface_member(v_profile, true);
+	perform 1 from public.qorpera_surfaces as surface where surface.id = v_surface for update;
+	perform 1 from public.qorpera_surface_changes as change where change.session_id = p_session_id order by change.seq, change.id for update;
+	select coalesce(jsonb_object_agg(change.id, change.head_sha), '{}'), coalesce(bool_or(change.status = 'merging'), false) into v_open, v_moving
+	from public.qorpera_surface_changes as change where change.session_id = p_session_id and change.status in ('staged', 'merging', 'conflicted');
+	if p_yes is null or v_moving or v_open = '{}' or p_shown is distinct from v_open then
+		raise exception 'This work has changed since it was shown' using errcode = '55000', detail = 'changed'; end if;
+	if p_yes then return public.qorpera_approve_session_all(p_session_id); end if;
+	return public.qorpera_discard_surface_session(p_session_id);
+end $$;
+
+revoke all on function public.qorpera_read_session_page(uuid), public.qorpera_answer_shown_work(uuid, jsonb, boolean)
 	from public, anon, authenticated, service_role, qorpera_secret_broker;
-grant execute on function public.qorpera_read_session_page(uuid) to authenticated;
+grant execute on function public.qorpera_read_session_page(uuid), public.qorpera_answer_shown_work(uuid, jsonb, boolean) to authenticated;
+comment on function public.qorpera_answer_shown_work(uuid, jsonb, boolean) is
+	'20261001523600: a yes or a no to exactly the open changes that were shown, each with its commit. Anything more, less or newer in the session refuses both.';
 comment on function public.qorpera_read_session_page(uuid) is
 	'20261001523600: what one session''s page needs beside its conversation, read for one moment: who asked for it and when, whether '
 	'it is at work, every change it made that was not thrown away, when it went live, the sentence it set out to show and how that ended, and what the last stranger saw.';
