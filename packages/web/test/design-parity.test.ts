@@ -85,6 +85,7 @@ function mountRail(f: ReturnType<typeof companyFixture>, section: "home" | "file
 			auth,
 			invitations: 0,
 			openSettings: () => {},
+			openPlans: () => undefined,
 			openFeedback: () => {},
 			openFriends: () => {},
 		});

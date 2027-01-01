@@ -84,13 +84,21 @@ export interface AskedYes {
 	readonly way?: { readonly label: string; readonly href: string };
 	readonly receipt?: Receipt;
 	say(yes: boolean, no?: SaidNo): void;
-	readonly asked?: string;
+	readonly asked?: readonly { readonly wish: string; readonly withdraw?: PressThing }[];
 	readonly old?: string;
 	readonly since?: string;
-	readonly wishes?: readonly { readonly wish: string; readonly answer: string; readonly good: boolean }[];
+	readonly wishes?: readonly {
+		readonly wish: string;
+		readonly answer: string;
+		readonly good: boolean;
+		readonly withdraw?: PressThing;
+	}[];
+	readonly behind?: string;
+	readonly stillOpen?: readonly string[];
 	readonly hold?: string;
 	askForChange?(says: string): Promise<boolean>;
 	readonly version?: string;
+	readonly newer?: string;
 	seeNewer?(): void;
 	answering?(begun: boolean): void;
 }
@@ -145,6 +153,7 @@ export interface MadeLetters {
 	readonly more: boolean;
 	readonly problem?: string;
 	answerAt(sessionId: string): string;
+	answer(letter: Letter, yes: boolean): Promise<string | undefined>;
 }
 
 export interface ResultCard {

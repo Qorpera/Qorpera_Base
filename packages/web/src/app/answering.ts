@@ -23,7 +23,10 @@ export class Answering {
 		return [...this.#kept.values()].some((kept) => kept.version === version);
 	}
 
-	shown(asks: readonly { readonly version: string; readonly ask: AskedYes }[]): AskedYes[] {
+	shown(
+		asks: readonly { readonly version: string; readonly ask: AskedYes }[],
+		left: { says(key: string): string; seen?(key: string): void } = { says: () => t("It no longer waits.") },
+	): AskedYes[] {
 		const here = new Set(asks.map(({ ask }) => ask.key));
 		const gone = [...this.#kept].filter(([key]) => !here.has(key) && this.#begun.has(key));
 		for (const key of [...this.#kept.keys()]) if (!here.has(key) && !this.#begun.has(key)) this.#forget(key);
@@ -31,7 +34,7 @@ export class Answering {
 			...asks.map(({ version, ask }) => this.#one(version, ask)),
 			...gone.map(([key, { ask }]) => {
 				this.#newer.add(key);
-				return this.#held(ask, { busy: false });
+				return { ...this.#held(ask, { busy: false }, () => left.seen?.(key)), newer: left.says(key) };
 			}),
 		];
 	}
@@ -58,7 +61,7 @@ export class Answering {
 		};
 	}
 
-	#held(ask: AskedYes, now: Pick<AskedYes, "busy" | "problem">): AskedYes {
+	#held(ask: AskedYes, now: Pick<AskedYes, "busy" | "problem">, seen?: () => void): AskedYes {
 		const { problem: _problem, ...rest } = ask;
 		const { version } = this.#kept.get(ask.key)!;
 		return {
@@ -67,6 +70,8 @@ export class Answering {
 			version,
 			seeNewer: () => {
 				this.#forget(ask.key);
+				if (seen) this.#begun.delete(ask.key);
+				seen?.();
 				this.#changed();
 			},
 			answering: (begun) => this.#answering(ask.key, begun),

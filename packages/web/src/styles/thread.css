@@ -91,6 +91,7 @@
 .thread-yes-pick { justify-self: start; margin-top: 7px; }
 .thread-yes-wishes { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
 .thread-yes-wishes li { display: grid; gap: 1px; padding-left: 11px; border-left: 2px solid var(--border-strong); font-size: 13.5px; line-height: 19px; }
+.thread-yes-wishes .btn, .thread-yes-wish .btn { justify-self: start; margin-top: 5px; }
 .thread-yes-wishes strong { font-weight: 600; }
 .thread-yes-wishes span { color: var(--text-muted); }
 .thread-yes-wishes span.is-good { color: var(--success, #00795a); }
@@ -122,6 +123,11 @@
 :root[data-theme="dark"] .letter.is-waits summary > small { color: #f0b93a; }
 .letter-body { display: grid; gap: 9px; justify-items: start; padding: 2px 0 14px; }
 .letter-text { max-width: 62ch; white-space: pre-wrap; font-size: 13.5px; line-height: 20px; overflow-wrap: anywhere; }
+.letter-answers { display: grid; gap: 7px; }
+.letter-acts { display: flex; flex-wrap: wrap; gap: 7px; }
+.letter-answers p { color: var(--text-muted); font-size: 13px; line-height: 18px; }
+.thread-settings-end { display: grid; justify-items: start; gap: 7px; margin-top: 22px; padding-top: 14px; border-top: 1px solid var(--border); }
+.thread-settings-end p { color: var(--text-muted); font-size: 13px; line-height: 18px; }
 .letter-cc, .letter-none { color: var(--text-muted); font-size: 12.5px; }
 .letter-answer { display: grid; gap: 3px; width: 100%; padding: 10px 13px; border: 1px solid var(--border); border-radius: 11px; background: var(--bg); }
 .letter-answer strong { font-size: 13px; font-weight: 620; }
@@ -231,6 +237,8 @@
 .thread-sentence .thread-result { margin-top: 4px; color: var(--text); font-weight: 560; }
 .thread-page-nothing { color: var(--text-muted); font-size: 13.5px; }
 
+.page.thing-page { position: relative; }
+.thing-page .surface-address-sheet { font-family: inherit; font-size: 14.5px; }
 .thing-page-head { border-bottom: 1px solid var(--border); }
 .thing-page-head h1 { font-size: 18px; }
 .thing-page-head .thread-page-state { flex: 0 0 auto; }

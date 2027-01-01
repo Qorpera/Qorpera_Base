@@ -21,8 +21,6 @@ export const COMPANY_HOME: Record<string, string> = {
 	"{count} of {places} at work": "{count} af {places} på arbejde",
 	"room for {places}": "plads til {places}",
 	"no room right now": "ingen plads lige nu",
-	"1 plan": "1 abonnement",
-	"{count} plans": "{count} abonnementer",
 
 	"A session": "En session",
 	"Puts finished work together": "Samler færdigt arbejde",
@@ -199,8 +197,8 @@ export const COMPANY_HOME: Record<string, string> = {
 	"As far as Qorpera can see, nothing changed for anybody outside the company.":
 		"Så vidt Qorpera kan se, har intet ændret sig for nogen uden for virksomheden.",
 	"Start with {agent} or pick a conversation in the rail.": "Start med {agent}, eller vælg en samtale i sidepanelet.",
-	"Not seen here: what is done on a company machine, with commands or on its screen, unless a member approved it or its review found that it reaches out, and what a live app's own server sends.":
-		"Det, en agent gør på maskinen med kommandoer eller på skærmen, står her kun, når et medlem har godkendt det, eller når tjekket fandt, at det nåede ud af virksomheden. Det, en live apps egen server sender, står her heller ikke.",
+	"Everything from the company's own addresses stands here. What went out from a connected mailbox has its text there. What an agent does on a website or with a command stands here only when one of you said yes to it or its check found that it reaches outside. What an app sends by itself does not stand here.":
+		"Alt fra virksomhedens egne adresser står her. Fra en tilknyttet postkasse står teksten i den. Det, en agent gør på en hjemmeside eller med en kommando, står her kun, når en af jer har sagt ja, eller tjekket fandt, at det når ud. Det, en app selv sender, står ikke her.",
 	"In members' private talks": "I medlemmers private samtaler",
 	"1 thing done there": "1 ting gjort der",
 	"{count} things done there": "{count} ting gjort der",

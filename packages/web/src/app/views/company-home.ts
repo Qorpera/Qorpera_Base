@@ -1,10 +1,12 @@
+import { connectionLost, describeError } from "../../cloud/client.ts";
 import type { CompanySessionsView, CompanyThing, CompanyWentLive } from "../../cloud/company-sessions.ts";
-import type { Letters } from "../../cloud/letters.ts";
+import type { Letter, Letters } from "../../cloud/letters.ts";
 import { button, fmtTime, h, icon, notice } from "../../ui/dom.ts";
 import { matchesKey } from "../../ui/keys.ts";
 import { isPhoneLayout } from "../../ui/layout.ts";
 import { presentationLocale, t } from "../../ui/preferences.ts";
 import type { CompanyController } from "../company.ts";
+import { needsModelAccount } from "../company.ts";
 import { companySessionsOf } from "../company-sessions.ts";
 import {
 	atWorkWords,
@@ -21,6 +23,8 @@ import {
 	wentLiveLine,
 	whenWords,
 } from "../company-words.ts";
+import { everybodyOf } from "../everybody.ts";
+import { isOwnName } from "../own-name.ts";
 import { navigate, sessionHash, siteHash, surfaceHash, thingHash } from "../router.ts";
 import { surfaceLookOf } from "../surface-kinds.ts";
 import { surfaceBySlug, surfacesOf } from "../surfaces-store.ts";
@@ -28,6 +32,7 @@ import { threadsOf, threadsOn } from "../threads.ts";
 import { LetterList } from "./letters.ts";
 import { OldList } from "./old-list.ts";
 import { companyNames, openTarget, SessionList, sessionFigure } from "./session-list.ts";
+import { TellAll, tellAllPress } from "./tell-all.ts";
 import { threadRows } from "./thread-list.ts";
 
 const SHOWN_AT_FIRST = 12;
@@ -44,6 +49,7 @@ export interface CompanyHomeHost {
 	openLogins(): void;
 	turnCheckInOn(): void;
 	letters(hours: number, signal: AbortSignal): Promise<Letters>;
+	answerLetter(letter: Letter, yes: boolean): Promise<string | undefined>;
 	newInterface?: () => void;
 }
 
@@ -114,6 +120,11 @@ export class CompanyHome {
 	readonly #mailsLabel = h("summary");
 	readonly #mailsNote = h("p", { role: "status", hidden: true });
 	readonly #letters = new LetterList();
+	readonly #told = new TellAll(
+		(name) => isOwnName(this.#company, name),
+		async (wordId) => await everybodyOf(this.#company)?.takeBack(wordId),
+	);
+	readonly #tellAll = tellAllPress(() => void this.#tellEverybody());
 	#mailsSent = 0;
 	#lettersFor = "";
 	readonly #input: HTMLTextAreaElement;
@@ -181,6 +192,8 @@ export class CompanyHome {
 					this.#sendButton,
 				),
 				this.#problem,
+				this.#tellAll,
+				this.#told.el,
 				this.#chips,
 			),
 			sessions: h("div", { class: "company-home-sessions" }, this.#sessions.el),
@@ -263,6 +276,9 @@ export class CompanyHome {
 		this.#old.update(view?.needs.filter((need) => hasWaitedLong(need, now)) ?? [], writable);
 		if (view && wantsOld.delete(this.#company)) queueMicrotask(() => this.openOld());
 		this.#drawChips(view, writable);
+		const everybody = everybodyOf(this.#company)?.state.view;
+		this.#tellAll.hidden = everybody?.maySay !== true || !writable;
+		this.#told.update(everybody, now);
 		this.#arrange(isPhoneLayout());
 		if (this.#phone) {
 			const threads = threadsOf(this.#company)?.state.view;
@@ -368,6 +384,7 @@ export class CompanyHome {
 			this.#letters.update(letters, Date.now(), {
 				by: true,
 				answerAt: (sessionId) => sessionHash(this.#company.profile.profileId, sessionId),
+				answer: (letter, yes) => this.#host.answerLetter(letter, yes),
 			});
 			const elsewhere = Math.max(0, this.#mailsSent - went);
 			this.#tellMails(
@@ -448,7 +465,7 @@ export class CompanyHome {
 						"p",
 						null,
 						t(
-							"Not seen here: what is done on a company machine, with commands or on its screen, unless a member approved it or its review found that it reaches out, and what a live app's own server sends.",
+							"Everything from the company's own addresses stands here. What went out from a connected mailbox has its text there. What an agent does on a website or with a command stands here only when one of you said yes to it or its check found that it reaches outside. What an app sends by itself does not stand here.",
 						),
 					),
 				),
@@ -491,7 +508,7 @@ export class CompanyHome {
 	#wentLive(live: CompanyWentLive, now: number): HTMLElement {
 		const profileId = this.#company.profile.profileId;
 		const href = live.surfaceSlug
-			? surfaceHash(profileId, live.surfaceSlug)
+			? (threadsOn(this.#company) ? thingHash : surfaceHash)(profileId, live.surfaceSlug)
 			: live.siteSlug
 				? siteHash(profileId, live.siteSlug)
 				: undefined;
@@ -541,6 +558,33 @@ export class CompanyHome {
 		this.#sendButton.disabled = this.#sending || !this.#input.value.trim();
 	}
 
+	async #tellEverybody(): Promise<void> {
+		const says = this.#input.value.trim();
+		if (!says) {
+			this.#input.placeholder = t("What should everybody know?");
+			this.#input.focus();
+			return;
+		}
+		const everybody = everybodyOf(this.#company);
+		if (this.#sending || !everybody) return;
+		this.#sending = true;
+		this.#tellAll.disabled = true;
+		this.#problem.replaceChildren();
+		try {
+			const problem = await everybody.say(says);
+			if (this.#lifetime.signal.aborted) return;
+			if (problem) this.#problem.replaceChildren(notice("danger", problem));
+			else {
+				this.#input.value = "";
+				this.update();
+			}
+		} finally {
+			this.#sending = false;
+			this.#tellAll.disabled = false;
+			this.#syncAsk();
+		}
+	}
+
 	async #send(): Promise<void> {
 		const text = this.#input.value.trim();
 		if (!text || this.#sending) return;
@@ -556,7 +600,12 @@ export class CompanyHome {
 		} catch (error) {
 			if (this.#lifetime.signal.aborted) return;
 			this.#problem.replaceChildren(
-				notice("danger", error instanceof Error ? error.message : t("The message could not be sent.")),
+				notice(
+					"danger",
+					needsModelAccount(error) || connectionLost(error)
+						? describeError(error)
+						: t("Your message was not sent. It still stands here. Try again shortly."),
+				),
 			);
 		} finally {
 			this.#sending = false;

@@ -552,7 +552,7 @@ export const SURFACES: Record<string, string> = {
 	"Go live": "Gå live",
 	"Going live…": "Går live…",
 	"It can go live once its first version is ready.": "Den kan gå live, når dens første version er klar.",
-	"Make it not live": "Slå live fra",
+	"Make it not live": "Tag den af nettet",
 	"No longer points here": "Peger ikke hertil længere",
 	"Use your own domain": "Brug dit eget domæne",
 	"A site can have five domains at most.": "En hjemmeside kan højst have fem domæner.",
@@ -570,8 +570,8 @@ export const SURFACES: Record<string, string> = {
 	"Static sites on Qorpera's default address cannot include sign-in or password fields. Connect a verified custom domain or deploy as a server app first.":
 		"Statiske sider på Qorperas standardadresse må ikke have login- eller adgangskodefelter. Tilknyt et bekræftet eget domæne eller udgiv som en server-app først.",
 	"The site is still live. Try again.": "Hjemmesiden er stadig live. Prøv igen.",
-	"Where the site lives": "Hvor hjemmesiden bor",
-	"Where the site lives could not be read just now.": "Det kunne ikke læses lige nu, hvor hjemmesiden bor.",
+	"Where the site lives": "Hjemmesidens adresse",
+	"Where the site lives could not be read just now.": "Adressen kunne ikke læses lige nu.",
 	"Edit address": "Rediger adresse",
 	"Site address": "Hjemmesideadresse",
 	Available: "Tilgængelig",
@@ -935,7 +935,7 @@ export const SURFACES: Record<string, string> = {
 		"Dette kasserer sporet og fjerner dets uflettede ændringer.",
 	"Back to workbench": "Tilbage til arbejdsbordet",
 	"{count} combined tracks": "{count} kombinerede spor",
-	"Auto-publish on ship": "Udgiv automatisk ved levering",
+	"Goes live as soon as you have said yes": "Går live, så snart du har sagt ja",
 	"Available company databases": "Tilgængelige virksomhedsdatabaser",
 	"No company databases exist yet. Ask your Co-Founder to create one before linking it here.":
 		"Der findes ingen virksomhedsdatabaser endnu. Bed din medstifter om at oprette en, før du forbinder den her.",

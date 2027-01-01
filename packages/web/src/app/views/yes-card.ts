@@ -1,3 +1,4 @@
+import { THREAD_LIMITS } from "@qorpera/contracts";
 import { button, h, icon } from "../../ui/dom.ts";
 import { t } from "../../ui/preferences.ts";
 import type { AskedYes, CardSide } from "../thread.ts";
@@ -26,6 +27,7 @@ export class YesCard {
 	#side: Side = "next";
 	#whole = false;
 	#writing: "no" | "change" | undefined;
+	#tooLong = 0;
 	#pressed = false;
 	#told = false;
 	#version: string | undefined;
@@ -273,7 +275,8 @@ export class YesCard {
 	}
 
 	#drawRest(ask: AskedYes): void {
-		const { tried, receipt, may, problem, way, changes, asked, since, wishes, hold, seeNewer } = ask;
+		const { tried, receipt, may, problem, way, changes, asked, since, wishes, behind, stillOpen, hold, seeNewer } =
+			ask;
 		const busy = ask.busy || seeNewer !== undefined;
 		const without = this.#picks(ask) ? changes.filter((change) => this.#notGood.has(change.title)) : [];
 		const key = [
@@ -285,19 +288,22 @@ export class YesCard {
 			problem,
 			way,
 			this.#writing,
+			this.#tooLong,
 			without,
 			asked,
 			since,
 			wishes,
+			behind,
+			stillOpen,
 			hold,
 			changes,
 		];
-		this.#draw(this.#rest, [...key, Boolean(ask.askForChange), Boolean(seeNewer)], () => [
+		this.#draw(this.#rest, [...key, Boolean(ask.askForChange), Boolean(seeNewer), ask.newer], () => [
 			seeNewer
 				? h(
 						"div",
 						{ class: "thread-yes-newer", role: "status" },
-						h("strong", null, t("Something newer has come.")),
+						h("strong", null, ask.newer ?? t("Something newer has come.")),
 						button(t("See it"), seeNewer, { primary: true, small: true }),
 					)
 				: null,
@@ -306,11 +312,18 @@ export class YesCard {
 				? h(
 						"ul",
 						{ class: "thread-yes-wishes" },
-						wishes.map(({ wish, answer, good }) =>
-							h("li", null, h("strong", null, wish), h("span", { class: good ? "is-good" : "" }, answer)),
+						wishes.map(({ wish, answer, good, withdraw }) =>
+							h(
+								"li",
+								null,
+								h("strong", null, wish),
+								h("span", { class: good ? "is-good" : "" }, answer),
+								withdraw ? surePress({ ...withdraw, busy: withdraw.busy || busy }, { small: true }) : null,
+							),
 						),
 					)
 				: null,
+			behind && !receipt ? h("p", { class: "thread-yes-may" }, behind) : null,
 			tried
 				? h(
 						"div",
@@ -323,7 +336,10 @@ export class YesCard {
 				? h(
 						"div",
 						{ class: "thread-yes-wish", role: "status" },
-						h("strong", null, asked),
+						...asked.flatMap(({ wish, withdraw }) => [
+							h("strong", null, wish),
+							withdraw ? surePress({ ...withdraw, busy: withdraw.busy || busy }, { small: true }) : null,
+						]),
 						h("p", null, t("The new version is on its way. What you see here is the old one.")),
 					)
 				: null,
@@ -338,6 +354,7 @@ export class YesCard {
 							: without.length
 								? this.#without({ ...ask, busy }, without)
 								: this.#acts({ ...ask, busy }),
+			...(receipt ? (stillOpen ?? []) : []).map((words) => h("p", { class: "thread-yes-may" }, words)),
 			problem ? h("p", { class: "thread-yes-problem", role: "alert" }, problem) : null,
 			problem && way ? h("a", { class: "thread-yes-way", href: way.href }, way.label) : null,
 		]);
@@ -441,15 +458,33 @@ export class YesCard {
 						this.#why.focus();
 						return;
 					}
+					this.#tooLong = says.length > THREAD_LIMITS.wishChars ? says.length : 0;
+					if (this.#tooLong) {
+						this.#again();
+						return;
+					}
 					void this.#ask?.askForChange?.(says).then((went) => {
 						if (!went) return;
 						this.#why.value = "";
 						this.#write(undefined);
+						requestAnimationFrame(() =>
+							this.#rest.querySelector(".thread-yes-wish")?.scrollIntoView({ block: "center" }),
+						);
 					});
 				},
 			},
 			h("span", { class: "thread-no-label" }, label),
 			this.#why,
+			this.#tooLong
+				? h(
+						"p",
+						{ class: "thread-yes-problem", role: "alert" },
+						t("It can be at most {count} characters, and this is {long}.", {
+							count: THREAD_LIMITS.wishChars,
+							long: this.#tooLong,
+						}),
+					)
+				: null,
 			h(
 				"div",
 				{ class: "thread-yes-acts" },

@@ -43,8 +43,8 @@ export const THREADS: Readonly<Record<string, string>> = {
 	"That is not so.": "Det passer ikke.",
 	"This part is not so: {part}": "Denne del passer ikke: {part}",
 	"Nobody else has looked yet.": "Ingen andre har set efter endnu.",
-	"Finished for {thing}: {title}": "Færdig til {thing}: {title}",
-	"Finished: {title}": "Færdig: {title}",
+	"Finished for {thing}: {title}": "Klar i {thing}: {title}",
+	"Finished: {title}": "Klar: {title}",
 	"Did not pass the check: {title}": "Kom ikke gennem tjekket: {title}",
 	"1 thing waits for you": "1 ting venter på dig",
 	"{count} things wait for you": "{count} ting venter på dig",
@@ -210,7 +210,6 @@ export const THREADS: Readonly<Record<string, string>> = {
 		"Siden bliver bygget og kommer frem her, når den er klar.",
 	"There is no picture of this version yet. It is still being built.":
 		"Der er ikke noget billede af den her version endnu. Den bliver stadig bygget.",
-	"You asked {time}: “{words}”": "Du bad om {time}: »{words}«",
 	"Put the old one live anyway": "Sæt den gamle live alligevel",
 	"Use the old one anyway": "Brug den gamle alligevel",
 	"New version {time}, after you asked: “{words}”": "Ny version {time}, efter du bad om: »{words}«",
@@ -289,7 +288,96 @@ export const THREADS: Readonly<Record<string, string>> = {
 	"The agent says: {did} Nobody has looked whether it is so.":
 		"Agenten siger: {did} Ingen har set efter, om det passer.",
 	"Nobody has looked whether it is so.": "Ingen har set efter, om det er gjort.",
+	"Three times in a row its work moved nothing.": "Tre gange i træk rykkede dens arbejde ingenting.",
+	"It only found out what is not so, and nobody took any of it up.":
+		"Den fandt kun ud af, hvad der ikke passer, og ingen brugte det til noget.",
+	"Its work broke off five times in a row.": "Dens arbejde brød af fem gange i træk.",
+	"It says that its goal is reached.": "Den siger, at målet er nået.",
+	"It says that its goal is not the right one.": "Den siger, at målet ikke er det rigtige.",
+	"It says that it is stuck.": "Den siger, at den sidder fast.",
+	"Qorpera was restarted in the middle of its work several times. It goes on by itself.":
+		"Qorpera blev genstartet midt i dens arbejde flere gange. Den fortsætter af sig selv.",
+	"It no longer waits.": "Den venter ikke længere.",
+	"Somebody has answered meanwhile: yes, {time}.": "Nogen har svaret imens: ja, {time}.",
+	"Somebody has answered meanwhile: no, {time}.": "Nogen har svaret imens: nej, {time}.",
+	"{name} answered meanwhile: yes, {time}.": "{name} har svaret imens: ja, {time}.",
+	"you said yes {time}": "du sagde ja {time}",
+	"you said yes to {count} of them": "du sagde ja til {count} af dem",
+	"you said yes to {count} of them, last {time}": "du sagde ja til {count} af dem, sidst {time}",
+	"When it ends, it works no more. What it has made stays.":
+		"Når den slutter, arbejder den ikke mere. Det, den har lavet, bliver.",
+	"Claude plans": "Claude-abonnementer",
+	"Change them": "Ret dem",
+	"Reading how much is used.": "Ser efter, hvor meget der er brugt.",
+	"No Claude plan is connected yet.": "Der er ikke tilsluttet noget Claude-abonnement endnu.",
+	"The plans could not be read just now. Try again shortly.":
+		"Abonnementerne kunne ikke læses lige nu. Prøv igen om lidt.",
+	"A Claude plan": "Et Claude-abonnement",
+	"It is signed out. Sign in again for agents to use it.":
+		"Det er logget ud. Log ind igen, så agenterne kan bruge det.",
+	"It is used up.": "Det er brugt op.",
+	"It starts afresh {time}.": "Det starter forfra {time}.",
+	"How much is used is not known yet.": "Det vides ikke endnu, hvor meget der er brugt.",
+	"{percent}% of this week is used.": "{percent} % af ugens forbrug er brugt.",
+	"1 Claude plan": "1 Claude-abonnement",
+	"{count} Claude plans": "{count} Claude-abonnementer",
+	"Tell everybody": "Sig det til alle",
+	"What should everybody know?": "Hvad skal alle vide?",
+	"Nobody has been told. Your words still stand here. Try again shortly.":
+		"Ingen har fået det at vide. Dine ord står her stadig. Prøv igen om lidt.",
+	"You told everybody {time}: “{words}”": "Du sagde til alle {time}: »{words}«",
+	"All {count} have heard it": "Alle {count} har hørt det",
+	"Heard by {heard} of {count}": "Hørt af {heard} af {count}",
+	"Your message was not sent. It still stands here. Try again shortly.":
+		"Din besked blev ikke sendt. Den står her stadig. Prøv igen om lidt.",
+	"Yes, send it": "Ja, send det",
+	"Your answer is being sent.": "Dit svar bliver sendt.",
+	"You said yes. It is sent now.": "Du sagde ja. Det bliver sendt nu.",
+	"You said no. It is not sent.": "Du sagde nej. Det bliver ikke sendt.",
+	"Open its card": "Åbn kortet",
+	"It can not be answered here just now. Open its card instead.":
+		"Det kan ikke besvares her lige nu. Åbn kortet i stedet.",
+	"The answer did not go through. Try again shortly.": "Svaret kom ikke igennem. Prøv igen om lidt.",
+	"{name} told everybody {time}: “{words}”": "{name} sagde til alle {time}: »{words}«",
+	"No agent works here now.": "Der arbejder ingen agent her nu.",
+	"It was taken back {time}. {count} have been told that.":
+		"Det blev taget tilbage {time}. {count} har fået det at vide.",
+	"It stands until somebody takes it back. Each agent hears it when it works next.":
+		"Det gælder, til nogen tager det tilbage. Hver agent hører det, næste gang den arbejder.",
+	"It no longer holds": "Det gælder ikke længere",
+	"Tell everybody that it no longer holds?": "Sig til alle, at det ikke gælder længere?",
+	"It can be at most {count} characters, and this is {long}.": "Det må højst være {count} tegn, og det her er {long}.",
+	"It still stands. Try again shortly.": "Det gælder stadig. Prøv igen om lidt.",
+	"They have been told that already, and it still stands.": "Det har de fået at vide, og det gælder stadig.",
+	"Twelve things stand already. Take one of them back first.":
+		"Der gælder allerede tolv ting. Tag en af dem tilbage først.",
+	"Only an owner, an admin or the one whose Claude plan pays for the agents can tell all of them something.":
+		"Kun en ejer, en administrator eller den, hvis Claude-abonnement betaler for agenterne, kan sige noget til dem alle.",
+	"Nobody has heard it yet": "Ingen har hørt det endnu",
+	"Take the wish back": "Tag ønsket tilbage",
+	"Take back what you asked for?": "Tag det tilbage, du bad om?",
+	"Not in this version yet: “{words}”": "Ikke med i den her version endnu: »{words}«",
+	"Nobody has looked at 1 more wish yet.": "1 ønske til har ingen set på endnu.",
+	"Nobody has looked at {count} more wishes yet.": "{count} ønsker til har ingen set på endnu.",
+	"Still open, for a later version: “{words}”": "Gælder stadig, til en senere version: »{words}«",
+	"{name} took a wish back": "{name} tog et ønske tilbage",
+	"{name} took this back: “{words}”": "{name} tog det her tilbage: »{words}«",
+	"It no longer holds for anybody: “{words}”": "Det gælder ikke længere for nogen: »{words}«",
+	"{name} has left the company, so it no longer holds.":
+		"{name} er ikke i virksomheden længere, så det gælder ikke mere.",
+	"The version that answered it has had its yes or no already.":
+		"Den version, der svarede på det, har allerede fået sit ja eller nej.",
+	"you said yes to 1 of them {time}": "du sagde ja til 1 af dem {time}",
+	"1 waits for your yes": "1 venter på dit ja",
+	"{count} wait for your yes": "{count} venter på dit ja",
+	"A word to everybody no longer holds": "Noget, der blev sagt til alle, gælder ikke længere",
 	"It takes about {count} minutes, because the website is built first. Take it back for everybody?":
 		"Det tager cirka {count} minutter, fordi siden skal bygges først. Tag det tilbage for alle?",
+	"Hidden copy to {names}": "Skjult kopi til {names}",
+	"The letter is longer than what stands here. Read all of it before you answer.":
+		"Brevet er længere end det, der står her. Læs det hele, før du svarer.",
+	"The letter is longer than what stands here.": "Brevet er længere end det, der står her.",
+	"The answer is longer than what stands here. All of it stands in the mailbox.":
+		"Svaret er længere end det, der står her. Hele svaret ligger i postkassen.",
 	"What has been saved meanwhile does not come back. {asks}": "Det, der er gemt imens, kommer ikke tilbage. {asks}",
 };

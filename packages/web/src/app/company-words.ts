@@ -383,6 +383,7 @@ const FACTS_SHOWN = 3;
 export function dayWords(
 	day: CompanyDay,
 	names: CompanyNames,
+	now = Date.now(),
 ): {
 	readonly title: string;
 	readonly facts: readonly DayFact[];
@@ -408,7 +409,12 @@ export function dayWords(
 	if (live.length) {
 		const changes = live.reduce((sum, item) => sum + item.changes, 0);
 		const without = live.reduce((sum, item) => sum + item.withoutYes, 0);
-		const yesBy = live.every((item) => item.yesBy === names.me);
+		const yours = live.reduce((sum, item) => sum + (item.yours ?? (item.yesBy === names.me ? item.changes : 0)), 0);
+		const at = live
+			.flatMap((item) => (item.yoursAt ? [item.yoursAt] : []))
+			.sort()
+			.at(-1);
+		const time = at ? clockWords(at, now) : "";
 		facts.push({
 			label: t("Went live"),
 			value: titles(live),
@@ -418,9 +424,18 @@ export function dayWords(
 					? without === changes
 						? t("without a yes")
 						: t("{count} without a yes", { count: without })
-					: yesBy
-						? t("you said yes")
-						: "",
+					: "",
+				yours === 0
+					? ""
+					: yours === changes
+						? time
+							? t("you said yes {time}", { time })
+							: t("you said yes")
+						: time
+							? yours === 1
+								? t("you said yes to 1 of them {time}", { time })
+								: t("you said yes to {count} of them, last {time}", { count: yours, time })
+							: t("you said yes to {count} of them", { count: yours }),
 			]
 				.filter(Boolean)
 				.join(", "),
@@ -468,10 +483,23 @@ export function dayWords(
 					? t("1 thing done there")
 					: t("{count} things done there", { count: day.privateActs }),
 		});
-	if (day.mailsSent > 0)
+	if (day.mailsSent > 0 || day.mailsWait > 0)
 		facts.push({
 			label: t("Emails"),
-			value: day.mailsSent === 1 ? t("1 went out") : t("{count} went out", { count: day.mailsSent }),
+			value: [
+				day.mailsSent === 0
+					? ""
+					: day.mailsSent === 1
+						? t("1 went out")
+						: t("{count} went out", { count: day.mailsSent }),
+				day.mailsWait === 0
+					? ""
+					: day.mailsWait === 1
+						? t("1 waits for your yes")
+						: t("{count} wait for your yes", { count: day.mailsWait }),
+			]
+				.filter(Boolean)
+				.join(" · "),
 			letters: true,
 		});
 	return {

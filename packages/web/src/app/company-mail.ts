@@ -906,8 +906,8 @@ export class CompanyMail {
 		sessionId: string,
 		reviewId: string,
 		answer: ActionReviewAnswer,
-	): Promise<void> {
-		if (this.#state?.answers[reviewId]?.pending) return;
+	): Promise<MailAnswer | undefined> {
+		if (this.#state?.answers[reviewId]?.pending) return undefined;
 		const set = (given: MailAnswer) =>
 			this.#set((state) => ({ ...state, answers: { ...state.answers, [reviewId]: given } }));
 		set({ pending: true });
@@ -916,13 +916,14 @@ export class CompanyMail {
 			await this.#company.answerActionReview(sessionId, reviewId, answer);
 		} catch (error) {
 			const said = this.#company.conversation(sessionId, false).get().interactionError;
-			set({
+			const failed: MailAnswer = {
 				pending: false,
 				error: said ?? describeError(error),
 				...(needsModelAccount(error) ? { needsAccount: true } : {}),
-			});
+			};
+			set(failed);
 			if (thread) void this.#readThread(thread);
-			return;
+			return failed;
 		}
 		set({ pending: false, answered: answer });
 		await Promise.all([
@@ -932,6 +933,7 @@ export class CompanyMail {
 				this.#refreshKey(`list:${key}`, () => this.#readFirst(key, request)),
 			),
 		]);
+		return { pending: false, answered: answer };
 	}
 
 	async send(request: MailMemberSend): Promise<MailMemberSent> {

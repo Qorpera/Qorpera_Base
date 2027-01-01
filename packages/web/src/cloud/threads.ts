@@ -6,6 +6,7 @@ import {
 	THREAD_NOW,
 	THREAD_STATES,
 	THREAD_WISH_ANSWERS,
+	THREAD_WISH_STANDS,
 	type ThreadChange,
 	type ThreadEntry,
 	type ThreadHandIn,
@@ -15,7 +16,7 @@ import {
 	type ThreadSummary,
 } from "@qorpera/contracts";
 import type { Cloud } from "./client.ts";
-import { each, known, maybe, text, time, words, yes } from "./company-sessions.ts";
+import { each, known, maybe, maybeUuid, text, time, words, yes } from "./company-sessions.ts";
 import { boundedInteger, CloudShapeError, cloudRecord, cloudUuid, oneOf, timestamp } from "./parse.ts";
 import { parseTakeBack, parseTakesBack } from "./take-back.ts";
 
@@ -49,6 +50,7 @@ export function parseThread(value: unknown): ThreadSummary {
 		now: oneOf(input.now, THREAD_NOW, "thread now"),
 		nowWhy: text(input.nowWhy, "thread now"),
 		whyCode: text(input.whyCode ?? null, "thread now"),
+		whyOwn: text(input.whyOwn ?? null, "thread now"),
 		waits: each(input.waits ?? [], "thread waits", (item) => {
 			const wait = cloudRecord(item, "thread waits");
 			return {
@@ -95,6 +97,11 @@ export function parseThreadEntry(value: unknown): ThreadEntry {
 		from: parseSpeaker(input.from),
 		says: spoken(input.says),
 		handInId: maybe(input.handInId, (item) => cloudUuid(item, "thread entry")),
+		withdraws: maybe(input.withdraws ?? null, (item) => count(item, "thread entry")),
+		standing: maybe(input.standing ?? null, (item) => {
+			const standing = cloudRecord(item, "thread entry");
+			return { wordId: cloudUuid(standing.wordId, "thread entry"), over: yes(standing.over, "thread entry") };
+		}),
 		question: maybe(input.question, (item) => {
 			const question = cloudRecord(item, "thread question");
 			return {
@@ -155,6 +162,14 @@ function parseHandIn(value: unknown): ThreadHandIn {
 		mayDecide: yes(input.mayDecide, "thread result"),
 		takeBack: parseTakeBack(input.takeBack),
 		takesBack: parseTakesBack(input.takesBack),
+		answered: maybe(input.answered ?? null, (item) => {
+			const answered = cloudRecord(item, "thread answer");
+			return {
+				yes: yes(answered.yes, "thread answer"),
+				byUserId: maybeUuid(answered.byUserId, "thread answer"),
+				at: timestamp(answered.at, "thread answer"),
+			};
+		}),
 		wishes: each(input.wishes ?? [], "thread wish", (item) => {
 			const wish = cloudRecord(item, "thread wish");
 			return {
@@ -166,6 +181,8 @@ function parseHandIn(value: unknown): ThreadHandIn {
 				did: text(wish.did, "thread wish"),
 				met: known(wish.met, THREAD_WISH_ANSWERS) ?? null,
 				saw: text(wish.saw, "thread wish"),
+				stands: known(wish.stands, THREAD_WISH_STANDS) ?? "in",
+				mayWithdraw: wish.mayWithdraw === true,
 			};
 		}),
 		askedAt: timestamp(input.askedAt, "thread result"),
@@ -214,6 +231,7 @@ export interface ThreadsClient {
 		to: { readonly answers?: string; readonly handInId?: string },
 	): Promise<ThreadEntry>;
 	change(threadId: string, change: ThreadChange): Promise<ThreadSummary>;
+	withdraw(threadId: string, wish: number): Promise<ThreadEntry>;
 	ofThing(surfaceId: string, signal?: AbortSignal): Promise<readonly ThingThread[]>;
 	refuse(
 		handInId: string,
@@ -255,6 +273,8 @@ export function createWebThreads(cloud: Cloud, profileId: string): ThreadsClient
 			),
 		change: async (threadId, change) =>
 			parseThread(await cloud.rpc("qorpera_change_thread", { p_thread_id: threadId, p_change: change })),
+		withdraw: async (threadId, wish) =>
+			parseThreadEntry(await cloud.rpc("qorpera_withdraw_wish", { p_thread_id: threadId, p_wish: wish })),
 		refuse: async (handInId, shown, mayComeBack, why) => {
 			await cloud.rpc("qorpera_refuse_hand_in", {
 				p_hand_in_id: handInId,

@@ -147,6 +147,7 @@ describe("a figure being saved", () => {
 				invitations: 0,
 				route: { name: "company", profileId: profileA.profileId, section: "file" },
 				openSettings() {},
+				openPlans() {},
 				openFeedback() {},
 				openFriends() {},
 			});

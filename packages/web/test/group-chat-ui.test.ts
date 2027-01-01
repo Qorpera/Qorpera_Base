@@ -39,6 +39,7 @@ function setup(initial: HostedSession) {
 			auth,
 			invitations: 0,
 			openSettings: () => {},
+			openPlans: () => undefined,
 			openFeedback: () => {},
 			openFriends: () => {},
 		});

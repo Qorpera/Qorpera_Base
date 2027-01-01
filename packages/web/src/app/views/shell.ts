@@ -130,6 +130,7 @@ export interface ShellContext {
 	invitations: number;
 	accountAlerts?: number;
 	openSettings: (tab?: SettingsTab) => void;
+	openPlans: () => void;
 	openFeedback: () => void;
 	/** Friends, a window of its own beside the account (friends-window.ts). */
 	openFriends: () => void;
@@ -373,7 +374,8 @@ export function renderTopbar(
 	company: CompanyController | undefined,
 ): void {
 	const menu = company ? undefined : accountMenuElement(context);
-	const key = `${Boolean(company)}:${context.route.name === "hub"}:${Boolean(context.navigation)}:${Boolean(context.navigation?.open)}:${presentationLocale()}`;
+	const name = company?.profile.profileName ?? "";
+	const key = `${name}:${Boolean(company)}:${context.route.name === "hub"}:${Boolean(context.navigation)}:${Boolean(context.navigation?.open)}:${presentationLocale()}`;
 	const prev = topbarState.get(container);
 	const unchanged =
 		prev !== undefined &&
@@ -409,7 +411,7 @@ export function renderTopbar(
 				)
 			: null,
 		lead,
-		company ? null : h("span", { class: "spacer" }),
+		company ? h("span", { class: "topbar-name" }, name) : h("span", { class: "spacer" }),
 		menu ?? null,
 	);
 	topbarState.set(container, { key, toggle: context.navigation?.toggle, menu });
@@ -1476,9 +1478,7 @@ export function renderRail(container: HTMLElement, company: CompanyController, c
 	const surfaces = surfacesOf(company);
 	container.classList.toggle("has-surface-rail", surfaces !== undefined);
 	const sessionRail =
-		surfaces && !companySessionsOf(company)?.state.missing
-			? sessionRailFor(company, () => context.openSettings("ai-subscriptions"))
-			: undefined;
+		surfaces && !companySessionsOf(company)?.state.missing ? sessionRailFor(company, context.openPlans) : undefined;
 	let legacyDrawerData:
 		| {
 				readonly interfacesShown: readonly CompanyInterface[];

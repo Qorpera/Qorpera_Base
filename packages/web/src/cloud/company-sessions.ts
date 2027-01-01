@@ -105,6 +105,8 @@ export interface CompanyWentLive {
 	readonly changes: number;
 	readonly what: readonly string[];
 	readonly yesBy: string | null;
+	readonly yours: number | null;
+	readonly yoursAt: string | null;
 	readonly withoutYes: number;
 }
 
@@ -145,6 +147,7 @@ export interface CompanyDay {
 	readonly closed: readonly { readonly title: string; readonly at: string }[];
 	readonly undone: readonly CompanyUndone[];
 	readonly mailsSent: number;
+	readonly mailsWait: number;
 	readonly callsMade: number;
 	readonly serviceActs: number;
 	readonly browserRuns: number;
@@ -294,6 +297,8 @@ function parseWentLive(value: unknown): CompanyWentLive {
 		changes: boundedInteger(live.changes, "company went live", 0, MANY),
 		what: each(live.what, "company went live", (item) => words(item, "company went live")),
 		yesBy: maybeUuid(live.yesBy, "company went live"),
+		yours: maybe(live.yours ?? null, (count) => boundedInteger(count, "company went live", 0, MANY)),
+		yoursAt: time(live.yoursAt ?? null, "company went live"),
 		withoutYes: boundedInteger(live.withoutYes, "company went live", 0, MANY),
 	};
 }
@@ -381,6 +386,7 @@ export function parseCompanySessions(value: unknown): CompanySessionsView {
 				return { title: words(closed.title, "company day"), at: timestamp(closed.at, "company day") };
 			}),
 			mailsSent: boundedInteger(day.mailsSent, "company day", 0, MANY),
+			mailsWait: boundedInteger(day.mailsWait ?? 0, "company day", 0, MANY),
 			callsMade: boundedInteger(day.callsMade, "company day", 0, MANY),
 			serviceActs: boundedInteger(day.serviceActs, "company day", 0, MANY),
 			browserRuns: boundedInteger(day.browserRuns, "company day", 0, MANY),

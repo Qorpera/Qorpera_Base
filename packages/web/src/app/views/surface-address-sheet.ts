@@ -74,6 +74,7 @@ export interface SurfaceAutoPublishBinding {
 }
 
 export interface SurfaceAddressSetup {
+	readonly plain?: () => boolean;
 	readonly container: HTMLElement;
 	readonly canManage: () => boolean;
 	readonly changed: () => void;
@@ -87,6 +88,7 @@ export interface SurfaceAddressSetup {
 }
 
 export interface SurfaceAddressHost {
+	readonly plain?: () => boolean;
 	readonly store: SurfacesStore;
 	readonly siteHosting?: (surface: SurfaceSummary) => SurfaceSiteHosting | undefined;
 	readonly createCompanySecret?: (
@@ -100,8 +102,9 @@ export interface SurfaceAddressHost {
 export function surfaceAddressBindings(
 	host: SurfaceAddressHost,
 	getSurface: () => SurfaceSummary | undefined,
-): Pick<SurfaceAddressSetup, "codeSource" | "runtimeConfig" | "autoPublish"> {
+): Pick<SurfaceAddressSetup, "codeSource" | "runtimeConfig" | "autoPublish" | "plain"> {
 	return {
+		...(host.plain ? { plain: host.plain } : {}),
 		codeSource: () => {
 			const surface = getSurface();
 			if (!surface || surface.sourceKind !== "code_repo") return undefined;
@@ -1568,9 +1571,10 @@ export class SurfaceAddress {
 								: this.#quietLine(t(REFUSALS.PUBLIC_SITES_DISABLED!));
 		const autoPublish = manage ? this.#setup.autoPublish?.() : undefined;
 		const autoPublishRow = autoPublish ? this.#autoPublishRow(autoPublish) : null;
-		const source = manage ? this.#setup.codeSource?.() : undefined;
+		const plain = this.#setup.plain?.() === true;
+		const source = manage && !plain ? this.#setup.codeSource?.() : undefined;
 		const sourceRow = source ? this.#sourceRow(source) : null;
-		const runtime = this.#setup.runtimeConfig?.();
+		const runtime = plain ? undefined : this.#setup.runtimeConfig?.();
 		const runtimeRow = runtime ? this.#runtimeRow(runtime) : null;
 		const configRows = [autoPublishRow, sourceRow, runtimeRow].filter((item): item is HTMLElement => item !== null);
 		const head = h("div", { class: "surface-address-head" }, nameRow, under, this.#problemLine());
@@ -1619,7 +1623,7 @@ export class SurfaceAddress {
 				onclick: () => binding.toggle(),
 			},
 			icon("bolt"),
-			h("span", { class: "surface-address-row-label" }, t("Auto-publish on ship")),
+			h("span", { class: "surface-address-row-label" }, t("Goes live as soon as you have said yes")),
 			h(
 				"span",
 				{ class: "surface-address-row-end" },

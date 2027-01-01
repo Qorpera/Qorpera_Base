@@ -2835,6 +2835,20 @@ Five calls for signed-in members of the company; the shapes are `ThreadsPage`, `
   the detail `changed` when it does not wait any more or is not what was shown. `qorpera_discard_surface_session` refuses all of it.
 - The yes, publishing and taking back are the calls that exist, with the `sessionId` or `changeId` of the hand-in. A hand-in taken back or
   refused can be brought back with `qorpera_undo_surface_change`; it waits for a yes again, and is refused (`55000`) while newer work of the thread waits there.
+- `qorpera_say_to_threads(p_profile_id, p_client_id, p_says)` (`20261001524600`): one word of a person to every thread that lives, 1 to 600 characters. Who pays for the
+  company's own work now may say it, and its owners and admins (`maySay`); anybody else is `42501`, also who still pays for an old thread. It wakes no thread and stands until
+  `qorpera_take_back_standing_word(p_word_id)`, by those same and by the one who said it (`mayTakeBack` on each word). At most 12 stand at a time (`54000`), and what stands already is not
+  said again (`23505`). The same `p_client_id` answers the same.
+- `qorpera_read_standing_words(p_profile_id)`: `words` that stand, the newest last, and the last ten `takenBack`, the newest first. `heard` of `of` counts the threads that live now; for a word
+  that was taken back it counts who has heard that. `takenBack` is `{by, at, left}`: with `left` true nobody took it back, but `by`, who said it, has left the company.
+  In a thread each of its lines carries `standing: {wordId, over}`; `over` is true on the line that says it does not hold any more, so a page never reads that from the words.
+- `wishes` on a hand-in (`20261001524800`): what people wrote on the cards of that thing and nobody has decided yet, each with `by`, `says`, `at`, what the agent says of it (`done`, `did`) and
+  what a stranger saw (`met` is `met`, `not_met`, `unseen` or null where nobody has looked, and `saw` in their own words). `done` false: it was not done, and `did` says why. What is `not_met` comes
+  before nobody: the hand-in is `sent_back`. `stands` says where it is beside this version: `in`, a stranger looks at it in this one; `answered`, by an earlier version or by `did`; `behind`,
+  nobody has looked, because eight at most are looked at in one version, the oldest first; `after`, written after this version and not in it yet. A yes or a no closes `in` and `answered`;
+  `behind` and `after` stay open for the next version, so a page says so beside the yes.
+- `qorpera_withdraw_wish(p_thread_id, p_wish)`: whoever wrote it takes it back, where `mayWithdraw` is true. `p_wish` is its `wish`, and the answer is the line that says so, with
+  `withdraws`. The same again answers the same. `42501` for somebody else's, `55000` when a yes or a no has answered it. The agent reads the line in its next round and is not woken for it.
 - A page hears changes on the live topic `threads`. `qorpera_read_company_sessions` lists no hand-ins: a thread at work is one row, and so is a stranger.
 
 ### The company as its sessions (20261001523500_company_as_sessions)
@@ -3201,7 +3215,12 @@ On a plain website it needs only that nothing later touched the same files: a mi
 have handed something in for one thing, the latest first. The same migration adds three facts: `holds[]` on a hand-in (`{headSha, title, saw, at}`, everything one yes covers, the oldest first;
 `headSha` and `saw` are null where nobody tried it by itself, and only what has a `headSha` may be named to `qorpera_refuse_hand_in`), `waits[]` on a thread (`{handInId, title, before, since}`)
 and `threadId` on `made[]` of the company's read. `whyCode` on a thread names why it stands (`switched_off`, `company_paused`,
-`no_hours`, `not_payer`, `used_up`, `sign_in`, `no_plan`, `share_used`, `room_unknown`, `no_machine`, `could_not_start`, `nightly_copy` or `other`), and a thread that gives its goal back counts in `needsYou` for whoever pays for it.
+`no_hours`, `not_payer`, `used_up`, `sign_in`, `no_plan`, `share_used`, `room_unknown`, `no_machine`, `could_not_start`, `restarted`, `nightly_copy`, `back_empty`, `back_unheard`, `back_broke`, `back_reached`, `back_wrong`, `back_stuck` or `other`), and a thread that gives its goal back counts in `needsYou` for whoever pays for it.
+
+`20261001525500_the_front_page_says_who` adds `whyOwn` on a thread (the agent's own sentence beside a `back_` code), `answered` on a hand-in (`{yes, byUserId, at}`, null while it waits; `byUserId` is null for a no, whose
+sayer is not recorded), and on `day.live[]` of the company's read `yours` and `yoursAt`: how many of these changes the reader said yes to, and when the last one landed. `day.mailsWait` is how many letters
+this reader can say yes to, by the same condition as `answerIn`. `qorpera_read_letters` lists a waiting letter of the company however long it has waited, and with its whole text. `to`, `cc` and `bcc` stand apart.
+`cut` is true where a text is longer than what stands here; a page gives no yes to a letter with `cut`. On a session's page the title and the words of work that waits for a yes are never cut either.
 
 `qorpera_read_letters(p_profile_id uuid, p_thread_id uuid default null, p_hours integer default null)` → `{schema: "qorpera.letters/v1", letters[], more}` (`20261001524400_letters_can_be_opened`): what one
 thread sent, is sending or wants to send, or the whole company in the last 1 to 168 hours, the newest 100 first. Each letter is `{letterId, state: sent|sending|waits|failed, at, to[], cc[], subject, text, by, threadId,

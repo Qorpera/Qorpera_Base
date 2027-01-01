@@ -152,9 +152,9 @@ export class SessionRail {
 						: places !== null && working > places
 							? t("room for {places}", { places })
 							: plans === 1
-								? t("1 plan")
+								? t("1 Claude plan")
 								: plans > 1
-									? t("{count} plans", { count: plans })
+									? t("{count} Claude plans", { count: plans })
 									: "",
 				),
 			),

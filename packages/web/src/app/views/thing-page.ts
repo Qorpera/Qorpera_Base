@@ -11,6 +11,7 @@ import { nowTone, threadLine } from "../thread-words.ts";
 import { type Threads, threadsOf } from "../threads.ts";
 import { fitPage } from "./fit-page.ts";
 import { sessionFigure } from "./session-list.ts";
+import { SurfaceAddress, type SurfaceSiteHosting, surfaceAddressBindings } from "./surface-address-sheet.ts";
 import { SurfaceDoorStage } from "./surface-door.ts";
 import { sessionMark } from "./surface-session-drawer.ts";
 import { type SurfaceContentHost, type SurfaceMount, surfaceContent } from "./surface-view.ts";
@@ -19,7 +20,8 @@ const EARLIER = 6;
 
 export interface ThingPageHost extends SurfaceContentHost {
 	address(surface: SurfaceSummary): string | undefined;
-	openSettings(surface: SurfaceSummary): void;
+	siteHosting(surface: SurfaceSummary): SurfaceSiteHosting | undefined;
+	managesSites(): boolean;
 	putLive?(surface: SurfaceSummary): Promise<string | undefined>;
 	readonly navigation?: { readonly open: () => boolean; readonly toggle: () => void };
 }
@@ -30,6 +32,7 @@ export class ThingPage {
 	readonly #host: ThingPageHost;
 	readonly #abort = new AbortController();
 	readonly #door: SurfaceDoorStage;
+	readonly #address: SurfaceAddress;
 	readonly #head = h("header", { class: "thread-page-head thing-page-head" });
 	readonly #view = h("div", { class: "thing-page-view" });
 	readonly #caption = h("p", { class: "thing-page-caption", role: "status" });
@@ -65,6 +68,21 @@ export class ThingPage {
 			onPassSent: (previewId, pass) => store.markPreviewPassConsumed(previewId, pass),
 			onNeedFreshPass: (previewId, stalePass) =>
 				this.#surface ? store.remintPreviewPass(this.#surface.id, previewId, stalePass) : Promise.resolve(false),
+		});
+		this.#address = new SurfaceAddress({
+			container: this.el,
+			canManage: () => host.managesSites(),
+			changed: () => this.update(),
+			beforePublic: async () => {
+				const surface = this.#surface;
+				if (!surface || !host.putLive || !(surface.unpublishedChangeCount > 0)) return true;
+				return (await host.putLive(surface)) === undefined;
+			},
+			slugChanged: ({ slug: name, url }) => {
+				if (this.#surface) store.noteSiteSlug(this.#surface.id, name, url);
+			},
+			...surfaceAddressBindings({ store, plain: () => true }, () => this.#surface),
+			signal,
 		});
 		signal.addEventListener(
 			"abort",
@@ -133,6 +151,11 @@ export class ThingPage {
 			this.#pick(waiting[0].id);
 			return;
 		}
+		this.#address.sync(
+			Boolean(surface?.liveUrl),
+			surface && this.#host.siteHosting(surface),
+			surface?.liveUrl ?? null,
+		);
 		this.#drawHead(surface, this.#picked ? "waits" : thing?.state);
 		if (surface) this.#drawView(surface, waiting);
 		this.#drawSide(surface, live, thing?.at ?? null, sessions, waiting, workspace?.recentHistory ?? []);
@@ -152,48 +175,61 @@ export class ThingPage {
 		const title = surface?.title ?? t("This is no longer here");
 		const address = surface && state === "live" ? this.#host.address(surface) : undefined;
 		const navigation = this.#host.navigation;
-		this.#draw(this.#head, [title, state, address, navigation?.open()], () => [
-			h(
-				"button",
-				{
-					type: "button",
-					class: "icon-button mobile-navigation-toggle",
-					"aria-label": t("Company navigation"),
-					"aria-controls": "company-navigation",
-					"aria-expanded": String(navigation?.open() ?? false),
-					onclick: () => navigation?.toggle(),
-				},
-				icon("navigation"),
-			),
-			h("h1", { title }, title),
-			state
-				? h(
-						"span",
-						{
-							class: `thread-page-state is-${state === "live" ? "working" : state === "waits" ? "needs" : "plain"}`,
-						},
-						h("b", null, stateWords(state, this.#mayDecide)),
-					)
-				: null,
-			address
-				? h(
-						"a",
-						{ class: "thing-page-address", href: address, target: "_blank", rel: "noopener noreferrer" },
-						address.replace(/^https:\/\//, "").replace(/\/$/, ""),
-					)
-				: null,
-			surface
-				? h(
-						"a",
-						{
-							class: "thing-page-more",
-							href: surfaceHash(this.#company.profile.profileId, surface.slug),
-							onclick: () => this.#host.openSettings(surface),
-						},
-						t("Address and settings"),
-					)
-				: null,
-		]);
+		this.#draw(
+			this.#head,
+			[title, state, address, navigation?.open(), this.#address.isOpen, !surface?.liveUrl],
+			() => [
+				h(
+					"button",
+					{
+						type: "button",
+						class: "icon-button mobile-navigation-toggle",
+						"aria-label": t("Company navigation"),
+						"aria-controls": "company-navigation",
+						"aria-expanded": String(navigation?.open() ?? false),
+						onclick: () => navigation?.toggle(),
+					},
+					icon("navigation"),
+				),
+				h("h1", { title }, title),
+				state
+					? h(
+							"span",
+							{
+								class: `thread-page-state is-${state === "live" ? "working" : state === "waits" ? "needs" : "plain"}`,
+							},
+							h("b", null, stateWords(state, this.#mayDecide)),
+						)
+					: null,
+				address
+					? h(
+							"a",
+							{ class: "thing-page-address", href: address, target: "_blank", rel: "noopener noreferrer" },
+							address.replace(/^https:\/\//, "").replace(/\/$/, ""),
+						)
+					: null,
+				surface?.liveUrl
+					? h(
+							"button",
+							{
+								type: "button",
+								class: "thing-page-more",
+								"aria-haspopup": "dialog",
+								"aria-expanded": String(this.#address.isOpen),
+								onclick: (event: MouseEvent) => {
+									if (this.#address.isOpen) this.#address.close(true);
+									else
+										this.#address.open(
+											event.detail === 0,
+											this.#head.querySelector<HTMLElement>(".thing-page-more"),
+										);
+								},
+							},
+							t("Address and settings"),
+						)
+					: null,
+			],
+		);
 	}
 
 	#drawView(surface: SurfaceSummary, waiting: readonly SurfaceSession[]): void {

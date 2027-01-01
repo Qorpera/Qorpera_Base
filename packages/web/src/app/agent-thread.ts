@@ -1,12 +1,13 @@
-import type { SurfaceSummary, ThreadHandIn, ThreadSummary } from "@qorpera/contracts";
+import type { SurfaceSummary, ThreadHandIn, ThreadSummary, ThreadWishOnCard } from "@qorpera/contracts";
 import { CloudRpcError } from "../cloud/client.ts";
-import type { Letters } from "../cloud/letters.ts";
+import type { Letter, Letters } from "../cloud/letters.ts";
 import { h } from "../ui/dom.ts";
 import { t } from "../ui/preferences.ts";
 import { Answering } from "./answering.ts";
 import type { CompanyController } from "./company.ts";
 import { companySessionsOf } from "./company-sessions.ts";
 import { clockWords } from "./company-words.ts";
+import { isOwnName } from "./own-name.ts";
 import { sessionHash, surfaceHash, thingHash } from "./router.ts";
 import { surfacesOf } from "./surfaces-store.ts";
 import { takeBackState, takesBackNow } from "./take-back.ts";
@@ -37,6 +38,7 @@ import {
 	piecesOf,
 	resultState,
 	startedBy,
+	stillOpenAfter,
 	type ThingFacts,
 	threadStands,
 	togetherWith,
@@ -66,6 +68,7 @@ export interface AgentThreadHost {
 	canWrite(): boolean;
 	openLogins(): void;
 	letters(threadId: string, signal: AbortSignal): Promise<Letters>;
+	answerLetter(letter: Letter, yes: boolean): Promise<string | undefined>;
 	gone(): void;
 }
 
@@ -83,6 +86,7 @@ export class AgentThread implements ThreadSource {
 	readonly #problems = new Map<string, string>();
 	readonly #answered = new Map<string, { readonly yes: boolean; readonly at: string; readonly back: string }>();
 	readonly #order: string[] = [];
+	readonly #left = new Set<string>();
 	readonly #answering = new Answering(() => this.#changed());
 	readonly #stop: () => void;
 	#answeredAt = Number.NEGATIVE_INFINITY;
@@ -147,6 +151,12 @@ export class AgentThread implements ThreadSource {
 		this.#talk.update();
 		void this.#findQuestion();
 		void this.#readLetters();
+	}
+
+	async #answerLetter(letter: Letter, yes: boolean): Promise<string | undefined> {
+		const problem = await this.#host.answerLetter(letter, yes);
+		if (!problem) this.#lettersAt = Number.NEGATIVE_INFINITY;
+		return problem;
 	}
 
 	async #readLetters(): Promise<void> {
@@ -233,6 +243,10 @@ export class AgentThread implements ThreadSource {
 		};
 		const yes = this.#answering.shown(
 			this.#cardsOf(page.handIns).map((handIn) => ({ version: previewKey(handIn), ask: this.#yes(handIn) })),
+			{
+				says: (key) => this.#leftWords(page.handIns.find((handIn) => handIn.handInId === key)),
+				seen: (key) => this.#left.add(key),
+			},
 		);
 		const stands = this.#standsCard(thread, page.mayWrite);
 		return {
@@ -260,6 +274,7 @@ export class AgentThread implements ThreadSource {
 								? { problem: t("Its letters could not be read just now. Trying again.") }
 								: {}),
 							answerAt: (sessionId) => sessionHash(this.#company.profile.profileId, sessionId),
+							answer: (letter, yes) => this.#answerLetter(letter, yes),
 						},
 					}
 				: {}),
@@ -276,7 +291,7 @@ export class AgentThread implements ThreadSource {
 		if (thread.now === "back")
 			return {
 				title: t("It gives its goal back to you"),
-				...(thread.nowWhy ? { says: thread.nowWhy } : {}),
+				...(whyWords(thread) ? { says: whyWords(thread)! } : {}),
 				newGoal: true,
 				acts: [
 					act(
@@ -298,10 +313,13 @@ export class AgentThread implements ThreadSource {
 		for (const { handInId, state } of handIns) {
 			if (state !== "waiting") continue;
 			if (!this.#busy.has(handInId)) this.#answered.delete(handInId);
+			this.#left.delete(handInId);
 			if (!this.#order.includes(handInId)) this.#order.push(handInId);
 		}
 		return handIns
-			.filter((item) => item.state === "waiting" || this.#answered.has(item.handInId))
+			.filter(
+				({ handInId, state }) => state === "waiting" || this.#answered.has(handInId) || this.#left.has(handInId),
+			)
 			.sort((a, b) => this.#order.indexOf(a.handInId) - this.#order.indexOf(b.handInId));
 	}
 
@@ -369,16 +387,39 @@ export class AgentThread implements ThreadSource {
 		};
 	}
 
-	#wishes({ wishes }: ThreadHandIn): AskedYes["wishes"] {
-		const { me, member } = companyNames(this.#company);
-		const mine = me && member(me);
-		return wishes.map((wish) => ({
-			wish:
-				wish.by === mine
+	#withdraw({ handInId }: ThreadHandIn, { wish, mayWithdraw }: ThreadWishOnCard): { readonly withdraw?: PressThing } {
+		if (!mayWithdraw) return {};
+		return {
+			withdraw: {
+				label: t("Take the wish back"),
+				sure: t("Take back what you asked for?"),
+				busy: this.#busy.has(handInId),
+				press: () => void this.#act(handInId, () => this.#room.withdraw(wish)),
+			},
+		};
+	}
+
+	#wishes(handIn: ThreadHandIn): AskedYes["wishes"] {
+		return handIn.wishes
+			.filter(({ stands }) => stands === "in" || stands === "answered")
+			.map((wish) => ({
+				wish: isOwnName(this.#company, wish.by)
 					? t("You asked: “{words}”", { words: wish.says })
 					: t("{name} asked: “{words}”", { name: wish.by, words: wish.says }),
-			...wishAnswer(wish),
-		}));
+				...wishAnswer(wish),
+				...(wish.met === "met" ? {} : this.#withdraw(handIn, wish)),
+			}));
+	}
+
+	#notIn(handIn: ThreadHandIn): NonNullable<AskedYes["asked"]> {
+		const { entries, sent } = this.#room.state;
+		const words = (says: string) => t("Not in this version yet: “{words}”", { words: says });
+		const after = handIn.wishes.filter(({ stands }) => stands === "after");
+		const newest = askedForChange(handIn, entries, sent);
+		return [
+			...after.map((wish) => ({ wish: words(wish.says), ...this.#withdraw(handIn, wish) })),
+			...(newest && !after.some(({ says }) => says === newest.says) ? [{ wish: words(newest.says) }] : []),
+		];
 	}
 
 	#pictureComes(handIn: ThreadHandIn): boolean {
@@ -396,9 +437,12 @@ export class AgentThread implements ThreadSource {
 		const several = pieces.length > 1;
 		const answered = handIn.state !== "waiting";
 		const picture = this.#picture(handIn);
-		const { entries, sent } = this.#room.state;
-		const asked = askedForChange(handIn, entries, sent);
-		const after = asked ? undefined : madeAfter(handIn, entries);
+		const { entries } = this.#room.state;
+		const asked = this.#notIn(handIn);
+		const after = asked.length ? undefined : madeAfter(handIn, entries);
+		const wishes = this.#wishes(handIn) ?? [];
+		const behind = handIn.wishes.filter(({ stands }) => stands === "behind").length;
+		const stillOpen = stillOpenAfter(handIn, entries);
 		const clock = (at: string) => clockWords(at, Date.now());
 		return {
 			key,
@@ -424,14 +468,25 @@ export class AgentThread implements ThreadSource {
 			...(picture ? { picture } : {}),
 			busy: this.#busy.has(key) || Date.now() - this.#answeredAt < BETWEEN_ANSWERS_MS,
 			...(problem ? { problem } : {}),
-			...(asked && !answered
+			...(behind && !answered
 				? {
-						asked: t("You asked {time}: “{words}”", { time: clock(asked.at), words: asked.says }),
+						behind:
+							behind === 1
+								? t("Nobody has looked at 1 more wish yet.")
+								: t("Nobody has looked at {count} more wishes yet.", { count: behind }),
+					}
+				: {}),
+			...(stillOpen.length
+				? { stillOpen: stillOpen.map((words) => t("Still open, for a later version: “{words}”", { words })) }
+				: {}),
+			...(asked.length && !answered
+				? {
+						asked,
 						old: goesLiveByYes ? t("Put the old one live anyway") : t("Use the old one anyway"),
 					}
 				: {}),
-			...(handIn.wishes.length && !answered
-				? { since: t("New version {time}", { time: clock(handIn.changedAt) }), wishes: this.#wishes(handIn) }
+			...(wishes.length && !answered
+				? { since: t("New version {time}", { time: clock(handIn.changedAt) }), wishes }
 				: after && !answered
 					? {
 							since: t("New version {time}, after you asked: “{words}”", {
@@ -468,9 +523,22 @@ export class AgentThread implements ThreadSource {
 		this.#changed();
 	}
 
-	#answeredWords({ handInId }: ThreadHandIn): string {
-		const answer = this.#answered.get(handInId);
-		if (!answer) return "";
+	#leftWords(handIn: ThreadHandIn | undefined): string {
+		const answered = handIn?.answered;
+		if (!answered) return t("It no longer waits.");
+		const time = clockWords(answered.at, Date.now());
+		const { me, member } = companyNames(this.#company);
+		if (!answered.byUserId)
+			return answered.yes
+				? t("Somebody has answered meanwhile: yes, {time}.", { time })
+				: t("Somebody has answered meanwhile: no, {time}.", { time });
+		const name = answered.byUserId === me ? t("You") : member(answered.byUserId);
+		return t("{name} answered meanwhile: yes, {time}.", { name, time });
+	}
+
+	#answeredWords(handIn: ThreadHandIn): string {
+		const answer = this.#answered.get(handIn.handInId);
+		if (!answer) return this.#leftWords(handIn);
 		const time = clockWords(answer.at, Date.now());
 		if (answer.yes) return t("You said yes {time}.", { time });
 		const told = t("You said no {time}. It has been told.", { time });
