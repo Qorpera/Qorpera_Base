@@ -572,7 +572,9 @@ begin
 	perform pg_temp.base_assert(v ->> 'error' is null and (select count(*) = 1 from public.qorpera_company_mail_outbox), '20: who wrote to us gets an answer: ' || v::text);
 	v := pg_temp.tr_calls(v_binding, 'qorpera_thread_turn');
 	perform pg_temp.base_assert(v #> '{letters,0}' @> '{"mailbox":"hello@mail.example.test","from":"somebody@example.com","subject":"Flat tyre"}' and v -> 'mailboxes' = '["hello@mail.example.test"]', '20: it sees who wrote and about what: ' || v::text);
-	perform pg_temp.base_assert(v #> '{sentLetters,0}' @> '{"to":["somebody@example.com"],"subject":"A time for your bike"}' and jsonb_array_length(v -> 'sentLetters') = 1, '20: and what it has sent: ' || (v -> 'sentLetters')::text);
+	update public.qorpera_company_mail_outbox set recipients_cc = '{copy@example.com}';
+	v := pg_temp.tr_calls(v_binding, 'qorpera_thread_turn');
+	perform pg_temp.base_assert(v #> '{sentLetters,0}' @> '{"to":["somebody@example.com","copy@example.com"],"subject":"A time for your bike"}' and jsonb_array_length(v -> 'sentLetters') = 1, '20: and what it has sent: ' || (v -> 'sentLetters')::text);
 	set local session_replication_role = replica;
 	insert into public.qorpera_action_reviews select (jsonb_populate_record(null::public.qorpera_action_reviews, jsonb_build_object('id', extensions.gen_random_uuid(), 'profile_id', pg_temp.clp_company(), 'run_id', v_binding ->> 'runId',
 		'call_id', asked.call, 'staff_agent_id', pg_temp.cis_agent(), 'tool_name', 'send_mail', 'effect', 'external', 'argument_sha256', repeat('c', 64), 'decision', 'ask', 'rule_ids', '{}', 'built_in', 'none', 'reason', 'A first letter.',
@@ -583,6 +585,14 @@ begin
 	v := pg_temp.tr_calls(v_binding, 'qorpera_thread_turn');
 	perform pg_temp.base_assert((select string_agg(letter.value #>> '{to,0}', ' ') from jsonb_array_elements(v -> 'sentLetters') as letter(value)) = 'waits@example.com somebody@example.com',
 		'20: one that waits for a yes may still go out, and one that was refused may not: ' || (v -> 'sentLetters')::text);
+	perform pg_temp.base_assert(public.qorpera_thread_moved(pg_temp.tr_thread(), clock_timestamp() - interval '1 minute', clock_timestamp()) = '{}', '20: a letter nobody had asked for moves no thread');
+	set local session_replication_role = replica;
+	insert into public.qorpera_mail_received select (jsonb_populate_record(null::public.qorpera_mail_received, to_jsonb(letter) || jsonb_build_object('delivery_id', extensions.gen_random_uuid(), 'received_at', clock_timestamp()))).*
+	from public.qorpera_mail_received as letter;
+	set local session_replication_role = origin;
+	perform public.qorpera_thread_begins(pg_temp.clp_company(), pg_temp.cis_dana(), 'Dana', 'People nearby find us by themselves.', 'Being found', null);
+	perform pg_temp.base_assert(public.qorpera_thread_moved(pg_temp.tr_thread(1), clock_timestamp() - interval '1 minute', clock_timestamp()) = '{letter}'
+		and public.qorpera_thread_moved(pg_temp.tr_thread(2), clock_timestamp() - interval '1 minute', clock_timestamp()) = '{}', '20: an answer moves the thread that wrote, and no other');
 	update public.qorpera_company_mail_outbox set status = 'failed', attempt_count = 8, settled_at = clock_timestamp();
 	perform pg_temp.base_assert(jsonb_array_length(pg_temp.tr_calls(v_binding, 'qorpera_thread_turn') -> 'sentLetters') = 2, '20: nor is one forgotten whose fate nobody knows');
 	v := pg_temp.tr_calls(v_binding, 'qorpera_begin_native_coding_execution', jsonb_build_object('p_binary_sha256', repeat('a', 64), 'p_runtime_bundle_sha256', repeat('b', 64), 'p_reasoning_policy_sha256', repeat('c', 64),
@@ -889,6 +899,22 @@ begin
 	v_binding := pg_temp.tr_starts();
 	v := pg_temp.tr_calls(v_binding, 'qorpera_thread_turn');
 	perform pg_temp.base_assert(v -> 'resumes' = 'null' and v -> 'resumesFrom' = 'null', '33: a fresh head comes from no round: ' || (v -> 'resumes')::text || (v -> 'resumesFrom')::text);
+end $$;
+rollback to savepoint tr_ready;
+
+do $$
+declare v_binding jsonb; v jsonb; v_try integer;
+begin
+	perform pg_temp.tr_dana(format('select public.qorpera_write_in_thread(%L, %L, ''Are you there?'')', (pg_temp.tr_thread()).id, extensions.gen_random_uuid()));
+	v_binding := pg_temp.tr_starts();
+	perform pg_temp.tr_calls(v_binding, 'qorpera_thread_leaves', '{"p_heard_to":0,"p_leaves":{"conversationId":"conversation-1","resumed":false,"left":"Done.","sign":null,"called":null,"calledWhy":null,"stopped":false}}');
+	perform pg_temp.cis_service(format('select to_jsonb(public.qorpera_complete_coding_turn(p_worker_id => %L, p_lease_token => %L, p_outcome => ''succeeded'', p_summary => ''Done.''))', (pg_temp.tr_thread()).worker_id, pg_temp.tr_token()));
+	perform pg_temp.c4_end_job((v_binding ->> 'runId')::uuid, 'completed');
+	perform pg_temp.tr_pass();
+	perform pg_temp.base_assert((pg_temp.tr_round()).by_person and (pg_temp.tr_round()).ended_at is not null and (pg_temp.tr_thread()).due = 'place' and not (pg_temp.tr_thread()).due_by_person,
+		'35: a word a round has left unheard starts no second one for a person: ' || to_jsonb(pg_temp.tr_thread())::text);
+	v := pg_temp.tr_calls(pg_temp.tr_starts(), 'qorpera_thread_turn');
+	perform pg_temp.base_assert(v #>> '{words,0,says}' = 'Are you there?', '35: but it is told again in the round that comes anyway');
 end $$;
 rollback to savepoint tr_ready;
 

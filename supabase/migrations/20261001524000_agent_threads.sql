@@ -223,7 +223,9 @@ begin
 				perform 1 from public.qorpera_surfaces as surface where surface.id = p_surface_id or surface.id in (select session.surface_id from public.qorpera_surface_sessions as session
 					where session.id = any (v_sessions)) order by surface.id for key share;
 			end if;
-			v_thread := public.qorpera_thread_held(p_thread_id);
+			-- WHY: what moves an envelope speaks to other threads at its commit, so all of them are taken here, in order, and not one now and the rest then.
+			perform public.qorpera_threads_held((select thread.profile_id from public.qorpera_threads as thread where thread.id = p_thread_id), p_thread_id);
+			select thread.* into v_thread from public.qorpera_threads as thread where thread.id = p_thread_id;
 			if v_sessions = array(select hand_in.session_id from public.qorpera_thread_hand_ins as hand_in
 				where hand_in.thread_id = p_thread_id and hand_in.state = any (v_open) and hand_in.session_id is not null order by hand_in.session_id) then return v_thread; end if;
 			-- WHY: another hand-in came in meanwhile; what was locked is let go by leaving this block, and taken again in order.
@@ -534,6 +536,11 @@ returns jsonb language sql stable security definer set search_path = '' as $$
 		order by letter.received_at desc limit p_newest) as late
 $$;
 
+create function public.qorpera_thread_runs(p_thread public.qorpera_threads)
+returns setof uuid language sql stable security definer set search_path = '' as $$
+	select wake.run_id from public.qorpera_wake_occurrences as wake where wake.source_id = p_thread.worker_id and wake.source_kind = 'worker-dispatch' and wake.run_id is not null
+$$;
+
 create function public.qorpera_thread_letter_subject(p_arguments text)
 returns text language plpgsql immutable set search_path = '' as $$
 declare v_call constant jsonb := p_arguments::jsonb;
@@ -546,9 +553,9 @@ end $$;
 create function public.qorpera_thread_sent_letters(p_thread public.qorpera_threads, p_newest integer)
 returns jsonb language sql stable security definer set search_path = '' as $$
 	with run as (
-		select wake.run_id from public.qorpera_wake_occurrences as wake where wake.source_id = p_thread.worker_id and wake.source_kind = 'worker-dispatch' and wake.run_id is not null
+		select ran.run_id from public.qorpera_thread_runs(p_thread) as ran(run_id)
 	), letter as (
-		select mail.created_at as at, mail.recipients_to as receivers, mail.subject from run join public.qorpera_company_mail_outbox as mail on mail.run_id = run.run_id
+		select mail.created_at as at, mail.recipients_to || mail.recipients_cc as receivers, mail.subject from run join public.qorpera_company_mail_outbox as mail on mail.run_id = run.run_id
 		where mail.status <> 'cancelled' or mail.attempt_count > 0
 		union all
 		select review.created_at, public.qorpera_mail_call_recipients(review.action ->> 'arguments'), public.qorpera_thread_letter_subject(review.action ->> 'arguments')
@@ -899,14 +906,11 @@ returns text[] language sql stable security definer set search_path = '' as $$
 			where finding.same and finding.looked_at > p_from and finding.looked_at <= p_to
 				and not exists (select 1 from public.qorpera_to_prove_findings as earlier where earlier.profile_id = p_thread.profile_id
 					and earlier.same and earlier.looked_at <= p_from and public.qorpera_same_words(earlier.says, finding.says))) then 'false' end,
-		case when exists (select 1 from public.qorpera_mail_received as letter
-			where letter.profile_id = p_thread.profile_id and letter.received_at > p_from and letter.received_at <= p_to
-				and letter.automated is not true and not public.qorpera_threads_insider(p_thread.profile_id, letter.from_address)
-				and (letter.sender_unchecked or exists (select 1 from public.qorpera_company_mail_outbox as mail
-					where mail.profile_id = p_thread.profile_id and mail.status <> 'cancelled'
-						and lower(letter.from_address) = any (mail.recipients_to || mail.recipients_cc)))) then 'letter' end,
-		case when exists (select 1 from public.qorpera_orders as sale where sale.profile_id = p_thread.profile_id and sale.live
-			and sale.amount_minor > 0 and sale.made_at > p_from and sale.made_at <= p_to) then 'payment' end
+		-- WHY: nobody can say yet whose work brought a letter nobody had asked for, or a payment, so they keep no thread going that has nothing left to do.
+		case when exists (select 1 from public.qorpera_thread_runs(p_thread) as ran(run_id) join public.qorpera_company_mail_outbox as mail on mail.run_id = ran.run_id and mail.status <> 'cancelled'
+			join public.qorpera_mail_received as letter on letter.profile_id = p_thread.profile_id and letter.received_at > p_from and letter.received_at <= p_to and letter.received_at > mail.created_at
+				and letter.automated is not true and lower(letter.from_address) = any (mail.recipients_to || mail.recipients_cc)
+			where not public.qorpera_threads_insider(p_thread.profile_id, letter.from_address)) then 'letter' end
 	], null)
 $$;
 
@@ -1064,21 +1068,21 @@ end $$;
 
 create function public.qorpera_thread_reason(p_thread public.qorpera_threads, p_at timestamptz, out reason text, out by_person boolean)
 language plpgsql stable security definer set search_path = '' as $$
-declare v_last public.qorpera_thread_rounds%rowtype; v_broken boolean;
+declare v_last public.qorpera_thread_rounds%rowtype; v_broken boolean; v_offered timestamptz;
 begin
 	if p_thread.state in ('paused', 'ended') or p_thread.due is not null
 		or exists (select 1 from public.qorpera_thread_rounds as open where open.thread_id = p_thread.id and open.ended_at is null) then return; end if;
 	select round.* into v_last from public.qorpera_thread_rounds as round where round.thread_id = p_thread.id order by round.number desc limit 1;
 	v_broken := p_thread.failed + p_thread.not_begun > 0 and p_thread.rests_until > p_at;
+	-- WHY: a word starts one round. Once a round has begun after it, it was offered there, and one left unheard is offered again by the rounds that come anyway.
+	v_offered := greatest(v_last.started_at, case when p_thread.not_begun > 0 then p_thread.trouble_at end, '-infinity');
 	select case when bool_or(entry.answers is not null) then 'answer' when count(*) > 0 then 'words' end into reason
 	from public.qorpera_thread_entries as entry where entry.thread_id = p_thread.id and entry.seq > p_thread.heard_to and entry.wakes
-		and entry.from_kind = 'member'
-		-- WHY: words written after the broken round began have set none off yet, so each of them may start one at once, and none of them two.
-		and (not v_broken or entry.at > case when p_thread.not_begun > 0 then p_thread.trouble_at else v_last.started_at end);
+		and entry.from_kind = 'member' and entry.at > v_offered;
 	by_person := reason is not null;
 	if by_person or v_broken or p_thread.state <> 'at_work' then return; end if;
 	select case when bool_or(entry.from_kind = 'platform') then 'sent_back' when count(*) > 0 then 'words' end into reason
-	from public.qorpera_thread_entries as entry where entry.thread_id = p_thread.id and entry.seq > p_thread.heard_to and entry.wakes;
+	from public.qorpera_thread_entries as entry where entry.thread_id = p_thread.id and entry.seq > p_thread.heard_to and entry.wakes and entry.at > v_offered;
 	if reason is null and coalesce(p_thread.rests_until, '-infinity') <= p_at and not public.qorpera_thread_is_tried(p_thread.id, p_at) then
 		reason := case when v_last.ended_as in ('failed', 'stopped') then 'cut_off' else 'place' end; end if;
 end $$;
