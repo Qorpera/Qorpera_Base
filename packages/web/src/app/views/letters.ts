@@ -72,11 +72,6 @@ function settling(letter: Letter, elsewhere: string | undefined, said: (words: s
 	return { letter, box, acts, settle, sendId: crypto.randomUUID() };
 }
 
-function recipientName({ to, answersTo }: Letter): string {
-	const [address = ""] = to;
-	return answersTo?.address?.toLowerCase() === address.toLowerCase() ? answersTo.from : address;
-}
-
 function retryPresses(
 	letter: Letter,
 	{ retry, mine }: LetterOptions & { readonly retry: NonNullable<LetterOptions["retry"]> },
@@ -103,7 +98,7 @@ function retryPresses(
 				null,
 				letter.to.length === 1
 					? t("If it has arrived, {name} does not get it twice.", {
-							name: recipientName(letter),
+							name: letter.to[0]!,
 						})
 					: t("If it has arrived, nobody gets it twice."),
 			),

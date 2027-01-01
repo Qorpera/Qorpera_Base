@@ -29,7 +29,6 @@ export interface LetterWhy {
 }
 
 export interface LetterReceived {
-	readonly address?: string;
 	readonly at: string;
 	readonly from: string;
 	readonly subject: string | null;
@@ -123,7 +122,6 @@ export function parseLetters(value: unknown): Letters {
 					return {
 						at: timestamp(received.at, "letter"),
 						from: spoken(received.from),
-						...(typeof received.address === "string" ? { address: received.address } : {}),
 						subject: text(received.subject, "letter"),
 						text: received.text === null ? null : spoken(received.text),
 						cut: received.cut === true,
