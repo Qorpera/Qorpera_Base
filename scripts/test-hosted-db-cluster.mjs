@@ -44,7 +44,7 @@ export const FAST_POSTGRES_ARGS = [
 	"-c",
 	"max_wal_size=512MB",
 	"-c",
-	"max_locks_per_transaction=512",
+	"max_locks_per_transaction=640",
 ];
 
 const sha256 = (data) => createHash("sha256").update(data).digest("hex");
