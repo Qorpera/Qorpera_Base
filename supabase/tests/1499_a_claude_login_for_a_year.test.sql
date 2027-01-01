@@ -69,7 +69,9 @@ begin
 	foreach v_role in array array['anon', 'authenticated', 'service_role', 'qorpera_secret_broker'] loop
 		foreach v_name in array array['public.qorpera_claude_year_keys_enabled()', 'public.qorpera_note_claude_year_key_refused(uuid,timestamptz)',
 			'public.qorpera_claude_week(jsonb)', 'public.qorpera_claude_year_key_heard()', 'public.qorpera_claude_year_key_over()',
-			'public.qorpera_plan_reading_serves(public.qorpera_plan_shares,timestamptz)',
+			'public.qorpera_plan_reading_serves(public.qorpera_plan_shares,timestamptz)', 'public.qorpera_claude_year_key_room()',
+			'public.qorpera_claude_year_key_doubted(public.qorpera_claude_logins,timestamptz)',
+			'public.qorpera_claude_year_key_answered(uuid,jsonb,boolean,timestamptz)', 'public.qorpera_reckon_plan_rooms_again(uuid)',
 			'public.qorpera_tell_claude_year_keys()'] loop
 			perform pg_temp.base_assert(not has_function_privilege(v_role, v_name, 'execute'), v_role || ' calls ' || v_name);
 		end loop;
@@ -199,6 +201,16 @@ begin
 		exception when sqlstate 'YK001' then null;
 		end;
 	end loop;
+	begin
+		update public.qorpera_claude_logins set usage = pg_temp.yk_week(40, clock_timestamp() - interval '1 day', clock_timestamp() - interval '4 days')
+		where id = v_login;
+		perform public.qorpera_record_claude_run_usage(v_binding, pg_temp.yk_week(2, clock_timestamp() + interval '6 days 20 hours'));
+		v := pg_temp.yk_listed(v_login);
+		perform pg_temp.base_assert(not (v ->> 'otherAccount')::boolean and v ->> 'providerAccountEmail' = 'first@example.test'
+			and v #>> '{usage,windows,0,usedPercent}' = '2', 'a week that was over is compared with nothing, and the name stays: ' || v::text);
+		raise exception 'undo' using errcode = 'YK001';
+	exception when sqlstate 'YK001' then null;
+	end;
 	perform public.qorpera_record_claude_run_usage(v_binding, pg_temp.yk_week(44, v_reset));
 	perform public.qorpera_record_claude_run_usage(v_binding, pg_temp.yk_week(5, v_reset + interval '2 days'));
 	perform pg_temp.base_assert(not (pg_temp.yk_listed(v_login) ->> 'otherAccount')::boolean, 'only the first reading on the key is compared');
@@ -233,8 +245,19 @@ begin
 	perform pg_temp.base_assert((pg_temp.lim_login(v_login)).status = 'active'
 		and (pg_temp.lim_login(v_login)).refused_at > clock_timestamp() - interval '1 minute', 'and the next one is a first one again');
 	perform public.qorpera_note_claude_year_key_refused(v_login, clock_timestamp() + interval '31 minutes');
-	perform pg_temp.base_assert((pg_temp.lim_login(v_login)).status = 'needs_sign_in' and (pg_temp.lim_login(v_login)).encrypted_envelope is null,
-		'refused again after that, it asks for a new sign-in');
+	perform pg_temp.base_assert((pg_temp.lim_login(v_login)).status = 'needs_sign_in' and (pg_temp.lim_login(v_login)).encrypted_envelope is not null
+		and pg_temp.yk_listed(v_login) ->> 'status' = 'needs_sign_in', 'refused again after that, it asks for a new sign-in, and its key stays sealed');
+	perform pg_temp.base_assert(pg_temp.lim_open(v_next) ->> 'state' is distinct from 'open', 'no run opens it: ' || pg_temp.lim_open(v_next)::text);
+	perform pg_temp.base_assert(pg_temp.lim_fail(v_next) = 'queued', 'its work waits for a sign-in');
+	perform public.qorpera_claude_year_key_answered(v_login, pg_temp.yk_week(41, clock_timestamp() + interval '3 days',
+		(pg_temp.lim_login(v_login)).refused_at - interval '1 second'), false, null);
+	perform pg_temp.base_assert((pg_temp.lim_login(v_login)).status = 'needs_sign_in', 'an answer from before the refusals changes nothing');
+	perform public.qorpera_claude_year_key_answered(v_login, pg_temp.yk_week(41, clock_timestamp() + interval '3 days'), false, null);
+	perform pg_temp.base_assert((pg_temp.lim_login(v_login)).status = 'active' and (pg_temp.lim_login(v_login)).needs_sign_in_at is null
+		and (pg_temp.lim_login(v_login)).in_use and pg_temp.yk_listed(v_login) ->> 'status' = 'active'
+		and (pg_temp.lim_job(pg_temp.lim_run(v_next))).dispatch_deferred_until <= clock_timestamp(),
+		'a later answer from Claude puts it back, and its work goes on');
+	perform pg_temp.base_assert(pg_temp.lim_open(pg_temp.lim_start(pg_temp.lim_run(v_next))) ->> 'claudeLoginId' = v_login::text, 'with the same key');
 	perform pg_temp.base_assert((pg_temp.lim_login(v_other)).status = 'active', 'and only that login does');
 	perform public.qorpera_note_claude_year_key_refused(v_other, clock_timestamp());
 	perform pg_temp.base_assert((pg_temp.lim_login(v_other)).refused_at is null, 'a login that is renewed keeps its own rule');

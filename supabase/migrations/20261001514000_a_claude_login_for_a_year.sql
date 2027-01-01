@@ -23,6 +23,14 @@ alter table public.qorpera_claude_logins
 	add column valid_until timestamptz,
 	add column end_told_days smallint,
 	add column other_account_at timestamptz,
+	drop constraint qorpera_claude_logins_check,
+	add constraint qorpera_claude_logins_check check ((status = 'active' or (status = 'needs_sign_in' and key_id is not null))
+		= (encrypted_envelope is not null and envelope_sha256 is not null and key_id is not null and revoked_at is null)),
+	drop constraint qorpera_claude_logins_needs_sign_in,
+	-- WHY: Claude can refuse a good key for a while, so a year key it refused twice stays sealed until the login ends.
+	add constraint qorpera_claude_logins_needs_sign_in check (status <> 'needs_sign_in' or (needs_sign_in_at is not null
+		and revoked_at is null and num_nonnulls(key_id, encrypted_envelope, envelope_sha256)
+			= case when valid_until is not null and key_id is not null then 3 else 0 end)),
 	add constraint qorpera_claude_logins_year_key check (valid_until is null or (kind = 'plan' and renewal_token is null)),
 	add constraint qorpera_claude_logins_year_key_only check (valid_until is not null or (end_told_days is null and other_account_at is null));
 create index qorpera_claude_logins_year_keys on public.qorpera_claude_logins(valid_until)
@@ -72,15 +80,49 @@ begin
 	if v_login.refused_at is null or v_login.refused_at <= v_now - interval '3 days' then
 		update public.qorpera_claude_logins set refused_version = version, refused_at = v_now where id = v_login.id;
 	elsif p_began_at >= v_login.refused_at + interval '30 minutes' then
-		update public.qorpera_claude_logins set status = 'needs_sign_in', needs_sign_in_at = v_now, key_id = null,
-			encrypted_envelope = null, envelope_sha256 = null where id = v_login.id;
+		update public.qorpera_claude_logins set status = 'needs_sign_in', needs_sign_in_at = v_now where id = v_login.id;
 	end if;
+end $$;
+
+create function public.qorpera_claude_year_key_doubted(p_login public.qorpera_claude_logins, p_at timestamptz)
+returns boolean language sql immutable set search_path = '' as $$
+	select p_login.valid_until is not null and p_login.key_id is not null
+		and coalesce(p_login.status = 'needs_sign_in' or p_login.refused_at > p_at - interval '3 days', false)
+$$;
+comment on function public.qorpera_claude_year_key_doubted(public.qorpera_claude_logins, timestamptz) is
+	'20261001514000: whether Claude refused this year key and has not answered it since: once in the last three days, or twice, '
+	'when the login needs a sign-in and its key still lies sealed. Such a key is asked again, and an answer puts it back.';
+
+create function public.qorpera_claude_year_key_answered(p_login_id uuid, p_usage jsonb, p_refused boolean, p_asked_at timestamptz)
+returns void language plpgsql security definer set search_path = '' as $$
+declare v_login public.qorpera_claude_logins%rowtype;
+begin
+	if p_refused then perform public.qorpera_note_claude_year_key_refused(p_login_id, p_asked_at); return; end if;
+	select login.* into v_login from public.qorpera_claude_logins as login where login.id = p_login_id
+		and login.valid_until is not null and login.key_id is not null and login.refused_at < (p_usage ->> 'observedAt')::timestamptz
+	for update;
+	if v_login.id is null then return; end if;
+	update public.qorpera_claude_logins set refused_version = null, refused_at = null, status = 'active', needs_sign_in_at = null,
+		end_told_days = case when v_login.status = 'active' then end_told_days end where id = v_login.id;
+	if v_login.status = 'needs_sign_in' then perform public.qorpera_release_claude_paused_runs(v_login.id, true); end if;
+end $$;
+
+create function public.qorpera_reckon_plan_rooms_again(p_login_id uuid)
+returns void language plpgsql security definer set search_path = '' as $$
+begin
+	-- WHY: who sets a share holds this lock and then needs the login's row, which the caller holds, so nobody waits here.
+	if not pg_try_advisory_xact_lock(hashtextextended('qorpera.plan_shares:' || p_login_id::text, 0)) then return; end if;
+	perform public.qorpera_step_plan_rooms(p_login_id, clock_timestamp(), share.id)
+	from public.qorpera_plan_shares_standing(p_login_id) as share;
+exception when others then
+	raise warning 'The rooms on Claude login % were not reckoned again: %', p_login_id, sqlerrm;
 end $$;
 
 create function public.qorpera_plan_reading_serves(p_share public.qorpera_plan_shares, p_at timestamptz)
 returns boolean language sql stable security definer set search_path = '' as $$
 	select not exists (select 1 from public.qorpera_claude_logins as login
-			where login.id = p_share.claude_login_id and login.valid_until is not null and login.refused_at is null)
+			where login.id = p_share.claude_login_id and login.valid_until is not null
+				and not public.qorpera_claude_year_key_doubted(login, p_at))
 		or exists (select 1 from public.qorpera_fill_places_companies as company
 			join public.qorpera_surface_automations as pulse on pulse.profile_id = company.profile_id and pulse.key = 'cofounder-pulse'
 				and pulse.target_surface_slug is null and pulse.enabled and pulse.owner_user_id = p_share.owner_user_id
@@ -116,8 +158,9 @@ declare
 	v_shift numeric;
 begin
 	if v_read_at > new.refused_at then new.refused_version := null; new.refused_at := null; end if;
-	if (old.usage ->> 'observedAt')::timestamptz < old.created_at and v_read_at >= old.created_at then
-		select * into v_before from public.qorpera_claude_week(old.usage);
+	select * into v_before from public.qorpera_claude_week(old.usage);
+	-- WHY: a week that is over says nothing of the next one, which can begin at another time.
+	if (old.usage ->> 'observedAt')::timestamptz < old.created_at and v_read_at >= old.created_at and v_before.resets_at > v_read_at then
 		select * into v_now from public.qorpera_claude_week(new.usage);
 		v_shift := abs(extract(epoch from v_now.resets_at - v_before.resets_at));
 		if least(v_shift % 604800, 604800 - v_shift % 604800) > 3600 or (v_shift <= 3600 and v_now.used < v_before.used - 2) then
@@ -128,6 +171,19 @@ end $$;
 create trigger qorpera_claude_logins_year_key_heard before update of usage on public.qorpera_claude_logins
 	for each row when (new.valid_until is not null and new.usage is distinct from old.usage)
 	execute function public.qorpera_claude_year_key_heard();
+
+create function public.qorpera_claude_year_key_room()
+returns trigger language plpgsql security definer set search_path = '' as $$
+begin
+	if (new.usage ->> 'observedAt')::timestamptz >= new.created_at and coalesce((old.usage ->> 'observedAt')::timestamptz
+		< (new.usage ->> 'observedAt')::timestamptz - interval '1 hour', true) then
+		perform public.qorpera_reckon_plan_rooms_again(new.id); end if;
+	return null;
+end $$;
+-- WHY: triggers run by name, so this one comes after qorpera_claude_logins_plan_reading has kept the reading.
+create trigger qorpera_claude_logins_year_key_room after update of usage on public.qorpera_claude_logins
+	for each row when (new.valid_until is not null and new.usage is distinct from old.usage)
+	execute function public.qorpera_claude_year_key_room();
 
 do $$
 declare v_rule text := (select pg_get_constraintdef(oid) from pg_constraint
@@ -235,28 +291,37 @@ $b$],
 		array['public.qorpera_begin_plan_reading(uuid,text,text)',
 			$a$			and login.live and login.principal_id = v_authority.principal_id
 $a$,
-			$b$			and login.live and login.principal_id = v_authority.principal_id
+			$b$			and login.principal_id = v_authority.principal_id and (login.live or exists (select 1 from public.qorpera_claude_logins as kept
+				where kept.id = login.claude_login_id and public.qorpera_claude_year_key_doubted(kept, v_now)))
 			and public.qorpera_plan_reading_serves(share, v_now)
 $b$],
 		array['public.qorpera_record_claude_login_read(uuid,text,uuid,text,jsonb,jsonb,jsonb)',
 			$a$	if v_request.plan_reading then
+		if p_usage is not null then perform public.qorpera_keep_claude_plan_windows(v_login.id, p_usage, true); end if;
 $a$,
-			$b$	if v_request.plan_reading then
-		if p_usage is not null then
-			update public.qorpera_claude_logins set refused_version = null, refused_at = null
-			where id = v_login.id and valid_until is not null and refused_at < (p_usage ->> 'observedAt')::timestamptz;
-		elsif p_reset ->> 'outcome' = 'refused' then
-			perform public.qorpera_note_claude_year_key_refused(v_login.id, v_request.created_at);
-		end if;
+			$b$	if v_login.valid_until is not null then
+		perform public.qorpera_claude_year_key_answered(v_login.id, p_usage, coalesce(p_reset ->> 'outcome' = 'refused', false), v_request.created_at);
+		p_reset := null;
+	end if;
+	if v_request.plan_reading then
+		if p_usage is not null then perform public.qorpera_keep_claude_plan_windows(v_login.id, p_usage, true); end if;
+		if p_usage is not null and v_login.valid_until is not null then perform public.qorpera_reckon_plan_rooms_again(v_login.id); end if;
 $b$],
-		-- WHY: a year key reads its plan only by a small message, and only the hourly plan reading sends one.
+		array['public.qorpera_claude_login_read_request(uuid,text,uuid,text,boolean)',
+			$a$v_login.status <> 'active' or v_login.kind <> 'plan'$a$,
+			$b$(v_login.status <> 'active' and v_login.key_id is null) or v_login.kind <> 'plan'$b$],
+		array['public.qorpera_claude_login_readable(uuid,uuid)',
+			$a$claude.status = 'active' and claude.kind = 'plan'$a$, $b$(claude.status = 'active' or claude.key_id is not null) and claude.kind = 'plan'$b$],
 		array['public.qorpera_begin_claude_login_read(uuid,uuid,uuid,text,boolean,text)',
-			$a$v_usage := p_reset_kind is null and ($a$, $b$v_usage := p_reset_kind is null and v_login.valid_until is null and ($b$],
+			$a$claude.status = 'active' and claude.kind = 'plan'$a$, $b$(claude.status = 'active' or claude.key_id is not null) and claude.kind = 'plan'$b$],
+		-- WHY: a year key reads its plan only by a small message. A look at Settings sends one only to ask a refused key again.
+		array['public.qorpera_begin_claude_login_read(uuid,uuid,uuid,text,boolean,text)',
+			$a$v_usage := p_reset_kind is null and ($a$, $b$v_usage := p_reset_kind is null and (v_login.valid_until is null or public.qorpera_claude_year_key_doubted(v_login, statement_timestamp())) and ($b$],
 		array['public.qorpera_begin_claude_login_read(uuid,uuid,uuid,text,boolean,text)',
 			$a$v_resets := p_reset_kind is null and ($a$, $b$v_resets := p_reset_kind is null and v_login.valid_until is null and ($b$],
 		array['public.qorpera_claude_login_listed(public.qorpera_claude_logins)',
 			$a$		'status', p_login.status,$a$,
-			$b$		'status', case when p_login.valid_until is not null and p_login.refused_at > statement_timestamp() - interval '3 days' then 'needs_sign_in' else p_login.status end,$b$],
+			$b$		'status', case when public.qorpera_claude_year_key_doubted(p_login, statement_timestamp()) then 'needs_sign_in' else p_login.status end,$b$],
 		array['public.qorpera_claude_login_listed(public.qorpera_claude_logins)',
 			$a$'lastReset', p_login.last_reset, 'kind', p_login.kind)$a$,
 			$b$'lastReset', p_login.last_reset, 'kind', p_login.kind)
@@ -286,6 +351,11 @@ $b$],
 		perform public.qorpera_note_claude_year_key_refused(v_worker.claude_login_id, v_run.created_at); end if;
 	perform public.qorpera_assert_wake_work_allowed(v_run.id);$b$],
 		array['public.qorpera_end_unrenewed_claude_logins()',
+			$a$set status = 'revoked', revoked_at = statement_timestamp()
+$a$, $b$set status = 'revoked', revoked_at = statement_timestamp(), key_id = null,
+				encrypted_envelope = null, envelope_sha256 = null
+$b$],
+		array['public.qorpera_end_unrenewed_claude_logins()',
 			$a$begin
 	for v_due in$a$, $b$begin
 	begin
@@ -313,6 +383,9 @@ begin
 		'public.qorpera_claude_year_keys_enabled()', 'public.qorpera_ask_claude_year_key(uuid,uuid,uuid)',
 		'public.qorpera_note_claude_year_key_refused(uuid,timestamptz)', 'public.qorpera_claude_week(jsonb)',
 		'public.qorpera_plan_reading_serves(public.qorpera_plan_shares,timestamptz)',
+		'public.qorpera_claude_year_key_doubted(public.qorpera_claude_logins,timestamptz)',
+		'public.qorpera_claude_year_key_answered(uuid,jsonb,boolean,timestamptz)', 'public.qorpera_reckon_plan_rooms_again(uuid)',
+		'public.qorpera_claude_year_key_room()',
 		'public.qorpera_claude_year_key_heard()', 'public.qorpera_claude_year_key_over()',
 		'public.qorpera_tell_claude_year_keys()']::regprocedure[] loop
 		execute format('revoke all on function %s from public, anon, authenticated, service_role, qorpera_secret_broker', v_function);

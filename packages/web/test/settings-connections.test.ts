@@ -2010,6 +2010,27 @@ describe("Claude sign-in (coding only, offered while the member may sign in with
 			});
 		});
 
+		it("asks Claude once more about a refused key, and shows it working when Claude answers", async () => {
+			const validUntil = inDays(300);
+			const { client, listed } = await year({ ...claudeLogin, inUse: true, validUntil, needsSignIn: true });
+			const readClaude = vi.fn(async () => {
+				listed.logins = [{ ...claudeLogin, inUse: true, validUntil }];
+				return id(99);
+			});
+			Object.assign(client, { readClaude });
+			Object.assign(listed, { readable: true });
+			[...view.el.querySelectorAll<HTMLButtonElement>("button")]
+				.find((button) => button.textContent === "Refresh")!
+				.click();
+			await settle();
+			expect(readClaude).toHaveBeenCalledWith(
+				{ loginId: claudeLogin.loginId, force: true },
+				expect.any(AbortSignal),
+			);
+			expect(claudeLoginCard()!.textContent).toContain(`Works until ${fmtDate(validUntil)}.`);
+			expect(claudeLoginCard()!.textContent).not.toContain("no longer accepts");
+		});
+
 		it("names one without an account by its day, adds another beside it, and says what signing out leaves", async () => {
 			const { providerAccountEmail: _email, ...nameless } = claudeLogin;
 			const { client } = await year({ ...nameless, validUntil: inDays(300) });

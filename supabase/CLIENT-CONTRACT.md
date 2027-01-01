@@ -1249,7 +1249,9 @@ Off until an operator turns it on. A year-long key is a plan login (`kind: 'plan
   `p_follows_login_id` is the caller's login it takes the place of, with its name, chats, routines, share and In use. Ask the
   member to sign in to the same account. Refusals: 42501 (not open, or not the caller's login), 55000 (the sign-in is over, or
   named another login before).
-- It has no resets, no usage of a single model and no credits, and reading it brings nothing new: its usage follows its work.
+- It has no resets, no usage of a single model and no credits. Reading one that works brings nothing new: its usage follows its
+  work. While its `status` is `needs_sign_in`, `qorpera_begin_claude_login_read` has the vault ask Claude once more, and an
+  answer puts it back to `active`.
 - The notice `claude_login_ends` (`{loginId, account, until}`) comes 30 and 7 days before its end.
 
 ### A member's own Anthropic API key (20260930996000)

@@ -2,6 +2,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { nativeAccountRefreshBody } from "@qorpera/cloud-client/native-account-refresh";
 import {
 	CLAUDE_BOX_CONFIGURATION,
 	claudeBoxInvocation,
@@ -624,8 +625,10 @@ describe("the vault and a year key", () => {
 			useClaudeReset: vi.fn(),
 			readClaudeYearKeyUsage: vi.fn(async (): Promise<typeof usage | "refused" | null> => usage),
 		};
-		const plan = new CloudModelLoginUsage({ authority, keyring: keys, claude: reads });
+		const renewClaude = vi.fn(async () => "keep" as const);
+		const plan = new CloudModelLoginUsage({ authority, keyring: keys, claude: reads, renewClaude });
 		expect(await plan.readPlan(signal(), companyId)).toBe("read");
+		expect(renewClaude).not.toHaveBeenCalled();
 		expect(reads.readClaudeYearKeyUsage).toHaveBeenCalledWith(KEY, expect.any(AbortSignal));
 		expect(recordClaudeLoginRead).toHaveBeenCalledWith(
 			expect.objectContaining({ usage, resets: null, reset: null }),
@@ -638,6 +641,20 @@ describe("the vault and a year key", () => {
 		await plan.readPlan(signal(), companyId);
 		expect(recordClaudeLoginRead).toHaveBeenLastCalledWith(
 			expect.objectContaining({ usage: null, resets: null, reset: { outcome: "refused" } }),
+			expect.any(AbortSignal),
+		);
+
+		const capability = randomBytes(32).toString("base64url");
+		const body = nativeAccountRefreshBody({
+			requestId,
+			computeIdentityId,
+			requestedByUserId: memberId,
+			expiresAt,
+			capability,
+		});
+		expect(await plan.refresh({ companyId, capability, body }, signal())).toMatchObject({ status: "completed" });
+		expect(recordClaudeLoginRead).toHaveBeenLastCalledWith(
+			expect.objectContaining({ usage, resets: null, reset: null }),
 			expect.any(AbortSignal),
 		);
 

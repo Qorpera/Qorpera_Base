@@ -174,9 +174,95 @@ begin
 	update public.qorpera_claude_logins set refused_at = clock_timestamp() - interval '31 minutes' where id = v_login;
 	v_request := pg_temp.yk_asks(true, 'a key that is dead');
 	perform pg_temp.yk_told(v_request, null, '{"outcome":"refused"}');
-	perform pg_temp.base_assert((pg_temp.lim_login(v_login)).status = 'needs_sign_in' and (pg_temp.lim_login(v_login)).encrypted_envelope is null,
-		'a message refused after half an hour asks for a new sign-in, though no work runs');
-	perform pg_temp.yk_asks(false, 'and no more messages are sent');
+	perform pg_temp.base_assert((pg_temp.lim_login(v_login)).status = 'needs_sign_in' and (pg_temp.lim_login(v_login)).encrypted_envelope is not null,
+		'a message refused after half an hour asks for a new sign-in, though no work runs, and erases nothing');
+	v_request := pg_temp.yk_asks(true, 'the key is asked again while it lies sealed');
+	perform pg_temp.yk_told(v_request, null, '{"outcome":"refused"}');
+	perform pg_temp.base_assert((pg_temp.lim_login(v_login)).status = 'needs_sign_in', 'refused once more, nothing changes');
+	v_request := pg_temp.yk_asks(true, 'and again');
+	perform pg_temp.yk_told(v_request, pg_temp.yk_week(41, v_reset));
+	perform pg_temp.base_assert((pg_temp.lim_login(v_login)).status = 'active' and (pg_temp.lim_login(v_login)).refused_at is null,
+		'until Claude answers it, which puts it back');
+
+	perform public.qorpera_note_claude_year_key_refused(v_login, clock_timestamp());
+	update public.qorpera_claude_logins set refused_at = clock_timestamp() - interval '73 hours' where id = v_login;
+	perform pg_temp.yk_asks(false, 'one refusal that nothing settled in three days is asked about no more, as the card says nothing of it');
+	update public.qorpera_claude_logins set refused_at = clock_timestamp() - interval '1 hour' where id = v_login;
+	perform public.qorpera_note_claude_year_key_refused(v_login, clock_timestamp());
+	update public.qorpera_claude_logins set needs_sign_in_at = clock_timestamp() - interval '6 days 23 hours' where id = v_login;
+	perform pg_temp.lim_sweep();
+	perform pg_temp.base_assert((pg_temp.lim_login(v_login)).status = 'needs_sign_in' and (pg_temp.lim_login(v_login)).encrypted_envelope is not null,
+		'a refused key lies sealed for seven days');
+	update public.qorpera_claude_logins set needs_sign_in_at = clock_timestamp() - interval '7 days 1 minute' where id = v_login;
+	perform pg_temp.lim_sweep();
+	perform pg_temp.base_assert((pg_temp.lim_login(v_login)).status = 'revoked' and (pg_temp.lim_login(v_login)).encrypted_envelope is null
+		and (pg_temp.lim_login(v_login)).key_id is null and (pg_temp.lim_login(v_login)).envelope_sha256 is null, 'and is erased with the work that waited');
+end $$;
+rollback to savepoint yk_read;
+
+create function pg_temp.yk_look(p_capability text) returns uuid language sql as $$
+	select (pg_temp.lim_as(pg_temp.clp_owner(), format('select public.qorpera_begin_claude_login_read(%L, %L, %L, %L, true, null)',
+		pg_temp.clp_company(), pg_temp.lim('year'), extensions.gen_random_uuid(), p_capability)) ->> 'request_id')::uuid
+$$;
+do $$
+declare v_login uuid := pg_temp.lim('year')::uuid; v_request uuid; v jsonb; v_reset timestamptz := clock_timestamp() + interval '3 days';
+begin
+	delete from public.qorpera_plan_shares where login_id = v_login;
+	perform public.qorpera_note_claude_year_key_refused(v_login, clock_timestamp());
+	update public.qorpera_claude_logins set refused_at = clock_timestamp() - interval '31 minutes' where id = v_login;
+	perform public.qorpera_note_claude_year_key_refused(v_login, clock_timestamp());
+	perform pg_temp.base_assert((pg_temp.lim_login(v_login)).status = 'needs_sign_in', 'a refused key of a plan nobody has a share of');
+	perform pg_temp.yk_asks(false, 'is asked by no hourly message');
+	v := pg_temp.lim_as(pg_temp.clp_owner(), format('select public.qorpera_list_claude_logins(%L)', pg_temp.clp_company()));
+	perform pg_temp.base_assert(v -> 'readable' = 'true', 'but by its owner''s look at Settings: ' || v::text);
+	v_request := pg_temp.yk_look(pg_temp.lim('capability'));
+	v := pg_temp.yk_call('qorpera_describe_claude_login_read', format('%L, %L', v_request, pg_temp.lim('capability')));
+	perform pg_temp.base_assert(v ->> 'state' = 'open' and v -> 'usage' = 'true' and v -> 'resets' = 'false', 'which has the vault send the word: '
+		|| (v - 'encryptedEnvelopeBase64')::text);
+	perform pg_temp.yk_told(v_request, null, '{"outcome":"refused"}');
+	perform pg_temp.base_assert((pg_temp.lim_login(v_login)).status = 'needs_sign_in', 'Claude still refuses it');
+	perform pg_temp.lim_keep('capability', repeat('b', 64));
+	v_request := pg_temp.yk_look(repeat('b', 64));
+	perform pg_temp.yk_told(v_request, pg_temp.yk_week(42, v_reset));
+	perform pg_temp.base_assert((pg_temp.lim_login(v_login)).status = 'active' and pg_temp.yk_listed(v_login) #>> '{usage,windows,0,usedPercent}' = '42',
+		'Claude answers, and the card shows a working login: ' || pg_temp.yk_listed(v_login)::text);
+	perform pg_temp.yk_look(repeat('e', 64));
+	perform pg_temp.base_assert((select not claude_usage and status = 'completed' from public.qorpera_native_account_refresh_requests
+		where capability_sha256 = repeat('e', 64)), 'from then on a look sends nothing');
+end $$;
+rollback to savepoint yk_read;
+
+create function pg_temp.yk_room() returns public.qorpera_plan_rooms language sql as $$
+	select room.* from public.qorpera_plan_rooms as room join public.qorpera_plan_shares as share on share.id = room.share_id
+	where share.login_id = pg_temp.lim('year')::uuid and room.hour = date_trunc('hour', clock_timestamp())
+$$;
+do $$
+declare v_login uuid := pg_temp.lim('year')::uuid; v_request uuid; v_binding jsonb := pg_temp.lim('bob')::jsonb; v_room public.qorpera_plan_rooms;
+	v_reset timestamptz := ((pg_temp.lim_login(v_login)).usage #>> '{windows,0,resetAt}')::timestamptz;
+begin
+	insert into public.qorpera_fill_places_companies(profile_id) values (pg_temp.clp_company());
+	update public.qorpera_plan_readings set last_read_at = clock_timestamp() - interval '9 hours', read_at = clock_timestamp() - interval '9 hours'
+	where login_id = v_login;
+	update public.qorpera_claude_logins set usage = pg_temp.yk_week(40, v_reset, clock_timestamp() - interval '9 hours') where id = v_login;
+	delete from public.qorpera_plan_rooms;
+	perform public.qorpera_step_plan_rooms(v_login, clock_timestamp());
+	perform pg_temp.base_assert((pg_temp.yk_room()).plan_used_percent = 40 and (pg_temp.yk_room()).places > 0,
+		'after a night at rest this hour''s room comes from last night''s reading: ' || to_jsonb(pg_temp.yk_room())::text);
+	begin
+		v_request := pg_temp.yk_asks(true, 'the Co-Founder is due to look');
+		perform pg_temp.yk_told(v_request, pg_temp.yk_week(93, v_reset));
+		perform pg_temp.base_assert((pg_temp.yk_room()).plan_used_percent = 93 and (pg_temp.yk_room()).places = 0 and (pg_temp.yk_room()).why = 'plan_used',
+			'the message''s reading gives this hour''s room anew, and the owner''s tenth stays free: ' || to_jsonb(pg_temp.yk_room())::text);
+		raise exception 'undo' using errcode = 'YK001';
+	exception when sqlstate 'YK001' then null;
+	end;
+	perform pg_temp.yk_on_key(v_binding);
+	perform public.qorpera_record_claude_run_usage(v_binding, pg_temp.yk_week(93, v_reset));
+	v_room := pg_temp.yk_room();
+	perform pg_temp.base_assert(v_room.plan_used_percent = 93 and v_room.places = 0 and v_room.why = 'plan_used',
+		'so does the first reading of a run, when the check-in began before any message: ' || to_jsonb(v_room)::text);
+	perform public.qorpera_record_claude_run_usage(v_binding, pg_temp.yk_week(94, v_reset));
+	perform pg_temp.base_assert((pg_temp.yk_room()).reckoned_at = v_room.reckoned_at, 'and the next ones wait for the next hour, as for any login');
 end $$;
 rollback to savepoint yk_end;
 
