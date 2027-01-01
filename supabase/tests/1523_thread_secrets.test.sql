@@ -144,7 +144,8 @@ begin
 		update public.qorpera_threads set worker_id = null where worker_id = v_worker;
 		set local session_replication_role = origin;
 		perform pg_temp.ts_is('7: a worker of no thread', pg_temp.ts_gets(v_worker, v_shop), pg_temp.ts_refused());
-		perform pg_temp.base_assert(not public.qorpera_read_coding_turn_context(v_binding) ? 'threadSecrets', '7: a turn of no thread has no such field');
+		perform pg_temp.ts_is('7: and adds nothing to a turn', (select public.qorpera_thread_secret_names(coding, pg_temp.cis_dana())::text from public.qorpera_coding_sessions as coding
+			where coding.worker_id = v_worker), '{}');
 		perform pg_temp.ts_is('7: its own repository still', pg_temp.ts_gets(v_worker), 'company/desk: DATABASE_URL=02 NOTES_KEY=06 PERSONAL_KEY=04');
 		raise exception using errcode = 'QE523';
 	exception when sqlstate 'QE523' then null;
