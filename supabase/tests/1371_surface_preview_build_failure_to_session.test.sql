@@ -178,6 +178,7 @@ declare
 	v_c3 uuid;
 	v_p1 uuid;
 	v_p2 uuid;
+	v_p3 uuid;
 	v_b2 uuid;
 	v_b uuid;
 	v_claimed jsonb;
@@ -279,6 +280,16 @@ begin
 	v_p2 := pg_temp.sbf_select(v_anna, v_surface, array[v_c1, v_c2]);
 	v_claimed := pg_temp.sbf_lane();
 	v_result := pg_temp.sbf_request('preview', v_p2, pg_temp.sbf_lease(v_claimed, v_p2), repeat('b', 40), v_recipe);
+	v_b := pg_temp.sbf_build('failed', v_detail);
+	perform pg_temp.sbf_assert((v_result ->> 'buildId')::uuid = v_b, 'the build of both sessions'' work ran and failed');
+	select stand_in_id into v_p3 from public.qorpera_surface_previews where id = v_p2;
+	perform pg_temp.sbf_assert(
+		not exists (select 1 from public.qorpera_surface_build_handbacks)
+		and (select selected_change_ids = array[v_c2] and status = 'composing' from public.qorpera_surface_previews where id = v_p3),
+		'it goes to neither session: the newest work is built by itself first'
+	);
+	v_claimed := pg_temp.sbf_lane();
+	v_result := pg_temp.sbf_request('preview', v_p3, pg_temp.sbf_lease(v_claimed, v_p3), repeat('7', 40), v_recipe);
 	v_b2 := pg_temp.sbf_build('failed', v_detail);
 	perform pg_temp.sbf_assert((v_result ->> 'buildId')::uuid = v_b2, 'the cart preview''s build ran and failed');
 	select * into strict v_handback from public.qorpera_surface_build_handbacks where build_id = v_b2;
@@ -288,7 +299,7 @@ begin
 	perform pg_temp.sbf_assert(
 		v_handback.session_id = v_s2 and v_handback.change_id = v_c2 and v_handback.kind = 'preview'
 		and v_handback.state = 'pending' and v_handback.fix_number = 1 and v_handback.followup = v_expected,
-		'a failed build goes to the session of the one change the last built preview did not hold, with the build''s end: '
+		'a failed build of its own goes to the session, with the build''s end: '
 			|| row_to_json(v_handback)::text
 	);
 	perform pg_temp.sbf_assert(
@@ -346,9 +357,9 @@ begin
 		'a fix turn that ended keeps the last preview but no longer says it is being fixed: ' || v_frame::text
 	);
 
-	v_p2 := pg_temp.sbf_select(v_anna, v_surface, array[v_c1, v_c2]);
+	v_p3 := pg_temp.sbf_select(v_anna, v_surface, array[v_c2]);
 	v_claimed := pg_temp.sbf_lane();
-	v_result := pg_temp.sbf_request('preview', v_p2, pg_temp.sbf_lease(v_claimed, v_p2), repeat('b', 40), v_recipe);
+	v_result := pg_temp.sbf_request('preview', v_p3, pg_temp.sbf_lease(v_claimed, v_p3), repeat('7', 40), v_recipe);
 	perform pg_temp.sbf_assert(
 		(pg_temp.sbf_build('failed', v_detail)) = v_b2,
 		'retrying the same tree runs the same build again: ' || v_result::text
@@ -362,7 +373,7 @@ begin
 	);
 
 	foreach v_fix in array array[2, 3] loop
-		v_b := pg_temp.sbf_fail(v_surface, repeat(v_fix::text, 40), array[v_c1, v_c2], v_anna, v_detail);
+		v_b := pg_temp.sbf_fail(v_surface, repeat(v_fix::text, 40), array[v_c2], v_anna, v_detail);
 		perform pg_temp.sbf_assert(
 			(select state = 'pending' and fix_number = v_fix and session_id = v_s2
 				and followup like '%This is automatic fix ' || v_fix || ' of 3.'
@@ -373,7 +384,7 @@ begin
 		perform pg_temp.sbf_turn(v_s2);
 		perform pg_temp.sbf_finish(v_w2, repeat('5', 40));
 	end loop;
-	v_b := pg_temp.sbf_fail(v_surface, repeat('4', 40), array[v_c1, v_c2], v_anna, v_detail);
+	v_b := pg_temp.sbf_fail(v_surface, repeat('4', 40), array[v_c2], v_anna, v_detail);
 	perform pg_temp.sbf_lane();
 	perform pg_temp.sbf_assert(
 		(select state = 'capped' and fix_number = 4 from public.qorpera_surface_build_handbacks where build_id = v_b)
@@ -393,7 +404,7 @@ begin
 		'the member''s own turn runs as the member''s'
 	);
 	perform pg_temp.sbf_finish(v_w2, repeat('5', 40));
-	v_b := pg_temp.sbf_fail(v_surface, repeat('6', 40), array[v_c1, v_c2], v_anna, v_detail);
+	v_b := pg_temp.sbf_fail(v_surface, repeat('6', 40), array[v_c2], v_anna, v_detail);
 	perform pg_temp.sbf_assert(
 		(select state = 'pending' and fix_number = 1 from public.qorpera_surface_build_handbacks where build_id = v_b),
 		'a turn the member started counts the fix turns from one again'
@@ -404,8 +415,13 @@ begin
 		repeat('2', 40), repeat('7', 40), '{}'::uuid[], array['src/footer.tsx'], null, null, false) ->> 'changeId')::uuid;
 	v_b := pg_temp.sbf_fail(v_surface, repeat('d', 40), array[v_c2, v_c3], v_anna, v_detail);
 	perform pg_temp.sbf_assert(
+		not exists (select 1 from public.qorpera_surface_build_handbacks where build_id = v_b),
+		'a build of two sessions'' work is no session''s fault'
+	);
+	v_b := pg_temp.sbf_fail(v_surface, repeat('d1', 20), array[v_c1, v_c3], v_anna, v_detail);
+	perform pg_temp.sbf_assert(
 		(select session_id = v_s1 and change_id = v_c3 from public.qorpera_surface_build_handbacks where build_id = v_b),
-		'with two changes new since the last preview that built, the newest of them is taken'
+		'of one session''s two changes, the one new since the last preview that built is taken'
 	);
 	delete from public.qorpera_surface_build_handbacks where build_id = v_b;
 	v_b := pg_temp.sbf_fail(v_surface, repeat('e', 40), array[v_c1], v_anna, v_detail);
@@ -414,13 +430,13 @@ begin
 		'with nothing new since the last preview that built, the newest change in the composition is taken'
 	);
 	delete from public.qorpera_surface_build_handbacks where build_id = v_b;
-	v_b := pg_temp.sbf_fail(v_surface, repeat('f', 40), array[v_c1, v_c2], v_anna,
+	v_b := pg_temp.sbf_fail(v_surface, repeat('f', 40), array[v_c2], v_anna,
 		E'PREVIEW_BUILD_NO_MACHINE\nNo coding machine could be had for the build within ten minutes.');
 	perform pg_temp.sbf_assert(
 		not exists (select 1 from public.qorpera_surface_build_handbacks where build_id = v_b),
 		'a build that never ran for want of a machine goes to no session'
 	);
-	v_b := pg_temp.sbf_fail(v_surface, repeat('0', 40), array[v_c1, v_c2], v_anna,
+	v_b := pg_temp.sbf_fail(v_surface, repeat('0', 40), array[v_c2], v_anna,
 		E'PREVIEW_BUILD_TOO_LARGE\nThe build''s output in "dist" has more than 500 web files.');
 	perform pg_temp.sbf_assert(
 		(select session_id = v_s2 and state = 'pending' from public.qorpera_surface_build_handbacks where build_id = v_b),
@@ -435,12 +451,12 @@ begin
 		'a hand-back whose session staged something new since is dropped, not delivered'
 	);
 
-	v_b := pg_temp.sbf_fail(v_surface, repeat('ab', 20), array[v_c1, v_c2], v_anna, v_detail);
+	v_b := pg_temp.sbf_fail(v_surface, repeat('ab', 20), array[v_c2], v_anna, v_detail);
 	perform pg_temp.sbf_lane();
 	v_claimed := pg_temp.sbf_lane('sessions');
 	select (elem ->> 'leaseToken')::uuid into strict v_lease
 	from jsonb_array_elements(v_claimed -> 'sessions') elem where (elem ->> 'sessionId')::uuid = v_s2;
-	v_b3 := pg_temp.sbf_fail(v_surface, repeat('ac', 20), array[v_c1, v_c2], v_anna,
+	v_b3 := pg_temp.sbf_fail(v_surface, repeat('ac', 20), array[v_c2], v_anna,
 		E'PREVIEW_BUILD_TOO_LARGE\nThe build''s output in "dist" has more than 500 web files.');
 	perform pg_temp.sbf_assert(
 		(select state from public.qorpera_surface_sessions where id = v_s2) = 'running'
@@ -464,8 +480,8 @@ begin
 	);
 	perform pg_temp.sbf_finish(v_w2, repeat('8', 40));
 
-	v_b := pg_temp.sbf_fail(v_surface, repeat('ad', 20), array[v_c1, v_c2], v_anna, v_detail);
-	v_b3 := pg_temp.sbf_fail(v_surface, repeat('ae', 20), array[v_c1, v_c2], v_anna, v_detail);
+	v_b := pg_temp.sbf_fail(v_surface, repeat('ad', 20), array[v_c2], v_anna, v_detail);
+	v_b3 := pg_temp.sbf_fail(v_surface, repeat('ae', 20), array[v_c2], v_anna, v_detail);
 	perform pg_temp.sbf_assert(
 		(select state from public.qorpera_surface_build_handbacks where build_id = v_b) = 'superseded'
 		and (select state = 'pending' and fix_number = 2 from public.qorpera_surface_build_handbacks where build_id = v_b3)
@@ -489,7 +505,7 @@ begin
 		'a hand-back that aged in the queue opens no turn and replays nothing: ' || v_result::text
 	);
 
-	v_b := pg_temp.sbf_fail(v_surface, repeat('af', 20), array[v_c1, v_c2], v_anna, v_detail);
+	v_b := pg_temp.sbf_fail(v_surface, repeat('af', 20), array[v_c2], v_anna, v_detail);
 	perform pg_temp.sbf_lane();
 	perform public.qorpera_record_surface_change(v_s2, 'Tax', 'Tax', 'git_range',
 		repeat('8', 40), repeat('9', 40), '{}'::uuid[], array['src/tax.ts'], null, null, false);
@@ -506,7 +522,7 @@ begin
 	);
 
 	update public.qorpera_surface_sessions set state = 'failed' where id = v_s2;
-	v_b := pg_temp.sbf_fail(v_surface, repeat('a0', 20), array[v_c1, v_c2], v_anna, v_detail);
+	v_b := pg_temp.sbf_fail(v_surface, repeat('a0', 20), array[v_c2], v_anna, v_detail);
 	perform pg_temp.sbf_lane();
 	perform pg_temp.sbf_assert(
 		(select state = 'queued' and prior_state = 'failed' and prior_closed_at is null

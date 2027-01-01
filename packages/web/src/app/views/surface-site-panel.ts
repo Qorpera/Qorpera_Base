@@ -26,6 +26,7 @@ import {
 import { conversationTimestampLabel } from "../../ui/conversation-timestamps.ts";
 import { h, icon } from "../../ui/dom.ts";
 import { phrase, t } from "../../ui/preferences.ts";
+import { clashLine, leftOutLine } from "../surface-clashes.ts";
 import { claudeCannotStart } from "../surface-claude.ts";
 import { isExternallyHostedWebsite } from "../surface-kinds.ts";
 import { waitLine, waitsToRun } from "../surface-usage.ts";
@@ -625,6 +626,8 @@ export class SurfaceSitePanel {
 			store.isPreviewSyncing(surface.id),
 			store.layerPreviewIssue(surface.id),
 			workspace?.previewState.primary.status,
+			workspace?.previewState.primary.kept?.leftOut ?? null,
+			workspace?.reconciliations?.map(({ id, status }) => [id, status]) ?? null,
 			store.canStartSessions(surface),
 			state.layerPublish[surface.id] ?? null,
 			store.hasPendingWebsiteChanges(surface)
@@ -929,7 +932,7 @@ export class SurfaceSitePanel {
 						mark.mark === "is-asking" ||
 						(isRunningSession(session) && waitsToRun(session))
 					? mark.label
-					: conversationTimestampLabel(new Date(layerTime(layer)));
+					: (clashLine(session) ?? conversationTimestampLabel(new Date(layerTime(layer))));
 		const title = session.title || session.prompt;
 		const reading = this.#conversationId === session.id;
 		const row = h(
@@ -1130,6 +1133,10 @@ export class SurfaceSitePanel {
 					)
 				: null;
 		if (issue === "failed") {
+			const primary = store.workspace(surface.id)?.previewState.primary;
+			const leftOut = leftOutLine(primary?.kept?.leftOut);
+			const combinable =
+				leftOut && primary && store.reconciliationFor(surface.id, primary.toggledChangeIds)?.status === "failed";
 			return h(
 				"div",
 				{ class: "surface-site-publish-idle" },
@@ -1142,9 +1149,15 @@ export class SurfaceSitePanel {
 						"data-key": "retry-preview",
 						onClick: () => void store.retryPreview(surface.id),
 					},
-					t("Retry preview"),
+					combinable ? t("Combine them") : t("Retry preview"),
 				),
-				h("span", { class: "surface-site-note", role: "status" }, t("Preview unavailable. Try again.")),
+				h(
+					"span",
+					{ class: "surface-site-note", role: "status" },
+					leftOut
+						? `${leftOut} ${t("Switch off what is left out to publish the rest.")}`
+						: t("Preview unavailable. Try again."),
+				),
 			);
 		}
 		const armed = this.#armed && previewReady && (on > 0 || pending);

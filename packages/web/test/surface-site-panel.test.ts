@@ -4,6 +4,7 @@ import type {
 	CompanyCodeRepositorySummary,
 	SurfaceExplorationSet,
 	SurfacePreviewCompositionState,
+	SurfaceReconciliation,
 	SurfaceSession,
 	SurfaceSummary,
 	SurfaceWebsitePreview,
@@ -1831,6 +1832,75 @@ describe("the website site panel", () => {
 			done();
 		},
 	);
+
+	it("shows the newest work when waiting changes can't be combined, says what is left out, and can combine them", async () => {
+		const { press, view, panel, store, client, settle, done } = await sitePanel({
+			shown: { externalHostUrl: "https://thetaband.dk", publishTarget: "github_pr" },
+			sessions: [
+				layer(HERO, "Prices", HERO_CHANGE),
+				{ ...layer(SUMMIT, "Old menu", SUMMIT_CHANGE), clashes: [{ sessionId: null, title: null }] },
+			],
+		});
+		const both = [HERO_CHANGE, SUMMIT_CHANGE];
+		const whole = readyPreview(both, "whole");
+		vi.mocked(client.setPreviewSelection).mockResolvedValueOnce({
+			...whole,
+			primary: {
+				...whole.primary,
+				status: "failed",
+				kept: {
+					previewId: "newest",
+					doorActionUrl: null,
+					memberPass: null,
+					leftOut: [{ sessionId: SUMMIT, title: "Old menu" }],
+				},
+			},
+		});
+		await store.retryPreview(SURFACE);
+		await settle();
+		expect(view.el.querySelector<HTMLElement>(".surface-frames")!.hidden).toBe(false);
+		expect(view.el.querySelector("iframe.surface-public-site")).toBeNull();
+		expect(store.layerPreviewReady(SURFACE)).toBe(false);
+		const rows = [...panel().querySelectorAll(".surface-site-layer-copy")].map(
+			(row) => row.lastElementChild?.textContent,
+		);
+		expect(rows.filter((meta) => meta === "No longer fits the app as it is now")).toHaveLength(1);
+		const note = () => panel().querySelector(".surface-site-publish-idle .surface-site-note")?.textContent;
+		expect(note()).toBe(
+			"Old menu is left out, because it can't be combined with the rest. Switch off what is left out to publish the rest.",
+		);
+		expect(panel().querySelector('[data-key="retry-preview"]')?.textContent).toBe("Retry preview");
+
+		const held: SurfaceReconciliation = {
+			id: "55555555-5555-4555-8555-555555555501",
+			surfaceId: SURFACE,
+			compositionKey: "c".repeat(64),
+			baseFingerprint: "a".repeat(40),
+			selectedChangeIds: both,
+			patchManifest: null,
+			commitSha: null,
+			treeSha: null,
+			status: "failed",
+			errorDetail: "These changes are paid for by different accounts. Combine them yourself to go on.",
+			updatedAt: "2026-12-01T12:00:00Z",
+		};
+		client.ensureSurfaceReconciliation = vi.fn(async () => held);
+		await store.ensureReconciliation(SURFACE, both);
+		await settle();
+		expect(panel().querySelector('[data-key="retry-preview"]')?.textContent).toBe("Combine them");
+		vi.mocked(client.ensureSurfaceReconciliation).mockResolvedValueOnce({
+			...held,
+			status: "queued",
+			errorDetail: null,
+		});
+		await press("retry-preview");
+		expect(client.ensureSurfaceReconciliation).toHaveBeenLastCalledWith(SURFACE, both, [], true);
+
+		await press(`layer:${SUMMIT}`);
+		expect(store.layerPreviewReady(SURFACE)).toBe(true);
+		expect(panel().querySelector('[data-key="publish"]')).not.toBeNull();
+		done();
+	});
 
 	it("keeps a dismissed version out of Preview while its replacement is still loading", async () => {
 		const { press, view, store, client, settle, done } = await sitePanel({

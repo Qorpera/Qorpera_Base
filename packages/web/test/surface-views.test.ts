@@ -1611,6 +1611,11 @@ describe("the surface page", () => {
 		expect(pill.textContent).toBe("The preview could not be built.");
 		expect(pill.querySelector(".surface-state.is-failed")).not.toBeNull();
 
+		const leftOut = [{ sessionId: PREVIEW_IDS[0], title: "Old menu" }];
+		stage.sync(failed({ fixing: false, kept: { ...failed().kept!, leftOut } }), "Website");
+		expect(stage.el.querySelector("iframe.is-shown")).toBe(kept);
+		expect(pill.textContent).toBe("Old menu is left out, because it can't be combined with the rest.");
+
 		stage.sync(
 			previewFrame({ previewId: PREVIEW_IDS[0], status: "building", doorActionUrl: null, memberPass: null }),
 			"Website",
