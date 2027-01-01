@@ -241,7 +241,7 @@ const received = ${JSON.stringify(received)};
 const wedge = !existsSync(marker);
 if (wedge) {
 	writeFileSync(marker, "1");
-	setInterval(() => {}, 1 << 30);
+	setTimeout(() => {}, 60_000);
 }
 let buf = Buffer.alloc(0);
 process.stdin.on("data", (chunk) => {
