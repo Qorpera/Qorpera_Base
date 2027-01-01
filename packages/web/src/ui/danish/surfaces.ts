@@ -576,9 +576,6 @@ export const SURFACES: Record<string, string> = {
 	HTML: "HTML",
 	PDF: "PDF",
 	Added: "Tilføjet",
-	"Open PDF": "Åbn PDF",
-	"Loading PDF…": "Indlæser PDF…",
-	"This PDF can't be loaded.": "Denne PDF kan ikke indlæses.",
 	"Grand plan, bets, economics & hypotheses": "Stor plan, strategier, økonomi & hypoteser",
 	"Strategy & Planning": "Strategi & planlægning",
 	"Grand plan, competing bets, unit economics & hypotheses":

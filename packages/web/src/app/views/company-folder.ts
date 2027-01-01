@@ -19,6 +19,7 @@ import { WebFileDownloads } from "../../ui/file-downloads.ts";
 import { markdown } from "../../ui/markdown.ts";
 import { reducedMotion } from "../../ui/motion.ts";
 import { framePage, htmlScriptSignature } from "../../ui/page-frame.ts";
+import { PdfView } from "../../ui/pdf-view.ts";
 import { presentationDay, presentationLocale, previousDay, t, timeZoneOption } from "../../ui/preferences.ts";
 import { linesSkeleton, listSkeleton } from "../../ui/skeleton.ts";
 import { assembleApp, PageFiles } from "../interface-apps.ts";
@@ -104,7 +105,7 @@ interface Opened {
 	readonly version?: CloudMemberFolderVersion;
 	text?: string;
 	image?: string;
-	pdf?: string | null;
+	pdf?: PdfView;
 }
 
 interface ActivePageSlot {
@@ -126,7 +127,6 @@ const HISTORY_PAGE = 50;
 const MAX_PREVIEW_TEXT_BYTES = 1024 * 1024;
 const MAX_PREVIEW_IMAGE_BYTES = 8 * 1024 * 1024;
 const MAX_PREVIEW_PDF_BYTES = 32 * 1024 * 1024;
-const PDF_TAB_LOADS_MS = 60_000;
 const POLL_MS = 60_000;
 const SYNC_DELAY_MS = 1000;
 const LISTING_CACHE_MAX = 64;
@@ -140,10 +140,6 @@ const BINARY = new Set(
 		" ",
 	),
 );
-
-function startsAsPdf(bytes: Uint8Array | undefined): boolean {
-	return new TextDecoder("latin1").decode(bytes?.subarray(0, 1024)).includes("%PDF-");
-}
 
 function parentOf(path: string): string {
 	return path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
@@ -1213,23 +1209,23 @@ export class CompanyFolderBrowser {
 			if (type) opened.image = URL.createObjectURL(new Blob([bytes.slice()], { type }));
 			else opened.text = decodeText(bytes);
 		}
-		if (
-			opened.file &&
-			opened.file.bytes <= MAX_PREVIEW_PDF_BYTES &&
-			extension(opened.path) === "pdf" &&
-			navigator.pdfViewerEnabled !== false
-		) {
-			const pieces: Uint8Array[] = [];
-			await this.#client!.readFilePieces(opened.file, this.#signal(), (piece) => pieces.push(piece));
-			this.#live();
-			opened.pdf = startsAsPdf(pieces[0])
-				? URL.createObjectURL(new Blob(pieces as BlobPart[], { type: "application/pdf" }))
-				: null;
-		}
 		if (this.#opened?.path !== opened.path) this.#pageView = "page";
 		this.#forget(this.#opened);
+		const { file } = opened;
+		if (file && file.bytes <= MAX_PREVIEW_PDF_BYTES && extension(opened.path) === "pdf")
+			opened.pdf = new PdfView(baseName(opened.path), (signal) => this.#readWhole(file, signal));
 		this.#opened = opened;
 		this.#drawFile();
+	}
+
+	async #readWhole(file: CloudMemberFolderFile, signal: AbortSignal): Promise<Uint8Array> {
+		const whole = new Uint8Array(file.bytes);
+		let at = 0;
+		await this.#client!.readFilePieces(file, AbortSignal.any([signal, this.#signal()]), (piece) => {
+			whole.set(piece, at);
+			at += piece.length;
+		});
+		return whole;
 	}
 
 	#close(): void {
@@ -1316,8 +1312,7 @@ export class CompanyFolderBrowser {
 
 	#forget(opened: Opened | null): void {
 		if (opened?.image) URL.revokeObjectURL(opened.image);
-		const pdf = opened?.pdf;
-		if (pdf) setTimeout(() => URL.revokeObjectURL(pdf), PDF_TAB_LOADS_MS);
+		opened?.pdf?.dispose();
 	}
 
 	#iconButton(name: string, label: string, action: () => void): HTMLButtonElement {
@@ -1418,6 +1413,7 @@ export class CompanyFolderBrowser {
 			body = MARKDOWN.has(extension(opened.path))
 				? h("div", { class: "files-doc" }, markdown(opened.text))
 				: h("pre", { class: "files-text" }, opened.text);
+		else if (opened.pdf) body = opened.pdf.el;
 		else if (!file)
 			body = h(
 				"div",
@@ -1430,15 +1426,7 @@ export class CompanyFolderBrowser {
 				"div",
 				{ class: "files-blank" },
 				icon("file"),
-				h(
-					"span",
-					null,
-					opened.pdf === null
-						? t("This file is named like a PDF, but it isn't one.")
-						: opened.pdf
-							? t("The PDF opens in a tab of its own.")
-							: t("There's no preview for this file."),
-				),
+				h("span", null, t("There's no preview for this file.")),
 				h("small", null, fmtBytes(file.bytes)),
 			);
 		const actions: HTMLElement[] = [
@@ -1457,18 +1445,10 @@ export class CompanyFolderBrowser {
 							t("{size}: too large to download here.", { size: fmtBytes(file.bytes) }),
 						),
 			);
-		if (opened.pdf)
-			actions.unshift(
-				h(
-					"a",
-					{ class: "btn btn-primary", href: opened.pdf, target: "_blank", rel: "noopener noreferrer" },
-					t("Open PDF"),
-				),
-			);
 		if (opened.version) {
 			const path = opened.path;
 			actions.unshift(
-				button(t("Show the latest"), () => void this.#run(() => this.#reopen(path)), { primary: !opened.pdf }),
+				button(t("Show the latest"), () => void this.#run(() => this.#reopen(path)), { primary: true }),
 			);
 		}
 		this.#panel(

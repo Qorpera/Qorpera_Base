@@ -2391,17 +2391,21 @@ The web shows a files site in a frame on its own host (company views step 4, V1)
     frame may navigate to a site's host; only the door frames one. Not taken: adding `frame-src https://*.qorpera.com`
     to the app's own CSP, or moving the whole app to `strict-origin-when-cross-origin` with `https://*.qorpera.com` in
     its `form-action`.
-  - `/pdf-preview/` (`packages/web/public/pdf-preview/`) follows the same door pattern for inline PDF previews in
-    Studio `artifacts` blocks and Report view (`packages/web/src/app/views/surface-blocks/pdf.ts`), so the app's own `/*` CSP
-    stays free of `frame-src` and `blob:` framing. Its `_headers` entry removes the inherited `Content-Security-Policy`,
-    `X-Frame-Options` and `Permissions-Policy`, then sets `Permissions-Policy: camera=(), microphone=(), geolocation=(),
-    payment=(), usb=()`, `X-Frame-Options: SAMEORIGIN`, and `Content-Security-Policy: default-src 'none'; script-src
-    'self'; frame-src blob:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'`. The
-    parent viewer and `preview.js` check `event.source` and `event.origin === location.origin` both ways; `preview.js`
-    accepts one `Uint8Array`/`ArrayBuffer` payload, pins the Blob MIME type to `application/pdf`, frames the resulting
-    `blob:` URL, and revokes it on `pagehide`. `scripts/test-web-pdf-preview-browser.mjs` proves in Chromium under
-    `public/_headers` that valid PDFs render in Chromium's PDF viewer with `object-src 'none'`, `Open PDF` opens in a
-    new tab, and HTML bytes disguised as a PDF never execute script.
+  - `/pdf-preview/` is the one place a PDF is shown, for the company folder and for an interface's `artifacts` blocks and
+    Report view (`packages/web/src/ui/pdf-view.ts`; the frame's own code is `packages/web/src/pdf-frame`). Nothing hands
+    a PDF to the browser's viewer. Its `_headers` entry sets `Content-Security-Policy: sandbox allow-scripts;
+    default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src blob:; base-uri 'none'; form-action 'none';
+    frame-ancestors 'self'`, and the frame has the `sandbox="allow-scripts"` attribute too: no origin, no storage, no
+    request, no eval. The app hands it the bytes, the two workers, and by name the fonts, character maps and decoders a
+    file asks for, from a closed folder of its own assets. Pages come as canvases: no link, script, form or embedded file
+    of a PDF does anything. Form fields and stamps are drawn as they look.
+  - Limits (`pdf-frame/guard.ts`, `pdf-frame/frame.ts`): 32 MB a file, 500,000 drawing steps, 768 MB unpacked and 300
+    megapixels of images a page, 150 megapixels an image, 16.7 megapixels a canvas, 5 canvases, 1,000 pages; 20 seconds
+    to open and 30 to draw a page. Past one the frame is taken away and the view says so, or says that parts are missing.
+  - The library is `pdfjs-dist` at a pinned release, copied byte for byte by `scripts/vendor-pdfjs.mjs`, which also puts
+    the three calls to the guard in and records both in `src/vendor/pdfjs/SOURCE.json`.
+    `scripts/test-web-pdf-browser.mjs` proves all of this in Chromium, Firefox and WebKit
+    (`QORPERA_WEB_TEST_ENGINE`) under `public/_headers`.
 - The frame: own-host answers may be framed by the web's origins (`frame-ancestors 'self' <origins>`, no
   `X-Frame-Options`); a next host's may not. Views of a member's session are not counted (`site-*` questions).
 

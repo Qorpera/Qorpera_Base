@@ -1126,103 +1126,6 @@ describe("a folder-v2 company's Company File", () => {
 		expect(host.querySelector(".storage-title")?.textContent).toBe("Documents");
 	});
 
-	describe("a PDF", () => {
-		const link = (host: HTMLElement) => host.querySelector<HTMLAnchorElement>(".files-preview-actions a");
-		const said = (host: HTMLElement) => visibleText(host.querySelector(".files-blank > span"));
-		const handed = async () => {
-			const blob = vi.mocked(URL.createObjectURL).mock.calls.at(-1)?.[0] as Blob | undefined;
-			const reader = new FileReader();
-			const read = new Promise((done) => {
-				reader.onload = done;
-			});
-			if (blob) reader.readAsText(blob);
-			await read;
-			return [blob?.type, reader.result];
-		};
-		async function shown(path: string, text: string) {
-			const made = vi.mocked(URL.createObjectURL);
-			made.mockImplementation(() => `blob:pdf-${made.mock.calls.length}`);
-			const all = await opened();
-			all.fake.contents.set(path, text);
-			all.browser.reveal(path);
-			await settle();
-			return all;
-		}
-
-		it("opens in a tab of its own, and nothing of it is drawn in the app", async () => {
-			const { host } = await shown("Offer.PDF", "%PDF-1.7 latest");
-			expect(said(host)).toBe("The PDF opens in a tab of its own.");
-			expect(link(host)?.textContent).toBe("Open PDF");
-			expect([link(host)?.getAttribute("href"), link(host)?.target, link(host)?.rel]).toEqual([
-				"blob:pdf-1",
-				"_blank",
-				"noopener noreferrer",
-			]);
-			expect(await handed()).toEqual(["application/pdf", "%PDF-1.7 latest"]);
-			expect(host.querySelector(".files-preview :is(iframe, embed, object)")).toBeNull();
-			expect(action(host, "Download")).toBeDefined();
-		});
-
-		it("is the version on screen", async () => {
-			const { fake, host } = await shown("offer.pdf", "%PDF-1.7 latest");
-			const { items } = await fake.client.pathHistory("offer.pdf");
-			fake.client.pathHistory.mockResolvedValue({
-				asOfSeq: 4,
-				items: [{ ...items[0]!, file: file("%PDF-1.7 older") }],
-				next: null,
-			});
-			await click(action(host, "History"));
-			await click(host.querySelector(".folder-history-row button"));
-			expect(visibleText(host.querySelector(".files-note"))).toContain("An earlier version");
-			expect(link(host)?.getAttribute("href")).toBe("blob:pdf-2");
-			expect(await handed()).toEqual(["application/pdf", "%PDF-1.7 older"]);
-			expect(host.querySelectorAll(".files-preview-actions .btn-primary")).toHaveLength(1);
-		});
-
-		it("is not opened when it only calls itself one", async () => {
-			for (const text of ["<!doctype html><script>1</script>", "", `${" ".repeat(1024)}%PDF-1.7`]) {
-				const { host } = await shown("letter.pdf", text);
-				expect(said(host), text).toBe("This file is named like a PDF, but it isn't one.");
-				expect(link(host), text).toBeNull();
-				expect(action(host, "Download"), text).toBeDefined();
-			}
-			expect(URL.createObjectURL).not.toHaveBeenCalled();
-			const { host } = await shown("late.pdf", `${" ".repeat(1019)}%PDF-1.7`);
-			expect(link(host)).not.toBeNull();
-		});
-
-		it("only downloads where the browser shows none, and when it is large", async () => {
-			Object.defineProperty(navigator, "pdfViewerEnabled", { configurable: true, value: false });
-			try {
-				const { fake, host } = await shown("offer.pdf", "%PDF-1.7");
-				expect(said(host)).toBe("There's no preview for this file.");
-				expect(link(host)).toBeNull();
-				expect(fake.client.readFilePieces).not.toHaveBeenCalled();
-			} finally {
-				Reflect.deleteProperty(navigator, "pdfViewerEnabled");
-			}
-			const { fake, host, browser } = await opened();
-			const large = { ...file("%PDF-1.7"), bytes: 32 * 1024 * 1024 + 1 };
-			fake.client.read.mockResolvedValue({ asOfSeq: 4, entry: { ...entry("large.pdf", "x"), file: large } });
-			browser.reveal("large.pdf");
-			await settle();
-			expect(said(host)).toBe("There's no preview for this file.");
-			expect(action(host, "Download")).toBeDefined();
-			expect(fake.client.readFilePieces).not.toHaveBeenCalled();
-		});
-
-		it("keeps its address for a minute after its window closes, so the tab can load", async () => {
-			const { host } = await shown("offer.pdf", "%PDF-1.7");
-			vi.useFakeTimers();
-			host.querySelector<HTMLElement>('.files-preview-head [aria-label="Close offer.pdf"]')!.click();
-			await settle();
-			await vi.advanceTimersByTimeAsync(59_000);
-			expect(URL.revokeObjectURL).not.toHaveBeenCalled();
-			await vi.advanceTimersByTimeAsync(1_000);
-			expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:pdf-1");
-		});
-	});
-
 	it("opens a folder link in a document it shows, here", async () => {
 		const { fake, host } = await opened();
 		fake.contents.set(
@@ -1821,6 +1724,86 @@ describe("a folder-v2 company's Company File", () => {
 		expect(seam).toEqual(Uint8Array.of(2, 3));
 		expect(status(host)).toBe("site.zip is ready: your browser saves it in your downloads.");
 		expect(fake.client.readFile).toHaveBeenCalledTimes(1);
+	});
+
+	describe("a PDF", () => {
+		const view = (host: HTMLElement) => host.querySelector<HTMLElement>(".files-preview-body > .pdf-view");
+		const said = (host: HTMLElement) => visibleText(view(host)?.querySelector(".pdf-view-line"));
+		const tools = (host: HTMLElement) => ["Download", "History"].map((label) => action(host, label) !== undefined);
+		async function revealed(path: string, text = "%PDF-1.7") {
+			const all = await opened();
+			all.fake.contents.set(path, text);
+			all.browser.reveal(path);
+			await settle();
+			return all;
+		}
+
+		it("is shown in its window, with Download and History, as the version on screen has it", async () => {
+			const { fake, host, browser } = await revealed("Offer.PDF", "%PDF-1.7 latest");
+			expect(view(host)?.querySelector("iframe")?.getAttribute("sandbox")).toBe("allow-scripts");
+			expect(tools(host)).toEqual([true, true]);
+			expect(fake.client.readFilePieces.mock.calls.at(-1)?.[0]).toEqual(file("%PDF-1.7 latest"));
+			await click(action(host, "History"));
+			expect(view(host)).toBeNull();
+			const { items } = await fake.client.pathHistory("Offer.PDF");
+			fake.client.pathHistory.mockResolvedValue({
+				asOfSeq: 4,
+				items: [{ ...items[0]!, file: file("%PDF-1.7 older") }],
+				next: null,
+			});
+			await click(host.querySelector('.files-preview-head [aria-label^="Close"]'));
+			browser.reveal("Offer.PDF");
+			await settle();
+			await click(action(host, "History"));
+			await click(host.querySelector(".folder-history-row button"));
+			expect(visibleText(host.querySelector(".files-note"))).toContain("An earlier version");
+			expect(fake.client.readFilePieces.mock.calls.at(-1)?.[0]).toEqual(file("%PDF-1.7 older"));
+		});
+
+		it("has its window at once, which closes and gives way while the file is still read", async () => {
+			const all = await opened();
+			const { fake, host } = all;
+			const signals: AbortSignal[] = [];
+			fake.client.readFilePieces.mockImplementation((_file, signal) => {
+				signals.push(signal);
+				return new Promise(() => undefined);
+			});
+			fake.contents.set("slow.pdf", "%PDF-1.7");
+			fake.contents.set("other.pdf", "%PDF-1.7");
+			all.browser.reveal("slow.pdf");
+			await settle();
+			expect([said(host), tools(host)]).toEqual(["Opening the PDF…", [true, true]]);
+			all.browser.reveal("other.pdf");
+			await settle();
+			expect(host.querySelector(".files-preview-head h2")?.textContent).toBe("other.pdf");
+			expect(signals.map((signal) => signal.aborted)).toEqual([true, false]);
+			await click(host.querySelector('.files-preview-head [aria-label="Close other.pdf"]'));
+			expect(viewerOpen(host)).toBe(false);
+			expect(signals.map((signal) => signal.aborted)).toEqual([true, true]);
+			all.browser.reveal("readme.txt");
+			await settle();
+			expect(host.querySelector(".files-text")?.textContent).toBe("Hello.");
+		});
+
+		it("says in its window that it could not be read, and keeps Download and History", async () => {
+			const { fake, host, browser } = await opened();
+			fake.client.readFilePieces.mockRejectedValue(new Error("offline"));
+			fake.contents.set("offer.pdf", "%PDF-1.7");
+			browser.reveal("offer.pdf");
+			await settle();
+			expect(said(host)).toBe("The PDF could not be read just now. Close it and open it again, or download it.");
+			expect([viewerOpen(host), ...tools(host)]).toEqual([true, true, true]);
+		});
+
+		it("only downloads when it is large", async () => {
+			const { fake, host, browser } = await opened();
+			const large = { ...file("%PDF-1.7"), bytes: 32 * 1024 * 1024 + 1 };
+			fake.client.read.mockResolvedValue({ asOfSeq: 4, entry: { ...entry("large.pdf", "x"), file: large } });
+			browser.reveal("large.pdf");
+			await settle();
+			expect([view(host), ...tools(host)]).toEqual([null, true, true]);
+			expect(fake.client.readFilePieces).not.toHaveBeenCalled();
+		});
 	});
 
 	it("offers no download over 256 MiB, and says why", async () => {

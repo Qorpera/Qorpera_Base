@@ -1,12 +1,9 @@
 import type { StudioBinaryRef } from "@qorpera/contracts";
 import { h } from "../../../ui/dom.ts";
+import { PdfView } from "../../../ui/pdf-view.ts";
 import { t } from "../../../ui/preferences.ts";
 import type { StudioBinaryReader } from "../surface-studio-stage.ts";
 import { expandButton, type StudioFullscreen } from "./fullscreen.ts";
-
-export const PDF_PREVIEW_URL = "./pdf-preview/";
-export const PDF_PREVIEW_READY = "qorpera-pdf-preview-ready";
-export const PDF_PREVIEW_DATA = "qorpera-pdf-preview-data";
 
 export interface SurfacePdfCardOptions {
 	readonly path: string;
@@ -15,17 +12,6 @@ export interface SurfacePdfCardOptions {
 	readonly changed: boolean;
 	readonly slug?: string;
 	readonly fullscreen?: StudioFullscreen;
-}
-
-interface LoadedPdf {
-	readonly bytes: Uint8Array;
-	readonly url: string;
-}
-
-interface PendingPdfFrame {
-	readonly frame: WeakRef<HTMLIFrameElement>;
-	readonly bytes: Uint8Array;
-	readonly title: string;
 }
 
 export function formatPdfBytes(bytes: number): string {
@@ -44,86 +30,46 @@ export class SurfacePdfViewer {
 	readonly #read: StudioBinaryReader;
 	readonly #signal: AbortSignal;
 	readonly #lifetime = new AbortController();
-	readonly #entries = new Map<string, Promise<LoadedPdf>>();
-	readonly #pendingFrames = new Set<PendingPdfFrame>();
-	readonly #sentWindows = new WeakSet<Window>();
-	readonly #frameCleanup = new FinalizationRegistry<PendingPdfFrame>((entry) => {
-		this.#pendingFrames.delete(entry);
-	});
+	readonly #reads = new Map<string, Promise<Uint8Array>>();
+	readonly #urls = new Map<string, string>();
+	readonly #views = new Set<WeakRef<PdfView>>();
 
 	constructor(read: StudioBinaryReader, signal: AbortSignal) {
 		this.#read = read;
 		this.#signal = signal;
-		if (signal.aborted) {
-			this.dispose();
-			return;
-		}
-		signal.addEventListener("abort", () => this.dispose(), { once: true, signal: this.#lifetime.signal });
-		window.addEventListener(
-			"message",
-			(event) => {
-				const data = event.data as { type?: unknown } | null;
-				if (event.origin !== location.origin || data?.type !== PDF_PREVIEW_READY) return;
-				for (const pending of this.#pendingFrames) {
-					const frame = pending.frame.deref();
-					if (!frame) {
-						this.#pendingFrames.delete(pending);
-						this.#frameCleanup.unregister(pending);
-						continue;
-					}
-					if (!frame.isConnected) continue;
-					const target = frame.contentWindow;
-					if (!target || event.source !== target) continue;
-					if (this.#sentWindows.has(target)) return;
-					this.#sentWindows.add(target);
-					target.postMessage(
-						{ type: PDF_PREVIEW_DATA, bytes: pending.bytes, title: pending.title },
-						location.origin,
-					);
-					return;
-				}
-			},
-			{ signal: this.#lifetime.signal },
-		);
+		if (signal.aborted) this.dispose();
+		else signal.addEventListener("abort", () => this.dispose(), { once: true, signal: this.#lifetime.signal });
 	}
 
 	renderCard(options: SurfacePdfCardOptions): HTMLElement {
 		const { path, title, ref, changed, slug, fullscreen } = options;
 		const sizeText = formatPdfBytes(ref.bytes);
-		const openLink = h(
+		const download = h(
 			"a",
-			{
-				class: "btn btn-small studio-pdf-link",
-				target: "_blank",
-				rel: "noopener noreferrer",
-				"aria-disabled": "true",
-			},
-			t("Open PDF"),
-		);
-		const downloadLink = h(
-			"a",
-			{
-				class: "btn btn-small studio-pdf-link",
-				download: pdfDownloadName(path),
-				"aria-disabled": "true",
-			},
+			{ class: "btn btn-small studio-pdf-link", download: pdfDownloadName(path), "aria-disabled": "true" },
 			t("Download"),
+		);
+		this.#load(ref).then(
+			(bytes) => {
+				if (this.#lifetime.signal.aborted) return;
+				download.setAttribute("href", this.#url(ref, bytes));
+				download.removeAttribute("aria-disabled");
+			},
+			() => undefined,
 		);
 		const expand = fullscreen
 			? expandButton(title, () =>
 					fullscreen.openContent(
 						title,
-						(onClose) => this.#mountStage(ref, title, "studio-pdf-frame is-fullscreen", onClose),
+						(onClose) => {
+							const view = this.#view(ref, title);
+							onClose(() => view.dispose());
+							return view.el;
+						},
 						"frame",
 					),
 				)
 			: null;
-		const stage = this.#mountStage(ref, title, "studio-pdf-frame", undefined, (url) => {
-			openLink.setAttribute("href", url);
-			openLink.removeAttribute("aria-disabled");
-			downloadLink.setAttribute("href", url);
-			downloadLink.removeAttribute("aria-disabled");
-		});
 		return h(
 			"section",
 			{
@@ -137,88 +83,44 @@ export class SurfacePdfViewer {
 				h("h2", null, title),
 				sizeText ? h("span", { class: "studio-pdf-size" }, sizeText) : null,
 				changed ? h("span", { class: "studio-changed-pill" }, t("Updated")) : null,
-				h("div", { class: "studio-pdf-actions" }, openLink, downloadLink, expand),
+				h("div", { class: "studio-pdf-actions" }, download, expand),
 			),
-			stage,
+			this.#view(ref, title).el,
 		);
 	}
 
-	#mountStage(
-		ref: StudioBinaryRef,
-		title: string,
-		frameClass: string,
-		onClose?: (cleanup: () => void) => void,
-		onUrl?: (url: string) => void,
-	): HTMLElement {
-		const stage = h("div", { class: "studio-pdf-stage" }, h("p", { class: "studio-pdf-state" }, t("Loading PDF…")));
-		let closed = false;
-		let mountedEntry: PendingPdfFrame | undefined;
-		onClose?.(() => {
-			closed = true;
-			if (mountedEntry) {
-				this.#pendingFrames.delete(mountedEntry);
-				this.#frameCleanup.unregister(mountedEntry);
-			}
-		});
-		this.#load(ref).then(
-			({ bytes, url }) => {
-				if (closed || this.#signal.aborted || this.#lifetime.signal.aborted) return;
-				onUrl?.(url);
-				const frame = h("iframe", {
-					class: frameClass,
-					src: PDF_PREVIEW_URL,
-					referrerpolicy: "no-referrer",
-					title,
-				});
-				for (const existing of this.#pendingFrames) {
-					if (!existing.frame.deref()) {
-						this.#pendingFrames.delete(existing);
-						this.#frameCleanup.unregister(existing);
-					}
-				}
-				const entry: PendingPdfFrame = { frame: new WeakRef(frame), bytes, title };
-				mountedEntry = entry;
-				this.#pendingFrames.add(entry);
-				this.#frameCleanup.register(frame, entry, entry);
-				stage.replaceChildren(frame);
-			},
-			() => {
-				if (closed || this.#signal.aborted || this.#lifetime.signal.aborted) return;
-				stage.replaceChildren(h("p", { class: "studio-pdf-state is-error" }, t("This PDF can't be loaded.")));
-			},
-		);
-		return stage;
+	#view(ref: StudioBinaryRef, title: string): PdfView {
+		for (const held of this.#views) if (!held.deref()) this.#views.delete(held);
+		const view = new PdfView(title, () => this.#load(ref));
+		this.#views.add(new WeakRef(view));
+		return view;
 	}
 
-	#load(ref: StudioBinaryRef): Promise<LoadedPdf> {
-		let entry = this.#entries.get(ref.fileSha256);
-		if (!entry) {
-			// WHY: Pin the Blob MIME type to application/pdf so an untrusted mediaType can never open as active HTML.
-			entry = this.#read(ref, this.#signal).then((bytes) => {
-				if (this.#signal.aborted || this.#lifetime.signal.aborted) {
-					throw this.#signal.reason ?? new Error("Aborted");
-				}
-				const url = URL.createObjectURL(new Blob([bytes as BlobPart], { type: "application/pdf" }));
-				return { bytes, url };
-			});
-			entry.catch(() => {
-				if (this.#entries.get(ref.fileSha256) === entry) this.#entries.delete(ref.fileSha256);
-			});
-			this.#entries.set(ref.fileSha256, entry);
+	#url(ref: StudioBinaryRef, bytes: Uint8Array): string {
+		let url = this.#urls.get(ref.fileSha256);
+		if (!url) {
+			url = URL.createObjectURL(new Blob([bytes as BlobPart], { type: "application/octet-stream" }));
+			this.#urls.set(ref.fileSha256, url);
 		}
-		return entry;
+		return url;
+	}
+
+	#load(ref: StudioBinaryRef): Promise<Uint8Array> {
+		let reading = this.#reads.get(ref.fileSha256);
+		if (!reading) {
+			reading = this.#read(ref, this.#signal);
+			reading.catch(() => this.#reads.delete(ref.fileSha256));
+			this.#reads.set(ref.fileSha256, reading);
+		}
+		return reading;
 	}
 
 	dispose(): void {
 		this.#lifetime.abort();
-		for (const entry of this.#pendingFrames) this.#frameCleanup.unregister(entry);
-		this.#pendingFrames.clear();
-		for (const pending of this.#entries.values()) {
-			pending.then(
-				({ url }) => URL.revokeObjectURL(url),
-				() => {},
-			);
-		}
-		this.#entries.clear();
+		for (const held of this.#views) held.deref()?.dispose();
+		this.#views.clear();
+		for (const url of this.#urls.values()) URL.revokeObjectURL(url);
+		this.#urls.clear();
+		this.#reads.clear();
 	}
 }

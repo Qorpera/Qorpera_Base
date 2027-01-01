@@ -1,0 +1,9 @@
+.pdf-view { position: relative; display: grid; min-width: 0; height: min(720px, 74dvh); overflow: hidden; border: 1px solid var(--border); border-radius: 12px; background: var(--pane, var(--bg)); }
+.pdf-view[data-trouble] { height: auto; }
+.pdf-view > * { grid-area: 1 / 1; }
+.pdf-view-frame { display: block; width: 100%; height: 100%; border: 0; opacity: 0; }
+.pdf-view[data-opened] > .pdf-view-frame { opacity: 1; }
+.pdf-view-line { place-self: center; max-width: 420px; margin: 0; padding: 28px 20px; color: var(--text-muted); font-size: 14px; line-height: 1.5; text-align: center; }
+.storage-viewer .files-preview-body:has(> .pdf-view) { display: grid; padding: 0; overflow: hidden; }
+.storage-viewer .pdf-view { height: 100%; border: 0; border-radius: 0; }
+.studio-fullscreen-dialog.is-frame .pdf-view { flex: 1; width: 100%; height: 100%; min-height: 0; border: 0; }

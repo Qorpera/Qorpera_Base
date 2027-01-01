@@ -32,6 +32,24 @@ export const SHARED: Record<string, string> = {
 	Cancel: "Annuller",
 	Back: "Tilbage",
 	Open: "Åbn",
+	"Opening the PDF…": "Åbner PDF'en…",
+	"The PDF could not be read just now. Close it and open it again, or download it.":
+		"PDF'en kunne ikke læses lige nu. Luk den og åbn den igen, eller hent den.",
+	"This file is named like a PDF, but it isn't one.": "Filen hedder noget med PDF, men det er den ikke.",
+	"This PDF asks for a password. Download it to read it.": "PDF'en kræver en adgangskode. Hent den for at læse den.",
+	"This PDF is damaged and can't be shown. Download it to try another reader.":
+		"PDF'en er beskadiget og kan ikke vises. Hent den for at prøve et andet program.",
+	"This PDF is too heavy to show here. Download it to read it.":
+		"PDF'en er for tung til at blive vist her. Hent den for at læse den.",
+	"The PDF can't be shown just now. Download it to read it.":
+		"PDF'en kan ikke vises lige nu. Hent den for at læse den.",
+	"Page {page} of {pages}": "Side {page} af {pages}",
+	Larger: "Større",
+	Smaller: "Mindre",
+	"Only the first {shown} of {pages} pages are shown here. Download the PDF to read them all.":
+		"Kun de første {shown} af {pages} sider vises her. Hent PDF'en for at læse dem alle.",
+	"Parts of this PDF could not be drawn. Download it to see all of it.":
+		"Dele af PDF'en kunne ikke tegnes. Hent den for at se det hele.",
 	Remove: "Fjern",
 	Send: "Send",
 	Settings: "Indstillinger",

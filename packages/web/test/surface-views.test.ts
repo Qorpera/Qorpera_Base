@@ -2819,7 +2819,7 @@ describe("the surface page", () => {
 				}),
 				{
 					loadCloudFiles: vi.fn(async () => folderContents({})),
-					readCloudBinary: vi.fn(async () => new Uint8Array([0x25, 0x50, 0x44, 0x46])),
+					readCloudBinary: vi.fn(async () => new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d])),
 				},
 			);
 			await store.load();
@@ -2851,7 +2851,7 @@ describe("the surface page", () => {
 			)!;
 			expect(card).not.toBeNull();
 			await vi.waitFor(() =>
-				expect(card.querySelector("iframe.studio-pdf-frame")?.getAttribute("src")).toBe("./pdf-preview/"),
+				expect(card.querySelector(".pdf-view > iframe")?.getAttribute("src")).toBe("./pdf-preview/"),
 			);
 			expect(card.querySelector('a[download="q3-deck.pdf"]')?.getAttribute("href")).toBe("blob:q3-deck");
 			expect(view.el.querySelector(".surface-drawer-deliverable")?.classList.contains("is-open")).toBe(true);
@@ -2941,7 +2941,7 @@ describe("the surface page", () => {
 							{ "surfaces/research/appendix.pdf": basePdfRef },
 						),
 					),
-					readCloudBinary: vi.fn(async () => new Uint8Array([0x25, 0x50, 0x44, 0x46])),
+					readCloudBinary: vi.fn(async () => new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d])),
 				},
 			);
 			await store.load();
@@ -2989,7 +2989,7 @@ describe("the surface page", () => {
 							{ "surfaces/research/appendix.pdf": basePdfRef },
 						),
 					),
-					readCloudBinary: vi.fn(async () => new Uint8Array([0x25, 0x50, 0x44, 0x46])),
+					readCloudBinary: vi.fn(async () => new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d])),
 				},
 			);
 			await structuredStore.load();
