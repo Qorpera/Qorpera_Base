@@ -43,6 +43,7 @@ $$;
 create function pg_temp.tr_pass() returns void language plpgsql as $$
 begin
 	perform pg_temp.tr_committed();
+	update public.qorpera_code_repositories set care_enabled = false where care_enabled;
 	perform pg_temp.cis_claim('sessions');
 end $$;
 create function pg_temp.tr_token(p_number integer default 1) returns uuid language sql as $$

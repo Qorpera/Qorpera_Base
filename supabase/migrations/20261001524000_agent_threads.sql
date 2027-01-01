@@ -1586,8 +1586,12 @@ $$;
 -- WHY: the care of repositories waits for an hour in which no session of the company is in a turn, and a company that is always at work has none unless its threads make one.
 create function public.qorpera_threads_care_waits(p_profile_id uuid, p_at timestamptz)
 returns boolean language sql stable security definer set search_path = '' as $$
-	select exists (select 1 from public.qorpera_code_repositories as repository where repository.profile_id = p_profile_id and repository.care_enabled
-		and (repository.care_until > p_at or repository.next_care_at <= p_at and extract(epoch from p_at - repository.next_care_at)::bigint % 86400 < 3600))
+	select exists (select 1 from public.qorpera_code_repositories as repository
+		cross join lateral (select (date_trunc('day', p_at at time zone 'UTC') + interval '1 hour') at time zone 'UTC' as night) as today
+		where repository.profile_id = p_profile_id and repository.care_enabled and repository.next_care_at <= p_at
+			and p_at >= today.night and p_at < today.night + interval '4 hours' and p_at < greatest(repository.next_care_at, today.night) + interval '1 hour'
+			and exists (select 1 from public.qorpera_coding_executors as executor
+				where executor.environment_id = repository.environment_id and executor.enabled and executor.nas_machine_id_sha256 is not null))
 $$;
 
 create function public.qorpera_threads_care_together(p_profile_id uuid, p_at timestamptz)
@@ -1601,9 +1605,9 @@ returns text language sql stable security definer set search_path = '' as $$
 	select case when public.qorpera_threads_on(p_profile_id) then E'\n\n# The threads of the company\n'
 		|| 'This company works in threads: each is one agent with a goal of its own that is always at work, in everything the company has. Start no interface sessions and no missions here. '
 		|| 'Look at how they stand. When you know something one of them does not, tell it. What needs a member goes to the member.' || E'\n'
-		|| coalesce((select string_agg(format('%s. %s (%s%s): %s%s', thread.number, thread.name, standing.now, coalesce(', ' || standing.why, ''), thread.goal,
-			coalesce(E'\n   Last: ' || (select round.left_off from public.qorpera_thread_rounds as round where round.thread_id = thread.id and round.left_off is not null order by round.number desc limit 1), '')),
-			E'\n' order by thread.number) from public.qorpera_threads as thread cross join lateral public.qorpera_thread_now(thread) as standing
+		|| coalesce((select left(string_agg(format('%s. %s (%s%s): %s%s', thread.number, thread.name, standing.now, coalesce(', ' || standing.why, ''), thread.goal,
+			coalesce(E'\n   Last: ' || (select left(round.left_off, 300) from public.qorpera_thread_rounds as round where round.thread_id = thread.id and round.left_off is not null order by round.number desc limit 1), '')),
+			E'\n' order by thread.number), 9000) from public.qorpera_threads as thread cross join lateral public.qorpera_thread_now(thread) as standing
 			where thread.profile_id = p_profile_id and thread.state <> 'ended'), 'There are none yet. A member starts them.') end
 $$;
 
