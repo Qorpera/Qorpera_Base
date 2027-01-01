@@ -42,6 +42,21 @@ describe("the mail about a login", () => {
 			"You get this email because the login is yours. Nothing changes until you choose it in the app.",
 		]);
 	});
+	it("says that a company goes on with fewer agents, and then offers nothing to choose", () => {
+		const gone = { trouble: "signed_out", provider: "claude", refusal: null, times: 0, stopped: [], next: [], fewer: ["Alfa"] };
+		const { subject, text, html } = mail(gone);
+		assert.equal(subject, "You are signed out of Claude");
+		assert.deepEqual(text.split("\n\n"), [
+			"You are signed out of Claude.",
+			"Login: anna@login.test. Sign in again in Settings. Goes on with fewer agents: Alfa.",
+			"Open Qorpera: https://app.example.test/",
+			"You get this email because the login is yours. Nothing changes until you choose it in the app.",
+		]);
+		assert.ok(!html.includes("leave them off"));
+		assert.match(mail({ ...gone, language: "da" }).text, /Fortsætter med færre agenter: Alfa\./);
+		assert.match(mail({ ...gone, stopped: ["Beta"] }).text, /Stopped: Beta\. Goes on with fewer agents: Alfa\.\n\nAt the top of the app/);
+		assert.equal(parseLoginMails([row({ stopped: [], next: [], fewer: [] })]).jobs.length, 0);
+	});
 	it("speaks the language of the app, and names what each trouble is", () => {
 		const first = (changes: Record<string, unknown>) => mail({ language: "da", ...changes }).subject;
 		assert.equal(first({}), "2 virksomheder står stille: ChatGPT afviser dit login");

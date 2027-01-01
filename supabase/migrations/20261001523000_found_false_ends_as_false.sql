@@ -36,6 +36,9 @@ create table public.qorpera_to_prove_hand_ins (
 );
 create index qorpera_to_prove_hand_ins_entry on public.qorpera_to_prove_hand_ins(shown_entry_id);
 
+alter table public.qorpera_surface_escalations drop constraint qorpera_surface_escalations_reason_check,
+	add constraint qorpera_surface_escalations_reason_check check (reason in ('needs_input', 'failed', 'conflict', 'untried_ready', 'verified_ready',
+		'verification_requested', 'verification_failed', 'exploration_complete'));
 alter table public.qorpera_to_prove_findings enable row level security;
 alter table public.qorpera_to_prove_hand_ins enable row level security;
 revoke all on public.qorpera_to_prove_findings, public.qorpera_to_prove_hand_ins from public, anon, authenticated, service_role, qorpera_secret_broker;
@@ -71,19 +74,10 @@ returns text language sql stable security definer set search_path = '' as $$
 	from public.qorpera_to_prove_findings as finding where finding.session_id = p_session_id and finding.looked_at is not null
 $$;
 
-create function public.qorpera_to_prove_nobody_tried(p_session public.qorpera_surface_sessions)
+-- WHY: only qorpera_to_prove_ends writes this row, and it says why in the same step, so nothing is held back without a word.
+create function public.qorpera_to_prove_nobody_tried(p_session_id uuid)
 returns boolean language sql stable security definer set search_path = '' as $$
-	select (exists (select 1 from public.qorpera_to_prove_findings as finding where finding.session_id = p_session.id)
-			or p_session.to_prove_id is not null and public.qorpera_to_prove_asks_verdict() and exists (select 1 from public.qorpera_surfaces as surface
-				where surface.id = p_session.surface_id and surface.source_kind = 'code_repo'))
-		and not exists (select 1 from public.qorpera_to_prove as entry where entry.ended_by_session_id = p_session.id and entry.ended_as = 'proven')
-		and exists (select 1 from public.qorpera_surface_changes as change where change.session_id = p_session.id and change.status in ('staged', 'conflicted'))
-$$;
-
-create function public.qorpera_to_prove_waits_untried(p_session public.qorpera_surface_sessions)
-returns boolean language sql stable security definer set search_path = '' as $$
-	select p_session.review_policy <> 'critic' and p_session.state = 'ready'
-		and exists (select 1 from public.qorpera_to_prove_hand_ins as said where said.session_id = p_session.id and said.untried)
+	select exists (select 1 from public.qorpera_to_prove_hand_ins as said where said.session_id = p_session_id and said.untried)
 $$;
 
 create function public.qorpera_to_prove_finding_settles(p_finding_id uuid, p_same boolean, p_saw text)
@@ -197,7 +191,8 @@ end $$;
 create function public.qorpera_to_prove_ends(p_session public.qorpera_surface_sessions, p_text text)
 returns void language plpgsql security definer set search_path = '' as $$
 declare
-	v_untried constant boolean := public.qorpera_to_prove_nobody_tried(p_session);
+	v_untried constant boolean := not exists (select 1 from public.qorpera_to_prove as entry where entry.ended_by_session_id = p_session.id and entry.ended_as = 'proven')
+		and exists (select 1 from public.qorpera_surface_changes as change where change.session_id = p_session.id and change.status in ('staged', 'conflicted'));
 	v_text constant text := concat_ws(E'\n', public.qorpera_to_prove_found_line(p_session.id), nullif(btrim(p_text), ''),
 		case when v_untried then 'Nobody has tried what this session changed, so it waits for a member''s yes.' end);
 	v_request uuid;
@@ -226,6 +221,8 @@ declare
 	v_surface public.qorpera_surfaces%rowtype;
 	v_commit text;
 	v_stranger uuid;
+	v_entry public.qorpera_to_prove%rowtype;
+	v_why text;
 begin
 	select surface.* into v_surface from public.qorpera_surfaces as surface where surface.id = p_session.surface_id;
 	select finding.* into v_finding from public.qorpera_to_prove_findings as finding
@@ -261,14 +258,18 @@ begin
 		end if;
 		return true;
 	end if;
-	if public.qorpera_to_prove_asks_verdict() and v_surface.source_kind = 'code_repo'
-		and exists (select 1 from public.qorpera_to_prove as entry where entry.id = p_session.to_prove_id and entry.place = 'list')
-		and exists (select 1 from public.qorpera_surface_changes as change where change.session_id = p_session.id and change.status = 'staged')
-		and not exists (select 1 from public.qorpera_to_prove_hand_ins as said where said.session_id = p_session.id and said.shown_entry_id = p_session.to_prove_id) then
-		perform public.qorpera_to_prove_ends(p_session, concat_ws(E'\n', p_summary, 'It did not say whether its sentence holds, so no stranger was sent.'));
-		return true;
-	end if;
-	return false;
+	select entry.* into v_entry from public.qorpera_to_prove as entry where entry.id = p_session.to_prove_id;
+	if v_entry.id is null or v_surface.source_kind <> 'code_repo' or not public.qorpera_to_prove_asks_verdict()
+		or v_entry.ended_as = 'proven' and v_entry.ended_by_session_id = p_session.id
+		or not exists (select 1 from public.qorpera_surface_changes as change where change.session_id = p_session.id and change.status in ('staged', 'conflicted')) then return false; end if;
+	v_why := case when v_entry.place <> 'list' then 'Its sentence is not open any more, so no stranger was sent.'
+		when not exists (select 1 from public.qorpera_surface_changes as change where change.session_id = p_session.id and change.status = 'staged')
+			then 'Its change is in conflict with what landed since, so no stranger could try it.'
+		when not exists (select 1 from public.qorpera_to_prove_hand_ins as said where said.session_id = p_session.id and said.shown_entry_id = p_session.to_prove_id)
+			then 'It did not say whether its sentence holds, so no stranger was sent.' end;
+	if v_why is null then return false; end if;
+	perform public.qorpera_to_prove_ends(p_session, concat_ws(E'\n', p_summary, v_why));
+	return true;
 end $$;
 
 create function public.qorpera_to_prove_finding_looked(p_stranger public.qorpera_surface_sessions, p_session public.qorpera_surface_sessions,
@@ -287,8 +288,8 @@ begin
 end $$;
 
 revoke all on function public.qorpera_to_prove_asks_verdict(), public.qorpera_to_prove_found_line(uuid),
-	public.qorpera_to_prove_nobody_tried(public.qorpera_surface_sessions), public.qorpera_to_prove_finding_settles(uuid, boolean, text),
-	public.qorpera_to_prove_asks(), public.qorpera_to_prove_waits_untried(public.qorpera_surface_sessions), public.qorpera_to_prove_nobody_looks(uuid),
+	public.qorpera_to_prove_nobody_tried(uuid), public.qorpera_to_prove_finding_settles(uuid, boolean, text),
+	public.qorpera_to_prove_asks(), public.qorpera_to_prove_nobody_looks(uuid),
 	public.qorpera_to_prove_session_turns(), public.qorpera_to_prove_ends(public.qorpera_surface_sessions, text),
 	public.qorpera_to_prove_verdict_first(public.qorpera_surface_sessions, text),
 	public.qorpera_to_prove_finding_looked(public.qorpera_surface_sessions, public.qorpera_surface_sessions, text, text)
@@ -310,7 +311,7 @@ declare
 			E'''shownWhen'', entry.shown_when, ''commitSha'', p_session.origin_ref ->> ''triesCommit'')\n',
 			E'''shownWhen'', entry.shown_when, ''commitSha'', p_session.origin_ref ->> ''triesCommit'')\n'
 			|| E'\t\t\t|| coalesce((select jsonb_build_object(''doubted'', left(string_agg(distinct finding.part, ''; ''), 400)) from public.qorpera_to_prove_findings as finding\n'
-			|| E'\t\t\t\twhere finding.entry_id = entry.id and finding.same is distinct from true and finding.says = entry.says having count(*) > 0), ''{}'')\n'],
+			|| E'\t\t\t\twhere (finding.entry_id = entry.id and finding.same is distinct from true and finding.says = entry.says or finding.session_id = p_session.tries_session_id) having count(*) > 0), ''{}'')\n'],
 		array['public.qorpera_to_prove_turn(public.qorpera_surface_sessions)',
 			E'(select jsonb_build_object(''kind'', ''write'',\n', E'(select public.qorpera_to_prove_asks() || jsonb_build_object(''kind'', ''write'',\n'],
 		array['public.qorpera_to_prove_turn(public.qorpera_surface_sessions)',
@@ -348,13 +349,22 @@ declare
 			E'''verification_failed'', p_why, null);',
 			E'''verification_failed'', concat_ws(E''\\n'', public.qorpera_to_prove_found_line(p_session.id), p_why), null);'],
 		array['public.qorpera_surface_finish_verified_session(public.qorpera_surface_sessions,text)',
-			E'\tif v_session.review_policy <> ''none'' then\n\t\tupdate', E'\tif v_session.review_policy = ''critic'' or v_session.review_policy <> ''none'' and not public.qorpera_to_prove_nobody_tried(v_session) then\n\t\tupdate'],
+			E'\tif v_session.review_policy <> ''none'' then\n\t\tupdate', E'\tif v_session.review_policy = ''critic'' or v_session.review_policy <> ''none'' and not public.qorpera_to_prove_nobody_tried(v_session.id) then\n\t\tupdate'],
 		array['public.qorpera_surface_finish_verified_session(public.qorpera_surface_sessions,text)',
 			E'\t\t\tand v_session.applies_directly and v_surface.applies_directly then\n',
-			E'\t\t\tand v_session.applies_directly and v_surface.applies_directly and not public.qorpera_to_prove_nobody_tried(v_session) then\n'],
+			E'\t\t\tand v_session.applies_directly and v_surface.applies_directly and not public.qorpera_to_prove_nobody_tried(v_session.id) then\n'],
+		array['public.qorpera_surface_finish_verified_session(public.qorpera_surface_sessions,text)',
+			E'v_session.id, ''verified_ready'',', E'v_session.id, case when public.qorpera_to_prove_nobody_tried(v_session.id) and not v_session.verification_passed\n'
+			|| E'\t\t\t\t\tand public.qorpera_to_prove_asks_verdict() then ''untried_ready'' else ''verified_ready'' end,'],
+		array['public.qorpera_surface_emit_cofounder_escalation(uuid,text,text,jsonb)',
+			E'''conflict'', ''verified_ready'',', E'''conflict'', ''untried_ready'', ''verified_ready'','],
+		array['public.qorpera_surface_emit_cofounder_escalation(uuid,text,text,jsonb)',
+			E'if p_reason in (''verified_ready'',', E'if p_reason in (''untried_ready'', ''verified_ready'','],
+		array['public.qorpera_pin_wake_occurrence()',
+			E'v_surf_esc.reason in (''verified_ready'',', E'v_surf_esc.reason in (''untried_ready'', ''verified_ready'','],
 		array['public.qorpera_surface_approval_block(public.qorpera_surface_sessions,uuid)',
 			E'\t\tand (not p_session.verification_passed or p_session.state',
-			E'\t\tand (not p_session.verification_passed and not public.qorpera_to_prove_waits_untried(p_session) or p_session.state'],
+			E'\t\tand (not p_session.verification_passed and not (p_session.review_policy <> ''critic'' and public.qorpera_to_prove_nobody_tried(p_session.id)) or p_session.state'],
 		array['public.qorpera_native_surface_cancel_session_turn(uuid,uuid,text)',
 			E'\tvalues (v_session.profile_id, p_session_id, ''system'', v_reason);\n',
 			E'\tvalues (v_session.profile_id, p_session_id, ''system'', v_reason);\n\tperform public.qorpera_to_prove_nobody_looks(p_session_id);\n'],
