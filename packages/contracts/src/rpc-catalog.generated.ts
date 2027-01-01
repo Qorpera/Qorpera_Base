@@ -11,8 +11,8 @@ export interface RpcCatalogEntry {
 export const RPC_CATALOG_META = {
 	migrationCount: 1051,
 	lastMigration: "20261001525500_the_front_page_says_who.sql",
-	migrationsSha256: "0581c8796f5864c790d4624551bed72b86df6ea79fdf47202e1e1f00cb7b3fb1",
-	rpcCount: 3689,
+	migrationsSha256: "11b8f0d2105c96f7870ec1be56460ca91b0e02e24a7e8d01e32186519227aed4",
+	rpcCount: 3692,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -1726,8 +1726,11 @@ export const RPC_CATALOG = {
 	qorpera_keep_session_event_speaker: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_leave_check_ins_off: { overloads: [{ r: ["p_automation_ids","p_login"], o: [] }], roles: ["authenticated"] },
 	qorpera_leave_hosted_profile: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: ["authenticated","service_role"] },
+	qorpera_letter_addresses: { overloads: [{ r: ["p_call","p_key"], o: [] }], roles: [] },
 	qorpera_letter_answers: { overloads: [{ r: ["p_mail"], o: [] }], roles: [] },
-	qorpera_letters_wait: { overloads: [{ r: ["p_profile_id","p_user_id"], o: [] }], roles: [] },
+	qorpera_letter_call: { overloads: [{ r: ["p_review"], o: [] }], roles: [] },
+	qorpera_letter_may_answer: { overloads: [{ r: ["p_review"], o: [] }], roles: [] },
+	qorpera_letters_waiting: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: [] },
 	qorpera_light_ask_expires_at: { overloads: [{ r: ["p_created_at"], o: [] }], roles: [] },
 	qorpera_light_ask_input_valid: { overloads: [{ r: ["p_kind","p_input"], o: [] }], roles: [] },
 	qorpera_light_ask_json: { overloads: [{ r: ["p_ask"], o: [] }], roles: [] },

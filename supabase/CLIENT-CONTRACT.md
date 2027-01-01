@@ -3217,7 +3217,8 @@ and `threadId` on `made[]` of the company's read. `whyCode` on a thread names wh
 
 `20261001525500_the_front_page_says_who` adds `whyOwn` on a thread (the agent's own sentence beside a `back_` code), `answered` on a hand-in (`{yes, byUserId, at}`, null while it waits; `byUserId` is null for a no, whose
 sayer is not recorded), and on `day.live[]` of the company's read `yours` and `yoursAt`: how many of these changes the reader said yes to, and when the last one landed. `day.mailsWait` is how many letters
-wait for this reader's yes, and `qorpera_read_letters` lists a waiting letter of the company however long it has waited.
+this reader can say yes to, by the same condition as `answerIn`. `qorpera_read_letters` lists a waiting letter of the company however long it has waited, and with its whole text. `to`, `cc` and `bcc` stand apart.
+`cut` is true where a text is longer than what stands here; a page gives no yes to a letter with `cut`. On a session's page the title and the words of work that waits for a yes are never cut either.
 
 `qorpera_read_letters(p_profile_id uuid, p_thread_id uuid default null, p_hours integer default null)` → `{schema: "qorpera.letters/v1", letters[], more}` (`20261001524400_letters_can_be_opened`): what one
 thread sent, is sending or wants to send, or the whole company in the last 1 to 168 hours, the newest 100 first. Each letter is `{letterId, state: sent|sending|waits|failed, at, to[], cc[], subject, text, by, threadId,

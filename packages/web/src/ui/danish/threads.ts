@@ -373,4 +373,10 @@ export const THREADS: Readonly<Record<string, string>> = {
 	"A word to everybody no longer holds": "Noget, der blev sagt til alle, gælder ikke længere",
 	"It takes about {count} minutes, because the website is built first. Take it back for everybody?":
 		"Det tager cirka {count} minutter, fordi siden skal bygges først. Tag det tilbage for alle?",
+	"Hidden copy to {names}": "Skjult kopi til {names}",
+	"The letter is longer than what stands here. Read all of it before you answer.":
+		"Brevet er længere end det, der står her. Læs det hele, før du svarer.",
+	"The letter is longer than what stands here.": "Brevet er længere end det, der står her.",
+	"The answer is longer than what stands here. All of it stands in the mailbox.":
+		"Svaret er længere end det, der står her. Hele svaret ligger i postkassen.",
 };

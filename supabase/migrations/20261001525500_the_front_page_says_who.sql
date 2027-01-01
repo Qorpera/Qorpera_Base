@@ -43,12 +43,28 @@ returns jsonb language sql stable security definer set search_path = '' as $$
 	from public.qorpera_surface_changes as change where change.id = p_change_id
 $$;
 
-create function public.qorpera_letters_wait(p_profile_id uuid, p_user_id uuid)
-returns integer language sql stable security definer set search_path = '' as $$
-	select count(*)::integer from public.qorpera_action_reviews as review
-	where review.profile_id = p_profile_id and review.tool_name = 'send_mail' and review.decision = 'ask' and review.answer is null and review.consumed_at is null
-		and (review.approver_scope = 'member' and review.approver_user_id = p_user_id or review.approver_scope = 'owners_admins' and exists (
-			select 1 from public.qorpera_profile_members as member where member.profile_id = p_profile_id and member.user_id = p_user_id and member.role in ('owner', 'admin')))
+create function public.qorpera_letter_call(p_review public.qorpera_action_reviews)
+returns jsonb language sql stable security definer set search_path = '' as $$
+	select case when jsonb_typeof(read.call -> 'input') = 'object' then read.call -> 'input' else coalesce(read.call, '{}') end
+	from (select public.qorpera_mail_json_object(p_review.action ->> 'arguments') as call) as read
+$$;
+
+create function public.qorpera_letter_addresses(p_call jsonb, p_key text)
+returns jsonb language sql immutable set search_path = '' as $$
+	select coalesce(jsonb_agg(item.value order by item.place), '[]') from jsonb_array_elements(case when jsonb_typeof(p_call -> p_key) = 'array' then p_call -> p_key else '[]' end) with ordinality as item(value, place)
+	where jsonb_typeof(item.value) = 'string'
+$$;
+
+create function public.qorpera_letter_may_answer(p_review public.qorpera_action_reviews)
+returns boolean language sql stable security definer set search_path = '' as $$
+	select (p_review.approver_scope = 'member' and p_review.approver_user_id = auth.uid() or p_review.approver_scope = 'owners_admins' and public.qorpera_can_authorize_profile(p_review.profile_id))
+		and p_review.card_session_id is not null and public.qorpera_can_write_session(p_review.card_session_id)
+$$;
+
+create function public.qorpera_letters_waiting(p_profile_id uuid)
+returns setof public.qorpera_action_reviews language sql stable security definer set search_path = '' as $$
+	select review.* from public.qorpera_action_reviews as review where review.profile_id = p_profile_id and review.tool_name = 'send_mail' and review.decision = 'ask' and review.answer is null and review.consumed_at is null
+		and jsonb_typeof(review.action -> 'arguments') = 'string' and public.qorpera_letter_may_answer(review)
 $$;
 
 do $do$
@@ -57,9 +73,28 @@ declare v_i integer; v_definition text; v_count integer; v_patches constant text
 		$patch$'whyCode', public.qorpera_thread_why_code(standing.why), 'whyOwn', public.qorpera_thread_why_own(standing.why),$patch$],
 	array['public.qorpera_read_thread(uuid,bigint,integer)', $patch$'takeBack', public.qorpera_take_back_told(hand_in.change_id),$patch$,
 		$patch$'takeBack', public.qorpera_take_back_told(hand_in.change_id), 'answered', public.qorpera_hand_in_answered(hand_in.change_id),$patch$],
-	array['public.qorpera_company_day(uuid,uuid,timestamptz,timestamptz)', $patch$		'mailsSent', (select count(*)::integer$patch$, $patch$		'mailsWait', public.qorpera_letters_wait(p_profile_id, p_user_id),
+	array['public.qorpera_company_day(uuid,uuid,timestamptz,timestamptz)', $patch$		'mailsSent', (select count(*)::integer$patch$, $patch$		'mailsWait', (select count(*)::integer from public.qorpera_letters_waiting(p_profile_id) where p_user_id = auth.uid()),
 		'mailsSent', (select count(*)::integer$patch$],
 	array['public.qorpera_read_letters(uuid,uuid,integer)', $patch$in (select run.run_id from run) else review.created_at > v_since end$patch$, $patch$in (select run.run_id from run) else true end$patch$],
+	array['public.qorpera_read_letters(uuid,uuid,integer)', $patch$left(coalesce(asked.call #>> '{input,text}', asked.call ->> 'text'), 16000)$patch$,
+		$patch$coalesce(asked.call #>> '{input,text}', asked.call ->> 'text'), 'cut', false$patch$],
+	array['public.qorpera_read_letters(uuid,uuid,integer)', $patch$'text', left(mail.body, 16000),$patch$,
+		$patch$'text', mail.body, 'cut', false,$patch$],
+	array['public.qorpera_read_letters(uuid,uuid,integer)', $patch$'to', to_jsonb(public.qorpera_mail_call_recipients(asked.action ->> 'arguments')), 'cc', '[]'::jsonb,$patch$,
+		$patch$'to', public.qorpera_letter_addresses(public.qorpera_letter_call(asked.itself), 'to'), 'cc', public.qorpera_letter_addresses(public.qorpera_letter_call(asked.itself), 'cc'), 'bcc', public.qorpera_letter_addresses(public.qorpera_letter_call(asked.itself), 'bcc'),$patch$],
+	array['public.qorpera_read_letters(uuid,uuid,integer)', $patch$'cc', to_jsonb(mail.recipients_cc),$patch$,
+		$patch$'cc', to_jsonb(mail.recipients_cc), 'bcc', '[]'::jsonb,$patch$],
+	array['public.qorpera_read_letters(uuid,uuid,integer)', $patch$'answerIn', case when (asked.approver_scope = 'member' and asked.approver_user_id = auth.uid() or asked.approver_scope = 'owners_admins' and public.qorpera_can_authorize_profile(asked.profile_id))
+				and asked.card_session_id is not null and public.qorpera_can_write_session(asked.card_session_id) then asked.card_session_id end)$patch$,
+		$patch$'answerIn', case when public.qorpera_letter_may_answer(asked.itself) then asked.card_session_id end)$patch$],
+	array['public.qorpera_read_letters(uuid,uuid,integer)', $patch$select review.*, public.qorpera_mail_json_object(review.action ->> 'arguments') as call from$patch$,
+		$patch$select review.*, review as itself, public.qorpera_mail_json_object(review.action ->> 'arguments') as call from$patch$],
+	array['public.qorpera_letter_answers(public.qorpera_company_mail_outbox)', $patch$left(answer.message ->> 'text', 16000) end)$patch$,
+		$patch$left(answer.message ->> 'text', 16000) end, 'cut', answer.hidden is not true and char_length(answer.message ->> 'text') > 16000)$patch$],
+	array['public.qorpera_read_session_page(uuid)', $patch$'title', public.qorpera_one_line(change.title, 160),
+				'says', public.qorpera_one_line(coalesce(handed.notice, change.summary), 600),$patch$,
+		$patch$'title', case when change.status in ('staged', 'conflicted') then change.title else public.qorpera_one_line(change.title, 160) end,
+				'says', case when change.status in ('staged', 'conflicted') then coalesce(handed.notice, change.summary) else public.qorpera_one_line(coalesce(handed.notice, change.summary), 600) end,$patch$],
 	array['public.qorpera_company_day(uuid,uuid,timestamptz,timestamptz)', $patch$public.qorpera_change_undone(change) as undone$patch$,
 		$patch$public.qorpera_change_undone(change) as undone, change.resolved_at as yes_at$patch$],
 	array['public.qorpera_company_day(uuid,uuid,timestamptz,timestamptz)', $patch$			'withoutYes', count(*) filter (where not out.said_yes)) as told$patch$,
@@ -74,4 +109,5 @@ begin
 	end loop;
 end $do$;
 
-revoke all on function public.qorpera_thread_why_code(text), public.qorpera_thread_why_own(text), public.qorpera_hand_in_answered(uuid), public.qorpera_letters_wait(uuid, uuid) from public, anon, authenticated, service_role, qorpera_secret_broker;
+revoke all on function public.qorpera_thread_why_code(text), public.qorpera_thread_why_own(text), public.qorpera_hand_in_answered(uuid),
+	public.qorpera_letter_call(public.qorpera_action_reviews), public.qorpera_letter_addresses(jsonb, text), public.qorpera_letter_may_answer(public.qorpera_action_reviews), public.qorpera_letters_waiting(uuid) from public, anon, authenticated, service_role, qorpera_secret_broker;

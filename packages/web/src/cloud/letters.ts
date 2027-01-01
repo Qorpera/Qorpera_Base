@@ -9,6 +9,7 @@ export interface LetterAnswer {
 	readonly at: string;
 	readonly from: string;
 	readonly text: string | null;
+	readonly cut: boolean;
 }
 
 export interface Letter {
@@ -17,8 +18,10 @@ export interface Letter {
 	readonly at: string;
 	readonly to: readonly string[];
 	readonly cc: readonly string[];
+	readonly bcc: readonly string[];
 	readonly subject: string | null;
 	readonly text: string | null;
+	readonly cut: boolean;
 	readonly by: string;
 	readonly threadId: string | null;
 	readonly answers: readonly LetterAnswer[];
@@ -44,8 +47,10 @@ export function parseLetters(value: unknown): Letters {
 				at: timestamp(letter.at, "letter"),
 				to: each(letter.to, "letter", (address) => words(address, "letter")),
 				cc: each(letter.cc, "letter", (address) => words(address, "letter")),
+				bcc: each(letter.bcc ?? [], "letter", (address) => words(address, "letter")),
 				subject: letter.subject === null ? null : spoken(letter.subject),
 				text: letter.text === null ? null : spoken(letter.text),
+				cut: letter.cut !== false,
 				by: spoken(letter.by),
 				threadId: maybeUuid(letter.threadId, "letter"),
 				answers: each(letter.answers, "letter", (entry) => {
@@ -54,6 +59,7 @@ export function parseLetters(value: unknown): Letters {
 						at: timestamp(answer.at, "letter"),
 						from: text(answer.fromName, "letter") ?? text(answer.fromAddress, "letter") ?? "",
 						text: answer.text === null ? null : spoken(answer.text),
+						cut: answer.cut === true,
 					};
 				}),
 				answerIn: maybeUuid(letter.answerIn, "letter"),

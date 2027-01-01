@@ -197,8 +197,8 @@ export const COMPANY_HOME: Record<string, string> = {
 	"As far as Qorpera can see, nothing changed for anybody outside the company.":
 		"Så vidt Qorpera kan se, har intet ændret sig for nogen uden for virksomheden.",
 	"Start with {agent} or pick a conversation in the rail.": "Start med {agent}, eller vælg en samtale i sidepanelet.",
-	"An agent works with files and programs on a computer of its own. What it does there stands here only when it reaches somebody outside. What a live app's own server sends does not stand here.":
-		"En agent arbejder med filer og programmer på sin egen computer. Det, den gør dér, står her kun, når det når ud til nogen udenfor. Det, en live apps egen server sender, står her ikke.",
+	"Everything from the company's own addresses stands here. What went out from a connected mailbox has its text there. What an agent writes through a form on a website, or sends with a command, does not stand here.":
+		"Alt fra virksomhedens egne adresser står her. Fra en tilknyttet postkasse står teksten i den. Skriver en agent gennem en formular på en hjemmeside, eller sender den noget med en kommando, står det ikke her.",
 	"In members' private talks": "I medlemmers private samtaler",
 	"1 thing done there": "1 ting gjort der",
 	"{count} things done there": "{count} ting gjort der",

@@ -39,7 +39,7 @@ import { ThreadPage } from "../src/app/views/thread-page.ts";
 import { AGENT_COLOUR_HEX } from "../src/cloud/agent-colours.ts";
 import { CloudRpcError } from "../src/cloud/client.ts";
 import type { CompanySessionsView } from "../src/cloud/company-sessions.ts";
-import type { Letter, Letters } from "../src/cloud/letters.ts";
+import { type Letter, type Letters, parseLetters } from "../src/cloud/letters.ts";
 import { parseThreadPage, parseThreads, type ThreadsClient } from "../src/cloud/threads.ts";
 import { linkHref } from "../src/ui/dom.ts";
 import { setLanguagePreference } from "../src/ui/preferences.ts";
@@ -1519,10 +1519,20 @@ describe("what needs a person", () => {
 			text: "Hello Kim\n\nWe come on Wednesday.",
 			by: "Booking",
 			threadId: THREAD,
-			answers: [{ at: back(30), from: "Kim", text: "Fine." }],
+			answers: [{ at: back(30), from: "Kim", text: "Fine.", cut: false }],
 			answerIn: null,
+			cut: false,
+			bcc: [],
 		};
-		const waits = { ...sent, letterId: id(901), state: "waits" as const, answers: [], answerIn: id(50), subject: "" };
+		const waits = {
+			...sent,
+			letterId: id(901),
+			state: "waits" as const,
+			answers: [],
+			answerIn: id(50),
+			cut: false,
+			subject: "",
+		};
 		const none = await opened(page({ handIns: [] }));
 		expect(text(".thread-page-made")).toContain("Nothing yet.");
 		none.view.el.remove();
@@ -1576,6 +1586,54 @@ describe("what needs a person", () => {
 		expect(all(".letter")).toHaveLength(1);
 	});
 
+	it("gives a yes only to a letter that stands here in full, and says who else gets it", async () => {
+		const waits: Letter = {
+			letterId: id(901),
+			state: "waits",
+			at: back(2),
+			to: ["kim@example.invalid"],
+			cc: ["ole@example.invalid"],
+			bcc: ["lise@example.invalid"],
+			subject: "Hello",
+			text: "May I ask?",
+			cut: true,
+			by: "Booking",
+			threadId: THREAD,
+			answers: [],
+			answerIn: id(50),
+		};
+		await opened(page({ handIns: [] }), { letters: [waits] });
+		expect(all(".letter-body button")).toEqual([]);
+		expect(linkHref(document.querySelector(".letter-body a")!)).toBe(sessionHash(profileA.profileId, id(50)));
+		expect(text(".letter-none")).toBe(
+			"The letter is longer than what stands here. Read all of it before you answer.",
+		);
+		expect(all(".letter-cc").map((item) => item.textContent)).toEqual([
+			"Copy to ole@example.invalid",
+			"Hidden copy to lise@example.invalid",
+		]);
+		const { cut: _cut, bcc: _bcc, ...older } = { ...waits, at: back(2) };
+		const answers = [{ at: back(1), fromName: null, fromAddress: "kim@example.invalid", text: "Yes", cut: true }];
+		const read = parseLetters({ schema: "qorpera.letters/v1", letters: [{ ...older, answers }], more: false });
+		expect([read.letters[0]!.cut, read.letters[0]!.answers[0]!.cut]).toEqual([true, true]);
+	});
+
+	it("does not send a wish that would be cut for the agent that looks at it", async () => {
+		const { client } = await opened(page({ handIns: [SITE] }), { state: "live" });
+		await press("Ask for a change");
+		const words = document.querySelector<HTMLTextAreaElement>(".thread-no-why")!;
+		words.value = "x".repeat(1_001);
+		await press("Send", ".thread-yes");
+		expect(client.write).not.toHaveBeenCalled();
+		expect([text(".thread-no .thread-yes-problem"), words.value.length]).toEqual([
+			"It can be at most 1000 characters, and this is 1001.",
+			1_001,
+		]);
+		words.value = "x".repeat(1_000);
+		await press("Send", ".thread-yes");
+		expect(client.write).toHaveBeenCalledOnce();
+	});
+
 	it("answers a letter that waits where it stands, once, and leads to its card when that fails", async () => {
 		const waits: Letter = {
 			letterId: id(901),
@@ -1589,6 +1647,8 @@ describe("what needs a person", () => {
 			threadId: THREAD,
 			answers: [],
 			answerIn: id(50),
+			cut: false,
+			bcc: [],
 		};
 		const { answerLetter } = await opened(page({ handIns: [] }), { letters: [waits] });
 		answerLetter.mockResolvedValueOnce("The company is paused.");

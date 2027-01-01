@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- A yes needs the whole: a letter that waits stands on the page in full, with everybody who gets a copy, and has no press where it does not. A wish that would be cut for the agent that looks at it is not sent. Every company's day says what does not stand there.
 - The front page counts the reader's own yeses with the time of the last one, shows the company's name on a phone, and tells everybody something with one press where the company can do that (`app/views/tell-all.ts`), with who has heard it. A message that did not go keeps its words and says so in words that fit.
 - A letter that waits for a yes is answered where it stands (`app/answer-letter.ts`). "3 Claude plans" opens a small page that says which, how much of each is used and when it starts afresh (`app/views/plans-dialog.ts`).
 - Somebody else's answer to a card one is answering is told, with the receipt. Why an agent gives its goal back is said in the reader's language, and its own sentence stands beside it. Ending an agent stands apart from pausing it. Nobody reads the name of a database call any more, and where a company works with agents, an address sheet has no rooms for programmers.
