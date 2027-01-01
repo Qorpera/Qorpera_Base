@@ -1904,7 +1904,11 @@ export async function startClaudeCodeBox(
 			return await startBox(options, spawnBox, progress);
 		} catch (error) {
 			if (!(error instanceof ClaudeMemoryRefused) || !options.thread) throw error;
-			return await startBox({ ...options, thread: { ...options.thread, resumes: null } }, spawnBox, progress);
+			return await startBox(
+				{ ...options, prompt: options.thread.whenForgotten, thread: { ...options.thread, resumes: null } },
+				spawnBox,
+				progress,
+			);
 		}
 	} catch (error) {
 		throw claudeBoxStartFailure(error, progress.stage);
@@ -1970,7 +1974,14 @@ async function startBox(
 	});
 	if (options.thread && options.resumeSessionId !== undefined)
 		throw new Error("A thread's memory says what it resumes");
-	if (options.thread && !claudeTakesWords(options.prompt)) throw new Error("Invalid thread prompt");
+	if (
+		options.thread &&
+		!(
+			claudeTakesWords(options.prompt) &&
+			(options.thread.resumes === null || claudeTakesWords(options.thread.whenForgotten))
+		)
+	)
+		throw new Error("Invalid thread prompt");
 	if (options.review && options.attachReviewer) throw new Error("One reviewer judges a run");
 	const { folders, cwd } = resolveBoxFoldersAndCwd(options.homeFolders, options.cwd);
 	const guardTools = normalizeSubagentGuardTools(options.subagentGuardTools);
@@ -2375,7 +2386,10 @@ async function startBox(
 			const atOnce = claudeLinesAtOnce(said, MAX_WAITING_CHARS, overflow);
 			lines = atOnce.lines;
 			heard = Promise.all([exited, atOnce.read]).then(() => talking.end());
-			void talking.say(options.prompt).catch(() => undefined);
+			const forgotten = options.thread && options.thread.resumes !== null && resumed === undefined;
+			void talking
+				.say(forgotten ? (options.thread as ThreadBoxAsk).whenForgotten : options.prompt)
+				.catch(() => undefined);
 			if (resumed !== undefined) {
 				let timer: ReturnType<typeof setTimeout> | undefined;
 				const begun = await Promise.race([
@@ -2395,7 +2409,10 @@ async function startBox(
 			spoken = {
 				resumed: resumed !== undefined,
 				say: (words) => talking.say(words),
-				interrupt: () => talking.interrupt(),
+				interrupt: async () => {
+					await talking.interrupt();
+					void memory.save(talking.conversationId, signal, talking.lastRow);
+				},
 				finish: () => talking.finish(),
 				saveMemory: (conversationId, saving) => memory.save(conversationId, saving, talking.lastRow),
 			};

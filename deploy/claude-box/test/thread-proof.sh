@@ -40,7 +40,7 @@ systemd-run --quiet --pipe --wait --collect --uid=65534 --gid=65534 --working-di
 	-p ProtectSystem=strict -p ProtectHome=yes -p ProtectProc=invisible -p ProcSubset=all -p ProtectKernelTunables=no \
 	-p ProtectKernelModules=yes -p ProtectControlGroups=yes -p RestrictSUIDSGID=yes -p LockPersonality=yes -p PrivateTmp=yes \
 	-p "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK" -p TasksMax=1024 -p ReadWritePaths=$B \
-	-p UMask=0077 --setenv=PROOF_CODEX="$CODEX" "$(command -v node)" $P/thread-proof.mjs "$@" </dev/null 2>&1
+	-p UMask=0077 ${PROOF_ROUNDS:+--setenv=PROOF_ROUNDS=$PROOF_ROUNDS} --setenv=PROOF_CODEX="$CODEX" "$(command -v node)" $P/thread-proof.mjs "$@" </dev/null 2>&1
 echo "proof ended: $?"
 [[ -z $(pgrep -u 65534) ]] && echo "no process of the proof's account left"
 exit 0

@@ -309,8 +309,8 @@ const COMMAND_MS = 30_000;
 const KEEP_DAYS = 30;
 const FOLDER = `umask 077; d="$HOME/${STORE_FOLDER}"; mkdir -p -- "$d" && [ -O "$d" ] && chmod 700 -- "$d" && printf %s "$d"`;
 const JOIN =
-	'umask 077; cd -- "$1" || exit 4; new="$2.new-$3"; i=0; while [ "$i" -lt "$5" ]; do cat -- "$new.$i" || exit 5; i=$((i + 1)); done > "$new"; r=$?; rm -f -- "$new".*; ' +
-	'[ "$r" = 0 ] && [ "$(sha256sum < "$new" | cut -c1-64)" = "$4" ] || { rm -f -- "$new"; exit 6; }; sync -- "$new"; mv -f -- "$new" "$2.gz" || exit 7; ' +
+	'umask 077; cd -- "$1" || exit 4; new="$2.new-$3"; i=0; while [ "$i" -lt "$5" ]; do cat -- "$new.$i" || break; i=$((i + 1)); done > "$new"; ' +
+	'if [ "$(sha256sum < "$new" | cut -c1-64)" = "$4" ] && sync -- "$new" && mv -f -- "$new" "$2.gz"; then r=0; else r=6; fi; rm -f -- "$2".new-*; [ "$r" = 0 ] || exit "$r"; ' +
 	`find . -maxdepth 1 -type f ! -name "$2.gz" -mtime +${KEEP_DAYS} -delete; exit 0`;
 const LOAD = `f="$HOME/${STORE_FOLDER}/$1.gz"; [ -f "$f" ] && [ ! -L "$f" ] || exit 3; [ "$(stat -c %s -- "$f")" -le ${CLAUDE_MEMORY_MAX_PACKED_BYTES} ] || exit 4; exec base64 -w 0 -- "$f"`;
 
