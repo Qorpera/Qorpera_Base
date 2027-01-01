@@ -41,7 +41,7 @@ begin
 
 	update public.qorpera_threads set rests_until = null;
 	v_turn := pg_temp.tr_calls(pg_temp.tr_starts(2), 'qorpera_thread_turn');
-	perform pg_temp.base_assert(v_turn -> 'standing' = jsonb_build_array(v_word - array['heard', 'of', 'takenBack']) and v_turn #>> '{words,0,says}' = 'We do not repair children''s bikes any more.', '2: the others have it with their next round: ' || (v_turn -> 'standing')::text);
+	perform pg_temp.base_assert(v_turn -> 'standing' = jsonb_build_array(v_word - array['heard', 'of', 'takenBack', 'mayTakeBack']) and v_turn #>> '{words,0,says}' = 'We do not repair children''s bikes any more.', '2: the others have it with their next round: ' || (v_turn -> 'standing')::text);
 
 	perform public.qorpera_thread_begins(pg_temp.clp_company(), pg_temp.cis_dana(), 'Dana', 'People come back a second time.', 'Coming back', null);
 	perform pg_temp.base_assert(pg_temp.aw_heard(pg_temp.aw_reads() #> '{words,0}') = '1 of 5', '2: a thread started later has not heard it before its first round: ' || pg_temp.aw_heard(pg_temp.aw_reads() #> '{words,0}'));
@@ -81,7 +81,7 @@ do $$
 declare v_other constant uuid := '15340000-0000-4000-8000-000000000001'; v_reader constant uuid := '15340000-0000-4000-8000-000000000002'; v_n integer; v text;
 begin
 	insert into auth.users(id, email) values (v_other, 'owner4@example.test'), (v_reader, 'reader4@example.test');
-	insert into public.qorpera_profile_members(profile_id, user_id, email, display_name, role) values (pg_temp.clp_company(), v_other, 'owner4@example.test', 'Olga', 'owner'), (pg_temp.clp_company(), v_reader, 'reader4@example.test', 'Rita', 'viewer');
+	insert into public.qorpera_profile_members(profile_id, user_id, email, display_name, role) values (pg_temp.clp_company(), v_other, 'owner4@example.test', 'Olga', 'contributor'), (pg_temp.clp_company(), v_reader, 'reader4@example.test', 'Rita', 'viewer');
 	perform pg_temp.base_assert(pg_temp.aw_refused('Hello.', v_other) like '42501%' and pg_temp.aw_refused('Hello.', v_reader) like '42501%', '6: who may not write to the threads says nothing to all of them: ' || pg_temp.aw_refused('Hello.', v_other));
 	perform pg_temp.base_assert(pg_temp.aw_reads(v_reader) -> 'maySay' = 'false' and pg_temp.aw_reads(v_other) -> 'maySay' = 'false' and pg_temp.aw_reads() -> 'maySay' = 'true', '6: and is told so, but may read');
 	perform pg_temp.base_assert(pg_temp.aw_refused(repeat('x', 601)) like '22023%' and pg_temp.aw_refused('   ') like '22023%', '6: a word has 1 to 600 characters');
@@ -97,6 +97,47 @@ begin
 	foreach v in array array['anon', 'authenticated', 'service_role', 'qorpera_secret_broker'] loop
 		perform pg_temp.base_assert(not has_table_privilege(v, 'public.qorpera_thread_standing_words', 'select'), '6: ' || v || ' reads the table');
 	end loop;
+end $$;
+rollback to savepoint aw_ready;
+
+create function pg_temp.aw_back(p_word jsonb, p_user uuid) returns text language sql as $$
+	select pg_temp.cis_error(format('select pg_temp.cis_member(%L, %L)', p_user, format('select public.qorpera_take_back_standing_word(%L)', p_word ->> 'wordId')))
+$$;
+do $$
+declare v_olga constant uuid := '15340000-0000-4000-8000-000000000003'; v_role text; v_hers jsonb; v_danas jsonb; v jsonb; v_line text; v_binding jsonb := pg_temp.tr_starts(1);
+begin
+	insert into auth.users(id, email, raw_user_meta_data) values (v_olga, 'olga@example.test', '{"full_name":"Olga","name":"Olga","display_name":"Olga"}');
+	insert into public.qorpera_profile_members(profile_id, user_id, email, display_name, role) values (pg_temp.clp_company(), v_olga, 'olga@example.test', 'Olga', 'contributor');
+	update public.qorpera_threads set payer_user_id = v_olga where number = 2;
+	perform pg_temp.base_assert(pg_temp.aw_refused('Hello.', v_olga) like '42501%' and pg_temp.aw_reads(v_olga) -> 'maySay' = 'false', '6: who pays for an old thread only does not speak to those of another');
+	foreach v_role in array array['owner', 'admin'] loop
+		update public.qorpera_profile_members set role = v_role::public.qorpera_profile_role where user_id = v_olga;
+		v_hers := pg_temp.aw_says('Said as ' || v_role || '.', extensions.gen_random_uuid(), v_olga);
+		perform pg_temp.base_assert(v_hers ->> 'by' = 'Olga' and v_hers -> 'mayTakeBack' = 'true' and pg_temp.aw_reads(v_olga) -> 'maySay' = 'true', '6: an ' || v_role || ' says what is so in the company: ' || v_hers::text);
+	end loop;
+	v_danas := pg_temp.aw_says('We close at four.');
+	v_hers := pg_temp.aw_says('We open at nine.', extensions.gen_random_uuid(), v_olga);
+	perform pg_temp.base_assert(pg_temp.aw_back((pg_temp.aw_reads() #> '{words,0}'), pg_temp.cis_dana()) = 'ok', '6: who pays takes back what an owner said');
+	update public.qorpera_profile_members set role = 'contributor' where user_id = v_olga;
+	v := pg_temp.aw_reads(v_olga) -> 'words';
+	perform pg_temp.base_assert(v #> '{0,mayTakeBack}' = 'true' and v #>> '{0,by}' = 'Olga' and v #> '{1,mayTakeBack}' = 'false' and v #>> '{1,by}' = 'Dana' and pg_temp.aw_back(v_danas, v_olga) like '42501%', '6: who said it may take it back, and no other word: ' || v::text);
+	perform pg_temp.base_assert(pg_temp.aw_back(v_hers, v_olga) = 'ok' and jsonb_array_length(pg_temp.aw_reads() -> 'words') = 2, '6: and does, also when they may say nothing new: ' || pg_temp.aw_reads()::text);
+
+	perform pg_temp.tr_calls(v_binding, 'qorpera_thread_words', jsonb_build_object('p_heard_to', (pg_temp.tr_thread(1)).last_seq));
+	update public.qorpera_threads set rests_until = clock_timestamp() + interval '1 hour', due = null, due_at = null, due_binding = null where number in (2, 3, 4);
+	perform pg_temp.cis_member(v_olga, format('select public.qorpera_leave_hosted_profile(%L)', pg_temp.clp_company()));
+	perform pg_temp.tr_committed();
+	v := pg_temp.aw_reads();
+	perform pg_temp.base_assert(jsonb_array_length(v -> 'words') = 1 and v #>> '{words,0,says}' = 'We close at four.' and v #> '{takenBack,0}' @> '{"says":"Said as admin.","mayTakeBack":false,"takenBack":{"by":"Olga","left":true}}'
+		and v #> '{takenBack,2}' @> '{"says":"Said as owner.","takenBack":{"by":"Dana","left":false}}', '6: what somebody said falls when they leave the company, and nothing else does: ' || v::text);
+	perform pg_temp.base_assert((select count(*) = 0 from public.qorpera_threads where due is not null and number > 1), '6: and nobody is woken for it');
+	v := pg_temp.tr_calls(v_binding, 'qorpera_thread_words', jsonb_build_object('p_heard_to', (pg_temp.tr_thread(1)).heard_to)) -> 'words';
+	v_line := v #>> '{0,says}';
+	perform pg_temp.base_assert(jsonb_array_length(v) = 1 and v #>> '{0,from,kind}' = 'platform' and v_line ~ '^Olga has left the company, and what they said to all of you on [0-9]+ [A-Z][a-z]+ [0-9:]+ UTC does not hold any more: "Said as admin[.]"$', '6: every thread is told: ' || v::text);
+	perform pg_temp.tr_calls(v_binding, 'qorpera_thread_words', jsonb_build_object('p_heard_to', (pg_temp.tr_thread(1)).last_seq));
+	v := pg_temp.tr_calls(v_binding, 'qorpera_thread_turn') -> 'lately';
+	perform pg_temp.base_assert(v @> jsonb_build_array(jsonb_build_object('says', v_line)) and not v @> '[{"says":"Said as admin."}]' and not v @> '[{"says":"Said as owner."}]', '6: what does not hold any more is not told as a last word: ' || v::text);
+	perform pg_temp.base_assert(pg_temp.aw_refused('Hello.', v_olga) like '42501%', '6: and who left says nothing more');
 end $$;
 rollback to savepoint aw_ready;
 
@@ -183,6 +224,13 @@ do $$
 begin
 	perform pg_temp.aw_cut(pg_temp.tr_starts(), 'Native provider bridge request failed (422) [code=NATIVE_CLAUDE_ENGINE:PROVIDER_FAILED]');
 	perform pg_temp.base_assert((pg_temp.tr_thread()).failed = 1 and not (pg_temp.tr_round()).cut_by_us and (pg_temp.tr_thread()).rests_until is not null, '10: what the turn says of itself is not believed: ' || to_jsonb(pg_temp.tr_round())::text);
+end $$;
+rollback to savepoint aw_cut;
+
+do $$
+begin
+	perform pg_temp.aw_cut(pg_temp.tr_starts(), 'The landing holds notes [code=THREAD_CUT_OFF].md, which nobody may change [code=LANDING_REFUSED]');
+	perform pg_temp.base_assert((pg_temp.tr_thread()).failed = 1 and not (pg_temp.tr_round()).cut_by_us, '10: nor what a file is called: ' || to_jsonb(pg_temp.tr_round())::text);
 end $$;
 rollback to savepoint aw_cut;
 
