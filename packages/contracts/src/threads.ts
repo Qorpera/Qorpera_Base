@@ -119,6 +119,7 @@ export const THREAD_REFUSALS = [
 	"too_much",
 	"ended",
 	"not_allowed",
+	"wishes_open",
 ] as const;
 export type ThreadRefusal = (typeof THREAD_REFUSALS)[number];
 
@@ -145,6 +146,10 @@ export const THREAD_LIMITS = {
 	repeatChars: 200,
 	things: 8,
 	settled: 20,
+	wishes: 8,
+	wishChars: 1_000,
+	wishDidChars: 300,
+	wishSawChars: 300,
 	stopMs: 30_000,
 	pageEntries: 100,
 } as const;
@@ -167,6 +172,32 @@ export interface ThreadWord {
 	readonly says: string;
 	readonly answers: string | null;
 	readonly handInId: string | null;
+}
+
+export const THREAD_WISH_ANSWERS = ["met", "not_met", "unseen"] as const;
+export type ThreadWishAnswer = (typeof THREAD_WISH_ANSWERS)[number];
+
+export interface ThreadWish {
+	readonly wish: number;
+	readonly by: string;
+	readonly at: string;
+	readonly says: string;
+	readonly done: boolean | null;
+	readonly did: string | null;
+	readonly met: ThreadWishAnswer | null;
+	readonly saw: string | null;
+}
+
+export interface ThreadWishAsked {
+	readonly wish: number;
+	readonly by: string;
+	readonly says: string;
+}
+
+export interface ThreadWishSeen {
+	readonly wish: number;
+	readonly met: ThreadWishAnswer;
+	readonly saw: string;
 }
 
 export const THREAD_SETTLED_STATES = ["landed", "undone", "dropped"] as const satisfies readonly ThreadHandInState[];
@@ -295,6 +326,7 @@ export interface ThreadTurn {
 	readonly toProve: string | null;
 	readonly letters: readonly ThreadLetter[];
 	readonly mailboxes: readonly string[];
+	readonly wishes: readonly (ThreadWish & { readonly thing: string })[];
 	readonly company: string | null;
 }
 
@@ -315,6 +347,7 @@ export interface ThreadHandInAsk {
 	readonly summary: string;
 	readonly says: string;
 	readonly shownWhen: string;
+	readonly wishes?: readonly { readonly wish: number; readonly done: boolean; readonly did: string }[];
 }
 
 export interface ThreadFoundFalse {
@@ -405,6 +438,7 @@ export interface ThreadHandIn {
 	readonly summary: string;
 	readonly says: string;
 	readonly holds: readonly { readonly headSha: string; readonly title: string }[];
+	readonly wishes: readonly ThreadWish[];
 	readonly tried: { readonly worked: boolean; readonly saw: string } | null;
 	readonly mayDecide: boolean;
 	readonly askedAt: string;
@@ -678,6 +712,8 @@ export const THREAD_PROMISES = {
 		"A stranger that is stopped because its hand-in was revised says nothing: no word, and the hand-in stays as it was asked for.",
 		"started, recorded and settled speak of the repository, so they are the same for every thing that lies in it. started is false only while it has never had a commit. recorded is true only while a recorded change there has not landed: not for a hand-in that was only asked for, and not for one that was refused without a recorded change. settled holds what this thread has had landed, undone and dropped there, the newest first. checks is the switch of the repository of that hand-in.",
 		"holds lists what a stranger has seen come true of a hand-in, the oldest first, each with the commit it ended at. A no refuses all of it, unless qorpera_refuse_hand_in names what may come back. That call takes what was shown, each open change with its commit, and refuses with changed when it is not that any more. Then settled carries both lists, parts for what is refused and back for what may come back, the oldest first in each and together at most THREAD_LIMITS.settled, and the word to the thread names the commits. What is seen beyond that number joins the newest, so that the ends still cover every commit. Without them everything up to headSha is refused.",
+		"A wish is what a person wrote on the card of a hand-in (handInId, and no answer to a question). It is open until the next yes or no on that thing, and wish is its seq. qorpera_thread_hands_in takes wishes: for each, done true with one sentence on what was changed because of it, or done false and why not. When the field is there and leaves out an open wish of which nothing was said, or which was not met, it is refused with wishes_open.",
+		"The stranger who tries the hand-in gets the open wishes word for word as ThreadWishAsked, without what the thread says it did, except those it says it did not do. It answers each as ThreadWishSeen in checksSummary.wishes: all of them, once. One that is not met sends the hand-in back with what was seen. One that cannot be seen from outside stops nothing and stands there as unseen. met is null where nobody has looked.",
 		"Nothing of a thread is applied directly, whatever its thing allows: every hand-in waits for a yes.",
 		"What goes wrong with a hand-in is sent back with a word: a stranger who could not do it or could not try, a build or a check that failed, a clash when it lands. It starts no reconciliation and no run of the Co-Founder, and the thread's hand-ins start no run at all except a stranger. qorpera_reconcile_surface_changes refuses the change of a hand-in. The session of a hand-in has an origin_kind of its own, thread, which brings no check-in forward.",
 		"Nothing that happens to a hand-in cancels, archives or cleans up the worker of its thread. No hand-in names that worker, and that worker names no session.",

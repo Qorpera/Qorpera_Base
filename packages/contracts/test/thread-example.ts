@@ -135,6 +135,19 @@ const turn: ThreadTurn = {
 	toProve: "1. Somebody can book without calling.",
 	letters: [{ at: at(0), mailbox: "hello@example.invalid", from: "kim@example.invalid", subject: "Flat tyre" }],
 	mailboxes: ["hello@example.invalid"],
+	wishes: [
+		{
+			wish: 9,
+			thing: "website",
+			by: "Dana",
+			at: at(20),
+			says: "The button must be green.",
+			done: null,
+			did: null,
+			met: null,
+			saw: null,
+		},
+	],
 	company: null,
 };
 
@@ -167,6 +180,18 @@ const siteOnPage: ThreadHandIn = {
 	summary: "The front page has a button that opens the booking.",
 	says: "One gets from the front page to a booked time.",
 	holds: [{ headSha: "b".repeat(40), title: "Book a time" }],
+	wishes: [
+		{
+			wish: 9,
+			by: "Dana",
+			at: at(20),
+			says: "The button must be green.",
+			done: true,
+			did: "Every button is green now.",
+			met: "met",
+			saw: "The button is green.",
+		},
+	],
 	tried: { worked: true, saw: "I booked Wednesday at ten." },
 	mayDecide: true,
 	askedAt: at(8),

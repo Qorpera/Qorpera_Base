@@ -2835,6 +2835,9 @@ Five calls for signed-in members of the company; the shapes are `ThreadsPage`, `
   the detail `changed` when it does not wait any more or is not what was shown. `qorpera_discard_surface_session` refuses all of it.
 - The yes, publishing and taking back are the calls that exist, with the `sessionId` or `changeId` of the hand-in. A hand-in taken back or
   refused can be brought back with `qorpera_undo_surface_change`; it waits for a yes again, and is refused (`55000`) while newer work of the thread waits there.
+- `wishes` on a hand-in (`20261001524800`): what people wrote on its card since the last yes or no on that thing, each with `by`, `says`, `at`, what the agent says of it (`done`, `did`) and
+  what a stranger saw (`met` is `met`, `not_met`, `unseen` or null where nobody has looked, and `saw` in their own words). `done` false: it was not done, and `did` says why. What is `not_met` comes
+  before nobody: the hand-in is `sent_back`. A wish written after the hand-in was made is not in it; it is the newest line with that `handInId`.
 - A page hears changes on the live topic `threads`. `qorpera_read_company_sessions` lists no hand-ins: a thread at work is one row, and so is a stranger.
 
 ### The company as its sessions (20261001523500_company_as_sessions)
