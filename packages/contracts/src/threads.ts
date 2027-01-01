@@ -270,6 +270,11 @@ export interface ThreadLetter {
 	readonly subject: string;
 }
 
+export interface ThreadSecrets {
+	readonly things: readonly { readonly surfaceId: string; readonly names: readonly string[] }[];
+	readonly leftOut: readonly string[];
+}
+
 export interface ThreadTurn {
 	readonly schema: "qorpera.thread-turn/v1";
 	readonly thread: {

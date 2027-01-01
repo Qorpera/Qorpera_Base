@@ -12,6 +12,7 @@ import {
 	type JsonValue,
 	parseCloudCodingPullRequest,
 	parseCloudCodingRepository,
+	type ThreadSecrets,
 	UUID_PATTERN as UUID,
 } from "@qorpera/contracts";
 import { withAbortScopes } from "./abort-scope.ts";
@@ -530,6 +531,7 @@ export interface CloudCodingTurnContext {
 	};
 	machine: { newDisk: boolean };
 	readonly secretNames: readonly string[];
+	readonly threadSecrets?: ThreadSecrets;
 }
 export interface CloudCodingTurnCommand {
 	commandId: string;
@@ -639,7 +641,7 @@ export function parseCloudCodingTurnContext(
 	const item = closedRecord(
 		value,
 		["schema", "workerId", "sequence", "input", "earlierTurns", "omittedEarlierTurns", "commands"],
-		["machine", "secretNames"],
+		["machine", "secretNames", "threadSecrets"],
 	);
 	if (
 		item.schema !== "qorpera.coding-turn-context/v2" ||
@@ -729,21 +731,8 @@ export function parseCloudCodingTurnContext(
 		throw new Error("CODING_TURN_CONTEXT_INVALID");
 	const machine = Object.hasOwn(item, "machine") ? closedRecord(item.machine, ["newDisk"]) : { newDisk: false };
 	if (typeof machine.newDisk !== "boolean") throw new Error("CODING_TURN_CONTEXT_INVALID");
-	let secretNames: readonly string[] = [];
-	if (Object.hasOwn(item, "secretNames")) {
-		if (!Array.isArray(item.secretNames) || item.secretNames.length > 256)
-			throw new Error("CODING_TURN_CONTEXT_INVALID");
-		const seen = new Set<string>();
-		const parsedNames: string[] = [];
-		for (const name of item.secretNames) {
-			if (typeof name !== "string" || !SECRET_NAME.test(name) || seen.has(name))
-				throw new Error("CODING_TURN_CONTEXT_INVALID");
-			seen.add(name);
-			parsedNames.push(name);
-		}
-		parsedNames.sort();
-		secretNames = Object.freeze(parsedNames);
-	}
+	const secretNames = Object.hasOwn(item, "secretNames") ? parseSecretNames(item.secretNames) : [];
+	const threadSecrets = Object.hasOwn(item, "threadSecrets") ? parseThreadSecrets(item.threadSecrets) : undefined;
 	return {
 		input: { from: current.from, text: current.text, answers },
 		earlierTurns,
@@ -768,6 +757,32 @@ export function parseCloudCodingTurnContext(
 		},
 		machine: { newDisk: machine.newDisk },
 		secretNames,
+		...(threadSecrets ? { threadSecrets } : {}),
+	};
+}
+
+function parseSecretNames(value: unknown): readonly string[] {
+	if (!Array.isArray(value) || value.length > 256) throw new Error("CODING_TURN_CONTEXT_INVALID");
+	const names = new Set<string>();
+	for (const name of value) {
+		if (typeof name !== "string" || !SECRET_NAME.test(name) || names.has(name))
+			throw new Error("CODING_TURN_CONTEXT_INVALID");
+		names.add(name);
+	}
+	return Object.freeze([...names].sort());
+}
+
+function parseThreadSecrets(value: unknown): ThreadSecrets {
+	const secrets = closedRecord(value, ["things", "leftOut"]);
+	if (!Array.isArray(secrets.things) || secrets.things.length > 256) throw new Error("CODING_TURN_CONTEXT_INVALID");
+	return {
+		things: secrets.things.map((entry) => {
+			const thing = closedRecord(entry, ["surfaceId", "names"]);
+			if (typeof thing.surfaceId !== "string" || !UUID.test(thing.surfaceId))
+				throw new Error("CODING_TURN_CONTEXT_INVALID");
+			return { surfaceId: thing.surfaceId, names: parseSecretNames(thing.names) };
+		}),
+		leftOut: parseSecretNames(secrets.leftOut),
 	};
 }
 

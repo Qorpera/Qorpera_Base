@@ -147,6 +147,32 @@ describe("a round of a thread", () => {
 	});
 });
 
+describe("the secrets of its things", () => {
+	const surfaceId = "7a000000-0000-4000-8000-0000000000a1";
+
+	it("are named to it, with those left out", async () => {
+		const f = await threadTurnFixture({
+			context: {
+				secretNames: ["PAY_KEY"],
+				threadSecrets: { things: [{ surfaceId, names: ["PAY_KEY", "DB"] }], leftOut: ["DB"] },
+			},
+		});
+		const { error } = await f.run();
+		expect(error).toBeUndefined();
+		expect(f.claudes[0]?.heard[0]).toContain("Set in your shell: PAY_KEY. Not set, because different things");
+	});
+
+	it.each([
+		["a value beside the name", { things: [{ surfaceId, names: ["A"], values: ["x"] }], leftOut: [] }],
+		["a name that is none", { things: [], leftOut: ["a b"] }],
+		["a thing without an id", { things: [{ surfaceId: "shop", names: [] }], leftOut: [] }],
+	])("are refused with %s", async (_what, threadSecrets) => {
+		const f = await threadTurnFixture({ context: { threadSecrets } });
+		expect(String((await f.run()).error)).toContain("CODING_TURN_CONTEXT_INVALID");
+		expect(f.claudes).toHaveLength(0);
+	});
+});
+
 describe("the key of its memory", () => {
 	it("goes to the box and nowhere else", async () => {
 		const heard: string[] = [];

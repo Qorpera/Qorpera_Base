@@ -82,6 +82,7 @@ describe("what a thread reads", () => {
 			# Where your work stands
 			- "Book a time from the front page" (Website) waits for a person's yes. I booked Wednesday at ten.
 			- "Pay when you book" (App) was turned down. We want to see the bike first.
+			What waits for a yes is done. Go on with something else first; if that is in the same place, it goes along with what waits there.
 
 			# What must be true for the company and nobody has shown yet
 			1. Somebody can book without calling.
@@ -118,6 +119,7 @@ describe("what a thread reads", () => {
 			# Where your work stands
 			- "Book a time from the front page" (Website) waits for a person's yes. I booked Wednesday at ten.
 			- "Pay when you book" (App) was turned down. We want to see the bike first.
+			What waits for a yes is done. Go on with something else first; if that is in the same place, it goes along with what waits there.
 
 			# Said here before
 			- Ida, 5 January, 15:30 UTC: Tuesdays we are closed.
@@ -161,6 +163,16 @@ describe("what a thread reads", () => {
 		expect(full).toContain("# Letters you have sent");
 	});
 
+	it("names the secrets that are set in its shell, and those that are not because two things differ", () => {
+		const names = { set: ["PAY_KEY"], leftOut: ["DATABASE_URL"] };
+		for (const remembers of [true, false]) {
+			expect(threadPrompt(tenthRound, remembers, false, names)).toContain(
+				"Set in your shell: PAY_KEY. Not set, because different things have different ones: DATABASE_URL. The check of each hand-in has its own.",
+			);
+			expect(threadPrompt(tenthRound, remembers)).not.toMatch(/Set in your shell|Not set/);
+		}
+	});
+
 	it("is never empty", () => {
 		for (const reason of THREAD_ROUND_REASONS) {
 			const quiet: ThreadTurn = {
@@ -195,6 +207,14 @@ describe("what a thread reads", () => {
 			'- "Book a time from the front page" (Website) waits for a member\'s yes. A stranger tried it, and it works.',
 		);
 		expect(text).not.toContain("waits for a person's yes");
+	});
+
+	it("says that what waits for a yes is done, and only then", () => {
+		const note = "What waits for a yes is done.";
+		for (const remembers of [true, false]) {
+			expect(threadPrompt(tenthRound, remembers)).toContain(note);
+			expect(threadPrompt({ ...tenthRound, handIns: tenthRound.handIns.slice(1) }, remembers)).not.toContain(note);
+		}
 	});
 
 	it("keeps what others wrote apart from its own headings", () => {

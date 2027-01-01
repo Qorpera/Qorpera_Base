@@ -348,7 +348,8 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 					...(context.review ? { review: threadReview(context, turn, reviewer, memberWords) } : {}),
 				});
 				const remembers = turn.resumes !== null;
-				const prompt = threadPrompt(turn, remembers, recorded.machine.newDisk);
+				const names = { set: recorded.secretNames, leftOut: recorded.threadSecrets?.leftOut ?? [] };
+				const prompt = threadPrompt(turn, remembers, recorded.machine.newDisk, names);
 				await admitCodingExecution({
 					control: this.#control,
 					binding,
@@ -360,7 +361,7 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 				});
 				const ended = await this.#talk({
 					memoryKey,
-					whenForgotten: remembers ? threadPrompt(turn, false, recorded.machine.newDisk) : prompt,
+					whenForgotten: remembers ? threadPrompt(turn, false, recorded.machine.newDisk, names) : prompt,
 					identityRoot,
 					turnSignal,
 					context,

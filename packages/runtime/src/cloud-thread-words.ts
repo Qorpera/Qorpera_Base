@@ -86,8 +86,11 @@ function things(turn: ThreadTurnRead): string[] {
 	});
 }
 
+const WAITS_NOTE =
+	"What waits for a yes is done. Go on with something else first; if that is in the same place, it goes along with what waits there.";
+
 function handIns(turn: ThreadTurnRead): string[] {
-	return turn.handIns.flatMap(({ thing, title, state, lastWord }) => {
+	const stands = turn.handIns.flatMap(({ thing, title, state, lastWord }) => {
 		const words = HAND_IN_WORDS[state];
 		if (!words) return [];
 		const slug = turn.things.find((item) => item.slug === thing)?.title ?? thing;
@@ -95,6 +98,7 @@ function handIns(turn: ThreadTurnRead): string[] {
 		if (last?.startsWith(`"${title}"`)) return [`- "${title}" (${slug}) ${indented(last.slice(title.length + 2))}`];
 		return [`- "${title}" (${slug}) ${words}.${last ? ` ${indented(last)}` : ""}`];
 	});
+	return turn.handIns.some(({ state }) => state === "waiting") ? [...stands, WAITS_NOTE] : stands;
 }
 
 function others(turn: ThreadTurnRead): string[] {
@@ -135,7 +139,29 @@ function fitted(parts: readonly { readonly text: readonly string[]; readonly kee
 	return whole().slice(0, PROMPT_CHARS);
 }
 
-export function threadPrompt(turn: ThreadTurnRead, remembers: boolean, newMachine = false): string {
+export interface ThreadShellNames {
+	readonly set: readonly string[];
+	readonly leftOut: readonly string[];
+}
+
+function shellNames({ set, leftOut }: ThreadShellNames): string[] {
+	const said = [
+		...(set.length > 0 ? [`Set in your shell: ${set.join(", ")}.`] : []),
+		...(leftOut.length > 0
+			? [
+					`Not set, because different things have different ones: ${leftOut.join(", ")}. The check of each hand-in has its own.`,
+				]
+			: []),
+	];
+	return said.length > 0 ? [said.join(" ")] : [];
+}
+
+export function threadPrompt(
+	turn: ThreadTurnRead,
+	remembers: boolean,
+	newMachine = false,
+	names: ThreadShellNames = { set: [], leftOut: [] },
+): string {
 	const fresh = section("New", [...news(turn), ...(turn.letters.length > 0 ? [LETTERS_NOTE] : [])]);
 	const machine = newMachine
 		? [
@@ -169,6 +195,7 @@ export function threadPrompt(turn: ThreadTurnRead, remembers: boolean, newMachin
 			},
 			{ text: section(SENT_TITLE, sent(turn)), keep: 9 },
 			{ text: section("Your copies", behind.length > 0 ? things({ ...turn, things: behind }) : []), keep: 9 },
+			{ text: shellNames(names), keep: 9 },
 			{ text: section(othersTitle(turn), others(turn)), keep: 1 },
 		]);
 	}
@@ -190,6 +217,7 @@ export function threadPrompt(turn: ThreadTurnRead, remembers: boolean, newMachin
 		{ text: machine, keep: 9 },
 		{ text: fresh, keep: 9 },
 		{ text: section("What the company has made", things(turn)), keep: 9 },
+		{ text: shellNames(names), keep: 9 },
 		{ text: section("Where your work stands", handIns(turn)), keep: 9 },
 		{
 			text: section(

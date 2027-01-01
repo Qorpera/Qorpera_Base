@@ -379,6 +379,7 @@ export async function threadTurnFixture(
 		readonly remembers?: boolean;
 		readonly open?: ClaudeWorkerLogins["open"];
 		readonly newDisk?: boolean;
+		readonly context?: Record<string, unknown>;
 		readonly mailTool?: CloudNativeTool;
 		readonly review?: CloudThreadTurnContext["review"];
 		readonly leavingMs?: number;
@@ -419,6 +420,7 @@ export async function threadTurnFixture(
 				omittedEarlierTurns: coding.sequence - 1,
 				commands: { running: [], stopped: [], omitted: 0 },
 				machine: { newDisk: options.newDisk === true },
+				...options.context,
 			};
 		if (method === "qorpera_submit_coding_turn") {
 			coding.submission = args.p_submission as Record<string, unknown>;
