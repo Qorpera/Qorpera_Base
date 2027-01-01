@@ -162,8 +162,8 @@ describe("a round, played through", () => {
 
 	it("has one answer and one hand-in for each repository", () => {
 		const byRepository = new Map<string, string>();
-		for (const { repository, started, unlanded, settled } of exampleClaim.things) {
-			const answer = JSON.stringify([started, unlanded, settled]);
+		for (const { repository, started, recorded, settled } of exampleClaim.things) {
+			const answer = JSON.stringify([started, recorded, settled]);
 			expect(byRepository.get(repository.name) ?? answer).toBe(answer);
 			byRepository.set(repository.name, answer);
 		}

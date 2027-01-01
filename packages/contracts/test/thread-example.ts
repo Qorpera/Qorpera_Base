@@ -45,7 +45,7 @@ export const exampleClaim: ThreadClaim = {
 			repository: repository("website"),
 			subpath: null,
 			started: true,
-			unlanded: false,
+			recorded: false,
 			settled: [{ state: "landed", headSha: sha("9") }],
 		},
 		{
@@ -55,7 +55,7 @@ export const exampleClaim: ThreadClaim = {
 			repository: repository("app"),
 			subpath: "web",
 			started: true,
-			unlanded: true,
+			recorded: true,
 			settled: [],
 		},
 	],
