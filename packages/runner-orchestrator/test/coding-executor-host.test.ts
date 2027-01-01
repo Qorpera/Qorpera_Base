@@ -31,7 +31,7 @@ import {
 	parseCodingGuestAnswer,
 	parseCodingGuestRequest,
 } from "@qorpera/contracts";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { type CodeCheck, type CodeSiteRecipe, codeChecksTail } from "../src/code-checks.ts";
 import { CODE_RESTORING } from "../src/code-host-repositories.ts";
 import {
@@ -6667,9 +6667,53 @@ describe("a run of a repository's checks in the session's machine (own code stor
 	});
 
 	describe("a run whose command does not stop (release review r1, F1)", () => {
-		/** A run whose one check never ends by itself, past a budget of 300 ms: its stop is what the test says. */
-		const stuck = async (stopMs?: number) => {
-			const f = await checksFixture({ budgetMs: 300, ...(stopMs === undefined ? {} : { stopMs }) });
+		const BUDGET_UNTIL_OUTPUT_IS_READ_MS = 301;
+		const STOP_UNTIL_FOURTH_CANCEL_MS = 303;
+		const boundedFixture = async (options: { budgetMs?: number } = {}) => {
+			const real = AbortSignal.timeout.bind(AbortSignal);
+			let over = false;
+			let stopPassedAt = Number.NEGATIVE_INFINITY;
+			let runsOn = (_commandId: string): boolean => false;
+			const passesOnce = (seen: () => boolean, passed = (): void => {}): AbortSignal => {
+				const bound = new AbortController();
+				void (async () => {
+					while (!over && !seen()) await new Promise((resolve) => setTimeout(resolve, 1));
+					passed();
+					bound.abort(new DOMException("The operation was aborted due to timeout", "TimeoutError"));
+				})();
+				return bound.signal;
+			};
+			const timeouts = vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
+				const reads = mocked.guestOutput.mock.calls.length;
+				const cancelled = mocked.guestCancel.mock.calls.length;
+				if (ms === BUDGET_UNTIL_OUTPUT_IS_READ_MS)
+					return passesOnce(() =>
+						mocked.guestOutput.mock.calls
+							.slice(reads)
+							.some(([request]) => runsOn((request as { commandId: string }).commandId)),
+					);
+				if (ms === STOP_UNTIL_FOURTH_CANCEL_MS)
+					return passesOnce(
+						() => mocked.guestCancel.mock.calls.length - cancelled >= 4,
+						() => {
+							stopPassedAt = performance.now();
+						},
+					);
+				return real(ms);
+			});
+			onTestFinished(() => {
+				over = true;
+				timeouts.mockRestore();
+			});
+			const f = await checksFixture({ ...options, stopMs: STOP_UNTIL_FOURTH_CANCEL_MS });
+			runsOn = (commandId) => {
+				const command = f.commands.get(commandId);
+				return command !== undefined && checkOf(command.run) !== undefined && command.ending.state === "running";
+			};
+			return { ...f, sinceStopPassed: () => performance.now() - stopPassedAt };
+		};
+		const stuck = async () => {
+			const f = await boundedFixture({ budgetMs: BUDGET_UNTIL_OUTPUT_IS_READ_MS });
 			f.ending((run) => (checkOf(run) ? { state: "running", printed: "building\n" } : {}));
 			return f;
 		};
@@ -6766,13 +6810,13 @@ describe("a run of a repository's checks in the session's machine (own code stor
 			expect(f.logged).toContainEqual(expect.objectContaining({ step: "ended", index: 1, stopped: false }));
 			// The retry: the earlier check is cancelled and read again within the bound, still runs, and no copy starts.
 			const asked = cancels().length;
-			const started = performance.now();
+			expect(f.sinceStopPassed()).toBeLessThan(5_000);
 			expect(await f.run(CHECKS.slice(0, 1), 2)).toEqual({
 				state: "not_run",
 				why: "machine",
 				code: "CODE_CHECKS_EARLIER_RUN_NOT_STOPPED",
 			});
-			expect(performance.now() - started).toBeLessThan(5_000);
+			expect(f.sinceStopPassed()).toBeLessThan(5_000);
 			expect(f.ran()).toHaveLength(2);
 			expect(cancels().length).toBeGreaterThan(asked);
 			expect(new Set(cancels())).toEqual(new Set([check]));
@@ -6811,7 +6855,7 @@ describe("a run of a repository's checks in the session's machine (own code stor
 		 * finds nothing there: `cancelled`, for now. Then the lost start lands, before the retry's folder exists: the guest
 		 * runs it (`running`), as a test server would run on. `stops` says whether the guest's cancel of it ends it. */
 		const landsLate = async (stops: boolean) => {
-			const f = await checksFixture();
+			const f = await boundedFixture();
 			const older = runName(f.claim.sequence, 1);
 			const run = mocked.guestRun.getMockImplementation()!;
 			const lost: CodingGuestRunRequest[] = [];
@@ -6916,7 +6960,7 @@ describe("a run of a repository's checks in the session's machine (own code stor
 		 * before the retry's folder exists (at the retry's first guest call, the stand-in guest shows it `running`). `stops`
 		 * says whether the guest's cancel of the landed command ends it. */
 		const timesOut = async (stops: boolean) => {
-			const f = await checksFixture();
+			const f = await boundedFixture();
 			const older = runName(f.claim.sequence, 1),
 				newer = runName(f.claim.sequence, 2);
 			const run = mocked.guestRun.getMockImplementation()!,
@@ -7012,7 +7056,7 @@ describe("a run of a repository's checks in the session's machine (own code stor
 		});
 
 		it("looks again after the next fence at a check whose receipt ended it as unconfirmed (review round 6, F1)", async () => {
-			const f = await checksFixture();
+			const f = await boundedFixture();
 			// The guest lost the check: its receipt says `unconfirmed`, with no word of how it ended.
 			f.ending((run) => (checkOf(run) ? { state: "lost" } : {}));
 			expect(await f.run(CHECKS.slice(0, 1))).toEqual({
@@ -7032,7 +7076,7 @@ describe("a run of a repository's checks in the session's machine (own code stor
 		});
 
 		it("looks again after the next fence at a check the machine showed nothing of when it ended (review round 6, F1)", async () => {
-			const f = await checksFixture();
+			const f = await boundedFixture();
 			// The check ends at once; then the machine's disk can no longer be said (`hidden`: `unconfirmed`), so nothing of
 			// the command may be shown, and one may still run there.
 			let armed: number | undefined;
@@ -7064,7 +7108,7 @@ describe("a run of a repository's checks in the session's machine (own code stor
 		});
 
 		it("lets a copy whose start was never acknowledged land after the retry began: the retry is not held back, and the late copy does nothing (review round 4, F1)", async () => {
-			const f = await checksFixture();
+			const f = await boundedFixture();
 			const older = runName(f.claim.sequence, 1),
 				newer = runName(f.claim.sequence, 2);
 			// The first run's copy never reaches the guest while the host asks: every start's answer is lost.

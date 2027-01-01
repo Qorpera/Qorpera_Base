@@ -3010,11 +3010,12 @@ describe("multi-batch boundary commits", () => {
 	it("preserves early 413 status and rejects truncated responses without hanging in GatewayUploads", async () => {
 		const token = "t".repeat(43);
 		let mode: "reject413" | "truncate" = "reject413";
+		let hangUp = (): void => {};
 		const server = createHttpServer((req, res) => {
 			if (mode === "reject413") {
-				res.writeHead(413, { connection: "close" });
-				res.end();
-				req.socket.destroy();
+				res.writeHead(413, { "content-length": "100" });
+				res.write("partial");
+				hangUp = () => req.socket.destroy();
 				return;
 			}
 			res.writeHead(200, { "content-length": "100" });
@@ -3033,17 +3034,20 @@ describe("multi-batch boundary commits", () => {
 
 		const payload = Buffer.alloc(2 * 1024 * 1024, 7);
 		const u1 = uploads.start(ENV, actor, "intent-413", hashOf(payload), payload.byteLength);
-		let err413: unknown;
-		try {
-			await u1.write(payload.subarray(0, 64 * 1024));
-			await new Promise<void>((resolve) => setTimeout(resolve, 25));
-			await u1.write(payload.subarray(64 * 1024));
-			await u1.end();
-		} catch (error) {
-			err413 = error;
+		const writing = (from: number, to: number): Promise<unknown> =>
+			u1.write(payload.subarray(from, to)).then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+		let refused = await writing(0, 64 * 1024);
+		for (let at = 64 * 1024; refused === undefined && at < payload.byteLength; at += 1024) {
+			await new Promise<void>((resolve) => setTimeout(resolve, 5));
+			refused = await writing(at, at + 1024);
 		}
-		expect(err413).toBeInstanceOf(ProtocolError);
-		expect((err413 as ProtocolError).code).toBe("TOO_LARGE");
+		expect(refused).toBeInstanceOf(ProtocolError);
+		expect(refused).toMatchObject({ code: "TOO_LARGE" });
+		hangUp();
+		await expect(u1.end()).rejects.toMatchObject({ code: "TOO_LARGE" });
 
 		mode = "truncate";
 		const small = Buffer.from("hello");

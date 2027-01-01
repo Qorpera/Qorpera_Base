@@ -219,6 +219,8 @@ export async function mainLoopWhile(work: () => Promise<void>): Promise<{ longes
 
 export const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
+export const arrives = (check: () => void) => vi.waitFor(check, { timeout: 20_000 });
+
 export const frameOf = (type: number, member: number, payload: Buffer = Buffer.alloc(0)) => {
 	const head = Buffer.alloc(9);
 	head.writeUInt32BE(payload.byteLength, 0);

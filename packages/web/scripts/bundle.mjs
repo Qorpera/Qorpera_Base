@@ -8,9 +8,9 @@
 // stream imports it again (the computer window shows pictures since 20260930712000).
 // theme.js is a separate classic script for the head.
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { join, relative, resolve, sep } from "node:path";
-import { transformSync } from "esbuild";
+import { buildSync, transformSync } from "esbuild";
 import { assertMemberWebInputs } from "../../../scripts/check-headless-packages.mjs";
 import { designPxPlugin, readUiScale } from "./design-px.mjs";
 
@@ -52,6 +52,53 @@ export function siteDoorAssets({ root, serve = false }) {
 	const js = readFileSync(join(root, "public", script));
 	const html = template.replace(src, `src="./door.js${version(js)}"`);
 	return { url: `./site-door/${version(html)}`, shell, script, html };
+}
+
+const builtPdf = new Map();
+
+export function pdfAssets({ root, serve = false }) {
+	const key = `${root} ${serve}`;
+	const kept = builtPdf.get(key);
+	if (kept) return kept;
+	const vendor = join(root, "src/vendor/pdfjs");
+	const at = (name) => serve ? name : `build/${name}`;
+	const hash = (bytes) => createHash("sha256").update(bytes).digest("hex").slice(0, 12);
+	const script = (part) => {
+		const { outputFiles } = buildSync({
+			absWorkingDir: root,
+			entryPoints: [join(root, `src/pdf-frame/${part}.ts`)],
+			bundle: true,
+			format: "iife",
+			platform: "browser",
+			target: ["es2022"],
+			minify: !serve,
+			legalComments: "none",
+			write: false,
+			logLevel: "silent",
+		});
+		const bytes = outputFiles[0].contents;
+		return { file: at(`pdf-${part}-${hash(bytes)}.js`), bytes };
+	};
+	const [frame, reader, painter] = ["frame", "reader", "painter"].map(script);
+	const held = readdirSync(join(vendor, "data"), { recursive: true, withFileTypes: true })
+		.filter((entry) => entry.isFile())
+		.map((entry) => ({ name: relative(join(vendor, "data"), join(entry.parentPath, entry.name)).split(sep).join("/"), bytes: readFileSync(join(entry.parentPath, entry.name)) }))
+		.sort((a, b) => a.name < b.name ? -1 : 1);
+	const data = at(`pdf-data-${hash(Buffer.concat(held.map(({ bytes }) => bytes)))}`);
+	const shell = "pdf-preview/index.html";
+	const src = 'src="./frame.js"';
+	const template = readFileSync(join(root, "public", shell), "utf8");
+	if (template.split(src).length !== 2) throw new Error(`${shell} must contain ${src} exactly once`);
+	const assets = {
+		shell,
+		html: template.replace(src, `src="../${frame.file}"`),
+		files: [frame, reader, painter, ...held.map(({ name, bytes }) => ({ file: `${data}/${name}`, bytes }))],
+		scripts: [frame.file, reader.file, painter.file],
+		license: join(vendor, "LICENSE"),
+		urls: { reader: `./${reader.file}`, painter: `./${painter.file}`, data: `./${data}/` },
+	};
+	builtPdf.set(key, assets);
+	return assets;
 }
 
 /** esbuild options for the app (main.js, its chunks, app.css) and the head script. */
@@ -108,6 +155,7 @@ export function bundleOptions({ root, outdir, serve = false, define, siteDoor = 
 				__QORPERA_SITE_DOOR_URL__: JSON.stringify(siteDoor.url),
 				__QORPERA_THREE_SRC__: JSON.stringify(threeAsset({ root, serve }).name),
 				__QORPERA_EXPLAINER_SRC__: JSON.stringify(explainerAsset({ root, serve }).name),
+				__QORPERA_PDF__: JSON.stringify(pdfAssets({ root, serve }).urls),
 			},
 		},
 	};
