@@ -371,4 +371,6 @@ export const THREADS: Readonly<Record<string, string>> = {
 	"1 waits for your yes": "1 venter på dit ja",
 	"{count} wait for your yes": "{count} venter på dit ja",
 	"A word to everybody no longer holds": "Noget, der blev sagt til alle, gælder ikke længere",
+	"It takes about {count} minutes, because the website is built first. Take it back for everybody?":
+		"Det tager cirka {count} minutter, fordi siden skal bygges først. Tag det tilbage for alle?",
 };

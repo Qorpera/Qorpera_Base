@@ -23,12 +23,14 @@ begin
 	set local session_replication_role = replica;
 	insert into public.qorpera_action_reviews select (jsonb_populate_record(null::public.qorpera_action_reviews, jsonb_build_object('id', extensions.gen_random_uuid(), 'profile_id', pg_temp.clp_company(), 'run_id', extensions.gen_random_uuid(),
 		'call_id', letter.call_id, 'staff_agent_id', (select staff.staff_agent_id from public.qorpera_profile_staff as staff where staff.profile_id = pg_temp.clp_company() limit 1), 'tool_name', 'send_mail', 'effect', 'external',
-		'argument_sha256', repeat('c', 64), 'decision', 'ask', 'rule_ids', '{}', 'built_in', 'none', 'reason', 'A first letter.', 'reviewer_model', 'm', 'approver_scope', letter.scope, 'approver_user_id', letter.approver, 'answer', letter.answer,
+		'argument_sha256', repeat('c', 64), 'decision', 'ask', 'rule_ids', '{}', 'built_in', 'none', 'reason', 'A first letter.', 'reviewer_model', 'm', 'approver_scope', letter.scope, 'approver_user_id', letter.approver, 'answer', letter.answer, 'answered_at', case when letter.answer is not null then now() end,
 		'created_at', clock_timestamp() - interval '3 days', 'action', jsonb_build_object('title', 'Send an email', 'arguments', '{"from":"hello","to":["new@example.com"],"subject":"Old","text":"May I?"}')))).*
 	from (values ('w1', 'owners_admins', null::uuid, null), ('w2', 'member', pg_temp.cis_dana(), null), ('w3', 'member', v_other, null), ('w4', 'owners_admins', null, 'deny')) as letter(call_id, scope, approver, answer);
 	set local session_replication_role = origin;
-	perform pg_temp.base_assert(public.qorpera_company_day(pg_temp.clp_company(), pg_temp.cis_dana(), now() - interval '1 day', clock_timestamp()) ->> 'mailsWait' = '2',
-		'the letters that wait for her yes are counted, and no others: ' || (public.qorpera_company_day(pg_temp.clp_company(), pg_temp.cis_dana(), now() - interval '1 day', clock_timestamp()) ->> 'mailsWait'));
+	update public.qorpera_profile_members set role = 'contributor' where profile_id = pg_temp.clp_company() and user_id = pg_temp.cis_dana();
+	perform pg_temp.base_assert(public.qorpera_company_day(pg_temp.clp_company(), pg_temp.cis_dana(), now() - interval '1 day', clock_timestamp()) ->> 'mailsWait' = '1', 'the letter that waits for her yes is counted');
+	update public.qorpera_profile_members set role = 'admin' where profile_id = pg_temp.clp_company() and user_id = pg_temp.cis_dana();
+	perform pg_temp.base_assert(public.qorpera_company_day(pg_temp.clp_company(), pg_temp.cis_dana(), now() - interval '1 day', clock_timestamp()) ->> 'mailsWait' = '2', 'and as an admin also those that wait for any of them, but nobody else''s and none that is answered');
 	v := pg_temp.tr_dana(format('select public.qorpera_read_letters(%L, p_hours => 24)', pg_temp.clp_company()));
 	perform pg_temp.base_assert((select count(*) = 3 from jsonb_array_elements(v -> 'letters') as letter(value) where letter.value ->> 'state' = 'waits' and letter.value ->> 'subject' = 'Old'), 'and however long they have waited, they are listed: ' || v::text);
 	v := pg_temp.tr_dana(format('select public.qorpera_read_thread(%L)', (pg_temp.tr_thread()).id));
