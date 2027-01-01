@@ -11,8 +11,8 @@ export interface RpcCatalogEntry {
 export const RPC_CATALOG_META = {
 	migrationCount: 1037,
 	lastMigration: "20261001514000_a_claude_login_for_a_year.sql",
-	migrationsSha256: "c291cbee6f55429025f43d9e6e93fafc623e872e60672724e27cdc985d0ce865",
-	rpcCount: 3481,
+	migrationsSha256: "d4d4bb5bd22f5812e5a4be7810b4cf39a460ffb25fc803704f0f7b93f4c6c93a",
+	rpcCount: 3482,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -2380,6 +2380,7 @@ export const RPC_CATALOG = {
 	qorpera_plan_places: { overloads: [{ r: ["p_left","p_speed","p_at","p_resets_at","p_zone","p_early","p_by_day"], o: [] }], roles: [] },
 	qorpera_plan_reading_chatgpt: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_plan_reading_claude: { overloads: [{ r: [], o: [] }], roles: [] },
+	qorpera_plan_reading_serves: { overloads: [{ r: ["p_share","p_at"], o: [] }], roles: [] },
 	qorpera_plan_reckon: { overloads: [{ r: ["p_login_id","p_at"], o: [] }], roles: [] },
 	qorpera_plan_room_member: { overloads: [{ r: ["p_profile_id","p_user_id"], o: [] }], roles: [] },
 	qorpera_plan_shares_standing: { overloads: [{ r: ["p_login_id"], o: [] }], roles: [] },
