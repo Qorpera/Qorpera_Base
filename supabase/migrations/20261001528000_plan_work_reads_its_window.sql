@@ -1,3 +1,5 @@
+set local lock_timeout = '3s';
+
 create index qorpera_execution_sponsor_reservations_settled on public.qorpera_execution_sponsor_reservations
 	using btree (provider_connection_id, settled_at);
 -- WHY: the time of a worker's turn is looked up at its wake, which ends with the run's last attempt or after it
