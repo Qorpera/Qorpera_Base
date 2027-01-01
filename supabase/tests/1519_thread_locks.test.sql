@@ -130,6 +130,15 @@ declare v jsonb := pg_temp.tl_race('run', pg_temp.tl_hands(2, 'portal', 'c'), 'm
 begin
 	perform pg_temp.base_assert(v -> 'error' = 'null' and (pg_temp.tr_hand_in('portal', 3)).state = 'dropped' and (pg_temp.tr_hand_in('portal', 2)).head_sha = repeat('c', 40), '4: one revises while somebody says no to the other: ' || v::text);
 end $$;
+select dblink_exec('tl_other', 'reset role');
+do $$
+declare v jsonb; v_envelope constant uuid := (pg_temp.tr_hand_in('shop', 3)).session_id;
+begin
+	v := pg_temp.tl_race('other', format('select to_json(public.qorpera_thread_build_fails(own, ''publish'', ''Work 9'', ''No room.'')::text || public.qorpera_thread_build_fails(own, ''preview'', ''Work 9'', ''No room.'')::text)
+		from public.qorpera_surface_sessions as own where own.id = %L', v_envelope), 'run', pg_temp.tl_hands(2, 'portal', 'a'));
+	perform pg_temp.base_assert(v -> 'waited' = 'true' and v -> 'error' = 'null' and (pg_temp.tr_hand_in('shop', 3)).state = 'sent_back' and (pg_temp.tr_hand_in('portal', 2)).head_sha = repeat('a', 40),
+		'4: one revises while a build of the other fails: ' || v::text);
+end $$;
 do $$
 declare v jsonb := pg_temp.tl_race('member', format('public.qorpera_change_thread(%L, ''{"state":"ended"}'')', (pg_temp.tr_thread(2)).id), 'again', pg_temp.tl_hands(3, 'shop', 'd'));
 begin
