@@ -449,10 +449,15 @@ export interface ThreadSentLetter {
 	readonly subject: string;
 }
 
+export interface ThreadSecretNotReleased {
+	readonly name: string;
+	readonly things: readonly string[];
+}
+
 export interface ThreadSecrets {
 	readonly things: readonly { readonly surfaceId: string; readonly names: readonly string[] }[];
 	readonly leftOut: readonly string[];
-	readonly notReleased?: readonly string[];
+	readonly notReleased?: readonly ThreadSecretNotReleased[];
 }
 
 export interface ThreadTurn {

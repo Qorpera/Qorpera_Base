@@ -226,20 +226,20 @@ describe("what a thread reads", () => {
 		}
 	});
 
-	it("says of a secret that is not released that it is no fault, and that a person releases it", () => {
+	it("says of a secret that is not released whose it is, that it is no fault, and that a person releases it", () => {
 		const many = Array.from({ length: 250 }, (_, at) => `A_LONG_NAME_OF_A_SECRET_${at}`);
+		const [thing] = tenthRound.things;
+		const notReleased = [
+			{ name: "DATABASE_URL", things: [thing!.surfaceId, "7a000000-0000-4000-8000-00000000ffff"] },
+			{ name: "MAIL_KEY", things: [] },
+		];
 		for (const remembers of [true, false])
-			for (const set of [[], many]) {
-				const text = threadPrompt(tenthRound, remembers, false, {
-					set,
-					leftOut: [],
-					notReleased: ["MAIL_KEY", "SMS"],
-				});
-				expect(text).toContain(
-					"Secrets not released for agents yet, so not in your shell. The check of a hand-in goes without them too, so one can fail for that alone. That is no fault in your work. If you need one, ask with `ask_member` whether somebody releases it, never for its value: MAIL_KEY, SMS.",
+			for (const set of [[], many])
+				expect(threadPrompt(tenthRound, remembers, false, { set, leftOut: [], notReleased })).toContain(
+					`Secrets not released for agents yet, so not in your shell. The check of a hand-in goes without them too, so one can fail for that alone. That is no fault in your work. If you need one, ask with \`ask_member\` whether somebody releases it, never for its value: DATABASE_URL (of "${thing!.title}", another thing), MAIL_KEY.`,
 				);
-			}
-		const full = threadPrompt(tenthRound, false, false, { set: [], leftOut: [], notReleased: many });
+		const long = { set: [], leftOut: [], notReleased: many.map((name) => ({ name, things: [] })) };
+		const full = threadPrompt(tenthRound, false, false, long);
 		expect(full).toContain("(and more)");
 		expect(full.length).toBeLessThan(threadPrompt(tenthRound, false).length + 1_400);
 	});
