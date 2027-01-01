@@ -745,18 +745,21 @@ export async function rebaseSessionChanges(
 				return { status: "deferred" as const, ontoSha, reason: "cas_race" as const, restored: run.restored };
 			}
 			if (hasWorktree) {
-				// WHY: On reset failure, CAS-rollback the ref and best-effort restore oldTip; if restore fails too, mark worktree_unsafe so half-checked-out files aren't mistaken for untouched.
-				const reset = await run.git(wtAdmin, [`--work-tree=${wtTree}`, "reset", "--hard", "--quiet", cursor]);
-				if (reset.status !== 0) {
+				// WHY: not `reset --hard`, which adds a line to the worktree's own HEAD log. The session's machine only ever appends to
+				// that log, without reading it, and the company folder takes no write over a version the machine has not read: its
+				// next commit could not be saved.
+				const follow = (commit: string) =>
+					run.git(wtAdmin, [`--work-tree=${wtTree}`, "read-tree", "--reset", "-u", commit]);
+				// WHY: On failure, CAS-rollback the ref and best-effort restore oldTip; if restore fails too, mark worktree_unsafe so half-checked-out files aren't mistaken for untouched.
+				const followed = await follow(cursor);
+				if (followed.status !== 0) {
 					const rollbackArgs = oldTip
 						? ["update-ref", branchRef, oldTip, cursor]
 						: ["update-ref", "-d", branchRef, cursor];
 					const rolledBack = await run.git(run.repo, rollbackArgs);
 					if (rolledBack.status === 0) {
-						const restoredTree = oldTip
-							? await run.git(wtAdmin, [`--work-tree=${wtTree}`, "reset", "--hard", "--quiet", oldTip])
-							: { status: 1 };
-						// WHY: A partial checkout can leave files newly added in cursor as untracked on disk even after reset --hard oldTip exits 0; re-verify cleanliness before reporting worktree_dirty.
+						const restoredTree = oldTip ? await follow(oldTip) : { status: 1 };
+						// WHY: A partial checkout can leave files newly added in cursor as untracked on disk even after the way back to oldTip exits 0; re-verify cleanliness before reporting worktree_dirty.
 						const cleanAfterRestore =
 							restoredTree.status === 0 &&
 							(await run.clean([
