@@ -278,12 +278,24 @@ describe("what a thread reads", () => {
 				.split("\n")
 				.find((each) => each.startsWith(`- "${first!.title}"`))!;
 		expect(line(["MAP_KEY", "STRIPE_KEY"])).toBe(
-			`${line()} Its preview runs without these secrets, which are not released for agents: MAP_KEY, STRIPE_KEY. What needs one does not work there, and that is no fault in your work.`,
+			`${line()} Its preview started without these secrets, because they were not released for agents then: MAP_KEY, STRIPE_KEY. What needs one does not work there, and that is no fault in your work.`,
 		);
 		expect(line([])).toBe(line());
 		const many = Array.from({ length: 200 }, (_, at) => `A_LONG_NAME_OF_A_SECRET_${at}`);
 		expect(line(many).length).toBeLessThan(line().length + 520);
 		expect(line(many)).toContain("(and more)");
+	});
+
+	it("says on a hand-in which database its preview does not read, also beside a secret", () => {
+		const first = tenthRound.handIns.find(({ state }) => state === "waiting")!;
+		const line = (more: object) =>
+			threadPrompt({ ...tenthRound, handIns: [{ ...first, ...more }] }, true)
+				.split("\n")
+				.find((each) => each.startsWith(`- "${first.title}"`))!;
+		const says = ` Its preview was built without the company's database "till_db", because nobody had named it for agents then. What needs it does not work there, and that is no fault in your work.`;
+		expect(line({ previewWithoutDatabase: "till_db" })).toBe(`${line({})}${says}`);
+		const both = line({ previewWithout: ["MAP_KEY"], previewWithoutDatabase: "till_db" });
+		expect(both).toBe(`${line({ previewWithout: ["MAP_KEY"] })}${says}`);
 	});
 
 	it("is never empty", () => {

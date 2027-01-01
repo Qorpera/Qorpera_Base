@@ -143,9 +143,13 @@ function handIns(turn: ThreadTurnRead, whole = false): string[] {
 		const last = whole ? said : short(said, LAST_WORD_CHARS, ' (`my_goal` reads it whole: `read: "hand-ins"`)');
 		const named = `"${oneLine(handIn.title)}"`;
 		const without = (handIn.previewWithout ?? []).map(oneLine).join(", ");
-		const preview = without
-			? ` Its preview runs without these secrets, which are not released for agents: ${short(without, 300, " (and more)")}. What needs one does not work there, and that is no fault in your work.`
+		const secrets = without
+			? ` Its preview started without these secrets, because they were not released for agents then: ${short(without, 300, " (and more)")}. What needs one does not work there, and that is no fault in your work.`
 			: "";
+		const database = handIn.previewWithoutDatabase
+			? ` Its preview was built without the company's database ${inQuotes(handIn.previewWithoutDatabase)}, because nobody had named it for agents then. What needs it does not work there, and that is no fault in your work.`
+			: "";
+		const preview = `${secrets}${database}`;
 		if (last.startsWith(named)) return [`- ${title} (${thing})${last.slice(named.length)}${preview}`];
 		return [`- ${title} (${thing}) ${words}.${last ? ` The last word on it: ${last}` : ""}${preview}`];
 	});

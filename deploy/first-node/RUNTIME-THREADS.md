@@ -1,8 +1,8 @@
 # Agent threads
 
-Status: source and SQL tests 1516 to 1519, 1523, 1542 and 1543. The steps need the migrations `20261001524000_agent_threads.sql`,
-`20261001524100_agent_threads_hold.sql`, `20261001526000_thread_secrets.sql`, `20261001532000_threads_on_after_a_look.sql` and
-`20261001534000_preview_of_a_thread.sql`. Until the last of them is in (#2733), threads are switched on in no company.
+Status: source and SQL tests 1516 to 1519, 1523, 1542, 1543 and 1545. The steps need the migrations `20261001524000_agent_threads.sql`,
+`20261001524100_agent_threads_hold.sql`, `20261001526000_thread_secrets.sql`, `20261001532000_threads_on_after_a_look.sql`, `20261001534000_preview_of_a_thread.sql` and
+`20261001536000_a_linked_database_is_named.sql`. Until the last of them is in (#2735), threads are switched on in no company.
 Off for every company. The rules are in `QORPERA-RUNTIME-CONTRACT.md` section 17, 2027-01-01 amendment "agent threads".
 Do not switch it on without the founder's yes.
 
@@ -10,8 +10,9 @@ Every step below says what it answers when it worked. If it answers something el
 
 ## 1. Is everything there?
 
-Every migration up to `20261001534000_preview_of_a_thread.sql` has to be in. Without the last one a company could be switched on before anybody
-has looked at its databases. The query here shows the first ones, and step 3 begins with the last.
+Every migration up to `20261001536000_a_linked_database_is_named.sql` has to be in. Without the last two a company could be switched on before
+anybody has looked at its databases, or its previews would read one that nobody has looked at. The query here shows the first ones, and step 3
+begins with the last two.
 
 Run as the database's owner, on the live database.
 
@@ -26,7 +27,16 @@ select to_regprocedure('public.qorpera_read_threads(uuid)') is not null as datab
 
 Worked: `t`, `t`, `t`. `database` or `checked` false: a migration is missing. `runtime` false: the active runtime bundle does not know
 threads; release one first (`RUNTIME-RELEASE-TRAIN.md`). The coding executor tells no version to the database. It must run the
-same release; step 3 shows whether it does.
+same release, and it goes out before `20261001536000_a_linked_database_is_named.sql` is applied. Step 3 shows whether it knows threads.
+
+An older one is refused the preview of a hand-in whose app has a database nobody has named. Everything else is built as before. The preview then
+has failed, with this as its error:
+
+> This preview cannot be built here yet. The program on this machine does not know which databases the preview of an agent's work may read, and
+> nobody has named ... for agents
+
+Only the preview says so. The hand-in waits for its yes as before, and its thread does not hear of it. Release the coding executor, or name the
+database (section 4).
 
 The first migration holds `qorpera_surface_sessions` while it runs, 66 ms on the test database, and gives up after waiting 3 s for it. Then
 nothing has changed, and it can be run again.
@@ -48,14 +58,16 @@ plan, or the plan has no share for it. `payer` is the only member who can start 
 
 ## 3. On
 
-Is the switch there that also asks for the databases?
+Is the switch there that also asks for the databases, and do the previews keep to what it was told?
 
 ```sql
-select to_regprocedure('public.qorpera_switch_threads_on(uuid,text[],text,text[])') is not null as switch;
+select to_regprocedure('public.qorpera_switch_threads_on(uuid,text[],text,text[])') is not null as switch,
+	to_regprocedure('public.qorpera_name_thread_database(uuid,text,text)') is not null as databases;
 ```
 
-Worked: `t`. If it is `f`, stop here: `20261001534000_preview_of_a_thread.sql` is missing. There may be an older switch with three arguments. It
-does not ask for the databases, so never use it.
+Worked: `t`, `t`. If one is `f`, stop here. `switch` false: `20261001534000_preview_of_a_thread.sql` is missing. There may be an older switch with
+three arguments. It does not ask for the databases, so never use it. `databases` false: `20261001536000_a_linked_database_is_named.sql` is
+missing.
 
 ### First: what can its threads write to people outside with?
 
@@ -109,8 +121,8 @@ One row for each app with a database. No row is a good answer. Whose data does e
 nothing. Its page opens for members of the company alone, but its code can send what it has read anywhere. That threads read the company's own
 databases is meant. If one holds data that no thread may read, do not switch the company on.
 
-Naming a database below says that somebody has looked at it. It is no permission for that one alone: a database that is linked later is read by
-the previews as well, and nobody is asked again. So look again when an app gets one.
+Naming a database below lets the previews of hand-ins read it. One that is linked later is left out of them until somebody has looked at it
+and named it (section 4).
 
 ### Then
 
@@ -184,11 +196,44 @@ the same question: can one write to people outside with it? If so, leave it as i
 select public.qorpera_release_thread_secret('<company id>', 'ONE_NAME', '<who read it>');
 ```
 
-Worked: it answers with the names that still wait. It releases every secret of that name that the company's threads see now. Their next round
-has it. Who read what, and when; `released_version` is the value they read, `seen_version` the one that is there now:
+Worked: it answers with the names that still wait. It releases every secret of that name that the company's threads see now. Commands that
+start half a minute later have it, also in a round that runs, and the next round is told its name. Nothing is built anew for it: a preview that
+stands goes on without it until it starts anew. Who read what, and when;
+`released_version` is the value they read, `seen_version` the one that is there now:
 
 ```sql
 select name, released_by, released_at, released_version, seen_version from public.qorpera_thread_secrets where profile_id = '<company id>' order by name;
+```
+
+### A database that came later
+
+An app that is linked to a database after the switch has previews without it, for the work of threads, until somebody names it. The threads are
+told its name and that this is no fault. These wait, `{}` when there are none:
+
+```sql
+select public.qorpera_threads_databases_not_named('<company id>');
+```
+
+The database log says each once, as a warning with the line that names it. Look at it as in section 3: whose data does it hold? If no thread may
+read it, leave it as it is. If they may:
+
+```sql
+select public.qorpera_name_thread_database('<company id>', 'one_database', '<who looked at it>');
+```
+
+Worked: it answers with the names that still wait. The previews that are built from then on read it. Nothing is built anew for it: one
+that stands goes on without it. A database that no app is linked to any more has to be named anew when it comes back. Who looked at what, and
+when:
+
+```sql
+select database, named_by, named_at from public.qorpera_thread_databases where profile_id = '<company id>' order by database;
+```
+
+These previews still stand without a database that somebody has named since, each with its app and the short name in its address. No row is a good
+answer:
+
+```sql
+select * from public.qorpera_threads_previews_still_without('<company id>');
 ```
 
 ### The threads
@@ -250,5 +295,5 @@ where thread.profile_id = '<company id>' and round.ended_at is null;
 ```
 
 Threads, words and hand-ins stay. They can still be read, paused and ended. What waits for a yes can still get it, and a no still counts. Switched on
-again, the threads go on where they were. That is section 3 from its beginning: all names are read again, and the record of who read them
-begins anew.
+again, the threads go on where they were. That is section 3 from its beginning: all names and databases are read again, and the
+record of who read them begins anew.

@@ -327,6 +327,7 @@ export interface ThreadHandInBrief {
 	readonly says: string;
 	readonly lastWord: string | null;
 	readonly previewWithout?: readonly string[];
+	readonly previewWithoutDatabase?: string;
 }
 
 export interface ThreadOther {
