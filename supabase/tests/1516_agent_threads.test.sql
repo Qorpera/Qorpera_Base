@@ -916,11 +916,15 @@ begin
 	v := pg_temp.tr_calls(v_binding, 'qorpera_thread_turn');
 	perform pg_temp.base_assert(v ->> 'resumes' = 'conversation-2' and v -> 'resumesFrom' = to_jsonb((pg_temp.tr_round()).number - 1), '33: a conversation that missed the round before says so: ' || (v -> 'resumesFrom')::text);
 	perform pg_temp.tr_dana(format('select public.qorpera_write_in_thread(%L, %L, ''Keep this in mind.'')', v_thread, extensions.gen_random_uuid()));
+	perform public.qorpera_thread_begins(pg_temp.clp_company(), pg_temp.cis_dana(), 'Dana', 'People nearby find us by themselves.', 'Being found', null);
+	perform pg_temp.tr_calls(v_binding, 'qorpera_thread_tells', '{"p_key":"t1","p_number":2,"p_says":"The price is on the website now."}');
+	perform pg_temp.tr_calls(v_binding, 'qorpera_thread_asks', '{"p_key":"q1","p_question":{"text":"May one book on a Sunday?","options":[]}}');
 	perform pg_temp.tr_calls(v_binding, 'qorpera_thread_says', jsonb_build_object('p_lines', (select jsonb_agg(jsonb_build_object('key', 'l' || line, 'kind', 'said', 'says', 'Line ' || line)) from generate_series(1, 30) as line)));
 	perform pg_temp.tr_calls(v_binding, 'qorpera_thread_words', jsonb_build_object('p_heard_to', (pg_temp.tr_thread()).last_seq));
 	v := pg_temp.tr_calls(v_binding, 'qorpera_thread_turn');
 	perform pg_temp.base_assert(jsonb_array_length(v -> 'lately') = 12 and v #>> '{lately,11,says}' = 'Line 30' and (select count(*) = 3 from jsonb_array_elements(v -> 'lately') as line(value) where line.value #>> '{from,kind}' = 'member')
-		and v -> 'lately' @> '[{"says":"Keep this in mind."}]' and not v -> 'lately' @> '[{"says":"Line 21"}]', '33: what people said is not pushed out by what it says itself: ' || (v -> 'lately')::text);
+		and v -> 'lately' @> '[{"says":"Keep this in mind."},{"says":"May one book on a Sunday?"},{"says":"To thread 2, Being found: The price is on the website now."}]'
+		and not v -> 'lately' @> '[{"says":"Line 23"}]' and (select bool_and((line.value ->> 'seq')::bigint <= (v ->> 'heardTo')::bigint) from jsonb_array_elements(v -> 'lately') as line(value)), '33: what people said, what it still asks and what it told another are not pushed out by what it says itself: ' || (v -> 'lately')::text);
 end $$;
 rollback to savepoint tr_ready;
 

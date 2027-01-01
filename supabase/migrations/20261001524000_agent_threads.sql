@@ -608,6 +608,24 @@ returns bigint language sql security definer set search_path = '' as $$
 	where thread.id = p_thread_id returning thread.heard_to
 $$;
 
+-- WHY: a memory may be older than what was said, so what people said, what is still asked and what it told others stay in, however much it has said itself since.
+create function public.qorpera_thread_lately(p_thread public.qorpera_threads, p_heard bigint, p_newest integer)
+returns jsonb language sql stable security definer set search_path = '' as $$
+	with own as (
+		select entry.at, entry.seq, public.qorpera_thread_word(entry) as word, entry.ask_id = public.qorpera_thread_open_question(p_thread.id)
+			or entry.from_kind = 'member' and row_number() over (partition by entry.from_kind = 'member' order by entry.seq desc) <= 5 as kept
+		from public.qorpera_thread_entries as entry where entry.thread_id = p_thread.id and entry.seq <= p_heard
+			and (entry.kind in ('said', 'asked', 'told') or entry.word and entry.from_kind = 'member')
+	), told as (
+		select entry.at, least(p_heard, coalesce((select max(before.seq) from public.qorpera_thread_entries as before where before.thread_id = p_thread.id and before.at <= entry.at), 0)) as seq,
+			public.qorpera_thread_word(entry) || jsonb_build_object('says', format('To thread %s, %s: %s', receiver.number, receiver.name, entry.says), 'handInId', null) as word, true as kept
+		from public.qorpera_thread_entries as entry join public.qorpera_threads as receiver on receiver.id = entry.thread_id
+		where entry.from_thread_id = p_thread.id and entry.thread_id <> p_thread.id order by entry.at desc limit 5
+	)
+	select coalesce(jsonb_agg(late.word || jsonb_build_object('seq', late.seq) order by late.at, late.seq), '[]')
+	from (select * from (select * from own union all select * from told) as known order by known.kept is true desc, known.at desc, known.seq desc limit p_newest) as late
+$$;
+
 create function public.qorpera_thread_turn(p_binding jsonb)
 returns jsonb language plpgsql security definer set search_path = '' set lock_timeout = '5s' as $$
 declare
@@ -640,10 +658,7 @@ begin
 			join public.qorpera_surfaces as surface on surface.id = hand_in.surface_id
 			where hand_in.state not in ('landed', 'live', 'undone', 'dropped') or hand_in.place <= 10),
 		'heardTo', v_heard, 'words', v_words,
-		'lately', (select coalesce(jsonb_agg(public.qorpera_thread_word(late.said) order by (late.said).seq), '[]') from (select entry as said from (select entry, entry.seq,
-				entry.from_kind = 'member' and row_number() over (partition by entry.from_kind = 'member' order by entry.seq desc) <= 5 as kept from public.qorpera_thread_entries as entry
-				where entry.thread_id = v_thread.id and entry.seq <= v_heard and (entry.kind in ('said', 'asked', 'told') or entry.word and entry.from_kind = 'member')) as known
-			order by known.kept desc, known.seq desc limit 12) as late),
+		'lately', public.qorpera_thread_lately(v_thread, v_heard, 12),
 		'own', public.qorpera_thread_rounds_text(v_thread.id, 12), 'left', v_round.leaves,
 		'others', (select coalesce(jsonb_agg(jsonb_build_object('number', other.number, 'name', other.name, 'goal', other.goal, 'doing', other.doing,
 				'showing', (select coalesce(jsonb_agg(held.says order by held.asked_at), '[]') from public.qorpera_thread_hand_ins as held where held.thread_id = other.id
