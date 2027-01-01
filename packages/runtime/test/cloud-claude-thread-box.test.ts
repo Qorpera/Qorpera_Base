@@ -89,6 +89,12 @@ describe("what is kept of a conversation", () => {
 		];
 		rows.take(kept.flatMap((line, at) => [line, dropped[at] as string]).concat(dropped));
 		expect(rows.text()).toBe(`${kept.join("\n")}\n`);
+		const given = { message: { content: [{ type: "tool_result", content: "a picture" }] } };
+		const copied = new ClaudeMemoryRows();
+		copied.take([
+			JSON.stringify({ type: "user", uuid: "u", ...given, toolUseResult: { file: { base64: "a picture" } } }),
+		]);
+		expect(JSON.parse(copied.text())).toEqual({ type: "user", uuid: "u", ...given });
 	});
 
 	it("drops what Claude Code has summed up, except the last messages the summary names", () => {
@@ -212,6 +218,24 @@ describe("saving a conversation", () => {
 		expect(await memory.save("../../etc/passwd", signal())).toBe(false);
 		expect(await memory.save(ID, AbortSignal.abort())).toBe(false);
 		expect(save).toHaveBeenCalledTimes(2);
+	});
+
+	it("keeps to the time of who asks, also behind a save that hangs", async () => {
+		const save = vi.fn(
+			(_id: string, _memory: Uint8Array, _signal: AbortSignal) => new Promise<void>(() => undefined),
+		);
+		const { file, memory } = place({ store: { load: async () => null, save } });
+		writeFileSync(file, `${said("one")}\n`);
+		const hangs = new AbortController();
+		const first = memory.save(ID, hangs.signal);
+		await soon(() => expect(save).toHaveBeenCalledTimes(1));
+		const from = performance.now();
+		expect(await memory.save(ID, AbortSignal.timeout(100))).toBe(false);
+		expect(performance.now() - from).toBeLessThan(3_000);
+		hangs.abort();
+		expect(await first).toBe(false);
+		save.mockImplementation(async () => undefined);
+		expect(await memory.save(ID, signal())).toBe(true);
 	});
 
 	it("saves by itself while it runs, and once more at the end", async () => {

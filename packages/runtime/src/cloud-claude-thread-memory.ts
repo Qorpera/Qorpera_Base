@@ -14,10 +14,10 @@ const pack = promisify(gzip);
 const unpack = promisify(gunzip);
 
 export const CLAUDE_CONVERSATION_ID = /^[A-Za-z0-9][A-Za-z0-9-]{0,127}$/;
-export const CLAUDE_MEMORY_MAX_PACKED_BYTES = 32 * 1024 * 1024;
-const MAX_BYTES = 256 * 1024 * 1024;
+export const CLAUDE_MEMORY_MAX_PACKED_BYTES = 48 * 1024 * 1024;
+const MAX_BYTES = 96 * 1024 * 1024;
 const LOAD_MS = 60_000;
-const SAVE_MS = 60_000;
+const SAVE_MS = 20_000;
 const LAST_SAVE_MS = 15_000;
 const SETTLE_MS = 1_500;
 const KNOWN_END_BYTES = 64;
@@ -92,7 +92,9 @@ export class ClaudeMemoryRows {
 			}
 			if (row.type === "user" || row.type === "assistant") this.#speaks = true;
 			for (const id of ids) this.#ids.add(id);
-			this.#rows.push({ line, ids });
+			// WHY: this is a second copy of what a tool gave, for Claude Code's own screen. Pictures make it half of the memory.
+			const { toolUseResult, ...kept } = row;
+			this.#rows.push({ line: toolUseResult === undefined ? line : JSON.stringify(kept), ids });
 		}
 	}
 
@@ -264,6 +266,7 @@ export class ClaudeThreadMemory {
 				else await this.recorded(id, lastRow, () => signal.aborted || performance.now() >= settled);
 				if (this.#id !== id || !this.#rows.speaks) return false;
 				let text = this.#rows.text();
+				if (Buffer.byteLength(text) > MAX_BYTES) return false;
 				let tasks = JSON.stringify(await this.#tasks(id));
 				for (const secret of await this.#secrets()) {
 					text = text.replaceAll(secret, "[removed]");
@@ -281,7 +284,8 @@ export class ClaudeThreadMemory {
 			}
 		});
 		this.#saving = next;
-		return next;
+		// WHY: an earlier save can hang on its machine, and who asks for this one has a time of its own.
+		return within(signal, LAST_SAVE_MS + SAVE_MS, () => next).catch(() => false);
 	}
 
 	keepSaving(now: () => { readonly id: string | undefined; readonly row: string | undefined }): void {
