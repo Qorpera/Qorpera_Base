@@ -251,9 +251,8 @@ and session locks so mount latency does not depend on cache size. Reclaiming a s
 ends when the machine is removed or rebuilt). A session's home stays on the machine's disk when the session ends, with one
 exception: the memory of an agent thread (`.qorpera-thread` in the home of its worker). After a mount, at most once an
 hour and again after every start of the machine, `coding-folder-views.ts` asks the guest agent which homes hold one
-(`thread-homes`), asks the kernel which of those belong to a worker that is archived, off every machine and of no living
-thread (`qorpera_code_care_thread_homes`, the nightly care's rule without its 7 days), and has the agent remove that folder
-in exactly those homes. The mount does not wait for it, and a pass that fails is tried again at the next mount. Package
+(`thread-homes`), asks the kernel which of those belong to a thread that has ended, with its last round closed and nothing
+of it waiting for a yes (`qorpera_code_care_thread_homes`), and has the agent remove that folder in exactly those homes. The mount does not wait for it, and a pass that fails is tried again at the next mount. Package
 downloads remain shared across sessions via
 `/var/cache/qorpera-packages`, while caches built outside a session's own worktree are no longer shared across sibling
 sessions. Each unit of the session gets `/company` bound to that

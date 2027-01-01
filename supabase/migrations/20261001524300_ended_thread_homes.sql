@@ -19,10 +19,10 @@ begin
 	if not found then raise exception 'Coding attachment is not current' using errcode = '42501'; end if;
 	return jsonb_build_object('schema', 'qorpera.code-care-thread-homes/v1', 'ended', (
 		select coalesce(jsonb_agg(home.guest_uid order by home.guest_uid), '[]') from public.qorpera_coding_session_uids as home
-		join public.qorpera_coding_sessions as session on session.worker_id = home.worker_id
-		join public.qorpera_runtime_workers as worker on worker.id = home.worker_id
+		join public.qorpera_threads as thread on thread.worker_id = home.worker_id and thread.state = 'ended'
+		join public.qorpera_runtime_workers as worker on worker.id = home.worker_id and worker.state <> 'active'
 		where home.environment_id = v_here.environment_id and home.member_user_id = v_here.owner_user_id and home.guest_uid = any (p_uids)
-			and session.archived_at is not null and session.attached_machine_id is null and worker.state <> 'active'
+			and not exists (select 1 from public.qorpera_thread_rounds as round where round.thread_id = thread.id and round.ended_at is null)
 			and not exists (select 1 from public.qorpera_coding_session_turns as turn where turn.worker_id = worker.id and turn.outcome is null)
 			and not public.qorpera_thread_keeps_checkouts(worker.id)));
 end $$;

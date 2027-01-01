@@ -44,48 +44,52 @@ do $$
 begin
 	perform pg_temp.base_assert(pg_temp.eh_ended() = '[]', '1: of a living thread nothing goes: ' || pg_temp.eh_ended());
 	perform pg_temp.eh_sets(1, 'archived_at = clock_timestamp(), archived_by = ''member''');
-	perform pg_temp.base_assert(pg_temp.eh_ended() = '[]', '1: not even while its session is archived, for its next round opens that again: ' || pg_temp.eh_ended());
-	perform pg_temp.tr_dana(format('select public.qorpera_change_thread(%L, ''{"state":"ended"}'')', (pg_temp.tr_thread(1)).id));
-	perform pg_temp.base_assert((pg_temp.tr_thread(1)).state = 'ended' and (pg_temp.tr_hand_in('shop')).state = 'waiting' and pg_temp.eh_ended() = '[]',
-		'2: nor of one that has ended while its work still waits for a yes: ' || pg_temp.eh_ended());
 	update public.qorpera_thread_hand_ins set state = 'dropped';
-	perform pg_temp.base_assert(pg_temp.eh_ended() = '[200001]', '3: then it goes, and the other one stays: ' || pg_temp.eh_ended());
-	perform pg_temp.base_assert(pg_temp.eh_ended('{200002,200003}') = '[]', '3: only homes that were asked for are named: ' || pg_temp.eh_ended('{200002,200003}'));
-	perform pg_temp.eh_stands(1, true);
-	perform pg_temp.base_assert(pg_temp.eh_ended() = '[]', '4: nothing goes while it is on a machine: ' || pg_temp.eh_ended());
-	perform pg_temp.eh_stands(1, false);
-	perform pg_temp.eh_sets(1, 'archived_at = null, archived_by = null');
-	perform pg_temp.base_assert(pg_temp.eh_ended() = '[]', '4: nor before it is archived: ' || pg_temp.eh_ended());
-	perform pg_temp.eh_sets(1, 'archived_at = clock_timestamp(), archived_by = ''kernel''');
-	perform pg_temp.base_assert(pg_temp.eh_ended() = '[200001]', '4: and after that it does: ' || pg_temp.eh_ended());
-	perform set_config('qorpera_test.eh_result', (select result::text from public.qorpera_runtime_workers where id = (pg_temp.tr_thread(1)).worker_id), true);
-	update public.qorpera_runtime_workers set state = 'active', result = null where id = (pg_temp.tr_thread(1)).worker_id;
-	perform pg_temp.base_assert(pg_temp.eh_ended() = '[]', '4: nor while its worker is at work: ' || pg_temp.eh_ended());
-	update public.qorpera_runtime_workers set state = 'succeeded', result = current_setting('qorpera_test.eh_result')::jsonb where id = (pg_temp.tr_thread(1)).worker_id;
-	perform pg_temp.base_assert(pg_temp.eh_ended() = '[200001]', '4: once more it does: ' || pg_temp.eh_ended());
-	set local session_replication_role = replica;
-	update public.qorpera_coding_session_turns set outcome = null, settled_at = null where worker_id = (pg_temp.tr_thread(1)).worker_id;
-	set local session_replication_role = origin;
-	perform pg_temp.base_assert(pg_temp.eh_ended() = '[]', '4: a turn that nobody settled holds it: ' || pg_temp.eh_ended());
+	perform pg_temp.base_assert(pg_temp.eh_ended() = '[]', '1: not even while its session is archived, for its next round opens that again: ' || pg_temp.eh_ended());
+	perform pg_temp.tr_dana(format('select public.qorpera_change_thread(%L, ''{"state":"paused"}'')', (pg_temp.tr_thread(1)).id));
+	perform pg_temp.base_assert(pg_temp.eh_ended() = '[]', '1: nor while it is paused: ' || pg_temp.eh_ended());
 end $$;
 rollback to savepoint eh_ready;
 
 do $$
-declare v_old constant timestamptz := clock_timestamp() - interval '40 days';
+begin
+	perform pg_temp.tr_dana(format('select public.qorpera_change_thread(%L, ''{"state":"ended"}'')', (pg_temp.tr_thread(1)).id));
+	perform pg_temp.base_assert((pg_temp.tr_thread(1)).state = 'ended' and (pg_temp.tr_hand_in('shop')).state = 'waiting' and pg_temp.eh_ended() = '[]',
+		'2: nor of one that has ended while its work still waits for a yes: ' || pg_temp.eh_ended());
+	update public.qorpera_thread_hand_ins set state = 'dropped';
+	perform pg_temp.base_assert((pg_temp.eh_session(1)).archived_at is null and pg_temp.eh_ended() = '[200001]', '3: then it goes at once, and the other one stays: ' || pg_temp.eh_ended());
+	perform pg_temp.base_assert(pg_temp.eh_ended('{200002,200003}') = '[]', '3: only homes that were asked for are named: ' || pg_temp.eh_ended('{200002,200003}'));
+	perform pg_temp.eh_stands(1, true);
+	perform pg_temp.base_assert(pg_temp.eh_ended() = '[200001]', '3: also while its session still stands on the machine: ' || pg_temp.eh_ended());
+	set local session_replication_role = replica;
+	update public.qorpera_coding_session_turns set outcome = null, settled_at = null where worker_id = (pg_temp.tr_thread(1)).worker_id;
+	set local session_replication_role = origin;
+	perform pg_temp.base_assert(pg_temp.eh_ended() = '[]', '3: a turn that nobody settled holds it: ' || pg_temp.eh_ended());
+end $$;
+rollback to savepoint eh_ready;
+
+do $$
+declare v_binding jsonb;
 begin
 	update public.qorpera_thread_hand_ins set state = 'dropped';
+	v_binding := pg_temp.tr_starts(1);
 	perform pg_temp.tr_dana(format('select public.qorpera_change_thread(%L, ''{"state":"ended"}'')', (pg_temp.tr_thread(1)).id));
-	perform pg_temp.eh_sets(1, format('updated_at = %L, busy_at = null', v_old));
-	perform pg_temp.eh_stands(2, false);
-	perform pg_temp.eh_sets(2, format('updated_at = %L, busy_at = null', v_old));
-	perform pg_temp.base_assert(pg_temp.cis_service('select to_jsonb(public.qorpera_archive_quiet_coding_sessions(''exec-1461''))') = '1' and (pg_temp.eh_session(1)).archived_at is not null
-		and (pg_temp.eh_session(2)).archived_at is null, '5: the executor archives the worker of the ended thread, and never the living one''s, however long it was quiet');
-	perform pg_temp.eh_stands(2, true);
-	perform pg_temp.base_assert(pg_temp.eh_ended() = '[200001]', '5: and with that the memory goes: ' || pg_temp.eh_ended());
+	perform pg_temp.base_assert((pg_temp.tr_thread(1)).state = 'ended' and (pg_temp.tr_round(1)).ended_at is null and pg_temp.eh_ended() = '[]',
+		'4: a thread that was ended in the middle of a round keeps its memory while that round runs: ' || pg_temp.eh_ended());
+	perform pg_temp.tr_over(v_binding, 'Stopped.', '{"stopped":true}', 1);
+	perform pg_temp.base_assert((pg_temp.tr_round(1)).ended_at is null and pg_temp.eh_ended() = '[]', '4: and until it has closed: ' || pg_temp.eh_ended());
+	perform pg_temp.tr_pass();
+	perform pg_temp.base_assert((pg_temp.tr_round(1)).ended_at is not null and pg_temp.eh_ended() = '[200001]', '4: then it goes: ' || pg_temp.eh_ended());
+	perform set_config('qorpera_test.eh_result', (select result::text from public.qorpera_runtime_workers where id = (pg_temp.tr_thread(1)).worker_id), true);
+	update public.qorpera_runtime_workers set state = 'active', result = null where id = (pg_temp.tr_thread(1)).worker_id;
+	perform pg_temp.base_assert(pg_temp.eh_ended() = '[]', '4: but never while its worker is at work: ' || pg_temp.eh_ended());
+	update public.qorpera_runtime_workers set state = 'succeeded', result = current_setting('qorpera_test.eh_result')::jsonb where id = (pg_temp.tr_thread(1)).worker_id;
 	update public.qorpera_coding_session_uids set environment_id = extensions.gen_random_uuid() where guest_uid = 200001;
-	perform pg_temp.base_assert(pg_temp.eh_ended() = '[]', '6: the same number in another environment is another home: ' || pg_temp.eh_ended());
+	perform pg_temp.base_assert(pg_temp.eh_ended() = '[]', '5: the same number in another environment is another home: ' || pg_temp.eh_ended());
 	update public.qorpera_coding_session_uids set environment_id = (pg_temp.eh_session(2)).environment_id, member_user_id = extensions.gen_random_uuid() where guest_uid = 200001;
-	perform pg_temp.base_assert(pg_temp.eh_ended() = '[]', '6: and so it is with another member''s: ' || pg_temp.eh_ended());
+	perform pg_temp.base_assert(pg_temp.eh_ended() = '[]', '5: and so it is with another member''s: ' || pg_temp.eh_ended());
+	update public.qorpera_coding_session_uids set member_user_id = (select owner_user_id from public.qorpera_runtime_workers where id = (pg_temp.tr_thread(2)).worker_id) where guest_uid = 200001;
+	perform pg_temp.base_assert(pg_temp.eh_ended() = '[200001]', '5: with both its own it goes: ' || pg_temp.eh_ended());
 end $$;
 rollback to savepoint eh_ready;
 
