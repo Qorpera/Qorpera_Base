@@ -696,7 +696,8 @@ export async function runCodingExecutorMain(environment: NodeJS.ProcessEnv = pro
 		const folderControl = new CodingFolderControl({ ...(config.folder.controlSocket ? { path: config.folder.controlSocket } : {}), secrets });
 		const records = { root: posix.join(journalRoot, "folder-views"), assert: (signal: AbortSignal) => storage.assertControl(signal) };
 		folder = {
-			views: new CodingFolderViews({ control, folder: folderControl, client: lxd, agent, program, records }), control: folderControl, client: lxd,
+			views: new CodingFolderViews({ control, folder: folderControl, client: lxd, agent, program, records,
+				onThreadHomes: (cleared) => console.log(JSON.stringify({ event: "coding-thread-homes", ...cleared })) }), control: folderControl, client: lxd,
 			...(codeHostJobs ? { repositories: new CodeHostRepositories(codeHostJobs, {
 				...(codeRecords ? { records: codeRecords } : {}), ...(codeSites ? { sites: codeSites } : {}), report: logCodeRecord }) } : {}),
 			onMount: (mount) => console.log(JSON.stringify({ event: "coding-folder-mount", ...mount })),

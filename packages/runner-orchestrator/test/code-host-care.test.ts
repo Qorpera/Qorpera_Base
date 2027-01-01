@@ -361,7 +361,12 @@ const RETIRE = ["step:retire", "job:retire:files", "step:retire-git", "job:retir
 
 describe("CodeHostCare", () => {
 	it("names the control's RPCs", () => {
-		expect(CODE_CARE_RPCS).toEqual(["qorpera_code_care_due", "qorpera_code_care_step", "qorpera_code_care_finish"]);
+		expect(CODE_CARE_RPCS).toEqual([
+			"qorpera_code_care_due",
+			"qorpera_code_care_step",
+			"qorpera_code_care_finish",
+			"qorpera_code_care_thread_homes",
+		]);
 	});
 
 	it("cares for a changed repository with the flags off: check, fsck and bundle, each a yielding job behind its own step, and the outcome finished", async () => {

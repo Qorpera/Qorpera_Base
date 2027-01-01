@@ -42,7 +42,12 @@ import { CodingControlBusy } from "./coding-executor.ts";
  * took its place shows there, and one that begins later joins the line behind it. So a turn never meets a care job.
  * Every run that began ends with `qorpera_code_care_finish`. */
 
-export const CODE_CARE_RPCS = ["qorpera_code_care_due", "qorpera_code_care_step", "qorpera_code_care_finish"] as const;
+export const CODE_CARE_RPCS = [
+	"qorpera_code_care_due",
+	"qorpera_code_care_step",
+	"qorpera_code_care_finish",
+	"qorpera_code_care_thread_homes",
+] as const;
 
 /** The code host jobs care runs: `code-host-jobs.ts`'s functions, given by the caller. `collect` is
  * `collectCodeGarbage` as it is. */

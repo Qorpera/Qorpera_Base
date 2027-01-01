@@ -12,6 +12,7 @@ import {
 	type CodingGuestSessionStoppedAnswer,
 	type CodingGuestStatusAllAnswer,
 	type CodingGuestStatusAnswer,
+	type CodingGuestThreadHomesAnswer,
 	type CodingGuestVerb,
 	parseCodingGuestAnswer,
 	parseCodingGuestRefusal,
@@ -36,6 +37,7 @@ const CALL_MS: Readonly<Record<CodingGuestVerb, number>> = Object.freeze({
 	"stop-session": 120000,
 	status: 60000,
 	"status-all": 60000,
+	"thread-homes": 60000,
 });
 
 /** The agent answered with a refusal. Its code is the guest's word: what it says is not proof of anything. */
@@ -287,6 +289,12 @@ export class LxdCodingGuestClient {
 		signal: AbortSignal,
 	): Promise<CodingGuestStatusAllAnswer> {
 		return (await this.#call("status-all", request, signal)).answer;
+	}
+	async threadHomes(
+		request: CodingGuestRequests["thread-homes"],
+		signal: AbortSignal,
+	): Promise<CodingGuestThreadHomesAnswer> {
+		return (await this.#call("thread-homes", request, signal)).answer;
 	}
 
 	async #call<V extends CodingGuestVerb>(

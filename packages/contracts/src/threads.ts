@@ -683,7 +683,7 @@ export const THREAD_PROMISES = {
 		"interrupt ends the step Claude is in, at once, and resolves when Claude has stopped. Words it had not taken in are rejected. The process stays up, and what was done so far is in the memory.",
 		"The process stays up after a result and waits for words until finish or close is called.",
 		"Memory is saved every saveEveryMs while the process lives, when saveMemory is called and before close resolves. It holds no login.",
-		"Memory lies in THREAD_MEMORY_FOLDER of the worker's home on its coding machine, sealed with memoryKey, which never goes there. The nightly care removes that folder when the worker of an ended thread is given to it.",
+		"Memory lies in THREAD_MEMORY_FOLDER of the worker's home on its coding machine, sealed with memoryKey, which never goes there. When the thread has ended and its worker is archived and off the machine, that folder goes with the next session that comes to the machine, looked at once an hour and after every start, or with the disk of a machine that never starts again. The folder of any other worker stays.",
 		"When the memory asked for is gone, unreadable or changed on its machine, Claude starts with an empty head on whenForgotten instead of the prompt, and resumed is false. That is never an error.",
 		"attachReviewer hands over the reviewer that judges mail, as the conversation box does, and the shell is not reviewed for it.",
 	],
