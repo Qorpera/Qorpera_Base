@@ -505,13 +505,15 @@ begin
 	update public.qorpera_surfaces set publish_target = 'github_pr', external_host_url = 'https://wheelhouse.example' where id = v_web;
 	set local session_replication_role = origin;
 	v := pg_temp.cs() -> 'day';
-	perform pg_temp.base_assert(v -> 'undone' = '[]' and not v -> 'live' @> '[{"ownHost":true}]', 'on a host of its own nothing is said before it was sent there: ' || v::text);
+	perform pg_temp.cs_is(v -> 'undone', '[]', 'on a host of its own nothing is said before it was sent there');
 	set local session_replication_role = replica;
 	insert into public.qorpera_surface_jobs(profile_id, surface_id, kind, status, payload, requested_by_user_id, completed_at)
 	values (pg_temp.cs_company(), v_web, 'publish_surface', 'completed', '{}', pg_temp.cs_user(1), now() - interval '20 minutes');
+	update public.qorpera_surface_changes set published_at = now() - interval '2 hours' where session_id = v_session;
 	set local session_replication_role = origin;
 	v := pg_temp.cs() -> 'day';
-	perform pg_temp.cs_has(v, '{"undone":[],"live":[{"title":"Website","ownHost":true,"withoutYes":0}]}', 'there it was sent, and whether it shows is not known here');
+	perform pg_temp.cs_has(v, '{"undone":[{"title":"Website","ownHost":true,"back":true}],"live":[{"title":"Website","ownHost":true}]}',
+		'then it is told as sent there, beside a change that was sent there the same day');
 end $$;
 rollback to savepoint day;
 

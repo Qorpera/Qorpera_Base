@@ -388,8 +388,9 @@ export function dayWords(
 	];
 	const live = day.live.filter((item) => !item.ownHost && !item.opened);
 	const opened = day.live.filter((item) => item.opened);
-	const sent = day.live.filter((item) => item.ownHost);
-	const titles = (items: readonly { readonly title: string }[]) => list.format(items.map((item) => item.title));
+	const sent = [...day.live, ...day.undone].filter((item) => item.ownHost);
+	const titles = (items: readonly { readonly title: string }[]) =>
+		list.format([...new Set(items.map((item) => item.title))]);
 	if (live.length) {
 		const changes = live.reduce((sum, item) => sum + item.changes, 0);
 		const without = live.reduce((sum, item) => sum + item.withoutYes, 0);
@@ -412,7 +413,7 @@ export function dayWords(
 		});
 	}
 	for (const back of [true, false]) {
-		const steps = day.undone.filter((item) => item.back === back);
+		const steps = day.undone.filter((item) => item.back === back && !item.ownHost);
 		if (steps.length)
 			facts.push({
 				label: back ? t("Undone") : t("Brought back"),
@@ -476,7 +477,12 @@ function undoneBy(steps: readonly CompanyUndone[], names: CompanyNames): string 
 }
 
 export function undoneLine(undone: CompanyUndone, names: CompanyNames, now: number): string {
-	return [undone.back ? t("Undone") : t("Brought back"), undoneBy([undone], names), whenWords(undone.at, now)]
+	return [
+		undone.back ? t("Undone") : t("Brought back"),
+		undone.ownHost && t("sent to the company's own host"),
+		undoneBy([undone], names),
+		whenWords(undone.at, now),
+	]
 		.filter(Boolean)
 		.join(", ");
 }
