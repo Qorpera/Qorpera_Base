@@ -96,6 +96,7 @@ export const THREAD_REFUSALS = [
 	"no_such_thread",
 	"taken",
 	"shown_before",
+	"shares_a_repository",
 	"one_question",
 	"too_much",
 	"ended",
@@ -153,6 +154,7 @@ export interface ThreadClaimedThing {
 	readonly title: string;
 	readonly repository: CloudCodingRepository;
 	readonly subpath: string | null;
+	readonly started: boolean;
 	readonly unlanded: boolean;
 }
 
@@ -181,6 +183,7 @@ export interface ThreadHandInToCheck {
 	readonly surfaceId: string;
 	readonly repository: CloudCodingRepository;
 	readonly headSha: string;
+	readonly checks: boolean;
 }
 
 export type ThreadHandInChecked =
@@ -603,7 +606,8 @@ export const THREAD_PROMISES = {
 		"The tools a thread may be given are THREAD_TOOLS and THREAD_TOOLS_KEPT, each at most once, and no others.",
 		"Words stay unheard until qorpera_thread_words or the next qorpera_thread_turn is called with a p_heard_to at or past them. Unheard words start a round as soon as the thread has none.",
 		"A hand-in that was asked for is never lost: it is offered by qorpera_thread_hand_ins_to_check until qorpera_thread_hand_in_checked has answered it, in this turn or a later one.",
-		"A thread has at most one unlanded hand-in for each thing. Handing the same thing in again revises it, also while it waits for a yes.",
+		"A thread has at most one unlanded hand-in for each repository. Handing the same thing in again revises it, also while it waits for a yes. Another thing in that repository is refused with shares_a_repository, in words that name both ways out: hand both in as one, or wait for the first.",
+		"started and unlanded speak of the repository, so they are the same for every thing that lies in it. started is false only while it has never had a commit. checks is the switch of the repository of that hand-in.",
 		"What is sent back becomes a word in the thread and never a run of its own. No hand-in starts a run except a stranger.",
 		"resumes is set while a piece is open, after an answer and after a round that was cut off; with carries always, in every round that left a conversation. Otherwise it is null.",
 		"Calls with a key may be made again with the same key: the first answer comes back and nothing is written twice.",
@@ -625,6 +629,7 @@ export const THREAD_PROMISES = {
 	executor: [
 		"Before qorpera_begin_coding_turn every thing of the claim is checked out at path or reported as failed, and qorpera_thread_checked_out has answered. One failed thing does not stop the round.",
 		"A thing without an unlanded hand-in and without work of its own stands on main. Work that is there is never thrown away.",
+		"A first repository is made only for a thing that was never started. One that is missing though it was started is reported as failed and never replaced by an empty one.",
 		"After the run has ended, whatever its outcome, and while the lease holds, every hand-in to check is answered before qorpera_complete_coding_turn.",
 		"parentSha is where the branch left main as it is now, so a staged hand-in is all that the branch has beyond main.",
 	],

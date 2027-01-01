@@ -132,6 +132,16 @@ describe("a round, played through", () => {
 		]);
 	});
 
+	it("has one answer and one hand-in for each repository", () => {
+		const byRepository = new Map<string, string>();
+		for (const { repository, started, unlanded } of exampleClaim.things) {
+			const answer = `${started} ${unlanded}`;
+			expect(byRepository.get(repository.name) ?? answer).toBe(answer);
+			byRepository.set(repository.name, answer);
+		}
+		expect(new Set(toCheck.map((item) => item.repository.name)).size).toBe(toCheck.length);
+	});
+
 	it("hears each word once, in order", () => {
 		const seqs = turn.words.map((word) => word.seq);
 		expect(seqs).toEqual([...new Set(seqs)].sort((a, b) => a - b));

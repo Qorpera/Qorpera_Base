@@ -44,9 +44,18 @@ export const exampleClaim: ThreadClaim = {
 			title: "Website",
 			repository: repository("website"),
 			subpath: null,
+			started: true,
 			unlanded: false,
 		},
-		{ surfaceId: app, slug: "app", title: "App", repository: repository("app"), subpath: "web", unlanded: true },
+		{
+			surfaceId: app,
+			slug: "app",
+			title: "App",
+			repository: repository("app"),
+			subpath: "web",
+			started: true,
+			unlanded: true,
+		},
 	],
 };
 
@@ -266,8 +275,14 @@ export const threadExample = {
 		args: { p_worker_id: worker, p_lease_token: lease },
 		answer: {
 			handIns: [
-				{ handInId: siteHandIn, surfaceId: website, repository: repository("website"), headSha: sha("d") },
-				{ handInId: appHandIn, surfaceId: app, repository: repository("app"), headSha: sha("e") },
+				{
+					handInId: siteHandIn,
+					surfaceId: website,
+					repository: repository("website"),
+					headSha: sha("d"),
+					checks: true,
+				},
+				{ handInId: appHandIn, surfaceId: app, repository: repository("app"), headSha: sha("e"), checks: false },
 			],
 		},
 	},
