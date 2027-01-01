@@ -455,12 +455,16 @@ export interface ThreadLetter {
 export const THREAD_SENT_LETTER_STATES = ["waits", "allowed", "on_its_way", "sent", "maybe_sent", "not_sent"] as const;
 export type ThreadSentLetterState = (typeof THREAD_SENT_LETTER_STATES)[number];
 
+export const THREAD_LETTER_RESENDS = ["waits", "left"] as const;
+export type ThreadLetterResend = (typeof THREAD_LETTER_RESENDS)[number];
+
 export interface ThreadSentLetter {
 	readonly at: string;
 	readonly to: readonly string[];
 	readonly subject: string;
 	readonly state?: ThreadSentLetterState;
 	readonly wordsBy?: string;
+	readonly resend?: ThreadLetterResend;
 }
 
 export interface ThreadSecretNotReleased {
