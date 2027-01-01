@@ -351,10 +351,10 @@ declare v_role text;
 begin
 	foreach v_role in array array['anon', 'authenticated', 'service_role'] loop
 		perform pg_temp.base_assert(not has_function_privilege(v_role,
-			'public.qorpera_authorize_coding_environment(uuid,text,uuid,uuid,text)', 'execute'), v_role);
+			'public.qorpera_authorize_coding_environment(uuid,text,uuid,uuid,text,text)', 'execute'), v_role);
 	end loop;
 	perform pg_temp.base_assert(has_function_privilege('qorpera_secret_broker',
-		'public.qorpera_authorize_coding_environment(uuid,text,uuid,uuid,text)', 'execute'), 'the broker');
+		'public.qorpera_authorize_coding_environment(uuid,text,uuid,uuid,text,text)', 'execute'), 'the broker');
 end $$;
 
 rollback;

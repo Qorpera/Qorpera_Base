@@ -694,13 +694,13 @@ begin
 	foreach v_role in array array['anon', 'authenticated', 'service_role'] loop
 		foreach v_function in array array['public.qorpera_authorize_coding_mcp_sign_in(uuid,text,uuid,uuid,text,text)',
 			'public.qorpera_authorize_coding_repository_fetch(uuid,text,uuid,uuid,text)',
-			'public.qorpera_authorize_coding_environment(uuid,text,uuid,uuid,text)'] loop
+			'public.qorpera_authorize_coding_environment(uuid,text,uuid,uuid,text,text)'] loop
 			perform pg_temp.base_assert(not has_function_privilege(v_role, v_function, 'execute'), v_role || ' ' || v_function);
 		end loop;
 	end loop;
 	foreach v_function in array array['public.qorpera_authorize_coding_mcp_sign_in(uuid,text,uuid,uuid,text,text)',
 		'public.qorpera_authorize_coding_repository_fetch(uuid,text,uuid,uuid,text)',
-		'public.qorpera_authorize_coding_environment(uuid,text,uuid,uuid,text)'] loop
+		'public.qorpera_authorize_coding_environment(uuid,text,uuid,uuid,text,text)'] loop
 		perform pg_temp.base_assert(has_function_privilege('qorpera_secret_broker', v_function, 'execute'),
 			'the broker: ' || v_function);
 	end loop;

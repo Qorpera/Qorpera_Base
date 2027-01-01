@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
 	buildAppSecretMask,
 	type CodingCommandSecretRequest,
@@ -8,7 +8,11 @@ import {
 	type CodingEnvironmentScope,
 	type CodingEnvironmentSource,
 	CodingMachineCommandSecrets,
+	CodingRepositoryRefused,
+	CodingSessionRefused,
 	filterScopedSecrets,
+	THREAD_SECRETS_FRESH_MS,
+	THREAD_SECRETS_KEPT_MS,
 } from "../src/coding-command-secrets.ts";
 
 // 5j-4: each session attached to an executor's machine gets its vault environment from the broker, asked once for
@@ -599,5 +603,476 @@ describe("a coding machine's values for the folder service's save check (5j-5 (a
 
 		const appMask = buildAppSecretMask(filtered.secrets, [OLDER_KEY]);
 		expect(masked(appMask.stream(), "sk-proj-scoped-12345678 prod 3000")).toBe("*** prod 3000");
+	});
+});
+
+describe("the secrets of a thread, which works in several repositories", () => {
+	const SHOP_DATABASE = "postgres-of-the-shop-CANARY";
+	const PORTAL_DATABASE = "postgres-of-the-portal-CANARY";
+	const PAY = "pay-key-of-both-CANARY";
+	const HOME_PAY = "pay-key-of-the-member-CANARY";
+	const NOTES = "notes-key-of-the-home-CANARY";
+	const PORTAL_ONLY = "portal-key-of-its-own-CANARY";
+	const HOME_PORTAL = "portal-key-of-the-member-CANARY";
+	const allServed = (): Record<string, Readonly<Record<string, string>>> => ({
+		home: { NOTES_KEY: NOTES, PAY_KEY: HOME_PAY },
+		"surfaces/shop": { DATABASE_URL: SHOP_DATABASE, PAY_KEY: PAY },
+		"surfaces/portal": { DATABASE_URL: PORTAL_DATABASE, PAY_KEY: PAY },
+	});
+	let served = allServed();
+	beforeEach(() => {
+		served = allServed();
+	});
+	const all = { things: ["surfaces/portal", "surfaces/shop"], home: true };
+	const only = (repository: string) => ({ things: [repository], home: false });
+
+	function thread() {
+		const refused = new Map<string, "taken_off" | "not_granted">();
+		const ids = new Map<string, string>();
+		const away = new Set<string>();
+		const over = new Set<string>();
+		const unreleased = new Map<string, Readonly<Record<string, string>>>();
+		let now = 1_000;
+		const pass = (ms: number) => {
+			now += ms;
+		};
+		const environment = vi.fn<CodingEnvironmentSource["environment"]>(async ({ repository }) => {
+			if (over.has(repository ?? "home")) throw new CodingSessionRefused();
+			if (away.has(repository ?? "home")) throw new Error("CODING_ENVIRONMENT_UNAVAILABLE");
+			const found = served[repository ?? "home"];
+			if (!found) throw new Error("CODING_ENVIRONMENT_UNAVAILABLE");
+			const why = repository === undefined ? undefined : refused.get(repository);
+			if (repository && why) throw new CodingRepositoryRefused(repository, why);
+			const secretIds = Object.fromEntries(
+				Object.entries(found).map(([name, value]) => [name, ids.get(`${repository} ${name}`) ?? `id of ${value}`]),
+			);
+			const given = answer({ ...found }, repository === "surfaces/shop" ? [OLDER_KEY] : []);
+			const notReleased = unreleased.get(repository ?? "home");
+			return repository === undefined ? given : { ...given, secretIds, ...(notReleased ? { notReleased } : {}) };
+		});
+		const secrets = new CodingMachineCommandSecrets({ environment }, { now: () => now });
+		const scope = { companyId: randomUUID(), workerId: randomUUID(), leaseToken: randomUUID() };
+		const request = (vaultEnvVersion?: string): CodingCommandSecretRequest => ({
+			companyId: scope.companyId,
+			workerId: scope.workerId,
+			machineId: "machine-1",
+			commandId: randomUUID(),
+			kind: "command",
+			...(vaultEnvVersion ? { vaultEnvVersion } : {}),
+		});
+		const asked = () => environment.mock.calls.map(([{ repository }]) => repository ?? "home").sort();
+		return { environment, secrets, scope, request, asked, refused, ids, away, over, unreleased, pass };
+	}
+
+	it("gives a turn those of all its things, and leaves out a name that differs between two", async () => {
+		const f = thread();
+		const turn = f.secrets.session("machine-1", f.scope, all);
+		const resolved = await turn.resolve(f.request(), signal());
+		expect(resolved.environment).toEqual({ NOTES_KEY: NOTES, PAY_KEY: PAY });
+		expect(f.asked()).toEqual(["home", "surfaces/portal", "surfaces/shop"]);
+		for (const value of [SHOP_DATABASE, PORTAL_DATABASE, PAY, HOME_PAY, NOTES, OLDER_KEY]) {
+			expect(masked(resolved.mask(), `it is ${value}.`)).not.toContain(value);
+			expect(f.secrets.values("machine-1")).toContain(value);
+		}
+	});
+
+	it("gives the check of a hand-in those of its own repository and nothing else, with the whole machine masked", async () => {
+		const f = thread();
+		await f.secrets.session("machine-1", f.scope, all).resolve(f.request(), signal());
+		f.environment.mockClear();
+		const check = await f.secrets.session("machine-1", f.scope, only("surfaces/shop")).resolve(f.request(), signal());
+		expect(check.environment).toEqual(served["surfaces/shop"]);
+		expect(f.asked()).toEqual(["surfaces/shop"]);
+		for (const value of [PORTAL_DATABASE, NOTES, HOME_PAY])
+			expect(masked(check.mask(), `it is ${value}.`)).not.toContain(value);
+	});
+
+	it("asks for every check, and for a turn's commands once in half a minute, whatever the vault's version says", async () => {
+		const f = thread();
+		const resolve = async (repositories: typeof all) =>
+			(await f.secrets.session("machine-1", f.scope, repositories).resolve(f.request("v7"), signal())).environment;
+		expect(await resolve(only("surfaces/shop"))).toEqual(served["surfaces/shop"]);
+		expect(await resolve(only("surfaces/shop"))).toEqual(served["surfaces/shop"]);
+		expect(await resolve(only("surfaces/portal"))).toEqual(served["surfaces/portal"]);
+		expect(f.asked()).toEqual(["surfaces/portal", "surfaces/shop", "surfaces/shop"]);
+		f.environment.mockClear();
+		for (let command = 0; command < 100; command++)
+			expect(await resolve(all)).toEqual({ NOTES_KEY: NOTES, PAY_KEY: PAY });
+		expect(f.asked()).toEqual(["home", "surfaces/portal", "surfaces/shop"]);
+
+		served["surfaces/shop"] = { ...served["surfaces/shop"], SHOP_KEY: PORTAL_ONLY };
+		f.pass(THREAD_SECRETS_FRESH_MS - 1);
+		expect(await resolve(all)).toEqual({ NOTES_KEY: NOTES, PAY_KEY: PAY });
+		expect(f.environment).toHaveBeenCalledTimes(3);
+		f.pass(1);
+		expect(await resolve(all)).toEqual({ NOTES_KEY: NOTES, PAY_KEY: PAY, SHOP_KEY: PORTAL_ONLY });
+		f.refused.set("surfaces/shop", "not_granted");
+		f.pass(THREAD_SECRETS_FRESH_MS);
+		expect(await resolve(all)).toEqual({ NOTES_KEY: NOTES, PAY_KEY: PAY });
+		expect(f.environment).toHaveBeenCalledTimes(9);
+	});
+
+	it("goes on with the last answer for two minutes while the vault is away, then starts nothing until it is back", async () => {
+		const f = thread();
+		const turn = f.secrets.session("machine-1", f.scope, all);
+		const resolve = async () => (await turn.resolve(f.request(), signal())).environment;
+		const before = await resolve();
+		for (const repository of ["home", "surfaces/shop", "surfaces/portal"]) f.away.add(repository);
+		f.pass(THREAD_SECRETS_FRESH_MS);
+		expect(await resolve()).toEqual(before);
+		expect(await resolve()).toEqual(before);
+		expect(f.environment).toHaveBeenCalledTimes(6);
+		f.pass(THREAD_SECRETS_KEPT_MS - THREAD_SECRETS_FRESH_MS - 1);
+		expect(await resolve()).toEqual(before);
+		f.pass(1);
+		await expect(resolve()).rejects.toThrow("CODING_ENVIRONMENT_UNAVAILABLE");
+		f.pass(THREAD_SECRETS_FRESH_MS);
+		await expect(resolve()).rejects.toThrow("CODING_ENVIRONMENT_UNAVAILABLE");
+		const calls = f.environment.mock.calls.length;
+		await expect(resolve()).rejects.toThrow("CODING_ENVIRONMENT_UNAVAILABLE");
+		expect(f.environment).toHaveBeenCalledTimes(calls);
+		f.away.clear();
+		f.pass(5_000);
+		expect(await resolve()).toEqual(before);
+	});
+
+	it("counts a refusal at once, though the vault does not answer for another repository", async () => {
+		const f = thread();
+		const turn = f.secrets.session("machine-1", f.scope, all);
+		await turn.resolve(f.request(), signal());
+		f.refused.set("surfaces/portal", "taken_off");
+		f.away.add("surfaces/shop").add("home");
+		f.pass(THREAD_SECRETS_FRESH_MS);
+		const after = await turn.resolve(f.request(), signal());
+		expect(after.environment).toEqual({ NOTES_KEY: NOTES, PAY_KEY: PAY });
+		expect(after.refused?.of).toEqual([{ repository: "surfaces/portal", why: "taken_off", hadSecrets: true }]);
+	});
+
+	it("takes back a value that is not released any more, and starts nothing once the whole session is refused", async () => {
+		const f = thread();
+		served["surfaces/shop"] = { SHOP_KEY: PORTAL_ONLY };
+		const turn = f.secrets.session("machine-1", f.scope, { things: ["surfaces/shop"], home: true });
+		const resolve = async () => (await turn.resolve(f.request(), signal())).environment;
+		expect(await resolve()).toEqual({ NOTES_KEY: NOTES, PAY_KEY: HOME_PAY, SHOP_KEY: PORTAL_ONLY });
+		served["surfaces/shop"] = {};
+		f.unreleased.set("surfaces/shop", { SHOP_KEY: `id of ${PORTAL_ONLY}` });
+		f.pass(THREAD_SECRETS_FRESH_MS);
+		expect(await resolve()).toEqual({ NOTES_KEY: NOTES, PAY_KEY: HOME_PAY });
+
+		f.over.add("home");
+		f.pass(THREAD_SECRETS_FRESH_MS);
+		await expect(resolve()).rejects.toBeInstanceOf(CodingSessionRefused);
+		f.over.clear();
+		expect(await resolve()).toEqual({ NOTES_KEY: NOTES, PAY_KEY: HOME_PAY });
+		f.over.add("surfaces/shop");
+		f.away.add("home");
+		f.pass(THREAD_SECRETS_FRESH_MS);
+		await expect(resolve()).rejects.toBeInstanceOf(CodingSessionRefused);
+		f.over.clear();
+		f.away.add("surfaces/shop");
+		await expect(resolve()).rejects.toThrow("CODING_ENVIRONMENT_UNAVAILABLE");
+		f.away.clear();
+		f.pass(THREAD_SECRETS_FRESH_MS);
+		expect(await resolve()).toEqual({ NOTES_KEY: NOTES, PAY_KEY: HOME_PAY });
+	});
+
+	const later = () => {
+		let open = () => {};
+		const opened = new Promise<void>((resolve) => {
+			open = resolve;
+		});
+		return { open, opened };
+	};
+
+	it("asks once for commands that start together, and each of them hears the refusal", async () => {
+		const f = thread();
+		const turn = f.secrets.session("machine-1", f.scope, all);
+		await turn.resolve(f.request(), signal());
+		f.environment.mockClear();
+		f.refused.set("surfaces/portal", "taken_off");
+		f.pass(THREAD_SECRETS_FRESH_MS);
+		const together = await Promise.all([1, 2, 3].map(() => turn.resolve(f.request(), signal())));
+		for (const one of together) expect(one.environment).toEqual({ NOTES_KEY: NOTES, PAY_KEY: PAY });
+		expect(f.asked()).toEqual(["home", "surfaces/portal", "surfaces/shop"]);
+		expect(together.map((one) => one.refused?.tell().length ?? 0)).toEqual([1, 0, 0]);
+	});
+
+	it("counts a refusal that a check hears while a command still waits for another answer", async () => {
+		const f = thread();
+		served["surfaces/portal"] = { ...served["surfaces/portal"], PORTAL_KEY: PORTAL_ONLY };
+		const turn = f.secrets.session("machine-1", f.scope, all);
+		const before = await turn.resolve(f.request(), signal());
+		expect(before.environment).toHaveProperty("PORTAL_KEY");
+		expect(before.holds?.()).toBe(true);
+		const answers = f.environment.getMockImplementation() as CodingEnvironmentSource["environment"];
+		const slow = later();
+		f.environment.mockImplementation(async (scope, checked) => {
+			if (scope.repository === undefined) await slow.opened;
+			return await answers(scope, checked);
+		});
+		f.pass(THREAD_SECRETS_FRESH_MS);
+		const waiting = turn.resolve(f.request(), signal());
+		await vi.waitFor(() => expect(f.environment).toHaveBeenCalledTimes(6));
+		f.refused.set("surfaces/portal", "taken_off");
+		const check = f.secrets.session("machine-1", f.scope, only("surfaces/portal"));
+		await expect(check.resolve(f.request(), signal())).rejects.toBeInstanceOf(CodingRepositoryRefused);
+		expect(before.holds?.()).toBe(false);
+		slow.open();
+		expect((await waiting).environment).toEqual({ NOTES_KEY: NOTES, PAY_KEY: PAY });
+	});
+
+	it("does not let an answer that was asked for earlier replace the refusal a check has heard", async () => {
+		const f = thread();
+		const turn = f.secrets.session("machine-1", f.scope, all);
+		await turn.resolve(f.request(), signal());
+		const answers = f.environment.getMockImplementation() as CodingEnvironmentSource["environment"];
+		const slow = later();
+		f.environment.mockImplementation(async (scope, checked) => {
+			const read = await answers(scope, checked);
+			if (scope.repository === "surfaces/portal") await slow.opened;
+			return read;
+		});
+		f.pass(THREAD_SECRETS_FRESH_MS);
+		const waiting = turn.resolve(f.request(), signal());
+		await vi.waitFor(() => expect(f.environment).toHaveBeenCalledTimes(6));
+		f.pass(1);
+		f.refused.set("surfaces/portal", "taken_off");
+		const check = f.secrets.session("machine-1", f.scope, only("surfaces/portal"));
+		await expect(check.resolve(f.request(), signal())).rejects.toBeInstanceOf(CodingRepositoryRefused);
+		slow.open();
+		for (const one of [await waiting, await turn.resolve(f.request(), signal())])
+			expect(one.refused?.of).toEqual([{ repository: "surfaces/portal", why: "taken_off", hadSecrets: true }]);
+	});
+
+	it("resolves a command anew only when it is asked to, and never one that has started", async () => {
+		const f = thread();
+		const turn = f.secrets.session("machine-1", f.scope, { things: ["surfaces/portal"], home: true });
+		const [waits, started] = [f.request(), f.request()];
+		const before = (await turn.resolve(waits, signal())).environment;
+		await turn.resolve(started, signal());
+		turn.accepted(started);
+		f.refused.set("surfaces/portal", "taken_off");
+		f.pass(THREAD_SECRETS_FRESH_MS);
+		await turn.resolve(f.request(), signal());
+		expect((await turn.resolve(waits, signal())).environment).toEqual(before);
+		expect((await turn.resolve(waits, signal(), true)).environment).toEqual({ NOTES_KEY: NOTES });
+		expect((await turn.resolve(waits, signal())).environment).toEqual({ NOTES_KEY: NOTES });
+		expect((await turn.resolve(started, signal(), true)).environment).toEqual(before);
+	});
+
+	it("refuses a command that still waits when a check hears that the session is over", async () => {
+		const f = thread();
+		const turn = f.secrets.session("machine-1", f.scope, all);
+		await turn.resolve(f.request(), signal());
+		const answers = f.environment.getMockImplementation() as CodingEnvironmentSource["environment"];
+		const slow = later();
+		f.environment.mockImplementation(async (scope, checked) => {
+			if (scope.repository === undefined) await slow.opened;
+			return await answers(scope, checked);
+		});
+		f.pass(THREAD_SECRETS_FRESH_MS);
+		const waiting = turn.resolve(f.request(), signal());
+		await vi.waitFor(() => expect(f.environment).toHaveBeenCalledTimes(6));
+		f.over.add("surfaces/portal");
+		const check = f.secrets.session("machine-1", f.scope, only("surfaces/portal"));
+		await expect(check.resolve(f.request(), signal())).rejects.toBeInstanceOf(CodingSessionRefused);
+		slow.open();
+		await expect(waiting).rejects.toBeInstanceOf(CodingSessionRefused);
+	});
+
+	it("keeps no answer of a question that was asked before the session was refused", async () => {
+		const f = thread();
+		const turn = f.secrets.session("machine-1", f.scope, all);
+		await turn.resolve(f.request(), signal());
+		const answers = f.environment.getMockImplementation() as CodingEnvironmentSource["environment"];
+		const slow = later();
+		f.environment.mockImplementation(async (scope, checked) => {
+			if (scope.repository === "surfaces/shop") await slow.opened;
+			return await answers(scope, checked);
+		});
+		f.over.add("surfaces/portal");
+		f.pass(THREAD_SECRETS_FRESH_MS);
+		const both = [turn.resolve(f.request(), signal()), turn.resolve(f.request(), signal())];
+		for (const one of both) await expect(one).rejects.toBeInstanceOf(CodingSessionRefused);
+		f.over.clear();
+		slow.open();
+		await new Promise((resolve) => setImmediate(resolve));
+		f.environment.mockClear();
+		await turn.resolve(f.request(), signal());
+		expect(f.asked()).toEqual(["home", "surfaces/portal", "surfaces/shop"]);
+	});
+
+	it("waits three seconds for a vault that hangs, and no longer, while the last answer counts", async () => {
+		vi.useFakeTimers();
+		try {
+			const f = thread();
+			const turn = f.secrets.session("machine-1", f.scope, all);
+			const before = await turn.resolve(f.request(), signal());
+			f.environment.mockImplementation(
+				(_scope, checked) =>
+					new Promise((_resolve, reject) =>
+						checked.addEventListener("abort", () => reject(checked.reason), { once: true }),
+					),
+			);
+			f.pass(THREAD_SECRETS_FRESH_MS);
+			const settled = vi.fn();
+			const hanging = turn.resolve(f.request(), signal()).finally(settled);
+			await vi.advanceTimersByTimeAsync(2_900);
+			expect(settled).not.toHaveBeenCalled();
+			await vi.advanceTimersByTimeAsync(200);
+			expect(settled).toHaveBeenCalledOnce();
+			expect((await hanging).environment).toEqual(before.environment);
+			f.pass(3_100);
+			const calls = f.environment.mock.calls.length;
+			expect((await turn.resolve(f.request(), signal())).environment).toEqual(before.environment);
+			expect(f.environment).toHaveBeenCalledTimes(calls);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("counts an answer that comes later than a command would wait for it", async () => {
+		vi.useFakeTimers();
+		try {
+			const f = thread();
+			const turn = f.secrets.session("machine-1", f.scope, { things: ["surfaces/portal"], home: true });
+			const before = await turn.resolve(f.request(), signal());
+			expect(before.environment).toHaveProperty("DATABASE_URL", PORTAL_DATABASE);
+			const answers = f.environment.getMockImplementation() as CodingEnvironmentSource["environment"];
+			f.environment.mockImplementation(async (scope, checked) => {
+				await new Promise((resolve) => setTimeout(resolve, 5_000));
+				return await answers(scope, checked);
+			});
+			f.refused.set("surfaces/portal", "taken_off");
+			f.pass(THREAD_SECRETS_FRESH_MS);
+			const early = turn.resolve(f.request(), signal());
+			await vi.advanceTimersByTimeAsync(3_000);
+			expect((await early).environment).toEqual(before.environment);
+			await vi.advanceTimersByTimeAsync(2_000);
+			expect((await turn.resolve(f.request(), signal())).environment).toEqual({ NOTES_KEY: NOTES });
+			expect(f.environment).toHaveBeenCalledTimes(4);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("sets a name for neither of two repositories when one holds it as a secret that is not released", async () => {
+		const f = thread();
+		const portal = randomUUID();
+		served["surfaces/portal"] = { PAY_KEY: PAY };
+		f.unreleased.set("surfaces/portal", { DATABASE_URL: portal, NOTES_KEY: randomUUID() });
+		const turn = f.secrets.session("machine-1", f.scope, all);
+		const resolved = await turn.resolve(f.request(), signal());
+		expect(resolved.environment).toEqual({ PAY_KEY: PAY });
+		for (const value of [SHOP_DATABASE, NOTES])
+			expect(masked(resolved.mask(), `it is ${value}.`)).not.toContain(value);
+		const check = f.secrets.session("machine-1", f.scope, only("surfaces/portal"));
+		expect((await check.resolve(f.request(), signal())).environment).toEqual({ PAY_KEY: PAY });
+
+		f.ids.set("surfaces/shop DATABASE_URL", portal);
+		f.pass(THREAD_SECRETS_FRESH_MS);
+		expect((await turn.resolve(f.request(), signal())).environment).toEqual({ PAY_KEY: PAY });
+		f.unreleased.clear();
+		f.pass(THREAD_SECRETS_FRESH_MS);
+		expect((await turn.resolve(f.request(), signal())).environment).toEqual({
+			PAY_KEY: PAY,
+			DATABASE_URL: SHOP_DATABASE,
+			NOTES_KEY: NOTES,
+		});
+	});
+
+	it("does not call secrets gone that were never released", async () => {
+		const f = thread();
+		served["surfaces/portal"] = {};
+		f.unreleased.set("surfaces/portal", { DATABASE_URL: randomUUID() });
+		const turn = f.secrets.session("machine-1", f.scope, all);
+		await turn.resolve(f.request(), signal());
+		f.refused.set("surfaces/portal", "taken_off");
+		f.pass(THREAD_SECRETS_FRESH_MS);
+		const after = await turn.resolve(f.request(), signal());
+		expect(after.refused?.of).toEqual([{ repository: "surfaces/portal", why: "taken_off", hadSecrets: false }]);
+		expect(after.environment).not.toHaveProperty("DATABASE_URL");
+	});
+
+	it("knows from the session's start what a repository had that is refused before the first command", async () => {
+		const f = thread();
+		await f.secrets.attached("machine-1", f.scope, signal(), all);
+		expect(f.secrets.values("machine-1")).toEqual(
+			expect.arrayContaining([SHOP_DATABASE, PORTAL_DATABASE, PAY, NOTES]),
+		);
+		f.refused.set("surfaces/portal", "taken_off");
+		f.pass(THREAD_SECRETS_FRESH_MS);
+		const first = await f.secrets.session("machine-1", f.scope, all).resolve(f.request(), signal());
+		expect(first.environment).toEqual({ NOTES_KEY: NOTES, PAY_KEY: PAY });
+		expect(first.refused?.of).toHaveLength(1);
+	});
+
+	it("leaves a name out as soon as it is two secrets, though both hold the same value", async () => {
+		const f = thread();
+		f.ids.set("surfaces/shop PAY_KEY", "another secret");
+		const resolved = await f.secrets.session("machine-1", f.scope, all).resolve(f.request(), signal());
+		expect(resolved.environment).toEqual({ NOTES_KEY: NOTES });
+		expect(masked(resolved.mask(), `it is ${PAY}.`)).not.toContain(PAY);
+	});
+
+	it("takes the secrets of a repository that is refused out of the turn, goes on with the others, and says it once", async () => {
+		const f = thread();
+		served["surfaces/portal"] = { ...served["surfaces/portal"], PORTAL_KEY: PORTAL_ONLY };
+		served.home = { ...served.home, PORTAL_KEY: HOME_PORTAL };
+		const turn = f.secrets.session("machine-1", f.scope, all);
+		const before = await turn.resolve(f.request(), signal());
+		expect(before.environment).toEqual({ NOTES_KEY: NOTES, PAY_KEY: PAY, PORTAL_KEY: PORTAL_ONLY });
+		expect(before.refused).toBeUndefined();
+
+		f.refused.set("surfaces/portal", "taken_off");
+		f.pass(THREAD_SECRETS_FRESH_MS);
+		const after = await turn.resolve(f.request(), signal());
+		expect(after.environment).toEqual({ NOTES_KEY: NOTES, PAY_KEY: PAY });
+		for (const value of [PORTAL_ONLY, PORTAL_DATABASE, SHOP_DATABASE, HOME_PORTAL])
+			expect(masked(after.mask(), `it is ${value}.`)).not.toContain(value);
+		expect(after.refused?.of).toEqual([{ repository: "surfaces/portal", why: "taken_off", hadSecrets: true }]);
+		const unheard = await turn.resolve(f.request(), signal());
+		expect(unheard.refused?.of).toHaveLength(1);
+		expect(unheard.refused?.tell()).toEqual(unheard.refused?.of);
+		expect(after.refused?.tell()).toEqual([]);
+		expect((await turn.resolve(f.request(), signal())).refused).toBeUndefined();
+
+		const next = f.secrets.session(
+			"machine-1",
+			{ ...f.scope, leaseToken: randomUUID() },
+			{ ...all, things: ["surfaces/shop"] },
+		);
+		expect((await next.resolve(f.request(), signal())).environment).toEqual({
+			NOTES_KEY: NOTES,
+			PAY_KEY: PAY,
+			DATABASE_URL: SHOP_DATABASE,
+			PORTAL_KEY: HOME_PORTAL,
+		});
+	});
+
+	it("counts a repository that was refused before the turn began as one without secrets, and says that", async () => {
+		const f = thread();
+		f.refused.set("surfaces/portal", "not_granted");
+		await f.secrets.attached("machine-1", f.scope, signal(), all);
+		const first = await f.secrets.session("machine-1", f.scope, all).resolve(f.request(), signal());
+		expect(first.environment).toEqual({ NOTES_KEY: NOTES, PAY_KEY: PAY, DATABASE_URL: SHOP_DATABASE });
+		expect(first.refused?.of).toEqual([{ repository: "surfaces/portal", why: "not_granted", hadSecrets: false }]);
+	});
+
+	it("starts nothing when the vault does not answer for one, or refuses the one a check is for", async () => {
+		const f = thread();
+		const gone = f.secrets.session("machine-1", f.scope, { things: ["surfaces/shop", "surfaces/gone"], home: true });
+		await expect(gone.resolve(f.request(), signal())).rejects.toThrow("CODING_ENVIRONMENT_UNAVAILABLE");
+		f.refused.set("surfaces/shop", "not_granted");
+		const check = f.secrets.session("machine-1", f.scope, only("surfaces/shop"));
+		await expect(check.resolve(f.request(), signal())).rejects.toBeInstanceOf(CodingRepositoryRefused);
+	});
+
+	it("asks a session without a thread once, as before", async () => {
+		const f = thread();
+		f.environment.mockClear();
+		const plain = await f.secrets.session("machine-1", f.scope).resolve(f.request(), signal());
+		expect(plain.environment).toEqual(served.home);
+		expect(f.environment).toHaveBeenCalledExactlyOnceWith(f.scope, expect.any(AbortSignal));
 	});
 });

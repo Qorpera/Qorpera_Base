@@ -122,7 +122,7 @@ export class CodingExecutorHttpControl {
 				? 4 * 1024 * 1024
 				: method === "qorpera_code_request_finish"
 					? 512 * 1024
-					: method === "qorpera_complete_coding_turn"
+					: method === "qorpera_complete_coding_turn" || method === "qorpera_thread_hand_in_checked"
 						? 128 * 1024 + CODING_STAGED_PATHS_REQUEST_BYTES
 						: 128 * 1024;
 		if (Buffer.byteLength(body) > maxRequestBytes)
