@@ -232,6 +232,13 @@ begin
 		|| (v - 'encryptedEnvelopeBase64')::text);
 	perform pg_temp.yk_told(v_request, null, '{"outcome":"refused"}');
 	perform pg_temp.base_assert((pg_temp.lim_login(v_login)).status = 'needs_sign_in', 'Claude still refuses it');
+	perform pg_temp.yk_look(repeat('a', 64));
+	perform pg_temp.base_assert((select not claude_usage and status = 'completed' from public.qorpera_native_account_refresh_requests
+		where capability_sha256 = repeat('a', 64)), 'pressing Refresh again sends no second message within ten minutes');
+	set local session_replication_role = replica;
+	update public.qorpera_native_account_refresh_requests set created_at = created_at - interval '11 minutes',
+		expires_at = expires_at - interval '11 minutes', completed_at = completed_at - interval '11 minutes' where claude_login_id = v_login;
+	set local session_replication_role = origin;
 	perform pg_temp.lim_keep('capability', repeat('b', 64));
 	v_request := pg_temp.yk_look(repeat('b', 64));
 	perform pg_temp.yk_told(v_request, pg_temp.yk_week(42, v_reset));
@@ -274,6 +281,50 @@ begin
 		'so does the first reading of a run, when the check-in began before any message: ' || to_jsonb(v_room)::text);
 	perform public.qorpera_record_claude_run_usage(v_binding, pg_temp.yk_week(94, v_reset));
 	perform pg_temp.base_assert((pg_temp.yk_room()).reckoned_at = v_room.reckoned_at, 'and the next ones wait for the next hour, as for any login');
+end $$;
+rollback to savepoint yk_end;
+
+create function pg_temp.yk_room() returns public.qorpera_plan_rooms language sql as $$
+	select room.* from public.qorpera_plan_rooms as room join public.qorpera_plan_shares as share on share.id = room.share_id
+	where share.login_id = pg_temp.lim('year')::uuid and room.hour = date_trunc('hour', clock_timestamp())
+$$;
+create or replace function public.qorpera_plan_reckon(p_login_id uuid, p_at timestamptz)
+returns table (share_id uuid, profile_id uuid, target numeric, why text, speed_percent numeric, left_percent numeric,
+	company_used_percent numeric, plan_used_percent numeric, resets_at timestamptz) language sql stable as $$
+	select share.id, share.profile_id, pg_temp.lim('target')::numeric, pg_temp.lim('why'), 0.2, 50, 1, 40,
+		date_trunc('hour', p_at) + pg_temp.lim('resets')::interval
+	from public.qorpera_plan_shares as share where share.login_id = p_login_id
+$$;
+do $$
+declare v_login uuid := pg_temp.lim('year')::uuid; v_hour timestamptz := date_trunc('hour', clock_timestamp()); v_case record;
+begin
+	for v_case in select * from (values
+		('much more room gives one place more than the hour before', 3, 3, 14, 'ready', '3 days', '-1 day', 4),
+		('much less takes one away', 14, 14, 2, 'ready', '3 days', '-1 day', 13),
+		('this hour''s own step is not added to', 3, 4, 14, 'ready', '3 days', '-1 day', 4),
+		('a used-up share gives none at once', 14, 14, 0, 'share_used', '3 days', '-1 day', 0),
+		('so does a used-up plan', 14, 14, 0, 'plan_used', '3 days', '-1 day', 0),
+		('and a used-up model', 14, 14, 0, 'model_used', '3 days', '-1 day', 0),
+		('a new week may take places away at once', 14, 14, 2, 'ready', '10 days', '-1 day', 2),
+		('but gives one more at most', 3, 3, 14, 'ready', '10 days', '-1 day', 4),
+		('a share its owner set in this hour keeps the places it gave', 3, 14, 14, 'ready', '3 days', '0', 14)
+		) as cases(name, before, now, target, why, resets, owner_set, places)
+	loop
+		delete from public.qorpera_plan_rooms;
+		update public.qorpera_plan_shares set updated_at = clock_timestamp() + v_case.owner_set::interval where login_id = v_login;
+		insert into public.qorpera_plan_rooms(share_id, hour, places, target, why, resets_at, reckoned_at)
+		select share.id, v_hour - age.hours * interval '1 hour', case age.hours when 0 then v_case.now else v_case.before end, v_case.before, 'ready',
+			v_hour + interval '3 days', v_hour from public.qorpera_plan_shares as share cross join generate_series(0, 1) as age(hours)
+		where share.login_id = v_login;
+		perform pg_temp.lim_keep('target', v_case.target::text);
+		perform pg_temp.lim_keep('why', v_case.why);
+		perform pg_temp.lim_keep('resets', v_case.resets);
+		for v_round in 1 .. 2 loop
+			perform public.qorpera_reckon_plan_rooms_again(v_login);
+			perform pg_temp.base_assert((pg_temp.yk_room()).places = v_case.places, v_case.name || ', reading ' || v_round || ': '
+				|| coalesce(to_jsonb(pg_temp.yk_room()), 'null')::text);
+		end loop;
+	end loop;
 end $$;
 rollback to savepoint yk_end;
 

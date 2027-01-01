@@ -109,11 +109,19 @@ end $$;
 
 create function public.qorpera_reckon_plan_rooms_again(p_login_id uuid)
 returns void language plpgsql security definer set search_path = '' as $$
+declare
+	v_now timestamptz := clock_timestamp();
+	v_hour timestamptz := date_trunc('hour', v_now);
 begin
 	-- WHY: who sets a share holds this lock and then needs the login's row, which the caller holds, so nobody waits here.
 	if not pg_try_advisory_xact_lock(hashtextextended('qorpera.plan_shares:' || p_login_id::text, 0)) then return; end if;
-	perform public.qorpera_step_plan_rooms(p_login_id, clock_timestamp(), share.id)
-	from public.qorpera_plan_shares_standing(p_login_id) as share;
+	-- WHY: without this hour's room the step goes from the one before it, so places still move by at most one an hour. Only
+	-- a share its owner set in this hour went straight to its places, and does so again.
+	delete from public.qorpera_plan_rooms as room using public.qorpera_plan_shares as share
+	where share.id = room.share_id and share.login_id = p_login_id and room.hour = v_hour;
+	perform public.qorpera_step_plan_rooms(p_login_id, v_now);
+	perform public.qorpera_step_plan_rooms(p_login_id, v_now, share.id)
+	from public.qorpera_plan_shares_standing(p_login_id) as share where share.updated_at >= v_hour;
 exception when others then
 	raise warning 'The rooms on Claude login % were not reckoned again: %', p_login_id, sqlerrm;
 end $$;
@@ -316,7 +324,9 @@ $b$],
 			$a$claude.status = 'active' and claude.kind = 'plan'$a$, $b$(claude.status = 'active' or claude.key_id is not null) and claude.kind = 'plan'$b$],
 		-- WHY: a year key reads its plan only by a small message. A look at Settings sends one only to ask a refused key again.
 		array['public.qorpera_begin_claude_login_read(uuid,uuid,uuid,text,boolean,text)',
-			$a$v_usage := p_reset_kind is null and ($a$, $b$v_usage := p_reset_kind is null and (v_login.valid_until is null or public.qorpera_claude_year_key_doubted(v_login, statement_timestamp())) and ($b$],
+			$a$v_usage := p_reset_kind is null and ($a$, $b$v_usage := p_reset_kind is null and (v_login.valid_until is null or (public.qorpera_claude_year_key_doubted(v_login, statement_timestamp())
+		and not exists (select 1 from public.qorpera_native_account_refresh_requests as asked where asked.claude_login_id = v_login.id
+			and asked.claude_usage and asked.created_at > statement_timestamp() - interval '10 minutes'))) and ($b$],
 		array['public.qorpera_begin_claude_login_read(uuid,uuid,uuid,text,boolean,text)',
 			$a$v_resets := p_reset_kind is null and ($a$, $b$v_resets := p_reset_kind is null and v_login.valid_until is null and ($b$],
 		array['public.qorpera_claude_login_listed(public.qorpera_claude_logins)',
