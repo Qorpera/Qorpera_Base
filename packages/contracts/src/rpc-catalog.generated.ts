@@ -11,8 +11,8 @@ export interface RpcCatalogEntry {
 export const RPC_CATALOG_META = {
 	migrationCount: 1043,
 	lastMigration: "20261001524100_agent_threads_hold.sql",
-	migrationsSha256: "3735793604c6e7d129cb35afd198430a5989019292dba312321a84efa1aa97d9",
-	rpcCount: 3644,
+	migrationsSha256: "b7eae31ce484c5d5352d1f9c1fd9596ea4e7d9b89aa00cba4d36c77100f912d8",
+	rpcCount: 3643,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -3472,7 +3472,6 @@ export const RPC_CATALOG = {
 	qorpera_thread_leaves: { overloads: [{ r: ["p_binding","p_heard_to","p_leaves"], o: [] }], roles: ["service_role"] },
 	qorpera_thread_letter_subject: { overloads: [{ r: ["p_arguments"], o: [] }], roles: [] },
 	qorpera_thread_line: { overloads: [{ r: ["p_text","p_key","p_chars"], o: ["p_needed"] }], roles: [] },
-	qorpera_thread_login_key: { overloads: [{ r: ["p_login_id"], o: [] }], roles: [] },
 	qorpera_thread_main_moved: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_thread_moved: { overloads: [{ r: ["p_thread","p_from","p_to"], o: [] }], roles: [] },
 	qorpera_thread_needs_you: { overloads: [{ r: ["p_thread","p_user_id"], o: [] }], roles: [] },

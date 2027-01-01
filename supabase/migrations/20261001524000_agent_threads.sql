@@ -36,7 +36,7 @@ create table public.qorpera_threads (
 	failed smallint not null default 0 check (failed >= 0),
 	not_begun smallint not null default 0 check (not_begun >= 0),
 	not_begun_since timestamptz,
-	not_begun_login text,
+	not_begun_login uuid,
 	fault_told_at timestamptz,
 	stopped_by text check (char_length(stopped_by) between 1 and 160),
 	stood_still boolean not null default false,
@@ -1027,17 +1027,12 @@ returns interval language sql immutable set search_path = '' as $$
 	select (array[interval '10 minutes', interval '30 minutes', interval '2 hours', interval '6 hours'])[greatest(1, least(4, p_times))]
 $$;
 
-create function public.qorpera_thread_login_key(p_login_id uuid)
-returns text language sql stable security definer set search_path = '' as $$
-	select login.id || ':' || coalesce(login.sign_in_session_id::text, '') from public.qorpera_claude_logins as login where login.id = p_login_id
-$$;
-
 create function public.qorpera_thread_not_started(p_thread_id uuid, p_why text, p_login_id uuid, p_at timestamptz)
 returns void language plpgsql security definer set search_path = '' as $$
 declare v_thread public.qorpera_threads%rowtype;
 begin
 	update public.qorpera_threads set due = null, due_at = null, due_binding = null, doing = null, not_begun = least(not_begun + 1, 30000), not_begun_since = case when not_begun > 0 then not_begun_since else p_at end,
-		not_begun_login = public.qorpera_thread_login_key(p_login_id), rests_until = p_at + public.qorpera_thread_retry(not_begun + 1),
+		not_begun_login = p_login_id, rests_until = p_at + public.qorpera_thread_retry(not_begun + 1),
 		trouble = left(coalesce(nullif(btrim(p_why), ''), 'Nobody knows why'), 200), trouble_at = p_at
 	where id = p_thread_id returning * into v_thread;
 	-- WHY: three in a row is a fault of the platform and not of the company, so it is told to who runs the platform, once a day and not at every try.
@@ -1139,7 +1134,7 @@ begin
 	where id = v_round.id;
 	if v_ended = 'failed' then
 		-- WHY: a plan that runs out says nothing about the thread, and five of its limits must not take the thread back.
-		update public.qorpera_threads set not_begun = 0, failed = case when v_limit then failed else failed + 1 end, rests_until = case when not v_limit then p_at + public.qorpera_thread_rest(failed + 1) end, doing = null,
+		update public.qorpera_threads set not_begun = 0, fault_told_at = null, failed = case when v_limit then failed else failed + 1 end, rests_until = case when not v_limit then p_at + public.qorpera_thread_rest(failed + 1) end, doing = null,
 			trouble = left(coalesce(v_broke, 'The last round broke off.'), 300), trouble_at = p_at where id = v_thread.id;
 		if not v_limit and v_thread.failed + 1 >= 5 then
 			perform public.qorpera_thread_goes_back(v_thread.id, 'Five rounds in a row broke off.' || coalesce(' The last one: '
@@ -1154,7 +1149,7 @@ begin
 		update public.qorpera_thread_rounds set ended_as = 'nothing' where id = v_last.id;
 		v_empty := v_empty + 1;
 	end if;
-	update public.qorpera_threads set empty = v_empty, waited = v_waited, not_begun = 0, failed = 0, trouble = null, trouble_at = null, doing = null,
+	update public.qorpera_threads set empty = v_empty, waited = v_waited, not_begun = 0, fault_told_at = null, failed = 0, trouble = null, trouble_at = null, doing = null,
 		stood_still = stood_still and not (v_ended = 'moved' and v_moved <> '{false}'),
 		rests_until = case when v_waits and v_waited >= 3 then 'infinity' when v_waits then p_at + public.qorpera_thread_rest(v_waited)
 			when v_empty > v_thread.empty then p_at + public.qorpera_thread_rest(v_empty) end
@@ -1268,9 +1263,10 @@ begin
 	select pulse.* into v_pulse from public.qorpera_surface_automations as pulse
 	where pulse.profile_id = p_profile_id and pulse.key = 'cofounder-pulse' and pulse.target_surface_slug is null;
 	select company.* into v_company from public.qorpera_filled_company(p_profile_id, p_at) as company;
+	-- WHY: a login that only drops out of what can pay for a while is no reason to begin again; one that a person signed in since, or took away, is.
 	update public.qorpera_threads as thread set not_begun = 0, rests_until = null, trouble = null, trouble_at = null
-	where thread.id = any (v_held) and thread.not_begun > 0 and exists (select 1 from unnest(v_company.logins))
-		and thread.not_begun_login not in (select public.qorpera_thread_login_key(login.id) from unnest(v_company.logins) as login(id));
+	where thread.id = any (v_held) and thread.not_begun > 0 and (exists (select 1 from public.qorpera_claude_logins as login where login.id = any (v_company.logins) and login.created_at > thread.not_begun_since)
+		or exists (select 1 from public.qorpera_claude_logins as login where login.id = thread.not_begun_login and login.revoked_at is not null));
 	v_left := coalesce(v_company.free, 0);
 	v_open := v_company.open;
 	for v_thread in select thread.id, thread.payer_user_id, due.reason, due.by_person, due.ahead, public.qorpera_claude_login_now(worker.claude_login_id) as login
