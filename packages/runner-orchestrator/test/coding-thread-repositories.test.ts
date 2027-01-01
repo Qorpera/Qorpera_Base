@@ -244,6 +244,21 @@ describe("a thread's hand-ins after its round", { timeout: 120_000 }, () => {
 		expect(await one.handIn("website", head)).toEqual({ outcome: "unchanged" });
 	});
 
+	it("is refused for a repository on GitHub, in words that don't ask to try again", async () => {
+		const one = world.worker();
+		const session = one.session({ ...kept("website"), host: "github.com" });
+		expect(
+			await world.repositories.checkHandIn(
+				session,
+				{ headSha: "a".repeat(40), settled: [] },
+				new AbortController().signal,
+			),
+		).toEqual({
+			outcome: "refused",
+			says: "The change was not staged for preview. Its repository is kept on GitHub. A thread works only in repositories that Qorpera keeps.",
+		});
+	});
+
 	it("is refused when the commit is not on the thread's own branch, whosever it is", async () => {
 		await world.start("website");
 		const one = world.worker(),

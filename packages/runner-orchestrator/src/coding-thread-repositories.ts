@@ -283,20 +283,75 @@ async function mainHoldsAllOf(run: Run, mainSha: string, headSha: string): Promi
 	return (await mergedTree(run, [mainSha, headSha])) === (await treeOf(run, mainSha));
 }
 
+async function leftMainAt(run: Run, mainSha: string, sha: string): Promise<string> {
+	const left = (await run.gitOk(run.repo, ["merge-base", mainSha, sha], "CODE_HOST_INSPECT_FAILED"))
+		.toString("latin1")
+		.trim();
+	if (!SHA.test(left)) throw new CodeHostJobFailure("CODE_HOST_INSPECT_FAILED", "git named no merge base");
+	return left;
+}
+
+async function onTheMainItHolds(run: Run, leftMain: string, sha: string): Promise<string | null> {
+	if (await isAncestor(run, leftMain, sha)) return sha;
+	// WHY: main was merged in after this commit, perhaps by hand. Measured from the commit alone, main's own changes would
+	// count as later work and clash with themselves, so the start holds that main as well.
+	const tree = await mergedTree(run, [leftMain, sha]);
+	return tree && (await commitOf(run, tree, leftMain, ["What was settled, on the main it was merged with"]));
+}
+
 async function withoutSettled(
 	run: Run,
 	input: { readonly leftMain: string; readonly upTo: string; readonly headSha: string; readonly onto: string },
 ): Promise<string | null> {
-	const { leftMain, upTo, headSha, onto } = input;
-	let from = upTo;
-	if (!(await isAncestor(run, leftMain, upTo))) {
-		// WHY: main was merged in after the settled work, perhaps by hand. Measured from the settled commit alone, main's own
-		// changes would count as later work and clash with themselves, so the start holds that main as well.
-		const start = await mergedTree(run, [leftMain, upTo]);
-		if (start === null) return null;
-		from = await commitOf(run, start, leftMain, ["What was settled, on the main it was merged with"]);
+	const from = await onTheMainItHolds(run, input.leftMain, input.upTo);
+	return from && (await mergedTree(run, [`--merge-base=${from}`, input.onto, input.headSha]));
+}
+
+interface SettledOwner {
+	readonly headSha: string;
+	readonly refused: boolean;
+	below: string | null;
+}
+
+// WHY: a commit belongs to the innermost settled hand-in that holds it. Work that landed stays landed when something on
+// top of it is dropped, and work that was taken back stays so when something on top of it has landed.
+function ownersOf(commits: readonly OwnCommit[], settled: readonly ThreadSettled[]): ReadonlyMap<string, SettledOwner> {
+	const bySha = new Map(commits.map((one) => [one.sha, one]));
+	const heads = new Map<string, SettledOwner>();
+	for (const { headSha, state } of settled)
+		if (!heads.has(headSha)) heads.set(headSha, { headSha, refused: state !== "landed", below: null });
+	const owners = new Map<string, SettledOwner>();
+	for (const { sha } of [...commits].reverse()) {
+		const head = heads.get(sha);
+		if (!head) continue;
+		for (const next = [sha]; next.length; ) {
+			const at = next.pop() as string;
+			const one = bySha.get(at);
+			if (!one) continue;
+			const owner = owners.get(at);
+			if (owner && owner !== head) head.below ??= owner.headSha;
+			if (owner) continue;
+			owners.set(at, head);
+			next.push(...one.parents);
+		}
 	}
-	return await mergedTree(run, [`--merge-base=${from}`, onto, headSha]);
+	for (const head of heads.values()) if (!owners.has(head.headSha)) owners.set(head.headSha, head);
+	return owners;
+}
+
+async function holdsRefused(
+	run: Run,
+	input: { readonly mainSha: string; readonly leftMain: string; readonly headSha: string },
+	{ headSha: refused, below }: SettledOwner,
+): Promise<boolean> {
+	if (!(await run.isCommit(run.repo, refused))) return true;
+	const leftMain = await leftMainAt(run, input.mainSha, refused);
+	const start = below ? await onTheMainItHolds(run, leftMain, below) : leftMain;
+	if (start === null) return true;
+	const without = await mergedTree(run, [`--merge-base=${refused}`, input.headSha, start]);
+	if (without === (await treeOf(run, input.headSha))) return false;
+	const again = await mergedTree(run, [`--merge-base=${start}`, input.leftMain, refused]);
+	return again !== (await treeOf(run, input.leftMain));
 }
 
 interface Settled {
@@ -323,40 +378,42 @@ async function settledIn(
 		run.repo,
 		settled.map((one) => one.headSha),
 	);
-	const named = (landed: boolean) => settled.filter((one) => (one.state === "landed") === landed);
-	const heads = (landed: boolean) =>
-		settled.filter((one, at) => there[at] && (one.state === "landed") === landed).map((one) => one.headSha);
 	const own = await commitsBeyond(run, mainSha, [headSha]);
-	const refusedOnes = await commitsBeyond(run, mainSha, heads(false)),
-		landedOnes = await commitsBeyond(run, mainSha, heads(true));
-	const refusedShas = new Set([...named(false).map((one) => one.headSha), ...refusedOnes.map((one) => one.sha)]),
-		landedShas = new Set([...named(true).map((one) => one.headSha), ...landedOnes.map((one) => one.sha)]);
-	const known = (sha: string) => refusedShas.has(sha) || landedShas.has(sha);
+	const settledOnes = await commitsBeyond(
+		run,
+		mainSha,
+		settled.filter((_, at) => there[at]).map((one) => one.headSha),
+	);
+	const owners = ownersOf(settledOnes, settled);
 
 	const mine = new Set(own.map((one) => one.sha));
 	const rewritten = own
-		.filter((one) => one.parents.length < 2 && !known(one.sha))
+		.filter((one) => one.parents.length < 2 && !owners.has(one.sha))
 		.flatMap((one) =>
-			[...refusedOnes, ...landedOnes]
+			settledOnes
 				.filter((was) => was.written === one.written && !mine.has(was.sha))
-				.map((was) => ({ one, was })),
+				.map((was) => ({ one, was, owner: owners.get(was.sha) })),
 		);
 	const patches = await patchesOf(run, [...new Set(rewritten.flatMap(({ one, was }) => [one.sha, was.sha]))]);
 	const out = new Set<string>(),
-		mixed = new Set<string>(),
-		refused = new Set<string>();
+		mixed = new Set<string>();
+	const from = new Map<string, Set<SettledOwner>>();
+	const isFrom = (sha: string, owner: SettledOwner | undefined) => {
+		if (owner?.refused) from.set(sha, (from.get(sha) ?? new Set()).add(owner));
+	};
 	for (const { sha, carried } of own) {
-		const holds = carried.some((one) => refusedShas.has(one));
-		if (known(sha) || (carried.length > 0 && carried.every(known))) out.add(sha);
-		else if (holds) mixed.add(sha);
-		if (refusedShas.has(sha) || holds) refused.add(sha);
+		const owner = owners.get(sha);
+		const parts = owner ? [owner] : carried.map((one) => owners.get(one));
+		if (parts.length && parts.every(Boolean)) out.add(sha);
+		else if (parts.some((part) => part?.refused)) mixed.add(sha);
+		for (const part of parts) isFrom(sha, part);
 	}
-	for (const { one, was } of rewritten) {
+	for (const { one, was, owner } of rewritten) {
 		const patch = patches.get(one.sha);
 		const same = patch !== undefined && patch === patches.get(was.sha);
-		if (!same && !(refusedShas.has(was.sha) && one.subject === was.subject)) continue;
+		if (!same && !(owner?.refused && one.subject === was.subject)) continue;
 		(same ? out : mixed).add(one.sha);
-		if (refusedShas.has(was.sha)) refused.add(one.sha);
+		isFrom(one.sha, owner);
 	}
 	if (!out.size && !mixed.size) return nothing;
 
@@ -371,7 +428,7 @@ async function settledIn(
 	}
 	const whole = !mixed.size && below.size === out.size && [...out].every((sha) => below.has(sha));
 	const upTo = whole && newest ? newest.sha : null;
-	const landedHeads = new Set(heads(true));
+	const landedHeads = new Set(settled.filter((one) => one.state === "landed").map((one) => one.headSha));
 	const landed = own.find((one) => landedHeads.has(one.sha))?.sha ?? null;
 	// WHY: history alone can't say it. Work that was taken back on main, or on the branch itself, leaves its commits
 	// there and nothing of it beyond main.
@@ -380,9 +437,12 @@ async function settledIn(
 		(await withoutSettled(run, { leftMain, upTo, headSha, onto: leftMain })) === (await treeOf(run, headSha))
 	)
 		return { ...nothing, landed };
+	const held = new Set<SettledOwner>();
+	for (const owner of new Set([...from.values()].flatMap((owners) => [...owners])))
+		if (await holdsRefused(run, { mainSha, leftMain, headSha }, owner)) held.add(owner);
 	return {
 		leftMain,
-		refused: own.filter((one) => refused.has(one.sha)),
+		refused: own.filter((one) => [...(from.get(one.sha) ?? [])].some((owner) => held.has(owner))),
 		later: own.filter((one) => !out.has(one.sha)),
 		upTo,
 		landed,
@@ -491,8 +551,8 @@ async function stand(
 				? "Nothing was moved, because a hand-in from this branch still waits for its answer. "
 				: "It can't be told apart from later work on the same lines, so nothing was moved. ",
 		);
-	const inTheWay = "Uncommitted work lies in the checkout, so nothing was moved: commit it or remove it first. ";
-	if (!(await ask.saved())) return stays(inTheWay);
+	const notNow = "The checkout could not be moved just now; the next round tries again. ";
+	if (!(await ask.saved())) return stays(notNow);
 	const moved = await rebaseSessionChanges(job, {
 		repository: ask.repository,
 		workerId: ask.workerId,
@@ -501,7 +561,12 @@ async function stand(
 		updateBranchRef: true,
 		allowedBranchTips: [headSha],
 	});
-	if (moved.status !== "clean") return stays(inTheWay);
+	if (moved.status !== "clean")
+		return stays(
+			moved.status === "deferred" && moved.reason === "worktree_dirty"
+				? "Uncommitted work lies in the checkout, so nothing was moved: commit it or remove it first. "
+				: notNow,
+		);
 	if (moved.worktreeSynced === false)
 		throw new CodeHostJobFailure("CODE_HOST_REBASE_FAILED", "the worktree did not follow its branch");
 	return { mainSha, headSha: moved.branchHeadSha, behindMain: 0, stillHolds: null };

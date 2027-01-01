@@ -440,7 +440,10 @@ export class CodeHostRepositories implements CodingFolderRepositories, CodingThr
 	): Promise<ThreadHandInChecked> {
 		const { repository, workerId } = session.claim;
 		const { headSha, settled } = handIn;
-		if (repository.host !== "qorpera") throw new Error("CODE_HOST_REPOSITORY_NOT_HERE");
+		if (repository.host !== "qorpera") {
+			const why = threadCheckoutRefused(new CodeHostRefusal("CODE_HOST_AREA_FROM_GITHUB"));
+			return { outcome: "refused", says: `The change was not staged for preview. ${why}` };
+		}
 		let stands: Awaited<ReturnType<typeof threadHandInStands>>;
 		try {
 			stands = await this.#job(session, signal, (job) =>

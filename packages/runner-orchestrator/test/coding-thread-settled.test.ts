@@ -143,6 +143,8 @@ describe("a no that sticks", { timeout: 120_000 }, () => {
 		const out = await again(one, dropped(no));
 		expect(out.headSha).toBe(no);
 		expect(out.stillHolds).toContain("Uncommitted work lies in the checkout");
+		const [unsaved] = await one.checkOut([{ ...website, settled: dropped(no) }], async () => false);
+		expect(unsaved).toMatchObject({ stillHolds: expect.stringContaining("could not be moved just now") });
 		expect(await one.read("website", "half.txt")).toBe("half a thought\n");
 		await one.git("website", "add", "half.txt");
 		await one.git("website", "commit", "--quiet", "-m", "Half");
@@ -347,6 +349,107 @@ describe("work that is in", { timeout: 120_000 }, () => {
 		const mine = await one.commit("website", "price.txt", "14\n");
 		expect(await again(one, landed(head), true)).toMatchObject({ headSha: mine, behindMain: 1, stillHolds: null });
 		expect(await one.handIn("website", mine, landed(head))).toMatchObject({ outcome: "staged", parentSha: head });
+	});
+});
+
+describe("landed and refused work on one branch", { timeout: 120_000 }, () => {
+	it("refuses nothing for what has landed once the thread took out what was dropped on top of it", async () => {
+		const ways: readonly [string, (worker: Worker, no: string) => Promise<unknown>][] = [
+			["revert", (worker, no) => worker.git("website", "revert", "--no-edit", no)],
+			["drop", (worker, no) => worker.git("website", "rebase", "--quiet", "--onto", `${no}~1`, no)],
+		];
+		for (const [way, takeOut] of ways) {
+			const one = await begin();
+			const from = await one.git("website", "rev-parse", "HEAD");
+			const first = await one.commit("website", `${way}-first.txt`, "1\n");
+			await world.land("website", from, first);
+			const no = await one.commit("website", `${way}-no.txt`, "no\n");
+			const before = await one.commit("website", `${way}-kept.txt`, "2\n");
+			const settled = [...dropped(no), ...landed(first)];
+			expect(await one.handIn("website", before, settled), way).toEqual({
+				outcome: "refused",
+				says: expect.not.stringContaining(first.slice(0, 9)),
+			});
+			await takeOut(one, no);
+			const head = await one.git("website", "rev-parse", "HEAD");
+			expect(await one.handIn("website", head, settled), way).toMatchObject({
+				outcome: "staged",
+				parentSha: first,
+				affectedPaths: [`${way}-kept.txt`],
+			});
+			const out = await again(one, settled);
+			expect(out.stillHolds, way).toBeNull();
+			expect(await beyondMain(out.headSha), way).toEqual([`${way}-kept.txt`]);
+		}
+	});
+
+	it("refuses what was taken back although later work on top of it has landed", async () => {
+		const one = await begin();
+		const from = await one.git("website", "rev-parse", "HEAD");
+		const before = await world.main("website");
+		const first = await one.commit("website", "first.txt", "1\n");
+		await world.land("website", from, first);
+		const after = await world.main("website");
+		const second = await one.commit("website", "second.txt", "2\n");
+		await world.land("website", first, second);
+		await world.takeBack("website", after, before);
+		const settled = [...landed(second), ...undone(first)];
+		const mine = await one.commit("website", "mine.txt", "3\n");
+		const refused = await one.handIn("website", mine, settled);
+		expect(refused).toEqual({ outcome: "refused", says: expect.stringContaining("first.txt changes") });
+		expect(refused).toEqual({ outcome: "refused", says: expect.not.stringContaining("second.txt changes") });
+
+		await one.git("website", "revert", "--no-edit", first);
+		const head = await one.git("website", "rev-parse", "HEAD");
+		const checked = await one.handIn("website", head, settled);
+		expect(checked).toMatchObject({ outcome: "staged", parentSha: second });
+		await world.land("website", second, head);
+		expect(await world.bare("website", "ls-tree", "--name-only", "main")).toBe("index.html\nmine.txt\nsecond.txt");
+	});
+
+	it("refuses nothing for work that was taken back and that the branch has only from main", async () => {
+		const one = await begin();
+		const from = await one.git("website", "rev-parse", "HEAD");
+		const before = await world.main("website");
+		const first = await one.commit("website", "first.txt", "1\n");
+		await world.land("website", from, first);
+		const after = await world.main("website");
+		await one.git("website", "merge", "--quiet", "--no-edit", "main");
+		const merged = await one.git("website", "rev-parse", "HEAD");
+		const second = await one.commit("website", "second.txt", "2\n");
+		await world.land("website", merged, second);
+		await world.takeBack("website", after, before);
+		const mine = await one.commit("website", "mine.txt", "3\n");
+		const settled = [...landed(second), ...undone(first)];
+		expect(await one.handIn("website", mine, settled)).toMatchObject({
+			outcome: "staged",
+			parentSha: second,
+			affectedPaths: ["mine.txt"],
+		});
+		await world.land("website", second, mine);
+		expect(await world.bare("website", "ls-tree", "--name-only", "main")).toBe("index.html\nmine.txt\nsecond.txt");
+	});
+
+	it("still finds the rest when main has come to hold a part of the refused work by itself", async () => {
+		const one = await begin();
+		await one.commit("website", "a.txt", "a\n");
+		const no = await one.commit("website", "b.txt", "b\n");
+		await elsewhere("a.txt", "a\n");
+		await one.git("website", "merge", "--quiet", "--no-edit", "main");
+		const head = await one.commit("website", "hours.txt", "9 to 5\n");
+		expect(await one.handIn("website", head, dropped(no))).toMatchObject({ outcome: "refused" });
+		const out = await again(one, dropped(no));
+		expect(await beyondMain(out.headSha)).toEqual(["hours.txt"]);
+	});
+
+	it("finds a refused file under a new name", async () => {
+		const one = await begin();
+		const no = await one.commit("website", "a.txt", "one\ntwo\nthree\nfour\n");
+		await one.git("website", "mv", "a.txt", "b.txt");
+		await one.git("website", "commit", "--quiet", "-m", "Another name");
+		const head = await one.git("website", "rev-parse", "HEAD");
+		expect(await one.handIn("website", head, dropped(no))).toMatchObject({ outcome: "refused" });
+		expect(await again(one, dropped(no))).toMatchObject({ headSha: head, stillHolds: expect.any(String) });
 	});
 });
 
