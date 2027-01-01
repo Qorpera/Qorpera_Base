@@ -7,6 +7,7 @@ import { Answering } from "./answering.ts";
 import type { CompanyController } from "./company.ts";
 import { companySessionsOf } from "./company-sessions.ts";
 import { clockWords } from "./company-words.ts";
+import { decidedWords } from "./decided-words.ts";
 import { isOwnName } from "./own-name.ts";
 import { sessionHash, surfaceHash, thingHash } from "./router.ts";
 import { surfacesOf } from "./surfaces-store.ts";
@@ -69,6 +70,7 @@ export interface AgentThreadHost {
 	openLogins(): void;
 	letters(threadId: string, signal: AbortSignal): Promise<Letters>;
 	answerLetter(letter: Letter, yes: boolean): Promise<string | undefined>;
+	correctLetter(letter: Letter, sendId: string, subject: string, text: string): Promise<string | undefined>;
 	gone(): void;
 }
 
@@ -153,8 +155,8 @@ export class AgentThread implements ThreadSource {
 		void this.#readLetters();
 	}
 
-	async #answerLetter(letter: Letter, yes: boolean): Promise<string | undefined> {
-		const problem = await this.#host.answerLetter(letter, yes);
+	async #answerLetter(act: () => Promise<string | undefined>): Promise<string | undefined> {
+		const problem = await act();
 		if (!problem) this.#lettersAt = Number.NEGATIVE_INFINITY;
 		return problem;
 	}
@@ -274,7 +276,10 @@ export class AgentThread implements ThreadSource {
 								? { problem: t("Its letters could not be read just now. Trying again.") }
 								: {}),
 							answerAt: (sessionId) => sessionHash(this.#company.profile.profileId, sessionId),
-							answer: (letter, yes) => this.#answerLetter(letter, yes),
+							answer: (letter, yes) => this.#answerLetter(() => this.#host.answerLetter(letter, yes)),
+							correct: (letter, sendId, subject, text) =>
+								this.#answerLetter(() => this.#host.correctLetter(letter, sendId, subject, text)),
+							mine: (name) => isOwnName(this.#company, name),
 						},
 					}
 				: {}),
@@ -650,6 +655,10 @@ export class AgentThread implements ThreadSource {
 		];
 	}
 
+	#whoSaid({ yes, byUserId, at }: NonNullable<ThreadHandIn["answered"]>): string {
+		return decidedWords({ how: yes ? "yes" : "no", byUserId, at }, companyNames(this.#company), Date.now());
+	}
+
 	#things(made: readonly ThreadHandIn[]): MadeThing[] {
 		const by = new Map<string, ThreadHandIn[]>();
 		for (const handIn of [...made].sort((a, b) => b.changedAt.localeCompare(a.changedAt)))
@@ -681,7 +690,13 @@ export class AgentThread implements ThreadSource {
 								.filter(Boolean)
 								.join(" ") || null,
 						state: resultState(handIn, facts),
-						...(back.asked ? { note: back.asked } : {}),
+						...(back.asked || (handIn.answered && !waits)
+							? {
+									note: [back.asked, handIn.answered ? this.#whoSaid(handIn.answered) : ""]
+										.filter(Boolean)
+										.join(" "),
+								}
+							: {}),
 						...(waits
 							? {
 									act: {

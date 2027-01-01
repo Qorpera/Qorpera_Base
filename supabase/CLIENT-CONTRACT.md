@@ -3243,6 +3243,22 @@ thread sent, is sending or wants to send, or the whole company in the last 1 to 
 answers[], answerIn}`. Whoever may read the company's mail may read them (`42501` otherwise). An answer belongs to the newest letter sent before it. `text` is null once the mail itself has been cleared, `text` and `subject` where a letter that waits cannot be read, the text of an answer also where the company's mail hides it. `answerIn` is the
 conversation where this member can answer a letter that waits.
 
+`20261001533000_letters_and_who_decided` lets `p_hours` go to 720, puts what waits first, and adds `askFirst` (`{on, by, at, mayChange}`) and on each letter:
+
+- `why`: `{kind, by, at, says}`. Of one that went out: `yes` (by whom and when), `rule` (`says` is the rule), `answers` (they wrote first), `wrote` (they have written before), `known` (the company has written to them before), `checked`, `member` (a member
+  wrote it), `corrected`, or `unknown`, which a page says as such. Of one that waits: `every_letter`, `asks_rule`, `first_letter` or `doubt`.
+- `answersTo`: what it answers, `{at, from, subject, text, cut}`, or null. `mayCorrect`: whether this member can change it before it goes.
+
+- `qorpera_set_letters_ask_first(p_profile_id, p_on)`: an owner or an admin has every letter of an agent asked about; `42501` for others. Off until somebody turns it on. What waits already is not touched.
+- `qorpera_send_letter_corrected(p_review_id, p_client_input_id, p_subject, p_text, …)` → `{mailId}`: says no to the agent's letter and sends these words as the member's own, to the same people and as the same answer, in one step. The agent's thread is told what went
+  out instead. Sent again with the same letter it answers the same. `55000` once somebody has answered it, `0A000` for a letter with an attachment or a hidden copy, which a member's own letter cannot carry.
+- `qorpera_correct_standing_word(p_word_id, p_client_id, p_says)`: takes one word to everybody back and says another in one step; `55000` when it no longer stands. Each word has `threads[]`, `{threadId, name, heard}`.
+- `qorpera_read_thing_history(p_surface_id)` → `{schema: "qorpera.thing-history/v1", publishedAt, pieces[]}`: the newest fifty pieces that are or were live, each `{changeId, sessionId, title, liveAt, gone: {at, byUserId}|null, decided}`. `liveAt` never moves;
+  `publishedAt` is the page's own. A thing without an address is in use from the yes on.
+- `decided` is `{how: yes|no|nobody, byUserId, at}`, null where nothing is decided: `nobody` went live by a rule, and `byUserId` is null where nobody knows who it was. It stands on these pieces, on `day.live[].pieces[]`, on each change of a session's page
+  and on `made[]`, where it is the newest piece that is live. `made[].at` is that piece's time and `made[].publishedAt` the page's own. Who said no is recorded from this migration on.
+- `needs[]` has the kinds `letter` and `agreement`, whose `sessionId` is the letter's and the agreement's own id.
+
 ### Thread interactions (typed cards, bundle v75)
 
 An agent asks the member for something by appending an `interaction_request`

@@ -325,6 +325,7 @@ const standingWord: StandingWord = {
 	of: 8,
 	takenBack: null,
 	mayTakeBack: true,
+	threads: [{ threadId: "7a000000-0000-4000-8000-000000000001", name: "Booking", heard: true }],
 };
 
 export const threadExample = {

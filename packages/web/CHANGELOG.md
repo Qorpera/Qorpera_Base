@@ -1,6 +1,11 @@
 # Changelog
 
 ## [Unreleased]
+- "Letters" (`app/views/letters-page.ts`, `app/letter-words.ts`, migration `20261001533000`): everything said in the company's name in one place and under one word. What waits for a yes stands on top with what it answers; each letter says why it went out or why it asks. Whoever may answer can change a letter first and send it in their own name (`app/answer-letter.ts`), and an owner or an admin can have every letter asked about.
+- "What everybody knows" (`app/views/everybody-dialog.ts`) has its own place instead of a press below the Co-Founder's field: what stands, who said it, who has heard it by name, and each word corrected in one step. A new agent shows what it knows from the start.
+- Everything that is or was live says who decided and when (`app/decided-words.ts`): on its page, which keeps the time of each piece and has its own "Last published" (`cloud/thing-history.ts`), on its card, in the last day and in an agent's results. What the database does not know is said so.
+- What somebody here has to do for somebody outside (`app/views/agreements.ts`, `app/company-agreements.ts`, migration `20261001530000`) stands at the top of the company's page with its answers, and never as agreed before somebody here has said so.
+- The company's page says which keys the agents do not get yet, once `qorpera_read_threads` says so.
 - A yes needs the whole: a letter that waits stands on the page in full, with everybody who gets a copy, and has no press where it does not. A wish that would be cut for the agent that looks at it is not sent. Every company's day says what does not stand there.
 - The front page counts the reader's own yeses with the time of the last one, shows the company's name on a phone, and tells everybody something with one press where the company can do that (`app/views/tell-all.ts`), with who has heard it. A message that did not go keeps its words and says so in words that fit.
 - A letter that waits for a yes is answered where it stands (`app/answer-letter.ts`). "3 Claude plans" opens a small page that says which, how much of each is used and when it starts afresh (`app/views/plans-dialog.ts`).

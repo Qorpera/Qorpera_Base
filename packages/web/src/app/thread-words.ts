@@ -276,6 +276,27 @@ export function resultState(
 	return words[handIn.state]();
 }
 
+function agreementLine(kind: NonNullable<ThreadEntry["agreement"]>["kind"], number: number, name: string): string {
+	switch (kind) {
+		case "made":
+			return t("Agreement {number} was written down", { number });
+		case "moved":
+			return t("Agreement {number} was moved", { number });
+		case "cancelled":
+			return t("Agreement {number} was called off", { number });
+		case "seen":
+			return t("{name} has seen agreement {number} and does it", { name, number });
+		case "cannot":
+			return t("{name} can not do agreement {number}", { name, number });
+		case "done":
+			return t("{name} says that agreement {number} is done", { name, number });
+		case "fell_through":
+			return t("{name} says that agreement {number} came to nothing", { name, number });
+		case "left":
+			return t("{name} has left the company, so agreement {number} waits for somebody again", { name, number });
+	}
+}
+
 export type EntryLook =
 	| { readonly as: "prose"; readonly says: string }
 	| { readonly as: "bubble"; readonly who: string; readonly says: string }
@@ -321,6 +342,7 @@ export function entryLook(
 				: { as: "bubble", who: from.name, says };
 	switch (entry.kind) {
 		case "said": {
+			if (entry.agreement) return event(agreementLine(entry.agreement.kind, entry.agreement.number, from.name));
 			if (entry.withdraws !== null) return event(t("{name} took a wish back", { name: from.name }));
 			if (entry.standing?.over) return event(t("A word to everybody no longer holds"));
 			return spoken();

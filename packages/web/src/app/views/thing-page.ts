@@ -1,16 +1,18 @@
 import type { SurfaceSession, SurfaceSummary } from "@qorpera/contracts";
+import type { ThingHistory } from "../../cloud/thing-history.ts";
 import { button, h, icon } from "../../ui/dom.ts";
 import { t } from "../../ui/preferences.ts";
 import type { CompanyController } from "../company.ts";
 import { companySessionsOf } from "../company-sessions.ts";
-import { ago, stateWords, whenWords } from "../company-words.ts";
+import { ago, clockWords, stateWords, whenWords } from "../company-words.ts";
+import { decidedWords } from "../decided-words.ts";
 import { sessionHash, surfaceHash, threadHash } from "../router.ts";
 import { othersShown } from "../session-words.ts";
 import { formatTrackTitle, isOpenChange, isRunningSession, type SurfacesStore } from "../surfaces-store.ts";
 import { nowTone, threadLine } from "../thread-words.ts";
 import { type Threads, threadsOf } from "../threads.ts";
 import { fitPage } from "./fit-page.ts";
-import { sessionFigure } from "./session-list.ts";
+import { companyNames, sessionFigure } from "./session-list.ts";
 import { SurfaceAddress, type SurfaceSiteHosting, surfaceAddressBindings } from "./surface-address-sheet.ts";
 import { SurfaceDoorStage } from "./surface-door.ts";
 import { sessionMark } from "./surface-session-drawer.ts";
@@ -23,6 +25,7 @@ export interface ThingPageHost extends SurfaceContentHost {
 	siteHosting(surface: SurfaceSummary): SurfaceSiteHosting | undefined;
 	managesSites(): boolean;
 	putLive?(surface: SurfaceSummary): Promise<string | undefined>;
+	history?(surfaceId: string, signal: AbortSignal): Promise<ThingHistory>;
 	readonly navigation?: { readonly open: () => boolean; readonly toggle: () => void };
 }
 
@@ -53,6 +56,8 @@ export class ThingPage {
 	#opened = false;
 	#publishing = false;
 	#problem: string | undefined;
+	#history: ThingHistory | undefined;
+	#historyAt = "";
 	#threads: Awaited<ReturnType<Threads["about"]>> = [];
 	#drawn = new Map<HTMLElement, string>();
 
@@ -158,7 +163,9 @@ export class ThingPage {
 		);
 		this.#drawHead(surface, this.#picked ? "waits" : thing?.state);
 		if (surface) this.#drawView(surface, waiting);
-		this.#drawSide(surface, live, thing?.at ?? null, sessions, waiting, workspace?.recentHistory ?? []);
+		this.#drawSide(surface, live, sessions, waiting, workspace?.recentHistory ?? []);
+		if (surface)
+			void this.#readHistory(surface, JSON.stringify([thing?.at, thing?.publishedAt, surface.publishStatus]));
 	}
 
 	#draw(el: HTMLElement, key: unknown, build: () => readonly (Node | null)[]): void {
@@ -169,6 +176,55 @@ export class ThingPage {
 		const at = presses().indexOf(document.activeElement as HTMLElement);
 		el.replaceChildren(...build().filter((child): child is Node => child !== null));
 		if (at >= 0) presses()[at]?.focus({ preventScroll: true });
+	}
+
+	async #readHistory(surface: SurfaceSummary, of: string): Promise<void> {
+		if (this.#historyAt === of || !this.#host.history) return;
+		this.#historyAt = of;
+		try {
+			this.#history = await this.#host.history(surface.id, this.#abort.signal);
+			this.update();
+		} catch {
+			if (this.#historyAt === of) this.#historyAt = "";
+		}
+	}
+
+	#pieces(now: number): HTMLElement | null {
+		const pieces = this.#history?.pieces ?? [];
+		if (!pieces.length) return null;
+		const names = companyNames(this.#company);
+		return h(
+			"section",
+			{ class: "thing-page-pieces" },
+			h("h2", null, t("What has gone live, and who decided")),
+			h(
+				"ul",
+				null,
+				...pieces.map(({ title, liveAt, gone, decided }) =>
+					h(
+						"li",
+						{ class: gone ? "is-gone" : "" },
+						h("strong", null, title),
+						h("span", null, t("Live since {time}", { time: clockWords(liveAt, now) })),
+						h("span", null, decidedWords(decided, names, now)),
+						gone
+							? h(
+									"span",
+									null,
+									gone.byUserId
+										? t("{name} took it back {time}.", {
+												name: gone.byUserId === names.me ? t("You") : names.member(gone.byUserId),
+												time: gone.at ? clockWords(gone.at, now) : "",
+											})
+										: gone.at
+											? t("Taken back {time}.", { time: clockWords(gone.at, now) })
+											: t("No longer live."),
+								)
+							: null,
+					),
+				),
+			),
+		);
 	}
 
 	#drawHead(surface: SurfaceSummary | undefined, state: Parameters<typeof stateWords>[0] | undefined): void {
@@ -333,7 +389,6 @@ export class ThingPage {
 	#drawSide(
 		surface: SurfaceSummary | undefined,
 		live: boolean,
-		at: string | null,
 		sessions: readonly SurfaceSession[],
 		waiting: readonly SurfaceSession[],
 		history: readonly SurfaceSession[],
@@ -400,7 +455,8 @@ export class ThingPage {
 			[
 				website,
 				live,
-				at,
+				this.#history,
+				companyNames(this.#company).me,
 				surface?.unpublishedChangeCount,
 				surface?.publishStatus,
 				this.#publishing,
@@ -425,7 +481,13 @@ export class ThingPage {
 							{ class: "thing-page-versions" },
 							h("h2", null, t("Versions")),
 							live
-								? version(undefined, t("Live"), at ? t("Since {time}", { time: whenWords(at, now) }) : "")
+								? version(
+										undefined,
+										t("Live"),
+										this.#history?.publishedAt
+											? t("Last published {time}", { time: whenWords(this.#history.publishedAt, now) })
+											: "",
+									)
 								: null,
 							waiting.map((session) =>
 								version(
@@ -437,6 +499,7 @@ export class ThingPage {
 							this.#picked && this.#mayDecide ? this.#answerLink(this.#picked) : null,
 						)
 					: null,
+				this.#pieces(now),
 				h(
 					"section",
 					null,

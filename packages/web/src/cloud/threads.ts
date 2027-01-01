@@ -1,4 +1,5 @@
 import {
+	AGREEMENT_EVENTS,
 	THREAD_CARRIES,
 	THREAD_ENTRY_KINDS,
 	THREAD_HAND_IN_STATES,
@@ -70,13 +71,21 @@ export function parseThread(value: unknown): ThreadSummary {
 	};
 }
 
-export function parseThreads(value: unknown): ThreadList {
+export interface SecretNotReleased {
+	readonly name: string;
+	readonly changed: boolean;
+}
+
+export type ThreadsRead = ThreadList & { readonly secretsNotReleased?: readonly SecretNotReleased[] };
+
+export function parseThreads(value: unknown): ThreadsRead {
 	const input = cloudRecord(value, "threads");
 	if (input.schema !== THREADS_SCHEMA) throw new CloudShapeError("threads");
 	const places = cloudRecord(input.places, "thread places");
 	return {
 		schema: THREADS_SCHEMA,
 		on: yes(input.on, "threads"),
+		agreementsNeedYou: count(input.agreementsNeedYou ?? 0, "threads"),
 		mayStart: yes(input.mayStart, "threads"),
 		places: {
 			places: maybe(places.places, (item) => count(item, "thread places")),
@@ -84,6 +93,14 @@ export function parseThreads(value: unknown): ThreadList {
 			waiting: count(places.waiting, "thread places"),
 		},
 		threads: each(input.threads, "threads", parseThread),
+		...(input.secretsNotReleased === undefined
+			? {}
+			: {
+					secretsNotReleased: each(input.secretsNotReleased, "threads", (item) => {
+						const secret = cloudRecord(item, "threads");
+						return { name: words(secret.name, "threads"), changed: secret.changed === true };
+					}),
+				}),
 	};
 }
 
@@ -98,6 +115,18 @@ export function parseThreadEntry(value: unknown): ThreadEntry {
 		says: spoken(input.says),
 		handInId: maybe(input.handInId, (item) => cloudUuid(item, "thread entry")),
 		withdraws: maybe(input.withdraws ?? null, (item) => count(item, "thread entry")),
+		agreement:
+			maybe(input.agreement ?? null, (item) => {
+				const agreement = cloudRecord(item, "thread entry");
+				const kind = known(agreement.kind, AGREEMENT_EVENTS);
+				return (
+					kind && {
+						agreementId: cloudUuid(agreement.agreementId, "thread entry"),
+						number: count(agreement.number, "thread entry"),
+						kind,
+					}
+				);
+			}) ?? null,
 		standing: maybe(input.standing ?? null, (item) => {
 			const standing = cloudRecord(item, "thread entry");
 			return { wordId: cloudUuid(standing.wordId, "thread entry"), over: yes(standing.over, "thread entry") };
@@ -221,7 +250,7 @@ export function parseThingThreads(value: unknown): readonly ThingThread[] {
 }
 
 export interface ThreadsClient {
-	list(signal?: AbortSignal): Promise<ThreadList>;
+	list(signal?: AbortSignal): Promise<ThreadsRead>;
 	page(threadId: string, before: number | undefined, limit: number, signal?: AbortSignal): Promise<ThreadPage>;
 	start(clientId: string, goal: string): Promise<ThreadSummary>;
 	write(

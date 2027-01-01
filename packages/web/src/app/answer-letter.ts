@@ -1,6 +1,7 @@
-import type { Letter } from "../cloud/letters.ts";
+import { type Cloud, CloudRpcError, connectionLost, describeError } from "../cloud/client.ts";
+import { type Letter, sendLetterCorrected } from "../cloud/letters.ts";
 import { t } from "../ui/preferences.ts";
-import type { CompanyController } from "./company.ts";
+import { type CompanyController, needsModelAccount } from "./company.ts";
 import { CompanyMail } from "./company-mail.ts";
 
 export async function answerLetter(
@@ -12,4 +13,24 @@ export async function answerLetter(
 	if (!mail || !answerIn) return t("It can not be answered here just now. Open its card instead.");
 	const answer = await mail.answer(undefined, answerIn, letterId, yes ? "allow_once" : "deny");
 	return answer?.answered ? undefined : (answer?.error ?? t("The answer did not go through. Try again shortly."));
+}
+
+export async function correctLetter(
+	cloud: Cloud,
+	{ letterId }: Letter,
+	sendId: string,
+	subject: string,
+	text: string,
+): Promise<string | undefined> {
+	try {
+		await sendLetterCorrected(cloud, letterId, sendId, subject, text);
+		return undefined;
+	} catch (error) {
+		if (connectionLost(error) || needsModelAccount(error)) return describeError(error);
+		if (error instanceof CloudRpcError && error.code === "55000")
+			return t("Somebody has answered it meanwhile. Your words still stand here.");
+		if (error instanceof CloudRpcError && error.code === "54000")
+			return t("The company has sent as many letters as it may for now. Your words still stand here.");
+		return t("It was not sent. Your words still stand here. Try again shortly.");
+	}
 }

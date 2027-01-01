@@ -169,8 +169,6 @@ export const THREAD_LIMITS = {
 	agreementSaid: 6,
 	agreementSaidChars: 500,
 	agreementWordChars: 300,
-	standing: 12,
-	standingChars: 600,
 	stopMs: 30_000,
 	pageEntries: 100,
 } as const;
@@ -685,6 +683,7 @@ export interface StandingWord extends ThreadStandingWord {
 	readonly of: number;
 	readonly takenBack: { readonly by: string; readonly at: string; readonly left: boolean } | null;
 	readonly mayTakeBack: boolean;
+	readonly threads: readonly { readonly threadId: string; readonly name: string; readonly heard: boolean }[];
 }
 
 export interface StandingWords {

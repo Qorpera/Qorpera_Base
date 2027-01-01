@@ -1,15 +1,8 @@
 import type { CloudSurfacesClient } from "@qorpera/cloud-client";
-import type {
-	ThreadChange,
-	ThreadEntry,
-	ThreadHandIn,
-	ThreadList,
-	ThreadPage,
-	ThreadSummary,
-} from "@qorpera/contracts";
+import type { ThreadChange, ThreadEntry, ThreadHandIn, ThreadPage, ThreadSummary } from "@qorpera/contracts";
 import { CloudRpcError, describeError } from "../cloud/client.ts";
 import type { RealtimeResource } from "../cloud/realtime.ts";
-import type { ThreadsClient } from "../cloud/threads.ts";
+import type { ThreadsClient, ThreadsRead } from "../cloud/threads.ts";
 import { t } from "../ui/preferences.ts";
 import { answerRefused, changedWords } from "./answer-refused.ts";
 import { Store } from "./state.ts";
@@ -442,7 +435,7 @@ export class ThreadRoom {
 
 const attached = new WeakMap<object, Threads>();
 
-export class Threads extends SteadyRead<ThreadList> {
+export class Threads extends SteadyRead<ThreadsRead> {
 	readonly surfaces: ThreadSurfaces;
 	readonly #client: ThreadsClient;
 	readonly #signal: AbortSignal;

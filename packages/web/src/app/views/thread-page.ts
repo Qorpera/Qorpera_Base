@@ -140,6 +140,8 @@ export class ThreadPage {
 			by: false,
 			answerAt: letters.answerAt,
 			answer: letters.answer,
+			correct: letters.correct,
+			mine: letters.mine,
 		});
 	}
 

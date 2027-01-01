@@ -104,6 +104,13 @@ begin
 			else 'doubt' end, 'by', null, 'at', null, 'says', coalesce(v_rule, p_review.reason));
 end $$;
 
+-- WHY: what a member's own letter cannot carry, an attachment or a hidden copy, would be lost without a word.
+create function public.qorpera_letter_may_be_corrected(p_call jsonb)
+returns boolean language sql immutable set search_path = '' as $$
+	select coalesce(jsonb_typeof(p_call -> 'text') = 'string' and jsonb_typeof(p_call -> 'subject') = 'string' and jsonb_typeof(p_call -> 'from') = 'string'
+		and coalesce(p_call -> 'attachments', 'null') in ('null', '[]') and coalesce(p_call -> 'bcc', 'null') in ('null', '[]'), false)
+$$;
+
 create or replace function public.qorpera_read_letters(p_profile_id uuid, p_thread_id uuid default null, p_hours integer default null)
 returns jsonb language plpgsql stable security definer set search_path = '' as $$
 declare v_thread public.qorpera_threads%rowtype; v_since timestamptz; v_letters jsonb; v_count integer;
@@ -144,8 +151,7 @@ begin
 			'to', public.qorpera_letter_addresses(asked.call, 'to'), 'cc', public.qorpera_letter_addresses(asked.call, 'cc'), 'bcc', public.qorpera_letter_addresses(asked.call, 'bcc'), 'subject', asked.call ->> 'subject', 'text', asked.call ->> 'text', 'cut', false,
 			'by', coalesce(writer.name, (select staff.display_name from public.qorpera_profile_staff as staff where staff.profile_id = p_profile_id and staff.staff_agent_id = (asked.itself).staff_agent_id), ''), 'threadId', writer.id,
 			'why', public.qorpera_letter_asks(asked.itself), 'answersTo', public.qorpera_letter_received(p_profile_id, asked.call ->> 'inReplyTo'),
-			'mayCorrect', may.answer and jsonb_typeof(asked.call -> 'text') = 'string' and jsonb_typeof(asked.call -> 'subject') = 'string' and jsonb_typeof(asked.call -> 'from') = 'string'
-				and jsonb_array_length(case when jsonb_typeof(asked.call -> 'attachments') = 'array' then asked.call -> 'attachments' else '[]' end) = 0,
+			'mayCorrect', may.answer and public.qorpera_letter_may_be_corrected(asked.call),
 			'answers', '[]'::jsonb, 'answerIn', case when may.answer then (asked.itself).card_session_id end)
 		from asked left join lateral (select thread.id, thread.name from public.qorpera_wake_occurrences as wake join public.qorpera_threads as thread on thread.worker_id = wake.source_id
 			where wake.source_kind = 'worker-dispatch' and wake.run_id = (asked.itself).run_id limit 1) as writer on true
@@ -169,8 +175,7 @@ begin
 	end if;
 	v_call := public.qorpera_letter_call(v_review);
 	select run.environment_id into v_environment from public.qorpera_execution_runs as run where run.id = v_review.run_id;
-	if jsonb_array_length(case when jsonb_typeof(v_call -> 'attachments') = 'array' then v_call -> 'attachments' else '[]' end) > 0 then
-		raise exception 'A letter with something attached cannot be corrected here' using errcode = '0A000'; end if;
+	if not public.qorpera_letter_may_be_corrected(v_call) then raise exception 'This letter holds something a letter of your own cannot carry' using errcode = '0A000'; end if;
 	perform public.qorpera_answer_action_review(p_review_id, p_client_input_id, 'deny', null, p_sponsor_binding_id, p_sponsor_version);
 	v_sent := public.qorpera_send_member_mail(v_environment, jsonb_strip_nulls(jsonb_build_object('sendId', p_client_input_id, 'from', v_call -> 'from', 'to', v_call -> 'to', 'cc', v_call -> 'cc', 'subject', p_subject, 'text', p_text,
 		'replyTo', case when v_call ->> 'inReplyTo' is not null then jsonb_build_object('kind', 'received', 'id', v_call ->> 'inReplyTo') end)));
@@ -228,12 +233,13 @@ begin
 	perform public.qorpera_assert_surface_member(v_surface.profile_id, false);
 	return jsonb_build_object('schema', 'qorpera.thing-history/v1', 'publishedAt', public.qorpera_thread_time(public.qorpera_surface_published_at(p_surface_id)), 'pieces', (
 		select coalesce(jsonb_agg(piece.told order by piece.at desc, piece.seq desc), '[]') from (
-			select change.published_at as at, change.seq, jsonb_build_object('changeId', change.id, 'sessionId', change.session_id, 'title', public.qorpera_one_line(change.title, 160), 'liveAt', public.qorpera_thread_time(change.published_at),
+			select used.at, change.seq, jsonb_build_object('changeId', change.id, 'sessionId', change.session_id, 'title', public.qorpera_one_line(change.title, 160), 'liveAt', public.qorpera_thread_time(used.at),
 				'gone', case when public.qorpera_change_undone(change) then jsonb_build_object('at', case when change.status = 'reverted' then public.qorpera_thread_time(change.resolved_at) end, 'byUserId', job.requested_by_user_id) end,
 				'decided', public.qorpera_change_decided(change)) as told
-			from public.qorpera_surface_changes as change left join lateral (select asked.requested_by_user_id from public.qorpera_surface_jobs as asked where asked.surface_id = change.surface_id and asked.kind = 'undo_change' and asked.status = 'completed'
+			from public.qorpera_surface_changes as change cross join lateral (select coalesce(change.published_at, case when v_surface.archetype <> 'live_build' then change.resolved_at end) as at) as used
+			left join lateral (select asked.requested_by_user_id from public.qorpera_surface_jobs as asked where asked.surface_id = change.surface_id and asked.kind = 'undo_change' and asked.status = 'completed'
 				and asked.payload ->> 'changeId' = change.id::text order by asked.created_at desc limit 1) as job on true
-			where change.surface_id = p_surface_id and change.published_at is not null and change.status in ('merged', 'reverted') order by change.published_at desc, change.seq desc limit 50) as piece));
+			where change.surface_id = p_surface_id and used.at is not null and change.status in ('merged', 'reverted') order by used.at desc, change.seq desc limit 50) as piece));
 end $$;
 
 create or replace function public.qorpera_thread_standing_heard(p_word public.qorpera_thread_standing_words)
@@ -284,10 +290,13 @@ $patch$, $patch$			(card.told ->> 'count')::integer - letters.waiting, null, nul
 		select 'letter', public.qorpera_letter_call(letter) ->> 'subject', array_to_string(public.qorpera_mail_call_recipients(letter.action ->> 'arguments'), ', '), 1, null, null, letter.id, letter.card_session_id, letter.staff_agent_id, letter.created_at
 		from public.qorpera_letters_waiting(p_profile_id) as letter where p_user_id = auth.uid()
 $patch$],
+	array['public.qorpera_company_needs(uuid,uuid,timestamptz)', 'agreement.outside_name, 1, null, null, null, null, null, agreement.opened_at', 'agreement.outside_name, 1, null, null, agreement.id, null, null, agreement.opened_at'],
 	array['public.qorpera_company_made(uuid,timestamptz)', $patch$(select max(change.published_at) from public.qorpera_surface_changes as change where change.surface_id = item.id) as published_at,$patch$,
-		$patch$(select max(change.published_at) from public.qorpera_surface_changes as change where change.surface_id = item.id and change.status = 'merged' and not public.qorpera_change_undone(change)) as published_at,$patch$],
+		$patch$(select max(change.published_at) from public.qorpera_surface_changes as change where change.surface_id = item.id and change.status = 'merged' and not public.qorpera_change_undone(change)) as published_at,
+			(select public.qorpera_change_decided(change) from public.qorpera_surface_changes as change where change.surface_id = item.id and change.status = 'merged' and not public.qorpera_change_undone(change)
+				order by change.published_at desc nulls last, change.seq desc limit 1) as decided,$patch$],
 	array['public.qorpera_company_made(uuid,timestamptz)', $patch$			'waiting', surface.waiting, 'tried', surface.tried,
-$patch$, $patch$			'publishedAt', coalesce(public.qorpera_surface_published_at(surface.id), site.published_at), 'waiting', surface.waiting, 'tried', surface.tried,
+$patch$, $patch$			'publishedAt', coalesce(public.qorpera_surface_published_at(surface.id), site.published_at), 'decided', surface.decided, 'waiting', surface.waiting, 'tried', surface.tried,
 $patch$],
 	array['public.qorpera_company_day(uuid,uuid,timestamptz,timestamptz)', $patch$change.resolved_at as yes_at$patch$, $patch$change.resolved_at as yes_at, public.qorpera_change_decided(change) as decided$patch$],
 	array['public.qorpera_company_day(uuid,uuid,timestamptz,timestamptz)', $patch$			'withoutYes', count(*) filter (where not out.said_yes), 'yours',$patch$,
@@ -309,7 +318,7 @@ do $$
 declare v_name regprocedure;
 begin
 	for v_name in select procedure.oid::regprocedure from pg_catalog.pg_proc as procedure where procedure.pronamespace = 'public'::regnamespace
-		and procedure.proname in ('qorpera_letters_ask_first', 'qorpera_company_member_name', 'qorpera_letters_asked_first', 'qorpera_set_letters_ask_first', 'qorpera_letter_received',
+		and procedure.proname in ('qorpera_letters_ask_first', 'qorpera_company_member_name', 'qorpera_letters_asked_first', 'qorpera_set_letters_ask_first', 'qorpera_letter_received', 'qorpera_letter_may_be_corrected',
 			'qorpera_letter_review', 'qorpera_letter_why', 'qorpera_letter_asks', 'qorpera_send_letter_corrected', 'qorpera_change_refused_by', 'qorpera_change_decided', 'qorpera_surface_published_at', 'qorpera_read_thing_history', 'qorpera_correct_standing_word') loop
 		execute format('revoke all on function %s from public, anon, authenticated, service_role, qorpera_secret_broker', v_name);
 		if v_name::text ~ '^(qorpera_|public\.qorpera_)(set_letters_ask_first|send_letter_corrected|read_thing_history|correct_standing_word)\(' then execute format('grant execute on function %s to authenticated', v_name); end if;

@@ -12,6 +12,7 @@ import {
 } from "@qorpera/contracts";
 import type { User } from "@supabase/supabase-js";
 import { withAbortScopes } from "../cloud/abort-scope.ts";
+import { createWebAgreements } from "../cloud/agreements.ts";
 import { CloudApi } from "../cloud/api.ts";
 import { forgetChatGptPlanSignIn, takeChatGptPlanReturn } from "../cloud/chatgpt-plan-sign-in.ts";
 import { type Cloud, CloudRpcError, describeError, translateCloudErrors } from "../cloud/client.ts";
@@ -25,7 +26,7 @@ import { createWebDefaultModels } from "../cloud/default-models.ts";
 import { createDigitalPostKeys, readDigitalPost } from "../cloud/digital-post.ts";
 import { createWebEventHooks } from "../cloud/event-hooks.ts";
 import { interfacePageCalls } from "../cloud/interface-pages.ts";
-import { readLetters } from "../cloud/letters.ts";
+import { askBeforeLetters, readLetters } from "../cloud/letters.ts";
 import { createWebLoginTroubles } from "../cloud/login-troubles.ts";
 import { connectExistingGoogleMailbox, pauseGoogleMailbox, reusableGoogleMailAccounts } from "../cloud/mail.ts";
 import { createWebMemberNotifications } from "../cloud/member-notifications.ts";
@@ -43,6 +44,7 @@ import { type CompanySiteHostingState, createWebSiteHosting } from "../cloud/sit
 import { type CompanySite, createWebSites } from "../cloud/sites.ts";
 import { loadSkillSuggestions, SkillLists } from "../cloud/skills.ts";
 import { createWebStandingWords } from "../cloud/standing-words.ts";
+import { readThingHistory } from "../cloud/thing-history.ts";
 import { createWebThreads } from "../cloud/threads.ts";
 import type { HostedProfile } from "../cloud/types.ts";
 import { agentFigure, nativeColorOf } from "../ui/avatar.ts";
@@ -61,7 +63,7 @@ import { RailLayout } from "../ui/rail-layout.ts";
 import { blankSkeleton, pageSkeleton, railSkeleton, threadSkeleton } from "../ui/skeleton.ts";
 import { deferOffFrame } from "../ui/time-slice.ts";
 import { AgentNotes } from "./agent-notes.ts";
-import { answerLetter } from "./answer-letter.ts";
+import { answerLetter, correctLetter } from "./answer-letter.ts";
 import type { AppTellSource, HeldNote } from "./app-actions.ts";
 import { AuthController, accountName, displayName, needsPassword } from "./auth.ts";
 import { offersWaitingOn } from "./automation-owner.ts";
@@ -73,6 +75,7 @@ import {
 	siteServed,
 	startPublicRead,
 } from "./company.ts";
+import { agreementsOf, attachAgreements, CompanyAgreements } from "./company-agreements.ts";
 import { CompanyDatabases } from "./company-data.ts";
 import { CompanyLogos } from "./company-logos.ts";
 import { CompanyMail } from "./company-mail.ts";
@@ -101,9 +104,10 @@ import { MissionsStore } from "./missions-store.ts";
 import { newVersionNotice, runningBuildFiles, watchNewVersion } from "./new-version.ts";
 import { watchOnline } from "./online-mark.ts";
 import { OpenQuestions } from "./open-questions.ts";
+import { isOwnName } from "./own-name.ts";
 import { COMPANY_PRESENCE_PLACE } from "./presence-place.ts";
 import { type CompanyReleaseReads, companyReleaseReads } from "./release-reads.ts";
-import { currentRoute, navigate, type Route, routeHash } from "./router.ts";
+import { currentRoute, navigate, type Route, routeHash, sessionHash } from "./router.ts";
 import { createConversationStarter } from "./start-conversation.ts";
 import { debounce } from "./state.ts";
 import { isLayeredWebsite } from "./surface-kinds.ts";
@@ -137,6 +141,7 @@ import { takeGoodWillReturn } from "./views/good-will-format.ts";
 import type { GroupDetails } from "./views/group-details.ts";
 import { HubController, renderHub } from "./views/hub.ts";
 import { _bootHub } from "./views/lazy-boot-hub.ts";
+import { LettersPage } from "./views/letters-page.ts";
 import { LoginLine } from "./views/login-line.ts";
 import type { MemberChatView } from "./views/member-chat.ts";
 import {
@@ -152,6 +157,7 @@ import { PlansDialog } from "./views/plans-dialog.ts";
 import type { NewProgramPage, ProgramAddHost } from "./views/program-add.ts";
 import type { QuestionDockHost } from "./views/question-dock.ts";
 import { whatsNewEntry } from "./views/release-desk.ts";
+import { mailboxHref } from "./views/session-list.ts";
 import { threadsFailed, threadsUnread } from "./views/session-rail.ts";
 import type { SettingsView } from "./views/settings.ts";
 import type { MyGoodWillView } from "./views/settings-good-will.ts";
@@ -216,6 +222,7 @@ function lazyModule<T>(load: () => Promise<T>): {
 void _bootHub;
 
 // WHY: Wait for deferred view stylesheets alongside lazy bundles so Surface and secondary views paint without FOUC.
+const LETTERS_HOURS = 720;
 const surfaceViewModule = lazyModule(() =>
 	Promise.all([import("./views/surface-view.ts"), waitForDeferredStyles()]).then(([mod]) => mod),
 );
@@ -949,6 +956,8 @@ export function mountApplication(
 	let companyHome: { readonly company: CompanyController; readonly view: CompanyHome } | undefined;
 	let threadPage: { readonly company: CompanyController; readonly id: string; readonly view: ThreadPage } | undefined;
 	let newThread: { readonly company: CompanyController; readonly view: NewThread } | undefined;
+	let shownAgreement: string | undefined;
+	let lettersPage: { readonly company: CompanyController; readonly view: LettersPage } | undefined;
 	let thingPage: { readonly company: CompanyController; readonly view: ThingPage } | undefined;
 	function closeThreadPage(): void {
 		threadPage?.view.dispose();
@@ -959,6 +968,9 @@ export function mountApplication(
 		thingPage?.view.dispose();
 		thingPage?.view.el.remove();
 		thingPage = undefined;
+		lettersPage?.view.dispose();
+		lettersPage?.view.el.remove();
+		lettersPage = undefined;
 	}
 	function closeCompanyHome(): void {
 		if (!companyHome) return;
@@ -1414,6 +1426,7 @@ export function mountApplication(
 			companySessionsOf(active)?.setActive(false);
 			threadsOf(active)?.setActive(false);
 			everybodyOf(active)?.setActive(false);
+			agreementsOf(active)?.setActive(false);
 			appQuestions.get(active)?.pause();
 			appMissions.get(active)?.setAccess(false, false);
 			appData.get(active)?.pause();
@@ -1566,6 +1579,7 @@ export function mountApplication(
 				companySessionsOf(warm)?.setActive(true);
 				threadsOf(warm)?.setActive(true);
 				everybodyOf(warm)?.setActive(threadsOn(warm));
+				agreementsOf(warm)?.setActive(threadsOn(warm));
 				appQuestions.get(warm)?.resume();
 				appData.get(warm)?.resume();
 				appNumbers.get(warm)?.resume();
@@ -1935,9 +1949,21 @@ export function mountApplication(
 				const everybody = new Everybody(
 					createWebStandingWords(cloud, controller.profile.profileId),
 					controller.signal,
+					() => threads.state.view?.threads.filter((thread) => thread.state !== "ended").length ?? 0,
 				);
+				const agreements = new CompanyAgreements(
+					createWebAgreements(cloud, controller.profile.profileId),
+					controller.signal,
+				);
+				attachAgreements(controller, agreements);
+				agreements.store.subscribe(() => {
+					if (company === controller) render();
+				});
 				attachEverybody(controller, everybody);
-				threads.store.subscribe(() => everybody.setActive(threads.on && company === controller));
+				threads.store.subscribe(() => {
+					everybody.setActive(threads.on && company === controller);
+					agreements.setActive(threads.on && company === controller);
+				});
 				everybody.store.subscribe(() => {
 					if (company === controller) render();
 				});
@@ -1950,6 +1976,8 @@ export function mountApplication(
 						sessions.hint(resource);
 						threads.hint(resource);
 						everybody.hint(resource);
+						agreements.hint(resource);
+						if (lettersPage?.company === controller) lettersPage.view.hint(resource);
 					}),
 					{ once: true },
 				);
@@ -2239,7 +2267,8 @@ export function mountApplication(
 					route.section === "member" ||
 					route.section === "thread" ||
 					route.section === "session" ||
-					route.section === "thing"),
+					route.section === "thing" ||
+					route.section === "letters"),
 		);
 		frame.classList.toggle("has-concepts", route.name === "company" && route.section === "concepts");
 		if (route.name !== "company") {
@@ -3289,6 +3318,11 @@ export function mountApplication(
 		)
 			closeThreadPage();
 		if (route.section !== "thread" || route.id !== "new" || newThread?.company !== controller) newThread = undefined;
+		if (route.section !== "letters" && lettersPage) {
+			lettersPage.view.dispose();
+			lettersPage.view.el.remove();
+			lettersPage = undefined;
+		}
 		if (route.section !== "thing" || thingPage?.company !== controller || thingPage.view.slug !== route.id)
 			closeThingPage();
 		if (route.section !== "site" || siteView?.company !== controller || siteView.slug !== route.id) {
@@ -3639,6 +3673,29 @@ export function mountApplication(
 				newConversation.setNavigationOpen(navigationOpen);
 				return;
 			}
+			case "letters": {
+				const { profileId } = controller.profile;
+				lettersPage ??= {
+					company: controller,
+					view: new LettersPage({
+						read: (signal) => readLetters(cloud, profileId, { hours: LETTERS_HOURS }, signal),
+						answerAt: (sessionId) => sessionHash(profileId, sessionId),
+						answer: (letter, yes) => answerLetter(controller, letter, yes),
+						correct: (letter, sendId, subject, text) => correctLetter(cloud, letter, sendId, subject, text),
+						askFirst: (on) => askBeforeLetters(cloud, profileId, on),
+						mine: (name) => isOwnName(controller, name),
+						mailbox: () => mailboxHref(controller),
+						changed: () => void companySessionsOf(controller)?.refresh(),
+						navigation: { open: () => navigationOpen, toggle: () => setNavigationOpen(!navigationOpen) },
+					}),
+				};
+				if (lettersPage.view.el.parentElement !== main) {
+					replace(main, lettersPage.view.el);
+					lettersPage.view.show(route.id);
+				} else lettersPage.view.update();
+				return;
+			}
+			case "agreement":
 			case "home": {
 				if (state.team === undefined && !state.error) {
 					showThreadSkeleton(t("Opening company"));
@@ -3683,8 +3740,8 @@ export function mountApplication(
 							...(surfaces && state.team?.capabilities.write
 								? { newInterface: () => openNewInterface(controller) }
 								: {}),
-							letters: (hours, signal) => readLetters(cloud, controller.profile.profileId, { hours }, signal),
-							answerLetter: (letter, yes) => answerLetter(controller, letter, yes),
+							answerAgreement: async (agreement, answer, says) =>
+								agreementsOf(controller)?.answer(agreement.agreementId, agreement.version, answer, says),
 							turnCheckInOn: () => {
 								const checkIn = companySessionsOf(controller)?.state.view?.checkIn;
 								const surfaces = surfacesOf(controller);
@@ -3696,6 +3753,8 @@ export function mountApplication(
 						}),
 					};
 				}
+				if (route.section === "agreement" && shownAgreement !== route.id) companyHome.view.showAgreement(route.id);
+				shownAgreement = route.section === "agreement" ? route.id : undefined;
 				companyHome.view.update();
 				placeLoginLine();
 				if (companyHome.view.el.parentElement !== main) replace(main, companyHome.view.el);
@@ -4178,6 +4237,7 @@ export function mountApplication(
 							address: (surface) => surface.externalHostUrl ?? surface.liveUrl ?? undefined,
 							siteHosting: siteHostingOf(),
 							managesSites,
+							history: (surfaceId, signal) => readThingHistory(cloud, surfaceId, signal),
 							putLive: async (surface) => {
 								try {
 									await threads.surfaces.publishSurface(surface.id);
@@ -4201,6 +4261,7 @@ export function mountApplication(
 							threads,
 							(threadId) => navigate({ name: "company", profileId, section: "thread", id: threadId }, true),
 							navigation,
+							everybodyOf(controller)?.state.view?.words ?? [],
 						),
 					};
 					if (newThread.view.el.parentElement !== main) {
@@ -4240,6 +4301,8 @@ export function mountApplication(
 									openLogins: () => openSettings("ai-subscriptions"),
 									letters: (threadId, signal) => readLetters(cloud, profileId, { threadId }, signal),
 									answerLetter: (letter, yes) => answerLetter(controller, letter, yes),
+									correctLetter: (letter, sendId, subject, text) =>
+										correctLetter(cloud, letter, sendId, subject, text),
 								})
 							: new loaded.SessionThread(controller, surfaces, id, {
 									read: (signal) => readSessionPage(cloud, id, signal),

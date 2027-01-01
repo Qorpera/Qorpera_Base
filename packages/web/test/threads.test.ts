@@ -77,6 +77,7 @@ const entry = (seq: number, changes: Partial<ThreadEntry> = {}): ThreadEntry => 
 	handInId: null,
 	withdraws: null,
 	standing: null,
+	agreement: null,
 	question: null,
 	about: null,
 	found: null,
@@ -245,6 +246,7 @@ async function opened(
 		async (_thread: string, _signal: AbortSignal): Promise<Letters> => ({
 			letters: options.letters ?? [],
 			more: false,
+			askFirst: null,
 		}),
 	);
 	const source = new AgentThread(controller, threads, THREAD, {
@@ -253,6 +255,7 @@ async function opened(
 		openLogins,
 		letters,
 		answerLetter,
+		correctLetter: vi.fn(async () => undefined),
 		isOwner: () => options.owner === true,
 		canWrite: () => options.reader !== true,
 		gone,
@@ -479,6 +482,8 @@ describe("the words of a thread", () => {
 		]);
 		expect(() => parseThreadPage({ ...PAGE, heardTo: undefined })).toThrow();
 		expect(() => parseThreads({ ...LIST, schema: "other" })).toThrow();
+		const secretsNotReleased = [{ name: "PAY_KEY", changed: true }];
+		expect(parseThreads({ ...LIST, secretsNotReleased }).secretsNotReleased).toEqual(secretsNotReleased);
 	});
 
 	it("has an address of its own", () => {
@@ -1521,6 +1526,9 @@ describe("what needs a person", () => {
 			threadId: THREAD,
 			answers: [{ at: back(30), from: "Kim", text: "Fine.", cut: false }],
 			answerIn: null,
+			why: null,
+			answersTo: null,
+			mayCorrect: false,
 			cut: false,
 			bcc: [],
 		};
@@ -1530,6 +1538,9 @@ describe("what needs a person", () => {
 			state: "waits" as const,
 			answers: [],
 			answerIn: id(50),
+			why: null,
+			answersTo: null,
+			mayCorrect: false,
 			cut: false,
 			subject: "",
 		};
@@ -1559,13 +1570,14 @@ describe("what needs a person", () => {
 			],
 		]);
 		(all(".letter")[0] as HTMLDetailsElement).open = true;
-		letters.mockResolvedValue({ letters: [{ ...sent, answers: [] }], more: false });
+		letters.mockResolvedValue({ letters: [{ ...sent, answers: [] }], more: false, askFirst: null });
 		letters.mockResolvedValue({
 			letters: [
 				{ ...waits, subject: null, text: null },
 				{ ...sent, answers: [] },
 			],
 			more: false,
+			askFirst: null,
 		});
 		await vi.advanceTimersByTimeAsync(60_000);
 		await room.refresh();
@@ -1573,7 +1585,7 @@ describe("what needs a person", () => {
 		expect(text(".letter")).toBe(
 			"To kim@example.invalidThis letter can not be read here.Not sent. It waits for a yesCopy to shop@example.invalidIts text can not be read here. Look at it before you answer.See it and answer",
 		);
-		letters.mockResolvedValue({ letters: [{ ...sent, answers: [] }], more: false });
+		letters.mockResolvedValue({ letters: [{ ...sent, answers: [] }], more: false, askFirst: null });
 		await vi.advanceTimersByTimeAsync(60_000);
 		await room.refresh();
 		await settle();
@@ -1601,6 +1613,9 @@ describe("what needs a person", () => {
 			threadId: THREAD,
 			answers: [],
 			answerIn: id(50),
+			why: null,
+			answersTo: null,
+			mayCorrect: false,
 		};
 		await opened(page({ handIns: [] }), { letters: [waits] });
 		expect(all(".letter-body button")).toEqual([]);
@@ -1614,7 +1629,12 @@ describe("what needs a person", () => {
 		]);
 		const { cut: _cut, bcc: _bcc, ...older } = { ...waits, at: back(2) };
 		const answers = [{ at: back(1), fromName: null, fromAddress: "kim@example.invalid", text: "Yes", cut: true }];
-		const read = parseLetters({ schema: "qorpera.letters/v1", letters: [{ ...older, answers }], more: false });
+		const read = parseLetters({
+			schema: "qorpera.letters/v1",
+			letters: [{ ...older, answers }],
+			more: false,
+			askFirst: null,
+		});
 		expect([read.letters[0]!.cut, read.letters[0]!.answers[0]!.cut]).toEqual([true, true]);
 	});
 
@@ -1647,6 +1667,9 @@ describe("what needs a person", () => {
 			threadId: THREAD,
 			answers: [],
 			answerIn: id(50),
+			why: null,
+			answersTo: null,
+			mayCorrect: false,
 			cut: false,
 			bcc: [],
 		};

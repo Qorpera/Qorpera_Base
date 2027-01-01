@@ -58,6 +58,15 @@ begin
 		'2: taken back, it keeps the time it went live, and the page its own: ' || v::text);
 	v := (select item.value from jsonb_array_elements(public.qorpera_company_made(pg_temp.clp_company(), clock_timestamp())) as item(value) where item.value ->> 'id' = pg_temp.tb_shop()::text);
 	perform pg_temp.base_assert((v ->> 'at')::timestamptz = (select change.published_at from public.qorpera_surface_changes as change where change.id = v_bare) or v ->> 'state' <> 'live', '2: a thing has been live since its newest piece that still is: ' || v::text);
+	perform pg_temp.base_assert(v -> 'decided' = (select public.qorpera_change_decided(change) from public.qorpera_surface_changes as change where change.id = v_bare) and v #>> '{decided,how}' is not null, '2: and its card says who decided that one: ' || v::text);
+	set local session_replication_role = replica;
+	update public.qorpera_surface_changes set published_at = null where id = v_bare;
+	perform pg_temp.base_assert(not pg_temp.cis_member(pg_temp.cis_dana(), format('select public.qorpera_read_thing_history(%L)', pg_temp.tb_shop())) -> 'pieces' @> jsonb_build_array(jsonb_build_object('changeId', v_bare)), '2: what has an address is live once it is published');
+	update public.qorpera_surfaces set archetype = 'ops' where id = pg_temp.tb_shop();
+	set local session_replication_role = origin;
+	v := pg_temp.cis_member(pg_temp.cis_dana(), format('select public.qorpera_read_thing_history(%L)', pg_temp.tb_shop()));
+	perform pg_temp.base_assert((select (piece.value ->> 'liveAt')::timestamptz = (select date_trunc('milliseconds', change.resolved_at) from public.qorpera_surface_changes as change where change.id = v_bare) from jsonb_array_elements(v -> 'pieces') as piece(value) where piece.value ->> 'changeId' = v_bare::text),
+		'2: what has none is in use from the yes on, and has its history too: ' || v::text);
 end $$;
 rollback to savepoint lw_ready;
 
@@ -100,6 +109,18 @@ begin
 	v := pg_temp.lw_letters() #> '{letters,0,why}';
 	perform pg_temp.base_assert(v ->> 'kind' = 'yes' and v ->> 'by' is not null and v ->> 'at' is not null, '5: a letter that waited says who said yes, though a later call sent it: ' || v::text);
 
+	v_waits := pg_temp.lw_asks('w0', 'other@example.com', '{}', '{"bcc":["hidden@example.com"]}');
+	v := (select letter.value from jsonb_array_elements(pg_temp.lw_letters() -> 'letters') as letter(value) where letter.value ->> 'letterId' = v_waits::text);
+	perform pg_temp.base_assert(v -> 'mayCorrect' = 'false' and v -> 'bcc' = '["hidden@example.com"]' and v ->> 'answerIn' is not null, '6: a hidden copy would be lost in a letter of her own, so this one is answered as it is: ' || v::text);
+	begin
+		perform pg_temp.tr_dana(format('select public.qorpera_send_letter_corrected(%L, %L, %L, %L)', v_waits, extensions.gen_random_uuid(), 'Your bike', 'Dear you'));
+		raise exception 'corrected' using errcode = 'XX000';
+	exception when sqlstate '0A000' then null; end;
+	perform pg_temp.base_assert((select review.answer is null from public.qorpera_action_reviews as review where review.id = v_waits), '6: and the refusal has answered nothing');
+	set local session_replication_role = replica;
+	delete from public.qorpera_action_reviews where id = v_waits;
+	set local session_replication_role = origin;
+	perform pg_temp.lw_as(pg_temp.cis_dana());
 	v_waits := pg_temp.lw_asks('w1', 'new@example.com');
 	v := pg_temp.lw_letters(); v_day := public.qorpera_read_company_sessions(pg_temp.clp_company());
 	perform pg_temp.base_assert(v #>> '{letters,0,letterId}' = v_waits::text and v #>> '{letters,0,why,kind}' = 'first_letter' and (v #>> '{letters,0,mayCorrect}')::boolean and v #>> '{letters,0,answerIn}' is not null, '6: what waits comes first and says why it asks: ' || (v #>> '{letters,0}'));
@@ -140,6 +161,9 @@ declare v_binding jsonb; v jsonb; v_word jsonb; v_next uuid := extensions.gen_ra
 begin
 	update public.qorpera_profile_members set role = 'admin' where profile_id = pg_temp.clp_company() and user_id = pg_temp.cis_dana();
 	v_binding := pg_temp.tr_starts();
+	v := pg_temp.tr_calls(v_binding, 'qorpera_thread_agrees', '{"p_agreement":{"key":"a","what":"Look at the kitchen.","where":"Main Street 4","day":"2099-01-05","time":"10:00","with":{"name":"Kim"},"said":[{"by":"Kim","says":"Fine."}]}}');
+	perform pg_temp.base_assert((select (need.value ->> 'sessionId')::uuid = (select agreement.id from public.qorpera_agreements as agreement where agreement.profile_id = pg_temp.clp_company())
+		from jsonb_array_elements(pg_temp.tr_dana(format('select public.qorpera_read_company_sessions(%L)', pg_temp.clp_company())) -> 'needs') as need(value) where need.value ->> 'kind' = 'agreement'), '9: what waits leads to its own agreement: ' || v::text);
 	v := pg_temp.tr_calls(v_binding, 'qorpera_record_action_review', jsonb_build_object('p_review', c_review || jsonb_build_object('callId', 'r1', 'argumentSha256', repeat('1', 64))));
 	perform pg_temp.base_assert((select review.decision = 'allow' from public.qorpera_action_reviews as review where review.call_id = 'r1'), '9: an answer goes by itself: ' || v::text);
 	perform pg_temp.tr_dana(format('select public.qorpera_set_letters_ask_first(%L, true)', pg_temp.clp_company()));
