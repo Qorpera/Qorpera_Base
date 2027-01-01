@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { chmod, rm } from "node:fs/promises";
 import { createServer, request as httpRequest, type IncomingMessage, type Server } from "node:http";
 import { isAbsolute, resolve } from "node:path";
@@ -29,16 +30,6 @@ import type {
 	ModelLoginSignInState,
 } from "./cloud-model-login-sign-in.ts";
 import type { ModelLoginRenewal, ModelLoginRenewer } from "./cloud-model-login-vault.ts";
-
-/**
- * The vault's login helper: a separate process beside the cloud secret broker that runs the
- * official Codex for the vault: renewal, and a member's sign-in. The broker keeps the key that
- * opens a login; the helper sees a login only for one operation (a sign-in: until the broker
- * has read it) and keeps nothing.
- *
- * Broker and helper talk over a Unix socket that only their two service accounts can reach,
- * with a bearer token as well. There is no network listener.
- */
 
 const TOKEN = /^[A-Za-z0-9_-]{43}$/;
 const MAX_REQUEST_BYTES = 48 * 1024;
@@ -275,6 +266,16 @@ const SIGN_IN_OWNER_MS = 30 * 60_000;
 
 type HelperClient = "brokers" | "vault";
 
+const CLAUDE_CHECKS_KEPT_MS = 24 * 60 * 60_000;
+const CLAUDE_CHECKS_KEPT = 256;
+
+interface AskedClaudeCheck {
+	readonly answer: Promise<ClaudeLoginCheck>;
+	became?: string;
+	fetched: boolean;
+	timer?: ReturnType<typeof setTimeout>;
+}
+
 export class ModelLoginHelperService {
 	readonly #socketPath: string;
 	readonly #token: string;
@@ -284,6 +285,7 @@ export class ModelLoginHelperService {
 	readonly #claudeChecker: ClaudeLoginChecker | undefined;
 	readonly #claudeReads: ClaudeLoginReads | undefined;
 	#claudeRunning = 0;
+	readonly #claudeChecks = new Map<string, AskedClaudeCheck>();
 	readonly #concurrency: number;
 	/** Who began each sign-in, and until when that is remembered: a sign-in (and the login it ends with)
 	 * is answered only to the client that began it. */
@@ -456,6 +458,13 @@ export class ModelLoginHelperService {
 				await closed;
 			}
 			await rm(this.#socketPath, { force: true });
+			for (const [key, check] of this.#claudeChecks) {
+				if (check.became !== undefined && !check.fetched)
+					console.error(
+						"Model login helper: it stops with a renewed Claude login that no vault has fetched; Anthropic takes the old one no more, so its owner has to sign in again.",
+					);
+				this.#forgetClaudeCheck(key);
+			}
 		})();
 		this.#closePromise = shuttingDown;
 		try {
@@ -502,7 +511,7 @@ export class ModelLoginHelperService {
 			client !== undefined &&
 			request.headers["content-type"] === "application/json"
 		)
-			return this.#checkClaude(request, this.#claudeChecker, requestSignal);
+			return this.#checkClaude(request, this.#claudeChecker, client, requestSignal);
 		if (
 			request.method === "POST" &&
 			(request.url === "/v1/claude/read" || request.url === "/v1/claude/reset") &&
@@ -666,6 +675,7 @@ export class ModelLoginHelperService {
 	async #checkClaude(
 		request: IncomingMessage,
 		claude: ClaudeLoginChecker,
+		client: HelperClient,
 		requestSignal: AbortSignal,
 	): Promise<{ status: number; body: Record<string, unknown> }> {
 		let files: ClaudeLoginFiles;
@@ -682,21 +692,63 @@ export class ModelLoginHelperService {
 		} catch {
 			return { status: 400, body: { schema: "qorpera.model-login-helper-error/v1", error: "invalid" } };
 		}
-		if (this.#running >= this.#concurrency)
-			return { status: 200, body: { schema: CLAUDE_LOGIN_CHECK_SCHEMA, outcome: "failed" } };
-		this.#running += 1;
-		try {
-			const check = await withAbortScopes(
-				[requestSignal],
-				(signal) => claude.checkClaudeLogin(files, signal),
-				CLAUDE_CHECK_ANSWER_MS,
-			);
-			return { status: 200, body: { schema: CLAUDE_LOGIN_CHECK_SCHEMA, ...check } };
-		} catch {
-			return { status: 200, body: { schema: CLAUDE_LOGIN_CHECK_SCHEMA, outcome: "failed" } };
-		} finally {
-			this.#running -= 1;
+		const name = (credentials: string): string =>
+			`${client} ${createHash("sha256").update(credentials).digest("hex")}`;
+		const asked = name(files[".credentials.json"] as string);
+		// WHY: a vault that comes with the new files has saved them, so nobody will ask for them by the old ones again.
+		for (const [key, check] of this.#claudeChecks) if (check.became === asked) this.#forgetClaudeCheck(key);
+		let check = this.#claudeChecks.get(asked);
+		if (!check) {
+			if (this.#running >= this.#concurrency)
+				return { status: 200, body: { schema: CLAUDE_LOGIN_CHECK_SCHEMA, outcome: "failed" } };
+			check = this.#beginClaudeCheck(asked, claude, files, name);
 		}
+		const answer = await check.answer;
+		if (!requestSignal.aborted) check.fetched = true;
+		return { status: 200, body: { schema: CLAUDE_LOGIN_CHECK_SCHEMA, ...answer } };
+	}
+
+	// WHY: Anthropic takes a refresh token once. A vault can be gone before it has saved the new one. So a check goes on
+	// without the vault that asked, and whoever asks again with the same files is given the same renewed login.
+	#beginClaudeCheck(
+		asked: string,
+		claude: ClaudeLoginChecker,
+		files: ClaudeLoginFiles,
+		name: (credentials: string) => string,
+	): AskedClaudeCheck {
+		const stop = new AbortController();
+		this.#activeAborts.add(stop);
+		this.#running += 1;
+		const answer = withAbortScopes(
+			[stop.signal],
+			(signal) => claude.checkClaudeLogin(files, signal),
+			CLAUDE_CHECK_ANSWER_MS,
+		)
+			.catch((): ClaudeLoginCheck => ({ outcome: "failed" }))
+			.then((answered) => {
+				if (answered.outcome === "renewed") {
+					check.became = name(answered.credentials);
+					check.timer = setTimeout(() => this.#forgetClaudeCheck(asked), CLAUDE_CHECKS_KEPT_MS);
+					check.timer.unref();
+					for (const [key, older] of this.#claudeChecks) {
+						if (this.#claudeChecks.size <= CLAUDE_CHECKS_KEPT) break;
+						if (older.became !== undefined) this.#forgetClaudeCheck(key);
+					}
+				} else this.#forgetClaudeCheck(asked);
+				return answered;
+			})
+			.finally(() => {
+				this.#activeAborts.delete(stop);
+				this.#running -= 1;
+			});
+		const check: AskedClaudeCheck = { answer, fetched: false };
+		this.#claudeChecks.set(asked, check);
+		return check;
+	}
+
+	#forgetClaudeCheck(key: string): void {
+		clearTimeout(this.#claudeChecks.get(key)?.timer);
+		this.#claudeChecks.delete(key);
 	}
 
 	async #yearKeyUsage(

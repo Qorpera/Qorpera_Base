@@ -29,6 +29,10 @@ const SAVE_DEADLINE_MS = 15_000;
 const IDLE_PER_PASS = 4;
 const BUSY_RETRY_MS = 500;
 const CLAUDE_RENEWS_WITHIN_MS = 5 * 60_000;
+const CLOSING_RETRY_MS = 1000;
+// WHY: a check is answered or given up within 45 s, and the rest is for saving. systemd kills the vault 90 s after it
+// was asked to stop (TimeoutStopSec).
+export const CLAUDE_RENEWALS_CLOSE_MS = 80_000;
 
 async function zeroFile(path: string, size: number): Promise<void> {
 	const handle = await open(path, "r+");
@@ -324,6 +328,12 @@ export class CloudClaudeLoginRenewer {
 	readonly #commitRetryMs: number;
 	readonly #inFlight = new Map<string, Promise<ClaudeRenewalResult>>();
 	readonly #pending = new Map<string, PendingCommit>();
+	#closing: Promise<void> | undefined;
+	#closeBy = Number.POSITIVE_INFINITY;
+	#hurry: () => void = () => undefined;
+	readonly #hurried = new Promise<void>((resolve) => {
+		this.#hurry = resolve;
+	});
 
 	constructor(options: {
 		authority: ClaudeLoginRenewalAuthority;
@@ -353,6 +363,7 @@ export class CloudClaudeLoginRenewer {
 		const id = parseUuid(claudeLoginId, "Claude login");
 		const running = this.#inFlight.get(id);
 		if (running) return running;
+		if (this.#closing) return Promise.resolve("none");
 		return this.#track(id, async () => {
 			const pending = this.#pending.get(id);
 			if (pending) {
@@ -399,6 +410,7 @@ export class CloudClaudeLoginRenewer {
 
 	async idle(): Promise<number> {
 		for (const pending of [...this.#pending.values()]) {
+			if (this.#closing) return 0;
 			if (this.#inFlight.has(pending.claudeLoginId) || this.#pending.get(pending.claudeLoginId) !== pending)
 				continue;
 			await this.#track(pending.claudeLoginId, async () => {
@@ -407,7 +419,7 @@ export class CloudClaudeLoginRenewer {
 			});
 		}
 		let checked = 0;
-		for (; checked < IDLE_PER_PASS; checked += 1) {
+		for (; checked < IDLE_PER_PASS && !this.#closing; checked += 1) {
 			const taken = parseTaken(
 				await withAbortScopes([], (signal) => this.#authority.takeIdleClaudeLoginRenewal(signal), SAVE_DEADLINE_MS),
 			);
@@ -420,7 +432,40 @@ export class CloudClaudeLoginRenewer {
 		return checked;
 	}
 
+	// WHY: Anthropic takes a refresh token once. Whoever stops between its answer and the save loses the login for good.
+	close(withinMs = CLAUDE_RENEWALS_CLOSE_MS): Promise<void> {
+		this.#closing ??= (async () => {
+			this.#closeBy = Date.now() + withinMs;
+			this.#hurry();
+			for (const pending of [...this.#pending.values()])
+				if (!this.#inFlight.has(pending.claudeLoginId))
+					void this.#track(pending.claudeLoginId, () => this.#save(pending)).catch(() => undefined);
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			const over = new Promise<"over">((resolve) => {
+				timer = setTimeout(() => resolve("over"), withinMs);
+			});
+			try {
+				while (this.#inFlight.size > 0) {
+					const settled = Promise.allSettled([...this.#inFlight.values()]);
+					if ((await Promise.race([settled, over])) === "over") break;
+				}
+			} finally {
+				clearTimeout(timer);
+			}
+			for (const id of new Set([...this.#inFlight.keys(), ...this.#pending.keys()]))
+				console.error(
+					`Claude login renewal: the vault stops, and ${this.#pending.has(id) ? "the database has not taken the renewed login" : "Claude Code has not answered for the login"} ${id}. This host's login helper keeps the answer for the next check; if the helper stops before that, the owner of this login has to sign in again.`,
+				);
+		})();
+		return this.#closing;
+	}
+
 	async #renew(taken: TakenRenewal): Promise<ClaudeRenewalResult> {
+		if (this.#closing) {
+			taken.envelope.fill(0);
+			await this.#release(taken, "failed");
+			return "failed";
+		}
 		let files: ClaudeLoginFiles;
 		try {
 			files = await this.#opened(taken);
@@ -470,22 +515,34 @@ export class CloudClaudeLoginRenewer {
 			};
 		} catch {
 			console.error(
-				"Claude login renewal: Claude Code renewed a login whose files could not be sealed; it is lost.",
+				"Claude login renewal: Claude Code renewed a login whose files could not be sealed; the login helper keeps them for the next check.",
 			);
 			await this.#release(taken, "failed");
 			return "failed";
 		}
 		this.#pending.set(pending.claudeLoginId, pending);
+		return this.#save(pending);
+	}
+
+	async #save(pending: PendingCommit): Promise<ClaudeRenewalResult> {
 		const until = Date.now() + this.#commitRetryMs;
 		for (let attempt = 0; ; attempt += 1) {
 			const answer = await this.#commitPending(pending);
 			if (answer === "renewed") return "renewed";
 			if (answer === "dropped") return "none";
-			if (Date.now() >= until) break;
-			await new Promise((resolve) =>
-				setTimeout(resolve, Math.min(1000 * 2 ** attempt, 15_000, Math.max(0, until - Date.now()))).unref?.(),
-			);
+			const left = (this.#closing ? this.#closeBy : until) - Date.now();
+			if (left <= 0) break;
+			const pause = this.#closing ? CLOSING_RETRY_MS : Math.min(1000 * 2 ** attempt, 15_000);
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			await Promise.race([
+				new Promise<void>((resolve) => {
+					timer = setTimeout(resolve, Math.min(pause, left));
+				}),
+				...(this.#closing ? [] : [this.#hurried]),
+			]);
+			clearTimeout(timer);
 		}
+		if (this.#closing) return "failed";
 		console.error(
 			"Claude login renewal: a renewed login is not saved yet; this vault host keeps it and saves it before its next check of that login.",
 		);

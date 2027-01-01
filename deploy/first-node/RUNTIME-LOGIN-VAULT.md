@@ -1106,7 +1106,7 @@ pinned Claude Code 2.1.358 does, against a stub) and `year-key-isolated.sh` (Qor
 - **Deploy (in this order):**
   1. Migration `20261001514000`. Nothing changes: the switch is off.
   2. On both vault hosts, one at a time, when no member is signing in: the release's helper and shared vault builds
-     (`npm run pack:model-login-helper`, `npm run pack:cloud-secret-broker`). Restart the helper, then the vault. The pinned
+     (`npm run pack:model-login-helper`, `npm run pack:cloud-secret-broker`). Restart the helper, then the vault ("Stopping the vault or the helper" below). The pinned
      Claude Code, the nginx routes and the Edge Function stay as they are.
   3. The runtime release, on every run host: an older one refuses a year key.
   4. The web build.
@@ -1116,6 +1116,26 @@ pinned Claude Code 2.1.358 does, against a stub) and `year-key-isolated.sh` (Qor
   To leave a key, its member signs in again with the same account (a key without a name: sign out of it). Take the vault or
   the runtime back to an older build only when `select count(*) from public.qorpera_claude_logins where valid_until is not
   null and key_id is not null` is 0.
+
+## Stopping the vault or the helper
+
+Anthropic takes a refresh token once: from its answer until the database has the new login, only the helper and the vault
+hold it. A renewal begins in the last five minutes of a token and takes a few seconds, at most 30 in the helper.
+
+- **The vault** takes no new Claude renewal once it is asked to stop, and waits for those on their way until they are saved,
+  at most 80 s (`CLAUDE_RENEWALS_CLOSE_MS`); a database that does not answer is tried every second. systemd kills it after
+  90 s (`TimeoutStopSec`). What it gave up is in its journal: "the vault stops, and ...", with the login's id
+  (`public.qorpera_claude_logins.id`).
+- **The helper** takes no new work and lets what is under way end, up to 75 s (`TimeoutStopSec=85`). A renewal goes on when
+  its vault is gone. The new login stays in the helper's memory, at most a day, and whoever asks again with the old files is
+  given it, until the vault comes with the new ones. It is gone with the helper: "it stops with a renewed Claude login that no
+  vault has fetched" means that its owner has to sign in again.
+- **Order when both are replaced:** the helper first, and the vault once the helper has stopped. The helper's stop ends the
+  renewals under way and hands them to a vault that still runs. This order also holds for a vault from before this change,
+  which does not wait by itself.
+- **After a vault was killed**, the login's lock in the database stays for two minutes; the next check on that host then gets
+  the kept login. The other vault host does not have it. It takes up only logins not checked for 20 hours or never, and
+  Anthropic refuses it once; a second refusal at least two minutes later ends the login. So start the killed vault again at once.
 
 ## Gemini 4 Neon member API keys in the vault (20260930823000)
 
