@@ -257,8 +257,10 @@ describe("a turn with more in it than this runtime knows", () => {
 			} as never,
 		});
 		expect((await f.run()).error).toBeUndefined();
-		expect(f.claudes[0]?.heard[0]).toContain("not released for agents: MAP_KEY. What needs one does not work there");
-		expect(f.claudes[0]?.heard[0]).toContain('does not read the company\'s database "till_db"');
+		expect(f.claudes[0]?.heard[0]).toContain(
+			"not released for agents then: MAP_KEY. What needs one does not work there",
+		);
+		expect(f.claudes[0]?.heard[0]).toContain('was built without the company\'s database "till_db"');
 		expect(f.claudes[0]?.heard[0]).toContain(word!.says);
 	});
 

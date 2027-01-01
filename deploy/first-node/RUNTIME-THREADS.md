@@ -212,8 +212,8 @@ read it, leave it as it is. If they may:
 select public.qorpera_name_thread_database('<company id>', 'one_database', '<who looked at it>');
 ```
 
-Worked: it answers with the names that still wait. The previews that are built from then on read it. One that no app is linked to any more has
-to be named anew when it comes back. Who looked at what, and when:
+Worked: it answers with the names that still wait. The previews that are built from then on read it, and one that stands already goes on without
+it. A database that no app is linked to any more has to be named anew when it comes back. Who looked at what, and when:
 
 ```sql
 select database, named_by, named_at from public.qorpera_thread_databases where profile_id = '<company id>' order by database;
