@@ -259,19 +259,25 @@ export interface CodingEnvironment {
 	readonly environment: Readonly<Record<string, string>>;
 	readonly mask: readonly string[];
 	readonly secretIds?: Readonly<Record<string, string>>;
+	readonly notReleased?: Readonly<Record<string, string>>;
 }
 
-export type CodingRepositoryRefusal = "taken_off" | "not_granted";
+export type CodingRepositoryRefusal = "taken_off" | "not_granted" | "session";
 export interface CodingEnvironmentRefused {
 	readonly schema: "qorpera.coding-environment-refused/v1";
-	readonly repository: string;
+	readonly repository: string | null;
 	readonly why: CodingRepositoryRefusal;
 }
-// WHY: the words of qorpera_authorize_coding_environment, which SQL test 1523 holds. Every other refusal is about the
-// session or the service, and a repository whose secrets merely could not be read must not look like one taken off.
+// WHY: the words of qorpera_authorize_coding_environment, which SQL test 1523 holds. Every other failure is the
+// service's own, and secrets that merely could not be read must not look like ones that were taken away.
 const REPOSITORY_REFUSALS: ReadonlyMap<string, CodingRepositoryRefusal> = new Map([
 	["coding repository is unavailable to this session", "taken_off"],
 	["coding repository grant is unavailable", "not_granted"],
+	["coding session is unavailable to this broker", "session"],
+	["coding session lease is unavailable", "session"],
+	["coding session member is unavailable", "session"],
+	["coding executor is unavailable", "session"],
+	["cloud secret broker authority is unavailable", "session"],
 ]);
 
 export interface CodingEnvironmentSecret {
@@ -292,6 +298,7 @@ export interface CodingEnvironmentAuthorization {
 	readonly repository: CloudCodingRepository | null;
 	readonly secrets: readonly CodingEnvironmentSecret[];
 	readonly maskSecrets: readonly CodingEnvironmentSecret[];
+	readonly notReleased: readonly { readonly name: string; readonly secretId: string }[];
 }
 
 export interface CodingMcpSignInRequest extends CodingEnvironmentRequest {
@@ -662,25 +669,31 @@ function parseRepositoryAuthorization(
 	};
 }
 
+function parseCodingSessionRequest(value: {
+	readonly workerId: unknown;
+	readonly leaseToken: unknown;
+	readonly executorOwner: unknown;
+}): Omit<CodingEnvironmentRequest, "repository"> {
+	if (typeof value.executorOwner !== "string" || !EXECUTOR_OWNER.test(value.executorOwner))
+		throw new Error("Coding environment request is invalid");
+	return {
+		workerId: brokerUuid(value.workerId, "Coding worker").toLowerCase(),
+		leaseToken: brokerUuid(value.leaseToken, "Coding lease").toLowerCase(),
+		executorOwner: value.executorOwner,
+	};
+}
+
 export function parseCodingEnvironmentRequest(value: {
 	readonly workerId: unknown;
 	readonly leaseToken: unknown;
 	readonly executorOwner: unknown;
 	readonly repository?: unknown;
 }): CodingEnvironmentRequest {
-	if (
-		typeof value.executorOwner !== "string" ||
-		!EXECUTOR_OWNER.test(value.executorOwner) ||
-		(value.repository !== undefined &&
-			(typeof value.repository !== "string" || !ENVIRONMENT_REPOSITORY.test(value.repository)))
-	)
+	const request = parseCodingSessionRequest(value);
+	if (value.repository === undefined) return request;
+	if (typeof value.repository !== "string" || !ENVIRONMENT_REPOSITORY.test(value.repository))
 		throw new Error("Coding environment request is invalid");
-	return {
-		workerId: brokerUuid(value.workerId, "Coding worker").toLowerCase(),
-		leaseToken: brokerUuid(value.leaseToken, "Coding lease").toLowerCase(),
-		executorOwner: value.executorOwner,
-		...(value.repository === undefined ? {} : { repository: value.repository }),
-	};
+	return { ...request, repository: value.repository };
 }
 
 export function parseAppSecretsRequest(value: {
@@ -816,16 +829,18 @@ function parseCodingEnvironmentAuthorization(
 	const keys = ["schema", "companyId", "environmentId", "workerId", "repository", "secrets"];
 	exact(
 		input,
-		Object.hasOwn(input, "maskSecrets") ? [...keys, "maskSecrets"] : keys,
+		[...keys, ...["maskSecrets", "notReleased"].filter((key) => Object.hasOwn(input, key))],
 		"Coding environment authorization",
 	);
 	const maskSecrets = Object.hasOwn(input, "maskSecrets") ? input.maskSecrets : [];
+	const withheld = Object.hasOwn(input, "notReleased") ? input.notReleased : [];
 	if (
 		input.schema !== "qorpera.coding-environment-authorization/v1" ||
 		typeof input.workerId !== "string" ||
 		input.workerId.toLowerCase() !== request.workerId ||
 		!Array.isArray(input.secrets) ||
 		!Array.isArray(maskSecrets) ||
+		!Array.isArray(withheld) ||
 		maskSecrets.length > CODING_ENVIRONMENT_MASK_MAXIMUM
 	)
 		throw new Error("Coding environment authorization differs from its request");
@@ -844,6 +859,14 @@ function parseCodingEnvironmentAuthorization(
 		names.add(secret.name);
 		return secret;
 	});
+	const notReleased = withheld.map((entry: unknown) => {
+		const secret = plainRecord(entry, "Coding environment secret");
+		exact(secret, ["name", "secretId"], "Coding environment secret");
+		if (typeof secret.name !== "string" || !ENVIRONMENT_NAME.test(secret.name) || names.has(secret.name))
+			throw new Error("Coding environment secret is invalid");
+		names.add(secret.name);
+		return { name: secret.name, secretId: brokerUuid(secret.secretId, "Cloud secret id") };
+	});
 	return {
 		schema: "qorpera.coding-environment-authorization/v1",
 		companyId,
@@ -852,6 +875,7 @@ function parseCodingEnvironmentAuthorization(
 		repository,
 		secrets,
 		maskSecrets: maskSecrets.map(parseCodingEnvironmentSecret),
+		notReleased,
 	};
 }
 
@@ -905,7 +929,7 @@ export function parseCodingMcpSignInRequest(value: {
 }): CodingMcpSignInRequest {
 	if (typeof value.origin !== "string" || !MCP_ORIGIN.test(value.origin))
 		throw new Error("Coding MCP sign-in request is invalid");
-	return { ...parseCodingEnvironmentRequest(value), origin: value.origin };
+	return { ...parseCodingSessionRequest(value), origin: value.origin };
 }
 
 export function parseCodingRepositoryFetchRequest(value: {
@@ -916,7 +940,7 @@ export function parseCodingRepositoryFetchRequest(value: {
 }): CodingRepositoryFetchRequest {
 	if (typeof value.repository !== "string" || !REPOSITORY_PATH.test(value.repository))
 		throw new Error("Coding repository fetch request is invalid");
-	return { ...parseCodingEnvironmentRequest(value), repository: value.repository };
+	return { ...parseCodingSessionRequest(value), repository: value.repository };
 }
 
 function parseCodingMcpSignInAuthorization(
@@ -1656,8 +1680,12 @@ export class CloudSecretBroker {
 		} catch (error) {
 			const { code, message } = error as { code?: unknown; message?: unknown };
 			const why = code === "42501" ? REPOSITORY_REFUSALS.get(String(message)) : undefined;
-			if (why && request.repository !== undefined)
-				return { schema: "qorpera.coding-environment-refused/v1", repository: request.repository, why };
+			if (why)
+				return {
+					schema: "qorpera.coding-environment-refused/v1",
+					repository: request.repository ?? null,
+					why: request.repository === undefined ? "session" : why,
+				};
 			throw opaqueBrokerError("Coding environment is unavailable", error);
 		}
 	}
@@ -1698,6 +1726,13 @@ export class CloudSecretBroker {
 			environment,
 			mask: [...mask],
 			...(request.repository === undefined ? {} : { secretIds }),
+			...(request.repository === undefined || !authorization.notReleased.length
+				? {}
+				: {
+						notReleased: Object.fromEntries(
+							authorization.notReleased.map(({ name, secretId }) => [name, secretId]),
+						),
+					}),
 		};
 	}
 

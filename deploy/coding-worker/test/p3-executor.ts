@@ -160,8 +160,7 @@ class DriverBroker {
 	}
 }
 
-// WHY: the shell of a thread is Claude Code's, over this channel. The proof speaks the channel's protocol itself, one
-// command for each channel.
+// WHY: a session's shell is Claude Code's, over this channel. The proof speaks the channel's protocol itself.
 async function channelShell(
 	host: LxdCodingExecutorHost,
 	scope: Parameters<LxdCodingExecutorHost["openCodingChannel"]>[0],
@@ -189,6 +188,75 @@ async function channelShell(
 		await channel.close();
 	}
 	return { code, out: Buffer.concat(out).toString("utf8") };
+}
+
+type ChannelScope = Parameters<LxdCodingExecutorHost["openCodingChannel"]>[0];
+type Said = { code: number | null; out: string };
+
+// WHY: Claude's box keeps one line open for every command of a round, so a thread's rounds do here too. A line for each
+// command would ask for the secrets each time, and hide what an open line goes on holding.
+class RoundLines {
+	readonly #host: LxdCodingExecutorHost;
+	readonly #open = new Map<string, Promise<(command: string, cwd: string) => Promise<Said>>>();
+	#count = 0;
+	constructor(host: LxdCodingExecutorHost) {
+		this.#host = host;
+	}
+	async run(scope: ChannelScope, command: string, cwd: string): Promise<Said & { line: number }> {
+		const key = JSON.stringify(scope);
+		let line = this.#open.get(key);
+		if (!line) {
+			this.#count += 1;
+			line = this.#opens(scope, () => this.#open.delete(key));
+			this.#open.set(key, line);
+			line.catch(() => this.#open.delete(key));
+		}
+		return { ...(await (await line)(command, cwd)), line: this.#count };
+	}
+	async #opens(scope: ChannelScope, ended: () => void): Promise<(command: string, cwd: string) => Promise<Said>> {
+		const channel = await this.#host.openCodingChannel(scope, "exec", new AbortController().signal);
+		const say = (message: Record<string, unknown>) => channel.write(JSON.stringify(message));
+		const waiting = new Map<number, { out: Buffer[]; code: number | null; settle: (said: Said) => void; fail: (error: unknown) => void }>();
+		const ready = Promise.withResolvers<void>();
+		const reads = async (): Promise<void> => {
+			for await (const line of channel.lines) {
+				const message = JSON.parse(line) as { id?: number; method?: string; error?: unknown; params?: Record<string, unknown> };
+				const refused = message.error ? new Error(`P3_CHANNEL_REFUSED ${JSON.stringify(message.error).slice(0, 500)}`) : undefined;
+				if (message.id === 0) {
+					if (refused) throw refused;
+					say({ method: "initialized", params: {} });
+					ready.resolve();
+					continue;
+				}
+				const id = message.id ?? Number(String(message.params?.processId).slice(3));
+				const command = waiting.get(id);
+				if (!command) continue;
+				if (refused) command.fail(refused);
+				else if (message.method === "process/output") command.out.push(Buffer.from(String(message.params?.chunk ?? ""), "base64"));
+				else if (message.method === "process/exited") command.code = Number(message.params?.exitCode);
+				else if (message.method === "process/closed") command.settle({ code: command.code, out: Buffer.concat(command.out).toString("utf8") });
+				if (refused || message.method === "process/closed") waiting.delete(id);
+			}
+			throw new Error("P3_CHANNEL_CLOSED");
+		};
+		void reads().catch(async (error) => {
+			ended();
+			ready.reject(error);
+			for (const command of waiting.values()) command.fail(error);
+			waiting.clear();
+			await channel.close();
+		});
+		say({ id: 0, method: "initialize", params: { clientName: "p3-threads" } });
+		await ready.promise;
+		let last = 0;
+		return (command, cwd) =>
+			new Promise<Said>((settle, fail) => {
+				const id = ++last;
+				waiting.set(id, { out: [], code: null, settle, fail });
+				say({ id, method: "process/start", params: { processId: `p3-${id}`, argv: ["/bin/bash", "-c", command], cwd: `file://${encodeURI(cwd)}`,
+					env: {}, tty: false, pipeStdin: false, arg0: null } });
+			});
+	}
 }
 
 async function main(): Promise<void> {
@@ -303,6 +371,7 @@ async function main(): Promise<void> {
 		authorize: (request, signal) => authorizeCodingCommand(control, request, signal),
 		execute: (request, signal) => router.execute(request, signal),
 	});
+	const roundLines = new RoundLines(host);
 	lines.on("line", (line) => {
 		let message: Record<string, unknown>;
 		try {
@@ -338,7 +407,10 @@ async function main(): Promise<void> {
 				}
 			})();
 		else if (message.t === "shell")
-			void channelShell(host, message.scope as Parameters<LxdCodingExecutorHost["openCodingChannel"]>[0], String(message.command), String(message.cwd)).then(
+			void (message.round
+				? roundLines.run(message.scope as ChannelScope, String(message.command), String(message.cwd))
+				: channelShell(host, message.scope as ChannelScope, String(message.command), String(message.cwd))
+			).then(
 				(said) => send({ t: "shell", id: message.id, ok: true, ...said }),
 				(error) => send({ t: "shell", id: message.id, ok: false, error: causes(error) }),
 			);

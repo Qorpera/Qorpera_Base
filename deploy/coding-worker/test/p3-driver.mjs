@@ -171,7 +171,7 @@ if (custody) {
 }
 
 const startBroker = async (options) => (await import(pathToFileURL(resolve(packageDirectory, "p3/p3-broker.mjs")).href)).startP3Broker(options);
-const thread = process.env.P3_THREADS === "1" ? { secrets: threads.makeSecrets(), withheld: {}, answers: {}, calls: [], broker: null } : null;
+const thread = ["1", "short"].includes(process.env.P3_THREADS) ? { secrets: threads.makeSecrets(), withheld: {}, answers: {}, calls: [], broker: null } : null;
 if (thread) {
 	if (!node.codeHost) throw new Error("the threads' proof needs phase B (P3_CODE_HOST=1)");
 	withhold(process.stdout, threads.formsOf(thread.secrets), thread.withheld);
@@ -756,7 +756,7 @@ try {
 	process.exitCode = 1;
 } finally {
 	await executor?.stop().catch(() => undefined);
-	await custody?.broker?.close().catch(() => undefined);
+	await vault?.broker?.close().catch(() => undefined);
 	postgrest?.stop();
 	await db.close();
 }
@@ -1258,9 +1258,22 @@ async function proveInterface(ids) {
 }
 
 async function proveThreads(ids) {
+	const short = process.env.P3_THREADS === "short";
 	const { workerId } = await database.dispatchCodingTask(db, ids, { instructions: "P3 proof: a thread's worker." });
 	const first = await database.awaitIdentityTurn(db, ids, { workerId, sequence: 1, timeoutMs: 20 * 60000 });
 	const home = first.coding.baseSha;
+	const still = `for name in ${threads.NAMES.join(" ")}; do [ -n "$(printenv $name)" ] && echo $name; done; true`;
+	const setIn = (out) => {
+		const words = out.trim().split("\n");
+		return { notices: words.filter((one) => one.startsWith("Qorpera: ")), set: words.filter((one) => threads.NAMES.includes(one)).join(" ") };
+	};
+	const inChannel = async (turn) => setIn((await executor.shell(turn.scope, still, "/company", true)).out);
+	const inFolder = async (turn, key) => setIn((await runToEnd(turn, gatewayFor(turn), key, still)).output);
+	if (short) {
+		const sets = [(await inChannel(first)).set, (await inFolder(first, "p3-ordinary")).set];
+		if (sets.join() !== "DATABASE_URL,DATABASE_URL") fail(`an ordinary session's turn has other secrets: ${JSON.stringify(sets)}`);
+		pass(`an ordinary session's turn has its member's one secret, through the channel and through the folder transport (${elapsed()})`);
+	}
 	await database.finishTurn(db, first, { operationKey: "p3-home", summary: "The home stands.", headSha: home });
 	if ((await executor.turnSettled()) !== "completed") fail("the home's turn did not complete");
 	pass(`the worker's home, ${threads.HOME.owner}/${threads.HOME.name}, was started and stands at ${home} (${elapsed()})`);
@@ -1278,7 +1291,7 @@ async function proveThreads(ids) {
 		return {
 			turn, calls, ms: Math.round(begun.at - claimed.at), claim: JSON.parse(claimed.body),
 			out: Object.fromEntries(checkouts.map((one) => [JSON.parse(claimed.body).thread.things.find((thing) => thing.surfaceId === one.surfaceId).slug, one])),
-			shell: (command, cwd) => executor.shell(turn.scope, command, cwd),
+			shell: (command, cwd) => executor.shell(turn.scope, command, cwd, true),
 		};
 	};
 	const end = async (round, left) => {
@@ -1299,6 +1312,33 @@ async function proveThreads(ids) {
 	const printed = await one.shell("printenv SHOP_KEY PORTAL_KEY PAY_KEY");
 	if (printed.code !== 0 || threads.formsOf(thread.secrets).some((form) => printed.out.includes(form))) fail("the shell's channel shows a secret's value");
 	pass(`the turn's shell runs in /company over its channel with ${threads.NAMES.slice(0, 3).join(", ")}; DATABASE_URL, which differs, is left out, and printed values are masked: ${JSON.stringify(printed.out)}`);
+	if (short) {
+		const all = "SHOP_KEY PORTAL_KEY PAY_KEY";
+		const left = "SHOP_KEY PAY_KEY";
+		const before = await inFolder(one.turn, "p3-short-before");
+		await threads.takesOff(db, ids, "portal");
+		const from = performance.now();
+		let folder = before;
+		for (let tries = 1; folder.set === all; tries++) {
+			if (performance.now() - from > 35000) fail("the folder transport goes on with the secrets of a thing that was taken off");
+			folder = await inFolder(one.turn, `p3-short-${tries}`);
+		}
+		const after = Math.round((performance.now() - from) / 100) / 10;
+		const channel = [await inChannel(one.turn), await inChannel(one.turn)];
+		if (before.set !== all || folder.set !== left || channel.some((said) => said.set !== left) || channel.map((said) => said.notices.length).join() !== "1,0")
+			fail(`a thing taken off in the middle of a round: ${JSON.stringify({ before, folder, channel })}`);
+		pass(`the portal is taken off the company: ${after} s later a command through the folder transport has the shop's secrets only, and so have the channel's next two, the first of which says it (${elapsed()})`);
+		const headSha = await threads.commits(one.shell, { path: pathOf("shop"), message: "The short play",
+			files: { ".qorpera/checks.json": threads.checksFile("shop", thread.secrets), "index.html": "<!doctype html><title>The shop</title><p>The short play.</p>\n" } });
+		const handIn = await threads.handsIn(db, one.turn, { thing: "shop", headSha, says: "The shop says something new.", key: "p3-short-shop" });
+		const checked = await end(one, "The shop is handed in.");
+		const sites = executor.siteRuns.map((run) => run.state);
+		if (checked[handIn]?.outcome !== "staged" || sites.join() !== "succeeded" || executor.checkRuns.map((run) => run.state).join() !== "passed")
+			fail(`the shop's hand-in after that: ${JSON.stringify({ checked, sites, checks: executor.checkRuns })}`);
+		pass(`the shop's hand-in is staged after its check and after its site was collected, both with its own secrets (${elapsed()})`);
+		console.log("THREADS PROVEN");
+		return;
+	}
 	const heads = {};
 	for (const thing of threads.THINGS)
 		heads[thing] = await threads.commits(one.shell, { path: pathOf(thing), message: `Round 1 in the ${thing}`,
@@ -1333,21 +1373,60 @@ async function proveThreads(ids) {
 	if (checked2[refused]?.outcome !== "refused" || !/own-secrets/.test(checked2[refused].says)) fail(`a check that wants another repository's secrets was answered ${JSON.stringify(checked2[refused])}`);
 	pass(`round 2: the shop's new hand-in holds nothing of the dropped one, and the portal's check finds no secret of the shop: ${JSON.stringify(checked2)} (${elapsed()})`);
 
+	const openLine = async (round) => {
+		const asks = () => Object.values(thread.answers).reduce((sum, count) => sum + count, 0);
+		const lines = new Set();
+		const look = async () => {
+			const said = await round.shell(still);
+			lines.add(said.line);
+			return { code: said.code, ...setIn(said.out) };
+		};
+		const seconds = (from) => Math.round((performance.now() - from) / 100) / 10;
+		const until = async (holds, limitMs, pauseMs) => {
+			const from = performance.now();
+			const seen = [];
+			for (;;) {
+				const now = await look();
+				seen.push(now);
+				if (holds(now)) return { now, seen, after: seconds(from) };
+				if (performance.now() - from > limitMs) fail(`the open line of round 4: ${JSON.stringify(seen.slice(-3))} after ${seconds(from)} s`);
+				await new Promise((later) => setTimeout(later, pauseMs));
+			}
+		};
+		const first = await look();
+		if (first.code !== 0 || first.set !== "SHOP_KEY PORTAL_KEY PAY_KEY" || first.notices.length) fail(`round 4 begins with other secrets: ${JSON.stringify(first)}`);
+		const asked = asks();
+		const quick = performance.now();
+		for (let command = 0; command < 100; command++) await round.shell("true");
+		const each = Math.round((performance.now() - quick) / 100);
+		if (asks() - asked > 3 * Math.ceil((performance.now() - quick) / 30000)) fail(`100 quick commands asked the vault ${asks() - asked} times`);
+		pass(`100 commands that follow at once take ${each} ms each on round 4's one line, and ask the vault ${asks() - asked} times (${elapsed()})`);
+
+		await threads.takesOff(db, ids, "portal");
+		const off = await until((now) => now.set === "SHOP_KEY PAY_KEY", 35000, 1000);
+		const then = await look();
+		if (off.now.code !== 0 || off.now.notices.length !== 1 || !/surfaces\/portal are gone, because it was taken off the company while this turn ran/.test(off.now.notices[0]) ||
+			off.seen.slice(0, -1).some((one) => one.notices.length) || then.notices.length || then.set !== "SHOP_KEY PAY_KEY")
+			fail(`a thing that was taken off in the middle of a round: ${JSON.stringify({ seen: off.seen, then })}`);
+		pass(`the portal is taken off the company in the middle of round 4: ${off.after} s later the same line goes on with the shop's secrets and says it once: ${JSON.stringify(off.now.notices[0])} (${elapsed()})`);
+
+		thread.away = true;
+		const away = await until((now) => now.code !== 0, 135000, 5000);
+		if (away.now.code !== 126 || away.now.set !== "" || !/The vault with the company's secrets gives no answer, and no earlier one counts any more/.test(away.now.notices[0]) ||
+			away.seen.slice(0, -1).some((one) => one.set !== "SHOP_KEY PAY_KEY" || one.notices.length) || away.after < 80)
+			fail(`a vault that is away: ${JSON.stringify(away)}`);
+		thread.away = false;
+		const back = await until((now) => now.code === 0, 15000, 1000);
+		if (back.now.set !== "SHOP_KEY PAY_KEY" || back.now.notices.length || lines.size !== 1) fail(`the vault is back: ${JSON.stringify({ back, lines: [...lines] })}`);
+		pass(`the vault is away: commands go on with its last answer for ${away.after} s, then none is started and says ${JSON.stringify(away.now.notices[0])}; they start again ${back.after} s after it is back, all on one line (${elapsed()})`);
+	};
+
 	const times = [];
 	for (const number of [3, 4]) {
 		await threads.nextRound(db, { threadId, workerId, number, turn: number + 1 });
 		const round = await begin(number + 1, `Round ${number}.`);
 		times.push(round.ms);
-		if (number === 4) {
-			await threads.takesOff(db, ids, "portal");
-			const still = `for name in ${threads.NAMES.join(" ")}; do [ -n "$(printenv $name)" ] && echo $name; done; true`;
-			const told = await round.shell(still);
-			const after = await round.shell(still);
-			const [notice, ...set] = told.out.trim().split("\n");
-			if (told.code !== 0 || !/surfaces\/portal are gone, because it was taken off the company while this turn ran/.test(notice) || set.join(" ") !== "SHOP_KEY PAY_KEY" || after.out.trim().split("\n").join(" ") !== "SHOP_KEY PAY_KEY")
-				fail(`a thing that was taken off in the middle of a round: ${JSON.stringify({ told, after })}`);
-			pass(`the portal is taken off the company in the middle of round 4: the shell goes on with the shop's secrets and says it once: ${JSON.stringify(notice)} (${elapsed()})`);
-		}
+		if (number === 4) await openLine(round);
 		await end(round, "Nothing to do.");
 	}
 	pass(`rounds that follow at once, with both things there, began ${times.join(" and ")} ms after their claims (${elapsed()})`);
@@ -1578,7 +1657,7 @@ function startExecutor() {
 	// Each boundary's answer as p3-executor.ts's witness logs it: the paths the folder refused in it (path and reason), or
 	// null for an answer that cannot be read (cut, or not a boundary's).
 	const boundaries = [];
-	const checkRuns = [];
+	const checkRuns = [], siteRuns = [];
 	const refusedIn = (logged) => {
 		if (logged.cut) return null;
 		try {
@@ -1602,6 +1681,7 @@ function startExecutor() {
 		else if (logged?.event === "coding-machine" || logged?.event === "coding-machine-error") machineLines.push(logged);
 		else if (logged?.event === "coding-folder-boundary-answer") boundaries.push(refusedIn(logged));
 		else if (logged?.event === "code-checks" && logged.step === "run") checkRuns.push(logged);
+		else if (logged?.event === "code-checks" && logged.step === "ended" && logged.site === "collect") siteRuns.push(logged);
 	});
 	createInterface({ input: child.stdout }).on("line", (line) => {
 		if (!line.startsWith("P3 ")) return void console.error(`executor stdout: ${line}`);
@@ -1622,7 +1702,7 @@ function startExecutor() {
 		} else if (message.t === "broker") {
 			// The executor's broker client (../coding-environment.ts), answered by the run's broker; neither body nor headers
 			// are logged.
-			if (!vault?.broker) send({ t: "broker", id: message.id, status: 0 });
+			if (!vault?.broker || vault.away) send({ t: "broker", id: message.id, status: 0 });
 			else void timed("broker", "coding-environment", fetch(`http://127.0.0.1:${vault.broker.port}${message.path}`, {
 				method: message.method, headers: message.headers, body: message.body ?? undefined, redirect: "error", signal: AbortSignal.timeout(30000),
 			}).then(async (response) => ({ status: response.status, body: await response.text() }))).then((answer) => {
@@ -1680,6 +1760,7 @@ function startExecutor() {
 		keepLines,
 		boundaries,
 		checkRuns,
+		siteRuns,
 		http(url, init) {
 			const id = ++nextHttp;
 			const path = new URL(url).pathname;
@@ -1703,11 +1784,11 @@ function startExecutor() {
 				send({ t: "lands", id, companyId, environmentId, request });
 			});
 		},
-		shell(scope, command, cwd = "/company") {
+		shell(scope, command, cwd = "/company", round = false) {
 			const id = ++nextHttp;
 			return new Promise((resolveShell, rejectShell) => {
 				shellPending.set(id, { resolve: resolveShell, reject: rejectShell });
-				send({ t: "shell", id, scope, command, cwd });
+				send({ t: "shell", id, scope, command, cwd, round });
 			});
 		},
 		turnSettled(timeoutMs = 10 * 60000) {

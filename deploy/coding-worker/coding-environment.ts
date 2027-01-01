@@ -3,6 +3,7 @@ import { withTimeoutSignal } from "./timeout-signal.ts";
 import { CODING_GUEST } from "../../packages/contracts/src/cloud-coding-guest.ts";
 import {
 	CodingRepositoryRefused,
+	CodingSessionRefused,
 	type CodingEnvironmentAnswer,
 	type CodingEnvironmentScope,
 	type CodingEnvironmentSource,
@@ -70,9 +71,8 @@ const MAX_MASK_VALUES = 64;
  * 2 MiB holds them even when JSON escapes every character. */
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 
-// WHY: Fetches session env + machine mask history from the secret broker using the executor-only token;
-// CodingMachineCommandSecrets caches answers per (session, vaultEnvVersion), so environment_secret_used
-// audit rows are recorded once per session, version, and machine (or per command start without a version).
+// WHY: CodingMachineCommandSecrets keeps an answer per (session, vaultEnvVersion), or for 30 s per repository of a
+// thread, so environment_secret_used audit rows are written at each ask and not at each command.
 export class BrokerCodingEnvironment implements CodingEnvironmentSource {
 	readonly #origin: string;
 	readonly #executorToken: string;
@@ -138,13 +138,11 @@ export class BrokerCodingEnvironment implements CodingEnvironmentSource {
 				bytes = await readBoundedCloudResponse(response, MAX_RESPONSE_BYTES, checked);
 				const value = JSON.parse(new TextDecoder("utf8", { fatal: true }).decode(bytes)) as unknown;
 				const refused = value as { schema?: unknown; repository?: unknown; why?: unknown } | null;
-				if (
-					scope.repository !== undefined &&
-					refused?.schema === "qorpera.coding-environment-refused/v1" &&
-					refused.repository === scope.repository &&
-					(refused.why === "taken_off" || refused.why === "not_granted")
-				)
-					throw new CodingRepositoryRefused(scope.repository, refused.why);
+				if (refused?.schema === "qorpera.coding-environment-refused/v1" && refused.repository === (scope.repository ?? null)) {
+					if (refused.why === "session") throw new CodingSessionRefused();
+					if (scope.repository !== undefined && (refused.why === "taken_off" || refused.why === "not_granted"))
+						throw new CodingRepositoryRefused(scope.repository, refused.why);
+				}
 				// A broker before 5j-4 answers no mask: then there is none.
 				if (
 					!value ||
@@ -153,11 +151,11 @@ export class BrokerCodingEnvironment implements CodingEnvironmentSource {
 					!(
 						scope.repository === undefined
 							? ["environment,schema", "environment,mask,schema"]
-							: ["environment,mask,schema,secretIds"]
+							: ["environment,mask,schema,secretIds", "environment,mask,notReleased,schema,secretIds"]
 					).includes(Object.keys(value).sort().join())
 				)
 					throw new Error("invalid");
-				const answer = value as { schema: unknown; environment: unknown; mask?: unknown; secretIds?: unknown };
+				const answer = value as { schema: unknown; environment: unknown; mask?: unknown; secretIds?: unknown; notReleased?: unknown };
 				const environment = answer.environment;
 				const mask = Object.hasOwn(answer, "mask") ? answer.mask : [];
 				if (
@@ -187,14 +185,25 @@ export class BrokerCodingEnvironment implements CodingEnvironmentSource {
 						!Object.values(secretIds).every((id) => typeof id === "string" && UUID.test(id)))
 				)
 					throw new Error("invalid");
+				const notReleased = answer.notReleased as Record<string, unknown> | null | undefined;
+				if (
+					notReleased !== undefined &&
+					(!notReleased ||
+						typeof notReleased !== "object" ||
+						!Object.entries(notReleased).every(
+							([name, id]) => ENVIRONMENT_NAME.test(name) && !Object.hasOwn(environment, name) && typeof id === "string" && UUID.test(id),
+						))
+				)
+					throw new Error("invalid");
 				return Object.freeze({
 					environment: Object.freeze({ ...(environment as Record<string, string>) }),
 					mask: Object.freeze([...(mask as string[])]),
 					...(secretIds ? { secretIds: Object.freeze({ ...(secretIds as Record<string, string>) }) } : {}),
+					...(notReleased ? { notReleased: Object.freeze({ ...(notReleased as Record<string, string>) }) } : {}),
 				});
 			});
 		} catch (error) {
-			if (error instanceof CodingRepositoryRefused) throw error;
+			if (error instanceof CodingRepositoryRefused || error instanceof CodingSessionRefused) throw error;
 			throw new Error("CODING_ENVIRONMENT_UNAVAILABLE");
 		} finally {
 			bytes?.fill(0);
