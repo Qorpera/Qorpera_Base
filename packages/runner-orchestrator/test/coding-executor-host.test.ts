@@ -7588,7 +7588,7 @@ describe("a run of a repository's checks in the session's machine (own code stor
 			};
 		}
 
-		it("collects the site of a thread's hand-in with the secrets and the names of its own repository only", async () => {
+		it("would collect a site for a thread's hand-in, which staging asks for none, with its own repository's secrets only", async () => {
 			const values: Record<string, Record<string, string>> = {
 				home: { NOTES_KEY: "notes-key-CANARY-1" },
 				"acme/shop": { SHOP_KEY: "shop-key-CANARY-1", PAY_KEY: "pay-key-of-both-CANARY" },
