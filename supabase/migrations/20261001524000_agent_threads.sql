@@ -711,7 +711,7 @@ begin
 	return jsonb_build_object('handIns', (select coalesce(jsonb_agg(jsonb_build_object('handInId', hand_in.id, 'surfaceId', hand_in.surface_id,
 			'repository', public.qorpera_thread_repository(surface), 'headSha', hand_in.head_sha,
 			'checks', coalesce((select repository.checks_enabled from public.qorpera_code_repositories as repository
-				where repository.environment_id = v_session.environment_id and repository.owner || '/' || repository.name = hand_in.repository), false),
+				where repository.environment_id = v_session.environment_id and repository.owner || '/' || repository.name = hand_in.repository), true),
 			'settled', public.qorpera_thread_settled(thread.id, hand_in.repository)) order by hand_in.asked_at, hand_in.id), '[]')
 		from public.qorpera_threads as thread join public.qorpera_thread_hand_ins as hand_in on hand_in.thread_id = thread.id and hand_in.state = 'asked'
 		join public.qorpera_surfaces as surface on surface.id = hand_in.surface_id where thread.worker_id = v_session.worker_id));

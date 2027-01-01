@@ -918,4 +918,18 @@ begin
 end $$;
 rollback to savepoint tr_ready;
 
+do $$
+declare v_binding jsonb := pg_temp.tr_starts(); v jsonb;
+begin
+	perform pg_temp.tr_hands(v_binding, 'shop', '2', 'The website shows one thing.');
+	delete from public.qorpera_code_repositories where owner || '/' || name = (pg_temp.tr_hand_in('shop')).repository;
+	v := pg_temp.tr_executor(1, 'qorpera_thread_hand_ins_to_check');
+	perform pg_temp.base_assert(v #> '{handIns,0,checks}' = 'true', '36: a repository nobody has written down yet has its checks on: ' || v::text);
+	insert into public.qorpera_code_repositories(profile_id, environment_id, owner, name, checks_enabled) select pg_temp.clp_company(), cofounder.environment_id, split_part((pg_temp.tr_hand_in('shop')).repository, '/', 1),
+		split_part((pg_temp.tr_hand_in('shop')).repository, '/', 2), false from public.qorpera_company_cofounders as cofounder where cofounder.profile_id = pg_temp.clp_company();
+	v := pg_temp.tr_executor(1, 'qorpera_thread_hand_ins_to_check');
+	perform pg_temp.base_assert(v #> '{handIns,0,checks}' = 'false', '36: until somebody switches them off: ' || v::text);
+end $$;
+rollback to savepoint tr_ready;
+
 rollback;
