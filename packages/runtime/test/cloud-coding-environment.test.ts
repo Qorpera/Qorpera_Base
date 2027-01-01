@@ -153,6 +153,7 @@ describe("a coding session's environment through the company's secret broker", (
 			);
 		};
 		const refused = { schema: "qorpera.coding-environment-refused/v1", repository: "surfaces/shop" };
+		const session = { ...refused, repository: null, why: "session" };
 		await expect(ask(says(taken, "42501"))).resolves.toEqual({ ...refused, why: "taken_off" });
 		await expect(ask(says("coding repository grant is unavailable", "42501"))).resolves.toEqual({
 			...refused,
@@ -166,12 +167,13 @@ describe("a coding session's environment through the company's secret broker", (
 			"cloud secret broker authority is unavailable",
 		]) {
 			await expect(ask(says(words, "42501"))).resolves.toEqual({ ...refused, why: "session" });
-			await expectRefusal(ask(says(words, "42501"), false));
+			await expect(ask(says(words, "42501"), false)).resolves.toEqual(session);
 			await expectRefusal(ask(says(words, "08006")));
 			const kernel = sources.filter((text) => text.includes(`raise exception '${words}' using errcode = '42501'`));
 			expect(kernel).not.toEqual([]);
 		}
-		await expectRefusal(ask(says(taken, "42501"), false));
+		await expect(ask(says("coding repository grant is unavailable", "42501"), false)).resolves.toEqual(session);
+		await expectRefusal(ask(says("coding repository grant is unavailable", "57014"), false));
 		await expectRefusal(ask(says(taken, "57014")));
 		await expectRefusal(ask(says("permission denied for function qorpera_authorize_coding_environment", "42501")));
 		await expectRefusal(ask(says("the database is away", "08006")));

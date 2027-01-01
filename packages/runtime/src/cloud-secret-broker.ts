@@ -265,7 +265,7 @@ export interface CodingEnvironment {
 export type CodingRepositoryRefusal = "taken_off" | "not_granted" | "session";
 export interface CodingEnvironmentRefused {
 	readonly schema: "qorpera.coding-environment-refused/v1";
-	readonly repository: string;
+	readonly repository: string | null;
 	readonly why: CodingRepositoryRefusal;
 }
 // WHY: the words of qorpera_authorize_coding_environment, which SQL test 1523 holds. Every other failure is the
@@ -1680,8 +1680,12 @@ export class CloudSecretBroker {
 		} catch (error) {
 			const { code, message } = error as { code?: unknown; message?: unknown };
 			const why = code === "42501" ? REPOSITORY_REFUSALS.get(String(message)) : undefined;
-			if (why && request.repository !== undefined)
-				return { schema: "qorpera.coding-environment-refused/v1", repository: request.repository, why };
+			if (why)
+				return {
+					schema: "qorpera.coding-environment-refused/v1",
+					repository: request.repository ?? null,
+					why: request.repository === undefined ? "session" : why,
+				};
 			throw opaqueBrokerError("Coding environment is unavailable", error);
 		}
 	}

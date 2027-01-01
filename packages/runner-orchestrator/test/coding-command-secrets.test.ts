@@ -759,6 +759,11 @@ describe("the secrets of a thread, which works in several repositories", () => {
 		f.pass(THREAD_SECRETS_FRESH_MS);
 		expect(await resolve()).toEqual({ NOTES_KEY: NOTES, PAY_KEY: HOME_PAY });
 
+		f.over.add("home");
+		f.pass(THREAD_SECRETS_FRESH_MS);
+		await expect(resolve()).rejects.toBeInstanceOf(CodingSessionRefused);
+		f.over.clear();
+		expect(await resolve()).toEqual({ NOTES_KEY: NOTES, PAY_KEY: HOME_PAY });
 		f.over.add("surfaces/shop");
 		f.away.add("home");
 		f.pass(THREAD_SECRETS_FRESH_MS);

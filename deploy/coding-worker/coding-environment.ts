@@ -139,13 +139,9 @@ export class BrokerCodingEnvironment implements CodingEnvironmentSource {
 				bytes = await readBoundedCloudResponse(response, MAX_RESPONSE_BYTES, checked);
 				const value = JSON.parse(new TextDecoder("utf8", { fatal: true }).decode(bytes)) as unknown;
 				const refused = value as { schema?: unknown; repository?: unknown; why?: unknown } | null;
-				if (
-					scope.repository !== undefined &&
-					refused?.schema === "qorpera.coding-environment-refused/v1" &&
-					refused.repository === scope.repository
-				) {
+				if (refused?.schema === "qorpera.coding-environment-refused/v1" && refused.repository === (scope.repository ?? null)) {
 					if (refused.why === "session") throw new CodingSessionRefused();
-					if (refused.why === "taken_off" || refused.why === "not_granted")
+					if (scope.repository !== undefined && (refused.why === "taken_off" || refused.why === "not_granted"))
 						throw new CodingRepositoryRefused(scope.repository, refused.why);
 				}
 				// A broker before 5j-4 answers no mask: then there is none.

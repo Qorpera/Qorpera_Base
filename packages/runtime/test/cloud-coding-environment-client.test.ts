@@ -165,13 +165,26 @@ describe("a coding session's environment through the executor's broker client", 
 		expect(gone).toBeInstanceOf(CodingRepositoryRefused);
 		expect(gone).toMatchObject({ repository: "surfaces/shop", why: "taken_off", message: UNAVAILABLE });
 		for (const [refuses, repository] of [
-			["coding repository is unavailable to this session", undefined],
+			["coding repository grant is unavailable", undefined],
+			["coding session is unavailable to this broker", undefined],
 			["coding session is unavailable to this broker", "surfaces/shop"],
 		] as const) {
 			const error = await ask(refuses, repository).catch((failure: unknown) => failure);
 			expect(error).not.toBeInstanceOf(CodingRepositoryRefused);
 			expect((error as Error).message).toBe(UNAVAILABLE);
-			expect(error instanceof CodingSessionRefused).toBe(repository !== undefined);
+			expect(error).toBeInstanceOf(CodingSessionRefused);
+		}
+	});
+
+	it("does not take a failure of the vault for a refusal", async () => {
+		for (const repository of [undefined, "surfaces/shop"]) {
+			const f = await fixture({ refuses: "the database is away" });
+			const error = await f.environment
+				.environment({ ...f.scope, ...(repository ? { repository } : {}) }, signal())
+				.catch((failure: unknown) => failure);
+			expect(error).not.toBeInstanceOf(CodingSessionRefused);
+			expect(error).not.toBeInstanceOf(CodingRepositoryRefused);
+			expect((error as Error).message).toBe(UNAVAILABLE);
 		}
 	});
 
