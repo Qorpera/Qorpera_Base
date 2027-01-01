@@ -376,6 +376,7 @@ export interface ThreadEntry {
 	readonly from: ThreadSpeaker;
 	readonly says: string;
 	readonly handInId: string | null;
+	readonly about: { readonly title: string; readonly saw: string } | null;
 	readonly question: {
 		readonly askId: string;
 		readonly options: SurfaceSessionQuestion["options"];
