@@ -337,6 +337,7 @@ export function standInHost(options: {
 	readonly open?: ClaudeWorkerLogins["open"];
 	readonly leavingMs?: number;
 	readonly stopMs?: number;
+	readonly refreshMs?: number;
 	readonly onLogin?: (text: string) => void;
 	readonly onBroke?: (error: unknown) => void;
 }): CloudThreadHost {
@@ -369,7 +370,7 @@ export function standInHost(options: {
 				})),
 		}),
 		wordsEveryMs: options.wordsEveryMs,
-		refreshMs: 10_000,
+		refreshMs: options.refreshMs ?? 10_000,
 		busyRetryMs: 1,
 		leavingMs: options.leavingMs ?? 2_000,
 		...(options.stopMs ? { stopMs: options.stopMs } : {}),
@@ -384,6 +385,7 @@ export async function threadTurnFixture(
 		readonly remembers?: boolean;
 		readonly open?: ClaudeWorkerLogins["open"];
 		readonly newDisk?: boolean;
+		readonly refreshMs?: number;
 		readonly round?: number;
 		readonly context?: Record<string, unknown>;
 		readonly mailTool?: CloudNativeTool;

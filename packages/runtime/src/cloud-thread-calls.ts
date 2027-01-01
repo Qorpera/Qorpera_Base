@@ -1,4 +1,5 @@
 import {
+	isRecord,
 	parseBoundedText,
 	parseInteger,
 	parseRecord,
@@ -24,6 +25,7 @@ import {
 	WireValueError,
 } from "@qorpera/contracts";
 import { type CloudNativeToolBinding, cloudToolRequest } from "./cloud-native-tool-authority.ts";
+import { redactCloudWebhookSecrets } from "./cloud-native-tool-boundary.ts";
 
 export type ThreadTurnCallName = {
 	[Name in ThreadCallName]: ThreadCalls[Name]["by"] extends "turn" ? Name : never;
@@ -224,6 +226,15 @@ export interface CloudThreadCalls {
 	leaves(heardTo: number, leaves: ThreadLeaves, signal: AbortSignal): Promise<void>;
 }
 
+const AS_THEY_ARE: ReadonlySet<string> = new Set(["key", "p_key", "thing", "headSha", "conversationId", "called"]);
+
+function masked<Value>(value: Value, name = ""): Value {
+	if (typeof value === "string") return (AS_THEY_ARE.has(name) ? value : redactCloudWebhookSecrets(value)) as Value;
+	if (Array.isArray(value)) return value.map((item) => masked(item)) as Value;
+	if (!isRecord(value)) return value;
+	return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, masked(item, key)])) as Value;
+}
+
 export function cloudThreadCalls(
 	control: CloudThreadControl,
 	binding: CloudNativeToolBinding,
@@ -234,7 +245,7 @@ export function cloudThreadCalls(
 		args: Omit<ThreadCalls[Name]["args"], "p_binding">,
 		signal: AbortSignal,
 	): Promise<unknown> =>
-		cloudToolRequest((checked) => control.call(name, { p_binding: binding, ...args }, checked), signal);
+		cloudToolRequest((checked) => control.call(name, { p_binding: binding, ...masked(args) }, checked), signal);
 	return {
 		turn: async (signal) => parseThreadTurn(await call("qorpera_thread_turn", {}, signal), wake),
 		words: async (heardTo, signal) => {

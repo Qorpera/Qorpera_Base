@@ -32,26 +32,37 @@ const PROMPT_CHARS = 48_000;
 
 export function threadTime(at: string): string {
 	const time = new Date(at);
-	if (Number.isNaN(time.getTime())) return at;
+	if (Number.isNaN(time.getTime())) return "at an unknown time";
 	return `${time.getUTCDate()} ${MONTHS[time.getUTCMonth()]}, ${time.toISOString().slice(11, 16)} UTC`;
 }
 
-const indented = (text: string): string => text.trim().replace(/\n/g, "\n  ");
+const BREAK = /\r\n|[\n\r\v\f\u0085\u2028\u2029]/;
+
+const oneLine = (text: string): string => text.replace(/[\s\p{Cc}\u2028\u2029]+/gu, " ").trim();
+const inQuotes = (text: string): string => JSON.stringify(oneLine(text));
+const under = (text: string, mark: string): string => text.trim().split(BREAK).join(`\n  ${mark}`);
+const quoted = (text: string): string =>
+	text
+		.trim()
+		.split(BREAK)
+		.map((line) => `> ${line}`)
+		.join("\n");
 
 function speaker(word: ThreadWord): string {
 	if (word.from.kind === "platform") return "Qorpera";
-	if (word.from.kind === "thread") return `The thread "${word.from.name}" (${word.from.number ?? "?"})`;
-	return word.from.name;
+	const name = oneLine(word.from.name);
+	if (word.from.kind === "thread") return `The thread "${name}" (${word.from.number ?? "?"})`;
+	return word.from.kind === "member" ? name : `${name}, an agent`;
 }
 
 function about(word: ThreadWord, handIns: readonly ThreadHandInBrief[]): string {
 	const handIn = handIns.find((item) => item.handInId === word.handInId);
-	if (handIn) return `, about "${handIn.title}"`;
+	if (handIn) return `, about "${oneLine(handIn.title)}"`;
 	return word.answers ? ", to your question" : "";
 }
 
 export function threadWordLine(word: ThreadWord, handIns: readonly ThreadHandInBrief[] = []): string {
-	return `${speaker(word)}${about(word, handIns)}, ${threadTime(word.at)}: ${indented(word.says)}`;
+	return `${speaker(word)}${about(word, handIns)}, ${threadTime(word.at)}: ${under(word.says, word.from.kind === "member" ? "" : "| ")}`;
 }
 
 export function threadWordsSaid(words: readonly ThreadWord[], handIns: readonly ThreadHandInBrief[] = []): string {
@@ -76,13 +87,14 @@ const section = (title: string, lines: readonly string[]): string[] =>
 
 function things(turn: ThreadTurnRead): string[] {
 	return turn.things.map((thing) => {
-		const live = thing.liveUrl ? `live at ${thing.liveUrl}` : "not open to anybody yet";
+		const title = oneLine(thing.title);
+		const live = thing.liveUrl ? `live at ${oneLine(thing.liveUrl)}` : "not open to anybody yet";
 		if (!thing.path)
-			return `- ${thing.title}, ${live}. You have no copy this time: ${thing.unavailable ?? "it could not be opened"}`;
+			return `- ${title}, ${live}. You have no copy this time: ${oneLine(thing.unavailable ?? "it could not be opened")}`;
 		const behind =
-			thing.behindMain > 0 ? ` Others have changed it since: merge main into your copy before you go on.` : "";
-		const holds = thing.stillHolds ? ` ${indented(thing.stillHolds)}` : "";
-		return `- ${thing.title} (\`${thing.slug}\`), ${live}. Your copy: ${thing.path}.${behind}${holds}`;
+			thing.behindMain > 0 ? " Others have changed it since: merge main into your copy before you go on." : "";
+		const holds = thing.stillHolds ? ` ${oneLine(thing.stillHolds)}` : "";
+		return `- ${title} (\`${oneLine(thing.slug)}\`), ${live}. Your copy: ${oneLine(thing.path)}.${behind}${holds}`;
 	});
 }
 
@@ -90,35 +102,36 @@ const WAITS_NOTE =
 	"What waits for a yes is done. Go on with something else first; if that is in the same place, it goes along with what waits there.";
 
 function handIns(turn: ThreadTurnRead): string[] {
-	const stands = turn.handIns.flatMap(({ thing, title, state, lastWord }) => {
-		const words = HAND_IN_WORDS[state];
+	const stands = turn.handIns.flatMap((handIn) => {
+		const words = HAND_IN_WORDS[handIn.state];
 		if (!words) return [];
-		const slug = turn.things.find((item) => item.slug === thing)?.title ?? thing;
-		const last = lastWord?.trim();
-		if (last?.startsWith(`"${title}"`)) return [`- "${title}" (${slug}) ${indented(last.slice(title.length + 2))}`];
-		return [`- "${title}" (${slug}) ${words}.${last ? ` ${indented(last)}` : ""}`];
+		const title = `"${oneLine(handIn.title)}"`;
+		const thing = oneLine(turn.things.find((item) => item.slug === handIn.thing)?.title ?? handIn.thing);
+		const last = oneLine(handIn.lastWord ?? "");
+		if (last.startsWith(title)) return [`- ${title} (${thing})${last.slice(title.length)}`];
+		return [`- ${title} (${thing}) ${words}.${last ? ` The last word on it: ${last}` : ""}`];
 	});
 	return turn.handIns.some(({ state }) => state === "waiting") ? [...stands, WAITS_NOTE] : stands;
 }
 
 function others(turn: ThreadTurnRead): string[] {
 	return turn.others.map((other) => {
-		const now = other.doing ? ` Right now: ${other.doing}.` : "";
-		const showing = other.showing.length > 0 ? ` Wants to show: ${other.showing.join(" ")}` : "";
-		const left = other.left ? ` Last said: ${indented(other.left)}` : "";
-		return `- ${other.name} (${other.number}): ${other.goal}${now}${showing}${left}`;
+		const now = other.doing ? ` Right now: ${oneLine(other.doing)}.` : "";
+		const showing = other.showing.length > 0 ? ` Wants to show: ${other.showing.map(oneLine).join(" ")}` : "";
+		const left = other.left ? ` Last said: ${oneLine(other.left)}` : "";
+		return `- ${oneLine(other.name)} (${other.number}): ${oneLine(other.goal)}${now}${showing}${left}`;
 	});
 }
 
 const othersTitle = (turn: ThreadTurnRead): string =>
-	`What the others do (they know you as "${turn.thread.name}", ${turn.thread.number})`;
+	`What the others do (they know you as "${oneLine(turn.thread.name)}", ${turn.thread.number})`;
 
 function news(turn: ThreadTurnRead): string[] {
 	return [
 		...turn.words.map((word) => `- ${threadWordLine(word, turn.handIns)}`),
 		...turn.letters.map(
 			(letter) =>
-				`- A letter came to ${letter.mailbox}, ${threadTime(letter.at)}, from ${JSON.stringify(letter.from)}: ${JSON.stringify(letter.subject)}`,
+				`- A letter came to ${oneLine(letter.mailbox)}, ${threadTime(letter.at)}, from ${inQuotes(letter.from)}: ${inQuotes(letter.subject)}`,
 		),
 	];
 }
@@ -177,7 +190,7 @@ export function threadPrompt(
 	if (remembers) {
 		const behind = turn.things.filter((thing) => !thing.path || thing.behindMain > 0 || thing.stillHolds);
 		return fitted([
-			{ text: [`What you care about: ${turn.thread.goal}`], keep: 9 },
+			{ text: [`What you care about: ${oneLine(turn.thread.goal)}`], keep: 9 },
 			{ text: cut, keep: 9 },
 			{
 				text:
@@ -193,14 +206,14 @@ export function threadPrompt(
 			{ text: section(othersTitle(turn), others(turn)), keep: 1 },
 		]);
 	}
-	const open = turn.things.flatMap((thing) => (thing.liveUrl ? [thing.liveUrl] : []));
+	const open = turn.things.flatMap((thing) => (thing.liveUrl ? [oneLine(thing.liveUrl)] : []));
 	return fitted([
 		{
 			text: [
 				[
-					`What you care about now: ${turn.thread.goal}`,
+					`What you care about now: ${oneLine(turn.thread.goal)}`,
 					turn.thread.sign
-						? `It has moved when: ${turn.thread.sign}`
+						? `It has moved when, in your own words: ${oneLine(turn.thread.sign)}`
 						: "Once you know how somebody outside can see that it has moved, write it down with `my_goal`.",
 				].join("\n"),
 				`${open.length > 0 ? `The real thing is at ${open.join(" and ")}: look at it wide and on a phone.` : "Nothing of it is open to people outside yet."} What the company says of itself is in /company/${CLOUD_AGENT_VISION_PATH}.`,
@@ -216,23 +229,28 @@ export function threadPrompt(
 		{
 			text: section(
 				"What must be true for the company and nobody has shown yet",
-				turn.toProve ? [turn.toProve] : [],
+				turn.toProve ? [quoted(turn.toProve)] : [],
 			),
 			keep: 2,
 		},
 		{
 			text: section("What you did before", [
-				...(turn.own ? [turn.own.trim()] : []),
-				...(turn.round.number > 1 ? [`Your notes: ${turn.notesPath}`] : []),
+				...(turn.own
+					? ["Qorpera wrote it down, with your last words and those of strangers who tried it:", quoted(turn.own)]
+					: []),
+				...(turn.round.number > 1 ? [`Your notes: ${oneLine(turn.notesPath)}`] : []),
 			]),
 			keep: 3,
 		},
 		{ text: section("Said here lately", lately(turn)), keep: 2 },
 		{ text: section(SENT_TITLE, sent(turn)), keep: 9 },
 		{ text: section(othersTitle(turn), others(turn)), keep: 3 },
-		{ text: section("The company now", turn.company ? [turn.company.trim()] : []), keep: 1 },
+		{ text: section("The company now", turn.company ? [quoted(turn.company)] : []), keep: 1 },
 		{
-			text: turn.round.number > 1 ? [] : [`Keep notes for yourself in ${turn.notesPath}. Nobody else writes there.`],
+			text:
+				turn.round.number > 1
+					? []
+					: [`Keep notes for yourself in ${oneLine(turn.notesPath)}. Nobody else writes there.`],
 			keep: 9,
 		},
 	]);
@@ -242,14 +260,14 @@ const SENT_TITLE = "Letters you have sent";
 
 function sent(turn: ThreadTurnRead): string[] {
 	return turn.sentLetters.map(
-		({ at, to, subject }) => `- ${threadTime(at)}, to ${to.join(", ")}: ${JSON.stringify(subject)}`,
+		({ at, to, subject }) => `- ${threadTime(at)}, to ${to.map(oneLine).join(", ")}: ${inQuotes(subject)}`,
 	);
 }
 
 function lately(turn: ThreadTurnRead): string[] {
 	return turn.lately.map((word) =>
 		word.from.kind === "thread" && word.from.number === turn.thread.number
-			? `- You, ${threadTime(word.at)}: ${indented(word.says)}`
+			? `- You, ${threadTime(word.at)}: ${under(word.says, "| ")}`
 			: `- ${threadWordLine(word, turn.handIns)}`,
 	);
 }

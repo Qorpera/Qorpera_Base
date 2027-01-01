@@ -19,6 +19,7 @@ import {
 	type CloudToolContent,
 	type CloudToolContext,
 	CloudToolRefusal,
+	redactCloudWebhookSecrets,
 } from "./cloud-native-tool-boundary.ts";
 import type { CloudThreadCalls, ThreadTurnRead } from "./cloud-thread-calls.ts";
 
@@ -152,7 +153,9 @@ export function createThreadTools(options: {
 			}
 			const remark = report ? pageRemark(report) : "";
 			const room = THREAD_LIMITS.summaryChars - (remark ? remark.length + 2 : 0);
-			const summary = [(input.summary as string).slice(0, Math.max(0, room)), remark].filter(Boolean).join("\n\n");
+			const summary = [redactCloudWebhookSecrets(input.summary as string).slice(0, Math.max(0, room)), remark]
+				.filter(Boolean)
+				.join("\n\n");
 			const answer = taken(
 				await calls.handsIn(
 					{
@@ -225,15 +228,15 @@ export function createThreadTools(options: {
 				throw new CloudToolRefusal(
 					`You have written to other threads ${tells} times since you started. Leave it until next time.`,
 				);
-			const answer = taken(
-				await calls.tells(
-					keyOf("tell", round, input.number as number, input.says as string),
-					input.number as number,
-					input.says as string,
-					context.signal,
-				),
-			);
 			tells += 1;
+			const given = await calls.tells(
+				keyOf("tell", round, input.number as number, input.says as string),
+				input.number as number,
+				input.says as string,
+				context.signal,
+			);
+			if ("refused" in given) tells -= 1;
+			const answer = taken(given);
 			return said(`"${answer.told}" reads it at its next step.`);
 		},
 	});

@@ -472,6 +472,31 @@ describe("a round that does not end by itself", () => {
 		expect(f.database.left).toBeUndefined();
 	});
 
+	it("runs on a key that lasts a year, which is a plan, and renews nothing for it", async () => {
+		let opened = 0;
+		const yearKey = `sk-ant-oat01-${"m".repeat(60)}`;
+		const f = await threadTurnFixture({
+			refreshMs: 5,
+			open: async () => {
+				opened += 1;
+				return { claudeLoginId: "22222222-2222-4222-8222-222222222222", version: 1, yearKey };
+			},
+			claude: [
+				async (claude) => {
+					await claude.runs("Works a while", 60);
+					return "Done.";
+				},
+			],
+		});
+		const { error, left } = await f.run();
+		expect(error).toBeUndefined();
+		expect(f.claudes[0]?.options.login).toEqual({ token: yearKey, folder: expect.any(String) });
+		expect(f.loginFiles).toEqual([]);
+		expect(opened).toBe(1);
+		expect(JSON.stringify(f.database.given)).not.toContain(yearKey);
+		expect(left).toEqual([]);
+	});
+
 	it("runs on a plan only, never on a key", async () => {
 		const f = await threadTurnFixture({
 			open: async () => ({
@@ -608,6 +633,44 @@ describe("handing in", () => {
 		expect(answers[0]).toContain("thing is one of: website");
 		expect(answers[1]).toContain("whole commit");
 		expect(f.database.given.qorpera_thread_hands_in).toBeUndefined();
+	});
+});
+
+describe("a key that Claude saw", () => {
+	it("is masked in everything people and other threads read", async () => {
+		const secret = `sk-ant-api03-${"A1b2C3d4".repeat(12)}`;
+		const says = `It works with ${secret} now.`;
+		const f = await threadTurnFixture({
+			claude: [
+				async (claude) => {
+					await claude.uses("hand_in", {
+						...siteHandIn,
+						title: says,
+						summary: says,
+						trueNow: says.slice(0, 150),
+						tryIt: says,
+					});
+					await claude.uses("ask_member", { question: says, answers: ["Yes", "No"] });
+					await claude.uses("tell_thread", { number: 2, says });
+					await claude.uses("found_false", { says, part: says, saw: says, repeat: says });
+					await claude.uses("my_goal", { movedWhen: says });
+					return says;
+				},
+			],
+		});
+		expect((await f.run()).error).toBeUndefined();
+		for (const name of ["hands_in", "asks", "tells", "found_false", "leaves", "says"]) {
+			const given = JSON.stringify(f.database.given[`qorpera_thread_${name}`]);
+			expect(given, name).toContain("It works with");
+			expect(given, name).not.toContain("A1b2C3d4A1b2");
+		}
+		expect(JSON.stringify(f.coding.submission)).not.toContain("A1b2C3d4A1b2");
+		const cut = await threadTurnFixture({ claude: [async () => `${"It works. ".repeat(57)}${secret}`] });
+		expect((await cut.run()).error).toBeUndefined();
+		expect(cut.database.left?.left).not.toContain("sk-ant-api03-A1");
+		expect(f.database.given.qorpera_thread_hands_in?.[0]).toMatchObject({
+			p_hand_in: { headSha: siteHandIn.commit },
+		});
 	});
 });
 

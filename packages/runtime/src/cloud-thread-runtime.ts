@@ -62,6 +62,7 @@ import {
 	CloudNativeToolBoundary,
 	type CloudToolContext,
 	cloudToolJsonText,
+	redactCloudWebhookSecrets,
 } from "./cloud-native-tool-boundary.ts";
 import { CloudNativeToolOperations } from "./cloud-native-tool-operations.ts";
 import { NATIVE_AUTHORITY_LEASE_SECONDS } from "./cloud-runner-broker.ts";
@@ -479,10 +480,12 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 		};
 		try {
 			const login = await this.#openLogin(logins, loginFolder, turnSignal);
-			const refresher = new ClaudeWorkerLoginRefresher(logins, loginFolder, login, claudeConversationLoginFile);
-			every(host.refreshMs ?? 60_000, async () => {
-				if (!refresher.ended) await refresher.refresh(turnSignal);
-			});
+			if ("files" in login) {
+				const refresher = new ClaudeWorkerLoginRefresher(logins, loginFolder, login, claudeConversationLoginFile);
+				every(host.refreshMs ?? 60_000, async () => {
+					if (!refresher.ended) await refresher.refresh(turnSignal);
+				});
+			}
 			scratchRoot = await mkdtemp(claudeWorkerScratchPrefix(input.identityRoot));
 			bridge = new CloudClaudeMcpBridge({
 				boundary: input.boundary,
@@ -511,7 +514,7 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 			await mkdir(boxRoot, { mode: 0o700 });
 			box = await host.launch({
 				scratchRoot: boxRoot,
-				login: { folder: loginFolder },
+				login: "yearKey" in login ? { token: login.yearKey, folder: loginFolder } : { folder: loginFolder },
 				channel,
 				sessionId: scope.requestId,
 				machineId: scope.vmId,
@@ -607,6 +610,10 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 			throw opened.refused === "SIGNED_OUT"
 				? failed("CODING_CLAUDE_SIGNED_OUT", "authority_unavailable", "sign_in_refused")
 				: failed("CODING_CLAUDE_NOT_OPEN", "authority_unavailable");
+		if ("yearKey" in opened) {
+			await mkdir(folder, { mode: 0o700 });
+			return opened;
+		}
 		if (!("files" in opened)) throw failed("THREAD_NEEDS_A_PLAN", "authority_unavailable");
 		try {
 			await mkdir(folder, { mode: 0o700 });
@@ -691,7 +698,7 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 				totals.toolCalls += stats.toolCalls;
 				totals.subagentCalls += stats.subagentCalls;
 				context.observability?.telemetry.update({ ...totals, model });
-				left = threadLeft(stream.result.text, THREAD_LIMITS.leftChars) || left;
+				left = threadLeft(redactCloudWebhookSecrets(stream.result.text), THREAD_LIMITS.leftChars) || left;
 				void ears.lastLook();
 			}
 		} finally {
