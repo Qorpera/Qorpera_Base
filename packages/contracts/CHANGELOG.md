@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- What waiting work does not go together with (`surfaces.ts`, migration `20261001522000`): `SurfaceSessionClash` and `clashes` on `SurfaceSession`, `SurfaceWorkLeftOut` and `leftOut` on a preview's `kept` frame. Both fields are absent when the server does not send them.
 - `SurfaceSummary.autoPublishFixed` (`surfaces.ts`, migration `20261001007000_yes_is_decided_once.sql`): what a member approves on this Interface is always published, so `autoPublish` is true and there is nothing to switch.
 - Surface preview responses can identify the connected repository, working commit and last reported production deployment. The response includes private build references. The client requests short-lived access separately.
 - External host and publish target on surfaces (`surfaces.ts`, migration `20260930965000_external_host_cloudflare_proxy_and_site_access.sql`): `SURFACE_EXTERNAL_HOST_PROVIDERS`, `SURFACE_PUBLISH_TARGETS` (`qorpera_edge`, `github_pr`, `github_push`), `isSurfaceExternalHostUrl`, and `externalHostUrl`, `externalHostProvider` and `publishTarget` on `SurfaceSummary`. `rpc-catalog.generated.ts` adds `qorpera_set_company_site_access`, `qorpera_set_surface_external_host`, `qorpera_surface_external_host_url_valid` and `p_proxied` on `qorpera_add_company_site_domain`. Ported from #2600.
