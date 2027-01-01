@@ -673,6 +673,7 @@ describe("the company's page", () => {
 					thing({ state: "live", at: back(20), decided: { how: "yes", byUserId: userA.id, at: back(25) } }),
 					thing({ id: id(820), slug: "older", state: "live", at: back(90) }),
 					thing({ id: id(821), slug: "empty", state: "live", at: null }),
+					thing({ id: id(822), slug: "draft", state: "draft", at: back(5) }),
 				],
 			}),
 		);

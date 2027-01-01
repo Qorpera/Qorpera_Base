@@ -745,7 +745,9 @@ export class CompanyHome {
 		const maker = threadsOf(this.#company)?.state.view?.threads.find((item) => item.threadId === thing.threadId);
 		const line = thingLine(thing, now, mayDecide, maker?.name);
 		const decided =
-			thing.kind !== "mail" && thing.at ? decidedWords(thing.decided, companyNames(this.#company), now) : "";
+			(thing.decided || ["live", "elsewhere"].includes(thing.state)) && thing.kind !== "mail" && thing.at
+				? decidedWords(thing.decided, companyNames(this.#company), now)
+				: "";
 		const known = surfacesOf(this.#company);
 		const title =
 			thing.kind === "interface" && known

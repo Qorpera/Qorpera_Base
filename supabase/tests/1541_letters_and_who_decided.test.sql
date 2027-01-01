@@ -56,8 +56,12 @@ begin
 	v := pg_temp.cis_member(pg_temp.cis_dana(), format('select public.qorpera_read_thing_history(%L)', pg_temp.tb_shop()));
 	perform pg_temp.base_assert(v #>> '{pieces,1,gone,byUserId}' = pg_temp.cis_dana()::text and v #> '{pieces,1,liveAt}' = v_piece -> 'liveAt' and v #> '{pieces,0,gone}' = 'null' and (v ->> 'publishedAt')::timestamptz >= (v #>> '{pieces,1,gone,at}')::timestamptz - interval '1 second',
 		'2: taken back, it keeps the time it went live, and the page its own: ' || v::text);
+	set local session_replication_role = replica;
+	update public.qorpera_surface_changes set published_at = (select change.published_at - interval '1 hour' from public.qorpera_surface_changes as change where change.id = v_change.id) where id = v_bare;
+	set local session_replication_role = origin;
+	create or replace function public.qorpera_site_seen_outside(p_site_id uuid) returns boolean language sql stable security definer set search_path = '' as 'select true';
 	v := (select item.value from jsonb_array_elements(public.qorpera_company_made(pg_temp.clp_company(), clock_timestamp())) as item(value) where item.value ->> 'id' = pg_temp.tb_shop()::text);
-	perform pg_temp.base_assert((v ->> 'at')::timestamptz = (select change.published_at from public.qorpera_surface_changes as change where change.id = v_bare) or v ->> 'state' <> 'live', '2: a thing has been live since its newest piece that still is: ' || v::text);
+	perform pg_temp.base_assert((v ->> 'at')::timestamptz = (select change.published_at from public.qorpera_surface_changes as change where change.id = v_bare) and v ->> 'state' = 'live', '2: a thing has been live since its newest piece that still is, and not since one that is gone: ' || v::text);
 	perform pg_temp.base_assert(v -> 'decided' = (select public.qorpera_change_decided(change) from public.qorpera_surface_changes as change where change.id = v_bare) and v #>> '{decided,how}' is not null, '2: and its card says who decided that one: ' || v::text);
 	set local session_replication_role = replica;
 	update public.qorpera_surface_changes set published_at = null where id = v_bare;
@@ -146,6 +150,11 @@ begin
 	v := pg_temp.lw_letters(); v_day := public.qorpera_read_company_sessions(pg_temp.clp_company());
 	perform pg_temp.base_assert(v #>> '{letters,0,letterId}' = v_waits::text and v #>> '{letters,0,why,kind}' = 'first_letter' and (v #>> '{letters,0,mayCorrect}')::boolean and v #>> '{letters,0,answerIn}' is not null, '6: what waits comes first and says why it asks: ' || (v #>> '{letters,0}'));
 	perform pg_temp.base_assert((select count(*) = 1 from jsonb_array_elements(v_day -> 'needs') as need(value) where need.value ->> 'kind' = 'letter' and need.value ->> 'sessionId' = v_waits::text) and v_day #>> '{day,mailsWait}' = '1', '6: and stands among what needs her: ' || (v_day ->> 'needs'));
+	set local session_replication_role = replica;
+	update public.qorpera_action_reviews set created_at = clock_timestamp() - interval '3 days' where id = v_waits;
+	set local session_replication_role = origin;
+	perform pg_temp.base_assert(pg_temp.lw_letters() #>> '{letters,0,letterId}' = v_waits::text, '6: also when it has waited longer than the others');
+	perform pg_temp.lw_as(pg_temp.cis_dana());
 	v_sent := pg_temp.tr_dana(format('select public.qorpera_send_letter_corrected(%L, %L, %L, %L)', v_waits, v_send, 'Your bike', E'Dear you,\nWe come on Thursday.'));
 	perform pg_temp.tr_committed();
 	perform pg_temp.base_assert(pg_temp.tr_dana(format('select public.qorpera_send_letter_corrected(%L, %L, %L, %L)', v_waits, v_send, 'Your bike', 'Again')) = v_sent, '7: pressed again it is the same letter');
