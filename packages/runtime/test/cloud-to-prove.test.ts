@@ -1,6 +1,7 @@
 import type { JsonValue } from "@qorpera/contracts";
 import { describe, expect, it, vi } from "vitest";
 import { cloudActionEffect } from "../src/cloud-action-review.ts";
+import { CloudControlRpcRefused } from "../src/cloud-control-errors.ts";
 import { withFoundFalse } from "../src/cloud-found-false.ts";
 import type { CloudNativeTool, CloudToolContext } from "../src/cloud-native-tool-boundary.ts";
 import { cloudRuntimeHireBehavior } from "../src/cloud-runtime-hire-overlays.ts";
@@ -220,6 +221,17 @@ describe("what must be true", () => {
 		const ordinary = createCodingReportProgressTool("s", { reportProgress });
 		expect(JSON.stringify(ordinary.inputSchema)).not.toContain("untried");
 		expect(() => ordinary.parseArguments({ checksSummary: report })).toThrow();
+	});
+
+	it("hears from the database why a key excuses nothing", async () => {
+		const says = "MAP_KEY is no secret of this app, so its absence hides nothing. Try that part, or say what you saw";
+		const reportProgress = vi.fn(async () => {
+			throw new CloudControlRpcRefused("22023", says);
+		});
+		const tool = createCodingReportProgressTool("s", { reportProgress }, [], ["MAP_KEY"]);
+		const untried = [{ part: "the map", needs: "MAP_KEY" }];
+		const report = tool.parseArguments({ checksSummary: { status: "skipped", summary: "The rest works.", untried } });
+		await expect(tool.execute(report, {} as never)).rejects.toThrow(says);
 	});
 
 	it("asks a website with a mailbox for a form that sends, and for a sentence that stops before it", () => {

@@ -326,6 +326,7 @@ export interface ThreadHandInBrief {
 	readonly title: string;
 	readonly says: string;
 	readonly lastWord: string | null;
+	readonly previewWithout?: readonly string[];
 }
 
 export interface ThreadOther {

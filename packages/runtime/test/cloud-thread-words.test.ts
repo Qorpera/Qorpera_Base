@@ -268,6 +268,24 @@ describe("what a thread reads", () => {
 		}
 	});
 
+	it("says on a hand-in which secrets its preview runs without", () => {
+		const [first, ...rest] = tenthRound.handIns.filter(({ state }) => state === "waiting");
+		const line = (previewWithout?: string[]) =>
+			threadPrompt(
+				{ ...tenthRound, handIns: [{ ...first!, ...(previewWithout ? { previewWithout } : {}) }, ...rest] },
+				true,
+			)
+				.split("\n")
+				.find((each) => each.startsWith(`- "${first!.title}"`))!;
+		expect(line(["MAP_KEY", "STRIPE_KEY"])).toBe(
+			`${line()} Its preview runs without these secrets, which are not released for agents: MAP_KEY, STRIPE_KEY. What needs one does not work there, and that is no fault in your work.`,
+		);
+		expect(line([])).toBe(line());
+		const many = Array.from({ length: 200 }, (_, at) => `A_LONG_NAME_OF_A_SECRET_${at}`);
+		expect(line(many).length).toBeLessThan(line().length + 520);
+		expect(line(many)).toContain("(and more)");
+	});
+
 	it("is never empty", () => {
 		for (const reason of THREAD_ROUND_REASONS) {
 			const quiet: ThreadTurn = {

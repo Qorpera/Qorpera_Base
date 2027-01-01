@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- A thread reads beside each open hand-in which secrets its preview runs without, because nobody has released them for agents (`previewWithout`; `cloud-thread-calls.ts`, `cloud-thread-words.ts`).
 - The stranger who tries a hand-in knows that it starts the work without the company's keys, and that a missing key is no fault of the work (`cloud-to-prove.ts`). For the hand-in of a thread it may leave out a part that only a key of that thing kept from it (`untried`, status `skipped`), when everything else works. Work of ordinary sessions is `failed` in that case, as before.
 - A thread puts before the people here what one of them has to do for somebody outside (`agreement`; `cloud-thread-tools.ts`, `cloud-thread-words.ts`, migration `20261001530000_agreements.sql`). It offers and does not promise until the agreement says it may, and the review of its letters is told the same. It has the tool as soon as the database knows agreements. It may write letters, with `send_mail` alone, when it has the tool and the platform tells people here of an agreement by mail.
 - A thread writes no letters until it can tell a person what it agreed for them (`cloud-thread-tools.ts`, `threadWritesOutside`). It hears so in its prompt, and writes the letter out for a person to send. Both end by themselves with the tool for agreements.
