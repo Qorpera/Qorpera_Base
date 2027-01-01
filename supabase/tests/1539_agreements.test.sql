@@ -46,15 +46,16 @@ end $$;
 set local session_replication_role = replica;
 update public.qorpera_profile_members set role = 'viewer' where profile_id = pg_temp.clp_company() and user_id not in (pg_temp.cis_dana(), pg_temp.ag_ida(), pg_temp.ag_olga());
 set local session_replication_role = origin;
+create function pg_temp.ag_mails() returns void language sql as $$ create or replace function public.qorpera_agreement_mails_on() returns boolean language sql stable security definer set search_path = '' as 'select true' $$;
 savepoint ag_ready;
 
 do $$
 declare v_binding jsonb := pg_temp.tr_starts(); v jsonb; v_turn jsonb; v_entry jsonb;
 begin
 	v_turn := pg_temp.tr_calls(v_binding, 'qorpera_thread_turn');
-	perform pg_temp.base_assert(v_turn -> 'mayPromise' = 'false' and v_turn -> 'agreements' = '[]' and v_turn -> 'people' = '["Dana","Ida","Olga"]', '1: a thread knows who can do something here, and that it may promise nothing yet: ' || (v_turn -> 'people')::text);
+	perform pg_temp.base_assert(v_turn -> 'mails' = 'false' and v_turn -> 'agreements' = '[]' and v_turn -> 'people' = '["Dana","Ida","Olga"]', '1: a thread knows who can do something here, and whether they are told by mail: ' || (v_turn -> 'people')::text);
 	v := pg_temp.ag_makes(v_binding, 'a');
-	perform pg_temp.base_assert(v @> '{"agreement":1,"version":1,"mayPromise":false}' and v ->> 'says' like 'Promise nothing yet%come back to them%', '1: while no mail goes out it may offer and not promise: ' || v::text);
+	perform pg_temp.base_assert(v @> '{"agreement":1,"version":1,"mayPromise":false}' and v ->> 'says' like 'Promise nothing yet: nobody here has said that they do it.%ask whoever does it here and come back to them%', '1: it may offer and not promise: ' || v::text);
 	perform pg_temp.base_assert(pg_temp.ag_makes(v_binding, 'a') = v and pg_temp.ag_makes(v_binding, 'b') = v and (select count(*) = 1 from public.qorpera_agreements), '1: said twice, under the same key or another, it is one');
 	v_turn := pg_temp.tr_calls(v_binding, 'qorpera_thread_turn');
 	perform pg_temp.base_assert(v_turn -> 'agreements' @> jsonb_build_array(jsonb_build_object('agreement', 1, 'what', 'Look at the kitchen.', 'where', 'Main Street 4', 'day', pg_temp.ag_day(5), 'time', '10:00', 'zone', 'Europe/Copenhagen', 'state', 'waits', 'for', null, 'takenBy', null,
@@ -75,15 +76,12 @@ begin
 	perform pg_temp.ag_rests();
 	perform pg_temp.base_assert(pg_temp.ag_answers(pg_temp.ag_ida(), 'seen') @> '{"state":"taken","needsYou":false,"takenBy":{"name":"Ida","you":true},"mayAnswer":["cannot","done","fell_through"]}', '3: the first to take it has it: ' || pg_temp.ag_sees(pg_temp.ag_ida())::text);
 	perform pg_temp.base_assert(pg_temp.ag_needs() = 'Dana 0, Ida 0, Rita 0, Olga 0' and pg_temp.ag_refused(pg_temp.cis_dana(), 'seen') like '55000%Ida has taken it already%', '3: and nobody is asked any more: ' || pg_temp.ag_needs() || pg_temp.ag_refused(pg_temp.cis_dana(), 'seen'));
-	perform pg_temp.base_assert(pg_temp.ag_woken(), '3: what was only offered goes back to the agent, for Kim waits to hear it');
-	v_binding := pg_temp.tr_starts();
-	v_turn := pg_temp.tr_calls(v_binding, 'qorpera_thread_turn');
-	perform pg_temp.base_assert(v_turn #>> '{words,0,says}' like 'I have seen agreement 1 and do it: Look at the kitchen,%' and v_turn #>> '{words,0,from,name}' = 'Ida' and v_turn -> 'agreements' @> '[{"state":"taken","takenBy":"Ida","mayPromise":true,"lastWord":{"kind":"seen","by":"Ida"}}]', '3: which may promise it now: '
-		|| (v_turn -> 'words')::text || (v_turn -> 'agreements')::text);
+	perform pg_temp.base_assert(not pg_temp.ag_woken() and public.qorpera_thread_agreements(pg_temp.tr_thread(), clock_timestamp()) @> '[{"state":"taken","takenBy":"Ida","mayPromise":false,"lastWord":{"kind":"seen","by":"Ida"}}]', '3: while nobody here is reminded by mail it stays an offer, and there is nothing to tell outside');
+	perform pg_temp.ag_mails();
+	perform pg_temp.base_assert(public.qorpera_thread_agreements(pg_temp.tr_thread(), clock_timestamp()) @> '[{"mayPromise":true}]', '3: once they are, what somebody has taken may be promised');
 end $$;
 rollback to savepoint ag_ready;
 
-create or replace function pg_temp.ag_mails() returns void language sql as $$ create or replace function public.qorpera_agreement_mails_on() returns boolean language sql stable security definer set search_path = '' as 'select true' $$;
 savepoint ag_mails_off;
 do $$
 declare v_binding jsonb; v jsonb;
@@ -91,22 +89,32 @@ begin
 	perform pg_temp.ag_mails();
 	v_binding := pg_temp.tr_starts();
 	v := pg_temp.ag_makes(v_binding, 'a', '{"for":"ida"}');
-	perform pg_temp.base_assert(v @> '{"mayPromise":true}' and v ->> 'says' = 'You may say that it stands. Ida is told.', '4: once mails go out it may promise: ' || v::text);
+	perform pg_temp.base_assert(v @> '{"mayPromise":false}' and v ->> 'says' like '%nobody here has said that they do it.%you will ask Ida and come back%', '4: a mail alone lets nobody promise what no one here has taken: ' || v::text);
 	perform pg_temp.base_assert(pg_temp.ag_needs() = 'Dana 0, Ida 1, Rita 0, Olga 0' and pg_temp.ag_sees() @> '{"for":"Ida","waitsFor":"Ida","needsYou":false,"mayAnswer":[]}' and pg_temp.ag_refused(pg_temp.cis_dana(), 'seen') like '42501%', '4: what is for one member waits for that one: '
 		|| pg_temp.ag_needs() || pg_temp.ag_refused(pg_temp.cis_dana(), 'seen'));
 	perform pg_temp.tr_over(v_binding);
 	perform pg_temp.ag_rests();
 	perform pg_temp.ag_answers(pg_temp.ag_ida(), 'seen');
-	perform pg_temp.base_assert(not pg_temp.ag_woken(), '4: seen wakes nobody');
+	perform pg_temp.base_assert(pg_temp.ag_woken(), '4: taken and with a mail it stands, and the agent goes back to Kim, who waits to hear it');
+	v_binding := pg_temp.tr_starts();
+	v := pg_temp.tr_calls(v_binding, 'qorpera_thread_turn');
+	perform pg_temp.base_assert(v -> 'mails' = 'true' and v #>> '{words,0,says}' like 'I have seen agreement 1 and do it: Look at the kitchen,%' and v #>> '{words,0,from,name}' = 'Ida' and v -> 'agreements' @> '[{"state":"taken","takenBy":"Ida","mayPromise":true}]', '4: with that word, and may promise it: ' || (v -> 'words')::text || (v -> 'agreements')::text);
+	v := pg_temp.ag_makes(v_binding, 'b', '{"agreement":1,"for":"Ida","time":"14:30"}');
+	perform pg_temp.base_assert(v -> 'mayPromise' = 'false' and pg_temp.ag_answers(pg_temp.ag_ida(), 'seen') ->> 'state' = 'taken' and pg_temp.ag_makes(v_binding, 'c', '{"agreement":1,"for":"Ida","time":"14:30"}') @> '{"mayPromise":true,"says":"Ida has seen it and does it. You may promise it."}', '4: moved, it is an offer until Ida has seen the new time: ' || v::text);
+	perform pg_temp.tr_over(v_binding);
+	perform pg_temp.ag_rests();
 	v := pg_temp.ag_answers(pg_temp.ag_ida(), 'cannot', 'My car is broken.');
-	perform pg_temp.base_assert(v @> '{"state":"cannot","takenBy":null,"needsYou":false}' and v -> 'happened' @> '[{"kind":"cannot","by":"Ida","says":"My car is broken."}]' and pg_temp.ag_needs() = 'Dana 1, Ida 0, Rita 0, Olga 1', '5: who can''t after all says so, and everybody else is asked: ' || v::text || pg_temp.ag_needs());
+	perform pg_temp.base_assert(v @> '{"state":"cannot","takenBy":null,"needsYou":false}' and v -> 'happened' @> '[{"kind":"cannot","by":"Ida","says":"My car is broken."}]' and public.qorpera_thread_agreements(pg_temp.tr_thread(), clock_timestamp()) @> '[{"state":"cannot","mayPromise":false}]' and pg_temp.ag_needs() = 'Dana 1, Ida 0, Rita 0, Olga 1', '5: who can''t after all says so, and everybody else is asked: ' || v::text || pg_temp.ag_needs());
 	perform pg_temp.base_assert(pg_temp.ag_woken(), '5: and the thread is woken at once');
 	v_binding := pg_temp.tr_starts();
 	v := pg_temp.tr_calls(v_binding, 'qorpera_thread_turn');
-	perform pg_temp.base_assert(v #>> '{words,1,says}' like 'I can''t do agreement 1: Look at the kitchen,%with Kim. My car is broken.' and v #>> '{round,reason}' = 'words', '5: with the word: ' || (v -> 'words')::text);
+	perform pg_temp.base_assert((v #> '{words,-1}') ->> 'says' like 'I can''t do agreement 1: Look at the kitchen,%with Kim. My car is broken.' and v #>> '{round,reason}' = 'words', '5: with the word: ' || (v -> 'words')::text);
 	perform pg_temp.tr_over(v_binding);
 	perform pg_temp.ag_rests();
 	perform pg_temp.ag_answers(pg_temp.ag_olga(), 'seen');
+	perform pg_temp.base_assert(pg_temp.ag_woken() and public.qorpera_thread_agreements(pg_temp.tr_thread(), clock_timestamp()) @> '[{"takenBy":"Olga","mayPromise":true}]', '5: whoever takes it instead counts as well');
+	perform pg_temp.tr_over(pg_temp.tr_starts());
+	perform pg_temp.ag_rests();
 	perform pg_temp.ag_answers(pg_temp.ag_olga(), 'done');
 	perform pg_temp.base_assert(not pg_temp.ag_woken() and pg_temp.ag_reads() -> 'standing' = '[]' and pg_temp.ag_reads() #>> '{past,0,state}' = 'done' and pg_temp.ag_refused(pg_temp.ag_olga(), 'fell_through') like '55000%over%', '6: done is said afterwards and wakes nobody: ' || (pg_temp.ag_reads() -> 'past')::text);
 end $$;
@@ -118,7 +126,7 @@ begin
 	perform pg_temp.ag_makes(v_binding, 'a');
 	perform pg_temp.ag_answers(pg_temp.ag_ida(), 'seen');
 	v := pg_temp.ag_makes(v_binding, 'b', '{"agreement":1,"time":"10:00","said":[{"by":"Kim","says":"Yes."},{"by":"Booking","says":"See you."}]}');
-	perform pg_temp.base_assert(v @> '{"version":1,"mayPromise":true,"says":"Ida has seen it and does it."}' and pg_temp.ag_sees(pg_temp.ag_ida()) ->> 'state' = 'taken', '7: another line under it is no other agreement: ' || v::text);
+	perform pg_temp.base_assert(v @> '{"version":1,"mayPromise":false,"says":"Ida has seen it and means to do it, but nobody here is reminded by mail yet. Promise nothing."}' and pg_temp.ag_sees(pg_temp.ag_ida()) ->> 'state' = 'taken', '7: another line under it is no other agreement: ' || v::text);
 	v := pg_temp.ag_makes(v_binding, 'c', '{"agreement":1,"time":"14:30"}');
 	v_shown := pg_temp.ag_sees(pg_temp.ag_ida());
 	perform pg_temp.base_assert(v @> '{"version":2,"mayPromise":false}' and v_shown @> '{"state":"moved","time":"14:30","before":{"time":"10:00","where":"Main Street 4"},"needsYou":true,"waitsFor":"Ida","mayAnswer":["seen","cannot","done","fell_through"]}', '7: moved, whoever took it sees old and new and is asked again: ' || v_shown::text);
@@ -225,14 +233,34 @@ rollback to savepoint ag_ready;
 do $$
 declare v_binding jsonb := pg_temp.tr_starts(); v jsonb;
 begin
+	perform pg_temp.ag_mails();
 	perform pg_temp.ag_makes(v_binding, 'a');
 	perform pg_temp.ag_answers(pg_temp.ag_ida(), 'seen');
+	perform pg_temp.tr_calls(v_binding, 'qorpera_thread_words', jsonb_build_object('p_heard_to', (pg_temp.tr_thread()).last_seq));
+	perform pg_temp.tr_over(v_binding);
+	perform pg_temp.ag_rests();
 	perform pg_temp.cis_member(pg_temp.ag_ida(), format('select public.qorpera_leave_hosted_profile(%L)', pg_temp.clp_company()));
 	perform pg_temp.tr_committed();
-	perform pg_temp.ag_at('3 days');
-	perform pg_temp.base_assert(pg_temp.ag_sees() @> '{"state":"waits","takenBy":null,"needsYou":true}' and pg_temp.ag_sees() -> 'happened' @> '[{"kind":"left","by":"Ida"}]', '14: when who took it leaves the company, it waits for somebody again: ' || pg_temp.ag_sees()::text);
-	v := pg_temp.tr_calls(v_binding, 'qorpera_thread_words', jsonb_build_object('p_heard_to', (pg_temp.tr_thread()).heard_to)) -> 'words';
-	perform pg_temp.base_assert(v @> '[{"from":{"kind":"platform"}}]' and v::text like '%Ida, who had taken agreement 1, is not here any more%', '14: and the thread hears it: ' || v::text);
+	perform pg_temp.base_assert(public.qorpera_thread_agreements(pg_temp.tr_thread(), clock_timestamp()) @> '[{"mayPromise":false}]', '14: nobody may promise what somebody does who is not here any more');
+	perform pg_temp.base_assert(pg_temp.ag_woken(), '14: when who took it leaves the company the thread is woken at once, for it may have promised it');
+	perform pg_temp.base_assert(pg_temp.ag_sees() @> '{"state":"waits","takenBy":null,"needsYou":true}' and pg_temp.ag_sees() -> 'happened' @> '[{"kind":"left","by":"Ida"}]', '14: and it waits for somebody again: ' || pg_temp.ag_sees()::text);
+	v_binding := pg_temp.tr_starts();
+	v := pg_temp.tr_calls(v_binding, 'qorpera_thread_turn');
+	perform pg_temp.base_assert(v -> 'words' @> '[{"from":{"kind":"platform"}}]' and v::text like '%Ida, who had taken agreement 1, is not here any more, so it is only an offer again%', '14: with the reason: ' || (v -> 'words')::text);
+end $$;
+rollback to savepoint ag_ready;
+do $$
+declare v_binding jsonb := pg_temp.tr_starts();
+begin
+	perform pg_temp.ag_makes(v_binding, 'a');
+	perform pg_temp.ag_answers(pg_temp.ag_ida(), 'seen');
+	perform pg_temp.tr_over(v_binding);
+	perform public.qorpera_thread_goes_back((pg_temp.tr_thread()).id, 'Three rounds moved nothing.', true, clock_timestamp());
+	update public.qorpera_surface_automations set enabled = true, status = 'idle', next_run_at = clock_timestamp() + interval '20 hours' where profile_id = pg_temp.clp_company() and key = 'cofounder-pulse';
+	update public.qorpera_profile_members set role = 'viewer' where user_id = pg_temp.ag_ida();
+	perform public.qorpera_agreements_pass(clock_timestamp());
+	perform pg_temp.base_assert(public.qorpera_agreements_note(pg_temp.clp_company()) like '%Ida had taken it and is not here any more%' and (select next_run_at <= clock_timestamp() from public.qorpera_surface_automations where profile_id = pg_temp.clp_company() and key = 'cofounder-pulse'),
+		'14: where the thread hears only persons, the check-in hears it: ' || coalesce(public.qorpera_agreements_note(pg_temp.clp_company()), 'nothing'));
 end $$;
 rollback to savepoint ag_ready;
 

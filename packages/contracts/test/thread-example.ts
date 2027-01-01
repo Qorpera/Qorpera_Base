@@ -182,7 +182,7 @@ const turn: ThreadTurn = {
 		},
 	],
 	people: ["Dana", "Ida"],
-	mayPromise: false,
+	mails: false,
 	company: null,
 	standing: [
 		{
@@ -571,7 +571,7 @@ export const threadExample = {
 			agreementId: id(22),
 			version: 1,
 			mayPromise: false,
-			says: "Promise nothing yet: nobody here is told by mail, so it may not have been seen.",
+			says: "Promise nothing yet: nobody here has said that they do it. Write that you will ask whoever does it here and come back to them. You hear when somebody has taken it.",
 		},
 	},
 	qorpera_read_agreements: {

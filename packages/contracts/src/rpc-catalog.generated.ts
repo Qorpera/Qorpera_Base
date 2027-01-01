@@ -11,8 +11,8 @@ export interface RpcCatalogEntry {
 export const RPC_CATALOG_META = {
 	migrationCount: 1047,
 	lastMigration: "20261001530000_agreements.sql",
-	migrationsSha256: "bc1969185da04ff708832c460d248c8d5ac8ba1e899d22bae3ec582ac42fdb52",
-	rpcCount: 3702,
+	migrationsSha256: "2427458d7d175012b728df012d82e88c923754df4c82e00e75f3df53b4ac4b1a",
+	rpcCount: 3703,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -95,7 +95,7 @@ export const RPC_CATALOG = {
 	qorpera_agent_works_for_user: { overloads: [{ r: ["p_profile_id","p_staff_agent_id"], o: [] }], roles: [] },
 	qorpera_agreement_answer: { overloads: [{ r: ["p_agreement"], o: [] }], roles: [] },
 	qorpera_agreement_as: { overloads: [{ r: ["p_agreement"], o: [] }], roles: [] },
-	qorpera_agreement_asks_agent: { overloads: [{ r: ["p_agreement","p_at"], o: [] }], roles: [] },
+	qorpera_agreement_asks_agent: { overloads: [{ r: ["p_agreement","p_at"], o: ["p_by_person"] }], roles: [] },
 	qorpera_agreement_cannot: { overloads: [{ r: ["p_agreement","p_user_id"], o: [] }], roles: [] },
 	qorpera_agreement_happens: { overloads: [{ r: ["p_agreement","p_kind","p_user_id","p_name","p_says","p_seq"], o: [] }], roles: [] },
 	qorpera_agreement_is_past: { overloads: [{ r: ["p_agreement","p_at"], o: [] }], roles: [] },
@@ -105,6 +105,7 @@ export const RPC_CATALOG = {
 	qorpera_agreement_loud_at: { overloads: [{ r: ["p_agreement"], o: [] }], roles: [] },
 	qorpera_agreement_mails_on: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_agreement_may_end: { overloads: [{ r: ["p_agreement","p_user_id","p_at"], o: [] }], roles: [] },
+	qorpera_agreement_may_promise: { overloads: [{ r: ["p_agreement"], o: [] }], roles: [] },
 	qorpera_agreement_may_take: { overloads: [{ r: ["p_agreement","p_user_id","p_at"], o: [] }], roles: [] },
 	qorpera_agreement_names: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: [] },
 	qorpera_agreement_needs: { overloads: [{ r: ["p_agreement","p_user_id","p_at"], o: [] }], roles: [] },
