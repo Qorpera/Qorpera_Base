@@ -11,8 +11,8 @@ export interface RpcCatalogEntry {
 export const RPC_CATALOG_META = {
 	migrationCount: 1037,
 	lastMigration: "20261001516000_goals_always_at_work.sql",
-	migrationsSha256: "146b7df000e7483c24a4d5758944a47e53d21f7a238da2f54aca11c1525896e2",
-	rpcCount: 3494,
+	migrationsSha256: "b343ef72fa4ea5ffec091736de878b6fd2ca2a45803b84d97b5d84757cd43a9a",
+	rpcCount: 3497,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -1578,9 +1578,12 @@ export const RPC_CATALOG = {
 	qorpera_goal_ends: { overloads: [{ r: ["p_goal_id","p_why","p_at"], o: [] }], roles: [] },
 	qorpera_goal_insider: { overloads: [{ r: ["p_profile_id","p_address"], o: [] }], roles: [] },
 	qorpera_goal_moved: { overloads: [{ r: ["p_goal","p_from","p_to"], o: [] }], roles: [] },
+	qorpera_goal_rest: { overloads: [{ r: ["p_times"], o: [] }], roles: [] },
 	qorpera_goal_round_ends: { overloads: [{ r: ["p_round_id","p_at"], o: [] }], roles: [] },
 	qorpera_goal_round_starts: { overloads: [{ r: ["p_goal_id","p_binding_id","p_at"], o: [] }], roles: [] },
 	qorpera_goal_rounds_text: { overloads: [{ r: ["p_goal_id","p_newest"], o: [] }], roles: [] },
+	qorpera_goal_since: { overloads: [{ r: ["p_goal"], o: [] }], roles: [] },
+	qorpera_goal_stopped: { overloads: [{ r: ["p_goal_id","p_trouble","p_at","p_counts"], o: [] }], roles: [] },
 	qorpera_goal_turn: { overloads: [{ r: ["p_session"], o: [] }], roles: [] },
 	qorpera_goal_words_text: { overloads: [{ r: ["p_profile_id","p_to_goal"], o: ["p_since"] }], roles: [] },
 	qorpera_goals_change: { overloads: [{ r: ["p_run","p_request"], o: [] }], roles: [] },
