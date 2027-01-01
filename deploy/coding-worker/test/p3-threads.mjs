@@ -131,7 +131,8 @@ export function checksFile(thing, secrets, { asOf = thing } = {}) {
 const SHA = /^[0-9a-f]{40}$/;
 export async function commits(shell, { path, files, message }) {
 	const writes = Object.entries(files).map(([file, text]) => `mkdir -p "$(dirname ${file})" && printf %s ${Buffer.from(text).toString("base64")} | base64 -d > ${file} && git add ${file}`);
-	const said = await shell([`cd ${path}`, ...writes, `git commit -q -m '${message}'`, "git rev-parse HEAD"].join(" && "));
+	const words = Buffer.from(message).toString("base64");
+	const said = await shell([`cd ${path}`, ...writes, `printf %s ${words} | base64 -d | git commit -q -F -`, "git rev-parse HEAD"].join(" && "));
 	const head = said.out.trim().split("\n").at(-1);
 	if (said.code !== 0 || !SHA.test(head)) throw new Error(`the commit in ${path} failed: ${JSON.stringify(said)}`);
 	return head;

@@ -53,6 +53,7 @@ import {
 import * as database from "./p3-database.mjs";
 import * as order9 from "./p3-order9.mjs";
 import { postgrestError } from "./p3-postgrest-errors.mjs";
+import * as face from "./p3-interface.mjs";
 import * as threads from "./p3-threads.mjs";
 
 const [project, vm, imageFingerprint, packageDirectory, facts] = process.argv.slice(2);
@@ -176,14 +177,17 @@ if (thread) {
 	withhold(process.stdout, threads.formsOf(thread.secrets), thread.withheld);
 	withhold(process.stderr, threads.formsOf(thread.secrets), thread.withheld);
 }
+const interfaces = process.env.P3_INTERFACE === "1" ? { calls: [], expect: null } : null;
+if (interfaces && !node.codeHost) throw new Error("the Interface turns need phase B (P3_CODE_HOST=1)");
 const vault = custody ?? thread;
+const watched = thread ? { calls: thread.calls, names: threads.WATCHED } : interfaces ? { calls: interfaces.calls, names: face.WATCHED } : null;
 
 const db = await database.openDatabase();
 let executor;
 let stopping;
 let postgrest;
 try {
-	const ids = await database.seed(db, { vmPolicy, nasPolicy, machineIdSha256, repository: thread ? threads.HOME : repository });
+	const ids = await database.seed(db, { vmPolicy, nasPolicy, machineIdSha256, repository: thread ? threads.HOME : interfaces ? face.REPOSITORY : repository });
 	pass(`the test database has a company whose member's coding session may run on the node (${elapsed()})`);
 	const config = {
 		schema: "qorpera.coding-executor-service/v7", owner: ids.owner, supabaseUrl: "https://p3.invalid",
@@ -193,7 +197,7 @@ try {
 			watchdogHelperSha256: pin("cloud-coding-watchdog.mjs"), storageHelperSha256: pin("cloud-coding-storage-guest.mjs"),
 			uid: 1500, gid: 1500, resourceProfile: { maxLogBytes: 64 * 1024 ** 2 },
 		},
-		repositories: [{ repository: thread ? repository : ids.repository ?? repository, credential: "qorpera-coding-repository-p3" }],
+		repositories: [{ repository: thread || interfaces ? repository : ids.repository ?? repository, credential: "qorpera-coding-repository-p3" }],
 		// The folder model (5g-6a): the guest agent and the folder program the node holds, which the executor pushes into
 		// each machine; every session then takes the folder path. The control socket is the default one.
 		...(node.folder ? { folder: node.folder } : {}),
@@ -270,6 +274,7 @@ try {
 
 	try {
 		if (thread) await proveThreads(ids);
+		else if (interfaces) await proveInterface(ids);
 		else {
 		// --- Turn 1: a command that keeps printing ------------------------------------------------------------------------
 		const { workerId } = await database.dispatchCodingTask(db, ids, { instructions: "P3 proof: start a command that keeps printing." });
@@ -1102,6 +1107,92 @@ async function proveCustody({ ids, workerId, turn2, gateway2, head }) {
 	console.log("CUSTODY PROVEN");
 }
 
+async function proveInterface(ids) {
+	const { workerId } = await database.dispatchCodingTask(db, ids, { instructions: "P3 proof: a worker for an Interface." });
+	const first = await database.awaitIdentityTurn(db, ids, { workerId, sequence: 1, timeoutMs: 20 * 60000 });
+	const main = first.coding.baseSha;
+	await database.finishTurn(db, first, { operationKey: "p3-first", summary: "The repository stands.", headSha: main });
+	if ((await executor.turnSettled()) !== "completed") fail("the first turn did not complete");
+	const { surfaceId, sessionId } = await face.beginsInterface(db, ids, workerId);
+	pass(`the repository was started at ${main}, and its session belongs to an Interface session now (${elapsed()})`);
+
+	const path = `/company/code/${face.REPOSITORY.owner}/${face.REPOSITORY.name}/worktrees/${workerId}`;
+	const times = [];
+	const begin = async (sequence, text, own = sessionId) => {
+		const from = interfaces.calls.length;
+		await face.queuesTurn(db, { workerId, sessionId: own, text });
+		const turn = await database.awaitIdentityTurn(db, ids, { workerId, sequence, timeoutMs: 20 * 60000 });
+		const calls = (name) => interfaces.calls.slice(from).filter((call) => call.name === name);
+		const claimed = calls("qorpera_claim_coding_session").find((call) => call.body !== "null");
+		const claim = JSON.parse(claimed.body);
+		if (claim.surfaceSession?.sessionId !== own) fail(`turn ${sequence}'s claim carries another Interface session: ${claimed.body}`);
+		const begins = Math.round(calls("qorpera_begin_coding_turn").find((call) => call.status === 200).at - claimed.at);
+		const commit = (files, message) => threads.commits((command, cwd) => executor.shell(turn.scope, command, cwd), { path, files, message });
+		const finish = async (headSha, summary, status) => {
+			interfaces.expect = status === "failed" ? "failed" : null;
+			await database.finishTurn(db, turn, { operationKey: `p3-turn-${sequence}`, summary, headSha });
+			const settled = await executor.turnSettled();
+			if (settled !== status) fail(`turn ${sequence} settled ${settled}, not ${status}`);
+			const ended = calls("qorpera_describe_coding_turn").find((call) => JSON.parse(call.body)?.jobStatus === "completed");
+			const completed = calls("qorpera_complete_coding_turn").find((call) => call.status === 200);
+			times.push({ turn: sequence, begins, ends: Math.round(completed.at - ended.at) });
+			return { asked: completed.asked, ...(await face.standing(db, { workerId, sessionId: own })) };
+		};
+		return { turn, commit, finish, shell: (command) => executor.shell(turn.scope, command, path) };
+	};
+	const files = (...names) => Object.fromEntries(names.map((name) => [name, `${name}\n`]));
+
+	const two = await begin(2, "Say something new.");
+	const head2 = await two.commit(files("new.txt", "web/page.txt"), "The shop says something new");
+	const staged = await two.finish(head2, "It says something new.", "completed");
+	const [change] = staged.changes;
+	if (staged.changes.length !== 1 || change.status !== "staged" || change.parentSha !== main || change.headSha !== head2 || change.paths.join() !== "new.txt,web/page.txt" || staged.session !== "ready")
+		fail(`turn 2's work is not staged as it was committed: ${JSON.stringify(staged)}`);
+	pass(`turn 2, an Interface turn, is staged from ${main} to ${head2} with its two files, and its session is ready: ${JSON.stringify(staged.changes)} (${elapsed()})`);
+
+	const three = await begin(3, "Break the check.");
+	const gate = (run) => ({ ".qorpera/checks.json": JSON.stringify({ surfaceGate: "stage", site: { folder: "." }, checks: [{ name: "says-new", run }] }) });
+	const head3 = await three.commit(gate("echo the page says nothing new && exit 3"), "A check that fails");
+	const refused = await three.finish(head3, "This must not be staged.", "failed");
+	if (refused.changes.length !== 1 || refused.changes[0].headSha !== head2 || !/says-new/.test(refused.summary ?? "") || !/the page says nothing new/.test(refused.summary ?? ""))
+		fail(`a head the checks refuse did not come back in words: ${JSON.stringify(refused)}`);
+	pass(`turn 3's head, which its check refuses, is not staged and comes back in words: ${JSON.stringify(refused.summary)} (${elapsed()})`);
+
+	const four = await begin(4, "Be cut off.");
+	const head4 = await four.commit({ ...gate("true"), ...files("kept.txt") }, "Committed before the cut");
+	const half = await four.shell("echo half a thought > half.txt && sync && cat half.txt");
+	if (half.code !== 0) fail(`turn 4 could not write its file: ${JSON.stringify(half)}`);
+	const cutAt = performance.now();
+	lxc("exec", vm, "--", "systemctl", "kill", "--signal=SIGKILL", "p3-coding-executor");
+	await executor.ended;
+	await face.endsJob(db, four.turn);
+	executor = startExecutor();
+	await executor.ready;
+	let lapsed = await face.standing(db, { workerId, sessionId });
+	for (let waited = 0; lapsed.worker === "active" && waited < 10 * 60000; waited += 2000, lapsed = await face.standing(db, { workerId, sessionId }))
+		await new Promise((settle) => setTimeout(settle, 2000));
+	if (lapsed.worker !== "failed" || lapsed.changes[0].headSha !== head2) fail(`the cut turn did not end as failed: ${JSON.stringify(lapsed)}`);
+	pass(`turn 4's executor was killed in the middle and started again; ${Math.round((performance.now() - cutAt) / 1000)} s later the turn is over: ${JSON.stringify(lapsed.summary)}, the session ${lapsed.session} (${elapsed()})`);
+	const five = await begin(5, "Go on where it broke off.");
+	const there = await five.shell("git rev-parse HEAD && git status --porcelain && cat half.txt");
+	if (there.code !== 0 || !there.out.startsWith(head4) || !there.out.includes("?? half.txt") || !there.out.includes("half a thought")) fail(`the retry does not find the cut turn's work: ${JSON.stringify(there)}`);
+	const head5 = await five.commit(files("half.txt"), "What was half done");
+	const retried = await five.finish(head5, "It is whole now.", "completed");
+	const last = retried.changes.find((one) => one.headSha === head5);
+	if (last?.status !== "staged" || !["half.txt", "kept.txt"].every((name) => last.paths.includes(name)) || retried.session !== "ready") fail(`the retry's work is not staged: ${JSON.stringify(retried)}`);
+	pass(`turn 5, the retry, found the commit and the uncommitted file of the cut turn and is staged: ${JSON.stringify(retried.changes)} (${elapsed()})`);
+
+	const strangerId = await face.beginsStranger(db, ids, { workerId, surfaceId, sessionId });
+	const six = await begin(6, "Try it.", strangerId);
+	const read = await six.shell("git rev-parse HEAD && cat kept.txt half.txt && ls /company | head -5");
+	if (read.code !== 0 || !read.out.includes("half.txt")) fail(`the stranger cannot read what it tries: ${JSON.stringify(read)}`);
+	const tried = await six.finish(six.turn.coding.baseSha, "I saw it.", "completed");
+	if (tried.worker !== "succeeded" || tried.changes.length) fail(`the stranger's turn ended as ${JSON.stringify(tried)}`);
+	pass(`turn 6, a stranger's, read the work and stages nothing: ${JSON.stringify(tried)} (${elapsed()})`);
+	console.log(`TIMES ${JSON.stringify(times)}`);
+	console.log("INTERFACE PROVEN");
+}
+
 async function proveThreads(ids) {
 	const { workerId } = await database.dispatchCodingTask(db, ids, { instructions: "P3 proof: a thread's worker." });
 	const first = await database.awaitIdentityTurn(db, ids, { workerId, sequence: 1, timeoutMs: 20 * 60000 });
@@ -1451,7 +1542,7 @@ function startExecutor() {
 					const completed = JSON.parse(message.body ?? "{}");
 					custody.completions.push({ outcome: completed.p_outcome, summary: completed.p_summary });
 				}
-				if (thread && threads.WATCHED.has(name)) thread.calls.push({ name, at: performance.now(), status: answer.status, asked: JSON.parse(message.body ?? "{}"), body: answer.body });
+				if (watched?.names.has(name)) watched.calls.push({ name, at: performance.now(), status: answer.status, asked: JSON.parse(message.body ?? "{}"), body: answer.body });
 				send({ t: "rest", id: message.id, status: answer.status, body: answer.body });
 			});
 		} else if (message.t === "broker") {
@@ -1494,7 +1585,8 @@ function startExecutor() {
 			note(`the executor's turn settled: ${JSON.stringify(message.status)}`);
 			// No later step can pass after such a turn, unless the custody proof expects it: end the run now, not at the
 			// deadline of what the driver waits for.
-			if (custody?.expect && custody.expect === message.status) custody.expect = null;
+			const expects = custody ?? interfaces;
+			if (expects?.expect && expects.expect === message.status) expects.expect = null;
 			else if (["blocked", "failed", "recovery-required"].includes(message.status)) void stopRun(`the executor's turn settled ${message.status}`);
 			const waiter = turnWaiters.shift();
 			if (waiter) waiter(message.status);
@@ -1503,6 +1595,7 @@ function startExecutor() {
 	});
 	return {
 		ready,
+		ended: exit,
 		folderLines,
 		machineLines,
 		keepLines,
