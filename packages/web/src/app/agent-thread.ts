@@ -2,7 +2,8 @@ import type { SurfaceSummary, ThreadHandIn } from "@qorpera/contracts";
 import { h } from "../ui/dom.ts";
 import { t } from "../ui/preferences.ts";
 import type { CompanyController } from "./company.ts";
-import { thingHash } from "./router.ts";
+import { companySessionsOf } from "./company-sessions.ts";
+import { surfaceHash, thingHash } from "./router.ts";
 import { surfacesOf } from "./surfaces-store.ts";
 import type { AskedYes, MadeThing, MadeView, ManageThread, OpenThread, PressThing, ThreadSource } from "./thread.ts";
 import { previewKey, ThreadPreview } from "./thread-preview.ts";
@@ -42,7 +43,7 @@ export class AgentThread implements ThreadSource {
 		this.#threads = threads;
 		this.#room = threads.room(threadId);
 		this.#host = host;
-		this.#talk = new ThreadTalk(this.#room);
+		this.#talk = new ThreadTalk(this.#room, (surfaceId) => this.#facts(this.#surface(surfaceId)));
 		this.talk = this.#talk.el;
 		this.cards = this.#talk.cards;
 		this.#stop = this.#room.store.subscribe(() => this.#changed());
@@ -95,7 +96,14 @@ export class AgentThread implements ThreadSource {
 
 	#facts(surface: SurfaceSummary | undefined): ThingFacts {
 		const hasAddress = surface?.archetype === "live_build";
-		return { hasAddress, goesLiveByYes: hasAddress && surface?.autoPublish === true };
+		const ownHost = hasAddress && (surface?.publishTarget ?? "qorpera_edge") !== "qorpera_edge";
+		const made = companySessionsOf(this.#company)?.state.view?.made.find((item) => item.id === surface?.id);
+		return {
+			hasAddress,
+			ownHost,
+			goesLiveByYes: hasAddress && !ownHost && surface?.autoPublish === true,
+			seen: made && made.state === "live",
+		};
 	}
 
 	#drawPreviews(): void {
@@ -149,14 +157,15 @@ export class AgentThread implements ThreadSource {
 	}
 
 	#yes(handIn: ThreadHandIn): AskedYes {
-		const { goesLiveByYes } = this.#facts(this.#surface(handIn.thing.surfaceId));
+		const { goesLiveByYes, seen } = this.#facts(this.#surface(handIn.thing.surfaceId));
+		const closed = goesLiveByYes && seen === false;
 		const key = previewKey(handIn);
 		const problem = this.#problems.get(key);
 		return {
 			key,
 			thing: handIn.thing.title,
-			asks: goesLiveByYes ? t("May this go live?") : t("May this be used?"),
-			yes: goesLiveByYes ? t("Yes, put it live") : t("Yes, use it"),
+			asks: closed ? t("May this be published?") : goesLiveByYes ? t("May this go live?") : t("May this be used?"),
+			yes: closed ? t("Yes, publish it") : goesLiveByYes ? t("Yes, put it live") : t("Yes, use it"),
 			may: handIn.mayDecide,
 			changes: [{ title: handIn.title, says: handIn.summary || null }],
 			tried: handIn.tried
@@ -170,9 +179,12 @@ export class AgentThread implements ThreadSource {
 			busy: this.#busy.has(key),
 			...(problem ? { problem } : {}),
 			say: (yes) =>
-				void this.#act(key, () =>
-					this.#room.decide(handIn, yes, yes ? this.#previews.get(key)?.review : undefined),
-				),
+				void this.#act(key, async () => {
+					const preview = this.#previews.get(key);
+					const problem = await this.#room.decide(handIn, yes, preview?.shownHead);
+					if (problem) preview?.again();
+					return problem;
+				}),
 			...(this.#room.state.page?.mayWrite
 				? { askForChange: () => this.#talk.askAbout({ handInId: handIn.handInId, title: handIn.title }) }
 				: {}),
@@ -226,9 +238,12 @@ export class AgentThread implements ThreadSource {
 				...(approved && toPublish
 					? {
 							act: {
-								label: t("Put it live"),
+								label: facts.ownHost ? t("Look it through and send it") : t("Put it live"),
 								busy: busy || surface?.publishStatus === "publishing",
-								press: () => void this.#act(surfaceId, () => this.#room.putLive(surfaceId)),
+								press: () => {
+									if (facts.ownHost) location.hash = surfaceHash(this.#company.profile.profileId, slug);
+									else void this.#act(surfaceId, () => this.#room.putLive(surfaceId));
+								},
 							},
 						}
 					: {}),
@@ -238,7 +253,8 @@ export class AgentThread implements ThreadSource {
 	}
 
 	#takeBack(handIn: ThreadHandIn, surfaceId: string, busy: boolean): { readonly act?: PressThing } {
-		if (handIn.state === "landed" && handIn.changeId && this.#host.canWrite())
+		const alone = this.#surface(surfaceId)?.sourceKind === "code_repo";
+		if (handIn.state === "landed" && alone && handIn.changeId && this.#host.canWrite())
 			return {
 				act: {
 					label: t("Take it back"),
@@ -247,7 +263,7 @@ export class AgentThread implements ThreadSource {
 					press: () => void this.#act(surfaceId, () => this.#room.takeChangeBack(handIn)),
 				},
 			};
-		if (handIn.state !== "live" || !this.#room.state.page?.mayWrite) return {};
+		if ((handIn.state !== "live" && handIn.state !== "landed") || !this.#room.state.page?.mayWrite) return {};
 		return {
 			act: {
 				label: t("Ask it to take this back"),

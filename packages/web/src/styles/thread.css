@@ -84,6 +84,10 @@
 .thread-yes-problem { color: var(--danger); font-size: 13px; line-height: 18px; }
 .thread-write { width: 100%; max-width: 684px; margin: 0 auto; padding: 6px 22px 18px; }
 .thread-write[hidden], .thread-may-not[hidden], .thread-about[hidden] { display: none; }
+.thread-page:focus, .thread-page [tabindex="-1"]:focus { outline: none; }
+.thread-page .thread-input:focus-visible { outline: none; box-shadow: none; }
+.thread-refused-acts { display: flex; gap: 6px; justify-content: flex-end; }
+.thread-about > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .thread-about { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 0 6px 5px 14px; color: var(--text-muted); font-size: 12.5px; }
 .thread-compose { display: flex; align-items: flex-end; gap: 6px; padding: 5px 5px 5px 16px; border: 1px solid var(--border-strong); border-radius: 23px; background: var(--bg); }
 .thread-compose:focus-within { border-color: var(--text-soft); box-shadow: 0 0 0 3px var(--hover); }

@@ -130,6 +130,8 @@ export function notHeardYet(now: ThreadNow): string {
 export interface ThingFacts {
 	readonly hasAddress: boolean;
 	readonly goesLiveByYes: boolean;
+	readonly ownHost: boolean;
+	readonly seen: boolean | undefined;
 }
 
 export function resultState(handIn: Pick<ThreadHandIn, "state" | "mayDecide">, thing: ThingFacts): string {
@@ -142,7 +144,12 @@ export function resultState(handIn: Pick<ThreadHandIn, "state" | "mayDecide">, t
 		waiting: () => (handIn.mayDecide ? t("Waits for your yes") : t("Waits for a member's yes")),
 		landing: () => t("On its way in"),
 		landed: () => (thing.hasAddress ? t("Approved, not live yet") : t("In use")),
-		live: () => t("Live"),
+		live: () => {
+			if (!thing.hasAddress) return t("In use");
+			if (thing.ownHost) return t("Sent to the company's own host");
+			if (thing.seen === undefined) return t("Published");
+			return thing.seen ? t("Live") : t("Published, but not open to the public");
+		},
 		undone: () => t("Taken back"),
 		dropped: () => t("Discarded"),
 	};
@@ -161,11 +168,12 @@ export function entryLook(
 	page: Pick<ThreadPage, "thread" | "handIns">,
 	answering: ReadonlySet<string>,
 	titled?: string,
+	factsOf?: (surfaceId: string) => ThingFacts,
 ): EntryLook {
 	const { from, says } = entry;
 	const own = from.kind === "thread" && from.number === page.thread.number;
 	const handIn = page.handIns.find((item) => item.handInId === entry.handInId);
-	const title = entry.about?.title ?? titled ?? handIn?.title ?? t("A piece of work");
+	const title = entry.about?.title ?? titled ?? handIn?.title;
 	const why = entry.about?.saw ? { saw: entry.about.saw } : {};
 	const event = (words: string, good = false) => ({ as: "event" as const, says: words, ...(good ? { good } : {}) });
 	const spoken = (): EntryLook =>
@@ -192,34 +200,63 @@ export function entryLook(
 					: t("Finished: {title}", { title: says }),
 			);
 		case "refused":
-			return { ...event(t("Did not pass the check: {title}", { title })), ...why };
+			return {
+				...event(title ? t("Did not pass the check: {title}", { title }) : t("Did not pass the check")),
+				...why,
+			};
+		case "unchanged":
+			return event(title ? t("Changed nothing: {title}", { title }) : t("Changed nothing"));
 		case "sent_back":
-			return { ...event(t("Sent back to be mended: {title}", { title })), ...why };
+			return {
+				...event(title ? t("Sent back to be mended: {title}", { title }) : t("Sent back to be mended")),
+				...why,
+			};
 		case "moved":
 			return event(
 				handIn?.state === "sent_back" || handIn?.state === "asked"
-					? t("{title} no longer fits what is live. The thread is mending it.", { title })
-					: t("Something newer has come in beside it: {title}", { title }),
+					? title
+						? t("{title} no longer fits what is live. The thread is mending it.", { title })
+						: t("It no longer fits what is live. The thread is mending it.")
+					: title
+						? t("Something newer has come in beside it: {title}", { title })
+						: t("Something newer has come in beside it"),
 			);
 		case "not_landed":
-			return event(t("The yes to {title} could not be carried out just now. It waits for a yes again.", { title }));
+			return event(
+				title
+					? t("The yes to {title} could not be carried out just now. It waits for a yes again.", { title })
+					: t("The yes could not be carried out just now. It waits for a yes again."),
+			);
 		case "passed":
 			return handIn?.state === "waiting"
 				? { as: "none" }
-				: event(t("A stranger tried it, and it works: {title}", { title }), true);
+				: event(
+						title
+							? t("A stranger tried it, and it works: {title}", { title })
+							: t("A stranger tried it, and it works"),
+						true,
+					);
 		case "landed":
-			return event(t("Approved: {title}", { title }), true);
+			return event(title ? t("Approved: {title}", { title }) : t("Approved"), true);
 		case "live":
-			return event(t("Live now: {title}", { title }), true);
+			return event(wentWords(title, handIn && factsOf?.(handIn.thing.surfaceId)), true);
 		case "undone":
-			return event(t("Taken back: {title}", { title }));
+			return event(title ? t("Taken back: {title}", { title }) : t("Taken back"));
 		case "dropped":
-			return { ...event(t("Discarded: {title}", { title })), ...why };
+			return { ...event(title ? t("Discarded: {title}", { title }) : t("Discarded")), ...why };
 		case "round_ended":
 			return says ? event(t("Where it stands: {words}", { words: says })) : { as: "none" };
 		case "goal_changed":
 			return event(t("{name} changed the goal: {goal}", { name: from.name, goal: says }));
 	}
+}
+
+function wentWords(title: string | undefined, thing: ThingFacts | undefined): string {
+	if (thing?.ownHost)
+		return title ? t("Sent to the company's own host: {title}", { title }) : t("Sent to the company's own host");
+	if (thing && !thing.hasAddress) return title ? t("In use: {title}", { title }) : t("In use");
+	if (thing?.seen) return title ? t("Went live: {title}", { title }) : t("Went live");
+	return title ? t("Published: {title}", { title }) : t("Published");
 }
 
 export function titlesOf(entries: readonly ThreadEntry[]): ReadonlyMap<number, string> {

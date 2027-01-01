@@ -147,6 +147,7 @@ import type { NewThread } from "./views/new-thread.ts";
 import type { NewProgramPage, ProgramAddHost } from "./views/program-add.ts";
 import type { QuestionDockHost } from "./views/question-dock.ts";
 import { whatsNewEntry } from "./views/release-desk.ts";
+import { threadsFailed, threadsUnread } from "./views/session-rail.ts";
 import type { SettingsView } from "./views/settings.ts";
 import type { MyGoodWillView } from "./views/settings-good-will.ts";
 import type { SettingsTab } from "./views/settings-places.ts";
@@ -4084,6 +4085,29 @@ export function mountApplication(
 				}
 				const loaded = surfaces && threads?.on ? threadPageModule.get() : undefined;
 				if (!loaded || !threads || !surfaces) {
+					if (known && !known.view && threadsFailed(controller)) {
+						if (!main.querySelector(":scope > .threads-unread-page"))
+							replace(
+								main,
+								h(
+									"section",
+									{ class: "page threads-unread-page" },
+									h(
+										"button",
+										{
+											type: "button",
+											class: "icon-button mobile-navigation-toggle",
+											"aria-label": t("Company navigation"),
+											"aria-controls": "company-navigation",
+											onclick: () => setNavigationOpen(!navigationOpen),
+										},
+										icon("navigation"),
+									),
+									threadsUnread(controller),
+								),
+							);
+						return;
+					}
 					showThreadSkeleton(t("Opening company"));
 					if (surfaces && threads?.on)
 						void threadPageModule.load().then(() => {
@@ -4165,7 +4189,10 @@ export function mountApplication(
 					};
 				}
 				threadPage.view.update();
-				if (threadPage.view.el.parentElement !== main) replace(main, threadPage.view.el);
+				if (threadPage.view.el.parentElement !== main) {
+					replace(main, threadPage.view.el);
+					if (!frame.inert) threadPage.view.focus();
+				}
 				return;
 			}
 			case "surface": {

@@ -152,6 +152,21 @@ export function parseThreadPage(value: unknown): ThreadPage {
 	};
 }
 
+export interface ThingThread {
+	readonly threadId: string;
+	readonly sessionIds: readonly string[];
+}
+
+export function parseThingThreads(value: unknown): readonly ThingThread[] {
+	return each(cloudRecord(value, "threads of a thing").threads, "threads of a thing", (item) => {
+		const input = cloudRecord(item, "threads of a thing");
+		return {
+			threadId: cloudUuid(input.threadId, "threads of a thing"),
+			sessionIds: each(input.sessionIds, "threads of a thing", (id) => cloudUuid(id, "threads of a thing")),
+		};
+	});
+}
+
 export interface ThreadsClient {
 	list(signal?: AbortSignal): Promise<ThreadList>;
 	page(threadId: string, before: number | undefined, limit: number, signal?: AbortSignal): Promise<ThreadPage>;
@@ -163,6 +178,7 @@ export interface ThreadsClient {
 		to: { readonly answers?: string; readonly handInId?: string },
 	): Promise<ThreadEntry>;
 	change(threadId: string, change: ThreadChange): Promise<ThreadSummary>;
+	ofThing(surfaceId: string, signal?: AbortSignal): Promise<readonly ThingThread[]>;
 }
 
 export function createWebThreads(cloud: Cloud, profileId: string): ThreadsClient {
@@ -197,5 +213,7 @@ export function createWebThreads(cloud: Cloud, profileId: string): ThreadsClient
 			),
 		change: async (threadId, change) =>
 			parseThread(await cloud.rpc("qorpera_change_thread", { p_thread_id: threadId, p_change: change })),
+		ofThing: async (surfaceId, signal) =>
+			parseThingThreads(await cloud.rpc("qorpera_read_thing_threads", { p_surface_id: surfaceId }, signal)),
 	};
 }

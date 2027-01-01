@@ -1,5 +1,5 @@
 import type { SurfacePreviewFrameState, ThreadHandIn } from "@qorpera/contracts";
-import type { ReviewedSession, ThreadSurfaces } from "./threads.ts";
+import type { ThreadSurfaces } from "./threads.ts";
 import { SurfaceDoorStage } from "./views/surface-door.ts";
 
 const LOOK_AGAIN_MS = 4_000;
@@ -9,7 +9,7 @@ export class ThreadPreview {
 	readonly stage: SurfaceDoorStage;
 	readonly key: string;
 	frame: SurfacePreviewFrameState | undefined;
-	review: ReviewedSession | undefined;
+	#head: string | null | undefined;
 	failed = false;
 	readonly #abort = new AbortController();
 	readonly #surfaces: ThreadSurfaces;
@@ -37,6 +37,14 @@ export class ThreadPreview {
 		return frame?.status === "ready" && frame.toggledChangeIds.includes(this.#handIn.changeId ?? "")
 			? frame
 			: undefined;
+	}
+
+	get shownHead(): string | null | undefined {
+		return this.shown ? this.#head : undefined;
+	}
+
+	again(): void {
+		void this.#show();
 	}
 
 	get others(): number {
@@ -85,12 +93,14 @@ export class ThreadPreview {
 	}
 
 	async #look(): Promise<void> {
-		const { thing, sessionId } = this.#handIn;
+		const { thing, sessionId, changeId } = this.#handIn;
 		const { signal } = this.#abort;
 		try {
 			const workspace = await this.#surfaces.getSurfaceWorkspace(thing.surfaceId, signal);
 			this.frame = workspace.previewState.primary;
-			this.review = workspace.activeSessions.find((session) => session.id === sessionId);
+			this.#head = workspace.activeSessions
+				.find((session) => session.id === sessionId)
+				?.changes.find((change) => change.id === changeId)?.headSha;
 		} catch {
 			if (signal.aborted) return;
 			if (!this.frame) this.failed = true;
