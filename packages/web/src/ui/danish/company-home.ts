@@ -151,11 +151,11 @@ export const COMPANY_HOME: Record<string, string> = {
 		"Så vidt Qorpera kan se, har intet ændret sig for nogen uden for virksomheden.",
 	"Start with {agent} or pick a conversation in the rail.": "Start med {agent}, eller vælg en samtale i sidepanelet.",
 	"What this does not see": "Hvad der ikke ses her",
-	"Not seen here: what a command on a machine sends by itself, and what a live app's own server sends.":
-		"Ses ikke her: det, en kommando på en maskine selv sender, og det, en live apps egen server sender.",
+	"Not seen here: what is done on a company machine, with commands or on its screen, unless a member approved it or its review found that it reaches out, and what a live app's own server sends.":
+		"Ses ikke her: det, der gøres på en af virksomhedens maskiner, med kommandoer eller på skærmen, medmindre et medlem har godkendt det, eller gennemgangen fandt, at det når ud, og det, en live apps egen server sender.",
 	"In members' private talks": "I medlemmers private samtaler",
-	"1 more": "1 mere",
-	"{count} more": "{count} mere",
+	"1 thing done there": "1 til",
+	"{count} things done there": "{count} til",
 	"without a yes": "uden et ja",
 	"you said yes": "du sagde ja",
 	"{name} said yes": "{name} sagde ja",

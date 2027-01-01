@@ -262,8 +262,8 @@ describe("the last 24 hours", () => {
 		[{ serviceActs: 3 }, ["In other services", "3 things done"]],
 		[{ browserRuns: 2 }, ["On websites, with a browser", "2 pieces of work"]],
 		[{ mailsSent: 1 }, ["Emails", "1 went out"]],
-		[{ privateActs: 1 }, ["In members' private talks", "1 more"]],
-		[{ privateActs: 4 }, ["In members' private talks", "4 more"]],
+		[{ privateActs: 1 }, ["In members' private talks", "1 thing done there"]],
+		[{ privateActs: 4 }, ["In members' private talks", "4 things done there"]],
 		[{ closed: [{ title: "Website", at: back(9) }] }, ["Closed to the public", "Website"]],
 		[{ live: [wentLive({ opened: true, changes: 0 })] }, ["Opened to everybody", "Website"]],
 		[{ live: [wentLive({ ownHost: true })] }, ["Sent to the company's own host", "Website"]],
@@ -512,7 +512,7 @@ describe("the company's page", () => {
 	it("says what it does not see, where the day's details are", async () => {
 		const { to } = await opened(view());
 		const unseen =
-			"Not seen here: what a command on a machine sends by itself, and what a live app's own server sends.";
+			"Not seen here: what is done on a company machine, with commands or on its screen, unless a member approved it or its review found that it reaches out, and what a live app's own server sends.";
 		expect(text(".company-each summary")).toBe("What this does not see");
 		expect(text(".company-unseen")).toBe(unseen);
 		await to(view({ day: day({ live: [wentLive()] }) }));

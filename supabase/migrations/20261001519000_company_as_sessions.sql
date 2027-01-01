@@ -409,7 +409,7 @@ create trigger qorpera_company_machines_sites_turned after update of removed_at,
 	for each row when ((old.removed_at is null and old.desired_state <> 'deleted') is distinct from (new.removed_at is null and new.desired_state <> 'deleted'))
 	execute function public.qorpera_machine_sites_turned();
 
-create index qorpera_member_email_drafts_talk on public.qorpera_member_email_drafts(session_id, updated_at) where status = 'sent';
+create index qorpera_member_email_drafts_sent on public.qorpera_member_email_drafts(updated_at, session_id) where status = 'sent';
 
 create function public.qorpera_company_acts_outside(p_profile_id uuid, p_user_id uuid, p_from timestamptz, p_to timestamptz)
 returns table (kind text, hidden boolean, act_id uuid)
@@ -429,7 +429,9 @@ language sql stable security definer set search_path = '' as $$
 		and act.tool_name not in ('send_mail', 'place_phone_call', 'publish_site', 'share_app', 'manage_site', 'unpublish_site',
 			'save_coding_value', 'manage_hook', 'archive_surface', 'data_apply')
 		and (act.tool_name not in ('machine_run', 'home_command', 'home_change', 'computer_shell', 'machine_screen')
-			or act.consumed_at is not null or act.action -> 'ownMachine' = 'false')
+			or act.consumed_at is not null
+			or coalesce(act.action -> 'ownMachine' = 'false', act.tool_name = 'machine_screen'
+				and act.reason not like 'Testing a product or driving an app on a company machine''s desktop is part of every agent''s job,%'))
 	union all
 	select 'call', talk.hidden, call.call_id from talk join public.qorpera_phone_calls as call on call.session_id = talk.id
 		and call.created_at > p_from - interval '1 day' and call.created_at <= p_to

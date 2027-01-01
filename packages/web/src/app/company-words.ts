@@ -423,7 +423,10 @@ export function dayWords(
 	if (day.privateActs > 0)
 		facts.push({
 			label: t("In members' private talks"),
-			value: day.privateActs === 1 ? t("1 more") : t("{count} more", { count: day.privateActs }),
+			value:
+				day.privateActs === 1
+					? t("1 thing done there")
+					: t("{count} things done there", { count: day.privateActs }),
 		});
 	if (day.mailsSent > 0)
 		facts.push({

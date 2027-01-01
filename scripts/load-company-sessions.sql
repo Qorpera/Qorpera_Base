@@ -21,14 +21,20 @@ insert into public.qorpera_surface_automations select (jsonb_populate_record(nul
 	'key', 'cofounder-pulse', 'title', 'Co-Founder Pulse', 'enabled', true, 'routine_id', routine.id, 'owner_user_id', '92400000-0000-4000-8000-000000000001', 'created_at', now(), 'updated_at', now(),
 	'next_run_at', now() + interval '1 hour', 'schedule_summary', 'Every hour', 'prompt', 'Look.', 'output_mode', 'silent_note', 'status', 'idle'))).* from routine;
 create temp table many as select gen_random_uuid() as run_id, gen_random_uuid() as job_id, n, n % 5 = 0 as pulse,
-	now() - (n * interval '12 minutes') as at, now() - (n * interval '12 minutes') + (3 + n % 20) * interval '1 minute' as done from generate_series(1, 43800) as n;
+	now() - (n * interval '12 minutes') as at, case when n <= 8 then now() else now() - (n * interval '12 minutes') + (3 + n % 20) * interval '1 minute' end as done,
+	n <= 8 as works, n % 10 = 3 as private from generate_series(1, 43800) as n;
+create temp table talks as select gen_random_uuid() as id, n, n % 5 = 0 as private from generate_series(1, 400) as n;
 insert into public.qorpera_execution_runs select (jsonb_populate_record(null::public.qorpera_execution_runs, to_jsonb(base_run) || jsonb_build_object('id', many.run_id, 'job_id', many.job_id, 'source_kind', 'wake',
-	'source_id', gen_random_uuid(), 'session_id', null, 'audience_kind', 'company', 'audience_user_id', null, 'created_at', many.at))).* from base_run, many;
+	'source_id', gen_random_uuid(), 'session_id', null, 'audience_kind', case when many.private then 'member_private' else 'company' end, 'audience_user_id', case when many.private then pg_temp.cs_user(2) end, 'created_at', many.at))).* from base_run, many;
+insert into public.qorpera_shared_sessions select (jsonb_populate_record(null::public.qorpera_shared_sessions, to_jsonb(talk) || jsonb_build_object('id', talks.id, 'client_session_id', gen_random_uuid(), 'status', 'closed',
+	'audience_kind', case when talks.private then 'member_private' else 'company' end, 'audience_user_id', case when talks.private then pg_temp.cs_user(2) end))).*
+from public.qorpera_shared_sessions as talk join base_run on base_run.session_id = talk.id, talks;
 insert into public.qorpera_runner_jobs select (jsonb_populate_record(null::public.qorpera_runner_jobs, to_jsonb(base_job) || jsonb_build_object('id', many.job_id, 'run_id', many.run_id, 'client_job_id', gen_random_uuid(),
-	'client_lease_id', gen_random_uuid(), 'status', 'completed', 'result', '{}'::jsonb, 'started_at', many.at, 'finished_at', many.done, 'created_at', many.at, 'queued_at', many.at, 'lease_expires_at', null,
-	'lease_token_sha256', null, 'terminal_lease_token_sha256', repeat('3', 64)))).* from base_job, many;
+	'client_lease_id', gen_random_uuid(), 'status', case when many.works then 'leased' else 'completed' end, 'result', case when not many.works then '{}'::jsonb end, 'started_at', many.at,
+	'finished_at', case when not many.works then many.done end, 'created_at', many.at, 'queued_at', many.at, 'lease_expires_at', case when many.works then now() + interval '1 hour' end,
+	'lease_token_sha256', case when many.works then repeat('3', 64) end, 'terminal_lease_token_sha256', case when not many.works then repeat('3', 64) end))).* from base_job, many;
 insert into public.qorpera_runner_assignments select (jsonb_populate_record(null::public.qorpera_runner_assignments, to_jsonb(base_attempt) || jsonb_build_object('id', gen_random_uuid(), 'claim_id', gen_random_uuid(), 'run_id', many.run_id,
-	'job_id', many.job_id, 'status', 'completed', 'created_at', many.at, 'accepted_at', many.at, 'finished_at', many.done))).* from base_attempt, many;
+	'job_id', many.job_id, 'status', case when many.works then 'accepted' else 'completed' end, 'created_at', many.at, 'accepted_at', many.at, 'finished_at', case when not many.works then many.done end))).* from base_attempt, many;
 create temp table seats as select gen_random_uuid() as id, 1 + n % 30 as surface, n, now() - (n * interval '90 minutes') as at, gen_random_uuid() as worker_id from generate_series(1, 5840) as n;
 create index on seats(n); create index on many(run_id); analyze seats; analyze many;
 insert into public.qorpera_wake_occurrences select (jsonb_populate_record(null::public.qorpera_wake_occurrences, jsonb_build_object('id', gen_random_uuid(), 'profile_id', '92400000-0000-4000-8000-000000000010',
@@ -53,7 +59,7 @@ insert into public.qorpera_surfaces(id, profile_id, slug, title, surface_group, 
 select id, '92400000-0000-4000-8000-000000000010', 'thing-' || n, 'Thing ' || n, 'products', case when n <= 20 then 'live_build' else 'studio' end, case when n <= 20 then 'code_repo' else 'folder' end, 'custom', case when n <= 12 then site_id end,
 	case when n <= 20 then 'surfaces/thing-' || n end from things;
 insert into public.qorpera_surface_sessions select (jsonb_populate_record(null::public.qorpera_surface_sessions, jsonb_build_object('id', seats.id, 'profile_id', '92400000-0000-4000-8000-000000000010', 'surface_id', things.id,
-	'title', 'Session ' || seats.n, 'prompt', 'Do it.', 'origin_kind', 'cofounder', 'state', case when seats.n <= 30 then 'ready' else 'completed' end, 'has_active_chat', false, 'created_at', seats.at, 'updated_at', seats.at, 'worker_id', seats.worker_id,
+	'title', 'Session ' || seats.n, 'prompt', 'Do it.', 'origin_kind', 'cofounder', 'state', case when seats.n between 2 and 9 then 'running' when seats.n <= 30 then 'ready' else 'completed' end, 'has_active_chat', false, 'created_at', seats.at, 'updated_at', seats.at, 'worker_id', seats.worker_id,
 	'note_paths', '[]'::jsonb, 'retry_count', 0, 'waiting_on_usage_grace', false, 'is_internal', false, 'preview_base_change_ids', '[]'::jsonb, 'progress_steps', '[]'::jsonb, 'closed_for_repository_switch', false,
 	'notify_on_ready', false, 'review_policy', 'none', 'pending_steer', false, 'verification_passed', false, 'claimed_paths', '[]'::jsonb, 'applies_directly', false, 'turn_member_initiated', false))).*
 from seats join things on things.n = seats.surface;
@@ -69,10 +75,11 @@ insert into public.qorpera_company_mail_outbox select (jsonb_populate_record(nul
 	'from_address', 'a@example.test', 'recipients_to', '["b@example.test"]'::jsonb, 'recipients_cc', '[]'::jsonb, 'subject', 'Hello', 'body', 'Hello there.', 'status', 'sent', 'attempt_count', 1, 'created_at', now() - n * interval '1 hour',
 	'settled_at', now() - n * interval '1 hour', 'attachments', '[]'::jsonb, 'attachment_bytes', 0, 'thread', 't' || n, 'route', 'qorpera', 'next_attempt_at', now()))).* from generate_series(1, 8000) as n;
 insert into public.qorpera_phone_calls(profile_id, session_id, call_idempotency_key, agent_name, to_e164, to_display, purpose, instructions, status, provider_call_sid, connected_at, created_at)
-select '92400000-0000-4000-8000-000000000010', base_run.session_id, 'call-' || n, 'Co-Founder', '+4512345678', '12 34 56 78', 'A price', 'Ask.', 'ended', 'CA' || md5(n::text), now() - n * interval '9 hours', now() - n * interval '9 hours'
-from base_run, generate_series(1, 900) as n;
+select '92400000-0000-4000-8000-000000000010', talks.id, 'call-' || calls.n, 'Co-Founder', '+4512345678', '12 34 56 78', 'A price', 'Ask.', 'ended', 'CA' || md5(calls.n::text), now() - calls.n * interval '9 hours', now() - calls.n * interval '9 hours'
+from generate_series(1, 900) as calls(n) join talks on talks.n = 1 + calls.n % 400;
 insert into public.qorpera_member_email_drafts(interaction_id, session_id, user_id, secret_id, from_address, content, status, updated_at)
-select gen_random_uuid(), base_run.session_id, '92400000-0000-4000-8000-000000000001', gen_random_uuid(), 'owner@example.test', '{}', 'sent', now() - n * interval '9 hours' from base_run, generate_series(1, 900) as n;
+select gen_random_uuid(), talks.id, '92400000-0000-4000-8000-000000000001', gen_random_uuid(), 'owner@example.test', '{}', 'sent', now() - drafts.n * interval '9 hours'
+from generate_series(1, 900) as drafts(n) join talks on talks.n = 1 + drafts.n % 400;
 
 create temp table firms as select gen_random_uuid() as id, n from generate_series(1, :firms) as n;
 create function pg_temp.others(p_table regclass, p_where text, p_ids text[], p_more jsonb default '{}') returns void language plpgsql as $$

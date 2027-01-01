@@ -342,7 +342,9 @@ export class CompanyHome {
 			const unseen = h(
 				"p",
 				{ class: "company-unseen" },
-				t("Not seen here: what a command on a machine sends by itself, and what a live app's own server sends."),
+				t(
+					"Not seen here: what is done on a company machine, with commands or on its screen, unless a member approved it or its review found that it reaches out, and what a live app's own server sends.",
+				),
 			);
 			if (!day.live.length && !others.length && !words?.more.length)
 				return [h("summary", null, t("What this does not see")), unseen];

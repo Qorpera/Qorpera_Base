@@ -2824,9 +2824,11 @@ Members of the company only, signed in; everyone else gets the same refusal as f
   was `opened` to everybody without a new version, what went to the company's `ownHost`, and how many changes went live without a member's yes
   (`withoutYes`). `strangerCan[]` leaves out what was tried in another version than the one that went live. `serviceActs` counts
   acts in other services that were allowed, `browserRuns` the runs that acted on websites. What another member's private talk did counts in `privateActs`
-  alone: a number, never of what kind. An act on a machine counts only when a member approved it or its review found that it reaches out
-  (`action.ownMachine` is false). Not known, and not in here: what a command on a machine sends by itself, and what a live app's own server sends. So a
-  client never says that nothing changed outside, only that Qorpera sees nothing, and names both where the day's details are.
+  alone: a number, never of what kind. Emails from the company's own mailbox belong to the company: they count in `mailsSent` and stand in `made[]` for every
+  member, whoever's talk they were sent from. An act on a machine, a command or one on its screen, counts when a member approved it or its review found that
+  it reaches out (`action.ownMachine` is false); a review without that finding counts for an act on the screen, unless it was the rule about testing. Not
+  known, and not in here: everything else done on a company machine, and what a live app's own server sends. So a client never says that nothing changed
+  outside, only that Qorpera sees nothing, and names both where the day's details are.
 - `made[].lastSummary` is the session's plain `notice` when it wrote one, else the change's summary.
 
 `qorpera_site_turns` keeps, for no client to read, when a website or an app link opened to everybody and when it closed, from this migration on, also when an app's machine is
