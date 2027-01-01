@@ -381,7 +381,7 @@ begin
 	insert into public.qorpera_surface_preview_builds select (jsonb_populate_record(null::public.qorpera_surface_preview_builds, jsonb_build_object('id', v_build, 'profile_id', v_change.profile_id, 'surface_id', v_shop, 'builder_id', extensions.gen_random_uuid(), 'repository_key', 'site/shop',
 		'commit_sha', repeat('a', 40), 'tree_sha', repeat('a', 40), 'recipe', '{}'::jsonb, 'recipe_sha256', repeat('a', 64), 'state', 'built', 'built_tree_sha', repeat('b', 40), 'attempts', 1, 'queued_at', v_at - interval '300 seconds', 'finished_at', v_at - interval '260 seconds',
 		'created_at', now(), 'updated_at', now(), 'has_credential_inputs', false, 'defer_settle', false))).*;
-	perform pg_temp.base_assert(pg_temp.tb_can(v_change.id) = 'yes' and public.qorpera_one_press_takes_back(v_change.id) ->> 'seconds' = '50', '14: a build made before is added to the publishing: ' || public.qorpera_one_press_takes_back(v_change.id)::text);
+	perform pg_temp.base_assert(pg_temp.tb_can(v_change.id) = 'yes' and public.qorpera_one_press_takes_back(v_change.id) ->> 'seconds' = '50', '14: a build that was not part of the publishing is added to it: ' || public.qorpera_one_press_takes_back(v_change.id)::text);
 	update public.qorpera_surface_preview_builds set queued_at = v_at - interval '310 seconds' where id = v_build;
 	perform pg_temp.base_assert(pg_temp.tb_can(v_change.id) = 'tries slow' and public.qorpera_one_press_takes_back(v_change.id) ->> 'seconds' = '60', '14: a minute is no longer at once');
 	update public.qorpera_surface_preview_builds set queued_at = v_at - interval '9 seconds', finished_at = v_at - interval '1 second' where id = v_build;
@@ -403,6 +403,81 @@ begin
 		'attempts', 1, 'queued_at', now(), 'finished_at', now(), 'created_at', now(), 'updated_at', now(), 'has_credential_inputs', false, 'defer_settle', false))).*;
 	set local session_replication_role = origin;
 	perform pg_temp.base_assert(pg_temp.tb_can(v_change.id) = 'tries no_hours', '15: one that is built does: ' || pg_temp.tb_can(v_change.id));
+end $$;
+rollback to savepoint tb_ready;
+
+create function pg_temp.tb_build(p_took interval, p_ended timestamptz) returns void language plpgsql as $$
+begin
+	set local session_replication_role = replica;
+	insert into public.qorpera_surface_preview_builds select (jsonb_populate_record(null::public.qorpera_surface_preview_builds, jsonb_build_object('id', extensions.gen_random_uuid(), 'profile_id', (pg_temp.tb_surface()).profile_id, 'surface_id', pg_temp.tb_shop(),
+		'builder_id', extensions.gen_random_uuid(), 'repository_key', 'site/shop', 'commit_sha', repeat('a', 40), 'tree_sha', encode(extensions.gen_random_bytes(20), 'hex'), 'recipe', '{}'::jsonb, 'recipe_sha256', repeat('a', 64), 'state', 'built', 'built_tree_sha', repeat('b', 40),
+		'attempts', 1, 'queued_at', p_ended - p_took, 'finished_at', p_ended, 'created_at', now(), 'updated_at', now(), 'has_credential_inputs', false, 'defer_settle', false))).*;
+	set local session_replication_role = origin;
+end $$;
+create function pg_temp.tb_rule(p_change uuid) returns text language sql as $$
+	select concat_ws(' ', told ->> 'answer', told ->> 'why', case when (told ->> 'clean')::boolean then 'clean' end, told ->> 'seconds') from public.qorpera_one_press_takes_back(p_change) as told
+$$;
+
+do $$
+declare v_change public.qorpera_surface_changes%rowtype := pg_temp.tb_live(); v_shop constant uuid := pg_temp.tb_shop(); v_job public.qorpera_surface_jobs%rowtype; v_later uuid; v_at timestamptz;
+begin
+	set local session_replication_role = replica;
+	update public.qorpera_surface_changes set affected_paths = array['src/price.js'] where id = v_change.id;
+	select job.* into v_job from public.qorpera_surface_jobs as job where job.surface_id = v_shop and job.kind = 'publish_surface' and job.status = 'completed' order by job.completed_at desc limit 1;
+	v_at := v_job.completed_at;
+	update public.qorpera_surface_jobs set created_at = v_at - interval '5 seconds' where id = v_job.id;
+	set local session_replication_role = origin;
+	perform pg_temp.base_assert(pg_temp.tb_rule(v_change.id) = 'yes clean 5', '16: nothing has landed since: ' || pg_temp.tb_rule(v_change.id));
+	v_later := pg_temp.tb_beside(v_change, 'Imports the price', 'a', 'b', clock_timestamp());
+	set local session_replication_role = replica;
+	update public.qorpera_surface_changes set affected_paths = array['src/index.js'] where id = v_later;
+	update public.qorpera_surfaces set live_head_sha = repeat('b', 40), published_head_sha = repeat('b', 40) where id = v_shop;
+	set local session_replication_role = origin;
+	perform pg_temp.base_assert(pg_temp.tb_rule(v_change.id) = 'yes 5', '16: on a plain website another file does not stop it, but it is no longer clean: ' || pg_temp.tb_rule(v_change.id));
+	perform pg_temp.tb_build(interval '4 seconds', v_at - interval '1 second');
+	perform pg_temp.base_assert(pg_temp.tb_rule(v_change.id) = 'tries later_work 5', '16: on one that is built the other file may use it: ' || pg_temp.tb_rule(v_change.id));
+	perform pg_temp.base_assert(pg_temp.tb_rule(v_later) = 'yes clean 5', '16: the newest may still go: ' || pg_temp.tb_rule(v_later));
+
+	set local session_replication_role = replica;
+	insert into public.qorpera_surface_jobs select (jsonb_populate_record(null::public.qorpera_surface_jobs, to_jsonb(v_job) || jsonb_build_object('id', extensions.gen_random_uuid(), 'created_at', v_at - interval '2 hours 40 seconds', 'completed_at', v_at - interval '2 hours'))).*;
+	set local session_replication_role = origin;
+	perform pg_temp.tb_build(interval '15 seconds', v_at - interval '3 hours');
+	perform pg_temp.base_assert(pg_temp.tb_rule(v_later) = 'yes clean 55', '17: the longest of them counts, and one that had no build of its own gets the longest build: ' || pg_temp.tb_rule(v_later));
+	set local session_replication_role = replica;
+	update public.qorpera_surface_changes set affected_paths = array['src/index.js', 'web/package.json'] where id = v_later;
+	perform pg_temp.base_assert(pg_temp.tb_rule(v_later) = 'tries time_unknown', '17: a change of how it is built takes its time back with it: ' || pg_temp.tb_rule(v_later));
+	update public.qorpera_surface_changes set affected_paths = array['src/index.js'] where id = v_later;
+	update public.qorpera_surface_preview_builds set queued_at = queued_at - interval '2 days', finished_at = finished_at - interval '2 days' where surface_id = v_shop;
+	perform pg_temp.base_assert(pg_temp.tb_rule(v_later) = 'tries time_unknown', '17: a build of the day before yesterday says nothing: ' || pg_temp.tb_rule(v_later));
+	delete from public.qorpera_surface_preview_builds where surface_id = v_shop;
+	perform pg_temp.base_assert(pg_temp.tb_rule(v_later) = 'yes clean 40', '17: a plain website needs no build: ' || pg_temp.tb_rule(v_later));
+	update public.qorpera_surface_changes set affected_paths = array['package.json'], resolved_at = v_at + interval '1 minute' where id = v_change.id;
+	perform pg_temp.base_assert(pg_temp.tb_rule(v_later) = 'tries time_unknown', '17: nor is a number worth anything once it has become one that is built: ' || pg_temp.tb_rule(v_later));
+	update public.qorpera_surface_changes set affected_paths = array['src/price.js'] where id = v_change.id;
+	update public.qorpera_surface_jobs set created_at = created_at - interval '2 days', completed_at = completed_at - interval '2 days' where surface_id = v_shop;
+	perform pg_temp.base_assert(pg_temp.tb_rule(v_later) = 'tries time_unknown', '17: nor is an old publishing: ' || pg_temp.tb_rule(v_later));
+	set local session_replication_role = origin;
+end $$;
+rollback to savepoint tb_ready;
+
+do $$
+declare v_change public.qorpera_surface_changes%rowtype := pg_temp.tb_live(); v_last bigint := pg_temp.tr_last(); v_job jsonb;
+begin
+	perform pg_temp.tb_asks(v_change.id);
+	perform pg_temp.tr_merged('landed', 'a', 'b');
+	v_job := pg_temp.tr_job('publishes');
+	perform public.qorpera_surface_complete_publish((v_job ->> 'jobId')::uuid, 'failed', null, E'EDGE_UNREACHABLE\nno answer', (v_job ->> 'leaseToken')::uuid);
+	perform pg_temp.tr_committed();
+	perform pg_temp.base_assert(pg_temp.tb_told(v_change.id) = 'not_published', '18: it is out of the code, and the page outside still has it');
+	perform pg_temp.tb_beside(v_change, 'Breaks the build', 'b', 'c');
+	update public.qorpera_surfaces set live_head_sha = repeat('c', 40), unpublished_change_count = 1 where id = pg_temp.tb_shop();
+	perform pg_temp.tr_dana(format('select public.qorpera_publish_surface(%L)', pg_temp.tb_shop()));
+	perform pg_temp.tr_committed();
+	v_job := pg_temp.tr_job('publishes');
+	perform public.qorpera_surface_complete_publish((v_job ->> 'jobId')::uuid, 'failed', null, E'PREVIEW_BUILD_FAILED\nthe other one is broken', (v_job ->> 'leaseToken')::uuid);
+	perform pg_temp.tr_committed();
+	perform pg_temp.base_assert(pg_temp.tb_told(v_change.id) = 'not_published' and not exists (select 1 from public.qorpera_thread_entries as entry where entry.thread_id = (pg_temp.tr_thread()).id and entry.seq > v_last and entry.kind = 'sent_back'),
+		'18: a build that something else broke is not blamed on it: ' || coalesce(pg_temp.tb_told(v_change.id), 'nothing'));
 end $$;
 rollback to savepoint tb_ready;
 

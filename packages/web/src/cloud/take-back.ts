@@ -24,6 +24,7 @@ export function parseTakesBack(value: unknown): TakesBack | null {
 			why: text(input.why, "takes back"),
 			with: text(input.with, "takes back"),
 			seconds: maybe(input.seconds ?? null, (seconds) => boundedInteger(seconds, "takes back", 0, 10_000_000)),
+			clean: input.clean === true,
 		};
 	});
 }
