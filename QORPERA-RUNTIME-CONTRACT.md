@@ -3094,6 +3094,12 @@ company until an operator sets `threads_from`. The shapes and the promises of ev
 5. **A hand-in is a change like any other**: recorded, tried by a stranger, and live only on a member's yes, whatever the thing
    allows. What goes wrong with it, a stranger who could not do it, a build, a clash or a no, is a word in the thread, and the thread mends it.
    Nothing else is set to work on it, and the Co-Founder is not woken. What a member refused or took back stays so: work that still holds it is refused.
+   **What a person asks for on its card is looked at** (`20261001524800`). Each open wish goes word for word to the stranger who tries the next version, as
+   something a person said and never as an order to the stranger, who has to answer each: met, not met, or not to be seen from outside, with what they saw.
+   One that is not met sends the work back before any person sees it. The agent says for each what it changed because of it, or that it did not do it
+   and why, and the page shows all of it beside the yes. One version is looked at for eight of them, those without an answer first and the oldest before the
+   newer; how many wait behind them is told to the agent and to the person. A yes or a no closes what its version answered. What waited behind, and what was
+   written after the version was handed in, stays open for the next one and stands on the card as such. Whoever asked may take it back.
 6. **Its places and its plan** are those of the company's own work. Where threads are on, the check-in and the
    Co-Founder start no sessions and no missions beside them, and nobody is woken to look for work.
 7. **A first letter** to somebody who has never written to the company needs a member's yes. Each round is told the last eight
