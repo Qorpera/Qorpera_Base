@@ -2407,7 +2407,8 @@ The web shows a files site in a frame on its own host (company views step 4, V1)
     its decoded pictures (13 bytes a pixel, 6 when black and white) and its steps share 220 MB, 170 MB on a small device
     (4 GB or less, or touch): about 17.7 and 13.7 megapixels of colour, 38 and 29 of black and white, 400,000 plain
     strokes, 55,000 filled shapes or 80,000 other steps. Pictures past it are left out, and the view says so; other
-    content ends the page, or the view when it is the first. Three pages are held as pictures, two on a small device. 60
+    content stops the page, which is tried once more with fresh workers and then ends, or the view when it is the first.
+    A page's sum begins when no other page is read any more, so a cancelled one is never charged to the next. Three pages are held as pictures, two on a small device. 60
     seconds to load what shows a PDF, then 20 to open it and 30 to draw a page.
   - Strokes are joined into one path only from a short list of cases that draw the same (`pdf-frame/strokes.ts`): whole
     lines, one directly after the other, with no clip waiting, no dashes, and on a page with nothing but plain steps so

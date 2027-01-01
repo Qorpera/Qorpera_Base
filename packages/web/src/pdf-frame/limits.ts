@@ -29,4 +29,9 @@ export const SMALL_DEVICE: PdfLimits = {
 	words: 20,
 };
 
-export type PdfGuardMessage = { readonly guard: "heavy" | "incomplete" };
+export const DOCUMENT = 0;
+
+export type PdfGuardMessage =
+	| { readonly guard: "heavy"; readonly page: number }
+	| { readonly guard: "begun" }
+	| { readonly guard: "incomplete" };

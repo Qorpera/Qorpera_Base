@@ -114,6 +114,42 @@ function isSharp(density) {
 	);
 }
 
+const IN_THE_FRAME = (hurries) => {
+	window.workers = [];
+	const { Worker, HTMLCanvasElement } = window;
+	window.Worker = class extends Worker {
+		constructor(...from) {
+			super(...from);
+			window.workers.push(this);
+		}
+		postMessage(message, ...more) {
+			super.postMessage(message, ...more);
+			if (message?.guard !== "page") return;
+			const { stops } = window;
+			if (stops?.page === message.page && stops.times > 0) {
+				stops.times -= 1;
+				setTimeout(() => this.dispatchEvent(new MessageEvent("message", { data: { guard: "heavy", page: message.page } })), 1);
+			}
+			if (hurries && message.page === 1 && !window.hurried) {
+				window.hurried = true;
+				setTimeout(() => {
+					document.querySelector("[tabindex]").scrollTop = document.querySelector(`[aria-label^="Page ${hurries} of"]`).offsetTop;
+				}, 60);
+			}
+		}
+	};
+	const context = HTMLCanvasElement.prototype.getContext;
+	HTMLCanvasElement.prototype.getContext = function getContext(kind, ...more) {
+		if (window.refuses && kind === "bitmaprenderer") throw new Error("Refused");
+		return context.call(this, kind, ...more);
+	};
+};
+const crowded = Array.from({ length: 50_000 }, (_, at) => `${at % 590} ${(at * 7) % 840} 2 2 re f`).join("\n");
+const packedForm = (content) => {
+	const packed = deflateSync(Buffer.from(content, "latin1"));
+	return Buffer.concat([Buffer.from(`<< /Length ${packed.length} /Filter /FlateDecode >>stream\n`), packed, Buffer.from("\nendstream")]);
+};
+
 const NOT_A_PDF = "This file is named like a PDF, but it isn't one.";
 const DAMAGED = "This PDF is damaged and can't be shown.";
 const HEAVY = "This PDF is too heavy to show here.";
@@ -261,6 +297,54 @@ const cases = {
 			await frame.locator(".text").getByText("Kept").waitFor();
 		},
 	},
+	"stopped.pdf": {
+		bytes: pdf({ pages: 3 }),
+		async uses(frame) {
+			const larger = () => frame.getByRole("button", { name: "Larger" }).click();
+			const note = frame.getByText("Parts of this PDF could not be drawn.");
+			const started = () => frame.evaluate(() => window.workers.length / 2);
+			const page = (number) => frame.evaluate((n) => void (document.querySelector("[tabindex]").scrollTop = document.querySelector(`[aria-label^="Page ${n} of"]`).offsetTop), number);
+			await frame.waitForFunction(isSharp, DENSITY);
+			await frame.evaluate(() => (window.stops = { page: 1, times: 1 }));
+			await larger();
+			await frame.waitForFunction(() => window.stops.times === 0);
+			await frame.waitForFunction(isSharp, DENSITY, { timeout: 10_000 });
+			assert.deepEqual([await note.isVisible(), await started()], [false, 2]);
+
+			await frame.evaluate(() => (window.refuses = true));
+			await larger();
+			await note.waitFor();
+			await frame.waitForFunction(() => {
+				const canvas = document.querySelector('[role="group"] canvas');
+				return canvas.getBoundingClientRect().width > 0 && canvas.width > 0;
+			});
+			await frame.evaluate(() => (window.refuses = false));
+
+			await frame.evaluate(() => (window.stops = { page: 3, times: Number.POSITIVE_INFINITY }));
+			const before = await started();
+			await page(3);
+			await frame.waitForTimeout(3_000);
+			assert.equal(await started(), before + 2, "a page that is too heavy is not tried once more and no oftener");
+			assert.equal(await frame.evaluate(() => document.querySelectorAll('[aria-label^="Page 3 of"] canvas').length), 0);
+			await page(1);
+			await frame.waitForFunction(isSharp, DENSITY, { timeout: 10_000 });
+		},
+	},
+	"neighbours.pdf": {
+		bytes: pdf({
+			pages: 2,
+			content: crowded,
+			kids: "3 0 R 6 0 R",
+			more: ["<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 7 0 R /Resources << >> >>", packedForm(crowded)],
+		}),
+		hurries: 2,
+		async uses(frame) {
+			await frame.waitForFunction(isSharp, DENSITY, { timeout: 20_000 });
+			assert.ok((await frame.evaluate(() => document.querySelectorAll('[aria-label^="Page 2 of"] canvas').length)) > 0);
+			assert.equal(await frame.getByText("Parts of this PDF could not be drawn.").isVisible(), false);
+			assert.equal(await frame.evaluate(() => window.workers.length), 2, "a page was stopped for what the one before it took");
+		},
+	},
 	"scan.pdf": {
 		bytes: pdf({
 			content: "q 595 0 0 842 0 0 cm /I Do Q",
@@ -376,36 +460,38 @@ const app = await listenLoopback(
 );
 
 const MOST_MB = {
-	"plain.pdf": [339, 550],
-	"danish.pdf": [367, 612],
-	"field.pdf": [339, 583],
-	"fields.pdf": [356, 605],
-	"clipped.pdf": [339, 582],
-	"unstarted.pdf": [334, 582],
-	"closes.pdf": [340, 583],
-	"script.pdf": [338, 582],
-	"address.pdf": [339, 584],
-	"link.pdf": [338, 583],
-	"pages.pdf": [525, 974],
-	"second.pdf": [507, 762],
-	"scan.pdf": [428, 744],
-	"leaves.pdf": [338, 582],
-	"repeats.pdf": [337, 583],
-	"vast.pdf": [322, 555],
-	"lies.pdf": [340, 581],
-	"crowd.pdf": [356, 611],
-	"locked.pdf": [277, 445],
-	"disguised.pdf": [248, 388],
-	"both.pdf": [278, 446],
-	"unpacks.pdf": [401, 598],
-	"flood.pdf": [398, 584],
-	"endless.pdf": [438, 641],
-	"plain.pdf small": [260, 456],
-	"scan.pdf small": [349, 523],
-	"crowd.pdf small": [289, 483],
-	"unpacks.pdf small": [343, 525],
-	"flood.pdf small": [340, 518],
-	"endless.pdf small": [372, 549],
+	"plain.pdf": [338, 552],
+	"danish.pdf": [366, 614],
+	"field.pdf": [340, 587],
+	"fields.pdf": [357, 607],
+	"clipped.pdf": [335, 586],
+	"unstarted.pdf": [337, 586],
+	"closes.pdf": [337, 585],
+	"script.pdf": [333, 586],
+	"address.pdf": [334, 585],
+	"link.pdf": [338, 586],
+	"pages.pdf": [525, 1034],
+	"second.pdf": [549, 796],
+	"stopped.pdf": [397, 682],
+	"neighbours.pdf": [662, 934],
+	"scan.pdf": [429, 746],
+	"leaves.pdf": [339, 586],
+	"repeats.pdf": [337, 586],
+	"vast.pdf": [317, 557],
+	"lies.pdf": [333, 586],
+	"crowd.pdf": [356, 612],
+	"locked.pdf": [278, 450],
+	"disguised.pdf": [249, 396],
+	"both.pdf": [281, 450],
+	"unpacks.pdf": [402, 603],
+	"flood.pdf": [399, 603],
+	"endless.pdf": [505, 697],
+	"plain.pdf small": [261, 456],
+	"scan.pdf small": [349, 525],
+	"crowd.pdf small": [289, 481],
+	"unpacks.pdf small": [343, 523],
+	"flood.pdf small": [340, 523],
+	"endless.pdf small": [406, 586],
 };
 const HEADED = process.env.QORPERA_WEB_TEST_HEADED === "1";
 const MEASURED = engine === "webkit" && process.platform === "linux";
@@ -430,11 +516,12 @@ const browser = await playwright[engine].launch({
 });
 try {
 	for (const [name, small] of [...names.map((each) => [each, false]), ...names.filter((each) => ON_A_PHONE.has(each)).map((each) => [each, true])]) {
-		const { says, uses, ends, incomplete = false, ink = 0.05 } = cases[name];
+		const { says, uses, ends, hurries = 0, incomplete = false, ink = 0.05 } = cases[name];
 		visits.length = asked.length = 0;
 		const before = new Set(pages());
 		const context = await browser.newContext({ viewport: small ? { width: 390, height: 844 } : { width: 900, height: 900 }, deviceScaleFactor: DENSITY });
 		if (small) await context.addInitScript(() => Object.defineProperty(navigator, "deviceMemory", { value: 2 }));
+		await context.addInitScript(IN_THE_FRAME, hurries);
 		const page = await context.newPage();
 		const met = { dialogs: 0, tabs: 0, refused: [] };
 		page.on("dialog", (dialog) => {

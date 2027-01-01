@@ -12,10 +12,11 @@ const SEED = Number(process.env.QORPERA_PDF_STROKES_SEED ?? 20270101);
 const FILES = Number(process.env.QORPERA_PDF_STROKES_FILES ?? 20);
 const PAGES = 100;
 const SIDE = 200;
-// WHY: edges that meet are covered otherwise one by one than as one: by 94 of 255 at most in the open of one drawing (1/e),
-// by nothing in the open of both. A line too many or too few makes 127. The outermost pixels are never in the open: a
-// path that leaves the picture is cut off there, in steps that depend on its length.
-const SOFT = 96;
+// WHY: a browser sets the soft edge of a long path in quarters, and edges that lie on each other get darker one by one, so
+// single pixels may differ by much. A line too many or too few differs along its length, in the open of one drawing or in
+// a busy place. In the open of both drawings nothing may differ. Right ones have 17 busy pixels and 1 lone one at most.
+const LONE = { apart: 96, pixels: 4 };
+const BUSY = { apart: 72, pixels: 24 };
 const BEYOND = "9".repeat(45);
 const STROKES = join(WEB_ROOT, "src/pdf-frame/strokes.ts");
 
@@ -69,12 +70,14 @@ function pageOf(next) {
 		() => `${some(["W", "W*"])} ${some(["3 w", "1 0 0 RG", "q Q"])} ${strokes()}`,
 		() => `${path()} ${some(["f", "f*", "B", "B*", "b", "n"])}`,
 		() => `${some([0, 0.3, 1, 2, 5, 12])} w`,
+		// WHY: joining no dashes is caution: without that rule only a few pixels at their ends differ, and this test passes.
 		() => `${some(["[] 0", "[6 3] 0", "[2 4 8] 3", "[0 7] 0"])} d`,
 		() => `${some([0, 1, 2])} J ${some([0, 1, 2])} j ${some([1, 4, 10])} M`,
 		() => `${colour()} ${some(["RG", "RG", "rg"])}`,
 		() => `${some([0, 0.2, 0.4])} ${some(["G", "g"])}`,
 		() => `${some(["0 1 1 0 K", "1 0 0 0 K"])}`,
 		() => `/${some(["Opaque", "Opaque", "Normal", "Half", "Multiply", "Mask"])} gs`,
+		() => `/Half gs 12 w ${strokes()}`,
 		() => `/Pattern CS /${some(["Tiles", "Shade"])} SCN`,
 		() => `${some(["0.7 0 0 0.7 20 20", "1 0.2 -0.2 1 10 0", "1.3 0 0 0.6 0 40", "-1 0 0 1 200 0"])} cm`,
 		() => `/${some(["Form", "Group"])} Do`,
@@ -192,10 +195,12 @@ async function draw({ pdf }, number, scale) {
 	return canvas;
 }
 const pixels = (canvas) => canvas.getContext("2d").getImageData(0, 0, canvas.width, canvas.height).data;
-function inTheOpen(data, width, at) {
+function outermost(data, width, at) {
 	const column = (at / 4) % width;
 	const row = (at / 4 - column) / width;
-	if (column === 0 || row === 0 || column === width - 1 || row === data.length / 4 / width - 1) return false;
+	return column === 0 || row === 0 || column === width - 1 || row === data.length / 4 / width - 1;
+}
+function inTheOpen(data, width, at) {
 	for (const down of [-width, 0, width])
 		for (const right of [-1, 0, 1]) {
 			const other = at + (down + right) * 4;
@@ -204,16 +209,20 @@ function inTheOpen(data, width, at) {
 	return true;
 }
 function compare(one, two, width) {
-	let soft = 0, most = 0, wrong = 0, where;
+	let soft = 0, most = 0, plain = 0, lone = 0, busy = 0, where;
 	for (let at = 0; at < one.length; at += 4) {
 		const apart = Math.max(Math.abs(one[at] - two[at]), Math.abs(one[at + 1] - two[at + 1]), Math.abs(one[at + 2] - two[at + 2]));
 		if (!apart) continue;
 		soft++;
 		most = Math.max(most, apart);
+		if (outermost(one, width, at)) continue;
 		const open = Number(inTheOpen(one, width, at)) + Number(inTheOpen(two, width, at));
-		if ((open === 2 && apart > 8) || (open === 1 && apart > ${SOFT})) { wrong++; where ??= [(at / 4) % width, Math.floor(at / 4 / width), apart]; }
+		if (open === 2 && apart > 8) plain++;
+		if (open === 1 && apart > ${LONE.apart}) lone++;
+		if (apart > ${BUSY.apart}) busy++;
+		if (open && apart > ${LONE.apart}) where ??= [(at / 4) % width, Math.floor(at / 4 / width), apart];
 	}
-	return { soft, most, wrong, where };
+	return { soft, most, lone, busy, where, wrong: plain || (lone > ${LONE.pixels} ? lone : 0) || (busy > ${BUSY.pixels} ? busy : 0) };
 }
 window.run = async (url, scale) => {
 	const bytes = new Uint8Array(await (await fetch(url)).arrayBuffer());
@@ -262,7 +271,7 @@ try {
 	tab.on("pageerror", (error) => console.log("page:", String(error).slice(0, 200)));
 	await tab.goto(app.origin);
 	await tab.waitForFunction(() => window.ready === true);
-	let drawings = 0, away = 0, differ = 0, most = 0, pixels = 0;
+	let drawings = 0, away = 0, differ = 0, most = 0, pixels = 0, busy = 0, lone = 0;
 	const wrong = [];
 	for (const [file, contents] of files.entries()) {
 		const result = await tab.evaluate(([url, scale]) => window.run(url, scale), [`/${file}.pdf`, file % 2 ? 1 : 2]);
@@ -272,10 +281,12 @@ try {
 			if (found.soft) differ++;
 			pixels += found.soft;
 			most = Math.max(most, found.most);
+			busy = Math.max(busy, found.busy);
+			lone = Math.max(lone, found.lone);
 			if (found.wrong) wrong.push({ file, index, ...found, content: contents[index] });
 		}
 	}
-	console.log(`${engine}: ${drawings} drawings from seed ${SEED}, ${away} strokes joined into others, ${differ} drawings differ at soft edges (${pixels} pixels, by ${most} at most), ${wrong.length} are wrong`);
+	console.log(`${engine}: ${drawings} drawings from seed ${SEED}, ${away} strokes joined into others, ${differ} drawings differ at soft edges (${pixels} pixels, by ${most} at most, ${busy} a drawing by more than ${BUSY.apart}, ${lone} in the open), ${wrong.length} are wrong`);
 	for (const each of wrong.slice(0, 5)) {
 		console.log(`file ${each.file}, page ${each.index + 1}: ${each.wrong} pixels, first at ${each.where}${each.file === 0 && SHOWN[each.index] ? `: ${SHOWN[each.index][1]}` : ""}\n${each.content}`);
 		if (process.env.QORPERA_PDF_STROKES_OUT)

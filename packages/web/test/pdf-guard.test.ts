@@ -24,9 +24,12 @@ import { LARGE_SCREEN, SMALL_DEVICE } from "../src/pdf-frame/limits.ts";
 
 const MB = 1024 * 1024;
 const { scope, sent } = worker;
-const nextPage = (limit: number = LARGE_SCREEN.page) => {
-	for (const listener of worker.heard) listener({ data: { guard: "page", limit } });
+const hear = (data: unknown) => {
+	for (const listener of worker.heard) listener({ data });
 };
+const nextPage = (limit: number = LARGE_SCREEN.page, page = 1) => hear({ guard: "page", limit, page });
+const ask = (streamId: number, page: number) =>
+	hear({ action: "GetOperatorList", streamId, data: { pageIndex: page - 1 } });
 const heavy = () => sent.filter(({ message }) => (message as { guard?: string }).guard === "heavy").length;
 const stroke = (x: number) => [STEP.stroke, [new Float32Array([0, x, 0, 1, x, 1])], new Float32Array([x, 0, x, 1])];
 const batch = (fn: number, argsArray: unknown[], streamId = 1) => ({
@@ -34,6 +37,7 @@ const batch = (fn: number, argsArray: unknown[], streamId = 1) => ({
 	chunk: { fnArray: argsArray.map(() => fn), argsArray, length: argsArray.length, lastChunk: false },
 });
 beforeEach(() => {
+	for (let streamId = 0; streamId < 1000; streamId++) hear({ stream: 1, streamId });
 	nextPage();
 	sent.length = 0;
 });
@@ -81,13 +85,14 @@ it("shows ordinary scans and a phone's photo, and leaves out what is larger", ()
 });
 
 it("sends strokes on as one, with their memory, and everything else as it is", () => {
-	const message = { ...batch(STEP.constructPath, [stroke(1), stroke(2)]), stream: 3 };
+	ask(1, 1);
+	const message = { ...batch(STEP.constructPath, [stroke(1), stroke(2)]), stream: 4 };
 	const before = message.chunk.argsArray as [number, [Float32Array], Float32Array][];
 	const other = new ArrayBuffer(8);
 	scope.postMessage(message, [other, ...before.flatMap(([, [data], box]) => [data.buffer, box.buffer])]);
 	const { message: after, transfer } = sent[0] as { message: typeof message; transfer: unknown[] };
 	const [, [data], box] = after.chunk.argsArray[0] as [number, [Float32Array], Float32Array];
-	expect([after.stream, after.streamId, after.chunk.length, after.chunk.lastChunk]).toEqual([3, 1, 1, false]);
+	expect([after.stream, after.streamId, after.chunk.length, after.chunk.lastChunk]).toEqual([4, 1, 1, false]);
 	expect(transfer).toEqual([other, data.buffer, box.buffer]);
 	scope.postMessage("plain", [other]);
 	scope.postMessage({ chunk: { items: [] } });
@@ -95,13 +100,62 @@ it("sends strokes on as one, with their memory, and everything else as it is", (
 });
 
 it("remembers for each page's own stream that its strokes show through", () => {
+	for (const streamId of [7, 8]) ask(streamId, 1);
 	scope.postMessage({ streamId: 7, chunk: { fnArray: [9], argsArray: [[[["CA", 0.4]]]], length: 1 } });
 	for (const streamId of [7, 8]) scope.postMessage(batch(STEP.constructPath, [stroke(1), stroke(2)], streamId));
 	expect(sent.slice(1).map(({ message }) => (message as { chunk: { length: number } }).chunk.length)).toEqual([2, 1]);
+	sent.length = 0;
+	scope.postMessage(batch(STEP.constructPath, [stroke(1), stroke(2)], 99));
+	expect((sent[0]!.message as { chunk: { length: number } }).chunk.length).toBe(2);
+});
+
+it("begins a page's sum when no other page runs any more, so nothing of theirs is charged to it", () => {
+	const fills = (streamId: number, batches: number) => {
+		for (let n = 0; n < batches; n++)
+			scope.postMessage(
+				batch(
+					12,
+					Array.from({ length: 1000 }, () => [1]),
+					streamId,
+				),
+			);
+	};
+	const begun = () => sent.filter(({ message }) => (message as { guard?: string }).guard === "begun").length;
+	for (const ends of [
+		() => hear({ stream: 1, streamId: 1 }),
+		() => scope.postMessage({ stream: 3, streamId: 1 }),
+		() => scope.postMessage({ stream: 5, streamId: 1 }),
+	]) {
+		hear({ action: "GetPage", data: { pageIndex: 4 } });
+		ask(1, 1);
+		nextPage(LARGE_SCREEN.page, 1);
+		fills(1, 40);
+		sent.length = 0;
+		nextPage(LARGE_SCREEN.page, 2);
+		fills(1, 40);
+		scope.qorperaPdfGrow(1);
+		expect(begun()).toBe(0);
+		ends();
+		expect(begun()).toBe(1);
+		ask(2, 2);
+		fills(2, 80);
+		expect(heavy()).toBe(0);
+		expect(() => fills(2, 10)).toThrow("too heavy");
+		expect(sent.at(-1)!.message).toEqual({ guard: "heavy", page: 2 });
+		hear({ stream: 1, streamId: 2 });
+	}
+	ask(1, 1);
+	nextPage(LARGE_SCREEN.page, 1);
+	expect(begun()).toBe(2);
+	fills(1, 80);
+	nextPage(LARGE_SCREEN.page, 2);
+	expect(() => fills(1, 10)).toThrow("too heavy");
+	expect(sent.at(-1)!.message).toEqual({ guard: "heavy", page: 1 });
 });
 
 it("stops a page with too many steps, read or sent, and too many letters", () => {
 	const many = (fn: number, args: (at: number) => unknown, batches: number) => {
+		ask(30, 1);
 		nextPage();
 		sent.length = 0;
 		for (let n = 0; n < batches; n++)
@@ -109,7 +163,7 @@ it("stops a page with too many steps, read or sent, and too many letters", () =>
 				batch(
 					fn,
 					Array.from({ length: 1000 }, (_, at) => args(at)),
-					30 + n,
+					30,
 				),
 			);
 	};

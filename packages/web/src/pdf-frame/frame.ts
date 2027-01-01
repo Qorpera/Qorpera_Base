@@ -8,7 +8,7 @@ import {
 	TextLayer,
 } from "../vendor/pdfjs/pdf.mjs";
 import { free } from "./free.ts";
-import type { PdfGuardMessage } from "./limits.ts";
+import { DOCUMENT, type PdfGuardMessage } from "./limits.ts";
 import type { PdfData, PdfDataKind, PdfFailure, PdfFrameMessage, PdfOpen } from "./messages.ts";
 
 const MAX_PAGES = 1000;
@@ -19,6 +19,7 @@ const MAX_TEXT = 20_000;
 const TEXT_MS = 10_000;
 const DENSITY_MS = 1000;
 const LEAVING_MS = 300;
+const MOST_STOPS = 2;
 const SHEET = `
 .text, .words { position: absolute; left: 0; top: 0; z-index: 1; overflow: clip; color: transparent; }
 .words { right: 0; bottom: 0; overflow: hidden; font: 8px/1 sans-serif; white-space: pre-wrap; }
@@ -72,6 +73,7 @@ interface Slot {
 	plain?: HTMLElement;
 	words?: string;
 	unread?: boolean;
+	stops: number;
 }
 
 const step = () => (Number.isInteger(window.devicePixelRatio) ? window.devicePixelRatio : 1);
@@ -85,6 +87,8 @@ class Job {
 	readonly halted: Promise<never>;
 	halt!: () => void;
 	task?: RenderTask;
+	stopped = false;
+	unwanted = false;
 
 	constructor(slot: Slot, kind: Job["kind"], part?: Part) {
 		this.slot = slot;
@@ -159,14 +163,16 @@ async function start(message: PdfOpen, heard: (message: PdfGuardMessage) => void
 	const reader = spawn(message.reader);
 	const painter = spawn(message.painter);
 	movePictures(painter);
+	let over = false;
 	const end = () => {
+		over = true;
 		reader.terminate();
 		painter.terminate();
 	};
 	reader.addEventListener("message", (event: MessageEvent<PdfGuardMessage | null>) => {
-		if (event.data?.guard) heard(event.data);
+		if (event.data?.guard && !over) heard(event.data);
 	});
-	reader.postMessage({ guard: "page", limit: message.limits.page });
+	reader.postMessage({ guard: "page", limit: message.limits.page, page: DOCUMENT });
 	GlobalWorkerOptions.workerPort = reader;
 	GlobalWorkerOptions.rendererPorts = [painter];
 	try {
@@ -214,6 +220,7 @@ class Pages {
 	#room = 0;
 	#density = 0;
 	#job: Job | undefined;
+	#begun: (() => void) | undefined;
 	#engine: Engine;
 	#stopped = false;
 	#kept: PDFPageProxy | undefined;
@@ -265,7 +272,7 @@ class Pages {
 				"aria-label",
 				open.words.page.replace("{page}", String(number)).replace("{pages}", String(this.#pages)),
 			);
-			this.#slots.push({ number, el, ...first, left: 0, top: 0, tall: 0 });
+			this.#slots.push({ number, el, ...first, left: 0, top: 0, tall: 0, stops: 0 });
 			this.#sheet.append(el);
 		}
 		if (shown < this.#pages)
@@ -293,17 +300,22 @@ class Pages {
 
 	heard(message: PdfGuardMessage): void {
 		const job = this.#job;
-		if (message.guard === "incomplete") {
+		if (message.guard === "begun") this.#begun?.();
+		else if (message.guard === "incomplete") {
 			if (job?.kind !== "text") this.incomplete();
-		} else if (job?.kind === "text" || this.#slots.some(({ whole }) => whole?.canvas)) {
-			this.#stop(job);
-		} else fail("heavy");
+		} else if (job && (message.page === job.slot.number || message.page === DOCUMENT)) this.#stop(job);
+		else this.#stopped = true;
 	}
 
-	#stop(job: Job | undefined): void {
-		this.#stopped = true;
+	#stop(job: Job): void {
+		this.#stopped = job.stopped = true;
 		this.#engine.end();
-		job?.halt();
+		job.halt();
+	}
+
+	#mayTryAgain({ slot, stopped }: Job): boolean {
+		if (stopped) slot.stops++;
+		return stopped && slot.stops < MOST_STOPS;
 	}
 
 	incomplete(): void {
@@ -454,19 +466,25 @@ class Pages {
 		const whole: Job[] = [];
 		for (const slot of within(reach)) {
 			const part = this.#whole(slot);
-			const fits = slot.whole?.across === part.across;
+			const ended = slot.stops >= MOST_STOPS;
+			const fits = ended || slot.whole?.across === part.across;
 			if (!fits) whole.push(new Job(slot, "whole", part));
-			const detail = seen.includes(slot) ? this.#detail(slot, part) : undefined;
+			const detail = seen.includes(slot) && !ended ? this.#detail(slot, part) : undefined;
 			if (!detail) {
 				if (fits) this.#drop(slot, "detail");
 			} else if (detail !== slot.detail) sharp.push(new Job(slot, "detail", detail));
 			// WHY: stretched under the sharp part it is not seen, and browsers keep tiles of it for several screens.
-			if (slot.whole?.canvas) slot.whole.canvas.hidden = detail !== undefined && detail === slot.detail;
+			if (slot.whole?.canvas)
+				slot.whole.canvas.hidden =
+					detail !== undefined && detail === slot.detail && slot.detail.canvas !== undefined;
 		}
 		for (const slot of this.#slots) {
 			if (!near.includes(slot)) this.#drop(slot, "whole");
 			if (!seen.includes(slot)) this.#drop(slot, "detail");
-			if (!near.includes(slot)) this.#rest(slot);
+			if (!near.includes(slot)) {
+				slot.stops = 0;
+				this.#rest(slot);
+			}
 		}
 		const jobs = [...whole.filter(({ slot }) => seen.includes(slot) && !slot.whole), ...sharp, ...whole];
 		const next = jobs[0];
@@ -478,7 +496,10 @@ class Pages {
 					kind === now.kind &&
 					(part === now.part || (kind === "whole" && part?.across === now.part?.across)),
 			);
-			if (next && (!wanted || (seen.includes(next.slot) && !seen.includes(now.slot)))) now.task?.cancel();
+			if (next && (!wanted || (seen.includes(next.slot) && !seen.includes(now.slot)))) {
+				now.unwanted = true;
+				now.task?.cancel();
+			}
 			return;
 		}
 		if (next) {
@@ -486,7 +507,7 @@ class Pages {
 			return;
 		}
 		const unread =
-			near.find((slot) => slot.whole && !slot.layer && !slot.unread) ??
+			near.find((slot) => slot.whole && slot.stops < MOST_STOPS && !slot.layer && !slot.unread) ??
 			this.#slots.find(
 				(slot) =>
 					slot.number <= this.#open.limits.words &&
@@ -500,13 +521,18 @@ class Pages {
 	async #page(job: Job): Promise<PDFPageProxy | undefined> {
 		if (this.#stopped) {
 			this.#stopped = false;
+			this.#engine.end();
 			await new Promise((done) => setTimeout(done, LEAVING_MS));
 			this.#kept = undefined;
 			this.#engine = await start(this.#open, (message) => this.heard(message));
 		}
 		const { pdf, reader } = this.#engine;
-		reader.postMessage({ guard: "page", limit: this.#open.limits.page });
 		const { slot } = job;
+		const begun = new Promise<void>((done) => {
+			this.#begun = done;
+		});
+		reader.postMessage({ guard: "page", limit: this.#open.limits.page, page: slot.number });
+		await Promise.race([begun, job.halted]);
 		const page = await Promise.race([pdf.getPage(slot.number), job.halted]);
 		const size = page.getViewport({ scale: 1 });
 		if (Math.abs(size.width - slot.width) <= 0.5 && Math.abs(size.height - slot.height) <= 0.5) return page;
@@ -525,7 +551,7 @@ class Pages {
 		say({ type: "drawing" });
 		try {
 			const page = await this.#page(job);
-			if (!page) return;
+			if (!page || job.unwanted) return;
 			if (this.#kept !== page) this.#kept?.cleanup();
 			this.#kept = page;
 			const canvas = make("canvas", "position:absolute");
@@ -541,14 +567,16 @@ class Pages {
 			for (const [, held] of page.objs) free(held?.data);
 			this.#drop(slot, kind);
 			slot[kind] = { ...part, canvas };
+			slot.stops = 0;
 			this.#put(slot, slot[kind]);
 			if (kind === "whole") slot.el.prepend(canvas);
 			else slot.el.append(canvas);
 		} catch (error) {
-			if ((error as Error | null)?.name !== "RenderingCancelledException") {
+			if ((error as Error | null)?.name !== "RenderingCancelledException" && !this.#mayTryAgain(job)) {
 				if (kind === "detail") this.#drop(slot, kind);
 				slot[kind] = { ...part, canvas: slot[kind]?.canvas };
-				this.incomplete();
+				if (job.stopped && !this.#slots.some(({ whole }) => whole?.canvas)) fail("heavy");
+				else this.incomplete();
 			}
 		} finally {
 			say({ type: "drawn" });
@@ -564,7 +592,9 @@ class Pages {
 	async #read(job: Job, near: boolean): Promise<void> {
 		const { slot } = job;
 		this.#job = job;
+		let inTime = true;
 		const late = setTimeout(() => {
+			inTime = false;
 			this.#stop(job);
 		}, TEXT_MS);
 		try {
@@ -593,7 +623,7 @@ class Pages {
 				slot.el.append(layer);
 			} else this.#rest(slot);
 		} catch {
-			slot.unread = true;
+			slot.unread = !(job.stopped && inTime && slot.unread === undefined);
 		} finally {
 			clearTimeout(late);
 			this.#end(job);

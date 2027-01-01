@@ -1,5 +1,5 @@
 import { free } from "./free.ts";
-import type { PdfGuardMessage } from "./limits.ts";
+import { DOCUMENT, type PdfGuardMessage } from "./limits.ts";
 import { buffersOf, type Drawn, joinStrokes, nothingDrawn, STEP, type Steps } from "./strokes.ts";
 
 const READ_BYTES = 330;
@@ -13,7 +13,24 @@ const PACKED_PIECE = 4096;
 const LEFT_OUT =
 	/Image exceeded maximum|Unable to decode image|ignoring (?:the rest of the image|errors|sub-stream|XObject|Shading|shading|pattern|ColorSpace)/;
 
+const STREAM = { cancel: 1, close: 3, error: 5 };
+
+interface Asked {
+	readonly guard?: unknown;
+	readonly limit?: number;
+	readonly page?: number;
+	readonly action?: unknown;
+	readonly stream?: number;
+	readonly streamId?: number;
+	readonly data?: { readonly pageIndex?: number };
+}
+
+interface Running extends Drawn {
+	readonly page: number;
+}
+
 interface Sent {
+	readonly stream?: number;
 	readonly streamId?: number;
 	readonly chunk?: Partial<Steps>;
 }
@@ -28,22 +45,44 @@ interface Reader {
 
 const worker = globalThis as unknown as Reader;
 const send = worker.postMessage.bind(worker);
-const streams = new Map<number, Drawn>();
+const running = new Map<number, Running>();
+let next: Asked | undefined;
+let page = DOCUMENT;
 let limit = 0;
 let spent = 0;
 
 function spend(bytes: number): void {
 	spent += bytes;
 	if (spent <= limit) return;
-	send({ guard: "heavy" } satisfies PdfGuardMessage);
+	send({ guard: "heavy", page } satisfies PdfGuardMessage);
 	throw new Error("This page is too heavy to draw");
 }
 
-worker.addEventListener("message", (event) => {
-	const message = event.data as { readonly guard?: unknown; readonly limit?: number } | null;
-	if (message?.guard !== "page") return;
-	limit = message.limit ?? 0;
+// WHY: a buffer or a picture is asked for without its page, so a page's sum begins when no other page runs any more.
+function begin(): void {
+	if (!next || [...running.values()].some((each) => each.page !== next?.page)) return;
+	page = next.page ?? DOCUMENT;
+	limit = next.limit ?? 0;
 	spent = 0;
+	next = undefined;
+	send({ guard: "begun" } satisfies PdfGuardMessage);
+}
+
+function ended(streamId: number): void {
+	running.delete(streamId);
+	begin();
+}
+
+worker.addEventListener("message", (event) => {
+	const message = (event.data ?? {}) as Asked;
+	const { guard, action, stream, streamId, data } = message;
+	if (guard === "page") {
+		next = message;
+		begin();
+	} else if (streamId === undefined) return;
+	else if (stream === STREAM.cancel) ended(streamId);
+	else if (action !== undefined && data?.pageIndex !== undefined)
+		running.set(streamId, { ...nothingDrawn(), page: data.pageIndex + 1 });
 });
 
 worker.qorperaPdfFree = free;
@@ -75,15 +114,14 @@ function cost(steps: Steps): number {
 }
 
 worker.postMessage = (message, transfer) => {
-	const { chunk, streamId = -1 } = (message ?? {}) as Sent;
+	const { chunk, stream, streamId = -1 } = (message ?? {}) as Sent;
 	if (!chunk?.fnArray) {
 		send(message, transfer);
+		if (stream === STREAM.close || stream === STREAM.error) ended(streamId);
 		return;
 	}
 	const before = chunk as Steps;
-	const drawn = streams.get(streamId) ?? nothingDrawn();
-	streams.set(streamId, drawn);
-	const joined = joinStrokes(before, drawn);
+	const joined = joinStrokes(before, running.get(streamId) ?? { ...nothingDrawn(), plain: false });
 	spend(before.length * READ_BYTES + cost(joined));
 	const old = buffersOf(before);
 	const kept = (transfer ?? []).filter((each) => !old.has(each));
