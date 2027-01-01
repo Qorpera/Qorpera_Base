@@ -6328,7 +6328,7 @@ describe("a run of a repository's checks in the session's machine (own code stor
 		without?.refused?.told();
 		expect((await turn.secrets?.resolve({ ...command, commandId: randomUUID() }, f.signal))?.refused).toBeUndefined();
 		expect(refusals()).toEqual([
-			{ event: "coding-secrets-refused", workerId, repository: "acme/shop", why: "taken_off" },
+			{ event: "coding-secrets-refused", workerId, repository: "acme/shop", why: "taken_off", hadSecrets: true },
 		]);
 		const logged = JSON.stringify(f.logged);
 		for (const value of Object.values(values).flatMap((one) => Object.values(one)))

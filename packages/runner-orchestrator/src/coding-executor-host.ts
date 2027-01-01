@@ -1214,8 +1214,8 @@ export class LxdCodingExecutorHost implements CodingExecutorHost {
 				if (!refused) return resolved;
 				const told = () => {
 					refused.told();
-					for (const { repository, why } of refused.of)
-						this.#checksReport({ event: "coding-secrets-refused", workerId: request.workerId, repository, why });
+					for (const one of refused.of)
+						this.#checksReport({ event: "coding-secrets-refused", workerId: request.workerId, ...one });
 				};
 				return { ...resolved, refused: { of: refused.of, told } };
 			},
