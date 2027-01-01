@@ -12,6 +12,7 @@ import {
 	type JsonValue,
 	parseCloudCodingPullRequest,
 	parseCloudCodingRepository,
+	type ThreadSecrets,
 	UUID_PATTERN as UUID,
 } from "@qorpera/contracts";
 import { withAbortScopes } from "./abort-scope.ts";
@@ -494,7 +495,7 @@ function codingObject(value: unknown, label = "Invalid coding turn authority"): 
 
 export const CLOUD_CODING_TURN_READ_BUDGET_MS = 30_000;
 
-async function codingTurnRead<T>(read: (signal: AbortSignal) => Promise<T>, signal: AbortSignal): Promise<T> {
+export async function codingTurnRead<T>(read: (signal: AbortSignal) => Promise<T>, signal: AbortSignal): Promise<T> {
 	const by = performance.now() + CLOUD_CODING_TURN_READ_BUDGET_MS;
 	let last: unknown;
 	for (let attempt = 0; ; attempt += 1) {
@@ -530,6 +531,7 @@ export interface CloudCodingTurnContext {
 	};
 	machine: { newDisk: boolean };
 	readonly secretNames: readonly string[];
+	readonly threadSecrets?: ThreadSecrets;
 }
 export interface CloudCodingTurnCommand {
 	commandId: string;
@@ -639,7 +641,7 @@ export function parseCloudCodingTurnContext(
 	const item = closedRecord(
 		value,
 		["schema", "workerId", "sequence", "input", "earlierTurns", "omittedEarlierTurns", "commands"],
-		["machine", "secretNames"],
+		["machine", "secretNames", "threadSecrets"],
 	);
 	if (
 		item.schema !== "qorpera.coding-turn-context/v2" ||
@@ -729,21 +731,8 @@ export function parseCloudCodingTurnContext(
 		throw new Error("CODING_TURN_CONTEXT_INVALID");
 	const machine = Object.hasOwn(item, "machine") ? closedRecord(item.machine, ["newDisk"]) : { newDisk: false };
 	if (typeof machine.newDisk !== "boolean") throw new Error("CODING_TURN_CONTEXT_INVALID");
-	let secretNames: readonly string[] = [];
-	if (Object.hasOwn(item, "secretNames")) {
-		if (!Array.isArray(item.secretNames) || item.secretNames.length > 256)
-			throw new Error("CODING_TURN_CONTEXT_INVALID");
-		const seen = new Set<string>();
-		const parsedNames: string[] = [];
-		for (const name of item.secretNames) {
-			if (typeof name !== "string" || !SECRET_NAME.test(name) || seen.has(name))
-				throw new Error("CODING_TURN_CONTEXT_INVALID");
-			seen.add(name);
-			parsedNames.push(name);
-		}
-		parsedNames.sort();
-		secretNames = Object.freeze(parsedNames);
-	}
+	const secretNames = Object.hasOwn(item, "secretNames") ? parseSecretNames(item.secretNames) : [];
+	const threadSecrets = Object.hasOwn(item, "threadSecrets") ? parseThreadSecrets(item.threadSecrets) : undefined;
 	return {
 		input: { from: current.from, text: current.text, answers },
 		earlierTurns,
@@ -768,7 +757,76 @@ export function parseCloudCodingTurnContext(
 		},
 		machine: { newDisk: machine.newDisk },
 		secretNames,
+		...(threadSecrets ? { threadSecrets } : {}),
 	};
+}
+
+function parseSecretNames(value: unknown): readonly string[] {
+	if (!Array.isArray(value) || value.length > 256) throw new Error("CODING_TURN_CONTEXT_INVALID");
+	const names = new Set<string>();
+	for (const name of value) {
+		if (typeof name !== "string" || !SECRET_NAME.test(name) || names.has(name))
+			throw new Error("CODING_TURN_CONTEXT_INVALID");
+		names.add(name);
+	}
+	return Object.freeze([...names].sort());
+}
+
+function parseThreadSecrets(value: unknown): ThreadSecrets {
+	const secrets = closedRecord(value, ["things", "leftOut"]);
+	if (!Array.isArray(secrets.things) || secrets.things.length > 256) throw new Error("CODING_TURN_CONTEXT_INVALID");
+	return {
+		things: secrets.things.map((entry) => {
+			const thing = closedRecord(entry, ["surfaceId", "names"]);
+			if (typeof thing.surfaceId !== "string" || !UUID.test(thing.surfaceId))
+				throw new Error("CODING_TURN_CONTEXT_INVALID");
+			return { surfaceId: thing.surfaceId, names: parseSecretNames(thing.names) };
+		}),
+		leftOut: parseSecretNames(secrets.leftOut),
+	};
+}
+
+export async function admitCodingExecution(options: {
+	readonly control: Pick<CloudCodingNativeControl, "call">;
+	readonly binding: CloudNativeToolBinding;
+	readonly identity: CloudNativeToolIdentity;
+	readonly binarySha256: string;
+	readonly specification: JsonValue;
+	readonly context: string;
+	readonly signal: AbortSignal;
+}): Promise<void> {
+	const { binding, identity, binarySha256 } = options;
+	const text = cloudToolJsonText(options.specification, CLOUD_NATIVE_TOOL_CATALOG_BYTES);
+	const contextSha256 = createHash("sha256").update(options.context).digest("hex");
+	const contextBytes = Buffer.byteLength(options.context);
+	const started = await options.control.call(
+		"qorpera_begin_native_coding_execution",
+		{
+			p_binding: binding,
+			p_binary_sha256: binarySha256,
+			p_runtime_bundle_sha256: identity.runtimeBundleSha256,
+			p_reasoning_policy_sha256: identity.reasoningPolicySha256,
+			p_tool_catalog_text: text,
+			p_context_sha256: contextSha256,
+			p_context_bytes: contextBytes,
+		},
+		options.signal,
+	);
+	const expected = {
+		schema: "qorpera.native-company-execution-start/v1",
+		runId: binding.runId,
+		jobId: binding.jobId,
+		leaseId: binding.leaseId,
+		binarySha256,
+		runtimeBundleSha256: identity.runtimeBundleSha256,
+		reasoningEffort: identity.reasoningEffort,
+		reasoningPolicySha256: identity.reasoningPolicySha256,
+		toolCatalogSha256: createHash("sha256").update(text).digest("hex"),
+		contextSha256,
+		contextBytes,
+	};
+	if (cloudToolJsonText(started) !== cloudToolJsonText(expected))
+		throw new Error("CODING_EXECUTION_ADMISSION_UNCONFIRMED");
 }
 
 export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
@@ -1063,7 +1121,6 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 			}
 			if (Buffer.byteLength(effectivePrompt) > promptBytes) throw new Error("CODING_TURN_CONTEXT_TOO_LARGE");
 		}
-		const effectiveContextSha256 = createHash("sha256").update(effectivePrompt).digest("hex");
 		let submitted = false;
 		let subagentManager: CloudSubagentManager | undefined;
 		const assertContext = async (checked: AbortSignal): Promise<void> => {
@@ -1417,37 +1474,16 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 					}
 				: {}),
 		};
-		const beginExecution = async (specification: JsonValue, checked: AbortSignal): Promise<void> => {
-			const text = cloudToolJsonText(specification, CLOUD_NATIVE_TOOL_CATALOG_BYTES);
-			const started = await this.#control.call(
-				"qorpera_begin_native_coding_execution",
-				{
-					p_binding: binding,
-					p_binary_sha256: this.#binarySha256,
-					p_runtime_bundle_sha256: initial.identity.runtimeBundleSha256,
-					p_reasoning_policy_sha256: initial.identity.reasoningPolicySha256,
-					p_tool_catalog_text: text,
-					p_context_sha256: effectiveContextSha256,
-					p_context_bytes: Buffer.byteLength(effectivePrompt),
-				},
-				checked,
-			);
-			const expected = {
-				schema: "qorpera.native-company-execution-start/v1",
-				runId: binding.runId,
-				jobId: binding.jobId,
-				leaseId: binding.leaseId,
+		const beginExecution = (specification: JsonValue, checked: AbortSignal): Promise<void> =>
+			admitCodingExecution({
+				control: this.#control,
+				binding,
+				identity: initial.identity,
 				binarySha256: this.#binarySha256,
-				runtimeBundleSha256: initial.identity.runtimeBundleSha256,
-				reasoningEffort: initial.identity.reasoningEffort,
-				reasoningPolicySha256: initial.identity.reasoningPolicySha256,
-				toolCatalogSha256: createHash("sha256").update(text).digest("hex"),
-				contextSha256: effectiveContextSha256,
-				contextBytes: Buffer.byteLength(effectivePrompt),
-			};
-			if (cloudToolJsonText(started) !== cloudToolJsonText(expected))
-				throw new Error("CODING_EXECUTION_ADMISSION_UNCONFIRMED");
-		};
+				specification,
+				context: effectivePrompt,
+				signal: checked,
+			});
 		const repositoryArea = initial.repository
 			? `code/${initial.repository.owner.toLowerCase()}/${initial.repository.name.toLowerCase()}`
 			: undefined;

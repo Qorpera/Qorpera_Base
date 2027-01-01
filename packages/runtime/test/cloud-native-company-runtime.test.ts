@@ -4244,6 +4244,51 @@ describe("Gemini 4 Neon conversation runs", () => {
 	});
 
 	it.each([
+		["hands the round of a thread to the threads and to nobody else, and records its plan's limit", true],
+		["refuses the round of a thread where no threads are carried", false],
+	])("%s", async (_what, carried) => {
+		const thread = { threadId: "7a000000-0000-4000-8000-000000000002", number: 1, round: 2 };
+		const resetsAt = new Date(Date.now() + 3600_000).toISOString();
+		const coding = vi.fn();
+		const execute = vi.fn(async (...given: unknown[]): Promise<never> => {
+			(given[2] as { onClaudeLimit?: (at: string) => void }).onClaudeLimit?.(resetsAt);
+			throw tagNativeRuntimeFailure(
+				new Error("CODING_CLAUDE_RATE_LIMITED"),
+				"coding-session",
+				"provider_failed",
+				"usage_limit",
+			);
+		});
+		const f = await claudeFixture(async () => undefined, true, {}, "company-worker", {
+			coding: { execute: coding },
+			...(carried ? { threads: { execute } } : {}),
+		});
+		const original = f.pathCall.getMockImplementation()!;
+		f.pathCall.mockImplementation(async (method, args, signal) => {
+			const answer = await original(method, args, signal);
+			if (method !== "qorpera_read_native_wake") return answer;
+			const wake = codingWake(answer as { payload: Record<string, unknown> }, "claude-code");
+			return { ...wake, parentRunId: null, payload: { ...wake.payload, parentRunId: null, thread } };
+		});
+		const error = await f.runtime
+			.execute(f.request, f.identityRoot, new AbortController().signal)
+			.catch((caught: unknown) => caught);
+		expect(coding).not.toHaveBeenCalled();
+		if (!carried) {
+			expect(String(error)).toContain("which this node does not carry");
+			return;
+		}
+		expect(String(error)).toContain("CODING_CLAUDE_RATE_LIMITED");
+		const context = execute.mock.calls[0]?.[2] as Record<string, unknown>;
+		expect(context.claude).toEqual({ model: "claude-opus-5-6", effort: "high" });
+		expect(context.mailTool).toMatchObject({ name: "send_mail" });
+		expect(context.review).toHaveProperty("control");
+		expect(rpcCalls(f, "qorpera_record_provider_usage_signal").map(([, args]) => args)).toMatchObject([
+			{ p_signal_kind: "usage_limit", p_resets_at: resetsAt },
+		]);
+	});
+
+	it.each([
 		["the Co-Founder", "company-runtime", true],
 		["the Co-Founder outside Surface-First", "company-runtime", false],
 		["a worker", "company-worker", true],

@@ -753,6 +753,55 @@ describe("worker dispatch and completion envelopes", () => {
 			),
 		).toThrow();
 	});
+	it("admits the round of a thread, which no run started, and only on Claude Code", () => {
+		const { identity, wake } = workerWakeFixture("worker-dispatch");
+		const thread = { threadId: randomUUID(), number: 1, round: 2 };
+		const round: CloudWakeEnvelope = {
+			...wake,
+			parentRunId: null,
+			payload: {
+				...wake.payload,
+				parentRunId: null,
+				species: "coding",
+				harness: "claude-code",
+				claude: { model: "claude-opus-5-6", effort: "high" },
+				todo: { todoKey: null, title: null, path: null },
+				outputFolder: null,
+				coding: {
+					harness: "claude-code",
+					repository: { host: "qorpera", owner: "company", name: "desk", baseBranch: "main" },
+					branch: `qorpera/coding/${wake.source.id}`,
+					baseSha: "a".repeat(40),
+					harnessSessionRef: null,
+					sequence: 1,
+					vmId: randomUUID(),
+				},
+				thread,
+			},
+		};
+		const parsed = parseCloudWakeEnvelope(round, identity);
+		expect(parsed.parentRunId).toBeNull();
+		expect(parsed.payload.thread).toEqual(thread);
+		const { harness: _harness, claude: _claude, ...withoutHarness } = round.payload;
+		for (const payload of [
+			{ ...round.payload, thread: undefined },
+			{ ...round.payload, thread: { ...thread, round: 0 } },
+			{ ...round.payload, thread: { ...thread, goal: "another" } },
+			{ ...round.payload, species: "in-house" },
+			withoutHarness,
+			{
+				...round.payload,
+				surfaceSession: {
+					sessionId: randomUUID(),
+					surfaceId: randomUUID(),
+					surfaceSlug: "website",
+					leaseToken: randomUUID(),
+				},
+			},
+		])
+			expect(() => parseCloudWakeEnvelope({ ...round, payload }, identity)).toThrow();
+		expect(() => parseCloudWakeEnvelope({ ...round, parentRunId: randomUUID() }, identity)).toThrow();
+	});
 	it("admits a plain worker Claude Code does by its harness, claude-code alone (20260930770000)", () => {
 		const { identity, wake } = workerWakeFixture("worker-dispatch");
 		const claude = { ...wake, payload: { ...wake.payload, harness: "claude-code" } };

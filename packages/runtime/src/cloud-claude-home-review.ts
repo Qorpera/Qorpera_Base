@@ -25,7 +25,7 @@ export const CLAUDE_REVIEW_HOOK_TOOLS = Object.freeze(["Write", "Edit", "Noteboo
 export type ClaudeReviewedFileTool = (typeof CLAUDE_REVIEW_HOOK_TOOLS)[number];
 export const CLAUDE_SUBAGENT_GUARD_HOOK_SECONDS = 15;
 export const CLAUDE_SUBAGENT_TERMINAL_TOOL_BLOCKED =
-	"SUBAGENT_TERMINAL_TOOL_BLOCKED: Only the parent session may call coding_finish or coding_ask. Return your findings to the parent session instead.";
+	"SUBAGENT_TERMINAL_TOOL_BLOCKED: Only the parent session may call this tool. Return your findings to the parent session instead.";
 
 export const CLAUDE_REPEAT_COMMAND =
 	"When you are woken because it was approved, run that exact command again with your Bash tool, unchanged and in the same folder. Made unchanged, it runs without another review.";

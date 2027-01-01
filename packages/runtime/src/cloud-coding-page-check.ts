@@ -67,6 +67,7 @@ export function decodePageCheckOutput(output: string): PageCheckReport | null {
 export async function runCodingPageCheck(options: {
 	readonly machine: StudioChatGptVoiceMachine;
 	readonly headSha: string;
+	readonly folder?: string;
 	readonly subpath?: string | null;
 	readonly repositoryName: string;
 	readonly operationKey: string;
@@ -81,7 +82,7 @@ export async function runCodingPageCheck(options: {
 		const result = await runStudioCodingCommand({
 			machine: options.machine,
 			key: `page-check:${key}`,
-			command: buildPageCheckCommand(options),
+			command: `${options.folder ? `cd ${shellQuote(options.folder)} && ` : ""}${buildPageCheckCommand(options)}`,
 			timeoutMs: BUDGET_MS + 20_000,
 			maxOutputBytes: 64 * 1024,
 			context,

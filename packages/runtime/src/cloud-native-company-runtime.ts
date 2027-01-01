@@ -12,6 +12,7 @@ import {
 	cloudConnectorEffects,
 } from "./cloud-action-review.ts";
 import {
+	CLOUD_AGENT_VISION_PATH,
 	cloudVisionAgreed,
 	composeCloudAgentHead,
 	readCloudAgentHeadReading,
@@ -304,6 +305,7 @@ import {
 	cloudInteractionEventId,
 	parseCloudAskMemberInput,
 } from "./cloud-thread-interactions.ts";
+import type { CloudThreadDriver } from "./cloud-thread-runtime.ts";
 import { type CompanyToProve, createToProveTool, parseToProveTurn } from "./cloud-to-prove.ts";
 import { CloudVoiceChannel } from "./cloud-voice-channel.ts";
 import {
@@ -559,6 +561,7 @@ export interface CloudNativeCompanyRuntimeOptions {
 	companyAccounts?: CloudCompanyAccountClient;
 	eventHooks?: CloudCompanyFolderSignedHooks;
 	coding?: CloudNativeCodingDriver;
+	threads?: CloudThreadDriver;
 	machines?: (binding: CloudNativeToolBinding) => CloudMachineCommandGateway;
 	homeChannel?: (binding: CloudNativeToolBinding) => CloudCodexHomeChannel;
 	claudeWorker?: CloudClaudeWorkerHost;
@@ -590,6 +593,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 	readonly #companyAccounts: CloudCompanyAccountClient | undefined;
 	readonly #eventHooks: CloudCompanyFolderSignedHooks | undefined;
 	readonly #coding: CloudNativeCodingDriver | undefined;
+	readonly #threads: CloudThreadDriver | undefined;
 	readonly #machines: ((binding: CloudNativeToolBinding) => CloudMachineCommandGateway) | undefined;
 	readonly #homeChannel: ((binding: CloudNativeToolBinding) => CloudCodexHomeChannel) | undefined;
 	readonly #claudeWorker: CloudClaudeWorkerHost | undefined;
@@ -633,6 +637,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 		this.#chatGptPlanAllowLoopback = options.chatGptPlanAllowLoopback;
 		this.#chatGptPlanFetch = options.chatGptPlanFetch;
 		this.#coding = options.coding;
+		this.#threads = options.threads;
 		this.#machines = options.machines;
 		this.#codingValues = options.codingValues;
 		this.#folderBytes = options.folderBytes;
@@ -964,6 +969,20 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 			});
 			if (isClaudeRun && (isGeminiRun || context.claude?.model !== binding.model))
 				throw new Error("The run's Claude choice is not the model its login pays for");
+			if (wake.kind === "agent" && wake.source.kind === "worker-dispatch" && wake.payload.thread !== undefined) {
+				if (!this.#threads) throw new Error("Threads run in a composition which this node does not carry");
+				stage = "coding-session";
+				composition.finish("succeeded", { outputBytes: 0 });
+				return await this.#threadTurn(this.#threads, identityRoot, signal, {
+					binding,
+					context,
+					wake,
+					observability,
+					onClaudeLimit: (resetsAt) => {
+						limitResetsAt = resetsAt;
+					},
+				});
+			}
 			if (wake.kind === "agent" && wake.source.kind === "worker-dispatch" && wake.payload.species === "coding") {
 				const codingScope = wake.payload.coding as { readonly harness?: unknown } | undefined;
 				if (codingScope?.harness !== "claude-code") assertNativeEngine(binding.nativeHarness);
@@ -3524,6 +3543,68 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 				await recording;
 			},
 		};
+	}
+
+	async #threadTurn(
+		threads: CloudThreadDriver,
+		identityRoot: string,
+		signal: AbortSignal,
+		input: {
+			binding: CloudNativeToolBinding;
+			context: CloudNativeCompanyContext;
+			wake: CloudWakeEnvelope;
+			observability: CloudRuntimeObservability;
+			onClaudeLimit: (resetsAt: string) => void;
+		},
+	) {
+		const { binding, context, wake } = input;
+		const { identity } = context;
+		const folder = new CloudCompanyFolderClient({
+			binding,
+			identity,
+			control: this.#paths,
+			bytes: this.#folderBytes(binding, identity),
+		});
+		const search = this.#folderSearch
+			? new CloudFolderSearch({
+					socketPath: this.#folderSearch.socketPath,
+					folder,
+					environmentId: identity.environmentId,
+				})
+			: undefined;
+		try {
+			const vision = await folder
+				.readText(CLOUD_AGENT_VISION_PATH, 16_384, signal)
+				.then((found) => found?.text.trim() || null)
+				.catch(() => {
+					signal.throwIfAborted();
+					return null;
+				});
+			const mailTool = cloudEventTools(binding, identity, this.#paths, folder).find(
+				(tool) => tool.name === "send_mail",
+			);
+			return await threads.execute(identityRoot, signal, {
+				binding,
+				identity,
+				wake,
+				observability: input.observability,
+				onClaudeLimit: input.onClaudeLimit,
+				...(context.claude ? { claude: context.claude } : {}),
+				...(search ? { searchTool: cloudFolderSearchTool({ search, folder, runId: identity.runId }) } : {}),
+				...(mailTool ? { mailTool } : {}),
+				review: {
+					control: {
+						call: (method, argumentsValue, requestSignal) =>
+							this.#paths.call(method, argumentsValue, requestSignal),
+					},
+					vision,
+					coworkers: new Map(context.coworkers.map((coworker) => [coworker.id, coworker.name])),
+					timeZone: wake.time.timeZone,
+				},
+			});
+		} finally {
+			search?.close();
+		}
 	}
 
 	async #claudeCodeWorker(

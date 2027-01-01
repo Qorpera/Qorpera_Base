@@ -1,0 +1,322 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { randomBytes, randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { build } from "esbuild";
+import { expandTestFixture } from "./test-hosted-db.mjs";
+import { hostedDatabase } from "./test-hosted-db-cluster.mjs";
+
+const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const databaseName = "qorpera_thread_round";
+const READY = "savepoint tr_ready;";
+const STEPS = `create function pg_temp.tr_goes() returns jsonb language plpgsql as $$
+begin
+	perform pg_temp.tr_checks_out(pg_temp.tr_claims());
+	perform pg_temp.tr_executor(1, 'qorpera_record_coding_progress', format(', p_base_sha => %L', repeat('1', 40)));
+	return pg_temp.tr_runs();
+end $$;
+create function pg_temp.tr_ends(p_binding jsonb) returns text language plpgsql as $$
+declare v_checked text := pg_temp.tr_checks();
+begin
+	perform pg_temp.cis_service(format('select to_jsonb(public.qorpera_complete_coding_turn(p_worker_id => %L, p_lease_token => %L, p_outcome => ''succeeded'', p_summary => ''Done.''))',
+		(pg_temp.tr_thread()).worker_id, pg_temp.tr_token()));
+	perform pg_temp.c4_end_job((p_binding ->> 'runId')::uuid, 'completed');
+	perform pg_temp.tr_committed();
+	return v_checked;
+end $$;`;
+
+const quoted = (value) => `'${String(value).replaceAll("'", "''")}'`;
+const literal = (value) =>
+	value === null || value === undefined ? "null" : quoted(typeof value === "object" ? JSON.stringify(value) : value);
+
+class Session {
+	#child;
+	#text = "";
+	#errors = "";
+	#more = () => undefined;
+	#turn = Promise.resolve();
+
+	constructor(cluster, name) {
+		this.#child = spawn("docker", [...cluster.psqlArgs(name, ["-qAt"]), "-v", "ON_ERROR_STOP=0"]);
+		this.#child.stdout.setEncoding("utf8").on("data", (chunk) => {
+			this.#text += chunk;
+			this.#more();
+		});
+		this.#child.stderr.setEncoding("utf8").on("data", (chunk) => {
+			this.#errors += chunk;
+		});
+		this.#child.on("close", () => {
+			this.#text += "\0";
+			this.#more();
+		});
+	}
+
+	run(sql) {
+		const answer = this.#turn.then(() => this.#run(sql));
+		this.#turn = answer.catch(() => undefined);
+		return answer;
+	}
+
+	async #run(sql) {
+		const mark = `mark_${randomBytes(8).toString("hex")}`;
+		this.#text = "";
+		this.#errors = "";
+		this.#child.stdin.write(
+			`savepoint held;\n${sql}\n\\set failed :ERROR\n\\set why :LAST_ERROR_MESSAGE\n\\if :failed\nrollback to savepoint held;\n\\endif\nrelease savepoint held;\n\\echo ${mark} :failed :why ${mark}\n`,
+		);
+		const end = new RegExp(`${mark} (true|false) ([\\s\\S]*?) ?${mark}\\n`);
+		for (let found = end.exec(this.#text); ; found = end.exec(this.#text)) {
+			if (found) {
+				if (found[1] === "true" || /ERROR:/.test(this.#errors)) throw new Error(`${found[2]}\n${this.#errors}`.trim());
+				return this.#text.slice(0, found.index).trim();
+			}
+			if (this.#text.includes("\0")) throw new Error(`The database session ended: ${this.#errors}`);
+			await new Promise((done) => {
+				this.#more = done;
+			});
+		}
+	}
+
+	open(sql) {
+		this.#child.stdin.write(sql);
+	}
+
+	async json(sql) {
+		const text = await this.run(sql);
+		return text ? JSON.parse(text) : null;
+	}
+
+	close() {
+		this.#child.stdin.end();
+		this.#child.kill();
+	}
+}
+
+async function loaded(scratch) {
+	const outfile = join(scratch, "thread-round.mjs");
+	const source = (path) => JSON.stringify(`./packages/runtime/${path}`);
+	await build({
+		absWorkingDir: repositoryRoot,
+		stdin: {
+			resolveDir: repositoryRoot,
+			contents: [
+				`export { StandInClaude, standInHost, until } from ${source("test/fixtures/thread-stand-ins.ts")};`,
+				`export { CloudThreadRuntime } from ${source("src/cloud-thread-runtime.ts")};`,
+				`export { parseCloudWakeEnvelope } from ${source("src/cloud-wake-bus.ts")};`,
+				`export * from ${source("src/cloud-runtime-bundle.generated.ts")};`,
+			].join("\n"),
+		},
+		outfile,
+		bundle: true,
+		platform: "node",
+		format: "esm",
+		logLevel: "error",
+		alias: { "@qorpera/contracts": join(repositoryRoot, "packages/contracts/src/index.ts") },
+		define: { "import.meta.url": JSON.stringify(pathToFileURL(join(repositoryRoot, "packages/runtime/src/index.ts")).href) },
+		banner: { js: 'import { createRequire } from "node:module"; const require = createRequire(process.cwd() + "/");' },
+	});
+	return await import(pathToFileURL(outfile).href);
+}
+
+async function playRounds(session, runtime, scratch) {
+	const { CloudThreadRuntime, StandInClaude, parseCloudWakeEnvelope, standInHost, until } = runtime;
+	const row = (sql) => session.json(`select to_jsonb(whole_row)::text from (${sql}) as whole_row;`);
+	const dana = (sql) => session.json(`select pg_temp.cis_member(pg_temp.cis_dana(), ${quoted(sql)})::text;`);
+	const thread = () => row("select * from pg_temp.tr_thread()");
+	const handIn = (thing) => row(`select * from pg_temp.tr_hand_in(${quoted(thing)})`);
+	const { id } = await thread();
+	const writes = (says) =>
+		dana(`select public.qorpera_write_in_thread('${id}', ${quoted(randomUUID())}, ${quoted(says)})`);
+	const changes = (change) => dana(`select public.qorpera_change_thread('${id}', ${literal(change)})`);
+	const tried = async (thing, status, saw) => {
+		await session.run(`select pg_temp.st_tries((pg_temp.tr_hand_in(${quoted(thing)})).session_id, ${quoted(status)}, ${quoted(saw)});
+			select pg_temp.tr_committed();`);
+		return (await handIn(thing)).state;
+	};
+	// WHY: the test database runs a bundle of its own, so its two hashes stand for the ones this runtime was built with.
+	const hashes = [];
+	const translated = (value, from, to) =>
+		value === null ? null : JSON.parse(hashes.reduce((text, pair) => text.replaceAll(pair[from], pair[to]), JSON.stringify(value)));
+	const call = async (method, args) => {
+		const named = Object.entries(translated(args, 1, 0)).map(([name, value]) => `${name} => ${literal(value)}`);
+		const asked = `select to_jsonb(public.${method}(${named.join(", ")}))`;
+		return translated(await session.json(`select pg_temp.cis_service(${quoted(asked)})::text;`), 0, 1);
+	};
+	let starts;
+	const plays = async (...turns) => {
+		const binding = await session.json("select pg_temp.tr_goes()::text;");
+		const described = await call("qorpera_describe_native_tool_authority", { p_binding: binding });
+		if (hashes.length === 0) {
+			hashes.push([described.identity.runtimeBundleSha256, runtime.CLOUD_RUNTIME_BUNDLE_SHA256]);
+			hashes.push([described.identity.reasoningPolicySha256, runtime.CLOUD_RUNTIME_MODEL_POLICY_SHA256]);
+		}
+		const identity = translated(described, 0, 1).identity;
+		const claudes = [];
+		let broke;
+		const control = {
+			call,
+			describeToolAuthority: (held) => call("qorpera_describe_native_tool_authority", { p_binding: held }),
+			beginToolOperation: async () => {
+				throw new Error("There is no machine here");
+			},
+			completeToolOperation: async () => undefined,
+		};
+		await new CloudThreadRuntime({
+			control,
+			threads: { call },
+			gateway: () => ({ authorize: async () => undefined }),
+			binarySha256: runtime.CLOUD_RUNTIME_NATIVE_BINARY_SHA256,
+			host: standInHost({
+				claudes,
+				turns,
+				wordsEveryMs: 50,
+				starts,
+				onBroke: (error) => {
+					broke = error;
+				},
+			}),
+		}).execute(scratch, new AbortController().signal, {
+			binding,
+			identity,
+			wake: parseCloudWakeEnvelope(await call("qorpera_read_native_wake", { p_binding: binding }), identity),
+		}).catch((error) => {
+			throw broke ?? error;
+		});
+		if (broke) throw broke;
+		const left = await row(`select leaves, left_off, stopped, reason, number from pg_temp.tr_round()`);
+		const checked = await session.run(`select pg_temp.tr_ends(${literal(binding)});`);
+		assert(starts ? claudes.length === 0 : claudes[0] instanceof StandInClaude);
+		return { claude: claudes[0], left, checked };
+	};
+	const handsIn = (claude, thing, digit, trueNow) =>
+		claude.uses("hand_in", {
+			thing,
+			commit: digit.repeat(40),
+			title: `Work ${digit}`,
+			summary: "What was done.",
+			trueNow,
+			tryIt: "Open it and look.",
+		});
+	const booked = "One gets from the front page to a booked time.";
+	const picked = "One can pick a time on a phone.";
+
+	const first = await plays(async (claude) => {
+		claude.says("I look at the front page first.");
+		await writes("Make the button green.");
+		await until(() => claude.untaken === 1);
+		await claude.runs("Trying the booking on a phone", 50);
+		assert.match(await handsIn(claude, "shop", "2", booked), /Handed in/);
+		assert.match(await handsIn(claude, "portal", "3", picked), /Handed in/);
+		await claude.uses("ask_member", { question: "May one book on a Sunday?", answers: ["Yes", "No"] });
+		assert.match(await claude.uses("tell_thread", { number: 7, says: "Hello." }), /there is none/);
+		await claude.uses("my_goal", { movedWhen: "A stranger books without help." });
+		return "One can book from the front page.";
+	});
+	assert.match(first.claude.heard[0], /Somebody with a broken bike gets a time today/);
+	assert.match(first.claude.heard[1], /^Dana, .*: Make the button green\.$/);
+	assert.equal(first.checked, "trying trying", "Both hand-ins are recorded and each has a stranger of its own");
+	assert.equal(first.left.left_off, "One can book from the front page.");
+	const after = await thread();
+	assert.equal(after.sign, "A stranger books without help.");
+	assert.equal(after.conversation_id, first.claude.conversation);
+	const said = await session.json(
+		"select jsonb_agg(jsonb_build_array(kind, says) order by seq)::text from public.qorpera_thread_entries where thread_id = (pg_temp.tr_thread()).id and from_kind = 'thread';",
+	);
+	assert.deepEqual(
+		said.filter(([kind]) => kind === "said" || kind === "asked"),
+		[
+			["said", "I look at the front page first."],
+			["asked", "May one book on a Sunday?"],
+			["said", "One can book from the front page."],
+		],
+	);
+	assert.equal(await tried("shop", "passed", "I booked Wednesday at ten."), "waiting");
+	assert.equal(await tried("portal", "failed", "The button lies under the keyboard."), "sent_back");
+
+	const second = await plays(async (claude) => {
+		await changes({ goal: "Somebody with a broken bike gets a time today, and knows the price." });
+		await until(() => claude.untaken === 1);
+		await claude.runs("Moving the button", 50);
+		assert.match(await handsIn(claude, "portal", "4", picked), /Handed in/);
+		return "The button is above the keyboard now.";
+	});
+	assert.equal(second.left.reason, "sent_back");
+	assert.equal(second.claude.options.thread.resumes, first.claude.conversation, "The same conversation goes on");
+	assert.match(second.claude.heard[0], /The button lies under the keyboard\./);
+	assert.doesNotMatch(second.claude.heard[0], /What you care about now/);
+	assert.match(second.claude.heard[1], /knows the price/);
+	assert.equal(second.checked, "trying");
+	assert.equal(await tried("portal", "passed", "Now it works."), "waiting");
+
+	await writes("Can people also write what is wrong with the bike?");
+	const third = await plays(async (claude) => {
+		claude.says("I add a field for it.");
+		await changes({ state: "paused" });
+		await claude.runs("A step that takes an hour", 3_600_000);
+		return "Never said.";
+	});
+	assert.match(third.claude.heard[0], /Can people also write what is wrong/);
+	assert.equal(third.left.stopped, true);
+	assert.equal(third.left.left_off, "I add a field for it.");
+	assert.equal((await thread()).state, "paused");
+	assert.equal((await handIn("shop")).state, "waiting", "What waits for a yes still waits");
+
+	await changes({ state: "at_work" });
+	const fourth = await plays(async () => "The field is there.");
+	assert.equal(fourth.left.reason, "cut_off");
+	assert.equal(fourth.claude.options.thread.resumes, third.claude.conversation);
+	assert.match(fourth.claude.heard[0], /You were stopped in the middle/);
+
+	await writes("Make the field optional.");
+	const fifth = await plays(async (claude) => {
+		await changes({ state: "paused" });
+		await claude.runs("A step that takes an hour", 3_600_000);
+		return "Never said.";
+	});
+	assert.equal(fifth.left.stopped, true);
+	await changes({ state: "at_work" });
+	starts = async () => {
+		await changes({ state: "paused" });
+		await new Promise(() => undefined);
+	};
+	const none = await plays();
+	starts = undefined;
+	assert.deepEqual([none.left.leaves.began, none.left.leaves.saved], [false, false]);
+	await writes("And keep it short.");
+	await changes({ state: "at_work" });
+	const sixth = await plays(async () => "The field is optional and short.");
+	assert.equal(sixth.claude.options.thread.resumes, fifth.claude.conversation, "Neither a word during a pause nor a round that never began makes it forget");
+	assert.match(sixth.claude.heard[0], /And keep it short\./);
+	assert.match(sixth.claude.heard[0], /stop/i);
+	assert.match(sixth.claude.options.thread.memoryKey, /^[0-9a-f]{64}$/);
+	assert.equal(sixth.claude.options.thread.memoryKey, first.claude.options.thread.memoryKey, "One key for the thread");
+	assert.match(second.claude.heard[1], /What you care about has changed/);
+}
+
+async function main() {
+	const tests = join(repositoryRoot, "supabase", "tests");
+	const whole = expandTestFixture("1516_agent_threads.test.sql", (file) => readFileSync(join(tests, file), "utf8"));
+	assert(whole.includes(READY), "Test 1516 has the part this check takes from it");
+	const database = await hostedDatabase(databaseName);
+	const scratch = await mkdtemp(join(tmpdir(), "qtr-"));
+	const session = new Session(database.cluster, databaseName);
+	try {
+		const runtime = await loaded(scratch);
+		session.open(whole.slice(0, whole.indexOf(READY)));
+		await session.run(STEPS);
+		await playRounds(session, runtime, scratch);
+		process.stdout.write("Thread rounds passed (the runtime as built on the real functions, Claude and the machine stood in for)\n");
+	} finally {
+		session.close();
+		await rm(scratch, { recursive: true, force: true });
+		database.close();
+	}
+}
+
+if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
+	await main();
+}
