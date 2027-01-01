@@ -17,6 +17,7 @@ export interface HeldCheckIn {
 	readonly company: string;
 	readonly title: string;
 	readonly stopped: boolean;
+	readonly goesOn?: boolean;
 	readonly offers: readonly NamedLogin[];
 }
 interface Trouble {
@@ -92,6 +93,7 @@ function trouble(value: unknown): LoginTrouble[] {
 					company: words(row.company, 400),
 					title: words(row.title, 400),
 					stopped: row.stopped,
+					...(row.goesOn === true ? { goesOn: true } : {}),
 					offers: rows(row.offers).map((offer) => named(parseRecord(offer, "offer"))),
 				};
 			}),
