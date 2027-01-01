@@ -62,14 +62,15 @@ begin
 	while v_t < p_to loop
 		perform pg_temp.play(v_t);
 		perform pg_temp.base_claims('service_role');
-		for v_going in select * from pg_temp.ap_going where ends_at <= v_t order by ends_at, run loop
+		for v_going in select * from pg_temp.ap_going where ends_at <= v_t order by ends_at, session nulls first loop
 			delete from pg_temp.ap_going where run = v_going.run;
 			perform pg_temp.ap_rests(v_going.run, v_t);
 			if v_going.session is not null then
 				perform public.qorpera_surface_complete_session_turn(v_going.session, 'needs_input', 'Over.', null, null, null,
 					(pg_temp.cis_session(v_going.session)).lease_token);
 				v_ends := v_ends + 1;
-				if v_ends % 2 = 0 and (pg_temp.cis_session(v_going.session)).worker_id is null then
+				if (v_ends % 2 = 0 or exists (select 1 from pg_temp.ap_plans as plan where plan.login = v_going.login and plan.spent_at <= v_t))
+					and (pg_temp.cis_session(v_going.session)).worker_id is null then
 					set local session_replication_role = replica;
 					update public.qorpera_surface_sessions set state = 'queued', turn_member_initiated = false, worker_id = v_going.run where id = v_going.session;
 					set local session_replication_role = origin;

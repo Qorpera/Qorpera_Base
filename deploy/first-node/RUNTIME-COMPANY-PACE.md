@@ -252,10 +252,17 @@ select * from public.qorpera_filled_plans('<company id>', now());
 select * from public.qorpera_filled_company('<company id>', now());
 ```
 
+Before the migration, deploy the function `login-mail` (`supabase/LOGIN-MAIL.md`).
+
 The first read gives one row for each plan that can take work: its places, those in use and those free. The second gives the
-sum, where `free` also holds the member's own number of runs at once (16, of which 12 for background work). A plan is missing
-when its owner gave this company no share, when it was not read for six hours, or when it needs a new sign-in. A plan that is
-full for now is there with 0 places.
+sum, where `free` also holds the owner's own number of runs at once (16, of which 12 for background work) over all their
+companies with `all_plans`. Two dispatchers that serve two companies of one owner at the same moment can go past it; what is
+too much then waits for a place at its start. A plan that is full for now is there with 0 places. A plan is missing when
+
+* its owner gave this company no share of it, or 0 percent;
+* nothing was reckoned for it in the last six hours, or nobody has read it yet;
+* it needs a new sign-in, was signed out, or its organisation refuses it;
+* its owner may no longer pay here: a viewer, no longer a member, or Claude sign-ins are not open in the company.
 
 Off again: `all_plans = false`. Work that has begun ends on the plan it has. Work in the queue and the check-in stay on the
 plan they were last given, so put the check-in back on the plan you want in Scheduled Agents.
@@ -263,7 +270,8 @@ plan they were last given, so put the check-in back on the plan you want in Sche
 | | |
 |---|---|
 | Plan | The one that starts afresh first and has a free place. Chosen when a session is claimed |
-| Begun work | Stays. It waits for its own plan, and newer work may pass it |
+| Begun work | Stays. It waits for its own plan, and newer work may pass it. It does not hide another plan's free place from the Co-Founder |
+| A check-in at its own time | Waits for a free place, not behind the work in the queue |
 | A plan is refused | Its places go at once. What had not begun, and a check-in that waits there, take another plan within one pass. The line at the top of the app and the mail say "Goes on with fewer agents" |
 | No plan is left | Nothing is held in the queue; each piece waits for its own login, at most 7 days |
 

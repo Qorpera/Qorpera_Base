@@ -149,6 +149,8 @@ begin
 	perform pg_temp.fp_pass();
 	perform pg_temp.ap_expect('queued two, running one', '3: and lets newer work past that can take it', v[1], v[5]);
 	perform pg_temp.fp_ends(v[2], 'needs_input');
+	perform pg_temp.base_assert(public.qorpera_places_note(pg_temp.clp_company()) like '%and 0 places are free.%',
+		'3: a place that work already waits for is not offered: ' || public.qorpera_places_note(pg_temp.clp_company()));
 	perform pg_temp.fp_pass();
 	perform pg_temp.ap_expect('running two', '3: its own plan has a place again', v[1]);
 end $$;

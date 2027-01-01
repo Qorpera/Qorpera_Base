@@ -87,7 +87,7 @@ export function planSumRow(plans: readonly WebPlanShare[]): HTMLElement | null {
 			"small",
 			null,
 			t(
-				"New work this company starts by itself takes the plan that starts afresh first, and stays on it. Your parallel sessions setting holds for all plans together.",
+				"New work this company starts by itself takes the plan that starts afresh first, and stays on it. The limit under Parallel Claude sessions holds for all plans together.",
 			),
 		),
 	);
