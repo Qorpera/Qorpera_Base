@@ -2806,6 +2806,51 @@ member may delete it. A company whose routines stand still cannot write its own 
 - The Co-Founder's facts for the reading are a host call of its run, never a member's:
   `qorpera_describe_company_senses(binding)`.
 
+### The company as its sessions (20261001523500_company_as_sessions)
+
+`qorpera_read_company_sessions(p_profile_id uuid) → jsonb` `{schema:"qorpera.company-sessions/v1", at, aim, working, workingElsewhere, waiting, needs, places, plans, checkIn, still, day, made}`.
+Members of the company only, signed in; everyone else gets the same refusal as for a company that does not exist. It writes nothing.
+
+- `aim` `{says, line, at, from:"aim"|"reading"}` or null: what the company wrote itself. Nothing is made up when it wrote nothing.
+- `working[]` and `waiting[]`, one row per run, coding session or stranger's try: `{id, kind, title, about, doing, surfaceSlug, surfaceTitle,
+  sessionId, conversationId, staffAgentId, reason, startedAt, signAt, askedBy, waits}`. A row is in `working` only while its run has started, holds
+  its lease **and** gave its last sign less than `qorpera_run_stall_minutes()` ago. A session's own lease alone is no work. A client says the age of
+  `signAt`; it never calls an old sign "now".
+- `waits.for` is `start`; `usage` (a login is full, free again at `until`); `sign_in` (a login of `userId` has to be signed in again: no `until`, it does
+  not go on by itself); or `sign` (it was at work and says nothing any more).
+- `workingElsewhere`: how many runs are at work in other members' private talks. A number only, never whose or what. They take places, they count in
+  `day.atWorkSeconds`, and while one is at work the company does not stand still.
+- `needs[]` `{kind, title, what, count, surfaceSlug, surfaceTitle, sessionId, conversationId, staffAgentId, since}`: what the calling member may answer
+  or decide. A question to the member who asked, and work of theirs that broke, is in that member's answer alone; finished changes are in everybody's
+  who may approve them. For work that stopped, `what` is the newest change it had handed in, if any, and `count` how many: never call that failed. The versions of one exploration are one `choice`. A viewer gets none. `made[].waiting` is the same for everybody: to a viewer
+  say that it waits for a member's yes.
+- `places` is the sum over the `plans` that can pay for work here, as last reckoned. Of the check-in owner's own Claude plans these are the ones the company
+  fills: the one in use, or all of them with `all_plans`, where a used-up plan has none and a refused or signed-out one is left out. Null where no plan says
+  how many agents it has room for; then no number of places is shown.
+- `still` `{why, since, worked, until}` or null, null whenever somebody works. `why` is one of `paused`, `no_hours`, `refused`, `signed_out`, `none`,
+  `nobody`, `off`, `used_up`, `plans_used_up` (no plan that pays here has room: the company's share of it is used, or there are several and room on none; `until` is the first to have room again), `no_sign`, `needs_sign_in`, `not_started`, `starting`, `unattended`, `check_in_off`, `new`, `look_failed`, `waits`,
+  `nothing_found`, `between`. `worked` is false only for a company in which no run ever started.
+- `day` `{from, seconds, atWorkSeconds, live[], closed[], undone[], strangerCan[], mailsSent, callsMade, serviceActs, browserRuns, privateActs}`, at most the last 24 hours and never
+  from before the company began. Work that overlaps counts once, and a run's silence is no work, also after somebody stopped it. `live[]` also says what
+  was `opened` to everybody without a new version, what went to the company's `ownHost`, and how many changes went live without a member's yes
+  (`withoutYes`): those that landed by themselves. A change that nobody tried waits for a member also where an Interface applies work directly: it stands in
+  `needs[]` and in `made[].waiting`, and the yes it gets is a yes. `strangerCan[]` leaves out what was tried in another version than the one that went live, and what was undone since. `undone[]` is each step back
+  (`back`) or forward in the history of a thing that somebody outside can open, with `what` and `byUserId`, once the page outside has it; the version such a step publishes is not in `live[]`. With `ownHost`
+  it was sent to a host of its own, and nobody here knows when that host shows it. `serviceActs` counts
+  acts in other services that were allowed, `browserRuns` the runs that acted on websites. What another member's private talk did counts in `privateActs`
+  alone: a number, never of what kind. Emails from the company's own mailbox belong to the company: they count in `mailsSent` and stand in `made[]` for every
+  member, whoever's talk they were sent from. An act on a machine, a command or one on its screen, counts when a member approved it or its review found that
+  it reaches out (`action.ownMachine` is false); a review without that finding counts for an act on the screen, unless it was the rule about testing. Not
+  known, and not in here: everything else done on a company machine, and what a live app's own server sends. So a client never says that nothing changed
+  outside, only that Qorpera sees nothing, and names both where the day's details are.
+- `made[].lastSummary` is the session's plain `notice` when it wrote one, else the change's summary.
+
+`qorpera_site_turns` keeps, for no client to read, when a website or an app link opened to everybody and when it closed, from this migration on, also when an app's machine is
+removed. Websites switched off for all companies at once are not noted there.
+
+A client leaves out an element it cannot read, and a row whose `kind` or `state` it does not know. Read it again when a hint comes, at most every 20 seconds, save right
+after the member's own act.
+
 ## 3. Realtime
 
 Every private topic's policies on `realtime.messages` also require the row's

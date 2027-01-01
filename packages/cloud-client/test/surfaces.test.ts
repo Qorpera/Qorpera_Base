@@ -34,6 +34,12 @@ describe("cloud-client surface session images", () => {
 		return { rpc, client: new CloudSurfacesClient({ rpc } as unknown as SupabaseClient) };
 	}
 
+	it("reads the answer to a yes and a no for what a thread handed in", async () => {
+		const answered = (state: string) => fixture({ ...session, originKind: "thread", state }).client;
+		expect(await answered("ready").approveSessionAll(sessionId)).toMatchObject({ originKind: "thread" });
+		expect(await answered("discarded").discardSurfaceSession(sessionId)).toMatchObject({ state: "discarded" });
+	});
+
 	it("reads whose Claude login pays, and leaves a session without it as it was", async () => {
 		const plain = await fixture().client.replySurfaceSession(sessionId, "Go on");
 		expect(plain).not.toHaveProperty("claude");

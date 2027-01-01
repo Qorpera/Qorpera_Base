@@ -1,5 +1,6 @@
 import { AGENTS } from "./agents.ts";
 import { COMPANY } from "./company.ts";
+import { COMPANY_HOME } from "./company-home.ts";
 import { CONVERSATION } from "./conversation.ts";
 import { FOUNDING } from "./founding.ts";
 import { SETTINGS } from "./settings.ts";
@@ -17,6 +18,7 @@ export const DANISH_PARTS = {
 	WORKSPACE,
 	AGENTS,
 	COMPANY,
+	COMPANY_HOME,
 	FOUNDING,
 	SURFACES,
 } as const;

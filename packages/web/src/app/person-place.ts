@@ -5,7 +5,7 @@ import { routeHash } from "./router.ts";
 
 export interface PlaceNames {
 	surface(slug: string): { readonly slug: string; readonly title: string } | undefined;
-	agent(id: string): { readonly id: string; readonly name: string; readonly home: boolean } | undefined;
+	agent(id: string): { readonly id: string; readonly name: string } | undefined;
 	room(id: string): { readonly sessionId: string; readonly title: string } | undefined;
 	page(name: string): string | undefined;
 }
@@ -41,7 +41,7 @@ export function placeTarget(profileId: string, place: string, names: PlaceNames)
 		if (!agent) return undefined;
 		return {
 			label: t("With {name}", { name: agent.name }),
-			href: agent.home ? routeHash({ name: "company", profileId, section: "home" }) : at("staff", agent.id),
+			href: at("staff", agent.id),
 		};
 	}
 	if (kind === "room") {

@@ -432,6 +432,7 @@ insert into api_function_allowlist(signature, anon, authenticated, reason) value
 	('public.qorpera_list_login_troubles()', false, true, 'member: only what the caller''s own logins hold up, in companies the caller is in (20261001506000)'),
 	('public.qorpera_continue_check_ins(uuid[],uuid,boolean)', false, true, 'member: the caller''s own check-ins, onto a login of their own, qorpera_assert_surface_member(profile, true) (20261001506000)'),
 	('public.qorpera_leave_check_ins_off(uuid[],uuid)', false, true, 'member: the caller''s own check-ins that a login of theirs stopped (20261001506000)'),
+	('public.qorpera_read_company_sessions(uuid)', false, true, 'member: auth.uid() + membership; reads the company as its sessions, other members'' private work as a number only (20261001523500)'),
 	('public.qorpera_set_automation_login(uuid,boolean)', false, true, 'member: qorpera_assert_surface_member(profile, true) + the automation''s owner; which of their own logins pays for one without an Interface (20260930995000)'),
 	('public.qorpera_set_routine_login(uuid,uuid,boolean)', false, true, 'member: auth.uid() + write access to the routine''s file; own login, their Claude login, or a company account for owners and admins (20260930095000, 20260930993000)'),
 	('public.qorpera_set_runtime_browser_grant(jsonb,uuid,uuid,bigint,bigint,boolean)', false, true, 'member: auth.uid() + membership/ownership'),

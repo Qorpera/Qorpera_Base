@@ -19,6 +19,7 @@ import { createWebCodingEnvironment } from "../cloud/coding-environment.ts";
 import { createWebCompanyAgents } from "../cloud/company-agents.ts";
 import { WebCompanyFiles } from "../cloud/company-files.ts";
 import { askCompanyNumbers } from "../cloud/company-numbers.ts";
+import { type CompanyThing, readCompanySessions } from "../cloud/company-sessions.ts";
 import { createWebConnectors, takeConnectorReturn } from "../cloud/connectors.ts";
 import { createWebDefaultModels } from "../cloud/default-models.ts";
 import { createDigitalPostKeys, readDigitalPost } from "../cloud/digital-post.ts";
@@ -43,7 +44,7 @@ import type { HostedProfile } from "../cloud/types.ts";
 import { agentFigure, nativeColorOf } from "../ui/avatar.ts";
 import { watchBrowserBar } from "../ui/browser-bar.ts";
 import { companyLogos, setCompanyLogos } from "../ui/company-logos.ts";
-import { companyInSentence, companyNameText } from "../ui/company-name.ts";
+import { companyDisplayName, companyInSentence } from "../ui/company-name.ts";
 import { waitForDeferredStyles } from "../ui/deferred-styles.ts";
 import { button, h, icon, notice, replace } from "../ui/dom.ts";
 import { installHoverGlides } from "../ui/hover-glide.ts";
@@ -71,6 +72,7 @@ import { CompanyDatabases } from "./company-data.ts";
 import { CompanyLogos } from "./company-logos.ts";
 import { CompanyMail } from "./company-mail.ts";
 import { CompanyReading, readCompanyStanding } from "./company-reading.ts";
+import { attachCompanySessions, CompanySessions, companySessionsOf } from "./company-sessions.ts";
 import { CompanyWordmarkCache, companyWordmarks, setCompanyWordmarks } from "./company-wordmark.ts";
 import { DATA_PAGE, wantDataList } from "./data-page.ts";
 import { deepEqual } from "./deep-equal.ts";
@@ -116,6 +118,7 @@ import type { AgentDetails } from "./views/agent-details.ts";
 import { savedAgentDraft } from "./views/agent-edits.ts";
 import { AppPanel, type AppPanelHost, type SidePanelTarget, sameTarget } from "./views/app-panel.ts";
 import type { CachedFolderListing, CompanyFolderBrowser } from "./views/company-folder.ts";
+import { CompanyHome } from "./views/company-home.ts";
 import { type ComputerPanelsLike, LazyComputerPanels } from "./views/computer-lazy.ts";
 import type { ConceptsView } from "./views/concepts.ts";
 import { type AgentPage, ConversationView } from "./views/conversation.ts";
@@ -148,11 +151,14 @@ import {
 	clearShellCompanyState,
 	installSearchShortcut,
 	invalidateShellSearchFiles,
+	openNewInterface,
 	renderRail,
 	renderTopbar,
 	type ShellContext,
+	toggleAutomation,
 } from "./views/shell.ts";
 import { renderNameAsk, renderPasswordAsk, renderSignIn } from "./views/signin.ts";
+import { sitePicture } from "./views/site-picture.ts";
 import type { SiteView } from "./views/site-view.ts";
 import { landStartCrown, settleStartCrown } from "./views/start-crown.ts";
 import { decorateSurfaceFigure, surfacesBySlug } from "./views/surface-figure-row.ts";
@@ -883,11 +889,9 @@ export function mountApplication(
 		closeSettings(false);
 		closeFeedback(false);
 		closeFriends(false);
-		settingsAfterHome = undefined;
 		routeRevision++;
 		resolvingRoute = undefined;
 		routeError = undefined;
-		homeReason = undefined;
 		setNavigationOpen(false, false);
 	}
 	window.addEventListener("keydown", onEscape);
@@ -913,6 +917,19 @@ export function mountApplication(
 	let conceptsView: ConceptsView | undefined;
 	let sitesRead: CompanyController | undefined;
 	let sitesOncePublished: ReturnType<typeof readSitesOncePublished> | undefined;
+	let companyHome: { readonly company: CompanyController; readonly view: CompanyHome } | undefined;
+	function closeCompanyHome(): void {
+		if (!companyHome) return;
+		companyHome.view.dispose();
+		companyHome.view.el.remove();
+		companyHome = undefined;
+		placeLoginLine();
+	}
+	function placeLoginLine(): void {
+		if (!loginLine) return;
+		const place = companyHome?.view.showsLogin ? companyHome.view.loginSlot : loginLines;
+		if (loginLine.el.parentElement !== place) place.replaceChildren(loginLine.el);
+	}
 	let siteView:
 		| {
 				readonly company: CompanyController;
@@ -1039,8 +1056,6 @@ export function mountApplication(
 	let accountPaymentsAbort: AbortController | undefined;
 	let accountAbort = new AbortController();
 	let unsubscribeCompany: (() => void) | undefined;
-	let homeReason: string | undefined;
-	let settingsAfterHome: SettingsTab | undefined;
 
 	const render = debounce(() => void draw().catch((error) => console.error("render failed:", error)), 10);
 
@@ -1215,6 +1230,7 @@ export function mountApplication(
 		appPage = undefined;
 		conceptsView?.dispose();
 		conceptsView = undefined;
+		closeCompanyHome();
 		siteView?.view.dispose();
 		siteView = undefined;
 		whatsNewPage?.view.dispose();
@@ -1251,6 +1267,7 @@ export function mountApplication(
 		agentNotes?.dispose();
 		agentNotes = undefined;
 		sidePanel = undefined;
+		closeCompanyHome();
 		appPage?.dispose();
 		for (const el of [
 			appPage?.el,
@@ -1297,7 +1314,6 @@ export function mountApplication(
 		const active = company;
 		lastDecorated = undefined;
 		syncAppCardObserver(undefined);
-		settingsAfterHome = undefined;
 		clearShellCompanyState(active);
 		if (!disposed) railLayout.setWebsiteMode(false);
 		disposeCompanyViews();
@@ -1313,7 +1329,6 @@ export function mountApplication(
 		releasesRead = undefined;
 		showWaitingInTitle(0);
 		agentPage = undefined;
-		homeReason = undefined;
 		teamFeedback = {};
 		if (!active) return;
 		const state = active.store.get();
@@ -1328,6 +1343,7 @@ export function mountApplication(
 		if (cacheable) {
 			active.suspend();
 			surfacesStoreOf(active)?.suspend();
+			companySessionsOf(active)?.setActive(false);
 			appQuestions.get(active)?.pause();
 			appMissions.get(active)?.setAccess(false, false);
 			appData.get(active)?.pause();
@@ -1477,6 +1493,7 @@ export function mountApplication(
 				warm.resume();
 				const warmSurfacesStore = surfacesStoreOf(warm);
 				warmSurfacesStore?.resume();
+				companySessionsOf(warm)?.setActive(true);
 				appQuestions.get(warm)?.resume();
 				appData.get(warm)?.resume();
 				appNumbers.get(warm)?.resume();
@@ -1531,7 +1548,8 @@ export function mountApplication(
 									route.profileId !== profile.profileId ||
 									!(
 										(route.section === "chat" && route.id === target) ||
-										(route.section === "new" && startingSession?.sessionId === target) ||
+										((route.section === "new" || route.section === "home") &&
+											startingSession?.sessionId === target) ||
 										controller.noteOnItsWay(target)
 									)
 								)
@@ -1825,6 +1843,20 @@ export function mountApplication(
 					},
 				});
 				attachSurfaces(controller, surfaces);
+				const sessions = new CompanySessions(
+					(signal) => readCompanySessions(cloud, controller.profile.profileId, signal),
+					controller.signal,
+				);
+				attachCompanySessions(controller, sessions);
+				sessions.setActive(true);
+				sessions.store.subscribe(() => {
+					if (company === controller) render();
+				});
+				controller.signal.addEventListener(
+					"abort",
+					controller.onInvalidate((resource) => sessions.hint(resource)),
+					{ once: true },
+				);
 				// WHY: Guard store listeners against parked warm companies so background updates never render an inactive company.
 				surfaces.store.subscribe(() => {
 					if (company === controller) render();
@@ -1929,9 +1961,7 @@ export function mountApplication(
 						}
 						queueMicrotask(() => {
 							if (disposed || company !== controller) return;
-							const route = currentRoute();
-							if (route.name === "company" && route.section === "home") settingsAfterHome = "ai-subscriptions";
-							else openSettings("ai-subscriptions");
+							openSettings("ai-subscriptions");
 						});
 					}
 				}
@@ -1957,15 +1987,7 @@ export function mountApplication(
 				} else if (connectorReturn) {
 					const serviceReturn = connectorReturn;
 					const openReturnedSettings = () => {
-						if (disposed || company !== controller) return;
-						const route = currentRoute();
-						if (
-							route.name === "company" &&
-							route.section === "home" &&
-							(resolvingRoute !== undefined || !homeReason)
-						)
-							settingsAfterHome = "company-connections";
-						else openSettings("company-connections");
+						if (!disposed && company === controller) openSettings("company-connections");
 					};
 					const loadedSettings = lazySettingsModule.get();
 					if (loadedSettings) {
@@ -1996,29 +2018,41 @@ export function mountApplication(
 		return promise;
 	}
 
-	async function resolveHome(controller: CompanyController): Promise<void> {
-		if (resolvingRoute === routeRevision) return;
-		const revision = routeRevision;
-		const current = captureRoute();
-		resolvingRoute = revision;
-		try {
-			const result = await controller.openCofounderConversation();
-			if (!current() || company !== controller) return;
-			const tab = settingsAfterHome;
-			settingsAfterHome = undefined;
-			if (result.sessionId)
-				navigate(
-					{ name: "company", profileId: controller.profile.profileId, section: "chat", id: result.sessionId },
-					true,
-				);
-			else {
-				homeReason = result.reason;
-				render();
-			}
-			if (tab) openSettings(tab);
-		} finally {
-			if (resolvingRoute === revision) resolvingRoute = undefined;
+	function openWithoutSessions(controller: CompanyController): void {
+		const { organizationState, staffLoaded, hierarchy } = controller.store.get();
+		if (!staffLoaded || organizationState === "loading") {
+			showThreadSkeleton(t("Opening company"));
+			return;
 		}
+		const cofounderId = controller.cofounderId();
+		if (cofounderId) {
+			navigate(
+				{ name: "company", profileId: controller.profile.profileId, section: "staff", id: cofounderId },
+				true,
+			);
+			return;
+		}
+		if (main.querySelector(":scope > .company-without-sessions")) return;
+		const first = hierarchy.primary.find((node) => node.kind === "agent");
+		const [before, after] = t("Start with {agent} or pick a conversation in the rail.").split("{agent}");
+		const page = h(
+			"section",
+			{ class: "page company-without-sessions" },
+			h("h1", null, companyDisplayName(controller.profile.profileName)),
+			first
+				? h(
+						"p",
+						null,
+						before,
+						h("a", { href: `#/c/${controller.profile.profileId}/staff/${first.canonicalId}` }, first.label),
+						after,
+					)
+				: h("p", null, t("This company has no staff conversations yet.")),
+		);
+		replace(main, page);
+		void controller.openCofounderConversation().then(({ reason }) => {
+			if (reason && page.isConnected) page.firstElementChild?.after(notice("neutral", reason));
+		});
 	}
 
 	async function resolveStaff(controller: CompanyController, staffId: string): Promise<void> {
@@ -3138,6 +3172,7 @@ export function mountApplication(
 			conceptsView?.dispose();
 			conceptsView = undefined;
 		}
+		if (route.section !== "home" || companyHome?.company !== controller) closeCompanyHome();
 		if (route.section !== "site" || siteView?.company !== controller || siteView.slug !== route.id) {
 			siteView?.view.dispose();
 			siteView = undefined;
@@ -3395,56 +3430,58 @@ export function mountApplication(
 			draw();
 			return { el, update: draw, activate: () => shown?.browser.refreshUsage(), dispose: close };
 		};
-		switch (route.section) {
-			case "new": {
-				if (!newConversation) {
-					const current = captureRoute();
-					const check = () => {
-						if (!current() || company !== controller || controller.store.get().accessLost)
-							throw new Error(t("Conversation access changed."));
-					};
-					const startConversation = createConversationStarter({
-						company: controller,
-						native: createWebNativeSubscription(
+		const conversationStarter = () => {
+			const current = captureRoute();
+			const check = () => {
+				if (!current() || company !== controller || controller.store.get().accessLost)
+					throw new Error(t("Conversation access changed."));
+			};
+			return createConversationStarter({
+				company: controller,
+				native: createWebNativeSubscription(
+					cloud,
+					controller.profile.profileId,
+					controller.userId,
+					controller.signal,
+					check,
+				),
+				conversationDefault: async (signal) =>
+					(
+						await createWebDefaultModels(
 							cloud,
 							controller.profile.profileId,
 							controller.userId,
 							controller.signal,
 							check,
-						),
-						conversationDefault: async (signal) =>
-							(
-								await createWebDefaultModels(
-									cloud,
-									controller.profile.profileId,
-									controller.userId,
-									controller.signal,
-									check,
-								).read(signal)
-							).conversationModel,
-						current: check,
-						folder: (signal) => {
-							check();
-							const team = controller.store.get().team;
-							if (!team?.capabilities.authorize)
-								throw new Error(t("Only an owner or admin can create a group chat."));
-							return new WebCompanyFiles(cloud, controller.profile, controller.userId, team.role, signal, () => {
-								check();
-								if (!controller.store.get().team?.capabilities.authorize)
-									throw new Error(t("Group chat creation access changed."));
-							}).folder();
-						},
-						send: async (sessionId, text, signal) => {
-							check();
-							const attempt = { sessionId };
-							startingSession = attempt;
-							try {
-								return await controller.sendPrompt(sessionId, text, signal);
-							} finally {
-								if (startingSession === attempt) startingSession = undefined;
-							}
-						},
-					});
+						).read(signal)
+					).conversationModel,
+				current: check,
+				folder: (signal) => {
+					check();
+					const team = controller.store.get().team;
+					if (!team?.capabilities.authorize) throw new Error(t("Only an owner or admin can create a group chat."));
+					return new WebCompanyFiles(cloud, controller.profile, controller.userId, team.role, signal, () => {
+						check();
+						if (!controller.store.get().team?.capabilities.authorize)
+							throw new Error(t("Group chat creation access changed."));
+					}).folder();
+				},
+				send: async (sessionId, text, signal) => {
+					check();
+					const attempt = { sessionId };
+					startingSession = attempt;
+					try {
+						return await controller.sendPrompt(sessionId, text, signal);
+					} finally {
+						if (startingSession === attempt) startingSession = undefined;
+					}
+				},
+			});
+		};
+		switch (route.section) {
+			case "new": {
+				if (!newConversation) {
+					const startConversation = conversationStarter();
 					const loadedNewConversation = newConversationModule.get();
 					if (!loadedNewConversation) {
 						showThreadSkeleton(t("Opening conversation"));
@@ -3466,46 +3503,63 @@ export function mountApplication(
 				return;
 			}
 			case "home": {
-				// WHY: Resolve Co-Founder home once org, team, staff, and sessions load instead of waiting on sidebar/groups/activity.
-				const homeReady =
-					!state.loading ||
-					(state.organizationState !== "loading" &&
-						state.team !== undefined &&
-						state.staffLoaded === true &&
-						state.sessionsLoaded === true);
-				if (!homeReady) {
+				if (state.team === undefined && !state.error) {
 					showThreadSkeleton(t("Opening company"));
 					return;
 				}
-				if (!homeReason) {
-					showThreadSkeleton(t("Opening the Co-Founder"));
-					void resolveHome(controller);
+				if (companySessionsOf(controller)?.state.missing) {
+					closeCompanyHome();
+					openWithoutSessions(controller);
 					return;
 				}
-				const first = state.hierarchy.primary.find((node) => node.kind === "agent");
-				const [before, after] = t("Start with {agent} or pick a conversation in the rail.").split("{agent}");
-				replace(
-					main,
-					h(
-						"section",
-						{ class: "page" },
-						h("h1", null, companyNameText(controller.profile.profileName)),
-						notice("neutral", homeReason),
-						first
-							? h(
-									"p",
-									null,
-									before,
-									h(
-										"a",
-										{ href: `#/c/${controller.profile.profileId}/staff/${first.canonicalId}` },
-										first.label,
-									),
-									after,
-								)
-							: h("p", { class: "muted" }, t("This company has no staff conversations yet.")),
-					),
-				);
+				if (!companyHome) {
+					const startConversation = conversationStarter();
+					const sites = createWebSites(cloud, controller.profile);
+					const companySite = (thing: CompanyThing) =>
+						controller.store
+							.get()
+							.siteList?.find(
+								(site) => site.id === thing.site?.id && site.kind === "files" && site.state === "live",
+							);
+					companyHome = {
+						company: controller,
+						view: new CompanyHome(controller, {
+							companyName: companyDisplayName(controller.profile.profileName),
+							send: async (text, signal) => {
+								const cofounderId = controller.cofounderId();
+								if (!cofounderId) throw new Error(t("This company has no staff conversations yet."));
+								return startConversation([cofounderId], text, signal);
+							},
+							pictured: (thing) => companySite(thing) !== undefined,
+							picture: (thing, shown, signal) =>
+								sitePicture(
+									{
+										site: () => companySite(thing),
+										pass: (site, opening) => sites.memberPass(site, opening),
+										load: () => siteViewModule.load(),
+										shown,
+									},
+									thing.site?.slug ?? thing.slug,
+									signal,
+								),
+							openLogins: () => openSettings("ai-subscriptions"),
+							turnCheckInOn: () => {
+								const checkIn = companySessionsOf(controller)?.state.view?.checkIn;
+								const surfaces = surfacesOf(controller);
+								if (checkIn && surfaces)
+									void toggleAutomation(controller, surfaces, checkIn.id, true).then(() =>
+										companySessionsOf(controller)?.refresh(),
+									);
+							},
+							...(surfaces && state.team?.capabilities.write
+								? { newInterface: () => openNewInterface(controller) }
+								: {}),
+						}),
+					};
+				}
+				companyHome.view.update();
+				placeLoginLine();
+				if (companyHome.view.el.parentElement !== main) replace(main, companyHome.view.el);
 				return;
 			}
 			case "chat": {

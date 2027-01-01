@@ -26,8 +26,6 @@ export const WORKSPACE: Record<string, string> = {
 	"Only an owner or admin can create a group chat.": "Kun en ejer eller administrator kan oprette en gruppechat.",
 	"Group chat creation access changed.": "Adgangen til at oprette gruppechats er ændret.",
 	"Opening company": "Åbner virksomhed",
-	"Opening the Co-Founder": "Åbner Co-Founder",
-	"Start with {agent} or pick a conversation in the rail.": "Start med {agent}, eller vælg en samtale i sidepanelet.",
 	"This company has no staff conversations yet.": "Denne virksomhed har ingen samtaler med agenter endnu.",
 	"Only an owner or admin can edit group chats.": "Kun en ejer eller administrator kan redigere gruppechats.",
 	"Group chat editing access changed.": "Adgangen til at redigere gruppechats er ændret.",
