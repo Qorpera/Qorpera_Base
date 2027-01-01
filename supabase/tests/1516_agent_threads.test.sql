@@ -196,6 +196,11 @@ begin
 	insert into public.qorpera_fill_places_companies(profile_id, sentences_by, threads_from) values (pg_temp.clp_company(), 'session', clock_timestamp());
 	perform public.qorpera_thread_begins(pg_temp.clp_company(), pg_temp.cis_dana(), 'Dana', 'Somebody with a broken bike gets a time today, alone, on a phone.', 'Booking', null);
 end $$;
+create function pg_temp.tr_breaks(p_binding jsonb) returns void language plpgsql as $$
+begin
+	perform pg_temp.cis_service(format('select to_jsonb(public.qorpera_complete_coding_turn(p_worker_id => %L, p_lease_token => %L, p_outcome => ''failed'', p_summary => ''It broke.''))', (pg_temp.tr_thread()).worker_id, pg_temp.tr_token()));
+	perform pg_temp.c4_end_job((p_binding ->> 'runId')::uuid, 'failed');
+end $$;
 savepoint tr_ready;
 
 do $$
@@ -567,6 +572,19 @@ begin
 	perform pg_temp.base_assert(v ->> 'error' is null and (select count(*) = 1 from public.qorpera_company_mail_outbox), '20: who wrote to us gets an answer: ' || v::text);
 	v := pg_temp.tr_calls(v_binding, 'qorpera_thread_turn');
 	perform pg_temp.base_assert(v #> '{letters,0}' @> '{"mailbox":"hello@mail.example.test","from":"somebody@example.com","subject":"Flat tyre"}' and v -> 'mailboxes' = '["hello@mail.example.test"]', '20: it sees who wrote and about what: ' || v::text);
+	perform pg_temp.base_assert(v #> '{sentLetters,0}' @> '{"to":["somebody@example.com"],"subject":"A time for your bike"}' and jsonb_array_length(v -> 'sentLetters') = 1, '20: and what it has sent: ' || (v -> 'sentLetters')::text);
+	set local session_replication_role = replica;
+	insert into public.qorpera_action_reviews select (jsonb_populate_record(null::public.qorpera_action_reviews, jsonb_build_object('id', extensions.gen_random_uuid(), 'profile_id', pg_temp.clp_company(), 'run_id', v_binding ->> 'runId',
+		'call_id', asked.call, 'staff_agent_id', pg_temp.cis_agent(), 'tool_name', 'send_mail', 'effect', 'external', 'argument_sha256', repeat('c', 64), 'decision', 'ask', 'rule_ids', '{}', 'built_in', 'none', 'reason', 'A first letter.',
+		'reviewer_model', 'm', 'approver_scope', 'owners_admins', 'answer', asked.answer, 'answered_at', case when asked.answer is not null then clock_timestamp() end, 'created_at', clock_timestamp(),
+		'action', jsonb_build_object('arguments', jsonb_build_object('to', jsonb_build_array(asked.receiver), 'subject', 'Hello', 'text', 'Hi.')::text)))).*
+	from (values ('w1', 'waits@example.com', null), ('w2', 'no@example.com', 'deny')) as asked(call, receiver, answer);
+	set local session_replication_role = origin;
+	v := pg_temp.tr_calls(v_binding, 'qorpera_thread_turn');
+	perform pg_temp.base_assert((select string_agg(letter.value #>> '{to,0}', ' ') from jsonb_array_elements(v -> 'sentLetters') as letter(value)) = 'waits@example.com somebody@example.com',
+		'20: one that waits for a yes may still go out, and one that was refused may not: ' || (v -> 'sentLetters')::text);
+	update public.qorpera_company_mail_outbox set status = 'failed', attempt_count = 8, settled_at = clock_timestamp();
+	perform pg_temp.base_assert(jsonb_array_length(pg_temp.tr_calls(v_binding, 'qorpera_thread_turn') -> 'sentLetters') = 2, '20: nor is one forgotten whose fate nobody knows');
 	v := pg_temp.tr_calls(v_binding, 'qorpera_begin_native_coding_execution', jsonb_build_object('p_binary_sha256', repeat('a', 64), 'p_runtime_bundle_sha256', repeat('b', 64), 'p_reasoning_policy_sha256', repeat('c', 64),
 		'p_tool_catalog_text', '{"tools":[{"name":"hand_in"},{"name":"coding_finish"}]}', 'p_context_sha256', repeat('d', 64), 'p_context_bytes', 100));
 	perform pg_temp.base_assert(v ->> 'error' = 'The catalog of a thread holds only a thread''s tools', '20: no other tools than a thread''s: ' || v::text);
@@ -751,6 +769,120 @@ begin
 		if v_holds then v_where := v_where || v_table::text; end if;
 	end loop;
 	perform pg_temp.base_assert(v_where = '{qorpera_thread_memory_keys}', '28: and nothing else that is stored holds it: ' || v_where::text);
+end $$;
+rollback to savepoint tr_ready;
+
+do $$
+declare v_binding jsonb := pg_temp.tr_starts(); v_now record;
+begin
+	perform pg_temp.cis_service(format('select public.qorpera_record_provider_usage_signal(%L, ''usage_limit'', %L)', v_binding, clock_timestamp() + interval '6 hours'));
+	perform pg_temp.cis_service(format('select to_jsonb(public.qorpera_complete_coding_turn(p_worker_id => %L, p_lease_token => %L, p_outcome => ''failed'', p_summary => ''The login reached its limit.''))', (pg_temp.tr_thread()).worker_id, pg_temp.tr_token()));
+	perform pg_temp.c4_end_job((v_binding ->> 'runId')::uuid, 'failed');
+	perform pg_temp.tr_pass();
+	select * into v_now from public.qorpera_thread_now(pg_temp.tr_thread());
+	perform pg_temp.base_assert((pg_temp.tr_round()).ended_as = 'failed' and (pg_temp.tr_thread()).failed = 0 and (pg_temp.tr_thread()).rests_until is null, '29: a plan that runs out is no round of the thread that broke off: ' || to_jsonb(pg_temp.tr_thread())::text);
+	perform pg_temp.base_assert(v_now.now = 'stopped' and v_now.why ~ '^The Claude plan that pays is used up until [0-9]+ [A-Z][a-z]+ [0-9:]+ UTC[.]$' and pg_temp.tr_talk() like '%round_ended: It broke off: The Claude plan that pays reached its limit%It goes on when there is room again.',
+		'29: and the thread says so, and that it goes on: ' || v_now.now || ' ' || coalesce(v_now.why, '') || pg_temp.tr_talk());
+end $$;
+rollback to savepoint tr_ready;
+
+do $$
+declare v_binding jsonb := pg_temp.tr_starts(); v_now record;
+begin
+	perform pg_temp.tr_hands(v_binding, 'shop', '2', 'The website shows one thing.');
+	perform pg_temp.cis_service(format('select public.qorpera_record_provider_usage_signal(%L, ''usage_limit'', %L)', v_binding, clock_timestamp() + interval '6 hours'));
+	perform pg_temp.base_assert(pg_temp.tr_over(v_binding) = 'trying', '30: it is to be tried');
+	perform pg_temp.tr_pass();
+	select * into v_now from public.qorpera_thread_now(pg_temp.tr_thread());
+	perform pg_temp.base_assert(v_now.now = 'being_tried' and v_now.why like 'The Claude plan that pays is used up until%', '30: while the stranger cannot work, that is said: ' || v_now.now || ' ' || coalesce(v_now.why, 'nothing'));
+end $$;
+rollback to savepoint tr_ready;
+
+do $$
+declare v_binding jsonb := pg_temp.tr_starts(); v_now record;
+begin
+	perform pg_temp.tr_hands(v_binding, 'shop', '2', 'The website shows one thing.');
+	perform pg_temp.tr_over(v_binding);
+	perform pg_temp.tr_pass();
+	perform pg_temp.base_assert((pg_temp.tr_thread()).due is null and (pg_temp.tr_round()).ended_at is null, '31: the thread waits for who tries its work');
+	set local session_replication_role = replica;
+	update public.qorpera_surface_sessions set created_at = clock_timestamp() - interval '13 hours' where tries_session_id = (pg_temp.tr_hand_in('shop')).session_id;
+	set local session_replication_role = origin;
+	perform pg_temp.tr_pass();
+	perform pg_temp.base_assert((pg_temp.tr_round()).ended_at is not null, '31: but not for ever');
+	update public.qorpera_threads set rests_until = null;
+	perform pg_temp.tr_pass();
+	perform pg_temp.base_assert((pg_temp.tr_thread()).due = 'place', '31: and goes on: ' || to_jsonb(pg_temp.tr_thread())::text);
+end $$;
+rollback to savepoint tr_ready;
+
+do $$
+declare v_binding jsonb := pg_temp.tr_starts(); v_now record;
+begin
+	perform pg_temp.tr_calls(v_binding, 'qorpera_thread_asks', '{"p_key":"a1","p_question":{"text":"May one book on a Sunday?","options":[]}}');
+	perform pg_temp.tr_over(v_binding);
+	perform pg_temp.tr_pass();
+	update public.qorpera_threads set due = null, due_at = null, due_binding = null, rests_until = clock_timestamp() + interval '10 minutes', empty = 1;
+	select * into v_now from public.qorpera_thread_now(pg_temp.tr_thread());
+	perform pg_temp.base_assert(v_now.now = 'needs_you' and v_now.why = 'May one book on a Sunday?', '32: a thread that rests with a question open says what would set it to work at once: ' || v_now.now || ' ' || coalesce(v_now.why, ''));
+	update public.qorpera_threads set rests_until = null;
+	delete from public.qorpera_plan_rooms;
+	select * into v_now from public.qorpera_thread_now(pg_temp.tr_thread());
+	perform pg_temp.base_assert(v_now.now = 'stopped' and v_now.why is not null, '32: a company whose plan nobody has read says so: ' || v_now.now || ' ' || coalesce(v_now.why, 'nothing'));
+	perform pg_temp.tr_places(0);
+	update public.qorpera_plan_rooms set why = 'share_used';
+	select * into v_now from public.qorpera_thread_now(pg_temp.tr_thread());
+	perform pg_temp.base_assert(v_now.why = 'The company has used its share of the Claude plan for now.', '32: and one that has used its share: ' || coalesce(v_now.why, 'nothing'));
+end $$;
+rollback to savepoint tr_ready;
+
+do $$
+declare v_binding jsonb; v jsonb; v_no uuid;
+begin
+	perform pg_temp.tr_two_wait();
+	v_no := (pg_temp.tr_hand_in('shop')).id;
+	perform pg_temp.tr_dana(format('select public.qorpera_discard_surface_session(%L, ''Too loud.'')', (pg_temp.tr_hand_in('shop')).session_id));
+	v_binding := pg_temp.tr_starts();
+	perform pg_temp.tr_calls(v_binding, 'qorpera_thread_turn');
+	perform pg_temp.tr_over(v_binding);
+	insert into public.qorpera_thread_hand_ins(thread_id, surface_id, repository, round, state, head_sha, title, summary, says, shown_when, changed_at)
+	select thread_id, surface_id, repository, 1, 'live', repeat('7', 40), 'Old ' || old, 'Done.', 'Old ' || old, 'Look.', clock_timestamp() - old * interval '1 day' from public.qorpera_thread_hand_ins, generate_series(1, 12) as old where id = v_no;
+	perform pg_temp.tr_pass();
+	update public.qorpera_threads set rests_until = null;
+	v := pg_temp.tr_calls(pg_temp.tr_starts(), 'qorpera_thread_turn');
+	perform pg_temp.base_assert(v -> 'handIns' @> jsonb_build_array(jsonb_build_object('handInId', v_no, 'state', 'dropped', 'lastWord', 'A member said no to "Work 2": Too loud.')) and v -> 'handIns' @> '[{"state":"waiting"}]'
+		and jsonb_array_length(v -> 'handIns') = 11 and not v -> 'handIns' @> '[{"title":"Old 10"}]', '34: a no it has heard is told again, with what waits and the last ten that are settled: ' || (v -> 'handIns')::text);
+end $$;
+rollback to savepoint tr_ready;
+
+do $$
+declare v_binding jsonb := pg_temp.tr_starts(); v jsonb; v_thread constant uuid := (pg_temp.tr_thread()).id;
+begin
+	perform pg_temp.tr_hands(v_binding, 'shop', '2', 'The website shows one thing.');
+	perform pg_temp.tr_over(v_binding);
+	perform pg_temp.tr_tries((pg_temp.tr_hand_in('shop')).session_id, 'failed', 'It does nothing.');
+	v_binding := pg_temp.tr_starts();
+	v := pg_temp.tr_calls(v_binding, 'qorpera_thread_turn');
+	perform pg_temp.base_assert(v ->> 'resumes' = 'conversation-1' and v -> 'resumesFrom' = '1', '33: it goes on in the conversation of round 1: ' || (v -> 'resumesFrom')::text);
+	perform pg_temp.tr_dana(format('select public.qorpera_write_in_thread(%L, %L, ''Are you there?'')', v_thread, extensions.gen_random_uuid()));
+	perform pg_temp.tr_breaks(v_binding);
+	perform pg_temp.tr_pass();
+	perform pg_temp.base_assert((pg_temp.tr_round()).ended_as = 'failed' and (pg_temp.tr_thread()).rests_until > clock_timestamp() and (pg_temp.tr_thread()).due = 'words', '33: what a person wrote before the round broke waits for no rest: ' || to_jsonb(pg_temp.tr_thread())::text);
+	v_binding := pg_temp.tr_starts();
+	v := pg_temp.tr_calls(v_binding, 'qorpera_thread_turn');
+	perform pg_temp.base_assert(v ->> 'resumes' = 'conversation-1' and v -> 'resumesFrom' = '2' and (pg_temp.tr_round()).reason = 'words', '33: and the round that was cut off was the last in that conversation: ' || (v -> 'resumesFrom')::text);
+	perform pg_temp.tr_breaks(v_binding);
+	perform pg_temp.tr_pass();
+	perform pg_temp.base_assert((pg_temp.tr_thread()).failed = 2 and (pg_temp.tr_thread()).due is null, '33: but the same words start only one: ' || to_jsonb(pg_temp.tr_thread())::text);
+	perform pg_temp.tr_dana(format('select public.qorpera_write_in_thread(%L, %L, ''Still?'')', v_thread, extensions.gen_random_uuid()));
+	v_binding := pg_temp.tr_starts();
+	perform pg_temp.tr_over(v_binding, 'Done.', '{"conversationId":"conversation-2"}');
+	perform pg_temp.tr_pass();
+	update public.qorpera_thread_hand_ins set state = 'dropped';
+	update public.qorpera_threads set rests_until = null;
+	v_binding := pg_temp.tr_starts();
+	v := pg_temp.tr_calls(v_binding, 'qorpera_thread_turn');
+	perform pg_temp.base_assert(v -> 'resumes' = 'null' and v -> 'resumesFrom' = 'null', '33: a fresh head comes from no round: ' || (v -> 'resumes')::text || (v -> 'resumesFrom')::text);
 end $$;
 rollback to savepoint tr_ready;
 
