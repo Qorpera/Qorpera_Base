@@ -11,8 +11,8 @@ export interface RpcCatalogEntry {
 export const RPC_CATALOG_META = {
 	migrationCount: 1043,
 	lastMigration: "20261001524100_agent_threads_hold.sql",
-	migrationsSha256: "4b15033d80105a8e22a0b5c591fba14a99fdde91fb5269cca84e4ff234701590",
-	rpcCount: 3636,
+	migrationsSha256: "008aa26b05781b658381f9cd668b2f06f3f783b0b501b11f07ee0d6717928679",
+	rpcCount: 3637,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -2578,6 +2578,7 @@ export const RPC_CATALOG = {
 	qorpera_refuse_claude_key_cost: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_refuse_claude_unavailable: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_refuse_email_draft_action: { overloads: [{ r: ["p_action_id","p_error"], o: [] }], roles: [] },
+	qorpera_refuse_hand_in: { overloads: [{ r: ["p_hand_in_id"], o: ["p_may_come_back","p_reason"] }], roles: ["authenticated"] },
 	qorpera_refuse_service_update_on_package: { overloads: [{ r: ["p_allocation_id"], o: [] }], roles: [] },
 	qorpera_refuse_stopped_chain_run: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_register_company_with_broker_principal: { overloads: [{ r: ["p_principal_id","p_capability_sha256","p_profile_id","p_authority_capability_sha256"], o: [] }], roles: [] },
@@ -3439,7 +3440,7 @@ export const RPC_CATALOG = {
 	qorpera_thread_asks: { overloads: [{ r: ["p_binding","p_key","p_question"], o: [] }], roles: ["service_role"] },
 	qorpera_thread_begins: { overloads: [{ r: ["p_profile_id","p_payer","p_started_by","p_goal","p_name","p_client_id"], o: [] }], roles: [] },
 	qorpera_thread_build_fails: { overloads: [{ r: ["p_session","p_kind","p_change","p_error"], o: [] }], roles: [] },
-	qorpera_thread_bundle: { overloads: [{ r: ["p_hand_in"], o: [] }], roles: [] },
+	qorpera_thread_bundle: { overloads: [{ r: ["p_hand_in","p_base"], o: [] }], roles: [] },
 	qorpera_thread_cannot_work: { overloads: [{ r: ["p_thread","p_at"], o: [] }], roles: [] },
 	qorpera_thread_checked_out: { overloads: [{ r: ["p_worker_id","p_lease_token","p_checkouts"], o: [] }], roles: ["service_role"] },
 	qorpera_thread_claim: { overloads: [{ r: ["p_worker_id"], o: [] }], roles: [] },
