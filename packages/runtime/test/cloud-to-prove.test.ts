@@ -347,6 +347,17 @@ describe("what people asked for on a card", () => {
 		expect(strangerBrief(parseToProveTurn(without) as never, "Website")).not.toMatch(/wish/i);
 	});
 
+	it("stands whole in the brief, also eight of the longest, which nothing behind it cuts", () => {
+		const wishes = Array.from({ length: 8 }, (_, wish) => ({
+			wish,
+			by: "Dana",
+			says: `${"\u{1F6B2}".repeat(996)}end${wish}`,
+		}));
+		const brief = strangerBrief(parseToProveTurn({ ...raw, wishes }) as never, "Website");
+		for (const { says } of wishes) expect(brief).toContain(says);
+		expect(Buffer.byteLength(brief)).toBeLessThan(48 * 1024);
+	});
+
 	it("is answered once each, or the report is not taken and says which is open", () => {
 		const met = { wish: 12, met: "met", saw: "It is green." };
 		expect(() => strangerWishes(asked, undefined)).toThrow(/Still open: 12, 14/);

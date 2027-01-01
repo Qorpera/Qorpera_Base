@@ -24,6 +24,7 @@ import {
 	redactCloudWebhookSecrets,
 } from "./cloud-native-tool-boundary.ts";
 import type { CloudThreadCalls, ThreadTurnRead } from "./cloud-thread-calls.ts";
+import { threadReads } from "./cloud-thread-words.ts";
 
 export interface ThreadGoalWords {
 	sign: string | null;
@@ -98,6 +99,8 @@ export const HAND_IN_DESCRIPTION = [
 	"It is looked at when you stop. Then somebody who knows nothing of it tries what you say is true now, and after that a person can say yes. Handing in the same thing again replaces what is not in yet, also while it waits for a yes. It always holds everything your copy has beyond main.",
 	'A thing that has to be built says how in `.qorpera/checks.json`, such as {"preview":{"run":"npm ci && npm run build","folder":"dist"}}. A plain page needs nothing. Look at it yourself first, wide and on a phone.',
 ].join("\n");
+
+const READ_CHARS = 8_000;
 
 function parseWishes(value: unknown): { wish: number; done: boolean; did: string }[] {
 	if (value === undefined) return [];
@@ -319,17 +322,37 @@ export function createThreadTools(options: {
 		},
 	});
 
+	const readTo = new Map<string, number>();
+	const reads = (name: string): string => {
+		let whole: string;
+		try {
+			whole = threadReads(turn, name);
+		} catch (error) {
+			throw new CloudToolRefusal(error instanceof Error ? error.message : "read is invalid");
+		}
+		const from = readTo.get(name) ?? 0;
+		const piece = whole.slice(from, from + READ_CHARS).replace(/[\uD800-\uDBFF]$/, "");
+		const to = from + piece.length;
+		readTo.set(name, to < whole.length ? to : 0);
+		return to < whole.length ? `${piece}\n(There is more of it: read it again.)` : piece;
+	};
+
 	const myGoal = threadTool({
 		name: "my_goal",
 		description:
-			"Say how somebody outside can see that what you care about has moved, or that it is reached, wrong or stuck. The people of the company decide what follows.",
+			"Say how somebody outside can see that what you care about has moved, or that it is reached, wrong or stuck. The people of the company decide what follows. With `read` alone it says nothing, and reads whole what your prompt had no room for.",
 		required: [],
 		properties: {
 			movedWhen: line(THREAD_LIMITS.signChars, "One thing somebody outside does or sees when it has moved."),
 			is: { type: "string", enum: [...THREAD_GOAL_CALLS] },
 			why: line(THREAD_LIMITS.calledWhyChars, "With `is`: what you saw that makes it so."),
+			read: line(40, "What to read whole, by the name your prompt gives it."),
 		},
-		parse: (input) => {
+		parse: (input): Record<string, JsonValue> => {
+			if (input.read !== undefined) {
+				if (Object.keys(input).length > 1) throw new Error("read goes alone");
+				return { read: parseBoundedText(input.read, "read", 40).trim() };
+			}
 			if (input.movedWhen === undefined && input.is === undefined)
 				throw new Error("my_goal takes movedWhen, or is with why");
 			if (input.is !== undefined && !(THREAD_GOAL_CALLS as readonly unknown[]).includes(input.is))
@@ -348,6 +371,7 @@ export function createThreadTools(options: {
 			};
 		},
 		execute: async (input) => {
+			if (input.read !== undefined) return said(reads(input.read as string));
 			if (input.movedWhen !== undefined) goal.sign = input.movedWhen as string;
 			if (input.is !== undefined) {
 				goal.called = input.is as ThreadGoalCall;

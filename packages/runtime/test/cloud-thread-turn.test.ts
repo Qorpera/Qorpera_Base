@@ -458,6 +458,30 @@ describe("a round that does not end by itself", () => {
 		expect(handIns.map((given) => given.p_hand_in.wishes)).toEqual([[wish]]);
 	});
 
+	it("reads whole what its prompt had no room for, piece by piece, and writes nothing down by it", async () => {
+		const company = `first ${"and so on ".repeat(1_500)}last`;
+		const heard: string[] = [];
+		const f = await threadTurnFixture({
+			turn: { company },
+			claude: [
+				async (claude) => {
+					for (let piece = 0; piece < 3; piece += 1) heard.push(await claude.uses("my_goal", { read: "company" }));
+					heard.push(await claude.uses("my_goal", { read: "nothing like it" }));
+					heard.push(await claude.uses("my_goal", { read: "company", is: "stuck", why: "x" }));
+					return "Done.";
+				},
+			],
+		});
+		expect((await f.run()).error).toBeUndefined();
+		expect(heard[0]).toContain("first and so on");
+		expect(heard[0]).toContain("There is more of it: read it again.");
+		expect(heard[1]).toContain("so on last");
+		expect(heard[2]).toContain("first and so on");
+		expect(heard[3]).toContain("read is one of: new, words, wishes");
+		expect(heard[4]).toContain("read goes alone");
+		expect(f.database.left).toMatchObject({ called: null, sign: null });
+	});
+
 	it("says by name that its box did not start", async () => {
 		const f = await threadTurnFixture({
 			starts: async () => {

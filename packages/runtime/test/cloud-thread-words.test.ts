@@ -3,6 +3,7 @@ import {
 	THREAD_LIMITS,
 	THREAD_ROUND_REASONS,
 	type ThreadTurn,
+	type ThreadWord,
 	WireValueError,
 } from "@qorpera/contracts";
 import { describe, expect, it } from "vitest";
@@ -14,6 +15,7 @@ import {
 	THREAD_SYSTEM_NOTE,
 	threadLeft,
 	threadPrompt,
+	threadReads,
 	threadWordLine,
 	threadWordsSaid,
 } from "../src/cloud-thread-words.ts";
@@ -558,5 +560,92 @@ describe("what the database tells", () => {
 			);
 			expect(threadPrompt({ ...example, wishes: [] }, remembers)).not.toContain("asked for on the card");
 		}
+	});
+
+	describe("when there is more than fits", () => {
+		const at = (minute: number): string => new Date(Date.UTC(2027, 0, 1, 9, minute)).toISOString();
+		const long = (mark: string, length: number): string =>
+			`${mark}-begins ${"and so on ".repeat(length / 10)}${mark}-ends`;
+		const member = { kind: "member", name: "Dana", number: null } as const;
+		const wishes: ThreadTurnRead["wishes"] = Array.from({ length: 30 }, (_, n) => ({
+			wish: 100 + n,
+			thing: example.things[n % example.things.length]!.slug,
+			by: "Kim",
+			at: at(n),
+			says: long(`wish${n}`, 900),
+			done: true,
+			did: "d".repeat(300),
+			met: "not_met",
+			saw: "s".repeat(300),
+		}));
+		const standing = Array.from({ length: 12 }, (_, n) => ({
+			wordId: `00000000-0000-4000-8000-0000000000${20 + n}`,
+			says: long(`standing${n}`, 550),
+			by: "Dana",
+			at: at(n),
+		}));
+		const words = (name: string, count: number, length: number): ThreadWord[] =>
+			Array.from({ length: count }, (_, n) => ({
+				seq: 200 + n,
+				at: at(n),
+				from: member,
+				says: long(`${name}${n}`, length),
+				answers: null,
+				handInId: null,
+			}));
+		const more = { toProve: "x".repeat(9_000), company: "y".repeat(30_000), own: "z".repeat(9_000) };
+
+		it.each([
+			["a person's last words", words("last", 3, 500), words("new", 1, 300)],
+			["many long words of a person", words("last", 40, 2_000), words("new", 6, 12_000)],
+		])(
+			"has every sentence of a person, or names it: thirty long wishes, twelve standing words, %s",
+			(_, lately, arrived) => {
+				const turn = { ...example, ...more, wishes, standing, lately, words: arrived };
+				for (const remembers of [true, false]) {
+					const prompt = threadPrompt(turn, remembers);
+					expect(prompt.length).toBeLessThanOrEqual(48_000);
+					const [, named = ""] = prompt.split("# Left out here, because there was no room\n");
+					expect(named.includes("Read any of it whole with `my_goal`")).toBe(prompt.includes("# Left out here"));
+					for (let n = 0; n < standing.length; n += 1) expect(prompt).toContain(`standing${n}-ends`);
+					expect(prompt).toContain("say in `wishes` what you did about each");
+					for (const { wish, says } of wishes) {
+						const listed = (/- `wishes`: ([\d, ]+)/.exec(named)?.[1] ?? "").split(", ").includes(String(wish));
+						const there = prompt.includes(`- Wish ${wish}, `);
+						expect([there, listed]).toEqual([!listed, !there]);
+						if (there) expect(prompt).toContain(`read: "wish ${wish}"`);
+						expect(threadReads(turn, `wish ${wish}`)).toContain(says);
+					}
+					for (const [name, said] of [
+						["words", lately],
+						["new", arrived],
+					] as const) {
+						const missing = said.filter(({ says }) => !prompt.includes(says));
+						const told = new RegExp(`- \`${name}\`: (\\d+) that Dana said, `).exec(named)?.[1];
+						expect(Number(told ?? 0)).toBe(missing.length);
+						for (const { says } of missing) expect(threadReads(turn, name)).toContain(says);
+					}
+				}
+			},
+		);
+
+		it("gives up everything else before a word of a person", () => {
+			const prompt = threadPrompt(
+				{ ...example, ...more, wishes, standing: [], lately: words("last", 2, 500), words: [] },
+				false,
+			);
+			for (const title of ["The company now", "What must be true for the company"])
+				expect(prompt).not.toContain(`# ${title}`);
+			expect(prompt).toContain("- `company`");
+			expect(prompt).toContain("- `to prove`");
+			expect(prompt).toContain("last0-ends");
+			expect(prompt).toContain("last1-ends");
+		});
+
+		it("says nothing of it when everything fits", () => {
+			for (const remembers of [true, false]) expect(threadPrompt(example, remembers)).not.toContain("Left out here");
+			expect(() => threadReads(example, "everything")).toThrow(/read is one of: new, words, wishes/);
+			expect(threadReads({ ...example, company: null }, "company")).toBe("Nothing is there.");
+		});
 	});
 });

@@ -40,6 +40,8 @@ const BREAK = /\r\n|[\n\r\v\f\u0085\u2028\u2029]/;
 
 const oneLine = (text: string): string => text.replace(/[\s\p{Cc}\u2028\u2029]+/gu, " ").trim();
 const inQuotes = (text: string): string => JSON.stringify(oneLine(text));
+const short = (text: string, most: number, how = ""): string =>
+	text.length <= most ? text : `${text.slice(0, most).replace(/[\uD800-\uDBFF]$/, "")}…${how}`;
 const under = (text: string, mark: string): string => text.trim().split(BREAK).join(`\n  ${mark}`);
 const quoted = (text: string): string =>
 	text
@@ -85,36 +87,35 @@ const HAND_IN_WORDS: Readonly<Partial<Record<ThreadHandInBrief["state"], string>
 	dropped: "was turned down",
 };
 
-const section = (title: string, lines: readonly string[]): string[] =>
-	lines.length === 0 ? [] : [`# ${title}\n${lines.join("\n")}`];
-
 function things(turn: ThreadTurnRead): string[] {
 	return turn.things.map((thing) => {
 		const title = oneLine(thing.title);
 		const live = thing.liveUrl ? `live at ${oneLine(thing.liveUrl)}` : "not open to anybody yet";
 		if (!thing.path)
-			return `- ${title}, ${live}. You have no copy this time: ${oneLine(thing.unavailable ?? "it could not be opened")}`;
+			return `- ${title}, ${live}. You have no copy this time: ${short(oneLine(thing.unavailable ?? "it could not be opened"), 600)}`;
 		const behind =
 			thing.behindMain > 0 ? " Others have changed it since: merge main into your copy before you go on." : "";
-		const holds = thing.stillHolds ? ` ${oneLine(thing.stillHolds)}` : "";
+		const holds = thing.stillHolds ? ` ${short(oneLine(thing.stillHolds), 600)}` : "";
 		return `- ${title} (\`${oneLine(thing.slug)}\`), ${live}. Your copy: ${oneLine(thing.path)}.${behind}${holds}`;
 	});
 }
 
 const WAITS_NOTE = "What waits for a yes is done. Go on with something else toward your goal.";
 
-function handIns(turn: ThreadTurnRead): string[] {
-	const stands = turn.handIns.flatMap((handIn) => {
+const LAST_WORD_CHARS = 1_000;
+
+function handIns(turn: ThreadTurnRead, whole = false): string[] {
+	return turn.handIns.flatMap((handIn) => {
 		const words = HAND_IN_WORDS[handIn.state];
 		if (!words) return [];
 		const title = inQuotes(handIn.title);
 		const thing = oneLine(turn.things.find((item) => item.slug === handIn.thing)?.title ?? handIn.thing);
-		const last = oneLine(handIn.lastWord ?? "");
+		const said = oneLine(handIn.lastWord ?? "");
+		const last = whole ? said : short(said, LAST_WORD_CHARS, ' (`my_goal` reads it whole: `read: "hand-ins"`)');
 		const named = `"${oneLine(handIn.title)}"`;
 		if (last.startsWith(named)) return [`- ${title} (${thing})${last.slice(named.length)}`];
 		return [`- ${title} (${thing}) ${words}.${last ? ` The last word on it: ${last}` : ""}`];
 	});
-	return turn.handIns.some(({ state }) => state === "waiting") ? [...stands, WAITS_NOTE] : stands;
 }
 
 function others(turn: ThreadTurnRead): string[] {
@@ -129,30 +130,130 @@ function others(turn: ThreadTurnRead): string[] {
 const othersTitle = (turn: ThreadTurnRead): string =>
 	`What the others do (they know you as ${inQuotes(turn.thread.name)}, ${turn.thread.number})`;
 
-function news(turn: ThreadTurnRead): string[] {
-	return [
-		...turn.words.map((word) => `- ${threadWordLine(word, turn.handIns)}`),
-		...turn.letters.map(
-			(letter) =>
-				`- A letter came to ${oneLine(letter.mailbox)}, ${threadTime(letter.at)}, from ${inQuotes(letter.from)}: ${inQuotes(letter.subject)}`,
-		),
-	];
+const newWords = (turn: ThreadTurnRead): string[] =>
+	turn.words.map((word) => `- ${threadWordLine(word, turn.handIns)}`);
+
+function letters(turn: ThreadTurnRead): string[] {
+	if (turn.letters.length === 0) return [];
+	const lines = turn.letters.map(
+		(letter) =>
+			`- A letter came to ${oneLine(letter.mailbox)}, ${threadTime(letter.at)}, from ${inQuotes(letter.from)}: ${inQuotes(letter.subject)}`,
+	);
+	return [...lines, LETTERS_NOTE];
 }
 
 const LETTERS_NOTE =
 	"Of letters you see only who wrote and the subject. If one matters here, use `ask_member` to hear what it says and who answers it.";
 
-function fitted(parts: readonly { readonly text: readonly string[]; readonly keep: number }[]): string {
-	const kept = [...parts];
-	const whole = () =>
-		kept
-			.flatMap((part) => part.text)
+const READABLE = [
+	"new",
+	"words",
+	"wishes",
+	"hand-ins",
+	"letters",
+	"sent letters",
+	"before",
+	"others",
+	"to prove",
+	"company",
+] as const;
+type Readable = (typeof READABLE)[number];
+
+interface Item {
+	readonly text: string;
+	readonly first: number;
+	readonly name?: Readable;
+	readonly wish?: number;
+	readonly said?: { readonly by: string; readonly at: string };
+}
+
+interface Part {
+	readonly title?: string;
+	readonly items: readonly Item[];
+	readonly note?: string;
+}
+
+const STAYS = Number.POSITIVE_INFINITY;
+const LEAVES_FIRST: Readonly<Record<Readable, number>> = {
+	company: 1,
+	"to prove": 2,
+	others: 3,
+	before: 4,
+	"sent letters": 5,
+	letters: 6,
+	"hand-ins": 7,
+	words: 8,
+	wishes: 9,
+	new: 10,
+};
+const NOTE_CHARS = 1_500;
+
+const stays = (texts: readonly string[], title?: string): Part => ({
+	...(title ? { title } : {}),
+	items: texts.length > 0 ? [{ text: texts.join(title ? "\n" : "\n\n"), first: STAYS }] : [],
+});
+const whole = (name: Readable, title: string, lines: readonly string[]): Part => ({
+	title,
+	items: lines.length > 0 ? [{ text: lines.join("\n"), first: LEAVES_FIRST[name], name }] : [],
+});
+const saidItems = (name: Readable, words: readonly ThreadWord[], lines: readonly string[]): Item[] =>
+	lines.map((text, at) => ({
+		text,
+		first: LEAVES_FIRST[name],
+		name,
+		said: { by: speaker(words[at]!), at: words[at]!.at },
+	}));
+
+function leftOut(items: readonly Item[]): string {
+	const lines = READABLE.flatMap((name) => {
+		const gone = items.filter((item) => item.name === name);
+		if (gone.length === 0) return [];
+		const said = gone.flatMap((item) => (item.said ? [item.said] : []));
+		if (said.length > 0) {
+			const from = threadTime(said[0]!.at);
+			const to = threadTime(said.at(-1)!.at);
+			const when = from === to ? from : `${from} to ${to}`;
+			return [
+				`- \`${name}\`: ${said.length} that ${[...new Set(said.map(({ by }) => by))].join(", ")} said, ${when}`,
+			];
+		}
+		const wishes = gone.flatMap((item) => (item.wish === undefined ? [] : [item.wish]));
+		return [wishes.length > 0 ? `- \`${name}\`: ${wishes.join(", ")}` : `- \`${name}\``];
+	});
+	return lines.length === 0
+		? ""
+		: `# Left out here, because there was no room\n${lines.join("\n")}\nRead any of it whole with \`my_goal\`, such as \`read: "${READABLE.find((name) => items.some((item) => item.name === name))}"\`. What people said comes first.`;
+}
+
+function fitted(parts: readonly Part[]): string {
+	const gone = new Set<Item>();
+	const inOrder = (items: readonly Item[]): Item[] => items.filter((item) => gone.has(item));
+	const all = parts.flatMap((part) => part.items);
+	const written = (): string =>
+		[
+			...parts.flatMap(({ title, items, note }) => {
+				const lines = [...items.filter((item) => !gone.has(item)).map(({ text }) => text)];
+				if (note && items.length > 0) lines.push(note);
+				return lines.length === 0 ? [] : [`${title ? `# ${title}\n` : ""}${lines.join("\n")}`];
+			}),
+			leftOut(inOrder(all)),
+		]
+			.filter(Boolean)
 			.join("\n\n")
 			.trim();
-	for (const keep of [1, 2, 3])
-		for (let at = kept.length - 1; at >= 0 && whole().length > PROMPT_CHARS; at -= 1)
-			if (kept[at]?.keep === keep) kept.splice(at, 1);
-	return whole().slice(0, PROMPT_CHARS);
+	let text = written();
+	if (text.length <= PROMPT_CHARS) return text;
+	let length = text.length + NOTE_CHARS;
+	const leaves = all.filter(({ first }) => first !== STAYS).sort((one, other) => one.first - other.first);
+	for (const item of leaves) {
+		if (length <= PROMPT_CHARS) {
+			text = written();
+			if (text.length <= PROMPT_CHARS) return text;
+		}
+		gone.add(item);
+		length -= item.text.length + 1;
+	}
+	return written();
 }
 
 export interface ThreadShellNames {
@@ -169,7 +270,7 @@ function shellNames({ set, leftOut }: ThreadShellNames): string[] {
 				]
 			: []),
 	];
-	return said.length > 0 ? [said.join(" ")] : [];
+	return said.length > 0 ? [short(said.join(" "), 2_000, " (`env` in your shell shows the rest)")] : [];
 }
 
 export function threadPrompt(
@@ -179,7 +280,26 @@ export function threadPrompt(
 	names: ThreadShellNames = { set: [], leftOut: [] },
 	wasCut = false,
 ): string {
-	const fresh = section("New", [...news(turn), ...(turn.letters.length > 0 ? [LETTERS_NOTE] : [])]);
+	const arrived: Part = {
+		title: "New",
+		items: [...saidItems("new", turn.words, newWords(turn)), ...whole("letters", "", letters(turn)).items],
+	};
+	const work: Part = {
+		title: "Where your work stands",
+		items: handIns(turn).map((text) => ({ text, first: LEAVES_FIRST["hand-ins"], name: "hand-ins" })),
+		...(turn.handIns.some(({ state }) => state === "waiting") ? { note: WAITS_NOTE } : {}),
+	};
+	const asked: Part = {
+		title: WISHES_TITLE,
+		items: turn.wishes.map((wish) => ({
+			text: wishLine(turn, wish),
+			first: LEAVES_FIRST.wishes,
+			name: "wishes",
+			wish: wish.wish,
+		})),
+		note: WISHES_NOTE,
+	};
+	const before = (title: string): Part => ({ title, items: saidItems("words", turn.lately, lately(turn)) });
 	const machine = newMachine
 		? [
 				"Your machine is new. Everything in /company is there; what you had installed or started elsewhere on it is gone.",
@@ -193,75 +313,87 @@ export function threadPrompt(
 			: [];
 	if (remembers) {
 		const behind = turn.things.filter((thing) => !thing.path || thing.behindMain > 0 || thing.stillHolds);
+		const quiet = arrived.items.length === 0 && cut.length === 0;
 		return fitted([
-			{ text: [`What you care about: ${oneLine(turn.thread.goal)}`], keep: 9 },
-			{ text: section(STANDING_TITLE, standing(turn)), keep: 9 },
-			{ text: cut, keep: 9 },
-			{
-				text:
-					fresh.length > 0 || cut.length > 0 ? fresh : ["Nothing new has come in. Go on with what moves it most."],
-				keep: 9,
-			},
-			{ text: machine, keep: 9 },
-			{ text: section("Where your work stands", handIns(turn)), keep: 9 },
-			{ text: section(WISHES_TITLE, wishes(turn)), keep: 9 },
-			{ text: section("Said here before", lately(turn)), keep: 9 },
-			{ text: section(SENT_TITLE, sent(turn)), keep: 9 },
-			{ text: section("Your copies", behind.length > 0 ? things({ ...turn, things: behind }) : []), keep: 9 },
-			{ text: shellNames(names), keep: 9 },
-			{ text: section(othersTitle(turn), others(turn)), keep: 1 },
+			stays([`What you care about: ${oneLine(turn.thread.goal)}`]),
+			stays(standing(turn), STANDING_TITLE),
+			stays(cut),
+			quiet ? stays(["Nothing new has come in. Go on with what moves it most."]) : arrived,
+			stays(machine),
+			work,
+			asked,
+			before("Said here before"),
+			whole("sent letters", SENT_TITLE, sent(turn)),
+			stays(behind.length > 0 ? things({ ...turn, things: behind }) : [], "Your copies"),
+			stays(shellNames(names)),
+			whole("others", othersTitle(turn), others(turn)),
 		]);
 	}
 	const open = turn.things.flatMap((thing) => (thing.liveUrl ? [oneLine(thing.liveUrl)] : []));
 	return fitted([
+		stays([
+			[
+				`What you care about now: ${oneLine(turn.thread.goal)}`,
+				turn.thread.sign
+					? `It has moved when, in your own words: ${oneLine(turn.thread.sign)}`
+					: "Once you know how somebody outside can see that it has moved, write it down with `my_goal`.",
+			].join("\n"),
+			`${open.length > 0 ? `The real thing is at ${open.join(" and ")}: look at it wide and on a phone.` : "Nothing of it is open to people outside yet."} What the company says of itself is in /company/${CLOUD_AGENT_VISION_PATH}.`,
+		]),
+		stays(standing(turn), STANDING_TITLE),
+		stays(cut),
+		stays(machine),
+		arrived,
+		stays(things(turn), "What the company has made"),
+		stays(shellNames(names)),
+		work,
+		asked,
+		whole("to prove", TO_PROVE_TITLE, turn.toProve ? [quoted(turn.toProve)] : []),
 		{
-			text: [
-				[
-					`What you care about now: ${oneLine(turn.thread.goal)}`,
-					turn.thread.sign
-						? `It has moved when, in your own words: ${oneLine(turn.thread.sign)}`
-						: "Once you know how somebody outside can see that it has moved, write it down with `my_goal`.",
-				].join("\n"),
-				`${open.length > 0 ? `The real thing is at ${open.join(" and ")}: look at it wide and on a phone.` : "Nothing of it is open to people outside yet."} What the company says of itself is in /company/${CLOUD_AGENT_VISION_PATH}.`,
+			title: "What you did before",
+			items: [
+				...whole("before", "", ownPast(turn)).items,
+				...stays(turn.round.number > 1 ? [`Your notes: ${oneLine(turn.notesPath)}`] : []).items,
 			],
-			keep: 9,
 		},
-		{ text: section(STANDING_TITLE, standing(turn)), keep: 9 },
-		{ text: cut, keep: 9 },
-		{ text: machine, keep: 9 },
-		{ text: fresh, keep: 9 },
-		{ text: section("What the company has made", things(turn)), keep: 9 },
-		{ text: shellNames(names), keep: 9 },
-		{ text: section("Where your work stands", handIns(turn)), keep: 9 },
-		{ text: section(WISHES_TITLE, wishes(turn)), keep: 9 },
-		{
-			text: section(
-				"What must be true for the company and nobody has shown yet",
-				turn.toProve ? [quoted(turn.toProve)] : [],
-			),
-			keep: 2,
-		},
-		{
-			text: section("What you did before", [
-				...(turn.own
-					? ["Qorpera wrote it down, with your last words and those of strangers who tried it:", quoted(turn.own)]
-					: []),
-				...(turn.round.number > 1 ? [`Your notes: ${oneLine(turn.notesPath)}`] : []),
-			]),
-			keep: 3,
-		},
-		{ text: section("Said here lately", lately(turn)), keep: 2 },
-		{ text: section(SENT_TITLE, sent(turn)), keep: 9 },
-		{ text: section(othersTitle(turn), others(turn)), keep: 3 },
-		{ text: section("The company now", turn.company ? [quoted(turn.company)] : []), keep: 1 },
-		{
-			text:
-				turn.round.number > 1
-					? []
-					: [`Keep notes for yourself in ${oneLine(turn.notesPath)}. Nobody else writes there.`],
-			keep: 9,
-		},
+		before("Said here lately"),
+		whole("sent letters", SENT_TITLE, sent(turn)),
+		whole("others", othersTitle(turn), others(turn)),
+		whole("company", "The company now", turn.company ? [quoted(turn.company)] : []),
+		stays(
+			turn.round.number > 1
+				? []
+				: [`Keep notes for yourself in ${oneLine(turn.notesPath)}. Nobody else writes there.`],
+		),
 	]);
+}
+
+const TO_PROVE_TITLE = "What must be true for the company and nobody has shown yet";
+
+const ownPast = (turn: ThreadTurnRead): string[] =>
+	turn.own
+		? ["Qorpera wrote it down, with your last words and those of strangers who tried it:", quoted(turn.own)]
+		: [];
+
+export function threadReads(turn: ThreadTurnRead, asked: string): string {
+	const wanted = asked.trim().toLowerCase();
+	const wish = turn.wishes.find((item) => wanted === `wish ${item.wish}`);
+	if (wish) return wishLine(turn, wish, true);
+	const texts: Readonly<Record<Readable, readonly string[]>> = {
+		new: newWords(turn),
+		words: lately(turn),
+		wishes: turn.wishes.map((item) => wishLine(turn, item, true)),
+		"hand-ins": handIns(turn, true),
+		letters: letters(turn),
+		"sent letters": sent(turn),
+		before: ownPast(turn),
+		others: others(turn),
+		"to prove": turn.toProve ? [quoted(turn.toProve)] : [],
+		company: turn.company ? [quoted(turn.company)] : [],
+	};
+	const name = READABLE.find((known) => known === wanted);
+	if (!name) throw new Error(`read is one of: ${READABLE.join(", ")}, or a wish by its number, such as "wish 12"`);
+	return texts[name].join("\n") || "Nothing is there.";
 }
 
 const STANDING_TITLE = "Said to you and to all the others, and it holds until it is taken back";
@@ -284,13 +416,15 @@ function wishStands({ done, did, met, saw }: ThreadTurnRead["wishes"][number]): 
 	return done ? `${said} Nobody has looked at it yet.` : said;
 }
 
-function wishes(turn: ThreadTurnRead): string[] {
-	if (turn.wishes.length === 0) return [];
-	const lines = turn.wishes.map((wish) => {
-		const thing = oneLine(turn.things.find((item) => item.slug === wish.thing)?.title ?? wish.thing);
-		return `- Wish ${wish.wish}, ${thing}, ${oneLine(wish.by)}, ${threadTime(wish.at)}: ${inQuotes(wish.says)} ${wishStands(wish)}`;
-	});
-	return [...lines, WISHES_NOTE];
+const WISH_IN_PROMPT_CHARS = 400;
+
+function wishLine(turn: ThreadTurnRead, wish: ThreadTurnRead["wishes"][number], whole = false): string {
+	const thing = oneLine(turn.things.find((item) => item.slug === wish.thing)?.title ?? wish.thing);
+	const says = oneLine(wish.says);
+	const cut = whole ? says : short(says, WISH_IN_PROMPT_CHARS);
+	const rest =
+		cut === says ? "" : ` (the whole wish is on its card, and \`my_goal\` reads it: \`read: "wish ${wish.wish}"\`)`;
+	return `- Wish ${wish.wish}, ${thing}, ${oneLine(wish.by)}, ${threadTime(wish.at)}: ${inQuotes(cut)}${rest} ${wishStands(wish)}`;
 }
 
 const SENT_TITLE = "Letters you have sent";
