@@ -366,6 +366,7 @@ function loginSetup(existing = true) {
 			return Response.json({ compute_identity: existing ? responses.identity : null, connections: [] });
 		if (String(url).endsWith("qorpera_upsert_member_compute_identity")) return Response.json(responses.identity);
 		if (String(url).endsWith("qorpera_begin_native_provider_login")) return Response.json(responses.authorization);
+		if (String(url).endsWith("qorpera_ask_claude_year_key")) return Response.json({ loginId: id(105) });
 		if (String(url).endsWith("/native-provider-login/login")) return Response.json(responses.prompt);
 		throw new Error("Unexpected request");
 	});
@@ -881,6 +882,28 @@ describe("native provider onboarding browser adapter", () => {
 		const sent = f.fetch.mock.calls.length;
 		await expect(login.submitCode!("anthropic-code#state")).rejects.toBeInstanceOf(ClaudeCodeError);
 		expect(f.fetch.mock.calls.length).toBe(sent);
+	});
+	it("asks for a key that lasts a year before the vault is asked for the link, and only when told to", async () => {
+		const f = loginSetup();
+		f.input.provider = "anthropic";
+		f.responses.authorization.provider = "anthropic";
+		f.responses.authorization.native_harness = "claude-code";
+		f.responses.prompt.interaction_url = "https://claude.ai/oauth/authorize?fixture";
+		(f.responses.prompt as Record<string, unknown>).user_code = null;
+		const names = () => f.fetch.mock.calls.map((call) => String(call[0]).split("/").at(-1));
+		await f.client.beginProviderLogin({ ...f.input, yearKey: { follows: id(95) } });
+		expect(names().slice(1)).toEqual(["qorpera_begin_native_provider_login", "qorpera_ask_claude_year_key", "login"]);
+		expect(JSON.parse(f.fetch.mock.calls[2]![1]!.body as string)).toEqual({
+			p_profile_id: expect.any(String),
+			p_login_id: id(105),
+			p_follows_login_id: id(95),
+		});
+		f.fetch.mockClear();
+		await f.client.beginProviderLogin({ ...f.input, yearKey: {} });
+		expect(JSON.parse(f.fetch.mock.calls[2]![1]!.body as string).p_follows_login_id).toBeNull();
+		f.fetch.mockClear();
+		await f.client.beginProviderLogin(f.input);
+		expect(names()).not.toContain("qorpera_ask_claude_year_key");
 	});
 	it("gives up on Claude submitCode after 45 seconds", async () => {
 		const f = loginSetup();

@@ -2,6 +2,7 @@ import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { isUuid, parseRecord, UUID_PATTERN as UUID } from "@qorpera/contracts";
 import { isChatGptPlanHostId } from "./cloud-chatgpt-plan.ts";
 import type { ChatGptPlanSignInAuthority, ChatGptPlanSignIns } from "./cloud-chatgpt-plan-sign-in.ts";
+import { CLAUDE_YEAR_KEY_FIELD, parseClaudeYearKeyText } from "./cloud-claude-year-key.ts";
 import {
 	CLAUDE_LOGIN_FILES,
 	CLAUDE_LOGIN_FILES_SCHEMA,
@@ -152,6 +153,7 @@ interface SignInDescription extends Ownership {
 	loginKind: "codex" | "chatgpt_plan" | "claude";
 	/** An account sign-in: the member's own login, kept once for every company of theirs this vault serves. */
 	account: boolean;
+	yearKey: boolean;
 	hostId: string | null;
 	companyId: string;
 	clientConnectionId: string;
@@ -213,11 +215,14 @@ function parseRequest(value: unknown, capability: string): SignInRequest {
 function parseDescription(value: unknown): SignInDescription {
 	const account =
 		Boolean(value) && typeof value === "object" && !Array.isArray(value) && Object.hasOwn(value as object, "scope");
+	const yearKey = account && Object.hasOwn(value as object, "yearKey");
 	const input = closedObject(
 		value,
-		account ? [...DESCRIPTION_KEYS, "scope"] : DESCRIPTION_KEYS,
+		[...DESCRIPTION_KEYS, ...(account ? ["scope"] : []), ...(yearKey ? ["yearKey"] : [])],
 		"Vault sign-in description",
 	);
+	if (yearKey && (input.yearKey !== true || input.loginKind !== "claude"))
+		throw new Error("Vault sign-in description is invalid");
 	if (
 		account &&
 		(input.scope !== "account" ||
@@ -244,6 +249,7 @@ function parseDescription(value: unknown): SignInDescription {
 		loginId: strictUuid(input.loginId, "Vault sign-in id"),
 		loginKind: input.loginKind,
 		account,
+		yearKey,
 		hostId: input.hostId as string | null,
 		companyId: strictUuid(input.profileId, "Vault sign-in company"),
 		clientConnectionId: strictUuid(input.clientConnectionId, "Vault sign-in connection id"),
@@ -433,6 +439,7 @@ export class CloudModelLoginSignIns {
 					capabilitySha256,
 					expiresAt: description.expiresAt,
 					...(description.loginKind === "claude" ? { harness: "claude-code" as const } : {}),
+					...(description.yearKey ? { lasts: "year" as const } : {}),
 				},
 				signal,
 			);
@@ -571,8 +578,13 @@ export class CloudModelLoginSignIns {
 		finish: () => Promise<void>,
 		describe: () => Promise<SignInDescription>,
 	): Promise<boolean> {
+		let sealed: Record<string, string>;
 		try {
-			checkClaudeLoginFiles(state.authJson);
+			if (description.yearKey) sealed = { [CLAUDE_YEAR_KEY_FIELD]: parseClaudeYearKeyText(state.authJson) };
+			else {
+				checkClaudeLoginFiles(state.authJson);
+				sealed = { [CLAUDE_LOGIN_FIELD]: state.authJson };
+			}
 		} catch (error) {
 			await finish();
 			throw error;
@@ -583,10 +595,12 @@ export class CloudModelLoginSignIns {
 			throw new Error("The vault does not keep Claude logins");
 		}
 		const claudeLoginId = description.modelLoginId ?? randomUUID();
-		const envelope = this.#keys.sealMember(
-			{ [CLAUDE_LOGIN_FIELD]: state.authJson },
-			{ memberId: description.userId, loginId: claudeLoginId, version: 1, keyId: description.keyId },
-		);
+		const envelope = this.#keys.sealMember(sealed, {
+			memberId: description.userId,
+			loginId: claudeLoginId,
+			version: 1,
+			keyId: description.keyId,
+		});
 		try {
 			await completeClaude(
 				{

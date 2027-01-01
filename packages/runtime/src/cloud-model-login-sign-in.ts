@@ -2,7 +2,9 @@ import { constants } from "node:fs";
 import { mkdtemp, open, readFile, rm } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import { UUID_PATTERN as UUID } from "@qorpera/contracts";
-import type { NativeHarnessDriver } from "./cloud-native-provider-host.ts";
+import type { ClaudeYearKeySignIn } from "./cloud-claude-login-reader.ts";
+import { claudeYearKeyText } from "./cloud-claude-year-key.ts";
+import type { NativeHarnessDriver, NativeHarnessLoginHandle } from "./cloud-native-provider-host.ts";
 
 const SHA256 = /^[0-9a-f]{64}$/;
 const MAX_AUTH_JSON_BYTES = 32 * 1024;
@@ -33,6 +35,11 @@ export interface ModelLoginSignInBinding {
 	readonly capabilitySha256: string;
 	readonly expiresAt: string;
 	readonly harness?: "claude-code";
+	readonly lasts?: "year";
+}
+
+export interface ClaudeYearKeySource {
+	beginYearKey(root: string, signal: AbortSignal): Promise<ClaudeYearKeySignIn>;
 }
 
 export interface ModelLoginSignInHelper {
@@ -92,7 +99,8 @@ function checkBinding(binding: ModelLoginSignInBinding): number {
 		!UUID.test(binding.companyId) ||
 		!UUID.test(binding.computeIdentityId) ||
 		!SHA256.test(binding.capabilitySha256) ||
-		(binding.harness !== undefined && binding.harness !== "claude-code")
+		(binding.harness !== undefined && binding.harness !== "claude-code") ||
+		(binding.lasts !== undefined && (binding.lasts !== "year" || binding.harness !== "claude-code"))
 	)
 		throw new Error("Sign-in binding is invalid");
 	const expiresAt = Date.parse(binding.expiresAt);
@@ -137,6 +145,7 @@ async function claudeLoginFiles(configDirectory: string): Promise<string> {
 export class CodexSignIns implements ModelLoginSignInHelper {
 	readonly #driver: Pick<NativeHarnessDriver, "beginLogin">;
 	readonly #claude: boolean;
+	readonly #yearKeys: ClaudeYearKeySource | undefined;
 	readonly #temporaryRoot: string;
 	readonly #limit: number;
 	readonly #companyLimit: number;
@@ -152,11 +161,13 @@ export class CodexSignIns implements ModelLoginSignInHelper {
 		companyLimit?: number;
 		promptWaitMs?: number;
 		claude?: boolean;
+		yearKeys?: ClaudeYearKeySource;
 	}) {
 		if (!isAbsolute(options.temporaryRoot) || resolve(options.temporaryRoot) !== options.temporaryRoot)
 			throw new Error("Sign-in temporary root must be absolute");
 		this.#driver = options.driver;
 		this.#claude = options.claude ?? false;
+		this.#yearKeys = options.yearKeys;
 		this.#temporaryRoot = options.temporaryRoot;
 		this.#limit = options.limit ?? 6;
 		this.#companyLimit = options.companyLimit ?? 2;
@@ -171,7 +182,8 @@ export class CodexSignIns implements ModelLoginSignInHelper {
 			(entry.binding.companyId !== binding.companyId ||
 				entry.binding.computeIdentityId !== binding.computeIdentityId ||
 				entry.binding.capabilitySha256 !== binding.capabilitySha256 ||
-				entry.binding.harness !== binding.harness)
+				entry.binding.harness !== binding.harness ||
+				entry.binding.lasts !== binding.lasts)
 		)
 			throw new Error("Sign-in belongs to another company or capability");
 		if (!entry) {
@@ -297,15 +309,15 @@ export class CodexSignIns implements ModelLoginSignInHelper {
 					return;
 				}
 				const claude = binding.harness === "claude-code";
-				if (claude && !this.#claude) {
+				const yearKeys = binding.lasts === "year" ? this.#yearKeys : undefined;
+				if ((claude && !this.#claude) || (binding.lasts === "year" && !yearKeys)) {
 					settle({ status: "failed", reason: "claude_unavailable" });
 					return;
 				}
-				const handle = await this.#driver.beginLogin(
-					claude ? "claude-code" : "codex-cli",
-					root,
-					AbortSignal.any([startupAbort.signal, AbortSignal.timeout(lifetime)]),
-				);
+				const signal = AbortSignal.any([startupAbort.signal, AbortSignal.timeout(lifetime)]);
+				const handle: NativeHarnessLoginHandle = yearKeys
+					? await yearKeys.beginYearKey(root, signal)
+					: await this.#driver.beginLogin(claude ? "claude-code" : "codex-cli", root, signal);
 				entry.cancel = () => handle.cancel();
 				if (claude) {
 					if (!handle.submitCode) throw new Error("Claude Code takes no code");
@@ -331,9 +343,11 @@ export class CodexSignIns implements ModelLoginSignInHelper {
 					async (account) => {
 						let authJson: string;
 						try {
-							authJson = claude
-								? await claudeLoginFiles(join(root, "claude"))
-								: await readFile(join(root, "codex", "auth.json"), "utf8");
+							authJson = yearKeys
+								? claudeYearKeyText(account.yearKey ?? "")
+								: claude
+									? await claudeLoginFiles(join(root, "claude"))
+									: await readFile(join(root, "codex", "auth.json"), "utf8");
 						} catch {
 							settle({ status: "failed", reason: "sign_in_no_login" });
 							return;

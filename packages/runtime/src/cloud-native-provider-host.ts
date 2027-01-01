@@ -141,7 +141,7 @@ export interface NativeHarnessLoginPrompt {
 
 export interface NativeHarnessLoginHandle {
 	prompt: Promise<NativeHarnessLoginPrompt>;
-	completed: Promise<{ providerAccountReference?: string; providerAccountEmail?: string }>;
+	completed: Promise<{ providerAccountReference?: string; providerAccountEmail?: string; yearKey?: string }>;
 	cancel(): Promise<void>;
 	submitCode?(code: string): void;
 }

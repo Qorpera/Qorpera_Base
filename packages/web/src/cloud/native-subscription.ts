@@ -35,6 +35,7 @@ export interface WebNativeProviderLoginInput {
 	clientIdentityId: string;
 	clientLoginId: string;
 	clientConnectionId: string;
+	yearKey?: { follows?: string };
 }
 
 export interface WebNativeProviderLogin {
@@ -54,6 +55,8 @@ export interface WebClaudeLogin {
 	clientConnectionId: string;
 	inUse?: boolean;
 	needsSignIn?: boolean;
+	validUntil?: string;
+	otherAccount?: true;
 	usedUpUntil?: string;
 	kind?: "api_key" | "other";
 	keyHint?: string;
@@ -69,6 +72,7 @@ export interface WebClaudeLogins {
 	signInOpen: boolean;
 	readable?: boolean;
 	keyOpen?: boolean;
+	yearKeys?: true;
 	logins: readonly WebClaudeLogin[];
 }
 
@@ -289,6 +293,8 @@ export function parseClaudeLogin(item: unknown): WebClaudeLogin {
 		...(lastReset ? { lastReset } : {}),
 		...(typeof entry.inUse === "boolean" ? { inUse: entry.inUse } : {}),
 		...(entry.status === "needs_sign_in" ? { needsSignIn: true } : {}),
+		...(instant(entry.validUntil) ? { validUntil: entry.validUntil } : {}),
+		...(entry.otherAccount === true ? { otherAccount: true as const } : {}),
 		...(typeof entry.usedUpUntil === "string" ? { usedUpUntil: entry.usedUpUntil } : {}),
 		...claudeKeyFields(entry),
 	};
@@ -302,6 +308,7 @@ function parseClaudeLogins(value: unknown): WebClaudeLogins {
 		signInOpen: input.signInOpen === true,
 		readable: input.readable === true,
 		...(input.keyOpen === true ? { keyOpen: true } : {}),
+		...(input.yearKeys === true ? { yearKeys: true as const } : {}),
 		logins: input.logins.map(parseClaudeLogin),
 	};
 }
@@ -719,6 +726,18 @@ export function createWebNativeSubscription(
 						authorization.clientConnectionId !== request.clientConnectionId
 					)
 						throw new Error("Native provider login authority does not match this request.");
+					if (request.yearKey) {
+						await rpc(
+							"qorpera_ask_claude_year_key",
+							{
+								p_profile_id: profileId,
+								p_login_id: authorization.loginId,
+								p_follows_login_id: request.yearKey.follows ?? null,
+							},
+							deadline,
+						);
+						check();
+					}
 					const endpoint = new URL("login", loginBase).href;
 					const bridge = new HttpNativeProviderIdentityBridge(
 						loginBase,
