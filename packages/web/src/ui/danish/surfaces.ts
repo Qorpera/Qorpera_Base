@@ -997,7 +997,6 @@ export const SURFACES: Record<string, string> = {
 	"{kind}, opened {day}.": "{kind}, åbnet {day}.",
 	"Opened {day}.": "Åbnet {day}.",
 	"Opened {day}": "Åbnet {day}",
-	Published: "Udgivet",
 	"Written by": "Skrevet af",
 	"Rests on": "Hviler på",
 	Checked: "Tjekket",
@@ -1492,4 +1491,5 @@ export const SURFACES: Record<string, string> = {
 	"Switched off. It runs on your API key if you turn it on":
 		"Slået fra. Den kører på din API-nøgle, hvis du slår den til",
 	"Turn on {title}? It runs on your Claude API key.": "Vil du slå {title} til? Den kører på din Claude API-nøgle.",
+	Published: "Udgivet",
 };

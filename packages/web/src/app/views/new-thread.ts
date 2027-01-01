@@ -8,7 +8,7 @@ import type { ThreadPageNavigation } from "./thread-page.ts";
 export class NewThread {
 	readonly el: HTMLElement;
 	readonly #input = h("textarea", { rows: 3, maxLength: THREAD_LIMITS.goalChars, id: "new-thread-goal" });
-	readonly #start = h("button", { type: "submit", class: "btn btn-primary" }, t("Start the thread"));
+	readonly #start = h("button", { type: "submit", class: "btn btn-primary" }, t("Start the agent"));
 	readonly #problem = h("p", { class: "new-thread-problem", role: "alert" });
 	#clientId = crypto.randomUUID();
 	#starting = false;
@@ -79,7 +79,7 @@ export class NewThread {
 						this.#problem,
 						this.#start,
 					)
-				: h("p", { class: "thread-page-nothing" }, t("You cannot start threads in this company.")),
+				: h("p", { class: "thread-page-nothing" }, t("You cannot start agents in this company.")),
 		);
 		sync();
 	}

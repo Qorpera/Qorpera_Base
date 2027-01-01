@@ -164,21 +164,21 @@ describe("a session in words", () => {
 			sentenceWords(facts({ sentence: sentence(), ...changes }), NOW)?.result;
 		const tried = { saw: "The cart stayed empty.", passed: false, at: back(22), current: true };
 		expect(result({})).toBe("Nobody has tried it yet");
-		expect(result({ tried })).toBe("A stranger tried it, and it does not work yet, 11:38 AM");
+		expect(result({ tried })).toBe("Another agent tried it as a newcomer would, and it does not work yet, 11:38 AM");
 		expect(result({ tried: { ...tried, current: false } })).toBe(
-			"A stranger tried an earlier version, and it did not work, 11:38 AM",
+			"Another agent tried an earlier version, and it did not work, 11:38 AM",
 		);
 		const proven = sentence({ ended: "proven", at: back(22), current: true });
-		expect(result({ sentence: proven })).toBe("A stranger tried it, and it works, 11:38 AM");
+		expect(result({ sentence: proven })).toBe("Another agent tried it as a newcomer would, and it works, 11:38 AM");
 		expect(result({ sentence: { ...proven, current: false } })).toBe(
-			"A stranger tried an earlier version, and it worked, 11:38 AM",
+			"Another agent tried an earlier version, and it worked, 11:38 AM",
 		);
 	});
 
 	it("calls live only what somebody outside can open", () => {
 		const merged = made({ status: "merged", liveAt: back(20), yes: true });
 		expect(madeState(merged, facts(), NOW, true)).toBe("Live since 11:40 AM");
-		expect(madeState(merged, facts({ seen: false }), NOW, true)).toBe("Published, but not open to the public");
+		expect(madeState(merged, facts({ seen: false }), NOW, true)).toBe("On the page, but the page is not public");
 		expect(madeState(merged, facts({ seen: false, ownHost: true }), NOW, true)).toBe(
 			"Sent to the company's own host 11:40 AM",
 		);
@@ -243,6 +243,7 @@ async function opened(page: SessionPageFacts, space: SurfaceWorkspace, host: Par
 	const calls = {
 		read: vi.fn(async () => now),
 		live: vi.fn(() => document.createElement("span")),
+		hasLive: vi.fn(() => true),
 		moved: vi.fn(),
 		left: vi.fn(),
 	};
@@ -308,14 +309,27 @@ describe("the session's page", () => {
 					compareFrames: [],
 				},
 			});
-		const first = await opened(facts({ made: [made()] }), built([CHANGES[0], CHANGES[1]]));
-		expect(document.querySelector(".thread-thing-view")!.classList.contains("is-door")).toBe(true);
-		expect(text(".thread-thing-line")).toContain("This version, together with 1 other changes that wait");
-		first.view.dispose();
-		first.view.el.remove();
-		await opened(facts({ made: [made()] }), built([CHANGES[1]]));
-		expect(document.querySelector(".thread-thing-view")!.classList.contains("is-door")).toBe(false);
-		expect(text(".thread-thing-view")).toBe("Parts with a priceA customer sees what a part costs.");
+		const live = { ...workspace([]).surface, siteSlug: "wheelhouse" } as SurfaceWorkspace["surface"];
+		const show = async (toggled: readonly string[]) => {
+			const space = { ...built(toggled), surface: live };
+			const page = facts({ made: [made()], goesLive: "after_yes", seen: true });
+			const { view } = await opened(page, space);
+			const shown = [
+				document.querySelector(".thread-yes .thread-thing-view.is-door") !== null,
+				text(".thread-yes-caption"),
+				document.querySelector(".thread-page-made .is-door"),
+			];
+			view.dispose();
+			view.el.remove();
+			return shown;
+		};
+		expect(await show([CHANGES[0], CHANGES[1]])).toEqual([
+			true,
+			"How it will look, together with 1 other changes that wait",
+			null,
+		]);
+		expect(await show([CHANGES[0]])).toEqual([true, null, null]);
+		expect((await show([CHANGES[1]]))[0]).toBe(false);
 	});
 
 	it("says calmly what was found false, without a word of failure", async () => {
@@ -345,7 +359,7 @@ describe("the session's page", () => {
 		expect(text(".thread-yes-seen")).toBe("Nobody has tried it");
 		button("Yes, put it live")!.click();
 		await vi.advanceTimersByTimeAsync(0);
-		expect(client.answerShownWork).toHaveBeenCalledExactlyOnceWith(SESSION, shownBy(good), true);
+		expect(client.answerShownWork).toHaveBeenCalledExactlyOnceWith(SESSION, shownBy(good), true, undefined);
 	});
 
 	it("says in its own words what a change is built on, and shows the way there", async () => {
@@ -383,15 +397,29 @@ describe("the session's page", () => {
 		expect(document.querySelector(".thread-yes")).toBeNull();
 	});
 
-	it("goes back to the company once the session is discarded, and lets go of it", async () => {
-		const { calls, client, store } = await opened(facts({ made: [made()] }), workspace([session(["staged"])]));
-		expect(store.state.drawer?.sessionId).toBe(SESSION);
-		button("No, discard it")!.click();
-		expect(client.answerShownWork).not.toHaveBeenCalled();
-		button("Discard it for good?")!.click();
-		await vi.advanceTimersByTimeAsync(0);
-		expect(client.answerShownWork).toHaveBeenCalledExactlyOnceWith(SESSION, expect.any(Object), false);
-		expect(calls.left).toHaveBeenCalled();
+	it("becomes the receipt once it is answered, and hears why not", async () => {
+		const no = await opened(facts({ made: [made()] }), workspace([session(["staged"])]));
+		button("No")!.click();
+		expect(no.client.answerShownWork).not.toHaveBeenCalled();
+		document.querySelector<HTMLTextAreaElement>(".thread-no-why")!.value = "Too long";
+		button("Say no to it")!.click();
+		for (let turn = 0; turn < 6; turn++) await vi.advanceTimersByTimeAsync(0);
+		expect(no.client.answerShownWork).toHaveBeenCalledExactlyOnceWith(SESSION, expect.any(Object), false, "Too long");
+		expect(no.calls.left).not.toHaveBeenCalled();
+		expect([text(".thread-yes h3"), text(".thread-yes-told")]).toEqual([
+			"Not used",
+			expect.stringContaining("It has been told."),
+		]);
+		no.view.dispose();
+		no.view.el.remove();
+		const waits = facts({ made: [made()], goesLive: "after_yes", seen: true });
+		const yes = await opened(waits, workspace([session(["staged"])]));
+		yes.to(facts({ made: [made({ status: "merged", liveAt: back(0) })], goesLive: "after_yes", seen: true }));
+		button("Yes, put it live")!.click();
+		for (let turn = 0; turn < 6; turn++) await vi.advanceTimersByTimeAsync(0);
+		expect(text(".thread-yes h3")).toMatch(/^Live since /);
+		expect(text(".thread-yes-told")).toMatch(/^You said yes /);
+		expect(yes.calls.left).not.toHaveBeenCalled();
 	});
 
 	it("shows one of several options as the choice it is, and discards them together", async () => {

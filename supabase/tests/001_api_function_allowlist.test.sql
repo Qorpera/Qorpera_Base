@@ -440,7 +440,7 @@ insert into api_function_allowlist(signature, anon, authenticated, reason) value
 	('public.qorpera_leave_check_ins_off(uuid[],uuid)', false, true, 'member: the caller''s own check-ins that a login of theirs stopped (20261001506000)'),
 	('public.qorpera_read_company_sessions(uuid)', false, true, 'member: auth.uid() + membership; reads the company as its sessions, other members'' private work as a number only (20261001523500)'),
 	('public.qorpera_read_session_page(uuid)', false, true, 'member: auth.uid() + membership of the session''s company; one session with what it made and how it was tried (20261001523600)'),
-	('public.qorpera_answer_shown_work(uuid,jsonb,boolean)', false, true, 'member: qorpera_assert_surface_member(profile of the session, true); a yes or a no to exactly the open changes that were shown (20261001523600)'),
+	('public.qorpera_answer_shown_work(uuid,jsonb,boolean,text)', false, true, 'member: qorpera_assert_surface_member(profile of the session, true); a yes or a no to exactly the open changes that were shown (20261001523600)'),
 	('public.qorpera_read_thing_threads(uuid)', false, true, 'member: qorpera_assert_surface_member(profile of the thing, false); which agent threads worked on one thing (20261001524200)'),
 	('public.qorpera_set_automation_login(uuid,boolean)', false, true, 'member: qorpera_assert_surface_member(profile, true) + the automation''s owner; which of their own logins pays for one without an Interface (20260930995000)'),
 	('public.qorpera_set_routine_login(uuid,uuid,boolean)', false, true, 'member: auth.uid() + write access to the routine''s file; own login, their Claude login, or a company account for owners and admins (20260930095000, 20260930993000)'),

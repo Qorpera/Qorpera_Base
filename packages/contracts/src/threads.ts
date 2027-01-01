@@ -339,6 +339,13 @@ export type ThreadCompanyRequest =
 	| { readonly action: "read" }
 	| { readonly action: "tell"; readonly key: string; readonly number: number; readonly says: string };
 
+export interface ThreadWait {
+	readonly handInId: string;
+	readonly title: string;
+	readonly before: number;
+	readonly since: string;
+}
+
 export interface ThreadSummary {
 	readonly threadId: string;
 	readonly number: number;
@@ -348,6 +355,7 @@ export interface ThreadSummary {
 	readonly state: ThreadState;
 	readonly now: ThreadNow;
 	readonly nowWhy: string | null;
+	readonly waits: readonly ThreadWait[];
 	readonly doing: string | null;
 	readonly round: number;
 	readonly carries: ThreadCarries;
@@ -393,6 +401,12 @@ export interface ThreadEntry {
 	} | null;
 }
 
+export interface ThreadHeld {
+	readonly title: string;
+	readonly saw: string | null;
+	readonly at: string;
+}
+
 export interface ThreadHandIn {
 	readonly handInId: string;
 	readonly thing: { readonly surfaceId: string; readonly slug: string; readonly title: string };
@@ -403,6 +417,7 @@ export interface ThreadHandIn {
 	readonly title: string;
 	readonly summary: string;
 	readonly says: string;
+	readonly holds: readonly ThreadHeld[];
 	readonly tried: { readonly worked: boolean; readonly saw: string } | null;
 	readonly mayDecide: boolean;
 	readonly askedAt: string;
@@ -697,6 +712,7 @@ export const THREAD_PROMISES = {
 		"A thing without an unlanded hand-in and without work of its own stands on main. Work that is there is never thrown away.",
 		"Hand-ins left open are answered before any branch is moved. The branch is moved between rounds only, for one reason only, what is settled, and only while nothing recorded waits in that repository and no hand-in of it is asked. One that was answered staged just now counts as recorded, whatever the claim said. Work that came later is the difference between the settled head and the branch, and is put on main as one commit. It can be told apart only when the settled head is an ancestor of the branch or is found again in it; otherwise nothing is moved.",
 		"Where that clashes, or work lies there uncommitted, nothing is moved either. In each of these cases stillHolds says to the agent what is still inside and how to get it out.",
+		"holds on a hand-in is everything one yes to it covers, the oldest first: what a stranger saw of each, or null where nobody tried it by itself. waits on a thread names each hand-in that waits for a yes, how many things lie before its last one, and since when.",
 		"Refused work, dropped or undone, is found by history, and found again after a rebase, a new message, a cherry-pick, an amend and an interactive squash; with new work mixed into it, it is only reported. A hand-in that still holds it is answered refused, in the same words. What has landed is never a reason to refuse.",
 		"Refused work is not found after git merge --squash, after git reset --soft with a new commit, or after an amend that changes both message and content. That counts as typed anew and cannot be told from a new try, so a person sees that hand-in again.",
 		"A first repository is made only for a thing that was never started. One that is missing though it was started is reported as failed and never replaced by an empty one.",

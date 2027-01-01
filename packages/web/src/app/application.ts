@@ -945,6 +945,7 @@ export function mountApplication(
 	let threadPage: { readonly company: CompanyController; readonly id: string; readonly view: ThreadPage } | undefined;
 	let newThread: { readonly company: CompanyController; readonly view: NewThread } | undefined;
 	let thingPage: { readonly company: CompanyController; readonly view: ThingPage } | undefined;
+	let settingsFor: string | undefined;
 	function closeThreadPage(): void {
 		threadPage?.view.dispose();
 		threadPage?.view.el.remove();
@@ -4127,6 +4128,18 @@ export function mountApplication(
 							loadStudioFiles,
 							live: { numbers: numbersHost(), data: dataHost() },
 							address: (surface) => surface.externalHostUrl ?? surface.liveUrl ?? undefined,
+							openSettings: (surface) => {
+								settingsFor = surface.slug;
+							},
+							putLive: async (surface) => {
+								try {
+									await threads.surfaces.publishSurface(surface.id);
+									await surfaces.refreshSurfaces();
+									return undefined;
+								} catch (error) {
+									return describeError(error);
+								}
+							},
 							navigation,
 						}),
 					};
@@ -4151,6 +4164,8 @@ export function mountApplication(
 				}
 				if (!threadPage) {
 					const sites = createWebSites(cloud, controller.profile);
+					const hasLive = (surface: SurfaceSummary) =>
+						surface.siteSlug !== null && liveWebsite(surface.siteSlug) !== undefined;
 					const live = (surface: SurfaceSummary, shown: (shown: boolean) => void, signal: AbortSignal) => {
 						const site = () => (surface.siteSlug ? liveWebsite(surface.siteSlug) : undefined);
 						return site()
@@ -4174,10 +4189,13 @@ export function mountApplication(
 									isOwner: () => controller.store.get().team?.role === "owner",
 									canWrite: () => controller.store.get().team?.capabilities.write === true,
 									gone: left,
+									hasLive,
+									openLogins: () => openSettings("ai-subscriptions"),
 								})
 							: new loaded.SessionThread(controller, surfaces, id, {
 									read: (signal) => readSessionPage(cloud, id, signal),
 									live,
+									hasLive,
 									canWrite: () => controller.store.get().team?.capabilities.write === true,
 									moved: (to) => navigate({ name: "company", profileId, section: "session", id: to }, true),
 									left,
@@ -4204,6 +4222,10 @@ export function mountApplication(
 							replace(main, h("section", { class: "page" }, pageSkeleton(t("Opening company"))));
 					}
 					return;
+				}
+				if (surfaceView && settingsFor === route.id) {
+					settingsFor = undefined;
+					surfaceView.view.openSettings();
 				}
 				if (!surfaceView) {
 					const slug = route.id ?? "";

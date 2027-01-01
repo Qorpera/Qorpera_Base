@@ -121,6 +121,7 @@ export interface CompanyThing {
 	readonly lastTitle: string | null;
 	readonly lastSummary: string | null;
 	readonly sessionId: string | null;
+	readonly threadId: string | null;
 	readonly staffAgentId: string | null;
 	readonly address: string | null;
 	readonly site: { readonly id: string; readonly slug: string } | null;
@@ -317,6 +318,7 @@ function parseThing(value: unknown): CompanyThing[] {
 			lastTitle: text(thing.lastTitle, "company thing"),
 			lastSummary: text(thing.lastSummary, "company thing"),
 			sessionId: maybeUuid(thing.sessionId, "company thing session"),
+			threadId: maybeUuid(thing.threadId, "company thing session"),
 			staffAgentId: maybeUuid(thing.staffAgentId, "company thing agent"),
 			address: text(thing.address, "company thing address"),
 			site: site

@@ -46,6 +46,15 @@ export function parseThread(value: unknown): ThreadSummary {
 		state: oneOf(input.state, THREAD_STATES, "thread state"),
 		now: oneOf(input.now, THREAD_NOW, "thread now"),
 		nowWhy: text(input.nowWhy, "thread now"),
+		waits: each(input.waits ?? [], "thread waits", (item) => {
+			const wait = cloudRecord(item, "thread waits");
+			return {
+				handInId: cloudUuid(wait.handInId, "thread waits"),
+				title: words(wait.title, "thread waits"),
+				before: count(wait.before, "thread waits"),
+				since: timestamp(wait.since, "thread waits"),
+			};
+		}),
 		doing: text(input.doing, "thread doing"),
 		round: count(input.round, "thread round"),
 		carries: oneOf(input.carries, THREAD_CARRIES, "thread memory"),
@@ -127,6 +136,14 @@ function parseHandIn(value: unknown): ThreadHandIn {
 		title: words(input.title, "thread result"),
 		summary: spoken(input.summary),
 		says: spoken(input.says),
+		holds: each(input.holds ?? [], "thread result", (item) => {
+			const held = cloudRecord(item, "thread result");
+			return {
+				title: words(held.title, "thread result"),
+				saw: held.saw === null ? null : spoken(held.saw),
+				at: timestamp(held.at, "thread result"),
+			};
+		}),
 		tried: maybe(input.tried, (item) => {
 			const tried = cloudRecord(item, "thread trial");
 			return { worked: yes(tried.worked, "thread trial"), saw: spoken(tried.saw) };

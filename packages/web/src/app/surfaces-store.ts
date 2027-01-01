@@ -4781,9 +4781,10 @@ export class SurfacesStore {
 		shown: Readonly<Record<string, string | null>>,
 		yes: boolean,
 		refused: ((error: unknown) => void) | undefined,
+		why?: string,
 	): Promise<SurfaceSession | undefined> {
 		try {
-			return await client.answerShownWork(sessionId, shown, yes);
+			return await client.answerShownWork(sessionId, shown, yes, why);
 		} catch (error) {
 			if (!refused) throw error;
 			refused(error);
@@ -5773,7 +5774,7 @@ export class SurfacesStore {
 		}
 		const closed = await this.#run(`discard-session:${sessionId}`, (client) =>
 			options?.shown
-				? this.#answerShown(client, sessionId, options.shown, false, options.refused)
+				? this.#answerShown(client, sessionId, options.shown, false, options.refused, options.reason ?? undefined)
 				: options?.reason || options?.category
 					? client.discardSurfaceSession(sessionId, undefined, options)
 					: client.discardSurfaceSession(sessionId),

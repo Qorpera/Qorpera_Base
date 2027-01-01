@@ -1,6 +1,5 @@
 import type { SurfaceSession } from "@qorpera/contracts";
 import type { SessionMade, SessionPageFacts } from "../cloud/session-page.ts";
-import { formatPresentationDate } from "../ui/dom.ts";
 import { presentationDay, t } from "../ui/preferences.ts";
 import { type CompanyNames, isQuiet, whenWords, workLine } from "./company-words.ts";
 import { isOpenChange, isVerifyingSession } from "./surfaces-store.ts";
@@ -10,7 +9,7 @@ export type SessionTone = "working" | "quiet" | "needs" | "plain" | "failed";
 function dayAndTime(iso: string, now: number): string {
 	const date = new Date(iso);
 	return presentationDay(date) === presentationDay(new Date(now))
-		? t("today {time}", { time: formatPresentationDate(date, "time") })
+		? t("today {time}", { time: whenWords(iso, now) })
 		: whenWords(iso, now);
 }
 
@@ -38,7 +37,7 @@ export function sessionState(
 			...(!quiet && work.doing ? { doing: work.doing } : {}),
 		};
 	}
-	if (session && isVerifyingSession(session)) return { tone: "plain", says: t("A stranger is trying it") };
+	if (session && isVerifyingSession(session)) return { tone: "plain", says: t("Another agent is trying it") };
 	if (session?.question || session?.state === "needs_input") return { tone: "needs", says: t("Needs you") };
 	if (work) return { tone: "quiet", says: workLine(work, names, now) };
 	const open = facts.made.some((made) => made.status === "staged" || made.status === "conflicted");
@@ -76,7 +75,7 @@ export function madeState(made: SessionMade, facts: SessionPageFacts, now: numbe
 			if (facts.ownHost) return t("Sent to the company's own host {time}", { time: whenWords(made.liveAt, now) });
 			return facts.seen
 				? t("Live since {time}", { time: whenWords(made.liveAt, now) })
-				: t("Published, but not open to the public");
+				: t("On the page, but the page is not public");
 	}
 }
 
@@ -101,8 +100,8 @@ export function sentenceWords(facts: SessionPageFacts, now: number): SentenceWor
 			result: at(
 				sentence.at,
 				sentence.current
-					? t("A stranger tried it, and it works")
-					: t("A stranger tried an earlier version, and it worked"),
+					? t("Another agent tried it as a newcomer would, and it works")
+					: t("Another agent tried an earlier version, and it worked"),
 			),
 			...found(sentence.note),
 		};
@@ -112,8 +111,8 @@ export function sentenceWords(facts: SessionPageFacts, now: number): SentenceWor
 			result: at(
 				tried.at,
 				tried.current
-					? t("A stranger tried it, and it does not work yet")
-					: t("A stranger tried an earlier version, and it did not work"),
+					? t("Another agent tried it as a newcomer would, and it does not work yet")
+					: t("Another agent tried an earlier version, and it did not work"),
 			),
 			...found(tried.saw),
 		};

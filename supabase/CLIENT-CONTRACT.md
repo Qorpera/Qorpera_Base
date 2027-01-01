@@ -3174,7 +3174,7 @@ the workspace, as before.
 - `sentence` is what the session set out to show: `ended` is `proven`, `false`, `owner` or null, and `current` is false when it was shown with another version.
   Found false is an answer, never a failure. `tried` is the last stranger's try, `current` in the same sense.
 
-`qorpera_answer_shown_work(p_session_id uuid, p_shown jsonb, p_yes boolean) → the session` is a yes or a no to exactly what a card showed. `p_shown` is `{changeId: headSha|null}` with
+`qorpera_answer_shown_work(p_session_id uuid, p_shown jsonb, p_yes boolean, p_why text default null) → the session` is a yes or a no to exactly what a card showed. `p_shown` is `{changeId: headSha|null}` with
 every open change of the session. Anything more, less or newer there is refused with `55000` and `details: "changed"`, and nothing is approved or discarded: read again, and show it again.
 It works where a yes publishes by itself too, which a reviewed `approve_all` refuses.
 

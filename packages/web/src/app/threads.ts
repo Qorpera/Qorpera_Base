@@ -351,7 +351,12 @@ export class ThreadRoom {
 		return changedWords();
 	}
 
-	async decide(handIn: ThreadHandIn, yes: boolean, shownHead?: string | null): Promise<string | undefined> {
+	async decide(
+		handIn: ThreadHandIn,
+		yes: boolean,
+		shownHead?: string | null,
+		why?: string,
+	): Promise<string | undefined> {
 		const { sessionId, changeId } = handIn;
 		if (!sessionId || !changeId) return t("This can not be answered yet.");
 		try {
@@ -368,7 +373,7 @@ export class ThreadRoom {
 				await this.refresh();
 				return changedWords();
 			}
-			await this.#surfaces.answerShownWork(sessionId, { [changeId]: change.headSha }, yes);
+			await this.#surfaces.answerShownWork(sessionId, { [changeId]: change.headSha }, yes, why);
 			await this.refresh();
 			this.#changed();
 			return undefined;

@@ -38,7 +38,7 @@ export function threadsUnread(company: CompanyController): HTMLElement {
 		},
 		{ small: true },
 	);
-	return h("p", { class: "threads-unread", role: "status" }, t("The threads could not be read just now."), " ", again);
+	return h("p", { class: "threads-unread", role: "status" }, t("The agents could not be read just now."), " ", again);
 }
 
 export class SessionRail {
@@ -106,8 +106,8 @@ export class SessionRail {
 		if (on) this.#drawPlain(place.slug, place.members);
 		const atHome = place.home;
 		const view = companySessionsOf(this.#company)?.state.view;
-		const fresh = on ? t("New thread") : t("New session");
-		this.el.setAttribute("aria-label", on ? t("Threads") : t("Sessions"));
+		const fresh = on ? t("New agent") : t("New session");
+		this.el.setAttribute("aria-label", on ? t("Agents") : t("Sessions"));
 		this.#freshLabel.textContent = fresh;
 		this.#fresh.hidden = on ? !threads.mayStart : this.#company.store.get().team?.capabilities.write === false;
 		this.#fresh.title = fresh;

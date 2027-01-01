@@ -25,7 +25,6 @@ export const COMPANY_HOME: Record<string, string> = {
 	"{count} plans": "{count} abonnementer",
 
 	"A session": "En session",
-	"Tries it as a stranger": "Prøver det som en fremmed",
 	"Puts finished work together": "Samler færdigt arbejde",
 	"Answers you": "Svarer dig",
 	"Answers {name}": "Svarer {name}",
@@ -118,7 +117,6 @@ export const COMPANY_HOME: Record<string, string> = {
 	"1 change": "1 ændring",
 	"{count} changes": "{count} ændringer",
 	"{count} without a yes": "{count} uden et ja",
-	"A stranger tried it, and it works": "En fremmed har prøvet det, og det virker",
 	Emails: "Mails",
 	"1 went out": "1 blev sendt",
 	"{count} went out": "{count} blev sendt",
@@ -147,7 +145,6 @@ export const COMPANY_HOME: Record<string, string> = {
 	"On websites, with a browser": "På hjemmesider, med en browser",
 	"1 piece of work": "1 stykke arbejde",
 	"{count} pieces of work": "{count} stykker arbejde",
-	"See each": "Se dem hver for sig",
 	"Finished, but not confirmed": "Færdig, men ikke bekræftet",
 	"Stopped after what it made": "Stoppet efter det, den nåede",
 	"New interface": "Nyt interface",
@@ -159,8 +156,6 @@ export const COMPANY_HOME: Record<string, string> = {
 	"May this be used?": "Må det tages i brug?",
 	"Yes, put it live": "Ja, sæt det live",
 	"Yes, use it": "Ja, brug det",
-	"No, discard it": "Nej, kassér det",
-	"Discard it for good?": "Kassér det for altid?",
 	"This is no longer here": "Det er her ikke længere",
 	"Address and settings": "Adresse og indstillinger",
 	"There is nothing to see here yet.": "Der er ikke noget at se endnu.",
@@ -188,10 +183,6 @@ export const COMPANY_HOME: Record<string, string> = {
 	Undone: "Fortrudt",
 	"Approved, not live yet": "Godkendt, ikke live endnu",
 	"Live since {time}": "Live siden {time}",
-	"Published, but not open to the public": "Udgivet, men ikke åben for alle",
-	"This version, as it will be": "Denne version, som den bliver",
-	"This version, together with {count} other changes that wait":
-		"Denne version sammen med {count} andre ændringer, der venter",
 	"{title}, as it is right now": "{title}, som den er lige nu",
 	"The page itself is being built, and shows here when it is ready.":
 		"Selve siden bliver bygget og vises her, når den er klar.",
@@ -202,19 +193,14 @@ export const COMPANY_HOME: Record<string, string> = {
 	"Waits for the owner": "Venter på ejeren",
 	"What it set out to show": "Det, den ville vise",
 	"Nobody has tried it yet": "Ingen har prøvet det endnu",
-	"A stranger tried an earlier version, and it worked": "En fremmed prøvede en tidligere version, og den virkede",
-	"A stranger tried it, and it does not work yet": "En fremmed har prøvet det, og det virker ikke endnu",
-	"A stranger tried an earlier version, and it did not work":
-		"En fremmed prøvede en tidligere version, og den virkede ikke",
 	"Sent to the company's own host {time}": "Sendt til virksomhedens egen udbyder {time}",
 	"Add a login": "Tilføj et login",
 	"Leave it off": "Lad det være slået fra",
 	"As far as Qorpera can see, nothing changed for anybody outside the company.":
 		"Så vidt Qorpera kan se, har intet ændret sig for nogen uden for virksomheden.",
 	"Start with {agent} or pick a conversation in the rail.": "Start med {agent}, eller vælg en samtale i sidepanelet.",
-	"What this does not see": "Hvad der ikke ses her",
 	"Not seen here: what is done on a company machine, with commands or on its screen, unless a member approved it or its review found that it reaches out, and what a live app's own server sends.":
-		"Ses ikke her: det, der gøres på en af virksomhedens maskiner, med kommandoer eller på skærmen, medmindre et medlem har godkendt det, eller gennemgangen fandt, at det når ud, og det, en live apps egen server sender.",
+		"Det, en agent gør på maskinen med kommandoer eller på skærmen, står her kun, når et medlem har godkendt det, eller når tjekket fandt, at det nåede ud af virksomheden. Det, en live apps egen server sender, står her heller ikke.",
 	"In members' private talks": "I medlemmers private samtaler",
 	"1 thing done there": "1 ting gjort der",
 	"{count} things done there": "{count} ting gjort der",
@@ -235,10 +221,8 @@ export const COMPANY_HOME: Record<string, string> = {
 	Internal: "Intern",
 	"Not public": "Ikke offentlig",
 	"To {name}, {when}": "Til {name}, {when}",
-	"A stranger is trying it": "En fremmed prøver det",
 	"Changed {when}": "Ændret {when}",
 
-	"Ask to see something, or start new work": "Bed om at se noget, eller start nyt arbejde",
 	"This is how it was {time}. Reading it again…": "Sådan så det ud {time}. Læser igen…",
 	"Can't read what the company is doing right now. Trying again…":
 		"Kan ikke læse, hvad virksomheden laver lige nu. Prøver igen…",
@@ -252,4 +236,21 @@ export const COMPANY_HOME: Record<string, string> = {
 	"Nothing yet. What the company makes stands here once there is something to see.":
 		"Intet endnu. Det, virksomheden laver, står her, så snart der er noget at se.",
 	"Show all {count}": "Vis alle {count}",
+	"Ask, or start something new": "Spørg, eller start noget nyt",
+	"The company worked": "Virksomheden arbejdede",
+	"Not at all": "Slet ikke",
+	"Qorpera does not see everything an agent does on its own machine.":
+		"Qorpera ser ikke alt, hvad en agent gør på sin egen maskine.",
+	"What Qorpera does not see": "Hvad Qorpera ikke ser",
+	"What the company has made": "Det har virksomheden lavet",
+	"Show me the website": "Vis mig hjemmesiden",
+	"{name} changed it {when}": "{name} ændrede det {when}",
+	"1 change is approved, and not live yet": "1 ændring er godkendt og ikke live endnu",
+	"{count} changes are approved, and not live yet": "{count} ændringer er godkendt og ikke live endnu",
+	"It goes live now": "Går live nu",
+	"This is not switched on here yet.": "Det er ikke slået til her endnu.",
+	"Read more": "Læs mere",
+	"The cloud refused this operation for your account.": "Det må din konto ikke.",
+	"Account usage could not be refreshed. Try again shortly.":
+		"Kontoens forbrug kunne ikke læses lige nu. Prøv igen om lidt.",
 };

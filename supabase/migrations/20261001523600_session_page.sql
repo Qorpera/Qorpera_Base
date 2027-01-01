@@ -64,7 +64,7 @@ begin
 			order by stranger.closed_at desc, stranger.id limit 1));
 end $$;
 
-create function public.qorpera_answer_shown_work(p_session_id uuid, p_shown jsonb, p_yes boolean)
+create function public.qorpera_answer_shown_work(p_session_id uuid, p_shown jsonb, p_yes boolean, p_why text default null)
 returns jsonb language plpgsql security definer set search_path = '' as $$
 declare
 	v_profile uuid;
@@ -95,13 +95,13 @@ begin
 		end if;
 		return public.qorpera_approve_session_all(p_session_id);
 	end if;
-	return public.qorpera_discard_surface_session(p_session_id);
+	return public.qorpera_discard_surface_session(p_session_id, left(nullif(btrim(p_why), ''), 1000));
 end $$;
 
-revoke all on function public.qorpera_read_session_page(uuid), public.qorpera_answer_shown_work(uuid, jsonb, boolean)
+revoke all on function public.qorpera_read_session_page(uuid), public.qorpera_answer_shown_work(uuid, jsonb, boolean, text)
 	from public, anon, authenticated, service_role, qorpera_secret_broker;
-grant execute on function public.qorpera_read_session_page(uuid), public.qorpera_answer_shown_work(uuid, jsonb, boolean) to authenticated;
-comment on function public.qorpera_answer_shown_work(uuid, jsonb, boolean) is
+grant execute on function public.qorpera_read_session_page(uuid), public.qorpera_answer_shown_work(uuid, jsonb, boolean, text) to authenticated;
+comment on function public.qorpera_answer_shown_work(uuid, jsonb, boolean, text) is
 	'20261001523600: a yes or a no to exactly the open changes that were shown, each with its commit. Anything more, less or newer in the session refuses both.';
 comment on function public.qorpera_read_session_page(uuid) is
 	'20261001523600: what one session''s page needs beside its conversation, read for one moment: who asked for it and when, whether '

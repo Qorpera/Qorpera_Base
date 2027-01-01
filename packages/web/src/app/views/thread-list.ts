@@ -7,7 +7,7 @@ export type ThreadRows = Readonly<Record<Exclude<Tone, "silent"> | "ended", read
 
 function groupOf(thread: ThreadSummary): keyof ThreadRows {
 	if (thread.now === "ended") return "ended";
-	if (thread.needsYou > 0 || nowTone(thread.now) === "needs") return "needs";
+	if (thread.needsYou > 0 || (nowTone(thread.now) === "needs" && thread.now !== "needs_you")) return "needs";
 	switch (thread.now) {
 		case "working":
 		case "being_tried":

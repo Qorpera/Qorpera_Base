@@ -470,6 +470,7 @@ export class SurfaceView {
 	readonly #agentsWindow: SurfaceAgentsWindow;
 	readonly #primaryDoor: SurfaceDoorStage;
 	readonly #address: SurfaceAddress;
+	#wantsSettings = false;
 	readonly #sitePanel: SurfaceSitePanel;
 	readonly #trialLabel = h("span", { class: "surface-trial-label", role: "status", hidden: true });
 	readonly #revision = h("span", { class: "surface-site-revision", role: "status", hidden: true });
@@ -1083,6 +1084,11 @@ export class SurfaceView {
 				this.#host.store.closeDrawer();
 			}
 		}
+	}
+
+	openSettings(): void {
+		this.#wantsSettings = true;
+		this.update();
 	}
 
 	activate(): void {
@@ -1896,6 +1902,10 @@ export class SurfaceView {
 		const reader = addressShown ? this.#host.siteHosting?.(surface) : undefined;
 		const addressKey = this.#address.sync(addressShown, reader, surface.liveUrl);
 		const mark = this.#address.mark();
+		if (this.#wantsSettings && this.#address.button()) {
+			this.#wantsSettings = false;
+			queueMicrotask(() => this.#address.open(true));
+		}
 		const site: AddressMark =
 			!live || !this.#host.isSiteLive
 				? "live"

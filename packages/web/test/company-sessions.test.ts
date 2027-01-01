@@ -79,6 +79,7 @@ const thing = (changes: Partial<CompanyThing> = {}): CompanyThing => ({
 	tried: false,
 	lastTitle: "Pick a time",
 	lastSummary: "A visitor picks a day.",
+	threadId: null,
 	sessionId: id(200),
 	staffAgentId: null,
 	address: null,
@@ -257,7 +258,7 @@ describe("the last 24 hours", () => {
 	it("says that nothing changed for anybody outside when nothing did", () => {
 		const words = dayWords(view().day, names);
 		expect(words.nothing).toBe("As far as Qorpera can see, nothing changed for anybody outside the company.");
-		expect(words.facts).toEqual([{ label: "At work", value: "Nobody", note: "stood still 24 h" }]);
+		expect(words.facts).toEqual([{ label: "The company worked", value: "Not at all", note: "stood still 24 h" }]);
 	});
 
 	it("shows three facts and keeps the rest", () => {
@@ -272,9 +273,9 @@ describe("the last 24 hours", () => {
 		);
 		expect(words.nothing).toBeUndefined();
 		expect(words.facts.map(({ label, value, note }) => [label, value, note])).toEqual([
-			["At work", "20 h 40 min", "stood still 3 h 20 min"],
+			["The company worked", "20 h 40 min", "stood still 3 h 20 min"],
 			["Went live", "Website", "3 changes, you said yes"],
-			["A stranger tried it, and it works", "A stranger can see a price", "and 1 more"],
+			["Tried by another agent, and it works", "A stranger can see a price", "and 1 more"],
 		]);
 		expect(words.more.map(({ value }) => value)).toEqual(["2 went out"]);
 	});
@@ -290,12 +291,12 @@ describe("the last 24 hours", () => {
 		[{ live: [wentLive({ opened: true, changes: 0 })] }, ["Opened to everybody", "Website"]],
 		[{ live: [wentLive({ ownHost: true })] }, ["Sent to the company's own host", "Website"]],
 		[{ live: [wentLive()] }, ["Went live", "Website"]],
-		[{ strangerCan: ["A stranger can pay"] }, ["A stranger tried it, and it works", "A stranger can pay"]],
+		[{ strangerCan: ["A stranger can pay"] }, ["Tried by another agent, and it works", "A stranger can pay"]],
 	] as const)("does not say that nothing changed outside when something did: %j", (changed, fact) => {
 		const words = dayWords(day(changed as Partial<CompanySessionsView["day"]>), names);
 		expect(words.nothing).toBeUndefined();
 		expect([...words.facts, ...words.more].map(({ label, value }) => [label, value])).toEqual([
-			["At work", "Nobody"],
+			["The company worked", "Not at all"],
 			fact,
 		]);
 	});
@@ -495,7 +496,7 @@ describe("the company's page", () => {
 		expect(cards.map((card) => card.querySelector(".company-thing-line-words")?.textContent)).toEqual([
 			"1 change waits for your yes",
 			"Changed 1 hour ago",
-			"A stranger is trying it",
+			"Another agent is trying it",
 		]);
 		expect(document.querySelector(".company-thing img, .company-thing iframe")).toBeNull();
 		expect(text(".company-thing-words")).toBe("Pick a timeA visitor picks a day.");
@@ -586,15 +587,44 @@ describe("the company's page", () => {
 		]);
 	});
 
+	it("puts what waits and who works first on a phone, and keeps the day first where there is a list beside", async () => {
+		const order = () => [...document.querySelector(".company-home-inner")!.children].map((part) => part.className);
+		const wide = await opened(view());
+		const at = (name: string) => order().indexOf(name);
+		expect(at("company-day")).toBeLessThan(at("company-home-sessions"));
+		vi.stubGlobal("matchMedia", () => ({ matches: true, addEventListener() {}, removeEventListener() {} }));
+		wide.home.update();
+		expect(order().slice(1, 4)).toEqual([
+			"company-home-head",
+			expect.stringContaining("company-still"),
+			"company-home-sessions",
+		]);
+		expect(at("company-day")).toBeLessThan(at("company-ask"));
+	});
+
+	it("sends what a press under the field says", async () => {
+		const send = vi.fn(async () => id(77));
+		await opened(view({ day: day({ atWorkSeconds: 600 }) }), { send });
+		const chip = [...document.querySelectorAll<HTMLButtonElement>(".company-ask-chips button")].find(
+			(item) => item.textContent === "What did you do today?",
+		);
+		chip!.click();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(send).toHaveBeenCalledExactlyOnceWith("What did you do today?", expect.any(AbortSignal));
+	});
+
 	it("says what it does not see, where the day's details are", async () => {
 		const { to } = await opened(view());
-		const unseen =
-			"Not seen here: what is done on a company machine, with commands or on its screen, unless a member approved it or its review found that it reaches out, and what a live app's own server sends.";
-		expect(text(".company-each summary")).toBe("What this does not see");
-		expect(text(".company-unseen")).toBe(unseen);
+		const unseen = () => [text(".company-unseen > p"), text(".company-unseen details")];
+		const both = [
+			"Qorpera does not see everything an agent does on its own machine.",
+			expect.stringMatching(/^Read moreNot seen here: /),
+		];
+		expect(text(".company-each summary")).toBe("What Qorpera does not see");
+		expect(unseen()).toEqual(both);
 		await to(view({ day: day({ live: [wentLive()] }) }));
-		expect(text(".company-each summary")).toBe("See each");
-		expect(text(".company-unseen")).toBe(unseen);
+		expect(text(".company-each summary")).toBe("See details");
+		expect(unseen()).toEqual(both);
 	});
 
 	it("opens a page outside in a tab of its own, and one of the app in this one", async () => {

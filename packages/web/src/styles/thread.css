@@ -72,11 +72,48 @@
 .thread-found-set, .thread-found-looked { color: var(--text-muted); font-size: 12.5px; }
 .thread-found-not { margin-top: 3px; font-weight: 600; }
 .thread-cards > .thread-found { margin-top: 16px; }
-.thread-ask, .thread-yes { display: grid; gap: 9px; margin: 16px 0 2px; padding: 15px 17px; border: 1px solid var(--border-strong); border-radius: 16px; background: var(--bg); font-size: 14px; line-height: 20px; }
+.thread-ask, .thread-yes { display: grid; gap: 11px; margin: 16px 0 2px; padding: 15px 17px; border: 1px solid var(--border-strong); border-radius: 16px; background: var(--bg); font-size: 14px; line-height: 20px; }
 .thread-ask-text .message-prose > p:first-child, .thread-yes h3 { font-size: 14.5px; font-weight: 660; line-height: 20px; }
 .thread-ask-options, .thread-yes-acts { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 3px; }
 .thread-page :is(.thread-ask-options, .thread-yes-acts) .btn { min-height: 34px; padding: 7px 13px; border-radius: 999px; font-size: 13px; font-weight: 600; }
 .thread-yes p { display: grid; gap: 1px; }
+.thread-yes-head, .thread-yes-rest { display: grid; gap: 9px; }
+.thread-yes-rest:empty, .thread-yes-picture[hidden] { display: none; }
+.thread-yes h3.is-good { color: var(--success, #00795a); }
+:root[data-theme="dark"] .thread-yes h3.is-good { color: #3fcb97; }
+.thread-yes-picture { display: grid; gap: 7px; }
+.thread-yes-picture > .thread-thing-view { aspect-ratio: 16 / 10; }
+.thread-yes-picture-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.thread-yes-blank { position: absolute; inset: 0; display: grid; place-content: center; padding: 20px 12%; color: var(--text-muted); font-size: 13px; line-height: 18px; text-align: center; }
+.thread-thing-view.is-shown > .thread-yes-blank { display: none; }
+.thread-scroll:focus { outline: none; }
+.thread-yes-state { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; }
+.thread-page .thread-yes-state .btn { min-height: 32px; padding: 5px 13px; border-radius: 999px; font-size: 13px; font-weight: 600; }
+.thread-yes-note { font-size: 13.5px; font-weight: 600; line-height: 19px; }
+.thread-yes-told { font-size: 13.5px; font-weight: 620; line-height: 19px; }
+.thread-yes-told.is-good { color: var(--success, #00795a); }
+:root[data-theme="dark"] .thread-yes-told.is-good { color: #3fcb97; }
+.thread-yes { align-content: start; }
+.thread-yes-caption { flex: 1 1 100%; color: var(--text-muted); font-size: 12.5px; line-height: 17px; }
+.thread-yes-sides { display: inline-flex; padding: 2px; border-radius: 999px; background: var(--hover); }
+.thread-yes-sides button, .thread-yes-whole { padding: 4px 11px; border: 0; border-radius: 999px; background: none; color: var(--text-muted); font: inherit; font-size: 12.5px; font-weight: 600; line-height: 18px; }
+.thread-yes-sides button[aria-pressed="true"] { background: var(--bg); color: var(--text); box-shadow: 0 1px 3px rgb(0 0 0 / 14%); }
+.thread-yes-whole { margin-left: auto; display: inline-flex; align-items: center; gap: 5px; color: var(--text); text-decoration: underline; text-underline-offset: 3px; }
+.thread-yes-whole svg { width: 15px; height: 15px; }
+.thread-yes-picture.is-whole { position: fixed; z-index: 200; inset: 0; grid-template-rows: 1fr auto; gap: 0; background: var(--bg); }
+.thread-yes-picture.is-whole > .thread-thing-view { aspect-ratio: auto; height: 100%; border: 0; border-radius: 0; }
+.thread-yes-picture.is-whole > .thread-yes-picture-bar { padding: 10px 16px calc(10px + env(safe-area-inset-bottom)); border-top: 1px solid var(--border); }
+.thread-no { display: grid; gap: 9px; }
+.thread-no ul { display: grid; gap: 7px; margin: 0; padding: 0; list-style: none; }
+.thread-no li { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 12px; }
+.thread-no label { display: inline-flex; flex-direction: row; align-items: center; gap: 7px; font-size: 13px; font-weight: 500; }
+.thread-no-label { font-size: 13px; font-weight: 600; }
+.thread-page .thread-no-why { padding: 9px 12px; border: 1px solid var(--border-strong); border-radius: 12px; background: var(--bg); color: var(--text); font: inherit; resize: vertical; }
+.thread-answers { align-self: flex-end; max-width: 82%; overflow: hidden; color: var(--text-muted); font-size: 12.5px; line-height: 17px; text-overflow: ellipsis; white-space: nowrap; }
+.thread-page-state > button { min-width: 0; overflow: hidden; padding: 0; border: 0; background: none; color: var(--text-muted); font: inherit; text-align: left; text-decoration: underline; text-decoration-color: var(--border-strong); text-overflow: ellipsis; text-underline-offset: 3px; }
+.thread-page-state > button:hover { color: var(--text); }
+.thread-thing li > .thread-thing-note { color: var(--text); font-weight: 560; }
+.thread-cards-ahead:empty { display: none; }
 .thread-yes-thing { margin-bottom: -7px; color: var(--text-muted); font-size: 12.5px; line-height: 16px; }
 .thread-yes :is(p, div) > strong { font-size: 13.5px; font-weight: 620; line-height: 19px; }
 .thread-yes-change span, .thread-yes-seen p, .thread-yes-may { color: var(--text-muted); font-size: 13px; line-height: 18px; overflow-wrap: anywhere; }
@@ -86,12 +123,10 @@
 .thread-yes-covers { color: var(--text-muted); font-size: 13px; line-height: 18px; }
 .thread-yes-change .thread-yes-piece-seen { margin-top: 4px; padding: 6px 10px; border-radius: 9px; background: color-mix(in srgb, var(--text) 4.5%, var(--bg)); }
 .thread-write { width: 100%; max-width: 684px; margin: 0 auto; padding: 6px 22px 18px; }
-.thread-write[hidden], .thread-may-not[hidden], .thread-about[hidden] { display: none; }
+.thread-write[hidden], .thread-may-not[hidden] { display: none; }
 .thread-page:focus, .thread-page [tabindex="-1"]:focus { outline: none; }
 .thread-page .thread-input:focus-visible { outline: none; box-shadow: none; }
 .thread-refused-acts { display: flex; gap: 6px; justify-content: flex-end; }
-.thread-about > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.thread-about { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 0 6px 5px 14px; color: var(--text-muted); font-size: 12.5px; }
 .thread-compose { display: flex; align-items: flex-end; gap: 6px; padding: 5px 5px 5px 16px; border: 1px solid var(--border-strong); border-radius: 23px; background: var(--bg); }
 .thread-compose:focus-within { border-color: var(--text-soft); box-shadow: 0 0 0 3px var(--hover); }
 .thread-page .thread-input { flex: 1; min-width: 0; height: 34px; max-height: 180px; padding: 7px 0; border: 0; outline: none; background: none; color: var(--text); font: inherit; font-size: 14px; line-height: 20px; resize: none; }
@@ -159,6 +194,7 @@
 .thing-page-address { min-width: 0; overflow: hidden; color: var(--text-muted); font-size: 13px; text-decoration: none; text-overflow: ellipsis; white-space: nowrap; }
 .thing-page-address:hover { color: var(--text); text-decoration: underline; }
 .thing-page-more { flex: none; margin-left: auto; padding: 6px 13px; border: 1px solid var(--border-strong); border-radius: 999px; color: var(--text); font-size: 12.5px; font-weight: 560; text-decoration: none; }
+.thing-page-side .thing-page-answer { justify-self: start; display: inline-flex; width: auto; margin: 6px 0 0 4px; border-radius: 999px; color: var(--on-primary); }
 .thing-page-more:hover { background: var(--hover); }
 .thing-page-body { display: grid; grid-template-columns: minmax(0, 1fr) 264px; flex: 1; min-height: 0; }
 .thing-page-main { display: flex; flex-direction: column; min-width: 0; min-height: 0; padding: 14px 0 14px 16px; }
@@ -221,7 +257,7 @@
 	.thread-write { padding: 6px 14px 14px; }
 	.thread-may-not { padding: 10px 14px 20px; font-size: 14.5px; }
 	.thread-says, .thread-word p, .thread-ask { font-size: 16px; line-height: 23px; }
-	.thread-who, .thread-mark, .thread-event, .thread-about { font-size: 14px; line-height: 19px; }
+	.thread-who, .thread-mark, .thread-event { font-size: 14px; line-height: 19px; }
 	.thread-event time, .thread-found-set, .thread-found-looked { font-size: 13.5px; }
 	.thread-found, .thread-doing { font-size: 15px; line-height: 21px; }
 	.thread-found strong { font-size: 16px; line-height: 22px; }
@@ -248,7 +284,13 @@
 	.thing-page-side { padding: 18px 6px 24px; overflow: visible; }
 	.thing-page-side strong { font-size: 15.5px; line-height: 21px; }
 	.thing-page-side :is(button, a > span) > span, .thing-page-side h2 { font-size: 14px; line-height: 19px; }
-	.new-thread { padding: 8px 14px; }
+	.page.new-thread { padding: 8px 16px 24px; }
+	.thread-page-state > button { white-space: normal; }
+	.thread-yes-caption, .thread-no label, .thread-no-label, .thread-answers { font-size: 14.5px; line-height: 20px; }
+	.thread-yes-sides button, .thread-yes-whole { min-height: 36px; font-size: 14.5px; }
+	.thread-page .thread-no-why { font-size: 16px; }
+	.thing-page-head h1 { flex: 1 1 60%; white-space: normal; }
+	.thing-page-head .thing-page-address { flex: 1 1 100%; order: 3; }
 	.new-thread form { width: 100%; margin-top: 6vh; }
 	.new-thread textarea { font-size: 16px; }
 }
