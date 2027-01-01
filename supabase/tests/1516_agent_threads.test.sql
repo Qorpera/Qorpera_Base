@@ -194,7 +194,7 @@ begin
 	perform pg_temp.tr_runtime();
 	perform pg_temp.base_claims('service_role');
 	insert into public.qorpera_fill_places_companies(profile_id, sentences_by) values (pg_temp.clp_company(), 'session');
-	perform public.qorpera_switch_threads_on(pg_temp.clp_company(), public.qorpera_threads_secret_names(pg_temp.clp_company()));
+	perform public.qorpera_switch_threads_on(pg_temp.clp_company(), public.qorpera_threads_secret_names(pg_temp.clp_company()), 'Dana');
 	perform public.qorpera_thread_begins(pg_temp.clp_company(), pg_temp.cis_dana(), 'Dana', 'Somebody with a broken bike gets a time today, alone, on a phone.', 'Booking', null);
 end $$;
 create function pg_temp.tr_shown(p_hand_in public.qorpera_thread_hand_ins) returns jsonb language sql as $$

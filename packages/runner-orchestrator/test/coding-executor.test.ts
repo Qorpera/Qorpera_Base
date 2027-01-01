@@ -1627,6 +1627,14 @@ describe("the coding executor over a session turn", () => {
 		expect(Number(timeouts[0][1]) * 1000).toBeGreaterThanOrEqual(CLEANUP_STOP_BUDGET_MS + 20_000);
 	});
 
+	it("the executor unit keeps nothing of a crash on the disk", async () => {
+		const unit = await readFile(
+			new URL("../../../deploy/coding-worker/qorpera-coding-executor.service", import.meta.url),
+			"utf8",
+		);
+		expect(unit.match(/^(?:LimitCORE|CoredumpFilter)=.*$/gm)).toEqual(["LimitCORE=1", "CoredumpFilter=0x0"]);
+	});
+
 	it("a reporter that throws never changes the outcome or skips the detach", async () => {
 		const w = world();
 		vi.mocked(w.host.prepareWorkspace).mockRejectedValueOnce(new Error("CODING_HOST_GUEST_NOT_READY"));
@@ -2872,5 +2880,288 @@ describe("the coding executor over a preview builder's turn", () => {
 			surfaceSession: null,
 		});
 		expect(() => parseCodingSessionClaim(badSurface.world.claim)).toThrow("Invalid coding claim");
+	});
+});
+
+describe("the coding executor over a thread's round", () => {
+	const kept = (name: string) => ({ host: "qorpera" as const, owner: "example", name, baseBranch: "main" });
+	const surfaceId = randomUUID();
+	const thread = () => ({
+		threadId: randomUUID(),
+		number: 1,
+		round: 2,
+		things: [
+			{
+				surfaceId,
+				slug: "website",
+				title: "The website",
+				repository: kept("website"),
+				subpath: null,
+				started: true,
+				recorded: false,
+				settled: [],
+			},
+		],
+	});
+	const handIn = (name = "website") => ({
+		handInId: randomUUID(),
+		surfaceId,
+		repository: kept(name),
+		headSha,
+		checks: true,
+		settled: [],
+	});
+	const checkouts = [
+		{ surfaceId, path: "/company/code", mainSha: baseSha, headSha: baseSha, behindMain: 0, stillHolds: null },
+	];
+	const staged = {
+		outcome: "staged" as const,
+		parentSha: baseSha,
+		headSha,
+		affectedPaths: ["a.txt"],
+		diffStats: { filesChanged: 1, additions: 1, deletions: 0 },
+	};
+
+	function round(
+		options: {
+			before?: unknown[];
+			after?: unknown[];
+			ends?: string;
+			submission?: Record<string, unknown> | null;
+			answer?: (args: Record<string, unknown>, time: number) => unknown;
+		} = {},
+	) {
+		const w = world();
+		Object.assign(w.world.claim, { thread: thread() });
+		vi.mocked(w.host.prepareWorkspace).mockResolvedValue({ vmId: w.world.machineId, baseSha, checkouts });
+		const saved = vi.fn(async () => undefined);
+		const check = vi.fn<NonNullable<CodingExecutorHost["checkHandIn"]>>(async () => staged);
+		const host: CodingExecutorHost = Object.assign(w.host, { handInsSaved: saved, checkHandIn: check });
+		const finish = {
+			schema: "qorpera.coding-submission/v1",
+			workerId: w.world.claim.workerId,
+			sequence: 1,
+			kind: "finish",
+			state: "submitted",
+			summary: "Done",
+			headSha: baseSha,
+			operationKey: "done",
+		};
+		const inner = withHook(
+			w.control,
+			endTurnOnPoll(
+				w.world,
+				options.ends ?? "completed",
+				options.submission === undefined ? finish : options.submission,
+			),
+		);
+		let begun = false,
+			answers = 0;
+		const control: CodingExecutorControl = {
+			call: async (method, args, signal) => {
+				if (method === "qorpera_begin_coding_turn") begun = true;
+				if (!method.startsWith("qorpera_thread_")) return inner.call(method, args, signal);
+				w.world.calls.push({ method, args });
+				if (method === "qorpera_thread_checked_out") return { recorded: 1 };
+				if (method === "qorpera_thread_hand_ins_to_check")
+					return { handIns: (begun ? options.after : options.before) ?? [] };
+				return options.answer?.(args, ++answers) ?? { state: "waiting" };
+			},
+		};
+		const reported: [CodingReportStage, unknown][] = [];
+		const executor = new CloudCodingExecutor({
+			control,
+			host,
+			owner: "exec-test",
+			turnPollMs: 1,
+			report: (stage, error) => reported.push([stage, error]),
+		});
+		const calls = (method: string) => w.world.calls.filter((call) => call.method === method).map((call) => call.args);
+		return {
+			...w,
+			saved,
+			check,
+			reported,
+			calls,
+			order: () => w.world.calls.map((call) => call.method.replace("qorpera_", "")),
+			run: () => executor.runOnce(new AbortController().signal),
+		};
+	}
+
+	it("ends a turn whose claim it cannot read with a word to the thread, and logs it once", async () => {
+		const r = round();
+		const things = [{ ...thread().things[0], settled: [{ state: "dropped", headSha: "main" }] }];
+		Object.assign(r.world.claim, { thread: { ...thread(), things } });
+		expect(await r.run()).toBe("failed");
+		expect(r.order()).toEqual(["claim_coding_session", "complete_coding_turn"]);
+		const [completed] = r.calls("qorpera_complete_coding_turn");
+		expect(completed).toMatchObject({
+			p_worker_id: r.world.claim.workerId,
+			p_lease_token: r.world.claim.leaseToken,
+			p_outcome: "failed",
+			p_summary: expect.stringContaining("could not be read"),
+		});
+		expect(r.reported.map(([stage]) => stage)).toEqual(["claim"]);
+		expect(r.host.prepareWorkspace).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		["names no lease to end", { leaseToken: "none" }],
+		["is over by this machine's clock", { leaseUntil: new Date(Date.now() - 1000).toISOString() }],
+	])("ends nothing on a claim that %s", async (_what, claim) => {
+		const r = round();
+		Object.assign(r.world.claim, claim);
+		await expect(r.run()).rejects.toThrow("Invalid coding claim");
+		expect(r.order()).toEqual(["claim_coding_session"]);
+	});
+
+	it("says where the things are before the turn begins, and answers every hand-in before it completes", async () => {
+		const [open, one, two] = [handIn(), handIn(), handIn("app")];
+		const r = round({ before: [open], after: [one, two] });
+		expect(await r.run()).toBe("completed");
+		expect(r.order().filter((method) => !method.startsWith("describe"))).toEqual([
+			"claim_coding_session",
+			"thread_hand_ins_to_check",
+			"thread_hand_ins_to_check",
+			"record_coding_progress",
+			"thread_hand_in_checked",
+			"record_coding_progress",
+			"thread_checked_out",
+			"begin_coding_turn",
+			"thread_hand_ins_to_check",
+			"record_coding_progress",
+			"thread_hand_in_checked",
+			"thread_hand_in_checked",
+			"record_coding_progress",
+			"complete_coding_turn",
+		]);
+		expect(r.calls("qorpera_thread_checked_out")).toEqual([expect.objectContaining({ p_checkouts: checkouts })]);
+		expect(r.calls("qorpera_record_coding_progress").map((args) => args.p_phase)).toEqual([
+			undefined,
+			undefined,
+			"publishing",
+			"publishing",
+		]);
+		expect(r.saved).toHaveBeenCalledTimes(2);
+		expect(r.check.mock.calls.map(([, asked, place]) => [asked.handInId, place])).toEqual([
+			[open.handInId, 0],
+			[one.handInId, 1],
+			[two.handInId, 2],
+		]);
+		expect(r.calls("qorpera_thread_hand_in_checked").at(-1)).toMatchObject({
+			p_worker_id: r.world.claim.workerId,
+			p_lease_token: r.world.claim.leaseToken,
+			p_hand_in_id: two.handInId,
+			p_checked: staged,
+		});
+		expect(r.reported).toEqual([]);
+	});
+
+	it("asks once before a round that left nothing open, and holds what it can't ask about", async () => {
+		const r = round();
+		expect(await r.run()).toBe("completed");
+		expect(r.calls("qorpera_thread_hand_ins_to_check")).toHaveLength(2);
+		expect(r.saved).not.toHaveBeenCalled();
+		const prepared = (w: typeof r) =>
+			vi.mocked(w.host.prepareWorkspace).mock.calls[0]?.[0].thread?.things[0]?.recorded;
+		expect(prepared(r)).toBe(false);
+		const open = round({ before: [handIn()] });
+		await open.run();
+		expect(prepared(open)).toBe(true);
+		const lost = round({ before: [{}] });
+		expect(await lost.run()).toBe("completed");
+		expect(prepared(lost)).toBe(true);
+	});
+
+	it.each([
+		["failed", "failed"],
+		["cancelled", "failed"],
+	])("answers what was handed in when the run %s", async (ends, outcome) => {
+		const r = round({ after: [handIn()], ends, submission: null });
+		expect(await r.run()).toBe(outcome);
+		expect(r.order().slice(-2)).toEqual(["thread_hand_in_checked", "complete_coding_turn"]);
+	});
+
+	it("refuses each in the words of today, one without stopping the next", async () => {
+		const r = round({ after: [handIn(), handIn(), handIn()] });
+		r.check
+			.mockRejectedValueOnce(new CodingLandRefused("CODING_CHECKS_FAILED", "The check lint failed."))
+			.mockRejectedValueOnce(new Error("CODE_HOST_GONE"));
+		expect(await r.run()).toBe("completed");
+		expect(r.calls("qorpera_thread_hand_in_checked").map((args) => args.p_checked)).toEqual([
+			{ outcome: "refused", says: "The check lint failed." },
+			{ outcome: "refused", says: publicationUnfinished(new Error("CODE_HOST_GONE")) },
+			staged,
+		]);
+		expect(r.reported.map(([stage]) => stage)).toEqual(["publish", "publish"]);
+	});
+
+	it("refuses all when the folder refused to save, and looks at none", async () => {
+		const r = round({ after: [handIn(), handIn()] });
+		r.saved.mockRejectedValue(new CodingSaveRefused(false));
+		await r.run();
+		const said = r.calls("qorpera_thread_hand_in_checked").map((args) => args.p_checked);
+		expect(said).toHaveLength(2);
+		for (const one of said) expect(one).toMatchObject({ outcome: "refused", says: expect.stringMatching(/secret/i) });
+		expect(r.check).not.toHaveBeenCalled();
+	});
+
+	it("gives a lost answer again, and ends the turn all the same when one is never taken", async () => {
+		const [one, two] = [handIn(), handIn()];
+		const r = round({
+			after: [one, two],
+			answer: (args, time) => {
+				if (args.p_hand_in_id === two.handInId || time === 1) throw new Error("CODING_CONTROL_UNCONFIRMED");
+				return { state: "waiting" };
+			},
+		});
+		expect(await r.run()).toBe("completed");
+		expect(r.calls("qorpera_thread_hand_in_checked").map((args) => args.p_hand_in_id)).toEqual([
+			one.handInId,
+			one.handInId,
+			two.handInId,
+			two.handInId,
+			two.handInId,
+		]);
+		expect(r.check).toHaveBeenCalledTimes(2);
+		expect(r.order().at(-1)).toBe("complete_coding_turn");
+	});
+
+	it("says of every thing that it isn't there when the host checked none out", async () => {
+		const r = round();
+		vi.mocked(r.host.prepareWorkspace).mockResolvedValue({ vmId: r.world.machineId, baseSha });
+		expect(await r.run()).toBe("completed");
+		expect(r.calls("qorpera_thread_checked_out").map((args) => args.p_checkouts)).toEqual([
+			[{ surfaceId, says: expect.stringContaining("could not be checked out") }],
+		]);
+	});
+
+	it("begins no turn when it can't say where the things are", async () => {
+		const r = round();
+		const call = vi.mocked(r.host.prepareWorkspace);
+		call.mockResolvedValue({ vmId: r.world.machineId, baseSha, checkouts: [] });
+		const pushed = r.world.calls.push.bind(r.world.calls);
+		r.world.calls.push = (...items) => {
+			if (items[0]?.method === "qorpera_thread_checked_out") {
+				pushed(...items);
+				throw new Error("CODING_CONTROL_UNCONFIRMED");
+			}
+			return pushed(...items);
+		};
+		expect(await r.run()).toBe("failed");
+		expect(r.calls("qorpera_thread_checked_out")).toHaveLength(3);
+		expect(r.calls("qorpera_begin_coding_turn")).toEqual([]);
+		expect(r.calls("qorpera_complete_coding_turn")).toEqual([
+			expect.objectContaining({ p_outcome: "failed", p_summary: TURN_START_UNFINISHED }),
+		]);
+	});
+
+	it("asks nothing of a session without a thread", async () => {
+		const r = round({ before: [handIn()], after: [handIn()] });
+		Object.assign(r.world.claim, { thread: undefined });
+		vi.mocked(r.host.prepareWorkspace).mockResolvedValue({ vmId: r.world.machineId, baseSha });
+		expect(await r.run()).toBe("completed");
+		expect(r.order().filter((method) => method.startsWith("thread_"))).toEqual([]);
+		expect(parseCodingSessionClaim(claimJson(randomUUID(), randomUUID()))).not.toHaveProperty("thread");
 	});
 });

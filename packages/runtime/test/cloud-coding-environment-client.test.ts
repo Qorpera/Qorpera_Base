@@ -1,6 +1,7 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BrokerCodingEnvironment } from "../../../deploy/coding-worker/coding-environment.ts";
+import { CodingRepositoryRefused } from "../../runner-orchestrator/src/coding-command-secrets.ts";
 import {
 	CloudSecretBroker,
 	type CloudSecretBrokerAuthority,
@@ -48,7 +49,9 @@ function unusedAuthority(): CloudSecretBrokerAuthority {
 /** A broker HTTP service whose fake kernel authorizes API_KEY and DATABASE_URL for the asking session, and older
  * versions of API_KEY with the `masked` values when given, and the executor's client for it on the shared public
  * origin. */
-async function fixture(options: { refuse?: boolean; masked?: readonly string[] } = {}) {
+async function fixture(
+	options: { refuse?: boolean; refuses?: string; masked?: readonly string[]; serves?: typeof repository } = {},
+) {
 	const companyId = randomUUID();
 	const environmentId = randomUUID();
 	const keyring = new CloudSecretKeyring({ [KEY]: randomBytes(32) });
@@ -70,12 +73,13 @@ async function fixture(options: { refuse?: boolean; masked?: readonly string[] }
 	const maskSecrets = options.masked?.map((value, index) => seal("API_KEY", value, index + 1));
 	const authorizeCodingEnvironment = vi.fn(async (request: CodingEnvironmentRequest) => {
 		if (options.refuse) throw new Error("the session's lease is not held");
+		if (options.refuses) throw Object.assign(new Error(options.refuses), { code: "42501" });
 		return {
 			schema: "qorpera.coding-environment-authorization/v1",
 			companyId,
 			environmentId,
 			workerId: request.workerId,
-			repository,
+			repository: options.serves ?? repository,
 			secrets,
 			...(maskSecrets ? { maskSecrets } : {}),
 		};
@@ -121,6 +125,35 @@ async function expectUnavailable(promise: Promise<unknown>): Promise<void> {
 }
 
 describe("a coding session's environment through the executor's broker client", () => {
+	it("names the repository of a thread it asks for, and has no answer when another is served", async () => {
+		const serves = { host: "qorpera", owner: "surfaces", name: "shop", baseBranch: "main" } as const;
+		const f = await fixture({ serves });
+		const asked = { ...f.scope, repository: "surfaces/shop" };
+		await expect(f.environment.environment(asked, signal())).resolves.toMatchObject({ environment: { API_KEY } });
+		expect(f.authorizeCodingEnvironment.mock.calls[0]?.[0]).toMatchObject({ repository: "surfaces/shop" });
+		await expectUnavailable(f.environment.environment({ ...f.scope, repository: "surfaces/portal" }, signal()));
+	});
+
+	it("knows a repository that is refused from a vault that does not answer", async () => {
+		const ask = async (refuses: string, repository?: string) => {
+			const f = await fixture({ refuses });
+			return f.environment.environment({ ...f.scope, ...(repository ? { repository } : {}) }, signal());
+		};
+		const gone = await ask("coding repository is unavailable to this session", "surfaces/shop").catch(
+			(error) => error,
+		);
+		expect(gone).toBeInstanceOf(CodingRepositoryRefused);
+		expect(gone).toMatchObject({ repository: "surfaces/shop", why: "taken_off", message: UNAVAILABLE });
+		for (const [refuses, repository] of [
+			["coding repository is unavailable to this session", undefined],
+			["coding session is unavailable to this broker", "surfaces/shop"],
+		] as const) {
+			const error = await ask(refuses, repository).catch((failure: unknown) => failure);
+			expect(error).not.toBeInstanceOf(CodingRepositoryRefused);
+			expect((error as Error).message).toBe(UNAVAILABLE);
+		}
+	});
+
 	it("gets each variable of the session the executor holds, asking again each time", async () => {
 		const f = await fixture();
 		const answer = await f.environment.environment(f.scope, signal());

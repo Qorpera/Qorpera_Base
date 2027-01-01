@@ -332,6 +332,7 @@ export const threadExample = {
 			schema: "qorpera.threads/v1",
 			on: true,
 			mayStart: true,
+			secretsNotReleased: ["NEWSLETTER_KEY"],
 			places: { places: 3, atWork: 2, waiting: 0 },
 			threads: [summary],
 		},

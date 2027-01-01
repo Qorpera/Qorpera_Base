@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { CODING_GUEST } from "@qorpera/contracts";
 import { CODING_SECRET_MASK_MINIMUM_BYTES, CodingSecretMask } from "./coding-secret-mask.ts";
 
 const MAX_SESSION_COMMANDS = 1024;
@@ -39,11 +40,20 @@ export interface CodingCommandSecretRequest {
 	readonly vaultEnvVersion?: string;
 }
 
+export interface CodingSecretsRefused {
+	readonly repository: string;
+	readonly why: CodingRepositoryRefused["why"];
+	readonly hadSecrets: boolean;
+}
+
+export interface CodingResolvedSecrets {
+	readonly environment: Readonly<Record<string, string>>;
+	mask(): CodingCommandSecretMask;
+	readonly refused?: { readonly of: readonly CodingSecretsRefused[]; told(): void };
+}
+
 export interface CodingCommandSecrets {
-	resolve(
-		request: CodingCommandSecretRequest,
-		signal: AbortSignal,
-	): Promise<{ environment: Readonly<Record<string, string>>; mask(): CodingCommandSecretMask }>;
+	resolve(request: CodingCommandSecretRequest, signal: AbortSignal): Promise<CodingResolvedSecrets>;
 	output(request: CodingCommandSecretRequest, signal: AbortSignal): Promise<(() => CodingCommandSecretMask) | null>;
 	accepted(request: CodingCommandSecretRequest): void;
 }
@@ -63,11 +73,28 @@ export interface CodingEnvironmentScope {
 	readonly workerId: string;
 	readonly leaseToken: string;
 	readonly vaultEnvVersion?: string;
+	readonly repository?: string;
+}
+
+export interface CodingSecretRepositories {
+	readonly things: readonly string[];
+	readonly home: boolean;
 }
 
 export interface CodingEnvironmentAnswer {
 	readonly environment: Readonly<Record<string, string>>;
 	readonly mask: readonly string[];
+	readonly secretIds?: Readonly<Record<string, string>>;
+}
+
+export class CodingRepositoryRefused extends Error {
+	readonly repository: string;
+	readonly why: "taken_off" | "not_granted";
+	constructor(repository: string, why: "taken_off" | "not_granted") {
+		super("CODING_ENVIRONMENT_UNAVAILABLE");
+		this.repository = repository;
+		this.why = why;
+	}
 }
 
 export interface CodingEnvironmentSource {
@@ -93,6 +120,13 @@ interface Session {
 	readonly envByHash: Map<string, Environment>;
 	readonly values: Set<string>;
 	cached?: CachedEnvironment;
+	turn?: TurnSecrets;
+}
+
+interface TurnSecrets {
+	readonly leaseToken: string;
+	readonly had: Map<string, Readonly<Record<string, string>>>;
+	readonly told: Set<string>;
 }
 
 interface Machine {
@@ -133,7 +167,11 @@ export class CodingMachineCommandSecrets {
 		this.#source = source;
 	}
 
-	session(machineId: string, scope: CodingEnvironmentScope): CodingCommandSecrets {
+	session(
+		machineId: string,
+		scope: CodingEnvironmentScope,
+		repositories?: CodingSecretRepositories,
+	): CodingCommandSecrets {
 		const session = this.#session(machineId, scope.workerId);
 		const asked = Object.freeze({
 			companyId: scope.companyId,
@@ -142,7 +180,7 @@ export class CodingMachineCommandSecrets {
 			...(scope.vaultEnvVersion === undefined ? {} : { vaultEnvVersion: scope.vaultEnvVersion }),
 		});
 		return {
-			resolve: (request, signal) => this.#resolve(machineId, asked, session, request, signal),
+			resolve: (request, signal) => this.#resolve(machineId, asked, session, request, signal, repositories),
 			output: (request, signal) => this.#output(machineId, asked, session, request, signal),
 			accepted: (request) => {
 				this.#check(machineId, asked, request);
@@ -199,7 +237,12 @@ export class CodingMachineCommandSecrets {
 		this.#answered.delete(machineId);
 	}
 
-	async attached(machineId: string, scope: CodingEnvironmentScope, signal: AbortSignal): Promise<void> {
+	async attached(
+		machineId: string,
+		scope: CodingEnvironmentScope,
+		signal: AbortSignal,
+		repositories?: CodingSecretRepositories,
+	): Promise<void> {
 		const session = this.#session(machineId, scope.workerId);
 		const asked = Object.freeze({
 			companyId: scope.companyId,
@@ -207,7 +250,7 @@ export class CodingMachineCommandSecrets {
 			leaseToken: scope.leaseToken,
 		});
 		signal.throwIfAborted();
-		const answer = await this.#source.environment(asked, signal);
+		const answer = await this.#environment(asked, session, repositories, signal);
 		signal.throwIfAborted();
 		const machine = this.#activeMachine(machineId, asked, session);
 		const kept = [...Object.values(answer.environment), ...answer.mask];
@@ -229,13 +272,73 @@ export class CodingMachineCommandSecrets {
 		return [...combined];
 	}
 
+	async #environment(
+		scope: CodingEnvironmentScope,
+		session: Session,
+		repositories: CodingSecretRepositories | undefined,
+		signal: AbortSignal,
+	): Promise<CodingEnvironmentAnswer & { readonly refused?: readonly CodingSecretsRefused[] }> {
+		if (!repositories) return await this.#source.environment(scope, signal);
+		if (session.turn?.leaseToken !== scope.leaseToken)
+			session.turn = { leaseToken: scope.leaseToken, had: new Map(), told: new Set() };
+		const { had } = session.turn;
+		const [home, ...things] = await Promise.all([
+			repositories.home ? this.#source.environment(scope, signal) : undefined,
+			...repositories.things.map(async (repository) => {
+				try {
+					return { repository, answer: await this.#source.environment({ ...scope, repository }, signal) };
+				} catch (error) {
+					if (!repositories.home || !(error instanceof CodingRepositoryRefused)) throw error;
+					return { repository, refused: error };
+				}
+			}),
+		]);
+		const names = new Map<string, Map<string, string | undefined>>();
+		const add = (name: string, secretId: string, value: string | undefined) => {
+			const ids = names.get(name) ?? new Map<string, string | undefined>();
+			names.set(name, ids.set(secretId, ids.get(secretId) ?? value));
+		};
+		const mask = new Set([home, ...things.map(({ answer }) => answer)].flatMap((answer) => answer?.mask ?? []));
+		for (const { repository, answer } of things) {
+			if (!answer) continue;
+			const { environment, secretIds } = answer;
+			if (!secretIds || Object.keys(environment).some((name) => !secretIds[name]))
+				throw new Error("CODING_ENVIRONMENT_UNAVAILABLE");
+			had.set(repository, secretIds);
+			for (const [name, value] of Object.entries(environment)) add(name, secretIds[name] as string, value);
+		}
+		// WHY: what a refused repository had in this turn still counts, without a value. A name that stood for it would
+		// otherwise turn into another repository's secret in the middle of the work.
+		for (const { repository, refused } of things)
+			if (refused) for (const [name, id] of Object.entries(had.get(repository) ?? {})) add(name, id, undefined);
+		const environment: Record<string, string> = {};
+		for (const [name, one] of Object.entries(home?.environment ?? {}))
+			if (names.has(name)) mask.add(one);
+			else environment[name] = one;
+		// WHY: a name that is another secret in two repositories is left out, as the database says it to the thread. A guess
+		// would run the tests of one against the data of the other.
+		for (const [name, ids] of names) {
+			const [only] = ids.values();
+			if (ids.size === 1 && only !== undefined) environment[name] = only;
+			else for (const one of ids.values()) if (one !== undefined) mask.add(one);
+		}
+		if (Buffer.byteLength(JSON.stringify(environment)) > CODING_GUEST.maxInputBytes)
+			throw new Error("CODING_ENVIRONMENT_TOO_LARGE");
+		for (const one of Object.values(environment)) mask.delete(one);
+		const refused = things.flatMap(({ repository, refused: by }) =>
+			by ? [{ repository, why: by.why, hadSecrets: Object.keys(had.get(repository) ?? {}).length > 0 }] : [],
+		);
+		return { environment, mask: [...mask], ...(refused.length ? { refused } : {}) };
+	}
+
 	async #resolve(
 		machineId: string,
 		scope: CodingEnvironmentScope,
 		session: Session,
 		request: CodingCommandSecretRequest,
 		signal: AbortSignal,
-	): Promise<{ environment: Environment; mask(): CodingCommandSecretMask }> {
+		repositories: CodingSecretRepositories | undefined,
+	): Promise<CodingResolvedSecrets> {
 		this.#check(machineId, scope, request);
 		signal.throwIfAborted();
 		const existing = session.commands.get(request.commandId);
@@ -249,11 +352,14 @@ export class CodingMachineCommandSecrets {
 				return { environment, mask: () => mask.stream() };
 			}
 		}
-		const version = request.vaultEnvVersion ?? scope.vaultEnvVersion;
+		// WHY: the version is the one of the session's own repository. It says nothing of the secrets and grants of a thread's
+		// other repositories, so an answer kept under it would outlive a grant that was taken back.
+		const version = repositories ? undefined : (request.vaultEnvVersion ?? scope.vaultEnvVersion);
 		let environment: Environment;
 		let envHash: string;
 		let history: readonly string[];
 		let fromCache = false;
+		let refused: readonly CodingSecretsRefused[] = [];
 		if (version !== undefined && session.cached?.version === version) {
 			environment = session.cached.environment;
 			envHash = session.cached.envHash;
@@ -261,7 +367,8 @@ export class CodingMachineCommandSecrets {
 			fromCache = true;
 		} else {
 			if (version !== undefined) session.cached = undefined;
-			const asked = await this.#source.environment(scope, signal);
+			const asked = await this.#environment(scope, session, repositories, signal);
+			refused = asked.refused ?? [];
 			const frozen = Object.freeze({ ...asked.environment });
 			envHash = environmentHash(frozen);
 			environment = session.envByHash.get(envHash) ?? frozen;
@@ -295,7 +402,22 @@ export class CodingMachineCommandSecrets {
 		}
 		this.#answered.add(machineId);
 		const mask = machine.mask;
-		return { environment, mask: () => mask.stream() };
+		const told = session.turn?.told;
+		const of = refused.filter(({ repository }) => !told?.has(repository));
+		return {
+			environment,
+			mask: () => mask.stream(),
+			...(of.length
+				? {
+						refused: {
+							of,
+							told: () => {
+								for (const { repository } of of) told?.add(repository);
+							},
+						},
+					}
+				: {}),
+		};
 	}
 
 	async #output(

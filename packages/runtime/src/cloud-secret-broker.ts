@@ -83,6 +83,7 @@ const CAPABILITY = /^[A-Za-z0-9_-]{32,256}$/;
 const EXECUTOR_OWNER = /^[A-Za-z0-9_.:-]{1,120}$/;
 const REPOSITORY_TOKEN = /^[A-Za-z0-9_]{20,512}$/;
 const ENVIRONMENT_NAME = /^[A-Z][A-Z0-9_]{0,63}$/;
+const ENVIRONMENT_REPOSITORY = /^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?\/[a-z0-9_][a-z0-9_.-]{0,99}$/;
 const MCP_ORIGIN = /^https:\/\/[a-z0-9.-]{1,253}(?::[1-9][0-9]{0,4})?$/;
 const MCP_SIGN_IN_VALUE = /^[\x21-\x7e](?:[\x20-\x7e]{0,4094}[\x21-\x7e])?$/;
 const MCP_HEADER_PREFIX = /^(?:[A-Za-z][A-Za-z0-9_-]{0,31} )?$/;
@@ -206,6 +207,7 @@ export interface CodingEnvironmentRequest {
 	readonly workerId: string;
 	readonly leaseToken: string;
 	readonly executorOwner: string;
+	readonly repository?: string;
 }
 
 export type AppSecretScope = "build" | "test" | "runtime";
@@ -256,7 +258,21 @@ export interface CodingEnvironment {
 	readonly schema: "qorpera.coding-environment/v1";
 	readonly environment: Readonly<Record<string, string>>;
 	readonly mask: readonly string[];
+	readonly secretIds?: Readonly<Record<string, string>>;
 }
+
+export type CodingRepositoryRefusal = "taken_off" | "not_granted";
+export interface CodingEnvironmentRefused {
+	readonly schema: "qorpera.coding-environment-refused/v1";
+	readonly repository: string;
+	readonly why: CodingRepositoryRefusal;
+}
+// WHY: the words of qorpera_authorize_coding_environment, which SQL test 1523 holds. Every other refusal is about the
+// session or the service, and a repository whose secrets merely could not be read must not look like one taken off.
+const REPOSITORY_REFUSALS: ReadonlyMap<string, CodingRepositoryRefusal> = new Map([
+	["coding repository is unavailable to this session", "taken_off"],
+	["coding repository grant is unavailable", "not_granted"],
+]);
 
 export interface CodingEnvironmentSecret {
 	readonly name: string;
@@ -650,13 +666,20 @@ export function parseCodingEnvironmentRequest(value: {
 	readonly workerId: unknown;
 	readonly leaseToken: unknown;
 	readonly executorOwner: unknown;
+	readonly repository?: unknown;
 }): CodingEnvironmentRequest {
-	if (typeof value.executorOwner !== "string" || !EXECUTOR_OWNER.test(value.executorOwner))
+	if (
+		typeof value.executorOwner !== "string" ||
+		!EXECUTOR_OWNER.test(value.executorOwner) ||
+		(value.repository !== undefined &&
+			(typeof value.repository !== "string" || !ENVIRONMENT_REPOSITORY.test(value.repository)))
+	)
 		throw new Error("Coding environment request is invalid");
 	return {
 		workerId: brokerUuid(value.workerId, "Coding worker").toLowerCase(),
 		leaseToken: brokerUuid(value.leaseToken, "Coding lease").toLowerCase(),
 		executorOwner: value.executorOwner,
+		...(value.repository === undefined ? {} : { repository: value.repository }),
 	};
 }
 
@@ -807,6 +830,11 @@ function parseCodingEnvironmentAuthorization(
 	)
 		throw new Error("Coding environment authorization differs from its request");
 	const repository = input.repository === null ? null : parseCloudCodingRepository(input.repository);
+	if (
+		request.repository !== undefined &&
+		(!repository || `${repository.owner}/${repository.name}`.toLowerCase() !== request.repository)
+	)
+		throw new Error("Coding environment authorization differs from its request");
 	const companyId = brokerUuid(input.companyId, "Cloud secret company");
 	const environmentId = brokerUuid(input.environmentId, "Cloud secret environment");
 	const names = new Set<string>();
@@ -1619,10 +1647,17 @@ export class CloudSecretBroker {
 		}
 	}
 
-	async codingEnvironment(request: CodingEnvironmentRequest, signal: AbortSignal): Promise<CodingEnvironment> {
+	async codingEnvironment(
+		request: CodingEnvironmentRequest,
+		signal: AbortSignal,
+	): Promise<CodingEnvironment | CodingEnvironmentRefused> {
 		try {
 			return await this.#codingEnvironment(request, signal);
 		} catch (error) {
+			const { code, message } = error as { code?: unknown; message?: unknown };
+			const why = code === "42501" ? REPOSITORY_REFUSALS.get(String(message)) : undefined;
+			if (why && request.repository !== undefined)
+				return { schema: "qorpera.coding-environment-refused/v1", repository: request.repository, why };
 			throw opaqueBrokerError("Coding environment is unavailable", error);
 		}
 	}
@@ -1657,7 +1692,13 @@ export class CloudSecretBroker {
 		for (const secret of authorization.maskSecrets) mask.add(await open(secret));
 		for (const value of Object.values(environment)) mask.delete(value);
 		signal.throwIfAborted();
-		return { schema: "qorpera.coding-environment/v1", environment, mask: [...mask] };
+		const secretIds = Object.fromEntries(authorization.secrets.map(({ name, secretId }) => [name, secretId]));
+		return {
+			schema: "qorpera.coding-environment/v1",
+			environment,
+			mask: [...mask],
+			...(request.repository === undefined ? {} : { secretIds }),
+		};
 	}
 
 	async appSecrets(request: AppSecretsRequest, signal: AbortSignal): Promise<AppSecrets> {
@@ -2218,13 +2259,16 @@ export class PostgresCloudSecretBrokerAuthority
 
 	authorizeCodingEnvironment(request: CodingEnvironmentRequest, signal: AbortSignal): Promise<unknown> {
 		return this.#rpc(
-			"select public.qorpera_authorize_coding_environment($1::uuid,$2::text,$3::uuid,$4::uuid,$5::text) as result",
+			request.repository === undefined
+				? "select public.qorpera_authorize_coding_environment($1::uuid,$2::text,$3::uuid,$4::uuid,$5::text) as result"
+				: "select public.qorpera_authorize_coding_environment($1::uuid,$2::text,$3::uuid,$4::uuid,$5::text,$6::text) as result",
 			[
 				this.#brokerAuthorityId,
 				this.#brokerCapabilitySha256,
 				request.workerId,
 				request.leaseToken,
 				request.executorOwner,
+				...(request.repository === undefined ? [] : [request.repository]),
 			],
 			signal,
 		);
