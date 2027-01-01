@@ -1,5 +1,13 @@
 import { type JsonValue, parseBoundedText, parseInteger, parseRecord } from "@qorpera/contracts";
 import type { CloudCompanyPathControl } from "./cloud-company-path-gateway.ts";
+import {
+	type FindingTurn,
+	type FoundTurn,
+	foundSoFar,
+	parseFindingTurn,
+	parseFoundTurn,
+	SAY_WHETHER_IT_HOLDS,
+} from "./cloud-found-false.ts";
 import { type CloudNativeToolBinding, parseCloudNativeToolBinding } from "./cloud-native-tool-authority.ts";
 import {
 	type CloudNativeTool,
@@ -15,9 +23,17 @@ export interface CompanyToProve {
 }
 
 export type ToProveTurn =
-	| { readonly kind: "take"; readonly number: number; readonly list: string }
-	| { readonly kind: "write"; readonly list: string }
-	| { readonly kind: "stranger"; readonly says: string; readonly shownWhen: string; readonly commitSha: string };
+	| { readonly kind: "take"; readonly number: number; readonly list: string; readonly verdict?: true }
+	| { readonly kind: "write"; readonly list: string; readonly verdict?: true }
+	| {
+			readonly kind: "stranger";
+			readonly says: string;
+			readonly shownWhen: string;
+			readonly commitSha: string;
+			readonly doubted?: string;
+	  }
+	| FoundTurn
+	| FindingTurn;
 
 export function parseCompanyToProve(raw: unknown): CompanyToProve | undefined {
 	if (raw === undefined || raw === null) return undefined;
@@ -30,9 +46,12 @@ export function parseToProveTurn(raw: unknown): ToProveTurn | undefined {
 	if (raw === undefined || raw === null) return undefined;
 	const turn = parseRecord(raw, "toProve");
 	const list = typeof turn.list === "string" ? turn.list : "";
+	const verdict = turn.verdict === true ? { verdict: true as const } : {};
 	if (turn.kind === "take")
-		return { kind: "take", number: parseInteger(turn.number, "toProve.number", 1, 1_000_000), list };
-	if (turn.kind === "write") return { kind: "write", list };
+		return { kind: "take", number: parseInteger(turn.number, "toProve.number", 1, 1_000_000), list, ...verdict };
+	if (turn.kind === "write") return { kind: "write", list, ...verdict };
+	if (turn.kind === "found") return parseFoundTurn(turn);
+	if (turn.kind === "finding") return parseFindingTurn(turn);
 	if (turn.kind !== "stranger" || typeof turn.commitSha !== "string" || !/^[0-9a-f]{40}$/.test(turn.commitSha))
 		throw new Error("toProve.kind is unknown");
 	return {
@@ -40,17 +59,23 @@ export function parseToProveTurn(raw: unknown): ToProveTurn | undefined {
 		says: parseBoundedText(turn.says, "toProve.says", 160),
 		shownWhen: parseBoundedText(turn.shownWhen, "toProve.shownWhen", 200),
 		commitSha: turn.commitSha,
+		...(turn.doubted ? { doubted: parseBoundedText(turn.doubted, "toProve.doubted", 400) } : {}),
 	};
 }
 
-export function toProveSection(turn: Exclude<ToProveTurn, { kind: "stranger" }>, tried: boolean): string {
+export function toProveSection(
+	turn: Extract<ToProveTurn, { kind: "take" | "write" | "found" }>,
+	tried: boolean,
+): string {
 	return [
 		"## What this session must show",
 		"The company's aim, what must be true for it, and who has taken what:",
 		turn.list || "Nothing stands there yet.",
 		turn.kind === "take"
 			? `Yours is number ${turn.number}.`
-			: "Before you begin, write your own with `coding_report_progress`, `toProve`: `says` is one sentence, true or false, about what a person outside the company gets, does or pays, and `shownWhen` is what somebody who has never seen the company does and then sees. Take something no other session has.",
+			: turn.kind === "found"
+				? foundSoFar(turn)
+				: "Before you begin, write your own with `coding_report_progress`, `toProve`: `says` is one sentence, true or false, about what a person outside the company gets, does or pays, and `shownWhen` is what somebody who has never seen the company does and then sees. Take something no other session has.",
 		tried
 			? 'It counts when a stranger, who knows nothing of how you made it, does what "Shown when" says and sees it happen. They open only the thing itself, without your README, your words or any secret, and start it only with the build, start, preview or dev script of package.json, or as plain files. No company database answers them either. So everything else they need must be in it. Hand in one version, never several to choose from.'
 			: 'No stranger can try work on this Interface, so say in your summary what "Shown when" asks for and where the owner sees it.',
@@ -59,8 +84,12 @@ export function toProveSection(turn: Exclude<ToProveTurn, { kind: "stranger" }>,
 					"A stranger never sends a form that sends something outside the machine it tries the thing on, to the company or to anybody else. So a sentence about a page with such a form stops at what a visitor sees before sending, or is about something else. That what a visitor sends arrives is shown by your own test of the form, never by a stranger: if your entry asks for that, say so in your summary.",
 				]
 			: []),
-		"Leave alone what others have taken. If you find that your sentence is false, stop and say in your summary what you saw: that is as good an end as a finished thing.",
-		'Anything else that is wrong goes in your summary, one line each, beginning with "For the drawer:". Mend it here only if your own sentence cannot be shown without it.',
+		...(turn.verdict
+			? ["Leave alone what others have taken.", ...SAY_WHETHER_IT_HOLDS]
+			: [
+					"Leave alone what others have taken. If you find that your sentence is false, stop and say in your summary what you saw: that is as good an end as a finished thing.",
+				]),
+		'Keep in your change only what your sentence needs. Everything else that is wrong goes in your summary, one line each, beginning with "For the drawer:".',
 		'Before you make something only to test with (a test database, a stand-in for another service, made-up data), look under Company Skills for one whose name begins with "setup-", and use that.',
 	].join("\n");
 }
@@ -78,7 +107,7 @@ export function strangerBrief(turn: Extract<ToProveTurn, { kind: "stranger" }>, 
 Somebody has made something, and you try it. You do not know them, and you were not told how or why it was made.
 They say: ${JSON.stringify(turn.says)}
 You would see it like this: ${JSON.stringify(turn.shownWhen)}
-It is a version of ${JSON.stringify(place)} that is not published yet. Unpack it into a new folder of your own with \`T=$(mktemp -d) && git archive ${turn.commitSha} | tar -x -C "$T" && echo "$T"\`.
+${turn.doubted ? `Somebody doubted this part, of it or of an earlier wording: ${JSON.stringify(turn.doubted)}. If the sentence above claims it, look at that part by itself, and say in your summary what you saw of it. If it does not, that part is no reason for a no.\n` : ""}It is a version of ${JSON.stringify(place)} that is not published yet. Unpack it into a new folder of your own with \`T=$(mktemp -d) && git archive ${turn.commitSha} | tar -x -C "$T" && echo "$T"\`.
 Start it there on a free port, in one of these ways and no other. With a package.json: \`npm ci\` or \`npm install\`, then those of the scripts build, start, preview and dev that it has. Without one, or when it has only build: \`python3 -m http.server\` in the folder that holds index.html (dist, build, out, public or the top). If none of them starts it, that is a no. Do not open its README.
 
 Do what an ordinary person would do, first the plain way, then once in a way its makers may not have thought of. Judge only what you see happen.
