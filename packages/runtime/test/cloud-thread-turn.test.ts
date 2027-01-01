@@ -172,11 +172,22 @@ describe("the secrets of its things", () => {
 		const { error } = await f.run();
 		expect(error).toBeUndefined();
 		expect(f.claudes[0]?.heard[0]).toContain("Set in your shell: PAY_KEY. Not set, because different things");
+		expect(f.claudes[0]?.heard[0]).not.toContain("not released");
+	});
+
+	it("are named as not released when nobody has released them for agents", async () => {
+		const f = await threadTurnFixture({
+			context: { secretNames: [], threadSecrets: { things: [], leftOut: [], notReleased: ["MAIL_KEY"] } },
+		});
+		expect((await f.run()).error).toBeUndefined();
+		expect(f.claudes[0]?.heard[0]).toMatch(/Secrets not released for agents yet.*never for its value: MAIL_KEY\./);
 	});
 
 	it.each([
 		["a value beside the name", { things: [{ surfaceId, names: ["A"], values: ["x"] }], leftOut: [] }],
 		["a name that is none", { things: [], leftOut: ["a b"] }],
+		["an unreleased name that is none", { things: [], leftOut: [], notReleased: ["a b"] }],
+		["a field nobody knows", { things: [], leftOut: [], values: [] }],
 		["a thing without an id", { things: [{ surfaceId: "shop", names: [] }], leftOut: [] }],
 	])("are refused with %s", async (_what, threadSecrets) => {
 		const f = await threadTurnFixture({ context: { threadSecrets } });

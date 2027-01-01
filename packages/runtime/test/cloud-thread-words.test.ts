@@ -217,13 +217,31 @@ describe("what a thread reads", () => {
 	});
 
 	it("names the secrets that are set in its shell, and those that are not because two things differ", () => {
-		const names = { set: ["PAY_KEY"], leftOut: ["DATABASE_URL"] };
+		const names = { set: ["PAY_KEY"], leftOut: ["DATABASE_URL"], notReleased: [] };
 		for (const remembers of [true, false]) {
 			expect(threadPrompt(tenthRound, remembers, false, names)).toContain(
 				"Set in your shell: PAY_KEY. Not set, because different things have different ones: DATABASE_URL. The check of each hand-in has its own.",
 			);
-			expect(threadPrompt(tenthRound, remembers)).not.toMatch(/Set in your shell|Not set/);
+			expect(threadPrompt(tenthRound, remembers)).not.toMatch(/Set in your shell|Not set|not released/);
 		}
+	});
+
+	it("says of a secret that is not released that it is no fault, and that a person releases it", () => {
+		const many = Array.from({ length: 250 }, (_, at) => `A_LONG_NAME_OF_A_SECRET_${at}`);
+		for (const remembers of [true, false])
+			for (const set of [[], many]) {
+				const text = threadPrompt(tenthRound, remembers, false, {
+					set,
+					leftOut: [],
+					notReleased: ["MAIL_KEY", "SMS"],
+				});
+				expect(text).toContain(
+					"Secrets not released for agents yet, so not in your shell. That is no fault. If you need one, ask with `ask_member` whether somebody releases it, never for its value: MAIL_KEY, SMS.",
+				);
+			}
+		const full = threadPrompt(tenthRound, false, false, { set: [], leftOut: [], notReleased: many });
+		expect(full).toContain("(and more)");
+		expect(full.length).toBeLessThan(threadPrompt(tenthRound, false).length + 1_300);
 	});
 
 	it("is never empty", () => {

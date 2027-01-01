@@ -292,9 +292,10 @@ function fitted(parts: readonly Part[]): string {
 export interface ThreadShellNames {
 	readonly set: readonly string[];
 	readonly leftOut: readonly string[];
+	readonly notReleased: readonly string[];
 }
 
-function shellNames({ set, leftOut }: ThreadShellNames): string[] {
+function shellNames({ set, leftOut, notReleased }: ThreadShellNames): string[] {
 	const said = [
 		...(set.length > 0 ? [`Set in your shell: ${set.join(", ")}.`] : []),
 		...(leftOut.length > 0
@@ -303,14 +304,21 @@ function shellNames({ set, leftOut }: ThreadShellNames): string[] {
 				]
 			: []),
 	];
-	return said.length > 0 ? [short(said.join(" "), 2_000, " (`env` in your shell shows the rest)")] : [];
+	return [
+		...(said.length > 0 ? [short(said.join(" "), 2_000, " (`env` in your shell shows the rest)")] : []),
+		...(notReleased.length > 0
+			? [
+					`Secrets not released for agents yet, so not in your shell. That is no fault. If you need one, ask with \`ask_member\` whether somebody releases it, never for its value: ${short(notReleased.join(", "), 1_000, " (and more)")}.`,
+				]
+			: []),
+	];
 }
 
 export function threadPrompt(
 	turn: ThreadTurnRead,
 	remembers: boolean,
 	newMachine = false,
-	names: ThreadShellNames = { set: [], leftOut: [] },
+	names: ThreadShellNames = { set: [], leftOut: [], notReleased: [] },
 	wasCut = false,
 	writesOutside = true,
 ): string {

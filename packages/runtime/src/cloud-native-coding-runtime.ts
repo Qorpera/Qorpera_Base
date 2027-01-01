@@ -773,7 +773,7 @@ function parseSecretNames(value: unknown): readonly string[] {
 }
 
 function parseThreadSecrets(value: unknown): ThreadSecrets {
-	const secrets = closedRecord(value, ["things", "leftOut"]);
+	const secrets = closedRecord(value, ["things", "leftOut"], ["notReleased"]);
 	if (!Array.isArray(secrets.things) || secrets.things.length > 256) throw new Error("CODING_TURN_CONTEXT_INVALID");
 	return {
 		things: secrets.things.map((entry) => {
@@ -783,6 +783,7 @@ function parseThreadSecrets(value: unknown): ThreadSecrets {
 			return { surfaceId: thing.surfaceId, names: parseSecretNames(thing.names) };
 		}),
 		leftOut: parseSecretNames(secrets.leftOut),
+		...(secrets.notReleased === undefined ? {} : { notReleased: parseSecretNames(secrets.notReleased) }),
 	};
 }
 
