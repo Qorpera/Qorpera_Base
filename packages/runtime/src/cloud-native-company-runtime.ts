@@ -561,7 +561,7 @@ export interface CloudNativeCompanyRuntimeOptions {
 	companyAccounts?: CloudCompanyAccountClient;
 	eventHooks?: CloudCompanyFolderSignedHooks;
 	coding?: CloudNativeCodingDriver;
-	threads?: CloudThreadDriver;
+	threads?: CloudThreadDriver | { readonly missing: string };
 	machines?: (binding: CloudNativeToolBinding) => CloudMachineCommandGateway;
 	homeChannel?: (binding: CloudNativeToolBinding) => CloudCodexHomeChannel;
 	claudeWorker?: CloudClaudeWorkerHost;
@@ -593,7 +593,8 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 	readonly #companyAccounts: CloudCompanyAccountClient | undefined;
 	readonly #eventHooks: CloudCompanyFolderSignedHooks | undefined;
 	readonly #coding: CloudNativeCodingDriver | undefined;
-	readonly #threads: CloudThreadDriver | undefined;
+	readonly #threads: CloudThreadDriver | { readonly missing: string } | undefined;
+	#threadsAtWork = 0;
 	readonly #machines: ((binding: CloudNativeToolBinding) => CloudMachineCommandGateway) | undefined;
 	readonly #homeChannel: ((binding: CloudNativeToolBinding) => CloudCodexHomeChannel) | undefined;
 	readonly #claudeWorker: CloudClaudeWorkerHost | undefined;
@@ -900,6 +901,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 		});
 		const isClaudeRun = binding.nativeHarness === "claude-code";
 		const claudeHost = this.#claudeWorker;
+		if (!claudeHost && isClaudeRun) await this.#refuseThread(binding, signal);
 		if (!claudeHost) assertNativeEngine(binding.nativeHarness);
 		let limitResetsAt: string | undefined;
 		let claudePaidByKey = false;
@@ -970,10 +972,11 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 			if (isClaudeRun && (isGeminiRun || context.claude?.model !== binding.model))
 				throw new Error("The run's Claude choice is not the model its login pays for");
 			if (wake.kind === "agent" && wake.source.kind === "worker-dispatch" && wake.payload.thread !== undefined) {
-				if (!this.#threads) throw new Error("Threads run in a composition which this node does not carry");
+				const threads = this.#threads ?? { missing: "THREAD_NOT_CARRIED_HERE" };
+				if ("missing" in threads) throw new Error(threads.missing);
 				stage = "coding-session";
 				composition.finish("succeeded", { outputBytes: 0 });
-				return await this.#threadTurn(this.#threads, identityRoot, signal, {
+				return await this.#threadTurn(threads, identityRoot, signal, {
 					binding,
 					context,
 					wake,
@@ -3572,6 +3575,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 					environmentId: identity.environmentId,
 				})
 			: undefined;
+		this.#threadsAtWork += 1;
 		try {
 			const vision = await folder
 				.readText(CLOUD_AGENT_VISION_PATH, 16_384, signal)
@@ -3602,9 +3606,28 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 					timeZone: wake.time.timeZone,
 				},
 			});
+		} catch (error) {
+			if (signal.aborted) throw new Error("THREAD_CUT_OFF", { cause: error });
+			throw error;
 		} finally {
+			this.#threadsAtWork -= 1;
 			search?.close();
 		}
+	}
+
+	async #refuseThread(binding: CloudNativeToolBinding, signal: AbortSignal): Promise<void> {
+		const threads = this.#threads;
+		if (!threads || !("missing" in threads)) return;
+		const wake = await cloudToolRequest(
+			(checked) => this.#paths.call("qorpera_read_native_wake", { p_binding: binding }, checked),
+			signal,
+		).catch(() => undefined);
+		const { payload } = (wake ?? {}) as { payload?: { thread?: unknown } };
+		if (payload?.thread !== undefined) throw new Error(threads.missing);
+	}
+
+	holdsAtStop(): boolean {
+		return this.#threadsAtWork > 0;
 	}
 
 	async #claudeCodeWorker(

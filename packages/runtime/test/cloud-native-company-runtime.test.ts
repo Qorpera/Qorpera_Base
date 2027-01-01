@@ -4244,6 +4244,85 @@ describe("Gemini 4 Neon conversation runs", () => {
 	});
 
 	it.each([
+		[true, "THREAD_HOST_HAS_NO_CLAUDE_BOX"],
+		[false, "NATIVE_CLAUDE_ENGINE:AUTHORITY_UNAVAILABLE"],
+	])(
+		"names what is missing for a thread on a host without Claude, and ends another run as ever (%s)",
+		async (ofThread, code) => {
+			const f = await claudeFixture(async () => undefined, false, {}, "company-worker", {
+				threads: { missing: "THREAD_HOST_HAS_NO_CLAUDE_BOX" },
+			});
+			const original = f.pathCall.getMockImplementation()!;
+			f.pathCall.mockImplementation(async (method, args, signal) => {
+				const answer = await original(method, args, signal);
+				if (method !== "qorpera_read_native_wake" || !ofThread) return answer;
+				const wake = codingWake(answer as { payload: Record<string, unknown> }, "claude-code");
+				return {
+					...wake,
+					payload: {
+						...wake.payload,
+						thread: { threadId: "7a000000-0000-4000-8000-000000000002", number: 1, round: 2 },
+					},
+				};
+			});
+			const error = await f.runtime
+				.execute(f.request, f.identityRoot, new AbortController().signal)
+				.catch((caught: unknown) => caught);
+			expect(nativeProviderFailureCode(error)).toBe(code);
+		},
+	);
+
+	it("sends an ordinary coding turn where it always went, also where threads are carried, and holds no stop for it", async () => {
+		const threads = { execute: vi.fn() };
+		let held: boolean | undefined;
+		const execute = vi.fn(async (): Promise<never> => {
+			held = f.runtime.holdsAtStop();
+			throw new Error("CODING_CLAUDE_BUSY");
+		});
+		const f = await claudeFixture(async () => undefined, true, {}, "company-worker", {
+			coding: { execute },
+			threads,
+		});
+		const original = f.pathCall.getMockImplementation()!;
+		f.pathCall.mockImplementation(async (method, args, signal) => {
+			const answer = await original(method, args, signal);
+			return method === "qorpera_read_native_wake"
+				? codingWake(answer as { payload: Record<string, unknown> }, "claude-code")
+				: answer;
+		});
+		await expect(f.runtime.execute(f.request, f.identityRoot, new AbortController().signal)).rejects.toThrow(
+			"CODING_CLAUDE_BUSY",
+		);
+		expect(execute).toHaveBeenCalledOnce();
+		expect(threads.execute).not.toHaveBeenCalled();
+		expect(held).toBe(false);
+	});
+
+	it("names a round that was cut off, and holds a stop while one is at work", async () => {
+		const stop = new AbortController();
+		let held: boolean | undefined;
+		const execute = vi.fn(async (_root: string, signal: AbortSignal): Promise<never> => {
+			held = f.runtime.holdsAtStop();
+			stop.abort(new Error("Native provider host stopped"));
+			signal.throwIfAborted();
+			throw new Error("never");
+		});
+		const f = await claudeFixture(async () => undefined, true, {}, "company-worker", { threads: { execute } });
+		const original = f.pathCall.getMockImplementation()!;
+		f.pathCall.mockImplementation(async (method, args, signal) => {
+			const answer = await original(method, args, signal);
+			if (method !== "qorpera_read_native_wake") return answer;
+			const wake = codingWake(answer as { payload: Record<string, unknown> }, "claude-code");
+			const thread = { threadId: "7a000000-0000-4000-8000-000000000002", number: 1, round: 2 };
+			return { ...wake, parentRunId: null, payload: { ...wake.payload, parentRunId: null, thread } };
+		});
+		const error = await f.runtime.execute(f.request, f.identityRoot, stop.signal).catch((caught: unknown) => caught);
+		expect(nativeProviderFailureCode(error)).toBe("THREAD_CUT_OFF");
+		expect(held).toBe(true);
+		expect(f.runtime.holdsAtStop()).toBe(false);
+	});
+
+	it.each([
 		["hands the round of a thread to the threads and to nobody else, and records its plan's limit", true],
 		["refuses the round of a thread where no threads are carried", false],
 	])("%s", async (_what, carried) => {
@@ -4261,7 +4340,7 @@ describe("Gemini 4 Neon conversation runs", () => {
 		});
 		const f = await claudeFixture(async () => undefined, true, {}, "company-worker", {
 			coding: { execute: coding },
-			...(carried ? { threads: { execute } } : {}),
+			threads: carried ? { execute } : { missing: "THREAD_HOST_HAS_NO_VAULT" },
 		});
 		const original = f.pathCall.getMockImplementation()!;
 		f.pathCall.mockImplementation(async (method, args, signal) => {
@@ -4275,7 +4354,8 @@ describe("Gemini 4 Neon conversation runs", () => {
 			.catch((caught: unknown) => caught);
 		expect(coding).not.toHaveBeenCalled();
 		if (!carried) {
-			expect(String(error)).toContain("which this node does not carry");
+			expect(nativeProviderFailureCode(error)).toBe("THREAD_HOST_HAS_NO_VAULT");
+			expect(execute).not.toHaveBeenCalled();
 			return;
 		}
 		expect(String(error)).toContain("CODING_CLAUDE_RATE_LIMITED");

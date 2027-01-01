@@ -64,6 +64,24 @@ where thread.profile_id = '<company id>' order by thread.number;
 Worked: `rounds` is 1, `checkouts` is the number of the company's things with a repository, `now` is `working`. `rounds` is 1 and
 `checkouts` stays 0 while it is `working`: the coding executor does not know threads. Switch off (step 5) and release it.
 
+### What a host says
+
+A host needs for threads what it needs for any other Claude run (`deploy/shared-execution/README.md`), and both addresses: the coding
+service and the vault. Nothing is installed for threads alone. A host that lacks a part writes it down when it starts and takes no
+Claude run; a thread that no host can serve says `No machine has taken its turn yet` after 15 minutes. Where a round reaches such a host
+all the same, it ends at once. The names, in the run's error and in `journalctl -u 'qorpera-shared-run-host@*'`:
+
+| Name | What is missing, or what happened |
+| --- | --- |
+| `THREAD_HOST_HAS_NO_CODING` | the coding service's address (`QORPERA_CODING_COMMAND_URL`) |
+| `THREAD_HOST_HAS_NO_VAULT` | the vault's address or its key (`QORPERA_CLOUD_SECRET_BROKER_URL`) |
+| `THREAD_HOST_HAS_NO_CLAUDE_BOX` | a program of the Claude Code box; the line before it, `This host offers no Claude runs`, says which |
+| `THREAD_NOT_CARRIED_HERE` | the whole runtime: a composition that knows no threads |
+| `CODING_CLAUDE_BOX_FAILED:<stage>` | the box did not start; the stage says where |
+| `THREAD_NEEDS_A_PLAN` | the login is an API key; threads run on a Claude plan only |
+| `THREAD_LOST_ITS_LEASE` | the coding executor no longer renews the round |
+| `THREAD_CUT_OFF` | the host was stopped in the middle; the next round goes on from there |
+
 ## 4. Watching
 
 The query above, whenever one likes. `thread_id` goes into these:

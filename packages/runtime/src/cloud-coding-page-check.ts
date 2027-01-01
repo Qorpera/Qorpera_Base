@@ -71,6 +71,7 @@ export async function runCodingPageCheck(options: {
 	readonly subpath?: string | null;
 	readonly repositoryName: string;
 	readonly operationKey: string;
+	readonly inPassing?: boolean;
 	readonly context: CloudToolContext;
 	readonly pollMs?: number;
 }): Promise<PageCheckReport | null> {
@@ -81,7 +82,8 @@ export async function runCodingPageCheck(options: {
 		const key = createHash("sha256").update(`${options.operationKey}:${options.headSha}`).digest("hex").slice(0, 32);
 		const result = await runStudioCodingCommand({
 			machine: options.machine,
-			key: `page-check:${key}`,
+			// WHY: the database lets a turn end with a studio-inspect step unanswered; one lost look must not cost a thread its round.
+			key: `${options.inPassing ? "studio-inspect:" : ""}page-check:${key}`,
 			command: `${options.folder ? `cd ${shellQuote(options.folder)} && ` : ""}${buildPageCheckCommand(options)}`,
 			timeoutMs: BUDGET_MS + 20_000,
 			maxOutputBytes: 64 * 1024,

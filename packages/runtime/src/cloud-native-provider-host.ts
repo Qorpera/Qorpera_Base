@@ -176,6 +176,7 @@ export interface NativeCloudExecutionDriver {
 	}>;
 	prepareSpare?(identityRoot: string, idleMs: number): void;
 	disposeSpares?(identityRoot: string): Promise<void>;
+	holdsAtStop?(): boolean;
 }
 
 async function pruneToCredentialFiles(
@@ -1485,6 +1486,10 @@ export class NativeProviderHost {
 			interaction_url: state.prompt.interactionUrl ?? null,
 			user_code: state.prompt.userCode ?? null,
 		};
+	}
+
+	holdsAtStop(): boolean {
+		return this.#cloudRuntime?.holdsAtStop?.() === true;
 	}
 
 	async execute(request: NativeCompanyExecutionRequest, signal?: AbortSignal): Promise<JsonValue> {
