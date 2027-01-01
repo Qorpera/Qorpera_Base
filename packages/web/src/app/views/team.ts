@@ -7,6 +7,7 @@ import { preserveFormDrafts } from "../../ui/forms.ts";
 import { t } from "../../ui/preferences.ts";
 import { listSkeleton } from "../../ui/skeleton.ts";
 import type { CompanyController } from "../company.ts";
+import { copyInviteLink, mailFailed } from "./invite-sheet.ts";
 import { renderWorksFor, worksForCount } from "./works-for.ts";
 
 const ROLES: HostedProfileRole[] = ["viewer", "contributor", "admin", "owner"];
@@ -267,13 +268,13 @@ export function renderTeam(
 			options.signal?.removeEventListener("abort", stop);
 		}
 	};
-	const run = async (action: () => Promise<unknown>, message?: string) => {
+	const run = async (action: () => Promise<unknown>, message?: string | (() => string)) => {
 		if (!current()) return;
 		try {
 			await action();
 			if (!current()) return;
 			await company.refreshTeam();
-			if (current()) setFeedback({ message });
+			if (current()) setFeedback({ message: typeof message === "function" ? message() : message });
 		} catch (error) {
 			if (current()) setFeedback({ error: describeError(error) });
 		}
@@ -432,24 +433,34 @@ export function renderTeam(
 						"div",
 						{ class: "settings-copy" },
 						h("strong", null, invitation.email),
-						h(
-							"small",
-							null,
-							invitation.delivery?.status === "failed" ? t("Invited · email failed") : t("Invited"),
-						),
+						h("small", null, mailFailed(invitation) ? t("Invited · email failed") : t("Invited")),
 					),
 					team.capabilities.manageMembers
 						? h(
 								"div",
 								{ class: "person-actions" },
-								invitation.delivery?.status === "failed"
+								mailFailed(invitation)
+									? button(
+											t("Copy link"),
+											() =>
+												void copyInviteLink(invitation.email).then((said) => {
+													if (current()) setFeedback({ message: said });
+												}),
+											{ small: true },
+										)
+									: null,
+								mailFailed(invitation)
 									? button(
 											t("Retry email"),
-											() =>
+											() => {
+												let queued = true;
 												void run(
-													() => api.retryInvitationDelivery(profile.profileId, invitation.id),
-													t("Delivery retry queued."),
-												),
+													async () => {
+														queued = await api.retryInvitationDelivery(profile.profileId, invitation.id);
+													},
+													() => (queued ? t("Delivery retry queued.") : t("The email did not go out.")),
+												);
+											},
 											{ small: true },
 										)
 									: null,
