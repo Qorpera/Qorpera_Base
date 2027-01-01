@@ -342,6 +342,7 @@ export interface ThreadFoundFalse {
 
 export interface ThreadLeaves {
 	readonly conversationId: string | null;
+	readonly began: boolean;
 	readonly resumed: boolean;
 	readonly saved: boolean;
 	readonly left: string;
@@ -702,7 +703,7 @@ export const THREAD_PROMISES = {
 		"What was undone or refused by a member can be brought back with the calls that exist. It waits for a yes again, with a word, and is settled no more; while newer work of the thread waits there, bringing it back is refused.",
 		"While a thread is paused its hand-ins are checked and its strangers wait until it is at work again. When it has ended, what waits for a yes can still get one, what was open is dropped with a word, and its worker is given to the nightly care, in every repository where it ever had a checkout, only when nothing of it waits any more.",
 		"resumes is set while a piece is open, after an answer and after a round that was stopped or cut off; with carries always, in every round that left a conversation. Otherwise it is null, and so it is after a round that left saved false.",
-		"resumesFrom is set whenever resumes is: the number of the last round before this one that asked for its qorpera_thread_turn, in whatever conversation it ran and whether it left or was cut off. So an older conversation is not gone on with after a round that began with an empty head and was cut off.",
+		"resumesFrom is set whenever resumes is: the number of the last round before this one that asked for its qorpera_thread_turn, in whatever conversation it ran and whether it left or was cut off. So an older conversation is not gone on with after a round that began with an empty head and was cut off. A round that left began false changes neither: the next one has the resumes and the resumesFrom that it had.",
 		"Whatever the memory holds, the turn tells it again: handIns holds every hand-in that is not settled and the last ten that are, lately holds the last words of the people who wrote, the thread's own open questions and its last words to other threads, however much was said after them, and sentLetters holds the last letters of this thread, also one that waits for a yes and one whose fate nobody knows.",
 		"memoryKey is 32 random bytes as 64 hex digits, made with the thread and the same in all its rounds. qorpera_thread_turn alone gives it out. No page, no other call, no log and no error text carries it, and nothing that is stored about a run does: no wake, no payload, no snapshot.",
 		"A thread belongs to the member whose plan pays for it, and only that member writes in it. Everybody who may read the company reads. Who may say yes to a hand-in is the rule of its thing, and mayDecide tells it.",
@@ -725,6 +726,7 @@ export const THREAD_PROMISES = {
 		"The parser of qorpera_thread_turn takes memoryKey out of the answer before anything else sees the turn. It goes to the box and nowhere else, least of all into the prompt.",
 		"Every round's prompt, with the memory or without it, says what the thread cares about now, how every hand-in stands, everything in lately and which letters the thread has written, so that nothing depends on the memory being whole.",
 		"qorpera_thread_leaves carries the saved that the box says after close. When close did not come to its end in time, it is false.",
+		"began is false when the round was stopped before Claude started. Nothing of it is in any memory then, and none of its words count as heard.",
 		"The key of a question, of words to another thread and of something found false is made of the round and what is said, not of the call, so that the same thing said again in a round gets its first answer.",
 		"p_heard_to is the highest word Claude has taken in, with every word before it.",
 		"After a stop Claude is interrupted, its memory saved, its process closed, qorpera_thread_leaves called with stopped and the turn submitted, all within stopMs. Nothing is handed in after a stop.",

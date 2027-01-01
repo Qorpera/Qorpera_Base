@@ -102,6 +102,7 @@ describe("a round of a thread", () => {
 			called: null,
 			calledWhy: null,
 			stopped: false,
+			began: true,
 			saved: true,
 			heardTo: 14,
 		});
@@ -431,8 +432,10 @@ describe("a round that does not end by itself", () => {
 		expect(f.claudes).toHaveLength(0);
 		expect(f.database.left).toMatchObject({
 			stopped: true,
+			began: false,
 			saved: false,
 			resumed: false,
+			conversationId: exampleTurn.resumes,
 			heardTo: exampleTurn.heardTo,
 		});
 		expect(f.coding.submission).toMatchObject({ kind: "finish" });
@@ -475,6 +478,30 @@ describe("a round that does not end by itself", () => {
 		expect(f.claudes).toHaveLength(1);
 		expect(exampleTurn.words.length).toBeGreaterThan(0);
 		expect(f.database.left).toMatchObject({ stopped: true, heardTo: exampleTurn.heardTo });
+	});
+
+	it("counts the words of its prompt as heard once Claude has taken them in, if the memory of that was saved", async () => {
+		for (const keeps of [true, false]) {
+			const f = await threadTurnFixture({
+				claude: [
+					async (claude) => {
+						claude.keeps = keeps;
+						claude.takesPrompt();
+						f.database.stop = "paused";
+						await claude.thinks(3_600_000);
+						return "Never said.";
+					},
+				],
+			});
+			expect((await f.run()).error).toBeUndefined();
+			const all = Math.max(...exampleTurn.words.map(({ seq }) => seq));
+			expect(f.database.left).toMatchObject({
+				stopped: true,
+				began: true,
+				saved: keeps,
+				heardTo: keeps ? all : exampleTurn.heardTo,
+			});
+		}
 	});
 
 	it("gives up in time when the database does not answer after a stop", async () => {

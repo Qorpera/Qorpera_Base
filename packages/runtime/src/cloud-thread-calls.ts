@@ -83,7 +83,12 @@ const words = (value: unknown, label: string): ThreadWord[] =>
 
 function parseLeaves(value: unknown): ThreadLeaves {
 	const left = parseRecord(value, "turn.left");
-	if (typeof left.resumed !== "boolean" || typeof left.stopped !== "boolean" || typeof left.saved !== "boolean")
+	if (
+		typeof left.resumed !== "boolean" ||
+		typeof left.began !== "boolean" ||
+		typeof left.stopped !== "boolean" ||
+		typeof left.saved !== "boolean"
+	)
 		throw new WireValueError("turn.left");
 	return {
 		conversationId: maybe(left.conversationId, "turn.left.conversationId", 128),
@@ -93,6 +98,7 @@ function parseLeaves(value: unknown): ThreadLeaves {
 		called: left.called === null ? null : oneOf(left.called, THREAD_GOAL_CALLS, "turn.left.called"),
 		calledWhy: maybe(left.calledWhy, "turn.left.calledWhy", THREAD_LIMITS.calledWhyChars),
 		stopped: left.stopped,
+		began: left.began,
 		saved: left.saved,
 	};
 }
