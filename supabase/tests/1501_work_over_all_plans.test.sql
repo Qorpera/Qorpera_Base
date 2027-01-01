@@ -65,7 +65,7 @@ begin
 		for v_name in select p.oid::regprocedure::text from pg_catalog.pg_proc as p where p.pronamespace = 'public'::regnamespace
 			and p.proname in ('qorpera_plan_fills', 'qorpera_claude_plan_binding', 'qorpera_filled_plans', 'qorpera_filled_company',
 				'qorpera_company_may_choose', 'qorpera_work_waiting_for_place', 'qorpera_check_in_takes_plan', 'qorpera_goes_on_without',
-				'qorpera_plans_out', 'qorpera_link_company_plans') loop
+				'qorpera_plans_out', 'qorpera_link_company_plans', 'qorpera_background_room', 'qorpera_work_that_can_start') loop
 			perform pg_temp.base_assert(not has_function_privilege(v_role, v_name, 'execute'), v_role || ' calls ' || v_name);
 		end loop;
 	end loop;
@@ -123,7 +123,7 @@ end $$;
 rollback to savepoint ap_on;
 
 do $$
-declare v uuid[];
+declare v uuid[]; v_said text;
 begin
 	v := array[pg_temp.fp_company('shop', 'A'), pg_temp.fp_company('shop', 'B'), pg_temp.fp_company('portal', 'C')];
 	perform pg_temp.fp_pass();
@@ -137,8 +137,13 @@ begin
 	update public.qorpera_surface_sessions set state = 'queued', turn_member_initiated = false where id = v[1];
 	perform pg_temp.fp_pass();
 	perform pg_temp.ap_expect('queued two', '3: work that has begun waits for its own plan, though another has a place', v[1]);
+	v_said := public.qorpera_places_note(pg_temp.clp_company());
+	perform pg_temp.base_assert(v_said like '%3 at work now, this check-in not counted, and 1 place is free.%at most 1.%',
+		'3: the Co-Founder hears of the free place, though work waits for the other plan: ' || v_said);
 	perform pg_temp.fp_last_look('31 minutes');
-	perform pg_temp.base_assert(pg_temp.ap_looks_on('one'), '3: and keeps nobody from looking for work for that place');
+	perform pg_temp.base_assert(pg_temp.ap_looks_on('one'), '3: and is woken for it');
+	perform pg_temp.base_assert(pg_temp.fp_says(pg_temp.fp_check_in()) like '%and 1 place is free.%', '3: and told of it then');
+	perform pg_temp.fp_settle();
 	perform pg_temp.fp_last_look('2 minutes');
 	v := v || pg_temp.fp_company('shop', 'E');
 	perform pg_temp.fp_pass();
@@ -188,6 +193,9 @@ begin
 	perform pg_temp.fp_pass();
 	perform pg_temp.ap_expect('running two, running two, queued one', '5: the company takes the other plan', variadic v);
 
+	update public.qorpera_plan_shares set share_percent = 0 where login_id = pg_temp.cis('two')::uuid;
+	perform pg_temp.base_assert(not public.qorpera_plan_fills(pg_temp.clp_company(), pg_temp.cis_dana(), pg_temp.cis('two')::uuid),
+		'5: a share of nothing is no share');
 	delete from public.qorpera_plan_shares where login_id = pg_temp.cis('two')::uuid;
 	perform pg_temp.cis_member(pg_temp.clp_owner(), format('select public.qorpera_set_plan_share(%L, %L, 100)', pg_temp.clp_company(), pg_temp.cwf_one()));
 	insert into public.qorpera_plan_rooms(share_id, hour, places, target, why, resets_at, reckoned_at)
@@ -196,7 +204,7 @@ begin
 	on conflict (share_id, hour) do update set places = 9, why = 'ready', resets_at = excluded.resets_at;
 	perform pg_temp.fp_pass();
 	perform pg_temp.ap_expect('queued one', '5: a plan without a share for this company, and a colleague''s with room, are never taken', v[3]);
-	perform pg_temp.base_assert((select places = 2 and plans = 1 from public.qorpera_filled_company(pg_temp.clp_company(), clock_timestamp()))
+	perform pg_temp.base_assert((select places = 2 and cardinality(logins) = 1 from public.qorpera_filled_company(pg_temp.clp_company(), clock_timestamp()))
 		and not public.qorpera_plan_fills(pg_temp.clp_company(), pg_temp.cis_dana(), pg_temp.cwf_one()), '5: nor counted');
 end $$;
 rollback to savepoint ap_on;
@@ -230,7 +238,7 @@ begin
 		'6: and not twice');
 	perform pg_temp.ap_expect('running one, queued two, queued two', '6: work that had not begun goes on with the other plan, as far as it has places',
 		v[3], v[4], v[5]);
-	perform pg_temp.base_assert((select places = 2 and plans = 1 from public.qorpera_filled_company(pg_temp.clp_company(), clock_timestamp()))
+	perform pg_temp.base_assert((select places = 2 and cardinality(logins) = 1 from public.qorpera_filled_company(pg_temp.clp_company(), clock_timestamp()))
 		and public.qorpera_places_note(pg_temp.clp_company()) like '%The plan that pays for this company has room for 2 agents%', '6: the places shrink');
 	perform pg_temp.base_assert(pg_temp.ap_told() = v_told, '6: and the line stays as it is: ' || pg_temp.ap_told()::text);
 	perform pg_temp.ap_quiet();
@@ -242,7 +250,7 @@ begin
 
 	v_new := pg_temp.cis_sign_in(pg_temp.cis_dana(), 'dana-two@example.test');
 	perform pg_temp.cis_keep('two', v_new::text);
-	perform pg_temp.base_assert(pg_temp.ap_told() = '[]' and (select plans = 2 and places = 4
+	perform pg_temp.base_assert(pg_temp.ap_told() = '[]' and (select cardinality(logins) = 2 and places = 4
 		from public.qorpera_filled_company(pg_temp.clp_company(), clock_timestamp())), '6: a new sign-in brings the plan, its share and its places back');
 	v := v || pg_temp.fp_company('shop', 'F');
 	perform pg_temp.fp_pass();
@@ -263,7 +271,7 @@ begin
 	perform pg_temp.ap_expect('running one, queued two, queued two', '7: a full plan takes no work', variadic v);
 	v_told := pg_temp.ap_told();
 	perform pg_temp.base_assert(v_told = '[]', '7: a plan that is full for a while is no trouble: ' || v_told::text);
-	perform pg_temp.base_assert((select places = 2 and plans = 2 from public.qorpera_filled_company(pg_temp.clp_company(), clock_timestamp())), '7: it counts no places');
+	perform pg_temp.base_assert((select places = 2 and cardinality(logins) = 2 from public.qorpera_filled_company(pg_temp.clp_company(), clock_timestamp())), '7: it counts no places');
 end $$;
 rollback to savepoint ap_on;
 
@@ -296,6 +304,25 @@ begin
 	v := array[pg_temp.fp_company('shop', 'A'), pg_temp.fp_company('shop', 'B'), pg_temp.fp_company('portal', 'C'), pg_temp.fp_company('portal', 'D')];
 	perform pg_temp.fp_pass();
 	perform pg_temp.ap_expect('running two, running two, running one, queued one', '9: the member''s own number of runs at once holds over all plans', variadic v);
+end $$;
+rollback to savepoint ap_on;
+
+do $$
+declare v_rooms jsonb; v_waiting uuid[];
+begin
+	insert into public.qorpera_login_outcomes(login, owner_user_id, refusal, at)
+	values (pg_temp.cis('two')::uuid, pg_temp.cis_dana(), 'organisation_settings', clock_timestamp());
+	v_rooms := pg_temp.cis_member(pg_temp.cis_dana(), format('select public.qorpera_read_plan_rooms(%L)', pg_temp.clp_company())) -> 'plans';
+	perform pg_temp.base_assert((select jsonb_object_agg(item ->> 'loginId', item -> 'fills') = jsonb_build_object(pg_temp.cis('login'), true, pg_temp.cis('two'), false)
+		from jsonb_array_elements(v_rooms) as item) and (select logins = array[pg_temp.cis('login')::uuid]
+		from public.qorpera_filled_company(pg_temp.clp_company(), clock_timestamp())), '9: a plan whose organisation refuses it fills nothing, and Settings does not add it: '
+		|| v_rooms::text);
+	perform pg_temp.base_assert(pg_temp.ap_told() @> '[{"trouble":"refused","refusal":"organisation_settings"}]', '9: and its owner is told: ' || pg_temp.ap_told()::text);
+
+	v_waiting := array[pg_temp.fp_company('shop', 'A'), pg_temp.fp_company('shop', 'B'), pg_temp.fp_company('shop', 'C')];
+	update public.qorpera_surface_automations set next_run_at = clock_timestamp() - interval '1 minute' where key = 'cofounder-pulse';
+	perform pg_temp.base_assert(pg_temp.fp_looks(), '9: a check-in at its own time does not wait behind the work in the queue');
+	perform pg_temp.ap_expect('running one, queued one, queued one', '9: which takes the place that is left', variadic v_waiting);
 end $$;
 rollback to savepoint ap_on;
 

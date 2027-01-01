@@ -16,7 +16,7 @@ returns boolean language sql stable security definer set search_path = '' as $$
 			and pulse.target_surface_slug is null and pulse.enabled and pulse.claude_binding_id is not null
 			and pulse.owner_user_id = p_user_id
 		join public.qorpera_plan_shares_standing(p_login_id) as share on share.profile_id = company.profile_id
-			and share.owner_user_id = p_user_id and share.claude_login_id is not null
+			and share.owner_user_id = p_user_id and share.claude_login_id is not null and share.share_percent > 0
 		where company.profile_id = p_profile_id
 			and (company.all_plans or share.login_id = public.qorpera_binding_plan(pulse.claude_binding_id)))
 $$;
@@ -25,25 +25,28 @@ create function public.qorpera_claude_plan_binding(p_profile_id uuid, p_user_id 
 returns uuid language sql stable security definer set search_path = '' as $$
 	select binding.id from public.qorpera_claude_login_links as link
 	join public.qorpera_provider_connections as connection on connection.id = link.connection_id and connection.status = 'active'
+	join public.qorpera_provider_connection_versions as login_version on login_version.connection_id = connection.id
+		and login_version.authorization_state = 'active' and login_version.allow_autonomous
+		and not exists (select 1 from public.qorpera_provider_connection_versions as newer
+			where newer.connection_id = connection.id and newer.version > login_version.version)
 	join public.qorpera_execution_sponsor_versions as sponsor on sponsor.provider_connection_id = connection.id
+		and sponsor.provider_connection_version = login_version.version
+		and sponsor.sponsor_kind = 'member_connection' and sponsor.allow_autonomous
 	join public.qorpera_execution_sponsor_bindings as binding on binding.id = sponsor.binding_id
 		and binding.profile_id = p_profile_id and binding.created_by_user_id = p_user_id and binding.status = 'active'
-	where link.profile_id = p_profile_id and link.login_id = p_login_id and link.owner_user_id = p_user_id
+	where link.profile_id = p_profile_id and link.login_id = p_login_id
+		and public.qorpera_claude_payer_stands(connection.id, p_profile_id, p_user_id)
+		and not exists (select 1 from public.qorpera_execution_sponsor_versions as newer
+			where newer.binding_id = binding.id and newer.version > sponsor.version)
 	order by sponsor.created_at, binding.id limit 1
 $$;
 
 create function public.qorpera_filled_plans(p_profile_id uuid, p_at timestamptz, p_without_check_in uuid default null)
-returns table (login_id uuid, binding_id uuid, resets_at timestamptz, places integer, used integer, free integer)
+returns table (login_id uuid, binding_id uuid, resets_at timestamptz, places integer, used integer, looking integer, free integer)
 language sql stable security definer set search_path = '' as $$
 	select plan.login_id, plan.binding_id,
 		case when room.resets_at > p_at then room.resets_at else room.resets_at + interval '7 days' end,
-		counted.places, counted.used, greatest(0, counted.places - counted.used - (select count(*)::integer
-			from public.qorpera_surface_automations as looking
-			where looking.profile_id = p_profile_id and looking.target_surface_slug is null and looking.enabled
-				and looking.id is distinct from p_without_check_in and looking.last_run_at > p_at - interval '1 minute'
-				and public.qorpera_binding_plan(looking.claude_binding_id) = plan.login_id
-				and not exists (select 1 from public.qorpera_wake_occurrences as wake
-					where wake.routine_id = looking.routine_id and wake.scheduled_for >= looking.last_run_at)))
+		counted.places, counted.used, counted.looking, greatest(0, counted.places - counted.used - counted.looking)
 	from (
 		select share.id as share_id, share.login_id, company.all_plans, case when company.all_plans
 			then public.qorpera_claude_plan_binding(p_profile_id, share.owner_user_id, share.login_id) else pulse.claude_binding_id end as binding_id
@@ -59,26 +62,44 @@ language sql stable security definer set search_path = '' as $$
 	cross join lateral (select case when plan.all_plans then public.qorpera_claude_binding_state(p_profile_id, plan.binding_id)
 		->> 'state' end as state offset 0) as paid
 	cross join lateral (select case when paid.state = 'used_up' then 0 else room.places end as places,
-		public.qorpera_places_used(p_profile_id, plan.login_id, p_at) as used offset 0) as counted
+		public.qorpera_places_used(p_profile_id, plan.login_id, p_at) as used,
+		(select count(*)::integer from public.qorpera_surface_automations as looking
+			where looking.profile_id = p_profile_id and looking.target_surface_slug is null and looking.enabled
+				and looking.id is distinct from p_without_check_in and looking.last_run_at > p_at - interval '1 minute'
+				and public.qorpera_binding_plan(looking.claude_binding_id) = plan.login_id
+				and not exists (select 1 from public.qorpera_wake_occurrences as wake
+					where wake.routine_id = looking.routine_id and wake.scheduled_for >= looking.last_run_at)) as looking offset 0) as counted
 	where room.places is not null and (not plan.all_plans
 		or (paid.state in ('ok', 'used_up') and not public.qorpera_login_refused(plan.login_id)))
 $$;
 
+create function public.qorpera_background_room(p_owner_user_id uuid, p_at timestamptz)
+returns integer language sql stable security definer set search_path = '' as $$
+	select greatest(0, public.qorpera_claude_background_cap(p_owner_user_id) - greatest(
+		public.qorpera_claude_worker_active_count(p_owner_user_id),
+		(select coalesce(sum(public.qorpera_places_used(share.profile_id, share.login_id, p_at)), 0)::integer
+			from public.qorpera_plan_shares as share
+			join public.qorpera_fill_places_companies as company on company.profile_id = share.profile_id and company.all_plans
+			where share.owner_user_id = p_owner_user_id and share.claude_login_id is not null)))
+$$;
+
 drop function public.qorpera_filled_company(uuid, timestamptz);
 create function public.qorpera_filled_company(p_profile_id uuid, p_at timestamptz, p_without_check_in uuid default null)
-returns table (automation_id uuid, owner_user_id uuid, all_plans boolean, plans integer, places integer, used integer, free integer,
-	finished_limit integer, last_look_at timestamptz)
+returns table (automation_id uuid, owner_user_id uuid, all_plans boolean, places integer, used integer, free integer,
+	finished_limit integer, last_look_at timestamptz, logins uuid[], bindings uuid[], open integer[])
 language sql stable security definer set search_path = '' as $$
-	select pulse.id, pulse.owner_user_id, company.all_plans, total.plans, total.places, total.used,
-		case when company.all_plans then greatest(0, least(total.free, public.qorpera_claude_background_cap(pulse.owner_user_id)
-			- greatest(total.used, public.qorpera_claude_worker_active_count(pulse.owner_user_id)))) else total.free end,
-		company.finished_limit, pulse.last_run_at
+	select pulse.id, pulse.owner_user_id, company.all_plans, total.places, total.used,
+		case when company.all_plans then least(total.free, greatest(0, public.qorpera_background_room(pulse.owner_user_id, p_at) - total.looking))
+			else total.free end,
+		company.finished_limit, pulse.last_run_at, total.logins, total.bindings, total.open
 	from public.qorpera_fill_places_companies as company
 	join public.qorpera_surface_automations as pulse on pulse.profile_id = company.profile_id and pulse.key = 'cofounder-pulse'
-	cross join lateral (select count(*)::integer as plans, sum(plan.places)::integer as places, sum(plan.used)::integer as used,
-			sum(plan.free)::integer as free
+	cross join lateral (select sum(plan.places)::integer as places, sum(plan.used)::integer as used, sum(plan.looking)::integer as looking,
+			sum(plan.free)::integer as free, array_agg(plan.login_id order by plan.resets_at, plan.login_id) as logins,
+			array_agg(plan.binding_id order by plan.resets_at, plan.login_id) as bindings,
+			array_agg(plan.free order by plan.resets_at, plan.login_id) as open
 		from public.qorpera_filled_plans(p_profile_id, p_at, p_without_check_in) as plan) as total
-	where company.profile_id = p_profile_id and total.plans > 0
+	where company.profile_id = p_profile_id and total.logins is not null
 $$;
 
 create function public.qorpera_company_may_choose(p_profile_id uuid, p_binding_id uuid)
@@ -92,7 +113,7 @@ returns boolean language sql stable security definer set search_path = '' as $$
 $$;
 
 drop function public.qorpera_work_waiting_for_place(uuid, uuid, integer, timestamptz);
-create function public.qorpera_work_waiting_for_place(p_profile_id uuid, p_finished_limit integer, p_at timestamptz)
+create function public.qorpera_work_waiting_for_place(p_profile_id uuid, p_finished_limit integer, p_at timestamptz, p_logins uuid[])
 returns table (session_id uuid, area_full boolean, may_start boolean, stays_on uuid, place_in_line bigint)
 language sql stable security definer set search_path = '' as $$
 	select session.id, session.worker_id is null
@@ -104,8 +125,17 @@ language sql stable security definer set search_path = '' as $$
 	where session.profile_id = p_profile_id and session.state = 'queued' and session.claude_binding_id is not null
 		and public.qorpera_company_may_choose(p_profile_id, session.claude_binding_id)
 		and public.qorpera_company_started_turn(session)
-		and (session.worker_id is null or exists (select 1 from public.qorpera_filled_plans(p_profile_id, p_at) as plan
-			where plan.login_id = public.qorpera_binding_plan(session.claude_binding_id)))
+		and (session.worker_id is null or public.qorpera_binding_plan(session.claude_binding_id) = any (p_logins))
+$$;
+
+create function public.qorpera_work_that_can_start(p_profile_id uuid, p_finished_limit integer, p_at timestamptz, p_logins uuid[], p_open integer[])
+returns integer language sql stable security definer set search_path = '' as $$
+	with waiting as materialized (
+		select work.stays_on from public.qorpera_work_waiting_for_place(p_profile_id, p_finished_limit, p_at, p_logins) as work where not work.area_full
+	)
+	select ((select count(*) from waiting where waiting.stays_on is null)
+		+ coalesce((select sum(least(plan.open, (select count(*) from waiting where waiting.stays_on = plan.login_id)))
+			from unnest(p_logins, p_open) as plan(login_id, open)), 0))::integer
 $$;
 
 create function public.qorpera_link_company_plans(p_profile_id uuid)
@@ -175,11 +205,7 @@ begin
 		end if;
 		select company.* into v_company from public.qorpera_filled_company(v_profile, p_at) as company;
 		continue when v_company.automation_id is null
-			or v_company.free - (select count(*)
-				from public.qorpera_work_waiting_for_place(v_profile, v_company.finished_limit, p_at) as waiting
-				where not waiting.area_full and (not v_all_plans or waiting.stays_on is null or exists (
-					select 1 from public.qorpera_filled_plans(v_profile, p_at) as plan
-					where plan.login_id = waiting.stays_on and plan.free > 0))) < 1;
+			or v_company.free - public.qorpera_work_that_can_start(v_profile, v_company.finished_limit, p_at, v_company.logins, v_company.open) < 1;
 		select pace.* into v_pace from public.qorpera_fill_places_pace(v_profile) as pace;
 		continue when p_at < greatest(coalesce(v_company.last_look_at, '-infinity') + v_pace.look_wait, v_pace.retry_from)
 			or public.qorpera_surface_company_paused(v_profile) or public.qorpera_company_at_zero(v_profile, p_at)
@@ -225,10 +251,10 @@ declare
 	v_company record;
 	v_pace record;
 	v_left integer;
-	v_login uuid;
-	v_binding uuid;
+	v_open integer[];
+	v_plan integer;
 	v_work record;
-	v_given uuid[];
+	v_owners uuid[] := '{}';
 	v_held uuid[] := '{}';
 begin
 	for v_profile in select company.profile_id from public.qorpera_fill_places_companies as company order by company.profile_id loop
@@ -238,36 +264,36 @@ begin
 		select pace.* into v_pace from public.qorpera_fill_places_pace(v_profile) as pace;
 		v_left := case when not v_mine or p_at < v_pace.retry_from then 0
 			else least(v_company.free, case when v_pace.failures > 1 then 1 end) end;
-		v_given := '{}';
-		for v_work in select waiting.* from public.qorpera_work_waiting_for_place(v_profile, v_company.finished_limit, p_at) as waiting
+		if v_company.all_plans and v_company.owner_user_id = any (v_owners) then
+			v_left := least(v_left, public.qorpera_background_room(v_company.owner_user_id, p_at)
+				- cardinality(array_positions(v_owners, v_company.owner_user_id))); end if;
+		v_open := v_company.open;
+		for v_work in select waiting.* from public.qorpera_work_waiting_for_place(v_profile, v_company.finished_limit, p_at, v_company.logins) as waiting
 			order by waiting.place_in_line loop
-			v_login := null;
+			v_plan := null;
 			if v_left > 0 and not v_work.area_full and v_work.may_start then
-				select plan.login_id, plan.binding_id into v_login, v_binding from public.qorpera_filled_plans(v_profile, p_at) as plan
-				where plan.free > cardinality(array_positions(v_given, plan.login_id)) and plan.login_id = coalesce(v_work.stays_on, plan.login_id)
-				order by plan.resets_at, plan.login_id limit 1;
-				if v_login is not null then
-					perform 1 from public.qorpera_surface_sessions as session where session.id = v_work.session_id and session.state = 'queued'
-					for update skip locked;
-					if not found then v_login := null; end if;
-				end if;
+				select plan.place into v_plan from unnest(v_company.logins, v_open) with ordinality as plan(login_id, open, place)
+				where plan.open > 0 and plan.login_id = coalesce(v_work.stays_on, plan.login_id) order by plan.place limit 1;
 			end if;
-			if v_login is null then
+			if v_plan is not null and v_company.all_plans and v_work.stays_on is null then
+				begin
+					perform 1 from public.qorpera_surface_sessions as session
+					where session.id = v_work.session_id and session.state = 'queued' for update skip locked;
+					if not found then v_plan := null; end if;
+					update public.qorpera_surface_sessions set claude_binding_id = v_company.bindings[v_plan]
+					where v_plan is not null and id = v_work.session_id and claude_binding_id <> v_company.bindings[v_plan];
+				exception when others then
+					raise warning 'Session % waits, its plan could not be chosen: % (%)', v_work.session_id, sqlerrm, sqlstate;
+					v_plan := null;
+				end;
+			end if;
+			if v_plan is null then
 				v_held := v_held || v_work.session_id;
 				continue;
 			end if;
-			if v_work.stays_on is null and v_company.all_plans then
-				begin
-					update public.qorpera_surface_sessions set claude_binding_id = v_binding
-					where id = v_work.session_id and claude_binding_id <> v_binding;
-				exception when others then
-					raise warning 'Session % waits, its plan could not be chosen: % (%)', v_work.session_id, sqlerrm, sqlstate;
-					v_held := v_held || v_work.session_id;
-					continue;
-				end;
-			end if;
-			v_given := v_given || v_login;
+			v_open[v_plan] := v_open[v_plan] - 1;
 			v_left := v_left - 1;
+			v_owners := v_owners || v_company.owner_user_id;
 		end loop;
 	end loop;
 	return v_held;
@@ -313,8 +339,10 @@ end $$;
 create or replace function public.qorpera_places_note(p_profile_id uuid)
 returns text language sql stable security definer set search_path = '' as $$
 	with company as (
-		select filled.*, greatest(0, filled.free - (select count(*) from public.qorpera_work_waiting_for_place(
-			p_profile_id, filled.finished_limit, clock_timestamp()) as waiting where not waiting.area_full)) as left_over
+		select filled.*, cardinality(filled.logins) as plans,
+			greatest(0, case when filled.all_plans then filled.free else filled.places - filled.used end
+				- public.qorpera_work_that_can_start(p_profile_id, filled.finished_limit, clock_timestamp(), filled.logins,
+					case when filled.all_plans then filled.open else array[greatest(0, filled.places - filled.used)] end)) as left_over
 		from public.qorpera_filled_company(p_profile_id, clock_timestamp(), (select pulse.id from public.qorpera_surface_automations as pulse
 			where pulse.profile_id = p_profile_id and pulse.key = 'cofounder-pulse')) as filled
 	), areas as (
@@ -425,7 +453,9 @@ $$;
 
 revoke all on function public.qorpera_plan_fills(uuid, uuid, uuid), public.qorpera_claude_plan_binding(uuid, uuid, uuid),
 	public.qorpera_filled_plans(uuid, timestamptz, uuid), public.qorpera_filled_company(uuid, timestamptz, uuid),
-	public.qorpera_company_may_choose(uuid, uuid), public.qorpera_work_waiting_for_place(uuid, integer, timestamptz),
+	public.qorpera_background_room(uuid, timestamptz), public.qorpera_company_may_choose(uuid, uuid),
+	public.qorpera_work_waiting_for_place(uuid, integer, timestamptz, uuid[]),
+	public.qorpera_work_that_can_start(uuid, integer, timestamptz, uuid[], integer[]),
 	public.qorpera_link_company_plans(uuid), public.qorpera_check_in_takes_plan(uuid, timestamptz), public.qorpera_goes_on_without(uuid, uuid), public.qorpera_plans_out(uuid)
 	from public, anon, authenticated, service_role, qorpera_secret_broker;
 
@@ -439,7 +469,8 @@ declare
 		array['public.qorpera_read_plan_rooms(uuid)',
 			E'''early'', coalesce(share.early, false), ''byDay'', coalesce(share.by_day, false),\n',
 			E'''early'', coalesce(share.early, false), ''byDay'', coalesce(share.by_day, false),\n'
-			|| E'\t\t\t\t''fills'', public.qorpera_plan_fills(p_profile_id, v_user, login.login_id),\n'],
+			|| E'\t\t\t\t''fills'', public.qorpera_plan_fills(p_profile_id, v_user, login.login_id) and not (public.qorpera_login_refused(login.login_id)\n'
+			|| E'\t\t\t\t\tand exists (select 1 from public.qorpera_fill_places_companies as company where company.profile_id = p_profile_id and company.all_plans)),\n'],
 		array['public.qorpera_login_troubles(uuid)',
 			E'\t\tcontinue when trouble is null;\n\t\tstopped := v_waits',
 			E'\t\tcontinue when trouble is null or (v_row.target_surface_slug is null and v_row.claude_binding_id is not null\n'

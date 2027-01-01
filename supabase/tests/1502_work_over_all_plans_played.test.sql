@@ -1,6 +1,7 @@
 -- @fixture 1479_fill_places_played.test.sql until "create function pg_temp.fp_works("
 
-create temporary table ap_plans(name text primary key, login uuid, resets_at timestamptz, gone_at timestamptz);
+alter table public.qorpera_surface_sessions drop constraint qorpera_surface_sessions_worker_id_fkey;
+create temporary table ap_plans(name text primary key, login uuid, resets_at timestamptz, gone_at timestamptz, spent_at timestamptz);
 create temporary table ap_companies(name text primary key, id uuid, surface uuid, works_from timestamptz default '-infinity');
 create temporary table ap_going(run uuid primary key, company uuid, session uuid, login uuid, ends_at timestamptz, free integer);
 create temporary table ap_seen(at timestamptz, company uuid, login uuid, resets_at timestamptz, places integer, used integer, free integer);
@@ -36,10 +37,11 @@ $$;
 create function pg_temp.ap_reads(p_at timestamptz) returns void language plpgsql as $$
 declare v_plan record;
 begin
-	for v_plan in select plan.login, plan.resets_at + (floor(extract(epoch from p_at - plan.resets_at) / 604800) + 1) * interval '7 days' as resets_at
+	for v_plan in select plan.login, p_at >= plan.spent_at and p_at < plan.resets_at as spent, plan.resets_at + (floor(extract(epoch from p_at - plan.resets_at) / 604800) + 1) * interval '7 days' as resets_at
 		from pg_temp.ap_plans as plan where plan.gone_at is null or plan.gone_at > p_at loop
 		perform public.qorpera_keep_plan_reading(v_plan.login, null, 'week', 'Weekly',
-			floor(least(100, pg_temp.ap_used(v_plan.login, v_plan.resets_at - interval '7 days', p_at))), v_plan.resets_at, p_at);
+			case when v_plan.spent then 100 else floor(least(100, pg_temp.ap_used(v_plan.login, v_plan.resets_at - interval '7 days', p_at))) end,
+			v_plan.resets_at, p_at);
 	end loop;
 end $$;
 
@@ -47,7 +49,7 @@ create function pg_temp.ap_play(p_from timestamptz, p_to timestamptz, p_scarce_u
 language plpgsql as $$
 declare
 	v_t timestamptz := p_from; v_hour timestamptz := '-infinity'; v_going pg_temp.ap_going; v_claimed jsonb; v_id uuid; v_item record; v_n integer := 0;
-	v_minutes constant integer[] := array[200, 400, 600, 300, 500]; v_free integer; v_started uuid[]; v_session public.qorpera_surface_sessions;
+	v_minutes constant integer[] := array[200, 400, 600, 300, 500]; v_free integer; v_started uuid[]; v_session public.qorpera_surface_sessions; v_ends integer := 0;
 begin
 	perform pg_temp.play(p_from - interval '72 hours');
 	perform pg_temp.ap_works(pg_temp.clp_company(), plan.login, p_from - interval '72 hours', p_from) from pg_temp.ap_plans as plan;
@@ -66,6 +68,12 @@ begin
 			if v_going.session is not null then
 				perform public.qorpera_surface_complete_session_turn(v_going.session, 'needs_input', 'Over.', null, null, null,
 					(pg_temp.cis_session(v_going.session)).lease_token);
+				v_ends := v_ends + 1;
+				if v_ends % 2 = 0 and (pg_temp.cis_session(v_going.session)).worker_id is null then
+					set local session_replication_role = replica;
+					update public.qorpera_surface_sessions set state = 'queued', turn_member_initiated = false, worker_id = v_going.run where id = v_going.session;
+					set local session_replication_role = origin;
+				end if;
 				continue;
 			end if;
 			v_free := case when v_t < (select works_from from pg_temp.ap_companies where id = v_going.company) then 0
@@ -115,9 +123,11 @@ begin
 		select string_agg(company.name || ' on ' || plan.name, ', ') as plans into v_item from pg_temp.ap_seen as open
 		join pg_temp.ap_companies as company on company.id = open.company join pg_temp.ap_plans as plan on plan.login = open.login
 		where open.at = v_t and open.free > 0 and (select filled.free from public.qorpera_filled_company(company.id, v_t) as filled) > 0
-			and (exists (select 1 from public.qorpera_surface_sessions as waiting where waiting.profile_id = company.id and waiting.state = 'queued')
+			and (exists (select 1 from public.qorpera_surface_sessions as waiting where waiting.profile_id = company.id and waiting.state = 'queued'
+					and (waiting.worker_id is null or public.qorpera_binding_plan(waiting.claude_binding_id) = open.login))
 				or exists (select 1 from pg_temp.ap_going as begun join pg_temp.ap_seen as later on later.at = v_t and later.company = company.id
-					and later.login = begun.login where begun.session = any (v_started) and begun.company = company.id and later.resets_at > open.resets_at));
+					and later.login = begun.login where begun.session = any (v_started) and begun.company = company.id and later.resets_at > open.resets_at
+						and (pg_temp.cis_session(begun.session)).worker_id is null));
 		perform pg_temp.base_assert(v_item.plans is null, v_t || ': work waits, or begins on a later plan, beside a free place: ' || v_item.plans);
 		v_t := least(v_hour + interval '1 hour', (select min(ends_at) from pg_temp.ap_going), (select min(due.at) from (
 			select filled.last_look_at + pace.look_wait as at from pg_temp.ap_companies as company
@@ -142,7 +152,8 @@ create function pg_temp.ap_report(p_what text) returns text language sql as $$
 	select p_what || ': ' || (select string_agg(format('%s on %s %s%% by %s', company.name, plan.name, pg_temp.ap_share(company.name, plan.name, turn.at),
 				to_char(turn.at, 'DD HH24:MI')), ', ' order by company.name, plan.name, turn.at)
 			from pg_temp.ap_companies as company, pg_temp.ap_plans as plan, lateral (values (plan.resets_at), (plan.resets_at + interval '7 days')) as turn(at))
-		|| ', at work at once from day 1 to day 6: ' || round(pg_temp.ap_hours(pg_temp.ap_day(1), pg_temp.ap_day(6)) / 120, 2) || ', looks ' || (select count(*) from public.qorpera_fill_places_log where kind = 'look')
+		|| ', at work at once from day 1 to day 6: ' || round(pg_temp.ap_hours(pg_temp.ap_day(1), pg_temp.ap_day(6)) / 120, 2)
+		|| ', from day 2 to day 5: ' || round(pg_temp.ap_hours(pg_temp.ap_day(2), pg_temp.ap_day(5)) / 72, 2) || ', looks ' || (select count(*) from public.qorpera_fill_places_log where kind = 'look')
 		|| ', places by day ' || (select string_agg(day.said, '; ' order by day.day) from (select floor(extract(epoch from seen.at - pg_temp.ap_day(0)) / 86400) as day,
 			min(seen.places) || ' to ' || max(seen.places) as said from (select at, sum(places) as places from pg_temp.ap_seen group by at) as seen group by 1) as day)
 $$;
@@ -193,7 +204,36 @@ begin
 	insert into public.qorpera_fill_places_companies(profile_id, all_plans) values (v_id, true);
 	insert into pg_temp.ap_companies values ('second', v_id, v_surface, pg_temp.ap_day(3));
 end $$;
+create function pg_temp.ap_running() returns text language sql as $$
+	select string_agg(company.name || ' ' || (select count(*) from public.qorpera_surface_sessions as session
+		where session.profile_id = company.id and session.state = 'running'), ', ' order by company.name) from pg_temp.ap_companies as company
+$$;
 savepoint ap_tools;
+
+do $$
+declare v_company record;
+begin
+	insert into pg_temp.ap_plans values ('two', pg_temp.cis('two')::uuid, pg_temp.ap_day(1), null);
+	perform pg_temp.ap_second_company();
+	perform pg_temp.ap_second_plan(50);
+	insert into public.qorpera_plan_rooms(share_id, hour, places, target, why, resets_at, reckoned_at)
+	select id, date_trunc('hour', pg_temp.played()), 5, 5, 'ready', pg_temp.played() + interval '3 days', pg_temp.played() from public.qorpera_plan_shares;
+	update public.qorpera_surface_automations set last_run_at = pg_temp.played() - interval '2 minutes', next_run_at = pg_temp.played() + interval '1 day'
+	where key = 'cofounder-pulse';
+	for v_company in select company.*, pulse.claude_binding_id from pg_temp.ap_companies as company
+		join public.qorpera_surface_automations as pulse on pulse.profile_id = company.id and pulse.key = 'cofounder-pulse' loop
+		perform public.qorpera_service_start_surface_session(v_company.id, v_company.surface, 'Piece ' || n, 'Piece ' || n,
+			p_claude_binding_id => v_company.claude_binding_id, p_claude_model => 'claude-opus-5-6', p_claude_effort => 'high') from generate_series(1, 9) as n;
+	end loop;
+	perform pg_temp.base_claims('service_role');
+	perform public.qorpera_surface_claim_pending_jobs_for_lane(64, 'sessions');
+	perform pg_temp.base_assert((select count(*) from public.qorpera_surface_sessions where state = 'running') = 12,
+		'one owner: twelve in the background over both companies, in one pass: ' || pg_temp.ap_running());
+	perform public.qorpera_surface_claim_pending_jobs_for_lane(64, 'sessions');
+	perform pg_temp.base_assert((select count(*) from public.qorpera_surface_sessions where state = 'running') = 12,
+		'one owner: and in the next, before any of them has begun: ' || pg_temp.ap_running());
+end $$;
+rollback to savepoint ap_tools;
 
 do $$
 begin
@@ -232,6 +272,18 @@ begin
 		'gone: nothing is left in the queue');
 	perform pg_temp.ap_holds((select bool_and(stopped = false and trouble = 'signed_out' and login = pg_temp.cis('two')::uuid) and count(*) = 1
 		from public.qorpera_login_troubles(pg_temp.cis_dana())), 'gone: and its owner is told');
+end $$;
+rollback to savepoint ap_tools;
+
+do $$
+begin
+	insert into pg_temp.ap_plans values ('two', pg_temp.cis('two')::uuid, pg_temp.ap_day(5), null, pg_temp.ap_day(1.5));
+	perform pg_temp.ap_second_plan(100);
+	perform pg_temp.ap_play(pg_temp.ap_day(0), pg_temp.ap_day(5));
+	perform pg_temp.ap_holds((select count(*) > 2 from public.qorpera_surface_sessions where state = 'queued' and worker_id is not null),
+		'spent: work that had begun waits for its plan');
+	perform pg_temp.ap_holds(pg_temp.ap_hours(pg_temp.ap_day(2), pg_temp.ap_day(5)) / 72 > 2.7,
+		'spent: and the other plan is as busy as ever meanwhile');
 end $$;
 rollback to savepoint ap_tools;
 
