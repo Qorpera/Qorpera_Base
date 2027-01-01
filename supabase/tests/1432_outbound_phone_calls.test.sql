@@ -28,6 +28,10 @@ values
 	('14320000-0000-4000-8000-000000000301', '14320000-0000-4000-8000-000000000101', '14320000-0000-4000-8000-000000000201', 'Ops thread', 'open', '14320000-0000-4000-8000-00000000000a', 'company', null),
 	('14320000-0000-4000-8000-000000000302', '14320000-0000-4000-8000-000000000101', '14320000-0000-4000-8000-000000000201', 'Private thread', 'open', '14320000-0000-4000-8000-00000000000a', 'member_private', '14320000-0000-4000-8000-00000000000a');
 
+create schema if not exists vault;
+create table if not exists vault.decrypted_secrets(name text, decrypted_secret text);
+insert into vault.decrypted_secrets(name, decrypted_secret) values ('qorpera_phone_call_dispatch_key', 'made-up');
+
 create function pg_temp.pc_assert(p_ok boolean, p_what text) returns void language plpgsql as $$
 begin
 	if p_ok is not true then
@@ -86,6 +90,7 @@ begin
 	raise exception 'outbound phone calls: not refused: %', p_what;
 end $$;
 
+savepoint calls_begin;
 do $$
 declare
 	v_settings jsonb;

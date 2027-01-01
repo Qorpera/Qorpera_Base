@@ -118,8 +118,8 @@ The worker has no dry run of its own: its first call already removes. Run `gc/ar
    statement 5 has not gone down.
 7. **Catch up:** call it by hand a few more times, a minute apart, or schedule it at once:
    - check the Vault names (names only): `select name from vault.secrets where name in ('qorpera_project_url',
-     'qorpera_artifact_gc_worker_key');`. `qorpera_project_url` may exist already (other schedules use it); if not,
-     `select vault.create_secret('https://<ref>.supabase.co', 'qorpera_project_url');`;
+     'qorpera_artifact_gc_worker_key');`. `qorpera_project_url` is one value for every schedule and exists on the
+     platform's own servers; `supabase/INVITATION-EMAIL.md` ("What to set, in this order") says which it is;
    - schedule `qorpera-artifact-gc-worker` every five minutes with the `cron.schedule` in `supabase/ARTIFACT-GC.md`
      (its `timeout_milliseconds` keeps pg_net waiting for the answer, which 1.4 reads).
    With one purged company a run, catching up takes about as many runs as dry-run statement 2 counted.

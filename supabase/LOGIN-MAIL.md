@@ -39,8 +39,15 @@ line with `false` stops it, also for a mail that was to be tried again.
 - `qorpera-login-mails` (pg_cron, every ten minutes) calls `login-mail` when a mail is due at that moment, with the
   Vault secrets the invitation mail uses (`qorpera_project_url`, `qorpera_invitation_worker_key`). Nothing is queued: a
   row is made when `login-mail` takes the mail, so a function that is down leaves none.
-- The function needs `RESEND_API_KEY`, `QORPERA_INVITE_FROM` and `QORPERA_APP_URL`. Deploy it with JWT verification
-  disabled, as `config.toml` says. It takes only the platform's secret key.
+- Before the switch, in this order: the function's settings `RESEND_API_KEY`, `QORPERA_INVITE_FROM` and `QORPERA_APP_URL`,
+  on the platform's own servers after their names are on the host's list; the function `login-mail`, with JWT verification
+  disabled, as `config.toml` says; the Vault entry `qorpera_project_url`; the look at the database's container that
+  `INVITATION-EMAIL.md` describes (its `/etc/resolv.conf` has no `search` or `domain` line, its hostname has no dot, and the
+  gateway's name leads to the gateway's container); and last the Vault entry `qorpera_invitation_worker_key`. The address
+  and the key are the invitation mail's, and `INVITATION-EMAIL.md` says which addresses are taken. The key also starts the
+  invitation mails. `login-mail` takes only the platform's secret key.
+- When a mail is due and cannot be handed over, `qorpera_platform_mails` says why (`INVITATION-EMAIL.md`), with one warning
+  in the database's log for each new trouble.
 - `login-mail` takes ten mails at most and looks for eight seconds at most, at the owners in a new order each time, so
   that a long list is reached over several ticks. A mail it had no time to send is tried again as one that was refused.
 - A mail is tried again under the same idempotency key every ten minutes for an hour at most, while its trouble stands.

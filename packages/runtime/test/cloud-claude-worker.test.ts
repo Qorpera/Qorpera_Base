@@ -724,13 +724,14 @@ describe("a Claude Code worker's run", () => {
 	});
 
 	it("lets no Claude Code box of a run, nor any reviewer beside it, reach the renewal host: only the vault renews", async () => {
+		const SIGN_IN_HOSTS = /NATIVE_CLAUDE_(?:SIGN_IN|RENEWAL)_EGRESS_HOSTS/;
 		expect(NATIVE_CLAUDE_CODE_EGRESS_HOSTS).toEqual(["api.anthropic.com"]);
 		const source = join(dirname(fileURLToPath(import.meta.url)), "..", "src");
 		const boxes = (await readdir(source)).filter((name) => name.startsWith("cloud-claude-") && name.endsWith(".ts"));
 		expect(boxes).toContain("cloud-claude-box.ts");
 		for (const name of boxes) {
 			const text = await readFile(join(source, name), "utf8");
-			expect({ name, signInHosts: text.includes("NATIVE_CLAUDE_SIGN_IN_EGRESS_HOSTS") }).toEqual({
+			expect({ name, signInHosts: SIGN_IN_HOSTS.test(text) }).toEqual({
 				name,
 				signInHosts: false,
 			});
@@ -739,13 +740,16 @@ describe("a Claude Code worker's run", () => {
 			"hosts: NATIVE_CLAUDE_CODE_EGRESS_HOSTS,",
 		);
 		const named: string[] = [];
+		const renewers: string[] = [];
 		const launchers: string[] = [];
 		for (const name of (await readdir(source)).filter((file) => file.endsWith(".ts")).sort()) {
 			const text = await readFile(join(source, name), "utf8");
-			if (text.includes("NATIVE_CLAUDE_SIGN_IN_EGRESS_HOSTS")) named.push(name);
+			if (SIGN_IN_HOSTS.test(text)) named.push(name);
+			if (/"renewal", deadline\)|claudeRead: "renewal"/.test(text)) renewers.push(name);
 			if (text.includes("launchIsolatedNativeProcess(")) launchers.push(name);
 		}
 		expect(named).toEqual(["cloud-native-egress.ts", "cloud-native-isolation.ts"]);
+		expect(renewers).toEqual(["cloud-claude-login-reader.ts"]);
 		expect(launchers).toEqual([
 			"cloud-claude-login-reader.ts",
 			"cloud-codex-tool-session.ts",

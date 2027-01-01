@@ -18,6 +18,7 @@ export function cloudControlRefusalCode(code: string): boolean {
 		code === "42501" ||
 		code === "55000" ||
 		code === "0A000" ||
+		code === "54000" ||
 		code === "P0001" ||
 		code.startsWith("22") ||
 		/^QRC[0-9]{2}$/.test(code)

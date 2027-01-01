@@ -2098,6 +2098,7 @@ interface DaemonCtl {
 }
 
 const WAIT_STEPS = [20, 40, 80, 150, 250] as const;
+const END_PAUSES = [25, 50, 100, 200, 350, 550, 750, 0] as const;
 
 async function runOp(
 	op: string,
@@ -2201,10 +2202,13 @@ export async function runMachineGuestDaemon(
 	let tail: Promise<unknown> = Promise.resolve();
 	const ws = new Map<string, Set<() => void>>();
 	const wd = new Set<string>();
+	const ended = new Set<string>();
+	let stops: Promise<unknown> = Promise.resolve();
 	let off = 0;
 	let fsw: FSWatcher | undefined;
 	let tm: NodeJS.Timeout | undefined;
 	let rd = false;
+	let again = false;
 	let closed = false;
 
 	const emitEnd = (commandId: string, state: string, exitCode: number | null) =>
@@ -2216,15 +2220,16 @@ export async function runMachineGuestDaemon(
 			data: { state, exitCode },
 		});
 
-	const checkEnd = async (id: string, n: number): Promise<void> => {
-		for (let i = 0; i <= n && !closed; i++) {
+	const checkEnd = async (id: string): Promise<void> => {
+		for (const pause of END_PAUSES) {
+			if (closed) return;
 			const r = await readMachineCommand(id, {}, p).catch(() => undefined);
 			if (!r) return;
 			if (TERMINAL.has(r.state)) {
 				emitEnd(id, r.state, r.exitCode);
 				return;
 			}
-			if (i < n) await sl(25);
+			if (pause) await sl(pause);
 		}
 		if (!closed && wd.size < 64) {
 			wd.add(id);
@@ -2233,8 +2238,10 @@ export async function runMachineGuestDaemon(
 	};
 
 	const readEnded = async (): Promise<void> => {
+		again = rd;
 		if (rd || closed) return;
 		rd = true;
+		let more = false;
 		try {
 			const raw = await missing(async () => {
 				const fh = await open(roots(p).relaysEnded, constants.O_RDONLY | constants.O_NOFOLLOW);
@@ -2242,7 +2249,8 @@ export async function runMachineGuestDaemon(
 					const st = await fh.stat();
 					if (st.size < off) off = 0;
 					if (st.size <= off) return "";
-					const b = Buffer.alloc(Math.min(st.size - off, 262144));
+					const b = Buffer.alloc(Math.min(st.size - off, 65536));
+					more = st.size - off > b.length;
 					const { bytesRead } = await fh.read(b, 0, b.length, off);
 					return b.subarray(0, bytesRead).toString("utf8");
 				} finally {
@@ -2254,6 +2262,8 @@ export async function runMachineGuestDaemon(
 			if (nl < 0) return;
 			const done = raw.slice(0, nl + 1);
 			off += Buffer.byteLength(done);
+			if (more) again = true;
+			const units: string[] = [];
 			for (const l of done.split("\n")) {
 				const [lb, cid] = l.split(" ");
 				if (!cid || !UUID.test(cid) || (boot && lb !== boot)) continue;
@@ -2262,12 +2272,18 @@ export async function runMachineGuestDaemon(
 					ws.delete(cid);
 					for (const fn of s) fn();
 				}
-				if (wd.delete(cid)) void checkEnd(cid, 4);
-				if (hasCmdExec(p) && existsSync(commandPaths(p, cid).completion))
-					void ctl(p, ["stop", commandPaths(p, cid).unit]).catch(() => undefined);
+				if (wd.delete(cid)) void checkEnd(cid);
+				else {
+					ended.add(cid);
+					if (ended.size > 256) ended.delete(ended.values().next().value!);
+				}
+				const { completion, unit } = commandPaths(p, cid);
+				if (existsSync(completion)) units.push(unit);
 			}
+			if (units.length) stops = stops.then(() => (closed ? "" : ctl(p, ["stop", ...units]))).catch(() => undefined);
 		} finally {
 			rd = false;
+			if (again) void readEnded();
 		}
 	};
 
@@ -2342,8 +2358,9 @@ export async function runMachineGuestDaemon(
 		},
 		watch: (id: string): void => {
 			if (closed || wd.size >= 64) return;
-			wd.add(id);
 			watchDir();
+			if (ended.delete(id)) void checkEnd(id);
+			else wd.add(id);
 			void readEnded();
 			arm();
 		},

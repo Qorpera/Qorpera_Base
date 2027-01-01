@@ -63,8 +63,8 @@ import {
 	MACHINE_STANDBY_MAX_POOL_SIZE,
 } from "../../packages/runner-orchestrator/src/company-machine-standby-pool.ts";
 import {
-	DESKTOP_STREAM_IDLE_GRACE_MS, DESKTOP_STREAM_ROLE, type DesktopRelaySpec, desktopStreamProgramVersion,
-	InstanceDesktop, runDesktopStreamInstance,
+	DESKTOP_STREAM_IDLE_GRACE_MS, DESKTOP_STREAM_ROLE, desktopStreamProgramVersion,
+	desktopStreamsLogged, InstanceDesktop, runDesktopStreamInstance,
 } from "../../packages/runner-orchestrator/src/company-machine-stream-process.ts";
 import { type CompanyMachinePolicy, parseCompanyMachinePolicy } from "../../packages/runner-orchestrator/src/company-machine.ts";
 import { authorizeCodingChannel } from "./coding-channel-authority.ts";
@@ -845,9 +845,9 @@ export async function runCodingExecutorMain(environment: NodeJS.ProcessEnv = pro
 		...(config.machines.folder ? { folder: new UnixFolderControl() } : {}),
 		...(machineStandbyPool ? { standbyPool: machineStandbyPool } : {}),
 		...(config.desktopStreams ? {
-			desktopStreams: (spec: DesktopRelaySpec, ended: () => void) => new InstanceDesktop(
+			desktopStreams: desktopStreamsLogged((spec, ended) => new InstanceDesktop(
 				(config.desktopStreams as { socket: string }).socket, spec, ended,
-				{ version: programVersion, idleGraceMs: DESKTOP_STREAM_IDLE_GRACE_MS }),
+				{ version: programVersion, idleGraceMs: DESKTOP_STREAM_IDLE_GRACE_MS }), (end) => console.log(JSON.stringify(end))),
 		} : {}),
 	}) : undefined;
 	const accountFills = config.broker && machineHost ? new BrokerMachineAccountFill({ origin: config.broker.origin,

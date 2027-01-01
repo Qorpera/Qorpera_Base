@@ -637,8 +637,8 @@ and receive files by mail, and a received attachment is fetched when an agent sa
   - Limits: 40 MiB an attachment, while the email's text is kept (7 days). Nothing is stored that no agent saved.
   - Reading: `company_read` reads text files. A PDF, an image or an office file opens on a computer
     (`computer_transfer`).
-- **Sent.** `send_mail` takes `attachments`: up to 10 company file paths the agent may read, at most 28 MiB in all
-  (40 MB once encoded, the provider's limit). The database checks each through the Company File authority every file
+- **Sent, only by a company without a folder** (none is left, see folder-v2 below). `send_mail` took `attachments`: up
+  to 10 company file paths the agent may read, at most 28 MiB in all (40 MB once encoded, the provider's limit). The database checks each through the Company File authority every file
   tool uses (`qorpera_company_path_actor`, `qorpera_company_path_remember_read`), records each as it is when queued
   (path, version, manifest, digest, size) and lists them on the receipt and the review card. A file name over 255
   characters is refused. `mail-outbox` reads each
@@ -647,8 +647,9 @@ and receive files by mail, and a received attachment is fetched when an agent sa
   again later. A claim takes due emails in order while their attachments come to 28 MiB, one email's worth, and the
   sender turns each file into base64 as it reads it, so one call stays within an Edge Function's memory (256 MB) and
   time.
-- **folder-v2.** Refused both ways (`0A000`) until the folder-v2 core adds mail attachments as a GC root (C1d). No
-  production company uses folder-v2 today.
+- **folder-v2.** Refused both ways (`0A000`) until the folder-v2 core adds mail attachments as a GC root (C1d). Every
+  company has a folder since 3 October 2026, so no email carries files, and since 20261001511000 `send_mail` no longer
+  offers them.
 - **Saving went with snapshot-v1.** C-P4 removed `save_attachment` from the runtime. Legacy sweep D4
   (`20260930333000`) dropped its request (`qorpera_native_mail_attachment`, with its row in the native host's call
   list), the request's immediate call to the worker (`qorpera_mail_attachments_kick`) and its receipt. Legacy sweep D7
@@ -811,9 +812,8 @@ fetch nobody serves is given up after a day. The new `mail-outbox` reads the old
 
 5. Watch by count: `select status, count(*) from public.qorpera_mail_attachment_fetches group by 1 order by 1`.
 6. Acceptance: an email with a PDF and a CSV arrives at a test mailbox; the routine saves both with `save_attachment`;
-   the CSV reads with `company_read`; the PDF opens on a computer. The agent answers with `send_mail` attaching a
-   company file, and the reply arrives with the file intact (same digest). Then a 28 MiB attachment both ways: received
-   and saved, then sent, with the functions' logs showing no resource error.
+   the CSV reads with `company_read`; the PDF opens on a computer. Then a 28 MiB
+   attachment is received and saved, with the functions' logs showing no resource error.
 
 Legacy sweep D7 (`20260930336000`) removes the fetch lane. Its migration unschedules step 4's job if the migration's
 role scheduled it. A job another role scheduled stays, as does the job when the migration's role may not use pg_cron

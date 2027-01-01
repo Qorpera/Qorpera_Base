@@ -695,6 +695,29 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 		);
 	}
 
+	async #queryPhoneTools(
+		binding: CloudNativeToolBinding,
+		signal: AbortSignal,
+	): Promise<{ readonly place: boolean; readonly read: boolean }> {
+		const ask = async () => {
+			const answer = await cloudToolRequest(
+				(requestSignal) => this.#paths.call("qorpera_phone_call_tools", { p_binding: binding }, requestSignal),
+				signal,
+			);
+			const { schema, place, read } = (answer ?? {}) as Record<string, unknown>;
+			if (schema !== "qorpera.phone-call-tools/v1") throw new Error("Phone tools answer differs");
+			return { place: place === true, read: read === true };
+		};
+		try {
+			return await ask().catch((error: unknown) => {
+				if (signal.aborted || !cloudControlRetryable(error)) throw error;
+				return ask();
+			});
+		} catch {
+			return { place: false, read: true };
+		}
+	}
+
 	#queryCompanyHome(binding: CloudNativeToolBinding, signal: AbortSignal): Promise<CloudCompanyHome | undefined> {
 		if (!this.#homeChannel) return Promise.resolve(undefined);
 		const request = cloudToolRequest(
@@ -1153,6 +1176,10 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 				wake.source.kind === "surface-escalation" && wake.payload.reason === "verification_requested";
 			let reviewSettled = false;
 			const machinesRequest = reviewing ? Promise.resolve(false) : this.#queryMachinesAvailable(signal);
+			const phoneToolsRequest =
+				reviewing || cloudWorkerToolFilter(wake).isWorker
+					? Promise.resolve({ place: false, read: false })
+					: this.#queryPhoneTools(binding, signal);
 			const homeRequest =
 				isGeminiRun || isClaudeRun || reviewing
 					? Promise.resolve(undefined)
@@ -1351,6 +1378,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 			});
 			prefetchedLog.catch(() => undefined);
 			const machinesAvailable = await machinesRequest;
+			const phoneTools = await phoneToolsRequest;
 			let home: CloudCompanyHome | undefined;
 			if (!isGeminiRun && !isClaudeRun) {
 				stage = "codex-home";
@@ -1934,7 +1962,9 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 													]
 												: []),
 											...cloudEventTools(binding, identity, this.#paths, folder.client),
-											...cloudPhoneTools(binding, identity, this.#paths),
+											...cloudPhoneTools(binding, identity, this.#paths).filter((tool) =>
+												tool.name === "place_phone_call" ? phoneTools.place : phoneTools.read,
+											),
 											...cloudSiteTools({
 												binding,
 												identity,
