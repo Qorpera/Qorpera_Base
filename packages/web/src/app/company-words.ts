@@ -135,7 +135,7 @@ export function needLine(need: CompanyNeed): string {
 			return t("Could not go live");
 		case "failed":
 			return need.what
-				? t("Stopped, and this is not confirmed: {what}", { what: need.what })
+				? `${t("Stopped, and this is not confirmed: {what}", { what: need.what })}${more}`
 				: t("Stopped before it was done");
 	}
 }

@@ -215,8 +215,8 @@ export const COMPANY_HOME: Record<string, string> = {
 	"Not seen here: what is done on a company machine, with commands or on its screen, unless a member approved it or its review found that it reaches out, and what a live app's own server sends.":
 		"Ses ikke her: det, der gøres på en af virksomhedens maskiner, med kommandoer eller på skærmen, medmindre et medlem har godkendt det, eller gennemgangen fandt, at det når ud, og det, en live apps egen server sender.",
 	"In members' private talks": "I medlemmers private samtaler",
-	"1 thing done there": "1 til",
-	"{count} things done there": "{count} til",
+	"1 thing done there": "1 ting gjort der",
+	"{count} things done there": "{count} ting gjort der",
 	"without a yes": "uden et ja",
 	"you said yes": "du sagde ja",
 	"{name} said yes": "{name} sagde ja",

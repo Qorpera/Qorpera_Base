@@ -50,4 +50,32 @@ begin
 	perform pg_temp.sp_has('{"places":0,"still":{"why":"plans_used_up"}}', 'nor has the other');
 	perform pg_temp.base_assert((pg_temp.sp_read() #>> '{still,until}')::timestamptz between now() + interval '4 hours' and now() + interval '6 hours', 'the full one is back before its week begins again');
 end $$;
+rollback to savepoint sp_ready;
+
+do $$
+begin
+	perform pg_temp.fp_last_look('11 minutes');
+	perform pg_temp.base_assert(pg_temp.ap_looks_on('one') and pg_temp.ap_full(pg_temp.cwf_go(pg_temp.fp_check_in()), '5 hours') = 'queued', 'the one plan in use is full');
+	perform pg_temp.sp_has('{"places":0,"plans":1}', 'then it has no room, whatever was reckoned this hour');
+end $$;
+rollback to savepoint sp_ready;
+
+do $$
+begin
+	perform pg_temp.cis_refuse(pg_temp.cis('login')::uuid);
+	perform pg_temp.sp_has('{"places":null,"plans":0}', 'the one plan in use is refused: no empty places are shown');
+end $$;
+rollback to savepoint sp_ready;
+
+do $$
+begin
+	update public.qorpera_fill_places_companies set all_plans = true;
+	perform public.qorpera_link_company_plans(pg_temp.clp_company());
+	perform pg_temp.cis_refuse(pg_temp.cis('login')::uuid);
+	perform pg_temp.ap_places('two', 0, '2 days', 'share_used');
+	perform pg_temp.base_assert(pg_temp.ap_check_in_on() = 'one', 'the check-in stands on the refused plan');
+	perform pg_temp.sp_has('{"places":0,"plans":1,"still":{"why":"plans_used_up"}}', 'one refused and the other used up');
+	perform pg_temp.base_assert((pg_temp.sp_read() #>> '{still,until}')::timestamptz between now() + interval '47 hours' and now() + interval '49 hours',
+		'it goes on by itself when the other has room again');
+end $$;
 rollback;
