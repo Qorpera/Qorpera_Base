@@ -368,4 +368,27 @@ export const THREADS: Readonly<Record<string, string>> = {
 	"The answer is longer than what stands here. All of it stands in the mailbox.":
 		"Svaret er længere end det, der står her. Hele svaret ligger i postkassen.",
 	"What has been saved meanwhile does not come back. {asks}": "Det, der er gemt imens, kommer ikke tilbage. {asks}",
+	"Another agent tried it, except {parts}. What it tried works.":
+		"En anden agent har prøvet det, undtagen {parts}. Det, den prøvede, virker.",
+	"Not tried: {part}. It needs {needs}, and the agent that tries gets no keys.":
+		"Ikke prøvet: {part}. Det kræver {needs}, og den agent, der prøver, får ingen nøgler.",
+	"When it is live, it gets no keys any more.": "Når det er live, får det ingen nøgler mere.",
+	"Live it gets the same keys as before: {keys}": "Live får det de samme nøgler som før: {keys}",
+	"When it is live, it gets these keys:": "Når det er live, får det disse nøgler:",
+	"{key}, given by an agent": "{key}, givet af en agent",
+	"{key}, given by an agent that writes code": "{key}, givet af en agent, der skriver kode",
+	"{key}, given by you": "{key}, givet af dig",
+	"{key}, given by {name}": "{key}, givet af {name}",
+	"Another agent tried it, and it works, except for a part that needs a key: {title}":
+		"En anden agent har prøvet det, og det virker, undtagen en del, der kræver en nøgle: {title}",
+	"Another agent tried it, and it works, except for a part that needs a key":
+		"En anden agent har prøvet det, og det virker, undtagen en del, der kræver en nøgle",
+	"The preview runs without {keys}: not released for agents.":
+		"Forhåndsvisningen kører uden {keys}: ikke givet fri til agenter.",
+	"Started without {keys}: not released for agents.": "Startet uden {keys}: ikke givet fri til agenter.",
+	"The preview runs without the database {name}: nobody has allowed it for agents yet.":
+		"Forhåndsvisningen kører uden databasen {name}: ingen har tilladt den for agenter endnu.",
+	"Started without the database {name}: nobody has allowed it for agents yet.":
+		"Startet uden databasen {name}: ingen har tilladt den for agenter endnu.",
+	"{key}, given by somebody": "{key}, givet af nogen",
 };

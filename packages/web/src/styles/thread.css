@@ -168,6 +168,10 @@
 .thread-yes :is(p, div) > strong { font-size: 13.5px; font-weight: 620; line-height: 19px; }
 .thread-yes-change span, .thread-yes-seen p, .thread-yes-may { color: var(--text-muted); font-size: 13px; line-height: 18px; overflow-wrap: anywhere; }
 .thread-yes-seen { display: grid; gap: 2px; padding: 9px 12px; border-radius: 11px; background: color-mix(in srgb, var(--text) 4.5%, var(--bg)); }
+.thread-yes-keys { display: grid; gap: 3px; font-size: 13px; line-height: 18px; }
+.thread-yes-keys :is(ul, p) { margin: 0; }
+.thread-yes-keys ul { padding: 0 0 0 16px; }
+.thread-yes-keys :is(li, p) { color: var(--text-muted); overflow-wrap: anywhere; }
 .thread-yes-problem { color: var(--danger); font-size: 13px; line-height: 18px; }
 .thread-yes-way { justify-self: start; color: var(--text); font-size: 13px; font-weight: 600; line-height: 18px; }
 .thread-yes-covers { color: var(--text-muted); font-size: 13px; line-height: 18px; }
@@ -317,7 +321,7 @@
 	.thread-page .thread-input { height: 40px; padding: 9px 0; font-size: 16px; line-height: 22px; }
 	.thread-page :is(.thread-ask-options, .thread-yes-acts) .btn { min-height: 42px; font-size: 15px; }
 	.thread-yes-thing { font-size: 14px; }
-	.thread-yes-seen p, .thread-yes-may { font-size: 14.5px; line-height: 20px; }
+	.thread-yes-seen p, .thread-yes-may, .thread-yes-keys { font-size: 14.5px; line-height: 20px; }
 	.thread-page .surface-drawer-scroll { padding: 12px 14px 16px; }
 	.thread-page .surface-drawer-foot { padding: 8px 14px 14px; }
 	.thread-page :is(.surface-message, .surface-question), .thread-yes { font-size: 16px; line-height: 23px; }

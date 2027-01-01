@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- `liveGets`, `previewWithout`, `previewWithoutDatabase` and `untried` on `ThreadHandIn` and the entry kind `untried` (`threads.ts`), `startedWithout` and `startedWithoutDatabase` on a preview's frame (`surfaces.ts`): which keys a page gets, and what could not be tried or is missing in a preview. All optional.
 - `threads` on `StandingWord` (`threads.ts`, migration `20261001533000`): who has heard a word to everybody, by name.
 - `answered` on `ThreadHandIn` and `whyOwn` on `ThreadSummary` (`threads.ts`, migration `20261001525500`): who answered a card and when, and the agent's own sentence when it gives its goal back.
 - `takesBack` (`TakesBack`, `threads.ts`, migration `20261001525000`): whether one press would take a live change back at once, now, with why not and the seconds it rests on. `takeBack` knows `not_built`.

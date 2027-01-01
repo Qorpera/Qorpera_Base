@@ -394,6 +394,14 @@ export function entryLook(
 					? t("The yes to {title} could not be carried out just now. It waits for a yes again.", { title })
 					: t("The yes could not be carried out just now. It waits for a yes again."),
 			);
+		case "untried":
+			return handIn?.state === "waiting"
+				? { as: "none" }
+				: event(
+						title
+							? t("Another agent tried it, and it works, except for a part that needs a key: {title}", { title })
+							: t("Another agent tried it, and it works, except for a part that needs a key"),
+					);
 		case "passed":
 			return handIn?.state === "waiting"
 				? { as: "none" }
@@ -450,6 +458,55 @@ export function piecesOf({ title, holds, tried }: ThreadHandIn): readonly YesPie
 			...(saw === undefined || saw === null ? {} : { saw }),
 		},
 	];
+}
+
+export function untriedWords({ parts, saw }: NonNullable<ThreadHandIn["untried"]>): {
+	readonly result: string;
+	readonly saw: readonly string[];
+} {
+	return {
+		result: t("Another agent tried it, except {parts}. What it tried works.", {
+			parts: listed(parts.map(({ part }) => part)),
+		}),
+		saw: [
+			saw,
+			...parts.map(({ part, needs }) =>
+				t("Not tried: {part}. It needs {needs}, and the agent that tries gets no keys.", { part, needs }),
+			),
+		].filter(Boolean),
+	};
+}
+
+function keyWords(
+	key: string,
+	by: NonNullable<ThreadHandIn["liveGets"]>["secrets"][number]["by"],
+	mine: (name: string) => boolean,
+): string {
+	switch (by.kind) {
+		case "agent":
+			return t("{key}, given by an agent", { key });
+		case "session":
+			return t("{key}, given by an agent that writes code", { key });
+		case "member":
+			if (!by.name.trim()) return t("{key}, given by somebody", { key });
+			return mine(by.name) ? t("{key}, given by you", { key }) : t("{key}, given by {name}", { key, name: by.name });
+	}
+}
+
+export function keysWords(
+	{ secrets, sameAsLastYes }: NonNullable<ThreadHandIn["liveGets"]>,
+	mine: (name: string) => boolean,
+): { readonly says: string; readonly each: readonly string[] } {
+	if (!secrets.length) return { says: t("When it is live, it gets no keys any more."), each: [] };
+	if (sameAsLastYes)
+		return {
+			says: t("Live it gets the same keys as before: {keys}", { keys: listed(secrets.map(({ name }) => name)) }),
+			each: [],
+		};
+	return {
+		says: t("When it is live, it gets these keys:"),
+		each: secrets.map(({ name, by }) => keyWords(name, by, mine)),
+	};
 }
 
 export function triedWords({ saw }: YesPiece): string {

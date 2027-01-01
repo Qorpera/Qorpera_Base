@@ -84,6 +84,7 @@ export const THREAD_ENTRY_KINDS = [
 	"unchanged",
 	"sent_back",
 	"passed",
+	"untried",
 	"moved",
 	"not_landed",
 	"landed",
@@ -104,6 +105,7 @@ export const THREAD_PLATFORM_WORDS = {
 	moved: "waits_to_be_heard",
 	not_landed: "waits_to_be_heard",
 	passed: "waits_to_be_heard",
+	untried: "waits_to_be_heard",
 	landed: "waits_to_be_heard",
 	live: "waits_to_be_heard",
 	said: "waits_to_be_heard",
@@ -639,6 +641,19 @@ export interface ThreadHeld {
 	readonly at: string;
 }
 
+export interface ThreadLiveGets {
+	readonly secrets: readonly {
+		readonly name: string;
+		readonly by: { readonly kind: "member"; readonly name: string } | { readonly kind: "agent" | "session" };
+	}[];
+	readonly sameAsLastYes: boolean;
+}
+
+export interface ThreadPartUntried {
+	readonly part: string;
+	readonly needs: string;
+}
+
 export interface ThreadHandIn {
 	readonly handInId: string;
 	readonly thing: { readonly surfaceId: string; readonly slug: string; readonly title: string };
@@ -658,6 +673,10 @@ export interface ThreadHandIn {
 	readonly answered: ThreadHandInAnswered | null;
 	readonly askedAt: string;
 	readonly changedAt: string;
+	readonly previewWithout?: readonly string[];
+	readonly previewWithoutDatabase?: string;
+	readonly liveGets?: ThreadLiveGets;
+	readonly untried?: { readonly parts: readonly ThreadPartUntried[]; readonly saw: string };
 }
 
 export interface ThreadPage {

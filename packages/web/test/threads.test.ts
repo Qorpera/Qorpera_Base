@@ -22,6 +22,7 @@ import { attachSurfaces } from "../src/app/surfaces-store.ts";
 import {
 	carriesWords,
 	entryLook,
+	keysWords,
 	madeAfter,
 	mayNotWriteWords,
 	nowWords,
@@ -339,7 +340,7 @@ describe("the words of a thread", () => {
 		const english = said();
 		for (const words of english) expect(words.trim()).not.toBe("");
 		for (const { kind, state, look } of looks()) {
-			if (kind === "passed" && state === "waiting") expect(look).toEqual({ as: "none" });
+			if ((kind === "passed" || kind === "untried") && state === "waiting") expect(look).toEqual({ as: "none" });
 			else expect(look.as === "none" ? "" : look.says, `${kind} ${state}`).toMatch(/\S/);
 		}
 		const englishEvents = looks().flatMap(({ look }) => (look.as === "event" ? [look.says] : []));
@@ -1443,6 +1444,77 @@ describe("what needs a person", () => {
 			entries: [entry(2, { kind: "found_false", found: { ...found, looked: { same: true, saw: "Same." } } })],
 		});
 		expect(text(".thread-found-looked")).toBe("Another agent looked, and sees the same.");
+	});
+
+	it("says what a stranger could not try, and never that it was not tried or that it failed", async () => {
+		const untried = { parts: [{ part: "the payment", needs: "STRIPE_KEY" }], saw: "I chose a time and it was kept." };
+		const { refresh } = await opened(page({ handIns: [{ ...SITE, tried: null, untried }] }));
+		const seen = text(".thread-yes-seen")!;
+		expect(seen).toContain("Another agent tried it, except the payment. What it tried works.");
+		expect(seen).toContain("I chose a time and it was kept.");
+		expect(seen).toContain("Not tried: the payment. It needs STRIPE_KEY, and the agent that tries gets no keys.");
+		expect(seen).not.toMatch(/Nobody has tried|does not work/);
+		const before = { headSha: "a".repeat(40), title: "Prices", saw: "I saw three.", at: "2027-01-04T10:00:00.000Z" };
+		await refresh(page({ handIns: [{ ...SITE, tried: null, untried, holds: [before] }] }));
+		expect(text(".thread-yes")).not.toContain("Nobody has tried this one by itself.");
+		expect(text(".thread-yes-seen")).toContain("Not tried: the payment.");
+	});
+
+	it("names the keys the live page gets and who gave each, in one line once nothing has changed", async () => {
+		const liveGets = {
+			secrets: [
+				{ name: "MAIL_KEY", by: { kind: "agent" as const } },
+				{ name: "STRIPE_KEY", by: { kind: "member" as const, name: "Dana" } },
+				{ name: "MAP_KEY", by: { kind: "session" as const } },
+			],
+			sameAsLastYes: false,
+		};
+		const { refresh } = await opened(
+			page({ handIns: [{ ...SITE, liveGets, previewWithout: ["STRIPE_KEY"], previewWithoutDatabase: "orders" }] }),
+		);
+		const keys = () =>
+			[...document.querySelector(".thread-yes-keys")!.querySelectorAll("strong, li, p")].map(
+				(item) => item.textContent,
+			);
+		expect(keys()).toEqual([
+			"When it is live, it gets these keys:",
+			"MAIL_KEY, given by an agent",
+			"STRIPE_KEY, given by Dana",
+			"MAP_KEY, given by an agent that writes code",
+		]);
+		expect(text(".thread-yes")).toContain(
+			"The preview runs without STRIPE_KEY: not released for agents. The preview runs without the database orders: nobody has allowed it for agents yet.",
+		);
+		await refresh(page({ handIns: [{ ...SITE, liveGets: { ...liveGets, sameAsLastYes: true } }] }));
+		expect(keys()).toEqual(["Live it gets the same keys as before: MAIL_KEY, STRIPE_KEY, and MAP_KEY"]);
+		await refresh(page({ handIns: [{ ...SITE, liveGets: { secrets: [], sameAsLastYes: false } }] }));
+		expect(keys()).toEqual(["When it is live, it gets no keys any more."]);
+		await refresh(page({ handIns: [SITE] }));
+		expect(document.querySelector(".thread-yes-keys")).toBeNull();
+		expect(text(".thread-yes")).not.toContain("The preview runs without");
+	});
+
+	it("reads the keys and what was not tried, and has neither where the database says nothing", () => {
+		const more = {
+			previewWithout: ["STRIPE_KEY"],
+			previewWithoutDatabase: "orders",
+			liveGets: { secrets: [{ name: "STRIPE_KEY", by: { kind: "member", name: "Dana" } }], sameAsLastYes: true },
+			untried: { parts: [{ part: "the payment", needs: "STRIPE_KEY" }], saw: "The rest works." },
+		};
+		const [read] = parseThreadPage({ ...PAGE, handIns: [{ ...PAGE.handIns[0], tried: null, ...more }] }).handIns;
+		expect(read).toMatchObject(more);
+		const odd = [{ name: "PAY_KEY", by: { kind: "robot" } }, { name: "MAP_KEY" }, { by: { kind: "agent" } }];
+		const [kept] = parseThreadPage({
+			...PAGE,
+			handIns: [{ ...PAGE.handIns[0], liveGets: { secrets: odd, sameAsLastYes: false } }],
+		}).handIns;
+		expect(keysWords(kept!.liveGets!, () => false).each).toEqual([
+			"PAY_KEY, given by somebody",
+			"MAP_KEY, given by somebody",
+			"?, given by an agent",
+		]);
+		const [plain] = parseThreadPage({ ...PAGE, handIns: [{ ...PAGE.handIns[0] }] }).handIns;
+		expect(Object.keys(plain!)).not.toEqual(expect.arrayContaining(["untried"]));
 	});
 
 	it("stands under what waits only for whoever can answer, and under its state for the others", () => {

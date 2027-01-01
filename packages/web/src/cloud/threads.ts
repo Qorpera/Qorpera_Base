@@ -12,6 +12,7 @@ import {
 	type ThreadEntry,
 	type ThreadHandIn,
 	type ThreadList,
+	type ThreadLiveGets,
 	type ThreadPage,
 	type ThreadSpeaker,
 	type ThreadSummary,
@@ -158,6 +159,26 @@ export function parseThreadEntry(value: unknown): ThreadEntry {
 	};
 }
 
+// WHY: a key that cannot be read whole is still a key the live page gets, so it is never left out of the list.
+function keyRead(value: unknown): ThreadLiveGets["secrets"][number] {
+	const secret = value !== null && typeof value === "object" ? (value as Record<string, unknown>) : {};
+	const by = secret.by !== null && typeof secret.by === "object" ? (secret.by as Record<string, unknown>) : {};
+	const name = typeof secret.name === "string" && secret.name.trim() ? secret.name : "?";
+	const giver = typeof by.name === "string" ? by.name : "";
+	return {
+		name,
+		by: by.kind === "agent" || by.kind === "session" ? { kind: by.kind } : { kind: "member", name: giver },
+	};
+}
+
+function given<Name extends string, Value>(
+	name: Name,
+	value: unknown,
+	read: (value: unknown) => Value,
+): { readonly [Key in Name]?: Value } {
+	return value === undefined || value === null ? {} : ({ [name]: read(value) } as { readonly [Key in Name]: Value });
+}
+
 function parseHandIn(value: unknown): ThreadHandIn {
 	const input = cloudRecord(value, "thread result");
 	const thing = cloudRecord(input.thing, "thread thing");
@@ -216,6 +237,27 @@ function parseHandIn(value: unknown): ThreadHandIn {
 		}),
 		askedAt: timestamp(input.askedAt, "thread result"),
 		changedAt: timestamp(input.changedAt, "thread result"),
+		...given("previewWithout", input.previewWithout, (item) =>
+			each(item, "thread preview", (name) => words(name, "thread preview")),
+		),
+		...given("previewWithoutDatabase", input.previewWithoutDatabase, (item) => words(item, "thread preview")),
+		...given("liveGets", input.liveGets, (item) => {
+			const gets = cloudRecord(item, "thread keys");
+			return {
+				secrets: each(gets.secrets, "thread keys", keyRead),
+				sameAsLastYes: yes(gets.sameAsLastYes, "thread keys"),
+			};
+		}),
+		...given("untried", input.untried, (item) => {
+			const untried = cloudRecord(item, "thread trial");
+			return {
+				parts: each(untried.parts, "thread trial", (one) => {
+					const part = cloudRecord(one, "thread trial");
+					return { part: words(part.part, "thread trial"), needs: words(part.needs, "thread trial") };
+				}),
+				saw: spoken(untried.saw),
+			};
+		}),
 	};
 }
 

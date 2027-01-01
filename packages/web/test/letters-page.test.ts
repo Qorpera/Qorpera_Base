@@ -213,12 +213,14 @@ describe("the letters", () => {
 		const { host } = await opened(letters([unsure()]));
 		expect(text(".letters-waiting summary small")).toContain("Maybe sent: no answer came back when it was sent");
 		expect(text(".letters-waiting")).not.toContain("Not sent");
+		expect(text(".letter-answers > p")).toBe("If it has arrived, kim@example.invalid does not get it twice.");
 		await press("Send it again");
 		expect(host.retry.mock.calls.map(([, , retry]) => retry)).toEqual(["again"]);
 	});
 
 	it("asks first where a second letter would go, and sends nothing before that yes", async () => {
 		const { host } = await opened(letters([unsure({ retry: "ask" })]));
+		expect(text(".letter-answers")).not.toContain("twice");
 		await press("Send it again");
 		expect(host.retry).not.toHaveBeenCalled();
 		await press("It may have reached them. Send it anyway?");

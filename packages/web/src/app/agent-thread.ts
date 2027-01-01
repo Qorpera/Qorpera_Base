@@ -32,6 +32,7 @@ import {
 	askedBackAt,
 	askedForChange,
 	backWords,
+	keysWords,
 	listed,
 	madeAfter,
 	needsALogin,
@@ -44,6 +45,7 @@ import {
 	threadStands,
 	togetherWith,
 	triedWords,
+	untriedWords,
 	whyWords,
 	wishAnswer,
 } from "./thread-words.ts";
@@ -466,10 +468,36 @@ export class AgentThread implements ThreadSource {
 			changes: pieces.map((piece) => ({
 				title: piece.title,
 				says: piece.title === handIn.title ? handIn.summary || null : null,
-				...(several ? { seen: triedWords(piece) } : {}),
+				...(several
+					? {
+							seen:
+								handIn.untried && piece.title === handIn.title
+									? untriedWords(handIn.untried).result
+									: triedWords(piece),
+						}
+					: {}),
 				...(several && piece.headSha ? { returns: piece.headSha } : {}),
 			})),
-			...(several ? {} : { tried: this.#tried(handIn) }),
+			...(several && !handIn.untried ? {} : { tried: this.#tried(handIn) }),
+			...(handIn.previewWithout?.length || handIn.previewWithoutDatabase
+				? {
+						previewWithout: [
+							handIn.previewWithout?.length
+								? t("The preview runs without {keys}: not released for agents.", {
+										keys: listed(handIn.previewWithout),
+									})
+								: "",
+							handIn.previewWithoutDatabase
+								? t("The preview runs without the database {name}: nobody has allowed it for agents yet.", {
+										name: handIn.previewWithoutDatabase,
+									})
+								: "",
+						]
+							.filter(Boolean)
+							.join(" "),
+					}
+				: {}),
+			...(handIn.liveGets ? { keys: keysWords(handIn.liveGets, (name) => isOwnName(this.#company, name)) } : {}),
 			...(picture ? { picture } : {}),
 			busy: this.#busy.has(key) || Date.now() - this.#answeredAt < BETWEEN_ANSWERS_MS,
 			...(problem ? { problem } : {}),
@@ -618,6 +646,10 @@ export class AgentThread implements ThreadSource {
 	}
 
 	#tried(handIn: ThreadHandIn): NonNullable<AskedYes["tried"]> {
+		if (handIn.untried) {
+			const { result, saw } = untriedWords(handIn.untried);
+			return { result, saw: [handIn.says, ...saw].filter(Boolean) };
+		}
 		if (!handIn.tried) return { result: t("Nobody has tried it"), saw: [handIn.says].filter(Boolean) };
 		return {
 			result: handIn.tried.worked
