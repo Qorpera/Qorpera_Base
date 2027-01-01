@@ -71,6 +71,23 @@ create function pg_temp.lk_turn(p_binding jsonb) returns text language sql as $$
 	select (said.v -> 'secretNames')::text || ' left ' || (said.v #> '{threadSecrets,leftOut}')::text || ' kept ' || coalesce((select string_agg((kept.value ->> 'name') || '(' || coalesce((select string_agg(surface.slug, '+' order by thing.place) from jsonb_array_elements_text(kept.value -> 'things') with ordinality as thing(id, place)
 		join public.qorpera_surfaces as surface on surface.id = thing.id::uuid), '') || ')' || case when kept.value - array['name', 'things'] <> '{}' then ' AND MORE' else '' end, ' ' order by kept.place) from jsonb_array_elements(said.v #> '{threadSecrets,notReleased}') with ordinality as kept(value, place)), 'none') from (select public.qorpera_read_coding_turn_context(p_binding) as v) as said
 $$;
+create function pg_temp.lk_app() returns void language plpgsql as $$
+begin
+	perform pg_temp.ts_secret('16', null, 'build_key');
+	set local session_replication_role = replica;
+	update public.qorpera_coding_executors set nas_machine_id_sha256 = repeat('d', 64) where environment_id = pg_temp.cwf_environment() and owner = 'exec-1461';
+	insert into public.qorpera_company_sites(id, profile_id, environment_id, slug, title, source_path, kind, code_owner, code_name, deployment_kind)
+	values ('15420000-0000-4000-8000-000000000016', pg_temp.clp_company(), pg_temp.cwf_environment(), 'bike-shop-app', 'Bike shop', 'code/example/app', 'files', 'example', 'app', 'server');
+	insert into public.qorpera_app_secret_grants(profile_id, environment_id, secret_id, site_id, scope, target_env, issued_by_user_id)
+	select pg_temp.clp_company(), pg_temp.cwf_environment(), '15230000-0000-4000-8000-000000000016', '15420000-0000-4000-8000-000000000016', known.scope, 'dev', member.user_id
+	from (values ('build'), ('test')) as known(scope) cross join public.qorpera_profile_members as member where member.profile_id = pg_temp.clp_company() and member.role = 'owner';
+	set local session_replication_role = origin;
+end $$;
+create function pg_temp.lk_builds(p_scope text) returns text language sql as $$
+	select case when said.v like '{%' then (select coalesce(string_agg(entry.value ->> 'name', ' '), 'none') from jsonb_array_elements(said.v::jsonb -> 'secrets') as entry(value)) else said.v end
+	from (select pg_temp.lk_vault(format('public.qorpera_authorize_app_secrets(%L, %L, ''15420000-0000-4000-8000-000000000016'', %L, ''dev'', ''exec-1461'', %L)', (select id from public.qorpera_cloud_secret_broker_authorities where profile_id = pg_temp.clp_company()),
+		repeat('7', 64), p_scope, repeat('d', 64))) as v) as said
+$$;
 savepoint lk_ready;
 
 do $$
@@ -199,6 +216,10 @@ begin
 		and (select known.prosrc ~ 'species = ''coding'' and not public\.qorpera_thread_worker\(v_worker\.id\) then' from pg_proc as known where known.proname = 'qorpera_run_image_gemini_key'), '15: each of the other doors asks first whose run it is');
 	perform pg_temp.base_assert(public.qorpera_thread_run((v_binding ->> 'runId')::uuid) and not public.qorpera_thread_run(extensions.gen_random_uuid()), '15: and knows a thread''s run from another');
 
+	perform pg_temp.lk_app();
+	perform pg_temp.ts_is('16: a thread at work is no proof for the secrets an app is built or tested with', pg_temp.lk_builds('build') || ' | ' || pg_temp.lk_builds('test'),
+		'42501 hosted app build proof is unavailable | 42501 hosted app build proof is unavailable');
+
 	set local session_replication_role = replica;
 	update public.qorpera_cloud_secrets set status = 'revoked', revoked_at = clock_timestamp() where right(id::text, 2) = '03';
 	update public.qorpera_coding_environment_grants set status = 'revoked', revoked_at = clock_timestamp() where right(secret_id::text, 2) = '06';
@@ -222,6 +243,7 @@ begin
 	set local session_replication_role = origin;
 	perform pg_temp.ts_is('11: an ordinary coding session has what it had', pg_temp.ts_gets(v_worker) || ' | ' || pg_temp.lk_kept(v_worker), 'company/desk: NOTES_KEY=06 OTHER_KEY=05 | none');
 	perform pg_temp.ts_is('14: and is signed in where it was', pg_temp.lk_signs(v_worker), '21');
+	perform pg_temp.ts_is('16: and proves what it proved', pg_temp.lk_builds('build') || ' | ' || pg_temp.lk_builds('test'), 'BUILD_KEY | BUILD_KEY');
 	perform pg_temp.base_assert(pg_temp.lk_connector(v_binding) not like '%not released for agents%' and pg_temp.lk_account(v_binding) not like '%not released for agents%', '15: and comes as far as before: ' || pg_temp.lk_connector(v_binding) || ' | ' || pg_temp.lk_account(v_binding));
 end $$;
 rollback to savepoint lk_ready;
