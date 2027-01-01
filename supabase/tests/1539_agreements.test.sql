@@ -6,6 +6,7 @@ insert into auth.users(id, email, raw_user_meta_data) values (pg_temp.ag_ida(), 
 insert into public.qorpera_profile_members(profile_id, user_id, email, role) values (pg_temp.clp_company(), pg_temp.ag_ida(), 'ida39@example.test', 'contributor'), (pg_temp.clp_company(), pg_temp.ag_rita(), 'rita39@example.test', 'viewer'),
 	(pg_temp.clp_company(), pg_temp.ag_olga(), 'olga39@example.test', 'owner');
 update public.qorpera_profiles set time_zone = 'Europe/Copenhagen' where id = pg_temp.clp_company();
+update auth.users set email_confirmed_at = clock_timestamp() where id in (pg_temp.ag_ida(), pg_temp.ag_rita(), pg_temp.ag_olga(), pg_temp.cis_dana());
 create function pg_temp.ag_day(p_ahead integer) returns text language sql as $$ select to_char((clock_timestamp() at time zone 'Europe/Copenhagen')::date + p_ahead, 'YYYY-MM-DD') $$;
 create function pg_temp.ag_makes(p_binding jsonb, p_key text, p_more jsonb default '{}') returns jsonb language sql as $$
 	select pg_temp.tr_calls(p_binding, 'qorpera_thread_agrees', jsonb_build_object('p_agreement', jsonb_strip_nulls(jsonb_build_object('key', p_key, 'what', 'Look at the kitchen.', 'where', 'Main Street 4', 'day', pg_temp.ag_day(5), 'time', '10:00',

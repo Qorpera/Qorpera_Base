@@ -21,7 +21,20 @@ alter table public.qorpera_agreement_news
 	add column provider_message_id text check (char_length(provider_message_id) between 1 and 256),
 	add column last_error text check (char_length(last_error) between 1 and 500),
 	add column over boolean not null default false,
+	add column refused_at timestamptz,
+	add column refused_to text,
+	add check ((refused_at is null) = (refused_to is null)),
 	add constraint qorpera_agreement_news_mail unique (mail_id);
+do $$
+declare v_rule record; v_new constant jsonb := '{"qorpera_agreement_news": "''unreached''", "qorpera_agreement_events": "''unreached''::text, ''reached''"}';
+begin
+	for v_rule in select known.conname as name, known.conrelid::regclass as of_table, class.relname, pg_get_constraintdef(known.oid) as says from pg_constraint as known join pg_class as class on class.oid = known.conrelid
+		where known.contype = 'c' and (class.oid = 'public.qorpera_agreement_news'::regclass and pg_get_constraintdef(known.oid) like '%untaken%' or class.oid = 'public.qorpera_agreement_events'::regclass and pg_get_constraintdef(known.oid) like '%fell_through%') loop
+		if v_rule.says not like '%ARRAY[%' then raise exception '20261001531000: % keeps its kinds another way', v_rule.of_table; end if;
+		execute format('alter table %s drop constraint %I', v_rule.of_table, v_rule.name);
+		execute format('alter table %s add constraint %I %s', v_rule.of_table, v_rule.name, replace(v_rule.says, 'ARRAY[', 'ARRAY[' || (v_new ->> v_rule.relname) || '::text, '));
+	end loop;
+end $$;
 create index qorpera_agreement_news_open on public.qorpera_agreement_news(at) where not over;
 
 -- WHY: a mail that nobody can hand over reaches nobody, so the yes of an operator alone lets no agent promise anything.
@@ -30,6 +43,42 @@ returns boolean language sql stable security definer set search_path = '' as $$
 	select coalesce((select settings.agreements from public.qorpera_login_mail_settings as settings), false)
 		and not exists (select 1 from public.qorpera_platform_mails as sender where sender.mail = 'login' and sender.trouble is not null)
 $$;
+
+-- WHY: an address the sender has refused for good stays refused until another one stands there, or a later mail has gone to it after all.
+create function public.qorpera_agreement_reaches(p_user_id uuid)
+returns boolean language sql stable security definer set search_path = '' as $$
+	select exists (select 1 from auth.users as account where account.id = p_user_id and account.email_confirmed_at is not null and btrim(account.email) <> ''
+		and not exists (select 1 from public.qorpera_agreement_news as refused where refused.user_id = p_user_id and refused.refused_to = md5(lower(btrim(account.email)))
+			and not exists (select 1 from public.qorpera_agreement_news as later where later.user_id = p_user_id and later.sent_at > refused.refused_at)))
+$$;
+
+-- WHY: a reminder that can not arrive is none, and then a customer waits at a door all the same.
+create or replace function public.qorpera_agreement_may_promise(p_agreement public.qorpera_agreements)
+returns boolean language sql stable security definer set search_path = '' as $$
+	select p_agreement.ended_at is null and p_agreement.cancelled_at is null and public.qorpera_agreement_is_taken(p_agreement) and public.qorpera_agreement_writer(p_agreement.profile_id, p_agreement.taken_by)
+		and public.qorpera_agreement_mails_on() and public.qorpera_agreement_reaches(p_agreement.taken_by)
+$$;
+
+create function public.qorpera_agreement_reach_looked_at(p_agreement public.qorpera_agreements, p_at timestamptz)
+returns void language plpgsql security definer set search_path = '' as $$
+declare v_kind text; v_seq bigint;
+begin
+	if not public.qorpera_agreement_mails_on() then return; end if;
+	if public.qorpera_agreement_reaches(p_agreement.taken_by) then
+		delete from public.qorpera_agreement_news where agreement_id = p_agreement.id and user_id = p_agreement.taken_by and opened = p_agreement.opened and occasion = 'unreached';
+		if not found then return; end if;
+		v_kind := 'reached';
+		perform public.qorpera_agreement_told(p_agreement.id, p_agreement.taken_by);
+	else
+		if not public.qorpera_agreement_tells(p_agreement, p_agreement.taken_by, 'unreached', p_at) then return; end if;
+		v_kind := 'unreached';
+	end if;
+	v_seq := public.qorpera_thread_platform_notes(p_agreement.thread_id, 'said', format(case v_kind when 'reached' then 'Mails reach %s again, so agreement %s may be promised.'
+		else 'No mail reaches %s, who has taken agreement %s, so nobody reminds them and it is only an offer. They have to confirm their address in Qorpera, or somebody else here takes it.' end, p_agreement.taken_by_name, p_agreement.number), null, true, true);
+	update public.qorpera_thread_entries set agreement_id = p_agreement.id where thread_id = p_agreement.thread_id and seq = v_seq;
+	perform public.qorpera_agreement_happens(p_agreement, v_kind, null, p_agreement.taken_by_name, null, v_seq);
+	perform public.qorpera_agreement_asks_agent(p_agreement, p_at, false);
+end $$;
 
 -- WHY: looked at again when it is handed over, so that nobody reads in a mail what somebody has answered since. What the agent wrote stays on the card; the mail has who, where and when.
 create function public.qorpera_agreement_mail(p_news public.qorpera_agreement_news, p_at timestamptz)
@@ -81,7 +130,9 @@ declare v_news public.qorpera_agreement_news%rowtype;
 begin
 	if auth.role() is distinct from 'service_role' then raise exception 'Agreement mails are the platform''s own' using errcode = '42501'; end if;
 	if (nullif(btrim(p_provider_message_id), '') is null) = (p_error is null) then raise exception 'an agreement mail is sent or it is not' using errcode = '22023'; end if;
-	update public.qorpera_agreement_news set sent_at = case when p_error is null then clock_timestamp() end, provider_message_id = left(btrim(p_provider_message_id), 256),
+	update public.qorpera_agreement_news set refused_at = case when p_error is not null and p_retryable is not true then clock_timestamp() end,
+		refused_to = case when p_error is not null and p_retryable is not true then (select md5(lower(btrim(coalesce(account.email, '')))) from auth.users as account where account.id = user_id) end,
+		sent_at = case when p_error is null then clock_timestamp() end, provider_message_id = left(btrim(p_provider_message_id), 256),
 		last_error = left(coalesce(nullif(btrim(p_error), ''), case when p_error is not null then 'The mail failed' end), 500), over = p_error is null or p_retryable is not true,
 		next_try_at = case when p_error is not null and p_retryable is true then clock_timestamp() + interval '10 minutes' end, lease_id = null
 	where mail_id = p_mail_id and lease_id = p_lease_id and not over returning * into v_news;
@@ -90,9 +141,35 @@ begin
 end $$;
 
 do $$
+declare
+	v_patches constant text[][] := array[
+		array['public.qorpera_agreement_looked_after(uuid,timestamptz)', E'\tif public.qorpera_agreement_is_taken(v_held) then\n', E'\tif public.qorpera_agreement_is_taken(v_held) then\n\t\tperform public.qorpera_agreement_reach_looked_at(v_held, p_at);\n'],
+		array['public.qorpera_agreement_answer(public.qorpera_agreements)', E'and means to do it, but nobody here is reminded by mail yet. Promise nothing.', E'and means to do it, but no mail reminds them. Promise nothing.'],
+		-- WHY: with a member's name for the one outside, a line of theirs would read as that member's word. A customer may share a name, and then there is a way to reach them that is nobody's here.
+		array['public.qorpera_thread_agrees(jsonb,jsonb)', E'\tif public.qorpera_threads_insider(v_thread.profile_id, v_new.outside_reach) then\n\t\treturn public.qorpera_thread_refuses(''not_outside'', ''with is somebody outside the company. Who does it here goes into for.''); end if;\n',
+			E'\tif public.qorpera_threads_insider(v_thread.profile_id, v_new.outside_reach) or v_new.outside_reach is null and exists (select 1 from public.qorpera_profile_members as member\n'
+			|| E'\t\twhere member.profile_id = v_thread.profile_id and lower(public.qorpera_threads_member_name(member.profile_id, member.user_id)) = lower(v_new.outside_name)) then\n'
+			|| E'\t\treturn public.qorpera_thread_refuses(''not_outside'', ''with is somebody outside the company. Who does it here goes into for. When somebody outside has the same name as one here, say in reach how to get hold of them.''); end if;\n'],
+		-- WHY: who took it has the last word about it; that a mail does not reach them is the platform's.
+		array['public.qorpera_thread_agreements(public.qorpera_threads,timestamptz)', E'answer.kind not in (''made'', ''moved'', ''cancelled'')', E'answer.kind not in (''made'', ''moved'', ''cancelled'', ''unreached'', ''reached'')'],
+		array['public.qorpera_agreements_note(uuid)', E'when ''left'' then '' had taken it and is not here any more''', E'when ''left'' then '' had taken it and is not here any more'' when ''unreached'' then '' has taken it, but no mail reminds them, so do not promise it'''],
+		array['public.qorpera_agreements_note(uuid)', E'(''seen'', ''cannot'', ''fell_through'', ''left'')', E'(''seen'', ''cannot'', ''fell_through'', ''left'', ''unreached'', ''reached'')']];
+	v_definition text;
+	v_i integer;
+begin
+	for v_i in 1 .. array_length(v_patches, 1) loop
+		v_definition := pg_get_functiondef(v_patches[v_i][1]::regprocedure);
+		if (char_length(v_definition) - char_length(replace(v_definition, v_patches[v_i][2], ''))) / char_length(v_patches[v_i][2]) <> 1 then
+			raise exception '20261001531000 does not know % any more (%)', v_patches[v_i][1], v_i; end if;
+		execute replace(v_definition, v_patches[v_i][2], v_patches[v_i][3]);
+	end loop;
+end $$;
+
+do $$
 declare v_function regprocedure; v_definition text; v_old constant text := E'\tif not public.qorpera_login_mails_enabled() then return false; end if;\n';
 begin
 	foreach v_function in array array['public.qorpera_agreement_mails_on()', 'public.qorpera_agreement_mail(public.qorpera_agreement_news,timestamptz)', 'public.qorpera_agreement_mails_open(timestamptz)',
+		'public.qorpera_agreement_reaches(uuid)', 'public.qorpera_agreement_may_promise(public.qorpera_agreements)', 'public.qorpera_agreement_reach_looked_at(public.qorpera_agreements,timestamptz)',
 		'public.qorpera_claim_agreement_mails(integer,uuid)', 'public.qorpera_finish_agreement_mail(uuid,uuid,text,text,boolean)']::regprocedure[] loop
 		execute format('revoke all on function %s from public, anon, authenticated, service_role, qorpera_secret_broker', v_function);
 	end loop;

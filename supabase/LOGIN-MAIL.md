@@ -96,7 +96,10 @@ update public.qorpera_login_mail_settings set agreements = true, updated_at = cl
 ```
 
 **This switch decides more than mails.** An agent may promise a customer only what a member has taken, and only while this
-is on and `qorpera_platform_mails` names no trouble with the login mails. Until then it offers and nothing more, and a thread
+is on, `qorpera_platform_mails` names no trouble with the login mails, and a mail reaches that member: their address is
+confirmed, and the sender has refused none to it for good. When one is refused, or the address is not confirmed, the
+agreement is an offer again, the agent hears why, and the member sees it in the app. A mail that bounces after the sender
+took it is not seen. Until then it offers and nothing more, and a thread
 sends no letters by itself. Before it is turned on, `login-mail` has to be live from this version on, and one mail has to have arrived. The same line with
 `false` stops the mails and the promising at once.
 

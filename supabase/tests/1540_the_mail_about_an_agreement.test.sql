@@ -12,8 +12,13 @@ create function pg_temp.am_on(p_on boolean default true) returns void language s
 create function pg_temp.am_soon() returns jsonb language sql as $$
 	select jsonb_build_object('day', to_char((clock_timestamp() + interval '5 hours') at time zone 'Europe/Copenhagen', 'YYYY-MM-DD'), 'time', to_char((clock_timestamp() + interval '5 hours') at time zone 'Europe/Copenhagen', 'HH24:MI'))
 $$;
-update auth.users set email_confirmed_at = clock_timestamp() where id in (pg_temp.ag_ida(), pg_temp.ag_olga(), pg_temp.cis_dana());
 insert into public.qorpera_member_app_languages(user_id, language) values (pg_temp.ag_olga(), 'da');
+create function pg_temp.am_promises() returns boolean language sql as $$
+	select (public.qorpera_thread_agreements(pg_temp.tr_thread(), clock_timestamp()) #>> '{0,mayPromise}')::boolean
+$$;
+create function pg_temp.am_last() returns text language sql as $$
+	select entry.says from public.qorpera_thread_entries as entry where entry.thread_id = (pg_temp.tr_thread()).id and entry.from_kind = 'platform' and entry.agreement_id is not null order by entry.seq desc limit 1
+$$;
 savepoint am_ready;
 
 do $$
@@ -103,6 +108,90 @@ begin
 	insert into public.qorpera_agreement_news(agreement_id, user_id, opened, occasion) select known.id, pg_temp.ag_olga(), known.opened, 'untaken' from public.qorpera_agreements as known;
 	perform pg_temp.base_assert((select public.qorpera_agreement_mail(news, public.qorpera_agreement_starts(known) + interval '14 hours') is not null and public.qorpera_agreement_mail(news, public.qorpera_agreement_starts(known) + interval '16 hours') is null
 		from public.qorpera_agreement_news as news join public.qorpera_agreements as known on known.id = news.agreement_id), '7: for a day without a time a mail goes until its evening, and not the day after');
+end $$;
+rollback to savepoint am_ready;
+
+do $$
+declare v_binding jsonb := pg_temp.tr_starts(); v jsonb;
+begin
+	perform pg_temp.am_on();
+	update auth.users set email_confirmed_at = null where id = pg_temp.ag_ida();
+	perform pg_temp.ag_makes(v_binding, 'a');
+	perform pg_temp.ag_answers(pg_temp.ag_ida(), 'seen');
+	v := pg_temp.ag_makes(v_binding, 'b', '{"agreement":1}');
+	perform pg_temp.base_assert(not pg_temp.am_promises() and v @> '{"mayPromise":false,"says":"Ida has seen it and means to do it, but no mail reminds them. Promise nothing."}', '9: whoever has no confirmed address is reminded by nobody, so it is no promise: ' || v::text);
+	perform pg_temp.tr_calls(v_binding, 'qorpera_thread_words', jsonb_build_object('p_heard_to', (pg_temp.tr_thread()).last_seq));
+	perform pg_temp.tr_over(v_binding);
+	perform pg_temp.ag_rests();
+	perform pg_temp.base_assert(pg_temp.ag_woken() and pg_temp.am_last() = 'No mail reaches Ida, who has taken agreement 1, so nobody reminds them and it is only an offer. They have to confirm their address in Qorpera, or somebody else here takes it.', '9: and the thread hears why: ' || coalesce(pg_temp.am_last(), 'nothing'));
+	perform pg_temp.base_assert(pg_temp.ag_sees(pg_temp.ag_ida()) @> '{"state":"taken","happened":[{"kind":"unreached","by":"Ida"}]}' and pg_temp.ag_told() = 'Ida unreached' and public.qorpera_thread_agreements(pg_temp.tr_thread(), clock_timestamp()) #>> '{0,lastWord,kind}' = 'seen', '9: Ida keeps it, and is told on the page: ' || pg_temp.ag_told());
+	v_binding := pg_temp.tr_starts();
+	perform pg_temp.tr_calls(v_binding, 'qorpera_thread_words', jsonb_build_object('p_heard_to', (pg_temp.tr_thread()).last_seq));
+	perform pg_temp.tr_over(v_binding);
+	perform pg_temp.ag_rests();
+	perform pg_temp.base_assert(not pg_temp.ag_woken(), '9: once');
+	update auth.users set email_confirmed_at = clock_timestamp() where id = pg_temp.ag_ida();
+	perform pg_temp.base_assert(pg_temp.ag_woken() and pg_temp.am_promises() and pg_temp.am_last() = 'Mails reach Ida again, so agreement 1 may be promised.', '9: confirmed, it may be promised, and the thread hears that as well: ' || pg_temp.am_last());
+	update auth.users set email = ' ' where id = pg_temp.ag_ida();
+	perform pg_temp.base_assert(not pg_temp.am_promises(), '9: an empty address is none');
+end $$;
+rollback to savepoint am_ready;
+
+do $$
+declare v_binding jsonb := pg_temp.tr_starts(); v jsonb;
+begin
+	perform pg_temp.am_on();
+	perform pg_temp.ag_makes(v_binding, 'a');
+	perform pg_temp.ag_answers(pg_temp.ag_ida(), 'seen');
+	perform pg_temp.base_assert(pg_temp.am_promises(), '10: taken, and reminded');
+	perform pg_temp.tr_calls(v_binding, 'qorpera_thread_words', jsonb_build_object('p_heard_to', (pg_temp.tr_thread()).last_seq));
+	perform pg_temp.tr_over(v_binding);
+	perform pg_temp.ag_rests();
+	perform pg_temp.ag_at('20 hours');
+	update public.qorpera_agreement_news set at = clock_timestamp();
+	v := pg_temp.am_claims() -> 0;
+	perform pg_temp.base_assert(pg_temp.am_ends(v, 'busy', true) = 'again', '10: one that is busy is tried again');
+	perform pg_temp.base_assert(pg_temp.am_promises(), '10: and has not failed yet');
+	update public.qorpera_agreement_news set next_try_at = clock_timestamp();
+	v := pg_temp.am_claims() -> 0;
+	perform pg_temp.base_assert(pg_temp.am_ends(v, 'No such address') = 'failed', '10: one that is not taken is not tried again');
+	perform pg_temp.base_assert(not pg_temp.am_promises(), '10: when one has failed for good it is an offer again: ' || (select jsonb_agg(to_jsonb(news)) from public.qorpera_agreement_news as news)::text);
+	perform pg_temp.base_assert(pg_temp.ag_woken() and pg_temp.am_last() like 'No mail reaches Ida, who has taken agreement 1,%', '10: and the thread hears it at once: ' || coalesce(pg_temp.am_last(), 'nothing'));
+	perform pg_temp.base_assert((select count(*) = 1 from public.qorpera_agreement_news where refused_to is not null and refused_to !~ '@'), '10: no address is kept for that');
+	update auth.users set email = 'ida.new@example.test' where id = pg_temp.ag_ida();
+	perform pg_temp.base_assert(pg_temp.am_promises(), '10: another address counts anew');
+	update auth.users set email = 'ida39@example.test' where id = pg_temp.ag_ida();
+	perform pg_temp.base_assert(not pg_temp.am_promises(), '10: the old one does not');
+	insert into public.qorpera_agreement_news(agreement_id, user_id, opened, occasion, over, sent_at) select known.id, pg_temp.ag_ida(), 99, 'moved', true, clock_timestamp() + interval '1 second' from public.qorpera_agreements as known;
+	perform pg_temp.base_assert(pg_temp.am_promises(), '10: until a later mail has gone to it after all');
+end $$;
+rollback to savepoint am_ready;
+
+do $$
+declare v_binding jsonb := pg_temp.tr_starts(); v_note text;
+begin
+	perform pg_temp.am_on();
+	update auth.users set email_confirmed_at = null where id = pg_temp.ag_ida();
+	perform pg_temp.ag_makes(v_binding, 'a');
+	perform pg_temp.tr_over(v_binding);
+	perform pg_temp.tr_dana(format('select public.qorpera_change_thread(%L, ''{"state":"ended"}'')', (pg_temp.tr_thread()).id));
+	update public.qorpera_surface_automations set enabled = true, status = 'idle', next_run_at = clock_timestamp() + interval '20 hours' where profile_id = pg_temp.clp_company() and key = 'cofounder-pulse';
+	perform pg_temp.ag_answers(pg_temp.ag_ida(), 'seen');
+	perform public.qorpera_agreements_pass(clock_timestamp());
+	v_note := public.qorpera_agreements_note(pg_temp.clp_company());
+	perform pg_temp.base_assert(v_note like '%Ida has taken it, but no mail reminds them, so do not promise it.%', '11: the check-in does not promise it either: ' || coalesce(v_note, 'nothing'));
+end $$;
+rollback to savepoint am_ready;
+
+do $$
+declare v_binding jsonb := pg_temp.tr_starts(); v_name text; v jsonb;
+begin
+	foreach v_name in array array['dana', 'Rita'] loop
+		v := pg_temp.tr_calls(v_binding, 'qorpera_thread_agrees', jsonb_build_object('p_agreement', jsonb_build_object('key', v_name, 'what', 'Look at the kitchen.', 'with', jsonb_build_object('name', v_name), 'said', jsonb_build_array(jsonb_build_object('by', v_name, 'says', 'I will come.')))));
+		perform pg_temp.base_assert(v ->> 'refused' = 'not_outside' and v ->> 'says' like '%say in reach%', '12: nobody here is made somebody outside by their name, also one who only reads: ' || v::text);
+	end loop;
+	v := pg_temp.ag_makes(v_binding, 'a', '{"with":{"name":"Dana","reach":"dana@example.invalid"},"said":[{"by":"Dana","says":"Yes."}]}');
+	perform pg_temp.base_assert(v ->> 'agreement' = '1', '12: a customer may be called Dana as well: ' || v::text);
 end $$;
 rollback to savepoint am_ready;
 
