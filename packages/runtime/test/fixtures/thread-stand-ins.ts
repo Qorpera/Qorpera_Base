@@ -281,6 +281,7 @@ async function callTool(socketPath: string, name: string, args: JsonValue): Prom
 }
 
 export class StandInDatabase {
+	leaseIsLost = false;
 	turn: ThreadTurn;
 	readonly waiting: ThreadWord[] = [];
 	stop: ThreadWords["stop"] = null;
@@ -431,7 +432,10 @@ export async function threadTurnFixture(
 	const call = async (method: string, args: Record<string, unknown>): Promise<unknown> => {
 		if (method.startsWith("qorpera_thread_")) return await database.call(method, args);
 		database.order.push(method);
-		if (method === "qorpera_authorize_coding_turn") return { ...authority, coding };
+		if (method === "qorpera_authorize_coding_turn") {
+			if (database.leaseIsLost) throw new Error("Coding turn authority unavailable");
+			return { ...authority, coding };
+		}
 		if (method === "qorpera_read_coding_turn_context")
 			return {
 				schema: "qorpera.coding-turn-context/v2",
