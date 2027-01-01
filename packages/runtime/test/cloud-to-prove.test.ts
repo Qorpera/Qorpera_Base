@@ -184,17 +184,17 @@ describe("what must be true", () => {
 	it("has a stranger look at a finding, and not at the sentence it speaks against", () => {
 		const turn = {
 			kind: "finding",
-			says: "The app measures a table within a centimetre.",
-			saw: "It holds in 7 of 32 cases.",
+			says: "The page answers within a second.",
+			saw: "It holds in 5 of 20 cases.",
 			repeat: "Run node check/cases.mjs: it prints both counts.",
-			part: "within a centimetre",
+			part: "within a second",
 			commitSha: "c".repeat(40),
 			liveSha: "d".repeat(40),
 			before: "I could not start it.",
 		};
 		const brief = buildSurfaceTurnBrief({ ...session, toProve: parseToProveTurn(turn) });
-		expect(brief).toContain('came to believe that it is not so: "The app measures a table within a centimetre."');
-		expect(brief).toContain('What they say they saw: "It holds in 7 of 32 cases."');
+		expect(brief).toContain('came to believe that it is not so: "The page answers within a second."');
+		expect(brief).toContain('What they say they saw: "It holds in 5 of 20 cases."');
 		expect(brief).toContain("Run node check/cases.mjs");
 		expect(brief).toContain(`git archive ${"c".repeat(40)}`);
 		expect(brief, "its maker's change may be what breaks it").toContain("holds a change of their own");
@@ -233,11 +233,11 @@ describe("what must be true", () => {
 		}));
 		const write = vi.fn(async () => {});
 		const tool = withFoundFalse(createCodingReportProgressTool(id(5), { reportProgress }), write);
-		const found = { part: "the size", saw: " 7 of 32. ", repeat: "Run it." };
-		const instead = { says: "The range shown holds the true size.", shownWhen: "Open it: a range." };
+		const found = { part: "the size", saw: " 5 of 20. ", repeat: "Run it." };
+		const instead = { says: "The page says how long it takes.", shownWhen: "Open it: a range." };
 		await run(tool, { toProveFalse: { ...found, instead } });
 		expect(write).toHaveBeenLastCalledWith(
-			{ part: "the size", saw: "7 of 32.", repeat: "Run it.", instead },
+			{ part: "the size", saw: "5 of 20.", repeat: "Run it.", instead },
 			context.signal,
 		);
 		expect(reportProgress).not.toHaveBeenCalled();
@@ -246,9 +246,9 @@ describe("what must be true", () => {
 		expect(reportProgress).toHaveBeenCalledTimes(1);
 		const wrongs: JsonValue[] = [
 			{},
-			{ saw: "7 of 32" },
+			{ saw: "5 of 20" },
 			{ repeat: "Run it" },
-			{ saw: "7 of 32", repeat: "Run it" },
+			{ saw: "5 of 20", repeat: "Run it" },
 			{ ...found, proven: true },
 			{ ...found, instead: { says: "A" } },
 		];
@@ -258,8 +258,8 @@ describe("what must be true", () => {
 	it("tells a later turn what was found, and that new work needs its own sentence", () => {
 		const turn = {
 			kind: "found",
-			says: "A table is right.",
-			saw: "7 of 32.",
+			says: "The page answers in time.",
+			saw: "5 of 20.",
 			looked: true,
 			same: true,
 			owes: true,
@@ -268,7 +268,7 @@ describe("what must be true", () => {
 		const brief = (more: Record<string, unknown>) =>
 			buildSurfaceTurnBrief({ ...session, toProve: parseToProveTurn({ ...turn, ...more }) });
 		expect(brief({})).toContain(
-			'set out to show "A table is right." and found it false: "7 of 32." A stranger saw the same',
+			'set out to show "The page answers in time." and found it false: "5 of 20." A stranger saw the same',
 		);
 		expect(brief({})).toContain("Before any new work, say what it will show");
 		expect(brief({ same: false })).toContain("A stranger did not see it, so that sentence is open again");

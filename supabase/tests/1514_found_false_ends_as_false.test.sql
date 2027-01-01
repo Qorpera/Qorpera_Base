@@ -53,7 +53,7 @@ begin
 	where id = p_session;
 end $$;
 create function pg_temp.ff_false(p_instead boolean default false) returns jsonb language sql as $$
-	select '{"part":"the true price","saw":"The price is right in 7 of 32 cases.","repeat":"Run check/cases.mjs."}'::jsonb || case when p_instead then
+	select '{"part":"the true price","saw":"The price is right in 5 of 20 cases.","repeat":"Run check/cases.mjs."}'::jsonb || case when p_instead then
 		'{"instead":{"says":"The range shown holds the true price.","shownWhen":"Open the page: a range stands there."}}'::jsonb else '{}' end
 $$;
 create function pg_temp.ff_lands(p_session uuid) returns boolean language sql as $$
@@ -129,7 +129,7 @@ begin
 	perform pg_temp.cis_turn((pg_temp.st_stranger(v)).id);
 	v_read := pg_temp.st_read((pg_temp.st_stranger(v)).id) -> 'toProve';
 	perform pg_temp.base_assert(v_read = jsonb_build_object('kind', 'finding', 'says', 'A visitor sees what it costs.', 'part', 'the true price',
-		'saw', 'The price is right in 7 of 32 cases.', 'repeat', 'Run check/cases.mjs.', 'commitSha', repeat('2', 40), 'liveSha', repeat('1', 40), 'before', null),
+		'saw', 'The price is right in 5 of 20 cases.', 'repeat', 'Run check/cases.mjs.', 'commitSha', repeat('2', 40), 'liveSha', repeat('1', 40), 'before', null),
 		'2: it knows both the version with the maker''s change and the one that is live: ' || v_read::text);
 end $$;
 rollback to savepoint ff_ready;
@@ -138,15 +138,15 @@ do $$
 declare v uuid := pg_temp.cis('built')::uuid; v_heard text;
 begin
 	perform pg_temp.ff_builds(v, '2', pg_temp.ff_false(true));
-	perform pg_temp.st_tries(v, 'passed', 'I ran it: 7 of 32.');
+	perform pg_temp.st_tries(v, 'passed', 'I ran it: 5 of 20.');
 	perform pg_temp.base_assert((pg_temp.tp_entry(1)).ended_as = 'false' and (pg_temp.tp_entry(1)).ended_by_session_id = v
-		and (pg_temp.tp_entry(1)).ended_note = 'The price is right in 7 of 32 cases. A stranger saw the same: I ran it: 7 of 32.', '3: seen by a stranger too, it ends as false');
+		and (pg_temp.tp_entry(1)).ended_note = 'The price is right in 5 of 20 cases. A stranger saw the same: I ran it: 5 of 20.', '3: seen by a stranger too, it ends as false');
 	perform pg_temp.base_assert(pg_temp.ff_strangers(v) = 'looks, tries' and (pg_temp.st_stranger(v)).prompt like 'The range shown holds the true price.%' and pg_temp.st_hears() = '',
 		'3: what holds is tried by its own sentence, and nobody is woken in between');
 	perform pg_temp.st_tries(v, 'passed', 'The range is there.');
 	perform pg_temp.base_assert((pg_temp.cis_session(v)).state = 'ready' and (pg_temp.tp_entry(2)).ended_as = 'proven', '3: and is proven');
 	v_heard := pg_temp.st_hears();
-	perform pg_temp.base_assert(v_heard = E'verified_ready: Found false, and a stranger saw the same: "A visitor sees what it costs." The price is right in 7 of 32 cases.'
+	perform pg_temp.base_assert(v_heard = E'verified_ready: Found false, and a stranger saw the same: "A visitor sees what it costs." The price is right in 5 of 20 cases.'
 		|| E'\nA stranger tried it, and it works. The range is there.', '3: the Co-Founder hears both, once: ' || v_heard);
 	perform pg_temp.base_assert((select count(*) = 1 from public.qorpera_coding_session_turns as turn where turn.worker_id = (pg_temp.cis_session(v)).worker_id), '3: in one turn of work');
 	perform pg_temp.cis_all_paid('3');
@@ -206,9 +206,9 @@ do $$
 declare v uuid := pg_temp.cis('built')::uuid; v_next uuid; v_read jsonb;
 begin
 	perform pg_temp.ff_builds(v, '2', pg_temp.ff_false(true));
-	perform pg_temp.st_tries(v, 'failed', 'It prints 30 of 32.');
+	perform pg_temp.st_tries(v, 'failed', 'It prints 19 of 20.');
 	perform pg_temp.base_assert((pg_temp.tp_entry(1)).place = 'list' and (pg_temp.tp_entry(1)).ended_as is null and (pg_temp.tp_entry(1)).fails = 0
-		and (pg_temp.tp_entry(1)).last_seen = 'Called false, but a stranger did not see it: It prints 30 of 32.'
+		and (pg_temp.tp_entry(1)).last_seen = 'Called false, but a stranger did not see it: It prints 19 of 20.'
 		and (public.qorpera_to_prove_taker((pg_temp.tp_entry(1)).id)).id is null, '7: what a stranger cannot see is no finding, and the entry is free again');
 	perform pg_temp.base_assert(pg_temp.ff_strangers(v) = 'looks, tries' and not exists (select 1 from public.qorpera_surface_build_handbacks where session_id = v), '7: it sends no work back');
 	perform pg_temp.st_tries(v, 'failed', 'No range.');
@@ -220,7 +220,7 @@ begin
 	perform pg_temp.ff_builds(v_next, '5', '{"shown":true}');
 	perform pg_temp.cis_turn((pg_temp.st_stranger(v_next)).id);
 	v_read := pg_temp.st_read((pg_temp.st_stranger(v_next)).id) -> 'toProve';
-	perform pg_temp.base_assert(v_read ->> 'kind' = 'stranger' and v_read ->> 'doubted' = 'the true price' and v_read::text not like '%7 of 32%',
+	perform pg_temp.base_assert(v_read ->> 'kind' = 'stranger' and v_read ->> 'doubted' = 'the true price' and v_read::text not like '%5 of 20%',
 		'7: the next stranger hears which part was doubted, and not by whom or why: ' || v_read::text);
 end $$;
 rollback to savepoint ff_ready;
@@ -345,7 +345,7 @@ begin
 	perform pg_temp.st_tries(v, 'passed', 'I saw it.');
 	v_heard := pg_temp.st_hears();
 	perform pg_temp.base_assert((pg_temp.tp_entry(1)).ended_as = 'false' and (pg_temp.cis_session(v)).state not in ('failed', 'needs_input', 'queued')
-		and v_heard = 'verified_ready: Found false, and a stranger saw the same: "A visitor sees what it costs." The price is right in 7 of 32 cases.', '14: a finding alone is a whole piece of work: ' || v_heard);
+		and v_heard = 'verified_ready: Found false, and a stranger saw the same: "A visitor sees what it costs." The price is right in 5 of 20 cases.', '14: a finding alone is a whole piece of work: ' || v_heard);
 end $$;
 rollback to savepoint ff_ready;
 

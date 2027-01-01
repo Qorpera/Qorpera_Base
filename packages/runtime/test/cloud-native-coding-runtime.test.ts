@@ -2151,7 +2151,7 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 	});
 
 	it("asks a session that found its sentence false what does hold, before it is done", async () => {
-		const found = { part: "the size", saw: "7 of 32.", repeat: "Run it." };
+		const found = { part: "the size", saw: "5 of 20.", repeat: "Run it." };
 		const instead = { says: "The range holds it.", shownWhen: "Open it." };
 		const { writeVerdict } = await handsIn({ toProve: take }, async (call) => {
 			await call("coding_report_progress", { toProveFalse: found });
@@ -2171,7 +2171,7 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 	});
 
 	it("keeps asking in a later turn, until the sentence of what holds is written", async () => {
-		const found = { kind: "found", says: "A.", saw: "7 of 32.", list: "", verdict: true, same: null };
+		const found = { kind: "found", says: "A.", saw: "5 of 20.", list: "", verdict: true, same: null };
 		await handsIn({ toProve: { ...found, looked: false, owes: true } }, async (call) => {
 			await expect(call("coding_finish", handIn("b"))).rejects.toThrow("toProveFalse.instead");
 		}).catch(() => {});
