@@ -49,6 +49,7 @@ insert into api_function_allowlist(signature, anon, authenticated, reason) value
 	('public.qorpera_approve_session_turn_sponsorship(uuid,uuid,bigint,uuid,uuid,text)', true, true, 'member: always raises; anon only through the platform default'),
 	('public.qorpera_archive_coding_session(uuid,uuid)', false, true, 'member: auth.uid() + membership/ownership'),
 	('public.qorpera_archive_review_rule(uuid,uuid)', false, true, 'member: auth.uid() + membership/ownership'),
+	('public.qorpera_ask_claude_year_key(uuid,uuid,uuid)', false, true, 'member: auth.uid() must have begun the pending Claude sign-in and own the login it takes the place of (20261001514000)'),
 	('public.qorpera_ask_works_for(uuid,uuid,uuid)', false, true, 'member: auth.uid() + membership; no viewers; others'' agents only by the member they work for or an owner/admin (20260930700000)'),
 	('public.qorpera_assign_runner_job(uuid,uuid,uuid,uuid,text,integer)', true, true, 'internal: auth.role() = service_role + token/capability hash; anon only through the platform default, authenticated only through the platform default'),
 	('public.qorpera_begin_chatgpt_plan_sign_in(uuid,uuid,uuid,uuid,text,integer)', false, true, 'member: auth.uid() + own member compute identity; refused while ChatGPT plan logins are switched off'),

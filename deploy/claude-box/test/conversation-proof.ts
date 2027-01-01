@@ -587,6 +587,8 @@ async function run(name: string): Promise<void> {
 				open: async (_signal, known) =>
 					known !== undefined
 						? { current: true, version: 1 }
+						: process.env.PROOF_YEAR_KEY
+						? { claudeLoginId: randomUUID(), version: 1, yearKey: `sk-ant-oat01-${CANARY}${"y".repeat(80)}` }
 						: {
 								claudeLoginId: randomUUID(),
 								version: 1,

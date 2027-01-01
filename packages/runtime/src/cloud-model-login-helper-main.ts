@@ -198,18 +198,19 @@ export async function runModelLoginHelperMain(environment: NodeJS.ProcessEnv = p
 		scratchParent: temporaryRoot,
 		beforeLaunch,
 	});
+	const claudeReads = claudePath
+		? new ClaudeLoginReader({ claudePath, temporaryRoot, isolation, beforeLaunch })
+		: undefined;
 	const signIns = new CodexSignIns({
 		driver,
 		temporaryRoot,
 		limit: signInLimit,
 		companyLimit: signInCompanyLimit,
 		claude: claudePath !== undefined,
+		...(claudeReads ? { yearKeys: claudeReads } : {}),
 	});
 	if (claudePath)
 		console.error("Model login helper: Claude sign-ins and Claude login checks on (pinned Claude Code).");
-	const claudeReads = claudePath
-		? new ClaudeLoginReader({ claudePath, temporaryRoot, isolation, beforeLaunch })
-		: undefined;
 	const service = new ModelLoginHelperService({
 		socketPath: absolute(config.socketPath, "Login helper socket"),
 		token,

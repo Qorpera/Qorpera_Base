@@ -280,18 +280,25 @@ export function claudeBoxArguments(
 }
 
 export type ClaudeBoxLogin =
-	| { readonly token: string }
+	| { readonly token: string; readonly folder?: string }
 	| { readonly apiKey: string; readonly folder?: string }
 	| { readonly folder: string };
-export type ClaudeBoxInvocationLogin = "token" | "key" | { readonly folder: string } | { readonly keyFolder: string };
+export type ClaudeBoxInvocationLogin =
+	| "token"
+	| "key"
+	| { readonly folder: string }
+	| { readonly keyFolder: string }
+	| { readonly tokenFolder: string };
 
 function claudeBoxLoginKind(login: ClaudeBoxInvocationLogin): "token" | "key" | "folder" {
 	if (typeof login === "string") return login;
+	if ("tokenFolder" in login) return "token";
 	return "keyFolder" in login ? "key" : "folder";
 }
 
 function claudeBoxConfigFolder(login: ClaudeBoxInvocationLogin, own: string): string {
 	if (typeof login === "string") return own;
+	if ("tokenFolder" in login) return login.tokenFolder;
 	return "keyFolder" in login ? login.keyFolder : login.folder;
 }
 
@@ -313,7 +320,7 @@ export function claudeBoxSecret(login: ClaudeBoxLogin): string | undefined {
 }
 
 export function claudeBoxInvocationLogin(login: ClaudeBoxLogin): ClaudeBoxInvocationLogin {
-	if ("token" in login) return "token";
+	if ("token" in login) return login.folder === undefined ? "token" : { tokenFolder: login.folder };
 	if (!("apiKey" in login)) return { folder: login.folder };
 	return login.folder === undefined ? "key" : { keyFolder: login.folder };
 }
@@ -2031,7 +2038,7 @@ async function startBox(
 				{ mode: 0o400, flag: "wx" },
 			);
 		}
-		if ("token" in login)
+		if ("token" in login && login.folder === undefined)
 			await writeFile(
 				join(s.config, ".claude.json"),
 				`${JSON.stringify({ hasCompletedOnboarding: true, bypassPermissionsModeAccepted: true })}\n`,
@@ -2084,7 +2091,7 @@ async function startBox(
 				configuration,
 				scratchRoot: options.scratchRoot,
 				relayPath: relay.path,
-				login: "apiKey" in login ? { apiKey: login.apiKey } : login,
+				login: "apiKey" in login ? { apiKey: login.apiKey } : "token" in login ? { token: login.token } : login,
 				...(options.proof ? { proof: options.proof } : {}),
 				spawnBox,
 				...(options.keyMeter ? { keyMeter: options.keyMeter } : {}),
