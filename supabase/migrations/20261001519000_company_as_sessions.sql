@@ -561,12 +561,12 @@ begin
 	end if;
 
 	select sum(coalesce(filled.places, room.places))::integer as places, count(*)::integer as plans,
-		count(*) filter (where filled.all_plans) as filled, sum(filled.places) = 0 as full, min(filled.again) as again into v_rooms
+		count(filled.login_id) as filled, sum(filled.places) = 0 as full, min(filled.again) as again into v_rooms
 	from public.qorpera_plan_shares as share
 	cross join lateral (select last.places from public.qorpera_plan_rooms as last
 		where last.share_id = share.id and last.hour > v_now - interval '6 hours' and last.hour <= v_now
 		order by last.hour desc limit 1) as room
-	left join (select plan.login_id, company.all_plans, case when paid.told ->> 'state' = 'used_up' then 0 else plan.places end as places,
+	left join (select plan.login_id, case when paid.told ->> 'state' = 'used_up' then 0 else plan.places end as places,
 				coalesce((paid.told ->> 'resetsAt')::timestamptz, plan.resets_at) as again
 			from public.qorpera_filled_plans(p_profile_id, v_now) as plan
 			join public.qorpera_fill_places_companies as company on company.profile_id = p_profile_id
@@ -597,7 +597,7 @@ begin
 		v_why := case
 			when v_paused is not null then 'paused'
 			when public.qorpera_company_at_zero(p_profile_id, v_now) then 'no_hours'
-			when v_rooms.full and (v_rooms.filled > 1 or v_rooms.filled = 1 and v_login in ('refused', 'signed_out', 'none')) then 'plans_used_up'
+			when v_rooms.full and (v_rooms.filled > 1 or v_login is distinct from 'used_up') then 'plans_used_up'
 			when v_check_in ->> 'offBecause' = 'refused' or v_login = 'refused' then 'refused'
 			when v_login in ('signed_out', 'none', 'nobody', 'off') and (v_check_in ->> 'on')::boolean then v_login
 			when v_login = 'used_up' then 'used_up'

@@ -527,8 +527,8 @@ describe("the company's page", () => {
 			until: new Date(NOW + 3_600_000).toISOString(),
 		};
 		const said = stillWords(view({ still, working: [], workingElsewhere: 0 }), names, NOW)!;
-		expect(said.why).toBe("None of its plans has room for work right now.");
-		expect(said.next).toMatch(/^The first has room again .+, and then it goes on by itself\.$/);
+		expect(said.why).toBe("No plan has room for this company's work right now.");
+		expect(said.next).toMatch(/^There is room again .+, and then it goes on by itself\.$/);
 		expect(JSON.stringify(said)).not.toContain("login is used up");
 	});
 

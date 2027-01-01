@@ -250,10 +250,10 @@ export function stillWords(view: CompanySessionsView, names: CompanyNames, now: 
 		case "plans_used_up":
 			return {
 				title,
-				why: t("None of its plans has room for work right now."),
+				why: t("No plan has room for this company's work right now."),
 				...(still.until
 					? {
-							next: t("The first has room again {time}, and then it goes on by itself.", {
+							next: t("There is room again {time}, and then it goes on by itself.", {
 								time: whenWords(still.until, now),
 							}),
 						}
