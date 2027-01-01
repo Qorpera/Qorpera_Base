@@ -87,7 +87,7 @@ from public.qorpera_thread_hand_ins as hand_in where hand_in.thread_id = '<threa
 
 The database log has `could not begin a round` and `could not end` with the reason when a round fails to open or to close.
 
-How far a thread builds ahead of a yes is `threads_ahead` (1 to 100, 5 at first), for the whole company and at once:
+How far a thread builds ahead of a yes is `threads_ahead` (1 to 19, 5 at first), for the whole company and at once:
 
 ```sql
 update public.qorpera_fill_places_companies set threads_ahead = 8 where profile_id = '<company id>' returning threads_ahead;
