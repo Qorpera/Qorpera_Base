@@ -84,6 +84,7 @@ const day = (changes: Partial<CompanySessionsView["day"]> = {}): CompanySessions
 	callsMade: 0,
 	serviceActs: 0,
 	browserRuns: 0,
+	privateActs: 0,
 	...changes,
 });
 const wentLive = (changes: Partial<CompanyWentLive> = {}): CompanyWentLive => ({
@@ -233,7 +234,7 @@ describe("why the company stands still", () => {
 describe("the last 24 hours", () => {
 	it("says that nothing changed for anybody outside when nothing did", () => {
 		const words = dayWords(view().day, names);
-		expect(words.nothing).toBe("Nothing changed for anybody outside the company.");
+		expect(words.nothing).toBe("As far as Qorpera can see, nothing changed for anybody outside the company.");
 		expect(words.facts).toEqual([{ label: "At work", value: "Nobody", note: "stood still 24 h" }]);
 	});
 
@@ -258,9 +259,11 @@ describe("the last 24 hours", () => {
 
 	it.each([
 		[{ callsMade: 1 }, ["Phone calls", "1 was made"]],
-		[{ serviceActs: 3 }, ["In connected services", "3 things done"]],
+		[{ serviceActs: 3 }, ["In other services", "3 things done"]],
 		[{ browserRuns: 2 }, ["On websites, with a browser", "2 pieces of work"]],
 		[{ mailsSent: 1 }, ["Emails", "1 went out"]],
+		[{ privateActs: 1 }, ["In members' private talks", "1 more"]],
+		[{ privateActs: 4 }, ["In members' private talks", "4 more"]],
 		[{ closed: [{ title: "Website", at: back(9) }] }, ["Closed to the public", "Website"]],
 		[{ live: [wentLive({ opened: true, changes: 0 })] }, ["Opened to everybody", "Website"]],
 		[{ live: [wentLive({ ownHost: true })] }, ["Sent to the company's own host", "Website"]],
@@ -347,6 +350,25 @@ describe("the read", () => {
 		expect(read).toHaveBeenCalledTimes(3);
 		await sessions.refresh();
 		expect(read).toHaveBeenCalledTimes(4);
+		abort.abort();
+	});
+
+	it("lets neither its own clock nor a tab that comes back read again within 20 seconds", async () => {
+		const abort = new AbortController();
+		const at: number[] = [];
+		const sessions = new CompanySessions(async () => {
+			at.push((Date.now() - NOW) / 1000);
+			return view();
+		}, abort.signal);
+		sessions.setActive(true);
+		await vi.advanceTimersByTimeAsync(50_000);
+		sessions.hint("activity");
+		await vi.advanceTimersByTimeAsync(15_000);
+		document.dispatchEvent(new Event("visibilitychange"));
+		document.dispatchEvent(new Event("visibilitychange"));
+		await vi.advanceTimersByTimeAsync(120_000);
+		expect(at.slice(0, 3)).toEqual([0, 50, 70]);
+		for (let index = 1; index < at.length; index++) expect(at[index]! - at[index - 1]!).toBeGreaterThanOrEqual(20);
 		abort.abort();
 	});
 
@@ -485,6 +507,32 @@ describe("the company's page", () => {
 		await to(view({ made: [{ ...site, site: null, state: "closed" }] }));
 		expect(stops[0]!.aborted).toBe(true);
 		expect(frame.isConnected).toBe(false);
+	});
+
+	it("says what it does not see, where the day's details are", async () => {
+		const { to } = await opened(view());
+		const unseen =
+			"Not seen here: what a command on a machine sends by itself, and what a live app's own server sends.";
+		expect(text(".company-each summary")).toBe("What this does not see");
+		expect(text(".company-unseen")).toBe(unseen);
+		await to(view({ day: day({ live: [wentLive()] }) }));
+		expect(text(".company-each summary")).toBe("See each");
+		expect(text(".company-unseen")).toBe(unseen);
+	});
+
+	it("opens a page outside in a tab of its own, and one of the app in this one", async () => {
+		const outside = thing({ kind: "site", address: "https://shop.example/", site: null });
+		const { to } = await opened(view({ made: [outside] }));
+		const card = document.querySelector<HTMLAnchorElement>(".company-thing")!;
+		expect([card.getAttribute("href"), card.target, card.rel]).toEqual([
+			"https://shop.example/",
+			"_blank",
+			"noopener noreferrer",
+		]);
+		await to(view({ made: [{ ...outside, site: { id: id(90), slug: "shop" }, slug: "shop" }] }));
+		expect(document.querySelector(".company-thing")).toBe(card);
+		expect(linkHref(card)).toBe(`#/c/${profileA.profileId}/site/shop`);
+		expect([card.hasAttribute("target"), card.hasAttribute("rel")]).toEqual([false, false]);
 	});
 
 	it("offers the check-in's switch to those who may turn it on, and never turns it off", async () => {

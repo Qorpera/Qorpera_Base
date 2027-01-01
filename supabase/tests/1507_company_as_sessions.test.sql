@@ -129,7 +129,7 @@ begin
 	end loop;
 	foreach v_function in array array['qorpera_company_work_now(uuid,uuid,timestamptz)', 'qorpera_company_needs(uuid,uuid,timestamptz)',
 		'qorpera_company_work_spans(uuid,timestamptz,timestamptz)', 'qorpera_company_check_in(uuid)', 'qorpera_company_made(uuid,timestamptz)',
-		'qorpera_company_day(uuid,timestamptz,timestamptz)', 'qorpera_company_acts_outside(uuid,timestamptz,timestamptz)',
+		'qorpera_company_day(uuid,uuid,timestamptz,timestamptz)', 'qorpera_company_acts_outside(uuid,uuid,timestamptz,timestamptz)',
 		'qorpera_site_row_seen(public.qorpera_company_sites)', 'qorpera_run_waits_for(uuid)', 'qorpera_site_seen_outside(uuid)'] loop
 		perform pg_temp.base_assert(not has_function_privilege('authenticated', 'public.' || v_function, 'execute'), 'no member calls a part: ' || v_function);
 	end loop;
@@ -198,7 +198,7 @@ begin
 	set local session_replication_role = origin;
 end $$;
 do $$
-declare v jsonb; v_since timestamptz;
+declare v jsonb; v_since timestamptz; v_ask uuid;
 begin
 	perform pg_temp.cs_silent('8 minutes');
 	v := pg_temp.cs();
@@ -232,6 +232,14 @@ begin
 	perform pg_temp.cs_has(v -> 'still', '{"worked":true}', 'a company that stopped long ago has worked');
 	perform pg_temp.base_assert((v #>> '{still,since}')::timestamptz between now() - interval '40 days 23 hours 1 minute' and now() - interval '40 days 22 hours 59 minutes'
 		and v #>> '{still,why}' <> 'new', 'and has stood still since then: ' || v::text);
+	v_ask := pg_temp.cs_job(extensions.gen_random_uuid(), jsonb_build_object('lease_expires_at', null, 'finished_at', now() - interval '1 minute'));
+	set local session_replication_role = replica;
+	insert into public.qorpera_runner_assignments select (jsonb_populate_record(attempt, jsonb_build_object('id', extensions.gen_random_uuid(), 'claim_id', extensions.gen_random_uuid(),
+		'run_id', v_ask, 'job_id', job.id, 'created_at', now() - interval '5 minutes', 'accepted_at', now() - interval '5 minutes', 'finished_at', now() - interval '1 minute'))).*
+	from public.qorpera_runner_assignments as attempt, public.qorpera_runner_jobs as job where attempt.run_id = pg_temp.cs_run() and job.run_id = v_ask;
+	update public.qorpera_wake_occurrences set source_kind = 'light-ask' where run_id = v_ask;
+	set local session_replication_role = origin;
+	perform pg_temp.cs_is(pg_temp.cs() -> 'still', v -> 'still', 'a small question to an agent in between is no work of the company, and hides none');
 end $$;
 rollback to savepoint quiet;
 
@@ -436,23 +444,23 @@ end $$;
 rollback to savepoint day;
 
 savepoint outside;
-create function pg_temp.cs_outside() returns jsonb language sql as $$
+create function pg_temp.cs_outside(p_user integer default 1) returns jsonb language sql as $$
 	update public.qorpera_site_turns set at = now() where at > now();
 	select jsonb_strip_nulls(jsonb_build_object('live', nullif(day.told -> 'live', '[]'), 'closed', nullif(day.told -> 'closed', '[]'), 'mails', nullif(day.told -> 'mailsSent', '0'),
-		'calls', nullif(day.told -> 'callsMade', '0'), 'service', nullif(day.told -> 'serviceActs', '0'), 'browser', nullif(day.told -> 'browserRuns', '0')))
-	from (select pg_temp.cs() -> 'day' as told) as day
+		'calls', nullif(day.told -> 'callsMade', '0'), 'service', nullif(day.told -> 'serviceActs', '0'), 'browser', nullif(day.told -> 'browserRuns', '0'), 'private', nullif(day.told -> 'privateActs', '0')))
+	from (select pg_temp.cs(p_user) -> 'day' as told) as day
 $$;
-create function pg_temp.cs_act(p_tool text, p_decision text, p_reason text default 'Reviewed.', p_consumed boolean default false) returns void language sql as $$
+create function pg_temp.cs_act(p_tool text, p_decision text, p_action jsonb default '{}', p_consumed boolean default false) returns void language sql as $$
 	insert into public.qorpera_action_reviews(profile_id, run_id, call_id, staff_agent_id, tool_name, effect, argument_sha256, action, decision, built_in, reason,
 		reviewer_model, approver_scope, answer, answered_at, consumed_at, consumed_run_id, created_at)
-	values (pg_temp.cs_company(), pg_temp.cs_run(), 'cs-' || md5(random()::text), '92400000-0000-4000-8000-000000000030', p_tool, 'external', repeat('c', 64), '{}', p_decision,
-		'none', p_reason, 'reviewer', case when p_decision = 'ask' then 'owners_admins' end, case when p_consumed then 'allow_once' end,
+	values (pg_temp.cs_company(), pg_temp.cs_run(), 'cs-' || md5(random()::text), '92400000-0000-4000-8000-000000000030', p_tool, 'external', repeat('c', 64), p_action, p_decision,
+		'none', 'Reviewed.', 'reviewer', case when p_decision = 'ask' then 'owners_admins' end, case when p_consumed then 'allow_once' end,
 		case when p_consumed then now() end, case when p_consumed then now() end, case when p_consumed then pg_temp.cs_run() end, now())
 $$;
 do $$
 declare v_old uuid := pg_temp.cs_site('wheelhouse', true, now() - interval '30 days'); v_app uuid := pg_temp.cs_site('numbers', true, now() - interval '30 days');
 	v_web uuid := pg_temp.cs_surface('website', 'live_build', 'code_repo', 'website'); v_host uuid := pg_temp.cs_surface('elsewhere', 'live_build', 'code_repo', 'website');
-	v_shut uuid := pg_temp.cs_site('quiet', false, now() - interval '30 days'); v_session uuid; v jsonb;
+	v_shut uuid := pg_temp.cs_site('quiet', false, now() - interval '30 days'); v_session uuid; v_machine uuid := extensions.gen_random_uuid(); v_shop uuid := extensions.gen_random_uuid(); v jsonb;
 begin
 	set local session_replication_role = replica;
 	update public.qorpera_profiles set created_at = now() - interval '60 days' where id = pg_temp.cs_company();
@@ -463,19 +471,21 @@ begin
 	perform pg_temp.cs_act('machine_run', 'allow');
 	perform pg_temp.cs_act('send_mail', 'deny');
 	perform pg_temp.cs_act('gmail_create_draft', 'ask');
-	perform pg_temp.cs_act('machine_screen', 'allow', 'Testing a product or driving an app on a company machine''s desktop is part of every agent''s job, and so on.');
+	perform pg_temp.cs_act('machine_screen', 'allow', '{"ownMachine":true}');
+	perform pg_temp.cs_act('machine_screen', 'allow');
 	perform pg_temp.cs_is(pg_temp.cs_outside(), '{}', 'work on its own machine, and what was refused or still waits, changes nothing outside');
 	perform pg_temp.cs_act('calendar_create_event', 'allow');
-	perform pg_temp.cs_act('machine_run', 'ask', 'It sends a file to a printer''s shop.', true);
+	perform pg_temp.cs_act('machine_run', 'ask', '{}', true);
+	perform pg_temp.cs_act('machine_screen', 'allow', '{"ownMachine":false}');
 	perform pg_temp.cs_act('computer_browser', 'allow');
 	perform pg_temp.cs_act('computer_browser', 'allow');
-	perform pg_temp.cs_is(pg_temp.cs_outside(), '{"service":2,"browser":1}', 'acts in other services are counted, and the work that used a browser');
+	perform pg_temp.cs_is(pg_temp.cs_outside(), '{"service":3,"browser":1}', 'acts in other services are counted, and the work that used a browser');
 	delete from public.qorpera_action_reviews where run_id = pg_temp.cs_run();
 
 	set local session_replication_role = replica;
 	insert into public.qorpera_phone_calls(profile_id, session_id, call_idempotency_key, agent_name, to_e164, to_display, purpose, instructions, status,
-		provider_call_sid, connected_at) values (pg_temp.cs_company(), extensions.gen_random_uuid(), 'cs-call', 'Co-Founder', '+4512345678', '12 34 56 78', 'A price',
-		'Ask what it costs.', 'ended', 'CA' || repeat('1', 32), now() - interval '2 hours');
+		provider_call_sid, connected_at, created_at) select pg_temp.cs_company(), run.session_id, 'cs-call', 'Co-Founder', '+4512345678', '12 34 56 78', 'A price',
+		'Ask what it costs.', 'ended', 'CA' || repeat('1', 32), now() - interval '2 hours', now() - interval '2 hours' from public.qorpera_execution_runs as run where run.id = pg_temp.cs_run();
 	set local session_replication_role = origin;
 	perform pg_temp.cs_is(pg_temp.cs_outside(), '{"calls":1}', 'a phone call reaches somebody');
 	delete from public.qorpera_phone_calls where call_idempotency_key = 'cs-call';
@@ -489,6 +499,53 @@ begin
 	set local session_replication_role = replica;
 	delete from public.qorpera_member_email_drafts where from_address = 'owner@example.test';
 	set local session_replication_role = origin;
+
+	set local session_replication_role = replica;
+	update public.qorpera_execution_runs set audience_kind = 'member_private', audience_user_id = pg_temp.cs_user(1) where id = pg_temp.cs_run();
+	update public.qorpera_shared_sessions set audience_kind = 'member_private', audience_user_id = pg_temp.cs_user(1)
+	where id = (select run.session_id from public.qorpera_execution_runs as run where run.id = pg_temp.cs_run());
+	insert into public.qorpera_member_email_drafts(interaction_id, session_id, user_id, secret_id, from_address, content, status, updated_at)
+	select extensions.gen_random_uuid(), run.session_id, pg_temp.cs_user(1), extensions.gen_random_uuid(), 'owner@example.test', '{}', 'sent', now() - interval '1 hour'
+	from public.qorpera_execution_runs as run where run.id = pg_temp.cs_run();
+	insert into public.qorpera_phone_calls(profile_id, session_id, call_idempotency_key, agent_name, to_e164, to_display, purpose, instructions, status,
+		provider_call_sid, connected_at, created_at) select pg_temp.cs_company(), run.session_id, 'cs-private', 'Co-Founder', '+4512345678', '12 34 56 78', 'A price', 'Ask.',
+		'ended', 'CA' || repeat('2', 32), now() - interval '2 hours', now() - interval '2 hours' from public.qorpera_execution_runs as run where run.id = pg_temp.cs_run();
+	set local session_replication_role = origin;
+	perform pg_temp.cs_act('calendar_create_event', 'allow');
+	perform pg_temp.cs_act('computer_browser', 'allow');
+	perform pg_temp.cs_act('computer_browser', 'allow');
+	perform pg_temp.cs_is(pg_temp.cs_outside(1), '{"mails":1,"calls":1,"service":1,"browser":1}', 'the member whose talk it is sees what was done in it');
+	perform pg_temp.cs_is(pg_temp.cs_outside(2), '{"private":4}', 'the other one a number, and not of what kind');
+	set local session_replication_role = replica;
+	delete from public.qorpera_member_email_drafts; delete from public.qorpera_phone_calls where call_idempotency_key = 'cs-private';
+	delete from public.qorpera_action_reviews where run_id = pg_temp.cs_run();
+	set local session_replication_role = origin;
+	perform pg_temp.cs_is(pg_temp.cs_outside(2), '{}', 'and nothing once there is none');
+
+	update public.qorpera_site_settings set apps_enabled = true;
+	set local session_replication_role = replica;
+	insert into public.qorpera_company_machines(id, profile_id, environment_id, name, purpose, started_by_staff_agent_id, started_by_run_id, started_by_receipt_id,
+		requested_by_user_id, cpus, memory_bytes, disk_bytes, image, lifetime, desired_state)
+	values (v_machine, pg_temp.cs_company(), '92400000-0000-4000-8000-000000000020', 'shop', 'The shop', '92400000-0000-4000-8000-000000000030', pg_temp.cs_run(),
+		extensions.gen_random_uuid(), pg_temp.cs_user(1), 1, 1073741824, 10737418240, 'standard', 'always-on', 'running');
+	insert into public.qorpera_company_sites(id, profile_id, environment_id, slug, title, source_path, kind, machine_id, app_port, app_key_sha256, app_auth_mode, created_by_staff_agent_id,
+		published_at, published_by_staff_agent_id, created_at)
+	values (v_shop, pg_temp.cs_company(), '92400000-0000-4000-8000-000000000020', 'shop', 'The shop', 'apps/shop', 'app', v_machine, 3000, repeat('d', 64), 'public',
+		'92400000-0000-4000-8000-000000000030', now() - interval '4 hours', '92400000-0000-4000-8000-000000000030', now() - interval '9 days');
+	set local session_replication_role = origin;
+	perform pg_temp.cs_has(pg_temp.cs_outside() -> 'live', '[{"title":"The shop"}]', 'an app on a machine of its own is live');
+	update public.qorpera_company_machines set desired_state = 'stopped' where id = v_machine;
+	perform pg_temp.cs_is(pg_temp.cs_outside() -> 'closed', null, 'a machine that sleeps closes nothing: it wakes for a visitor');
+	update public.qorpera_company_machines set desired_state = 'deleted' where id = v_machine;
+	update public.qorpera_company_machines set removed_at = now() where id = v_machine;
+	v := pg_temp.cs_outside();
+	perform pg_temp.cs_has(v, '{"live":[{"title":"The shop"}],"closed":[{"title":"The shop"}]}', 'and goes with its machine: it was live, and is closed');
+	perform pg_temp.cs_is(to_jsonb((select count(*) from public.qorpera_site_turns)), '1', 'once');
+	set local session_replication_role = replica;
+	delete from public.qorpera_site_turns;
+	delete from public.qorpera_company_sites where id = v_shop;
+	set local session_replication_role = origin;
+	perform pg_temp.cs_is(pg_temp.cs_outside(), '{}', 'all is as before');
 
 	update public.qorpera_surfaces set publish_target = 'github_push', external_host_url = 'https://example.com/' where id = v_host;
 	v_session := pg_temp.cs_session(v_host, 'Front page', 'completed');

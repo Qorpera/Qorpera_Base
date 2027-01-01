@@ -521,6 +521,23 @@ describe("account and route ownership", () => {
 		expect(f.root.querySelector(".rail .rail-surfaces")).not.toBeNull();
 	});
 
+	it("says as before that a company has no Co-Founder, where the database has neither", async () => {
+		const f = mounted(`#/c/${profileA.profileId}`);
+		vi.mocked(f.api.listStaff).mockResolvedValue([]);
+		vi.mocked(f.api.getOrganization).mockResolvedValue(undefined);
+		vi.mocked(f.cloud.rpc).mockImplementation(async (name: string) => {
+			throw new CloudRpcError(name, { message: "No function", code: "PGRST202" }, 404);
+		});
+		await draw();
+		await draw();
+		await draw();
+		const main = f.root.querySelector("main")!;
+		expect(main.querySelector(".company-home")).toBeNull();
+		expect(main.querySelector("h1")?.textContent).toBe(profileA.profileName);
+		expect(main.textContent).toContain("This company has no Co-Founder yet");
+		expect(main.textContent).not.toContain("Trying again");
+	});
+
 	it("waits for membership before the company's page, which opens no conversation by itself", async () => {
 		const home = `#/c/${profileA.profileId}`;
 		const f = mounted(home);

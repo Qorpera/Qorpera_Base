@@ -412,13 +412,18 @@ export function dayWords(
 		});
 	if (day.serviceActs > 0)
 		facts.push({
-			label: t("In connected services"),
+			label: t("In other services"),
 			value: day.serviceActs === 1 ? t("1 thing done") : t("{count} things done", { count: day.serviceActs }),
 		});
 	if (day.browserRuns > 0)
 		facts.push({
 			label: t("On websites, with a browser"),
 			value: day.browserRuns === 1 ? t("1 piece of work") : t("{count} pieces of work", { count: day.browserRuns }),
+		});
+	if (day.privateActs > 0)
+		facts.push({
+			label: t("In members' private talks"),
+			value: day.privateActs === 1 ? t("1 more") : t("{count} more", { count: day.privateActs }),
 		});
 	if (day.mailsSent > 0)
 		facts.push({
@@ -430,7 +435,9 @@ export function dayWords(
 			day.seconds >= 86_000 ? t("Last 24 hours") : t("Since it began, {long} ago", { long: length(day.seconds) }),
 		facts: facts.slice(0, FACTS_SHOWN),
 		more: facts.slice(FACTS_SHOWN),
-		...(facts.length === 1 ? { nothing: t("Nothing changed for anybody outside the company.") } : {}),
+		...(facts.length === 1
+			? { nothing: t("As far as Qorpera can see, nothing changed for anybody outside the company.") }
+			: {}),
 	};
 }
 

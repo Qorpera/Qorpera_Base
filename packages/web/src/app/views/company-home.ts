@@ -361,7 +361,14 @@ export class CompanyHome {
 		);
 		const others = day?.strangerCan.slice(1) ?? [];
 		this.#redraw("each", this.#each, [day?.live, others, words?.more], () => {
-			if (!day || (!day.live.length && !others.length && !words?.more.length)) return [];
+			if (!day) return [];
+			const unseen = h(
+				"p",
+				{ class: "company-unseen" },
+				t("Not seen here: what a command on a machine sends by itself, and what a live app's own server sends."),
+			);
+			if (!day.live.length && !others.length && !words?.more.length)
+				return [h("summary", null, t("What this does not see")), unseen];
 			if (day.live.some((item) => item.withoutYes > 0)) this.#each.open = true;
 			return [
 				h("summary", null, t("See each")),
@@ -381,6 +388,7 @@ export class CompanyHome {
 						h("li", null, h("span", null, fact.label), h("span", { class: "company-live-when" }, fact.value)),
 					),
 				),
+				unseen,
 			];
 		});
 	}
@@ -559,7 +567,10 @@ export class CompanyHome {
 			card.shown = shown;
 			if (href) {
 				card.el.setAttribute("href", href);
-				if (!href.startsWith("#")) {
+				const outside = !href.startsWith("#");
+				card.el.toggleAttribute("target", outside);
+				card.el.toggleAttribute("rel", outside);
+				if (outside) {
 					card.el.setAttribute("target", "_blank");
 					card.el.setAttribute("rel", "noopener noreferrer");
 				}

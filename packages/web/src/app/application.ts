@@ -2028,6 +2028,43 @@ export function mountApplication(
 		return promise;
 	}
 
+	function openWithoutSessions(controller: CompanyController): void {
+		const { organizationState, staffLoaded, hierarchy } = controller.store.get();
+		if (!staffLoaded || organizationState === "loading") {
+			showThreadSkeleton(t("Opening company"));
+			return;
+		}
+		const cofounderId = controller.cofounderId();
+		if (cofounderId) {
+			navigate(
+				{ name: "company", profileId: controller.profile.profileId, section: "staff", id: cofounderId },
+				true,
+			);
+			return;
+		}
+		if (main.querySelector(":scope > .company-without-sessions")) return;
+		const first = hierarchy.primary.find((node) => node.kind === "agent");
+		const [before, after] = t("Start with {agent} or pick a conversation in the rail.").split("{agent}");
+		const page = h(
+			"section",
+			{ class: "page company-without-sessions" },
+			h("h1", null, companyDisplayName(controller.profile.profileName)),
+			first
+				? h(
+						"p",
+						null,
+						before,
+						h("a", { href: `#/c/${controller.profile.profileId}/staff/${first.canonicalId}` }, first.label),
+						after,
+					)
+				: h("p", null, t("This company has no staff conversations yet.")),
+		);
+		replace(main, page);
+		void controller.openCofounderConversation().then(({ reason }) => {
+			if (reason && page.isConnected) page.firstElementChild?.after(notice("neutral", reason));
+		});
+	}
+
 	async function resolveStaff(controller: CompanyController, staffId: string): Promise<void> {
 		if (resolvingRoute === routeRevision) return;
 		const revision = routeRevision;
@@ -3485,13 +3522,9 @@ export function mountApplication(
 					showThreadSkeleton(t("Opening company"));
 					return;
 				}
-				const cofounder = companySessionsOf(controller)?.state.missing ? controller.cofounderId() : undefined;
-				if (cofounder) {
+				if (companySessionsOf(controller)?.state.missing) {
 					closeCompanyHome();
-					navigate(
-						{ name: "company", profileId: controller.profile.profileId, section: "staff", id: cofounder },
-						true,
-					);
+					openWithoutSessions(controller);
 					return;
 				}
 				if (!companyHome) {

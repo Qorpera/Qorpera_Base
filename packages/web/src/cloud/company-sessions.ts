@@ -135,6 +135,7 @@ export interface CompanyDay {
 	readonly callsMade: number;
 	readonly serviceActs: number;
 	readonly browserRuns: number;
+	readonly privateActs: number;
 }
 
 export interface CompanySessionsView {
@@ -357,6 +358,7 @@ export function parseCompanySessions(value: unknown): CompanySessionsView {
 			callsMade: boundedInteger(day.callsMade, "company day", 0, MANY),
 			serviceActs: boundedInteger(day.serviceActs, "company day", 0, MANY),
 			browserRuns: boundedInteger(day.browserRuns, "company day", 0, MANY),
+			privateActs: boundedInteger(day.privateActs, "company day", 0, MANY),
 		},
 		made: each(input.made, "company made", parseThing),
 	};
