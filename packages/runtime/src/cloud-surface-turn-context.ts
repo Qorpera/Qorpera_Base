@@ -21,6 +21,7 @@ import {
 	surfaceLookKind,
 	surfaceStarterKind,
 } from "@qorpera/contracts";
+import { findingBrief, type SentenceVerdict } from "./cloud-found-false.ts";
 import type { GeminiTtsModel, GeminiTtsSpeechResult, GeminiTtsVoice } from "./cloud-gemini-tts.ts";
 import { escapeCloudNativeContextJson } from "./cloud-native-company-context.ts";
 import type { CloudNativeToolIdentity } from "./cloud-native-tool-authority.ts";
@@ -696,6 +697,7 @@ export interface SurfaceCodingTurnBinding extends SurfaceTurnBriefInput {
 	) => readonly CloudNativeTool[];
 	readonly getStagedNotePaths?: () => readonly string[];
 	readonly writeOwnSentence?: (says: string, shownWhen: string, signal: AbortSignal) => Promise<void>;
+	readonly writeVerdict?: (verdict: SentenceVerdict, signal: AbortSignal) => Promise<void>;
 }
 
 const SURFACE_PAGE_OPENED =
@@ -760,6 +762,7 @@ export function surfaceVisitorsWriteSection(mailboxes: CompanyMailboxes | null |
 // WHY: Injects global company Identity assets, Surface domain taste (brief.md), Point-to-Change DOM context, and conflict paths directly into scoped coding turns.
 export function buildSurfaceTurnBrief(binding: SurfaceTurnBriefInput): string {
 	if (binding.toProve?.kind === "stranger") return strangerBrief(binding.toProve, binding.surfaceTitle);
+	if (binding.toProve?.kind === "finding") return findingBrief(binding.toProve, binding.surfaceTitle);
 	const headerLines = [`# Surface Context: ${binding.surfaceTitle} (${binding.surfaceSlug})`];
 	const repositoryKey = binding.repositoryKey?.trim();
 	const repositorySubpath = binding.repositorySubpath?.trim().replace(/^\/+|\/+$/g, "");

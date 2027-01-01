@@ -5283,49 +5283,54 @@ describe("Gemini 4 Neon conversation runs", () => {
 		expect(rpcCalls(run.f, "qorpera_record_provider_usage_signal")).toHaveLength(1);
 	});
 
-	it.each(["needs_input", "failed", "conflict", "verified_ready", "verification_failed", "exploration_complete"])(
-		"answers a %s report in the closed box with the tools its words name",
-		async (reason) => {
-			const run = await interfaceReport(
-				reason,
-				async (claude) => {
-					await claude.init();
-					await claude.answer("", [
-						{ id: "look", name: "inspect_surface_session", input: { sessionId: randomUUID() } },
-					]);
-					await claude.answer("", [
-						{
-							id: "steer",
-							name: "steer_surface_session",
-							input: { sessionId: randomUUID(), message: "Put the yearly price first." },
-						},
-					]);
-					claude.result();
-				},
-				true,
-			);
-			expect(run.error).toBeUndefined();
-			const offered = run.claude?.offered.map((tool) => tool.name) ?? [];
-			expect(offered).toEqual(
-				expect.arrayContaining([
-					"steer_surface_session",
-					"inspect_surface_session",
-					"ask_member",
-					"send_message",
-					"manage_worker",
-					"read_skill",
-				]),
-			);
-			const system = run.claude?.options.system ?? "";
-			expect(system).toContain("call steer_surface_session");
-			expect(system).toContain("ask on a card (ask_member)");
-			expect(system).not.toMatch(/codex|cannot be started or steered/i);
-			expect(run.claude?.results.map((result) => result.isError)).toEqual([false, false]);
-			expect(rpcCalls(run.f, "qorpera_native_surface_steer_session").map(([, args]) => args)).toMatchObject([
-				{ p_message: "Put the yearly price first.", p_run_id: run.f.binding.runId },
-			]);
-		},
-	);
+	it.each([
+		"needs_input",
+		"failed",
+		"conflict",
+		"untried_ready",
+		"verified_ready",
+		"verification_failed",
+		"exploration_complete",
+	])("answers a %s report in the closed box with the tools its words name", async (reason) => {
+		const run = await interfaceReport(
+			reason,
+			async (claude) => {
+				await claude.init();
+				await claude.answer("", [
+					{ id: "look", name: "inspect_surface_session", input: { sessionId: randomUUID() } },
+				]);
+				await claude.answer("", [
+					{
+						id: "steer",
+						name: "steer_surface_session",
+						input: { sessionId: randomUUID(), message: "Put the yearly price first." },
+					},
+				]);
+				claude.result();
+			},
+			true,
+		);
+		expect(run.error).toBeUndefined();
+		const offered = run.claude?.offered.map((tool) => tool.name) ?? [];
+		expect(offered).toEqual(
+			expect.arrayContaining([
+				"steer_surface_session",
+				"inspect_surface_session",
+				"ask_member",
+				"send_message",
+				"manage_worker",
+				"read_skill",
+			]),
+		);
+		const system = run.claude?.options.system ?? "";
+		expect(system).toContain("call steer_surface_session");
+		expect(system).toContain("ask on a card (ask_member)");
+		expect(system).not.toMatch(/codex|cannot be started or steered/i);
+		expect(run.claude?.results.map((result) => result.isError)).toEqual([false, false]);
+		expect(rpcCalls(run.f, "qorpera_native_surface_steer_session").map(([, args]) => args)).toMatchObject([
+			{ p_message: "Put the yearly price first.", p_run_id: run.f.binding.runId },
+		]);
+	});
 
 	it("starts nothing when the run's pick is not the model its login pays for", async () => {
 		const other = await claudeFixture(async () => undefined);

@@ -846,6 +846,13 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		title: "Finished interface work is judged by itself",
 		text: "A session in a code interface is checked on today's main plus its own commits. Older waiting work that it cannot be combined with no longer sends it back; the preview shows the newest work and names what it leaves out. A failed build of several sessions' work goes to none of them: the newest is built by itself first. inspect_surface_session has clashes: an entry without a session means that the change no longer fits main, one with a session names the waiting change it excludes. Neither is the newest session's fault. When an old change no longer fits, ask its session to bring it up to date, or tell the member that it can be discarded.",
 	},
+	{
+		id: "found-false-is-an-end",
+		kind: "behaviour",
+		date: "2027-01-01",
+		title: "A sentence found false ends as false",
+		text: "A session that hands in a change now says itself whether its sentence holds: shown, or false. False in any part is false. Then it says which part, what it saw and how somebody else sees the same. A stranger looks whether they see it too, and then the entry ends as false. No work is sent back for it. What does hold gets a sentence of its own, and another stranger tries that. A change nobody tried waits for a member, also where work is applied directly. You hear all of it in one message. A finding is worth as much as a finished thing: see what else stood on that sentence.",
+	},
 ]);
 
 export const REFLECTION_DECISIONS = ["use", "later", "not", "reviewed"] as const;

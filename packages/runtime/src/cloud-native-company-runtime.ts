@@ -118,6 +118,7 @@ import { CloudFolderSearch, cloudFolderSearchTool } from "./cloud-folder-search-
 import { CloudFolderSidebar } from "./cloud-folder-sidebar.ts";
 import { CloudFolderTodos } from "./cloud-folder-todos.ts";
 import { CloudFolderWorkers } from "./cloud-folder-workers.ts";
+import type { SentenceVerdict } from "./cloud-found-false.ts";
 import {
 	GEMINI_ACTION_REVIEW_MODEL,
 	GeminiCapReachedError,
@@ -2747,6 +2748,22 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 			...(siblingSessions.length > 0 ? { siblingSessions } : {}),
 			...(missionId ? { missionId } : {}),
 			...(toProveTurn ? { toProve: toProveTurn } : {}),
+			...(toProveTurn && "verdict" in toProveTurn && toProveTurn.verdict
+				? {
+						writeVerdict: async (verdict: SentenceVerdict, writeSignal: AbortSignal) => {
+							await this.#paths.call(
+								"qorpera_native_to_prove_verdict",
+								{
+									p_profile_id: identity.companyId,
+									p_session_id: sessionId,
+									p_lease_token: leaseToken,
+									p_verdict: verdict as unknown as JsonValue,
+								},
+								writeSignal,
+							);
+						},
+					}
+				: {}),
 			...(toProveTurn?.kind === "write"
 				? {
 						writeOwnSentence: async (says: string, shownWhen: string, writeSignal: AbortSignal) => {
