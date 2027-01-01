@@ -401,6 +401,7 @@ describe("the session's page", () => {
 			with: null,
 			seconds: 3,
 			clean: true,
+			saved: false,
 		});
 		const live = made({ status: "merged", liveAt: back(14), takesBack: can("yes") });
 		const space = workspace([session(["merged"], { state: "completed" })]);
@@ -486,7 +487,7 @@ describe("the session's page", () => {
 					made({
 						status: "merged",
 						liveAt: back(0),
-						takesBack: { answer: "yes", why: null, with: null, seconds: 3, clean: true },
+						takesBack: { answer: "yes", why: null, with: null, seconds: 3, clean: true, saved: false },
 					}),
 				],
 				goesLive: "after_yes",

@@ -291,4 +291,5 @@ export const THREADS: Readonly<Record<string, string>> = {
 	"Nobody has looked whether it is so.": "Ingen har set efter, om det er gjort.",
 	"It takes about {count} minutes, because the website is built first. Take it back for everybody?":
 		"Det tager cirka {count} minutter, fordi siden skal bygges først. Tag det tilbage for alle?",
+	"What has been saved meanwhile does not come back. {asks}": "Det, der er gemt imens, kommer ikke tilbage. {asks}",
 };
