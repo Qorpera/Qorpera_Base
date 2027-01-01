@@ -878,6 +878,13 @@ export const SETTINGS: Record<string, string> = {
 	"This company's share of the plan": "Virksomhedens andel af abonnementet",
 	"Your other companies have {percent}% of it.": "Dine andre virksomheder har {percent}% af det.",
 	"Shown for now only: it starts and stops no work.": "Vises kun indtil videre: Det starter og stopper intet arbejde.",
+	"Work this company starts by itself takes these places, and waits when none is free.":
+		"Arbejde, virksomheden selv sætter i gang, tager disse pladser og venter, når der ikke er nogen ledig.",
+	"{plans} plans together: room for {count} agents": "{plans} abonnementer tilsammen: plads til {count} agenter",
+	"New work this company starts by itself takes the plan that starts afresh first, and stays on it. Your parallel sessions setting holds for all plans together.":
+		"Nyt arbejde, virksomheden selv sætter i gang, tager det abonnement, der først starter forfra, og bliver på det. Din grænse for samtidige sessioner gælder for alle abonnementer tilsammen.",
+	"For work this company starts by itself. What you start goes to the login marked In use.":
+		"Til arbejde, virksomheden selv sætter i gang. Det, du starter, går til det login, der er markeret I brug.",
 	Pace: "Tempo",
 	"Even all week": "Jævnt hele ugen",
 	"Most in the first half of the week": "Mest i første halvdel af ugen",

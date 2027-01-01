@@ -911,7 +911,8 @@ refused it goes on with the token it holds; it reads a replaced `.credentials.js
   login: its lock, its checks, its versions, its refusals and its sign-out. A run's lease records the worker's login
   when it is taken, and the run opens, polls and is refreshed from that login to its end, also after a follow-up or
   the member's In-use switch points the worker at another (`qorpera_claude_login_run` reads the lease's
-  `claude_login_id`); only later runs take the login In use.
+  `claude_login_id`); only later runs take the login In use. In a company with `all_plans`, work the company starts itself
+  takes any plan its owner shares with it (`RUNTIME-COMPANY-PACE.md` §7.5), so several logins can hold leases at once.
 - **Runs cannot renew and never seal back.** A Claude Code worker's box reaches `api.anthropic.com` alone (its egress
   relay refuses `platform.claude.com`). The run host asks the vault every 60 s for the version it holds
   (`/v1/claude-logins/open` with `knownVersion`; the vault answers `current`, or the newer files) and replaces the

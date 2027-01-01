@@ -240,7 +240,36 @@ look, start, end and failure for 60 days.
 
 Step 2 works when `percent` is at least 80 over two days, or the rest is `left_empty`, and the plan lasts until its reset.
 
-### 7.5 Not covered
+### 7.5 Several plans of one owner
+
+Status: source and SQL tests 1501 and 1502 (migration `20261001515000_work_over_all_plans.sql`). Off for every company, also
+for those named in §7.1. The rules are in `QORPERA-RUNTIME-CONTRACT.md` section 17, 2027-01-01 amendment. Do not switch it on
+without the founder's yes.
+
+```sql
+update public.qorpera_fill_places_companies set all_plans = true where profile_id = '<company id>';
+select * from public.qorpera_filled_plans('<company id>', now());
+select * from public.qorpera_filled_company('<company id>', now());
+```
+
+The first read gives one row for each plan that can take work: its places, those in use and those free. The second gives the
+sum, where `free` also holds the member's own number of runs at once (16, of which 12 for background work). A plan is missing
+when its owner gave this company no share, when it was not read for six hours, or when it needs a new sign-in. A plan that is
+full for now is there with 0 places.
+
+Off again: `all_plans = false`. Work that has begun ends on the plan it has. Work in the queue and the check-in stay on the
+plan they were last given, so put the check-in back on the plan you want in Scheduled Agents.
+
+| | |
+|---|---|
+| Plan | The one that starts afresh first and has a free place. Chosen when a session is claimed |
+| Begun work | Stays. It waits for its own plan, and newer work may pass it |
+| A plan is refused | Its places go at once. What had not begun, and a check-in that waits there, take another plan within one pass. The line at the top of the app and the mail say "Goes on with fewer agents" |
+| No plan is left | Nothing is held in the queue; each piece waits for its own login, at most 7 days |
+
+A second plan starts with two places until about 40 agent-hours are known for it, as every plan does.
+
+### 7.6 Not covered
 
 * A ChatGPT plan is not filled. Work the company starts there is paid by the login of the member who founded it, which can
   be another than the check-in's owner.
