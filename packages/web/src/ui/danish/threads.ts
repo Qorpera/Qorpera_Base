@@ -118,4 +118,16 @@ export const THREADS: Readonly<Record<string, string>> = {
 	"Look it through and send it": "Se det igennem, og send det",
 	"The threads could not be read just now.": "Trådene kunne ikke læses lige nu.",
 	"Changed nothing: {title}": "Ændrede ikke noget: {title}",
+	"Together with {titles}": "Sammen med {titles}",
+	"One yes covers these {count}.": "Ét ja gælder for alle {count}.",
+	"One yes covers these {count}, and what came before them, which could not be read.":
+		"Ét ja gælder for alle {count} og for det, der kom før, som ikke kunne læses.",
+	"Discard all of it for good?": "Kassér det hele for altid?",
+	"Nobody has tried this one by itself.": "Ingen har prøvet den her for sig.",
+	"A stranger tried it: {saw}": "En fremmed har prøvet det: {saw}",
+	"It is built on something else that still waits: {titles}. Say yes to that first, and then to this.":
+		"Det bygger på noget andet, der stadig venter: {titles}. Sig ja til det først, og så til det her.",
+	"It is built on something that was not kept: {titles}. Ask for it to be made again without that.":
+		"Det bygger på noget, der ikke blev beholdt: {titles}. Bed om, at det bliver lavet igen uden.",
+	"See what waits for {thing}": "Se, hvad der venter til {thing}",
 };

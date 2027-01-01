@@ -357,20 +357,24 @@ export class ThreadPage {
 			{ class: "thread-yes", "aria-label": ask.thing ? `${ask.thing}: ${ask.asks}` : ask.asks },
 			ask.thing ? h("span", { class: "thread-yes-thing" }, ask.thing) : null,
 			h("h3", null, ask.asks),
+			ask.covers ? h("p", { class: "thread-yes-covers" }, ask.covers) : null,
 			ask.changes.map((change) =>
 				h(
 					"p",
 					{ class: "thread-yes-change" },
 					h("strong", null, change.title),
 					change.says ? h("span", null, change.says) : null,
+					change.seen ? h("span", { class: "thread-yes-piece-seen" }, change.seen) : null,
 				),
 			),
-			h(
-				"div",
-				{ class: "thread-yes-seen" },
-				h("strong", null, ask.tried.result),
-				ask.tried.saw.map((saw) => h("p", null, saw)),
-			),
+			ask.tried
+				? h(
+						"div",
+						{ class: "thread-yes-seen" },
+						h("strong", null, ask.tried.result),
+						ask.tried.saw.map((saw) => h("p", null, saw)),
+					)
+				: null,
 			ask.may
 				? h(
 						"div",
@@ -380,13 +384,14 @@ export class ThreadPage {
 							? button(t("Ask for a change"), () => ask.askForChange?.(), { disabled: ask.busy })
 							: null,
 						button(
-							sure ? t("Discard it for good?") : t("No, discard it"),
+							sure ? (ask.discards ?? t("Discard it for good?")) : t("No, discard it"),
 							() => this.#press(ask.key, true, () => ask.say(false)),
 							{ disabled: ask.busy, danger: sure },
 						),
 					)
 				: h("p", { class: "thread-yes-may" }, t("It waits for somebody who may say yes to this.")),
 			ask.problem ? h("p", { class: "thread-yes-problem", role: "alert" }, ask.problem) : null,
+			ask.problem && ask.way ? h("a", { class: "thread-yes-way", href: ask.way.href }, ask.way.label) : null,
 		);
 	}
 

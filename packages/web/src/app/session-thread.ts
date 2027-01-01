@@ -2,6 +2,7 @@ import type { SurfaceExplorationSet, SurfaceSession, SurfaceSummary } from "@qor
 import type { SessionPageFacts } from "../cloud/session-page.ts";
 import { h } from "../ui/dom.ts";
 import { t } from "../ui/preferences.ts";
+import { type AnswerRefused, answerRefused } from "./answer-refused.ts";
 import type { CompanyController } from "./company.ts";
 import { thingHash } from "./router.ts";
 import { madeState, othersShown, sentenceWords, sessionState, startedWords } from "./session-words.ts";
@@ -40,6 +41,7 @@ export class SessionThread implements ThreadSource {
 	#keep = false;
 	#readFor = "";
 	#reading = false;
+	#refused: (AnswerRefused & { readonly key: string }) | undefined;
 	#timer: ReturnType<typeof setInterval> | undefined;
 
 	constructor(company: CompanyController, store: SurfacesStore, sessionId: string, host: SessionThreadHost) {
@@ -253,8 +255,19 @@ export class SessionThread implements ThreadSource {
 		if (!waiting.length || waiting.some((change) => change.status === "merging")) return undefined;
 		const goesLive = page.goesLive === "after_yes" || page.goesLive === "by_itself";
 		const busy = this.#store.state.busy;
+		const key = waiting.map((change) => `${change.id}:${change.headSha}`).join(" ");
+		const refusal = this.#refused?.key === key ? this.#refused : undefined;
 		return {
-			key: waiting.map((change) => `${change.id}:${change.headSha}`).join(" "),
+			key,
+			...(refusal ? { problem: refusal.says } : {}),
+			...(refusal?.look
+				? {
+						way: {
+							label: t("See what waits for {thing}", { thing: page.surfaceTitle }),
+							href: thingHash(this.#company.profile.profileId, page.surfaceSlug),
+						},
+					}
+				: {}),
 			asks: goesLive ? t("May this go live?") : t("May this be used?"),
 			yes: goesLive ? t("Yes, put it live") : t("Yes, use it"),
 			changes: waiting.map((change) => {
@@ -266,8 +279,13 @@ export class SessionThread implements ThreadSource {
 			busy: Boolean(busy[`session:${session.id}`] || busy[`discard-session:${session.id}`]),
 			say: (yes) => {
 				const shown = Object.fromEntries(waiting.map((change) => [change.id, change.headSha]));
-				if (yes) void this.#store.approveAll(session.id, { shown });
-				else void this.#store.discardSession(session.id, { shown });
+				this.#refused = undefined;
+				const refused = (error: unknown) => {
+					this.#refused = { key, ...answerRefused(error) };
+					this.#changed();
+				};
+				if (yes) void this.#store.approveAll(session.id, { shown, refused });
+				else void this.#store.discardSession(session.id, { shown, refused });
 			},
 		};
 	}

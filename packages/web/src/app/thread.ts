@@ -41,10 +41,13 @@ export interface AskedYes {
 	readonly asks: string;
 	readonly yes: string;
 	readonly may: boolean;
-	readonly changes: readonly { readonly title: string; readonly says: string | null }[];
-	readonly tried: { readonly result: string; readonly saw: readonly string[] };
+	readonly changes: readonly { readonly title: string; readonly says: string | null; readonly seen?: string }[];
+	readonly tried?: { readonly result: string; readonly saw: readonly string[] };
+	readonly covers?: string;
+	readonly discards?: string;
 	readonly busy: boolean;
 	readonly problem?: string;
+	readonly way?: { readonly label: string; readonly href: string };
 	say(yes: boolean): void;
 	askForChange?(): void;
 }

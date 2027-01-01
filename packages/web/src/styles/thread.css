@@ -82,6 +82,9 @@
 .thread-yes-change span, .thread-yes-seen p, .thread-yes-may { color: var(--text-muted); font-size: 13px; line-height: 18px; overflow-wrap: anywhere; }
 .thread-yes-seen { display: grid; gap: 2px; padding: 9px 12px; border-radius: 11px; background: color-mix(in srgb, var(--text) 4.5%, var(--bg)); }
 .thread-yes-problem { color: var(--danger); font-size: 13px; line-height: 18px; }
+.thread-yes-way { justify-self: start; color: var(--text); font-size: 13px; font-weight: 600; line-height: 18px; }
+.thread-yes-covers { color: var(--text-muted); font-size: 13px; line-height: 18px; }
+.thread-yes-change .thread-yes-piece-seen { margin-top: 4px; padding: 6px 10px; border-radius: 9px; background: color-mix(in srgb, var(--text) 4.5%, var(--bg)); }
 .thread-write { width: 100%; max-width: 684px; margin: 0 auto; padding: 6px 22px 18px; }
 .thread-write[hidden], .thread-may-not[hidden], .thread-about[hidden] { display: none; }
 .thread-page:focus, .thread-page [tabindex="-1"]:focus { outline: none; }

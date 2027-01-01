@@ -7,7 +7,7 @@ import { surfaceHash, thingHash } from "./router.ts";
 import { surfacesOf } from "./surfaces-store.ts";
 import type { AskedYes, MadeThing, MadeView, ManageThread, OpenThread, PressThing, ThreadSource } from "./thread.ts";
 import { previewKey, ThreadPreview } from "./thread-preview.ts";
-import { resultState, startedBy, type ThingFacts, threadStands } from "./thread-words.ts";
+import { piecesOf, resultState, startedBy, type ThingFacts, threadStands, togetherWith } from "./thread-words.ts";
 import type { ThreadRoom, Threads } from "./threads.ts";
 import { fitPage } from "./views/fit-page.ts";
 import { openQuestion, ThreadTalk } from "./views/thread-talk.ts";
@@ -74,18 +74,25 @@ export class AgentThread implements ThreadSource {
 		this.#drawPreviews();
 		for (const listener of this.#listeners) listener();
 		this.#talk.update();
-		void this.#findQuestion();
+		void this.#readWhatWaits();
 	}
 
-	async #findQuestion(): Promise<void> {
+	#missesPart(): boolean {
 		const { page, entries, sent } = this.#room.state;
-		if (!page || this.#lookedBackFor === page.thread.changedAt || openQuestion(entries, sent)) return;
-		const yes = page.handIns.filter((item) => item.state === "waiting" && item.mayDecide).length;
-		if (page.thread.needsYou <= yes || sent.length) return;
+		if (!page) return false;
+		const waiting = page.handIns.filter((item) => item.state === "waiting");
+		if (waiting.some((item) => !this.#readBackTo(item))) return true;
+		const yes = waiting.filter((item) => item.mayDecide).length;
+		return page.thread.needsYou > yes && !sent.length && !openQuestion(entries, sent);
+	}
+
+	async #readWhatWaits(): Promise<void> {
+		const { page } = this.#room.state;
+		if (!page || this.#lookedBackFor === page.thread.changedAt || !this.#missesPart()) return;
 		this.#lookedBackFor = page.thread.changedAt;
 		for (let pages = 0; pages < LOOK_BACK_PAGES && !this.#disposed; pages++) {
 			const room = this.#room.state;
-			if (room.before === null || room.earlier === "failed" || openQuestion(room.entries, room.sent)) return;
+			if (room.before === null || room.earlier === "failed" || !this.#missesPart()) return;
 			await this.#room.readEarlier();
 		}
 	}
@@ -161,21 +168,40 @@ export class AgentThread implements ThreadSource {
 		const closed = goesLiveByYes && seen === false;
 		const key = previewKey(handIn);
 		const problem = this.#problems.get(key);
+		const pieces = piecesOf(handIn, this.#room.state.entries);
+		const whole = this.#readBackTo(handIn);
+		const several = pieces.length > 1 || !whole;
 		return {
 			key,
 			thing: handIn.thing.title,
 			asks: closed ? t("May this be published?") : goesLiveByYes ? t("May this go live?") : t("May this be used?"),
 			yes: closed ? t("Yes, publish it") : goesLiveByYes ? t("Yes, put it live") : t("Yes, use it"),
 			may: handIn.mayDecide,
-			changes: [{ title: handIn.title, says: handIn.summary || null }],
-			tried: handIn.tried
+			...(several
 				? {
-						result: handIn.tried.worked
-							? t("A stranger tried it, and it works")
-							: t("A stranger tried it, and it does not work yet"),
-						saw: [handIn.says, handIn.tried.saw].filter(Boolean),
+						covers: whole
+							? t("One yes covers these {count}.", { count: pieces.length })
+							: t("One yes covers these {count}, and what came before them, which could not be read.", {
+									count: pieces.length,
+								}),
+						discards: t("Discard all of it for good?"),
 					}
-				: { result: t("Nobody has tried it"), saw: [handIn.says].filter(Boolean) },
+				: {}),
+			changes: pieces.map((piece) => ({
+				title: piece.title,
+				says: piece.title === handIn.title ? handIn.summary || null : null,
+				...(several
+					? {
+							seen:
+								piece.saw === undefined
+									? t("Nobody has tried this one by itself.")
+									: piece.saw
+										? t("A stranger tried it: {saw}", { saw: piece.saw })
+										: t("A stranger tried it, and it works"),
+						}
+					: {}),
+			})),
+			...(several ? {} : { tried: this.#tried(handIn) }),
 			busy: this.#busy.has(key),
 			...(problem ? { problem } : {}),
 			say: (yes) =>
@@ -189,6 +215,22 @@ export class AgentThread implements ThreadSource {
 				? { askForChange: () => this.#talk.askAbout({ handInId: handIn.handInId, title: handIn.title }) }
 				: {}),
 		};
+	}
+
+	#tried(handIn: ThreadHandIn): NonNullable<AskedYes["tried"]> {
+		if (!handIn.tried) return { result: t("Nobody has tried it"), saw: [handIn.says].filter(Boolean) };
+		return {
+			result: handIn.tried.worked
+				? t("A stranger tried it, and it works")
+				: t("A stranger tried it, and it does not work yet"),
+			saw: [handIn.says, handIn.tried.saw].filter(Boolean),
+		};
+	}
+
+	#readBackTo(handIn: ThreadHandIn): boolean {
+		const { before, entries } = this.#room.state;
+		const first = entries[0];
+		return before === null || (first !== undefined && first.at <= handIn.askedAt);
 	}
 
 	async #act(key: string, act: () => Promise<string | undefined>): Promise<void> {
@@ -229,9 +271,12 @@ export class AgentThread implements ThreadSource {
 					id: handIn.handInId,
 					title: handIn.title,
 					says:
-						handIn.state === "waiting" || (view.words && view.of === handIn.handInId)
-							? null
-							: handIn.summary || null,
+						[
+							handIn.state === "waiting" || (view.words && view.of === handIn.handInId) ? "" : handIn.summary,
+							togetherWith(piecesOf(handIn, this.#room.state.entries)) ?? "",
+						]
+							.filter(Boolean)
+							.join(" ") || null,
 					state: resultState(handIn, facts),
 					...this.#takeBack(handIn, surfaceId, busy),
 				})),

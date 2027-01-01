@@ -23,6 +23,7 @@ import {
 	entryLook,
 	mayNotWriteWords,
 	nowWords,
+	piecesOf,
 	resultState,
 	threadStands,
 } from "../src/app/thread-words.ts";
@@ -763,6 +764,89 @@ describe("what needs a person", () => {
 		await press("Yes, put it live");
 		expect(all(".thread-yes")).toHaveLength(1);
 		expect(document.activeElement).toBe(document.querySelector(".thread-cards"));
+	});
+
+	const handed = (seq: number, says: string) => entry(seq, { kind: "handed_in", says, handInId: SITE.handInId });
+	const told = (seq: number, kind: ThreadEntry["kind"], title: string, saw = "") =>
+		entry(seq, { kind, from: PLATFORM, says: title, handInId: SITE.handInId, about: { title, saw } });
+
+	it("knows everything one yes covers, the oldest first", () => {
+		const of = (...entries: ThreadEntry[]) => piecesOf({ ...SITE, title: "Opening hours" }, entries);
+		const last = { title: "Opening hours", saw: SITE.tried!.saw };
+		expect(of()).toEqual([last]);
+		expect(of(handed(1, "Opening hours"), told(2, "passed", "Opening hours", "Older."))).toEqual([last]);
+		expect(
+			of(
+				handed(1, "Prices"),
+				told(2, "passed", "Prices", "I saw 249."),
+				handed(3, "A map"),
+				handed(4, "A photo"),
+				told(5, "sent_back", "A photo", "It is too dark."),
+				handed(6, "Opening hours"),
+				told(7, "passed", "Opening hours", "I saw them."),
+			),
+		).toEqual([{ title: "Prices", saw: "I saw 249." }, { title: "A map" }, last]);
+		expect(of(handed(1, "Prices"), told(2, "passed", "Prices"), { ...handed(3, "Else"), handInId: id(77) })).toEqual([
+			{ title: "Prices", saw: "" },
+			last,
+		]);
+	});
+
+	it("lists every title one yes covers, with what the stranger saw of each", async () => {
+		const shown = page({
+			entries: [
+				handed(1, "Prices"),
+				told(2, "passed", "Prices", "I saw 249."),
+				handed(3, "A map"),
+				handed(4, SITE.title),
+				told(5, "passed", SITE.title, SITE.tried!.saw),
+			],
+			handIns: [SITE],
+		});
+		const { surfaces } = await opened(shown);
+		expect(text(".thread-yes-covers")).toBe("One yes covers these 3.");
+		expect(all(".thread-yes-change").map((item) => [...item.children].map((part) => part.textContent))).toEqual([
+			["Prices", "A stranger tried it: I saw 249."],
+			["A map", "Nobody has tried this one by itself."],
+			[SITE.title, SITE.summary, `A stranger tried it: ${SITE.tried!.saw}`],
+		]);
+		expect(document.querySelector(".thread-yes-seen")).toBeNull();
+		expect(text(".thread-thing li")).toContain("Together with Prices and A map");
+		await press("No, discard it");
+		expect(surfaces.answerShownWork).not.toHaveBeenCalled();
+		await press("Discard all of it for good?");
+		expect(surfaces.answerShownWork).toHaveBeenCalledOnce();
+	});
+
+	it("reads back to where the waiting work began, and says so when it can not", async () => {
+		const waits = { ...SITE, askedAt: back(2_000) };
+		const late = (seq: number, item: ThreadEntry, minutes: number) => ({ ...item, seq, at: back(minutes) });
+		const begin = [late(1, handed(1, "Prices"), 2_000), late(2, told(2, "passed", "Prices", "I saw 249."), 1_990)];
+		const newest = [late(9, told(9, "passed", SITE.title, "I booked."), 10)];
+		const first = { entries: newest, before: 9, handIns: [waits] };
+		const { client, room, view } = await opened(page({ ...first, before: null }));
+		expect(document.querySelector(".thread-yes-covers")).toBeNull();
+		client.page.mockImplementation((async (_thread: string, before?: number) =>
+			before === undefined ? page(first) : page({ entries: begin, before: null, handIns: [waits] })) as never);
+		view.el.remove();
+		const fresh = await opened(page(first));
+		fresh.client.page.mockImplementation((async (_thread: string, before?: number) =>
+			before === undefined
+				? page({ ...first, thread: thread({ changedAt: back(1) }) })
+				: page({ entries: begin, before: null, handIns: [waits] })) as never);
+		await fresh.room.refresh();
+		await settle();
+		expect(room.state.before).toBeNull();
+		expect(text(".thread-yes-covers")).toBe("One yes covers these 2.");
+		fresh.view.el.remove();
+		const broken = await opened(page(first));
+		broken.client.page.mockImplementation((async (_thread: string, before?: number) => {
+			if (before !== undefined) throw offline();
+			return page({ ...first, thread: thread({ changedAt: back(1) }) });
+		}) as never);
+		await broken.room.refresh();
+		await settle();
+		expect(text(".thread-yes-covers")).toContain("what came before them, which could not be read");
 	});
 
 	it("says yes to what the card shows and nothing else, with or without a picture of it", async () => {

@@ -11,6 +11,7 @@ import { CloudRpcError, describeError } from "../cloud/client.ts";
 import type { RealtimeResource } from "../cloud/realtime.ts";
 import type { ThreadsClient } from "../cloud/threads.ts";
 import { t } from "../ui/preferences.ts";
+import { answerRefused, changedWords } from "./answer-refused.ts";
 import { Store } from "./state.ts";
 import { SteadyRead } from "./steady-read.ts";
 import { isOpenChange } from "./surfaces-store.ts";
@@ -101,10 +102,6 @@ function refusedForGood(error: unknown): boolean {
 		/^[0-9A-Z]{5}$/.test(error.code) &&
 		!COMES_BACK.test(error.code)
 	);
-}
-
-function changedWords(): string {
-	return t("It has changed since you looked. Look at it again before you answer.");
 }
 
 export function unseenWords(sent: readonly SentWord[], entries: readonly ThreadEntry[]): readonly SentWord[] {
@@ -377,7 +374,7 @@ export class ThreadRoom {
 			return undefined;
 		} catch (error) {
 			void this.refresh();
-			return error instanceof CloudRpcError && error.details === "changed" ? changedWords() : describeError(error);
+			return answerRefused(error).says;
 		}
 	}
 

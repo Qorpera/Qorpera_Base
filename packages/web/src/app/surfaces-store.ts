@@ -4775,6 +4775,22 @@ export class SurfacesStore {
 		return this.#sessionAt(sessionId)?.session;
 	}
 
+	async #answerShown(
+		client: SurfacesClient,
+		sessionId: string,
+		shown: Readonly<Record<string, string | null>>,
+		yes: boolean,
+		refused: ((error: unknown) => void) | undefined,
+	): Promise<SurfaceSession | undefined> {
+		try {
+			return await client.answerShownWork(sessionId, shown, yes);
+		} catch (error) {
+			if (!refused) throw error;
+			refused(error);
+			return undefined;
+		}
+	}
+
 	async #run<T>(key: string, work: (client: SurfacesClient) => Promise<T>, quiet = false): Promise<T | undefined> {
 		if (this.#options.signal.aborted) return undefined;
 		const client = this.#options.client;
@@ -5498,6 +5514,7 @@ export class SurfacesStore {
 			readonly offerUndo?: boolean;
 			readonly review?: Parameters<CloudSurfacesClient["approveSessionAll"]>[2];
 			readonly shown?: Readonly<Record<string, string | null>>;
+			readonly refused?: (error: unknown) => void;
 		} = {},
 	): Promise<boolean> {
 		if (this.#approvalBlocked(sessionId)) return false;
@@ -5529,7 +5546,7 @@ export class SurfacesStore {
 		}
 		const updated = await this.#run(`session:${sessionId}`, (client) =>
 			options.shown
-				? client.answerShownWork(sessionId, options.shown, true)
+				? this.#answerShown(client, sessionId, options.shown, true, options.refused)
 				: options.review
 					? client.approveSessionAll(sessionId, undefined, options.review)
 					: client.approveSessionAll(sessionId),
@@ -5731,6 +5748,7 @@ export class SurfacesStore {
 			readonly reason?: string | null;
 			readonly category?: SurfaceDiscardCategory | null;
 			readonly shown?: Readonly<Record<string, string | null>>;
+			readonly refused?: (error: unknown) => void;
 		},
 	): Promise<boolean> {
 		const session = this.session(sessionId);
@@ -5755,7 +5773,7 @@ export class SurfacesStore {
 		}
 		const closed = await this.#run(`discard-session:${sessionId}`, (client) =>
 			options?.shown
-				? client.answerShownWork(sessionId, options.shown, false)
+				? this.#answerShown(client, sessionId, options.shown, false, options.refused)
 				: options?.reason || options?.category
 					? client.discardSurfaceSession(sessionId, undefined, options)
 					: client.discardSurfaceSession(sessionId),

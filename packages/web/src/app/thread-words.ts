@@ -7,7 +7,7 @@ import type {
 	ThreadPage,
 	ThreadSummary,
 } from "@qorpera/contracts";
-import { t } from "../ui/preferences.ts";
+import { presentationLocale, t } from "../ui/preferences.ts";
 import { whenWords } from "./company-words.ts";
 
 export type ThreadTone = "working" | "quiet" | "needs" | "plain" | "failed";
@@ -257,6 +257,43 @@ function wentWords(title: string | undefined, thing: ThingFacts | undefined): st
 	if (thing && !thing.hasAddress) return title ? t("In use: {title}", { title }) : t("In use");
 	if (thing?.seen) return title ? t("Went live: {title}", { title }) : t("Went live");
 	return title ? t("Published: {title}", { title }) : t("Published");
+}
+
+export interface YesPiece {
+	readonly title: string;
+	readonly saw?: string;
+}
+
+// WHY: work that waits can be handed in again with more in it, and the yes then covers all of it, not only the last title.
+export function piecesOf(handIn: ThreadHandIn, entries: readonly ThreadEntry[]): readonly YesPiece[] {
+	const pieces = new Map<string, YesPiece>();
+	let open: string | undefined;
+	const put = (piece: YesPiece) => {
+		pieces.delete(piece.title);
+		pieces.set(piece.title, piece);
+	};
+	for (const { kind, handInId, says, about } of entries) {
+		if (handInId !== handIn.handInId) continue;
+		if (kind === "handed_in") {
+			if (open && open !== says) put({ title: open });
+			open = says;
+		} else if (kind === "passed") {
+			const title = about?.title ?? open;
+			if (title) put({ title, saw: about?.saw ?? "" });
+			open = undefined;
+		} else if (kind === "sent_back" || kind === "refused" || kind === "unchanged") open = undefined;
+	}
+	const last = pieces.get(handIn.title);
+	const saw = handIn.tried?.worked ? handIn.tried.saw : last?.saw;
+	put({ title: handIn.title, ...(saw === undefined ? {} : { saw }) });
+	return [...pieces.values()];
+}
+
+export function togetherWith(pieces: readonly YesPiece[]): string | undefined {
+	const others = pieces.slice(0, -1).map((piece) => piece.title);
+	if (!others.length) return undefined;
+	const list = new Intl.ListFormat(presentationLocale(), { type: "conjunction" });
+	return t("Together with {titles}", { titles: list.format(others) });
 }
 
 export function titlesOf(entries: readonly ThreadEntry[]): ReadonlyMap<number, string> {

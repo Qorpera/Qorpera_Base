@@ -12,6 +12,7 @@ import { attachThreads, type Threads } from "../src/app/threads.ts";
 import { OldList } from "../src/app/views/old-list.ts";
 import { SessionList } from "../src/app/views/session-list.ts";
 import { ThreadPage } from "../src/app/views/thread-page.ts";
+import { CloudRpcError } from "../src/cloud/client.ts";
 import type { CompanyNeed, CompanySessionsView, CompanyWork } from "../src/cloud/company-sessions.ts";
 import { parseSessionPage, type SessionMade, type SessionPageFacts } from "../src/cloud/session-page.ts";
 import { linkHref } from "../src/ui/dom.ts";
@@ -345,6 +346,32 @@ describe("the session's page", () => {
 		button("Yes, put it live")!.click();
 		await vi.advanceTimersByTimeAsync(0);
 		expect(client.answerShownWork).toHaveBeenCalledExactlyOnceWith(SESSION, shownBy(good), true);
+	});
+
+	it("says in its own words what a change is built on, and shows the way there", async () => {
+		const good = session(["staged"], { state: "ready" });
+		const { client } = await opened(facts({ made: [made()] }), workspace([good]));
+		const refuse = async (details: string) => {
+			vi.mocked(client.answerShownWork).mockRejectedValue(
+				new CloudRpcError("qorpera_answer_shown_work", { message: "Opening hours", code: "55000", details }, 400),
+			);
+			button("Yes, put it live")!.click();
+			for (let turn = 0; turn < 4; turn++) await vi.advanceTimersByTimeAsync(0);
+			const way = document.querySelector<HTMLAnchorElement>(".thread-yes-way");
+			return [text(".thread-yes-problem"), way ? linkHref(way) : undefined];
+		};
+		expect(await refuse("built_on_waiting")).toEqual([
+			"It is built on something else that still waits: Opening hours. Say yes to that first, and then to this.",
+			`#/c/${profileA.profileId}/thing/${facts().surfaceSlug}`,
+		]);
+		expect(await refuse("built_on_gone")).toEqual([
+			"It is built on something that was not kept: Opening hours. Ask for it to be made again without that.",
+			undefined,
+		]);
+		expect(await refuse("changed")).toEqual([
+			"It has changed since you looked. Look at it again before you answer.",
+			undefined,
+		]);
 	});
 
 	it("never calls work failed that has a result, and offers no yes the database would refuse", async () => {
