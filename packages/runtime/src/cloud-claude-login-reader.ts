@@ -98,6 +98,7 @@ const SETTLE_MS = 1_200;
 const SCREEN_LAUNCHES = 3;
 const SIGN_IN_PROMPT_MS = 20_000;
 const SIGN_IN_TYPED_MS = 5_000;
+const YEAR_KEY_STANDS_MS = 2_000;
 const UNCHECKED = "Couldn't check for a reset right now · try again in a moment";
 const ONBOARDED = '{"hasCompletedOnboarding":true}\n';
 
@@ -306,11 +307,15 @@ export class ClaudeLoginReader implements ClaudeLoginReads {
 		const completed = (async () => {
 			try {
 				await prompt;
+				let seen = { yearKey: "", at: 0 };
 				for (;;) {
 					const last = ended;
 					const shown = screen();
-					if (shown?.kind === "key") return { yearKey: shown.yearKey };
-					if (shown?.kind === "refused" || last) throw new Error("Claude Code ended without a year key");
+					if (shown?.kind === "key") {
+						if (shown.yearKey !== seen.yearKey) seen = { yearKey: shown.yearKey, at: Date.now() };
+						// WHY: the terminal may have shown only the first part of the key so far, and Claude prints it once.
+						if (last || Date.now() - seen.at >= YEAR_KEY_STANDS_MS) return { yearKey: shown.yearKey };
+					} else if (shown?.kind === "refused" || last) throw new Error("Claude Code ended without a year key");
 					await pause(POLL_MS, over);
 				}
 			} finally {

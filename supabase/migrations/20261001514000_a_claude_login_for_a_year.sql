@@ -100,7 +100,7 @@ begin
 	return new;
 end $$;
 create trigger qorpera_claude_logins_year_key_heard before update of usage on public.qorpera_claude_logins
-	for each row when (new.valid_until is not null and old.usage is not null and new.usage is distinct from old.usage)
+	for each row when (new.valid_until is not null and new.usage is distinct from old.usage)
 	execute function public.qorpera_claude_year_key_heard();
 
 do $$
@@ -138,21 +138,25 @@ begin
 			or (login.valid_until <= v_now + interval '30 days' and login.end_told_days is null))
 		order by login.valid_until, login.id limit 8 for no key update skip locked
 	loop
-		if v_login.valid_until <= v_now then
-			update public.qorpera_claude_logins set status = 'needs_sign_in', needs_sign_in_at = v_now, key_id = null,
-				encrypted_envelope = null, envelope_sha256 = null where id = v_login.id;
-			continue;
-		end if;
-		v_days := case when v_login.valid_until <= v_now + interval '7 days' then 7 else 30 end;
-		insert into public.qorpera_member_notifications (profile_id, user_id, kind, subject, dedupe_key)
-		select member.profile_id, v_login.owner_user_id, 'claude_login_ends', jsonb_build_object('loginId', v_login.id,
-			'account', v_login.provider_account_email, 'until', v_login.valid_until), 'claude-login-ends:' || v_login.id::text
-		from public.qorpera_profile_members as member
-		where member.user_id = v_login.owner_user_id and member.role in ('owner', 'admin', 'contributor')
-			and public.qorpera_company_account_vault(member.profile_id) = v_login.principal_id
-		on conflict (profile_id, user_id, kind, dedupe_key) where acknowledged_at is null
-		do update set subject = excluded.subject, created_at = clock_timestamp();
-		update public.qorpera_claude_logins set end_told_days = v_days where id = v_login.id;
+		begin
+			if v_login.valid_until <= v_now then
+				update public.qorpera_claude_logins set status = 'needs_sign_in', needs_sign_in_at = v_now, key_id = null,
+					encrypted_envelope = null, envelope_sha256 = null where id = v_login.id;
+				continue;
+			end if;
+			v_days := case when v_login.valid_until <= v_now + interval '7 days' then 7 else 30 end;
+			insert into public.qorpera_member_notifications (profile_id, user_id, kind, subject, dedupe_key)
+			select member.profile_id, v_login.owner_user_id, 'claude_login_ends', jsonb_build_object('loginId', v_login.id,
+				'account', v_login.provider_account_email, 'until', v_login.valid_until), 'claude-login-ends:' || v_login.id::text
+			from public.qorpera_profile_members as member
+			where member.user_id = v_login.owner_user_id and member.role in ('owner', 'admin', 'contributor')
+				and public.qorpera_company_account_vault(member.profile_id) = v_login.principal_id
+			on conflict (profile_id, user_id, kind, dedupe_key) where acknowledged_at is null
+			do update set subject = excluded.subject, created_at = clock_timestamp();
+			update public.qorpera_claude_logins set end_told_days = v_days where id = v_login.id;
+		exception when others then
+			raise warning 'The end of Claude login % was not told: %', v_login.id, sqlerrm;
+		end;
 	end loop;
 end $$;
 
@@ -233,7 +237,11 @@ $b$],
 		array['public.qorpera_end_unrenewed_claude_logins()',
 			$a$begin
 	for v_due in$a$, $b$begin
-	perform public.qorpera_tell_claude_year_keys();
+	begin
+		perform public.qorpera_tell_claude_year_keys();
+	exception when others then
+		raise warning 'The ends of Claude logins were not looked at: %', sqlerrm;
+	end;
 	for v_due in$b$]];
 	v_definition text;
 	v_count integer;

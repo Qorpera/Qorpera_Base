@@ -46,6 +46,23 @@ begin
 end $$;
 rollback to savepoint yk_end;
 
+create function pg_temp.yk_cannot_tell() returns trigger language plpgsql as $$
+begin
+	if new.subject ->> 'loginId' = pg_temp.lim('year') then raise exception 'the notice cannot be kept'; end if;
+	return new;
+end $$;
+create trigger yk_cannot_tell before insert on public.qorpera_member_notifications for each row execute function pg_temp.yk_cannot_tell();
+do $$
+declare v_other uuid := pg_temp.yk_sign_in(null);
+begin
+	update public.qorpera_claude_logins set valid_until = clock_timestamp() + interval '21 days' where id = v_other;
+	perform pg_temp.base_assert(jsonb_array_length(pg_temp.yk_ends_in(interval '20 days')) = 1 and (pg_temp.lim_login(v_other)).end_told_days = 30
+		and (pg_temp.lim_login(pg_temp.lim('year')::uuid)).end_told_days is null, 'a notice that cannot be kept stops neither the sweep nor the next login''s');
+	drop trigger yk_cannot_tell on public.qorpera_member_notifications;
+	perform pg_temp.base_assert(jsonb_array_length(pg_temp.yk_ends_in(interval '20 days')) = 2, 'and is told at the next look');
+end $$;
+rollback to savepoint yk_end;
+
 do $$
 declare v_login uuid := pg_temp.lim('year')::uuid; v_capability text := repeat('7', 64); v_request uuid; v jsonb; v_before timestamptz;
 	v_reset timestamptz := ((pg_temp.lim_login(v_login)).usage #>> '{windows,0,resetAt}')::timestamptz;

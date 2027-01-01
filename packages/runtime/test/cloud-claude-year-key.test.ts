@@ -60,9 +60,12 @@ if (args[0] === "setup-token") {
 			else if (typed === process.env.FAKE_CODE) {
 				at(6, " \\u2714 Long-lived authentication token created");
 				at(8, " Your OAuth token (valid for 1 year):");
-				at(10, " ${KEY}");
-				at(12, " Use this token by setting: export CLAUDE_CODE_OAUTH_TOKEN=<token>\\r\\n");
-				process.exit(0);
+				at(10, " ${KEY.slice(0, 70)}");
+				setTimeout(() => {
+					process.stdout.write("\\x1b[10;72H${KEY.slice(70)}");
+					at(12, " Use this token by setting: export CLAUDE_CODE_OAUTH_TOKEN=<token>\\r\\n");
+					if (!process.env.FAKE_STAYS) process.exit(0);
+				}, 700);
 			} else at(8, " OAuth error: That code wasn't accepted.  Press Enter to retry");
 		}
 		at(6, " Paste code here if prompted > " + "*".repeat(Math.max(0, typed.length - 6)) + typed.slice(-6));
@@ -229,6 +232,14 @@ describe.skipIf(process.platform !== "linux")("signing in with a key that lasts 
 		).toEqual({ [CLAUDE_YEAR_KEY_FIELD]: KEY });
 		await vi.waitFor(async () => expect(await readdir(made.temporaryRoot)).toEqual([]));
 		expect((await made.log()).filter((line) => line.startsWith("ARGS "))).toEqual(['ARGS ["setup-token"]']);
+	});
+
+	it("takes the key whole also when Claude Code stays open after it", async () => {
+		const made = await reader({ FAKE_STAYS: "1" });
+		const begun = await made.reader.beginYearKey(await mkdtemp(join(made.temporaryRoot, "stays-")), signal());
+		await begun.prompt;
+		begun.submitCode(CODE);
+		expect(await begun.completed).toEqual({ yearKey: KEY });
 	});
 
 	it("refuses a code Claude Code refused, keeps nothing of it, and lets the member start again", async () => {
@@ -602,6 +613,19 @@ it("reads Claude Code's screen: the link once the code is asked for, a refusal, 
 		yearKey: KEY,
 	});
 	expect(readClaudeSetupScreen([` ${KEY.slice(0, 40)}`])).toBeUndefined();
+	const long = `https://claude.ai/oauth/authorize?code=true&client_id=${"c".repeat(300)}&state=${"s".repeat(43)}`;
+	const rows = (text: string) => text.match(/.{1,199}/g)!.map((row) => ` ${row}`);
+	expect(readClaudeSetupScreen(["Browser didn't open?", ...rows(long), "", " Paste code here if prompted >"])).toEqual(
+		{
+			kind: "sign_in",
+			link: long,
+			codeTyped: false,
+		},
+	);
+	expect(readClaudeSetupScreen(["", ...rows(`${KEY}${"y".repeat(150)}`), "", " Store this token securely."])).toEqual({
+		kind: "key",
+		yearKey: `${KEY}${"y".repeat(150)}`,
+	});
 	expect(parseClaudeYearKeyText(claudeYearKeyText(KEY))).toBe(KEY);
 	expect(() => claudeYearKeyText("sk-ant-api03-key")).toThrow("Claude year key is invalid");
 	expect(withoutClaudeKeys(`Bearer ${KEY}.`)).toBe("Bearer sk-ant-[REDACTED].");

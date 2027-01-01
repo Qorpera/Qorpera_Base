@@ -22,7 +22,7 @@ async function signIn(): Promise<Record<string, unknown>> {
 	const linkMs = Date.now() - started;
 	begun.submitCode("made-up-code#made-up-state");
 	return begun.completed.then(
-		({ yearKey }) => ({ linkMs, host: new URL(interactionUrl).host, keyIsTheOneGiven: yearKey === key }),
+		({ yearKey }) => ({ linkMs, link: interactionUrl, keyIsTheOneGiven: yearKey === key }),
 		(error: Error) => ({ linkMs, refused: error.message }),
 	);
 }

@@ -56,8 +56,19 @@ export type ClaudeSetupScreen =
 	| { readonly kind: "refused" }
 	| { readonly kind: "key"; readonly yearKey: string };
 
+// WHY: a terminal breaks a word that is wider than its rows, and the rest stands alone on the rows below.
+function wholeWords(lines: readonly string[]): string[] {
+	const words: string[] = [];
+	for (const line of lines) {
+		if (/^\S+$/.test(line) && /^(?:https:\/\/|sk-ant-)\S+$/.test(words.at(-1) ?? ""))
+			words.push(`${words.pop()}${line}`);
+		else words.push(line);
+	}
+	return words;
+}
+
 export function readClaudeSetupScreen(lines: readonly string[]): ClaudeSetupScreen | undefined {
-	const trimmed = lines.map((line) => line.trim());
+	const trimmed = wholeWords(lines.map((line) => line.trim()));
 	const yearKey = trimmed.find(isClaudeYearKey);
 	if (yearKey) return { kind: "key", yearKey };
 	if (trimmed.some((line) => line.includes("OAuth error"))) return { kind: "refused" };

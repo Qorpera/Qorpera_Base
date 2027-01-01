@@ -226,6 +226,10 @@ begin
 	perform pg_temp.base_assert((select bool_and(login.status = 'active') from public.qorpera_claude_logins as login
 		where login.id in (v_login, v_nameless, v_second)) and (pg_temp.lim_login(v_nameless)).provider_account_email is null,
 		'a key that takes no login''s place stands beside them all, without a name');
+	perform public.qorpera_note_claude_year_key_refused(v_second, clock_timestamp());
+	update public.qorpera_claude_logins set usage = pg_temp.yk_week(1, clock_timestamp() + interval '3 days') where id = v_second;
+	perform pg_temp.base_assert((pg_temp.lim_login(v_second)).refused_at is null and (pg_temp.lim_login(v_second)).other_account_at is null,
+		'its very first answer from Claude takes a refusal back too, and is compared with nothing');
 	v_again := pg_temp.yk_sign_in(v_nameless);
 	perform pg_temp.base_assert((pg_temp.lim_login(v_nameless)).replaced_by = v_again and (pg_temp.lim_login(v_second)).status = 'active',
 		'a nameless key is renewed by its own card');
