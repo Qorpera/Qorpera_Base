@@ -11,6 +11,7 @@ import {
 	THREAD_MEMORY_KEY,
 	THREAD_REFUSALS,
 	THREAD_ROUND_REASONS,
+	THREAD_WISH_ANSWERS,
 	type ThreadCallName,
 	type ThreadCalls,
 	type ThreadFoundFalse,
@@ -196,6 +197,25 @@ export function parseThreadTurn(
 			};
 		}),
 		mailboxes: list(turn.mailboxes, "turn.mailboxes", 50).map((box, at) => text(box, `turn.mailboxes[${at}]`, 320)),
+		wishes:
+			turn.wishes === undefined
+				? []
+				: list(turn.wishes, "turn.wishes", 500).map((item, at) => {
+						const label = `turn.wishes[${at}]`;
+						const wish = parseRecord(item, label);
+						if (wish.done !== null && typeof wish.done !== "boolean") throw new WireValueError(`${label}.done`);
+						return {
+							wish: count(wish.wish, `${label}.wish`),
+							thing: text(wish.thing, `${label}.thing`, 64),
+							by: text(wish.by, `${label}.by`, 200),
+							at: text(wish.at, `${label}.at`, 40),
+							says: text(wish.says, `${label}.says`, 2 * THREAD_LIMITS.wishChars),
+							done: wish.done,
+							did: maybe(wish.did, `${label}.did`, 2 * THREAD_LIMITS.wishDidChars),
+							met: wish.met === null ? null : oneOf(wish.met, THREAD_WISH_ANSWERS, `${label}.met`),
+							saw: maybe(wish.saw, `${label}.saw`, 2 * THREAD_LIMITS.wishSawChars),
+						};
+					}),
 		company: maybe(turn.company, "turn.company"),
 		standing:
 			turn.standing === undefined

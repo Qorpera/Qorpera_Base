@@ -4,10 +4,12 @@ import {
 	parseBoundedText,
 	parseClosedRecord,
 	parseInteger,
+	parseRecord,
 	THREAD_GOAL_CALLS,
 	THREAD_LIMITS,
 	type ThreadFoundFalse,
 	type ThreadGoalCall,
+	type ThreadHandInAsk,
 	type ThreadRefused,
 	type ThreadThing,
 	type ThreadTool,
@@ -97,6 +99,23 @@ export const HAND_IN_DESCRIPTION = [
 	'A thing that has to be built says how in `.qorpera/checks.json`, such as {"preview":{"run":"npm ci && npm run build","folder":"dist"}}. A plain page needs nothing. Look at it yourself first, wide and on a phone.',
 ].join("\n");
 
+function parseWishes(value: unknown): { wish: number; done: boolean; did: string }[] {
+	if (value === undefined) return [];
+	if (!Array.isArray(value) || value.length > THREAD_LIMITS.wishes)
+		throw new Error(`wishes holds at most ${THREAD_LIMITS.wishes}`);
+	const answers = value.map((item, at) => {
+		const answer = parseRecord(item, `wishes[${at}]`);
+		if (typeof answer.done !== "boolean") throw new Error("done is true or false for each wish");
+		return {
+			wish: parseInteger(answer.wish, "wish", 0, 1_000_000_000),
+			done: answer.done,
+			did: parseBoundedText(answer.did, "did", THREAD_LIMITS.wishDidChars).trim(),
+		};
+	});
+	if (new Set(answers.map(({ wish }) => wish)).size < answers.length) throw new Error("Name each wish once");
+	return answers;
+}
+
 export function createThreadTools(options: {
 	readonly turn: ThreadTurnRead;
 	readonly calls: CloudThreadCalls;
@@ -125,6 +144,24 @@ export function createThreadTools(options: {
 			summary: line(THREAD_LIMITS.summaryChars, "What is different now, for a person who reads no code."),
 			trueNow: line(THREAD_LIMITS.saysChars, "One sentence that was not true before and can be tried."),
 			tryIt: line(THREAD_LIMITS.shownWhenChars, "What somebody does, and sees, when it is true."),
+			wishes: {
+				type: "array",
+				maxItems: THREAD_LIMITS.wishes,
+				description: "What people asked for on this thing's card, each by its number.",
+				items: {
+					type: "object",
+					additionalProperties: false,
+					required: ["wish", "done", "did"],
+					properties: {
+						wish: { type: "integer", minimum: 0, description: "Its number." },
+						done: { type: "boolean", description: "true: it is so now. false: you did not do it." },
+						did: line(
+							THREAD_LIMITS.wishDidChars,
+							"One sentence: what you changed because of it, or why you did not.",
+						),
+					},
+				},
+			},
 		},
 		parse: (input) => {
 			if (typeof input.commit !== "string" || !/^[0-9a-f]{40}$/.test(input.commit))
@@ -136,6 +173,7 @@ export function createThreadTools(options: {
 				summary: parseBoundedText(input.summary, "summary", THREAD_LIMITS.summaryChars).trim(),
 				trueNow: parseBoundedText(input.trueNow, "trueNow", THREAD_LIMITS.saysChars).trim(),
 				tryIt: parseBoundedText(input.tryIt, "tryIt", THREAD_LIMITS.shownWhenChars).trim(),
+				wishes: parseWishes(input.wishes),
 			};
 		},
 		execute: async (input, context) => {
@@ -166,6 +204,7 @@ export function createThreadTools(options: {
 						summary: summary.slice(0, THREAD_LIMITS.summaryChars),
 						says: input.trueNow as string,
 						shownWhen: input.tryIt as string,
+						wishes: input.wishes as unknown as NonNullable<ThreadHandInAsk["wishes"]>,
 					},
 					context.signal,
 				),

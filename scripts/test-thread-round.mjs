@@ -107,6 +107,8 @@ async function loaded(scratch) {
 				`export { StandInClaude, standInHost, until } from ${source("test/fixtures/thread-stand-ins.ts")};`,
 				`export { CloudThreadRuntime } from ${source("src/cloud-thread-runtime.ts")};`,
 				`export { parseCloudWakeEnvelope } from ${source("src/cloud-wake-bus.ts")};`,
+				`export { parseToProveTurn, strangerBrief } from ${source("src/cloud-to-prove.ts")};`,
+				`export { createCodingReportProgressTool } from ${source("src/cloud-surface-tools.ts")};`,
 				`export * from ${source("src/cloud-runtime-bundle.generated.ts")};`,
 			].join("\n"),
 		},
@@ -192,7 +194,7 @@ async function playRounds(session, runtime, scratch) {
 		assert(starts ? claudes.length === 0 : claudes[0] instanceof StandInClaude);
 		return { claude: claudes[0], left, checked };
 	};
-	const handsIn = (claude, thing, digit, trueNow) =>
+	const handsIn = (claude, thing, digit, trueNow, wishes) =>
 		claude.uses("hand_in", {
 			thing,
 			commit: digit.repeat(40),
@@ -200,6 +202,7 @@ async function playRounds(session, runtime, scratch) {
 			summary: "What was done.",
 			trueNow,
 			tryIt: "Open it and look.",
+			...(wishes ? { wishes } : {}),
 		});
 	const booked = "One gets from the front page to a booked time.";
 	const picked = "One can pick a time on a phone.";
@@ -305,6 +308,51 @@ async function playRounds(session, runtime, scratch) {
 	assert.match(sixth.claude.options.thread.memoryKey, /^[0-9a-f]{64}$/);
 	assert.equal(sixth.claude.options.thread.memoryKey, first.claude.options.thread.memoryKey, "One key for the thread");
 	assert.match(second.claude.heard[1], /What you care about has changed/);
+
+	await dana(
+		`select public.qorpera_write_in_thread('${id}', '${randomUUID()}', 'The button must be green.', null, '${(await handIn("shop")).id}')`,
+	);
+	const wish = Number((await thread()).last_seq);
+	const seventh = await plays(async (claude) => {
+		assert.match(
+			await handsIn(claude, "shop", "5", booked),
+			new RegExp(`you do not say what you did about it: ${wish}, Dana: `),
+		);
+		const answers = [{ wish, done: true, did: "The button for booking is green now." }];
+		assert.match(await handsIn(claude, "shop", "5", booked, answers), /Handed in/);
+		return "It is green.";
+	});
+	assert(seventh.claude.heard[0].includes(`Wish ${wish}, `) && seventh.claude.heard[0].includes("You have not answered it."));
+	const stranger = await row("select * from pg_temp.st_stranger((pg_temp.tr_hand_in('shop')).session_id)");
+	const tries = runtime.parseToProveTurn(
+		await session.json(`select public.qorpera_to_prove_turn(whole_row)::text from public.qorpera_surface_sessions as whole_row where id = '${stranger.id}';`),
+	);
+	const brief = runtime.strangerBrief(tries, "Shop");
+	assert(brief.includes(`- Wish ${wish}. Dana asked for: "The button must be green." Is it so now? What do you see?`));
+	assert(!brief.includes("green now"), "The stranger does not hear what the thread says it did");
+	await session.run("update public.qorpera_threads set rests_until = clock_timestamp() + interval '1 day', due = null, due_at = null, due_binding = null;");
+	const turn = await session.json(`select pg_temp.cis_turn('${stranger.id}')::text;`);
+	const report = runtime.createCodingReportProgressTool(
+		stranger.id,
+		{
+			reportProgress: async (sessionId, { checksSummary }) => {
+				await call("qorpera_native_surface_report_progress", {
+					p_profile_id: company, p_session_id: sessionId, p_lease_token: turn.surfaceLease,
+					p_current_activity: null, p_progress_steps: null, p_checks_summary: checksSummary,
+				});
+				return { sessionId, currentActivity: null, progressSteps: [], checksSummary: null };
+			},
+		},
+		tries.wishes,
+	);
+	const sees = { status: "passed", summary: "There is a button." };
+	assert.throws(() => report.parseArguments({ checksSummary: sees }), new RegExp(`Still open: ${wish}`));
+	const wishes = [{ wish, met: "not_met", saw: "I see one button, and it is blue." }];
+	await report.execute(report.parseArguments({ checksSummary: { ...sees, wishes } }), {});
+	await session.run(`select pg_temp.cis_done(${literal(turn)}, '1'); update public.qorpera_threads set rests_until = null; select pg_temp.tr_committed();`);
+	assert.equal((await handIn("shop")).state, "sent_back", "What is not met sends it back, whatever the sentence");
+	const eighth = await plays(async () => "I look at it again.");
+	assert.match(eighth.claude.heard[0], /It was looked at and is not so: "I see one button, and it is blue\."/);
 }
 
 async function main() {

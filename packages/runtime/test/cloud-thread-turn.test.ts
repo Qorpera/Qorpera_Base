@@ -85,7 +85,11 @@ describe("a round of a thread", () => {
 			["app", "e".repeat(40)],
 			["website", "d".repeat(40)],
 		]);
-		expect(handIns[1]?.p_hand_in).toMatchObject({ says: siteHandIn.trueNow, shownWhen: siteHandIn.tryIt });
+		expect(handIns[1]?.p_hand_in).toMatchObject({
+			says: siteHandIn.trueNow,
+			shownWhen: siteHandIn.tryIt,
+			wishes: [],
+		});
 		expect(new Set(handIns.map((given) => given.p_hand_in.key)).size).toBe(2);
 		expect(f.database.given.qorpera_thread_asks?.[0]).toMatchObject({
 			p_question: { text: "May one book on a Sunday?", options: ["Yes", "No"] },
@@ -434,6 +438,24 @@ describe("a round that does not end by itself", () => {
 		const f = await threadTurnFixture({ turn: { standing: undefined } as never, claude: [async () => "Done."] });
 		expect((await f.run()).error).toBeUndefined();
 		expect(f.claudes[0]!.heard[0]).not.toContain("Said to you and to all the others");
+	});
+
+	it("answers what people asked for on a card with the hand-in, each once", async () => {
+		const wish = { wish: 9, done: true, did: "Every button is green now." };
+		const f = await threadTurnFixture({
+			claude: [
+				async (claude) => {
+					expect(await claude.uses("hand_in", { ...siteHandIn, wishes: [wish, wish] })).toContain(
+						"Name each wish once",
+					);
+					await claude.uses("hand_in", { ...siteHandIn, wishes: [wish] });
+					return "Done.";
+				},
+			],
+		});
+		expect((await f.run()).error).toBeUndefined();
+		const handIns = f.database.given.qorpera_thread_hands_in as { p_hand_in: Record<string, unknown> }[];
+		expect(handIns.map((given) => given.p_hand_in.wishes)).toEqual([[wish]]);
 	});
 
 	it("says by name that its box did not start", async () => {

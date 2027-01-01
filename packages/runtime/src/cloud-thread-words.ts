@@ -57,7 +57,10 @@ function speaker(word: ThreadWord): string {
 
 function about(word: ThreadWord, handIns: readonly ThreadHandInBrief[]): string {
 	const handIn = handIns.find((item) => item.handInId === word.handInId);
-	if (handIn) return `, about ${inQuotes(handIn.title)}`;
+	if (handIn) {
+		const wish = word.from.kind === "member" && !word.answers ? ` (wish ${word.seq})` : "";
+		return `, about ${inQuotes(handIn.title)}${wish}`;
+	}
 	return word.answers ? ", to your question" : "";
 }
 
@@ -201,6 +204,7 @@ export function threadPrompt(
 			},
 			{ text: machine, keep: 9 },
 			{ text: section("Where your work stands", handIns(turn)), keep: 9 },
+			{ text: section(WISHES_TITLE, wishes(turn)), keep: 9 },
 			{ text: section("Said here before", lately(turn)), keep: 9 },
 			{ text: section(SENT_TITLE, sent(turn)), keep: 9 },
 			{ text: section("Your copies", behind.length > 0 ? things({ ...turn, things: behind }) : []), keep: 9 },
@@ -229,6 +233,7 @@ export function threadPrompt(
 		{ text: section("What the company has made", things(turn)), keep: 9 },
 		{ text: shellNames(names), keep: 9 },
 		{ text: section("Where your work stands", handIns(turn)), keep: 9 },
+		{ text: section(WISHES_TITLE, wishes(turn)), keep: 9 },
 		{
 			text: section(
 				"What must be true for the company and nobody has shown yet",
@@ -263,6 +268,29 @@ const STANDING_TITLE = "Said to you and to all the others, and it holds until it
 
 function standing(turn: ThreadTurnRead): string[] {
 	return turn.standing.map(({ by, at, says }) => `- ${oneLine(by)}, ${threadTime(at)}: ${under(says, "| ")}`);
+}
+
+const WISHES_TITLE = "What people asked for on the card of a thing, and it is open until their yes or no";
+
+const WISHES_NOTE =
+	"When you hand in that thing, say in `wishes` what you did about each that you have not answered, or that was not so. Somebody who does not know your answer then looks whether it is so.";
+
+function wishStands({ done, did, met, saw }: ThreadTurnRead["wishes"][number]): string {
+	if (!did) return "You have not answered it.";
+	const said = done ? `You said what you did: ${inQuotes(did)}` : `You said why not: ${inQuotes(did)}`;
+	if (met === "not_met") return `${said} It was looked at and is not so: ${inQuotes(saw ?? "")}`;
+	if (met === "met") return `${said} It was looked at and is so: ${inQuotes(saw ?? "")}`;
+	if (met === "unseen") return `${said} It could not be seen from outside: ${inQuotes(saw ?? "")}`;
+	return done ? `${said} Nobody has looked at it yet.` : said;
+}
+
+function wishes(turn: ThreadTurnRead): string[] {
+	if (turn.wishes.length === 0) return [];
+	const lines = turn.wishes.map((wish) => {
+		const thing = oneLine(turn.things.find((item) => item.slug === wish.thing)?.title ?? wish.thing);
+		return `- Wish ${wish.wish}, ${thing}, ${oneLine(wish.by)}, ${threadTime(wish.at)}: ${inQuotes(wish.says)} ${wishStands(wish)}`;
+	});
+	return [...lines, WISHES_NOTE];
 }
 
 const SENT_TITLE = "Letters you have sent";

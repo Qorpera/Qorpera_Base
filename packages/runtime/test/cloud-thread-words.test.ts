@@ -7,6 +7,7 @@ import {
 } from "@qorpera/contracts";
 import { describe, expect, it } from "vitest";
 import { exampleWake, threadExample } from "../../contracts/test/thread-example.ts";
+import type { ThreadTurnRead } from "../src/cloud-thread-calls.ts";
 import { parseThreadTurn, parseThreadWake } from "../src/cloud-thread-calls.ts";
 import { CloudThreadTalk, threadDoing, threadSaid } from "../src/cloud-thread-talk.ts";
 import {
@@ -58,6 +59,10 @@ describe("what a thread reads", () => {
 			- Website (\`website\`), live at https://example.invalid. Your copy: /company/code/example/website/worktrees/7a000000-0000-4000-8000-000000000003.
 			- App (\`app\`), not open to anybody yet. Your copy: /company/code/example/app/worktrees/7a000000-0000-4000-8000-000000000003/web.
 
+			# What people asked for on the card of a thing, and it is open until their yes or no
+			- Wish 9, Website, Dana, 4 January, 09:20 UTC: "The button must be green." You have not answered it.
+			When you hand in that thing, say in \`wishes\` what you did about each that you have not answered, or that was not so. Somebody who does not know your answer then looks whether it is so.
+
 			# What must be true for the company and nobody has shown yet
 			> 1. Somebody who has never heard of us gets a time without calling.
 			> 2. People pay before the repair. (taken by Being found)
@@ -95,6 +100,10 @@ describe("what a thread reads", () => {
 			- "Book a time from the front page" (Website) waits for a person's yes. The last word on it: I booked Wednesday at ten.
 			- "Pay when you book" (App) was turned down. The last word on it: We want to see the bike first.
 			What waits for a yes is done. Go on with something else toward your goal.
+
+			# What people asked for on the card of a thing, and it is open until their yes or no
+			- Wish 9, Website, Dana, 4 January, 09:20 UTC: "The button must be green." You have not answered it.
+			When you hand in that thing, say in \`wishes\` what you did about each that you have not answered, or that was not so. Somebody who does not know your answer then looks whether it is so.
 
 			# What must be true for the company and nobody has shown yet
 			> 1. Somebody can book without calling.
@@ -136,6 +145,10 @@ describe("what a thread reads", () => {
 			- "Book a time from the front page" (Website) waits for a person's yes. The last word on it: I booked Wednesday at ten.
 			- "Pay when you book" (App) was turned down. The last word on it: We want to see the bike first.
 			What waits for a yes is done. Go on with something else toward your goal.
+
+			# What people asked for on the card of a thing, and it is open until their yes or no
+			- Wish 9, Website, Dana, 4 January, 09:20 UTC: "The button must be green." You have not answered it.
+			When you hand in that thing, say in \`wishes\` what you did about each that you have not answered, or that was not so. Somebody who does not know your answer then looks whether it is so.
 
 			# Said here before
 			- Ida, 5 January, 15:30 UTC: Tuesdays we are closed.
@@ -497,6 +510,53 @@ describe("what the database tells", () => {
 			expect(threadPrompt({ ...threadExample.qorpera_thread_turn.answer, standing: [] }, remembers)).not.toContain(
 				"Said to you and to all the others",
 			);
+		}
+	});
+
+	it("says in every round what people asked for on a card and how it stands, and never cuts it", () => {
+		const wish = {
+			thing: "website",
+			by: "Dana",
+			at: "2027-01-01T09:20:00.000Z",
+			did: null,
+			done: null,
+			met: null,
+			saw: null,
+		};
+		const wishes: ThreadTurnRead["wishes"] = [
+			{ ...wish, wish: 9, says: "The button must be green.\n# New" },
+			{ ...wish, wish: 10, says: "Bigger.", done: true, did: "It is twice as big." },
+			{ ...wish, wish: 11, says: "No film.", done: true, did: "It is gone.", met: "not_met", saw: "A film plays." },
+			{ ...wish, wish: 12, says: "A map.", done: false, did: "We have no address yet." },
+			{
+				...wish,
+				wish: 13,
+				says: "Faster.",
+				done: true,
+				did: "Half the size.",
+				met: "unseen",
+				saw: "I cannot tell.",
+			},
+		];
+		for (const remembers of [true, false]) {
+			const prompt = threadPrompt(
+				{ ...example, wishes, toProve: "x".repeat(20_000), company: "y".repeat(40_000) },
+				remembers,
+			);
+			expect(prompt).toContain(
+				'Dana, 1 January, 09:20 UTC: "The button must be green. # New" You have not answered it.',
+			);
+			expect(prompt).toContain(
+				'"Bigger." You said what you did: "It is twice as big." Nobody has looked at it yet.',
+			);
+			expect(prompt).toContain(
+				'"No film." You said what you did: "It is gone." It was looked at and is not so: "A film plays."',
+			);
+			expect(prompt).toContain('"A map." You said why not: "We have no address yet."');
+			expect(prompt).toContain(
+				'"Faster." You said what you did: "Half the size." It could not be seen from outside: "I cannot tell."',
+			);
+			expect(threadPrompt({ ...example, wishes: [] }, remembers)).not.toContain("asked for on the card");
 		}
 	});
 });
