@@ -93,7 +93,8 @@ const MESSAGE_ARGUMENTS = [
 const MAX_OUTPUT_CHARACTERS = 4 * 1024 * 1024;
 const MAX_CREDENTIALS_BYTES = 16 * 1024;
 const USAGE_MS = 15_000;
-const RENEWAL_MS = 60_000;
+// WHY: Claude Code waits 30 s for Anthropic's answer; stopped sooner, it loses a token Anthropic has already replaced.
+const RENEWAL_MS = 40_000;
 const SCREEN_MS = 20_000;
 const CLAIM_MS = 45_000;
 const POLL_MS = 200;

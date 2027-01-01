@@ -932,8 +932,9 @@ commands wait for that renewal is a matter of the version: see "A new Claude Cod
   reads when the token ends (`expiresAt`). With 5 minutes or less left it has Claude Code renew the login with a prompt
   (`claude -p x`, no tools, no retries) that reaches `platform.claude.com` alone: a prompt waits until its token is
   renewed, and its own call to the model then fails at the relay, so a renewal never spends the plan. It ends Claude
-  Code as soon as the new token is saved (60 s at most: a sign-in server that takes longer may have replaced the
-  refresh token by then, and the login then needs a new sign-in). The vault is answered `failed` after 30 s; the renewal
+  Code as soon as the new token is saved (Claude Code waits 30 s for the sign-in server, the helper 40 s for
+  Claude Code: a server that takes longer may have replaced the refresh token by then, and the login then needs a new
+  sign-in). The vault is answered `failed` after 30 s; the renewal
   goes on without it, and the login's next check, a minute later, gets what came of it. Then it runs `claude auth status --json`
   (Anthropic's sign-in hosts), compares the credentials' bytes and reads `loggedIn`. A token with 5 minutes or less left that comes back
   unchanged, or a login that does not say when its token ends, is `failed`, never `unchanged`: Claude Code says
@@ -1121,7 +1122,7 @@ pinned Claude Code 2.1.358 does, against a stub) and `year-key-isolated.sh` (Qor
 ## Stopping the vault or the helper
 
 Anthropic takes a refresh token once: from its answer until the database has the new login, only the helper and the vault
-hold it. A renewal begins in the last five minutes of a token and takes a few seconds, at most 60.
+hold it. A renewal begins in the last five minutes of a token and takes a few seconds, at most 40.
 
 - **The vault** takes no new Claude renewal once it is asked to stop, and waits for those on their way until they are saved,
   at most 80 s (`CLAUDE_RENEWALS_CLOSE_MS`); a database that does not answer is tried every second. systemd kills it after
