@@ -30,8 +30,8 @@ export interface ThreadGoalWords {
 
 const said = (value: string): CloudToolContent => ({ kind: "text", value });
 const line = (maxLength: number, description: string) => ({ type: "string", minLength: 1, maxLength, description });
-const keyOf = (name: string, context: CloudToolContext): string =>
-	`${name}-${createHash("sha256").update(context.callId).digest("hex").slice(0, 32)}`;
+const keyOf = (name: string, ...of: readonly JsonValue[]): string =>
+	`${name}-${createHash("sha256").update(JSON.stringify(of)).digest("hex").slice(0, 32)}`;
 
 function taken<Answer extends object>(answer: Answer | ThreadRefused): Answer {
 	if ("refused" in answer) throw new CloudToolRefusal(answer.says);
@@ -103,6 +103,7 @@ export function createThreadTools(options: {
 	readonly look: (thing: ThreadThing, headSha: string, context: CloudToolContext) => Promise<PageCheckReport | null>;
 }): CloudNativeTool[] {
 	const { turn, calls, goal } = options;
+	const round = turn.round.number;
 	const things = turn.things.filter((thing) => thing.path !== null);
 	const told = new Map<string, { readonly headSha: string; readonly report: PageCheckReport }>();
 	let tells = 0;
@@ -155,7 +156,7 @@ export function createThreadTools(options: {
 			const answer = taken(
 				await calls.handsIn(
 					{
-						key: keyOf("hand-in", context),
+						key: keyOf("hand-in", context.callId),
 						thing: thing.slug,
 						headSha,
 						title: input.title as string,
@@ -200,7 +201,7 @@ export function createThreadTools(options: {
 		},
 		execute: async (input, context) => {
 			const question = { text: input.question as string, options: input.answers as string[] };
-			taken(await calls.asks(keyOf("ask", context), question, context.signal));
+			taken(await calls.asks(keyOf("ask", round, question.text), question, context.signal));
 			return said("Asked. The answer comes to you here.");
 		},
 	});
@@ -225,7 +226,12 @@ export function createThreadTools(options: {
 					`You have written to other threads ${tells} times since you started. Leave it until next time.`,
 				);
 			const answer = taken(
-				await calls.tells(keyOf("tell", context), input.number as number, input.says as string, context.signal),
+				await calls.tells(
+					keyOf("tell", round, input.number as number, input.says as string),
+					input.number as number,
+					input.says as string,
+					context.signal,
+				),
 			);
 			tells += 1;
 			return said(`"${answer.told}" reads it at its next step.`);
@@ -261,7 +267,12 @@ export function createThreadTools(options: {
 		}),
 		execute: async (input, context) => {
 			const found = input as unknown as Omit<ThreadFoundFalse, "key">;
-			taken(await calls.foundFalse({ key: keyOf("false", context), ...found }, context.signal));
+			taken(
+				await calls.foundFalse(
+					{ key: keyOf("false", round, found.says, found.part, found.saw), ...found },
+					context.signal,
+				),
+			);
 			return said("Written down. Somebody else looks at it.");
 		},
 	});

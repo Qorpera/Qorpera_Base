@@ -123,6 +123,7 @@ describe("what a thread reads", () => {
 
 			# Said here before
 			- Ida, 5 January, 15:30 UTC: Tuesdays we are closed.
+			- You, 5 January, 15:31 UTC: Then nobody can pick a Tuesday any more.
 
 			# Letters you have sent
 			- 5 January, 14:20 UTC, to kim@example.invalid: "Your brakes have come"
@@ -156,6 +157,7 @@ describe("what a thread reads", () => {
 			expect(text.startsWith(`What you care about: ${tenthRound.thread.goal}`)).toBe(true);
 			for (const { title } of tenthRound.handIns) expect(text).toContain(`"${title}"`);
 			expect(text).toContain("Ida, 5 January, 15:30 UTC: Tuesdays we are closed.");
+			expect(text).toContain("You, 5 January, 15:31 UTC: Then nobody can pick a Tuesday any more.");
 			expect(text).toContain('- 5 January, 14:20 UTC, to kim@example.invalid: "Your brakes have come"');
 		}
 		const long = "x".repeat(20_000);

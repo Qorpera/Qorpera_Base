@@ -186,13 +186,7 @@ export function threadPrompt(
 			},
 			{ text: machine, keep: 9 },
 			{ text: section("Where your work stands", handIns(turn)), keep: 9 },
-			{
-				text: section(
-					"Said here before",
-					lately(turn, turn.round.reason === "cut_off" ? () => true : ({ from }) => from.kind === "member"),
-				),
-				keep: 9,
-			},
+			{ text: section("Said here before", lately(turn)), keep: 9 },
 			{ text: section(SENT_TITLE, sent(turn)), keep: 9 },
 			{ text: section("Your copies", behind.length > 0 ? things({ ...turn, things: behind }) : []), keep: 9 },
 			{ text: shellNames(names), keep: 9 },
@@ -252,14 +246,12 @@ function sent(turn: ThreadTurnRead): string[] {
 	);
 }
 
-function lately(turn: ThreadTurnRead, which: (word: ThreadWord) => boolean = () => true): string[] {
-	return turn.lately
-		.filter(which)
-		.map((word) =>
-			word.from.kind === "thread" && word.from.number === turn.thread.number
-				? `- You, ${threadTime(word.at)}: ${indented(word.says)}`
-				: `- ${threadWordLine(word, turn.handIns)}`,
-		);
+function lately(turn: ThreadTurnRead): string[] {
+	return turn.lately.map((word) =>
+		word.from.kind === "thread" && word.from.number === turn.thread.number
+			? `- You, ${threadTime(word.at)}: ${indented(word.says)}`
+			: `- ${threadWordLine(word, turn.handIns)}`,
+	);
 }
 
 export function threadLeft(text: string, most: number): string {

@@ -611,6 +611,44 @@ describe("handing in", () => {
 	});
 });
 
+describe("what goes out to others", () => {
+	it("has one key for the same words in the same round, so that it goes out once when the memory went back", async () => {
+		const keys = async (number: number, says: string) => {
+			const f = await threadTurnFixture({
+				turn: { round: { number, reason: "words" } },
+				round: number,
+				claude: [
+					async (claude) => {
+						for (let times = 0; times < 2; times += 1) {
+							await claude.uses("ask_member", { question: says, answers: ["Yes", "No"] });
+							await claude.uses("tell_thread", { number: 2, says });
+							await claude.uses("found_false", { says, part: says, saw: "I looked.", repeat: "Look." });
+						}
+						return "Done.";
+					},
+				],
+			});
+			expect((await f.run()).error).toBeUndefined();
+			const {
+				qorpera_thread_asks: asks,
+				qorpera_thread_tells: tells,
+				qorpera_thread_found_false: found,
+			} = f.database.given;
+			const given = [
+				(asks as { p_key: string }[]).map(({ p_key }) => p_key),
+				(tells as { p_key: string }[]).map(({ p_key }) => p_key),
+				(found as { p_found: { key: string } }[]).map(({ p_found }) => p_found.key),
+			];
+			for (const [first, second] of given) expect(second).toBe(first);
+			return given.map(([first]) => first);
+		};
+		const one = await keys(4, "May one book on a Sunday?");
+		expect(
+			new Set([...one, ...(await keys(5, "May one book on a Sunday?")), ...(await keys(4, "And on Mondays?"))]).size,
+		).toBe(9);
+	});
+});
+
 describe("letters", () => {
 	it("go out only past the reviewer, who hears what members wrote and not what a letter says", async () => {
 		const sent: unknown[] = [];

@@ -384,6 +384,7 @@ export async function threadTurnFixture(
 		readonly remembers?: boolean;
 		readonly open?: ClaudeWorkerLogins["open"];
 		readonly newDisk?: boolean;
+		readonly round?: number;
 		readonly context?: Record<string, unknown>;
 		readonly mailTool?: CloudNativeTool;
 		readonly review?: CloudThreadTurnContext["review"];
@@ -484,7 +485,12 @@ export async function threadTurnFixture(
 	const wake = {
 		kind: "agent",
 		source: { kind: "worker-dispatch", id: workerId },
-		payload: { species: "coding", workerId, sequence: 4, thread: exampleWake },
+		payload: {
+			species: "coding",
+			workerId,
+			sequence: 4,
+			thread: { ...exampleWake, round: options.round ?? exampleWake.round },
+		},
 	} as unknown as CloudWakeEnvelope;
 	const limits: string[] = [];
 	const context: CloudThreadTurnContext = {
