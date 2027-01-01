@@ -29,6 +29,7 @@ import {
 	type CodingCommandSecrets,
 	type CodingEnvironmentSource,
 	CodingMachineCommandSecrets,
+	type CodingResolvedSecrets,
 	type CodingSecretRepositories,
 } from "./coding-command-secrets.ts";
 import { LxdCodingCommandTransport } from "./coding-command-transport.ts";
@@ -444,6 +445,7 @@ function folderGuestStarting(error: unknown): boolean {
 	return guestStarting(error) || (error instanceof Error && error.message === "LXD operation failed");
 }
 
+const THREAD_SECRETS_AGAIN_MS = 25_000;
 const secretsName = ({ owner, name }: CloudCodingRepository) => `${owner}/${name}`.toLowerCase();
 
 function turnRepositories({ thread }: CodingSessionClaim): CodingSecretRepositories | undefined {
@@ -1208,8 +1210,19 @@ export class LxdCodingExecutorHost implements CodingExecutorHost {
 		return {
 			...secrets,
 			resolve: async (request, signal) => {
-				const resolved = await secrets.resolve(request, signal);
-				await control.secrets(machineId, signal);
+				const saved = async (checked: AbortSignal, again: boolean): Promise<CodingResolvedSecrets> => {
+					const given = await secrets.resolve(request, checked, again);
+					await control.secrets(machineId, checked);
+					return given;
+				};
+				let resolved = await saved(signal, false);
+				if (resolved.holds?.() === false)
+					resolved = await withTimeoutScope(signal, THREAD_SECRETS_AGAIN_MS, async (checked) => {
+						for (;;) {
+							const given = await saved(checked, true);
+							if (given.holds?.() !== false) return given;
+						}
+					});
 				const { refused } = resolved;
 				if (!refused) return resolved;
 				const tell = () => {

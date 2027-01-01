@@ -63,7 +63,7 @@ export interface CodingResolvedSecrets {
 }
 
 export interface CodingCommandSecrets {
-	resolve(request: CodingCommandSecretRequest, signal: AbortSignal): Promise<CodingResolvedSecrets>;
+	resolve(request: CodingCommandSecretRequest, signal: AbortSignal, again?: boolean): Promise<CodingResolvedSecrets>;
 	mask?(): () => CodingCommandSecretMask;
 	output(request: CodingCommandSecretRequest, signal: AbortSignal): Promise<(() => CodingCommandSecretMask) | null>;
 	accepted(request: CodingCommandSecretRequest): void;
@@ -155,6 +155,11 @@ interface TurnMemory {
 
 const turnMemory = (): TurnMemory => ({ kept: new Map(), asking: new Map() });
 
+function keep({ kept }: TurnMemory, repository: string | undefined, answer: VaultAnswer, at: number): void {
+	const stored = kept.get(repository ?? "");
+	if (!stored || stored.at <= at) kept.set(repository ?? "", { answer, at, askedAt: at });
+}
+
 type VaultAnswer = CodingEnvironmentAnswer | CodingRepositoryRefused;
 
 type TurnAnswer = CodingEnvironmentAnswer & {
@@ -215,7 +220,10 @@ export class CodingMachineCommandSecrets {
 			...(scope.vaultEnvVersion === undefined ? {} : { vaultEnvVersion: scope.vaultEnvVersion }),
 		});
 		return {
-			resolve: (request, signal) => this.#resolve(machineId, asked, session, request, signal, repositories),
+			resolve: (request, signal, again) => {
+				if (again && !session.commands.get(request.commandId)?.accepted) session.commands.delete(request.commandId);
+				return this.#resolve(machineId, asked, session, request, signal, repositories);
+			},
 			mask: () => {
 				const { mask } = this.#activeMachine(machineId, asked, session);
 				return () => mask.stream();
@@ -391,8 +399,7 @@ export class CodingMachineCommandSecrets {
 		try {
 			return await this.#source.environment({ ...scope, repository }, signal);
 		} catch (error) {
-			if (error instanceof CodingRepositoryRefused)
-				turn.memory.kept.set(repository, { answer: error, at, askedAt: at });
+			if (error instanceof CodingRepositoryRefused) keep(turn.memory, repository, error, at);
 			if (error instanceof CodingSessionRefused) turn.memory = turnMemory();
 			throw error;
 		}
@@ -466,10 +473,10 @@ export class CodingMachineCommandSecrets {
 				const answer = await withTimeoutScope(new AbortController().signal, THREAD_SECRETS_WAIT_MS, (checked) =>
 					this.#source.environment(repository === undefined ? scope : { ...scope, repository }, checked),
 				);
-				memory.kept.set(key, { answer, at: since, askedAt: since });
+				keep(memory, repository, answer, since);
 			} catch (error) {
 				if (error instanceof CodingRepositoryRefused) {
-					memory.kept.set(key, { answer: error, at: since, askedAt: since });
+					keep(memory, repository, error, since);
 					return;
 				}
 				if (error instanceof CodingSessionRefused && turn.memory === memory) turn.memory = turnMemory();

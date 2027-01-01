@@ -35,8 +35,6 @@ A secret that is taken away, released or changed counts for commands that start 
 While the broker does not answer, its last answer counts for two minutes at most.
 
 
-
-
 ### On a real coding machine
 
 Two things, their hand-ins and their secrets on a throwaway node inside a test machine, as root. It needs 40 GB of disk, about 9 GB

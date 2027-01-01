@@ -821,6 +821,45 @@ describe("the secrets of a thread, which works in several repositories", () => {
 		expect((await waiting).environment).toEqual({ NOTES_KEY: NOTES, PAY_KEY: PAY });
 	});
 
+	it("does not let an answer that was asked for earlier replace the refusal a check has heard", async () => {
+		const f = thread();
+		const turn = f.secrets.session("machine-1", f.scope, all);
+		await turn.resolve(f.request(), signal());
+		const answers = f.environment.getMockImplementation() as CodingEnvironmentSource["environment"];
+		const slow = later();
+		f.environment.mockImplementation(async (scope, checked) => {
+			const read = await answers(scope, checked);
+			if (scope.repository === "surfaces/portal") await slow.opened;
+			return read;
+		});
+		f.pass(THREAD_SECRETS_FRESH_MS);
+		const waiting = turn.resolve(f.request(), signal());
+		await vi.waitFor(() => expect(f.environment).toHaveBeenCalledTimes(6));
+		f.pass(1);
+		f.refused.set("surfaces/portal", "taken_off");
+		const check = f.secrets.session("machine-1", f.scope, only("surfaces/portal"));
+		await expect(check.resolve(f.request(), signal())).rejects.toBeInstanceOf(CodingRepositoryRefused);
+		slow.open();
+		for (const one of [await waiting, await turn.resolve(f.request(), signal())])
+			expect(one.refused?.of).toEqual([{ repository: "surfaces/portal", why: "taken_off", hadSecrets: true }]);
+	});
+
+	it("resolves a command anew only when it is asked to, and never one that has started", async () => {
+		const f = thread();
+		const turn = f.secrets.session("machine-1", f.scope, { things: ["surfaces/portal"], home: true });
+		const [waits, started] = [f.request(), f.request()];
+		const before = (await turn.resolve(waits, signal())).environment;
+		await turn.resolve(started, signal());
+		turn.accepted(started);
+		f.refused.set("surfaces/portal", "taken_off");
+		f.pass(THREAD_SECRETS_FRESH_MS);
+		await turn.resolve(f.request(), signal());
+		expect((await turn.resolve(waits, signal())).environment).toEqual(before);
+		expect((await turn.resolve(waits, signal(), true)).environment).toEqual({ NOTES_KEY: NOTES });
+		expect((await turn.resolve(waits, signal())).environment).toEqual({ NOTES_KEY: NOTES });
+		expect((await turn.resolve(started, signal(), true)).environment).toEqual(before);
+	});
+
 	it("refuses a command that still waits when a check hears that the session is over", async () => {
 		const f = thread();
 		const turn = f.secrets.session("machine-1", f.scope, all);

@@ -745,19 +745,10 @@ export class CodingChannelProxy {
 			kind === "sftp" ? sftpLines(fromMachine.read()) : perCommand ? withCommandWords(masked, waitingWords) : masked;
 		const send = (line: string, env: Readonly<Record<string, string>>): void =>
 			toMachine.push(Buffer.from(`${injectCodingChannelExecEnv(line, env, readProcessById)}\n`, "utf8"));
-		const counting = async (secrets: CodingCommandSecrets, checked: AbortSignal): Promise<CodingResolvedSecrets> => {
-			for (;;) {
-				const now = await resolve(secrets, checked);
-				if (now.holds?.() !== false) return now;
-				checked.throwIfAborted();
-			}
-		};
 		const starts = async (secrets: CodingCommandSecrets, line: string, processId: string): Promise<void> => {
 			let now: CodingResolvedSecrets;
 			try {
-				now = await withTimeoutScope(run.signal, CODING_CHANNEL_SECRETS_MS, (checked) =>
-					counting(secrets, checked),
-				);
+				now = await withTimeoutScope(run.signal, CODING_CHANNEL_SECRETS_MS, (checked) => resolve(secrets, checked));
 			} catch (error) {
 				if (run.signal.aborted) return;
 				context.assertCurrent();
