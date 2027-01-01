@@ -111,4 +111,79 @@ begin
 end $$;
 rollback to savepoint aw_ready;
 
+create function pg_temp.aw_cut(p_binding jsonb, p_error text default 'Native provider bridge request failed (422) [code=THREAD_CUT_OFF]', p_number integer default 1) returns void language plpgsql as $$
+begin
+	perform pg_temp.cis_service(format('select to_jsonb(public.qorpera_complete_coding_turn(p_worker_id => %L, p_lease_token => %L, p_outcome => ''failed'', p_summary => ''It ended. [code=THREAD_CUT_OFF]''))',
+		(pg_temp.tr_thread(p_number)).worker_id, pg_temp.tr_token(p_number)));
+	perform pg_temp.c4_end_job((p_binding ->> 'runId')::uuid, 'failed');
+	update public.qorpera_runner_jobs set last_error = p_error where run_id = (p_binding ->> 'runId')::uuid;
+	perform pg_temp.tr_pass();
+end $$;
+update public.qorpera_threads set state = 'ended', why = 'Not in this part.' where number in (2, 3, 4);
+savepoint aw_cut;
+
+do $$
+declare v_binding jsonb; v jsonb; v_cut integer; v_now record;
+begin
+	perform pg_temp.tr_two_wait();
+	v_binding := pg_temp.tr_starts();
+	perform pg_temp.tr_calls(v_binding, 'qorpera_thread_turn');
+	perform pg_temp.tr_yes(pg_temp.tr_hand_in('shop'));
+	perform pg_temp.tr_merged('landed', '1', 'a');
+	perform pg_temp.tr_dana(format('select public.qorpera_publish_surface(%L)', pg_temp.cis('shop')));
+	perform pg_temp.tr_published('a');
+	perform pg_temp.aw_cut(v_binding);
+	perform pg_temp.base_assert((pg_temp.tr_round()).number = 2 and (pg_temp.tr_round()).cut_by_us and not (pg_temp.tr_round()).counted and (pg_temp.tr_round()).moved = '{}' and (pg_temp.tr_thread()).failed = 0 and (pg_temp.tr_thread()).empty = 0
+		and (pg_temp.tr_thread()).rests_until is null and (pg_temp.tr_thread()).trouble is null and (pg_temp.tr_thread()).due = 'cut_off', '8: a round we cut off counts against nobody, and the next is due at once: ' || to_jsonb(pg_temp.tr_thread())::text);
+	v_binding := pg_temp.tr_starts();
+	v := pg_temp.tr_calls(v_binding, 'qorpera_thread_turn');
+	perform pg_temp.base_assert(v #>> '{round,reason}' = 'cut_off' and v ->> 'resumes' = 'conversation-1' and v -> 'resumesFrom' = '2', '8: it goes on from what was saved: ' || (v -> 'round')::text || (v -> 'resumesFrom')::text);
+	perform pg_temp.tr_over(v_binding);
+	perform pg_temp.tr_pass();
+	perform pg_temp.base_assert((select moved = '{live}' from public.qorpera_thread_rounds where number = 3), '8: and what went live meanwhile is not lost: ' || to_jsonb(pg_temp.tr_round())::text);
+end $$;
+rollback to savepoint aw_cut;
+
+do $$
+declare v_binding jsonb; v_cut integer; v_now record;
+begin
+	perform pg_temp.tr_over(pg_temp.tr_starts());
+	perform pg_temp.tr_pass();
+	perform public.qorpera_thread_goes_back((pg_temp.tr_thread()).id, 'Three rounds moved nothing.', true, clock_timestamp());
+	perform pg_temp.tr_dana(format('select public.qorpera_write_in_thread(%L, %L, ''What did you see?'')', (pg_temp.tr_thread()).id, extensions.gen_random_uuid()));
+	for v_cut in 1 .. 4 loop
+		update public.qorpera_threads set rests_until = clock_timestamp() - interval '1 second' where rests_until is not null;
+		v_binding := pg_temp.tr_starts();
+		perform pg_temp.base_assert((pg_temp.tr_round()).reason = 'words' and (pg_temp.tr_round()).by_person, '9: the word is not lost with the round: ' || to_jsonb(pg_temp.tr_round())::text);
+		perform pg_temp.aw_cut(v_binding);
+		perform pg_temp.base_assert(case when v_cut < 3 then (pg_temp.tr_thread()).due = 'words' and (pg_temp.tr_thread()).rests_until is null
+			else (pg_temp.tr_thread()).due is null and (pg_temp.tr_thread()).rests_until - (pg_temp.tr_thread()).trouble_at = (array['10 minutes', '30 minutes']::interval[])[v_cut - 2] end and (pg_temp.tr_thread()).failed = 0,
+			'9: cut off ' || v_cut || ' times in a row: ' || to_jsonb(pg_temp.tr_thread())::text);
+	end loop;
+	perform pg_temp.tr_dana(format('select public.qorpera_change_thread(%L, ''{"state":"at_work"}'')', (pg_temp.tr_thread()).id));
+end $$;
+rollback to savepoint aw_cut;
+
+do $$
+declare v_now record; v_cut integer;
+begin
+	for v_cut in 1 .. 3 loop perform pg_temp.aw_cut(pg_temp.tr_starts()); end loop;
+	select * into v_now from public.qorpera_thread_now(pg_temp.tr_thread());
+	perform pg_temp.base_assert(v_now.now = 'stopped' and v_now.why = 'Qorpera was restarted in the middle of its last 3 rounds.', '9: and after three it says what stands in its way: ' || v_now.now || ' ' || coalesce(v_now.why, ''));
+	update public.qorpera_threads set rests_until = null;
+	perform pg_temp.tr_over(pg_temp.tr_starts());
+	perform pg_temp.tr_pass();
+	update public.qorpera_threads set rests_until = null;
+	perform pg_temp.aw_cut(pg_temp.tr_starts());
+	perform pg_temp.base_assert((pg_temp.tr_thread()).due = 'cut_off', '9: a round that came to its end begins the count again: ' || to_jsonb(pg_temp.tr_thread())::text);
+end $$;
+rollback to savepoint aw_cut;
+
+do $$
+begin
+	perform pg_temp.aw_cut(pg_temp.tr_starts(), 'Native provider bridge request failed (422) [code=NATIVE_CLAUDE_ENGINE:PROVIDER_FAILED]');
+	perform pg_temp.base_assert((pg_temp.tr_thread()).failed = 1 and not (pg_temp.tr_round()).cut_by_us and (pg_temp.tr_thread()).rests_until is not null, '10: what the turn says of itself is not believed: ' || to_jsonb(pg_temp.tr_round())::text);
+end $$;
+rollback to savepoint aw_cut;
+
 rollback;

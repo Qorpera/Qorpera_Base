@@ -3088,7 +3088,9 @@ company until an operator sets `threads_from`. The shapes and the promises of ev
    of what may, and work that still holds a refused part is refused again.
 4. **A person comes first.** A person's words begin a round without waiting for a place, a rest or the nightly care,
    also in a thread that was taken back: there it may answer, and hands nothing in until a person changes its goal or starts it again.
-   A word starts one round. One that a round left unheard is told again in the rounds that come anyway.
+   A word starts one round. One that a round left unheard is told again in the rounds that come anyway. When its round could not begin, it is
+   tried again after 10 minutes, 30 minutes, 2 hours and then every 6 hours, without end, and only the first try goes ahead of the places. A new word, a changed
+   goal, a new sign-in or a round that began starts the count again. From the third in a row the platform tells its operator, once a day for each thread.
    **A word to everybody** (`20261001524600`) reaches every thread that lives as a line of that person, and wakes none. It stands in the picture of every later round
    and of every thread started after it, with who said it and when, until a person takes it back, which every thread is told as well. Words that go against each other
    are shown as they were said, the newest last.

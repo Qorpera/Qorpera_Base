@@ -286,23 +286,86 @@ begin
 end $$;
 rollback to savepoint tr_ready;
 
-do $$
-declare v_binding jsonb; v_thread constant uuid := (pg_temp.tr_thread()).id; v_try integer;
+create function pg_temp.bt_never(p_number integer default 1) returns void language plpgsql as $$
+begin
+	update public.qorpera_threads set rests_until = clock_timestamp() - interval '1 second' where number = p_number and not_begun > 0;
+	perform pg_temp.tr_over(pg_temp.tr_starts(p_number), 'The box did not start.', '{"conversationId":null,"saved":false,"began":false}', p_number);
+	perform pg_temp.tr_pass();
+end $$;
+create function pg_temp.bt_taken_back() returns void language plpgsql as $$
 begin
 	perform pg_temp.tr_over(pg_temp.tr_starts());
 	perform pg_temp.tr_pass();
-	perform public.qorpera_thread_goes_back(v_thread, 'Three rounds moved nothing.', true, clock_timestamp());
-	perform pg_temp.tr_dana(format('select public.qorpera_write_in_thread(%L, %L, ''What did you see?'')', v_thread, extensions.gen_random_uuid()));
-	for v_try in 1 .. 2 loop
-		v_binding := pg_temp.tr_starts();
-		perform pg_temp.base_assert((pg_temp.tr_round()).by_person, '8: a person''s word begins a round in a thread that was taken back');
-		perform pg_temp.tr_over(v_binding, 'The box did not start.', '{"conversationId":null,"saved":false,"began":false}');
-		perform pg_temp.tr_pass();
-		perform pg_temp.base_assert((pg_temp.tr_thread()).due is null and (pg_temp.tr_thread()).not_begun = v_try and (pg_temp.tr_thread()).state = 'back', '8: one that never began rests first: ' || to_jsonb(pg_temp.tr_thread())::text);
-		update public.qorpera_threads set rests_until = clock_timestamp() - interval '1 second';
+	perform public.qorpera_thread_goes_back((pg_temp.tr_thread()).id, 'Three rounds moved nothing.', true, clock_timestamp());
+	perform pg_temp.tr_dana(format('select public.qorpera_write_in_thread(%L, %L, ''What did you see?'')', (pg_temp.tr_thread()).id, extensions.gen_random_uuid()));
+end $$;
+savepoint bt_never;
+do $$
+declare v_try integer; v_now record; v_rest interval; v_told timestamptz;
+begin
+	perform pg_temp.bt_taken_back();
+	for v_try in 1 .. 5 loop
+		perform pg_temp.bt_never();
+		v_rest := (pg_temp.tr_thread()).rests_until - (pg_temp.tr_thread()).trouble_at;
+		perform pg_temp.base_assert((pg_temp.tr_round()).by_person and (pg_temp.tr_thread()).due is null and (pg_temp.tr_thread()).state = 'back' and (pg_temp.tr_thread()).not_begun = v_try
+			and v_rest = (array['10 minutes', '30 minutes', '2 hours', '6 hours', '6 hours']::interval[])[v_try], '8: try ' || v_try || ' that never began is followed by a longer rest: ' || v_rest || to_jsonb(pg_temp.tr_thread())::text);
+		perform pg_temp.base_assert(((pg_temp.tr_thread()).fault_told_at is not null) = (v_try >= 3) and (v_try < 4 or (pg_temp.tr_thread()).fault_told_at = v_told), '8: the third in a row is told to the operator, and that day no more');
+		v_told := (pg_temp.tr_thread()).fault_told_at;
 	end loop;
+	select * into v_now from public.qorpera_thread_now(pg_temp.tr_thread());
+	perform pg_temp.base_assert(v_now.now = 'stopped' and v_now.why ~ '^Could not start since ([0-9]+ [A-Z][a-z]+ )?[0-9:]+ UTC: The box did not start[.] Tries again at ([0-9]+ [A-Z][a-z]+ )?[0-9:]+ UTC[.]$', '8: and the page says so, though the thread was taken back: ' || v_now.now || ' ' || v_now.why);
+	update public.qorpera_threads set fault_told_at = fault_told_at - interval '1 day';
+	perform pg_temp.bt_never();
+	perform pg_temp.base_assert((pg_temp.tr_thread()).fault_told_at > v_told, '8: the next day it is told again');
+end $$;
+savepoint bt_hours;
+do $$
+begin
+	perform pg_temp.tr_dana(format('select public.qorpera_write_in_thread(%L, %L, ''Hello?'')', (pg_temp.tr_thread()).id, extensions.gen_random_uuid()));
 	perform pg_temp.tr_pass();
-	perform pg_temp.base_assert((pg_temp.tr_thread()).due = 'words', '8: and the word is not lost: ' || to_jsonb(pg_temp.tr_thread())::text);
+	perform pg_temp.base_assert((pg_temp.tr_thread()).due = 'words' and (pg_temp.tr_thread()).not_begun = 0, '8: a new word is tried at once, and begins the count again: ' || to_jsonb(pg_temp.tr_thread())::text);
+end $$;
+rollback to savepoint bt_hours;
+do $$
+begin
+	perform pg_temp.tr_pass();
+	perform pg_temp.base_assert((pg_temp.tr_thread()).due is null, '8: the same login changes nothing');
+	set local session_replication_role = replica;
+	update public.qorpera_claude_logins set sign_in_session_id = extensions.gen_random_uuid() where id = pg_temp.cis('login')::uuid;
+	set local session_replication_role = origin;
+	perform pg_temp.tr_pass();
+	perform pg_temp.base_assert((pg_temp.tr_thread()).due = 'words' and (pg_temp.tr_thread()).not_begun = 0, '8: who has signed in again is not kept waiting: ' || to_jsonb(pg_temp.tr_thread())::text);
+end $$;
+rollback to savepoint bt_hours;
+do $$
+declare v_binding jsonb;
+begin
+	update public.qorpera_threads set rests_until = clock_timestamp() - interval '1 second';
+	v_binding := pg_temp.tr_starts();
+	perform pg_temp.base_assert(pg_temp.tr_calls(v_binding, 'qorpera_thread_turn') -> 'words' @> '[{"says":"What did you see?"}]', '8: the word is not lost');
+	perform pg_temp.tr_over(v_binding);
+	perform pg_temp.tr_pass();
+	perform pg_temp.base_assert((pg_temp.tr_thread()).not_begun = 0 and (pg_temp.tr_thread()).due is null and (public.qorpera_thread_now(pg_temp.tr_thread())).now = 'back', '8: and a round that began ends it: ' || to_jsonb(pg_temp.tr_thread())::text);
+end $$;
+rollback to savepoint bt_never;
+
+do $$
+declare v_other jsonb;
+begin
+	perform public.qorpera_thread_begins(pg_temp.clp_company(), pg_temp.cis_dana(), 'Dana', 'People nearby find us by themselves.', 'Being found', null);
+	v_other := pg_temp.tr_starts(2);
+	perform pg_temp.bt_taken_back();
+	perform pg_temp.tr_places(1);
+	perform pg_temp.tr_pass();
+	perform pg_temp.base_assert((pg_temp.tr_thread(1)).due = 'words', '8: the first try for a word waits for no place');
+	perform pg_temp.bt_never(1);
+	update public.qorpera_threads set rests_until = clock_timestamp() - interval '1 second' where number = 1;
+	perform pg_temp.tr_pass();
+	perform pg_temp.base_assert((pg_temp.tr_thread(1)).due is null and (public.qorpera_thread_now(pg_temp.tr_thread(1))).why like '%Tries again as soon as there is a place.', '8: the next ones do: ' || (public.qorpera_thread_now(pg_temp.tr_thread(1))).why);
+	perform pg_temp.tr_over(v_other, 'Done.', '{}', 2);
+	update public.qorpera_threads set rests_until = clock_timestamp() + interval '1 hour' where number = 2;
+	perform pg_temp.tr_pass();
+	perform pg_temp.base_assert((pg_temp.tr_thread(1)).due = 'words' and (pg_temp.tr_thread(1)).due_by_person, '8: and get it: ' || to_jsonb(pg_temp.tr_thread(1))::text);
 end $$;
 rollback to savepoint tr_ready;
 
