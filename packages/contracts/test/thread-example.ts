@@ -73,6 +73,7 @@ const turn: ThreadTurn = {
 		sign: "A stranger books a time without help.",
 	},
 	round: { number: 4, reason: "sent_back" },
+	left: null,
 	resumes: conversation,
 	notesPath: `/company/code/example/desk/worktrees/${worker}/NOTES.md`,
 	things: [
@@ -279,7 +280,10 @@ export const threadExample = {
 		answer: { recorded: true },
 	},
 	qorpera_company_threads: {
-		args: { p_binding: binding, p_request: { action: "tell", number: 1, says: "Ida is away until Monday." } },
+		args: {
+			p_binding: binding,
+			p_request: { action: "tell", key: "company-tell-1", number: 1, says: "Ida is away until Monday." },
+		},
 		answer: { threads: [summary] },
 	},
 	qorpera_thread_hand_ins_to_check: {
