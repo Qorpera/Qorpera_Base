@@ -465,7 +465,7 @@ export class CompanyHome {
 						"p",
 						null,
 						t(
-							"Everything from the company's own addresses stands here. What went out from a connected mailbox has its text there. What an agent writes through a form on a website, or sends with a command, does not stand here.",
+							"Everything from the company's own addresses stands here. What went out from a connected mailbox has its text there. What an agent does on a website or with a command stands here only when one of you said yes to it or its check found that it reaches outside. What an app sends by itself does not stand here.",
 						),
 					),
 				),

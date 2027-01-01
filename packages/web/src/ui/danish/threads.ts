@@ -379,4 +379,5 @@ export const THREADS: Readonly<Record<string, string>> = {
 	"The letter is longer than what stands here.": "Brevet er længere end det, der står her.",
 	"The answer is longer than what stands here. All of it stands in the mailbox.":
 		"Svaret er længere end det, der står her. Hele svaret ligger i postkassen.",
+	"What has been saved meanwhile does not come back. {asks}": "Det, der er gemt imens, kommer ikke tilbage. {asks}",
 };

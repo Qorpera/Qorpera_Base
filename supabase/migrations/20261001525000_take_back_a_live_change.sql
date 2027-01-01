@@ -141,10 +141,19 @@ returns boolean language sql stable security definer set search_path = '' as $$
 	select true from walk where walk.at = p_live_head and (not walk.touches or walk.steps = 0) limit 1
 $$;
 
+create function public.qorpera_surface_has_a_server(p_surface public.qorpera_surfaces)
+returns boolean language sql stable security definer set search_path = '' as $$
+	select exists (select 1 from public.qorpera_company_sites as site join public.qorpera_company_site_deployments as deployment on deployment.id = site.live_deployment_id where site.id = p_surface.site_id and deployment.kind <> 'static')
+$$;
+
 create function public.qorpera_surface_is_built(p_surface public.qorpera_surfaces)
 returns boolean language sql stable security definer set search_path = '' as $$
-	select exists (select 1 from public.qorpera_surface_preview_builds as build where build.surface_id = p_surface.id)
-		or exists (select 1 from public.qorpera_company_sites as site join public.qorpera_company_site_deployments as deployment on deployment.id = site.live_deployment_id where site.id = p_surface.site_id and deployment.kind <> 'static')
+	select exists (select 1 from public.qorpera_surface_preview_builds as build where build.surface_id = p_surface.id) or public.qorpera_surface_has_a_server(p_surface)
+$$;
+
+create function public.qorpera_changes_what_is_saved(p_change public.qorpera_surface_changes)
+returns boolean language sql immutable set search_path = '' as $$
+	select coalesce(cardinality(p_change.affected_paths), 0) not between 1 and 499 or exists (select 1 from unnest(p_change.affected_paths) as path where path ~* '(^|/)(migrations?|data|db|database|prisma|drizzle|seeds?)/|\.(sql|sqlite3?|db)$')
 $$;
 
 create function public.qorpera_changes_how_it_is_built(p_change public.qorpera_surface_changes)
@@ -183,6 +192,7 @@ declare
 	v_why text;
 	v_seconds integer;
 	v_newest boolean;
+	v_server boolean;
 begin
 	select change.* into v_change from public.qorpera_surface_changes as change where change.id = p_change_id;
 	select surface.* into v_surface from public.qorpera_surfaces as surface where surface.id = v_change.surface_id;
@@ -201,9 +211,10 @@ begin
 		when not v_surface.auto_publish and exists (select 1 from public.qorpera_surface_changes as change
 			where change.surface_id = v_surface.id and change.status = 'merged' and change.published_at is null) then 'others_wait'
 		when v_told = 'built_on' and v_last.payload ->> 'builtOnHead' = v_surface.live_head_sha then 'built_on' end;
-	if v_why is not null then return jsonb_build_object('answer', 'no', 'why', v_why, 'with', left(v_with, 400), 'seconds', null, 'clean', false); end if;
+	if v_why is not null then return jsonb_build_object('answer', 'no', 'why', v_why, 'with', left(v_with, 400), 'seconds', null, 'clean', false, 'saved', false); end if;
 	v_seconds := case when not public.qorpera_changes_how_it_is_built(v_change) then public.qorpera_publish_takes_seconds(v_surface) end;
 	v_newest := v_change.landed_main_after = v_surface.live_head_sha;
+	v_server := public.qorpera_surface_has_a_server(v_surface);
 	v_why := case
 		when public.qorpera_surface_company_paused(v_surface.profile_id) then 'paused'
 		when v_told in ('not_published', 'not_built') then v_told
@@ -213,7 +224,7 @@ begin
 			and job.kind in ('land_change', 'undo_change', 'restore_history', 'publish_surface')) then 'busy'
 		when v_seconds is null then 'time_unknown'
 		when v_seconds >= 60 then 'slow' end;
-	return jsonb_build_object('answer', case when v_why is null then 'yes' else 'tries' end, 'why', v_why, 'with', null, 'seconds', v_seconds, 'clean', v_why is null and v_newest);
+	return jsonb_build_object('answer', case when v_why is null then 'yes' else 'tries' end, 'why', v_why, 'with', null, 'seconds', v_seconds, 'clean', v_why is null and v_newest and not v_server, 'saved', v_server and public.qorpera_changes_what_is_saved(v_change));
 end $$;
 
 create function public.qorpera_take_back_change(p_change_id uuid)
@@ -365,13 +376,14 @@ drop function public.qorpera_session_work_undone(uuid, uuid);
 revoke all on function public.qorpera_change_undone(public.qorpera_surface_changes), public.qorpera_take_back_job(uuid), public.qorpera_take_back_told(uuid),
 	public.qorpera_take_back_publishes(public.qorpera_surfaces, text, uuid), public.qorpera_take_back_leaves_history(public.qorpera_surfaces, uuid),
 	public.qorpera_take_back_landed(uuid, text, text), public.qorpera_take_backs_out(public.qorpera_surface_jobs, text, timestamptz), public.qorpera_take_back_not_built(),
-	public.qorpera_nothing_built_on(public.qorpera_surface_changes, text), public.qorpera_one_press_takes_back(uuid), public.qorpera_publish_takes_seconds(public.qorpera_surfaces), public.qorpera_surface_is_built(public.qorpera_surfaces), public.qorpera_changes_how_it_is_built(public.qorpera_surface_changes),
+	public.qorpera_nothing_built_on(public.qorpera_surface_changes, text), public.qorpera_one_press_takes_back(uuid), public.qorpera_publish_takes_seconds(public.qorpera_surfaces), public.qorpera_surface_is_built(public.qorpera_surfaces), public.qorpera_surface_has_a_server(public.qorpera_surfaces), public.qorpera_changes_what_is_saved(public.qorpera_surface_changes), public.qorpera_changes_how_it_is_built(public.qorpera_surface_changes),
 	public.qorpera_take_back_change(uuid) from public, anon, authenticated, service_role, qorpera_secret_broker;
 grant execute on function public.qorpera_take_back_change(uuid) to authenticated;
 comment on function public.qorpera_one_press_takes_back(uuid) is
 	'20261001525000: would one press take this change back at once, now? answer yes; tries, when a press is taken but why says what may stand in its way; or no, with why. '
 	'The reasons of its kind come before not_live, so not_live says that only its being live is missing. The press itself asks this and refuses only on no.'
-	' clean is stricter, for a rule and not for a person: yes, and nothing at all has landed since. On a plain website a yes can leave something later without a file it uses.';
+	' clean is stricter, for a rule and not for a person: yes, and nothing at all has landed since. On a plain website a yes can leave something later without a file it uses. '
+	'It is never true for a website with a server of its own: a change may have rewritten what is saved there, and that does not come back with the code. saved says that this change touches such data.';
 comment on function public.qorpera_take_back_change(uuid) is
 	'20261001525000: takes exactly one live change out of the code and off the page outside. Later work stays; where it was built on this change nothing is '
 	'written. Asked again, or by two at once, it is one undoing. The change is reverted only when the page outside has been published without it.';

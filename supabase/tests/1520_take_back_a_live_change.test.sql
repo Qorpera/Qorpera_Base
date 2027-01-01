@@ -481,4 +481,23 @@ begin
 end $$;
 rollback to savepoint tb_ready;
 
+do $$
+declare v_change public.qorpera_surface_changes%rowtype := pg_temp.tb_live(); v_site uuid := (pg_temp.tb_surface()).site_id; v_deployment uuid := extensions.gen_random_uuid(); v jsonb;
+begin
+	set local session_replication_role = replica;
+	update public.qorpera_surface_changes set affected_paths = array['db/migrations/003_orders.sql'] where id = v_change.id;
+	v := public.qorpera_one_press_takes_back(v_change.id);
+	perform pg_temp.base_assert(v ->> 'answer' = 'yes' and v -> 'clean' = 'true' and v -> 'saved' = 'false', '19: a plain website saves nothing: ' || v::text);
+	insert into public.qorpera_company_site_deployments select (jsonb_populate_record(null::public.qorpera_company_site_deployments, jsonb_build_object('id', v_deployment, 'site_id', v_site, 'profile_id', v_change.profile_id, 'version_number', 99, 'kind', 'server',
+		'state', 'live', 'manifest_json', '{}'::jsonb, 'file_count', 0, 'total_bytes', 0, 'oci_image_ref', '127.0.0.1:5000/x@sha256:' || repeat('a', 64), 'app_port', 3000, 'health_path', '/', 'idle_timeout_sec', 900, 'memory_mb', 512, 'vcpu_limit', 1, 'env_spec', '{}'::jsonb, 'updated_at', now(), 'created_at', now(), 'live_at', now()))).*;
+	update public.qorpera_company_sites set live_deployment_id = v_deployment where id = v_site;
+	v := public.qorpera_one_press_takes_back(v_change.id);
+	perform pg_temp.base_assert(v ->> 'answer' = 'yes' and v -> 'clean' = 'false' and v -> 'saved' = 'true', '19: with a server of its own no rule decides it alone, and the page says what does not come back: ' || v::text);
+	update public.qorpera_surface_changes set affected_paths = array['server.js'] where id = v_change.id;
+	v := public.qorpera_one_press_takes_back(v_change.id);
+	perform pg_temp.base_assert(v ->> 'answer' = 'yes' and v -> 'clean' = 'false' and v -> 'saved' = 'false', '19: and not where nothing saved is touched: ' || v::text);
+	set local session_replication_role = origin;
+end $$;
+rollback to savepoint tb_ready;
+
 rollback;
