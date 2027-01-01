@@ -259,6 +259,7 @@ export interface CodingEnvironment {
 	readonly environment: Readonly<Record<string, string>>;
 	readonly mask: readonly string[];
 	readonly secretIds?: Readonly<Record<string, string>>;
+	readonly notReleased?: Readonly<Record<string, string>>;
 }
 
 export type CodingRepositoryRefusal = "taken_off" | "not_granted";
@@ -292,6 +293,7 @@ export interface CodingEnvironmentAuthorization {
 	readonly repository: CloudCodingRepository | null;
 	readonly secrets: readonly CodingEnvironmentSecret[];
 	readonly maskSecrets: readonly CodingEnvironmentSecret[];
+	readonly notReleased: readonly { readonly name: string; readonly secretId: string }[];
 }
 
 export interface CodingMcpSignInRequest extends CodingEnvironmentRequest {
@@ -822,16 +824,18 @@ function parseCodingEnvironmentAuthorization(
 	const keys = ["schema", "companyId", "environmentId", "workerId", "repository", "secrets"];
 	exact(
 		input,
-		Object.hasOwn(input, "maskSecrets") ? [...keys, "maskSecrets"] : keys,
+		[...keys, ...["maskSecrets", "notReleased"].filter((key) => Object.hasOwn(input, key))],
 		"Coding environment authorization",
 	);
 	const maskSecrets = Object.hasOwn(input, "maskSecrets") ? input.maskSecrets : [];
+	const withheld = Object.hasOwn(input, "notReleased") ? input.notReleased : [];
 	if (
 		input.schema !== "qorpera.coding-environment-authorization/v1" ||
 		typeof input.workerId !== "string" ||
 		input.workerId.toLowerCase() !== request.workerId ||
 		!Array.isArray(input.secrets) ||
 		!Array.isArray(maskSecrets) ||
+		!Array.isArray(withheld) ||
 		maskSecrets.length > CODING_ENVIRONMENT_MASK_MAXIMUM
 	)
 		throw new Error("Coding environment authorization differs from its request");
@@ -850,6 +854,14 @@ function parseCodingEnvironmentAuthorization(
 		names.add(secret.name);
 		return secret;
 	});
+	const notReleased = withheld.map((entry: unknown) => {
+		const secret = plainRecord(entry, "Coding environment secret");
+		exact(secret, ["name", "secretId"], "Coding environment secret");
+		if (typeof secret.name !== "string" || !ENVIRONMENT_NAME.test(secret.name) || names.has(secret.name))
+			throw new Error("Coding environment secret is invalid");
+		names.add(secret.name);
+		return { name: secret.name, secretId: brokerUuid(secret.secretId, "Cloud secret id") };
+	});
 	return {
 		schema: "qorpera.coding-environment-authorization/v1",
 		companyId,
@@ -858,6 +870,7 @@ function parseCodingEnvironmentAuthorization(
 		repository,
 		secrets,
 		maskSecrets: maskSecrets.map(parseCodingEnvironmentSecret),
+		notReleased,
 	};
 }
 
@@ -1704,6 +1717,13 @@ export class CloudSecretBroker {
 			environment,
 			mask: [...mask],
 			...(request.repository === undefined ? {} : { secretIds }),
+			...(request.repository === undefined || !authorization.notReleased.length
+				? {}
+				: {
+						notReleased: Object.fromEntries(
+							authorization.notReleased.map(({ name, secretId }) => [name, secretId]),
+						),
+					}),
 		};
 	}
 

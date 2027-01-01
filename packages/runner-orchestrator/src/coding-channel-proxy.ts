@@ -218,31 +218,52 @@ function maskJsonRecordExcluding(
 
 const PROCESS_EVENTS = new Set(["process/output", "process/exited", "process/closed"]);
 
-export async function* withChannelWords(
+export async function* withCommandWords(
 	lines: AsyncIterable<string>,
-	words: string,
-	said: () => void,
+	waiting: Map<string, () => string>,
 ): AsyncGenerator<string> {
-	let waiting = true;
 	for await (const line of lines) {
-		if (waiting && line.includes('"process/')) {
+		if (waiting.size && line.includes('"process/')) {
 			const event = codingChannelRecord(line);
 			const params = event && isRecord(event.params) ? event.params : undefined;
-			if (params?.processId !== undefined && PROCESS_EVENTS.has(String(event?.method))) {
-				waiting = false;
-				yield JSON.stringify({
-					method: "process/output",
-					params: {
-						processId: params.processId,
-						stream: params.stream === "pty" ? "pty" : "stderr",
-						chunk: Buffer.from(words).toString("base64"),
-					},
-				});
-				said();
+			const words = PROCESS_EVENTS.has(String(event?.method)) ? waiting.get(String(params?.processId)) : undefined;
+			if (params && words) {
+				waiting.delete(String(params.processId));
+				const says = words();
+				if (says)
+					yield JSON.stringify({
+						method: "process/output",
+						params: {
+							processId: params.processId,
+							stream: params.stream === "pty" ? "pty" : "stderr",
+							chunk: Buffer.from(says).toString("base64"),
+						},
+					});
 			}
 		}
 		yield line;
 	}
+}
+
+export function commandWithoutSecretsWords(error: unknown): string {
+	const code = error instanceof Error && /^[A-Z][A-Z0-9_]{0,63}$/.test(error.message) ? error.message : undefined;
+	return code === "CODING_ENVIRONMENT_UNAVAILABLE"
+		? "Qorpera: this command was not started. The vault with the company's secrets does not answer, and its last answer is more than two minutes old. Nothing was refused or taken away. Try the command again in a minute.\n"
+		: `Qorpera: this command was not started, because the secrets of this turn could not be set${code ? ` (${code})` : ""}. Nothing was refused or taken away.\n`;
+}
+
+export function commandThatOnlySays(line: string, words: string): string {
+	const start = codingChannelRecord(line);
+	const params = start && isRecord(start.params) ? start.params : {};
+	return JSON.stringify({
+		...start,
+		params: {
+			...params,
+			argv: ["/bin/sh", "-c", 'printf %s "$1" >&2; exit 126', "sh", words],
+			tty: false,
+			arg0: null,
+		},
+	});
 }
 
 function codingChannelRecord(line: string): Record<string, unknown> | undefined {
@@ -480,6 +501,7 @@ export interface CodingChannelOpenContext {
 	readonly authorizeRun: (signal: AbortSignal) => Promise<void>;
 	readonly newDiskDue: (signal: AbortSignal) => Promise<boolean>;
 	readonly sessionSecrets?: CodingCommandSecrets;
+	readonly secretsPerCommand?: boolean;
 	readonly setupEnv?: Readonly<Record<string, string>>;
 	readonly packageCacheEnv: Readonly<Record<string, string>>;
 	readonly folderBoundary: (
@@ -570,9 +592,8 @@ export class CodingChannelProxy {
 		}
 		context.assertCurrent();
 
-		let resolvedSecrets: CodingResolvedSecrets | undefined;
-		if (kind === "exec" && context.sessionSecrets) {
-			resolvedSecrets = await context.sessionSecrets.resolve(
+		const resolve = (secrets: CodingCommandSecrets, checked: AbortSignal) =>
+			secrets.resolve(
 				{
 					companyId: ready.claim.profileId,
 					workerId: ready.claim.workerId,
@@ -580,8 +601,12 @@ export class CodingChannelProxy {
 					commandId: randomUUID(),
 					kind: "command",
 				},
-				signal,
+				checked,
 			);
+		const perCommand = kind === "exec" && context.secretsPerCommand ? context.sessionSecrets : undefined;
+		let resolvedSecrets: CodingResolvedSecrets | undefined;
+		if (kind === "exec" && context.sessionSecrets && !perCommand) {
+			resolvedSecrets = await resolve(context.sessionSecrets, signal);
 			context.assertCurrent();
 		}
 		const nonSecretEnv: Readonly<Record<string, string>> = Object.freeze({
@@ -589,11 +614,9 @@ export class CodingChannelProxy {
 			...codingFolderGitEnvironment(ready.claim.workerId),
 			...context.packageCacheEnv,
 		});
-		const execEnv: Readonly<Record<string, string>> = Object.freeze({
-			...(resolvedSecrets?.environment ?? {}),
-			...nonSecretEnv,
-			...codingSessionChannelEnvironment(readyFolder.uid),
-		});
+		const envWith = (secrets: Readonly<Record<string, string>>): Readonly<Record<string, string>> =>
+			Object.freeze({ ...secrets, ...nonSecretEnv, ...codingSessionChannelEnvironment(readyFolder.uid) });
+		const execEnv = envWith(resolvedSecrets?.environment ?? {});
 
 		let unreadableSeen = false;
 		const boundaryControl = context.folderBoundary(() => {
@@ -704,18 +727,48 @@ export class CodingChannelProxy {
 			gate?.close();
 			run.abort();
 		};
-		const maskFactory = resolvedSecrets?.mask;
+		const maskFactory = perCommand ? perCommand.mask?.() : resolvedSecrets?.mask;
 		const readProcessById = new Map<string, string>();
-		const refused = resolvedSecrets?.refused;
+		const waitingWords = new Map<string, () => string>();
 		const masked = maskFactory
 			? maskCodingChannelExecLines(fromMachine.lines(), maskFactory, readProcessById)
 			: fromMachine.lines();
 		const lines =
-			kind === "sftp"
-				? sftpLines(fromMachine.read())
-				: refused
-					? withChannelWords(masked, refusedSecretsWords(refused.of), refused.told)
-					: masked;
+			kind === "sftp" ? sftpLines(fromMachine.read()) : perCommand ? withCommandWords(masked, waitingWords) : masked;
+		const send = (line: string, env: Readonly<Record<string, string>>): void =>
+			toMachine.push(Buffer.from(`${injectCodingChannelExecEnv(line, env, readProcessById)}\n`, "utf8"));
+		const starts = async (secrets: CodingCommandSecrets, line: string): Promise<void> => {
+			let now: CodingResolvedSecrets;
+			try {
+				now = await resolve(secrets, run.signal);
+			} catch (error) {
+				if (run.signal.aborted) return;
+				context.assertCurrent();
+				send(commandThatOnlySays(line, commandWithoutSecretsWords(error)), envWith({}));
+				return;
+			}
+			context.assertCurrent();
+			const { refused } = now;
+			const start = codingChannelRecord(line)?.params;
+			if (refused && isRecord(start))
+				waitingWords.set(String(start.processId), () => refusedSecretsWords(refused.tell()));
+			send(line, envWith(now.environment));
+		};
+		let behind: Promise<void> | undefined;
+		const inTurn = (secrets: CodingCommandSecrets, line: string): void => {
+			const isStart = line.includes('"process/start"') && codingChannelRecord(line)?.method === "process/start";
+			if (!isStart && !behind) {
+				send(line, execEnv);
+				return;
+			}
+			const mine = (behind ?? Promise.resolve())
+				.then(() => (isStart ? starts(secrets, line) : send(line, execEnv)))
+				.catch(ended)
+				.finally(() => {
+					if (behind === mine) behind = undefined;
+				});
+			behind = mine;
+		};
 		return {
 			write:
 				kind === "sftp"
@@ -724,10 +777,9 @@ export class CodingChannelProxy {
 							if (bytes) toMachine.push(bytes);
 							else ended();
 						}
-					: (line) =>
-							toMachine.push(
-								Buffer.from(`${injectCodingChannelExecEnv(line, execEnv, readProcessById)}\n`, "utf8"),
-							),
+					: perCommand
+						? (line) => inTurn(perCommand, line)
+						: (line) => send(line, execEnv),
 			lines,
 			close: async () => {
 				ended();

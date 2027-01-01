@@ -50,7 +50,13 @@ function unusedAuthority(): CloudSecretBrokerAuthority {
  * versions of API_KEY with the `masked` values when given, and the executor's client for it on the shared public
  * origin. */
 async function fixture(
-	options: { refuse?: boolean; refuses?: string; masked?: readonly string[]; serves?: typeof repository } = {},
+	options: {
+		refuse?: boolean;
+		refuses?: string;
+		masked?: readonly string[];
+		serves?: typeof repository;
+		notReleased?: readonly Record<string, unknown>[];
+	} = {},
 ) {
 	const companyId = randomUUID();
 	const environmentId = randomUUID();
@@ -80,6 +86,7 @@ async function fixture(
 			environmentId,
 			workerId: request.workerId,
 			repository: options.serves ?? repository,
+			...(options.notReleased ? { notReleased: options.notReleased } : {}),
 			secrets,
 			...(maskSecrets ? { maskSecrets } : {}),
 		};
@@ -132,6 +139,19 @@ describe("a coding session's environment through the executor's broker client", 
 		await expect(f.environment.environment(asked, signal())).resolves.toMatchObject({ environment: { API_KEY } });
 		expect(f.authorizeCodingEnvironment.mock.calls[0]?.[0]).toMatchObject({ repository: "surfaces/shop" });
 		await expectUnavailable(f.environment.environment({ ...f.scope, repository: "surfaces/portal" }, signal()));
+	});
+
+	it("carries the names and ids of secrets that are not released, for a repository of a thread only", async () => {
+		const secretId = randomUUID();
+		const f = await fixture({
+			serves: { host: "qorpera", owner: "surfaces", name: "shop", baseBranch: "main" },
+			notReleased: [{ name: "PORTAL_KEY", secretId }],
+		});
+		const asked = await f.environment.environment({ ...f.scope, repository: "surfaces/shop" }, signal());
+		expect(asked.notReleased).toEqual({ PORTAL_KEY: secretId });
+		expect(Object.keys(asked.environment)).toEqual(Object.keys(asked.secretIds ?? {}));
+		expect(asked.environment).not.toHaveProperty("PORTAL_KEY");
+		expect(await f.environment.environment(f.scope, signal())).not.toHaveProperty("notReleased");
 	});
 
 	it("knows a repository that is refused from a vault that does not answer", async () => {

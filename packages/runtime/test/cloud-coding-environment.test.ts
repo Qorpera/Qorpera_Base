@@ -196,6 +196,40 @@ describe("a coding session's environment through the company's secret broker", (
 		}
 	});
 
+	it("names a secret that is not released by its id, and takes no answer that says both of one name", async () => {
+		const secretId = randomUUID();
+		const served = (notReleased: unknown) => (answer: Answer) => ({
+			...answer,
+			repository: { host: "qorpera", owner: "surfaces", name: "shop", baseBranch: "main" },
+			notReleased,
+		});
+		const ask = (notReleased: unknown, named = true) => {
+			const f = fixture([{ name: "API_KEY", fields: { value: API_KEY } }], served(notReleased));
+			return f.broker.codingEnvironment(
+				{ ...f.request, ...(named ? { repository: "surfaces/shop" } : {}) },
+				signal(),
+			);
+		};
+		const waits = { name: "DATABASE_URL", secretId };
+		await expect(ask([waits])).resolves.toMatchObject({
+			environment: { API_KEY },
+			notReleased: { DATABASE_URL: secretId },
+		});
+		expect(await ask([])).not.toHaveProperty("notReleased");
+		expect(await ask([waits], false)).not.toHaveProperty("notReleased");
+		for (const wrong of [
+			{ DATABASE_URL: secretId },
+			[waits, waits],
+			[{ ...waits, name: "API_KEY" }],
+			[{ ...waits, name: "database_url" }],
+			[{ ...waits, secretId: "the shop's" }],
+			[{ ...waits, value: DATABASE_URL }],
+			[{ name: "DATABASE_URL" }],
+			null,
+		])
+			await expectRefusal(ask(wrong));
+	});
+
 	it("gives an empty environment to a session with no environment secrets", async () => {
 		const f = fixture([]);
 		await expect(f.broker.codingEnvironment(f.request, signal())).resolves.toEqual({

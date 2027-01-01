@@ -49,6 +49,8 @@ import {
 	type CodingEnvironmentSource,
 	CodingMachineCommandSecrets,
 	CodingRepositoryRefused,
+	THREAD_SECRETS_FRESH_MS,
+	THREAD_SECRETS_KEPT_MS,
 } from "../src/coding-command-secrets.ts";
 import {
 	CodingControlRefused,
@@ -6320,12 +6322,15 @@ describe("a run of a repository's checks in the session's machine (own code stor
 			PAY_KEY: "pay-key-of-both-CANARY",
 		});
 		taken = "acme/shop";
+		const clock = performance.now.bind(performance);
+		onTestFinished(() => void vi.mocked(performance.now).mockRestore());
+		vi.spyOn(performance, "now").mockImplementation(() => clock() + THREAD_SECRETS_FRESH_MS);
 		const command = { companyId, workerId, machineId: f.machine.machineId, kind: "command" as const };
 		const without = await turn.secrets?.resolve({ ...command, commandId: randomUUID() }, f.signal);
 		expect(without?.environment).toEqual({ ...values.home, PAY_KEY: "pay-key-of-both-CANARY" });
 		const refusals = () => f.logged.filter((event) => event.event === "coding-secrets-refused");
 		expect(refusals()).toEqual([]);
-		without?.refused?.told();
+		expect(without?.refused?.tell()).toHaveLength(1);
 		expect((await turn.secrets?.resolve({ ...command, commandId: randomUUID() }, f.signal))?.refused).toBeUndefined();
 		expect(refusals()).toEqual([
 			{ event: "coding-secrets-refused", workerId, repository: "acme/shop", why: "taken_off", hadSecrets: true },
@@ -11686,6 +11691,155 @@ describe("coding machine load reporting and horizontal overflow (step 5k)", () =
 				"utf8",
 			);
 		});
+	});
+
+	it("keeps one line open for a thread's commands, and gives each the secrets that count when it starts", async () => {
+		const f = await folderFixture();
+		const values: Record<string, Record<string, string>> = {
+			home: {},
+			"acme/shop": { SHOP_KEY: "shop-key-CANARY-1" },
+			"acme/portal": { PORTAL_KEY: "portal-key-CANARY-1" },
+		};
+		let taken = "";
+		let away = false;
+		const environment = vi.fn<CodingEnvironmentSource["environment"]>(async ({ repository }) => {
+			if (away) throw new Error("CODING_ENVIRONMENT_UNAVAILABLE");
+			if (repository !== undefined && repository === taken)
+				throw new CodingRepositoryRefused(repository, "taken_off");
+			const own = values[repository ?? "home"] ?? {};
+			const secretIds = Object.fromEntries(Object.keys(own).map((name) => [name, `id of ${name}`]));
+			return { environment: own, mask: [], ...(repository === undefined ? {} : { secretIds }) };
+		});
+		const logged: Record<string, unknown>[] = [];
+		const host = new LxdCodingExecutorHost({
+			...f.options,
+			folder: { ...f.folder, report: (event: Record<string, unknown>) => void logged.push(event) },
+			commandEnvironment: { environment },
+		});
+		const written: string[] = [];
+		const lines = () => written.join("").split("\n").filter(Boolean);
+		let output: ((chunk: Buffer) => void) | undefined;
+		Object.assign(f.client, {
+			execInstancePipe: vi.fn(async (_p: string, _n: string, request: LxdExecPipeRequest, signal: AbortSignal) => {
+				if (request.command.includes(CODING_MACHINE_CHANNEL.codex) && !request.command.includes("exec-server"))
+					return {
+						exitCode: 0,
+						stdout: Buffer.from(`${CODING_MACHINE_CHANNEL.codexSha256}  ${CODING_MACHINE_CHANNEL.codex}\n`),
+						stderrTail: Buffer.alloc(0),
+					};
+				output = request.stdout as typeof output;
+				const ended = new Promise<void>((resolve) =>
+					signal.addEventListener("abort", () => resolve(), { once: true }),
+				);
+				if (request.stdin && !(request.stdin instanceof Uint8Array))
+					for await (const chunk of request.stdin) written.push(Buffer.from(chunk).toString("utf8"));
+				await ended;
+				return { exitCode: 0, stdout: Buffer.alloc(0), stderrTail: Buffer.alloc(0) };
+			}),
+		});
+		const prepared = await host.prepareWorkspace(f.claim, f.turn(), f.signal);
+		const thing = (name: string) => ({
+			surfaceId: randomUUID(),
+			slug: name,
+			title: name,
+			repository: { host: "qorpera" as const, owner: "acme", name, baseBranch: "main" },
+			subpath: null,
+			started: true,
+			recorded: false,
+			settled: [],
+		});
+		f.claim.thread = { threadId: randomUUID(), number: 1, round: 1, things: [thing("shop"), thing("portal")] };
+		const clock = performance.now.bind(performance);
+		let ahead = 0;
+		onTestFinished(() => void vi.mocked(performance.now).mockRestore());
+		vi.spyOn(performance, "now").mockImplementation(() => clock() + ahead);
+		environment.mockClear();
+
+		const line = await host.openCodingChannel(
+			{
+				workerId: f.claim.workerId,
+				vmId: prepared.vmId,
+				requestId: codingHostId("turn", `${f.claim.workerId}:${f.claim.sequence}`),
+				turn: f.claim.sequence,
+			},
+			"exec",
+			f.signal,
+		);
+		expect(environment).not.toHaveBeenCalled();
+		const received: string[] = [];
+		const reading = (async () => {
+			for await (const one of line.lines) received.push(one);
+		})();
+		const start = (processId: string) =>
+			line.write(
+				JSON.stringify({
+					id: processId,
+					method: "process/start",
+					params: { processId, argv: ["/bin/bash", "-c", "env"], env: {}, tty: false, arg0: null },
+				}),
+			);
+		const sent = async (processId: string) => {
+			await vi.waitFor(() => expect(lines().some((one) => one.includes(`"${processId}"`))).toBe(true));
+			const { params } = JSON.parse(lines().find((one) => one.includes(`"${processId}"`)) as string) as {
+				params: { argv: string[]; env: Record<string, string> };
+			};
+			const secrets = Object.entries(params.env).filter(([name]) => name.endsWith("_KEY"));
+			return { argv: params.argv, secrets: Object.fromEntries(secrets), home: params.env.HOME };
+		};
+		const says = (processId: string, text: string) =>
+			output?.(
+				Buffer.from(
+					`${JSON.stringify({ method: "process/output", params: { processId, stream: "stdout", chunk: Buffer.from(text).toString("base64") } })}\n${JSON.stringify({ method: "process/exited", params: { processId, exitCode: 0 } })}\n`,
+				),
+			);
+		const heard = (processId: string) =>
+			received
+				.map((one) => JSON.parse(one) as { method: string; params: { processId: string; chunk: string } })
+				.filter((one) => one.method === "process/output" && one.params.processId === processId)
+				.map((one) => Buffer.from(one.params.chunk, "base64").toString("utf8"))
+				.join("");
+
+		start("c1");
+		start("c2");
+		line.write(JSON.stringify({ id: 9, method: "process/terminate", params: { processId: "c2" } }));
+		expect((await sent("c1")).secrets).toEqual({ ...values["acme/shop"], ...values["acme/portal"] });
+		await vi.waitFor(() => expect(lines()).toHaveLength(3));
+		expect(lines().map((one) => (JSON.parse(one) as { method: string }).method)).toEqual([
+			"process/start",
+			"process/start",
+			"process/terminate",
+		]);
+		expect(environment).toHaveBeenCalledTimes(3);
+
+		taken = "acme/portal";
+		ahead += THREAD_SECRETS_FRESH_MS;
+		start("c3");
+		expect(await sent("c3")).toMatchObject({ secrets: values["acme/shop"], home: expect.stringContaining("/home/") });
+		start("c4");
+		await sent("c4");
+		says("c3", "shop-key-CANARY-1 portal-key-CANARY-1 ");
+		await vi.waitFor(() => expect(heard("c3")).toContain("*** *** "));
+		says("c4", "done");
+		await vi.waitFor(() => expect(heard("c4")).toBe("done"));
+		expect(heard("c3")).toContain("the secrets of acme/portal are gone, because it was taken off the company");
+		const refusals = () => logged.filter((event) => event.event === "coding-secrets-refused");
+		expect(refusals()).toHaveLength(1);
+
+		away = true;
+		ahead += THREAD_SECRETS_KEPT_MS;
+		start("c5");
+		const stopped = await sent("c5");
+		expect(stopped.secrets).toEqual({});
+		expect(stopped.argv.join(" ")).toContain("its last answer is more than two minutes old");
+		expect(stopped.argv).not.toContain("env");
+		away = false;
+		ahead += THREAD_SECRETS_FRESH_MS;
+		start("c6");
+		expect((await sent("c6")).secrets).toEqual(values["acme/shop"]);
+		expect(refusals()).toHaveLength(1);
+
+		await line.close();
+		await reading;
 	});
 
 	it("opens pinned exec and sftp coding channels with vault secret masking, folder release gating, and endTurn cleanup", async () => {

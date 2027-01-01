@@ -153,11 +153,11 @@ export class BrokerCodingEnvironment implements CodingEnvironmentSource {
 					!(
 						scope.repository === undefined
 							? ["environment,schema", "environment,mask,schema"]
-							: ["environment,mask,schema,secretIds"]
+							: ["environment,mask,schema,secretIds", "environment,mask,notReleased,schema,secretIds"]
 					).includes(Object.keys(value).sort().join())
 				)
 					throw new Error("invalid");
-				const answer = value as { schema: unknown; environment: unknown; mask?: unknown; secretIds?: unknown };
+				const answer = value as { schema: unknown; environment: unknown; mask?: unknown; secretIds?: unknown; notReleased?: unknown };
 				const environment = answer.environment;
 				const mask = Object.hasOwn(answer, "mask") ? answer.mask : [];
 				if (
@@ -187,10 +187,21 @@ export class BrokerCodingEnvironment implements CodingEnvironmentSource {
 						!Object.values(secretIds).every((id) => typeof id === "string" && UUID.test(id)))
 				)
 					throw new Error("invalid");
+				const notReleased = answer.notReleased as Record<string, unknown> | null | undefined;
+				if (
+					notReleased !== undefined &&
+					(!notReleased ||
+						typeof notReleased !== "object" ||
+						!Object.entries(notReleased).every(
+							([name, id]) => ENVIRONMENT_NAME.test(name) && !Object.hasOwn(environment, name) && typeof id === "string" && UUID.test(id),
+						))
+				)
+					throw new Error("invalid");
 				return Object.freeze({
 					environment: Object.freeze({ ...(environment as Record<string, string>) }),
 					mask: Object.freeze([...(mask as string[])]),
 					...(secretIds ? { secretIds: Object.freeze({ ...(secretIds as Record<string, string>) }) } : {}),
+					...(notReleased ? { notReleased: Object.freeze({ ...(notReleased as Record<string, string>) }) } : {}),
 				});
 			});
 		} catch (error) {

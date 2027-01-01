@@ -1212,12 +1212,13 @@ export class LxdCodingExecutorHost implements CodingExecutorHost {
 				await control.secrets(machineId, signal);
 				const { refused } = resolved;
 				if (!refused) return resolved;
-				const told = () => {
-					refused.told();
-					for (const one of refused.of)
+				const tell = () => {
+					const left = refused.tell();
+					for (const one of left)
 						this.#checksReport({ event: "coding-secrets-refused", workerId: request.workerId, ...one });
+					return left;
 				};
-				return { ...resolved, refused: { of: refused.of, told } };
+				return { ...resolved, refused: { of: refused.of, tell } };
 			},
 		};
 	}
@@ -3616,6 +3617,7 @@ export class LxdCodingExecutorHost implements CodingExecutorHost {
 				},
 				newDiskDue: (checked) => this.#newDiskDue(ready.machine, checked),
 				...(sessionSecrets ? { sessionSecrets } : {}),
+				secretsPerCommand: ready.claim.thread !== undefined,
 				...(setupEnv ? { setupEnv } : {}),
 				packageCacheEnv: packageCacheEnvironment(ready),
 				folderBoundary: (onUnreadable) => this.#folderBoundary(folder, ready.machine, onUnreadable),
