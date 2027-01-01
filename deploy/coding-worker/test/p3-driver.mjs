@@ -1279,6 +1279,7 @@ async function proveThreads(ids) {
 	pass(`the worker's home, ${threads.HOME.owner}/${threads.HOME.name}, was started and stands at ${home} (${elapsed()})`);
 
 	const threadId = await threads.beginsThread(db, ids, { workerId, turn: 2 });
+	await threads.releases(db, ids, thread.secrets);
 	const pathOf = (thing) => `/company/code/surfaces/${thing}/worktrees/${workerId}`;
 	const begin = async (sequence, text) => {
 		const from = thread.calls.length;
@@ -1421,11 +1422,42 @@ async function proveThreads(ids) {
 		pass(`the vault is away: commands go on with its last answer for ${away.after} s, then none is started and says ${JSON.stringify(away.now.notices[0])}; they start again ${back.after} s after it is back, all on one line (${elapsed()})`);
 	};
 
+	const shopKey = thread.secrets.filter((secret) => secret.name === "shop_key");
+	const members = thread.secrets.filter((secret) => secret.of === null);
+	const setOn = async (round) => {
+		const said = await round.shell(`for name in ${threads.NAMES.join(" ")}; do [ -n "$(printenv $name)" ] && echo $name; done; true`);
+		return said.out.trim().split("\n").join(" ");
+	};
+	await threads.holdsBack(db, [...shopKey, ...members]);
 	const times = [];
 	for (const number of [3, 4]) {
 		await threads.nextRound(db, { threadId, workerId, number, turn: number + 1 });
 		const round = await begin(number + 1, `Round ${number}.`);
 		times.push(round.ms);
+		if (number === 3) {
+			const set = await setOn(round);
+			if (set !== "PORTAL_KEY PAY_KEY") fail(`a round with two secrets that are not released has ${set}`);
+			const asked = {};
+			for (const [thing, kept] of [["shop", shopKey], ["portal", members]]) {
+				const headSha = await threads.commits(round.shell, { path: pathOf(thing), message: `A check of the ${thing} without what is kept back`,
+					files: { ".qorpera/checks.json": threads.checksFile(thing, thread.secrets.filter((secret) => !kept.includes(secret))), "round-3.txt": `The ${thing}, round 3.\n` } });
+				asked[thing] = await threads.handsIn(db, round.turn, { thing, headSha, says: `The ${thing} says a third thing.`, key: `p3-3-${thing}` });
+			}
+			const checked = await end(round, "Both again, with what is released.");
+			for (const thing of threads.THINGS) if (checked[asked[thing]]?.outcome !== "staged") fail(`the ${thing}'s check with what is released: ${JSON.stringify(checked[asked[thing]])}`);
+			pass(`two secrets are not released: SHOP_KEY is set nowhere, and DATABASE_URL, which the shop has released and the portal has not, for neither in the turn. Each check has its own released ones only: ${JSON.stringify(checked)} (${elapsed()})`);
+			continue;
+		}
+		const before = await setOn(round);
+		const from = performance.now();
+		await threads.releases(db, ids, [...shopKey, ...members]);
+		let now = before;
+		while (now === before && performance.now() - from < 35000) {
+			await new Promise((later) => setTimeout(later, 1000));
+			now = await setOn(round);
+		}
+		if (before !== "PORTAL_KEY PAY_KEY" || now !== "SHOP_KEY PORTAL_KEY PAY_KEY") fail(`a release in the middle of a round: ${JSON.stringify({ before, now })}`);
+		pass(`both are released in the middle of round 4: ${Math.round((performance.now() - from) / 1000)} s later the same line has SHOP_KEY, and DATABASE_URL, which is two secrets, still is not set (${elapsed()})`);
 		if (number === 4) await openLine(round);
 		await end(round, "Nothing to do.");
 	}
