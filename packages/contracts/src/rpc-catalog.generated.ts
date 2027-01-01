@@ -9,10 +9,10 @@ export interface RpcCatalogEntry {
 }
 
 export const RPC_CATALOG_META = {
-	migrationCount: 1039,
+	migrationCount: 1040,
 	lastMigration: "20261001522000_old_waiting_work_does_not_block_new.sql",
-	migrationsSha256: "f65d8ee754bfbf67eecb599cc074c5f24baaffdf2a608543b3c6ce5dcf7b023f",
-	rpcCount: 3514,
+	migrationsSha256: "d2510d8a42ea257ef5dab8a4efcc9ced1b5596664eafd90ff6924e07323e99c5",
+	rpcCount: 3515,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -2491,6 +2491,7 @@ export const RPC_CATALOG = {
 	qorpera_read_session_events: { overloads: [{ r: ["p_session_id"], o: ["p_after_sequence","p_limit"] }], roles: ["authenticated"] },
 	qorpera_read_session_events_profile_scope: { overloads: [{ r: ["p_session_id"], o: ["p_after_sequence","p_limit"] }], roles: [] },
 	qorpera_read_session_events_tail: { overloads: [{ r: ["p_session_id"], o: ["p_before_sequence","p_limit"] }], roles: ["authenticated"] },
+	qorpera_read_session_page: { overloads: [{ r: ["p_session_id"], o: [] }], roles: ["authenticated"] },
 	qorpera_read_swarm_diagnostics: { overloads: [{ r: ["p_company_id"], o: ["p_days"] }], roles: ["authenticated"] },
 	qorpera_read_works_for: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: ["authenticated","service_role"] },
 	qorpera_receive_event: { overloads: [{ r: ["p_address","p_content_type","p_headers","p_body_base64"], o: [] }], roles: ["service_role"] },
