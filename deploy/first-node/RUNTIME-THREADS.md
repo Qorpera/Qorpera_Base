@@ -40,7 +40,7 @@ While the broker does not answer, its last answer counts for two minutes at most
 Two things, their hand-ins and their secrets on a throwaway node inside a test machine, as root. It needs 40 GB of disk, about 9 GB
 of memory and an hour, and must end in `THREADS PROVEN`. `P3_PIECES` keeps the built images for the next run of the same tree.
 `P3_THREADS=short` plays an ordinary turn and one round only: a command each through the channel and the folder transport, a thing
-taken off in between, and a hand-in with its check and its site.
+taken off in between, and a hand-in with its check.
 `P3_INTERFACE=1` in the place of `P3_THREADS=1` plays an Interface session's turns, `P3_INTERFACE=moved` a session whose branch is moved
 because another change landed; both end in `INTERFACE PROVEN`.
 

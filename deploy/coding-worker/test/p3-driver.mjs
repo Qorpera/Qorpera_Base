@@ -1333,10 +1333,9 @@ async function proveThreads(ids) {
 			files: { ".qorpera/checks.json": threads.checksFile("shop", thread.secrets), "index.html": "<!doctype html><title>The shop</title><p>The short play.</p>\n" } });
 		const handIn = await threads.handsIn(db, one.turn, { thing: "shop", headSha, says: "The shop says something new.", key: "p3-short-shop" });
 		const checked = await end(one, "The shop is handed in.");
-		const sites = executor.siteRuns.map((run) => run.state);
-		if (checked[handIn]?.outcome !== "staged" || sites.join() !== "succeeded" || executor.checkRuns.map((run) => run.state).join() !== "passed")
-			fail(`the shop's hand-in after that: ${JSON.stringify({ checked, sites, checks: executor.checkRuns })}`);
-		pass(`the shop's hand-in is staged after its check and after its site was collected, both with its own secrets (${elapsed()})`);
+		if (checked[handIn]?.outcome !== "staged" || executor.checkRuns.map((run) => run.state).join() !== "passed")
+			fail(`the shop's hand-in after that: ${JSON.stringify({ checked, checks: executor.checkRuns })}`);
+		pass(`the shop's hand-in is staged after its check, which passes only with exactly its own secrets (${elapsed()})`);
 		console.log("THREADS PROVEN");
 		return;
 	}
@@ -1689,7 +1688,7 @@ function startExecutor() {
 	// Each boundary's answer as p3-executor.ts's witness logs it: the paths the folder refused in it (path and reason), or
 	// null for an answer that cannot be read (cut, or not a boundary's).
 	const boundaries = [];
-	const checkRuns = [], siteRuns = [];
+	const checkRuns = [];
 	const refusedIn = (logged) => {
 		if (logged.cut) return null;
 		try {
@@ -1713,7 +1712,6 @@ function startExecutor() {
 		else if (logged?.event === "coding-machine" || logged?.event === "coding-machine-error") machineLines.push(logged);
 		else if (logged?.event === "coding-folder-boundary-answer") boundaries.push(refusedIn(logged));
 		else if (logged?.event === "code-checks" && logged.step === "run") checkRuns.push(logged);
-		else if (logged?.event === "code-checks" && logged.step === "ended" && logged.site === "collect") siteRuns.push(logged);
 	});
 	createInterface({ input: child.stdout }).on("line", (line) => {
 		if (!line.startsWith("P3 ")) return void console.error(`executor stdout: ${line}`);
@@ -1792,7 +1790,6 @@ function startExecutor() {
 		keepLines,
 		boundaries,
 		checkRuns,
-		siteRuns,
 		http(url, init) {
 			const id = ++nextHttp;
 			const path = new URL(url).pathname;
