@@ -14,7 +14,11 @@ import {
 	parseClaudeLoginCheck,
 } from "@qorpera/runtime/cloud-claude-login-renewal";
 import { type ClaudeLoginRunAuthority, CloudClaudeLoginVault } from "@qorpera/runtime/cloud-claude-login-vault";
-import { ModelLoginHelperClient, ModelLoginHelperService } from "@qorpera/runtime/cloud-model-login-helper";
+import {
+	CLAUDE_CHECK_ENDS_MS,
+	ModelLoginHelperClient,
+	ModelLoginHelperService,
+} from "@qorpera/runtime/cloud-model-login-helper";
 import { CLAUDE_LOGIN_FILES_SCHEMA } from "@qorpera/runtime/cloud-model-login-sign-in";
 import type { ModelLoginRunBinding } from "@qorpera/runtime/cloud-model-login-vault";
 import { CLAUDE_LOGIN_FIELD } from "@qorpera/runtime/cloud-model-login-vault-sign-in";
@@ -771,7 +775,10 @@ describe("a helper whose vault is gone", () => {
 	afterEach(async () => {
 		for (const close of closers.splice(0)) await close();
 	});
-	async function helper(check?: (files: unknown, signal: AbortSignal) => Promise<ClaudeLoginCheck>) {
+	async function helper(
+		check?: (files: unknown, signal: AbortSignal) => Promise<ClaudeLoginCheck>,
+		claudeAnswerMs?: number,
+	) {
 		const root = await mkdtemp(join(tmpdir(), "claude-kept-"));
 		const socketPath = join(root, "helper.sock");
 		const [token, vaultToken] = [0, 1].map(() => randomBytes(32).toString("base64url")) as [string, string];
@@ -785,6 +792,7 @@ describe("a helper whose vault is gone", () => {
 			vaultToken,
 			renewer: unused,
 			claude: { checkClaudeLogin },
+			claudeAnswerMs,
 		});
 		await service.start();
 		closers.push(async () => {
@@ -848,6 +856,35 @@ describe("a helper whose vault is gone", () => {
 		expect(await vault.checkClaudeLogin(old, soon())).toEqual({ outcome: "failed" });
 		expect(await vault.checkClaudeLogin(old, soon())).toEqual({ outcome: "failed" });
 		expect(checkClaudeLogin).toHaveBeenCalledTimes(2);
+	});
+
+	it("answers a vault that has waited long enough, and goes on with the one renewal for its next check", async () => {
+		const { answers, checkClaudeLogin, vault } = await helper(undefined, 300);
+		expect(await vault.checkClaudeLogin(old, soon())).toEqual({ outcome: "failed" });
+		expect(checkClaudeLogin.mock.calls[0]?.[1].aborted).toBe(false);
+		const next = vault.checkClaudeLogin(old, soon());
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		answers[0]?.(renewed);
+		expect(await next).toEqual(renewed);
+		expect(checkClaudeLogin).toHaveBeenCalledTimes(1);
+	});
+
+	it("waits at its stop for a renewal whose vault got its answer already, inside the time systemd leaves it", async () => {
+		const { service, answers, vault } = await helper(undefined, 20);
+		expect(await vault.checkClaudeLogin(old, soon())).toEqual({ outcome: "failed" });
+		const closing = service.close();
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		expect(await Promise.race([closing.then(() => "closed"), Promise.resolve("waiting")])).toBe("waiting");
+		answers[0]?.(renewed);
+		await closing;
+		expect(output.join("\n")).toContain("no vault has fetched");
+		const unit = await readFile(
+			new URL("../../../deploy/cloud-secret-broker/qorpera-model-login-helper.service", import.meta.url),
+			"utf8",
+		);
+		expect(CLAUDE_CHECK_ENDS_MS + 10_000).toBeLessThanOrEqual(
+			Number(/^TimeoutStopSec=(\d+)$/m.exec(unit)?.[1]) * 1000,
+		);
 	});
 
 	it("waits at its own stop for a renewal nobody listens to, and says so when nobody fetched it", async () => {

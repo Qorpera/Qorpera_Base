@@ -51,6 +51,7 @@ const SIGN_IN_CODE_CLIENT_WAIT_MS = SIGN_IN_CODE_ANSWER_MS + 2_000;
 const SIGN_IN_CODE = /^[\x21-\x7e]{8,512}$/;
 const SHA256 = /^[0-9a-f]{64}$/;
 const CLAUDE_CHECK_ANSWER_MS = 30_000;
+export const CLAUDE_CHECK_ENDS_MS = 70_000;
 const CLAUDE_CHECK_CLIENT_WAIT_MS = CLAUDE_CHECK_ANSWER_MS + 5_000;
 const CLAUDE_READ_ANSWER_MS = 22_000;
 const CLAUDE_READ_CLIENT_WAIT_MS = CLAUDE_READ_ANSWER_MS + 3_000;
@@ -286,6 +287,7 @@ export class ModelLoginHelperService {
 	readonly #claudeReads: ClaudeLoginReads | undefined;
 	#claudeRunning = 0;
 	readonly #claudeChecks = new Map<string, AskedClaudeCheck>();
+	readonly #claudeAnswerMs: number;
 	readonly #concurrency: number;
 	/** Who began each sign-in, and until when that is remembered: a sign-in (and the login it ends with)
 	 * is answered only to the client that began it. */
@@ -311,6 +313,7 @@ export class ModelLoginHelperService {
 		claude?: ClaudeLoginChecker;
 		claudeReads?: ClaudeLoginReads;
 		concurrency?: number;
+		claudeAnswerMs?: number;
 	}) {
 		if (!isAbsolute(options.socketPath) || resolve(options.socketPath) !== options.socketPath)
 			throw new Error("Login helper socket path must be absolute");
@@ -325,6 +328,7 @@ export class ModelLoginHelperService {
 		this.#claudeChecker = options.claude;
 		this.#claudeReads = options.claudeReads;
 		this.#concurrency = options.concurrency ?? 4;
+		this.#claudeAnswerMs = options.claudeAnswerMs ?? CLAUDE_CHECK_ANSWER_MS;
 	}
 
 	#notifyDrain(): void {
@@ -703,13 +707,20 @@ export class ModelLoginHelperService {
 				return { status: 200, body: { schema: CLAUDE_LOGIN_CHECK_SCHEMA, outcome: "failed" } };
 			check = this.#beginClaudeCheck(asked, claude, files, name);
 		}
-		const answer = await check.answer;
-		if (!requestSignal.aborted) check.fetched = true;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const answer = await Promise.race([
+			check.answer,
+			new Promise<ClaudeLoginCheck>((resolveAnswer) => {
+				timer = setTimeout(() => resolveAnswer({ outcome: "failed" }), this.#claudeAnswerMs);
+			}),
+		]);
+		clearTimeout(timer);
+		if (answer.outcome === "renewed" && !requestSignal.aborted) check.fetched = true;
 		return { status: 200, body: { schema: CLAUDE_LOGIN_CHECK_SCHEMA, ...answer } };
 	}
 
 	// WHY: Anthropic takes a refresh token once. A vault can be gone before it has saved the new one. So a check goes on
-	// without the vault that asked, and whoever asks again with the same files is given the same renewed login.
+	// without the vault that asked or waited, and whoever asks again with the same files is given the same renewed login.
 	#beginClaudeCheck(
 		asked: string,
 		claude: ClaudeLoginChecker,
@@ -719,10 +730,11 @@ export class ModelLoginHelperService {
 		const stop = new AbortController();
 		this.#activeAborts.add(stop);
 		this.#running += 1;
+		this.#inFlight += 1;
 		const answer = withAbortScopes(
 			[stop.signal],
 			(signal) => claude.checkClaudeLogin(files, signal),
-			CLAUDE_CHECK_ANSWER_MS,
+			CLAUDE_CHECK_ENDS_MS,
 		)
 			.catch((): ClaudeLoginCheck => ({ outcome: "failed" }))
 			.then((answered) => {
@@ -740,6 +752,8 @@ export class ModelLoginHelperService {
 			.finally(() => {
 				this.#activeAborts.delete(stop);
 				this.#running -= 1;
+				this.#inFlight -= 1;
+				this.#notifyDrain();
 			});
 		const check: AskedClaudeCheck = { answer, fetched: false };
 		this.#claudeChecks.set(asked, check);
