@@ -4,13 +4,21 @@ import { interfaceEmblem } from "../../ui/interface-emblem.ts";
 import { t } from "../../ui/preferences.ts";
 import type { CompanyController } from "../company.ts";
 import { companySessionsOf } from "../company-sessions.ts";
-import { surfaceHash } from "../router.ts";
+import { navigate, surfaceHash } from "../router.ts";
 import { surfaceKindEmblem, surfaceLookOf } from "../surface-kinds.ts";
 import { surfacesOf } from "../surfaces-store.ts";
+import { threadsOf, threadsOn } from "../threads.ts";
 import { askForSession, openOldNeeds } from "./company-home.ts";
 import { SessionList } from "./session-list.ts";
+import { threadRows } from "./thread-list.ts";
 
 const SQUARES = 24;
+
+export interface RailMembers {
+	readonly people: number;
+	readonly unread: number;
+	readonly active: boolean;
+}
 
 export class SessionRail {
 	readonly el: HTMLElement;
@@ -22,6 +30,7 @@ export class SessionRail {
 	readonly #homeLabel = h("strong");
 	readonly places: HTMLButtonElement;
 	readonly plain = h("nav", { class: "rail-plain" });
+	#membersOpen = false;
 	#plainShown = "";
 	#placesShown = "";
 
@@ -30,7 +39,7 @@ export class SessionRail {
 		this.#list = new SessionList(company, () => openOldNeeds(company));
 		this.#fresh = h(
 			"button",
-			{ type: "button", class: "session-new", onclick: () => askForSession(company) },
+			{ type: "button", class: "session-new", onclick: () => this.#startNew() },
 			icon("plus"),
 			this.#freshLabel,
 		);
@@ -52,31 +61,51 @@ export class SessionRail {
 		this.el = h("nav", { class: "session-rail" }, this.#fresh, this.#home, this.#list.el);
 	}
 
+	get membersOpen(): boolean {
+		return this.#membersOpen;
+	}
+
+	#startNew(): void {
+		if (!threadsOn(this.#company)) {
+			askForSession(this.#company);
+			return;
+		}
+		navigate({ name: "company", profileId: this.#company.profile.profileId, section: "thread", id: "new" });
+	}
+
 	update(
-		place: { readonly home: boolean; readonly sessionId?: string; readonly slug?: string },
+		place: { readonly home: boolean; readonly id?: string; readonly slug?: string; readonly members?: RailMembers },
 		now = Date.now(),
 	): void {
-		this.#drawPlain(place.slug);
+		const threads = threadsOf(this.#company)?.state.view;
+		const on = threads?.on === true;
+		if (on) this.#drawPlain(place.slug, place.members);
 		const atHome = place.home;
 		const view = companySessionsOf(this.#company)?.state.view;
-		this.el.setAttribute("aria-label", t("Sessions"));
-		this.#freshLabel.textContent = t("New session");
-		this.#fresh.hidden = this.#company.store.get().team?.capabilities.write === false;
-		this.#fresh.title = t("New session");
+		const fresh = on ? t("New thread") : t("New session");
+		this.el.setAttribute("aria-label", on ? t("Threads") : t("Sessions"));
+		this.#freshLabel.textContent = fresh;
+		this.#fresh.hidden = on ? !threads.mayStart : this.#company.store.get().team?.capabilities.write === false;
+		this.#fresh.title = fresh;
 		this.#homeLabel.textContent = t("The company");
 		this.#home.title = t("The company");
 		this.#home.classList.toggle("active", atHome);
 		if (atHome) this.#home.setAttribute("aria-current", "page");
 		else this.#home.removeAttribute("aria-current");
-		this.#list.update(view, now, place.sessionId);
-		const working = (view?.working.length ?? 0) + (view?.workingElsewhere ?? 0);
-		const places = view?.places ?? null;
+		this.#list.update(
+			view,
+			now,
+			place.id,
+			on ? threadRows(this.#company.profile.profileId, threads.threads, now) : undefined,
+		);
+		const working = on ? threads.places.atWork : (view?.working.length ?? 0) + (view?.workingElsewhere ?? 0);
+		const places = (on ? threads.places.places : view?.places) ?? null;
 		const plans = view?.plans ?? 0;
-		const key = JSON.stringify([view !== undefined, working, places, plans, t("The company")]);
+		const key = JSON.stringify([view !== undefined, on, working, places, plans, t("The company")]);
 		if (key === this.#placesShown) return;
 		this.#placesShown = key;
-		this.places.hidden = !view;
-		if (!view) return;
+		this.places.hidden = !view && !on;
+		if (!view && !on) return;
 		const filled = places === null ? 0 : Math.min(working, places);
 		this.places.replaceChildren(
 			h(
@@ -115,20 +144,27 @@ export class SessionRail {
 		);
 	}
 
-	#drawPlain(active: string | undefined): void {
+	#drawPlain(active: string | undefined, members: RailMembers | undefined): void {
 		const profileId = this.#company.profile.profileId;
 		const pages = (surfacesOf(this.#company)?.state.surfaces ?? [])
 			.filter((surface) => surface.status === "active" && surface.archetype === "ops")
-			.map((surface) => ({
-				slug: surface.slug,
-				title: surface.icon === "mail" || surface.slug === "inbox" ? t("Mail") : surface.title,
-				emblem: surfaceKindEmblem(surfaceLookOf(surface).kind),
-			}));
-		const key = JSON.stringify([pages, active, t("Mail")]);
+			.map((surface) => {
+				const { kind } = surfaceLookOf(surface);
+				const own: Readonly<Record<string, string>> = {
+					inbox: t("Mail"),
+					money: t("Money"),
+					data: t("Databases"),
+					files: t("Files"),
+				};
+				return { slug: surface.slug, title: own[kind] ?? surface.title, emblem: surfaceKindEmblem(kind) };
+			});
+		const people = members && members.people > 0 ? members : undefined;
+		if (!people) this.#membersOpen = false;
+		const key = JSON.stringify([pages, active, people, this.#membersOpen, t("Members")]);
 		if (key === this.#plainShown) return;
 		this.#plainShown = key;
 		this.plain.setAttribute("aria-label", t("Mail and files"));
-		this.plain.hidden = pages.length === 0;
+		this.plain.hidden = pages.length === 0 && !people;
 		this.plain.replaceChildren(
 			...pages.map((page) =>
 				h(
@@ -143,6 +179,26 @@ export class SessionRail {
 					h("span", null, page.title),
 				),
 			),
+			...(people
+				? [
+						h(
+							"button",
+							{
+								type: "button",
+								title: t("Members"),
+								class: people.active ? "is-active" : "",
+								"aria-expanded": String(this.#membersOpen),
+								onclick: () => {
+									this.#membersOpen = !this.#membersOpen;
+									threadsOf(this.#company)?.store.notify();
+								},
+							},
+							icon("users"),
+							h("span", null, t("Members")),
+							people.unread ? h("b", null, String(people.unread)) : null,
+						),
+					]
+				: []),
 		);
 	}
 }

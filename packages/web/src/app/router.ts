@@ -27,6 +27,7 @@ export type CompanySection =
 	| "member"
 	| "surface"
 	| "thread"
+	| "session"
 	| "thing";
 
 const INTERFACE_NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
@@ -75,7 +76,7 @@ export function parseRoute(hash: string): Route {
 							: undefined;
 		if (by && named) return { name: "company", profileId, section: by, id };
 		if (section === "concepts") return { name: "company", profileId, section: "concepts", ...(named && { id }) };
-		if (/^(chat|staff|member|thread|thing)$/.test(section) && id) {
+		if (/^(chat|staff|member|thread|session|thing)$/.test(section) && id) {
 			return { name: "company", profileId, section: section as CompanySection, id };
 		}
 		// The pages named by their section alone, as one pattern: shorter in theme.js than a comparison each.
@@ -120,6 +121,10 @@ export function surfaceHash(profileId: string, slug: string): string {
 
 export function threadHash(profileId: string, id: string): string {
 	return `#/c/${profileId}/thread/${id}`;
+}
+
+export function sessionHash(profileId: string, id: string): string {
+	return `#/c/${profileId}/session/${id}`;
 }
 
 export function thingHash(profileId: string, slug: string): string {

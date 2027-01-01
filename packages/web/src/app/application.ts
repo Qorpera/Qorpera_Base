@@ -41,6 +41,7 @@ import { createWebSessionRunControl } from "../cloud/session-run-control.ts";
 import { type CompanySiteHostingState, createWebSiteHosting } from "../cloud/site-hosting.ts";
 import { type CompanySite, createWebSites } from "../cloud/sites.ts";
 import { loadSkillSuggestions, SkillLists } from "../cloud/skills.ts";
+import { createWebThreads } from "../cloud/threads.ts";
 import type { HostedProfile } from "../cloud/types.ts";
 import { agentFigure, nativeColorOf } from "../ui/avatar.ts";
 import { watchBrowserBar } from "../ui/browser-bar.ts";
@@ -113,6 +114,7 @@ import {
 } from "./surfaces-store.ts";
 import { showWaitingInTitle } from "./tab-title.ts";
 import { noteReceiver, type TellAccounts, tellAgent } from "./tell-agent.ts";
+import { attachThreads, Threads, threadsOf } from "./threads.ts";
 import { createGroupDeleter, createGroupUpdater } from "./update-group.ts";
 import type { AccountViewState } from "./views/account.ts";
 import type { AgentDetails } from "./views/agent-details.ts";
@@ -141,6 +143,7 @@ import {
 	type Viewer,
 } from "./views/new-company.ts";
 import type { NewConversationView } from "./views/new-conversation.ts";
+import type { NewThread } from "./views/new-thread.ts";
 import type { NewProgramPage, ProgramAddHost } from "./views/program-add.ts";
 import type { QuestionDockHost } from "./views/question-dock.ts";
 import { whatsNewEntry } from "./views/release-desk.ts";
@@ -152,6 +155,7 @@ import {
 	clearShellCompanyState,
 	installSearchShortcut,
 	invalidateShellSearchFiles,
+	openNewInterface,
 	renderRail,
 	renderTopbar,
 	type ShellContext,
@@ -213,9 +217,17 @@ const threadPageModule = lazyModule(() =>
 	Promise.all([
 		import("./views/thread-page.ts"),
 		import("./session-thread.ts"),
+		import("./agent-thread.ts"),
 		import("./views/thing-page.ts"),
+		import("./views/new-thread.ts"),
 		waitForDeferredStyles(),
-	]).then(([page, sessions, thing]) => ({ ...page, ...sessions, ...thing })),
+	]).then(([page, sessions, threads, thing, fresh]) => ({
+		...page,
+		...sessions,
+		...threads,
+		...thing,
+		...fresh,
+	})),
 );
 // WHY: Splitting secondary views into four domain barrels keeps Cmd+K small without exploding boot preload chunks.
 const lazyQuickModule = lazyModule(() =>
@@ -266,6 +278,8 @@ export function registerLazyApplicationModules(modules: {
 	readonly surfaceView?: typeof import("./views/surface-view.ts");
 	readonly threadPage?: typeof import("./views/thread-page.ts") &
 		typeof import("./session-thread.ts") &
+		typeof import("./agent-thread.ts") &
+		typeof import("./views/new-thread.ts") &
 		typeof import("./views/thing-page.ts");
 	readonly companyFolder?: typeof import("./views/company-folder.ts");
 	readonly founding?: {
@@ -928,6 +942,7 @@ export function mountApplication(
 	let sitesOncePublished: ReturnType<typeof readSitesOncePublished> | undefined;
 	let companyHome: { readonly company: CompanyController; readonly view: CompanyHome } | undefined;
 	let threadPage: { readonly company: CompanyController; readonly id: string; readonly view: ThreadPage } | undefined;
+	let newThread: { readonly company: CompanyController; readonly view: NewThread } | undefined;
 	let thingPage: { readonly company: CompanyController; readonly view: ThingPage } | undefined;
 	function closeThreadPage(): void {
 		threadPage?.view.dispose();
@@ -1369,6 +1384,7 @@ export function mountApplication(
 			active.suspend();
 			surfacesStoreOf(active)?.suspend();
 			companySessionsOf(active)?.setActive(false);
+			threadsOf(active)?.setActive(false);
 			appQuestions.get(active)?.pause();
 			appMissions.get(active)?.setAccess(false, false);
 			appData.get(active)?.pause();
@@ -1519,6 +1535,7 @@ export function mountApplication(
 				const warmSurfacesStore = surfacesStoreOf(warm);
 				warmSurfacesStore?.resume();
 				companySessionsOf(warm)?.setActive(true);
+				threadsOf(warm)?.setActive(true);
 				appQuestions.get(warm)?.resume();
 				appData.get(warm)?.resume();
 				appNumbers.get(warm)?.resume();
@@ -1877,9 +1894,23 @@ export function mountApplication(
 				sessions.store.subscribe(() => {
 					if (company === controller) render();
 				});
+				const threads = new Threads(
+					createWebThreads(cloud, controller.profile.profileId),
+					new CloudSurfacesClient(cloud.supabase),
+					controller.profile.profileId,
+					controller.signal,
+				);
+				attachThreads(controller, threads);
+				threads.setActive(true);
+				threads.store.subscribe(() => {
+					if (company === controller) render();
+				});
 				controller.signal.addEventListener(
 					"abort",
-					controller.onInvalidate((resource) => sessions.hint(resource)),
+					controller.onInvalidate((resource) => {
+						sessions.hint(resource);
+						threads.hint(resource);
+					}),
 					{ once: true },
 				);
 				// WHY: Guard store listeners against parked warm companies so background updates never render an inactive company.
@@ -2167,6 +2198,7 @@ export function mountApplication(
 					route.section === "new" ||
 					route.section === "member" ||
 					route.section === "thread" ||
+					route.section === "session" ||
 					route.section === "thing"),
 		);
 		frame.classList.toggle("has-concepts", route.name === "company" && route.section === "concepts");
@@ -3202,8 +3234,13 @@ export function mountApplication(
 			conceptsView = undefined;
 		}
 		if (route.section !== "home" || companyHome?.company !== controller) closeCompanyHome();
-		if (route.section !== "thread" || threadPage?.company !== controller || threadPage.id !== route.id)
+		if (
+			(route.section !== "thread" && route.section !== "session") ||
+			threadPage?.company !== controller ||
+			threadPage.id !== `${route.section}:${route.id}`
+		)
 			closeThreadPage();
+		if (route.section !== "thread" || route.id !== "new" || newThread?.company !== controller) newThread = undefined;
 		if (route.section !== "thing" || thingPage?.company !== controller || thingPage.view.slug !== route.id)
 			closeThingPage();
 		if (route.section !== "site" || siteView?.company !== controller || siteView.slug !== route.id) {
@@ -3595,6 +3632,9 @@ export function mountApplication(
 									signal,
 								),
 							openLogins: () => openSettings("ai-subscriptions"),
+							...(surfaces && state.team?.capabilities.write
+								? { newInterface: () => openNewInterface(controller) }
+								: {}),
 							turnCheckInOn: () => {
 								const checkIn = companySessionsOf(controller)?.state.view?.checkIn;
 								const surfaces = surfacesOf(controller);
@@ -4024,15 +4064,28 @@ export function mountApplication(
 				return;
 			}
 			case "thread":
+			case "session":
 			case "thing": {
-				const loaded = surfaces && threadPageModule.get();
-				if (!loaded) {
-					if (!surfaces && surfacesDisabledOf(controller)) {
-						navigate({ name: "company", profileId: controller.profile.profileId, section: "home" }, true);
-						return;
-					}
+				const threads = threadsOf(controller);
+				const known = threads?.state;
+				if (known?.missing || known?.view?.on === false || (!surfaces && surfacesDisabledOf(controller))) {
+					navigate(
+						route.section === "thing" && surfaces
+							? {
+									name: "company",
+									profileId: controller.profile.profileId,
+									section: "surface",
+									id: route.id ?? "",
+								}
+							: { name: "company", profileId: controller.profile.profileId, section: "home" },
+						true,
+					);
+					return;
+				}
+				const loaded = surfaces && threads?.on ? threadPageModule.get() : undefined;
+				if (!loaded || !threads || !surfaces) {
 					showThreadSkeleton(t("Opening company"));
-					if (surfaces)
+					if (surfaces && threads?.on)
 						void threadPageModule.load().then(() => {
 							if (!disposed) render();
 						});
@@ -4057,30 +4110,58 @@ export function mountApplication(
 					if (thingPage.view.el.parentElement !== main) replace(main, thingPage.view.el);
 					return;
 				}
+				if (route.section === "thread" && id === "new") {
+					newThread ??= {
+						company: controller,
+						view: new loaded.NewThread(
+							threads,
+							(threadId) => navigate({ name: "company", profileId, section: "thread", id: threadId }, true),
+							navigation,
+						),
+					};
+					if (newThread.view.el.parentElement !== main) {
+						replace(main, newThread.view.el);
+						newThread.view.focus();
+					}
+					return;
+				}
 				if (!threadPage) {
 					const sites = createWebSites(cloud, controller.profile);
-					const source = new loaded.SessionThread(controller, surfaces, id, {
-						read: (signal) => readSessionPage(cloud, id, signal),
-						live: (surface, shown, signal) => {
-							const site = () => (surface.siteSlug ? liveWebsite(surface.siteSlug) : undefined);
-							return site()
-								? sitePicture(
-										{
-											site,
-											pass: (item, opening) => sites.memberPass(item, opening),
-											load: () => siteViewModule.load(),
-											shown,
-										},
-										surface.siteSlug ?? surface.slug,
-										signal,
-									)
-								: undefined;
-						},
-						canWrite: () => controller.store.get().team?.capabilities.write === true,
-						moved: (to) => navigate({ name: "company", profileId, section: "thread", id: to }, true),
-						left: () => navigate({ name: "company", profileId, section: "home" }),
-					});
-					threadPage = { company: controller, id, view: new loaded.ThreadPage(controller, source, navigation) };
+					const live = (surface: SurfaceSummary, shown: (shown: boolean) => void, signal: AbortSignal) => {
+						const site = () => (surface.siteSlug ? liveWebsite(surface.siteSlug) : undefined);
+						return site()
+							? sitePicture(
+									{
+										site,
+										pass: (item, opening) => sites.memberPass(item, opening),
+										load: () => siteViewModule.load(),
+										shown,
+									},
+									surface.siteSlug ?? surface.slug,
+									signal,
+								)
+							: undefined;
+					};
+					const left = () => navigate({ name: "company", profileId, section: "home" });
+					const source =
+						route.section === "thread"
+							? new loaded.AgentThread(controller, threads, id, {
+									live,
+									isOwner: () => controller.store.get().team?.role === "owner",
+									gone: left,
+								})
+							: new loaded.SessionThread(controller, surfaces, id, {
+									read: (signal) => readSessionPage(cloud, id, signal),
+									live,
+									canWrite: () => controller.store.get().team?.capabilities.write === true,
+									moved: (to) => navigate({ name: "company", profileId, section: "session", id: to }, true),
+									left,
+								});
+					threadPage = {
+						company: controller,
+						id: `${route.section}:${id}`,
+						view: new loaded.ThreadPage(controller, source, navigation),
+					};
 				}
 				threadPage.view.update();
 				if (threadPage.view.el.parentElement !== main) replace(main, threadPage.view.el);

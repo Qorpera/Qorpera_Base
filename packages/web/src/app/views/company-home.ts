@@ -22,8 +22,10 @@ import {
 import { navigate, siteHash, surfaceHash, thingHash } from "../router.ts";
 import { surfaceLookOf } from "../surface-kinds.ts";
 import { surfaceBySlug, surfacesOf } from "../surfaces-store.ts";
+import { threadsOf, threadsOn } from "../threads.ts";
 import { OldList } from "./old-list.ts";
 import { companyNames, openTarget, SessionList, sessionFigure } from "./session-list.ts";
+import { threadRows } from "./thread-list.ts";
 
 const SHOWN_AT_FIRST = 12;
 const PICTURES = 6;
@@ -38,6 +40,7 @@ export interface CompanyHomeHost {
 	picture(thing: CompanyThing, shown: (shown: boolean) => void, signal: AbortSignal): HTMLElement;
 	openLogins(): void;
 	turnCheckInOn(): void;
+	newInterface?: () => void;
 }
 
 const asked = new WeakSet<CompanyController>();
@@ -241,7 +244,15 @@ export class CompanyHome {
 		this.#old.update(view?.needs.filter((need) => hasWaitedLong(need, now)) ?? [], writable);
 		if (view && wantsOld.delete(this.#company)) queueMicrotask(() => this.openOld());
 		this.#drawChips(view, writable);
-		if (isPhoneLayout()) this.#sessions.update(view, now);
+		if (isPhoneLayout()) {
+			const threads = threadsOf(this.#company)?.state.view;
+			this.#sessions.update(
+				view,
+				now,
+				undefined,
+				threads?.on ? threadRows(this.#company.profile.profileId, threads.threads, now) : undefined,
+			);
+		}
 		this.#drawMade(view, now);
 	}
 
@@ -481,7 +492,8 @@ export class CompanyHome {
 			groups.size > 1
 				? (["all", "pages", "documents", "mail"] as const).filter((group) => group === "all" || groups.has(group))
 				: [];
-		this.#redraw("tabs", this.#tabs, [tabs, this.#group], () => [
+		const newInterface = threadsOn(this.#company) ? undefined : this.#host.newInterface;
+		this.#redraw("tabs", this.#tabs, [tabs, this.#group, Boolean(newInterface)], () => [
 			...tabs.map((group) =>
 				h(
 					"button",
@@ -498,6 +510,19 @@ export class CompanyHome {
 					names[group],
 				),
 			),
+			newInterface
+				? h(
+						"button",
+						{
+							type: "button",
+							class: "company-made-new",
+							title: t("New interface"),
+							"aria-label": t("New interface"),
+							onclick: newInterface,
+						},
+						icon("plus"),
+					)
+				: null,
 		]);
 		const listed = made.filter((thing) => this.#group === "all" || thingGroup(thing) === this.#group);
 		const shown = this.#all ? listed : listed.slice(0, SHOWN_AT_FIRST);
@@ -530,7 +555,8 @@ export class CompanyHome {
 
 	#hrefOf(thing: CompanyThing): string | undefined {
 		const profileId = this.#company.profile.profileId;
-		if (thing.kind === "interface") return thingHash(profileId, thing.slug);
+		if (thing.kind === "interface")
+			return threadsOn(this.#company) ? thingHash(profileId, thing.slug) : surfaceHash(profileId, thing.slug);
 		if (thing.kind === "site") return thing.site ? siteHash(profileId, thing.slug) : (thing.address ?? undefined);
 		const inbox = surfacesOf(this.#company)?.state.surfaces.find(
 			(surface) => surface.status === "active" && surfaceLookOf(surface).kind === "inbox",

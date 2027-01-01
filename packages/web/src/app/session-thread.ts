@@ -6,7 +6,7 @@ import type { CompanyController } from "./company.ts";
 import { thingHash } from "./router.ts";
 import { madeState, othersShown, sentenceWords, sessionState, startedWords } from "./session-words.ts";
 import { isOpenChange, isRunningSession, openExplorations, type SurfacesStore } from "./surfaces-store.ts";
-import type { Thread, ThreadSource, ThreadView, ThreadYes } from "./thread.ts";
+import type { AskedYes, FoundFalse, MadeView, OpenThread, ThreadSource } from "./thread.ts";
 import { fitPage } from "./views/fit-page.ts";
 import { companyNames } from "./views/session-list.ts";
 import { SurfaceDoorStage } from "./views/surface-door.ts";
@@ -173,7 +173,7 @@ export class SessionThread implements ThreadSource {
 		for (const listener of this.#listeners) listener();
 	}
 
-	thread(): Thread {
+	thread(): OpenThread {
 		const page = this.#page;
 		const session = this.#session();
 		const now = Date.now();
@@ -185,11 +185,13 @@ export class SessionThread implements ThreadSource {
 			return {
 				title,
 				figure,
+				yes: [],
 				things: [],
 				...(this.#failed ? { problem: t("This conversation could not be read. Trying again.") } : {}),
 			};
 		const sentence = sentenceWords(page, now);
-		const yes = this.#yes(page, session, choice, sentence);
+		const yes = this.#yes(page, session, choice);
+		const found = this.#found(page);
 		const surface = this.#store.state.surfaces.find((item) => item.id === page.surfaceId);
 		const view = this.#view(page, session, surface);
 		return {
@@ -200,8 +202,9 @@ export class SessionThread implements ThreadSource {
 					? { tone: "needs", says: t("Pick one of {count}", { count: choice.variantSessionIds.length }) }
 					: sessionState(page, session, names, now),
 			started: startedWords(page, names, now),
-			...(sentence && !yes ? { sentence } : {}),
-			...(yes ? { yes } : {}),
+			...(sentence && !yes && !found ? { sentence } : {}),
+			...(found ? { found } : {}),
+			yes: yes ? [yes] : [],
 			things: page.made.length
 				? [
 						{
@@ -242,9 +245,8 @@ export class SessionThread implements ThreadSource {
 		page: SessionPageFacts,
 		session: SurfaceSession | undefined,
 		choice: SurfaceExplorationSet | undefined,
-		sentence: ReturnType<typeof sentenceWords>,
-	): ThreadYes | undefined {
-		if (!session || choice || session.question || session.approvalBlock || !this.#host.canWrite()) return undefined;
+	): AskedYes | undefined {
+		if (!session || choice || session.question || session.approvalBlock) return undefined;
 		if (isRunningSession(session) || session.state === "needs_input") return undefined;
 		const waiting = session.changes.filter(isOpenChange);
 		if (!waiting.length || waiting.some((change) => change.status === "merging")) return undefined;
@@ -258,7 +260,8 @@ export class SessionThread implements ThreadSource {
 				const made = page.made.find((item) => item.changeId === change.id);
 				return { title: made?.title ?? change.title, says: made?.says ?? null };
 			}),
-			...(sentence ? { seen: sentence } : {}),
+			may: this.#host.canWrite(),
+			tried: this.#tried(page),
 			busy: Boolean(busy[`session:${session.id}`] || busy[`discard-session:${session.id}`]),
 			say: (yes) => {
 				if (yes) void this.#store.approveAll(session.id);
@@ -267,11 +270,33 @@ export class SessionThread implements ThreadSource {
 		};
 	}
 
+	#found(page: SessionPageFacts): FoundFalse | undefined {
+		const { sentence } = page;
+		if (sentence?.ended !== "false") return undefined;
+		return { says: sentence.says, ...(sentence.note ? { saw: sentence.note } : {}) };
+	}
+
+	#tried(page: SessionPageFacts): AskedYes["tried"] {
+		const { sentence, tried } = page;
+		const saw = (...words: (string | null | undefined)[]) => words.filter((word): word is string => Boolean(word));
+		if (sentence && sentence.ended !== "false") {
+			const words = sentenceWords(page, Date.now());
+			if (words) return { result: words.result, saw: saw(words.says, words.found) };
+		}
+		if (!tried?.current) return { result: t("Nobody has tried it"), saw: [] };
+		return {
+			result: tried.passed
+				? t("A stranger tried it, and it works")
+				: t("A stranger tried it, and it does not work yet"),
+			saw: saw(tried.saw),
+		};
+	}
+
 	#view(
 		page: SessionPageFacts,
 		session: SurfaceSession | undefined,
 		surface: SurfaceSummary | undefined,
-	): ThreadView | undefined {
+	): MadeView | undefined {
 		const state = this.#store.state;
 		const last = page.made.find((made) => made.status !== "reverted");
 		if (!last || !surface) return undefined;

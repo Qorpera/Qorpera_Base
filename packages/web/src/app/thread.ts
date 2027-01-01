@@ -1,13 +1,23 @@
-import type { SentenceWords, SessionTone } from "./session-words.ts";
+import type { ThreadCarries, ThreadChange, ThreadState } from "@qorpera/contracts";
+import type { SentenceWords } from "./session-words.ts";
+import type { ThreadTone } from "./thread-words.ts";
 
-export interface ThreadChange {
+export interface PressThing {
+	readonly label: string;
+	readonly sure?: string;
+	readonly busy: boolean;
+	press(): void;
+}
+
+export interface MadeChange {
 	readonly id: string;
 	readonly title: string;
 	readonly says: string | null;
 	readonly state: string;
+	readonly act?: PressThing;
 }
 
-export interface ThreadView {
+export interface MadeView {
 	readonly key: string;
 	readonly caption?: string;
 	readonly words?: { readonly title: string; readonly says: string | null };
@@ -15,32 +25,56 @@ export interface ThreadView {
 	update?(): void;
 }
 
-export interface ThreadThing {
+export interface MadeThing {
 	readonly id: string;
 	readonly title: string;
 	readonly href: string;
-	readonly view?: ThreadView;
-	readonly changes: readonly ThreadChange[];
+	readonly view?: MadeView;
+	readonly changes: readonly MadeChange[];
+	readonly act?: PressThing;
+	readonly problem?: string;
 }
 
-export interface ThreadYes {
+export interface AskedYes {
 	readonly key: string;
+	readonly thing?: string;
 	readonly asks: string;
 	readonly yes: string;
+	readonly may: boolean;
 	readonly changes: readonly { readonly title: string; readonly says: string | null }[];
-	readonly seen?: SentenceWords;
+	readonly tried: { readonly result: string; readonly saw: readonly string[] };
 	readonly busy: boolean;
+	readonly problem?: string;
 	say(yes: boolean): void;
+	askForChange?(): void;
 }
 
-export interface Thread {
+export interface FoundFalse {
+	readonly says: string;
+	readonly part?: string;
+	readonly saw?: string;
+	readonly looked?: string;
+}
+
+export interface ManageThread {
+	readonly everything: boolean;
+	readonly carries: ThreadCarries;
+	readonly state: ThreadState;
+	change(change: ThreadChange): Promise<string | undefined>;
+}
+
+export interface OpenThread {
 	readonly title: string;
 	readonly figure: { readonly id: string; readonly staffAgentId: string | null };
-	readonly state?: { readonly tone: SessionTone; readonly says: string; readonly doing?: string };
+	readonly state?: { readonly tone: ThreadTone; readonly says: string; readonly doing?: string };
 	readonly started?: string;
+	readonly goal?: string;
+	readonly sign?: string;
+	readonly manage?: ManageThread;
 	readonly sentence?: SentenceWords;
-	readonly yes?: ThreadYes;
-	readonly things: readonly ThreadThing[];
+	readonly found?: FoundFalse;
+	readonly yes: readonly AskedYes[];
+	readonly things: readonly MadeThing[];
 	readonly nothing?: string;
 	readonly problem?: string;
 }
@@ -48,7 +82,7 @@ export interface Thread {
 export interface ThreadSource {
 	readonly talk: HTMLElement;
 	readonly cards: HTMLElement;
-	thread(): Thread;
+	thread(): OpenThread;
 	subscribe(listener: () => void): () => void;
 	dispose(): void;
 }

@@ -4,9 +4,11 @@ import { t } from "../../ui/preferences.ts";
 import type { CompanyController } from "../company.ts";
 import { companySessionsOf } from "../company-sessions.ts";
 import { ago, stateWords, whenWords } from "../company-words.ts";
-import { surfaceHash, threadHash } from "../router.ts";
+import { sessionHash, surfaceHash, threadHash } from "../router.ts";
 import { othersShown } from "../session-words.ts";
 import { formatTrackTitle, isOpenChange, isRunningSession, type SurfacesStore } from "../surfaces-store.ts";
+import { nowTone, threadLine } from "../thread-words.ts";
+import { type Threads, threadsOf } from "../threads.ts";
 import { fitPage } from "./fit-page.ts";
 import { sessionFigure } from "./session-list.ts";
 import { SurfaceDoorStage } from "./surface-door.ts";
@@ -44,6 +46,7 @@ export class ThingPage {
 	#picked: string | undefined;
 	#shown: { readonly key: string; readonly stop: AbortController; readonly mount?: SurfaceMount } | undefined;
 	#opened = false;
+	#threads: Awaited<ReturnType<Threads["about"]>> = [];
 	#drawn = new Map<HTMLElement, string>();
 
 	constructor(company: CompanyController, slug: string, host: ThingPageHost) {
@@ -67,6 +70,14 @@ export class ThingPage {
 		void store.openSurface(slug).then(() => {
 			this.#opened = true;
 			this.update();
+			const id = this.#surface?.id;
+			if (!id) return;
+			void threadsOf(company)
+				?.about(id, signal)
+				.then((threads) => {
+					this.#threads = threads;
+					this.update();
+				});
 		});
 		const surface = this.#surface;
 		if (surface) store.useLayers(surface.id, false);
@@ -249,7 +260,7 @@ export class ThingPage {
 				"a",
 				{
 					class: "thing-page-thread",
-					href: threadHash(this.#company.profile.profileId, session.id),
+					href: sessionHash(this.#company.profile.profileId, session.id),
 					draggable: "false",
 				},
 				sessionFigure(this.#company, { id: session.id, staffAgentId: null }, running, 24),
@@ -257,11 +268,38 @@ export class ThingPage {
 					"span",
 					null,
 					h("strong", null, title),
-					h("span", null, mark.label || (running ? t("Working") : ago(session.updatedAt, now))),
+					h(
+						"span",
+						null,
+						!running && session.changes.some(isOpenChange)
+							? t("Waits for your yes")
+							: mark.label || (running ? t("Working") : ago(session.updatedAt, now)),
+					),
 				),
 			);
 		};
-		const earlier = history.filter((session) => !sessions.some((item) => item.id === session.id)).slice(0, EARLIER);
+		const inThreads = new Set(this.#threads.flatMap((item) => item.sessionIds));
+		const open = sessions.filter((session) => !inThreads.has(session.id));
+		const earlier = history
+			.filter((session) => !inThreads.has(session.id) && !open.some((item) => item.id === session.id))
+			.slice(0, EARLIER);
+		const madeIn = this.#threads.map(({ thread: item }) =>
+			h(
+				"a",
+				{
+					class: "thing-page-thread",
+					href: threadHash(this.#company.profile.profileId, item.threadId),
+					draggable: "false",
+				},
+				sessionFigure(
+					this.#company,
+					{ id: item.threadId, staffAgentId: null },
+					nowTone(item.now) === "working",
+					24,
+				),
+				h("span", null, h("strong", null, item.name), h("span", null, threadLine(item, now))),
+			),
+		);
 		this.#draw(
 			this.#side,
 			[
@@ -278,6 +316,7 @@ export class ThingPage {
 					session.openChangeCount,
 				]),
 				earlier.map((session) => session.id),
+				this.#threads.map(({ thread: item }) => [item.threadId, item.name, threadLine(item, now)]),
 			],
 			() => [
 				website && (live || waiting.length)
@@ -300,10 +339,11 @@ export class ThingPage {
 				h(
 					"section",
 					null,
-					h("h2", null, t("Conversations about it")),
-					sessions.map(thread),
+					h("h2", null, t("Threads that work on it")),
+					madeIn,
+					open.map(thread),
 					earlier.map(thread),
-					this.#opened && !sessions.length && !earlier.length
+					this.#opened && !madeIn.length && !open.length && !earlier.length
 						? h("p", { class: "thread-page-nothing" }, t("None yet."))
 						: null,
 				),
