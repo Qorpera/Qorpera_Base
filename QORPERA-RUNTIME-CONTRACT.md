@@ -3035,6 +3035,33 @@ rules. Everywhere else, and for ChatGPT plans, the old rule stands.
    that had not begun takes another plan, and the owner is told that the company goes on with fewer
    agents. When no plan is left, the rules for one login hold.
 
+2027-01-01 amendment: a sentence found false ends as false. Migration `20261001523000`.
+It holds wherever `sentences_by` is set.
+
+1. **The maker says whether the sentence holds**, in a field, before any stranger is sent:
+   shown, or false. A sentence that is false in any part is false. Nothing in a summary
+   counts as an answer, and without one no stranger tries the work, so silence proves
+   nothing.
+2. **False is as good an end as a finished thing.** The session says which part does not
+   hold, what it saw and how somebody else sees the same, and no work is sent back for it.
+3. **One stranger of its own looks at the finding**, not at the sentence: do they see the
+   same, and does it speak against the sentence? They get the version with the maker's
+   change and the live one. When they see it, the entry ends as false, and only then. When
+   they do not, or nobody could look, it stays open. An earlier no to the sentence is told
+   to them and ends nothing. The next stranger of that sentence hears which part was
+   doubted, and so does the stranger of what does hold. Until somebody has looked no other session takes the entry, and a finding is
+   settled when its session ends or is stopped.
+4. **What does hold is a sentence of its own**, no wider than what was seen, which another
+   stranger tries. A no to one is none to the other. It stands on the list by the list's
+   own rules.
+5. **Work that nobody tried** never goes live by itself, whatever the Interface allows. It
+   waits for a member's yes, and the Co-Founder is told that it is untried and why. Where
+   the Co-Founder reviews (`critic`), their review counts as the verification, as before.
+   Elsewhere it does not count as verified. A session whose sentence was
+   found false owes a new one before new work, except for what a member asks of it.
+6. The Co-Founder hears the finding and the change in one message, also when the change
+   fails.
+
 2026-10-01 amendment: a usage limit stops the run (founder decision, Sign in
 with ChatGPT choice 3). When the login paying for a run reaches its usage
 limit, that run fails and the member is told; it never moves to another login.

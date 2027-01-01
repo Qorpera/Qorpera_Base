@@ -1,6 +1,7 @@
 import type { JsonValue } from "@qorpera/contracts";
 import { describe, expect, it, vi } from "vitest";
 import { cloudActionEffect } from "../src/cloud-action-review.ts";
+import { withFoundFalse } from "../src/cloud-found-false.ts";
 import type { CloudNativeTool, CloudToolContext } from "../src/cloud-native-tool-boundary.ts";
 import { cloudRuntimeHireBehavior } from "../src/cloud-runtime-hire-overlays.ts";
 import { createCodingReportProgressTool, createStartSurfaceSessionTool } from "../src/cloud-surface-tools.ts";
@@ -178,6 +179,117 @@ describe("what must be true", () => {
 		expect(brief).not.toContain("checks.json");
 		for (const hidden of ["secret", "Build the price", "Staged Mode", "Company Interfaces"])
 			expect(brief).not.toContain(hidden);
+	});
+
+	it("has a stranger look at a finding, and not at the sentence it speaks against", () => {
+		const turn = {
+			kind: "finding",
+			says: "The page answers within a second.",
+			saw: "It holds in 5 of 20 cases.",
+			repeat: "Run node check/cases.mjs: it prints both counts.",
+			part: "within a second",
+			commitSha: "c".repeat(40),
+			liveSha: "d".repeat(40),
+			before: "I could not start it.",
+		};
+		const brief = buildSurfaceTurnBrief({ ...session, toProve: parseToProveTurn(turn) });
+		expect(brief).toContain('came to believe that it is not so: "The page answers within a second."');
+		expect(brief).toContain('What they say they saw: "It holds in 5 of 20 cases."');
+		expect(brief).toContain("Run node check/cases.mjs");
+		expect(brief).toContain(`git archive ${"c".repeat(40)}`);
+		expect(brief, "its maker's change may be what breaks it").toContain("holds a change of their own");
+		expect(brief).toContain(`git archive ${"d".repeat(40)}`);
+		expect(brief).toContain('said no: "I could not start it." That can have had another cause');
+		const alone = buildSurfaceTurnBrief({
+			...session,
+			toProve: parseToProveTurn({ ...turn, liveSha: null, before: null }),
+		});
+		expect(alone).toContain("as it is live now");
+		expect(alone).not.toContain("Earlier somebody else");
+		expect(brief).toContain("do you see the same, and does it speak against the sentence?");
+		expect(brief).not.toContain("You would see it like this");
+		for (const hidden of ["secret", "Build the price", "Staged Mode"]) expect(brief).not.toContain(hidden);
+		expect(() => parseToProveTurn({ ...turn, saw: undefined })).toThrow();
+		expect(() => parseToProveTurn({ ...turn, part: undefined })).toThrow();
+		expect(() => parseToProveTurn({ ...turn, commitSha: "main" })).toThrow("unknown");
+	});
+
+	it("lets a session say that its sentence is false, and what its change does instead", async () => {
+		const take = { kind: "take", number: 2, list: "2. A. (yours)" };
+		const brief = buildSurfaceTurnBrief({ ...session, toProve: parseToProveTurn({ ...take, verdict: true }) });
+		expect(brief).toContain("with `toProveFalse`");
+		expect(brief).toContain("A sentence that is false in any part is false");
+		expect(brief).toContain("nobody judges your work by a sentence you found false");
+		expect(brief).toContain("Keep in your change only what your sentence needs.");
+		const old = buildSurfaceTurnBrief({ ...session, toProve: parseToProveTurn(take) });
+		expect(old, "a word the database does not know is not taught").not.toContain("toProveFalse");
+		expect(old).toContain("stop and say in your summary what you saw");
+		const reportProgress = vi.fn(async () => ({
+			sessionId: id(5),
+			currentActivity: null,
+			progressSteps: [],
+			checksSummary: null,
+			updatedAt: "2027-01-01T00:00:00Z",
+		}));
+		const write = vi.fn(async () => {});
+		const tool = withFoundFalse(createCodingReportProgressTool(id(5), { reportProgress }), write);
+		const found = { part: "the size", saw: " 5 of 20. ", repeat: "Run it." };
+		const instead = { says: "The page says how long it takes.", shownWhen: "Open it: a range." };
+		await run(tool, { toProveFalse: { ...found, instead } });
+		expect(write).toHaveBeenLastCalledWith(
+			{ part: "the size", saw: "5 of 20.", repeat: "Run it.", instead },
+			context.signal,
+		);
+		expect(reportProgress).not.toHaveBeenCalled();
+		await run(tool, { toProveFalse: { instead }, currentActivity: "Closing" });
+		expect(write).toHaveBeenLastCalledWith({ instead }, context.signal);
+		expect(reportProgress).toHaveBeenCalledTimes(1);
+		const wrongs: JsonValue[] = [
+			{},
+			{ saw: "5 of 20" },
+			{ repeat: "Run it" },
+			{ saw: "5 of 20", repeat: "Run it" },
+			{ ...found, proven: true },
+			{ ...found, instead: { says: "A" } },
+		];
+		for (const wrong of wrongs) expect(() => tool.parseArguments({ toProveFalse: wrong })).toThrow();
+	});
+
+	it("tells a later turn what was found, and that new work needs its own sentence", () => {
+		const turn = {
+			kind: "found",
+			says: "The page answers in time.",
+			saw: "5 of 20.",
+			looked: true,
+			same: true,
+			owes: true,
+			list: "1. A.",
+		};
+		const brief = (more: Record<string, unknown>) =>
+			buildSurfaceTurnBrief({ ...session, toProve: parseToProveTurn({ ...turn, ...more }) });
+		expect(brief({})).toContain(
+			'set out to show "The page answers in time." and found it false: "5 of 20." A stranger saw the same',
+		);
+		expect(brief({})).toContain("Before any new work, say what it will show");
+		expect(brief({ same: false })).toContain("A stranger did not see it, so that sentence is open again");
+		expect(brief({ same: null })).toContain("say it again with `toProveFalse`");
+		expect(brief({ looked: false })).toContain("A stranger looks at that when this turn is over.");
+		for (const more of [{ looked: false }, { owes: false }]) expect(brief(more)).not.toContain("Before any new work");
+	});
+
+	it("tells the next stranger which part was doubted, and nothing else about it", () => {
+		const turn = {
+			kind: "stranger",
+			says: "A visitor books in under a minute.",
+			shownWhen: "Choose a day.",
+			commitSha: "c".repeat(40),
+		};
+		const brief = (more: Record<string, unknown>) =>
+			buildSurfaceTurnBrief({ ...session, toProve: parseToProveTurn({ ...turn, ...more }) });
+		expect(brief({ doubted: "in under a minute" })).toContain(
+			'Somebody doubted this part, of it or of an earlier wording: "in under a minute". If the sentence above claims it, look at that part by itself, and say in your summary what you saw of it. If it does not, that part is no reason for a no.',
+		);
+		expect(brief({ doubted: null })).not.toContain("doubted");
 	});
 
 	it("takes a report as an answer only with a verdict and what was seen", () => {
