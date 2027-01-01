@@ -704,7 +704,7 @@ begin
 		perform pg_temp.base_assert((pg_temp.tr_thread()).due is not null, '24: it tries again: ' || to_jsonb(pg_temp.tr_thread())::text);
 		v := pg_temp.cis_service('select public.qorpera_claim_coding_session(''exec-1461'', 60)');
 	end loop;
-	perform pg_temp.base_assert((pg_temp.tr_thread()).failed = 0 and (pg_temp.tr_thread()).not_begun = 6 and (pg_temp.tr_thread()).state = 'at_work' and (pg_temp.tr_thread()).rests_until < clock_timestamp() + interval '31 minutes'
+	perform pg_temp.base_assert((pg_temp.tr_thread()).failed = 0 and (pg_temp.tr_thread()).not_begun = 6 and (pg_temp.tr_thread()).state = 'at_work' and (pg_temp.tr_thread()).rests_until between clock_timestamp() + interval '5 hours 55 minutes' and clock_timestamp() + interval '6 hours'
 		and (public.qorpera_thread_now(pg_temp.tr_thread())).now = 'stopped' and (public.qorpera_thread_now(pg_temp.tr_thread())).why like '%busy%', '24: a round that never began is none that broke off: ' || to_jsonb(pg_temp.tr_thread())::text);
 	perform pg_temp.tr_dana(format('select public.qorpera_write_in_thread(%L, %L, ''And now?'')', (pg_temp.tr_thread()).id, extensions.gen_random_uuid()));
 	perform pg_temp.tr_pass();

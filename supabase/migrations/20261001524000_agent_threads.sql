@@ -35,6 +35,9 @@ create table public.qorpera_threads (
 	waited smallint not null default 0 check (waited >= 0),
 	failed smallint not null default 0 check (failed >= 0),
 	not_begun smallint not null default 0 check (not_begun >= 0),
+	not_begun_since timestamptz,
+	not_begun_login text,
+	fault_told_at timestamptz,
 	stopped_by text check (char_length(stopped_by) between 1 and 160),
 	stood_still boolean not null default false,
 	trouble text check (char_length(trouble) between 1 and 300),
@@ -1019,6 +1022,31 @@ returns interval language sql immutable set search_path = '' as $$
 	select (array[interval '10 minutes', interval '30 minutes', interval '1 hour', interval '2 hours', interval '4 hours'])[greatest(1, least(5, p_times))]
 $$;
 
+create function public.qorpera_thread_retry(p_times integer)
+returns interval language sql immutable set search_path = '' as $$
+	select (array[interval '10 minutes', interval '30 minutes', interval '2 hours', interval '6 hours'])[greatest(1, least(4, p_times))]
+$$;
+
+create function public.qorpera_thread_login_key(p_login_id uuid)
+returns text language sql stable security definer set search_path = '' as $$
+	select login.id || ':' || coalesce(login.sign_in_session_id::text, '') from public.qorpera_claude_logins as login where login.id = p_login_id
+$$;
+
+create function public.qorpera_thread_not_started(p_thread_id uuid, p_why text, p_login_id uuid, p_at timestamptz)
+returns void language plpgsql security definer set search_path = '' as $$
+declare v_thread public.qorpera_threads%rowtype;
+begin
+	update public.qorpera_threads set due = null, due_at = null, due_binding = null, doing = null, not_begun = least(not_begun + 1, 30000), not_begun_since = case when not_begun > 0 then not_begun_since else p_at end,
+		not_begun_login = public.qorpera_thread_login_key(p_login_id), rests_until = p_at + public.qorpera_thread_retry(not_begun + 1),
+		trouble = left(coalesce(nullif(btrim(p_why), ''), 'Nobody knows why'), 200), trouble_at = p_at
+	where id = p_thread_id returning * into v_thread;
+	-- WHY: three in a row is a fault of the platform and not of the company, so it is told to who runs the platform, once a day and not at every try.
+	if v_thread.not_begun >= 3 and (v_thread.fault_told_at is null or v_thread.fault_told_at <= p_at - interval '1 day') then
+		update public.qorpera_threads set fault_told_at = p_at where id = p_thread_id;
+		raise warning 'qorpera_threads: thread % of company % could not start % times in a row since %: %', p_thread_id, v_thread.profile_id, v_thread.not_begun, v_thread.not_begun_since, v_thread.trouble;
+	end if;
+end $$;
+
 create function public.qorpera_thread_goes_back(p_thread_id uuid, p_why text, p_still boolean, p_at timestamptz)
 returns void language plpgsql security definer set search_path = '' as $$
 declare v_thread public.qorpera_threads%rowtype;
@@ -1071,10 +1099,8 @@ begin
 		perform public.qorpera_thread_platform_notes(v_thread.id, 'round_ended', case when v_round.stopped then coalesce(v_thread.stopped_by, 'Somebody') || ' stopped the round before it began.'
 			else 'The round ended before it began.' end, null, false, false);
 		update public.qorpera_thread_rounds set ended_at = p_at, ended_as = 'stopped', counted = false where id = v_round.id;
-		update public.qorpera_threads set doing = null, not_begun = case when v_round.stopped then not_begun else least(not_begun + 1, 30000) end,
-			rests_until = case when not v_round.stopped then p_at + public.qorpera_thread_rest(least(not_begun + 1, 2)) end,
-			trouble = case when v_round.stopped then trouble else 'The last round ended before it began.' end, trouble_at = case when v_round.stopped then trouble_at else p_at end
-		where id = v_thread.id;
+		if v_round.stopped then update public.qorpera_threads set doing = null where id = v_thread.id;
+		else perform public.qorpera_thread_not_started(v_thread.id, v_round.leaves ->> 'left', (select public.qorpera_claude_login_now(worker.claude_login_id) from public.qorpera_runtime_workers as worker where worker.id = v_round.worker_id), p_at); end if;
 		return true;
 	end if;
 	v_tried := public.qorpera_thread_is_tried(v_thread.id, p_at);
@@ -1181,7 +1207,7 @@ begin
 	return '{"recorded":true}';
 end $$;
 
-create function public.qorpera_thread_reason(p_thread public.qorpera_threads, p_at timestamptz, out reason text, out by_person boolean)
+create function public.qorpera_thread_reason(p_thread public.qorpera_threads, p_at timestamptz, out reason text, out by_person boolean, out ahead boolean)
 language plpgsql stable security definer set search_path = '' as $$
 declare v_last public.qorpera_thread_rounds%rowtype; v_broken boolean; v_offered timestamptz;
 begin
@@ -1191,7 +1217,7 @@ begin
 	v_broken := p_thread.failed + p_thread.not_begun > 0 and p_thread.rests_until > p_at;
 	-- WHY: a word starts one round. Once a round has begun after it, it was offered there, and one left unheard is offered again by the rounds that come anyway.
 	v_offered := coalesce(v_last.started_at, '-infinity');
-	select case when bool_or(entry.answers is not null) then 'answer' when count(*) > 0 then 'words' end into reason
+	select case when bool_or(entry.answers is not null) then 'answer' when count(*) > 0 then 'words' end, coalesce(bool_or(p_thread.not_begun = 0 or entry.at > p_thread.trouble_at), false) into reason, ahead
 	from public.qorpera_thread_entries as entry where entry.thread_id = p_thread.id and entry.seq > p_thread.heard_to and entry.wakes
 		and entry.from_kind = 'member' and entry.at > v_offered
 		-- WHY: words whose round could not begin start it again, but only after the rest, or they would try without end.
@@ -1242,20 +1268,23 @@ begin
 	select pulse.* into v_pulse from public.qorpera_surface_automations as pulse
 	where pulse.profile_id = p_profile_id and pulse.key = 'cofounder-pulse' and pulse.target_surface_slug is null;
 	select company.* into v_company from public.qorpera_filled_company(p_profile_id, p_at) as company;
+	update public.qorpera_threads as thread set not_begun = 0, rests_until = null, trouble = null, trouble_at = null
+	where thread.id = any (v_held) and thread.not_begun > 0 and exists (select 1 from unnest(v_company.logins))
+		and thread.not_begun_login not in (select public.qorpera_thread_login_key(login.id) from unnest(v_company.logins) as login(id));
 	v_left := coalesce(v_company.free, 0);
 	v_open := v_company.open;
-	for v_thread in select thread.id, thread.payer_user_id, due.reason, due.by_person, public.qorpera_claude_login_now(worker.claude_login_id) as login
+	for v_thread in select thread.id, thread.payer_user_id, due.reason, due.by_person, due.ahead, public.qorpera_claude_login_now(worker.claude_login_id) as login
 		from public.qorpera_threads as thread left join public.qorpera_runtime_workers as worker on worker.id = thread.worker_id
 		cross join lateral public.qorpera_thread_reason(thread, p_at) as due
-		where thread.id = any (v_held) and due.reason is not null and (due.by_person or not v_care)
-		order by due.by_person desc, due.reason = 'sent_back' desc,
+		where thread.id = any (v_held) and due.reason is not null and (due.ahead or not v_care)
+		order by due.ahead desc, due.by_person desc, due.reason = 'sent_back' desc,
 			(select max(round.ended_at) from public.qorpera_thread_rounds as round where round.thread_id = thread.id) nulls first, thread.number loop
 		v_binding := null;
 		v_plan := null;
 		if v_company.owner_user_id = v_thread.payer_user_id then
 			select plan.place into v_plan from unnest(v_company.logins, v_open) with ordinality as plan(login_id, open, place)
 			where plan.open > 0 and v_left > 0 order by coalesce(plan.login_id = v_thread.login, false) desc, plan.place limit 1;
-			if v_plan is null and v_thread.by_person then
+			if v_plan is null and v_thread.ahead then
 				select plan.place into v_plan from unnest(v_company.logins) with ordinality as plan(login_id, place)
 				order by coalesce(plan.login_id = v_thread.login, false) desc, plan.place limit 1; end if;
 			if v_plan is not null then
@@ -1263,10 +1292,10 @@ begin
 				v_open[v_plan] := greatest(0, v_open[v_plan] - 1);
 				v_left := v_left - 1;
 			end if;
-		elsif v_company.owner_user_id is null and v_thread.by_person and v_pulse.owner_user_id = v_thread.payer_user_id then v_binding := v_pulse.claude_binding_id;
+		elsif v_company.owner_user_id is null and v_thread.ahead and v_pulse.owner_user_id = v_thread.payer_user_id then v_binding := v_pulse.claude_binding_id;
 		end if;
 		continue when v_binding is null or public.qorpera_claude_binding_state(p_profile_id, v_binding) ->> 'state' <> 'ok';
-		update public.qorpera_threads set due = v_thread.reason, due_at = clock_timestamp(), due_binding = v_binding, due_by_person = v_thread.by_person where id = v_thread.id;
+		update public.qorpera_threads set due = v_thread.reason, due_at = clock_timestamp(), due_binding = v_binding, due_by_person = v_thread.by_person, not_begun = case when v_thread.ahead then 0 else not_begun end where id = v_thread.id;
 	end loop;
 end $$;
 
@@ -1375,7 +1404,7 @@ create function public.qorpera_threads_open(p_owner text)
 returns boolean language plpgsql security definer set search_path = '' as $$
 declare v_thread record;
 begin
-	for v_thread in select thread.id from public.qorpera_threads as thread join public.qorpera_company_cofounders as cofounder on cofounder.profile_id = thread.profile_id
+	for v_thread in select thread.id, thread.due_binding from public.qorpera_threads as thread join public.qorpera_company_cofounders as cofounder on cofounder.profile_id = thread.profile_id
 		join public.qorpera_coding_executors as executor on executor.environment_id = cofounder.environment_id and executor.enabled and executor.owner = p_owner
 			and 'claude-code' = any (executor.harnesses)
 		where thread.due is not null order by thread.due_by_person desc, thread.due_at, thread.id limit 4 loop
@@ -1385,8 +1414,7 @@ begin
 		exception when lock_not_available or deadlock_detected then continue;
 		when others then
 			raise warning 'Thread % could not begin a round: % (%)', v_thread.id, sqlerrm, sqlstate;
-			update public.qorpera_threads set due = null, due_at = null, due_binding = null, trouble = left('A round could not begin: ' || sqlerrm, 300), trouble_at = clock_timestamp(),
-				not_begun = least(not_begun + 1, 30000), rests_until = clock_timestamp() + public.qorpera_thread_rest(least(not_begun + 1, 2)) where id = v_thread.id;
+			perform public.qorpera_thread_not_started(v_thread.id, sqlerrm, public.qorpera_binding_claude_login(v_thread.due_binding), clock_timestamp());
 			return true;
 		end;
 	end loop;
@@ -1502,6 +1530,11 @@ returns text language sql stable security definer set search_path = '' as $$
 		|| ' After three rounds in a row that moved nothing you stand until somebody has answered.'
 $$;
 
+create function public.qorpera_thread_clock(p_time timestamptz, p_now timestamptz)
+returns text language sql immutable set search_path = '' as $$
+	select to_char(p_time at time zone 'UTC', case when (p_time at time zone 'UTC')::date = (p_now at time zone 'UTC')::date then 'HH24:MI' else 'FMDD Mon HH24:MI' end) || ' UTC'
+$$;
+
 create function public.qorpera_thread_now(p_thread public.qorpera_threads, out now text, out why text)
 language plpgsql stable security definer set search_path = '' as $$
 declare
@@ -1526,6 +1559,10 @@ begin
 	if v_open or p_thread.due is not null then
 		why := coalesce(public.qorpera_thread_cannot_work(p_thread, v_at), case when v_since < v_at - interval '15 minutes' then 'No machine has taken its turn yet.' end);
 		now := case when why is null then 'next' else 'stopped' end;
+	elsif p_thread.not_begun > 0 then
+		now := 'stopped';
+		why := coalesce(public.qorpera_thread_cannot_work(p_thread, v_at), format('Could not start since %s: %s. Tries again %s.', public.qorpera_thread_clock(p_thread.not_begun_since, v_at), rtrim(p_thread.trouble, '. '),
+			case when p_thread.rests_until > v_at then 'at ' || public.qorpera_thread_clock(p_thread.rests_until, v_at) else 'as soon as there is a place' end));
 	elsif public.qorpera_thread_is_tried(p_thread.id, v_at) then
 		now := 'being_tried';
 		why := case when not exists (select 1 from public.qorpera_surface_sessions as own join public.qorpera_surface_sessions as stranger on stranger.tries_session_id = own.id

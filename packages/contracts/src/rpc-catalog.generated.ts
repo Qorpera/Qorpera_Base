@@ -11,8 +11,8 @@ export interface RpcCatalogEntry {
 export const RPC_CATALOG_META = {
 	migrationCount: 1044,
 	lastMigration: "20261001526000_thread_secrets.sql",
-	migrationsSha256: "dbbae78260315d2ba7fe4165b38f1ea1fce35454cc28414971c37958413c8cab",
-	rpcCount: 3644,
+	migrationsSha256: "277f9ec91bd945748959c7c18c8e96fd7e3335bb555368e474bd54039ec53d77",
+	rpcCount: 3648,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -3447,6 +3447,7 @@ export const RPC_CATALOG = {
 	qorpera_thread_checked_out: { overloads: [{ r: ["p_worker_id","p_lease_token","p_checkouts"], o: [] }], roles: ["service_role"] },
 	qorpera_thread_claim: { overloads: [{ r: ["p_worker_id"], o: [] }], roles: [] },
 	qorpera_thread_clash_noted: { overloads: [{ r: [], o: [] }], roles: [] },
+	qorpera_thread_clock: { overloads: [{ r: ["p_time","p_now"], o: [] }], roles: [] },
 	qorpera_thread_drops: { overloads: [{ r: ["p_hand_in","p_why"], o: [] }], roles: [] },
 	qorpera_thread_entry: { overloads: [{ r: ["p_entry"], o: [] }], roles: [] },
 	qorpera_thread_escalates: { overloads: [{ r: ["p_session","p_reason","p_summary"], o: [] }], roles: [] },
@@ -3473,9 +3474,11 @@ export const RPC_CATALOG = {
 	qorpera_thread_leaves: { overloads: [{ r: ["p_binding","p_heard_to","p_leaves"], o: [] }], roles: ["service_role"] },
 	qorpera_thread_letter_subject: { overloads: [{ r: ["p_arguments"], o: [] }], roles: [] },
 	qorpera_thread_line: { overloads: [{ r: ["p_text","p_key","p_chars"], o: ["p_needed"] }], roles: [] },
+	qorpera_thread_login_key: { overloads: [{ r: ["p_login_id"], o: [] }], roles: [] },
 	qorpera_thread_main_moved: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_thread_moved: { overloads: [{ r: ["p_thread","p_from","p_to"], o: [] }], roles: [] },
 	qorpera_thread_needs_you: { overloads: [{ r: ["p_thread","p_user_id"], o: [] }], roles: [] },
+	qorpera_thread_not_started: { overloads: [{ r: ["p_thread_id","p_why","p_login_id","p_at"], o: [] }], roles: [] },
 	qorpera_thread_now: { overloads: [{ r: ["p_thread"], o: [] }], roles: [] },
 	qorpera_thread_of_turn: { overloads: [{ r: ["p_binding"], o: [] }], roles: [] },
 	qorpera_thread_only_found: { overloads: [{ r: ["p_thread_id"], o: [] }], roles: [] },
@@ -3490,6 +3493,7 @@ export const RPC_CATALOG = {
 	qorpera_thread_repository_name: { overloads: [{ r: ["p_surface"], o: [] }], roles: [] },
 	qorpera_thread_repository_started: { overloads: [{ r: ["p_profile_id","p_repository"], o: [] }], roles: [] },
 	qorpera_thread_rest: { overloads: [{ r: ["p_times"], o: [] }], roles: [] },
+	qorpera_thread_retry: { overloads: [{ r: ["p_times"], o: [] }], roles: [] },
 	qorpera_thread_round_ends: { overloads: [{ r: ["p_round_id","p_at"], o: [] }], roles: [] },
 	qorpera_thread_round_opens: { overloads: [{ r: ["p_thread_id"], o: [] }], roles: [] },
 	qorpera_thread_rounds_text: { overloads: [{ r: ["p_thread_id","p_newest"], o: [] }], roles: [] },
