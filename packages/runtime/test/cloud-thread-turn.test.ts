@@ -23,6 +23,7 @@ const siteHandIn = {
 	trueNow: "One gets from the front page to a booked time.",
 	tryIt: "Open the front page on a phone and book a time.",
 };
+const MAILS = { mails: true };
 const mailTool = (sent: unknown[]): CloudNativeTool => ({
 	name: "send_mail",
 	source: "runtime",
@@ -146,7 +147,11 @@ describe("a round of a thread", () => {
 	});
 
 	it("offers only tools the database allows, each once, and none of a coding session", async () => {
-		const f = await threadTurnFixture({ mailTool: mailTool([]), review: awayReviewer([]) });
+		const f = await threadTurnFixture({
+			turn: { ...MAILS },
+			mailTool: mailTool([]),
+			review: awayReviewer([]),
+		});
 		await f.run();
 		const allowed: readonly string[] = [...THREAD_TOOLS, ...THREAD_TOOLS_KEPT];
 		expect([...f.tools].sort()).toEqual([...THREAD_TOOLS].sort());
@@ -943,6 +948,7 @@ describe("letters", () => {
 		const asked: Record<string, unknown>[] = [];
 		const f = await threadTurnFixture({
 			turn: {
+				...MAILS,
 				letters: [
 					{
 						letterId: "7a000000-0000-4000-8000-0000000000b2",
@@ -975,25 +981,58 @@ describe("letters", () => {
 		expect(prompt).toContain("Of letters you see only who wrote and the subject.");
 	});
 
-	it("cannot be sent before the database knows agreements, and then can by itself", async () => {
-		const unable = "You cannot write to anybody outside the company now";
-		for (const known of [false, true]) {
-			const turn = known ? {} : { agreements: undefined, people: undefined, mayPromise: undefined };
+	it.each([
+		["the database does not know agreements", { agreements: undefined, people: undefined }, false],
+		["nobody here is told of an agreement by mail", { mails: false }, false],
+		["both are there", { mails: true }, true],
+	])(
+		"can be sent only when a thread can tell a person here and that person gets a mail: %s",
+		async (_, turn, open) => {
 			const f = await threadTurnFixture({ turn: turn as never, mailTool: mailTool([]), review: awayReviewer([]) });
 			expect((await f.run()).error).toBeUndefined();
-			expect(f.tools.includes("agreement")).toBe(known);
-			expect(f.tools.includes("send_mail")).toBe(known);
+			expect(f.tools.includes("agreement")).toBe(!("agreements" in turn));
+			expect(f.tools.includes("send_mail")).toBe(open);
 			const { options, heard } = f.claudes[0]!;
 			for (const prompt of [heard[0]!, options.thread!.whenForgotten]) {
-				expect(prompt.includes(unable)).toBe(!known);
-				expect(prompt.includes("is an offer: say that you will ask here")).toBe(known);
+				expect(prompt.includes("You cannot write to anybody outside the company now")).toBe(!open);
+				expect(prompt.includes("is an offer: say that you will ask here")).toBe(open);
 			}
-			expect(options.systemNote!.includes("never promise for them")).toBe(known);
-		}
+			expect(options.systemNote!.includes("never promise for them")).toBe(open);
+		},
+	);
+
+	it("close in the middle of a round when the mail to people here goes off", async () => {
+		const sent: unknown[] = [];
+		const asked: Record<string, unknown>[] = [];
+		let answer = "";
+		const f = await threadTurnFixture({
+			turn: { ...MAILS },
+			mailTool: mailTool(sent),
+			review: awayReviewer(asked),
+			claude: [
+				async (claude) => {
+					f.database.turn = { ...f.database.turn, mails: false };
+					answer = await claude.uses("send_mail", {
+						to: ["kim@example.invalid"],
+						subject: "Wednesday",
+						text: "We come.",
+					});
+					return "Done.";
+				},
+			],
+		});
+		expect((await f.run()).error).toBeUndefined();
+		expect(answer).toContain("Not sent. Nobody here is told of an agreement by mail at the moment");
+		expect(sent).toEqual([]);
+		expect(asked).toEqual([]);
 	});
 
 	it("stay closed where the company has no mailbox, and then no other way is open either", async () => {
-		const f = await threadTurnFixture({ turn: { mailboxes: [] }, mailTool: mailTool([]), review: awayReviewer([]) });
+		const f = await threadTurnFixture({
+			turn: { mailboxes: [], ...MAILS },
+			mailTool: mailTool([]),
+			review: awayReviewer([]),
+		});
 		await f.run();
 		expect(f.tools).toContain("agreement");
 		expect(f.tools).not.toContain("send_mail");
@@ -1013,7 +1052,7 @@ describe("letters", () => {
 		const [one] = exampleTurn.agreements;
 		const taken = { ...one!, state: "taken", takenBy: "Ida", mayPromise: true } as const;
 		const f = await threadTurnFixture({
-			turn: { agreements: [taken] },
+			turn: { agreements: [taken], ...MAILS },
 			mailTool: mailTool([]),
 			review: { ...awayReviewer([])!, control: { call: async () => begun } },
 			claude: [
@@ -1053,6 +1092,7 @@ describe("letters", () => {
 		const sent: unknown[] = [];
 		let answer = "";
 		const f = await threadTurnFixture({
+			turn: { ...MAILS },
 			mailTool: mailTool(sent),
 			claude: [
 				async (claude) => {

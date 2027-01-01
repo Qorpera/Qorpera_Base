@@ -176,7 +176,7 @@ begin
 	perform pg_temp.base_assert(v -> 'waited' = 'true' and v ->> 'error' like '%speak to all of them%' and not exists (select 1 from public.qorpera_thread_standing_words where says = 'Said too late.'), '5: a word that waits for a removal is not said any more: ' || v::text);
 end $$;
 select pg_temp.tl_olga();
-insert into public.qorpera_agreements(profile_id, number, thread_id, what, day, at_time, zone, outside_name, said, promised) select pg_temp.clp_company(), number, (pg_temp.tr_thread(3)).id, 'Visit ' || number, current_date + 5, '10:00', 'UTC', 'Kim', '[{"by":"Kim","says":"Yes."}]', true
+insert into public.qorpera_agreements(profile_id, number, thread_id, what, day, at_time, zone, outside_name, said) select pg_temp.clp_company(), number, (pg_temp.tr_thread(3)).id, 'Visit ' || number, current_date + 5, '10:00', 'UTC', 'Kim', '[{"by":"Kim","says":"Yes."}]'
 from generate_series(1, 2) as number;
 create function pg_temp.tl_seen(p_number integer) returns text language sql as $$
 	select format('public.qorpera_answer_agreement(%L, 1, ''seen'')', known.id) from public.qorpera_agreements as known where known.profile_id = pg_temp.clp_company() and known.number = p_number

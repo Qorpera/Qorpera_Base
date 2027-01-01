@@ -274,7 +274,7 @@ export function parseThreadTurn(
 			turn.people === undefined
 				? []
 				: list(turn.people, "turn.people", 200).map((name, at) => text(name, `turn.people[${at}]`, 200)),
-		mayPromise: turn.mayPromise === true,
+		mails: turn.mails === true,
 		company: maybe(turn.company, "turn.company"),
 		standing:
 			turn.standing === undefined

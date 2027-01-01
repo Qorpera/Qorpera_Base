@@ -392,7 +392,6 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 			return await withAbortScopes([signal, run.signal], async (turnSignal) => {
 				const operations = new CloudNativeToolOperations(run, controlPlane);
 				const goal: ThreadGoalWords = { sign: null, called: null, calledWhy: null };
-				const agrees = turn.agreements !== null;
 				const memberWords = [...turn.lately, ...turn.words].filter((word) => word.from.kind === "member");
 				const reviewer = new CloudActionReviewChannel();
 				const tools = this.#tools(turn, calls, goal, context, { scope, identity, operations, gateway });
@@ -419,11 +418,12 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 					identity,
 					binarySha256: this.#binarySha256,
 					specification: boundary.specification,
-					context: `${threadSystemNote(agrees)}\n\n${prompt}`,
+					context: `${threadSystemNote(writesOutside)}\n\n${prompt}`,
 					signal: turnSignal,
 				});
 				const ended = await this.#talk({
 					memoryKey,
+					writesOutside,
 					whenForgotten: remembers
 						? threadPrompt(turn, false, recorded.machine.newDisk, names, wasCut, writesOutside)
 						: prompt,
@@ -494,7 +494,7 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 				context: toolContext,
 			});
 		const own = createThreadTools({ turn, calls, goal, look });
-		const letters = threadWritesOutside(own) && context.review && turn.mailboxes.length > 0;
+		const letters = threadWritesOutside(own, turn) && context.review && turn.mailboxes.length > 0;
 		return [
 			...own,
 			...(letters && context.mailTool ? [context.mailTool] : []),
@@ -514,6 +514,7 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 		readonly scope: CloudCodingCommandScope;
 		readonly prompt: string;
 		readonly whenForgotten: string;
+		readonly writesOutside: boolean;
 		readonly memoryKey: string;
 		readonly memberWords: ThreadWord[];
 		readonly isSubmitted: () => boolean;
@@ -613,7 +614,7 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 				subagentGuardTools: declared.filter((name) => own.has(name)),
 				tmpDir: `/tmp/qc-${scope.workerId.replaceAll("-", "").slice(0, 12)}`,
 				prompt: input.prompt,
-				systemNote: threadSystemNote(turn.agreements !== null),
+				systemNote: threadSystemNote(input.writesOutside),
 				model: claude.model,
 				effort: claude.effort,
 				noAccountMemory: true,
@@ -989,6 +990,9 @@ function streamFailure(stream: ClaudeWorkerStream, context: CloudThreadTurnConte
 	return stream.result ? failed("THREAD_CLAUDE_FAILED", "provider_failed") : null;
 }
 
+const LETTERS_CLOSED =
+	"Not sent. Nobody here is told of an agreement by mail at the moment, so no letter goes out. Write the whole letter out here, and ask with `ask_member` whether somebody sends it.";
+
 function threadPromises(agreements: readonly ThreadAgreement[]): string {
 	const lines = agreements.map(
 		({ agreement, what, with: outside, mayPromise }) =>
@@ -1039,7 +1043,11 @@ function threadReview(
 		willReview: (call) => gate().willReview(call),
 		check: async (call, signal) => {
 			// WHY: whoever took an agreement may have fallen away since the round began, and then nothing may promise it.
-			if (call.tool.name === "send_mail" && agreements !== null) ({ agreements } = (await calls.turn(signal)).turn);
+			if (call.tool.name === "send_mail") {
+				const { turn: now } = await calls.turn(signal);
+				if (!now.mails) return { run: false, text: LETTERS_CLOSED };
+				agreements = now.agreements;
+			}
 			return await gate().check(call, signal);
 		},
 	};

@@ -25,7 +25,6 @@ create table public.qorpera_agreements (
 	for_name text check (char_length(for_name) between 1 and 160),
 	letter_id uuid references public.qorpera_mail_received(delivery_id) on delete set null,
 	said jsonb not null check (jsonb_typeof(said) = 'array' and jsonb_array_length(said) between 1 and 6),
-	promised boolean not null,
 	opened integer not null default 1 check (opened >= 1),
 	opened_at timestamptz not null default clock_timestamp(),
 	taken_by uuid,
@@ -96,7 +95,7 @@ begin
 	execute 'alter table public.qorpera_member_notifications add constraint qorpera_member_notifications_kind ' || replace(v_rule, 'ARRAY[', 'ARRAY[''agreement''::text, ');
 end $$;
 
--- WHY: a mail reaches somebody who does not look at the page. Until it may go out, nobody can count on a person here having heard of an agreement, so no agent may promise one.
+-- WHY: a mail reaches somebody who does not look at the page. Until it may go out, nobody is reminded of what they took, so no agent may promise it.
 create function public.qorpera_agreement_mails_on()
 returns boolean language sql stable security definer set search_path = '' as $$ select false $$;
 
@@ -118,6 +117,13 @@ $$;
 
 create function public.qorpera_agreement_is_taken(p_agreement public.qorpera_agreements)
 returns boolean language sql immutable set search_path = '' as $$ select p_agreement.taken_version is not distinct from p_agreement.version $$;
+
+-- WHY: somebody here has said that they do what it says now, and is reminded of it. One of the two alone leaves a customer waiting at a door.
+create function public.qorpera_agreement_may_promise(p_agreement public.qorpera_agreements)
+returns boolean language sql stable security definer set search_path = '' as $$
+	select p_agreement.ended_at is null and p_agreement.cancelled_at is null and public.qorpera_agreement_is_taken(p_agreement) and public.qorpera_agreement_writer(p_agreement.profile_id, p_agreement.taken_by)
+		and public.qorpera_agreement_mails_on()
+$$;
 
 create function public.qorpera_agreement_cannot(p_agreement public.qorpera_agreements, p_user_id uuid)
 returns boolean language sql stable security definer set search_path = '' as $$
@@ -221,12 +227,11 @@ $$;
 
 create function public.qorpera_agreement_answer(p_agreement public.qorpera_agreements)
 returns jsonb language sql stable security definer set search_path = '' as $$
-	select jsonb_build_object('agreement', p_agreement.number, 'agreementId', p_agreement.id, 'version', p_agreement.version, 'mayPromise', may.promise, 'says', case when p_agreement.cancelled_at is not null
+	select jsonb_build_object('agreement', p_agreement.number, 'agreementId', p_agreement.id, 'version', p_agreement.version, 'mayPromise', public.qorpera_agreement_may_promise(p_agreement), 'says', case when p_agreement.cancelled_at is not null
 			then case when p_agreement.ended_at is null then p_agreement.taken_by_name || ' is told that it is off.' else 'It is off. Nobody here had taken it.' end
-		when public.qorpera_agreement_is_taken(p_agreement) then p_agreement.taken_by_name || ' has seen it and does it.'
-		when may.promise then 'You may say that it stands. ' || coalesce(p_agreement.for_name, 'Whoever can do it here') || ' is told.'
-		else 'Promise nothing yet: nobody here is told by mail, so it may not have been seen. Write that you will ask whoever does it here and come back to them. You hear as soon as somebody has taken it.' end)
-	from (select public.qorpera_agreement_is_taken(p_agreement) or public.qorpera_agreement_mails_on() and p_agreement.cancelled_at is null as promise) as may
+		when public.qorpera_agreement_may_promise(p_agreement) then p_agreement.taken_by_name || ' has seen it and does it. You may promise it.'
+		when public.qorpera_agreement_is_taken(p_agreement) then p_agreement.taken_by_name || ' has seen it and means to do it, but nobody here is reminded by mail yet. Promise nothing.'
+		else 'Promise nothing yet: nobody here has said that they do it. Write that you will ask ' || coalesce(p_agreement.for_name, 'whoever does it here') || ' and come back to them. You hear when somebody has taken it.' end)
 $$;
 
 create function public.qorpera_thread_agrees(p_binding jsonb, p_agreement jsonb)
@@ -235,7 +240,6 @@ declare
 	v_thread public.qorpera_threads%rowtype := public.qorpera_thread_of_turn(p_binding);
 	v_key constant text := p_agreement ->> 'key';
 	v_now constant timestamptz := clock_timestamp();
-	v_mails constant boolean := public.qorpera_agreement_mails_on();
 	v_held public.qorpera_agreements%rowtype;
 	v_new public.qorpera_agreements%rowtype;
 	v_answer jsonb; v_names text[]; v_for text; v_said jsonb; v_count integer; v_seq bigint; v_moved boolean;
@@ -305,7 +309,6 @@ begin
 	end if;
 	if (v_new.day + coalesce(v_new.at_time, '23:59')) at time zone v_new.zone <= v_now then
 		return public.qorpera_thread_refuses('day_is_over', format('%s is over already; it is %s now (%s).', public.qorpera_agreement_when(v_new.day, v_new.at_time), to_char(v_now at time zone v_new.zone, 'FMDay FMDD FMMonth HH24:MI'), v_new.zone)); end if;
-	v_new.promised := v_mails;
 	if v_held.id is null then
 		-- WHY: a round that was cut off says it again under another key, and the customer is still to be met once.
 		select known.* into v_held from public.qorpera_agreements as known where known.thread_id = v_thread.id and known.ended_at is null and known.cancelled_at is null
@@ -314,9 +317,9 @@ begin
 		select count(*) into v_count from public.qorpera_agreements as known where known.thread_id = v_thread.id and known.ended_at is null and known.cancelled_at is null and not public.qorpera_agreement_is_taken(known);
 		if v_count >= 12 then return public.qorpera_thread_refuses('too_many_agreements', v_count || ' of your agreements wait for somebody here. Arrange no more until some of them have been taken.'); end if;
 		perform pg_advisory_xact_lock(hashtextextended('qorpera.agreements:' || v_thread.profile_id::text, 0));
-		insert into public.qorpera_agreements(profile_id, number, thread_id, what, place, day, at_time, zone, outside_name, outside_reach, for_user_id, for_name, letter_id, said, promised, opened_at, made_at, changed_at)
+		insert into public.qorpera_agreements(profile_id, number, thread_id, what, place, day, at_time, zone, outside_name, outside_reach, for_user_id, for_name, letter_id, said, opened_at, made_at, changed_at)
 		values (v_new.profile_id, (select coalesce(max(known.number), 0) + 1 from public.qorpera_agreements as known where known.profile_id = v_new.profile_id), v_thread.id, v_new.what, v_new.place, v_new.day, v_new.at_time, v_new.zone,
-			v_new.outside_name, v_new.outside_reach, v_new.for_user_id, v_new.for_name, v_new.letter_id, v_new.said, v_new.promised, v_now, v_now, v_now) returning * into v_new;
+			v_new.outside_name, v_new.outside_reach, v_new.for_user_id, v_new.for_name, v_new.letter_id, v_new.said, v_now, v_now, v_now) returning * into v_new;
 		v_seq := public.qorpera_thread_speaks(v_thread, jsonb_build_object('kind', 'said', 'says', format('Agreement %s: %s. It waits for %s.', v_new.number, public.qorpera_agreement_line(v_new), coalesce(v_new.for_name, 'whoever can here'))));
 		perform public.qorpera_agreement_happens(v_new, 'made', null, v_thread.name, null, v_seq);
 	else
@@ -324,7 +327,7 @@ begin
 		-- WHY: a person has to look again at what is another thing than they saw; a letter or a line that is added to it is not.
 		update public.qorpera_agreements set what = v_new.what, place = v_new.place, day = v_new.day, at_time = v_new.at_time, zone = v_new.zone, outside_name = v_new.outside_name, outside_reach = v_new.outside_reach,
 			for_user_id = v_new.for_user_id, for_name = v_new.for_name, letter_id = coalesce(v_new.letter_id, letter_id), said = v_new.said, changed_at = v_now, version = version + v_moved::integer, opened = opened + v_moved::integer,
-			opened_at = case when v_moved then v_now else opened_at end, promised = case when v_moved then v_new.promised else promised end where id = v_held.id returning * into v_new;
+			opened_at = case when v_moved then v_now else opened_at end where id = v_held.id returning * into v_new;
 		if v_moved then
 			v_seq := public.qorpera_thread_speaks(v_thread, jsonb_build_object('kind', 'said', 'says', format('Agreement %s has changed. It was: %s. It is now: %s.', v_new.number, public.qorpera_agreement_line(v_held), public.qorpera_agreement_line(v_new))));
 			perform public.qorpera_agreement_happens(v_new, 'moved', null, v_thread.name, null, v_seq);
@@ -357,10 +360,10 @@ begin
 end $$;
 
 -- WHY: somebody outside waits for a word that only an agent gives. A thread that hears nobody any more leaves it to the check-in, and without one the owners have to know.
-create function public.qorpera_agreement_asks_agent(p_agreement public.qorpera_agreements, p_at timestamptz)
+create function public.qorpera_agreement_asks_agent(p_agreement public.qorpera_agreements, p_at timestamptz, p_by_person boolean default true)
 returns text language plpgsql security definer set search_path = '' as $$
 begin
-	if public.qorpera_threads_on(p_agreement.profile_id) and exists (select 1 from public.qorpera_threads as thread where thread.id = p_agreement.thread_id and thread.state not in ('paused', 'ended')) then return 'thread'; end if;
+	if public.qorpera_threads_on(p_agreement.profile_id) and exists (select 1 from public.qorpera_threads as thread where thread.id = p_agreement.thread_id and thread.state <> all (case when p_by_person then array['paused', 'ended'] else array['paused', 'ended', 'back'] end)) then return 'thread'; end if;
 	update public.qorpera_agreements set left_to_check_in_at = p_at, check_in_wake_id = null where id = p_agreement.id;
 	if exists (select 1 from public.qorpera_surface_automations as pulse where pulse.profile_id = p_agreement.profile_id and pulse.key = 'cofounder-pulse' and pulse.target_surface_slug is null
 		and pulse.enabled and pulse.status in ('idle', 'running')) then
@@ -422,8 +425,8 @@ begin
 		update public.qorpera_agreements set taken_by = v_user, taken_by_name = v_name, taken_at = v_now, taken_version = version, taken_as = public.qorpera_agreement_as(v_held), changed_at = v_now, left_to_check_in_at = null,
 			ended_as = case when cancelled_at is not null then 'cancelled' end, ended_at = case when cancelled_at is not null then v_now end where id = v_held.id returning * into v_new;
 		v_line := case when v_new.cancelled_at is not null then format('I have seen that agreement %s is off', v_new.number) else format('I have seen agreement %s and do it: %s', v_new.number, public.qorpera_agreement_line(v_new)) end;
-		-- WHY: who was only offered something outside still waits to hear whether it stands.
-		v_wakes := v_new.cancelled_at is null and not v_new.promised;
+		-- WHY: whoever is outside was only offered it, and waits to hear that it stands.
+		v_wakes := public.qorpera_agreement_may_promise(v_new);
 	else
 		if v_held.cancelled_at is not null or v_held.taken_by is distinct from v_user and not public.qorpera_agreement_may_take(v_held, v_user, v_now) then raise exception 'This waits for somebody else here' using errcode = '42501'; end if;
 		if public.qorpera_agreement_cannot(v_held, v_user) and v_held.taken_by is distinct from v_user then return public.qorpera_agreement_shown(v_held, v_user, v_now); end if;
@@ -461,7 +464,7 @@ end $$;
 create function public.qorpera_thread_agreements(p_thread public.qorpera_threads, p_at timestamptz)
 returns jsonb language sql stable security definer set search_path = '' as $$
 	select coalesce(jsonb_agg(public.qorpera_agreement_as(agreement) || jsonb_build_object('agreement', agreement.number, 'version', agreement.version, 'state', public.qorpera_agreement_state(agreement), 'for', agreement.for_name, 'takenBy', agreement.taken_by_name,
-		'mayPromise', agreement.cancelled_at is null and agreement.ended_at is null and (public.qorpera_agreement_is_taken(agreement) or public.qorpera_agreement_mails_on()),
+		'mayPromise', public.qorpera_agreement_may_promise(agreement),
 		'lastWord', (select jsonb_build_object('kind', answer.kind, 'by', answer.name, 'says', answer.says, 'at', public.qorpera_thread_time(answer.at)) from public.qorpera_agreement_events as answer where answer.agreement_id = agreement.id
 			and answer.kind not in ('made', 'moved', 'cancelled') order by answer.id desc limit 1)) order by public.qorpera_agreement_starts(agreement) nulls last, agreement.number), '[]')
 	from public.qorpera_agreements as agreement where agreement.thread_id = p_thread.id and (not public.qorpera_agreement_is_past(agreement, p_at) or agreement.ended_at > p_at - interval '7 days')
@@ -471,8 +474,8 @@ create function public.qorpera_agreements_note(p_profile_id uuid)
 returns text language sql stable security definer set search_path = '' as $$
 	select E'\n\n# Somebody outside waits\nThe agents that arranged these have stopped, so nobody answers the people they are with. Write to them, or tell the member what to write. Promise nothing that no member has taken.\n'
 		|| left(string_agg(format('- Agreement %s: %s%s. %s%s', agreement.number, public.qorpera_agreement_line(agreement), coalesce(' (' || agreement.outside_reach || ')', ''), (select answer.name || case answer.kind when 'cannot' then ' can not do it'
-			when 'fell_through' then ' says it fell through' else ' does it, and they have not been told' end || coalesce(': ' || answer.says, '') from public.qorpera_agreement_events as answer
-				where answer.agreement_id = agreement.id and answer.kind in ('seen', 'cannot', 'fell_through') order by answer.id desc limit 1), '.'), E'\n' order by agreement.left_to_check_in_at, agreement.number), 6000)
+			when 'fell_through' then ' says it fell through' when 'left' then ' had taken it and is not here any more' else ' does it, and they have not been told' end || coalesce(': ' || answer.says, '') from public.qorpera_agreement_events as answer
+				where answer.agreement_id = agreement.id and answer.kind in ('seen', 'cannot', 'fell_through', 'left') order by answer.id desc limit 1), '.'), E'\n' order by agreement.left_to_check_in_at, agreement.number), 6000)
 	from public.qorpera_agreements as agreement where agreement.profile_id = p_profile_id and agreement.left_to_check_in_at > clock_timestamp() - interval '3 days' and public.qorpera_agreement_unanswered(agreement) having count(*) > 0
 $$;
 
@@ -487,10 +490,12 @@ begin
 	if not found then return; end if;
 	if v_held.taken_by is not null and not public.qorpera_agreement_writer(v_held.profile_id, v_held.taken_by) then
 		if v_held.cancelled_at is not null then update public.qorpera_agreements set ended_as = 'cancelled', ended_at = p_at, changed_at = p_at where id = v_held.id; return; end if;
-		v_seq := public.qorpera_thread_platform_notes(v_held.thread_id, 'said', format('%s, who had taken agreement %s, is not here any more, so it waits for somebody again: %s.', v_held.taken_by_name, v_held.number, public.qorpera_agreement_line(v_held)), null, true, false);
+		v_seq := public.qorpera_thread_platform_notes(v_held.thread_id, 'said', format('%s, who had taken agreement %s, is not here any more, so it is only an offer again, and waits for somebody here: %s.', v_held.taken_by_name, v_held.number, public.qorpera_agreement_line(v_held)), null, true, true);
 		update public.qorpera_thread_entries set agreement_id = v_held.id where thread_id = v_held.thread_id and seq = v_seq;
 		perform public.qorpera_agreement_happens(v_held, 'left', null, v_held.taken_by_name, null, v_seq);
 		update public.qorpera_agreements set taken_by = null, taken_by_name = null, taken_at = null, taken_version = null, taken_as = null, opened = opened + 1, opened_at = p_at, changed_at = p_at where id = v_held.id returning * into v_held;
+		-- WHY: it may have been promised outside already, so the agent hears at once and can go back to them.
+		perform public.qorpera_agreement_asks_agent(v_held, p_at, false);
 	end if;
 	if v_held.cancelled_at is not null then return; end if;
 	v_starts := public.qorpera_agreement_starts(v_held);
@@ -541,9 +546,10 @@ insert into public.qorpera_native_host_calls(name, scope) values ('qorpera_threa
 do $$
 declare
 	v_patches constant text[][] := array[
-		array['public.qorpera_surface_claim_due_automations(integer)', E'\tperform public.qorpera_threads_pass(v_now);\n', E'\tperform public.qorpera_threads_pass(v_now);\n\tperform public.qorpera_agreements_pass(v_now);\n'],
+		-- WHY: first what somebody here has answered or left, so that the thread it wakes begins in this same pass.
+		array['public.qorpera_surface_claim_due_automations(integer)', E'\tperform public.qorpera_threads_pass(v_now);\n', E'\tperform public.qorpera_agreements_pass(v_now);\n\tperform public.qorpera_threads_pass(v_now);\n'],
 		array['public.qorpera_thread_turn(jsonb)', E'''wishesBehind'', public.qorpera_thread_wishes_behind(v_thread),\n',
-			E'''wishesBehind'', public.qorpera_thread_wishes_behind(v_thread),\n\t\t''agreements'', public.qorpera_thread_agreements(v_thread, clock_timestamp()), ''people'', to_jsonb(public.qorpera_agreement_people(v_thread.profile_id)), ''mayPromise'', public.qorpera_agreement_mails_on(),\n'],
+			E'''wishesBehind'', public.qorpera_thread_wishes_behind(v_thread),\n\t\t''agreements'', public.qorpera_thread_agreements(v_thread, clock_timestamp()), ''people'', to_jsonb(public.qorpera_agreement_people(v_thread.profile_id)), ''mails'', public.qorpera_agreement_mails_on(),\n'],
 		array['public.qorpera_threads_letters(uuid,integer)', E'(select letter.received_at, ', E'(select letter.received_at, letter.delivery_id, '],
 		array['public.qorpera_threads_letters(uuid,integer)', E'jsonb_build_object(', E'jsonb_build_object(''letterId'', late.delivery_id, '],
 		array['public.qorpera_thread_entry(public.qorpera_thread_entries)', E'''withdraws'', p_entry.withdraws, ', E'''withdraws'', p_entry.withdraws, ''agreement'', (select jsonb_build_object(''agreementId'', agreement.id, ''number'', agreement.number, ''kind'',\n'

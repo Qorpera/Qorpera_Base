@@ -103,9 +103,13 @@ const AGREEMENT_DESCRIPTION = [
 	"To change one, give its number and every detail anew. To call one off, give its number and `cancelled`. What somebody here says to it, they say themselves, never you.",
 ].join("\n");
 
-// WHY: what a letter agrees on binds a person here, so letters go out only from a thread that can tell that person.
-export function threadWritesOutside(own: readonly Pick<CloudNativeTool, "name">[]): boolean {
-	return own.some(({ name }) => name === AGREEMENT_TOOL);
+// WHY: what a letter agrees on binds a person here, so letters go out only from a thread that can tell that person, and
+// only while the platform tells people here of an agreement by mail.
+export function threadWritesOutside(
+	own: readonly Pick<CloudNativeTool, "name">[],
+	turn: Pick<ThreadTurnRead, "mails">,
+): boolean {
+	return turn.mails && own.some(({ name }) => name === AGREEMENT_TOOL);
 }
 
 export const HAND_IN_DESCRIPTION = [

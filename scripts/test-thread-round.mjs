@@ -377,7 +377,7 @@ async function playRounds(session, runtime, scratch) {
 		assert.match(await claude.uses("agreement", visit), /Agreement 1\. Promise nothing yet/, "Said twice, it is one");
 		return "I have asked here whether somebody can come.";
 	});
-	assert.match(ninth.claude.options.systemNote, /never promise for them/);
+	assert.match(ninth.claude.heard[0], /You cannot write to anybody outside the company now/);
 	let [asked, ...more] = await agreements();
 	assert.deepEqual([asked.state, asked.version, more.length], ["waits", 1, 0]);
 	await answers(asked, "cannot", "My van is broken.");
@@ -390,8 +390,22 @@ async function playRounds(session, runtime, scratch) {
 	[asked] = await agreements();
 	assert.deepEqual([asked.version, asked.time], [2, "14:30"]);
 	await answers(asked, "seen", null);
+	const due = async () => {
+		await session.run("select pg_temp.tr_pass();");
+		return (await thread()).due;
+	};
+	assert.notEqual(await due(), "words", "Without the mail it stays an offer, so there is nothing to tell outside");
+	await session.run(
+		"create or replace function public.qorpera_agreement_mails_on() returns boolean language sql stable security definer set search_path = '' as 'select true';",
+	);
+	await writes("Have you told Kim?");
 	const eleventh = await plays(async () => "Now I can tell Kim.");
 	assert.match(eleventh.claude.heard[0], /- Agreement 1, .* Dana has seen it and does it\. You may promise it\./);
+	await answers(asked, "cannot", "I have to go to the dentist.");
+	assert.equal(await due(), "words", "Who falls away starts a round at once");
+	const twelfth = await plays(async () => "I tell Kim.");
+	assert.match(twelfth.claude.heard[0], /I have to go to the dentist\./);
+	assert.match(twelfth.claude.heard[0], /- Agreement 1, .* so it is an offer again: .* Promise nothing of it yet\./);
 }
 
 async function main() {
