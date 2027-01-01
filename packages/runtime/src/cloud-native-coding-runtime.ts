@@ -165,10 +165,13 @@ import {
 	surfacePageIsOpened,
 } from "./cloud-surface-turn-context.ts";
 import {
+	FINDING_INSTRUCTIONS,
+	INSTEAD_FIRST,
 	SENTENCE_FIRST,
 	STRANGER_INSTRUCTIONS,
 	STRANGER_NOT_REPORTED,
 	strangerReported,
+	withFoundFalse,
 	withOwnSentence,
 } from "./cloud-to-prove.ts";
 import type { CloudVoiceChannel } from "./cloud-voice-channel.ts";
@@ -915,9 +918,12 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 			throw new Error("CODING_TURN_SCOPE_DIFFERS");
 		const isSurfaceWorkspace = isSurfaceWorkspaceKind(initial.workspaceKind);
 		const surfaceSession = context.surfaceSession;
-		const stranger = surfaceSession?.toProve?.kind === "stranger";
+		const looksAt = surfaceSession?.toProve?.kind === "finding";
+		const stranger = looksAt || surfaceSession?.toProve?.kind === "stranger";
+		const strangerInstructions = looksAt ? FINDING_INSTRUCTIONS : STRANGER_INSTRUCTIONS;
 		let strangerAnswered = false;
 		let owesSentence = surfaceSession?.toProve?.kind === "write";
+		let owesInstead = false;
 		if (isSurfaceWorkspace && !surfaceSession) throw new Error("CODING_SURFACE_SESSION_REQUIRED");
 		if (!isSurfaceWorkspace && surfaceSession && !surfaceSession.recordChange)
 			throw new Error("CODING_SURFACE_RECORD_CHANGE_REQUIRED");
@@ -1279,6 +1285,8 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 						if (stranger && !strangerAnswered) throw new CloudToolRefusal(STRANGER_NOT_REPORTED);
 						if (owesSentence && initial.coding.baseSha && input.headSha !== initial.coding.baseSha)
 							throw new CloudToolRefusal(SENTENCE_FIRST);
+						if (owesInstead && initial.coding.baseSha && input.headSha !== initial.coding.baseSha)
+							throw new CloudToolRefusal(INSTEAD_FIRST);
 						if (finishPreflight) {
 							const feedback = await finishPreflight(input, toolContext);
 							if (feedback !== null) {
@@ -1345,7 +1353,7 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 		const instructionParts = preparedSurface
 			? [preparedSurface.instructions]
 			: stranger
-				? [STRANGER_INSTRUCTIONS, ...(turn.machine.newDisk ? [NEW_DISK] : [])]
+				? [strangerInstructions, ...(turn.machine.newDisk ? [NEW_DISK] : [])]
 				: surfaceSession
 					? [
 							SURFACE_BASE_INSTRUCTIONS,
@@ -1526,6 +1534,15 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 					owesSentence = false;
 				});
 			};
+			const foundFalse = (tool: CloudNativeTool): CloudNativeTool => {
+				const write = surfaceSession?.writeFoundFalse;
+				if (!write) return tool;
+				return withFoundFalse(tool, async (found, writeSignal) => {
+					await write(found, writeSignal);
+					if (found.saw) owesInstead = true;
+					if (found.instead) owesInstead = false;
+				});
+			};
 			const recordChangeTool = surfaceSession?.recordChange
 				? [
 						createCodingRecordChangeTool(
@@ -1599,10 +1616,12 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 					: []),
 				...(surfaceSession && !surfaceSession.isInternalReconciliation && surfaceSession.reportProgress
 					? [
-							ownSentence(
-								createCodingReportProgressTool(surfaceSession.sessionId, {
-									reportProgress: surfaceSession.reportProgress,
-								}),
+							foundFalse(
+								ownSentence(
+									createCodingReportProgressTool(surfaceSession.sessionId, {
+										reportProgress: surfaceSession.reportProgress,
+									}),
+								),
 							),
 						]
 					: []),
@@ -2131,7 +2150,7 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 								? preparedSurface.claudeSystemNote
 								: [
 										stranger
-											? STRANGER_INSTRUCTIONS
+											? strangerInstructions
 											: surfaceSession
 												? CLAUDE_SURFACE_CODING_SYSTEM_NOTE
 												: CLAUDE_CODING_SYSTEM_NOTE,

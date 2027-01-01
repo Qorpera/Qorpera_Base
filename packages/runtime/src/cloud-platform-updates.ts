@@ -832,6 +832,13 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		title: "Emails carry no files, and a refusal is told as one",
 		text: "send_mail cannot attach files from the company folder, and no longer offers it. An earlier email with files was never sent, even where the answer only said that the outcome was unconfirmed. If someone waits for one, tell them, and send the text again without promising a file. When an email is refused, the answer now says why and that nothing was sent. A phone call can be placed only in a run that has place_phone_call; in one that does not, do not say that you have called or are calling. A call that could not be placed within ten minutes ends and says so.",
 	},
+	{
+		id: "found-false-is-an-end",
+		kind: "behaviour",
+		date: "2027-01-01",
+		title: "A sentence found false ends as false",
+		text: "A session that finds its own sentence false now says so with what it saw and how somebody else sees the same. A stranger looks whether they see it too, and then the entry ends as false. Nobody tries a refuted sentence again, and no work is sent back for it. What the session changed on the way has a sentence of its own and is tried by that. You hear both in one message. A finding is worth as much as a finished thing: see what else stood on that sentence.",
+	},
 ]);
 
 export const REFLECTION_DECISIONS = ["use", "later", "not", "reviewed"] as const;

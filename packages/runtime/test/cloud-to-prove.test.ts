@@ -11,6 +11,7 @@ import {
 	parseToProveTurn,
 	strangerBrief,
 	strangerReported,
+	withFoundFalse,
 	withOwnSentence,
 } from "../src/cloud-to-prove.ts";
 
@@ -178,6 +179,57 @@ describe("what must be true", () => {
 		expect(brief).not.toContain("checks.json");
 		for (const hidden of ["secret", "Build the price", "Staged Mode", "Company Interfaces"])
 			expect(brief).not.toContain(hidden);
+	});
+
+	it("has a stranger look at a finding, and not at the sentence it speaks against", () => {
+		const turn = {
+			kind: "finding",
+			says: "The app measures a table within a centimetre.",
+			saw: "It holds in 7 of 32 cases.",
+			repeat: "Run node check/cases.mjs: it prints both counts.",
+			commitSha: "c".repeat(40),
+		};
+		const brief = buildSurfaceTurnBrief({ ...session, toProve: parseToProveTurn(turn) });
+		expect(brief).toContain('came to believe that it is not so: "The app measures a table within a centimetre."');
+		expect(brief).toContain('What they say they saw: "It holds in 7 of 32 cases."');
+		expect(brief).toContain("Run node check/cases.mjs");
+		expect(brief).toContain(`git archive ${"c".repeat(40)}`);
+		expect(brief).toContain("do you see the same, and does it speak against the sentence?");
+		expect(brief).not.toContain("You would see it like this");
+		for (const hidden of ["secret", "Build the price", "Staged Mode"]) expect(brief).not.toContain(hidden);
+		expect(() => parseToProveTurn({ ...turn, saw: undefined })).toThrow();
+		expect(() => parseToProveTurn({ ...turn, commitSha: "main" })).toThrow("unknown");
+	});
+
+	it("lets a session say that its sentence is false, and what its change does instead", async () => {
+		const brief = buildSurfaceTurnBrief({ ...session, toProve: { kind: "take", number: 2, list: "2. A. (yours)" } });
+		expect(brief).toContain("with `toProveFalse`");
+		expect(brief).toContain("They never judge your work by a sentence you found false.");
+		const reportProgress = vi.fn(async () => ({
+			sessionId: id(5),
+			currentActivity: null,
+			progressSteps: [],
+			checksSummary: null,
+			updatedAt: "2027-01-01T00:00:00Z",
+		}));
+		const write = vi.fn(async () => {});
+		const tool = withFoundFalse(createCodingReportProgressTool(id(5), { reportProgress }), write);
+		const found = { saw: " 7 of 32. ", repeat: "Run it." };
+		const instead = { says: "The range shown holds the true size.", shownWhen: "Open it: a range." };
+		await run(tool, { toProveFalse: { ...found, instead } });
+		expect(write).toHaveBeenLastCalledWith({ saw: "7 of 32.", repeat: "Run it.", instead }, context.signal);
+		expect(reportProgress).not.toHaveBeenCalled();
+		await run(tool, { toProveFalse: { instead }, currentActivity: "Closing" });
+		expect(write).toHaveBeenLastCalledWith({ instead }, context.signal);
+		expect(reportProgress).toHaveBeenCalledTimes(1);
+		const wrongs: JsonValue[] = [
+			{},
+			{ saw: "7 of 32" },
+			{ repeat: "Run it" },
+			{ ...found, proven: true },
+			{ ...found, instead: { says: "A" } },
+		];
+		for (const wrong of wrongs) expect(() => tool.parseArguments({ toProveFalse: wrong })).toThrow();
 	});
 
 	it("takes a report as an answer only with a verdict and what was seen", () => {

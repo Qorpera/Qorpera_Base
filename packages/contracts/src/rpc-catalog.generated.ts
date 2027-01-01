@@ -9,10 +9,10 @@ export interface RpcCatalogEntry {
 }
 
 export const RPC_CATALOG_META = {
-	migrationCount: 1036,
-	lastMigration: "20261001511000_nobody_is_offered_what_cannot_work.sql",
-	migrationsSha256: "af12defb6199d732f3041aa156dc1bdf9bd7150f0a1f2868e542f09545f7d8c9",
-	rpcCount: 3474,
+	migrationCount: 1037,
+	lastMigration: "20261001523000_found_false_ends_as_false.sql",
+	migrationsSha256: "0ae90c243be902185cf351d47688ea7736a5a0de7bd50d295196097565a0eb3b",
+	rpcCount: 3479,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -2225,6 +2225,7 @@ export const RPC_CATALOG = {
 	qorpera_native_surface_steer_session: { overloads: [{ r: ["p_profile_id","p_session_id","p_message"], o: ["p_origin_label","p_change_id","p_mode","p_run_id"] }], roles: ["service_role"] },
 	qorpera_native_surface_upsert_artifact: { overloads: [{ r: ["p_profile_id","p_session_id","p_lease_token","p_kind","p_artifact_key","p_title"], o: ["p_summary","p_content_format","p_content_text","p_image_ref","p_change_id"] }], roles: ["service_role"] },
 	qorpera_native_to_prove: { overloads: [{ r: ["p_binding","p_request"], o: [] }], roles: ["service_role"] },
+	qorpera_native_to_prove_false: { overloads: [{ r: ["p_profile_id","p_session_id","p_lease_token","p_finding"], o: [] }], roles: ["service_role"] },
 	qorpera_native_to_prove_own: { overloads: [{ r: ["p_profile_id","p_session_id","p_lease_token","p_says","p_shown_when"], o: [] }], roles: ["service_role"] },
 	qorpera_native_tool_locked_run: { overloads: [{ r: ["p_binding"], o: [] }], roles: [] },
 	qorpera_node_health_object: { overloads: [{ r: ["p_value","p_keys"], o: [] }], roles: [] },
@@ -3377,7 +3378,11 @@ export const RPC_CATALOG = {
 	qorpera_to_prove_add: { overloads: [{ r: ["p_profile_id","p_place","p_says"], o: ["p_shown_when","p_if_false","p_rank"] }], roles: [] },
 	qorpera_to_prove_change: { overloads: [{ r: ["p_profile_id","p_request"], o: [] }], roles: [] },
 	qorpera_to_prove_file: { overloads: [{ r: ["p_profile_id","p_text"], o: [] }], roles: [] },
+	qorpera_to_prove_finding_asks: { overloads: [{ r: ["p_session"], o: [] }], roles: [] },
+	qorpera_to_prove_finding_looked: { overloads: [{ r: ["p_stranger","p_session","p_answer","p_saw"], o: [] }], roles: [] },
+	qorpera_to_prove_finding_settles: { overloads: [{ r: ["p_finding_id","p_same","p_saw"], o: [] }], roles: [] },
 	qorpera_to_prove_finish: { overloads: [{ r: ["p_session","p_summary"], o: [] }], roles: [] },
+	qorpera_to_prove_found_line: { overloads: [{ r: ["p_session_id"], o: [] }], roles: [] },
 	qorpera_to_prove_may_steer: { overloads: [{ r: ["p_session"], o: [] }], roles: [] },
 	qorpera_to_prove_mended: { overloads: [{ r: ["p_change"], o: [] }], roles: [] },
 	qorpera_to_prove_owed: { overloads: [{ r: ["p_session"], o: [] }], roles: [] },

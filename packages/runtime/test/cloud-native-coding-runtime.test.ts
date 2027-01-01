@@ -2089,6 +2089,53 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 		expect(recordChange).toHaveBeenCalledTimes(1);
 	});
 
+	it("asks a session that found its sentence false what its change does, before it is done", async () => {
+		const f = fixture();
+		f.coding.repository = { host: "qorpera", owner: "surfaces", name: "website", baseBranch: "main" };
+		f.coding.baseSha = "a".repeat(40);
+		const writeFoundFalse = vi.fn(async () => {});
+		vi.mocked(runCloudNativeRunToolSession).mockImplementationOnce(async (options) => {
+			const run = await CloudNativeToolRun.open(f.binding, f.control, options.signal);
+			try {
+				const operations = new CloudNativeToolOperations(run, f.control);
+				const { tools } = await options.tools(f.authority.identity, operations, run);
+				const call = async (name: string, value: Record<string, JsonValue>) => {
+					const tool = tools.find((item) => item.name === name)!;
+					return await tool.execute(tool.parseArguments(value), f.context);
+				};
+				const finish = { operationKey: "false-1", summary: "It is not so.", headSha: "b".repeat(40) };
+				await call("coding_report_progress", { toProveFalse: { saw: "7 of 32.", repeat: "Run it." } });
+				await expect(call("coding_finish", finish)).rejects.toThrow("toProveFalse.instead");
+				await call("coding_report_progress", {
+					toProveFalse: { instead: { says: "The range holds it.", shownWhen: "Open it." } },
+				});
+				await call("coding_finish", finish);
+				return { providerSessionId: "false", toolCalls: 4, codexVersion: "pinned", fencedRequests: 2 };
+			} finally {
+				run.close();
+			}
+		});
+		await f.runtime.execute(f.request, "/private", f.context.signal, {
+			...f.turn,
+			surfaceSession: {
+				sessionId: randomUUID(),
+				surfaceSlug: "website",
+				surfaceTitle: "Website",
+				repositoryKey: "surfaces/website",
+				folderRoot: null,
+				briefMarkdown: null,
+				explorationVariantLabel: null,
+				pointToChangeTarget: null,
+				conflictPaths: [],
+				recordChange: vi.fn(),
+				reportProgress: vi.fn(),
+				writeFoundFalse,
+				toProve: { kind: "take", number: 1, list: "1. A. (yours)" },
+			},
+		});
+		expect(writeFoundFalse).toHaveBeenCalledTimes(2);
+	});
+
 	it("enforces the 64 KiB prompt byte cap after appending a large Surface turn brief", async () => {
 		const f = await fixture();
 		let capturedPrompt = "";

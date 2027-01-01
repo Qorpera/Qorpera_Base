@@ -82,6 +82,29 @@ is a `failed`. A web app's own form that writes only to its server on the machin
 | `failed`, second time | The session fails and the entry is free. After two such sessions it is locked until it is said smaller |
 | Nothing | The session fails, and the entry loses nothing |
 
+### 2.1 A sentence found false
+
+A session that finds its sentence false says so with `toProveFalse`: what it saw, and how somebody else sees the same in one or two
+steps. If it changed something worth keeping, it says in `instead` what the change does. Then (`qorpera_to_prove_findings`):
+
+| Who | What | Then |
+|---|---|---|
+| A stranger looks at the finding | Sees the same | The entry ends as false, with both their words |
+| | Does not see it | The entry is open again (in `session`: in the drawer), and its note says so |
+| | Says nothing, or cannot look, as on an Interface without a repository | The same, with "nobody else could look" |
+| Another stranger tries the change, by its own sentence | As above | As above. Only noes to this sentence count |
+
+When a stranger has tried the sentence before and said no, nobody looks again: the entry ends as false at once. So a
+refuted sentence costs one stranger, not two strangers and three turns.
+
+```sql
+select entry.number, entry.says, finding.saw, finding.repeat_it, finding.same, finding.stranger_saw, finding.looked_at
+from public.qorpera_to_prove_findings as finding join public.qorpera_to_prove as entry on entry.id = finding.entry_id
+where finding.profile_id = '<company id>' order by finding.found_at desc;
+```
+
+Apply the migration before the runtime that knows `toProveFalse`. With an older runtime a session cannot say it, and all is as before.
+
 When the session it tries goes on or is discarded meanwhile, the stranger is usually stopped. If it was busy at that very
 moment it runs to its end, and its answer counts for nothing. A session that hands in several versions to choose from is
 stopped, because a stranger tries one. An agent cannot go on with a session whose entry is locked, taken or off the list;

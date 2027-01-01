@@ -3007,6 +3007,23 @@ Migration `20261001005000`. Off for every company until an operator sets
 6. With `sentences_by` = `session` there is no common list, and each session writes its
    own sentence once, before it hands in any work. Taking and strangers are the same.
 
+2027-01-01 amendment: a sentence found false ends as false. Migration `20261001523000`.
+It holds wherever `sentences_by` is set.
+
+1. **A session may say that its own sentence is false**, with what it saw and how somebody
+   else sees the same. That is as good an end as a finished thing, and it never sends work
+   back.
+2. **A stranger looks at the finding**, not at the sentence: do they see the same, and does
+   it speak against the sentence? When they do, the entry ends as false. When they do not,
+   it stays open and its note says so. Who tried the sentence itself before and said no has
+   seen it already, and nobody tries a refuted sentence again. Until they have looked, no
+   other session takes the entry.
+3. **What the session changed on the way is judged by a sentence of its own**, which another
+   stranger tries. A no to one is none to the other. A change without a sentence waits for
+   a yes untried.
+4. The Co-Founder hears the finding and the change in one message, also when the change
+   fails.
+
 2026-10-01 amendment: a usage limit stops the run (founder decision, Sign in
 with ChatGPT choice 3). When the login paying for a run reaches its usage
 limit, that run fails and the member is told; it never moves to another login.

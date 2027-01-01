@@ -38,7 +38,7 @@ import type {
 	SurfaceSessionOpenChange,
 } from "./cloud-surface-preview-overlay.ts";
 import type { CloudSurfaceToolsPort, SurfaceOpsActionToolPort, SurfacePatchToolPort } from "./cloud-surface-tools.ts";
-import { strangerBrief, type ToProveTurn, toProveSection } from "./cloud-to-prove.ts";
+import { type FoundFalse, findingBrief, strangerBrief, type ToProveTurn, toProveSection } from "./cloud-to-prove.ts";
 import type { CloudVoiceChannel, CloudVoiceName } from "./cloud-voice-channel.ts";
 
 export interface SurfaceIdentityContext {
@@ -696,6 +696,7 @@ export interface SurfaceCodingTurnBinding extends SurfaceTurnBriefInput {
 	) => readonly CloudNativeTool[];
 	readonly getStagedNotePaths?: () => readonly string[];
 	readonly writeOwnSentence?: (says: string, shownWhen: string, signal: AbortSignal) => Promise<void>;
+	readonly writeFoundFalse?: (found: FoundFalse, signal: AbortSignal) => Promise<void>;
 }
 
 const SURFACE_PAGE_OPENED =
@@ -760,6 +761,7 @@ export function surfaceVisitorsWriteSection(mailboxes: CompanyMailboxes | null |
 // WHY: Injects global company Identity assets, Surface domain taste (brief.md), Point-to-Change DOM context, and conflict paths directly into scoped coding turns.
 export function buildSurfaceTurnBrief(binding: SurfaceTurnBriefInput): string {
 	if (binding.toProve?.kind === "stranger") return strangerBrief(binding.toProve, binding.surfaceTitle);
+	if (binding.toProve?.kind === "finding") return findingBrief(binding.toProve, binding.surfaceTitle);
 	const headerLines = [`# Surface Context: ${binding.surfaceTitle} (${binding.surfaceSlug})`];
 	const repositoryKey = binding.repositoryKey?.trim();
 	const repositorySubpath = binding.repositorySubpath?.trim().replace(/^\/+|\/+$/g, "");

@@ -303,7 +303,7 @@ import {
 	cloudInteractionEventId,
 	parseCloudAskMemberInput,
 } from "./cloud-thread-interactions.ts";
-import { type CompanyToProve, createToProveTool, parseToProveTurn } from "./cloud-to-prove.ts";
+import { type CompanyToProve, createToProveTool, type FoundFalse, parseToProveTurn } from "./cloud-to-prove.ts";
 import { CloudVoiceChannel } from "./cloud-voice-channel.ts";
 import {
 	type CloudWakeControl,
@@ -2730,6 +2730,22 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 			...(siblingSessions.length > 0 ? { siblingSessions } : {}),
 			...(missionId ? { missionId } : {}),
 			...(toProveTurn ? { toProve: toProveTurn } : {}),
+			...(toProveTurn?.kind === "write" || toProveTurn?.kind === "take"
+				? {
+						writeFoundFalse: async (found: FoundFalse, writeSignal: AbortSignal) => {
+							await this.#paths.call(
+								"qorpera_native_to_prove_false",
+								{
+									p_profile_id: identity.companyId,
+									p_session_id: sessionId,
+									p_lease_token: leaseToken,
+									p_finding: found as unknown as JsonValue,
+								},
+								writeSignal,
+							);
+						},
+					}
+				: {}),
 			...(toProveTurn?.kind === "write"
 				? {
 						writeOwnSentence: async (says: string, shownWhen: string, writeSignal: AbortSignal) => {

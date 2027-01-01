@@ -200,7 +200,7 @@ begin
 	perform pg_temp.base_assert((pg_temp.cis_session(v_first)).state = 'discarded'
 		and exists (select 1 from public.qorpera_surface_jobs where session_id = v_first and kind = 'cleanup_session'), '2: its place is cleared');
 	perform pg_temp.base_assert((pg_temp.cis_session(v_session)).state = 'queued'
-		and (select followup like '%does not work yet. The price is not there on a phone.' from public.qorpera_surface_build_handbacks
+		and (select followup like '%does not work yet. The price is not there on a phone.%' from public.qorpera_surface_build_handbacks
 			where session_id = v_session), '2: the work goes back with the one thing that stopped them');
 	perform pg_temp.base_assert((pg_temp.tp_entry(2)).says = 'The logo is blurred.' and (pg_temp.tp_entry(2)).place = 'drawer'
 		and (pg_temp.tp_entry(1)).last_seen = 'The price is not there on a phone.' and (pg_temp.tp_entry(1)).fails = 0, '2: the rest to the drawer');
