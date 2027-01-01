@@ -36,6 +36,11 @@
 // Then the tables, the node's files, the stand-in GitHub, the node's journal and the folder's git objects are searched
 // for the value's forms, and it prints CUSTODY PROVEN before SESSION PROVEN. No line it prints carries a form (withhold).
 //
+// With P3_THREADS=1 (phase B only) the session is an agent thread's worker, and its rounds take the place of all turns after
+// the first (p3-threads.mjs): two things checked out beside the home, commits in both over the shell's own channel, hand-ins
+// checked with their own repository's secrets, a hand-in that is dropped, and the time from a claim to a begun turn. It
+// prints THREADS PROVEN before SESSION PROVEN.
+//
 //   node deploy/coding-worker/test/p3-driver.mjs <project> <node VM> <coding image fingerprint> <package directory> <node facts JSON>
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
@@ -53,6 +58,7 @@ import {
 import * as database from "./p3-database.mjs";
 import * as order9 from "./p3-order9.mjs";
 import { postgrestError } from "./p3-postgrest-errors.mjs";
+import * as threads from "./p3-threads.mjs";
 
 const [project, vm, imageFingerprint, packageDirectory, facts] = process.argv.slice(2);
 if (!facts) throw new Error("usage: p3-driver.mjs <project> <node VM> <image fingerprint> <package directory> <node facts JSON>");
@@ -168,12 +174,21 @@ if (custody) {
 	withhold(process.stderr, custody.forms, custody.withheld);
 }
 
+const startBroker = async (options) => (await import(pathToFileURL(resolve(packageDirectory, "p3/p3-broker.mjs")).href)).startP3Broker(options);
+const thread = process.env.P3_THREADS === "1" ? { secrets: threads.makeSecrets(), withheld: {}, answers: {}, calls: [], broker: null } : null;
+if (thread) {
+	if (!node.codeHost) throw new Error("the threads' proof needs phase B (P3_CODE_HOST=1)");
+	withhold(process.stdout, threads.formsOf(thread.secrets), thread.withheld);
+	withhold(process.stderr, threads.formsOf(thread.secrets), thread.withheld);
+}
+const vault = custody ?? thread;
+
 const db = await database.openDatabase();
 let executor;
 let stopping;
 let postgrest;
 try {
-	const ids = await database.seed(db, { vmPolicy, nasPolicy, machineIdSha256, repository });
+	const ids = await database.seed(db, { vmPolicy, nasPolicy, machineIdSha256, repository: thread ? threads.HOME : repository });
 	pass(`the test database has a company whose member's coding session may run on the node (${elapsed()})`);
 	const config = {
 		schema: "qorpera.coding-executor-service/v7", owner: ids.owner, supabaseUrl: "https://p3.invalid",
@@ -183,7 +198,7 @@ try {
 			watchdogHelperSha256: pin("cloud-coding-watchdog.mjs"), storageHelperSha256: pin("cloud-coding-storage-guest.mjs"),
 			uid: 1500, gid: 1500, resourceProfile: { maxLogBytes: 64 * 1024 ** 2 },
 		},
-		repositories: [{ repository: ids.repository ?? repository, credential: "qorpera-coding-repository-p3" }],
+		repositories: [{ repository: thread ? repository : ids.repository ?? repository, credential: "qorpera-coding-repository-p3" }],
 		// The folder model (5g-6a): the guest agent and the folder program the node holds, which the executor pushes into
 		// each machine; every session then takes the folder path. The control socket is the default one.
 		...(node.folder ? { folder: node.folder } : {}),
@@ -226,6 +241,12 @@ try {
 		pass(`the company's secret broker runs, and the owner has a vault secret p3_probe: a made-up value of ${custody.probe.length} ` +
 			`characters, searched for later in ${custody.forms.length} forms (${elapsed()})`);
 	}
+	if (thread) {
+		thread.broker = await threads.startVault(db, ids, { secrets: thread.secrets, start: startBroker, note });
+		config.broker = { origin: "https://p3-broker.test", executorTokenCredential: "qorpera-coding-broker-executor" };
+		pushFile("/etc/qorpera/coding-broker-executor.key", thread.broker.executorToken);
+		pass(`the company's secret broker runs with ${thread.secrets.length} made-up secrets of two things and a member (${elapsed()})`);
+	}
 	pushFile("/etc/qorpera/coding-executor.json", JSON.stringify(config));
 	pushFile("/etc/qorpera/coding-command.key", commandToken);
 
@@ -253,6 +274,8 @@ try {
 	const refreshing = setInterval(() => void database.refreshNode(db, ids).catch((error) => note(`refresh: ${error.message}`)), 20000);
 
 	try {
+		if (thread) await proveThreads(ids);
+		else {
 		// --- Turn 1: a command that keeps printing ------------------------------------------------------------------------
 		const { workerId } = await database.dispatchCodingTask(db, ids, { instructions: "P3 proof: start a command that keeps printing." });
 		if (custody && await databaseValue(db, `select to_jsonb(owner_user_id) from public.qorpera_runtime_workers where id = ${database.quote(workerId)}`) !== ids.ownerUserId)
@@ -719,6 +742,7 @@ try {
 					guestState, guestProcesses, pass, note, fail, elapsed });
 		}
 		if (node.folder) pass(`the session's folder view mounts, worker and view: ${mounted().join(" ")}`);
+		}
 	} finally {
 		clearInterval(refreshing);
 	}
@@ -1083,6 +1107,98 @@ async function proveCustody({ ids, workerId, turn2, gateway2, head }) {
 	console.log("CUSTODY PROVEN");
 }
 
+async function proveThreads(ids) {
+	const { workerId } = await database.dispatchCodingTask(db, ids, { instructions: "P3 proof: a thread's worker." });
+	const first = await database.awaitIdentityTurn(db, ids, { workerId, sequence: 1, timeoutMs: 20 * 60000 });
+	const home = first.coding.baseSha;
+	await database.finishTurn(db, first, { operationKey: "p3-home", summary: "The home stands.", headSha: home });
+	if ((await executor.turnSettled()) !== "completed") fail("the home's turn did not complete");
+	pass(`the worker's home, ${threads.HOME.owner}/${threads.HOME.name}, was started and stands at ${home} (${elapsed()})`);
+
+	const threadId = await threads.beginsThread(db, ids, { workerId, turn: 2 });
+	const pathOf = (thing) => `/company/code/surfaces/${thing}/worktrees/${workerId}`;
+	const begin = async (sequence, text) => {
+		const from = thread.calls.length;
+		await database.followUp(db, ids, { workerId, text });
+		const turn = await database.awaitIdentityTurn(db, ids, { workerId, sequence, timeoutMs: 20 * 60000, catalog: threads.CATALOG });
+		const calls = () => thread.calls.slice(from);
+		const claimed = calls().find((call) => call.name === "qorpera_claim_coding_session" && call.body !== "null");
+		const begun = calls().find((call) => call.name === "qorpera_begin_coding_turn" && call.status === 200);
+		const checkouts = calls().find((call) => call.name === "qorpera_thread_checked_out")?.asked.p_checkouts ?? [];
+		return {
+			turn, calls, ms: Math.round(begun.at - claimed.at), claim: JSON.parse(claimed.body),
+			out: Object.fromEntries(checkouts.map((one) => [JSON.parse(claimed.body).thread.things.find((thing) => thing.surfaceId === one.surfaceId).slug, one])),
+			shell: (command, cwd) => executor.shell(turn.scope, command, cwd),
+		};
+	};
+	const end = async (round, left) => {
+		await threads.leaves(db, round.turn, left);
+		await database.finishTurn(db, round.turn, { operationKey: `p3-round-${round.turn.sequence}`, summary: left, headSha: home });
+		const settled = await executor.turnSettled();
+		if (settled !== "completed") fail(`round ${round.turn.sequence - 1} settled ${settled}`);
+		return Object.fromEntries(round.calls().filter((call) => call.name === "qorpera_thread_hand_in_checked").map((call) => [call.asked.p_hand_in_id, call.asked.p_checked]));
+	};
+
+	const one = await begin(2, "Round 1.");
+	for (const thing of threads.THINGS)
+		if (one.out[thing]?.path !== pathOf(thing) || one.out[thing].behindMain !== 0 || one.out[thing].headSha !== one.out[thing].mainSha)
+			fail(`the ${thing} is not checked out on its main: ${JSON.stringify(one.out)}`);
+	pass(`round 1 began ${one.ms} ms after its claim, with two new repositories made and checked out beside the home: ${JSON.stringify(one.out)} (${elapsed()})`);
+	const names = await one.shell(`pwd; for name in ${threads.NAMES.join(" ")}; do [ -n "$(printenv $name)" ] && echo $name; done; true`);
+	if (names.code !== 0 || names.out.trim().split("\n").join(" ") !== "/company SHOP_KEY PORTAL_KEY PAY_KEY") fail(`the turn's shell has other secrets: ${JSON.stringify(names)}`);
+	const printed = await one.shell("printenv SHOP_KEY PORTAL_KEY PAY_KEY");
+	if (printed.code !== 0 || threads.formsOf(thread.secrets).some((form) => printed.out.includes(form))) fail("the shell's channel shows a secret's value");
+	pass(`the turn's shell runs in /company over its channel with ${threads.NAMES.slice(0, 3).join(", ")}; DATABASE_URL, which differs, is left out, and printed values are masked: ${JSON.stringify(printed.out)}`);
+	const heads = {};
+	for (const thing of threads.THINGS)
+		heads[thing] = await threads.commits(one.shell, { path: pathOf(thing), message: `Round 1 in the ${thing}`,
+			files: { ".qorpera/checks.json": threads.checksFile(thing, thread.secrets), "round-1.txt": `The ${thing}, round 1.\n` } });
+	const ids1 = {};
+	for (const thing of threads.THINGS) ids1[thing] = await threads.handsIn(db, one.turn, { thing, headSha: heads[thing], says: `The ${thing} says something new.`, key: `p3-1-${thing}` });
+	const checked1 = await end(one, "Both are handed in.");
+	for (const thing of threads.THINGS) {
+		const answer = checked1[ids1[thing]];
+		if (answer?.outcome !== "staged" || answer.parentSha !== one.out[thing].mainSha || answer.affectedPaths.join() !== ".qorpera/checks.json,round-1.txt")
+			fail(`the ${thing}'s hand-in was answered ${JSON.stringify(answer)}`);
+	}
+	const ran1 = executor.checkRuns.filter((run) => run.state === "passed").length;
+	if (ran1 !== 2) fail(`${ran1} checks passed in round 1, not 2: ${JSON.stringify(executor.checkRuns)}`);
+	pass(`round 1's two hand-ins are staged, each after a check that passes only with exactly its own repository's secrets: ${JSON.stringify(checked1)} (${elapsed()})`);
+
+	await threads.nextRound(db, { threadId, workerId, number: 2, turn: 3, drops: [ids1.shop] });
+	const two = await begin(3, "Round 2.");
+	if (two.out.shop?.headSha !== two.out.shop?.mainSha || two.out.shop.stillHolds !== null) fail(`the shop still has what was dropped: ${JSON.stringify(two.out.shop)}`);
+	if (two.out.portal?.headSha !== heads.portal || two.out.portal.stillHolds !== null) fail(`the portal's waiting branch was moved: ${JSON.stringify(two.out.portal)}`);
+	const seen = await two.shell(`cd ${pathOf("shop")} && ls -A | tr "\n" " " && git status --porcelain && git rev-parse HEAD && cat ${pathOf("portal")}/round-1.txt && git -C ${pathOf("portal")} status --porcelain`);
+	if (seen.code !== 0 || seen.out.includes("round-1.txt") || !seen.out.includes(two.out.shop.mainSha) || !seen.out.includes("The portal, round 1.")) fail(`the machine sees other files: ${JSON.stringify(seen)}`);
+	pass(`round 2 began ${two.ms} ms after its claim. The shop's dropped work is gone from its branch and from the machine's view of the folder, the portal's waiting work stands: ${JSON.stringify(seen.out)} (${elapsed()})`);
+	const shop = await threads.commits(two.shell, { path: pathOf("shop"), message: "Round 2 in the shop",
+		files: { ".qorpera/checks.json": threads.checksFile("shop", thread.secrets), "round-2.txt": "The shop, round 2.\n" } });
+	const wrong = await threads.commits(two.shell, { path: pathOf("portal"), message: "A check that wants the shop's secrets",
+		files: { ".qorpera/checks.json": threads.checksFile("portal", thread.secrets, { asOf: "shop" }) } });
+	const again = await threads.handsIn(db, two.turn, { thing: "shop", headSha: shop, says: "The shop says another thing.", key: "p3-2-shop" });
+	const refused = await threads.handsIn(db, two.turn, { thing: "portal", headSha: wrong, says: "The portal says another thing.", key: "p3-2-portal" });
+	const checked2 = await end(two, "The shop again, and a portal that wants too much.");
+	if (checked2[again]?.outcome !== "staged" || checked2[again].affectedPaths.join() !== ".qorpera/checks.json,round-2.txt") fail(`the shop's second hand-in was answered ${JSON.stringify(checked2[again])}`);
+	if (checked2[refused]?.outcome !== "refused" || !/own-secrets/.test(checked2[refused].says)) fail(`a check that wants another repository's secrets was answered ${JSON.stringify(checked2[refused])}`);
+	pass(`round 2: the shop's new hand-in holds nothing of the dropped one, and the portal's check finds no secret of the shop: ${JSON.stringify(checked2)} (${elapsed()})`);
+
+	const times = [];
+	for (const number of [3, 4]) {
+		await threads.nextRound(db, { threadId, workerId, number, turn: number + 1 });
+		const round = await begin(number + 1, `Round ${number}.`);
+		times.push(round.ms);
+		await end(round, "Nothing to do.");
+	}
+	pass(`rounds that follow at once, with both things there, began ${times.join(" and ")} ms after their claims (${elapsed()})`);
+	const holds = await threads.searchDatabase(db, thread.secrets);
+	const journal = lxc("exec", vm, "--", "journalctl", "--no-pager", "-o", "cat");
+	if (Object.values(holds).some((tables) => tables.length) || threads.formsOf(thread.secrets).some((form) => journal.includes(form)) || Object.keys(thread.withheld).length)
+		fail(`a secret's value was written down: ${JSON.stringify({ holds, withheld: thread.withheld })}`);
+	pass(`no table, no line of the node's journal and no line this proof read holds a secret's value in any form (${elapsed()})`);
+	console.log("THREADS PROVEN");
+}
+
 /** Starts a command that uses nothing and never ends on its own (`command`, SLEEPER unless given), which the turn
  * leaves running. */
 async function startSleeper(turn, gateway, operationKey, command = SLEEPER) {
@@ -1251,7 +1367,7 @@ function executorSandbox() {
 		"LoadCredential=qorpera-coding-executor-config:/etc/qorpera/coding-executor.json",
 		"LoadCredential=qorpera-coding-command:/etc/qorpera/coding-command.key",
 		"LoadCredential=qorpera-coding-repository-p3:/etc/qorpera/coding-repository-p3.key",
-		...(custody ? ["LoadCredential=qorpera-coding-broker-executor:/etc/qorpera/coding-broker-executor.key"] : []),
+		...(vault ? ["LoadCredential=qorpera-coding-broker-executor:/etc/qorpera/coding-broker-executor.key"] : []),
 		"KillMode=control-group", "TimeoutStopSec=75s", "NoNewPrivileges=yes", "PrivateTmp=yes", "PrivateDevices=yes",
 		"ProtectSystem=strict", "ProtectHome=yes", "ProtectKernelTunables=no", "ProtectKernelModules=yes",
 		"ProtectControlGroups=yes", "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK", "CapabilityBoundingSet=",
@@ -1272,6 +1388,7 @@ function startExecutor() {
 		"/usr/local/bin/node", "-e", 'import("/opt/p3/p3-executor.mjs")'], { stdio: ["pipe", "pipe", "pipe"] });
 	const httpPending = new Map();
 	const inspectPending = new Map();
+	const shellPending = new Map();
 	let nextHttp = 0;
 	let readyResolve;
 	let readyReject;
@@ -1286,7 +1403,7 @@ function startExecutor() {
 	const exit = new Promise((settle) => child.on("close", (code) => {
 		exited = true;
 		readyReject(new Error(`the executor exited (${code}) before it was ready`));
-		for (const pending of [...httpPending.values(), ...inspectPending.values()]) pending.reject(new Error("the executor exited"));
+		for (const pending of [...httpPending.values(), ...inspectPending.values(), ...shellPending.values()]) pending.reject(new Error("the executor exited"));
 		settle(code);
 	}));
 	const send = (value) => {
@@ -1301,6 +1418,7 @@ function startExecutor() {
 	// Each boundary's answer as p3-executor.ts's witness logs it: the paths the folder refused in it (path and reason), or
 	// null for an answer that cannot be read (cut, or not a boundary's).
 	const boundaries = [];
+	const checkRuns = [];
 	const refusedIn = (logged) => {
 		if (logged.cut) return null;
 		try {
@@ -1323,6 +1441,7 @@ function startExecutor() {
 		else if (logged?.event === "coding-folder-mount") folderLines.mounts.push(line);
 		else if (logged?.event === "coding-machine" || logged?.event === "coding-machine-error") machineLines.push(logged);
 		else if (logged?.event === "coding-folder-boundary-answer") boundaries.push(refusedIn(logged));
+		else if (logged?.event === "code-checks" && logged.step === "run") checkRuns.push(logged);
 	});
 	createInterface({ input: child.stdout }).on("line", (line) => {
 		if (!line.startsWith("P3 ")) return void console.error(`executor stdout: ${line}`);
@@ -1337,16 +1456,17 @@ function startExecutor() {
 					const completed = JSON.parse(message.body ?? "{}");
 					custody.completions.push({ outcome: completed.p_outcome, summary: completed.p_summary });
 				}
+				if (thread && threads.WATCHED.has(name)) thread.calls.push({ name, at: performance.now(), status: answer.status, asked: JSON.parse(message.body ?? "{}"), body: answer.body });
 				send({ t: "rest", id: message.id, status: answer.status, body: answer.body });
 			});
 		} else if (message.t === "broker") {
 			// The executor's broker client (../coding-environment.ts), answered by the run's broker; neither body nor headers
 			// are logged.
-			if (!custody?.broker) send({ t: "broker", id: message.id, status: 0 });
-			else void timed("broker", "coding-environment", fetch(`http://127.0.0.1:${custody.broker.port}${message.path}`, {
+			if (!vault?.broker) send({ t: "broker", id: message.id, status: 0 });
+			else void timed("broker", "coding-environment", fetch(`http://127.0.0.1:${vault.broker.port}${message.path}`, {
 				method: message.method, headers: message.headers, body: message.body ?? undefined, redirect: "error", signal: AbortSignal.timeout(30000),
 			}).then(async (response) => ({ status: response.status, body: await response.text() }))).then((answer) => {
-				custody.answers[answer.status] = (custody.answers[answer.status] ?? 0) + 1;
+				vault.answers[answer.status] = (vault.answers[answer.status] ?? 0) + 1;
 				if (answer.status !== 200) note(`the broker answered ${answer.status}`);
 				send({ t: "broker", id: message.id, status: answer.status, body: answer.body });
 			}, (error) => {
@@ -1366,6 +1486,11 @@ function startExecutor() {
 			inspectPending.delete(message.id);
 			if (message.ok) pending?.resolve(message.state);
 			else pending?.reject(new Error(`the code host job failed: ${message.error?.join(" <- ")}`));
+		} else if (message.t === "shell") {
+			const pending = shellPending.get(message.id);
+			shellPending.delete(message.id);
+			if (message.ok) pending?.resolve({ code: message.code, out: message.out });
+			else pending?.reject(new Error(`the shell's channel failed: ${message.error?.join(" <- ")}`));
 		} else if (message.t === "ready") readyResolve();
 		else if (message.t === "exit") {
 			note(`executor: ${line.slice(3)}`);
@@ -1387,6 +1512,7 @@ function startExecutor() {
 		machineLines,
 		keepLines,
 		boundaries,
+		checkRuns,
 		http(url, init) {
 			const id = ++nextHttp;
 			const path = new URL(url).pathname;
@@ -1401,6 +1527,13 @@ function startExecutor() {
 			return new Promise((resolveInspect, rejectInspect) => {
 				inspectPending.set(id, { resolve: resolveInspect, reject: rejectInspect });
 				send({ t: "inspect", id, companyId, environmentId, repository, commit });
+			});
+		},
+		shell(scope, command, cwd = "/company") {
+			const id = ++nextHttp;
+			return new Promise((resolveShell, rejectShell) => {
+				shellPending.set(id, { resolve: resolveShell, reject: rejectShell });
+				send({ t: "shell", id, scope, command, cwd });
 			});
 		},
 		turnSettled(timeoutMs = 10 * 60000) {

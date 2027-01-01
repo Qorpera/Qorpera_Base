@@ -19,7 +19,10 @@
 # code host image is built and exported first (../../code-host/test/export-code-host-image.sh, which needs the
 # default storage pool and lxdbr0) and the node runs the company's code host from it, beside the coding machine, for
 # the session's repository. With P3_CUSTODY=1 as well, turns 2 to 9 prove a member's vault secret in custody in place
-# of the rest of Order 9, C2's turns and C1-V (test/p3-custody.mjs), and the run needs CUSTODY PROVEN.
+# of the rest of Order 9, C2's turns and C1-V (test/p3-custody.mjs), and the run needs CUSTODY PROVEN. With P3_THREADS=1
+# the rounds of an agent thread take the place of all turns after the first (test/p3-threads.mjs), and the run needs
+# THREADS PROVEN. P3_PIECES=DIR keeps the two images and the folder program there, and a later run takes them from it: the
+# caller answers for it that they belong to the same tree.
 # test/prove-coding-session-node.sh sets the node up; then test/p3-driver.mjs runs the test database here and the
 # executor in the node, for four turns of one coding session (ten on phase B without custody: C2's six keep a quiet turn
 # awake, kill the folder service inside the node, and narrow a folder a turn read, so its machine gets a new disk from
@@ -49,6 +52,8 @@ lx() { lxc --project "$PROJECT" "$@" </dev/null; }
 [[ $(hostname) == qorpera-testvm-* ]] || fail "this runs on a test machine only"
 [[ -f ${QORPERA_CODING_CODEX:-} ]] || fail "set QORPERA_CODING_CODEX to the pinned Codex (deploy/first-node/native-codex/linux-x64-artifact.json)"
 [[ ${P3_CUSTODY:-0} == 1 && ${P3_CODE_HOST:-0} != 1 ]] && fail "P3_CUSTODY=1 needs P3_CODE_HOST=1"
+[[ ${P3_THREADS:-0} == 1 && ${P3_CODE_HOST:-0} != 1 ]] && fail "P3_THREADS=1 needs P3_CODE_HOST=1"
+[[ ${P3_THREADS:-0} == 1 && ${P3_CUSTODY:-0}${P3_C1V:-0}${P3_UNTIL_ARCHIVE:-0} != 000 ]] && fail "P3_THREADS=1 runs in place of the other turns: leave P3_CUSTODY, P3_C1V and P3_UNTIL_ARCHIVE unset"
 [[ ${P3_CUSTODY:-0} == 1 && ${P3_C1V:-0} == 1 ]] && fail "P3_CUSTODY=1 runs in place of C1-V: leave P3_C1V unset"
 [[ ${P3_CUSTODY:-0} == 1 && ${P3_UNTIL_ARCHIVE:-0} == 1 ]] && fail "P3_CUSTODY=1 runs in place of the archive: leave P3_UNTIL_ARCHIVE unset"
 export PATH=$PATH:/snap/bin
@@ -92,6 +97,9 @@ sunrpc lockd rpcsec_gss_krb5"
 modules() { awk '{print $1}' /proc/modules | sort; }
 
 WORK=$(mktemp -d -p /var/tmp)
+PIECES=${P3_PIECES:-}
+kept() { [[ -n $PIECES && -e $PIECES/$1 ]]; }
+keep() { [[ -z $PIECES ]] || { mkdir -p "$PIECES"; rm -rf "${PIECES:?}/$2"; cp -r "$1" "$PIECES/$2"; }; }
 made_pool=0
 made_build=0
 PROXY_PID=
@@ -148,8 +156,14 @@ CODE_HOST=
 if [[ ${P3_CODE_HOST:-0} == 1 ]]; then
 	start=$SECONDS
 	mkdir -p "$WORK/push"
-	bash "$REPO/deploy/code-host/test/export-code-host-image.sh" "$WORK/push/code-host" >"$WORK/code-host.log" 2>&1 </dev/null ||
-		{ tail -n 80 "$WORK/code-host.log"; fail "the code host image did not build and export"; }
+	if kept code-host; then
+		cp -r "$PIECES/code-host" "$WORK/push/code-host" && cp "$PIECES/code-host.log" "$WORK/code-host.log"
+	else
+		bash "$REPO/deploy/code-host/test/export-code-host-image.sh" "$WORK/push/code-host" >"$WORK/code-host.log" 2>&1 </dev/null ||
+			{ tail -n 80 "$WORK/code-host.log"; fail "the code host image did not build and export"; }
+		keep "$WORK/push/code-host" code-host
+		keep "$WORK/code-host.log" code-host.log
+	fi
 	CODE_HOST=$(jq -er '.imageFingerprint | select(test("^[0-9a-f]{64}$"))' "$WORK/push/code-host/code-host-image-export.json") ||
 		fail "the code host image's export has no record"
 	[[ $(tail -n 1 "$WORK/code-host.log") == "EXPORTED $CODE_HOST "* ]] || { tail -n 20 "$WORK/code-host.log"; fail "the code host export did not finish"; }
@@ -166,22 +180,29 @@ start=$SECONDS
 mkdir -p "$WORK/push/snaps" "$WORK/push/debs" "$WORK/push/coding-image" "$WORK/push/node"
 # The folder program meanwhile, in the background (Docker, the pinned Rust image), in a session of its own so the
 # cleanup can stop it with its docker run.
-setsid "$NODE" "$REPO/scripts/build-folder-program.mjs" --out "$WORK/qorpera-folder" >"$WORK/folder-program.out" \
-	2>"$WORK/folder-program.log" </dev/null &
+if kept qorpera-folder; then setsid cp "$PIECES/qorpera-folder" "$WORK/qorpera-folder" &
+else
+	setsid "$NODE" "$REPO/scripts/build-folder-program.mjs" --out "$WORK/qorpera-folder" >"$WORK/folder-program.out" \
+		2>"$WORK/folder-program.log" </dev/null &
+fi
 FOLDER_PID=$!
 # The nodes' and test machines' LXD revision (bootstrap-lxd-host.sh pins it).
 (cd "$WORK/push/snaps" && snap download snapd >/dev/null && snap download core26 >/dev/null &&
 	snap download lxd --revision=40424 >/dev/null) || fail "cannot fetch LXD 6.9 rev 40424"
 # Packages with everything they need, whatever the cloud image already has (dpkg skips those): the NFS server and
 # client, bubblewrap (the Git broker's sandbox) and Git (the broker's and the stand-in GitHub's).
+# WHY: the test machine's own package lists may name versions Ubuntu has replaced since; they are not this run's to refresh.
+mkdir -p "$WORK/apt/lists/partial" "$WORK/apt/cache/archives/partial"
+APT=(-o "Dir::State::Lists=$WORK/apt/lists" -o "Dir::Cache=$WORK/apt/cache" -o APT::Sandbox::User=root)
+apt-get "${APT[@]}" update -q >/dev/null 2>"$WORK/apt.log" || { tail -n 20 "$WORK/apt.log"; fail "cannot fetch the package lists"; }
 closure() {
-	apt-cache depends --recurse --no-recommends --no-suggests --no-conflicts --no-breaks --no-replaces --no-enhances "$@" |
+	apt-cache "${APT[@]}" depends --recurse --no-recommends --no-suggests --no-conflicts --no-breaks --no-replaces --no-enhances "$@" |
 		grep -E '^[a-z0-9]' | sort -u
 }
 fetch() {
 	local into=$1
 	shift
-	(cd "$into" && for package in $(closure "$@"); do apt-get download -q "$package" >/dev/null 2>>"$WORK/apt.log" || true; done)
+	(cd "$into" && for package in $(closure "$@"); do apt-get "${APT[@]}" download -q "$package" >/dev/null 2>>"$WORK/apt.log" || true; done)
 }
 fetch "$WORK/push/debs" nfs-kernel-server nfs-common bubblewrap git
 ls "$WORK/push/debs"/nfs-kernel-server_*.deb "$WORK/push/debs"/nfs-common_*.deb "$WORK/push/debs"/bubblewrap_*.deb \
@@ -206,6 +227,10 @@ pass "fetched LXD's snaps, $(ls "$WORK/push/debs" | wc -l) packages, Node $("$NO
 # run as nobody on the bridge's address while it builds. The image lands in the node project's store; it is exported
 # for the node, which imports it under the same fingerprint, and leaves the store.
 start=$SECONDS
+if kept coding-image; then
+	cp "$PIECES/image-build.json" "$WORK/image-build.json"
+	drop_build
+else
 BRIDGE=$(lxc network get "$NETWORK" ipv4.address </dev/null)
 [[ $BRIDGE =~ ^[0-9.]+/[0-9]+$ ]] || fail "$NETWORK has no IPv4 address ($BRIDGE)"
 setpriv --reuid=65534 --regid=65534 --clear-groups python3 -I - "${BRIDGE%/*}" "$BRIDGE" \
@@ -222,11 +247,20 @@ TMPDIR=/var/tmp QORPERA_BUILDER_NIC=plain QORPERA_BUILD_PROXY="http://${BRIDGE%/
 stop_proxy
 drop_build
 ((made_build == 0)) || fail "LXD project $BUILD is still there"
+fi
 CODING_IMAGE=$(jq -er .imageFingerprint "$WORK/image-build.json") || fail "the image build gave no record"
 [[ $CODING_IMAGE =~ ^[0-9a-f]{64}$ ]] || fail "the coding image has no fingerprint"
-lx image export "$CODING_IMAGE" "$WORK/push/coding-image/" >/dev/null
+if kept coding-image; then
+	cp -r "$PIECES/coding-image/." "$WORK/push/coding-image/"
+else
+	lx image export "$CODING_IMAGE" "$WORK/push/coding-image/" >/dev/null
+fi
 [[ -n $(ls -A "$WORK/push/coding-image") ]] || fail "the coding image did not export"
-lx image delete "$CODING_IMAGE"
+if ! kept coding-image; then
+	lx image delete "$CODING_IMAGE"
+	keep "$WORK/push/coding-image" coding-image
+	keep "$WORK/image-build.json" image-build.json
+fi
 pass "built 5f's coding image $CODING_IMAGE (git $(jq -r .git "$WORK/image-build.json"), Node" \
 	"$(jq -r .node "$WORK/image-build.json"), $(du -sm "$WORK/push/coding-image" | cut -f1) MiB exported)" \
 	"in $(((SECONDS - start) / 60)) min"
@@ -234,6 +268,7 @@ pass "built 5f's coding image $CODING_IMAGE (git $(jq -r .git "$WORK/image-build
 # --- The folder model's pieces: the folder program, the folder service package and the guest agent ------------------
 wait "$FOLDER_PID" && [[ -s $WORK/qorpera-folder ]] ||
 	{ tail -n 60 "$WORK/folder-program.log"; fail "the folder program did not build"; }
+keep "$WORK/qorpera-folder" qorpera-folder
 FOLDER_PID=
 # The record may be behind this merged tree: the proof uses the program built here.
 built=$(sha256sum "$WORK/qorpera-folder" | cut -d' ' -f1)
@@ -301,6 +336,9 @@ else
 	fi
 	if [[ ${P3_CUSTODY:-0} == 1 ]]; then
 		grep -qx "CUSTODY PROVEN" "$WORK/driver.out" || fail "the custody proof did not finish"
+	fi
+	if [[ ${P3_THREADS:-0} == 1 ]]; then
+		grep -qx "THREADS PROVEN" "$WORK/driver.out" || fail "the threads' proof did not finish"
 	fi
 fi
 

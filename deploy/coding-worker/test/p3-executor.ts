@@ -43,7 +43,7 @@ import { authorizeCodingCommand, proveNativeBinding } from "../command-authority
 import { CodingCommandRouter } from "../command-routing.ts";
 import { CodingExecutorHttpControl } from "../control.ts";
 import { readCodingServiceCredential } from "../credentials.ts";
-import { errorCode, logCodeHost, parseCodingExecutorConfiguration } from "../executor.ts";
+import { errorCode, logCodeHost, logCodeRecord, parseCodingExecutorConfiguration } from "../executor.ts";
 import { REPOSITORY_TOKEN } from "../repository-credentials.ts";
 
 const log = (value: Record<string, unknown>) => process.stderr.write(`${JSON.stringify(value)}\n`);
@@ -159,6 +159,37 @@ class DriverBroker {
 	}
 }
 
+// WHY: the shell of a thread is Claude Code's, over this channel. The proof speaks the channel's protocol itself, one
+// command for each channel.
+async function channelShell(
+	host: LxdCodingExecutorHost,
+	scope: Parameters<LxdCodingExecutorHost["openCodingChannel"]>[0],
+	command: string,
+	cwd: string,
+): Promise<{ code: number | null; out: string }> {
+	const channel = await host.openCodingChannel(scope, "exec", AbortSignal.timeout(300_000));
+	const say = (message: Record<string, unknown>) => channel.write(JSON.stringify(message));
+	const out: Buffer[] = [];
+	let code: number | null = null;
+	try {
+		say({ id: 1, method: "initialize", params: { clientName: "p3-threads" } });
+		for await (const line of channel.lines) {
+			const message = JSON.parse(line) as { id?: number; method?: string; error?: unknown; params?: Record<string, unknown> };
+			if (message.error) throw new Error(`P3_CHANNEL_REFUSED ${JSON.stringify(message.error).slice(0, 500)}`);
+			if (message.id === 1) {
+				say({ method: "initialized", params: {} });
+				say({ id: 2, method: "process/start", params: { processId: "p3", argv: ["/bin/bash", "-c", command], cwd: `file://${encodeURI(cwd)}`,
+					env: {}, tty: false, pipeStdin: false, arg0: null } });
+			} else if (message.method === "process/output") out.push(Buffer.from(String(message.params?.chunk ?? ""), "base64"));
+			else if (message.method === "process/exited") code = Number(message.params?.exitCode);
+			else if (message.method === "process/closed") break;
+		}
+	} finally {
+		await channel.close();
+	}
+	return { code, out: Buffer.concat(out).toString("utf8") };
+}
+
 async function main(): Promise<void> {
 	if (process.platform !== "linux" || !process.getuid?.() || !process.geteuid?.()) throw new Error("UNPRIVILEGED_LINUX_REQUIRED");
 	const directory = process.env.CREDENTIALS_DIRECTORY;
@@ -223,7 +254,8 @@ async function main(): Promise<void> {
 		};
 		folder = {
 			views: new CodingFolderViews({ control, folder: boundaries, client: lxd, agent, program, records }), control: boundaries, client: lxd,
-			...(codeHostJobs ? { repositories: new CodeHostRepositories(codeHostJobs) } : {}),
+			report: logCodeRecord,
+			...(codeHostJobs ? { repositories: new CodeHostRepositories(codeHostJobs, { report: logCodeRecord }) } : {}),
 			onMount: (mount) => console.log(JSON.stringify({ event: "coding-folder-mount", ...mount })),
 		};
 		console.log(JSON.stringify({ event: "coding-executor-folder", agentSha256: config.folder.agent.sha256, programSha256: config.folder.program.sha256,
@@ -292,6 +324,11 @@ async function main(): Promise<void> {
 					send({ t: "inspect", id: message.id, ok: false, error: causes(error) });
 				}
 			})();
+		else if (message.t === "shell")
+			void channelShell(host, message.scope as Parameters<LxdCodingExecutorHost["openCodingChannel"]>[0], String(message.command), String(message.cwd)).then(
+				(said) => send({ t: "shell", id: message.id, ok: true, ...said }),
+				(error) => send({ t: "shell", id: message.id, ok: false, error: causes(error) }),
+			);
 		else if (message.t === "http")
 			void (async () => {
 				try {
