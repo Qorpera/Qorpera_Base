@@ -61,7 +61,13 @@ export function parseRoute(hash: string): Route {
 		const profileId = parts[1].toLowerCase();
 		const section = parts[2];
 		const id = parts[3];
-		if (!section) return { name: "company", profileId, section: "home" };
+		const company = (section: CompanySection, id?: string): Route => ({
+			name: "company",
+			profileId,
+			section,
+			...(id && { id }),
+		});
+		if (!section) return company("home");
 		// A page's, an app's and a concept's names keep one rule (cloud-client isInterfaceName). This parse is in
 		// theme.js too (ui/boot.ts), whose size is pinned: keep it short.
 		const named = id !== undefined && id.length <= 64 && INTERFACE_NAME.test(id);
@@ -76,15 +82,13 @@ export function parseRoute(hash: string): Route {
 						: section === "site"
 							? section
 							: undefined;
-		if (by && named) return { name: "company", profileId, section: by, id };
-		if (section === "concepts") return { name: "company", profileId, section: "concepts", ...(named && { id }) };
-		if (/^(chat|staff|member|thread|session|thing|letters|agreement)$/.test(section) && id) {
-			return { name: "company", profileId, section: section as CompanySection, id };
-		}
+		if (by && named) return company(by, id);
+		if (section === "concepts") return company(section, named ? id : undefined);
+		if (/^(chat|staff|member|thread|session|thing|letters|agreement)$/.test(section) && id)
+			return company(section as CompanySection, id);
 		// The pages named by their section alone, as one pattern: shorter in theme.js than a comparison each.
-		if (/^(file|team|new|whats-new|new-program|letters)$/.test(section))
-			return { name: "company", profileId, section: section as CompanySection };
-		return { name: "company", profileId, section: "home" };
+		if (/^(file|team|new|whats-new|new-program|letters)$/.test(section)) return company(section as CompanySection);
+		return company("home");
 	}
 	return { name: "hub" };
 }
