@@ -47,7 +47,7 @@ printf 'subjectAltName=DNS:localhost,DNS:api.anthropic.com,DNS:platform.claude.c
 openssl x509 -req -in $P/tls/server.csr -CA $P/tls/ca.pem -CAkey $P/tls/ca.key -CAcreateserial -days 2 -extfile $P/tls/ext -out $P/tls/server.pem 2>/dev/null
 chmod 0444 $P/src/* $P/passwd $P/group $P/tls/ca.pem $P/tls/server.pem $P/tls/server.key
 chmod 0400 $P/tls/ca.key
-# Node stands in the place of a program from a package, as on a host: Ubuntu's apport keeps reports of those alone.
+# Node stands where a program of the system does, as on a host.
 sed -e 's/%i/proof/g' \
 	-e "s#^User=.*#User=65534#; s#^Group=.*#Group=65534#" \
 	-e "s#/var/lib/qorpera-shared-execution/slots/proof/host#$B/host#g" \

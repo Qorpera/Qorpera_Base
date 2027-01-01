@@ -78,7 +78,6 @@ CPUQuota=400%
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 LockPersonality=yes
 RestrictSUIDSGID=yes
-# A crash must not leave the runs' logins or a thread's memory key on the disk. At 1 the kernel dumps nothing, neither
-# to a file nor to a program behind a pipe; the empty filter is for a child that changes its own limit.
+# A crash keeps nothing on the disk.
 LimitCORE=1
 CoredumpFilter=0x0
