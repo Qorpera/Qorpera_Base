@@ -224,7 +224,7 @@ export function createThreadTools(options: {
 	const ask = threadTool({
 		name: "ask_member",
 		description:
-			"Ask the people of the company one thing that only they can decide or know: money, a promise, a taste that is theirs, a fact nobody has written down. Prepare it so far that a short answer is enough. The answer comes to you here. Do not wait for it: go on with something else, or stop.",
+			"Ask the people of the company one thing that only they can decide or know: money, a promise, a taste that is theirs, a fact nobody has written down. Or tell them what they must do, bring or turn up for because of something you agreed with somebody outside, and let them answer that they have seen it. Prepare it so far that a short answer is enough. The answer comes to you here. Do not wait for it: go on with something else, or stop.",
 		required: ["question"],
 		properties: {
 			question: line(THREAD_LIMITS.questionChars, "The question, with what they need to know to answer it."),
