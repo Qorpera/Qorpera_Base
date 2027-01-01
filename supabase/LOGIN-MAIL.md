@@ -23,6 +23,11 @@ When a login is refused, signed out or used up, check-ins stop. Its owner sees o
 The mail has the words of the line, the companies' names in the body only, and one link to the app. It changes
 nothing, and holds no key, token or id.
 
+A job names companies in three lists: `stopped`, `next` (next to stop) and `fewer` (20261001515000: the company goes on
+with fewer agents, on its owner's other plans). At least one has a name. A mail that only has `fewer` offers nothing to
+choose in the app. Without the list the function reads it as empty, so deploy `login-mail` before the migration: an older
+one takes a job with only `fewer` for a mail it cannot read, and does not try it again.
+
 ## Switch
 
 Off by default. An operator turns it on:

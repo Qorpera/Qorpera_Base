@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- Settings → AI subscriptions adds up the room of the Claude plans a company works on together, and says of each what it is for (`app/views/settings-plan-room.ts`, `app/views/settings-connections.ts`, `cloud/plan-rooms.ts`, migration `20261001515000`). The line about a login says where a company goes on with fewer agents (`app/views/login-line.ts`, `cloud/login-troubles.ts`). English and Danish. Shown only in companies an operator has named.
 - When waiting changes can't be combined, an interface's preview shows the newest work and says in one sentence what is left out. A waiting change that no longer fits the app, or that can't go together with another, says so in the lists of sessions (`app/surface-clashes.ts`, `app/views/surface-door.ts`, `app/views/surface-site-panel.ts`, `app/views/app-workbench-view.ts`; `kept.leftOut` and `clashes`, migration `20261001522000`), in English and Danish.
 - A founder is offered to add a card for good will only when the database says that cards can be added (`cardsOpen`, migration `20261001511000`); until then the section says that they can't be added yet (`app/views/settings-good-will.ts`, `cloud/good-will.ts`).
 - Whoever invites someone sees when the email did not go out, in the invite sheet too, and can copy the link to send instead (`app/views/invite-sheet.ts`, `app/views/team.ts`, migration `20261001510000`), in English and Danish.
