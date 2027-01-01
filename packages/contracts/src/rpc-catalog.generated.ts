@@ -11,8 +11,8 @@ export interface RpcCatalogEntry {
 export const RPC_CATALOG_META = {
 	migrationCount: 1043,
 	lastMigration: "20261001524100_agent_threads_hold.sql",
-	migrationsSha256: "73c8103fb6c83de38c5be69baab16df23ef48978bc57d4012a7e00e65c0e43bf",
-	rpcCount: 3637,
+	migrationsSha256: "a7e5942ea662214e2de0ff634b9fef00666d0329d462a23857883a47e94dd440",
+	rpcCount: 3638,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -2578,7 +2578,7 @@ export const RPC_CATALOG = {
 	qorpera_refuse_claude_key_cost: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_refuse_claude_unavailable: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_refuse_email_draft_action: { overloads: [{ r: ["p_action_id","p_error"], o: [] }], roles: [] },
-	qorpera_refuse_hand_in: { overloads: [{ r: ["p_hand_in_id"], o: ["p_may_come_back","p_reason"] }], roles: ["authenticated"] },
+	qorpera_refuse_hand_in: { overloads: [{ r: ["p_hand_in_id","p_shown"], o: ["p_may_come_back","p_reason"] }], roles: ["authenticated"] },
 	qorpera_refuse_service_update_on_package: { overloads: [{ r: ["p_allocation_id"], o: [] }], roles: [] },
 	qorpera_refuse_stopped_chain_run: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_register_company_with_broker_principal: { overloads: [{ r: ["p_principal_id","p_capability_sha256","p_profile_id","p_authority_capability_sha256"], o: [] }], roles: [] },
@@ -3503,6 +3503,7 @@ export const RPC_CATALOG = {
 	qorpera_thread_time: { overloads: [{ r: ["p_at"], o: [] }], roles: [] },
 	qorpera_thread_turn: { overloads: [{ r: ["p_binding"], o: [] }], roles: ["service_role"] },
 	qorpera_thread_waits_for: { overloads: [{ r: ["p_thread_id"], o: [] }], roles: [] },
+	qorpera_thread_waits_word: { overloads: [{ r: ["p_thread"], o: [] }], roles: [] },
 	qorpera_thread_wake: { overloads: [{ r: ["p_worker_id"], o: [] }], roles: [] },
 	qorpera_thread_wake_by_person: { overloads: [{ r: ["p_wake_id"], o: [] }], roles: [] },
 	qorpera_thread_word: { overloads: [{ r: ["p_entry"], o: [] }], roles: [] },

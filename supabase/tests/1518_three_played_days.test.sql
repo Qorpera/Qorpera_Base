@@ -304,7 +304,7 @@ begin
 	perform pg_temp.pd_holds((select case when count(*) = 0 then 'no yes' when count(*) filter (where log.what = 'live') < count(*) filter (where log.says like 'yes ok%') then 'not all live' end from pg_temp.pd_log as log where log.what = 'live' or log.says like 'yes%'), 'what got a yes goes live');
 	perform pg_temp.pd_holds((select string_agg(format('%s in %s: %s', hand_in.title, hand_in.repository, jsonb_array_length(hand_in.held)), ', ') from public.qorpera_thread_hand_ins as hand_in join public.qorpera_fill_places_companies as company
 		on company.profile_id = pg_temp.clp_company() where jsonb_array_length(hand_in.held) > 2 * company.threads_ahead + 3), 'nobody builds on and on ahead of a yes');
-	perform pg_temp.pd_holds((select string_agg(format('%s %s', seen.thread, to_char(seen.at, 'DD HH24:MI')), ', ') from pg_temp.pd_seen as seen where seen.why like '%nothing else to do until then.' and exists (select 1 from pg_temp.pd_seen as later
+	perform pg_temp.pd_holds((select string_agg(format('%s %s', seen.thread, to_char(seen.at, 'DD HH24:MI')), ', ') from pg_temp.pd_seen as seen where seen.why like '%It stands until somebody has answered.' and exists (select 1 from pg_temp.pd_seen as later
 		where later.thread = seen.thread and later.now = 'working' and later.at > seen.at and not exists (select 1 from pg_temp.pd_log as log where log.at between seen.at - interval '10 minutes' and later.at
 			and (log.what in ('looked at', 'answered', 'a new goal', 'landed', 'live'))))), 'and who waits for a yes stands until somebody has answered');
 	v_night := pg_temp.pd_at(2, '00:00');
