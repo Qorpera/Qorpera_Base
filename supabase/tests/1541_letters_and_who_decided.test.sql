@@ -165,7 +165,7 @@ begin
 	select string_agg(entry.says, '|') into v_talk from public.qorpera_thread_entries as entry where entry.thread_id = (pg_temp.tr_thread()).id and entry.from_kind = 'member' and entry.wakes;
 	perform pg_temp.base_assert(v_talk like 'I changed your letter to new@example.com and am sending it myself. Do not send yours.%We come on Thursday.%' and v_talk not like '%went out%', '7: the agent is told what went out instead: ' || coalesce(v_talk, 'nothing'));
 	v := pg_temp.lw_letters(format('p_thread_id => %L', (pg_temp.tr_thread()).id));
-	perform pg_temp.base_assert(exists (select 1 from jsonb_array_elements(v -> 'letters') as letter(value) where letter.value ->> 'letterId' = v_sent ->> 'mailId' and letter.value #>> '{why,kind}' = 'corrected' and letter.value #>> '{why,by}' is not null and letter.value ->> 'threadId' = (pg_temp.tr_thread()).id::text),
+	perform pg_temp.base_assert(exists (select 1 from jsonb_array_elements(v -> 'letters') as letter(value) where letter.value ->> 'letterId' = v_sent ->> 'mailId' and letter.value #>> '{why,kind}' = 'corrected' and letter.value #>> '{why,by}' is not null and letter.value ->> 'by' = letter.value #>> '{why,by}' and letter.value ->> 'threadId' = (pg_temp.tr_thread()).id::text),
 		'7: and it stands among the letters of that agent, as corrected by her: ' || v::text);
 	perform pg_temp.base_assert((select input.body #>> '{answer,note}' like 'I changed your letter to new@example.com and am sending it myself. Do not send yours.%We come on Thursday.%' and input.body #>> '{answer,answer}' = 'deny' from public.qorpera_session_inputs as input where input.client_input_id = v_send),
 		'7: the answer on the card carries the same words, for an agent that has no thread');

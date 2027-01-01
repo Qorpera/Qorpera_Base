@@ -151,7 +151,7 @@ begin
 	), letter as (
 		select mail.created_at as at, jsonb_build_object('letterId', mail.id, 'state', case mail.status when 'sent' then 'sent' when 'failed' then 'failed' when 'cancelled' then 'failed' else 'sending' end,
 			'at', public.qorpera_thread_time(case when mail.status = 'sent' then coalesce(mail.settled_at, mail.created_at) else mail.created_at end), 'to', to_jsonb(mail.recipients_to), 'cc', to_jsonb(mail.recipients_cc),
-			'bcc', '[]'::jsonb, 'subject', mail.subject, 'text', mail.body, 'cut', false, 'by', coalesce(writer.name, public.qorpera_company_member_name(mail.profile_id, mail.member_user_id), mail.from_name), 'threadId', writer.id,
+			'bcc', '[]'::jsonb, 'subject', mail.subject, 'text', mail.body, 'cut', false, 'by', coalesce(public.qorpera_company_member_name(mail.profile_id, mail.member_user_id), writer.name, mail.from_name), 'threadId', writer.id,
 			'why', public.qorpera_letter_why(whole.itself), 'answersTo', public.qorpera_letter_received(mail.profile_id, coalesce(mail.in_reply_to_delivery_id::text, (select public.qorpera_letter_call(review) ->> 'inReplyTo' from public.qorpera_action_reviews as review where review.id = mail.review_id))),
 			'mayCorrect', false, 'mayRetry', coalesce(mail.retry, false),
 			'answers', public.qorpera_letter_answers(whole.itself), 'answerIn', null) as told

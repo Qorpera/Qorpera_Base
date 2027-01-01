@@ -120,6 +120,7 @@
 .letter[open] summary::after { transform: rotate(90deg); }
 .letter.is-waits summary > small { color: #8a5a00; }
 .letter.is-failed summary > small { color: var(--danger); }
+:root:not([data-theme="dark"]) .letter.is-failed summary > small { color: #b33a2f; }
 :root[data-theme="dark"] .letter.is-waits summary > small { color: #f0b93a; }
 .letter-body { display: grid; gap: 9px; justify-items: start; padding: 2px 0 14px; }
 .letter-text { max-width: 62ch; white-space: pre-wrap; font-size: 13.5px; line-height: 20px; overflow-wrap: anywhere; }
