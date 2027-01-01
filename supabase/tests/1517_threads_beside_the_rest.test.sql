@@ -330,11 +330,9 @@ do $$
 begin
 	perform pg_temp.tr_pass();
 	perform pg_temp.base_assert((pg_temp.tr_thread()).due is null, '8: the same login changes nothing');
-	set local session_replication_role = replica;
-	update public.qorpera_claude_logins set sign_in_session_id = extensions.gen_random_uuid() where id = pg_temp.cis('login')::uuid;
-	set local session_replication_role = origin;
+	perform pg_temp.cis_member(pg_temp.cis_dana(), format('select to_jsonb(public.qorpera_sign_out_claude_login(%L))', (pg_temp.tr_thread()).not_begun_login));
 	perform pg_temp.tr_pass();
-	perform pg_temp.base_assert((pg_temp.tr_thread()).due = 'words' and (pg_temp.tr_thread()).not_begun = 0, '8: who has signed in again is not kept waiting: ' || to_jsonb(pg_temp.tr_thread())::text);
+	perform pg_temp.base_assert((pg_temp.tr_thread()).not_begun = 0 and (pg_temp.tr_thread()).rests_until is null, '8: one that was taken away does: ' || to_jsonb(pg_temp.tr_thread())::text);
 end $$;
 rollback to savepoint bt_hours;
 do $$
@@ -345,7 +343,42 @@ begin
 	perform pg_temp.base_assert(pg_temp.tr_calls(v_binding, 'qorpera_thread_turn') -> 'words' @> '[{"says":"What did you see?"}]', '8: the word is not lost');
 	perform pg_temp.tr_over(v_binding);
 	perform pg_temp.tr_pass();
-	perform pg_temp.base_assert((pg_temp.tr_thread()).not_begun = 0 and (pg_temp.tr_thread()).due is null and (public.qorpera_thread_now(pg_temp.tr_thread())).now = 'back', '8: and a round that began ends it: ' || to_jsonb(pg_temp.tr_thread())::text);
+	perform pg_temp.base_assert((pg_temp.tr_thread()).not_begun = 0 and (pg_temp.tr_thread()).fault_told_at is null and (pg_temp.tr_thread()).due is null and (public.qorpera_thread_now(pg_temp.tr_thread())).now = 'back', '8: and a round that began ends it: ' || to_jsonb(pg_temp.tr_thread())::text);
+end $$;
+rollback to savepoint bt_never;
+
+do $$
+declare v_logins uuid[]; v_paid uuid;
+begin
+	perform pg_temp.cis_keep('two', pg_temp.cis_sign_in(pg_temp.cis_dana(), 'dana-two@example.test')::text);
+	perform pg_temp.cis_member(pg_temp.cis_dana(), format('select public.qorpera_set_plan_share(%L, %L, 100)', pg_temp.clp_company(), pg_temp.cis('two')));
+	update public.qorpera_fill_places_companies set all_plans = true;
+	insert into public.qorpera_plan_rooms(share_id, hour, places, target, why, resets_at, reckoned_at) select id, date_trunc('hour', clock_timestamp()), 2, 2, 'ready', clock_timestamp() + interval '2 days', clock_timestamp()
+	from public.qorpera_plan_shares where login_id = pg_temp.cis('two')::uuid
+	on conflict (share_id, hour) do update set places = excluded.places, target = excluded.target, why = excluded.why, resets_at = excluded.resets_at;
+	perform pg_temp.tr_pass();
+	select logins into v_logins from public.qorpera_filled_company(pg_temp.clp_company(), clock_timestamp());
+	perform pg_temp.base_assert(cardinality(v_logins) = 2, '8: two plans pay: ' || v_logins::text);
+	perform pg_temp.bt_taken_back();
+	perform pg_temp.bt_never();
+	v_paid := (pg_temp.tr_thread()).not_begun_login;
+	perform pg_temp.base_assert(v_paid = any (v_logins), '8: the login it failed on is noted: ' || coalesce(v_paid::text, 'none'));
+	update public.qorpera_plan_rooms set hour = hour - interval '7 hours' where share_id in (select id from public.qorpera_plan_shares where login_id = v_paid);
+	select logins into v_logins from public.qorpera_filled_company(pg_temp.clp_company(), clock_timestamp());
+	perform pg_temp.tr_pass();
+	perform pg_temp.base_assert(not v_paid = any (v_logins) and cardinality(v_logins) = 1 and (pg_temp.tr_thread()).not_begun = 1 and (pg_temp.tr_thread()).due is null,
+		'8: a plan that drops out for a while begins no new count: ' || v_logins::text || to_jsonb(pg_temp.tr_thread())::text);
+	perform pg_temp.cis_keep('three', pg_temp.cis_sign_in(pg_temp.cis_dana(), 'dana-three@example.test')::text);
+	set local session_replication_role = replica;
+	update public.qorpera_claude_logins set created_at = clock_timestamp() where id = pg_temp.cis('three')::uuid;
+	set local session_replication_role = origin;
+	perform pg_temp.cis_member(pg_temp.cis_dana(), format('select public.qorpera_set_plan_share(%L, %L, 100)', pg_temp.clp_company(), pg_temp.cis('three')));
+	insert into public.qorpera_plan_rooms(share_id, hour, places, target, why, resets_at, reckoned_at) select id, date_trunc('hour', clock_timestamp()), 2, 2, 'ready', clock_timestamp() + interval '3 days', clock_timestamp()
+	from public.qorpera_plan_shares where login_id = pg_temp.cis('three')::uuid
+	on conflict (share_id, hour) do update set places = excluded.places, target = excluded.target, why = excluded.why, resets_at = excluded.resets_at;
+	perform pg_temp.tr_pass();
+	perform pg_temp.tr_pass();
+	perform pg_temp.base_assert((pg_temp.tr_thread()).due = 'words', '8: one that somebody signed in since does: ' || to_jsonb(pg_temp.tr_thread())::text);
 end $$;
 rollback to savepoint bt_never;
 
@@ -375,9 +408,10 @@ begin
 	perform pg_temp.tr_calls(v_binding, 'qorpera_thread_turn');
 	perform pg_temp.tr_hands(v_binding, 'shop', '2', 'The website shows one thing.');
 	perform pg_temp.tr_calls(v_binding, 'qorpera_thread_leaves', '{"p_heard_to":0,"p_leaves":{"conversationId":null,"resumed":false,"left":"It never began.","sign":null,"called":null,"calledWhy":null,"stopped":false,"saved":false,"began":false}}');
+	update public.qorpera_threads set fault_told_at = clock_timestamp();
 	perform pg_temp.tr_breaks(v_binding);
 	perform pg_temp.tr_pass();
-	perform pg_temp.base_assert((pg_temp.tr_round()).began and (pg_temp.tr_round()).ended_as = 'failed' and (pg_temp.tr_thread()).failed = 1 and (pg_temp.tr_thread()).not_begun = 0,
+	perform pg_temp.base_assert((pg_temp.tr_thread()).fault_told_at is null and (pg_temp.tr_round()).began and (pg_temp.tr_round()).ended_as = 'failed' and (pg_temp.tr_thread()).failed = 1 and (pg_temp.tr_thread()).not_begun = 0,
 		'9: a round that handed something in had begun, whatever it says: ' || to_jsonb(pg_temp.tr_round())::text);
 end $$;
 rollback to savepoint tr_ready;
