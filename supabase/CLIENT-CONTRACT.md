@@ -2806,7 +2806,7 @@ member may delete it. A company whose routines stand still cannot write its own 
 Five calls for signed-in members of the company; the shapes are `ThreadsPage`, `ThreadPage`, `ThreadSummary` and `ThreadEntry` in
 `packages/contracts/src/threads.ts`. Off where the company has no `threads_from`: `on` is false and nothing can be started.
 
-- `qorpera_read_threads(p_profile_id)`, `qorpera_read_thread(p_thread_id, …)`: everybody who may read the company. `needsYou` counts for the calling member:
+- `qorpera_read_threads(p_profile_id)`, `qorpera_read_thread(p_thread_id, p_before, p_limit)`: everybody who may read the company. `needsYou` counts for the calling member:
   work that waits for a yes for those who may give one, an open question only for the payer. `nowWhy` is null only when the thread is at work or next in line.
 - `qorpera_start_thread(p_profile_id, p_client_id, p_goal, p_name)`: only the member whose Claude plan pays for the company's own work.
 - `qorpera_write_in_thread(p_thread_id, p_client_id, p_says, p_answers, p_hand_in_id)`: only the payer. The same `p_client_id` again answers the same.

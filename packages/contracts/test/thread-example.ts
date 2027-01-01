@@ -75,6 +75,7 @@ const turn: ThreadTurn = {
 	round: { number: 4, reason: "sent_back" },
 	left: null,
 	resumes: conversation,
+	resumesFrom: 3,
 	memoryKey: "0123456789abcdef".repeat(4),
 	notesPath: `/company/code/example/desk/worktrees/${worker}/NOTES.md`,
 	things: [
@@ -135,7 +136,7 @@ const turn: ThreadTurn = {
 	],
 	toProve: "1. Somebody can book without calling.",
 	letters: [{ at: at(0), mailbox: "hello@example.invalid", from: "kim@example.invalid", subject: "Flat tyre" }],
-	sentLetters: [{ at: at(0), to: ["kim@example.invalid"], subject: "Your brakes have come" }],
+	sentLetters: [{ at: at(1), to: ["kim@example.invalid"], subject: "A time on Wednesday" }],
 	mailboxes: ["hello@example.invalid"],
 	company: null,
 };
@@ -273,6 +274,7 @@ export const threadExample = {
 			p_leaves: {
 				conversationId: conversation,
 				resumed: true,
+				saved: true,
 				left: "One can book from the front page and in the app, on a phone too.",
 				sign: null,
 				called: null,

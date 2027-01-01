@@ -102,6 +102,7 @@ describe("a round of a thread", () => {
 			called: null,
 			calledWhy: null,
 			stopped: false,
+			saved: true,
 			heardTo: 14,
 		});
 		expect(f.coding.submission).toEqual({
@@ -170,6 +171,29 @@ describe("the secrets of its things", () => {
 		const f = await threadTurnFixture({ context: { threadSecrets } });
 		expect(String((await f.run()).error)).toContain("CODING_TURN_CONTEXT_INVALID");
 		expect(f.claudes).toHaveLength(0);
+	});
+});
+
+describe("what it says of its memory", () => {
+	it("is where the last one was saved, and whether this one held", async () => {
+		for (const keeps of [true, false]) {
+			const f = await threadTurnFixture({
+				claude: [
+					async (claude) => {
+						claude.keeps = keeps;
+						return "Done.";
+					},
+				],
+			});
+			await f.run();
+			const { round, resumes, resumesFrom } = f.claudes[0]!.options.thread;
+			expect({ round, resumes, resumesFrom }).toEqual({
+				round: exampleTurn.round.number,
+				resumes: exampleTurn.resumes,
+				resumesFrom: exampleTurn.resumesFrom,
+			});
+			expect(f.database.left).toMatchObject({ saved: keeps, left: "Done." });
+		}
 	});
 });
 
@@ -399,7 +423,7 @@ describe("a round that does not end by itself", () => {
 		const { error, left } = await f.run();
 		expect(error).toBeUndefined();
 		expect(Date.now() - stoppedAt).toBeLessThan(stopMs);
-		expect(f.database.left).toMatchObject({ stopped: true, left: "I begin." });
+		expect(f.database.left).toMatchObject({ stopped: true, left: "I begin.", saved: false });
 		expect(f.coding.submission).toMatchObject({ kind: "finish" });
 		expect(f.claudes[0]?.closed).toBe(true);
 		expect(left).toEqual([]);

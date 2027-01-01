@@ -49,6 +49,7 @@ export class StandInClaude {
 	saved = 0;
 	closed = false;
 	hangs = false;
+	keeps = true;
 	losesNext = false;
 	readonly #lines: string[] = [];
 	#more: () => void = () => undefined;
@@ -78,6 +79,7 @@ export class StandInClaude {
 			return this.#lines.shift();
 		};
 		const resumed = this.resumed;
+		const savedAtClose = (): boolean => this.closed && this.keeps && !this.hangs;
 		return {
 			lines: (async function* () {
 				for (let line = await next(); line !== undefined; line = await next()) yield line;
@@ -91,6 +93,9 @@ export class StandInClaude {
 			},
 			talk: {
 				resumed,
+				get saved() {
+					return savedAtClose();
+				},
 				say: (words) =>
 					new Promise<void>((resolve, reject) => {
 						if (this.#shut || this.#over) return reject(new Error("THREAD_BOX_CLOSED"));

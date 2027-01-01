@@ -374,9 +374,10 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 					prompt,
 					memberWords,
 					isSubmitted: () => submitted,
-					leave: async ({ left, conversationId, heardTo, stopped }, resumed) => {
+					leave: async ({ left, conversationId, heardTo, stopped }, { resumed, saved }) => {
 						await codingTurnRead(
-							(checked) => calls.leaves(heardTo, { conversationId, resumed, left, ...goal, stopped }, checked),
+							(checked) =>
+								calls.leaves(heardTo, { conversationId, resumed, left, ...goal, stopped, saved }, checked),
 							turnSignal,
 						);
 						await submit(left, turnSignal);
@@ -441,7 +442,7 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 		readonly memoryKey: string;
 		readonly memberWords: ThreadWord[];
 		readonly isSubmitted: () => boolean;
-		readonly leave: (ran: ThreadRan, resumed: boolean) => Promise<void>;
+		readonly leave: (ran: ThreadRan, memory: { readonly resumed: boolean; readonly saved: boolean }) => Promise<void>;
 	}): Promise<{ model?: string; sessionId?: string }> {
 		const { context, turn, calls, turnSignal, claude, scope } = input;
 		const host = this.#host;
@@ -528,7 +529,9 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 				signal: turnSignal,
 				attachReviewer: (made) => input.reviewer.attach(made),
 				thread: {
+					round: turn.round.number,
 					resumes: turn.resumes,
+					resumesFrom: turn.resumesFrom,
 					whenForgotten: input.whenForgotten,
 					memoryKey: input.memoryKey,
 					store: host.memory({ channel: memoryChannel, sessionId: scope.requestId, machineId: scope.vmId }),
@@ -573,10 +576,9 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 			for (let attempt = 0; attempt < (ran.stopped ? 1 : FINISH_TRIES); attempt += 1)
 				if (await within(ran.stopped ? stopStepMs : LAST_LINES_MS, turnSignal, (checked) => talk.flush(checked)))
 					break;
-			const { resumed } = held;
 			const closing = box;
-			await within(ran.stopped ? stopStepMs : leavingMs, turnSignal, () => closing.close());
-			await input.leave(ran, resumed);
+			const closed = await within(ran.stopped ? stopStepMs : leavingMs, turnSignal, () => closing.close());
+			await input.leave(ran, { resumed: held.resumed, saved: closed && held.saved });
 			return { model: ran.model, sessionId: ran.conversationId };
 		} finally {
 			ending.abort();

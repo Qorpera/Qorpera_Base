@@ -81,7 +81,8 @@ const words = (value: unknown, label: string): ThreadWord[] =>
 
 function parseLeaves(value: unknown): ThreadLeaves {
 	const left = parseRecord(value, "turn.left");
-	if (typeof left.resumed !== "boolean" || typeof left.stopped !== "boolean") throw new WireValueError("turn.left");
+	if (typeof left.resumed !== "boolean" || typeof left.stopped !== "boolean" || typeof left.saved !== "boolean")
+		throw new WireValueError("turn.left");
 	return {
 		conversationId: maybe(left.conversationId, "turn.left.conversationId", 128),
 		resumed: left.resumed,
@@ -90,6 +91,7 @@ function parseLeaves(value: unknown): ThreadLeaves {
 		called: left.called === null ? null : oneOf(left.called, THREAD_GOAL_CALLS, "turn.left.called"),
 		calledWhy: maybe(left.calledWhy, "turn.left.calledWhy", THREAD_LIMITS.calledWhyChars),
 		stopped: left.stopped,
+		saved: left.saved,
 	};
 }
 
@@ -119,6 +121,7 @@ export function parseThreadTurn(
 		round: { number: wake.round, reason: oneOf(round.reason, THREAD_ROUND_REASONS, "turn.round.reason") },
 		left: turn.left === null ? null : parseLeaves(turn.left),
 		resumes: maybe(turn.resumes, "turn.resumes", 128),
+		resumesFrom: turn.resumesFrom === null ? null : count(turn.resumesFrom, "turn.resumesFrom"),
 		notesPath: text(turn.notesPath, "turn.notesPath", 1_000),
 		things: list(turn.things, "turn.things", 64).map((item, at) => {
 			const label = `turn.things[${at}]`;
