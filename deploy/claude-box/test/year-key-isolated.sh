@@ -48,9 +48,9 @@ mount --bind "$R/ns/resolv.conf" "$(readlink -f /etc/resolv.conf)"
 python3 "$HERE/check-dns.py" $ADDRESS &
 DNS=$!
 trap 'kill $DNS $STUB 2>/dev/null || true' EXIT
-for pass in sign-in usage; do
+for pass in sign-in usage refused; do
 	KEY="sk-ant-oat01-YKCAN""ARY${pass//-/}x$(head -c 40 /dev/urandom | od -An -tx1 | tr -d ' \n')"
-	printf '{"key": "%s"}' "$KEY" >"$R/ns/scenario.json"
+	printf '{"key": "%s"%s}' "$KEY" "$([[ $pass != refused ]] || echo ', "unauthorized": "Invalid bearer token"')" >"$R/ns/scenario.json"
 	: >"$R/ns/stub.log"
 	STUB_HOST=$ADDRESS python3 "$HERE/year-key-stub.py" 443 "$R/ns/scenario.json" "$R/ns/stub.log" "$R/tls/server.pem" "$R/tls/server.key" &
 	STUB=$!

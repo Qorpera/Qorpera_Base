@@ -69,6 +69,7 @@ begin
 	foreach v_role in array array['anon', 'authenticated', 'service_role', 'qorpera_secret_broker'] loop
 		foreach v_name in array array['public.qorpera_claude_year_keys_enabled()', 'public.qorpera_note_claude_year_key_refused(uuid,timestamptz)',
 			'public.qorpera_claude_week(jsonb)', 'public.qorpera_claude_year_key_heard()', 'public.qorpera_claude_year_key_over()',
+			'public.qorpera_plan_reading_serves(public.qorpera_plan_shares,timestamptz)',
 			'public.qorpera_tell_claude_year_keys()'] loop
 			perform pg_temp.base_assert(not has_function_privilege(v_role, v_name, 'execute'), v_role || ' calls ' || v_name);
 		end loop;
@@ -183,12 +184,16 @@ begin
 		begin
 			perform public.qorpera_record_claude_run_usage(v_binding, pg_temp.yk_week(v_case.used, v_case.reset));
 			v := pg_temp.yk_listed(v_login);
-			perform pg_temp.base_assert((v ->> 'otherAccount')::boolean = v_case.other, v_case.name || ': ' || v::text);
+			perform pg_temp.base_assert((v ->> 'otherAccount')::boolean = v_case.other and v ->> 'providerAccountEmail'
+				is not distinct from case when not v_case.other then 'first@example.test' end,
+				v_case.name || ', and the name stays only on a key that fits it: ' || v::text);
 			if v_case.other then
 				perform public.qorpera_record_claude_run_usage(v_binding, pg_temp.yk_week(v_case.used + 1, v_case.reset));
 				perform pg_temp.base_assert((pg_temp.yk_listed(v_login) ->> 'otherAccount')::boolean, v_case.name || ' still shows after the next reading');
 				update public.qorpera_claude_logins set other_account_at = other_account_at - interval '8 days' where id = v_login;
-				perform pg_temp.base_assert(not (pg_temp.yk_listed(v_login) ->> 'otherAccount')::boolean, 'and is gone after a week');
+				v := pg_temp.yk_listed(v_login);
+				perform pg_temp.base_assert(not (v ->> 'otherAccount')::boolean and v ->> 'providerAccountEmail' is null,
+					'and is gone after a week, but the old name does not come back: ' || v::text);
 			end if;
 			raise exception 'undo' using errcode = 'YK001';
 		exception when sqlstate 'YK001' then null;
@@ -233,6 +238,24 @@ begin
 	perform pg_temp.base_assert((pg_temp.lim_login(v_other)).status = 'active', 'and only that login does');
 	perform public.qorpera_note_claude_year_key_refused(v_other, clock_timestamp());
 	perform pg_temp.base_assert((pg_temp.lim_login(v_other)).refused_at is null, 'a login that is renewed keeps its own rule');
+end $$;
+rollback to savepoint yk_year;
+
+do $$
+declare v_login uuid := pg_temp.lim('year')::uuid; v_one uuid := pg_temp.yk_session(repeat('d', 64)); v_two uuid; v_first uuid; v_last uuid;
+begin
+	perform pg_temp.base_assert(pg_temp.yk_ask(v_one, v_login) ->> 'loginId' = v_one::text, 'one tab asks for a key');
+	v_two := pg_temp.yk_session(repeat('e', 64));
+	perform pg_temp.base_assert(pg_temp.yk_ask(v_two, v_login) ->> 'loginId' = v_two::text, 'another tab too, on the same card');
+	v_first := pg_temp.yk_complete(v_two, repeat('e', 64));
+	-- WHY: a second sign-in in one company ends the first, but in two companies of one member both go on.
+	update public.qorpera_native_provider_login_sessions set status = 'pending' where id = v_one;
+	v_last := pg_temp.yk_complete(v_one, repeat('d', 64));
+	perform pg_temp.base_assert((pg_temp.lim_login(v_login)).replaced_by = v_first and (pg_temp.lim_login(v_first)).replaced_by = v_last
+		and (pg_temp.lim_login(v_first)).encrypted_envelope is null and (pg_temp.lim_login(v_last)).provider_account_email = 'first@example.test'
+		and pg_temp.lim_pays(pg_temp.lim_run(pg_temp.lim('bob')::jsonb)) = v_last
+		and (select share_percent = 60 from public.qorpera_plan_shares where login_id = v_last),
+		'the later key takes the place of the earlier one, and no second login is left: ' || (to_jsonb(pg_temp.lim_login(v_last)) - 'encrypted_envelope')::text);
 end $$;
 rollback to savepoint yk_year;
 

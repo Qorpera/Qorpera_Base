@@ -37,6 +37,8 @@ export interface ClaudeLoginRead {
 	readonly resets: ClaudeLoginResets | null;
 }
 
+export type ClaudeYearKeyUsage = ClaudeLoginUsage | "refused" | null;
+
 export interface ClaudeLoginReads {
 	readClaudeLogin(
 		request: { readonly credentials: string; readonly usage: boolean; readonly resets: boolean },
@@ -46,7 +48,7 @@ export interface ClaudeLoginReads {
 		request: { readonly credentials: string; readonly kind: ClaudeResetKind },
 		signal: AbortSignal,
 	): Promise<ClaudeResetOutcome>;
-	readClaudeYearKeyUsage?(yearKey: string, signal: AbortSignal): Promise<ClaudeLoginUsage | null>;
+	readClaudeYearKeyUsage?(yearKey: string, signal: AbortSignal): Promise<ClaudeYearKeyUsage>;
 }
 
 export interface ClaudeYearKeySignIn {
@@ -242,7 +244,7 @@ export class ClaudeLoginReader implements ClaudeLoginReads, ClaudeLoginRenewalCo
 
 	// WHY: a year key may not read the plan's usage, only work, and every answer to work names the plan's limits. So the
 	// pinned official Claude Code says one word on the member's own plan; no API key is ever involved.
-	async readClaudeYearKeyUsage(yearKey: string, signal: AbortSignal): Promise<ClaudeLoginUsage | null> {
+	async readClaudeYearKeyUsage(yearKey: string, signal: AbortSignal): Promise<ClaudeYearKeyUsage> {
 		if (!isClaudeYearKey(yearKey)) throw new Error("Claude year key is invalid");
 		const root = await mkdtemp(join(this.#temporaryRoot, "qorpera-claude-read-"));
 		try {
@@ -256,14 +258,17 @@ export class ClaudeLoginReader implements ClaudeLoginReads, ClaudeLoginRenewalCo
 						run.child.stdin.end("ok");
 						run.child.stderr.resume();
 						run.child.stdout.setEncoding("utf8");
-						let usage: ClaudeLoginUsage | null = null;
+						let usage: ClaudeYearKeyUsage = null;
 						let total = 0;
 						for await (const line of createInterface({ input: run.child.stdout })) {
 							total += line.length;
 							if (total > MAX_OUTPUT_CHARACTERS) throw new Error("Claude Code said too much");
-							const event = tryParseJson(line) as { type?: unknown; rate_limit_info?: unknown } | undefined;
+							const event = tryParseJson(line) as
+								| { type?: unknown; rate_limit_info?: unknown; api_error_status?: unknown }
+								| undefined;
 							if (event?.type === "rate_limit_event")
 								usage = claudeUsageFromRateLimitInfo(event.rate_limit_info) ?? usage;
+							else if (event?.type === "result" && event.api_error_status === 401) usage = "refused";
 						}
 						deadline.throwIfAborted();
 						return usage;

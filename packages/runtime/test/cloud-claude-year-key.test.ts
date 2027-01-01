@@ -330,7 +330,7 @@ it("carries the kind of sign-in over the helper's socket, and reads a plan by ke
 		observedAt: "2027-01-01T11:00:00.000Z",
 		windows: [{ id: "seven_day" as const, label: "Weekly", usedPercent: 28 }],
 	};
-	const readClaudeYearKeyUsage = vi.fn(async (): Promise<typeof usage | null> => usage);
+	const readClaudeYearKeyUsage = vi.fn(async (): Promise<typeof usage | "refused" | null> => usage);
 	const service = new ModelLoginHelperService({
 		socketPath: join(root, "helper.sock"),
 		token,
@@ -362,6 +362,8 @@ it("carries the kind of sign-in over the helper's socket, and reads a plan by ke
 	expect(readClaudeYearKeyUsage).toHaveBeenCalledTimes(1);
 	readClaudeYearKeyUsage.mockRejectedValueOnce(new Error(KEY));
 	expect(await vault.readClaudeYearKeyUsage(KEY, signal())).toBeNull();
+	readClaudeYearKeyUsage.mockResolvedValueOnce("refused");
+	expect(await vault.readClaudeYearKeyUsage(KEY, signal())).toBe("refused");
 });
 
 describe.skipIf(process.platform !== "linux")("reading a plan by one small message", () => {
@@ -393,14 +395,22 @@ describe.skipIf(process.platform !== "linux")("reading a plan by one small messa
 		expect(await readdir(made.temporaryRoot)).toEqual([]);
 	});
 
-	it("says when the week is used up, and nothing when Claude refuses the key", async () => {
+	it("says when the week is used up, and tells a key Claude refuses from no reading", async () => {
 		const full = await reader({ FAKE_ANSWER: limit("rejected", 1) });
 		expect(await full.reader.readClaudeYearKeyUsage(KEY, signal())).toMatchObject({
 			limitResetAt: new Date(RESETS_AT * 1000).toISOString(),
 			windows: [{ usedPercent: 100 }],
 		});
 		const refused = await reader({ FAKE_ANSWER: '{"type":"result","is_error":true,"api_error_status":401}\n' });
-		expect(await refused.reader.readClaudeYearKeyUsage(KEY, signal())).toBeNull();
+		expect(await refused.reader.readClaudeYearKeyUsage(KEY, signal())).toBe("refused");
+		for (const answer of [
+			"",
+			'{"type":"result","is_error":true,"api_error_status":529}\n',
+			'{"type":"result","is_error":true,"api_error_status":403}\n',
+		]) {
+			const silent = await reader({ FAKE_ANSWER: answer });
+			expect(await silent.reader.readClaudeYearKeyUsage(KEY, signal())).toBeNull();
+		}
 		await expect(refused.reader.readClaudeYearKeyUsage("sk-ant-api03-x", signal())).rejects.toThrow();
 	});
 });
@@ -612,7 +622,7 @@ describe("the vault and a year key", () => {
 		const reads = {
 			readClaudeLogin: vi.fn(),
 			useClaudeReset: vi.fn(),
-			readClaudeYearKeyUsage: vi.fn(async (): Promise<typeof usage | null> => usage),
+			readClaudeYearKeyUsage: vi.fn(async (): Promise<typeof usage | "refused" | null> => usage),
 		};
 		const plan = new CloudModelLoginUsage({ authority, keyring: keys, claude: reads });
 		expect(await plan.readPlan(signal(), companyId)).toBe("read");
@@ -624,6 +634,12 @@ describe("the vault and a year key", () => {
 		reads.readClaudeYearKeyUsage.mockResolvedValueOnce(null);
 		await plan.readPlan(signal(), companyId);
 		expect(recordClaudeLoginRead).toHaveBeenCalledTimes(1);
+		reads.readClaudeYearKeyUsage.mockResolvedValueOnce("refused");
+		await plan.readPlan(signal(), companyId);
+		expect(recordClaudeLoginRead).toHaveBeenLastCalledWith(
+			expect.objectContaining({ usage: null, resets: null, reset: { outcome: "refused" } }),
+			expect.any(AbortSignal),
+		);
 
 		Object.assign(read, { usage: false, resets: false, reset: "full", resetState: "asked" });
 		await plan.readPlan(signal(), companyId);

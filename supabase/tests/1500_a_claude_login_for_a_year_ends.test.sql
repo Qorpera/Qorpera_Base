@@ -63,36 +63,120 @@ begin
 end $$;
 rollback to savepoint yk_end;
 
+create function pg_temp.yk_call(p_name text, p_rest text) returns jsonb language sql as $$
+	select pg_temp.lim_broker(format('select to_jsonb(public.%I(''12680000-0000-4000-8000-000000000040'', repeat(''c'', 64), %s))', p_name, p_rest))
+$$;
+create function pg_temp.yk_asks(p_expected boolean, p_step text) returns uuid language plpgsql as $$
+declare v jsonb; v_capability text := encode(extensions.gen_random_bytes(32), 'hex');
+begin
+	delete from public.qorpera_native_account_refresh_requests where plan_reading;
+	update public.qorpera_plan_readings set last_read_at = clock_timestamp() - interval '56 minutes',
+		read_at = clock_timestamp() - interval '56 minutes' where login_id = pg_temp.lim('year')::uuid;
+	v := pg_temp.yk_call('qorpera_begin_plan_reading', quote_literal(v_capability));
+	perform pg_temp.base_assert((v -> 'request' <> 'null') = p_expected, p_step || ': ' || v::text);
+	perform pg_temp.lim_keep('capability', v_capability);
+	return (v #>> '{request,request_id}')::uuid;
+end $$;
+create function pg_temp.yk_told(p_request uuid, p_usage jsonb, p_reset jsonb default null) returns void language plpgsql as $$
+declare v jsonb := pg_temp.yk_call('qorpera_record_claude_login_read', format('%L, %L, %L, null, %L', p_request, pg_temp.lim('capability'), p_usage, p_reset));
+begin
+	perform pg_temp.base_assert(v ->> 'requestId' = p_request::text, 'what the message said is taken: ' || v::text);
+	perform pg_temp.yk_call('qorpera_complete_model_login_account_refresh', format('%L, %L', p_request, pg_temp.lim('capability')));
+end $$;
+create function pg_temp.yk_looked(p_ago interval) returns void language sql as $$
+	update public.qorpera_surface_automations set last_run_at = clock_timestamp() - p_ago, next_run_at = clock_timestamp() + interval '20 hours',
+		status = 'idle', enabled = true where profile_id = pg_temp.clp_company() and key = 'cofounder-pulse'
+$$;
+
 do $$
-declare v_login uuid := pg_temp.lim('year')::uuid; v_capability text := repeat('7', 64); v_request uuid; v jsonb; v_before timestamptz;
+declare v_binding uuid := (select sponsor_binding_id from public.qorpera_execution_runs where id = pg_temp.lim_run(pg_temp.lim('bob')::jsonb));
+begin
+	perform pg_temp.lim_ready(pg_temp.lim_run(pg_temp.lim('bob')::jsonb));
+	perform pg_temp.base_claims('service_role');
+	perform public.qorpera_service_bootstrap_company_surfaces(pg_temp.clp_company(), pg_temp.clp_owner());
+	update public.qorpera_surface_automations set owner_user_id = pg_temp.clp_owner(), claude_binding_id = v_binding
+	where profile_id = pg_temp.clp_company() and key = 'cofounder-pulse';
+	perform pg_temp.base_assert(public.qorpera_binding_plan(v_binding) = pg_temp.lim('year')::uuid, 'the Co-Founder''s check-in is on the key');
+	perform pg_temp.yk_looked('3 hours');
+end $$;
+savepoint yk_read;
+
+do $$
+declare v_login uuid := pg_temp.lim('year')::uuid; v_request uuid; v jsonb; v_session uuid;
 	v_reset timestamptz := ((pg_temp.lim_login(v_login)).usage #>> '{windows,0,resetAt}')::timestamptz;
 begin
-	v := pg_temp.lim_broker(format('select public.qorpera_begin_plan_reading(''12680000-0000-4000-8000-000000000040'', repeat(''c'', 64), %L)', v_capability));
-	perform pg_temp.base_assert(v -> 'request' = 'null', 'a run told the plan''s use within the hour, so no message is sent: ' || v::text);
-	update public.qorpera_plan_readings set last_read_at = clock_timestamp() - interval '56 minutes',
-		read_at = clock_timestamp() - interval '56 minutes' where login_id = v_login;
+	perform pg_temp.lim_as(pg_temp.clp_owner(), format('select public.qorpera_begin_claude_login_read(%L, %L, %L, %L, true, null)',
+		pg_temp.clp_company(), v_login, extensions.gen_random_uuid(), repeat('9', 64)));
+	perform pg_temp.yk_asks(false, 'a company that only shows its room sends no message, also when its owner looks');
+	insert into public.qorpera_fill_places_companies(profile_id) values (pg_temp.clp_company());
+	update public.qorpera_plan_readings set last_read_at = clock_timestamp() where login_id = v_login;
+	v := pg_temp.yk_call('qorpera_begin_plan_reading', quote_literal(repeat('7', 64)));
+	perform pg_temp.base_assert(v -> 'request' = 'null', 'a run told the plan''s use within the hour, so none is sent: ' || v::text);
 	update public.qorpera_plan_shares set share_percent = 0 where login_id = v_login;
-	v := pg_temp.lim_broker(format('select public.qorpera_begin_plan_reading(''12680000-0000-4000-8000-000000000040'', repeat(''c'', 64), %L)', v_capability));
-	perform pg_temp.base_assert(v -> 'request' = 'null', 'nor for a plan no company has a share of: ' || v::text);
+	perform pg_temp.yk_asks(false, 'nor for a plan the company has no share of');
 	update public.qorpera_plan_shares set share_percent = 60 where login_id = v_login;
-	v := pg_temp.lim_broker(format('select public.qorpera_begin_plan_reading(''12680000-0000-4000-8000-000000000040'', repeat(''c'', 64), %L)', v_capability));
-	v_request := (v #>> '{request,request_id}')::uuid;
-	perform pg_temp.base_assert(v_request is not null, 'an hour without a word, and the vault is given a reading: ' || v::text);
-	v := pg_temp.lim_broker(format('select public.qorpera_describe_claude_login_read(''12680000-0000-4000-8000-000000000040'', repeat(''c'', 64), %L, %L)',
-		v_request, v_capability));
+
+	v_request := pg_temp.yk_asks(true, 'it fills places and is about to look for new work: the vault is given a reading');
+	v := pg_temp.yk_call('qorpera_describe_claude_login_read', format('%L, %L', v_request, pg_temp.lim('capability')));
 	perform pg_temp.base_assert(v ->> 'claudeLoginId' = v_login::text and v -> 'usage' = 'true' and v -> 'resets' = 'false',
 		'of the key, its use alone: ' || (v - 'encryptedEnvelopeBase64')::text);
-	v := pg_temp.lim_broker(format('select public.qorpera_record_claude_login_read(''12680000-0000-4000-8000-000000000040'', repeat(''c'', 64), %L, %L, %L, null, null)',
-		v_request, v_capability, pg_temp.yk_week(47, v_reset)));
-	perform pg_temp.base_assert(v ->> 'requestId' = v_request::text and (select max(used_percent) = 47 from public.qorpera_plan_readings
-		where login_id = v_login and window_kind = 'week'), 'what the message said is kept: ' || v::text);
-	perform pg_temp.lim_broker(format('select to_jsonb(public.qorpera_complete_model_login_account_refresh(
-		''12680000-0000-4000-8000-000000000040'', repeat(''c'', 64), %L, %L))', v_request, v_capability));
+	perform pg_temp.yk_told(v_request, pg_temp.yk_week(47, v_reset));
+	perform pg_temp.base_assert((select max(used_percent) = 47 from public.qorpera_plan_readings where login_id = v_login and window_kind = 'week'),
+		'what the message said is kept');
 	delete from public.qorpera_plan_rooms;
-	perform pg_temp.lim_broker(format('select public.qorpera_begin_plan_reading(''12680000-0000-4000-8000-000000000040'', repeat(''c'', 64), %L)', repeat('8', 64)));
+	perform pg_temp.yk_call('qorpera_begin_plan_reading', quote_literal(repeat('6', 64)));
 	perform pg_temp.base_assert((select room.plan_used_percent = 47 and room.places is not null from public.qorpera_plan_rooms as room
 		join public.qorpera_plan_shares as share on share.id = room.share_id where share.login_id = v_login), 'and the company''s room is reckoned from it: '
 		|| coalesce((select jsonb_agg(to_jsonb(room)) from public.qorpera_plan_rooms as room), '[]')::text);
+
+	perform pg_temp.yk_looked('2 minutes');
+	perform pg_temp.yk_asks(false, 'at rest: it looked just now and nothing waits');
+	delete from public.qorpera_plan_rooms;
+	perform pg_temp.yk_call('qorpera_begin_plan_reading', quote_literal(repeat('5', 64)));
+	perform pg_temp.base_assert((select room.plan_used_percent = 47 and room.places is not null from public.qorpera_plan_rooms as room),
+		'its room is reckoned all the same, from the last reading');
+	v_session := (public.qorpera_service_start_surface_session(pg_temp.clp_company(), (select id from public.qorpera_surfaces
+		where profile_id = pg_temp.clp_company() and status = 'active' order by slug limit 1), 'Work', 'Work',
+		p_claude_binding_id => (select claude_binding_id from public.qorpera_surface_automations where profile_id = pg_temp.clp_company()
+			and key = 'cofounder-pulse'), p_claude_model => 'claude-opus-5-6', p_claude_effort => 'high') ->> 'sessionId')::uuid;
+	perform pg_temp.yk_asks(true, 'work waits for a place');
+	insert into public.qorpera_company_execution_pauses(profile_id, paused_by_user_id) values (pg_temp.clp_company(), pg_temp.clp_owner());
+	perform pg_temp.yk_asks(false, 'a paused company starts none');
+	delete from public.qorpera_company_execution_pauses;
+	update public.qorpera_surface_sessions set turn_member_initiated = true where id = v_session;
+	perform pg_temp.yk_asks(false, 'what a member starts waits for no place');
+	update public.qorpera_surface_sessions set turn_member_initiated = false where id = v_session;
+	update public.qorpera_surface_automations set enabled = false where profile_id = pg_temp.clp_company() and key = 'cofounder-pulse';
+	perform pg_temp.yk_asks(false, 'nor does a company without its check-in fill places');
+end $$;
+rollback to savepoint yk_read;
+
+do $$
+declare v_login uuid := pg_temp.lim('year')::uuid; v_request uuid; v_since timestamptz;
+	v_reset timestamptz := ((pg_temp.lim_login(v_login)).usage #>> '{windows,0,resetAt}')::timestamptz;
+begin
+	perform public.qorpera_note_claude_year_key_refused(v_login, clock_timestamp());
+	v_since := (pg_temp.lim_login(v_login)).refused_at;
+	v_request := pg_temp.yk_asks(true, 'Claude refused the key and nothing waits: the next answer is asked for');
+	perform pg_temp.yk_told(v_request, null, '{"outcome":"refused"}');
+	perform pg_temp.base_assert((pg_temp.lim_login(v_login)).status = 'active' and (pg_temp.lim_login(v_login)).refused_at = v_since,
+		'a message refused within half an hour is the same refusal');
+	v_request := pg_temp.yk_asks(true, 'an hour later');
+	perform pg_temp.yk_told(v_request, pg_temp.yk_week(41, v_reset, v_since - interval '1 second'));
+	perform pg_temp.base_assert((pg_temp.lim_login(v_login)).refused_at = v_since, 'an answer from before the refusal says nothing of it');
+	v_request := pg_temp.yk_asks(true, 'another hour later');
+	perform pg_temp.yk_told(v_request, pg_temp.yk_week(41, v_reset));
+	perform pg_temp.base_assert((pg_temp.lim_login(v_login)).refused_at is null and (pg_temp.lim_login(v_login)).refused_version is null
+		and pg_temp.yk_listed(v_login) ->> 'status' = 'active', 'a message Claude answers takes the refusal back');
+	perform pg_temp.yk_asks(false, 'and a key that works, with nothing to start, is asked no more');
+
+	perform public.qorpera_note_claude_year_key_refused(v_login, clock_timestamp());
+	update public.qorpera_claude_logins set refused_at = clock_timestamp() - interval '31 minutes' where id = v_login;
+	v_request := pg_temp.yk_asks(true, 'a key that is dead');
+	perform pg_temp.yk_told(v_request, null, '{"outcome":"refused"}');
+	perform pg_temp.base_assert((pg_temp.lim_login(v_login)).status = 'needs_sign_in' and (pg_temp.lim_login(v_login)).encrypted_envelope is null,
+		'a message refused after half an hour asks for a new sign-in, though no work runs');
+	perform pg_temp.yk_asks(false, 'and no more messages are sent');
 end $$;
 rollback to savepoint yk_end;
 

@@ -67,7 +67,7 @@ export interface ModelLoginUsageAuthority {
 			capabilitySha256: string;
 			usage: ClaudeLoginUsage | null;
 			resets: ClaudeLoginResets | null;
-			reset: ClaudeResetOutcome | null;
+			reset: ClaudeResetOutcome | { readonly outcome: "refused" } | null;
 		},
 		signal: AbortSignal,
 	): Promise<unknown>;
@@ -430,7 +430,13 @@ export class CloudModelLoginUsage {
 					await withAbortScopes(
 						[signal],
 						(deadline) =>
-							recordRead.call(this.#authority, { ...request, usage, resets: null, reset: null }, deadline),
+							recordRead.call(
+								this.#authority,
+								usage === "refused"
+									? { ...request, usage: null, resets: null, reset: { outcome: "refused" } }
+									: { ...request, usage, resets: null, reset: null },
+								deadline,
+							),
 						SAVE_DEADLINE_MS,
 					);
 				return;

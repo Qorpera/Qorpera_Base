@@ -12,6 +12,13 @@ comment on table public.qorpera_claude_year_key_settings is
 	'20261001514000: whether a new Claude sign-in makes a key that lasts a year (Claude Code''s own setup-token) instead of a '
 	'login that is renewed every few hours. Off until an operator turns it on; keys already made go on working when it is off.';
 
+-- WHY: a sign-in that completes locks its session before the login, so the tables are altered in that order too.
+alter table public.qorpera_native_provider_login_sessions
+	add column claude_year_key boolean not null default false,
+	add column follows_claude_login_id uuid,
+	add constraint qorpera_login_sessions_claude_year_key check (case when claude_year_key then model_login_kind = 'claude'
+		else follows_claude_login_id is null end);
+
 alter table public.qorpera_claude_logins
 	add column valid_until timestamptz,
 	add column end_told_days smallint,
@@ -23,13 +30,7 @@ create index qorpera_claude_logins_year_keys on public.qorpera_claude_logins(val
 comment on column public.qorpera_claude_logins.valid_until is
 	'20261001514000: set for a plan login held as a year-long key, and the day it ends. Such a login is never checked, renewed or locked.';
 comment on column public.qorpera_claude_logins.other_account_at is
-	'20261001514000: when the first usage read on a year key did not fit the login it replaced, so it may be of another account.';
-
-alter table public.qorpera_native_provider_login_sessions
-	add column claude_year_key boolean not null default false,
-	add column follows_claude_login_id uuid,
-	add constraint qorpera_login_sessions_claude_year_key check (case when claude_year_key then model_login_kind = 'claude'
-		else follows_claude_login_id is null end);
+	'20261001514000: when the first usage read on a year key did not fit the login it replaced. It may be of another account, so it lost that login''s name.';
 
 create function public.qorpera_claude_year_keys_enabled()
 returns boolean language sql stable security definer set search_path = '' as $$
@@ -76,6 +77,30 @@ begin
 	end if;
 end $$;
 
+create function public.qorpera_plan_reading_serves(p_share public.qorpera_plan_shares, p_at timestamptz)
+returns boolean language sql stable security definer set search_path = '' as $$
+	select not exists (select 1 from public.qorpera_claude_logins as login
+			where login.id = p_share.claude_login_id and login.valid_until is not null and login.refused_at is null)
+		or exists (select 1 from public.qorpera_fill_places_companies as company
+			join public.qorpera_surface_automations as pulse on pulse.profile_id = company.profile_id and pulse.key = 'cofounder-pulse'
+				and pulse.target_surface_slug is null and pulse.enabled and pulse.owner_user_id = p_share.owner_user_id
+			cross join lateral public.qorpera_fill_places_pace(company.profile_id) as pace
+			where company.profile_id = p_share.profile_id
+				-- WHY: all_plans comes with 20261001515000, which may be applied before this migration or after it.
+				and (coalesce((to_jsonb(company) ->> 'all_plans')::boolean, false)
+					or public.qorpera_binding_plan(pulse.claude_binding_id) = p_share.claude_login_id)
+				and p_at >= pace.retry_from and not public.qorpera_company_at_zero(company.profile_id, p_at)
+				and ((p_at >= coalesce(pulse.last_run_at, '-infinity') + pace.look_wait
+						and not public.qorpera_surface_automation_waits(pulse.id))
+					or exists (select 1 from public.qorpera_surface_sessions as session
+						where session.profile_id = company.profile_id and session.state = 'queued' and session.claude_binding_id is not null
+							and public.qorpera_company_started_turn(session) and (session.worker_id is not null
+								or public.qorpera_surface_finished_waiting(session.surface_id) < company.finished_limit))))
+$$;
+comment on function public.qorpera_plan_reading_serves(public.qorpera_plan_shares, timestamptz) is
+	'20261001514000: whether the hourly plan reading is worth a message on a year key: work of a company that fills places could '
+	'start, or Claude refused the key and the next answer settles it. Any other login is read without a message, so always.';
+
 create function public.qorpera_claude_week(p_usage jsonb)
 returns table (used numeric, resets_at timestamptz) language sql immutable set search_path = '' as $$
 	select (item.reading ->> 'usedPercent')::numeric, (item.reading ->> 'resetAt')::timestamptz
@@ -96,7 +121,7 @@ begin
 		select * into v_now from public.qorpera_claude_week(new.usage);
 		v_shift := abs(extract(epoch from v_now.resets_at - v_before.resets_at));
 		if least(v_shift % 604800, 604800 - v_shift % 604800) > 3600 or (v_shift <= 3600 and v_now.used < v_before.used - 2) then
-			new.other_account_at := v_read_at; end if;
+			new.other_account_at := v_read_at; new.provider_account_email := null; end if;
 	end if;
 	return new;
 end $$;
@@ -172,7 +197,7 @@ declare
 		array['public.qorpera_complete_claude_login_sign_in(uuid,text,uuid,text,uuid,text,text,text,text,text)',
 			$a$			and lower(btrim(held.provider_account_email)) = lower(nullif(btrim(p_provider_account_email), ''))
 		order by$a$,
-			$b$			and case when v_session.claude_year_key then held.id = v_session.follows_claude_login_id
+			$b$			and case when v_session.claude_year_key then held.id = public.qorpera_claude_login_now(v_session.follows_claude_login_id)
 				else lower(btrim(held.provider_account_email)) = lower(nullif(btrim(p_provider_account_email), '')) end
 		order by$b$],
 		array['public.qorpera_complete_claude_login_sign_in(uuid,text,uuid,text,uuid,text,text,text,text,text)',
@@ -207,7 +232,24 @@ $b$],
 		array['public.qorpera_take_idle_claude_login_renewal(uuid,text)',
 			$a$login.status = 'active' and login.kind = 'plan'$a$,
 			$b$login.status = 'active' and login.kind = 'plan' and login.valid_until is null$b$],
-		-- WHY: a year key reads its plan only by a small message, and that is sent for a plan's shares, never for a look at a page.
+		array['public.qorpera_begin_plan_reading(uuid,text,text)',
+			$a$			and login.live and login.principal_id = v_authority.principal_id
+$a$,
+			$b$			and login.live and login.principal_id = v_authority.principal_id
+			and public.qorpera_plan_reading_serves(share, v_now)
+$b$],
+		array['public.qorpera_record_claude_login_read(uuid,text,uuid,text,jsonb,jsonb,jsonb)',
+			$a$	if v_request.plan_reading then
+$a$,
+			$b$	if v_request.plan_reading then
+		if p_usage is not null then
+			update public.qorpera_claude_logins set refused_version = null, refused_at = null
+			where id = v_login.id and valid_until is not null and refused_at < (p_usage ->> 'observedAt')::timestamptz;
+		elsif p_reset ->> 'outcome' = 'refused' then
+			perform public.qorpera_note_claude_year_key_refused(v_login.id, v_request.created_at);
+		end if;
+$b$],
+		-- WHY: a year key reads its plan only by a small message, and only the hourly plan reading sends one.
 		array['public.qorpera_begin_claude_login_read(uuid,uuid,uuid,text,boolean,text)',
 			$a$v_usage := p_reset_kind is null and ($a$, $b$v_usage := p_reset_kind is null and v_login.valid_until is null and ($b$],
 		array['public.qorpera_begin_claude_login_read(uuid,uuid,uuid,text,boolean,text)',
@@ -270,6 +312,7 @@ begin
 	foreach v_function in array array[
 		'public.qorpera_claude_year_keys_enabled()', 'public.qorpera_ask_claude_year_key(uuid,uuid,uuid)',
 		'public.qorpera_note_claude_year_key_refused(uuid,timestamptz)', 'public.qorpera_claude_week(jsonb)',
+		'public.qorpera_plan_reading_serves(public.qorpera_plan_shares,timestamptz)',
 		'public.qorpera_claude_year_key_heard()', 'public.qorpera_claude_year_key_over()',
 		'public.qorpera_tell_claude_year_keys()']::regprocedure[] loop
 		execute format('revoke all on function %s from public, anon, authenticated, service_role, qorpera_secret_broker', v_function);

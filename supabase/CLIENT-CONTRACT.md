@@ -1242,8 +1242,8 @@ Off until an operator turns it on. A year-long key is a plan login (`kind: 'plan
 
 - `qorpera_list_claude_logins(p_profile_id)` adds `yearKeys: true` while new ones can be made, and on such a login
   `validUntil` and `otherAccount` (its first reading did not fit the login it replaced; true for seven days). `status` is
-  `needs_sign_in` from Claude's first refusal. `providerAccountEmail` is null for one that replaced no login: Claude never
-  says whose it is, so name it by `createdAt`.
+  `needs_sign_in` from Claude's first refusal until it answers the key again. `providerAccountEmail` is null for one that
+  replaced no login, and from `otherAccount` on: Claude never says whose it is, so name it by `createdAt`.
 - `qorpera_ask_claude_year_key(p_profile_id, p_login_id, p_follows_login_id default null)` right after
   `qorpera_begin_native_provider_login` and before the vault is asked for the link: the sign-in then makes a year-long key.
   `p_follows_login_id` is the caller's login it takes the place of, with its name, chats, routines, share and In use. Ask the

@@ -3,7 +3,7 @@ import { createServer, request as httpRequest, type IncomingMessage, type Server
 import { isAbsolute, resolve } from "node:path";
 import { UUID_PATTERN as UUID } from "@qorpera/contracts";
 import { withAbortScopes } from "./abort-scope.ts";
-import type { ClaudeLoginRead, ClaudeLoginReads } from "./cloud-claude-login-reader.ts";
+import type { ClaudeLoginRead, ClaudeLoginReads, ClaudeYearKeyUsage } from "./cloud-claude-login-reader.ts";
 import {
 	CLAUDE_LOGIN_CHECK_REQUEST_SCHEMA,
 	CLAUDE_LOGIN_CHECK_SCHEMA,
@@ -718,9 +718,13 @@ export class ModelLoginHelperService {
 		} catch {
 			return { status: 400, body: { schema: "qorpera.model-login-helper-error/v1", error: "invalid" } };
 		}
-		const answer = (usage: ClaudeLoginUsage | null) => ({
+		const answer = (usage: ClaudeYearKeyUsage) => ({
 			status: 200,
-			body: { schema: "qorpera.claude-year-key-usage/v1", usage } as Record<string, unknown>,
+			body: {
+				schema: "qorpera.claude-year-key-usage/v1",
+				usage: usage === "refused" ? null : usage,
+				refused: usage === "refused",
+			} as Record<string, unknown>,
 		});
 		if (this.#claudeRunning >= CLAUDE_READ_LIMIT || this.#running >= this.#concurrency) return answer(null);
 		this.#claudeRunning += 1;
@@ -844,7 +848,7 @@ export class ModelLoginHelperClient
 		);
 	}
 
-	readClaudeYearKeyUsage(yearKey: string, signal: AbortSignal): Promise<ClaudeLoginUsage | null> {
+	readClaudeYearKeyUsage(yearKey: string, signal: AbortSignal): Promise<ClaudeYearKeyUsage> {
 		return this.#post(
 			"/v1/claude/year-key-usage",
 			{ schema: "qorpera.claude-year-key-usage-request/v1", yearKey },
@@ -852,10 +856,11 @@ export class ModelLoginHelperClient
 				const input = value as Record<string, unknown> | null;
 				if (
 					input?.schema !== "qorpera.claude-year-key-usage/v1" ||
-					Object.keys(input).sort().join() !== "schema,usage"
+					Object.keys(input).sort().join() !== "refused,schema,usage" ||
+					typeof input.refused !== "boolean"
 				)
 					throw new Error("Login helper answer is invalid");
-				return claudeUsage(input.usage);
+				return input.refused ? "refused" : claudeUsage(input.usage);
 			},
 			AbortSignal.any([signal, AbortSignal.timeout(CLAUDE_READ_CLIENT_WAIT_MS)]),
 		);

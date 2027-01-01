@@ -1054,24 +1054,34 @@ pinned Claude Code 2.1.358 does, against a stub) and `year-key-isolated.sh` (Qor
   key once on that terminal; the helper reads it from there, hands it to the vault over its socket, and ends. It is in no
   file, argument, environment, log, answer or error.
 - **Whose account.** Claude Code never says which account a year key belongs to. The member starts from a login's card, and
-  the key takes that login's place, name, chats, companies, share and In use. One started as another account stands beside
-  the others without a name. When the first reading on a key does not fit the login it replaced (the week ends at another
-  time, or less of the same week is used), the card says for seven days that it looks like another account.
+  the key takes that login's place, name, chats, companies, share and In use. Two sign-ins begun on one card leave one login:
+  the later key takes the place of the earlier. One started as another account stands beside the others without a name. When
+  a run's first reading on a key does not fit the login it replaced (the week ends at another time, or less of the same week
+  is used), the card says for seven days that it looks like another account, and the key loses the old login's name for good:
+  the card names it by the day it was made.
 - **Runs.** `/v1/claude-logins/open` answers `qorpera.claude-year-key-for-run/v1`. The box gets the key on descriptor 3,
   which Claude Code closes, and reaches `api.anthropic.com` alone. Nothing is checked, polled, renewed or locked: both
   take functions pass such a login by, and a constraint refuses a renewal lock on it.
 - **The plan's use.** Claude Code reads a plan's usage only with the scope `user:profile`; a year key has `user:inference`.
-  Every run still tells how much of the week is used and when it ends, and that is what the shares reckon with. When a
-  company has a share of the plan and no run has told for 55 minutes, the vault's hourly plan reading has the official
-  Claude Code say one word on Haiku, on the member's own plan, and reads the same line. It never uses an API key. A plan
-  nobody has a share of, and a look at Settings, send nothing. Not to be had with such a key: the week of a single model,
-  extra credits, and saved limit resets (asked for them, Claude Code says there are none, so it is not asked).
+  Every run still tells how much of the week is used and when it ends, and that is what the shares reckon with. Besides that,
+  the vault's hourly plan reading can have the official Claude Code say one word on Haiku, on the member's own plan, and
+  read the same line. It never uses an API key. It is the hourly reading for the company's room that asks, nothing else, and
+  at most once an hour for a login, when the company has a share of the plan, no run has told for 55 minutes, and one of
+  these holds (`qorpera_plan_reading_serves`):
+  - The company fills places, and work could start: a piece of its own work is queued, or the Co-Founder is due to look for
+    new work. Also when the plan is used up, so that a limit Claude lifts early is seen.
+  - Claude refused the key, and no answer has come since. The message's answer settles it, mostly within two hours.
+
+  A company at rest, paused, at zero computer hours or with nothing waiting sends none, nor does one that only shows its room,
+  nor a look at Settings. Its room is then reckoned from the last reading. Not to be had with such a key: the week of a single
+  model, extra credits, and saved limit resets (asked for them, Claude Code says there are none, so it is not asked).
 - **Its end.** The card shows the day. The notice `claude_login_ends` comes 30 and 7 days before. On the day the login asks
   for a new sign-in, and its work waits seven days as for any login.
-- **Refused.** The first refusal by Claude is told at once, erases nothing, and holds new work for 30 minutes. An answer
-  from Claude takes it back. Refused again by a run that began after those 30 minutes and within three
-  days, the login asks for a new sign-in. A run that was at work when the key took its login's place keeps the old login, and
-  counts neither for nor against the key.
+- **Refused.** The first refusal by Claude is told at once, erases nothing, and holds new work for 30 minutes. A later answer
+  from Claude takes it back, to a run that told the plan's use or to the hourly message. Refused again by a run or a message
+  that began after those 30 minutes and within three days, the login asks for a new sign-in. Only status 401 on the message
+  counts as a refusal; no answer, a busy helper and any other error count neither way. A run that was at work when the key took
+  its login's place keeps the old login, and counts neither for nor against the key.
 - **Signing out** erases Qorpera's copy. Anthropic still takes the key until it ends; the member ends it there at
   `claude.ai/settings/claude-code`. The same holds for a key replaced by a new one.
 - **The test with a real key (once, by the member whose account it is).** On a computer with Claude Code: `claude
