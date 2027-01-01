@@ -275,6 +275,7 @@ export const threadExample = {
 			p_leaves: {
 				conversationId: conversation,
 				resumed: true,
+				began: true,
 				saved: true,
 				left: "One can book from the front page and in the app, on a phone too.",
 				sign: null,

@@ -82,6 +82,7 @@ import { THREAD_SYSTEM_NOTE, threadLeft, threadPrompt, threadWordsSaid } from ".
 import type { CloudWakeEnvelope } from "./cloud-wake-bus.ts";
 
 const SHA = /^[0-9a-f]{40}$/;
+const TAKEN_IN = /^(?=.*"type":"user")(?=.*"isReplay":true)/;
 const WORDS_EVERY_MS = 2_000;
 const SAVE_EVERY_MS = 60_000;
 const USAGE_EVERY_MS = 60_000;
@@ -419,10 +420,14 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 					prompt,
 					memberWords,
 					isSubmitted: () => submitted,
-					leave: async ({ left, conversationId, heardTo, stopped }, { resumed, saved }, by) => {
+					leave: async ({ left, conversationId, began, heardTo, stopped }, { resumed, saved }, by) => {
 						await codingTurnRead(
 							(checked) =>
-								calls.leaves(heardTo, { conversationId, resumed, left, ...goal, stopped, saved }, checked),
+								calls.leaves(
+									heardTo,
+									{ conversationId, began, resumed, left, ...goal, stopped, saved },
+									checked,
+								),
 							by,
 						);
 						await submit(left, by);
@@ -643,7 +648,8 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 				if (await within(stop.left(0.6, LAST_LINES_MS), turnSignal, (checked) => talk.flush(checked))) break;
 			const closing = box;
 			const closed = await within(stop.left(0.7, leavingMs), turnSignal, () => closing.close());
-			await input.leave(ran, { resumed: held.resumed, saved: closed && held.saved }, leaving());
+			const saved = closed && held.saved;
+			await input.leave({ ...ran, heardTo: ears.heardWith(saved) }, { resumed: held.resumed, saved }, leaving());
 			return { model: ran.model, ...(conversationId ? { sessionId: conversationId } : {}) };
 		} catch (error) {
 			if (!stoppedBefore.signal.aborted || ears || turnSignal.aborted) throw error;
@@ -652,6 +658,7 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 					left: "It was stopped before it began.",
 					conversationId: turn.resumes,
 					model: claude.model,
+					began: false,
 					heardTo: turn.heardTo,
 					stopped: true,
 				},
@@ -766,6 +773,7 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 				const doing = threadDoing(line, turn.things);
 				if (doing) talk.doing(doing);
 				if (said.length > 0 || doing) ears.answered();
+				else if (TAKEN_IN.test(line)) ears.tookPrompt();
 				if (!stream.result || idleSince !== null) continue;
 				const end = ears.stopped ? null : streamFailure(stream, context);
 				if (end) throw end;
@@ -790,6 +798,7 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 			left: left || threadLeft(lastSaid, THREAD_LIMITS.leftChars) || "It stopped without a word.",
 			conversationId: conversationId || turn.resumes,
 			model,
+			began: conversationId !== "",
 			heardTo: ears.heardTo,
 			stopped: ears.stopped,
 		};
@@ -800,6 +809,7 @@ interface ThreadRan {
 	readonly left: string;
 	readonly conversationId: string | null;
 	readonly model: string;
+	readonly began: boolean;
 	readonly heardTo: number;
 	readonly stopped: boolean;
 }
@@ -817,6 +827,7 @@ class ThreadEars {
 	#taken: Promise<void> = Promise.resolve();
 	#looking: Promise<unknown> = Promise.resolve();
 	#missed = false;
+	#tookPrompt = false;
 	heardTo: number;
 	closed = false;
 
@@ -843,6 +854,15 @@ class ThreadEars {
 
 	get stopped(): boolean {
 		return this.#stop.called;
+	}
+
+	tookPrompt(): void {
+		this.#tookPrompt = true;
+	}
+
+	heardWith(saved: boolean): number {
+		if (saved && this.#tookPrompt) this.answered();
+		return this.heardTo;
 	}
 
 	answered(): void {

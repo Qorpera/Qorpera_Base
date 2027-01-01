@@ -197,6 +197,10 @@ export class StandInClaude {
 		});
 	}
 
+	takesPrompt(): void {
+		this.line({ type: "user", isReplay: true, parent_tool_use_id: null, message: { role: "user", content: [] } });
+	}
+
 	async thinks(ms: number): Promise<void> {
 		await delay(ms, undefined, { signal: this.#stop.signal, ref: false }).catch(() => {
 			throw new Interrupted();
