@@ -637,7 +637,9 @@ async function hosted(report) {
 				if (state !== "working") break;
 				db.query("select public.qorpera_folder_erasure_step()");
 			}
-			assert.equal(db.query(`select state from public.qorpera_folder_erasures where id = ${literal(erased.erasureId)}`), "done");
+			const ended = db.json(`select jsonb_build_object('state', state, 'phase', phase, 'lastError', last_error)
+				from public.qorpera_folder_erasures where id = ${literal(erased.erasureId)}`);
+			assert.equal(ended.state, "done", `the erasure is not done: ${JSON.stringify(ended)}`);
 			assert.equal(db.query(`select count(*) from public.qorpera_folder_path_versions where environment_id = ${literal(env)}
 				and public.qorpera_folder_key(path) >= public.qorpera_folder_key(${literal(os("agents/erin"))})
 				and public.qorpera_folder_key(path) < public.qorpera_folder_key(${literal(os("agents/erin0"))})`), "0");
