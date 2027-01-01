@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import { cloudActionEffect } from "../src/cloud-action-review.ts";
 import { createGoalsTool, goalSection, parseGoalTurn, withRound } from "../src/cloud-goals.ts";
 import type { CloudNativeTool, CloudToolContext } from "../src/cloud-native-tool-boundary.ts";
+import { cloudRuntimeConstitution } from "../src/cloud-runtime-constitution.ts";
 import { cloudCoFounderPlanningRun, cloudRuntimeHireBehavior } from "../src/cloud-runtime-hire-overlays.ts";
 import { createCodingReportProgressTool, createControlPlaneSurfaceToolsPort } from "../src/cloud-surface-tools.ts";
 import { buildSurfaceTurnBrief } from "../src/cloud-surface-turn-context.ts";
@@ -55,6 +56,8 @@ describe("goals that are always at work", () => {
 		expect(words).toContain('"Get it in front of the people it is for."');
 		expect(words).toContain("Say first how one will see from outside that it has moved");
 		expect(words).toContain("How is yours to find out.");
+		expect(words).toContain("the newest letters stand below, and the Co-Founder answers them");
+		expect(words).toContain("a false sentence counts at once when a stranger had tried it");
 		expect(words).toContain("## The other goals\n1. People choose it.");
 		expect(words).not.toContain("still waits for a member's yes");
 		expect(words).not.toContain("moved nothing.");
@@ -160,6 +163,46 @@ describe("goals that are always at work", () => {
 		const planning = cloudCoFounderPlanningRun(situation([...tools, "goals"]));
 		expect(planning).toContain("start no session for what one of them covers");
 		expect(planning).not.toContain("direct concrete follow-up work onto the relevant surface");
+		for (const old of [
+			"standing role-x",
+			"stay silent",
+			"Speak up to founders only",
+			"speak up only when",
+			"Direct concrete product improvements",
+			"Immediately launch",
+			"immediately launch",
+			"Day-0 founding flow",
+			"carry it further in its own session",
+			"drives Day-1/Day-2",
+			"to create, update, pause, or delete recurring Scheduled Agents",
+		]) {
+			const everything = [
+				before,
+				cloudCoFounderPlanningRun(situation([...tools, "manage_surface_automation"])),
+				cloudRuntimeHireBehavior("cofounder", {
+					...situation([...tools, "manage_surface_automation"]),
+					visionAgreed: false,
+					pastFirstDay: false,
+				}),
+			].join("\n");
+			expect(everything, old).toContain(old);
+			for (const pastFirstDay of [true, false]) {
+				const now = {
+					...situation([...tools, "goals", "manage_surface_automation"]),
+					visionAgreed: false,
+					pastFirstDay,
+				};
+				expect(
+					`${cloudRuntimeHireBehavior("cofounder", now)}\n${cloudCoFounderPlanningRun(now)}`,
+					old,
+				).not.toContain(old);
+			}
+		}
+		const shared = (names: string[]) => cloudRuntimeConstitution((tool) => names.includes(tool), true);
+		expect(shared(tools)).toContain("There are no standing role silos");
+		expect(shared([...tools, "goals"])).not.toContain("no standing");
+		expect(words).toContain("Each goal of the company has one agent that is always at work (see Goals)");
+		expect(words.split("start_surface_session")).toHaveLength(2);
 	});
 
 	it("hands the goals on with the other senses", async () => {

@@ -3014,17 +3014,25 @@ Migration `20261001005000`. Off for every company until an operator sets
 1. **A goal** is one open sentence on what the company should become for the people it is
    for. The Co-Founder writes, changes and ends goals; a member may reword, switch off or
    remove one. At most as many as the plan has places, and never fewer than two allowed.
-2. **Its agent** is a Scheduled Agent on an Interface with a repository, without a clock, paid
-   by the plan of the check-in. Plans are still never pooled or rotated.
+2. **Its agent** is a Scheduled Agent on an Interface with a repository, without a clock. The
+   plan of the check-in pays, whichever login the conversation ran on in which the goal was
+   made, and when the check-in moves to another login its goals move with it. Plans are still
+   never pooled or rotated.
 3. **A round** is one Interface session. It sees the whole company, decides itself what to do,
    builds it, hands it in and is tried by a stranger. It writes down what it leaves, and
    names its own sign that the goal has moved. The next round begins in the same pass, when
    a place is free: in the version that still waits for a member's yes, else anew.
 4. **What moved** is the platform's word, never the agent's: a version live that visitors see,
-   a stranger's yes to something not shown before, a letter from outside, a payment, a sentence
-   found false (not twice in a row). A round that moved nothing is followed by a wait of 10
-   minutes, then 30. After three in a row the goal goes back to the Co-Founder, who says it in
-   other words or ends it. The second time it ends. A round that broke off counts for neither.
+   a stranger's yes to something not shown before, a letter from outside, a payment, a
+   sentence found false that a stranger had tried. What an agent only says counts through the
+   round after it: a sentence it found false itself, work it passed on to another Interface
+   or to the Co-Founder, a question nobody has answered for half an hour. Such a round
+   neither resets nor raises the count, and the next begins at once. When that one moves
+   something, the finding has moved the goal too; when it does not, both moved nothing.
+   A round that moved nothing is followed by a wait of 10 minutes, then 30. After three in a
+   row the goal goes back to the Co-Founder, who says it in other words or ends it. The
+   second time it ends. A round that broke off, or whose finished work no stranger could
+   try, counts for neither. One that cannot begin says why on the list.
 5. **Nothing twice.** A session cannot set out to show what another has taken or an earlier
    round has shown, in the same words.
 6. **The Co-Founder** comes when something changed, at least ten minutes after its last
