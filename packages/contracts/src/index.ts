@@ -38,6 +38,7 @@ export * from "./surface-tour.ts";
 export * from "./surface-why.ts";
 export * from "./surfaces.ts";
 export * from "./swarm-diagnostics.ts";
+export * from "./threads.ts";
 export * from "./trace.ts";
 export * from "./wire-values.ts";
 
