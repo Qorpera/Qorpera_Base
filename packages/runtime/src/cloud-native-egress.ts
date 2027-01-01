@@ -13,6 +13,7 @@ export const NATIVE_CHATGPT_PLAN_EGRESS_HOSTS = Object.freeze(["api.openai.com"]
  * the account it signed in. */
 export const NATIVE_CLAUDE_SIGN_IN_EGRESS_HOSTS = Object.freeze(["platform.claude.com", "api.anthropic.com"]);
 export const NATIVE_CLAUDE_CODE_EGRESS_HOSTS = Object.freeze(["api.anthropic.com"]);
+export const NATIVE_CLAUDE_RENEWAL_EGRESS_HOSTS = Object.freeze(["platform.claude.com"]);
 /** A voice call's control connection: Codex makes the call at chatgpt.com, then joins it over a websocket at OpenAI's
  * API (`OPENAI_REALTIME_API_BASE_URL`, Codex 0.155.1). A Codex login's relay passes it only while a call is open
  * (`allowRealtime`); the call's sound never passes the relay. */
@@ -173,13 +174,16 @@ export async function startNativeCodexEgress(options: {
 }): Promise<NativeEgressRelay> {
 	const hosts = options.hosts ?? NATIVE_CODEX_EGRESS_HOSTS;
 	const maxConnections =
-		hosts === NATIVE_CLAUDE_CODE_EGRESS_HOSTS || hosts === NATIVE_CLAUDE_SIGN_IN_EGRESS_HOSTS
+		hosts === NATIVE_CLAUDE_CODE_EGRESS_HOSTS ||
+		hosts === NATIVE_CLAUDE_SIGN_IN_EGRESS_HOSTS ||
+		hosts === NATIVE_CLAUDE_RENEWAL_EGRESS_HOSTS
 			? NATIVE_CLAUDE_CODE_CONNECTIONS
 			: MAX_CONNECTIONS;
 	if (
 		hosts !== NATIVE_CODEX_EGRESS_HOSTS &&
 		hosts !== NATIVE_CHATGPT_PLAN_EGRESS_HOSTS &&
 		hosts !== NATIVE_CLAUDE_SIGN_IN_EGRESS_HOSTS &&
+		hosts !== NATIVE_CLAUDE_RENEWAL_EGRESS_HOSTS &&
 		hosts !== NATIVE_CLAUDE_CODE_EGRESS_HOSTS
 	)
 		throw new Error("Unsupported native egress hosts");
