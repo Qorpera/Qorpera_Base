@@ -9,9 +9,9 @@ export interface RpcCatalogEntry {
 }
 
 export const RPC_CATALOG_META = {
-	migrationCount: 1044,
-	lastMigration: "20261001524200_threads_of_a_thing.sql",
-	migrationsSha256: "29fb7ed60df5cb98728d95c668ea1da7cfc1e107327492e3455994475cad841a",
+	migrationCount: 1042,
+	lastMigration: "20261001524100_agent_threads_hold.sql",
+	migrationsSha256: "44343363b65a42b20a87a53f5d30fcf8c100569a2836d72374a0852183bbf812",
 	rpcCount: 3618,
 } as const;
 
@@ -97,7 +97,6 @@ export const RPC_CATALOG = {
 	qorpera_answer_coding_session: { overloads: [{ r: ["p_worker_id","p_text","p_client_request_id"], o: [] }], roles: ["authenticated"] },
 	qorpera_answer_interaction: { overloads: [{ r: ["p_session_id","p_client_input_id","p_interaction_id","p_outcome"], o: ["p_answer","p_sponsor_binding_id","p_sponsor_version"] }], roles: ["authenticated"] },
 	qorpera_answer_phone_call_question: { overloads: [{ r: ["p_question_id","p_action"], o: ["p_answer"] }], roles: ["authenticated"] },
-	qorpera_answer_shown_work: { overloads: [{ r: ["p_session_id","p_shown","p_yes"], o: [] }], roles: ["authenticated"] },
 	qorpera_answer_surface_automation_offer: { overloads: [{ r: ["p_offer_id","p_yes"], o: [] }], roles: ["authenticated"] },
 	qorpera_answer_works_for: { overloads: [{ r: ["p_ask_id","p_yes"], o: [] }], roles: ["authenticated","service_role"] },
 	qorpera_append_admitted_input_events: { overloads: [{ r: ["p_session_id","p_input_ids"], o: [] }], roles: [] },
@@ -2495,9 +2494,7 @@ export const RPC_CATALOG = {
 	qorpera_read_session_events: { overloads: [{ r: ["p_session_id"], o: ["p_after_sequence","p_limit"] }], roles: ["authenticated"] },
 	qorpera_read_session_events_profile_scope: { overloads: [{ r: ["p_session_id"], o: ["p_after_sequence","p_limit"] }], roles: [] },
 	qorpera_read_session_events_tail: { overloads: [{ r: ["p_session_id"], o: ["p_before_sequence","p_limit"] }], roles: ["authenticated"] },
-	qorpera_read_session_page: { overloads: [{ r: ["p_session_id"], o: [] }], roles: ["authenticated"] },
 	qorpera_read_swarm_diagnostics: { overloads: [{ r: ["p_company_id"], o: ["p_days"] }], roles: ["authenticated"] },
-	qorpera_read_thing_threads: { overloads: [{ r: ["p_surface_id"], o: [] }], roles: ["authenticated"] },
 	qorpera_read_thread: { overloads: [{ r: ["p_thread_id"], o: ["p_before","p_limit"] }], roles: ["authenticated"] },
 	qorpera_read_threads: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: ["authenticated"] },
 	qorpera_read_works_for: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: ["authenticated","service_role"] },
@@ -3454,6 +3451,7 @@ export const RPC_CATALOG = {
 	qorpera_thread_is_tried: { overloads: [{ r: ["p_thread_id","p_at"], o: [] }], roles: [] },
 	qorpera_thread_keeps_checkouts: { overloads: [{ r: ["p_worker_id"], o: [] }], roles: [] },
 	qorpera_thread_leaves: { overloads: [{ r: ["p_binding","p_heard_to","p_leaves"], o: [] }], roles: ["service_role"] },
+	qorpera_thread_letter_subject: { overloads: [{ r: ["p_arguments"], o: [] }], roles: [] },
 	qorpera_thread_line: { overloads: [{ r: ["p_text","p_key","p_chars"], o: ["p_needed"] }], roles: [] },
 	qorpera_thread_main_moved: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_thread_moved: { overloads: [{ r: ["p_thread","p_from","p_to"], o: [] }], roles: [] },
@@ -3475,6 +3473,7 @@ export const RPC_CATALOG = {
 	qorpera_thread_rounds_text: { overloads: [{ r: ["p_thread_id","p_newest"], o: [] }], roles: [] },
 	qorpera_thread_same_goal: { overloads: [{ r: ["p_profile_id","p_except","p_goal","p_at"], o: [] }], roles: [] },
 	qorpera_thread_says: { overloads: [{ r: ["p_binding","p_lines"], o: [] }], roles: ["service_role"] },
+	qorpera_thread_sent_letters: { overloads: [{ r: ["p_thread","p_newest"], o: [] }], roles: [] },
 	qorpera_thread_settled: { overloads: [{ r: ["p_thread_id","p_repository"], o: [] }], roles: [] },
 	qorpera_thread_since: { overloads: [{ r: ["p_thread"], o: [] }], roles: [] },
 	qorpera_thread_speaker: { overloads: [{ r: ["p_entry"], o: [] }], roles: [] },
@@ -3506,6 +3505,7 @@ export const RPC_CATALOG = {
 	qorpera_threads_open: { overloads: [{ r: ["p_owner"], o: [] }], roles: [] },
 	qorpera_threads_pass: { overloads: [{ r: ["p_at"], o: [] }], roles: [] },
 	qorpera_threads_payer: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: [] },
+	qorpera_threads_wait_for_a_yes: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: [] },
 	qorpera_to_prove_add: { overloads: [{ r: ["p_profile_id","p_place","p_says"], o: ["p_shown_when","p_if_false","p_rank"] }], roles: [] },
 	qorpera_to_prove_asks: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_to_prove_asks_verdict: { overloads: [{ r: [], o: [] }], roles: [] },
