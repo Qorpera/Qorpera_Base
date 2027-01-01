@@ -1473,6 +1473,7 @@ describe("what needs a person", () => {
 		why,
 		with: null,
 		seconds,
+		clean: answer === "yes",
 	});
 	const going = (state: NonNullable<ThreadHandIn["takeBack"]>["state"]) => ({
 		state,

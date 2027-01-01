@@ -11,8 +11,8 @@ export interface RpcCatalogEntry {
 export const RPC_CATALOG_META = {
 	migrationCount: 1047,
 	lastMigration: "20261001525000_take_back_a_live_change.sql",
-	migrationsSha256: "56ebbd1e768f30f450bb23b7da9bcfd5c4fbc8b85b59c331cd35af2d96f44969",
-	rpcCount: 3661,
+	migrationsSha256: "b4d3891d15edeb0e84e5200157003c67c79955a1972fb43c3a3bd2d26cc0bb76",
+	rpcCount: 3663,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -295,6 +295,7 @@ export const RPC_CATALOG = {
 	qorpera_change_has_a_yes: { overloads: [{ r: ["p_change"], o: [] }], roles: [] },
 	qorpera_change_thread: { overloads: [{ r: ["p_thread_id","p_change"], o: [] }], roles: ["authenticated"] },
 	qorpera_change_undone: { overloads: [{ r: ["p_change"], o: [] }], roles: [] },
+	qorpera_changes_how_it_is_built: { overloads: [{ r: ["p_change"], o: [] }], roles: [] },
 	qorpera_chatgpt_plan_allowed: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: [] },
 	qorpera_chatgpt_plan_available: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: ["authenticated"] },
 	qorpera_chatgpt_plan_callback_target: { overloads: [{ r: ["p_state"], o: [] }], roles: ["service_role"] },
@@ -2469,7 +2470,7 @@ export const RPC_CATALOG = {
 	qorpera_publish_node_update: { overloads: [{ r: ["p_release_text","p_signature","p_company_ids","p_evidence_sha256"], o: [] }], roles: [] },
 	qorpera_publish_reviewed_surface: { overloads: [{ r: ["p_surface_id","p_review"], o: [] }], roles: ["authenticated"] },
 	qorpera_publish_surface: { overloads: [{ r: ["p_surface_id"], o: [] }], roles: ["authenticated","service_role"] },
-	qorpera_publish_takes_seconds: { overloads: [{ r: ["p_surface_id"], o: [] }], roles: [] },
+	qorpera_publish_takes_seconds: { overloads: [{ r: ["p_surface"], o: [] }], roles: [] },
 	qorpera_purge_company: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: [] },
 	qorpera_purge_event_deliveries: { overloads: [{ r: [], o: ["p_limit"] }], roles: ["service_role"] },
 	qorpera_purge_runtime_node_receipts: { overloads: [{ r: [], o: ["p_limit"] }], roles: [] },
@@ -3292,6 +3293,7 @@ export const RPC_CATALOG = {
 	qorpera_surface_image_path: { overloads: [{ r: ["p_surface_id","p_client_input_id","p_image"], o: [] }], roles: [] },
 	qorpera_surface_images_check: { overloads: [{ r: ["p_surface_id","p_client_input_id","p_user_id","p_images"], o: [] }], roles: [] },
 	qorpera_surface_images_normalized: { overloads: [{ r: ["p_images"], o: [] }], roles: [] },
+	qorpera_surface_is_built: { overloads: [{ r: ["p_surface"], o: [] }], roles: [] },
 	qorpera_surface_is_direct_apply: { overloads: [{ r: ["p_archetype","p_source_kind","p_surface_kind"], o: ["p_slug","p_icon"] }], roles: [] },
 	qorpera_surface_is_preview_builder: { overloads: [{ r: ["p_worker_id"], o: [] }], roles: [] },
 	qorpera_surface_link_track_pr_internal: { overloads: [{ r: ["p_profile_id","p_session_id","p_external_pr"], o: ["p_track_branch"] }], roles: [] },

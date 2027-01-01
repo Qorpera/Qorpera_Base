@@ -100,12 +100,15 @@ end $$;
 
 create function public.qorpera_take_back_not_built()
 returns trigger language plpgsql security definer set search_path = '' as $$
-declare v_job public.qorpera_surface_jobs%rowtype; v_hand_in public.qorpera_thread_hand_ins%rowtype; v_said text := btrim(substr(new.error_detail, strpos(new.error_detail, E'\n') + 1));
+declare v_job public.qorpera_surface_jobs%rowtype; v_hand_in public.qorpera_thread_hand_ins%rowtype; v_outside text; v_said text := btrim(substr(new.error_detail, strpos(new.error_detail, E'\n') + 1));
 begin
 	-- WHY: a build that was only dropped for a newer one fails its publish with the same code, and that is not the website's fault.
 	if exists (select 1 from public.qorpera_surface_preview_builds as build where build.id = new.build_id and build.state <> 'failed') then return null; end if;
+	-- WHY: only when the page outside stands right before the undoing, and what failed is exactly the undoing, is the undoing what broke the build.
+	select surface.published_head_sha into v_outside from public.qorpera_surfaces as surface where surface.id = new.surface_id;
 	for v_job in select job.* from public.qorpera_surface_jobs as job where job.surface_id = new.surface_id and job.kind = 'undo_change' and job.status = 'completed'
-		and job.payload ? 'undoneMain' and not job.payload ? 'takenOutAt' and not job.payload ? 'notBuilt' and job.completed_at <= coalesce((new.payload ->> 'claimedAt')::timestamptz, new.created_at)
+		and not job.payload ? 'takenOutAt' and not job.payload ? 'notBuilt' and job.payload ->> 'undoneFrom' = v_outside
+		and job.payload ->> 'undoneMain' = coalesce(nullif(new.payload ->> 'pinnedHeadSha', ''), new.payload ->> 'liveHeadSha')
 		order by job.completed_at, job.id for update loop
 		update public.qorpera_surface_jobs set payload = payload || jsonb_build_object('notBuilt', left(v_said, 1000)) where id = v_job.id;
 		select hand_in.* into v_hand_in from public.qorpera_thread_hand_ins as hand_in where hand_in.change_id = (v_job.payload ->> 'changeId')::uuid order by hand_in.changed_at desc limit 1;
@@ -138,16 +141,35 @@ returns boolean language sql stable security definer set search_path = '' as $$
 	select true from walk where walk.at = p_live_head and (not walk.touches or walk.steps = 0) limit 1
 $$;
 
-create function public.qorpera_publish_takes_seconds(p_surface_id uuid)
+create function public.qorpera_surface_is_built(p_surface public.qorpera_surfaces)
+returns boolean language sql stable security definer set search_path = '' as $$
+	select exists (select 1 from public.qorpera_surface_preview_builds as build where build.surface_id = p_surface.id)
+		or exists (select 1 from public.qorpera_company_sites as site join public.qorpera_company_site_deployments as deployment on deployment.id = site.live_deployment_id where site.id = p_surface.site_id and deployment.kind <> 'static')
+$$;
+
+create function public.qorpera_changes_how_it_is_built(p_change public.qorpera_surface_changes)
+returns boolean language sql immutable set search_path = '' as $$
+	select coalesce(cardinality(p_change.affected_paths), 0) not between 1 and 499 or exists (select 1 from unnest(p_change.affected_paths) as path where path ~ '(^|/)(package\.json|Dockerfile|\.qorpera/checks\.json)$')
+$$;
+
+-- WHY: null where no number holds: nothing published for a day, a website that is built and was not built for a day, or one whose way of being built has changed since.
+create function public.qorpera_publish_takes_seconds(p_surface public.qorpera_surfaces)
 returns integer language sql stable security definer set search_path = '' as $$
-	select ceil(extract(epoch from (last.completed_at - last.created_at)) + coalesce((
-		select extract(epoch from (build.finished_at - build.queued_at)) from public.qorpera_surface_preview_builds as build
-		where build.surface_id = p_surface_id and build.state = 'built' and build.finished_at >= build.queued_at
-			and not (build.finished_at > last.created_at and build.finished_at <= last.completed_at)
-		order by build.finished_at desc limit 1), 0))::integer
-	from public.qorpera_surface_jobs as last
-	where last.surface_id = p_surface_id and last.kind = 'publish_surface' and last.status = 'completed' and last.completed_at is not null and last.payload ->> 'reason' is distinct from 'runtime_config_changed'
-	order by last.completed_at desc limit 1
+	with last as materialized (
+		select job.created_at, job.completed_at from public.qorpera_surface_jobs as job
+		where job.surface_id = p_surface.id and job.kind = 'publish_surface' and job.status = 'completed' and job.completed_at > clock_timestamp() - interval '1 day' and job.payload ->> 'reason' is distinct from 'runtime_config_changed'
+		order by job.completed_at desc limit 5
+	), build as materialized (
+		select made.finished_at, extract(epoch from (made.finished_at - made.queued_at)) as took from public.qorpera_surface_preview_builds as made
+		where made.surface_id = p_surface.id and made.state = 'built' and made.finished_at >= made.queued_at and made.finished_at > clock_timestamp() - interval '1 day'
+	), took as (
+		select extract(epoch from (last.completed_at - last.created_at)) + case when not exists (select 1 from public.qorpera_surface_preview_builds as ever where ever.surface_id = p_surface.id)
+			or exists (select 1 from build where build.finished_at > last.created_at and build.finished_at <= last.completed_at) then 0 else (select max(build.took) from build) end as seconds
+		from last
+	)
+	select ceil(max(took.seconds))::integer from took
+	having count(*) = count(took.seconds) and not exists (select 1 from public.qorpera_surface_changes as change where change.surface_id = p_surface.id and change.status = 'merged'
+		and change.resolved_at > (select max(last.completed_at) from last) and public.qorpera_changes_how_it_is_built(change))
 $$;
 
 create function public.qorpera_one_press_takes_back(p_change_id uuid)
@@ -160,6 +182,7 @@ declare
 	v_with text;
 	v_why text;
 	v_seconds integer;
+	v_newest boolean;
 begin
 	select change.* into v_change from public.qorpera_surface_changes as change where change.id = p_change_id;
 	select surface.* into v_surface from public.qorpera_surfaces as surface where surface.id = v_change.surface_id;
@@ -178,18 +201,19 @@ begin
 		when not v_surface.auto_publish and exists (select 1 from public.qorpera_surface_changes as change
 			where change.surface_id = v_surface.id and change.status = 'merged' and change.published_at is null) then 'others_wait'
 		when v_told = 'built_on' and v_last.payload ->> 'builtOnHead' = v_surface.live_head_sha then 'built_on' end;
-	if v_why is not null then return jsonb_build_object('answer', 'no', 'why', v_why, 'with', left(v_with, 400), 'seconds', null); end if;
-	v_seconds := public.qorpera_publish_takes_seconds(v_surface.id);
+	if v_why is not null then return jsonb_build_object('answer', 'no', 'why', v_why, 'with', left(v_with, 400), 'seconds', null, 'clean', false); end if;
+	v_seconds := case when not public.qorpera_changes_how_it_is_built(v_change) then public.qorpera_publish_takes_seconds(v_surface) end;
+	v_newest := v_change.landed_main_after = v_surface.live_head_sha;
 	v_why := case
 		when public.qorpera_surface_company_paused(v_surface.profile_id) then 'paused'
 		when v_told in ('not_published', 'not_built') then v_told
-		when public.qorpera_nothing_built_on(v_change, v_surface.live_head_sha) is not true then 'later_work'
+		when v_newest is not true and (public.qorpera_surface_is_built(v_surface) or public.qorpera_nothing_built_on(v_change, v_surface.live_head_sha) is not true) then 'later_work'
 		when public.qorpera_company_coding_at_zero(v_surface.profile_id, clock_timestamp()) and exists (select 1 from public.qorpera_surface_preview_builds as build where build.surface_id = v_surface.id) then 'no_hours'
 		when exists (select 1 from public.qorpera_surface_jobs as job where job.surface_id = v_surface.id and job.status in ('queued', 'running')
 			and job.kind in ('land_change', 'undo_change', 'restore_history', 'publish_surface')) then 'busy'
 		when v_seconds is null then 'time_unknown'
 		when v_seconds >= 60 then 'slow' end;
-	return jsonb_build_object('answer', case when v_why is null then 'yes' else 'tries' end, 'why', v_why, 'with', null, 'seconds', v_seconds);
+	return jsonb_build_object('answer', case when v_why is null then 'yes' else 'tries' end, 'why', v_why, 'with', null, 'seconds', v_seconds, 'clean', v_why is null and v_newest);
 end $$;
 
 create function public.qorpera_take_back_change(p_change_id uuid)
@@ -341,12 +365,13 @@ drop function public.qorpera_session_work_undone(uuid, uuid);
 revoke all on function public.qorpera_change_undone(public.qorpera_surface_changes), public.qorpera_take_back_job(uuid), public.qorpera_take_back_told(uuid),
 	public.qorpera_take_back_publishes(public.qorpera_surfaces, text, uuid), public.qorpera_take_back_leaves_history(public.qorpera_surfaces, uuid),
 	public.qorpera_take_back_landed(uuid, text, text), public.qorpera_take_backs_out(public.qorpera_surface_jobs, text, timestamptz), public.qorpera_take_back_not_built(),
-	public.qorpera_nothing_built_on(public.qorpera_surface_changes, text), public.qorpera_one_press_takes_back(uuid), public.qorpera_publish_takes_seconds(uuid),
+	public.qorpera_nothing_built_on(public.qorpera_surface_changes, text), public.qorpera_one_press_takes_back(uuid), public.qorpera_publish_takes_seconds(public.qorpera_surfaces), public.qorpera_surface_is_built(public.qorpera_surfaces), public.qorpera_changes_how_it_is_built(public.qorpera_surface_changes),
 	public.qorpera_take_back_change(uuid) from public, anon, authenticated, service_role, qorpera_secret_broker;
 grant execute on function public.qorpera_take_back_change(uuid) to authenticated;
 comment on function public.qorpera_one_press_takes_back(uuid) is
 	'20261001525000: would one press take this change back at once, now? answer yes; tries, when a press is taken but why says what may stand in its way; or no, with why. '
-	'The reasons of its kind come before not_live, so not_live says that only its being live is missing. The press itself asks this and refuses only on no.';
+	'The reasons of its kind come before not_live, so not_live says that only its being live is missing. The press itself asks this and refuses only on no.'
+	' clean is stricter, for a rule and not for a person: yes, and nothing at all has landed since. On a plain website a yes can leave something later without a file it uses.';
 comment on function public.qorpera_take_back_change(uuid) is
 	'20261001525000: takes exactly one live change out of the code and off the page outside. Later work stays; where it was built on this change nothing is '
 	'written. Asked again, or by two at once, it is one undoing. The change is reverted only when the page outside has been published without it.';
