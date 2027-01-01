@@ -50,8 +50,6 @@ create function pg_temp.hours_usage(p_profile uuid, p_until timestamptz) returns
 	select * from public.qorpera_computer_hour_usage where profile_id = p_profile and metered_at = p_until
 $$;
 
--- 1. Runs. The base run's assignment ends 120 s after it was accepted; five minutes on it counts only
--- up to its expiry.
 update public.qorpera_runner_assignments set expires_at = accepted_at + interval '120 seconds'
 where id = (current_setting('qorpera_test.base_binding')::jsonb ->> 'assignmentId')::uuid;
 select set_config('qorpera_test.hours_r1', (clock_timestamp() + interval '5 minutes')::text, true);
