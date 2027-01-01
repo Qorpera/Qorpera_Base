@@ -2374,6 +2374,8 @@ describe("SurfaceCodeHostWorker discarded session worktree cleanup", () => {
 		const p2 = await worker.pass(new AbortController().signal);
 		expect(p2).toEqual({ previews: 1, merges: 0, publishes: 0, cleanups: 0, failed: 0 });
 		expect(rpcCalls.find((c) => c.method === "qorpera_surface_site_deployment_register")?.args).toMatchObject({
+			// WHY: the database finds the preview by this title, and gives its app the secrets that go with whose work it shows.
+			p_title: "Preview hy123456",
 			p_kind: "hybrid",
 			p_oci_image_ref: imageRef,
 			p_file_count: 4,
@@ -2975,6 +2977,7 @@ describe("SurfaceCodeHostWorker discarded session worktree cleanup", () => {
 		let failMode: "none" | "secret_throw" | "http_refusal" | "timeout_abort" = "none";
 		let registerAlreadyLive = false;
 		let claimMode: "publish" | "preview" = "publish";
+		let threadDatabase: unknown;
 
 		const makeWorker = () =>
 			new SurfaceCodeHostWorker({
@@ -3114,6 +3117,7 @@ describe("SurfaceCodeHostWorker discarded session worktree cleanup", () => {
 								versionNumber: 1,
 								kind: "server",
 								state: registerAlreadyLive || args.p_promote_live === true ? "live" : "ready",
+								...(threadDatabase === undefined ? {} : { threadDatabase }),
 							};
 						}
 						if (method === "qorpera_surface_stale_app_deployments_due" && claimMode === "preview") {
@@ -3194,6 +3198,31 @@ describe("SurfaceCodeHostWorker discarded session worktree cleanup", () => {
 					c.url.endsWith(`/v1/admin/company-data/${environmentId}/direct-login?principal=${previewDepId}`),
 			),
 		).toBe(true);
+
+		const previewOf = async (answer: unknown) => {
+			threadDatabase = answer;
+			appHostPayloads.length = 0;
+			directLoginCalls.length = 0;
+			rpcCalls.length = 0;
+			await makeWorker().pass(new AbortController().signal);
+			threadDatabase = undefined;
+			return {
+				asked: directLoginCalls
+					.filter((c) => c.method === "POST")
+					.map((c) => (c.body as { database: string }).database),
+				env: appHostPayloads[0]?.env as Record<string, unknown> | undefined,
+				status: rpcCalls.find((c) => c.method === "qorpera_surface_complete_preview")?.args.p_status,
+			};
+		};
+		const notNamed = await previewOf({ reads: null, notNamed: "shop" });
+		expect(notNamed).toMatchObject({ asked: [], status: "ready" });
+		expect(notNamed.env).toMatchObject({ PUBLIC_API_BASE: "https://api.example.com" });
+		expect(notNamed.env?.DATABASE_URL).toBeUndefined();
+		// WHY: the site's settings still say shop here, as when another database was linked between the two calls.
+		expect(await previewOf({ reads: "till", notNamed: null })).toMatchObject({ asked: ["till"], status: "ready" });
+		for (const unreadable of [null, "shop", {}, { reads: 1 }]) {
+			expect(await previewOf(unreadable)).toMatchObject({ asked: [], env: undefined, status: "failed" });
+		}
 
 		claimMode = "publish";
 		failMode = "secret_throw";

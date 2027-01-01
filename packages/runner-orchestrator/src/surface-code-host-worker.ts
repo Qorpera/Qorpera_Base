@@ -807,6 +807,16 @@ interface SurfaceNativeAppDeploymentInput {
 	readonly envSpec: Readonly<Record<string, string>>;
 }
 
+// WHY: an answer that cannot be read must not count as none, or a thread's unread code would be signed in to a database nobody has named.
+function parseThreadDatabase(value: unknown): { readonly reads: string | null } | null {
+	if (value === undefined) return null;
+	const reads = typeof value === "object" && value !== null ? (value as { reads?: unknown }).reads : undefined;
+	if (reads !== null && typeof reads !== "string") {
+		throw new Error("Surface native site deployment register returned an invalid thread database");
+	}
+	return { reads };
+}
+
 async function registerSurfaceNativeDeployment(
 	control: SurfaceCodeHostControl,
 	input: {
@@ -826,6 +836,7 @@ async function registerSurfaceNativeDeployment(
 	readonly siteSlug: string;
 	readonly deploymentId: string | null;
 	readonly deploymentState: string | null;
+	readonly threadDatabase: { readonly reads: string | null } | null;
 }> {
 	const args: Record<string, unknown> = {
 		p_surface_id: input.surfaceId,
@@ -862,6 +873,7 @@ async function registerSurfaceNativeDeployment(
 		siteSlug?: unknown;
 		slug?: unknown;
 		deploymentId?: unknown;
+		threadDatabase?: unknown;
 	} | null;
 	if (!raw || typeof raw !== "object") {
 		throw new Error("Surface native site deployment register returned an invalid answer");
@@ -881,7 +893,14 @@ async function registerSurfaceNativeDeployment(
 	if (input.app && !deploymentId) {
 		throw new Error("Surface native app deployment register did not return deploymentId");
 	}
-	return { versionId, siteId, siteSlug, deploymentId, deploymentState };
+	return {
+		versionId,
+		siteId,
+		siteSlug,
+		deploymentId,
+		deploymentState,
+		threadDatabase: parseThreadDatabase(raw.threadDatabase),
+	};
 }
 
 function createControlPlaneBridge(control: SurfaceCodeHostControl) {
@@ -2185,7 +2204,7 @@ export class SurfaceCodeHostWorker {
 				...(directLoginGeneration !== undefined ? { directLoginGeneration } : {}),
 				targetEnv: input.promoteLive ? "prod" : "dev",
 				hasRuntimeSecrets,
-				linkedDatabaseName,
+				linkedDatabaseName: registered.threadDatabase ? registered.threadDatabase.reads : linkedDatabaseName,
 				nativeEdge,
 				signal,
 			});
