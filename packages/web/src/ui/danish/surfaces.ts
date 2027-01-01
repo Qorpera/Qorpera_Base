@@ -1496,4 +1496,5 @@ export const SURFACES: Record<string, string> = {
 	"Shows {count} changes together: {titles}": "Viser {count} ændringer sammen: {titles}",
 	"{count} more": "{count} mere",
 	"Confirm: publish {count} changes": "Bekræft: udgiv {count} ændringer",
+	"It builds on another change. Switch on {titles} too.": "Den bygger på en anden ændring. Slå også {titles} til.",
 };

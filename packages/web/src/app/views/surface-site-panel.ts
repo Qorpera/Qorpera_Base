@@ -1114,6 +1114,7 @@ export class SurfaceSitePanel {
 		const shown = this.#shownTogether(surface);
 		const previewReady = this.#host.previewReady(surface.id);
 		const issue = (on > 0 || pending) && !previewReady ? store.layerPreviewIssue(surface.id) : undefined;
+		const buildsOn = issue ? this.#buildsOn(surface) : "";
 		const review =
 			pending && !this.#armed
 				? h(
@@ -1158,7 +1159,7 @@ export class SurfaceSitePanel {
 					{ class: "surface-site-note", role: "status" },
 					leftOut
 						? `${leftOut} ${t("Switch off what is left out to publish the rest.")}`
-						: t("Preview unavailable. Try again."),
+						: buildsOn || t("Preview unavailable. Try again."),
 				),
 			);
 		}
@@ -1218,7 +1219,7 @@ export class SurfaceSitePanel {
 					: issue === "changed"
 						? t("The repository has changed since these edits were prepared. Check the included changes.")
 						: issue === "conflicted"
-							? t("These changes clash. Switch off a change or ask for a fix.")
+							? buildsOn || t("These changes clash. Switch off a change or ask for a fix.")
 							: !previewReady
 								? t("Check the preview before publishing.")
 								: armed
@@ -1264,12 +1265,17 @@ export class SurfaceSitePanel {
 	#shownTogether(surface: SurfaceSummary): { readonly count: number; readonly says: string } {
 		const store = this.#host.store;
 		const landed = unpublishedChanges(store.state, surface.id).map(({ change }) => change.title);
+		const unnamed = Math.max(0, surface.unpublishedChangeCount - landed.length);
+		const going = store.layerSelection(surface.id);
 		const titles = [
-			...store.layers(surface.id).flatMap(({ on, session }) => (on ? [session.title || session.prompt] : [])),
+			...going.map(({ id, changes }) => {
+				const session = store.session(id);
+				const title = session?.title || session?.prompt || "";
+				return changes.length > 1 ? `${title} (${changes.length})` : title;
+			}),
 			...landed,
 		];
-		const unnamed = Math.max(0, surface.unpublishedChangeCount - landed.length);
-		const count = titles.length + unnamed;
+		const count = going.reduce((sum, { changes }) => sum + changes.length, landed.length + unnamed);
 		if (count < 2 || store.state.mode === "live") return { count, says: "" };
 		const named = unnamed ? [...titles, t("{count} more", { count: unnamed })] : titles;
 		return {
@@ -1279,6 +1285,28 @@ export class SurfaceSitePanel {
 				titles: new Intl.ListFormat(presentationLocale(), { type: "conjunction" }).format(named),
 			}),
 		};
+	}
+
+	#buildsOn(surface: SurfaceSummary): string {
+		const store = this.#host.store;
+		const sessions = store.workspace(surface.id)?.activeSessions ?? [];
+		const on = new Set(store.layerSelection(surface.id).map(({ id }) => id));
+		const bases = new Set(
+			sessions
+				.filter(({ id }) => on.has(id))
+				.flatMap(({ changes }) =>
+					changes.flatMap((change) => [...change.dependsOnChangeIds, ...(change.previewBaseChangeIds ?? [])]),
+				),
+		);
+		const missing = sessions.filter(
+			(session) =>
+				!on.has(session.id) && session.changes.some((change) => change.status === "staged" && bases.has(change.id)),
+		);
+		if (!missing.length) return "";
+		const titles = missing.map((session) => `“${session.title || session.prompt}”`);
+		return t("It builds on another change. Switch on {titles} too.", {
+			titles: new Intl.ListFormat(presentationLocale(), { type: "conjunction" }).format(titles),
+		});
 	}
 
 	#armedNote(surface: SurfaceSummary, word: PublishWord): string {

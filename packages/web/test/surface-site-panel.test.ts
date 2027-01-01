@@ -1004,6 +1004,56 @@ describe("reviewing website proposals", () => {
 			done();
 		});
 
+		it("counts the changes that go and not the pieces of work, so that the number and the calls are one", async () => {
+			const many = session([], {
+				id: HERO,
+				title: "New hero",
+				changes: ["one", "two", "three"].map((id, index) => change(id, index + 1, "staged", { sessionId: HERO })),
+				openChangeCount: 3,
+			});
+			const landed = layer("landed", "New footer", "footer-change", "merged");
+			const { store, settle, text, done } = await sitePanel({
+				sessions: [many, layer(SUMMIT, "Summit plan", SUMMIT_CHANGE)],
+				recentHistory: [landed],
+				shown: { unpublishedChangeCount: 1, hasUnpublishedChanges: true },
+			});
+			const going = () => store.layerSelection(SURFACE).flatMap(({ changes }) => changes).length + 1;
+			expect([text('[data-key="publish"]'), going()]).toEqual(["Publish 5 changes", 5]);
+			follow(store, need(HERO));
+			await settle();
+			store.closeDrawer();
+			await settle();
+			expect([text('[data-key="publish"]'), going()]).toEqual(["Publish 4 changes", 4]);
+			expect(text(".surface-site-together")).toBe("Shows 4 changes together: New hero (3) and Change 1");
+			done();
+		});
+
+		it("says which other change it builds on when it cannot be shown without it", async () => {
+			const based = session([], {
+				id: SUMMIT,
+				title: "Summit plan",
+				changes: [change(SUMMIT_CHANGE, 1, "staged", { sessionId: SUMMIT, dependsOnChangeIds: [HERO_CHANGE] })],
+				openChangeCount: 1,
+			});
+			const { store, client, settle, text, done } = await sitePanel({
+				sessions: [layer(HERO, "New hero", HERO_CHANGE), based],
+			});
+			vi.mocked(client.setPreviewSelection).mockImplementation(async (_id, selection) => {
+				const { primary, ...state } = workspace([]).previewState;
+				return {
+					...state,
+					primary: { ...primary, status: "conflicted", toggledChangeIds: [...selection.toggledChangeIds] },
+				};
+			});
+			follow(store, need(SUMMIT));
+			await settle();
+			store.closeDrawer();
+			await settle();
+			expect(text(".surface-site-publish-idle")).toContain("It builds on another change. Switch on “New hero” too.");
+			expect(text(".surface-site-publish-idle")).not.toContain("These changes clash");
+			done();
+		});
+
 		it("lets the others be switched on, and then says how many go", async () => {
 			const { store, client, press, settle, text, done } = await sitePanel({ sessions: three() });
 			follow(store, need(SUMMIT));
