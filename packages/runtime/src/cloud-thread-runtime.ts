@@ -407,7 +407,12 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 				});
 				const writesOutside = tools.some(({ name }) => name === "send_mail");
 				const remembers = turn.resumes !== null;
-				const names = { set: recorded.secretNames, leftOut: recorded.threadSecrets?.leftOut ?? [] };
+				const names = {
+					set: recorded.secretNames,
+					leftOut: recorded.threadSecrets?.leftOut ?? [],
+					notReleased: recorded.threadSecrets?.notReleased ?? [],
+					connectionsNotReleased: recorded.threadSecrets?.connectionsNotReleased ?? [],
+				};
 				const before = recorded.earlierTurns.at(-1);
 				// WHY: a round that left has submitted its turn; one that was cut off has not, whatever starts the next one.
 				const wasCut = before !== undefined && before.submitted === null;

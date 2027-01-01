@@ -172,11 +172,64 @@ describe("the secrets of its things", () => {
 		const { error } = await f.run();
 		expect(error).toBeUndefined();
 		expect(f.claudes[0]?.heard[0]).toContain("Set in your shell: PAY_KEY. Not set, because different things");
+		expect(f.claudes[0]?.heard[0]).not.toContain("not released");
+	});
+
+	it("are named as not released when nobody has released them for agents", async () => {
+		const f = await threadTurnFixture({
+			context: {
+				secretNames: [],
+				threadSecrets: { things: [], leftOut: [], notReleased: [{ name: "MAIL_KEY", things: [] }] },
+			},
+		});
+		expect((await f.run()).error).toBeUndefined();
+		expect(f.claudes[0]?.heard[0]).toMatch(/Secrets not released for agents yet.*never for its value: MAIL_KEY\./);
+		expect(f.claudes[0]?.heard[0]).not.toContain("Connections somebody here");
+	});
+
+	it.each([
+		[["https://a.example/?key=x"]],
+		[["https://a.example/x"]],
+		[["https://me:x@a.example"]],
+		[["a.example"]],
+		[["https://a.example", "https://a.example"]],
+		[[1]],
+		["https://a.example"],
+	])("are refused with a connection that is no bare address (%#)", async (connectionsNotReleased) => {
+		const f = await threadTurnFixture({
+			context: { threadSecrets: { things: [], leftOut: [], connectionsNotReleased } },
+		});
+		expect(String((await f.run()).error)).toContain("CODING_TURN_CONTEXT_INVALID");
+		expect(f.claudes).toHaveLength(0);
+	});
+
+	it("come with the connections it does not get, in whatever spelling their address has", async () => {
+		const connectionsNotReleased = ["https://MCP.example.com:443", "http://localhost:8080"];
+		const f = await threadTurnFixture({
+			context: { threadSecrets: { things: [], leftOut: [], connectionsNotReleased } },
+		});
+		expect((await f.run()).error).toBeUndefined();
+		expect(f.claudes[0]?.heard[0]).toContain("for now: https://MCP.example.com:443, http://localhost:8080.");
 	});
 
 	it.each([
 		["a value beside the name", { things: [{ surfaceId, names: ["A"], values: ["x"] }], leftOut: [] }],
 		["a name that is none", { things: [], leftOut: ["a b"] }],
+		["an unreleased name that is none", { things: [], leftOut: [], notReleased: [{ name: "a b", things: [] }] }],
+		["an unreleased name alone", { things: [], leftOut: [], notReleased: ["MAIL_KEY"] }],
+		[
+			"an unreleased name said twice",
+			{ things: [], leftOut: [], notReleased: [1, 2].map(() => ({ name: "A", things: [] })) },
+		],
+		[
+			"an unreleased name of a thing without an id",
+			{ things: [], leftOut: [], notReleased: [{ name: "A", things: ["shop"] }] },
+		],
+		[
+			"a value beside an unreleased name",
+			{ things: [], leftOut: [], notReleased: [{ name: "A", things: [], value: "x" }] },
+		],
+		["a field nobody knows", { things: [], leftOut: [], values: [] }],
 		["a thing without an id", { things: [{ surfaceId: "shop", names: [] }], leftOut: [] }],
 	])("are refused with %s", async (_what, threadSecrets) => {
 		const f = await threadTurnFixture({ context: { threadSecrets } });

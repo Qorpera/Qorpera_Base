@@ -398,6 +398,7 @@ async function playRounds(session, runtime, scratch) {
 		return (await thread()).due;
 	};
 	assert.notEqual(await due(), "words", "Without the mail it stays an offer, so there is nothing to tell outside");
+	await session.run("update auth.users set email_confirmed_at = clock_timestamp() where id = pg_temp.cis_dana();");
 	await session.run(
 		"create or replace function public.qorpera_agreement_mails_on() returns boolean language sql stable security definer set search_path = '' as 'select true';",
 	);

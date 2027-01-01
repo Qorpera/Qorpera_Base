@@ -12,6 +12,7 @@ import {
 	type JsonValue,
 	parseCloudCodingPullRequest,
 	parseCloudCodingRepository,
+	type ThreadSecretNotReleased,
 	type ThreadSecrets,
 	UUID_PATTERN as UUID,
 } from "@qorpera/contracts";
@@ -772,8 +773,32 @@ function parseSecretNames(value: unknown): readonly string[] {
 	return Object.freeze([...names].sort());
 }
 
+function parseNotReleased(value: unknown): readonly ThreadSecretNotReleased[] {
+	if (!Array.isArray(value)) throw new Error("CODING_TURN_CONTEXT_INVALID");
+	const secrets = value.map((entry) => closedRecord(entry, ["name", "things"]));
+	parseSecretNames(secrets.map(({ name }) => name));
+	return secrets.map(({ name, things }) => {
+		if (!Array.isArray(things) || things.length > 256 || new Set(things).size !== things.length)
+			throw new Error("CODING_TURN_CONTEXT_INVALID");
+		if (!things.every((thing) => typeof thing === "string" && UUID.test(thing)))
+			throw new Error("CODING_TURN_CONTEXT_INVALID");
+		return { name: name as string, things: things as string[] };
+	});
+}
+
+// WHY: a path, a query or a user name in an address can hold a key, and these addresses go into a prompt.
+const SERVICE_ORIGIN = /^https?:\/\/[^\s/?#@\\]{1,260}$/;
+
+function parseServiceOrigins(value: unknown): readonly string[] {
+	if (!Array.isArray(value) || value.length > 256 || new Set(value).size !== value.length)
+		throw new Error("CODING_TURN_CONTEXT_INVALID");
+	if (!value.every((origin) => typeof origin === "string" && SERVICE_ORIGIN.test(origin)))
+		throw new Error("CODING_TURN_CONTEXT_INVALID");
+	return value as string[];
+}
+
 function parseThreadSecrets(value: unknown): ThreadSecrets {
-	const secrets = closedRecord(value, ["things", "leftOut"]);
+	const secrets = closedRecord(value, ["things", "leftOut"], ["notReleased", "connectionsNotReleased"]);
 	if (!Array.isArray(secrets.things) || secrets.things.length > 256) throw new Error("CODING_TURN_CONTEXT_INVALID");
 	return {
 		things: secrets.things.map((entry) => {
@@ -783,6 +808,10 @@ function parseThreadSecrets(value: unknown): ThreadSecrets {
 			return { surfaceId: thing.surfaceId, names: parseSecretNames(thing.names) };
 		}),
 		leftOut: parseSecretNames(secrets.leftOut),
+		...(secrets.notReleased === undefined ? {} : { notReleased: parseNotReleased(secrets.notReleased) }),
+		...(secrets.connectionsNotReleased === undefined
+			? {}
+			: { connectionsNotReleased: parseServiceOrigins(secrets.connectionsNotReleased) }),
 	};
 }
 

@@ -1,4 +1,4 @@
-import type { ThreadAgreement, ThreadHandInBrief, ThreadWord } from "@qorpera/contracts";
+import type { ThreadAgreement, ThreadHandInBrief, ThreadSecretNotReleased, ThreadWord } from "@qorpera/contracts";
 import { CLOUD_AGENT_VISION_PATH } from "./cloud-agent-head.ts";
 import type { ThreadTurnRead } from "./cloud-thread-calls.ts";
 
@@ -292,9 +292,19 @@ function fitted(parts: readonly Part[]): string {
 export interface ThreadShellNames {
 	readonly set: readonly string[];
 	readonly leftOut: readonly string[];
+	readonly notReleased: readonly ThreadSecretNotReleased[];
+	readonly connectionsNotReleased: readonly string[];
 }
 
-function shellNames({ set, leftOut }: ThreadShellNames): string[] {
+function shellNames(
+	turn: ThreadTurnRead,
+	{ set, leftOut, notReleased, connectionsNotReleased }: ThreadShellNames,
+): string[] {
+	const ofThings = ({ name, things }: ThreadSecretNotReleased): string => {
+		const titles = things.map((id) => turn.things.find(({ surfaceId }) => surfaceId === id)?.title);
+		const whose = titles.map((title) => (title === undefined ? "another thing" : inQuotes(title))).join(", ");
+		return things.length > 0 ? `${name} (of ${whose})` : name;
+	};
 	const said = [
 		...(set.length > 0 ? [`Set in your shell: ${set.join(", ")}.`] : []),
 		...(leftOut.length > 0
@@ -303,14 +313,26 @@ function shellNames({ set, leftOut }: ThreadShellNames): string[] {
 				]
 			: []),
 	];
-	return said.length > 0 ? [short(said.join(" "), 2_000, " (`env` in your shell shows the rest)")] : [];
+	return [
+		...(said.length > 0 ? [short(said.join(" "), 2_000, " (`env` in your shell shows the rest)")] : []),
+		...(notReleased.length > 0
+			? [
+					`Secrets not released for agents yet, so not in your shell. The check of a hand-in goes without them too, so one can fail for that alone. That is no fault in your work. If you need one, ask with \`ask_member\` whether somebody releases it, never for its value: ${short(notReleased.map(ofThings).join(", "), 1_000, " (and more)")}.`,
+				]
+			: []),
+		...(connectionsNotReleased.length > 0
+			? [
+					`Connections somebody here is signed in to are not released for agents yet, so you have none of them. That is no fault, and nobody can release one for now: ${short(connectionsNotReleased.map(oneLine).join(", "), 1_000, " (and more)")}.`,
+				]
+			: []),
+	];
 }
 
 export function threadPrompt(
 	turn: ThreadTurnRead,
 	remembers: boolean,
 	newMachine = false,
-	names: ThreadShellNames = { set: [], leftOut: [] },
+	names: ThreadShellNames = { set: [], leftOut: [], notReleased: [], connectionsNotReleased: [] },
 	wasCut = false,
 	writesOutside = true,
 ): string {
@@ -370,7 +392,7 @@ export function threadPrompt(
 			before("Said here before"),
 			whole("sent letters", SENT_TITLE, sent(turn)),
 			stays(behind.length > 0 ? things({ ...turn, things: behind }) : [], "Your copies"),
-			stays(shellNames(names)),
+			stays(shellNames(turn, names)),
 			whole("others", othersTitle(turn), others(turn)),
 		]);
 	}
@@ -391,7 +413,7 @@ export function threadPrompt(
 		stays(machine),
 		arrived,
 		stays(things(turn), "What the company has made"),
-		stays(shellNames(names)),
+		stays(shellNames(turn, names)),
 		work,
 		agreed,
 		asked,
