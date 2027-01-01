@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { lstat, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
@@ -185,6 +185,68 @@ describe("code-host surfaces multi-change engine", () => {
 		expect(undone.state).toBe("undone");
 		expect(await exists(join(f.code, "main/hero.css"))).toBe(false);
 		expect(await readFile(join(f.code, "main/faq.html"), "utf8")).toBe("<section>Danish FAQ</section>\n");
+	}, 20_000);
+
+	it("moves a session's branch and leaves the worktree's own Git files as the session's machine left them", async () => {
+		const f = await keptFixture();
+		const [s, other] = [await f.startSession(), await f.startSession()];
+		const mine = await s.commit(
+			{ "hero.css": ".hero { padding: 48px; }\n", "old.txt": "old\n" },
+			"Tune hero padding",
+		);
+		const theirs = await other.commit({ "faq.html": "<section>FAQ</section>\n" }, "Add FAQ");
+		const landed = await cherryPickChangeUnits(f.job, {
+			repository: f.repository,
+			expectMainSha: f.baseSha,
+			changes: [{ changeId: randomUUID(), parentSha: f.baseSha, headSha: theirs, title: "Add FAQ" }],
+		});
+		const admin = join(f.repo, "worktrees", s.workerId);
+		const own = async () => {
+			const files = (await readdir(admin, { recursive: true, withFileTypes: true })).filter((entry) =>
+				entry.isFile(),
+			);
+			const paths = files
+				.map((entry) => join(entry.parentPath, entry.name))
+				.filter((path) => path !== join(admin, "index"));
+			return Object.fromEntries(
+				await Promise.all(paths.sort().map(async (path) => [path, await readFile(path, "utf8")] as const)),
+			);
+		};
+		const before = await own();
+		expect(before[join(admin, "logs/HEAD")]).toContain("Tune hero padding");
+
+		const moved = await rebaseSessionChanges(f.job, {
+			repository: f.repository,
+			workerId: s.workerId,
+			ontoSha: landed.mainAfter,
+			updateBranchRef: true,
+			remainingChanges: [
+				{ changeId: randomUUID(), parentSha: f.baseSha, headSha: mine, title: "Tune hero padding" },
+			],
+		});
+		if (moved.status !== "clean") throw new Error(`the branch was not moved: ${JSON.stringify(moved)}`);
+		expect(await own()).toEqual(before);
+		expect(await f.git(s.worktree, "rev-parse", "HEAD")).toBe(moved.branchHeadSha);
+		expect(await f.git(s.worktree, "status", "--porcelain")).toBe("");
+		expect(await readFile(join(s.worktree, "faq.html"), "utf8")).toBe("<section>FAQ</section>\n");
+
+		const back = await rebaseSessionChanges(f.job, {
+			repository: f.repository,
+			workerId: s.workerId,
+			ontoSha: landed.mainAfter,
+			updateBranchRef: true,
+			remainingChanges: [],
+			allowedBranchTips: [moved.branchHeadSha],
+		});
+		expect(back).toMatchObject({ status: "clean", branchHeadSha: landed.mainAfter, worktreeSynced: true });
+		expect(await own()).toEqual(before);
+		expect([await exists(join(s.worktree, "hero.css")), await exists(join(s.worktree, "old.txt"))]).toEqual([
+			false,
+			false,
+		]);
+		expect(await f.git(s.worktree, "status", "--porcelain")).toBe("");
+		const next = await s.commit({ "next.txt": "next\n" }, "And on");
+		expect(await f.git(s.worktree, "rev-parse", `${next}^`)).toBe(landed.mainAfter);
 	}, 20_000);
 
 	it("rebases clean peer sessions and reports exact conflict paths on overlapping peer sessions", async () => {
