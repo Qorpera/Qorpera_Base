@@ -25,7 +25,7 @@ begin
 		'profile_id', pg_temp.clp_company(), 'environment_id', v_environment, 'mailbox_id', v_box, 'received_at', clock_timestamp() - interval '1 hour', 'from_address', 'kim@example.com', 'from_name', 'Kim', 'subject', 'Flat tyre', 'delivered_to', '{}',
 		'recipients_to', '[]'::jsonb, 'recipients_cc', '[]'::jsonb, 'authentication', '{}'::jsonb, 'automated', false, 'attachments', '[]'::jsonb, 'sender_unchecked', false))).*;
 	set local session_replication_role = origin;
-	perform pg_temp.base_assert(pg_temp.lt_reads(pg_temp.cis_dana(), v_mine) = '{"schema":"qorpera.letters/v1","letters":[],"more":false}', 'nobody has written yet');
+	perform pg_temp.base_assert(pg_temp.lt_reads(pg_temp.cis_dana(), v_mine) @> '{"schema":"qorpera.letters/v1","letters":[],"more":false}', 'nobody has written yet');
 	v_binding := pg_temp.tr_starts();
 	v_run := (v_binding ->> 'runId')::uuid;
 	v := pg_temp.tr_calls(v_binding, 'qorpera_send_agent_mail', '{"p_call_id":"m1","p_request":{"from":"hello","to":["kim@example.com"],"subject":"A time for your bike","text":"Hello Kim. We come on Wednesday at ten."}}');

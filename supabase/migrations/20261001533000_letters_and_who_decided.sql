@@ -271,10 +271,12 @@ $patch$],
 	array['public.qorpera_record_action_review(jsonb,jsonb)', $patch$			or v_run.requested_by_user_id is null then
 $patch$, $patch$			or v_run.requested_by_user_id is null or p_review ->> 'tool' = 'send_mail' and public.qorpera_letters_ask_first(v_run.profile_id) then
 $patch$],
-	array['public.qorpera_company_needs(uuid,uuid,timestamptz)', $patch$			(card.told ->> 'count')::integer, null, null, null::uuid, (card.told ->> 'sessionId')::uuid,$patch$,
-		$patch$			(card.told ->> 'count')::integer - letters.waiting, null, null, null::uuid, (card.told ->> 'sessionId')::uuid,$patch$],
-	array['public.qorpera_company_needs(uuid,uuid,timestamptz)', $patch$		from jsonb_array_elements(public.qorpera_list_member_waiting_work(p_profile_id) -> 'agents') as card(told)
-$patch$, $patch$		from jsonb_array_elements(public.qorpera_list_member_waiting_work(p_profile_id) -> 'agents') as card(told)
+	array['public.qorpera_company_needs(uuid,uuid,timestamptz)', $patch$			(card.told ->> 'count')::integer, null, null, null::uuid, (card.told ->> 'sessionId')::uuid,
+			(card.told ->> 'staffAgentId')::uuid, (card.told ->> 'latestAt')::timestamptz
+		from jsonb_array_elements(public.qorpera_list_member_waiting_work(p_profile_id) -> 'agents') as card(told)
+$patch$, $patch$			(card.told ->> 'count')::integer - letters.waiting, null, null, null::uuid, (card.told ->> 'sessionId')::uuid,
+			(card.told ->> 'staffAgentId')::uuid, (card.told ->> 'latestAt')::timestamptz
+		from jsonb_array_elements(public.qorpera_list_member_waiting_work(p_profile_id) -> 'agents') as card(told)
 		cross join lateral (select case when card.told ->> 'kind' = 'approval' then count(*)::integer else 0 end as waiting from public.qorpera_letters_waiting(p_profile_id) as letter
 			where p_user_id = auth.uid() and letter.card_session_id = (card.told ->> 'sessionId')::uuid) as letters
 		where (card.told ->> 'count')::integer > letters.waiting

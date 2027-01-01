@@ -23,6 +23,18 @@ begin
 	return v_id;
 end $$;
 create function pg_temp.lw_box() returns text language sql as $$ select mailbox.local_part from public.qorpera_company_mailboxes as mailbox where mailbox.profile_id = pg_temp.clp_company() and mailbox.removed_at is null order by mailbox.created_at limit 1 $$;
+create function pg_temp.lw_mailbox() returns public.qorpera_company_mailboxes language plpgsql as $$
+declare v_hook uuid := extensions.gen_random_uuid(); v_box public.qorpera_company_mailboxes%rowtype; v_environment uuid;
+begin
+	select environment_id into v_environment from public.qorpera_company_cofounders where profile_id = pg_temp.clp_company();
+	update public.qorpera_mail_settings set domain = 'mail.example.test', enabled = true, sending = true;
+	set local session_replication_role = replica;
+	insert into public.qorpera_event_hooks select (jsonb_populate_record(null::public.qorpera_event_hooks, jsonb_build_object('id', v_hook, 'profile_id', pg_temp.clp_company(), 'environment_id', v_environment,
+		'name', 'hello', 'purpose', 'mail', 'proof', 'mail', 'address', repeat('h', 43), 'status', 'active', 'max_body_bytes', 262144, 'per_minute', 60, 'created_by_user_id', pg_temp.cis_dana(), 'created_at', clock_timestamp(), 'updated_at', clock_timestamp()))).*;
+	insert into public.qorpera_company_mailboxes(hook_id, profile_id, environment_id, local_part, created_by_user_id) values (v_hook, pg_temp.clp_company(), v_environment, 'hello', pg_temp.cis_dana()) returning * into v_box;
+	set local session_replication_role = origin;
+	return v_box;
+end $$;
 savepoint lw_ready;
 
 do $$
@@ -66,13 +78,13 @@ declare v_mail uuid := extensions.gen_random_uuid(); v jsonb; v_waits uuid; v_bo
 begin
 	perform pg_temp.lw_as(pg_temp.cis_dana());
 	update public.qorpera_profile_members set role = 'admin' where profile_id = pg_temp.clp_company() and user_id = pg_temp.cis_dana();
-	select mailbox.* into v_box from public.qorpera_company_mailboxes as mailbox where mailbox.profile_id = pg_temp.clp_company() and mailbox.removed_at is null order by mailbox.created_at limit 1;
+	v_box := pg_temp.lw_mailbox();
+	perform pg_temp.tr_starts();
+	perform pg_temp.lw_as(pg_temp.cis_dana());
 	perform pg_temp.base_assert(v_box.id is not null and pg_temp.lw_run() is not null and pg_temp.lw_open() is not null, 'there is a mailbox, a round and a conversation');
 	set local session_replication_role = replica;
-	update public.qorpera_mail_settings set enabled = true, sending = true;
-	insert into public.qorpera_company_mail_outbox select (jsonb_populate_record(null::public.qorpera_company_mail_outbox, jsonb_build_object('id', v_mail, 'profile_id', v_box.profile_id, 'environment_id', v_box.environment_id, 'mailbox_id', v_box.id, 'run_id', pg_temp.lw_run(), 'call_id', 's1',
-		'staff_agent_id', extensions.gen_random_uuid(), 'from_name', 'Answers', 'recipients_to', array['kim@example.com'], 'recipients_cc', '{}'::text[], 'subject', 'Your flat tyre', 'body', 'We come on Wednesday.', 'status', 'sent', 'attempt_count', 1, 'thread', repeat('k', 43),
-		'next_attempt_at', now(), 'created_at', clock_timestamp(), 'settled_at', clock_timestamp()))).*;
+	insert into public.qorpera_company_mail_outbox(id, profile_id, environment_id, mailbox_id, run_id, call_id, staff_agent_id, from_name, recipients_to, subject, body, status, attempt_count, thread, settled_at)
+	values (v_mail, v_box.profile_id, v_box.environment_id, v_box.id, pg_temp.lw_run(), 's1', extensions.gen_random_uuid(), 'Answers', array['kim@example.com'], 'Your flat tyre', 'We come on Wednesday.', 'sent', 1, repeat('k', 43), clock_timestamp());
 	set local session_replication_role = origin;
 	perform pg_temp.base_assert(pg_temp.lw_letters() #>> '{letters,0,why,kind}' = 'unknown', '4: what nobody knows is not made up: ' || (pg_temp.lw_letters() #>> '{letters,0,why}'));
 	perform pg_temp.lw_asks('s1', 'kim@example.com', '{"decision":"allow","approver_scope":null,"card_session_id":null}');
@@ -120,6 +132,34 @@ begin
 	v := pg_temp.tr_dana(format('select public.qorpera_set_letters_ask_first(%L, true)', pg_temp.clp_company()));
 	perform pg_temp.base_assert((v ->> 'on')::boolean and v ->> 'by' is not null and public.qorpera_letters_ask_first(pg_temp.clp_company()) and pg_temp.lw_letters() #>> '{askFirst,on}' = 'true', '8: it is said who switched it on: ' || v::text);
 	perform pg_temp.base_assert((select count(*) = 2 from regexp_matches((select f.prosrc from pg_proc as f where f.oid = 'public.qorpera_record_action_review(jsonb,jsonb)'::regprocedure), 'qorpera_letters_ask_first', 'g')), '8: and the review of every letter asks for it');
+end $$;
+rollback to savepoint lw_ready;
+do $$
+declare v_binding jsonb; v jsonb; v_word jsonb; v_next uuid := extensions.gen_random_uuid();
+	c_review constant jsonb := '{"tool":"send_mail","effect":"external","argumentSha256":"%s","action":{"title":"Send an email","arguments":"{}"},"decision":"allow","ruleIds":[],"builtIn":"none","reason":"An answer to a customer.","proposedRule":null,"reviewerModel":"m"}';
+begin
+	update public.qorpera_profile_members set role = 'admin' where profile_id = pg_temp.clp_company() and user_id = pg_temp.cis_dana();
+	v_binding := pg_temp.tr_starts();
+	v := pg_temp.tr_calls(v_binding, 'qorpera_record_action_review', jsonb_build_object('p_review', c_review || jsonb_build_object('callId', 'r1', 'argumentSha256', repeat('1', 64))));
+	perform pg_temp.base_assert((select review.decision = 'allow' from public.qorpera_action_reviews as review where review.call_id = 'r1'), '9: an answer goes by itself: ' || v::text);
+	perform pg_temp.tr_dana(format('select public.qorpera_set_letters_ask_first(%L, true)', pg_temp.clp_company()));
+	v := pg_temp.tr_calls(v_binding, 'qorpera_record_action_review', jsonb_build_object('p_review', c_review || jsonb_build_object('callId', 'r2', 'argumentSha256', repeat('2', 64))));
+	perform pg_temp.base_assert((select review.decision = 'ask' and review.approver_scope = 'owners_admins' and public.qorpera_letter_asks(review) ->> 'kind' = 'every_letter' from public.qorpera_action_reviews as review where review.call_id = 'r2'),
+		'9: and is asked about once they want that: ' || v::text);
+	v := pg_temp.tr_calls(v_binding, 'qorpera_record_action_review', jsonb_build_object('p_review', c_review || jsonb_build_object('callId', 'r3', 'tool', 'call_service', 'argumentSha256', repeat('3', 64))));
+	perform pg_temp.base_assert((select review.decision = 'allow' from public.qorpera_action_reviews as review where review.call_id = 'r3'), '9: but nothing else is: ' || v::text);
+
+	v_word := pg_temp.tr_dana(format('select public.qorpera_say_to_threads(%L, %L, %L)', pg_temp.clp_company(), extensions.gen_random_uuid(), 'We close on Mondays'));
+	perform pg_temp.base_assert(jsonb_array_length(v_word -> 'threads') = (v_word ->> 'of')::integer and v_word #>> '{threads,0,name}' is not null and (select count(*) from jsonb_array_elements(v_word -> 'threads') as thread(value) where (thread.value ->> 'heard')::boolean) = (v_word ->> 'heard')::integer,
+		'10: it names who has heard it and who has not: ' || v_word::text);
+	v := pg_temp.tr_dana(format('select public.qorpera_correct_standing_word(%L, %L, %L)', v_word ->> 'wordId', v_next, 'We close on Tuesdays'));
+	perform pg_temp.base_assert(v ->> 'says' = 'We close on Tuesdays' and pg_temp.tr_dana(format('select public.qorpera_correct_standing_word(%L, %L, %L)', v_word ->> 'wordId', v_next, 'We close on Tuesdays')) ->> 'wordId' = v ->> 'wordId', '10: corrected in one step, and once');
+	v := pg_temp.tr_dana(format('select public.qorpera_read_standing_words(%L)', pg_temp.clp_company()));
+	perform pg_temp.base_assert(jsonb_array_length(v -> 'words') = 1 and v #>> '{words,0,says}' = 'We close on Tuesdays' and v #>> '{takenBack,0,says}' = 'We close on Mondays', '10: only the new one stands: ' || v::text);
+	begin
+		perform pg_temp.tr_dana(format('select public.qorpera_correct_standing_word(%L, %L, %L)', v_word ->> 'wordId', extensions.gen_random_uuid(), 'We close on Sundays'));
+		raise exception 'corrected twice' using errcode = 'XX000';
+	exception when sqlstate '55000' then null; end;
 end $$;
 rollback to savepoint lw_ready;
 rollback;
