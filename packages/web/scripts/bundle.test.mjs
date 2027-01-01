@@ -6,7 +6,8 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
 import { build } from "esbuild";
-import { bundleLayout, bundleOptions, rewriteIndex, siteDoorAssets, VENDORED_SCRIPTS } from "./bundle.mjs";
+import { CHANGED, checksums, PDFJS_INTEGRITY, PDFJS_VENDOR, PDFJS_VERSION, PUBLISHED } from "../../../scripts/vendor-pdfjs.mjs";
+import { bundleLayout, bundleOptions, pdfAssets, rewriteIndex, siteDoorAssets, VENDORED_SCRIPTS } from "./bundle.mjs";
 import { prepareDeployment } from "./deployment.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -247,6 +248,35 @@ test("the app requests the current site door and the door requests the current p
 	const dev = siteDoorAssets({ root, serve: true });
 	assert.equal(dev.url, "./site-door/");
 	assert.equal(dev.html, template);
+});
+
+test("the PDF library is the pinned release, without its script engine, and no page of the app holds it", async () => {
+	const { layout, text } = await built;
+	const source = JSON.parse(readFileSync(join(root, "src/vendor/pdfjs/SOURCE.json"), "utf8"));
+	assert.equal(source.package, `pdfjs-dist@${PDFJS_VERSION}`);
+	assert.equal(source.integrity, PDFJS_INTEGRITY);
+	assert.deepEqual(source.files, checksums());
+	assert.deepEqual(source.changed, CHANGED);
+	assert.deepEqual(Object.keys(PUBLISHED), Object.keys(CHANGED));
+	for (const [file, changes] of Object.entries(CHANGED)) {
+		let code = readFileSync(join(PDFJS_VENDOR, file), "utf8");
+		for (const [was, is] of [...changes].reverse()) {
+			const parts = code.split(is);
+			assert.equal(parts.length, 2, `${file} must hold this once: ${is}`);
+			code = parts.join(was);
+		}
+		assert.equal(createHash("sha256").update(code).digest("hex"), PUBLISHED[file], `${file} is not the published one`);
+	}
+	assert.deepEqual(Object.keys(source.files).filter((file) => /quickjs|sandbox/i.test(file)), []);
+	assert.deepEqual(inputsOf(layout, layout.files).filter((path) => /vendor\/pdfjs|pdf-frame\/(?:frame|guard|reader|painter)/.test(path)), []);
+	const pdf = pdfAssets({ root });
+	assert.ok(pdf.files.every(({ file }) => /^build\/pdf-(?:frame|reader|painter|data)-[\da-f]{12}(?:\.js$|\/)/.test(file)));
+	const [frame, reader, painter] = pdf.files;
+	assert.ok(pdf.html.includes(`<script src="../${frame.file}"></script>`));
+	assert.ok(layout.files.some((file) => file.endsWith(".js") && text[file].includes(reader.file) && text[file].includes(painter.file)));
+	assert.ok(["qorperaPdfGrow", "qorperaPdfImage", "qorperaPdfFree"].every((name) => Buffer.from(reader.bytes).includes(name)));
+	assert.ok(Buffer.from(painter.bytes).includes("qorperaPdfFree"));
+	for (const { bytes } of [frame, reader, painter]) assert.doesNotMatch(Buffer.from(bytes).toString("utf8"), /\beval\(|new Function\(|importScripts/);
 });
 
 test("the deployment manifest checksums every script and stylesheet the build made", async () => {

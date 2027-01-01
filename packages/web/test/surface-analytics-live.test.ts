@@ -24,6 +24,7 @@ import {
 	withPrevious,
 	withUnit,
 } from "../src/app/views/surface-blocks/live.ts";
+import "../src/app/views/surface-blocks/chart-engine.ts";
 import { SurfaceLayoutView } from "../src/app/views/surface-layout-view.ts";
 import { setLanguagePreference, setTimeZonePreference } from "../src/ui/preferences.ts";
 import { fakeClient, storeWith, summary } from "./surface-fixtures.ts";
@@ -180,7 +181,7 @@ async function settle(): Promise<void> {
 }
 
 async function chartOption(host: HTMLElement) {
-	await vi.waitFor(() => expect(getInstanceByDom(host)?.getOption()).toBeTruthy(), { timeout: 5_000, interval: 10 });
+	await vi.waitFor(() => expect(getInstanceByDom(host)?.getOption()).toBeTruthy(), { timeout: 1_000, interval: 10 });
 	return getInstanceByDom(host)!.getOption() as {
 		xAxis: { data?: string[] }[];
 		series: { name?: string; data?: unknown[]; itemStyle?: { color?: string } }[];
@@ -492,7 +493,7 @@ describe("live asks on the page", () => {
 				expect(found && getInstanceByDom(found)).toBeTruthy();
 				return found!;
 			},
-			{ timeout: 5_000, interval: 10 },
+			{ timeout: 1_000, interval: 10 },
 		);
 		const days = numbers.watches.find((watch) => watch.asked.question === "orders-days")!;
 		days.push(

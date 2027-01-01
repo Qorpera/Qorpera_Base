@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readApps } from "../src/app/interface-apps.ts";
 import { downloadOffer, memberSystem } from "../src/app/program-download.ts";
 import { AppPanel, type AppPanelHost } from "../src/app/views/app-panel.ts";
+import "../src/app/views/lazy-ops.ts";
 import { ProgramPage, readProgram } from "../src/app/views/program-page.ts";
 import { openMenu } from "../src/ui/context-menu.ts";
 import { setLanguagePreference } from "../src/ui/preferences.ts";
@@ -242,6 +243,14 @@ describe("a program's page", () => {
 	});
 });
 
+async function withinASecond(work: Promise<void>): Promise<void> {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const late = new Promise<never>((_, reject) => {
+		timer = setTimeout(() => reject(new Error("The page took longer than a second")), 1_000);
+	});
+	await Promise.race([work, late]).finally(() => clearTimeout(timer));
+}
+
 describe("a program app's page in the client", () => {
 	it("draws the program natively, never in a frame, and says when it has no version", async () => {
 		const fake = await company();
@@ -289,12 +298,12 @@ describe("a program app's page in the client", () => {
 		expect(panel.el.querySelector(".side-panel-body.is-program")).not.toBeNull();
 		const shown = panel.el.querySelector(".program-page");
 		changed();
-		await panel.reload(false);
+		await withinASecond(panel.reload(false));
 		expect(panel.el.querySelector(".program-page")).toBe(shown);
 		expect(panel.el.querySelector(".side-panel-status")).toBeNull();
 		panel.el.querySelector<HTMLButtonElement>('.program-kind[data-kind="android"]')!.click();
 		await vi.waitFor(() => expect(holding).toBe(true));
-		await panel.reload(true);
+		await withinASecond(panel.reload(true));
 		expect(panel.el.querySelector(".program-page")).toBe(shown);
 		release();
 		await vi.waitFor(() =>
@@ -302,7 +311,7 @@ describe("a program app's page in the client", () => {
 		);
 		expect(panel.el.querySelector(".program-page")).toBe(shown);
 		fake.remove("apps/fokusur/program.json");
-		await panel.reload(true);
+		await withinASecond(panel.reload(true));
 		expect(panel.el.querySelector(".side-panel-status")?.textContent).toBe("This program has no version yet.");
 		expect(panel.el.querySelector(".program-page")).toBeNull();
 	});

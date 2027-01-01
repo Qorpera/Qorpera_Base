@@ -42,6 +42,7 @@ export const FOUNDING_LIVE_MAX_UNITS = 5000;
 const IDENTITY_TTL_MS = 60_000;
 const MAX_TRACKED_CLIENTS = 512;
 const MAX_REPLAY_GUARD_CLIENTS = 4_096;
+const MAX_WAITING_FRAMES = 32;
 
 function capMap<K, V>(map: Map<K, V>, max: number): void {
 	while (map.size > max) {
@@ -77,6 +78,18 @@ function signedBytes(
 	return new TextEncoder().encode(
 		JSON.stringify(["qorpera.founding-presence/v1", profileId, clientId, sequence, kind, ...body]),
 	);
+}
+
+interface LiveFrame {
+	source: RealtimeChannel;
+	number: number;
+	field: FoundingField;
+	text: string;
+	caret: number | null;
+	typing: boolean;
+	own: boolean;
+	signature: string;
+	checked: boolean;
 }
 
 interface Identity {
@@ -122,6 +135,7 @@ export function joinFoundingPresence(
 	const lookups = new Map<string, Promise<Identity | undefined>>();
 	const lastState = new Map<string, number>();
 	const lastLive = new Map<string, number>();
+	const waiting = new Map<string, LiveFrame[]>();
 	const lifetime = new AbortController();
 	let reported = "";
 
@@ -152,6 +166,7 @@ export function joinFoundingPresence(
 		lookups.clear();
 		lastState.clear();
 		lastLive.clear();
+		waiting.clear();
 		report([]);
 		listener.health(health);
 	};
@@ -183,7 +198,7 @@ export function joinFoundingPresence(
 		const unknown: string[] = [];
 		const now = Date.now();
 		for (const [id, entry] of identities) {
-			if (now - entry.at >= (entry.identity ? IDENTITY_TTL_MS : UNKNOWN_TTL_MS)) identities.delete(id);
+			if (!entry.identity && now - entry.at >= UNKNOWN_TTL_MS) identities.delete(id);
 		}
 		for (const remote of new Set(remotes)) {
 			const known = identities.get(remote);
@@ -212,6 +227,7 @@ export function joinFoundingPresence(
 					const at = Date.now();
 					for (const remote of unknown) {
 						const knownIdentity = found.get(remote);
+						identities.delete(remote);
 						identities.set(remote, { identity: knownIdentity, at });
 						if (!knownIdentity) {
 							lastState.delete(remote);
@@ -321,6 +337,49 @@ export function joinFoundingPresence(
 			});
 	};
 
+	const fresh = (remote: string, frame: LiveFrame): boolean =>
+		frame.source === channel && !stopped && frame.number > (lastLive.get(remote) ?? 0);
+
+	const genuine = (remote: string, publicKey: string, frame: LiveFrame): Promise<boolean> => {
+		const { number, field: at, text, caret, typing, own, signature } = frame;
+		const bytes = signedBytes(profileId, remote, number, "live", [at, text, caret, typing, own]);
+		return PresenceSignatures.verify(publicKey, bytes, signature).catch(() => false);
+	};
+
+	const makeRoom = (queued: LiveFrame[]): void => {
+		const checked = queued.filter((frame) => frame.checked).sort((a, b) => a.number - b.number);
+		if (checked.length <= MAX_WAITING_FRAMES) return;
+		const old = checked.find((frame, at) => checked.slice(at + 1).some((later) => later.field === frame.field));
+		if (old) queued.splice(queued.indexOf(old), 1);
+	};
+
+	const tellNewest = async (remote: string, person: Identity, frames: readonly LiveFrame[]): Promise<void> => {
+		const newest = new Map<FoundingField, LiveFrame>();
+		for (const frame of [...frames].sort((a, b) => b.number - a.number)) {
+			if (newest.has(frame.field) || !fresh(remote, frame)) continue;
+			if (await genuine(remote, person.publicKey, frame)) newest.set(frame.field, frame);
+		}
+		for (const frame of [...newest.values()].reverse()) {
+			if (!fresh(remote, frame)) continue;
+			lastLive.set(remote, frame.number);
+			capMap(lastLive, MAX_REPLAY_GUARD_CLIENTS);
+			const { field: at, text, caret, typing, own } = frame;
+			listener.live({ clientId: remote, userId: person.userId, field: at, text, caret, typing, own });
+		}
+	};
+
+	const takeWaiting = async (remote: string): Promise<void> => {
+		while (waiting.get(remote)?.some((frame) => fresh(remote, frame))) {
+			const person = await resolve([remote]).then(
+				(who) => who.get(remote),
+				() => undefined,
+			);
+			const frames = waiting.get(remote)?.splice(0) ?? [];
+			if (person) await tellNewest(remote, person, frames).catch(() => undefined);
+		}
+		waiting.delete(remote);
+	};
+
 	const received = (source: RealtimeChannel, payload: unknown): void => {
 		if (source !== channel || stopped || !payload || typeof payload !== "object" || Array.isArray(payload)) return;
 		const data = payload as Record<string, unknown>;
@@ -350,18 +409,23 @@ export function joinFoundingPresence(
 			typeof signature !== "string"
 		)
 			return;
-		resolve([remote])
-			.then(async (who) => {
-				const person = who.get(remote);
-				if (!person || number <= (lastLive.get(remote) ?? 0)) return;
-				const bytes = signedBytes(profileId, remote, number, "live", [at, text, caret, typing, own]);
-				if (!(await PresenceSignatures.verify(person.publicKey, bytes, signature))) return;
-				if (source !== channel || stopped || number <= (lastLive.get(remote) ?? 0)) return;
-				lastLive.set(remote, number);
-				capMap(lastLive, MAX_REPLAY_GUARD_CLIENTS);
-				listener.live({ clientId: remote, userId: person.userId, field: at, text, caret, typing, own });
-			})
-			.catch(() => undefined);
+		const key = identities.get(remote)?.identity?.publicKey;
+		const frame = { source, number, field: at, text, caret, typing, own, signature, checked: !key };
+		const queued = waiting.get(remote) ?? [];
+		queued.push(frame);
+		if (!waiting.has(remote)) {
+			waiting.set(remote, queued);
+			void takeWaiting(remote);
+		}
+		if (!key) {
+			makeRoom(queued);
+			return;
+		}
+		void genuine(remote, key, frame).then((valid) => {
+			frame.checked = valid;
+			if (!valid && queued.includes(frame)) queued.splice(queued.indexOf(frame), 1);
+			makeRoom(queued);
+		});
 	};
 
 	const retry = (failed: RealtimeChannel | undefined): void => {

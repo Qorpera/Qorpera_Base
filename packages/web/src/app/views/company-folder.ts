@@ -20,6 +20,7 @@ import { WebFileDownloads } from "../../ui/file-downloads.ts";
 import { markdown } from "../../ui/markdown.ts";
 import { reducedMotion } from "../../ui/motion.ts";
 import { framePage, htmlScriptSignature } from "../../ui/page-frame.ts";
+import { PdfView } from "../../ui/pdf-view.ts";
 import { presentationDay, presentationLocale, previousDay, t, timeZoneOption } from "../../ui/preferences.ts";
 import { linesSkeleton, listSkeleton } from "../../ui/skeleton.ts";
 import { assembleApp, PageFiles } from "../interface-apps.ts";
@@ -106,6 +107,7 @@ interface Opened {
 	readonly version?: CloudMemberFolderVersion;
 	text?: string;
 	image?: string;
+	pdf?: PdfView;
 }
 
 interface ActivePageSlot {
@@ -1209,8 +1211,23 @@ export class CompanyFolderBrowser {
 		}
 		if (this.#opened?.path !== opened.path) this.#pageView = "page";
 		this.#forget(this.#opened);
+		const { file } = opened;
+		if (file && extension(opened.path) === "pdf")
+			opened.pdf = new PdfView({
+				title: baseName(opened.path),
+				bytes: file.bytes,
+				read: (signal) => this.#readWhole(file, signal),
+			});
 		this.#opened = opened;
 		this.#drawFile();
+	}
+
+	async #readWhole(file: CloudMemberFolderFile, signal: AbortSignal): Promise<Blob> {
+		const pieces: Uint8Array[] = [];
+		await this.#client!.readFilePieces(file, AbortSignal.any([signal, this.#signal()]), (piece) => {
+			pieces.push(piece);
+		});
+		return new Blob(pieces as BlobPart[]);
 	}
 
 	#close(): void {
@@ -1297,6 +1314,7 @@ export class CompanyFolderBrowser {
 
 	#forget(opened: Opened | null): void {
 		if (opened?.image) URL.revokeObjectURL(opened.image);
+		opened?.pdf?.dispose();
 	}
 
 	#iconButton(name: string, label: string, action: () => void): HTMLButtonElement {
@@ -1397,6 +1415,7 @@ export class CompanyFolderBrowser {
 			body = MARKDOWN.has(extension(opened.path))
 				? h("div", { class: "files-doc" }, markdown(opened.text))
 				: h("pre", { class: "files-text" }, opened.text);
+		else if (opened.pdf) body = opened.pdf.el;
 		else if (!file)
 			body = h(
 				"div",

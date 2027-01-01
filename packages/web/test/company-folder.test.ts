@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { Blob as NodeBlob } from "node:buffer";
 import { webcrypto } from "node:crypto";
 import type {
 	CloudMemberFolderChangesPage,
@@ -1804,6 +1805,92 @@ describe("a folder-v2 company's Company File", () => {
 		expect(seam).toEqual(Uint8Array.of(2, 3));
 		expect(status(host)).toBe("site.zip is ready: your browser saves it in your downloads.");
 		expect(fake.client.readFile).toHaveBeenCalledTimes(1);
+	});
+
+	describe("a PDF", () => {
+		beforeEach(() => void vi.stubGlobal("Blob", NodeBlob));
+		afterEach(() => void vi.unstubAllGlobals());
+		const view = (host: HTMLElement) => host.querySelector<HTMLElement>(".files-preview-body > .pdf-view");
+		const said = (host: HTMLElement) => visibleText(view(host)?.querySelector(".pdf-view-line"));
+		const tools = (host: HTMLElement) => ["Download", "History"].map((label) => action(host, label) !== undefined);
+		async function revealed(path: string, text = "%PDF-1.7") {
+			const all = await opened();
+			all.fake.contents.set(path, text);
+			all.browser.reveal(path);
+			await settle();
+			return all;
+		}
+
+		it("is shown in its window, with Download and History, as the version on screen has it", async () => {
+			const { fake, host, browser } = await revealed("Offer.PDF", "%PDF-1.7 latest");
+			expect(view(host)?.querySelector("iframe")?.getAttribute("sandbox")).toBe("allow-scripts");
+			expect(tools(host)).toEqual([true, true]);
+			expect(fake.client.readFilePieces.mock.calls.at(-1)?.[0]).toEqual(file("%PDF-1.7 latest"));
+			await click(action(host, "History"));
+			expect(view(host)).toBeNull();
+			const { items } = await fake.client.pathHistory("Offer.PDF");
+			fake.client.pathHistory.mockResolvedValue({
+				asOfSeq: 4,
+				items: [{ ...items[0]!, file: file("%PDF-1.7 older") }],
+				next: null,
+			});
+			await click(host.querySelector('.files-preview-head [aria-label^="Close"]'));
+			browser.reveal("Offer.PDF");
+			await settle();
+			await click(action(host, "History"));
+			await click(host.querySelector(".folder-history-row button"));
+			expect(visibleText(host.querySelector(".files-note"))).toContain("An earlier version");
+			expect(fake.client.readFilePieces.mock.calls.at(-1)?.[0]).toEqual(file("%PDF-1.7 older"));
+		});
+
+		it("has its window at once, which closes and gives way while the file is still read", async () => {
+			const all = await opened();
+			const { fake, host } = all;
+			const signals: AbortSignal[] = [];
+			fake.client.readFilePieces.mockImplementation((_file, signal) => {
+				signals.push(signal);
+				return new Promise(() => undefined);
+			});
+			fake.contents.set("slow.pdf", "%PDF-1.7");
+			fake.contents.set("other.pdf", "%PDF-1.7");
+			all.browser.reveal("slow.pdf");
+			await settle();
+			expect([said(host), tools(host)]).toEqual(["Opening the PDF…", [true, true]]);
+			all.browser.reveal("other.pdf");
+			await settle();
+			expect(host.querySelector(".files-preview-head h2")?.textContent).toBe("other.pdf");
+			expect(signals.map((signal) => signal.aborted)).toEqual([true, false]);
+			await click(host.querySelector('.files-preview-head [aria-label="Close other.pdf"]'));
+			expect(viewerOpen(host)).toBe(false);
+			expect(signals.map((signal) => signal.aborted)).toEqual([true, true]);
+			all.browser.reveal("readme.txt");
+			await settle();
+			expect(host.querySelector(".files-text")?.textContent).toBe("Hello.");
+		});
+
+		it("says in its window that it could not be read, and keeps Download and History", async () => {
+			const { fake, host, browser } = await opened();
+			fake.client.readFilePieces.mockRejectedValue(new Error("offline"));
+			fake.contents.set("offer.pdf", "%PDF-1.7");
+			browser.reveal("offer.pdf");
+			await settle();
+			expect(said(host)).toBe("The PDF could not be read just now. Close it and open it again, or download it.");
+			expect([viewerOpen(host), ...tools(host)]).toEqual([true, true, true]);
+		});
+
+		it("only downloads when it is large", async () => {
+			const { fake, host, browser } = await opened();
+			const large = { ...file("%PDF-1.7"), bytes: 32 * 1024 * 1024 + 1 };
+			fake.client.read.mockResolvedValue({ asOfSeq: 4, entry: { ...entry("large.pdf", "x"), file: large } });
+			browser.reveal("large.pdf");
+			await settle();
+			expect([said(host), ...tools(host)]).toEqual([
+				"This PDF is too large to show here. Download it to read it.",
+				true,
+				true,
+			]);
+			expect(fake.client.readFilePieces).not.toHaveBeenCalled();
+		});
 	});
 
 	it("offers no download over 256 MiB, and says why", async () => {
