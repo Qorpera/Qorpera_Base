@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- The coding executor keeps nothing of a crash on the disk (`deploy/coding-worker/qorpera-coding-executor.service`).
 - A no to a hand-in that held several things can let some of them come back (`coding-thread-repositories.ts`, `parts` and `back` of `ThreadSettled`). A hand-in that holds any of the refused ones is refused in words; what the thread brings back of the others is its own work again. Without the two lists everything up to `headSha` is refused, as before.
 - An agent thread gets each repository's own secrets (`coding-command-secrets.ts`, `coding-executor-host.ts`, `deploy/coding-worker/coding-environment.ts`). The checks of a hand-in run with those of its repository and no others. The commands of a turn have those of all its things, and of its home where no thing has the name; a name that is two secrets is left out of the turn, and both values stay masked. A repository that is refused while the turn runs takes its secrets with it: the others go on, the next command says it once in its error output (`coding-channel-proxy.ts`), and the log has `coding-secrets-refused`. A session without a thread asks as before.
 - A claim that cannot be read ends its turn as failed with a word and a line in the log (`coding-executor.ts`), instead of being claimed again when its lease lapses.

@@ -1627,6 +1627,14 @@ describe("the coding executor over a session turn", () => {
 		expect(Number(timeouts[0][1]) * 1000).toBeGreaterThanOrEqual(CLEANUP_STOP_BUDGET_MS + 20_000);
 	});
 
+	it("the executor unit keeps nothing of a crash on the disk", async () => {
+		const unit = await readFile(
+			new URL("../../../deploy/coding-worker/qorpera-coding-executor.service", import.meta.url),
+			"utf8",
+		);
+		expect(unit.match(/^(?:LimitCORE|CoredumpFilter)=.*$/gm)).toEqual(["LimitCORE=1", "CoredumpFilter=0x0"]);
+	});
+
 	it("a reporter that throws never changes the outcome or skips the detach", async () => {
 		const w = world();
 		vi.mocked(w.host.prepareWorkspace).mockRejectedValueOnce(new Error("CODING_HOST_GUEST_NOT_READY"));
