@@ -1066,9 +1066,9 @@ pinned Claude Code 2.1.358 does, against a stub) and `year-key-isolated.sh` (Qor
 - **The plan's use.** Claude Code reads a plan's usage only with the scope `user:profile`; a year key has `user:inference`.
   Every run still tells how much of the week is used and when it ends, and that is what the shares reckon with. Besides that,
   the vault's hourly plan reading can have the official Claude Code say one word on Haiku, on the member's own plan, and
-  read the same line. It never uses an API key. It is the hourly reading for the company's room that asks, nothing else, and
-  at most once an hour for a login, when the company has a share of the plan, no run has told for 55 minutes, and one of
-  these holds (`qorpera_plan_reading_serves`):
+  read the same line. It never uses an API key. It is the hourly reading for the company's room that asks, at most once an
+  hour for a login, when the company has a share of the plan, no run has told for 55 minutes, and one of these holds
+  (`qorpera_plan_reading_serves`):
   - The company fills places, and work could start: a piece of its own work is queued, or the Co-Founder is due to look for
     new work. Also when the plan is used up, so that a limit Claude lifts early is seen.
   - Claude refused the key, and has not answered it since ("Refused" below says for how long it is asked).
