@@ -78,4 +78,17 @@ begin
 	perform pg_temp.base_assert((pg_temp.sp_read() #>> '{still,until}')::timestamptz between now() + interval '47 hours' and now() + interval '49 hours',
 		'it goes on by itself when the other has room again');
 end $$;
+rollback to savepoint sp_ready;
+
+do $$
+begin
+	perform pg_temp.ap_places('login', 0, '2 days', 'share_used');
+	perform pg_temp.sp_has('{"places":0,"plans":1,"still":{"why":"plans_used_up"},"checkIn":{"login":{"state":"ready"}}}', 'the plan is fine, but the company has used its share of it');
+	perform pg_temp.base_assert((pg_temp.sp_read() #>> '{still,until}')::timestamptz between now() + interval '47 hours' and now() + interval '49 hours', 'until its share comes back');
+	update public.qorpera_fill_places_companies set all_plans = true;
+	perform public.qorpera_link_company_plans(pg_temp.clp_company());
+	perform pg_temp.cis_refuse(pg_temp.cis('two')::uuid);
+	perform pg_temp.ap_places('login', 0, '2 days', 'share_used');
+	perform pg_temp.sp_has('{"places":0,"plans":1,"still":{"why":"plans_used_up"}}', 'nor does a refused second plan change that');
+end $$;
 rollback;

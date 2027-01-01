@@ -2822,7 +2822,7 @@ Members of the company only, signed in; everyone else gets the same refusal as f
   fills: the one in use, or all of them with `all_plans`, where a used-up plan has none and a refused or signed-out one is left out. Null where no plan says
   how many agents it has room for; then no number of places is shown.
 - `still` `{why, since, worked, until}` or null, null whenever somebody works. `why` is one of `paused`, `no_hours`, `refused`, `signed_out`, `none`,
-  `nobody`, `off`, `used_up`, `plans_used_up` (several plans and room on none, also when one of them is refused; `until` is the first to have room again), `no_sign`, `needs_sign_in`, `not_started`, `starting`, `unattended`, `check_in_off`, `new`, `look_failed`, `waits`,
+  `nobody`, `off`, `used_up`, `plans_used_up` (no plan that pays here has room: the company's share of it is used, or there are several and room on none; `until` is the first to have room again), `no_sign`, `needs_sign_in`, `not_started`, `starting`, `unattended`, `check_in_off`, `new`, `look_failed`, `waits`,
   `nothing_found`, `between`. `worked` is false only for a company in which no run ever started.
 - `day` `{from, seconds, atWorkSeconds, live[], closed[], strangerCan[], mailsSent, callsMade, serviceActs, browserRuns, privateActs}`, at most the last 24 hours and never
   from before the company began. Work that overlaps counts once, and a run's silence is no work, also after somebody stopped it. `live[]` also says what
