@@ -332,6 +332,7 @@ export class StandInDatabase {
 			case "qorpera_thread_asks":
 			case "qorpera_thread_tells":
 			case "qorpera_thread_found_false":
+			case "qorpera_thread_agrees":
 				return threadExample[method].answer;
 			default:
 				throw new Error(`The stand-in database knows no ${method}`);

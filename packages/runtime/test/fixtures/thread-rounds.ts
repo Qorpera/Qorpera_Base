@@ -108,6 +108,7 @@ export const tenthRound: ThreadTurn = {
 	own: "5 January: One can book from the front page, and Tuesdays are closed.\n4 January: Somebody tried the payment and it worked, but it needs a yes.",
 	letters: [
 		{
+			letterId: "7a000000-0000-4000-8000-0000000000b1",
 			at: "2027-01-06T06:40:00.000Z",
 			mailbox: "hello@example.invalid",
 			from: "kim@example.invalid",

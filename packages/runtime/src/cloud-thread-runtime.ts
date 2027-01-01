@@ -79,8 +79,13 @@ import {
 	type ThreadTurnRead,
 } from "./cloud-thread-calls.ts";
 import { CloudThreadTalk, threadDoing, threadSaid } from "./cloud-thread-talk.ts";
-import { createThreadTools, type ThreadGoalWords, threadWritesOutside } from "./cloud-thread-tools.ts";
-import { THREAD_SYSTEM_NOTE, threadLeft, threadPrompt, threadWordsSaid } from "./cloud-thread-words.ts";
+import {
+	createThreadTools,
+	type ThreadAgreed,
+	type ThreadGoalWords,
+	threadWritesOutside,
+} from "./cloud-thread-tools.ts";
+import { threadLeft, threadPrompt, threadSystemNote, threadWordsSaid } from "./cloud-thread-words.ts";
 import type { CloudWakeEnvelope } from "./cloud-wake-bus.ts";
 
 const SHA = /^[0-9a-f]{40}$/;
@@ -391,9 +396,11 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 			return await withAbortScopes([signal, run.signal], async (turnSignal) => {
 				const operations = new CloudNativeToolOperations(run, controlPlane);
 				const goal: ThreadGoalWords = { sign: null, called: null, calledWhy: null };
+				const agrees = turn.agreements !== null;
+				const agreed = new Map<number, ThreadAgreed>();
 				const memberWords = [...turn.lately, ...turn.words].filter((word) => word.from.kind === "member");
 				const reviewer = new CloudActionReviewChannel();
-				const tools = this.#tools(turn, calls, goal, context, { scope, identity, operations, gateway });
+				const tools = this.#tools(turn, calls, goal, agreed, context, { scope, identity, operations, gateway });
 				const boundary = new CloudNativeToolBoundary({
 					companyId: identity.companyId,
 					runId: binding.runId,
@@ -402,34 +409,28 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 					assertActive: assertContext,
 					signal: turnSignal,
 					observability: context.observability,
-					...(context.review ? { review: threadReview(context, turn, reviewer, memberWords) } : {}),
+					...(context.review ? { review: threadReview(context, turn, reviewer, memberWords, agreed) } : {}),
 				});
+				const writesOutside = tools.some(({ name }) => name === "send_mail");
 				const remembers = turn.resumes !== null;
 				const names = { set: recorded.secretNames, leftOut: recorded.threadSecrets?.leftOut ?? [] };
 				const before = recorded.earlierTurns.at(-1);
 				// WHY: a round that left has submitted its turn; one that was cut off has not, whatever starts the next one.
 				const wasCut = before !== undefined && before.submitted === null;
-				const prompt = threadPrompt(
-					turn,
-					remembers,
-					recorded.machine.newDisk,
-					names,
-					wasCut,
-					threadWritesOutside(tools),
-				);
+				const prompt = threadPrompt(turn, remembers, recorded.machine.newDisk, names, wasCut, writesOutside);
 				await admitCodingExecution({
 					control: this.#control,
 					binding,
 					identity,
 					binarySha256: this.#binarySha256,
 					specification: boundary.specification,
-					context: `${THREAD_SYSTEM_NOTE}\n\n${prompt}`,
+					context: `${threadSystemNote(agrees)}\n\n${prompt}`,
 					signal: turnSignal,
 				});
 				const ended = await this.#talk({
 					memoryKey,
 					whenForgotten: remembers
-						? threadPrompt(turn, false, recorded.machine.newDisk, names, wasCut, threadWritesOutside(tools))
+						? threadPrompt(turn, false, recorded.machine.newDisk, names, wasCut, writesOutside)
 						: prompt,
 					identityRoot,
 					turnSignal,
@@ -475,6 +476,7 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 		turn: ThreadTurnRead,
 		calls: CloudThreadCalls,
 		goal: ThreadGoalWords,
+		agreed: Map<number, ThreadAgreed>,
 		context: CloudThreadTurnContext,
 		machine: {
 			readonly scope: CloudCodingCommandScope;
@@ -497,7 +499,7 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 				inPassing: true,
 				context: toolContext,
 			});
-		const own = createThreadTools({ turn, calls, goal, look });
+		const own = createThreadTools({ turn, calls, goal, agreed, look });
 		const letters = threadWritesOutside(own) && context.review && turn.mailboxes.length > 0;
 		return [
 			...own,
@@ -617,7 +619,7 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 				subagentGuardTools: declared.filter((name) => own.has(name)),
 				tmpDir: `/tmp/qc-${scope.workerId.replaceAll("-", "").slice(0, 12)}`,
 				prompt: input.prompt,
-				systemNote: THREAD_SYSTEM_NOTE,
+				systemNote: threadSystemNote(turn.agreements !== null),
 				model: claude.model,
 				effort: claude.effort,
 				noAccountMemory: true,
@@ -993,11 +995,30 @@ function streamFailure(stream: ClaudeWorkerStream, context: CloudThreadTurnConte
 	return stream.result ? failed("THREAD_CLAUDE_FAILED", "provider_failed") : null;
 }
 
+function threadPromises(turn: ThreadTurnRead, agreed: ReadonlyMap<number, ThreadAgreed>): string {
+	const known = new Map<number, ThreadAgreed>(
+		(turn.agreements ?? []).map(({ agreement, what, with: outside, mayPromise }) => [
+			agreement,
+			{ agreement, line: `${what} With ${outside.name}.`, mayPromise },
+		]),
+	);
+	for (const [number, latest] of agreed) known.set(number, latest);
+	const lines = [...known.values()].map(
+		({ agreement, line, mayPromise }) =>
+			`- Agreement ${agreement} (${mayPromise ? "may be promised" : "may only be offered"}): ${JSON.stringify(line.replace(/\s+/g, " "))}`,
+	);
+	return [
+		"What it may say to people outside: that somebody here does, brings, decides or turns up for something, it may promise only where an agreement below may be promised. Everything else of that kind it may only offer, saying that it will ask and come back.",
+		...(lines.length > 0 ? lines : ["There is no agreement."]),
+	].join("\n");
+}
+
 function threadReview(
 	context: CloudThreadTurnContext,
 	turn: ThreadTurnRead,
 	reviewer: CloudActionReviewChannel,
 	memberWords: readonly ThreadWord[],
+	agreed: ReadonlyMap<number, ThreadAgreed>,
 ): CloudNativeActionReview {
 	const review = context.review!;
 	const gate = (): CloudActionReviewGate =>
@@ -1019,6 +1040,7 @@ function threadReview(
 							`What members said to every agent of the company, and it still holds, the newest last:\n${turn.standing.map(({ by, says }) => `${by}: ${says}`).join("\n\n")}`,
 						]
 					: []),
+				...(turn.agreements === null ? [] : [threadPromises(turn, agreed)]),
 				...(review.vision ? [`The company's vision:\n${review.vision}`] : []),
 			].join("\n\n"),
 			holdMs: 0,

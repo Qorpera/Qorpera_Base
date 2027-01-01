@@ -392,6 +392,7 @@ export function cloudActionEffect(
 		case "hand_in":
 		case "tell_thread":
 		case "found_false":
+		case "agreement":
 		case "my_goal":
 		// A company machine is the company's own scratch compute: starting one runs nothing of the agent's, and
 		// cancelling, stopping and deleting only end work. Its commands are reviewed (machine_run, below).

@@ -3108,6 +3108,11 @@ company until an operator sets `threads_from`. The shapes and the promises of ev
    written after the version was handed in, stays open for the next one and stands on the card as such. Whoever asked may take it back.
 6. **Its places and its plan** are those of the company's own work. Where threads are on, the check-in and the
    Co-Founder start no sessions and no missions beside them, and nobody is woken to look for work.
+   **What a person here has to do for somebody outside** is an agreement (`20261001530000`): what, where, when, with whom, who said what, and for a member or for
+   whoever can. It is the company's and not the agent's, and stands until somebody has taken it, also when its thread has ended. An agent can not say that a
+   member agreed. It may promise somebody outside only what a member has taken, or anything once the platform tells people here by mail; until then it offers and
+   comes back. Who can't wakes the thread at once, or the check-in when the thread has ended, or else every owner and admin is told. What changes has to be seen
+   again. Who took it is reminded; what nobody has taken a day ahead is told to every owner and admin.
 7. **A first letter** to somebody who has never written to the company needs a member's yes. Each round is told the last eight
    letters its thread has sent, copies included, also those whose fate nobody knows. Of an older one it knows only what it remembers.
 8. **The night.** Between 01:00 and 05:00 UTC no new round begins for an hour from when the care of a repository is due, or

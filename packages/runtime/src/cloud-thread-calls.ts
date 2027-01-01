@@ -1,4 +1,6 @@
 import {
+	AGREEMENT_EVENTS,
+	AGREEMENT_STATES,
 	isRecord,
 	parseBoundedText,
 	parseInteger,
@@ -12,11 +14,15 @@ import {
 	THREAD_REFUSALS,
 	THREAD_ROUND_REASONS,
 	THREAD_WISH_ANSWERS,
+	type ThreadAgreement,
+	type ThreadAgreementAnswer,
+	type ThreadAgreementAsk,
 	type ThreadCallName,
 	type ThreadCalls,
 	type ThreadFoundFalse,
 	type ThreadHandInAsk,
 	type ThreadLeaves,
+	type ThreadLetter,
 	type ThreadLine,
 	type ThreadRefused,
 	type ThreadTurn,
@@ -104,7 +110,40 @@ function parseLeaves(value: unknown): ThreadLeaves {
 	};
 }
 
-export type ThreadTurnRead = Omit<ThreadTurn, "memoryKey">;
+export type ThreadTurnRead = Omit<ThreadTurn, "memoryKey" | "agreements" | "letters"> & {
+	readonly agreements: readonly ThreadAgreement[] | null;
+	readonly letters: readonly (Omit<ThreadLetter, "letterId"> & { readonly letterId: string | null })[];
+};
+
+function parseAgreement(value: unknown, label: string): ThreadAgreement {
+	const agreement = parseRecord(value, label);
+	const outside = parseRecord(agreement.with, `${label}.with`);
+	const last = agreement.lastWord === null ? null : parseRecord(agreement.lastWord, `${label}.lastWord`);
+	if (typeof agreement.mayPromise !== "boolean") throw new WireValueError(`${label}.mayPromise`);
+	return {
+		agreement: count(agreement.agreement, `${label}.agreement`),
+		version: count(agreement.version, `${label}.version`),
+		state: oneOf(agreement.state, AGREEMENT_STATES, `${label}.state`),
+		what: text(agreement.what, `${label}.what`, 2 * THREAD_LIMITS.agreementWhatChars),
+		where: maybe(agreement.where, `${label}.where`, 2 * THREAD_LIMITS.agreementWhereChars),
+		day: maybe(agreement.day, `${label}.day`, 10),
+		time: maybe(agreement.time, `${label}.time`, 8),
+		zone: text(agreement.zone, `${label}.zone`, 64),
+		with: {
+			name: text(outside.name, `${label}.with.name`, 2 * THREAD_LIMITS.agreementNameChars),
+			reach: maybe(outside.reach, `${label}.with.reach`, 2 * THREAD_LIMITS.agreementReachChars),
+		},
+		for: maybe(agreement.for, `${label}.for`, 200),
+		takenBy: maybe(agreement.takenBy, `${label}.takenBy`, 200),
+		mayPromise: agreement.mayPromise,
+		lastWord: last && {
+			kind: oneOf(last.kind, AGREEMENT_EVENTS, `${label}.lastWord.kind`),
+			by: text(last.by, `${label}.lastWord.by`, 200),
+			says: maybe(last.says, `${label}.lastWord.says`, 2 * THREAD_LIMITS.agreementWordChars),
+			at: text(last.at, `${label}.lastWord.at`, 40),
+		},
+	};
+}
 
 export function parseThreadTurn(
 	value: unknown,
@@ -190,6 +229,7 @@ export function parseThreadTurn(
 			const label = `turn.letters[${at}]`;
 			const letter = parseRecord(item, label);
 			return {
+				letterId: letter.letterId === undefined ? null : parseUuid(letter.letterId, `${label}.letterId`),
 				at: text(letter.at, `${label}.at`, 40),
 				mailbox: text(letter.mailbox, `${label}.mailbox`, 320),
 				from: text(letter.from, `${label}.from`, 400),
@@ -224,6 +264,17 @@ export function parseThreadTurn(
 						const behind = parseRecord(item, label);
 						return { thing: text(behind.thing, `${label}.thing`, 64), more: count(behind.more, `${label}.more`) };
 					}),
+		agreements:
+			turn.agreements === undefined
+				? null
+				: list(turn.agreements, "turn.agreements", 500).map((item, at) =>
+						parseAgreement(item, `turn.agreements[${at}]`),
+					),
+		people:
+			turn.people === undefined
+				? []
+				: list(turn.people, "turn.people", 200).map((name, at) => text(name, `turn.people[${at}]`, 200)),
+		mayPromise: turn.mayPromise === true,
 		company: maybe(turn.company, "turn.company"),
 		standing:
 			turn.standing === undefined
@@ -270,10 +321,19 @@ export interface CloudThreadCalls {
 	tells(key: string, number: number, says: string, signal: AbortSignal): AnswerOf<"qorpera_thread_tells">;
 	handsIn(handIn: ThreadHandInAsk, signal: AbortSignal): AnswerOf<"qorpera_thread_hands_in">;
 	foundFalse(found: ThreadFoundFalse, signal: AbortSignal): AnswerOf<"qorpera_thread_found_false">;
+	agrees(agreement: ThreadAgreementAsk, signal: AbortSignal): Promise<ThreadAgreementAnswer | ThreadRefused>;
 	leaves(heardTo: number, leaves: ThreadLeaves, signal: AbortSignal): Promise<void>;
 }
 
-const AS_THEY_ARE: ReadonlySet<string> = new Set(["key", "p_key", "thing", "headSha", "conversationId", "called"]);
+const AS_THEY_ARE: ReadonlySet<string> = new Set([
+	"key",
+	"letter",
+	"p_key",
+	"thing",
+	"headSha",
+	"conversationId",
+	"called",
+]);
 
 function masked<Value>(value: Value, name = ""): Value {
 	if (typeof value === "string") return (AS_THEY_ARE.has(name) ? value : redactCloudWebhookSecrets(value)) as Value;
@@ -326,6 +386,17 @@ export function cloudThreadCalls(
 			refusedOr(await call("qorpera_thread_found_false", { p_found: found }, signal), "foundFalse", (answer) =>
 				recorded(answer, "foundFalse"),
 			),
+		agrees: async (agreement, signal) =>
+			refusedOr(await call("qorpera_thread_agrees", { p_agreement: agreement }, signal), "agrees", (answer) => {
+				if (typeof answer.mayPromise !== "boolean") throw new WireValueError("agrees.mayPromise");
+				return {
+					agreement: count(answer.agreement, "agrees.agreement"),
+					agreementId: parseUuid(answer.agreementId, "agrees.agreementId"),
+					version: count(answer.version, "agrees.version"),
+					mayPromise: answer.mayPromise,
+					says: text(answer.says, "agrees.says", 2_000),
+				};
+			}),
 		leaves: async (heardTo, leaves, signal) => {
 			recorded(await call("qorpera_thread_leaves", { p_heard_to: heardTo, p_leaves: leaves }, signal), "leaves");
 		},

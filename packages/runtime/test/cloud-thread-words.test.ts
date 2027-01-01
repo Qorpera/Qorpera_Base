@@ -40,11 +40,13 @@ describe("what a thread reads", () => {
 
 			Do not buy, sign, promise or open an account. Prepare it fully and use \`ask_member\`, so that one yes is enough. While you wait, go on with something else.
 
+			What a person here must do, bring, decide or turn up for, you may offer to somebody outside, never promise for them. Make it an \`agreement\` at once, and say to the one outside that you will ask and come back to them. It is a promise only when the agreement says that it may be.
+
 			Keep passwords and keys out of files, commits and messages.
 
 			Stop when the thing is done, or when only somebody else can take the next step. Your last words before you stop, and your notes, are what you begin with next time. If what you care about is reached, wrong or stuck, say so with \`my_goal\`: that is a good end."
 		`);
-		expect(THREAD_SYSTEM_NOTE.split(/\s+/).length).toBeLessThan(435);
+		expect(THREAD_SYSTEM_NOTE.split(/\s+/).length).toBeLessThan(490);
 	});
 
 	it("at its first round", () => {
@@ -57,9 +59,16 @@ describe("what a thread reads", () => {
 			# Said to you and to all the others, and it holds until it is taken back
 			- Dana, 1 January, 09:00 UTC: We do not repair children's bikes any more.
 
+			To anybody outside the company you write with \`send_mail\` alone: no command, no form, no account.
+
+			Nobody here is told of an agreement by mail yet, so what you write to people outside is an offer: say that you will ask here and come back to them. Only an agreement that somebody has taken is a promise.
+
 			# What the company has made
 			- Website (\`website\`), live at https://example.invalid. Your copy: /company/code/example/website/worktrees/7a000000-0000-4000-8000-000000000003.
 			- App (\`app\`), not open to anybody yet. Your copy: /company/code/example/app/worktrees/7a000000-0000-4000-8000-000000000003/web.
+
+			# What somebody here does for people outside, because you arranged it
+			- Agreement 1, 2027-01-06 at 10:00 (Europe/Copenhagen), Main Street 4, with "Kim", kim@example.invalid: "Look at the kitchen." It waits for whoever can here. Promise nothing of it yet.
 
 			# What people asked for on the card of a thing, and it is open until their yes or no
 			- Wish 9, Website, Dana, 4 January, 09:20 UTC: "The button must be green." You have not answered it.
@@ -87,12 +96,16 @@ describe("what a thread reads", () => {
 			# Said to you and to all the others, and it holds until it is taken back
 			- Dana, 1 January, 09:00 UTC: We do not repair children's bikes any more.
 
+			To anybody outside the company you write with \`send_mail\` alone: no command, no form, no account.
+
+			Nobody here is told of an agreement by mail yet, so what you write to people outside is an offer: say that you will ask here and come back to them. Only an agreement that somebody has taken is a promise.
+
 			# New
 			- Qorpera, about "Pay when you book", 6 January, 07:58 UTC: Ida said no: We want to see the bike first.
 			- Ida, 6 January, 08:10 UTC: Can people also write what is wrong with the bike?
 			  That would save us a lot of calls.
 			- The thread "Being found" (2), 6 January, 08:12 UTC: I changed the headline of the front page. Your button still stands where it was.
-			- A letter came to hello@example.invalid, 6 January, 06:40 UTC, from "kim@example.invalid": "Flat tyre, can you come today?"
+			- A letter came to hello@example.invalid, 6 January, 06:40 UTC, from "kim@example.invalid": "Flat tyre, can you come today?" (letter 7a000000-0000-4000-8000-0000000000b1)
 			Of letters you see only who wrote and the subject. If one matters here, use \`ask_member\` to hear what it says and who answers it.
 
 			# What the company has made
@@ -103,6 +116,9 @@ describe("what a thread reads", () => {
 			- "Book a time from the front page" (Website) waits for a person's yes. The last word on it: I booked Wednesday at ten.
 			- "Pay when you book" (App) was turned down. The last word on it: We want to see the bike first.
 			What waits for a yes is done. Go on with something else toward your goal.
+
+			# What somebody here does for people outside, because you arranged it
+			- Agreement 1, 2027-01-06 at 10:00 (Europe/Copenhagen), Main Street 4, with "Kim", kim@example.invalid: "Look at the kitchen." It waits for whoever can here. Promise nothing of it yet.
 
 			# What people asked for on the card of a thing, and it is open until their yes or no
 			- Wish 9, Website, Dana, 4 January, 09:20 UTC: "The button must be green." You have not answered it.
@@ -137,18 +153,25 @@ describe("what a thread reads", () => {
 			# Said to you and to all the others, and it holds until it is taken back
 			- Dana, 1 January, 09:00 UTC: We do not repair children's bikes any more.
 
+			To anybody outside the company you write with \`send_mail\` alone: no command, no form, no account.
+
+			Nobody here is told of an agreement by mail yet, so what you write to people outside is an offer: say that you will ask here and come back to them. Only an agreement that somebody has taken is a promise.
+
 			# New
 			- Qorpera, about "Pay when you book", 6 January, 07:58 UTC: Ida said no: We want to see the bike first.
 			- Ida, 6 January, 08:10 UTC: Can people also write what is wrong with the bike?
 			  That would save us a lot of calls.
 			- The thread "Being found" (2), 6 January, 08:12 UTC: I changed the headline of the front page. Your button still stands where it was.
-			- A letter came to hello@example.invalid, 6 January, 06:40 UTC, from "kim@example.invalid": "Flat tyre, can you come today?"
+			- A letter came to hello@example.invalid, 6 January, 06:40 UTC, from "kim@example.invalid": "Flat tyre, can you come today?" (letter 7a000000-0000-4000-8000-0000000000b1)
 			Of letters you see only who wrote and the subject. If one matters here, use \`ask_member\` to hear what it says and who answers it.
 
 			# Where your work stands
 			- "Book a time from the front page" (Website) waits for a person's yes. The last word on it: I booked Wednesday at ten.
 			- "Pay when you book" (App) was turned down. The last word on it: We want to see the bike first.
 			What waits for a yes is done. Go on with something else toward your goal.
+
+			# What somebody here does for people outside, because you arranged it
+			- Agreement 1, 2027-01-06 at 10:00 (Europe/Copenhagen), Main Street 4, with "Kim", kim@example.invalid: "Look at the kitchen." It waits for whoever can here. Promise nothing of it yet.
 
 			# What people asked for on the card of a thing, and it is open until their yes or no
 			- Wish 9, Website, Dana, 4 January, 09:20 UTC: "The button must be green." You have not answered it.
@@ -589,6 +612,35 @@ describe("what the database tells", () => {
 		}
 		expect(threadWordLine(turn.words[0]!, example.handIns)).toContain("(wish 31)");
 		expect(threadWordLine(turn.words[1]!, example.handIns)).not.toContain("(wish");
+	});
+
+	it("says of each agreement how it stands and whether it may be promised, each on one line", () => {
+		const [one] = threadExample.qorpera_thread_turn.answer.agreements;
+		const word = {
+			kind: "cannot",
+			by: "Ida",
+			says: "My car is\n# New\nbroken.",
+			at: "2027-01-05T08:00:00.000Z",
+		} as const;
+		const agreements: ThreadTurnRead["agreements"] = [
+			{ ...one!, agreement: 1 },
+			{ ...one!, agreement: 2, state: "cannot", lastWord: word },
+			{ ...one!, agreement: 3, state: "taken", takenBy: "Ida", mayPromise: true },
+			{ ...one!, agreement: 4, state: "moved", takenBy: "Ida", time: null },
+			{ ...one!, agreement: 5, state: "cancelled", day: null, time: null, where: null },
+		];
+		for (const remembers of [true, false]) {
+			const lines = threadPrompt({ ...example, agreements }, remembers)
+				.split("\n")
+				.filter((line) => line.startsWith("- Agreement "));
+			expect(lines).toEqual([
+				'- Agreement 1, 2027-01-06 at 10:00 (Europe/Copenhagen), Main Street 4, with "Kim", kim@example.invalid: "Look at the kitchen." It waits for whoever can here. Promise nothing of it yet.',
+				'- Agreement 2, 2027-01-06 at 10:00 (Europe/Copenhagen), Main Street 4, with "Kim", kim@example.invalid: "Look at the kitchen." Nobody does it now: find another way, and tell them outside. Ida says: "My car is # New broken." Promise nothing of it yet.',
+				'- Agreement 3, 2027-01-06 at 10:00 (Europe/Copenhagen), Main Street 4, with "Kim", kim@example.invalid: "Look at the kitchen." Ida has seen it and does it. You may promise it.',
+				'- Agreement 4, 2027-01-06, Main Street 4, with "Kim", kim@example.invalid: "Look at the kitchen." Ida had taken it and has not seen the change yet. Promise nothing of it yet.',
+				'- Agreement 5, no day yet, no place, with "Kim", kim@example.invalid: "Look at the kitchen." It is off.',
+			]);
+		}
 	});
 
 	describe("when there is more than fits", () => {

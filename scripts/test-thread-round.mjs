@@ -353,6 +353,45 @@ async function playRounds(session, runtime, scratch) {
 	assert.equal((await handIn("shop")).state, "sent_back", "What is not met sends it back, whatever the sentence");
 	const eighth = await plays(async () => "I look at it again.");
 	assert.match(eighth.claude.heard[0], /It was looked at and is not so: "I see one button, and it is blue\."/);
+
+	const day = new Date(Date.now() + 5 * 86_400_000).toISOString().slice(0, 10);
+	const visit = {
+		what: "Look at a bike that nobody can move.",
+		where: "Mill Street 2",
+		day,
+		time: "10:00",
+		with: { name: "Kim", reach: "kim@example.invalid" },
+		said: [{ by: "Kim", says: "Can somebody come at ten?" }],
+	};
+	const agreements = async () => (await dana(`select public.qorpera_read_agreements('${company}')`)).standing;
+	const answers = ({ agreementId, version }, answer, says) =>
+		dana(`select public.qorpera_answer_agreement('${agreementId}', ${version}, ${quoted(answer)}, ${literal(says)})`);
+	await writes("Somebody with a broken bike asks whether we come to them.");
+	const ninth = await plays(async (claude) => {
+		assert.match(
+			await claude.uses("agreement", { ...visit, said: [{ by: "Dana", says: "Yes, I come." }] }),
+			/they say themselves/,
+			"Nobody here agrees through the mouth of a thread",
+		);
+		assert.match(await claude.uses("agreement", visit), /Agreement 1\. Promise nothing yet/);
+		assert.match(await claude.uses("agreement", visit), /Agreement 1\. Promise nothing yet/, "Said twice, it is one");
+		return "I have asked here whether somebody can come.";
+	});
+	assert.match(ninth.claude.options.systemNote, /never promise for them/);
+	let [asked, ...more] = await agreements();
+	assert.deepEqual([asked.state, asked.version, more.length], ["waits", 1, 0]);
+	await answers(asked, "cannot", "My van is broken.");
+	const tenth = await plays(async (claude) => {
+		await claude.uses("agreement", { ...visit, agreement: 1, time: "14:30", said: [{ by: "Kim", says: "Half past two is fine." }] });
+		return "I have asked for half past two.";
+	});
+	assert.match(tenth.claude.heard[0], /My van is broken\./);
+	assert.match(tenth.claude.heard[0], /- Agreement 1, .* Nobody does it now: find another way/);
+	[asked] = await agreements();
+	assert.deepEqual([asked.version, asked.time], [2, "14:30"]);
+	await answers(asked, "seen", null);
+	const eleventh = await plays(async () => "Now I can tell Kim.");
+	assert.match(eleventh.claude.heard[0], /- Agreement 1, .* Dana has seen it and does it\. You may promise it\./);
 }
 
 async function main() {

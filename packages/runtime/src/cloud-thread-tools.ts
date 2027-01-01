@@ -5,8 +5,10 @@ import {
 	parseClosedRecord,
 	parseInteger,
 	parseRecord,
+	parseUuid,
 	THREAD_GOAL_CALLS,
 	THREAD_LIMITS,
+	type ThreadAgreementAsk,
 	type ThreadFoundFalse,
 	type ThreadGoalCall,
 	type ThreadHandInAsk,
@@ -30,6 +32,12 @@ export interface ThreadGoalWords {
 	sign: string | null;
 	called: ThreadGoalCall | null;
 	calledWhy: string | null;
+}
+
+export interface ThreadAgreed {
+	readonly agreement: number;
+	readonly line: string;
+	readonly mayPromise: boolean;
 }
 
 const said = (value: string): CloudToolContent => ({ kind: "text", value });
@@ -95,6 +103,12 @@ function pageRemark(report: PageCheckReport): string {
 
 export const AGREEMENT_TOOL = "agreement";
 
+const AGREEMENT_DESCRIPTION = [
+	"Put before the people here what one of them has to do, bring, decide or turn up for because of somebody outside: what, where, when and with whom. Make it at once when somebody outside asks for such a thing or says yes to it. It stands until somebody here has seen it, also when you have stopped.",
+	"For those outside it is an offer until the answer here says that you may promise. Until then say to them that you will ask and come back to them.",
+	"To change one, give its number and every detail anew. To call one off, give its number and `cancelled`. What somebody here says to it, they say themselves, never you.",
+].join("\n");
+
 // WHY: what a letter agrees on binds a person here, so letters go out only from a thread that can tell that person.
 export function threadWritesOutside(own: readonly Pick<CloudNativeTool, "name">[]): boolean {
 	return own.some(({ name }) => name === AGREEMENT_TOOL);
@@ -130,6 +144,7 @@ export function createThreadTools(options: {
 	readonly turn: ThreadTurnRead;
 	readonly calls: CloudThreadCalls;
 	readonly goal: ThreadGoalWords;
+	readonly agreed?: Map<number, ThreadAgreed>;
 	readonly look: (thing: ThreadThing, headSha: string, context: CloudToolContext) => Promise<PageCheckReport | null>;
 }): CloudNativeTool[] {
 	const { turn, calls, goal } = options;
@@ -388,5 +403,114 @@ export function createThreadTools(options: {
 		},
 	});
 
-	return [...(things.length > 0 ? [handIn] : []), ask, tell, foundFalse, myGoal];
+	const agreement = threadTool({
+		name: AGREEMENT_TOOL,
+		description: AGREEMENT_DESCRIPTION,
+		required: [],
+		properties: {
+			agreement: { type: "integer", minimum: 1, description: "Its number, to change one or to call it off." },
+			cancelled: line(THREAD_LIMITS.agreementWordChars, "With its number alone: it is off, and why."),
+			what: line(THREAD_LIMITS.agreementWhatChars, "What somebody here has to do, bring or decide."),
+			where: line(THREAD_LIMITS.agreementWhereChars, "Where, when there is a place."),
+			day: { type: "string", pattern: "^\\d{4}-\\d{2}-\\d{2}$", description: "The day, as YYYY-MM-DD." },
+			time: { type: "string", pattern: "^\\d{2}:\\d{2}$", description: "The time of that day there, as HH:MM." },
+			with: {
+				type: "object",
+				additionalProperties: false,
+				required: ["name"],
+				properties: {
+					name: line(THREAD_LIMITS.agreementNameChars, "Who it is with outside."),
+					reach: line(THREAD_LIMITS.agreementReachChars, "How to get hold of them."),
+				},
+			},
+			for: line(
+				200,
+				`Who here it is for, if only one can: ${turn.people.join(", ") || "nobody by name"}. Leave it out for whoever can.`,
+			),
+			letter: { type: "string", description: "The letter it came from, by the id that stands beside it." },
+			said: {
+				type: "array",
+				minItems: 1,
+				maxItems: THREAD_LIMITS.agreementSaid,
+				description: "What you and the one outside said about it, word for word.",
+				items: {
+					type: "object",
+					additionalProperties: false,
+					required: ["by", "says"],
+					properties: {
+						by: line(THREAD_LIMITS.agreementNameChars, "Who said it."),
+						says: line(THREAD_LIMITS.agreementSaidChars, "Their words."),
+					},
+				},
+			},
+		},
+		parse: (input): Record<string, JsonValue> => {
+			const number: Record<string, JsonValue> =
+				input.agreement === undefined
+					? {}
+					: { agreement: parseInteger(input.agreement, "agreement", 1, 1_000_000) };
+			const words = (value: unknown, label: string, most: number): string =>
+				parseBoundedText(value, label, most).trim();
+			if (input.cancelled !== undefined) {
+				if (Object.keys(input).length !== 2 || input.agreement === undefined)
+					throw new Error("cancelled goes with the number of the agreement, and with nothing else");
+				return { ...number, cancelled: words(input.cancelled, "cancelled", THREAD_LIMITS.agreementWordChars) };
+			}
+			const outside = parseClosedRecord(input.with, "with", ["name"], ["reach"]);
+			if (!Array.isArray(input.said) || input.said.length < 1 || input.said.length > THREAD_LIMITS.agreementSaid)
+				throw new Error(`said holds 1 to ${THREAD_LIMITS.agreementSaid} lines`);
+			if (input.day !== undefined && !/^\d{4}-\d{2}-\d{2}$/.test(String(input.day)))
+				throw new Error("day is YYYY-MM-DD");
+			if (input.time !== undefined && (input.day === undefined || !/^\d{2}:\d{2}$/.test(String(input.time))))
+				throw new Error("time is HH:MM and goes with a day");
+			return {
+				...number,
+				what: words(input.what, "what", THREAD_LIMITS.agreementWhatChars),
+				...(input.where === undefined
+					? {}
+					: { where: words(input.where, "where", THREAD_LIMITS.agreementWhereChars) }),
+				...(input.day === undefined ? {} : { day: String(input.day) }),
+				...(input.time === undefined ? {} : { time: String(input.time) }),
+				with: {
+					name: words(outside.name, "with.name", THREAD_LIMITS.agreementNameChars),
+					...(outside.reach === undefined
+						? {}
+						: { reach: words(outside.reach, "with.reach", THREAD_LIMITS.agreementReachChars) }),
+				},
+				...(input.for === undefined ? {} : { for: words(input.for, "for", 200) }),
+				...(input.letter === undefined ? {} : { letter: parseUuid(input.letter, "letter") }),
+				said: input.said.map((item, at) => {
+					const said = parseClosedRecord(item, `said[${at}]`, ["by", "says"], []);
+					return {
+						by: words(said.by, "by", THREAD_LIMITS.agreementNameChars),
+						says: words(said.says, "says", THREAD_LIMITS.agreementSaidChars),
+					};
+				}),
+			};
+		},
+		execute: async (input, context) => {
+			const made = input.agreement === undefined;
+			const key = made ? keyOf("agreement", round, input) : keyOf("agreement", context.callId);
+			const answer = taken(await calls.agrees({ key, ...input } as unknown as ThreadAgreementAsk, context.signal));
+			const stands =
+				input.cancelled === undefined
+					? `${input.what as string} With ${(input.with as { name: string }).name}.`
+					: "It is off.";
+			options.agreed?.set(answer.agreement, {
+				agreement: answer.agreement,
+				line: stands,
+				mayPromise: answer.mayPromise,
+			});
+			return said(`Agreement ${answer.agreement}. ${answer.says}`);
+		},
+	});
+
+	return [
+		...(things.length > 0 ? [handIn] : []),
+		ask,
+		tell,
+		foundFalse,
+		myGoal,
+		...(turn.agreements === null ? [] : [agreement]),
+	];
 }
